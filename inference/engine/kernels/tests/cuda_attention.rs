@@ -4,11 +4,10 @@
 
 include!("attention.rs");
 
+/// The CUDA device, where the host has one or the runner requests CUDA
+/// ([`seismic_native_tests::devices`]).
 fn cuda() -> Option<Device> {
-    seismic::Devices::discover(&[])
-        .ok()?
-        .open_backend(BackendName::Cuda)
-        .ok()
+    seismic_native_tests::devices(&[BackendName::Cuda]).into_iter().next()
 }
 
 fn cuda_decode(
@@ -16,9 +15,9 @@ fn cuda_decode(
     geometry: Geometry,
     (parts, warps, slices): (u64, u64, u64),
 ) -> seismic::NativeKernel<attention_decode::Entry> {
-    attention_decode::native_for_device_with(
+    declared::prepared(
         device,
-        attention_decode::Elements { A: Element::bf16() },
+        &attention_decode::native_entry_with(attention_decode::Elements { A: Element::bf16() }),
         &dense_statics(qwen_form(statics(geometry), geometry))
             .with_static("SK", 0)
             .with_param("PARTS", parts)
@@ -37,9 +36,9 @@ fn cuda_prefill(
     geometry: Geometry,
     (warps, split_groups): (u64, u64),
 ) -> seismic::NativeKernel<attention_prefill::Entry> {
-    attention_prefill::native_for_device_with(
+    declared::prepared(
         device,
-        attention_prefill::Elements { A: Element::bf16() },
+        &attention_prefill::native_entry_with(attention_prefill::Elements { A: Element::bf16() }),
         &visible_prefill(device, dense_statics(qwen_form(statics(geometry), geometry)))
             .with_static("SK", 0)
             .with_param("WARPS", warps)
@@ -101,7 +100,7 @@ fn cuda_decode_reads_spans_crossing_history_slabs() {
         let kernel = cuda_decode(&device, SMALL, config);
         // A reused middle slab puts consecutive slabs at unrelated addresses.
         for reused in [false, true] {
-            let mut bound = Bound::new_with_options(&device, &case, 32, reused);
+            let mut bound = Bound::new_with_options(&device, &case, 32, reused, Element::bf16());
             let gated = run_decode(&kernel, &mut bound, &case);
             check(
                 &format!("cuda crossing-span decode {config:?} reused={reused}"),

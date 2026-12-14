@@ -2,7 +2,7 @@ import { Data, Effect, Layer, Option, Stream } from "effect"
 import { describe, expect, it } from "vitest"
 import { IcnLocalModels } from "@magnitudedev/icn"
 import type { LocalModelsConfiguration } from "@magnitudedev/icn-protocol/schemas"
-import { CustomFormModelIdSchema, type LocalModelMutationFailed } from "@magnitudedev/acn-protocol"
+import { ModelIdSchema, type LocalModelMutationFailed } from "@magnitudedev/acn-protocol"
 import type { CustomModelsConfig } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
 import { CustomModels, type CustomModelsApi } from "./custom-models"
@@ -27,7 +27,7 @@ describe("custom model disappearance", () => {
   })
 
   it("doesn't take a hidden local model renamed to its current label for a newly hidden one", () => {
-    const olderLabel = CustomFormModelIdSchema.make("local:old-name-q4_k_m:0123456789ab")
+    const olderLabel = ModelIdSchema.make("local:old-name-q4_k_m:0123456789ab")
     const previous = customModelsConfig({ hidden: [olderLabel] })
     expect(disappearedCustomModels(previous, { ...previous, hidden: [localId] })).toEqual([])
   })

@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 magnitude-ggml.workspace = true
+seismic-cpu-tiers.workspace = true
 seismic-lang.workspace = true
+seismic-threads.workspace = true
 
 [build-dependencies]
 magnitude-ggml.workspace = true
@@ -14,3 +16,6 @@ seismic-lang.workspace = true
 
 [dev-dependencies]
 seismic-lang = { workspace = true, features = ["fixtures"] }
+
+[lints]
+workspace = true

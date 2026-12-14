@@ -16,12 +16,13 @@
 
 use super::GraphError;
 use crate::{
-    DeviceError, InvariantError, ModelLoadPlan, ResidentOutput, ResidentTarget, ResourceLimits,
+    InvariantError, ModelLoadPlan, ResidentOutput, ResidentTarget, ResourceLimits,
     SubmitError,
     native::{AttestedTarget, ReadoutHeadKernels},
     operators::InputForm,
-    programs::graph::draft::{Certified, GraphDraft},
+    programs::graph::draft::{Certified, ElementBoundDraft, GraphDraft},
     programs::graph::facts::Numbers,
+    programs::graph::sizing::SizingOutline,
     programs::native_target_graph::PlannedWeights,
 };
 use magnitude_batching::TargetBatchUpload;
@@ -31,11 +32,13 @@ use magnitude_family_contracts::{
 use magnitude_kernels::{
     feature_rows, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
     readout_planes_rows, readout_project_rows, readout_refine_rows, readout_top_rows, sample_rows,
-    shape_rows, token_confidence,
+    selection_notice, shape_rows, token_confidence,
 };
+#[cfg(test)]
+use seismic::NativeGraphMetadata;
 use seismic::{
-    Argument, BackendName, BoundNativeGraphPlan, Device, Dim, Element, Entry, NativeGraphClassSlice,
-    LaunchGraphs, LaunchedGraph, NativeGraphFamily, NativeGraphLayout, NativeGraphMetadata, NativeGraphPlan,
+    Argument, BackendName, BoundNativeGraphPlan, Device, Dim, Element,
+    LaunchGraphs, LaunchedGraph, NativeGraphFamily, NativeGraphLayout, NativeGraphPlan,
     NativeGraphStorageBytes, NativePort, WorkflowTensor, WorkflowTensorMut, WorkflowTensorRef,
     WorkflowTensorView,
 };
@@ -94,16 +97,11 @@ pub(crate) enum ReadoutKind {
 
 /// Whether `backend` declares every progressive head readout entry.
 pub(crate) fn reads_progressive_heads(backend: BackendName) -> Result<bool, String> {
-    use seismic::generated::native_implementation_for_backend as implementation;
-    let declared = [
-        implementation::<readout_top_rows::Entry>(backend).map(|native| native.is_some()),
-        implementation::<readout_refine_rows::Entry>(backend).map(|native| native.is_some()),
-        implementation::<readout_exact_rows::Entry>(backend).map(|native| native.is_some()),
-        implementation::<readout_planes_rows::Entry>(backend).map(|native| native.is_some()),
-    ];
-    declared.into_iter().try_fold(true, |all, declared| {
-        Ok(all && declared.map_err(|error| error.to_string())?)
-    })
+    use seismic::EntryContract;
+    Ok(readout_top_rows::Entry::contract_node_shape(backend).is_ok()
+        && readout_refine_rows::Entry::contract_node_shape(backend).is_ok()
+        && readout_exact_rows::Entry::contract_node_shape(backend).is_ok()
+        && readout_planes_rows::Entry::contract_node_shape(backend).is_ok())
 }
 
 /// The most selected rows a certified selection class serves on `backend`:
@@ -397,6 +395,14 @@ pub(crate) struct ReadoutClass {
     pub kind: ReadoutKind,
 }
 
+/// What a readout class's graph exports beside its result: its logits (a
+/// diagnostic load's), and a selecting class's token rows.
+#[derive(Clone, Copy)]
+struct ReadoutExports {
+    logits: bool,
+    token_rows: bool,
+}
+
 /// Where a readout's features come from.
 #[derive(Clone, Copy)]
 enum FeatureSource<'p> {
@@ -433,12 +439,16 @@ struct ReadoutSource<'p> {
     /// Whether it prepares the features classes, or the projecting ones
     /// alone.
     features_classes: bool,
+    /// Whether its selecting classes export the step's token rows
+    /// (`ModelLoadPlan::fronts`, [`TokenRowPorts`]).
+    token_rows: bool,
 }
 
 impl<'p> ReadoutSource<'p> {
-    /// Every class from `features`.
-    fn whole(features: FeatureSource<'p>) -> Self {
-        Self { features, fuses: matches!(features, FeatureSource::Taps { .. }), features_classes: true }
+    /// Every class from `features`, exporting the step's token rows where
+    /// `token_rows`.
+    fn whole(features: FeatureSource<'p>, token_rows: bool) -> Self {
+        Self { features, fuses: matches!(features, FeatureSource::Taps { .. }), features_classes: true, token_rows }
     }
 
     /// Its classes of `classes`.
@@ -458,9 +468,9 @@ impl<'p> ReadoutSource<'p> {
 /// what a drafter-free load's readout runs, fusing nothing. A features class
 /// is demanded features, so it has no drafter-free one.
 fn readout_sources(load: &ModelLoadPlan) -> Vec<ReadoutSource<'_>> {
-    let own = ReadoutSource::whole(FeatureSource::of(load));
+    let own = ReadoutSource::whole(FeatureSource::of(load), load.chains_front());
     match own.fuses {
-        true => vec![own, ReadoutSource { features: FeatureSource::Output, fuses: false, features_classes: false }],
+        true => vec![own, ReadoutSource { features: FeatureSource::Output, fuses: false, features_classes: false, token_rows: own.token_rows }],
         false => vec![own],
     }
 }
@@ -470,7 +480,8 @@ enum FeatureEntries<'a, G: GraphDraft + 'a> {
     Residual(G::Binding<'a, feature_rows::Entry>),
     Output(G::Binding<'a, readout_features_rows::Entry>),
     Taps {
-        fusion: G::Binding<'a, project_rows::Entry>,
+        /// The taps' fusion, by row range.
+        fusion: G::Ranged<'a, project_rows::Entry>,
         features: G::Binding<'a, feature_rows::Entry>,
     },
 }
@@ -489,23 +500,62 @@ pub(crate) struct ReadoutTapPorts {
 }
 
 #[derive(Clone)]
-pub(crate) struct PreparedTargetReadoutGraph {
-    pub residual: Option<NativePort>,
-    pub plan: NativeGraphPlan,
-    /// Absent for a tapped readout's feature-only classes.
-    pub final_rows: Option<FinalRowPorts>,
-    pub taps: Option<ReadoutTapPorts>,
-    /// The vocabulary projection's ports, in projecting classes.
-    pub head: Option<ProjectionPorts>,
-    /// Hidden rows of the feature outputs.
-    pub out_rows: NativePort,
+pub(crate) enum PreparedFeatureInputs {
+    /// Features are computed from the decoder's final hidden rows and norm.
+    Output(FinalRowPorts),
+    /// Features are gathered from residual conditioning rows.
+    Residual(NativePort),
+    /// Features are fused from draft tap rows.
+    Taps(ReadoutTapPorts),
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedSelection {
+    pub ports: SelectionPorts,
+    pub selected: WorkflowTensor,
+    /// The step's token rows, in a selecting class of a fronting load.
+    pub token_rows: Option<TokenRowPorts>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedProjection {
+    /// The decoder's final hidden rows and norm (shared with
+    /// [`PreparedFeatureInputs::Output`] when the feature source is the
+    /// decoder output).
+    pub final_rows: FinalRowPorts,
+    /// The vocabulary projection's ports.
+    pub head: ProjectionPorts,
     /// Hidden rows of the projected outputs, selected outputs first.
-    pub logit_rows: Option<NativePort>,
-    pub selection: Option<SelectionPorts>,
-    pub features: WorkflowTensor,
+    pub logit_rows: NativePort,
     /// The exported logits of a diagnostic load's projecting class.
     pub logits: Option<WorkflowTensor>,
-    pub selected: Option<WorkflowTensor>,
+    /// Present in selecting classes (`ReadoutKind::Selection`).
+    pub selection: Option<PreparedSelection>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedTargetReadoutGraph {
+    pub plan: NativeGraphPlan,
+    pub feature_inputs: PreparedFeatureInputs,
+    /// Hidden rows of the feature outputs.
+    pub out_rows: NativePort,
+    pub features: WorkflowTensor,
+    /// Present in projecting classes (`ReadoutKind::Logits` and
+    /// `ReadoutKind::Selection`).
+    pub projection: Option<PreparedProjection>,
+}
+
+/// A selecting readout's export of the step's `[rows, 2]` (token, status)
+/// token rows in its window (`selection_notice`'s copy), of a fronting load
+/// (`ModelLoadPlan::fronts`): the token row each selection was made on,
+/// which the front head launch behind the step reads (`guess_chain`'s
+/// `tokens`). Each run binds `tokens`, the step's token rows as a device
+/// tensor (the kept host rows, or the selection the step read), and
+/// `rows` is its exported copy, held as long as the readout's outputs.
+#[derive(Clone)]
+pub(crate) struct TokenRowPorts {
+    pub tokens: NativePort,
+    pub rows: WorkflowTensor,
 }
 
 #[derive(Clone)]
@@ -515,7 +565,7 @@ pub struct PreparedTargetReadoutGraphs {
     /// (`readout_sources`).
     classes: BTreeMap<(bool, ReadoutClass), PreparedTargetReadoutGraph>,
     /// Whether the load's own feature source fuses a separate draft's taps.
-    fuses: bool,
+    pub(crate) fuses: bool,
     /// Every class: any launch's readout runs in its slots.
     family: NativeGraphFamily,
     /// The classes a prompt chunk's readout runs ([`chunk_holds`]), whose
@@ -680,6 +730,7 @@ impl PreparedTargetReadoutGraphs {
         geometry: &Decoder,
         limits: ResourceLimits,
     ) -> Result<Self, String> {
+        let _sizing = super::sizing::SizingScope::enter_with_device(Some(*device.properties()));
         let norm = target_readout_norm(load, geometry)?;
         let head = HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)?;
         let (regimes, qualified) = load_readout_regimes::<NativeGraphLayout>(device.backend(), load, geometry, norm, head, limits).map_err(error)?;
@@ -699,6 +750,7 @@ impl PreparedTargetReadoutGraphs {
                 source.features,
                 class,
                 exports_logits(limits),
+                source.token_rows,
                 layout,
             )?;
             plans.push((readout_decodes(class, limits), variant.plan.clone()));
@@ -709,8 +761,23 @@ impl PreparedTargetReadoutGraphs {
         }
         let family = super::serial_family("readout", plans, &readout_graphs(&regimes, &qualified, limits, false).map_err(error)?)
             .map_err(|error| error.to_string())?;
+        let family_storage = regimes
+            .values()
+            .map(Certified::storage_bytes)
+            .reduce(NativeGraphStorageBytes::most)
+            .ok_or("readout graph family has no classes")?;
+        super::assert_storage_eq("readout", &family, family_storage);
         let chunk_family = super::serial_family("chunk readout", chunk_plans, &readout_graphs(&regimes, &qualified, limits, true).map_err(error)?)
             .map_err(|error| error.to_string())?;
+        if let Some(chunk_storage) = qualified
+            .iter()
+            .filter(|(_, class)| chunk_holds(class.projected))
+            .filter_map(|(source, class)| regimes.get(&(source.fuses, readout_regime(*class))))
+            .map(Certified::storage_bytes)
+            .reduce(NativeGraphStorageBytes::most)
+        {
+            super::assert_storage_eq("chunk readout", &chunk_family, chunk_storage);
+        }
         Ok(Self {
             residual_width: load.residual_conditioning(),
             classes,
@@ -754,19 +821,20 @@ impl PreparedTargetReadoutGraphs {
 
     pub(crate) fn bind_weights(
         self: &std::sync::Arc<Self>,
+        charges: &seismic::Charges,
         resident: &ResidentTarget,
     ) -> Result<BoundTargetReadoutGraphs, String> {
         let mut bound = BTreeMap::new();
         for ((fuses, class), graph) in &self.classes {
             let mut fixed = Vec::new();
             let absent_scale = seismic::Tensor::from_host(
-                &resident.embedding.tensor().device(),
+                charges,
                 Element::f32(),
                 &[0],
                 &[],
             )
             .map_err(|error| error.to_string())?;
-            if let Some(rows) = &graph.final_rows {
+            if let Some(rows) = graph.final_rows() {
                 // A hyper-connection exit's partials have no norm: the
                 // port is empty.
                 let norm = resident
@@ -775,26 +843,31 @@ impl PreparedTargetReadoutGraphs {
                     .map_or(&absent_scale, |norm| norm.tensor());
                 fixed.push((&rows.norm, norm));
             }
-            match (&graph.head, &resident.output) {
-                (None, _) => {}
-                (
-                    Some(ProjectionPorts::Packed { weight, scale, .. }),
-                    ResidentOutput::Packed(output),
-                ) => {
-                    fixed.push((weight, output.tensor()));
-                    fixed.push((scale, output.scale().unwrap_or(&absent_scale)));
-                }
-                (
-                    Some(ProjectionPorts::Progressive { planes: ports, .. }),
-                    ResidentOutput::Progressive(planes),
-                ) => {
-                    for (plane, port) in ports {
-                        fixed.push((port, planes.plane(*plane).tensor()));
+            if let Some(projection) = &graph.projection {
+                match (&projection.head, &resident.output) {
+                    (
+                        ProjectionPorts::Packed { weight, scale, .. },
+                        ResidentOutput::Packed(output),
+                    ) => {
+                        fixed.push((weight, output.tensor()));
+                        fixed.push((scale, output.scale().unwrap_or(&absent_scale)));
+                    }
+                    (
+                        ProjectionPorts::Progressive { planes: ports, .. },
+                        ResidentOutput::Progressive(planes),
+                    ) => {
+                        for (plane, port) in ports {
+                            fixed.push((port, planes.plane(*plane).tensor()));
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "the readout graph's head differs from the resident head".into(),
+                        );
                     }
                 }
-                _ => return Err("the readout graph's head differs from the resident head".into()),
             }
-            if let Some(taps) = &graph.taps {
+            if let PreparedFeatureInputs::Taps(taps) = &graph.feature_inputs {
                 let fusion = resident
                     .fusion
                     .as_ref()
@@ -813,7 +886,7 @@ impl PreparedTargetReadoutGraphs {
                 (*fuses, *class),
                 graph
                     .plan
-                    .bind_static(&fixed)
+                    .bind_static(charges, &fixed)
                     .map_err(|error| format!("readout graph class {class:?}: {error}"))?,
             );
         }
@@ -871,6 +944,16 @@ pub(crate) struct ShapingPorts {
 }
 
 impl PreparedTargetReadoutGraph {
+    /// The decoder's final hidden rows and norm, present when the feature
+    /// source is the decoder output or the class projects.
+    pub(crate) fn final_rows(&self) -> Option<&FinalRowPorts> {
+        match (&self.feature_inputs, &self.projection) {
+            (PreparedFeatureInputs::Output(rows), _) => Some(rows),
+            (_, Some(projection)) => Some(&projection.final_rows),
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         device: &Device,
@@ -881,8 +964,14 @@ impl PreparedTargetReadoutGraph {
         source: FeatureSource<'_>,
         class: ReadoutClass,
         export: bool,
+        token_rows: bool,
         layout: &NativeGraphLayout,
     ) -> Result<Self, String> {
+        let token_copy = match (token_rows, &target.token_copy) {
+            (true, Some(copy)) => Some(copy),
+            (false, _) => None,
+            (true, None) => return Err("a readout exporting token rows has no token row copy".into()),
+        };
         let entries = match (source, &target.taps) {
             (FeatureSource::Residual { .. }, _) => FeatureEntries::Residual(
                 target
@@ -899,7 +988,7 @@ impl PreparedTargetReadoutGraph {
                 return Err("a tapped readout has no tap entries".into());
             }
         };
-        let (mut graph, final_rows, out_rows, features, taps, residual) = feature_topology(
+        let mut prefix = feature_topology(
             device.native_graph_with_layout(layout),
             entries,
             geometry,
@@ -908,15 +997,13 @@ impl PreparedTargetReadoutGraph {
             class,
         )
         .map_err(error)?;
-        let mut head = None;
-        let mut logit_rows = None;
-        let mut logits = None;
-        let mut selection = None;
-        let mut selected = None;
-        if class.kind != ReadoutKind::Features {
-            let rows = final_rows
-                .as_ref()
-                .ok_or("a projecting readout has no final rows")?;
+        let (graph, projection) = if class.kind != ReadoutKind::Features {
+            let final_rows = match &prefix.inputs {
+                PreparedFeatureInputs::Output(rows) => rows.clone(),
+                PreparedFeatureInputs::Residual(_) | PreparedFeatureInputs::Taps(_) => {
+                    final_row_ports(&mut prefix.graph, geometry, norm_plan, class).map_err(error)?
+                }
+            };
             let (packed, progressive) = match &target.readout.head {
                 ReadoutHeadKernels::Packed { head, .. } => (Some(head), None),
                 ReadoutHeadKernels::Qualified {
@@ -951,51 +1038,39 @@ impl PreparedTargetReadoutGraph {
                 }
             };
             let projected = head_topology(
-                graph,
+                prefix.graph,
                 entries,
                 (&target.shape, &target.sample),
+                token_copy,
                 geometry,
                 (stored, weights),
                 class,
                 export,
-                rows,
+                final_rows,
             )
             .map_err(error)?;
-            graph = projected.graph;
-            head = Some(projected.head);
-            logit_rows = Some(projected.rows);
-            logits = projected.logits;
-            selection = projected.selection;
-            selected = projected.selected;
-        }
+            (projected.graph, Some(projected.projection))
+        } else {
+            (prefix.graph, None)
+        };
         let plan = graph.seal().map_err(error)?;
         Ok(Self {
             plan,
-            final_rows,
-            taps,
-            residual,
-            head,
-            out_rows,
-            logit_rows,
-            selection,
-            features,
-            logits,
-            selected,
+            feature_inputs: prefix.inputs,
+            out_rows: prefix.out_rows,
+            features: prefix.features,
+            projection,
         })
     }
 }
 
-/// The ports and exported features of a readout's feature prefix. The final
-/// hidden rows and norm are absent when the class reads neither (tapped
-/// features without a projection).
-type FeaturePrefix<G> = (
-    G,
-    Option<FinalRowPorts>,
-    NativePort,
-    WorkflowTensor,
-    Option<ReadoutTapPorts>,
-    Option<NativePort>,
-);
+/// The ports and exported features of a readout's feature prefix.
+struct FeaturePrefix<G> {
+    graph: G,
+    inputs: PreparedFeatureInputs,
+    out_rows: NativePort,
+    features: WorkflowTensor,
+}
 
 /// The decoder's final hidden rows (bound per run) and final norm.
 #[derive(Clone)]
@@ -1012,15 +1087,13 @@ fn final_row_ports<G: GraphDraft>(
 ) -> Result<FinalRowPorts, GraphError> {
     let form = InputForm::exit(geometry);
     Ok(FinalRowPorts {
-        hidden: graph.port_with_class_extent(
+        hidden: graph.port(
             Element::f32(),
             &[class.rows, form.parts * geometry.hidden],
-            0,
-            "M",
         )?,
         // An absent norm (`NM = 0`) is an empty port.
         norm: match norm_plan {
-            Some(norm) => graph.port(norm.resident, &norm.shape)?,
+            Some(norm) => graph.weight_port(norm.resident, &norm.shape)?,
             None => graph.port(norm_element(None), &[0])?,
         },
     })
@@ -1044,11 +1117,9 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
         parts,
         normalized,
     ];
-    let mut residual = None;
-    let (final_rows, out_rows, features, taps) = match (entries, source) {
+    let (inputs, out_rows, features) = match (entries, source) {
         (FeatureEntries::Residual(entry), FeatureSource::Residual { width }) => {
-            let port =
-                graph.port_with_class_extent(Element::f32(), &[class.rows, width], 0, "M")?;
+            let port = graph.port(Element::f32(), &[class.rows, width])?;
             let dims = [("M", class.rows), ("O", class.outputs), ("D", width)];
             let out_rows = graph.input_for(entry, "out_rows", &dims)?;
             let features = graph
@@ -1061,11 +1132,7 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                     },
                 )?
                 .value;
-            residual = Some(port);
-            let final_rows = (class.kind != ReadoutKind::Features)
-                .then(|| final_row_ports(&mut graph, geometry, norm_plan, class))
-                .transpose()?;
-            (final_rows, out_rows, features, None)
+            (PreparedFeatureInputs::Residual(port), out_rows, features)
         }
         (FeatureEntries::Output(entry), FeatureSource::Output) => {
             let final_rows = final_row_ports(&mut graph, geometry, norm_plan, class)?;
@@ -1088,7 +1155,7 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                     },
                 )?
                 .value;
-            (Some(final_rows), out_rows, features, None)
+            (PreparedFeatureInputs::Output(final_rows), out_rows, features)
         }
         (FeatureEntries::Taps { fusion, features }, FeatureSource::Taps { fusion: plan }) => {
             let [_, width] = plan.shape[..] else {
@@ -1098,8 +1165,8 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                 magnitude_family_contracts::ActivationDType::F16 => Element::f16(),
                 magnitude_family_contracts::ActivationDType::BF16 => Element::bf16(),
             };
-            let taps = graph.port_with_class_extent(activation, &[class.rows, width], 0, "M")?;
-            let weight = graph.port(plan.resident, &plan.shape)?;
+            let taps = graph.port(activation, &[class.rows, width])?;
+            let weight = graph.weight_port(plan.resident, &plan.shape)?;
             // The fusion's resident second-level scale, or an absent scale.
             let scale_extent = plan.scale_extent();
             let fusion_scale = graph.port(Element::f32(), &[scale_extent])?;
@@ -1107,7 +1174,7 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
             let fusion_bound = graph.port(Element::f32(), &[plan.bound])?;
             let fused = graph
                 .enqueue::<project_rows::Entry>(
-                    fusion,
+                    G::pick(fusion, &Dim::from(class.rows)),
                     &[
                         ("M", class.rows),
                         ("G", 1),
@@ -1135,31 +1202,32 @@ fn feature_topology<'a, G: GraphDraft + 'a>(
                     },
                 )?
                 .value;
-            // A projecting class reads the final rows after the features.
-            let final_rows = (class.kind != ReadoutKind::Features)
-                .then(|| final_row_ports(&mut graph, geometry, norm_plan, class))
-                .transpose()?;
             (
-                final_rows,
-                out_rows,
-                conditioning,
-                Some(ReadoutTapPorts {
+                PreparedFeatureInputs::Taps(ReadoutTapPorts {
                     taps,
                     fusion: weight,
                     fusion_scale,
                     fusion_bound,
                 }),
+                out_rows,
+                conditioning,
             )
         }
         _ => return Err("readout feature entries disagree with their source".into()),
     };
     graph.export(&features)?;
-    Ok((graph, final_rows, out_rows, features, taps, residual))
+    Ok(FeaturePrefix {
+        graph,
+        inputs,
+        out_rows,
+        features,
+    })
 }
 
-/// The head entries of a readout graph, by its head plans.
+/// The head entries of a readout graph, by its head plans; the packed
+/// projection's by row range.
 enum HeadEntries<'a, G: GraphDraft + 'a> {
-    Packed(G::Binding<'a, readout_head_rows::Entry>),
+    Packed(G::Ranged<'a, readout_head_rows::Entry>),
     Progressive {
         top: G::Binding<'a, readout_top_rows::Entry>,
         refine: G::Binding<'a, readout_refine_rows::Entry>,
@@ -1214,9 +1282,11 @@ pub(crate) enum ReadoutInput<'p> {
     },
 }
 
+/// A vocabulary projection's entries; a packed projection's by the range of
+/// the rows it projects.
 pub(crate) enum ProjectionEntries<'a, G: GraphDraft + 'a> {
-    RawPacked(G::Binding<'a, readout_head_rows::Entry>),
-    PreparedPacked(G::Binding<'a, readout_project_rows::Entry>),
+    RawPacked(G::Ranged<'a, readout_head_rows::Entry>),
+    PreparedPacked(G::Ranged<'a, readout_project_rows::Entry>),
     Progressive(ProgressiveEntries<'a, G>),
     Qualified {
         packed: Box<ProjectionEntries<'a, G>>,
@@ -1236,7 +1306,7 @@ impl<'a, G: GraphDraft + 'a> ProjectionEntries<'a, G> {
     ) -> Result<NativePort, GraphError> {
         match (self, ports) {
             (Self::RawPacked(entry), ProjectionPorts::Packed { .. }) => {
-                graph.input_for::<readout_head_rows::Entry>(*entry, "out_rows", dimensions)
+                graph.input_for::<readout_head_rows::Entry>(G::first(*entry), "out_rows", dimensions)
             }
             (Self::Qualified { packed, .. }, ProjectionPorts::Packed { .. }) => {
                 packed.raw_out_rows(graph, ports, dimensions)
@@ -1342,10 +1412,12 @@ impl CheckedProjectionEntries {
             }
         }
     }
-    pub(crate) fn entries(&self) -> ProjectionEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> ProjectionEntries<'_, G> {
         match self {
-            Self::RawPacked(elements) => ProjectionEntries::RawPacked(&elements[..]),
-            Self::PreparedPacked(elements) => ProjectionEntries::PreparedPacked(&elements[..]),
+            Self::RawPacked(elements) => ProjectionEntries::RawPacked(G::bind_ranged(&elements[..])),
+            Self::PreparedPacked(elements) => ProjectionEntries::PreparedPacked(G::bind_ranged(&elements[..])),
             Self::Qualified {
                 packed,
                 normalized,
@@ -1353,10 +1425,10 @@ impl CheckedProjectionEntries {
             } => ProjectionEntries::Qualified {
                 packed: Box::new(packed.entries()),
                 progressive: ProgressiveEntries {
-                    top: &normalized[..],
-                    refine: &activation[..],
-                    exact: &activation[..],
-                    planes: &normalized[..],
+                    top: G::bind(&normalized[..]),
+                    refine: G::bind(&activation[..]),
+                    exact: G::bind(&activation[..]),
+                    planes: G::bind(&normalized[..]),
                 },
             },
         }
@@ -1441,6 +1513,8 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
             ProjectionPorts::Packed { weight, scale, scale_extent }) => {
             if !geometry.columns.equals(&geometry.vocabulary) { return Err("raw packed full projection columns disagree with its table".into()); }
             let [parts, normalized] = form.dimensions(geometry.hidden.clone());
+            // A projection's kernel is the range of the rows it projects.
+            let entry = G::pick(entry, &geometry.projected);
             let dims = [("M", geometry.rows), ("O", geometry.projected), ("V", geometry.vocabulary),
                 ("D", geometry.hidden), parts, normalized, ("WS", scale_extent.clone())];
             Ok(Readout { logits: graph.enqueue(entry, &dims, readout_head_rows::WorkflowArgs {
@@ -1450,6 +1524,7 @@ pub(crate) fn project_readout<'a, G: GraphDraft + 'a>(
         }
         (ReadoutInput::PreparedFeatures { features, canonical_rows }, ProjectionEntries::PreparedPacked(entry),
             ProjectionPorts::Packed { weight, scale, scale_extent }) => {
+            let entry = G::pick(entry, &geometry.projected);
             let operands = [geometry.projected.clone(), Dim::from(u64::from(canonical_rows.is_some())), geometry.columns.clone()];
             let empty = if canonical_rows.is_none() {
                 let constant = crate::programs::native_constants::GraphConstant::i32(graph, &[])?;
@@ -1631,13 +1706,7 @@ pub(crate) fn progressive_projection<'a, G: GraphDraft + 'a>(
 /// A projecting readout's head and selection suffix.
 struct Projected<G> {
     graph: G,
-    head: ProjectionPorts,
-    /// Hidden rows of the projected outputs.
-    rows: NativePort,
-    /// The logits, exported by a diagnostic load (`export`).
-    logits: Option<WorkflowTensor>,
-    selection: Option<SelectionPorts>,
-    selected: Option<WorkflowTensor>,
+    projection: PreparedProjection,
 }
 
 /// The projection of the class's projected rows (the head as placed, or a
@@ -1653,15 +1722,16 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         G::Binding<'a, shape_rows::Entry>,
         G::Binding<'a, sample_rows::Entry>,
     ),
+    token_copy: Option<G::Binding<'a, selection_notice::Entry>>,
     geometry: &Decoder,
     (plans, weights): (StoredHead, &(impl PlannedWeights + ?Sized)),
     class: ReadoutClass,
     export: bool,
-    final_rows: &FinalRowPorts,
+    final_rows: FinalRowPorts,
 ) -> Result<Projected<G>, GraphError> {
     let (hidden, norm) = (&final_rows.hidden, &final_rows.norm);
     let epsilon = Argument::from(readout_epsilon(geometry)?);
-    let vocabulary = Dim::from(geometry.vocabulary);
+    let vocabulary = Dim::from(geometry.active_vocabulary());
     let width = Dim::from(geometry.hidden);
     let (rows_dim, projected, selected) = (
         Dim::from(class.rows),
@@ -1695,7 +1765,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         {
             dimensions.push(("WS", scale_extent.clone()));
             (
-                graph.input_for(entry, "out_rows", &dimensions)?,
+                graph.input_for(G::first(entry), "out_rows", &dimensions)?,
                 ProjectionEntries::RawPacked(entry),
             )
         }
@@ -1755,11 +1825,13 @@ fn head_topology<'a, G: GraphDraft + 'a>(
     let ReadoutKind::Selection { shaped, .. } = class.kind else {
         return Ok(Projected {
             graph,
-            head,
-            rows,
-            logits: exported,
-            selection: None,
-            selected: None,
+            projection: PreparedProjection {
+                final_rows,
+                head,
+                logit_rows: rows,
+                logits: exported,
+                selection: None,
+            },
         });
     };
     let inputs = match certified {
@@ -1783,15 +1855,38 @@ fn head_topology<'a, G: GraphDraft + 'a>(
         inputs,
         result.tensor_mut().into(),
     )?;
+    // The step's token rows, copied out of the bound rows so they are held
+    // as long as the selection is.
+    let token_rows = match token_copy {
+        None => None,
+        Some(entry) => {
+            let rows = Dim::from(class.rows);
+            let tokens = graph.port(Element::i32(), &[class.rows, 2])?;
+            let mut copied = graph.local_for(entry, "notice", &[("M", &rows)])?;
+            graph.enqueue::<selection_notice::Entry>(
+                entry,
+                &[("M", &rows)],
+                selection_notice::WorkflowArgs { selection: tokens.tensor().into(), notice: copied.tensor_mut().into() },
+            )?;
+            graph.export(copied.tensor())?;
+            Some(TokenRowPorts { tokens, rows: copied.tensor().clone() })
+        }
+    };
     graph.export(result.tensor())?;
     let selected = result.tensor().clone();
     Ok(Projected {
         graph,
-        head,
-        rows,
-        logits: exported,
-        selection: Some(ports),
-        selected: Some(selected),
+        projection: PreparedProjection {
+            final_rows,
+            head,
+            logit_rows: rows,
+            logits: exported,
+            selection: Some(PreparedSelection {
+                ports,
+                selected,
+                token_rows,
+            }),
+        },
     })
 }
 
@@ -1800,6 +1895,7 @@ fn head_topology<'a, G: GraphDraft + 'a>(
 pub(crate) fn readout_epsilon(geometry: &Decoder) -> Result<f32, String> {
     match &geometry.exit.norm {
         ExitNorm::Rms(norm) => Ok(norm.epsilon as f32),
+        ExitNorm::BlockAttention { norm, .. } => Ok(norm.epsilon as f32),
         // A low-rank exit site mixes the streams in the last block with its
         // norm, and the readout sums its partials and normalizes nothing; a
         // Sinkhorn exit's collapse the readout normalizes by the exit norm.
@@ -1821,7 +1917,7 @@ fn checked_readout_class_storage<W: PlannedWeights + ?Sized>(
     backend: BackendName,
     geometry: &Decoder,
     norm_plan: Option<&crate::WeightPlan>,
-    head: Option<(HeadPlans<'_>, &W)>,
+    head: (HeadPlans<'_>, &W),
     class: ReadoutClass,
     export: bool,
 ) -> Result<NativeGraphStorageBytes, GraphError> {
@@ -1832,20 +1928,18 @@ fn checked_readout_class_storage<W: PlannedWeights + ?Sized>(
         head,
         FeatureSource::Output,
         class,
-        export,
+        ReadoutExports { logits: export, token_rows: false },
     )?
     .seal()?)
 }
 
-fn checked_readout_class_draft<W: PlannedWeights + ?Sized>(
-    graph: NativeGraphMetadata,
+fn checked_feature_prefix<G: ElementBoundDraft>(
+    graph: G,
     geometry: &Decoder,
     norm_plan: Option<&crate::WeightPlan>,
-    head: Option<(HeadPlans<'_>, &W)>,
     source: FeatureSource<'_>,
     class: ReadoutClass,
-    export: bool,
-) -> Result<NativeGraphMetadata, GraphError> {
+) -> Result<FeaturePrefix<G>, GraphError> {
     let activation = match geometry.activation_dtype {
         magnitude_family_contracts::ActivationDType::F16 => Element::f16(),
         magnitude_family_contracts::ActivationDType::BF16 => Element::bf16(),
@@ -1863,20 +1957,40 @@ fn checked_readout_class_draft<W: PlannedWeights + ?Sized>(
     let tap_feature_elements = [("A", activation)];
     let residual_elements = [("A", Element::f32())];
     let entries = match source {
-        FeatureSource::Residual { .. } => FeatureEntries::Residual(&residual_elements[..]),
-        FeatureSource::Output => FeatureEntries::Output(&feature_elements[..]),
+        FeatureSource::Residual { .. } => FeatureEntries::Residual(G::bind(&residual_elements[..])),
+        FeatureSource::Output => FeatureEntries::Output(G::bind(&feature_elements[..])),
         FeatureSource::Taps { .. } => FeatureEntries::Taps {
-            fusion: &fusion_elements[..],
-            features: &tap_feature_elements[..],
+            fusion: G::bind_ranged(&fusion_elements[..]),
+            features: G::bind(&tap_feature_elements[..]),
         },
     };
-    let (graph, final_rows, _, _, _, _) =
-        feature_topology(graph, entries, geometry, norm_plan, source, class)?;
+    feature_topology(graph, entries, geometry, norm_plan, source, class)
+}
+
+fn checked_readout_class_draft<G: ElementBoundDraft, W: PlannedWeights + ?Sized>(
+    graph: G,
+    geometry: &Decoder,
+    norm_plan: Option<&crate::WeightPlan>,
+    (head, weights): (HeadPlans<'_>, &W),
+    source: FeatureSource<'_>,
+    class: ReadoutClass,
+    ReadoutExports { logits: export, token_rows }: ReadoutExports,
+) -> Result<G, GraphError> {
+    let mut prefix = checked_feature_prefix(graph, geometry, norm_plan, source, class)?;
     if class.kind == ReadoutKind::Features {
-        return Ok(graph);
+        return Ok(prefix.graph);
     }
-    let rows = final_rows.ok_or("a projecting readout has no final rows")?;
-    let (head, weights) = head.ok_or("projected readout weight is absent")?;
+    let final_rows = match prefix.inputs {
+        PreparedFeatureInputs::Output(rows) => rows,
+        PreparedFeatureInputs::Residual(_) | PreparedFeatureInputs::Taps(_) => {
+            final_row_ports(&mut prefix.graph, geometry, norm_plan, class)?
+        }
+    };
+    let activation = match geometry.activation_dtype {
+        magnitude_family_contracts::ActivationDType::F16 => Element::f16(),
+        magnitude_family_contracts::ActivationDType::BF16 => Element::bf16(),
+    };
+    let norm = norm_element(norm_plan);
     let head = head.selected();
     let packed_elements = match head {
         StoredHead::Packed { weight, .. } => vec![("NW", norm), ("OW", weight), ("A", activation)],
@@ -1885,24 +1999,25 @@ fn checked_readout_class_draft<W: PlannedWeights + ?Sized>(
     let normed_elements = [("NW", norm), ("A", activation)];
     let level_elements = [("A", activation)];
     let entries = match head {
-        StoredHead::Packed { .. } => HeadEntries::Packed(&packed_elements[..]),
+        StoredHead::Packed { .. } => HeadEntries::Packed(G::bind_ranged(&packed_elements[..])),
         StoredHead::Progressive { .. } => HeadEntries::Progressive {
-            top: &normed_elements[..],
-            refine: &level_elements[..],
-            exact: &level_elements[..],
-            planes: &normed_elements[..],
+            top: G::bind(&normed_elements[..]),
+            refine: G::bind(&level_elements[..]),
+            exact: G::bind(&level_elements[..]),
+            planes: G::bind(&normed_elements[..]),
         },
     };
     let sample_elements: [(&str, Element); 0] = [];
     Ok(head_topology(
-        graph,
+        prefix.graph,
         entries,
-        (&sample_elements[..], &sample_elements[..]),
+        (G::bind(&sample_elements[..]), G::bind(&sample_elements[..])),
+        token_rows.then(|| G::bind(&sample_elements[..])),
         geometry,
         (head, weights),
         class,
         export,
-        &rows,
+        final_rows,
     )?
     .graph)
 }
@@ -1921,7 +2036,7 @@ pub(crate) fn checked_projected_graph_storage(
         backend,
         geometry,
         norm_plan,
-        Some((HeadPlans::of(load, WeightScope::Target)?, load)),
+        (HeadPlans::of(load, WeightScope::Target)?, load),
         ReadoutClass {
             rows,
             outputs,
@@ -1949,7 +2064,7 @@ pub(crate) fn checked_selection_graph_storage(
         backend,
         geometry,
         norm_plan,
-        Some((HeadPlans::of(load, WeightScope::Target)?, load)),
+        (HeadPlans::of(load, WeightScope::Target)?, load),
         ReadoutClass {
             rows,
             outputs,
@@ -1964,36 +2079,177 @@ pub(crate) fn checked_selection_graph_storage(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn checked_readout_family_storage(
     backend: BackendName,
     load: &ModelLoadPlan,
     geometry: &Decoder,
     limits: ResourceLimits,
 ) -> Result<NativeGraphStorageBytes, GraphError> {
-    let ((family, _), _) = checked_readout_storage(backend, load, geometry, limits)?;
+    let (family, _) = checked_readout_storage(backend, load, geometry, limits)?;
     Ok(family)
 }
 
 /// The readout family's storage ([`checked_readout_family_storage`]) and
-/// what its graphs hold ([`readout_graphs`]), and its chunk family's: the
-/// most of a prompt chunk's classes ([`chunk_holds`]), whose slots a prompt
-/// group's class grows; none of a load whose readout has no such class.
+/// what its graphs hold ([`readout_graphs`]): what a load commits of its
+/// readout. A prompt chunk's family is charged by the class a group claims
+/// as it opens, from the pools themselves, never here.
+#[cfg(test)]
 pub(crate) fn checked_readout_storage(
     backend: BackendName,
     load: &ModelLoadPlan,
     geometry: &Decoder,
     limits: ResourceLimits,
-) -> Result<((NativeGraphStorageBytes, LaunchGraphs), Option<(NativeGraphStorageBytes, LaunchGraphs)>), GraphError> {
+) -> Result<(NativeGraphStorageBytes, LaunchGraphs), GraphError> {
+    let (storage, graphs, _) = checked_readout_storage_with_census(backend, load, geometry, limits)?;
+    Ok((storage, graphs))
+}
+
+pub(crate) fn checked_readout_storage_with_census(
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    geometry: &Decoder,
+    limits: ResourceLimits,
+) -> Result<(NativeGraphStorageBytes, LaunchGraphs, super::sizing::ReadoutSizingCensus), GraphError> {
     let norm = target_readout_norm(load, geometry)?;
     let head = HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)?;
-    let (regimes, classes) = load_readout_regimes::<seismic::NativeGraphOutline>(backend, load, geometry, norm, head, limits)?;
-    let most = |layouts: &mut dyn Iterator<Item = &seismic::NativeGraphOutline>| {
+    let (regimes, classes, _) = load_readout_sizing_regimes(backend, load, geometry, norm, head, limits)?;
+    summarize_readout_regimes(&regimes, &classes, limits)
+}
+
+/// Certify `load`'s readout family alongside its drafter-free target readout
+/// family (`FeatureSource::Output`, `token_rows: false`) in one pass, reusing
+/// any un-fused regimes already certified for `load`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn checked_readout_storage_with_undrafted(
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    geometry: &Decoder,
+    limits: ResourceLimits,
+) -> Result<
+    (
+        (NativeGraphStorageBytes, LaunchGraphs, super::sizing::ReadoutSizingCensus),
+        (NativeGraphStorageBytes, LaunchGraphs, super::sizing::ReadoutSizingCensus),
+    ),
+    GraphError,
+> {
+    let norm = target_readout_norm(load, geometry)?;
+    let head = HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)?;
+    let qualified = qualified_readout_classes(limits, head)?;
+    let (mut regimes, mut classes): (BTreeMap<SourcedRegime, SizingOutline>, Vec<_>) =
+        (BTreeMap::new(), Vec::new());
+    for source in readout_sources(load) {
+        let source_classes = source.classes(qualified.clone());
+        let (certified, _) = certify_readout_sizing_regimes(
+            backend,
+            geometry,
+            norm,
+            (head, load),
+            source,
+            &source_classes,
+            limits,
+        )?;
+        regimes.extend(
+            certified
+                .into_iter()
+                .map(|(regime, outline)| ((source.fuses, regime), outline)),
+        );
+        classes.extend(source_classes.into_iter().map(|class| (source, class)));
+    }
+    let drafted = summarize_readout_regimes(&regimes, &classes, limits)?;
+    let own = ReadoutSource::whole(FeatureSource::of(load), load.chains_front());
+    let plain_source = ReadoutSource::whole(FeatureSource::Output, false);
+    let undrafted = if matches!(own.features, FeatureSource::Output) && !own.token_rows {
+        drafted.clone()
+    } else if own.fuses && !own.token_rows {
+        let mut plain_regimes: BTreeMap<SourcedRegime, SizingOutline> = regimes
+            .into_iter()
+            .filter(|((fuses, _), _)| !*fuses)
+            .collect();
+        let features_classes: Vec<ReadoutClass> = qualified
+            .iter()
+            .copied()
+            .filter(|class| class.kind == ReadoutKind::Features)
+            .collect();
+        if !features_classes.is_empty() {
+            let (certified, _) = certify_readout_sizing_regimes(
+                backend,
+                geometry,
+                norm,
+                (head, load),
+                plain_source,
+                &features_classes,
+                limits,
+            )?;
+            plain_regimes.extend(
+                certified
+                    .into_iter()
+                    .map(|(regime, outline)| ((false, regime), outline)),
+            );
+        }
+        let plain_classes: Vec<(ReadoutSource<'_>, ReadoutClass)> = qualified
+            .into_iter()
+            .map(|class| (plain_source, class))
+            .collect();
+        summarize_readout_regimes(&plain_regimes, &plain_classes, limits)?
+    } else {
+        let (certified, _) = certify_readout_sizing_regimes(
+            backend,
+            geometry,
+            norm,
+            (head, load),
+            plain_source,
+            &qualified,
+            limits,
+        )?;
+        let plain_regimes: BTreeMap<SourcedRegime, SizingOutline> = certified
+            .into_iter()
+            .map(|(regime, outline)| ((false, regime), outline))
+            .collect();
+        let plain_classes: Vec<(ReadoutSource<'_>, ReadoutClass)> = qualified
+            .into_iter()
+            .map(|class| (plain_source, class))
+            .collect();
+        summarize_readout_regimes(&plain_regimes, &plain_classes, limits)?
+    };
+    Ok((drafted, undrafted))
+}
+
+fn summarize_readout_regimes(
+    regimes: &BTreeMap<SourcedRegime, SizingOutline>,
+    classes: &[(ReadoutSource<'_>, ReadoutClass)],
+    limits: ResourceLimits,
+) -> Result<(NativeGraphStorageBytes, LaunchGraphs, super::sizing::ReadoutSizingCensus), GraphError> {
+    let most = |layouts: &mut dyn Iterator<Item = &SizingOutline>| {
         layouts.map(Certified::storage_bytes).reduce(NativeGraphStorageBytes::most)
     };
     let family = most(&mut regimes.values()).ok_or("readout graph family has no classes")?;
-    let chunk = most(&mut regimes.iter().filter(|((_, (_, _, chunk)), _)| *chunk).map(|(_, layout)| layout));
-    let chunk = chunk.map(|chunk| Ok::<_, GraphError>((chunk, readout_graphs(&regimes, &classes, limits, true)?))).transpose()?;
-    Ok(((family, readout_graphs(&regimes, &classes, limits, false)?), chunk))
+    let mut census = super::sizing::ReadoutSizingCensus::default();
+    for outline in regimes.values() {
+        census.kernels.extend(outline.kernels().iter().cloned());
+    }
+    // Plain decode readout calls: un-fused, non-chunk, unshaped uncertified selection
+    // (the canonical full-projection selection readout: features + head + sample).
+    let decode_outline = regimes
+        .iter()
+        .find_map(|(&(fuses, (kind, _, chunk)), outline)| {
+            (!fuses
+                && !chunk
+                && kind == ReadoutKind::Selection { shaped: false, certified: false })
+            .then_some(outline)
+        })
+        .or_else(|| {
+            regimes.iter().find_map(|(&(fuses, (kind, _, chunk)), outline)| {
+                (!fuses && !chunk && matches!(kind, ReadoutKind::Selection { shaped: false, .. }))
+                    .then_some(outline)
+            })
+        })
+        .or_else(|| regimes.get(&(false, (ReadoutKind::Logits, 0, false))));
+    if let Some(outline) = decode_outline {
+        census.decode_calls = outline.launches().to_vec();
+    }
+    let graphs = readout_graphs(regimes, classes, limits, false)?;
+    Ok((family, graphs, census))
 }
 
 /// A readout regime of one of a load's sources: whether that source fuses a
@@ -2002,11 +2258,41 @@ pub(crate) fn checked_readout_storage(
 /// family, each certified, sealed and charged as its own.
 type SourcedRegime = (bool, ReadoutRegime);
 
+/// Structural sizing key for readout assessment: `(kind, chunk)`.
+///
+/// Collapses `selected` out of [`ReadoutRegime`] during [`SizingOutline`]
+/// assessment. Invariance proof (from [`checked_readout_class_draft`]):
+/// - `feature_topology` depends only on `source`, `kind != Features`, `rows`
+///   (`M`), and `outputs` (`O`); it never inspects `selected`.
+/// - `head_topology` (and `project_readout` / `progressive_projection` /
+///   `sample`) branches only on `head`, `kind` (`Features` / `Logits` /
+///   `Selection { shaped, certified }`), `export`, and `token_rows`. Within a
+///   `(source, kind, chunk)` group, every `selected` value produces the exact
+///   same port list, node list, entry bindings, operand links, `plan_heap`,
+///   `bound_heap`, `recorded` (`GraphCensus`), `CompiledStoragePlan` topology,
+///   and deduplicated `KernelRequest` set (none of `M`, `O`, or `Sx` is a
+///   static kernel dimension).
+/// - `selected` varies only the dynamic row dimensions `"M"` of `sample_rows`
+///   (ports `mask`, `constrained`, `draws`, `result` and node), `"Sx"` of
+///   `shape_rows` when `shaped` (ports `params`, `history` and node), and `"O"`
+///   of projecting/certifying entries when `projected == selected`. All port,
+///   result, and scratch byte formulas of readout entries are monotonically
+///   non-decreasing in `(rows, outputs, projected, selected)`, and the
+///   componentwise maximum `(max_rows, max_outputs, max_projected,
+///   max_selected)` is itself an admitted class in the largest-`selected`
+///   regime, so certifying one `SizingDraft` over all slices in `(kind, chunk)`
+///   yields the exact `NativeGraphStorageBytes::most` over its unrolled
+///   `selected` regimes.
+/// - Drafting the group's template from its smallest `selected` matches the
+///   first [`ReadoutRegime`] in `BTreeMap` order, preserving
+///   [`super::sizing::ReadoutSizingCensus::decode_calls`] bit-for-bit.
+/// - [`readout_graphs_by`] still enumerates one [`LaunchedGraph`] per
+///   [`SourcedRegime`] `(fuses, (kind, selected, chunk))`, reading the
+///   `selected`-invariant `recorded` census from `(fuses, (kind, chunk))`.
 /// Every regime `load`'s readout certifies, from each of its sources
 /// ([`readout_sources`]), with every class it prepares by its source: the
 /// one account of a load's readout graphs, for the sealer
-/// (`PreparedTargetReadoutGraphs::prepare`) and the planner's charge
-/// ([`checked_readout_storage`]) alike.
+/// (`PreparedTargetReadoutGraphs::prepare`).
 fn load_readout_regimes<'p, L: Certified>(
     backend: BackendName,
     load: &'p ModelLoadPlan,
@@ -2018,14 +2304,60 @@ fn load_readout_regimes<'p, L: Certified>(
     let qualified = qualified_readout_classes(limits, head)?;
     let (mut regimes, mut classes) = (BTreeMap::new(), Vec::new());
     for source in readout_sources(load) {
+        let source_classes = source.classes(qualified.clone());
         regimes.extend(
-            certify_readout_regimes(backend, geometry, norm, (head, load), source, limits)?
-                .into_iter()
-                .map(|(regime, layout)| ((source.fuses, regime), layout)),
+            certify_readout_regimes_by::<ReadoutRegime, L>(
+                backend,
+                geometry,
+                norm,
+                (head, load),
+                source,
+                &source_classes,
+                limits,
+                readout_regime,
+            )?
+            .into_iter()
+            .map(|(regime, layout)| ((source.fuses, regime), layout)),
         );
-        classes.extend(source.classes(qualified.clone()).into_iter().map(|class| (source, class)));
+        classes.extend(source_classes.into_iter().map(|class| (source, class)));
     }
     Ok((regimes, classes))
+}
+
+/// Collapsed [`SizingOutline`] certification for [`checked_readout_storage_with_census`],
+/// drafting one [`SizingDraft`] per [`ReadoutSizingKey`] `(kind, chunk)` and
+/// certifying each distinct [`ReadoutRegime`] within it via `certify_each` so
+/// per-regime launch guards come directly from the compiled contract.
+fn load_readout_sizing_regimes<'p>(
+    backend: BackendName,
+    load: &'p ModelLoadPlan,
+    geometry: &Decoder,
+    norm: Option<&crate::WeightPlan>,
+    head: HeadPlans<'_>,
+    limits: ResourceLimits,
+) -> Result<(BTreeMap<SourcedRegime, SizingOutline>, Vec<(ReadoutSource<'p>, ReadoutClass)>, usize), GraphError> {
+    let qualified = qualified_readout_classes(limits, head)?;
+    let (mut regimes, mut classes, mut drafts) = (BTreeMap::new(), Vec::new(), 0usize);
+    for source in readout_sources(load) {
+        let source_classes = source.classes(qualified.clone());
+        let (certified, count) = certify_readout_sizing_regimes(
+            backend,
+            geometry,
+            norm,
+            (head, load),
+            source,
+            &source_classes,
+            limits,
+        )?;
+        drafts += count;
+        regimes.extend(
+            certified
+                .into_iter()
+                .map(|(regime, outline)| ((source.fuses, regime), outline)),
+        );
+        classes.extend(source_classes.into_iter().map(|class| (source, class)));
+    }
+    Ok((regimes, classes, drafts))
 }
 
 /// The structure a readout class selects: its kind; for a selection, the
@@ -2053,6 +2385,16 @@ fn readout_graphs(
     limits: ResourceLimits,
     chunk: bool,
 ) -> Result<LaunchGraphs, GraphError> {
+    readout_graphs_by(regimes, classes, limits, chunk, |regime| regime)
+}
+
+fn readout_graphs_by<K: Ord>(
+    regimes: &BTreeMap<K, impl Certified>,
+    classes: &[(ReadoutSource<'_>, ReadoutClass)],
+    limits: ResourceLimits,
+    chunk: bool,
+    key: impl Fn(SourcedRegime) -> K,
+) -> Result<LaunchGraphs, GraphError> {
     let mut decodes = BTreeMap::<SourcedRegime, bool>::new();
     for &(source, class) in classes.iter().filter(|(_, class)| !chunk || chunk_holds(class.projected)) {
         *decodes.entry((source.fuses, readout_regime(class))).or_default() |= readout_decodes(class, limits);
@@ -2060,11 +2402,11 @@ fn readout_graphs(
     let graphs = decodes
         .into_iter()
         .map(|(regime, decodes)| {
-            let layout = regimes.get(&regime).ok_or("readout class has no resource regime")?;
+            let layout = regimes.get(&key(regime)).ok_or("readout class has no resource regime")?;
             Ok(LaunchedGraph { graph: layout.storage_bytes().recorded, pinned_runs: u64::from(decodes), runs: 1 })
         })
         .collect::<Result<Vec<_>, GraphError>>()?;
-    Ok(LaunchGraphs::of(graphs, Vec::new()).ok_or("readout graph census overflows")?)
+    Ok(LaunchGraphs::of_serial(graphs).ok_or("readout graph census overflows")?)
 }
 
 fn readout_regime(class: ReadoutClass) -> ReadoutRegime {
@@ -2076,6 +2418,7 @@ fn readout_regime(class: ReadoutClass) -> ReadoutRegime {
 }
 
 /// The layouts of the classes a readout prepares from `source`, by regime.
+#[cfg(test)]
 fn certify_readout_regimes<L: Certified>(
     backend: BackendName,
     geometry: &Decoder,
@@ -2084,86 +2427,77 @@ fn certify_readout_regimes<L: Certified>(
     source: ReadoutSource<'_>,
     limits: ResourceLimits,
 ) -> Result<BTreeMap<ReadoutRegime, L>, GraphError> {
-    // The entry whose `O` is the class's feature outputs.
-    let features_entry = match source.features {
-        FeatureSource::Output => readout_features_rows::Entry::NAME,
-        FeatureSource::Taps { .. } | FeatureSource::Residual { .. } => feature_rows::Entry::NAME,
-    };
-    let mut regimes: BTreeMap<ReadoutRegime, Vec<ReadoutClass>> = BTreeMap::new();
-    // The entries whose `O` is the class's projected rows.
-    let projecting: &[&'static str] = match head {
-        HeadPlans::Packed { .. } => &[readout_head_rows::Entry::NAME],
-        HeadPlans::Qualified { .. } => &[readout_planes_rows::Entry::NAME],
-    };
-    let certifying = [
-        readout_top_rows::Entry::NAME,
-        readout_refine_rows::Entry::NAME,
-        readout_exact_rows::Entry::NAME,
-    ];
-    for class in source.classes(qualified_readout_classes(limits, head)?) {
-        regimes
-            .entry(readout_regime(class))
-            .or_default()
-            .push(class);
+    let source_classes = source.classes(qualified_readout_classes(limits, head)?);
+    certify_readout_regimes_by(
+        backend,
+        geometry,
+        norm,
+        (head, weights),
+        source,
+        &source_classes,
+        limits,
+        readout_regime,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_readout_sizing_regimes(
+    backend: BackendName,
+    geometry: &Decoder,
+    norm: Option<&crate::WeightPlan>,
+    (head, weights): (HeadPlans<'_>, &(impl PlannedWeights + ?Sized)),
+    source: ReadoutSource<'_>,
+    source_classes: &[ReadoutClass],
+    limits: ResourceLimits,
+) -> Result<(BTreeMap<ReadoutRegime, SizingOutline>, usize), GraphError> {
+    let out = certify_readout_regimes_by::<ReadoutRegime, SizingOutline>(
+        backend,
+        geometry,
+        norm,
+        (head, weights),
+        source,
+        source_classes,
+        limits,
+        readout_regime,
+    )?;
+    let draft_count = out.len();
+    Ok((out, draft_count))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn certify_readout_regimes_by<K: Ord, L: Certified>(
+    backend: BackendName,
+    geometry: &Decoder,
+    norm: Option<&crate::WeightPlan>,
+    (head, weights): (HeadPlans<'_>, &(impl PlannedWeights + ?Sized)),
+    source: ReadoutSource<'_>,
+    source_classes: &[ReadoutClass],
+    limits: ResourceLimits,
+    key: impl Fn(ReadoutClass) -> K,
+) -> Result<BTreeMap<K, L>, GraphError> {
+    let mut regimes: BTreeMap<K, Vec<ReadoutClass>> = BTreeMap::new();
+    for &class in source_classes {
+        regimes.entry(key(class)).or_default().push(class);
     }
+    let exports = ReadoutExports {
+        logits: exports_logits(limits),
+        token_rows: source.token_rows,
+    };
     regimes
         .into_iter()
         .map(|(regime, classes)| {
-            let (kind, selected, _) = regime;
-            let largest = |field: fn(&ReadoutClass) -> u64| {
-                classes
-                    .iter()
-                    .map(field)
-                    .max()
-                    .expect("a regime holds a class")
-            };
-            let template = ReadoutClass {
-                rows: largest(|class| class.rows),
-                outputs: largest(|class| class.outputs),
-                projected: largest(|class| class.projected),
-                selected,
-                kind,
-            };
-            let slices = classes
-                .iter()
-                .map(|class| {
-                    let slice = NativeGraphClassSlice::new()
-                        .dimension("M", [class.rows])
-                        .scoped(features_entry, "O", [class.outputs]);
-                    let scoped = |slice: NativeGraphClassSlice, entries: &[&'static str]| {
-                        entries.iter().fold(slice, |slice, entry| {
-                            slice.scoped(entry, "O", [class.projected])
-                        })
-                    };
-                    match class.kind {
-                        ReadoutKind::Features => slice,
-                        ReadoutKind::Logits => scoped(slice, projecting),
-                        ReadoutKind::Selection {
-                            certified: true, ..
-                        } => scoped(slice, &certifying).scoped(
-                            sample_rows::Entry::NAME,
-                            "M",
-                            [class.selected],
-                        ),
-                        ReadoutKind::Selection { .. } => scoped(slice, projecting).scoped(
-                            sample_rows::Entry::NAME,
-                            "M",
-                            [class.selected],
-                        ),
-                    }
-                })
-                .collect::<Vec<_>>();
-            let layout = checked_readout_class_draft(
-                NativeGraphMetadata::new_template(backend),
-                geometry,
-                norm,
-                Some((head, weights)),
-                source.features,
-                template,
-                exports_logits(limits),
-            )?
-            .seal_template()
-            .and_then(|template| L::of(&template, &slices))?;
+            let (layout, _) = L::certify_group(backend, &classes, |draft, class| {
+                let draft = checked_readout_class_draft(
+                    draft,
+                    geometry,
+                    norm,
+                    (head, weights),
+                    source.features,
+                    class,
+                    exports,
+                )?;
+                Ok((draft, ()))
+            })?;
             Ok((regime, layout))
         })
         .collect()
@@ -2177,11 +2511,11 @@ pub(crate) fn checked_features_graph_storage(
     rows: u64,
     outputs: u64,
 ) -> Result<NativeGraphStorageBytes, GraphError> {
-    checked_readout_class_storage(
-        backend,
+    Ok(checked_feature_prefix(
+        NativeGraphMetadata::new(backend),
         geometry,
         norm_plan,
-        None::<(HeadPlans<'_>, &ModelLoadPlan)>,
+        FeatureSource::Output,
         ReadoutClass {
             rows,
             outputs,
@@ -2189,8 +2523,9 @@ pub(crate) fn checked_features_graph_storage(
             selected: 0,
             kind: ReadoutKind::Features,
         },
-        false,
-    )
+    )?
+    .graph
+    .seal()?)
 }
 
 /// The host-written selection inputs of `rows` selected rows: a sampler's
@@ -2405,9 +2740,6 @@ pub(crate) fn write_selection_rows(
     sources: &[usize],
     row_words: usize,
 ) -> Result<(), SubmitError> {
-    fn device(error: impl std::fmt::Display) -> SubmitError {
-        SubmitError::Device(DeviceError::Execution(error.to_string()))
-    }
     fn invalid(detail: &str) -> SubmitError {
         SubmitError::Invariant(InvariantError {
             context: "selection controls",
@@ -2423,7 +2755,7 @@ pub(crate) fn write_selection_rows(
             .collect::<Vec<_>>();
         active
             .write_input(&shaping.parameters, &parameters)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let history = sources
             .iter()
             .flat_map(|&source| batch.history[source])
@@ -2431,20 +2763,20 @@ pub(crate) fn write_selection_rows(
             .collect::<Vec<_>>();
         active
             .write_input(&shaping.history, &history)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
     }
     let draws = sources
         .iter()
         .flat_map(|&source| batch.draws[source])
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
-    active.write_input(&ports.draws, &draws).map_err(device)?;
+    active.write_input(&ports.draws, &draws).map_err(SubmitError::from)?;
     if let Some(temperature) = &ports.temperature {
         let divisors = sources
             .iter()
             .flat_map(|&source| score_divisor(batch.shaping[source][0]).to_le_bytes())
             .collect::<Vec<_>>();
-        active.write_input(temperature, &divisors).map_err(device)?;
+        active.write_input(temperature, &divisors).map_err(SubmitError::from)?;
     }
     let mask_rows = sources
         .iter()
@@ -2456,7 +2788,7 @@ pub(crate) fn write_selection_rows(
         .collect::<Vec<_>>();
     active
         .write_input(&ports.constrained, &constrained)
-        .map_err(device)?;
+        .map_err(SubmitError::from)?;
     if mask_rows.iter().all(|&mask_row| mask_row < 0) {
         return Ok(());
     }
@@ -2481,7 +2813,7 @@ pub(crate) fn write_selection_rows(
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect::<Vec<_>>();
-    active.write_input(&ports.mask, &bytes).map_err(device)
+    active.write_input(&ports.mask, &bytes).map_err(SubmitError::from)
 }
 
 #[cfg(test)]
@@ -2543,6 +2875,7 @@ mod resource_regime_tests {
         // over the planes' full pass.
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 2,
             max_drafting_slots: 2,
@@ -2581,10 +2914,10 @@ mod resource_regime_tests {
             NativeGraphMetadata::new(backend),
             &definition.decoder,
             norm,
-            Some((selecting, &load)),
+            (selecting, &load),
             FeatureSource::Output,
             uncertified,
-            false,
+            ReadoutExports { logits: false, token_rows: load.chains_front() },
         )
         .unwrap();
         // Top-p, and a repetition penalty, at a sampling temperature.
@@ -2640,7 +2973,7 @@ mod resource_regime_tests {
             // regime and its drafter-free one alike: every graph of both,
             // none of one in place of the other's.
             let fused = regimes(&tapped, readout_sources(&tapped)[0]);
-            let ((_, charged), _) = checked_readout_storage(backend, &tapped, &definition.decoder, LIMITS).unwrap();
+            let (_, charged) = checked_readout_storage(backend, &tapped, &definition.decoder, LIMITS).unwrap();
             let recorded = fused.values().chain(unfused.values()).map(|layout| layout.storage_bytes().recorded.graphs).sum::<u64>();
             assert_eq!(charged.union.graphs, recorded, "{backend:?}");
             assert!(unfused.keys().all(|(kind, ..)| *kind != ReadoutKind::Features), "{backend:?}");
@@ -2673,6 +3006,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let served = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -2760,7 +3094,7 @@ mod resource_regime_tests {
                     &definition.decoder,
                     norm,
                     (head, &load),
-                    ReadoutSource::whole(FeatureSource::Output),
+                    ReadoutSource::whole(FeatureSource::Output, load.chains_front()),
                     limits,
                 )
                 .unwrap();
@@ -2770,10 +3104,10 @@ mod resource_regime_tests {
                         NativeGraphMetadata::new(backend),
                         &definition.decoder,
                         norm,
-                        Some((head, &load)),
+                        (head, &load),
                         FeatureSource::Output,
                         class,
-                        exports_logits(limits),
+                        ReadoutExports { logits: exports_logits(limits), token_rows: load.chains_front() },
                     )
                     .unwrap()
                     .seal_with_layout(layout)
@@ -2803,6 +3137,7 @@ mod resource_regime_tests {
         output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
         let limits = ResourceLimits {
             max_launch_rows: 8,
+            max_prefill_rows: 8,
             max_launch_slots: 8,
             max_selected_rows: 4,
             max_drafting_slots: 4,
@@ -2856,7 +3191,7 @@ mod resource_regime_tests {
                 decoder,
                 None,
                 (head, &load),
-                ReadoutSource::whole(FeatureSource::Output),
+                ReadoutSource::whole(FeatureSource::Output, load.chains_front()),
                 limits,
             )
             .unwrap();
@@ -2868,10 +3203,10 @@ mod resource_regime_tests {
                     NativeGraphMetadata::new(backend),
                     decoder,
                     None,
-                    Some((head, &load)),
+                    (head, &load),
                     FeatureSource::Output,
                     class,
-                    false,
+                    ReadoutExports { logits: false, token_rows: load.chains_front() },
                 )
                 .unwrap()
                 .seal_with_layout(layout)
@@ -2886,6 +3221,7 @@ mod resource_regime_tests {
     fn a_served_readout_selects_within_the_bound_and_exports_no_logits() {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 32,
             max_drafting_slots: 32,
@@ -2942,6 +3278,181 @@ mod resource_regime_tests {
                 }
         )));
         assert!(diagnostic.iter().all(|class| class.projected <= 64));
+    }
+
+    #[test]
+    fn readout_family_composition_matches_unrolled_bit_for_bit() {
+        let unrolled = |backend: BackendName,
+                        load: &ModelLoadPlan,
+                        geometry: &Decoder,
+                        limits: ResourceLimits| {
+            let norm = target_readout_norm(load, geometry).unwrap();
+            let head =
+                HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)
+                    .unwrap();
+            let (regimes, classes) =
+                load_readout_regimes::<SizingOutline>(backend, load, geometry, norm, head, limits)
+                    .unwrap();
+            let family = regimes
+                .values()
+                .map(Certified::storage_bytes)
+                .reduce(NativeGraphStorageBytes::most)
+                .unwrap();
+            let mut census = crate::programs::graph::sizing::ReadoutSizingCensus::default();
+            for outline in regimes.values() {
+                census.kernels.extend(outline.kernels().iter().cloned());
+            }
+            let decode_outline = regimes
+                .iter()
+                .find(|(&(fuses, (kind, _, chunk)), _)| {
+                    !fuses
+                        && !chunk
+                        && matches!(
+                            kind,
+                            ReadoutKind::Selection {
+                                shaped: false,
+                                certified: false
+                            }
+                        )
+                })
+                .or_else(|| {
+                    regimes.iter().find(|(&(fuses, (kind, _, chunk)), _)| {
+                        !fuses && !chunk && matches!(kind, ReadoutKind::Selection { shaped: false, .. })
+                    })
+                })
+                .or_else(|| {
+                    regimes.iter().find(|(&(fuses, (kind, _, chunk)), _)| {
+                        !fuses && !chunk && matches!(kind, ReadoutKind::Logits)
+                    })
+                })
+                .map(|(_, outline)| outline);
+            if let Some(outline) = decode_outline {
+                census.decode_calls = outline.launches().to_vec();
+            }
+            let graphs = readout_graphs(&regimes, &classes, limits, false).unwrap();
+            (family, graphs, census, regimes.len())
+        };
+
+        let check = |label: &str,
+                     backend: BackendName,
+                     load: &ModelLoadPlan,
+                     geometry: &Decoder,
+                     limits: ResourceLimits| {
+            let (storage, graphs, census) =
+                checked_readout_storage_with_census(backend, load, geometry, limits).unwrap();
+            let (unrolled_storage, unrolled_graphs, unrolled_census, unrolled_count) =
+                unrolled(backend, load, geometry, limits);
+            let norm = target_readout_norm(load, geometry).unwrap();
+            let head =
+                HeadPlans::for_recipe(load, WeightScope::Target, WeightScope::Target, false)
+                    .unwrap();
+            let (_, _, draft_count) =
+                load_readout_sizing_regimes(backend, load, geometry, norm, head, limits).unwrap();
+            assert!(
+                draft_count < unrolled_count,
+                "{label} {backend:?}: expected collapsed drafts ({draft_count}) < unrolled ({unrolled_count})",
+            );
+            assert_eq!(storage, unrolled_storage, "{label} {backend:?} storage");
+            assert_eq!(graphs, unrolled_graphs, "{label} {backend:?} graphs");
+            assert_eq!(census, unrolled_census, "{label} {backend:?} census");
+        };
+
+        let served = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            max_launch_slots: 512,
+            max_selected_rows: 32,
+            max_drafting_slots: 32,
+            exported_logits_rows: 0,
+            max_images_per_request: 0,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let diagnostic = ResourceLimits {
+            exported_logits_rows: 64,
+            ..served
+        };
+
+        let definition = crate::planning::fixtures::fixture_definition();
+        let mut manifest = crate::planning::fixtures::fixture_manifest(&definition);
+        let output = manifest
+            .target
+            .tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == definition.decoder.exit.output.name)
+            .unwrap();
+        output.encoding = magnitude_artifacts::gguf::Encoding::Q8_0;
+        output.nbytes = output.shape.iter().product::<u64>() / 32 * 34;
+
+        let (tapped_definition, tapped_manifest) =
+            crate::planning::fixtures::separate_draft_fixture(false);
+
+        for backend in [
+            BackendName::Cpu,
+            BackendName::Metal,
+            BackendName::Cuda,
+            BackendName::Vulkan,
+        ] {
+            let layout = crate::planning::resident_layout(crate::ExecutionPath::Native, backend);
+            let packed = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                ComponentSelection {
+                    head: false,
+                    vision: false,
+                },
+                layout,
+                crate::PlannedMethod::Plain,
+                crate::planning::fixtures::LIMITS,
+            )
+            .unwrap();
+            for (tag, limits) in [("packed/served", served), ("packed/diagnostic", diagnostic)] {
+                check(tag, backend, &packed, &definition.decoder, limits);
+            }
+
+            if reads_progressive_heads(backend).unwrap() {
+                let qualified = packed
+                    .with_readout_candidates(&definition)
+                    .unwrap()
+                    .finalize_readout(&[crate::planning::ReadoutClassChoice {
+                        scope: WeightScope::Target,
+                        norm_scope: WeightScope::Target,
+                        prepared: false,
+                        rows: magnitude_batching::row_classes(served.max_selected_rows)
+                            .into_iter()
+                            .map(|rows| rows as u64)
+                            .collect(),
+                    }])
+                    .unwrap();
+                for (tag, limits) in [
+                    ("qualified/served", served),
+                    ("qualified/diagnostic", diagnostic),
+                ] {
+                    check(tag, backend, &qualified, &definition.decoder, limits);
+                }
+            }
+
+            let tapped = ModelLoadPlan::derive(
+                &tapped_manifest,
+                &tapped_definition,
+                ComponentSelection {
+                    head: true,
+                    vision: false,
+                },
+                seismic::Layout::Rows16,
+                crate::PlannedMethod::DFlash {
+                    proposals: 3,
+                    widths: crate::DraftWidths::Adaptive,
+                },
+                crate::planning::fixtures::LIMITS,
+            )
+            .unwrap();
+            for (tag, limits) in [("tapped/served", served), ("tapped/diagnostic", diagnostic)] {
+                check(tag, backend, &tapped, &tapped_definition.decoder, limits);
+            }
+        }
     }
 }
 
@@ -3090,8 +3601,9 @@ mod select_tests {
         GraphDraft::export(&mut graph, confidence_port.tensor()).unwrap();
         let plan = GraphDraft::seal(graph).unwrap();
 
+        let charges = seismic::Charges::tally(&device);
         let tensor = |element: Element, extents: &[u64], bytes: Vec<u8>| {
-            Tensor::from_host(&device, element, extents, &bytes).unwrap()
+            Tensor::from_host(&charges, element, extents, &bytes).unwrap()
         };
         let mask_words = vocabulary.div_ceil(32);
         let mut bindings = plan.bindings();
@@ -3103,16 +3615,16 @@ mod select_tests {
             ),
         ];
         for (port, tensor) in &bound {
-            bindings.set(port, tensor).unwrap();
+            bindings.set(&charges, port, tensor).unwrap();
         }
         // The sampler's inputs are written into the run's slot, as a
         // drafter's are: no row constrained, zero draws select greedily.
-        let mut slot = plan.new_slot().unwrap();
+        let mut slot = plan.new_slot(&charges).unwrap();
         slot.write_input(&mask, &vec![0; (rows * mask_words * 4) as usize]).unwrap();
         slot.write_input(&constrained, &vec![0; (rows * 4) as usize]).unwrap();
         slot.write_input(&draws, &vec![0; (rows * 6 * 4) as usize]).unwrap();
         let (outputs, completion) = slot
-            .attach(bindings, plan.new_outputs().unwrap())
+            .attach(bindings, plan.new_outputs(&charges).unwrap())
             .unwrap()
             .submit()
             .unwrap();

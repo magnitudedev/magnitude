@@ -99,10 +99,18 @@ export const makeElectronRpcServerLayer = (
           return client.id
         }
 
+        // Only where the request came from: its payload is untrusted and may carry anything.
+        const ignoreRequest = (event: IpcMainEvent, reason: string): void => {
+          Runtime.runFork(runtime)(Effect.logWarning("Ignored desktop RPC request", reason).pipe(Effect.annotateLogs({
+            origin: event.senderFrame?.origin, processId: event.processId, frameId: event.frameId,
+          })))
+        }
+
         const onRequest = (event: IpcMainEvent, request: unknown): void => {
-          if (event.senderFrame !== event.sender.mainFrame) return
+          if (event.senderFrame !== event.sender.mainFrame) return ignoreRequest(event, "sender is not the main frame")
           const envelope = Schema.decodeUnknownEither(DesktopRpcEnvelope)(request)
-          if (envelope._tag === "Left") return
+          // No reply: the renderer accepts only responses carrying its own valid session, which this envelope lacks.
+          if (envelope._tag === "Left") return ignoreRequest(event, "invalid envelope")
           const clientId = trackClient(event.sender, envelope.right.session)
           if (clientId === undefined) return
           Runtime.runFork(runtime)(

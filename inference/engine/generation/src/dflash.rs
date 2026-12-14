@@ -9,16 +9,22 @@
 //! layout, and selects its proposals in one pass (`DraftForm::Block`).
 
 use crate::mtp::{Drafter, DrafterState};
-use crate::{DraftBudget, DraftLoad, Method, MethodCheckpoint, MethodRequirements, MethodState};
-use magnitude_executor::Demand;
+use crate::{
+    DraftBudget, DraftLoad, Method, MethodCheckpoint, MethodChoice, MethodRequirements,
+    MethodState,
+};
+use magnitude_executor::{Demand, StreamedVerifyPrior};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct DFlash {
     identity: String,
     proposals: usize,
+    max_verify_proposals: usize,
     budget: DraftBudget,
     adaptive: Option<Arc<DraftLoad>>,
+    max_entry_rows: Option<usize>,
+    defer_prefill_priming: bool,
 }
 
 impl DFlash {
@@ -30,12 +36,42 @@ impl DFlash {
         Ok(Self {
             identity: format!("dflash:{artifact}:{proposals}"),
             proposals,
+            max_verify_proposals: proposals,
             budget: DraftBudget {
                 generated: proposals,
                 verified: proposals,
             },
             adaptive: None,
+            max_entry_rows: None,
+            defer_prefill_priming: false,
         })
+    }
+    /// Cap every emitted `Operation::Head` to at most `max_entry_rows` rows
+    /// without deferring prompt-chunk priming.
+    pub fn with_max_entry_rows(mut self, max_entry_rows: usize) -> Self {
+        let cap = max_entry_rows.max(1);
+        self.max_entry_rows = Some(self.max_entry_rows.map_or(cap, |prev| prev.min(cap)));
+        self
+    }
+    /// Defer prompt-chunk drafter priming until target prefill completes,
+    /// accumulating host feature rows across chunks and flushing in batches of
+    /// at most `max_entry_rows` so the drafter can stay parked in host RAM
+    /// during wide single-stream target prefill.
+    pub fn with_deferred_prefill_priming(mut self, max_entry_rows: usize) -> Self {
+        self.defer_prefill_priming = true;
+        self.with_max_entry_rows(max_entry_rows)
+    }
+    /// Allow linear verification passes to carry up to `max_verify` proposals
+    /// (e.g. `VERIFY_ROWS - 1 = 15` for zero-cost PLD leaf-grafting onto a
+    /// narrower neural draft spine) without widening neural draft passes.
+    pub fn with_max_verify_proposals(mut self, max_verify: usize) -> Result<Self, String> {
+        if max_verify < self.proposals || max_verify > u8::MAX as usize {
+            return Err(
+                "DFlash max_verify_proposals must be at least proposals and fit u8".into(),
+            );
+        }
+        self.max_verify_proposals = max_verify;
+        Ok(self)
     }
     /// Choose each round's generated and verified widths from what the
     /// load's rounds measure, up to the proposal width.
@@ -58,6 +94,11 @@ impl Method for DFlash {
     fn identity(&self) -> &str {
         &self.identity
     }
+    fn capability(&self) -> MethodChoice {
+        MethodChoice::DFlash {
+            proposals: self.proposals as u8,
+        }
+    }
     fn requires(&self) -> MethodRequirements {
         MethodRequirements {
             prefill_demand: Demand::FEATURES,
@@ -74,6 +115,13 @@ impl Method for DFlash {
     fn proposals(&self) -> usize {
         self.proposals
     }
+    fn max_verify_proposals(&self) -> usize {
+        if self.adaptive.is_some() {
+            self.max_verify_proposals
+        } else {
+            self.proposals
+        }
+    }
     fn create(
         &self,
         checkpoint: Option<&MethodCheckpoint>,
@@ -81,9 +129,33 @@ impl Method for DFlash {
         Ok(Box::new(DrafterState::restore(
             Drafter::DFlash,
             self.proposals,
+            self.max_verify_proposals(),
             self.budget,
             self.adaptive.clone(),
+            self.max_entry_rows,
+            self.defer_prefill_priming,
             checkpoint,
         )?))
+    }
+    fn observe_streamed_prior(&self, prior: Option<StreamedVerifyPrior>) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.observe_streamed(prior);
+        }
+    }
+    fn observe_launch_prices(&self, prices: Option<magnitude_cost_model::LaunchPrices>) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.observe_launch_prices(prices);
+        }
+    }
+    fn observe_drafter_yielded(&self, yielded: bool) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.set_drafter_yielded(yielded);
+        }
+    }
+    fn draft_runtime_stats(&self) -> Option<crate::DraftRuntimeStats> {
+        self.adaptive.as_deref().map(DraftLoad::runtime_stats)
+    }
+    fn is_adaptive_draft(&self) -> bool {
+        self.adaptive.is_some()
     }
 }

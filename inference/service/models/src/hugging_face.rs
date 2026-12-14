@@ -37,9 +37,66 @@ pub(crate) fn require_requested_revision(
     }
 }
 
+pub(crate) const PROXY_AUTH_REQUIRED_MESSAGE: &str =
+    "proxy authentication required (HTTP 407): check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings";
+
+/// An error with every cause beneath it, so a log names what failed under a transport's summary.
+pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
+/// True when any error in `error`'s cause chain reports HTTP 407 Proxy Authentication Required
+/// (including `hyper_util`'s `tunnel error: proxy authorization required`).
+pub(crate) fn is_proxy_auth_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&dyn std::error::Error> = Some(error);
+    while let Some(cause) = current {
+        let text = cause.to_string().to_ascii_lowercase();
+        if text.contains("proxy authorization required")
+            || text.contains("proxy authentication required")
+            || text.contains("407 proxy")
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+/// True when a `reqwest::Error` represents HTTP 407 Proxy Authentication Required (either directly
+/// on an HTTP proxy response or on an HTTPS CONNECT tunnel).
+pub(crate) fn is_proxy_auth_reqwest_error(error: &reqwest::Error) -> bool {
+    error.status() == Some(reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        || is_proxy_auth_error(error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct TestError {
+        message: &'static str,
+        source: Option<Box<TestError>>,
+    }
+
+    impl std::fmt::Display for TestError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for TestError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source.as_deref().map(|err| err as &(dyn std::error::Error + 'static))
+        }
+    }
 
     #[test]
     fn metadata_url_addresses_the_immutable_revision() {
@@ -58,5 +115,30 @@ mod tests {
         assert!(require_requested_revision(&requested, Some(&requested)).is_ok());
         assert!(require_requested_revision(&requested, Some(&"b".repeat(40))).is_err());
         assert!(require_requested_revision(&requested, None).is_err());
+    }
+
+    #[test]
+    fn detects_proxy_auth_required_across_nested_error_chains() {
+        let tunnel_407 = TestError {
+            message: "error sending request for url (https://huggingface.co/api/models)",
+            source: Some(Box::new(TestError {
+                message: "client error (Connect)",
+                source: Some(Box::new(TestError {
+                    message: "tunnel error: proxy authorization required",
+                    source: None,
+                })),
+            })),
+        };
+        assert!(is_proxy_auth_error(&tunnel_407));
+        assert!(error_chain(&tunnel_407).contains("tunnel error: proxy authorization required"));
+
+        let generic_connect = TestError {
+            message: "client error (Connect)",
+            source: Some(Box::new(TestError {
+                message: "connection refused",
+                source: None,
+            })),
+        };
+        assert!(!is_proxy_auth_error(&generic_connect));
     }
 }

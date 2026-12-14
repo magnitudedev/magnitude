@@ -6,10 +6,15 @@ license.workspace = true
 publish = false
 
 [dependencies]
-seismic.workspace = true
+seismic = { workspace = true, features = ["fixtures"] }
 
 [dev-dependencies]
 seismic-lang.workspace = true
+seismic-native-library.workspace = true
 
 [build-dependencies]
 seismic-build.workspace = true
+seismic-native-library.workspace = true
+
+[lints]
+workspace = true

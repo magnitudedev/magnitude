@@ -28,12 +28,13 @@ use magnitude_artifacts::{
 };
 use magnitude_family_common::{HeaderError, Metadata, Tensors};
 use magnitude_family_contracts::{
-    ActivationDType, ActivationFunction, Attention, AttentionGate, Block, Decoder, DefinitionError,
+    ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks, Block, Decoder,
+    DefinitionError,
     DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExpertSelection, FamilyId,
     FeedForwardUp, Head, HeadBlock, HeadChain, HeadComponent, HeadHistory, HeadInput, HeadNorm,
     HeadReadout, HistoryRows, HistorySource, ImportTransform, InputNorm, InputSemantics,
     LatentExperts, ProjectedRows, RowProducer, RowRounding, TokenDomain, LayerNorm, MediaRowAttention, ModelDefinition, Operator, OutputForm,
-    OutputProjection, QueryProjection, ResidualForm, RmsNorm, Rotary, RouteNormalization, RoutedFfn, Router, RouterInput,
+    OutputProjection, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary, RouteNormalization, RoutedFfn, Router, RouterInput,
     ScoreFunction, SharedExpert, SharedExpertGate, StateSpace, Sublayer, ValueNorm, ValueSource,
     VocabularyProjection, WeightDescriptor, FamilyError, checked_product,
 };
@@ -41,42 +42,6 @@ use std::{error, fmt};
 
 /// The GGUF architecture this family claims.
 pub const ARCHITECTURE: &str = "nemotron_h_moe";
-
-/// Every architecture metadata key the family reads. The rope keys are
-/// written by the converter but unused: every attention layer is NoPE.
-const KNOWN_KEYS: &[&str] = &[
-    "block_count",
-    "context_length",
-    "embedding_length",
-    "vocab_size",
-    "feed_forward_length",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-    "attention.layer_norm_rms_epsilon",
-    "attention.layer_norm_epsilon",
-    "rope.dimension_count",
-    "rope.freq_base",
-    "rope.scaling.finetuned",
-    "ssm.conv_kernel",
-    "ssm.state_size",
-    "ssm.group_count",
-    "ssm.inner_size",
-    "ssm.time_step_rank",
-    "expert_count",
-    "expert_used_count",
-    "expert_group_count",
-    "expert_group_used_count",
-    "expert_gating_func",
-    "expert_feed_forward_length",
-    "expert_shared_feed_forward_length",
-    "expert_shared_count",
-    "expert_weights_norm",
-    "expert_weights_scale",
-    "moe_latent_size",
-    "nextn_predict_layers",
-];
 
 /// Failure to recognize or interpret a Nemotron-H artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,12 +150,16 @@ impl From<HeaderError> for Error {
             )),
             HeaderError::UnboundWeights(names) => Self::UnboundWeights(names),
             HeaderError::Definition(error) => error.into(),
-            error @ (HeaderError::NotMatrix { .. } | HeaderError::CompanionScale { .. }) => {
+            error @ (HeaderError::NotMatrix { .. }
+            | HeaderError::CompanionScale { .. }
+            | HeaderError::OperandRecipe { .. }) => {
                 Self::Weight(error.to_string())
             }
             error @ (HeaderError::MetadataType { .. }
             | HeaderError::Rotary { .. }
-            | HeaderError::Yarn) => metadata_error(error.to_string()),
+            | HeaderError::RopeScaling(_)
+            | HeaderError::Yarn
+            | HeaderError::Payload { .. }) => metadata_error(error.to_string()),
         }
     }
 }
@@ -291,6 +260,7 @@ impl Geometry {
             query: QueryProjection::Full(
                 binder.bind(&format!("{prefix}attn_q.weight"), &[query_rows, hidden])?,
             ),
+            query_keys: QueryKeys::Direct,
             gate: AttentionGate::None,
             query_norm: HeadNorm::None,
             history: vec![HistorySource::visible(HistoryRows::Own(RowProducer::Projected(
@@ -299,15 +269,20 @@ impl Geometry {
                     value: ValueSource::Projected(
                         binder.bind(&format!("{prefix}attn_v.weight"), &[key_rows, hidden])?,
                     ),
+                    key_conv: None,
+                    value_conv: None,
                     key_norm: HeadNorm::None,
                     value_norm: ValueNorm::None,
                     domain: TokenDomain::Token,
                     rounding: RowRounding::None,
                 },
             )))],
-            rotary: Rotary::None,            scale: 1.0 / (width as f64).sqrt(),
+            rotary: Rotary::None,
+            relative_bias: None,
+            log_scale: None,
+            scale: 1.0 / (width as f64).sqrt(),
             media_rows: MediaRowAttention::Causal,
-            sinks: None,
+            sinks: AttentionSinks::None,
             output: OutputProjection::Full(binder.bind(
                 &format!("{prefix}attn_output.weight"),
                 &[hidden, query_rows],
@@ -330,6 +305,17 @@ impl Geometry {
             .and_then(|rows| rows.checked_add(g.heads))
             .ok_or_else(|| metadata_error("Nemotron-H state space dimensions overflow"))?;
         let norm_group = g.inner / g.groups;
+        let norm_name = format!("{prefix}ssm_norm.weight");
+        let norm_weight = match binder.shape(&norm_name)? {
+            [groups, group] if *groups == g.groups && *group == norm_group => {
+                binder.bind_transformed(
+                    &norm_name,
+                    &[g.groups, norm_group],
+                    vec![ImportTransform::Flatten],
+                )?
+            }
+            _ => binder.bind(&norm_name, &[g.inner])?,
+        };
         Ok(Operator::StateSpace(Box::new(StateSpace {
             heads: g.heads,
             head_width: g.head_width,
@@ -337,30 +323,19 @@ impl Geometry {
             groups: g.groups,
             convolution_width: g.convolution_width,
             projection: binder
-                .bind_scaled(&format!("{prefix}ssm_in.weight"), &[projected, hidden])?,
-            convolution: binder.bind(
+                .bind(&format!("{prefix}ssm_in.weight"), &[projected, hidden])?,
+            convolution: binder.bind_conv1d(
                 &format!("{prefix}ssm_conv1d.weight"),
-                &[channels, g.convolution_width],
+                channels,
+                g.convolution_width,
             )?,
             convolution_bias: binder.bind(&format!("{prefix}ssm_conv1d.bias"), &[channels])?,
             time_bias: binder.bind(&format!("{prefix}ssm_dt.bias"), &[g.heads])?,
-            decay: binder.bind_transformed(
-                &format!("{prefix}ssm_a"),
-                &[g.heads, 1],
-                vec![ImportTransform::Flatten],
-            )?,
-            skip: binder.bind_transformed(
-                &format!("{prefix}ssm_d"),
-                &[g.heads, 1],
-                vec![ImportTransform::Flatten],
-            )?,
-            norm: self.rms(binder.bind_transformed(
-                &format!("{prefix}ssm_norm.weight"),
-                &[g.groups, norm_group],
-                vec![ImportTransform::Flatten],
-            )?),
+            decay: binder.bind(&format!("{prefix}ssm_a"), &[g.heads])?,
+            skip: binder.bind(&format!("{prefix}ssm_d"), &[g.heads])?,
+            norm: self.rms(norm_weight),
             norm_group,
-            output: binder.bind_scaled(&format!("{prefix}ssm_out.weight"), &[hidden, g.inner])?,
+            output: binder.bind(&format!("{prefix}ssm_out.weight"), &[hidden, g.inner])?,
         })))
     }
 
@@ -381,10 +356,10 @@ impl Geometry {
                 up: FeedForwardUp::Plain {
                     activation: ActivationFunction::ReluSquared,
                     up: binder
-                        .bind_scaled(&format!("{prefix}ffn_up.weight"), &[intermediate, hidden])?,
+                        .bind(&format!("{prefix}ffn_up.weight"), &[intermediate, hidden])?,
                 },
                 down: binder
-                    .bind_scaled(&format!("{prefix}ffn_down.weight"), &[hidden, intermediate])?,
+                    .bind(&format!("{prefix}ffn_down.weight"), &[hidden, intermediate])?,
             })));
         }
         let e = self.experts.as_ref().ok_or_else(|| {
@@ -425,16 +400,17 @@ impl Geometry {
                     intermediate: shared,
                     up: FeedForwardUp::Plain {
                         activation: ActivationFunction::ReluSquared,
-                        up: binder.bind_scaled(
+                        up: binder.bind(
                             &format!("{prefix}ffn_up_shexp.weight"),
                             &[shared, hidden],
                         )?,
                     },
-                    down: binder.bind_scaled(
+                    down: binder.bind(
                         &format!("{prefix}ffn_down_shexp.weight"),
                         &[hidden, shared],
                     )?,
                     gate: SharedExpertGate::None,
+                    output_norm: None,
                 })
             })
             .transpose()?;
@@ -462,16 +438,18 @@ impl Geometry {
             },
             expert_up: FeedForwardUp::Plain {
                 activation: ActivationFunction::ReluSquared,
-                up: binder.bind_scaled(
+                up: binder.bind(
                     &format!("{prefix}ffn_up_exps.weight"),
                     &[experts, intermediate, expert_hidden],
                 )?,
             },
-            expert_down: binder.bind_scaled(
+            expert_down: binder.bind(
                 &format!("{prefix}ffn_down_exps.weight"),
                 &[experts, expert_hidden, intermediate],
             )?,
             expert_scale: None,
+            expert_output_norm: None,
+            input_basis: None,
             latent,
             shared,
         })))
@@ -496,6 +474,7 @@ impl Geometry {
                 self.rms(binder.bind(&format!("{prefix}attn_norm.weight"), &[self.hidden])?),
             ),
             op,
+            post_conv: None,
             output: OutputForm::Residual,
         })
     }
@@ -526,29 +505,28 @@ pub fn inspect_components(
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, Error> {
     recognize(directory)?;
-    let m = Metadata::new(directory, ARCHITECTURE, KNOWN_KEYS)?;
-    let block_count = m.integer("block_count")?;
-    let head_layers = m.optional_count("nextn_predict_layers")?.unwrap_or(0);
+    let m = Metadata::new(directory, ARCHITECTURE);
+    // The converter writes rope keys even though every attention layer is NoPE.
+    m.ignore("rope.dimension_count");
+    m.ignore("rope.freq_base");
+    m.ignore("rope.scaling.finetuned");
+    let block_count = m.bounded_block_count("block_count")?;
+    let head_layers = m.default_count("nextn_predict_layers", 0)?;
     if head_layers >= block_count {
         return Err(metadata_error(
             "nextn_predict_layers must be below block count",
         ));
-    }
-    // Every layer binds distinct stored weights; reject impossible counts
-    // before allocating per-layer vectors from untrusted metadata.
-    if block_count > directory.tensors.len() as u64 {
-        return Err(metadata_error("Nemotron-H block count exceeds its weights"));
     }
     let kv_heads = m.layer_counts("attention.head_count_kv", block_count)?;
     let intermediates = m.layer_counts("feed_forward_length", block_count)?;
 
     let hidden = m.integer("embedding_length")?;
     let attention_width = m.integer("attention.key_length")?;
-    if m.integer("attention.value_length")? != attention_width {
-        return Err(metadata_error(
-            "Nemotron-H attention key and value widths differ",
-        ));
-    }
+    m.invariant_count(
+        "attention.value_length",
+        attention_width,
+        "equal to attention.key_length",
+    )?;
     let inner = m.integer("ssm.inner_size")?;
     let heads = m.integer("ssm.time_step_rank")?;
     let groups = m.integer("ssm.group_count")?;
@@ -557,15 +535,20 @@ pub fn inspect_components(
             "Nemotron-H state space heads do not divide its inner width into groups",
         ));
     }
-    let experts = match m.value("expert_count") {
+    let experts = match m.optional_count("expert_count")?.filter(|&count| count > 0) {
         None => None,
-        Some(_) => {
-            if m.integer("expert_group_count")? != 1 || m.integer("expert_group_used_count")? != 1 {
-                return Err(metadata_error(
-                    "group-limited Nemotron-H expert routing is not supported",
-                ));
-            }
-            let shared = match m.count("expert_shared_count")? {
+        Some(count) => {
+            m.invariant_count(
+                "expert_group_count",
+                1,
+                "1 (group-limited expert routing is not supported)",
+            )?;
+            m.invariant_count(
+                "expert_group_used_count",
+                1,
+                "1 (group-limited expert routing is not supported)",
+            )?;
+            let shared = match m.default_count("expert_shared_count", 0)? {
                 0 => None,
                 1 => Some(m.integer("expert_shared_feed_forward_length")?),
                 _ => {
@@ -576,13 +559,9 @@ pub fn inspect_components(
             };
             // llama.cpp's gating enumeration: 1 softmax, 2 sigmoid. Absent,
             // the architecture's sigmoid applies.
-            if m.optional_count("expert_gating_func")?.is_some_and(|gating| gating != 2) {
-                return Err(metadata_error(
-                    "Nemotron-H experts are gated only by a sigmoid",
-                ));
-            }
+            m.invariant_count("expert_gating_func", 2, "2 (sigmoid)")?;
             Some(Experts {
-                count: m.integer("expert_count")?,
+                count,
                 selected: m.uniform_or_layer_counts("expert_used_count", block_count)?,
                 intermediate: m
                     .uniform_or_layer_counts("expert_feed_forward_length", block_count)?,
@@ -596,7 +575,10 @@ pub fn inspect_components(
     // Converters since Nemotron 3.5 write only `layer_norm_epsilon`, which
     // llama.cpp then uses for the RMS norms too.
     let epsilon = match m.optional_number("attention.layer_norm_rms_epsilon")? {
-        Some(epsilon) => epsilon,
+        Some(epsilon) => {
+            m.ignore("attention.layer_norm_epsilon");
+            epsilon
+        }
         None => m.number("attention.layer_norm_epsilon")?,
     };
     let geometry = Geometry {
@@ -615,20 +597,15 @@ pub fn inspect_components(
         experts,
     };
 
-    let mut binder = Tensors::new(directory);
-    let vocabulary = binder.rows("token_embd.weight")?;
-    if m.integer("vocab_size")? != vocabulary {
-        return Err(metadata_error(
-            "Nemotron-H vocabulary size differs from its embedding",
-        ));
-    }
+    let mut binder = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(binder.rows("token_embd.weight")?)?;
     let embedding = binder.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_name = if binder.contains("output.weight") {
         "output.weight"
     } else {
         "token_embd.weight"
     };
-    let output = binder.bind_scaled(output_name, &[vocabulary, hidden])?;
+    let output = binder.bind(output_name, &[vocabulary, hidden])?;
     let output_norm = binder.bind("output_norm.weight", &[hidden])?;
 
     let target_layers = block_count - head_layers;
@@ -646,6 +623,7 @@ pub fn inspect_components(
                     .into_iter()
                     .map(|(layer, kind)| geometry.sublayer(&mut binder, layer, kind))
                     .collect::<Result<_, Error>>()?,
+                transition: None,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -666,6 +644,7 @@ pub fn inspect_components(
             norm: ExitNorm::Rms(geometry.rms(output_norm)),
             output,
             softcap: None,
+            unpadded_vocabulary: None,
         },
     };
     let inputs = InputSemantics { coordinate_axes: 1 };
@@ -691,6 +670,7 @@ pub fn inspect_components(
         // Bound and checked, then deliberately not emitted (module docs).
         head.validate(&decoder, inputs.coordinate_axes)?;
     }
+    m.finish()?;
     binder.finish()?;
     let vision = projector
         .map(|projector| projector::describe_projector(projector, hidden))
@@ -745,14 +725,17 @@ fn head_block(
                 Sublayer {
                     input: InputNorm::Rms(attention_norm),
                     op: geometry.attention(binder, &prefix, kv_heads)?,
+                    post_conv: None,
                     output: OutputForm::Residual,
                 },
                 Sublayer {
                     input: InputNorm::Rms(feed_forward_norm),
                     op: geometry.feed_forward(binder, layer, intermediate)?,
+                    post_conv: None,
                     output: OutputForm::Residual,
                 },
             ],
+            transition: None,
         }],
         output_norm,
         readout: HeadReadout::full(VocabularyProjection::Target),

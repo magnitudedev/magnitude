@@ -16,11 +16,14 @@
 //! prints the variants and the default selection.
 //!
 //! A provenance record `<output>.json` (the output's extension replaced) lists the source files,
-//! kept layers, renaming and output sha256.
+//! kept layers, renaming and output sha256 (`record`, the one writer of the format; a reader tells
+//! a slice by it). `slice-record` writes it for a slice another tool wrote: a converter's slice of
+//! a checkpoint's layers (`magnitude-conversion convert --layers`).
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use futures_util::{StreamExt, stream};
@@ -48,7 +51,32 @@ pub struct Options {
     pub minimum: usize,
     pub no_mtp: bool,
     pub list: bool,
-    pub parallel: usize,
+    pub parallel: NonZeroUsize,
+}
+
+/// `slice-record`'s inputs: the slice, its sources as provenance names them, and the source main
+/// layers it keeps, in order.
+pub struct RecordOptions {
+    pub output: PathBuf,
+    pub source: Vec<String>,
+    pub layers: Vec<usize>,
+}
+
+/// Recounts a trailing-layer metadata value (e.g. `attention.shared_kv_layers`) over `kept`
+/// layers, failing when the declared count exceeds `main`.
+fn recount_trailing_layers(
+    main: usize,
+    trailing_count: u64,
+    kept: &[usize],
+) -> anyhow::Result<usize> {
+    let trailing_count = usize::try_from(trailing_count)?;
+    let first = main
+        .checked_sub(trailing_count)
+        .context("trailing-layer count exceeds main layers")?;
+    Ok(kept
+        .iter()
+        .filter(|layer| (first..main).contains(*layer))
+        .count())
 }
 
 /// A layer tensor's layer and the name after `blk.<layer>.`.
@@ -212,13 +240,15 @@ impl<'a> Slicer<'a> {
         let metadata = self
             .per_layer_keys
             .iter()
-            .map(|key| match self.gguf.first().value(key) {
-                Some(Value::Array(array)) => {
-                    Entry::from(array.get(layer).expect("a per-layer entry"))
+            .map(|key| -> anyhow::Result<Entry> {
+                match self.gguf.first().value(key) {
+                    Some(Value::Array(array)) => Ok(Entry::from(
+                        array.elements()?.get(layer).expect("a per-layer entry"),
+                    )),
+                    _ => unreachable!("a per-layer key names an array"),
                 }
-                _ => unreachable!("a per-layer key names an array"),
             })
-            .collect();
+            .collect::<anyhow::Result<_>>()?;
         Ok(Variant { tensors, metadata })
     }
 
@@ -271,6 +301,7 @@ impl<'a> Slicer<'a> {
                 let Value::Array(array) = value else {
                     unreachable!("a per-layer key names an array")
                 };
+                let array = array.elements()?;
                 *value =
                     Value::Array(Array::of(kept.iter().map(|layer| {
                         array.get(*layer).expect("a per-layer entry").to_scalar()
@@ -278,13 +309,8 @@ impl<'a> Slicer<'a> {
             } else if trailing.iter().any(|key| key == name) {
                 // Counts of trailing layers keep meaning "the last n layers": recount over the
                 // kept layers.
-                let first = self.main
-                    - usize::try_from(value.unsigned().context("a trailing-layer count")?)?;
-                *value = count(
-                    kept.iter()
-                        .filter(|layer| (first..self.main).contains(*layer))
-                        .count(),
-                );
+                let trailing_count = value.unsigned().context("a trailing-layer count")?;
+                *value = count(recount_trailing_layers(self.main, trailing_count, kept)?);
             } else if no_mtp
                 && self.mtp > 0
                 && name == format!("{architecture}.nextn_predict_layers")
@@ -379,7 +405,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         (slicer.main..slicer.total).collect()
     };
     let kept = [main_layers.as_slice(), &mtp].concat();
-    let stored = StoredHeader::read(&mut Cursor::new(&gguf.shards[0].header))?;
+    let stored = StoredHeader::read(&mut Cursor::new(&gguf.shards()[0].header))?;
     let metadata = slicer.metadata(stored, &kept, options.no_mtp)?;
     let pairs = slicer.tensors(&kept)?;
     let header = StoredHeader::new(
@@ -391,9 +417,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         }),
     )?;
     let alignment = usize::try_from(header.alignment()?)?;
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let output = crate::prepare_output_file(&output)?;
     let mut file = std::io::BufWriter::new(std::fs::File::create(&output)?);
     let mut digest = Sha256::new();
     let mut write = |bytes: &[u8]| -> std::io::Result<()> {
@@ -408,7 +432,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         .map(|(old, new)| async move {
             Ok::<_, anyhow::Error>((old, new, gguf.tensor_bytes(old).await?))
         })
-        .buffered(options.parallel);
+        .buffered(options.parallel.get());
     while let Some(read) = reads.next().await {
         let (old, new, data) = read?;
         write(&data)?;
@@ -424,32 +448,114 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     }
     file.flush()?;
     drop(file);
-    let sha256 = digest
-        .finalize()
+    let sha256 = hex(digest);
+    let record = record(
+        gguf.describe(),
+        &slicer.architecture,
+        &main_layers,
+        &mtp,
+        tensor_bytes,
+        &output,
+        &sha256,
+    );
+    write_record(&output, &record)?;
+    println!("{}", serde_json::to_string_pretty(&summary(record))?);
+    Ok(())
+}
+
+/// The provenance record of `output`, a slice of `source` keeping main layers `main_layers` and MTP
+/// layers `mtp` (source indices, renumbered in that order): its sources, architecture, kept layers,
+/// tensor bytes, output, SHA-256 and each kept layer's new index (`renaming`).
+fn record(
+    source: Vec<String>,
+    architecture: &str,
+    main_layers: &[usize],
+    mtp: &[usize],
+    tensor_bytes: u64,
+    output: &Path,
+    sha256: &str,
+) -> serde_json::Value {
+    let renaming = main_layers
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let mut record = json!({
-        "source": gguf.describe(),
-        "architecture": slicer.architecture,
+        .chain(mtp)
+        .enumerate()
+        .map(|(new, old)| (old.to_string(), json!(new)))
+        .collect::<serde_json::Map<_, _>>();
+    json!({
+        "source": source,
+        "architecture": architecture,
         "main_layers": main_layers,
         "mtp_layers": mtp,
         "tensor_bytes": tensor_bytes,
         "output": output.display().to_string(),
         "sha256": sha256,
-    });
-    let summary = serde_json::to_string_pretty(&record)?;
-    record["renaming"] = kept
-        .iter()
-        .enumerate()
-        .map(|(new, old)| (old.to_string(), json!(new)))
-        .collect::<serde_json::Map<_, _>>()
-        .into();
+        "renaming": renaming,
+    })
+}
+
+/// The record as printed: without its renaming.
+fn summary(mut record: serde_json::Value) -> serde_json::Value {
+    record
+        .as_object_mut()
+        .expect("a record is an object")
+        .remove("renaming");
+    record
+}
+
+fn write_record(output: &Path, record: &serde_json::Value) -> anyhow::Result<()> {
     std::fs::write(
         output.with_extension("json"),
-        serde_json::to_string_pretty(&record)? + "\n",
+        serde_json::to_string_pretty(record)? + "\n",
     )?;
-    println!("{summary}");
+    Ok(())
+}
+
+fn hex(digest: Sha256) -> String {
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Writes the provenance record of a local slice another tool wrote, keeping `layers` of its
+/// sources' main layers and no MTP layer.
+pub async fn record_existing(options: RecordOptions) -> anyhow::Result<()> {
+    let output = options.output;
+    let gguf = Gguf::open(&GgufSource::Local {
+        path: output.clone(),
+    })
+    .await?;
+    anyhow::ensure!(
+        gguf.shards().len() == 1,
+        "{} is split; a slice is one file",
+        output.display()
+    );
+    let slicer = Slicer::new(&gguf)?;
+    anyhow::ensure!(
+        slicer.mtp == 0,
+        "{} holds MTP layers, whose source indices only `slice` knows",
+        output.display()
+    );
+    anyhow::ensure!(
+        options.layers.len() == slicer.main
+            && options.layers.windows(2).all(|pair| pair[0] < pair[1]),
+        "--layers must name the slice's {} main layers' source indices, ascending",
+        slicer.main
+    );
+    let mut digest = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(&output)?, &mut digest)?;
+    let record = record(
+        options.source,
+        &slicer.architecture,
+        &options.layers,
+        &[],
+        gguf.tensors().map(|tensor| tensor.nbytes).sum(),
+        &output,
+        &hex(digest),
+    );
+    write_record(&output, &record)?;
+    println!("{}", serde_json::to_string_pretty(&summary(record))?);
     Ok(())
 }
 
@@ -470,5 +576,46 @@ mod tests {
         assert_eq!(layer_of("token_embd.weight"), None);
         assert_eq!(layer_of("blk.x.attn_q.weight"), None);
         assert_eq!(layer_of("blk.3."), None);
+    }
+
+    #[test]
+    fn a_record_names_each_kept_layers_new_index() {
+        let record = record(
+            vec!["zai-org/GLM-5.3-Flash@abc/model-00001-of-00002.safetensors".into()],
+            "glm5-next",
+            &[0, 3],
+            &[47],
+            1024,
+            Path::new("/m/slice.gguf"),
+            "ff",
+        );
+        assert_eq!(
+            record,
+            json!({
+                "source": ["zai-org/GLM-5.3-Flash@abc/model-00001-of-00002.safetensors"],
+                "architecture": "glm5-next",
+                "main_layers": [0, 3],
+                "mtp_layers": [47],
+                "tensor_bytes": 1024,
+                "output": "/m/slice.gguf",
+                "sha256": "ff",
+                "renaming": {"0": 0, "3": 1, "47": 2},
+            })
+        );
+        assert!(summary(record).get("renaming").is_none());
+    }
+
+    #[test]
+    fn recount_trailing_layers_checks_bounds() {
+        assert_eq!(recount_trailing_layers(8, 3, &[0, 1, 5, 7]).unwrap(), 2);
+        assert_eq!(recount_trailing_layers(4, 4, &[0, 2]).unwrap(), 2);
+        assert_eq!(recount_trailing_layers(4, 0, &[0, 1, 2, 3]).unwrap(), 0);
+        let error = recount_trailing_layers(4, 5, &[0, 1]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("trailing-layer count exceeds main layers"),
+            "unexpected error: {error}"
+        );
     }
 }

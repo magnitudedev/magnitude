@@ -1,6 +1,6 @@
 use crate::method::{
-    Method, MethodCheckpoint, MethodCheckpointError, MethodEffects, MethodRequirements,
-    MethodState, Propose, Verification,
+    Method, MethodCheckpoint, MethodCheckpointError, MethodChoice, MethodEffects,
+    MethodRequirements, MethodState, Propose, Verification,
 };
 use magnitude_executor::{
     Demand, FeatureReader, FeatureRef, Operation, Outcome, RequestId, SelectSpec, TokenId,
@@ -12,6 +12,10 @@ pub struct Plain;
 impl Method for Plain {
     fn identity(&self) -> &str {
         "plain"
+    }
+
+    fn capability(&self) -> MethodChoice {
+        MethodChoice::Plain
     }
 
     fn requires(&self) -> MethodRequirements {
@@ -70,7 +74,7 @@ impl MethodState for PlainState {
     }
 
     fn propose(&mut self, _: RequestId, _: &[SelectSpec]) -> Propose {
-        Propose::Tokens(Vec::new())
+        Propose::empty()
     }
 
     fn observe(
@@ -106,6 +110,7 @@ mod tests {
         let plain = Plain;
         assert_eq!(plain.identity(), "plain");
         assert_eq!(plain.proposals(), 0);
+        assert!(!plain.decodes_two_rows(), "plain decode runs no front pass");
         assert_eq!(
             plain.requires(),
             MethodRequirements {
@@ -127,7 +132,7 @@ mod tests {
         };
         assert_eq!(
             state.propose(RequestId(1), &[select]),
-            Propose::Tokens(vec![])
+            Propose::empty()
         );
         assert_eq!(state.checkpoint().unwrap(), MethodCheckpoint::Plain);
         assert_eq!(state.reclaimable(), 0);

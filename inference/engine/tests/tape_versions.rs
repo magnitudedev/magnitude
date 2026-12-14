@@ -14,7 +14,7 @@ use magnitude_engine::{
     options::{ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection},
 };
 use magnitude_executor::{
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     Demand, ExecutionPath, ExecutorDomain, Operation, Outcome, PhysicalDecision, RequestId,
     ReservedResources, RowResult, StateBindings, TokenId, WorkKind,
 };
@@ -28,14 +28,10 @@ use std::path::PathBuf;
 const PROPOSALS: u8 = 4;
 const PROMPT: usize = 40;
 
-fn open_domain() -> Option<(ExecutorDomain, StateBindings, usize)> {
+fn open_domain() -> Option<(Box<ExecutorDomain>, StateBindings, usize)> {
     let model = PathBuf::from(std::env::var_os("MAGNITUDE_TEST_MTP_GGUF")?);
     let resolved = EngineConfiguration {
-        package: PackageOptions {
-            target: model,
-            projector: ProjectorSelection::Disabled,
-            draft: None,
-        },
+        package: PackageOptions::single(model, ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
             method: ModelMethod::Mtp,
@@ -45,10 +41,11 @@ fn open_domain() -> Option<(ExecutorDomain, StateBindings, usize)> {
             exported_logits_rows: 64,
             numerical_profile: None,
             weight_bound: None,
+            record_routes: false,
         },
         context_tokens: Some(1024),
         service: ServiceLimits {
-            prefill_tokens: 64,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: 16,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -57,12 +54,14 @@ fn open_domain() -> Option<(ExecutorDomain, StateBindings, usize)> {
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
         kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap();
     let vocabulary = resolved.manifest.definition.decoder.vocabulary as usize;
-    let package = resolved.host.shared_package();
+    let package = std::sync::Arc::new(
+        magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap(),
+    );
     let (domain, bindings, _) = build_native_domain(&resolved.manifest, package).unwrap();
     Some((domain, bindings, vocabulary))
 }
@@ -103,6 +102,8 @@ fn advance(
         select: Vec::new(),
         committed,
         prime: None,
+        front: Vec::new(),
+        chain: None,
     };
     let operations = [operation];
     let ReservedResources::Target(reservation) = domain
@@ -117,15 +118,13 @@ fn advance(
         .unwrap_or_else(|failure| panic!("{}", failure.error()));
     let (mut pending, bindings) = domain.finish_target(flight).unwrap();
     let pending = pending.pop().unwrap();
-    let Outcome::Forward { rows } = pending.outcome().clone() else {
+    let Outcome::Forward { rows, .. } = pending.outcome().clone() else {
         panic!("a forward returns forward rows");
     };
     domain
         .reconcile(
             pending,
-            PhysicalDecision {
-                accepted_rows: accepted,
-            },
+            PhysicalDecision::rows(accepted),
         )
         .unwrap();
     sequence.position += accepted;
@@ -207,7 +206,7 @@ fn tape_versions_continue_exactly_like_runs_that_stopped_there() {
         domain
             .install_input(request, PreparedModelInput::continuation_only())
             .unwrap();
-        domain.open_state(bindings, request, None).unwrap();
+        domain.open_served(bindings, request, None).unwrap();
         Sequence {
             request,
             position: 0,

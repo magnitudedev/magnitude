@@ -1,5 +1,5 @@
-// The GEMV row classes of the packed projection family (M <= 16 activation
-// rows, below an entry's BATCH_FROM): the GEMV over lane groups, its walk by
+// The GEMV row classes of the packed projection family (activation rows up
+// to VERIFY_ROWS): the GEMV over lane groups, its walk by
 // packet class and its form over row tiles (`projection.h` describes the
 // family, its row classes and the in-threadgroup prologue they share with the
 // batched GEMV).
@@ -23,11 +23,15 @@ namespace projection {
 // Threadgroup memory of one GEMV, a `threadgroup uchar *` bound at
 // [[threadgroup(0)]]: the staged activations. A GEMV launch over K columns
 // and M rows declares
-//   shared_bytes (min(ceil_div(K, 32) * B, 448) * 64)
+//   shared_bytes (min(ceil_div(K, 32) * B, 448 / S) * 64 * S)
 // with B = min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1), the row count
-// rounded up to its instantiated bound MAXM (`PROJECTION_FOR_ROWS`): at most
-// `gemv_stage_packet_rows` staged packet rows of `gemv_packet_row_bytes`.
+// rounded up to its instantiated bound MAXM (`PROJECTION_FOR_ROWS`), and S = 2
+// where the activations are staged as F32, else 1: at most
+// `gemv_stage_packet_rows` / S staged packet rows of S * `gemv_packet_row_bytes`.
+// A chunk holds at least one packet per lane of every row (LANES * MAXM
+// packet rows), which F32 staging at LANES 32 over 8 rows does not.
 constant constexpr uint gemv_stage_packet_rows = 448;
+constant constexpr uint mixed_gemv_stage_packet_rows = 256;
 constant constexpr uint gemv_packet_row_bytes = 4 * 16;
 
 // The staged word of chunk-local packet p, step s (columns 32p + 8s ..) and
@@ -46,7 +50,11 @@ inline uint gemv_word(uint p, uint s, uint m, uint count) {
 // take part, one thread per eight columns. The eight activation values of
 // chunk-local packet p, step s and row m are one uint4 in A storage at
 // words[gemv_word(p, s, m, count)].
-template <uint MAXM, typename In>
+// F32: the values rounded to A, then stored as floats (the same values):
+// even ones at words[gemv_word(..)] read as float4, odd ones 4 * MAXM *
+// count float4 on, so a reader takes them without splitting A (twice the
+// threadgroup bytes; the GEMV launches' STAGE).
+template <uint MAXM, typename In, bool F32 = false>
 inline void gemv_stage(thread const In &in, uint m_rows, uint first, uint count, threadgroup uint4 *words,
     uint thread_index, uint threads) {
     typedef typename In::activation A;
@@ -56,7 +64,15 @@ inline void gemv_stage(thread const In &in, uint m_rows, uint first, uint count,
         float4 even = float4(0.0f), odd = float4(0.0f);
         if (m < m_rows)
             in.load8(m, 32u * (first + local) + 8u * step, 0.0f, even, odd);
-        words[gemv_word(local, step, m, count)] = A::pack8(even, odd);
+        if constexpr (F32) {
+            threadgroup float4 *floats = reinterpret_cast<threadgroup float4 *>(words);
+            float4 e, o;
+            A::split8(A::pack8(even, odd), e, o);
+            floats[gemv_word(local, step, m, count)] = e;
+            floats[gemv_word(local, step, m, count) + 4u * MAXM * count] = o;
+        } else {
+            words[gemv_word(local, step, m, count)] = A::pack8(even, odd);
+        }
     }
 }
 
@@ -128,10 +144,10 @@ inline float gemv_step_dot(float acc, float4 we, float4 wo, float4 xe, float4 xo
     return acc;
 }
 
-// Whether a packet decoder is factored: its `codes` are a packet's values
-// over one `factor` of the packet, exactly, so a step's eight products are
-// summed over its codes and scaled once, where any other decoder's are
-// summed over its values (`fma(scale, code, bias)` a weight).
+// Whether a packet decoder is factored (`W::factored()`): its `codes` are
+// a step's values over one `factor` of that step, exactly, so a step's eight
+// products are summed over its codes and scaled once, where any other
+// decoder's are summed over its values (`fma(scale, code, bias)` a weight).
 template <typename T>
 struct gemv_void {
     typedef void type;
@@ -141,8 +157,8 @@ struct gemv_factored {
     static constant constexpr bool value = false;
 };
 template <typename W>
-struct gemv_factored<W, typename gemv_void<decltype(&W::factor)>::type> {
-    static constant constexpr bool value = true;
+struct gemv_factored<W, typename gemv_void<decltype(&W::factored)>::type> {
+    static constant constexpr bool value = W::factored();
 };
 
 // Step `step`'s eight weights of packet k as its decoder sums them: its
@@ -155,19 +171,19 @@ inline void gemv_step_weights(thread const typename W::packet &k, uint step, thr
         W::values(k, step, even, odd);
 }
 
-// acc plus one step's products of packet k (its `gemv_step_weights`).
+// acc plus step `step`'s products of packet k (its `gemv_step_weights`).
 template <typename W>
-inline float gemv_step_add(float acc, thread const typename W::packet &k, float4 we, float4 wo, float4 xe,
+inline float gemv_step_add(float acc, thread const typename W::packet &k, uint step, float4 we, float4 wo, float4 xe,
     float4 xo) {
     if constexpr (gemv_factored<W>::value)
-        return metal::fma(W::factor(k), gemv_step_dot(0.0f, we, wo, xe, xo), acc);
+        return metal::fma(W::factor(k, step), gemv_step_dot(0.0f, we, wo, xe, xo), acc);
     else
         return gemv_step_dot(acc, we, wo, xe, xo);
 }
 
 // Accumulate one loaded packet (chunk-local `local` of a chunk of `count`)
 // into the accumulators of all MAXM staged rows.
-template <typename W, typename U, bool PAIRED, uint R, uint MAXM, typename A>
+template <typename W, typename U, bool PAIRED, uint R, uint MAXM, typename A, bool F32 = false>
 inline void gemv_accumulate(thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
     thread const gemv_packets<W, U, PAIRED, R> &packets, uint local, uint count, threadgroup const uint4 *words) {
     PROJECTION_UNROLL
@@ -182,12 +198,18 @@ inline void gemv_accumulate(thread float (&acc)[R][MAXM], thread float (&acc2)[R
         PROJECTION_UNROLL
         for (uint m = 0; m < MAXM; ++m) {
             float4 xe, xo;
-            A::split8(words[gemv_word(local, step, m, count)], xe, xo);
+            if constexpr (F32) {
+                threadgroup const float4 *floats = reinterpret_cast<threadgroup const float4 *>(words);
+                xe = floats[gemv_word(local, step, m, count)];
+                xo = floats[gemv_word(local, step, m, count) + 4u * MAXM * count];
+            } else {
+                A::split8(words[gemv_word(local, step, m, count)], xe, xo);
+            }
             PROJECTION_UNROLL
             for (uint r = 0; r < R; ++r) {
-                acc[r][m] = gemv_step_add<W>(acc[r][m], packets.a[r], ae[r], ao[r], xe, xo);
+                acc[r][m] = gemv_step_add<W>(acc[r][m], packets.a[r], step, ae[r], ao[r], xe, xo);
                 if (PAIRED)
-                    acc2[r][m] = gemv_step_add<U>(acc2[r][m], packets.b[r], be[r], bo[r], xe, xo);
+                    acc2[r][m] = gemv_step_add<U>(acc2[r][m], packets.b[r], step, be[r], bo[r], xe, xo);
             }
         }
     }
@@ -228,20 +250,22 @@ struct gemv_emit<false> {
     template <bool PAIRED, uint R, uint MAXM, uint LANES, typename Out>
     static void run(thread const Out &out, thread float (&acc)[R][MAXM], thread float (&acc2)[R][MAXM],
         uint m_rows, uint rows, uint first_row, uint sub, thread const typename early<Out>::values &loaded) {
-        for (uint r = 0; r < R; ++r) {
-            for (uint m = 0; m < MAXM; ++m) {
-                if (m < m_rows) {
-                    float total = gemv_group_sum<LANES>(acc[r][m]);
-                    float total2 = PAIRED ? gemv_group_sum<LANES>(acc2[r][m]) : 0.0f;
-                    if (sub == (r * MAXM + m) % LANES && first_row + r < rows) {
-                        if constexpr (ahead<PAIRED, R, MAXM, LANES>())
-                            early<Out>::store(out, m, first_row + r, total, loaded);
-                        else
-                            emit<PAIRED>::run(out, m, first_row + r, total, total2);
+        with_static_round(out, [&](auto resolved) {
+            for (uint r = 0; r < R; ++r) {
+                for (uint m = 0; m < MAXM; ++m) {
+                    if (m < m_rows) {
+                        float total = gemv_group_sum<LANES>(acc[r][m]);
+                        float total2 = PAIRED ? gemv_group_sum<LANES>(acc2[r][m]) : 0.0f;
+                        if (sub == (r * MAXM + m) % LANES && first_row + r < rows) {
+                            if constexpr (ahead<PAIRED, R, MAXM, LANES>())
+                                early_store(resolved, m, first_row + r, total, loaded);
+                            else
+                                emit<PAIRED>::run(resolved, m, first_row + r, total, total2);
+                        }
                     }
                 }
             }
-        }
+        });
     }
 };
 template <>
@@ -283,8 +307,8 @@ struct gemv_emit<true> {
 // ceil(k / 32) - 1, the rows' stored length unchanged. It is the call's
 // argument, not a field of the weight view, so no other reader of a view
 // (the GEMMs among them) carries it.
-template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, bool COLUMNS = false, typename In,
-    typename Out>
+template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, bool COLUMNS = false,
+    bool F32 = false, uint STAGE_ROWS = gemv_stage_packet_rows, typename In, typename Out>
 inline void gemv_body(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile,
     threadgroup uchar *shared, uint simdgroups, uint sg, uint lane, uint first_packet = 0) {
@@ -298,11 +322,14 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
     // rows' accumulators the located row costs more than the arithmetic
     // (`Weights::locate`).
     gemv_rows<W, U, PAIRED, R, (R == 1u)> at;
-    gemv_packets<W, U, PAIRED, R> current, next;
+    constexpr bool prefetch_packets = !(PAIRED && MAXM >= 8u);
+    gemv_packets<W, U, PAIRED, R> current;
     if (active) {
         at.locate(w, u, first_row, rows);
-        if (sub < packets)
-            current.load(w, u, at, first_packet + sub);
+        if constexpr (prefetch_packets) {
+            if (sub < packets)
+                current.load(w, u, at, first_packet + sub);
+        }
     }
     // The epilogue values of the output this lane emits, with its first
     // packet (`early`): lane sub emits output r * MAXM + m == sub.
@@ -310,7 +337,9 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
     if (gemv_emit<COLUMNS>::template ahead<PAIRED, R, MAXM, LANES>() && active && sub < R * MAXM
         && sub % MAXM < m_rows && first_row + sub / MAXM < rows)
         loaded = early<Out>::load(out, sub % MAXM, first_row + sub / MAXM);
-    uint chunk = min(packets, (gemv_stage_packet_rows / MAXM) / LANES * LANES);
+    static_assert(LANES * MAXM <= STAGE_ROWS / (F32 ? 2u : 1u),
+        "a chunk holds a packet per lane of every staged row");
+    uint chunk = min(packets, (STAGE_ROWS / (F32 ? 2u : 1u) / MAXM) / LANES * LANES);
     threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared);
     float acc[R][MAXM], acc2[R][MAXM];
     for (uint r = 0; r < R; ++r)
@@ -322,14 +351,20 @@ inline void gemv_body(thread const In &in, thread const Out &out, thread const W
         // call's reads of the threadgroup memory finish before this one
         // writes it.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        gemv_stage<MAXM>(in, m_rows, first, count, words, sg * 32u + lane, simdgroups * 32u);
+        gemv_stage<MAXM, In, F32>(in, m_rows, first, count, words, sg * 32u + lane, simdgroups * 32u);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (active) {
             for (uint local = sub; local < count; local += LANES) {
-                if (first + local + LANES < packets)
-                    next.load(w, u, at, first_packet + first + local + LANES);
-                gemv_accumulate<W, U, PAIRED, R, MAXM, A>(acc, acc2, current, local, count, words);
-                current = next;
+                if constexpr (prefetch_packets) {
+                    gemv_packets<W, U, PAIRED, R> next;
+                    if (first + local + LANES < packets)
+                        next.load(w, u, at, first_packet + first + local + LANES);
+                    gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words);
+                    current = next;
+                } else {
+                    current.load(w, u, at, first_packet + first + local);
+                    gemv_accumulate<W, U, PAIRED, R, MAXM, A, F32>(acc, acc2, current, local, count, words);
+                }
             }
         }
     }
@@ -342,35 +377,21 @@ inline void gemv(thread const In &in, thread const Out &out, thread const Weight
     gemv_body<W, W, false, R, MAXM, LANES>(in, out, w, w, m_rows, rows, k, tile, shared, SG, sg, lane);
 }
 
-template <typename W, uint R, uint MAXM, uint LANES = 32, typename In, typename Out>
+template <typename W, uint R, uint MAXM, uint LANES = 32, bool F32 = false,
+    uint STAGE_ROWS = gemv_stage_packet_rows, typename In, typename Out>
 inline void gemv_runtime(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane, uint first_packet = 0) {
-    gemv_body<W, W, false, R, MAXM, LANES>(in, out, w, w, m_rows, rows, k, tile, shared,
+    gemv_body<W, W, false, R, MAXM, LANES, false, F32, STAGE_ROWS>(in, out, w, w, m_rows, rows, k, tile, shared,
         simdgroups, sg, lane, first_packet);
 }
 
-// `gemv_runtime` with a column epilogue (`gemv_emit<true>`).
-template <typename W, uint R, uint MAXM, uint LANES = 32, typename In, typename Out>
-inline void gemv_columns_runtime(thread const In &in, thread const Out &out, thread const Weights<W> &w,
-    uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
-    uint simdgroups, uint sg, uint lane) {
-    gemv_body<W, W, false, R, MAXM, LANES, true>(in, out, w, w, m_rows, rows, k, tile, shared,
-        simdgroups, sg, lane);
-}
-
-template <typename G, typename U, uint SG, uint R, uint MAXM, uint LANES = 32, typename In, typename Out>
-inline void gemv_paired(thread const In &in, thread const Out &out, thread const Weights<G> &gate,
-    thread const Weights<U> &up, uint m_rows, uint rows, uint k, uint tile,
-    threadgroup uchar *shared, uint sg, uint lane) {
-    gemv_body<G, U, true, R, MAXM, LANES>(in, out, gate, up, m_rows, rows, k, tile, shared, SG, sg, lane);
-}
-
-template <typename G, typename U, uint R, uint MAXM, uint LANES = 32, typename In, typename Out>
+template <typename G, typename U, uint R, uint MAXM, uint LANES = 32,
+    uint STAGE_ROWS = gemv_stage_packet_rows, typename In, typename Out>
 inline void gemv_paired_runtime(thread const In &in, thread const Out &out, thread const Weights<G> &gate,
     thread const Weights<U> &up, uint m_rows, uint rows, uint k, uint tile,
     threadgroup uchar *shared, uint simdgroups, uint sg, uint lane) {
-    gemv_body<G, U, true, R, MAXM, LANES>(in, out, gate, up, m_rows, rows, k, tile, shared,
+    gemv_body<G, U, true, R, MAXM, LANES, false, false, STAGE_ROWS>(in, out, gate, up, m_rows, rows, k, tile, shared,
         simdgroups, sg, lane);
 }
 
@@ -511,10 +532,86 @@ inline void gemv_classes(thread const In &in, thread const Out &out, thread cons
     }
 }
 
+// The GEMV by the packets' recipe (`gemv_recipe`): the threadgroup's rows
+// (at most `gemv_recipe_rows_max`) staged once a chunk in their A storage,
+// quarter-major per row ([row][quarter][packet]) so a simdgroup's reads are
+// contiguous, in chunks of whole lane strides that fit the GEMV's declared
+// staging (`gemv_stage_packet_rows` packet rows of four words). A simdgroup
+// keeps the row mapping's R * 32 / LANES weight rows, each summed by all 32
+// lanes, lane l taking packets l, l + 32, .. of each chunk in order, then
+// `simd_sum`.
+constant constexpr uint gemv_recipe_rows_max = 8;
+
+template <typename W, uint R, uint LANES, uint STAGE_ROWS = gemv_stage_packet_rows, typename In, typename Out>
+inline void gemv_recipe_rows(thread const In &x, thread const Out &out, thread const Weights<W> &w, uint rows,
+    uint n, uint k, uint tile, threadgroup uchar *shared, uint simdgroups, uint sg, uint lane) {
+    typedef typename In::activation activation;
+    static_assert(STAGE_ROWS / gemv_recipe_rows_max >= 32u, "the staging holds a lane stride of every row");
+    const uint groups = k / 32u;
+    const uint capacity = STAGE_ROWS;
+    const uint chunk = rows * groups <= capacity ? groups : capacity / rows / 32u * 32u;
+    threadgroup uint4 *stage = reinterpret_cast<threadgroup uint4 *>(shared);
+    const uint tid = sg * 32u + lane, threads = simdgroups * 32u;
+    constexpr uint outputs = R * 32u / LANES;
+    const uint first = (tile * simdgroups + sg) * outputs;
+    float acc[outputs][gemv_recipe_rows_max] = {};
+    for (uint start = 0; start < groups; start += chunk) {
+        const uint count = min(chunk, groups - start);
+        // The rows' squares (first chunk) or the previous chunk's reads
+        // finish before this chunk is staged.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint item = tid; item < rows * count * 4u; item += threads) {
+            const uint m = item / (count * 4u), word = item % (count * 4u);
+            const uint g = word / 4u, q = word % 4u;
+            float4 even, odd;
+            x.load8(m, (start + g) * 32u + q * 8u, 0.0f, even, odd);
+            stage[(m * 4u + q) * count + g] = activation::pack8(even, odd);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        PROJECTION_UNROLL
+        for (uint r = 0; r < outputs; ++r) {
+            const uint row = first + r;
+            if (row >= n)
+                break;
+            for (uint g = lane; g < count; g += 32u) {
+                const auto packet = w.packet(row, start + g);
+                const auto codes = gemv_recipe<W>::decode(packet);
+                PROJECTION_UNROLL
+                for (uint m = 0; m < gemv_recipe_rows_max; ++m) {
+                    if (m >= rows)
+                        break;
+                    float4 even[4], odd[4];
+                    PROJECTION_UNROLL
+                    for (uint q = 0; q < 4u; ++q)
+                        activation::split8(stage[(m * 4u + q) * count + g], even[q], odd[q]);
+                    acc[r][m] += gemv_recipe<W>::dot(packet, codes, even, odd);
+                }
+            }
+        }
+    }
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL
+        for (uint r = 0; r < outputs; ++r) {
+            const uint row = first + r;
+            if (row >= n)
+                break;
+            PROJECTION_UNROLL
+            for (uint m = 0; m < gemv_recipe_rows_max; ++m) {
+                if (m >= rows)
+                    break;
+                const float sum = simd_sum(acc[r][m]);
+                if (lane == 0u)
+                    resolved.store(m, row, sum);
+            }
+        }
+    });
+}
+
 // The row GEMV of a launch whose form parameter may select the class walk
-// (CLASSES): the walk where it serves, the row mapping otherwise.
-template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, bool CLASSES, typename In,
-    typename Out>
+// (CLASSES): the walk where it serves, the row mapping otherwise, its
+// activations staged as F32 where the launch's STAGE asks (`gemv_stage`).
+template <typename W, typename U, bool PAIRED, uint R, uint MAXM, uint LANES, bool CLASSES, bool F32,
+    typename In, typename Out>
 inline void gemv_form(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile,
     threadgroup uchar *shared, uint simdgroups, uint sg, uint lane) {
@@ -523,12 +620,15 @@ inline void gemv_form(thread const In &in, thread const Out &out, thread const W
             lane);
         return;
     }
-    gemv_body<W, U, PAIRED, R, MAXM, LANES>(in, out, w, u, m_rows, rows, k, tile, shared, simdgroups, sg, lane);
+    gemv_body<W, U, PAIRED, R, MAXM, LANES, false, F32>(in, out, w, u, m_rows, rows, k, tile, shared, simdgroups,
+        sg, lane);
 }
 
 // ---------------------------------------------------------------------------
-// The GEMV over row tiles (`rows32` weights, M up to `gemv_tile_rows`): a
-// form of its own, selected by the launch.
+// The GEMV over row tiles (`rows32` weights): a form of its own, selected
+// by the launch. A native's GEMV launches of every row class take it
+// together, under the one TILED they all read, so a row is computed in one
+// form whichever class serves it.
 //
 // A thread owns one weight row. The threadgroup keeps the row mapping's
 // SG * R * 32 / LANES weight rows, so a row has LANES / R threads, thread
@@ -554,10 +654,6 @@ inline void gemv_form(thread const In &in, thread const Out &out, thread const W
 // thread and tensor: a launch of SG simdgroups declares
 //   shared_bytes (max(<the GEMV staging above>, SG * 128))
 // (SG * 256 for a paired GEMV).
-
-// Activation rows the form serves. From 3 rows up it loses to the row
-// mapping on q4k and q8 (M6: 136 against 119 µs at 3 rows, both tuned).
-constant constexpr uint gemv_tile_rows = 2;
 
 // A row's packets split into `ranges` contiguous ranges: range s holds the
 // `length(s)` packets from `start(s)`.
@@ -726,9 +822,9 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
                         for (uint m = 0; m < MAXM; ++m) {
                             float4 xe, xo;
                             A::split8(words[gemv_word(chunk.slot(range) + at, step, m, slots)], xe, xo);
-                            acc[j][m] = gemv_step_add<W>(acc[j][m], a[j].current, ae, ao, xe, xo);
+                            acc[j][m] = gemv_step_add<W>(acc[j][m], a[j].current, step, ae, ao, xe, xo);
                             if (PAIRED)
-                                acc2[j][m] = gemv_step_add<U>(acc2[j][m], b[j].current, be, bo, xe, xo);
+                                acc2[j][m] = gemv_step_add<U>(acc2[j][m], b[j].current, step, be, bo, xe, xo);
                         }
                     }
                 }
@@ -739,47 +835,251 @@ inline void gemv_tile_row(thread const In &in, thread const Out &out, thread con
     // own: every thread publishes its ranges' sum and the row's first thread
     // adds them.
     threadgroup float *sums = reinterpret_cast<threadgroup float *>(shared);
-    PROJECTION_UNROLL
-    for (uint m = 0; m < MAXM; ++m) {
-        if (m < m_rows) {
-            float own[R], own2[R];
-            PROJECTION_UNROLL
-            for (uint j = 0; j < R; ++j) {
-                own[j] = acc[j][m];
-                own2[j] = acc2[j][m];
-            }
-            // The staged activations (and the previous round) are read
-            // before the sums overwrite them.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            sums[thread_index] = gemv_pair_sum<R>(own);
-            if (PAIRED)
-                sums[threads + thread_index] = gemv_pair_sum<R>(own2);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (active && share == 0u) {
-                float part[sharers], part2[sharers];
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL
+        for (uint m = 0; m < MAXM; ++m) {
+            if (m < m_rows) {
+                float own[R], own2[R];
                 PROJECTION_UNROLL
-                for (uint s = 0; s < sharers; ++s) {
-                    part[s] = sums[within + s * span];
-                    part2[s] = PAIRED ? sums[threads + within + s * span] : 0.0f;
+                for (uint j = 0; j < R; ++j) {
+                    own[j] = acc[j][m];
+                    own2[j] = acc2[j][m];
                 }
-                emit<PAIRED>::run(out, m, n, gemv_pair_sum<sharers>(part), gemv_pair_sum<sharers>(part2));
+                // The staged activations (and the previous round) are read
+                // before the sums overwrite them.
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                sums[thread_index] = gemv_pair_sum<R>(own);
+                if (PAIRED)
+                    sums[threads + thread_index] = gemv_pair_sum<R>(own2);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active && share == 0u) {
+                    float part[sharers], part2[sharers];
+                    PROJECTION_UNROLL
+                    for (uint s = 0; s < sharers; ++s) {
+                        part[s] = sums[within + s * span];
+                        part2[s] = PAIRED ? sums[threads + within + s * span] : 0.0f;
+                    }
+                    emit<PAIRED>::run(resolved, m, n, gemv_pair_sum<sharers>(part), gemv_pair_sum<sharers>(part2));
+                }
             }
+        }
+    });
+}
+
+// Whether a GEMV over `w` takes the tile form.
+template <typename W>
+inline bool gemv_tile_row_serves(thread const Weights<W> &w) {
+    return w.tile() > 1u;
+}
+
+// Row-window views for running unordered segments of a mixed ordered GEMV in
+// 2-row windows with register-held RMS inverses (`0` static threadgroup bytes).
+template <typename RawIn>
+struct RegPairOrderedNorm {
+    typedef typename RawIn::activation activation;
+    RawIn raw;
+    uint first_row;
+    float inv0, inv1;
+    uint width() const { return raw.width(); }
+    void load8(uint m, uint k, float, thread float4 &even, thread float4 &odd) const {
+        raw.load8(first_row + m, k, m == 0u ? inv0 : inv1, even, odd);
+    }
+};
+
+template <typename RawIn>
+struct SharedOrderedNorm {
+    typedef typename RawIn::activation activation;
+    RawIn raw;
+    threadgroup const float *inv;
+    uint width() const { return raw.width(); }
+    void load8(uint m, uint k, float, thread float4 &even, thread float4 &odd) const {
+        raw.load8(m, k, inv[m], even, odd);
+    }
+};
+
+struct SharedGlobals {
+    threadgroup const float *g;
+    float at(uint m) const { return g[m]; }
+};
+
+template <typename W, typename U, bool PAIRED, uint R, uint LANES, uint SIMDGROUPS, typename RawIn, typename Out>
+inline void gemv_prestaged_one(thread const RawIn &raw, thread const Out &out, thread const Weights<W> &w,
+    thread const Weights<U> &u, uint rows, uint k, uint tile, threadgroup uchar *shared, uint sg, uint lane) {
+    static_assert(LANES == 32 || LANES == 16 || LANES == 8, "a GEMV lane group is 8, 16 or 32 lanes");
+    typedef typename RawIn::activation A;
+    const uint group = lane / LANES, sub = lane % LANES;
+    const uint first_row = ((tile * SIMDGROUPS + sg) * (32u / LANES) + group) * R;
+    const bool active = first_row < rows;
+    const uint packets = k >> 5u;
+    constexpr bool preload_before_stage = !(PAIRED && R >= 4u);
+    gemv_rows<W, U, PAIRED, R, (R == 1u)> at;
+    gemv_packets<W, U, PAIRED, R> current;
+    if (active) {
+        at.locate(w, u, first_row, rows);
+        if constexpr (preload_before_stage) {
+            if (sub < packets)
+                current.load(w, u, at, sub);
+        }
+    }
+    typename early<Out>::values loaded = {};
+    if (gemv_emit<false>::template ahead<PAIRED, R, 1u, LANES>() && active && sub < R && first_row + sub < rows)
+        loaded = early<Out>::load(out, 0u, first_row + sub);
+    threadgroup uint4 *words = reinterpret_cast<threadgroup uint4 *>(shared);
+    if (!ordered_stage_single_gemv_words<SIMDGROUPS>(raw, k, shared, sg, lane)) {
+        threadgroup float *smem_inv = reinterpret_cast<threadgroup float *>(shared);
+        raw.ordered_inverses(1u, smem_inv, sg, lane, SIMDGROUPS);
+        const float inv0 = smem_inv[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const RegPairOrderedNorm<RawIn> in{raw, 0u, inv0, inv0};
+        gemv_stage<1u>(in, 1u, 0u, packets, words, sg * 32u + lane, SIMDGROUPS * 32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if constexpr (!preload_before_stage) {
+        if (active && sub < packets)
+            current.load(w, u, at, sub);
+    }
+    float acc[R][1], acc2[R][1];
+    PROJECTION_UNROLL
+    for (uint r = 0; r < R; ++r)
+        acc[r][0] = acc2[r][0] = 0.0f;
+    if (active) {
+        for (uint local = sub; local < packets; local += LANES) {
+            gemv_packets<W, U, PAIRED, R> next;
+            if (local + LANES < packets)
+                next.load(w, u, at, local + LANES);
+            gemv_accumulate<W, U, PAIRED, R, 1u, A>(acc, acc2, current, local, packets, words);
+            current = next;
+        }
+    }
+    gemv_emit<false>::template run<PAIRED, R, 1u, LANES>(out, acc, acc2, 1u, rows, first_row, sub, loaded);
+}
+
+template <typename W0, typename W1, bool PAIRED, uint NB, typename In, typename Out>
+__attribute__((noinline))
+static void unordered_gemv_batch_run(thread const In &in, thread const Out &out,
+    thread const Weights<W0> &w0, thread const Weights<W1> &w1, uint m, uint n, uint k, uint tile,
+    threadgroup uchar *shared, uint simdgroups, uint sg, uint lane) {
+    gemv_batch_body<W0, W1, PAIRED, 1u, NB>(in, out, w0, w1, m, n, k, tile, shared, simdgroups, sg, lane);
+}
+
+template <typename In>
+struct RowOffsetIn {
+    typedef typename In::activation activation;
+    In base_in;
+    uint row_offset;
+    uint width() const { return base_in.width(); }
+    void load8(uint m, uint k, float inv, thread float4 &even, thread float4 &odd) const {
+        base_in.load8(row_offset + m, k, inv, even, odd);
+    }
+};
+
+template <typename Out>
+struct RowOffsetOut {
+    Out base_out;
+    uint row_offset;
+    void store(uint m, uint n, float v) const { base_out.store(row_offset + m, n, v); }
+    void store_pair(uint m, uint n, float gate, float up) const { base_out.store_pair(row_offset + m, n, gate, up); }
+};
+
+template <typename W0, typename W1, bool PAIRED, uint ROWS, uint MAXM, uint LANES, int RECIPE, uint SIMDGROUPS,
+    uint STATIC_K = 0u, typename RawIn, typename Out>
+__attribute__((noinline))
+static void unordered_from_ordered_maxm_run(thread const RawIn &raw, thread const Out &out,
+    thread const Weights<W0> &w0, thread const Weights<W1> &w1, uint m, uint n, uint k, uint tile,
+    threadgroup uchar *shared, threadgroup float *inv_smem, threadgroup float *globals_smem, uint sg, uint lane) {
+    static_assert(!(MAXM > 8u && gemv_recipe<W0>::value), "gemv_recipe_rows supports at most 8 rows");
+    constexpr bool USE_BATCH = (MAXM > 8u) && !gemv_recipe<W0>::value;
+    if constexpr (RECIPE == 0 && !gemv_recipe<W0>::value) {
+        constexpr bool PRESTAGED_ONLY = (MAXM == 1u) && (STATIC_K > 0u) && ((STATIC_K & 31u) == 0u)
+            && ((STATIC_K >> 5u) <= mixed_gemv_stage_packet_rows);
+        if constexpr (PRESTAGED_ONLY) {
+            if (m == 1u) {
+                gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS>(
+                    raw, out, w0, w1, n, k, tile, shared, sg, lane);
+            }
+        } else {
+            if constexpr (MAXM == 1u) {
+                if (m == 1u && k > 0u && (k & 31u) == 0u && (k >> 5u) <= mixed_gemv_stage_packet_rows) {
+                    gemv_prestaged_one<W0, W1, PAIRED, ROWS, LANES, SIMDGROUPS>(
+                        raw, out, w0, w1, n, k, tile, shared, sg, lane);
+                    return;
+                }
+            }
+            constexpr uint min_shared_bytes = USE_BATCH ? gemv_batch_shared_bytes
+                : ((MAXM == 1u) ? 1024u : ((MAXM == 2u) ? 1536u : ((MAXM == 4u) ? 2560u : 4608u)));
+            const uint avail_bytes = metal::max(min_shared_bytes,
+                metal::min(((k + 31u) >> 5u) * MAXM, mixed_gemv_stage_packet_rows) * 64u);
+            threadgroup float *smem = reinterpret_cast<threadgroup float *>(shared);
+            raw.ordered_inverses_sram(m, smem, smem, avail_bytes >> 2u, sg, lane, SIMDGROUPS);
+            if (sg == 0u && lane < MAXM)
+                inv_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            SharedOrderedNorm<RawIn> input{raw, inv_smem};
+            if constexpr (USE_BATCH) {
+                constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
+                unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
+                    input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            } else if constexpr (MAXM == 8u && PAIRED && ROWS > 2u) {
+                for (uint base = 0u; base < m; base += 4u) {
+                    const uint chunk = metal::min(4u, m - base);
+                    const RowOffsetIn<SharedOrderedNorm<RawIn>> sliced_in{input, base};
+                    const RowOffsetOut<Out> sliced_out{out, base};
+                    gemv_body<W0, W1, PAIRED, ROWS, 4u, LANES, false, false, mixed_gemv_stage_packet_rows>(
+                        sliced_in, sliced_out, w0, w1, chunk, n, k, tile, shared, SIMDGROUPS, sg, lane);
+                }
+            } else {
+                gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows>(
+                    input, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            }
+        }
+    } else {
+        constexpr uint min_shared_bytes = USE_BATCH ? gemv_batch_shared_bytes
+            : ((MAXM == 1u) ? 1024u : ((MAXM == 2u) ? 1536u : ((MAXM == 4u) ? 2560u : ((MAXM == 8u) ? 4608u : 8704u))));
+        const uint avail_bytes = metal::max(min_shared_bytes,
+            metal::min(((k + 31u) >> 5u) * MAXM, mixed_gemv_stage_packet_rows) * 64u);
+        threadgroup float *smem = reinterpret_cast<threadgroup float *>(shared);
+        raw.ordered_inverses_sram(m, smem, smem, avail_bytes >> 2u, sg, lane, SIMDGROUPS);
+        if (sg == 0u && lane < MAXM)
+            inv_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        SharedOrderedNorm<RawIn> input{raw, inv_smem};
+        if constexpr (RECIPE == 1 || RECIPE == 2) {
+            operands<RECIPE>::rows(input, m, k, smem, SIMDGROUPS, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u && lane < MAXM)
+                globals_smem[lane] = (lane < m) ? smem[lane] : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const Nvfp4Rows<SharedOrderedNorm<RawIn>, SharedGlobals, RECIPE == 2> x{input, SharedGlobals{globals_smem}};
+            if constexpr (gemv_recipe<W0>::value) {
+                gemv_recipe_rows<W0, ROWS, LANES, mixed_gemv_stage_packet_rows>(x, out, w0, m, n, k, tile, shared,
+                    SIMDGROUPS, sg, lane);
+            } else if constexpr (USE_BATCH) {
+                constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
+                unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
+                    x, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            } else {
+                gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows>(
+                    x, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            }
+        } else if constexpr (RECIPE == 3) {
+            const Mxfp8Rows<SharedOrderedNorm<RawIn>> x{input};
+            if constexpr (gemv_recipe<W0>::value) {
+                gemv_recipe_rows<W0, ROWS, LANES, mixed_gemv_stage_packet_rows>(x, out, w0, m, n, k, tile, shared,
+                    SIMDGROUPS, sg, lane);
+            } else if constexpr (USE_BATCH) {
+                constexpr uint NB = (MAXM <= 8u) ? 1u : 2u;
+                unordered_gemv_batch_run<W0, W1, PAIRED, NB>(
+                    x, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            } else {
+                gemv_body<W0, W1, PAIRED, ROWS, MAXM, LANES, false, false, mixed_gemv_stage_packet_rows>(
+                    x, out, w0, w1, m, n, k, tile, shared, SIMDGROUPS, sg, lane);
+            }
+        } else {
+            gemv_recipe_rows<W0, ROWS, LANES, mixed_gemv_stage_packet_rows>(input, out, w0, m, n, k, tile, shared,
+                SIMDGROUPS, sg, lane);
         }
     }
 }
-
-// Whether a GEMV of `m_rows` activation rows over `w` takes the tile form.
-template <typename W>
-inline bool gemv_tile_row_serves(thread const Weights<W> &w, uint m_rows) {
-    return w.tile() > 1u && m_rows <= gemv_tile_rows;
-}
-
-// Instantiate the tile form for the activation-row bound MAXM in {1, 2}.
-#define PROJECTION_FOR_TILE_ROWS(rows, ...)                                     \
-    do {                                                                        \
-        if ((rows) <= 1) { constexpr uint MAXM = 1; __VA_ARGS__; }              \
-        else { constexpr uint MAXM = 2; __VA_ARGS__; }                          \
-    } while (0)
 
 // Instantiate a GEMV body for the activation-row bound MAXM in {1, 2, 4, 8}.
 #define PROJECTION_FOR_ROWS(rows, ...)                                          \
@@ -790,8 +1090,29 @@ inline bool gemv_tile_row_serves(thread const Weights<W> &w, uint m_rows) {
         else { constexpr uint MAXM = 8; __VA_ARGS__; }                          \
     } while (0)
 
+// Instantiate a GEMV body for the activation-row bound MAXM in {2, 4}
+// (paired gathered kernels chunk by 4 to avoid the paired MAXM = 8
+// instantiation, which suffers non-deterministic NVFP4 corruption on
+// applegpu_g17s / msl-4.1).
+#define PROJECTION_FOR_ROWS_24(rows, ...)                                       \
+    do {                                                                        \
+        if ((rows) <= 2) { constexpr uint MAXM = 2; __VA_ARGS__; }              \
+        else { constexpr uint MAXM = 4; __VA_ARGS__; }                          \
+    } while (0)
+
+// Instantiate a GEMV body for the activation-row bound MAXM in {2, 4, 8}
+// (multi-row gathered kernels handle r == 1 in a dedicated MAXM = 1 launch
+// and chunk r > 8 by 8, avoiding 1-row register bloat while covering up to
+// 8 rows in a single weight pass).
+#define PROJECTION_FOR_ROWS_248(rows, ...)                                      \
+    do {                                                                        \
+        if ((rows) <= 2) { constexpr uint MAXM = 2; __VA_ARGS__; }              \
+        else if ((rows) <= 4) { constexpr uint MAXM = 4; __VA_ARGS__; }         \
+        else { constexpr uint MAXM = 8; __VA_ARGS__; }                          \
+    } while (0)
+
 // The same in the launches of an entry that launches its GEMV per row count,
-// one for one activation row, one for two and one for three up to BATCH_FROM
+// one for one activation row, one for two and one for three up to VERIFY_ROWS
 // (at most 8): each instantiates only the bounds it runs. A kernel holds the
 // registers of every bound it instantiates, and a kernel that also holds a
 // wider body's runs slower for bounds it never takes (on the M1 10% at one
@@ -800,16 +1121,24 @@ inline bool gemv_tile_row_serves(thread const Weights<W> &w, uint m_rows) {
 // its launch's count, PROJECTION_FOR_<count>_ROWS.
 #define PROJECTION_FOR_ONE_ROWS(rows, ...)                                      \
     do { constexpr uint MAXM = 1; __VA_ARGS__; } while (0)
-#define PROJECTION_FOR_ONE_TILE_ROWS(rows, ...) PROJECTION_FOR_ONE_ROWS(rows, __VA_ARGS__)
 #define PROJECTION_FOR_PAIR_ROWS(rows, ...)                                     \
     do { constexpr uint MAXM = 2; __VA_ARGS__; } while (0)
-#define PROJECTION_FOR_PAIR_TILE_ROWS(rows, ...) PROJECTION_FOR_PAIR_ROWS(rows, __VA_ARGS__)
+static_assert(SEISMIC_CONST_PROJECTION_GEMV_MAX_M <= 8, "the GEMV bodies serve at most 8 rows");
+// `dense.seismic`'s `gemv_rows` sizes `shared_bytes` for `B = 4` when `M <= 4`
+// and `B = 8` when `M >= 5`. Keep `MAXM` matched to `B` so `MATRIX_FROM = 9`
+// at `M = 3..4` never stages `MAXM = 8` rows past the 4-row TGEM allocation.
 #define PROJECTION_FOR_SEVERAL_ROWS(rows, ...)                                  \
     do {                                                                        \
-        if ((rows) <= 4) { constexpr uint MAXM = 4; __VA_ARGS__; }              \
-        else { constexpr uint MAXM = 8; __VA_ARGS__; }                          \
+        if constexpr (MATRIX_FROM <= 5) {                                       \
+            constexpr uint MAXM = 4;                                            \
+            __VA_ARGS__;                                                        \
+        } else if ((rows) <= 4) {                                               \
+            constexpr uint MAXM = 4;                                            \
+            __VA_ARGS__;                                                        \
+        } else {                                                                \
+            constexpr uint MAXM = 8;                                            \
+            __VA_ARGS__;                                                        \
+        }                                                                       \
     } while (0)
-#define PROJECTION_FOR_SEVERAL_TILE_ROWS(rows, ...)                             \
-    do { constexpr uint MAXM = 2; __VA_ARGS__; } while (0)
 
 } // namespace projection

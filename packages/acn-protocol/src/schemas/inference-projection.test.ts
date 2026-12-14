@@ -4,10 +4,9 @@ import { HardwareSnapshot, ModelInstancesSnapshot } from "@magnitudedev/icn-prot
 import { projectInferenceHardware, summarizeInferenceHardware } from "./inference-projection"
 
 const store = (id: string) => ({
-  id, total_capacity_bytes: 64, stable_capacity_bytes: 60, allocation_capacity_bytes: 64,
-  planning_reserve_bytes: 4, emergency_reserve_bytes: 1, capacity_basis: "linux_mem_total",
+  id, total_capacity_bytes: 64, allocation_capacity_bytes: 64, capacity_basis: "linux_mem_total",
 })
-const host = { store: store("system"), available_bytes: 40, current_free_bytes: 32 }
+const host = { store: store("system"), current_free_bytes: 32 }
 const executor = (id: string, backend: string, paths: number[], reason?: string) => ({
   id, backend, name: "Test GPU", description: "Test GPU", device_placement: paths, upload_placement: paths,
   availability: reason === undefined ? { type: "available", stable_capacity_bytes: 60 }
@@ -22,7 +21,7 @@ const paths = [
   { id: 1, executor: "vulkan:0", store: "system", grant: null },
 ]
 const fields = (overrides: Record<string, unknown> = {}) => ({
-  captured_at: 1, platform: "linux", architecture: "x86_64", cpu_model: "AMD EPYC 7742", logical_cores: 4,
+  captured_at: 1, platform: "linux", architecture: "x86_64", form_factor: "unknown", cpu_model: "AMD EPYC 7742", chip_cores: 2, logical_cpus: 4, cpu_pool_cores: 2,
   native_build: "test", topology_fingerprint: "test", host_ram: host, device_memory: [],
   volumes: [], physical_devices: [cpu], selected_executor: "host-cpu", access_paths: [], transfer_paths: [], ...overrides,
 })
@@ -36,14 +35,23 @@ const instances = (...ready: { id: string; backend: string }[]) => Schema.decode
 })
 const none = instances()
 
-it("preserves machine-wide physical core counts independently of process parallelism", () => {
-  const value = Effect.runSync(projectInferenceHardware(snapshot({ physical_cores: 128 }), none))
-  expect(value.physicalCores).toEqual(Option.some(128))
-  expect(value.logicalCores).toBe(4)
+it("reports the topology's cores, its logical CPUs and the engine's pool as separate counts", () => {
+  // A 4-vCPU VM of two SMT cores, the service confined to one.
+  const value = Effect.runSync(projectInferenceHardware(snapshot({ chip_cores: 2, logical_cpus: 4, cpu_pool_cores: 1 }), none))
+  expect([value.chipCores, value.logicalCpus, value.cpuPoolCores]).toEqual([2, 4, 1])
   expect(value.processor).toEqual(Option.some("AMD EPYC 7742"))
 })
-it.each([undefined, null, 0])("keeps an unavailable physical core observation absent: %s", count => {
-  expect(Effect.runSync(projectInferenceHardware(snapshot(count === undefined ? {} : { physical_cores: count }), none)).physicalCores).toEqual(Option.none())
+it("admits no snapshot without its core counts", () => {
+  for (const field of ["chip_cores", "logical_cpus", "cpu_pool_cores"] as const) {
+    const { [field]: _, ...without } = fields()
+    expect(Either.isLeft(Schema.decodeUnknownEither(HardwareSnapshot)(without))).toBe(true)
+  }
+})
+it("names the machine as the service's firmware reader does, its enclosure even where it names no model", () => {
+  const machine = { manufacturer: "LENOVO", model: "21K4S2YW00", family: null, version: "ThinkPad T14 Gen 4" }
+  expect(Effect.runSync(projectInferenceHardware(snapshot({ machine_identity: machine, form_factor: "portable" }), none)).identity).toEqual({
+    _tag: "Identified", manufacturer: "LENOVO", model: "21K4S2YW00", family: Option.none(), version: Option.some("ThinkPad T14 Gen 4"), formFactor: "Portable" })
+  expect(Effect.runSync(projectInferenceHardware(snapshot({ form_factor: "mini_pc" }), none)).identity).toEqual({ _tag: "Unavailable", formFactor: "MiniPc" })
 })
 it("counts host RAM within the process's memory limits, as a container's limit sets them", () => {
   const limited = { ...host, store: { ...store("system"), allocation_capacity_bytes: 6 }, current_free_bytes: 5 }
@@ -98,12 +106,21 @@ it("rejects an active device that is not reported", () => {
     .toBe("Left")
 })
 it("rejects a device placement on a store that is not a memory domain", () => {
-  const volume = { store: store("volume"), current_free_bytes: 8 }
+  const volume = { store: store("volume"), current_free_bytes: 8, roles: [] }
   const value = projectInferenceHardware(snapshot({
     volumes: [volume], physical_devices: [gpu],
     access_paths: [paths[0], { ...paths[1], store: "volume" }],
   }), none)
   expect(Effect.runSync(Effect.either(value))._tag).toBe("Left")
+})
+it("reports the free bytes of the model store's volume, and none without one", () => {
+  const volume = (id: string, roles: string[], free: number) => ({ store: store(id), current_free_bytes: free, roles })
+  const storage = (volumes: unknown[]) =>
+    Effect.runSync(projectInferenceHardware(snapshot({ volumes }), none)).modelStorage
+  expect(storage([volume("cache", ["kernel_cache"], 3), volume("models", ["model_store"], 8)])).toEqual(Option.some({ freeBytes: 8 }))
+  expect(storage([volume("both", ["model_store", "kernel_cache"], 5)])).toEqual(Option.some({ freeBytes: 5 }))
+  expect(storage([volume("cache", ["kernel_cache"], 3)])).toEqual(Option.none())
+  expect(storage([])).toEqual(Option.none())
 })
 it("admits no snapshot without host RAM and its free reading, or without a serving device", () => {
   const { host_ram: _, ...withoutHost } = fields()
@@ -114,9 +131,12 @@ it("admits no snapshot without host RAM and its free reading, or without a servi
 })
 it("summarizes the serving device and counts one GPU across backend views", () => {
   const summary = Effect.runSync(summarizeInferenceHardware(
-    snapshot({ physical_devices: [gpu], selected_executor: "cuda:0", access_paths: paths, physical_cores: 8 }), none))
+    snapshot({ physical_devices: [gpu], selected_executor: "cuda:0", access_paths: paths, cpu_pool_cores: 8, logical_cpus: 16 }), none))
   expect(summary).toMatchObject({ backend: "cuda", gpuName: Option.some("Test GPU"), gpuKind: Option.some("integrated"),
-    gpuCount: 1, gpuMemoryBytes: Option.some(64), cpuCores: Option.some(8), memoryBytes: 64 })
+    gpuCount: 1, gpuMemoryBytes: Option.some(64), cpuPoolCores: 8, logicalCpus: 16, memoryBytes: 64 })
+  const limited = Effect.runSync(summarizeInferenceHardware(
+    snapshot({ host_ram: { ...host, store: { ...host.store, total_capacity_bytes: 512, allocation_capacity_bytes: 128 } } }), none))
+  expect(limited.memoryBytes).toBe(128)
 })
 it("names a resident model's device, and otherwise the serving device", () => {
   const discrete = { id: "physical-dgpu", kind: "gpu", executors: [{ ...executor("cuda:1", "cuda", [2]), name: "Discrete GPU" }] }
@@ -153,8 +173,115 @@ it("explains an unused GPU from its own reason, then the backend diagnostic, and
   expect(reason([gpu.executors[0]], { backend_diagnostics: [diagnostic] })).toEqual(Option.some("cuda: no driver"))
   expect(reason([gpu.executors[0]])).toEqual(Option.some("cuda: not selected"))
 })
+it("surfaces rejected higher-priority backend reason when Vulkan falls back on the same GPU (#549)", () => {
+  const cudaRejected = "NVIDIA GB10: NVRTC is unavailable: missing libnvrtc.so.12"
+  const fallbackSnapshot = snapshot({
+    physical_devices: [
+      cpu,
+      {
+        ...gpu,
+        executors: [
+          executor("cuda:0", "cuda", [], cudaRejected),
+          executor("vulkan:0", "vulkan", [1]),
+        ],
+      },
+    ],
+    selected_executor: "vulkan:0",
+    access_paths: [paths[1]],
+  })
+  expect(Effect.runSync(projectInferenceHardware(fallbackSnapshot, none)).gpuUnusedReason)
+    .toBe(`cuda: ${cudaRejected}`)
+  expect(Effect.runSync(summarizeInferenceHardware(fallbackSnapshot, none)).gpuUnusedReason)
+    .toEqual(Option.some(`cuda: ${cudaRejected}`))
+
+  // Healthy CUDA selection produces no unused reason.
+  const healthySnapshot = snapshot({
+    physical_devices: [cpu, gpu],
+    selected_executor: "cuda:0",
+    access_paths: paths,
+  })
+  expect(Effect.runSync(projectInferenceHardware(healthySnapshot, none)).gpuUnusedReason)
+    .toBeUndefined()
+})
+it("falls back to non-CPU backend diagnostics when no physical GPU executor is present", () => {
+  const withDiagnostics = snapshot({
+    backend_diagnostics: [
+      { source: { type: "host" }, message: "ignored host note" },
+      { source: { type: "backend", backend: "cpu" }, message: "ignored cpu note" },
+      { source: { type: "backend", backend: "vulkan" }, message: "Vulkan loader not found" },
+    ],
+  })
+  expect(Effect.runSync(summarizeInferenceHardware(withDiagnostics, none)).gpuUnusedReason)
+    .toEqual(Option.some("vulkan: Vulkan loader not found"))
+  expect(Effect.runSync(projectInferenceHardware(withDiagnostics, none)).gpuUnusedReason)
+    .toBe("vulkan: Vulkan loader not found")
+
+  const onlyCpuDiagnostics = snapshot({
+    backend_diagnostics: [{ source: { type: "backend", backend: "cpu" }, message: "cpu note" }],
+  })
+  expect(Effect.runSync(summarizeInferenceHardware(onlyCpuDiagnostics, none)).gpuUnusedReason)
+    .toEqual(Option.none())
+  expect(Effect.runSync(projectInferenceHardware(onlyCpuDiagnostics, none)).gpuUnusedReason)
+    .toBeUndefined()
+})
 it("reports no GPU fields on a CPU-only machine", () => {
   const summary = Effect.runSync(summarizeInferenceHardware(snapshot({ cpu_model: null }), none))
   expect(summary).toEqual({ backend: "cpu", gpuName: Option.none(), gpuKind: Option.none(), gpuMemoryBytes: Option.none(),
-    gpuCount: 0, gpuUnusedReason: Option.none(), cpuModel: Option.none(), cpuCores: Option.some(4), memoryBytes: 64 })
+    gpuCount: 0, gpuUnusedReason: Option.none(), cpuModel: Option.none(), cpuPoolCores: 2, logicalCpus: 4, memoryBytes: 64 })
+})
+it("folds APU BIOS carve-out into one UnifiedMemory domain and projects unifiedGpuCapacityBytes (#492)", () => {
+  // Windows Strix Halo: 32 GB WindowsTotalPhys + 96 GB BIOS carve-out, 110 GB stable Vulkan aperture.
+  const apuExec = {
+    ...executor("vulkan:0", "vulkan", [0, 1]),
+    name: "AMD Radeon(TM) 8060S Graphics",
+    availability: { type: "available", stable_capacity_bytes: 110 },
+  }
+  const apuDevice = { id: "uuid:strix", kind: "integrated_gpu", executors: [apuExec] }
+  const projected = Effect.runSync(projectInferenceHardware(snapshot({
+    platform: "windows",
+    host_ram: { store: { ...store("system"), total_capacity_bytes: 32, allocation_capacity_bytes: 32 }, current_free_bytes: 20 },
+    device_memory: [{
+      physical_device_id: "uuid:strix",
+      store: { ...store("uuid:strix"), total_capacity_bytes: 96, allocation_capacity_bytes: 96, capacity_basis: "dxgi_dedicated_memory" },
+      current_free_bytes: null,
+    }],
+    physical_devices: [cpu, apuDevice],
+    selected_executor: "vulkan:0",
+    access_paths: [
+      { id: 0, executor: "vulkan:0", store: "uuid:strix", grant: { bytes: 96, basis: "dxgi_dedicated_memory", remaining_bytes: null } },
+      { id: 1, executor: "vulkan:0", store: "system", grant: { bytes: 14, basis: "vulkan_heaps_beyond_dedicated", remaining_bytes: null } },
+    ],
+  }), none))
+  expect(projected.totalSystemMemoryBytes).toBe(128)
+  expect(projected.unifiedGpuCapacityBytes).toBe(110)
+  // Must NOT double-list UnifiedMemory + PhysicalDevice for the same APU!
+  expect(projected.memoryDomains).toEqual([
+    { memoryDomainId: "system", kind: "UnifiedMemory", totalBytes: 128, availableBytes: Option.some(116) },
+  ])
+  expect(projected.accelerators[0]?.executors[0]?.memoryDomainIds).toEqual(["system"])
+})
+it("excludes integrated GPU BIOS carve-out from PhysicalDevice domains on hybrid iGPU + dGPU laptops", () => {
+  const igpu = { id: "uuid:igpu", kind: "integrated_gpu", executors: [executor("vulkan:0", "vulkan", [0, 1])] }
+  const dgpu = { id: "uuid:dgpu", kind: "gpu", executors: [{ ...executor("cuda:0", "cuda", [2]), name: "RTX 4060" }] }
+  const projected = Effect.runSync(projectInferenceHardware(snapshot({
+    platform: "linux",
+    host_ram: { store: { ...store("system"), total_capacity_bytes: 31, allocation_capacity_bytes: 31 }, current_free_bytes: 20 },
+    device_memory: [
+      { physical_device_id: "uuid:igpu", store: { ...store("uuid:igpu"), total_capacity_bytes: 1, allocation_capacity_bytes: 1 }, current_free_bytes: null },
+      { physical_device_id: "uuid:dgpu", store: { ...store("uuid:dgpu"), total_capacity_bytes: 8, allocation_capacity_bytes: 8 }, current_free_bytes: 7 },
+    ],
+    physical_devices: [cpu, igpu, dgpu],
+    selected_executor: "cuda:0",
+    access_paths: [
+      { id: 0, executor: "vulkan:0", store: "uuid:igpu", grant: null },
+      { id: 1, executor: "vulkan:0", store: "system", grant: null },
+      { id: 2, executor: "cuda:0", store: "uuid:dgpu", grant: null },
+    ],
+  }), none))
+  expect(projected.totalSystemMemoryBytes).toBe(32)
+  expect(projected.unifiedGpuCapacityBytes).toBeUndefined()
+  expect(projected.memoryDomains.map(d => [d.memoryDomainId, d.kind, d.totalBytes])).toEqual([
+    ["system", "System", 32],
+    ["uuid:dgpu", "PhysicalDevice", 8],
+  ])
 })

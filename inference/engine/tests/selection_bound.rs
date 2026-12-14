@@ -15,7 +15,7 @@ use magnitude_engine::{
 };
 use magnitude_executor::{
     self as executor,
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     ExecutionPath, ExecutorDomain, RequestId, StateBindings, TokenId,
 };
 use magnitude_family_contracts::{PreparedModelInput, TokenPlan};
@@ -42,11 +42,7 @@ fn plain_owner(limits: ServiceLimits) -> (Host, usize, std::sync::Arc<ByteBpeTok
         std::env::var_os("MAGNITUDE_TEST_MTP_GGUF").expect("set MAGNITUDE_TEST_MTP_GGUF"),
     );
     let resolved = EngineConfiguration {
-        package: PackageOptions {
-            target: model,
-            projector: ProjectorSelection::Disabled,
-            draft: None,
-        },
+        package: PackageOptions::single(model, ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
             method: ModelMethod::Plain,
@@ -56,19 +52,20 @@ fn plain_owner(limits: ServiceLimits) -> (Host, usize, std::sync::Arc<ByteBpeTok
             exported_logits_rows: 0,
             numerical_profile: None,
             weight_bound: None,
+            record_routes: false,
         },
         context_tokens: Some(1024),
         service: limits.clone(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
         kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap();
     let vocabulary = resolved.manifest.definition.decoder.vocabulary as usize;
     let tokenizer = resolved.host.shared_tokenizer();
-    let package = resolved.host.shared_package();
+    let package = std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap());
     let (domain, bindings, _) = build_native_domain(&resolved.manifest, package).unwrap();
     let host = Host::new(|wakes| {
         Owner::with_prefix_cache_capacity(
@@ -143,7 +140,7 @@ fn a_prefill_round_finishes_at_most_the_selection_bound_and_defers_the_rest() {
     // of the cohort in one round: five prompts would finish together.
     const BOUND: usize = 2;
     let limits = ServiceLimits {
-        prefill_tokens: 256,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(256),
         decode_tokens: BOUND,
         decode_share: 0.5,
         locality_seconds: 1.0,
@@ -196,16 +193,12 @@ fn a_prefill_round_finishes_at_most_the_selection_bound_and_defers_the_rest() {
 
 /// A plain native domain whose selection bound is `bound`, exporting logits
 /// for `exported` rows.
-fn plain_domain(bound: usize, exported: usize) -> (ExecutorDomain, StateBindings) {
+fn plain_domain(bound: usize, exported: usize) -> (Box<ExecutorDomain>, StateBindings) {
     let model = PathBuf::from(
         std::env::var_os("MAGNITUDE_TEST_MTP_GGUF").expect("set MAGNITUDE_TEST_MTP_GGUF"),
     );
     let resolved = EngineConfiguration {
-        package: PackageOptions {
-            target: model,
-            projector: ProjectorSelection::Disabled,
-            draft: None,
-        },
+        package: PackageOptions::single(model, ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
             method: ModelMethod::Plain,
@@ -215,10 +208,11 @@ fn plain_domain(bound: usize, exported: usize) -> (ExecutorDomain, StateBindings
             exported_logits_rows: exported,
             numerical_profile: None,
             weight_bound: None,
+            record_routes: false,
         },
         context_tokens: Some(1024),
         service: ServiceLimits {
-            prefill_tokens: 64,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
             decode_tokens: bound,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -227,12 +221,12 @@ fn plain_domain(bound: usize, exported: usize) -> (ExecutorDomain, StateBindings
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
         kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap();
     let (domain, bindings, _) =
-        build_native_domain(&resolved.manifest, resolved.host.shared_package()).unwrap();
+        build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())).unwrap();
     (domain, bindings)
 }
 
@@ -256,7 +250,7 @@ fn finishing(
     )
     .unwrap();
     domain.install_input(request, input).unwrap();
-    domain.open_state(bindings, request, None).unwrap();
+    domain.open_served(bindings, request, None).unwrap();
     executor::Operation::Forward {
         request,
         kind: executor::WorkKind::Prefill,
@@ -279,6 +273,8 @@ fn finishing(
         }],
         committed: tokens.len(),
         prime: None,
+        front: Vec::new(),
+        chain: None,
     }
 }
 

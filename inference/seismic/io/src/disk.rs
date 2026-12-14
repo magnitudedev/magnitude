@@ -3,7 +3,7 @@
 //! ("A volume's curve", [`probe_volume`]), and the reader a caller makes
 //! requests through.
 
-use crate::scheduler::{self, Ended, Handle, Outstanding, Range, Want};
+use crate::scheduler::{self, AlignedRange, Ended, Handle, Outstanding, Range, Want};
 use crate::{Buffer, Destination, Error};
 use std::fs::File;
 use std::io;
@@ -22,19 +22,36 @@ pub use probe::{Curve, Lone, Point, Urgent};
 pub use storage::{StorageProbe, FULL_DEPTH, FULL_READ, LONE_READ, STORAGE_PROBE_BYTES};
 pub use volume::{adopt_earlier, adopt_volume, link_shape, probe_volume, read_cores, EarlierChoice, Shape};
 
-pub(crate) use file::{SourceFile, Through};
+pub(crate) use file::{Fetched, SourceFile, Through};
+#[cfg(unix)]
+pub(crate) use file::build_iovecs;
+#[cfg(target_os = "linux")]
+pub(crate) use file::truncated;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{refuses_direct, refuses_direct_sink};
 pub(crate) use probe::LEAST_READ;
 pub(crate) use volume::VolumeReads;
 
+#[cfg(all(test, not(target_os = "linux")))]
+pub(crate) use platform::cached;
 #[cfg(all(test, unix))]
 pub(crate) use platform::drop_pages;
 #[cfg(test)]
 pub(crate) use probe::{full_rate, grid, Request, VolumeLines, WIDEST_WINDOW};
 
-use platform::{evict, open_cached, uncached};
+use platform::{cached as open_through_cache, open_cached, uncached};
+
+/// The alignment of a direct read's offset, length and buffer: the Apple
+/// Silicon VM page size (16 KiB) on macOS `aarch64`, where `F_NOCACHE`
+/// reads misaligned to 16 KiB fall back to partial-page UBC/UPL paths in
+/// XNU, and the largest logical block size of the storage served (4 KiB)
+/// elsewhere.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const ALIGNMENT: u64 = 16384;
 
 /// The alignment of a direct read's offset, length and buffer: the largest
 /// logical block size of the storage served.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub const ALIGNMENT: u64 = 4096;
 
 /// A regular file opened for reads, by the name it was opened by, made
@@ -123,6 +140,9 @@ pub enum CachePolicy {
 pub struct Reader {
     pub(crate) file: Arc<SourceFile>,
     pub(crate) volume: VolumeReads,
+    /// Its claim on the pool's workers, while any clone of it or any
+    /// request it made lives ([`scheduler::Need`]).
+    need: Arc<scheduler::Need>,
     /// Its requests made and not yet ended ([`Self::outstanding`]).
     outstanding: Arc<std::sync::atomic::AtomicUsize>,
     /// Its hold on the engine's read buffers while any clone of it lives
@@ -155,18 +175,19 @@ impl Reader {
     /// The file `source` has open, read by `policy`: its descriptor shared
     /// where cached, the same file opened again past the cache where not;
     /// read as its volume's shape for `urgent` says, whatever its policy;
-    /// starting the pool's workers it needs ("A volume's curve").
+    /// claiming the pool's workers for the reads it submits ("A volume's
+    /// curve").
     fn reading(source: &OpenFile, policy: CachePolicy, urgent: Option<&Urgent>) -> Result<Self, Error> {
         let file = source.file();
         let through = match policy {
-            CachePolicy::Uncached => uncached(file)?,
-            CachePolicy::Cached => Through::Cache(file.try_clone()?),
+            CachePolicy::Uncached => uncached(file, source.path())?,
+            CachePolicy::Cached => open_through_cache(file)?,
         };
         let path: Arc<Path> = source.path().into();
         let volume = VolumeReads::of(file, urgent)?;
-        scheduler::deepen(volume.shape.workers())?;
         Ok(Self {
             file: Arc::new(SourceFile { path, size: source.size(), through }),
+            need: scheduler::need(&volume),
             volume,
             outstanding: Arc::default(),
             _buffers: Arc::new(scheduler::reading()),
@@ -190,6 +211,12 @@ impl Reader {
         self.volume.shape.knee
     }
 
+    /// The bulk-prefill (`Standing::Streamed`) in-flight byte depth derived
+    /// from the volume's measured curve (`Shape::stream_due`).
+    pub fn stream_due(&self) -> u64 {
+        self.volume.shape.stream_due
+    }
+
     /// The volume its file lies on, whose counts every reader of it shares
     /// ([`crate::accounting::totals`]).
     pub fn volume(&self) -> Volume {
@@ -209,7 +236,7 @@ impl Reader {
             Through::Direct { file, .. } | Through::Cache(file) => file,
             Through::Dropped(file) => file,
         };
-        evict(file, self.file.size)
+        file.evict(self.file.size)
     }
 
     /// Read each of `reads`' buffers from its offset, as one request for
@@ -234,13 +261,28 @@ impl Reader {
         ended(request.wait())
     }
 
+    /// Align `[offset, offset + length)` of this file to [`ALIGNMENT`]
+    /// boundaries for zero-bounce direct landing into `into` at `at`
+    /// ([`AlignedRange::new`]).
+    pub fn aligned_range(&self, offset: u64, length: usize, into: Arc<dyn Destination>, at: usize) -> AlignedRange {
+        AlignedRange::new(offset, length, self.file.size, into, at)
+    }
+
+    /// Checked aligned read extent into `into` at or after `at`
+    /// ([`AlignedRange::into_aligned`]): returns `None` when the destination
+    /// lacks alignment headroom or the range is empty/out-of-bounds.
+    pub fn aligned_into(&self, offset: u64, length: usize, into: Arc<dyn Destination>, at: usize) -> Option<AlignedRange> {
+        AlignedRange::into_aligned(offset, length, self.file.size, into, at)
+    }
+
     /// Read the `length` bytes from `offset` in order, as requests for
     /// `want` of half the link's knee each (at least one read), handing each
     /// chunk to `sink` with its offset in the range as it lands: three
     /// requested at once, so the link holds its knee while `sink` takes one
-    /// and the stream holds a knee and a half of the file. The first
-    /// error, the read's or `sink`'s, ends it; the requests not yet taken
-    /// are cancelled.
+    /// and the stream holds a knee and a half of the file. Each chunk buffer
+    /// carries [`crate::ALIGNED_HEADROOM`] so unaligned offsets land directly
+    /// with zero bounce copy. The first error, the read's or `sink`'s, ends
+    /// it; the requests not yet taken are cancelled.
     pub fn stream<E: From<io::Error>>(
         &self,
         offset: u64,
@@ -248,28 +290,34 @@ impl Reader {
         want: Want,
         mut sink: impl FnMut(u64, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
+        offset
+            .checked_add(length)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
         let chunk = (self.knee() / 2).max(LEAST_READ) as usize;
         let depth = 3;
-        let mut flight = std::collections::VecDeque::<(Handle, Arc<Buffer>, u64, usize)>::new();
+        let mut flight = std::collections::VecDeque::<(Handle, Arc<Buffer>, u64, usize, usize)>::new();
         let mut spare = Vec::<Arc<Buffer>>::new();
         let mut next = 0u64;
         loop {
             while flight.len() < depth && next < length {
                 let bytes = (length - next).min(chunk as u64) as usize;
-                let buffer = spare.pop().unwrap_or_else(|| Arc::new(Buffer::new(chunk)));
-                let range = Range { offset: offset + next, length: bytes, into: buffer.clone(), at: 0 };
+                let range_offset = offset
+                    .checked_add(next)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
+                let buffer = spare.pop().unwrap_or_else(|| Arc::new(Buffer::with_headroom(chunk)));
+                let aligned = self.aligned_range(range_offset, bytes, buffer.clone(), 0);
                 // SAFETY: the buffer is the stream's alone, read by it only
                 // once its request has ended (`wait`).
-                let request = unsafe { self.request(vec![range], want) }.map_err(io_error)?;
-                flight.push_back((request, buffer, next, bytes));
+                let request = unsafe { self.request(vec![aligned.range], want) }.map_err(io_error)?;
+                flight.push_back((request, buffer, next, aligned.lead, bytes));
                 next += bytes as u64;
             }
-            let Some((request, buffer, at, bytes)) = flight.pop_front() else {
+            let Some((request, buffer, at, lead, bytes)) = flight.pop_front() else {
                 return Ok(());
             };
             ended(request.wait())?;
             // SAFETY: its one request has ended.
-            sink(at, &unsafe { buffer.bytes() }[..bytes])?;
+            sink(at, &unsafe { buffer.bytes() }[lead..lead + bytes])?;
             spare.push(buffer);
         }
     }
@@ -288,7 +336,7 @@ impl Reader {
     /// wait for those in flight.
     pub unsafe fn request(&self, ranges: Vec<Range>, want: Want) -> Result<Handle, Error> {
         // SAFETY: the caller's.
-        unsafe { scheduler::request(&self.file, &self.volume, &self.outstanding, ranges, want) }
+        unsafe { scheduler::request(&self.file, &self.volume, &self.need, &self.outstanding, ranges, want) }
     }
 }
 

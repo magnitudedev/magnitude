@@ -42,7 +42,7 @@ pub enum ModelUnavailable {
 }
 
 /// Every failure a protocol handler can report.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ServingError {
     /// The protocol request is malformed or uses unsupported controls.
     InvalidRequest(String),
@@ -172,6 +172,16 @@ impl ApiError {
         )
     }
 
+    pub fn shutting_down() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SERVER,
+            "server_shutting_down",
+            false,
+            "server is shutting down".into(),
+        )
+    }
+
     #[must_use]
     pub fn with_param(mut self, param: &'static str) -> Self {
         self.body.param = Some(param.to_owned());
@@ -275,10 +285,12 @@ fn request_class(error: &RequestError) -> Class {
             (StatusCode::BAD_REQUEST, INVALID, "context_length_exceeded", false)
         }
         RequestError::InsufficientMemory(_) => (unavailable, SERVER, "insufficient_memory", true),
+        RequestError::ContextExceedsMemory(_) => {
+            (StatusCode::BAD_REQUEST, INVALID, "context_exceeds_memory", false)
+        }
         RequestError::MemoryObservationUnavailable { .. } => {
             (unavailable, SERVER, "memory_observation_unavailable", true)
         }
-        RequestError::MemoryReclaim => (unavailable, SERVER, "memory_pressure", true),
         RequestError::ModelUnloaded {
             cause: UnloadCause::MemoryPressure,
         } => (unavailable, SERVER, "model_unloaded", true),
@@ -327,9 +339,6 @@ fn load_class(error: &LoadError) -> Class {
         LoadError::InsufficientMemory { .. } => {
             (StatusCode::SERVICE_UNAVAILABLE, SERVER, "insufficient_memory", true)
         }
-        LoadError::MemoryPressure { .. } => {
-            (StatusCode::SERVICE_UNAVAILABLE, SERVER, "memory_pressure", true)
-        }
         LoadError::MemoryObservationUnavailable { .. } => (
             StatusCode::SERVICE_UNAVAILABLE,
             SERVER,
@@ -342,6 +351,9 @@ fn load_class(error: &LoadError) -> Class {
         LoadError::Device(_) => (StatusCode::CONFLICT, MODEL, "device_unavailable", true),
         LoadError::PricesPending { .. } => {
             (StatusCode::SERVICE_UNAVAILABLE, SERVER, "prices_pending", true)
+        }
+        LoadError::PricesUnavailable { .. } => {
+            (StatusCode::CONFLICT, MODEL, "device_unavailable", false)
         }
         LoadError::WorkerLost { .. } => {
             (StatusCode::INTERNAL_SERVER_ERROR, SERVER, "worker_exited", true)
@@ -376,6 +388,14 @@ fn model_class(error: &ModelUnavailable) -> Class {
         ModelUnavailable::InstanceStopped => {
             (StatusCode::CONFLICT, MODEL, "model_instance_stopped", false)
         }
+        ModelUnavailable::Operation {
+            code, retryable, ..
+        } if code == "device_lost" => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            SERVER,
+            "device_lost",
+            *retryable,
+        ),
         ModelUnavailable::Operation { retryable, .. } => (
             StatusCode::CONFLICT,
             MODEL,
@@ -430,11 +450,6 @@ mod tests {
     fn engine_outcomes_use_the_integration_error_codes() {
         for (error, status, code) in [
             (
-                RequestError::MemoryReclaim,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "memory_pressure",
-            ),
-            (
                 RequestError::Overloaded,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "overloaded",
@@ -464,5 +479,43 @@ mod tests {
         assert_eq!(unsupported.status, StatusCode::CONFLICT);
         assert_eq!(unsupported.body.code, "unsupported_model");
         assert!(!unsupported.body.retryable);
+    }
+
+    #[test]
+    fn overloaded_request_is_503_without_bytes_wording() {
+        let api = ApiError::from(ServingError::Request(RequestError::Overloaded));
+        assert_eq!(api.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(api.body.code, "overloaded");
+        assert!(api.body.retryable);
+        assert!(api.body.message.starts_with(TRANSIENT_UNAVAILABLE));
+        assert!(
+            !api.body.message.contains("bytes"),
+            "overloaded error must never mention bytes: {}",
+            api.body.message
+        );
+    }
+
+    #[test]
+    fn operation_device_lost_maps_to_500_and_preserves_retryable() {
+        let tripped = ApiError::from(ServingError::Model(ModelUnavailable::Operation {
+            code: "device_lost".into(),
+            message: "circuit breaker tripped".into(),
+            retryable: false,
+        }));
+        assert_eq!(tripped.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(tripped.body.r#type, SERVER);
+        assert_eq!(tripped.body.code, "device_lost");
+        assert!(!tripped.body.retryable);
+        assert!(tripped.response().headers().get(axum::http::header::RETRY_AFTER).is_none());
+
+        let transient = ApiError::from(ServingError::Model(ModelUnavailable::Operation {
+            code: "device_lost".into(),
+            message: "transient GPU reset".into(),
+            retryable: true,
+        }));
+        assert_eq!(transient.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(transient.body.r#type, SERVER);
+        assert_eq!(transient.body.code, "device_lost");
+        assert!(transient.body.retryable);
     }
 }

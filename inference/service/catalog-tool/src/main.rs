@@ -3,6 +3,7 @@ mod fixture_header;
 mod gguf_source;
 mod slice;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -37,7 +38,7 @@ struct Cli {
 enum Command {
     /// Advance the curated model source lock to current upstream commits.
     ///
-    /// Without `--model`, every model that is not deprecated advances. With it, only the named
+    /// Without `--model`, every catalog model advances. With it, only the named
     /// models advance and every other entry keeps its locked revisions.
     UpdateLock {
         #[arg(long)]
@@ -46,6 +47,13 @@ enum Command {
         models: Vec<String>,
         #[command(flatten)]
         store: StoreArgs,
+    },
+    /// Recompute every scored model's intelligence from its ECI and Epoch AI's benchmark
+    /// difficulties (`https://epoch.ai/data/edi_scores.csv`), print it beside the catalog's, and fail
+    /// when any differs.
+    Intelligence {
+        #[arg(long)]
+        benchmark_difficulties: PathBuf,
     },
     /// Build the assessment header bundle from the pinned catalog revisions.
     BuildBundle {
@@ -70,7 +78,7 @@ enum Command {
     Acquire {
         /// Catalog model ID, `<model id>:<variant id>` (for example `qwen3.5-4b:gguf:q4`).
         #[arg(long)]
-        model: ModelId,
+        model: String,
         #[command(flatten)]
         store: StoreArgs,
     },
@@ -134,10 +142,21 @@ enum Command {
         #[arg(long)]
         list: bool,
         /// Concurrent tensor range reads.
-        #[arg(long, default_value_t = 8)]
-        parallel: usize,
+        #[arg(long, default_value_t = NonZeroUsize::new(8).unwrap())]
+        parallel: NonZeroUsize,
         #[command(subcommand)]
         source: GgufSource,
+    },
+    /// Write the provenance record `<OUTPUT>.json` of a local slice another tool wrote (a
+    /// converter's slice of a checkpoint's main layers), in `slice`'s format.
+    SliceRecord {
+        /// The source files as provenance names them (`REPO@REVISION/PATH`), in order.
+        #[arg(long = "source", required = true)]
+        source: Vec<String>,
+        /// The source main layers the slice keeps, ascending, comma-separated.
+        #[arg(long, value_delimiter = ',', required = true)]
+        layers: Vec<usize>,
+        output: PathBuf,
     },
     /// Audit the tensor types of the locked catalog: tally each catalog component file's tensor
     /// encodings from the header export (see `headers`) under `--headers`, written first unless
@@ -270,7 +289,7 @@ async fn weight_sample(
 }
 
 /// A GGUF's metadata, long arrays as their length and first values, and its tensor directory.
-fn describe(gguf: &Gguf) -> Value {
+fn describe(gguf: &Gguf) -> anyhow::Result<Value> {
     let scalar = |scalar: Scalar| match scalar {
         Scalar::String(value) => json!(value),
         Scalar::Bool(value) => json!(value),
@@ -278,30 +297,31 @@ fn describe(gguf: &Gguf) -> Value {
         Scalar::Signed(value) => json!(value),
         Scalar::Float(value) => json!(value),
     };
-    let elements = |array: &Array, count: usize| {
-        Value::Array(
+    let elements = |array: &Array, count: usize| -> anyhow::Result<Value> {
+        Ok(Value::Array(
             array
+                .elements()?
                 .iter()
                 .take(count)
                 .map(|element| scalar(element.to_scalar()))
                 .collect(),
-        )
+        ))
     };
     let metadata = gguf
         .first()
         .metadata
         .iter()
-        .map(|entry| {
+        .map(|entry| -> anyhow::Result<(String, Value)> {
             let value = match &entry.value {
                 GgufValue::Scalar(value) => scalar(value.clone()),
                 GgufValue::Array(array) if array.len() > 64 => {
-                    json!({ "length": array.len(), "head": elements(array, 8) })
+                    json!({ "length": array.len(), "head": elements(array, 8)? })
                 }
-                GgufValue::Array(array) => elements(array, array.len()),
+                GgufValue::Array(array) => elements(array, array.len())?,
             };
-            (entry.name.clone(), value)
+            Ok((entry.name.clone(), value))
         })
-        .collect::<Map<_, _>>();
+        .collect::<anyhow::Result<Map<_, _>>>()?;
     let tensors = gguf
         .tensors()
         .map(|tensor| {
@@ -312,7 +332,7 @@ fn describe(gguf: &Gguf) -> Value {
             )
         })
         .collect::<Map<_, _>>();
-    json!({ "metadata": metadata, "tensors": tensors })
+    Ok(json!({ "metadata": metadata, "tensors": tensors }))
 }
 
 async fn update_lock(
@@ -330,7 +350,7 @@ async fn update_lock(
         .context("failed to validate candidate model catalog lock")?;
     ensure_catalog_resolved(&generated)?;
     let encoded = serde_json::to_vec_pretty(&lock)?;
-    publish(&output, &[encoded.as_slice(), b"\n"].concat(), "json.tmp").await?;
+    publish(&output, [encoded.as_slice(), b"\n"].concat()).await?;
     println!("updated {}", output.display());
     Ok(())
 }
@@ -343,9 +363,11 @@ async fn open_catalog_models(
     let mut config = InventoryConfig::with_roots(model_store, cache_root)
         .context("invalid catalog-build inventory configuration")?;
     config.add_hugging_face_caches(hf_caches);
-    let kernels = magnitude_service_models::ModelCache::new(&config.cache_root).kernel_directory();
-    let volumes = Arc::new(magnitude_executor::platform::VolumeReserves::new(Some(kernels)));
-    let space = Arc::new(volumes.space(config.root.clone()));
+    // A catalog build reads every header back once it has read them all, so none may be evicted to
+    // make room while it runs: on a slow machine the build outlasts the eviction grace.
+    config.header_cache_capacity = u64::MAX;
+    let root = config.root.clone();
+    let space = Arc::new(move |_| seismic_io::volume_space(&root).map(|space| space.available));
     Ok(Arc::new(ManagedModelStore::open(config, space).await?))
 }
 
@@ -386,7 +408,7 @@ async fn build_bundle(output: PathBuf, store: &StoreArgs) -> anyhow::Result<()> 
     let bytes = generated.encode_planner_bundle(|completed, total| {
         report_progress("Encoded planner inputs", completed, total);
     })?;
-    publish(&output, &bytes, "bundle.tmp").await?;
+    publish(&output, bytes).await?;
     eprintln!("Validating published planner input bundle...");
     let published = load_release_catalog(&output)
         .context("built planner inputs do not satisfy the runtime contract")?;
@@ -403,7 +425,7 @@ async fn build_bundle(output: PathBuf, store: &StoreArgs) -> anyhow::Result<()> 
 
 /// Writes the header export under `output` unless it is current, and returns its directory.
 async fn headers(output: PathBuf, store: &StoreArgs) -> anyhow::Result<PathBuf> {
-    let output = std::path::absolute(&output)?;
+    let output = normalize_output_path(&output)?;
     let bundle = output.join("model-planner-inputs.bundle");
     build_bundle(bundle.clone(), store).await?;
     let exported = output.join("headers");
@@ -416,14 +438,13 @@ async fn headers(output: PathBuf, store: &StoreArgs) -> anyhow::Result<PathBuf> 
     if current {
         eprintln!("Catalog headers are already current.");
     } else {
-        let staging = output.join("headers.tmp");
-        if staging.exists() {
-            tokio::fs::remove_dir_all(&staging).await?;
-        }
-        let components = load_release_catalog(&bundle)?.export_headers(&staging)?;
+        // Staged under a name of its own and published whole (`seismic_io::Store::stage`): a run
+        // exporting at once with this one, or reading the export, never finds it part written.
+        let staging = seismic_io::Store::open(output.clone(), seismic_io::Privacy::Shared)?.stage(Path::new("headers"))?;
+        let components = load_release_catalog(&bundle)?.export_headers(staging.path())?;
         let models = store.open().await?;
         for artifact in &artifacts {
-            models.export_artifact_header(artifact, &staging).await?;
+            models.export_artifact_header(artifact, staging.path()).await?;
         }
         let index = HeaderIndex {
             lock: catalog_lock_digest(),
@@ -431,16 +452,13 @@ async fn headers(output: PathBuf, store: &StoreArgs) -> anyhow::Result<PathBuf> 
             artifacts,
         };
         let encoded = serde_json::to_vec_pretty(&index)?;
-        tokio::fs::write(staging.join(catalog_headers::INDEX), encoded).await?;
-        if exported.exists() {
-            tokio::fs::remove_dir_all(&exported).await?;
-        }
-        tokio::fs::rename(&staging, &exported).await?;
+        tokio::fs::write(staging.path().join(catalog_headers::INDEX), encoded).await?;
+        staging.publish()?;
     }
     Ok(exported)
 }
 
-async fn acquire(model: ModelId, store: &StoreArgs) -> anyhow::Result<()> {
+async fn acquire(model: String, store: &StoreArgs) -> anyhow::Result<()> {
     let models = store.open().await?;
     let resolved = ResolvingRecommendableCatalog::new(Arc::clone(&models))
         .resolve_catalog_model(&model)
@@ -487,11 +505,21 @@ fn report_download(event: &ModelDownloadEvent, last_report: &Mutex<Option<Instan
 }
 
 /// The evaluation contract's catalog-acquisition object.
-fn acquisition_json(model: &ModelId, acquired: &AcquiredCatalogModel) -> Value {
+fn acquisition_json(model: &str, acquired: &AcquiredCatalogModel) -> Value {
     let file = |file: &AcquiredFile| json!({ "path": file.path, "sha256": file.sha256 });
+    let target_files: Vec<&Path> = if acquired.target_files.is_empty() {
+        vec![acquired.target.path.as_path()]
+    } else {
+        acquired
+            .target_files
+            .iter()
+            .map(|file| file.path.as_path())
+            .collect()
+    };
     json!({
-        "model": model.as_str(),
+        "model": model,
         "target": acquired.target.path,
+        "target_files": target_files,
         "target_sha256": acquired.target.sha256,
         "drafter": acquired.drafter.as_ref().map(|drafter| json!({
             "method": speculative_method_name(&drafter.method),
@@ -519,56 +547,121 @@ fn report_progress(stage: &str, completed: usize, total: usize) {
     }
 }
 
-async fn publish(output: &Path, bytes: &[u8], temporary_extension: &str) -> anyhow::Result<()> {
+/// Resolves `path` against the working directory without touching the filesystem, so a bare
+/// relative filename like `slice.gguf` always has a non-empty `parent()`.
+pub(crate) fn normalize_output_path(path: &Path) -> anyhow::Result<PathBuf> {
+    std::path::absolute(path)
+        .with_context(|| format!("failed to resolve output path {}", path.display()))
+}
+
+/// Resolves `output` to an absolute file path and ensures its parent directory exists.
+pub(crate) fn prepare_output_file(output: &Path) -> anyhow::Result<PathBuf> {
+    let output = normalize_output_path(output)?;
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    Ok(output)
+}
+
+/// Write `bytes` at `output` whole, through the store of its directory ([`seismic_io::Store`]): a
+/// reader, or another run writing it at once, finds it as it was or as one run wrote it, never
+/// part written.
+async fn publish(output: &Path, bytes: Vec<u8>) -> anyhow::Result<()> {
+    let output = normalize_output_path(output)?;
     let parent = output
         .parent()
-        .context("catalog output must have a parent directory")?;
-    tokio::fs::create_dir_all(parent).await?;
-    let temporary = output.with_extension(temporary_extension);
-    tokio::fs::write(&temporary, bytes).await?;
-    tokio::fs::rename(&temporary, output).await?;
+        .context("catalog output must have a parent directory")?
+        .to_owned();
+    let name = output
+        .file_name()
+        .context("catalog output must name a file")?
+        .to_owned();
+    tokio::task::spawn_blocking(move || -> Result<(), seismic_io::StoreError> {
+        let store = seismic_io::Store::open(parent, seismic_io::Privacy::Shared)?;
+        store.shared()?.publish(Path::new(&name), seismic_io::Durability::Volatile, |file| {
+            std::io::Write::write_all(file, &bytes)
+        })
+    })
+    .await??;
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
+fn main() -> anyhow::Result<()> {
+    seismic_threads::main("magnitude-catalog", || {
+        let command = Cli::parse().command;
+        seismic_threads_tokio::runtime()
+            .context("failed to start the catalog tool runtime")?
+            .block_on(run(command))
+    })
+}
+
+fn intelligence(benchmark_difficulties: &Path) -> anyhow::Result<()> {
+    let csv = std::fs::read_to_string(benchmark_difficulties)
+        .with_context(|| format!("failed to read {}", benchmark_difficulties.display()))?;
+    let checks = magnitude_service_models::catalog_intelligence_check(&csv)?;
+    let mut differing = 0;
+    for check in &checks {
+        let mark = if check.declared == check.computed { "" } else { "  differs" };
+        if !mark.is_empty() {
+            differing += 1;
+        }
+        println!(
+            "{:34} ECI {:7.2}  declared {:3}%  computed {:3}%{mark}",
+            check.model, check.eci, check.declared, check.computed
+        );
+    }
+    anyhow::ensure!(differing == 0, "{differing} declared intelligence values differ from their ECI");
+    Ok(())
+}
+
+/// The command's work, boxed: the futures of every command together would
+/// otherwise fill the one frame that polls them.
+async fn run(command: Command) -> anyhow::Result<()> {
+    let work: futures_util::future::LocalBoxFuture<'static, anyhow::Result<()>> = match command {
         Command::UpdateLock {
             output,
             models,
             store,
-        } => {
+        } => Box::pin(async move {
             let advance = if models.is_empty() {
                 CatalogLockAdvance::All
             } else {
                 CatalogLockAdvance::Models(models.into_iter().collect())
             };
             update_lock(output, advance, &store).await
+        }),
+        Command::Intelligence {
+            benchmark_difficulties,
+        } => Box::pin(async move { intelligence(&benchmark_difficulties) }),
+        Command::BuildBundle { output, store } => {
+            Box::pin(async move { build_bundle(output, &store).await })
         }
-        Command::BuildBundle { output, store } => build_bundle(output, &store).await,
-        Command::Headers { output, store } => {
+        Command::Headers { output, store } => Box::pin(async move {
             let exported = headers(output, &store).await?;
             println!("{}", exported.display());
             Ok(())
-        }
-        Command::Acquire { model, store } => acquire(model, &store).await,
+        }),
+        Command::Acquire { model, store } => Box::pin(async move { acquire(model, &store).await }),
         Command::FixtureHeader {
             repository,
             revision,
             path,
             output_dir,
             store,
-        } => fixture_header(repository, revision, path, output_dir, store).await,
+        } => Box::pin(fixture_header(
+            repository, revision, path, output_dir, store,
+        )),
         Command::WeightSample {
             source,
             name,
             output_dir,
-        } => weight_sample(source, name, output_dir).await,
-        Command::Header { source } => {
+        } => Box::pin(weight_sample(source, name, output_dir)),
+        Command::Header { source } => Box::pin(async move {
             let gguf = Gguf::open(&source).await?;
-            println!("{}", serde_json::to_string_pretty(&describe(&gguf))?);
+            println!("{}", serde_json::to_string_pretty(&describe(&gguf)?)?);
             Ok(())
-        }
+        }),
         Command::Slice {
             output,
             layers,
@@ -577,27 +670,34 @@ async fn main() -> anyhow::Result<()> {
             list,
             parallel,
             source,
-        } => {
-            let options = slice::Options {
-                source,
-                output,
-                layers,
-                minimum,
-                no_mtp,
-                list,
-                parallel,
-            };
-            slice::run(options).await
-        }
+        } => Box::pin(slice::run(slice::Options {
+            source,
+            output,
+            layers,
+            minimum,
+            no_mtp,
+            list,
+            parallel,
+        })),
+        Command::SliceRecord {
+            source,
+            layers,
+            output,
+        } => Box::pin(slice::record_existing(slice::RecordOptions {
+            output,
+            source,
+            layers,
+        })),
         Command::Audit {
             headers: output,
             output: report,
             store,
-        } => {
+        } => Box::pin(async move {
             let exported = headers(output, &store).await?;
             audit::run(&exported, &report)
-        }
-    }
+        }),
+    };
+    work.await
 }
 
 #[cfg(test)]
@@ -613,9 +713,10 @@ mod tests {
 
     #[test]
     fn acquisition_json_matches_the_contract() {
-        let model: ModelId = "qwen3.5-4b:gguf:q4".parse().unwrap();
+        let model = "qwen3.5-4b:gguf:q4";
         let acquired = AcquiredCatalogModel {
             target: file("/store/target.gguf", "aa"),
+            target_files: vec![file("/store/target.gguf", "aa")],
             drafter: Some(magnitude_service_models::AcquiredDrafter {
                 method: SpeculativeMethod::DFlash,
                 file: file("/store/draft.gguf", "bb"),
@@ -623,10 +724,11 @@ mod tests {
             projector: Some(file("/store/mmproj.gguf", "cc")),
         };
         assert_eq!(
-            acquisition_json(&model, &acquired),
+            acquisition_json(model, &acquired),
             json!({
                 "model": "qwen3.5-4b:gguf:q4",
                 "target": "/store/target.gguf",
+                "target_files": ["/store/target.gguf"],
                 "target_sha256": "aa",
                 "drafter": { "method": "dflash", "path": "/store/draft.gguf", "sha256": "bb" },
                 "projector": { "path": "/store/mmproj.gguf", "sha256": "cc" },
@@ -635,22 +737,47 @@ mod tests {
     }
 
     #[test]
-    fn absent_drafter_and_projector_are_null() {
-        let model: ModelId = "bonsai-8b-q1:gguf:q1".parse().unwrap();
+    fn acquisition_json_preserves_all_sharded_and_engram_target_files() {
+        let model = "deepseek-v4.1-flash:gguf:iq2-xxs";
+        let shard1 = file("/store/DeepSeek-V4.1-Flash-00001-of-00006.gguf", "aa");
+        let shard2 = file("/store/DeepSeek-V4.1-Flash-00002-of-00006.gguf", "bb");
+        let engram = file("/store/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf", "cc");
         let acquired = AcquiredCatalogModel {
-            target: file("/store/target.gguf", "aa"),
+            target: shard1.clone(),
+            target_files: vec![shard1, shard2, engram],
             drafter: None,
             projector: None,
         };
-        let value = acquisition_json(&model, &acquired);
+        let value = acquisition_json(model, &acquired);
+        assert_eq!(value["target"], "/store/DeepSeek-V4.1-Flash-00001-of-00006.gguf");
+        assert_eq!(
+            value["target_files"],
+            json!([
+                "/store/DeepSeek-V4.1-Flash-00001-of-00006.gguf",
+                "/store/DeepSeek-V4.1-Flash-00002-of-00006.gguf",
+                "/store/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf",
+            ])
+        );
+    }
+
+    #[test]
+    fn absent_drafter_and_projector_are_null() {
+        let model = "bonsai-8b-q1:gguf:q1";
+        let acquired = AcquiredCatalogModel {
+            target: file("/store/target.gguf", "aa"),
+            target_files: vec![file("/store/target.gguf", "aa")],
+            drafter: None,
+            projector: None,
+        };
+        let value = acquisition_json(model, &acquired);
         assert_eq!(value["drafter"], Value::Null);
         assert_eq!(value["projector"], Value::Null);
     }
 
     #[test]
-    fn model_argument_rejects_a_malformed_id() {
-        assert!(Cli::try_parse_from(["catalog", "acquire", "--model", "qwen3.5-4b", "--model-store", "/m"]).is_err());
+    fn model_argument_accepts_legacy_and_hf_ids() {
         assert!(Cli::try_parse_from(["catalog", "acquire", "--model", "qwen3.5-4b:gguf:q4", "--model-store", "/m"]).is_ok());
+        assert!(Cli::try_parse_from(["catalog", "acquire", "--model", "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf", "--model-store", "/m"]).is_ok());
     }
 
     /// A local source needs no model store; a remote one requires it.
@@ -665,7 +792,54 @@ mod tests {
         assert!(!parses(&[&["header"], &hub[..]].concat()));
         assert!(parses(&[&["header"], &hub[..], &["--model-store", "/m"]].concat()));
         assert!(parses(&["slice", "--output", "s.gguf", "local", "m.gguf"]));
+        assert!(parses(&["slice-record", "--source", "r@c/a", "--source", "r@c/b", "--layers", "0,3", "s.gguf"]));
+        assert!(!parses(&["slice-record", "--layers", "0,3", "s.gguf"]));
         assert!(parses(&["weight-sample", "--name", "n", "--output-dir", "/w", "local", "m.gguf"]));
         assert!(!parses(&["weight-sample", "--name", "n", "--output-dir", "/w", "ollama", "--model", "q", "--digest", "sha256:0"]));
+    }
+
+    #[test]
+    fn slice_parallel_rejects_zero() {
+        assert!(
+            Cli::try_parse_from([
+                "catalog",
+                "slice",
+                "--parallel",
+                "0",
+                "--output",
+                "s.gguf",
+                "local",
+                "m.gguf",
+            ])
+            .is_err()
+        );
+        let parsed = Cli::try_parse_from([
+            "catalog",
+            "slice",
+            "--parallel",
+            "4",
+            "--output",
+            "s.gguf",
+            "local",
+            "m.gguf",
+        ])
+        .expect("non-zero parallel parses");
+        let Command::Slice { parallel, .. } = parsed.command else {
+            panic!("expected slice command");
+        };
+        assert_eq!(parallel.get(), 4);
+    }
+
+    #[test]
+    fn normalize_output_path_gives_bare_filename_a_parent() {
+        let normalized = normalize_output_path(Path::new("slice.gguf")).expect("normalized");
+        assert!(normalized.is_absolute());
+        assert_eq!(
+            normalized.file_name().and_then(|name| name.to_str()),
+            Some("slice.gguf")
+        );
+        let parent = normalized.parent().expect("bare filename has a parent");
+        assert!(!parent.as_os_str().is_empty());
+        assert_eq!(parent, std::env::current_dir().expect("cwd"));
     }
 }

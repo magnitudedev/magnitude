@@ -6,13 +6,15 @@ use crate::{
 };
 use magnitude_kernels::{
     attention_append_dense, attention_append_k8v4, attention_decode, attention_decode_k8v4,
-    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, dense_expand,
+    attention_output, attention_prefill, attention_prefill_k8v4, attention_project, block_fwht_256,
+    dense_expand,
     dense_output, embedding_rows, gated_delta_chunk, gated_delta_project,
-    gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved, indexer_select,
+    gated_delta_project_convolved, gated_delta_step, gated_delta_step_convolved,
+    gated_post_norm_residual, kimi_delta_chunk, kimi_delta_step,
     post_norm_residual, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
     readout_planes_rows, readout_refine_rows, readout_selected_rows, readout_top_rows,
-    routed_combine, routed_expand, routed_experts, routed_group, routed_output, routed_route,
-    routed_route_shared,
+    routed_combine, routed_down_norm_combine, routed_down_project, routed_expand, routed_expert_norm,
+    routed_experts, routed_group, routed_output, routed_route, routed_route_shared,
 };
 use magnitude_kernels::{
     dense_up, feature_rows, routed_down, routed_experts_up, routed_gate_up, routed_scatter,
@@ -22,15 +24,18 @@ use magnitude_kernels::{
 use magnitude_kernels::{short_conv_project, short_conv_rows};
 use magnitude_kernels::{
     candidate_blocks, candidate_rows, indexer_keys, indexer_score, pool_rows, rows_topk,
+    select_unit_segments, unit_reads,
 };
-use seismic::NativeKernel;
+use seismic::{Dim, Entry, NativeKernel};
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// Immutable decoder-stage specializations keyed by semantic bindings.
 #[derive(Debug, Default)]
 pub struct TargetKernels {
     pub(super) residual_features: Option<NativeKernel<feature_rows::Entry>>,
     pub(super) embedding: HashMap<EmbeddingBinding, NativeKernel<embedding_rows::Entry>>,
+    pub(super) entry_norm: HashMap<seismic::Element, NativeKernel<post_norm_residual::Entry>>,
     pub(super) attention: HashMap<AttentionBinding, AttentionKernels>,
     pub(super) recurrent: HashMap<RecurrentBinding, RecurrentKernels>,
     pub(super) state_space: HashMap<StateSpaceBinding, StateSpaceKernels>,
@@ -51,21 +56,20 @@ pub struct TargetKernels {
     pub(super) banks: HashMap<(crate::planning::BankedFeedForward, crate::BankBinding), ExpertBankKernels>,
 }
 
-/// A streamed layer's decode routes, one by `AHEAD`: without hints (the
-/// last streamed layer), then at each count of leads up to `HINT_LEADS`
-/// (`ExpertBankPlan::ahead`: the layer before the last has one).
-pub(crate) const LEADS: usize = crate::planning::HINT_LEADS as usize + 1;
-
-/// A streamed layer's decode route and resolve by its routed form, each by
-/// `AHEAD` ([`LEADS`]): a lead's kernel where a layer of the binding
-/// launches it, none where none does (a binding without the last streamed
-/// layer has no `AHEAD` 0 launch, one of only that layer no other).
+/// A streamed layer's decode route and resolve by its routed form.
 #[derive(Clone, Debug)]
 pub enum BankRouteKernels {
-    /// The fused form's routing and shared product (`routed_route_shared`'s).
-    Fused([Option<NativeKernel<magnitude_kernels::routed_route_streamed::Entry>>; LEADS]),
+    /// The fused form's routing and shared product (`routed_route_shared`'s),
+    /// by row range.
+    Fused {
+        activation: seismic::Element,
+        route: RangedKernels<magnitude_kernels::routed_route_streamed::Entry>,
+    },
     /// The general form's selection (`routed_select`'s).
-    General([Option<NativeKernel<magnitude_kernels::routed_select_streamed::Entry>>; LEADS]),
+    General {
+        activation: seismic::Element,
+        select: NativeKernel<magnitude_kernels::routed_select_streamed::Entry>,
+    },
 }
 
 /// The routed form whose decode route a bank's entries take.
@@ -76,47 +80,61 @@ pub(crate) enum BankRouteForm {
 }
 
 /// A streamed routed layer's bank entries (`operators::routed::streamed`):
-/// decode rows route, resolve and assign, then wait for the experts the
-/// host lands; larger rows set the step,
-/// request, and wait and convert a round at a time. `convert` and `seed`
-/// are per routed tensor of the record.
+/// decode rows route, resolve and assign, then land the experts the host
+/// reads (`land`, converting each into the bank as its read lands where the
+/// bank places); larger rows set the step, request, and land a round at a
+/// time (`round`, converting each conveyed record into the scratch as its
+/// read lands). `seed` is per routed tensor of the record.
 #[derive(Clone, Debug)]
 pub struct ExpertBankKernels {
     pub route: BankRouteKernels,
-    pub tier_wait: NativeKernel<magnitude_kernels::routed_tier_wait::Entry>,
+    pub land: NativeKernel<magnitude_kernels::routed_land::Entry>,
     pub step: NativeKernel<magnitude_kernels::routed_step::Entry>,
     pub scratch_request: NativeKernel<magnitude_kernels::routed_scratch_request::Entry>,
-    pub scratch_wait: NativeKernel<magnitude_kernels::routed_scratch_wait::Entry>,
+    pub round: NativeKernel<magnitude_kernels::routed_round::Entry>,
     pub scratch_grids: NativeKernel<magnitude_kernels::routed_scratch_grids::Entry>,
-    /// A round's convert list staged into device memory, which its converts
-    /// read.
-    pub list_stage: NativeKernel<magnitude_kernels::routed_list_stage::Entry>,
     /// A merge set's pass's map and step resolved into device memory,
     /// which its expert entries read.
     pub pass_map: NativeKernel<magnitude_kernels::routed_pass_map::Entry>,
-    pub convert: RecordTensors<NativeKernel<magnitude_kernels::routed_convert::Entry>>,
-    /// The device's placements into the bank, where it places
-    /// (`BankBinding::placer`): none in a program whose host places.
-    pub placement: Option<DevicePlacement>,
-    /// A shrink's moves of the bank's kept records, which the device runs in
-    /// queue order ahead of every later step, whoever places.
-    pub moves: BankMoves,
+    /// The device's placements into the bank's records, whoever places
+    /// (`BankBinding::placer`): a prompt group's seeds, copied from its
+    /// scratch slots.
+    pub placement: DevicePlacement,
     /// Its CPU site, where the bank has a host tier the CPU reads its
     /// misses from, the backend serves the site's entries, and, once
     /// qualified, the precision system admits its arithmetic
     /// ([`BankSite::admitted`]).
     pub site: Option<BankSite>,
+    /// Its split decode combine (`BankCombine`), decoupled from `BankSite`
+    /// for general routed layers so UMA (`bank.tier == 0`) layers can overlap
+    /// early-hit `routed_down_project(mode=0)` with `routed_land` and finish
+    /// landed misses in `routed_down_project(mode=3)` + `routed_down_sited`.
+    pub combine: Option<BankCombine>,
+    /// A streamed layer's decode expansion in passes over one product:
+    /// `routed_gate_up_part` for gated experts, `routed_up_part` for plain
+    /// experts.
+    pub expansion: Option<BankExpansionPart>,
+    /// Unified device-classified 3-tier decode staging + on-device self-gate
+    /// (`routed_stage_host`, 4 CTAs x 256 threads), prepared on CUDA discrete
+    /// (`bank.tier > 0`) banks.
+    pub stage_host: Option<NativeKernel<magnitude_kernels::routed_stage_host::Entry>>,
 }
 
-/// A streamed layer's CPU site entries (streaming_words.seismic's request
+/// A streamed layer's decode expansion in passes over one product:
+/// `routed_gate_up_part` for gated experts, `routed_up_part` for plain experts.
+#[derive(Clone, Debug)]
+pub enum BankExpansionPart {
+    Gated(RangedKernels<magnitude_kernels::routed_gate_up_part::Entry>),
+    Plain(RangedKernels<magnitude_kernels::routed_up_part::Entry>),
+}
+
+/// A streamed layer's CPU site entry (streaming_words.seismic's request
 /// and answer): its request (`routed_site_request`), after the route or its
-/// tier wait and before gate/up, and its combine in its routed form (the
-/// GPU's projections, then the sum waiting for the CPU's answer); and the
-/// form the site's pool computes in.
+/// landing launch and before gate/up, and the form the site's pool computes
+/// in. Its split combine lives on [`ExpertBankKernels::combine`].
 #[derive(Clone, Debug)]
 pub struct BankSite {
     pub request: NativeKernel<magnitude_kernels::routed_site_request::Entry>,
-    pub combine: BankCombine,
     pub form: SiteForm,
     /// What the precision system admitted of the site, as the measurement
     /// job stored it; none until it has (`SiteRequest`), when the site is
@@ -130,6 +148,42 @@ pub struct BankSite {
 #[derive(Clone, Copy, Debug)]
 pub struct SiteAdmission;
 
+impl BankCombine {
+    /// Whether a streamed layer of feed-forward `slot` whose bank is `bank`
+    /// prepares a split decode combine on `backend`:
+    /// - General routed / parallel: any streamed layer whose backend declares
+    ///   `routed_down_project` and `routed_down_sited` (independent of
+    ///   `bank.tier > 0`, enabling layer-local overlap on UMA `Placer::Bank`).
+    /// - Fused routed: only where the bank has a host tier (`bank.tier > 0`)
+    ///   and the backend declares `routed_site_request` and its fused combine.
+    pub(crate) fn served(
+        slot: crate::planning::BankedFeedForward,
+        bank: crate::BankBinding,
+        backend: seismic::BackendName,
+    ) -> bool {
+        use crate::planning::BankedFeedForward;
+        use magnitude_kernels::{
+            routed_down_project, routed_down_sited, routed_output_project, routed_output_sited,
+            routed_output_streamed, routed_site_request,
+        };
+        fn declares<E: seismic::EntryContract>(backend: seismic::BackendName) -> bool {
+            E::contract_node_shape(backend).is_ok()
+        }
+        match slot {
+            BankedFeedForward::Routed(_) => {
+                bank.tier > 0
+                    && declares::<routed_site_request::Entry>(backend)
+                    && (declares::<routed_output_streamed::Entry>(backend)
+                        || (declares::<routed_output_project::Entry>(backend)
+                            && declares::<routed_output_sited::Entry>(backend)))
+            }
+            BankedFeedForward::GeneralRouted(_) | BankedFeedForward::Parallel(_) => {
+                declares::<routed_down_project::Entry>(backend) && declares::<routed_down_sited::Entry>(backend)
+            }
+        }
+    }
+}
+
 impl BankSite {
     /// Whether a streamed layer of feed-forward `slot` whose bank is `bank`
     /// has a CPU site on `backend`: the bank has a host tier (across a link;
@@ -142,42 +196,30 @@ impl BankSite {
         bank: crate::BankBinding,
         backend: seismic::BackendName,
     ) -> Result<bool, String> {
-        use crate::planning::BankedFeedForward;
-        use magnitude_kernels::{
-            routed_down_project, routed_down_sited, routed_output_project, routed_output_sited, routed_site_request,
-        };
-        fn declares<E: seismic::Entry>(backend: seismic::BackendName) -> Result<bool, String> {
-            seismic::generated::native_implementation_for_backend::<E>(backend)
-                .map(|native| native.is_some())
-                .map_err(|error| error.to_string())
-        }
-        let combine = match slot {
-            BankedFeedForward::Routed(_) => {
-                declares::<routed_output_project::Entry>(backend)? && declares::<routed_output_sited::Entry>(backend)?
-            }
-            BankedFeedForward::GeneralRouted(_) | BankedFeedForward::Parallel(_) => {
-                declares::<routed_down_project::Entry>(backend)? && declares::<routed_down_sited::Entry>(backend)?
-            }
-        };
+        use magnitude_kernels::routed_site_request;
         // The CPU computes a miss from its host tier record; unified memory
         // has no tier and no CPU site.
-        Ok(bank.tier > 0 && combine && declares::<routed_site_request::Entry>(backend)?)
+        Ok(bank.tier > 0
+            && BankCombine::served(slot, bank, backend)
+            && <routed_site_request::Entry as seismic::EntryContract>::contract_node_shape(backend).is_ok())
     }
 }
 
 /// A streamed layer's combine with the CPU's answer, by its routed form:
 /// the GPU's projections (`project`, which run while the CPU computes its
-/// misses), then their sum waiting for the CPU's answer (`sited`): the fused form's output (`routed_output_project`,
-/// `routed_output_sited`) or the general form's down (`routed_down_project`,
-/// `routed_down_sited`).
+/// misses; by row range, each range following its resident combine's), then
+/// their sum waiting for the CPU's answer (`sited`): the fused form's output
+/// (`routed_output_project`, `routed_output_sited`) or the general form's
+/// down (`routed_down_project`, `routed_down_sited`).
 #[derive(Clone, Debug)]
 pub enum BankCombine {
+    FusedInline(RangedKernels<magnitude_kernels::routed_output_streamed::Entry>),
     Fused {
-        project: NativeKernel<magnitude_kernels::routed_output_project::Entry>,
+        project: RangedKernels<magnitude_kernels::routed_output_project::Entry>,
         sited: NativeKernel<magnitude_kernels::routed_output_sited::Entry>,
     },
     General {
-        project: NativeKernel<magnitude_kernels::routed_down_project::Entry>,
+        project: RangedKernels<magnitude_kernels::routed_down_project::Entry>,
         sited: NativeKernel<magnitude_kernels::routed_down_sited::Entry>,
     },
 }
@@ -190,6 +232,13 @@ pub struct SiteForm {
     pub activation: seismic::Element,
     pub function: i32,
     pub limit: Option<magnitude_family_contracts::GluLimit>,
+    /// Per-expert output RMSNorm epsilon as F32 bits, when present.
+    #[serde(default)]
+    pub expert_output_norm: Option<u32>,
+    /// Whether routed expert weights are stored in the `rht256` rotated input
+    /// basis.
+    #[serde(default)]
+    pub input_basis: bool,
 }
 
 impl SiteForm {
@@ -202,12 +251,16 @@ impl SiteForm {
                 function: crate::operators::routed::FUSED_ACTIVATION,
                 // The fused form's experts are unclamped (`is_fused`).
                 limit: None,
+                expert_output_norm: None,
+                input_basis: false,
             },
             BankedFeedForward::GeneralRouted(binding)
             | BankedFeedForward::Parallel(crate::ParallelBinding { routed: binding, .. }) => Self {
                 activation: binding.activation,
                 function: binding.shape.experts_expansion.activation,
                 limit: binding.shape.experts_expansion.limit,
+                expert_output_norm: binding.shape.expert_output_norm_epsilon,
+                input_basis: binding.shape.input_basis,
             },
         }
     }
@@ -226,13 +279,6 @@ pub struct DevicePlacement {
     pub list_grid: NativeKernel<magnitude_kernels::routed_list_grid::Entry>,
 }
 
-/// A shrink's record moves (`routed_move`).
-#[derive(Clone, Debug)]
-pub struct BankMoves {
-    /// Each routed tensor's records.
-    pub records: RecordTensors<NativeKernel<magnitude_kernels::routed_move::Entry>>,
-}
-
 impl ExpertBankKernels {
     /// Whether `backend` declares every entry a bank of `form` prepares
     /// (`Preparation::bank`, one field of this struct each).
@@ -241,39 +287,33 @@ impl ExpertBankKernels {
         form: BankRouteForm,
     ) -> Result<bool, seismic::CheckedBundleError> {
         use magnitude_kernels::{
-            routed_convert, routed_copy, routed_list_grid, routed_list_stage, routed_move, routed_pass_map, routed_route_streamed,
-            routed_scratch_grids, routed_scratch_request, routed_scratch_wait, routed_seed_commit,
-            routed_select_streamed, routed_step, routed_tier_wait,
+            routed_copy, routed_gate_up_part, routed_land, routed_list_grid,
+            routed_pass_map, routed_round, routed_route_streamed, routed_scratch_grids, routed_scratch_request,
+            routed_seed_commit, routed_select_streamed, routed_step, routed_up_part,
         };
-        type Declares = fn(seismic::BackendName) -> Result<bool, seismic::CheckedBundleError>;
-        fn declares<E: seismic::Entry>(backend: seismic::BackendName) -> Result<bool, seismic::CheckedBundleError> {
-            seismic::generated::native_implementation_for_backend::<E>(backend).map(|native| native.is_some())
+        type Declares = fn(seismic::BackendName) -> bool;
+        fn declares<E: seismic::EntryContract>(backend: seismic::BackendName) -> bool {
+            E::contract_node_shape(backend).is_ok()
         }
         let route: Declares = match form {
             BankRouteForm::Fused => declares::<routed_route_streamed::Entry>,
             BankRouteForm::General => declares::<routed_select_streamed::Entry>,
         };
-        let bank: [Declares; 13] = [
+        let bank: [Declares; 12] = [
             route,
-            declares::<routed_tier_wait::Entry>,
+            declares::<routed_land::Entry>,
+            declares::<routed_gate_up_part::Entry>,
+            declares::<routed_up_part::Entry>,
             declares::<routed_step::Entry>,
             declares::<routed_scratch_request::Entry>,
-            declares::<routed_scratch_wait::Entry>,
+            declares::<routed_round::Entry>,
             declares::<routed_scratch_grids::Entry>,
-            declares::<routed_convert::Entry>,
             declares::<routed_copy::Entry>,
             declares::<routed_seed_commit::Entry>,
-            declares::<routed_move::Entry>,
             declares::<routed_list_grid::Entry>,
-            declares::<routed_list_stage::Entry>,
             declares::<routed_pass_map::Entry>,
         ];
-        for declares in bank.iter() {
-            if !declares(backend)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(bank.iter().all(|declares| declares(backend)))
     }
 }
 
@@ -285,8 +325,8 @@ impl ExpertBankKernels {
 pub struct NGramKernels {
     pub rows: NativeKernel<magnitude_kernels::ngram_rows::Entry>,
     pub stored: NativeKernel<magnitude_kernels::stored_rows::Entry>,
-    pub key: NativeKernel<project_rows::Entry>,
-    pub value: NativeKernel<project_rows::Entry>,
+    pub key: RangedKernels<project_rows::Entry>,
+    pub value: RangedKernels<project_rows::Entry>,
     pub gate: NativeKernel<magnitude_kernels::ngram_gate::Entry>,
     pub output: NGramOutputKernel,
 }
@@ -304,8 +344,8 @@ pub enum NGramOutputKernel {
 /// second (`up`).
 #[derive(Clone, Debug)]
 pub struct MixSiteKernels {
-    pub down: NativeKernel<magnitude_kernels::stream_mix_down::Entry>,
-    pub up: NativeKernel<magnitude_kernels::stream_mix_up::Entry>,
+    pub down: RangedKernels<magnitude_kernels::stream_mix_down::Entry>,
+    pub up: RangedKernels<magnitude_kernels::stream_mix_up::Entry>,
 }
 
 /// The entries of Sinkhorn streams (`operators::streams`): every site's
@@ -327,27 +367,37 @@ pub enum MixingKernels {
 }
 
 /// A block's hyper-connection streams (`operators::streams`): its mix
-/// sites' entries, and the widening of the embedded rows (`repeat`).
+/// sites' entries, the widening of the embedded rows (`repeat`), the stream
+/// join (`H, SN=S, IN=join_width()`), and the single-stream extractor
+/// (`stream_collapse` at `H, S, P=1`) used by sharded sublayers for both
+/// low-rank and Sinkhorn mixing (including `SinkhornExit::Mean`).
 #[derive(Clone, Debug)]
 pub struct StreamsKernels {
     pub mixing: MixingKernels,
     pub repeat: NativeKernel<magnitude_kernels::repeat_rows::Entry>,
+    pub join: NativeKernel<magnitude_kernels::stream_join::Entry>,
+    pub extract: NativeKernel<magnitude_kernels::stream_collapse::Entry>,
 }
 
 /// The distinct streams entries of a program, each prepared once for every
 /// site that binds it.
 #[derive(Debug, Default)]
 pub struct StreamsEntryKernels {
-    pub(super) down:
-        HashMap<MixDownBinding, NativeKernel<magnitude_kernels::stream_mix_down::Entry>>,
-    pub(super) up: HashMap<MixUpBinding, NativeKernel<magnitude_kernels::stream_mix_up::Entry>>,
+    pub(super) down: HashMap<MixDownBinding, RangedKernels<magnitude_kernels::stream_mix_down::Entry>>,
+    pub(super) up: HashMap<MixUpBinding, RangedKernels<magnitude_kernels::stream_mix_up::Entry>>,
     pub(super) sinkhorn: HashMap<SinkhornBinding, SinkhornKernels>,
+    pub(super) join: HashMap<(u64, u64, u64), NativeKernel<magnitude_kernels::stream_join::Entry>>,
+    pub(super) extract: HashMap<(u64, u64), NativeKernel<magnitude_kernels::stream_collapse::Entry>>,
     pub(super) repeat: Option<NativeKernel<magnitude_kernels::repeat_rows::Entry>>,
 }
 
 impl StreamsEntryKernels {
     /// The entries of `binding`'s sites; none when any was not prepared.
     pub(super) fn kernels(&self, binding: BlockStreams) -> Option<StreamsKernels> {
+        let (h, s, join_w) = match binding {
+            BlockStreams::LowRank(b) => (b.geometry.hidden, b.geometry.streams, b.geometry.streams),
+            BlockStreams::Sinkhorn(b) => (b.hidden, b.streams, b.streams + b.streams * b.streams),
+        };
         Some(StreamsKernels {
             mixing: match binding {
                 BlockStreams::LowRank(binding) => MixingKernels::LowRank(
@@ -364,6 +414,8 @@ impl StreamsEntryKernels {
                 BlockStreams::Sinkhorn(binding) => MixingKernels::Sinkhorn(self.sinkhorn.get(&binding)?.clone()),
             },
             repeat: self.repeat.clone()?,
+            join: self.join.get(&(h, s, join_w))?.clone(),
+            extract: self.extract.get(&(h, s))?.clone(),
         })
     }
 }
@@ -374,8 +426,8 @@ impl StreamsEntryKernels {
 /// tail.
 #[derive(Clone, Debug)]
 pub struct ParallelKernels {
-    pub expand: NativeKernel<dense_expand::Entry>,
-    pub down: NativeKernel<magnitude_kernels::project_rows::Entry>,
+    pub expand: RangedKernels<dense_expand::Entry>,
+    pub down: RangedKernels<magnitude_kernels::project_rows::Entry>,
     pub routed: GeneralRoutedKernels,
     pub tail: NativeKernel<magnitude_kernels::moe_tail::Entry>,
 }
@@ -392,7 +444,7 @@ pub struct ParallelKernels {
 #[derive(Clone, Debug)]
 pub struct PerLayerEntryKernels {
     pub round: NativeKernel<magnitude_kernels::import_dense::Entry>,
-    pub project: NativeKernel<magnitude_kernels::project_rows::Entry>,
+    pub project: RangedKernels<magnitude_kernels::project_rows::Entry>,
     pub table: TableConversion,
     pub inputs: NativeKernel<magnitude_kernels::per_layer_inputs::Entry>,
     pub copy: NativeKernel<magnitude_kernels::conditioning_overlay::Entry>,
@@ -409,7 +461,7 @@ pub enum TableConversion {
 /// per-layer inputs, and the post-norm tail of its projection.
 #[derive(Clone, Debug)]
 pub struct PerLayerKernels {
-    pub gate: NativeKernel<magnitude_kernels::per_layer_gate::Entry>,
+    pub gate: RangedKernels<magnitude_kernels::per_layer_gate::Entry>,
     pub output: PostNormKernels,
 }
 
@@ -419,7 +471,10 @@ pub struct PerLayerKernels {
 #[derive(Clone, Debug)]
 pub struct TapKernels {
     pub tap: NativeKernel<tap_rows::Entry>,
-    pub fusion: NativeKernel<project_rows::Entry>,
+    /// Collapses multi-stream hyper-connection rows to their mean (`P = 0`)
+    /// before `tap_rows`, when tapping a hyper-connection target.
+    pub collapse: Option<NativeKernel<magnitude_kernels::stream_collapse::Entry>>,
+    pub fusion: RangedKernels<project_rows::Entry>,
     pub features: NativeKernel<feature_rows::Entry>,
 }
 
@@ -436,8 +491,8 @@ pub struct ReadoutKernels {
 pub enum ReadoutHeadKernels {
     /// The head GEMV, and its projection of selected vocabulary rows.
     Packed {
-        head: NativeKernel<readout_head_rows::Entry>,
-        selected: NativeKernel<readout_selected_rows::Entry>,
+        head: RangedKernels<readout_head_rows::Entry>,
+        selected: RangedKernels<readout_selected_rows::Entry>,
     },
     Qualified {
         packed: Box<ReadoutHeadKernels>,
@@ -448,6 +503,7 @@ pub enum ReadoutHeadKernels {
 /// A progressive head's certified levels and its full exact pass.
 #[derive(Clone, Debug)]
 pub struct ProgressiveReadoutKernels {
+    pub depth: magnitude_family_contracts::ProgressiveCodeDepth,
     pub top: NativeKernel<readout_top_rows::Entry>,
     pub refine: NativeKernel<readout_refine_rows::Entry>,
     pub exact: NativeKernel<readout_exact_rows::Entry>,
@@ -461,23 +517,26 @@ pub struct RoutedKernels {
     pub route: NativeKernel<routed_route::Entry>,
     /// Decode form (row classes up to the GEMV bound).
     pub decode: RoutedDecodeKernels,
-    pub output: NativeKernel<routed_output::Entry>,
+    pub output: RangedKernels<routed_output::Entry>,
+    /// The element `output` binds its operand norm at (`NW`): the layer's
+    /// own norm's (`RoutedBinding::norm`).
+    pub operand_norm: seismic::Element,
     /// Grouped form (larger row classes).
     pub group: NativeKernel<routed_group::Entry>,
-    pub experts: NativeKernel<routed_experts::Entry>,
-    pub combine: NativeKernel<routed_combine::Entry>,
+    pub experts: RangedKernels<routed_experts::Entry>,
+    pub combine: RangedKernels<routed_combine::Entry>,
 }
 
 /// The decode rows' routing and expansions, by the backend's
-/// `DecodeForm`.
+/// `DecodeForm`; each projection's by row range.
 #[derive(Clone, Debug)]
 pub enum RoutedDecodeKernels {
     /// `routed_route`, then the choices' and the shared expert's gate/up.
-    Expand(NativeKernel<routed_expand::Entry>),
+    Expand(RangedKernels<routed_expand::Entry>),
     /// The routing with the shared expert's gate/up, then the choices'.
     SharedRoute {
-        route: NativeKernel<routed_route_shared::Entry>,
-        choices: NativeKernel<routed_gate_up::Entry>,
+        route: RangedKernels<routed_route_shared::Entry>,
+        choices: RangedKernels<routed_gate_up::Entry>,
     },
 }
 
@@ -487,11 +546,13 @@ pub enum RoutedDecodeKernels {
 #[derive(Clone, Debug)]
 pub struct AttentionKernels {
     pub codec: magnitude_state::CodecSpec,
-    pub project: NativeKernel<attention_project::Entry>,
+    pub project: RangedKernels<attention_project::Entry>,
     pub history: AttentionHistoryKernels,
-    pub output: SublayerOutput<NativeKernel<attention_output::Entry>>,
+    pub output: SublayerOutput<RangedKernels<attention_output::Entry>>,
     /// A grouped output's first product (`AttentionBinding::grouped`).
-    pub grouped: Option<NativeKernel<project_rows::Entry>>,
+    pub grouped: Option<RangedKernels<project_rows::Entry>>,
+    /// An absorbed query's per-head products (`AttentionBinding::absorbed`).
+    pub absorbed: Option<RangedKernels<project_rows::Entry>>,
     /// A selected read's indexer and selected prefill
     /// (`AttentionBinding::selection`).
     pub selection: Option<SelectionKernels>,
@@ -512,15 +573,15 @@ pub struct PickedKernels {
 }
 
 /// An own source's rows' entries: the tokens' `u` and `g` projections
-/// (`attention_project`'s query and gate segments) in F32 (published so
-/// when softmax-gated, else widened), its pooling, and its index keys'
-/// projection and write.
+/// (`attention_project`'s query and gate segments) in F32 (published so for
+/// any grouped pool, else widened from A for an identity pool), its pooling,
+/// and its index keys' projection and write.
 #[derive(Clone, Debug)]
 pub struct PooledKernels {
-    pub project: NativeKernel<attention_project::Entry>,
-    pub widen: NativeKernel<widen_rows::Entry>,
+    pub project: RangedKernels<attention_project::Entry>,
+    pub widen: Option<NativeKernel<widen_rows::Entry>>,
     pub pool: PoolKernel,
-    pub key_project: NativeKernel<attention_project::Entry>,
+    pub key_project: RangedKernels<attention_project::Entry>,
     pub keys: NativeKernel<indexer_keys::Entry>,
 }
 
@@ -539,8 +600,8 @@ pub enum PoolKernel {
 /// indexer's candidate pool's block scores and rows.
 #[derive(Clone, Debug)]
 pub struct IndexerKernels {
-    pub query_project: NativeKernel<attention_project::Entry>,
-    pub weights_project: Option<NativeKernel<attention_project::Entry>>,
+    pub query_project: Option<RangedKernels<attention_project::Entry>>,
+    pub weights_project: Option<RangedKernels<attention_project::Entry>>,
     pub score: NativeKernel<indexer_score::Entry>,
     pub topk: NativeKernel<rows_topk::Entry>,
     pub candidates: Option<CandidateKernels>,
@@ -559,25 +620,40 @@ pub struct CandidateKernels {
 #[derive(Clone, Debug)]
 pub struct LowRankQueryKernels {
     pub widen: NativeKernel<widen_rows::Entry>,
-    pub project: NativeKernel<attention_project::Entry>,
+    pub project: RangedKernels<attention_project::Entry>,
 }
 
-/// A selected read's entries: the indexer's normed query and raw-key
-/// projection (`attention_project`: query rows `heads · width`, key rows
-/// `width`), `indexer_select`, and the codec's prefill in its WorkList form
-/// (`B` words) for the classes that score.
+/// A selected read's entries over token rows (`graph::select`): its keys'
+/// projection, widening and pooling, its indexer, its reads (`unit_reads`
+/// and `candidate_rows` listing a row's units), and the codec's prefill in
+/// its WorkList form (`B` words) for the classes that score.
 #[derive(Clone, Debug)]
 pub struct SelectionKernels {
-    pub project: NativeKernel<attention_project::Entry>,
-    pub select: NativeKernel<indexer_select::Entry>,
+    pub keys: SelectionKeyKernels,
+    pub indexer: IndexerKernels,
+    pub reads: NativeKernel<unit_reads::Entry>,
+    pub rows: NativeKernel<candidate_rows::Entry>,
+    pub unit_segments: Option<NativeKernel<select_unit_segments::Entry>>,
     pub prefill: SelectedPrefillKernel,
+}
+
+/// A selected read's keys' entries: the tokens' `u` (and gated, `g`)
+/// projection over `x` (`attention_project`, published directly in F32), and
+/// the pooling into F32 keys (`pool_rows`).
+#[derive(Clone, Debug)]
+pub struct SelectionKeyKernels {
+    pub project: Option<RangedKernels<attention_project::Entry>>,
+    pub pool: NativeKernel<pool_rows::Entry>,
 }
 
 /// The WorkList prefill of a selected read's history codec.
 #[derive(Clone, Debug)]
 pub enum SelectedPrefillKernel {
     Dense(NativeKernel<attention_prefill::Entry>),
-    AffineK8V4(NativeKernel<attention_prefill_k8v4::Entry>),
+    AffineK8V4 {
+        prefill: NativeKernel<attention_prefill_k8v4::Entry>,
+        prefill_listed: Option<NativeKernel<attention_prefill_k8v4::Entry>>,
+    },
 }
 
 /// A sublayer's output entries by its `SublayerTail`: the operator's own
@@ -587,12 +663,19 @@ pub enum SelectedPrefillKernel {
 pub enum SublayerOutput<K> {
     Residual(K),
     PostNorm(PostNormKernels),
+    GatedPostNorm(GatedPostNormKernels),
 }
 
 #[derive(Clone, Debug)]
 pub struct PostNormKernels {
-    pub project: NativeKernel<project_rows::Entry>,
+    pub project: RangedKernels<project_rows::Entry>,
     pub residual: NativeKernel<post_norm_residual::Entry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GatedPostNormKernels {
+    pub project: RangedKernels<project_rows::Entry>,
+    pub residual: NativeKernel<gated_post_norm_residual::Entry>,
 }
 
 /// The fused attention entries of one history codec: `decode` for decode row
@@ -607,10 +690,10 @@ pub enum AttentionHistoryKernels {
     },
     AffineK8V4 {
         append: NativeKernel<attention_append_k8v4::Entry>,
-        decode: NativeKernel<attention_decode_k8v4::Entry>,
-        verify: Option<NativeKernel<attention_decode_k8v4::Entry>>,
-        verify_four: Option<NativeKernel<attention_decode_k8v4::Entry>>,
-        verify_eight: Option<NativeKernel<attention_decode_k8v4::Entry>>,
+        /// Every decode row's attention, ranged across decode row classes so
+        /// `M = 1` and multi-row verify (`M >= 2`, shared-KV `partial_multi`)
+        /// tune independently.
+        decode: RangedKernels<attention_decode_k8v4::Entry>,
         /// The prefill of a launch that lists no history row tiles: it reads
         /// the history in place.
         prefill: NativeKernel<attention_prefill_k8v4::Entry>,
@@ -621,17 +704,118 @@ pub enum AttentionHistoryKernels {
     },
 }
 
+/// One entry's kernels by the rows its launches take: its distinct choices
+/// over the ranges it is tuned at
+/// ([`row_ranges`](super::tuning::ranged::row_ranges)), neighbouring ranges
+/// tuned to one choice held as one kernel over the rows of them all
+/// (`Specializer::tuned_ranges`). A node binds the kernel of the range its
+/// rows lie in.
+pub struct RangedKernels<E: Entry> {
+    /// Ascending by range, the first starting at the entry's first row:
+    /// each range's kernel serves every row from its start to the next
+    /// range's.
+    parts: Vec<(Range<u64>, NativeKernel<E>)>,
+}
+
+impl<E: Entry> Clone for RangedKernels<E> {
+    fn clone(&self) -> Self {
+        Self {
+            parts: self.parts.clone(),
+        }
+    }
+}
+
+impl<E: Entry> std::fmt::Debug for RangedKernels<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_list().entries(&self.parts).finish()
+    }
+}
+
+impl<E: Entry> RangedKernels<E> {
+    /// `parts` are the entry's kernels by the rows each serves, ascending.
+    ///
+    /// # Panics
+    ///
+    /// Without a range, or with ranges out of order.
+    pub fn new(parts: Vec<(Range<u64>, NativeKernel<E>)>) -> Self {
+        assert!(!parts.is_empty(), "a ranged kernel holds a range");
+        assert!(
+            parts.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start),
+            "ranges ascend"
+        );
+        Self { parts }
+    }
+
+    /// The kernel of the lowest range: what a caller that reads only the
+    /// entry's layout, which every range shares, binds.
+    pub fn first(&self) -> &NativeKernel<E> {
+        &self.parts[0].1
+    }
+
+    /// The kernel of the range `rows` lie in: the highest that starts at or
+    /// below them. Each comparison is recorded, so a recorded graph holds
+    /// the kernel only at the rows its trace checks.
+    pub fn for_rows(&self, rows: &Dim) -> &NativeKernel<E> {
+        self.parts[1..]
+            .iter()
+            .rev()
+            .find(|(range, _)| rows.at_least(range.start))
+            .map_or(&self.parts[0].1, |(_, kernel)| kernel)
+    }
+
+    /// The kernel of the range a static row count `rows` lies in.
+    ///
+    /// # Panics
+    ///
+    /// If `rows` lies outside every part's half-open range `[start, end)`.
+    pub fn for_static_rows(&self, rows: u64) -> &NativeKernel<E> {
+        self.parts
+            .iter()
+            .find(|(range, _)| range.contains(&rows))
+            .map(|(_, kernel)| kernel)
+            .unwrap_or_else(|| {
+                let covered: Vec<_> = self
+                    .parts
+                    .iter()
+                    .map(|(range, _)| format!("{}..{}", range.start, range.end))
+                    .collect();
+                panic!(
+                    "RangedKernels::for_static_rows: rows={rows} lies outside covered ranges [{}]",
+                    covered.join(", ")
+                );
+            })
+    }
+}
+
+/// Lookup key for a prepared `project_rows` kernel: `(A, W, Y, G, K, N, WS, WB)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProjectRowsKey {
+    pub activation: seismic::Element,
+    pub weight: seismic::Element,
+    pub output: seismic::Element,
+    pub groups: u64,
+    pub k: u64,
+    pub n: u64,
+    pub scale_extent: u64,
+    pub bound_extent: u64,
+}
+
+/// Lookup key for a prepared `project_segments` kernel (2-way, 3-way, or 4-way
+/// segmented plain projection sharing one entry; unused segments have `n = 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProjectSegmentsKey {
+    pub activation: seismic::Element,
+    pub output: seismic::Element,
+    pub k: u64,
+    pub segments: [(seismic::Element, u64, u64, u64); 4],
+}
+
 /// What attends a dense history's decode row classes
 /// (`graph::dense_decodes`).
 #[derive(Clone, Debug)]
 pub enum DenseDecodeKernels {
-    Decode {
-        single: NativeKernel<attention_decode::Entry>,
-        /// The multi-row decode (draft blocks, verification), tuned on its
-        /// own row classes so it can read each history tile once for all
-        /// rows.
-        verify: Option<NativeKernel<attention_decode::Entry>>,
-    },
+    /// The decode entry, over every decode row, one or several.
+    Decode(NativeKernel<attention_decode::Entry>),
     /// The prefill entry tuned on the decode row classes, where the decode
     /// entry holds no form of the shape.
     Prefill(NativeKernel<attention_prefill::Entry>),
@@ -639,8 +823,8 @@ pub enum DenseDecodeKernels {
 
 #[derive(Clone, Debug)]
 pub struct DenseKernels {
-    pub expand: NativeKernel<dense_expand::Entry>,
-    pub output: SublayerOutput<NativeKernel<dense_output::Entry>>,
+    pub expand: DenseExpansionKernel,
+    pub output: SublayerOutput<RangedKernels<dense_output::Entry>>,
 }
 
 /// A recurrent block: normed projection, the state advance publishing the
@@ -648,13 +832,36 @@ pub struct DenseKernels {
 /// rest), and the plain residual output projection.
 #[derive(Clone, Debug)]
 pub struct RecurrentKernels {
-    /// The chunked row classes' projection, and every row class's in the
-    /// step form.
-    pub project: NativeKernel<gated_delta_project::Entry>,
-    /// The step row classes, by the backend's `StepForm`.
-    pub step: RecurrentStepKernels,
-    pub chunk: NativeKernel<gated_delta_chunk::Entry>,
-    pub output: NativeKernel<attention_output::Entry>,
+    pub form: RecurrentFormKernels,
+    pub output: RangedKernels<attention_output::Entry>,
+}
+
+/// The projection and state entries of a layer's `RecurrentForm`.
+#[derive(Clone, Debug)]
+pub enum RecurrentFormKernels {
+    /// Gated DeltaNet.
+    Gated {
+        /// The chunked row classes' projection, and every row class's in
+        /// the step form.
+        project: RangedKernels<gated_delta_project::Entry>,
+        /// The step row classes, by the backend's `StepForm`.
+        step: RecurrentStepKernels,
+        chunk: NativeKernel<gated_delta_chunk::Entry>,
+    },
+    /// Kimi Delta Attention.
+    Kimi(KimiKernels),
+}
+
+/// A Kimi Delta Attention layer's entries: the projection of q | k | v, the
+/// gate's and decay's down products and beta (`attention_project`), their up
+/// projections (`project_rows`) and the state entries.
+#[derive(Clone, Debug)]
+pub struct KimiKernels {
+    pub project: RangedKernels<attention_project::Entry>,
+    pub gate_up: RangedKernels<project_rows::Entry>,
+    pub alpha_up: RangedKernels<project_rows::Entry>,
+    pub step: NativeKernel<kimi_delta_step::Entry>,
+    pub chunk: NativeKernel<kimi_delta_chunk::Entry>,
 }
 
 /// The step row classes' entries, by the backend's `StepForm`.
@@ -664,50 +871,88 @@ pub enum RecurrentStepKernels {
     Step(NativeKernel<gated_delta_step::Entry>),
     /// The projection that also convolves, then the step over its channels.
     Convolved {
-        project: NativeKernel<gated_delta_project_convolved::Entry>,
+        project: RangedKernels<gated_delta_project_convolved::Entry>,
         step: NativeKernel<gated_delta_step_convolved::Entry>,
     },
 }
 
-/// A general routed feed-forward (`operators::routed`).
+/// The routing/selection entry of a general routed feed-forward:
+/// `routed_select` when the sublayer applies an input RMSNorm, or
+/// `routed_route` (`PT = 1, NM = 0`) when the sublayer reads directly from a
+/// normless HyperConnection mix site (`InputForm::PLAIN`).
+#[derive(Clone, Debug)]
+pub enum GeneralRoutedSelectKernel {
+    Select(NativeKernel<routed_select::Entry>),
+    PlainRoute(NativeKernel<routed_route::Entry>),
+}
+
+/// A general routed feed-forward (`operators::routed`); each projection's
+/// kernels by row range.
 #[derive(Clone, Debug)]
 pub struct GeneralRoutedKernels {
-    pub select: NativeKernel<routed_select::Entry>,
+    pub select: GeneralRoutedSelectKernel,
     pub experts: ExpertKernels,
     /// Decode rows: the weighted down projections onto the base.
-    pub down: NativeKernel<routed_down::Entry>,
+    pub down: RangedKernels<routed_down::Entry>,
     /// Grouped rows: tiles, and the unpermuted weighted sum onto the base.
     pub group: NativeKernel<routed_group::Entry>,
     pub scatter: NativeKernel<routed_scatter::Entry>,
-    /// The shared expert: expansion, then its down projection onto the
-    /// residual.
-    pub shared: Option<(DenseExpansionKernel, NativeKernel<dense_output::Entry>)>,
+    /// The shared expert: expansion, then its down projection (or post-norm
+    /// tail when `SharedExpert::output_norm` is present) onto the root.
+    pub shared: Option<(
+        DenseExpansionKernel,
+        SublayerOutput<RangedKernels<dense_output::Entry>>,
+    )>,
     /// A latent operator's down projection (into activations) and up
     /// projection onto the base.
     pub latent: Option<(
-        NativeKernel<project_rows::Entry>,
-        NativeKernel<dense_output::Entry>,
+        RangedKernels<project_rows::Entry>,
+        RangedKernels<dense_output::Entry>,
     )>,
+    /// Per-expert output RMSNorm (`RoutedFfn::expert_output_norm`), together
+    /// with the resident split-down kernels (`routed_down_project` +
+    /// `routed_down_sited` at `FLIGHT = 0`) used on decode rows.
+    pub expert_norm: Option<ExpertOutputNormKernels>,
+    /// Online `rht256` input-basis rotation kernel (`block_fwht_256`), present
+    /// when `GeneralRoutedShape::input_basis` is `Some`.
+    pub rht: Option<NativeKernel<block_fwht_256::Entry>>,
+    /// Sublayer post-norm or gated post-norm tail over the branch sum.
+    pub tail: Option<GeneralRoutedTailKernel>,
+}
+
+/// Per-expert output RMSNorm and its unsited decode split-down + fused norm-combine kernels.
+#[derive(Clone, Debug)]
+pub struct ExpertOutputNormKernels {
+    pub norm: NativeKernel<routed_expert_norm::Entry>,
+    pub project: RangedKernels<routed_down_project::Entry>,
+    pub combine: NativeKernel<routed_down_norm_combine::Entry>,
+}
+
+/// Post-norm or gated post-norm tail applied to a general routed branch's F32 output.
+#[derive(Clone, Debug)]
+pub enum GeneralRoutedTailKernel {
+    PostNorm(NativeKernel<post_norm_residual::Entry>),
+    GatedPostNorm(NativeKernel<gated_post_norm_residual::Entry>),
 }
 
 /// The routed experts' expansion entries: decode, then grouped.
 #[derive(Clone, Debug)]
 pub enum ExpertKernels {
     Gated {
-        decode: NativeKernel<routed_gate_up::Entry>,
-        grouped: NativeKernel<routed_experts::Entry>,
+        decode: RangedKernels<routed_gate_up::Entry>,
+        grouped: RangedKernels<routed_experts::Entry>,
     },
     Plain {
-        decode: NativeKernel<routed_up::Entry>,
-        grouped: NativeKernel<routed_experts_up::Entry>,
+        decode: RangedKernels<routed_up::Entry>,
+        grouped: RangedKernels<routed_experts_up::Entry>,
     },
 }
 
 /// A dense expansion: gated (`dense_expand`) or up-only (`dense_up`).
 #[derive(Clone, Debug)]
 pub enum DenseExpansionKernel {
-    Gated(NativeKernel<dense_expand::Entry>),
-    Plain(NativeKernel<dense_up::Entry>),
+    Gated(RangedKernels<dense_expand::Entry>),
+    Plain(RangedKernels<dense_up::Entry>),
 }
 
 /// A state-space block (`operators::state_space`): the normed projection
@@ -715,11 +960,11 @@ pub enum DenseExpansionKernel {
 /// rest), the gated group norm, and the output projection plus residual.
 #[derive(Clone, Debug)]
 pub struct StateSpaceKernels {
-    pub project: NativeKernel<attention_project::Entry>,
+    pub project: RangedKernels<attention_project::Entry>,
     pub step: NativeKernel<state_space_step::Entry>,
     pub chunk: NativeKernel<state_space_chunk::Entry>,
     pub gate: NativeKernel<state_space_gate::Entry>,
-    pub output: NativeKernel<attention_output::Entry>,
+    pub output: RangedKernels<attention_output::Entry>,
 }
 
 /// A short-convolution block (`operators::short_conv`): the normed
@@ -727,7 +972,43 @@ pub struct StateSpaceKernels {
 /// and the output projection plus residual.
 #[derive(Clone, Debug)]
 pub struct ShortConvKernels {
-    pub project: NativeKernel<short_conv_project::Entry>,
+    pub project: RangedKernels<short_conv_project::Entry>,
     pub rows: NativeKernel<short_conv_rows::Entry>,
-    pub output: SublayerOutput<NativeKernel<attention_output::Entry>>,
+    pub output: SublayerOutput<RangedKernels<attention_output::Entry>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use magnitude_kernels::{routed_down, routed_expand, routed_gate_up, routed_output, routed_up};
+    use seismic::{BackendName, RecordPort};
+
+    /// Whether every launch of `E` on `backend` reads expert stack `stack`
+    /// through its records' address table: lists it among its record ports.
+    fn reads_records<E: seismic::Entry>(backend: BackendName, stack: &str) -> bool {
+        let native = seismic::generated::native_implementation_for_backend::<E>(backend)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{backend:?} declares every routed launch"));
+        let port = RecordPort::Parameter(stack.to_owned());
+        (0..native.launches.len()).all(|launch| native.launch_records(launch).contains(&port))
+    }
+
+    /// Every backend's routed decode launches read each expert stack
+    /// through its records' address table, so one rule serves a held
+    /// layer's stacks and a whole bank's home records, slabs of a granule
+    /// pool, alike (`ExpertBankPlan::resident`).
+    #[test]
+    fn every_routed_decode_launch_reads_expert_stacks_as_records() {
+        for backend in [BackendName::Metal, BackendName::Cuda, BackendName::Vulkan, BackendName::Cpu] {
+            let declared = [
+                reads_records::<routed_expand::Entry>(backend, "expert_gate"),
+                reads_records::<routed_expand::Entry>(backend, "expert_up"),
+                reads_records::<routed_gate_up::Entry>(backend, "expert_gate"),
+                reads_records::<routed_gate_up::Entry>(backend, "expert_up"),
+                reads_records::<routed_up::Entry>(backend, "expert_up"),
+                reads_records::<routed_down::Entry>(backend, "expert_down"),
+                reads_records::<routed_output::Entry>(backend, "expert_down"),
+            ];
+            assert!(declared.iter().all(|&reads| reads), "{backend:?}: {declared:?}");
+        }
+    }
 }

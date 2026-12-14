@@ -153,9 +153,9 @@ export const uploadReleaseAssets = (options: {
   if (initial.some(asset => !names.has(asset.name))) {
     return yield* new InvalidUploadDraft({ message: "Draft contains assets outside the accepted candidate" })
   }
-  for (const file of options.files) {
+  yield* Effect.forEach(options.files, (file) => {
     let attempt = 0
-    yield* Effect.gen(function* () {
+    return Effect.gen(function* () {
       attempt++
       let verified = false
       for (const asset of (yield* list).filter(asset => asset.name === file.name)) {
@@ -180,5 +180,5 @@ export const uploadReleaseAssets = (options: {
       Effect.tapError(error => Console.error(String(error))),
       Effect.retry({ schedule: retry, while: retryable }),
     )
-  }
+  }, { concurrency: 3, discard: true })
 })

@@ -29,7 +29,7 @@ const fixture = (peer = 42, earlyExit: number | null = null) => {
       write: bytes => Effect.sync(() => { observed.writes.push(Buffer.from(bytes).toString()) }), close,
     }
   }) }))
-  return { observed, layer: Layer.merge(jobs, pipes) }
+  return { observed, layer: Layer.mergeAll(jobs, pipes, NodeContext.layer) }
 }
 const command = { output: "DiagnosticTail" as const, logFile: Option.none(), executable: "C:\\Magnitude\\magnitude-service.exe", arguments: [], environment: { MAGNITUDE_OWNER_PIPE: "caller-value" } }
 describe("Windows owned service composition (simulated native boundary)", () => {
@@ -48,7 +48,7 @@ describe("Windows owned service composition (simulated native boundary)", () => 
       expect(JSON.parse(test.observed.writes[0]!)).toEqual({ _tag: "Start" })
       yield* child.stop
       expect(yield* child.exit).toBe(1)
-    })).pipe(Effect.provide(test.layer), Effect.provide(NodeContext.layer)))
+    })).pipe(Effect.provide(test.layer)))
     expect(test.observed.retired).toBe(1)
     expect(test.observed.closed).toBe(1)
     expect(test.observed.pipesClosed.size).toBe(2)
@@ -59,7 +59,7 @@ describe("Windows owned service composition (simulated native boundary)", () => 
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const spawner = yield* makeWindowsOwnedChildSpawner
       return yield* Effect.either(spawner.spawn(command))
-    })).pipe(Effect.provide(test.layer), Effect.provide(NodeContext.layer)))
+    })).pipe(Effect.provide(test.layer)))
     expect(result._tag).toBe("Left")
     if (result._tag === "Left") expect(result.left._tag).toBe("OwnedChildSpawnFailed")
     expect(test.observed.writes).toEqual([])
@@ -72,7 +72,7 @@ describe("Windows owned service composition (simulated native boundary)", () => 
     const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const spawner = yield* makeWindowsOwnedChildSpawner
       return yield* Effect.either(spawner.spawn(command))
-    })).pipe(Effect.provide(test.layer), Effect.provide(NodeContext.layer), Effect.timeout("1 second")))
+    })).pipe(Effect.provide(test.layer), Effect.timeout("1 second")))
     expect(result._tag).toBe("Left")
     if (result._tag === "Left") expect(result.left.message).toContain("exit code 3")
     expect(test.observed.closed).toBe(1)

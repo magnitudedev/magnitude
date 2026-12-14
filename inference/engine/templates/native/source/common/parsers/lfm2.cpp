@@ -79,13 +79,28 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
         data.prompt += data.generation_prompt;
     }
 
+    const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+    const auto think_pos = data.generation_prompt.rfind(THINK_START);
+    const bool reasoning_closed_in_prefix =
+        supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
+        think_pos != std::string::npos &&
+        data.generation_prompt.find(THINK_END, think_pos + THINK_START.size()) != std::string::npos;
+    if (reasoning_closed_in_prefix) {
+        extract_reasoning = false;
+    }
+    const std::string parser_prefix = reasoning_closed_in_prefix ? data.generation_prompt : GEN_PROMPT;
+    const std::string parser_key    = reasoning_closed_in_prefix ? data.generation_prompt : "";
+
+    common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto generation_prompt = p.literal(GEN_PROMPT);
+        auto generation_prompt = p.literal(parser_prefix);
         auto end = p.end();
 
-        auto reasoning = p.eps();
+        auto reasoning      = p.eps();
+        auto reasoning_text = p.eps();
         if (extract_reasoning) {
-            reasoning = p.optional(p.rule("reasoning-block", THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END));
+            reasoning_text = p.reasoning(p.until(THINK_END));
+            reasoning      = p.optional(p.rule("reasoning-block", THINK_START + reasoning_text + THINK_END));
         }
 
         if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -114,6 +129,10 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
             // Text beginning with <think> reads as reasoning whenever it can, so
             // content that no reasoning precedes never begins with it.
             preamble = p.gbnf(preamble, "(reasoning-block content-text | " + UNTHOUGHT_TEXT + ")");
+            // Reasoning that never closes ends with the output. It is read
+            // first: the parser's content would otherwise take its <think>.
+            auto unclosed = THINK_START + reasoning_text + end;
+            return generation_prompt + (unclosed | (preamble + tool_calls)) + end;
         }
 
         return generation_prompt + preamble + tool_calls + end;
@@ -135,6 +154,7 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &    
             { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOL_CALL_START }
         };
     }
+    });
 
     return data;
 }

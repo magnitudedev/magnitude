@@ -4,7 +4,7 @@
 
 use crate::Cuda;
 use crate::capability::CudaIntrinsic;
-use crate::profile::CudaFacts;
+use crate::profile::CudaDeviceInfo;
 use seismic_ir::kernel::ops::*;
 use seismic_ir::kernel::{BlockId, Kernel};
 use seismic_ir::physical_target::{
@@ -14,8 +14,9 @@ use seismic_ir::physical_target::{
 use seismic_ir::storage::LaunchLocalKind;
 use seismic_lang::intrinsics::{AtomicOp, MathOp, ReduceOp};
 use seismic_lang::registry::{
-    CodeInterpretation, DecodeStep, FloatCodeFormat, GridCodes, GridSigns, LookupTable,
-    PlaneEncoding, PlaneInfo, PlaneRepackRecipe, RepackExpr,
+    CodeInterpretation, DecodeDomain, DecodeStep, FloatCodeFields, FloatCodeFormat, GridCodes,
+    GridSigns, LookupTable, Minifloat, PackedPacketLayout, PlaneEncoding, PlaneInfo,
+    PlaneRepackRecipe, PlaneSchema, RepackExpr,
 };
 use seismic_lang::types::DType;
 use seismic_native_target::{DeviceDescription, NativeCompilationError};
@@ -102,19 +103,19 @@ pub(crate) fn emit(
     layout: &KernelEmissionLayout,
 ) -> Result<EmittedPtx, NativeCompilationError> {
     let entry = "seismic_cuda_kernel".to_string();
-    let mut emitter = Emitter::new(target.facts(), kernel, layout);
+    let mut emitter = Emitter::new(target.device_info(), kernel, layout);
     emitter.collect(kernel.root());
     emitter.header(&entry);
     emitter.emit_block(kernel.root());
     emitter.nvfp4_epilogue();
     emitter.line("ret;");
     emitter.line("}");
-    let source = format!("{}\n", target.facts().ptx.header()) + &emitter.text;
+    let source = format!("{}\n", target.device_info().ptx.header()) + &emitter.text;
     Ok(EmittedPtx { source, entry })
 }
 
 struct Emitter<'a> {
-    facts: &'a CudaFacts,
+    specs: &'a CudaDeviceInfo,
     kernel: &'a Kernel<Cuda>,
     layout: &'a KernelEmissionLayout,
     values: HashMap<ErasedValue, u32>,
@@ -131,12 +132,12 @@ struct Emitter<'a> {
 
 impl<'a> Emitter<'a> {
     fn new(
-        facts: &'a CudaFacts,
+        specs: &'a CudaDeviceInfo,
         kernel: &'a Kernel<Cuda>,
         layout: &'a KernelEmissionLayout,
     ) -> Self {
         Self {
-            facts,
+            specs,
             kernel,
             layout,
             values: HashMap::new(),
@@ -284,7 +285,7 @@ impl<'a> Emitter<'a> {
         }
         self.raw(format!(
             ".visible .entry {entry}(.param .u64 launch_frame) .maxnreg {} {{",
-            self.facts.codegen_registers_per_thread
+            self.specs.codegen_registers_per_thread
         ));
         let temporaries = self.temp_bound;
         self.line(format!(".reg .b16 %h<{temporaries}>;"));
@@ -1554,148 +1555,20 @@ impl<'a> Emitter<'a> {
                 self.load_to(destination, out_type, &address, dense.dtype)
             }
             ReadableRepresentationGeometry::Packed(packed) => {
-                let layout = &packed.layout;
                 let recipe = &packed.decode;
-                let mut temps: Vec<String> = Vec::with_capacity(recipe.temporary_count());
-                for step in recipe.steps() {
-                    let value = match step {
-                        DecodeStep::ReadPlaneField { into, plane, field } => self
-                            .numeric_plane_field(
-                                &address,
-                                &logical,
-                                layout.group,
-                                &layout.planes[*plane as usize],
-                                *field,
-                                recipe.dtype(*into),
-                            ),
-                        DecodeStep::InterpretCode {
-                            raw,
-                            bits,
-                            interpretation,
-                            ..
-                        } => {
-                            // The low `bits` bits of a wider read.
-                            let read = &temps[recipe.ordinal(*raw)];
-                            let low = if *bits < recipe.read_bits(*raw) {
-                                let low = self.t32();
-                                self.line(format!(
-                                    "and.b32 {low}, {read}, {};",
-                                    u32::MAX >> (32 - bits)
-                                ));
-                                low
-                            } else {
-                                read.clone()
-                            };
-                            self.interpret(&low, *bits, interpretation)
-                        }
-                        DecodeStep::SignedCode { code, raw, bit, .. } => {
-                            let code = &temps[recipe.ordinal(*code)];
-                            let sign = self.t32();
-                            self.line(format!(
-                                "shr.b32 {sign}, {}, {bit};",
-                                temps[recipe.ordinal(*raw)]
-                            ));
-                            self.line(format!("and.b32 {sign}, {sign}, 1;"));
-                            let negated = self.t32();
-                            self.line(format!("neg.s32 {negated}, {code};"));
-                            let negative = self.pred();
-                            self.line(format!("setp.ne.u32 {negative}, {sign}, 0;"));
-                            let value = self.t32();
-                            self.line(format!("selp.s32 {value}, {negated}, {code}, {negative};"));
-                            value
-                        }
-                        DecodeStep::ReadPlaneLane { plane, .. } => {
-                            self.plane_lane(&logical, layout.planes[*plane as usize].group)
-                        }
-                        DecodeStep::InterpretGridCode {
-                            raw, lane, grid, ..
-                        } => self.grid_code(
-                            &temps[recipe.ordinal(*raw)],
-                            &temps[recipe.ordinal(*lane)],
-                            grid,
-                        ),
-                        DecodeStep::DecodeFloatCode { raw, format, .. } => {
-                            self.decode_float_code(&temps[recipe.ordinal(*raw)], *format)
-                        }
-                        DecodeStep::ConvertToF32 { from, .. } => {
-                            let value = self.f32();
-                            let from_dtype = recipe.dtype(*from);
-                            if from_dtype.is_float() {
-                                self.line(format!(
-                                    "mov.f32 {value}, {};",
-                                    temps[recipe.ordinal(*from)]
-                                ));
-                            } else {
-                                self.line(format!(
-                                    "cvt.rn.f32{} {value}, {};",
-                                    dtype_suffix(from_dtype),
-                                    temps[recipe.ordinal(*from)]
-                                ));
-                            }
-                            value
-                        }
-                        DecodeStep::Constant { value, .. } => {
-                            let constant = self.f32();
-                            let bits = match value {
-                                seismic_lang::reference_math::ReferenceScalar::F32(bits) => *bits,
-                                other => unreachable!("a decode constant is f32, not {other:?}"),
-                            };
-                            self.line(format!("mov.f32 {constant}, 0f{bits:08X};"));
-                            constant
-                        }
-                        DecodeStep::Multiply { left, right, .. } => {
-                            let value = self.f32();
-                            self.line(format!(
-                                "mul.rn.f32 {value}, {}, {};",
-                                temps[recipe.ordinal(*left)],
-                                temps[recipe.ordinal(*right)]
-                            ));
-                            value
-                        }
-                        DecodeStep::Negate { from, .. } => {
-                            let value = self.f32();
-                            self.line(format!(
-                                "neg.f32 {value}, {};",
-                                temps[recipe.ordinal(*from)]
-                            ));
-                            value
-                        }
-                        DecodeStep::MultiplyAdd {
-                            factor,
-                            multiplicand,
-                            addend,
-                            ..
-                        } => {
-                            let value = self.f32();
-                            self.line(format!(
-                                "fma.rn.f32 {value}, {}, {}, {};",
-                                temps[recipe.ordinal(*factor)],
-                                temps[recipe.ordinal(*multiplicand)],
-                                temps[recipe.ordinal(*addend)]
-                            ));
-                            value
-                        }
-                        DecodeStep::Cast { from, to, .. } => {
-                            let value = if to.is_float() {
-                                self.f32()
-                            } else {
-                                self.t32()
-                            };
-                            self.line(format!(
-                                "cvt{}{} {value}, {};",
-                                dtype_suffix(*to),
-                                dtype_suffix(recipe.dtype(*from)),
-                                temps[recipe.ordinal(*from)]
-                            ));
-                            value
-                        }
-                    };
-                    temps.push(value);
-                }
+                let Ok(value) = recipe.decode(
+                    &mut PtxDecode {
+                        emitter: self,
+                        address: &address,
+                        logical: &logical,
+                        layout: &packed.layout,
+                    },
+                    seismic_lang::registry::DecodeComponent::Temporary(recipe.output()),
+                );
                 let ValueType::Scalar(dtype) = out_type else {
                     unreachable!("decoder result is scalar")
                 };
-                self.publish_numeric(dtype, destination, &temps[recipe.ordinal(recipe.output())]);
+                self.publish_numeric(dtype, destination, &value);
             }
         }
     }
@@ -1760,6 +1633,7 @@ impl<'a> Emitter<'a> {
         packet: ErasedValue,
     ) {
         let source_layout = &source.geometry.layout;
+        assert!(source_layout.planes.is_none(), "{}", seismic_lang::registry::PLANAR_SOURCE_IS_CONVERSION_ONLY);
         let destination_layout = &destination.geometry.layout;
         let source_base = self.buffer(source.buffer_ordinal as usize);
         let source_packet = self.t64();
@@ -1857,27 +1731,35 @@ impl<'a> Emitter<'a> {
     }
 
     fn source_bits(&mut self, source_packet: &str, bit: u32, width: u8) -> String {
+        assert!(
+            (1..=32).contains(&width),
+            "closed CUDA repack bit width {width} outside 1..=32"
+        );
         let byte = bit / 8;
         let shift = bit % 8;
         let bytes = (u32::from(width) + shift).div_ceil(8);
-        let raw = self.t32();
-        self.line(format!("mov.u32 {raw}, 0;"));
+        let raw = self.t64();
+        let loaded = self.t32();
+        let wide = self.t64();
+        self.line(format!("mov.u64 {raw}, 0;"));
         for index in 0..bytes {
-            let loaded = self.t32();
             self.line(format!(
                 "ld.global.u8 {loaded}, [{source_packet}+{}];",
                 byte + index
             ));
-            let shifted = self.t32();
-            self.line(format!("shl.b32 {shifted}, {loaded}, {};", index * 8));
-            self.line(format!("or.b32 {raw}, {raw}, {shifted};"));
+            self.line(format!("cvt.u64.u32 {wide}, {loaded};"));
+            if index > 0 {
+                self.line(format!("shl.b64 {wide}, {wide}, {};", index * 8));
+            }
+            self.line(format!("or.b64 {raw}, {raw}, {wide};"));
         }
-        let shifted = self.t32();
-        self.line(format!("shr.u32 {shifted}, {raw}, {shift};"));
-        let output = self.t32();
-        let mask = (1u32 << width) - 1;
-        self.line(format!("and.b32 {output}, {shifted}, {mask};"));
-        output
+        if shift > 0 {
+            self.line(format!("shr.u64 {raw}, {raw}, {shift};"));
+        }
+        self.line(format!("cvt.u32.u64 {loaded}, {raw};"));
+        let mask = u32::MAX >> (32 - u32::from(width));
+        self.line(format!("and.b32 {loaded}, {loaded}, {mask};"));
+        loaded
     }
 
     fn repack_expression(&mut self, source_packet: &str, expression: &RepackExpr) -> RepackValue {
@@ -2166,16 +2048,25 @@ impl<'a> Emitter<'a> {
         self.line(format!("add.s32 {out}, {out}, {step};"));
         out
     }
-    /// E8M0: the exponent byte is the F32 exponent field (2^(raw - 127));
-    /// raw 0 is the F32 subnormal 2^-127 and raw 255 is NaN.
-    fn decode_e8m0(&mut self, raw: &str) -> String {
+    fn decode_float_code(&mut self, raw: &str, format: FloatCodeFormat) -> String {
+        match format.fields() {
+            FloatCodeFields::Exponent => self.decode_exponent_code(raw),
+            FloatCodeFields::Minifloat(fields) => self.decode_minifloat(raw, fields),
+        }
+    }
+    /// An E8M0 byte is the F32 exponent field (2^(raw - 127)); raw 0 is the
+    /// F32 subnormal 2^-127 and raw 255 is NaN.
+    fn decode_exponent_code(&mut self, raw: &str) -> String {
         let exponent = self.t32();
         self.line(format!("and.b32 {exponent}, {raw}, 255;"));
         let bits = self.t32();
         self.line(format!("shl.b32 {bits}, {exponent}, 23;"));
         let zero = self.pred();
         self.line(format!("setp.eq.u32 {zero}, {exponent}, 0;"));
-        self.line(format!("selp.b32 {bits}, 0x00400000, {bits}, {zero};"));
+        self.line(format!(
+            "selp.b32 {bits}, {:#010x}, {bits}, {zero};",
+            FloatCodeFields::EXPONENT_ZERO_BITS
+        ));
         let nan = self.pred();
         self.line(format!("setp.eq.u32 {nan}, {exponent}, 255;"));
         self.line(format!("selp.b32 {bits}, 0x7fc00000, {bits}, {nan};"));
@@ -2183,52 +2074,31 @@ impl<'a> Emitter<'a> {
         self.line(format!("mov.b32 {out}, {bits};"));
         out
     }
-    fn decode_float_code(&mut self, raw: &str, format: FloatCodeFormat) -> String {
-        if format == FloatCodeFormat::E8M0 {
-            return self.decode_e8m0(raw);
-        }
-        let sign_shift = match format {
-            FloatCodeFormat::E2M1 => 3,
-            FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 => 7,
-            FloatCodeFormat::E8M0 => unreachable!("decoded above"),
-        };
-        let exponent_bits = match format {
-            FloatCodeFormat::E2M1 => 2,
-            FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 => 4,
-            FloatCodeFormat::E8M0 => unreachable!("decoded above"),
-        };
-        let mantissa_bits = match format {
-            FloatCodeFormat::E2M1 => 1,
-            FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 => 3,
-            FloatCodeFormat::E8M0 => unreachable!("decoded above"),
-        };
+    fn decode_minifloat(&mut self, raw: &str, fields: Minifloat) -> String {
+        let mantissa_bits = fields.mantissa_bits;
         let sign = self.t32();
-        if format == FloatCodeFormat::UE4M3 {
-            self.line(format!("mov.u32 {sign}, 0;"));
-        } else {
-            self.line(format!("shr.u32 {sign}, {raw}, {sign_shift};"));
+        if fields.signed {
+            self.line(format!("shr.u32 {sign}, {raw}, {};", fields.sign_bit()));
             self.line(format!("shl.b32 {sign}, {sign}, 31;"));
+        } else {
+            self.line(format!("mov.u32 {sign}, 0;"));
         }
         let exponent = self.t32();
         self.line(format!("shr.u32 {exponent}, {raw}, {mantissa_bits};"));
         self.line(format!(
             "and.b32 {exponent}, {exponent}, {};",
-            (1u32 << exponent_bits) - 1
+            fields.exponent_mask()
         ));
         let mantissa = self.t32();
         self.line(format!(
             "and.b32 {mantissa}, {raw}, {};",
-            (1u32 << mantissa_bits) - 1
+            fields.mantissa_mask()
         ));
 
         let normal_exponent = self.t32();
-        let exponent_bias = match format {
-            FloatCodeFormat::E2M1 => 126,
-            FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 => 120,
-            FloatCodeFormat::E8M0 => unreachable!("decoded above"),
-        };
         self.line(format!(
-            "add.u32 {normal_exponent}, {exponent}, {exponent_bias};"
+            "add.u32 {normal_exponent}, {exponent}, {};",
+            fields.f32_exponent_offset()
         ));
         self.line(format!("shl.b32 {normal_exponent}, {normal_exponent}, 23;"));
         let normal_bits = self.t32();
@@ -2242,13 +2112,9 @@ impl<'a> Emitter<'a> {
 
         let subnormal = self.f32();
         self.line(format!("cvt.rn.f32.u32 {subnormal}, {mantissa};"));
-        let subnormal_scale = match format {
-            FloatCodeFormat::E2M1 => "0f3f000000", // 2^-1
-            FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 => "0f3b000000", // 2^-9
-            FloatCodeFormat::E8M0 => unreachable!("decoded above"),
-        };
         self.line(format!(
-            "mul.rn.f32 {subnormal}, {subnormal}, {subnormal_scale};"
+            "mul.rn.f32 {subnormal}, {subnormal}, 0f{:08x};",
+            fields.subnormal_scale().to_bits()
         ));
         let subnormal_bits = self.t32();
         self.line(format!("mov.b32 {subnormal_bits}, {subnormal};"));
@@ -2260,12 +2126,18 @@ impl<'a> Emitter<'a> {
             "selp.b32 {magnitude}, {subnormal_bits}, {normal_bits}, {exponent_zero};"
         ));
 
-        if matches!(format, FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3) {
+        if fields.nan {
             let exponent_all_ones = self.pred();
             let mantissa_all_ones = self.pred();
             let nan = self.pred();
-            self.line(format!("setp.eq.u32 {exponent_all_ones}, {exponent}, 15;"));
-            self.line(format!("setp.eq.u32 {mantissa_all_ones}, {mantissa}, 7;"));
+            self.line(format!(
+                "setp.eq.u32 {exponent_all_ones}, {exponent}, {};",
+                fields.exponent_mask()
+            ));
+            self.line(format!(
+                "setp.eq.u32 {mantissa_all_ones}, {mantissa}, {};",
+                fields.mantissa_mask()
+            ));
             self.line(format!(
                 "and.pred {nan}, {exponent_all_ones}, {mantissa_all_ones};"
             ));
@@ -3067,6 +2939,17 @@ impl<'a> Emitter<'a> {
         self.line(format!("bra {k_loop};"));
         self.raw(format!("{k_done}:"));
 
+        let accumulators = (0..8).map(|_| self.f32()).collect::<Vec<_>>();
+        let inner_empty = self.pred();
+        self.line(format!("setp.eq.u64 {inner_empty}, {inner}, 0;"));
+        let load_tmem = self.label("nvfp4_load_tmem");
+        let after_load = self.label("nvfp4_after_load");
+        self.line(format!("@!{inner_empty} bra {load_tmem};"));
+        for acc in &accumulators {
+            self.line(format!("mov.f32 {acc}, 0f00000000;"));
+        }
+        self.line(format!("bra {after_load};"));
+        self.raw(format!("{load_tmem}:"));
         let warp = self.t32();
         let lane_base = self.t32();
         let load_address = self.t32();
@@ -3079,7 +2962,16 @@ impl<'a> Emitter<'a> {
             loaded.join(", ")
         ));
         self.line("tcgen05.wait::ld.sync.aligned;");
-        for (column_offset, bits) in loaded.into_iter().enumerate() {
+        let global_scale = self.f32();
+        self.line(format!(
+            "mul.rn.f32 {global_scale}, {left_scale}, {right_scale};"
+        ));
+        for (acc, bits) in accumulators.iter().zip(&loaded) {
+            self.line(format!("mov.b32 {acc}, {bits};"));
+            self.line(format!("mul.rn.f32 {acc}, {acc}, {global_scale};"));
+        }
+        self.raw(format!("{after_load}:"));
+        for (column_offset, value) in accumulators.into_iter().enumerate() {
             let row = self.t64();
             let column = self.t64();
             self.line(format!("add.u64 {row}, {tile_m}, {thread};"));
@@ -3092,13 +2984,6 @@ impl<'a> Emitter<'a> {
             self.line(format!("and.pred {valid}, {row_ok}, {column_ok};"));
             let skip = self.label("nvfp4_store_skip");
             self.line(format!("@!{valid} bra {skip};"));
-            let value = self.f32();
-            self.line(format!("mov.b32 {value}, {bits};"));
-            let global_scale = self.f32();
-            self.line(format!(
-                "mul.rn.f32 {global_scale}, {left_scale}, {right_scale};"
-            ));
-            self.line(format!("mul.rn.f32 {value}, {value}, {global_scale};"));
             if let (Some(c_map), Some(c)) = (c_map, c.as_ref()) {
                 let initial = self.matrix_load_f32(c_map, c, &row, &column, &rows, &columns);
                 self.line(format!("add.rn.f32 {value}, {value}, {initial};"));
@@ -3735,6 +3620,163 @@ fn vector_shape(ty: ValueType) -> (DType, u16) {
         _ => panic!("typed CUDA vector operation carries a non-vector value"),
     }
 }
+/// A decode's PTX: each step's instructions, its value the register they
+/// leave it in. Plane reads address the packet at `address`, the logical
+/// value `logical`.
+struct PtxDecode<'e, 'a> {
+    emitter: &'e mut Emitter<'a>,
+    address: &'e str,
+    logical: &'e str,
+    layout: &'e PackedPacketLayout,
+}
+
+impl DecodeDomain for PtxDecode<'_, '_> {
+    type Value = String;
+    type Error = std::convert::Infallible;
+
+    fn read_plane_field(&mut self, plane: &PlaneSchema, field: u32) -> Result<String, Self::Error> {
+        Ok(self.emitter.numeric_plane_field(
+            self.address,
+            self.logical,
+            self.layout.group,
+            &self.layout.planes[plane.ordinal as usize],
+            field,
+            plane.storage_dtype,
+        ))
+    }
+
+    fn read_plane_lane(&mut self, plane: &PlaneSchema) -> Result<String, Self::Error> {
+        Ok(self.emitter.plane_lane(
+            self.logical,
+            self.layout.planes[plane.ordinal as usize].group,
+        ))
+    }
+
+    fn interpret_code(
+        &mut self,
+        raw: &String,
+        raw_bits: u32,
+        bits: u32,
+        interpretation: &CodeInterpretation,
+    ) -> Result<String, Self::Error> {
+        // The low `bits` bits of a wider read.
+        let low = if bits < raw_bits {
+            let low = self.emitter.t32();
+            self.emitter.line(format!(
+                "and.b32 {low}, {raw}, {};",
+                u32::MAX >> (32 - bits)
+            ));
+            low
+        } else {
+            raw.clone()
+        };
+        Ok(self.emitter.interpret(&low, bits, interpretation))
+    }
+
+    fn signed_code(
+        &mut self,
+        code: &String,
+        raw: &String,
+        bit: u32,
+    ) -> Result<String, Self::Error> {
+        let emitter = &mut *self.emitter;
+        let sign = emitter.t32();
+        emitter.line(format!("shr.b32 {sign}, {raw}, {bit};"));
+        emitter.line(format!("and.b32 {sign}, {sign}, 1;"));
+        let negated = emitter.t32();
+        emitter.line(format!("neg.s32 {negated}, {code};"));
+        let negative = emitter.pred();
+        emitter.line(format!("setp.ne.u32 {negative}, {sign}, 0;"));
+        let value = emitter.t32();
+        emitter.line(format!("selp.s32 {value}, {negated}, {code}, {negative};"));
+        Ok(value)
+    }
+
+    fn interpret_grid_code(
+        &mut self,
+        raw: &String,
+        lane: &String,
+        grid: &'static GridCodes,
+    ) -> Result<String, Self::Error> {
+        Ok(self.emitter.grid_code(raw, lane, grid))
+    }
+
+    fn decode_float_code(
+        &mut self,
+        raw: &String,
+        format: FloatCodeFormat,
+    ) -> Result<String, Self::Error> {
+        Ok(self.emitter.decode_float_code(raw, format))
+    }
+
+    fn convert_to_f32(&mut self, from: &String, from_dtype: DType) -> Result<String, Self::Error> {
+        let value = self.emitter.f32();
+        if from_dtype.is_float() {
+            self.emitter.line(format!("mov.f32 {value}, {from};"));
+        } else {
+            self.emitter.line(format!(
+                "cvt.rn.f32{} {value}, {from};",
+                dtype_suffix(from_dtype)
+            ));
+        }
+        Ok(value)
+    }
+
+    fn constant(
+        &mut self,
+        value: seismic_lang::reference_math::ReferenceScalar,
+    ) -> Result<String, Self::Error> {
+        let constant = self.emitter.f32();
+        let bits = match value {
+            seismic_lang::reference_math::ReferenceScalar::F32(bits) => bits,
+            other => unreachable!("a decode constant is f32, not {other:?}"),
+        };
+        self.emitter
+            .line(format!("mov.f32 {constant}, 0f{bits:08X};"));
+        Ok(constant)
+    }
+
+    fn multiply(&mut self, left: &String, right: &String) -> Result<String, Self::Error> {
+        let value = self.emitter.f32();
+        self.emitter
+            .line(format!("mul.rn.f32 {value}, {left}, {right};"));
+        Ok(value)
+    }
+
+    fn negate(&mut self, from: &String) -> Result<String, Self::Error> {
+        let value = self.emitter.f32();
+        self.emitter.line(format!("neg.f32 {value}, {from};"));
+        Ok(value)
+    }
+
+    fn multiply_add(
+        &mut self,
+        factor: &String,
+        multiplicand: &String,
+        addend: &String,
+    ) -> Result<String, Self::Error> {
+        let value = self.emitter.f32();
+        self.emitter.line(format!(
+            "fma.rn.f32 {value}, {factor}, {multiplicand}, {addend};"
+        ));
+        Ok(value)
+    }
+
+    fn cast(&mut self, from: &String, from_dtype: DType, to: DType) -> Result<String, Self::Error> {
+        let value = if to.is_float() {
+            self.emitter.f32()
+        } else {
+            self.emitter.t32()
+        };
+        self.emitter.line(format!(
+            "cvt{}{} {value}, {from};",
+            dtype_suffix(to),
+            dtype_suffix(from_dtype)
+        ));
+        Ok(value)
+    }
+}
+
 fn suffix(ty: ValueType) -> &'static str {
     match ty {
         ValueType::Scalar(DType::F32) => ".f32",
@@ -3875,11 +3917,11 @@ mod tests {
     fn vector_reinterpretation_is_not_a_scalar_bitcast() {
         use seismic_ir::{construction::Construction, physical_target::VectorSupport};
 
-        let facts = facts();
+        let specs = specs();
         let mut arena = seismic_lang::expr::ExprArena::new();
         let mut construction = Construction::<Cuda>::new(&mut arena, vec![], false, 0);
         let vectors = VectorSupport::default();
-        let mut builder = construction.portable_kernel(&mut arena, &facts, &[], &vectors);
+        let mut builder = construction.portable_kernel(&mut arena, &specs, &[], &vectors);
         let word = builder.constant(
             ConstantValue::U32(0x7c01_8000),
             ValueType::Scalar(DType::U32),
@@ -3908,11 +3950,11 @@ mod tests {
                 (ConstantValue::F16(0x7c01), ValueType::Scalar(DType::F16)),
                 (ConstantValue::Index(1), ValueType::Index),
             ] {
-                let facts = facts();
+                let specs = specs();
                 let mut arena = seismic_lang::expr::ExprArena::new();
                 let mut construction = Construction::<Cuda>::new(&mut arena, vec![], false, 0);
                 let vectors = VectorSupport::default();
-                let mut builder = construction.portable_kernel(&mut arena, &facts, &[], &vectors);
+                let mut builder = construction.portable_kernel(&mut arena, &specs, &[], &vectors);
                 let start = builder.index_constant(0);
                 let end = builder.index_constant(1);
                 let initial = (0..count).map(|_| builder.constant(constant, ty)).collect();
@@ -3936,7 +3978,7 @@ mod tests {
                     scalar_args: vec![],
                     result_types: vec![],
                 };
-                let mut emitter = Emitter::new(&facts, kernel, &layout);
+                let mut emitter = Emitter::new(&specs, kernel, &layout);
                 emitter.collect(kernel.root());
                 emitter.header("carry_probe");
                 emitter.emit_block(kernel.root());
@@ -4011,11 +4053,26 @@ mod tests {
         fn max_shared_memory_per_block_optin(&self) -> Option<u64> {
             Some(49152)
         }
+        fn max_shared_memory_per_multiprocessor(&self) -> Option<u64> {
+            Some(49152)
+        }
+        fn max_grid_dim_x(&self) -> Option<u64> {
+            Some((1 << 31) - 1)
+        }
+        fn max_grid_dim_y(&self) -> Option<u64> {
+            Some(65_535)
+        }
+        fn max_grid_dim_z(&self) -> Option<u64> {
+            Some(65_535)
+        }
         fn l2_cache_size(&self) -> Option<u64> {
             Some(1024)
         }
         fn cooperative_launch(&self) -> Option<bool> {
             Some(self.cooperative_launch)
+        }
+        fn fp4_mma(&self) -> Option<bool> {
+            Some(false)
         }
         fn max_registers_per_thread(&self) -> Option<u64> {
             Some(255)
@@ -4029,9 +4086,9 @@ mod tests {
         seismic_lang::device::cuda::describe(&Attributes { cooperative_launch }, &Default::default()).unwrap()
     }
 
-    fn facts() -> CudaFacts {
+    fn specs() -> CudaDeviceInfo {
         use crate::profile::{ComputeCapability, DriverApiVersion, PtxTarget, TensorMemory};
-        CudaFacts {
+        CudaDeviceInfo {
             device_ordinal: 0,
             compute_capability: ComputeCapability::SM80,
             driver_api: DriverApiVersion::MINIMUM,
@@ -4083,11 +4140,11 @@ mod tests {
             construction::Construction,
             physical_target::{KernelWordLayout, VectorSupport},
         };
-        let facts = facts();
+        let specs = specs();
         let mut arena = seismic_lang::expr::ExprArena::new();
         let mut construction = Construction::<Cuda>::new(&mut arena, vec![], false, 0);
         let vectors = VectorSupport::default();
-        let mut builder = construction.portable_kernel(&mut arena, &facts, &[], &vectors);
+        let mut builder = construction.portable_kernel(&mut arena, &specs, &[], &vectors);
         let half = builder.constant(ConstantValue::F16(0xfc01), ValueType::Scalar(DType::F16));
         let bf = builder.constant(ConstantValue::BF16(0xff81), ValueType::Scalar(DType::BF16));
         builder.constant(
@@ -4110,7 +4167,7 @@ mod tests {
             scalar_args: vec![],
             result_types: vec![],
         };
-        let mut emitter = Emitter::new(&facts, kernel, &layout);
+        let mut emitter = Emitter::new(&specs, kernel, &layout);
         emitter.collect(kernel.root());
         emitter.header("payload_probe");
         emitter.emit_block(kernel.root());
@@ -4132,7 +4189,7 @@ mod tests {
             construction::Construction,
             physical_target::{KernelWordLayout, VectorSupport},
         };
-        let facts = facts();
+        let specs = specs();
         for (from, to) in [
             (DType::F16, DType::F32),
             (DType::BF16, DType::F32),
@@ -4142,7 +4199,7 @@ mod tests {
             let mut arena = seismic_lang::expr::ExprArena::new();
             let mut construction = Construction::<Cuda>::new(&mut arena, vec![], false, 0);
             let vectors = VectorSupport::default();
-            let mut builder = construction.portable_kernel(&mut arena, &facts, &[], &vectors);
+            let mut builder = construction.portable_kernel(&mut arena, &specs, &[], &vectors);
             let constant = match from {
                 DType::F16 => ConstantValue::F16(0xfc01),
                 DType::BF16 => ConstantValue::BF16(0xff81),
@@ -4169,7 +4226,7 @@ mod tests {
                     .all(|op| !matches!(kernel.closed_op(op, &layout), ClosedOpView::Cast { .. })),
                 "source scalar conversion must expand its recipe"
             );
-            let mut emitter = Emitter::new(&facts, kernel, &layout);
+            let mut emitter = Emitter::new(&specs, kernel, &layout);
             emitter.collect(kernel.root());
             emitter.header("source_cast");
             emitter.emit_block(kernel.root());
@@ -4197,21 +4254,21 @@ mod tests {
             },
             schedule::{Launch, LaunchParticipation},
         };
-        let mut facts = facts();
-        facts.properties = properties(false);
+        let mut specs = specs();
+        specs.properties = properties(false);
         assert_eq!(
-            Cuda::launch_for_participation(&facts, LaunchParticipation::CooperativeGrid),
+            Cuda::launch_for_participation(&specs, LaunchParticipation::CooperativeGrid),
             None
         );
         assert_eq!(Cuda::ordinary_launch(), crate::CudaLaunchMode::Independent);
-        facts.properties = properties(true);
+        specs.properties = properties(true);
         let cooperative =
-            Cuda::launch_for_participation(&facts, LaunchParticipation::CooperativeGrid).unwrap();
+            Cuda::launch_for_participation(&specs, LaunchParticipation::CooperativeGrid).unwrap();
         let mut arena = seismic_lang::expr::ExprArena::new();
         let mut construction = Construction::<Cuda>::new(&mut arena, vec![], false, 0);
         let vectors = VectorSupport::default();
         let kernel = construction
-            .portable_kernel(&mut arena, &facts, &[], &vectors)
+            .portable_kernel(&mut arena, &specs, &[], &vectors)
             .close();
         let one = arena.nat(1);
         let empty = arena.bool(false);
@@ -4349,5 +4406,77 @@ mod tests {
         assert!(source.contains("@!{in_n_tile} mov.u32 {value}, 0"));
         assert!(source.contains("seismic_nvfp4_a[4096]"));
         assert!(source.contains("seismic_nvfp4_b[256]"));
+    }
+
+    #[test]
+    fn source_bits_accumulates_in_64_bit_and_handles_full_32_bit_width() {
+        let full_unaligned = fixture(|emitter, _| {
+            let before = emitter.temp;
+            let result = emitter.source_bits("%pkt", 5, 32);
+            assert!(result.starts_with("%t"));
+            assert_eq!(emitter.temp - before, 3);
+        });
+        let section = full_unaligned
+            .rsplit_once("mov.u64 ")
+            .expect("64-bit accumulator initialization")
+            .1;
+        assert!(section.contains("ld.global.u8"));
+        assert!(section.contains("[%pkt+4]"));
+        assert!(section.contains("cvt.u64.u32"));
+        assert!(section.contains("shl.b64"));
+        assert!(section.contains(", 32;"));
+        assert!(section.contains("or.b64"));
+        assert!(section.contains("shr.u64"));
+        assert!(section.contains(", 5;"));
+        assert!(section.contains("cvt.u32.u64"));
+        assert!(section.contains("and.b32"));
+        assert!(section.contains(&format!(", {};", u32::MAX)));
+        assert!(!section.contains("shl.b32"));
+
+        let full_aligned = fixture(|emitter, _| {
+            emitter.source_bits("%pkt", 8, 32);
+        });
+        let section = full_aligned
+            .rsplit_once("mov.u64 ")
+            .expect("64-bit accumulator initialization")
+            .1;
+        assert!(section.contains("[%pkt+1]"));
+        assert!(section.contains("[%pkt+4]"));
+        assert!(!section.contains("shr.u64"));
+        assert!(section.contains(&format!(", {};", u32::MAX)));
+    }
+
+    #[test]
+    fn nvfp4_emitter_guards_empty_inner_before_tmem_load_and_scale() {
+        let source = include_str!("ptx.rs");
+        let start = source.find("fn matrix_nvfp4(").expect("NVFP4 emitter");
+        let end = source[start..]
+            .find("fn nvfp4_epilogue(")
+            .map(|offset| start + offset)
+            .expect("end of matrix_nvfp4");
+        let emitter = &source[start..end];
+        let guard = emitter
+            .find("setp.eq.u64 {inner_empty}, {inner}, 0;")
+            .expect("inner == 0 guard");
+        let zero_init = emitter
+            .find("mov.f32 {acc}, 0f00000000;")
+            .expect("zero-initialized accumulator for empty inner");
+        let tmem_load = emitter
+            .find("tcgen05.ld.sync.aligned.32x32b.x8.b32")
+            .expect("TMEM load");
+        let scale = emitter
+            .find("mul.rn.f32 {global_scale}, {left_scale}, {right_scale};")
+            .expect("global scale");
+        let merge = emitter
+            .find("self.raw(format!(\"{after_load}:\"));")
+            .expect("post-load merge label");
+        let add_c = emitter
+            .find("add.rn.f32 {value}, {value}, {initial};")
+            .expect("accumulator + c");
+        assert!(guard < zero_init);
+        assert!(zero_init < tmem_load);
+        assert!(tmem_load < scale);
+        assert!(scale < merge);
+        assert!(merge < add_c);
     }
 }

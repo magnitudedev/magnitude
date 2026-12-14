@@ -26,7 +26,7 @@ export const handleAppProtocol = (rendererDir: string) => {
       }
       const headers = new Headers(fileResponse.headers)
       headers.set("content-type", mimeForAppProtocolPath(path))
-      headers.set("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*")
+      headers.set("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:*")
       return new Response(await fileResponse.arrayBuffer(), { status: fileResponse.status, headers })
     } catch {
       return new Response("Not found", { status: 404 })

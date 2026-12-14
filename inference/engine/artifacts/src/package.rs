@@ -1,6 +1,6 @@
 use crate::{
     gguf::{self, Directory, FileHeaders, GgufArtifact, HeaderSource, TensorDescriptor},
-    ArtifactIdentity, Error, PackageIdentity, TemplatePayload, TokenizerPayload,
+    ArtifactIdentity, Error, PackageIdentity, SplitError, TemplatePayload, TokenizerPayload,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -85,7 +85,11 @@ struct HeaderComponent {
 
 impl HeaderComponent {
     fn inspect(path: &Path, headers: &dyn HeaderSource) -> Result<Self, Error> {
-        let (directory, files) = gguf::inspect_component_header(path, headers)?;
+        Self::inspect_shards(&[path.to_path_buf()], headers)
+    }
+
+    fn inspect_shards(paths: &[PathBuf], headers: &dyn HeaderSource) -> Result<Self, Error> {
+        let (directory, files) = gguf::inspect_component_headers(paths, headers)?;
         Ok(Self {
             directory,
             files: files
@@ -100,6 +104,14 @@ impl HeaderComponent {
             files: self.files.clone(),
             identity,
             tensors: self.directory.tensors.clone(),
+        }
+    }
+
+    fn into_manifest(self, identity: ArtifactIdentity) -> ComponentManifest {
+        ComponentManifest {
+            files: self.files,
+            identity,
+            tensors: self.directory.tensors,
         }
     }
 }
@@ -118,15 +130,38 @@ impl PackageHeaders {
         projector: Option<&Path>,
         headers: &dyn HeaderSource,
     ) -> Result<Self, Error> {
-        let target_path = target.as_ref();
-        if let Some(projector_path) = projector {
-            if target_path.canonicalize()? == projector_path.canonicalize()? {
-                return Err(Error::Invalid(
-                    "target and projector must be distinct package components".into(),
-                ));
-            }
-        }
-        let target = HeaderComponent::inspect(target_path, headers)?;
+        Self::open_shards_from(&[target.as_ref().to_path_buf()], projector, headers)
+    }
+
+    /// Inspect a target's headers from its explicit shard paths (in shard
+    /// order) and an optional explicit projector header. No tensor payload is
+    /// read or required to exist.
+    pub fn open_shards(
+        target_shards: &[PathBuf],
+        projector: Option<&Path>,
+    ) -> Result<Self, Error> {
+        Self::open_shards_from(target_shards, projector, &FileHeaders)
+    }
+
+    /// [`Self::open_shards`] with headers from `headers`.
+    pub fn open_shards_from(
+        target_shards: &[PathBuf],
+        projector: Option<&Path>,
+        headers: &dyn HeaderSource,
+    ) -> Result<Self, Error> {
+        require_distinct_files(
+            target_shards.iter().map(PathBuf::as_path),
+            projector,
+            headers,
+            DISTINCT_PROJECTOR,
+        )?;
+        let target = HeaderComponent::inspect_shards(target_shards, headers)?;
+        require_distinct_files(
+            target.files.iter().map(|file| file.path.as_path()),
+            projector,
+            headers,
+            DISTINCT_PROJECTOR,
+        )?;
         let projector = projector
             .map(|projector| HeaderComponent::inspect(projector, headers))
             .transpose()?;
@@ -142,6 +177,14 @@ impl PackageHeaders {
         })
     }
 
+    /// Inspect one component's headers from disk without attaching it to a
+    /// package yet, so a caller can overlap draft inspection with target
+    /// inspection and attach the result via [`Self::add_preopened_draft`].
+    pub fn inspect_component(path: &Path) -> Result<(Directory, Vec<ComponentFile>), Error> {
+        let component = HeaderComponent::inspect(path, &FileHeaders)?;
+        Ok((component.directory, component.files))
+    }
+
     /// Add a separate draft model's header as a component of the package.
     /// On failure the package keeps its target and projector.
     pub fn add_draft(&mut self, draft: &Path) -> Result<(), Error> {
@@ -151,19 +194,36 @@ impl PackageHeaders {
     /// [`Self::add_draft`] with the draft's header from `headers`.
     pub fn add_draft_from(&mut self, draft: &Path, headers: &dyn HeaderSource) -> Result<(), Error> {
         let component = HeaderComponent::inspect(draft, headers)?;
+        self.add_preopened_draft_with(draft, component.directory, component.files, headers)
+    }
+
+    /// Attach a previously inspected draft component ([`Self::inspect_component`])
+    /// to this package after verifying it is distinct from the target and
+    /// projector.
+    pub fn add_preopened_draft(
+        &mut self,
+        draft: &Path,
+        directory: Directory,
+        files: Vec<ComponentFile>,
+    ) -> Result<(), Error> {
+        self.add_preopened_draft_with(draft, directory, files, &FileHeaders)
+    }
+
+    fn add_preopened_draft_with(
+        &mut self,
+        draft: &Path,
+        directory: Directory,
+        files: Vec<ComponentFile>,
+        headers: &dyn HeaderSource,
+    ) -> Result<(), Error> {
         let others = self
             .target
             .files
             .iter()
-            .chain(self.projector.iter().flat_map(|projector| &projector.files));
-        for file in others {
-            if file.path.canonicalize()? == draft.canonicalize()? {
-                return Err(Error::Invalid(
-                    "the draft must be a distinct package component".into(),
-                ));
-            }
-        }
-        self.draft = Some((component, ArtifactIdentity::for_open()));
+            .chain(self.projector.iter().flat_map(|projector| &projector.files))
+            .map(|file| file.path.as_path());
+        require_distinct_files(others, [draft], headers, DISTINCT_DRAFT)?;
+        self.draft = Some((HeaderComponent { directory, files }, ArtifactIdentity::for_open()));
         Ok(())
     }
 
@@ -201,6 +261,22 @@ impl PackageHeaders {
                 .draft
                 .as_ref()
                 .map(|(draft, identity)| draft.manifest(*identity)),
+        }
+    }
+
+    /// Consume these headers into a [`PackageManifest`] without cloning the
+    /// component tensor directories.
+    pub fn into_manifest(self) -> PackageManifest {
+        PackageManifest {
+            identity: self.identity,
+            target: self.target.into_manifest(self.identity.target),
+            projector: self
+                .projector
+                .zip(self.identity.projector)
+                .map(|(projector, identity)| projector.into_manifest(identity)),
+            draft: self
+                .draft
+                .map(|(draft, identity)| draft.into_manifest(identity)),
         }
     }
 }
@@ -243,13 +319,78 @@ impl Package {
         Self::open_paths(target.as_ref(), Some(projector.as_ref()))
     }
 
+    /// Opens a target from its explicit shard paths (in shard order) with an
+    /// optional explicit projector component.
+    pub fn open_target_shards(
+        target_shards: &[PathBuf],
+        projector: Option<&Path>,
+    ) -> Result<Self, Error> {
+        require_distinct_files(
+            target_shards.iter().map(PathBuf::as_path),
+            projector,
+            &FileHeaders,
+            DISTINCT_PROJECTOR,
+        )?;
+        let target = GgufArtifact::open_shards(target_shards)?;
+        let projector = projector.map(GgufArtifact::open).transpose()?;
+        require_distinct_files(
+            target.sources().map(|source| source.path()),
+            projector
+                .iter()
+                .flat_map(GgufArtifact::sources)
+                .map(|source| source.path()),
+            &FileHeaders,
+            DISTINCT_PROJECTOR,
+        )?;
+        let identity = PackageIdentity {
+            target: target.identity(),
+            projector: projector.as_ref().map(GgufArtifact::identity),
+        };
+        let first = target
+            .sources()
+            .next()
+            .expect("open_shards returns at least one shard")
+            .path();
+        let store = model_store(first)?;
+        let tokenizer = TokenizerPayload::from_directory(target.directory());
+        let templates = TemplatePayload::from_directory(
+            target.directory(),
+            &component_files(&target)[0].path.display().to_string(),
+        )?;
+        Ok(Self {
+            target,
+            store,
+            projector,
+            draft: None,
+            identity,
+            tokenizer,
+            templates,
+        })
+    }
+
+    /// Opens a target from its explicit shard paths (in shard order) and
+    /// discovers an unambiguous `mmproj-*.gguf` sibling beside the first shard.
+    pub fn open_target_shards_discovering_projector(
+        target_shards: &[PathBuf],
+    ) -> Result<Self, Error> {
+        let first = target_shards.first().ok_or(SplitError::Empty)?;
+        let projector = discover_projector(first)?;
+        Self::open_target_shards(target_shards, projector.as_deref())
+    }
+
     /// Opens exactly the package a host admitted, in another process: each
     /// component must still have the admitted size and tensor directory, and
     /// the opened package carries the host's identities so both sides name
     /// the same package.
     pub fn open_manifest(manifest: &PackageManifest) -> Result<Self, Error> {
-        let mut package = Self::open_paths(
-            manifest.target.path(),
+        let target_shards: Vec<PathBuf> = manifest
+            .target
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        let mut package = Self::open_target_shards(
+            &target_shards,
             manifest.projector.as_ref().map(ComponentManifest::path),
         )?;
         let admitted = |artifact: &mut GgufArtifact, component: &ComponentManifest| {
@@ -289,60 +430,20 @@ impl Package {
         let others = self
             .target
             .sources()
-            .chain(self.projector.iter().flat_map(GgufArtifact::sources));
-        for other in others {
-            for source in draft.sources() {
-                if same_file(other, source)? {
-                    return Err(Error::Invalid(
-                        "the draft must be a distinct package component".into(),
-                    ));
-                }
-            }
-        }
+            .chain(self.projector.iter().flat_map(GgufArtifact::sources))
+            .map(|source| source.path());
+        require_distinct_files(
+            others,
+            draft.sources().map(|source| source.path()),
+            &FileHeaders,
+            DISTINCT_DRAFT,
+        )?;
         self.draft = Some(draft);
         Ok(self)
     }
 
     fn open_paths(target_path: &Path, projector_path: Option<&Path>) -> Result<Self, Error> {
-        if let Some(projector_path) = projector_path {
-            if target_path.canonicalize()? == projector_path.canonicalize()? {
-                return Err(Error::Invalid(
-                    "target and projector must be distinct package components".into(),
-                ));
-            }
-        }
-        let target = GgufArtifact::open(target_path)?;
-        let projector = projector_path.map(GgufArtifact::open).transpose()?;
-        if let Some(projector) = &projector {
-            for target in target.sources() {
-                for projector in projector.sources() {
-                    if same_file(target, projector)? {
-                        return Err(Error::Invalid(
-                            "target and projector must be distinct package components".into(),
-                        ));
-                    }
-                }
-            }
-        }
-        let identity = PackageIdentity {
-            target: target.identity(),
-            projector: projector.as_ref().map(GgufArtifact::identity),
-        };
-        let store = model_store(target_path)?;
-        let tokenizer = TokenizerPayload::from_directory(target.directory());
-        let templates = TemplatePayload::from_directory(
-            target.directory(),
-            &component_files(&target)[0].path.display().to_string(),
-        )?;
-        Ok(Self {
-            target,
-            store,
-            projector,
-            draft: None,
-            identity,
-            tokenizer,
-            templates,
-        })
+        Self::open_target_shards(&[target_path.to_path_buf()], projector_path)
     }
 
     pub fn target(&self) -> &GgufArtifact {
@@ -384,21 +485,78 @@ impl Package {
     }
 }
 
-fn same_file(
-    left: &std::sync::Arc<crate::FileSource>,
-    right: &std::sync::Arc<crate::FileSource>,
-) -> Result<bool, Error> {
+const DISTINCT_PROJECTOR: &str = "target and projector must be distinct package components";
+const DISTINCT_DRAFT: &str = "the draft must be a distinct package component";
+
+/// Cross-platform underlying-file identity used for every duplicate-component
+/// check in this module: `(dev, ino)` on Unix, canonicalized and normalized
+/// path on non-Unix, with an absolute-path fallback when metadata or
+/// canonicalization is unavailable (e.g. virtual [`HeaderSource`] paths).
+#[derive(PartialEq, Eq)]
+enum FileIdentity {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let left = left.metadata()?;
-        let right = right.metadata()?;
-        Ok(left.dev() == right.dev() && left.ino() == right.ino())
+    Inode(u64, u64),
+    Path(PathBuf),
+}
+
+impl FileIdentity {
+    fn of(path: &Path) -> Self {
+        #[cfg(unix)]
+        if let Ok(metadata) = std::fs::metadata(path) {
+            use std::os::unix::fs::MetadataExt;
+            return Self::Inode(metadata.dev(), metadata.ino());
+        }
+        #[cfg(not(unix))]
+        let resolved = path
+            .canonicalize()
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf());
+        #[cfg(unix)]
+        let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        Self::Path(normalize_identity_path(resolved))
     }
-    #[cfg(not(unix))]
-    {
-        Ok(left.path() == right.path())
+}
+
+pub(crate) fn same_disk_file(left: &Path, right: &Path) -> Result<bool, Error> {
+    if left == right {
+        return Ok(true);
     }
+    Ok(FileIdentity::of(left) == FileIdentity::of(right))
+}
+
+fn normalize_identity_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(raw) = path.to_str() {
+        let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned()
+        };
+        return PathBuf::from(stripped.replace('/', r"\").to_lowercase());
+    }
+    path
+}
+
+/// Verify that no file in `left` refers to the same underlying file as any
+/// file in `right`, using `headers`'s file-identity check.
+fn require_distinct_files<'a>(
+    left: impl IntoIterator<Item = &'a Path>,
+    right: impl IntoIterator<Item = &'a Path>,
+    headers: &dyn HeaderSource,
+    message: &'static str,
+) -> Result<(), Error> {
+    let right: Vec<&Path> = right.into_iter().collect();
+    if right.is_empty() {
+        return Ok(());
+    }
+    for path in left {
+        for other in &right {
+            if headers.same_file(path, other)? {
+                return Err(Error::Invalid(message.into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn component_files(artifact: &GgufArtifact) -> Vec<ComponentFile> {
@@ -434,7 +592,7 @@ pub fn model_store(target: &Path) -> Result<PathBuf, Error> {
 
 fn discover_projector(target: &Path) -> Result<Option<PathBuf>, Error> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let canonical_target = target.canonicalize()?;
+    let target_id = FileIdentity::of(target);
     let mut projectors = Vec::new();
     for entry in std::fs::read_dir(parent)? {
         let path = entry?.path();
@@ -444,9 +602,7 @@ fn discover_projector(target: &Path) -> Result<Option<PathBuf>, Error> {
         if path.is_file()
             && name.starts_with("mmproj-")
             && name.ends_with(".gguf")
-            && path
-                .canonicalize()
-                .is_ok_and(|path| path != canonical_target)
+            && FileIdentity::of(&path) != target_id
         {
             projectors.push(path);
         }
@@ -459,12 +615,155 @@ fn discover_projector(target: &Path) -> Result<Option<PathBuf>, Error> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::model_store;
+    use super::{Package, PackageHeaders};
+    use crate::gguf::{Encoding, Metadata, Scalar, StoredHeader, StoredMetadata, StoredType, Value, ValueType};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temporary_directory(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "magnitude-package-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_shard(
+        path: &Path,
+        split_no: u64,
+        split_count: u64,
+        split_tensors: Option<u64>,
+        name: Option<&str>,
+        tensors: &[(&str, Vec<u64>, Encoding)],
+        fill: u8,
+    ) -> PathBuf {
+        let mut metadata = vec![
+            StoredMetadata {
+                metadata: Metadata {
+                    name: "split.no".into(),
+                    value: Value::Scalar(Scalar::Unsigned(split_no)),
+                },
+                stored: StoredType::Scalar(ValueType::U16),
+            },
+            StoredMetadata {
+                metadata: Metadata {
+                    name: "split.count".into(),
+                    value: Value::Scalar(Scalar::Unsigned(split_count)),
+                },
+                stored: StoredType::Scalar(ValueType::U16),
+            },
+        ];
+        if let Some(count) = split_tensors {
+            metadata.push(StoredMetadata {
+                metadata: Metadata {
+                    name: "split.tensors.count".into(),
+                    value: Value::Scalar(Scalar::Unsigned(count)),
+                },
+                stored: StoredType::Scalar(ValueType::U32),
+            });
+        }
+        if let Some(name) = name {
+            metadata.push(StoredMetadata {
+                metadata: Metadata {
+                    name: "general.name".into(),
+                    value: Value::Scalar(Scalar::String(name.into())),
+                },
+                stored: StoredType::Scalar(ValueType::String),
+            });
+        }
+        let header = StoredHeader::new(
+            3,
+            metadata,
+            tensors
+                .iter()
+                .map(|(name, shape, encoding)| ((*name).to_owned(), shape.clone(), *encoding)),
+        )
+        .unwrap();
+        let mut bytes = header.encode().unwrap();
+        let alignment = header.alignment().unwrap();
+        let data_offset = bytes.len() as u64;
+        for tensor in &header.tensors {
+            let start = (data_offset + tensor.offset) as usize;
+            if bytes.len() < start {
+                bytes.resize(start, 0);
+            }
+            bytes.resize(start + tensor.nbytes as usize, fill);
+        }
+        let end = (bytes.len() as u64).next_multiple_of(alignment) as usize;
+        bytes.resize(end, 0);
+        std::fs::write(path, bytes).unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn open_shards_and_open_manifest_support_cross_directory_non_standard_splits() {
+        let root = temporary_directory("cross-dir-split");
+        let sub = root.join("Q4_K_M");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let shard0 = write_shard(
+            &sub.join("model-00001-of-00003.gguf"),
+            0,
+            3,
+            Some(2),
+            Some("cross-dir-split"),
+            &[],
+            0,
+        );
+        let shard1 = write_shard(
+            &sub.join("model-00002-of-00003.gguf"),
+            1,
+            3,
+            None,
+            None,
+            &[("first", vec![2, 256], Encoding::Q4K)],
+            0x33,
+        );
+        let shard2 = write_shard(
+            &root.join("shared-non-standard-shard.gguf"),
+            2,
+            3,
+            None,
+            None,
+            &[("second", vec![3, 32], Encoding::Q8_0)],
+            0x44,
+        );
+        let shards = vec![shard0, shard1, shard2];
+
+        let headers = PackageHeaders::open_shards(&shards, None).unwrap();
+        let header_manifest = headers.manifest();
+        assert_eq!(header_manifest.target.files.len(), 3);
+        assert_eq!(header_manifest.target.tensors.len(), 2);
+
+        let package = Package::open_target_shards(&shards, None).unwrap();
+        let manifest = package.manifest();
+        assert_eq!(manifest.target.files.len(), 3);
+        assert_eq!(manifest.target.files, header_manifest.target.files);
+        assert_eq!(manifest.target.tensors, header_manifest.target.tensors);
+
+        let reopened = Package::open_manifest(&manifest).unwrap();
+        assert_eq!(reopened.identity(), package.identity());
+        assert_eq!(reopened.manifest(), manifest);
+        assert_eq!(
+            reopened.target().tensor("first").unwrap().read().unwrap(),
+            vec![0x33; 288]
+        );
+        assert_eq!(
+            reopened.target().tensor("second").unwrap().read().unwrap(),
+            vec![0x44; 102]
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// A snapshot's link into a blob store in another directory is stored
     /// where the blob lies, not where the link does.
+    #[cfg(unix)]
     #[test]
     fn a_linked_target_is_stored_where_its_file_lies() {
         let root = std::env::temp_dir().join(format!("model-store-{}", std::process::id()));
@@ -474,8 +773,60 @@ mod tests {
         std::fs::write(blobs.join("sha256-model"), b"GGUF").unwrap();
         let link = snapshot.join("model.gguf");
         std::os::unix::fs::symlink(blobs.join("sha256-model"), &link).unwrap();
-        let stored = model_store(&link);
+        let stored = super::model_store(&link);
+        let expected = blobs.canonicalize().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(stored.unwrap(), blobs.canonicalize().unwrap_or(blobs));
+        assert_eq!(stored.unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_distinct_files_rejects_symlinks_hardlinks_and_virtual_duplicates() {
+        let root = temporary_directory("distinct-files");
+        let target = root.join("model.gguf");
+        let other = root.join("projector.gguf");
+        let symlink = root.join("mmproj-link.gguf");
+        let hardlink = root.join("mmproj-hard.gguf");
+        std::fs::write(&target, b"GGUF").unwrap();
+        std::fs::write(&other, b"GGUF").unwrap();
+        std::os::unix::fs::symlink(&target, &symlink).unwrap();
+        std::fs::hard_link(&target, &hardlink).unwrap();
+
+        assert!(super::require_distinct_files(
+            [target.as_path()],
+            [other.as_path()],
+            &super::FileHeaders,
+            super::DISTINCT_PROJECTOR,
+        )
+        .is_ok());
+        assert!(super::require_distinct_files(
+            [target.as_path()],
+            [symlink.as_path()],
+            &super::FileHeaders,
+            super::DISTINCT_PROJECTOR,
+        )
+        .is_err());
+        assert!(super::require_distinct_files(
+            [target.as_path()],
+            [hardlink.as_path()],
+            &super::FileHeaders,
+            super::DISTINCT_PROJECTOR,
+        )
+        .is_err());
+        // Sibling discovery also skips hardlinks/symlinks pointing to target.
+        assert_eq!(super::discover_projector(&target).unwrap(), None);
+
+        // Fallback path identity still rejects duplicate virtual/missing paths.
+        let missing = root.join("missing.gguf");
+        let missing_dot = root.join(".").join("missing.gguf");
+        assert!(super::require_distinct_files(
+            [missing.as_path()],
+            [missing_dot.as_path()],
+            &super::FileHeaders,
+            super::DISTINCT_DRAFT,
+        )
+        .is_err());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -16,16 +16,21 @@ const config = {
   hidden: [local],
   drafters: {
     [added]: 'qwen3-8b:gguf:q4',
+    'hf:owner/recommended/variant.gguf': 'hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf',
     [finetune]: 'none',
     [local]: 'hf:z-lab/Qwen3-8B-DFlash/model.gguf@def456',
     'hf:owner/repository/model.gguf': '/Users/x/drafter.gguf',
     'hf:owner/repository/other.gguf': 'builtin',
   },
+  contexts: {
+    [added]: 24576,
+    [local]: 65536,
+  },
 }
 
 describe('custom models configuration', () => {
   it('materializes an empty configuration', () => {
-    expect(EMPTY_CUSTOM_MODELS_CONFIG).toEqual({ locations: {}, paths: [], added: {}, hidden: [], drafters: {} })
+    expect(EMPTY_CUSTOM_MODELS_CONFIG).toEqual({ locations: {}, paths: [], added: {}, hidden: [], drafters: {}, contexts: {} })
   })
 
   it('decodes the plain strings users write into choices and round-trips them', () => {
@@ -36,12 +41,14 @@ describe('custom models configuration', () => {
       projector: Option.some('mmproj-F16.gguf'),
     })
     expect(Object.values(decoded.drafters)).toEqual([
-      { _tag: 'Catalog', modelId: 'qwen3-8b:gguf:q4' },
+      { _tag: 'LegacyAlias', alias: 'qwen3-8b:gguf:q4' },
+      { _tag: 'LegacyAlias', alias: 'hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf' },
       { _tag: 'None' },
       { _tag: 'HuggingFace', repository: 'z-lab/Qwen3-8B-DFlash', path: 'model.gguf', revision: 'def456' },
       { _tag: 'Local', path: '/Users/x/drafter.gguf' },
       { _tag: 'BuiltIn' },
     ])
+    expect(decoded.contexts).toEqual({ [added]: 24576, [local]: 65536 })
     expect(Schema.encodeSync(CustomModelsConfigSchema)(decoded)).toEqual(config)
   })
 
@@ -55,12 +62,20 @@ describe('custom models configuration', () => {
         [local]: { revision: 'abc123' },
         'hf:owner/repository/model.gguf': { projector: 'mmproj.gguf' },
       },
-      hidden: [local, 'local:41ad09c2e7f3', 'not a model'],
+      hidden: [local, '', '   ', 42, local],
       drafters: {
         [finetune]: 'none',
         'qwen3.5-4b:gguf:q4': 'none',
-        [local]: 'hf:z-lab/Qwen3-8B-DFlash/model.gguf',
-        [added]: 'auto',
+        '': 'none',
+        [local]: 'hf:z-lab/Qwen3-8B-DFlash/model.gguf@',
+        [added]: '   ',
+      },
+      contexts: {
+        [added]: 24576,
+        [local]: 2048,
+        [finetune]: -1,
+        '': 16384,
+        'hf:owner/repo/bad.gguf': 16384.5,
       },
     }), String)
     expect(decoded).toEqual({
@@ -68,7 +83,13 @@ describe('custom models configuration', () => {
       paths: ['/models'],
       added: { [added]: { revision: 'abc123', projector: Option.none() } },
       hidden: [local],
-      drafters: { [finetune]: { _tag: 'None' } },
+      drafters: {
+        [finetune]: { _tag: 'None' },
+        'qwen3.5-4b:gguf:q4': { _tag: 'None' },
+      },
+      contexts: {
+        [added]: 24576,
+      },
     })
   })
 

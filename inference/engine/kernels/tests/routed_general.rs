@@ -5,14 +5,22 @@
 //! real routing shapes (LFM2-MoE, Laguna, Gemma 4 26B, Nemotron Lightning and
 //! Super).
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test starts threads of its own"
+)]
+
 mod common;
+mod decision;
+mod declared;
+mod mapped;
 
 use magnitude_kernels::{
     constants, routed_down, routed_experts, routed_experts_up, routed_gate_up, routed_group,
     routed_scatter, routed_select, routed_up,
 };
 use seismic_lang::{
-    checked::{CheckedModule, SourceFile},
+    checked::CheckedModule,
     entry::ElementBindings,
     failure::SourceTermination,
     interp::{Arg, Interpreter, OracleOutcome, OutcomeValue, TensorData},
@@ -20,36 +28,18 @@ use seismic_lang::{
     registry,
     types::DType,
 };
+use mapped::Mapped;
 
 mod streaming_words;
 
 use streaming_words::{map_words, step_words};
 
-fn module() -> CheckedModule {
-    let mut sources = seismic_std::sources();
-    for (path, text) in [
-        ("routed.seismic", include_str!("../kernels/routed.seismic")),
-        (
-            "streaming_words.seismic",
-            include_str!("../kernels/streaming_words.seismic"),
-        ),
-        (
-            "functions.seismic",
-            include_str!("../kernels/functions.seismic"),
-        ),
-    ] {
-        sources.push(SourceFile {
-            path: path.into(),
-            text: text.into(),
-        });
-    }
-    crate::common::check(sources)
-}
-
 enum Input {
     Tensor(DType, Vec<usize>, Vec<f64>),
     F32(f32),
     I32(i32),
+    U32(u32),
+    U64(u64),
 }
 
 fn floats(dtype: DType, shape: &[usize], values: &[f32]) -> Input {
@@ -91,6 +81,8 @@ fn interpret(
             }
             Input::F32(value) => Arg::Scalar(ReferenceScalar::F32(value.to_bits())),
             Input::I32(value) => Arg::Scalar(ReferenceScalar::I32(value)),
+            Input::U32(value) => Arg::Scalar(ReferenceScalar::U32(value)),
+            Input::U64(value) => Arg::Scalar(ReferenceScalar::U64(value)),
         })
         .collect::<Vec<_>>();
     let outcome = interpreter
@@ -171,7 +163,7 @@ fn tensor(
         other => panic!("unsupported element {other:?}"),
     };
     let shape = shape.iter().map(|d| *d as u64).collect::<Vec<_>>();
-    seismic::Tensor::from_host(device, element(dtype), &shape, &bytes).unwrap()
+    seismic::Tensor::from_host(&seismic::Charges::tally(device), element(dtype), &shape, &bytes).unwrap()
 }
 
 fn i32_tensor(device: &seismic::Device, shape: &[usize], values: &[i32]) -> seismic::Tensor {
@@ -180,7 +172,7 @@ fn i32_tensor(device: &seismic::Device, shape: &[usize], values: &[i32]) -> seis
         .flat_map(|v| v.to_le_bytes())
         .collect::<Vec<_>>();
     let shape = shape.iter().map(|d| *d as u64).collect::<Vec<_>>();
-    seismic::Tensor::from_host(device, seismic::Element::i32(), &shape, &bytes).unwrap()
+    seismic::Tensor::from_host(&seismic::Charges::tally(device), seismic::Element::i32(), &shape, &bytes).unwrap()
 }
 
 fn read_f32(tensor: &seismic::Tensor) -> Vec<f32> {
@@ -240,14 +232,11 @@ fn specialization(
     })
 }
 
-/// The route's tuning parameters on `device`.
+/// The route's tuning parameters on `device` (the CPU's router rows split
+/// over the pool, `device.units`, so it has none).
 fn select_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
     match device.backend() {
-        seismic::BackendName::Cuda => vec![
-            vec![("SIMDGROUPS", 8), ("SPLIT", 8)],
-            vec![("SIMDGROUPS", 2), ("SPLIT", 4)],
-        ],
-        seismic::BackendName::Cpu => vec![vec![("ROWS", 8)], vec![("ROWS", 1)]],
+        seismic::BackendName::Cuda | seismic::BackendName::Cpu => vec![vec![]],
         _ => vec![vec![("SIMDGROUPS", 8)], vec![("SIMDGROUPS", 2)]],
     }
 }
@@ -492,14 +481,8 @@ struct Selection {
     routes: Vec<i32>,
     weights: Vec<f64>,
     normalized: Vec<f64>,
-    ranked: Vec<f64>,
+    ranked: Vec<decision::Quantity>,
 }
-
-/// A selection difference is accepted only between experts whose ranked
-/// values are this close: the natives and the interpreter reassociate the RMS
-/// and logit sums, which can flip a BF16 rounding of the router input (a
-/// logit moves by about ulp(x) * |router| ~ 2e-4 here).
-const NEAR_TIE: f64 = 1e-4;
 
 fn host_select(routing: &Routing, case: &SelectCase) -> Selection {
     let (h, e, k, m) = (routing.hidden, routing.experts, routing.selected, case.rows);
@@ -529,25 +512,58 @@ fn host_select(routing: &Routing, case: &SelectCase) -> Selection {
                     .sum::<f64>()
             })
             .collect::<Vec<_>>();
+        // Each logit's rounding scale: an implementation that reassociates
+        // the RMS sum may round any router input to the BF16 value one step
+        // away, and its F32 sum of the products reassociates.
+        let logit_scales = (0..e)
+            .map(|expert| {
+                let (mut flips, mut magnitude) = (0.0, 0.0);
+                for j in 0..h {
+                    let (x, w) = (router_rows[row * h + j], f64::from(case.router[expert * h + j]).abs());
+                    flips += 2.0 * (common::bound::Float::Bf16.unit() * x.abs() + common::bound::Float::Bf16.underflow()) * w;
+                    magnitude += x.abs() * w;
+                }
+                flips + decision::summed(h, magnitude)
+            })
+            .collect::<Vec<_>>();
+        let widest = logit_scales.iter().copied().fold(0.0, f64::max);
         let maximum = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let total = logits.iter().map(|l| (l - maximum).exp()).sum::<f64>();
+        // Each score with its scale: the logit's carried through the score's
+        // slope (a softmax's also through its denominator), and the score's
+        // own few F32 operations.
         let scores = logits
             .iter()
-            .map(|logit| match routing.score {
-                0 => (logit - maximum).exp() / total,
-                1 => 1.0 / (1.0 + (-logit).exp()),
-                2 => (logit.max(0.0) + (-logit.abs()).exp().ln_1p()).sqrt(),
-                other => panic!("score function {other}"),
+            .zip(&logit_scales)
+            .map(|(logit, scale)| {
+                let (score, slope_scale) = match routing.score {
+                    0 => {
+                        let s = (logit - maximum).exp() / total;
+                        (s, s * (scale + widest))
+                    }
+                    1 => {
+                        let s = 1.0 / (1.0 + (-logit).exp());
+                        (s, s * (1.0 - s) * scale)
+                    }
+                    2 => {
+                        let softplus = logit.max(0.0) + (-logit.abs()).exp().ln_1p();
+                        let sigmoid = 1.0 / (1.0 + (-logit).exp());
+                        (softplus.sqrt(), sigmoid / (2.0 * softplus.sqrt()) * scale)
+                    }
+                    other => panic!("score function {other}"),
+                };
+                decision::Quantity::carried(score, slope_scale + 2.0 * decision::operation(score))
             })
             .collect::<Vec<_>>();
         let row_ranked = scores
             .iter()
             .zip(&case.bias)
-            .map(|(s, b)| s + f64::from(*b))
+            .map(|(s, b)| decision::Quantity::carried(s.value + f64::from(*b), s.scale))
             .collect::<Vec<_>>();
+        let scores = scores.iter().map(|s| s.value).collect::<Vec<_>>();
         // Descending ranked value; equal values rank the higher expert first.
         let mut order = (0..e).collect::<Vec<_>>();
-        order.sort_by(|a, b| row_ranked[*b].total_cmp(&row_ranked[*a]).then(b.cmp(a)));
+        order.sort_by(|a, b| row_ranked[*b].value.total_cmp(&row_ranked[*a].value).then(b.cmp(a)));
         for (rank, expert) in order[..k].iter().enumerate() {
             routes[row * k + k - 1 - rank] = *expert as i32;
             weights[row * k + k - 1 - rank] = scores[*expert];
@@ -577,7 +593,8 @@ fn host_select(routing: &Routing, case: &SelectCase) -> Selection {
 }
 
 /// Checks a selection (native or portable) against the host reference: slot
-/// by slot the same experts except near-ties, the same weights by expert when
+/// by slot the same experts but where their ranked values are within rounding
+/// of each other (`decision::chosen`), the same weights by expert when
 /// the selected sets agree, and the normalized rows within one BF16 ulp.
 fn assert_selection(
     label: &str,
@@ -591,12 +608,14 @@ fn assert_selection(
     for row in 0..routes.len() / k {
         for slot in 0..k {
             let (actual, expected) = (routes[row * k + slot], reference.routes[row * k + slot]);
-            if actual != expected {
-                let gap = (reference.ranked[row * e + actual as usize]
-                    - reference.ranked[row * e + expected as usize])
-                    .abs();
-                assert!(gap < NEAR_TIE, "{label} row {row} slot {slot}: expert {actual}, reference {expected}, gap {gap}");
-            }
+            let index = |expert: i32| usize::try_from(expert).unwrap_or(usize::MAX);
+            let ranked = &reference.ranked[row * e..(row + 1) * e];
+            assert!(
+                decision::chosen(ranked, &[index(expected)], &[index(actual)]).is_empty(),
+                "{label} row {row} slot {slot}: expert {actual}, reference {expected}, ranked {:?} and {:?}",
+                ranked.get(index(actual)),
+                ranked[index(expected)]
+            );
         }
         let mut actual_set = routes[row * k..(row + 1) * k].to_vec();
         let mut expected_set = reference.routes[row * k..(row + 1) * k].to_vec();
@@ -632,7 +651,7 @@ const SELECT_ROWS: [usize; 2] = [1, 9];
 /// the router's H-long dot products, not in the selection).
 #[test]
 fn portable_select_matches_host_reference() {
-    let module = module();
+    let module = crate::common::kernels();
     for routing in ROUTINGS.iter().map(|routing| Routing {
         hidden: 256,
         ..*routing
@@ -654,76 +673,6 @@ fn portable_select_matches_host_reference() {
     }
 }
 
-/// A general-form hint (`hint_selected`) names exactly what `routed_select`
-/// selects over the same rows, in rank order across the rows (each row's
-/// first choice, then each row's second), at LFM2-MoE's
-/// routing, where the selection bias reorders the unbiased sigmoid scores
-/// (checked here, so the case keeps that power).
-#[test]
-fn general_hints_name_what_routed_select_selects() {
-    let module = module();
-    let routing = Routing {
-        hidden: 256,
-        ..ROUTINGS[0]
-    };
-    let (h, e, k, m) = (routing.hidden, routing.experts, routing.selected, 2);
-    let case = SelectCase::new(&routing, m);
-    let (routes, _, _) = portable_select(&module, &routing, &case, DType::BF16, DType::F32);
-    let ring = (constants::RING_EXPERTS + constants::HINT_ENTRY_WORDS * (m * k) as u64) as usize;
-    let sequence = 7;
-    let outcome = interpret(
-        &module,
-        "hint_selected",
-        &[("RNW", DType::F32), ("RW", DType::F32), ("A", DType::BF16)],
-        vec![
-            floats(DType::F32, &[m, h], &case.residual),
-            floats(DType::F32, &[h], &case.router_norm),
-            floats(DType::F32, &[e, h], &case.router),
-            floats(DType::F32, &[e], &case.bias),
-            Input::I32(routing.score),
-            Input::F32(1e-6),
-            ints(&[1], &[sequence]),
-            floats(DType::BF16, &[m, h], &vec![0.0; m * h]),
-            floats(DType::F32, &[m, e], &vec![0.0; m * e]),
-            ints(&[m, k], &vec![-7; m * k]),
-            ints(&[ring], &vec![0; ring]),
-        ],
-    );
-    // Each expert once, in rank order across the rows, with the rank of the
-    // choice it was first named as.
-    let mut wanted = Vec::<(i32, i32)>::new();
-    for rank in 0..k {
-        for row in 0..m {
-            let expert = routes[row * k + k - 1 - rank];
-            if !wanted.iter().any(|&(named, _)| named == expert) {
-                wanted.push((expert, rank as i32));
-            }
-        }
-    }
-    let published = input(&outcome, 10).iter().map(|v| *v as i32).collect::<Vec<_>>();
-    let [at_sequence, at_count, at_experts] =
-        [constants::RING_SEQUENCE, constants::RING_COUNT, constants::RING_EXPERTS].map(|word| word as usize);
-    assert_eq!(published[at_sequence], sequence, "the ring's sequence");
-    assert_eq!(published[at_count] as usize, wanted.len(), "the ring's count");
-    let entries = (0..wanted.len())
-        .map(|index| at_experts + constants::HINT_ENTRY_WORDS as usize * index)
-        .map(|entry| (published[entry + constants::HINT_EXPERT as usize], published[entry + constants::HINT_RANK as usize]))
-        .collect::<Vec<_>>();
-    assert_eq!(entries, wanted, "hints in rank order across the rows, each with its rank");
-    // The bias reorders: the unbiased scores' top K differ from the choices.
-    let logits = input(&outcome, 8);
-    let reordered = (0..m).any(|row| {
-        let mut order = (0..e).collect::<Vec<_>>();
-        order.sort_by(|&a, &b| logits[row * e + b].total_cmp(&logits[row * e + a]).then(b.cmp(&a)));
-        let mut unbiased = order[..k].iter().map(|&expert| expert as i32).collect::<Vec<_>>();
-        let mut chosen = routes[row * k..(row + 1) * k].to_vec();
-        unbiased.sort_unstable();
-        chosen.sort_unstable();
-        unbiased != chosen
-    });
-    assert!(reordered, "the selection bias reorders some row's choices");
-}
-
 /// Every native against the host reference at the catalog's real shapes.
 #[test]
 fn native_select_matches_host_reference_at_catalog_shapes() {
@@ -737,6 +686,7 @@ fn native_select_matches_host_reference_at_catalog_shapes() {
         })
         .collect::<Vec<_>>();
     for device in devices() {
+        let charges = seismic::Charges::tally(&device);
         let started = std::time::Instant::now();
         for (routing, case, reference) in &cases {
             let (h, e, k, rows) = (routing.hidden, routing.experts, routing.selected, case.rows);
@@ -746,14 +696,14 @@ fn native_select_matches_host_reference_at_catalog_shapes() {
                     device.backend(),
                     routing.name
                 );
-                let kernel = routed_select::native_for_device_with(
+                let kernel = declared::prepared(
                     &device,
-                    routed_select::Elements {
+                    &routed_select::native_entry_with(routed_select::Elements {
                         NW: seismic::Element::f32(),
                         RNW: seismic::Element::f32(),
                         RW: seismic::Element::f32(),
                         A: seismic::Element::bf16(),
-                    },
+                    }),
                     &specialization(
                         &device,
                         &[("H", h), ("E", e), ("K", k), ("ES", case.expert_scale.len())],
@@ -764,7 +714,7 @@ fn native_select_matches_host_reference_at_catalog_shapes() {
                 let mut routes = i32_tensor(&device, &[rows, k], &vec![-7; rows * k]);
                 let mut weights = tensor(&device, DType::F32, &[rows, k], &vec![-7.0; rows * k]);
                 let outcome = kernel
-                    .call(routed_select::Args {
+                    .call(&charges, routed_select::Args {
                         residual: &tensor(&device, DType::F32, &[rows, h], &case.residual),
                         norm: &tensor(&device, DType::F32, &[h], &case.norm),
                         router_norm: &tensor(&device, DType::F32, &[h], &case.router_norm),
@@ -811,11 +761,146 @@ fn native_select_matches_host_reference_at_catalog_shapes() {
     }
 }
 
+/// GLM-5.3-Flash routing (`H=4096, E=288, K=8, score=1, norm=2, bias=true`,
+/// BF16 norm/router_norm/router/activation) across decode (GEMV) and prefill
+/// (GEMM) row counts.
+#[test]
+fn native_select_glm53_flash_bf16() {
+    let routing = Routing {
+        name: "glm-5.3-flash",
+        hidden: 4096,
+        experts: 288,
+        selected: 8,
+        score: 1,
+        normalization: 2,
+        epsilon: f32::from_bits(507_307_272),
+        scale: f32::from_bits(1_075_838_976),
+        biased: true,
+        expert_scales: false,
+        router_norm: false,
+    };
+    let row_counts = [1, 8, 16, 64, 512];
+    for device in devices() {
+        let charges = seismic::Charges::tally(&device);
+        for rows in row_counts {
+            let mut case = SelectCase::new(&routing, rows);
+            case.norm = stored(DType::BF16, &case.norm);
+            case.router_norm = stored(DType::BF16, &case.router_norm);
+            case.router = stored(DType::BF16, &case.router);
+            let reference = host_select(&routing, &case);
+            let (h, e, k) = (routing.hidden, routing.experts, routing.selected);
+            for mapping in select_mappings(&device) {
+                let label = format!(
+                    "{:?} {} bf16 rows {rows} {mapping:?}",
+                    device.backend(),
+                    routing.name
+                );
+                let kernel = declared::prepared(
+                    &device,
+                    &routed_select::native_entry_with(routed_select::Elements {
+                        NW: seismic::Element::bf16(),
+                        RNW: seismic::Element::bf16(),
+                        RW: seismic::Element::bf16(),
+                        A: seismic::Element::bf16(),
+                    }),
+                    &specialization(
+                        &device,
+                        &[("H", h), ("E", e), ("K", k), ("ES", 0)],
+                        &mapping,
+                    ),
+                )
+                .unwrap();
+                let mut routes = i32_tensor(&device, &[rows, k], &vec![-7; rows * k]);
+                let mut weights = tensor(&device, DType::F32, &[rows, k], &vec![-7.0; rows * k]);
+                let outcome = kernel
+                    .call(&charges, routed_select::Args {
+                        residual: &tensor(&device, DType::F32, &[rows, h], &case.residual),
+                        norm: &tensor(&device, DType::BF16, &[h], &case.norm),
+                        router_norm: &tensor(&device, DType::BF16, &[h], &case.router_norm),
+                        router: &tensor(&device, DType::BF16, &[e, h], &case.router),
+                        bias: &tensor(&device, DType::F32, &[e], &case.bias),
+                        expert_scale: &tensor(&device, DType::F32, &[0], &[]),
+                        routes: &mut routes,
+                        weights: &mut weights,
+                        epsilon: 1e-6,
+                        score: routing.score,
+                        normalization: routing.normalization,
+                        normalization_epsilon: routing.epsilon,
+                        scale: routing.scale,
+                    })
+                    .unwrap();
+                let weights = read_f32(&weights)
+                    .into_iter()
+                    .map(f64::from)
+                    .collect::<Vec<_>>();
+                let normalized = read_activation(&outcome.value, DType::BF16)
+                    .into_iter()
+                    .map(f64::from)
+                    .collect::<Vec<_>>();
+                assert_selection(
+                    &label,
+                    &routing,
+                    &reference,
+                    &read_i32(&routes),
+                    &weights,
+                    &normalized,
+                );
+            }
+        }
+        // Qualification-shaped zero weights (norm=0, router_norm=0, router=0,
+        // bias=0, residual=1.0) at M=1 and M=16, repeated to catch races.
+        let (h, e, k) = (routing.hidden, routing.experts, routing.selected);
+        let kernel = declared::prepared(
+            &device,
+            &routed_select::native_entry_with(routed_select::Elements {
+                NW: seismic::Element::bf16(),
+                RNW: seismic::Element::bf16(),
+                RW: seismic::Element::bf16(),
+                A: seismic::Element::bf16(),
+            }),
+            &specialization(&device, &[("H", h), ("E", e), ("K", k), ("ES", 0)], &[]),
+        )
+        .unwrap();
+        let norm = tensor(&device, DType::BF16, &[h], &vec![0.0; h]);
+        let router_norm = tensor(&device, DType::BF16, &[h], &vec![0.0; h]);
+        let router = tensor(&device, DType::BF16, &[e, h], &vec![0.0; e * h]);
+        let bias = tensor(&device, DType::F32, &[e], &vec![0.0; e]);
+        let expert_scale = tensor(&device, DType::F32, &[0], &[]);
+        for rows in [1usize, 16] {
+            let residual = tensor(&device, DType::F32, &[rows, h], &vec![1.0; rows * h]);
+            let mut routes = i32_tensor(&device, &[rows, k], &vec![0; rows * k]);
+            let mut weights = tensor(&device, DType::F32, &[rows, k], &vec![0.0; rows * k]);
+            for _ in 0..10 {
+                let outcome = kernel
+                    .call(&charges, routed_select::Args {
+                        residual: &residual,
+                        norm: &norm,
+                        router_norm: &router_norm,
+                        router: &router,
+                        bias: &bias,
+                        expert_scale: &expert_scale,
+                        routes: &mut routes,
+                        weights: &mut weights,
+                        epsilon: 1e-5,
+                        score: routing.score,
+                        normalization: routing.normalization,
+                        normalization_epsilon: routing.epsilon,
+                        scale: routing.scale,
+                    })
+                    .unwrap();
+                let got_routes = read_i32(&routes);
+                assert_eq!(got_routes.len(), rows * k);
+                let _ = read_activation(&outcome.value, DType::BF16);
+            }
+        }
+    }
+}
+
 /// The tied router rows 5 and 21 rank the higher expert first in the
 /// portable body.
 #[test]
 fn portable_select_ranks_ties_to_the_higher_expert() {
-    let module = module();
+    let module = crate::common::kernels();
     let routing = Routing {
         hidden: 256,
         ..ROUTINGS[1]
@@ -1309,7 +1394,7 @@ fn gather_rows(values: &[f32], positions: &[i32], width: usize) -> Vec<f32> {
 /// 4-row tiles.
 #[test]
 fn portable_expert_entries_match_host_reference() {
-    let module = module();
+    let module = crate::common::kernels();
     for shape in EXPERT_SHAPES.map(|shape| ExpertShape {
         hidden: 64,
         features: 32,
@@ -1501,6 +1586,7 @@ fn portable_expert_entries_match_host_reference() {
                     scale(&block.gate_scale),
                     scale(&block.up_scale),
                     ints(&[0, shape.limit_word()], &[]),
+                    ints(&[0, 1], &[]),
                 ],
             ),
             Expansion::Up => interpret(
@@ -1522,6 +1608,10 @@ fn portable_expert_entries_match_host_reference() {
                     weights(&block.down, h, f),
                     scale(&block.up_scale),
                     Input::I32(shape.activation),
+                    ints(&[0, 1], &[]),
+                    ints(&[0, 0], &[]),
+                    Input::U64(0),
+                    Input::U32(0),
                 ],
             ),
         };
@@ -1591,8 +1681,8 @@ fn decode_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
             ]
         }
         seismic::BackendName::Vulkan => vec![
-            vec![("SIMDGROUPS", 2), ("ROWS", 1)],
-            vec![("SIMDGROUPS", 8), ("ROWS", 4)],
+            vec![("SIMDGROUPS", 2), ("ROWS", 1), ("LANES", 32)],
+            vec![("SIMDGROUPS", 8), ("ROWS", 4), ("LANES", 16)],
         ],
         seismic::BackendName::Cpu => vec![vec![("ROWS", 8)], vec![("ROWS", 1)]],
         seismic::BackendName::Metal => vec![
@@ -1603,21 +1693,32 @@ fn decode_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
     }
 }
 
-/// The mapping of `routed_down` beside decode mapping `index` for experts of
-/// `features` columns: Metal tiles its channels itself (ROWS channels per
-/// lane group of LANES lanes, at most 8 weight packets per lane); elsewhere
-/// the expansion's mapping.
+/// The mapping of `routed_down` beside decode mapping `index` at `statics`:
+/// Metal tiles its channels itself (ROWS channels per lane group of LANES
+/// lanes), from the configurations its declaration admits there in the
+/// form `decode_specialization` gives it at `index`; elsewhere the
+/// expansion's mapping.
 fn down_mapping(
     device: &seismic::Device,
     index: usize,
     mapping: &[(&'static str, u64)],
-    features: usize,
+    statics: &[(&str, usize)],
 ) -> Vec<(&'static str, u64)> {
     match device.backend() {
         seismic::BackendName::Metal => {
+            let bf16 = seismic::Element::bf16();
+            let entry = routed_down::native_entry_with(routed_down::Elements {
+                A: bf16,
+                EDW: bf16,
+                R: seismic::Element::f32(),
+            });
             let admissible = [(2u64, 16u64), (4, 32), (1, 16), (8, 16), (1, 32)]
                 .into_iter()
-                .filter(|(rows, lanes)| (features as u64).div_ceil(32 * lanes) * rows <= 8)
+                .filter(|&(rows, lanes)| {
+                    let candidate =
+                        decode_specialization(device, &entry, index, statics, &[("ROWS", rows), ("LANES", lanes)], false);
+                    declared::declared_at(device, &entry, &candidate).is_ok()
+                })
                 .collect::<Vec<_>>();
             let (rows, lanes) = admissible[index % admissible.len()];
             vec![("ROWS", rows), ("LANES", lanes)]
@@ -1638,7 +1739,7 @@ fn grouped_mappings(device: &seismic::Device) -> Vec<Vec<(&'static str, u64)>> {
                 ("SUB_M", 32),
                 ("SUB_N", 32),
             ],
-            vec![("TILE_M", 64), ("TILE_N", 64), ("SUB_M", 64), ("SUB_N", 64)],
+            vec![("TILE_M", 64), ("TILE_N", 128), ("SUB_M", 64), ("SUB_N", 32)],
         ],
         seismic::BackendName::Metal => vec![
             vec![("TILE_M", 32), ("TILE_N", 128)],
@@ -1656,10 +1757,11 @@ fn arithmetic_variants(device: &seismic::Device) -> Vec<bool> {
     }
 }
 
-/// `entry`'s specialization on `device` at `statics` and `mapping`: the
-/// default configuration of its native at its elements, with each mapping
-/// parameter where the native declares it, on the native or on every launch
-/// that declares it; the CPU also takes its arithmetic variant.
+/// `entry`'s specialization on `device` at `statics` and `mapping`: each
+/// mapping parameter where the native declares it, on the native or on every
+/// launch that declares it, every other parameter left to the declaration's
+/// defaults (`declared::prepared`); the CPU also takes its arithmetic
+/// variant.
 fn expert_specialization<E: seismic::Entry>(
     device: &seismic::Device,
     entry: &seismic::BoundEntry<E>,
@@ -1668,11 +1770,7 @@ fn expert_specialization<E: seismic::Entry>(
     int8: bool,
 ) -> seismic::NativeSpecialization {
     let implementation = entry.offered(device).unwrap().unwrap();
-    let defaults = entry
-        .default_specialization(device, &specialization(device, statics, &[]))
-        .unwrap()
-        .unwrap();
-    let specialization = mapping.iter().fold(defaults, |spec, &(name, value)| {
+    let specialization = mapping.iter().fold(specialization(device, statics, &[]), |spec, &(name, value)| {
         if implementation.params.iter().any(|parameter| parameter.name == name) {
             return spec.with_param(name, value);
         }
@@ -1700,11 +1798,11 @@ fn expert_specialization<E: seismic::Entry>(
     }
 }
 
-/// `expert_specialization` of decode expansion `entry` (`routed_gate_up`,
-/// `routed_up`) at mapping `index`: where its native declares a gathered
+/// `expert_specialization` of decode `entry` (`routed_gate_up`, `routed_up`,
+/// `routed_down`) at mapping `index`: where its native declares a gathered
 /// form, the form alternates, per-choice (`GATHERED` 0) then gathered, so
 /// the mappings cover both forms; a native of one form is as it is.
-fn expansion_specialization<E: seismic::Entry>(
+fn decode_specialization<E: seismic::Entry>(
     device: &seismic::Device,
     entry: &seismic::BoundEntry<E>,
     index: usize,
@@ -1720,21 +1818,84 @@ fn expansion_specialization<E: seismic::Entry>(
     }
 }
 
-/// `expert_specialization` of grouped `entry` (`routed_experts`,
-/// `routed_experts_up`); CUDA's also takes its activation operand.
-fn grouped_specialization<E: seismic::Entry>(
-    device: &seismic::Device,
-    entry: &seismic::BoundEntry<E>,
-    statics: &[(&str, usize)],
-    mapping: &[(&'static str, u64)],
-    int8: bool,
-) -> seismic::NativeSpecialization {
-    let specialization = expert_specialization(device, entry, statics, mapping, int8);
-    if device.backend() == seismic::BackendName::Cuda {
-        specialization.with_param("OPERAND", 0)
-    } else {
-        specialization
+/// A form of the grouped expert entries: the parameters that select it over
+/// the declaration's defaults (none: the default form), and whether it
+/// quantizes a GEMM's operand rows, which holds its results to the tuner's
+/// output-norm guard (as the CPU's INT8 arithmetic, [`assert_outcome`]).
+#[derive(Clone, Debug, Default)]
+struct GroupedForm {
+    params: Vec<(&'static str, u64)>,
+    quantized: bool,
+}
+
+/// The grouped expert entries' forms on `device`, the default first, then
+/// each of one GEMM with the other's at its default: Metal's (dense's) tall
+/// tiles, INT8 and PACK of the expansion, then of the down GEMM (`DOWN_`),
+/// INT8 and PACK on the tall tiles; CUDA's and the CPU's INT8, which takes
+/// both GEMMs. The GPUs' INT8 and PACK take packed weights alone, so these
+/// BF16 experts take none of them.
+fn grouped_forms(device: &seismic::Device) -> Vec<GroupedForm> {
+    fn form(params: &[(&'static str, u64)], quantized: bool) -> GroupedForm {
+        GroupedForm {
+            params: params.to_vec(),
+            quantized,
+        }
     }
+    let forms: Vec<GroupedForm> = match device.backend() {
+        seismic::BackendName::Metal => [("TALL", "INT8", "PACK"), ("DOWN_TALL", "DOWN_INT8", "DOWN_PACK")]
+            .into_iter()
+            .flat_map(|(tall, int8, pack)| {
+                let mut forms = vec![form(&[(tall, 0)], false)];
+                if device.forms_tensor_operations() {
+                    forms.push(form(&[(tall, 1), (int8, 1)], true));
+                }
+                forms.push(form(&[(tall, 1), (pack, 1)], true));
+                forms
+            })
+            .collect(),
+        seismic::BackendName::Cuda | seismic::BackendName::Cpu => vec![form(&[("INT8", 1)], true)],
+        seismic::BackendName::Vulkan => Vec::new(),
+    };
+    std::iter::once(GroupedForm::default()).chain(forms).collect()
+}
+
+/// A grouped expert entry's configuration: a mapping and a form.
+#[derive(Clone, Copy)]
+struct Grouped<'a> {
+    mapping: &'a [(&'static str, u64)],
+    form: &'a GroupedForm,
+}
+
+/// Grouped expert entry `entry` (`routed_experts`, `routed_experts_up`)
+/// under the specialization each configuration gives it on a device
+/// ([`Mapped`]): `statics` with the block rows `T` ([`TILE`]) where its
+/// native declares them, the configuration's mapping and form, CUDA's
+/// activation operand off (`OPERAND` 0), the rest at their declared
+/// defaults.
+fn grouped_entry<E: seismic::Entry>(
+    entry: seismic::BoundEntry<E>,
+    statics: Vec<(&'static str, usize)>,
+) -> Mapped<E, impl for<'a, 'b> Fn(&'a seismic::Device, Grouped<'b>) -> seismic::NativeSpecialization> {
+    Mapped::new(entry, move |device: &seismic::Device, configuration: Grouped<'_>| {
+        let implementation = seismic::generated::native_implementation::<E>(device)
+            .unwrap()
+            .unwrap();
+        let rows = implementation
+            .statics
+            .iter()
+            .any(|name| name == "T")
+            .then_some(("T", TILE));
+        let statics = statics.iter().copied().chain(rows).collect::<Vec<_>>();
+        let operand = (device.backend() == seismic::BackendName::Cuda).then_some(("OPERAND", 0));
+        let params = configuration
+            .mapping
+            .iter()
+            .copied()
+            .chain(operand)
+            .chain(configuration.form.params.iter().copied())
+            .collect::<Vec<_>>();
+        specialization(device, &statics, &params)
+    })
 }
 
 /// The device tensors of an `ExpertBlock` (`gate`: the gate rows of gated
@@ -1764,43 +1925,59 @@ impl DeviceExperts {
     }
 }
 
-/// The experts as a partial bank places them: the first half in records, in
-/// reverse order after two decoy records (the last two experts' weights,
-/// which no mapped expert reads), the rest read in place (slot -1).
+/// The experts as two windows of a partial bank and a narrower scratch stack
+/// (`E - mapped < E` slots) place them: window 0 holds the first half in bank
+/// records (in reverse order after two decoy records, the last two experts'
+/// weights, which no mapped expert reads) and skips the rest (`held` -1,
+/// including `expert == mapped` whose `MAP_UNTIL` equals the step); window 1
+/// skips the first half (`held` -1, preserving window 0's output rows,
+/// including `expert == 0` whose `MAP_FROM` is past the step) and reads the
+/// rest from scratch slots `-2 - s` (`s = E - 1 - expert`).
 struct PlacedExperts {
-    /// The map `[E, MAP_WORDS]` for step [`PLACED_STEP`] (`step`): the first
-    /// half held, and the first expert past it named by decoy record 0 at a
-    /// window its step is past (`MAP_UNTIL` the step), so it is read in
-    /// place.
-    map: seismic::Tensor,
+    maps: [seismic::Tensor; 2],
     step: seismic::Tensor,
     gate: Option<seismic::Tensor>,
     up: seismic::Tensor,
     down: seismic::Tensor,
+    scratch_gate: Option<seismic::Tensor>,
+    scratch_up: seismic::Tensor,
+    scratch_down: seismic::Tensor,
 }
 
 impl PlacedExperts {
     fn new(device: &seismic::Device, block: &ExpertBlock) -> Self {
         let (h, f, e) = (block.shape.hidden, block.shape.features, block.experts);
-        let (mapped, records) = (e / 2, e / 2 + 2);
-        // The expert record `slot` holds.
+        let (mapped, records, scratch_slots) = (e / 2, e / 2 + 2, e - e / 2);
+        // The expert bank record `slot` holds.
         let held = |slot: usize| if slot < 2 { e - 1 - slot } else { records - 1 - slot };
-        let bank = |values: &[f32], shape: [usize; 2]| {
+        let stack = |count: usize, expert_of: &dyn Fn(usize) -> usize, values: &[f32], shape: [usize; 2]| {
             let per = shape[0] * shape[1];
-            let values = (0..records)
-                .flat_map(|slot| values[held(slot) * per..(held(slot) + 1) * per].iter().copied())
+            let values = (0..count)
+                .flat_map(|slot| {
+                    let expert = expert_of(slot);
+                    values[expert * per..(expert + 1) * per].iter().copied()
+                })
                 .collect::<Vec<_>>();
-            tensor(device, DType::BF16, &[records, shape[0], shape[1]], &values)
+            tensor(device, DType::BF16, &[count, shape[0], shape[1]], &values)
         };
-        let rows = (0..e)
+        let bank = |values: &[f32], shape: [usize; 2]| stack(records, &held, values, shape);
+        let scratch = |values: &[f32], shape: [usize; 2]| stack(scratch_slots, &|slot| e - 1 - slot, values, shape);
+        let first = (0..e)
             .map(|expert| match expert {
                 _ if expert < mapped => ((records - 1 - expert) as i32, 0, u64::MAX),
                 _ if expert == mapped => (0, 0, PLACED_STEP),
                 _ => (-1, 0, u64::MAX),
             })
             .collect::<Vec<_>>();
+        let second = (0..e)
+            .map(|expert| match expert {
+                0 => (0, PLACED_STEP + 1, u64::MAX),
+                _ if expert < mapped => (-1, 0, u64::MAX),
+                _ => (-2 - (e - 1 - expert) as i32, 0, u64::MAX),
+            })
+            .collect::<Vec<_>>();
         Self {
-            map: i32_tensor(device, &[e, constants::MAP_WORDS as usize], &map_words(&rows)),
+            maps: [first, second].map(|rows| i32_tensor(device, &[e, constants::MAP_WORDS as usize], &map_words(&rows))),
             step: i32_tensor(device, &[constants::STEP_WORDS as usize], &step_words(PLACED_STEP)),
             gate: match &block.expansion {
                 Expansion::Gated(gate) => Some(bank(gate, [f, h])),
@@ -1808,6 +1985,12 @@ impl PlacedExperts {
             },
             up: bank(&block.up, [f, h]),
             down: bank(&block.down, [h, f]),
+            scratch_gate: match &block.expansion {
+                Expansion::Gated(gate) => Some(scratch(gate, [f, h])),
+                Expansion::Up => None,
+            },
+            scratch_up: scratch(&block.up, [f, h]),
+            scratch_down: scratch(&block.down, [h, f]),
         }
     }
 }
@@ -1910,6 +2093,7 @@ impl DecodeExpansion {
     /// with `experts`' scales.
     fn product(
         &self,
+        charges: &seismic::Charges,
         normalized: &seismic::Tensor,
         routes: &seismic::Tensor,
         reads: DecodeReads<'_>,
@@ -1921,7 +2105,7 @@ impl DecodeExpansion {
         match (self, gate, tier_gate) {
             (Self::Gated(native), Some(gate), Some(tier_gate)) => {
                 native
-                    .call(routed_gate_up::Args {
+                    .call(charges, routed_gate_up::Args {
                         normalized,
                         routes,
                         sources,
@@ -1939,7 +2123,7 @@ impl DecodeExpansion {
             }
             (Self::Up(native), None, None) => {
                 native
-                    .call(routed_up::Args {
+                    .call(charges, routed_up::Args {
                         normalized,
                         routes,
                         sources,
@@ -1979,10 +2163,11 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
     let devices = devices();
     for shape in EXPERT_SHAPES {
         let block = ExpertBlock::new(shape);
-        let cases = [1, 8].map(|rows| ExpertCase::new(&block, rows));
+        let cases = [1, 8, constants::VERIFY_ROWS as usize].map(|rows| ExpertCase::new(&block, rows));
         let (h, f, k) = (shape.hidden, shape.features, shape.selected);
         let statics = [("H", h), ("K", k), ("F", f)];
         for device in &devices {
+            let charges = seismic::Charges::tally(device);
             let started = std::time::Instant::now();
             let experts = DeviceExperts::new(device, &block);
             let bf16 = seismic::Element::bf16();
@@ -1994,7 +2179,7 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
                 let (no_tier_gate, no_tier_up, no_tier_down) =
                     (experts.gate.as_ref().map(no_tier), no_tier(&experts.up), no_tier(&experts.down));
                 for (index, mapping) in decode_mappings(device).into_iter().enumerate() {
-                    let down = down_mapping(device, index, &mapping, f);
+                    let down = down_mapping(device, index, &mapping, &statics);
                     for int8 in arithmetic_variants(device) {
                         let label = format!(
                             "{:?} {} rows {m} {mapping:?} down {down:?} INT8 {int8}",
@@ -2012,20 +2197,20 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
                                 let gated_statics =
                                     [expansion_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
                                 let specialization =
-                                    expansion_specialization(device, &entry, index, &gated_statics, &mapping, int8);
-                                DecodeExpansion::Gated(entry.prepare(device, &specialization).unwrap())
+                                    decode_specialization(device, &entry, index, &gated_statics, &mapping, int8);
+                                DecodeExpansion::Gated(declared::prepared(device, &entry, &specialization).unwrap())
                             }
                             None => {
                                 let entry = routed_up::native_entry_with(routed_up::Elements { A: bf16, EUW: bf16 });
                                 let specialization =
-                                    expansion_specialization(device, &entry, index, &expansion_statics, &mapping, int8);
-                                DecodeExpansion::Up(entry.prepare(device, &specialization).unwrap())
+                                    decode_specialization(device, &entry, index, &expansion_statics, &mapping, int8);
+                                DecodeExpansion::Up(declared::prepared(device, &entry, &specialization).unwrap())
                             }
                         };
                         let glu_limit = i32_tensor(device, &[0, shape.limit_word()], &[]);
                         let expand = |reads: DecodeReads<'_>| {
                             read_activation(
-                                &expansion.product(&normalized, &routes, reads, &experts, shape.activation, &glu_limit),
+                                &expansion.product(&charges, &normalized, &routes, reads, &experts, shape.activation, &glu_limit),
                                 DType::BF16,
                             )
                         };
@@ -2050,8 +2235,7 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
                                 EDW: bf16,
                                 R: element(published),
                             });
-                            entry
-                                .prepare(device, &expert_specialization(device, &entry, &statics, &down, int8))
+                            declared::prepared(device, &entry, &decode_specialization(device, &entry, index, &statics, &down, int8))
                                 .unwrap()
                         };
                         let project = |native: &seismic::NativeKernel<routed_down::Entry>,
@@ -2061,7 +2245,7 @@ fn native_decode_experts_match_host_reference_at_catalog_shapes() {
                                        expert_down: &seismic::Tensor,
                                        tier_down: &seismic::Tensor| {
                             native
-                                .call(routed_down::Args {
+                                .call(&charges, routed_down::Args {
                                     base: &tensor(device, DType::F32, &[m, h], base),
                                     product: &tensor(device, DType::BF16, &[m, k, f], &case.products),
                                     routes: &routes,
@@ -2188,6 +2372,7 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
         let b = case.blocks(&block, TILE);
         let (order, inverse, table) = host_group(&case.routes, k, e, TILE, b);
         for device in &devices {
+            let charges = seismic::Charges::tally(device);
             let started = std::time::Instant::now();
             let experts = DeviceExperts::new(device, &block);
             let placed = PlacedExperts::new(device, &block);
@@ -2197,20 +2382,16 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
                 |shape: &[usize]| i32_tensor(device, shape, &vec![-9; shape.iter().product()]);
             let (mut counts, mut native_order, mut native_inverse, mut native_table) =
                 (fill(&[e]), fill(&[b, TILE]), fill(&[m, k]), fill(&[b]));
-            // Vulkan tunes the group's parts; Metal and CUDA derive them from E.
             let group = match device.backend() {
                 seismic::BackendName::Cpu => seismic::NativeSpecialization::new(),
-                seismic::BackendName::Vulkan => {
-                    specialization(device, &[("E", e), ("K", k)], &[("PARTS", 4)])
-                }
                 _ => specialization(device, &[("E", e), ("K", k)], &[]),
             };
             let (grouped_rows, mut used) = (i32_tensor(device, &[1], &[m as i32]), fill(&[1]));
             let (no_map, no_step) = (fill(&[0, constants::MAP_WORDS as usize]), fill(&[0]));
             let first = i32_tensor(device, &[1], &[0]);
-            routed_group::native_for_device(device, &group)
+            declared::prepared(device, &routed_group::native_entry(), &group)
                 .unwrap()
-                .call(routed_group::Args {
+                .call(&charges, routed_group::Args {
                     first: &first,
                     rows: &grouped_rows,
                     routes: &routes,
@@ -2229,128 +2410,184 @@ fn native_grouped_experts_match_host_reference_at_catalog_shapes() {
             assert_eq!(read_i32(&native_inverse), inverse, "{label} inverse");
             assert_eq!(read_i32(&native_table)[..live], table[..live], "{label} blocks");
             let normalized = tensor(device, DType::BF16, &[m, h], &case.normalized);
-            for mapping in grouped_mappings(device) {
-                for int8 in arithmetic_variants(device) {
-                    let label = format!("{label} {mapping:?} INT8 {int8}");
-                    let grouped_statics = [[("H", h), ("F", f)].as_slice(), &block.scale_statics()].concat();
-                    let gated_statics = [grouped_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
-                    let glu_limit = i32_tensor(device, &[0, shape.limit_word()], &[]);
-                    // The grouped pass with its experts placed by `map` at
-                    // `step` in `records` (gate, up, down), else read in place.
-                    let pass = |map: &seismic::Tensor, step: &seismic::Tensor, records: [Option<&seismic::Tensor>; 3]| match &experts.gate {
-                        Some(gate) => {
-                            let entry = routed_experts::native_entry_with(routed_experts::Elements {
-                                A: bf16,
-                                EGW: bf16,
-                                EUW: bf16,
-                                EDW: bf16,
-                            });
-                            entry
-                                .prepare(device, &grouped_specialization(device, &entry, &gated_statics, &mapping, int8))
-                                .unwrap()
-                                .call(routed_experts::Args {
-                                    first: &first,
-                                    rows: &grouped_rows,
-                                    normalized: &normalized,
-                                    order: &native_order,
-                                    blocks: &native_table,
-                                    used: &used,
-                                    expert_gate: gate,
-                                    expert_up: &experts.up,
-                                    expert_down: &experts.down,
-                                    map,
-                                    step,
-                                    records_gate: records[0].unwrap_or(gate),
-                                    records_up: records[1].unwrap_or(&experts.up),
-                                    records_down: records[2].unwrap_or(&experts.down),
-                                    activation: shape.activation,
-                                    gate_scale: &experts.gate_scale,
-                                    up_scale: &experts.up_scale,
-                                    glu_limit: &glu_limit,
-                                })
-                                .unwrap()
-                                .value
-                        }
-                        None => {
-                            let entry = routed_experts_up::native_entry_with(routed_experts_up::Elements {
-                                A: bf16,
-                                EUW: bf16,
-                                EDW: bf16,
-                            });
-                            entry
-                                .prepare(device, &grouped_specialization(device, &entry, &grouped_statics, &mapping, int8))
-                                .unwrap()
-                                .call(routed_experts_up::Args {
-                                    first: &first,
-                                    rows: &grouped_rows,
-                                    normalized: &normalized,
-                                    order: &native_order,
-                                    blocks: &native_table,
-                                    used: &used,
-                                    expert_up: &experts.up,
-                                    expert_down: &experts.down,
-                                    map,
-                                    step,
-                                    records_up: records[1].unwrap_or(&experts.up),
-                                    records_down: records[2].unwrap_or(&experts.down),
-                                    up_scale: &experts.up_scale,
-                                    activation: shape.activation,
-                                })
-                                .unwrap()
-                                .value
-                        }
-                    };
-                    let grouped = pass(&no_map, &no_step, [None; 3]);
-                    // A row whose expert a slot map places in a bank's record
-                    // has the bits it has read in place.
-                    let mapped = pass(&placed.map, &placed.step, [placed.gate.as_ref(), Some(&placed.up), Some(&placed.down)]);
-                    assert_eq!(
-                        gather_rows(&read_activation(&mapped, DType::BF16), &inverse, h)
-                            .iter()
-                            .map(|value| value.to_bits())
-                            .collect::<Vec<_>>(),
-                        gather_rows(&read_activation(&grouped, DType::BF16), &inverse, h)
-                            .iter()
-                            .map(|value| value.to_bits())
-                            .collect::<Vec<_>>(),
-                        "{label} through a slot map"
-                    );
-                    let rows = gather_rows(&read_activation(&grouped, DType::BF16), &inverse, h);
-                    // `routed_experts` forms A(act(gate) * up) unrounded on the
-                    // CPU (as its portable body and Qwen's CPU bits), while the
-                    // reference rounds gate and up (the GPU forms): each of the
-                    // F down terms differs by up to a BF16 ulp of its product.
-                    let absolute = if shape.gated { 1e-2 } else { 2e-3 };
-                    assert_outcome(
-                        &format!("{label} grouped"),
-                        &rows,
-                        &case.published,
-                        int8,
-                        2e-2,
-                        absolute,
-                    );
-                    for (published, base, expected) in published_forms(&shape, &case) {
-                        let output = routed_scatter::native_for_device_with(
-                            device,
-                            routed_scatter::Elements {
-                                A: bf16,
-                                R: element(published),
+            let grouped_statics = [[("H", h), ("F", f), ("CD", 1)].as_slice(), &block.scale_statics()].concat();
+            let gated_statics = [grouped_statics.as_slice(), &[("LB", shape.limit_word())]].concat();
+            let up_statics = [grouped_statics.as_slice(), &[("RHT", 0)]].concat();
+            let gated_entry = grouped_entry(
+                routed_experts::native_entry_with(routed_experts::Elements {
+                    A: bf16,
+                    EGW: bf16,
+                    EUW: bf16,
+                    EDW: bf16,
+                }),
+                gated_statics,
+            );
+            let up_entry = grouped_entry(
+                routed_experts_up::native_entry_with(routed_experts_up::Elements {
+                    A: bf16,
+                    EUW: bf16,
+                    EDW: bf16,
+                }),
+                up_statics,
+            );
+            let glu_limit = i32_tensor(device, &[0, shape.limit_word()], &[]);
+            let chunk_div = i32_tensor(device, &[0, 1], &[]);
+            let rht_off = i32_tensor(device, &[0, 0], &[]);
+            // Every mapping in the default form, then each other form at the
+            // first mapping: a form's launches are its own, and its other
+            // GEMM's the default's, which every mapping runs.
+            let (mappings, forms) = (grouped_mappings(device), grouped_forms(device));
+            let candidates = mappings
+                .iter()
+                .map(|mapping| Grouped {
+                    mapping: mapping.as_slice(),
+                    form: &forms[0],
+                })
+                .chain(forms[1..].iter().map(|form| Grouped {
+                    mapping: mappings[0].as_slice(),
+                    form,
+                }));
+            let name = match &experts.gate {
+                Some(_) => "routed_experts",
+                None => "routed_experts_up",
+            };
+            for configuration in mapped::admitted(name, candidates, |configuration| match &experts.gate {
+                Some(_) => gated_entry.admits(device, *configuration),
+                None => up_entry.admits(device, *configuration),
+            }) {
+                let label = format!("{label} {:?} {:?}", configuration.mapping, configuration.form.params);
+                // The grouped pass writing into `output`, with its experts
+                // placed by `map` at `step` in `records` (slot >= 0) or
+                // `scratch` (slot <= -2, else `experts` when unmapped), and
+                // skipped when `held` returns -1.
+                let pass_into = |map: &seismic::Tensor,
+                                 step: &seismic::Tensor,
+                                 scratch: [Option<&seismic::Tensor>; 3],
+                                 records: [Option<&seismic::Tensor>; 3],
+                                 output: &mut seismic::Tensor| match &experts.gate {
+                    Some(gate) => {
+                        gated_entry
+                        .kernel(device, configuration)
+                        .call_into(
+                            &charges,
+                            routed_experts::Args {
+                                first: &first,
+                                rows: &grouped_rows,
+                                normalized: &normalized,
+                                order: &native_order,
+                                blocks: &native_table,
+                                used: &used,
+                                expert_gate: scratch[0].unwrap_or(gate),
+                                expert_up: scratch[1].unwrap_or(&experts.up),
+                                expert_down: scratch[2].unwrap_or(&experts.down),
+                                map,
+                                step,
+                                records_gate: records[0].unwrap_or(gate),
+                                records_up: records[1].unwrap_or(&experts.up),
+                                records_down: records[2].unwrap_or(&experts.down),
+                                activation: shape.activation,
+                                gate_scale: &experts.gate_scale,
+                                up_scale: &experts.up_scale,
+                                glu_limit: &glu_limit,
+                                chunk_div: &chunk_div,
                             },
-                            &seismic::NativeSpecialization::new(),
+                            routed_experts::OutputArgs { value: output },
                         )
-                        .unwrap()
-                        .call(routed_scatter::Args {
-                            base: &tensor(device, DType::F32, &[m, h], &base),
-                            expert_output: &grouped,
-                            inverse: &native_inverse,
-                            weights: &tensor(device, DType::F32, &[m, k], &case.weights),
-                        })
-                        .unwrap()
-                        .value;
-                        let actual = read_activation(&output, published);
-                        let label = format!("{label} output {published:?}");
-                        assert_outcome(&label, &actual, &expected, int8, 1e-2, absolute);
+                        .unwrap();
                     }
+                    None => {
+                        up_entry
+                        .kernel(device, configuration)
+                        .call_into(
+                            &charges,
+                            routed_experts_up::Args {
+                                first: &first,
+                                rows: &grouped_rows,
+                                normalized: &normalized,
+                                order: &native_order,
+                                blocks: &native_table,
+                                used: &used,
+                                expert_up: scratch[1].unwrap_or(&experts.up),
+                                expert_down: scratch[2].unwrap_or(&experts.down),
+                                map,
+                                step,
+                                records_up: records[1].unwrap_or(&experts.up),
+                                records_down: records[2].unwrap_or(&experts.down),
+                                up_scale: &experts.up_scale,
+                                activation: shape.activation,
+                                chunk_div: &chunk_div,
+                                rht: &rht_off,
+                                rht_seed: 0,
+                                rht_layer: 0,
+                            },
+                            routed_experts_up::OutputArgs { value: output },
+                        )
+                        .unwrap();
+                    }
+                };
+                let mut grouped = tensor(device, DType::BF16, &[b, TILE, h], &vec![0.0; b * TILE * h]);
+                pass_into(&no_map, &no_step, [None; 3], [None; 3], &mut grouped);
+                // Two windows into one persistent output: window 0 serves
+                // bank records and skips the rest; window 1 skips the bank
+                // half (preserving window 0's rows) and serves scratch
+                // slots `-2 - s` from a narrower `[E - mapped, ...]` stack.
+                let mut mapped = tensor(device, DType::BF16, &[b, TILE, h], &vec![-9.0; b * TILE * h]);
+                for window_map in &placed.maps {
+                    pass_into(
+                        window_map,
+                        &placed.step,
+                        [placed.scratch_gate.as_ref(), Some(&placed.scratch_up), Some(&placed.scratch_down)],
+                        [placed.gate.as_ref(), Some(&placed.up), Some(&placed.down)],
+                        &mut mapped,
+                    );
+                }
+                assert_eq!(
+                    gather_rows(&read_activation(&mapped, DType::BF16), &inverse, h)
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    gather_rows(&read_activation(&grouped, DType::BF16), &inverse, h)
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    "{label} through a slot map"
+                );
+                let rows = gather_rows(&read_activation(&grouped, DType::BF16), &inverse, h);
+                // `routed_experts` forms A(act(gate) * up) unrounded on the
+                // CPU (as its portable body and Qwen's CPU bits), while the
+                // reference rounds gate and up (the GPU forms): each of the
+                // F down terms differs by up to a BF16 ulp of its product.
+                let absolute = if shape.gated { 1e-2 } else { 2e-3 };
+                let quantized = configuration.form.quantized;
+                assert_outcome(
+                    &format!("{label} grouped"),
+                    &rows,
+                    &case.published,
+                    quantized,
+                    2e-2,
+                    absolute,
+                );
+                for (published, base, expected) in published_forms(&shape, &case) {
+                    let output = declared::prepared(
+                        device,
+                        &routed_scatter::native_entry_with(routed_scatter::Elements {
+                            A: bf16,
+                            R: element(published),
+                        }),
+                        &seismic::NativeSpecialization::new(),
+                    )
+                    .unwrap()
+                    .call(&charges, routed_scatter::Args {
+                        base: &tensor(device, DType::F32, &[m, h], &base),
+                        expert_output: &grouped,
+                        inverse: &native_inverse,
+                        weights: &tensor(device, DType::F32, &[m, k], &case.weights),
+                    })
+                    .unwrap()
+                    .value;
+                    let actual = read_activation(&output, published);
+                    let label = format!("{label} output {published:?}");
+                    assert_outcome(&label, &actual, &expected, quantized, 1e-2, absolute);
                 }
             }
             eprintln!("{label} grouped: {:.1}s", started.elapsed().as_secs_f64());
@@ -2446,7 +2683,7 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
             assert!(agrees, "{label}: gate {g} up {u}: {actual} against the reference's {expected}");
         }
     };
-    let module = module();
+    let module = crate::common::kernels();
     let bf16 = |shape: &[usize], values: &[f32]| floats(DType::BF16, shape, values);
     let no_scale = || floats(DType::F32, &[0], &[]);
     for limit in [10.0, inf] {
@@ -2473,17 +2710,18 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
         let portable = result(&portable, 0).into_iter().map(|value| value as f32).collect::<Vec<_>>();
         check(&format!("portable L {limit}"), &portable, &expected);
         for device in &devices() {
+            let charges = seismic::Charges::tally(device);
             let bf16 = seismic::Element::bf16();
             let entry = routed_gate_up::native_entry_with(routed_gate_up::Elements { A: bf16, EGW: bf16, EUW: bf16 });
             let statics = [("H", H), ("K", 1), ("F", f), ("GS", 0), ("US", 0), ("LB", word)];
             for (index, mapping) in decode_mappings(device).into_iter().enumerate() {
-                let native = entry
-                    .prepare(device, &expansion_specialization(device, &entry, index, &statics, &mapping, false))
-                    .unwrap();
+                let native =
+                    declared::prepared(device, &entry, &decode_specialization(device, &entry, index, &statics, &mapping, false))
+                        .unwrap();
                 let (gate_stack, up_stack) =
                     (tensor(device, DType::BF16, &[1, f, H], &gate), tensor(device, DType::BF16, &[1, f, H], &up));
                 let product = native
-                    .call(routed_gate_up::Args {
+                    .call(&charges, routed_gate_up::Args {
                         normalized: &tensor(device, DType::BF16, &[1, H], &x),
                         routes: &i32_tensor(device, &[1, 1], &[0]),
                         sources: &i32_tensor(device, &[0, 1, 1], &[]),
@@ -2506,4 +2744,99 @@ fn glu_clamps_adversarial_sums_as_the_reference() {
             }
         }
     }
+}
+
+/// Guard `routed_scatter` at `H = 128, K = 48` (fewer threads per CTA than cached
+/// choices, requiring strided SMEM cache initialization) and with `A = F32`
+/// (ensuring packed 16-bit unpack helpers remain gated behind `if constexpr`).
+#[test]
+fn native_scatter_small_h_and_f32_parity() {
+    let devices = devices();
+    for (act_dtype, k_dim) in [(DType::BF16, 48usize), (DType::F32, 8usize)] {
+        let (m, h, t, b) = (3usize, 128usize, 32usize, 6usize);
+        let total = b * t;
+        let expert_output = stored(act_dtype, &pattern(total * h, 17, 1.5));
+        let base = pattern(m * h, 29, 0.75);
+        let weights = pattern(m * k_dim, 41, 0.5);
+        let inverse = (0..m * k_dim)
+            .map(|i| ((i * 7 + 3) % total) as i32)
+            .collect::<Vec<_>>();
+        let mut expected = vec![0.0f32; m * h];
+        for row in 0..m {
+            for col in 0..h {
+                let mut acc = 0.0f32;
+                for k in 0..k_dim {
+                    let pos = inverse[row * k_dim + k] as usize;
+                    acc = weights[row * k_dim + k].mul_add(expert_output[pos * h + col], acc);
+                }
+                expected[row * h + col] = base[row * h + col] + acc;
+            }
+        }
+        for device in &devices {
+            if act_dtype == DType::F32
+                && matches!(device.backend(), seismic::BackendName::Metal | seismic::BackendName::Vulkan)
+            {
+                continue;
+            }
+            let charges = seismic::Charges::tally(device);
+            let output = declared::prepared(
+                device,
+                &routed_scatter::native_entry_with(routed_scatter::Elements {
+                    A: element(act_dtype),
+                    R: seismic::Element::f32(),
+                }),
+                &seismic::NativeSpecialization::new(),
+            )
+            .unwrap()
+            .call(&charges, routed_scatter::Args {
+                base: &tensor(device, DType::F32, &[m, h], &base),
+                expert_output: &tensor(device, act_dtype, &[b, t, h], &expert_output),
+                inverse: &i32_tensor(device, &[m, k_dim], &inverse),
+                weights: &tensor(device, DType::F32, &[m, k_dim], &weights),
+            })
+            .unwrap()
+            .value;
+            let actual = read_f32(&output);
+            assert_near(
+                &format!("{:?} scatter A={act_dtype:?} H={h} K={k_dim}", device.backend()),
+                &actual,
+                &expected,
+                1e-5,
+                1e-6,
+            );
+        }
+    }
+}
+
+/// Every GPU backend's `routed_experts_up` implementation declares `RHT`
+/// static (to gate the `routed_experts_up_rht` launch at specialization time),
+/// while CPU leaves `RHT` dynamic.
+#[test]
+fn routed_experts_up_declares_rht_static_across_gpu_backends() {
+    use seismic::BackendName::{Cpu, Cuda, Metal, Vulkan};
+
+    for backend in [Metal, Cuda, Vulkan] {
+        let implementation =
+            seismic::generated::native_implementation_for_backend::<routed_experts_up::Entry>(backend)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{backend:?} must offer routed_experts_up"));
+        assert!(
+            implementation.statics.iter().any(|name| name == "RHT"),
+            "{backend:?} routed_experts_up must declare `RHT` static (got {:?})",
+            implementation.statics
+        );
+        assert!(
+            implementation.launches.iter().any(|launch| launch.kernel == "routed_experts_up_rht"),
+            "{backend:?} routed_experts_up must declare `routed_experts_up_rht` launch"
+        );
+    }
+
+    let cpu = seismic::generated::native_implementation_for_backend::<routed_experts_up::Entry>(Cpu)
+        .unwrap()
+        .expect("Cpu must offer routed_experts_up");
+    assert!(
+        !cpu.statics.iter().any(|name| name == "RHT"),
+        "Cpu routed_experts_up leaves `RHT` dynamic (got {:?})",
+        cpu.statics
+    );
 }

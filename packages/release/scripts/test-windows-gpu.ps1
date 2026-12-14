@@ -38,22 +38,34 @@ function AssertResponse($response) {
 try {
  $hardware=Request GET '/api/v1/hardware' $null
  if ($hardware.native_build -ne $declaration.nativeBuild) { throw 'Running engine identity differs from the installation' }
- # Seismic discovery is the eligibility authority: a device below its backend floor carries unavailable_reason.
- $domains=@($hardware.memory_domains | Where-Object {@($_.devices | Where-Object {$_.backend -eq $Backend -and $_.kind -ne 'cpu' -and !$_.unavailable_reason}).Count -gt 0})
- if ($domains.Count -eq 0) { throw "No usable $Backend GPU hardware domain: $(@($hardware.memory_domains.devices | Where-Object {$_.backend -eq $Backend} | ForEach-Object {"$($_.name): $($_.unavailable_reason)"}) -join '; ')" }
+ # Seismic discovery is the eligibility authority: an executor below its backend floor carries availability.type = 'unavailable'.
+ $gpuDevices=@($hardware.physical_devices | Where-Object {$_.kind -ne 'cpu' -and @($_.executors | Where-Object {$_.backend -eq $Backend -and $_.availability.type -eq 'available'}).Count -gt 0})
+ if ($gpuDevices.Count -eq 0) {
+  $reasons=@($hardware.physical_devices | ForEach-Object {$_.executors} | Where-Object {$_.backend -eq $Backend} | ForEach-Object {"$($_.name): $($_.availability.reason)"})
+  throw "No usable $Backend GPU hardware domain: $($reasons -join '; ')"
+ }
+ $domains=@($hardware.device_memory | Where-Object {$_.physical_device_id -in $gpuDevices.id} | ForEach-Object {$_.store})
+ if ($domains.Count -eq 0) { throw "No $Backend device memory store found for usable GPU" }
  Record 'hardware' $hardware
+ $explore=Request GET '/api/v1/explore' $null
+ $canonicalId=$ModelId
+ if ($explore.legacyAliases -and $explore.legacyAliases.PSObject.Properties[$ModelId]) {
+  $canonicalId=[string]$explore.legacyAliases.PSObject.Properties[$ModelId].Value
+ }
+ $ModelId=$canonicalId
  for ($i=0;$i -lt 60;$i++) {
   $models=Request GET '/v1/models' $null
   if (@($models.data | Where-Object { $_.id -eq $ModelId }).Count -gt 0) { break }
   Start-Sleep -Seconds 2
  }
- if (!(@($models.data) | Where-Object { $_.id -eq $ModelId })) { throw 'Requested model is not servable' }
+ if (!(@($models.data) | Where-Object { $_.id -eq $ModelId })) { throw "Requested model $ModelId is not servable" }
  $selected=@($models.data | Where-Object { $_.id -eq $ModelId })[0]
- if ($selected.owned_by -ne 'magnitude') { throw 'Acceptance requires a shipped catalog model' }
+ if ($selected.owned_by -ne 'magnitude') { throw 'Acceptance requires a shipped Explore model' }
  $reasoningEffort=if ($selected.reasoning.supported_efforts -contains 'none') { 'none' } else { $selected.reasoning.default_effort }
- $catalog=Request GET ("/api/v1/catalog/models/"+[uri]::EscapeDataString($ModelId)) $null
- if ($catalog.localState._tag -ne 'Installed' -or $catalog.localState.effective._tag -ne 'Ready') { throw 'Catalog installation is not ready' }
- Record 'catalog-model-and-profile' $catalog
+ $localModels=Request GET '/api/v1/local-models' $null
+ $localModel=@($localModels.models | Where-Object { $_.modelId -eq $ModelId })[0]
+ if (!$localModel -or $localModel.state._tag -ne 'Ready') { throw "Local model $ModelId is not ready" }
+ Record 'local-model-and-profile' $localModel
 
  $response=Request POST '/v1/chat/completions' (Payload 'What is the capital of France? Answer in one sentence.')
  AssertResponse $response

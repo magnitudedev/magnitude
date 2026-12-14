@@ -11,12 +11,12 @@ use magnitude_artifacts::catalog_headers::{
 };
 use magnitude_service_contracts::ComponentRole;
 use magnitude_service_contracts::models::{
-    CatalogBaseId, CatalogDiagnostic, CatalogSupport, CatalogVariantId, ModelFailure,
-    ModelFileRole, ModelId, ModelPackage, ModelPackageSource, ModelParameterization,
-    ModelReleaseDate, ModelServingConfiguration, PackageValidation, ParsedModelId,
-    RecommendableModel, RecommendableModelCatalog, RecommendableModelCatalogProvider,
-    ResolvedServableModelBundle, ServableModelBundle, ServingProfile, SpeculativeDraftSource,
-    SpeculativeMethod,
+    DrafterReference, ExploreDrafter, ExploreModel, ExploreProjector, ExploreQuant,
+    ExploreResponse, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LabId, ModelDeveloper,
+    ModelFailure, ModelFamily, ModelFamilyStatus, ModelFileRole, ModelId, ModelMetadata,
+    ModelPackage, ModelPackageId, ModelPackageSource, ModelParameterization, ModelReleaseDate,
+    ModelServingConfiguration, PackageValidation, ReadyModel, ResolvedServableModelBundle,
+    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod,
 };
 use magnitude_service_contracts::{
     ContentId, HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest,
@@ -27,6 +27,7 @@ use magnitude_service_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::developers::ModelDevelopers;
 use crate::inventory::ManagedModelStore;
 use crate::package_service::{
     ServableModelBundleKey, servable_model_bundle_key_for_bundle, validated_package_from_resolved,
@@ -34,6 +35,366 @@ use crate::package_service::{
 use crate::preview::PreparedPreview;
 use crate::weight_lineage::WeightSample;
 use crate::refresh_hugging_face_repository;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CatalogBaseId(String);
+
+impl CatalogBaseId {
+    pub fn new(value: impl Into<String>) -> Result<Self, String> {
+        let value = value.into();
+        validate_catalog_component(&value, "catalog base")?;
+        if matches!(value.as_str(), "hf" | "local") || value.contains(':') || value.contains('/') {
+            return Err(
+                "catalog base must be one identity component other than hf or local".to_owned(),
+            );
+        }
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CatalogBaseId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CatalogVariantId(String);
+
+impl CatalogVariantId {
+    pub fn new(value: impl Into<String>) -> Result<Self, String> {
+        let value = value.into();
+        let mut components = value.split(':');
+        let format = components.next().unwrap_or_default();
+        let quality = components.next().unwrap_or_default();
+        if components.next().is_some() {
+            return Err("catalog variant must have format and quality components".to_owned());
+        }
+        validate_catalog_component(format, "catalog variant format")?;
+        validate_catalog_component(quality, "catalog variant quality")?;
+        if format.contains('/') || quality.contains('/') {
+            return Err("catalog variant components must not contain slashes".to_owned());
+        }
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CatalogVariantId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+fn validate_catalog_component(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if matches!(value, "." | "..") {
+        return Err(format!("{label} must not be a traversal component"));
+    }
+    if value.contains('\\') {
+        return Err(format!("{label} must not contain a backslash"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} must not contain control characters"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogQuant {
+    pub repository: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecommendableModel {
+    pub model_id: CatalogBaseId,
+    pub variant_id: CatalogVariantId,
+    pub configuration: ModelServingConfiguration,
+    pub display_name: String,
+    pub variant_label: String,
+    pub description: String,
+    pub release_date: ModelReleaseDate,
+    pub license: String,
+    pub parameterization: ModelParameterization,
+    pub developer: ModelDeveloper,
+    pub intelligence: u32,
+    pub quant: CatalogQuant,
+    pub quantization_aware: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogDiagnostic {
+    pub model_id: CatalogBaseId,
+    pub variant_id: CatalogVariantId,
+    pub failure: ModelFailure,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecommendableModelCatalog {
+    pub models: Vec<RecommendableModel>,
+    pub diagnostics: Vec<CatalogDiagnostic>,
+}
+
+/// Canonical Hugging Face model identity (`hf:<owner>/<repo>/<first-shard>`) for a curated
+/// Explore model definition.
+#[must_use]
+pub fn explore_model_id(definition: &RecommendableModel) -> ModelId {
+    let target = match &definition.configuration.bundle {
+        ServableModelBundle::Standalone { package }
+        | ServableModelBundle::SpeculativeDecoding { target: package, .. } => package,
+    };
+    let ModelPackageSource::HuggingFace { repository, .. } = &target.source else {
+        panic!("explore model definition must have a Hugging Face target source");
+    };
+    let primary = target
+        .primary_weights()
+        .expect("explore model target must have primary weights");
+    let repository_id =
+        HuggingFaceRepositoryId::new(repository.clone()).expect("valid explore repository");
+    let selector = HuggingFaceArtifactSelector::new(primary.path.to_string_lossy().into_owned())
+        .expect("valid explore primary weights selector");
+    ModelId::hugging_face(&repository_id, &selector)
+}
+
+/// Historical `<base>:<variant>` alias string for a curated Explore model definition.
+#[must_use]
+pub(crate) fn legacy_catalog_id_str(definition: &RecommendableModel) -> String {
+    format!("{}:{}", definition.model_id, definition.variant_id)
+}
+
+pub(crate) fn drafter_reference_for_package(
+    draft: &ModelPackage,
+) -> Option<DrafterReference> {
+    let ModelPackageSource::HuggingFace {
+        repository,
+        revision,
+    } = &draft.source
+    else {
+        return None;
+    };
+    let primary = draft.primary_weights()?;
+    let repo_id = HuggingFaceRepositoryId::new(repository.clone()).ok()?;
+    Some(DrafterReference::HuggingFace {
+        repository: repo_id,
+        commit: revision.clone(),
+        path: primary.path.to_string_lossy().into_owned(),
+    })
+}
+
+/// Builds the read-only `ExploreResponse` from a loaded `RecommendableModelCatalog` and any
+/// extra retired legacy aliases (for example read once at startup from a pre-upgrade
+/// `catalog-affiliations.json`).
+#[must_use]
+pub(crate) fn build_explore_response(
+    catalog: &RecommendableModelCatalog,
+    extra_legacy_aliases: &BTreeMap<String, ModelId>,
+) -> ExploreResponse {
+    let mut legacy_aliases = extra_legacy_aliases.clone();
+    let mut legacy_drafter_aliases = BTreeMap::new();
+    let models = catalog
+        .models
+        .iter()
+        .map(|definition| {
+            let id = explore_model_id(definition);
+            let legacy = legacy_catalog_id_str(definition);
+            legacy_aliases.insert(legacy.clone(), id.clone());
+
+            let (target, drafter, speculative_method) = match &definition.configuration.bundle {
+                ServableModelBundle::Standalone { package } => (package, None, None),
+                ServableModelBundle::SpeculativeDecoding {
+                    target,
+                    draft_source,
+                    method,
+                } => {
+                    let explore_drafter = match draft_source {
+                        SpeculativeDraftSource::Embedded => None,
+                        SpeculativeDraftSource::Separate { draft } => {
+                            let ModelPackageSource::HuggingFace {
+                                repository,
+                                revision,
+                            } = &draft.source
+                            else {
+                                panic!("explore drafter must have a Hugging Face source");
+                            };
+                            let primary = draft
+                                .primary_weights()
+                                .expect("explore drafter must have primary weights");
+                            let repo_id = HuggingFaceRepositoryId::new(repository.clone())
+                                .expect("valid drafter repository");
+                            let reference = DrafterReference::HuggingFace {
+                                repository: repo_id.clone(),
+                                commit: revision.clone(),
+                                path: primary.path.to_string_lossy().into_owned(),
+                            };
+                            legacy_drafter_aliases.insert(legacy.clone(), reference.clone());
+                            legacy_drafter_aliases.insert(id.as_str().to_owned(), reference.clone());
+                            let size_bytes = draft.files.iter().map(|f| f.size_bytes).sum();
+                            Some(ExploreDrafter {
+                                method: method.clone(),
+                                reference,
+                                repository: repo_id,
+                                size_bytes,
+                            })
+                        }
+                    };
+                    (target, explore_drafter, Some(method.clone()))
+                }
+            };
+
+            let ModelPackageSource::HuggingFace {
+                repository,
+                revision,
+            } = &target.source
+            else {
+                panic!("explore target must have a Hugging Face source");
+            };
+            let primary = target
+                .primary_weights()
+                .expect("explore target must have primary weights");
+            let projector = target
+                .files
+                .iter()
+                .find(|f| f.role == ModelFileRole::Projector)
+                .map(|f| ExploreProjector {
+                    path: f.path.to_string_lossy().into_owned(),
+                    size_bytes: f.size_bytes,
+                });
+            let download_bytes: u64 = target.files.iter().map(|f| f.size_bytes).sum();
+            let storage_bytes = download_bytes
+                + drafter.as_ref().map_or(0, |d| d.size_bytes);
+            let source_urls = {
+                let mut urls = BTreeSet::new();
+                urls.insert(format!("https://huggingface.co/{repository}"));
+                if let Some(d) = &drafter {
+                    urls.insert(format!("https://huggingface.co/{}", d.repository.as_str()));
+                }
+                urls.into_iter().collect()
+            };
+
+            ExploreModel {
+                id,
+                group_id: definition.model_id.as_str().to_owned(),
+                display_name: definition.display_name.clone(),
+                variant_label: definition.variant_label.clone(),
+                description: definition.description.clone(),
+                release_date: definition.release_date.clone(),
+                license: definition.license.clone(),
+                source_urls,
+                parameterization: definition.parameterization.clone(),
+                developer: definition.developer.clone(),
+                intelligence: definition.intelligence,
+                quant: ExploreQuant {
+                    repository: HuggingFaceRepositoryId::new(repository.clone())
+                        .expect("valid explore repository"),
+                    path: HuggingFaceArtifactSelector::new(
+                        primary.path.to_string_lossy().into_owned(),
+                    )
+                    .expect("valid explore path"),
+                    revision: revision.clone(),
+                    name: definition.quant.name.clone(),
+                    projector,
+                    download_bytes,
+                },
+                quantization_aware: definition.quantization_aware,
+                desired: ReadyModel {
+                    metadata: ModelMetadata {
+                        format: target.properties.format.clone(),
+                        architecture: target.properties.architecture.clone(),
+                        quantization: target.properties.quantization.clone(),
+                        quantization_name: target.properties.quantization_name.clone(),
+                        storage_bytes,
+                        maximum_context_length: target.properties.maximum_context_length,
+                    },
+                    profile: definition.configuration.profile.clone(),
+                    speculative_method,
+                },
+                drafter,
+                legacy_aliases: vec![legacy],
+            }
+        })
+        .collect();
+
+    ExploreResponse {
+        models,
+        families: model_families().to_vec(),
+        legacy_aliases,
+        legacy_drafter_aliases,
+    }
+}
+
+/// One-time read-only reader for pre-upgrade `catalog-affiliations.json` files.
+/// Returns `ModelPackageId -> Vec<legacy "<base>:<variant>">` purely for legacy alias migration
+/// of retired models installed before catalog removal. Never writes the file.
+pub(crate) fn load_legacy_package_aliases(root: &Path) -> BTreeMap<ModelPackageId, Vec<String>> {
+    const LEGACY_AFFILIATIONS_FILE: &str = "catalog-affiliations.json";
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let bytes = match crate::store_fs::model_store(root).and_then(|store| {
+        store
+            .read(Path::new(LEGACY_AFFILIATIONS_FILE), MAX_BYTES)
+            .map_err(|error| InventoryError::Io(error.to_string()))
+    }) {
+        Ok(Some(bytes)) => bytes,
+        _ => return BTreeMap::new(),
+    };
+    let Ok(serde_json::Value::Object(doc)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return BTreeMap::new();
+    };
+    let Some(serde_json::Value::Array(entries)) = doc.get("affiliations") else {
+        return BTreeMap::new();
+    };
+    let mut deps = BTreeSet::new();
+    let mut targets = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(pkg) = obj.get("packageId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(role) = obj.get("role").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if role == "Dependency" {
+            deps.insert(pkg.to_owned());
+        } else if role == "Target"
+            && let (Some(base), Some(variant)) = (
+                obj.get("modelId").and_then(|v| v.as_str()),
+                obj.get("variantId").and_then(|v| v.as_str()),
+            )
+            && CatalogBaseId::new(base).is_ok()
+            && CatalogVariantId::new(variant).is_ok()
+        {
+            targets.push((ModelPackageId(pkg.to_owned()), format!("{base}:{variant}")));
+        }
+    }
+    let mut out: BTreeMap<ModelPackageId, BTreeSet<String>> = BTreeMap::new();
+    for (pkg, legacy_id) in targets {
+        if !deps.contains(&pkg.0) {
+            out.entry(pkg).or_default().insert(legacy_id);
+        }
+    }
+    out.into_iter()
+        .map(|(pkg, aliases)| (pkg, aliases.into_iter().collect()))
+        .collect()
+}
 
 #[path = "../../../catalog/planner_bundle.rs"]
 mod planner_bundle;
@@ -47,63 +408,234 @@ const MAX_PLANNER_BUNDLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CatalogSource {
-    artificial_analysis_frontier: ArtificialAnalysisFrontier,
+    intelligence_frontier: IntelligenceFrontier,
+    labs: Vec<CatalogLab>,
+    families: Vec<CatalogFamily>,
     models: Vec<CatalogModel>,
 }
 
-/// The top Artificial Analysis Intelligence Index result. Catalog intelligence is each model's
-/// Artificial Analysis score as a percentage of it, so updating it rescales every model.
+/// A family of models Magnitude runs: its display name, its lab and the GGUF architectures its
+/// models declare. Each architecture the engine serves as a target belongs to exactly one family.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ArtificialAnalysisFrontier {
-    model: String,
-    score: f64,
-    methodology_version: String,
-    as_of_date: String,
-    url: String,
-}
-
-impl ArtificialAnalysisFrontier {
-    /// Rounded half-up to a whole percentage.
-    fn intelligence(&self, artificial_analysis: &ArtificialAnalysisScore) -> u32 {
-        (artificial_analysis.score * 100.0 / self.score).round() as u32
-    }
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ArtificialAnalysisScore {
-    score: f64,
-    provenance: ArtificialAnalysisProvenance,
+struct CatalogFamily {
+    name: String,
+    lab: String,
+    architectures: Vec<String>,
+    status: CatalogFamilyStatus,
 }
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum ArtificialAnalysisTarget {
-    ArtificialAnalysisIntelligenceIndex,
+enum CatalogFamilyStatus {
+    Supported,
+    ComingSoon,
+}
+
+/// A lab that develops catalog models: its display name, its country (ISO 3166-1 alpha-2) and the
+/// Hugging Face organizations it publishes under, which attribute models outside the catalog.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CatalogLab {
+    id: String,
+    name: String,
+    country: String,
+    hugging_face_organizations: Vec<String>,
+}
+
+impl CatalogLab {
+    fn developer(&self) -> ModelDeveloper {
+        ModelDeveloper {
+            lab: LabId(self.id.clone()),
+            name: self.name.clone(),
+            country: self.country.clone(),
+        }
+    }
+}
+
+impl CatalogSource {
+    /// The developer of a catalog model, whose lab `catalog_source` requires the table to hold.
+    fn developer(&self, model: &CatalogModel) -> ModelDeveloper {
+        self.lab_developer(&model.lab)
+    }
+
+    fn lab_developer(&self, lab: &str) -> ModelDeveloper {
+        self.labs
+            .iter()
+            .find(|candidate| candidate.id == lab)
+            .expect("catalog_source requires every lab a model or family names in the lab table")
+            .developer()
+    }
+
+    fn families(&self) -> Vec<ModelFamily> {
+        self.families
+            .iter()
+            .map(|family| ModelFamily {
+                name: family.name.clone(),
+                developer: self.lab_developer(&family.lab),
+                architectures: family.architectures.clone(),
+                status: match family.status {
+                    CatalogFamilyStatus::Supported => ModelFamilyStatus::Supported,
+                    CatalogFamilyStatus::ComingSoon => ModelFamilyStatus::ComingSoon,
+                },
+            })
+            .collect()
+    }
+
+    fn developers(&self) -> ModelDevelopers {
+        ModelDevelopers::new(
+            self.labs
+                .iter()
+                .map(|lab| (lab.developer(), lab.hugging_face_organizations.clone())),
+            self.models
+                .iter()
+                .flat_map(|model| {
+                    model
+                        .sources
+                        .iter()
+                        .map(move |source| (source.repository.to_lowercase(), LabId(model.lab.clone())))
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The developers of the compiled catalog, whose source its tests validate.
+pub fn model_developers() -> &'static ModelDevelopers {
+    static DEVELOPERS: std::sync::LazyLock<ModelDevelopers> = std::sync::LazyLock::new(|| {
+        catalog_source()
+            .expect("the compiled catalog source is valid")
+            .developers()
+    });
+    &DEVELOPERS
+}
+
+/// The model families of the compiled catalog, whose source its tests validate.
+pub fn model_families() -> &'static [ModelFamily] {
+    static FAMILIES: std::sync::LazyLock<Vec<ModelFamily>> = std::sync::LazyLock::new(|| {
+        catalog_source()
+            .expect("the compiled catalog source is valid")
+            .families()
+    });
+    &FAMILIES
+}
+
+/// The frontier model on Epoch AI's Capabilities Index (ECI) and the benchmarks catalog intelligence
+/// is measured on: those Epoch rates that were released on or after `benchmarks_since`. A model's
+/// intelligence is its expected score on them as a whole percentage of the frontier model's
+/// (`expected_benchmark_score`), so the frontier is 100.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IntelligenceFrontier {
+    model: String,
+    eci: f64,
+    as_of_date: String,
+    benchmarks_since: String,
+    url: String,
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
-enum ArtificialAnalysisProvenance {
-    #[serde(
-        rename = "artificialAnalysisIntelligenceIndex",
-        rename_all = "camelCase"
-    )]
-    ArtificialAnalysisIntelligenceIndex {
-        methodology_version: String,
-        as_of_date: String,
-        url: String,
-    },
-    #[serde(rename = "estimate", rename_all = "camelCase")]
-    Estimate {
-        #[allow(dead_code)]
-        target: ArtificialAnalysisTarget,
-        methodology_version: String,
-        as_of_date: String,
-        methodology: String,
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IntelligenceScore {
+    eci: f64,
+    percent: u32,
+    provenance: IntelligenceProvenance,
+}
+
+/// Where a model's ECI comes from.
+#[derive(Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum IntelligenceProvenance {
+    /// Epoch's published ECI for the model.
+    EpochPublished { url: String },
+    /// Fitted with Epoch's benchmark difficulties to Epoch's own benchmark results for the model.
+    EpochData { benchmarks: Vec<String>, url: String },
+    /// Predicted from other evaluations of the model, calibrated on models Epoch also rates.
+    #[serde(rename_all = "camelCase")]
+    Bridged {
+        method: String,
         evidence_urls: Vec<String>,
     },
+}
+
+/// One benchmark's fitted difficulty and slope on the ECI scale, from Epoch's `edi_scores.csv`.
+struct BenchmarkDifficulty {
+    difficulty: f64,
+    slope: f64,
+}
+
+/// The mean expected score, from 0 to 1, of a model at `eci` on `benchmarks`: Epoch's model
+/// predicts `1 / (1 + e^(-slope * (eci - difficulty)))` on each.
+fn expected_benchmark_score(eci: f64, benchmarks: &[BenchmarkDifficulty]) -> f64 {
+    benchmarks
+        .iter()
+        .map(|benchmark| 1.0 / (1.0 + (-benchmark.slope * (eci - benchmark.difficulty)).exp()))
+        .sum::<f64>()
+        / benchmarks.len() as f64
+}
+
+/// A catalog model's declared intelligence beside the one its ECI gives on the frontier's benchmarks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntelligenceCheck {
+    pub model: String,
+    pub eci: f64,
+    pub declared: u32,
+    pub computed: u32,
+}
+
+/// Recomputes every scored catalog model's intelligence from its ECI and Epoch's benchmark
+/// difficulties (`edi_scores.csv`: `benchmark_name,is_anchor,benchmark_release_date,edi,
+/// estimated_slope_scaled`), keeping the benchmarks released on or after the frontier's
+/// `benchmarks_since`.
+pub fn catalog_intelligence_check(
+    benchmark_difficulties: &str,
+) -> Result<Vec<IntelligenceCheck>, InventoryError> {
+    let source = catalog_source()?;
+    let frontier = &source.intelligence_frontier;
+    let invalid = |message: String| InventoryError::Integrity(message);
+    let mut lines = benchmark_difficulties.lines();
+    let header = lines.next().unwrap_or_default();
+    if header.trim() != "benchmark_name,is_anchor,benchmark_release_date,edi,estimated_slope_scaled" {
+        return Err(invalid(format!("unexpected benchmark difficulty header: {header}")));
+    }
+    let mut benchmarks = Vec::new();
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<&str> = line.split(',').collect();
+        let [_, _, released, difficulty, slope] = fields.as_slice() else {
+            return Err(invalid(format!("malformed benchmark difficulty row: {line}")));
+        };
+        let parse = |value: &str| {
+            value
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| invalid(format!("malformed benchmark difficulty row: {line}")))
+        };
+        if released.trim() >= frontier.benchmarks_since.as_str() {
+            benchmarks.push(BenchmarkDifficulty {
+                difficulty: parse(difficulty)?,
+                slope: parse(slope)?,
+            });
+        }
+    }
+    if benchmarks.is_empty() {
+        return Err(invalid(format!(
+            "no rated benchmark was released on or after {}",
+            frontier.benchmarks_since
+        )));
+    }
+    let frontier_score = expected_benchmark_score(frontier.eci, &benchmarks);
+    Ok(source
+        .models
+        .iter()
+        .map(|model| IntelligenceCheck {
+            model: model.id.clone(),
+            eci: model.intelligence.eci,
+            declared: model.intelligence.percent,
+            computed: (100.0 * expected_benchmark_score(model.intelligence.eci, &benchmarks)
+                / frontier_score)
+                .round() as u32,
+        })
+        .collect())
 }
 
 #[derive(Clone, Deserialize)]
@@ -111,76 +643,18 @@ enum ArtificialAnalysisProvenance {
 struct CatalogModel {
     id: String,
     display_name: String,
+    lab: String,
     description: String,
     release_date: ModelReleaseDate,
     parameterization: ModelParameterization,
     sources: Vec<CatalogModelSource>,
     #[serde(default)]
     speculative_decoding: Option<CatalogSpeculativeDecoding>,
-    /// Required of every model that is not disabled (`valid_model_score`).
-    #[serde(default)]
-    artificial_analysis: Option<ArtificialAnalysisScore>,
-    support: DeclaredSupport,
-}
-
-/// What the release promises for a catalog model, as the catalog declares it beside the model's
-/// score; the service's `CatalogSupport` carries the two together.
-#[derive(Clone, Deserialize)]
-#[serde(tag = "level", rename_all = "camelCase", deny_unknown_fields)]
-enum DeclaredSupport {
-    Supported,
-    Disabled {
-        reason: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    Deprecated {
-        since: String,
-        replacement: ModelId,
-        reason: String,
-    },
-}
-
-impl DeclaredSupport {
-    fn is_deprecated(&self) -> bool {
-        matches!(self, Self::Deprecated { .. })
-    }
-
-    fn is_available(&self) -> bool {
-        matches!(self, Self::Supported)
-    }
+    /// Required of every recommended model (`valid_intelligence`).
+    intelligence: IntelligenceScore,
 }
 
 impl CatalogModel {
-    /// The model's support with its intelligence score, which `catalog_source` requires of every
-    /// model that is not disabled (`valid_model_score`).
-    fn rated_support(&self, frontier: &ArtificialAnalysisFrontier) -> CatalogSupport {
-        let intelligence = self
-            .artificial_analysis
-            .as_ref()
-            .map(|artificial_analysis| frontier.intelligence(artificial_analysis));
-        let rated =
-            || intelligence.expect("catalog_source scores every model that is not disabled");
-        match &self.support {
-            DeclaredSupport::Supported => CatalogSupport::Supported {
-                intelligence: rated(),
-            },
-            DeclaredSupport::Disabled { reason } => CatalogSupport::Disabled {
-                reason: reason.clone(),
-                intelligence,
-            },
-            DeclaredSupport::Deprecated {
-                since,
-                replacement,
-                reason,
-            } => CatalogSupport::Deprecated {
-                since: since.clone(),
-                replacement: replacement.clone(),
-                reason: reason.clone(),
-                intelligence: rated(),
-            },
-        }
-    }
-
     /// Every variant, with the source that publishes it.
     fn variants(&self) -> impl Iterator<Item = (&CatalogModelSource, &CatalogVariant)> {
         self.sources
@@ -213,6 +687,8 @@ struct CatalogModelSource {
     repository: String,
     variants: Vec<CatalogVariant>,
     #[serde(default)]
+    shared_shards: Vec<PathBuf>,
+    #[serde(default)]
     projector: Option<CatalogProjectorSource>,
     license: String,
 }
@@ -225,7 +701,6 @@ struct CatalogVariant {
     #[serde(default)]
     path: Option<PathBuf>,
     variant_label: String,
-    fidelity_rank: u32,
     quantization_aware: bool,
 }
 
@@ -367,6 +842,48 @@ pub struct ReleaseCatalog {
     catalog: RecommendableModelCatalog,
     planner_inputs: Arc<BTreeMap<ServableModelBundleKey, ReleasePlannerInput>>,
     planner_bundle: Arc<PlannerBundle<'static>>,
+    /// `(repo_lower, commit, normalized_path)` -> header sha256 digest.
+    file_headers: Arc<BTreeMap<(String, String, String), String>>,
+    /// full-file Hub sha256 -> header sha256 digest.
+    content_headers: Arc<BTreeMap<String, String>>,
+}
+
+impl std::fmt::Debug for ReleaseCatalog {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReleaseCatalog")
+            .field("models", &self.catalog.models.len())
+            .field("file_headers", &self.file_headers.len())
+            .finish()
+    }
+}
+
+fn normalized_seed_path(path: &str) -> String {
+    path.trim_start_matches("./").replace('\\', "/")
+}
+
+impl crate::HeaderSeed for ReleaseCatalog {
+    fn read_header(&self, digest: &str) -> Option<Vec<u8>> {
+        self.planner_bundle.input(digest).ok()
+    }
+
+    fn contains_header(&self, digest: &str) -> bool {
+        self.planner_bundle.input_len(digest).is_some()
+    }
+
+    fn lookup_file(&self, repository: &str, commit: &str, path: &str) -> Option<String> {
+        self.file_headers
+            .get(&(
+                repository.to_ascii_lowercase(),
+                commit.to_owned(),
+                normalized_seed_path(path),
+            ))
+            .cloned()
+    }
+
+    fn lookup_content(&self, sha256: &str) -> Option<String> {
+        self.content_headers.get(sha256).cloned()
+    }
 }
 
 fn catalog_source() -> Result<CatalogSource, InventoryError> {
@@ -377,9 +894,19 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
             "catalog source must contain at least one model".to_owned(),
         ));
     }
-    if !valid_artificial_analysis_frontier(&source.artificial_analysis_frontier) {
+    if !valid_intelligence_frontier(&source.intelligence_frontier) {
         return Err(InventoryError::Integrity(
-            "invalid Artificial Analysis frontier declaration".to_owned(),
+            "invalid intelligence frontier declaration".to_owned(),
+        ));
+    }
+    if !valid_labs(&source.labs) {
+        return Err(InventoryError::Integrity(
+            "invalid or duplicate catalog lab declaration".to_owned(),
+        ));
+    }
+    if !valid_families(&source.families, &source.labs) {
+        return Err(InventoryError::Integrity(
+            "invalid or duplicate catalog family declaration".to_owned(),
         ));
     }
     let mut ids = BTreeSet::new();
@@ -412,9 +939,23 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
                     .iter()
                     .map(|variant| variant.format.as_str())
                     .collect::<BTreeSet<_>>();
+                let shared_shards = source
+                    .shared_shards
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .collect::<BTreeSet<_>>();
                 source.repository.is_empty()
                     || source.variants.is_empty()
                     || formats.len() != source.variants.len()
+                    || shared_shards.len() != source.shared_shards.len()
+                    || source.shared_shards.iter().any(|path| {
+                        path.as_os_str().is_empty()
+                            || path.is_absolute()
+                            || !path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+                    })
                     || source
                         .projector
                         .as_ref()
@@ -435,7 +976,6 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
                     || variant.variant_label.trim() != variant.variant_label.as_str()
                     || variant.variant_label.contains('(')
                     || variant.variant_label.contains(')')
-                    || variant.fidelity_rank == 0
             })
             || model
                 .speculative_decoding
@@ -457,7 +997,8 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
                         }
                     }
                 })
-            || !valid_model_score(model, &source.artificial_analysis_frontier)
+            || !valid_intelligence(&model.intelligence, &source.intelligence_frontier)
+            || !source.labs.iter().any(|lab| lab.id == model.lab)
             || !ids.insert(model.id.as_str())
             || model.variants().any(|(_, variant)| {
                 !presentations.insert((model.display_name.as_str(), variant.variant_label.as_str()))
@@ -469,103 +1010,79 @@ fn catalog_source() -> Result<CatalogSource, InventoryError> {
             )));
         }
     }
-    if let Some(model) = source
-        .models
-        .iter()
-        .find(|model| !valid_catalog_support(model, &source))
-    {
-        return Err(InventoryError::Integrity(format!(
-            "invalid catalog support declaration {}",
-            model.id
-        )));
-    }
     Ok(source)
 }
 
-/// A deprecation names its date and reason, and its replacement is an exact supported catalog
-/// configuration of another model.
-fn valid_catalog_support(model: &CatalogModel, source: &CatalogSource) -> bool {
-    match &model.support {
-        DeclaredSupport::Supported => true,
-        DeclaredSupport::Disabled { reason } => valid_non_empty(reason),
-        DeclaredSupport::Deprecated {
-            since,
-            replacement,
-            reason,
-        } => {
-            ModelReleaseDate::new(since.clone()).is_ok()
-                && valid_non_empty(reason)
-                && {
-                    let ParsedModelId::Catalog {
-                        base_id,
-                        variant_id,
-                    } = replacement.parsed()
-                    else {
-                        return false;
-                    };
-                    base_id.as_str() != model.id
-                        && source.models.iter().any(|candidate| {
-                            candidate.id == base_id.as_str()
-                                && candidate.support.is_available()
-                                && candidate
-                                    .variants()
-                                    .any(|(_, variant)| variant.variant_id == variant_id.as_str())
-                        })
-                }
-        }
-    }
+/// Every lab has an identity-component ID, a name, an ISO 3166-1 alpha-2 country and at least one
+/// Hugging Face organization; no two labs share an ID or an organization (ignoring case).
+fn valid_labs(labs: &[CatalogLab]) -> bool {
+    let mut ids = BTreeSet::new();
+    let mut organizations = BTreeSet::new();
+    !labs.is_empty()
+        && labs.iter().all(|lab| {
+            valid_identity_component(&lab.id)
+                && ids.insert(lab.id.as_str())
+                && valid_non_empty(&lab.name)
+                && lab.country.len() == 2
+                && lab.country.bytes().all(|byte| byte.is_ascii_uppercase())
+                && !lab.hugging_face_organizations.is_empty()
+                && lab.hugging_face_organizations.iter().all(|organization| {
+                    valid_identity_component(organization)
+                        && !organization.contains('/')
+                        && organizations.insert(organization.to_lowercase())
+                })
+        })
 }
 
-/// Every model that is not disabled has a score; a disabled one may have none, and a score it has is
-/// valid.
-fn valid_model_score(model: &CatalogModel, frontier: &ArtificialAnalysisFrontier) -> bool {
-    match &model.artificial_analysis {
-        Some(artificial_analysis) => valid_artificial_analysis(artificial_analysis, frontier),
-        None => matches!(model.support, DeclaredSupport::Disabled { .. }),
-    }
+/// Every family has a unique name, a lab in the lab table and at least one architecture, and no
+/// architecture belongs to two families.
+fn valid_families(families: &[CatalogFamily], labs: &[CatalogLab]) -> bool {
+    let mut names = BTreeSet::new();
+    let mut architectures = BTreeSet::new();
+    !families.is_empty()
+        && families.iter().all(|family| {
+            valid_non_empty(&family.name)
+                && names.insert(family.name.as_str())
+                && labs.iter().any(|lab| lab.id == family.lab)
+                && !family.architectures.is_empty()
+                && family.architectures.iter().all(|architecture| {
+                    valid_non_empty(architecture) && architectures.insert(architecture.as_str())
+                })
+        })
 }
 
-fn valid_artificial_analysis_frontier(frontier: &ArtificialAnalysisFrontier) -> bool {
-    frontier.score.is_finite()
-        && frontier.score > 0.0
+fn valid_intelligence_frontier(frontier: &IntelligenceFrontier) -> bool {
+    frontier.eci.is_finite()
+        && frontier.eci > 0.0
         && valid_non_empty(&frontier.model)
-        && valid_non_empty(&frontier.methodology_version)
         && ModelReleaseDate::new(frontier.as_of_date.clone()).is_ok()
+        && ModelReleaseDate::new(frontier.benchmarks_since.clone()).is_ok()
+        && frontier.benchmarks_since < frontier.as_of_date
         && valid_https_url(&frontier.url)
 }
 
-/// A model's score shares the frontier's Intelligence Index version, because scores from different
-/// versions are not on one scale, and never exceeds the frontier.
-fn valid_artificial_analysis(
-    artificial_analysis: &ArtificialAnalysisScore,
-    frontier: &ArtificialAnalysisFrontier,
-) -> bool {
-    if !artificial_analysis.score.is_finite()
-        || artificial_analysis.score < 0.0
-        || artificial_analysis.score > frontier.score
+/// A model's ECI never exceeds the frontier's, its percentage never exceeds 100, and its provenance
+/// names its evidence.
+fn valid_intelligence(intelligence: &IntelligenceScore, frontier: &IntelligenceFrontier) -> bool {
+    if !intelligence.eci.is_finite()
+        || intelligence.eci <= 0.0
+        || intelligence.eci > frontier.eci
+        || intelligence.percent > 100
     {
         return false;
     }
-    match &artificial_analysis.provenance {
-        ArtificialAnalysisProvenance::ArtificialAnalysisIntelligenceIndex {
-            methodology_version,
-            as_of_date,
-            url,
-        } => {
-            *methodology_version == frontier.methodology_version
-                && ModelReleaseDate::new(as_of_date.clone()).is_ok()
+    match &intelligence.provenance {
+        IntelligenceProvenance::EpochPublished { url } => valid_https_url(url),
+        IntelligenceProvenance::EpochData { benchmarks, url } => {
+            !benchmarks.is_empty()
+                && benchmarks.iter().all(|benchmark| valid_non_empty(benchmark))
                 && valid_https_url(url)
         }
-        ArtificialAnalysisProvenance::Estimate {
-            methodology_version,
-            as_of_date,
-            methodology,
+        IntelligenceProvenance::Bridged {
+            method,
             evidence_urls,
-            ..
         } => {
-            *methodology_version == frontier.methodology_version
-                && ModelReleaseDate::new(as_of_date.clone()).is_ok()
-                && valid_non_empty(methodology)
+            valid_non_empty(method)
                 && !evidence_urls.is_empty()
                 && evidence_urls.iter().all(|url| valid_https_url(url))
         }
@@ -597,7 +1114,7 @@ fn resolve_projector_path(
     source: &CatalogModelSource,
     snapshot: &HuggingFaceRepositorySnapshot,
 ) -> Result<Option<PathBuf>, InventoryError> {
-    let projector = if let Some(projector) = &source.projector {
+    if let Some(projector) = &source.projector {
         if !is_projector_path(&projector.path)
             || !snapshot
                 .gguf_files
@@ -610,7 +1127,7 @@ fn resolve_projector_path(
                 projector.path.display()
             )));
         }
-        Some(projector.path.clone())
+        Ok(Some(projector.path.clone()))
     } else {
         let candidates = snapshot
             .gguf_files
@@ -619,35 +1136,15 @@ fn resolve_projector_path(
             .map(|file| file.path.clone())
             .collect::<Vec<_>>();
         match candidates.as_slice() {
-            [projector] => Some(projector.clone()),
-            [] => None,
-            _ => {
-                return Err(InventoryError::Integrity(format!(
-                    "{} has {} projector candidates; declare an exact projector path",
-                    declaration.id,
-                    candidates.len()
-                )));
-            }
+            [projector] => Ok(Some(projector.clone())),
+            [] => Ok(None),
+            _ => Err(InventoryError::Integrity(format!(
+                "{} has {} projector candidates; declare an exact projector path",
+                declaration.id,
+                candidates.len()
+            ))),
         }
-    };
-    // An embedded MTP head embeds every prompt token, so it cannot enter the
-    // projector's media rows. A separately packaged assistant reads the
-    // target's history, media rows included, and keeps none of its own.
-    if projector.is_some()
-        && declaration
-            .speculative_decoding
-            .as_ref()
-            .is_some_and(|speculative| {
-                speculative.method == CatalogSpeculativeMethod::Mtp
-                    && matches!(speculative.draft, CatalogSpeculativeDraftSource::Embedded)
-            })
-    {
-        return Err(InventoryError::Integrity(format!(
-            "{} combines a projector with embedded MTP, which cannot enter projector media rows",
-            declaration.id
-        )));
     }
-    Ok(projector)
 }
 
 fn valid_parameterization(parameterization: &ModelParameterization) -> bool {
@@ -694,9 +1191,7 @@ pub enum CatalogLockAdvance {
     Models(BTreeSet<String>),
 }
 
-/// Advance the selected catalog entries' repositories to their current commits. A repository a
-/// deprecated model resolves from is never advanced: its locked revision is what keeps existing
-/// installs identifiable.
+/// Advance the selected catalog entries' repositories to their current commits.
 pub async fn advance_model_catalog_lock(
     models: Arc<ManagedModelStore>,
     advance: CatalogLockAdvance,
@@ -708,24 +1203,14 @@ pub async fn advance_model_catalog_lock(
         InventoryError::Integrity(format!("invalid model catalog lock: {error}"))
     })?;
     if let CatalogLockAdvance::Models(ids) = &advance
-        && let Some(id) = ids.iter().find(|id| {
-            source
-                .models
-                .iter()
-                .find(|model| model.id == **id)
-                .is_none_or(|model| model.support.is_deprecated())
-        })
+        && let Some(id) = ids
+            .iter()
+            .find(|id| !source.models.iter().any(|model| model.id == **id))
     {
         return Err(InventoryError::InvalidRequest(format!(
-            "{id} is not an advanceable catalog model; deprecated models keep their locked revisions"
+            "{id} is not a catalog model"
         )));
     }
-    let kept = source
-        .models
-        .iter()
-        .filter(|model| model.support.is_deprecated())
-        .flat_map(CatalogModel::repositories)
-        .collect::<BTreeSet<_>>();
     let advanced = source
         .models
         .iter()
@@ -734,7 +1219,6 @@ pub async fn advance_model_catalog_lock(
             CatalogLockAdvance::Models(ids) => ids.contains(&model.id),
         })
         .flat_map(CatalogModel::repositories)
-        .filter(|repository| !kept.contains(repository))
         .collect::<BTreeSet<_>>();
     let repositories = source
         .models
@@ -876,11 +1360,46 @@ pub fn load_release_catalog(planner_bundle_path: &Path) -> Result<ReleaseCatalog
             weight_samples.insert(bundle_key.clone(), sample);
         }
     }
+    let mut file_headers = BTreeMap::new();
+    let mut content_headers = BTreeMap::new();
+    for input in manifest.planner_inputs.values() {
+        for package in input.packages() {
+            let repo_commit = match &package.package.source {
+                ModelPackageSource::HuggingFace {
+                    repository,
+                    revision,
+                } => Some((repository.to_ascii_lowercase(), revision.clone())),
+                ModelPackageSource::Local { .. } => None,
+            };
+            for component in &package.components {
+                if let Some((repo, commit)) = &repo_commit {
+                    file_headers.insert(
+                        (
+                            repo.clone(),
+                            commit.clone(),
+                            normalized_seed_path(&component.component.path.to_string_lossy()),
+                        ),
+                        component.header_digest.clone(),
+                    );
+                }
+                if let Some(file) = package
+                    .package
+                    .files
+                    .iter()
+                    .find(|file| file.path == component.component.path)
+                {
+                    content_headers.insert(file.sha256.clone(), component.header_digest.clone());
+                }
+            }
+        }
+    }
     Ok(ReleaseCatalog {
         catalog,
         planner_inputs: Arc::new(manifest.planner_inputs),
         planner_bundle: Arc::new(planner_bundle),
         weight_samples: Arc::new(weight_samples),
+        file_headers: Arc::new(file_headers),
+        content_headers: Arc::new(content_headers),
     })
 }
 
@@ -931,18 +1450,9 @@ fn validate_runtime_catalog(catalog: &RecommendableModelCatalog) -> Result<(), I
         || model_ids.len() != catalog.models.len()
         || target_package_ids.len() != catalog.models.len()
         || catalog.models.iter().any(|model| {
-            // An embedded MTP head cannot enter the projector's media rows.
-            let (target, embedded_mtp) = match &model.configuration.bundle {
-                ServableModelBundle::Standalone { package } => (package, false),
-                ServableModelBundle::SpeculativeDecoding {
-                    target,
-                    method,
-                    draft_source,
-                } => (
-                    target,
-                    *method == SpeculativeMethod::Mtp
-                        && matches!(draft_source, SpeculativeDraftSource::Embedded),
-                ),
+            let target = match &model.configuration.bundle {
+                ServableModelBundle::Standalone { package } => package,
+                ServableModelBundle::SpeculativeDecoding { target, .. } => target,
             };
             let projector_count = target
                 .files
@@ -953,7 +1463,6 @@ fn validate_runtime_catalog(catalog: &RecommendableModelCatalog) -> Result<(), I
                 || target.properties.maximum_context_length
                     != Some(model.configuration.profile.context_length)
                 || projector_count > 1
-                || (projector_count == 1 && embedded_mtp)
                 || servable_bundle_packages(&model.configuration.bundle).any(|package| {
                     !matches!(
                         &package.source,
@@ -1140,31 +1649,26 @@ impl ReleaseCatalog {
         let mut components = Vec::new();
         let mut written = BTreeSet::new();
         for input in self.planner_inputs.values() {
-            let model = ModelId::catalog(&input.model_id, &input.variant_id);
+            let model = format!("{}:{}", input.model_id, input.variant_id);
             let target = (
                 HeaderRole::Target,
                 &input.target,
-                input.target.primary_gguf.clone(),
                 &[ComponentRole::Weights, ComponentRole::Shard] as &[ComponentRole],
             );
             let projector = input
                 .target
                 .components
                 .iter()
-                .find(|component| component.component.role == ComponentRole::Projector)
-                .map(|projector| {
-                    (
-                        HeaderRole::Projector,
-                        &input.target,
-                        projector.component.path.clone(),
-                        &[ComponentRole::Projector] as &[ComponentRole],
-                    )
-                });
+                .any(|component| component.component.role == ComponentRole::Projector)
+                .then_some((
+                    HeaderRole::Projector,
+                    &input.target,
+                    &[ComponentRole::Projector] as &[ComponentRole],
+                ));
             let draft = input.draft.as_ref().map(|draft| {
                 (
                     HeaderRole::Draft,
                     draft,
-                    draft.primary_gguf.clone(),
                     &[
                         ComponentRole::Weights,
                         ComponentRole::Shard,
@@ -1173,7 +1677,7 @@ impl ReleaseCatalog {
                     ] as &[ComponentRole],
                 )
             });
-            for (role, package, path, roles) in
+            for (role, package, roles) in
                 std::iter::once(target).chain(projector).chain(draft)
             {
                 let ModelPackageSource::HuggingFace {
@@ -1186,18 +1690,13 @@ impl ReleaseCatalog {
                             .to_owned(),
                     ));
                 };
-                let component = CatalogComponent {
-                    model: model.as_str().to_owned(),
-                    role,
-                    repository: repository.clone(),
-                    revision: revision.clone(),
-                    path,
-                };
+                let mut shards = Vec::new();
                 for file in package
                     .components
                     .iter()
                     .filter(|file| roles.contains(&file.component.role))
                 {
+                    shards.push(file.component.path.clone());
                     let path = root
                         .join(repository)
                         .join(revision)
@@ -1210,11 +1709,220 @@ impl ReleaseCatalog {
                         write_component_header(file, &header, &path)?;
                     }
                 }
+                if shards.is_empty() {
+                    return Err(InventoryError::Integrity(format!(
+                        "release catalog component {model} {role} has no shard files"
+                    )));
+                }
+                let component = CatalogComponent {
+                    model: model.as_str().to_owned(),
+                    role,
+                    repository: repository.clone(),
+                    revision: revision.clone(),
+                    shards,
+                };
                 components.push(component);
             }
         }
         components.sort_by(|left, right| (&left.model, left.role).cmp(&(&right.model, right.role)));
         Ok(components)
+    }
+
+    /// The content identity (header digest, SHA-256 and size) of a catalog bundle's separate
+    /// draft, when the release planner bundle carries it.
+    #[must_use]
+    pub fn draft_content(
+        &self,
+        bundle_key: &ServableModelBundleKey,
+    ) -> Option<crate::custom_models::DrafterContent> {
+        let draft = self.planner_inputs.get(bundle_key)?.draft.as_ref()?;
+        let mut weights = draft.components.iter().filter(|component| {
+            matches!(
+                component.component.role,
+                ComponentRole::Weights | ComponentRole::Draft
+            )
+        });
+        let component = weights.next()?;
+        if weights.next().is_some() {
+            return None;
+        }
+        let sha256 = draft
+            .package
+            .files
+            .iter()
+            .find(|file| file.path == component.component.path)
+            .map(|file| file.sha256.clone());
+        Some(crate::custom_models::DrafterContent {
+            header_digest: Some(component.header_digest.clone()),
+            sha256,
+            size_bytes: component.component.size_bytes,
+        })
+    }
+
+    /// Whether a catalog bundle's target GGUF declares built-in NextN / MTP prediction layers,
+    /// when the release planner bundle inspected it.
+    #[must_use]
+    pub fn target_has_embedded_heads(&self, bundle_key: &ServableModelBundleKey) -> Option<bool> {
+        match &self.planner_inputs.get(bundle_key)?.target.properties {
+            InventoryProperties::Inspected {
+                nextn_predict_layers,
+                ..
+            } => Some(nextn_predict_layers.unwrap_or(0) > 0),
+            _ => None,
+        }
+    }
+
+    /// In-memory GGUF headers for `bundle` served directly from the release planner bundle,
+    /// without materializing temporary sparse files on disk. Matches both exact catalog bundles
+    /// and standalone / embedded-head assessments of a catalog target package.
+    pub fn bundle_headers(
+        &self,
+        bundle: &ServableModelBundle,
+    ) -> Result<Option<ReleaseBundleHeaders>, InventoryError> {
+        let (target_pkg, draft_pkg) = match bundle {
+            ServableModelBundle::Standalone { package } => (package, None),
+            ServableModelBundle::SpeculativeDecoding {
+                target,
+                draft_source,
+                ..
+            } => (
+                target,
+                match draft_source {
+                    SpeculativeDraftSource::Embedded => None,
+                    SpeculativeDraftSource::Separate { draft } => Some(draft),
+                },
+            ),
+        };
+        let bundle_key = servable_model_bundle_key_for_bundle(bundle);
+        let (target_planner, draft_planner) = if let Some(artifact) =
+            self.planner_inputs.get(&bundle_key)
+        {
+            if draft_pkg.is_some() != artifact.draft.is_some() {
+                return Err(InventoryError::Integrity(
+                    "release planner input draft does not match its bundle".to_owned(),
+                ));
+            }
+            (&artifact.target, artifact.draft.as_ref())
+        } else {
+            let Some(target_planner) = self
+                .planner_inputs
+                .values()
+                .find(|input| input.target.package == *target_pkg)
+                .map(|input| &input.target)
+            else {
+                return Ok(None);
+            };
+            let draft_planner = match draft_pkg {
+                Some(draft) => {
+                    let Some(found) = self
+                        .planner_inputs
+                        .values()
+                        .filter_map(|input| input.draft.as_ref())
+                        .find(|planner| planner.package == *draft)
+                    else {
+                        return Ok(None);
+                    };
+                    Some(found)
+                }
+                None => None,
+            };
+            (target_planner, draft_planner)
+        };
+        let mut files = BTreeMap::new();
+        let mut target_components = target_planner
+            .components
+            .iter()
+            .filter(|component| {
+                matches!(
+                    component.component.role,
+                    ComponentRole::Weights | ComponentRole::Shard
+                )
+            })
+            .collect::<Vec<_>>();
+        target_components.sort_by_key(|component| {
+            (component.component.shard_index.unwrap_or(0), &component.component.path)
+        });
+        let target_shards = target_components
+            .into_iter()
+            .map(|component| Path::new("target").join(&component.component.path))
+            .collect::<Vec<_>>();
+        if target_shards.is_empty() {
+            return Err(InventoryError::NotReady(
+                "model has no runnable weights".to_owned(),
+            ));
+        }
+        let projectors = target_planner
+            .components
+            .iter()
+            .filter(|component| component.component.role == ComponentRole::Projector)
+            .map(|component| Path::new("target").join(&component.component.path))
+            .collect::<Vec<_>>();
+        let projector = match projectors.as_slice() {
+            [] => None,
+            [projector] => Some(projector.clone()),
+            _ => {
+                return Err(InventoryError::InvalidRequest(
+                    "model resolves more than one projector".to_owned(),
+                ));
+            }
+        };
+        for component in &target_planner.components {
+            files.insert(
+                Path::new("target").join(&component.component.path),
+                (
+                    component.header_digest.clone(),
+                    component.header_size_bytes,
+                    component.component.size_bytes,
+                ),
+            );
+        }
+        let draft = match draft_planner {
+            Some(planner) => {
+                let weights = planner
+                    .components
+                    .iter()
+                    .filter(|component| {
+                        matches!(
+                            component.component.role,
+                            ComponentRole::Weights | ComponentRole::Draft
+                        )
+                    })
+                    .map(|component| Path::new("draft").join(&component.component.path))
+                    .collect::<Vec<_>>();
+                let path = match weights.as_slice() {
+                    [path] => path.clone(),
+                    [] => {
+                        return Err(InventoryError::NotReady(
+                            "the draft has no runnable weights".to_owned(),
+                        ));
+                    }
+                    _ => {
+                        return Err(InventoryError::InvalidRequest(
+                            "the draft resolves more than one weights file".to_owned(),
+                        ));
+                    }
+                };
+                for component in &planner.components {
+                    files.insert(
+                        Path::new("draft").join(&component.component.path),
+                        (
+                            component.header_digest.clone(),
+                            component.header_size_bytes,
+                            component.component.size_bytes,
+                        ),
+                    );
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        Ok(Some(ReleaseBundleHeaders {
+            target_shards,
+            projector,
+            draft,
+            files,
+            planner_bundle: Arc::clone(&self.planner_bundle),
+        }))
     }
 
     pub fn resolve_bundle(
@@ -1265,6 +1973,8 @@ impl ReleaseCatalog {
             planner_inputs: Arc::new(BTreeMap::new()),
             planner_bundle: Arc::new(PlannerBundle::parse(bytes).map_err(InventoryError::Integrity)?),
             weight_samples: Arc::new(BTreeMap::new()),
+            file_headers: Arc::new(BTreeMap::new()),
+            content_headers: Arc::new(BTreeMap::new()),
         })
     }
 
@@ -1279,10 +1989,186 @@ impl ReleaseCatalog {
         self
     }
 
+    /// This catalog with in-memory release planner headers for `model`'s target (and optional
+    /// separate draft) so `bundle_headers` serves virtual in-memory `target/...` / `draft/...`
+    /// paths as a shipped release bundle does. For tests that carry no planner bundle file.
+    pub fn with_bundle_headers(
+        mut self,
+        model: &RecommendableModel,
+        target_headers: BTreeMap<PathBuf, Vec<u8>>,
+        draft_headers: BTreeMap<PathBuf, Vec<u8>>,
+    ) -> Result<Self, InventoryError> {
+        let mut raw_inputs = BTreeMap::<String, Vec<u8>>::new();
+        let mut build_pkg = |package: &ModelPackage,
+                             headers: &BTreeMap<PathBuf, Vec<u8>>|
+         -> Result<ReleasePlannerPackage, InventoryError> {
+            let primary = package
+                .primary_weights()
+                .ok_or_else(|| InventoryError::NotReady("package has no primary weights".to_owned()))?;
+            let mut components = Vec::with_capacity(package.files.len());
+            for file in &package.files {
+                let bytes = headers.get(&file.path).ok_or_else(|| {
+                    InventoryError::Integrity(format!(
+                        "missing test header for {}",
+                        file.path.display()
+                    ))
+                })?;
+                let digest = planner_bundle::sha256(bytes);
+                let header_size_bytes = u64::try_from(bytes.len()).map_err(|_| {
+                    InventoryError::Integrity("planner header is too large".to_owned())
+                })?;
+                raw_inputs.entry(digest.clone()).or_insert_with(|| bytes.clone());
+                let role = match file.role {
+                    ModelFileRole::Weights => ComponentRole::Weights,
+                    ModelFileRole::Projector => ComponentRole::Projector,
+                    ModelFileRole::Draft => ComponentRole::Draft,
+                    ModelFileRole::Mtp => ComponentRole::Mtp,
+                    ModelFileRole::Auxiliary => ComponentRole::Auxiliary,
+                };
+                components.push(ReleasePlannerComponent {
+                    component: ModelComponent {
+                        path: file.path.clone(),
+                        role,
+                        size_bytes: file.size_bytes,
+                        content: magnitude_service_contracts::ContentIdentity::Sha256 {
+                            value: file.sha256.clone(),
+                        },
+                        shard_index: None,
+                        relationship: None,
+                    },
+                    header_digest: digest,
+                    header_size_bytes,
+                });
+            }
+            Ok(ReleasePlannerPackage {
+                package: package.clone(),
+                validation: PackageValidation::Valid,
+                properties: InventoryProperties::Pending,
+                primary_gguf: primary.path.clone(),
+                components,
+                weight_sample: None,
+            })
+        };
+        let bundle = &model.configuration.bundle;
+        let (target_pkg, draft_pkg) = match bundle {
+            ServableModelBundle::Standalone { package } => (package, None),
+            ServableModelBundle::SpeculativeDecoding {
+                target,
+                draft_source,
+                ..
+            } => (
+                target,
+                match draft_source {
+                    SpeculativeDraftSource::Embedded => None,
+                    SpeculativeDraftSource::Separate { draft } => Some(draft),
+                },
+            ),
+        };
+        let target = build_pkg(target_pkg, &target_headers)?;
+        let draft = match draft_pkg {
+            Some(pkg) if !draft_headers.is_empty() => Some(build_pkg(pkg, &draft_headers)?),
+            _ => None,
+        };
+        let mut planner_inputs = (*self.planner_inputs).clone();
+        planner_inputs.insert(
+            servable_model_bundle_key_for_bundle(bundle),
+            ReleasePlannerInput {
+                model_id: model.model_id.clone(),
+                variant_id: model.variant_id.clone(),
+                target,
+                draft,
+            },
+        );
+        let manifest = serde_json::to_vec(&ReleasePlannerManifest {
+            planner_inputs: planner_inputs.clone(),
+        })
+        .map_err(|error| InventoryError::Internal(error.to_string()))?;
+        let bytes = planner_bundle::encode(&manifest, &raw_inputs, |_, _| {})
+            .map_err(InventoryError::Integrity)?;
+        let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        self.planner_inputs = Arc::new(planner_inputs);
+        self.planner_bundle = Arc::new(PlannerBundle::parse(bytes).map_err(InventoryError::Integrity)?);
+        Ok(self)
+    }
+
     /// The weight sample of a catalog bundle's target, when the release bundle carries one.
     #[must_use]
     pub fn target_weight_sample(&self, bundle_key: &ServableModelBundleKey) -> Option<&WeightSample> {
         self.weight_samples.get(bundle_key)
+    }
+
+    /// Release cached decompressed planner bundle chunks to reclaim memory.
+    /// Returns `true` if any decompressed chunks were freed.
+    pub fn release_cached_headers(&self) -> bool {
+        self.planner_bundle.release_decompressed()
+    }
+}
+
+/// One catalog bundle's assessment headers served directly from the release planner bundle in
+/// memory, without materializing temporary sparse files on disk.
+pub struct ReleaseBundleHeaders {
+    target_shards: Vec<PathBuf>,
+    projector: Option<PathBuf>,
+    draft: Option<PathBuf>,
+    files: BTreeMap<PathBuf, (String, u64, u64)>,
+    planner_bundle: Arc<PlannerBundle<'static>>,
+}
+
+impl ReleaseBundleHeaders {
+    #[must_use]
+    pub fn target_shards(&self) -> &[PathBuf] {
+        &self.target_shards
+    }
+
+    #[must_use]
+    pub fn projector(&self) -> Option<&Path> {
+        self.projector.as_deref()
+    }
+
+    #[must_use]
+    pub fn draft(&self) -> Option<&Path> {
+        self.draft.as_deref()
+    }
+
+    #[must_use]
+    pub fn contains(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+}
+
+impl magnitude_artifacts::gguf::HeaderSource for ReleaseBundleHeaders {
+    fn header(
+        &self,
+        path: &Path,
+    ) -> Result<magnitude_artifacts::gguf::FileHeader, magnitude_artifacts::Error> {
+        let (digest, expected_header_size, size) = self.files.get(path).ok_or_else(|| {
+            magnitude_artifacts::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("release bundle has no header for {}", path.display()),
+            ))
+        })?;
+        let bytes = self
+            .planner_bundle
+            .input(digest)
+            .map_err(magnitude_artifacts::Error::Invalid)?;
+        if u64::try_from(bytes.len()).ok() != Some(*expected_header_size) {
+            return Err(magnitude_artifacts::Error::Invalid(format!(
+                "planner input for {} has the wrong length",
+                path.display()
+            )));
+        }
+        let directory = magnitude_artifacts::gguf::read_header(bytes)?;
+        Ok(magnitude_artifacts::gguf::FileHeader {
+            directory,
+            size: *size,
+        })
+    }
+
+    fn same_file(&self, left: &Path, right: &Path) -> Result<bool, magnitude_artifacts::Error> {
+        if left == right {
+            return Ok(true);
+        }
+        Ok(std::path::absolute(left)? == std::path::absolute(right)?)
     }
 }
 
@@ -1415,7 +2301,7 @@ fn materialize_planner_package(
             total_bytes: components
                 .iter()
                 .map(|component| component.size_bytes)
-                .sum(),
+                .fold(0_u64, u64::saturating_add),
             integrity: Integrity::Verified {
                 method: "release_catalog_header_digest".to_owned(),
             },
@@ -1591,8 +2477,8 @@ fn package_source_matches(
 }
 
 fn recommendable_model(
+    catalog: &CatalogSource,
     declaration: &CatalogModel,
-    frontier: &ArtificialAnalysisFrontier,
     source: &CatalogModelSource,
     variant: &CatalogVariant,
     target: ModelPackage,
@@ -1667,8 +2553,12 @@ fn recommendable_model(
         release_date: declaration.release_date.clone(),
         license: source.license.clone(),
         parameterization: declaration.parameterization.clone(),
-        support: declaration.rated_support(frontier),
-        fidelity_rank: variant.fidelity_rank,
+        developer: catalog.developer(declaration),
+        intelligence: declaration.intelligence.percent,
+        quant: CatalogQuant {
+            repository: source.repository.clone(),
+            name: variant.format.clone(),
+        },
         quantization_aware: variant.quantization_aware,
     })
 }
@@ -1702,8 +2592,8 @@ fn catalog_from_planner_inputs(
                 ))
             })?;
             let model = recommendable_model(
+                source,
                 declaration,
-                &source.artificial_analysis_frontier,
                 declared_source,
                 variant,
                 input.target.package.clone(),
@@ -1724,6 +2614,22 @@ fn catalog_from_planner_inputs(
             "planner bundle contains models absent from the source catalog".to_owned(),
         ));
     }
+    let mut seen_ids = BTreeSet::new();
+    for model in &models {
+        let id = explore_model_id(model);
+        if !matches!(id.parsed(), magnitude_service_contracts::models::ParsedModelId::HuggingFace { .. }) {
+            return Err(InventoryError::Integrity(format!(
+                "recommended model {}:{} does not have a canonical Hugging Face model ID",
+                model.model_id.as_str(),
+                model.variant_id.as_str()
+            )));
+        }
+        if !seen_ids.insert(id.clone()) {
+            return Err(InventoryError::Integrity(format!(
+                "duplicate canonical Hugging Face model ID in recommendations: {id}"
+            )));
+        }
+    }
     Ok(RecommendableModelCatalog {
         models,
         diagnostics: Vec::new(),
@@ -1742,8 +2648,8 @@ impl ResolvingRecommendableCatalog {
 
     async fn resolve_model(
         &self,
+        catalog: &CatalogSource,
         declaration: &CatalogModel,
-        frontier: &ArtificialAnalysisFrontier,
         source: &CatalogModelSource,
         variant: &CatalogVariant,
         snapshots: &BTreeMap<String, HuggingFaceRepositorySnapshot>,
@@ -1773,13 +2679,17 @@ impl ResolvingRecommendableCatalog {
             })
             .into_iter()
             .collect();
+        let target_shards = self
+            .models
+            .resolve_snapshot_shards_with_shared(snapshot, &primary.path, &source.shared_shards)
+            .await?;
         let target_prepared = self
             .models
             .prepare_preview_from_repository_snapshot(
                 &ModelPreviewSource {
                     repository: snapshot.repository.clone(),
                     revision: snapshot.commit.clone(),
-                    primary_gguf: primary.path.clone(),
+                    shards: target_shards.clone(),
                     additional_components,
                 },
                 snapshot,
@@ -1789,7 +2699,7 @@ impl ResolvingRecommendableCatalog {
             self.release_planner_package(target_prepared, &primary.path)?;
         if let Some(sample) = self
             .models
-            .hub_weight_sample(snapshot, &primary.path)
+            .hub_weight_sample_shards(snapshot, &target_shards)
             .await?
         {
             let bytes = sample.encode();
@@ -1825,13 +2735,17 @@ impl ResolvingRecommendableCatalog {
                         draft_path.display()
                     )));
                 }
+                let draft_shards = self
+                    .models
+                    .resolve_snapshot_shards(snapshot, draft_path)
+                    .await?;
                 let prepared = self
                     .models
                     .prepare_preview_from_repository_snapshot(
                         &ModelPreviewSource {
                             repository: snapshot.repository.clone(),
                             revision: snapshot.commit.clone(),
-                            primary_gguf: draft_path.to_path_buf(),
+                            shards: draft_shards,
                             additional_components: Vec::new(),
                         },
                         snapshot,
@@ -1844,8 +2758,8 @@ impl ResolvingRecommendableCatalog {
             None => None,
         };
         let model = recommendable_model(
+            catalog,
             declaration,
-            frontier,
             source,
             variant,
             target.package.clone(),
@@ -2036,17 +2950,13 @@ struct LockedCatalogVariant {
 fn locked_catalog_variant(
     source: &CatalogSource,
     lock: &ModelCatalogLock,
-    id: &ModelId,
+    id: &str,
 ) -> Result<LockedCatalogVariant, InventoryError> {
-    let ParsedModelId::Catalog {
-        base_id,
-        variant_id,
-    } = id.parsed()
-    else {
-        return Err(InventoryError::InvalidRequest(format!(
-            "{id} is not a catalog model ID"
-        )));
-    };
+    let mut components = id.splitn(2, ':');
+    let base_id = CatalogBaseId::new(components.next().unwrap_or_default())
+        .map_err(|_| InventoryError::InvalidRequest(format!("{id} is not a catalog model ID")))?;
+    let variant_id = CatalogVariantId::new(components.next().unwrap_or_default())
+        .map_err(|_| InventoryError::InvalidRequest(format!("{id} is not a catalog model ID")))?;
     let declaration = source
         .models
         .iter()
@@ -2083,7 +2993,7 @@ impl ResolvingRecommendableCatalog {
     /// the target package (with its projector), and the separately packaged draft if declared.
     pub async fn resolve_catalog_model(
         &self,
-        id: &ModelId,
+        id: &str,
     ) -> Result<RecommendableModel, InventoryError> {
         let source = catalog_source()?;
         let lock = model_catalog_lock()?;
@@ -2102,8 +3012,8 @@ impl ResolvingRecommendableCatalog {
         }
         let (model, _, _) = self
             .resolve_model(
+                &source,
                 &selected.declaration,
-                &source.artificial_analysis_frontier,
                 &selected.source,
                 &selected.variant,
                 &snapshots,
@@ -2193,7 +3103,7 @@ impl ResolvingRecommendableCatalog {
         }
         let resolved_snapshots = &resolved_snapshots;
         let snapshot_failures = &snapshot_failures;
-        let frontier = &source.artificial_analysis_frontier;
+        let catalog = &source;
         let model_total = source.models.len();
         let mut model_completed = 0;
         let resolved =
@@ -2208,8 +3118,8 @@ impl ResolvingRecommendableCatalog {
                             match missing_repository {
                                 None => {
                                     self.resolve_model(
+                                        catalog,
                                         &declaration,
-                                        frontier,
                                         source,
                                         variant,
                                         resolved_snapshots,
@@ -2279,12 +3189,6 @@ impl ResolvingRecommendableCatalog {
     }
 }
 
-impl RecommendableModelCatalogProvider for ResolvingRecommendableCatalog {
-    fn catalog(&self) -> BoxFuture<'_, Result<RecommendableModelCatalog, InventoryError>> {
-        Box::pin(async move { Ok(self.resolve_release_catalog(|_, _, _| {}).await?.catalog) })
-    }
-}
-
 pub struct ReleaseRecommendableCatalog {
     catalog: RecommendableModelCatalog,
 }
@@ -2294,11 +3198,10 @@ impl ReleaseRecommendableCatalog {
     pub fn new(catalog: RecommendableModelCatalog) -> Self {
         Self { catalog }
     }
-}
 
-impl RecommendableModelCatalogProvider for ReleaseRecommendableCatalog {
-    fn catalog(&self) -> BoxFuture<'_, Result<RecommendableModelCatalog, InventoryError>> {
-        Box::pin(async { Ok(self.catalog.clone()) })
+    #[must_use]
+    pub fn catalog(&self) -> &RecommendableModelCatalog {
+        &self.catalog
     }
 }
 
@@ -2329,6 +3232,35 @@ mod tests {
                     },
                 )
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn every_registered_target_architecture_belongs_to_exactly_one_family() {
+        // Llama is registered only as a drafter architecture, which no family serves as a target.
+        const DRAFTER_ONLY: &[&str] = &["llama"];
+        let source = catalog_source().expect("catalog source should be valid");
+        let registered = magnitude_family_registry::FAMILIES
+            .iter()
+            .flat_map(|family| family.architectures().iter().copied())
+            .collect::<BTreeSet<_>>();
+        for architecture in registered.iter().filter(|architecture| !DRAFTER_ONLY.contains(architecture)) {
+            let families = source
+                .families
+                .iter()
+                .filter(|family| family.architectures.iter().any(|declared| declared == architecture))
+                .count();
+            assert_eq!(families, 1, "{architecture} belongs to {families} catalog families");
+        }
+        for family in &source.families {
+            for architecture in &family.architectures {
+                assert!(
+                    registered.contains(architecture.as_str())
+                        && !DRAFTER_ONLY.contains(&architecture.as_str()),
+                    "{} declares {architecture}, which is not a registered target architecture",
+                    family.name
+                );
+            }
         }
     }
 
@@ -2373,7 +3305,7 @@ mod tests {
     }
 
     #[test]
-    fn projector_resolution_rejects_invalid_paths_and_embedded_mtp() {
+    fn projector_resolution_rejects_invalid_paths_and_admits_embedded_mtp() {
         let source = catalog_source().expect("catalog source should be valid");
         let mut declaration = source.models[0].clone();
         let mut model_source = declaration.sources[0].clone();
@@ -2388,6 +3320,8 @@ mod tests {
                 .contains("is not a repository mmproj GGUF")
         );
 
+        // Embedded MTP stays bound beside a projector: the engine drafts text
+        // requests and generates requests with media spans without drafting.
         model_source.projector = Some(CatalogProjectorSource {
             path: PathBuf::from("mmproj-BF16.gguf"),
         });
@@ -2395,11 +3329,9 @@ mod tests {
             method: CatalogSpeculativeMethod::Mtp,
             draft: CatalogSpeculativeDraftSource::Embedded,
         });
-        let error = resolve_projector_path(&declaration, &model_source, &snapshot).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("combines a projector with embedded MTP")
+        assert_eq!(
+            resolve_projector_path(&declaration, &model_source, &snapshot).unwrap(),
+            Some(PathBuf::from("mmproj-BF16.gguf"))
         );
 
         // A separately packaged assistant reads the target's history.
@@ -2417,156 +3349,144 @@ mod tests {
     }
 
     #[test]
-    fn deprecation_names_a_supported_exact_replacement() {
-        let source = catalog_source().expect("catalog source should be valid");
-        let mut model = source
-            .models
-            .iter()
-            .find(|model| model.support.is_deprecated())
-            .expect("the authored catalog deprecates a model")
-            .clone();
-        assert!(valid_catalog_support(&model, &source));
-        let deprecated = |since: &str, replacement: &str, reason: &str| {
-            DeclaredSupport::Deprecated {
-                since: since.to_owned(),
-                replacement: replacement.parse().expect("model ID"),
-                reason: reason.to_owned(),
-            }
-        };
-        for (support, valid) in [
-            (deprecated("2026-09-27", "qwen3.5-4b:gguf:q4", "x"), true),
-            (deprecated("2026-02-30", "qwen3.5-4b:gguf:q4", "unsupported"), false),
-            (deprecated("2026-09-27", "qwen3.5-4b:gguf:q4", ""), false),
-            (deprecated("2026-09-27", "qwen3.5-4b:gguf:q3", "x"), false),
-            (deprecated("2026-09-27", "missing:gguf:q4", "x"), false),
-            (deprecated("2026-09-27", &format!("{}:gguf:q1-qat", model.id), "x"), false),
-            (
-                deprecated("2026-09-27", "hf:owner/repo/model.gguf", "x"),
-                false,
-            ),
-            (
-                DeclaredSupport::Disabled {
-                    reason: String::new(),
-                },
-                false,
-            ),
-        ] {
-            model.support = support;
-            assert_eq!(valid_catalog_support(&model, &source), valid);
-        }
-    }
-
-    #[test]
-    fn authored_lock_covers_every_model_including_deprecated_ones() {
+    fn authored_lock_covers_every_model() {
         let lock = model_catalog_lock().expect("authored lock should be valid");
         let source = catalog_source().expect("catalog source should be valid");
         assert!(
             source
                 .models
                 .iter()
-                .filter(|model| model.support.is_deprecated())
                 .flat_map(CatalogModel::repositories)
                 .all(|repository| lock.contains_key(repository))
         );
     }
 
     #[test]
-    fn a_replacement_is_never_itself_deprecated() {
-        let mut source = catalog_source().expect("catalog source should be valid");
-        let replacement = source
-            .models
-            .iter_mut()
-            .find(|model| model.id == "qwen3.5-4b")
-            .expect("replacement model");
-        replacement.support = DeclaredSupport::Deprecated {
-            since: "2026-09-27".to_owned(),
-            replacement: "qwen3.5-4b:gguf:q4".parse().expect("model ID"),
-            reason: "superseded".to_owned(),
-        };
-        let deprecated = source
+    fn labs_have_distinct_ids_and_organizations_and_a_country_code() {
+        let source = catalog_source().expect("catalog source should be valid");
+        assert!(valid_labs(&source.labs));
+        assert!(source
             .models
             .iter()
-            .find(|model| model.id == "bonsai-8b-q1")
-            .expect("deprecated model");
-        assert!(!valid_catalog_support(deprecated, &source));
+            .all(|model| source.labs.iter().any(|lab| lab.id == model.lab)));
+        let mut shared = source.labs.clone();
+        shared[1].hugging_face_organizations.push("QWEN".to_owned());
+        assert!(!valid_labs(&shared));
+        let mut duplicate = source.labs.clone();
+        duplicate[1].id = duplicate[0].id.clone();
+        assert!(!valid_labs(&duplicate));
+        let mut country = source.labs.clone();
+        country[0].country = "China".to_owned();
+        assert!(!valid_labs(&country));
     }
 
     #[test]
-    fn intelligence_is_a_rounded_percentage_of_the_frontier() {
-        let source = catalog_source().expect("catalog source should be valid");
-        let frontier = source.artificial_analysis_frontier;
-        let scored = |score: f64| ArtificialAnalysisScore {
-            score,
-            provenance: ArtificialAnalysisProvenance::ArtificialAnalysisIntelligenceIndex {
-                methodology_version: frontier.methodology_version.clone(),
-                as_of_date: "2026-09-29".to_owned(),
-                url: "https://artificialanalysis.ai/models/example".to_owned(),
+    fn expected_benchmark_score_follows_each_benchmarks_difficulty_and_slope() {
+        let even = [BenchmarkDifficulty {
+            difficulty: 150.0,
+            slope: 0.1,
+        }];
+        assert!((expected_benchmark_score(150.0, &even) - 0.5).abs() < 1e-12);
+        let one_logit_up = expected_benchmark_score(160.0, &even);
+        assert!((one_logit_up - 1.0 / (1.0 + (-1.0f64).exp())).abs() < 1e-12);
+        let mixed = [
+            BenchmarkDifficulty {
+                difficulty: 140.0,
+                slope: 0.2,
             },
-        };
-        assert_eq!(frontier.intelligence(&scored(frontier.score)), 100);
-        assert_eq!(frontier.intelligence(&scored(0.0)), 0);
-        let rescaled = ArtificialAnalysisFrontier {
-            score: 50.0,
-            ..frontier.clone()
-        };
-        assert_eq!(rescaled.intelligence(&scored(33.7)), 67);
-        assert_eq!(rescaled.intelligence(&scored(12.25)), 25);
-        assert_eq!(rescaled.intelligence(&scored(12.2)), 24);
+            BenchmarkDifficulty {
+                difficulty: 170.0,
+                slope: 0.2,
+            },
+        ];
+        let low = expected_benchmark_score(140.0, &mixed);
+        let high = expected_benchmark_score(170.0, &mixed);
+        assert!(low < high);
+        assert!((low - (0.5 + 1.0 / (1.0 + 6.0f64.exp())) / 2.0).abs() < 1e-12);
     }
 
     #[test]
-    fn artificial_analysis_scores_share_the_frontier_version_and_never_exceed_it() {
+    fn intelligence_is_checked_against_the_frontiers_benchmarks() {
         let source = catalog_source().expect("catalog source should be valid");
-        let frontier = &source.artificial_analysis_frontier;
-        assert!(valid_artificial_analysis_frontier(frontier));
-        for model in &source.models {
-            assert!(valid_model_score(model, frontier));
+        let since = &source.intelligence_frontier.benchmarks_since;
+        let csv = format!(
+            "benchmark_name,is_anchor,benchmark_release_date,edi,estimated_slope_scaled\n\
+             Old,False,2016-06-20,40.0,0.02\n\
+             Current,False,{since},150.0,0.1\n"
+        );
+        let checks = catalog_intelligence_check(&csv).expect("the difficulties parse");
+        assert_eq!(checks.len(), source.models.len());
+        let frontier = source.intelligence_frontier.eci;
+        let current = [BenchmarkDifficulty {
+            difficulty: 150.0,
+            slope: 0.1,
+        }];
+        for check in &checks {
+            let expected = (100.0 * expected_benchmark_score(check.eci, &current)
+                / expected_benchmark_score(frontier, &current))
+            .round() as u32;
+            assert_eq!(check.computed, expected, "{}", check.model);
         }
-        let model = source.models[0]
-            .artificial_analysis
-            .clone()
-            .expect("the first catalog model is scored");
-        let above = ArtificialAnalysisScore {
-            score: frontier.score + 0.1,
-            ..model.clone()
+        assert!(catalog_intelligence_check("name,edi\n").is_err());
+        assert!(catalog_intelligence_check(
+            "benchmark_name,is_anchor,benchmark_release_date,edi,estimated_slope_scaled\n\
+             Old,False,2016-06-20,40.0,0.02\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn intelligence_never_exceeds_the_frontier_and_names_its_evidence() {
+        let source = catalog_source().expect("catalog source should be valid");
+        let frontier = &source.intelligence_frontier;
+        assert!(valid_intelligence_frontier(frontier));
+        for model in &source.models {
+            assert!(valid_intelligence(&model.intelligence, frontier));
+        }
+        let scored = |eci: f64, percent: u32, provenance: IntelligenceProvenance| IntelligenceScore {
+            eci,
+            percent,
+            provenance,
         };
-        assert!(!valid_artificial_analysis(&above, frontier));
-        let other_version = ArtificialAnalysisFrontier {
-            methodology_version: "4.1.1".to_owned(),
-            ..frontier.clone()
+        let published = || IntelligenceProvenance::EpochPublished {
+            url: "https://epoch.ai/benchmarks/eci".to_owned(),
         };
-        assert!(!valid_artificial_analysis(&model, &other_version));
+        assert!(valid_intelligence(&scored(150.0, 48, published()), frontier));
+        assert!(!valid_intelligence(&scored(frontier.eci + 0.1, 48, published()), frontier));
+        assert!(!valid_intelligence(&scored(150.0, 101, published()), frontier));
+        assert!(!valid_intelligence(&scored(f64::NAN, 48, published()), frontier));
+        assert!(!valid_intelligence(
+            &scored(
+                150.0,
+                48,
+                IntelligenceProvenance::EpochData {
+                    benchmarks: Vec::new(),
+                    url: "https://epoch.ai/benchmarks/eci".to_owned(),
+                }
+            ),
+            frontier
+        ));
+        assert!(!valid_intelligence(
+            &scored(
+                150.0,
+                48,
+                IntelligenceProvenance::Bridged {
+                    method: "fitted".to_owned(),
+                    evidence_urls: vec!["http://example.com".to_owned()],
+                }
+            ),
+            frontier
+        ));
         for invalid in [0.0, -1.0, f64::NAN] {
-            assert!(!valid_artificial_analysis_frontier(&ArtificialAnalysisFrontier {
-                score: invalid,
+            assert!(!valid_intelligence_frontier(&IntelligenceFrontier {
+                eci: invalid,
                 ..frontier.clone()
             }));
         }
-    }
-
-    #[test]
-    fn only_a_disabled_model_may_have_no_score() {
-        let source = catalog_source().expect("catalog source should be valid");
-        let frontier = &source.artificial_analysis_frontier;
-        let mut model = source
-            .models
-            .iter()
-            .find(|model| model.support.is_available())
-            .expect("the catalog has a supported model")
-            .clone();
-        assert!(valid_model_score(&model, frontier));
-        model.artificial_analysis = None;
-        assert!(!valid_model_score(&model, frontier));
-        model.support = DeclaredSupport::Deprecated {
-            since: "2026-01-01".to_owned(),
-            replacement: "qwen3.5-4b:gguf:q4".parse().expect("model ID"),
-            reason: "superseded".to_owned(),
-        };
-        assert!(!valid_model_score(&model, frontier));
-        model.support = DeclaredSupport::Disabled {
-            reason: "not implemented yet".to_owned(),
-        };
-        assert!(valid_model_score(&model, frontier));
+        assert!(!valid_intelligence_frontier(&IntelligenceFrontier {
+            benchmarks_since: frontier.as_of_date.clone(),
+            ..frontier.clone()
+        }));
     }
 
     #[test]
@@ -2628,7 +3548,7 @@ mod tests {
     fn select(id: &str) -> Result<LockedCatalogVariant, InventoryError> {
         let source = catalog_source().expect("catalog source should be valid");
         let lock = model_catalog_lock().expect("catalog lock should be valid");
-        locked_catalog_variant(&source, &lock, &id.parse().expect("valid model ID"))
+        locked_catalog_variant(&source, &lock, id)
     }
 
     #[test]
@@ -2657,11 +3577,11 @@ mod tests {
         let lock = model_catalog_lock().unwrap();
         let shared_draft = "unsloth/Qwen3.8-Flash-Next-GGUF";
         for (id, repository, license) in [
-            ("qwen3.8-flash-next:gguf:q4", shared_draft, "qwen-community-1.0"),
+            ("qwen3.8-flash-next:gguf:q6", shared_draft, "qwen-community-1.0"),
             (
-                "qwen3.8-flash-next:gguf:nvfp4",
-                "magnitudedev/Qwen3.8-Flash-Next-NVFP4-GGUF",
-                "nvidia-open-model-license",
+                "qwen3.8-flash-next:gguf:q2",
+                "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+                "apache-2.0",
             ),
         ] {
             let selected = select(id).unwrap();
@@ -2760,5 +3680,115 @@ mod tests {
         );
         assert!(declared_primary_gguf(&snapshot, Path::new("mmproj-BF16.gguf")).is_err());
         assert!(declared_primary_gguf(&snapshot, Path::new("Q8_0/Missing.gguf")).is_err());
+    }
+
+    #[test]
+    fn deepseek_shared_engram_and_glm_metadata_only_shard_1_resolve_and_classify() {
+        // 1. ISTA DeepSeek-V4.1-Flash: 3 builds sharing shard 6 as DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf.
+        let mut ista_paths = vec![
+            "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf".to_owned(),
+            "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf".to_owned(),
+        ];
+        for format in ["IQ1_M", "IQ2_XXS", "IQ2_XS"] {
+            for idx in 1..=5 {
+                ista_paths.push(format!(
+                    "DeepSeek-V4.1-Flash-1017-GSQ-RCO-{format}-{idx:05}-of-00006.gguf"
+                ));
+            }
+        }
+        let ista_refs = ista_paths.iter().map(String::as_str).collect::<Vec<_>>();
+        let ista_snapshot = repository_snapshot(&ista_refs);
+        let candidate_files = ista_snapshot
+            .gguf_files
+            .iter()
+            .map(|file| crate::candidate_files::CandidateGguf {
+                path: file.path.clone(),
+                size_bytes: file.size_bytes,
+            })
+            .collect::<Vec<_>>();
+        let mut split_headers = BTreeMap::new();
+        split_headers.insert(
+            PathBuf::from("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"),
+            Some(crate::candidate_files::SplitMetadata {
+                index: 5,
+                count: 6,
+                tensors_count: Some(1043),
+            }),
+        );
+        for format in ["IQ1_M", "IQ2_XXS", "IQ2_XS"] {
+            split_headers.insert(
+                PathBuf::from(format!(
+                    "DeepSeek-V4.1-Flash-1017-GSQ-RCO-{format}-00002-of-00006.gguf"
+                )),
+                Some(crate::candidate_files::SplitMetadata {
+                    index: 1,
+                    count: 6,
+                    tensors_count: Some(1043),
+                }),
+            );
+        }
+        let resolved = crate::candidate_files::resolve_split_groups(
+            crate::candidate_files::partition_ggufs(&candidate_files),
+            &split_headers,
+        );
+        for format in ["IQ1_M", "IQ2_XXS", "IQ2_XS"] {
+            let primary = select_primary_gguf(&ista_snapshot, format).unwrap();
+            let group = resolved
+                .iter()
+                .find(|group| group.primary().path == primary.path)
+                .expect("shared Engram shard completes variant");
+            assert_eq!(group.files.len(), 6);
+            assert_eq!(
+                group.files[5].path,
+                PathBuf::from("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf")
+            );
+        }
+
+        // 2. Unsloth GLM-5.3-Flash: metadata-only 0-tensor shard 1 with nextn_predict_layers = 1.
+        let glm_snapshot = repository_snapshot(&[
+            "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf",
+            "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00002-of-00004.gguf",
+            "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00003-of-00004.gguf",
+            "UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00004-of-00004.gguf",
+            "mmproj-BF16.gguf",
+        ]);
+        assert_eq!(
+            select_primary_gguf(&glm_snapshot, "UD-IQ2_XXS").unwrap().path,
+            Path::new("UD-IQ2_XXS/GLM-5.3-Flash-UD-IQ2_XXS-00001-of-00004.gguf")
+        );
+        let mut glm_header = Vec::new();
+        glm_header.extend_from_slice(b"GGUF");
+        glm_header.extend_from_slice(&3_u32.to_le_bytes());
+        glm_header.extend_from_slice(&0_u64.to_le_bytes());
+        glm_header.extend_from_slice(&5_u64.to_le_bytes());
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let write_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            write_str(buf, k);
+            buf.extend_from_slice(&8_u32.to_le_bytes());
+            write_str(buf, v);
+        };
+        let write_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            write_str(buf, k);
+            buf.extend_from_slice(&4_u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        write_kv_str(&mut glm_header, "general.architecture", "glm5-next");
+        write_kv_u32(&mut glm_header, "glm5-next.block_count", 46);
+        write_kv_u32(&mut glm_header, "glm5-next.nextn_predict_layers", 1);
+        write_kv_u32(&mut glm_header, "split.no", 0);
+        write_kv_u32(&mut glm_header, "split.count", 4);
+        let architectures = crate::candidate_files::RecognizedArchitectures::new(["glm5-next"], []);
+        let classified =
+            crate::candidate_files::classify_header(glm_header, &architectures).unwrap();
+        assert_eq!(
+            classified.role,
+            crate::candidate_files::CandidateFileRole::Target {
+                architecture: Some("glm5-next".to_owned()),
+            }
+        );
+        assert!(classified.embedded_mtp);
     }
 }

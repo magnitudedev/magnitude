@@ -28,6 +28,14 @@ impl PreparedDrafterGraphs {
         }
     }
 
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        match self {
+            Self::Head(graphs) => graphs.binding_constant_allocations(),
+            Self::SharedHead(graphs) => graphs.binding_constant_allocations(),
+            Self::Draft(graphs) => graphs.binding_constant_allocations(),
+        }
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         match self {
             Self::Head(graphs) => graphs.binding_constant_bytes(),
@@ -45,27 +53,27 @@ impl PreparedDrafterGraphs {
     }
 }
 
+/// Boxed variants keep `NativeDrafterProgram` small on the stack across
+/// load, bind, and step frames (`seismic_threads::FRAME_BYTES`).
 pub enum NativeDrafterProgram {
-    Head(NativeHeadProgram),
-    SharedHead(NativeSharedHeadProgram),
-    Draft(NativeDraftProgram),
+    Head(Box<NativeHeadProgram>),
+    SharedHead(Box<NativeSharedHeadProgram>),
+    Draft(Box<NativeDraftProgram>),
 }
 
 impl NativeDrafterProgram {
-    /// Visit the graph constants the drafter's program binds.
-    pub(crate) fn visit_constants(&self, visit: &mut dyn FnMut(&seismic::Tensor)) {
-        match self {
-            Self::Head(program) => program.visit_constants(visit),
-            Self::SharedHead(program) => program.visit_constants(visit),
-            Self::Draft(program) => program.visit_constants(visit),
-        }
-    }
-
     pub(crate) fn constant_bytes(&self) -> Result<u64, &'static str> {
         match self {
             Self::Head(program) => program.constant_bytes(),
             Self::SharedHead(program) => program.constant_bytes(),
             Self::Draft(program) => program.constant_bytes(),
+        }
+    }
+
+    pub(crate) fn runtime_scratch_bytes(&self) -> u64 {
+        match self {
+            Self::Head(_) | Self::SharedHead(_) => 0,
+            Self::Draft(program) => program.runtime_scratch_bytes(),
         }
     }
 }

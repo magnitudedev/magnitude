@@ -19,6 +19,7 @@ import {
   Stream,
 } from "effect"
 import type { ArtifactByteProgress } from "./installation-progress"
+import { classifyNetworkError, type NetworkErrorCategory } from "./network-error"
 
 export type ArtifactDownloadStrategy =
   | { readonly _tag: "Sequential" }
@@ -90,6 +91,7 @@ export class ArtifactDownloadError extends Data.TaggedError("ArtifactDownloadErr
   readonly phase: "request" | "protocol" | "stream" | "filesystem" | "integrity"
   readonly message: string
   readonly transient: boolean
+  readonly category?: NetworkErrorCategory
 }> {}
 
 class RangeUnsupported extends Data.TaggedError("RangeUnsupported")<{
@@ -115,7 +117,13 @@ const downloadError = (
   phase: ArtifactDownloadError["phase"],
   message: string,
   transient = false,
-) => new ArtifactDownloadError({ phase, message, transient })
+  category?: NetworkErrorCategory,
+) => new ArtifactDownloadError({
+  phase,
+  message,
+  transient,
+  ...(category !== undefined ? { category } : {}),
+})
 
 const transientStatus = (status: number) =>
   status === 408 || status === 429 || status >= 500
@@ -173,7 +181,8 @@ const retryTransfer = <A, E, R>(
     }
   })
 
-const isTransient = (error: ArtifactDownloadError) => error.transient
+const isTransient = (error: ArtifactDownloadError) =>
+  error.transient && error.category !== "tls" && error.category !== "proxy-auth"
 
 const report = (
   input: ArtifactDownloadInput,
@@ -226,9 +235,10 @@ const streamResponse = (
     const fs = yield* FileSystem.FileSystem
     let received = 0
     yield* response.stream.pipe(
-      Stream.mapError(() =>
-        downloadError("stream", "artifact response stream failed", true)
-      ),
+      Stream.mapError((error) => {
+        const classified = classifyNetworkError(error)
+        return downloadError("stream", `artifact response stream failed (${classified.detail})`, true, classified.category)
+      }),
       Stream.timeoutFail(
         () => downloadError("stream", "artifact response stalled", true),
         input.policy.stallTimeout,
@@ -325,10 +335,20 @@ const sequentialAttempt = (
         HttpClientRequest.setHeader("accept-encoding", "identity;q=1, *;q=0"),
       ),
     ).pipe(
-      Effect.mapError(() =>
-        downloadError("request", "artifact request failed", true)
-      ),
+      Effect.mapError((error) => {
+        const classified = classifyNetworkError(error)
+        return downloadError("request", `artifact ${classified.detail}`, true, classified.category)
+      }),
     )
+    if (response.status === 407) {
+      yield* discardResponse(response)
+      return yield* downloadError(
+        "request",
+        "proxy authentication required (HTTP 407)",
+        true,
+        "proxy-auth",
+      )
+    }
     if (response.status < 200 || response.status >= 300) {
       yield* discardResponse(response)
       return yield* downloadError(
@@ -409,10 +429,20 @@ const rangeRequest = (
       }),
     )
     const response = yield* client.execute(request).pipe(
-      Effect.mapError(() =>
-        downloadError("request", `range ${range.index} request failed`, true)
-      ),
+      Effect.mapError((error) => {
+        const classified = classifyNetworkError(error)
+        return downloadError("request", `range ${range.index} ${classified.detail}`, true, classified.category)
+      }),
     )
+    if (response.status === 407) {
+      yield* discardResponse(response)
+      return yield* downloadError(
+        "request",
+        "proxy authentication required (HTTP 407)",
+        true,
+        "proxy-auth",
+      )
+    }
     if (allowUnsupported && response.status === 200) {
       yield* discardResponse(response)
       return yield* new RangeUnsupported({
@@ -480,9 +510,10 @@ const probeRanges = (
       true,
     )
     const body = yield* response.arrayBuffer.pipe(
-      Effect.mapError(() =>
-        downloadError("stream", "range probe response failed", true)
-      ),
+      Effect.mapError((error) => {
+        const classified = classifyNetworkError(error)
+        return downloadError("stream", `range probe response failed (${classified.detail})`, true, classified.category)
+      }),
     )
     if (body.byteLength !== 1) {
       return yield* downloadError(
@@ -672,7 +703,10 @@ const downloadSegmented = (
     const representation = yield* retryTransfer(
       input.policy,
       (error) =>
-        error._tag === "ArtifactDownloadError" && (error.transient || error.phase === "protocol"),
+        error._tag === "ArtifactDownloadError" &&
+        error.category !== "tls" &&
+        error.category !== "proxy-auth" &&
+        (error.transient || error.phase === "protocol"),
       Effect.succeed(0),
       Ref.updateAndGet(probeAttempt, (value) => value + 1).pipe(
         Effect.flatMap((attempt) => report(input, "Segmented", 0, attempt)),

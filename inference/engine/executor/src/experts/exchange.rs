@@ -17,7 +17,7 @@ mod pulse;
 mod watchdog;
 
 pub(crate) use pulse::Pulse;
-pub(in crate::experts) use watchdog::{Bound, Bounds, Kind, Park, Parked, Trip, Watchdog, Watched, Witness, abort};
+pub(in crate::experts) use watchdog::{Bound, Bounds, Kind, Park, Parked, Probe, Progress, Trip, Watchdog, Watched, Witness, abort};
 
 use super::Words;
 use magnitude_kernels::{SlotTable, constants};
@@ -87,8 +87,10 @@ impl ExchangeTable {
     /// Request lane `lane` for `step`, after its payload: as the device does,
     /// for a request the host makes (a measurement's, a qualification's, a
     /// test's), or for a wait whose request is its arrival where the device
-    /// cannot store it before its park (`watcher::parks`).
+    /// cannot store it before its park (`watcher::parks`). The lane's
+    /// SLOT_VIOLATED is cleared first, as the device's request does.
     pub(crate) fn request(&self, step: u64, lane: u64) {
+        self.store(step, lane, constants::SLOT_VIOLATED, 0);
         self.words.store_u64(self.at(step, lane, constants::SLOT_REQUEST), step);
     }
 
@@ -129,6 +131,27 @@ impl ExchangeTable {
         self.words.load_u64(self.at(step, lane, constants::SLOT_EXPIRED)) == step
     }
 
+    /// What a kernel stores in SLOT_VIOLATED for `step`: its low word with
+    /// VIOLATED_STAMP set, which no zeroed word equals.
+    fn violation(step: u64) -> i32 {
+        (step as u32 | constants::VIOLATED_STAMP as u32) as i32
+    }
+
+    /// Whether a kernel found a state the protocol never reaches while
+    /// `step` waited on lane `lane`: it stored the step's low word as the
+    /// lane's SLOT_VIOLATED (`streaming_land_await`), which nothing else
+    /// writes. Read once the device is past the step, where it panics.
+    pub(crate) fn violated(&self, step: u64, lane: u64) -> bool {
+        self.load(step, lane, constants::SLOT_VIOLATED) == Self::violation(step)
+    }
+
+    /// Store `step` violated on lane `lane`, as a kernel does: for a test
+    /// that plays the device.
+    #[cfg(test)]
+    pub(crate) fn violate(&self, step: u64, lane: u64) {
+        self.store(step, lane, constants::SLOT_VIOLATED, Self::violation(step));
+    }
+
     /// End `step`'s wait on lane `lane` on its still pulse, as its kernel
     /// does (`streaming_await_slot`): for a test that plays the device.
     #[cfg(test)]
@@ -165,22 +188,14 @@ mod tests {
     //! in the interpreter over every state a lane can hold.
     use super::*;
     use seismic::{BackendName, Devices, Element, Tensor};
-    use seismic_lang::checked::{CheckedModule, SourceFile};
+    use seismic_lang::checked::CheckedModule;
     use seismic_lang::entry::ElementBindings;
     use seismic_lang::interp::{Arg, Interpreter, OutcomeValue, TensorData};
     use seismic_lang::reference_math::ReferenceScalar;
     use seismic_lang::types::DType;
 
     fn module() -> CheckedModule {
-        let mut sources = seismic_std::sources();
-        for (path, text) in [
-            ("routed.seismic", include_str!("../../../kernels/kernels/routed.seismic")),
-            ("streaming_words.seismic", include_str!("../../../kernels/kernels/streaming_words.seismic")),
-            ("functions.seismic", include_str!("../../../kernels/kernels/functions.seismic")),
-        ] {
-            sources.push(SourceFile { path: path.into(), text: text.into() });
-        }
-        crate::test_support::check_kernels(sources)
+        crate::test_support::check_kernels()
     }
 
     /// `slot_answered` of slot 0 of a one-slot table holding `request` and
@@ -209,7 +224,7 @@ mod tests {
         let module = module();
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
         let table = SlotTable::file(1, 1);
-        let slots = ExchangeTable::new(Tensor::shared(&device, Element::i32(), &[table.words()]).unwrap(), table, &Pulse::new()).unwrap();
+        let slots = ExchangeTable::new(Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(), table, &Pulse::new()).unwrap();
         let q = (7u64 << 32) | 5;
         let states = [0, q - 1, q, q + 1, q | FAILED, (q - 1) | FAILED, (q + 1) | FAILED];
         for &request in &states[..4] {
@@ -228,8 +243,8 @@ mod tests {
     fn an_answer_only_moves_forward() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
         let table = SlotTable::scratch(2, 2);
-        let slots = ExchangeTable::new(Tensor::shared(&device, Element::i32(), &[table.words()]).unwrap(), table, &Pulse::new()).unwrap();
-        let lane = constants::SCRATCH_ROUND;
+        let slots = ExchangeTable::new(Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(), table, &Pulse::new()).unwrap();
+        let lane = constants::ROUND_LANE(0);
         slots.request(5, lane);
         assert!(!slots.answered(5, lane));
         assert!(slots.answered(5, 0), "the request's lane is not requested");
@@ -253,7 +268,7 @@ mod tests {
     fn a_table_pulses_from_its_making() {
         let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
         let table = SlotTable::scratch(3, 2);
-        let slots = ExchangeTable::new(Tensor::shared(&device, Element::i32(), &[table.words()]).unwrap(), table, &Pulse::new()).unwrap();
+        let slots = ExchangeTable::new(Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(), table, &Pulse::new()).unwrap();
         let beats = || {
             (0..table.slots())
                 .flat_map(|slot| (0..table.lanes()).map(move |lane| (slot, lane)))

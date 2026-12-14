@@ -25,146 +25,40 @@ use magnitude_artifacts::{
     TokenId, UnsupportedReason,
 };
 use magnitude_family_common::{
+    binders,
     rotary::{self, Yarn, YarnAmplitude},
-    architecture_keys, HeaderError, Metadata, Tensors,
+    HeaderError, Metadata, Tensors,
 };
 use magnitude_family_contracts::{
-    checked_product, ActivationFunction, Affine, Attention, AttentionGate, Block, BlockAttention,
-    BlockConvolutions, BlockLayout, CandidateCorrector, CandidateSelector, CenteredNorm,
-    ConfidenceHead, CorrectorLayer, DefinitionError, DenseFfn, DraftDefinition, DraftEmbedding,
-    DraftMethod, DynamicConvolution, FamilyError, FeedForwardUp, HeadNorm, HistoryRows,
-    HistorySource, ImportTransform, InputNorm, LayerConvolutions, MarkovHead, ProjectedRows,
-    RowProducer, RowRounding, TokenDomain,
+    checked_product, ActivationFunction, Affine, Attention, AttentionGate, AttentionSinks, Block,
+    BlockAttention, BlockConvolutions, BlockLayout, CandidateCorrector, CandidateSelector,
+    CenteredNorm, ConfidenceHead, CorrectorLayer, DefinitionError, DenseFfn,
+    DraftContextProjection, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask, DraftMethod,
+    DynamicConvolution, FamilyError, FeedForwardUp, GluLimit, HeadNorm, HistoryRows, HistorySource,
+    HyperConnectionMixing, HyperConnections, InputNorm, LayerConvolutions, MarkovHead,
     MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection, OutputRotary,
-    QueryProjection, RmsNorm, Rotary, RotaryLayout, Sublayer, TapPoint,
-    ValueNorm, ValueSource, WeightDescriptor, CORRECTOR_FEATURES,
+    ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, RnnMarkovHead, Rotary,
+    RotaryLayout, RouteNormalization, RowProducer, RowRounding, ScoreFunction, SelectorSoftcapMode,
+    SinkhornInput,
+    Sublayer, TapPoint, TokenDomain, ValueNorm, ValueSource, WeightDescriptor, CORRECTOR_FEATURES,
 };
 use std::{error, fmt};
 
 /// The GGUF architecture of a DFlash-family block drafter.
 pub const ARCHITECTURE: &str = "dflash";
 
-/// Every admitted `dflash.*` key; any other key names a feature this family
-/// does not admit.
-const ADMITTED_KEYS: [&str; 30] = [
-    "block_count",
-    "context_length",
-    "embedding_length",
-    "embedding_scale",
-    "final_logit_softcapping",
-    "feed_forward_length",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-    "attention.layer_norm_rms_epsilon",
-    "attention.sliding_window",
-    "attention.sliding_window_pattern",
-    "attention.causal",
-    "rope.freq_base",
-    "rope.dimension_sections",
-    "rope.scaling.type",
-    "rope.scaling.factor",
-    "rope.scaling.original_context_length",
-    "rope.scaling.yarn_beta_fast",
-    "rope.scaling.yarn_beta_slow",
-    "rope.scaling.yarn_attn_factor",
-    "block_size",
-    "target_layers",
-    "sample_from_anchor",
-    "has_confidence_head",
-    "conv_kernel_size",
-    "conv_group_size",
-    "selector_rank",
-    "selector_top_k",
-];
-
-/// Keys that hold one value per draft layer or a list.
-const ARRAY_KEYS: [&str; 3] = [
-    "target_layers",
-    "attention.sliding_window_pattern",
-    "rope.dimension_sections",
-];
-
-/// The LiLiCorr corrector's metadata namespace and its admitted keys.
+/// The LiLiCorr corrector's metadata namespace.
 const LILICORR: &str = "lilicorr";
-const LILICORR_KEYS: [&str; 8] = [
-    "hidden_size",
-    "candidate_topk",
-    "num_heads",
-    "num_layers",
-    "factor_dim",
-    "mlp_hidden_size",
-    "vector_eps",
-    "logit_scale",
-];
 
 /// The corrector's feature norm epsilon: the reference implementation's
 /// layer norm default (PyTorch `nn.LayerNorm`, llama.cpp `ggml_norm` at
 /// 1e-5); the header does not carry it.
 const CORRECTOR_FEATURE_EPSILON: f64 = 1e-5;
 
-/// The corrector's draft-wide roles, stored as `lilicorr.<role>.<part>`.
-const LILICORR_ROLES: [&str; 12] = [
-    "token_proj",
-    "pass_hidden_proj",
-    "context_proj",
-    "slot_embedding",
-    "rank_embedding",
-    "attention_bias",
-    "output_norm",
-    "anchor_norm",
-    "factor_input_proj",
-    "out_head",
-    "in_head",
-    "anchor_out_head",
-];
-
 const MASK_TOKEN: &str = "tokenizer.ggml.mask_token_id";
 
 /// The declaration of the draft's block attention, which is never inferred.
 const CAUSALITY: &str = "dflash.attention.causal";
-
-/// Draft-wide roles. Reduced vocabulary (`d2t`) is not admitted.
-const GLOBAL_ROLES: [&str; 15] = [
-    "output.weight",
-    "output.scale",
-    "fc.weight",
-    "fc.scale",
-    "enc.output_norm.weight",
-    "output_norm.weight",
-    "token_embd.weight",
-    "markov_w1.weight",
-    "markov_w2.weight",
-    "markov_w2.scale",
-    "conf_proj.weight",
-    "conf_proj.bias",
-    "selector_hidden.weight",
-    "selector_predecessor.weight",
-    "selector_successor.weight",
-];
-
-/// Per-block roles, each stored as `blk.N.<role>.<part>` with a `weight`,
-/// an NVFP4 `scale` or (a corrector layer's) a `bias` part.
-const BLOCK_ROLES: [&str; 14] = [
-    "attn_norm",
-    "attn_q",
-    "attn_k",
-    "attn_v",
-    "attn_q_norm",
-    "attn_k_norm",
-    "attn_output",
-    "attn_sinks",
-    "ffn_norm",
-    "ffn_gate",
-    "ffn_up",
-    "ffn_down",
-    "attn_conv_proj",
-    "ffn_conv_proj",
-];
-
-/// DFlash2's per-layer convolution bases, stored without a `.weight` suffix.
-const BLOCK_PARAMETERS: [&str; 2] = ["attn_conv_base", "ffn_conv_base"];
 
 /// Failure to recognize or interpret a `dflash` draft.
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +81,8 @@ pub enum Error {
     },
     /// Metadata that is well typed but outside the admitted geometry.
     Geometry(String),
+    /// A metadata array whose payload doesn't read or decode.
+    Payload(String),
     /// The draft disagrees with its target's definition.
     Target(String),
     MissingWeight(String),
@@ -218,6 +114,7 @@ impl fmt::Display for Error {
                 write!(formatter, "draft metadata {key:?} must be {expected}")
             }
             Self::Geometry(message) => write!(formatter, "draft geometry: {message}"),
+            Self::Payload(message) => formatter.write_str(message),
             Self::Target(message) => write!(formatter, "draft and target disagree: {message}"),
             Self::MissingWeight(name) => write!(formatter, "missing draft weight {name:?}"),
             Self::WeightShape {
@@ -241,7 +138,7 @@ impl Error {
     /// outside what drafting admits, does not fit the target it was bound
     /// to; one that omits a key it needs names that key (its attention
     /// causality is one a published file may predate); one missing a weight
-    /// it needs is `Unreadable`.
+    /// it needs, or whose metadata payload doesn't read, is `Unreadable`.
     pub fn reasons(&self) -> Vec<UnsupportedReason> {
         match self {
             Self::Architecture(architecture) => vec![UnsupportedReason::Architecture {
@@ -272,7 +169,7 @@ impl Error {
                 key,
                 expected: PRESENT,
             } => vec![UnsupportedReason::MissingMetadata { key: key.clone() }],
-            Self::MissingWeight(_) => vec![UnsupportedReason::Unreadable],
+            Self::MissingWeight(_) | Self::Payload(_) => vec![UnsupportedReason::Unreadable],
             Self::Metadata { key, .. } => {
                 vec![UnsupportedReason::UnrecognizedMetadata { key: key.clone() }]
             }
@@ -310,110 +207,33 @@ impl From<HeaderError> for Error {
                 tensors,
             },
             HeaderError::Definition(error) => Self::Definition(error),
+            HeaderError::RopeScaling(kind) => Self::RopeScaling(kind),
             error @ (HeaderError::NotMatrix { .. }
             | HeaderError::CompanionScale { .. }
+            | HeaderError::OperandRecipe { .. }
             | HeaderError::Rotary { .. }
             | HeaderError::Yarn) => Self::Geometry(error.to_string()),
+            error @ HeaderError::Payload { .. } => Self::Payload(error.to_string()),
         }
     }
 }
 
-fn is_index(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// Whether `name` is a tensor role of a `dflash` draft. Which roles a draft
-/// binds is decided when it is inspected; this admits role names only.
-fn known_role(name: &str) -> bool {
-    if GLOBAL_ROLES.contains(&name) {
-        return true;
-    }
-    let part = |role: &str, roles: &[&str]| {
-        role.rsplit_once('.').is_some_and(|(role, suffix)| {
-            roles.contains(&role) && matches!(suffix, "weight" | "scale" | "bias")
-        })
-    };
-    if let Some(role) = name.strip_prefix("lilicorr.") {
-        return part(role, &LILICORR_ROLES)
-            || role
-                .strip_prefix("layers.")
-                .and_then(|rest| rest.split_once('.'))
-                .is_some_and(|(index, role)| {
-                    is_index(index) && matches!(role, "attn.in_proj.weight" | "attn.in_proj.bias")
-                });
-    }
-    name.strip_prefix("blk.")
-        .and_then(|rest| rest.split_once('.'))
-        .is_some_and(|(index, role)| {
-            is_index(index) && (BLOCK_PARAMETERS.contains(&role) || part(role, &BLOCK_ROLES))
-        })
-}
-
-/// Recognize a `dflash` draft from metadata keys and tensor role names,
-/// without interpreting geometry. No target family claims this
-/// architecture, and this family claims nothing else.
+/// Recognize a `dflash` draft from its declared architecture, without
+/// interpreting geometry. No target family claims this architecture, and this
+/// family claims nothing else.
 pub fn recognize(directory: &Directory) -> Result<(), Error> {
     match directory
         .value("general.architecture")
         .and_then(Value::string)
     {
-        Some(ARCHITECTURE) => {}
-        architecture => return Err(Error::Architecture(architecture.map(str::to_owned))),
-    }
-    let mut metadata = Vec::new();
-    for (key, entry) in architecture_keys(directory, ARCHITECTURE) {
-        if !ADMITTED_KEYS.contains(&key) {
-            metadata.push(entry.name.clone());
-        } else if key != "attention.causal"
-            && matches!(entry.value, Value::Array(_)) != ARRAY_KEYS.contains(&key)
-        {
-            return Err(Error::Metadata {
-                key: entry.name.clone(),
-                expected: "of its admitted arity",
-            });
-        }
-    }
-    // The corrector's keys are scalars of its own namespace.
-    for (key, entry) in architecture_keys(directory, LILICORR) {
-        if !LILICORR_KEYS.contains(&key) {
-            metadata.push(entry.name.clone());
-        } else if matches!(entry.value, Value::Array(_)) {
-            return Err(Error::Metadata {
-                key: entry.name.clone(),
-                expected: "of its admitted arity",
-            });
-        }
-    }
-    let tensors = directory
-        .tensors
-        .iter()
-        .filter(|tensor| !known_role(&tensor.name))
-        .map(|tensor| tensor.name.clone())
-        .collect::<Vec<_>>();
-    if metadata.is_empty() && tensors.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::Unadmitted { metadata, tensors })
+        Some(ARCHITECTURE) => Ok(()),
+        architecture => Err(Error::Architecture(architecture.map(str::to_owned))),
     }
 }
 
 /// Whether the family claims `directory` as a draft component.
 pub fn recognizes(directory: &Directory) -> bool {
     recognize(directory).is_ok()
-}
-
-/// A parameter vector stored as `[n]` or as a `[1, n]` matrix.
-fn bind_vector(
-    tensors: &mut Tensors,
-    name: &str,
-    width: u64,
-) -> Result<WeightDescriptor, HeaderError> {
-    match tensors.shape(name)? {
-        [1, columns] if *columns == width => {
-            tensors.bind_transformed(name, &[1, width], vec![ImportTransform::Flatten])
-        }
-        _ => tensors.bind(name, &[width]),
-    }
 }
 
 /// The draft's rotary table. Pairs are `(p, p + W/2)` over the whole head
@@ -432,14 +252,16 @@ fn rotary_table(m: &Metadata, width: u64) -> Result<Rotary, Error> {
                 "rotary sections {sections:?} other than one text axis over the head"
             )));
         }
-        if m.optional_string("rope.scaling.type")?.is_some() {
+        if m.optional_string("rope.scaling.type")?
+            .is_some_and(|scaling| scaling != "none")
+        {
             return Err(Error::Geometry(
                 "a draft's rotary is either sectioned or scaled".into(),
             ));
         }
     }
     match m.optional_string("rope.scaling.type")? {
-        None => Ok(rotary::table(width, width, base)?),
+        None | Some("none") => Ok(rotary::table(width, width, base)?),
         Some("yarn") => {
             // The drafts' YaRN scales its amplitude by YaRN's mscale, under
             // the header's multiplier; only the neutral multiplier is
@@ -476,9 +298,9 @@ pub fn inspect(
     layer_entry: &dyn Fn(u64) -> Result<TapPoint, FamilyError>,
 ) -> Result<DraftDefinition, Error> {
     recognize(directory)?;
-    let m = Metadata::new(directory, ARCHITECTURE, &ADMITTED_KEYS)?;
+    let m = Metadata::new(directory, ARCHITECTURE);
     let decoder = &target.decoder;
-    let block_count = m.integer("block_count")?;
+    let block_count = m.bounded_block_count("block_count")?;
     // The longest sequence the draft was trained on: no layer reads further
     // back than it (a full layer's history is a window of that length).
     let context_length = m.integer("context_length")?;
@@ -495,33 +317,35 @@ pub fn inspect(
             decoder.hidden
         )));
     }
-    if m.integer("attention.value_length")? != width {
-        return Err(Error::Geometry(
-            "value head width differs from key head width".into(),
-        ));
-    }
+    let single_pass_mhc = m.optional_flag("hyper_connection.single_pass")? == Some(true);
+    m.invariant_count(
+        "attention.value_length",
+        width,
+        "equal to attention.key_length",
+    )?;
+    let _ = m.vocab_size(decoder.vocabulary)?;
     if !width.is_multiple_of(2) || block_size < 2 {
         return Err(Error::Geometry(
             "draft heads need an even width and blocks two slots".into(),
         ));
     }
-    // Each layer binds distinct stored weights; reject impossible counts
-    // before allocating from untrusted metadata.
-    if block_count > directory.tensors.len() as u64 {
-        return Err(Error::Geometry(
-            "block count exceeds the stored weight roles".into(),
-        ));
+    if !single_pass_mhc {
+        if let Some(rope_dims) = m.optional_integer("rope.dimension_count")? {
+            if rope_dims != width {
+                return Err(Error::Geometry(format!(
+                    "draft rope.dimension_count ({rope_dims}) differs from head width ({width})"
+                )));
+            }
+        }
     }
-    let mask_token = directory
-        .value(MASK_TOKEN)
-        .and_then(Value::unsigned)
-        .and_then(|token| u32::try_from(token).ok())
-        .filter(|token| u64::from(*token) < decoder.vocabulary)
-        .map(TokenId)
-        .ok_or_else(|| Error::Metadata {
-            key: MASK_TOKEN.into(),
-            expected: "a token of the target's vocabulary",
-        })?;
+    if let Some(unpadded) = m.optional_integer("vocab_size_unpadded")? {
+        if unpadded != decoder.active_vocabulary() {
+            return Err(Error::Target(format!(
+                "draft vocab_size_unpadded ({unpadded}) differs from target active vocabulary ({})",
+                decoder.active_vocabulary()
+            )));
+        }
+    }
 
     let taps = m
         .counts("target_layers")?
@@ -532,93 +356,158 @@ pub fn inspect(
         return Err(Error::Geometry("draft taps no target layer".into()));
     }
 
-    let (domains, block_attention): (Vec<_>, Vec<_>) =
-        layer_attention(&m, block_count, context_length)?.into_iter().unzip();
-    let rotary = rotary_table(&m, width)?;
-    let query_rows = product(&[heads, width])?;
-    let key_rows = product(&[kv_heads, width])?;
     let rms = |weight: WeightDescriptor| RmsNorm { weight, epsilon };
 
     // Projections and tables carry their NVFP4 second-level scale (`X.scale`
     // beside `X.weight`, `[1]` F32) when the file stores one.
-    let mut binder = Tensors::new(directory);
-    let fusion = binder.bind_scaled(
-        "fc.weight",
-        &[hidden, product(&[taps.len() as u64, hidden])?],
-    )?;
-    let fusion_norm = rms(binder.bind_scaled("enc.output_norm.weight", &[hidden])?);
-    let output_norm = rms(binder.bind_scaled("output_norm.weight", &[hidden])?);
+    let mut binder = Tensors::new(&m)?;
+    let mask = if binder.contains("mask_embd.weight") {
+        DraftMask::Learned(binder.bind("mask_embd.weight", &[hidden])?)
+    } else {
+        let mask_token = directory
+            .value(MASK_TOKEN)
+            .and_then(Value::unsigned)
+            .and_then(|token| u32::try_from(token).ok())
+            .filter(|token| u64::from(*token) < decoder.vocabulary)
+            .map(TokenId)
+            .ok_or_else(|| Error::Metadata {
+                key: MASK_TOKEN.into(),
+                expected: "a token of the target's vocabulary",
+            })?;
+        DraftMask::Token(mask_token)
+    };
+    let rnn_markov = binder.contains("markov_rnn_proj.weight");
+    let fusion = if binder.contains("fuse_weight.weight") {
+        let outputs = block_count + u64::from(rnn_markov);
+        let weights = binder.bind("fuse_weight.weight", &[outputs, taps.len() as u64])?;
+        let mut norms = Vec::with_capacity(outputs as usize);
+        for index in 0..block_count {
+            norms.push(rms(binder.bind(&format!("blk.{index}.dflare_norm.weight"), &[hidden])?));
+        }
+        if rnn_markov {
+            norms.push(rms(binder.bind("markov_dflare_norm.weight", &[hidden])?));
+        }
+        DraftFusion::SoftmaxMix { weights, norms }
+    } else {
+        DraftFusion::Linear {
+            projection: binder.bind(
+                "fc.weight",
+                &[hidden, product(&[taps.len() as u64, hidden])?],
+            )?,
+            norm: rms(binder.bind("enc.output_norm.weight", &[hidden])?),
+        }
+    };
+    let output_norm = rms(binder.bind("output_norm.weight", &[hidden])?);
     let embedding = if binder.contains("token_embd.weight") {
-        DraftEmbedding::Own(binder.bind_scaled("token_embd.weight", &[decoder.vocabulary, hidden])?)
+        DraftEmbedding::Own(binder.bind("token_embd.weight", &[decoder.vocabulary, hidden])?)
     } else {
         DraftEmbedding::Target
     };
     let output = if binder.contains("output.weight") {
-        Some(binder.bind_scaled("output.weight", &[decoder.vocabulary, hidden])?)
+        Some(binder.bind("output.weight", &[decoder.vocabulary, hidden])?)
     } else {
         None
     };
-    let blocks = domains
-        .into_iter()
-        .enumerate()
-        .map(|(index, domain)| {
-            let role = |role: &str| format!("blk.{index}.{role}.weight");
-            let sinks = role("attn_sinks");
-            let sinks = if binder.contains(&sinks) {
-                Some(bind_vector(&mut binder, &sinks, heads)?)
-            } else {
-                None
-            };
-            let mut weight = |name: &str, shape: &[u64]| binder.bind_scaled(&role(name), shape);
-            let attention = Attention {
-                heads,
-                kv_heads,
-                width,
-                query: QueryProjection::Full(weight("attn_q", &[query_rows, hidden])?),
-                gate: AttentionGate::None,
-                query_norm: HeadNorm::Rms(rms(weight("attn_q_norm", &[width])?)),
-                history: vec![HistorySource::visible(HistoryRows::Own(
-                    RowProducer::Projected(ProjectedRows {
-                        key: weight("attn_k", &[key_rows, hidden])?,
-                        value: ValueSource::Projected(weight("attn_v", &[key_rows, hidden])?),
-                        key_norm: HeadNorm::Rms(rms(weight("attn_k_norm", &[width])?)),
-                        value_norm: ValueNorm::None,
-                        domain,
-                        rounding: RowRounding::None,
-                    }),
-                ))],
-                rotary: rotary.clone(),
-                scale: 1.0 / (width as f64).sqrt(),
-                media_rows: MediaRowAttention::Causal,
-                sinks,
-                output: OutputProjection::Full(weight("attn_output", &[hidden, query_rows])?),
-            };
-            let feed_forward = DenseFfn {
-                intermediate,
-                up: FeedForwardUp::Gated {
-                    activation: ActivationFunction::Silu,
-                    limit: None,
-                    gate: weight("ffn_gate", &[intermediate, hidden])?,
-                    up: weight("ffn_up", &[intermediate, hidden])?,
-                },
-                down: weight("ffn_down", &[hidden, intermediate])?,
-            };
-            Ok(Block {
-                sublayers: vec![
-                    Sublayer {
-                        input: InputNorm::Rms(rms(weight("attn_norm", &[hidden])?)),
-                        op: Operator::Attention(Box::new(attention)),
-                        output: OutputForm::Residual,
+    let has_context_projections = binder.contains("blk.0.attn_k_ctx.weight");
+    let mut context_projections = has_context_projections
+        .then(|| Vec::with_capacity(block_count as usize));
+    let (residual, blocks, block_attention) = if single_pass_mhc {
+        deepseek41_dspark_blocks(
+            &m,
+            &mut binder,
+            block_count,
+            hidden,
+            heads,
+            kv_heads,
+            width,
+            epsilon,
+        )?
+    } else {
+        let (domains, block_attention): (Vec<_>, Vec<_>) =
+            layer_attention(&m, block_count, context_length, false)?
+                .into_iter()
+                .unzip();
+        let rotary = rotary_table(&m, width)?;
+        let query_rows = product(&[heads, width])?;
+        let key_rows = product(&[kv_heads, width])?;
+        let blocks = domains
+            .into_iter()
+            .enumerate()
+            .map(|(index, domain)| {
+                let role = |role: &str| format!("blk.{index}.{role}.weight");
+                let sinks = role("attn_sinks");
+                let sinks = if binder.contains(&sinks) {
+                    AttentionSinks::Static(binder.bind(&sinks, &[heads])?)
+                } else {
+                    AttentionSinks::None
+                };
+                let mut weight = |name: &str, shape: &[u64]| binder.bind(&role(name), shape);
+                let attention = Attention {
+                    heads,
+                    kv_heads,
+                    width,
+                    query: QueryProjection::Full(weight("attn_q", &[query_rows, hidden])?),
+                    query_keys: QueryKeys::Direct,
+                    gate: AttentionGate::None,
+                    query_norm: HeadNorm::Rms(rms(weight("attn_q_norm", &[width])?)),
+                    history: vec![HistorySource::visible(HistoryRows::Own(
+                        RowProducer::Projected(ProjectedRows {
+                            key: weight("attn_k", &[key_rows, hidden])?,
+                            value: ValueSource::Projected(weight("attn_v", &[key_rows, hidden])?),
+                            key_conv: None,
+                            value_conv: None,
+                            key_norm: HeadNorm::Rms(rms(weight("attn_k_norm", &[width])?)),
+                            value_norm: ValueNorm::None,
+                            domain,
+                            rounding: RowRounding::None,
+                        }),
+                    ))],
+                    rotary: rotary.clone(),
+                    relative_bias: None,
+                    log_scale: None,
+                    scale: 1.0 / (width as f64).sqrt(),
+                    media_rows: MediaRowAttention::Causal,
+                    sinks,
+                    output: OutputProjection::Full(weight("attn_output", &[hidden, query_rows])?),
+                };
+                if let Some(projections) = &mut context_projections {
+                    projections.push(DraftContextProjection {
+                        key: weight("attn_k_ctx", &[key_rows, hidden])?,
+                        value: weight("attn_v_ctx", &[key_rows, hidden])?,
+                        key_norm: HeadNorm::Rms(rms(weight("attn_k_norm_ctx", &[width])?)),
+                    });
+                }
+                let feed_forward = DenseFfn {
+                    intermediate,
+                    up: FeedForwardUp::Gated {
+                        activation: ActivationFunction::Silu,
+                        limit: None,
+                        gate: weight("ffn_gate", &[intermediate, hidden])?,
+                        up: weight("ffn_up", &[intermediate, hidden])?,
                     },
-                    Sublayer {
-                        input: InputNorm::Rms(rms(weight("ffn_norm", &[hidden])?)),
-                        op: Operator::DenseFfn(Box::new(feed_forward)),
-                        output: OutputForm::Residual,
-                    },
-                ],
+                    down: weight("ffn_down", &[hidden, intermediate])?,
+                };
+                Ok(Block {
+                    sublayers: vec![
+                        Sublayer {
+                            input: InputNorm::Rms(rms(weight("attn_norm", &[hidden])?)),
+                            op: Operator::Attention(Box::new(attention)),
+                            post_conv: None,
+                            output: OutputForm::Residual,
+                        },
+                        Sublayer {
+                            input: InputNorm::Rms(rms(weight("ffn_norm", &[hidden])?)),
+                            op: Operator::DenseFfn(Box::new(feed_forward)),
+                            post_conv: None,
+                            output: OutputForm::Residual,
+                        },
+                    ],
+                    transition: None,
+                })
             })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+            .collect::<Result<Vec<_>, Error>>()?;
+        (ResidualForm::Single, blocks, block_attention)
+    };
 
     let convolutions = block_convolutions(&m, &mut binder, hidden, block_count)?;
     let dspark = binder.contains("markov_w1.weight");
@@ -634,12 +523,13 @@ pub fn inspect(
     }
     // A selector-less header may still declare an empty selector.
     if !dflash2
-        && ["selector_rank", "selector_top_k"]
+        && (["selector_rank", "selector_top_k"]
             .into_iter()
             .map(|key| m.optional_count(key))
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .any(|value| value.is_some_and(|value| value != 0))
+            || m.optional_string("selector_softcap_mode")?.is_some())
     {
         return Err(Error::Geometry(
             "candidate selector metadata without the selector roles".into(),
@@ -652,6 +542,12 @@ pub fn inspect(
         return Err(Error::Geometry(
             "DFlash2 and LiLiCorr drafts propose from their mask slots without a confidence head"
                 .into(),
+        ));
+    }
+    let declared_markov_rank = m.optional_integer("markov_rank")?;
+    if !dspark && declared_markov_rank.is_some() {
+        return Err(Error::Geometry(
+            "markov_rank metadata without a Markov head".into(),
         ));
     }
     let method = if dflash2 {
@@ -680,20 +576,63 @@ pub fn inspect(
             .and_then(|tensor| tensor.shape.get(1).copied())
             .filter(|rank| *rank > 0)
             .ok_or_else(|| Error::Geometry("Markov embedding has no rank".into()))?;
-        let table = [decoder.vocabulary, rank];
-        let markov = MarkovHead {
-            rank,
-            embedding: binder.bind_scaled("markov_w1.weight", &table)?,
-            projection: binder.bind_scaled("markov_w2.weight", &table)?,
-        };
-        if m.optional_flag("has_confidence_head")? == Some(false) {
-            return Err(Error::Geometry(
-                "a DSpark draft without its confidence head is not admitted".into(),
-            ));
+        if let Some(declared) = declared_markov_rank {
+            if declared != rank {
+                return Err(Error::Geometry(format!(
+                    "markov_rank ({declared}) differs from markov_w1.weight width ({rank})"
+                )));
+            }
         }
-        let confidence = ConfidenceHead {
-            weight: bind_vector(&mut binder, "conf_proj.weight", hidden + rank)?,
-            bias: bind_vector(&mut binder, "conf_proj.bias", 1)?,
+        let table = [decoder.vocabulary, rank];
+        let markov = if rnn_markov {
+            let rnn_out = product(&[3, rank])?;
+            let rnn_in = product(&[2, rank])?
+                .checked_add(product(&[2, hidden])?)
+                .ok_or_else(|| Error::Geometry("Markov RNN input width overflows".into()))?;
+            MarkovHead::RnnHidden(RnnMarkovHead {
+                rank,
+                embedding: binder.bind("markov_w1.weight", &table)?,
+                rnn_proj: Affine {
+                    weight: binder.bind("markov_rnn_proj.weight", &[rnn_out, rnn_in])?,
+                    bias: binder.bind("markov_rnn_proj.bias", &[rnn_out])?,
+                },
+                hidden_out: Affine {
+                    weight: binder.bind("markov_hidden_out.weight", &[hidden, rank])?,
+                    bias: binder.bind("markov_hidden_out.bias", &[hidden])?,
+                },
+            })
+        } else {
+            MarkovHead::Bilinear {
+                rank,
+                embedding: binder.bind("markov_w1.weight", &table)?,
+                projection: binder.bind("markov_w2.weight", &table)?,
+            }
+        };
+        let has_conf_flag = m.optional_flag("has_confidence_head")?;
+        let confidence = if binder.contains("conf_proj.weight") {
+            if has_conf_flag == Some(false) {
+                return Err(Error::Geometry(
+                    "a DSpark draft without its confidence head is not admitted".into(),
+                ));
+            }
+            Some(ConfidenceHead {
+                weight: binder.bind("conf_proj.weight", &[hidden + rank])?,
+                bias: if binder.contains("conf_proj.bias") {
+                    Some(binder.bind("conf_proj.bias", &[1])?)
+                } else {
+                    None
+                },
+            })
+        } else {
+            if has_conf_flag == Some(true) {
+                return Err(Error::MissingWeight("conf_proj.weight".into()));
+            }
+            if !rnn_markov && has_conf_flag == Some(false) {
+                return Err(Error::Geometry(
+                    "a DSpark draft without its confidence head is not admitted".into(),
+                ));
+            }
+            None
         };
         DraftMethod::DSpark { markov, confidence }
     } else {
@@ -716,19 +655,21 @@ pub fn inspect(
         method,
         taps,
         fusion,
-        fusion_norm,
         embedding,
         output,
         embedding_scale: m.optional_positive_number("embedding_scale")?.unwrap_or(1.0),
+        residual,
         blocks,
         block_attention,
+        context_projections,
         convolutions,
         output_norm,
         logit_softcap: m.optional_number("final_logit_softcapping")?.filter(|cap| *cap != 0.0),
         block_size,
-        mask_token,
+        mask,
         layout,
     };
+    m.finish()?;
     draft
         .validate(decoder, target.inputs.coordinate_axes)
         .map_err(Error::Definition)?;
@@ -768,7 +709,7 @@ fn block_convolutions(
                         &format!("blk.{index}.{name}_conv_base"),
                         &[2, kernel, hidden],
                     )?,
-                    projection: binder.bind_scaled(
+                    projection: binder.bind(
                         &format!("blk.{index}.{name}_conv_proj.weight"),
                         &[coefficients, hidden],
                     )?,
@@ -796,6 +737,16 @@ fn candidate_selector(
 ) -> Result<CandidateSelector, Error> {
     let rank = m.integer("selector_rank")?;
     let top_k = m.integer("selector_top_k")?;
+    let softcap_mode = match m.optional_string("selector_softcap_mode")? {
+        None | Some("before_correction") => SelectorSoftcapMode::BeforeCorrection,
+        Some("after_correction") => SelectorSoftcapMode::AfterCorrection,
+        Some(_) => {
+            return Err(Error::Metadata {
+                key: m.key("selector_softcap_mode"),
+                expected: "\"before_correction\" or \"after_correction\"",
+            });
+        }
+    };
     if rank == 0 || top_k == 0 || top_k > vocabulary {
         return Err(Error::Geometry("candidate selector geometry".into()));
     }
@@ -803,9 +754,10 @@ fn candidate_selector(
     Ok(CandidateSelector {
         rank,
         top_k,
-        hidden: binder.bind_scaled("selector_hidden.weight", &[rank, hidden])?,
-        predecessor: binder.bind_scaled("selector_predecessor.weight", &codebook)?,
-        successor: binder.bind_scaled("selector_successor.weight", &codebook)?,
+        softcap_mode,
+        hidden: binder.bind("selector_hidden.weight", &[rank, hidden])?,
+        predecessor: binder.bind("selector_predecessor.weight", &codebook)?,
+        successor: binder.bind("selector_successor.weight", &codebook)?,
     })
 }
 
@@ -824,24 +776,23 @@ fn candidate_corrector(
     block_size: u64,
     epsilon: f64,
 ) -> Result<CandidateCorrector, Error> {
-    let m = Metadata::new(directory, LILICORR, &LILICORR_KEYS)?;
+    let m = Metadata::new(directory, LILICORR);
     let width = m.integer("hidden_size")?;
     let top_k = m.integer("candidate_topk")?;
     let heads = m.integer("num_heads")?;
-    let layers = m.integer("num_layers")?;
+    let layers = m.bounded_block_count("num_layers")?;
     let factor = m.integer("factor_dim")?;
     let mlp = m.integer("mlp_hidden_size")?;
     let vector_epsilon = m.positive_number("vector_eps")?;
     let logit_scale = m.positive_number("logit_scale")?;
+    m.finish()?;
     if width == 0
         || top_k == 0
         || heads == 0
         || !width.is_multiple_of(heads)
-        || layers == 0
         || factor == 0
         || mlp == 0
         || block_size < 2
-        || layers > directory.tensors.len() as u64
     {
         return Err(Error::Geometry("corrector geometry".into()));
     }
@@ -853,8 +804,8 @@ fn candidate_corrector(
                       inputs: u64|
      -> Result<Affine, Error> {
         Ok(Affine {
-            weight: binder.bind_scaled(&format!("{stem}.weight"), &[outputs, inputs])?,
-            bias: bind_vector(binder, &format!("{stem}.bias"), outputs)?,
+            weight: binder.bind(&format!("{stem}.weight"), &[outputs, inputs])?,
+            bias: binder.bind(&format!("{stem}.bias"), &[outputs])?,
         })
     };
     let rms = |weight| RmsNorm { weight, epsilon };
@@ -867,15 +818,13 @@ fn candidate_corrector(
     let context = affine(binder, "lilicorr.context_proj", width, hidden)?;
     let features = block_count + layers;
     let feature_norm = CenteredNorm {
-        weight: bind_vector(
-            binder,
+        weight: binder.bind(
             &format!("blk.{features}.ffn_norm.weight"),
-            CORRECTOR_FEATURES,
+            &[CORRECTOR_FEATURES],
         )?,
-        bias: bind_vector(
-            binder,
+        bias: binder.bind(
             &format!("blk.{features}.ffn_norm.bias"),
-            CORRECTOR_FEATURES,
+            &[CORRECTOR_FEATURES],
         )?,
         epsilon: CORRECTOR_FEATURE_EPSILON,
     };
@@ -893,11 +842,7 @@ fn candidate_corrector(
         .map(|index| {
             let block = block_count + index;
             Ok(CorrectorLayer {
-                attention_norm: rms(bind_vector(
-                    binder,
-                    &format!("blk.{block}.attn_norm.weight"),
-                    width,
-                )?),
+                attention_norm: rms(binder.bind(&format!("blk.{block}.attn_norm.weight"), &[width])?),
                 attention_input: affine(
                     binder,
                     &format!("lilicorr.layers.{index}.attn.in_proj"),
@@ -910,11 +855,7 @@ fn candidate_corrector(
                     width,
                     width,
                 )?,
-                mlp_norm: rms(bind_vector(
-                    binder,
-                    &format!("blk.{block}.ffn_norm.weight"),
-                    width,
-                )?),
+                mlp_norm: rms(binder.bind(&format!("blk.{block}.ffn_norm.weight"), &[width])?),
                 up: affine(binder, &format!("blk.{block}.ffn_up"), mlp, width)?,
                 down: affine(binder, &format!("blk.{block}.ffn_down"), width, mlp)?,
             })
@@ -935,8 +876,8 @@ fn candidate_corrector(
         rank_embedding,
         attention_bias,
         layers: corrector_layers,
-        output_norm: rms(bind_vector(binder, "lilicorr.output_norm.weight", width)?),
-        anchor_norm: rms(bind_vector(binder, "lilicorr.anchor_norm.weight", width)?),
+        output_norm: rms(binder.bind("lilicorr.output_norm.weight", &[width])?),
+        anchor_norm: rms(binder.bind("lilicorr.anchor_norm.weight", &[width])?),
         factor_input: affine(
             binder,
             "lilicorr.factor_input_proj",
@@ -951,6 +892,183 @@ fn candidate_corrector(
     })
 }
 
+/// DeepSeek V4.1 DSpark blocks (`dflash.hyper_connection.single_pass = true`):
+/// 4-stream single-pass Sinkhorn mHC, window-only MLA attention (trailing
+/// adjacent rotary with inverse output rotation), and sqrt-softplus MoE with a
+/// shared expert and SwiGLU clamps. Shares its operator binders with
+/// `deepseek41`.
+#[allow(clippy::too_many_arguments)]
+fn deepseek41_dspark_blocks(
+    m: &Metadata<'_>,
+    binder: &mut Tensors<'_>,
+    block_count: u64,
+    hidden: u64,
+    heads: u64,
+    kv_heads: u64,
+    width: u64,
+    epsilon: f64,
+) -> Result<(ResidualForm, Vec<Block>, Vec<BlockAttention>), Error> {
+    if kv_heads != 1 {
+        return Err(Error::Geometry(format!(
+            "DeepSeek V4.1 DSpark requires attention.head_count_kv = 1, got {kv_heads}"
+        )));
+    }
+    m.invariant_count(
+        "expert_gating_func",
+        binders::SQRT_SOFTPLUS,
+        "4 (sqrt-softplus)",
+    )?;
+    let ratios = m.counts("attention.compress_ratios")?;
+    if ratios.len() as u64 != block_count || ratios.iter().any(|ratio| *ratio != 0) {
+        return Err(Error::Geometry(format!(
+            "DeepSeek V4.1 DSpark requires {block_count} zero compress_ratios, got {ratios:?}"
+        )));
+    }
+    let streams = m.integer("hyper_connection.count")?;
+    let sinkhorn_iterations = m.integer("hyper_connection.sinkhorn_iterations")?;
+    let hc_epsilon = m.positive_number("hyper_connection.epsilon")?;
+    let residual = ResidualForm::HyperConnections(HyperConnections {
+        streams,
+        mixing: HyperConnectionMixing::Sinkhorn {
+            iterations: sinkhorn_iterations,
+            epsilon: hc_epsilon,
+            norm_epsilon: epsilon,
+            input: SinkhornInput::PreviousSite,
+        },
+    });
+    let window = m.integer("attention.sliding_window")?;
+    let block_attention = match m.value("attention.causal") {
+        // DeepSeek V4.1 DSpark's block rows attend the full block bidirectionally
+        // (`get_dspark_topk_idxs`), and the converter omits `dflash.attention.causal`.
+        None => vec![BlockAttention::Bidirectional; block_count as usize],
+        Some(Value::Scalar(Scalar::Bool(causal))) => vec![
+            if *causal {
+                BlockAttention::Causal
+            } else {
+                BlockAttention::Bidirectional
+            };
+            block_count as usize
+        ],
+        Some(Value::Array(_)) => m
+            .flags("attention.causal", block_count)?
+            .into_iter()
+            .map(|causal| {
+                if causal {
+                    BlockAttention::Causal
+                } else {
+                    BlockAttention::Bidirectional
+                }
+            })
+            .collect(),
+        Some(_) => {
+            return Err(Error::Metadata {
+                key: m.key("attention.causal"),
+                expected: "a BOOL or ARRAY<BOOL> with one entry per layer",
+            })
+        }
+    };
+    let rotated = m.integer("rope.dimension_count")?;
+    let base = m.positive_number("rope.freq_base")?;
+    let rotary = rotary::laid_out(
+        rotated,
+        width,
+        base,
+        binders::DEEPSEEK41_ROTARY_LAYOUT,
+        OutputRotary::Inverse,
+    )?;
+    let attention_form = binders::MlaWindowForm {
+        hidden,
+        heads,
+        width,
+        query_rank: m.integer("attention.q_lora_rank")?,
+        window,
+        groups: m.integer("attention.output_group_count")?,
+        output_rank: m.integer("attention.output_lora_rank")?,
+        epsilon,
+    };
+    let experts = m.integer("expert_count")?;
+    let selected = m.integer("expert_used_count")?;
+    let intermediate = m.integer("expert_feed_forward_length")?;
+    let shared = match m.default_count("expert_shared_count", 0)? {
+        0 => None,
+        count => Some(product(&[count, intermediate])?),
+    };
+    let normalization = match m.flag("expert_weights_norm")? && selected > 1 {
+        true => RouteNormalization::SumPlusEpsilon(binders::ROUTE_EPSILON),
+        false => RouteNormalization::None,
+    };
+    let scale = m.positive_number("expert_weights_scale")?;
+    let clamp = |key: &str| -> Result<Vec<Option<GluLimit>>, Error> {
+        m.uniform_or_layer_numbers(key, block_count)?
+            .into_iter()
+            .map(|limit| match limit == 0.0 {
+                true => Ok(None),
+                false => binders::glu_limit(m, key, limit)
+                    .map(Some)
+                    .map_err(|error| Error::Geometry(error.to_string())),
+            })
+            .collect()
+    };
+    let clamps: Vec<(Option<GluLimit>, Option<GluLimit>)> = clamp("swiglu_clamp_exp")?
+        .into_iter()
+        .zip(clamp("swiglu_clamp_shexp")?)
+        .collect();
+    let mut blocks = Vec::with_capacity(block_count as usize);
+    for layer in 0..block_count {
+        let prefix = format!("blk.{layer}.");
+        let mut bind = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, FamilyError> {
+            binder
+                .bind(&format!("{prefix}{name}"), shape)
+                .map_err(FamilyError::from)
+        };
+        let attention = binders::mla_window_attention(&mut bind, &attention_form, rotary.clone(), None)
+            .map_err(|error| Error::Geometry(error.to_string()))?;
+        let (routed_limit, shared_limit) = clamps[layer as usize];
+        let routed = binders::routed(
+            &mut bind,
+            binders::RoutedForm {
+                experts,
+                selected,
+                intermediate,
+                hidden,
+                shared,
+                score: ScoreFunction::SqrtSoftplus,
+                media_bias: false,
+                normalization,
+                scale,
+                routed_limit,
+                shared_limit,
+            },
+        )
+        .map_err(|error| Error::Geometry(error.to_string()))?;
+        let attn_sublayer = binders::sinkhorn_sited(
+            &mut bind,
+            streams,
+            hidden,
+            epsilon,
+            "attn",
+            "attn_norm",
+            Operator::Attention(Box::new(attention)),
+        )
+        .map_err(|error| Error::Geometry(error.to_string()))?;
+        let ffn_sublayer = binders::sinkhorn_sited(
+            &mut bind,
+            streams,
+            hidden,
+            epsilon,
+            "ffn",
+            "ffn_norm",
+            Operator::RoutedFfn(Box::new(routed)),
+        )
+        .map_err(|error| Error::Geometry(error.to_string()))?;
+        blocks.push(Block {
+            sublayers: vec![attn_sublayer, ffn_sublayer],
+            transition: None,
+        });
+    }
+    Ok((residual, blocks, block_attention))
+}
+
 /// History windows and block causality are independent checkpoint properties.
 /// Causality must be explicit: one BOOL broadcasts, ARRAY<BOOL> names each layer.
 /// A sliding layer reads its declared window; a full layer reads at most the
@@ -960,9 +1078,11 @@ fn layer_attention(
     m: &Metadata<'_>,
     block_count: u64,
     context_length: u64,
+    default_bidirectional: bool,
 ) -> Result<Vec<(TokenDomain, BlockAttention)>, Error> {
     let window = m.optional_integer("attention.sliding_window")?;
     let causal = match m.value("attention.causal") {
+        None if default_bidirectional => vec![false; block_count as usize],
         None => return Err(Error::MissingCausality),
         Some(Value::Scalar(Scalar::Bool(causal))) => vec![*causal; block_count as usize],
         Some(Value::Array(_)) => m.flags("attention.causal", block_count)?,

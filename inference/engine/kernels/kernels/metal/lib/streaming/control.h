@@ -25,16 +25,21 @@
 #define STREAMING_SYSTEM_READ SYSTEM const int *
 #define STREAMING_DEVICE_WORDS device int *
 #define STREAMING_DEVICE_READ device const int *
+#define STREAMING_ATOMIC_WORDS device atomic_int *
 #define STREAMING_THREAD thread
 #define STREAMING_AT(handle, index) ((handle) + (index))
 #define STREAMING_GROUP_PARAM threadgroup int *streaming_group
 #define STREAMING_GROUP(index) streaming_group[index]
 #define STREAMING_GROUP_ADD(index, value) streaming_group_add(&streaming_group[index], value)
-#define STREAMING_RECORDS_READ device const ulong *
 #define STREAMING_RECORDS device const ulong *
 
 typedef uint u32;
 typedef ulong u64;
+
+// `value` % `divisor` of a step counter by the flight depth, and `value` /
+// `divisor` of a byte count by a part size whose quotient is below 2^32.
+inline u64 streaming_modulo(u64 value, u64 divisor) { return value % divisor; }
+inline u32 streaming_narrow_quotient(u64 value, u64 divisor) { return u32(value / divisor); }
 
 namespace streaming {
 
@@ -49,12 +54,20 @@ inline void streaming_system_fence() {
     metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, streaming::system_scope);
 }
 
+inline void streaming_device_fence() {
+    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+}
+
 // A host-shared word as the host last wrote it, and a store the host reads.
 inline int streaming_load(SYSTEM const int *word) {
     return *word;
 }
 
 inline void streaming_store(SYSTEM int *word, int value) {
+    *word = value;
+}
+
+inline void streaming_store_relaxed(SYSTEM int *word, int value) {
     *word = value;
 }
 
@@ -66,8 +79,12 @@ inline int streaming_load_acquire(SYSTEM const int *word) {
     return value;
 }
 
-// One 64-bit access of the u64 at an even word: an acquire load, and a
-// store after a system-scope fence (release).
+// One 64-bit access of the u64 at an even word: a relaxed load, an acquire
+// load, and a store after a system-scope fence (release).
+inline ulong streaming_load_u64(SYSTEM const int *word) {
+    return *reinterpret_cast<SYSTEM const ulong *>(word);
+}
+
 inline ulong streaming_load_u64_acquire(SYSTEM const int *word) {
     const ulong value = *reinterpret_cast<SYSTEM const ulong *>(word);
     streaming_system_fence();
@@ -79,6 +96,10 @@ inline void streaming_store_u64_release(SYSTEM int *word, ulong value) {
     *reinterpret_cast<SYSTEM ulong *>(word) = value;
 }
 
+inline void streaming_acquire_fence() {
+    streaming_system_fence();
+}
+
 inline int streaming_device_load(device const int *word) {
     return *word;
 }
@@ -86,6 +107,28 @@ inline int streaming_device_load(device const int *word) {
 inline void streaming_device_store(device int *word, int value) {
     *word = value;
 }
+
+inline int streaming_atomic_load(device atomic_int *word) {
+    return atomic_load_explicit(word, memory_order_relaxed);
+}
+
+inline void streaming_atomic_store(device atomic_int *word, int value) {
+    atomic_store_explicit(word, value, memory_order_relaxed);
+}
+
+inline int streaming_atomic_add(device atomic_int *word, int value) {
+    return atomic_fetch_add_explicit(word, value, memory_order_relaxed);
+}
+
+inline int streaming_atomic_max(device atomic_int *word, int value) {
+    return atomic_fetch_max_explicit(word, value, memory_order_relaxed);
+}
+
+inline int streaming_atomic_exchange(device atomic_int *word, int value) {
+    return atomic_exchange_explicit(word, value, memory_order_relaxed);
+}
+
+inline void streaming_spin_pause() {}
 
 // The threadgroup's barrier over its threadgroup memory, and over its device
 // memory too.

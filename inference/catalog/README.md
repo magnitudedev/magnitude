@@ -6,6 +6,38 @@ so a model's variants can come from different publishers. A separately packaged 
 names its own repository. `models.lock.json` maps every repository the catalog resolves from to its
 immutable Hugging Face commit.
 
+`labs` is the table of developers: each lab's `id`, display `name`, ISO 3166-1 alpha-2 `country`
+and the `huggingFaceOrganizations` it publishes under. Every model names its `lab`. The service
+gives every catalog model its lab's developer, and attributes any other model by the organization
+of its Hugging Face repository, else of a base model its GGUF declares, else through the catalog
+model whose shape it has.
+
+`families` lists the model families Magnitude runs: each family's display `name`, its `lab`, the
+GGUF `architectures` its models declare and its `status` (`supported` or `comingSoon`). Every
+target architecture the engine's family registry admits belongs to exactly one family; drafter-only
+architectures belong to none. Clients show the table as what runs in Magnitude, and a model of a
+family that is coming soon is recommended with no chosen quant.
+
+`intelligenceFrontier` names the frontier model on [Epoch AI's Capabilities
+Index](https://epoch.ai/benchmarks/eci) (ECI), its ECI, and `benchmarksSince`: catalog intelligence
+is measured on the benchmarks Epoch rates that were released on or after that date (two years
+before `asOfDate`). A model's `intelligence` is its ECI and `percent`, its expected score on those
+benchmarks as a whole percentage of the frontier model's, from Epoch's fitted benchmark difficulty
+and slope. Every model in `models.json` has one. Its `provenance` says where the ECI comes from: `epochPublished` (Epoch rates the model),
+`epochData` (fitted with Epoch's difficulties to Epoch's own results for the model, naming the
+benchmarks) or `bridged` (predicted from other published evaluations, calibrated on models Epoch
+rates, with the method and evidence). After changing an ECI, the frontier or the window, check every
+`percent` against Epoch's current difficulties:
+
+```sh
+curl -sLo edi_scores.csv https://epoch.ai/data/edi_scores.csv
+cargo run --release -p magnitude-service-catalog-tool -- intelligence --benchmark-difficulties edi_scores.csv
+```
+
+A variant's `format` is its quant name in its repository (for example `UD-Q4_K_XL`), which clients
+show with the repository as the quant's identity and read its bit width from. A model's variants
+are its tested ladder, which recommendations choose a rung from.
+
 Input modality is inspected from the exact target package. Image-capable targets receive a
 projector during generation: a sole repository `mmproj` is selected automatically, while
 repositories with multiple candidates require an exact `projector.path` declaration on the source.
@@ -13,7 +45,9 @@ The projector is locked as a related component of the target package.
 
 Each variant's primary GGUF is the one file (or first shard) whose path contains its `format`.
 When other repository files also contain that format, such as MTP heads, the variant declares its
-exact `path` instead.
+exact `path` instead. When split variants in a source share a later shard (such as an n-gram or
+Engram table) and the repository publishes multiple candidates for that split slot, the source
+declares the chosen paths in `sharedShards`.
 
 A catalog entry declares no context length. Its serving profile is the target's supported maximum
 context from its GGUF metadata, which is the context the engine resolves, serves and assesses.

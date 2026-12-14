@@ -7,6 +7,7 @@ import {
   writeFile,
 } from "node:fs/promises"
 import { basename, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
 import { pipeline } from "node:stream/promises"
 import { createGzip } from "node:zlib"
 import { Effect, Schema } from "effect"
@@ -47,18 +48,106 @@ export const fileSha256 = async (file: string): Promise<string> => {
 
 class BuildCommandFailed extends Schema.TaggedError<BuildCommandFailed>()("BuildCommandFailed", { message: Schema.String }) {}
 
+/** Canonical legal company name stamped into Windows PE VersionInfo and installer metadata. */
+export const windowsCompanyName = (): string => {
+  const configured = process.env.MAGNITUDE_WINDOWS_PUBLISHER?.trim()
+  return configured && configured.length > 0 ? configured : "Magnitude AI Inc."
+}
+
+/**
+ * Runtime flags baked into every standalone Bun executable (`magnitude-service` and `magnitude-cli`)
+ * so corporate/enterprise root CAs installed in the OS trust store (Windows Root Store, macOS
+ * Keychain, Linux system CA bundle) are honored additively alongside Bun's bundled Mozilla CAs.
+ */
+export const BUN_COMPILE_EXEC_ARGV = ["--use-system-ca"] as const
+
+export const bunCompileExecArgvFlag = (): string =>
+  `--compile-exec-argv=${BUN_COMPILE_EXEC_ARGV.join(" ")}`
+
 /**
  * Bun arguments that name a Windows executable as Magnitude's instead of Bun's. Bun writes version
- * resources only when compiling on Windows. The version is read when compiling because release
- * builds stamp the generated version file after this module loads.
+ * resources and icons only when compiling on Windows. The version is read when compiling because
+ * release builds stamp the generated version file after this module loads.
  */
 export const windowsExecutableResources = async (platform: string, description: string): Promise<ReadonlyArray<string>> => {
   if (platform !== "windows" || process.platform !== "win32") return []
   const generated = await Bun.file(new URL("../../../version/src/version.generated.ts", import.meta.url)).text()
   const version = /export const MAGNITUDE_VERSION = "([0-9]+)\.([0-9]+)\.([0-9]+)/.exec(generated)
   if (!version) throw new Error("The generated Magnitude version has no numeric release version")
-  return ["--windows-title=Magnitude", "--windows-publisher=Magnitude", `--windows-description=${description}`,
-    `--windows-version=${version.slice(1, 4).join(".")}.0`, "--windows-copyright=Copyright Magnitude"]
+  const company = windowsCompanyName()
+  const icon = fileURLToPath(new URL("../../resources/windows/Magnitude.ico", import.meta.url))
+  return [
+    `--windows-icon=${icon}`,
+    "--windows-title=Magnitude",
+    `--windows-publisher=${company}`,
+    `--windows-description=${description}`,
+    `--windows-version=${version.slice(1, 4).join(".")}.0`,
+    `--windows-copyright=Copyright (c) ${company}`,
+  ]
+}
+
+const detectWindowsPeProcessorArchitecture = async (executable: string): Promise<"amd64" | "arm64"> => {
+  try {
+    const header = new Uint8Array(await Bun.file(executable).slice(0, 4096).arrayBuffer())
+    if (header.length >= 0x40 && header[0] === 0x4d && header[1] === 0x5a) {
+      const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
+      const peOff = view.getUint32(0x3c, true)
+      if (peOff >= 0x40 && peOff + 6 <= header.length && view.getUint32(peOff, true) === 0x00004550) {
+        if (view.getUint16(peOff + 4, true) === 0xaa64) return "arm64"
+      }
+    }
+  } catch {
+    // Fall back to amd64 if the binary header cannot be inspected.
+  }
+  return "amd64"
+}
+
+/**
+ * Stamp complete Windows PE `VS_VERSION_INFO` (`InternalName`, `OriginalFilename`, legal publisher)
+ * and a Windows 10/11 `asInvoker` `RT_MANIFEST` onto a Bun-compiled executable before signing.
+ * Bun's own `--windows-*` flags leave `InternalName=bun`, blank `OriginalFilename`, and no manifest.
+ */
+export const patchWindowsExecutableMetadata = async (
+  platform: string,
+  executable: string,
+  metadata: {
+    readonly description: string
+    readonly internalName: string
+    readonly originalFilename: string
+    readonly arch?: string
+  },
+): Promise<void> => {
+  if (platform !== "windows" || process.platform !== "win32") return
+  const generated = await Bun.file(new URL("../../../version/src/version.generated.ts", import.meta.url)).text()
+  const version = /export const MAGNITUDE_VERSION = "([^"]+)"/.exec(generated)?.[1]
+  if (!version) throw new Error("The generated Magnitude version has no release version")
+  const processorArchitecture: "amd64" | "arm64" = metadata.arch !== undefined
+    ? (metadata.arch === "arm64" ? "arm64" : "amd64")
+    : await detectWindowsPeProcessorArchitecture(executable)
+  const script = fileURLToPath(new URL("../../../daemon-management/scripts/windows-version-resource.ps1", import.meta.url))
+  await run([
+    "powershell.exe",
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    script,
+    "-PatchExecutable",
+    executable,
+    "-FileDescription",
+    metadata.description,
+    "-InternalName",
+    metadata.internalName,
+    "-OriginalFilename",
+    metadata.originalFilename,
+    "-Version",
+    version,
+    "-CompanyName",
+    windowsCompanyName(),
+    "-ProcessorArchitecture",
+    processorArchitecture,
+    "-EmbedManifest",
+  ])
 }
 
 export const run = (

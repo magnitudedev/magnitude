@@ -1,18 +1,17 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{fs, io};
 
 use getrandom::fill;
 use magnitude_service_contracts::models::{ModelAssessment, ModelCapabilities, ModelId, ParsedModelId};
-use magnitude_service_utils::file_cache::{
-    read_json, read_object, write_json_atomic,
-};
+use seismic_io::{Durability, Privacy, Store};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::header_cache::{HEADER_CAPACITY_BYTES, HEADER_EVICTION_GRACE, HeaderCache};
+use crate::header_cache::{HEADER_CAPACITY_BYTES, HEADER_EVICTION_GRACE, HeaderCache, HeaderSeed};
 
 /// One completed profile assessment. Its evidence key carries the assessment's identity:
 /// environment, bundle, profile and depths.
@@ -37,7 +36,10 @@ pub struct CachedModelPresentation {
     pub license: Option<String>,
 }
 
-const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The inventory index under the cache root ([`ModelCache::update_inventory`]).
+const INVENTORY: &str = "indexes/inventory.json";
 
 #[derive(Clone, Copy, Debug)]
 pub enum ModelIndexKind {
@@ -49,7 +51,6 @@ pub enum ModelIndexKind {
     HuggingFaceGgufHeader,
     HuggingFaceSearchShape,
     HuggingFaceWeightSample,
-    RecommendableModelCatalog,
     ModelAssessment,
     CandidateClassification,
     CandidatePresentation,
@@ -67,7 +68,6 @@ impl ModelIndexKind {
             Self::HuggingFaceGgufHeader => "sources/hugging-face/gguf-headers",
             Self::HuggingFaceSearchShape => "sources/hugging-face/search-shapes",
             Self::HuggingFaceWeightSample => "sources/hugging-face/weight-samples",
-            Self::RecommendableModelCatalog => "catalogs/recommendable-models",
             Self::ModelAssessment => "assessments/model-configurations",
             Self::CandidateClassification => "inspections/candidate-classification",
             Self::CandidatePresentation => "inspections/candidate-presentation",
@@ -76,10 +76,20 @@ impl ModelIndexKind {
     }
 }
 
-/// The sole filesystem namespace owner for recomputable model data.
+/// The sole filesystem namespace owner for recomputable model data: one store
+/// ([`seismic_io::Store`]) under the cache root, private to its owner, which every process that
+/// names the root shares.
+///
+/// Every file it keeps is derived from what it is keyed by, so a read that fails in any way is a
+/// miss its caller computes again, and every write is volatile: a crash that tears one leaves a
+/// file that does not decode, a miss. An index is keyed by the digest of its evidence and holds
+/// what that evidence determines, so each writer writes a whole value any reader accepts: it is
+/// published without a lock, the last to land holding it. The inventory index gathers what
+/// several writers learn, so it changes only under its record's lock, from what it holds then
+/// ([`ModelCache::update_inventory`]).
 #[derive(Clone, Debug)]
 pub struct ModelCache {
-    root: PathBuf,
+    store: Arc<Store>,
     headers: HeaderCache,
 }
 
@@ -104,25 +114,57 @@ impl Drop for ModelCacheWorkspace {
 }
 
 impl ModelCache {
+    pub fn new(cache_root: &Path) -> Result<Self, seismic_io::StoreError> {
+        Self::with_header_capacity(cache_root, HEADER_CAPACITY_BYTES)
+    }
+
+    /// A cache whose GGUF headers are bounded by `capacity` bytes: a build that must hold every header
+    /// it reads until it ends (the release catalog's bundle) bounds them by none.
+    pub fn with_header_capacity(cache_root: &Path, capacity: u64) -> Result<Self, seismic_io::StoreError> {
+        Self::with_header_capacity_and_seed(cache_root, capacity, None)
+    }
+
+    pub fn with_header_capacity_and_seed(
+        cache_root: &Path,
+        capacity: u64,
+        seed: Option<Arc<dyn HeaderSeed>>,
+    ) -> Result<Self, seismic_io::StoreError> {
+        let store = Arc::new(Store::open(cache_root.to_path_buf(), Privacy::Owner)?);
+        Ok(Self {
+            headers: HeaderCache::with_seed(Arc::clone(&store), capacity, HEADER_EVICTION_GRACE, seed),
+            store,
+        })
+    }
+
     #[must_use]
-    pub fn new(cache_root: &Path) -> Self {
-        Self {
-            root: cache_root.to_path_buf(),
-            headers: HeaderCache::new(cache_root, HEADER_CAPACITY_BYTES, HEADER_EVICTION_GRACE),
-        }
+    pub fn lookup_seeded_header(
+        &self,
+        repository: &str,
+        commit: &str,
+        path: &str,
+        content_sha256: Option<&str>,
+    ) -> Option<String> {
+        self.headers
+            .lookup_seeded_file(repository, commit, path)
+            .or_else(|| content_sha256.and_then(|sha| self.headers.lookup_seeded_content(sha)))
     }
 
+    /// The inventory index as it is on disk, none where it is absent or is no JSON object.
     pub(crate) fn read_inventory(&self) -> Option<Map<String, Value>> {
-        read_object(&self.inventory_path(), MAX_INDEX_BYTES)
+        decode_object(self.store.read(Path::new(INVENTORY), MAX_INDEX_BYTES).ok().flatten()?)
     }
 
-    pub(crate) fn write_inventory<T: Serialize>(&self, value: &T) {
-        write_json_atomic(
-            &self.inventory_path(),
-            &self.lock_path("inventory"),
-            value,
-            MAX_INDEX_BYTES,
-        );
+    /// Replace the inventory index by `change` of what it holds now (none where it is absent or
+    /// does not decode), its record's lock held from the read to the write, so a change another
+    /// process made meanwhile is never lost to this one. A failure leaves the index as it was.
+    pub(crate) fn update_inventory<T: Serialize>(&self, change: impl FnOnce(Option<Map<String, Value>>) -> T) {
+        let Ok(record) = self.store.lock(Path::new(INVENTORY)) else {
+            return;
+        };
+        let held = record.read(MAX_INDEX_BYTES).ok().flatten().and_then(decode_object);
+        if let Some(bytes) = encoded(&change(held)) {
+            let _ = record.write(&bytes, Durability::Volatile);
+        }
     }
 
     pub fn read_index<T: DeserializeOwned>(
@@ -130,30 +172,20 @@ impl ModelCache {
         kind: ModelIndexKind,
         evidence: &str,
     ) -> Option<T> {
-        read_json(&self.index_path(kind, evidence), MAX_INDEX_BYTES)
+        let bytes = self.store.read(&index_path(kind, &evidence_digest(evidence)), MAX_INDEX_BYTES).ok().flatten()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
+    /// Publish what `evidence` determines of `kind` (see [`ModelCache`]). A
+    /// failure, or a value larger than any index is read to, leaves what was there.
     pub fn write_index<T: Serialize>(&self, kind: ModelIndexKind, evidence: &str, value: &T) {
-        let digest = evidence_digest(evidence);
-        write_json_atomic(
-            &self.index_path_for_digest(kind, &digest),
-            &self.lock_path(&format!("index-{digest}")),
-            value,
-            MAX_INDEX_BYTES,
-        );
-    }
-
-    pub fn read_load_timing_store<T: DeserializeOwned>(&self) -> Option<T> {
-        read_json(&self.load_timing_path(), MAX_INDEX_BYTES)
-    }
-
-    pub fn write_load_timing_store<T: Serialize>(&self, value: &T) {
-        write_json_atomic(
-            &self.load_timing_path(),
-            &self.lock_path("load-timings"),
-            value,
-            MAX_INDEX_BYTES,
-        );
+        if let Some(bytes) = encoded(value) {
+            let _ = self.store.shared().and_then(|shared| {
+                shared.publish(&index_path(kind, &evidence_digest(evidence)), Durability::Volatile, |file| {
+                    io::Write::write_all(file, &bytes)
+                })
+            });
+        }
     }
 
     pub fn read_model_assessment(&self, evidence: &str) -> Option<CachedModelAssessment> {
@@ -179,7 +211,7 @@ impl ModelCache {
             !presentation.display_name.trim().is_empty()
                 && !presentation.variant_label.trim().is_empty()
                 && presentation.variant_of.as_ref().is_none_or(|id| {
-                    matches!(id.parsed(), ParsedModelId::Catalog { .. })
+                    matches!(id.parsed(), ParsedModelId::HuggingFace { .. })
                 })
         })
     }
@@ -200,7 +232,7 @@ impl ModelCache {
     /// The engine's compiled-kernel store, shared by loads and tuning.
     #[must_use]
     pub fn kernel_directory(&self) -> PathBuf {
-        self.root.join("kernels")
+        self.store.root().join("kernels")
     }
 
     /// The GGUF header with this sha256, or `None` when the header cache doesn't hold it (see
@@ -210,6 +242,34 @@ impl ModelCache {
         self.headers.read(digest)
     }
 
+    /// The skeleton of the GGUF header with this sha256 (its large arrays' payloads absent), or
+    /// `None` when the header cache doesn't hold it.
+    #[must_use]
+    pub fn read_header_skeleton(
+        &self,
+        digest: &str,
+    ) -> Option<magnitude_artifacts::gguf::Skeleton> {
+        self.headers.read_skeleton(digest)
+    }
+
+    /// Discards the header with this sha256 from the header cache, a payload of its skeleton having
+    /// failed to read: it is stored again when next written.
+    pub fn discard_header(&self, digest: &str) {
+        self.headers.discard_header(digest);
+    }
+
+    /// Cached headers holding a large entry whose fixed part is `head` (see `header_cache`).
+    #[must_use]
+    pub(crate) fn sharing_headers(&self, head: &[u8]) -> Vec<Vec<u8>> {
+        self.headers.sharing(head)
+    }
+
+    /// Cached headers holding that entry, after any read fetching it stores its header; or the
+    /// claim to fetch it (see `header_cache`).
+    pub(crate) async fn lend_or_claim(&self, head: &[u8]) -> crate::header_cache::Lending {
+        self.headers.lend_or_claim(head).await
+    }
+
     /// Whether the header cache holds this header, marking it used for the read that follows;
     /// `read_header` still verifies it.
     #[must_use]
@@ -217,10 +277,16 @@ impl ModelCache {
         self.headers.contains(digest)
     }
 
-    /// Stores a GGUF header and returns its sha256. When the header cache has outgrown its
-    /// capacity, `pinned` names the headers it must keep.
-    pub fn write_header(&self, header: &[u8], pinned: impl FnOnce() -> BTreeSet<String>) -> String {
-        self.headers.write(header, pinned)
+    /// Stores a GGUF header and returns its sha256, evicting what no live cache pins once the
+    /// header cache has outgrown its capacity.
+    pub fn write_header(&self, header: &[u8]) -> String {
+        self.headers.write(header)
+    }
+
+    /// Pin `pinned`, the headers this process needs kept, for every process's eviction while
+    /// this cache lives: pinned again whenever they change.
+    pub fn pin_headers(&self, pinned: BTreeSet<String>) {
+        self.headers.pin(pinned);
     }
 
     pub fn workspace(&self) -> io::Result<ModelCacheWorkspace> {
@@ -230,25 +296,14 @@ impl ModelCache {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let path = self.root.join(".work").join(name);
-        if fs::create_dir_all(&path).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err() {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    return Ok(ModelCacheWorkspace {
-                        path,
-                        temporary: None,
-                    });
-                }
+        let path = self.store.root().join(".work").join(name);
+        // A workspace is its owner's alone, as the store is: where it cannot be made so, it is
+        // made in the system's temporary directory.
+        match Privacy::Owner.directory(&path) {
+            Ok(()) => return Ok(ModelCacheWorkspace { path, temporary: None }),
+            Err(_) => {
+                let _ = fs::remove_dir_all(&path);
             }
-            #[cfg(not(unix))]
-            return Ok(ModelCacheWorkspace {
-                path,
-                temporary: None,
-            });
         }
         let temporary = tempfile::Builder::new()
             .prefix("magnitude-model-preview-")
@@ -258,29 +313,25 @@ impl ModelCache {
             temporary: Some(temporary),
         })
     }
+}
 
-    fn inventory_path(&self) -> PathBuf {
-        self.root.join("indexes/inventory.json")
-    }
+/// Where the index of `kind` keyed by the evidence digest `digest` lies under the cache root.
+fn index_path(kind: ModelIndexKind, digest: &str) -> PathBuf {
+    Path::new("indexes").join(kind.relative()).join(format!("{digest}.json"))
+}
 
-    fn load_timing_path(&self) -> PathBuf {
-        self.root.join("indexes/runtime/load-timings.json")
+/// The JSON object `bytes` hold, none where they hold none.
+fn decode_object(bytes: Vec<u8>) -> Option<Map<String, Value>> {
+    match serde_json::from_slice::<Value>(&bytes).ok()? {
+        Value::Object(object) => Some(object),
+        _ => None,
     }
+}
 
-    fn index_path(&self, kind: ModelIndexKind, evidence: &str) -> PathBuf {
-        self.index_path_for_digest(kind, &evidence_digest(evidence))
-    }
-
-    fn index_path_for_digest(&self, kind: ModelIndexKind, digest: &str) -> PathBuf {
-        self.root
-            .join("indexes")
-            .join(kind.relative())
-            .join(format!("{digest}.json"))
-    }
-
-    fn lock_path(&self, name: &str) -> PathBuf {
-        self.root.join(".locks").join(format!("{name}.lock"))
-    }
+/// `value` as an index holds it, none where it does not encode or is larger than any index is
+/// read to.
+fn encoded<T: Serialize>(value: &T) -> Option<Vec<u8>> {
+    serde_json::to_vec_pretty(value).ok().filter(|bytes| bytes.len() as u64 <= MAX_INDEX_BYTES)
 }
 
 fn presentation_evidence(model_id: &ModelId, commit: &str) -> String {
@@ -302,14 +353,14 @@ fn hex_sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnitude_service_contracts::MemoryDomainId;
+    use magnitude_service_contracts::{HardwareDeviceId, HardwareInterconnect, MemoryDomainId};
     use magnitude_service_contracts::models::{
-        MemoryAssessment, MemoryBreakdown, ModelAssessmentId, ModelCapabilities, ModelPerformance,
-        ModelReasoningCapabilities, ModelResidency, PerformanceEvidence, ServingProfile,
+        MemoryAssessment, MemoryBreakdown, ModelAssessmentId, ModelCapabilities,
+        ModelMeshPlacement, ModelPerformance, ModelPlacement, ModelReasoningCapabilities,
+        ModelResidency, PerformanceEvidence, ServingProfile,
     };
 
     fn profile(context_length: u32) -> ServingProfile {
@@ -319,32 +370,36 @@ mod tests {
     #[test]
     fn inspected_presentation_is_pinned_to_commit_and_selected_file_across_reopen() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = ModelCache::new(directory.path());
+        let cache = ModelCache::new(directory.path()).unwrap();
         let q4: ModelId = "hf:publisher/Qwen-Finetune-GGUF/model-Q4_K_M.gguf".parse().unwrap();
         let q8: ModelId = "hf:publisher/Qwen-Finetune-GGUF/model-Q8_0.gguf".parse().unwrap();
         let presentation = CachedModelPresentation {
             display_name: "Qwen Finetune".to_owned(),
             variant_label: "Q4_K_M".to_owned(),
-            variant_of: Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()),
+            variant_of: Some(
+                "hf:unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+                    .parse()
+                    .unwrap(),
+            ),
             license: None,
         };
         let commit = "c".repeat(40);
         cache.write_model_presentation(&q4, &commit, &presentation);
-        let reopened = ModelCache::new(directory.path());
+        let reopened = ModelCache::new(directory.path()).unwrap();
         assert_eq!(reopened.read_model_presentation(&q4, &commit), Some(presentation.clone()));
         assert_eq!(reopened.read_model_presentation(&q8, &commit), None);
         assert_eq!(reopened.read_model_presentation(&q4, &"d".repeat(40)), None);
         cache.write_model_presentation(&q4, &commit, &CachedModelPresentation {
-            variant_of: Some(q8),
+            variant_of: Some("local:model:aaaaaaaaaaaa".parse().unwrap()),
             ..presentation
         });
-        assert_eq!(reopened.read_model_presentation(&q4, &commit), None, "a family must be a validated catalog identity");
+        assert_eq!(reopened.read_model_presentation(&q4, &commit), None, "a family must be a validated Hugging Face catalog identity");
     }
 
     #[test]
     fn namespaces_are_typed_and_fail_as_misses() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = ModelCache::new(directory.path());
+        let cache = ModelCache::new(directory.path()).unwrap();
 
         cache.write_index(ModelIndexKind::InventoryMetadata, "model evidence", &42_u64);
         assert_eq!(
@@ -352,12 +407,14 @@ mod tests {
             Some(42)
         );
         let bytes = b"header";
-        let digest = cache.write_header(bytes, BTreeSet::new);
+        let digest = cache.write_header(bytes);
         assert_eq!(digest, hex_sha256(bytes));
         assert_eq!(cache.read_header(&digest).as_deref(), Some(bytes.as_slice()));
         assert!(cache.read_header(&"0".repeat(64)).is_none());
 
-        let index_path = cache.index_path(ModelIndexKind::InventoryMetadata, "model evidence");
+        let index_path = directory
+            .path()
+            .join(index_path(ModelIndexKind::InventoryMetadata, &evidence_digest("model evidence")));
         fs::write(&index_path, b"corrupt").unwrap();
         assert_eq!(
             cache.read_index::<u64>(ModelIndexKind::InventoryMetadata, "model evidence"),
@@ -376,7 +433,7 @@ mod tests {
     #[test]
     fn workspaces_are_private_and_removed_on_drop() {
         let directory = tempfile::tempdir().unwrap();
-        let cache = ModelCache::new(directory.path());
+        let cache = ModelCache::new(directory.path()).unwrap();
         let path = {
             let workspace = cache.workspace().unwrap();
             let path = workspace.path().to_path_buf();
@@ -397,13 +454,19 @@ mod tests {
                 memory_domain_id: MemoryDomainId::system(),
                 capacity_bytes: 100,
                 required_bytes: 50,
-                compatibility_reserve_bytes: 0,
                 remaining_bytes: 50,
             }],
             memory_breakdown: MemoryBreakdown {
                 weights_bytes: 30,
                 context_bytes: 10,
                 overhead_bytes: 10,
+            },
+            placement: ModelPlacement {
+                device_bytes: 50,
+                host_bytes: 0,
+                disk_bytes: 0,
+                lookup_disk_bytes: 0,
+                mesh: None,
             },
             residency: ModelResidency::Resident {
                 performance: ModelPerformance::Estimated {
@@ -424,16 +487,16 @@ mod tests {
                 memory_domain_id: MemoryDomainId::system(),
                 capacity_bytes: 100,
                 required_bytes: 101,
-                compatibility_reserve_bytes: 0,
                 remaining_bytes: -1,
             }],
             limiting_resource: "system memory".to_owned(),
             deficit_bytes: 1,
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter: magnitude_service_contracts::models::DrafterVerdict::None,
+            tight_fit_context: None,
         };
 
-        let initial = ModelCache::new(directory.path());
+        let initial = ModelCache::new(directory.path()).unwrap();
         let capabilities = ModelCapabilities {
             vision: false,
             tools: true,
@@ -459,7 +522,7 @@ mod tests {
         initial.write_model_assessment("fits evidence", &fits);
         initial.write_model_assessment("non-fit evidence", &does_not_fit);
 
-        let reopened = ModelCache::new(directory.path());
+        let reopened = ModelCache::new(directory.path()).unwrap();
 
         assert_eq!(reopened.read_model_assessment("fits evidence"), Some(fits));
         assert_eq!(
@@ -469,11 +532,100 @@ mod tests {
     }
 
     #[test]
+    fn model_placement_mesh_round_trips_and_defaults_on_legacy_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let make_assessment = |mesh: Option<ModelMeshPlacement>| CachedModelAssessment {
+            capabilities: ModelCapabilities {
+                vision: false,
+                tools: true,
+                structured_output: true,
+                reasoning: ModelReasoningCapabilities {
+                    supported: false,
+                    efforts: Vec::new(),
+                    default_effort: None,
+                },
+            },
+            template_fingerprint: "template".to_owned(),
+            fingerprint: None,
+            profile: ModelAssessment::Fits {
+                profile: profile(32_768),
+                served: profile(32_768),
+                assessment_id: ModelAssessmentId("mesh-assessment".to_owned()),
+                memory: vec![MemoryAssessment {
+                    memory_domain_id: MemoryDomainId::system(),
+                    capacity_bytes: 100,
+                    required_bytes: 50,
+                    remaining_bytes: 50,
+                }],
+                memory_breakdown: MemoryBreakdown {
+                    weights_bytes: 30,
+                    context_bytes: 10,
+                    overhead_bytes: 10,
+                },
+                placement: ModelPlacement {
+                    device_bytes: 50,
+                    host_bytes: 0,
+                    disk_bytes: 0,
+                    lookup_disk_bytes: 0,
+                    mesh,
+                },
+                residency: ModelResidency::Resident {
+                    performance: ModelPerformance::Pending,
+                },
+                projector: magnitude_service_contracts::models::ProjectorVerdict::None,
+                drafter: magnitude_service_contracts::models::DrafterVerdict::None,
+            },
+        };
+
+        let multi_gpu = make_assessment(Some(ModelMeshPlacement {
+            gpu_count: 2,
+            devices: vec![
+                HardwareDeviceId::new("cuda:0"),
+                HardwareDeviceId::new("cuda:1"),
+            ],
+            split_percents: vec![50, 50],
+            gpu_split_bytes: vec![25, 25],
+            interconnect: Some(HardwareInterconnect::NvLink),
+            single_gpu_reason: None,
+        }));
+        let single_gpu_fallback = make_assessment(Some(ModelMeshPlacement {
+            gpu_count: 1,
+            devices: vec![HardwareDeviceId::new("cuda:0")],
+            split_percents: vec![100],
+            gpu_split_bytes: vec![50],
+            interconnect: None,
+            single_gpu_reason: Some("fits on primary GPU".to_owned()),
+        }));
+        let without_mesh = make_assessment(None);
+
+        let initial = ModelCache::new(directory.path()).unwrap();
+        initial.write_model_assessment("mesh-multi", &multi_gpu);
+        initial.write_model_assessment("mesh-fallback", &single_gpu_fallback);
+        initial.write_model_assessment("mesh-none", &without_mesh);
+
+        // `mesh: None` is omitted on disk, matching pre-mesh cached entries.
+        let none_path = directory
+            .path()
+            .join(index_path(ModelIndexKind::ModelAssessment, &evidence_digest("mesh-none")));
+        let raw_none: Value = serde_json::from_slice(&fs::read(&none_path).unwrap()).unwrap();
+        assert!(raw_none["profile"]["placement"].get("mesh").is_none());
+
+        let reopened = ModelCache::new(directory.path()).unwrap();
+        assert_eq!(reopened.read_model_assessment("mesh-multi"), Some(multi_gpu));
+        assert_eq!(reopened.read_model_assessment("mesh-fallback"), Some(single_gpu_fallback));
+        assert_eq!(reopened.read_model_assessment("mesh-none"), Some(without_mesh));
+    }
+
+    #[test]
     fn workspace_falls_back_when_the_cache_root_is_unusable() {
         let directory = tempfile::tempdir().unwrap();
-        let cache_root = directory.path().join("blocked-cache");
-        fs::write(&cache_root, b"not a directory").unwrap();
-        let cache = ModelCache::new(&cache_root);
+        let blocked = directory.path().join("blocked-cache");
+        fs::write(&blocked, b"not a directory").unwrap();
+        assert!(matches!(ModelCache::new(&blocked), Err(seismic_io::StoreError::Io { .. })));
+
+        let cache_root = directory.path().join("cache");
+        let cache = ModelCache::new(&cache_root).unwrap();
+        fs::write(cache_root.join(".work"), b"not a directory").unwrap();
         let path = {
             let workspace = cache.workspace().unwrap();
             let path = workspace.path().to_path_buf();

@@ -11,7 +11,7 @@
 //! The encoding (serde) is versioned with the engine build: both ends
 //! exchange [`EngineBuild`] first and refuse a mismatch.
 
-use super::measure::{MeasureFailure, MeasureRequest};
+use super::measure::{MeasureFailure, MeasureRequest, MeasurementProgress};
 use crate::census::AllocationCensus;
 use crate::error::{LoadError, RequestError, UnloadCause};
 use crate::options::{ExecutionManifest, ReadyInfo};
@@ -35,7 +35,13 @@ pub struct EngineBuild(pub String);
 
 impl EngineBuild {
     pub fn current() -> Self {
-        Self(env!("MAGNITUDE_ENGINE_BUILD").to_owned())
+        static BUILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            magnitude_executor::combine_build_identity(
+                env!("MAGNITUDE_ENGINE_RUST_BUILD"),
+                magnitude_kernels_bundle::identity(),
+            )
+        });
+        Self(BUILD.clone())
     }
 }
 
@@ -120,13 +126,17 @@ pub enum HostMessage {
         request_id: HostRequestId,
     },
     Observe,
-    /// Make `bytes` of device memory free beside the loaded model for the
-    /// service's measurement job, in place of any claim before: the expert
-    /// bank shrinks toward its floor until it is, answered by
-    /// `MeasurementRoom` naming `claim`, and grows nothing until
+    /// Claim `bytes` of device memory beside the loaded model for the
+    /// service's measurement job, in place of any claim before: committed
+    /// on the device's ledger, which cache yields to at once, answered by
+    /// `MeasurementRoom` naming `claim` and held until
     /// `ReleaseMeasurementRoom`.
     ClaimMeasurementRoom { claim: RoomClaimId, bytes: u64 },
-    /// The measurement job ended: the bank may grow into its room again.
+    /// The measurement job holding the room was started as `process`: its
+    /// footprint is credited against the room from now, so its growth is
+    /// never read as others'.
+    AttachMeasurementProcess { process: magnitude_executor::ProcessId },
+    /// The measurement job ended: its room is free again.
     ReleaseMeasurementRoom,
     /// The measurement job stored new records: price the experts again
     /// from what is stored.
@@ -153,11 +163,13 @@ pub struct TuningWork {
 /// Engine load progress. Tuning reports time budget; import reports resident bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoadProgress {
-    /// Device selection, planning, opening the device and program preparation.
+    /// Device selection, planning and opening the device.
     Preparing,
+    /// Compiling mandatory baseline kernels for the device before tuning search.
+    Compiling { completed: u64, total: u64 },
     /// Tuning kernels for the device. Reported only by a Prepare that searches, never by a
     /// load: `total` is the tuning time in milliseconds and `completed` the milliseconds
-    /// spent. It starts at zero when the census begins; tuning may finish before `total`.
+    /// spent. It starts at zero when the search begins; tuning may finish before `total`.
     Tuning {
         completed: u64,
         total: u64,
@@ -165,6 +177,8 @@ pub enum LoadProgress {
         measured_configurations: u64,
         formed_programs: u64,
     },
+    /// Loading and qualifying compiled programs and planning execution graphs for the load.
+    Initializing,
     /// Target weight import, in resident bytes. It starts at zero before any import.
     ImportingWeights { completed_bytes: u64, total_bytes: u64 },
     /// State allocation, memory policy and warm-up.
@@ -181,7 +195,6 @@ pub enum RequestState {
     /// It never ran, and waits for memory to be reclaimed; it may yet be
     /// refused for memory.
     MemoryBlocked,
-    CapacityBlocked { required: u64, available: u64 },
     Finished(FinishReason),
 }
 
@@ -198,7 +211,8 @@ pub struct RequestProgress {
     pub output_tokens: usize,
 }
 
-/// Measured physical execution time of a completed request.
+/// A completed request's wall-clock timing: its prompt from first service to
+/// first output token, its generation from there to its last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionTimings {
     pub prompt_ns: u64,
@@ -224,6 +238,11 @@ pub struct StoreHeadroom {
     /// Available bytes bounded by every applicable process limit; this
     /// process's existing charges are already absent from it.
     pub headroom_bytes: u64,
+    /// Physical free bytes before user-configured memory limits, for exact
+    /// hardware snapshot attribution (`used = total - free`, never inflating "Other apps").
+    /// NOTE: No `skip_serializing_if` — serialized over binary `postcard` IPC.
+    #[serde(default)]
+    pub physical_free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -242,6 +261,12 @@ pub enum WorkerMessage {
     /// A `Measure` is about to record its attempt of `key` and time it.
     Attempting {
         key: PointKey,
+    },
+    /// A `Measure` opened its device.
+    Opened,
+    /// Standing benchmark progress updated.
+    MeasureProgress {
+        progress: MeasurementProgress,
     },
     /// A `Measure` stored `record` of `key`.
     Recorded {
@@ -288,6 +313,11 @@ pub enum WorkerMessage {
     Observed {
         observation: Result<MemoryObservation, RequestError>,
     },
+    /// The census changed: sent as the owner counts a change of its
+    /// memory, never on a timer.
+    Census {
+        census: AllocationCensus,
+    },
     /// The answer to `ClaimMeasurementRoom` `claim`, or why the worker
     /// cannot answer it. A claim the host released is answered by no
     /// message, as is one the model's end released (`Unloaded` follows).
@@ -295,6 +325,8 @@ pub enum WorkerMessage {
     /// The model stopped serving. Every open request has already received
     /// its terminal outcome; the worker exits after this message.
     Unloaded { cause: UnloadCause },
+    /// The scheduler has released the request's execution resources.
+    Retired { request_id: HostRequestId },
 }
 
 #[cfg(test)]
@@ -303,7 +335,7 @@ mod tests {
     use crate::error::InsufficientMemory;
     use crate::options::InputModalities;
     use magnitude_executor::StoreAllocation;
-    use crate::census::{BankResize, ExpertResidency, ServingCensus, ShrinkCause};
+    use crate::census::{BankResize, ExpertResidency, ServingCensus};
 
     fn round_trip<T: Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
         postcard::from_bytes(&postcard::to_allocvec(value).unwrap()).unwrap()
@@ -337,9 +369,10 @@ mod tests {
                             slots: 12,
                             ceiling: 256,
                             bytes: 14,
+                            backing: false,
                             last_resize: None,
                         }),
-                        fill: magnitude_executor::TierFill::Filled,
+                        cover: magnitude_executor::ExpertCover { begun: 1, reading: false },
                         disk_bytes: 11,
                         tables: vec![magnitude_executor::TableResidency {
                             records: 40,
@@ -347,7 +380,6 @@ mod tests {
                             ceiling: positive(42),
                             bytes: 13,
                             last_resize: Some(BankResize::Shrank {
-                                cause: ShrinkCause::LiveClaim,
                                 to: 40,
                                 by: positive(1),
                                 at_unix_ms: 12,
@@ -361,10 +393,12 @@ mod tests {
                 StoreHeadroom {
                     store: device.clone(),
                     headroom_bytes: 5,
+                    physical_free_bytes: Some(5),
                 },
                 StoreHeadroom {
                     store: StoreIdentity::HostRam,
                     headroom_bytes: 6,
+                    physical_free_bytes: Some(6),
                 },
             ],
         };

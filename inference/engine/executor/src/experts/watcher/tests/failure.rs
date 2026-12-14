@@ -24,27 +24,23 @@ fn a_failed_read_answers_no_record_and_fails_only_the_rows_that_named_it() {
     next.complete().unwrap();
 }
 
-/// A panic while serving fails the request it served and every later
-/// one, and every step completes with it: the load fails instead of
-/// hanging. (A request of more choices than the decode form's, which the
-/// route never publishes, makes one.)
+/// A kernel that found a state the protocol never reaches (SLOT_VIOLATED)
+/// is no wait that outlasted a pulse: the exchange's watchdog reports it at
+/// once (the kernel abandoned its claim, so the host's wait for it may
+/// never end), and the host panics where the step ends, and does not re-run
+/// it. The step's end checks too because the watchdog looks only every
+/// tenth of its bound, and only at steps not ended: alone, it would let a
+/// violated step complete between two looks.
 #[test]
-fn a_watcher_panic_fails_every_request_and_step() {
-    let harness = harness("panic", EXPERTS, 4);
-    let file = &harness.layer.1;
-    let first = harness.step();
-    let choices = harness.route_at(&first, 0, &[0, 1, 2, 3]);
-    for (choice, &word) in choices.iter().enumerate() {
-        file.store(first.sequence(), 0, choice_word(choice as u64), word);
-    }
-    // More choices than the decode form's.
-    file.store(first.sequence(), 0, constants::FILE_COUNT, WORDS.choices as i32 + 1);
-    file.request(first.sequence(), 0);
-    assert_eq!(until_answered(file, first.sequence(), 0), Answer::Failed);
-    assert!(matches!(first.complete(), Err(StepFailure::Watcher(_))));
-    let next = harness.request(&[4]);
-    assert_eq!(harness.verdict(0, next.sequence()), Some(Answer::Failed));
-    assert!(matches!(next.complete(), Err(StepFailure::Watcher(_))));
+#[should_panic(expected = "never reaches")]
+fn a_state_the_protocol_never_reaches_panics_the_host() {
+    let harness = prompted("violated", EXPERTS, 4);
+    let step = harness.request(&[1]);
+    harness.violate(&step, 0);
+    let report = harness.tripped();
+    let violation = format!("magnitude-engine: a kernel found a state the exchange protocol never reaches at step {} ", step.sequence());
+    assert!(report.starts_with(&violation), "the watchdog reported other than the step's violation");
+    let _ = step.complete();
 }
 
 /// A beat of the load's pulse that comes later than any wait's patience
@@ -105,8 +101,9 @@ fn a_step_whose_wait_outlasted_a_still_pulse_is_interrupted_and_the_load_goes_on
 }
 
 /// A step whose read fails converts nothing for the group's later steps:
-/// each of its experts a later step routes is that step's to convert, and
-/// one none routes is not seeded.
+/// each of its experts a later step routes is that step's to convert, or
+/// already landed in the tier by the failed step's read of it, and one none
+/// routes is not seeded.
 #[test]
 fn a_failed_steps_experts_are_the_next_routing_steps() {
     // The file holds 6 experts of each tensor: expert 7's reads fail.
@@ -116,8 +113,13 @@ fn a_failed_steps_experts_are_the_next_routing_steps() {
     harness.publish(&steps[1], 0, &[0, 1]);
     assert_eq!(harness.every_round(&steps[0], 0), Answer::Failed);
     let lists = harness.rounds(&steps[1], 0);
+    // The failed step's read of expert 1 landed in the empty tier, where the
+    // later step copies it from: it is that step's to convert only where it
+    // did not.
     let mut converted = lists.concat().into_iter().map(|(_, expert)| expert).collect::<Vec<_>>();
+    converted.extend([0, 1].into_iter().filter(|&expert: &i32| harness.in_tier(0, expert as usize).is_some()));
     converted.sort_unstable();
+    converted.dedup();
     assert_eq!(converted, [0, 1]);
     let seeds = listed(&harness.seeds[0]);
     assert_eq!(harness.seeds[0].load(constants::LIST_SEQUENCE as usize), low_word(steps[1].sequence()));
@@ -198,8 +200,10 @@ fn a_failed_steps_record_frees_only_once_its_read_ends() {
     let _alone = alone();
     let harness = layered("stale-read", EXPERTS, 4, 1, 1);
     // Reads queued ahead of the request's, as in
-    // `a_read_slower_than_the_patience_is_a_slow_step`.
-    let ahead = Ahead::queue("stale-ahead", 16);
+    // `a_read_slower_than_the_patience_is_a_slow_step`. Not held
+    // (`Ahead::held`): a held line leaves the request's read untaken, which
+    // giving up cancels, so it would never be the read that still runs.
+    let ahead = Ahead::queue("stale-ahead");
     let failed = harness.step();
     assert!(harness.ask_at(&failed, 0, &[3]));
     eventually("the request was never served", || harness.watcher.shared().costs().layers[0].unanticipated == 1);
@@ -222,17 +226,13 @@ fn a_failed_steps_record_frees_only_once_its_read_ends() {
 fn a_failed_hint_fails_nothing() {
     // The file holds 6 experts of each tensor: expert 7's reads lie past
     // its end.
-    let harness = layered("hint-failure", 6, 12, 2, 4 + 4);
-    // The tier's fill lands its records beyond the reserve first, every
-    // layer's lowest experts, which no step below names.
-    harness.tiering(0, &[0, 1, 2, 3]);
-    harness.tiering(1, &[0, 1, 2]);
+    let harness = layered("front-failure", 6, 12, 2, 4 + 4);
     harness.demand_step(5);
-    let step = harness.step();
-    harness.hint(&step, 0, &[7]);
+    let step = harness.two_row_step();
+    harness.front_at(&step, 1, &[7]);
     harness.request_at(&step, 0, &[4]);
-    // The hint's read ends (fails) before the step moves on.
-    eventually("the hint was never read", || harness.watcher.shared().costs().hints.reads > 0);
+    // The front read ahead ends (fails) before the step moves on.
+    eventually("the front read was never issued", || harness.watcher.shared().costs().front.reads > 0);
     std::thread::sleep(Duration::from_millis(20));
     harness.request_at(&step, 1, &[3]);
     step.complete().expect("a failed hint fails nothing");

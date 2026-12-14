@@ -18,14 +18,28 @@
 //! - **Lines** ([`Line`]): a cost that grows with a quantity, fitted
 //!   through measured points and refined by observations of real work,
 //!   with its state ([`LineState`]).
+//! - **Pricing** ([`pricing`]): what one kernel call and one launch of
+//!   calls cost, from their bytes and FLOPs and the device's measured
+//!   rates.
 //! - **Records** ([`measure_all`], [`Record`], [`RecordStore`]): measured
-//!   points kept under the caller's keys, through a store the host
+//!   points kept under the caller's keys, each begun before its host's
+//!   cutoff and timed to its end, so what is recorded never follows from
+//!   how long the host took to reach it, through a store the host
 //!   implements, read bounded and written atomically ([`JsonFileStore`]),
 //!   or held for a host that keeps none ([`HeldStore`]).
+
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"
+    )
+)]
 
 pub mod clock;
 mod deadline;
 pub mod line;
+pub mod pricing;
 mod measure;
 pub mod session;
 pub mod statistics;

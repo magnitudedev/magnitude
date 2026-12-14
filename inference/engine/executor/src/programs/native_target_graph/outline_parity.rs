@@ -7,10 +7,10 @@ use super::classes::Topology;
 use super::entry::EntryTokens;
 use crate::{
     ModelLoadPlan, PassLaunches, ResourceLimits, StateResourcePlan, TargetProgramPlan,
-    programs::graph::draft::Certified,
+    programs::graph::{draft::Certified, sizing::SizingOutline},
 };
 use magnitude_family_contracts::Decoder;
-use seismic::{BackendName, HostHeap, NativeGraphLayout, NativeGraphOutline, NativeGraphStorageBytes};
+use seismic::{BackendName, HostHeap, NativeGraphLayout, NativeGraphStorageBytes};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ pub(crate) fn target_outline_differences(
     pass: PassLaunches,
 ) -> (Vec<String>, [Duration; 2], usize) {
     let began = Instant::now();
-    let outlined = certify_target_and_undrafted::<NativeGraphOutline>(backend, load, geometry, state, plan, limits, pass);
+    let outlined = certify_target_and_undrafted::<SizingOutline>(backend, load, geometry, state, plan, limits, pass);
     let outlining = began.elapsed();
     let began = Instant::now();
     let laid = certify_target_and_undrafted::<NativeGraphLayout>(backend, load, geometry, state, plan, limits, pass);
@@ -57,9 +57,9 @@ pub(crate) fn target_outline_differences(
     (differences, [outlining, laying], graphs)
 }
 
-/// What a certified graph charges: its storage and its plan and binding heaps.
-fn charge<L: Certified>(layout: &L) -> (NativeGraphStorageBytes, HostHeap, HostHeap) {
-    (layout.storage_bytes(), layout.plan_heap(), layout.bound_heap())
+/// What a certified graph charges: its storage and its plan, topology, and binding heaps.
+fn charge<L: Certified>(layout: &L) -> (NativeGraphStorageBytes, HostHeap, HostHeap, HostHeap) {
+    (layout.storage_bytes(), layout.plan_heap(), layout.topology_heap(), layout.bound_heap())
 }
 
 fn field<T: PartialEq + Debug>(differences: &mut Vec<String>, name: &str, outlined: T, laid: T) {
@@ -70,7 +70,7 @@ fn field<T: PartialEq + Debug>(differences: &mut Vec<String>, name: &str, outlin
 
 fn blocks<L: Certified>(
     blocks: &[BTreeMap<Topology, super::certify::CertifiedBlockGraph<L>>],
-) -> Vec<BTreeMap<Topology, ((NativeGraphStorageBytes, HostHeap, HostHeap), HostHeap)>> {
+) -> Vec<BTreeMap<Topology, ((NativeGraphStorageBytes, HostHeap, HostHeap, HostHeap), HostHeap)>> {
     blocks
         .iter()
         .map(|graphs| {
@@ -84,7 +84,7 @@ fn blocks<L: Certified>(
 
 fn compare(
     differences: &mut Vec<String>,
-    outlined: &TargetFamilyCertificate<NativeGraphOutline>,
+    outlined: &TargetFamilyCertificate<SizingOutline>,
     laid: &TargetFamilyCertificate<NativeGraphLayout>,
     limits: ResourceLimits,
 ) {
@@ -114,29 +114,41 @@ fn compare(
     field(d, "untapped blocks", blocks(&outlined.untapped), blocks(&laid.untapped));
 }
 
-/// What its prompt groups' own buffers hold at each pass size's places
-/// (`TargetFamilyCertificate::checked`).
+/// What its prompt groups' own buffers (plus unified elastic prefill workspace
+/// arena) hold at each pass size's places (`TargetFamilyCertificate::checked`).
 fn group_bytes<L>(certificate: &TargetFamilyCertificate<L>, limits: ResourceLimits) -> Vec<Result<u64, String>> {
+    let floor_workspace = certificate.resources.storage.workspace;
     (1..=PassLaunches::whole_chain(limits).get())
-        .map(|places| certificate.group.group_bytes(&certificate.served, places))
+        .map(|places| {
+            let buffers = certificate.group.group_bytes(&certificate.served, places)?;
+            let arena = super::certify::prefill_arena_bytes(
+                floor_workspace,
+                certificate.prefill_floor_workspace,
+                certificate.passes,
+                &certificate.pass_workspaces,
+                places,
+            );
+            buffers
+                .checked_add(arena)
+                .ok_or_else(|| "group bytes overflow".to_owned())
+        })
         .collect()
 }
 
 fn entries<L: Certified>(
     entries: &BTreeMap<EntryTokens, L>,
-) -> Vec<(EntryTokens, (NativeGraphStorageBytes, HostHeap, HostHeap))> {
+) -> Vec<(EntryTokens, (NativeGraphStorageBytes, HostHeap, HostHeap, HostHeap))> {
     entries.iter().map(|(&source, layout)| (source, charge(layout))).collect()
 }
 
-/// The traces the target family's graphs recorded so far, entries' and
-/// blocks' (`NativeGraphTraces::recorded`).
+/// Direct contract sizing records zero traces.
 pub(crate) fn recorded_traces() -> usize {
-    super::entry::ENTRY_TRACES.recorded() + super::block::BLOCK_TRACES.recorded()
+    0
 }
 
 /// How many graphs the outlined drafted and undrafted families of `plan`
-/// hold: each an answer of the traces, or a recording.
-pub(crate) fn outlined_graphs(certificates: &[TargetFamilyCertificate<NativeGraphOutline>]) -> usize {
+/// hold.
+pub(crate) fn outlined_graphs(certificates: &[TargetFamilyCertificate<SizingOutline>]) -> usize {
     certificates
         .iter()
         .map(|family| {

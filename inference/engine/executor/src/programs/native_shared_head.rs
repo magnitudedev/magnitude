@@ -17,8 +17,9 @@
 //! the head keeps none.
 
 use super::native_draft::widen;
-use super::{DeviceSubmission, HeadOutput, HeadProgram, HeadSelections};
+use super::{DeviceSubmission, HeadOutput, HeadProgram, HeadSelected, HeadSelections};
 use crate::device_table::SelectedRead;
+use crate::operators::attention::graph::AttentionReadControls;
 use crate::operators::block::{
     BlockLane, BlockState, BlockSublayers, CheckedFeedForwardEntries, CheckedMixerEntries,
     FeedForwardEntries, HistoryPorts, MixerEntries, SublayerGraph, SublayersNumbers,
@@ -28,16 +29,19 @@ use crate::operators::routed::streamed::LayerBank;
 use crate::operators::streams::ResidualCarry;
 use crate::operators::{InputForm, SharedHead, paired_block};
 use crate::{
-    DeviceError, HeadLaunchCore, InvariantError, ModelLoadPlan,
+    HeadLaunchCore, InvariantError, ModelLoadPlan,
     NativeGraphOutputLease, NativeGraphWorkspaceLease, ResidentHead, ResidentWeight,
     ResourceLimits, SharedHeadProgramPlan, StateResourcePlan, SubmitError, ValidatedHeadLaunch,
     completion::CompletionWaiter,
     native::{AttestedSharedHead, OutputScales},
     programs::{
         graph::readout::{self, SelectionPorts, shapes},
-        graph::facts::{FactIndex, FactSink, Facts, Numbers, RealIndex, TableIndex, constant_reals},
-        graph::{GraphError, draft::{Certified, GraphDraft}},
-        native_constants::RecordedConstant,
+        graph::facts::{Numbers, constant, constant_reals},
+        graph::{
+            GraphError, RowForm,
+            draft::{Certified, ElementBoundDraft, GraphDraft},
+            sizing::SizingOutline,
+        },
         native_constants::{
             CheckedGraphFamilyResources, CheckedGraphResources, ConstantTensors, GraphConstant,
             distinct_storage_bytes,
@@ -57,9 +61,9 @@ use magnitude_kernels::{
     token_confidence,
 };
 use seismic::{
-    BackendName, BoundNativeGraphPlan, Device, Dim, Element, NativeGraph, NativeGraphClassSlice,
-    NativeGraphFamily, NativeGraphMetadata, NativeGraphPlan, NativeGraphResourceTemplate,
-    NativeGraphTraces, NativePort, Reals, Table, Tensor, WorkflowTensor, Argument,
+    Argument, BackendName, BoundNativeGraphPlan, Device, Dim, Element, NativeGraph,
+    NativeGraphFamily, NativeGraphLayout, NativeGraphMetadata, NativeGraphPlan, NativePort,
+    Table, Tensor, WorkflowTensor,
 };
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
@@ -68,9 +72,6 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
         context: "native shared head program",
         detail: detail.into(),
     })
-}
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 fn i32_bytes(values: impl IntoIterator<Item = i32>) -> Vec<u8> {
     values
@@ -88,27 +89,70 @@ pub(crate) struct SharedHeadGraphClass {
     pub shaped: bool,
 }
 
+/// Maximum active drafting slots of a head reading target history.
+pub(crate) fn shared_head_slot_bound(limits: ResourceLimits) -> usize {
+    limits
+        .max_launch_slots
+        .min(limits.max_launch_rows)
+        .min(limits.max_drafting_slots)
+}
+
+/// Whether a `(slots_class, steps)` shared-head graph class is prepared under
+/// `limits` and `max_proposals`.
+pub(crate) fn shared_head_class_admits(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    slots_class: u64,
+    steps: u64,
+) -> bool {
+    let Some(max_slot_class) = row_class(shared_head_slot_bound(limits)).map(|slots| slots as u64)
+    else {
+        return false;
+    };
+    slots_class >= 1 && slots_class <= max_slot_class && steps >= 1 && steps <= max_proposals as u64
+}
+
+/// Single-owner launch-fit predicate for a shared head reading target history:
+/// whether a launch of `actual_slots` requests drafting `steps` proposals per
+/// slot fits both the launch bounds and a prepared [`SharedHeadGraphClass`].
+pub(crate) fn shared_head_admits_launch(
+    limits: ResourceLimits,
+    max_proposals: usize,
+    actual_slots: usize,
+    steps: usize,
+) -> bool {
+    let slot_bound = shared_head_slot_bound(limits);
+    if actual_slots == 0 || actual_slots > slot_bound {
+        return false;
+    }
+    let Some(slots_class) = row_class(actual_slots).map(|slots| slots as u64) else {
+        return false;
+    };
+    shared_head_class_admits(limits, max_proposals, slots_class, steps as u64)
+}
+
 /// The admitted classes used by both prepared formation and metadata
 /// assessment: every drafting slot class with every proposal count up to the
-/// method's bound.
+/// method's bound. Admissibility is governed by [`shared_head_class_admits`],
+/// shared with [`shared_head_admits_launch`].
 pub(crate) fn shared_head_graph_classes(
     limits: ResourceLimits,
     proposals: usize,
 ) -> Result<Vec<SharedHeadGraphClass>, String> {
-    let slot_bound = limits
-        .max_launch_slots
-        .min(limits.max_launch_rows)
-        .min(limits.max_drafting_slots);
-    let slot_classes = magnitude_batching::row_classes(slot_bound);
+    let slot_classes = magnitude_batching::row_classes(shared_head_slot_bound(limits));
     if slot_classes.is_empty() || proposals == 0 {
         return Err("a head reading target history has no drafting class".into());
     }
     let mut classes = Vec::new();
     for slots in slot_classes {
-        for steps in 1..=proposals as u64 {
+        let slots = slots as u64;
+        for steps in 1..=(proposals as u64) {
+            if !shared_head_class_admits(limits, proposals, slots, steps) {
+                continue;
+            }
             for shaped in [false, true] {
                 classes.push(SharedHeadGraphClass {
-                    slots: slots as u64,
+                    slots,
                     steps,
                     shaped,
                 });
@@ -200,20 +244,21 @@ struct SharedHeadEntries<'a, 'e, G: GraphDraft + 'a> {
     landing: Option<LandingEntries<'a, G>>,
     embedding: G::Binding<'a, embedding_rows::Entry>,
     join: G::Binding<'a, tap_rows::Entry>,
-    input: G::Binding<'a, project_rows::Entry>,
+    /// The projections into the head's width and back, by row range.
+    input: G::Ranged<'a, project_rows::Entry>,
     mixer: &'e dyn Fn(usize) -> Result<MixerEntries<'a, G>, String>,
     feed_forward: &'e dyn Fn(usize) -> Result<Option<FeedForwardEntries<'a, G>>, String>,
     features: G::Binding<'a, readout_features_rows::Entry>,
     projection: readout::ProjectionEntries<'a, G>,
     clustered: Option<ClusterEntries<'a, G>>,
-    chain: G::Binding<'a, project_rows::Entry>,
+    chain: G::Ranged<'a, project_rows::Entry>,
     shape: G::Binding<'a, shape_rows::Entry>,
     sample: G::Binding<'a, sample_rows::Entry>,
     confidence: G::Binding<'a, token_confidence::Entry>,
 }
 
 struct ClusterEntries<'a, G: GraphDraft + 'a> {
-    centroids: G::Binding<'a, readout_project_rows::Entry>,
+    centroids: G::Ranged<'a, readout_project_rows::Entry>,
     selection: G::Binding<'a, draft_top_k::Entry>,
     rows: G::Binding<'a, cluster_token_rows::Entry>,
     placement: G::Binding<'a, place_logits_rows::Entry>,
@@ -546,7 +591,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         GraphConstant::i32(&mut graph, &[0])?,
         GraphConstant::i32(&mut graph, &[1])?,
     ];
-    let out_rows = GraphConstant::identity(&mut graph, slots)?;
+    let out_rows = GraphConstant::row_identity(&mut graph, slots.clone(), Some("M"))?;
     let (scale, normalize, embedding_epsilon) = topology.embedding;
     let (scale, embedding_epsilon) = (scale.f32(), embedding_epsilon.f32());
     let mut selections = graph.local_for(
@@ -614,7 +659,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                     entries.landing,
                     (&selected).into(),
                     slots,
-                    None,
+                    Some("M"),
                     |graph, directory| embed(graph, (&selected).into(), directory),
                 )?
             }
@@ -643,7 +688,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         )?;
         let mut residual = graph
             .enqueue(
-                entries.input,
+                G::pick(entries.input, &slots),
                 &[
                     ("M", slots.clone()),
                     ("G", Dim::from(1)),
@@ -664,7 +709,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
         for (index, (block_topology, block_numbers)) in topology.blocks.iter().zip(&numbers.blocks).enumerate() {
             let block = u32::try_from(index).map_err(|_| "head block index exceeds u32")?;
             let sublayers = SublayerGraph { block, topology: block_topology, numbers: block_numbers, weights: planned };
-            let (mixed, state) = sublayers.mixer(
+            let crate::operators::block::MixerOutput { carry: mixed, state, .. } = sublayers.mixer(
                 &mut graph,
                 (entries.mixer)(index)?,
                 None,
@@ -676,12 +721,9 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
                 history:
                     Some(HistoryPorts {
                         planes,
-                        indexer_planes: None,
                         coordinates,
-                        visible,
-                        fresh,
                         destinations,
-                        history_tiles: None,
+                        read: AttentionReadControls { visible, fresh, history_tiles: None },
                         indexer: None,
                         picked: None,
                     }),
@@ -690,16 +732,20 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
             else {
                 return Err("a head block other than unlisted attention".into());
             };
-            (ResidualCarry { rows: residual, .. }, _) = sublayers.feed_forward(
+            crate::operators::block::FeedForwardOutput {
+                carry: ResidualCarry { rows: residual, .. },
+                ..
+            } = sublayers.feed_forward(
                 &mut graph,
                 crate::operators::block::FeedForwardGraph {
                     entries: (entries.feed_forward)(index)?,
                     bank: crate::operators::routed::streamed::LayerBank::Held,
                 },
                 None,
-                mixed,
+                Some(mixed),
                 &mut weights,
                 &mut constants,
+                None,
                 None,
             )?;
             blocks.push(BlockPorts {
@@ -906,7 +952,7 @@ fn shared_head_graph<'a, G: GraphDraft + 'a>(
             Some(
                 graph
                     .enqueue(
-                        entries.chain,
+                        G::pick(entries.chain, &slots),
                         &[
                             ("M", slots.clone()),
                             ("G", Dim::from(1)),
@@ -1003,75 +1049,14 @@ impl CheckedSharedHeadEntries {
     }
 }
 
-/// What decides a shared head graph's topology: its checked entries, its
-/// form and its numbers as facts (`split_shared_head`).
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct SharedHeadKey {
-    backend: BackendName,
-    entries: CheckedSharedHeadEntries,
-    landing: Option<CheckedLandingEntries>,
-    form: SharedHeadForm<RealIndex, TableIndex>,
-    numbers: SharedHeadNumbers<FactIndex>,
-}
-
-/// The shared head graphs' traces, one per topology.
-static SHARED_HEAD_TRACES: NativeGraphTraces<SharedHeadKey, Vec<RecordedConstant>> =
-    NativeGraphTraces::new();
-
-/// How many shared head traces this process recorded.
+/// Direct contract sizing records zero traces.
 #[cfg(test)]
 pub(crate) fn shared_head_traces_recorded() -> usize {
-    SHARED_HEAD_TRACES.recorded()
+    0
 }
 
-/// The template of a shared head graph of `key` at `facts`, and its binding
-/// constants.
-fn record_shared_head(
-    key: &SharedHeadKey,
-    facts: &[Dim],
-    reals: &Reals,
-) -> Result<(NativeGraphResourceTemplate, Vec<RecordedConstant>), GraphError> {
-    let facts = Facts::new(facts, reals);
-    let numbers = facts.dims(key.numbers.clone());
-    let form = facts.arguments(key.form.clone()).tables(|table| facts.table(table));
-    let checked = &key.entries;
-    let block = |index: usize| {
-        checked
-            .blocks
-            .get(index)
-            .ok_or_else(|| "checked head block is absent".to_owned())
-    };
-    let parts = shared_head_graph(
-        NativeGraphMetadata::new_template(key.backend),
-        SharedHeadEntries {
-            landing: key.landing.as_ref().map(CheckedLandingEntries::entries),
-            embedding: &checked.embedding[..],
-            join: &checked.join[..],
-            input: &checked.input[..],
-            mixer: &|index| block(index)?.0.entries(),
-            feed_forward: &|index| Ok(block(index)?.1.as_ref().map(|checked| checked.entries())),
-            features: &checked.features[..],
-            projection: checked.projection.entries(),
-            clustered: checked.centroids.as_ref().map(|centroids| ClusterEntries {
-                centroids: &centroids[..],
-                selection: &checked.selection[..],
-                rows: &checked.selection[..],
-                placement: &checked.selection[..],
-            }),
-            chain: &checked.chain[..],
-            shape: &checked.selection[..],
-            sample: &checked.selection[..],
-            confidence: &checked.selection[..],
-        },
-        &form,
-        &numbers,
-    )?;
-    let constants = parts.constants.iter().map(GraphConstant::recorded).collect();
-    Ok((parts.plan.seal_template()?, constants))
-}
-
-/// The family of `classes`, each class its own graph: from the shared head
-/// graphs' traces (`Certified::traced_each`).
+/// The family of `classes`, grouped by structural topology and certified per
+/// class via `L::certify_draft`.
 pub(crate) fn certify_shared_head_family<L: Certified>(
     backend: BackendName,
     load: &ModelLoadPlan,
@@ -1080,55 +1065,127 @@ pub(crate) fn certify_shared_head_family<L: Certified>(
 ) -> Result<(CheckedGraphResources, BTreeMap<SharedHeadGraphClass, L>), GraphError> {
     let entries = CheckedSharedHeadEntries::new(geometry.plan, backend)?;
     let landing = CheckedLandingEntries::of(load, TARGET_TABLE)?;
+    let head = WeightScope::HeadBlock(0);
+    let head_plans = readout::HeadPlans::for_recipe(load, head, head, true)?;
     let mut family = CheckedGraphFamilyResources::new();
     let mut layouts = BTreeMap::new();
+    let mut groups: BTreeMap<(u64, bool, bool, RowForm), Vec<SharedHeadGraphClass>> = BTreeMap::new();
     for class in classes {
-        let context = || format!("shared head graph class {class:?}");
-        // Scalar arguments leave the checked shapes and storage alone.
+        if groups.values().any(|group| group.contains(&class)) {
+            return Err("shared head graph class is duplicated".into());
+        }
+        let certified = geometry.plan.clustered.is_none() && head_plans.certifies(class.slots);
+        groups
+            .entry((class.steps, class.shaped, certified, RowForm::of(class.slots)))
+            .or_default()
+            .push(class);
+    }
+    let block = |index: usize| {
+        entries
+            .blocks
+            .get(index)
+            .ok_or_else(|| "checked head block is absent".to_owned())
+    };
+    for group in groups.into_values() {
         let unit = |_| Ok(OutputScales { mixer: 1.0, feed_forward: 1.0, per_layer: 1.0 });
-        let (form, numbers) = split_shared_head(load, geometry, class, &unit)
+        for class in group {
+            let context = || format!("shared head graph class {class:?}");
+            let (form, numbers) = split_shared_head(load, geometry, class, &unit)
+                .map_err(|error| error.context(context()))?;
+            let form = constant_reals(form).tables(Table::from);
+            let numbers = constant(numbers);
+            let (layout, mut all_constants) = L::certify_group(backend, &[class], |draft, _| {
+                let parts = shared_head_graph(
+                    draft,
+                    SharedHeadEntries {
+                        landing: landing.as_ref().map(CheckedLandingEntries::entries::<L::Draft>),
+                        embedding: L::Draft::bind(&entries.embedding[..]),
+                        join: L::Draft::bind(&entries.join[..]),
+                        input: L::Draft::bind_ranged(&entries.input[..]),
+                        mixer: &|index| block(index)?.0.entries(),
+                        feed_forward: &|index| Ok(block(index)?.1.as_ref().map(|checked| checked.entries())),
+                        features: L::Draft::bind(&entries.features[..]),
+                        projection: entries.projection.entries(),
+                        clustered: entries.centroids.as_ref().map(|centroids| ClusterEntries {
+                            centroids: L::Draft::bind_ranged(&centroids[..]),
+                            selection: L::Draft::bind(&entries.selection[..]),
+                            rows: L::Draft::bind(&entries.selection[..]),
+                            placement: L::Draft::bind(&entries.selection[..]),
+                        }),
+                        chain: L::Draft::bind_ranged(&entries.chain[..]),
+                        shape: L::Draft::bind(&entries.selection[..]),
+                        sample: L::Draft::bind(&entries.selection[..]),
+                        confidence: L::Draft::bind(&entries.selection[..]),
+                    },
+                    &form,
+                    &numbers,
+                )
+                .map_err(|error| error.context(context()))?;
+                Ok((parts.plan, parts.constants))
+            })
             .map_err(|error| error.context(context()))?;
-        let mut facts = FactSink::new();
-        let form = facts.index_reals(form).tables(|bytes| facts.table(bytes));
-        let key = SharedHeadKey {
-            backend,
-            entries: entries.clone(),
-            landing: landing.clone(),
-            form,
-            numbers: facts.index(numbers),
-        };
-        // A class is its own graph: one slice, at the recording's own facts.
-        // Its blocks' row ports follow the class dimension `M`
-        // (`port_with_class_extent`), which is the class's slots.
-        let (layout, constants) = L::traced(
-            &SHARED_HEAD_TRACES,
-            &key,
-            &facts,
-            &[],
-            vec![NativeGraphClassSlice::new().dimension("M", [class.slots])],
-            record_shared_head,
-        )
-        .map_err(|error| error.context(context()))?;
-        family.include_plan(layout.plan_heap())?;
-        family.include(layout.storage_bytes(), constants);
-        // Each class's plan sealed alone, its own graph; a head launch runs
-        // on its own lane, never in a decode step's.
-        family.include_graph(layout.storage_bytes().recorded, false);
-        layouts.insert(class, layout);
+            let constants = all_constants.pop().unwrap_or_default();
+            family.include_plan(layout.plan_heap())?;
+            family.include_plan(layout.topology_heap())?;
+            family.include_classes(layout.storage_bytes(), &constants, &[class.slots])?;
+            // Each class's plan sealed alone, its own graph; a head launch runs
+            // on its own lane, never in a decode step's.
+            family.include_graph(layout.storage_bytes().recorded, false);
+            layouts.insert(class, layout);
+        }
     }
     Ok((family.finish()?, layouts))
 }
 
 /// The storage and bound constants of the head's graph family over
-/// `classes`, from its traces' outlines ([`certify_shared_head_family`]).
+/// `classes`, from direct contract sizing ([`certify_shared_head_family`]).
+#[cfg(test)]
 pub(crate) fn checked_shared_head_family_storage(
     backend: BackendName,
     load: &ModelLoadPlan,
     geometry: &SharedHeadGeometry<'_>,
     classes: impl IntoIterator<Item = SharedHeadGraphClass>,
 ) -> Result<CheckedGraphResources, GraphError> {
-    certify_shared_head_family::<seismic::NativeGraphOutline>(backend, load, geometry, classes)
-        .map(|(resources, _)| resources)
+    checked_shared_head_family_with_kernels(backend, load, geometry, classes)
+        .map(|(resources, _, _)| resources)
+}
+
+pub(crate) fn checked_shared_head_family_with_kernels(
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    geometry: &SharedHeadGeometry<'_>,
+    classes: impl IntoIterator<Item = SharedHeadGraphClass>,
+) -> Result<
+    (
+        CheckedGraphResources,
+        std::collections::HashSet<seismic::KernelRequest>,
+        crate::programs::graph::sizing::DraftFamilySizingCensus,
+    ),
+    GraphError,
+> {
+    let (resources, layouts) =
+        certify_shared_head_family::<SizingOutline>(backend, load, geometry, classes)?;
+    let mut kernels = std::collections::HashSet::new();
+    let mut widths = std::collections::BTreeMap::new();
+    for (class, layout) in &layouts {
+        kernels.extend(layout.kernels().iter().cloned());
+        if !class.shaped && class.steps > 0 {
+            if let Ok(proposals) = u8::try_from(class.steps) {
+                widths.entry(proposals).or_insert_with(|| {
+                    crate::programs::graph::sizing::DraftWidthSizingCensus {
+                        proposals,
+                        rows_per_sequence: 1,
+                        calls: layout.launches().to_vec(),
+                        timelines: layout.timeline_count(),
+                    }
+                });
+            }
+        }
+    }
+    let census = crate::programs::graph::sizing::DraftFamilySizingCensus {
+        widths: widths.into_values().collect(),
+    };
+    Ok((resources, kernels, census))
 }
 
 pub struct PreparedSharedHeadGraphs {
@@ -1147,6 +1204,14 @@ pub(crate) struct BoundSharedHeadGraphs {
 }
 
 impl PreparedSharedHeadGraphs {
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        crate::programs::native_constants::distinct_storage_allocations(
+            self.classes
+                .values()
+                .flat_map(|graph| graph.constants.iter()),
+        )
+    }
+
     pub fn binding_constant_bytes(&self) -> Result<u64, String> {
         distinct_storage_bytes(
             self.classes
@@ -1165,11 +1230,19 @@ impl PreparedSharedHeadGraphs {
         geometry: &SharedHeadGeometry<'_>,
         classes: impl IntoIterator<Item = SharedHeadGraphClass>,
     ) -> Result<Self, SubmitError> {
+        let _sizing = super::graph::sizing::SizingScope::enter_with_device(Some(
+            *target_device.properties(),
+        ));
         let classes = classes.into_iter().collect::<Vec<_>>();
-        // What the planner charged for the family, from its own check.
-        let planned = checked_shared_head_family_storage(target_device.backend(), load, geometry, classes.iter().copied())
-            .map_err(|error| invalid(format!("shared head graph family: {error}")))?
-            .graphs;
+        // Certify each class's layout so sealing verifies against and adopts
+        // the exact certified storage the planner charged.
+        let (planned, layouts) = certify_shared_head_family::<NativeGraphLayout>(
+            target_device.backend(),
+            load,
+            geometry,
+            classes.iter().copied(),
+        )
+        .map_err(|error| invalid(format!("shared head graph family: {error}")))?;
         let block = |index: usize| {
             kernels
                 .blocks
@@ -1187,7 +1260,7 @@ impl PreparedSharedHeadGraphs {
             let (form, numbers) =
                 split_shared_head(load, geometry, class, &scales).map_err(class_error)?;
             let parts = shared_head_graph::<NativeGraph>(
-                target_device.native_graph(),
+                target_device.native_graph_with_layout(&layouts[&class]),
                 SharedHeadEntries {
                     landing: landing.map(LandingEntries::native),
                     embedding: &kernels.embedding,
@@ -1198,23 +1271,15 @@ impl PreparedSharedHeadGraphs {
                     features: &kernels.features,
                     projection: readout::ProjectionEntries::prepared(&kernels.projection),
                     clustered: if geometry.plan.clustered.is_some() {
+                        let clustered = kernels
+                            .clustered
+                            .as_ref()
+                            .ok_or_else(|| invalid("clustered readout entries are absent"))?;
                         Some(ClusterEntries {
-                            centroids: kernels
-                                .centroids
-                                .as_ref()
-                                .ok_or_else(|| invalid("clustered centroid entry is absent"))?,
-                            selection: kernels
-                                .cluster_selection
-                                .as_ref()
-                                .ok_or_else(|| invalid("cluster selection entry is absent"))?,
-                            rows: kernels
-                                .cluster_rows
-                                .as_ref()
-                                .ok_or_else(|| invalid("cluster row entry is absent"))?,
-                            placement: kernels
-                                .placement
-                                .as_ref()
-                                .ok_or_else(|| invalid("cluster placement entry is absent"))?,
+                            centroids: &clustered.centroids,
+                            selection: &clustered.selection,
+                            rows: &clustered.rows,
+                            placement: &clustered.placement,
                         })
                     } else {
                         None
@@ -1247,7 +1312,8 @@ impl PreparedSharedHeadGraphs {
             return Err(invalid("shared head graph family has no classes"));
         }
         let plans = prepared.values().map(|graph| (false, graph.plan.clone()));
-        let family = super::graph::serial_family("shared head", plans, &planned).map_err(device)?;
+        let family = super::graph::serial_family("shared head", plans, &planned.graphs).map_err(SubmitError::from)?;
+        super::graph::assert_storage_eq("shared head", &family, planned.storage);
         Ok(Self {
             classes: prepared,
             family,
@@ -1265,15 +1331,16 @@ impl PreparedSharedHeadGraphs {
 
     pub(crate) fn bind_weights(
         self: &Rc<Self>,
+        charges: &seismic::Charges,
         resident: &ResidentHead,
     ) -> Result<BoundSharedHeadGraphs, SubmitError> {
-        let mut uploaded = ConstantTensors::new(resident.embedding.tensor().device());
+        let mut uploaded = ConstantTensors::new(charges);
         let mut bound = BTreeMap::new();
         for (class, graph) in &self.classes {
             let constants = graph
                 .constants
                 .iter()
-                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(device)?)))
+                .map(|constant| Ok((constant.port(), uploaded.tensor(constant).map_err(SubmitError::execution)?)))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
             let fixed = graph
                 .weights
@@ -1284,7 +1351,7 @@ impl PreparedSharedHeadGraphs {
                 })
                 .chain(constants.iter().map(|(port, tensor)| Ok((*port, tensor))))
                 .collect::<Result<Vec<_>, SubmitError>>()?;
-            bound.insert(*class, graph.plan.bind_static(&fixed).map_err(device)?);
+            bound.insert(*class, graph.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
         Ok(BoundSharedHeadGraphs {
             prepared: self.clone(),
@@ -1399,28 +1466,31 @@ impl PassControls {
 pub struct NativeSharedHeadProgram {
     geometry: Decoder,
     graphs: BoundSharedHeadGraphs,
+    /// What a step binds its tensors through: charges that allocate
+    /// nothing, as every storage a step binds is a load's, which formed any
+    /// record table it needs (`seismic::NativeGraphBindings::set`).
+    unallocating: seismic::Charges,
     waiter: CompletionWaiter,
 }
 
 impl NativeSharedHeadProgram {
-    /// Visit the graph constants the program binds.
-    pub(crate) fn visit_constants(&self, visit: &mut dyn FnMut(&seismic::Tensor)) {
-        self.graphs.constants.iter().for_each(visit);
-    }
-
     pub(crate) fn constant_bytes(&self) -> Result<u64, &'static str> {
         self.graphs.constant_bytes()
     }
 
     /// `geometry` is the target decoder.
+    /// `unallocating`: charges of its device that allocate nothing
+    /// (`seismic::Charges::none`).
     pub(crate) fn new(
         geometry: Decoder,
         graphs: BoundSharedHeadGraphs,
+        unallocating: seismic::Charges,
     ) -> Result<Self, SubmitError> {
-        let waiter = CompletionWaiter::spawn().map_err(device)?;
+        let waiter = CompletionWaiter::spawn().map_err(SubmitError::execution)?;
         Ok(Self {
             geometry,
             graphs,
+            unallocating,
             waiter,
         })
     }
@@ -1431,11 +1501,15 @@ impl NativeSharedHeadProgram {
         &self,
         core: &HeadLaunchCore,
         workspace: &mut NativeGraphWorkspaceLease,
-        output: NativeGraphOutputLease,
+        output: &mut NativeGraphOutputLease,
     ) -> Result<(seismic::NativeGraphCompletion, HeadOutput), SubmitError> {
-        let reads = core
-            .target_reads()
-            .ok_or_else(|| invalid("a head without a store reads target history"))?;
+        let crate::HeadState::TargetReads {
+            reads,
+            conditioning: rows,
+        } = core.state()
+        else {
+            return Err(invalid("a head without a store reads target history"));
+        };
         let batch = core.batch();
         let entry = batch.upload();
         let chain = batch.chain().collect::<Vec<_>>();
@@ -1467,16 +1541,11 @@ impl NativeSharedHeadProgram {
                     ));
                 }
                 for (port, plane) in block.planes.iter().zip(&read.planes) {
-                    bindings.set(port, plane).map_err(device)?;
+                    bindings.set(&self.unallocating, port, plane).map_err(SubmitError::from)?;
                 }
             }
         }
         // Conditioning rows in slot order, widened to F32 and padded.
-        let crate::HeadConditioning::Rows(rows) = core.conditioning() else {
-            return Err(invalid(
-                "a head reading target history enters host conditioning rows",
-            ));
-        };
         let row_bytes = self.geometry.hidden as usize * 4;
         let mut conditioning = Vec::with_capacity(slots * row_bytes);
         for rows in rows {
@@ -1486,10 +1555,10 @@ impl NativeSharedHeadProgram {
             return Err(invalid("head conditioning bytes differ from its slots"));
         }
         conditioning.resize(slots * row_bytes, 0);
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
         active
             .write_input(&graph.conditioning, &conditioning)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         // The first pass's tokens gather by table row: of a streamed table,
         // by the slots their rows are brought to. A chained pass gathers
         // the device's selections through the table's directory.
@@ -1510,7 +1579,7 @@ impl NativeSharedHeadProgram {
             .passes
             .iter()
             .filter_map(|pass| pass.landed.as_ref())
-            .map(|ports| ports.queue(&self.graphs.embedding, &mut bindings))
+            .map(|ports| ports.queue(&self.graphs.embedding, &self.unallocating, &mut bindings))
             .collect::<Result<Vec<_>, _>>()
             .map_err(invalid)?;
         active
@@ -1518,7 +1587,7 @@ impl NativeSharedHeadProgram {
                 &graph.tokens,
                 &i32_bytes(rows.iter().flat_map(|row| [*row, 0])),
             )
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let words = self.geometry.vocabulary.div_ceil(32) as usize;
         for (ports, pass) in graph
             .passes
@@ -1529,29 +1598,27 @@ impl NativeSharedHeadProgram {
                 let controls = PassControls::new(pass, read.domain, slots, segments)?;
                 active
                     .write_input(&block.coordinates, &controls.coordinates)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 active
                     .write_input(&block.visible, &controls.visible)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 active
                     .write_input(&block.fresh, &controls.fresh)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 active
                     .write_input(&block.destinations, &controls.destinations)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             readout::write_selection(pass, &mut active, &ports.selection, slots, words)?;
         }
-        let mut output = output;
-        let outputs = output
+        let active_output = output
             .activate(&graph.plan)
             .map_err(SubmitError::Invariant)?;
-        let (outputs, completion) = active
-            .attach(bindings, outputs)
-            .and_then(|ready| ready.submit())
-            .map_err(device)?;
+        let (active_output, completion) = active_output
+            .run(|outputs| active.attach(bindings, outputs).and_then(|ready| ready.submit()))
+            .map_err(SubmitError::from)?;
         let landed_reads = landed.into_iter().map(SelectedRead::submitted).collect();
-        let owner = output.publish(outputs);
+        let owner = active_output.publish();
         let selections = HeadSelections {
             tokens: owner
                 .tensor(&graph.output)
@@ -1565,8 +1632,9 @@ impl NativeSharedHeadProgram {
         Ok((
             completion,
             HeadOutput {
-                selections: Some(selections),
+                selected: HeadSelected::Proposals(selections),
                 landed_reads,
+                expert_steps: Vec::new(),
             },
         ))
     }
@@ -1582,10 +1650,7 @@ impl HeadProgram for NativeSharedHeadProgram {
     ) -> Result<Self::Submission, (SubmitError, ValidatedHeadLaunch)> {
         let queued = {
             let (core, workspace, output) = launch.execution_parts_mut();
-            match output.take() {
-                Some(output) => self.queue(core, workspace, output),
-                None => Err(invalid("head graph output lease is absent")),
-            }
+            self.queue(core, workspace, output)
         };
         let (completion, output) = match queued {
             Ok(queued) => queued,
@@ -1598,5 +1663,45 @@ impl HeadProgram for NativeSharedHeadProgram {
             workspace,
             output,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_head_admits_launch_matches_shared_head_graph_classes() {
+        let limits = ResourceLimits {
+            max_launch_rows: 16,
+            max_prefill_rows: 16,
+            max_launch_slots: 8,
+            max_selected_rows: 8,
+            max_drafting_slots: 4,
+            exported_logits_rows: 0,
+            max_images_per_request: 1,
+            max_image_cells: 0,
+            lookahead: false,
+            chain_capacity: std::num::NonZeroUsize::MIN,
+            conversations: std::num::NonZeroUsize::MIN,
+        };
+        let proposals = 3usize;
+        let classes = shared_head_graph_classes(limits, proposals).unwrap();
+        let set: std::collections::BTreeSet<_> = classes.iter().copied().collect();
+        for actual_slots in 0..=6 {
+            for steps in 0..=5 {
+                let admitted = shared_head_admits_launch(limits, proposals, actual_slots, steps);
+                let expected = actual_slots >= 1
+                    && actual_slots <= shared_head_slot_bound(limits)
+                    && row_class(actual_slots).is_some_and(|slots| {
+                        set.contains(&SharedHeadGraphClass {
+                            slots: slots as u64,
+                            steps: steps as u64,
+                            shaped: false,
+                        })
+                    });
+                assert_eq!(admitted, expected, "slots={actual_slots} steps={steps}");
+            }
+        }
     }
 }

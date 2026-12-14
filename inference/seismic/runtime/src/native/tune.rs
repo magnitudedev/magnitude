@@ -23,28 +23,32 @@
 //! interrupted. Expiry is neither a numerical nor an execution rejection.
 
 pub use super::admission::{
-    Constraint, GOVERNING_STEP, GoverningStep, NumericalObservation, NumericalRequirement,
-    Reselection, Violation, admit, governing_ratio, reselect,
+    BF16_ROUNDING_RMS, Constraint, GOVERNING_STEP, GoverningStep, MARGIN_BITS,
+    NumericalObservation, NumericalRequirement, Reselection, Violation, admit, governing_ratio,
+    reselect,
 };
 use super::budget::{Footprint, Linear, Observed, PointPrices, Quote};
+use seismic_lang::checked::OnDevice;
 pub use super::comparison::{
     COMPARISON_VERSION, Difference, StepPower, SubjectComparison, SubjectMeasurement,
 };
 use super::plan::{self, PointShape};
 use super::sampling::{Rates, Sequence};
 use super::search::{Cost, LaunchKey, ParameterValues, SearchSettings};
+use super::survey::{SurveyIndex, SurveyRecord, SurveyedPoint, SurveyedRow, SurveyedWork, WorkOutcome};
 use super::timing::{OutputPool, PointTiming};
 use super::validation::{PreparedPoint, Validator};
 use super::{FormationClass, HeldPrograms, NativePrepared, Rendered};
 use crate::api::device::DeviceInner;
+use crate::memory::Charges;
 use crate::api::kernel::{EncodedArgs, PrepareError};
 use crate::api::{CallError, TensorError};
 use seismic_compiler::errors::ExecutionError;
 use seismic_compiler::prepared::{validate_invocation, InvocationContract};
 use seismic_lang::checked::{
-    CheckedModule, NativeDefault, NativeImplementation, NativeNatExpr, NativeSpecialization,
+    CheckedModule, NativeImplementation, NativeParameter, NativeSpecialization,
 };
-use seismic_lang::entry::{ElementBindings, LogicalEntry, ParameterKind, TensorAccess};
+use seismic_lang::entry::{ElementBindings, LogicalEntry, ParameterKind, Writer};
 use seismic_lang::expr::SymbolValue;
 use seismic_lang::ids::EntryId;
 use seismic_lang::registry::BackendName;
@@ -52,7 +56,7 @@ use seismic_measure::{
     median, median_of, sample, warm, Clock, Counted, Deadline, Raise, Rounds, Shuffle, Slotted,
     Tally, Verdict, WorkError,
 };
-pub use seismic_native_target::process::{return_freed_pages, ProcessMemory};
+pub use seismic_native_target::process::{return_freed_pages, ProcessFootprint, ProcessId, ProcessMemory};
 pub use seismic_native_target::workers::{Narrowed, Workers};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,11 +94,11 @@ pub struct PointSpec {
     pub census: bool,
 }
 
-fn discovery_selected(specs: &[PointSpec], index: usize) -> bool {
-    if specs.iter().any(|spec| spec.census) {
-        specs[index].census
+fn discovery_selected(points: &[PointState], index: usize) -> bool {
+    if points.iter().any(|point| point.spec.census) {
+        points[index].spec.census
     } else {
-        specs[index].weight > 0.0
+        points[index].spec.weight > 0.0
     }
 }
 
@@ -183,7 +187,8 @@ pub trait PointSource<'a> {
 /// measures ([`PointSource::surveyed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurveyProgress {
-    /// Every configuration the survey forms and measures.
+    /// Every configuration the survey forms and measures: the defaults,
+    /// and one standing for each work at a point no other runs.
     pub configurations: usize,
     /// Those whose formation ran (some may have been excluded by it).
     pub formed: usize,
@@ -299,15 +304,16 @@ impl<'a> TuningPoint<'a> {
         })
     }
 
-    /// The point with the cold copies its timed passes on `device` run.
-    fn timed(mut self, device: &DeviceInner) -> Result<Self, BuildError> {
-        if let Some(cold) = super::point::cold_bytes(device) {
+    /// The point with the cold copies its timed passes on `charges`'
+    /// device run, allocated through them.
+    fn timed(mut self, charges: &Charges) -> Result<Self, BuildError> {
+        if let Some(cold) = super::point::cold_bytes(charges.device()) {
             let workload = self
                 .workload
                 .iter()
                 .map(|index| self.rotation[*index].clone())
                 .collect::<Vec<_>>();
-            self.copies = super::point::cold_copies(&workload, cold).map_err(BuildError::of)?;
+            self.copies = super::point::cold_copies(charges, &workload, cold).map_err(BuildError::of)?;
         }
         Ok(self)
     }
@@ -545,8 +551,11 @@ pub struct DeclaredParameter {
 pub enum TuningMethod {
     /// The defaults, measured at the points discovered so far.
     Census,
-    /// Every admissible configuration, `samples` per point.
-    Survey { samples: usize },
+    /// Every work of every surveyed configuration at each point, `samples`
+    /// per point, and that record ([`SurveyRecord`]). The configurations
+    /// recorded are the defaults and the one chosen, each composed from the
+    /// work it runs at each point.
+    Survey { samples: usize, record: SurveyRecord },
     /// A search of each independent group of the planned domain
     /// ([`GroupSearch`]): the groups of launches that run together, or the
     /// one group that is a program formed whole. `candidates` are the
@@ -594,6 +603,12 @@ pub enum TuningDisposition {
     /// The formed declaration default remains usable when the first allowance
     /// cannot qualify a candidate. This never supplies fidelity or service evidence.
     CanonicalFallback {
+        artifact: String,
+    },
+    /// The declaration's numerical validation reference oracle is served when a
+    /// distinct hardware-optimal default failed numerical admission under the
+    /// caller's policy (e.g., F16 activations or strict alpha).
+    ReferenceFallback {
         artifact: String,
     },
 }
@@ -765,13 +780,11 @@ pub struct SearchPlan {
     pub start: Vec<ParameterValues>,
 }
 
-/// Every admissible configuration that runs work of its own at the points,
-/// measured and validated (development; [`SurveyDomain`]). What is surveyed
-/// is what the caller names: the declared domain with `domains` in place of
-/// the value lists they name. The configurations are visited in the
-/// declaration's order, a batch at a time, and never held: what a survey
-/// holds is the record it returns, one entry for each configuration it
-/// visited.
+/// The work of every admissible configuration that runs work of its own,
+/// measured and validated once at each point (development;
+/// [`SurveyDomain`], [`super::survey`]). What is surveyed is what the caller
+/// names: the declared domain with `domains` in place of the value lists
+/// they name.
 #[derive(Clone, Debug)]
 pub struct SurveyPlan {
     /// Samples per point of every configuration.
@@ -884,12 +897,13 @@ fn held_bytes(device: &DeviceInner, charged: u64, retained: u64, footprint: Opti
 /// timing: with the cold copies of its workload ([`TuningPoint::timed`]),
 /// which are part of its build.
 fn build_point<'a>(
-    device: &DeviceInner,
+    charges: &Charges,
     source: &mut dyn PointSource<'a>,
     spec: &PointSpec,
     index: usize,
     resident: &mut Observed,
 ) -> Result<Option<TuningPoint<'a>>, TuneError> {
+    let device = charges.device();
     let before = device.room(seismic_topology::Contract::DeviceOnly);
     // What the source built for a point that is not made is given up with
     // it: nothing holds the point, so nothing would give it up later.
@@ -900,10 +914,13 @@ fn build_point<'a>(
                 source.release(index);
             }
             point?
-                .timed(device)
+                .timed(charges)
                 .inspect_err(|_| source.release(index))
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            source.release(index);
+            Err(error)
+        }
     };
     match built {
         Ok(point) => Ok(Some(point)),
@@ -993,6 +1010,12 @@ pub struct PieceMemory {
     /// process is the process's footprint, from before the load's tuning
     /// began.
     pub ledger_peak_bytes: u64,
+    /// The process's footprint once the piece's inputs were built or
+    /// restored: what its operations added to the host beyond the inputs
+    /// it keeps resident is its footprint's peak over this, as
+    /// [`NativeSearch::largest_footprint`] prices them on the device. None
+    /// where the system reports no footprint.
+    pub resident_footprint: Option<u64>,
 }
 
 impl PieceMemory {
@@ -1095,19 +1118,19 @@ pub struct Standing {
     /// it ([`GroupSearch::exhausted`]): the one way a search ends before
     /// its load's budget does.
     pub exhausted: bool,
-    /// Programs the search formed so far, with `forming_seconds` what
-    /// forming them took: launch variants where launches are formed
+    /// Programs the unit formed so far, each once, with `forming_seconds`
+    /// what forming them took: launch variants where launches are formed
     /// separately, configurations where the program is formed whole. The
-    /// defaults' programs, which the census formed as preparation, are not
-    /// among them.
+    /// defaults' programs, formed as preparation, are among them.
     pub programs: usize,
     /// What forming programs has taken so far.
     pub forming_seconds: f64,
 }
 
 pub struct TuneRequest<'r, 'a> {
-    pub device: &'r Arc<DeviceInner>,
-    pub module: &'r CheckedModule,
+    /// What the tuning allocates through: its device's charges.
+    pub charges: &'r Charges,
+    pub module: Arc<CheckedModule>,
     pub entry: EntryId,
     pub bindings: ElementBindings,
     /// Values of every static dimension.
@@ -1120,14 +1143,14 @@ pub struct TuneRequest<'r, 'a> {
 }
 
 /// Forms configurations of one entry's implementation.
-struct Formation<'s, 'm> {
-    device: &'s Arc<DeviceInner>,
-    module: &'m CheckedModule,
+struct Formation<'s> {
+    charges: &'s Charges,
+    module: &'s Arc<CheckedModule>,
     entry: EntryId,
     logical: &'s Arc<LogicalEntry>,
     bindings: &'s ElementBindings,
     cpu: Option<&'static CpuNativeKernels>,
-    implementation: &'s NativeImplementation,
+    implementation: &'s OnDevice,
     /// The unit's defaults: what a launch's source is rendered at.
     default: &'s NativeSpecialization,
     /// The served shapes beyond the points' ([`PointSource::served`]).
@@ -1166,11 +1189,7 @@ enum Product {
 /// How many formation calls run at once: each on a thread of its own, as
 /// many as the host runs in parallel.
 fn formation_threads(calls: usize) -> usize {
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(calls)
-        .max(1)
+    seismic_threads::share().get().min(calls).max(1)
 }
 
 /// `form` each of `work` on the threads lent to `device`'s former, at most
@@ -1252,16 +1271,10 @@ struct FormationPrice {
 impl FormationPrice {
     /// The price of one challenger formation call that does `formative`;
     /// none while nothing it can be priced by was observed. `toolchain`:
-    /// what the device's toolchain's compiles took in this process. Where
-    /// the toolchain loads through a platform cache (`platform`), a load
-    /// may take a compile's time, so until one is observed it is priced as
-    /// the longest compile observed.
-    fn of(&self, (class, entries): Formative, toolchain: &Linear, platform: bool) -> Option<f64> {
+    /// what the device's toolchain's compiles took in this process.
+    fn of(&self, (class, entries): Formative, toolchain: &Linear) -> Option<f64> {
         match class {
-            FormationClass::Kept => self
-                .kept
-                .price()
-                .or_else(|| (platform && toolchain.longest() > 0.).then(|| toolchain.longest())),
+            FormationClass::Kept => self.kept.price(),
             FormationClass::Compiled => match (self.compiled.each(), self.compiled.mean()) {
                 (Some(_), _) => self.compiled.price(entries),
                 (None, Some((seconds, size))) => {
@@ -1305,9 +1318,9 @@ impl FormationPrice {
 /// whole programs of its challengers. It reads nothing of the unit's
 /// search and submits nothing to the device, so it runs on any thread
 /// while the device measures other work.
-pub struct Forming<'m> {
-    device: Arc<DeviceInner>,
-    module: &'m CheckedModule,
+pub struct Forming {
+    charges: Charges,
+    module: Arc<CheckedModule>,
     entry: EntryId,
     logical: Arc<LogicalEntry>,
     bindings: ElementBindings,
@@ -1320,7 +1333,7 @@ pub struct Forming<'m> {
     work: Vec<(Formable, Rendered)>,
 }
 
-impl Forming<'_> {
+impl Forming {
     /// The threads the compile's calls run on at once: what its consumer
     /// counts against the threads the host has, so that every compile in
     /// flight runs on threads of its own, as it was priced
@@ -1339,20 +1352,20 @@ impl Forming<'_> {
         let held = |device: &DeviceInner| {
             held_bytes(
                 device,
-                device.device_ledger().charged,
+                device.allocated(),
                 0,
                 ProcessMemory::footprint_now(),
             )
         };
-        let before = held(&self.device);
-        let products = concurrently(&self.device, &self.work, |(formable, rendered)| {
-            let class = rendered.class(&self.device);
+        let before = held(self.charges.device());
+        let products = concurrently(self.charges.device(), &self.work, |(formable, rendered)| {
+            let class = rendered.class(self.charges.device());
             let began = Instant::now();
             let product = match formable {
                 Formable::Launches(sources) => Product::Launches(
                     NativePrepared::hold_launch_variants(
-                        &self.device,
-                        self.module,
+                        self.charges.device(),
+                        &self.module,
                         self.entry,
                         &self.bindings,
                         &self.default,
@@ -1363,8 +1376,8 @@ impl Forming<'_> {
                 ),
                 Formable::Program(specialization) => Product::Program(
                     NativePrepared::prepare_implementation(
-                        &self.device,
-                        self.module,
+                        self.charges.device(),
+                        &self.module,
                         self.entry,
                         &self.logical,
                         self.bindings.clone(),
@@ -1379,7 +1392,7 @@ impl Forming<'_> {
             (class, product, began.elapsed())
         });
         Formed {
-            added_bytes: held(&self.device) as f64 - before as f64,
+            added_bytes: held(self.charges.device()) as f64 - before as f64,
             calls: self
                 .work
                 .into_iter()
@@ -1415,21 +1428,28 @@ struct FormedCall {
     elapsed: Duration,
 }
 
-impl UnitSearch<'_, '_> {
+impl UnitSearch<'_> {
     /// What building the inputs the unit holds took, each point's at its
     /// class's price: what giving them up is held to before the load has
     /// observed inputs given up. It frees what building them allocated and
     /// writes nothing.
     pub fn inputs_built(&self) -> Quote {
         let resident: Box<dyn Iterator<Item = usize> + '_> = match &self.progress {
-            Progress::Discovering(slots) => Box::new(
+            Progress::Ungrounded { .. } => return Quote::default(),
+            Progress::Grounded {
+                phase: SearchPhase::Discovering { slots, .. },
+                ..
+            } => Box::new(
                 slots
                     .iter()
                     .enumerate()
                     .filter(|(_, timed)| timed.as_ref().is_some_and(|timed| timed.point.resident()))
                     .map(|(index, _)| index),
             ),
-            Progress::Searching(searching) => Box::new(
+            Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } => Box::new(
                 searching
                     .timed
                     .iter()
@@ -1441,46 +1461,93 @@ impl UnitSearch<'_, '_> {
         };
         let mut built = Quote::default();
         for index in resident {
-            built.add(self.builds[index].price(), 1);
+            built.add(self.points[index].build.price(), 1);
         }
         built
     }
 
 }
 
+/// Identity of the canonical program formed by a [`Grounding`]: units that
+/// differ only in their served row range share one canonical program.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GroundingKey {
+    entry: EntryId,
+    bindings: ElementBindings,
+    default: NativeSpecialization,
+    reference: Option<NativeSpecialization>,
+}
+
 /// The compile of a unit's canonical program ([`UnitSearch::grounding`]).
-pub struct Grounding<'m> {
-    device: Arc<DeviceInner>,
-    module: &'m CheckedModule,
+pub struct Grounding {
+    charges: Charges,
+    module: Arc<CheckedModule>,
     entry: EntryId,
     logical: Arc<LogicalEntry>,
     bindings: ElementBindings,
     default: NativeSpecialization,
+    reference: Option<NativeSpecialization>,
     cpu: Option<&'static CpuNativeKernels>,
     implementation: NativeImplementation,
     served: Vec<BTreeMap<String, u64>>,
 }
 
-impl Grounding<'_> {
-    /// Form the canonical program, to the end.
+impl Grounding {
+    /// The canonical program identity this grounding forms.
+    pub fn canonical_key(&self) -> GroundingKey {
+        GroundingKey {
+            entry: self.entry,
+            bindings: self.bindings.clone(),
+            default: self.default.clone(),
+            reference: self.reference.clone(),
+        }
+    }
+
+    /// Form the canonical default program, and any distinct numerical
+    /// validation reference concurrently so `Stage::Discovery` never blocks
+    /// on synchronous single-threaded compilation. Reference formation
+    /// failures are deferred to discovery so mandatory canonical preparation
+    /// stays total.
     pub fn run(self) -> Grounded {
         let began = Instant::now();
         let kernel = NativePrepared::prepare_implementation(
-            &self.device,
-            self.module,
+            self.charges.device(),
+            &self.module,
             self.entry,
             &self.logical,
-            self.bindings,
+            self.bindings.clone(),
             self.default,
             self.cpu,
-            self.implementation,
+            self.implementation.clone(),
         )
         .map_err(|error| TuneError::DefaultUnusable(Exclusion::Formation(prepare_message(error))))
         // Serving runs the defaults wherever no other choice stands.
         .and_then(|kernel| serving(kernel, &self.served).map_err(TuneError::DefaultUnusable));
+        let elapsed = began.elapsed();
+        let reference = if kernel.is_ok() {
+            self.reference.and_then(|reference| {
+                let ref_began = Instant::now();
+                let formed = NativePrepared::prepare_implementation(
+                    self.charges.device(),
+                    &self.module,
+                    self.entry,
+                    &self.logical,
+                    self.bindings,
+                    reference,
+                    self.cpu,
+                    self.implementation,
+                )
+                .ok()
+                .and_then(|ref_kernel| serving(ref_kernel, &self.served).ok());
+                formed.map(|ref_kernel| (ref_kernel, ref_began.elapsed()))
+            })
+        } else {
+            None
+        };
         Grounded {
             kernel,
-            elapsed: began.elapsed(),
+            reference,
+            elapsed,
         }
     }
 }
@@ -1489,6 +1556,7 @@ impl Grounding<'_> {
 /// to take ([`UnitSearch::grounded`]).
 pub struct Grounded {
     kernel: Result<Arc<NativePrepared>, TuneError>,
+    reference: Option<(Arc<NativePrepared>, Duration)>,
     elapsed: Duration,
 }
 
@@ -1513,11 +1581,11 @@ fn serving(
     Ok(kernel)
 }
 
-impl<'m> Formation<'_, 'm> {
+impl Formation<'_> {
     /// What the one call forming `formable` does, read from the device's
     /// live programs and the artifact store before it starts.
     fn class(&self, formable: &Formable) -> Formative {
-        self.rendered(formable).class(self.device)
+        self.rendered(formable).class(self.charges.device())
     }
 
     /// Whether forming `formable` renders any program for a toolchain.
@@ -1534,8 +1602,8 @@ impl<'m> Formation<'_, 'm> {
             .entry(formable.clone())
             .or_insert_with(|| match formable {
                 Formable::Launches(sources) => NativePrepared::launch_variants_rendered(
-                    self.device,
-                    self.module,
+                    self.charges.device(),
+                    self.module.as_ref(),
                     self.entry,
                     self.bindings,
                     &self.default,
@@ -1543,8 +1611,8 @@ impl<'m> Formation<'_, 'm> {
                     sources,
                 ),
                 Formable::Program(specialization) => NativePrepared::implementation_rendered(
-                    self.device,
-                    self.module,
+                    self.charges.device(),
+                    self.module.as_ref(),
                     self.entry,
                     self.logical,
                     self.bindings,
@@ -1564,8 +1632,7 @@ impl<'m> Formation<'_, 'm> {
     fn quote(&self, formables: &[Formable]) -> Quote {
         let mut quote = Quote::default();
         let threads = formation_threads(formables.len());
-        let toolchain = self.device.programs.compiled();
-        let platform = self.device.programs.platform_cached();
+        let toolchain = self.charges.device().programs.compiled();
         let formatives = formables
             .iter()
             .map(|formable| self.class(formable))
@@ -1582,7 +1649,7 @@ impl<'m> Formation<'_, 'm> {
             let in_turn = calls.len().div_ceil(threads) as f64 / calls.len() as f64;
             let seconds = calls
                 .iter()
-                .map(|formative| price.of(**formative, &toolchain, platform))
+                .map(|formative| price.of(**formative, &toolchain))
                 .sum::<Option<f64>>();
             quote.add(seconds.map(|seconds| seconds * in_turn), 1);
         }
@@ -1591,16 +1658,16 @@ impl<'m> Formation<'_, 'm> {
 
     /// The compile of `formables`, each classed as it is priced, to run on
     /// any thread; none when they are none.
-    fn forming(&self, formables: Vec<Formable>) -> Option<Forming<'m>> {
+    fn forming(&self, formables: Vec<Formable>) -> Option<Forming> {
         (!formables.is_empty()).then(|| Forming {
-            device: self.device.clone(),
-            module: self.module,
+            charges: self.charges.clone(),
+            module: Arc::clone(self.module),
             entry: self.entry,
             logical: self.logical.clone(),
             bindings: self.bindings.clone(),
             default: self.default.clone(),
             cpu: self.cpu,
-            implementation: self.implementation.clone(),
+            implementation: self.implementation.implementation().clone(),
             served: self.served.to_vec(),
             work: formables
                 .into_iter()
@@ -1729,6 +1796,31 @@ struct Incumbent<'s> {
     points: &'s [PointMeasurement],
 }
 
+/// Shared sustained clock slot for a device across all tuning units in a load.
+type ClockSlot = Rc<std::cell::RefCell<Option<Arc<Clock<CallError>>>>>;
+
+/// Return the shared clock slot for `device`, creating one if no unit on
+/// `device` currently holds one. Stored via `Weak` so the clock (and its
+/// device gauge) is freed as soon as all tuning units on `device` are dropped.
+fn shared_clock(device: &Arc<DeviceInner>) -> ClockSlot {
+    thread_local! {
+        static DEVICE_CLOCKS: std::cell::RefCell<
+            HashMap<usize, std::rc::Weak<std::cell::RefCell<Option<Arc<Clock<CallError>>>>>>,
+        > = std::cell::RefCell::new(HashMap::new());
+    }
+    DEVICE_CLOCKS.with(|map| {
+        let mut guard = map.borrow_mut();
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let key = Arc::as_ptr(device) as usize;
+        if let Some(slot) = guard.get(&key).and_then(std::rc::Weak::upgrade) {
+            return slot;
+        }
+        let slot = Rc::new(std::cell::RefCell::new(None));
+        guard.insert(key, Rc::downgrade(&slot));
+        slot
+    })
+}
+
 /// What a session of matched rounds is run with.
 struct Matching<'s> {
     deadline: Deadline,
@@ -1738,31 +1830,39 @@ struct Matching<'s> {
     /// by.
     rates: &'s mut Rates,
     shuffle: &'s mut Shuffle,
-    /// The device's sustained clock, held by the unit from its first
-    /// session ([`Clock`]).
-    clock: &'s mut Option<Arc<Clock<CallError>>>,
+    /// The device's sustained clock, shared by the load's units on the same
+    /// device from the first session ([`Clock`]).
+    clock: &'s ClockSlot,
     /// What the unit's witnesses and rounds have cost and how often each
     /// ended a challenger: the order its challengers' tests are taken in.
     sequence: &'s mut Sequence,
 }
 
 /// Bring the device of `placed`'s slots to its sustained clock for the
-/// session that follows at once, with the clock its unit holds in `held`:
-/// the unit's own work, which is `placed`'s first slot's when the unit
-/// holds none yet ([`Clock::hold`]).
+/// session that follows at once, with the clock held in `held`:
+/// `placed`'s first slot's when the device holds none yet ([`Clock::hold`]).
 fn raise(
-    held: &mut Option<Arc<Clock<CallError>>>,
+    held: &ClockSlot,
     placed: &[PointTiming],
     settings: &SearchSettings,
     min_sample_seconds: f64,
     deadline: Deadline,
-) -> Result<(), WorkError<CallError>> {
+) -> Result<Option<Arc<Clock<CallError>>>, WorkError<CallError>> {
     let Some(first) = placed.first() else {
-        return Ok(());
+        return Ok(held.borrow().clone());
     };
     // The device's state is asked the evidence a lead is.
-    let clock = Clock::hold(held, first.slot(), min_sample_seconds, settings.error_rate)?;
-    warm(&clock, placed, deadline)
+    let clock = {
+        let mut guard = held.borrow_mut();
+        Clock::hold(
+            &mut *guard,
+            first.slot(),
+            min_sample_seconds,
+            settings.error_rate,
+        )?
+    };
+    warm(&clock, placed, deadline)?;
+    Ok(Some(clock))
 }
 
 /// What a challenger new to the unit takes at the timed points besides its
@@ -2067,11 +2167,11 @@ fn measure_matched(
         let mut candidate_slots = Vec::new();
         let admitting = Instant::now();
         for (point, workload) in points.iter().enumerate() {
-            let mut timing = match PointTiming::reusing_outputs(
+            let mut timing = match outputs.timing(
                 &formed.kernel,
+                &workload.label,
                 workload.workload_rotation(),
                 workload.copies(),
-                outputs.at(&workload.label),
             ) {
                 Ok(timing) => timing,
                 Err(error) => {
@@ -2164,11 +2264,11 @@ fn measure_matched(
             }
             continue;
         }
-        let beside = PointTiming::reusing_outputs(
+        let beside = outputs.timing(
             incumbent.kernel,
+            &workload.label,
             workload.workload_rotation(),
             workload.copies(),
-            outputs.at(&workload.label),
         )
         .map_err(|error| WorkError::Failed(measurement_failure(points, point, error)))
         .and_then(|mut timing| {
@@ -2254,27 +2354,31 @@ fn measure_matched(
     // device is given nothing but the session's work. A device that cannot
     // be raised samples nothing.
     let sampling = Instant::now();
-    if let Err(error) = raise(
+    let clock = match raise(
         matching.clock,
         &placed,
         matching.settings,
         minimum,
         matching.deadline,
     ) {
-        if let WorkError::Failed(error) = error {
-            let exclusion = Exclusion::measuring("device clock".into(), error);
-            for (failure, pairing) in failures.iter_mut().zip(&mut rounds.pairings) {
-                failure.get_or_insert(exclusion.clone());
-                pairing.admitted = 0;
+        Ok(clock) => clock,
+        Err(error) => {
+            if let WorkError::Failed(error) = error {
+                let exclusion = Exclusion::measuring("device clock".into(), error);
+                for (failure, pairing) in failures.iter_mut().zip(&mut rounds.pairings) {
+                    failure.get_or_insert(exclusion.clone());
+                    pairing.admitted = 0;
+                }
             }
+            matching.clock.borrow().clone()
         }
-    }
+    };
     while let Err(failure) = sample(
         &mut placed,
         minimum,
         &mut rounds,
         matching.shuffle,
-        matching.clock.as_deref(),
+        clock.as_deref(),
         matching.deadline,
     ) {
         let error = match failure.error {
@@ -2459,6 +2563,17 @@ enum Keying {
 }
 
 impl Keying {
+    /// How a survey keys `implementation`'s points: by the launches that
+    /// work and the parameters they read, launch-scoped ones included,
+    /// every entry parameter told apart (no boundary).
+    fn of(implementation: &NativeImplementation) -> Self {
+        if implementation.launch_scoped() {
+            Self::Launches(Vec::new())
+        } else {
+            Self::Whole(Influence::of(implementation))
+        }
+    }
+
     /// The key of `specialization` at a point where the launches `working`
     /// do work.
     fn key(
@@ -2480,7 +2595,7 @@ impl Keying {
 /// configurations, and a change is forecast to run the launches the
 /// configuration it changes ran.
 struct Declared<'s> {
-    implementation: &'s NativeImplementation,
+    implementation: &'s OnDevice,
     keying: &'s Keying,
 }
 
@@ -2501,6 +2616,16 @@ impl plan::Domain for Declared<'_> {
         values: &[u64],
     ) -> Result<Option<NativeSpecialization>, plan::PlanError> {
         plan::TuningPartition::nearest(self.implementation, base, parameters, values)
+    }
+
+    fn admissible(
+        &self,
+        base: &NativeSpecialization,
+        parameters: &[plan::ParameterAddress],
+        after: Option<&[u64]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u64>>, plan::PlanError> {
+        plan::TuningPartition::admissible(self.implementation, base, parameters, after, limit)
     }
 
     fn forecast(
@@ -2527,8 +2652,7 @@ struct Placed<'a> {
 fn place<'a>(
     kernel: &Arc<NativePrepared>,
     points: &[PreparedPoint<'a>],
-    influence: &Influence,
-    values: &ParameterValues,
+    keyed: &dyn Fn(Vec<usize>) -> LaunchKey,
     outputs: &mut OutputPool,
     // A challenger is admitted, and its admission observed in its unit's
     // class; the defaults (none) are the reference.
@@ -2547,11 +2671,11 @@ fn place<'a>(
             .map(
                 |(index, point)| -> Result<PointTiming<'a>, WorkError<Exclusion>> {
                     deadline.check(Duration::ZERO)?;
-                    Ok(PointTiming::reusing_outputs(
+                    Ok(outputs.timing(
                         kernel,
+                        &point.label,
                         point.workload_rotation(),
                         point.copies(),
-                        outputs.at(&point.label),
                     )
                     .map_err(|error| measurement_failure(points, index, error))?)
                 },
@@ -2559,17 +2683,23 @@ fn place<'a>(
             .collect::<Result<Vec<_>, _>>()?;
         for (point, timing) in points.iter().zip(&mut timings) {
             if !qualify {
-                point.price_before(timing, deadline)?;
-                // The defaults' first run is retained as the reference here.
-                point.retain_default(timing, deadline)?;
+                if point.is_reference(timing.prepared()) {
+                    point.price_before(timing, deadline)?;
+                    // The reference's first run is retained as the reference here.
+                    point.retain_default(timing, deadline)?;
+                } else {
+                    // Default differs from the validation reference: validate
+                    // default against the reference oracle on its first pass.
+                    let kernel = timing.prepared().clone();
+                    point.admit_before(Some(timing), &kernel, &keyed, deadline)?;
+                }
                 continue;
             }
             let kernel = timing.prepared().clone();
-            let key = |working| influence.key(working, values);
             if gated {
-                point.admit_before(Some(timing), &kernel, &key, deadline)?;
+                point.admit_before(Some(timing), &kernel, &keyed, deadline)?;
             } else {
-                point.observe_before(Some(timing), &kernel, &key, deadline)?;
+                point.observe_before(Some(timing), &kernel, &keyed, deadline)?;
             }
         }
         Ok(timings)
@@ -2580,7 +2710,7 @@ fn place<'a>(
     let timings = timings?;
     let keys = timings
         .iter()
-        .map(|timing| influence.key(timing.working_launches(), values))
+        .map(|timing| keyed(timing.working_launches()))
         .collect();
     Ok(Placed { timings, keys })
 }
@@ -2594,7 +2724,10 @@ struct Sampling {
 
 /// Measures configurations at the tuning points, once per point and key.
 struct PointSurveyor {
-    influence: Influence,
+    /// How a point is keyed: by the launches that work and the parameters
+    /// they read, launch-scoped ones included, as the unit's search keys its
+    /// own (a survey keys by every entry parameter: no boundary).
+    keying: Keying,
     /// Every point measured so far, by point label and key.
     measured: HashMap<(String, LaunchKey), PointMeasurement>,
     outputs: OutputPool,
@@ -2605,18 +2738,32 @@ struct PointSurveyor {
     shuffle: Shuffle,
     /// The device's sustained clock, held from the first session
     /// ([`Clock`]).
-    clock: Option<Arc<Clock<CallError>>>,
+    clock: ClockSlot,
 }
 
 impl PointSurveyor {
-    fn new(implementation: &NativeImplementation, gated: bool) -> Self {
+    fn new(implementation: &NativeImplementation, gated: bool, charges: &Charges) -> Self {
+        Self::with_clock(
+            implementation,
+            gated,
+            charges,
+            Rc::new(std::cell::RefCell::new(None)),
+        )
+    }
+
+    fn with_clock(
+        implementation: &NativeImplementation,
+        gated: bool,
+        charges: &Charges,
+        clock: ClockSlot,
+    ) -> Self {
         Self {
-            influence: Influence::of(implementation),
+            keying: Keying::of(implementation),
             measured: HashMap::new(),
-            outputs: OutputPool::default(),
+            outputs: OutputPool::new(charges.clone()),
             gated,
             shuffle: Shuffle::default(),
-            clock: None,
+            clock,
         }
     }
 
@@ -2625,9 +2772,10 @@ impl PointSurveyor {
     /// a device raised as a search with `settings` raises it.
     fn measure(
         &mut self,
+        implementation: &NativeImplementation,
         kernel: &Arc<NativePrepared>,
         points: &[PreparedPoint<'_>],
-        values: &ParameterValues,
+        specialization: &NativeSpecialization,
         options: &Sampling,
         settings: &SearchSettings,
         admission: Option<&mut Observed>,
@@ -2636,8 +2784,7 @@ impl PointSurveyor {
         let Placed { timings, keys } = place(
             kernel,
             points,
-            &self.influence,
-            values,
+            &|working| self.keying.key(implementation, working, specialization),
             &mut self.outputs,
             admission,
             self.gated,
@@ -2654,21 +2801,21 @@ impl PointSurveyor {
             .unzip();
         // Each point's own time, the count its caller named, at the
         // device's sustained clock.
-        let clock = |error: CallError| Exclusion::measuring("device clock".into(), error);
-        raise(
-            &mut self.clock,
+        let clock_error = |error: CallError| Exclusion::measuring("device clock".into(), error);
+        let clock = raise(
+            &self.clock,
             &timings,
             settings,
             options.min_sample_seconds,
             deadline,
         )
-        .map_err(|error| error.map(clock))?;
+        .map_err(|error| error.map(clock_error))?;
         sample(
             &mut timings,
             options.min_sample_seconds,
             &mut Counted::new(fresh.len(), options.samples),
             &mut self.shuffle,
-            self.clock.as_deref(),
+            clock.as_deref(),
             deadline,
         )
         .map_err(|failure| {
@@ -2728,15 +2875,18 @@ fn medians(measured: &[PointMeasurement]) -> Vec<f64> {
 #[derive(Clone, Debug, PartialEq)]
 enum ContenderStanding {
     /// Measured and admitted at the timed points; not yet through
-    /// [`Stage::Promote`].
-    Measured,
+    /// [`Stage::Promote`]. `against` is the choice it was compared with in
+    /// matched rounds, and `evidence` is what those rounds have shown. A
+    /// lead is one over that choice: rounds beside a choice since replaced
+    /// say nothing of the one served now.
+    Measured {
+        against: Configuration,
+        evidence: Tally,
+    },
     /// Its comparison with a choice that was served resolved as a trail
     /// ([`Verdict::Trails`]): it is slower than that choice, and than any
     /// choice that replaced it.
     Trailing,
-    /// It could not be formed or sampled again for its conversion, or it
-    /// failed a coverage witness.
-    Rejected(Exclusion),
     /// Served now or earlier: the defaults, and every challenger promoted.
     Served,
 }
@@ -2744,11 +2894,6 @@ enum ContenderStanding {
 /// A configuration measured and admitted at the timed points.
 struct Contender {
     specialization: NativeSpecialization,
-    /// Its formed kernel, held only while it serves or leads
-    /// ([`Ledger::release`]): a measured configuration that does neither
-    /// owns nothing on the device. What stays of it is its identity and
-    /// its measurements; a later conversion forms it again.
-    kernel: Option<Arc<NativePrepared>>,
     /// The identity of its formed artifact.
     artifact: String,
     /// What its launches' programs use ([`NativePrepared::launch_programs`]).
@@ -2762,12 +2907,25 @@ struct Contender {
     confirmed: Vec<PointMeasurement>,
     /// Its cost relative to the defaults' measurement.
     cost: Cost,
-    /// The choice it was compared with in matched rounds, and what those
-    /// rounds have shown. A lead is one over that choice: rounds beside a
-    /// choice since replaced say nothing of the one served now.
-    against: Configuration,
-    evidence: Tally,
     standing: ContenderStanding,
+}
+
+/// One configuration reached by the search, with how it was first formed
+/// (for challengers) and its outcome.
+struct Entry {
+    formation: Option<FormationRecord>,
+    outcome: EntryOutcome,
+}
+
+enum EntryOutcome {
+    Contender(Contender),
+    /// A configuration that could not be formed, run, admitted, re-formed
+    /// for conversion, or qualified at every coverage witness.
+    Excluded {
+        artifact: Option<String>,
+        launches: Vec<Option<seismic_native_target::LaunchProgram>>,
+        exclusion: Exclusion,
+    },
 }
 
 /// Every configuration a unit's search reached, and the choice it serves.
@@ -2777,18 +2935,12 @@ struct Contender {
 struct Ledger {
     /// In the order reached.
     order: Vec<Configuration>,
-    contenders: BTreeMap<Configuration, Contender>,
-    /// Configurations that could not be formed, run or admitted, each with
-    /// its artifact when one was formed.
-    excluded: BTreeMap<Configuration, (Option<String>, Exclusion)>,
+    entries: BTreeMap<Configuration, Entry>,
     incumbent: Configuration,
     /// Every choice served, in turn: the defaults, then each promotion.
     served: Vec<Configuration>,
     /// Leaders that failed a coverage witness.
     failed: usize,
-    /// Conversions begun, and those that ended in a promotion.
-    conversions: usize,
-    promotions: usize,
     /// How often a resolved comparison of a challenger with the served
     /// choice may be wrong.
     settings: SearchSettings,
@@ -2800,29 +2952,35 @@ struct Ledger {
     /// when what they are ranked against changes ([`Ledger::rerank`]): the
     /// served choice, a leader's measurement or the settings, each the
     /// work of a conversion.
-    resolved: BTreeSet<(Total, Configuration)>,
-    nominal: BTreeSet<(Total, Configuration)>,
-    /// The challengers that hold a formed kernel.
-    holding: BTreeSet<Configuration>,
-    /// How each challenger was formed before it was first measured.
-    formations: BTreeMap<Configuration, FormationRecord>,
+    resolved: BTreeSet<(Gain, Configuration)>,
+    nominal: BTreeSet<(Gain, Configuration)>,
+    /// The formed kernels currently held on the device: the served choice's,
+    /// and any challenger's that has not yet been released
+    /// ([`Ledger::release`]). A configuration not present here owns nothing
+    /// on the device; a later conversion forms it again.
+    kernels: BTreeMap<Configuration, Arc<NativePrepared>>,
+    /// Set once objective weights changed after challengers were already
+    /// measured, so `best_for_expiry` compares every validated contender's
+    /// rescored cost rather than locking in an earlier promotion.
+    rescored: bool,
 }
 
-/// A cost total, ordered.
+/// What a challenger gains on the served choice over the points that tell
+/// them apart ([`Cost::gain_over`]), ordered best first.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Total(f64);
+struct Gain(f64);
 
-impl Eq for Total {}
+impl Eq for Gain {}
 
-impl PartialOrd for Total {
+impl PartialOrd for Gain {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for Total {
+impl Ord for Gain {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
+        other.0.total_cmp(&self.0)
     }
 }
 
@@ -2835,54 +2993,143 @@ impl Ledger {
         settings: SearchSettings,
     ) -> Self {
         let incumbent = Configuration::of(default);
+        let artifact = kernel.artifact().0.clone();
+        let launches = kernel.launch_programs();
         Self {
             settings,
             resolved: BTreeSet::new(),
             nominal: BTreeSet::new(),
-            holding: BTreeSet::new(),
-            formations: BTreeMap::new(),
+            kernels: BTreeMap::from([(incumbent.clone(), kernel)]),
             order: vec![incumbent.clone()],
-            contenders: BTreeMap::from([(
+            entries: BTreeMap::from([(
                 incumbent.clone(),
-                Contender {
-                    specialization: default.clone(),
-                    artifact: kernel.artifact().0.clone(),
-                    launches: kernel.launch_programs(),
-                    kernel: Some(kernel),
-                    points: canonical,
-                    confirmed: Vec::new(),
-                    cost,
-                    against: incumbent.clone(),
-                    evidence: Tally::default(),
-                    standing: ContenderStanding::Served,
+                Entry {
+                    formation: None,
+                    outcome: EntryOutcome::Contender(Contender {
+                        specialization: default.clone(),
+                        artifact,
+                        launches,
+                        points: canonical,
+                        confirmed: Vec::new(),
+                        cost,
+                        standing: ContenderStanding::Served,
+                    }),
                 },
             )]),
-            excluded: BTreeMap::new(),
             served: vec![incumbent.clone()],
             incumbent,
             failed: 0,
-            conversions: 0,
-            promotions: 0,
+            rescored: false,
+        }
+    }
+
+    fn contender(&self, configuration: &Configuration) -> &Contender {
+        match &self.entries[configuration].outcome {
+            EntryOutcome::Contender(contender) => contender,
+            EntryOutcome::Excluded { .. } => {
+                panic!("expected a contender, found an excluded configuration")
+            }
+        }
+    }
+
+    fn contender_mut(&mut self, configuration: &Configuration) -> &mut Contender {
+        match &mut self
+            .entries
+            .get_mut(configuration)
+            .expect("configuration is in the ledger")
+            .outcome
+        {
+            EntryOutcome::Contender(contender) => contender,
+            EntryOutcome::Excluded { .. } => {
+                panic!("expected a contender, found an excluded configuration")
+            }
         }
     }
 
     fn incumbent(&self) -> &Contender {
-        &self.contenders[&self.incumbent]
+        self.contender(&self.incumbent)
+    }
+
+    /// Best already-measured, numerically-validated contender when optional
+    /// work stops early (e.g. budget expiry): prefers the top statistically
+    /// leading challenger (`resolved`) whose validation evidence is complete,
+    /// else the top nominally faster validated challenger (`nominal`) when
+    /// still on `default_artifact` or after objective rescoring, else the
+    /// current `incumbent`.
+    fn best_for_expiry(
+        &self,
+        default_artifact: &str,
+        is_validated: impl Fn(&Contender) -> bool,
+    ) -> &Contender {
+        self.resolved
+            .iter()
+            .map(|(_, configuration)| self.contender(configuration))
+            .find(|contender| is_validated(contender))
+            .or_else(|| {
+                (self.incumbent().artifact == default_artifact || self.rescored)
+                    .then(|| {
+                        self.nominal
+                            .iter()
+                            .map(|(_, configuration)| self.contender(configuration))
+                            .find(|contender| is_validated(contender))
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                let incumbent = self.incumbent();
+                if is_validated(incumbent) {
+                    incumbent
+                } else {
+                    self.order
+                        .iter()
+                        .filter_map(|cfg| match &self.entries[cfg].outcome {
+                            EntryOutcome::Contender(c) if c.artifact == default_artifact => Some(c),
+                            _ => None,
+                        })
+                        .next()
+                        .unwrap_or(incumbent)
+                }
+            })
+    }
+
+    fn kernel(&self, configuration: &Configuration) -> Option<&Arc<NativePrepared>> {
+        self.kernels.get(configuration)
+    }
+
+    fn incumbent_kernel(&self) -> &Arc<NativePrepared> {
+        self.kernels
+            .get(&self.incumbent)
+            .expect("the served choice holds its kernel")
+    }
+
+    fn measured_contenders(&self) -> impl Iterator<Item = (&Configuration, &Contender)> {
+        self.entries
+            .iter()
+            .filter_map(|(configuration, entry)| match &entry.outcome {
+                EntryOutcome::Contender(contender)
+                    if matches!(contender.standing, ContenderStanding::Measured { .. }) =>
+                {
+                    Some((configuration, contender))
+                }
+                _ => None,
+            })
     }
 
     /// What `contender`'s matched rounds beside the choice served now have
     /// shown: nothing, when its rounds were beside another.
     fn evidence(&self, contender: &Contender) -> Tally {
-        if contender.against == self.incumbent {
-            contender.evidence
-        } else {
-            Tally::default()
+        match &contender.standing {
+            ContenderStanding::Measured { against, evidence } if *against == self.incumbent => {
+                *evidence
+            }
+            _ => Tally::default(),
         }
     }
 
     fn measured(
         &mut self,
         specialization: NativeSpecialization,
+        formation: Option<FormationRecord>,
         kernel: Arc<NativePrepared>,
         points: Vec<PointMeasurement>,
         cost: Cost,
@@ -2891,6 +3138,7 @@ impl Ledger {
         let artifact = kernel.artifact().0.clone();
         self.record(
             specialization,
+            formation,
             artifact,
             Some(kernel),
             points,
@@ -2902,9 +3150,11 @@ impl Ledger {
     /// Record a configuration measured and admitted at the timed points
     /// beside the served choice, where its rounds showed `evidence`, formed
     /// as `artifact`, and rank it against that choice.
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         specialization: NativeSpecialization,
+        formation: Option<FormationRecord>,
         artifact: String,
         kernel: Option<Arc<NativePrepared>>,
         points: Vec<PointMeasurement>,
@@ -2913,22 +3163,29 @@ impl Ledger {
     ) {
         let configuration = Configuration::of(&specialization);
         self.order.push(configuration.clone());
-        if kernel.is_some() {
-            self.holding.insert(configuration.clone());
+        let launches = kernel
+            .as_deref()
+            .map(NativePrepared::launch_programs)
+            .unwrap_or_default();
+        if let Some(kernel) = kernel {
+            self.kernels.insert(configuration.clone(), kernel);
         }
-        self.contenders.insert(
+        self.entries.insert(
             configuration.clone(),
-            Contender {
-                specialization,
-                artifact,
-                launches: kernel.as_deref().map(NativePrepared::launch_programs).unwrap_or_default(),
-                kernel,
-                points,
-                confirmed: Vec::new(),
-                cost,
-                against: self.incumbent.clone(),
-                evidence,
-                standing: ContenderStanding::Measured,
+            Entry {
+                formation,
+                outcome: EntryOutcome::Contender(Contender {
+                    specialization,
+                    artifact,
+                    launches,
+                    points,
+                    confirmed: Vec::new(),
+                    cost,
+                    standing: ContenderStanding::Measured {
+                        against: self.incumbent.clone(),
+                        evidence,
+                    },
+                }),
             },
         );
         self.rank(&configuration);
@@ -2941,21 +3198,18 @@ impl Ledger {
     /// ranked again.
     fn rank(&mut self, configuration: &Configuration) {
         let incumbent = self.incumbent();
-        let contender = &self.contenders[configuration];
+        let contender = self.contender(configuration);
         let verdict = self.evidence(contender).verdict(self.settings.error_rate);
-        let total = Total(contender.cost.total());
+        let gain = Gain(contender.cost.gain_over(&incumbent.cost));
         match verdict {
             Some(Verdict::Trails) => {
-                self.contenders
-                    .get_mut(configuration)
-                    .expect("a ranked configuration is a contender")
-                    .standing = ContenderStanding::Trailing;
+                self.contender_mut(configuration).standing = ContenderStanding::Trailing;
             }
             Some(Verdict::Leads) => {
-                self.resolved.insert((total, configuration.clone()));
+                self.resolved.insert((gain, configuration.clone()));
             }
             None if contender.cost.improves_on(&incumbent.cost) => {
-                self.nominal.insert((total, configuration.clone()));
+                self.nominal.insert((gain, configuration.clone()));
             }
             None => {}
         }
@@ -2967,9 +3221,7 @@ impl Ledger {
         self.resolved.clear();
         self.nominal.clear();
         let measured = self
-            .contenders
-            .iter()
-            .filter(|(_, contender)| contender.standing == ContenderStanding::Measured)
+            .measured_contenders()
             .map(|(configuration, _)| configuration.clone())
             .collect::<Vec<_>>();
         for configuration in measured {
@@ -2987,11 +3239,64 @@ impl Ledger {
 
     /// `leader` holds `kernel`, formed again for its conversion.
     fn hold(&mut self, leader: &Configuration, kernel: Arc<NativePrepared>) {
-        self.contenders
-            .get_mut(leader)
-            .expect("the leader is a contender")
-            .kernel = Some(kernel);
-        self.holding.insert(leader.clone());
+        assert!(
+            matches!(
+                self.entries.get(leader).map(|entry| &entry.outcome),
+                Some(EntryOutcome::Contender(_))
+            ),
+            "the leader is a contender"
+        );
+        self.kernels.insert(leader.clone(), kernel);
+    }
+
+    /// Reject a contender that could not be re-formed, sampled for
+    /// conversion, or qualified at every coverage witness.
+    fn reject(&mut self, configuration: &Configuration, exclusion: Exclusion) {
+        self.kernels.remove(configuration);
+        let entry = self
+            .entries
+            .get_mut(configuration)
+            .expect("a rejected configuration is in the ledger");
+        let EntryOutcome::Contender(contender) = &mut entry.outcome else {
+            panic!("a rejected configuration is a contender");
+        };
+        let artifact = Some(std::mem::take(&mut contender.artifact));
+        let launches = std::mem::take(&mut contender.launches);
+        entry.outcome = EntryOutcome::Excluded {
+            artifact,
+            launches,
+            exclusion,
+        };
+    }
+
+    /// Rescore every contender's cost under `weighing` against `canonical`,
+    /// resetting non-incumbent contenders (including previously served ones)
+    /// to be ranked afresh against the current incumbent.
+    fn rescore(&mut self, weighing: &Weighing, canonical: &[PointMeasurement]) {
+        let incumbent = self.incumbent.clone();
+        for (configuration, entry) in &mut self.entries {
+            if let EntryOutcome::Contender(contender) = &mut entry.outcome {
+                contender.cost = weighing.cost(&contender.points, canonical);
+                if *configuration != incumbent {
+                    contender.standing = ContenderStanding::Measured {
+                        against: incumbent.clone(),
+                        evidence: Tally::default(),
+                    };
+                }
+            }
+        }
+        if self.order.len() > 1 {
+            self.rescored = true;
+            self.rerank();
+        }
+    }
+
+    /// Promote `leader` to be the served choice.
+    fn promote(&mut self, leader: Configuration) {
+        self.contender_mut(&leader).standing = ContenderStanding::Served;
+        self.served.push(leader.clone());
+        self.incumbent = leader;
+        self.rescored = false;
     }
 
     /// Release the kernel of every configuration that neither serves nor
@@ -2999,28 +3304,23 @@ impl Ledger {
     /// resolved or nominal, are the only kernels a unit holds between
     /// pieces of work.
     fn release(&mut self) {
-        let leaders = [
-            Some(self.incumbent.clone()),
-            self.leader().cloned(),
-            self.nominal().map(|(leader, _)| leader.clone()),
-        ];
         let Self {
-            holding,
-            contenders,
+            incumbent,
+            resolved,
+            nominal,
+            kernels,
             ..
         } = self;
-        holding.retain(|configuration| {
-            let held = leaders
+        let leaders = [
+            Some(&*incumbent),
+            resolved.first().map(|(_, leader)| leader),
+            nominal.first().map(|(_, leader)| leader),
+        ];
+        kernels.retain(|configuration, _| {
+            leaders
                 .iter()
                 .flatten()
-                .any(|leader| leader == configuration);
-            if !held {
-                contenders
-                    .get_mut(configuration)
-                    .expect("a holder is a contender")
-                    .kernel = None;
-            }
-            held
+                .any(|leader| *leader == configuration)
         });
     }
 
@@ -3029,29 +3329,38 @@ impl Ledger {
     fn exclude(
         &mut self,
         configuration: Configuration,
+        formation: Option<FormationRecord>,
         kernel: Option<&NativePrepared>,
         exclusion: Exclusion,
     ) {
         self.order.push(configuration.clone());
-        self.excluded.insert(
+        self.entries.insert(
             configuration,
-            (kernel.map(|kernel| kernel.artifact().0.clone()), exclusion),
+            Entry {
+                formation,
+                outcome: EntryOutcome::Excluded {
+                    artifact: kernel.map(|kernel| kernel.artifact().0.clone()),
+                    launches: Vec::new(),
+                    exclusion,
+                },
+            },
         );
     }
 
-    /// The leader owed its conversion, if any: the cheapest measured
-    /// challenger whose lead is resolved.
+    /// The leader owed its conversion, if any: the measured challenger
+    /// whose resolved lead gains most on the served choice.
     fn leader(&self) -> Option<&Configuration> {
         self.resolved.first().map(|(_, leader)| leader)
     }
 
-    /// The cheapest measured challenger whose lead is nominal, and that
-    /// lead: its measured cost is below the served choice's, and its
-    /// rounds beside that choice have resolved nothing yet.
+    /// The measured challenger whose nominal lead gains most on the served
+    /// choice, and that gain: its measured cost is below the served
+    /// choice's, and its rounds beside that choice have resolved nothing
+    /// yet.
     fn nominal(&self) -> Option<(&Configuration, f64)> {
         self.nominal
             .first()
-            .map(|(total, leader)| (leader, self.incumbent().cost.total() - total.0))
+            .map(|(gain, leader)| (leader, gain.0))
     }
 
     /// One record per configuration reached. A measurement is recorded
@@ -3063,34 +3372,28 @@ impl Ledger {
         self.order
             .iter()
             .map(|configuration| {
-                let launches = self
-                    .contenders
-                    .get(configuration)
-                    .map(|contender| contender.launches.clone())
-                    .unwrap_or_default();
-                let (artifact, outcome) = match (
-                    self.contenders.get(configuration),
-                    self.excluded.get(configuration),
-                ) {
-                    (Some(contender), _) => (
+                let entry = &self.entries[configuration];
+                let (launches, artifact, outcome) = match &entry.outcome {
+                    EntryOutcome::Contender(contender) => (
+                        contender.launches.clone(),
                         Some(contender.artifact.clone()),
-                        match &contender.standing {
-                            ContenderStanding::Rejected(exclusion) => {
-                                Outcome::Excluded(exclusion.clone())
-                            }
-                            _ => Outcome::Measured {
-                                points: contender.points.clone(),
-                                confirmed: contender.confirmed.clone(),
-                            },
+                        Outcome::Measured {
+                            points: contender.points.clone(),
+                            confirmed: contender.confirmed.clone(),
                         },
                     ),
-                    (None, Some((artifact, exclusion))) => {
-                        (artifact.clone(), Outcome::Excluded(exclusion.clone()))
-                    }
-                    (None, None) => unreachable!("every configuration reached has an outcome"),
+                    EntryOutcome::Excluded {
+                        artifact,
+                        launches,
+                        exclusion,
+                    } => (
+                        launches.clone(),
+                        artifact.clone(),
+                        Outcome::Excluded(exclusion.clone()),
+                    ),
                 };
                 ConfigurationRecord {
-                    formation: self.formations.get(configuration).copied(),
+                    formation: entry.formation,
                     launches,
                     configuration: configuration.clone(),
                     observations: artifact
@@ -3111,7 +3414,7 @@ impl Ledger {
 struct ScopeQualification<'s, 'a> {
     deadline: Deadline,
     source: &'s mut dyn PointSource<'a>,
-    specs: &'s [PointSpec],
+    points: &'s mut [PointState],
     indices: &'s [usize],
     validator: &'s Validator,
     /// The artifacts admitted at every untimed witness.
@@ -3120,8 +3423,6 @@ struct ScopeQualification<'s, 'a> {
     /// The key of the checked configuration at a point where the given
     /// launches work.
     key: &'s dyn Fn(Vec<usize>) -> LaunchKey,
-    /// The whole check of each untimed point, by point: its class.
-    checks: &'s mut [Observed],
     building_seconds: f64,
     validating_seconds: f64,
     reference_seconds: f64,
@@ -3141,13 +3442,12 @@ impl ScopeQualification<'_, '_> {
         }
         for &index in self.indices {
             self.deadline.check(Duration::ZERO)?;
-            let spec = &self.specs[index];
             let began = Instant::now();
             let built = self.source.build(index);
             self.building_seconds += began.elapsed().as_secs_f64();
             let result = (|| {
                 let inputs = built.map_err(Exclusion::from)?;
-                let mut point = TuningPoint::new(spec, inputs)
+                let mut point = TuningPoint::new(&self.points[index].spec, inputs)
                     .and_then(|point| self.validator.point(point))
                     .map_err(|error| Exclusion::Execution(error.to_string()))?;
                 let validating = Instant::now();
@@ -3161,7 +3461,7 @@ impl ScopeQualification<'_, '_> {
                 admitted
             })();
             self.source.release(index);
-            self.checks[index].observe(began.elapsed().as_secs_f64());
+            self.points[index].check.observe(began.elapsed().as_secs_f64());
             result?;
         }
         self.covered.insert(artifact.clone());
@@ -3172,13 +3472,13 @@ impl ScopeQualification<'_, '_> {
 /// Tune one unit within its budget: its canonical defaults formed, then the
 /// [`UnitSearch`]'s work started piece by piece while each piece's whole
 /// price fits what remains ([`Quote::fits`]), under the original cutoff;
-/// or a survey of every admissible configuration that runs work of its own
-/// at the points ([`SurveyDomain`]). The result is the unit's
+/// or a survey of the work of every admissible configuration that runs work
+/// of its own at the points ([`SurveyDomain`]). The result is the unit's
 /// served choice when no further piece fits.
 pub fn tune(request: TuneRequest<'_, '_>) -> Result<TuningResult, TuneError> {
     let began = Instant::now();
     let TuneRequest {
-        device,
+        charges,
         module,
         entry,
         bindings,
@@ -3188,6 +3488,7 @@ pub fn tune(request: TuneRequest<'_, '_>) -> Result<TuningResult, TuneError> {
         validation,
         strategy,
     } = request;
+    let device = charges.device();
     // The standalone consumer owns its formation's threads as a load's
     // tuner owns the load's: a device nobody lent workers gets its own for
     // this tuning, and they leave with it.
@@ -3202,7 +3503,7 @@ pub fn tune(request: TuneRequest<'_, '_>) -> Result<TuningResult, TuneError> {
         Staffed(device)
     });
     let request = UnitRequest {
-        device,
+        charges,
         module,
         entry,
         bindings,
@@ -3237,9 +3538,10 @@ pub fn tune(request: TuneRequest<'_, '_>) -> Result<TuningResult, TuneError> {
 }
 
 /// What opening a unit's search needs.
-pub struct UnitRequest<'r, 'm> {
-    pub device: &'r Arc<DeviceInner>,
-    pub module: &'m CheckedModule,
+pub struct UnitRequest<'r> {
+    /// What the tuning allocates through: its device's charges.
+    pub charges: &'r Charges,
+    pub module: Arc<CheckedModule>,
     pub entry: EntryId,
     pub bindings: ElementBindings,
     /// Values of every static dimension.
@@ -3249,11 +3551,69 @@ pub struct UnitRequest<'r, 'm> {
     pub validation: NumericalRequirement,
 }
 
-/// The defaults formed, and the validator of every point against the
-/// reference.
+/// The defaults formed, the numerical validation reference (identical to
+/// `kernel` unless an `arithmetic` parameter declares a distinct `reference`
+/// whose work differs on this unit's served shapes, in which case it is
+/// prepared lazily on first discovery), and the validator of every point
+/// against that reference.
 struct Ground {
     kernel: Arc<NativePrepared>,
+    reference: Option<Arc<NativePrepared>>,
     validator: Validator,
+}
+
+impl Ground {
+    /// The artifact whose output the unit treats as its ground truth:
+    /// the distinct reference kernel when one was prepared, otherwise the
+    /// grounded canonical kernel.
+    fn reference_artifact(&self) -> &str {
+        &self.reference.as_ref().unwrap_or(&self.kernel).artifact().0
+    }
+}
+
+/// Whether `default` and `reference` activate the exact same launches with
+/// the exact same read parameter values on every served shape of the unit.
+fn same_work_on_served(
+    implementation: &NativeImplementation,
+    default: &NativeSpecialization,
+    reference: &NativeSpecialization,
+    served: &[BTreeMap<String, u64>],
+) -> bool {
+    if default == reference {
+        return true;
+    }
+    if served.is_empty() {
+        return false;
+    }
+    let keying = Keying::of(implementation);
+    served.iter().all(|shape| {
+        let active = |spec: &NativeSpecialization| -> Option<Vec<usize>> {
+            let mut launches = Vec::new();
+            for (ordinal, launch) in implementation.launches.iter().enumerate() {
+                let holds = match &launch.when {
+                    None => true,
+                    Some(condition) => condition
+                        .holds(
+                            &|name| shape.get(name).copied().or_else(|| spec.static_value(name)),
+                            &|name| spec.launch_param(ordinal, name).or_else(|| spec.param(name)),
+                        )
+                        .ok()?,
+                };
+                if holds {
+                    launches.push(ordinal);
+                }
+            }
+            Some(launches)
+        };
+        let (Some(def_launches), Some(ref_launches)) = (active(default), active(reference)) else {
+            return false;
+        };
+        if def_launches != ref_launches {
+            return false;
+        }
+        keying.key(implementation, def_launches, default)
+            == keying.key(implementation, ref_launches, reference)
+    })
 }
 
 /// A point discovered: built, and the defaults measured there.
@@ -3265,16 +3625,81 @@ struct Timed<'a> {
     shape: PointShape,
 }
 
-/// How far a unit's optional work is.
+/// Per-point specification and observed operation classes for a unit.
+struct PointState {
+    spec: PointSpec,
+    /// Building this point's inputs: its class.
+    build: Observed,
+    /// The whole check of this untimed point: its class.
+    check: Observed,
+    /// What making this point's inputs resident added to the bytes held:
+    /// its class, observed when the point is discovered and whenever its
+    /// inputs are built again.
+    resident_bytes: Observed,
+}
+
+impl PointState {
+    fn new(spec: PointSpec) -> Self {
+        Self {
+            spec,
+            build: Observed::default(),
+            check: Observed::default(),
+            resident_bytes: Observed::default(),
+        }
+    }
+}
+
+/// Cached result of [`UnitSearch::next`], together with the formation
+/// classes its compile quote read so external cache changes invalidate it.
+enum OfferCache {
+    Stale,
+    Cached {
+        work: Option<Work>,
+        forming: Vec<(Formable, Formative)>,
+    },
+}
+
+/// Which leader a conversion piece acts on.
+#[derive(Clone, Copy)]
+enum Conversion {
+    Promote,
+    Confirm,
+}
+
+/// How far a unit's tuning has progressed.
 enum Progress<'a> {
-    /// Measuring the defaults: each point's slot, by its position among
-    /// the unit's points.
-    Discovering(Vec<Option<Timed<'a>>>),
+    /// Opened, before canonical defaults are formed and handed to serving.
+    Ungrounded {
+        plan: Option<UnitPlan>,
+    },
+    /// Canonical defaults are formed and served; optional work advances
+    /// through discovery and then search.
+    Grounded {
+        ground: Ground,
+        /// Whether a deadline cut off optional work; no further work is
+        /// offered, while the served choice and completed evidence remain
+        /// readable ([`UnitSearch::terminal`], [`UnitSearch::release`]).
+        expired: bool,
+        phase: SearchPhase<'a>,
+    },
+}
+
+/// How far a grounded unit's optional work is.
+enum SearchPhase<'a> {
+    /// Measuring the defaults: the surveyor, optional search plan, and each
+    /// point's slot by its position among the unit's points.
+    Discovering {
+        plan: Option<UnitPlan>,
+        surveyor: PointSurveyor,
+        slots: Vec<Option<Timed<'a>>>,
+    },
     Searching(Box<Searching<'a>>),
 }
 
 /// A unit searching at its timed points.
 struct Searching<'a> {
+    /// How the unit's search measures and searches.
+    plan: UnitPlan,
     /// The timed points. Each keeps what was learned at it; its inputs are
     /// resident only while the unit's work uses them
     /// ([`UnitSearch::release`]).
@@ -3363,7 +3788,6 @@ impl Piece {
 struct Run {
     search: GroupSearch,
     keying: Keying,
-    programs: Programs,
     /// Every configuration placed in this run writes its results here.
     outputs: OutputPool,
     /// Measurements by point and key, in the unit's canonical units: a
@@ -3372,9 +3796,9 @@ struct Run {
     samples: BTreeMap<(usize, LaunchKey), PointMeasurement>,
     /// The order of every round's samples, from session to session.
     shuffle: Shuffle,
-    /// The device's sustained clock, held as the unit's census held it
-    /// ([`Clock`]).
-    clock: Option<Arc<Clock<CallError>>>,
+    /// The device's sustained clock, shared across the load's units on the
+    /// same device ([`Clock`]).
+    clock: ClockSlot,
     /// The order the unit's challengers take their two tests in.
     sequence: Sequence,
 }
@@ -3404,43 +3828,40 @@ struct Run {
 ///   before any further challenger is measured;
 /// - [`Stage::Confirm`]: more matched rounds for the leader among those
 ///   whose lead is nominal, and its conversion if they resolve it.
-pub struct UnitSearch<'m, 'a> {
-    expired: bool,
-    device: Arc<DeviceInner>,
-    module: &'m CheckedModule,
+pub struct UnitSearch<'a> {
+    charges: Charges,
+    module: Arc<CheckedModule>,
     entry: EntryId,
     bindings: ElementBindings,
     statics: NativeSpecialization,
     cpu: Option<&'static CpuNativeKernels>,
     backend: seismic_lang::registry::BackendName,
-    implementation: NativeImplementation,
+    implementation: OnDevice,
     logical: Arc<LogicalEntry>,
     mutable: Vec<(usize, String)>,
     default: NativeSpecialization,
+    reference: NativeSpecialization,
+    /// True once `discover_point` fell back from a distinct hardware-optimal
+    /// default to `reference` after `Exclusion::Validation`.
+    fell_back_to_reference: bool,
     unit: Unit,
-    /// The unit's points, once a step was given their source.
-    specs: Vec<PointSpec>,
+    /// The unit's points and their per-point observed classes, once a step
+    /// was given their source.
+    points: Vec<PointState>,
     /// The served shapes beyond the points', learned with them.
     served: Vec<BTreeMap<String, u64>>,
-    ground: Option<Ground>,
-    /// Programs formed for the defaults.
-    grounded: usize,
-    /// Measures the defaults as points are discovered; none once the
-    /// search is open, which places into its own result storage.
-    surveyor: Option<PointSurveyor>,
-    plan: Option<UnitPlan>,
+    /// The programs the unit has formed, the canonical program's among
+    /// them from when it is formed: their one owner, whoever forms them.
+    programs: Programs,
+    /// The device's sustained clock, shared by all tuning units on the same
+    /// device so it is established once per load instead of once per unit.
+    clock: ClockSlot,
     progress: Progress<'a>,
-    /// Building each point's inputs, by point: its class.
-    builds: Vec<Observed>,
-    /// The whole check of each untimed point, by point: its class.
-    checks: Vec<Observed>,
-    /// The longest measurement of the defaults at one point, and the
-    /// longest planning of the search: operations of no repeated class.
+    /// Measuring the defaults at one discovery point: its class.
+    discovering: Observed,
+    /// The longest planning of the search: an operation of no repeated
+    /// class.
     longest: f64,
-    /// What making each point's inputs resident added to the bytes held,
-    /// by point: its class, observed when the point is discovered and
-    /// whenever its inputs are built again.
-    resident_bytes: Vec<Observed>,
     /// What measuring one challenger added at its most to the bytes held
     /// with the unit's inputs resident, and what one conversion did: the
     /// classes a challenger piece's and a conversion's bytes are priced by.
@@ -3466,26 +3887,25 @@ pub struct UnitSearch<'m, 'a> {
     forming: f64,
     replanning: f64,
     releasing: f64,
-    /// The next piece of work as last derived ([`UnitSearch::next`]); none
+    /// The next piece of work as last derived ([`UnitSearch::next`]); stale
     /// since the unit's state last changed. With it, what each formation
     /// its price read does as it was read then.
-    offered: std::cell::Cell<Option<Option<Work>>>,
-    offered_forming: std::cell::RefCell<Vec<(Formable, Formative)>>,
+    offer: std::cell::RefCell<OfferCache>,
 }
 
-impl<'m, 'a> UnitSearch<'m, 'a> {
-    pub fn open(request: UnitRequest<'_, 'm>) -> Result<Self, TuneError> {
+impl<'a> UnitSearch<'a> {
+    pub fn open(request: UnitRequest<'_>) -> Result<Self, TuneError> {
         Self::open_over(request, &BTreeMap::new())
     }
 
     /// Open the unit with `domains` replacing the declared value lists of
     /// the parameters they name (a survey's widened space).
     fn open_over(
-        request: UnitRequest<'_, 'm>,
+        request: UnitRequest<'_>,
         domains: &BTreeMap<String, Vec<u64>>,
     ) -> Result<Self, TuneError> {
         let UnitRequest {
-            device,
+            charges,
             module,
             entry,
             bindings,
@@ -3493,9 +3913,10 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             cpu,
             validation: requirement,
         } = request;
+        let device = charges.device();
         let backend = super::backend_name(&device.kind);
-        let entry_name = super::entry_name(module, entry);
-        let implementation = super::offered(device, module, entry, &bindings)
+        let entry_name = super::entry_name(&module, entry);
+        let implementation = super::offered(device, &module, entry, &bindings)
             .ok_or_else(|| {
                 TuneError::Declaration(format!(
                     "`{entry_name}` has no native implementation for `{}`",
@@ -3516,12 +3937,16 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         );
         let mutable = mutable_parameters(&logical);
         let implementation_identity =
-            implementation_digest(device, module, entry, &bindings, &statics, cpu)?;
+            implementation_digest(device, &module, entry, &bindings, &statics, cpu)?;
         let default = implementation
             .default_specialization(&statics)
             .map_err(|error| TuneError::Declaration(error.to_string()))?;
+        let reference = implementation
+            .reference_specialization(&statics)
+            .map_err(|error| TuneError::Declaration(error.to_string()))?;
+        let launch_scoped = implementation.launch_scoped();
+        let clock = shared_clock(device);
         Ok(Self {
-            expired: false,
             unit: Unit {
                 tuning_identity: device.tuning_identity(),
                 entry: entry_name,
@@ -3530,28 +3955,26 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                 implementation_identity,
                 parameters: entry_parameters(&implementation),
             },
-            device: device.clone(),
+            charges: charges.clone(),
             module,
             entry,
             bindings,
             statics,
             cpu,
             backend,
-            surveyor: Some(PointSurveyor::new(&implementation, true)),
-            implementation: implementation.into_implementation(),
+            clock,
+            implementation,
             logical,
             mutable,
             default,
-            specs: Vec::new(),
+            reference,
+            fell_back_to_reference: false,
+            points: Vec::new(),
             served: Vec::new(),
-            ground: None,
-            grounded: 0,
-            plan: None,
-            progress: Progress::Discovering(Vec::new()),
-            builds: Vec::new(),
-            checks: Vec::new(),
+            programs: Programs::of(launch_scoped),
+            progress: Progress::Ungrounded { plan: None },
+            discovering: Observed::default(),
             longest: 0.,
-            resident_bytes: Vec::new(),
             measure_bytes: Observed::default(),
             conversion_bytes: Observed::default(),
             largest_bytes: None,
@@ -3560,24 +3983,45 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             forming: 0.,
             replanning: 0.,
             releasing: 0.,
-            offered: std::cell::Cell::new(None),
-            offered_forming: std::cell::RefCell::default(),
+            offer: std::cell::RefCell::new(OfferCache::Stale),
         })
+    }
+
+    fn invalidate_offer(&mut self) {
+        *self.offer.get_mut() = OfferCache::Stale;
+    }
+
+    fn ground(&self) -> Option<&Ground> {
+        match &self.progress {
+            Progress::Ungrounded { .. } => None,
+            Progress::Grounded { ground, .. } => Some(ground),
+        }
+    }
+
+    fn searching(&self) -> Option<&Searching<'a>> {
+        match &self.progress {
+            Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } => Some(searching),
+            _ => None,
+        }
+    }
+
+    fn is_expired(&self) -> bool {
+        matches!(self.progress, Progress::Grounded { expired: true, .. })
     }
 
     /// Learn the unit's points from `source`, at the first step given one.
     fn describe(&mut self, source: &dyn PointSource<'a>) -> Result<(), TuneError> {
-        if self.specs.is_empty() {
-            self.specs = source.points();
-            if self.specs.is_empty() {
+        if self.points.is_empty() {
+            let specs = source.points();
+            if specs.is_empty() {
                 return Err(TuneError::NoPoints);
             }
             self.served = source.served();
-            self.progress = Progress::Discovering(self.specs.iter().map(|_| None).collect());
-            self.offered.set(None);
-            self.builds = vec![Observed::default(); self.specs.len()];
-            self.checks = vec![Observed::default(); self.specs.len()];
-            self.resident_bytes = vec![Observed::default(); self.specs.len()];
+            self.points = specs.into_iter().map(PointState::new).collect();
+            self.invalidate_offer();
         }
         Ok(())
     }
@@ -3600,17 +4044,24 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     pub fn grounding(
         &mut self,
         source: &dyn PointSource<'a>,
-    ) -> Result<Option<Grounding<'m>>, TuneError> {
+    ) -> Result<Option<Grounding>, TuneError> {
         self.describe(source)?;
-        Ok(self.ground.is_none().then(|| Grounding {
-            device: self.device.clone(),
-            module: self.module,
+        let distinct_reference = !same_work_on_served(
+            self.implementation.implementation(),
+            &self.default,
+            &self.reference,
+            &self.served,
+        );
+        Ok(matches!(self.progress, Progress::Ungrounded { .. }).then(|| Grounding {
+            charges: self.charges.clone(),
+            module: Arc::clone(&self.module),
             entry: self.entry,
             logical: self.logical.clone(),
             bindings: self.bindings.clone(),
             default: self.default.clone(),
+            reference: distinct_reference.then(|| self.reference.clone()),
             cpu: self.cpu,
-            implementation: self.implementation.clone(),
+            implementation: self.implementation.implementation().clone(),
             served: self.served.clone(),
         }))
     }
@@ -3619,28 +4070,63 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// serving: the end of the unit's mandatory work.
     pub fn grounded(&mut self, grounded: Grounded) -> Result<(), TuneError> {
         let kernel = grounded.kernel?;
+        let identical_reference = same_work_on_served(
+            self.implementation.implementation(),
+            &self.default,
+            &self.reference,
+            &self.served,
+        );
         let validator = Validator::new(
             &self.logical,
             &self.mutable,
             &self.unit.requirement,
             &kernel,
+            &self.charges,
         );
+        let reference = if identical_reference {
+            Some(kernel.clone())
+        } else if let Some((ref_kernel, ref_elapsed)) = grounded.reference {
+            self.time.forming_seconds += ref_elapsed.as_secs_f64();
+            validator.set_reference(&ref_kernel);
+            Some(ref_kernel)
+        } else {
+            None
+        };
         kernel
             .hand_off()
             .map_err(|error| TuneError::Handoff(error.to_string()))?;
-        self.ground = Some(Ground { kernel, validator });
+        self.programs.grounded(&self.implementation, &self.default, &kernel);
         self.time.forming_seconds += grounded.elapsed.as_secs_f64();
         // Every launch of the canonical program, or the one program.
         self.formation_price
             .get_mut()
             .expect("formation price lock")
             .canonical = grounded.elapsed;
-        self.offered.set(None);
-        self.grounded = if self.implementation.launch_scoped() {
-            self.implementation.launches.len()
-        } else {
-            1
+        let plan = match &mut self.progress {
+            Progress::Ungrounded { plan } => plan.take(),
+            Progress::Grounded { .. } => panic!("canonical defaults were already prepared"),
         };
+        let surveyor = PointSurveyor::with_clock(
+            &self.implementation,
+            true,
+            &self.charges,
+            self.clock.clone(),
+        );
+        let slots = self.points.iter().map(|_| None).collect();
+        self.progress = Progress::Grounded {
+            ground: Ground {
+                reference,
+                kernel,
+                validator,
+            },
+            expired: false,
+            phase: SearchPhase::Discovering {
+                plan,
+                surveyor,
+                slots,
+            },
+        };
+        self.invalidate_offer();
         Ok(())
     }
 
@@ -3655,11 +4141,9 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// (6 s on an EPYC 9V45 tuning gemma-4-e2b), and every unit's first
     /// piece waited behind that forecast while a unit whose formation had
     /// been observed took the device for the rest of the minute.
-    fn compiled_ahead(&self, searching: &Searching<'a>, piece: &Piece) -> Vec<Formable> {
+    fn compiled_ahead(&self, piece: &Piece) -> Vec<Formable> {
         let formation = self.formation();
-        searching
-            .run
-            .programs
+        self.programs
             .formables(&self.implementation, piece.challengers(), piece.ahead())
             .into_iter()
             .filter(|formable| formation.compiles(formable))
@@ -3670,57 +4154,65 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// ([`Work::forming`]), to run ahead of it on any thread while the
     /// device does other work; none when the piece compiles nothing ahead.
     /// The piece then forms nothing ([`UnitSearch::formed`]).
-    pub fn forming(&self) -> Option<Forming<'m>> {
-        let Progress::Searching(searching) = &self.progress else {
-            return None;
-        };
+    pub fn forming(&self) -> Option<Forming> {
+        let searching = self.searching()?;
         if !matches!(self.next()?.stage, Stage::Form | Stage::Measure) {
             return None;
         }
         self.formation()
-            .forming(self.compiled_ahead(searching, searching.planned.as_ref()?))
+            .forming(self.compiled_ahead(searching.planned.as_ref()?))
     }
 
     /// Hold the programs of the next piece's compile, which ran
     /// ([`UnitSearch::forming`]). Returns what the compile took.
     pub fn formed(&mut self, formed: Formed) -> Result<Duration, TuneError> {
-        let Progress::Searching(searching) = &mut self.progress else {
-            unreachable!("only a search's piece compiles ahead");
-        };
-        let elapsed = searching.run.programs.hold(
+        assert!(
+            self.searching().is_some(),
+            "only a search's piece compiles ahead"
+        );
+        let elapsed = self.programs.hold(
             formed,
             self.formation_price
                 .get_mut()
                 .expect("formation price lock"),
         )?;
         self.time.forming_seconds += elapsed.as_secs_f64();
-        self.offered.set(None);
+        self.invalidate_offer();
         Ok(elapsed)
     }
 
     /// How the unit's optional work measures and searches.
     pub fn plan(&mut self, plan: UnitPlan) {
-        // The same plan again changes nothing the unit offers.
-        if self.plan.as_ref() == Some(&plan) {
-            return;
+        match &mut self.progress {
+            Progress::Ungrounded { plan: slot }
+            | Progress::Grounded {
+                phase: SearchPhase::Discovering { plan: slot, .. },
+                ..
+            } => {
+                // The same plan again changes nothing the unit offers.
+                if slot.as_ref() == Some(&plan) {
+                    return;
+                }
+                *slot = Some(plan);
+            }
+            Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } => {
+                if searching.plan == plan {
+                    return;
+                }
+                searching.ledger.settings(&plan.settings);
+                searching.plan = plan;
+            }
         }
-        if let Progress::Searching(searching) = &mut self.progress {
-            searching.ledger.settings(&plan.settings);
-        }
-        self.plan = Some(plan);
-        self.offered.set(None);
+        self.invalidate_offer();
     }
 
-    fn planned(&self) -> &UnitPlan {
-        self.plan
-            .as_ref()
-            .expect("a unit is given its plan before its optional work")
-    }
-
-    fn formation(&self) -> Formation<'_, 'm> {
+    fn formation(&self) -> Formation<'_> {
         Formation {
-            device: &self.device,
-            module: self.module,
+            charges: &self.charges,
+            module: &self.module,
             entry: self.entry,
             logical: &self.logical,
             bindings: &self.bindings,
@@ -3733,29 +4225,26 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     }
 
     /// The timed points built so far.
-    fn points(&self) -> Box<dyn Iterator<Item = &PreparedPoint<'a>> + '_> {
+    fn prepared_points(&self) -> Box<dyn Iterator<Item = &PreparedPoint<'a>> + '_> {
         match &self.progress {
-            Progress::Discovering(slots) => {
-                Box::new(slots.iter().flatten().map(|timed| &timed.point))
-            }
-            Progress::Searching(searching) => Box::new(searching.points.iter()),
+            Progress::Ungrounded { .. } => Box::new(std::iter::empty()),
+            Progress::Grounded {
+                phase: SearchPhase::Discovering { slots, .. },
+                ..
+            } => Box::new(slots.iter().flatten().map(|timed| &timed.point)),
+            Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } => Box::new(searching.points.iter()),
         }
     }
 
-    /// What the unit's clock did since this was last asked: its raises and
-    /// its establishment ([`Clock::raises`]). The clock is the
-    /// census's until a search takes it.
+    /// What the device's clock did since this was last asked: its raises and
+    /// its establishment ([`Clock::raises`]).
     fn raises(&self) -> Vec<Raise> {
-        let searching = match &self.progress {
-            Progress::Searching(searching) => searching.run.clock.as_ref(),
-            Progress::Discovering(_) => None,
-        };
-        searching
-            .or_else(|| {
-                self.surveyor
-                    .as_ref()
-                    .and_then(|surveyor| surveyor.clock.as_ref())
-            })
+        self.clock
+            .borrow()
+            .as_ref()
             .map_or_else(Vec::new, |clock| clock.raises())
     }
 
@@ -3767,21 +4256,21 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                 .lock()
                 .expect("formation price lock")
                 .total(),
-            building: self.builds.iter().map(Observed::total).sum(),
-            checking: self.checks.iter().map(Observed::total).sum(),
+            building: self.points.iter().map(|point| point.build.total()).sum(),
+            checking: self.points.iter().map(|point| point.check.total()).sum(),
             forming: self.forming,
             replanning: self.replanning,
             releasing: self.releasing,
             ..Spent::default()
         };
-        for point in self.points() {
+        for point in self.prepared_points() {
             let prices = point.prices();
             spent.placing += prices.placement.total();
             spent.witnessing += prices.witness.total();
             spent.warming += prices.warm.total();
             spent.sampling += prices.sample.total();
         }
-        if let Progress::Searching(searching) = &self.progress {
+        if let Some(searching) = self.searching() {
             spent.planning = searching.planning.total();
         }
         spent
@@ -3804,12 +4293,14 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     pub fn release(&mut self, source: &mut dyn PointSource<'a>) {
         let exhausted = self.next().is_none();
         // A piece that follows builds the inputs again.
-        self.offered.set(None);
-        if let Some(surveyor) = &mut self.surveyor {
-            surveyor.outputs = OutputPool::default();
-        }
+        self.invalidate_offer();
         match &mut self.progress {
-            Progress::Discovering(slots) => {
+            Progress::Ungrounded { .. } => {}
+            Progress::Grounded {
+                phase: SearchPhase::Discovering { surveyor, slots, .. },
+                ..
+            } => {
+                surveyor.outputs.release();
                 for (index, timed) in slots.iter_mut().enumerate() {
                     if let Some(timed) = timed.as_mut().filter(|timed| timed.point.resident()) {
                         timed.point.release();
@@ -3817,16 +4308,19 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                     }
                 }
             }
-            Progress::Searching(searching) => {
+            Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } => {
                 for (point, index) in searching.points.iter_mut().zip(&searching.timed) {
                     if point.resident() {
                         point.release();
                         source.release(*index);
                     }
                 }
-                searching.run.outputs = OutputPool::default();
+                searching.run.outputs.release();
                 if exhausted {
-                    searching.run.programs.clear();
+                    self.programs.clear();
                 }
             }
         }
@@ -3839,7 +4333,11 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// seconds do not fit what remains, so that the last piece of a budget
     /// is the largest that fits it.
     pub fn narrow(&mut self) -> bool {
-        let Progress::Searching(searching) = &mut self.progress else {
+        let Progress::Grounded {
+            phase: SearchPhase::Searching(searching),
+            ..
+        } = &mut self.progress
+        else {
             return false;
         };
         let narrowed = match &mut searching.planned {
@@ -3855,14 +4353,14 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             _ => false,
         };
         if narrowed {
-            self.offered.set(None);
+            self.invalidate_offer();
         }
         narrowed
     }
 
     /// Whether any of the unit's points has its inputs resident.
     pub fn holds_inputs(&self) -> bool {
-        self.points().any(|point| point.resident())
+        self.prepared_points().any(|point| point.resident())
     }
 
     /// The allocations the unit's resident inputs bind, each once: its
@@ -3871,7 +4369,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// giving it up returns is for whoever holds every binding to say.
     pub fn bound_allocations(&self) -> Option<Vec<(u64, u64)>> {
         self.holds_inputs().then(|| {
-            self.points()
+            self.prepared_points()
                 .filter(|point| point.resident())
                 .flat_map(PreparedPoint::tensors)
                 .map(|tensor| tensor.allocation_bytes())
@@ -3898,9 +4396,10 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// programs of the served choice and of a leader are their kernels',
     /// not among these.
     pub fn programs_held(&self) -> usize {
-        match &self.progress {
-            Progress::Discovering(_) => 0,
-            Progress::Searching(searching) => searching.run.programs.holding(),
+        if self.searching().is_some() {
+            self.programs.holding()
+        } else {
+            0
         }
     }
 
@@ -3920,22 +4419,13 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// load's budget and holding them costs bytes, and only the consumer
     /// sees both across units.
     pub fn give_up_programs(&mut self) {
-        if let Progress::Searching(searching) = &mut self.progress {
-            searching.run.programs.clear();
-        }
-        self.offered.set(None);
+        self.programs.clear();
+        self.invalidate_offer();
     }
 
     /// The bytes held now ([`held_bytes`]).
     fn held(&self) -> u64 {
-        held_bytes(
-            &self.device,
-            self.device.device_ledger().charged,
-            self.ground
-                .as_ref()
-                .map_or(0, |ground| ground.validator.retained_bytes()),
-            ProcessMemory::footprint_now(),
-        )
+        held_with(&self.charges, self.ground())
     }
 
     /// The most a single piece of this unit's operations has added to the
@@ -3946,75 +4436,15 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         self.largest_bytes
     }
 
-    /// Build again the inputs of every timed point that gave its own up,
-    /// for the piece about to run. Each build is observed in its point's
-    /// classes, seconds and bytes: what the piece was quoted. False when
-    /// the device's memory limit refused a build ([`build_point`]): the
-    /// piece cannot run.
-    fn restore(
-        &mut self,
-        source: &mut dyn PointSource<'a>,
-        deadline: Deadline,
-    ) -> Result<bool, WorkError<TuneError>> {
-        let Self {
-            progress,
-            ground,
-            specs,
-            builds,
-            resident_bytes,
-            time,
-            device,
-            ..
-        } = self;
-        let Progress::Searching(searching) = progress else {
-            return Ok(true);
-        };
-        let validator = &ground
-            .as_ref()
-            .expect("canonical preparation precedes the search")
-            .validator;
-        let held = || {
-            held_bytes(
-                device,
-                device.device_ledger().charged,
-                validator.retained_bytes(),
-                ProcessMemory::footprint_now(),
-            )
-        };
-        for (point, &index) in searching.points.iter_mut().zip(&searching.timed) {
-            if point.resident() {
-                continue;
-            }
-            deadline.check(Duration::ZERO)?;
-            let before = held();
-            let building = Instant::now();
-            let Some(built_point) = build_point(
-                device,
-                source,
-                &specs[index],
-                index,
-                &mut resident_bytes[index],
-            )?
-            else {
-                return Ok(false);
-            };
-            let built = building.elapsed().as_secs_f64();
-            builds[index].observe(built);
-            time.building_seconds += built;
-            validator.restore(point, built_point)?;
-            resident_bytes[index].observe(held().saturating_sub(before) as f64);
-        }
-        Ok(true)
-    }
-
     /// What making resident the timed points that are not costs the next
     /// piece: each one's building, in seconds and in bytes.
     fn rebuild(&self, searching: &Searching<'a>) -> (Quote, Footprint) {
         let (mut quote, mut footprint) = (Quote::default(), Footprint::default());
         for (point, index) in searching.points.iter().zip(&searching.timed) {
             if !point.resident() {
-                quote.add(self.builds[*index].price(), 1);
-                footprint.add(most_bytes(&self.resident_bytes[*index]), 1);
+                let state = &self.points[*index];
+                quote.add(state.build.price(), 1);
+                footprint.add(most_bytes(&state.resident_bytes), 1);
             }
         }
         (quote, footprint)
@@ -4024,34 +4454,15 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// [`Quote::fits`] holds an unpriced operation to.
     pub fn longest_operation(&self) -> Duration {
         let observed = self
-            .points()
+            .prepared_points()
             .map(|point| point.prices().longest())
-            .chain(self.builds.iter().map(Observed::longest))
-            .chain(self.checks.iter().map(Observed::longest))
-            .chain(match &self.progress {
-                Progress::Searching(searching) => Some(searching.planning.longest()),
-                Progress::Discovering(_) => None,
-            })
+            .chain(self.points.iter().map(|point| point.build.longest()))
+            .chain(self.points.iter().map(|point| point.check.longest()))
+            .chain([self.discovering.longest()])
+            .chain(self.searching().map(|searching| searching.planning.longest()))
             .fold(self.longest, f64::max);
         let price = self.formation_price.lock().expect("formation price lock");
-        // A platform-cached toolchain's load may take a compile's time: until
-        // the unit has observed a load, it is held to the longest compile
-        // this process observed; after, to the longest load observed, which
-        // the formation price holds.
-        let compiles = match self.device.programs.platform_cached() && price.kept.price().is_none() {
-            true => self.device.programs.compiled().longest(),
-            false => 0.,
-        };
-        Duration::from_secs_f64(observed.max(compiles)).max(price.longest())
-    }
-
-    /// The next discovery point: the first whose defaults are unmeasured.
-    fn undiscovered(&self) -> Option<usize> {
-        let Progress::Discovering(slots) = &self.progress else {
-            return None;
-        };
-        (0..self.specs.len())
-            .find(|index| discovery_selected(&self.specs, *index) && slots[*index].is_none())
+        Duration::from_secs_f64(observed).max(price.longest())
     }
 
     /// The unit's next piece of work with its whole price; none when it has
@@ -4065,28 +4476,31 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
     /// consumer asking every unit before each piece of any pays for the
     /// units whose piece changed.
     pub fn next(&self) -> Option<Work> {
-        if self.expired {
+        let Progress::Grounded {
+            expired: false,
+            phase,
+            ..
+        } = &self.progress
+        else {
             return None;
-        }
-        if let Some(offered) = self.offered.get() {
+        };
+        if let OfferCache::Cached { work, forming } = &*self.offer.borrow() {
             let formation = self.formation();
-            let standing = self
-                .offered_forming
-                .borrow()
+            let standing = forming
                 .iter()
                 .all(|(formable, class)| formation.class(formable) == *class);
             if standing {
-                return offered;
+                return *work;
             }
         }
-        let offered = self.offer();
-        *self.offered_forming.borrow_mut() = match &self.progress {
-            Progress::Searching(searching) => searching
+        let work = self.offer(phase);
+        let forming = match phase {
+            SearchPhase::Searching(searching) => searching
                 .planned
                 .as_ref()
                 .map(|piece| {
                     let formation = self.formation();
-                    self.compiled_ahead(searching, piece)
+                    self.compiled_ahead(piece)
                         .into_iter()
                         .map(|formable| {
                             let class = formation.class(&formable);
@@ -4095,37 +4509,48 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                         .collect()
                 })
                 .unwrap_or_default(),
-            Progress::Discovering(_) => Vec::new(),
+            SearchPhase::Discovering { .. } => Vec::new(),
         };
-        self.offered.set(Some(offered));
-        offered
+        *self.offer.borrow_mut() = OfferCache::Cached { work, forming };
+        work
     }
 
     /// Derive the unit's next piece of work and its price.
-    fn offer(&self) -> Option<Work> {
-        match &self.progress {
-            Progress::Discovering(slots) => {
-                let index = self.undiscovered()?;
-                // Building a point's inputs and measuring the defaults
-                // there are operations of classes first observed by this
-                // very work; discovering the last point also plans the
-                // search.
-                let last = (index + 1..self.specs.len())
-                    .all(|later| !discovery_selected(&self.specs, later) || slots[later].is_some());
+    fn offer(&self, phase: &SearchPhase<'a>) -> Option<Work> {
+        match phase {
+            SearchPhase::Discovering { slots, .. } => {
+                let index = undiscovered(&self.points, slots)?;
+                // Building a point's inputs is priced at what building them
+                // took at the unit's last point discovered, and measuring
+                // the defaults at what measuring them has taken at its
+                // points, whose samples are sized by time, not by the
+                // point's cost. So the cheapest point prices the longer
+                // ones before they are built, from the unit's own inputs:
+                // what another unit builds says nothing of them. The first
+                // point's are unpriced, and discovering the last point
+                // also plans the search, which the unit has not run.
+                let last = (index + 1..self.points.len()).all(|later| {
+                    !discovery_selected(&self.points, later) || slots[later].is_some()
+                });
+                let built = (0..index).rev().find(|earlier| slots[*earlier].is_some());
+                let mut quote = Quote::default();
+                quote.add(
+                    built.and_then(|earlier| self.points[earlier].build.price()),
+                    1,
+                );
+                quote.add(self.discovering.price(), 1);
+                quote.add(None, usize::from(last));
                 let mut footprint = Footprint::default();
-                footprint.add(most_bytes(&self.resident_bytes[index]), 1);
+                footprint.add(most_bytes(&self.points[index].resident_bytes), 1);
                 Some(Work {
                     stage: Stage::Discovery,
-                    quote: Quote {
-                        priced: Duration::ZERO,
-                        unpriced: 2 + usize::from(last),
-                    },
+                    quote,
                     forming: Quote::default(),
                     opportunity: 0.,
                     footprint,
                 })
             }
-            Progress::Searching(searching) => {
+            SearchPhase::Searching(searching) => {
                 let incumbent = searching.ledger.incumbent();
                 // A piece of a unit whose inputs were given up builds them
                 // again first.
@@ -4133,14 +4558,14 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                 let mut conversion = rebuilt;
                 conversion.add(most_bytes(&self.conversion_bytes), 1);
                 if let Some(leader) = searching.ledger.leader() {
-                    let leader = &searching.ledger.contenders[leader];
+                    let contender = searching.ledger.contender(leader);
                     return Some(Work {
                         stage: Stage::Promote,
                         quote: self
                             .promotion_quote(searching, incumbent, leader)
                             .and(rebuilding),
                         forming: Quote::default(),
-                        opportunity: incumbent.cost.total() - leader.cost.total(),
+                        opportunity: contender.cost.gain_over(&incumbent.cost),
                         footprint: conversion,
                     });
                 }
@@ -4150,7 +4575,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                 let confirm = ledger.nominal().map(|(leader, lead)| Work {
                     stage: Stage::Confirm,
                     quote: self
-                        .promotion_quote(searching, incumbent, &ledger.contenders[leader])
+                        .promotion_quote(searching, incumbent, leader)
                         .and(rebuilding),
                     forming: Quote::default(),
                     opportunity: lead,
@@ -4172,7 +4597,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                     // The programs its compile forms stay held after it:
                     // their class, once a compile of the unit was observed.
                     let forming = self
-                        .compiled_ahead(searching, piece)
+                        .compiled_ahead(piece)
                         .iter()
                         .map(Formable::programs)
                         .sum::<usize>();
@@ -4186,9 +4611,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                             Stage::Measure
                         },
                         quote: self.measurement_quote(searching, piece).and(rebuilding),
-                        forming: self
-                            .formation()
-                            .quote(&self.compiled_ahead(searching, piece)),
+                        forming: self.formation().quote(&self.compiled_ahead(piece)),
                         // Remaining measured cost, an opportunity ceiling rather
                         // than a prediction of the next configuration's gain.
                         opportunity: incumbent.cost.total(),
@@ -4249,7 +4672,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         let formation = self.formation();
         let incumbent = searching.ledger.incumbent();
         let run = &searching.run;
-        let mut quote = formation.quote(&self.compiled_ahead(searching, piece));
+        let mut quote = formation.quote(&self.compiled_ahead(piece));
         // The slots sampled, a challenger's by point and key and the served
         // choice's by point.
         let mut slots = BTreeSet::new();
@@ -4365,11 +4788,12 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         &self,
         searching: &Searching<'a>,
         incumbent: &Contender,
-        leader: &Contender,
+        leader: &Configuration,
     ) -> Quote {
-        let rate = self.planned().settings.error_rate;
+        let rate = searching.plan.settings.error_rate;
         let mut quote = Quote::default();
-        let evidence = searching.ledger.evidence(leader);
+        let contender = searching.ledger.contender(leader);
+        let evidence = searching.ledger.evidence(contender);
         if evidence.verdict(rate).is_none() {
             let points = searching
                 .points
@@ -4378,15 +4802,15 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                 .map(|(index, point)| {
                     (
                         point.prices(),
-                        incumbent.points[index].key != leader.points[index].key,
+                        incumbent.points[index].key != contender.points[index].key,
                     )
                 })
                 .collect::<Vec<_>>();
             let witnessed = searching
                 .points
                 .iter()
-                .zip(&leader.points)
-                .all(|(point, measured)| point.witnessed(&leader.artifact, &measured.key));
+                .zip(&contender.points)
+                .all(|(point, measured)| point.witnessed(&contender.artifact, &measured.key));
             quote = searching.admission.conversion(
                 &points,
                 witnessed,
@@ -4400,17 +4824,17 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         // unit of twelve untimed points was held to twelve times the
         // longest operation of any kind in the load for a conversion that
         // takes 0.08 s, and served its default with a measured lead.
-        if !searching.covered.contains(&leader.artifact) {
+        if !searching.covered.contains(&contender.artifact) {
             let observed = searching
                 .untimed
                 .iter()
-                .filter_map(|index| self.checks[*index].price())
+                .filter_map(|index| self.points[*index].check.price())
                 .collect::<Vec<_>>();
             let nearest = (!observed.is_empty())
                 .then(|| observed.iter().sum::<f64>() / observed.len() as f64);
             let mut unseen = 0;
             for index in &searching.untimed {
-                match self.checks[*index].price().or(nearest) {
+                match self.points[*index].check.price().or(nearest) {
                     Some(price) => quote.add(Some(price), 1),
                     None => unseen += 1,
                 }
@@ -4419,10 +4843,10 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         }
         // A leader that gave up its kernel is formed again: from the
         // programs the unit holds, or by one compile.
-        if leader.kernel.is_none() {
-            quote = quote.and(self.formation().quote(&searching.run.programs.formables(
+        if searching.ledger.kernel(leader).is_none() {
+            quote = quote.and(self.formation().quote(&self.programs.formables(
                 &self.implementation,
-                std::slice::from_ref(&leader.specialization),
+                std::slice::from_ref(&contender.specialization),
                 &[],
             )));
         }
@@ -4440,7 +4864,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         let work = self
             .next()
             .expect("a unit performs the work it named as its next");
-        self.offered.set(None);
+        self.invalidate_offer();
         let began = Instant::now();
         let before = self.spent();
         // The piece's raises are those recorded from here to its end.
@@ -4448,8 +4872,8 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         // What the piece holds is read from the ledgers' high-water marks,
         // started again here: what it took and gave back within itself is
         // seen.
-        self.device.restart_high_water();
-        if let Some(ground) = &self.ground {
+        self.charges.device().restart_high_water();
+        if let Some(ground) = self.ground() {
             ground.validator.restart_retained_high_water();
         }
         let mut host = ProcessMemory::footprint_now();
@@ -4458,8 +4882,8 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         // within it is over this.
         let ledgers = |unit: &Self| {
             (
-                unit.device.device_ledger(),
-                unit.ground.as_ref().map_or((0, 0), |ground| {
+                (unit.charges.device().allocated(), unit.charges.device().high_water()),
+                unit.ground().map_or((0, 0), |ground| {
                     (
                         ground.validator.retained_bytes(),
                         ground.validator.retained_high_water(),
@@ -4469,47 +4893,204 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         };
         let (usage_began, (retained_began, _)) = ledgers(self);
         let began_bytes = self.held();
-        let discovered = self.undiscovered();
-        let challengers = match &self.progress {
-            Progress::Searching(searching) => searching
-                .planned
-                .as_ref()
-                .map_or(0, |piece| piece.challengers().len()),
-            Progress::Discovering(_) => 0,
+        let discovered = match &self.progress {
+            Progress::Grounded {
+                phase: SearchPhase::Discovering { slots, .. },
+                ..
+            } => undiscovered(&self.points, slots),
+            _ => None,
         };
+        let challengers = self
+            .searching()
+            .and_then(|searching| searching.planned.as_ref())
+            .map_or(0, |piece| piece.challengers().len());
         // A piece whose inputs the device's memory limit refused ends
         // there, its point priced at what the build demanded: the piece is
         // offered again at that price ([`build_point`]).
         let mut resident = self.held();
+        let mut resident_footprint = None;
         let attempted = (|| -> Result<(bool, bool), WorkError<TuneError>> {
             deadline.check(Duration::ZERO)?;
-            let restored = work.stage == Stage::Discovery || self.restore(source, deadline)?;
-            host = host.max(ProcessMemory::footprint_now());
-            resident = self.held();
-            Ok(match work.stage {
-                _ if !restored => (false, false),
-                Stage::Discovery => match self.discover(source, deadline)? {
+            let Self {
+                charges,
+                module,
+                entry,
+                bindings,
+                statics,
+                cpu,
+                backend,
+                implementation,
+                logical,
+                default,
+                reference,
+                fell_back_to_reference,
+                points,
+                served,
+                programs,
+                clock,
+                progress,
+                discovering,
+                longest,
+                formation_price,
+                time,
+                forming,
+                replanning,
+                ..
+            } = self;
+            let Progress::Grounded { ground, phase, .. } = progress else {
+                return Ok((false, false));
+            };
+            match phase {
+                SearchPhase::Discovering {
+                    plan,
+                    surveyor,
+                    slots,
+                } => {
+                    if ground.reference.is_none() {
+                        let forming_ref = Instant::now();
+                        let ref_kernel = NativePrepared::prepare_implementation(
+                            charges.device(),
+                            module,
+                            *entry,
+                            logical,
+                            bindings.clone(),
+                            reference.clone(),
+                            *cpu,
+                            implementation.implementation().clone(),
+                        )
+                        .map_err(|error| {
+                            TuneError::DefaultUnusable(Exclusion::Formation(prepare_message(error)))
+                        })
+                        .and_then(|ref_kernel| {
+                            serving(ref_kernel, served).map_err(TuneError::DefaultUnusable)
+                        })?;
+                        time.forming_seconds += forming_ref.elapsed().as_secs_f64();
+                        ground.validator.set_reference(&ref_kernel);
+                        ground.reference = Some(ref_kernel);
+                    }
+                    let restored_footprint = ProcessMemory::footprint_now();
+                    host = host.max(restored_footprint);
+                    resident = held_with(charges, Some(ground));
+                    resident_footprint = restored_footprint;
+                    let plan = plan
+                        .as_ref()
+                        .expect("a unit is given its plan before its optional work");
+                    let Some((inputs, footprint)) = discover_point(
+                        charges,
+                        implementation,
+                        logical,
+                        default,
+                        reference,
+                        fell_back_to_reference,
+                        programs,
+                        points,
+                        ground,
+                        plan,
+                        surveyor,
+                        slots,
+                        discovering,
+                        time,
+                        source,
+                        deadline,
+                    )?
+                    else {
+                        return Ok((false, false));
+                    };
+                    if undiscovered(points, slots).is_none() {
+                        deadline.check(Duration::ZERO)?;
+                        let planning = Instant::now();
+                        let opened = open_search(
+                            implementation,
+                            *backend,
+                            statics,
+                            default,
+                            charges,
+                            clock,
+                            points,
+                            ground,
+                            plan,
+                            slots,
+                        );
+                        *longest = longest.max(planning.elapsed().as_secs_f64());
+                        *phase = SearchPhase::Searching(Box::new(opened?));
+                    }
                     // Its inputs, once built, are resident: what the
                     // defaults' measurement adds is over them.
-                    Some(inputs) => {
-                        resident = inputs;
-                        (true, false)
+                    resident = inputs;
+                    resident_footprint = footprint;
+                    Ok((true, false))
+                }
+                SearchPhase::Searching(searching) => {
+                    let restored = restore_points(
+                        charges,
+                        &ground.validator,
+                        points,
+                        time,
+                        searching,
+                        source,
+                        deadline,
+                    )?;
+                    let restored_footprint = ProcessMemory::footprint_now();
+                    host = host.max(restored_footprint);
+                    resident = held_with(charges, Some(ground));
+                    resident_footprint = restored_footprint;
+                    if !restored {
+                        return Ok((false, false));
                     }
-                    None => (false, false),
-                },
-                Stage::Form | Stage::Measure => {
-                    self.measure(deadline)?;
-                    (true, false)
+                    let formation = Formation {
+                        charges,
+                        module,
+                        entry: *entry,
+                        logical,
+                        bindings,
+                        cpu: *cpu,
+                        implementation,
+                        default,
+                        served,
+                        price: formation_price,
+                    };
+                    if matches!(work.stage, Stage::Promote | Stage::Confirm) {
+                        let conversion = if work.stage == Stage::Promote {
+                            Conversion::Promote
+                        } else {
+                            Conversion::Confirm
+                        };
+                        Ok((
+                            true,
+                            promote_leader(
+                                &formation,
+                                programs,
+                                points,
+                                ground,
+                                searching,
+                                time,
+                                forming,
+                                source,
+                                conversion,
+                                deadline,
+                            )?,
+                        ))
+                    } else {
+                        measure_piece(
+                            &formation,
+                            programs,
+                            searching,
+                            time,
+                            forming,
+                            replanning,
+                            deadline,
+                        )?;
+                        Ok((true, false))
+                    }
                 }
-                Stage::Promote | Stage::Confirm => {
-                    (true, self.promote(source, work.stage, deadline)?)
-                }
-            })
+            }
         })();
         let (built, promoted) = match attempted {
             Ok(performed) => performed,
             Err(WorkError::Expired) => {
-                self.expired = true;
+                if let Progress::Grounded { expired, .. } = &mut self.progress {
+                    *expired = true;
+                }
                 (false, false)
             }
             Err(WorkError::Failed(error)) => return Err(error),
@@ -4517,7 +5098,11 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         // What the piece formed and no longer needs leaves the device with
         // it: only the served choice and a leader keep their kernels.
         if built && work.stage != Stage::Discovery {
-            if let Progress::Searching(searching) = &mut self.progress {
+            if let Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } = &mut self.progress
+            {
                 // A conversion changed what the challengers are ranked
                 // against: its leader's standing, measurement and rounds,
                 // or the served choice.
@@ -4539,38 +5124,32 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         // Where the device's allocations are in the footprint, what the
         // piece placed and released between those readings is footprint
         // it held: the ledgers' own high-water marks say how much.
-        let (usage, (_, retained_most)) = ledgers(self);
-        let rise = usage
-            .high_water
-            .saturating_sub(usage_began.charged)
+        let ((_, high_water), (_, retained_most)) = ledgers(self);
+        let rise = high_water
+            .saturating_sub(usage_began.0)
             .saturating_add(retained_most.saturating_sub(retained_began));
-        let host = footprint_peak(&self.device, host_began, host, rise);
+        let host = footprint_peak(self.charges.device(), host_began, host, rise);
         let memory = PieceMemory {
             began_bytes,
             peak_bytes: held_bytes(
-                &self.device,
-                self.device.device_ledger().high_water,
-                self.ground
-                    .as_ref()
+                self.charges.device(),
+                self.charges.device().high_water(),
+                self.ground()
                     .map_or(0, |ground| ground.validator.retained_high_water()),
                 host,
             ),
             ended_bytes: held_bytes(
-                &self.device,
-                self.device.device_ledger().charged,
-                self.ground
-                    .as_ref()
+                self.charges.device(),
+                self.charges.device().allocated(),
+                self.ground()
                     .map_or(0, |ground| ground.validator.retained_bytes()),
                 ended,
             ),
-            ledger_peak_bytes: self
-                .device
-                .device_ledger()
-                .high_water
+            ledger_peak_bytes: self.charges.device().high_water()
                 + self
-                    .ground
-                    .as_ref()
+                    .ground()
                     .map_or(0, |ground| ground.validator.retained_high_water()),
+            resident_footprint,
         };
         // What the piece's operations added beyond the inputs it kept
         // resident.
@@ -4581,7 +5160,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             _ if !built => {}
             Stage::Discovery => {
                 let index = discovered.expect("discovery discovers a point");
-                self.resident_bytes[index].observe(memory.added() as f64);
+                self.points[index].resident_bytes.observe(memory.added() as f64);
             }
             Stage::Form | Stage::Measure => self
                 .measure_bytes
@@ -4595,7 +5174,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             stage: work.stage,
             quote: work.quote,
             actual: began.elapsed(),
-            interrupted: self.expired,
+            interrupted: self.is_expired(),
             spent: self.spent().since(before),
             raises: self.raises(),
             promoted,
@@ -4604,535 +5183,35 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         })
     }
 
-    /// Build the next discovery point and measure the defaults there; with
-    /// the last, plan the search. Returns what was held once the point's
-    /// inputs were built, and none when the device refused the point's
-    /// build ([`build_point`]) or the measurement of its defaults
-    /// ([`Exclusion::Refused`]): nothing was measured, and the point is
-    /// priced at what the piece demanded.
-    fn discover(
-        &mut self,
-        source: &mut dyn PointSource<'a>,
-        deadline: Deadline,
-    ) -> Result<Option<u64>, WorkError<TuneError>> {
-        let index = self
-            .undiscovered()
-            .expect("discovery has an unmeasured point");
-        // What the device's storage can take as the piece begins: a refusal
-        // within it is priced from what the piece took of it.
-        let before = self
-            .device
-            .room(seismic_topology::Contract::DeviceOnly);
-        let building = Instant::now();
-        let Some(point) = build_point(
-            &self.device,
-            source,
-            &self.specs[index],
-            index,
-            &mut self.resident_bytes[index],
-        )?
-        else {
-            return Ok(None);
-        };
-        let built = building.elapsed().as_secs_f64();
-        let resident = self.held();
-        self.builds[index].observe(built);
-        self.time.building_seconds += built;
-        let ground = self
-            .ground
-            .as_ref()
-            .expect("canonical preparation precedes discovery");
-        for args in &point.rotation {
-            ground.kernel.shape(&args.values()).map_err(|error| {
-                TuneError::DefaultUnusable(Exclusion::Execution(format!(
-                    "at point `{}`: {error}",
-                    point.label
-                )))
-            })?;
-        }
-        let mut point = ground.validator.point(point)?;
-        let shape =
-            point_shapes(&self.device, &self.logical, std::slice::from_ref(&point))?
-                .remove(0);
-        // The defaults' time here is the unit of every time the unit
-        // records and the point's weight in what it optimises: the median
-        // of three samples, the fewest whose median one sample cannot
-        // move, whatever that sample read.
-        let options = Sampling {
-            samples: 3,
-            min_sample_seconds: self.planned().min_sample_seconds,
-        };
-        let settings = self.planned().settings.clone();
-        let measuring = Instant::now();
-        let measured = self
-            .surveyor
-            .as_mut()
-            .expect("the surveyor serves discovery until a search takes it")
-            .measure(
-                &ground.kernel,
-                std::slice::from_ref(&point),
-                self.default.params(),
-                &options,
-                &settings,
-                None,
-                deadline,
-            );
-        let defaults = match measured {
-            Ok(mut defaults) => defaults.remove(0),
-            // The point's inputs fit, but what measuring its defaults needs
-            // beside them does not: as a refused build, the point is priced
-            // at the piece's demand and offered again.
-            Err(WorkError::Expired) => {
-                point.release();
-                source.release(index);
-                return Err(WorkError::Expired);
-            }
-            Err(WorkError::Failed(Exclusion::Refused {
-                required,
-                available,
-            })) => {
-                let taken = before.saturating_sub(available);
-                self.resident_bytes[index].observe(taken.saturating_add(required) as f64);
-                point.release();
-                source.release(index);
-                return Ok(None);
-            }
-            Err(WorkError::Failed(exclusion)) => {
-                return Err(TuneError::DefaultUnusable(exclusion).into());
-            }
-        };
-        let measured = measuring.elapsed().as_secs_f64();
-        self.longest = self.longest.max(measured);
-        self.time.measuring_seconds += measured;
-        let Progress::Discovering(slots) = &mut self.progress else {
-            unreachable!("discovery precedes the search");
-        };
-        slots[index] = Some(Timed {
-            point,
-            defaults,
-            shape,
-        });
-        if self.undiscovered().is_none() {
-            deadline.check(Duration::ZERO)?;
-            let planning = Instant::now();
-            let opened = self.open_search();
-            self.longest = self.longest.max(planning.elapsed().as_secs_f64());
-            opened?;
-        }
-        Ok(Some(resident))
-    }
-
-    /// Every discovery point is measured: fix the objective and plan the
-    /// search over it. The other served points remain numerical witnesses
-    /// without timing demand.
-    fn open_search(&mut self) -> Result<(), TuneError> {
-        let Progress::Discovering(slots) =
-            std::mem::replace(&mut self.progress, Progress::Discovering(Vec::new()))
-        else {
-            unreachable!("discovery precedes the search");
-        };
-        let records = point_records(&self.specs);
-        let mut timed = Vec::new();
-        let mut points = Vec::new();
-        let mut canonical = Vec::new();
-        let mut shapes = Vec::new();
-        let mut untimed = Vec::new();
-        for (index, slot) in slots.into_iter().enumerate() {
-            match slot {
-                Some(Timed {
-                    mut point,
-                    defaults,
-                    shape,
-                }) => {
-                    point.reweigh(records[index].weight);
-                    timed.push(index);
-                    points.push(point);
-                    canonical.push(defaults);
-                    shapes.push(shape);
-                }
-                None => untimed.push(index),
-            }
-        }
-        let weights = points.iter().map(|point| point.weight).collect::<Vec<_>>();
-        let kernel = self
-            .ground
-            .as_ref()
-            .expect("canonical preparation precedes discovery")
-            .kernel
-            .clone();
-        let plan = self.planned().clone();
-        match self.open_run(&shapes, &weights, &plan, canonical.clone()) {
-            Ok((run, canonical)) => {
-                let cost = Weighing::of(&points).cost(&canonical, &canonical);
-                let mut searching = Searching {
-                    ledger: Ledger::new(
-                        &self.default,
-                        kernel,
-                        canonical.clone(),
-                        cost,
-                        plan.settings.clone(),
-                    ),
-                    points,
-                    timed,
-                    untimed,
-                    covered: BTreeSet::new(),
-                    canonical,
-                    run,
-                    planned: None,
-                    admission: Admission::default(),
-                    rates: Rates::default(),
-                    planning: Linear::default(),
-                };
-                self.replan(&mut searching)?;
-                self.progress = Progress::Searching(Box::new(searching));
-                Ok(())
-            }
-            Err(error) => {
-                // The defaults stay measured and served.
-                let mut slots = self.specs.iter().map(|_| None).collect::<Vec<_>>();
-                for (((index, point), defaults), shape) in
-                    timed.into_iter().zip(points).zip(canonical).zip(shapes)
-                {
-                    slots[index] = Some(Timed {
-                        point,
-                        defaults,
-                        shape,
-                    });
-                }
-                self.progress = Progress::Discovering(slots);
-                Err(error)
-            }
-        }
-    }
-
-    /// Plan the next challenger work of `searching`.
-    fn replan(&self, searching: &mut Searching<'a>) -> Result<(), TuneError> {
-        let Run { search, keying, .. } = &mut searching.run;
-        // Planning asks the declared domain for assignments, admissible or
-        // not, and what it takes follows how many it asks: observed as one
-        // call with its requests, the class the next piece's planning is
-        // priced by.
-        let (began, asked) = (Instant::now(), search.requests);
-        let planned = search.plan(&Declared {
-            implementation: &self.implementation,
-            keying,
-        });
-        searching
-            .planning
-            .observe(search.requests - asked, began.elapsed().as_secs_f64());
-        searching.planned = planned?;
-        // A sweep's chunk shares one compile among its challengers. A CPU
-        // unit compiles nothing (its kernels are in the binary), so its
-        // pieces measure one challenger each: a chunk would only take the
-        // device from every other unit for its whole session and, cut off
-        // at the deadline, keep none of its challengers. Its matched rounds
-        // sample the served choice beside each challenger either way. On an
-        // EPYC 9V45 a 12-challenger dense_expand chunk of gemma-4-e2b,
-        // priced 21 s from the default's samples, ran 39 s to the cutoff
-        // without completing a round (its single-participant challengers
-        // sample 7 s at 512 rows) and recorded nothing.
-        if matches!(self.device.kind, crate::backends::OpenedKind::Cpu(_)) {
-            if let Some(piece) = &mut searching.planned {
-                piece.keep_first();
-            }
-        }
-        Ok(())
-    }
-
-    /// Form the planned challengers and measure and admit them at the
-    /// timed points. Each is recorded, whatever it measures.
-    fn measure(&mut self, deadline: Deadline) -> Result<(), WorkError<TuneError>> {
-        let Progress::Searching(mut searching) =
-            std::mem::replace(&mut self.progress, Progress::Discovering(Vec::new()))
-        else {
-            unreachable!("challengers are measured by a search");
-        };
-        let performed = self.measure_piece(&mut searching, deadline);
-        let replanning = Instant::now();
-        let replanned = performed.and_then(|()| {
-            deadline.check(Duration::ZERO)?;
-            Ok(self.replan(&mut searching)?)
-        });
-        self.replanning += replanning.elapsed().as_secs_f64();
-        self.progress = Progress::Searching(searching);
-        replanned
-    }
-
-    fn measure_piece(
-        &mut self,
-        searching: &mut Searching<'a>,
-        deadline: Deadline,
-    ) -> Result<(), WorkError<TuneError>> {
-        let piece = searching
-            .planned
-            .take()
-            .expect("a measurement performs a planned piece");
-        let plan = self.planned();
-        let formation = self.formation();
-        let compiled = formation.price.lock().expect("formation price lock").total();
-        let weighing = Weighing::of(&searching.points);
-        let mut forming = 0.;
-        let mut measuring = 0.;
-        let Searching {
-            points,
-            ledger,
-            run,
-            admission,
-            rates,
-            ..
-        } = searching;
-        let performed = run.perform(
-            piece,
-            &formation,
-            points,
-            &plan.settings,
-            plan.min_sample_seconds,
-            rates,
-            &weighing,
-            ledger,
-            admission,
-            &mut forming,
-            &mut measuring,
-            deadline,
-        );
-        let compiled = formation.price.lock().expect("formation price lock").total() - compiled;
-        drop(formation);
-        self.time.forming_seconds += forming;
-        self.forming += (forming - compiled).max(0.);
-        self.time.measuring_seconds += measuring;
-        performed
-    }
-
-    /// Convert the leader: give its comparison with the served choice the
-    /// matched rounds it lacks to resolve, and once its lead is resolved,
-    /// check it at the untimed points and serve it. Whether it was
-    /// promoted; what the rounds showed is recorded either way.
-    fn promote(
-        &mut self,
-        source: &mut dyn PointSource<'a>,
-        stage: Stage,
-        deadline: Deadline,
-    ) -> Result<bool, WorkError<TuneError>> {
-        let plan = self.planned().clone();
-        let ground = self
-            .ground
-            .as_ref()
-            .expect("canonical preparation precedes the search");
-        let Progress::Searching(searching) = &mut self.progress else {
-            unreachable!("a lead is converted by a search");
-        };
-        let Searching {
-            points,
-            untimed,
-            covered,
-            canonical,
-            ledger,
-            run,
-            rates,
-            ..
-        } = &mut **searching;
-        let leader = match stage {
-            Stage::Promote => ledger.leader(),
-            _ => ledger.nominal().map(|(leader, _)| leader),
-        }
-        .expect("a conversion converts the leader its work named")
-        .clone();
-        ledger.conversions += 1;
-        // A leader that gave up its kernel is formed again; one that can
-        // no longer be formed is recorded so and gives way to the next.
-        if ledger.contenders[&leader].kernel.is_none() {
-            let formation = Formation {
-                device: &self.device,
-                module: self.module,
-                entry: self.entry,
-                logical: &self.logical,
-                bindings: &self.bindings,
-                cpu: self.cpu,
-                implementation: &self.implementation,
-                default: &self.default,
-                served: &self.served,
-                price: &self.formation_price,
-            };
-            let specialization = ledger.contenders[&leader].specialization.clone();
-            let compiled = formation.price.lock().expect("formation price lock").total();
-            let began = Instant::now();
-            let formed = run
-                .programs
-                .form(&formation, &[specialization], &[])?
-                .pop()
-                .expect("one configuration was formed");
-            let forming = began.elapsed().as_secs_f64();
-            let mut price = formation.price.lock().expect("formation price lock");
-            let compiled = price.total() - compiled;
-            // Its record states how it was first formed, not this.
-            price.calls.clear();
-            drop(price);
-            self.time.forming_seconds += forming;
-            self.forming += (forming - compiled).max(0.);
-            match formed {
-                Ok(kernel) => ledger.hold(&leader, kernel),
-                Err(exclusion) => {
-                    ledger
-                        .contenders
-                        .get_mut(&leader)
-                        .expect("the leader is a contender")
-                        .standing = ContenderStanding::Rejected(exclusion);
-                    return Ok(false);
-                }
-            }
-        }
-        let keying = &run.keying;
-        let kernel = ledger.contenders[&leader]
-            .kernel
-            .clone()
-            .expect("the leader holds its kernel");
-        let leading = ledger.contenders[&leader].specialization.clone();
-        let rate = plan.settings.error_rate;
-        let before = ledger.evidence(&ledger.contenders[&leader]);
-        if before.verdict(rate).is_none() {
-            let began = Instant::now();
-            let served = ledger.incumbent();
-            let (served_kernel, served_points) = (
-                served
-                    .kernel
-                    .clone()
-                    .expect("the served choice holds its kernel"),
-                served.points.clone(),
-            );
-            // Nothing is reused: every point that tells the two apart is
-            // sampled in every round, so the rounds are evidence.
-            let compared = measure_matched(
-                &|working, specialization| {
-                    keying.key(&self.implementation, working, specialization)
-                },
-                &[Candidate {
-                    specialization: leading.clone(),
-                    kernel: kernel.clone(),
-                    evidence: before,
-                }],
-                &Incumbent {
-                    specialization: &served.specialization,
-                    kernel: &served_kernel,
-                    points: &served_points,
-                },
-                points,
-                Matching {
-                    deadline,
-                    settings: &plan.settings,
-                    min_sample_seconds: plan.min_sample_seconds,
-                    rates,
-                    shuffle: &mut run.shuffle,
-                    clock: &mut run.clock,
-                    sequence: &mut run.sequence,
-                },
-                None,
-                &served_points,
-                None,
-                &mut run.outputs,
-                // It is no longer new to the unit: it is witnessed where it
-                // has not been, before its rounds, and its placement is
-                // repeated.
-                None,
-            )
-            .pop()
-            .expect("one challenger was compared");
-            self.time.measuring_seconds += began.elapsed().as_secs_f64();
-            let served = ledger.incumbent.clone();
-            let contender = ledger
-                .contenders
-                .get_mut(&leader)
-                .expect("the leader is a contender");
-            match compared {
-                Err(exclusion) => {
-                    contender.standing = ContenderStanding::Rejected(exclusion);
-                    return Ok(false);
-                }
-                Ok(None) => return Err(WorkError::Expired),
-                Ok(Some((measured, evidence))) => {
-                    contender.cost = Weighing::of(points).cost(&measured, canonical);
-                    contender.points = measured.clone();
-                    contender.confirmed = measured;
-                    contender.against = served;
-                    contender.evidence = evidence;
-                    // A trail is recorded when the challengers are ranked
-                    // again, as this piece ends; an unresolved lead stays
-                    // as it is.
-                    if evidence.verdict(rate) != Some(Verdict::Leads) {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        let key = |working| keying.key(&self.implementation, working, &leading);
-        let mut scope = ScopeQualification {
-            deadline,
-            source,
-            specs: &self.specs,
-            indices: untimed,
-            validator: &ground.validator,
-            covered,
-            default: &ground.kernel.artifact().0,
-            key: &key,
-            checks: &mut self.checks,
-            building_seconds: 0.,
-            validating_seconds: 0.,
-            reference_seconds: 0.,
-        };
-        let covered = scope.qualify(&kernel);
-        self.time.building_seconds += scope.building_seconds;
-        self.time.validating_seconds += scope.validating_seconds;
-        self.time.scope_validation_seconds +=
-            (scope.validating_seconds - scope.reference_seconds).max(0.0);
-        if let Err(exclusion) = covered {
-            let exclusion = match exclusion {
-                WorkError::Expired => return Err(WorkError::Expired),
-                WorkError::Failed(exclusion) => exclusion,
-            };
-            ledger.failed += 1;
-            ledger
-                .contenders
-                .get_mut(&leader)
-                .expect("the leader is a contender")
-                .standing = ContenderStanding::Rejected(exclusion);
-            return Ok(false);
-        }
-        // Serving prepares the chosen kernel as formed here. The unit's
-        // handoff is its one served choice: the leader's replaces the
-        // choice's it supersedes, which serving will never take.
-        deadline.check(Duration::ZERO)?;
-        kernel
-            .hand_off_replacing(ledger.incumbent().kernel.as_deref())
-            .map_err(|error| TuneError::Handoff(error.to_string()))?;
-        ledger
-            .contenders
-            .get_mut(&leader)
-            .expect("the leader is a contender")
-            .standing = ContenderStanding::Served;
-        ledger.served.push(leader.clone());
-        // The choice it supersedes holds its kernel as any challenger does:
-        // until the piece ends.
-        let superseded = std::mem::replace(&mut ledger.incumbent, leader);
-        ledger.holding.insert(superseded);
-        ledger.promotions += 1;
-        Ok(true)
-    }
-
     /// The unit's complete record as it stands: its served choice, every
     /// configuration reached with its measurements, and the evidence. Legal
     /// at every instant from [`UnitSearch::prepare_defaults`] on.
     pub fn terminal(&self) -> Result<TuningResult, TuneError> {
-        let ground = self.ground.as_ref().ok_or_else(|| {
-            TuneError::Declaration(
+        self.terminal_with(false)
+    }
+
+    /// Final record when optional work has stopped (including budget expiry):
+    /// promotes the best already-measured, numerically-validated faster
+    /// contender (`ledger.resolved`, or `ledger.nominal` when still on
+    /// canonical defaults) so expiry never discards a validated speedup.
+    pub fn terminal_best(&self) -> Result<TuningResult, TuneError> {
+        self.terminal_with(true)
+    }
+
+    fn terminal_with(&self, promote_best: bool) -> Result<TuningResult, TuneError> {
+        let Progress::Grounded { ground, phase, .. } = &self.progress else {
+            return Err(TuneError::Declaration(
                 "canonical defaults were not prepared before their record".into(),
-            )
-        })?;
+            ));
+        };
         let mut time = self.time.clone();
         time.reference_seconds = ground.validator.reference_seconds();
-        let searching = match &self.progress {
-            Progress::Discovering(slots) => {
+        let searching = match phase {
+            SearchPhase::Discovering { slots, .. } => {
                 return Ok(self.unit.census(
-                    point_records(&self.specs),
+                    point_records(&self.points),
                     &self.default,
+                    self.fell_back_to_reference,
                     ground,
                     slots
                         .iter()
@@ -5142,7 +5221,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
                     time,
                 ));
             }
-            Progress::Searching(searching) => searching,
+            SearchPhase::Searching(searching) => searching,
         };
         time.validating_seconds += searching
             .points
@@ -5150,7 +5229,23 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             .map(|point| point.validation_seconds())
             .sum::<f64>();
         let ledger = &searching.ledger;
-        let incumbent = ledger.incumbent();
+        let default = &ground.kernel.artifact().0;
+        let incumbent = if promote_best {
+            ledger.best_for_expiry(default, |contender| {
+                ground.validator.validated_at(
+                    &contender.artifact,
+                    contender.specialization == self.reference,
+                    self.points.iter().map(|point| point.spec.label.as_str()),
+                )
+            })
+        } else {
+            ledger.incumbent()
+        };
+        let mut served = ledger.served.clone();
+        let chosen_cfg = Configuration::of(&incumbent.specialization);
+        if !served.contains(&chosen_cfg) {
+            served.push(chosen_cfg);
+        }
         let search = &searching.run.search;
         let method = TuningMethod::Search {
             groups: search.partition.groups.len(),
@@ -5164,9 +5259,9 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             // partial untimed scopes' too. Their presence makes no
             // configuration eligible.
             Records {
-                points: point_records(&self.specs),
+                points: point_records(&self.points),
                 records: ledger.records(&ground.validator),
-                served: ledger.served.clone(),
+                served,
                 observations: ground.validator.observations(),
             },
             &incumbent.specialization,
@@ -5174,13 +5269,10 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             time,
             ground.kernel.launch_programs(),
         );
-        // The native default is the reference: serving it qualifies nothing.
-        let default = &ground.kernel.artifact().0;
+        // The native default (or reference fallback) qualifies nothing.
         let promoted = incumbent.artifact != *default;
         if !promoted {
-            result.disposition = TuningDisposition::CanonicalFallback {
-                artifact: default.clone(),
-            };
+            result.disposition = fallback_disposition(self.fell_back_to_reference, default.clone());
         }
         result.coverage = (promoted || ledger.failed > 0).then(|| CoverageCheck {
             outcome: if promoted {
@@ -5193,194 +5285,146 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         Ok(result)
     }
 
-    /// Change objective weights after baseline discovery and before any candidate.
-    /// Every later comparison uses this same measured cohort and frozen objective.
-    pub fn reweigh(&mut self, weights: &[f64]) -> bool {
-        let Progress::Searching(searching) = &mut self.progress else {
-            return false;
+    /// Update objective weights, rescoring all retained per-point contender
+    /// measurements against the new objective and reranking contenders.
+    pub fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError> {
+        let Progress::Grounded {
+            phase: SearchPhase::Searching(searching),
+            ..
+        } = &mut self.progress
+        else {
+            return Ok(false);
         };
-        if searching.ledger.order.len() > 1
-            || weights.len() != self.specs.len()
+        if weights.len() != self.points.len()
             || weights
                 .iter()
                 .any(|weight| !weight.is_finite() || *weight < 0.)
         {
-            return false;
+            return Ok(false);
         }
-        for (spec, weight) in self.specs.iter_mut().zip(weights) {
-            spec.weight = *weight;
+        if self
+            .points
+            .iter()
+            .zip(weights)
+            .all(|(point, weight)| point.spec.weight == *weight)
+        {
+            return Ok(true);
+        }
+        for (point, weight) in self.points.iter_mut().zip(weights) {
+            point.spec.weight = *weight;
         }
         for (point, index) in searching.points.iter_mut().zip(&searching.timed) {
             point.reweigh(weights[*index]);
         }
-        searching.run.search.weights = searching.points.iter().map(|point| point.weight).collect();
-        let cost = Weighing::of(&searching.points).cost(&searching.canonical, &searching.canonical);
-        let incumbent = searching.ledger.incumbent.clone();
-        searching
-            .ledger
-            .contenders
-            .get_mut(&incumbent)
-            .expect("incumbent exists")
-            .cost = cost;
-        self.offered.set(None);
-        true
+        let weights: Vec<f64> = searching.points.iter().map(|point| point.weight).collect();
+        let search_reweighed = searching.run.search.reweigh(weights);
+        let weighing = Weighing::of(&searching.points);
+        searching.ledger.rescore(&weighing, &searching.canonical);
+        let planned = if search_reweighed {
+            searching.planned = None;
+            if !searching.run.search.exhausted() {
+                Some(plan_next(
+                    &self.implementation,
+                    &self.charges,
+                    &mut searching.run,
+                    &mut searching.planning,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.invalidate_offer();
+        if let Some(planned) = planned {
+            if let Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } = &mut self.progress
+            {
+                searching.planned = planned?;
+            }
+        }
+        Ok(true)
     }
 
     /// All selected baseline points have been measured.
     pub fn discovered(&self) -> bool {
-        matches!(self.progress, Progress::Searching(_))
+        self.searching().is_some()
     }
 
     /// The defaults' measurements at the points discovered so far: what
     /// the unit's default service is known to take.
     pub fn service_measurements(&self) -> Vec<PointMeasurement> {
         match &self.progress {
-            Progress::Discovering(slots) => slots
+            Progress::Ungrounded { .. } => Vec::new(),
+            Progress::Grounded {
+                phase: SearchPhase::Discovering { slots, .. },
+                ..
+            } => slots
                 .iter()
                 .flatten()
                 .map(|timed| timed.defaults.clone())
                 .collect(),
-            Progress::Searching(searching) => searching.canonical.clone(),
+            Progress::Grounded {
+                phase: SearchPhase::Searching(searching),
+                ..
+            } => searching.canonical.clone(),
         }
-    }
-
-    /// The search of a unit whose defaults are measured, and their
-    /// measurement as the search keys it: over the groups of launches that
-    /// run together where launches are formed separately, over the one
-    /// group of the whole program where it is formed whole. Stored results
-    /// are not search inputs.
-    fn open_run(
-        &mut self,
-        shapes: &[PointShape],
-        weights: &[f64],
-        plan: &UnitPlan,
-        mut canonical: Vec<PointMeasurement>,
-    ) -> Result<(Run, Vec<PointMeasurement>), TuneError> {
-        let implementation = &self.implementation;
-        let (partition, keying, programs) = if implementation.launch_scoped() {
-            if !matches!(
-                self.backend,
-                seismic_lang::registry::BackendName::Metal
-                    | seismic_lang::registry::BackendName::Cuda
-            ) {
-                return Err(TuneError::Declaration(format!(
-                    "launch-scoped native tuning is not yet available on `{}`",
-                    self.backend.as_str(),
-                )));
-            }
-            let partition =
-                plan::partition(implementation, &self.statics, shapes).map_err(planning)?;
-            let keying = Keying::Launches(partition.boundary.clone());
-            (
-                partition,
-                keying,
-                Programs::Launches(LaunchPrograms::default()),
-            )
-        } else {
-            let (unserved, points) = unserved_parameters(implementation, &self.statics, shapes)?;
-            let parameters = implementation
-                .params
-                .iter()
-                .filter(|parameter| {
-                    !unserved.contains(&plan::ParameterAddress::Entry(parameter.name.clone()))
-                })
-                .map(|parameter| {
-                    (
-                        parameter.name.clone(),
-                        parameter.values.clone(),
-                        parameter.form,
-                    )
-                })
-                .collect::<Vec<_>>();
-            (
-                plan::whole(&parameters, implementation.launches.len(), points),
-                Keying::Whole(Influence::of(implementation)),
-                Programs::Whole(WholePrograms::default()),
-            )
-        };
-        // The defaults' measurement, keyed as the search keys its own.
-        for measured in &mut canonical {
-            measured.key = keying.key(implementation, measured.key.launches.clone(), &self.default);
-        }
-        // A point with the same active launches and parameters runs the
-        // same work under every candidate: its measurement is reused. A
-        // conversion's session reuses none.
-        let samples = canonical
-            .iter()
-            .enumerate()
-            .map(|(point, measurement)| ((point, measurement.key.clone()), measurement.clone()))
-            .collect();
-        // The run places into its own result storage, and holds the clock
-        // the census held.
-        let clock = self.surveyor.take().and_then(|surveyor| surveyor.clock);
-        Ok((
-            Run {
-                search: GroupSearch::new(
-                    partition,
-                    self.default.clone(),
-                    canonical.clone(),
-                    weights.to_vec(),
-                    plan.start.clone(),
-                ),
-                keying,
-                programs,
-                outputs: OutputPool::default(),
-                samples,
-                shuffle: Shuffle::default(),
-                clock,
-                sequence: Sequence::default(),
-            },
-            canonical,
-        ))
     }
 
     /// Where the unit's tuning stands.
     pub fn standing(&self) -> Standing {
-        match &self.progress {
-            Progress::Discovering(_) => Standing {
+        match self.searching() {
+            None => Standing {
                 cost: 1.,
                 measured: 0,
                 generated: 1,
                 requests: 0,
                 declared: None,
                 exhausted: false,
-                programs: 0,
+                programs: self.programs.formed(),
                 forming_seconds: self.time.forming_seconds,
             },
-            Progress::Searching(searching) => Standing {
+            Some(searching) => Standing {
                 cost: searching.ledger.incumbent().cost.total().min(1.),
                 measured: searching.ledger.order.len(),
                 generated: 1 + searching.run.search.generated.len(),
                 requests: searching.run.search.requests,
                 declared: Some(searching.run.search.declared()),
                 exhausted: searching.planned.is_none() && searching.run.search.exhausted(),
-                programs: searching.run.programs.formed(),
+                programs: self.programs.formed(),
                 forming_seconds: self.time.forming_seconds,
             },
         }
     }
 
-    /// Measure and validate every admissible configuration that runs work
-    /// of its own at the points, at every point (development): the domain
-    /// the caller named ([`SurveyPlan`], [`SurveyDomain`]).
+    /// Measure and validate the work every admissible configuration that
+    /// runs work of its own runs at each point, once (development): the
+    /// domain the caller named ([`SurveyPlan`], [`SurveyDomain`]).
     pub fn survey(
         mut self,
         source: &mut dyn PointSource<'a>,
         plan: SurveyPlan,
     ) -> Result<TuningResult, TuneError> {
         self.prepare_defaults(source)?;
-        let ground = self.ground.take().expect("the defaults were just prepared");
+        let Progress::Grounded { ground, .. } = self.progress else {
+            return Err(TuneError::Declaration(
+                "canonical defaults were not prepared before their record".into(),
+            ));
+        };
         // A survey builds and times every point whatever it costs.
-        let records = point_records(&self.specs);
-        let mut points = Vec::with_capacity(self.specs.len());
-        for (index, spec) in self.specs.iter().enumerate() {
+        let records = point_records(&self.points);
+        let mut points = Vec::with_capacity(self.points.len());
+        for (index, state) in self.points.iter().enumerate() {
+            let spec = &state.spec;
             let began = Instant::now();
             let inputs = source.build(index).map_err(|error| TuneError::Inputs {
                 point: spec.label.clone(),
                 detail: error.to_string(),
             })?;
             let point = TuningPoint::new(spec, inputs)?
-                .timed(&self.device)
+                .timed(&self.charges)
                 .map_err(|error| TuneError::Inputs {
                     point: spec.label.clone(),
                     detail: error.to_string(),
@@ -5392,13 +5436,13 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             &self.implementation,
             &self.statics,
             &self.default,
-            point_shapes(&self.device, &self.logical, &points)?,
+            point_shapes(self.charges.device(), &self.logical, &points)?,
         )?;
         // The record names the domain surveyed.
         self.unit.parameters = entry_parameters(&domain.implementation);
         let formation = Formation {
-            device: &self.device,
-            module: self.module,
+            charges: &self.charges,
+            module: &self.module,
             entry: self.entry,
             logical: &self.logical,
             bindings: &self.bindings,
@@ -5413,6 +5457,7 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
             domain: &domain,
             statics: &self.statics,
             default: &self.default,
+            requirement: &self.unit.requirement,
             ground: &ground,
         };
         let (configurations, overall, method, time) =
@@ -5425,6 +5470,656 @@ impl<'m, 'a> UnitSearch<'m, 'a> {
         result.time.reference_seconds += ground.validator.reference_seconds();
         Ok(result)
     }
+}
+
+/// The bytes held now ([`held_bytes`]).
+fn held_with(charges: &Charges, ground: Option<&Ground>) -> u64 {
+    held_bytes(
+        charges.device(),
+        charges.device().allocated(),
+        ground.map_or(0, |ground| ground.validator.retained_bytes()),
+        ProcessMemory::footprint_now(),
+    )
+}
+
+/// The next discovery point: the first whose defaults are unmeasured.
+fn undiscovered(points: &[PointState], slots: &[Option<Timed<'_>>]) -> Option<usize> {
+    (0..points.len()).find(|index| discovery_selected(points, *index) && slots[*index].is_none())
+}
+
+/// Build again the inputs of every timed point that gave its own up,
+/// for the piece about to run. Each build is observed in its point's
+/// classes, seconds and bytes: what the piece was quoted. False when
+/// the device's memory limit refused a build ([`build_point`]): the
+/// piece cannot run.
+fn restore_points<'a>(
+    charges: &Charges,
+    validator: &Validator,
+    points: &mut [PointState],
+    time: &mut TuningTime,
+    searching: &mut Searching<'a>,
+    source: &mut dyn PointSource<'a>,
+    deadline: Deadline,
+) -> Result<bool, WorkError<TuneError>> {
+    let device = charges.device();
+    let held = || {
+        held_bytes(
+            device,
+            device.allocated(),
+            validator.retained_bytes(),
+            ProcessMemory::footprint_now(),
+        )
+    };
+    for (point, &index) in searching.points.iter_mut().zip(&searching.timed) {
+        if point.resident() {
+            continue;
+        }
+        deadline.check(Duration::ZERO)?;
+        let before = held();
+        let building = Instant::now();
+        let state = &mut points[index];
+        let Some(built_point) = build_point(
+            charges,
+            source,
+            &state.spec,
+            index,
+            &mut state.resident_bytes,
+        )?
+        else {
+            return Ok(false);
+        };
+        let built = building.elapsed().as_secs_f64();
+        state.build.observe(built);
+        time.building_seconds += built;
+        validator.restore(point, built_point)?;
+        state.resident_bytes.observe(held().saturating_sub(before) as f64);
+    }
+    Ok(true)
+}
+
+/// Build the next discovery point and measure the defaults there. Returns
+/// what was held once the point's inputs were built, and none when the
+/// device refused the point's build ([`build_point`]) or the measurement of
+/// its defaults ([`Exclusion::Refused`]): nothing was measured, and the
+/// point is priced at what the piece demanded.
+#[allow(clippy::too_many_arguments)]
+fn discover_point<'a>(
+    charges: &Charges,
+    implementation: &OnDevice,
+    logical: &LogicalEntry,
+    default: &mut NativeSpecialization,
+    reference: &NativeSpecialization,
+    fell_back_to_reference: &mut bool,
+    programs: &mut Programs,
+    points: &mut [PointState],
+    ground: &mut Ground,
+    plan: &UnitPlan,
+    surveyor: &mut PointSurveyor,
+    slots: &mut [Option<Timed<'a>>],
+    discovering: &mut Observed,
+    time: &mut TuningTime,
+    source: &mut dyn PointSource<'a>,
+    deadline: Deadline,
+) -> Result<Option<(u64, Option<u64>)>, WorkError<TuneError>> {
+    let index = undiscovered(points, slots).expect("discovery has an unmeasured point");
+    // What the device's storage can take as the piece begins: a refusal
+    // within it is priced from what the piece took of it.
+    let before = charges
+        .device()
+        .room(seismic_topology::Contract::DeviceOnly);
+    let building = Instant::now();
+    let state = &mut points[index];
+    let Some(point) = build_point(
+        charges,
+        source,
+        &state.spec,
+        index,
+        &mut state.resident_bytes,
+    )?
+    else {
+        return Ok(None);
+    };
+    let built = building.elapsed().as_secs_f64();
+    let resident = held_with(charges, Some(ground));
+    let resident_footprint = ProcessMemory::footprint_now();
+    state.build.observe(built);
+    time.building_seconds += built;
+    for args in &point.rotation {
+        ground.kernel.shape(&args.values()).map_err(|error| {
+            TuneError::DefaultUnusable(Exclusion::Execution(format!(
+                "at point `{}`: {error}",
+                point.label
+            )))
+        })?;
+    }
+    let mut point = ground.validator.point(point)?;
+    let shape = point_shapes(charges.device(), logical, std::slice::from_ref(&point))?.remove(0);
+    // The defaults' time here is the unit of every time the unit
+    // records and the point's weight in what it optimises: the median
+    // of three samples, the fewest whose median one sample cannot
+    // move, whatever that sample read.
+    let options = Sampling {
+        samples: 3,
+        min_sample_seconds: plan.min_sample_seconds,
+    };
+    let measuring = Instant::now();
+    let measured = surveyor.measure(
+        implementation,
+        &ground.kernel,
+        std::slice::from_ref(&point),
+        default,
+        &options,
+        &plan.settings,
+        None,
+        deadline,
+    );
+    let defaults = match measured {
+        Ok(mut defaults) => defaults.remove(0),
+        // The point's inputs fit, but what measuring its defaults needs
+        // beside them does not: as a refused build, the point is priced
+        // at the piece's demand and offered again.
+        Err(WorkError::Expired) => {
+            point.release();
+            source.release(index);
+            return Err(WorkError::Expired);
+        }
+        Err(WorkError::Failed(Exclusion::Refused {
+            required,
+            available,
+        })) => {
+            let taken = before.saturating_sub(available);
+            points[index]
+                .resident_bytes
+                .observe(taken.saturating_add(required) as f64);
+            point.release();
+            source.release(index);
+            return Ok(None);
+        }
+        Err(WorkError::Failed(Exclusion::Validation { .. })) if *default != *reference => {
+            // Hardware-optimal default failed numerical admission under this
+            // caller's policy (e.g., F16 activations or strict alpha): fall
+            // back cleanly to the validation reference oracle as the baseline.
+            let ref_kernel = ground
+                .reference
+                .as_ref()
+                .expect("reference prepared before discovery")
+                .clone();
+            ref_kernel
+                .hand_off()
+                .map_err(|error| TuneError::Handoff(error.to_string()))?;
+            ground.kernel = ref_kernel;
+            *default = reference.clone();
+            *fell_back_to_reference = true;
+            programs.grounded(implementation, default, &ground.kernel);
+            match surveyor.measure(
+                implementation,
+                &ground.kernel,
+                std::slice::from_ref(&point),
+                default,
+                &options,
+                &plan.settings,
+                None,
+                deadline,
+            ) {
+                Ok(mut defaults) => defaults.remove(0),
+                Err(WorkError::Expired) => {
+                    point.release();
+                    source.release(index);
+                    return Err(WorkError::Expired);
+                }
+                Err(WorkError::Failed(Exclusion::Refused {
+                    required,
+                    available,
+                })) => {
+                    let taken = before.saturating_sub(available);
+                    points[index]
+                        .resident_bytes
+                        .observe(taken.saturating_add(required) as f64);
+                    point.release();
+                    source.release(index);
+                    return Ok(None);
+                }
+                Err(WorkError::Failed(exclusion)) => {
+                    return Err(TuneError::DefaultUnusable(exclusion).into());
+                }
+            }
+        }
+        Err(WorkError::Failed(exclusion)) => {
+            return Err(TuneError::DefaultUnusable(exclusion).into());
+        }
+    };
+    let measured = measuring.elapsed().as_secs_f64();
+    discovering.observe(measured);
+    time.measuring_seconds += measured;
+    slots[index] = Some(Timed {
+        point,
+        defaults,
+        shape,
+    });
+    Ok(Some((resident, resident_footprint)))
+}
+
+/// Every discovery point is measured: fix the objective and plan the
+/// search over it. The other served points remain numerical witnesses
+/// without timing demand.
+#[allow(clippy::too_many_arguments)]
+fn open_search<'a>(
+    implementation: &OnDevice,
+    backend: seismic_lang::registry::BackendName,
+    statics: &NativeSpecialization,
+    default: &NativeSpecialization,
+    charges: &Charges,
+    clock: &ClockSlot,
+    point_states: &[PointState],
+    ground: &Ground,
+    plan: &UnitPlan,
+    slots: &mut Vec<Option<Timed<'a>>>,
+) -> Result<Searching<'a>, TuneError> {
+    let records = point_records(point_states);
+    let shapes: Vec<PointShape> = slots
+        .iter()
+        .flatten()
+        .map(|timed| timed.shape.clone())
+        .collect();
+    let weights: Vec<f64> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| slot.as_ref().map(|_| records[index].weight))
+        .collect();
+    let canonical: Vec<PointMeasurement> = slots
+        .iter()
+        .flatten()
+        .map(|timed| timed.defaults.clone())
+        .collect();
+    let (mut run, canonical) = open_run(
+        implementation,
+        backend,
+        statics,
+        default,
+        charges,
+        clock,
+        &shapes,
+        &weights,
+        plan,
+        canonical,
+    )?;
+    let mut planning = Linear::default();
+    let planned = plan_next(implementation, charges, &mut run, &mut planning)?;
+    // Both `open_run` and initial planning succeeded: consume `slots`
+    // infallibly so a failure above leaves discovery untouched.
+    let mut timed = Vec::new();
+    let mut points = Vec::new();
+    let mut untimed = Vec::new();
+    for (index, slot) in std::mem::take(slots).into_iter().enumerate() {
+        match slot {
+            Some(Timed { mut point, .. }) => {
+                point.reweigh(records[index].weight);
+                timed.push(index);
+                points.push(point);
+            }
+            None => untimed.push(index),
+        }
+    }
+    let cost = Weighing::of(&points).cost(&canonical, &canonical);
+    Ok(Searching {
+        plan: plan.clone(),
+        ledger: Ledger::new(
+            default,
+            ground.kernel.clone(),
+            canonical.clone(),
+            cost,
+            plan.settings.clone(),
+        ),
+        points,
+        timed,
+        untimed,
+        covered: BTreeSet::new(),
+        canonical,
+        run,
+        planned,
+        admission: Admission::default(),
+        rates: Rates::default(),
+        planning,
+    })
+}
+
+/// The search of a unit whose defaults are measured, and their
+/// measurement as the search keys it: over the groups of launches that
+/// run together where launches are formed separately, over the one
+/// group of the whole program where it is formed whole. Stored results
+/// are not search inputs.
+#[allow(clippy::too_many_arguments)]
+fn open_run(
+    implementation: &OnDevice,
+    backend: seismic_lang::registry::BackendName,
+    statics: &NativeSpecialization,
+    default: &NativeSpecialization,
+    charges: &Charges,
+    clock: &ClockSlot,
+    shapes: &[PointShape],
+    weights: &[f64],
+    plan: &UnitPlan,
+    mut canonical: Vec<PointMeasurement>,
+) -> Result<(Run, Vec<PointMeasurement>), TuneError> {
+    if implementation.launch_scoped()
+        && !matches!(
+            backend,
+            seismic_lang::registry::BackendName::Metal | seismic_lang::registry::BackendName::Cuda
+        )
+    {
+        return Err(TuneError::Declaration(format!(
+            "launch-scoped native tuning is not yet available on `{}`",
+            backend.as_str(),
+        )));
+    }
+    let (partition, keying) = search_plan(implementation, statics, shapes)?;
+    // The defaults' measurement, keyed as the search keys its own.
+    for measured in &mut canonical {
+        measured.key = keying.key(implementation, measured.key.launches.clone(), default);
+    }
+    // A point with the same active launches and parameters runs the
+    // same work under every candidate: its measurement is reused. A
+    // conversion's session reuses none.
+    let samples = canonical
+        .iter()
+        .enumerate()
+        .map(|(point, measurement)| ((point, measurement.key.clone()), measurement.clone()))
+        .collect();
+    Ok((
+        Run {
+            search: GroupSearch::new(
+                partition,
+                default.clone(),
+                canonical.clone(),
+                weights.to_vec(),
+                plan.start.clone(),
+            ),
+            keying,
+            outputs: OutputPool::new(charges.clone()),
+            samples,
+            shuffle: Shuffle::default(),
+            clock: clock.clone(),
+            sequence: Sequence::default(),
+        },
+        canonical,
+    ))
+}
+
+/// Plan the next challenger work of `run`.
+fn plan_next(
+    implementation: &OnDevice,
+    charges: &Charges,
+    run: &mut Run,
+    planning: &mut Linear,
+) -> Result<Option<Piece>, TuneError> {
+    let Run { search, keying, .. } = run;
+    // Planning asks the declared domain for assignments, admissible or
+    // not, and what it takes follows how many it asks: observed as one
+    // call with its requests, the class the next piece's planning is
+    // priced by.
+    let (began, asked) = (Instant::now(), search.requests);
+    let planned = search.plan(&Declared {
+        implementation,
+        keying,
+    });
+    planning.observe(search.requests - asked, began.elapsed().as_secs_f64());
+    let mut planned = planned?;
+    // A sweep's chunk shares one compile among its challengers. A CPU
+    // unit compiles nothing (its kernels are in the binary), so its
+    // pieces measure one challenger each: a chunk would only take the
+    // device from every other unit for its whole session and, cut off
+    // at the deadline, keep none of its challengers. Its matched rounds
+    // sample the served choice beside each challenger either way. On an
+    // EPYC 9V45 a 12-challenger dense_expand chunk of gemma-4-e2b,
+    // priced 21 s from the default's samples, ran 39 s to the cutoff
+    // without completing a round (its single-participant challengers
+    // sample 7 s at 512 rows) and recorded nothing.
+    if matches!(charges.device().kind, crate::backends::OpenedKind::Cpu(_)) {
+        if let Some(piece) = &mut planned {
+            piece.keep_first();
+        }
+    }
+    Ok(planned)
+}
+
+/// Form the planned challengers, measure and admit them at the timed points,
+/// and plan the next piece. Each is recorded, whatever it measures.
+fn measure_piece<'a>(
+    formation: &Formation<'_>,
+    programs: &mut Programs,
+    searching: &mut Searching<'a>,
+    time: &mut TuningTime,
+    forming: &mut f64,
+    replanning: &mut f64,
+    deadline: Deadline,
+) -> Result<(), WorkError<TuneError>> {
+    let piece = searching
+        .planned
+        .take()
+        .expect("a measurement performs a planned piece");
+    let compiled = formation.price.lock().expect("formation price lock").total();
+    let weighing = Weighing::of(&searching.points);
+    let mut piece_forming = 0.;
+    let mut piece_measuring = 0.;
+    let Searching {
+        plan,
+        points,
+        ledger,
+        run,
+        admission,
+        rates,
+        ..
+    } = searching;
+    let performed = run.perform(
+        piece,
+        programs,
+        formation,
+        points,
+        &plan.settings,
+        plan.min_sample_seconds,
+        rates,
+        &weighing,
+        ledger,
+        admission,
+        &mut piece_forming,
+        &mut piece_measuring,
+        deadline,
+    );
+    let compiled = formation.price.lock().expect("formation price lock").total() - compiled;
+    time.forming_seconds += piece_forming;
+    *forming += (piece_forming - compiled).max(0.);
+    time.measuring_seconds += piece_measuring;
+    let replanning_began = Instant::now();
+    let replanned = performed.and_then(|()| {
+        deadline.check(Duration::ZERO)?;
+        searching.planned = plan_next(
+            formation.implementation,
+            formation.charges,
+            &mut searching.run,
+            &mut searching.planning,
+        )?;
+        Ok(())
+    });
+    *replanning += replanning_began.elapsed().as_secs_f64();
+    replanned
+}
+
+/// Convert the leader: give its comparison with the served choice the
+/// matched rounds it lacks to resolve, and once its lead is resolved,
+/// check it at the untimed points and serve it. Whether it was
+/// promoted; what the rounds showed is recorded either way.
+#[allow(clippy::too_many_arguments)]
+fn promote_leader<'a>(
+    formation: &Formation<'_>,
+    programs: &mut Programs,
+    point_states: &mut [PointState],
+    ground: &Ground,
+    searching: &mut Searching<'a>,
+    time: &mut TuningTime,
+    forming: &mut f64,
+    source: &mut dyn PointSource<'a>,
+    conversion: Conversion,
+    deadline: Deadline,
+) -> Result<bool, WorkError<TuneError>> {
+    let implementation = formation.implementation;
+    let Searching {
+        plan,
+        points,
+        untimed,
+        covered,
+        canonical,
+        ledger,
+        run,
+        rates,
+        ..
+    } = searching;
+    let leader = match conversion {
+        Conversion::Promote => ledger.leader(),
+        Conversion::Confirm => ledger.nominal().map(|(leader, _)| leader),
+    }
+    .expect("a conversion converts the leader its work named")
+    .clone();
+    // A leader that gave up its kernel is formed again; one that can
+    // no longer be formed is recorded so and gives way to the next.
+    if ledger.kernel(&leader).is_none() {
+        let specialization = ledger.contender(&leader).specialization.clone();
+        let compiled = formation.price.lock().expect("formation price lock").total();
+        let began = Instant::now();
+        let formed = programs
+            .form(formation, &[specialization], &[])?
+            .pop()
+            .expect("one configuration was formed");
+        let piece_forming = began.elapsed().as_secs_f64();
+        let mut price = formation.price.lock().expect("formation price lock");
+        let compiled = price.total() - compiled;
+        // Its record states how it was first formed, not this.
+        price.calls.clear();
+        drop(price);
+        time.forming_seconds += piece_forming;
+        *forming += (piece_forming - compiled).max(0.);
+        match formed {
+            Ok(kernel) => ledger.hold(&leader, kernel),
+            Err(exclusion) => {
+                ledger.reject(&leader, exclusion);
+                return Ok(false);
+            }
+        }
+    }
+    let keying = &run.keying;
+    let kernel = ledger
+        .kernel(&leader)
+        .cloned()
+        .expect("the leader holds its kernel");
+    let leading = ledger.contender(&leader).specialization.clone();
+    let rate = plan.settings.error_rate;
+    let before = ledger.evidence(ledger.contender(&leader));
+    if before.verdict(rate).is_none() {
+        let began = Instant::now();
+        let served = ledger.incumbent();
+        let (served_kernel, served_points) = (
+            ledger.incumbent_kernel().clone(),
+            served.points.clone(),
+        );
+        // Nothing is reused: every point that tells the two apart is
+        // sampled in every round, so the rounds are evidence.
+        let compared = measure_matched(
+            &|working, specialization| keying.key(implementation, working, specialization),
+            &[Candidate {
+                specialization: leading.clone(),
+                kernel: kernel.clone(),
+                evidence: before,
+            }],
+            &Incumbent {
+                specialization: &served.specialization,
+                kernel: &served_kernel,
+                points: &served_points,
+            },
+            points,
+            Matching {
+                deadline,
+                settings: &plan.settings,
+                min_sample_seconds: plan.min_sample_seconds,
+                rates,
+                shuffle: &mut run.shuffle,
+                clock: &run.clock,
+                sequence: &mut run.sequence,
+            },
+            None,
+            &served_points,
+            None,
+            &mut run.outputs,
+            // It is no longer new to the unit: it is witnessed where it
+            // has not been, before its rounds, and its placement is
+            // repeated.
+            None,
+        )
+        .pop()
+        .expect("one challenger was compared");
+        time.measuring_seconds += began.elapsed().as_secs_f64();
+        let served = ledger.incumbent.clone();
+        match compared {
+            Err(exclusion) => {
+                ledger.reject(&leader, exclusion);
+                return Ok(false);
+            }
+            Ok(None) => return Err(WorkError::Expired),
+            Ok(Some((measured, evidence))) => {
+                let contender = ledger.contender_mut(&leader);
+                contender.cost = Weighing::of(points).cost(&measured, canonical);
+                contender.points = measured.clone();
+                contender.confirmed = measured;
+                contender.standing = ContenderStanding::Measured {
+                    against: served,
+                    evidence,
+                };
+                // A trail is recorded when the challengers are ranked
+                // again, as this piece ends; an unresolved lead stays
+                // as it is.
+                if evidence.verdict(rate) != Some(Verdict::Leads) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    let key = |working| keying.key(implementation, working, &leading);
+    let mut scope = ScopeQualification {
+        deadline,
+        source,
+        points: point_states,
+        indices: untimed,
+        validator: &ground.validator,
+        covered,
+        default: ground.reference_artifact(),
+        key: &key,
+        building_seconds: 0.,
+        validating_seconds: 0.,
+        reference_seconds: 0.,
+    };
+    let covered = scope.qualify(&kernel);
+    time.building_seconds += scope.building_seconds;
+    time.validating_seconds += scope.validating_seconds;
+    time.scope_validation_seconds +=
+        (scope.validating_seconds - scope.reference_seconds).max(0.0);
+    if let Err(exclusion) = covered {
+        let exclusion = match exclusion {
+            WorkError::Expired => return Err(WorkError::Expired),
+            WorkError::Failed(exclusion) => exclusion,
+        };
+        ledger.failed += 1;
+        ledger.reject(&leader, exclusion);
+        return Ok(false);
+    }
+    // Serving prepares the chosen kernel as formed here. The unit's
+    // handoff is its one served choice: the leader's replaces the
+    // choice's it supersedes, which serving will never take.
+    deadline.check(Duration::ZERO)?;
+    kernel
+        .hand_off_replacing(ledger.kernel(&ledger.incumbent).map(AsRef::as_ref))
+        .map_err(|error| TuneError::Handoff(error.to_string()))?;
+    // The choice it supersedes still holds its kernel in `ledger.kernels`
+    // until the piece ends (`Ledger::release`).
+    ledger.promote(leader);
+    Ok(true)
 }
 
 /// What every result of one unit records about it.
@@ -5478,6 +6173,7 @@ impl Unit {
         &self,
         records: Vec<PointRecord>,
         default: &NativeSpecialization,
+        fell_back_to_reference: bool,
         ground: &Ground,
         defaults: Vec<PointMeasurement>,
         time: TuningTime,
@@ -5513,15 +6209,22 @@ impl Unit {
             time,
             launches,
         );
-        result.disposition = TuningDisposition::CanonicalFallback {
-            artifact: kernel.artifact().0.clone(),
-        };
+        result.disposition =
+            fallback_disposition(fell_back_to_reference, kernel.artifact().0.clone());
         result
     }
 }
 
+fn fallback_disposition(fell_back_to_reference: bool, artifact: String) -> TuningDisposition {
+    if fell_back_to_reference {
+        TuningDisposition::ReferenceFallback { artifact }
+    } else {
+        TuningDisposition::CanonicalFallback { artifact }
+    }
+}
+
 /// The entry-wide parameters of `implementation`, as recorded.
-fn entry_parameters(implementation: &NativeImplementation) -> Vec<DeclaredParameter> {
+pub(crate) fn entry_parameters(implementation: &NativeImplementation) -> Vec<DeclaredParameter> {
     implementation
         .params
         .iter()
@@ -5535,19 +6238,30 @@ fn entry_parameters(implementation: &NativeImplementation) -> Vec<DeclaredParame
         .collect()
 }
 
-/// How many candidates of a sweep are formed and measured together: one
-/// piece of work.
-///
-/// NOTE (sampling and pricing rewrite): this and [`SWEEP_AHEAD`] are
-/// constants where a sweep's batch should be what its consumer admitted
-/// for the piece by seconds and bytes; [`GroupSearch::advance`] asks on
-/// until their sum awaits measurement.
-const SWEEP_CHUNK: usize = 16;
-/// How many candidates after a chunk have their programs formed with it
-/// when the chunk needs a compile: three chunks more, so that a pass costs a
-/// quarter of the compiles while at most three chunks' programs are formed
-/// and not yet measured.
-const SWEEP_AHEAD: usize = 3 * SWEEP_CHUNK;
+/// Derive `(sweep_chunk, sweep_ahead)` directly from the host's compile
+/// worker parallelism (`workers.max(1)` and `2 * workers.max(1)`) instead of
+/// hardcoded `16` / `48`.
+fn sweep_window(workers: usize) -> (usize, usize) {
+    let chunk = workers.max(1);
+    (chunk, chunk.saturating_mul(2))
+}
+
+fn default_sweep_window() -> (usize, usize) {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    sweep_window(workers)
+}
+
+#[cfg(test)]
+mod m17_sweep_window_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_window_scales_with_worker_count() {
+        assert_eq!(sweep_window(0), (1, 2));
+        assert_eq!(sweep_window(8), (8, 16));
+        assert_eq!(sweep_window(32), (32, 64));
+    }
+}
 
 /// The programs a search has formed and holds for the challengers it is
 /// about to measure, as its unit's implementation is formed.
@@ -5569,18 +6283,69 @@ struct WholePrograms {
     held: BTreeMap<Configuration, HeldPrograms>,
     /// Programs formed so far.
     formed: usize,
+    /// The canonical program, formed by grounding and held by the unit's
+    /// ground for its life ([`Programs::grounded`]): its configuration and
+    /// kernel.
+    canonical: Option<(Configuration, Arc<NativePrepared>)>,
+}
+
+impl WholePrograms {
+    /// The canonical program's kernel, where `configuration` is its.
+    fn canonical_kernel(&self, configuration: &Configuration) -> Option<&Arc<NativePrepared>> {
+        self.canonical
+            .as_ref()
+            .filter(|(canonical, _)| canonical == configuration)
+            .map(|(_, kernel)| kernel)
+    }
 }
 
 impl Programs {
+    /// No programs yet of an implementation formed by launch
+    /// (`launch_scoped`) or whole.
+    fn of(launch_scoped: bool) -> Self {
+        if launch_scoped {
+            Self::Launches(LaunchPrograms::default())
+        } else {
+            Self::Whole(WholePrograms::default())
+        }
+    }
+
+    /// The canonical program, `default` of `implementation`, was formed as
+    /// `kernel`: its programs are formed, and held for the unit's life by
+    /// its ground ([`Ground`]), so no challenger forms them again and giving
+    /// up the held programs gives none of them up.
+    fn grounded(
+        &mut self,
+        implementation: &OnDevice,
+        default: &NativeSpecialization,
+        kernel: &Arc<NativePrepared>,
+    ) {
+        match self {
+            Self::Launches(programs) => {
+                for (ordinal, variants) in launch_variants(implementation, std::slice::from_ref(default)) {
+                    for variant in variants {
+                        programs.formed.insert((ordinal, variant.clone()));
+                        programs.canonical.insert((ordinal, variant));
+                    }
+                }
+            }
+            Self::Whole(programs) => {
+                programs.canonical = Some((Configuration::of(default), kernel.clone()));
+                programs.formed += 1;
+            }
+        }
+    }
+
     /// The formation calls forming `specializations` makes: per launch
     /// whose held program lacks a variant they run, one compile of its
     /// source that also forms what `ahead` runs
     /// ([`LaunchPrograms::sources`]); or the program of each of them not
-    /// formed yet, and nothing of `ahead`, whose programs share no compile
-    /// with theirs. None when everything is held.
+    /// formed yet, the canonical program never among them, and nothing of
+    /// `ahead`, whose programs share no compile with theirs. None when
+    /// everything is held.
     fn formables(
         &self,
-        implementation: &NativeImplementation,
+        implementation: &OnDevice,
         specializations: &[NativeSpecialization],
         ahead: &[NativeSpecialization],
     ) -> Vec<Formable> {
@@ -5596,9 +6361,8 @@ impl Programs {
             Self::Whole(programs) => specializations
                 .iter()
                 .filter(|specialization| {
-                    !programs
-                        .ready
-                        .contains_key(&Configuration::of(specialization))
+                    let configuration = Configuration::of(specialization);
+                    !programs.ready.contains_key(&configuration) && programs.canonical_kernel(&configuration).is_none()
                 })
                 .cloned()
                 .map(Formable::Program)
@@ -5641,8 +6405,8 @@ impl Programs {
                     Product::Program(kernel),
                 ) => {
                     let configuration = Configuration::of(&specialization);
-                    // Assembled again from its held programs, it was
-                    // formed before.
+                    // Assembled again from its held programs, it was formed
+                    // before.
                     if !programs.held.contains_key(&configuration) {
                         programs.formed += 1;
                     }
@@ -5695,7 +6459,7 @@ impl Programs {
     /// held.
     fn form(
         &mut self,
-        formation: &Formation<'_, '_>,
+        formation: &Formation<'_>,
         specializations: &[NativeSpecialization],
         ahead: &[NativeSpecialization],
     ) -> Result<Vec<Result<Arc<NativePrepared>, Exclusion>>, TuneError> {
@@ -5713,19 +6477,24 @@ impl Programs {
             .map(|specialization| match self {
                 // Assembled from the held launch programs: nothing compiles.
                 Self::Launches(_) => NativePrepared::prepare_implementation(
-                    formation.device,
+                    formation.charges.device(),
                     formation.module,
                     formation.entry,
                     formation.logical,
                     formation.bindings.clone(),
                     specialization.clone(),
                     formation.cpu,
-                    implementation.clone(),
+                    implementation.implementation().clone(),
                 )
                 .map_err(|error| Exclusion::Formation(prepare_message(error)))
                 .and_then(|kernel| serving(kernel, formation.served)),
                 Self::Whole(programs) => {
                     let configuration = Configuration::of(specialization);
+                    // The canonical program is its ground's, held for the
+                    // unit's life.
+                    if let Some(kernel) = programs.canonical_kernel(&configuration) {
+                        return Ok(kernel.clone());
+                    }
                     let kernel = programs
                         .ready
                         .remove(&configuration)
@@ -5747,7 +6516,8 @@ impl Programs {
         }
     }
 
-    /// Programs formed so far: launch variants, or whole programs.
+    /// Programs formed so far, each once: launch variants, or whole
+    /// programs, the canonical program's among them.
     fn formed(&self) -> usize {
         match self {
             Self::Launches(programs) => programs.formed.len(),
@@ -5791,14 +6561,46 @@ struct LaunchPrograms {
     held: BTreeMap<usize, Vec<(BTreeSet<plan::LaunchVariant>, Rc<HeldPrograms>)>>,
     /// Every launch variant formed so far.
     formed: BTreeSet<(usize, plan::LaunchVariant)>,
+    /// The canonical program's launch variants: held by its kernel for the
+    /// unit's life, never given up with the rest ([`Programs::grounded`]).
+    canonical: BTreeSet<(usize, plan::LaunchVariant)>,
+}
+
+/// By launch, the variants `specializations` of `implementation` run: a
+/// configuration runs only the launches it reaches
+/// ([`NativeImplementation::reachable`]), as preparation forms it.
+fn launch_variants(
+    implementation: &OnDevice,
+    specializations: &[NativeSpecialization],
+) -> BTreeMap<usize, BTreeSet<plan::LaunchVariant>> {
+    let mut variants = BTreeMap::<usize, BTreeSet<plan::LaunchVariant>>::new();
+    for specialization in specializations {
+        let specialization = implementation.with_owned_defaults(specialization.clone());
+        for ordinal in 0..implementation.launches.len() {
+            if !implementation.reachable(&specialization, ordinal) {
+                continue;
+            }
+            variants
+                .entry(ordinal)
+                .or_default()
+                .insert(plan::LaunchVariant {
+                    code: plan::code_values(implementation, &specialization, ordinal),
+                    group_size: implementation.static_group_size(&specialization, ordinal),
+                });
+        }
+    }
+    variants
 }
 
 impl LaunchPrograms {
-    /// Whether a held program of launch `ordinal` has `variant`.
+    /// Whether a held program of launch `ordinal`, or the canonical
+    /// program, has `variant`.
     fn holds(&self, ordinal: usize, variant: &plan::LaunchVariant) -> bool {
-        self.held
-            .get(&ordinal)
-            .is_some_and(|held| held.iter().any(|(variants, _)| variants.contains(variant)))
+        self.canonical.contains(&(ordinal, variant.clone()))
+            || self
+                .held
+                .get(&ordinal)
+                .is_some_and(|held| held.iter().any(|(variants, _)| variants.contains(variant)))
     }
 
     /// The launch sources forming `specializations` compiles: per launch
@@ -5807,36 +6609,16 @@ impl LaunchPrograms {
     /// that launch that none has either. A compile call has a cost of its
     /// own besides what each variant it forms costs, so a call that must
     /// happen also forms what is measured next. None when every variant is
-    /// held. A configuration runs only the launches it reaches
-    /// ([`NativeImplementation::reachable`]), as preparation forms it: a
-    /// launch it does not reach is formed for it in no variant.
+    /// held ([`launch_variants`]): a launch a configuration does not reach
+    /// is formed for it in no variant.
     fn sources(
         &self,
-        implementation: &NativeImplementation,
+        implementation: &OnDevice,
         specializations: &[NativeSpecialization],
         ahead: &[NativeSpecialization],
     ) -> Vec<plan::LaunchSource> {
-        let variants = |specializations: &[NativeSpecialization]| {
-            let mut variants = BTreeMap::<usize, BTreeSet<plan::LaunchVariant>>::new();
-            for specialization in specializations {
-                let specialization = implementation.with_owned_defaults(specialization.clone());
-                for ordinal in 0..implementation.launches.len() {
-                    if !implementation.reachable(&specialization, ordinal) {
-                        continue;
-                    }
-                    variants
-                        .entry(ordinal)
-                        .or_default()
-                        .insert(plan::LaunchVariant {
-                            code: plan::code_values(implementation, &specialization, ordinal),
-                            group_size: implementation.static_group_size(&specialization, ordinal),
-                        });
-                }
-            }
-            variants
-        };
-        let mut next = variants(ahead);
-        variants(specializations)
+        let mut next = launch_variants(implementation, ahead);
+        launch_variants(implementation, specializations)
             .into_iter()
             .filter_map(|(ordinal, mut variants)| {
                 variants.retain(|variant| !self.holds(ordinal, variant));
@@ -5983,11 +6765,20 @@ struct Sweep {
     /// assignment, the seed's own among equals, so an unobserved group
     /// keeps it.
     best: (Vec<u64>, f64),
-    /// What the leaders' neighbourhoods do not reach, asked for once they
-    /// are measured ([`Rest`]), and whether all of it was asked for: the
-    /// group's declared assignments are then all measured, passed over as
-    /// inadmissible or inert, or awaiting measurement.
-    rest: Rest,
+    /// Every measured assignment ranked in this sweep (`(sequence,
+    /// assignment, configuration)`), starting with the seed at `0`, so
+    /// objective reweighting can rebuild `leaders` and `best` from retained
+    /// measurements without re-asking the domain.
+    ranked: Vec<(usize, Vec<u64>, Configuration)>,
+    /// Next sequence ordinal assigned to a newly asked assignment.
+    sequence: usize,
+    /// What the leaders' neighbourhoods do not reach, walked from what the
+    /// domain admits as it is asked for ([`RestWalk`]) from the seed over
+    /// coordinates that are not inert, initialized when the walk begins, and
+    /// whether all of it was asked for: the group's active admissible
+    /// assignments are then all measured, passed over as inert, or awaiting
+    /// measurement.
+    rest: Option<RestWalk>,
     exhausted: bool,
     /// What awaits measurement was asked for from the rest, not by a
     /// leader's round.
@@ -5995,125 +6786,120 @@ struct Sweep {
 }
 
 /// The order in which a search asks for what its leaders' neighbourhoods
-/// did not reach: the one place that order is decided. Given where a sweep
-/// (or the boundaries) started, it yields every other assignment of the
-/// declared value lists, each once, and nothing else of the search reads
-/// how: a policy that orders them otherwise replaces this and
-/// [`Rest::next`] alone.
+/// did not reach: the one place that order is decided, walked lazily and
+/// never listed whole, since a group's admissible assignments can number
+/// the product of its parameters' values (16 values of each of 12
+/// parameters is 2.8e14). From where a sweep started, it yields every
+/// other admissible assignment once, and nothing else of the search reads
+/// how: a policy that orders them otherwise replaces this alone.
 ///
-/// The order here is the declared one nearest the start first: the
-/// assignments that change one coordinate, then two, and so on, each
-/// number's in the declaration's order of coordinates and values. Nothing
-/// is produced before it is asked for: the walk holds one position, and
-/// stepping it costs the number of coordinates. An assignment the domain
-/// does not admit is passed over by whoever asks ([`plan::Domain::place`]),
-/// so reaching the next admissible one costs one such check for each
-/// declared assignment between them, and a walk to the end costs the
-/// declared product of them, once.
-struct Rest {
-    start: Vec<u64>,
-    /// Each coordinate's other values, in declaration order.
-    others: Vec<Vec<u64>>,
-    /// The coordinates changed, ascending, and which other value each has.
-    changed: Vec<usize>,
-    choice: Vec<usize>,
-    ended: bool,
+/// The order is the declared one nearest the start first: the assignments
+/// that change one coordinate, then two, and so on; within a number, the
+/// sets of changed coordinates in lexicographic order ([`plan::Subsets`],
+/// the order [`plan::TuningPartition::nearest`] looks in); within a set, by
+/// the position of each changed coordinate's value in its declared values,
+/// the coordinates in order. Each set is asked of the domain alone, every
+/// other coordinate held at the start and every coordinate of the set
+/// changed from it ([`plan::Domain::admissible`]), a batch at a time
+/// resuming after the last assignment yielded: the domain's walk yields
+/// exactly this order, so nothing is sorted. The work of a batch is the
+/// declared assignments between the resume point and the batch's last item
+/// that no prefix of the declaration's `where` excludes, so it follows what
+/// the `where` leaves open: a `where` that decides no prefix (`A + B + C +
+/// D == 4`) walks them all to yield one item or none, and a walk to
+/// exhaustion reads at most the group's declared product, as listing it
+/// whole did. A set the domain admits nothing of costs the walk of what is
+/// undecided in it, there are at most 2^movable sets, and which are empty
+/// is known only by asking. A V4.1 attention_decode declaration names
+/// 129,024 assignments of which 28 are admissible.
+struct RestWalk {
+    /// The coordinates the start has other declared values of.
+    movable: Vec<usize>,
+    /// The sets of places in `movable` changed, nearest first, as nearest
+    /// configurations are looked for ([`plan::Subsets`]).
+    sets: plan::Subsets,
+    /// The coordinates the set being walked changes.
+    changing: Vec<usize>,
+    /// The values of the set's coordinates in the last assignment the
+    /// domain gave of it: where its next batch resumes; none before its
+    /// first.
+    last: Option<Vec<u64>>,
+    /// The domain has given every assignment of the set, or no set is
+    /// begun.
+    done: bool,
+    /// The set's assignments the domain gave and the walk has not yet
+    /// yielded, in order.
+    queue: std::collections::VecDeque<Vec<u64>>,
 }
 
-impl Rest {
-    fn new(values: &[Vec<u64>], start: Vec<u64>) -> Self {
-        let others = values
-            .iter()
-            .zip(&start)
-            .map(|(values, at)| {
-                values
-                    .iter()
-                    .copied()
-                    .filter(|value| value != at)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let mut rest = Self {
-            start,
-            others,
-            changed: Vec::new(),
-            choice: Vec::new(),
-            ended: false,
+impl RestWalk {
+    #[cfg(test)]
+    fn new(values: &[Vec<u64>], start: &[u64]) -> Self {
+        let movable = (0..start.len())
+            .filter(|&coordinate| values[coordinate].iter().any(|value| *value != start[coordinate]))
+            .collect::<Vec<_>>();
+        Self::over(movable)
+    }
+
+    fn over(movable: Vec<usize>) -> Self {
+        Self {
+            sets: plan::Subsets::nearest_first(movable.len()),
+            movable,
+            changing: Vec::new(),
+            last: None,
+            done: true,
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Begin the next set of changed coordinates; false after the last.
+    fn advance(&mut self) -> bool {
+        let Some(places) = self.sets.next() else {
+            return false;
         };
-        rest.widen();
-        rest
+        self.changing = places.into_iter().map(|place| self.movable[place]).collect();
+        self.last = None;
+        self.done = false;
+        true
     }
 
-    /// Whether every changed coordinate has another value to take.
-    fn stands(&self) -> bool {
-        self.changed
-            .iter()
-            .all(|coordinate| !self.others[*coordinate].is_empty())
-    }
-
-    /// Move to the first set of one more changed coordinates that stands;
-    /// the walk ends when there is none.
-    fn widen(&mut self) {
-        let count = self.changed.len() + 1;
-        self.changed = (0..count).collect();
-        self.choice = vec![0; count];
-        if count > self.others.len() {
-            self.ended = true;
-        } else if !self.stands() {
-            self.shift();
-        }
-    }
-
-    /// Move to the next set of as many changed coordinates that stands,
-    /// widening past the last.
-    fn shift(&mut self) {
-        let (count, coordinates) = (self.changed.len(), self.others.len());
+    /// The next admissible assignment of the rest: `at_start` is the base
+    /// with the group at `start`, `domain` what admits, and `batch` how
+    /// many assignments to ask the domain for at once (at least one).
+    fn next(
+        &mut self,
+        domain: &dyn plan::Domain,
+        group: &plan::Group,
+        at_start: &NativeSpecialization,
+        start: &[u64],
+        batch: usize,
+    ) -> Result<Option<Vec<u64>>, plan::PlanError> {
+        assert!(batch > 0, "the rest is asked for a batch at a time");
         loop {
-            // The last position that can still move right.
-            let Some(position) = (0..count)
-                .rev()
-                .find(|position| self.changed[*position] < coordinates - (count - position))
-            else {
-                return self.widen();
-            };
-            let next = self.changed[position] + 1;
-            for (offset, slot) in self.changed[position..].iter_mut().enumerate() {
-                *slot = next + offset;
+            if let Some(assignment) = self.queue.pop_front() {
+                return Ok(Some(assignment));
             }
-            self.choice = vec![0; count];
-            if self.stands() {
-                return;
+            if self.done && !self.advance() {
+                return Ok(None);
             }
-        }
-    }
-}
-
-impl Iterator for Rest {
-    type Item = Vec<u64>;
-
-    fn next(&mut self) -> Option<Vec<u64>> {
-        if self.ended {
-            return None;
-        }
-        let mut assignment = self.start.clone();
-        for (coordinate, choice) in self.changed.iter().zip(&self.choice) {
-            assignment[*coordinate] = self.others[*coordinate][*choice];
-        }
-        // The next choice of values for these coordinates, the last
-        // coordinate's fastest; past the last, the next coordinates.
-        let advanced = (0..self.choice.len()).rev().find(|position| {
-            self.choice[*position] + 1 < self.others[self.changed[*position]].len()
-        });
-        match advanced {
-            Some(position) => {
-                self.choice[position] += 1;
-                for later in &mut self.choice[position + 1..] {
-                    *later = 0;
+            let parameters = self
+                .changing
+                .iter()
+                .map(|&coordinate| group.parameters[coordinate].clone())
+                .collect::<Vec<_>>();
+            let given = domain.admissible(at_start, &parameters, self.last.as_deref(), batch)?;
+            self.done = given.len() < batch;
+            if let Some(last) = given.last() {
+                self.last = Some(last.clone());
+            }
+            for values in given {
+                let mut assignment = start.to_vec();
+                for (&coordinate, value) in self.changing.iter().zip(values) {
+                    assignment[coordinate] = value;
                 }
+                self.queue.push_back(assignment);
             }
-            None => self.shift(),
         }
-        Some(assignment)
     }
 }
 
@@ -6134,8 +6920,8 @@ enum Step {
 }
 
 impl Sweep {
-    /// A sweep of `group` from `seed`, which costs `cost`.
-    fn new(group: &plan::Group, seed: Vec<u64>, cost: f64) -> Self {
+    /// A sweep of `group` from `seed` (at `base`), which costs `cost`.
+    fn new(group: &plan::Group, seed: Vec<u64>, base: Configuration, cost: f64) -> Self {
         Self {
             asked: BTreeSet::from([seed.clone()]),
             pending: Vec::new(),
@@ -6144,15 +6930,36 @@ impl Sweep {
             expanded: BTreeSet::new(),
             round: None,
             best: (seed.clone(), cost),
-            rest: Rest::new(&group.values, seed.clone()),
+            ranked: vec![(0, seed.clone(), base)],
+            sequence: 1,
+            rest: None,
             exhausted: false,
             resting: false,
             seed,
         }
     }
 
-    /// `assignment`, asked for `sequence`th, measured at `cost`.
-    fn rank(&mut self, group: &plan::Group, assignment: Vec<u64>, cost: f64, sequence: usize) {
+    /// `assignment`, asked for `sequence`th at `configuration`, measured at `cost`.
+    fn rank(
+        &mut self,
+        group: &plan::Group,
+        assignment: Vec<u64>,
+        configuration: Configuration,
+        cost: f64,
+        sequence: usize,
+    ) {
+        self.ranked
+            .push((sequence, assignment.clone(), configuration));
+        self.record_rank(group, assignment, cost, sequence);
+    }
+
+    fn record_rank(
+        &mut self,
+        group: &plan::Group,
+        assignment: Vec<u64>,
+        cost: f64,
+        sequence: usize,
+    ) {
         let leader = self
             .leaders
             .entry(group.form(&assignment))
@@ -6172,6 +6979,40 @@ impl Sweep {
             .is_lt()
         {
             self.best = (assignment, cost);
+        }
+    }
+
+    /// Rebuild `leaders` and `best` from retained measurements under `weighing`.
+    fn rerank(
+        &mut self,
+        swept: &HashMap<Configuration, Option<Vec<PointMeasurement>>>,
+        reference: &[PointMeasurement],
+        seed_cfg: &Configuration,
+        group: &plan::Group,
+        weighing: &Weighing,
+    ) {
+        let cost_of = |configuration: &Configuration| {
+            let measured = if configuration == seed_cfg {
+                reference
+            } else {
+                swept
+                    .get(configuration)
+                    .and_then(Option::as_deref)
+                    .expect("sweep measurement is retained")
+            };
+            weighing.cost(measured, reference).total()
+        };
+        let base_cost = cost_of(&self.ranked[0].2);
+        self.leaders.clear();
+        self.leaders
+            .insert(group.form(&self.seed), (self.seed.clone(), base_cost, 0));
+        self.best = (self.seed.clone(), base_cost);
+        for index in 1..self.ranked.len() {
+            let (sequence, assignment, configuration) = &self.ranked[index];
+            let cost = cost_of(configuration);
+            let assignment = assignment.clone();
+            let sequence = *sequence;
+            self.record_rank(group, assignment, cost, sequence);
         }
     }
 }
@@ -6221,7 +7062,7 @@ pub struct GroupSearch {
     /// finds missing.
     proposed: Option<Piece>,
     /// Passes of the sweeps so far: whose turn it is to ask for the rest of
-    /// its group ([`Rest`]).
+    /// its group ([`RestWalk`]).
     rest_turn: usize,
 }
 
@@ -6310,6 +7151,59 @@ impl GroupSearch {
         self.swept.insert(configuration, measured);
     }
 
+    /// Update objective weights, rebuilding active sweep leaders and best
+    /// choices from retained measurements and discarding stale unmeasured
+    /// sweep/combination queues so exploration follows the new objective.
+    pub fn reweigh(&mut self, weights: Vec<f64>) -> bool {
+        if self.weights == weights {
+            return false;
+        }
+        let newly_weighted = self
+            .weights
+            .iter()
+            .zip(&weights)
+            .any(|(old, new)| *old <= 0. && *new > 0.);
+        self.weights = weights;
+        self.pending.clear();
+        let weighing = Weighing {
+            weights: self.weights.clone(),
+        };
+        let seed_cfg = Configuration::of(&self.seed);
+        let mut reopened = false;
+        for ((_, group_index), sweep) in &mut self.sweeps {
+            let group = &self.partition.groups[*group_index];
+            let had_pending = !sweep.pending.is_empty();
+            for (_, _, specialization) in sweep.pending.drain(..) {
+                sweep.asked.remove(&group.assignment(&specialization));
+            }
+            if had_pending || newly_weighted {
+                let was_resting = sweep.resting;
+                sweep.starts = 0;
+                sweep.expanded.clear();
+                sweep.round = None;
+                sweep.resting = false;
+                if was_resting || (had_pending && sweep.rest.is_some()) || newly_weighted {
+                    sweep.rest = None;
+                }
+                sweep.exhausted = false;
+                reopened = true;
+            }
+            sweep.rerank(&self.swept, &self.reference, &seed_cfg, group, &weighing);
+            if !sweep.exhausted
+                && sweep
+                    .leaders
+                    .values()
+                    .any(|(leader, _, _)| !sweep.expanded.contains(leader))
+            {
+                reopened = true;
+            }
+        }
+        if reopened || newly_weighted {
+            self.ended = false;
+        }
+        true
+    }
+
     /// The one rule for what is not worth forming: a change of `base`,
     /// measured at `baseline`, that under the same boundary is expected to
     /// run the work `base` runs at every point with serving demand
@@ -6335,6 +7229,102 @@ impl GroupSearch {
                     *weight <= 0.
                         || domain.forecast(point, &measured.key, candidate) == measured.key
                 })
+    }
+
+    /// Whether moving `address` to `value` from `reference` (measured at
+    /// `reference_baseline`) can change the forecasted work at any weighted
+    /// point. Only admissible configurations are passed to `domain.forecast`.
+    fn coordinate_active(
+        &self,
+        domain: &dyn plan::Domain,
+        address: &plan::ParameterAddress,
+        value: u64,
+        reference: &NativeSpecialization,
+        reference_baseline: &[PointMeasurement],
+    ) -> Result<bool, TuneError> {
+        let single = std::slice::from_ref(address);
+        if let Some(placed) = domain.place(reference, single, &[value]).map_err(planning)? {
+            return Ok(!self.inert(domain, &placed, reference, reference_baseline));
+        }
+        let Some(witness) = domain.nearest(reference, single, &[value]).map_err(planning)? else {
+            return Ok(false);
+        };
+        let current = address.value(reference);
+        if let Some(without) = domain.place(&witness, single, &[current]).map_err(planning)? {
+            return Ok(
+                self.partition.boundary_of(&witness) != self.partition.boundary_of(&without)
+                    || reference_baseline.iter().zip(&self.weights).enumerate().any(
+                        |(point, (measured, weight))| {
+                            *weight > 0.
+                                && domain.forecast(point, &measured.key, &witness)
+                                    != domain.forecast(point, &measured.key, &without)
+                        },
+                    ),
+            );
+        }
+        Ok(!self.inert(domain, &witness, reference, reference_baseline))
+    }
+
+    /// The coordinates of `group` that have another declared value from
+    /// `seed` and are not inert at `base` or at any measured form leader of
+    /// `sweep`. Coordinates inert at every measured form cannot change the
+    /// service cost and are excluded from [`RestWalk`] so it never enumerates
+    /// their Cartesian product.
+    fn active_coordinates(
+        &self,
+        domain: &dyn plan::Domain,
+        group: &plan::Group,
+        base: &NativeSpecialization,
+        baseline: &[PointMeasurement],
+        seed: &[u64],
+        leaders: &BTreeMap<Vec<u64>, (Vec<u64>, f64, usize)>,
+    ) -> Result<Vec<usize>, TuneError> {
+        let mut references = vec![(base.clone(), baseline)];
+        for (leader, _, _) in leaders.values() {
+            if leader == seed {
+                continue;
+            }
+            if let Some(placed) = domain
+                .place(base, &group.parameters, leader)
+                .map_err(planning)?
+            {
+                if let Some(Some(measured)) = self.swept.get(&Configuration::of(&placed)) {
+                    references.push((placed, measured.as_slice()));
+                }
+            }
+        }
+        let mut active = Vec::new();
+        for coordinate in 0..seed.len() {
+            let address = &group.parameters[coordinate];
+            if !group.values[coordinate]
+                .iter()
+                .any(|&value| value != seed[coordinate])
+            {
+                continue;
+            }
+            let mut moves = false;
+            'refs: for (reference, reference_baseline) in &references {
+                let current = address.value(reference);
+                for &value in &group.values[coordinate] {
+                    if value != current
+                        && self.coordinate_active(
+                            domain,
+                            address,
+                            value,
+                            reference,
+                            reference_baseline,
+                        )?
+                    {
+                        moves = true;
+                        break 'refs;
+                    }
+                }
+            }
+            if moves {
+                active.push(coordinate);
+            }
+        }
+        Ok(active)
     }
 
     /// The consumer's hints the domain admits, as whole configurations:
@@ -6444,7 +7434,8 @@ impl Run {
     fn perform(
         &mut self,
         piece: Piece,
-        formation: &Formation<'_, '_>,
+        programs: &mut Programs,
+        formation: &Formation<'_>,
         points: &[PreparedPoint<'_>],
         settings: &SearchSettings,
         min_sample_seconds: f64,
@@ -6468,28 +7459,34 @@ impl Run {
             } => (ready, ahead, Some((group, baseline))),
         };
         let began = Instant::now();
-        let formed = self.programs.form(formation, &specializations, &ahead)?;
+        let formed = programs.form(formation, &specializations, &ahead)?;
         *forming_seconds += began.elapsed().as_secs_f64();
-        let formations = self.programs.records(
+        let formations = programs.records(
             &mut formation.price.lock().expect("formation price lock"),
             &specializations,
         );
-        for (specialization, formation) in specializations.iter().zip(formations) {
-            ledger
-                .formations
-                .insert(Configuration::of(specialization), formation);
-        }
         let mut candidates = Vec::with_capacity(specializations.len());
-        for (specialization, kernel) in specializations.into_iter().zip(formed) {
+        let mut candidate_formations = Vec::with_capacity(specializations.len());
+        for ((specialization, formation), kernel) in
+            specializations.into_iter().zip(formations).zip(formed)
+        {
             match kernel {
-                Ok(kernel) => candidates.push(Candidate {
-                    specialization,
-                    kernel,
-                    evidence: Tally::default(),
-                }),
+                Ok(kernel) => {
+                    candidates.push(Candidate {
+                        specialization,
+                        kernel,
+                        evidence: Tally::default(),
+                    });
+                    candidate_formations.push(formation);
+                }
                 Err(exclusion) => {
                     self.search.record(&specialization, None);
-                    ledger.exclude(Configuration::of(&specialization), None, exclusion);
+                    ledger.exclude(
+                        Configuration::of(&specialization),
+                        Some(formation),
+                        None,
+                        exclusion,
+                    );
                 }
             }
         }
@@ -6503,10 +7500,7 @@ impl Run {
         // configurations at every point, from the defaults'.
         let served = ledger.incumbent();
         let (served_kernel, served_points) = (
-            served
-                .kernel
-                .clone()
-                .expect("the served choice holds its kernel"),
+            ledger.incumbent_kernel().clone(),
             served.points.clone(),
         );
         let (affected, baseline) = match &group {
@@ -6531,7 +7525,7 @@ impl Run {
                 min_sample_seconds,
                 rates,
                 shuffle: &mut self.shuffle,
-                clock: &mut self.clock,
+                clock: &self.clock,
                 sequence: &mut self.sequence,
             },
             affected,
@@ -6542,7 +7536,11 @@ impl Run {
         );
         *measuring_seconds += began.elapsed().as_secs_f64();
         let mut interrupted = false;
-        for (candidate, outcome) in candidates.into_iter().zip(measured) {
+        for ((candidate, formation), outcome) in candidates
+            .into_iter()
+            .zip(candidate_formations)
+            .zip(measured)
+        {
             match outcome {
                 Ok(None) => interrupted = true,
                 Ok(Some((measured, evidence))) => {
@@ -6551,6 +7549,7 @@ impl Run {
                     let cost = weighing.cost(&measured, &self.search.reference);
                     ledger.measured(
                         candidate.specialization,
+                        Some(formation),
                         candidate.kernel,
                         measured,
                         cost,
@@ -6561,6 +7560,7 @@ impl Run {
                     self.search.record(&candidate.specialization, None);
                     ledger.exclude(
                         Configuration::of(&candidate.specialization),
+                        Some(formation),
                         Some(&candidate.kernel),
                         exclusion,
                     );
@@ -6597,19 +7597,21 @@ impl GroupSearch {
             return;
         };
         let assignment = group.assignment(&specialization);
-        if !sweep.asked.insert(assignment.clone()) {
+        if sweep.asked.contains(&assignment)
+            || self.inert(domain, &specialization, base, baseline)
+        {
             return;
         }
-        if self.inert(domain, &specialization, base, baseline) {
-            return;
-        }
-        let sequence = sweep.asked.len() - 1;
+        sweep.asked.insert(assignment.clone());
+        let sequence = sweep.sequence;
+        sweep.sequence += 1;
         let configuration = Configuration::of(&specialization);
         self.generated.insert(configuration.clone());
         match self.swept.get(&configuration) {
             Some(Some(measured)) => sweep.rank(
                 group,
                 assignment,
+                configuration,
                 weighing.cost(measured, &self.reference).total(),
                 sequence,
             ),
@@ -6652,6 +7654,7 @@ impl GroupSearch {
                 Some(Some(measured)) => sweep.rank(
                     group,
                     group.assignment(&specialization),
+                    configuration,
                     weighing.cost(measured, &self.reference).total(),
                     sequence,
                 ),
@@ -6661,7 +7664,8 @@ impl GroupSearch {
                     .push((sequence, configuration, specialization)),
             }
         }
-        let wanted = SWEEP_CHUNK + SWEEP_AHEAD;
+        let (sweep_chunk, sweep_ahead) = default_sweep_window();
+        let wanted = sweep_chunk + sweep_ahead;
         // The form `coordinate` at `value` selects, at the configuration of
         // it nearest `from`.
         let form = |from: &NativeSpecialization, (coordinate, value): (usize, u64)| {
@@ -6711,9 +7715,35 @@ impl GroupSearch {
                             break;
                         }
                         sweep.resting = true;
+                        // The rest is what the domain admits under this
+                        // sweep's base, walked as it is asked for: the
+                        // base of a sweep is its boundary's, one for its
+                        // life.
+                        let at_start = group
+                            .parameters
+                            .iter()
+                            .zip(&sweep.seed)
+                            .fold(base.clone(), |held, (address, value)| address.set(held, *value));
+                        if sweep.rest.is_none() {
+                            let movable = self.active_coordinates(
+                                domain,
+                                group,
+                                base,
+                                baseline,
+                                &sweep.seed,
+                                &sweep.leaders,
+                            )?;
+                            sweep.rest = Some(RestWalk::over(movable));
+                        }
                         let asked = sweep.asked.len();
                         while sweep.pending.len() < wanted {
-                            let Some(assignment) = sweep.rest.next() else {
+                            let Some(assignment) = sweep
+                                .rest
+                                .as_mut()
+                                .expect("rest walk initialized above")
+                                .next(domain, group, &at_start, &sweep.seed, wanted)
+                                .map_err(planning)?
+                            else {
                                 sweep.exhausted = true;
                                 break;
                             };
@@ -6997,10 +8027,9 @@ impl GroupSearch {
                     // where the last planning left it: what was asked then
                     // is not asked again.
                     let key = (boundary.clone(), group_index);
-                    let mut sweep = self
-                        .sweeps
-                        .remove(&key)
-                        .unwrap_or_else(|| Sweep::new(group, seed.clone(), base_cost));
+                    let mut sweep = self.sweeps.remove(&key).unwrap_or_else(|| {
+                        Sweep::new(group, seed.clone(), Configuration::of(&base), base_cost)
+                    });
                     let advanced = self.advance(
                         &mut sweep,
                         domain,
@@ -7018,7 +8047,8 @@ impl GroupSearch {
                             .iter()
                             .map(|(_, _, specialization)| specialization.clone())
                             .collect::<Vec<_>>();
-                        let (ready, rest) = pending.split_at(pending.len().min(SWEEP_CHUNK));
+                        let (sweep_chunk, _) = default_sweep_window();
+                        let (ready, rest) = pending.split_at(pending.len().min(sweep_chunk));
                         self.propose_sweep(group_index, &baseline, ready, rest);
                     }
                     choices[group_index] = sweep.best.0.clone();
@@ -7157,16 +8187,17 @@ pub fn implementation_digest(
     Ok(crate::telemetry::hex(&digest.finalize()))
 }
 
-/// Digest of an entry's kernel on `backend` without a device: what a
-/// measurement of its kernel is a function of besides the executor (whose
-/// identity carries the device, its driver and the feature macros its
-/// native sources test) and the configuration measured. It covers the
-/// declaration and the module's source texts, the element bindings by
-/// storage name, the static values, the backend, and, for Metal, CUDA and
-/// Vulkan, the source rendered for the defaults at these bindings and
-/// static values with no device feature enabled (the asset and the ABI
-/// prefix this build renders); for CPU, the compiled implementation's
-/// digest. Vulkan is not rendered where it is not built (macOS).
+/// Digest of an entry's kernel on `backend` without an opened device: what a
+/// measurement of its formed default program is a function of besides the
+/// executor (whose identity carries the device and its normalized driver) and
+/// the configuration measured. It covers the formed declaration (excluding
+/// `source_path` and non-default tuning `params` search lists), the element
+/// bindings by storage name, the default specialization's static and parameter
+/// values, the backend, and, for Metal, CUDA and Vulkan, the source rendered
+/// for the defaults at these bindings and static values (with `metal_tensor_ops`
+/// on Metal, so devices with Metal 4 tensor operations digest their actual
+/// rendered source); for CPU, the compiled implementation's digest. Vulkan is
+/// not rendered where it is not built (macOS).
 ///
 /// The toolchain that compiles the source is in the key where nothing else
 /// names it. CUDA's NVRTC is loaded from its own directory
@@ -7175,10 +8206,11 @@ pub fn implementation_digest(
 /// cannot be loaded is an error. Vulkan's shader compiler is built into
 /// this binary, so its release, SPIR-V target and seal passes are digested
 /// (`seismic_vulkan::formation::compiler`). Metal's compiler is the
-/// operating system's, named by the OS build in the executor's identity.
-/// CPU kernels are compiled into the binary, named by their digest.
+/// operating system's, named by the OS major release in the executor's
+/// identity. CPU kernels are compiled into the binary, named by their digest.
 pub fn kernel_digest(
     backend: BackendName,
+    metal_tensor_ops: bool,
     module: &CheckedModule,
     entry: EntryId,
     bindings: &ElementBindings,
@@ -7199,26 +8231,36 @@ pub fn kernel_digest(
                 backend.as_str()
             ))
         })?;
-    // A kernel's identity names a backend, not a device: a declaration
-    // whose defaults read the device has no device-free default to name.
-    let default = implementation
-        .device_independent()
-        .ok_or_else(|| {
-            declaration(format!(
-                "`{entry_name}`'s defaults read the device's properties; a kernel identity names no device"
-            ))
-        })?
-        .default_specialization(statics)
-        .map_err(|error| declaration(error.to_string()))?;
+    // A kernel's identity names a backend, not a device. When the
+    // declaration has a device-free default, digest that default; when its
+    // defaults read the device, validate that every static is present and
+    // digest the statics alongside the declaration's own digest (which
+    // already hashes every parameter's default AST and launch geometry).
+    let specialization = match implementation.default_specialization_without_device(statics) {
+        Some(result) => result.map_err(|error| declaration(error.to_string()))?,
+        None => {
+            if let Some(name) = implementation
+                .statics
+                .iter()
+                .find(|name| statics.static_value(name).is_none())
+            {
+                return Err(declaration(
+                    seismic_lang::checked::NativeSpecializationError::MissingStatic(name.clone())
+                        .to_string(),
+                ));
+            }
+            statics.clone()
+        }
+    };
     let mut digest = Sha256::new();
-    digest.update(b"kernel-identity-v1");
+    digest.update(b"kernel-identity-v2");
     digest.update(backend.as_str().as_bytes());
-    update_declaration_digest(&mut digest, module, &entry_name, implementation);
+    update_kernel_declaration_digest(&mut digest, &entry_name, implementation);
     for (parameter, representation) in bindings.iter() {
         let storage = seismic_lang::registry::representation_info(representation).name;
         digest.update(format!("{parameter:?}={storage:?};").as_bytes());
     }
-    digest.update(format!("{default:?}").as_bytes());
+    digest.update(format!("{specialization:?}").as_bytes());
     let dialect = match backend {
         BackendName::Cpu => {
             let kernels = cpu.ok_or_else(|| {
@@ -7229,7 +8271,9 @@ pub fn kernel_digest(
             digest.update(kernels.digest.as_bytes());
             None
         }
-        BackendName::Metal => Some(super::abi::Dialect::Metal(Default::default())),
+        BackendName::Metal => Some(super::abi::Dialect::Metal(
+            super::abi::MetalFeatures::unopened(metal_tensor_ops),
+        )),
         BackendName::Cuda => {
             // NVRTC is loaded from a directory of its own and can change
             // without the driver: its release and this build's options
@@ -7238,7 +8282,7 @@ pub fn kernel_digest(
                 .map_err(|error| declaration(format!("NVRTC is unavailable: {error}")))?;
             digest.update(format!("nvrtc {major}.{minor};").as_bytes());
             digest.update(seismic_cuda::nvrtc::COMPILE_OPTIONS.join(" ").as_bytes());
-            Some(super::abi::Dialect::Cuda(super::abi::CudaFeatures::UNOPENED))
+            Some(super::abi::Dialect::Cuda(super::abi::CudaFeatures::unopened()))
         }
         // The lane count is a value the prefix states, not a feature: any
         // one renders the same source otherwise.
@@ -7250,10 +8294,15 @@ pub fn kernel_digest(
                     subgroup_lanes: 32,
                     float16: false,
                     matrix: false,
+                    matrix_hardware: false,
                     wide_accumulators: false,
                     mixed_dot: false,
                     f32_atomic_add: false,
                     shared_int64_atomics: false,
+                    maximal_reconvergence: false,
+                    device: seismic_lang::device::UniversalGpuProperties::floor(
+                        BackendName::Vulkan,
+                    ),
                 },
             ))
         }
@@ -7274,11 +8323,97 @@ pub fn kernel_digest(
             ))
         })?;
         digest.update(
-            super::abi::render_source(dialect, &logical, bindings, implementation, &default, asset)
-                .as_bytes(),
+            super::abi::render_source(
+                dialect,
+                &logical,
+                bindings,
+                implementation,
+                &specialization,
+                asset,
+            )
+            .as_bytes(),
         );
     }
     Ok(crate::telemetry::hex(&digest.finalize()))
+}
+
+/// Digest only the parts of `implementation` that affect the formed default
+/// program: launch geometry, barriers, scratch, record bindings, repeats,
+/// formation, and segment layout. Excludes `declared_in`, `source_path`
+/// (native source content is digested via `render_source`), tuning `params`
+/// search domains (default values are digested via `default`), `constraint`,
+/// `elements`, and tuning-only launch flags (`alike`, `staging`).
+fn update_kernel_declaration_digest(
+    digest: &mut Sha256,
+    entry_name: &str,
+    implementation: &NativeImplementation,
+) {
+    let NativeImplementation {
+        entry: _,
+        backend,
+        declared_in: _,
+        source_path: _,
+        statics,
+        params: _,
+        elements: _,
+        records,
+        launch_records,
+        constraint: _,
+        scratch,
+        launches,
+        repeat,
+        formation,
+        segments,
+        ordered_segments,
+    } = implementation;
+    digest.update(b"kernel-declaration-v1");
+    digest.update(format!("{entry_name:?}").as_bytes());
+    digest.update(format!("{:?}", (backend, statics, records, scratch, repeat)).as_bytes());
+    for launch in launches {
+        let seismic_lang::checked::NativeLaunch {
+            kernel,
+            params: _,
+            reads,
+            alike: _,
+            staging: _,
+            when,
+            groups,
+            grid,
+            conditions,
+            group_extent,
+            shared_bytes,
+            resident,
+        } = launch;
+        digest.update(
+            format!(
+                "{:?}",
+                (
+                    kernel,
+                    reads,
+                    when,
+                    groups,
+                    grid,
+                    conditions,
+                    group_extent,
+                    shared_bytes,
+                    resident,
+                )
+            )
+            .as_bytes(),
+        );
+    }
+    if !launch_records.is_empty() {
+        digest.update(format!("{launch_records:?}").as_bytes());
+    }
+    if let Some(formation) = formation {
+        digest.update(format!("{formation:?}").as_bytes());
+    }
+    if let Some(segments) = segments {
+        digest.update(format!("segments {segments:?}").as_bytes());
+    }
+    if ordered_segments.iter().any(|ordered| *ordered) {
+        digest.update(format!("ordered_segments {ordered_segments:?}").as_bytes());
+    }
 }
 
 /// Checked entry IDs carry a process-local owner. A tuning result names the
@@ -7314,6 +8449,9 @@ fn update_declaration_digest(
         scratch,
         launches,
         repeat,
+        formation,
+        segments,
+        ordered_segments,
     } = implementation;
     digest.update(b"native-declaration-v3");
     digest.update(format!("{entry_name:?}").as_bytes());
@@ -7331,6 +8469,17 @@ fn update_declaration_digest(
     // nothing: a declaration's identity changes only with what it forms.
     if !launch_records.is_empty() {
         digest.update(format!("{launch_records:?}").as_bytes());
+    }
+    // Likewise a formation: only a declaration that forms operands names one.
+    if let Some(formation) = formation {
+        digest.update(format!("{formation:?}").as_bytes());
+    }
+    // And a grouping: only a segmented projection's declaration names one.
+    if let Some(segments) = segments {
+        digest.update(format!("segments {segments:?}").as_bytes());
+    }
+    if ordered_segments.iter().any(|ordered| *ordered) {
+        digest.update(format!("ordered_segments {ordered_segments:?}").as_bytes());
     }
     // A stable entry identity names the whole module, with the paths its
     // sources were built from; the content names the entry's closure alone.
@@ -7357,9 +8506,8 @@ fn fix(
                 parameter.values
             )));
         }
-        parameter.values = vec![*value];
-        // Its one value is its default.
-        parameter.default = NativeDefault::Value(NativeNatExpr::Constant(*value));
+        // Its one value is its default and its reference.
+        parameter.fix(*value);
     }
     Ok(())
 }
@@ -7400,16 +8548,22 @@ struct Records {
 
 /// One entry's survey.
 struct Tuned<'s> {
-    formation: &'s Formation<'s, 's>,
+    formation: &'s Formation<'s>,
     domain: &'s SurveyDomain,
     statics: &'s NativeSpecialization,
     default: &'s NativeSpecialization,
+    requirement: &'s NumericalRequirement,
     ground: &'s Ground,
 }
 
 type Tuning = (Records, NativeSpecialization, TuningMethod, TuningTime);
 
 impl Tuned<'_> {
+    /// Measure the work of every surveyed configuration at each point
+    /// ([`super::survey`]): the defaults, then, point by point, the first
+    /// configuration running each work forecast there that no
+    /// configuration measured before runs, each formed and measured at
+    /// every point, where work measured before is not measured again.
     fn survey(
         &self,
         points: &[PreparedPoint<'_>],
@@ -7423,7 +8577,7 @@ impl Tuned<'_> {
         let mut time = TuningTime::default();
         // A survey measures and times every configuration whatever its
         // verdict, and prices nothing.
-        let mut surveyor = PointSurveyor::new(self.formation.implementation, false);
+        let mut surveyor = PointSurveyor::new(self.formation.implementation, false, self.formation.charges);
         // A survey resolves no comparison and names no error rate. Its
         // device is raised at the rate one of its samples stands for: what
         // the samples of a point can tell apart at all.
@@ -7432,146 +8586,209 @@ impl Tuned<'_> {
         };
         let mut admission = Observed::default();
         let validator = &self.ground.validator;
-        let mut records = Vec::new();
         // The unit's programs as its search forms them: launches formed
-        // separately from held launch programs, or programs formed whole.
-        let mut programs = if self.formation.implementation.launch_scoped() {
-            Programs::Launches(LaunchPrograms::default())
-        } else {
-            Programs::Whole(WholePrograms::default())
+        // separately from held launch programs, or programs formed whole,
+        // the canonical program's among them.
+        let mut programs = Programs::of(self.formation.implementation.launch_scoped());
+        programs.grounded(self.formation.implementation, self.default, &self.ground.kernel);
+        let rows = self.domain.rows(self.statics, self.default)?;
+        // The configurations measured, and at each point those that run
+        // each forecast work there. Two configurations forecast to run the
+        // same work at a point run the same work there
+        // ([`SurveyDomain::forecast`]).
+        let mut standing = Vec::new();
+        let mut covering = vec![HashMap::<LaunchKey, Vec<usize>>::new(); rows.len()];
+        let stand = |specialization: &NativeSpecialization,
+                     standing: &mut Vec<NativeSpecialization>,
+                     covering: &mut [HashMap<LaunchKey, Vec<usize>>]| {
+            for (point, covering) in covering.iter_mut().enumerate() {
+                covering
+                    .entry(self.domain.forecast(specialization, point))
+                    .or_default()
+                    .push(standing.len());
+            }
+            standing.push(specialization.clone());
         };
-        // What the walk visits, counted before anything is formed.
+        stand(self.default, &mut standing, &mut covering);
+        for (point, surveyed) in rows.iter().enumerate() {
+            for row in &surveyed.rows {
+                if !covering[point].contains_key(&row.key) {
+                    stand(&row.configuration, &mut standing, &mut covering);
+                }
+            }
+        }
         let mut progress = SurveyProgress {
-            configurations: 0,
+            configurations: standing.len(),
             formed: 0,
             measured: 0,
         };
-        self.domain.walk(self.statics, self.default, |_| {
-            progress.configurations += 1;
-            true
-        })?;
         report(progress);
-        // One batch of the walk: its programs formed together, then each
-        // measured. A batch is as many as form at once.
-        let mut survey = |batch: Vec<NativeSpecialization>| -> Result<(), TuneError> {
+        // Each configuration's artifact and measurement at every point, or
+        // why it could not be formed or measured; a batch is as many as
+        // form at once.
+        let mut measured = Vec::with_capacity(standing.len());
+        for batch in standing.chunks(formation_threads(usize::MAX)) {
             let began = Instant::now();
-            let kernels = programs.form(self.formation, &batch, &[])?;
+            let kernels = programs.form(self.formation, batch, &[])?;
             time.forming_seconds += began.elapsed().as_secs_f64();
             progress.formed += batch.len();
             report(progress);
-            let batched = batch.len();
-            for (specialization, kernel) in batch.into_iter().zip(kernels) {
+            for (specialization, kernel) in batch.iter().zip(kernels) {
                 let began = Instant::now();
-                let launches = kernel.as_ref().map(|kernel| kernel.launch_programs()).unwrap_or_default();
-                let (artifact, outcome) = match kernel {
-                    Err(exclusion) => (None, Outcome::Excluded(exclusion)),
-                    Ok(kernel) => (
-                        Some(kernel.artifact().0.clone()),
-                        match surveyor.measure(
-                            &kernel,
-                            points,
-                            specialization.params(),
-                            &options,
-                            &settings,
-                            Some(&mut admission),
-                            Deadline::default(),
-                        ) {
-                            Ok(measured) => Outcome::Measured {
-                                points: measured,
-                                confirmed: Vec::new(),
-                            },
-                            Err(WorkError::Failed(exclusion)) => Outcome::Excluded(exclusion),
-                            Err(WorkError::Expired) => unreachable!("a survey has no deadline"),
-                        },
-                    ),
-                };
+                measured.push(kernel.and_then(|kernel| {
+                    match surveyor.measure(
+                        self.formation.implementation,
+                        &kernel,
+                        points,
+                        specialization,
+                        &options,
+                        &settings,
+                        Some(&mut admission),
+                        Deadline::default(),
+                    ) {
+                        Ok(measurements) => Ok((kernel.artifact().0.clone(), measurements)),
+                        Err(WorkError::Failed(exclusion)) => Err(exclusion),
+                        Err(WorkError::Expired) => unreachable!("a survey has no deadline"),
+                    }
+                }));
                 time.measuring_seconds += began.elapsed().as_secs_f64();
-                records.push(ConfigurationRecord {
-                    formation: None,
-                    launches,
-                    configuration: Configuration::of(&specialization),
-                    observations: artifact
-                        .as_deref()
-                        .map(|artifact| validator.held(artifact))
-                        .unwrap_or_default(),
-                    artifact,
-                    outcome,
-                });
             }
-            progress.measured += batched;
+            progress.measured += batch.len();
             report(progress);
-            Ok(())
-        };
-        // The configurations that run work of their own at the points, in
-        // the declaration's order, the defaults first, a batch at a time:
-        // the walk holds one batch, and the survey the records it returns.
-        let threads = formation_threads(usize::MAX);
-        let mut batch = Vec::with_capacity(threads);
-        let mut failed = None;
-        self.domain.walk(self.statics, self.default, |specialization| {
-            batch.push(specialization.clone());
-            if batch.len() == threads {
-                if let Err(error) = survey(std::mem::take(&mut batch)) {
-                    failed = Some(error);
-                    return false;
+        }
+        // Configurations forecast to run the same work at a point were
+        // measured running the same work there.
+        for (point, covering) in covering.iter().enumerate() {
+            for (forecast, covering) in covering {
+                let mut keys = covering.iter().filter_map(|&standing| match &measured[standing] {
+                    Ok((_, measurements)) => Some(&measurements[point].key),
+                    Err(_) => None,
+                });
+                if let Some(first) = keys.next() {
+                    assert!(
+                        keys.all(|key| key == first),
+                        "configurations forecast to run {forecast:?} at `{}` ran different work there",
+                        points[point].label
+                    );
                 }
             }
-            true
-        })?;
-        if let Some(error) = failed {
-            return Err(error);
         }
-        if !batch.is_empty() {
-            survey(batch)?;
-        }
-        let measured = |record: &ConfigurationRecord| match &record.outcome {
-            Outcome::Measured { points, .. } => Some(points.clone()),
-            Outcome::Excluded(_) => None,
-        };
-        let reference = records.iter().find_map(measured).ok_or_else(|| {
-            TuneError::NoValidatedCandidate(
-                records
-                    .iter()
-                    .filter_map(|record| match &record.outcome {
-                        Outcome::Excluded(error) => Some(error.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            )
-        })?;
-        // The survey serves the fastest configuration its requirement
-        // admits; the others' measurements and times are its record.
-        let weighing = Weighing::of(points);
-        let chosen = records
+        let observations = validator.observations();
+        let observed = observations
             .iter()
             .enumerate()
-            .filter(|(_, record)| {
-                record
-                    .artifact
-                    .as_deref()
-                    .is_some_and(|artifact| validator.admits(artifact))
+            .map(|(index, observation)| ((observation.point.as_str(), &observation.key), index))
+            .collect::<HashMap<_, _>>();
+        let reference = self.ground.reference_artifact();
+        let parameters = super::survey::surveyed_parameters(&self.domain.implementation);
+        let surveyed = rows
+            .into_iter()
+            .enumerate()
+            .map(|(point, surveyed)| {
+                let label = points[point].label.as_str();
+                // Each work once: measured, by its key; excluded, by the
+                // work it was forecast to be.
+                let mut found = HashMap::<(bool, LaunchKey), usize>::new();
+                let mut work = Vec::new();
+                let rows = surveyed
+                    .rows
+                    .into_iter()
+                    .map(|row| {
+                        let covering = &covering[point][&row.key];
+                        let at = covering
+                            .iter()
+                            .copied()
+                            .find(|&standing| measured[standing].is_ok())
+                            .unwrap_or(covering[0]);
+                        let (id, outcome, artifact) = match &measured[at] {
+                            Ok((artifact, measurements)) => {
+                                let measurement = measurements[point].clone();
+                                ((true, measurement.key.clone()), WorkOutcome::Measured(measurement), Some(artifact.clone()))
+                            }
+                            Err(exclusion) => ((false, row.key.clone()), WorkOutcome::Excluded(exclusion.clone()), None),
+                        };
+                        let index = *found.entry(id).or_insert_with(|| {
+                            let observation = match (&outcome, &artifact) {
+                                (WorkOutcome::Measured(measurement), Some(artifact)) if artifact != reference => Some(
+                                    *observed
+                                        .get(&(label, &measurement.key))
+                                        .expect("a candidate is observed under its key at every point it is measured"),
+                                ),
+                                _ => None,
+                            };
+                            work.push(SurveyedWork {
+                                configuration: Configuration::of(&standing[at]),
+                                artifact,
+                                observation,
+                                outcome,
+                            });
+                            work.len() - 1
+                        });
+                        SurveyedRow { values: row.values, work: index }
+                    })
+                    .collect();
+                SurveyedPoint {
+                    leading: surveyed
+                        .leading
+                        .iter()
+                        .map(|(launch, name)| {
+                            parameters
+                                .iter()
+                                .position(|parameter| parameter.launch == *launch && parameter.name == *name)
+                                .expect("a leading parameter is surveyed")
+                        })
+                        .collect(),
+                    rows,
+                    work,
+                }
             })
-            .filter_map(|(index, record)| {
-                measured(record).map(|points| (index, weighing.cost(&points, &reference).total()))
-            })
-            .min_by(|(_, left), (_, right)| left.total_cmp(right))
-            .map(|(index, _)| records[index].configuration.specialization())
-            .ok_or_else(|| TuneError::Reference("no measured configuration is admitted".into()))?;
-        time.validating_seconds += points.iter().map(|p| p.validation_seconds()).sum::<f64>();
-        let mut served = vec![Configuration::of(self.default)];
-        if Configuration::of(&chosen) != served[0] {
-            served.push(Configuration::of(&chosen));
+            .collect();
+        let record = SurveyRecord {
+            parameters,
+            defaults: Configuration::of(self.default),
+            formed: standing.len(),
+            points: surveyed,
+            plan: self.domain.plan.clone(),
+        };
+        let index = SurveyIndex::new(&record);
+        let defaults = index
+            .composed(&record.defaults)
+            .expect("the defaults run work of their own at every point");
+        if let Outcome::Excluded(exclusion) = &defaults.outcome {
+            return Err(TuneError::NoValidatedCandidate(vec![exclusion.clone()]));
         }
+        // The survey serves the configuration of least demand-weighted time
+        // its requirement admits at every point; the rest is its record.
+        let demand = points.iter().map(|point| point.weight).collect::<Vec<_>>();
+        let chosen = index
+            .best(|point, work| match &record.points[point].work[work] {
+                SurveyedWork { outcome: WorkOutcome::Measured(measurement), observation, .. }
+                    if observation
+                        .is_none_or(|observation| admit(&observations[observation], self.requirement).is_ok()) =>
+                {
+                    Some(if demand[point] > 0. { demand[point] * measurement.median_seconds } else { 0. })
+                }
+                _ => None,
+            })
+            .ok_or_else(|| TuneError::Reference("no measured configuration is admitted".into()))?;
+        let mut records = vec![defaults];
+        let mut served = vec![record.defaults.clone()];
+        if chosen != record.defaults {
+            records.push(index.composed(&chosen).expect("the chosen configuration is of the record's domain"));
+            served.push(chosen.clone());
+        }
+        time.validating_seconds += points.iter().map(|p| p.validation_seconds()).sum::<f64>();
         Ok((
             Records {
                 points: labels(points),
                 records,
                 served,
-                observations: validator.observations(),
+                observations,
             },
-            chosen,
+            chosen.specialization(),
             TuningMethod::Survey {
                 samples: plan.samples,
+                record,
             },
             time,
         ))
@@ -7579,13 +8796,13 @@ impl Tuned<'_> {
 }
 
 /// The declared invocation demand never changes when discovery is incomplete.
-fn point_records(points: &[PointSpec]) -> Vec<PointRecord> {
+fn point_records(points: &[PointState]) -> Vec<PointRecord> {
     points
         .iter()
         .map(|point| PointRecord {
-            label: point.label.clone(),
-            weight: point.weight,
-            class: point.class.clone(),
+            label: point.spec.label.clone(),
+            weight: point.spec.weight,
+            class: point.spec.class.clone(),
         })
         .collect()
 }
@@ -7595,6 +8812,35 @@ fn planning(error: plan::PlanError) -> TuneError {
     TuneError::Declaration(format!("native launch plan: {error:?}"))
 }
 
+/// The plan a unit's search orders `implementation`'s domain at `shapes`
+/// by, and how it keys its points: over the groups of launches that run
+/// together where launches are formed separately, over the one group of
+/// the whole program, less its unserved parameters
+/// ([`unserved_parameters`]), where it is formed whole. A search plans by
+/// it, and a survey records it for a replay of the search.
+fn search_plan(
+    implementation: &OnDevice,
+    statics: &NativeSpecialization,
+    shapes: &[PointShape],
+) -> Result<(plan::TuningPartition, Keying), TuneError> {
+    if implementation.launch_scoped() {
+        let partition = plan::partition(implementation, statics, shapes).map_err(planning)?;
+        let keying = Keying::Launches(partition.boundary.clone());
+        return Ok((partition, keying));
+    }
+    let (unserved, points) = unserved_parameters(implementation, statics, shapes)?;
+    let parameters = implementation
+        .params
+        .iter()
+        .filter(|parameter| !unserved.contains(&plan::ParameterAddress::Entry(parameter.name.clone())))
+        .map(|parameter| (parameter.name.clone(), parameter.values.clone(), parameter.form))
+        .collect::<Vec<_>>();
+    Ok((
+        plan::whole(&parameters, implementation.launches.len(), points),
+        Keying::Whole(Influence::of(implementation)),
+    ))
+}
+
 /// Parameters read only by launches that no admissible configuration
 /// activates at any of `shapes`: an entry parameter only such launches read,
 /// and every parameter of such a launch. Nothing measures them and no
@@ -7602,7 +8848,7 @@ fn planning(error: plan::PlanError) -> TuneError {
 /// no launch reads affects every launch and is never one of them. With them,
 /// the launches each of `shapes` can run.
 fn unserved_parameters(
-    implementation: &NativeImplementation,
+    implementation: &OnDevice,
     statics: &NativeSpecialization,
     shapes: &[PointShape],
 ) -> Result<(Vec<plan::ParameterAddress>, Vec<plan::PlannedPoint>), TuneError> {
@@ -7644,79 +8890,192 @@ fn unserved_parameters(
     Ok((entries.chain(launches).collect(), points))
 }
 
-/// What a survey at its points walks and records: each configuration that
-/// runs work of its own there. A configuration that moves a parameter off
-/// its default which no launch it runs at any point reads runs, at every
-/// point, the work of the configuration with that parameter at its default:
-/// same launches, same keys ([`Influence`]). The survey records that one
-/// alone, as its measurements are the same. The walk's domain holds every
-/// parameter no admissible configuration can make read at a point
-/// ([`unserved_parameters`]) at its default, so walking it takes time in
-/// the configurations that run distinct work, never in the product of the
-/// domains of launches that do not run at the points.
+/// What a survey measures at its points ([`super::survey`]): at each point,
+/// each assignment of the parameters that decide the work there (every
+/// entry parameter, and every parameter of each launch that can run there)
+/// that an admissible configuration running work of its own takes. A
+/// configuration that moves a parameter off its default which no launch it
+/// runs at any point reads runs, at every point, the work of the
+/// configuration with that parameter at its default: same launches, same
+/// keys ([`Influence`]); the survey takes no such configuration. The domain
+/// holds every parameter no admissible configuration can make read at a
+/// point ([`unserved_parameters`]) at its default.
 struct SurveyDomain {
     /// The unit's implementation with its unserved parameters fixed.
-    implementation: NativeImplementation,
+    implementation: OnDevice,
     influence: Influence,
+    /// How the unit's points are keyed, as its surveyor keys them.
+    keying: Keying,
     shapes: Vec<PointShape>,
+    /// The plan the unit's search orders the declared domain by
+    /// ([`search_plan`]), which the record keeps for a replay.
+    plan: plan::TuningPartition,
+}
+
+/// The assignments a survey takes at one point.
+struct SurveyedRows {
+    /// The parameters that decide the work there, in declaration order.
+    leading: Vec<(Option<usize>, String)>,
+    /// In the declaration's walk order with the leading parameters first.
+    rows: Vec<SurveyedAssignment>,
+}
+
+/// One assignment of a point's leading parameters.
+struct SurveyedAssignment {
+    values: Vec<u64>,
+    /// The first configuration of the survey that takes it.
+    configuration: NativeSpecialization,
+    /// The work it runs at the point, as forecast
+    /// ([`SurveyDomain::forecast`]).
+    key: LaunchKey,
 }
 
 impl SurveyDomain {
     fn of(
-        implementation: &NativeImplementation,
+        implementation: &OnDevice,
         statics: &NativeSpecialization,
         default: &NativeSpecialization,
         shapes: Vec<PointShape>,
     ) -> Result<Self, TuneError> {
         let (unserved, _) = unserved_parameters(implementation, statics, &shapes)?;
-        let mut walked = implementation.clone();
-        for address in &unserved {
-            let parameter = match address {
-                plan::ParameterAddress::Entry(name) => walked
-                    .params
-                    .iter_mut()
-                    .find(|parameter| parameter.name == *name),
-                plan::ParameterAddress::Launch { ordinal, name } => walked.launches[*ordinal]
-                    .params
-                    .iter_mut()
-                    .find(|parameter| parameter.name == *name),
-            }
-            .expect("an unserved parameter is declared");
-            let value = address.value(default);
-            parameter.values = vec![value];
-            parameter.default = NativeDefault::Value(NativeNatExpr::Constant(value));
-        }
+        let (plan, _) = search_plan(implementation, statics, &shapes)?;
+        let walked = implementation
+            .owned()
+            .adjusted::<std::convert::Infallible>(|walked| {
+                for address in &unserved {
+                    let parameter = match address {
+                        plan::ParameterAddress::Entry(name) => walked
+                            .params
+                            .iter_mut()
+                            .find(|parameter| parameter.name == *name),
+                        plan::ParameterAddress::Launch { ordinal, name } => walked.launches[*ordinal]
+                            .params
+                            .iter_mut()
+                            .find(|parameter| parameter.name == *name),
+                    }
+                    .expect("an unserved parameter is declared");
+                    let value = address.value(default);
+                    parameter.fix(value);
+                }
+                Ok(())
+            })
+            .unwrap();
         Ok(Self {
             influence: Influence::of(&walked),
+            keying: Keying::of(&walked),
             implementation: walked,
             shapes,
+            plan,
         })
     }
 
-    /// Visit, in declaration order, each admissible configuration that runs
-    /// work of its own at the points, until `visit` returns false.
-    fn walk(
+    /// Each point's assignments: for each assignment of its leading
+    /// parameters that an admissible configuration running work of its own
+    /// takes, the first such configuration. A prefix of the walk that
+    /// already does not run work of its own ([`Self::runs_its_own`]) is not
+    /// extended, nor one whose leading assignment was taken: the walk
+    /// follows the assignments, never the product of the domains of the
+    /// launches that do not decide the point's work.
+    fn rows(
         &self,
         statics: &NativeSpecialization,
         default: &NativeSpecialization,
-        mut visit: impl FnMut(&NativeSpecialization) -> bool,
-    ) -> Result<(), TuneError> {
-        self.implementation
-            .walk_admissible(statics, |specialization| {
-                !self.runs_its_own(specialization, default) || visit(specialization)
+    ) -> Result<Vec<SurveyedRows>, TuneError> {
+        (0..self.shapes.len())
+            .map(|point| {
+                let leading = self.leading(statics, point);
+                let addresses = leading
+                    .iter()
+                    .map(|(launch, name)| (*launch, name.as_str()))
+                    .collect::<Vec<_>>();
+                let mut rows = Vec::new();
+                self.implementation
+                    .walk_admitted_within(
+                        statics,
+                        &addresses,
+                        |prefix| self.runs_its_own(prefix, default),
+                        |configuration| {
+                            rows.push(SurveyedAssignment {
+                                values: addresses
+                                    .iter()
+                                    .map(|(launch, name)| {
+                                        match launch {
+                                            None => configuration.param(name),
+                                            Some(launch) => configuration.launch_param(*launch, name),
+                                        }
+                                        .expect("a walked configuration values every parameter")
+                                    })
+                                    .collect(),
+                                key: self.forecast(configuration, point),
+                                configuration: configuration.clone(),
+                            });
+                            true
+                        },
+                    )
+                    .map_err(|error| TuneError::Declaration(error.to_string()))?;
+                Ok(SurveyedRows { leading, rows })
             })
-            .map_err(|error| TuneError::Declaration(error.to_string()))
+            .collect()
+    }
+
+    /// The parameters that decide the work at `point`, in declaration
+    /// order: every entry parameter, and every parameter of each launch
+    /// whose condition the point does not refuse whatever the parameters of
+    /// more than one value.
+    fn leading(&self, statics: &NativeSpecialization, point: usize) -> Vec<(Option<usize>, String)> {
+        let implementation = &self.implementation;
+        let shape = &self.shapes[point];
+        let dimension = |name: &str| shape.dimensions.get(name).copied().or_else(|| statics.static_value(name));
+        let one = |parameter: &NativeParameter| (parameter.values.len() == 1).then(|| parameter.values[0]);
+        let entries = implementation.params.iter().map(|parameter| (None, parameter.name.clone()));
+        let launches = implementation.launches.iter().enumerate().filter(|(_, launch)| {
+            launch.when.as_ref().is_none_or(|when| {
+                let parameter = |name: &str| {
+                    launch
+                        .params
+                        .iter()
+                        .find(|parameter| parameter.name == name)
+                        .or_else(|| implementation.params.iter().find(|parameter| parameter.name == name))
+                        .and_then(one)
+                };
+                when.decided(&dimension, &parameter) != Some(false)
+            })
+        });
+        entries
+            .chain(launches.flat_map(|(ordinal, launch)| {
+                launch.params.iter().map(move |parameter| (Some(ordinal), parameter.name.clone()))
+            }))
+            .collect()
+    }
+
+    /// The work `specialization` runs at `point` as the declaration
+    /// forecasts it: keyed as the surveyor keys a measurement, over the
+    /// launches whose condition there does not refuse it. A launch runs only
+    /// where its condition holds, and what else decides whether it does
+    /// (its groups, the host's words) reads only what the key holds, so two
+    /// configurations forecast to run the same work there run the same
+    /// work, whichever the launches that do run.
+    fn forecast(&self, specialization: &NativeSpecialization, point: usize) -> LaunchKey {
+        let working = (0..self.implementation.launches.len())
+            .filter(|&launch| self.runs_at(specialization, launch, &self.shapes[point]))
+            .collect();
+        self.keying.key(&self.implementation, working, specialization)
     }
 
     /// Whether every parameter `specialization` moves off `default` is read
-    /// by a launch it runs at one of the points.
+    /// by a launch it may run at one of the points. Of a prefix of a
+    /// configuration (some parameters unassigned) it is false only when it
+    /// is false of every configuration extending it: a moved parameter stays
+    /// moved, and a launch whose condition reads an unassigned parameter may
+    /// run ([`Self::runs_at`]), while one the prefix shows does not run at
+    /// any point runs at none whatever the rest.
     fn runs_its_own(
         &self,
         specialization: &NativeSpecialization,
         default: &NativeSpecialization,
     ) -> bool {
         let running = (0..self.implementation.launches.len())
-            .filter(|&launch| self.runs(specialization, launch))
+            .filter(|&launch| self.shapes.iter().any(|shape| self.runs_at(specialization, launch, shape)))
             .collect::<Vec<_>>();
         let entries = specialization
             .params()
@@ -7738,9 +9097,10 @@ impl SurveyDomain {
                 .all(|((launch, _), _)| running.contains(launch))
     }
 
-    /// Whether `specialization` runs launch `launch` at one of the points.
-    /// A condition the point cannot decide is taken to hold.
-    fn runs(&self, specialization: &NativeSpecialization, launch: usize) -> bool {
+    /// Whether `specialization` may run launch `launch` at `shape`: unless
+    /// its condition is false there. A condition the point cannot decide is
+    /// taken to hold.
+    fn runs_at(&self, specialization: &NativeSpecialization, launch: usize, shape: &PointShape) -> bool {
         let Some(when) = &self.implementation.launches[launch].when else {
             return true;
         };
@@ -7749,16 +9109,14 @@ impl SurveyDomain {
                 .launch_param(launch, name)
                 .or_else(|| specialization.param(name))
         };
-        self.shapes.iter().any(|shape| {
-            let dimension = |name: &str| {
-                shape
-                    .dimensions
-                    .get(name)
-                    .copied()
-                    .or_else(|| specialization.static_value(name))
-            };
-            when.holds(&dimension, &parameter).unwrap_or(true)
-        })
+        let dimension = |name: &str| {
+            shape
+                .dimensions
+                .get(name)
+                .copied()
+                .or_else(|| specialization.static_value(name))
+        };
+        when.holds(&dimension, &parameter).unwrap_or(true)
     }
 }
 
@@ -7783,10 +9141,7 @@ fn mutable_parameters(logical: &LogicalEntry) -> Vec<(usize, String)> {
         .filter(|(_, parameter)| {
             matches!(
                 parameter.kind,
-                ParameterKind::Tensor {
-                    access: TensorAccess::Mutable | TensorAccess::Owned,
-                    ..
-                }
+                ParameterKind::Tensor { access, .. } if access.writer() == Some(Writer::Device)
             )
         })
         .map(|(ordinal, parameter)| (ordinal, parameter.name.clone()))
@@ -7838,6 +9193,73 @@ mod tests {
             BuildError::from(ExecutionError::AllocationFailed("driver".into())),
             BuildError::Failed(_)
         ));
+    }
+
+    /// A point build refused partway through must still release the source's
+    /// partially-built inputs so caches (imported weights, shared planes)
+    /// drop what no unit owns.
+    #[test]
+    fn build_point_releases_source_when_build_is_refused() {
+        use crate::api::tensor::TensorInner;
+        struct RefusingSource<'a> {
+            charges: &'a Charges,
+            held: Option<TensorInner>,
+            released: Vec<usize>,
+        }
+        impl PointSource<'static> for RefusingSource<'_> {
+            fn release(&mut self, point: usize) {
+                self.held = None;
+                self.released.push(point);
+            }
+            fn points(&self) -> Vec<PointSpec> {
+                vec![PointSpec {
+                    label: "m1".into(),
+                    weight: 1.0,
+                    class: None,
+                    cost: 1.0,
+                    census: true,
+                }]
+            }
+            fn build(&mut self, _point: usize) -> Result<PointInputs<'static>, BuildError> {
+                // Simulate a point build that allocates device memory before a
+                // later allocation is refused for capacity.
+                self.held = Some(TensorInner::zeros(
+                    self.charges,
+                    seismic_lang::registry::dense(seismic_lang::types::DType::F32),
+                    &[16],
+                )?);
+                Err(BuildError::Refused {
+                    required: 1024,
+                    available: 128,
+                })
+            }
+        }
+        let devices = crate::devices::Devices::discover(&[]).unwrap();
+        let device = devices
+            .open_backend(BackendName::Cuda)
+            .or_else(|_| devices.open_backend(BackendName::Cpu))
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let before = device.allocated();
+        let spec = PointSpec {
+            label: "m1".into(),
+            weight: 1.0,
+            class: None,
+            cost: 1.0,
+            census: true,
+        };
+        let mut source = RefusingSource {
+            charges: &charges,
+            held: None,
+            released: Vec::new(),
+        };
+        let mut resident = Observed::default();
+        let built = build_point(&charges, &mut source, &spec, 0, &mut resident).unwrap();
+        assert!(built.is_none());
+        assert_eq!(source.released, vec![0]);
+        assert!(source.held.is_none());
+        assert_eq!(device.allocated(), before);
+        assert!(resident.longest() >= 1024.0);
     }
 
     #[test]
@@ -7966,7 +9388,7 @@ mod tests {
         // Read twice as fast, and its rounds resolved a trail.
         let trailing = recorded.compared(4, at(4, 0.5), tally(0, 7));
         assert_eq!(
-            recorded.ledger.contenders[&trailing].standing,
+            recorded.ledger.contender(&trailing).standing,
             ContenderStanding::Trailing
         );
         assert_eq!(
@@ -7981,9 +9403,7 @@ mod tests {
         let stale = recorded.compared(5, at(5, 0.5), tally(7, 0));
         assert_eq!(recorded.ledger.leader(), Some(&stale));
         let ledger = &mut recorded.ledger;
-        ledger.contenders.get_mut(&seven).unwrap().standing = ContenderStanding::Served;
-        ledger.served.push(seven.clone());
-        ledger.incumbent = seven;
+        ledger.promote(seven);
         ledger.rerank();
         assert_eq!(ledger.leader(), None);
         // Their measured costs still rank them: the cheapest is the
@@ -7992,18 +9412,18 @@ mod tests {
             ledger.nominal().map(|(nominal, _)| nominal.clone()),
             Some(stale)
         );
+        assert!(matches!(
+            ledger.contender(&six).standing,
+            ContenderStanding::Measured { .. }
+        ));
         assert_eq!(
-            ledger.contenders[&six].standing,
-            ContenderStanding::Measured
-        );
-        assert_eq!(
-            ledger.contenders[&trailing].standing,
+            ledger.contender(&trailing).standing,
             ContenderStanding::Trailing
         );
     }
 
-    /// The leader owed its conversion is the cheapest measured challenger
-    /// whose cost is below the served choice's, by however little. One
+    /// The leader owed its conversion is the measured challenger gaining
+    /// most on the served choice, by however little. One
     /// that fails its conversion gives way to the next; the defaults are
     /// the reference and are never a challenger; a challenger that costs
     /// as much as the served choice, or more, leads nothing.
@@ -8114,53 +9534,52 @@ mod tests {
         // The conversion's promotion: it serves, and nothing measured
         // beside the defaults leads it.
         let ledger = &mut recorded.ledger;
-        ledger.contenders.get_mut(&resolved).unwrap().standing = ContenderStanding::Served;
-        ledger.served.push(resolved.clone());
-        ledger.incumbent = resolved;
+        ledger.promote(resolved);
         ledger.rerank();
         assert_eq!(ledger.leader(), None);
         assert!(ledger.nominal().is_none());
     }
 
-    /// The rule the ledger's ranking keeps: the cheapest of the `measured`
-    /// configurations whose cost is below `incumbent`'s is the leader owed
-    /// its conversion. A leader that fails gives way to the next; one that
-    /// is promoted becomes the incumbent the rest must beat. Computed over
-    /// all of them: what the ledger's ranking is checked against.
-    fn leading<'c, 'm, C>(
+    /// The rule the ledger's ranking keeps: of the `measured` configurations,
+    /// the one gaining most on `incumbent` over the points that tell them
+    /// apart ([`Cost::gain_over`]), ties to the smaller configuration (the
+    /// ledger's set order). Computed over all of them: what the ledger's
+    /// ranking is checked against.
+    fn best_gain<'c, 'm, C: Ord>(
         incumbent: &Cost,
         measured: impl IntoIterator<Item = (&'c C, &'m Cost)>,
     ) -> Option<&'c C> {
         measured
             .into_iter()
-            .filter(|(_, cost)| cost.improves_on(incumbent))
-            .min_by(|left, right| left.1.total().total_cmp(&right.1.total()))
+            .min_by(|left, right| {
+                let gain = |cost: &Cost| cost.gain_over(incumbent);
+                gain(right.1)
+                    .total_cmp(&gain(left.1))
+                    .then_with(|| left.0.cmp(right.0))
+            })
             .map(|(configuration, _)| configuration)
+    }
+
+    /// The leader owed its conversion by that rule among the `measured`
+    /// configurations whose cost is below `incumbent`'s. A leader that fails
+    /// gives way to the next; one that is promoted becomes the incumbent the
+    /// rest must beat.
+    fn leading<'c, 'm, C: Ord>(
+        incumbent: &Cost,
+        measured: impl IntoIterator<Item = (&'c C, &'m Cost)>,
+    ) -> Option<&'c C> {
+        best_gain(
+            incumbent,
+            measured
+                .into_iter()
+                .filter(|(_, cost)| cost.improves_on(incumbent)),
+        )
     }
 
     use seismic_lang::checked::{SourceFile, SourceSet, check_source};
     use seismic_lang::registry::BackendName;
 
-    /// The Metal implementation of a one-entry module whose native
-    /// declaration body is `body`.
-    /// `body` declared for Metal, checked with a source whose kernels take
-    /// no template parameters.
-    fn declared(body: &str) -> NativeImplementation {
-        let module = seismic_lang::native_source::check_fixture(
-            SourceSet::new(vec![SourceFile {
-                path: "scale.seismic".into(),
-                text: format!(
-                    "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"scale.metal\":\n{body}"
-                ),
-            }]),
-            &[],
-        )
-        .unwrap();
-        module
-            .native_implementation(module.entries()[0].id, BackendName::Metal)
-            .unwrap()
-            .clone()
-    }
+    use super::super::test_support::{declared, CountedDomain, V41_ATTENTION_DECODE};
 
     fn shapes(rows: &[u64]) -> Vec<PointShape> {
         rows.iter()
@@ -8188,7 +9607,7 @@ mod tests {
             .collect::<String>();
         let implementation = declared(&bands);
         let statics = NativeSpecialization::new();
-        let default = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let default = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let partition = plan::partition(&implementation, &statics, &shapes(&[1, 2, 3])).unwrap();
         let keying = launches(&partition);
         let domain = Declared {
@@ -8267,7 +9686,7 @@ mod tests {
         );
         assert!(!implementation.launch_scoped());
         let statics = NativeSpecialization::new();
-        let default = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let default = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let shapes = shapes(&[4, 16]);
         let (unserved, points) = unserved_parameters(&implementation, &statics, &shapes).unwrap();
         assert!(unserved.is_empty());
@@ -8336,7 +9755,7 @@ mod tests {
             "    params (LEFT in [2, 1, 4] default 2, RIGHT in [2, 1, 4] default 2)\n    where LEFT == RIGHT\n    launch gemv:\n        threadgroups (ceil_div(N, LEFT * RIGHT), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
         );
         let statics = NativeSpecialization::new();
-        let default = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let default = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let partition = plan::partition(&implementation, &statics, &shapes(&[4])).unwrap();
         let keying = launches(&partition);
         let domain = Declared {
@@ -8353,14 +9772,85 @@ mod tests {
         );
     }
 
-    /// What the leaders' neighbourhoods do not reach is every other
-    /// declared assignment, each once, those that change fewer coordinates
-    /// first, produced one at a time.
+    /// The rest of a one-group declaration's domain from its defaults, as
+    /// the walk asks for it, `batch` assignments at a time; and, to compare
+    /// it with, the same found by brute force: every declared assignment
+    /// the declaration places, but the start, in the order nearest the
+    /// start first (fewer changed coordinates, then the changed
+    /// coordinates' list, then their values' declared positions).
+    fn rest_of(body: &str, batch: usize) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+        let implementation = declared(body);
+        let statics = NativeSpecialization::new();
+        let seed = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
+        let partition = plan::partition(&implementation, &statics, &shapes(&[1])).unwrap();
+        assert_eq!(partition.groups.len(), 1);
+        let group = &partition.groups[0];
+        let start = group.assignment(&seed);
+        let domain = Declared { implementation: &implementation, keying: &Keying::Launches(Vec::new()) };
+        let mut walk = RestWalk::new(&group.values, &start);
+        let mut rest = Vec::new();
+        while let Some(assignment) = walk.next(&domain, group, &seed, &start, batch).unwrap() {
+            rest.push(assignment);
+        }
+        let declared = group.values.iter().fold(vec![Vec::new()], |prefixes: Vec<Vec<u64>>, values| {
+            prefixes
+                .iter()
+                .flat_map(|prefix| {
+                    values.iter().map(move |value| {
+                        let mut longer = prefix.clone();
+                        longer.push(*value);
+                        longer
+                    })
+                })
+                .collect()
+        });
+        let mut eager = declared
+            .into_iter()
+            .filter(|assignment| *assignment != start)
+            .filter(|assignment| {
+                plan::TuningPartition::place(&implementation, &seed, &group.parameters, assignment)
+                    .unwrap()
+                    .is_some()
+            })
+            .map(|assignment| {
+                let changed = (0..start.len())
+                    .filter(|&coordinate| assignment[coordinate] != start[coordinate])
+                    .collect::<Vec<_>>();
+                let choice = changed
+                    .iter()
+                    .map(|&coordinate| {
+                        group.values[coordinate].iter().position(|value| *value == assignment[coordinate]).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                ((changed.len(), changed, choice), assignment)
+            })
+            .collect::<Vec<_>>();
+        eager.sort();
+        (rest, eager.into_iter().map(|(_, assignment)| assignment).collect())
+    }
+
+    /// What a search asks for after its leaders' neighbourhoods is the
+    /// admissible assignments but the start, the declared ones nearest the
+    /// start first: one coordinate changed, then two, each in the
+    /// declaration's order of coordinates and of values; exactly the order
+    /// of sorting them all, however many the domain is asked for at once.
     #[test]
-    fn the_rest_of_a_domain_is_every_other_assignment_once_nearest_first() {
-        let values = [vec![1, 2, 3], vec![7], vec![4, 5]];
+    fn the_rest_of_a_group_is_walked_nearest_the_start_first() {
+        let walked = |body: &str| {
+            let (rest, eager) = rest_of(body, 1);
+            for batch in [2, 3, 1000] {
+                assert_eq!(rest_of(body, batch).0, rest, "asked {batch} at a time");
+            }
+            assert_eq!(rest, eager, "the walk keeps the order of sorting the rest");
+            rest
+        };
         assert_eq!(
-            Rest::new(&values, vec![1, 7, 4]).collect::<Vec<_>>(),
+            walked(concat!(
+                "    launch gemv:\n",
+                "        params (A in [1, 2, 3] default 1, B in [7] default 7, C in [4, 5] default 4)\n",
+                "        threadgroups (ceil_div(N, A * B * C), 1, 1)\n",
+                "        threads_per_threadgroup (32, 1, 1)\n",
+            )),
             [
                 // One coordinate changed, then two; the second coordinate
                 // has no other value.
@@ -8371,14 +9861,126 @@ mod tests {
                 vec![3, 7, 5],
             ]
         );
-        assert_eq!(Rest::new(&[vec![1]], vec![1]).count(), 0);
-        assert_eq!(Rest::new(&[], Vec::new()).count(), 0);
-        // A start that is not the first declared value, and every
-        // assignment of a larger product exactly once.
-        let values = vec![vec![1, 2, 3, 4]; 5];
-        let rest = Rest::new(&values, vec![3; 5]).collect::<BTreeSet<_>>();
-        assert_eq!(rest.len(), 4usize.pow(5) - 1);
-        assert!(!rest.contains(&vec![3; 5]));
+        assert!(walked(concat!(
+            "    launch gemv:\n",
+            "        params (A in [1] default 1)\n",
+            "        threadgroups (ceil_div(N, A), 1, 1)\n",
+            "        threads_per_threadgroup (32, 1, 1)\n",
+        )).is_empty());
+        // A start that is not the first declared value; only what is
+        // admitted, the start's other values in declaration order.
+        let rest = walked(concat!(
+            "    params (A in [1, 2, 3, 4] default 2, B in [5, 6, 7] default 7, \
+             D in [8, 9] default 8, E in [1, 2, 3] default 3)\n",
+            "    where (A + B + E) % 3 == 0\n",
+            "    launch gemv:\n",
+            "        threadgroups (ceil_div(N, A * B * D * E), 1, 1)\n",
+            "        threads_per_threadgroup (32, 1, 1)\n",
+        ));
+        assert_eq!(rest.len(), 4 * 3 * 2 * 3 / 3 - 1, "every admitted assignment but the start");
+        assert_eq!(&rest[..3], [vec![2, 7, 9, 3], vec![1, 5, 8, 3], vec![3, 6, 8, 3]]);
+        // Declared values out of numeric order, a start in the middle of
+        // each, and restrictions coupling the coordinates, one of which
+        // empties the sets changing both A and B.
+        let rest = walked(concat!(
+            "    params (A in [3, 1, 2] default 1, B in [9, 5, 7] default 5, C in [2, 6, 4] default 6)\n",
+            "    where (A + B + C < 14 or A + B + C > 14) and (A == 1 or B == 5)\n",
+            "    launch gemv:\n",
+            "        threadgroups (ceil_div(N, A * B * C), 1, 1)\n",
+            "        threads_per_threadgroup (32, 1, 1)\n",
+        ));
+        assert_eq!(rest.len(), 1 + 1 + 2 + 4 + 3);
+        assert!(rest.iter().all(|assignment| assignment[0] == 1 || assignment[1] == 5));
+    }
+
+    /// The declaration's own walk of V4.1's attention_decode, which a
+    /// search's domain asks what it admits from, is pruned by its
+    /// restrictions: it yields exactly the assignments placing every
+    /// declared one admits, reading the restrictions at exactly 2,104
+    /// prefixes of the 129,024 declared, the number its deterministic walk
+    /// in declaration order reads; and searched to exhaustion it places a
+    /// few hundred configurations, not the declared product.
+    #[test]
+    fn a_search_over_v41_attention_decode_places_what_its_declaration_admits() {
+        let implementation = declared(V41_ATTENTION_DECODE);
+        let statics = NativeSpecialization::new();
+        let seed = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
+        let partition = plan::partition(&implementation, &statics, &shapes(&[1])).unwrap();
+        let parameters = partition
+            .groups
+            .iter()
+            .flat_map(|group| group.parameters.clone())
+            .chain(partition.boundary.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(parameters.len(), 8);
+        let (mut admitted, mut read) = (BTreeSet::new(), 0);
+        implementation
+            .walk_admissible_while(&statics, || { read += 1; true }, |configuration| {
+                admitted.insert(parameters.iter().map(|address| address.value(configuration)).collect::<Vec<_>>());
+                true
+            })
+            .unwrap();
+        assert_eq!(admitted.len(), 28);
+        assert_eq!(read, 2_104, "the declaration-order walk reads the restrictions at 2,104 prefixes");
+        // Exactly what placing every declared assignment admits.
+        let declared = parameters
+            .iter()
+            .map(|address| {
+                implementation
+                    .params
+                    .iter()
+                    .find(|parameter| plan::ParameterAddress::Entry(parameter.name.clone()) == *address)
+                    .expect("an entry parameter")
+                    .values
+                    .clone()
+            })
+            .fold(vec![Vec::new()], |prefixes: Vec<Vec<u64>>, values| {
+                prefixes
+                    .iter()
+                    .flat_map(|prefix| {
+                        values.iter().map(move |value| {
+                            let mut longer = prefix.clone();
+                            longer.push(*value);
+                            longer
+                        })
+                    })
+                    .collect()
+            });
+        assert_eq!(declared.len(), 129_024);
+        let placed = declared
+            .into_iter()
+            .filter(|assignment| {
+                plan::TuningPartition::place(&implementation, &seed, &parameters, assignment)
+                    .unwrap()
+                    .is_some()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(admitted, placed);
+        // The search to exhaustion.
+        let keying = launches(&partition);
+        let measurement = |specialization: &NativeSpecialization| PointMeasurement {
+            key: keying.key(&implementation, vec![0], specialization),
+            ..measured(1., 0.)
+        };
+        let domain = CountedDomain::new(Declared {
+            implementation: &implementation,
+            keying: &keying,
+        });
+        let mut search = GroupSearch::new(
+            partition,
+            seed.clone(),
+            vec![measurement(&seed)],
+            vec![1.],
+            Vec::new(),
+        );
+        while let Some(piece) = search.plan(&domain).unwrap() {
+            for challenger in piece.challengers() {
+                search.record(challenger, Some(vec![measurement(challenger)]));
+            }
+        }
+        assert!(search.exhausted());
+        assert!(search.swept.len() <= 27);
+        assert!(domain.placed.get() <= 1_000, "{} placed", domain.placed.get());
     }
 
     /// A search ends only when its domain is exhausted. The fastest
@@ -8392,7 +9994,7 @@ mod tests {
             "    launch gemv:\n        params (A in [1, 2, 3] default 1, B in [1, 2, 3] default 1)\n        threadgroups (ceil_div(N, A * B), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
         );
         let statics = NativeSpecialization::new();
-        let seed = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let seed = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let partition = plan::partition(&implementation, &statics, &shapes(&[4])).unwrap();
         let keying = launches(&partition);
         let group = partition.groups[0].clone();
@@ -8457,7 +10059,7 @@ mod tests {
             "    params (FROM in [3, 2, 5] default 3)\n    launch small when N < FROM:\n        params (A in [1, 2, 3] default 1, T in [0, 1, 2] default 0)\n        threadgroups (ceil_div(N, A + T), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch large when N >= FROM:\n        params (B in [1, 2, 3] default 1)\n        threadgroups (ceil_div(N, B), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
         );
         let statics = NativeSpecialization::new();
-        let seed = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let seed = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let rows = [1u64, 2, 4];
         let partition = plan::partition(&implementation, &statics, &shapes(&rows)).unwrap();
         assert_eq!(
@@ -8552,21 +10154,146 @@ mod tests {
         let statics = NativeSpecialization::new();
         let partition = plan::partition(&implementation, &statics, &shapes(&[4])).unwrap();
         let group = &partition.groups[0];
-        let mut sweep = Sweep::new(group, vec![2], 1.0);
-        sweep.rank(group, vec![0], 1.0, 1);
-        sweep.rank(group, vec![1], 1.0, 2);
+        let mut sweep = Sweep::new(
+            group,
+            vec![2],
+            Configuration::of(&NativeSpecialization::new().with_launch_param(0, "P", 2)),
+            1.0,
+        );
+        let cfg = |p: u64| Configuration::of(&NativeSpecialization::new().with_launch_param(0, "P", p));
+        sweep.rank(group, vec![0], cfg(0), 1.0, 1);
+        sweep.rank(group, vec![1], cfg(1), 1.0, 2);
         assert_eq!(sweep.best.0, [2]);
-        sweep.rank(group, vec![3], 0.9, 3);
+        sweep.rank(group, vec![3], cfg(3), 0.9, 3);
         assert_eq!(sweep.best.0, [3], "a measured improvement still wins");
         // Among equals a form's leader is the first asked for.
         assert_eq!(sweep.leaders[&group.form(&[3])].0, [3]);
-        sweep.rank(group, vec![1], 0.9, 4);
+        sweep.rank(group, vec![1], cfg(1), 0.9, 4);
         assert_eq!(sweep.leaders[&group.form(&[3])].0, [3]);
         assert_eq!(
             sweep.best.0,
             [1],
             "the lower assignment of equals other than the seed"
         );
+    }
+
+    #[test]
+    fn reweight_during_active_sweep_rebuilds_leaders_and_redirects_exploration() {
+        let implementation = declared(
+            "    launch gemv:\n        params (P in [2, 1, 4, 8] default 2, Q in [1, 2] default 1)\n        threadgroups (ceil_div(N, P * Q), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+        );
+        let statics = NativeSpecialization::new();
+        let seed = implementation
+            .default_specialization_without_device(&statics)
+            .unwrap()
+            .unwrap();
+        let rows = [1u64, 2];
+        let partition = plan::partition(&implementation, &statics, &shapes(&rows)).unwrap();
+        let keying = launches(&partition);
+        let group = partition.groups[0].clone();
+        let measure = |specialization: &NativeSpecialization| {
+            let [p, q] = group.assignment(specialization).try_into().unwrap();
+            let (s0, s1) = match (p, q) {
+                (2, 1) => (10e-3, 10e-3), // seed
+                (1, 1) => (2e-3, 50e-3),  // wins early [100, 1], loses late [1, 100]
+                (1, 2) => (2e-3, 60e-3),  // neighbor of [1, 1]
+                (4, 1) => (12e-3, 4e-3),  // loses early, leads late
+                (4, 2) => (12e-3, 3e-3),  // neighbor of [4, 1]: 0.309 > stale 0.24, < 0.406
+                (8, 1) => (15e-3, 5e-3),
+                (2, 2) => (11e-3, 11e-3),
+                _ => (20e-3, 20e-3),
+            };
+            vec![
+                PointMeasurement {
+                    point: "m1".into(),
+                    key: keying.key(&implementation, vec![0], specialization),
+                    ..measured(s0, 0.)
+                },
+                PointMeasurement {
+                    point: "m2".into(),
+                    key: keying.key(&implementation, vec![0], specialization),
+                    ..measured(s1, 0.)
+                },
+            ]
+        };
+        let domain = Declared {
+            implementation: &implementation,
+            keying: &keying,
+        };
+
+        // Case A: Record Piece 1 (coverage) and Piece 2 ([8, 1]), then Piece 3
+        // queues [1, 1]'s neighbor [1, 2] into sweep.pending; reweigh discards
+        // stale pending/leaders and redirects next plan() to [4, 1]'s neighbor [4, 2].
+        let mut search = GroupSearch::new(
+            partition.clone(),
+            seed.clone(),
+            measure(&seed),
+            vec![100.0, 1.0],
+            Vec::new(),
+        );
+        let piece1 = search.plan(&domain).unwrap().unwrap();
+        for c in piece1.challengers() {
+            search.record(c, Some(measure(c)));
+        }
+        let piece2 = search.plan(&domain).unwrap().unwrap();
+        assert_eq!(
+            piece2.challengers().iter().map(|c| group.assignment(c)).collect::<Vec<_>>(),
+            vec![vec![8, 1]]
+        );
+        for c in piece2.challengers() {
+            search.record(c, Some(measure(c)));
+        }
+        let piece3 = search.plan(&domain).unwrap().unwrap();
+        let piece3_assignments = piece3
+            .challengers()
+            .iter()
+            .map(|c| group.assignment(c))
+            .collect::<Vec<_>>();
+        assert_eq!(piece3_assignments, vec![vec![1, 2]]);
+        let key = (search.default_boundary.clone(), 0usize);
+        assert_eq!(search.sweeps[&key].best.0, vec![1, 1]);
+
+        assert!(search.reweigh(vec![1.0, 100.0]));
+        assert_eq!(search.sweeps[&key].best.0, vec![4, 1]);
+
+        let redirected = search.plan(&domain).unwrap().unwrap();
+        let redirected_assignments = redirected
+            .challengers()
+            .iter()
+            .map(|c| group.assignment(c))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            redirected_assignments,
+            vec![vec![4, 2]],
+            "reweight must redirect active sweep from [1, 1]'s neighbor to [4, 1]'s neighbor"
+        );
+        for c in redirected.challengers() {
+            search.record(c, Some(measure(c)));
+        }
+
+        // Case B: Measure Piece 3 ([1, 2]) first so sweep.pending is empty with stale
+        // leader [1, 1] (~0.247 in early units), then reweight before planning Piece 4;
+        // [4, 2] (~0.309 in new units) must beat [4, 1] (~0.406) rather than losing to stale 0.247.
+        let mut search2 = GroupSearch::new(
+            partition,
+            seed.clone(),
+            measure(&seed),
+            vec![100.0, 1.0],
+            Vec::new(),
+        );
+        for _ in 0..3 {
+            let p = search2.plan(&domain).unwrap().unwrap();
+            for c in p.challengers() {
+                search2.record(c, Some(measure(c)));
+            }
+        }
+        assert!(search2.reweigh(vec![1.0, 100.0]));
+        while let Some(piece) = search2.plan(&domain).unwrap() {
+            for c in piece.challengers() {
+                search2.record(c, Some(measure(c)));
+            }
+        }
+        assert_eq!(search2.sweeps[&key].best.0, vec![4, 2]);
     }
 
     /// What a search of [`searched`] did.
@@ -8618,7 +10345,7 @@ mod tests {
         });
         assert_eq!(implementation.launch_scoped(), whole.is_none());
         let statics = NativeSpecialization::new();
-        let seed = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let seed = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let (partition, keying) = match whole {
             Some(_) => {
                 let (unserved, points) =
@@ -8720,7 +10447,7 @@ mod tests {
     fn the_dense_output_search_reaches_the_packing_form_first() {
         // The engine's kernel sources as its build loads them.
         let kernels = crate::native::engine_kernels();
-        let module = seismic_lang::source::load(&[kernels], seismic_std::sources())
+        let module = seismic_native_library::load(&[kernels], seismic_std::sources())
             .unwrap_or_else(|_| panic!("the engine's kernel sources load"))
             .module;
         let entry = module
@@ -8744,10 +10471,24 @@ mod tests {
             .unwrap();
         let statics = NativeSpecialization::new()
             .with_static("H", 1024)
+            .with_static("SN", 1)
+            .with_static("IN", 0)
             .with_static("F", 4096)
             .with_static("DS", 0)
             .with_static("DB", 0);
-        let seed = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let implementation = implementation
+            .at_device(&seismic_lang::device::BackendFloor(implementation.backend));
+        assert_eq!(
+            implementation
+                .default_specialization(&statics)
+                .unwrap()
+                .param("PACK"),
+            Some(1),
+            "Metal dense_output defaults to PACK = 1 when tensor_ops == 0"
+        );
+        // Start from the reference specialization (PACK = 0) so GroupSearch's
+        // first structural piece reaches the packing form (PACK = 1).
+        let seed = implementation.reference_specialization(&statics).unwrap();
         let rows = [1u64, 8, 128];
         let shapes = rows
             .iter()
@@ -8819,7 +10560,10 @@ mod tests {
             panic!("the first piece is whole configurations");
         };
         assert!(run.structural, "the first piece is the other forms'");
-        assert!(first.len() <= 4, "{}", first.len());
+        // Forms: TALL, INT8, PACK, RESIDUE, MATRIX_FROM (three non-default
+        // values), SMALL, STAGE, and TILED (two non-default values), each at
+        // its other values that the declaration's restrictions admit.
+        assert!(first.len() <= 10, "{}", first.len());
         let packing = first
             .iter()
             .find(|form| form.param("PACK") == Some(1))
@@ -8827,12 +10571,11 @@ mod tests {
         // Each differs from the defaults in its form, and in what that
         // form's restrictions couple to it alone.
         assert!(first.iter().all(|form| {
-            ["TALL", "INT8", "PACK"]
+            ["TALL", "INT8", "PACK", "RESIDUE", "MATRIX_FROM", "SMALL", "STAGE", "TILED"]
                 .iter()
                 .filter(|name| form.param(name) != seed.param(name))
                 .count()
                 >= 1
-                && form.param("BATCH_FROM") == seed.param("BATCH_FROM")
         }));
         for form in &first {
             run.record(form, Some(measurement(form)));
@@ -9037,6 +10780,7 @@ mod tests {
             let configuration = Configuration::of(&specialization);
             self.ledger.record(
                 specialization,
+                None,
                 format!("cpu;project;;challenger {challenger};{challenger:064x};toolchain"),
                 None,
                 measured,
@@ -9063,9 +10807,9 @@ mod tests {
         }
     }
 
-    /// The ledger of a unit timed at `points` points, its defaults measured
-    /// at one second each.
-    fn recorded(points: usize) -> Recorded {
+    /// A CPU kernel of a one-launch entry at N = 8: its logical entry, its
+    /// specialization and the kernel.
+    fn project_kernel() -> (Arc<LogicalEntry>, NativeSpecialization, Arc<NativePrepared>) {
         use crate::native::cpu::CpuLaunchVariants;
         static KERNELS: CpuNativeKernels = CpuNativeKernels {
             digest: "ledger-test",
@@ -9096,8 +10840,15 @@ mod tests {
         )
         .unwrap();
         let logical = Arc::new(module.entry(entry, &ElementBindings::new()).unwrap());
+        (logical, default, kernel)
+    }
+
+    /// The ledger of a unit timed at `points` points, its defaults measured
+    /// at one second each.
+    fn recorded(points: usize) -> Recorded {
+        let (logical, default, kernel) = project_kernel();
         let requirement = NumericalRequirement::BitExact;
-        let validator = Validator::new(&logical, &[], &requirement, &kernel);
+        let validator = Validator::new(&logical, &[], &requirement, &kernel, &crate::memory::Charges::tally(&kernel.public_device));
         let canonical = timed(points, |_| 0, |_| 1.);
         let cost = Weighing {
             weights: vec![1.; points],
@@ -9120,6 +10871,38 @@ mod tests {
         }
     }
 
+    /// Challengers gain on the served choice only where they differ from it:
+    /// the heavy points they share with it read as noise. The challenger
+    /// whose shared points happened to read dearest still leads when its own
+    /// point is the fastest, and the one whose total is lowest does not.
+    #[test]
+    fn the_ledger_leads_with_the_challenger_gaining_most_where_they_differ() {
+        let mut recorded = recorded(3);
+        // Each challenger runs its own work at point 0 and the served work,
+        // keyed alike, at the other two.
+        let mut challenge = |id: usize, own: f64, shared: f64| {
+            let measured = timed(
+                3,
+                |point| if point == 0 { id as u64 } else { 0 },
+                |point| if point == 0 { own } else { shared },
+            );
+            recorded.challenge(id, measured)
+        };
+        let slower = challenge(1, 1.15, 0.8);
+        let middling = challenge(2, 0.9, 0.9);
+        let faster = challenge(3, 0.7, 1.2);
+        let ledger = &recorded.ledger;
+        let total = |configuration: &Configuration| ledger.contender(configuration).cost.total();
+        // By total the faster challenger is the dearest of all three, and
+        // the middling one the cheapest.
+        assert!(total(&faster) > total(&slower));
+        assert!(total(&middling) < total(&slower));
+        let (nominal, gain) = ledger.nominal().expect("a challenger gains");
+        assert_eq!(nominal, &faster);
+        assert!((gain - 0.1).abs() < 1e-9, "{gain}");
+        assert_eq!(ledger.leader(), None);
+    }
+
     /// The ledger ranks a challenger when it is measured and ranks them
     /// all again only after a conversion: at every step its leaders are
     /// those ranking every measured challenger afresh names.
@@ -9137,24 +10920,23 @@ mod tests {
         // What ranking every measured challenger names.
         let afresh = |ledger: &Ledger| {
             let incumbent = ledger.incumbent();
-            let measured = ledger
-                .contenders
-                .iter()
-                .filter(|(_, contender)| contender.standing == ContenderStanding::Measured)
-                .collect::<Vec<_>>();
+            let measured = ledger.measured_contenders().collect::<Vec<_>>();
             let verdict = |contender: &Contender| {
                 ledger
                     .evidence(contender)
                     .verdict(ledger.settings.error_rate)
             };
             (
-                // Resolved by its rounds beside the served choice: the
-                // cheapest.
-                measured
-                    .iter()
-                    .filter(|(_, contender)| verdict(contender) == Some(Verdict::Leads))
-                    .min_by(|left, right| left.1.cost.total().total_cmp(&right.1.cost.total()))
-                    .map(|(configuration, _)| (*configuration).clone()),
+                // Resolved by its rounds beside the served choice: the one
+                // gaining most.
+                best_gain(
+                    &incumbent.cost,
+                    measured
+                        .iter()
+                        .filter(|(_, contender)| verdict(contender) == Some(Verdict::Leads))
+                        .map(|(configuration, contender)| (*configuration, &contender.cost)),
+                )
+                .cloned(),
                 leading(
                     &incumbent.cost,
                     measured
@@ -9209,22 +10991,21 @@ mod tests {
             conversions += 1;
             let promoted = conversions % 2 == 1;
             let served = ledger.incumbent.clone();
-            let contender = ledger.contenders.get_mut(&leader).unwrap();
-            contender.against = served;
-            contender.evidence = if promoted { tally(8, 0) } else { tally(0, 8) };
             if promoted {
                 promotions += 1;
-                contender.standing = ContenderStanding::Served;
-                ledger.served.push(leader.clone());
-                let superseded = std::mem::replace(&mut ledger.incumbent, leader.clone());
-                ledger.holding.insert(superseded);
+                ledger.promote(leader.clone());
+            } else {
+                ledger.contender_mut(&leader).standing = ContenderStanding::Measured {
+                    against: served,
+                    evidence: tally(0, 8),
+                };
             }
             ledger.rerank();
             ledger.release();
             agrees(ledger);
             if !promoted {
                 assert_eq!(
-                    ledger.contenders[&leader].standing,
+                    ledger.contender(&leader).standing,
                     ContenderStanding::Trailing
                 );
             }
@@ -9249,7 +11030,7 @@ mod tests {
         parameters: usize,
         values: u64,
     ) -> (
-        NativeImplementation,
+        OnDevice,
         GroupSearch,
         impl Fn(&NativeImplementation, &NativeSpecialization) -> PointMeasurement,
     ) {
@@ -9281,7 +11062,7 @@ mod tests {
             }
         };
         let statics = NativeSpecialization::new();
-        let seed = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let seed = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let partition = plan::partition(&implementation, &statics, &shapes(&[4])).unwrap();
         let reference = vec![measurement(&implementation, &seed)];
         let run = GroupSearch::new(partition, seed, reference, vec![1.], Vec::new());
@@ -9292,7 +11073,7 @@ mod tests {
     /// the leaders' neighbourhoods (what is asked after them is the rest of
     /// the domain). Returns the requests the planning made of the domain.
     fn planned_and_measured(
-        implementation: &NativeImplementation,
+        implementation: &OnDevice,
         run: &mut GroupSearch,
         measurement: &impl Fn(&NativeImplementation, &NativeSpecialization) -> PointMeasurement,
     ) -> Option<usize> {
@@ -9549,6 +11330,43 @@ mod tests {
     }
 
     #[test]
+    fn kernel_declaration_digest_ignores_source_path_and_tuning_search_domains() {
+        let make = |source_path: &str, top_domain: &str, launch_domain: &str, threads: u64| {
+            let text = format!(
+                "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"{source_path}\":\n    params (SPLIT in {top_domain} default 1)\n    launch scale:\n        params (ROWS in {launch_domain} default 1)\n        threadgroups (ceil_div(N, ROWS), SPLIT, 1)\n        threads_per_threadgroup ({threads}, 1, 1)\n"
+            );
+            seismic_lang::native_source::check_fixture(
+                SourceSet::new(vec![SourceFile {
+                    path: "/build/one/kernels/scale.seismic".into(),
+                    text,
+                }]),
+                &["SPLIT", "ROWS"],
+            )
+            .unwrap()
+        };
+        let digest = |module: &CheckedModule| {
+            use sha2::Digest;
+            let entry = module.entry_named("scale").unwrap();
+            let mut hasher = Sha256::new();
+            update_kernel_declaration_digest(
+                &mut hasher,
+                "scale",
+                module.native_implementation(entry, BackendName::Metal).unwrap(),
+            );
+            hasher.finalize().to_vec()
+        };
+        let base = make("scale.metal", "[1, 2]", "[1, 2]", 32);
+        let moved = make("subdir/renamed_scale.metal", "[1, 2]", "[1, 2]", 32);
+        let wider_top = make("scale.metal", "[1, 2, 4]", "[1, 2]", 32);
+        let wider_launch = make("scale.metal", "[1, 2]", "[1, 2, 4, 8]", 32);
+        let changed_threads = make("scale.metal", "[1, 2]", "[1, 2]", 64);
+        assert_eq!(digest(&base), digest(&moved), "source_path does not affect formed default program");
+        assert_eq!(digest(&base), digest(&wider_top), "top-level tuning domain does not affect formed default program");
+        assert_eq!(digest(&base), digest(&wider_launch), "per-launch tuning domain does not affect formed default program");
+        assert_ne!(digest(&base), digest(&changed_threads), "launch geometry change must invalidate");
+    }
+
+    #[test]
     fn launch_keys_ignore_parameters_of_inactive_launches() {
         let text = "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"scale.metal\":\n    params (SPLIT in [1, 2] default 1)\n    launch gemv when N < 16:\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch gemm when N >= 16:\n        threadgroups (N, 1, SPLIT)\n        threads_per_threadgroup (32, 1, 1)\n";
         let module = check_source(SourceSet::new(vec![SourceFile {
@@ -9560,7 +11378,7 @@ mod tests {
             .native_implementation(module.entry_named("scale").unwrap(), BackendName::Metal)
             .unwrap();
         let default = implementation
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let split = default.clone().with_param("SPLIT", 2);
         assert_eq!(
@@ -9573,17 +11391,95 @@ mod tests {
         );
     }
 
+    /// One parameter, `ROWS`, of two launches serving apart rows.
+    const ROWS_BY_LAUNCH: &str = concat!(
+        "    params (ROWS in [16, 32, 64] default 16)\n",
+        "    launch gemv when N < 16:\n",
+        "        threadgroups (N, 1, 1)\n",
+        "        threads_per_threadgroup (ROWS, 1, 1)\n",
+        "    launch gemm when N >= 16:\n",
+        "        threadgroups (N, 1, 1)\n",
+        "        threads_per_threadgroup (ROWS, 1, 1)\n",
+    );
+
+    /// A survey measures a point once per key, so the key must tell apart
+    /// configurations that differ in a working launch's own parameters.
+    #[test]
+    fn a_survey_keys_a_point_by_the_launch_parameters_of_the_launches_that_work() {
+        let implementation = declared(
+            "    launch gemv when N < 16:\n        params (ROWS in [1, 2] default 1)\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch gemm when N >= 16:\n        params (TILE in [4, 8] default 4)\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+        );
+        let default = implementation
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
+            .unwrap();
+        let device = crate::devices::Devices::discover(&[]).unwrap().open_backend(BackendName::Cpu).unwrap();
+        let surveyor = PointSurveyor::new(&implementation, false, &crate::memory::Charges::tally(&device));
+        let key = |working: Vec<usize>, specialization: &NativeSpecialization| {
+            surveyor.keying.key(&implementation, working, specialization)
+        };
+        let rows = default.clone().with_launch_param(0, "ROWS", 2);
+        assert_ne!(key(vec![0], &default), key(vec![0], &rows));
+        // The other launch does not work there, so its parameter does not count.
+        let tile = default.clone().with_launch_param(1, "TILE", 8);
+        assert_eq!(key(vec![0], &default), key(vec![0], &tile));
+        assert_ne!(key(vec![1], &default), key(vec![1], &tile));
+    }
+
+    /// A survey takes every value of an entry parameter declared before
+    /// launches whose own parameters multiply, as dense_output's `PACK`
+    /// before its launches' choices: each point's rows are the assignments
+    /// of the parameters that decide its work, so the launches that run
+    /// elsewhere never multiply them. A walk of whole configurations varies
+    /// the first-declared parameter slowest and, over four launches of 512
+    /// choices each, never moved it off its default.
+    #[test]
+    fn a_survey_takes_every_value_of_an_entry_parameter_declared_before_the_launches() {
+        let values = "[1, 2, 3, 4, 5, 6, 7, 8] default 1";
+        let launch = |name: &str, when: &str| {
+            format!(
+                "    launch {name} when {when}:\n        params (A in {values}, B in {values}, C in {values})\n        \
+                 threadgroups (N, A, B * (PACK + 1))\n        threads_per_threadgroup (C, 1, 1)\n"
+            )
+        };
+        let body = format!(
+            "    params (PACK in [0, 1] default 0)\n{}{}{}{}",
+            launch("first", "N < 4"),
+            launch("second", "N >= 4 and N < 8"),
+            launch("third", "N >= 8 and N < 16"),
+            launch("fourth", "N >= 16"),
+        );
+        let implementation = declared(&body);
+        let statics = NativeSpecialization::new();
+        let default = implementation
+            .device_independent()
+            .unwrap()
+            .default_specialization(&statics)
+            .unwrap();
+        let domain = SurveyDomain::of(&implementation, &statics, &default, shapes(&[1, 4, 8, 16])).unwrap();
+        let rows = domain.rows(&statics, &default).unwrap();
+        for point in &rows {
+            let pack = point
+                .leading
+                .iter()
+                .position(|(launch, name)| launch.is_none() && name == "PACK")
+                .expect("an entry parameter decides every point's work");
+            let taken = point.rows.iter().map(|row| row.values[pack]).collect::<BTreeSet<_>>();
+            assert_eq!(taken, BTreeSet::from([0, 1]));
+            // Each value of `PACK` with each of the one working launch's
+            // choices: the point's own assignments, not the product.
+            assert_eq!(point.rows.len(), 2 * 8 * 8 * 8);
+        }
+    }
+
     /// What a search formed stays held whatever was formed after it: a
     /// variant is asked of the toolchain once, a later compile call asks
     /// only for what no held program has, and the programs leave only when
     /// they are given up.
     #[test]
     fn a_formed_variant_is_held_until_given_up_and_never_asked_for_twice() {
-        let implementation = declared(
-            "    params (ROWS in [16, 32, 64] default 16)\n    launch gemv when N < 16:\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (ROWS, 1, 1)\n    launch gemm when N >= 16:\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (ROWS, 1, 1)\n",
-        );
+        let implementation = declared(ROWS_BY_LAUNCH);
         let default = implementation
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let rows = |rows| default.clone().with_param("ROWS", rows);
         let mut programs = Programs::Launches(LaunchPrograms::default());
@@ -9620,6 +11516,53 @@ mod tests {
         programs.clear();
         assert_eq!((programs.holding(), programs.formed()), (0, 6));
         assert_eq!(form(&mut programs, &[rows(32)], &[]), [1, 1]);
+    }
+
+    /// The canonical program's variants, or its whole program, are formed
+    /// once, by grounding: the unit's programs count them from then on, no
+    /// challenger's compile asks for them again, and giving up the held
+    /// programs neither gives them up nor counts them as given back (its
+    /// kernel holds them).
+    #[test]
+    fn the_canonical_programs_are_counted_once_and_never_formed_again() {
+        let implementation = declared(ROWS_BY_LAUNCH);
+        let default = implementation
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
+            .unwrap();
+        let rows = |rows| default.clone().with_param("ROWS", rows);
+        let (_, _, kernel) = project_kernel();
+        let mut programs = Programs::of(true);
+        programs.grounded(&implementation, &default, &kernel);
+        assert_eq!((programs.holding(), programs.formed()), (0, 2));
+        let Programs::Launches(launches) = &mut programs else {
+            unreachable!()
+        };
+        // The defaults beside a challenger: only the challenger's variants.
+        let sources = launches.sources(&implementation, &[default.clone(), rows(32)], &[]);
+        assert_eq!(
+            sources.iter().map(|source| source.variants.len()).collect::<Vec<_>>(),
+            [1, 1]
+        );
+        launches.hold(sources, Ok(HeldPrograms(Box::new(())))).unwrap();
+        assert!(launches.sources(&implementation, &[default.clone()], &[]).is_empty());
+        assert_eq!((programs.holding(), programs.formed()), (2, 4));
+        programs.clear();
+        assert_eq!((programs.holding(), programs.formed()), (0, 4));
+        let Programs::Launches(launches) = &programs else {
+            unreachable!()
+        };
+        assert!(launches.sources(&implementation, &[default.clone()], &[]).is_empty());
+        // Formed whole, the canonical program is the ground's kernel: no
+        // challenger beside it compiles it again.
+        let mut whole = Programs::of(false);
+        whole.grounded(&implementation, &default, &kernel);
+        assert_eq!((whole.holding(), whole.formed()), (0, 1));
+        let formables = whole.formables(&implementation, &[default.clone(), rows(32)], &[]);
+        assert!(
+            matches!(formables.as_slice(), [Formable::Program(formed)] if *formed == rows(32)),
+            "only the challenger is formed"
+        );
+        assert!(whole.formables(&implementation, &[default.clone()], &[]).is_empty());
     }
 
     /// A configuration's record states the formation calls made for its
@@ -9703,7 +11646,7 @@ mod tests {
             .native_implementation(module.entry_named("scale").unwrap(), BackendName::Metal)
             .unwrap();
         let default = implementation
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let changed = default.clone().with_param("BATCH_FROM", 9);
         let boundary = [plan::ParameterAddress::Entry("BATCH_FROM".into())];
@@ -9723,22 +11666,30 @@ mod tests {
     fn no_formation_starts_that_cannot_end_before_the_deadline() {
         use seismic_lang::checked::{NativeImplementation, SourceFile, SourceSet, check_source_with};
         use seismic_lang::registry::BackendName;
-        let Ok(device) = crate::devices::Devices::discover(&[])
-            .expect("device discovery")
-            .open_backend(BackendName::Metal)
-        else {
+        let devices = crate::devices::Devices::discover(&[]).expect("device discovery");
+        let Ok(metal) = devices.executor_of(BackendName::Metal) else {
             return;
         };
-        let module = check_source_with(
-            SourceSet::new(vec![SourceFile {
-                path: "copy.seismic".into(),
-                text: "fn copy[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative copy for metal from \"copy.metal\":\n    launch copy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
-            }]),
-            &mut |_entry: &str, _native: &NativeImplementation| {
-                Ok::<_, std::convert::Infallible>(Some("kernel void copy() {}\n".into()))
-            },
-        )
-        .expect("copy source checks");
+        // A store of its own: no program another test formed is kept.
+        let store = Arc::new(crate::artifacts::ProgramStore::new(Arc::new(seismic_native_target::MemoryStore::default())));
+        let options = crate::artifacts::DeviceOptions { artifacts: Some(store.clone()), ..Default::default() };
+        // A device of its own: Metal's one store, host RAM, an unbounded tally.
+        let tally = crate::memory::Tally::unbounded(seismic_topology::StoreIdentity::HostRam);
+        let Ok(device) = devices.open_own(metal, options, vec![Arc::new(tally)]) else {
+            return;
+        };
+        let module = Arc::new(
+            check_source_with(
+                SourceSet::new(vec![SourceFile {
+                    path: "copy.seismic".into(),
+                    text: "fn copy[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative copy for metal from \"copy.metal\":\n    launch copy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+                }]),
+                &mut |_entry: &str, _native: &NativeImplementation| {
+                    Ok::<_, std::convert::Infallible>(Some("kernel void copy() {}\n".into()))
+                },
+            )
+            .expect("copy source checks"),
+        );
         let entry = module.entry_named("copy").expect("copy entry");
         let bindings = ElementBindings::default();
         let logical = Arc::new(module.entry(entry, &bindings).expect("copy entry binds"));
@@ -9756,8 +11707,9 @@ mod tests {
         observed.observe((FormationClass::Compiled, 1), Duration::from_secs(5));
         observed.observe((FormationClass::Kept, 0), Duration::from_millis(1));
         let price = Mutex::new(observed);
+        let charges = Charges::tally(&device);
         let formation = Formation {
-            device: &device,
+            charges: &charges,
             module: &module,
             entry,
             logical: &logical,
@@ -9768,8 +11720,8 @@ mod tests {
             served: &[],
             price: &price,
         };
-        // The device was opened without a store and holds no program: the
-        // toolchain compiles this one.
+        // The device's store holds no program: the toolchain compiles this
+        // one.
         let program = Formable::Program(default.clone());
         assert_eq!(formation.class(&program), (FormationClass::Compiled, 1));
         let quote = formation.quote(std::slice::from_ref(&program));
@@ -9819,7 +11771,7 @@ mod tests {
         let compiled = price
             .lock()
             .unwrap()
-            .of((FormationClass::Compiled, 1), &Linear::default(), false);
+            .of((FormationClass::Compiled, 1), &Linear::default());
         assert!(compiled.is_some_and(|mean| mean < 5.), "{compiled:?}");
         assert!(
             programs
@@ -9850,18 +11802,20 @@ mod tests {
                 price
                     .lock()
                     .unwrap()
-                    .of((FormationClass::Kept, 0), &Linear::default(), false)
+                    .of((FormationClass::Kept, 0), &Linear::default())
                     .unwrap()
             )
         );
         assert!(again.priced < Duration::from_millis(2));
         // Given up by whatever held it, as another unit whose launches
         // render the same text gives up its compiles, the program is live
-        // no longer: forming it compiles again, and is classed so though
-        // this unit formed and released nothing since it was last asked.
+        // no longer. The store keeps what its compile stored, so forming it
+        // loads it and compiles nothing: it is classed so though this unit
+        // formed and released nothing since it was last asked.
         drop(held);
         drop(programs);
-        assert_eq!(formation.class(&program), (FormationClass::Compiled, 1));
+        store.settle();
+        assert_eq!(formation.class(&program), (FormationClass::Kept, 0));
     }
 
     /// A challenger formation is priced by the formations of its class
@@ -9874,7 +11828,7 @@ mod tests {
         let mut price = FormationPrice::default();
         price.canonical = Duration::from_millis(180);
         assert_eq!(
-            price.of((Compiled, 4), &none, false),
+            price.of((Compiled, 4), &none),
             None,
             "a class never observed has no price"
         );
@@ -9882,38 +11836,18 @@ mod tests {
         price.observe((Compiled, 4), Duration::from_secs(1));
         price.observe((Compiled, 4), Duration::from_secs(3));
         assert_eq!(
-            price.of((Kept, 0), &none, false),
+            price.of((Kept, 0), &none),
             None,
             "a compile says nothing of a kept formation"
         );
         price.observe((Kept, 0), Duration::ZERO);
         price.observe((Kept, 0), Duration::ZERO);
         // Calls of one size: their mean, whatever is asked.
-        assert_eq!(price.of((Compiled, 4), &none, false), Some(2.));
-        assert_eq!(price.of((Compiled, 1), &none, false), Some(2.));
-        assert_eq!(price.of((Kept, 0), &none, false), Some(0.));
+        assert_eq!(price.of((Compiled, 4), &none), Some(2.));
+        assert_eq!(price.of((Compiled, 1), &none), Some(2.));
+        assert_eq!(price.of((Kept, 0), &none), Some(0.));
         assert_eq!(price.longest(), Duration::from_secs(3));
         assert_eq!(price.total(), 4.18);
-    }
-
-    /// On a toolchain that loads through a platform cache, a load the
-    /// platform no longer serves takes a compile's time: until a load is
-    /// observed it is priced as the longest compile the process observed,
-    /// and unpriced while there is none.
-    #[test]
-    fn a_platform_load_is_priced_as_a_compile_until_one_is_observed() {
-        use FormationClass::Kept;
-        let price = FormationPrice::default();
-        assert_eq!(price.of((Kept, 0), &Linear::default(), true), None);
-        let mut toolchain = Linear::default();
-        toolchain.observe(2, 1.5);
-        toolchain.observe(4, 3.);
-        assert_eq!(price.of((Kept, 0), &toolchain, true), Some(3.));
-        let complete = price.of((Kept, 0), &toolchain, false);
-        assert_eq!(complete, None, "a complete load prices nothing it did not see");
-        let mut observed = FormationPrice::default();
-        observed.observe((Kept, 0), Duration::from_millis(5));
-        assert_eq!(observed.of((Kept, 0), &toolchain, true), Some(0.005));
     }
 
     /// A class nothing prices is one unknown in a piece, however many of
@@ -10034,19 +11968,19 @@ mod tests {
         // A unit that has compiled nothing is priced by the toolchain's
         // compiles: its first piece is not unpriced.
         let mut unit = FormationPrice::default();
-        close(unit.of((Compiled, 4), &toolchain, false), 1.2);
-        assert_eq!(unit.of((Compiled, 4), &Linear::default(), false), None);
+        close(unit.of((Compiled, 4), &toolchain), 1.2);
+        assert_eq!(unit.of((Compiled, 4), &Linear::default()), None);
         // One call of its own, twice what the toolchain's line says of its
         // size: the unit's level, the toolchain's shape.
         unit.observe((Compiled, 20), Duration::from_secs_f64(4.0));
-        close(unit.of((Compiled, 20), &toolchain, false), 4.0);
-        close(unit.of((Compiled, 4), &toolchain, false), 2.4);
+        close(unit.of((Compiled, 20), &toolchain), 4.0);
+        close(unit.of((Compiled, 4), &toolchain), 2.4);
         // A mean over its calls would price the small call at 4 s.
         // Calls of two sizes: the unit's own line, 3 s a call and 0.05 s
         // an entry.
         unit.observe((Compiled, 40), Duration::from_secs_f64(5.0));
-        close(unit.of((Compiled, 4), &toolchain, false), 3.2);
-        close(unit.of((Compiled, 60), &toolchain, false), 6.0);
+        close(unit.of((Compiled, 4), &toolchain), 3.2);
+        close(unit.of((Compiled, 60), &toolchain), 6.0);
         // Neither term is negative: sizes whose times fall as they grow
         // are priced at their mean.
         let mut falling = Linear::default();
@@ -10102,7 +12036,7 @@ mod tests {
         let ended = run(
             &sequence,
             budget,
-            |class| classed.borrow().of((class, 1), &Linear::default(), false),
+            |class| classed.borrow().of((class, 1), &Linear::default()),
             |class, took| {
                 classed
                     .borrow_mut()
@@ -10120,6 +12054,105 @@ mod tests {
         assert!(
             ended > budget,
             "one mean over both classes overruns: {ended}"
+        );
+    }
+
+    #[test]
+    fn group_search_does_not_explode_on_inert_axes() {
+        // Two active launches in one group (coupled via shared LANES): launch 0
+        // serves N == 1 (weighted 1.0), launch 1 serves N == 32 (weighted 0.0)
+        // and owns 12 local parameters of 4 values each (4^12 = 16,777,216 inert
+        // combinations). GroupSearch must exhaust the active subspace in
+        // milliseconds without enumerating the inert Cartesian product or
+        // storing inert assignments in sweep.asked.
+        let inert_params = (0..12)
+            .map(|i| format!("INERT_{i} in [1, 2, 4, 8] default 1"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let inert_product = (0..12)
+            .map(|i| format!("INERT_{i}"))
+            .collect::<Vec<_>>()
+            .join(" * ");
+        let body = format!(
+            "    params (LANES in [16, 32] default 32)\n\
+             \x20   launch active when N <= 8:\n\
+             \x20       params (ROWS in [1, 2] default 1)\n\
+             \x20       threadgroups (ceil_div(N, ROWS * 32 / LANES), 1, 1)\n\
+             \x20       threads_per_threadgroup (32, 1, 1)\n\
+             \x20   launch untimed when N > 8:\n\
+             \x20       params ({inert_params})\n\
+             \x20       reads (LANES)\n\
+             \x20       threadgroups (ceil_div(N, {inert_product}), 1, 1)\n\
+             \x20       threads_per_threadgroup (32, 1, 1)\n"
+        );
+        let implementation = declared(&body);
+        let statics = NativeSpecialization::new();
+        let seed = implementation
+            .default_specialization_without_device(&statics)
+            .unwrap()
+            .unwrap();
+        let points = shapes(&[1, 32]);
+        let partition = plan::partition(&implementation, &statics, &points).unwrap();
+        assert_eq!(partition.groups.len(), 1);
+        assert_eq!(partition.groups[0].declared(), 4u128 * (1u128 << 24));
+        let keying = Keying::Launches(partition.boundary.clone());
+        let domain = Declared {
+            implementation: &implementation,
+            keying: &keying,
+        };
+        let measure = |spec: &NativeSpecialization| {
+            vec![
+                PointMeasurement {
+                    point: "m1".into(),
+                    key: keying.key(&implementation, vec![0], spec),
+                    ..measured(1.0, 0.0)
+                },
+                PointMeasurement {
+                    point: "m32".into(),
+                    key: keying.key(&implementation, vec![1], spec),
+                    ..measured(1.0, 0.0)
+                },
+            ]
+        };
+        let reference = measure(&seed);
+        let mut search = GroupSearch::new(
+            partition,
+            seed.clone(),
+            reference,
+            vec![1.0, 0.0],
+            Vec::new(),
+        );
+        let mut measured_count = 0usize;
+        while let Some(piece) = search.plan(&domain).unwrap() {
+            let specs = match piece {
+                Piece::Whole(specs) => specs,
+                Piece::Sweep { ready, .. } => ready,
+            };
+            for spec in specs {
+                search.record(&spec, Some(measure(&spec)));
+                measured_count += 1;
+            }
+            assert!(
+                measured_count <= 4,
+                "only the 3 non-seed active combinations should be measured, got {measured_count}"
+            );
+        }
+        assert!(search.exhausted());
+        assert_eq!(measured_count, 3);
+        let max_asked = search
+            .sweeps
+            .values()
+            .map(|sweep| sweep.asked.len())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_asked <= 4,
+            "inert assignments must not grow sweep.asked (got {max_asked})"
+        );
+        assert!(
+            search.requests < 500,
+            "RestWalk must not enumerate inert Cartesian product (got {} requests)",
+            search.requests
         );
     }
 }
@@ -10293,5 +12326,593 @@ mod session_golden {
             rounds.pairings[0].evidence.verdict(0.05),
             Some(Verdict::Leads)
         );
+    }
+
+    #[test]
+    fn best_for_expiry_promotes_faster_validated_contender_over_default() {
+        let default_spec = NativeSpecialization::new().with_param("KSPLIT", 2);
+        let nominal_spec = NativeSpecialization::new().with_param("KSPLIT", 4);
+        let resolved_spec = NativeSpecialization::new().with_param("KSPLIT", 8);
+        let default_cfg = Configuration::of(&default_spec);
+        let nominal_cfg = Configuration::of(&nominal_spec);
+        let resolved_cfg = Configuration::of(&resolved_spec);
+        let settings = SearchSettings { error_rate: 0.05 };
+        let cost = |ksplit: u64, value: f64| {
+            Cost::new(vec![(
+                LaunchKey {
+                    launches: vec![0],
+                    values: BTreeMap::from([("KSPLIT".to_owned(), ksplit)]),
+                },
+                value,
+            )])
+        };
+        let mut ledger = Ledger {
+            settings: settings.clone(),
+            kernels: BTreeMap::new(),
+            order: vec![default_cfg.clone()],
+            entries: BTreeMap::from([(
+                default_cfg.clone(),
+                Entry {
+                    formation: None,
+                    outcome: EntryOutcome::Contender(Contender {
+                        specialization: default_spec.clone(),
+                        artifact: "default_art".into(),
+                        launches: Vec::new(),
+                        points: Vec::new(),
+                        confirmed: Vec::new(),
+                        cost: cost(2, 1.0),
+                        standing: ContenderStanding::Served,
+                    }),
+                },
+            )]),
+            resolved: BTreeSet::new(),
+            nominal: BTreeSet::new(),
+            served: vec![default_cfg.clone()],
+            incumbent: default_cfg.clone(),
+            failed: 0,
+            rescored: false,
+        };
+        // With only default in ledger, best_for_expiry stays on default.
+        assert_eq!(
+            ledger.best_for_expiry("default_art", |_| true).artifact,
+            "default_art"
+        );
+
+        // Record a validated contender that nominally beats default (no Verdict::Leads yet).
+        ledger.record(
+            nominal_spec,
+            None,
+            "nominal_art".into(),
+            None,
+            Vec::new(),
+            cost(4, 0.75),
+            Tally::default(),
+        );
+        assert_eq!(ledger.incumbent().artifact, "default_art");
+        assert_eq!(
+            ledger.best_for_expiry("default_art", |_| true).artifact,
+            "nominal_art",
+            "expiry must promote a faster validated nominal contender over default"
+        );
+        assert!(ledger.nominal.iter().any(|(_, c)| *c == nominal_cfg));
+
+        // Record a validated contender with a resolved statistical lead (Verdict::Leads).
+        let mut leads = Tally::default();
+        for _ in 0..leads.fewest(settings.error_rate) {
+            leads.observe(-0.4);
+        }
+        assert_eq!(leads.verdict(settings.error_rate), Some(Verdict::Leads));
+        ledger.record(
+            resolved_spec,
+            None,
+            "resolved_art".into(),
+            None,
+            Vec::new(),
+            cost(8, 0.60),
+            leads,
+        );
+        assert!(ledger.resolved.iter().any(|(_, c)| *c == resolved_cfg));
+        assert_eq!(
+            ledger.best_for_expiry("default_art", |_| true).artifact,
+            "resolved_art",
+            "expiry must prefer the top statistically resolved leader over nominal"
+        );
+        assert_eq!(
+            ledger
+                .best_for_expiry("default_art", |c| c.artifact != "resolved_art")
+                .artifact,
+            "nominal_art",
+            "expiry must skip an incompletely validated leader and promote the next validated contender"
+        );
+        assert_eq!(
+            ledger.best_for_expiry("default_art", |_| false).artifact,
+            "default_art",
+            "expiry must fall back to incumbent when no challenger has complete validation evidence"
+        );
+        // Even if incumbent itself is a non-default contender that fails validation,
+        // best_for_expiry must fall back to default_artifact rather than returning it.
+        ledger.incumbent = resolved_cfg.clone();
+        assert_eq!(
+            ledger.best_for_expiry("default_art", |_| false).artifact,
+            "default_art",
+            "expiry must fall back to default_artifact when a non-default incumbent fails validation"
+        );
+    }
+
+    #[test]
+    fn rescoring_retained_contenders_yields_order_independent_winner_across_objective_shifts() {
+        let pm = |point: &str, ksplit: u64, seconds: f64| PointMeasurement {
+            point: point.to_owned(),
+            key: LaunchKey {
+                launches: vec![0],
+                values: BTreeMap::from([("KSPLIT".to_owned(), ksplit)]),
+            },
+            median_seconds: seconds,
+            deviation_seconds: 0.0,
+            samples: vec![seconds],
+            repetitions: 1,
+            rotation_bytes: 0,
+        };
+
+        let make_points = |ksplit: u64, prefill_s: f64, verify_s: f64| {
+            vec![pm("m512", ksplit, prefill_s), pm("m8", ksplit, verify_s)]
+        };
+        let canonical = make_points(2, 10.0e-3, 10.0e-3);
+        let a_points = make_points(4, 2.0e-3, 15.0e-3); // faster at prefill, slower at verify
+        let b_points = make_points(8, 12.0e-3, 2.0e-3); // slower at prefill, faster at verify
+
+        let keys = canonical.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let canonical_meds = medians(&canonical);
+        let a_meds = medians(&a_points);
+        let b_meds = medians(&b_points);
+
+        let default_spec = NativeSpecialization::new().with_param("KSPLIT", 2);
+        let a_spec = NativeSpecialization::new().with_param("KSPLIT", 4);
+        let b_spec = NativeSpecialization::new().with_param("KSPLIT", 8);
+        let default_cfg = Configuration::of(&default_spec);
+        let a_cfg = Configuration::of(&a_spec);
+        let b_cfg = Configuration::of(&b_spec);
+        let settings = SearchSettings { error_rate: 0.05 };
+
+        let early_weights = [100.0, 1.0]; // heavily prefill-weighted -> A wins
+        let final_weights = [1.0, 100.0]; // heavily verify-weighted -> B wins
+
+        // Scenario 1: Early objective promotes A and marks B Trailing, then objective shifts to final_weights.
+        let early_ledger = |reverse_record_order: bool| {
+            let mut ledger = Ledger {
+                settings: settings.clone(),
+                kernels: BTreeMap::new(),
+                order: vec![default_cfg.clone()],
+                entries: BTreeMap::from([(
+                    default_cfg.clone(),
+                    Entry {
+                        formation: None,
+                        outcome: EntryOutcome::Contender(Contender {
+                            specialization: default_spec.clone(),
+                            artifact: "default".into(),
+                            launches: Vec::new(),
+                            points: canonical.clone(),
+                            confirmed: Vec::new(),
+                            cost: Cost::relative(keys.clone(), &early_weights, &canonical_meds, &canonical_meds),
+                            standing: ContenderStanding::Served,
+                        }),
+                    },
+                )]),
+                resolved: BTreeSet::new(),
+                nominal: BTreeSet::new(),
+                served: vec![default_cfg.clone()],
+                incumbent: default_cfg.clone(),
+                failed: 0,
+                rescored: false,
+            };
+            let specs = if reverse_record_order {
+                [(b_spec.clone(), "B", b_points.clone(), &b_meds), (a_spec.clone(), "A", a_points.clone(), &a_meds)]
+            } else {
+                [(a_spec.clone(), "A", a_points.clone(), &a_meds), (b_spec.clone(), "B", b_points.clone(), &b_meds)]
+            };
+            for (spec, art, pts, meds) in specs {
+                let cost = Cost::relative(keys.clone(), &early_weights, meds, &canonical_meds);
+                ledger.record(spec, None, art.into(), None, pts, cost, Tally::default());
+            }
+            // Promote A under early objective and mark B as Trailing.
+            ledger.promote(a_cfg.clone());
+            ledger.contender_mut(&b_cfg).standing = ContenderStanding::Trailing;
+            ledger.rerank();
+            assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "A");
+
+            // Rescore all retained per-point measurements against final_weights.
+            ledger.rescore(
+                &Weighing {
+                    weights: final_weights.to_vec(),
+                },
+                &canonical,
+            );
+            ledger.best_for_expiry("default", |_| true).artifact.clone()
+        };
+
+        assert_eq!(early_ledger(false), "B");
+        assert_eq!(early_ledger(true), "B");
+
+        // When final_weights instead make canonical `default` best, rescore
+        // must also demote the previously served A so `default` wins.
+        let mut ledger = Ledger {
+            settings: settings.clone(),
+            kernels: BTreeMap::new(),
+            order: vec![default_cfg.clone()],
+            entries: BTreeMap::from([(
+                default_cfg.clone(),
+                Entry {
+                    formation: None,
+                    outcome: EntryOutcome::Contender(Contender {
+                        specialization: default_spec.clone(),
+                        artifact: "default".into(),
+                        launches: Vec::new(),
+                        points: canonical.clone(),
+                        confirmed: Vec::new(),
+                        cost: Cost::relative(
+                            keys.clone(),
+                            &early_weights,
+                            &canonical_meds,
+                            &canonical_meds,
+                        ),
+                        standing: ContenderStanding::Served,
+                    }),
+                },
+            )]),
+            resolved: BTreeSet::new(),
+            nominal: BTreeSet::new(),
+            served: vec![default_cfg.clone()],
+            incumbent: default_cfg.clone(),
+            failed: 0,
+            rescored: false,
+        };
+        let slow_everywhere_verify = make_points(4, 2.0e-3, 30.0e-3);
+        let cost_a = Cost::relative(
+            keys.clone(),
+            &early_weights,
+            &medians(&slow_everywhere_verify),
+            &canonical_meds,
+        );
+        ledger.record(
+            a_spec,
+            None,
+            "A".into(),
+            None,
+            slow_everywhere_verify,
+            cost_a,
+            Tally::default(),
+        );
+        ledger.promote(a_cfg);
+        ledger.rescore(
+            &Weighing {
+                weights: final_weights.to_vec(),
+            },
+            &canonical,
+        );
+        assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "default");
+    }
+
+    #[test]
+    fn rescored_expiry_preserves_shared_key_cancellation_validation_and_incumbent_ties() {
+        let pm = |point: &str, launch: usize, param: &str, value: u64, seconds: f64| PointMeasurement {
+            point: point.to_owned(),
+            key: LaunchKey {
+                launches: vec![launch],
+                values: BTreeMap::from([(param.to_owned(), value)]),
+            },
+            median_seconds: seconds,
+            deviation_seconds: 0.0,
+            samples: vec![seconds],
+            repetitions: 1,
+            rotation_bytes: 0,
+        };
+        let make_points = |a: u64, b: u64, diff_s: f64, shared_s: f64| {
+            vec![pm("p0", 0, "A", a, diff_s), pm("p1", 1, "B", b, shared_s)]
+        };
+
+        // Shared-key cancellation witness from search.rs:
+        // incumbent differing/shared = .1000 / .90, challenger = .1005 / .50
+        // with the SAME shared LaunchKey on p1 (`B = 1`).
+        let canonical = make_points(1, 1, 0.1000, 0.90);
+        let slower_challenger = make_points(2, 1, 0.1005, 0.50);
+        let tied_challenger = make_points(0, 1, 0.1000, 0.50);
+        let canonical_meds = medians(&canonical);
+        let keys = canonical.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+
+        let default_spec = NativeSpecialization::new().with_param("A", 1).with_param("B", 1);
+        let slower_spec = NativeSpecialization::new().with_param("A", 2).with_param("B", 1);
+        let tied_spec = NativeSpecialization::new().with_param("A", 0).with_param("B", 1);
+        let default_cfg = Configuration::of(&default_spec);
+        let slower_cfg = Configuration::of(&slower_spec);
+        let settings = SearchSettings { error_rate: 0.05 };
+        let initial_weights = [1.0, 1.0];
+        let shifted_weights = [1.0, 2.0];
+
+        let mut ledger = Ledger {
+            settings: settings.clone(),
+            kernels: BTreeMap::new(),
+            order: vec![default_cfg.clone()],
+            entries: BTreeMap::from([(
+                default_cfg.clone(),
+                Entry {
+                    formation: None,
+                    outcome: EntryOutcome::Contender(Contender {
+                        specialization: default_spec.clone(),
+                        artifact: "default".into(),
+                        launches: Vec::new(),
+                        points: canonical.clone(),
+                        confirmed: Vec::new(),
+                        cost: Cost::relative(keys.clone(), &initial_weights, &canonical_meds, &canonical_meds),
+                        standing: ContenderStanding::Served,
+                    }),
+                },
+            )]),
+            resolved: BTreeSet::new(),
+            nominal: BTreeSet::new(),
+            served: vec![default_cfg.clone()],
+            incumbent: default_cfg.clone(),
+            failed: 0,
+            rescored: false,
+        };
+        let slower_cost = Cost::relative(
+            keys.clone(),
+            &initial_weights,
+            &medians(&slower_challenger),
+            &canonical_meds,
+        );
+        ledger.record(
+            slower_spec,
+            None,
+            "slower_shared".into(),
+            None,
+            slower_challenger,
+            slower_cost,
+            Tally::default(),
+        );
+        let tied_cost = Cost::relative(
+            keys.clone(),
+            &initial_weights,
+            &medians(&tied_challenger),
+            &canonical_meds,
+        );
+        ledger.record(
+            tied_spec,
+            None,
+            "tied_smaller_cfg".into(),
+            None,
+            tied_challenger,
+            tied_cost,
+            Tally::default(),
+        );
+
+        ledger.rescore(&Weighing { weights: shifted_weights.to_vec() }, &canonical);
+        // Raw total of slower_shared (0.1005 + 2*0.50) and tied_smaller_cfg
+        // (0.1000 + 2*0.50) are both lower than default (0.1000 + 2*0.90), yet
+        // shared-key cancellation and incumbent tie preservation must keep default.
+        assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "default");
+
+        // Uncertainty & validation rules on the rescored path:
+        // A validated nominal contender wins when unvalidated/resolved rules permit,
+        // a statistically resolved contender beats a nominal contender, a Trailing
+        // contender is excluded, and unvalidated contenders fall back to default.
+        let fast_nominal_spec = NativeSpecialization::new().with_param("A", 3).with_param("B", 1);
+        let fast_nominal_pts = make_points(3, 1, 0.0500, 0.90);
+        let fast_nominal_keys = fast_nominal_pts.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let fast_nominal_cost = Cost::relative(
+            fast_nominal_keys,
+            &shifted_weights,
+            &medians(&fast_nominal_pts),
+            &canonical_meds,
+        );
+        ledger.record(
+            fast_nominal_spec,
+            None,
+            "fast_nominal".into(),
+            None,
+            fast_nominal_pts,
+            fast_nominal_cost,
+            Tally::default(),
+        );
+
+        let resolved_spec = NativeSpecialization::new().with_param("A", 4).with_param("B", 1);
+        let resolved_pts = make_points(4, 1, 0.0800, 0.90);
+        let resolved_keys = resolved_pts.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+        let resolved_cost = Cost::relative(
+            resolved_keys,
+            &shifted_weights,
+            &medians(&resolved_pts),
+            &canonical_meds,
+        );
+        let mut leads = Tally::default();
+        for _ in 0..leads.fewest(settings.error_rate) {
+            leads.observe(-0.2);
+        }
+        ledger.record(
+            resolved_spec,
+            None,
+            "resolved".into(),
+            None,
+            resolved_pts,
+            resolved_cost,
+            leads,
+        );
+        assert_eq!(ledger.best_for_expiry("default", |_| true).artifact, "resolved");
+        assert_eq!(
+            ledger
+                .best_for_expiry("default", |c| c.artifact != "resolved")
+                .artifact,
+            "fast_nominal"
+        );
+        // Trailing contenders after rescore must not be picked.
+        let mut trails = Tally::default();
+        for _ in 0..trails.fewest(settings.error_rate) {
+            trails.observe(0.2);
+        }
+        ledger.contender_mut(&slower_cfg).standing = ContenderStanding::Measured {
+            against: default_cfg,
+            evidence: trails,
+        };
+        ledger.rerank();
+        assert_eq!(ledger.contender(&slower_cfg).standing, ContenderStanding::Trailing);
+        assert_eq!(
+            ledger.best_for_expiry("default", |_| false).artifact,
+            "default"
+        );
+    }
+
+    #[test]
+    fn a_survey_with_a_distinct_reference_records_default_and_admits_reference() {
+        use crate::native::cpu::{CpuInvocation, CpuLaunchVariants, CpuVariant};
+        use seismic_lang::checked::{check_source, SourceFile, SourceSet};
+        use seismic_native_cpu::Tier;
+
+        unsafe fn run_copy(invocation: &CpuInvocation<'_>, _: [u64; 3], _: &mut [u8]) {
+            let approx = invocation.param(0);
+            let src = invocation.buffer(0) as *const f32;
+            let dst = invocation.buffer(1) as *mut f32;
+            let offset = if approx != 0 { 0.25f32 } else { 0.0f32 };
+            for i in 0..8usize {
+                unsafe { dst.add(i).write(src.add(i).read() + offset) };
+            }
+        }
+
+        static VARIANTS: [CpuVariant; Tier::EVERY.len()] = {
+            const ENTRY: CpuVariant = CpuVariant {
+                tier: Tier::X86V2,
+                elements: &[],
+                function: run_copy,
+            };
+            let mut variants = [ENTRY; Tier::EVERY.len()];
+            let mut i = 0;
+            while i < variants.len() {
+                variants[i].tier = Tier::EVERY[i];
+                i += 1;
+            }
+            variants
+        };
+        static KERNELS: CpuNativeKernels = CpuNativeKernels {
+            digest: "survey-distinct-reference-test",
+            elements: &[],
+            launches: &[CpuLaunchVariants {
+                kernel: "copy",
+                variants: &VARIANTS,
+            }],
+        };
+
+        struct SinglePoint {
+            rotation: Vec<crate::api::kernel::EncodedArgs>,
+        }
+        impl super::PointSource<'static> for SinglePoint {
+            fn points(&self) -> Vec<super::PointSpec> {
+                vec![super::PointSpec {
+                    label: "n8".into(),
+                    weight: 1.0,
+                    class: None,
+                    cost: 1.0,
+                    census: true,
+                }]
+            }
+            fn build(&mut self, _: usize) -> Result<super::PointInputs<'static>, super::BuildError> {
+                Ok(super::PointInputs {
+                    rotation: self.rotation.clone(),
+                    workload: super::WorkloadRotation::All,
+                    initialize: None,
+                    written: BTreeMap::new(),
+                })
+            }
+        }
+
+        let module = Arc::new(
+            check_source(SourceSet::new(vec![SourceFile {
+                path: "survey-distinct-reference.seismic".into(),
+                text: "fn copy[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut y = tensor[N] f32\n    for i in 0..N:\n        y[i] = x[i]\n    return y\n\nnative copy for cpu from \"copy.rs\":\n    static (N)\n    params (arithmetic APPROX in [1, 0] default 1 reference 0)\n    launch copy:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n".into(),
+            }]))
+            .unwrap(),
+        );
+        let entry = module.entry_named("copy").unwrap();
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let charges = crate::memory::Charges::tally(&device);
+        let bytes: Vec<u8> = [1000.0f32; 8].into_iter().flat_map(f32::to_le_bytes).collect();
+        let x = Arc::new(
+            crate::api::tensor::TensorInner::from_host(
+                &charges,
+                seismic_lang::registry::dense(seismic_lang::types::DType::F32),
+                &[8],
+                &bytes,
+            )
+            .unwrap(),
+        );
+        let mut args = crate::api::kernel::EncodedArgs::new();
+        args.push_tensor(x);
+        let statics = NativeSpecialization::new().with_static("N", 8);
+        let plan = super::Strategy::Survey(super::SurveyPlan {
+            samples: 2,
+            min_sample_seconds: 0.0001,
+            domains: Default::default(),
+        });
+
+        let exact = super::tune(super::TuneRequest {
+            charges: &charges,
+            module: module.clone(),
+            entry,
+            bindings: ElementBindings::new(),
+            statics: statics.clone(),
+            cpu: Some(&KERNELS),
+            points: &mut SinglePoint {
+                rotation: vec![args.clone()],
+            },
+            validation: NumericalRequirement::BitExact,
+            strategy: plan.clone(),
+        })
+        .unwrap();
+        let default_tier = exact.configurations[0].configuration.params["cpu.tier"];
+        let default_workers = exact.configurations[0].configuration.params["cpu.workers.0"];
+        assert!(
+            exact.observations.iter().any(|obs| {
+                obs.key.values.get("APPROX") == Some(&1)
+                    && obs.key.values.get("cpu.tier") == Some(&default_tier)
+                    && obs.key.values.get("cpu.workers.0") == Some(&default_workers)
+            }),
+            "distinct default (APPROX=1) must be recorded in observations"
+        );
+        assert!(
+            !exact.observations.iter().any(|obs| {
+                obs.key.values.get("APPROX") == Some(&0)
+                    && obs.key.values.get("cpu.tier") == Some(&default_tier)
+                    && obs.key.values.get("cpu.workers.0") == Some(&default_workers)
+            }),
+            "reference (APPROX=0) must not be self-observed"
+        );
+        assert!(exact.admitted(&exact.configurations[0]).is_err());
+        assert_eq!(exact.overall.specialization().params().get("APPROX"), Some(&0));
+        assert_eq!(exact.admitted(&exact.configurations[1]), Ok(()));
+
+        let lenient = super::tune(super::TuneRequest {
+            charges: &charges,
+            module,
+            entry,
+            bindings: ElementBindings::new(),
+            statics,
+            cpu: Some(&KERNELS),
+            points: &mut SinglePoint {
+                rotation: vec![args],
+            },
+            validation: NumericalRequirement::FidelityMargin {
+                margin_bits: 0.0,
+                activation: Some(seismic_lang::types::DType::F32),
+                weight_noise: None,
+            },
+            strategy: plan,
+        })
+        .unwrap();
+        assert!(lenient.observations.iter().any(|obs| {
+            obs.key.values.get("APPROX") == Some(&1)
+                && obs.key.values.get("cpu.tier") == Some(&default_tier)
+                && obs.key.values.get("cpu.workers.0") == Some(&default_workers)
+        }));
+        assert_eq!(lenient.admitted(&lenient.configurations[0]), Ok(()));
     }
 }

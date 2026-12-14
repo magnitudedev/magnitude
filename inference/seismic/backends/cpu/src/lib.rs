@@ -28,12 +28,14 @@ mod command;
 mod compile;
 mod emit;
 mod executor;
+mod library;
 pub mod model;
 mod numeric;
 mod open;
 mod profile;
 mod registry;
 mod services;
+pub mod toolchain;
 pub mod topology;
 mod workers;
 
@@ -43,7 +45,7 @@ pub use compile::NativeCandidate;
 pub use executor::{Device, Executor};
 pub use open::{open_host, OpenedCpu};
 pub use profile::{
-    HostFacts, HostKernelAbi, ScratchPolicy, SimdTier, BACKEND_REVISION, MAX_ALLOCATION_BYTES,
+    CpuDeviceInfo, HostKernelAbi, ScratchPolicy, SimdTier, BACKEND_REVISION, MAX_ALLOCATION_BYTES,
 };
 pub use registry::registry;
 pub use workers::{NativeStep, NativeSteps, Workers};
@@ -83,7 +85,7 @@ impl seismic_ir::physical_target::PhysicalDialect for Cpu {
 
     const NAME: BackendName = BackendName::Cpu;
     type Intrinsic = CpuIntrinsic;
-    type Facts = HostFacts;
+    type DeviceInfo = CpuDeviceInfo;
 
     fn write_intrinsic_identity(
         intrinsic: &Self::Intrinsic,
@@ -93,7 +95,7 @@ impl seismic_ir::physical_target::PhysicalDialect for Cpu {
     }
 
     fn intrinsic_numerics(
-        _facts: &Self::Facts,
+        _specs: &Self::DeviceInfo,
         _signature: &seismic_lang::registry::IntrinsicSignature,
         intrinsic: &Self::Intrinsic,
     ) -> seismic_ir::physical_target::IntrinsicNumericalSemantics {
@@ -113,6 +115,10 @@ impl seismic_native_target::TargetFamily for Cpu {
     type NativeProperties = ();
 }
 
+/// The programs of an opened CPU device: the one way this backend forms a
+/// program ([`seismic_native_target::Programs`]).
+pub type CpuPrograms = std::sync::Arc<dyn seismic_native_target::Programs<toolchain::CpuToolchain>>;
+
 pub struct CpuNativeCompiler;
 static CPU_NATIVE_COMPILER: CpuNativeCompiler = CpuNativeCompiler;
 
@@ -121,17 +127,17 @@ pub fn native_compiler() -> &'static CpuNativeCompiler {
 }
 
 impl seismic_native_target::NativeCompiler<Cpu> for CpuNativeCompiler {
-    type Context = ();
+    type Context = CpuPrograms;
     type Candidate = NativeCandidate;
     type Handle = CompiledKernel;
     fn form(
         &self,
-        _context: &Self::Context,
+        programs: &Self::Context,
         target: &DeviceDescription<Cpu>,
         kernel: &seismic_ir::kernel::Kernel<Cpu>,
         layout: &seismic_ir::physical_target::KernelEmissionLayout,
     ) -> Result<Self::Candidate, NativeCompilationError> {
-        compile::compile_kernel(target, kernel, layout)
+        compile::compile_kernel(programs, target, kernel, layout)
     }
     fn reflect(
         &self,

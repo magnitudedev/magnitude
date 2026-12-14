@@ -15,26 +15,53 @@ pub(crate) struct VulkanFeatures {
     pub(crate) float16: bool,
     /// Subgroup 16x16x16 cooperative matrix, f16->f32 and s8->s32.
     pub(crate) matrix: bool,
+    /// The device has cooperative matrices, formed or not
+    /// (`SEISMIC_HAS_MATRIX_HARDWARE`): only the machine line's probe reads it.
+    pub(crate) matrix_hardware: bool,
     /// Accumulator arrays of more than 4 matrix fragments compile correctly.
     pub(crate) wide_accumulators: bool,
     /// Mixed-signedness packed 4x8 dot product is accelerated.
     pub(crate) mixed_dot: bool,
     pub(crate) f32_atomic_add: bool,
     pub(crate) shared_int64_atomics: bool,
+    /// The module may rely on invocations rejoining after a lane-varying
+    /// loop (`SEISMIC_HAS_MAXIMAL_RECONVERGENCE`): the seal pass declares
+    /// `MaximallyReconvergesKHR` where it does, and the uniformity check
+    /// accepts a subgroup operation after such a loop only then.
+    pub(crate) maximal_reconvergence: bool,
+    /// Universal GPU device properties propagated as `SEISMIC_DEVICE_*`.
+    pub(crate) device: seismic_lang::device::UniversalGpuProperties,
 }
 
 impl VulkanFeatures {
-    /// The features a device with `facts` exposes.
-    pub(crate) fn of(facts: &seismic_vulkan::FormationTarget) -> Self {
+    /// The features an opened device with `facts` and `device` properties exposes.
+    pub(crate) fn of(
+        facts: &seismic_vulkan::FormationTarget,
+        device: seismic_lang::device::UniversalGpuProperties,
+    ) -> Self {
         Self {
             subgroup_lanes: facts.subgroup_lanes,
             float16: facts.float16,
             matrix: facts.matrix,
+            matrix_hardware: facts.matrix_hardware,
             wide_accumulators: facts.wide_accumulators,
             mixed_dot: facts.mixed_dot,
             f32_atomic_add: facts.f32_atomic_add,
             shared_int64_atomics: facts.shared_int64_atomics,
+            maximal_reconvergence: facts.maximal_reconvergence,
+            device,
         }
+    }
+
+    /// The features for offline / unopened rendering of `facts`, using
+    /// conservative Vulkan floor universal properties aligned with
+    /// `facts.subgroup_lanes`.
+    pub(crate) fn of_target(facts: &seismic_vulkan::FormationTarget) -> Self {
+        let mut device = seismic_lang::device::UniversalGpuProperties::floor(
+            seismic_lang::registry::BackendName::Vulkan,
+        );
+        device.subgroup_width = u64::from(facts.subgroup_lanes);
+        Self::of(facts, device)
     }
 }
 
@@ -107,7 +134,9 @@ const EXTENSIONS: [&str; 22] = [
     "GL_EXT_shader_atomic_int64",
 ];
 
-/// `#version`, the extensions, the device feature macros and the prelude.
+/// `#version`, the extensions, the device feature macros, the prelude, and
+/// the push constants (the argument block's address and the device's tables
+/// buffer's) with the tables buffer's layout (`seismic_native_library::VULKAN_TABLES_LAYOUT`).
 pub(super) fn header(features: VulkanFeatures) -> String {
     let mut header = String::from("#version 460\n");
     let gated = [
@@ -115,7 +144,7 @@ pub(super) fn header(features: VulkanFeatures) -> String {
             features.float16,
             "GL_EXT_shader_subgroup_extended_types_float16",
         ),
-        (features.matrix, "GL_KHR_cooperative_matrix"),
+        (features.matrix || features.matrix_hardware, "GL_KHR_cooperative_matrix"),
         (features.f32_atomic_add, "GL_EXT_shader_atomic_float"),
     ];
     for extension in EXTENSIONS
@@ -124,6 +153,14 @@ pub(super) fn header(features: VulkanFeatures) -> String {
     {
         header.push_str(&format!("#extension {extension} : require\n"));
     }
+    // Every floor device enables `vulkanMemoryModel` and
+    // `vulkanMemoryModelDeviceScope` (`seismic_vulkan::device`). Opting into
+    // the Vulkan memory model here makes `OpMemoryModel ... Vulkan` active for
+    // every shader so `coherent` accesses emit `NonPrivatePointer` +
+    // `MakePointerAvailable`/`MakePointerVisible` and device-scope barriers
+    // flush/invalidate per-Shader-Array GL1 caches (e.g. RDNA2) rather than
+    // bypassing L0 alone.
+    header.push_str("#pragma use_vulkan_memory_model\n");
     header.push_str(&format!(
         "#define SEISMIC_SUBGROUP_LANES {}\n",
         features.subgroup_lanes
@@ -131,46 +168,85 @@ pub(super) fn header(features: VulkanFeatures) -> String {
     for (name, on) in [
         ("FLOAT16", features.float16),
         ("MATRIX", features.matrix),
+        ("MATRIX_HARDWARE", features.matrix_hardware),
         ("WIDE_ACCUMULATORS", features.wide_accumulators),
         ("MIXED_DOT", features.mixed_dot),
         ("F32_ATOMIC_ADD", features.f32_atomic_add),
         ("SHARED_INT64_ATOMICS", features.shared_int64_atomics),
+        ("MAXIMAL_RECONVERGENCE", features.maximal_reconvergence),
     ] {
         header.push_str(&format!("#define SEISMIC_HAS_{name} {}\n", u8::from(on)));
     }
     header.push_str(PRELUDE);
+    // Fixed for every program, ahead of the generated code that reads the
+    // tables buffer (`conversion::render_lookups`).
+    header.push_str(
+        "layout(push_constant, scalar) uniform seismic_push_t { uint64_t seismic_arguments; uint64_t seismic_tables; };\n",
+    );
+    header.push_str(seismic_native_library::VULKAN_TABLES_LAYOUT);
     header
 }
 
 /// The argument block (buffer addresses, the scalar-result address, then
-/// the words: there is no words buffer), read-only flags, workgroup size and
-/// group-memory views of a source with `buffers` buffers.
-pub(super) fn tail(buffers: usize, read_only: impl Iterator<Item = bool>) -> String {
+/// the words: there is no words buffer), read-only flags and workgroup size
+/// of a source binding `bound`, each absent one's address 0
+/// (`super::addresses`). The addresses of the buffers the launch only
+/// reads, and the words, are read through the input block; those of the
+/// address tables of ports it may write through, which it only reads,
+/// through the address-table block; the rest through the argument block. So
+/// formation knows which memory nothing in the launch writes, and that what
+/// an address table holds points into its port's own bytes
+/// (`seismic_vulkan::formation::INPUT_BLOCK`, `ADDRESS_TABLE_BLOCK`).
+pub(super) fn tail(bound: &[super::BoundBuffer]) -> String {
+    use super::BufferAccess;
+    use seismic_vulkan::formation::{ADDRESS_TABLE_BLOCK, ARGUMENT_BLOCK, INPUT_BLOCK};
+    let buffers = bound.len();
     let mut tail = format!("#define SEISMIC_BUFFER_SCALAR_RESULTS {buffers}\n");
-    tail.push_str(
-        "layout(push_constant, scalar) uniform seismic_push_t { uint64_t seismic_arguments; };\n\
-         layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer seismic_argument_block_t { uint64_t w[]; };\n\
-         #define SEISMIC_PTR(index) (seismic_argument_block_t(seismic_arguments).w[index])\n",
-    );
+    for block in [ARGUMENT_BLOCK, INPUT_BLOCK, ADDRESS_TABLE_BLOCK] {
+        tail.push_str(&format!(
+            "layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer {block} {{ uint64_t w[]; }};\n"
+        ));
+    }
+    tail.push_str(&super::addresses(
+        bound,
+        |index| {
+            let block = match bound[index].access {
+                BufferAccess::ReadOnly => INPUT_BLOCK,
+                BufferAccess::AddressTable => ADDRESS_TABLE_BLOCK,
+                BufferAccess::Written => ARGUMENT_BLOCK,
+            };
+            format!("({block}(seismic_arguments).w[{index}])")
+        },
+        |_| "0ul".to_owned(),
+    ));
     tail.push_str(&format!(
-        "#define SEISMIC_SCALAR_RESULTS (seismic_argument_block_t(seismic_arguments).w[{buffers}])\n\
-         #define seismic_words (seismic_argument_block_t(seismic_arguments + {}ul).w)\n",
+        "#define SEISMIC_SCALAR_RESULTS ({ARGUMENT_BLOCK}(seismic_arguments).w[{buffers}])\n\
+         #define seismic_words ({INPUT_BLOCK}(seismic_arguments + {}ul).w)\n",
         (buffers + 1) * 8
     ));
     tail.push_str("#define SEISMIC_READONLY_(index) SEISMIC_READONLY_##index\n#define SEISMIC_READONLY(index) SEISMIC_READONLY_(index)\n");
-    for (index, read_only) in read_only.enumerate() {
+    for (index, buffer) in bound.iter().enumerate() {
+        let read_only = buffer.access == BufferAccess::ReadOnly;
         tail.push_str(&format!("#define SEISMIC_READONLY_{index} {read_only}\n"));
     }
     tail.push_str("layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n");
+    tail
+}
+
+/// The group-memory views (`SHARED_VIEWS`), declared before the
+/// representations and conversions, whose code reads them (a conversion's
+/// `_SHARED` functions).
+pub(super) fn shared_views() -> String {
+    let mut views = String::new();
     for (ordinal, (name, ty, bytes)) in SHARED_VIEWS.iter().enumerate() {
         let lower = name.to_ascii_lowercase();
-        tail.push_str(&format!(
+        views.push_str(&format!(
             "layout(constant_id = {}) const uint SEISMIC_SHARED_{name} = {}u;\nshared seismic_shared_{lower}_t {{ {ty} seismic_shared_{lower}[SEISMIC_SHARED_{name}]; }};\n",
             SHARED_VIEW_CONSTANT + ordinal,
             SHARED_DEFAULT_BYTES / bytes
         ));
     }
-    tail
+    views
 }
 
 /// The group-memory region the compiler sees before specialization: the
@@ -189,13 +265,14 @@ pub(super) const SUFFIX: &str = "\nvoid main() {\n    SEISMIC_KERNEL();\n}\n";
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
-    use seismic_native_target::{ProgramEntry, ProgramSource, Toolchain};
+    use crate::artifacts::ProgramStore;
+    use crate::formation::ProgramFormer;
+    use seismic_native_target::{ProgramEntry, ProgramSource};
     use seismic_vulkan::direct::{DirectBatch, DirectLaunch};
     use seismic_vulkan::toolchain::VulkanToolchain;
 
     const KERNEL: &str = "
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
-layout(push_constant, scalar) uniform seismic_push_t { uint64_t seismic_arguments; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer words_t { uint64_t w[]; };
 void numerics() {
     // The scalar-result slot carries the data buffer: [cases][count * 3 in][count * 4 out].
@@ -238,23 +315,28 @@ void main() {
         let Some(description) = seismic_vulkan::discover().ok().and_then(|devices| {
             devices
                 .into_iter()
-                .find(|device| device.floor.is_ok() && device.facts.is_gpu())
+                .find(|device| device.floor.is_ok() && device.info.is_gpu())
         }) else {
             eprintln!("no Vulkan GPU meets the floor");
             return;
         };
-        let device = seismic_vulkan::Device::open(description.facts.uuid, crate::backends::vulkan::test_accounts(&description.facts), &Default::default()).expect("device opens");
+        let stores = crate::backends::vulkan::test_stores(&description.info);
+        let own = stores.host.own();
+        let device = seismic_vulkan::Device::open(description.info.uuid, stores, &Default::default()).expect("device opens");
         let features = VulkanFeatures {
             subgroup_lanes: device.formation().subgroup_lanes,
             float16: device.formation().float16,
             matrix: false,
+            matrix_hardware: false,
             wide_accumulators: false,
             mixed_dot: false,
             f32_atomic_add: false,
             shared_int64_atomics: false,
+            maximal_reconvergence: false,
+            device: seismic_lang::device::UniversalGpuProperties::of(device.properties()),
         };
         let source = format!("{}{KERNEL}", header(features));
-        let toolchain = VulkanToolchain::new(device.clone());
+        let former = ProgramFormer::new(VulkanToolchain::new(device.clone()), ProgramStore::user());
         let source = ProgramSource {
             text: source,
             entries: vec![ProgramEntry {
@@ -263,7 +345,8 @@ void main() {
                 constants: Vec::new(),
             }],
         };
-        let (_, module) = toolchain.compile(&source).expect("the numerics kernel forms");
+        let formed = former.form(std::slice::from_ref(&source)).expect("the numerics kernel forms");
+        let (module, _) = formed[0].program(&source.entries[0]);
 
         let specials = [
             0.0f32,
@@ -327,12 +410,12 @@ void main() {
             }
         }
         let total = bytes.len() + cases.len() * 16;
-        let data = device.allocate(total as u64, 256, None).expect("allocation");
+        let data = device.allocate(total as u64, 256, &own).expect("allocation");
         device.write(&data, 0, &bytes).expect("upload");
         let mut batch = DirectBatch::new(&device).expect("batch");
         batch
             .launch(&DirectLaunch {
-                module: &module,
+                module,
                 function: 0,
                 buffers: &[],
                 words: &[],
@@ -396,7 +479,7 @@ void main() {
             "{} of {} cases differ on {}:\n{}",
             failures.len(),
             cases.len(),
-            device.facts().name,
+            device.info().name,
             failures
                 .iter()
                 .take(20)
@@ -408,19 +491,23 @@ void main() {
 
     const HALVES: &str = "
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
-layout(push_constant, scalar) uniform seismic_push_t { uint64_t seismic_arguments; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer words_t { uint64_t w[]; };
 void halves() {
-    // [count][count f32 in][count * 2 out]: the f16 of input i, and the f32
-    // of half i & 0xffff.
+    // [count][count f32 in][count * 3 out]: the f16 of input i, the f32 of
+    // half i & 0xffff, and the high half of seismic_unpack_f16x2 on a pair
+    // combining (i & 0xffff) with ((i ^ 0x5a5au) & 0xffff).
     const uint64_t base = words_t(seismic_arguments).w[0];
     const uint count = seismic_u32(base)[0].v;
     const uint i = gl_GlobalInvocationID.x;
     if (i >= count)
         return;
     seismic_u32 data = seismic_u32(base + 4ul);
-    data[count + 2u * i].v = uint(seismic_f32_to_f16(uintBitsToFloat(data[i].v)));
-    data[count + 2u * i + 1u].v = floatBitsToUint(seismic_f16_to_f32(uint16_t(i & 0xffffu)));
+    const uint lo = i & 0xffffu;
+    const uint hi = (i ^ 0x5a5au) & 0xffffu;
+    const vec2 pair = seismic_unpack_f16x2(lo | (hi << 16));
+    data[count + 3u * i].v = uint(seismic_f32_to_f16(uintBitsToFloat(data[i].v)));
+    data[count + 3u * i + 1u].v = floatBitsToUint(seismic_f16_to_f32(uint16_t(lo)));
+    data[count + 3u * i + 2u].v = floatBitsToUint(pair.x == seismic_f16_to_f32(uint16_t(lo)) || (isnan(pair.x) && isnan(seismic_f16_to_f32(uint16_t(lo)))) ? pair.y : uintBitsToFloat(0xdeadbeefu));
 }
 void main() {
     halves();
@@ -436,23 +523,28 @@ void main() {
         let Some(description) = seismic_vulkan::discover().ok().and_then(|devices| {
             devices
                 .into_iter()
-                .find(|device| device.floor.is_ok() && device.facts.is_gpu())
+                .find(|device| device.floor.is_ok() && device.info.is_gpu())
         }) else {
             eprintln!("no Vulkan GPU meets the floor");
             return;
         };
-        let device = seismic_vulkan::Device::open(description.facts.uuid, crate::backends::vulkan::test_accounts(&description.facts), &Default::default()).expect("device opens");
+        let stores = crate::backends::vulkan::test_stores(&description.info);
+        let own = stores.host.own();
+        let device = seismic_vulkan::Device::open(description.info.uuid, stores, &Default::default()).expect("device opens");
         let features = VulkanFeatures {
             subgroup_lanes: device.formation().subgroup_lanes,
             float16: false,
             matrix: false,
+            matrix_hardware: false,
             wide_accumulators: false,
             mixed_dot: false,
             f32_atomic_add: false,
             shared_int64_atomics: false,
+            maximal_reconvergence: false,
+            device: seismic_lang::device::UniversalGpuProperties::of(device.properties()),
         };
         let source = format!("{}{HALVES}", header(features));
-        let toolchain = VulkanToolchain::new(device.clone());
+        let former = ProgramFormer::new(VulkanToolchain::new(device.clone()), ProgramStore::user());
         let source = ProgramSource {
             text: source,
             entries: vec![ProgramEntry {
@@ -461,7 +553,8 @@ void main() {
                 constants: Vec::new(),
             }],
         };
-        let (_, module) = toolchain.compile(&source).expect("the conversion kernel forms");
+        let formed = former.form(std::slice::from_ref(&source)).expect("the conversion kernel forms");
+        let (module, _) = formed[0].program(&source.entries[0]);
 
         let mut inputs = Vec::new();
         for half in 0..=u16::MAX {
@@ -494,13 +587,13 @@ void main() {
         for input in &inputs {
             bytes.extend_from_slice(&input.to_le_bytes());
         }
-        let total = bytes.len() + inputs.len() * 8;
-        let data = device.allocate(total as u64, 256, None).expect("allocation");
+        let total = bytes.len() + inputs.len() * 12;
+        let data = device.allocate(total as u64, 256, &own).expect("allocation");
         device.write(&data, 0, &bytes).expect("upload");
         let mut batch = DirectBatch::new(&device).expect("batch");
         batch
             .launch(&DirectLaunch {
-                module: &module,
+                module,
                 function: 0,
                 buffers: &[],
                 words: &[],
@@ -513,7 +606,7 @@ void main() {
             .commit()
             .and_then(|submission| submission.finish())
             .expect("run");
-        let mut results = vec![0u8; inputs.len() * 8];
+        let mut results = vec![0u8; inputs.len() * 12];
         device
             .read(&data, bytes.len() as u64, &mut results)
             .expect("download");
@@ -523,18 +616,26 @@ void main() {
         let mut failures = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let expected = u32::from(f32_to_f16(f32::from_bits(*input)));
-            if word(2 * index) != expected {
+            if word(3 * index) != expected {
                 failures.push(format!(
                     "f32_to_f16({input:#010x}): expected {expected:#06x}, got {:#06x}",
-                    word(2 * index)
+                    word(3 * index)
                 ));
             }
             let half = (index & 0xffff) as u16;
             let expected = f16_to_f32(half).to_bits();
-            if word(2 * index + 1) != expected {
+            if word(3 * index + 1) != expected {
                 failures.push(format!(
                     "f16_to_f32({half:#06x}): expected {expected:#010x}, got {:#010x}",
-                    word(2 * index + 1)
+                    word(3 * index + 1)
+                ));
+            }
+            let hi = ((index ^ 0x5a5a) & 0xffff) as u16;
+            let expected_hi = f16_to_f32(hi).to_bits();
+            if word(3 * index + 2) != expected_hi {
+                failures.push(format!(
+                    "unpack_f16x2_hi({hi:#06x}): expected {expected_hi:#010x}, got {:#010x}",
+                    word(3 * index + 2)
                 ));
             }
         }
@@ -543,7 +644,7 @@ void main() {
             "{} of {} conversions differ on {}:\n{}",
             failures.len(),
             2 * inputs.len(),
-            device.facts().name,
+            device.info().name,
             failures
                 .iter()
                 .take(20)

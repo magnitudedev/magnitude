@@ -6,14 +6,35 @@ export interface WindowsChildCommand {
   readonly environment: Readonly<Record<string, string | undefined>>
 }
 
-/** Overrides replace inherited Windows names regardless of their casing. */
+/** Single-code-unit uppercase fold for JS-side Windows environment deduplication (native CompareStringOrdinal remains authoritative). */
+const foldWindowsEnvironmentKey = (key: string): string => {
+  let folded = ""
+  for (const character of key) {
+    const upper = character.toUpperCase()
+    folded += upper.length === 1 ? upper : character
+  }
+  return folded
+}
+
+const collapseWindowsEnvironment = (
+  ...layers: ReadonlyArray<WindowsChildCommand["environment"]>
+): Record<string, string> => {
+  const entries = new Map<string, readonly [string, string]>()
+  for (const layer of layers) {
+    for (const [key, value] of Object.entries(layer)) {
+      const folded = foldWindowsEnvironmentKey(key)
+      entries.delete(folded)
+      if (value !== undefined) entries.set(folded, [key, value])
+    }
+  }
+  return Object.fromEntries(entries.values())
+}
+
+/** Merges and deduplicates Windows environment names regardless of their casing (later entries win). */
 export const mergeWindowsEnvironment = (
   inherited: WindowsChildCommand["environment"],
   overrides: WindowsChildCommand["environment"],
-): WindowsChildCommand["environment"] => {
-  const replaced = new Set(Object.keys(overrides).map(key => key.toUpperCase()))
-  return { ...Object.fromEntries(Object.entries(inherited).filter(([key]) => !replaced.has(key.toUpperCase()))), ...overrides }
-}
+): WindowsChildCommand["environment"] => collapseWindowsEnvironment(inherited, overrides)
 
 const text = Schema.String.pipe(Schema.filter(value => !value.includes("\0")))
 const executable = text.pipe(Schema.filter(value => win32.isAbsolute(value) && win32.parse(value).root.length > 1 && !value.includes('"')))
@@ -38,8 +59,10 @@ export const encodeWindowsCommand = (input: WindowsChildCommand) => Effect.gen(f
   const commandLine = yield* Schema.decodeUnknown(WindowsCommandLine)([command.executable, ...command.arguments].map(quote).join(" ")).pipe(
     Effect.mapError(() => new WindowsCommandInvalid({ message: "The Windows child command exceeds the native command-line limit." })),
   )
-  // The native boundary sorts using Windows ordinal comparison and rejects duplicate names.
-  const environment = yield* Schema.decodeUnknown(WindowsEnvironmentBlock)(Object.entries(command.environment).map(([key, value]) => `${key}=${value}`).join("\0") + "\0\0").pipe(
+  // Collapse case-duplicate keys here (last entry wins); the native boundary performs final
+  // ordering and deduplication with Windows' own CompareStringOrdinal.
+  const deduplicated = collapseWindowsEnvironment(command.environment)
+  const environment = yield* Schema.decodeUnknown(WindowsEnvironmentBlock)(Object.entries(deduplicated).map(([key, value]) => `${key}=${value}`).join("\0") + "\0\0").pipe(
     Effect.mapError(() => new WindowsCommandInvalid({ message: "The Windows child environment exceeds the native buffer limit." })),
   )
   return { executable: command.executable, commandLine, environment }

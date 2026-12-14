@@ -11,25 +11,22 @@ pub mod environment;
 mod inspection_progress;
 pub mod measurement;
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
-    AssessmentEnvironmentId, CatalogModel, CatalogModelSelection, CatalogModelState, CatalogModels,
-    CustomModel, CustomModelState, EffectiveModel, LocalModels, MeasurementState, ModelAssessment,
-    ModelAssessmentDomainSnapshot, ModelAssessmentEntry, ModelAssessmentEntryState,
-    ModelAssessmentSubject, ModelAssessments, ModelAssessmentsInvalidation,
-    ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure, ModelId,
-    ModelServingConfiguration, ServingProfile,
+    AssessmentEnvironmentId, ContextChoice, DrafterWithheldReason, ExploreCatalog, ExploreModel,
+    LocalModel,
+    LocalModelState, LocalModels, MeasurementState, ModelAssessment, ModelAssessmentDomainSnapshot,
+    ModelAssessmentEntry, ModelAssessmentEntryState, ModelAssessmentSubject, ModelAssessments,
+    ModelAssessmentsInvalidation, ModelAssessmentsSnapshot, ModelFailure as DomainModelFailure,
+    ModelId, ServingProfile,
 };
-use magnitude_service_models::{
-    CachedModelAssessment, ServableModelBundleKey, servable_model_bundle_key_for_bundle,
-};
+use magnitude_service_models::CachedModelAssessment;
 
 use assessor::{
-    AssessmentOutcome, AssessmentWork, AssessmentWorkKey, ModelAssessor, PreparationResult,
-    inventory_model_failure,
+    AssessmentOutcome, AssessmentWork, AssessmentWorkKey, ModelAssessor, inventory_model_failure,
 };
 use environment::AssessmentEnvironment;
 use measurement::MeasurementStatus;
@@ -39,120 +36,182 @@ use crate::device_lock::{DeviceLock, DeviceShare};
 /// Bounds one target's whole attempt: material resolution and the engine's arithmetic.
 const MODEL_ASSESSMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MODEL_ASSESSMENT_SOURCE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
-/// Concurrent targets, each holding at most one blocking-pool task of header arithmetic.
-const MAX_ASSESSMENT_CONCURRENCY: usize = 8;
+/// Maximum concurrent background assessment tasks across catalog assessment, refinish,
+/// Explore drafter fits, and custom-model enrichment.
+const MAX_BACKGROUND_ASSESSMENT_CONCURRENCY: usize = 4;
+
+/// Serializes concurrent async work per key, dropping idle gates as soon as their last holder
+/// finishes.
+pub(crate) struct KeyedGate<K> {
+    gates: tokio::sync::Mutex<std::collections::BTreeMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl<K> Default for KeyedGate<K> {
+    fn default() -> Self {
+        Self {
+            gates: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+}
+
+impl<K: Ord> KeyedGate<K> {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) async fn lock(&self, key: K) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.gates.lock().await;
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
+                gate
+            } else {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                gates.insert(key, Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+}
+
+/// A bounded key-value cache that evicts the oldest inserted entry when full.
+pub(crate) struct BoundedMap<K, V> {
+    capacity: usize,
+    next_seq: u64,
+    entries: std::collections::BTreeMap<K, (u64, V)>,
+}
+
+impl<K: Ord + Clone, V> BoundedMap<K, V> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "bounded cache capacity must be non-zero");
+        Self {
+            capacity,
+            next_seq: 0,
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(_, value)| value)
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if !self.entries.contains_key(&key) {
+            self.evict_if_full();
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(key, (seq, value)).map(|(_, old)| old)
+    }
+
+    pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &V {
+        if !self.entries.contains_key(&key) {
+            self.evict_if_full();
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.entries.insert(key.clone(), (seq, make()));
+        }
+        &self.entries.get(&key).expect("entry just inserted").1
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        self.entries.remove(key).map(|(_, value)| value)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn evict_if_full(&mut self) {
+        if self.entries.len() < self.capacity {
+            return;
+        }
+        if let Some(oldest) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (seq, _))| *seq)
+            .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+}
 
 struct AssessmentTarget {
     entry: ModelAssessmentEntry,
     key: AssessmentWorkKey,
     work: Option<AssessmentWork>,
+    drafter_withheld_reason: Option<DrafterWithheldReason>,
+    context_choice: ContextChoice,
 }
 
-/// One preparation per bundle on one structure, shared by every profile, source slice and
-/// environment that names it: a preparation reads only the structure, and nothing of it the
-/// records price (`AssessmentEnvironment::structure_id`), so no record prepares a bundle again.
-#[derive(Default)]
-struct PreparationCoordinator {
-    cells: Mutex<
-        std::collections::BTreeMap<
-            (Arc<str>, ServableModelBundleKey),
-            Weak<tokio::sync::OnceCell<PreparationResult>>,
-        >,
-    >,
-}
-
-impl PreparationCoordinator {
-    fn prepare(
-        &self,
-        environment: &AssessmentEnvironment,
-        configuration: &ModelServingConfiguration,
-    ) -> Arc<tokio::sync::OnceCell<PreparationResult>> {
-        let key = (
-            Arc::clone(&environment.structure_id),
-            servable_model_bundle_key_for_bundle(&configuration.bundle),
-        );
-        let mut cells = self.cells.lock().expect("preparation cells lock poisoned");
-        cells.retain(|_, cell| cell.strong_count() > 0);
-        if let Some(cell) = cells.get(&key).and_then(Weak::upgrade) {
-            return cell;
-        }
-        let cell = Arc::new(tokio::sync::OnceCell::new());
-        cells.insert(key, Arc::downgrade(&cell));
-        cell
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum AssessmentDomain {
-    Catalog,
-    Custom,
-}
-
-fn catalog_candidates(models: Vec<CatalogModel>) -> Vec<(ModelAssessmentSubject, ServingProfile)> {
-    models
-        .into_iter()
-        .filter_map(|model| {
-            let (selection, profile) = match model.local_state {
-                CatalogModelState::NotInstalled => {
-                    (CatalogModelSelection::Desired, model.desired.profile)
-                }
-                CatalogModelState::Installed {
-                    effective: EffectiveModel::Ready { model },
-                    ..
-                } => (CatalogModelSelection::Effective, model.profile),
-                CatalogModelState::Installed {
-                    effective: EffectiveModel::Unavailable { .. },
-                    ..
-                } => return None,
-            };
-            Some((
-                ModelAssessmentSubject::Catalog {
-                    model_id: model.id,
-                    selection,
-                },
-                profile,
-            ))
-        })
-        .collect()
-}
-
-fn custom_candidates(
-    models: Vec<CustomModel>,
+/// Every model to assess: all ready local models plus all not-yet-installed Explore models.
+fn model_candidates(
+    local_models: Vec<LocalModel>,
+    hidden_models: Vec<LocalModel>,
+    explore_models: Vec<ExploreModel>,
 ) -> Vec<(ModelAssessmentSubject, ServingProfile)> {
-    models
-        .into_iter()
-        .filter_map(|model| {
-            let CustomModelState::Ready { model: ready, .. } = model.state else {
-                return None;
-            };
-            Some((
-                ModelAssessmentSubject::Custom {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut candidates = Vec::new();
+    for model in &hidden_models {
+        seen.insert(model.model_id.clone());
+    }
+    for model in local_models {
+        seen.insert(model.model_id.clone());
+        if let LocalModelState::Ready { model: ready, .. } = model.state {
+            candidates.push((
+                ModelAssessmentSubject {
                     model_id: model.model_id,
                 },
                 ready.profile,
-            ))
-        })
-        .collect()
+            ));
+        }
+    }
+    for explore in explore_models {
+        if seen.insert(explore.id.clone()) {
+            candidates.push((
+                ModelAssessmentSubject {
+                    model_id: explore.id,
+                },
+                explore.desired.profile,
+            ));
+        }
+    }
+    candidates
 }
 
 struct AssessmentPoolCurrent {
     snapshot: ModelAssessmentsSnapshot,
     entry_keys: std::collections::BTreeMap<ModelAssessmentSubject, AssessmentWorkKey>,
+    entry_withheld:
+        std::collections::BTreeMap<ModelAssessmentSubject, Option<DrafterWithheldReason>>,
+    entry_context_choices: std::collections::BTreeMap<ModelAssessmentSubject, ContextChoice>,
     /// The work of every key an entry references, with its preparation: a new environment
     /// finishes each assessed model again from it.
     works: std::collections::BTreeMap<AssessmentWorkKey, AssessmentWork>,
     revalidating: std::collections::BTreeSet<ModelAssessmentSubject>,
-    /// Sources whose last read failed. A failed read is the model inventory's failure, which the
-    /// catalog reports from the same listing; the pool keeps the slice it has and reads again.
-    failed_reads: std::collections::BTreeSet<AssessmentDomain>,
+    read_failed: bool,
 }
 
 /// The entry state of a model with `assessment` as its verdict.
-fn assessed_state(assessment: &CachedModelAssessment) -> ModelAssessmentEntryState {
+fn assessed_state(
+    assessment: &CachedModelAssessment,
+    drafter_withheld_reason: Option<DrafterWithheldReason>,
+    context_choice: ContextChoice,
+) -> ModelAssessmentEntryState {
     ModelAssessmentEntryState::Assessed {
         capabilities: assessment.capabilities.clone(),
         template_fingerprint: assessment.template_fingerprint.clone(),
         fingerprint: assessment.fingerprint.clone(),
+        drafter_withheld: drafter_withheld_reason.is_some(),
+        context_choice,
+        drafter_withheld_reason,
         profiles: vec![assessment.profile.clone()],
     }
 }
@@ -165,35 +224,23 @@ fn assessment_domain_entries(domain: &ModelAssessmentDomainSnapshot) -> &[ModelA
 }
 
 impl AssessmentPoolCurrent {
-    fn domains(&self) -> [&ModelAssessmentDomainSnapshot; 2] {
-        [&self.snapshot.catalog, &self.snapshot.custom]
-    }
-
-    fn domain(&self, domain: AssessmentDomain) -> &ModelAssessmentDomainSnapshot {
-        match domain {
-            AssessmentDomain::Catalog => &self.snapshot.catalog,
-            AssessmentDomain::Custom => &self.snapshot.custom,
-        }
-    }
-
-    fn domain_mut(&mut self, domain: AssessmentDomain) -> &mut ModelAssessmentDomainSnapshot {
-        match domain {
-            AssessmentDomain::Catalog => &mut self.snapshot.catalog,
-            AssessmentDomain::Custom => &mut self.snapshot.custom,
-        }
-    }
-
     fn retained_terminal_states(
         &self,
-    ) -> std::collections::BTreeMap<AssessmentWorkKey, ModelAssessmentEntryState> {
-        self.domains()
-            .into_iter()
-            .flat_map(assessment_domain_entries)
+    ) -> std::collections::BTreeMap<
+        (AssessmentWorkKey, Option<DrafterWithheldReason>),
+        ModelAssessmentEntryState,
+    > {
+        assessment_domain_entries(&self.snapshot.models)
+            .iter()
             .filter(|entry| !self.revalidating.contains(&entry.subject))
             .filter_map(|entry| {
-                self.entry_keys
+                let key = self.entry_keys.get(&entry.subject)?;
+                let withheld = self
+                    .entry_withheld
                     .get(&entry.subject)
-                    .map(|key| (key.clone(), entry.state.clone()))
+                    .copied()
+                    .flatten();
+                Some(((key.clone(), withheld), entry.state.clone()))
             })
             .filter(|(_, state)| {
                 matches!(
@@ -204,18 +251,26 @@ impl AssessmentPoolCurrent {
             .collect()
     }
 
-    fn replace_domain(
-        &mut self,
-        domain: AssessmentDomain,
-        source_revision: u64,
-        targets: &[AssessmentTarget],
-    ) -> bool {
+    fn replace_models(&mut self, source_revision: u64, targets: &[AssessmentTarget]) -> bool {
         let retained = self.retained_terminal_states();
         let work_by_entry = targets
             .iter()
             .map(|target| (target.entry.subject.clone(), target.key.clone()))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let previous_results = assessment_domain_entries(self.domain(domain))
+        let withheld_by_entry = targets
+            .iter()
+            .map(|target| {
+                (
+                    target.entry.subject.clone(),
+                    target.drafter_withheld_reason,
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let context_choices_by_entry = targets
+            .iter()
+            .map(|target| (target.entry.subject.clone(), target.context_choice))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let previous_results = assessment_domain_entries(&self.snapshot.models)
             .iter()
             .filter(|entry| matches!(entry.state, ModelAssessmentEntryState::Assessed { .. }))
             .map(|entry| (entry.subject.clone(), entry.state.clone()))
@@ -225,7 +280,9 @@ impl AssessmentPoolCurrent {
             .iter()
             .map(|target| {
                 let mut entry = target.entry.clone();
-                if let Some(state) = retained.get(&target.key) {
+                if let Some(state) =
+                    retained.get(&(target.key.clone(), target.drafter_withheld_reason))
+                {
                     entry.state = state.clone();
                 } else if matches!(entry.state, ModelAssessmentEntryState::Assessing)
                     && let Some(state) = previous_results.get(&entry.subject)
@@ -240,28 +297,17 @@ impl AssessmentPoolCurrent {
             source_revision,
             entries,
         };
-        let previous = self.domain(domain);
-        let old_subjects = assessment_domain_entries(previous)
-            .iter()
-            .map(|entry| entry.subject.clone())
-            .collect::<Vec<_>>();
-        let old_work = old_subjects
-            .iter()
-            .filter_map(|subject| {
-                self.entry_keys
-                    .get(subject)
-                    .map(|key| (subject.clone(), key.clone()))
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        if previous == &next && old_work == work_by_entry {
+        if self.snapshot.models == next
+            && self.entry_keys == work_by_entry
+            && self.entry_withheld == withheld_by_entry
+            && self.entry_context_choices == context_choices_by_entry
+        {
             return false;
         }
-        for subject in old_subjects {
-            self.entry_keys.remove(&subject);
-            self.revalidating.remove(&subject);
-        }
-        self.entry_keys.extend(work_by_entry);
-        self.revalidating.extend(revalidating);
+        self.entry_keys = work_by_entry;
+        self.entry_withheld = withheld_by_entry;
+        self.entry_context_choices = context_choices_by_entry;
+        self.revalidating = revalidating;
         for target in targets {
             if let Some(work) = &target.work {
                 self.works
@@ -270,7 +316,7 @@ impl AssessmentPoolCurrent {
             }
         }
         self.retain_referenced_works();
-        *self.domain_mut(domain) = next;
+        self.snapshot.models = next;
         true
     }
 
@@ -282,12 +328,9 @@ impl AssessmentPoolCurrent {
         self.works.retain(|key, _| referenced.contains(key));
     }
 
-    /// The keys of the entries assessed now, whose results a new environment replaces in one
-    /// revision.
     fn assessed_keys(&self) -> std::collections::BTreeSet<AssessmentWorkKey> {
-        self.domains()
-            .into_iter()
-            .flat_map(assessment_domain_entries)
+        assessment_domain_entries(&self.snapshot.models)
+            .iter()
             .filter(|entry| {
                 matches!(entry.state, ModelAssessmentEntryState::Assessed { .. })
                     && !self.revalidating.contains(&entry.subject)
@@ -296,9 +339,6 @@ impl AssessmentPoolCurrent {
             .collect()
     }
 
-    /// Move every entry not assessed now to its work in a new environment (`rekeyed`, by old
-    /// key): its old work's outcome no longer applies. Its visible state is unchanged, so this
-    /// publishes nothing.
     fn rekey_unassessed(
         &mut self,
         rekeyed: &std::collections::BTreeMap<AssessmentWorkKey, AssessmentWork>,
@@ -321,10 +361,6 @@ impl AssessmentPoolCurrent {
         self.retain_referenced_works();
     }
 
-    /// Replace every assessed entry's result with its result in `environment` (`outcomes`, the
-    /// finishes of its work there, whose key `rekeyed` maps its old key to), with the snapshot's
-    /// environment and measurement state, all as one change. No entry is seen passing through
-    /// `Assessing`.
     fn republish(
         &mut self,
         environment: &AssessmentEnvironmentId,
@@ -332,144 +368,138 @@ impl AssessmentPoolCurrent {
         rekeyed: &std::collections::BTreeMap<AssessmentWorkKey, AssessmentWorkKey>,
         outcomes: &[AssessmentOutcome],
     ) -> AppliedAssessmentOutcome {
-        for (domain_kind, subject) in self
-            .domains()
-            .into_iter()
-            .zip([AssessmentDomain::Catalog, AssessmentDomain::Custom])
-            .flat_map(|(domain, kind)| {
-                assessment_domain_entries(domain)
-                    .iter()
-                    .map(move |entry| (kind, entry.subject.clone()))
-            })
-            .collect::<Vec<_>>()
+        let mut outcomes_by_key = std::collections::HashMap::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            outcomes_by_key.entry(&outcome.key).or_insert(outcome);
+        }
+        let mut applied = AppliedAssessmentOutcome::default();
+        if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &mut self.snapshot.models
         {
-            let Some(key) = self
-                .entry_keys
-                .get(&subject)
-                .and_then(|key| rekeyed.get(key))
-            else {
-                continue;
-            };
-            self.entry_keys.insert(subject.clone(), key.clone());
-            if let ModelAssessmentDomainSnapshot::Available { entries, .. } =
-                self.domain_mut(domain_kind)
-            {
-                for entry in entries.iter_mut().filter(|entry| entry.subject == subject) {
+            for entry in entries.iter_mut() {
+                let Some(entry_key) = self.entry_keys.get_mut(&entry.subject) else {
+                    continue;
+                };
+                if let Some(next_key) = rekeyed.get(&*entry_key) {
+                    *entry_key = next_key.clone();
                     entry.state = ModelAssessmentEntryState::Assessing;
+                }
+                if let Some(outcome) = outcomes_by_key.get(&*entry_key)
+                    && (matches!(entry.state, ModelAssessmentEntryState::Assessing)
+                        || self.revalidating.remove(&entry.subject))
+                {
+                    let withheld = self
+                        .entry_withheld
+                        .get(&entry.subject)
+                        .copied()
+                        .flatten();
+                    let context_choice = self
+                        .entry_context_choices
+                        .get(&entry.subject)
+                        .copied()
+                        .unwrap_or(ContextChoice::Auto);
+                    apply_entry_outcome(entry, outcome, withheld, context_choice, &mut applied);
                 }
             }
         }
         self.retain_referenced_works();
-        let mut applied = AppliedAssessmentOutcome::default();
-        for outcome in outcomes {
-            let mut one = self.apply_outcome(outcome);
-            applied
-                .dropped_catalog_models
-                .append(&mut one.dropped_catalog_models);
-        }
         applied.changed = true;
         self.snapshot.environment_id = environment.clone();
         self.snapshot.measurement = measurement;
         applied
     }
 
-    fn set_domain_pending(&mut self, domain: AssessmentDomain, source_revision: u64) -> bool {
+    fn set_models_pending(&mut self, source_revision: u64) -> bool {
         let next = ModelAssessmentDomainSnapshot::Pending { source_revision };
-        let previous = self.domain(domain);
-        if previous == &next {
+        if self.snapshot.models == next {
             return false;
         }
-        let old_subjects = assessment_domain_entries(previous)
-            .iter()
-            .map(|entry| entry.subject.clone())
-            .collect::<Vec<_>>();
-        for subject in old_subjects {
-            self.entry_keys.remove(&subject);
-            self.revalidating.remove(&subject);
-        }
+        self.entry_keys.clear();
+        self.entry_withheld.clear();
+        self.entry_context_choices.clear();
+        self.revalidating.clear();
         self.retain_referenced_works();
-        *self.domain_mut(domain) = next;
+        self.snapshot.models = next;
         true
     }
 
-    /// Whether every slice is read and no entry is being assessed.
     fn settled(&self) -> bool {
-        self.domains().into_iter().all(|domain| {
-            matches!(domain, ModelAssessmentDomainSnapshot::Available { .. })
-                && assessment_domain_entries(domain)
-                    .iter()
-                    .all(|entry| !self.awaits_outcome(entry))
-        })
+        matches!(
+            &self.snapshot.models,
+            ModelAssessmentDomainSnapshot::Available { .. }
+        ) && assessment_domain_entries(&self.snapshot.models)
+            .iter()
+            .all(|entry| !self.awaits_outcome(entry))
     }
 
-    /// Whether `entry` waits on its work's outcome: it is assessing, or shows its previous
-    /// result while its new work is assessed.
     fn awaits_outcome(&self, entry: &ModelAssessmentEntry) -> bool {
         matches!(entry.state, ModelAssessmentEntryState::Assessing)
             || self.revalidating.contains(&entry.subject)
     }
 
-    fn references_assessing(&self, key: &AssessmentWorkKey) -> bool {
-        self.domains().into_iter().any(|domain| {
-            assessment_domain_entries(domain).iter().any(|entry| {
-                self.entry_keys.get(&entry.subject) == Some(key) && self.awaits_outcome(entry)
-            })
-        })
+    fn assessing_keys(&self) -> std::collections::HashSet<AssessmentWorkKey> {
+        assessment_domain_entries(&self.snapshot.models)
+            .iter()
+            .filter(|entry| self.awaits_outcome(entry))
+            .filter_map(|entry| self.entry_keys.get(&entry.subject).cloned())
+            .collect()
     }
 
+    fn dropped_keys(&self) -> std::collections::BTreeMap<ModelAssessmentSubject, AssessmentWorkKey> {
+        assessment_domain_entries(&self.snapshot.models)
+            .iter()
+            .filter(|entry| matches!(entry.state, ModelAssessmentEntryState::Dropped))
+            .filter_map(|entry| {
+                self.entry_keys
+                    .get(&entry.subject)
+                    .map(|key| (entry.subject.clone(), key.clone()))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn references_assessing(&self, key: &AssessmentWorkKey) -> bool {
+        assessment_domain_entries(&self.snapshot.models)
+            .iter()
+            .any(|entry| {
+                self.entry_keys.get(&entry.subject) == Some(key) && self.awaits_outcome(entry)
+            })
+    }
+
+    #[cfg(test)]
     fn references_dropped(
         &self,
         subject: &ModelAssessmentSubject,
         key: &AssessmentWorkKey,
     ) -> bool {
         self.entry_keys.get(subject) == Some(key)
-            && self.domains().into_iter().any(|domain| {
-                assessment_domain_entries(domain).iter().any(|entry| {
+            && assessment_domain_entries(&self.snapshot.models)
+                .iter()
+                .any(|entry| {
                     &entry.subject == subject
                         && matches!(entry.state, ModelAssessmentEntryState::Dropped)
                 })
-            })
     }
 
     fn apply_outcome(&mut self, outcome: &AssessmentOutcome) -> AppliedAssessmentOutcome {
         let mut applied = AppliedAssessmentOutcome::default();
-        for (domain_kind, domain) in [
-            (AssessmentDomain::Catalog, &mut self.snapshot.catalog),
-            (AssessmentDomain::Custom, &mut self.snapshot.custom),
-        ] {
-            let ModelAssessmentDomainSnapshot::Available { entries, .. } = domain else {
-                continue;
-            };
+        if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &mut self.snapshot.models
+        {
             for entry in entries.iter_mut() {
                 if self.entry_keys.get(&entry.subject) == Some(&outcome.key)
                     && (matches!(entry.state, ModelAssessmentEntryState::Assessing)
                         || self.revalidating.remove(&entry.subject))
                 {
-                    let catalog = matches!(domain_kind, AssessmentDomain::Catalog);
-                    let dropped = match &outcome.result {
-                        // A catalog model the engine cannot execute is a release defect,
-                        // never a verdict.
-                        Ok(CachedModelAssessment {
-                            profile: ModelAssessment::Unsupported { detail, .. },
-                            ..
-                        }) if catalog => Some(DomainModelFailure {
-                            code: "unsupported".to_owned(),
-                            message: detail.clone(),
-                            retryable: false,
-                        }),
-                        Ok(_) => None,
-                        Err(failure) => Some(failure.clone()),
-                    };
-                    entry.state = match (&outcome.result, &dropped) {
-                        (Ok(assessment), None) => assessed_state(assessment),
-                        _ => ModelAssessmentEntryState::Dropped,
-                    };
-                    applied.changed = true;
-                    if let (true, Some(failure)) = (catalog, dropped) {
-                        applied
-                            .dropped_catalog_models
-                            .push((entry.subject.model_id().clone(), failure));
-                    }
+                    let withheld = self
+                        .entry_withheld
+                        .get(&entry.subject)
+                        .copied()
+                        .flatten();
+                    let context_choice = self
+                        .entry_context_choices
+                        .get(&entry.subject)
+                        .copied()
+                        .unwrap_or(ContextChoice::Auto);
+                    apply_entry_outcome(entry, outcome, withheld, context_choice, &mut applied);
                 }
             }
         }
@@ -477,22 +507,41 @@ impl AssessmentPoolCurrent {
     }
 }
 
+fn apply_entry_outcome(
+    entry: &mut ModelAssessmentEntry,
+    outcome: &AssessmentOutcome,
+    drafter_withheld_reason: Option<DrafterWithheldReason>,
+    context_choice: ContextChoice,
+    applied: &mut AppliedAssessmentOutcome,
+) {
+    match &outcome.result {
+        Ok(assessment) => {
+            entry.state = assessed_state(assessment, drafter_withheld_reason, context_choice);
+        }
+        Err(failure) => {
+            entry.state = ModelAssessmentEntryState::Dropped;
+            applied
+                .dropped_models
+                .push((entry.subject.model_id().clone(), failure.clone()));
+        }
+    }
+    applied.changed = true;
+}
+
 #[derive(Default)]
 struct AppliedAssessmentOutcome {
     changed: bool,
-    /// Each dropped catalog model with its failure.
-    dropped_catalog_models: Vec<(ModelId, DomainModelFailure)>,
+    dropped_models: Vec<(ModelId, DomainModelFailure)>,
 }
 
 pub struct ManagedModelAssessments {
     assessor: Arc<ModelAssessor>,
-    catalog: Arc<dyn CatalogModels>,
+    explore: Arc<dyn ExploreCatalog>,
     local: Arc<dyn LocalModels>,
     current: std::sync::RwLock<AssessmentPoolCurrent>,
-    changes: tokio::sync::broadcast::Sender<ModelAssessmentsInvalidation>,
+    changes: tokio::sync::watch::Sender<u64>,
     active: Mutex<ActiveAssessments>,
-    preparations: PreparationCoordinator,
-    concurrency: Arc<tokio::sync::Semaphore>,
+    owner_task: Mutex<Option<magnitude_service_utils::owner::Owner>>,
     host: HostDevice,
 }
 
@@ -553,6 +602,7 @@ struct ActiveAssessment {
 struct ActiveAssessments {
     next_id: u64,
     entries: std::collections::BTreeMap<AssessmentWorkKey, ActiveAssessment>,
+    refinish_task: Option<magnitude_service_utils::owner::Owner>,
 }
 
 impl ActiveAssessments {
@@ -560,6 +610,13 @@ impl ActiveAssessments {
         Self {
             next_id: 1,
             entries: std::collections::BTreeMap::new(),
+            refinish_task: None,
+        }
+    }
+
+    fn replace_refinish(&mut self, task: magnitude_service_utils::owner::Owner) {
+        if let Some(previous) = self.refinish_task.replace(task) {
+            previous.abort();
         }
     }
 
@@ -610,41 +667,55 @@ impl ManagedModelAssessments {
     /// read.
     pub fn start(
         assessor: Arc<ModelAssessor>,
-        catalog: Arc<dyn CatalogModels>,
+        explore: Arc<dyn ExploreCatalog>,
         local: Arc<dyn LocalModels>,
         measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
         host: HostDevice,
     ) -> Arc<Self> {
-        let (changes, _) = tokio::sync::broadcast::channel(64);
-        let concurrency = assessment_concurrency();
+        let (changes, _) = tokio::sync::watch::channel(0);
         let environment_id = assessor.environment().id.clone();
         let state = measurement.borrow().state.clone();
         let service = Arc::new(Self {
             assessor,
-            catalog,
+            explore,
             local,
             current: std::sync::RwLock::new(AssessmentPoolCurrent {
                 snapshot: ModelAssessmentsSnapshot {
                     revision: 0,
                     environment_id,
-                    catalog: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
-                    custom: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+                    models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
                     measurement: state,
                 },
                 entry_keys: std::collections::BTreeMap::new(),
+                entry_withheld: std::collections::BTreeMap::new(),
+                entry_context_choices: std::collections::BTreeMap::new(),
                 works: std::collections::BTreeMap::new(),
                 revalidating: std::collections::BTreeSet::new(),
-                failed_reads: std::collections::BTreeSet::new(),
+                read_failed: false,
             }),
             changes,
             active: Mutex::new(ActiveAssessments::new()),
-            preparations: PreparationCoordinator::default(),
-            concurrency: Arc::new(tokio::sync::Semaphore::new(concurrency)),
+            owner_task: Mutex::new(None),
             host,
         });
         let owner = Arc::clone(&service);
-        magnitude_service_utils::owner::spawn("the assessment pool", async move { owner.run(measurement).await });
+        let task = magnitude_service_utils::owner::spawn("the assessment pool", async move { owner.run(measurement).await });
+        *service.owner_task.lock().expect("assessment owner lock poisoned") = Some(task);
         service
+    }
+
+    /// Stop the assessment pool and cancel all in-flight assessment tasks.
+    pub fn shutdown(&self) {
+        if let Some(task) = self.owner_task.lock().expect("assessment owner lock poisoned").take() {
+            task.abort();
+        }
+        let mut active = self.active.lock().expect("active assessments lock poisoned");
+        active.cancel_unreferenced(&std::collections::BTreeSet::new());
+        if let Some(refinish) = active.refinish_task.take() {
+            refinish.abort();
+        }
+        drop(active);
+        self.assessor.release_caches();
     }
 
     fn publish(&self, mutate: impl FnOnce(&mut AssessmentPoolCurrent) -> bool) -> bool {
@@ -652,34 +723,37 @@ impl ManagedModelAssessments {
             .current
             .write()
             .expect("assessment state lock poisoned");
+        let was_settled = current.settled();
         if !mutate(&mut current) {
             return false;
         }
         current.snapshot.revision = current.snapshot.revision.saturating_add(1);
         let revision = current.snapshot.revision;
+        let now_settled = current.settled();
         self.host.observe(&current);
         drop(current);
-        let _ = self.changes.send(ModelAssessmentsInvalidation { revision });
+        if !was_settled && now_settled {
+            self.assessor.release_caches();
+        }
+        self.changes.send_replace(revision);
         true
     }
 
     fn target_entry(
         &self,
-        domain: AssessmentDomain,
         subject: ModelAssessmentSubject,
         profile: ServingProfile,
+        dropped: &std::collections::BTreeMap<ModelAssessmentSubject, AssessmentWorkKey>,
     ) -> AssessmentTarget {
-        // A target that cannot be resolved has no environment to be assessed in.
+        let drafter_withheld_reason = self
+            .assessor
+            .model_drafter_withheld_reason(subject.model_id());
+        let context_choice = self.assessor.model_context_choice(subject.model_id());
         let unresolved_key = AssessmentWorkKey(
             serde_json::to_string(&(&subject, &profile, "unresolved"))
                 .expect("assessment target identity is serializable"),
         );
-        if self
-            .current
-            .read()
-            .expect("assessment state lock poisoned")
-            .references_dropped(&subject, &unresolved_key)
-        {
+        if dropped.get(&subject) == Some(&unresolved_key) {
             return AssessmentTarget {
                 entry: ModelAssessmentEntry {
                     subject,
@@ -687,30 +761,35 @@ impl ManagedModelAssessments {
                 },
                 key: unresolved_key,
                 work: None,
+                drafter_withheld_reason,
+                context_choice,
             };
         }
-        // A configuration that depends on a drafter fit not worked out yet is a placeholder: it
-        // is assessed once the fit is known, and meanwhile reported as assessing, never as a
-        // verdict that refuses its download or its load.
-        if self.assessor.awaits_catalog_drafter_fit(&subject) {
+        if self.assessor.awaits_drafter_fit(&subject) {
             return AssessmentTarget {
                 key: AssessmentWorkKey(
-                    serde_json::to_string(&(&subject, &profile, "awaiting catalog drafter fit"))
-                        .expect("assessment target identity is serializable"),
+                    serde_json::to_string(&(
+                        &subject,
+                        &profile,
+                        context_choice,
+                        "awaiting drafter fit",
+                    ))
+                    .expect("assessment target identity is serializable"),
                 ),
                 entry: ModelAssessmentEntry {
                     subject,
                     state: ModelAssessmentEntryState::Assessing,
                 },
                 work: None,
+                drafter_withheld_reason,
+                context_choice,
             };
         }
         let environment = self.assessor.environment();
         match self.assessor.configuration_for(&subject) {
             Ok(configuration) => {
-                let preparation = self.preparations.prepare(&environment, &configuration);
                 let work =
-                    ModelAssessor::work_for(&environment, configuration, profile, preparation);
+                    ModelAssessor::work_for(&environment, configuration, profile, context_choice);
                 AssessmentTarget {
                     entry: ModelAssessmentEntry {
                         subject,
@@ -718,35 +797,35 @@ impl ManagedModelAssessments {
                     },
                     key: work.key.clone(),
                     work: Some(work),
+                    drafter_withheld_reason,
+                    context_choice,
                 }
             }
-            // A custom model the service refuses to serve (its family is withheld) has an
-            // unsupported verdict with the refusal's reasons, and is never assessed.
-            Err(InventoryError::ModelUnsupported { message, reasons })
-                if matches!(domain, AssessmentDomain::Custom) =>
-            {
-                AssessmentTarget {
-                    key: AssessmentWorkKey(
-                        serde_json::to_string(&(&subject, &profile, "refused"))
-                            .expect("assessment target identity is serializable"),
+            Err(InventoryError::ModelUnsupported { message, reasons }) => AssessmentTarget {
+                key: AssessmentWorkKey(
+                    serde_json::to_string(&(&subject, &profile, "refused"))
+                        .expect("assessment target identity is serializable"),
+                ),
+                entry: ModelAssessmentEntry {
+                    subject,
+                    state: assessed_state(
+                        &assessor::refused_assessment(reasons, message),
+                        None,
+                        context_choice,
                     ),
-                    entry: ModelAssessmentEntry {
-                        subject,
-                        state: assessed_state(&assessor::refused_assessment(reasons, message)),
-                    },
-                    work: None,
-                }
-            }
+                },
+                work: None,
+                drafter_withheld_reason: None,
+                context_choice,
+            },
             Err(error) => {
                 let failure = inventory_model_failure(error);
-                if matches!(domain, AssessmentDomain::Catalog) {
-                    tracing::error!(
-                        model.id = %subject.model_id().as_str(),
-                        failure.code = %failure.code,
-                        failure.message = %failure.message,
-                        "catalog model assessment dropped"
-                    );
-                }
+                tracing::warn!(
+                    model.id = %subject.model_id().as_str(),
+                    failure.code = %failure.code,
+                    failure.message = %failure.message,
+                    "model assessment dropped"
+                );
                 AssessmentTarget {
                     entry: ModelAssessmentEntry {
                         subject,
@@ -754,83 +833,66 @@ impl ManagedModelAssessments {
                     },
                     key: unresolved_key,
                     work: None,
+                    drafter_withheld_reason,
+                    context_choice,
                 }
             }
         }
     }
 
-    async fn reconcile_catalog(self: &Arc<Self>) -> Result<(), InventoryError> {
-        let source = self.catalog.list_catalog().await?;
-        let targets = catalog_candidates(source.models)
-            .into_iter()
-            .map(|(subject, profile)| {
-                self.target_entry(AssessmentDomain::Catalog, subject, profile)
-            })
-            .collect::<Vec<_>>();
-        self.replace_domain(AssessmentDomain::Catalog, source.revision, targets);
-        Ok(())
-    }
-
-    async fn reconcile_custom(self: &Arc<Self>) -> Result<(), InventoryError> {
-        let source = self.local.list_local().await?;
-        if !source.reconciliation_complete {
-            self.publish(|current| {
-                current.set_domain_pending(AssessmentDomain::Custom, source.revision)
-            });
+    async fn reconcile_models(self: &Arc<Self>) -> Result<(), InventoryError> {
+        let local = self.local.list_local().await?;
+        if !local.reconciliation_complete {
+            self.publish(|current| current.set_models_pending(local.revision));
             self.cancel_unreferenced();
             return Ok(());
         }
-        let targets = custom_candidates(source.models)
+        let explore = self.explore.explore().await?;
+        let dropped = self
+            .current
+            .read()
+            .expect("assessment state lock poisoned")
+            .dropped_keys();
+        let targets = model_candidates(local.models, local.hidden, explore.models)
             .into_iter()
-            .map(|(subject, profile)| {
-                self.target_entry(AssessmentDomain::Custom, subject, profile)
-            })
+            .map(|(subject, profile)| self.target_entry(subject, profile, &dropped))
             .collect::<Vec<_>>();
-        self.replace_domain(AssessmentDomain::Custom, source.revision, targets);
+        let work = targets
+            .iter()
+            .filter_map(|target| target.work.clone())
+            .collect::<Vec<_>>();
+        self.publish(|current| current.replace_models(local.revision, &targets));
+        self.cancel_unreferenced();
+        self.schedule(work);
         Ok(())
     }
 
-    /// Read one source and reconcile its slice. A failed read keeps the slice as it is and marks
-    /// the source for the next retry.
-    async fn read_source(self: &Arc<Self>, domain: AssessmentDomain) {
-        let read = match domain {
-            AssessmentDomain::Catalog => self.reconcile_catalog().await,
-            AssessmentDomain::Custom => self.reconcile_custom().await,
-        };
+    async fn read_source(self: &Arc<Self>) {
+        let read = self.reconcile_models().await;
         let mut current = self
             .current
             .write()
             .expect("assessment state lock poisoned");
         match read {
-            Ok(()) => {
-                current.failed_reads.remove(&domain);
-            }
+            Ok(()) => current.read_failed = false,
             Err(error) => {
-                tracing::warn!(?domain, %error, "model assessment source read failed");
-                current.failed_reads.insert(domain);
+                tracing::warn!(%error, "model assessment source read failed");
+                current.read_failed = true;
             }
         }
     }
 
-    fn replace_domain(
-        self: &Arc<Self>,
-        domain: AssessmentDomain,
-        source_revision: u64,
-        targets: Vec<AssessmentTarget>,
-    ) {
-        let work = targets
-            .iter()
-            .filter_map(|target| target.work.clone())
-            .collect::<Vec<_>>();
-        self.publish(|current| current.replace_domain(domain, source_revision, &targets));
-        self.cancel_unreferenced();
-        self.schedule(work);
-    }
-
     fn schedule(self: &Arc<Self>, work: Vec<AssessmentWork>) {
+        if work.is_empty() {
+            return;
+        }
+        let assessing = self
+            .current
+            .read()
+            .expect("assessment state lock poisoned")
+            .assessing_keys();
         for item in work {
-            let current = self.current.read().expect("assessment state lock poisoned");
-            if !current.references_assessing(&item.key) {
+            if !assessing.contains(&item.key) {
                 continue;
             }
             let mut active = self.active.lock().expect("assessment owner lock poisoned");
@@ -838,7 +900,6 @@ impl ManagedModelAssessments {
                 continue;
             };
             drop(active);
-            drop(current);
             let service = Arc::clone(self);
             let task_key = item.key.clone();
             let runner_key = task_key.clone();
@@ -859,10 +920,16 @@ impl ManagedModelAssessments {
         }
     }
 
-    /// One attempt at `item` within the pool's concurrency and the target deadline, sharing the
-    /// host's device where it is measured; `None` when the pool is closing.
+    /// One attempt at `item` within the shared background concurrency cap and the target
+    /// deadline, sharing the host's device where it is measured; `None` when the pool is closing.
     async fn attempt(&self, item: AssessmentWork) -> Option<AssessmentOutcome> {
-        let _permit = Arc::clone(&self.concurrency).acquire_owned().await.ok()?;
+        let _permit = self.assessor.acquire_background_permit().await?;
+        self.run_attempt(item).await
+    }
+
+    /// Execute one assessment attempt (after admission / concurrency control), sharing the host's
+    /// device where it is measured.
+    async fn run_attempt(&self, item: AssessmentWork) -> Option<AssessmentOutcome> {
         let _share = self.host.share().await;
         let key = item.key.clone();
         Some(
@@ -910,7 +977,10 @@ impl ManagedModelAssessments {
         measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
     ) {
         let (rekeyed, assessed) = {
-            let current = self.current.read().expect("assessment state lock poisoned");
+            let mut current = self
+                .current
+                .write()
+                .expect("assessment state lock poisoned");
             let rekeyed = current
                 .works
                 .iter()
@@ -919,30 +989,27 @@ impl ManagedModelAssessments {
                         &environment,
                         work.configuration.clone(),
                         work.profile.profile.clone(),
-                        self.preparations.prepare(&environment, &work.configuration),
+                        work.profile.context_choice,
                     );
                     (key.clone(), next)
                 })
                 .collect::<std::collections::BTreeMap<_, _>>();
-            (rekeyed, current.assessed_keys())
+            let assessed = current.assessed_keys();
+            current.rekey_unassessed(&rekeyed, &assessed);
+            (rekeyed, assessed)
         };
-        self.current
-            .write()
-            .expect("assessment state lock poisoned")
-            .rekey_unassessed(&rekeyed, &assessed);
         self.cancel_unreferenced();
-        self.schedule(
-            rekeyed
-                .iter()
-                .filter(|(old, _)| !assessed.contains(*old))
-                .map(|(_, work)| work.clone())
-                .collect(),
-        );
+        let unassessed = rekeyed
+            .iter()
+            .filter(|(old, _)| !assessed.contains(*old))
+            .map(|(_, work)| work.clone())
+            .collect();
         let refinished = rekeyed
             .into_iter()
             .filter(|(old, _)| assessed.contains(old))
             .collect::<std::collections::BTreeMap<_, _>>();
         self.refinish(environment, refinished, measurement);
+        self.schedule(unassessed);
     }
 
     /// Finish each assessed model's work in `environment` again (`refinished`, by the key its
@@ -956,13 +1023,18 @@ impl ManagedModelAssessments {
         measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
     ) {
         let service = Arc::clone(self);
-        magnitude_service_utils::owner::spawn("an assessment refinish", async move {
-            let outcomes = futures_util::future::join_all(
-                refinished
-                    .values()
-                    .map(|work| service.attempt(work.clone())),
-            )
-            .await;
+        let handle = magnitude_service_utils::owner::spawn("an assessment refinish", async move {
+            // Share the assessor's bounded background permit pool with unassessed preparations
+            // and Explore drafter fits so environment adoption never fans out across >cap tasks.
+            let concurrency = service.assessor.background_concurrency();
+            let outcomes = futures_util::stream::iter(refinished.values().cloned())
+                .map(|work| {
+                    let service = Arc::clone(&service);
+                    async move { service.attempt(work).await }
+                })
+                .buffer_unordered(concurrency)
+                .collect::<Vec<_>>()
+                .await;
             let Some(outcomes) = outcomes.into_iter().collect::<Option<Vec<_>>>() else {
                 return;
             };
@@ -988,13 +1060,19 @@ impl ManagedModelAssessments {
             let applied = current.republish(&environment.id, state, &keys, &outcomes);
             current.snapshot.revision = current.snapshot.revision.saturating_add(1);
             let revision = current.snapshot.revision;
+            let now_settled = current.settled();
             service.host.observe(&current);
             drop(current);
-            log_dropped_catalog_models(applied.dropped_catalog_models);
-            let _ = service
-                .changes
-                .send(ModelAssessmentsInvalidation { revision });
+            if now_settled {
+                service.assessor.release_caches();
+            }
+            log_dropped_models(applied.dropped_models);
+            service.changes.send_replace(revision);
         });
+        self.active
+            .lock()
+            .expect("assessment owner lock poisoned")
+            .replace_refinish(handle);
     }
 
     fn publish_outcome(&self, outcome: AssessmentOutcome) {
@@ -1002,16 +1080,21 @@ impl ManagedModelAssessments {
             .current
             .write()
             .expect("assessment state lock poisoned");
+        let was_settled = current.settled();
         let applied = current.apply_outcome(&outcome);
         if !applied.changed {
             return;
         }
         current.snapshot.revision = current.snapshot.revision.saturating_add(1);
         let revision = current.snapshot.revision;
+        let now_settled = current.settled();
         self.host.observe(&current);
         drop(current);
-        log_dropped_catalog_models(applied.dropped_catalog_models);
-        let _ = self.changes.send(ModelAssessmentsInvalidation { revision });
+        if !was_settled && now_settled {
+            self.assessor.release_caches();
+        }
+        log_dropped_models(applied.dropped_models);
+        self.changes.send_replace(revision);
     }
 
     fn cancel_unreferenced(&self) {
@@ -1031,30 +1114,21 @@ impl ManagedModelAssessments {
         self: Arc<Self>,
         mut measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
     ) {
-        // Subscribe before the initial reads so a source revision published between a read and
-        // entering the select loop is buffered and reconciled rather than missed.
-        let mut catalog = self.catalog.watch_catalog().skip(1);
         let mut discovered = self.local.watch_local().skip(1);
         self.adopt_measurement(&mut measurement);
-        self.read_source(AssessmentDomain::Catalog).await;
-        self.read_source(AssessmentDomain::Custom).await;
+        self.read_source().await;
         let mut source_retry = tokio::time::interval(MODEL_ASSESSMENT_SOURCE_RETRY_DELAY);
         source_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         source_retry.tick().await;
         let mut reporting = true;
         loop {
             tokio::select! {
-                event = catalog.next() => match event {
-                    Some(_) => self.read_source(AssessmentDomain::Catalog).await,
-                    None => return,
-                },
                 event = discovered.next() => match event {
-                    Some(_) => self.read_source(AssessmentDomain::Custom).await,
+                    Some(_) => self.read_source().await,
                     None => return,
                 },
                 changed = measurement.changed(), if reporting => match changed {
                     Ok(()) => self.adopt_measurement(&mut measurement),
-                    // The job's owner is gone: its last state stands.
                     Err(_) => reporting = false,
                 },
                 _ = source_retry.tick() => {
@@ -1062,10 +1136,9 @@ impl ManagedModelAssessments {
                         .current
                         .read()
                         .expect("assessment state lock poisoned")
-                        .failed_reads
-                        .clone();
-                    for domain in failed {
-                        self.read_source(domain).await;
+                        .read_failed;
+                    if failed {
+                        self.read_source().await;
                     }
                 },
             }
@@ -1086,20 +1159,16 @@ impl ModelAssessments for ManagedModelAssessments {
     }
 
     fn watch(&self) -> BoxStream<'static, ModelAssessmentsInvalidation> {
+        let receiver = self.changes.subscribe();
         let initial = self
             .current
             .read()
             .map(|state| state.snapshot.revision)
             .unwrap_or_default();
-        let receiver = self.changes.subscribe();
         let changes = futures_util::stream::unfold(receiver, |mut receiver| async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(event) => return Some((event, receiver)),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                }
-            }
+            receiver.changed().await.ok()?;
+            let revision = *receiver.borrow_and_update();
+            Some((ModelAssessmentsInvalidation { revision }, receiver))
         });
         Box::pin(
             futures_util::stream::once(async move {
@@ -1110,26 +1179,39 @@ impl ModelAssessments for ManagedModelAssessments {
     }
 }
 
-fn log_dropped_catalog_models(dropped: Vec<(ModelId, DomainModelFailure)>) {
+fn log_dropped_models(dropped: Vec<(ModelId, DomainModelFailure)>) {
     for (model_id, failure) in dropped {
-        tracing::error!(
+        tracing::warn!(
             model.id = %model_id.as_str(),
             failure.code = %failure.code,
             failure.message = %failure.message,
-            "catalog model assessment dropped"
+            "model assessment dropped"
         );
     }
 }
 
-fn assessment_concurrency() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get().min(MAX_ASSESSMENT_CONCURRENCY))
+/// Bounded concurrency for background model assessment and candidate/drafter fit loops:
+/// `(quota / 2).clamp(1, 4)`, leaving at least half of the machine's logical CPUs free for
+/// desktop responsiveness and foreground serving.
+pub(crate) fn background_assessment_concurrency_for(quota: usize) -> usize {
+    (quota / 2).clamp(1, MAX_BACKGROUND_ASSESSMENT_CONCURRENCY)
+}
+
+pub(crate) fn background_assessment_concurrency() -> usize {
+    background_assessment_concurrency_for(
+        crate::machine_budget::MachineBudget::host()
+            .share(crate::machine_budget::Duty::Serving)
+            .get()
+            .get(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnitude_service_contracts::models::{ModelPackageId, ServableModelBundle};
+    use magnitude_service_contracts::models::{
+        ModelPackageId, ModelServingConfiguration, ServableModelBundle,
+    };
     use std::path::PathBuf;
 
     fn test_configuration(model_id: &str) -> ModelServingConfiguration {
@@ -1161,15 +1243,11 @@ mod tests {
 
     fn assessment_subject(
         base: &str,
-        selection: CatalogModelSelection,
     ) -> magnitude_service_contracts::models::ModelAssessmentSubject {
-        let base =
-            magnitude_service_contracts::models::CatalogBaseId::new(base).expect("catalog base ID");
-        let variant = magnitude_service_contracts::models::CatalogVariantId::new("gguf:q4")
-            .expect("catalog variant ID");
-        magnitude_service_contracts::models::ModelAssessmentSubject::Catalog {
-            model_id: ModelId::catalog(&base, &variant),
-            selection,
+        magnitude_service_contracts::models::ModelAssessmentSubject {
+            model_id: format!("hf:test/{base}/{base}-q4.gguf")
+                .parse()
+                .expect("model ID"),
         }
     }
 
@@ -1186,6 +1264,8 @@ mod tests {
             },
             key: AssessmentWorkKey(key.to_owned()),
             work: None,
+            drafter_withheld_reason: None,
+            context_choice: ContextChoice::Auto,
         }
     }
 
@@ -1223,13 +1303,8 @@ mod tests {
         let mut current = assessment_pool_current();
         host.observe(&current);
         assert!(!*settled.borrow(), "slices unread");
-        let subject = assessment_subject("a", CatalogModelSelection::Desired);
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject.clone(), "work-a")],
-        );
-        current.replace_domain(AssessmentDomain::Custom, 1, &[]);
+        let subject = assessment_subject("a");
+        current.replace_models(1, &[assessment_target(subject.clone(), "work-a")]);
         host.observe(&current);
         assert!(!*settled.borrow(), "an entry assessing");
         current.apply_outcome(&AssessmentOutcome {
@@ -1249,14 +1324,15 @@ mod tests {
             snapshot: ModelAssessmentsSnapshot {
                 revision: 0,
                 environment_id: AssessmentEnvironmentId("test-environment".to_owned()),
-                catalog: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
-                custom: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+                models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
                 measurement: MeasurementState::Unmeasured,
             },
             entry_keys: std::collections::BTreeMap::new(),
+            entry_withheld: std::collections::BTreeMap::new(),
+            entry_context_choices: std::collections::BTreeMap::new(),
             works: std::collections::BTreeMap::new(),
             revalidating: std::collections::BTreeSet::new(),
-            failed_reads: std::collections::BTreeSet::new(),
+            read_failed: false,
         }
     }
 
@@ -1290,6 +1366,13 @@ mod tests {
                     context_bytes: 0,
                     overhead_bytes: 0,
                 },
+                placement: magnitude_service_contracts::models::ModelPlacement {
+                    device_bytes: 0,
+                    host_bytes: 0,
+                    disk_bytes: 0,
+                    lookup_disk_bytes: 0,
+                    mesh: None,
+                },
                 residency: magnitude_service_contracts::models::ModelResidency::Resident {
                     performance,
                 },
@@ -1307,11 +1390,9 @@ mod tests {
         use magnitude_service_contracts::models::{
             ModelPerformance, ModelResidency, PerformanceEvidence,
         };
-        let subjects = ["first", "second"]
-            .map(|base| assessment_subject(base, CatalogModelSelection::Desired));
+        let subjects = ["first", "second"].map(assessment_subject);
         let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
+        current.replace_models(
             1,
             &[
                 assessment_target(subjects[0].clone(), "first-pending"),
@@ -1352,10 +1433,9 @@ mod tests {
         assert!(applied.changed);
         assert_eq!(current.snapshot.environment_id, measured);
         assert_eq!(current.snapshot.measurement, MeasurementState::Measured);
-        let ModelAssessmentDomainSnapshot::Available { entries, .. } =
-            current.domain(AssessmentDomain::Catalog)
+        let ModelAssessmentDomainSnapshot::Available { entries, .. } = &current.snapshot.models
         else {
-            panic!("the catalog slice is available")
+            panic!("the models slice is available")
         };
         for entry in entries {
             assert!(matches!(
@@ -1382,13 +1462,9 @@ mod tests {
     #[test]
     fn a_source_read_while_measurements_land_keeps_every_assessed_model() {
         use magnitude_service_contracts::models::{ModelPerformance, PerformanceEvidence};
-        let subject = assessment_subject("refinished", CatalogModelSelection::Desired);
+        let subject = assessment_subject("refinished");
         let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject.clone(), "pending")],
-        );
+        current.replace_models(1, &[assessment_target(subject.clone(), "pending")]);
         current.apply_outcome(&AssessmentOutcome {
             key: AssessmentWorkKey("pending".to_owned()),
             result: Ok(fits(&subject, ModelPerformance::Pending)),
@@ -1398,7 +1474,7 @@ mod tests {
             &catalog,
             magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
             None,
-            magnitude_executor::platform::MemoryReserves::of_machine(None),
+            magnitude_executor::platform::ReleaseRate::of_machine(None),
             environment::serving_policy(),
             magnitude_engine::options::standard_service_limits(),
         )
@@ -1406,7 +1482,11 @@ mod tests {
         let environment = Arc::new(
             AssessmentEnvironment::new(
                 Arc::new(structure),
-                magnitude_engine::assessment::Measurements::Pending,
+                magnitude_engine::assessment::Measurements::Pending(
+                    magnitude_executor::assessment::PendingPrices::standing(
+                        magnitude_executor::assessment::PointRequest::Costs(magnitude_executor::assessment::CostWalk::Required),
+                    ),
+                ),
             )
             .expect("the CPU environment"),
         );
@@ -1416,20 +1496,16 @@ mod tests {
             &environment,
             configuration,
             profile,
-            Arc::new(tokio::sync::OnceCell::new()),
+            magnitude_service_contracts::models::ContextChoice::Auto,
         );
         let measured = work.key.clone();
         let pending = AssessmentWorkKey("pending".to_owned());
         let assessed = current.assessed_keys();
         current.rekey_unassessed(&[(pending.clone(), work)].into_iter().collect(), &assessed);
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            2,
-            &[assessment_target(subject.clone(), &measured.0)],
-        );
+        current.replace_models(2, &[assessment_target(subject.clone(), &measured.0)]);
         assert!(
             matches!(
-                current.domain(AssessmentDomain::Catalog),
+                &current.snapshot.models,
                 ModelAssessmentDomainSnapshot::Available { entries, .. }
                     if matches!(entries.as_slice(), [ModelAssessmentEntry {
                         state: ModelAssessmentEntryState::Assessed { .. }, ..
@@ -1455,7 +1531,7 @@ mod tests {
         );
         assert_eq!(current.entry_keys.get(&subject), Some(&measured));
         assert!(matches!(
-            current.domain(AssessmentDomain::Catalog),
+            &current.snapshot.models,
             ModelAssessmentDomainSnapshot::Available { entries, .. }
                 if matches!(entries.as_slice(), [ModelAssessmentEntry {
                     state: ModelAssessmentEntryState::Assessed { profiles, .. }, ..
@@ -1466,35 +1542,24 @@ mod tests {
         ));
     }
 
-    /// QA: once the catalog learned that a model with a drafter fits only without it, its new
-    /// configuration was a new target, and the model showed `Assessing` again (77 of 78) until
-    /// that target was assessed. A model keeps its result while its new target is assessed.
+    /// QA: once a model's target changes (e.g. drafter withheld), its new configuration is a new
+    /// target, and it keeps its result while its new target is assessed.
     #[test]
     fn a_model_whose_target_changes_keeps_its_result_until_the_new_one_lands() {
         use magnitude_service_contracts::models::{ModelPerformance, PerformanceEvidence};
-        let subject = assessment_subject("redrafted", CatalogModelSelection::Desired);
+        let subject = assessment_subject("redrafted");
         let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject.clone(), "with-drafter")],
-        );
+        current.replace_models(1, &[assessment_target(subject.clone(), "with-drafter")]);
         current.apply_outcome(&AssessmentOutcome {
             key: AssessmentWorkKey("with-drafter".to_owned()),
             result: Ok(fits(&subject, ModelPerformance::Pending)),
         });
         let plain = AssessmentWorkKey("plain".to_owned());
-        assert!(current.replace_domain(
-            AssessmentDomain::Catalog,
-            2,
-            &[assessment_target(subject.clone(), &plain.0)],
-        ));
-        let entry_state = |current: &AssessmentPoolCurrent| match current
-            .domain(AssessmentDomain::Catalog)
-        {
+        assert!(current.replace_models(2, &[assessment_target(subject.clone(), &plain.0)]));
+        let entry_state = |current: &AssessmentPoolCurrent| match &current.snapshot.models {
             ModelAssessmentDomainSnapshot::Available { entries, .. } => entries[0].state.clone(),
             ModelAssessmentDomainSnapshot::Pending { .. } => {
-                panic!("the catalog slice is available")
+                panic!("the models slice is available")
             }
         };
         assert!(matches!(
@@ -1554,18 +1619,10 @@ mod tests {
 
     #[test]
     fn assessment_pool_replaces_equal_visible_state_when_exact_work_changes() {
-        let subject = assessment_subject("pool-identity", CatalogModelSelection::Desired);
+        let subject = assessment_subject("pool-identity");
         let mut current = assessment_pool_current();
-        assert!(current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject.clone(), "old")],
-        ));
-        assert!(current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject.clone(), "new")],
-        ));
+        assert!(current.replace_models(1, &[assessment_target(subject.clone(), "old")]));
+        assert!(current.replace_models(1, &[assessment_target(subject.clone(), "new")]));
         assert_eq!(
             current.entry_keys.get(&subject),
             Some(&AssessmentWorkKey("new".to_owned()))
@@ -1574,18 +1631,10 @@ mod tests {
 
     #[test]
     fn assessment_pool_ignores_completion_for_superseded_exact_work() {
-        let subject = assessment_subject("pool-stale", CatalogModelSelection::Desired);
+        let subject = assessment_subject("pool-stale");
         let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject.clone(), "old")],
-        );
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            2,
-            &[assessment_target(subject, "new")],
-        );
+        current.replace_models(1, &[assessment_target(subject.clone(), "old")]);
+        current.replace_models(2, &[assessment_target(subject, "new")]);
         assert!(
             !current
                 .apply_outcome(&AssessmentOutcome {
@@ -1598,56 +1647,11 @@ mod tests {
     }
 
     #[test]
-    fn assessment_pool_reuses_exact_terminal_evidence_across_source_slices() {
-        let catalog = assessment_subject("pool-shared", CatalogModelSelection::Desired);
-        let discovered = magnitude_service_contracts::models::ModelAssessmentSubject::Custom {
-            model_id: catalog.model_id().clone(),
-        };
-        let key = AssessmentWorkKey("shared".to_owned());
-        let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(catalog, "shared")],
-        );
-        assert!(
-            current
-                .apply_outcome(&AssessmentOutcome {
-                    key: key.clone(),
-                    result: Err(DomainModelFailure {
-                        code: "invalid_artifact".to_owned(),
-                        message: "invalid artifact".to_owned(),
-                        retryable: false,
-                    }),
-                })
-                .changed
-        );
-        current.replace_domain(
-            AssessmentDomain::Custom,
-            3,
-            &[assessment_target(discovered, "shared")],
-        );
-        let discovered = current.domain(AssessmentDomain::Custom);
-        assert!(matches!(
-            discovered,
-            ModelAssessmentDomainSnapshot::Available { entries, .. }
-                if matches!(entries.as_slice(), [ModelAssessmentEntry {
-                    state: ModelAssessmentEntryState::Dropped,
-                    ..
-                }])
-        ));
-    }
-
-    #[test]
     fn assessment_pool_drops_failures_without_retrying_the_same_work() {
-        let subject = assessment_subject("pool-drop", CatalogModelSelection::Desired);
+        let subject = assessment_subject("pool-drop");
         let key = AssessmentWorkKey("drop".to_owned());
         let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject.clone(), "drop")],
-        );
+        current.replace_models(1, &[assessment_target(subject.clone(), "drop")]);
         assert!(
             current
                 .apply_outcome(&AssessmentOutcome {
@@ -1657,37 +1661,21 @@ mod tests {
                 .changed
         );
         assert!(!current.references_assessing(&key));
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(subject, "drop")],
-        );
+        current.replace_models(1, &[assessment_target(subject, "drop")]);
         assert!(!current.references_assessing(&key));
     }
 
     #[test]
-    fn an_unsupported_catalog_model_is_dropped_and_a_custom_one_is_assessed() {
-        let catalog = assessment_subject("pool-unsupported", CatalogModelSelection::Desired);
-        let discovered = magnitude_service_contracts::models::ModelAssessmentSubject::Custom {
-            model_id: catalog.model_id().clone(),
-        };
+    fn an_unsupported_model_is_assessed_as_unsupported() {
+        let subject = assessment_subject("pool-unsupported");
         let failure = DomainModelFailure {
             code: "unsupported".to_owned(),
             message: "`routed_output` has no admissible metal configuration".to_owned(),
             retryable: false,
         };
         let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            1,
-            &[assessment_target(catalog.clone(), "unsupported")],
-        );
-        current.replace_domain(
-            AssessmentDomain::Custom,
-            1,
-            &[assessment_target(discovered, "unsupported")],
-        );
-        let applied = current.apply_outcome(&AssessmentOutcome {
+        current.replace_models(1, &[assessment_target(subject.clone(), "unsupported")]);
+        current.apply_outcome(&AssessmentOutcome {
             key: AssessmentWorkKey("unsupported".to_owned()),
             result: Ok(CachedModelAssessment {
                 capabilities: magnitude_service_contracts::models::ModelCapabilities {
@@ -1703,26 +1691,18 @@ mod tests {
                 template_fingerprint: String::new(),
                 fingerprint: None,
                 profile: ModelAssessment::Unsupported {
-                    profile: Some(test_configuration(catalog.model_id().as_str()).profile),
+                    profile: Some(test_configuration(subject.model_id().as_str()).profile),
                     reasons: Vec::new(),
                     detail: failure.message.clone(),
                 },
             }),
         });
-        assert_eq!(
-            applied.dropped_catalog_models,
-            vec![(catalog.model_id().clone(), failure)]
-        );
-        let state = |domain| match current.domain(domain) {
-            ModelAssessmentDomainSnapshot::Available { entries, .. } => entries[0].state.clone(),
-            other => panic!("expected an available slice, got {other:?}"),
+        let ModelAssessmentDomainSnapshot::Available { entries, .. } = &current.snapshot.models
+        else {
+            panic!("expected an available slice");
         };
         assert!(matches!(
-            state(AssessmentDomain::Catalog),
-            ModelAssessmentEntryState::Dropped
-        ));
-        assert!(matches!(
-            state(AssessmentDomain::Custom),
+            &entries[0].state,
             ModelAssessmentEntryState::Assessed {
                 profiles,
                 ..
@@ -1745,41 +1725,11 @@ mod tests {
     }
 
     #[test]
-    fn a_source_slice_updates_without_disturbing_the_other_slice() {
-        let catalog = assessment_subject("pool-source", CatalogModelSelection::Desired);
-        let discovered = magnitude_service_contracts::models::ModelAssessmentSubject::Custom {
-            model_id: catalog.model_id().clone(),
-        };
-        let mut current = assessment_pool_current();
-        current.replace_domain(
-            AssessmentDomain::Catalog,
-            2,
-            &[assessment_target(catalog, "catalog")],
-        );
-        current.replace_domain(
-            AssessmentDomain::Custom,
-            3,
-            &[assessment_target(discovered.clone(), "discovered")],
-        );
-        assert!(current.set_domain_pending(AssessmentDomain::Custom, 4));
-        assert!(!current.set_domain_pending(AssessmentDomain::Custom, 4));
-        assert!(current.references_assessing(&AssessmentWorkKey("catalog".to_owned())));
-        assert!(!current.references_assessing(&AssessmentWorkKey("discovered".to_owned())));
-        assert!(current.replace_domain(
-            AssessmentDomain::Custom,
-            5,
-            &[assessment_target(discovered, "discovered")],
-        ));
-        assert!(current.references_assessing(&AssessmentWorkKey("discovered".to_owned())));
-    }
-
-    #[test]
     fn dropped_target_does_not_request_source_retry() {
-        let subject = assessment_subject("pool-resolution", CatalogModelSelection::Desired);
+        let subject = assessment_subject("pool-resolution");
         let key = AssessmentWorkKey("unresolved".to_owned());
         let mut current = assessment_pool_current();
-        assert!(current.replace_domain(
-            AssessmentDomain::Catalog,
+        assert!(current.replace_models(
             1,
             &[AssessmentTarget {
                 entry: ModelAssessmentEntry {
@@ -1788,12 +1738,13 @@ mod tests {
                 },
                 key: key.clone(),
                 work: None,
+                drafter_withheld_reason: None,
+                context_choice: ContextChoice::Auto,
             }],
         ));
-        assert!(current.failed_reads.is_empty());
+        assert!(!current.read_failed);
         assert!(current.references_dropped(&subject, &key));
-        assert!(!current.replace_domain(
-            AssessmentDomain::Catalog,
+        assert!(!current.replace_models(
             1,
             &[AssessmentTarget {
                 entry: ModelAssessmentEntry {
@@ -1802,7 +1753,177 @@ mod tests {
                 },
                 key,
                 work: None,
+                drafter_withheld_reason: None,
+                context_choice: ContextChoice::Auto,
             }],
         ));
+    }
+
+    #[tokio::test]
+    async fn replacing_refinish_task_aborts_the_prior_in_flight_refinish() {
+        let mut active = ActiveAssessments::new();
+        let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
+        let (first_dropped_tx, first_dropped_rx) = tokio::sync::oneshot::channel();
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let first = magnitude_service_utils::owner::spawn("first refinish", async move {
+            let _guard = DropSignal(Some(first_dropped_tx));
+            let _ = first_started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        active.replace_refinish(first);
+        first_started_rx.await.expect("first refinish started");
+
+        let (second_done_tx, second_done_rx) = tokio::sync::oneshot::channel();
+        let second = magnitude_service_utils::owner::spawn("second refinish", async move {
+            let _ = second_done_tx.send(());
+        });
+        active.replace_refinish(second);
+
+        first_dropped_rx
+            .await
+            .expect("prior refinish task was aborted and dropped");
+        second_done_rx
+            .await
+            .expect("replacement refinish task completed");
+    }
+
+    /// Cold multi-bundle assessment with both plain and drafted catalog models:
+    /// - A drafted model whose drafter fit arrives before measurement transitions
+    ///   `Assessing -> Pending -> refinish -> Estimated` alongside plain models.
+    /// - A drafted model still awaiting its drafter fit when measurement finishes is assessed
+    ///   directly in the measured environment once its drafter fit arrives, reaching `Estimated`
+    ///   with zero stuck `Assessing` or `Pending` entries.
+    #[test]
+    fn drafted_models_transition_pending_and_late_drafter_fit_to_estimated() {
+        use magnitude_service_contracts::models::{
+            ModelPerformance, ModelResidency, PerformanceEvidence,
+        };
+        let plain = assessment_subject("plain");
+        let drafted_early = assessment_subject("drafted-early");
+        let drafted_late = assessment_subject("drafted-late");
+        let mut current = assessment_pool_current();
+
+        // Initial read: plain starts assessing immediately; both drafted models await their
+        // drafter fit (`work: None`).
+        current.replace_models(
+            1,
+            &[
+                assessment_target(plain.clone(), "plain-pending"),
+                assessment_target(drafted_early.clone(), "awaiting-early"),
+                assessment_target(drafted_late.clone(), "awaiting-late"),
+            ],
+        );
+        current.apply_outcome(&AssessmentOutcome {
+            key: AssessmentWorkKey("plain-pending".to_owned()),
+            result: Ok(fits(&plain, ModelPerformance::Pending)),
+        });
+
+        // Early drafted model's drafter fit resolves before measurement completes -> assessed to
+        // `Pending`.
+        current.replace_models(
+            2,
+            &[
+                assessment_target(plain.clone(), "plain-pending"),
+                assessment_target(drafted_early.clone(), "drafted-early-pending"),
+                assessment_target(drafted_late.clone(), "awaiting-late"),
+            ],
+        );
+        current.apply_outcome(&AssessmentOutcome {
+            key: AssessmentWorkKey("drafted-early-pending".to_owned()),
+            result: Ok(fits(&drafted_early, ModelPerformance::Pending)),
+        });
+        assert_eq!(current.assessed_keys().len(), 2);
+
+        // Measurement completes: both already-assessed models (plain + early drafted) refinish
+        // atomically to `Estimated`, while late drafted remains awaiting its fit.
+        let estimated = ModelPerformance::Estimated {
+            samples: vec![PerformanceEvidence {
+                context_tokens: 8_192,
+                estimated_tokens_per_second: 42.0,
+            }],
+        };
+        let key = |s: &str| AssessmentWorkKey(s.to_owned());
+        let rekeyed = [
+            (key("plain-pending"), key("plain-measured")),
+            (key("drafted-early-pending"), key("drafted-early-measured")),
+        ]
+        .into_iter()
+        .collect();
+        let outcomes = vec![
+            AssessmentOutcome {
+                key: key("plain-measured"),
+                result: Ok(fits(&plain, estimated.clone())),
+            },
+            AssessmentOutcome {
+                key: key("drafted-early-measured"),
+                result: Ok(fits(&drafted_early, estimated.clone())),
+            },
+        ];
+        let measured_env = AssessmentEnvironmentId("measured-environment".to_owned());
+        current.republish(&measured_env, MeasurementState::Measured, &rekeyed, &outcomes);
+
+        // Late drafted model's drafter fit now resolves under the measured environment.
+        current.replace_models(
+            3,
+            &[
+                assessment_target(plain.clone(), "plain-measured"),
+                assessment_target(drafted_early.clone(), "drafted-early-measured"),
+                assessment_target(drafted_late.clone(), "drafted-late-measured"),
+            ],
+        );
+        assert!(current.references_assessing(&key("drafted-late-measured")));
+        current.apply_outcome(&AssessmentOutcome {
+            key: key("drafted-late-measured"),
+            result: Ok(fits(&drafted_late, estimated.clone())),
+        });
+
+        assert!(current.settled(), "all plain and drafted models settled");
+        let ModelAssessmentDomainSnapshot::Available { entries, .. } = &current.snapshot.models
+        else {
+            panic!("models slice must be available");
+        };
+        assert_eq!(entries.len(), 3);
+        for entry in entries {
+            assert!(
+                matches!(
+                    &entry.state,
+                    ModelAssessmentEntryState::Assessed { profiles, .. }
+                        if matches!(profiles.as_slice(), [ModelAssessment::Fits {
+                            residency: ModelResidency::Resident { performance },
+                            ..
+                        }] if *performance == estimated)
+                ),
+                "expected Estimated for {:?}, got {:?}",
+                entry.subject,
+                entry.state
+            );
+        }
+    }
+
+    /// Issue #507: background assessment concurrency must be tightly bounded to
+    /// `(quota / 2).clamp(1, 4)` rather than fanning `quota - 2` across unshared pools and
+    /// pegging desktop CPUs at 950%+.
+    #[test]
+    fn background_assessment_concurrency_is_bounded_to_prevent_cpu_saturation() {
+        assert_eq!(background_assessment_concurrency_for(1), 1);
+        assert_eq!(background_assessment_concurrency_for(2), 1);
+        assert_eq!(background_assessment_concurrency_for(4), 2);
+        assert_eq!(background_assessment_concurrency_for(6), 3);
+        assert_eq!(background_assessment_concurrency_for(8), 4);
+        assert_eq!(background_assessment_concurrency_for(12), 4);
+        assert_eq!(background_assessment_concurrency_for(16), 4);
+        assert_eq!(background_assessment_concurrency_for(64), 4);
+        assert!(
+            background_assessment_concurrency() <= 4,
+            "background assessment concurrency ({}) must be <= 4 to avoid pegging desktop CPUs",
+            background_assessment_concurrency()
+        );
     }
 }

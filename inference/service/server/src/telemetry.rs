@@ -355,16 +355,15 @@ struct RedactingHttpClient(reqwest::blocking::Client);
 impl RedactingHttpClient {
     fn new() -> Self {
         // The blocking client can't be built on a runtime thread.
-        Self(
-            std::thread::spawn(|| {
-                reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::blocking::Client::new())
-            })
-            .join()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new()),
-        )
+        Self(seismic::threads::run("telemetry-client", || {
+            let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10));
+            for cert in magnitude_service_models::extra_ca_certificates_from_env() {
+                builder = builder.add_root_certificate(cert);
+            }
+            builder
+                .build()
+                .unwrap_or_else(|_| reqwest::blocking::Client::new())
+        }))
     }
 }
 
@@ -457,6 +456,16 @@ mod tests {
         }
     }
 
+    impl magnitude_service_models::RecommendedVersions for NoFingerprints {
+        fn recommended_version(
+            &self,
+            _: String,
+            _: String,
+        ) -> futures_util::future::BoxFuture<'_, magnitude_service_models::SearchRecommendation> {
+            Box::pin(async { magnitude_service_models::SearchRecommendation::Unknown })
+        }
+    }
+
     /// Every Hub request presents the configured token, and the Hub rejects it here, so the
     /// token passes through every request and fallback path while everything is logged.
     #[tokio::test]
@@ -513,11 +522,12 @@ mod tests {
             std::sync::Arc::new(magnitude_service_server::assessment::assessor::EngineHeaderVerdicts),
             magnitude_service_models::lineage::CatalogLineage::new(
                 store.clone(),
-                magnitude_service_contracts::models::RecommendableModelCatalog {
+                magnitude_service_models::RecommendableModelCatalog {
                     models: Vec::new(),
                     diagnostics: Vec::new(),
                 },
             ),
+            std::sync::Arc::new(NoFingerprints),
             std::sync::Arc::new(NoFingerprints),
         );
         discovery
@@ -531,6 +541,7 @@ mod tests {
             .search(magnitude_service_contracts::HuggingFaceModelSearchRequest {
                 query: "model".to_owned(),
                 limit: 5,
+                cursor: None,
             })
             .await;
         tracing::warn!(?search, "search");

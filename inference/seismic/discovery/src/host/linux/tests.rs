@@ -1,0 +1,1345 @@
+use super::super::{ColdPages, Limit, PressureLevel, ProcessLimitKind};
+use super::limits::{diagnostics, limits, own_cgroup};
+use super::memory::{host_total, sample};
+use super::*;
+use seismic_topology::ReportedBy;
+use std::time::Duration;
+
+const GB: u64 = 1 << 30;
+
+/// A machine's OS readings over a fixture tree of its own, removed on drop.
+struct Machine(Tree);
+
+impl Machine {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("seismic-linux-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        Self(Tree::new(root))
+    }
+
+    /// A machine whose process is in the cgroup `cgroup` (a
+    /// `/proc/self/cgroup` text) with the mounts `mountinfo`.
+    fn in_cgroup(name: &str, cgroup: &str, mountinfo: &str) -> Self {
+        let machine = Self::new(name);
+        machine.file("/proc/self/cgroup", cgroup);
+        machine.file("/proc/self/mountinfo", mountinfo);
+        machine
+    }
+
+    fn refuse(mut self, path: &str) -> Self {
+        self.0.refused.push(PathBuf::from(path));
+        self
+    }
+}
+
+impl std::ops::Deref for Machine {
+    type Target = Tree;
+    fn deref(&self) -> &Tree {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Machine {
+    fn deref_mut(&mut self) -> &mut Tree {
+        &mut self.0
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0.root);
+    }
+}
+
+fn cgroup_v2(cgroup: &str, limit_bytes: u64, used_bytes: u64) -> Limit {
+    Limit {
+        kind: ProcessLimitKind::CgroupV2 { cgroup: cgroup.into() },
+        limit_bytes,
+        used_bytes,
+        reclaimable_bytes: 0,
+        floor_bytes: super::limits::oom_floor(limit_bytes, false),
+    }
+}
+
+fn cgroup_v2_high(cgroup: &str, limit_bytes: u64, used_bytes: u64) -> Limit {
+    Limit {
+        kind: ProcessLimitKind::CgroupV2High { cgroup: cgroup.into() },
+        limit_bytes,
+        used_bytes,
+        reclaimable_bytes: 0,
+        floor_bytes: 0,
+    }
+}
+
+/// The v1 page counter's maximum as `hierarchical_memory_limit` shows it
+/// for no limit, of 4 KiB pages.
+fn v1_unlimited() -> u64 {
+    i64::MAX as u64 / 4096 * 4096
+}
+
+const V2_MOUNT: &str = "30 25 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate\n";
+const V1_MOUNTS: &str = "\
+24 21 0:22 / /sys/fs/cgroup ro,nosuid,nodev,noexec shared:9 - tmpfs tmpfs ro,mode=755
+33 24 0:29 / /sys/fs/cgroup/memory rw,nosuid,nodev,noexec,relatime shared:15 - cgroup cgroup rw,memory
+34 24 0:30 / /sys/fs/cgroup/cpu,cpuacct rw,nosuid,nodev,noexec,relatime shared:16 - cgroup cgroup rw,cpu,cpuacct
+";
+
+/// 16 GiB with 8 GiB free, as `/proc/meminfo` writes it.
+const MEMINFO: &str = "MemTotal:       16777216 kB\nMemFree:         8388608 kB\n";
+
+// Fallbacks: each reading past its last source is its documented value.
+
+/// The floor is the zones' low watermarks summed, in pages.
+#[test]
+fn the_floor_is_the_zones_low_watermarks() {
+    let machine = Machine::new("floor-zoneinfo");
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file(
+        "/proc/zoneinfo",
+        "Node 0, zone   Normal\n  pages free     3\n        min      10\n        low      12\n        high     14\n        protection: (0, 0)\nNode 0, zone DMA32\n        low      5\n",
+    );
+    let s = sample(&*machine);
+    assert_eq!(s.supply.free_beyond_target, (8 * GB - 17 * 4096) as i64);
+    assert_eq!(s.reclaim_band, 2 * 4096);
+}
+
+/// Where `/proc/zoneinfo` is refused, the floor is the kernel's formula
+/// from its tunables: `min_free + max(min_free / 4, total × scale /
+/// 10000)`.
+#[test]
+fn the_floor_is_the_kernels_formula_where_zoneinfo_is_refused() {
+    let machine = Machine::new("floor-formula").refuse("/proc/zoneinfo");
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file("/proc/sys/vm/min_free_kbytes", "67584\n");
+    machine.file("/proc/sys/vm/watermark_scale_factor", "10\n");
+    let min_free = 67584 * 1024;
+    let distance = (min_free / 4).max(16 * GB * 10 / 10_000);
+    let floor = min_free + distance;
+    assert_eq!(floor, 86_507_520);
+    let s = sample(&*machine);
+    assert_eq!(s.supply.free_beyond_target, (8 * GB - floor) as i64);
+    assert_eq!(s.reclaim_band, distance);
+}
+
+/// Where the tunables are refused too, the formula takes the kernel's
+/// defaults: `min_free_kbytes` = `int_sqrt(16 GiB in KiB × 16)` = 16384
+/// KiB, scale factor 10.
+#[test]
+fn the_floor_takes_the_kernels_defaults_where_the_tunables_are_refused() {
+    let machine = Machine::new("floor-defaults")
+        .refuse("/proc/zoneinfo")
+        .refuse("/proc/sys/vm");
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file("/proc/sys/vm/min_free_kbytes", "67584\n");
+    let floor = 16384 * 1024 + 16 * GB * 10 / 10_000;
+    assert_eq!(sample(&*machine).supply.free_beyond_target, (8 * GB - floor) as i64);
+}
+
+/// Where `/proc/meminfo` is missing, `MemTotal` and `MemFree` are
+/// `sysinfo`'s, tagged with `ReportedBy::LinuxSysinfo`.
+#[test]
+fn total_and_free_are_sysinfos_where_meminfo_is_missing() {
+    let mut machine = Machine::new("sysinfo");
+    machine.sysinfo = (32 * GB, 20 * GB);
+    machine.file("/proc/zoneinfo", "Node 0, zone   Normal\n        low      1\n");
+    let total = host_total(&*machine);
+    assert_eq!((total.value, total.by), (32 * GB, ReportedBy::LinuxSysinfo));
+    let sample = sample(&*machine);
+    assert_eq!(sample.total, 32 * GB);
+    assert_eq!(sample.supply.free_beyond_target, (20 * GB - 4096) as i64);
+}
+
+/// Clean cache, cold pages and free swap are 0 where `/proc/meminfo` has
+/// none of them, or not all of the cache's four counts.
+#[test]
+fn clean_cache_cold_and_swap_are_zero_where_meminfo_has_none() {
+    let machine = Machine::new("no-cache");
+    machine.file("/proc/meminfo", MEMINFO);
+    let sample_of = |meminfo: &str| {
+        machine.file("/proc/meminfo", meminfo);
+        sample(&*machine)
+    };
+    let bare = sample_of(MEMINFO);
+    assert_eq!(
+        (bare.supply.clean_cache, bare.cold.machine, bare.supply.cold_reclaimable),
+        (0, 0, 0)
+    );
+    let no_dirty = sample_of(&format!(
+        "{MEMINFO}Active(file): 100 kB\nInactive(file): 100 kB\nWriteback: 0 kB\nInactive(anon): 50 kB\n"
+    ));
+    assert_eq!(
+        (no_dirty.supply.clean_cache, no_dirty.cold.machine, no_dirty.supply.cold_reclaimable),
+        (0, 50 * 1024, 0)
+    );
+    let whole = sample_of(&format!(
+        "{MEMINFO}Active(file): 100 kB\nInactive(file): 100 kB\nDirty: 20 kB\nWriteback: 10 kB\nInactive(anon): 50 kB\nSwapFree: 30 kB\n"
+    ));
+    assert_eq!(
+        (whole.supply.clean_cache, whole.cold.machine, whole.supply.cold_reclaimable),
+        (170 * 1024, 50 * 1024, 30 * 1024)
+    );
+    let with_shmem = sample_of(&format!(
+        "{MEMINFO}Active(file): 100 kB\nInactive(file): 100 kB\nDirty: 20 kB\nWriteback: 10 kB\nShmem: 80 kB\nMapped: 80 kB\n"
+    ));
+    assert_eq!(
+        with_shmem.supply.clean_cache,
+        170 * 1024,
+        "Shmem is on anon/unevictable LRU, never in Active(file)+Inactive(file); mapped Shmem must not reduce clean file cache"
+    );
+    let with_mapped = sample_of(&format!(
+        "{MEMINFO}Active(file): 100 kB\nInactive(file): 100 kB\nDirty: 20 kB\nWriteback: 10 kB\nShmem: 50 kB\nMapped: 90 kB\n"
+    ));
+    assert_eq!(
+        with_mapped.supply.clean_cache,
+        130 * 1024,
+        "only mapped regular-file pages (Mapped - Shmem = 40 kB) are excluded from clean cache"
+    );
+}
+
+/// With no PSI anywhere there is no pressure level; with the machine's
+/// refused, the cgroup's is it; with both, the higher. Sub-percent micro
+/// stalls remain Normal; sustained >= 1% some stall is Warn, >= 0.5% full is
+/// Critical.
+#[test]
+fn pressure_is_none_without_psi_and_the_cgroups_without_the_machines() {
+    let psi = |some: &str, full: &str| {
+        format!("some avg10={some} avg60=0.00 avg300=0.00 total=1\nfull avg10={full} avg60=0.00 avg300=0.00 total=0\n")
+    };
+    let machine = Machine::in_cgroup("pressure", "0::/app\n", V2_MOUNT);
+    machine.file("/proc/meminfo", MEMINFO);
+    assert_eq!(sample(&*machine).pressure, None);
+    machine.file("/sys/fs/cgroup/app/memory.pressure", &psi("0.12", "0.00"));
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Normal));
+    machine.file("/sys/fs/cgroup/app/memory.pressure", &psi("1.50", "0.00"));
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Warn));
+    machine.file("/proc/pressure/memory", &psi("0.00", "0.00"));
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Warn));
+    machine.file("/proc/pressure/memory", &psi("1.50", "0.60"));
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Critical));
+}
+
+/// Instantaneous PSI stall rate (`Δtotal_us / Δwall_us`) drops immediately to
+/// `Normal` once a stall ends even while Linux's 10-second `avg10` moving
+/// average remains elevated, preventing multi-second HostRam shrink ratchets.
+#[test]
+fn psi_tracker_uses_instantaneous_total_rate_and_ignores_stale_avg10_tail() {
+    use super::memory::{parse_psi_reading, PsiTracker};
+    use std::path::Path;
+    use std::time::Instant;
+
+    let mut tracker = PsiTracker::default();
+    let path = Path::new("/proc/pressure/memory");
+    let t0 = Instant::now();
+
+    // First sample falls back to `avg10` (active full stall >= 0.5%).
+    let r0 = parse_psi_reading(
+        "some avg10=2.40 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.80 avg60=0.15 avg300=0.05 total=50000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(tracker.observe(path, t0, r0), PressureLevel::Critical);
+
+    // 500 ms later: stall has completely stopped (`Δtotal = 0`), even though
+    // `avg10` is still 0.72% (decays over 10s). Instantaneous rate is 0% -> Normal!
+    let r1 = parse_psi_reading(
+        "some avg10=2.10 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.72 avg60=0.15 avg300=0.05 total=50000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(
+        tracker.observe(path, t0 + Duration::from_millis(500), r1),
+        PressureLevel::Normal
+    );
+
+    // 500 ms later: genuine ongoing `some` stall of 8_000 us over 500_000 us (1.6% >= 1.0%) -> Warn.
+    let r2 = parse_psi_reading(
+        "some avg10=1.80 avg60=0.40 avg300=0.10 total=108000\nfull avg10=0.60 avg60=0.15 avg300=0.05 total=50000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(
+        tracker.observe(path, t0 + Duration::from_millis(1000), r2),
+        PressureLevel::Warn
+    );
+
+    // 500 ms later: genuine ongoing `full` stall of 4_000 us over 500_000 us (0.8% >= 0.5%) -> Critical.
+    let r3 = parse_psi_reading(
+        "some avg10=2.00 avg60=0.40 avg300=0.10 total=112000\nfull avg10=0.20 avg60=0.15 avg300=0.05 total=54000\n",
+    )
+    .expect("valid psi");
+    assert_eq!(
+        tracker.observe(path, t0 + Duration::from_millis(1500), r3),
+        PressureLevel::Critical
+    );
+}
+
+/// End-to-end `sample()` PSI rate tracking uses the fixture's deterministic
+/// clock rather than wall time: advancing the clock past `PSI_MIN_DELTA` with
+/// unchanged `total=` drops immediately to `Normal`, while an active `total=`
+/// increment raises `Warn`/`Critical` deterministically.
+#[test]
+fn sample_psi_tracks_instantaneous_rate_deterministically() {
+    let mut machine = Machine::in_cgroup("psi-rate", "0::/app\n", V2_MOUNT);
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file(
+        "/proc/pressure/memory",
+        "some avg10=2.40 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.80 avg60=0.15 avg300=0.05 total=50000\n",
+    );
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Critical));
+
+    machine.advance(Duration::from_millis(500));
+    machine.file(
+        "/proc/pressure/memory",
+        "some avg10=2.10 avg60=0.40 avg300=0.10 total=100000\nfull avg10=0.72 avg60=0.15 avg300=0.05 total=50000\n",
+    );
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Normal));
+
+    machine.advance(Duration::from_millis(500));
+    machine.file(
+        "/proc/pressure/memory",
+        "some avg10=0.10 avg60=0.10 avg300=0.10 total=108000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=50000\n",
+    );
+    assert_eq!(sample(&*machine).pressure, Some(PressureLevel::Warn));
+}
+
+/// Without `/proc/vmstat` there is no harm, even with the own cgroup's
+/// refaults.
+#[test]
+fn harm_is_none_without_vmstat() {
+    let machine = Machine::in_cgroup("no-harm", "0::/app.scope\n", V2_MOUNT);
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file(
+        "/sys/fs/cgroup/app.scope/memory.stat",
+        "workingset_refault_anon 5\nworkingset_refault_file 6\n",
+    );
+    machine.file(
+        "/sys/fs/cgroup/app.scope/cgroup.procs",
+        &format!("{}\n", std::process::id()),
+    );
+    machine.file("/sys/fs/cgroup/app.scope/cgroup.stat", "nr_descendants 0\n");
+    assert_eq!(sample(&*machine).harm, None);
+    machine.file(
+        "/proc/vmstat",
+        "workingset_refault_anon 30\nworkingset_refault_file 40\n",
+    );
+    assert_eq!(
+        sample(&*machine).harm,
+        Some(super::super::Harm { machine: 70, own: 11 })
+    );
+}
+
+/// Where `vm.stat_interval` is missing it is the kernel's default, 1 s:
+/// the counters lag by it rounded up to the next second, 2 s.
+#[test]
+fn stat_interval_is_one_second_where_missing() {
+    let machine = Machine::new("stat-interval");
+    machine.file("/proc/meminfo", MEMINFO);
+    let lag = sample(&*machine).counted.lag;
+    assert!(lag >= Duration::from_secs(2) && lag < Duration::from_secs(3), "{lag:?}");
+}
+
+/// Where no cgroup hierarchy is mounted, no cgroup limits the process,
+/// and no container line is reported.
+#[test]
+fn no_cgroup_mount_gives_no_limit() {
+    let machine = Machine::in_cgroup("unmounted", "0::/docker/abc\n", "");
+    assert!(limits(&*machine).is_empty());
+    assert!(diagnostics(&*machine).is_empty());
+    let v1 = Machine::in_cgroup("unmounted-v1", "2:memory:/docker/abc\n", "");
+    assert!(limits(&*v1).is_empty());
+}
+
+// Defects fixed.
+
+/// cgroup v2: every visible level that sets a limit is reported, innermost
+/// first, separating hard `memory.max` (`CgroupV2`) from soft `memory.high`
+/// (`CgroupV2High`, when strictly below `memory.max`); the root (no
+/// `memory.max` or `memory.high`) none.
+#[test]
+fn v2_reports_every_limited_level_up_to_the_root() {
+    let machine = Machine::in_cgroup(
+        "v2-levels",
+        "0::/user.slice/user-1.slice/app.scope\n",
+        V2_MOUNT,
+    );
+    let level = |path: &str, max: &str, high: &str, current: &str| {
+        machine.file(&format!("/sys/fs/cgroup{path}/memory.max"), max);
+        machine.file(&format!("/sys/fs/cgroup{path}/memory.high"), high);
+        machine.file(&format!("/sys/fs/cgroup{path}/memory.current"), current);
+    };
+    level("/user.slice/user-1.slice/app.scope", "max\n", "max\n", "400\n");
+    level("/user.slice/user-1.slice", "5000\n", "4000\n", "900\n");
+    level("/user.slice", "8000\n", "max\n", "1200\n");
+    assert_eq!(
+        limits(&*machine),
+        [
+            cgroup_v2("/user.slice/user-1.slice", 5000, 900),
+            cgroup_v2_high("/user.slice/user-1.slice", 4000, 900),
+            cgroup_v2("/user.slice", 8000, 1200)
+        ]
+    );
+}
+
+/// A level whose usage is missing is no limit, never an unknown one.
+#[test]
+fn a_v2_level_without_its_usage_is_no_limit() {
+    let machine = Machine::in_cgroup("v2-no-usage", "0::/app\n", V2_MOUNT);
+    machine.file("/sys/fs/cgroup/app/memory.max", "1000\n");
+    assert!(limits(&*machine).is_empty());
+}
+
+/// cgroup v1: the own cgroup's `hierarchical_memory_limit`, an ancestor's
+/// below its own (past any namespace), against the usage of the level that
+/// sets it, which its siblings share, with that level's hierarchical clean
+/// cache.
+#[test]
+fn v1_reads_the_hierarchical_limit_below_the_own_levels() {
+    let machine = Machine::in_cgroup(
+        "v1-hierarchical",
+        "4:memory:/system.slice/svc.service\n3:cpu,cpuacct:/system.slice/svc.service\n1:name=systemd:/system.slice/svc.service\n",
+        V1_MOUNTS,
+    );
+    let own = "/sys/fs/cgroup/memory/system.slice/svc.service";
+    let slice = "/sys/fs/cgroup/memory/system.slice";
+    machine.file(&format!("{own}/memory.limit_in_bytes"), &v1_unlimited().to_string());
+    machine.file(&format!("{own}/memory.usage_in_bytes"), "1000\n");
+    machine.file(
+        &format!("{own}/memory.stat"),
+        "hierarchical_memory_limit 3000\ntotal_active_file 1\n",
+    );
+    machine.file(&format!("{slice}/memory.limit_in_bytes"), "3000\n");
+    machine.file(&format!("{slice}/memory.usage_in_bytes"), "2500\n");
+    machine.file(
+        &format!("{slice}/memory.stat"),
+        "hierarchical_memory_limit 3000\ntotal_active_file 200\ntotal_inactive_file 400\ntotal_dirty 100\ntotal_writeback 50\n",
+    );
+    assert_eq!(
+        limits(&*machine),
+        [Limit {
+            kind: ProcessLimitKind::CgroupV1 {
+                cgroup: "/system.slice".into()
+            },
+            limit_bytes: 3000,
+            used_bytes: 2500,
+            reclaimable_bytes: 450,
+            floor_bytes: 0,
+        }]
+    );
+    machine.file(
+        &format!("{own}/memory.stat"),
+        &format!("hierarchical_memory_limit {}\n", v1_unlimited()),
+    );
+    assert!(limits(&*machine).is_empty(), "no limit up the hierarchy");
+}
+
+/// A hybrid host's memory limits are its v1 hierarchy's, a container's
+/// v1 mount rooted at its own cgroup.
+#[test]
+fn a_hybrid_container_reads_its_v1_cgroup() {
+    let machine = Machine::in_cgroup(
+        "hybrid-container",
+        "13:misc:/docker/abc\n2:memory:/docker/abc\n1:name=systemd:/docker/abc\n0::/docker/abc\n",
+        "1294 1287 0:78 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,mode=755\n\
+         1296 1294 0:34 /docker/abc /sys/fs/cgroup/memory ro,nosuid,nodev,noexec,relatime master:16 - cgroup cgroup rw,memory\n",
+    );
+    machine.file("/sys/fs/cgroup/memory/memory.usage_in_bytes", "1500\n");
+    machine.file("/sys/fs/cgroup/memory/memory.stat", "hierarchical_memory_limit 4000\n");
+    assert_eq!(
+        limits(&*machine),
+        [Limit {
+            kind: ProcessLimitKind::CgroupV1 { cgroup: "/".into() },
+            limit_bytes: 4000,
+            used_bytes: 1500,
+            reclaimable_bytes: 0,
+            floor_bytes: 0,
+        }]
+    );
+}
+
+/// A cgroup v2 limit credits only clean file cache, never more than its
+/// usage, and binds the sample where it leaves the least.
+#[test]
+fn v2_headroom_credits_only_clean_file_cache() {
+    let machine = Machine::in_cgroup("v2-cache", "0::/worker\n", V2_MOUNT);
+    machine.file("/sys/fs/cgroup/worker/memory.max", "1000\n");
+    machine.file("/sys/fs/cgroup/worker/memory.current", "900\n");
+    for (stat, reclaimable, remaining) in [
+        ("active_file 200\ninactive_file 400\nfile_dirty 100\nfile_writeback 50\nanon 300\n", 450, 550),
+        ("active_file 200\ninactive_file 400\nfile_dirty 100\nfile_writeback 50\nfile_mapped 150\n", 300, 400),
+        ("active_file 300\ninactive_file 300\nfile_dirty 700\nfile_writeback 0\n", 0, 100),
+        ("active_file 0\ninactive_file 600\nfile_writeback 0\n", 0, 100),
+        ("active_file 600\ninactive_file 600\nfile_dirty 0\nfile_writeback 0\n", 900, 1000),
+    ] {
+        machine.file("/sys/fs/cgroup/worker/memory.stat", stat);
+        let limits = limits(&*machine);
+        assert_eq!((limits[0].used_bytes, limits[0].reclaimable_bytes), (900, reclaimable));
+        assert_eq!(limits[0].scope(u64::MAX).supply.balance(), remaining);
+    }
+    // A real multi-GiB container (e.g. 29.2 GiB rtx5090-bench with swap=0)
+    // reserves a 2 GiB OOM-safety floor below `memory.max` and excludes `file_mapped`.
+    let limit = 30 * GB;
+    let current = 20 * GB;
+    machine.file("/sys/fs/cgroup/worker/memory.max", &format!("{limit}\n"));
+    machine.file("/sys/fs/cgroup/worker/memory.current", &format!("{current}\n"));
+    machine.file(
+        "/sys/fs/cgroup/worker/memory.stat",
+        &format!(
+            "active_file {}\ninactive_file {}\nfile_dirty 0\nfile_writeback 0\nfile_mapped {}\n",
+            2 * GB,
+            2 * GB,
+            GB / 2
+        ),
+    );
+    let container = &limits(&*machine)[0];
+    assert_eq!(container.used_bytes, current + 2 * GB, "2 GiB OOM-safety floor reserved");
+    assert_eq!(container.reclaimable_bytes, 4 * GB - GB / 2, "file_mapped excluded from clean cache");
+    assert_eq!(container.scope(u64::MAX).supply.balance(), (limit - current - 2 * GB + 4 * GB - GB / 2) as i64);
+    // Small real container (128 MiB) scales proportionally without exceeding the limit.
+    let small_limit = 128 * 1024 * 1024;
+    machine.file("/sys/fs/cgroup/worker/memory.max", &format!("{small_limit}\n"));
+    machine.file("/sys/fs/cgroup/worker/memory.current", "0\n");
+    machine.file("/sys/fs/cgroup/worker/memory.stat", "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+    assert_eq!(limits(&*machine)[0].used_bytes, small_limit / 12);
+}
+
+/// `RLIMIT_AS` is a limit enforced against `VmSize`.
+#[test]
+fn rlimit_as_is_a_limit_against_vmsize() {
+    let mut machine = Machine::new("rlimit-as");
+    machine.address_space_limit = Some(8 * GB);
+    machine.file("/proc/self/status", "VmPeak:\t 2097152 kB\nVmSize:\t 1048576 kB\n");
+    assert_eq!(
+        limits(&*machine),
+        [Limit {
+            kind: ProcessLimitKind::AddressSpace,
+            limit_bytes: 8 * GB,
+            used_bytes: GB,
+            reclaimable_bytes: 0,
+            floor_bytes: 0,
+        }]
+    );
+    machine.address_space_limit = None;
+    assert!(limits(&*machine).is_empty());
+}
+
+/// `cpuset.mems` allowing a strict subset of the nodes with memory limits
+/// the process to theirs, their free pages above their own zones' low
+/// watermarks; allowing every one, to none.
+#[test]
+fn cpuset_mems_a_strict_subset_limits_to_those_nodes() {
+    let machine = Machine::new("cpuset-mems");
+    machine.file("/sys/devices/system/node/has_memory", "0-2\n");
+    machine.file(
+        "/proc/zoneinfo",
+        "Node 0, zone   Normal\n        low      1000\nNode 1, zone   Normal\n        low      100\nNode 2, zone   Normal\n        low      50\n",
+    );
+    machine.file(
+        "/sys/devices/system/node/node1/meminfo",
+        "Node 1 MemTotal:       16777216 kB\nNode 1 MemFree:         4194304 kB\nNode 1 Active(file):      102400 kB\nNode 1 Inactive(file):    102400 kB\nNode 1 Dirty:                  0 kB\nNode 1 Writeback:              0 kB\n",
+    );
+    machine.file(
+        "/sys/devices/system/node/node2/meminfo",
+        "Node 2 MemTotal:       16777216 kB\nNode 2 MemFree:        12582912 kB\n",
+    );
+    machine.file("/proc/self/status", "Mems_allowed:\t00000006\nMems_allowed_list:\t1-2\n");
+    assert_eq!(
+        limits(&*machine),
+        [Limit {
+            kind: ProcessLimitKind::AllowedNodes { nodes: vec![1, 2] },
+            limit_bytes: 32 * GB,
+            used_bytes: 16 * GB + 150 * 4096,
+            reclaimable_bytes: 200 * 1024 * 1024,
+            floor_bytes: 150 * 4096,
+        }]
+    );
+    machine.file("/proc/self/status", "Mems_allowed_list:\t0-2\n");
+    assert!(limits(&*machine).is_empty());
+}
+
+/// A private namespace's root setting no memory limit is reported once;
+/// one with rtx3090-b's 79.3 GB `memory.max` is a limit, not reported.
+#[test]
+fn an_unlimited_container_root_is_reported() {
+    let machine = Machine::in_cgroup("container", "0::/\n", V2_MOUNT);
+    machine.file("/sys/fs/cgroup/memory.max", "max\n");
+    machine.file("/sys/fs/cgroup/memory.high", "max\n");
+    machine.file("/sys/fs/cgroup/memory.current", "1000\n");
+    let reported = diagnostics(&*machine);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].source, seismic_topology::DiagnosticSource::Host);
+    assert!(reported[0].message.starts_with("container memory limit not set"));
+    assert!(limits(&*machine).is_empty());
+    machine.file("/sys/fs/cgroup/memory.max", "79337357312\n");
+    assert!(diagnostics(&*machine).is_empty());
+    assert_eq!(limits(&*machine), [cgroup_v2("/", 79_337_357_312, 1000 + 2 * GB)]);
+}
+
+/// The host's own root cgroup (no `memory.max`) is no container.
+#[test]
+fn the_hosts_root_cgroup_is_not_reported() {
+    let machine = Machine::in_cgroup("host-root", "0::/\n", V2_MOUNT);
+    assert!(diagnostics(&*machine).is_empty());
+}
+
+// The own cgroup.
+
+/// A cgroup v2 of this process alone is its own: its refaults, cold and
+/// zswapped pages are this process's.
+#[test]
+fn a_cgroup_of_this_process_alone_counts_its_own_paging_and_cold_pages() {
+    let machine = Machine::in_cgroup("own", "0::/app.scope\n", V2_MOUNT);
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file(
+        "/proc/vmstat",
+        "workingset_refault_anon 30\nworkingset_refault_file 40\n",
+    );
+    machine.file("/proc/self/status", "VmSwap:\t     100 kB\n");
+    machine.file(
+        "/sys/fs/cgroup/app.scope/memory.stat",
+        "inactive_anon 300\nzswap 70\nworkingset_refault_anon 5\nworkingset_refault_file 6\n",
+    );
+    machine.file(
+        "/sys/fs/cgroup/app.scope/cgroup.procs",
+        &format!("{}\n", std::process::id()),
+    );
+    machine.file(
+        "/sys/fs/cgroup/app.scope/cgroup.stat",
+        "nr_descendants 0\nnr_dying_descendants 0\n",
+    );
+    assert_eq!(
+        own_cgroup(&*machine),
+        Some(PathBuf::from("/sys/fs/cgroup/app.scope"))
+    );
+    let sample = sample(&*machine);
+    assert_eq!(
+        sample.harm,
+        Some(super::super::Harm { machine: 70, own: 11 })
+    );
+    assert_eq!(sample.cold, ColdPages { machine: 0, own: Some(300) });
+    assert_eq!(
+        sample.own_reclaimed.map(|own| (own.bytes, own.stored)),
+        Some((100 * 1024, 70))
+    );
+}
+
+/// A cgroup this process shares, by another member or a descendant, or
+/// under cgroup v1 alone, is not its own: no count of it is this
+/// process's.
+#[test]
+fn a_shared_cgroup_is_not_the_processs_own() {
+    let pid = std::process::id();
+    let own = |name: &str, procs: String, descendants: u32| {
+        let machine = Machine::in_cgroup(name, "0::/session-2.scope\n", V2_MOUNT);
+        machine.file("/sys/fs/cgroup/session-2.scope/cgroup.procs", &procs);
+        machine.file(
+            "/sys/fs/cgroup/session-2.scope/cgroup.stat",
+            &format!("nr_descendants {descendants}\n"),
+        );
+        own_cgroup(&*machine)
+    };
+    assert!(own("shared-sole", format!("{pid}\n"), 0).is_some());
+    assert_eq!(
+        own("shared-member", format!("{pid}\n1\n"), 0),
+        None,
+        "another process in the cgroup"
+    );
+    assert_eq!(
+        own("shared-descendant", format!("{pid}\n"), 1),
+        None,
+        "a descendant's counts in the cgroup's"
+    );
+    let v1 = Machine::in_cgroup("shared-v1", "4:memory:/svc\n", V1_MOUNTS);
+    v1.file("/sys/fs/cgroup/memory/svc/cgroup.procs", &format!("{pid}\n"));
+    assert_eq!(own_cgroup(&*v1), None);
+}
+
+/// `cpu_model` reads `/proc/cpuinfo`'s `model name`, falling back through ARM MIDR,
+/// `/proc/cpuinfo`'s `Hardware`, `/proc/device-tree/model`, and finally `CPU (<arch>)`.
+#[test]
+fn cpu_model_reads_cpuinfo_or_falls_back() {
+    let machine = Machine::new("cpu-model");
+    assert_eq!(cpu_model(&*machine), format!("CPU ({})", std::env::consts::ARCH));
+    machine.file("/proc/cpuinfo", "processor\t: 0\nmodel name\t: AMD EPYC 7763 64-Core Processor\n");
+    assert_eq!(cpu_model(&*machine), "AMD EPYC 7763 64-Core Processor");
+}
+
+#[test]
+fn cpu_model_decodes_arm_midr_graviton_and_big_little() {
+    let graviton4 = Machine::new("cpu-model-graviton4");
+    graviton4.file(
+        "/proc/cpuinfo",
+        "\
+processor\t: 0
+BogoMIPS\t: 2100.00
+Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics
+CPU implementer\t: 0x41
+CPU architecture: 8
+CPU variant\t: 0x0
+CPU part\t: 0xd4f
+CPU revision\t: 1
+
+processor\t: 1
+CPU implementer\t: 0x41
+CPU architecture: 8
+CPU variant\t: 0x0
+CPU part\t: 0xd4f
+CPU revision\t: 1
+",
+    );
+    assert_eq!(cpu_model(&*graviton4), "ARM Neoverse-V2");
+
+    let graviton2 = Machine::new("cpu-model-graviton2");
+    graviton2.file(
+        "/proc/cpuinfo",
+        "processor\t: 0\nCPU implementer\t: 0x41\nCPU part\t: 0xd0c\n",
+    );
+    assert_eq!(cpu_model(&*graviton2), "ARM Neoverse-N1");
+
+    let big_little = Machine::new("cpu-model-big-little");
+    big_little.file(
+        "/proc/cpuinfo",
+        "\
+processor\t: 0
+CPU implementer\t: 0x41
+CPU part\t: 0xd05
+
+processor\t: 1
+CPU implementer\t: 0x41
+CPU part\t: 0xd05
+
+processor\t: 2
+CPU implementer\t: 0x41
+CPU part\t: 0xd0b
+
+processor\t: 3
+CPU implementer\t: 0x41
+CPU part\t: 0xd0b
+",
+    );
+    assert_eq!(cpu_model(&*big_little), "ARM Cortex-A55 / ARM Cortex-A76");
+}
+
+#[test]
+fn cpu_model_falls_back_to_hardware_and_device_tree_model() {
+    let dt = Machine::new("cpu-model-device-tree");
+    dt.file(
+        "/proc/cpuinfo",
+        "processor\t: 0\nCPU implementer\t: 0x99\nCPU part\t: 0x999\n",
+    );
+    dt.file("/proc/device-tree/model", "Raspberry Pi 5 Model B Rev 1.0\0");
+    assert_eq!(cpu_model(&*dt), "Raspberry Pi 5 Model B Rev 1.0");
+
+    let hw = Machine::new("cpu-model-hardware");
+    hw.file(
+        "/proc/cpuinfo",
+        "processor\t: 0\nCPU implementer\t: 0x99\nCPU part\t: 0x999\nHardware\t: BCM2712\n",
+    );
+    hw.file("/proc/device-tree/model", "Raspberry Pi 5 Model B Rev 1.0\0");
+    assert_eq!(cpu_model(&*hw), "BCM2712");
+}
+
+/// `last_level_cache` returns `CacheSize::UNREPORTED` when cacheinfo is absent.
+#[test]
+fn last_level_cache_is_unreported_without_sysfs() {
+    let machine = Machine::new("no-cacheinfo");
+    assert_eq!(last_level_cache(&*machine), CacheSize::UNREPORTED);
+}
+
+/// A binding cgroup charges `memory.current` synchronously: `lag.growth` is
+/// `Duration::ZERO` when its clean file cache is 0 OR when `free_beyond_target > 0`
+/// (headroom below `memory.max - floor`), and `FLUSH_TIME` (2 s) only when
+/// `free_beyond_target <= 0` and clean cache from `memory.stat` can be evicted.
+#[test]
+fn cgroup_growth_lag_is_zero_without_clean_cache() {
+    let machine = Machine::in_cgroup("cgroup-lag", "0::/worker\n", V2_MOUNT);
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file("/sys/fs/cgroup/worker/memory.max", &format!("{}\n", 4 * GB));
+    machine.file("/sys/fs/cgroup/worker/memory.current", &format!("{}\n", GB));
+    machine.file(
+        "/sys/fs/cgroup/worker/memory.stat",
+        "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+    );
+    let no_cache = sample(&*machine);
+    assert_eq!(no_cache.total, 4 * GB, "cgroup binds over host");
+    assert_eq!(no_cache.supply.clean_cache, 0);
+    assert_eq!(no_cache.lag.growth, Duration::ZERO);
+
+    // Clean cache present, but `memory.current` (1 GiB) is well below
+    // `memory.max - floor` (4 GiB - 341 MiB), so `free_beyond_target > 0`
+    // and growth charges `memory.current` synchronously without evicting cache.
+    machine.file(
+        "/sys/fs/cgroup/worker/memory.stat",
+        "active_file 4096\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+    );
+    let with_headroom = sample(&*machine);
+    assert_eq!(with_headroom.total, 4 * GB, "cgroup binds over host");
+    assert_eq!(with_headroom.supply.clean_cache, 4096);
+    assert!(with_headroom.supply.free_beyond_target > 0);
+    assert_eq!(with_headroom.lag.growth, Duration::ZERO);
+
+    // Once `memory.current` reaches `memory.max - floor` (`free_beyond_target <= 0`)
+    // and clean cache is present, growth can evict cache whose drop in
+    // `memory.stat` lags within `FLUSH_TIME` (2 s).
+    machine.file("/sys/fs/cgroup/worker/memory.current", &format!("{}\n", 4 * GB));
+    let at_limit = sample(&*machine);
+    assert_eq!(at_limit.total, 4 * GB, "cgroup binds over host");
+    assert_eq!(at_limit.supply.clean_cache, 4096);
+    assert!(at_limit.supply.free_beyond_target <= 0);
+    assert_eq!(at_limit.lag.growth, Duration::from_secs(2));
+}
+
+/// Regression: CUDA `cuMemHostAlloc` allocates multi-GiB `shmem` that Linux
+/// accounts on the anon/unevictable LRU (never `active_file + inactive_file`)
+/// while still counting mapped `shmem` in `file_mapped`. `v2_limit` must
+/// subtract only regular-file mappings (`file_mapped - shmem`), never `shmem`
+/// itself or `shmem` twice.
+#[test]
+fn v2_clean_cache_excludes_only_regular_file_mappings_not_shmem() {
+    let machine = Machine::in_cgroup("v2-cuda-shmem", "0::/worker\n", V2_MOUNT);
+    let limit = 45 * GB;
+    let current = 40 * GB;
+    let shmem = 9 * GB;
+    let regular_mapped = 512 * 1024 * 1024;
+    let file_mapped = shmem + regular_mapped;
+    let active_file = 6 * GB;
+    let inactive_file = 12 * GB;
+    machine.file("/sys/fs/cgroup/worker/memory.max", &format!("{limit}\n"));
+    machine.file("/sys/fs/cgroup/worker/memory.current", &format!("{current}\n"));
+    machine.file(
+        "/sys/fs/cgroup/worker/memory.stat",
+        &format!(
+            "active_file {active_file}\ninactive_file {inactive_file}\nfile_dirty 0\nfile_writeback 0\nshmem {shmem}\nfile_mapped {file_mapped}\n"
+        ),
+    );
+    let container = &limits(&*machine)[0];
+    assert_eq!(
+        container.reclaimable_bytes,
+        active_file + inactive_file - regular_mapped,
+        "9 GiB cuMemHostAlloc shmem must not be subtracted from 18 GiB droppable file cache"
+    );
+}
+
+/// Reproduces `a56890` on a 64 GiB Vast.ai Linux container (`memory.max = 60 GiB`,
+/// `memory.swap.max = 0`, physical `MemTotal = 64 GiB`, host `SwapFree = 8 GiB`):
+/// 1. `v2_limit` reads `memory.swap.max = 0` and reserves `min(limit / 12, 4 GiB)`
+///    instead of capping at 2 GiB (leaving room for uncharged serving/driver RSS
+///    and `file_mapped` fault-ins that cannot swap).
+/// 2. `binding()` bounds immediate non-swapping supply (`free_beyond_target +
+///    clean_cache`) by the physical host even when host `SwapFree` inflates the
+///    host's total `balance()` above the cgroup's.
+#[test]
+fn swapless_v2_cgroup_reserves_swapless_floor_and_never_masks_host_immediate_exhaustion() {
+    let machine = Machine::in_cgroup("v2-swapless-64g", "0::/worker\n", V2_MOUNT);
+    let host_total_kib = 64 * 1024 * 1024;
+    // Physical host has only 1 GiB free + 0.5 GiB clean cache, plus 8 GiB swap-backed cold anon.
+    machine.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal: {host_total_kib} kB\n\
+             MemFree: 1048576 kB\n\
+             Active(file): 262144 kB\n\
+             Inactive(file): 262144 kB\n\
+             Dirty: 0 kB\n\
+             Writeback: 0 kB\n\
+             Inactive(anon): 8388608 kB\n\
+             SwapFree: 8388608 kB\n"
+        ),
+    );
+    machine.file("/proc/zoneinfo", "Node 0, zone Normal\n        low 1\n");
+    let limit = 60 * GB;
+    let current = 52 * GB;
+    machine.file("/sys/fs/cgroup/worker/memory.max", &format!("{limit}\n"));
+    machine.file("/sys/fs/cgroup/worker/memory.current", &format!("{current}\n"));
+    machine.file("/sys/fs/cgroup/worker/memory.swap.max", "0\n");
+    machine.file(
+        "/sys/fs/cgroup/worker/memory.stat",
+        "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+    );
+
+    // 1. Verify swapless cgroup_floor is 4 GiB (`min(60 GiB / 12, 4 GiB)`), not 2 GiB.
+    let container = &limits(&*machine)[0];
+    assert_eq!(container.used_bytes, current + 4 * GB);
+
+    // 2. Verify sample() does NOT let cgroup's 4 GiB immediate supply hide
+    //    the physical host's 1.5 GiB immediate supply behind 8 GiB host swap.
+    let s = sample(&*machine);
+    assert_eq!(s.total, limit);
+    assert_eq!(
+        s.supply.free_beyond_target + s.supply.clean_cache as i64,
+        (GB + GB / 2 - 4096) as i64,
+        "immediate non-swapping supply must stay bounded by the physical host (1.5 GiB - 1 page low watermark)"
+    );
+    assert_eq!(
+        s.supply.balance(),
+        (4 * GB) as i64,
+        "total pageable balance stays bounded by the cgroup (4 GiB)"
+    );
+}
+
+/// Reproduces F-047 on `cliqa-r3-cuda` (30.97 GiB bare-metal/VM Linux 7.0 AWS,
+/// `SwapTotal: 0 kB`, no cgroup limit, 2.49 GiB CMA in `/proc/zoneinfo` while
+/// `/proc/meminfo` reports `CmaTotal: 0 kB` and `CmaFree: ~2.3 GiB`):
+/// 1. `CmaFree` is excluded from `MemFree` (Linux `__zone_watermark_ok` excludes
+///    `NR_FREE_CMA_PAGES` from `GFP_KERNEL` and `pin_user_pages(FOLL_LONGTERM)`),
+///    and `cma_used = zoneinfo_cma - CmaFree` is excluded from `clean_cache` so
+///    immediate non-CMA supply is invariant as file cache moves into/out of CMA.
+/// 2. Explicit `SwapTotal: 0 kB` reserves the same `min(total / 12, 4 GiB)`
+///    swapless OOM-safety floor as a swapless cgroup, while hosts with swap
+///    enabled (`SwapTotal > 0`) keep the kernel zone `low` watermark.
+#[test]
+fn linux_cma_and_swapless_host_floor_prevent_pinned_oom() {
+    const TOTAL_KIB: u64 = 32_479_396; // 30.97 GiB (cliqa-r3-cuda)
+    const TOTAL: u64 = TOTAL_KIB * 1024;
+    const DMA32_CMA: u64 = 40_448;
+    const NORMAL_CMA: u64 = 613_376;
+    const TOTAL_CMA: u64 = (DMA32_CMA + NORMAL_CMA) * 4096; // 2.494 GiB
+    const SWAPLESS_FLOOR: u64 = TOTAL / 12; // 2.581 GiB (< 4 GiB cap)
+
+    let zoneinfo = format!(
+        "Node 0, zone    DMA32\n\
+                 low      2352\n\
+                 high     3072\n\
+                 cma      {DMA32_CMA}\n\
+               nr_free_cma  40448\n\
+         Node 0, zone   Normal\n\
+                 low      34789\n\
+                 high     41524\n\
+                 cma      {NORMAL_CMA}\n\
+               nr_free_cma  556030\n"
+    );
+
+    let machine = Machine::new("cliqa-r3-cma-swapless");
+    machine.file("/proc/zoneinfo", &zoneinfo);
+
+    // Case 1: At post-load with 22.5 GiB clean file cache (2.0 GiB sitting in CMA,
+    // CmaFree = 0.5 GiB) vs after clean cache evicts out of CMA into CmaFree.
+    let cma_free_a = 512 * 1024u64; // 512 MiB in KiB
+    let mem_free_a = 900 * 1024u64; // 900 MiB in KiB
+    let file_cache_a = 22 * 1024 * 1024u64; // 22 GiB in KiB
+    machine.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal: {TOTAL_KIB} kB\n\
+             MemFree: {mem_free_a} kB\n\
+             Active(file): 1048576 kB\n\
+             Inactive(file): {} kB\n\
+             Dirty: 0 kB\n\
+             Writeback: 0 kB\n\
+             SwapTotal: 0 kB\n\
+             SwapFree: 0 kB\n\
+             CmaTotal: 0 kB\n\
+             CmaFree: {cma_free_a} kB\n",
+            file_cache_a - 1048576,
+        ),
+    );
+    let at_load = sample(&*machine);
+    let imm_a = at_load.supply.free_beyond_target + at_load.supply.clean_cache as i64;
+    let expected_imm_a = (mem_free_a * 1024 + file_cache_a * 1024 - TOTAL_CMA) as i64 - SWAPLESS_FLOOR as i64;
+    assert_eq!(imm_a, expected_imm_a, "immediate supply must exclude total CMA and swapless floor");
+    assert_eq!(at_load.reclaim_band, (720 + 6735) * 4096, "reclaim_band remains zone high - low");
+
+    // Evicting 1.5 GiB of file cache out of CMA raises CmaFree and MemFree by 1.5 GiB
+    // while lowering clean_cache by 1.5 GiB: immediate non-CMA supply is strictly invariant!
+    let shift_kib = 1536 * 1024u64;
+    machine.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal: {TOTAL_KIB} kB\n\
+             MemFree: {} kB\n\
+             Active(file): 1048576 kB\n\
+             Inactive(file): {} kB\n\
+             Dirty: 0 kB\n\
+             Writeback: 0 kB\n\
+             SwapTotal: 0 kB\n\
+             SwapFree: 0 kB\n\
+             CmaTotal: 0 kB\n\
+             CmaFree: {} kB\n",
+            mem_free_a + shift_kib,
+            file_cache_a - 1048576 - shift_kib,
+            cma_free_a + shift_kib,
+        ),
+    );
+    let after_shift = sample(&*machine);
+    let imm_b = after_shift.supply.free_beyond_target + after_shift.supply.clean_cache as i64;
+    assert_eq!(imm_b, imm_a, "moving clean file cache out of CMA into CmaFree must not move non-CMA supply");
+
+    // Case 2: Exact dmesg state at OOM-kill on cliqa-r3-cuda (MemFree 2.49 GiB,
+    // CmaFree 2.29 GiB, file cache 3.8 MiB, SwapTotal 0): immediate supply MUST
+    // be deeply negative so host_guard stops long before non-CMA exhaustion.
+    machine.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal: {TOTAL_KIB} kB\n\
+             MemFree: 2615840 kB\n\
+             Active(file): 1124 kB\n\
+             Inactive(file): 2740 kB\n\
+             Dirty: 0 kB\n\
+             Writeback: 0 kB\n\
+             SwapTotal: 0 kB\n\
+             SwapFree: 0 kB\n\
+             CmaTotal: 0 kB\n\
+             CmaFree: 2399972 kB\n"
+        ),
+    );
+    let at_oom = sample(&*machine);
+    assert!(
+        at_oom.supply.free_beyond_target < -2 * GB as i64,
+        "at dmesg OOM state free_beyond_target must be deeply negative, got {}",
+        at_oom.supply.free_beyond_target
+    );
+    assert_eq!(at_oom.supply.total(), 0, "at dmesg OOM state supply must be 0");
+
+    // Case 3: With swap enabled (`SwapTotal > 0`) and no CMA, host floor stays
+    // at zoneinfo `low` (zero regression on swap-backed Linux hosts).
+    machine.file(
+        "/proc/zoneinfo",
+        "Node 0, zone Normal\n        low 34789\n        high 41524\n",
+    );
+    machine.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal: {TOTAL_KIB} kB\n\
+             MemFree: 10485760 kB\n\
+             SwapTotal: 8388608 kB\n\
+             SwapFree: 8388608 kB\n"
+        ),
+    );
+    let with_swap = sample(&*machine);
+    assert_eq!(
+        with_swap.supply.free_beyond_target,
+        (10 * GB - 34_789 * 4096) as i64,
+        "swap-backed Linux hosts keep the kernel zone low watermark"
+    );
+}
+
+/// Regression for issue #156: cgroup v2 `memory.high` is a soft kernel
+/// reclaim/throttle watermark (never OOM-killing), NOT a hard OOM ceiling:
+/// 1. When only `memory.high` is set (`memory.max = max`), `HostSample::total`
+///    stays at `MemTotal` (not clamped to `memory.high`), and `oom_floor` is
+///    NOT subtracted from `memory.high`.
+/// 2. When both `memory.max` and `memory.high` are set, `HostSample::total` is
+///    clamped to `memory.max`, `oom_floor` applies ONLY to `memory.max`, and
+///    `supply` takes the tighter of `(memory.max - oom_floor)` and `memory.high`.
+/// 3. Clear host diagnostics are emitted whenever a hard cgroup limit caps
+///    host RAM below `MemTotal` or a soft `memory.high` throttles below it.
+#[test]
+fn v2_memory_high_does_not_apply_oom_floor_or_clamp_total_and_diagnostics_report_caps() {
+    let machine = Machine::in_cgroup(
+        "v2-high-vs-max",
+        "0::/user.slice/user-1000.slice/app.scope\n",
+        V2_MOUNT,
+    );
+    // 32 GiB host with 24 GiB free and swap enabled.
+    machine.file(
+        "/proc/meminfo",
+        "MemTotal:       33554432 kB\n\
+         MemFree:        25165824 kB\n\
+         SwapTotal:       8388608 kB\n\
+         SwapFree:        8388608 kB\n",
+    );
+    machine.file("/proc/zoneinfo", "Node 0, zone Normal\n        low 1\n");
+
+    let slice = "/sys/fs/cgroup/user.slice/user-1000.slice";
+    let app = "/sys/fs/cgroup/user.slice/user-1000.slice/app.scope";
+    machine.file(&format!("{app}/memory.max"), "max\n");
+    machine.file(&format!("{app}/memory.high"), "max\n");
+    machine.file(&format!("{app}/memory.current"), &format!("{}\n", 2 * GB));
+
+    // Case 1: Soft `memory.high = 14 GiB`, `memory.max = max`, `memory.current = 10 GiB`.
+    machine.file(&format!("{slice}/memory.max"), "max\n");
+    machine.file(&format!("{slice}/memory.high"), &format!("{}\n", 14 * GB));
+    machine.file(&format!("{slice}/memory.current"), &format!("{}\n", 10 * GB));
+    machine.file(
+        &format!("{slice}/memory.stat"),
+        "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n",
+    );
+
+    let active = limits(&*machine);
+    assert_eq!(active, [cgroup_v2_high("/user.slice/user-1000.slice", 14 * GB, 10 * GB)]);
+    let s = sample(&*machine);
+    assert_eq!(s.total, 32 * GB, "soft memory.high must not clamp HostSample::total below MemTotal");
+    assert_eq!(
+        s.supply.free_beyond_target,
+        (4 * GB) as i64,
+        "memory.high must not subtract oom_floor (would have lost 14 GiB / 12 = 1.17 GiB)"
+    );
+    let diags = diagnostics(&*machine);
+    assert_eq!(diags.len(), 1, "expected soft memory.high diagnostic: {diags:?}");
+    assert!(
+        diags[0].message.contains("cgroup soft memory throttle active")
+            && diags[0].message.contains("/user.slice/user-1000.slice")
+            && diags[0].message.contains("memory.high"),
+        "unexpected diagnostic: {}",
+        diags[0].message
+    );
+
+    // Case 2: Hard `memory.max = 16 GiB` AND soft `memory.high = 14 GiB`, `current = 10 GiB`.
+    // `memory.max - oom_floor(16 GiB)` = 16 - 1.33 = 14.67 GiB > 14 GiB (`memory.high` binds supply),
+    // while `total` is clamped to hard `memory.max = 16 GiB`.
+    machine.file(&format!("{slice}/memory.max"), &format!("{}\n", 16 * GB));
+    let s = sample(&*machine);
+    assert_eq!(s.total, 16 * GB, "hard memory.max clamps HostSample::total");
+    assert_eq!(
+        s.supply.free_beyond_target,
+        (4 * GB) as i64,
+        "supply is 14 GiB - 10 GiB (memory.high without oom_floor), not 14 GiB - 1.17 GiB - 10 GiB"
+    );
+    let diags = diagnostics(&*machine);
+    assert_eq!(diags.len(), 2, "expected both hard cap and soft throttle diagnostics: {diags:?}");
+    assert!(
+        diags.iter().any(|d| d.message.contains("cgroup memory limit active") && d.message.contains("memory.max")),
+        "missing hard memory.max diagnostic: {diags:?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.message.contains("cgroup soft memory throttle active") && d.message.contains("memory.high")),
+        "missing soft memory.high diagnostic: {diags:?}"
+    );
+
+    // Case 3: Hard `memory.max = 15 GiB` AND soft `memory.high = 14.5 GiB`, `current = 10 GiB`.
+    // `memory.max - oom_floor(15 GiB)` = 15 - 1.25 = 13.75 GiB < 14.5 GiB (`memory.max` OOM floor binds supply).
+    machine.file(&format!("{slice}/memory.max"), &format!("{}\n", 15 * GB));
+    machine.file(&format!("{slice}/memory.high"), &format!("{}\n", 14 * GB + GB / 2));
+    let s = sample(&*machine);
+    assert_eq!(s.total, 15 * GB);
+    assert_eq!(
+        s.supply.free_beyond_target,
+        (15 * GB - 10 * GB - (15 * GB) / 12) as i64,
+        "OOM-safety floor below hard memory.max binds when tighter than memory.high"
+    );
+}
+
+#[test]
+fn kernel_misc_reclaimable_counts_as_clean_cache_outside_cma() {
+    // Regression for NVIDIA Linux driver 615+ `EnableSystemMemoryPools` (and
+    // ZFS ARC / DRM TTM): unloading a Vulkan/CUDA model returns pinned host
+    // pages into a shrinker-backed pool reported under `KReclaimable`
+    // (`NR_KERNEL_MISC_RECLAIMABLE = KReclaimable - SReclaimable`). Even when
+    // `cma_used` exceeds file cache (wiping movable file cache to 0), non-CMA
+    // kernel misc reclaimable pools must remain counted in `clean_cache`.
+    let machine = Machine::new("kernel-misc-reclaimable");
+    machine.file(
+        "/proc/meminfo",
+        "MemTotal:       65758800 kB\n\
+         MemFree:         3708032 kB\n\
+         Active(file):    1282096 kB\n\
+         Inactive(file):  2592036 kB\n\
+         Dirty:               348 kB\n\
+         Writeback:             0 kB\n\
+         Mapped:           717768 kB\n\
+         Shmem:            271852 kB\n\
+         KReclaimable:   15093416 kB\n\
+         SReclaimable:     360096 kB\n\
+         SwapTotal:       8388604 kB\n\
+         SwapFree:        8166140 kB\n\
+         CmaTotal:              0 kB\n\
+         CmaFree:           98172 kB\n",
+    );
+    // 4.63 GiB CMA in zone Normal (~4.60 GiB used) wipes file cache (3.27 GiB) to 0.
+    machine.file(
+        "/proc/zoneinfo",
+        "Node 0, zone Normal\n\
+                 low      31697\n\
+                 high     39621\n\
+                 cma      1213952\n\
+               nr_free_cma  8158\n",
+    );
+    let s = sample(&*machine);
+    let expected_misc = (15_093_416u64 - 360_096u64) * 1024;
+    assert_eq!(
+        s.supply.clean_cache, expected_misc,
+        "NR_KERNEL_MISC_RECLAIMABLE must survive CMA exclusion and count as clean_cache"
+    );
+}
+
+/// Regression for issue #536: Proxmox/Debian LXC containers with `lxcfs`
+/// virtualize `MemTotal`, `MemFree`, LRU file/anon counts, and `SReclaimable`
+/// to the container's cgroup (e.g. 64 GiB = 68,719,476,736 bytes) while passing
+/// host-wide `KReclaimable` (and `CmaFree` / `/proc/zoneinfo`) through from
+/// the larger physical host (e.g. 187 GiB).
+///
+/// 1. When `/proc/self/mountinfo` shows `/proc/meminfo` mounted on `fuse.lxcfs`,
+///    host-wide `KReclaimable` and host CMA/zoneinfo are excluded so container
+///    supply stays exact (both near-empty and half-full) and never exceeds
+///    `MemTotal`.
+/// 2. Even without `/proc/self/mountinfo`, disjoint-bucket bounding of
+///    `kernel_misc_reclaimable` and capping `clean_cache <= total - raw_free`
+///    guarantee `supply.total() <= sample.total` by construction, preventing
+///    the startup `SIGABRT` in `memory/supply.rs`.
+#[test]
+fn lxcfs_host_wide_kreclaimable_never_exceeds_container_memtotal_or_inflates_supply() {
+    const TOTAL_KIB: u64 = 67_108_864; // 64 GiB = 68,719,476,736 bytes (exact #536 figure)
+    const TOTAL: u64 = TOTAL_KIB * 1024;
+    const LXCFS_MOUNTINFO: &str = "\
+        29 22 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n\
+        88 21 0:42 /proc/meminfo /proc/meminfo rw,nosuid,nodev,relatime - fuse.lxcfs lxcfs rw,user_id=0,group_id=0,allow_other\n";
+
+    // Case 1: Near-empty 64 GiB Proxmox LXC container where raw
+    // `MemFree + file_cache + (host KReclaimable - container SReclaimable)`
+    // exceeds 64 GiB (~68.24 GiB, matching #536's 73,270,541,312 > 68,719,476,736).
+    let lxc = Machine::new("lxcfs-64g-near-empty");
+    lxc.file("/proc/self/mountinfo", LXCFS_MOUNTINFO);
+    lxc.file(
+        "/proc/zoneinfo",
+        // Unvirtualized 187 GiB host zoneinfo with 4 GiB host CMA.
+        "Node 0, zone Normal\n\
+                 low      131072\n\
+                 high     163840\n\
+                 cma      1048576\n\
+               nr_free_cma 1048576\n",
+    );
+    lxc.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        62914560 kB\n\
+             MemAvailable:   65011712 kB\n\
+             Active(file):    1048576 kB\n\
+             Inactive(file):  1048576 kB\n\
+             Active(anon):    1572864 kB\n\
+             Inactive(anon):   262144 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SReclaimable:     131072 kB\n\
+             SUnreclaim:       131072 kB\n\
+             KReclaimable:    8388608 kB\n\
+             CmaTotal:              0 kB\n\
+             CmaFree:         4194304 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let s = sample(&*lxc);
+    assert_eq!(s.total, TOTAL);
+    assert!(
+        s.supply.total() <= s.total,
+        "supply {} must never exceed total {}",
+        s.supply.total(),
+        s.total
+    );
+    // Container has 2 GiB clean file cache; host's 8 GiB KReclaimable and
+    // 4 GiB CmaFree must neither inflate clean_cache nor subtract from MemFree.
+    assert_eq!(s.supply.clean_cache, 2 * GB);
+    assert!(
+        s.supply.free_beyond_target > (59 * GB) as i64,
+        "host CmaFree must not subtract 4 GiB from lxcfs container MemFree (got {})",
+        s.supply.free_beyond_target
+    );
+
+    // Case 2: Half-full 64 GiB LXC container (MemFree = 30 GiB) where host's
+    // 16 GiB KReclaimable would NOT exceed MemTotal, yet still must not inflate
+    // container clean_cache under fuse.lxcfs.
+    lxc.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        31457280 kB\n\
+             Active(file):    1048576 kB\n\
+             Inactive(file):  1048576 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SReclaimable:     131072 kB\n\
+             KReclaimable:   16777216 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let half = sample(&*lxc);
+    assert_eq!(half.supply.clean_cache, 2 * GB);
+    assert!(half.supply.total() <= half.total);
+
+    // Case 3: Synthetic inconsistent `/proc/meminfo` WITHOUT `/proc/self/mountinfo`
+    // (e.g. restricted sandbox or unit fixture where MemFree + file_cache +
+    // KReclaimable > MemTotal): supply MUST still stay <= total by construction.
+    let no_mount = Machine::new("lxcfs-no-mountinfo");
+    no_mount.file("/proc/zoneinfo", "Node 0, zone Normal\n        low 1\n");
+    no_mount.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        62914560 kB\n\
+             Active(file):    1048576 kB\n\
+             Inactive(file):  1048576 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SReclaimable:     131072 kB\n\
+             KReclaimable:   16777216 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let capped = sample(&*no_mount);
+    assert_eq!(capped.total, TOTAL);
+    assert!(
+        capped.supply.total() <= capped.total,
+        "supply {} must stay <= total {} even without mountinfo",
+        capped.supply.total(),
+        capped.total
+    );
+
+    // Case 4: Pathological `/proc/meminfo` where MemFree + file_cache alone
+    // exceeds MemTotal (e.g. per-CPU vmstat skew or broken virtualizer).
+    no_mount.file(
+        "/proc/meminfo",
+        &format!(
+            "MemTotal:       {TOTAL_KIB} kB\n\
+             MemFree:        67108864 kB\n\
+             Active(file):    4194304 kB\n\
+             Inactive(file):  4194304 kB\n\
+             Dirty:                 0 kB\n\
+             Writeback:             0 kB\n\
+             SwapTotal:       4194304 kB\n\
+             SwapFree:        4194304 kB\n"
+        ),
+    );
+    let skewed = sample(&*no_mount);
+    assert_eq!(skewed.total, TOTAL);
+    assert_eq!(skewed.supply.clean_cache, 0);
+    assert!(skewed.supply.total() <= skewed.total);
+}
+
+#[test]
+fn linux_user_reserve_composes_with_cgroup_without_double_reserving_or_drift() {
+    use super::memory::sample_with_limits;
+    use seismic_topology::StoreMemoryLimit;
+
+    let machine = Machine::new("user-limits-cgroup");
+    machine.file(
+        "/proc/meminfo",
+        "MemTotal:       67108864 kB\n\
+         MemFree:        41943040 kB\n\
+         Active(file):    4194304 kB\n\
+         Inactive(file):  4194304 kB\n\
+         Dirty:                 0 kB\n\
+         Writeback:             0 kB\n\
+         Mapped:                0 kB\n\
+         Shmem:                 0 kB\n\
+         SwapTotal:       8388608 kB\n\
+         SwapFree:        8388608 kB\n",
+    );
+    machine.file("/proc/self/cgroup", "0::/app\n");
+    machine.file("/proc/self/mountinfo", "28 1 0:25 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
+    machine.file("/sys/fs/cgroup/app/memory.max", &format!("{}\n", 24 * GB));
+    machine.file("/sys/fs/cgroup/app/memory.current", &format!("{}\n", 4 * GB));
+    machine.file("/sys/fs/cgroup/app/memory.stat", "active_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+
+    let base = sample_with_limits(&*machine, &StoreMemoryLimit::default());
+    // Cgroup 24 GiB has oom_floor = min(24 GiB / 12, 2 GiB) = 2 GiB, so supply = 24 - 4 - 2 = 18 GiB.
+    assert_eq!(base.total, 24 * GB);
+    assert_eq!(base.supply.total(), 18 * GB);
+    let base_used = i128::from(base.total) - i128::from(base.supply.balance());
+
+    // User sets reserve_bytes = 6 GiB (> 2 GiB cgroup oom_floor): extra = 4 GiB only (no double-reserve).
+    let limited = sample_with_limits(
+        &*machine,
+        &StoreMemoryLimit {
+            max_bytes: Some(30 * GB),
+            reserve_bytes: Some(6 * GB),
+        },
+    );
+    assert_eq!(limited.user_reserve, 4 * GB);
+    assert_eq!(limited.total, 20 * GB);
+    assert_eq!(limited.supply.total(), 14 * GB);
+    assert_eq!(limited.user_cap, Some(30 * GB));
+    assert_eq!(
+        i128::from(limited.total) - i128::from(limited.supply.balance()),
+        base_used,
+        "cgroup + reserve_bytes must keep used invariant"
+    );
+}

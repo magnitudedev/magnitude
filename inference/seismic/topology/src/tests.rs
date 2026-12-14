@@ -3,25 +3,33 @@
 //! recorded machines and their sources are `crate::fixtures`'.
 
 use crate::fixtures::{
-    a10_8q, assert_consistent, executor, gb10, linux_host, lunar_lake, m4_pro,
-    m4_pro_without_unified_memory, placement, rtx3090, rtx3090_cuda, rtx3090_granting, rtx3090_host,
-    rtx3090_most_granted, rtx3090_uuid, rtx3090_volume, rtx3090_vulkan, ryzen_igpu_and_rtx4070,
-    show, strix_halo_linux, strix_halo_windows, topology, uuid, volume, A10_8Q_CUDA_USABLE, A10_8Q_VULKAN_HEAP, GB,
-    GB10_CUDA_TOTAL, GB10_UUID, GB10_VULKAN_HEAP, LUNAR_LAKE_HEAP, LUNAR_LAKE_UUID,
-    M4_PRO_REGISTRY, M4_PRO_WORKING_SET, RTX3090_CUDA_TOTAL, RTX3090_CUDA_USABLE, RTX3090_HOST,
-    RTX3090_VULKAN_DRIVER, RTX3090_VULKAN_HEAP, RTX4070_HEAP, RTX4070_UUID, RYZEN_IGPU_HEAPS,
-    RYZEN_IGPU_UUID, STRIX_HALO_LINUX_HEAPS, STRIX_HALO_LINUX_UUID, STRIX_HALO_WINDOWS_DEDICATED,
-    STRIX_HALO_WINDOWS_HEAPS, STRIX_HALO_WINDOWS_LUID, STRIX_HALO_WINDOWS_UUID,
+    a10_8q, arrow_lake_linux, assert_consistent, executor, gb10, linux_host, lunar_lake,
+    lunar_lake_windows, m4_pro, m4_pro_without_unified_memory, placement, radeon_780m_windows,
+    rtx3090, rtx3090_cuda,
+    rtx3090_granting, rtx3090_host, rtx3090_most_granted, rtx3090_uuid, rtx3090_volume,
+    rtx3090_vulkan, ryzen_7530u_windows, ryzen_igpu_and_rtx4070, show, strix_halo_linux,
+    strix_halo_windows, topology, uuid, volume, vulkan, windows_host, A10_8Q_CUDA_USABLE,
+    A10_8Q_VULKAN_HEAP, ARROW_LAKE_LINUX_HEAP, ARROW_LAKE_LINUX_UUID, GB, GB10_CUDA_TOTAL,
+    GB10_HOST, GB10_UUID, GB10_VULKAN_HEAP, LUNAR_LAKE_HEAP, LUNAR_LAKE_MAX_ALLOCATION,
+    LUNAR_LAKE_UUID, LUNAR_LAKE_WINDOWS_DEDICATED, LUNAR_LAKE_WINDOWS_HEAP,
+    LUNAR_LAKE_WINDOWS_LUID, M4_PRO_REGISTRY, M4_PRO_WORKING_SET, RADEON_780M_WINDOWS_HEAPS,
+    RADEON_780M_WINDOWS_UUID, RTX3090_CUDA_TOTAL, RTX3090_CUDA_USABLE, RTX3090_HOST,
+    RTX3090_VULKAN_DRIVER, RTX3090_VULKAN_HEAP, RTX4070_HEAP, RTX4070_UUID,
+    RYZEN_7530U_WINDOWS_HEAPS, RYZEN_7530U_WINDOWS_UUID, RYZEN_IGPU_HEAPS, RYZEN_IGPU_UUID,
+    STRIX_HALO_LINUX_HEAPS, STRIX_HALO_LINUX_UUID, STRIX_HALO_WINDOWS_DEDICATED,
+    STRIX_HALO_WINDOWS_HEAPS, STRIX_HALO_WINDOWS_LUID, STRIX_HALO_WINDOWS_OS,
+    STRIX_HALO_WINDOWS_UUID,
 };
 use crate::model::{
-    Availability, DeviceMemory, DeviceTopology, PhysicalIdentity, Reported, ReportedBy,
-    Reservation, ReservedRecords, StoreId, StoreKind,
+    Availability, CacheSize, DeviceMemory, DeviceTopology, Grant, GrantKind, GrantSource,
+    PhysicalIdentity, Reported, ReportedBy, StoreId, StoreKind,
 };
-use crate::placement::{Contract, Placing, ReservedContract};
+use crate::placement::Contract;
+use crate::processors::HostNode;
 use crate::reports::Reports;
 use crate::selector::ExecutorSelector;
+use crate::system::{FormFactor, HardwareIdentity, SystemIdentity};
 use seismic_lang::registry::BackendName;
-use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,8 +50,11 @@ fn store_of(topology: &DeviceTopology, kind: &StoreKind) -> StoreId {
         .id()
 }
 
-fn reported(value: u64, by: ReportedBy) -> Option<Reported<u64>> {
-    Some(Reported::new(value, by))
+fn grant(value: u64, by: ReportedBy, kind: GrantKind) -> Option<Grant> {
+    Some(Grant {
+        bytes: Reported::new(value, by),
+        kind,
+    })
 }
 
 #[test]
@@ -55,7 +66,11 @@ fn m4_pro_places_metal_on_host_ram_under_its_working_set() {
     let registry = PhysicalIdentity::Registry(M4_PRO_REGISTRY);
     let metal = executor(&topology, BackendName::Metal, &registry);
     let cpu = topology.resolve(ExecutorSelector::HostCpu).unwrap();
-    let working_set = reported(M4_PRO_WORKING_SET, ReportedBy::MetalRecommendedWorkingSet);
+    let working_set = grant(
+        M4_PRO_WORKING_SET,
+        ReportedBy::MetalRecommendedWorkingSet,
+        GrantKind::Wired,
+    );
     for kind in Contract::ALL {
         assert_eq!(
             placement(&topology, metal, kind),
@@ -69,135 +84,6 @@ fn m4_pro_places_metal_on_host_ram_under_its_working_set() {
     assert!(topology.transfer_paths().is_empty());
 }
 
-/// A backing past the bytes a `u64` counts is none, as is the charge
-/// holding it, where the bytes themselves fit.
-#[test]
-fn a_backing_past_u64_is_none() {
-    let reservation = crate::Reservation {
-        granule: 1 << 21,
-        host_addressed: true,
-        chunks: None,
-    };
-    let last = u64::MAX - (u64::MAX % reservation.granule);
-    assert_eq!(reservation.backing(last), Some(last));
-    assert_eq!(reservation.backing(last + 1), None);
-    assert_eq!(
-        reservation.charge(ReservedRecords::of(NonZeroU64::MIN), 1, last + 1),
-        None
-    );
-}
-
-/// A chunked reservation's chunk is the least of whole records and whole
-/// chunk units no smaller than its granule, so its backing holds less than
-/// one such chunk past the committed records. At the M4 Pro's Metal
-/// reservation, for the records Qwen3.6-35B-A3B Q4 banks (gate and up
-/// Q4_K, down Q5_K and Q6_K as Metal holds them), each chunk is three or
-/// four records of about 2.3 MB, where the least multiple of granule and
-/// record was 32 or 64 records of up to 54 MiB.
-#[test]
-fn a_chunked_reservation_backs_the_least_chunk_of_whole_records() {
-    let topology = topology(&m4_pro());
-    let metal = executor(
-        &topology,
-        BackendName::Metal,
-        &PhysicalIdentity::Registry(M4_PRO_REGISTRY),
-    );
-    let reservation = metal.reserving(ReservedContract::DeviceOnly).unwrap().unwrap();
-    let unit = reservation.chunks.unwrap().unit;
-    for (record, records) in [(589_824u64, 4u64), (753_664, 3), (884_736, 3)] {
-        let record = NonZeroU64::new(record).unwrap();
-        let chunks = reservation.of_records(ReservedRecords::of(record));
-        let record = record.get();
-        let chunk = chunks.granule;
-        assert_eq!(chunk, records * record, "{record}");
-        assert_eq!(
-            (chunk % unit, chunk >= reservation.granule),
-            (0, true),
-            "{record}"
-        );
-        // One record fewer is under the granule.
-        assert!(chunk - record < reservation.granule, "{record}");
-        // The rule is its own fixed point.
-        assert_eq!(
-            chunks.of_records(ReservedRecords::of(NonZeroU64::new(record).unwrap())),
-            chunks
-        );
-        // 238 slots of 37 layers' records are backed by less than a chunk
-        // past them.
-        let bytes = 238 * 37 * record;
-        assert!(chunks.backing(bytes).unwrap() - bytes < chunk, "{record}");
-    }
-    // A record of whole granules is its own chunk.
-    let granules = NonZeroU64::new(3 * reservation.granule).unwrap();
-    assert_eq!(
-        reservation
-            .of_records(ReservedRecords::of(granules))
-            .granule,
-        granules.get()
-    );
-}
-
-/// A range whose records carry another form's larger views (a conveyor's
-/// stored records packed in a bank's) is chunked so each view lies whole in
-/// a chunk: the least chunk of whole records and units no smaller than the
-/// largest view, which the packing then admits.
-#[test]
-fn a_chunk_holds_the_largest_view_its_records_carry() {
-    let topology = topology(&m4_pro());
-    let metal = executor(
-        &topology,
-        BackendName::Metal,
-        &PhysicalIdentity::Registry(M4_PRO_REGISTRY),
-    );
-    let reservation = metal.reserving(ReservedContract::DeviceOnly).unwrap().unwrap();
-    let record = NonZeroU64::new(2_359_296).unwrap();
-    let view = NonZeroU64::new(2_752_512).unwrap();
-    let alone = reservation.of_records(ReservedRecords::of(record));
-    assert_eq!(
-        alone.packing(view.get()),
-        None,
-        "a chunk of one record holds no larger view"
-    );
-    let carrying = reservation.of_records(ReservedRecords::of(record).carrying(view));
-    assert_eq!(carrying.granule, 2 * record.get());
-    assert!(carrying.packing(view.get()).is_some());
-    // A view no larger than the granule leaves the chunk as it was.
-    let small = NonZeroU64::new(4096).unwrap();
-    assert_eq!(
-        reservation.of_records(ReservedRecords::of(record).carrying(small)),
-        alone
-    );
-}
-
-/// Records pack only where a chunk holds one whole: a record of no bytes,
-/// or one larger than a chunk, has no packing.
-#[test]
-fn only_a_record_a_chunk_holds_whole_packs() {
-    let topology = topology(&m4_pro());
-    let metal = executor(
-        &topology,
-        BackendName::Metal,
-        &PhysicalIdentity::Registry(M4_PRO_REGISTRY),
-    );
-    let chunks = metal
-        .reserving(ReservedContract::DeviceOnly)
-        .unwrap()
-        .unwrap()
-        .of_records(ReservedRecords::of(NonZeroU64::new(589_824).unwrap()));
-    assert_eq!(
-        (chunks.packing(0), chunks.packing(chunks.granule + 1)),
-        (None, None)
-    );
-    let packing = chunks.packing(589_824).unwrap();
-    // Four records fill the chunk; the fifth starts the next.
-    assert_eq!(
-        (packing.end(0, 4), packing.at(0, 4)),
-        (chunks.granule, chunks.granule)
-    );
-    // A record that does not fit the rest of a chunk starts the next.
-    assert_eq!(packing.at(chunks.granule - 1, 0), chunks.granule);
-}
-
 /// A machine granting a backend's device storage other bytes than it
 /// recorded grants them on that backend's device path, the grant stable fit
 /// plans against, and leaves the other backend's as recorded: a test that
@@ -208,7 +94,7 @@ fn rtx3090_granting_grants_the_backends_device_path_alone() {
     let grant_of = |topology: &DeviceTopology, backend| {
         placement(topology, executor(topology, backend, &gpu), Contract::DeviceOnly)
             .into_iter()
-            .map(|(_, grant)| grant.map(|grant| grant.value))
+            .map(|(_, grant)| grant.map(|grant| grant.bytes.value))
             .collect::<Vec<_>>()
     };
     for (backend, other, recorded) in [
@@ -244,7 +130,11 @@ fn rtx3090_cuda_and_vulkan_share_its_memory_under_their_own_grants() {
         placement(&topology, cuda, Contract::DeviceOnly),
         [(
             own.clone(),
-            reported(RTX3090_CUDA_USABLE, ReportedBy::CudaUsableMemory)
+            grant(
+                RTX3090_CUDA_USABLE,
+                ReportedBy::CudaUsableMemory,
+                GrantKind::DeviceOpened,
+            )
         )]
     );
     for kind in [Contract::Upload, Contract::Shared] {
@@ -254,8 +144,8 @@ fn rtx3090_cuda_and_vulkan_share_its_memory_under_their_own_grants() {
         );
     }
     assert_eq!(
-        cuda.paths(Placing::Fixed(Contract::Upload)),
-        cuda.paths(Placing::Fixed(Contract::Shared))
+        cuda.paths(Contract::Upload),
+        cuda.paths(Contract::Shared)
     );
     // ReBAR: the device-local host-visible type is on the 24 GiB heap, so
     // upload storage shares device storage's path; host storage is host RAM
@@ -265,17 +155,28 @@ fn rtx3090_cuda_and_vulkan_share_its_memory_under_their_own_grants() {
             placement(&topology, vulkan, kind),
             [(
                 own.clone(),
-                reported(RTX3090_VULKAN_HEAP, ReportedBy::VulkanHeap)
+                grant(
+                    RTX3090_VULKAN_HEAP,
+                    ReportedBy::VulkanHeap,
+                    GrantKind::DeviceUnopened,
+                )
             )]
         );
     }
     assert_eq!(
-        vulkan.paths(Placing::Fixed(Contract::DeviceOnly)),
-        vulkan.paths(Placing::Fixed(Contract::Upload))
+        vulkan.paths(Contract::DeviceOnly),
+        vulkan.paths(Contract::Upload)
     );
     assert_eq!(
         placement(&topology, vulkan, Contract::Shared),
-        [(StoreKind::HostRam, None)]
+        [(
+            StoreKind::HostRam,
+            grant(
+                101_123_254_272,
+                ReportedBy::VulkanHeap,
+                GrantKind::DiscreteHostAperture,
+            )
+        )]
     );
     assert_eq!(topology.transfer_paths().len(), 4);
 }
@@ -295,14 +196,22 @@ fn gb10_places_every_executor_on_host_ram() {
             placement(&topology, cuda, kind),
             [(
                 StoreKind::HostRam,
-                reported(GB10_CUDA_TOTAL, ReportedBy::CudaTotalMemory)
+                grant(
+                    GB10_CUDA_TOTAL,
+                    ReportedBy::CudaTotalMemory,
+                    GrantKind::HostLimit,
+                )
             )]
         );
         assert_eq!(
             placement(&topology, vulkan, kind),
             [(
                 StoreKind::HostRam,
-                reported(GB10_VULKAN_HEAP, ReportedBy::VulkanHeaps)
+                grant(
+                    GB10_VULKAN_HEAP,
+                    ReportedBy::VulkanHeaps,
+                    GrantKind::HostBudget,
+                )
             )]
         );
     }
@@ -322,7 +231,11 @@ fn strix_halo_on_linux_is_granted_its_heaps_together() {
             placement(&topology, vulkan, kind),
             [(
                 StoreKind::HostRam,
-                reported(STRIX_HALO_LINUX_HEAPS.iter().sum(), ReportedBy::VulkanHeaps)
+                grant(
+                    STRIX_HALO_LINUX_HEAPS.iter().sum(),
+                    ReportedBy::VulkanHeaps,
+                    GrantKind::HostBudget,
+                )
             )]
         );
     }
@@ -365,16 +278,18 @@ fn strix_halo_on_windows_places_its_dedicated_memory_first() {
             [
                 (
                     radeon.clone(),
-                    reported(
+                    grant(
                         STRIX_HALO_WINDOWS_DEDICATED,
-                        ReportedBy::DxgiDedicatedMemory
+                        ReportedBy::DxgiDedicatedMemory,
+                        GrantKind::HostBudget,
                     )
                 ),
                 (
                     StoreKind::HostRam,
-                    reported(
+                    grant(
                         total - STRIX_HALO_WINDOWS_DEDICATED,
-                        ReportedBy::VulkanHeapsBeyondDedicated
+                        ReportedBy::VulkanHeapsBeyondDedicated,
+                        GrantKind::HostBudget,
                     )
                 ),
             ]
@@ -395,8 +310,89 @@ fn lunar_lake_is_granted_its_one_heap() {
         placement(&topology, vulkan, Contract::DeviceOnly),
         [(
             StoreKind::HostRam,
-            reported(LUNAR_LAKE_HEAP, ReportedBy::VulkanHeaps)
+            grant(
+                LUNAR_LAKE_HEAP,
+                ReportedBy::VulkanHeaps,
+                GrantKind::HostBudget,
+            )
         )]
+    );
+}
+
+#[test]
+fn lunar_lake_on_windows_uses_shared_system_ram_beyond_128mb_dedicated() {
+    let topology = topology(&lunar_lake_windows());
+    show("Lunar Lake, Windows (#275; Arc 140V 128 MiB dedicated + shared)", &topology);
+    assert_consistent(&topology);
+    let gpu = uuid(LUNAR_LAKE_UUID);
+    let arc = device_memory(&topology, gpu);
+    assert_eq!(
+        topology.store(store_of(&topology, &arc)).unwrap().capacity(),
+        Reported::new(LUNAR_LAKE_WINDOWS_DEDICATED, ReportedBy::DxgiDedicatedMemory)
+    );
+    let vulkan = topology.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    for kind in Contract::ALL {
+        assert_eq!(
+            placement(&topology, vulkan, kind),
+            [
+                (
+                    arc.clone(),
+                    grant(
+                        LUNAR_LAKE_WINDOWS_DEDICATED,
+                        ReportedBy::DxgiDedicatedMemory,
+                        GrantKind::HostBudget,
+                    )
+                ),
+                (
+                    StoreKind::HostRam,
+                    grant(
+                        LUNAR_LAKE_WINDOWS_HEAP - LUNAR_LAKE_WINDOWS_DEDICATED,
+                        ReportedBy::VulkanHeapsBeyondDedicated,
+                        GrantKind::HostBudget,
+                    )
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn windows_igpu_with_128mb_device_local_and_large_shared_heap_grants_both() {
+    const DEDICATED: u64 = 128 << 20;
+    const SHARED_HEAP: u64 = 16 * GB;
+    let mut reports = windows_host(32 * GB, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(crate::reports::AdapterReport {
+        luid: LUNAR_LAKE_WINDOWS_LUID,
+        dedicated: DEDICATED,
+        shared: SHARED_HEAP,
+    });
+    reports.vulkan.push(vulkan(
+        uuid(LUNAR_LAKE_UUID),
+        "Intel(R) Arc(TM) 140V GPU",
+        "vulkan driver 5 version 101.6651.0",
+        true,
+        &[(DEDICATED, true), (SHARED_HEAP, false)],
+        &[&["DL", "DL|HV|HC"], &["HV|HC", "HV|HC|C"]],
+        LUNAR_LAKE_MAX_ALLOCATION,
+        Some(LUNAR_LAKE_WINDOWS_LUID),
+    ));
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+    let gpu = uuid(LUNAR_LAKE_UUID);
+    let arc = device_memory(&topo, gpu);
+    let exec = topo.resolve(ExecutorSelector::Vulkan { uuid: gpu }).unwrap();
+    assert_eq!(
+        placement(&topo, exec, Contract::DeviceOnly),
+        [
+            (
+                arc,
+                grant(DEDICATED, ReportedBy::DxgiDedicatedMemory, GrantKind::HostBudget)
+            ),
+            (
+                StoreKind::HostRam,
+                grant(SHARED_HEAP, ReportedBy::VulkanHeapsBeyondDedicated, GrantKind::HostBudget)
+            ),
+        ]
     );
 }
 
@@ -417,7 +413,11 @@ fn an_igpu_and_a_discrete_gpu_are_both_physical_devices() {
         placement(&topology, on_igpu, Contract::DeviceOnly),
         [(
             StoreKind::HostRam,
-            reported(RYZEN_IGPU_HEAPS.iter().sum(), ReportedBy::VulkanHeaps)
+            grant(
+                RYZEN_IGPU_HEAPS.iter().sum(),
+                ReportedBy::VulkanHeaps,
+                GrantKind::HostBudget,
+            )
         )]
     );
     let on_gpu = executor(&topology, BackendName::Vulkan, &PhysicalIdentity::Uuid(gpu));
@@ -425,111 +425,49 @@ fn an_igpu_and_a_discrete_gpu_are_both_physical_devices() {
         placement(&topology, on_gpu, Contract::DeviceOnly),
         [(
             device_memory(&topology, gpu),
-            reported(RTX4070_HEAP, ReportedBy::VulkanHeap)
+            grant(
+                RTX4070_HEAP,
+                ReportedBy::VulkanHeap,
+                GrantKind::DeviceUnopened,
+            )
         )]
     );
 }
 
-/// Two RTX 3090s, each the RTX 3090 machine's, with and without the peer
-/// access CUDA reports: the host has one GPU, so the peer report is the
-/// rule's input here, not a recording.
+/// Two RTX 3090s, each the RTX 3090 machine's: each gets its own device
+/// memory store, and CUDA and Vulkan place device storage on it.
 #[test]
-fn gpus_copy_to_each_other_where_cuda_reports_peer_access() {
+fn two_discrete_gpus_have_separate_device_memory_stores() {
     let (first, second) = (rtx3090_uuid(), uuid("D37CB696763FCACE0D8DCBA6B3D100D1"));
-    for peered in [false, true] {
-        let mut reports = linux_host(RTX3090_HOST);
-        let peers = |other| if peered { vec![other] } else { Vec::new() };
-        reports.cuda.push(rtx3090_cuda(first, peers(second)));
-        reports.cuda.push(rtx3090_cuda(second, peers(first)));
-        reports.vulkan.push(rtx3090_vulkan(first));
-        reports.vulkan.push(rtx3090_vulkan(second));
-        let topology = topology(&reports);
-        show(&format!("2 x RTX 3090, peer access {peered}"), &topology);
-        assert_consistent(&topology);
-        assert_eq!(topology.stores().len(), 3);
-        for each in [first, second] {
-            let own = device_memory(&topology, each);
-            for backend in [BackendName::Cuda, BackendName::Vulkan] {
-                let executor = executor(&topology, backend, &PhysicalIdentity::Uuid(each));
-                assert_eq!(
-                    placement(&topology, executor, Contract::DeviceOnly)[0].0,
-                    own
-                );
-            }
-        }
-        let host = topology.host_ram().id();
-        let peer_paths = topology
-            .transfer_paths()
-            .iter()
-            .filter(|path| path.from() != host && path.to() != host)
-            .count();
-        // Each CUDA executor copies both ways between its memory and its
-        // peer's.
-        assert_eq!(peer_paths, if peered { 4 } else { 0 });
-    }
-}
-
-/// A reservation granule discovery could not read is the executor's
-/// reservation state, with why, not a storage kind it reserves none of;
-/// the other kind's stays as recorded.
-#[test]
-fn an_unread_reservation_granule_is_unreservable_with_its_reason() {
-    let gpu = rtx3090_uuid();
-    let mut reports = rtx3090_host();
-    let mut cuda = rtx3090_cuda(gpu, Vec::new());
-    let host = cuda
-        .kinds
-        .iter()
-        .find(|kind| kind.id == 3)
-        .unwrap()
-        .reservation
-        .clone();
-    let unread = crate::Unreservable::Unread("the granule read failed".into());
-    cuda.kinds[0].reservation = Err(unread.clone());
-    reports.cuda.push(cuda);
+    let mut reports = linux_host(RTX3090_HOST);
+    reports.cuda.push(rtx3090_cuda(first));
+    reports.cuda.push(rtx3090_cuda(second));
+    reports.vulkan.push(rtx3090_vulkan(first));
+    reports.vulkan.push(rtx3090_vulkan(second));
     let topology = topology(&reports);
-    let cuda = executor(&topology, BackendName::Cuda, &PhysicalIdentity::Uuid(gpu));
-    assert_eq!(
-        cuda.reserving(ReservedContract::DeviceOnly),
-        Err(&unread)
-    );
-    assert_eq!(cuda.reserving(ReservedContract::Shared), host.as_ref().copied());
-}
-
-/// Why a Vulkan device reserves no device or host storage (one queue, no
-/// host import) is its executor's reservation state, as its report says.
-#[test]
-fn a_vulkan_device_says_why_it_reserves_nothing() {
-    let mut reports = rtx3090_host();
-    let mut vulkan = rtx3090_vulkan(rtx3090_uuid());
-    for kind in &mut vulkan.kinds {
-        match kind.id {
-            crate::fixtures::VULKAN_IMPORTED_KIND => {
-                kind.reservation = Err(crate::Unreservable::NoHostImport)
-            }
-            _ if kind.reservation != Ok(None) => kind.reservation = Err(crate::Unreservable::OneQueue { queues: 1 }),
-            _ => {}
+    show("2 x RTX 3090", &topology);
+    assert_consistent(&topology);
+    assert_eq!(topology.stores().len(), 3);
+    for each in [first, second] {
+        let own = device_memory(&topology, each);
+        for backend in [BackendName::Cuda, BackendName::Vulkan] {
+            let executor = executor(&topology, backend, &PhysicalIdentity::Uuid(each));
+            assert_eq!(
+                placement(&topology, executor, Contract::DeviceOnly)[0].0,
+                own
+            );
         }
     }
-    reports.vulkan.push(vulkan);
-    let topology = topology(&reports);
-    let vulkan = executor(
-        &topology,
-        BackendName::Vulkan,
-        &PhysicalIdentity::Uuid(rtx3090_uuid()),
-    );
-    assert_eq!(vulkan.reserving(ReservedContract::DeviceOnly), Err(&crate::Unreservable::OneQueue { queues: 1 }));
-    assert_eq!(vulkan.reserving(ReservedContract::Shared), Err(&crate::Unreservable::NoHostImport));
 }
 
-/// The native kinds a buffer placed as `placing` is allocated from.
+/// The native kinds a buffer of `contract` is allocated from.
 fn natives(
     topology: &DeviceTopology,
     executor: &crate::Executor,
-    placing: Placing,
+    contract: Contract,
 ) -> Vec<u32> {
     executor
-        .placement(placing)
+        .placement(contract)
         .iter()
         .map(|id| topology.kind(*id).unwrap().native().id)
         .collect()
@@ -539,53 +477,48 @@ fn natives(
 /// each contract in each shape, by the backend's kind identifiers.
 #[test]
 fn the_rule_places_every_contract_as_the_spec_states() {
-    use ReservedContract::{DeviceOnly, Shared};
-    let imported = crate::fixtures::VULKAN_IMPORTED_KIND;
     let reports = rtx3090();
     let discrete = topology(&reports);
     let uuid = PhysicalIdentity::Uuid(rtx3090_uuid());
     let cuda = executor(&discrete, BackendName::Cuda, &uuid);
-    let of = |topology, executor| Placing::ALL.map(|placing| natives(topology, executor, placing));
+    let of = |topology, executor| Contract::ALL.map(|contract| natives(topology, executor, contract));
     assert_eq!(
         of(&discrete, cuda),
-        [vec![0], vec![0], vec![1], vec![1], vec![3], vec![1]]
+        [vec![0], vec![1], vec![1], vec![1]]
     );
     let vulkan = executor(&discrete, BackendName::Vulkan, &uuid);
     assert_eq!(
         of(&discrete, vulkan),
-        [vec![0], vec![0], vec![2], vec![5], vec![imported], vec![5]]
+        [vec![0], vec![2], vec![5], vec![5]]
     );
-    assert!(
-        discrete.first_store(cuda, Placing::Reserved(Shared))
-            != discrete.first_store(cuda, Placing::Reserved(DeviceOnly))
-    );
+    assert!(discrete.first_store(cuda, Contract::Shared) != discrete.first_store(cuda, Contract::DeviceOnly));
     assert!(!discrete.shared_ranges_lie_in_device_memory(cuda));
+    assert!(discrete.shares_host_ram_bus(cuda));
+    assert!(discrete.shares_host_ram_bus(vulkan));
+    let discrete_cpu = discrete
+        .executors()
+        .iter()
+        .find(|executor| executor.backend() == BackendName::Cpu)
+        .unwrap();
+    assert!(!discrete.shares_host_ram_bus(discrete_cpu));
 
-    let mut reports = gb10();
-    let placed = Reservation {
-        granule: 2 << 20,
-        host_addressed: true,
-        chunks: None,
-    };
-    for kind in &mut reports.vulkan[0].kinds {
-        if kind.reservation != Ok(None) {
-            kind.reservation = Ok(Some(placed));
-        }
-    }
+    let reports = gb10();
     let unified = topology(&reports);
     let uuid = PhysicalIdentity::Uuid(crate::fixtures::GB10_UUID);
     let cuda = executor(&unified, BackendName::Cuda, &uuid);
     assert_eq!(
         of(&unified, cuda),
-        [vec![0], vec![2], vec![1], vec![1], vec![2], vec![1]]
+        [vec![0], vec![1], vec![1], vec![1]]
     );
     assert!(unified.shared_ranges_lie_in_device_memory(cuda));
+    assert!(!unified.shares_host_ram_bus(cuda));
     let vulkan = executor(&unified, BackendName::Vulkan, &uuid);
     assert_eq!(
         of(&unified, vulkan),
-        [vec![0], vec![2], vec![2], vec![3], vec![3], vec![3]]
+        [vec![0], vec![2], vec![3], vec![3]]
     );
     assert!(unified.shared_ranges_lie_in_device_memory(vulkan));
+    assert!(!unified.shares_host_ram_bus(vulkan));
 
     let reports = m4_pro();
     let apple = topology(&reports);
@@ -596,47 +529,10 @@ fn the_rule_places_every_contract_as_the_spec_states() {
         .unwrap();
     assert_eq!(
         of(&apple, metal),
-        [vec![0], vec![0], vec![0], vec![0], vec![0], vec![0]]
+        [vec![0], vec![0], vec![0], vec![0]]
     );
     assert!(apple.shared_ranges_lie_in_device_memory(metal));
-}
-
-/// Without placed mapping, a unified device's only kind that reserves is
-/// imported host pages (no chunked device memory is reported there).
-#[test]
-fn a_unified_device_without_placed_mapping_reserves_imported_pages() {
-    let mut reports = gb10();
-    let pages = Reservation {
-        granule: 2 << 20,
-        host_addressed: true,
-        chunks: None,
-    };
-    let vulkan = &mut reports.vulkan[0];
-    for kind in &mut vulkan.kinds {
-        kind.reservation = Ok(None);
-    }
-    vulkan.kinds.push(crate::KindReport {
-        id: crate::fixtures::VULKAN_IMPORTED_KIND,
-        name: "imported host pages".into(),
-        reach: crate::Reach::Mapped {
-            reads: crate::HostReads::Cached,
-        },
-        obtained: crate::Obtained::ImportedHostPages,
-        memory: crate::KindMemory::HostRam,
-        reservation: Ok(Some(pages)),
-    });
-    let unified = topology(&reports);
-    let uuid = PhysicalIdentity::Uuid(crate::fixtures::GB10_UUID);
-    let vulkan = executor(&unified, BackendName::Vulkan, &uuid);
-    let imported = vec![crate::fixtures::VULKAN_IMPORTED_KIND];
-    assert_eq!(
-        natives(&unified, vulkan, Placing::Reserved(ReservedContract::DeviceOnly)),
-        imported
-    );
-    assert_eq!(
-        natives(&unified, vulkan, Placing::Reserved(ReservedContract::Shared)),
-        imported
-    );
+    assert!(!apple.shares_host_ram_bus(metal));
 }
 
 /// A device-local mappable heap of at most `WINDOW_BYTES` counts as host
@@ -659,7 +555,7 @@ fn a_small_bar_counts_as_host_ram() {
         &PhysicalIdentity::Uuid(rtx3090_uuid()),
     );
     assert_eq!(
-        natives(&topology, vulkan, Placing::Fixed(Contract::Upload)),
+        natives(&topology, vulkan, Contract::Upload),
         [4]
     );
 }
@@ -668,7 +564,7 @@ fn a_small_bar_counts_as_host_ram() {
 fn a_discrete_gpu_has_an_access_path_to_host_ram() {
     let gpu = rtx3090_uuid();
     let mut reports = rtx3090_host();
-    reports.cuda.push(rtx3090_cuda(gpu, Vec::new()));
+    reports.cuda.push(rtx3090_cuda(gpu));
     let topology = topology(&reports);
     let cuda = executor(&topology, BackendName::Cuda, &PhysicalIdentity::Uuid(gpu));
     assert!(topology
@@ -741,33 +637,53 @@ fn a_vgpu_slice_is_the_device_its_apis_expose() {
         placement(&topology, cuda, Contract::DeviceOnly),
         [(
             own.clone(),
-            reported(A10_8Q_CUDA_USABLE, ReportedBy::CudaUsableMemory)
+            grant(
+                A10_8Q_CUDA_USABLE,
+                ReportedBy::CudaUsableMemory,
+                GrantKind::DeviceOpened,
+            )
         )]
     );
     assert_eq!(
         placement(&topology, vulkan, Contract::DeviceOnly),
-        [(own, reported(A10_8Q_VULKAN_HEAP, ReportedBy::VulkanHeap))]
+        [(
+            own,
+            grant(
+                A10_8Q_VULKAN_HEAP,
+                ReportedBy::VulkanHeap,
+                GrantKind::DeviceUnopened,
+            )
+        )]
     );
 }
 
-/// A Metal device whose memory is not the host's is unavailable, and places
-/// nothing.
+/// A Metal device whose memory is its own runs as every such device does:
+/// device work's own buffers in its private storage, in that memory under
+/// the working set Metal reports as its size, and what the host maps in
+/// shared storage, in host RAM.
 #[test]
-fn a_metal_device_without_unified_memory_is_unavailable_with_its_reason() {
+fn a_metal_device_without_unified_memory_places_in_its_own_memory() {
     let topology = topology(&m4_pro_without_unified_memory());
     show("Discrete Metal GPU", &topology);
     let registry = PhysicalIdentity::Registry(M4_PRO_REGISTRY);
     let metal = executor(&topology, BackendName::Metal, &registry);
-    assert!(matches!(
-        metal.availability(),
-        Availability::Unavailable { .. }
-    ));
-    assert!(metal.paths(Placing::Fixed(Contract::DeviceOnly)).is_empty());
-    let cpu = topology.resolve(ExecutorSelector::HostCpu).unwrap();
+    assert_eq!(*metal.availability(), Availability::Available);
+    let own = StoreKind::DeviceMemory(metal.physical());
     assert_eq!(
-        placement(&topology, cpu, Contract::DeviceOnly),
-        [(StoreKind::HostRam, None)]
+        placement(&topology, metal, Contract::DeviceOnly),
+        [(
+            own,
+            grant(
+                M4_PRO_WORKING_SET,
+                ReportedBy::MetalRecommendedWorkingSet,
+                GrantKind::DeviceUnopened,
+            )
+        )]
     );
+    for contract in [Contract::Upload, Contract::Shared, Contract::Words] {
+        assert_eq!(placement(&topology, metal, contract), [(StoreKind::HostRam, None)], "{contract:?}");
+    }
+    assert_consistent(&topology);
 }
 
 /// An integrated device's kinds are each charged along every path of its
@@ -783,9 +699,9 @@ fn integrated_kinds_share_their_paths_but_discrete_kinds_lie_on_their_heaps() {
         .iter()
         .find(|executor| executor.backend() == BackendName::Vulkan)
         .unwrap();
-    let placement = gpu.paths(Placing::Fixed(Contract::DeviceOnly));
+    let placement = gpu.paths(Contract::DeviceOnly);
     assert_eq!(placement.len(), 2);
-    for id in gpu.placement(Placing::Fixed(Contract::DeviceOnly)) {
+    for id in gpu.placement(Contract::DeviceOnly) {
         assert_eq!(integrated.kind(*id).unwrap().paths(), placement);
     }
     let mut reports = strix_halo_windows();
@@ -798,12 +714,12 @@ fn integrated_kinds_share_their_paths_but_discrete_kinds_lie_on_their_heaps() {
         .unwrap();
     let paths = |contract| {
         vulkan
-            .placement(Placing::Fixed(contract))
+            .placement(contract)
             .iter()
             .map(|id| discrete.kind(*id).unwrap().paths().to_vec())
             .collect::<Vec<_>>()
     };
-    let [device] = vulkan.paths(Placing::Fixed(Contract::DeviceOnly)) else {
+    let [device] = vulkan.paths(Contract::DeviceOnly) else {
         panic!("one device storage path")
     };
     assert_eq!(paths(Contract::DeviceOnly), [vec![*device]]);
@@ -812,7 +728,7 @@ fn integrated_kinds_share_their_paths_but_discrete_kinds_lie_on_their_heaps() {
         [vec![*device]],
         "ReBAR: the device-local heap"
     );
-    let [host] = vulkan.paths(Placing::Fixed(Contract::Shared)) else {
+    let [host] = vulkan.paths(Contract::Shared) else {
         panic!("one host storage path")
     };
     assert_eq!(paths(Contract::Shared), [vec![*host]]);
@@ -823,11 +739,6 @@ fn integrated_kinds_share_their_paths_but_discrete_kinds_lie_on_their_heaps() {
             .kind(),
         &StoreKind::HostRam
     );
-    let reserved = vulkan.placement(Placing::Reserved(ReservedContract::Shared));
-    assert_eq!(reserved.len(), 1);
-    let imported = discrete.kind(reserved[0]).unwrap();
-    assert_eq!(imported.obtained(), crate::Obtained::ImportedHostPages);
-    assert_eq!(imported.paths(), [*host]);
 }
 
 /// CUDA and Vulkan views reporting one device UUID are one physical device,
@@ -875,7 +786,6 @@ fn a_software_vulkan_device_is_an_executor_of_the_host() {
         &[&["DL|HV|HC|C"]],
         1 << 31,
         None,
-        crate::fixtures::unrecorded_reserving(),
     );
     lavapipe.kind = crate::model::ExecutorKind::Cpu;
     lavapipe.floor = Err("missing VK_KHR_workgroup_memory_explicit_layout".into());
@@ -932,7 +842,7 @@ fn views_that_disagree_on_whose_memory_it_is_make_the_device_unavailable() {
             Availability::Unavailable { reason } if reason.contains("differently")
         ));
         assert!(executor
-            .paths(Placing::Fixed(Contract::DeviceOnly))
+            .paths(Contract::DeviceOnly)
             .is_empty());
     }
 }
@@ -958,7 +868,59 @@ fn a_device_no_view_states_the_memory_of_is_undecided_for_that_reason() {
         vulkan.availability(),
         Availability::Unavailable { reason } if reason.contains("no backend reports")
     ));
-    assert!(vulkan.paths(Placing::Fixed(Contract::DeviceOnly)).is_empty());
+    assert!(vulkan.paths(Contract::DeviceOnly).is_empty());
+}
+
+/// On Windows WDDM, a discrete CUDA device matched to a DXGI adapter retains
+/// its physical usable VRAM as static grant capacity while attaching a live
+/// `GrantSource::DxgiLocalBudget` so status readings enforce WDDM's dynamic
+/// local budget without freezing discovery-time dips (#382).
+#[test]
+fn windows_wddm_discrete_cuda_keeps_physical_grant_and_attaches_live_dxgi_source() {
+    let mut reports = rtx3090_host();
+    let uuid = rtx3090_uuid();
+    let luid = [0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0];
+    let mut cuda_report = rtx3090_cuda(uuid);
+    cuda_report.luid = Some(luid);
+    cuda_report.memory = crate::reports::CudaMemory::Own {
+        usable: Ok(15 * GB),
+    };
+    reports.cuda.push(cuda_report);
+    reports.adapters.push(crate::reports::AdapterReport {
+        luid,
+        dedicated: 16 * GB,
+        shared: 32 * GB,
+    });
+
+    let topology = topology(&reports);
+    assert_consistent(&topology);
+    let gpu = PhysicalIdentity::Uuid(uuid);
+    let cuda = executor(&topology, BackendName::Cuda, &gpu);
+    assert!(cuda.is_wddm(), "CUDA device with an adapter LUID is Windows WDDM");
+    let cpu = topology
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Cpu)
+        .expect("CPU executor exists");
+    assert!(!cpu.is_wddm(), "CPU executor is never WDDM");
+    let linux_rtx = crate::fixtures::recorded::rtx3090();
+    let linux_cuda = linux_rtx
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Cuda)
+        .expect("Linux RTX 3090 CUDA executor exists");
+    assert!(!linux_cuda.is_wddm(), "CUDA device without an adapter LUID (Linux / TCC) is not WDDM");
+    let device_path = topology
+        .access_path(cuda.paths(Contract::DeviceOnly)[0])
+        .expect("CUDA DeviceOnly path exists");
+    let grant = device_path.grant().expect("discrete CUDA path is granted");
+    assert_eq!(grant.bytes.value, 15 * GB);
+    assert_eq!(grant.bytes.by, ReportedBy::CudaUsableMemory);
+    assert_eq!(grant.kind, GrantKind::DeviceOpened);
+    assert_eq!(
+        device_path.grant_source(),
+        Some((15 * GB, &crate::GrantSource::DxgiLocalBudget { luid }))
+    );
 }
 
 /// The dedicated memory the OS reports for an adapter applies to every view
@@ -970,9 +932,11 @@ fn every_view_of_a_device_whose_memory_is_the_hosts_places_its_dedicated_memory_
     let mut reports = gb10();
     let luid = [0x42, 0x01, 0, 0, 0, 0, 0, 0];
     let dedicated = 32 * GB;
-    reports
-        .adapters
-        .push(crate::reports::AdapterReport { luid, dedicated });
+    reports.adapters.push(crate::reports::AdapterReport {
+        luid,
+        dedicated,
+        shared: GB10_HOST / 2,
+    });
     reports.cuda[0].luid = Some(luid);
     let topology = topology(&reports);
     assert_consistent(&topology);
@@ -985,13 +949,18 @@ fn every_view_of_a_device_whose_memory_is_the_hosts_places_its_dedicated_memory_
         [
             (
                 own.clone(),
-                reported(dedicated, ReportedBy::DxgiDedicatedMemory)
+                grant(
+                    dedicated,
+                    ReportedBy::DxgiDedicatedMemory,
+                    GrantKind::HostLimit,
+                )
             ),
             (
                 StoreKind::HostRam,
-                reported(
+                grant(
                     GB10_CUDA_TOTAL - dedicated,
-                    ReportedBy::CudaTotalBeyondDedicated
+                    ReportedBy::CudaTotalBeyondDedicated,
+                    GrantKind::HostLimit,
                 )
             ),
         ]
@@ -999,12 +968,20 @@ fn every_view_of_a_device_whose_memory_is_the_hosts_places_its_dedicated_memory_
     assert_eq!(
         placement(&topology, vulkan, Contract::DeviceOnly),
         [
-            (own, reported(dedicated, ReportedBy::DxgiDedicatedMemory)),
+            (
+                own,
+                grant(
+                    dedicated,
+                    ReportedBy::DxgiDedicatedMemory,
+                    GrantKind::HostBudget,
+                )
+            ),
             (
                 StoreKind::HostRam,
-                reported(
+                grant(
                     GB10_VULKAN_HEAP - dedicated,
-                    ReportedBy::VulkanHeapsBeyondDedicated
+                    ReportedBy::VulkanHeapsBeyondDedicated,
+                    GrantKind::HostBudget,
                 )
             ),
         ]
@@ -1059,7 +1036,7 @@ fn cpu_hardware_changes_change_the_cpu_executor_identity() {
 
 /// A device's cache is what an API reports for it: the host's is its CPU's
 /// last-level total, a GPU's is its CUDA L2 for its CUDA and Vulkan views
-/// alike, and a device no API reports one for has none.
+/// alike, and a device no API reports one for gets [`CacheSize::UNREPORTED`].
 #[test]
 fn a_device_carries_the_cache_its_apis_report() {
     let topology = topology(&gb10());
@@ -1071,15 +1048,29 @@ fn a_device_carries_the_cache_its_apis_report() {
             .unwrap()
             .cache()
     };
-    let host = topology.physical_devices()[0].identity().clone();
+    let host = topology.host_device().identity().clone();
     assert!(matches!(host, PhysicalIdentity::Host { .. }));
     assert_eq!(
         cache(&host),
-        reported(crate::fixtures::GB10_CPU_CACHE, ReportedBy::LinuxSysfsCache)
+        CacheSize {
+            bytes: crate::fixtures::GB10_CPU_CACHE,
+            is_last_level: true,
+        }
     );
     assert_eq!(
         cache(&PhysicalIdentity::Uuid(GB10_UUID)),
-        reported(crate::fixtures::GB10_CUDA_L2, ReportedBy::CudaL2Cache)
+        CacheSize {
+            bytes: crate::fixtures::GB10_CUDA_L2,
+            is_last_level: false,
+        }
+    );
+    let mac = crate::fixtures::topology(&m4_pro());
+    assert_eq!(
+        mac.host_device().cache(),
+        CacheSize {
+            bytes: crate::fixtures::M4_PRO_CPU_CACHE,
+            is_last_level: false,
+        }
     );
     let mut vulkan_only = gb10();
     vulkan_only.cuda.clear();
@@ -1089,7 +1080,122 @@ fn a_device_carries_the_cache_its_apis_report() {
         .iter()
         .find(|device| *device.identity() == PhysicalIdentity::Uuid(GB10_UUID))
         .unwrap();
-    assert_eq!(gpu.cache(), None);
+    assert_eq!(gpu.cache(), CacheSize::UNREPORTED);
+}
+
+/// Static host metadata is carried on `topology.host()`, and `topology.host_device()`
+/// returns the host physical device.
+#[test]
+fn host_metadata_and_host_device_are_exposed_on_topology() {
+    let mut reports = m4_pro();
+    reports.system = SystemIdentity {
+        identity: Some(HardwareIdentity {
+            manufacturer: "Apple".into(),
+            model: "Mac16,7".into(),
+            family: Some("MacBook Pro".into()),
+            version: None,
+        }),
+        form_factor: FormFactor::Portable,
+        name: Some("MacBook Pro".into()),
+    };
+    let topology = topology(&reports);
+    let host = topology.host();
+    assert_eq!(
+        host.identity,
+        format!("{};ram={}", reports.cpu.identity, reports.host.value)
+    );
+    assert_eq!(host.cpu_model, "Apple M4 Pro");
+    assert_eq!(host.os_build, crate::fixtures::M4_PRO_OS);
+    assert_eq!(host.page_bytes, 16384);
+    assert_eq!(host.processors, reports.processors);
+    assert_eq!(host.system, reports.system);
+
+    let device = topology.host_device();
+    assert_eq!(device, &topology.physical_devices()[0]);
+    assert_eq!(
+        device.identity(),
+        &PhysicalIdentity::Host {
+            machine: host.identity.clone(),
+        }
+    );
+    assert_eq!(device.memory(), DeviceMemory::Host);
+    assert_eq!(device.host_node(), HostNode::Any);
+}
+
+/// Every backend and memory-ownership combination receives its semantic `GrantKind`.
+#[test]
+fn grant_kind_matches_each_backend_and_memory_ownership() {
+    let grant_kind = |topology: &DeviceTopology, backend: BackendName, identity: &PhysicalIdentity| {
+        let exec = executor(topology, backend, identity);
+        placement(topology, exec, Contract::DeviceOnly)
+            .into_iter()
+            .map(|(_, grant)| grant.unwrap().kind)
+            .collect::<Vec<_>>()
+    };
+
+    let metal_id = PhysicalIdentity::Registry(M4_PRO_REGISTRY);
+    assert_eq!(
+        grant_kind(&topology(&m4_pro()), BackendName::Metal, &metal_id),
+        [GrantKind::Wired]
+    );
+    assert_eq!(
+        grant_kind(
+            &topology(&m4_pro_without_unified_memory()),
+            BackendName::Metal,
+            &metal_id,
+        ),
+        [GrantKind::DeviceUnopened]
+    );
+
+    let gb10_id = PhysicalIdentity::Uuid(GB10_UUID);
+    let gb10_topology = topology(&gb10());
+    assert_eq!(
+        grant_kind(&gb10_topology, BackendName::Cuda, &gb10_id),
+        [GrantKind::HostLimit]
+    );
+    assert_eq!(
+        grant_kind(&gb10_topology, BackendName::Vulkan, &gb10_id),
+        [GrantKind::HostBudget]
+    );
+
+    let rtx_id = PhysicalIdentity::Uuid(rtx3090_uuid());
+    let rtx_topology = topology(&rtx3090());
+    assert_eq!(
+        grant_kind(&rtx_topology, BackendName::Cuda, &rtx_id),
+        [GrantKind::DeviceOpened]
+    );
+    assert_eq!(
+        grant_kind(&rtx_topology, BackendName::Vulkan, &rtx_id),
+        [GrantKind::DeviceUnopened]
+    );
+}
+
+/// Host NUMA affinity reported on CUDA or Vulkan views propagates onto the physical device.
+#[test]
+fn host_node_propagates_from_cuda_and_vulkan_reports() {
+    let gpu = PhysicalIdentity::Uuid(rtx3090_uuid());
+    let node_of = |reports: &Reports| {
+        let topology = topology(reports);
+        topology
+            .physical_devices()
+            .iter()
+            .find(|device| device.identity() == &gpu)
+            .unwrap()
+            .host_node()
+    };
+
+    let mut reports = rtx3090();
+    assert_eq!(node_of(&reports), HostNode::Any);
+
+    reports.cuda[0].host_node = HostNode::Node(1);
+    assert_eq!(node_of(&reports), HostNode::Node(1));
+
+    reports.cuda[0].host_node = HostNode::Any;
+    reports.vulkan[0].host_node = HostNode::Node(2);
+    assert_eq!(node_of(&reports), HostNode::Node(2));
+
+    reports.cuda.clear();
+    assert_eq!(node_of(&reports), HostNode::Node(2));
 }
 
 /// A driver update changes the identity of that driver's executor only.
@@ -1121,53 +1227,727 @@ fn rtx3090_topology(driver: &str) -> Arc<DeviceTopology> {
     Arc::new(topology(&reports))
 }
 
+/// Discrete Vulkan devices retain their physical heap size on both the
+/// `DeviceMemory` store and the static `DeviceOnly` grant, with a live
+/// `GrantSource::VulkanHeaps` so `VK_EXT_memory_budget` is always sampled
+/// dynamically rather than frozen at discovery time (#382).
 #[test]
-fn reservation_charges_preserve_table_placement_and_total() {
-    use crate::{Reservation, ReservationChunks, TableCharge};
-    let reservation = |table| Reservation {
-        granule: 4096,
-        host_addressed: true,
-        chunks: Some(ReservationChunks { unit: 4096, table, whole: false }),
+fn vulkan_discrete_grant_keeps_physical_heap_capacity_with_live_budget_source() {
+    const HEAP_BYTES: u64 = 9_126_805_504; // 8.50 GiB AMD V710 device-local heap
+
+    let mut reports = rtx3090_host();
+    let mut vulkan = rtx3090_vulkan(rtx3090_uuid());
+    vulkan.memory.heaps[0].bytes = HEAP_BYTES;
+    for kind in &mut vulkan.kinds {
+        if let crate::KindMemory::Heap { index: 0, bytes, .. } = &mut kind.memory {
+            *bytes = HEAP_BYTES;
+        }
+    }
+    reports.vulkan.push(vulkan);
+
+    let topo = topology(&reports);
+    let gpu = PhysicalIdentity::Uuid(rtx3090_uuid());
+    let exec = executor(&topo, BackendName::Vulkan, &gpu);
+    let path = topo
+        .access_path(exec.paths(Contract::DeviceOnly)[0])
+        .expect("Vulkan device-local access path");
+    let store = topo.store(path.store()).expect("device-local store");
+    assert_eq!(
+        store.capacity(),
+        Reported::new(HEAP_BYTES, ReportedBy::VulkanHeap),
+        "physical DeviceMemory store retains full VRAM heap size"
+    );
+    assert_eq!(
+        path.grant().expect("Vulkan grant").bytes,
+        Reported::new(HEAP_BYTES, ReportedBy::VulkanHeap),
+        "Vulkan DeviceOnly static grant retains physical heap size"
+    );
+    assert_eq!(
+        path.grant_source(),
+        Some((
+            HEAP_BYTES,
+            &crate::GrantSource::VulkanHeaps {
+                uuid: rtx3090_uuid(),
+                heaps: vec![0],
+                before: 0,
+            }
+        ))
+    );
+    assert!(
+        !exec.is_wddm(),
+        "Vulkan device without an adapter LUID (Linux) must not report is_wddm()"
+    );
+}
+
+/// Non-CPU Vulkan executors with an OS adapter LUID (`deviceLUIDValid`) run
+/// under Windows WDDM (`Executor::is_wddm() == true`), matching CUDA parity;
+/// Linux Vulkan (`luid: None`) and software CPU Vulkan (`ExecutorKind::Cpu`)
+/// report `is_wddm() == false`.
+#[test]
+fn windows_vulkan_with_adapter_luid_reports_is_wddm() {
+    let luid = [0x9a, 0x6d, 0, 0, 0, 0, 0, 0];
+    let mut reports = rtx3090_host();
+    let uuid = rtx3090_uuid();
+    let mut discrete_vk = rtx3090_vulkan(uuid);
+    discrete_vk.memory.luid = Some(luid);
+    reports.vulkan.push(discrete_vk);
+
+    let mut cpu_vk = rtx3090_vulkan([0xee; 16]);
+    cpu_vk.kind = crate::ExecutorKind::Cpu;
+    cpu_vk.memory_is_host = Some(true);
+    cpu_vk.memory.luid = Some(luid);
+    reports.vulkan.push(cpu_vk);
+
+    let topo = topology(&reports);
+    let discrete = executor(&topo, BackendName::Vulkan, &PhysicalIdentity::Uuid(uuid));
+    assert!(
+        discrete.is_wddm(),
+        "discrete Windows Vulkan GPU with valid adapter LUID must report is_wddm()"
+    );
+    let sw_vk = topo
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Vulkan && exec.kind() == crate::ExecutorKind::Cpu)
+        .expect("CPU Vulkan executor exists");
+    assert!(
+        !sw_vk.is_wddm(),
+        "software CPU Vulkan executor must never report is_wddm()"
+    );
+
+    let strix_win = crate::fixtures::recorded::strix_halo_windows();
+    let integrated_win = strix_win
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Vulkan)
+        .expect("Windows integrated Vulkan executor");
+    assert!(
+        integrated_win.is_wddm(),
+        "integrated Windows Vulkan GPU with valid adapter LUID must report is_wddm()"
+    );
+
+    let linux_rtx = crate::fixtures::recorded::rtx3090();
+    let linux_vk = linux_rtx
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Vulkan)
+        .expect("Linux RTX 3090 Vulkan executor");
+    assert!(
+        !linux_vk.is_wddm(),
+        "Linux Vulkan GPU without adapter LUID must report is_wddm() == false"
+    );
+}
+
+/// Unified Vulkan devices retain the physical sum of their heaps on static
+/// `HostBudget` grants, attaching live `GrantSource::VulkanHeaps` so
+/// `VK_EXT_memory_budget` is always read dynamically (#382).
+#[test]
+fn vulkan_unified_grant_keeps_physical_heap_total_with_live_budget_source() {
+    let reports = strix_halo_windows();
+    let expected_total: u64 = reports.vulkan[0]
+        .memory
+        .heaps
+        .iter()
+        .map(|heap| heap.bytes)
+        .sum();
+    let topo = topology(&reports);
+    let exec = topo
+        .executors()
+        .iter()
+        .find(|exec| exec.backend() == BackendName::Vulkan)
+        .expect("unified Vulkan executor");
+    let granted_total: u64 = exec
+        .paths(Contract::DeviceOnly)
+        .iter()
+        .map(|&id| {
+            let path = topo.access_path(id).unwrap();
+            assert!(
+                matches!(path.grant_source(), Some((_, crate::GrantSource::VulkanHeaps { .. }))),
+                "unified Vulkan path carries live VulkanHeaps source"
+            );
+            path.grant().unwrap().bytes.value
+        })
+        .sum();
+    assert_eq!(granted_total, expected_total);
+}
+
+/// Pairwise GPU-to-GPU transfer paths carry `Some(InterconnectKind)` derived
+/// from `CudaPeerReport`, while host↔device and volume→host paths carry `None`.
+#[test]
+fn pairwise_gpu_transfer_paths_carry_interconnect_kind() {
+    use crate::{CudaPeerReport, InterconnectKind};
+
+    let uuid0 = rtx3090_uuid();
+    let mut uuid1 = uuid0;
+    uuid1[15] ^= 0x01;
+    let mut uuid2 = uuid0;
+    uuid2[15] ^= 0x02;
+
+    let mut gpu0 = rtx3090_cuda(uuid0);
+    let mut gpu1 = rtx3090_cuda(uuid1);
+    let mut gpu2 = rtx3090_cuda(uuid2);
+
+    // 0 <-> 1: NVLink (P2P + native atomics)
+    // 0 <-> 2: PCIe P2P (P2P, no native atomics)
+    // 1 <-> 2: HostStaged (no P2P)
+    gpu0.peers = vec![
+        CudaPeerReport {
+            peer_uuid: uuid1,
+            can_access_peer: true,
+            native_atomic_supported: true,
+            performance_rank: Some(0),
+            cuda_array_access_supported: true,
+        },
+        CudaPeerReport {
+            peer_uuid: uuid2,
+            can_access_peer: true,
+            native_atomic_supported: false,
+            performance_rank: Some(1),
+            cuda_array_access_supported: true,
+        },
+    ];
+    gpu1.peers = vec![
+        CudaPeerReport {
+            peer_uuid: uuid0,
+            can_access_peer: true,
+            native_atomic_supported: true,
+            performance_rank: Some(0),
+            cuda_array_access_supported: true,
+        },
+        CudaPeerReport {
+            peer_uuid: uuid2,
+            can_access_peer: false,
+            native_atomic_supported: false,
+            performance_rank: None,
+            cuda_array_access_supported: false,
+        },
+    ];
+    gpu2.peers = vec![
+        CudaPeerReport {
+            peer_uuid: uuid0,
+            can_access_peer: true,
+            native_atomic_supported: false,
+            performance_rank: Some(1),
+            cuda_array_access_supported: true,
+        },
+        CudaPeerReport {
+            peer_uuid: uuid1,
+            can_access_peer: false,
+            native_atomic_supported: false,
+            performance_rank: None,
+            cuda_array_access_supported: false,
+        },
+    ];
+
+    let mut reports = rtx3090_host();
+    reports.cuda.push(gpu0);
+    reports.cuda.push(gpu1);
+    reports.cuda.push(gpu2);
+
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+
+    let store_of = |uuid: [u8; 16]| {
+        let exec = executor(&topo, BackendName::Cuda, &PhysicalIdentity::Uuid(uuid));
+        let store = topo
+            .stores()
+            .iter()
+            .find(|s| matches!(s.kind(), StoreKind::DeviceMemory(p) if *p == exec.physical()))
+            .expect("discrete GPU device-memory store");
+        (exec.id(), store.id())
     };
-    let record = NonZeroU64::new(4096).unwrap();
-    let upload = reservation(Contract::Upload);
-    let initial = upload
-        .charges(ReservedContract::Shared, ReservedRecords::of(record), 8, 8192)
-        .unwrap();
-    let smaller = upload
-        .charges(ReservedContract::Shared, ReservedRecords::of(record), 8, 4096)
-        .unwrap();
-    assert_eq!(initial.backing, 8192);
+    let (e0, s0) = store_of(uuid0);
+    let (e1, s1) = store_of(uuid1);
+    let (e2, s2) = store_of(uuid2);
+
+    let find_interconnect = |from, to, by| {
+        topo.transfer_paths()
+            .iter()
+            .find(|p| p.from() == from && p.to() == to && p.by() == by)
+            .expect("expected transfer path")
+            .interconnect()
+    };
+
+    assert_eq!(find_interconnect(s0, s1, e0), Some(InterconnectKind::NvLink));
+    assert_eq!(find_interconnect(s1, s0, e1), Some(InterconnectKind::NvLink));
+    assert_eq!(find_interconnect(s0, s2, e0), Some(InterconnectKind::PcieP2p));
+    assert_eq!(find_interconnect(s2, s0, e2), Some(InterconnectKind::PcieP2p));
+    assert_eq!(find_interconnect(s1, s2, e1), Some(InterconnectKind::HostStaged));
+    assert_eq!(find_interconnect(s2, s1, e2), Some(InterconnectKind::HostStaged));
+
+    // All HostRam <-> DeviceMemory and Volume -> HostRam paths have interconnect == None.
+    let host_ram = topo.host_ram().id();
+    for path in topo.transfer_paths() {
+        let involves_host = path.from() == host_ram || path.to() == host_ram;
+        if involves_host {
+            assert_eq!(path.interconnect(), None);
+        } else {
+            assert!(path.interconnect().is_some());
+        }
+    }
+
+    // Single GPU has zero GPU-to-GPU transfer paths.
+    let single = topology(&rtx3090());
+    assert!(single
+        .transfer_paths()
+        .iter()
+        .all(|p| p.interconnect().is_none()));
+}
+
+/// Intel Arrow Lake / Meteor Lake non-LLC Mesa ANV (#423): memory types split
+/// into `DL` (type 0), `DL|HV|HC` (type 1, uncached coherent), and `DL|HV|C`
+/// (type 2, non-coherent cached) with zero `HV|HC|C` types. Every contract
+/// places, `Shared` and `Words` fall back to coherent uncached `DL|HV|HC`
+/// (never non-coherent `DL|HV|C`), and the executor is `Available`.
+#[test]
+fn arrow_lake_anv_without_cached_coherent_places_all_contracts_on_coherent_uncached() {
+    let topo = topology(&arrow_lake_linux());
+    show("Arrow Lake / Arc 140T Linux ANV (#423)", &topo);
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(uuid(ARROW_LAKE_LINUX_UUID));
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert_eq!(*vk.availability(), Availability::Available);
+
+    // Type 0 = DL (Reach::Device), type 1 = DL|HV|HC (Mapped Uncached),
+    // type 2 = DL|HV|C (non-coherent -> Reach::Device, never mapped).
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [1]);
+
+    for contract in [Contract::Upload, Contract::Shared, Contract::Words] {
+        let kind = topo.kind(vk.placement(contract)[0]).unwrap();
+        assert_eq!(
+            kind.reach(),
+            crate::Reach::Mapped {
+                reads: crate::HostReads::Uncached,
+            },
+            "{contract:?} must use coherent uncached memory, never non-coherent DL|HV|C"
+        );
+    }
+    for contract in Contract::ALL {
+        assert_eq!(
+            placement(&topo, vk, contract),
+            [(
+                StoreKind::HostRam,
+                grant(
+                    ARROW_LAKE_LINUX_HEAP,
+                    ReportedBy::VulkanHeaps,
+                    GrantKind::HostBudget,
+                )
+            )]
+        );
+    }
+    assert!(topo.shared_ranges_lie_in_device_memory(vk));
+}
+
+/// Discrete Vulkan GPU without any `HOST_CACHED` type, exposing both a
+/// device-local ReBAR heap (`DL`, `DL|HV|HC`) and a host heap (`HV|HC`):
+/// `Upload` stays on ReBAR VRAM (`Lies::Own`), while `Shared` and `Words`
+/// prefer host RAM (`Lies::Host`) over ReBAR VRAM so `shared_ranges_lie_in_device_memory`
+/// remains false and host-tier allocations land on the host heap.
+#[test]
+fn discrete_gpu_without_cached_prefers_host_over_own_for_shared_and_words() {
+    let gpu_uuid = [0x99; 16];
+    let vram = 16 * GB;
+    let host_heap = 32 * GB;
+    let mut reports = rtx3090_host();
+    reports.vulkan.push(vulkan(
+        gpu_uuid,
+        "Discrete GPU without HOST_CACHED",
+        "vulkan driver 1",
+        false,
+        &[(vram, true), (host_heap, false)],
+        &[&["DL", "DL|HV|HC"], &["HV|HC"]],
+        vram,
+        None,
+    ));
+
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(gpu_uuid);
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert_eq!(*vk.availability(), Availability::Available);
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [2]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [2]);
+
     assert_eq!(
-        initial.table,
-        Some(TableCharge::Separate {
-            placement: Contract::Upload,
-            bytes: 64
-        })
+        placement(&topo, vk, Contract::Shared),
+        [(
+            StoreKind::HostRam,
+            grant(host_heap, ReportedBy::VulkanHeap, GrantKind::DiscreteHostAperture)
+        )]
     );
     assert_eq!(
-        initial.total(),
-        upload.charge(ReservedRecords::of(record), 8, 8192)
+        placement(&topo, vk, Contract::Words),
+        [(
+            StoreKind::HostRam,
+            grant(host_heap, ReportedBy::VulkanHeap, GrantKind::DiscreteHostAperture)
+        )]
     );
-    assert_eq!(smaller.table, initial.table);
-    assert_eq!(initial.total().unwrap() - smaller.total().unwrap(), 4096);
-    assert!(upload
-        .charges(
-            ReservedContract::Shared,
-            ReservedRecords::of(record),
-            u64::MAX,
-            4096
-        )
-        .is_none());
-    // A table in the backing's own storage is charged with it.
-    let device = reservation(Contract::DeviceOnly)
-        .charges(ReservedContract::DeviceOnly, ReservedRecords::of(record), 8, 8192)
-        .unwrap();
+    assert!(!topo.shared_ranges_lie_in_device_memory(vk));
+}
+
+/// Single-heap discrete vGPU (`a10_8q`: `&[&["DL", "DL|HV|HC"]]`, no host
+/// heap and no `HOST_CACHED` type) places all 4 contracts cleanly on Vulkan,
+/// falling back to `DL|HV|HC` (`Lies::Own`) for `Shared` and `Words`.
+#[test]
+fn a10_8q_vulkan_places_all_four_contracts() {
+    let topo = topology(&a10_8q());
+    assert_consistent(&topo);
+
+    let slice = PhysicalIdentity::Uuid(rtx3090_uuid());
+    let vk = executor(&topo, BackendName::Vulkan, &slice);
+    assert_eq!(*vk.availability(), Availability::Available);
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [1]);
+}
+
+/// Regression: every recorded Vulkan GPU that exposes a `HOST_CACHED` coherent
+/// memory type (`HV|HC|C`) keeps bit-for-bit identical `Cached` placements for
+/// `Shared` and `Words` (never mixing in uncached types).
+#[test]
+fn gpus_with_cached_coherent_memory_keep_exact_cached_placements() {
+    let cases: [(&str, DeviceTopology, PhysicalIdentity, [Vec<u32>; 4]); 6] = [
+        (
+            "strix_halo_linux",
+            topology(&strix_halo_linux()),
+            PhysicalIdentity::Uuid(uuid(STRIX_HALO_LINUX_UUID)),
+            // Heap 0 = GTT [HV|HC, HV|HC|C, ...], Heap 1 = DL [DL, DL, DL|HV|HC, ...]
+            [vec![5, 0], vec![7, 0], vec![1], vec![1]],
+        ),
+        (
+            "strix_halo_windows",
+            topology(&strix_halo_windows()),
+            PhysicalIdentity::Uuid(uuid(STRIX_HALO_WINDOWS_UUID)),
+            // Heap 0 = Shared [HV|HC, HV|HC|C, ...], Heap 1 = DL [DL, DL|HV|HC, ...]
+            [vec![8, 0], vec![9, 0], vec![1], vec![1]],
+        ),
+        (
+            "rtx3090",
+            topology(&rtx3090()),
+            PhysicalIdentity::Uuid(rtx3090_uuid()),
+            [vec![0], vec![2], vec![5], vec![5]],
+        ),
+        (
+            "gb10",
+            topology(&gb10()),
+            PhysicalIdentity::Uuid(GB10_UUID),
+            [vec![0], vec![2], vec![3], vec![3]],
+        ),
+        (
+            "lunar_lake",
+            topology(&lunar_lake()),
+            PhysicalIdentity::Uuid(uuid(LUNAR_LAKE_UUID)),
+            [vec![0], vec![1], vec![2], vec![2]],
+        ),
+        (
+            "rtx4070",
+            topology(&ryzen_igpu_and_rtx4070()),
+            PhysicalIdentity::Uuid(uuid(RTX4070_UUID)),
+            [vec![0], vec![1], vec![4], vec![4]],
+        ),
+    ];
+
+    for (label, topo, gpu, expected) in cases {
+        assert_consistent(&topo);
+        let vk = executor(&topo, BackendName::Vulkan, &gpu);
+        let actual = Contract::ALL.map(|contract| natives(&topo, vk, contract));
+        assert_eq!(actual, expected, "{label} placements changed");
+        for contract in [Contract::Shared, Contract::Words] {
+            for &kind_id in vk.placement(contract) {
+                assert_eq!(
+                    topo.kind(kind_id).unwrap().reach(),
+                    crate::Reach::Mapped {
+                        reads: crate::HostReads::Cached,
+                    },
+                    "{label} {contract:?} must stay Cached"
+                );
+            }
+        }
+    }
+}
+
+/// Regression for #458: Windows 11 Radeon 780M iGPU with 12 GiB unmapped `DL`
+/// carve-out (`heap[0]`), 6 GiB shared host heap (`heap[1]`), and 256 MiB
+/// `DL|HV|HC` BAR window (`heap[2]`).
+///
+/// - `DeviceOnly` must reach `[heap[0], heap[1]]` (~18.01 GiB) so resident
+///   ~13.5 GiB models still fit, while excluding the 256 MiB BAR `heap[2]`.
+/// - `Upload` must place only in `[heap[1]]` (never spilling into `heap[2]`),
+///   and `upload_covers_device_memory` must report `false` because `heap[0]`
+///   is unmapped (`Reach::Device` only), while `Strix Halo Windows` reports `true`.
+/// - `VulkanHeaps` grant must sum `heap[0] + heap[1]` budgets without counting
+///   the secondary 256 MiB BAR aperture.
+#[test]
+fn radeon_780m_windows_3heap_excludes_bar_window_and_reports_unmapped_device_local() {
+    let topo = topology(&radeon_780m_windows());
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(uuid(RADEON_780M_WINDOWS_UUID));
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert_eq!(*vk.availability(), Availability::Available);
+
+    // heap[0]: kind 0 (`DL`), heap[1]: kind 1 (`HV|HC`), kind 2 (`HV|HC|C`),
+    // heap[2]: kind 3 (`DL|HV|HC`, 256 MiB BAR window — must be excluded).
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0, 1]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [2]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [2]);
+
+    assert!(topo.shared_ranges_lie_in_device_memory(vk));
+    assert!(!topo.upload_covers_device_memory(vk));
+
+    let expected_capacity = RADEON_780M_WINDOWS_HEAPS[0] + RADEON_780M_WINDOWS_HEAPS[1];
+    let granted_total: u64 = vk
+        .paths(Contract::DeviceOnly)
+        .iter()
+        .map(|&id| topo.access_path(id).unwrap().grant().unwrap().bytes.value)
+        .sum();
+    assert_eq!(granted_total, expected_capacity);
+    let shared_path = topo.access_path(vk.paths(Contract::DeviceOnly)[1]).unwrap();
+    match shared_path.grant_source() {
+        Some((bytes, GrantSource::VulkanHeaps { heaps, before, .. })) => {
+            assert_eq!(*before, RADEON_780M_WINDOWS_HEAPS[0]);
+            assert_eq!(bytes + before, expected_capacity);
+            assert_eq!(heaps, &[0, 1]);
+        }
+        other => panic!("expected VulkanHeaps, got {other:?}"),
+    }
+
+    // ReBAR Strix Halo Windows covers its device-local carve-out with Upload.
+    let strix = topology(&strix_halo_windows());
+    let strix_vk = executor(
+        &strix,
+        BackendName::Vulkan,
+        &PhysicalIdentity::Uuid(uuid(STRIX_HALO_WINDOWS_UUID)),
+    );
+    assert!(strix.upload_covers_device_memory(strix_vk));
+}
+
+/// Issue #539: Windows 11 Ryzen 5 7530U integrated Radeon with a 256 MiB BIOS
+/// UMA carve-out (`heap[0] == WINDOW_BYTES`, unmapped `DL`), 7.45 GiB shared
+/// heap (`heap[1]`), and 256 MiB BAR window (`heap[2]`, `DL|HV|HC`):
+/// `heap[2]` MUST still be excluded as a secondary BAR window even though
+/// `heap[0]` is `<= WINDOW_BYTES`, so the 256 MiB carve-out is never
+/// double-counted in `VulkanHeaps` or granted capacity.
+#[test]
+fn ryzen_7530u_windows_256mb_carveout_excludes_secondary_bar_window() {
+    let topo = topology(&ryzen_7530u_windows());
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(uuid(RYZEN_7530U_WINDOWS_UUID));
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert_eq!(*vk.availability(), Availability::Available);
+
+    assert_eq!(natives(&topo, vk, Contract::DeviceOnly), [0, 1]);
+    assert_eq!(natives(&topo, vk, Contract::Upload), [1]);
+    assert_eq!(natives(&topo, vk, Contract::Shared), [2]);
+    assert_eq!(natives(&topo, vk, Contract::Words), [2]);
+
+    let expected_capacity = RYZEN_7530U_WINDOWS_HEAPS[0] + RYZEN_7530U_WINDOWS_HEAPS[1];
+    let granted_total: u64 = vk
+        .paths(Contract::DeviceOnly)
+        .iter()
+        .map(|&id| topo.access_path(id).unwrap().grant().unwrap().bytes.value)
+        .sum();
+    assert_eq!(granted_total, expected_capacity);
+    let shared_path = topo.access_path(vk.paths(Contract::DeviceOnly)[1]).unwrap();
+    match shared_path.grant_source() {
+        Some((bytes, GrantSource::VulkanHeaps { heaps, before, .. })) => {
+            assert_eq!(*before, RYZEN_7530U_WINDOWS_HEAPS[0]);
+            assert_eq!(bytes + before, expected_capacity);
+            assert_eq!(heaps, &[0, 1]);
+        }
+        other => panic!("expected VulkanHeaps, got {other:?}"),
+    }
+}
+
+/// Issue #492: Linux `amdgpu` DRM sysfs (`mem_info_vram_total` + `mem_info_gtt_total`)
+/// - models BIOS-carved VRAM as an OS-unmanaged `DeviceMemory` store (`LinuxDrmVramTotal`)
+///   so a 64 GiB BIOS carve-out + 32 GiB GTT on a 128 GiB Strix Halo isn't clamped away
+///   by `/proc/meminfo` `MemTotal` (64 GiB), AND
+/// - bounds the host-backed aperture by `vram_total + gtt_total` so a 32 GiB APU with
+///   512 MiB carve-out and default 50% `ttm.pages_limit` (15.75 GiB GTT) isn't over-granted
+///   to 100% of RAM when RADV reports larger combined heaps.
+#[test]
+fn linux_amdgpu_drm_models_bios_carveout_and_bounds_gtt_aperture() {
+    use crate::reports::DrmMemory;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // 1. 32 GiB Linux Ryzen APU: 512 MiB BIOS carve-out, 31.5 GiB MemTotal,
+    //    default 50% TTM GTT = 15.75 GiB, while RADV reports 32 GiB across heaps.
+    let mut reports_32g = linux_host(31 * GIB + 512 * MIB);
+    let mut vk_32g = crate::fixtures::strix_halo_linux_vulkan();
+    vk_32g.memory.heaps = vec![
+        crate::reports::VulkanHeap { bytes: 16 * GIB, device_local: false },
+        crate::reports::VulkanHeap { bytes: 16 * GIB, device_local: true },
+    ];
+    vk_32g.memory.drm = Some(DrmMemory {
+        vram_total: 512 * MIB,
+        gtt_total: 15 * GIB + 768 * MIB,
+    });
+    let uuid_32g = vk_32g.uuid;
+    reports_32g.vulkan.push(vk_32g);
+    let topo_32g = topology(&reports_32g);
+    assert_consistent(&topo_32g);
+    let own_32g = device_memory(&topo_32g, uuid_32g);
     assert_eq!(
-        device.table,
-        Some(TableCharge::WithBacking {
-            placement: Contract::DeviceOnly,
-            bytes: 64
-        })
+        topo_32g.store(store_of(&topo_32g, &own_32g)).unwrap().capacity(),
+        Reported::new(512 * MIB, ReportedBy::LinuxDrmVramTotal),
     );
+    let exec_32g = topo_32g.resolve(ExecutorSelector::Vulkan { uuid: uuid_32g }).unwrap();
+    assert_eq!(
+        placement(&topo_32g, exec_32g, Contract::DeviceOnly),
+        [
+            (own_32g, grant(512 * MIB, ReportedBy::LinuxDrmVramTotal, GrantKind::HostBudget)),
+            (
+                StoreKind::HostRam,
+                grant(15 * GIB + 768 * MIB, ReportedBy::VulkanHeapsBeyondDedicated, GrantKind::HostBudget),
+            ),
+        ],
+        "RADV heap sum must be bounded by DRM vram_total + gtt_total (16.25 GiB), not 32 GiB"
+    );
+
+    // 2. 128 GiB Linux Strix Halo with 64 GiB BIOS carve-out, 64 GiB MemTotal,
+    //    and 32 GiB GTT: total aperture is 96 GiB (64 GiB DeviceMemory + 32 GiB HostRam),
+    //    NOT clamped to 64 GiB MemTotal.
+    let mut reports_halo = linux_host(64 * GIB);
+    let mut vk_halo = crate::fixtures::strix_halo_linux_vulkan();
+    vk_halo.memory.drm = Some(DrmMemory {
+        vram_total: 64 * GIB,
+        gtt_total: 32 * GIB,
+    });
+    let uuid_halo = vk_halo.uuid;
+    reports_halo.vulkan.push(vk_halo);
+    let topo_halo = topology(&reports_halo);
+    assert_consistent(&topo_halo);
+    let own_halo = device_memory(&topo_halo, uuid_halo);
+    assert_eq!(
+        topo_halo.store(store_of(&topo_halo, &own_halo)).unwrap().capacity(),
+        Reported::new(64 * GIB, ReportedBy::LinuxDrmVramTotal),
+    );
+    let exec_halo = topo_halo.resolve(ExecutorSelector::Vulkan { uuid: uuid_halo }).unwrap();
+    assert_eq!(
+        placement(&topo_halo, exec_halo, Contract::DeviceOnly),
+        [
+            (own_halo, grant(64 * GIB, ReportedBy::LinuxDrmVramTotal, GrantKind::HostBudget)),
+            (
+                StoreKind::HostRam,
+                grant(32 * GIB, ReportedBy::VulkanHeapsBeyondDedicated, GrantKind::HostBudget),
+            ),
+        ],
+        "64 GiB BIOS carve-out must be preserved alongside 32 GiB GTT on HostRam"
+    );
+}
+
+#[test]
+fn windows_wddm_discrete_cuda_and_vulkan_grant_discrete_host_aperture_while_linux_cuda_and_unified_stay_unchanged() {
+    const GIB: u64 = 1 << 30;
+    let uuid = rtx3090_uuid();
+    let luid = [0x40, 0x60, 0x08, 0, 0, 0, 0, 0];
+
+    let mut reports = windows_host(16 * GIB, STRIX_HALO_WINDOWS_OS);
+    let mut cuda_report = rtx3090_cuda(uuid);
+    cuda_report.luid = Some(luid);
+    cuda_report.total = 8 * GIB;
+    cuda_report.max_allocation = 8 * GIB;
+    cuda_report.memory = crate::reports::CudaMemory::Own {
+        usable: Ok(7 * GIB + (512 << 20)),
+    };
+    reports.cuda.push(cuda_report);
+    reports.vulkan.push(vulkan(
+        uuid,
+        "NVIDIA GeForce RTX 4060 Laptop GPU",
+        RTX3090_VULKAN_DRIVER,
+        false,
+        &[(8 * GIB, true), (8 * GIB, false)],
+        crate::fixtures::RTX4070_LAYOUT,
+        crate::fixtures::NVIDIA_VULKAN_MAX_ALLOCATION,
+        Some(luid),
+    ));
+    reports.adapters.push(crate::reports::AdapterReport {
+        luid,
+        dedicated: 8 * GIB,
+        shared: 8 * GIB,
+    });
+
+    let topo = topology(&reports);
+    assert_consistent(&topo);
+
+    let gpu = PhysicalIdentity::Uuid(uuid);
+    let cuda = executor(&topo, BackendName::Cuda, &gpu);
+    let vk = executor(&topo, BackendName::Vulkan, &gpu);
+    assert!(cuda.is_wddm());
+    assert!(vk.is_wddm());
+
+    // Windows WDDM discrete CUDA: HostRam path carries SharedSystemMemory + DxgiNonLocalBudget.
+    for contract in [Contract::Upload, Contract::Shared, Contract::Words] {
+        assert_eq!(
+            placement(&topo, cuda, contract),
+            [(
+                StoreKind::HostRam,
+                grant(
+                    8 * GIB,
+                    ReportedBy::DxgiSharedSystemMemory,
+                    GrantKind::DiscreteHostAperture,
+                )
+            )],
+            "WDDM CUDA {contract:?}"
+        );
+    }
+    let cuda_shared_path = topo.access_path(cuda.paths(Contract::Shared)[0]).unwrap();
+    assert_eq!(
+        cuda_shared_path.grant_source(),
+        Some((8 * GIB, &GrantSource::DxgiNonLocalBudget { luid }))
+    );
+
+    // Windows WDDM discrete Vulkan: Shared/Words carry VulkanHeap + DiscreteHostAperture + live VulkanHeaps source.
+    for contract in [Contract::Shared, Contract::Words] {
+        assert_eq!(
+            placement(&topo, vk, contract),
+            [(
+                StoreKind::HostRam,
+                grant(8 * GIB, ReportedBy::VulkanHeap, GrantKind::DiscreteHostAperture)
+            )],
+            "WDDM Vulkan {contract:?}"
+        );
+    }
+    let vk_shared_path = topo.access_path(vk.paths(Contract::Shared)[0]).unwrap();
+    assert_eq!(
+        vk_shared_path.grant_source(),
+        Some((
+            8 * GIB,
+            &GrantSource::VulkanHeaps {
+                uuid,
+                heaps: vec![1],
+                before: 0,
+            }
+        ))
+    );
+
+    // Negative controls: Linux discrete CUDA remains ungranted on HostRam; unified APUs & Metal never emit DiscreteHostAperture.
+    let linux_rtx = crate::fixtures::recorded::rtx3090();
+    let linux_cuda = executor(&linux_rtx, BackendName::Cuda, &PhysicalIdentity::Uuid(rtx3090_uuid()));
+    assert_eq!(placement(&linux_rtx, linux_cuda, Contract::Shared), [(StoreKind::HostRam, None)]);
+
+    for unified_topo in [
+        crate::fixtures::recorded::m4_pro(),
+        crate::fixtures::recorded::gb10(),
+        crate::fixtures::recorded::strix_halo_windows(),
+        crate::fixtures::recorded::lunar_lake_windows(),
+    ] {
+        for path in unified_topo.access_paths() {
+            assert!(
+                path.grant().is_none_or(|g| g.kind != GrantKind::DiscreteHostAperture),
+                "unified topology must never carry DiscreteHostAperture"
+            );
+        }
+    }
 }

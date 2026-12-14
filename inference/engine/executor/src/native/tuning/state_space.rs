@@ -13,9 +13,10 @@
 
 use super::cases::{packing_statics, projection_shape, scale_extent};
 use super::{
-    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points,
-    served_row_points,
+    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork,
+    row_points, served_row_points,
 };
+use std::collections::BTreeMap;
 use crate::operators::InputForm;
 use crate::operators::gated_delta::graph::CHUNKED_ROWS;
 use crate::{StateSpaceBinding, StateSpaceShape};
@@ -62,8 +63,11 @@ impl StateSpaceProjectTuning {
             GW: b.projection,
             KW: b.projection,
             VW: b.projection,
+            IQW: b.projection,
+            IKW: b.projection,
             A: b.activation,
             Y: b.activation,
+            IY: b.activation,
         }
     }
 }
@@ -121,6 +125,16 @@ impl EntryTuning for StateSpaceProjectTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = self.binding.shape;
+        UnitWork::Dense {
+            rows: shape.projection_width(),
+            cols: shape.hidden,
+            groups: 1,
+            weights: vec![self.binding.projection],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -166,6 +180,8 @@ impl EntryTuning for StateSpaceProjectTuning {
             gate_weight: &case.empty,
             key_weight: &case.empty,
             value_weight: &case.empty,
+            indexer_query_weight: &case.empty,
+            indexer_key_weight: &case.empty,
             epsilon: case.epsilon,
             project_mode: 0,
             query_scale: &case.scale,
@@ -235,6 +251,16 @@ impl EntryTuning for StateSpaceOutputTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = self.binding.shape;
+        UnitWork::Dense {
+            rows: shape.hidden,
+            cols: shape.inner(),
+            groups: 1,
+            weights: vec![self.binding.output],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -277,6 +303,7 @@ impl EntryTuning for StateSpaceOutputTuning {
             inject: &case.inject,
             gated: &case.gated,
             output_weight: &case.output,
+            unrounded: 0,
             output_scale: &case.scale,
             output_bound: &case.bound,
         }
@@ -411,6 +438,15 @@ macro_rules! state_entry {
                 _inputs: &ModelInputs<'_>,
             ) -> Result<Vec<(&'static str, u64)>, String> {
                 Ok(self.0.shape.state_statics().to_vec())
+            }
+
+            fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+                UnitWork::MatrixState {
+                    heads: self.0.shape.heads,
+                    state_rows: self.0.shape.head_width,
+                    state_cols: self.0.shape.state,
+                    projection_width: self.0.shape.projection_width(),
+                }
             }
 
             fn points(&self, limits: TuningLimits) -> Vec<PointShape> {

@@ -33,16 +33,32 @@ use std::process::Command;
 /// package's. Prints a `cargo:rerun-if-changed` for every input; the compiler
 /// and the target are already part of every build script's run.
 pub fn of_closure(package: &str) -> String {
+    of_closure_excluding_paths(package, &[])
+}
+
+/// Like [`of_closure`], but omits directories matching `excluded_subpaths`
+/// (paths relative to the workspace root, using `/` separators) from both the
+/// digest and `cargo:rerun-if-changed` watches. Used by `magnitude-executor`
+/// and `magnitude-engine` to exclude GPU shader directories whose content is
+/// folded into the build identity at runtime via `magnitude_kernels_bundle::identity()`.
+pub fn of_closure_excluding_paths(package: &str, excluded_subpaths: &[&str]) -> String {
     let target = Target::of_build();
     let workspace = Workspace::read(&target);
+    let excluded_dirs: BTreeSet<PathBuf> = excluded_subpaths
+        .iter()
+        .map(|subpath| workspace.root.join(subpath))
+        .collect();
     let mut digest = Sha256::new();
     let mut files = Vec::new();
     for locked in workspace.closure(package) {
         match locked.source.as_deref() {
             None => {
                 let directory = &workspace.members[&locked.name].directory;
-                watch(directory);
-                collect(directory, directory, &mut files);
+                let mut watches = Vec::new();
+                walk(directory, &excluded_dirs, &mut files, &mut watches);
+                for path in watches {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
             }
             // A registry or git package is fixed by its name, version and source.
             Some(source) => {
@@ -250,7 +266,12 @@ impl Workspace {
                 let builds = list(&package["dependencies"])
                     .iter()
                     .filter(|dependency| dependency["kind"].as_str() != Some("dev"))
-                    .filter(|dependency| dependency["target"].as_str().is_none_or(|platform| target.selects(platform)))
+                    .filter(|dependency| {
+                        dependency["kind"].as_str() == Some("build")
+                            || dependency["target"]
+                                .as_str()
+                                .is_none_or(|platform| target.selects(platform))
+                    })
                     .map(|dependency| text(&dependency["name"]).to_owned())
                     .collect();
                 (text(&package["name"]).to_owned(), Member { directory, builds })
@@ -360,18 +381,13 @@ fn read_lock(path: &Path) -> Vec<Locked> {
     packages
 }
 
-/// Whether `path` is a build source: what a crate compiles, includes or
-/// generates code from. Hidden files (editor state, Finder metadata) are not.
+/// Whether `path` is a build source: every file of a package directory the
+/// walk reaches, whatever kind of input it is (a crate reads declaration
+/// files, fixtures and data as well as code), except hidden ones (editor
+/// state, Finder metadata). A file that builds nothing costs only a cache miss
+/// when it changes; one left out reuses what its change made stale.
 fn is_build_source(path: &Path) -> bool {
-    let hidden = path.file_name().and_then(|name| name.to_str()).is_none_or(|name| name.starts_with('.'));
-    !hidden
-        && matches!(
-            path.extension().and_then(|extension| extension.to_str()),
-            Some(
-                "rs" | "toml" | "seismic" | "metal" | "cu" | "cuh" | "glsl" | "comp" | "h" | "hpp" | "c"
-                    | "cc" | "cpp"
-            )
-        )
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.starts_with('.'))
 }
 
 /// Cargo's directories of development-only targets, which build no part of
@@ -379,13 +395,15 @@ fn is_build_source(path: &Path) -> bool {
 const DEVELOPMENT_TARGETS: [&str; 3] = ["tests", "benches", "examples"];
 
 /// Whether the walk leaves out the directory `path` of `package`: a hidden
-/// directory, build output, the package's development-only target
+/// directory, build output (Cargo's, and the bytecode Python writes beside a
+/// package's Python sources), the package's development-only target
 /// directories, and another package nested in this one's directory (its own
 /// closure membership decides whether it counts).
 fn excluded(package: &Path, path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
     name.starts_with('.')
         || name == "target"
+        || name == "__pycache__"
         || (path.parent() == Some(package) && DEVELOPMENT_TARGETS.contains(&name))
         || (path != package && path.join("Cargo.toml").is_file())
 }
@@ -400,40 +418,50 @@ fn entries(directory: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     entries.into_iter().partition(|path| path.is_dir())
 }
 
-fn collect(package: &Path, directory: &Path, files: &mut Vec<PathBuf>) {
-    let (directories, contents) = entries(directory);
-    files.extend(contents.into_iter().filter(|path| is_build_source(path)));
-    for path in directories {
-        if !excluded(package, &path) {
-            collect(package, &path, files);
-        }
-    }
-}
+/// Walks `package`'s directory once in post-order, collecting its build
+/// sources into `files` and its `cargo:rerun-if-changed` paths into `watches`.
+/// A subtree containing no directory the walk leaves out is watched whole, so
+/// Cargo sees files added to it too; otherwise its build sources one by one
+/// and its subdirectories in turn, so no nested package, development target or
+/// build output reruns the script.
+fn walk(
+    package: &Path,
+    excluded_dirs: &BTreeSet<PathBuf>,
+    files: &mut Vec<PathBuf>,
+    watches: &mut Vec<PathBuf>,
+) {
+    fn visit(
+        package: &Path,
+        directory: &Path,
+        excluded_dirs: &BTreeSet<PathBuf>,
+        files: &mut Vec<PathBuf>,
+        watches: &mut Vec<PathBuf>,
+    ) -> bool {
+        let (directories, contents) = entries(directory);
+        let sources: Vec<PathBuf> = contents
+            .into_iter()
+            .filter(|path| is_build_source(path))
+            .collect();
+        files.extend(sources.iter().cloned());
 
-/// Watches `package`'s directory: a subtree containing no directory the walk
-/// leaves out is watched whole, so Cargo sees files added to it too;
-/// otherwise its build sources one by one and its subdirectories in turn, so
-/// no nested package, development target or build output reruns the script.
-fn watch(package: &Path) {
-    fn clean(package: &Path, directory: &Path) -> bool {
-        entries(directory).0.iter().all(|path| !excluded(package, path) && clean(package, path))
-    }
-    fn visit(package: &Path, directory: &Path) {
-        if clean(package, directory) {
-            println!("cargo:rerun-if-changed={}", directory.display());
-            return;
-        }
-        let (directories, files) = entries(directory);
-        for path in files.iter().filter(|path| is_build_source(path)) {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
+        let mut clean = true;
+        let mut child_watches = Vec::new();
         for path in directories {
-            if !excluded(package, &path) {
-                visit(package, &path);
+            if excluded(package, &path) || excluded_dirs.contains(&path) {
+                clean = false;
+            } else if !visit(package, &path, excluded_dirs, files, &mut child_watches) {
+                clean = false;
             }
         }
+        if clean {
+            watches.push(directory.to_owned());
+        } else {
+            watches.extend(sources);
+            watches.extend(child_watches);
+        }
+        clean
     }
-    visit(package, package);
+    visit(package, package, excluded_dirs, files, watches);
 }
 
 fn text(value: &Value) -> &str {
@@ -492,6 +520,57 @@ mod tests {
         assert!(!macos().selects(r#"cfg(not(target_os = "macos"))"#));
     }
 
+    /// Every file of a package's directory is a source, whatever its kind (a
+    /// declaration file the checker reads changes the kernels as code does),
+    /// except hidden files and what the walk leaves out: build output, Python's
+    /// bytecode, development-only targets and nested packages.
+    #[test]
+    fn a_package_reads_every_kind_of_file_as_a_source() {
+        let package = std::env::temp_dir().join(format!("source-identity-{}", std::process::id()));
+        let write = |relative: &str| {
+            let path = package.join(relative);
+            std::fs::create_dir_all(path.parent().expect("a file lies in a directory")).expect("a directory");
+            std::fs::write(&path, relative).expect("a file");
+        };
+        for relative in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "native-library/cpu/producers.decl",
+            "fixtures/data.bin",
+            "src/.DS_Store",
+            ".hidden/kept.rs",
+            "target/debug/out.rs",
+            "python/__pycache__/module.cpython-312.pyc",
+            "tests/check.rs",
+            "nested/Cargo.toml",
+            "nested/src/lib.rs",
+        ] {
+            write(relative);
+        }
+        let mut files = Vec::new();
+        let mut watches = Vec::new();
+        walk(&package, &BTreeSet::new(), &mut files, &mut watches);
+        let found = files
+            .iter()
+            .map(|path| path.strip_prefix(&package).expect("under the package").to_owned())
+            .collect::<BTreeSet<_>>();
+        let watched = watches
+            .iter()
+            .map(|path| path.strip_prefix(&package).expect("under the package").to_owned())
+            .collect::<BTreeSet<_>>();
+        std::fs::remove_dir_all(&package).expect("removing the package");
+        let expected = ["Cargo.toml", "fixtures/data.bin", "native-library/cpu/producers.decl", "src/lib.rs"]
+            .map(PathBuf::from)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let expected_watches = ["Cargo.toml", "fixtures", "native-library", "src"]
+            .map(PathBuf::from)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(found, expected);
+        assert_eq!(watched, expected_watches);
+    }
+
     /// The workspace's own manifests and lockfile, read without a registry.
     #[test]
     fn closure_holds_what_builds_the_package_for_its_target() {
@@ -499,7 +578,15 @@ mod tests {
             Workspace::read(target).closure(package).into_iter().map(|locked| locked.name.clone()).collect()
         };
         let executor = names(&linux(), "magnitude-executor");
-        for built in ["magnitude-executor", "magnitude-kernels", "seismic", "seismic-std", "seismic-vulkan", "magnitude-ggml"] {
+        for built in [
+            "magnitude-executor",
+            "magnitude-kernels",
+            "seismic",
+            "seismic-std",
+            "seismic-vulkan",
+            "seismic-native-library",
+            "magnitude-ggml",
+        ] {
             assert!(executor.contains(built), "{built} builds the executor");
         }
         // Above it, or only its tests'.

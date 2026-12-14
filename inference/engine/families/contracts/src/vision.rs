@@ -52,6 +52,9 @@ pub enum VisionResize {
     /// aspect kept and each side a whole number of cells (Nemotron Omni's
     /// dynamic resolution).
     PatchBounds { min_patches: u64, max_patches: u64 },
+    /// The aspect-kept content in a canvas of whole cells within the pixel
+    /// bounds, black elsewhere (GLM-5).
+    PaddedCanvas { min_pixels: u64, max_pixels: u64 },
 }
 
 impl VisionResize {
@@ -71,7 +74,9 @@ impl VisionResize {
                 // covers that added area, including very thin overviews.
                 checked_product(&[resolution / patch + 16, resolution / patch + 16])? / cell_rows
             }
-            Self::PixelBounds { max_pixels, .. } => max_pixels / cell_pixels,
+            Self::PixelBounds { max_pixels, .. } | Self::PaddedCanvas { max_pixels, .. } => {
+                max_pixels / cell_pixels
+            }
             Self::PatchBudget { max_patches } => max_patches / cell_rows,
             Self::CellBudget { max_cells } => max_cells,
             Self::PatchBounds { max_patches, .. } => max_patches / cell_rows,
@@ -108,6 +113,16 @@ impl VisionResize {
             } => {
                 let max_pixels = max_pixels.min(checked_product(&[patches, patch, patch])?);
                 Self::PixelBounds {
+                    min_pixels: min_pixels.min(max_pixels),
+                    max_pixels,
+                }
+            }
+            Self::PaddedCanvas {
+                min_pixels,
+                max_pixels,
+            } => {
+                let max_pixels = max_pixels.min(checked_product(&[patches, patch, patch])?);
+                Self::PaddedCanvas {
                     min_pixels: min_pixels.min(max_pixels),
                     max_pixels,
                 }
@@ -347,10 +362,15 @@ pub enum VisionStem {
         bias: Option<WeightDescriptor>,
         positions: Option<VisionPositions>,
         norm: Option<VisionNorm>,
-        /// Learned rows `[R, H]` ahead of the image's patch rows (C-RADIO's
-        /// class and register tokens): every block attends over them with
-        /// the patches, and the merger reads only the patch rows.
+        /// Learned rows `[R, H]` (or `[H]` for a single CLS token) ahead of
+        /// the image's patch rows: every block attends over them with the
+        /// patches, and the merger reads only the patch rows.
         registers: Option<WeightDescriptor>,
+        /// Optional learned position embeddings `[R, H]` (or `[H]` for a single
+        /// CLS token) added to `registers` before any stem norm (e.g. Inkling 2's
+        /// `v.class_position_embd.weight`).
+        #[serde(default)]
+        register_positions: Option<WeightDescriptor>,
     },
     /// A norm of the flattened patch pixels, a linear to the tower width, a
     /// norm, the position table and a norm (Gemma 4 unified).
@@ -386,7 +406,11 @@ impl VisionStem {
             Self::Patch {
                 registers: Some(registers),
                 ..
-            } => registers.shape.first().copied().unwrap_or(0),
+            } => match registers.shape.as_slice() {
+                [_] => 1,
+                [rows, _] => *rows,
+                _ => 0,
+            },
             Self::Patch { .. } | Self::NormalizedPatch { .. } => 0,
         }
     }
@@ -435,10 +459,12 @@ pub struct VisionAttention {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum VisionUp {
     Plain(VisionLinear),
-    /// `activation(gate(x)) ⊙ up(x)`.
+    /// `activation(gate(x)) ⊙ up(x)`; under a `limit` L the gate is clamped
+    /// to at most L and the up to `[−L, L]` before they combine.
     Gated {
         gate: VisionLinear,
         up: VisionLinear,
+        limit: Option<f64>,
     },
 }
 
@@ -454,6 +480,17 @@ impl VisionFeedForward {
         match &self.up {
             VisionUp::Plain(up) | VisionUp::Gated { up, .. } => up.outputs(),
         }
+    }
+
+    fn weights<'a>(&'a self, scope: WeightScope, out: &mut Roles<'a>) {
+        match &self.up {
+            VisionUp::Plain(up) => up.weights(scope, VisionLinearSite::Up, out),
+            VisionUp::Gated { gate, up, .. } => {
+                gate.weights(scope, VisionLinearSite::Gate, out);
+                up.weights(scope, VisionLinearSite::Up, out);
+            }
+        }
+        self.down.weights(scope, VisionLinearSite::Down, out);
     }
 }
 
@@ -490,17 +527,23 @@ pub enum VisionOperator {
     GatedConvolution(VisionGatedConvolution),
 }
 
-/// One tower block: `x += post(operator(norm(x)))`, then
-/// `x += post(feed_forward(norm(x)))`; an absent post-norm adds the
-/// sublayer's output directly.
+/// One tower block: `x += ls1 ⊙ post(operator(norm(x)))`, then
+/// `x += ls2 ⊙ post(feed_forward(norm(x)))`; an absent post-norm or layer
+/// scale passes the sublayer's output through unchanged.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisionBlock {
     pub operator_norm: VisionNorm,
     pub operator: VisionOperator,
     pub operator_post_norm: Option<VisionNorm>,
+    /// Optional per-channel LayerScale gamma `[hidden]` on the operator branch.
+    #[serde(default)]
+    pub ls1: Option<WeightDescriptor>,
     pub feedforward_norm: VisionNorm,
     pub feedforward: VisionFeedForward,
     pub feedforward_post_norm: Option<VisionNorm>,
+    /// Optional per-channel LayerScale gamma `[hidden]` on the feed-forward branch.
+    #[serde(default)]
+    pub ls2: Option<WeightDescriptor>,
 }
 
 /// How the G = `merge`² tower rows of one cell become one row.
@@ -524,17 +567,19 @@ pub struct Standardize {
     pub scale: WeightDescriptor,
 }
 
+/// `activation(norm(linear(x)))`, each step optional after the linear.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MergerStage {
     pub linear: VisionLinear,
+    pub norm: Option<VisionNorm>,
     pub activation: Option<VisionActivation>,
 }
 
 /// Tower rows to image features: an optional norm of each tower row, the
 /// cell reduction, an optional standardization, an optional norm, the linear
-/// stages, then an optional norm of the feature row. Features enter the
-/// decoder as they are: the decoder's entry transform applies to text rows
-/// only.
+/// stages, an optional feed-forward of the last stage's rows, then an
+/// optional norm of the feature row. Features enter the decoder as they are:
+/// the decoder's entry transform applies to text rows only.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisionMerger {
     pub norm: Option<VisionNorm>,
@@ -542,6 +587,8 @@ pub struct VisionMerger {
     pub standardize: Option<Standardize>,
     pub projection_norm: Option<VisionNorm>,
     pub stages: Vec<MergerStage>,
+    /// Applied to the last stage's rows; its width is the stage's.
+    pub feed_forward: Option<VisionFeedForward>,
     pub output_norm: Option<VisionNorm>,
 }
 
@@ -576,6 +623,8 @@ pub enum VisionNormSite {
     FeedForwardOutput,
     Merger,
     MergerProjection,
+    /// A merger stage's norm (scope `VisionMerger(stage)`).
+    MergerStage,
     Output,
 }
 
@@ -625,6 +674,8 @@ pub enum VisionWeight {
     Position,
     /// The learned rows ahead of the patch rows.
     Registers,
+    /// Optional learned position embeddings added to the register rows.
+    RegisterPosition,
     Norm {
         site: VisionNormSite,
         part: NormPart,
@@ -635,6 +686,9 @@ pub enum VisionWeight {
     },
     QueryNorm,
     KeyNorm,
+    /// Per-channel LayerScale gammas (`ls1`, `ls2`) on a vision block.
+    OperatorLayerScale,
+    FeedForwardLayerScale,
     /// A gated convolution's per-channel kernel.
     ConvolutionKernel,
     StandardizeBias,
@@ -715,6 +769,13 @@ impl VisionDescription {
                 min_patches: size(min_patches, "minimum patches")?,
                 max_patches: size(max_patches, "maximum patches")?,
             },
+            VisionResize::PaddedCanvas {
+                min_pixels,
+                max_pixels,
+            } => ImageResize::PaddedCanvas {
+                min_pixels: size(min_pixels, "minimum pixels")?,
+                max_pixels: size(max_pixels, "maximum pixels")?,
+            },
         };
         let config = ImageProcessorConfig {
             resize,
@@ -751,6 +812,10 @@ impl VisionDescription {
                 VisionResize::PixelBounds {
                     min_pixels,
                     max_pixels,
+                }
+                | VisionResize::PaddedCanvas {
+                    min_pixels,
+                    max_pixels,
                 } => min_pixels == 0 || min_pixels > max_pixels,
                 VisionResize::PatchBudget { max_patches } => max_patches == 0,
                 VisionResize::CellBudget { max_cells } => max_cells == 0,
@@ -772,6 +837,7 @@ impl VisionDescription {
                 positions,
                 norm,
                 registers,
+                register_positions,
             } => {
                 if frames.is_empty() || frames.len() > 2 {
                     return Err(DefinitionError::new(
@@ -794,12 +860,35 @@ impl VisionDescription {
                 if let Some(norm) = norm {
                     norm.validate(hidden, "vision stem norm")?;
                 }
-                if let Some(registers) = registers {
-                    let rows = registers.shape.first().copied().unwrap_or(0);
-                    if rows == 0 {
-                        return Err(DefinitionError::new("vision register table has no rows"));
+                let register_rows = if let Some(registers) = registers {
+                    match registers.shape.as_slice() {
+                        [cols] if *cols == hidden => 1,
+                        [rows, cols] if *rows > 0 && *cols == hidden => *rows,
+                        _ => {
+                            return Err(DefinitionError::new(
+                                "vision register table shape does not match [H] or [R, H]",
+                            ));
+                        }
                     }
-                    expect_shape(registers, &[rows, hidden], "vision register table")?;
+                } else {
+                    0
+                };
+                if let Some(reg_pos) = register_positions {
+                    if register_rows == 0 {
+                        return Err(DefinitionError::new(
+                            "vision register positions require register rows",
+                        ));
+                    }
+                    let valid = match reg_pos.shape.as_slice() {
+                        [cols] => register_rows == 1 && *cols == hidden,
+                        [rows, cols] => *rows == register_rows && *cols == hidden,
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(DefinitionError::new(
+                            "vision register position table shape disagrees with registers",
+                        ));
+                    }
                 }
             }
             VisionStem::NormalizedPatch {
@@ -841,19 +930,25 @@ impl VisionDescription {
         if let Some(norm) = &merger.projection_norm {
             norm.validate(width, "vision merger projection norm")?;
         }
-        let Some(last) = merger.stages.last() else {
+        if merger.stages.is_empty() {
             return Err(DefinitionError::new("a vision merger needs a linear stage"));
-        };
-        if last.linear.outputs() != self.output_hidden {
-            return Err(DefinitionError::new(
-                "the last vision merger stage must produce the decoder width",
-            ));
         }
         for stage in &merger.stages {
             stage
                 .linear
                 .validate(stage.linear.outputs(), width, "vision merger stage")?;
             width = stage.linear.outputs();
+            if let Some(norm) = &stage.norm {
+                norm.validate(width, "vision merger stage norm")?;
+            }
+        }
+        if let Some(feed_forward) = &merger.feed_forward {
+            Self::validate_feed_forward(feed_forward, width)?;
+        }
+        if width != self.output_hidden {
+            return Err(DefinitionError::new(
+                "the last vision merger stage must produce the decoder width",
+            ));
         }
         if let Some(norm) = &merger.output_norm {
             norm.validate(width, "vision feature norm")?;
@@ -898,6 +993,30 @@ impl VisionDescription {
         Ok(())
     }
 
+    /// A feed-forward of rows of `width`, back to `width`.
+    fn validate_feed_forward(
+        feedforward: &VisionFeedForward,
+        width: u64,
+    ) -> Result<(), DefinitionError> {
+        let intermediate = feedforward.intermediate();
+        if intermediate == 0 {
+            return Err(DefinitionError::new("invalid vision feed-forward width"));
+        }
+        match &feedforward.up {
+            VisionUp::Plain(up) => up.validate(intermediate, width, "vision up projection")?,
+            VisionUp::Gated { gate, up, limit } => {
+                if limit.is_some_and(|limit| !limit.is_finite() || limit <= 0.0) {
+                    return Err(DefinitionError::new("invalid vision feed-forward limit"));
+                }
+                gate.validate(intermediate, width, "vision gate projection")?;
+                up.validate(intermediate, width, "vision up projection")?;
+            }
+        }
+        feedforward
+            .down
+            .validate(width, intermediate, "vision down projection")
+    }
+
     fn validate_block(&self, block: &VisionBlock) -> Result<(), DefinitionError> {
         let hidden = self.hidden;
         block
@@ -932,26 +1051,18 @@ impl VisionDescription {
         if let Some(norm) = &block.operator_post_norm {
             norm.validate(hidden, "vision operator post-norm")?;
         }
+        if let Some(ls1) = &block.ls1 {
+            expect_shape(ls1, &[hidden], "vision operator layer scale")?;
+        }
         block
             .feedforward_norm
             .validate(hidden, "vision feed-forward norm")?;
-        let feedforward = &block.feedforward;
-        let intermediate = feedforward.intermediate();
-        if intermediate == 0 {
-            return Err(DefinitionError::new("invalid vision feed-forward width"));
-        }
-        match &feedforward.up {
-            VisionUp::Plain(up) => up.validate(intermediate, hidden, "vision up projection")?,
-            VisionUp::Gated { gate, up } => {
-                gate.validate(intermediate, hidden, "vision gate projection")?;
-                up.validate(intermediate, hidden, "vision up projection")?;
-            }
-        }
-        feedforward
-            .down
-            .validate(hidden, intermediate, "vision down projection")?;
+        Self::validate_feed_forward(&block.feedforward, hidden)?;
         if let Some(norm) = &block.feedforward_post_norm {
             norm.validate(hidden, "vision feed-forward post-norm")?;
+        }
+        if let Some(ls2) = &block.ls2 {
+            expect_shape(ls2, &[hidden], "vision feed-forward layer scale")?;
         }
         Ok(())
     }
@@ -968,6 +1079,7 @@ impl VisionDescription {
                 positions,
                 norm,
                 registers,
+                register_positions,
             } => {
                 for (index, frame) in frames.iter().enumerate() {
                     out.push((
@@ -989,6 +1101,12 @@ impl VisionDescription {
                 }
                 if let Some(registers) = registers {
                     out.push((role(vision, VisionWeight::Registers), registers));
+                }
+                if let Some(register_positions) = register_positions {
+                    out.push((
+                        role(vision, VisionWeight::RegisterPosition),
+                        register_positions,
+                    ));
                 }
             }
             VisionStem::NormalizedPatch {
@@ -1057,22 +1175,18 @@ impl VisionDescription {
             if let Some(norm) = &block.operator_post_norm {
                 norm.weights(scope, VisionNormSite::OperatorOutput, &mut out);
             }
+            if let Some(ls1) = &block.ls1 {
+                out.push((role(scope, VisionWeight::OperatorLayerScale), ls1));
+            }
             block
                 .feedforward_norm
                 .weights(scope, VisionNormSite::FeedForwardInput, &mut out);
-            match &block.feedforward.up {
-                VisionUp::Plain(up) => up.weights(scope, VisionLinearSite::Up, &mut out),
-                VisionUp::Gated { gate, up } => {
-                    gate.weights(scope, VisionLinearSite::Gate, &mut out);
-                    up.weights(scope, VisionLinearSite::Up, &mut out);
-                }
-            }
-            block
-                .feedforward
-                .down
-                .weights(scope, VisionLinearSite::Down, &mut out);
+            block.feedforward.weights(scope, &mut out);
             if let Some(norm) = &block.feedforward_post_norm {
                 norm.weights(scope, VisionNormSite::FeedForwardOutput, &mut out);
+            }
+            if let Some(ls2) = &block.ls2 {
+                out.push((role(scope, VisionWeight::FeedForwardLayerScale), ls2));
             }
         }
         let merger = &self.merger;
@@ -1093,11 +1207,17 @@ impl VisionDescription {
             norm.weights(vision, VisionNormSite::MergerProjection, &mut out);
         }
         for (index, stage) in merger.stages.iter().enumerate() {
-            stage.linear.weights(
-                WeightScope::VisionMerger(u32_index(index)),
-                VisionLinearSite::Merger,
-                &mut out,
-            );
+            let scope = WeightScope::VisionMerger(u32_index(index));
+            stage
+                .linear
+                .weights(scope, VisionLinearSite::Merger, &mut out);
+            if let Some(norm) = &stage.norm {
+                norm.weights(scope, VisionNormSite::MergerStage, &mut out);
+            }
+        }
+        if let Some(feed_forward) = &merger.feed_forward {
+            let scope = WeightScope::VisionMerger(u32_index(merger.stages.len()));
+            feed_forward.weights(scope, &mut out);
         }
         if let Some(norm) = &merger.output_norm {
             norm.weights(vision, VisionNormSite::Output, &mut out);

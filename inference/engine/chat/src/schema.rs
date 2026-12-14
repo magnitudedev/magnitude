@@ -18,7 +18,8 @@ pub struct JsonSchema {
 impl JsonSchema {
     /// Admits a schema. The only failure is a schema that is not a valid JSON
     /// Schema or names a resource outside itself.
-    pub fn new(source: Map<String, Value>) -> Result<Self, ChatError> {
+    pub fn new(mut source: Map<String, Value>) -> Result<Self, ChatError> {
+        normalize_schema_object(&mut source);
         let mut document = source.clone();
         if let Some(Value::String(dialect)) = source.get("$schema") {
             if jsonschema::Draft::from_schema_uri(dialect) == jsonschema::Draft::Unknown {
@@ -51,6 +52,99 @@ impl JsonSchema {
             .iter_errors(value)
             .map(|error| format!("{}: {error}", pointer(&error.instance_path().to_string())))
             .collect()
+    }
+}
+
+/// JSON Schema keywords whose valid values are never `null`. Typed clients
+/// (notably Go SDKs serializing nil slices/maps without `omitempty`) emit
+/// `"required": null` or `"properties": null` to mean absent; stripping those
+/// before admission keeps validation, templates, and grammars consistent
+/// without touching value-bearing keywords like `default`, `const`, or `enum`
+/// elements.
+const NON_NULLABLE_SCHEMA_KEYWORDS: &[&str] = &[
+    "required",
+    "properties",
+    "patternProperties",
+    "dependentRequired",
+    "dependentSchemas",
+    "$defs",
+    "definitions",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "prefixItems",
+    "items",
+    "additionalProperties",
+    "additionalItems",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+    "enum",
+    "type",
+    "description",
+    "title",
+    "format",
+];
+
+const SCHEMA_MAP_KEYWORDS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
+const SCHEMA_ARRAY_KEYWORDS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
+
+const SUBSCHEMA_KEYWORDS: &[&str] = &[
+    "items",
+    "additionalProperties",
+    "additionalItems",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+];
+
+fn normalize_schema_object(schema: &mut Map<String, Value>) {
+    schema.retain(|key, value| {
+        !(value.is_null() && NON_NULLABLE_SCHEMA_KEYWORDS.contains(&key.as_str()))
+    });
+    for &key in SCHEMA_MAP_KEYWORDS {
+        if let Some(Value::Object(entries)) = schema.get_mut(key) {
+            for subschema in entries.values_mut() {
+                if let Value::Object(map) = subschema {
+                    normalize_schema_object(map);
+                }
+            }
+        }
+    }
+    for &key in SCHEMA_ARRAY_KEYWORDS {
+        if let Some(Value::Array(items)) = schema.get_mut(key) {
+            for item in items {
+                if let Value::Object(map) = item {
+                    normalize_schema_object(map);
+                }
+            }
+        }
+    }
+    for &key in SUBSCHEMA_KEYWORDS {
+        match schema.get_mut(key) {
+            Some(Value::Object(map)) => normalize_schema_object(map),
+            Some(Value::Array(items)) if key == "items" => {
+                for item in items {
+                    if let Value::Object(map) = item {
+                        normalize_schema_object(map);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -130,5 +224,61 @@ mod tests {
             violations.iter().any(|v| v.starts_with("#/timeout: ")),
             "{violations:?}"
         );
+    }
+
+    #[test]
+    fn normalizes_go_serialized_null_schema_keywords_without_corrupting_values() {
+        let schema = admit(json!({
+            "type": "object",
+            "properties": null,
+            "required": null
+        }))
+        .expect("top-level null properties and required should normalize");
+        assert!(schema.source().get("properties").is_none());
+        assert!(schema.source().get("required").is_none());
+        assert!(schema.violations(&json!({"anything": 1})).is_empty());
+
+        let nested = admit(json!({
+            "type": "object",
+            "properties": {
+                "required": {
+                    "type": ["boolean", "null"],
+                    "default": null,
+                    "const": null
+                },
+                "filter": {
+                    "type": "object",
+                    "properties": null,
+                    "required": null
+                },
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": { "name": { "type": "string", "description": null } },
+                        "required": null
+                    }
+                }
+            },
+            "$defs": {
+                "empty": { "type": "object", "properties": null, "required": null }
+            },
+            "anyOf": [
+                { "type": "object", "required": null }
+            ],
+            "required": ["filter"]
+        }))
+        .expect("nested null schema keywords should normalize");
+        // Property literally named "required" and value-bearing null keywords stay intact.
+        assert_eq!(nested.source()["properties"]["required"]["default"], json!(null));
+        assert_eq!(nested.source()["properties"]["required"]["const"], json!(null));
+        assert!(nested.source()["properties"]["filter"].get("properties").is_none());
+        assert!(nested.source()["properties"]["filter"].get("required").is_none());
+        assert!(nested.source()["$defs"]["empty"].get("required").is_none());
+        assert!(nested.violations(&json!({"filter": {}})).is_empty());
+        assert!(!nested.violations(&json!({})).is_empty());
+
+        // A null subschema inside `properties` is genuinely invalid, not an absent keyword.
+        assert!(admit(json!({"type": "object", "properties": {"broken": null}})).is_err());
     }
 }

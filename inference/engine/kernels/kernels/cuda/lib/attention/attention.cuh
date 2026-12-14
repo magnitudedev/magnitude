@@ -5,9 +5,9 @@
 // rotary table) computed by one warp whose lanes own contiguous dimensions, a
 // row's span walk, partition bounds, the online-softmax absorb of N keys, the
 // fixed-order merge of partial softmax states, the decode publication and
-// gated merge, the history policies (dense planes; the affine codec: encode on
-// append, per-lane code access), and the entries' tensor addressing. Each
-// kernel keeps its own loop structure and calls these; the tensor-core bodies
+// gated merge, the history policies (dense planes; the affine codec: per-lane
+// quantize, stored on append, per-lane code access), and the entries' tensor
+// addressing. Each kernel keeps its own loop structure and calls these; the tensor-core bodies
 // (prefill, and the decode matrix form) are in lib/attention/prefill.cuh. Every activation tensor is canonical (unit
 // innermost stride); rows and heads are addressed through their ABI strides.
 
@@ -24,7 +24,7 @@ using element::u8;
 using element::u16;
 using element::u32;
 using element::u64;
-typedef element::Act Act;
+typedef activation::Act Act;
 
 constexpr int KV = static_cast<int>(SEISMIC_DIM_KV);
 constexpr int G = static_cast<int>(ATTENTION_QUERY_GROUP);
@@ -154,6 +154,77 @@ __device__ __forceinline__ reduce::Located visible_locate(const Inputs &in, u64 
     return reduce::span_locate(spans + 1, key, VisibleLengths{in, row, spans}, lane);
 }
 
+// A key group's cursor over a decode row's keys in `span` order (history
+// spans 0..R-1, then the fresh span R): on span `span`, `length` keys from
+// token `lo` at key ordinal `offset`, holding the slab `slab` (rows from
+// `slab_lo`) of the last history row it reached. Vector decode reads a key
+// group's keys through it in position order, so it takes them in batches at
+// fixed positions of the row's own sequence, whichever of its keys are still
+// fresh and wherever its spans and slabs fall (the decode key rule,
+// `attention.seismic`). Rows and slabs are 32-bit: history rows are below
+// 2^31.
+struct KeyCursor {
+    static constexpr u32 NONE = 0xffffffffu;
+    const Inputs *in;
+    u64 row;
+    u64 spans;
+    u32 slab_rows;
+    u32 span;
+    long long offset;
+    int lo;
+    int length;
+    u32 slab;
+    u32 slab_lo;
+    // The first position past the run the cursor is in: the keys of one span
+    // and, in history, one slab. Inside it a seek is a compare.
+    long long run_end;
+
+    // The cursor on key `first` of `row` (`visible_locate`; the whole warp
+    // calls it).
+    __device__ static __forceinline__ KeyCursor at(const Inputs &in, u64 row, u64 spans, u64 slab_rows,
+                                                   long long first, int lane) {
+        const reduce::Located start = visible_locate(in, row, spans, first, lane);
+        KeyCursor cursor{&in, row, spans, static_cast<u32>(slab_rows), static_cast<u32>(start.span),
+                         start.offset, 0, 0, NONE, 0, 0};
+        if (cursor.span <= spans) cursor.enter();
+        return cursor;
+    }
+
+    // Moves the cursor to key `position` (at or past its own) and returns
+    // the key's token: a history row while `historical()`, whose slab the
+    // cursor then holds (`moved` when that changed it), else a fresh row.
+    __device__ __forceinline__ int seek(long long position, bool &moved) {
+        if (position < run_end) {
+            moved = false;
+            return lo + static_cast<int>(position - offset);
+        }
+        while (position >= offset + length) {
+            offset += length;
+            ++span;
+            enter();
+        }
+        const int token = lo + static_cast<int>(position - offset);
+        moved = historical() && (slab == NONE || static_cast<u32>(token) - slab_lo >= slab_rows);
+        if (moved) {
+            slab = static_cast<u32>(token) / slab_rows;
+            slab_lo = slab * slab_rows;
+        }
+        // The run ends with the span or, in history, the slab.
+        run_end = offset + length;
+        if (historical()) run_end = min(run_end, offset + (static_cast<long long>(slab_lo) + slab_rows - lo));
+        return token;
+    }
+
+    __device__ __forceinline__ bool historical() const { return span < spans; }
+
+  private:
+    __device__ __forceinline__ void enter() {
+        const Span s = attention::span(*in, row, span, spans);
+        lo = s.lo;
+        length = max(s.hi - s.lo, 0);
+    }
+};
+
 #endif
 
 // Part `index` of [lo, hi) split into parts of `per` keys (the last ones
@@ -162,6 +233,13 @@ struct Range {
     long long lo;
     long long hi;
 };
+// The decode key rule's run (`attention.seismic`): the units (keys, or key
+// tiles) a partition takes of a row's `units`, at least `floor_units`, few
+// enough that `parts` partitions cover the row. The one place it is written
+// on CUDA; the partitions that hold units are ceil(units / run).
+__device__ __forceinline__ long long partition_run(long long units, long long floor_units, long long parts) {
+    return max(floor_units, (units + parts - 1) / parts);
+}
 __device__ __forceinline__ Range partition(Range whole, long long per, long long index) {
     const long long lo = min(whole.hi, whole.lo + per * index);
     return Range{lo, min(whole.hi, lo + per)};
@@ -309,6 +387,46 @@ __device__ __forceinline__ float merge(const float *statistics, u64 stride, cons
     return maximum;
 }
 
+// Warp-cooperative softmax weights for `COUNT` contiguous (maximum,
+// denominator) pairs at `statistics`: writes each partition's weight (0 for
+// empty partitions) to `weights[0..COUNT-1]`, sets `denominator` to the merged
+// denominator, and returns the merged maximum. Every lane of the warp calls it
+// convergently; `statistics` is 8-byte aligned.
+template <int COUNT>
+__device__ __forceinline__ float merge_weights(const float *statistics, float *weights,
+                                               float &denominator, int lane, int count = COUNT) {
+    static_assert(COUNT > 0, "merge_weights requires at least one partition");
+    constexpr int PER_LANE = (COUNT + 31) / 32;
+    float2 stat[PER_LANE];
+    float local_max = -__int_as_float(0x7f800000);
+#pragma unroll
+    for (int i = 0; i < PER_LANE; ++i) {
+        const int p = lane + i * 32;
+        if (p < count) {
+            const float2 s = reinterpret_cast<const float2 *>(statistics)[p];
+            stat[i] = s;
+            if (s.y > 0.0f) local_max = fmaxf(local_max, s.x);
+        }
+    }
+    const float maximum = seismic_warp_max_f32(local_max);
+    float local_denom = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PER_LANE; ++i) {
+        const int p = lane + i * 32;
+        if (p < count) {
+            const float l = stat[i].y;
+            float weight = 0.0f;
+            if (l > 0.0f) {
+                weight = seismic_ex2_approx(stat[i].x - maximum);
+                local_denom = __fmaf_rn(l, weight, local_denom);
+            }
+            weights[p] = weight;
+        }
+    }
+    denominator = seismic_warp_sum_f32(local_denom);
+    return maximum;
+}
+
 // Publishes one decode partition: the warp states merge in key-group order
 // into one partial per (row, query head, partition) `part`: the unnormalized
 // output at partials[slot * W] and (maximum, denominator) at
@@ -319,9 +437,21 @@ __device__ __forceinline__ float merge(const float *statistics, u64 stride, cons
 template <int WARPS, int PARTS, int SLICES = 1, int H>
 __device__ __forceinline__ void publish(const Heads<H> &state, float *exchange, float *warp_stats,
                                         float *partials, float *statistics, u64 row, int kv,
-                                        int part, int warp, int lane) {
+                                        int part, int warp, int lane, int parts = PARTS) {
     static_assert(H * SLICES == G && WARPS % SLICES == 0, "slices split the group and the warps");
     constexpr int GROUPS = WARPS / SLICES;
+    if constexpr (GROUPS == 1) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            const u64 at = (row * KV * G + kv * G + warp * H + h) * parts + part;
+            element::f32_span_store(partials + at * W + lane * DPL, state.accumulator[h]);
+            if (lane == 0) {
+                reinterpret_cast<float2 *>(statistics)[at] =
+                    make_float2(state.maximum[h], state.denominator[h]);
+            }
+        }
+        return;
+    }
     if (lane == 0) {
 #pragma unroll
         for (int h = 0; h < H; ++h) {
@@ -329,24 +459,55 @@ __device__ __forceinline__ void publish(const Heads<H> &state, float *exchange, 
             warp_stats[(warp * H + h) * 2 + 1] = state.denominator[h];
         }
     }
+    constexpr int STAT_STRIDE = SLICES * H * 2;
 #pragma unroll
     for (int h = 0; h < H; ++h) {
         __syncthreads();
         element::f32_span_store(exchange + warp * W + lane * DPL, state.accumulator[h]);
+        if (threadIdx.x < SLICES) {
+            const int slice = static_cast<int>(threadIdx.x);
+            float *stats = warp_stats + (slice * H + h) * 2;
+            float group_max[GROUPS];
+            float group_denom[GROUPS];
+            float maximum = -__int_as_float(0x7f800000);
+#pragma unroll
+            for (int g = 0; g < GROUPS; ++g) {
+                const float m = stats[g * STAT_STRIDE + 0];
+                const float l = stats[g * STAT_STRIDE + 1];
+                group_max[g] = m;
+                group_denom[g] = l;
+                if (l > 0.0f) maximum = fmaxf(maximum, m);
+            }
+            float denominator = 0.0f;
+#pragma unroll
+            for (int g = 0; g < GROUPS; ++g) {
+                const float l = group_denom[g];
+                float weight = 0.0f;
+                if (l > 0.0f) {
+                    weight = seismic_ex2_approx(group_max[g] - maximum);
+                    denominator = __fmaf_rn(l, weight, denominator);
+                }
+                stats[g * STAT_STRIDE] = weight;
+            }
+            const u64 at = (row * KV * G + kv * G + slice * H + h) * parts + part;
+            reinterpret_cast<float2 *>(statistics)[at] = make_float2(maximum, denominator);
+        }
         __syncthreads();
         for (int item = threadIdx.x; item < SLICES * W; item += WARPS * 32) {
             const int slice = item / W;
             const int column = item % W;
-            const u64 at = (row * KV * G + kv * G + slice * H + h) * PARTS + part;
-            float denominator, accumulator;
-            const float maximum = merge(warp_stats + (slice * H + h) * 2, SLICES * H * 2,
-                                        exchange + slice * W + column, SLICES * W, GROUPS,
-                                        denominator, accumulator);
-            partials[at * W + column] = accumulator;
-            if (column == 0) {
-                statistics[at * 2 + 0] = maximum;
-                statistics[at * 2 + 1] = denominator;
+            const u64 at = (row * KV * G + kv * G + slice * H + h) * parts + part;
+            const float *weights = warp_stats + (slice * H + h) * 2;
+            const float *values = exchange + slice * W + column;
+            float accumulator = 0.0f;
+#pragma unroll
+            for (int g = 0; g < GROUPS; ++g) {
+                const float weight = weights[g * STAT_STRIDE];
+                if (weight > 0.0f) {
+                    accumulator = __fmaf_rn(weight, values[g * SLICES * W], accumulator);
+                }
             }
+            partials[at * W + column] = accumulator;
         }
     }
 }

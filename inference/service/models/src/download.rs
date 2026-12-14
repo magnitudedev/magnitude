@@ -1,10 +1,11 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 
+use futures_util::future::BoxFuture;
 use futures_util::{StreamExt, stream};
 use getrandom::fill;
 use hf_hub::HFError;
@@ -15,6 +16,7 @@ use magnitude_service_contracts::{
     Integrity, InventoryError, InventoryModel, InventoryProperties, ModelAvailability,
     ModelComponent, ModelDownloadEvent, ModelLocation, ModelSource,
 };
+use seismic_io::Privacy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sha2_state::digest::common::hazmat::{SerializableState, SerializedState};
@@ -22,16 +24,13 @@ use sha2_state::{Digest as StateDigest, Sha256 as StatefulSha256};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
 
-use crate::hugging_face::{HubCredential, require_requested_revision, revision_metadata_url};
+use crate::hugging_face::{
+    HubCredential, PROXY_AUTH_REQUIRED_MESSAGE, error_chain, is_proxy_auth_error,
+    is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
+};
 use crate::identity::{content_id, inventory_entry_id};
-use crate::inventory::{
-    DownloadSpace, ManagedModelStore, build_model, hf_repo_dir, now,
-    repository_lock_path,
-};
-use crate::store_fs::{
-    acquire_exclusive_lock, ensure_owned_directory as ensure_store_directory,
-    quarantine_owned_path_sync,
-};
+use crate::inventory::{DownloadSpace, ManagedModelStore, build_model, hf_repo_dir, now};
+use crate::store_fs::{ensure_owned_directory as ensure_store_directory, lock_repository};
 use crate::validation::ValidatedDownloadPackage;
 
 const MAX_ATTEMPTS: usize = 5;
@@ -86,26 +85,45 @@ impl VolumeWrites {
     /// A download of `required_bytes`, beside the bytes the volume leaves
     /// it after every live download's: admitted, its bytes then reserved
     /// until it writes them or ends, where they fit; refused otherwise.
+    #[cfg(test)]
     fn admit(
         self: &Arc<Self>,
         required_bytes: u64,
     ) -> Result<(u64, Result<DownloadWrites, DownloadError>), DownloadError> {
-        let mut ledger = self.ledger();
-        let available_bytes = self.space(&ledger)?.saturating_sub(ledger.committed);
-        if required_bytes > available_bytes {
-            return Ok((
-                available_bytes,
-                Err(insufficient_space(required_bytes, available_bytes)),
-            ));
-        }
-        ledger.committed += required_bytes;
+        let (available_bytes, result) = self.admit_batch(&[required_bytes])?;
         Ok((
             available_bytes,
-            Ok(DownloadWrites {
-                volume: Arc::clone(self),
-                remaining: AtomicU64::new(required_bytes),
-            }),
+            result.map(|mut writes| writes.pop().expect("one size yields one handle")),
         ))
+    }
+
+    /// A batch of downloads whose individual byte needs are `sizes`, admitted
+    /// atomically under one ledger lock: checks `sum(sizes) <= available`, then
+    /// commits each package's own size to its own [`DownloadWrites`] handle so
+    /// companions never double-count each other.
+    fn admit_batch(
+        self: &Arc<Self>,
+        sizes: &[u64],
+    ) -> Result<(u64, Result<Vec<DownloadWrites>, DownloadError>), DownloadError> {
+        let mut ledger = self.ledger();
+        let available_bytes = self.space(&ledger)?.saturating_sub(ledger.committed);
+        let total_required = sizes.iter().copied().fold(0_u64, u64::saturating_add);
+        if total_required > available_bytes {
+            return Ok((
+                available_bytes,
+                Err(insufficient_space(total_required, available_bytes)),
+            ));
+        }
+        ledger.committed = ledger.committed.saturating_add(total_required);
+        let handles = sizes
+            .iter()
+            .copied()
+            .map(|size| DownloadWrites {
+                volume: Arc::clone(self),
+                remaining: AtomicU64::new(size),
+            })
+            .collect();
+        Ok((available_bytes, Ok(handles)))
     }
 }
 
@@ -175,6 +193,15 @@ pub(crate) struct DownloadOperation {
     sender: watch::Sender<ModelDownloadEvent>,
     control: TransferControl,
     discard_partial: AtomicBool,
+    finished: watch::Sender<bool>,
+}
+
+struct FinishOnDrop(watch::Sender<bool>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 impl DownloadOperation {
@@ -183,6 +210,7 @@ impl DownloadOperation {
             sender: watch::channel(initial).0,
             control: TransferControl::new(SOURCE_STALL_TIMEOUT),
             discard_partial: AtomicBool::new(false),
+            finished: watch::channel(false).0,
         }
     }
 
@@ -196,6 +224,11 @@ impl DownloadOperation {
 
     fn is_cancelled(&self) -> bool {
         self.control.is_cancelled()
+    }
+
+    async fn wait_finished(&self) {
+        let mut receiver = self.finished.subscribe();
+        let _ = receiver.wait_for(|done| *done).await;
     }
 
     fn ensure_active(&self) -> Result<(), DownloadError> {
@@ -428,7 +461,7 @@ impl DownloadIntegrity {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum DownloadErrorKind {
     Cancelled,
     InsufficientDiskSpace {
@@ -442,13 +475,14 @@ enum DownloadErrorKind {
     },
     MissingSource,
     Network,
+    ProxyAuthenticationRequired,
     Integrity,
     FileSystem,
     InvalidRequest,
     Internal,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{message}")]
 struct DownloadError {
     kind: DownloadErrorKind,
@@ -499,6 +533,9 @@ impl DownloadError {
                 DownloadFailure::SourceUnavailable
             }
             DownloadErrorKind::Network => DownloadFailure::NetworkUnavailable,
+            DownloadErrorKind::ProxyAuthenticationRequired => {
+                DownloadFailure::ProxyAuthenticationRequired
+            }
             DownloadErrorKind::Integrity => DownloadFailure::CorruptDownload,
             DownloadErrorKind::FileSystem => DownloadFailure::LocalStorageFailure,
             DownloadErrorKind::InvalidRequest => DownloadFailure::Internal {
@@ -509,6 +546,15 @@ impl DownloadError {
             },
         })
     }
+}
+
+enum SpaceAdmission {
+    Checked {
+        required_bytes: u64,
+        available_bytes: u64,
+        writes: Result<DownloadWrites, DownloadError>,
+    },
+    Failed(DownloadError),
 }
 
 impl ManagedModelStore {
@@ -609,18 +655,44 @@ impl ManagedModelStore {
         }
         drop(operations);
         // Packages admitted together, such as a model and its separate draft, need disk space
-        // together, so each checks against their combined need and reports the same shortfall.
-        let admitted_bytes = admitted
-            .iter()
-            .fold(0_u64, |sum, (.., own)| sum.saturating_add(*own));
-        for (key, operation_id, package, operation, own) in admitted {
-            let companion_bytes = admitted_bytes.saturating_sub(own);
-            let manager = self.clone();
-            magnitude_service_utils::owner::spawn("a download", async move {
-                manager
-                    .run_download(key, operation_id, package, operation, companion_bytes)
-                    .await;
-            });
+        // together. Admit the whole batch atomically under one ledger lock so each package
+        // reserves only its own bytes and never double-counts its companions.
+        if !admitted.is_empty() {
+            let sizes = admitted
+                .iter()
+                .map(|(.., own)| *own)
+                .collect::<Vec<_>>();
+            let total_required = sizes.iter().copied().fold(0_u64, u64::saturating_add);
+            let admissions: Vec<SpaceAdmission> = match self.volume.admit_batch(&sizes) {
+                Ok((available_bytes, Ok(handles))) => handles
+                    .into_iter()
+                    .map(|writes| SpaceAdmission::Checked {
+                        required_bytes: total_required,
+                        available_bytes,
+                        writes: Ok(writes),
+                    })
+                    .collect(),
+                Ok((available_bytes, Err(error))) => (0..admitted.len())
+                    .map(|_| SpaceAdmission::Checked {
+                        required_bytes: total_required,
+                        available_bytes,
+                        writes: Err(error.clone()),
+                    })
+                    .collect(),
+                Err(error) => (0..admitted.len())
+                    .map(|_| SpaceAdmission::Failed(error.clone()))
+                    .collect(),
+            };
+            for ((key, operation_id, package, operation, _own), admitted_space) in
+                admitted.into_iter().zip(admissions)
+            {
+                let manager = self.clone();
+                magnitude_service_utils::owner::spawn("a download", async move {
+                    manager
+                        .run_download(key, operation_id, package, operation, admitted_space)
+                        .await;
+                });
+            }
         }
         Ok(streams)
     }
@@ -646,6 +718,21 @@ impl ManagedModelStore {
         }
         operation.cancel();
         Ok(())
+    }
+
+    /// Stops every active package download without discarding partial files and waits for every
+    /// task to flush its checkpoint and release its repository lock.
+    pub(crate) async fn cancel_all_downloads_and_wait(&self) {
+        let operations: Vec<Arc<DownloadOperation>> = {
+            let operations = self.operations.lock().await;
+            operations.values().cloned().collect()
+        };
+        for operation in &operations {
+            operation.cancel();
+        }
+        for operation in operations {
+            operation.wait_finished().await;
+        }
     }
 
     /// Bytes a package still has to write into this store's volume, from each component's source.
@@ -697,10 +784,11 @@ impl ManagedModelStore {
         operation_id: String,
         package: ValidatedDownloadPackage,
         operation: Arc<DownloadOperation>,
-        companion_bytes: u64,
+        admitted_space: SpaceAdmission,
     ) {
+        let _finished = FinishOnDrop(operation.finished.clone());
         let result = self
-            .run_download_locked(&operation_id, package, &operation, companion_bytes)
+            .run_download_locked(&operation_id, package, &operation, admitted_space)
             .await;
         if let Err(failure) = result {
             let model_id = current_model_id(&operation.sender.borrow());
@@ -838,21 +926,27 @@ impl ManagedModelStore {
 
     /// Runs one package download under its repository lock, and discards a cancelled download's
     /// partial files while still holding it, so no other download can be resuming from them.
+    ///
+    /// Acquires a concurrency slot before locking the repository so queued downloads never hold
+    /// `repository_lock` while waiting for a slot, and cancellation while queued settles
+    /// immediately without blocking on active transfers.
     async fn run_download_locked(
         &self,
         operation_id: &str,
         package: ValidatedDownloadPackage,
         operation: &DownloadOperation,
-        companion_bytes: u64,
+        admitted_space: SpaceAdmission,
     ) -> Result<(), DownloadError> {
         operation.ensure_active()?;
+        let _slot = acquire_download_slot(&self.download_slots, &operation.control).await?;
         let (repository, _) = package.repository_revision();
         let repo_root = self.config.root.join("hub").join(hf_repo_dir(repository));
-        let repository_lock =
-            acquire_lock(repository_lock_path(&self.config.root, repository)).await?;
+        let repository_lock = lock_repository(&self.config.root, repository)
+            .await
+            .map_err(inventory_download_error)?;
         let components = package.components().to_vec();
         let result = self
-            .run_download_inner(operation_id, package, operation, companion_bytes)
+            .run_download_inner(operation_id, package, operation, admitted_space)
             .await;
         if result
             .as_ref()
@@ -877,7 +971,7 @@ impl ManagedModelStore {
         operation_id: &str,
         package: ValidatedDownloadPackage,
         operation: &DownloadOperation,
-        companion_bytes: u64,
+        admitted_space: SpaceAdmission,
     ) -> Result<(), DownloadError> {
         operation.ensure_active()?;
         let (repository, revision) = package.repository_revision();
@@ -915,7 +1009,7 @@ impl ManagedModelStore {
         let total_bytes: u64 = components
             .iter()
             .map(|component| component.size_bytes)
-            .sum();
+            .fold(0_u64, u64::saturating_add);
         let existing = self.models.read().ok().and_then(|models| {
             models
                 .get(&model_id)
@@ -935,20 +1029,26 @@ impl ManagedModelStore {
             .component_sources(&repo_root, &components)
             .await
             .map_err(download_io)?;
-        let required_bytes = space_bytes(&components, &sources).saturating_add(companion_bytes);
-        // What the volume has above its reserve, which its writer's space owns.
-        let (available_bytes, admitted) = self.volume.admit(required_bytes)?;
-        operation
-            .sender
-            .send_replace(ModelDownloadEvent::CheckingSpace {
-                operation_id: operation_id.to_owned(),
-                model_id: model_id.clone(),
+        let writes = match admitted_space {
+            SpaceAdmission::Checked {
                 required_bytes,
                 available_bytes,
-                completed_bytes,
-                total_bytes,
-            });
-        let writes = admitted?;
+                writes,
+            } => {
+                operation
+                    .sender
+                    .send_replace(ModelDownloadEvent::CheckingSpace {
+                        operation_id: operation_id.to_owned(),
+                        model_id: model_id.clone(),
+                        required_bytes,
+                        available_bytes,
+                        completed_bytes,
+                        total_bytes,
+                    });
+                writes?
+            }
+            SpaceAdmission::Failed(error) => return Err(error),
+        };
 
         let started_at = now();
         let planned = InventoryModel {
@@ -1010,16 +1110,6 @@ impl ManagedModelStore {
             });
         }
 
-        let _slot = self
-            .download_slots
-            .acquire()
-            .await
-            .map_err(|error| DownloadError {
-                kind: DownloadErrorKind::Internal,
-                message: error.to_string(),
-                retryable: false,
-                resumable: true,
-            })?;
         ensure_owned_directory(&repo_root).await?;
         ensure_owned_directory(&repo_root.join("blobs")).await?;
         let started = Instant::now();
@@ -1050,8 +1140,11 @@ impl ManagedModelStore {
                     let previous_files = components[..index]
                         .iter()
                         .map(|item| item.size_bytes)
-                        .sum::<u64>();
-                    let future_resumed = resumed_by_component[index + 1..].iter().sum::<u64>();
+                        .fold(0_u64, u64::saturating_add);
+                    let future_resumed = resumed_by_component[index + 1..]
+                        .iter()
+                        .copied()
+                        .fold(0_u64, u64::saturating_add);
                     let completed = previous_files
                         .saturating_add(file_completed)
                         .saturating_add(future_resumed);
@@ -1060,7 +1153,7 @@ impl ManagedModelStore {
                         .iter()
                         .zip(&resumed_by_component[..index])
                         .map(|(item, resumed)| item.size_bytes.saturating_sub(*resumed))
-                        .sum::<u64>();
+                        .fold(0_u64, u64::saturating_add);
                     let transferred = previous_transferred
                         .saturating_add(file_completed.saturating_sub(resumed_from));
                     let rate =
@@ -1120,7 +1213,7 @@ impl ManagedModelStore {
         }
 
         operation.ensure_active()?;
-        publish_package_snapshot(&repo_root, &snapshot, &commit, &components).await?;
+        publish_package_snapshot(&repo_root, &snapshot, &components).await?;
         let ready_at = now();
         let primary = components
             .iter()
@@ -1188,13 +1281,9 @@ impl ManagedModelStore {
 async fn publish_package_snapshot(
     repo_root: &Path,
     snapshot: &Path,
-    commit: &str,
     components: &[ModelComponent],
 ) -> Result<(), DownloadError> {
-    let incomplete = repo_root.join(".incomplete");
-    let snapshots = repo_root.join("snapshots");
-    ensure_owned_directory(&incomplete).await?;
-    ensure_owned_directory(&snapshots).await?;
+    ensure_owned_directory(&repo_root.join("snapshots")).await?;
 
     match tokio::fs::symlink_metadata(snapshot).await {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -1208,13 +1297,15 @@ async fn publish_package_snapshot(
         Err(error) => return Err(download_io(error)),
     }
 
-    let staged_snapshot = incomplete.join(format!("snapshot-{commit}"));
-    quarantine(&staged_snapshot).await?;
-    ensure_owned_directory(&staged_snapshot).await?;
+    // Staged beside the snapshot under a name of its own (`seismic_io::Store::stage`) and
+    // published whole: a reader finds the snapshot whole or absent, and a stage a dead writer
+    // left is the store's sweep's. Every writer of this repository's snapshots holds its record's
+    // lock (`store_fs::repository_record`), a download and a removal alike.
+    let staged = crate::store_fs::stage(snapshot).map_err(download_io)?;
     for component in components {
-        publish_snapshot_link(repo_root, &staged_snapshot, component).await?;
+        publish_snapshot_link(repo_root, staged.path(), component).await?;
     }
-    tokio::fs::rename(staged_snapshot, snapshot)
+    magnitude_service_utils::blocking::run(move || staged.publish().map_err(std::io::Error::other))
         .await
         .map_err(download_io)?;
     sync_parent(snapshot).await
@@ -1340,7 +1431,14 @@ async fn download_component_once(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(error) => {
-                persist_integrity_checkpoint(paths, component, integrity, Some(&mut file)).await?;
+                persist_integrity_checkpoint_best_effort(
+                    paths,
+                    component,
+                    integrity,
+                    Some(&mut file),
+                    &error,
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -1365,7 +1463,14 @@ async fn download_component_once(
             });
         }
         if let Err(error) = writes.admit() {
-            persist_integrity_checkpoint(paths, component, integrity, Some(&mut file)).await?;
+            persist_integrity_checkpoint_best_effort(
+                paths,
+                component,
+                integrity,
+                Some(&mut file),
+                &error,
+            )
+            .await;
             return Err(error);
         }
         file.write_all(&chunk).await.map_err(download_io)?;
@@ -1378,8 +1483,7 @@ async fn download_component_once(
         }
     }
     if offset != component.size_bytes {
-        persist_integrity_checkpoint(paths, component, integrity, Some(&mut file)).await?;
-        return Err(DownloadError {
+        let error = DownloadError {
             kind: DownloadErrorKind::Network,
             message: format!(
                 "download ended at {offset} bytes; expected {} for {}",
@@ -1388,7 +1492,16 @@ async fn download_component_once(
             ),
             retryable: true,
             resumable: true,
-        });
+        };
+        persist_integrity_checkpoint_best_effort(
+            paths,
+            component,
+            integrity,
+            Some(&mut file),
+            &error,
+        )
+        .await;
+        return Err(error);
     }
     persist_integrity_checkpoint(paths, component, integrity, Some(&mut file)).await?;
     drop(file);
@@ -1528,12 +1641,12 @@ fn space_bytes(components: &[ModelComponent], sources: &[ComponentSource]) -> u6
 /// Whether the file system holding `directory` clones `source` into it: a clone made in
 /// `directory` and removed again (a clone it cannot remove is an error, never left behind unnamed).
 fn clones_into(source: &Path, directory: &Path) -> std::io::Result<bool> {
-    let probe = random_id("clone-probe").map_err(std::io::Error::other)?;
-    let probe = directory.join(format!(".{probe}"));
-    let cloned = clone_file(source, &probe);
+    // A name the store's sweep removes, should this process die before it does.
+    let probe = seismic_io::Temporary::reserve(directory, std::ffi::OsStr::new("clone-probe"));
+    let cloned = clone_file(source, probe.path());
     if cloned {
-        std::fs::remove_file(&probe).map_err(|error| {
-            let message = format!("removing the clone probe {}: {error}", probe.display());
+        std::fs::remove_file(probe.path()).map_err(|error| {
+            let message = format!("removing the clone probe {}: {error}", probe.path().display());
             std::io::Error::new(error.kind(), message)
         })?;
     }
@@ -1564,15 +1677,13 @@ fn clone_file(source: &Path, destination: &Path) -> bool {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn clone_file(source: &Path, destination: &Path) -> bool {
     use std::os::fd::AsRawFd as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let Ok(input) = File::open(source) else {
         return false;
     };
-    let Ok(output) = OpenOptions::new()
+    let Ok(output) = Privacy::Owner
+        .options()
         .write(true)
         .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
         .open(destination)
     else {
         return false;
@@ -1675,7 +1786,9 @@ async fn recover_partial(
     let partial_len = regular_file_len(&paths.partial).await;
     let record = read_integrity_record(&paths.checkpoint).await;
     let Some((partial_len, record)) = partial_len.zip(record) else {
-        if partial_len.is_some() || paths.checkpoint.exists() {
+        if tokio::fs::symlink_metadata(&paths.partial).await.is_ok()
+            || tokio::fs::symlink_metadata(&paths.checkpoint).await.is_ok()
+        {
             discard_component_files(paths).await?;
         }
         return Ok(DownloadIntegrity::empty(component));
@@ -1717,9 +1830,58 @@ async fn recover_completed_blob(
     {
         return Ok(true);
     }
+    if blob_len == component.size_bytes
+        && matches!(component.content, ContentIdentity::Sha256 { .. })
+    {
+        let control = TransferControl::new(SOURCE_STALL_TIMEOUT);
+        if let Ok(integrity) =
+            verified_integrity(&paths.blob, component, &mut |_, _| {}, &control).await
+        {
+            atomic_json(&paths.checkpoint, &integrity.record(component)).await?;
+            return Ok(true);
+        }
+    }
 
     discard_component_files(paths).await?;
     Ok(false)
+}
+
+async fn acquire_download_slot<'a>(
+    slots: &'a tokio::sync::Semaphore,
+    control: &TransferControl,
+) -> Result<tokio::sync::SemaphorePermit<'a>, DownloadError> {
+    tokio::select! {
+        biased;
+        () = control.cancellation() => Err(cancelled_error()),
+        slot = slots.acquire() => slot.map_err(|error| DownloadError {
+            kind: DownloadErrorKind::Internal,
+            message: error.to_string(),
+            retryable: false,
+            resumable: true,
+        }),
+    }
+}
+
+async fn persist_integrity_checkpoint_best_effort(
+    paths: &DownloadComponentPaths,
+    component: &ModelComponent,
+    integrity: &mut DownloadIntegrity,
+    file: Option<&mut tokio::fs::File>,
+    original_error: &DownloadError,
+) {
+    if matches!(original_error.kind, DownloadErrorKind::Cancelled) {
+        return;
+    }
+    if let Err(checkpoint_error) =
+        persist_integrity_checkpoint(paths, component, integrity, file).await
+    {
+        tracing::warn!(
+            path = %component.path.display(),
+            original_kind = ?original_error.kind,
+            checkpoint_error = %checkpoint_error.message,
+            "failed to persist download integrity checkpoint on error path"
+        );
+    }
 }
 
 async fn persist_integrity_checkpoint(
@@ -1750,6 +1912,12 @@ async fn persist_integrity_checkpoint(
     Ok(())
 }
 
+/// Rename the verified partial blob onto the blob, its content address, which it then holds
+/// unchanged until it is removed. The partial is no temporary file of the store: a download
+/// resumes it in place, across restarts, so it is named `<key>.incomplete`, which the store's
+/// sweep keeps. The repository's record lock (`store_fs::repository_record`), which
+/// `run_download_locked` holds across processes for the whole download, makes this download the
+/// only writer of both paths; the rename shows a reader the blob whole or absent.
 async fn publish_verified_blob(paths: &DownloadComponentPaths) -> Result<(), DownloadError> {
     tokio::fs::rename(&paths.partial, &paths.blob)
         .await
@@ -1778,8 +1946,11 @@ async fn regular_file_len(path: &Path) -> Option<u64> {
     (metadata.is_file() && !metadata.file_type().is_symlink()).then_some(metadata.len())
 }
 
+/// Removes a component's in-progress partial file and integrity checkpoint. Published blobs
+/// (`paths.blob`) are immutable and may be live-shared by other snapshots or active readers, so
+/// downloads never unlink them.
 async fn discard_component_files(paths: &DownloadComponentPaths) -> Result<(), DownloadError> {
-    for path in [&paths.partial, &paths.blob, &paths.checkpoint] {
+    for path in [&paths.partial, &paths.checkpoint] {
         match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                 tokio::fs::remove_file(path).await.map_err(download_io)?;
@@ -1852,13 +2023,11 @@ async fn publish_snapshot_link(
     component: &ModelComponent,
 ) -> Result<(), DownloadError> {
     let destination = snapshot.join(&component.path);
-    if let Some(parent) = destination.parent() {
-        let relative = parent.strip_prefix(snapshot).map_err(download_io)?;
-        let mut current = snapshot.to_path_buf();
-        for component in relative.components() {
-            current.push(component.as_os_str());
-            ensure_owned_directory(&current).await?;
-        }
+    // A validated component path is relative, without `..`: its directories are the snapshot's.
+    let mut current = snapshot.to_path_buf();
+    for directory in component.path.parent().into_iter().flat_map(Path::components) {
+        current.push(directory);
+        ensure_owned_directory(&current).await?;
     }
     let blob = repo_root.join("blobs").join(blob_key(&component.content));
     let blob_metadata = tokio::fs::symlink_metadata(&blob)
@@ -1880,7 +2049,7 @@ async fn publish_snapshot_link(
                 if matching {
                     return Ok(());
                 }
-                quarantine_owned_path_sync(&destination_clone).map_err(inventory_download_error)?;
+                crate::store_fs::quarantine_sync(&destination_clone).map_err(download_io)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(download_io(error)),
@@ -1924,23 +2093,10 @@ async fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<(), D
         retryable: false,
         resumable: true,
     })?;
-    let temporary = path.with_extension(format!(
-        "tmp-{}",
-        random_id("write").map_err(inventory_download_error)?
-    ));
-    let mut file = tokio::fs::File::create(&temporary)
+    let path = path.to_owned();
+    magnitude_service_utils::blocking::run(move || crate::store_fs::publish_file(&path, &bytes))
         .await
-        .map_err(download_io)?;
-    file.write_all(&bytes).await.map_err(download_io)?;
-    file.flush().await.map_err(download_io)?;
-    file.sync_all().await.map_err(download_io)?;
-    drop(file);
-    tokio::fs::rename(&temporary, path)
-        .await
-        .map_err(download_io)?;
-    // Unix additionally flushes the renamed directory entry. File contents are
-    // already flushed above; Windows has no equivalent directory fsync.
-    sync_parent(path).await
+        .map_err(download_io)
 }
 
 async fn sync_parent(path: &Path) -> Result<(), DownloadError> {
@@ -1999,26 +2155,9 @@ async fn recoverable_download_bytes(
         .unwrap_or(0)
 }
 
+/// Set what is at `path` aside, for the store's sweep ([`crate::store_fs::quarantine`]).
 async fn quarantine(path: &Path) -> Result<(), DownloadError> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(download_io(error)),
-    }
-    let destination = path.with_extension(format!(
-        "invalid-{}",
-        random_id("partial").map_err(inventory_download_error)?
-    ));
-    tokio::fs::rename(path, destination)
-        .await
-        .map_err(download_io)
-}
-
-async fn acquire_lock(path: PathBuf) -> Result<File, DownloadError> {
-    magnitude_service_utils::blocking::run(move || {
-        acquire_exclusive_lock(&path).map_err(inventory_download_error)
-    })
-    .await
+    crate::store_fs::quarantine(path).await.map_err(download_io)
 }
 
 fn open_partial(path: &Path) -> Result<File, DownloadError> {
@@ -2033,15 +2172,13 @@ fn open_partial(path: &Path) -> Result<File, DownloadError> {
             resumable: false,
         });
     }
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-        options.mode(0o600);
-    }
-    options.open(path).map_err(download_io)
+    Privacy::Owner
+        .options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(download_io)
 }
 
 /// Whether a newer operation has taken over this inventory entry, so a settling operation must
@@ -2181,38 +2318,40 @@ impl ManagedModelStore {
 
 /// `resolve_package_once`, retried like a component's transfer while its failure is retryable: a
 /// connection dropped while the Hub resolves the revision would otherwise fail the download at once.
-async fn resolve_package(
-    client: &hf_hub::HFClient,
-    token: Option<&str>,
-    owner: &str,
-    name: &str,
-    repository: &str,
-    revision: &str,
-    components: &[ModelComponent],
-    control: &TransferControl,
-) -> Result<(hf_hub::HFRepository<hf_hub::RepoTypeModel>, String), DownloadError> {
-    for attempt in 0..MAX_ATTEMPTS {
-        match resolve_package_once(
-            client, token, owner, name, repository, revision, components, control,
-        )
-        .await
-        {
-            Err(error) if error.retryable() && attempt + 1 < MAX_ATTEMPTS => {
-                tracing::warn!(
-                    repository,
-                    revision,
-                    attempt = attempt + 1,
-                    error = %error,
-                    "resolving the model's revision failed; retrying"
-                );
-                control
-                    .backoff(Duration::from_secs(1_u64 << attempt.min(4)))
-                    .await?;
+fn resolve_package<'a>(
+    client: &'a hf_hub::HFClient,
+    token: Option<&'a str>,
+    owner: &'a str,
+    name: &'a str,
+    repository: &'a str,
+    revision: &'a str,
+    components: &'a [ModelComponent],
+    control: &'a TransferControl,
+) -> BoxFuture<'a, Result<(hf_hub::HFRepository<hf_hub::RepoTypeModel>, String), DownloadError>> {
+    Box::pin(async move {
+        for attempt in 0..MAX_ATTEMPTS {
+            match resolve_package_once(
+                client, token, owner, name, repository, revision, components, control,
+            )
+            .await
+            {
+                Err(error) if error.retryable() && attempt + 1 < MAX_ATTEMPTS => {
+                    tracing::warn!(
+                        repository,
+                        revision,
+                        attempt = attempt + 1,
+                        error = %error,
+                        "resolving the model's revision failed; retrying"
+                    );
+                    control
+                        .backoff(Duration::from_secs(1_u64 << attempt.min(4)))
+                        .await?;
+                }
+                result => return result,
             }
-            result => return result,
         }
-    }
-    unreachable!("bounded retry loop returns on its final attempt")
+        unreachable!("bounded retry loop returns on its final attempt")
+    })
 }
 
 async fn resolve_package_once(
@@ -2441,13 +2580,21 @@ async fn hub_api_metadata(
                 resumable: false,
             }
         })?;
-    let http = reqwest::Client::builder().build().map_err(download_io)?;
+    let http = crate::inventory::build_metadata_http_client().map_err(download_io)?;
     let mut request = http.get(url).query(&[("blobs", "true")]);
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
     let response = request.send().await.map_err(reqwest_download_error)?;
     let status = response.status();
+    if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return Err(DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: PROXY_AUTH_REQUIRED_MESSAGE.to_owned(),
+            retryable: false,
+            resumable: false,
+        });
+    }
     if !status.is_success() {
         let retryable = status.as_u16() == 429 || status.is_server_error();
         return Err(DownloadError {
@@ -2529,19 +2676,15 @@ async fn resolve_remote_metadata(
     }
 }
 
-/// An error with every cause beneath it, so a log names what failed under a transport's summary.
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
-}
-
 fn reqwest_download_error(error: reqwest::Error) -> DownloadError {
+    if is_proxy_auth_reqwest_error(&error) {
+        return DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: format!("{PROXY_AUTH_REQUIRED_MESSAGE} ({})", error_chain(&error)),
+            retryable: false,
+            resumable: false,
+        };
+    }
     DownloadError {
         kind: DownloadErrorKind::Network,
         message: error_chain(&error),
@@ -2551,6 +2694,20 @@ fn reqwest_download_error(error: reqwest::Error) -> DownloadError {
 }
 
 fn map_hf_error(error: HFError) -> DownloadError {
+    if is_proxy_auth_error(&error)
+        || matches!(
+            &error,
+            HFError::Http { context }
+                if context.status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        )
+    {
+        return DownloadError {
+            kind: DownloadErrorKind::ProxyAuthenticationRequired,
+            message: format!("{PROXY_AUTH_REQUIRED_MESSAGE} ({})", error_chain(&error)),
+            retryable: false,
+            resumable: false,
+        };
+    }
     let (kind, retryable) = match &error {
         HFError::AuthRequired { .. } => (DownloadErrorKind::CredentialRejected, false),
         HFError::Forbidden { .. } => (
@@ -2655,20 +2812,15 @@ fn progress_totals(event: &ModelDownloadEvent) -> (u64, u64) {
             total_bytes,
             ..
         } => (*completed_bytes, *total_bytes),
-        ModelDownloadEvent::Ready { model, .. } => (
-            model
+        ModelDownloadEvent::Ready { model, .. } => {
+            let total = model
                 .location
                 .components()
                 .iter()
                 .map(|item| item.size_bytes)
-                .sum(),
-            model
-                .location
-                .components()
-                .iter()
-                .map(|item| item.size_bytes)
-                .sum(),
-        ),
+                .fold(0_u64, u64::saturating_add);
+            (total, total)
+        }
         ModelDownloadEvent::Resolving { .. } => (0, 0),
     }
 }
@@ -2676,6 +2828,7 @@ fn progress_totals(event: &ModelDownloadEvent) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store_fs::repository_record;
     use crate::inventory::InventoryConfig;
     use crate::package_service::validated_package_from_resolved;
     use magnitude_service_contracts::models::{
@@ -2793,14 +2946,9 @@ mod tests {
         tokio::fs::write(&paths.blob, b"current")
             .await
             .expect("current blob");
-        publish_package_snapshot(
-            &repository,
-            &repository.join("snapshots/current"),
-            "current",
-            &[component],
-        )
-        .await
-        .expect("additive snapshot publication");
+        publish_package_snapshot(&repository, &repository.join("snapshots/current"), &[component])
+            .await
+            .expect("additive snapshot publication");
 
         assert!(repository.join("snapshots/old").is_dir());
         assert!(repository.join("snapshots/current").is_dir());
@@ -2811,14 +2959,7 @@ mod tests {
     async fn publishing_the_first_revision_creates_the_snapshot_directory() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let repository = directory.path().join("repository");
-        let staged = repository.join(".incomplete/snapshot-current");
         let published = repository.join("snapshots/current");
-        tokio::fs::create_dir_all(&staged)
-            .await
-            .expect("staged snapshot");
-        tokio::fs::write(staged.join("model.gguf"), b"verified")
-            .await
-            .expect("staged model");
 
         let component = model_component(b"verified");
         let paths =
@@ -2830,11 +2971,15 @@ mod tests {
             .await
             .expect("verified blob");
 
-        publish_package_snapshot(&repository, &published, "current", &[component])
+        publish_package_snapshot(&repository, &published, &[component])
             .await
             .expect("first snapshot publication");
 
-        assert!(!staged.exists());
+        let snapshots = std::fs::read_dir(repository.join("snapshots"))
+            .expect("snapshots")
+            .map(|entry| entry.expect("snapshot").file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(snapshots, ["current"], "the stage is published, not left beside it");
         assert_eq!(
             tokio::fs::read(published.join("model.gguf"))
                 .await
@@ -2869,10 +3014,10 @@ mod tests {
                 .expect("verified blob");
         }
 
-        publish_package_snapshot(&repository, &snapshot, "current", &[target])
+        publish_package_snapshot(&repository, &snapshot, &[target])
             .await
             .expect("target publication");
-        publish_package_snapshot(&repository, &snapshot, "current", &[draft])
+        publish_package_snapshot(&repository, &snapshot, &[draft])
             .await
             .expect("draft publication");
 
@@ -2963,9 +3108,9 @@ mod tests {
     #[tokio::test]
     async fn a_drafter_for_an_installed_target_fetches_only_the_drafter_and_cancels() {
         use crate::download_service::ManagedModelDownloads;
-        use crate::requested_downloads::{RequestedDownload, RequestedPart};
+        use crate::requested_downloads::RequestedDownload;
         use magnitude_service_contracts::models::{
-            ModelDownloadState, ModelDownloads, ModelId, ServableModelBundle,
+            LocalModelPart, ModelDownloadState, ModelDownloads, ModelId, ServableModelBundle,
             SpeculativeDraftSource, SpeculativeMethod,
         };
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -3043,7 +3188,7 @@ mod tests {
                 model.clone(),
                 RequestedDownload {
                     model: model.clone(),
-                    part: Some(RequestedPart::Drafter),
+                    part: Some(LocalModelPart::Drafter),
                 },
             )
             .await
@@ -3151,11 +3296,10 @@ mod tests {
         );
 
         // Holding the repository lock keeps fresh work from reaching the network.
-        let repository_lock = acquire_exclusive_lock(&repository_lock_path(
-            &manager.config.root,
-            "owner/repository",
-        ))
-        .expect("repository lock");
+        let repository_lock = crate::store_fs::model_store(&manager.config.root)
+            .unwrap()
+            .lock_owned(&repository_record("owner/repository"))
+            .expect("repository lock");
         start().await.expect("retry");
         let retried = Arc::clone(
             manager
@@ -3202,11 +3346,10 @@ mod tests {
                 .await
                 .expect("checkpoint");
             // The operation waits on the repository lock, so it is cancelled before any transfer.
-            let repository_lock = acquire_exclusive_lock(&repository_lock_path(
-                &manager.config.root,
-                "owner/repository",
-            ))
-            .expect("repository lock");
+            let repository_lock = crate::store_fs::model_store(&manager.config.root)
+            .unwrap()
+                .lock_owned(&repository_record("owner/repository"))
+                .expect("repository lock");
             let mut stream = manager
                 .start_target_downloads(vec![package.clone()])
                 .await
@@ -3254,11 +3397,10 @@ mod tests {
             .await
             .insert(key.clone(), Arc::clone(&settling));
         // Holding the repository lock keeps the new operation from reaching the network.
-        let repository_lock = acquire_exclusive_lock(&repository_lock_path(
-            &manager.config.root,
-            "owner/repository",
-        ))
-        .expect("repository lock");
+        let repository_lock = crate::store_fs::model_store(&manager.config.root)
+            .unwrap()
+            .lock_owned(&repository_record("owner/repository"))
+            .expect("repository lock");
 
         let mut streams = manager
             .start_target_downloads(vec![package])
@@ -3515,8 +3657,6 @@ mod tests {
         tokio::fs::write(&found, &contents)
             .await
             .expect("found file");
-        let snapshot_entry = directory.path().join("found.gguf");
-        std::os::unix::fs::symlink(&found, &snapshot_entry).expect("snapshot entry");
         let blobs = directory
             .path()
             .join("hub")
@@ -4081,6 +4221,72 @@ mod tests {
     }
 
     #[test]
+    fn admit_batch_admits_multi_package_bundle_without_double_counting() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let twenty_gb = Arc::new(VolumeWrites::new(Arc::new(|written: u64| {
+            Ok::<_, std::convert::Infallible>((20 * GB).saturating_sub(written))
+        })));
+        let (available, admitted) = twenty_gb.admit_batch(&[10 * GB, 5 * GB]).expect("space");
+        assert_eq!(available, 20 * GB);
+        let handles = admitted.expect("15 GB bundle fits in 20 GB");
+        assert_eq!(handles.len(), 2);
+        // Both handles can admit and write their own bytes without double-counting each other.
+        handles[0].admit().expect("first package write admitted");
+        handles[1].admit().expect("second package write admitted");
+        handles[0].wrote(10 * GB);
+        handles[1].wrote(5 * GB);
+        handles[0].admit().expect("volume still holds remaining");
+        drop(handles);
+
+        let ten_gb = Arc::new(VolumeWrites::new(Arc::new(|written: u64| {
+            Ok::<_, std::convert::Infallible>((10 * GB).saturating_sub(written))
+        })));
+        let (available, refused) = ten_gb.admit_batch(&[10 * GB, 5 * GB]).expect("space");
+        assert_eq!(available, 10 * GB);
+        assert!(matches!(
+            refused,
+            Err(DownloadError {
+                kind: DownloadErrorKind::InsufficientDiskSpace {
+                    required_bytes,
+                    available_bytes,
+                },
+                ..
+            }) if required_bytes == 15 * GB && available_bytes == 10 * GB
+        ));
+    }
+
+    #[tokio::test]
+    async fn recover_completed_blob_verifies_on_disk_without_checkpoint_and_preserves_published_blob() {
+        let contents = b"verified published model blob";
+        let component = model_component(contents);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = DownloadComponentPaths::new(directory.path(), &blob_key(&component.content));
+        tokio::fs::write(&paths.blob, contents)
+            .await
+            .expect("published blob");
+
+        assert!(
+            recover_completed_blob(&paths, &component)
+                .await
+                .expect("stream verification without checkpoint"),
+            "valid published blob is recovered by stream-verifying SHA-256 on disk"
+        );
+        assert!(paths.blob.is_file());
+        assert!(paths.checkpoint.is_file());
+
+        tokio::fs::write(&paths.partial, b"stale partial")
+            .await
+            .expect("partial");
+        discard_component_files(&paths).await.expect("discard");
+        assert!(
+            paths.blob.is_file(),
+            "discard_component_files must never unlink a published blob"
+        );
+        assert!(!paths.partial.exists());
+        assert!(!paths.checkpoint.exists());
+    }
+
+    #[test]
     fn insufficient_disk_failure_preserves_required_and_available_bytes() {
         let failure = DownloadError {
             kind: DownloadErrorKind::InsufficientDiskSpace {
@@ -4324,5 +4530,222 @@ mod tests {
                 access: HuggingFaceAccess::AcceptTerms
             })
         );
+    }
+
+    #[tokio::test]
+    async fn download_slot_wait_returns_cancelled_immediately_when_cancelled() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(0));
+        let control = Arc::new(TransferControl::new(SOURCE_STALL_TIMEOUT));
+        let cancel_control = Arc::clone(&control);
+        let cancel_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel_control.cancel();
+        });
+        let result = acquire_download_slot(&slots, &control).await;
+        cancel_task.await.expect("cancel task");
+        let error = result.expect_err("slot wait must abort on cancellation");
+        assert!(matches!(error.kind, DownloadErrorKind::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn recover_partial_quarantines_foreign_directory_and_broken_checkpoint_symlink() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let blobs = temp.path().join("blobs");
+        std::fs::create_dir_all(&blobs).expect("blobs dir");
+        let component = model_component(b"hello world");
+        let paths = DownloadComponentPaths::new(&blobs, &blob_key(&component.content));
+
+        // Foreign directory at paths.partial with no checkpoint present.
+        std::fs::create_dir_all(&paths.partial).expect("foreign partial dir");
+        let recovered = recover_partial(&paths, &component)
+            .await
+            .expect("recover_partial must quarantine foreign directory");
+        assert_eq!(recovered.bytes, 0);
+        assert!(
+            std::fs::symlink_metadata(&paths.partial).is_err(),
+            "foreign directory at partial path must be quarantined"
+        );
+
+        // Broken symlink at paths.checkpoint with no partial present.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path().join("does-not-exist"), &paths.checkpoint)
+                .expect("broken checkpoint symlink");
+            assert!(
+                !paths.checkpoint.exists(),
+                "precondition: Path::exists is false for broken symlink"
+            );
+            assert!(
+                std::fs::symlink_metadata(&paths.checkpoint).is_ok(),
+                "precondition: symlink_metadata sees broken symlink"
+            );
+            let recovered = recover_partial(&paths, &component)
+                .await
+                .expect("recover_partial must quarantine broken checkpoint symlink");
+            assert_eq!(recovered.bytes, 0);
+            assert!(
+                std::fs::symlink_metadata(&paths.checkpoint).is_err(),
+                "broken symlink at checkpoint path must be quarantined"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_integrity_checkpoint_best_effort_skips_on_cancel_and_absorbs_checkpoint_io_error()
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing_dir = temp.path().join("nonexistent-dir");
+        let component = model_component(b"checkpoint-payload");
+        let paths = DownloadComponentPaths::new(&missing_dir, &blob_key(&component.content));
+        let mut integrity = DownloadIntegrity::empty(&component);
+        integrity.update(b"check").expect("update integrity");
+
+        // On Cancelled: must skip without touching disk or updating checkpointed_bytes.
+        let cancelled = cancelled_error();
+        persist_integrity_checkpoint_best_effort(&paths, &component, &mut integrity, None, &cancelled)
+            .await;
+        assert_eq!(integrity.checkpointed_bytes, 0);
+
+        // On InsufficientDiskSpace (where checkpoint persistence fails because missing_dir doesn't
+        // exist): must absorb the checkpoint I/O error instead of propagating it.
+        let out_of_space = DownloadError {
+            kind: DownloadErrorKind::InsufficientDiskSpace {
+                required_bytes: 100,
+                available_bytes: 0,
+            },
+            message: "disk full".to_owned(),
+            retryable: false,
+            resumable: true,
+        };
+        persist_integrity_checkpoint_best_effort(
+            &paths,
+            &component,
+            &mut integrity,
+            None,
+            &out_of_space,
+        )
+        .await;
+        assert_eq!(integrity.checkpointed_bytes, 0);
+    }
+
+    #[test]
+    fn progress_totals_saturates_large_component_sizes() {
+        let mut first = model_component(b"a");
+        first.size_bytes = u64::MAX - 5;
+        let mut second = model_component(b"b");
+        second.size_bytes = 100;
+        let components = vec![first, second];
+        let content = content_id(&components);
+        let id = inventory_entry_id("magnitude-cache", Path::new("huge"), &content);
+        let model = InventoryModel {
+            id,
+            content_id: content,
+            created: 0,
+            name: "huge".to_owned(),
+            supported_parameters: Vec::new(),
+            availability: ModelAvailability::Available { ready_at: 0 },
+            source: ModelSource::HuggingFace {
+                repository: "owner/repo".to_owned(),
+                requested_revision: "main".to_owned(),
+                commit: "abc".to_owned(),
+                metadata: None,
+            },
+            location: ModelLocation::MagnitudeCache {
+                components,
+                total_bytes: u64::MAX,
+                integrity: Integrity::Unverified {
+                    reason: "test".to_owned(),
+                },
+            },
+            properties: InventoryProperties::Pending,
+            operations: Vec::new(),
+            updated_at: 0,
+        };
+        let event = ModelDownloadEvent::Ready {
+            operation_id: "op".to_owned(),
+            model: Box::new(model),
+        };
+        assert_eq!(progress_totals(&event), (u64::MAX, u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn proxy_407_tunnel_error_fails_fast_without_retrying() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let proxy_url = format!("http://{addr}");
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).expect("proxy config"))
+            .build()
+            .expect("reqwest client");
+
+        // HTTPS CONNECT tunnel rejected with 407 -> non-retryable ProxyAuthenticationRequired.
+        let reqwest_err = http
+            .get("https://huggingface.co/api/models/owner/repo/revision/main")
+            .send()
+            .await
+            .expect_err("expected 407 tunnel error");
+        let mapped = reqwest_download_error(reqwest_err);
+        assert!(matches!(
+            mapped.kind,
+            DownloadErrorKind::ProxyAuthenticationRequired
+        ));
+        assert!(!mapped.retryable());
+        assert!(!mapped.resumable());
+        assert_eq!(
+            mapped.to_failure(),
+            Some(DownloadFailure::ProxyAuthenticationRequired)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Plain HTTP 407 status response -> non-retryable ProxyAuthenticationRequired.
+        let plain_client = hf_hub::HFClient::builder()
+            .endpoint(format!("http://{addr}"))
+            .build()
+            .expect("hf client");
+        let control = TransferControl::new(Duration::from_secs(5));
+        let plain_err = resolve_package(
+            &plain_client,
+            None,
+            "owner",
+            "repo",
+            "owner/repo",
+            "main",
+            &[],
+            &control,
+        )
+        .await
+        .expect_err("expected 407 response error");
+        assert!(matches!(
+            plain_err.kind,
+            DownloadErrorKind::ProxyAuthenticationRequired
+        ));
+        assert!(!plain_err.retryable());
+        assert_eq!(
+            plain_err.to_failure(),
+            Some(DownloadFailure::ProxyAuthenticationRequired)
+        );
+        // Must have been attempted once (not retried 5 times): 1 HTTPS + 1 plain HTTP = 2 total hits.
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
     }
 }

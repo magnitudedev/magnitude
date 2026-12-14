@@ -38,9 +38,6 @@ pub fn catalog_kernel_requests(
     let mut unsupported = Vec::new();
     let mut seen = HashSet::new();
     for model in &catalog.catalog().models {
-        if !model.support.is_available() {
-            continue;
-        }
         let name = format!("{}:{}", model.model_id, model.variant_id);
         let key = servable_model_bundle_key_for_bundle(&model.configuration.bundle);
         let resolved = catalog

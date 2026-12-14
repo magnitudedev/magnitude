@@ -14,10 +14,10 @@ use crate::error::PlanError;
 use crate::operators::routed::GeneralRoutedBinding;
 use crate::operators::short_conv::ShortConvBinding;
 use crate::operators::state_space::StateSpaceBinding;
-use crate::operators::streams::BlockStreams;
-use crate::operators::vision::VisionKernel;
+use crate::operators::streams::{BlockStreams, SinkhornBinding, SinkhornExit};
+use crate::operators::vision::{VisionGeometry, VisionKernel, VisionProgram, VisionProjection};
 use crate::operators::{
-    self, CausalHeadBlock, attention_slot, dense_slot, feed_forward_slot, mixer_slot, paired_block,
+    self, CausalHeadBlock, attention_slot, feed_forward_slot, mixer_slot, paired_block,
 };
 use magnitude_family_contracts::{
     AffinePart, CandidateCorrector, CorrectorSite, CorrectorWeight, DraftDefinition,
@@ -38,6 +38,13 @@ impl ImportProgramSlot {
     /// The import that makes `weight` resident from its upload.
     pub fn of(weight: &WeightPlan) -> Self {
         Self::between(weight.upload, weight.resident)
+    }
+
+    /// The import slot required to make `weight` resident, or `None` when
+    /// `weight` is placed on the host or stored in slots and needs no import
+    /// entry. Single owner of import eligibility across planning and retention.
+    pub fn required_for(weight: &WeightPlan) -> Option<Self> {
+        (!weight.placed_on_host() && !weight.stored_in_slots()).then(|| Self::of(weight))
     }
 
     /// The import that makes a weight resident as `resident` from its
@@ -199,6 +206,14 @@ pub struct TapProgramPlan {
     /// The extent of the fusion projection's accumulator-scale port.
     pub fusion_scale: u64,
     pub activation: Element,
+    /// True for `DraftFusion::Linear` (target-side `project_rows` matmul);
+    /// false for `DraftFusion::SoftmaxMix` (fused inside the RNN draft).
+    pub linear_fusion: bool,
+    /// Stream count when tapping a Sinkhorn hyper-connection target
+    /// (`stream_collapse` with `P = 0` computes the per-row stream mean).
+    /// `None` for single-stream targets, BlockAttnRes, and low-rank gated
+    /// hyper-connections (which tap each sublayer's mixed `[M, H]` input directly).
+    pub streams: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +226,8 @@ pub struct TargetProgramPlan {
     selection: DType,
     /// The per-layer entry the blocks' per-layer inputs come from.
     per_layer: Option<PerLayerEntryBinding>,
+    /// Weighted entry RMSNorm element (`EntryNorm::Rms`), when present.
+    entry_norm: Option<Element>,
 }
 
 impl TargetProgramPlan {
@@ -230,6 +247,7 @@ impl TargetProgramPlan {
             taps,
             selection,
             per_layer: None,
+            entry_norm: None,
         }
     }
 
@@ -237,9 +255,18 @@ impl TargetProgramPlan {
         Self { per_layer, ..self }
     }
 
+    pub fn with_entry_norm(self, entry_norm: Option<Element>) -> Self {
+        Self { entry_norm, ..self }
+    }
+
     /// The per-layer entry, when the model has per-layer inputs.
     pub fn per_layer(&self) -> Option<PerLayerEntryBinding> {
         self.per_layer
+    }
+
+    /// Weighted entry RMSNorm element (`EntryNorm::Rms`), when present.
+    pub fn entry_norm(&self) -> Option<Element> {
+        self.entry_norm
     }
 
     /// The draft taps whose fusion replaces the readout's features.
@@ -269,13 +296,21 @@ impl TargetProgramPlan {
 }
 
 /// One draft layer: its attention over the fresh block, the same attention
-/// injecting context K/V (its input norm the draft's fusion norm), and its
-/// dense feed-forward.
+/// injecting context K/V (its input norm the draft's fusion norm), its
+/// feed-forward (dense or routed MoE), and its bank binding when streamed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DraftBlockBinding {
     pub attention: AttentionBinding,
     pub injection: AttentionBinding,
-    pub feed_forward: DenseBinding,
+    pub feed_forward: FeedForwardProgramSlot,
+    pub bank: Option<(BankedFeedForward, super::BankBinding)>,
+}
+
+impl DraftBlockBinding {
+    /// The feed-forward whose experts the load streams, and its bank.
+    pub fn bank(&self) -> Option<(BankedFeedForward, super::BankBinding)> {
+        self.bank
+    }
 }
 
 /// DSpark's Markov table (an embedding) and its projection onto the
@@ -284,6 +319,7 @@ pub struct DraftBlockBinding {
 pub struct MarkovBinding {
     pub embedding: Element,
     pub projection: Element,
+    pub projection_kind: WeightKind,
     /// The table's width.
     pub rank: u64,
 }
@@ -374,22 +410,39 @@ pub struct DraftProgramPlan {
     blocks: Vec<DraftBlockBinding>,
     /// The block's token table: the draft's own or the target's.
     embedding: EmbeddingBinding,
+    /// Target weighted entry RMSNorm element (`EntryNorm::Rms`) when the draft
+    /// shares the target's embedding table.
+    entry_norm: Option<Element>,
     output_norm: Element,
     /// The owned or target-shared vocabulary projection.
     projection: ReadoutHead,
     projection_scope: WeightScope,
+    /// Narrow coarse vocabulary projection (`Draft, DraftOutput`) when
+    /// shortlist drafting is planned for this separate draft.
+    shortlist: Option<Element>,
     markov: Option<MarkovBinding>,
     convolutions: Option<ConvolutionBinding>,
     selector: Option<SelectorBinding>,
     corrector: Option<CorrectorBinding>,
     /// The draft's fusion norm, which the corrector's anchor state reads.
     fusion_norm: Element,
+    /// Sinkhorn hyper-connection streams, when the draft backbone uses them.
+    streams: Option<SinkhornBinding>,
     /// The draft's (and its target's) hidden width.
     hidden: u64,
     activation: Element,
 }
 
 impl DraftProgramPlan {
+    /// Whether any block of this draft streams its experts through the bank.
+    pub fn has_bank(&self) -> bool {
+        self.blocks.iter().any(|block| block.bank().is_some())
+    }
+
+    pub fn streams(&self) -> Option<SinkhornBinding> {
+        self.streams
+    }
+
     pub fn hidden(&self) -> u64 {
         self.hidden
     }
@@ -418,6 +471,10 @@ impl DraftProgramPlan {
         self.embedding
     }
 
+    pub fn entry_norm(&self) -> Option<Element> {
+        self.entry_norm
+    }
+
     pub fn output_norm(&self) -> Element {
         self.output_norm
     }
@@ -428,6 +485,10 @@ impl DraftProgramPlan {
 
     pub fn projection_scope(&self) -> WeightScope {
         self.projection_scope
+    }
+
+    pub fn shortlist(&self) -> Option<Element> {
+        self.shortlist
     }
 
     pub fn markov(&self) -> Option<MarkovBinding> {
@@ -442,15 +503,28 @@ impl DraftProgramPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadProgramPlan {
     blocks: Vec<HeadBinding>,
+    banks: Vec<Option<(BankedFeedForward, super::BankBinding)>>,
 }
 
 impl HeadProgramPlan {
-    pub fn new(blocks: Vec<HeadBinding>) -> Self {
-        Self { blocks }
+    pub fn new(
+        blocks: Vec<HeadBinding>,
+        banks: Vec<Option<(BankedFeedForward, super::BankBinding)>>,
+    ) -> Self {
+        assert_eq!(blocks.len(), banks.len(), "head blocks and bank bindings must align");
+        Self { blocks, banks }
     }
 
     pub fn blocks(&self) -> &[HeadBinding] {
         &self.blocks
+    }
+
+    pub fn bank(&self, block: usize) -> Option<(BankedFeedForward, super::BankBinding)> {
+        self.banks.get(block).copied().flatten()
+    }
+
+    pub fn has_bank(&self) -> bool {
+        self.banks.iter().any(Option::is_some)
     }
 }
 
@@ -486,20 +560,58 @@ pub struct SharedHeadProgramPlan {
     pub activation: Element,
 }
 
-/// The distinct kernel specializations of the projector's vision program
-/// (`operators::vision`), in first-use order.
+/// The projector's vision program (`operators::vision`): its distinct
+/// kernel specializations in first-use order, the invocations of each
+/// projecting one in program order (what its tuning case measures), and the
+/// tower's rows of an image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisionProgramPlan {
     kernels: Vec<VisionKernel>,
+    projections: Vec<(VisionKernel, Vec<VisionProjection>)>,
+    geometry: VisionGeometry,
 }
 
 impl VisionProgramPlan {
-    pub(crate) fn new(kernels: Vec<VisionKernel>) -> Self {
-        Self { kernels }
+    pub(crate) fn new(program: &VisionProgram) -> Self {
+        let mut projections: Vec<(VisionKernel, Vec<VisionProjection>)> = Vec::new();
+        for op in &program.ops {
+            let Some(projection) = op.operands.projection() else {
+                continue;
+            };
+            match projections.iter_mut().find(|(kernel, _)| *kernel == op.kernel) {
+                Some((_, invocations)) => invocations.push(projection),
+                None => projections.push((op.kernel.clone(), vec![projection])),
+            }
+        }
+        Self {
+            kernels: program.kernels().into_iter().cloned().collect(),
+            projections,
+            geometry: VisionGeometry {
+                cell_rows: program.cell_rows,
+                registers: program.registers,
+            },
+        }
     }
 
     pub fn kernels(&self) -> &[VisionKernel] {
         &self.kernels
+    }
+
+    /// Each invocation of the projecting kernel `kernel`, in program order.
+    ///
+    /// # Panics
+    ///
+    /// When the program invokes no projecting kernel `kernel`.
+    pub fn projections(&self, kernel: &VisionKernel) -> &[VisionProjection] {
+        self.projections
+            .iter()
+            .find(|(planned, _)| planned == kernel)
+            .map(|(_, invocations)| invocations.as_slice())
+            .unwrap_or_else(|| panic!("vision kernel {kernel:?} projects nothing"))
+    }
+
+    pub fn geometry(&self) -> VisionGeometry {
+        self.geometry
     }
 }
 
@@ -518,47 +630,79 @@ impl StateProgramPlan {
     }
 }
 
+/// The active drafter's program, when the plan drafts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrafterProgramPlan {
+    /// An embedded draft head with its own history.
+    Head(HeadProgramPlan),
+    /// A draft head reading target history.
+    SharedHead(SharedHeadProgramPlan),
+    /// A separate draft model.
+    Draft(DraftProgramPlan),
+}
+
 /// Exact program slots in execution order. The private constructor checks
 /// family topology before any program factory can attest callable slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramPlan {
     imports: Vec<ImportProgramSlot>,
-    /// Whether a read of rows the device selects copies its selection for
-    /// the host (`selection_notice`).
-    notices_selection: bool,
+    /// Whether its steps hold the token row copy (`selection_notice`): its
+    /// entries do (`ModelLoadPlan::copies_token_rows`), or a landed read of
+    /// rows the device selects copies its selection for the host.
+    copies_token_rows: bool,
     target: TargetProgramPlan,
-    head: Option<HeadProgramPlan>,
-    shared_head: Option<SharedHeadProgramPlan>,
-    draft: Option<DraftProgramPlan>,
+    drafter: Option<Box<DrafterProgramPlan>>,
     vision: Option<VisionProgramPlan>,
     state: StateProgramPlan,
 }
 
 impl ProgramPlan {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         definition: &ModelDefinition,
         imports: Vec<ImportProgramSlot>,
-        notices_selection: bool,
+        copies_token_rows: bool,
         target: TargetProgramPlan,
-        head: Option<HeadProgramPlan>,
-        shared_head: Option<SharedHeadProgramPlan>,
-        draft: Option<DraftProgramPlan>,
+        drafter: Option<DrafterProgramPlan>,
         vision: Option<VisionProgramPlan>,
         state: StateProgramPlan,
     ) -> Result<Self, PlanError> {
-        if draft.as_ref().is_some_and(|draft| {
-            definition
+        let is_draft = matches!(drafter, Some(DrafterProgramPlan::Draft(_)));
+        if let Some(DrafterProgramPlan::Draft(draft)) = &drafter {
+            if definition
                 .draft
                 .as_ref()
                 .map(|description| description.blocks.len())
                 != Some(draft.blocks.len())
-        }) || draft.is_some() != target.taps.is_some()
-        {
+            {
+                return Err(PlanError::Topology(
+                    "draft program slots disagree with the draft and its taps",
+                ));
+            }
+        }
+        if is_draft != target.taps.is_some() {
             return Err(PlanError::Topology(
                 "draft program slots disagree with the draft and its taps",
             ));
         }
+        let drafter_matches = match &drafter {
+            None | Some(DrafterProgramPlan::Draft(_)) => true,
+            Some(DrafterProgramPlan::Head(head)) => {
+                definition
+                    .head
+                    .as_ref()
+                    .map(|description| description.blocks.len())
+                    == Some(head.blocks.len())
+            }
+            Some(DrafterProgramPlan::SharedHead(shared)) => {
+                definition.head.as_ref().map(|description| {
+                    description
+                        .blocks
+                        .iter()
+                        .map(|block| block.blocks.len())
+                        .sum::<usize>()
+                }) == Some(shared.blocks.len())
+            }
+        };
         if target.blocks.len() != definition.decoder.blocks.len()
             || target
                 .blocks
@@ -568,23 +712,7 @@ impl ProgramPlan {
                     paired_block(block)
                         .map_or(true, |paired| !operators::slot_matches(&paired, slot))
                 })
-            || head.as_ref().is_some_and(|head| {
-                definition
-                    .head
-                    .as_ref()
-                    .map(|description| description.blocks.len())
-                    != Some(head.blocks.len())
-            })
-            || shared_head.as_ref().is_some_and(|shared| {
-                head.is_some()
-                    || definition.head.as_ref().map(|description| {
-                        description
-                            .blocks
-                            .iter()
-                            .map(|block| block.blocks.len())
-                            .sum::<usize>()
-                    }) != Some(shared.blocks.len())
-            })
+            || !drafter_matches
             || vision.is_some() != definition.vision.is_some()
         {
             return Err(PlanError::Topology(
@@ -593,11 +721,9 @@ impl ProgramPlan {
         }
         Ok(Self {
             imports,
-            notices_selection,
+            copies_token_rows,
             target,
-            head,
-            shared_head,
-            draft,
+            drafter: drafter.map(Box::new),
             vision,
             state,
         })
@@ -607,35 +733,52 @@ impl ProgramPlan {
         &self.imports
     }
 
-    /// Whether a read of rows the device selects copies its selection for
-    /// the host (`selection_notice`): the load holds a table the host fills
-    /// for such reads.
-    pub fn notices_selection(&self) -> bool {
-        self.notices_selection
+    /// Whether its steps hold the token row copy (`selection_notice`): its
+    /// entries do (`ModelLoadPlan::copies_token_rows`), or a landed read of
+    /// rows the device selects copies its selection for the host.
+    pub fn copies_token_rows(&self) -> bool {
+        self.copies_token_rows
     }
 
     pub fn target(&self) -> &TargetProgramPlan {
         &self.target
     }
 
+    /// The active drafter's program, when the plan drafts.
+    pub fn drafter(&self) -> Option<&DrafterProgramPlan> {
+        self.drafter.as_deref()
+    }
+
     /// The embedded draft head's program, when it drafts.
     pub fn head(&self) -> Option<&HeadProgramPlan> {
-        self.head.as_ref()
+        match self.drafter.as_deref() {
+            Some(DrafterProgramPlan::Head(head)) => Some(head),
+            _ => None,
+        }
     }
 
     /// The program of a draft head reading target history, when it drafts.
     pub fn shared_head(&self) -> Option<&SharedHeadProgramPlan> {
-        self.shared_head.as_ref()
+        match self.drafter.as_deref() {
+            Some(DrafterProgramPlan::SharedHead(shared)) => Some(shared),
+            _ => None,
+        }
     }
 
     /// Whether a draft head of either form drafts (MTP).
     pub fn drafts_with_head(&self) -> bool {
-        self.head.is_some() || self.shared_head.is_some()
+        matches!(
+            self.drafter.as_deref(),
+            Some(DrafterProgramPlan::Head(_) | DrafterProgramPlan::SharedHead(_))
+        )
     }
 
     /// The separate draft's program, when it drafts.
     pub fn draft(&self) -> Option<&DraftProgramPlan> {
-        self.draft.as_ref()
+        match self.drafter.as_deref() {
+            Some(DrafterProgramPlan::Draft(draft)) => Some(draft),
+            _ => None,
+        }
     }
 
     pub fn vision(&self) -> Option<&VisionProgramPlan> {
@@ -655,6 +798,7 @@ pub(super) fn derive_program_plan(
     host_tables: &[HostTablePlan],
     readout_choices: &[super::ReadoutClassChoice],
     bank: Option<&super::ExpertBankPlan>,
+    entry_copies_token_rows: bool,
     history: KvCodec,
 ) -> Result<ProgramPlan, PlanError> {
     operators::admit(definition, head.is_some())?;
@@ -665,21 +809,21 @@ pub(super) fn derive_program_plan(
         .iter()
         .chain(head.unwrap_or_default())
         .chain(vision.unwrap_or_default())
-        // A host-placed weight needs no import entry.
-        .filter(|weight| !weight.placed_on_host() && !weight.stored_in_slots())
-        .map(ImportProgramSlot::of)
+        .filter_map(ImportProgramSlot::required_for)
     {
         if seen_imports.insert(slot) {
             imports.push(slot);
         }
     }
-    // A read of rows the device selects copies its selection for the host
-    // when the host fills a table for it: a stored table's slots, or an
-    // imported table's landing slots.
-    let notices_selection = target
-        .iter()
-        .chain(head.unwrap_or_default())
-        .any(|weight| weight.stored_in_slots() || weight.lands_selected_rows());
+    // Steps hold the token row copy where their entries do
+    // (`ModelLoadPlan::copies_token_rows`), and where a read of rows the
+    // device selects from an imported table copies its selection for the
+    // host, which lands them in the table's landing slots.
+    let copies_token_rows = entry_copies_token_rows
+        || target
+            .iter()
+            .chain(head.unwrap_or_default())
+            .any(WeightPlan::lands_selected_rows);
     let activation = activation_dtype(definition.decoder.activation_dtype);
     let active_element = Element::dense(activation);
     let embedding = EmbeddingBinding {
@@ -747,18 +891,22 @@ pub(super) fn derive_program_plan(
             .with_streams(
                 streams
                     .map(|geometry| {
-                        BlockStreams::of(geometry, |geometry| {
-                            // The last block ends with the decoder's exit site.
-                            let last = index as usize + 1 == decoder.blocks.len();
-                            operators::streams::binding(
-                                geometry,
-                                mixer,
-                                paired.feed_forward.is_some().then_some(feed_forward),
-                                last.then_some(WeightScope::Target),
-                                |scope, kind| lookup(target, scope, kind),
-                                active_element,
-                            )
-                        })
+                        BlockStreams::of(
+                            geometry,
+                            |geometry| {
+                                // The last block ends with the decoder's exit site.
+                                let last = index as usize + 1 == decoder.blocks.len();
+                                operators::streams::binding(
+                                    geometry,
+                                    mixer,
+                                    paired.feed_forward.is_some().then_some(feed_forward),
+                                    last.then_some(WeightScope::Target),
+                                    |scope, kind| lookup(target, scope, kind),
+                                    active_element,
+                                )
+                            },
+                            || SinkhornExit::of_decoder(decoder),
+                        )
                     })
                     .transpose()?,
             )
@@ -853,14 +1001,39 @@ pub(super) fn derive_program_plan(
     let taps = separate
         .map(|draft| {
             let fusion = planned_scalable(target, WeightScope::Draft, WeightKind::DraftFusion)?;
+            let linear_fusion = matches!(
+                draft.fusion,
+                magnitude_family_contracts::DraftFusion::Linear { .. }
+            );
+            let streams = match &decoder.residual {
+                magnitude_family_contracts::ResidualForm::HyperConnections(hc)
+                    if matches!(
+                        hc.mixing,
+                        magnitude_family_contracts::HyperConnectionMixing::Sinkhorn { .. }
+                    ) =>
+                {
+                    Some(hc.streams)
+                }
+                magnitude_family_contracts::ResidualForm::Single
+                | magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+                | magnitude_family_contracts::ResidualForm::HyperConnections(_) => None,
+            };
             Ok::<_, PlanError>(TapProgramPlan {
                 points: draft.taps.clone(),
                 fusion: fusion.element,
                 fusion_scale: fusion.scale,
                 activation: active_element,
+                linear_fusion,
+                streams,
             })
         })
         .transpose()?;
+    let entry_norm = match &decoder.entry.norm {
+        Some(magnitude_family_contracts::EntryNorm::Rms { .. }) => {
+            Some(lookup(target, WeightScope::Target, WeightKind::EntryNorm)?)
+        }
+        _ => None,
+    };
     let target_program = TargetProgramPlan::new(
         embedding,
         blocks,
@@ -872,129 +1045,143 @@ pub(super) fn derive_program_plan(
         taps,
         activation,
     )
-    .with_per_layer(per_layer_entry);
-    let draft_program = separate
-        .zip(head)
-        .map(|(draft, weights)| {
-            draft_program_plan(
+    .with_per_layer(per_layer_entry)
+    .with_entry_norm(entry_norm);
+    let drafter = match head {
+        None => None,
+        Some(weights) => match (definition.draft.as_ref(), definition.head.as_ref()) {
+            (Some(draft), _) => Some(DrafterProgramPlan::Draft(draft_program_plan(
                 draft,
                 decoder.hidden,
+                entry_norm,
                 target,
                 weights,
                 active_element,
                 readout_choices,
-            )
-        })
-        .transpose()?;
-    // A selected head is embedded in the target or reads its history.
-    let head_form = match (head, separate, definition.head.as_ref()) {
-        (Some(_), None, Some(head)) => Some(operators::head_form(head, decoder)?),
-        (Some(_), None, None) => {
-            return Err(PlanError::Topology(
-                "head weights without a head definition",
-            ));
-        }
-        _ => None,
-    };
-    let shared_head_program = match (head, head_form) {
-        (Some(weights), Some(operators::HeadForm::Shared(shared))) => {
-            Some(shared_head_program_plan(
-                &shared,
-                embedding,
-                weights,
-                active_element,
-                readout_choices,
-                history,
-            )?)
-        }
-        _ => None,
-    };
-    let head_program = head
-        .filter(|_| matches!(head_form, Some(operators::HeadForm::Causal)))
-        .map(|weights| {
-            let head = definition.head.as_ref().ok_or(PlanError::Topology(
-                "head weights without a head definition",
-            ))?;
-            let mut slots = Vec::with_capacity(head.depth());
-            for (index, head_block) in head.blocks.iter().enumerate() {
-                let index = u32::try_from(index)
-                    .map_err(|_| PlanError::Arithmetic("head block index exceeds u32"))?;
-                let scope = WeightScope::HeadBlock(index);
-                let paired = paired_block(CausalHeadBlock::of(head, head_block)?.block)?;
-                let [mixer, feed_forward] = paired_scopes(index, WeightScope::HeadSublayer);
-                let attention = attention_slot(
-                    &paired,
-                    decoder.hidden,
-                    |kind| lookup(weights, mixer, kind),
-                    |kind| planned_scalable(weights, mixer, kind),
-                    active_element,
-                    KvCodec::Dense,
-                )?;
-                let streams = operators::streams::StreamsGeometry::from_residual(
-                    decoder.hidden,
-                    &head_block.residual,
-                )?
-                .map(|geometry| {
-                    // Admission runs heads over low-rank streams only.
-                    let geometry = geometry.low_rank().ok_or(PlanError::Unsupported(
-                        operators::SINKHORN_HEAD,
-                    ))?;
-                    operators::streams::binding(
-                        geometry,
-                        mixer,
-                        Some(feed_forward),
-                        Some(scope),
-                        |scope, kind| lookup(weights, scope, kind),
+                bank,
+            )?)),
+            (None, Some(head)) => match operators::head_form(head, decoder)? {
+                operators::HeadForm::Shared(shared) => Some(DrafterProgramPlan::SharedHead(
+                    shared_head_program_plan(
+                        &shared,
+                        embedding,
+                        weights,
                         active_element,
-                    )
-                })
-                .transpose()?;
-                slots.push(HeadBinding {
-                    streams,
-                    conditioning: if head.residual_conditioning() {
-                        Element::f32()
-                    } else {
-                        active_element
-                    },
-                    embedding_table: lookup(target, WeightScope::Target, WeightKind::Embedding)?,
-                    embedding_norm: lookup(weights, scope, WeightKind::HeadEmbeddingNorm)?,
-                    hidden_norm: lookup(weights, scope, WeightKind::HeadHiddenNorm)?,
-                    combine: lookup(weights, scope, WeightKind::HeadCombine)?,
-                    attention,
-                    feed_forward: feed_forward_slot(
-                        &paired.feed_forward.ok_or(PlanError::Unsupported(
-                            "draft head block without feed-forward",
-                        ))?,
-                        decoder.hidden,
-                        feed_forward,
-                        |scope, kind| lookup(weights, scope, kind),
-                        |scope, kind| planned_scalable(weights, scope, kind),
-                        active_element,
-                    )?,
-                    output_norm: if streams.is_some() {
-                        active_element
-                    } else {
-                        lookup(weights, scope, WeightKind::OutputNorm)?
-                    },
-                    projection: planned_readout_recipe(
-                        target,
-                        WeightScope::Target,
                         readout_choices,
+                        history,
                     )?,
-                    activation: active_element,
-                });
+                )),
+                operators::HeadForm::Causal => {
+                    let mut slots = Vec::with_capacity(head.depth());
+                    let mut banks = Vec::with_capacity(head.depth());
+                    for (index, head_block) in head.blocks.iter().enumerate() {
+                        let index = u32::try_from(index)
+                            .map_err(|_| PlanError::Arithmetic("head block index exceeds u32"))?;
+                        let scope = WeightScope::HeadBlock(index);
+                        let paired = paired_block(CausalHeadBlock::of(head, head_block)?.block)?;
+                        let [mixer, feed_forward] = paired_scopes(index, WeightScope::HeadSublayer);
+                        let attention = attention_slot(
+                            &paired,
+                            decoder.hidden,
+                            |kind| lookup(weights, mixer, kind),
+                            |kind| planned_scalable(weights, mixer, kind),
+                            active_element,
+                            KvCodec::Dense,
+                            Some(decoder.context_limit),
+                        )?;
+                        let streams = operators::streams::StreamsGeometry::from_residual(
+                            decoder.hidden,
+                            &head_block.residual,
+                        )?
+                        .map(|geometry| {
+                            // Admission runs heads over low-rank streams only.
+                            let geometry = geometry.low_rank().ok_or(PlanError::Unsupported(
+                                operators::SINKHORN_HEAD,
+                            ))?;
+                            operators::streams::binding(
+                                geometry,
+                                mixer,
+                                Some(feed_forward),
+                                Some(scope),
+                                |scope, kind| lookup(weights, scope, kind),
+                                active_element,
+                            )
+                        })
+                        .transpose()?;
+                        let feed_forward_slot = feed_forward_slot(
+                            &paired.feed_forward.ok_or(PlanError::Unsupported(
+                                "draft head block without feed-forward",
+                            ))?,
+                            decoder.hidden,
+                            feed_forward,
+                            |scope, kind| lookup(weights, scope, kind),
+                            |scope, kind| planned_scalable(weights, scope, kind),
+                            active_element,
+                        )?;
+                        let bank_binding = bank
+                            .and_then(|bank| {
+                                bank.layer(feed_forward).map(|(layer, _)| {
+                                    let banked = feed_forward_slot
+                                        .banked()
+                                        .ok_or(PlanError::Topology("a banked head layer is not routed"))?;
+                                    let binding = bank.binding(layer).map_err(PlanError::InvalidDefinition)?;
+                                    Ok::<_, PlanError>((banked, binding))
+                                })
+                            })
+                            .transpose()?;
+                        banks.push(bank_binding);
+                        slots.push(HeadBinding {
+                            streams,
+                            conditioning: if head.residual_conditioning() {
+                                Element::f32()
+                            } else {
+                                active_element
+                            },
+                            embedding_table: lookup(target, WeightScope::Target, WeightKind::Embedding)?,
+                            embedding_norm: lookup(weights, scope, WeightKind::HeadEmbeddingNorm)?,
+                            hidden_norm: lookup(weights, scope, WeightKind::HeadHiddenNorm)?,
+                            combine: lookup(weights, scope, WeightKind::HeadCombine)?,
+                            attention,
+                            feed_forward: feed_forward_slot,
+                            output_norm: if streams.is_some() {
+                                active_element
+                            } else {
+                                lookup(weights, scope, WeightKind::OutputNorm)?
+                            },
+                            projection: planned_readout_recipe(
+                                target,
+                                WeightScope::Target,
+                                readout_choices,
+                            )?,
+                            shortlist: weights
+                                .iter()
+                                .find(|weight| {
+                                    weight.role
+                                        == WeightRole {
+                                            scope,
+                                            kind: WeightKind::DraftOutput,
+                                        }
+                                })
+                                .map(|weight| weight.resident),
+                            activation: active_element,
+                        });
+                    }
+                    Some(DrafterProgramPlan::Head(HeadProgramPlan::new(slots, banks)))
+                }
+            },
+            (None, None) => {
+                return Err(PlanError::Topology(
+                    "head weights without a head definition",
+                ));
             }
-            Ok::<_, PlanError>(HeadProgramPlan::new(slots))
-        })
-        .transpose()?;
-    let vision_program = match (definition.vision.as_ref(), vision) {
+        },
+    };
+    let vision_program = match (definition.vision.as_deref(), vision) {
         (Some(description), Some(weights)) => {
             let program = operators::vision::vision_program(description, &|role| {
                 lookup(weights, role.scope, role.kind)
             })?;
-            Some(VisionProgramPlan::new(
-                program.kernels().into_iter().cloned().collect(),
-            ))
+            Some(VisionProgramPlan::new(&program))
         }
         (_, None) => None,
         _ => {
@@ -1026,11 +1213,9 @@ pub(super) fn derive_program_plan(
     ProgramPlan::new(
         definition,
         imports,
-        notices_selection,
+        copies_token_rows,
         target_program,
-        head_program,
-        shared_head_program,
-        draft_program,
+        drafter,
         vision_program,
         state,
     )
@@ -1113,10 +1298,12 @@ fn shared_head_program_plan(
 fn draft_program_plan(
     draft: &DraftDefinition,
     hidden: u64,
+    target_entry_norm: Option<Element>,
     target: &[WeightPlan],
     weights: &[WeightPlan],
     activation: Element,
     readout_choices: &[super::ReadoutClassChoice],
+    bank: Option<&super::ExpertBankPlan>,
 ) -> Result<DraftProgramPlan, PlanError> {
     let lookup = |weights: &[WeightPlan], scope, kind| planned_element(weights, scope, kind);
     let fusion_norm = lookup(target, WeightScope::Draft, WeightKind::DraftFusionNorm)?;
@@ -1134,27 +1321,68 @@ fn draft_program_plan(
             |kind| planned_scalable(weights, mixer, kind),
             activation,
             KvCodec::Dense,
+            None,
         )?;
-        let dense = dense_slot(
+        let feed_forward_slot = feed_forward_slot(
             &paired
                 .feed_forward
                 .ok_or(PlanError::Unsupported("draft layer without feed-forward"))?,
-            |kind| lookup(weights, feed_forward, kind),
-            |kind| planned_scalable(weights, feed_forward, kind),
+            hidden,
+            feed_forward,
+            |scope, kind| lookup(weights, scope, kind),
+            |scope, kind| planned_scalable(weights, scope, kind),
             activation,
         )?;
+        let bank_binding = bank
+            .and_then(|bank| {
+                bank.layer(feed_forward).map(|(layer, _)| {
+                    let banked = feed_forward_slot
+                        .banked()
+                        .ok_or(PlanError::Topology("a banked draft layer is not routed"))?;
+                    let binding = bank.binding(layer).map_err(PlanError::InvalidDefinition)?;
+                    Ok::<_, PlanError>((banked, binding))
+                })
+            })
+            .transpose()?;
         blocks.push(DraftBlockBinding {
             attention,
-            injection: AttentionBinding {
-                key_value_only: true,
-                norm: fusion_norm,
-                ..attention
-            },
-            feed_forward: dense,
+            injection: attention.as_key_value_only(fusion_norm),
+            feed_forward: feed_forward_slot,
+            bank: bank_binding,
         });
     }
+    let streams = operators::streams::StreamsGeometry::from_residual(hidden, &draft.residual)?
+        .map(|geometry| {
+            let (input, mixing) = match geometry.mixing {
+                operators::streams::StreamsMixing::Sinkhorn { input, numerics } => {
+                    (input, numerics)
+                }
+                operators::streams::StreamsMixing::LowRank { .. } => {
+                    return Err(PlanError::Unsupported(
+                        "draft layers admit Sinkhorn hyper-connections only",
+                    ));
+                }
+            };
+            let exit = match input {
+                magnitude_family_contracts::SinkhornInput::PreviousSite => {
+                    operators::streams::SinkhornExit::LastPre
+                }
+                magnitude_family_contracts::SinkhornInput::OwnSite => {
+                    operators::streams::SinkhornExit::Mean
+                }
+            };
+            Ok(SinkhornBinding {
+                hidden: geometry.hidden,
+                streams: geometry.streams,
+                input,
+                mixing,
+                exit,
+            })
+        })
+        .transpose()?;
     Ok(DraftProgramPlan {
         blocks,
+        streams,
         embedding: EmbeddingBinding {
             table: match &draft.embedding {
                 DraftEmbedding::Target => {
@@ -1165,6 +1393,10 @@ fn draft_program_plan(
                 }
             },
             activation,
+        },
+        entry_norm: match &draft.embedding {
+            DraftEmbedding::Target => target_entry_norm,
+            DraftEmbedding::Own(_) => None,
         },
         output_norm: lookup(weights, WeightScope::Draft, WeightKind::OutputNorm)?,
         // The draft's head entry binds the projection's scale port as the
@@ -1180,15 +1412,41 @@ fn draft_program_plan(
         } else {
             WeightScope::Target
         },
+        shortlist: weights
+            .iter()
+            .find(|weight| {
+                weight.role
+                    == WeightRole {
+                        scope: WeightScope::Draft,
+                        kind: WeightKind::DraftOutput,
+                    }
+            })
+            .map(|weight| weight.resident),
         markov: match &draft.method {
-            DraftMethod::DSpark { markov, .. } => Some(MarkovBinding {
-                embedding: lookup(weights, WeightScope::Draft, WeightKind::MarkovEmbedding)?,
-                // `dense_output` binds the projection's second-level scale
-                // (its DS port), so an NVFP4 projection is admitted.
-                projection: planned_scalable(weights, WeightScope::Draft, WeightKind::MarkovProjection)?
-                    .element,
-                rank: markov.rank,
-            }),
+            DraftMethod::DSpark { markov, .. } => {
+                let (projection_kind, projection) = match markov {
+                    magnitude_family_contracts::MarkovHead::Bilinear { .. } => (
+                        WeightKind::MarkovProjection,
+                        planned_scalable(weights, WeightScope::Draft, WeightKind::MarkovProjection)?
+                            .element,
+                    ),
+                    magnitude_family_contracts::MarkovHead::RnnHidden(_) => (
+                        WeightKind::MarkovHiddenOutWeight,
+                        planned_scalable(
+                            weights,
+                            WeightScope::Draft,
+                            WeightKind::MarkovHiddenOutWeight,
+                        )?
+                        .element,
+                    ),
+                };
+                Some(MarkovBinding {
+                    embedding: lookup(weights, WeightScope::Draft, WeightKind::MarkovEmbedding)?,
+                    projection,
+                    projection_kind,
+                    rank: markov.rank(),
+                })
+            }
             _ => None,
         },
         convolutions: draft

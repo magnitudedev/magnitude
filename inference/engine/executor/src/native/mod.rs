@@ -13,37 +13,44 @@ mod tuning;
 mod vision;
 
 pub(crate) use attestation::{AttestedImport, AttestedLanding};
-pub use attestation::AttestedPrograms;
+pub use attestation::{AttestedPrograms, ReloadableComponents};
+pub(crate) use attestation::QualificationPeakModel;
 pub(crate) use attestation::{
-    AttestedDraft, AttestedFeedForward, AttestedHead, AttestedHeadBlock, AttestedMixer,
-    AttestedSharedHead, AttestedState, AttestedTarget, AttestedTargetBlock, AttestedVision,
-    OutputScales, output_tails, reads_layer_scale,
+    AttestedDraft, AttestedDrafter, AttestedFeedForward, AttestedHead, AttestedHeadBlock,
+    AttestedMixer, AttestedSharedHead, AttestedState, AttestedTarget, AttestedTargetBlock,
+    AttestedVision, OutputScales, output_tails, reads_layer_scale,
 };
 use draft::DraftKernels;
 pub(crate) use draft::{
-    AttestedConvolved, AttestedCorrector, AttestedSelector, ConvolvedKernels, CorrectorKernels,
-    DraftBlockKernels, MarkovKernels, SelectorKernels,
+    AttestedConvolved, AttestedCorrector, AttestedSelector, ConvolvedGateUpKernels,
+    ConvolvedKernels, ConvolvedQkvKernels, CorrectorKernels, DraftBlockKernels, MarkovKernels,
+    SelectorKernels,
 };
 use glue::GlueKernels;
 use head::HeadKernels;
+pub(crate) use head::ShortlistReadoutKernels;
 pub(crate) use import::ImportKernels;
-use preparation::NativePreparationCache;
+use preparation::{NativePreparationCache, PreparedDrafter};
 pub(crate) use specialization::entry_statics;
 pub(crate) use preparation::kernel_requests;
 pub(crate) use qualification::admit_site;
 use qualification::QualificationView;
 pub use readout::ProjectionKernels;
+pub(crate) use shared_head::ClusteredReadoutKernels;
 use shared_head::SharedHeadKernels;
 use target::TargetKernels;
 pub(crate) use target::{
-    AttentionHistoryKernels, AttentionKernels, BankCombine, DenseDecodeKernels, BankMoves, BankRouteForm, BankRouteKernels, DevicePlacement,
+    AttentionHistoryKernels, AttentionKernels, BankCombine, BankExpansionPart, DenseDecodeKernels, BankRouteForm, BankRouteKernels, DevicePlacement,
     BankSite, SiteAdmission, SiteForm,
-    DenseExpansionKernel, DenseKernels, ExpertBankKernels, ExpertKernels, LEADS,
-    GeneralRoutedKernels, NGramKernels, NGramOutputKernel, ParallelKernels, PerLayerEntryKernels, PerLayerKernels,
+    DenseExpansionKernel, DenseKernels, ExpertBankKernels, ExpertKernels, ExpertOutputNormKernels,
+    GatedPostNormKernels, GeneralRoutedKernels, GeneralRoutedSelectKernel, GeneralRoutedTailKernel,
+    NGramKernels,
+    NGramOutputKernel, ParallelKernels, PerLayerEntryKernels, PerLayerKernels,
     PostNormKernels, ProgressiveReadoutKernels, ReadoutHeadKernels, ReadoutKernels,
-    RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels, RoutedKernels,
-    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels,
-    SelectedPrefillKernel, SelectionKernels,
+    KimiKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels,
+    RoutedKernels,
+    CandidateKernels, IndexerKernels, LowRankQueryKernels, PickedKernels, PoolKernel, PooledKernels, ProjectRowsKey, ProjectSegmentsKey, RangedKernels,
+    SelectedPrefillKernel, SelectionKernels, SelectionKeyKernels,
     MixingKernels, ShortConvKernels, SinkhornKernels, StateSpaceKernels, StreamsEntryKernels,
     StreamsKernels,
     SublayerOutput, TableConversion,
@@ -57,7 +64,7 @@ pub use tuning::{
     MIN_SAMPLE_SECONDS, NumericalProfile, PinnedChoice, PointShape, ROTATION_LAYERS, Receipt,
     ResolvedNumericalProfile, SEARCH_SETTINGS, SEARCH_VERSION, STANDARD_TUNING_BUDGET,
     SearchProgress, TRACE_SCHEMA, TUNING_CONTEXTS, TUNING_ROWS, TracedWork, TunedEntry,
-    TuningContext, TuningEvent, TuningLimits, TuningObserver, TuningOrigin, TuningRoom,
+    TuningContext, TuningEvent, TuningLimits, TuningObserver, TuningOrigin, TuningRoom, RoomNow,
     TuningSettings, TuningTrace, TuningWeightSource, UnpreparedUnits, UnreportedTuning,
     ZeroTuningWeights, attention_points, row_points,
 };
@@ -72,7 +79,8 @@ use magnitude_kernels::{
     attention_prefill, attention_prefill_k8v4, attention_project, conditioning_overlay, copy_rows,
     dense_expand, dense_output, dense_up, draft_rows, embedding_rows, feature_copy,
     gated_delta_chunk, gated_delta_project, gated_delta_project_convolved, gated_delta_step,
-    gated_delta_step_convolved, import_dense, indexer_select, moe_tail, per_layer_gate,
+    gated_delta_step_convolved, import_dense, kimi_delta_chunk, kimi_delta_step, moe_tail,
+    per_layer_gate,
     per_layer_inputs,
     post_norm_residual, project_rows, readout_exact_rows, readout_features_rows, readout_head_rows,
     readout_planes_rows, readout_project_rows, readout_refine_rows, readout_selected_rows,
@@ -122,10 +130,12 @@ pub enum CatalogFailure {
         bindings: String,
         outcome: String,
     },
-    /// The model's statics for an entry lie outside its kernel's domain on
-    /// the backend: no configuration of the implementation executes them.
+    /// The model's statics or bound elements for an entry lie outside its
+    /// kernel's domain on the backend: no configuration of the implementation
+    /// executes them.
     KernelDomain {
         entry: &'static str,
+        elements: Vec<(String, String)>,
         statics: Vec<(String, u64)>,
     },
     /// Not a failure of the model or the device: a load asked to report
@@ -167,16 +177,28 @@ impl fmt::Display for CatalogError {
                 formatter,
                 "failed to qualify {entry} on {path} ({backend}) with {bindings}: {outcome}"
             ),
-            CatalogFailure::KernelDomain { entry, statics } => {
+            CatalogFailure::KernelDomain {
+                entry,
+                elements,
+                statics,
+            } => {
+                write!(formatter, "{entry} has no admissible {backend} configuration")?;
+                if !elements.is_empty() {
+                    formatter.write_str(" for [")?;
+                    for (index, (name, repr)) in elements.iter().enumerate() {
+                        if index > 0 {
+                            formatter.write_str(", ")?;
+                        }
+                        write!(formatter, "{name}={repr}")?;
+                    }
+                    formatter.write_str("]")?;
+                }
                 let statics = statics
                     .iter()
                     .map(|(name, value)| format!("{name}={value}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                write!(
-                    formatter,
-                    "{entry} has no admissible {backend} configuration at {statics}"
-                )
+                write!(formatter, " at {statics}")
             }
             CatalogFailure::Unprepared { entry, bindings } => write!(
                 formatter,
@@ -215,6 +237,10 @@ impl QualificationReport {
     pub fn cases(&self) -> &[QualificationCase] {
         &self.cases
     }
+
+    pub(super) fn clear(&mut self) {
+        self.cases = Vec::new();
+    }
 }
 
 fn dense_binding_name(source: DType, resident: DType) -> String {
@@ -228,7 +254,7 @@ fn element_binding_name(source: Element, resident: Element) -> String {
 #[cfg(test)]
 mod qualification_tests {
     use super::*;
-    use crate::RecurrentBinding;
+    use crate::{RecurrentBinding, RecurrentForm};
 
     #[test]
     fn packed_recurrent_prepares_with_the_qwen_4b_binding() {
@@ -249,6 +275,9 @@ mod qualification_tests {
             value_heads: 32,
             width: 128,
             convolution_width: 4,
+            decay_width: 1,
+            key_norm_epsilon: 1.0e-6_f32.to_bits(),
+            gate_function: 0,
             norm: Element::bf16(),
             qkv: q5k,
             gate: q4k,
@@ -257,6 +286,7 @@ mod qualification_tests {
             recurrent_norm: Element::bf16(),
             output: q5k,
             activation: Element::bf16(),
+            form: RecurrentForm::PerHead,
         };
         let heads = seismic::NativeSpecialization::new()
             .with_static("NK", binding.key_heads)

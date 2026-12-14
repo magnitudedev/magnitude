@@ -1,7 +1,7 @@
 import type { PlatformError } from "@effect/platform/Error"
 import { Context, Data, type DateTime, type Effect, Option, type ParseResult } from "effect"
 import type { EventStore } from "@magnitudedev/event-engine"
-import { ChatSummary, type SessionEvent, type SessionId } from "@magnitudedev/acn-protocol"
+import { type AttachmentId, ChatSummary, type SessionEvent, type SessionId } from "@magnitudedev/acn-protocol"
 import type { SqliteCheckpointIncomplete, SqliteWalRefused } from "../sqlite/database"
 import type { SqliteDriverError } from "../sqlite/driver"
 
@@ -11,7 +11,7 @@ export class ChatStoreUnavailable extends Data.TaggedError("ChatStoreUnavailable
 }> {}
 
 /** The schema version of the chat store's format, the file's `user_version` (see `store-live.ts`). */
-export const chatStoreVersion = 1
+export const chatStoreVersion = 2
 
 /** A SQLite file's schema version and tables, other than SQLite's own. */
 export interface SqliteFormat {
@@ -67,6 +67,14 @@ export type ChatSessionRecord = typeof ChatSessionRecord.Type
  */
 export type ChatRenameOutcome = "renamed" | "unchanged" | "title_changed" | "missing"
 
+/** A chat attachment's stored payload: binary bytes (images) and/or extracted text (documents/text files). */
+export interface StoredChatAttachment {
+  readonly id: AttachmentId
+  readonly mediaType: string
+  readonly bytes: Option.Option<Uint8Array>
+  readonly text: Option.Option<string>
+}
+
 /**
  * Every chat session's log and record, in `<storage root>/chats.sqlite`. A session's record is
  * created by the commit of its first message, in that commit's transaction, and deleted with its
@@ -80,6 +88,14 @@ export interface ChatStore {
    * `time.updated`, which cache the log (`committedRecord`).
    */
   readonly session: (id: SessionId) => EventStore<SessionEvent, ChatStoreError>
+  /** Stores attachment payloads for a session in one transaction. */
+  readonly saveAttachments: (id: SessionId, attachments: ReadonlyArray<StoredChatAttachment>) => Effect.Effect<void, ChatStoreError>
+  /** Deletes specific attachment payloads (e.g. if a message transaction is rejected after saving). */
+  readonly deleteAttachments: (id: SessionId, ids: ReadonlyArray<AttachmentId>) => Effect.Effect<void, ChatStoreError>
+  /** Reads a single stored attachment payload for a session, or none if absent. */
+  readonly readAttachment: (id: SessionId, attachmentId: AttachmentId) => Effect.Effect<Option.Option<StoredChatAttachment>, ChatStoreError>
+  /** Reads stored attachment payloads for a session by ID; absent IDs are omitted from the map. */
+  readonly readAttachments: (id: SessionId, ids: ReadonlyArray<AttachmentId>) => Effect.Effect<ReadonlyMap<AttachmentId, StoredChatAttachment>, ChatStoreError>
   /** The session's record, if it exists. */
   readonly record: (id: SessionId) => Effect.Effect<Option.Option<ChatSessionRecord>, ChatStoreError>
   /**

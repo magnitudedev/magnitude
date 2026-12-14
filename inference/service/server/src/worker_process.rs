@@ -6,6 +6,8 @@ use std::process::Command;
 
 use anyhow::Context;
 
+use crate::machine_budget::ThreadShare;
+
 /// The private subcommands the service executable runs as a contained child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerRole {
@@ -40,29 +42,18 @@ pub struct ContainedChild {
 }
 
 /// The process of a [`BlockingChild`]: killing it and waiting for it proves its retirement.
-#[cfg(unix)]
-pub type BlockingProcess = std::process::Child;
-#[cfg(windows)]
-pub type BlockingProcess = magnitude_service_utils::windows_process::OwnedWindowsChild;
+pub type BlockingProcess = magnitude_service_utils::worker_ipc::WorkerChildProcess;
 
-#[cfg(unix)]
-pub type BlockingStdin = std::process::ChildStdin;
-#[cfg(unix)]
-pub type BlockingStdout = std::process::ChildStdout;
-#[cfg(unix)]
-pub type BlockingStderr = std::process::ChildStderr;
-#[cfg(windows)]
 pub type BlockingStdin = std::fs::File;
-#[cfg(windows)]
-pub type BlockingStdout = std::fs::File;
-#[cfg(windows)]
+pub type BlockingIpcRead = std::fs::File;
 pub type BlockingStderr = std::fs::File;
 
-/// A contained child whose standard streams are blocking handles.
+/// A contained worker child whose binary IPC stream is a dedicated inherited pipe separate from
+/// stdout, and whose stdout is redirected into `stderr` diagnostics.
 pub struct BlockingChild {
     pub process: BlockingProcess,
     pub stdin: BlockingStdin,
-    pub stdout: BlockingStdout,
+    pub ipc_read: BlockingIpcRead,
     pub stderr: BlockingStderr,
 }
 
@@ -127,16 +118,19 @@ impl WorkerLauncher {
         })
     }
 
-    /// The role command with parent-lifetime protection and child telemetry disabled; the caller
+    /// The role command, run on `threads` (the child's share of the machine, its
+    /// `--threads`), with parent-lifetime protection and child telemetry disabled; the caller
     /// appends the role's own arguments.
-    pub fn command(&self, role: WorkerRole) -> anyhow::Result<Command> {
+    pub fn command(&self, role: WorkerRole, threads: ThreadShare) -> anyhow::Result<Command> {
         let mut command = Command::new(&self.executable);
         configure_parent_lifetime(&mut command)?;
         command
             .arg(role.subcommand())
+            .arg("--threads")
+            .arg(threads.get().to_string())
             .env("MAGNITUDE_OTEL", "0")
             // The engine's own reports stay on the stream the service keeps.
-            .env("RUST_LOG", "error,magnitude_engine=info,magnitude_executor=info,magnitude_scheduler=info")
+            .env("RUST_LOG", "error,magnitude_engine=info,magnitude_executor=info,magnitude_generation=info,magnitude_scheduler=info,seismic_vulkan=warn")
             .env_remove("MAGNITUDE_OTEL_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .env_remove("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
@@ -163,54 +157,26 @@ impl WorkerLauncher {
         }
     }
 
-    /// Spawn `command` (from [`Self::command`]) contained, with piped standard streams as
-    /// blocking handles, for a framed protocol driven from blocking threads.
+    /// Spawn `command` (from [`Self::command`]) contained, with a dedicated inherited IPC write
+    /// pipe (blocking handles) and stdout redirected to the diagnostic `stderr` pipe.
     pub fn spawn_blocking_io(&self, command: Command) -> anyhow::Result<BlockingChild> {
-        #[cfg(unix)]
-        {
-            use std::process::Stdio;
-            let mut command = command;
-            let mut process = command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("failed to spawn the contained child")?;
-            let stdin = process.stdin.take().context("contained child stdin missing")?;
-            let stdout = process
-                .stdout
-                .take()
-                .context("contained child stdout missing")?;
-            let stderr = process
-                .stderr
-                .take()
-                .context("contained child stderr missing")?;
-            Ok(BlockingChild {
-                process,
-                stdin,
-                stdout,
-                stderr,
-            })
-        }
-        #[cfg(windows)]
-        {
-            let mut process = self.spawn_owned(command)?;
-            let stdin = process.stdin.take().context("contained child stdin missing")?;
-            let stdout = process
-                .stdout
-                .take()
-                .context("contained child stdout missing")?;
-            let stderr = process
-                .stderr
-                .take()
-                .context("contained child stderr missing")?;
-            Ok(BlockingChild {
-                process,
-                stdin,
-                stdout,
-                stderr,
-            })
-        }
+        use magnitude_service_utils::worker_ipc::{
+            SpawnedWorkerChild, WorkerDiagnostics, spawn_worker_child,
+        };
+        let SpawnedWorkerChild {
+            process,
+            stdin,
+            ipc_read,
+            stderr,
+        } = spawn_worker_child(command, WorkerDiagnostics::Piped)
+            .context("failed to spawn the contained child")?;
+        let stderr = stderr.context("contained child stderr missing")?;
+        Ok(BlockingChild {
+            process,
+            stdin,
+            ipc_read,
+            stderr,
+        })
     }
 
     #[cfg(windows)]
@@ -241,6 +207,14 @@ impl WorkerLauncher {
 }
 
 #[cfg(unix)]
+fn core_limit_refused(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(unix)]
 fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let parent = std::process::id() as libc::pid_t;
@@ -253,7 +227,10 @@ fn configure_parent_lifetime(command: &mut Command) -> anyhow::Result<()> {
                 rlim_max: 0,
             };
             if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
+                let error = std::io::Error::last_os_error();
+                if !core_limit_refused(&error) {
+                    return Err(error);
+                }
             }
             // Linux PDEATHSIG follows the spawning thread, which may be a temporary
             // blocking-pool thread. The worker's process-parent watchdog owns lifetime.
@@ -306,17 +283,15 @@ pub fn install_parent_watchdog() -> anyhow::Result<()> {
         unsafe { libc::getppid() } == parent,
         "owning ICN exited during worker startup"
     );
-    std::thread::Builder::new()
-        .name("icn-worker-parent-watchdog".to_owned())
-        .spawn(move || {
-            loop {
-                if unsafe { libc::getppid() } != parent {
-                    unsafe { libc::_exit(91) };
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+    seismic::threads::spawn("icn-worker-parent-watchdog", move || {
+        loop {
+            if unsafe { libc::getppid() } != parent {
+                unsafe { libc::_exit(91) };
             }
-        })
-        .context("cannot start native worker parent watchdog")?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })
+    .context("cannot start native worker parent watchdog")?;
     Ok(())
 }
 
@@ -325,8 +300,8 @@ pub fn install_parent_watchdog() -> anyhow::Result<()> {
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
-        INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-        WaitForSingleObject,
+        GetCurrentProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
     };
     let parent: u32 = std::env::var("MAGNITUDE_ICN_PARENT_PID")
         .context("native worker has no owning ICN identity")?
@@ -360,18 +335,22 @@ pub fn install_parent_watchdog() -> anyhow::Result<()> {
         initial == WAIT_TIMEOUT,
         "owning ICN is not alive during worker startup"
     );
-    std::thread::Builder::new()
-        .name("icn-worker-parent-watchdog".to_owned())
-        .spawn(move || {
-            // SAFETY: the native thread owns the handle for its entire blocking wait.
-            let result = unsafe { WaitForSingleObject(owner.as_raw_handle(), INFINITE) };
-            if result != WAIT_OBJECT_0 {
-                eprintln!("ICN parent observation failed");
-            }
-            // Both parent loss and observation failure terminate before further worker work.
-            std::process::exit(91);
-        })
-        .context("cannot start native worker parent watchdog")?;
+    seismic::threads::spawn("icn-worker-parent-watchdog", move || {
+        // SAFETY: the native thread owns the handle for its entire blocking wait.
+        let result = unsafe { WaitForSingleObject(owner.as_raw_handle(), INFINITE) };
+        if result != WAIT_OBJECT_0 {
+            eprintln!("ICN parent observation failed");
+        }
+        // Both parent loss and observation failure terminate immediately without running
+        // CRT/DLL teardown (matching Unix `libc::_exit(91)`), so GPU/driver destructors
+        // cannot hang an orphaned worker.
+        // SAFETY: GetCurrentProcess returns a pseudo-handle valid for self-termination.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), 91);
+        }
+        std::process::abort();
+    })
+    .context("cannot start native worker parent watchdog")?;
     Ok(())
 }
 
@@ -381,6 +360,7 @@ mod tests {
     use std::fs;
 
     use super::{WorkerLauncher, WorkerRole};
+    use crate::machine_budget::{Duty, MachineBudget};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -483,14 +463,15 @@ mod tests {
     #[test]
     fn every_worker_role_uses_the_same_command_boundary() {
         let launcher = WorkerLauncher::current().expect("service executable");
+        let threads = MachineBudget::host().share(Duty::Background);
         for (role, expected_subcommand) in [(WorkerRole::Inference, "inference-worker")] {
-            let command = launcher.command(role).expect("worker command");
+            let command = launcher.command(role, threads).expect("worker command");
             assert_eq!(
                 command
                     .get_args()
                     .map(|argument| argument.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
-                vec![expected_subcommand]
+                vec![expected_subcommand.to_owned(), "--threads".to_owned(), threads.get().to_string()]
             );
             let parent = command
                 .get_envs()
@@ -508,6 +489,134 @@ mod tests {
                 assert!(creation.to_str().unwrap().parse::<u64>().unwrap() > 0);
             }
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn core_limit_refused_matches_sandbox_denials_only() {
+        for code in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::ENOSYS,
+            libc::EINVAL,
+            libc::EOPNOTSUPP,
+        ] {
+            assert!(super::core_limit_refused(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!super::core_limit_refused(&std::io::Error::from_raw_os_error(libc::EFAULT)));
+        assert!(!super::core_limit_refused(&std::io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    const SERVER_HOOK_FIXTURE_ENV: &str = "MAGNITUDE_TEST_SERVER_WORKER_HOOK_FIXTURE";
+
+    #[test]
+    fn server_worker_hook_fixture() {
+        use magnitude_engine::worker::protocol::{EngineBuild, HostMessage, WorkerMessage};
+        use magnitude_engine::worker::transport::{
+            MessageReceiver as _, MessageSender as _, Transport as _, inherited_worker_transport,
+        };
+        use std::io::Write as _;
+
+        if std::env::var(SERVER_HOOK_FIXTURE_ENV).as_deref() != Ok("1") {
+            return;
+        }
+        // Pollute stdout with exact issue #565 `b"Hook"` (0x6b6f6f48) bytes before opening IPC.
+        let _ = std::io::stdout().write_all(b"Hook DLL loaded into inference-worker\n");
+        println!("Hook println before IPC");
+        let _ = std::io::stdout().flush();
+
+        let (mut receiver, mut sender) = inherited_worker_transport()
+            .expect("contained server worker must receive dedicated IPC pipe")
+            .split();
+
+        let hello = receiver.receive().expect("receive host Hello");
+        assert!(matches!(hello, Some(HostMessage::Hello { .. })));
+
+        let _ = std::io::stdout().write_all(b"Hook mid-IPC stdout noise\n");
+        let _ = std::io::stdout().flush();
+        eprintln!("inference-worker stderr line");
+
+        sender
+            .send(WorkerMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send worker Hello");
+        sender
+            .send(WorkerMessage::Prepared)
+            .expect("send worker Prepared");
+        magnitude_service_utils::process::end(0);
+    }
+
+    #[test]
+    fn spawn_blocking_io_isolates_hook_stdout_into_stderr_diagnostics() {
+        use super::BlockingChild;
+        use magnitude_engine::worker::protocol::{EngineBuild, HostMessage, WorkerMessage};
+        use magnitude_engine::worker::transport::{
+            FramedTransport, MessageReceiver as _, MessageSender as _, Transport as _,
+        };
+        use std::io::{BufReader, Read as _};
+
+        let launcher = WorkerLauncher::current().expect("current test executable");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "worker_process::tests::server_worker_hook_fixture",
+                "--nocapture",
+            ])
+            .env(SERVER_HOOK_FIXTURE_ENV, "1");
+
+        #[cfg_attr(windows, allow(unused_mut))]
+        let BlockingChild {
+            mut process,
+            stdin,
+            ipc_read,
+            mut stderr,
+        } = launcher.spawn_blocking_io(command).expect("spawn worker");
+
+        let diag_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let (mut receiver, mut sender) =
+            FramedTransport::<_, _, WorkerMessage, HostMessage>::new(BufReader::new(ipc_read), stdin)
+                .split();
+
+        sender
+            .send(HostMessage::Hello {
+                build: EngineBuild::current(),
+            })
+            .expect("send host Hello");
+        assert!(matches!(
+            receiver.receive().expect("decode worker Hello without FrameTooLarge"),
+            Some(WorkerMessage::Hello { build }) if build == EngineBuild::current()
+        ));
+        assert!(matches!(
+            receiver.receive().expect("decode worker Prepared without FrameTooLarge"),
+            Some(WorkerMessage::Prepared)
+        ));
+        assert!(
+            receiver.receive().expect("clean EOF after worker exit").is_none(),
+            "expected immediate clean EOF after worker exit"
+        );
+
+        let status = process.wait().expect("wait for worker");
+        assert!(status.success(), "worker exited with {status}");
+
+        let diagnostics = diag_reader.join().unwrap();
+        assert!(
+            diagnostics.contains("Hook DLL loaded into inference-worker"),
+            "stdout Hook bytes must land in worker diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("Hook mid-IPC stdout noise"),
+            "mid-IPC stdout Hook bytes must land in worker diagnostics: {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.contains("inference-worker stderr line"),
+            "stderr must land in worker diagnostics: {diagnostics:?}"
+        );
     }
 }
 

@@ -10,4 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 seismic-lang.workspace = true
+seismic-native-library.workspace = true
 seismic-std.workspace = true
+seismic-threads.workspace = true
+
+[lints]
+workspace = true

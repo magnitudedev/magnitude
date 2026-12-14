@@ -32,7 +32,7 @@ const lifecycle = FSM.defineFSM({ ExchangeIntent, Committed, RestoreIntent, Rest
 export const MacUpdateRecoveryResult = Schema.Union(
   Schema.TaggedStruct("NoTransaction", {}),
   Schema.TaggedStruct("Installed", { version: Schema.String }),
-  Schema.TaggedStruct("Preserved", { version: Schema.String, reason: Schema.Literal("Interrupted", "Restored") }),
+  Schema.TaggedStruct("Preserved", { version: Schema.String, reason: Schema.Literal("Interrupted", "Restored", "PermissionDenied") }),
 )
 export type MacUpdateRecoveryResult = typeof MacUpdateRecoveryResult.Type
 export class MacUpdateRepairRequired extends Schema.TaggedError<MacUpdateRepairRequired>()("MacUpdateRepairRequired", {}) {

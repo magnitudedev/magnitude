@@ -11,11 +11,11 @@
 // GROUP / E neighbouring lanes.
 // ---------------------------------------------------------------------------
 
-#define ATTENTION_KEY_BITS (32 * ATTENTION_KEY_CODE_WORDS / ATTENTION_W)
-#define ATTENTION_VALUE_BITS (32 * ATTENTION_VALUE_CODE_WORDS / ATTENTION_W)
-// Columns per (scale, zero) pair: the codec's group (model-state
-// `AFFINE_GROUP`).
-#define ATTENTION_GROUP (2 * ATTENTION_W / ATTENTION_KEY_COEFFICIENTS)
+// The codec's geometry (attention.seismic's AFFINE_*): key and value code
+// bits, and the columns per (scale, zero) pair.
+#define ATTENTION_KEY_BITS SEISMIC_CONST_AFFINE_KEY_BITS
+#define ATTENTION_VALUE_BITS SEISMIC_CONST_AFFINE_VALUE_BITS
+#define ATTENTION_GROUP SEISMIC_CONST_AFFINE_GROUP
 
 template <uint B>
 struct lane_codes {
@@ -37,11 +37,17 @@ struct lane_codes {
     // This lane's codes of one vector's code row, shifted so its code i sits
     // at bits B * i of the (i * B / 32)-th word.
     static inline void load(device const uint *row, uint lane, thread uint (&w)[words]) {
-        if (bits == 64) {
+        if constexpr (bits == 128) {
+            const uint4 quad = *reinterpret_cast<device const uint4 *>(row + lane * 4);
+            w[0] = quad.x;
+            w[1] = quad.y;
+            w[2] = quad.z;
+            w[3] = quad.w;
+        } else if constexpr (bits == 64) {
             const uint2 pair = *reinterpret_cast<device const uint2 *>(row + lane * 2);
             w[0] = pair.x;
-            w[words - 1] = pair.y;
-        } else if (bits >= 32) {
+            w[1] = pair.y;
+        } else if constexpr (bits >= 32) {
             ATTENTION_UNROLL
             for (uint j = 0; j < words; ++j)
                 w[j] = row[lane * words + j];
@@ -83,14 +89,21 @@ struct lane_codes {
     }
 };
 
-// Encodes one vector held by a simdgroup (lane `lane` owns columns [lane * E,
-// lane * E + E)) with B-bit codes at `row` (its code row) and its group
-// coefficient pairs at `coefficients`: per group, zero = f16(min), scale =
-// f16((max - min) / L), code = min(L, u32(fma(x - zero, 1 / scale, 0.5))), 0
-// when scale is 0.
+// This lane's share of one vector's encoding: its codes, laid out as
+// `lane_codes::load` leaves them, and its group's (scale, zero) pair.
 template <uint B>
-inline void encode(thread const float (&x)[ATTENTION_E], device uint *row,
-    device half *coefficients, uint lane) {
+struct lane_encoding {
+    uint codes[lane_codes<B>::words];
+    half2 pair;
+};
+
+// The encoding of one vector held by a simdgroup (lane `lane` owns columns
+// [lane * E, lane * E + E)) with B-bit codes: per group, zero = f16(min),
+// scale = f16((max - min) / L), code = min(L, u32(fma(x - zero, 1 / scale,
+// 0.5))), 0 when scale is 0. The whole simdgroup calls it. It is the codec's
+// one encode: what `store` writes and what a fresh row is read as.
+template <uint B>
+inline lane_encoding<B> quantize(thread const float (&x)[ATTENTION_E]) {
     typedef lane_codes<B> codes;
     float low = x[0];
     float high = x[0];
@@ -105,36 +118,133 @@ inline void encode(thread const float (&x)[ATTENTION_E], device uint *row,
         low = metal::min(low, simd_shuffle_xor(low, ushort(offset)));
         high = metal::max(high, simd_shuffle_xor(high, ushort(offset)));
     }
+    lane_encoding<B> encoding;
     const half zero = half(low);
     const half scale = half((high - low) / float(codes::levels));
+    encoding.pair = half2(scale, zero);
     const float inverse = float(scale) > 0.0f ? 1.0f / float(scale) : 0.0f;
-    uint w[codes::words];
     ATTENTION_UNROLL
     for (uint j = 0; j < codes::words; ++j)
-        w[j] = 0u;
+        encoding.codes[j] = 0u;
     ATTENTION_UNROLL
     for (uint i = 0; i < ATTENTION_E; ++i) {
         const float t = metal::fma(x[i] - float(zero), inverse, 0.5f);
         const uint c = metal::min(uint(metal::max(t, 0.0f)), uint(codes::levels));
-        w[i * B / 32] |= c << ((i * B) % 32);
+        encoding.codes[i * B / 32] |= c << ((i * B) % 32);
     }
-    if (codes::bits >= 32) {
-        ATTENTION_UNROLL
-        for (uint j = 0; j < codes::words; ++j)
-            row[lane * codes::words + j] = w[j];
+    return encoding;
+}
+
+// The writable rows of a coefficient plane (F16 group pairs): its slab
+// address table, typed by its element.
+typedef slab::Table<element::F16> coefficient_plane;
+
+// Stores a vector's encoding at `row` (its code row) and its group pairs at
+// `coefficients`, through the coefficient plane's owner. The whole simdgroup
+// calls it.
+template <uint B>
+inline void store(lane_encoding<B> encoding, device uint *row, element::Out<element::F16> coefficients,
+    uint lane) {
+    typedef lane_codes<B> codes;
+    if constexpr (codes::bits >= 32) {
+        device uint *dst = row + lane * codes::words;
+        if constexpr (codes::words % 4 == 0) {
+            ATTENTION_UNROLL
+            for (uint j = 0; j < codes::words; j += 4)
+                *reinterpret_cast<device packed_uint4 *>(dst + j) =
+                    packed_uint4(encoding.codes[j], encoding.codes[j + 1], encoding.codes[j + 2], encoding.codes[j + 3]);
+        } else if constexpr (codes::words % 2 == 0) {
+            ATTENTION_UNROLL
+            for (uint j = 0; j < codes::words; j += 2)
+                *reinterpret_cast<device packed_uint2 *>(dst + j) =
+                    packed_uint2(encoding.codes[j], encoding.codes[j + 1]);
+        } else {
+            ATTENTION_UNROLL
+            for (uint j = 0; j < codes::words; ++j)
+                dst[j] = encoding.codes[j];
+        }
     } else {
         // 32 / bits neighbouring lanes share a word: join their parts.
-        constexpr uint sharing = codes::bits >= 32 ? 1 : 32 / codes::bits;
-        uint joined = w[0] << ((lane % sharing) * codes::bits);
+        constexpr uint sharing = 32 / codes::bits;
+        uint joined = encoding.codes[0] << ((lane % sharing) * codes::bits);
         ATTENTION_UNROLL
         for (uint offset = 1; offset < sharing; offset *= 2)
             joined |= simd_shuffle_xor(joined, ushort(offset));
         if (lane % sharing == 0)
             row[lane / sharing] = joined;
     }
-    if (lane % codes::pair_lanes == 0) {
-        coefficients[lane / codes::pair_lanes * 2] = scale;
-        coefficients[lane / codes::pair_lanes * 2 + 1] = zero;
+    if (lane % codes::pair_lanes == 0)
+        coefficients.put2(lane / codes::pair_lanes * 2, float(encoding.pair.x), float(encoding.pair.y));
+}
+
+// A fresh key (KEY) or value as history holds it: its prepared vector
+// rounded to the activation dtype, then encoded. The one encoding of a fresh
+// row: its append stores it and every read of the row takes it. The whole
+// simdgroup calls it.
+template <bool KEY>
+inline lane_encoding<KEY ? ATTENTION_KEY_BITS : ATTENTION_VALUE_BITS> held_encoding(
+    thread const float (&x)[ATTENTION_E]) {
+    float rounded[ATTENTION_E];
+    ATTENTION_UNROLL
+    for (uint i = 0; i < ATTENTION_E; ++i)
+        rounded[i] = activation::Act::round(x[i]);
+    return quantize<KEY ? ATTENTION_KEY_BITS : ATTENTION_VALUE_BITS>(rounded);
+}
+
+// Two codes (in the low bits of each half of `codes`) decoded to F16 with
+// their group's pair: the codes enter the mantissas of 1024 (0x6400, whose
+// F16 ulp is 1), so subtracting 1024 leaves them exact, and one fused F16
+// multiply-add applies (scale, zero) with a single rounding of code * scale
+// + zero. Every F16 read of an affine vector takes this value.
+inline half2 decode_pair(uint codes, half2 pair) {
+    const half2 exact = as_type<half2>(codes | 0x64006400u) - half2(1024.0h);
+    return metal::fma(exact, half2(pair.x), half2(pair.y));
+}
+
+// A code piece (16 bytes, `words`: 128 / B codes, within one group) decoded
+// with its group's `pair` to F16 (`decode_pair`), element pairs with the low
+// element in the low half. Every staged F16 tile of affine history, and
+// DIRECT's history reads, decode through it.
+template <uint B>
+inline void decode_piece(uint4 words, half2 pair, thread uint (&packed)[64 / B]) {
+    constexpr uint PER = 128 / B;
+    constexpr uint MASK = (1u << B) - 1u;
+    static_assert(ATTENTION_GROUP % PER == 0, "a code piece lies in one group");
+    ATTENTION_UNROLL
+    for (uint i = 0; i < PER; i += 2) {
+        const uint word = words[i * B / 32];
+        const uint shift = (i * B) % 32;
+        packed[i / 2] =
+            as_type<uint>(decode_pair(((word >> shift) & MASK) | (((word >> (shift + B)) & MASK) << 16), pair));
+    }
+}
+
+// Code piece c of one vector's code row `codes`, with its pairs at
+// `coefficients`, decoded (`decode_piece`). DIRECT reads history through it
+// and fresh rows through `held`, which decodes with the same `decode_pair`:
+// one F16 FMA, a single rounding of code * scale + zero, so a key reads the
+// same bits before and after its append.
+template <uint B>
+inline void read_piece(device const uint *codes, device const half *coefficients, uint c,
+    thread uint (&packed)[64 / B]) {
+    constexpr uint PER = 128 / B;
+    decode_piece<B>(*reinterpret_cast<device const uint4 *>(codes + c * 4),
+        *reinterpret_cast<device const half2 *>(coefficients + (c * PER / ATTENTION_GROUP) * 2), packed);
+}
+
+// This lane's columns of a vector's encoding, decoded (`decode_pair`).
+template <uint B>
+inline void decode(lane_encoding<B> encoding, thread float (&x)[ATTENTION_E]) {
+    typedef lane_codes<B> codes;
+    ATTENTION_UNROLL
+    for (uint i = 0; i < ATTENTION_E; i += 2) {
+        const uint low = (encoding.codes[i * B / 32] >> ((i * B) % 32)) & codes::levels;
+        const uint high = i + 1 < ATTENTION_E
+            ? (encoding.codes[(i + 1) * B / 32] >> (((i + 1) * B) % 32)) & codes::levels : 0u;
+        const half2 decoded = decode_pair(low | (high << 16), encoding.pair);
+        x[i] = float(decoded.x);
+        if (i + 1 < ATTENTION_E)
+            x[i + 1] = float(decoded.y);
     }
 }
 

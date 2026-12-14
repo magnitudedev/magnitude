@@ -1,7 +1,4 @@
 #define ATTENTION_AFFINE_HISTORY 1
-#define ATTENTION_KEY_CODE_WORDS SEISMIC_DIM_KC
-#define ATTENTION_VALUE_CODE_WORDS SEISMIC_DIM_VC
-#define ATTENTION_KEY_COEFFICIENTS SEISMIC_DIM_KP
 #define ATTENTION_QUERY_GROUP 1
 // State-only geometry: common helpers have no query or gate rows.
 // Ordered cache publication before causal target attention.
@@ -20,29 +17,19 @@
 #define ATTENTION_VALUE_NORM_BUFFER SEISMIC_PTR(SEISMIC_BUFFER_VALUE_NORM)
 // Both forms' shared code (an entry's includes expand once, whatever the
 // branch).
+#define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/attention/history.glsl"
 
 void attention_append_k8v4() {
-    const uint64_t item = uint64_t(gl_WorkGroupID.x) * 8ul + uint64_t(SEISMIC_SUBGROUP);
-    const uint64_t row = item / uint64_t(ATTENTION_KV);
-    const uint kv_head = uint(item % uint64_t(ATTENTION_KV));
-    const uint lane = SEISMIC_LANE;
-    if (!ATTENTION_FRESH || row >= SEISMIC_DIM_M) return;
-    const int destination = element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + row * 4ul);
-    if (destination < 0) return;
-    const attention_history h = attention_affine_history(SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_KEY_CODES),
-        SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_KEY_COEFFICIENTS), SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_VALUE_CODES),
-        SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_VALUE_COEFFICIENTS));
-    const uint64_t source = (row * uint64_t(ATTENTION_KV) + uint64_t(kv_head)) * uint64_t(ATTENTION_W);
-    const float epsilon = element_word_f32(SEISMIC_PARAM_EPSILON);
-    float x[ATTENTION_E];
-    attention_prepare(SEISMIC_PTR(SEISMIC_BUFFER_KEY) + source * uint64_t(ELEMENT_BYTES(ELEMENT_ACT)), ATTENTION_NORM,
-        SEISMIC_PTR(SEISMIC_BUFFER_KEY_NORM), SEISMIC_PTR(SEISMIC_BUFFER_COORDINATES) + row * 16ul,
-        SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_COMPONENTS), SEISMIC_PTR(SEISMIC_BUFFER_ROTARY_FREQUENCIES),
-        ATTENTION_AMPLITUDE_BUFFER, epsilon, lane, ATTENTION_KEY_ROUNDING, x);
-    [[unroll]] for (uint i = 0u; i < ATTENTION_E; ++i) x[i] = element_round(ELEMENT_ACT, x[i]);
-    history_append(h, true, destination, kv_head, lane, x);
-    attention_value(SEISMIC_PTR(SEISMIC_BUFFER_VALUE) + source * uint64_t(ELEMENT_BYTES(ELEMENT_ACT)),
-        ATTENTION_VALUE_NORM_BUFFER, epsilon, lane, x);
-    history_append(h, false, destination, kv_head, lane, x);
+    // Item (row, kv_head) of each of a group's 8 subgroups; one past the rows
+    // has no destination and appends nothing (`history_append_fresh`, row 0
+    // existing).
+    uint64_t row, head;
+    seismic_split_group(gl_WorkGroupID.x, 8u, SEISMIC_SUBGROUP, ATTENTION_KV, row, head);
+    const int destination = ATTENTION_FRESH && row < SEISMIC_DIM_M
+        ? element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_DESTINATIONS) + row * 4ul)
+        : -1;
+    history_append_fresh(attention_affine_history(SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_KEY_CODES),
+            SEISMIC_OUT_HISTORY_KEY_COEFFICIENTS, SEISMIC_PTR(SEISMIC_BUFFER_HISTORY_VALUE_CODES),
+            SEISMIC_OUT_HISTORY_VALUE_COEFFICIENTS), row, 0ul, uint(head), destination);
 }

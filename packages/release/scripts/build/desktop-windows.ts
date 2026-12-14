@@ -9,6 +9,7 @@ import { DesktopBuildFailed } from "./desktop"
 import { ReleaseArtifactSchema } from "../../src/contracts"
 import { sha256File } from "../../src/macos-app"
 import { windowsDesktopInstaller } from "../../src/targets"
+import { windowsCompanyName } from "./common"
 import { signWindowsCode, windowsSigning, windowsSigningScript } from "./windows-signing"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..")
@@ -20,7 +21,10 @@ export const WindowsPayloadPath = Schema.String.pipe(
   Schema.filter(validPayloadPath, { message: () => "Expected a relative Windows payload filename" }),
   Schema.brand("WindowsPayloadPath"),
 )
+export const WindowsHost = Schema.Literal("windows-arm64-msvc", "windows-x64-msvc")
+export type WindowsHost = typeof WindowsHost.Type
 export const WindowsInstallerInput = Schema.Struct({
+  host: Schema.optionalWith(WindowsHost, { default: () => "windows-x64-msvc" as const }),
   version: Schema.String.pipe(Schema.filter(value => valid(value) !== null && /^[0-9]/.test(value) && value.trim() === value, { message: () => "Expected a canonical release version" })),
   revision: Schema.Int.pipe(Schema.between(0, 65535)),
   files: Schema.NonEmptyArray(WindowsPayloadPath),
@@ -69,11 +73,13 @@ export const renderWindowsInstallationInventory = (input: typeof WindowsInstalle
 /** One validated file set governs extraction, removal and the installed inventory. */
 export const renderWindowsInstaller = (template: string, input: typeof WindowsInstallerInput.Encoded) => Effect.gen(function* () {
   const { options, files, directories, versionParts } = yield* prepareWindowsInstallerInput(input)
-  const prefix = `!define MAGNITUDE_VERSION "${quote(options.version)}"`
+  const company = windowsCompanyName()
+  const prefix = `!define MAGNITUDE_VERSION "${quote(options.version)}"\n!define MAGNITUDE_PUBLISHER "${quote(company)}"`
   const replacements: Record<string, string> = {
-    "@PAYLOAD_FILES@": files.map((file, index) => {
+    "@PAYLOAD_FILES@": files.map((file) => {
       const parent = file.includes("/") ? "\\" + file.slice(0, file.lastIndexOf("/")).replaceAll("/", "\\") : ""
-      return `  SetOutPath "$Stage${quote(parent)}"\n  IfErrors stageFailed\n  File "/oname=${quote(file.split("/").at(-1)!)}" "payload\\${String(index).padStart(6, "0")}.bin"\n  IfErrors stageFailed`
+      const relativeWindowsPath = file.replaceAll("/", "\\")
+      return `  SetOutPath "$Stage${quote(parent)}"\n  IfErrors stageFailed\n  File "/oname=${quote(file.split("/").at(-1)!)}" "payload\\${quote(relativeWindowsPath)}"\n  IfErrors stageFailed`
     }).join("\n"),
     "@REMOVE_FILES@": [...files, "resources/installation-files.txt"].map(file => remove(file, false)).join("\n"),
     "@REMOVE_DIRECTORIES@": [...directories].sort((a, b) => b.split("/").length - a.split("/").length || a.localeCompare(b)).map(directory => remove(directory, true)).join("\n"),
@@ -81,7 +87,17 @@ export const renderWindowsInstaller = (template: string, input: typeof WindowsIn
   for (const token of Object.keys(replacements)) {
     if (template.split(token).length !== 2) return yield* new DesktopBuildFailed({ message: `Installer template must contain exactly one ${token}` })
   }
-  const metadata = `VIProductVersion "${versionParts.join(".")}.${options.revision}"\nVIAddVersionKey "ProductName" "Magnitude"\nVIAddVersionKey "CompanyName" "Magnitude"\nVIAddVersionKey "FileDescription" "Magnitude Setup"\nVIAddVersionKey "FileVersion" "${quote(options.version)}"\nVIAddVersionKey "ProductVersion" "${quote(options.version)}"`
+  const metadata = [
+    `VIProductVersion "${versionParts.join(".")}.${options.revision}"`,
+    `VIAddVersionKey "ProductName" "Magnitude"`,
+    `VIAddVersionKey "CompanyName" "${quote(company)}"`,
+    `VIAddVersionKey "LegalCopyright" "Copyright (c) ${quote(company)}"`,
+    `VIAddVersionKey "FileDescription" "Magnitude Setup"`,
+    `VIAddVersionKey "InternalName" "Magnitude-setup"`,
+    `VIAddVersionKey "OriginalFilename" "${quote(windowsDesktopInstaller(options.host, options.version))}"`,
+    `VIAddVersionKey "FileVersion" "${quote(options.version)}"`,
+    `VIAddVersionKey "ProductVersion" "${quote(options.version)}"`,
+  ].join("\n")
   return `${prefix}\n${metadata}\n${template.replace(/@(?:PAYLOAD_FILES|REMOVE_FILES|REMOVE_DIRECTORIES)@/g, token => replacements[token]!)}`
 })
 
@@ -89,7 +105,10 @@ export const renderWindowsInstaller = (template: string, input: typeof WindowsIn
 export const buildWindowsDesktopInstaller = (options: {
   readonly app: string; readonly guard: string; readonly makensis: string
   readonly version: string; readonly revision: number; readonly output: string
+  readonly host?: WindowsHost
 }) => Effect.scoped(Effect.gen(function* () {
+  const host: WindowsHost = options.host ?? "windows-x64-msvc"
+  const targetArch = host === "windows-arm64-msvc" ? "arm64" : "x64"
   const fs = yield* FileSystem.FileSystem
   const stage = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-windows-installer-" })
   const source = yield* fs.realPath(resolve(options.app))
@@ -118,13 +137,27 @@ export const buildWindowsDesktopInstaller = (options: {
       !(new DataView(guard.buffer, guard.byteOffset, guard.byteLength).getUint16(pe + 22, true) & 0x2000)) {
     return yield* new DesktopBuildFailed({ message: "NSIS installer helper must be an x86 PE DLL" })
   }
-  for (const file of ["Magnitude.exe", "resources/magnitude-service.exe", "resources/magnitude.exe", "resources/magnitude-launcher.exe", "resources/desktop-host.node"]) {
-    yield* signWindowsCode(join(source, file))
+  const ownedBinaries = new Set([
+    "Magnitude.exe",
+    "resources/magnitude-service.exe",
+    "resources/magnitude.exe",
+    "resources/magnitude-launcher.exe",
+    "resources/desktop-host.node",
+  ])
+  for (const file of ownedBinaries) {
+    yield* signWindowsCode(join(source, ...file.split("/")))
+  }
+  // Sign every remaining PE binary bundled in the Electron app (ffmpeg.dll, dxcompiler.dll,
+  // libEGL.dll, libGLESv2.dll, vk_swiftshader.dll, vulkan-1.dll, etc.) while preserving valid
+  // upstream Microsoft signatures (d3dcompiler_47.dll, dxil.dll) so zero unsigned DLLs ship.
+  for (const file of files) {
+    if (ownedBinaries.has(file) || !/\.(?:exe|dll|node)$/i.test(file)) continue
+    yield* signWindowsCode(join(source, ...file.split("/")), { preserveVendorSignature: true })
   }
   const app = join(stage, "payload")
   files.sort()
-  for (const [index, file] of files.entries()) {
-    const destination = join(app, `${String(index).padStart(6, "0")}.bin`)
+  for (const file of files) {
+    const destination = join(app, ...file.split("/"))
     yield* fs.makeDirectory(dirname(destination), { recursive: true })
     yield* fs.copyFile(join(source, ...file.split("/")), destination)
   }
@@ -134,8 +167,8 @@ export const buildWindowsDesktopInstaller = (options: {
   const candidate = join(stage, "Magnitude-setup.exe")
   const template = yield* fs.readFileString(join(root, "packages/release/resources/windows/desktop.nsi"))
   yield* fs.copyFile(join(root, "packages/release/resources/windows/Magnitude.ico"), join(stage, "Magnitude.ico"))
-  const script = yield* renderWindowsInstaller(template, { version: options.version, revision: options.revision, files: files as [string, ...string[]] })
-  const inventory = yield* renderWindowsInstallationInventory({ version: options.version, revision: options.revision, files: files as [string, ...string[]] })
+  const script = yield* renderWindowsInstaller(template, { host, version: options.version, revision: options.revision, files: files as [string, ...string[]] })
+  const inventory = yield* renderWindowsInstallationInventory({ host, version: options.version, revision: options.revision, files: files as [string, ...string[]] })
   yield* fs.writeFile(join(stage, "installation-files.txt"), Buffer.from(`\uFEFF${inventory}`, "utf16le"))
   const scriptPath = join(stage, "desktop.nsi")
   const signed = (yield* windowsSigning).mode === "artifact-signing"
@@ -143,15 +176,15 @@ export const buildWindowsDesktopInstaller = (options: {
   yield* fs.writeFileString(scriptPath, script + (signed
     ? '\n!uninstfinalize \'pwsh.exe -NoProfile -ExecutionPolicy Bypass -File sign.ps1 -Path "%1"\' = 0\n'
     : ""))
-  const code = yield* Command.make(options.makensis, scriptPath).pipe(Command.workingDirectory(stage), Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode)
+  const code = yield* Command.make(options.makensis, `/DTARGET_ARCH=${targetArch}`, scriptPath).pipe(Command.workingDirectory(stage), Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode)
   if (code !== 0) return yield* new DesktopBuildFailed({ message: `Windows installer compilation exited ${code}` })
   if ((yield* fs.stat(candidate)).size === 0n) return yield* new DesktopBuildFailed({ message: "Windows installer compilation produced an empty artifact" })
   yield* signWindowsCode(candidate)
   yield* fs.makeDirectory(options.output, { recursive: true })
-  const output = resolve(options.output, windowsDesktopInstaller(options.version))
+  const output = resolve(options.output, windowsDesktopInstaller(host, options.version))
   yield* fs.copyFile(candidate, output)
   const artifact = yield* Schema.decodeUnknown(ReleaseArtifactSchema)({
-    id: "desktop-windows-x64-msvc", kind: "desktop", host: "windows-x64-msvc",
+    id: `desktop-${host}`, kind: "desktop", host,
     filename: basename(output), bytes: Number((yield* fs.stat(output)).size),
     sha256: yield* sha256File(output),
   })

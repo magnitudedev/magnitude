@@ -15,6 +15,7 @@ pub(crate) fn site_lines(
     layout: &BankLayout<Tensor>,
     tiers: Option<&[Vec<TierTensor>]>,
     sites: &[Option<crate::native::BankSite>],
+    expert_output_norms: &[Option<std::sync::Arc<[f32]>>],
     lines: std::sync::Arc<[crate::assessment::BankLines]>,
     machine: &super::Machine,
     cpu: &crate::assessment::StoredCpuSite,
@@ -26,14 +27,12 @@ pub(crate) fn site_lines(
         let (Placer::Tier, Some(tiers)) = (plan.placer(), tiers) else {
             return Err(format!("streamed layer {index}'s CPU site has no host tier to read"));
         };
-        sited.push((index, site_layer(plan, layout, index, tiers, site.form, pulse)?));
+        let output_norm = expert_output_norms.get(index).cloned().flatten();
+        sited.push((index, site_layer(plan, layout, index, tiers, site.form, output_norm, pulse)?));
     }
     // At the workers the job sized, where it has, within what the load's
     // reads leave: its lines are read wherever they are stored.
-    let threads = match cpu.workers {
-        Some(workers) => machine.at_most(workers)?,
-        None => machine.widest()?,
-    };
+    let threads = machine.site_pool(cpu.workers)?;
     let mut measured = lines.to_vec();
     for (index, _) in &sited {
         measured[*index].cpu = cpu.lines.get(index).copied();
@@ -50,6 +49,7 @@ fn site_layer(
     index: usize,
     tiers: &[Vec<TierTensor>],
     form: crate::native::SiteForm,
+    output_norm: Option<std::sync::Arc<[f32]>>,
     pulse: &super::exchange::Pulse,
 ) -> Result<super::SiteLayer, String> {
     use super::{SiteLayer, SiteRecords, SiteScales, SiteStorage, SiteTensors};
@@ -82,9 +82,17 @@ fn site_layer(
             })
             .transpose()
     };
-    let layer = &layout.layers[index];
-    let scales = SiteScales { gate: scales(&layer.expert_scales.gate.clone().flatten())?, up: scales(&layer.expert_scales.up)? };
-    let shape = super::SiteShape::of(&crate::assessment::CpuForm::of(&plan.binding(index)?, form))?;
+    let rep = plan.stack_representative(plan.stack_of(index));
+    let scales_layer = &layout.layers[rep];
+    let scales = SiteScales {
+        gate: scales(&scales_layer.expert_scales.gate.clone().flatten())?,
+        up: scales(&scales_layer.expert_scales.up)?,
+        output_norm,
+    };
+    let shape = super::SiteShape::of(
+        &crate::assessment::CpuForm::of(&plan.binding(index)?, form),
+        plan.layers()[index].input_basis,
+    )?;
     let storage = SiteStorage {
         table: sited.table.clone(),
         rows: sited.rows.clone(),

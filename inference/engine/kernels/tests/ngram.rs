@@ -75,7 +75,6 @@ fn values(random: &mut Random, count: usize, scale: f32) -> Vec<f32> {
 }
 
 fn interpret(
-    source: &str,
     entry: &str,
     norms: bool,
     tensors: Vec<seismic_lang::interp::TensorData>,
@@ -83,19 +82,13 @@ fn interpret(
     mutable: Option<usize>,
 ) -> (Vec<f32>, Option<Vec<f32>>) {
     use seismic_lang::{
-        checked::{SourceFile},
         entry::ElementBindings,
         failure::SourceTermination,
         interp::{Arg, Interpreter, OutcomeValue},
         registry,
         types::DType,
     };
-    let mut sources = seismic_std::sources();
-    sources.push(SourceFile {
-        path: "ngram.seismic".into(),
-        text: source.into(),
-    });
-    let module = crate::common::check(sources);
+    let module = crate::common::kernels();
     let elements = match norms {
         true => ElementBindings::new().bind("NW", registry::dense(DType::F32)),
         false => ElementBindings::new(),
@@ -198,7 +191,6 @@ impl GateCase {
     fn oracle(&self) -> Vec<f32> {
         let (m, s, h) = (self.rows, self.streams, self.hidden);
         interpret(
-            include_str!("../kernels/ngram.seismic"),
             "ngram_gate",
             true,
             vec![
@@ -218,6 +210,7 @@ impl GateCase {
     }
 
     fn native(&self, device: &Device) -> Vec<f32> {
+        let charges = seismic::Charges::tally(device);
         let (m, s, h) = (self.rows as u64, self.streams as u64, self.hidden as u64);
         let pr = self.form() as u64;
         let kernel = at_defaults(
@@ -227,7 +220,7 @@ impl GateCase {
         )
         .unwrap();
         let result = kernel
-            .call(ngram_gate::Args {
+            .call(&charges, ngram_gate::Args {
                 hidden: &tensor(device, Element::f32(), &[m, s, h], &self.x),
                 key: &tensor(device, Element::f32(), &[m, s, h], &self.key),
                 value: &tensor(device, Element::f32(), &[m, h], &self.value),
@@ -274,7 +267,6 @@ fn add_natives_match_the_portable_body() {
         let scales = values(&mut random, rows * 2 * streams, 1.0);
         let value = values(&mut random, rows * hidden, 1.5);
         let (oracle, _) = interpret(
-            include_str!("../kernels/ngram.seismic"),
             "ngram_add",
             false,
             vec![
@@ -287,10 +279,11 @@ fn add_natives_match_the_portable_body() {
         );
         let (m, s, h) = (rows as u64, streams as u64, hidden as u64);
         for device in devices() {
+            let charges = seismic::Charges::tally(&device);
             let backend = device.backend().as_str();
             let kernel = at_defaults(&device, ngram_add::native_entry(), &[("H", h), ("S", s)]).unwrap();
             let result = kernel
-                .call(ngram_add::Args {
+                .call(&charges, ngram_add::Args {
                     hidden: &tensor(&device, Element::f32(), &[m, s * h], &x),
                     scales: &tensor(&device, Element::f32(), &[m, 2 * s], &scales),
                     value: &tensor(&device, Element::f32(), &[m, h], &value),
@@ -344,6 +337,7 @@ fn product_gate_then_add_equal_the_reference_engram_at_v41s_shape() {
     }
     let (m, s, h) = (rows as u64, streams as u64, hidden as u64);
     for device in devices() {
+        let charges = seismic::Charges::tally(&device);
         let backend = device.backend().as_str();
         if backend == "vulkan" {
             continue;
@@ -357,7 +351,7 @@ fn product_gate_then_add_equal_the_reference_engram_at_v41s_shape() {
         let hidden_rows = tensor(&device, Element::f32(), &[m, s, h], &x);
         let value_rows = tensor(&device, Element::f32(), &[m, h], &value);
         let scales = gate
-            .call(ngram_gate::Args {
+            .call(&charges, ngram_gate::Args {
                 hidden: &hidden_rows,
                 key: &tensor(&device, Element::f32(), &[m, s, h], &key),
                 value: &value_rows,
@@ -375,7 +369,7 @@ fn product_gate_then_add_equal_the_reference_engram_at_v41s_shape() {
         check_close(&format!("{backend} engram gates at V4.1's shape"), &natives, &gates);
         let add = at_defaults(&device, ngram_add::native_entry(), &[("H", h), ("S", s)]).unwrap();
         let result = add
-            .call(ngram_add::Args {
+            .call(&charges, ngram_add::Args {
                 hidden: &tensor(&device, Element::f32(), &[m, s * h], &x),
                 scales: &scales,
                 value: &value_rows,
@@ -476,7 +470,6 @@ impl Case {
         };
         let count = self.slots.len();
         let (result, window) = interpret(
-            include_str!("../kernels/ngram.seismic"),
             "ngram_inject",
             true,
             vec![
@@ -505,6 +498,7 @@ impl Case {
     }
 
     fn native(&self, device: &Device, reuse: bool) -> Outcome {
+        let charges = seismic::Charges::tally(device);
         let mut bound = self.bind(device, reuse);
         let kernel = at_defaults(
             device,
@@ -512,7 +506,7 @@ impl Case {
             &self.geometry.statics(),
         )
         .unwrap();
-        let result = kernel.call(bound.args(self.slab_banks)).unwrap().value;
+        let result = kernel.call(&charges, bound.args(self.slab_banks)).unwrap().value;
         Outcome {
             result: read(&result),
             window: read(&bound.window),
@@ -944,19 +938,13 @@ impl RowsCase {
 
     fn oracle(&self) -> RowsOutcome {
         use seismic_lang::{
-            checked::{SourceFile},
             entry::ElementBindings,
             failure::SourceTermination,
             interp::{Arg, Interpreter, OutcomeValue, TensorData},
             reference_math::ReferenceScalar,
             types::DType,
         };
-        let mut sources = seismic_std::sources();
-        sources.push(SourceFile {
-            path: "ngram.seismic".into(),
-            text: include_str!("../kernels/ngram.seismic").into(),
-        });
-        let module = crate::common::check(sources);
+        let module = crate::common::kernels();
         let logical = module
             .entry(module.entry_named("ngram_rows").unwrap(), &ElementBindings::new())
             .unwrap();
@@ -1032,10 +1020,11 @@ impl RowsCase {
     }
 
     fn native(&self, device: &Device, reuse: bool) -> RowsOutcome {
+        let charges = seismic::Charges::tally(device);
         let rows = self.rows() as u64;
         let words = |values: &[u64]| {
             Tensor::from_host(
-                device,
+                &charges,
                 Element::u64(),
                 &[values.len() as u64],
                 &values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(),
@@ -1061,7 +1050,7 @@ impl RowsCase {
         let mut window = arenas.remove(0);
         let slots = SlotTensors::new(device, &self.slots, self.rows());
         let map = Tensor::from_host(
-            device,
+            &charges,
             Element::u32(),
             &[self.rule.map.len() as u64],
             &self.rule.map.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>(),
@@ -1075,7 +1064,7 @@ impl RowsCase {
         )
         .unwrap();
         let result = kernel
-            .call(ngram_rows::Args {
+            .call(&charges, ngram_rows::Args {
                 tokens: &ints(device, &[rows, 2], &self.tokens),
                 multipliers: &words(&self.rule.multipliers),
                 sizes: &words(&self.rule.sizes),
@@ -1271,7 +1260,116 @@ fn u64_tensors_round_trip() {
     let values = [0, 1, u64::from(u32::MAX) + 1, u64::MAX - 1, u64::MAX, 0x0123_4567_89ab_cdef];
     let bytes = values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
     for device in devices() {
-        let tensor = Tensor::from_host(&device, Element::u64(), &[values.len() as u64], &bytes).unwrap();
+        let tensor = Tensor::from_host(&seismic::Charges::tally(&device), Element::u64(), &[values.len() as u64], &bytes).unwrap();
         assert_eq!(tensor.read_to_host().unwrap(), bytes, "{}", device.backend().as_str());
+    }
+}
+
+/// Trailing power-of-two padded empty slots (`segments = [actual_rows, actual_rows]`,
+/// `previous = -1`, `following = -1`) leave outputs and windows bit-identical
+/// to an unpadded launch for both `ngram_rows` and `ngram_inject`.
+#[test]
+fn padded_empty_slots_match_unpadded_for_rows_and_inject() {
+    let slots = vec![slot(3, 3, 0, 1), slot(2, 1, 2, 3), slot(1, 1, 4, 5)];
+    let geometry = Geometry {
+        streams: 2,
+        hidden: 16,
+        taps: 3,
+        dilation: 1,
+        banks: 8,
+        tape: 4,
+    };
+    let inject_case = Case::new(geometry, 8, slots.clone(), 91);
+    let rule = RowRule::sample();
+    let tokens = sequence(6, &[1, 4], 92);
+    let rows_case = RowsCase::new(rule.clone(), 4, slots, &tokens, 0);
+    for device in devices() {
+        let backend = device.backend().as_str();
+        let charges = seismic::Charges::tally(&device);
+        // ngram_inject
+        let expected_inject = inject_case.native(&device, false);
+        let mut bound = inject_case.bind(&device, false);
+        bound.slots = SlotTensors::padded(&device, &inject_case.slots, inject_case.rows, 4);
+        let inject_kernel = at_defaults(
+            &device,
+            ngram_inject::native_entry_with(ngram_inject::Elements { NW: Element::f32() }),
+            &geometry.statics(),
+        )
+        .unwrap();
+        let result = inject_kernel
+            .call(&charges, bound.args(inject_case.slab_banks))
+            .unwrap()
+            .value;
+        let actual_result = read(&result);
+        let actual_window = read(&bound.window);
+        let active = 6 * geometry.channels();
+        assert!(
+            same_bits(&actual_result[..active], &expected_inject.result[..active])
+                && same_bits(&actual_window, &expected_inject.window),
+            "{backend}: ngram_inject padded-slot output or window differs"
+        );
+        // ngram_rows
+        let expected_rows = rows_case.native(&device, false);
+        let stored = rows_case.window.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>();
+        let (_slabs, mut arenas) = slab_arenas(
+            &device,
+            rows_case.banks,
+            rows_case.slab_banks,
+            &[Arena {
+                element: Element::u32(),
+                bank_shape: vec![rows_case.window_rows() as u64, 1],
+                values: &stored,
+            }],
+            false,
+        );
+        let mut window = arenas.remove(0);
+        let padded_slots = SlotTensors::padded(&device, &rows_case.slots, rows_case.rows(), 4);
+        let words = |values: &[u64]| {
+            Tensor::from_host(
+                &charges,
+                Element::u64(),
+                &[values.len() as u64],
+                &values.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let map = Tensor::from_host(
+            &charges,
+            Element::u32(),
+            &[rule.map.len() as u64],
+            &rule.map.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let boundary = rule.boundary.into_iter().collect::<Vec<_>>();
+        let rows_kernel = at_defaults(&device, ngram_rows::native_entry(), &rule.statics()).unwrap();
+        let rows_out = rows_kernel
+            .call(&charges, ngram_rows::Args {
+                tokens: &ints(&device, &[rows_case.rows() as u64, 2], &rows_case.tokens),
+                multipliers: &words(&rule.multipliers),
+                sizes: &words(&rule.sizes),
+                offsets: &words(&rule.offsets),
+                map: &map,
+                boundary: &ints(&device, &[boundary.len() as u64], &boundary),
+                segments: &padded_slots.segments,
+                stop: &padded_slots.stop,
+                previous_bank: &padded_slots.previous,
+                previous_tape: &padded_slots.previous_tape,
+                following_bank: &padded_slots.following,
+                window: &mut window,
+                fill: rule.fill,
+                slab_banks: rows_case.slab_banks as u32,
+            })
+            .unwrap()
+            .value;
+        assert_eq!(
+            rows_out.read_to_host().unwrap(),
+            expected_rows.rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            "{backend}: ngram_rows padded-slot rows differ"
+        );
+        assert_eq!(
+            window.read_to_host().unwrap(),
+            expected_rows.window.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            "{backend}: ngram_rows padded-slot window differs"
+        );
     }
 }

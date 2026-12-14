@@ -7,17 +7,37 @@
 // one query row of one head over the keys of its span (every row, or its
 // window), query head h reading key and value head h / G.
 
-use lib::core::activation;
+use lib::core::{activation, norm};
 use lib::vision::vision;
 
+#[inline(always)]
 fn vision_attention_prepare<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], shared: &mut [u8]) {
     let row = group[0] as usize;
     let (kv_heads, p) = (cx.dim_kv() as usize, cx.dim_p() as usize);
     let heads = kv_heads * cx.dim_g() as usize;
     let (w, slots) = (4 * p, heads + 2 * kv_heads);
     let epsilon = cx.arg_epsilon();
-    let coordinates = cx.arg_coordinates();
-    let coordinates = [coordinates.get([row, 0]), coordinates.get([row, 1])];
+    let log_base = cx.arg_log_base();
+    let half = 2 * p;
+    let mut stack_cos = [0.0f32; 128];
+    let mut stack_sin = [0.0f32; 128];
+    let mut heap_cos = Vec::new();
+    let mut heap_sin = Vec::new();
+    let turns: Option<(&[f32], &[f32])> = if log_base != 0.0 {
+        let coordinates = cx.arg_coordinates();
+        let coordinates = [coordinates.get([row, 0]), coordinates.get([row, 1])];
+        if half <= stack_cos.len() {
+            vision::rotate_turns(coordinates, p, log_base, &mut stack_cos[..half], &mut stack_sin[..half]);
+            Some((&stack_cos[..half], &stack_sin[..half]))
+        } else {
+            heap_cos.resize(half, 0.0);
+            heap_sin.resize(half, 0.0);
+            vision::rotate_turns(coordinates, p, log_base, heap_cos.as_mut_slice(), heap_sin.as_mut_slice());
+            Some((heap_cos.as_slice(), heap_sin.as_slice()))
+        }
+    } else {
+        None
+    };
     let source = seismic::cpu::tensor::floats(shared, w);
     // SAFETY: each work item writes its own row of the scratch.
     let operands = unsafe { cx.scratch_operands().slice_mut::<f32>(4 * row * slots * w, slots * w) };
@@ -29,12 +49,12 @@ fn vision_attention_prepare<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
         for (head, target) in targets.chunks_exact_mut(w).enumerate() {
             seismic::cpu::tensor::widen_row::<E::A>(operand.row([row, head, 0]), source);
             if cx.dim_nq() == 1 {
-                vision::norm(source, false, Some(norm.row([0, 0])), None, epsilon, target);
+                norm::row(source, false, Some(norm.row([0, 0])), None, epsilon, target);
             } else {
                 target.copy_from_slice(source);
             }
-            if cx.arg_log_base() != 0.0 {
-                vision::rotate::<E::A>(target, coordinates, p, cx.arg_log_base());
+            if let Some((cosines, sines)) = turns {
+                vision::rotate_with_turns::<E::A>(target, p, cosines, sines);
             } else {
                 for element in target.iter_mut() {
                     *element = activation::publish::<E::A>(*element);
@@ -45,7 +65,7 @@ fn vision_attention_prepare<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
     for (head, value) in values.chunks_exact_mut(w).enumerate() {
         seismic::cpu::tensor::widen_row::<E::A>(cx.arg_value().row([row, head, 0]), source);
         if cx.dim_nv() == 1 {
-            vision::norm(source, false, Some(cx.arg_value_norm().row([0, 0])), None, epsilon, value);
+            norm::row(source, false, Some(cx.arg_value_norm().row([0, 0])), None, epsilon, value);
             for element in value.iter_mut() {
                 *element = activation::publish::<E::A>(*element);
             }
@@ -55,6 +75,7 @@ fn vision_attention_prepare<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, gro
     }
 }
 
+#[inline(always)]
 fn vision_attention_attend<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], shared: &mut [u8]) {
     let (row, head) = (group[0] as usize, group[1] as usize);
     let (m, kv_heads, grouped, p) =
@@ -84,8 +105,8 @@ fn vision_attention_attend<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, grou
     );
     let result = cx.result_0();
     // SAFETY: each work item writes its own head of its own row.
-    let out = unsafe { result.span_mut([row, head, 0], w) };
+    let mut out = unsafe { result.span_mut([row, head, 0], w) };
     for (target, value) in out.iter_mut().zip(attended.iter()) {
-        *target = E::A::narrow(*value);
+        target.set(*value);
     }
 }

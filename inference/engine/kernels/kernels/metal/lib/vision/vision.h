@@ -15,25 +15,20 @@
 
 #include "../core/activation.h"
 #include "../projection/projection.h"
+#include "../core/norm.h"
 #include "../core/reduce.h"
 
 namespace vision {
-
-// The projection packet of a dense weight representation kind (0 = f32,
-// 1 = bf16, 2 = f16).
-template <int KIND> struct dense_packet;
-template <> struct dense_packet<0> { typedef packets::Dense<element::F32> type; };
-template <> struct dense_packet<1> { typedef packets::Dense<element::Bf16> type; };
-template <> struct dense_packet<2> { typedef packets::Dense<element::F16> type; };
 
 // GEMM tiles of every vision projection.
 constant constexpr uint TILE_M = 64;
 constant constexpr uint TILE_N = 64;
 
-// Rows of dense weight `base` ([N, K] row-major, `stride` elements per row).
-template <typename W>
-inline projection::Weights<W> weight(device const uchar *base, ulong stride, uint bytes, uint k) {
-    return projection::Weights<W>{base, packets::Rows16{stride * bytes, 0, 0, 0, 0, 1, 0}, k, nullptr};
+// Rows of dense weight `base` ([N, K] row-major in element E, `stride`
+// elements per row).
+template <typename E>
+inline projection::Weights<packets::Dense<E>> weight(device const uchar *base, ulong stride, uint k) {
+    return projection::Weights<packets::Dense<E>>{{base, PACKETS_ROWS16_DENSE(E, stride), k}, nullptr};
 }
 
 // ---------------------------------------------------------------------------
@@ -82,16 +77,29 @@ inline float activate(int code, float value) {
                      : silu(value);
 }
 
+// Vectorized loads for dense operands (any element alignment via packed vectors).
+template <typename E>
+inline float2 load2(device const uchar *base, ulong index) {
+    const auto raw = *reinterpret_cast<device const typename E::packed2 *>(
+        reinterpret_cast<device const typename E::storage *>(base) + index);
+    return float2(E::load(raw[0]), E::load(raw[1]));
+}
+
+template <typename E>
+inline float4 load4(device const uchar *base, ulong index) {
+    return E::load4(reinterpret_cast<device const typename E::storage *>(base) + index);
+}
+
 // ---------------------------------------------------------------------------
 // The `vision_linear` epilogue. `store(m, n, acc)` receives the F32 product
 // of output (m, n); the projection is acc, plus bias[n] when BIAS, clamped to
 // [minimum, maximum] when CLAMP. With `activation` nonzero
-// y = Y(act(round_A(projection))); with GATE y = Y(round_A(projection) ·
-// gate[m, n]); otherwise y = Y(projection), plus the F32 residual row when
+// y = Y(act(projection)), rounded once, as published; with GATE
+// y = Y(projection · gate[m, n]), rounded once; otherwise y = Y(projection), plus the F32 residual row when
 // RESIDUAL.
 template <typename A, typename B, typename Y, bool BIAS, bool RESIDUAL, bool GATE, bool CLAMP>
 struct output_linear {
-    device uchar *y;
+    element::Out<Y> y;
     ulong stride;
     device const uchar *bias;
     device const float *residual;
@@ -103,61 +111,131 @@ struct output_linear {
     int activation;
     void store(uint m, uint n, float value) const {
         float projected = value;
-        if (BIAS)
+        if constexpr (BIAS)
             projected = value + element::at<B>(bias, n);
-        if (CLAMP)
+        if constexpr (CLAMP)
             projected = metal::min(metal::max(projected, minimum), maximum);
         float published = projected;
         if (activation != 0)
-            published = activate(activation, A::round(projected));
-        else if (GATE)
-            published = A::round(projected) * element::at<A>(gate, ulong(m) * gate_stride + n);
-        else if (RESIDUAL)
+            published = activate(activation, projected);
+        else if constexpr (GATE)
+            published = projected * element::at<A>(gate, ulong(m) * gate_stride + n);
+        else if constexpr (RESIDUAL)
             published = residual[ulong(m) * residual_stride + n] + projected;
-        element::put<Y>(y, ulong(m) * stride + n, published);
+        y.put(ulong(m) * stride + n, published);
     }
     void store2(uint m, uint n, float first, float second) const {
-        store(m, n, first);
-        store(m, n + 1u, second);
+        float2 projected(first, second);
+        if constexpr (BIAS)
+            projected = projected + load2<B>(bias, n);
+        if constexpr (CLAMP)
+            projected = metal::min(metal::max(projected, minimum), maximum);
+        float2 published = projected;
+        if (activation != 0) {
+            published = float2(activate(activation, projected.x), activate(activation, projected.y));
+        } else if constexpr (GATE) {
+            published = projected * load2<A>(gate, ulong(m) * gate_stride + n);
+        } else if constexpr (RESIDUAL) {
+            const float2 res = float2(*reinterpret_cast<device const packed_float2 *>(
+                residual + ulong(m) * residual_stride + n));
+            published = res + projected;
+        }
+        y.put2(ulong(m) * stride + n, published.x, published.y);
     }
 };
 
 // ---------------------------------------------------------------------------
-// Norm of one F32 row of `width` values (THREADS threads): two-pass F32
-// statistics, centered (a layer norm) or not (the mean taken as 0, a
-// root-mean-square norm), out = Y(centered * inverse [* weight] [+ bias]).
+// Norm of one F32 row of `width` values (THREADS threads): `norm`'s
+// two-pass statistics, centered (a layer norm) or not (the mean taken as 0, a
+// root-mean-square norm), out = Y(act(centered * inverse [* weight] [+ bias])), `act` the
+// activation of `vision_linear`'s codes when `activation` is nonzero.
 // `partials` holds THREADS / 32 floats.
 template <uint THREADS, typename Y, typename WN, typename BN, bool WEIGHT, bool BIAS>
-inline void norm(device const float *row, device uchar *out, ulong stride, device const uchar *weight,
-    device const uchar *bias, uint width, bool centered, float epsilon, threadgroup float *partials,
-    uint thread_index, uint sg, uint lane) {
+inline void norm(device const float *row, element::Out<Y> out, ulong stride, device const uchar *weight,
+    device const uchar *bias, uint width, bool centered, float epsilon, int activation,
+    threadgroup float *partials, uint thread_index, uint sg, uint lane) {
+    constexpr uint CACHE_VECS = 2;
+    const uint vec_count = width / 4;
+    const uint tail_start = vec_count * 4;
+    float4 cached[CACHE_VECS];
     float mean = 0.0f;
+    float4 sq4 = float4(0.0f);
     if (centered) {
-        float sum = 0.0f;
-        for (uint i = thread_index; i < width; i += THREADS)
-            sum += row[i];
-        mean = reduce::group_sum<THREADS / 32>(sum, partials, sg, lane) / float(width);
+        float4 sum4 = float4(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (uint slot = 0; slot < CACHE_VECS; ++slot) {
+            const uint v = thread_index + slot * THREADS;
+            if (v < vec_count) {
+                const float4 x = float4(*reinterpret_cast<device const packed_float4 *>(row + v * 4));
+                cached[slot] = x;
+                sum4 += x;
+            }
+        }
+        for (uint v = thread_index + CACHE_VECS * THREADS; v < vec_count; v += THREADS)
+            sum4 += float4(*reinterpret_cast<device const packed_float4 *>(row + v * 4));
+        float sum = row_norm::sum4(sum4);
+        if (tail_start + thread_index < width)
+            sum += row[tail_start + thread_index];
+        mean = row_norm::mean(reduce::group_sum<THREADS / 32>(sum, partials, sg, lane), width);
+        _Pragma("clang loop unroll(full)")
+        for (uint slot = 0; slot < CACHE_VECS; ++slot) {
+            const uint v = thread_index + slot * THREADS;
+            if (v < vec_count)
+                sq4 = row_norm::square4(cached[slot] - mean, sq4);
+        }
+    } else {
+        _Pragma("clang loop unroll(full)")
+        for (uint slot = 0; slot < CACHE_VECS; ++slot) {
+            const uint v = thread_index + slot * THREADS;
+            if (v < vec_count) {
+                const float4 x = float4(*reinterpret_cast<device const packed_float4 *>(row + v * 4));
+                cached[slot] = x;
+                sq4 = row_norm::square4(x, sq4);
+            }
+        }
     }
-    float squares = 0.0f;
-    for (uint i = thread_index; i < width; i += THREADS) {
-        const float value = row[i] - mean;
-        squares = metal::fma(value, value, squares);
+    for (uint v = thread_index + CACHE_VECS * THREADS; v < vec_count; v += THREADS) {
+        const float4 x = float4(*reinterpret_cast<device const packed_float4 *>(row + v * 4));
+        sq4 = row_norm::square4(x - mean, sq4);
     }
-    const float inverse =
-        metal::rsqrt(reduce::group_sum<THREADS / 32>(squares, partials, sg, lane) / float(width) + epsilon);
-    // One expression per form: the compiler contracts a product and a sum
-    // only within an expression.
-    for (uint i = thread_index; i < width; i += THREADS) {
-        float value;
-        if (WEIGHT && BIAS)
-            value = (row[i] - mean) * inverse * element::at<WN>(weight, i) + element::at<BN>(bias, i);
-        else if (WEIGHT)
-            value = (row[i] - mean) * inverse * element::at<WN>(weight, i);
-        else if (BIAS)
-            value = (row[i] - mean) * inverse + element::at<BN>(bias, i);
-        else
-            value = (row[i] - mean) * inverse;
-        element::put<Y>(out, ulong(i) * stride, value);
+    float squares = row_norm::sum4(sq4);
+    if (tail_start + thread_index < width)
+        squares = row_norm::square(row[tail_start + thread_index] - mean, squares);
+    const float inverse = row_norm::inverse(reduce::group_sum<THREADS / 32>(squares, partials, sg, lane), width, epsilon);
+    auto publish4 = [&](uint base, float4 x) {
+        float4 w = float4(0.0f);
+        if constexpr (WEIGHT)
+            w = load4<WN>(weight, base);
+        float4 b = float4(0.0f);
+        if constexpr (BIAS)
+            b = load4<BN>(bias, base);
+        float4 out4 = row_norm::apply4<WEIGHT, BIAS>(x - mean, inverse, w, b);
+        if (activation != 0)
+            out4 = float4(activate(activation, out4.x), activate(activation, out4.y),
+                activate(activation, out4.z), activate(activation, out4.w));
+        if (stride == 1) {
+            out.put4(base, out4);
+        } else {
+            out.put(ulong(base + 0) * stride, out4.x);
+            out.put(ulong(base + 1) * stride, out4.y);
+            out.put(ulong(base + 2) * stride, out4.z);
+            out.put(ulong(base + 3) * stride, out4.w);
+        }
+    };
+    _Pragma("clang loop unroll(full)")
+    for (uint slot = 0; slot < CACHE_VECS; ++slot) {
+        const uint v = thread_index + slot * THREADS;
+        if (v < vec_count)
+            publish4(v * 4, cached[slot]);
+    }
+    for (uint v = thread_index + CACHE_VECS * THREADS; v < vec_count; v += THREADS)
+        publish4(v * 4, float4(*reinterpret_cast<device const packed_float4 *>(row + v * 4)));
+    if (tail_start + thread_index < width) {
+        const uint i = tail_start + thread_index;
+        const float w = WEIGHT ? element::at<WN>(weight, i) : 0.0f;
+        const float b = BIAS ? element::at<BN>(bias, i) : 0.0f;
+        const float normalized = row_norm::apply<WEIGHT, BIAS>(row[i] - mean, inverse, w, b);
+        out.put(ulong(i) * stride, activation != 0 ? activate(activation, normalized) : normalized);
     }
 }
 
@@ -189,18 +267,20 @@ inline void prepare_head(device const typename A::storage *source, device typena
         const float x = A::load(source[i]);
         return normed ? (norm ? x * inverse * norm[i] : x * inverse) : x;
     };
-    for (uint i = lane; i < W; i += 32) {
-        const float x = value(i);
-        float published = x;
-        if (rotated) {
-            const uint pair = i % (2 * P);
-            const float frequency = metal::precise::exp(-log_base * float(pair % P) / float(P));
-            const float angle = float(coordinates[pair / P]) * frequency;
-            const float c = metal::precise::cos(angle), s = metal::precise::sin(angle);
-            const float partner = value(i < 2 * P ? i + 2 * P : i - 2 * P);
-            published = i < 2 * P ? x * c - partner * s : x * c + partner * s;
+    if (rotated) {
+        for (uint i = lane; i < 2 * P; i += 32) {
+            const float x = value(i);
+            const float y = value(i + 2 * P);
+            const float frequency = metal::precise::exp(-log_base * float(i % P) / float(P));
+            const float angle = float(coordinates[i / P]) * frequency;
+            float c;
+            const float s = metal::precise::sincos(angle, c);
+            target[i] = A::store(x * c - y * s);
+            target[i + 2 * P] = A::store(y * c + x * s);
         }
-        target[i] = A::store(published);
+    } else {
+        for (uint i = lane; i < W; i += 32)
+            target[i] = A::store(value(i));
     }
     for (uint i = W + lane; i < WP; i += 32)
         target[i] = A::store(0.0f);
@@ -242,10 +322,35 @@ inline void attend_stage(threadgroup S *staged, device const S *qkv, ulong row_s
     }
 }
 
-template <typename S, uint W, uint WP>
-inline void attend(device const S *qkv, device S *out, uint rows, uint heads, uint group, float scale,
-    device const int *spans, threadgroup S *keys, threadgroup S *values, threadgroup uint *bounds, uint tile,
-    uint head, uint thread_index, uint simd, uint lane) {
+// Parallel simdgroup reduction of the union [low, high) of ATTEND_ROWS row spans.
+inline void reduce_span_bounds(device const int *spans, uint tile_first, uint rows,
+    threadgroup uint *bounds, uint simd, uint lane) {
+    if (simd == 0) {
+        uint low = rows, high = 0;
+        for (uint offset = lane; offset < ATTEND_ROWS; offset += 32) {
+            const uint r = tile_first + offset;
+            if (r < rows) {
+                const int2 s = int2(*reinterpret_cast<device const packed_int2 *>(spans + r * 2));
+                low = metal::min(low, uint(s.x));
+                high = metal::max(high, uint(s.y));
+            }
+        }
+        low = simd_min(low);
+        high = simd_max(high);
+        if (lane == 0) {
+            bounds[0] = low;
+            bounds[1] = high;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <typename A, uint W, uint WP>
+inline void attend(device const typename A::native *qkv, element::Out<A> out, uint rows, uint heads, uint group,
+    float scale, device const int *spans, threadgroup typename A::native *keys,
+    threadgroup typename A::native *values, threadgroup uint *bounds, uint tile, uint head, uint thread_index,
+    uint simd, uint lane) {
+    typedef typename A::native S;
     constexpr uint THREADS = ATTEND_ROWS * 4;
     constexpr uint PITCH = attend_pitch<WP>();
     constexpr uint DB = WP / 8;
@@ -270,16 +375,7 @@ inline void attend(device const S *qkv, device S *out, uint rows, uint heads, ui
         const uint span_row = metal::min(first_row + fm, rows - 1);
         row_first = uint(spans[span_row * 2]);
         row_end = uint(spans[span_row * 2 + 1]);
-        if (thread_index == 0) {
-            uint low = rows, high = 0;
-            for (uint r = tile * ATTEND_ROWS; r < metal::min(tile * ATTEND_ROWS + ATTEND_ROWS, rows); ++r) {
-                low = metal::min(low, uint(spans[r * 2]));
-                high = metal::max(high, uint(spans[r * 2 + 1]));
-            }
-            bounds[0] = low;
-            bounds[1] = high;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        reduce_span_bounds(spans, tile * ATTEND_ROWS, rows, bounds, simd, lane);
         walk_first = bounds[0];
         walk_end = bounds[1];
     }
@@ -360,8 +456,8 @@ inline void attend(device const S *qkv, device S *out, uint rows, uint heads, ui
     for (uint d = 0; d < DB; ++d)
         for (uint e = 0; e < 2; ++e)
             if (d * 8 + fn + e < W)
-                out[ulong(row) * heads * W + ulong(head) * W + d * 8 + fn + e] =
-                    S(output[d].thread_elements()[e] * inverse);
+                out.put(ulong(row) * heads * W + ulong(head) * W + d * 8 + fn + e,
+                    output[d].thread_elements()[e] * inverse);
 }
 
 #if SEISMIC_HAS_TENSOR_OPS
@@ -391,10 +487,12 @@ inline void attend_load_rows(threadgroup float *published, uint lane, float valu
     simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-template <typename S, uint W, uint WP>
-inline void attend_tensor(device const S *qkv, device S *out, uint rows, uint heads, uint group, float scale,
-    device const int *spans, threadgroup S *keys, threadgroup S *values, threadgroup uint *bounds,
-    threadgroup float *slots, uint tile, uint head, uint thread_index, uint simd, uint lane) {
+template <typename A, uint W, uint WP>
+inline void attend_tensor(device const typename A::native *qkv, element::Out<A> out, uint rows, uint heads,
+    uint group, float scale, device const int *spans, threadgroup typename A::native *keys,
+    threadgroup typename A::native *values, threadgroup uint *bounds, threadgroup float *slots, uint tile,
+    uint head, uint thread_index, uint simd, uint lane) {
+    typedef typename A::native S;
     constexpr uint THREADS = ATTEND_ROWS * 4;
     constexpr uint ROWS = ATTEND_TENSOR_ROWS;
     constexpr uint KEYS = ATTEND_KEYS;
@@ -438,16 +536,7 @@ inline void attend_tensor(device const S *qkv, device S *out, uint rows, uint he
         const uint span_row = metal::min(first_row + row, rows - 1);
         row_first = uint(spans[span_row * 2]);
         row_end = uint(spans[span_row * 2 + 1]);
-        if (thread_index == 0) {
-            uint low = rows, high = 0;
-            for (uint r = tile * ATTEND_ROWS; r < metal::min(tile * ATTEND_ROWS + ATTEND_ROWS, rows); ++r) {
-                low = metal::min(low, uint(spans[r * 2]));
-                high = metal::max(high, uint(spans[r * 2 + 1]));
-            }
-            bounds[0] = low;
-            bounds[1] = high;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        reduce_span_bounds(spans, tile * ATTEND_ROWS, rows, bounds, simd, lane);
         walk_first = bounds[0];
         walk_end = bounds[1];
     }
@@ -527,8 +616,8 @@ inline void attend_tensor(device const S *qkv, device S *out, uint rows, uint he
         const uint out_row = first_row + index[1];
         const uint column = index[0];
         if (out_row < rows && column < W)
-            out[ulong(out_row) * heads * W + ulong(head) * W + column] =
-                S(output[i] * *output_rows.map_iterator(output.get_iterator(i)));
+            out.put(ulong(out_row) * heads * W + ulong(head) * W + column,
+                output[i] * *output_rows.map_iterator(output.get_iterator(i)));
     }
 }
 #endif

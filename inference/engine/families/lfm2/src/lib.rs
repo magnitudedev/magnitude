@@ -21,14 +21,15 @@ use magnitude_artifacts::{
 };
 use magnitude_family_common::{rotary, Metadata, Tensors};
 use magnitude_family_contracts::{
-    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, Block, Decoder,
+    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
+    Block, Decoder,
     DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExpertSelection, FamilyId,
     FeedForwardUp, GateFunction, GateGranularity, HeadNorm, HistoryRows, HistorySource,
-    ImportTransform, InputNorm, InputSemantics, MediaRowAttention, ModelDefinition,
+    InputNorm, InputSemantics, MediaRowAttention, ModelDefinition,
     ProjectedRows, RowProducer, RowRounding, TokenDomain,
-    Operator, OutputForm, OutputProjection, QueryProjection, ResidualForm, RmsNorm,
+    Operator, OutputForm, OutputProjection, QueryKeys, QueryProjection, ResidualForm, RmsNorm,
     Rotary, RouteNormalization, RoutedFfn, Router,
-    RouterInput, RowRange, ScoreFunction, ShortConv, Sublayer, ValueNorm, ValueSource,
+    RouterInput, ScoreFunction, ShortConv, Sublayer, ValueNorm, ValueSource,
     WeightDescriptor,
 };
 
@@ -46,69 +47,6 @@ impl Architecture {
             Self::Dense => "lfm2",
             Self::Routed => "lfm2moe",
             Self::Lfm3 => "lfm3",
-        }
-    }
-
-    /// Every metadata key under the architecture prefix this interpretation
-    /// understands. Any other key may change the forward pass (sliding
-    /// windows, rope scaling, expert weight scales), so it is rejected rather
-    /// than ignored.
-    const fn metadata_keys(self) -> &'static [&'static str] {
-        const DENSE: &[&str] = &[
-            "block_count",
-            "context_length",
-            "embedding_length",
-            "feed_forward_length",
-            "vocab_size",
-            "attention.head_count",
-            "attention.head_count_kv",
-            "attention.key_length",
-            "attention.value_length",
-            "attention.layer_norm_rms_epsilon",
-            "rope.freq_base",
-            "shortconv.l_cache",
-        ];
-        const ROUTED: &[&str] = &[
-            "block_count",
-            "context_length",
-            "embedding_length",
-            "feed_forward_length",
-            "vocab_size",
-            "attention.head_count",
-            "attention.head_count_kv",
-            "attention.key_length",
-            "attention.value_length",
-            "attention.layer_norm_rms_epsilon",
-            "rope.freq_base",
-            "shortconv.l_cache",
-            "expert_count",
-            "expert_used_count",
-            "expert_feed_forward_length",
-            "expert_gating_func",
-            "leading_dense_block_count",
-        ];
-        const LFM3: &[&str] = &[
-            "block_count",
-            "context_length",
-            "embedding_length",
-            "feed_forward_length",
-            "vocab_size",
-            "attention.head_count",
-            "attention.head_count_kv",
-            "attention.key_length",
-            "attention.value_length",
-            "attention.layer_norm_rms_epsilon",
-            "attention.sliding_window",
-            "attention.sliding_window_pattern",
-            "rope.freq_base",
-            "rope.freq_base_swa",
-            "rope.dimension_count",
-            "shortconv.l_cache",
-        ];
-        match self {
-            Self::Dense => DENSE,
-            Self::Routed => ROUTED,
-            Self::Lfm3 => LFM3,
         }
     }
 }
@@ -150,6 +88,211 @@ struct Experts {
     selected: u64,
     intermediate: u64,
     score: ScoreFunction,
+}
+
+/// What every layer's block reads of the model.
+struct Layers<'a> {
+    architecture: Architecture,
+    hidden: u64,
+    heads: u64,
+    width: u64,
+    head_rows: u64,
+    epsilon: f64,
+    convolution_width: u64,
+    experts: Option<Experts>,
+    leading_dense: u64,
+    dense_intermediate: Option<u64>,
+    metadata: &'a Metadata<'a>,
+}
+
+impl Layers<'_> {
+    /// Layer `index`'s block, its weights bound from `tensors`: a frame of
+    /// its own, since a block's descriptors are many and the definition's
+    /// frame would hold every one of them.
+    fn block(&self, tensors: &mut Tensors, index: usize, mixer: &Mixer) -> Result<Block, Error> {
+        let Self {
+            architecture,
+            hidden,
+            heads,
+            width,
+            head_rows,
+            epsilon,
+            convolution_width,
+            ref experts,
+            leading_dense,
+            dense_intermediate,
+            metadata: m,
+        } = *self;
+        let rms = |weight: WeightDescriptor| RmsNorm { weight, epsilon };
+        let p = format!("blk.{index}.");
+        let op = match mixer {
+            Mixer::Attention {
+                kv_heads,
+                domain,
+                rotary,
+            } => {
+                let mut weight = |name: &str, shape: &[u64]| tensors.bind(&format!("{p}{name}"), shape);
+                let kv_heads = *kv_heads;
+                if !heads.is_multiple_of(kv_heads) {
+                    return Err(invalid(format!(
+                        "LFM2 layer {index}: {heads} heads do not group over {kv_heads} key heads"
+                    )));
+                }
+                let kv_rows = product(&[kv_heads, width])?;
+                Operator::Attention(Box::new(Attention {
+                    heads,
+                    kv_heads,
+                    width,
+                    query: QueryProjection::Full(weight("attn_q.weight", &[head_rows, hidden])?),
+                    query_keys: QueryKeys::Direct,
+                    gate: match architecture {
+                        Architecture::Dense | Architecture::Routed => AttentionGate::None,
+                        Architecture::Lfm3 => AttentionGate::Separate {
+                            weight: weight("attn_gate.weight", &[heads, hidden])?,
+                            function: GateFunction::Sigmoid,
+                            granularity: GateGranularity::Head,
+                        },
+                    },
+                    query_norm: HeadNorm::Rms(rms(weight("attn_q_norm.weight", &[width])?)),
+                    history: vec![HistorySource::visible(HistoryRows::Own(
+                        RowProducer::Projected(ProjectedRows {
+                            key: weight("attn_k.weight", &[kv_rows, hidden])?,
+                            value: ValueSource::Projected(weight(
+                                "attn_v.weight",
+                                &[kv_rows, hidden],
+                            )?),
+                            key_conv: None,
+                            value_conv: None,
+                            key_norm: HeadNorm::Rms(rms(weight("attn_k_norm.weight", &[width])?)),
+                            value_norm: ValueNorm::None,
+                            domain: *domain,
+                            rounding: RowRounding::None,
+                        }),
+                    ))],
+                    rotary: rotary.clone(),
+                    relative_bias: None,
+                    log_scale: None,
+                    scale: 1.0 / (width as f64).sqrt(),
+                    media_rows: MediaRowAttention::Causal,
+                    sinks: AttentionSinks::None,
+                    output: OutputProjection::Full(weight(
+                        "attn_output.weight",
+                        &[hidden, head_rows],
+                    )?),
+                }))
+            }
+            Mixer::ShortConv => {
+                // `in_proj` stores the B, C and X projections as consecutive
+                // row blocks of the hidden width.
+                let fused = tensors.bind(
+                    &format!("{p}shortconv.in_proj.weight"),
+                    &[product(&[3, hidden])?, hidden],
+                )?;
+                let chunk = |block: u64| {
+                    fused
+                        .slice_rows(block * hidden, hidden)
+                        .map_err(|error| Error::invalid(error.to_string()))
+                };
+                let convolution = tensors.bind_conv1d(
+                    &format!("{p}shortconv.conv.weight"),
+                    hidden,
+                    convolution_width,
+                )?;
+                let output = tensors.bind(
+                    &format!("{p}shortconv.out_proj.weight"),
+                    &[hidden, hidden],
+                )?;
+                Operator::ShortConv(Box::new(ShortConv {
+                    channels: hidden,
+                    width: convolution_width,
+                    input_gate: chunk(0)?,
+                    output_gate: chunk(1)?,
+                    value: chunk(2)?,
+                    convolution,
+                    output,
+                }))
+            }
+        };
+        let mut weight = |name: &str, shape: &[u64]| tensors.bind(&format!("{p}{name}"), shape);
+        let feed_forward = match &experts {
+            Some(e) if index as u64 >= leading_dense => Operator::RoutedFfn(Box::new(RoutedFfn {
+                experts: e.count,
+                selected: e.selected,
+                intermediate: e.intermediate,
+                // Scores rank on `score + bias`; the combine weights are the
+                // selected unbiased scores over their sum plus 1e-6 (the
+                // released model definition; llama.cpp clamps the sum at
+                // 6.1e-5 instead), with no scale.
+                router: Router {
+                    weight: weight("ffn_gate_inp.weight", &[e.count, hidden])?,
+                    input: RouterInput::Operator,
+                    score: e.score,
+                    selection: ExpertSelection::TopK {
+                        bias: Some(weight("exp_probs_b.bias", &[e.count])?),
+                    },
+                    media_bias: None,
+                    normalization: RouteNormalization::SumPlusEpsilon(1e-6),
+                    scale: 1.0,
+                },
+                expert_up: FeedForwardUp::Gated {
+                    activation: ActivationFunction::Silu,
+                    limit: None,
+                    gate: weight("ffn_gate_exps.weight", &[e.count, e.intermediate, hidden])?,
+                    up: weight("ffn_up_exps.weight", &[e.count, e.intermediate, hidden])?,
+                },
+                expert_down: weight("ffn_down_exps.weight", &[e.count, hidden, e.intermediate])?,
+                expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
+                latent: None,
+                shared: None,
+            })),
+            _ => {
+                let intermediate = dense_intermediate.ok_or_else(|| {
+                    let key = m.key("feed_forward_length");
+                    let detail = format!("missing LFM2 metadata {key} for dense layer {index}");
+                    Error::missing_metadata(key, detail)
+                })?;
+                Operator::DenseFfn(Box::new(DenseFfn {
+                    intermediate,
+                    up: FeedForwardUp::Gated {
+                        activation: ActivationFunction::Silu,
+                        limit: None,
+                        gate: weight("ffn_gate.weight", &[intermediate, hidden])?,
+                        up: weight("ffn_up.weight", &[intermediate, hidden])?,
+                    },
+                    down: weight("ffn_down.weight", &[hidden, intermediate])?,
+                }))
+            }
+        };
+        // LFM3 normalizes each sublayer's output before the residual add.
+        let (operator_output, feed_forward_output) = match architecture {
+            Architecture::Dense | Architecture::Routed => {
+                (OutputForm::Residual, OutputForm::Residual)
+            }
+            Architecture::Lfm3 => (
+                OutputForm::PostNorm(rms(weight("post_attention_norm.weight", &[hidden])?)),
+                OutputForm::PostNorm(rms(weight("post_ffw_norm.weight", &[hidden])?)),
+            ),
+        };
+        Ok(Block {
+            sublayers: vec![
+                Sublayer {
+                    input: InputNorm::Rms(rms(weight("attn_norm.weight", &[hidden])?)),
+                    op,
+                    post_conv: None,
+                    output: operator_output,
+                },
+                Sublayer {
+                    input: InputNorm::Rms(rms(weight("ffn_norm.weight", &[hidden])?)),
+                    op: feed_forward,
+                    post_conv: None,
+                    output: feed_forward_output,
+                },
+            ],
+            transition: None,
+        })
+    }
 }
 
 /// Recognize the supported LFM2 architectures without interpreting their
@@ -194,14 +337,9 @@ pub fn inspect_components(
         }
     };
     let family_id = architecture.family_id();
-    let m = Metadata::new(directory, family_id, architecture.metadata_keys())?;
+    let m = Metadata::new(directory, family_id);
 
-    let layer_count = m.integer("block_count")?;
-    // Each layer requires distinct stored weights. Reject impossible counts
-    // before allocating per-layer vectors from untrusted metadata.
-    if layer_count > directory.tensors.len() as u64 {
-        return Err(invalid("LFM2 layer count exceeds available weight roles"));
-    }
+    let layer_count = m.bounded_block_count("block_count")?;
     // A layer without key heads is a short-convolution layer; the per-layer
     // array is the only source of the pattern.
     let kv_heads = m.layer_counts("attention.head_count_kv", layer_count)?;
@@ -216,26 +354,24 @@ pub fn inspect_components(
     }
     // Queries and outputs span the hidden width, so the head width follows.
     let width = hidden / heads;
-    for key in ["attention.key_length", "attention.value_length"] {
-        if m.optional_integer(key)?
-            .is_some_and(|length| length != width)
-        {
-            return Err(invalid(format!(
-                "{} differs from the hidden width per head",
-                m.key(key)
-            )));
-        }
-    }
+    m.invariant_count(
+        "attention.key_length",
+        width,
+        "equal to the hidden width per head",
+    )?;
+    m.invariant_count(
+        "attention.value_length",
+        width,
+        "equal to the hidden width per head",
+    )?;
     let epsilon = m.positive_number("attention.layer_norm_rms_epsilon")?;
     let base = m.positive_number("rope.freq_base")?;
-    if m.optional_integer("rope.dimension_count")?
-        .is_some_and(|dimensions| dimensions != width)
-    {
-        return Err(invalid(format!(
-            "{} differs from the head width: partial rotary is stated only by rope_freqs",
-            m.key("rope.dimension_count")
-        )));
-    }
+    m.reject_rope_scaling()?;
+    m.invariant_count(
+        "rope.dimension_count",
+        width,
+        "equal to the head width (partial rotary is stated only by rope_freqs)",
+    )?;
     let convolution_width = m.integer("shortconv.l_cache")?;
     if convolution_width < 2 {
         return Err(invalid("LFM2 short convolution needs at least two taps"));
@@ -254,7 +390,20 @@ pub fn inspect_components(
                     )))
                 }
             };
-            let leading_dense = m.optional_count("leading_dense_block_count")?.unwrap_or(0);
+            m.invariant_flag(
+                "expert_weights_norm",
+                true,
+                "true (LFM2-MoE normalizes routed expert weights)",
+            )?;
+            if m.optional_positive_number("expert_weights_scale")?
+                .is_some_and(|scale| scale != 1.0)
+            {
+                return Err(invalid(format!(
+                    "{} must be 1.0",
+                    m.key("expert_weights_scale")
+                )));
+            }
+            let leading_dense = m.default_count("leading_dense_block_count", 0)?;
             if leading_dense > layer_count {
                 return Err(invalid(format!(
                     "{} must not exceed the layer count",
@@ -277,13 +426,8 @@ pub fn inspect_components(
     // declare it.
     let dense_intermediate = m.optional_integer("feed_forward_length")?;
 
-    let mut tensors = Tensors::new(directory);
-    let vocabulary = tensors.rows("token_embd.weight")?;
-    if m.optional_integer("vocab_size")?
-        .is_some_and(|size| size != vocabulary)
-    {
-        return Err(invalid("LFM2 vocab_size differs from the embedding rows"));
-    }
+    let mut tensors = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
 
     let rms = |weight: WeightDescriptor| RmsNorm { weight, epsilon };
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
@@ -356,159 +500,26 @@ pub fn inspect_components(
         .collect::<Result<Vec<_>, Error>>()?;
     let head_rows = product(&[heads, width])?;
 
-    let mut blocks = Vec::with_capacity(mixers.len());
-    for (index, mixer) in mixers.iter().enumerate() {
-        let p = format!("blk.{index}.");
-        let mut weight = |name: &str, shape: &[u64]| tensors.bind(&format!("{p}{name}"), shape);
-        let op = match mixer {
-            Mixer::Attention {
-                kv_heads,
-                domain,
-                rotary,
-            } => {
-                let kv_heads = *kv_heads;
-                if !heads.is_multiple_of(kv_heads) {
-                    return Err(invalid(format!(
-                        "LFM2 layer {index}: {heads} heads do not group over {kv_heads} key heads"
-                    )));
-                }
-                let kv_rows = product(&[kv_heads, width])?;
-                Operator::Attention(Box::new(Attention {
-                    heads,
-                    kv_heads,
-                    width,
-                    query: QueryProjection::Full(weight("attn_q.weight", &[head_rows, hidden])?),
-                    gate: match architecture {
-                        Architecture::Dense | Architecture::Routed => AttentionGate::None,
-                        Architecture::Lfm3 => AttentionGate::Separate {
-                            weight: weight("attn_gate.weight", &[heads, hidden])?,
-                            function: GateFunction::Sigmoid,
-                            granularity: GateGranularity::Head,
-                        },
-                    },
-                    query_norm: HeadNorm::Rms(rms(weight("attn_q_norm.weight", &[width])?)),
-                    history: vec![HistorySource::visible(HistoryRows::Own(
-                        RowProducer::Projected(ProjectedRows {
-                            key: weight("attn_k.weight", &[kv_rows, hidden])?,
-                            value: ValueSource::Projected(
-                                weight("attn_v.weight", &[kv_rows, hidden])?,
-                            ),
-                            key_norm: HeadNorm::Rms(rms(weight("attn_k_norm.weight", &[width])?)),
-                            value_norm: ValueNorm::None,
-                            domain: *domain,
-                            rounding: RowRounding::None,
-                        }),
-                    ))],
-                    rotary: rotary.clone(),
-                    scale: 1.0 / (width as f64).sqrt(),
-                    media_rows: MediaRowAttention::Causal,
-                    sinks: None,
-                    output: OutputProjection::Full(weight(
-                        "attn_output.weight",
-                        &[hidden, head_rows],
-                    )?),
-                }))
-            }
-            Mixer::ShortConv => {
-                // `in_proj` stores the B, C and X projections as consecutive
-                // row blocks of the hidden width.
-                let fused = weight(
-                    "shortconv.in_proj.weight",
-                    &[product(&[3, hidden])?, hidden],
-                )?;
-                let chunk = |block: u64| WeightDescriptor {
-                    name: fused.name.clone(),
-                    shape: vec![hidden, hidden],
-                    transforms: vec![ImportTransform::Rows(RowRange {
-                        start: block * hidden,
-                        rows: hidden,
-                    })],
-                };
-                Operator::ShortConv(Box::new(ShortConv {
-                    channels: hidden,
-                    width: convolution_width,
-                    input_gate: chunk(0),
-                    output_gate: chunk(1),
-                    value: chunk(2),
-                    convolution: weight("shortconv.conv.weight", &[hidden, convolution_width])?,
-                    output: weight("shortconv.out_proj.weight", &[hidden, hidden])?,
-                }))
-            }
-        };
-        let feed_forward = match &experts {
-            Some(e) if index as u64 >= leading_dense => Operator::RoutedFfn(Box::new(RoutedFfn {
-                experts: e.count,
-                selected: e.selected,
-                intermediate: e.intermediate,
-                // Scores rank on `score + bias`; the combine weights are the
-                // selected unbiased scores over their sum plus 1e-6 (the
-                // released model definition; llama.cpp clamps the sum at
-                // 6.1e-5 instead), with no scale.
-                router: Router {
-                    weight: weight("ffn_gate_inp.weight", &[e.count, hidden])?,
-                    input: RouterInput::Operator,
-                    score: e.score,
-                    selection: ExpertSelection::TopK {
-                        bias: Some(weight("exp_probs_b.bias", &[e.count])?),
-                    },
-                    media_bias: None,
-                    normalization: RouteNormalization::SumPlusEpsilon(1e-6),
-                    scale: 1.0,
-                },
-                expert_up: FeedForwardUp::Gated {
-                    activation: ActivationFunction::Silu,
-                    limit: None,
-                    gate: weight("ffn_gate_exps.weight", &[e.count, e.intermediate, hidden])?,
-                    up: weight("ffn_up_exps.weight", &[e.count, e.intermediate, hidden])?,
-                },
-                expert_down: weight("ffn_down_exps.weight", &[e.count, hidden, e.intermediate])?,
-                expert_scale: None,
-                latent: None,
-                shared: None,
-            })),
-            _ => {
-                let intermediate = dense_intermediate.ok_or_else(|| {
-                    let key = m.key("feed_forward_length");
-                    let detail = format!("missing LFM2 metadata {key} for dense layer {index}");
-                    Error::missing_metadata(key, detail)
-                })?;
-                Operator::DenseFfn(Box::new(DenseFfn {
-                    intermediate,
-                    up: FeedForwardUp::Gated {
-                        activation: ActivationFunction::Silu,
-                        limit: None,
-                        gate: weight("ffn_gate.weight", &[intermediate, hidden])?,
-                        up: weight("ffn_up.weight", &[intermediate, hidden])?,
-                    },
-                    down: weight("ffn_down.weight", &[hidden, intermediate])?,
-                }))
-            }
-        };
-        // LFM3 normalizes each sublayer's output before the residual add.
-        let (operator_output, feed_forward_output) = match architecture {
-            Architecture::Dense | Architecture::Routed => {
-                (OutputForm::Residual, OutputForm::Residual)
-            }
-            Architecture::Lfm3 => (
-                OutputForm::PostNorm(rms(weight("post_attention_norm.weight", &[hidden])?)),
-                OutputForm::PostNorm(rms(weight("post_ffw_norm.weight", &[hidden])?)),
-            ),
-        };
-        blocks.push(Block {
-            sublayers: vec![
-                Sublayer {
-                    input: InputNorm::Rms(rms(weight("attn_norm.weight", &[hidden])?)),
-                    op,
-                    output: operator_output,
-                },
-                Sublayer {
-                    input: InputNorm::Rms(rms(weight("ffn_norm.weight", &[hidden])?)),
-                    op: feed_forward,
-                    output: feed_forward_output,
-                },
-            ],
-        });
-    }
+    let layers = Layers {
+        architecture,
+        hidden,
+        heads,
+        width,
+        head_rows,
+        epsilon,
+        convolution_width,
+        experts,
+        leading_dense,
+        dense_intermediate,
+        metadata: &m,
+    };
+    let blocks = mixers
+        .iter()
+        .enumerate()
+        .map(|(index, mixer)| layers.block(&mut tensors, index, mixer))
+        .collect::<Result<Vec<_>, Error>>()?;
+    drop(layers);
+    m.finish()?;
     tensors.finish()?;
     let definition = ModelDefinition {
         family: FamilyId(family_id.into()),
@@ -531,6 +542,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(rms(output_norm)),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head: None,

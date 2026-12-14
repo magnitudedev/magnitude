@@ -1,5 +1,6 @@
 import { Option } from "effect"
 import {
+  comparisonTokensPerSecond,
   localModelIntelligence,
   localModelServingState,
   type GenerationPerformanceEvidence,
@@ -44,14 +45,12 @@ type ModelAssessment = AssessedModel["assessment"]
 const memoryUseRatio = (assessment: ModelAssessment): number => {
   if (assessment._tag !== "Fits") return 1
   return assessment.memory.domains.reduce((highestUse, domain) => {
-    const usableCapacityBytes =
-      domain.capacityBytes - domain.compatibilityReserveBytes
     const use =
-      usableCapacityBytes <= 0
+      domain.capacityBytes <= 0
         ? domain.requiredBytes > 0
           ? 1
           : 0
-        : domain.requiredBytes / usableCapacityBytes
+        : domain.requiredBytes / domain.capacityBytes
     return Math.max(highestUse, clamp01(use))
   }, 0)
 }
@@ -96,8 +95,8 @@ const quantizationBits = (model: LocalModel): Option.Option<number> => {
   return Option.none()
 }
 
-/** A custom model's fidelity rank on the catalog's scale, where a variant's rank is ten per weight bit (Q4 is 40, Q8 is 80). */
-const customFidelityRank = (model: LocalModel): Option.Option<number> =>
+/** A model's fidelity rank, ten per weight bit of its quant (Q4 is 40, Q8 is 80). */
+const fidelityRank = (model: LocalModel): Option.Option<number> =>
   Option.map(quantizationBits(model), (bits) => bits * 10)
 
 const memoryFitLabel = (assessment: ModelAssessment): string => {
@@ -145,7 +144,7 @@ export const performanceRangeSpeedLabel = (
 ): string => {
   switch (performance._tag) {
     case "Pending": return measurementLabel(performance.measurement)
-    case "Unavailable": return performance.failure.message
+    case "Unavailable": return "Speed unavailable"
     case "Estimated": {
       const speeds = localModelSpeedRangeContexts
         .map((contextTokens) => nearestSample(performance.samples, Math.min(contextTokens, contextLength)))
@@ -162,8 +161,7 @@ export const localModelEstimatedTokensPerSecond = (model: LocalModel): Option.Op
   const serving = Option.getOrUndefined(localModelServingState(model))
   if (serving?._tag !== "Assessed" || serving.assessment._tag !== "Fits") return Option.none()
   const { residency: { performance }, served } = serving.assessment
-  if (performance._tag !== "Estimated") return Option.none()
-  return Option.some(nearestSample(performance.samples, Math.min(50_000, served.contextLength)).estimatedTokensPerSecond)
+  return comparisonTokensPerSecond(performance, served.contextLength)
 }
 
 export const localModelRadarAxes = (
@@ -176,13 +174,9 @@ export const localModelRadarAxes = (
 
   const assessment = serving.assessment
   const performance = assessment.residency.performance
-  const catalog = model._tag === "Catalog" ? Option.some(model.catalogData) : Option.none()
   const speculation = Option.getOrElse(localModelSpeculativeMethodLabel(model), () => "None")
   const variant = String(model.presentation.variantLabel)
-  const fidelityRank = Option.match(catalog, {
-    onNone: () => customFidelityRank(model),
-    onSome: ({ fidelityRank }) => Option.some(fidelityRank),
-  })
+  const fidelity = fidelityRank(model)
   const intelligence = localModelIntelligence(model)
   const axes: LocalModelRadarAxes = [
     {
@@ -211,9 +205,9 @@ export const localModelRadarAxes = (
       )})`,
     },
     {
-      value: Option.map(fidelityRank, (rank) => clamp01(rank / 100)),
+      value: Option.map(fidelity, (rank) => clamp01(rank / 100)),
       label: "FIDELITY",
-      detail: Option.match(fidelityRank, {
+      detail: Option.match(fidelity, {
         onNone: () => `Not rated (${variant})`,
         onSome: (rank) => `${fidelityLabel(rank)} (${shortVariantLabel(variant)})`,
       }),
@@ -262,7 +256,10 @@ export const localModelMemoryParts = (assessment: Extract<ModelAssessment, { rea
 ]
 
 /** The full context a fitting model is served below, which this computer has no memory for. */
-export const localModelUnservedContext = (assessment: Extract<ModelAssessment, { readonly _tag: "Fits" }>): Option.Option<string> =>
-  assessment.served.contextLength < assessment.profile.contextLength
+export const localModelUnservedContext = (
+  assessment: Extract<ModelAssessment, { readonly _tag: "Fits" }>,
+  contextChoice?: LocalModel["contextChoice"],
+): Option.Option<string> =>
+  contextChoice?._tag !== "Fixed" && assessment.served.contextLength < assessment.profile.contextLength
     ? Option.some(`full ${formatContext(assessment.profile.contextLength)} doesn’t fit`)
     : Option.none()

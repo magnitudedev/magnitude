@@ -1,65 +1,53 @@
-//! One CPU native kernel. Schedule and emission layout remain core-owned.
+//! One CPU native kernel and the executable memory of its program.
+//! Schedule and emission layout remain core-owned.
 
+use crate::toolchain::CpuProgram;
 use crate::workers::LaunchEntry;
-use cranelift_jit::{BranchProtection, JITMemoryProvider, JITModule, SystemMemoryProvider};
-use cranelift_module::ModuleResult;
 use seismic_ir::physical_target::KernelEmissionLayout;
-use std::sync::Arc;
+use seismic_native_target::Formed;
 
-/// JIT memory whose executable bytes every core fetches as last written.
+/// Executable memory holding one program's image, whose bytes every core
+/// fetches as last written.
 ///
-/// A variant's code is freed with its last kernel, and the allocator hands
-/// the same addresses to the next variant compiled. On aarch64 instruction
-/// caches are not coherent with data writes, and Cranelift's system provider
-/// leaves their maintenance to `mprotect` (its cache clear is a no-op), which
-/// does not invalidate a page that already held code: a core that ran the
-/// earlier variant then executes its stale instructions over the new
-/// variant's frame. This provider invalidates every executable range once
-/// its final bytes are written, before it becomes executable; each
-/// participant entering a launch then discards instructions it fetched
-/// before ([`crate::workers`]).
+/// A program's code is freed with its last kernel, and the system hands the
+/// same addresses to the next program loaded. On aarch64 instruction
+/// caches are not coherent with data writes, and changing a page's
+/// protection does not invalidate a page that already held code: a core
+/// that ran the earlier program would then execute its stale instructions
+/// over the new program's frame. The image is invalidated once its final
+/// bytes are written, before it becomes executable; each participant
+/// entering a launch then discards instructions it fetched before
+/// ([`crate::workers`]).
 pub(crate) struct CoherentCode {
-    memory: SystemMemoryProvider,
-    /// Executable ranges written since the last finalization, as
-    /// (address, bytes).
-    written: Vec<(usize, usize)>,
+    pages: seismic_memory::ExecutablePages,
 }
 
 impl CoherentCode {
-    pub(crate) fn new() -> Self {
-        Self {
-            memory: SystemMemoryProvider::new(),
-            written: Vec::new(),
-        }
-    }
-}
-
-impl JITMemoryProvider for CoherentCode {
-    fn allocate_readexec(&mut self, size: usize, align: u64) -> std::io::Result<*mut u8> {
-        let address = self.memory.allocate_readexec(size, align)?;
-        self.written.push((address as usize, size));
-        Ok(address)
-    }
-
-    fn allocate_readwrite(&mut self, size: usize, align: u64) -> std::io::Result<*mut u8> {
-        self.memory.allocate_readwrite(size, align)
-    }
-
-    fn allocate_readonly(&mut self, size: usize, align: u64) -> std::io::Result<*mut u8> {
-        self.memory.allocate_readonly(size, align)
-    }
-
-    unsafe fn free_memory(&mut self) {
-        self.written.clear();
-        unsafe { self.memory.free_memory() };
+    /// `bytes` bytes of executable memory, written by `write` (given the
+    /// writable image and the address it executes at) before they become
+    /// executable. `branch_targets` marks the pages guarded (aarch64 BTI)
+    /// where the host enforces it.
+    pub(crate) fn new(
+        bytes: usize,
+        branch_targets: bool,
+        write: impl FnOnce(&mut [u8], usize),
+    ) -> Self {
+        assert!(bytes > 0, "a program image holds code");
+        let mut pages = seismic_memory::CodePages::allocate(bytes).unwrap_or_else(|failure| {
+            panic!("mapping {bytes} bytes for program code failed: {failure}")
+        });
+        let base = pages.base().as_ptr();
+        write(&mut pages.image()[..bytes], base as usize);
+        invalidate_instructions(base, bytes);
+        let pages = pages.seal(branch_targets).unwrap_or_else(|error| {
+            panic!("making {bytes} bytes of program code executable failed: {error}")
+        });
+        Self { pages }
     }
 
-    /// Cranelift finalizes after writing and relocating every definition.
-    fn finalize(&mut self, branch_protection: BranchProtection) -> ModuleResult<()> {
-        for (address, bytes) in self.written.drain(..) {
-            invalidate_instructions(address as *const u8, bytes);
-        }
-        self.memory.finalize(branch_protection)
+    /// The address the image executes at.
+    pub(crate) fn base(&self) -> *const u8 {
+        self.pages.base().as_ptr()
     }
 }
 
@@ -75,10 +63,39 @@ fn invalidate_instructions(address: *const u8, bytes: usize) {
 }
 
 /// Makes the instruction caches of every core agree with the data written
+/// to `bytes` bytes at `address`.
+#[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+fn invalidate_instructions(address: *const u8, bytes: usize) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FlushInstructionCache(
+            hprocess: HANDLE,
+            lpbaseaddress: *const std::ffi::c_void,
+            dwsize: usize,
+        ) -> i32;
+    }
+
+    // SAFETY: cache maintenance over memory this provider allocated.
+    let ok = unsafe { FlushInstructionCache(GetCurrentProcess(), address.cast(), bytes) };
+    assert!(
+        ok != 0,
+        "FlushInstructionCache({address:p}, {bytes}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Makes the instruction caches of every core agree with the data written
 /// to `bytes` bytes at `address`: clean the data lines to the point of
 /// unification, then invalidate the instruction lines, both broadcast to
 /// the inner-shareable domain.
-#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(target_vendor = "apple"),
+    not(target_os = "windows")
+))]
 fn invalidate_instructions(address: *const u8, bytes: usize) {
     let start = address as usize;
     let end = start + bytes;
@@ -111,37 +128,10 @@ fn invalidate_instructions(address: *const u8, bytes: usize) {
 #[cfg(target_arch = "x86_64")]
 fn invalidate_instructions(_: *const u8, _: usize) {}
 
-/// The JIT memory of one variant, freed when its last kernel drops.
-pub(crate) struct JitMemory {
-    module: Option<JITModule>,
-}
-
-// Finalized code memory is immutable and freed once after the last kernel.
-unsafe impl Send for JitMemory {}
-unsafe impl Sync for JitMemory {}
-
-impl JitMemory {
-    pub(crate) fn new(module: JITModule) -> Self {
-        Self {
-            module: Some(module),
-        }
-    }
-}
-
-impl Drop for JitMemory {
-    fn drop(&mut self) {
-        if let Some(module) = self.module.take() {
-            // Every function pointer into this memory is retained by the same
-            // CompiledKernel Arc, so none can outlive the allocation.
-            unsafe { module.free_memory() };
-        }
-    }
-}
-
 pub struct CompiledKernel {
     pub(crate) entry: LaunchEntry,
-    /// Drop guard: keeps the JIT code `entry` points into alive.
-    pub(crate) _memory: Arc<JitMemory>,
+    /// Keeps the program `entry` points into alive.
+    pub(crate) _program: Formed<CpuProgram>,
     pub(crate) layout: KernelEmissionLayout,
 }
 

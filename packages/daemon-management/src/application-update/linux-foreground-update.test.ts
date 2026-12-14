@@ -18,7 +18,7 @@ const fixture = (scenario: "success" | "absent" | "verify" | "attempt" | "instal
     read: Effect.succeed(scenario === "absent" ? Option.none() : Option.some({ release, from: Option.none(), installation: { _tag: "Unattempted" } })),
     verify: () => step("verify").pipe(Effect.zipRight(scenario === "verify" ? failed : Effect.succeed("archive"))),
     recordAttempt: () => step("attempt").pipe(Effect.zipRight(scenario === "attempt" ? failed : Effect.void)),
-    recordFailure: (_, kind) => step(`failure:${kind}`), complete: () => step("complete"), discard: step("discard"), removeAbandonedTransfers: Effect.void, outcome: Effect.succeed(Option.none()), recordOutcome: () => Effect.void, markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
+    recordFailure: (_, kind) => step(`failure:${kind}`), complete: () => step("complete"), discard: step("discard"), removeAbandonedTransfers: Effect.void, outcome: Effect.succeed(Option.none()), previousVersion: Effect.succeed(Option.none()), recordOutcome: () => Effect.void, markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
     prepare: () => Effect.die("Installation cannot prepare a different download"),
   })
   const terminal = TerminalCommand.of({
@@ -40,6 +40,54 @@ const fixture = (scenario: "success" | "absent" | "verify" | "attempt" | "instal
   return { events, store, executor, terminal }
 }
 describe("foreground Linux update completion", () => {
+  it("refuses explicit Linux desktop downgrades in non-terminal invokers without touching _install-application-update", async () => {
+    const f = fixture("success")
+    const downgradeStore = PreparedUpdateStore.of({
+      ...f.store,
+      read: Effect.succeed(Option.some({ release, from: Option.some("0.2.0"), explicit: true, installation: { _tag: "Unattempted" } })),
+      verify: () => Effect.succeed("/tmp/magnitude.deb"),
+    })
+    for (const invoker of ["Unattended", "Server"] as const) {
+      const failure = await Effect.runPromise(completeLinuxForegroundUpdate("/profile", invoker, "0.2.0").pipe(
+        Effect.provideService(PreparedUpdateStore, downgradeStore),
+        Effect.provideService(CommandExecutor.CommandExecutor, f.executor),
+        Effect.provideService(TerminalCommand, TerminalCommand.of({ run: () => Effect.die("Must never run sudo on non-terminal downgrade") })),
+        Effect.flip,
+      ))
+      expect(failure.message).toContain("terminal with sudo")
+    }
+  })
+  it("uses interactive sudo with --allow-downgrades for explicit deb downgrades in Terminal", async () => {
+    const ran: Array<{ executable: string; args: readonly string[] }> = []
+    const f = fixture("success", true)
+    const downgradeStore = PreparedUpdateStore.of({
+      ...f.store,
+      read: Effect.succeed(Option.some({ release, from: Option.some("0.2.0"), explicit: true, installation: { _tag: "Unattempted" } })),
+      verify: () => Effect.succeed("/tmp/magnitude.deb"),
+    })
+    const arch = process.arch === "arm64" ? "arm64" : "amd64"
+    const executor = {
+      ...CommandExecutor.makeExecutor(() => Effect.die("Unexpected start")),
+      string: (command: import("@effect/platform/Command").Command) => Effect.sync(() => {
+        if (command._tag !== "StandardCommand") throw new Error("Expected command")
+        if (command.command === "/usr/bin/dpkg-deb") return `magnitude-desktop\t0.1.6-1\t${arch}\n`
+        return "0.1.6\n"
+      }),
+    }
+    const terminal = TerminalCommand.of({
+      run: (executable, args) => Effect.sync(() => { ran.push({ executable, args }); return 0 }),
+    })
+    const installed = await Effect.runPromise(completeLinuxForegroundUpdate("/profile", "Terminal", "0.2.0").pipe(
+      Effect.provideService(PreparedUpdateStore, downgradeStore),
+      Effect.provideService(CommandExecutor.CommandExecutor, executor),
+      Effect.provideService(TerminalCommand, terminal),
+    ))
+    expect(installed).toBe("0.1.6")
+    expect(ran).toHaveLength(1)
+    expect(ran[0]!.executable).toBe("/usr/bin/sudo")
+    expect(ran[0]!.args).toContain("--allow-downgrades")
+    expect(ran[0]!.args).not.toContain("_install-application-update")
+  })
   it.each([false, true])("waits for replacement and verifies its version before clearing state (prompt %s)", async prompt => {
     const f = fixture("success", prompt)
     expect(await Effect.runPromise(completeLinuxForegroundUpdate("/profile", prompt ? "Terminal" : "Unattended").pipe(

@@ -4,16 +4,20 @@
 //! it serves, the shared resolved-configuration cache, the hardware endpoint's provider and
 //! contained child processes.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"))]
+
+pub mod allocator;
 pub mod assessment;
 pub mod build_identity;
 pub mod configurations;
 pub mod device_lock;
-mod dying_process;
 pub mod hardware;
+pub mod machine_budget;
 pub mod memory_domains;
 pub mod model_store;
 pub mod residency;
 pub mod serving;
+pub mod store_runtime;
 pub mod worker_process;
 
 /// Makes the token ACN configures at runtime the only Hugging Face credential ICN presents: the

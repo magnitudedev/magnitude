@@ -26,34 +26,6 @@ use magnitude_family_contracts::{
 /// The GGUF architecture of an assistant drafter.
 pub const ASSISTANT_ARCHITECTURE: &str = "gemma4-assistant";
 
-/// Every `gemma4-assistant.` metadata key this family interprets.
-const METADATA_KEYS: &[&str] = &[
-    "block_count",
-    "context_length",
-    "embedding_length",
-    "embedding_length_out",
-    "embedding_length_per_layer_input",
-    "feed_forward_length",
-    "nextn_predict_layers",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-    "attention.key_length_swa",
-    "attention.value_length_swa",
-    "attention.layer_norm_rms_epsilon",
-    "attention.sliding_window",
-    "attention.sliding_window_pattern",
-    "attention.shared_kv_layers",
-    "rope.freq_base",
-    "rope.freq_base_swa",
-    "rope.dimension_count",
-    "rope.dimension_count_swa",
-    "output.cluster_count",
-    "output.cluster_top_k",
-    "output.cluster_token_order",
-];
-
 /// The target layer an assistant layer of `kind` reads, counted back from
 /// the target's last layer.
 fn source_offset(kind: LayerKind) -> u64 {
@@ -91,16 +63,11 @@ pub fn inspect_assistant(draft: &Directory, target: &ModelDefinition) -> Result<
         ));
     }
     let decoder = &target.decoder;
-    let m = Metadata::new(draft, ASSISTANT_ARCHITECTURE, METADATA_KEYS)?;
-    let layers = m.integer("block_count")?;
-    if layers > draft.tensors.len() as u64 {
-        return Err(invalid(
-            "Gemma assistant layer count exceeds its stored weights",
-        ));
-    }
+    let m = Metadata::new(draft, ASSISTANT_ARCHITECTURE);
+    let layers = m.bounded_block_count("block_count")?;
     if m.integer("nextn_predict_layers")? != layers
-        || m.count("attention.shared_kv_layers")? != layers
-        || m.count("embedding_length_per_layer_input")? != 0
+        || m.default_count("attention.shared_kv_layers", layers)? != layers
+        || m.default_count("embedding_length_per_layer_input", 0)? != 0
     {
         return Err(mismatch(
             "every Gemma assistant layer is a prediction layer reading its target's history",
@@ -129,14 +96,13 @@ pub fn inspect_assistant(draft: &Directory, target: &ModelDefinition) -> Result<
     // attend one another does not bear on it.
     let window = window_geometry(&m, MediaRowAttention::Causal)?;
 
-    let mut b = Tensors::new(draft);
+    let mut b = Tensors::new(&m)?;
+    let _ = m.vocab_size(decoder.vocabulary)?;
     let table = b.bind("token_embd.weight", &[decoder.vocabulary, width])?;
     let policy = match m.optional_integer("output.cluster_count")? {
         None => {
             if m.optional_integer("output.cluster_top_k")?.is_some()
-                || draft
-                    .value("gemma4-assistant.output.cluster_token_order")
-                    .is_some()
+                || m.value("output.cluster_token_order").is_some()
             {
                 return Err(invalid("partial assistant cluster readout policy"));
             }
@@ -207,14 +173,17 @@ pub fn inspect_assistant(draft: &Directory, target: &ModelDefinition) -> Result<
                         shape.rms(b.bind(&format!("{p}ffn_norm.weight"), &[width])?),
                     ),
                     op: dense(&mut b, &p, width, feed_forward[index])?,
+                    post_conv: None,
                     output: OutputForm::ScaledPostNorm {
                         norm: shape.rms(b.bind(&format!("{p}post_ffw_norm.weight"), &[width])?),
                         layer_scale: b.bind(&format!("{p}layer_output_scale.weight"), &[1])?,
                     },
                 },
             ],
+            transition: None,
         });
     }
+    m.finish()?;
     b.finish()?;
     let head = Head {
         blocks: vec![HeadBlock {

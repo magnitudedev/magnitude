@@ -150,7 +150,7 @@ pub(crate) struct Builder<'a, B: PhysicalDialect> {
     schedule: &'a crate::schedule::ScheduleConstruction<B>,
     kernels: &'a mut Vec<Kernel<B>>,
     state: &'a mut KernelState<B>,
-    target_facts: &'a B::Facts,
+    device_info: &'a B::DeviceInfo,
     resource_classes: &'a [crate::physical_target::AddressableResourceClass],
     vector_support: &'a crate::physical_target::VectorSupport,
     block: BlockId,
@@ -239,7 +239,7 @@ pub(crate) fn open_portable<'a, B: PhysicalDialect>(
     schedule: &'a crate::schedule::ScheduleConstruction<B>,
     kernels: &'a mut Vec<Kernel<B>>,
     state: &'a mut KernelState<B>,
-    target_facts: &'a B::Facts,
+    device_info: &'a B::DeviceInfo,
     resource_classes: &'a [crate::physical_target::AddressableResourceClass],
     vector_support: &'a crate::physical_target::VectorSupport,
 ) -> PortableBuilder<'a, B> {
@@ -261,7 +261,7 @@ pub(crate) fn open_portable<'a, B: PhysicalDialect>(
             schedule,
             kernels,
             state,
-            target_facts,
+            device_info,
             resource_classes,
             vector_support,
             block: BlockId::new(owner, kernel, 0),
@@ -276,7 +276,7 @@ pub(crate) fn resume_portable<'a, B: PhysicalDialect>(
     schedule: &'a crate::schedule::ScheduleConstruction<B>,
     kernels: &'a mut Vec<Kernel<B>>,
     state: &'a mut KernelState<B>,
-    target_facts: &'a B::Facts,
+    device_info: &'a B::DeviceInfo,
     resource_classes: &'a [crate::physical_target::AddressableResourceClass],
     vector_support: &'a crate::physical_target::VectorSupport,
     cursor: PortableCursor,
@@ -307,7 +307,7 @@ pub(crate) fn resume_portable<'a, B: PhysicalDialect>(
             schedule,
             kernels,
             state,
-            target_facts,
+            device_info,
             resource_classes,
             vector_support,
             block: cursor.block,
@@ -494,7 +494,7 @@ impl<'a, B: PhysicalDialect> PortableBuilder<'a, B> {
             kind,
             representation,
             extents,
-            alignment: representation_alignment(representation),
+            alignment: registry::representation_alignment(representation),
         });
         let rank = self.inner.state.locals[local as usize].extents.len() as u32;
         let index = self
@@ -1056,13 +1056,7 @@ impl<'a, B: PhysicalDialect> PortableBuilder<'a, B> {
         };
         let schema = &layout.planes[plane as usize];
         assert!(field < schema.fields, "field is outside its plane group");
-        let dtype = match schema.encoding {
-            registry::PlaneEncoding::Dense(dtype) => dtype,
-            registry::PlaneEncoding::Packed { .. }
-            | registry::PlaneEncoding::Grid(_)
-            | registry::PlaneEncoding::SignedLocal { .. }
-            | registry::PlaneEncoding::FloatCode { .. } => DType::U32,
-        };
+        let dtype = schema.dtype();
         let indices = self.read_indices(entry, index);
         let ty = dtype_value_type(dtype);
         let uniformity = self
@@ -1260,6 +1254,13 @@ impl<'a, B: PhysicalDialect> PortableBuilder<'a, B> {
         assert_eq!(
             source_place.representation, recipe.source,
             "conversion source representation differs from its registered recipe"
+        );
+        // The op addresses its source packet as one run of packets: a planar
+        // source (a companion grid of scales) is refused by the compiler's
+        // target domain before construction, so reaching here is a contradiction.
+        assert!(
+            recipe.source_layout.planes.is_none(),
+            "planar conversion source reached compiled construction, which refuses it"
         );
         assert_eq!(
             destination_place.representation, recipe.destination,
@@ -2062,7 +2063,7 @@ impl<'a, B: PhysicalDialect> Builder<'a, B> {
             schedule: self.schedule,
             kernels: &mut *self.kernels,
             state: &mut *self.state,
-            target_facts: self.target_facts,
+            device_info: self.device_info,
             resource_classes: self.resource_classes,
             vector_support: self.vector_support,
             block: self.block,
@@ -2479,15 +2480,6 @@ fn definitely_written<B: PhysicalDialect>(blocks: &[BlockData<B>], block: BlockI
         }
     }
     written
-}
-
-fn representation_alignment(id: RepresentationId) -> u64 {
-    match &registry::representation_info(id).kind {
-        RepresentationKind::Dense(dtype) => dtype.bytes() as u64,
-        RepresentationKind::Packed(layout) => u64::from(layout.packet_alignment),
-        RepresentationKind::PackedRows(_) => registry::ROW_ALIGNMENT,
-        RepresentationKind::External(layout) => u64::from(layout.packet_alignment),
-    }
 }
 
 // Registry-validated dispatch used only by the core semantic walker for an

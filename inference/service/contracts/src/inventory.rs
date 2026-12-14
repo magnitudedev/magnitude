@@ -1,18 +1,697 @@
 //! Backend-neutral model inventory contracts.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
-/// Stable identity of one store, a place bytes live: `system` for host RAM, otherwise the
-/// store's own identity (a device's memory by its physical device).
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MemoryDomainId(String);
+pub use schema::{
+    ContentIdentity, DeviceSelectionMode, DownloadFailure, DownloadStage, ExecutionBackend,
+    HardwareAccessPath, HardwareBackendDiagnostic, HardwareDeviceId, HardwareDeviceKind,
+    HardwareDeviceMemory, HardwareDeviceSelection, HardwareDiagnosticSource, HardwareExecutor,
+    HardwareExecutorAvailability, HardwareFormFactor, HardwareGrant, HardwareHostRam,
+    HardwareInterconnect, HardwareMachineIdentity, HardwareMemoryLimits, HardwarePhysicalDevice,
+    HardwarePhysicalDeviceId, HardwareReportedBy, HardwareSnapshot, HardwareStore,
+    HardwareStoreMemoryLimit, HardwareTransferPath, HardwareVolume, HardwareVolumeRole,
+    HuggingFaceAccess,
+    HuggingFaceBaseRelation, HuggingFaceCredential, HuggingFaceModelBase,
+    HuggingFaceModelSearchRequest, HuggingFaceModelSearchResult, HuggingFaceModelSearchResults,
+    HuggingFaceRecommendedVersion, HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest,
+    HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
+    MemoryDomainId, SetHardwareDevicesRequest,
+};
+
+/// The inventory contract types, in a module of their own for the lint their
+/// derived schemas need.
+mod schema {
+    #![cfg_attr(
+        feature = "openapi",
+        allow(
+            clippy::large_stack_frames,
+            reason = "utoipa's derived `ToSchema::schema` builds a whole type's schema in one generated frame, which this module cannot split; it runs only as the OpenAPI document is built"
+        )
+    )]
+
+    use super::*;
+
+    /// Stable identity of one store, a place bytes live: `system` for host RAM, otherwise the
+    /// store's own identity (a device's memory by its physical device).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct MemoryDomainId(pub(super) String);
+
+    /// Stable cross-process identity of one execution device: the serialized Seismic device
+    /// selector (for example `metal:<registry-id>`, `cuda:<uuid>`, `vulkan:<uuid>`, `host-cpu`).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct HardwareDeviceId(pub(super) String);
+
+    /// Stable cross-process identity of one piece of hardware: the serialized Seismic physical
+    /// identity (`host`, `registry:<id>` or `uuid:<uuid>`), which every executor viewing it shares.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct HardwarePhysicalDeviceId(pub(super) String);
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum ContentIdentity {
+        Sha256 { value: String },
+        GitOid { value: String },
+        Xet { value: String },
+        FileIdentity { value: String },
+        Unknown,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DownloadStage {
+        Queued,
+        Resolving,
+        CheckingSpace,
+        Downloading,
+        Verifying,
+        Publishing,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HardwareDeviceKind {
+        Cpu,
+        Gpu,
+        IntegratedGpu,
+        Accelerator,
+        Unknown,
+    }
+
+    /// One backend's handle on a physical device.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareExecutor {
+        pub id: HardwareDeviceId,
+        pub backend: ExecutionBackend,
+        pub name: String,
+        pub description: String,
+        /// The access paths device storage is allocated from, in order.
+        pub device_placement: Vec<u32>,
+        /// The access paths upload storage is allocated from, in order.
+        pub upload_placement: Vec<u32>,
+        pub availability: HardwareExecutorAvailability,
+    }
+
+    /// Whether an executor can run: with its device placement's stable fit, or
+    /// the reason it cannot.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum HardwareExecutorAvailability {
+        Available { stable_capacity_bytes: u64 },
+        Unavailable { reason: String },
+    }
+
+    /// An execution backend compiled into the inference engine.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ExecutionBackend {
+        Cpu,
+        Metal,
+        Cuda,
+        Vulkan,
+    }
+
+    /// One piece of hardware, with every executor that views it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwarePhysicalDevice {
+        pub id: HardwarePhysicalDeviceId,
+        pub kind: HardwareDeviceKind,
+        pub executors: Vec<HardwareExecutor>,
+    }
+
+    /// Configured memory limit for one store (host RAM / unified memory, or a GPU's VRAM).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareStoreMemoryLimit {
+        /// Hard ceiling on bytes Magnitude itself may hold in this store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub max_bytes: Option<u64>,
+        /// Minimum bytes kept free in this store for OS / other workloads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub reserve_bytes: Option<u64>,
+    }
+
+    impl HardwareStoreMemoryLimit {
+        #[must_use]
+        pub const fn is_empty(self) -> bool {
+            self.max_bytes.is_none() && self.reserve_bytes.is_none()
+        }
+    }
+
+    /// Configured RAM and VRAM limits across the inference host's memory stores.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareMemoryLimits {
+        /// System RAM (or unified memory on Apple Silicon / APUs).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub host: Option<HardwareStoreMemoryLimit>,
+        /// Default limit for discrete GPUs unless overridden in `devices`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub vram: Option<HardwareStoreMemoryLimit>,
+        /// Per-physical-GPU overrides keyed by backend-independent physical ID
+        /// (`uuid:...` / `registry:...`). Replaces `vram` for that GPU.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        pub devices: std::collections::BTreeMap<String, HardwareStoreMemoryLimit>,
+    }
+
+    /// A place bytes live, and what the service plans against in it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareStore {
+        pub id: MemoryDomainId,
+        pub total_capacity_bytes: u64,
+        /// The interface that reported the capacity.
+        pub capacity_basis: HardwareReportedBy,
+        /// The capacity within OS/cgroup process limits and configured memory limits.
+        pub allocation_capacity_bytes: u64,
+        /// True when an OS, cgroup, or job limit caps this store below physical
+        /// `total_capacity_bytes` (independent of user-configured limits).
+        #[serde(default)]
+        pub os_limited: bool,
+        /// OS/cgroup-capped store capacity when `os_limited` is true (before
+        /// applying user-configured memory limits).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub os_capacity_bytes: Option<u64>,
+        /// Active user-configured limit governing this store, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub configured_limit: Option<HardwareStoreMemoryLimit>,
+    }
+
+    /// Host RAM, memory the OS manages, with what the OS reports of it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareHostRam {
+        pub store: HardwareStore,
+        /// What the OS can give this process within its binding scope (the
+        /// host, or the limit that binds): free pages above its target, clean
+        /// file cache and reclaimable cold pages.
+        pub current_free_bytes: u64,
+    }
+
+    /// What the service keeps on a volume.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HardwareVolumeRole {
+        ModelStore,
+        KernelCache,
+    }
+
+    /// A volume, with the space the OS reports available to this process and what the service
+    /// keeps on it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareVolume {
+        pub store: HardwareStore,
+        pub current_free_bytes: u64,
+        pub roles: Vec<HardwareVolumeRole>,
+    }
+
+    /// Memory the OS does not manage, owned by one physical device. Its headroom
+    /// is what opened executors leave, which only a resident worker reads.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareDeviceMemory {
+        pub physical_device_id: HardwarePhysicalDeviceId,
+        pub store: HardwareStore,
+        pub current_free_bytes: Option<u64>,
+    }
+
+    /// The interface, and the figure of it, a reported value comes from.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HardwareReportedBy {
+        LinuxMemTotal,
+        MacOsMemsize,
+        WindowsTotalPhys,
+        LinuxMemAvailable,
+        MachMovablePages,
+        MacOsFreePages,
+        WindowsPhysicalAndCommit,
+        CpuAddressSpace,
+        MetalMaxBufferLength,
+        MetalRecommendedWorkingSet,
+        MetalWorkingSetUnallocated,
+        CudaTotalMemory,
+        CudaUsableMemory,
+        CudaFree,
+        VulkanHeap,
+        VulkanHeapBudget,
+        VulkanHeaps,
+        VulkanHeapsBeyondDedicated,
+        VulkanMaxAllocation,
+        CudaTotalBeyondDedicated,
+        MetalWorkingSetBeyondDedicated,
+        DxgiDedicatedMemory,
+        LinuxSysfsCache,
+        MacOsSysctlCache,
+        WindowsProcessorCache,
+        CudaL2Cache,
+        FilesystemSize,
+        FilesystemAvailable,
+    }
+
+    /// An executor reading and writing a store directly, under its grant.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareAccessPath {
+        /// Index in this snapshot's access paths; placements reference this index.
+        pub id: u32,
+        pub executor: HardwareDeviceId,
+        pub store: MemoryDomainId,
+        pub grant: Option<HardwareGrant>,
+    }
+
+    /// What an executor's driver lets this process place along one path.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareGrant {
+        pub bytes: u64,
+        /// The interface that reported the grant.
+        pub basis: HardwareReportedBy,
+        /// What is left of the grant, where a reading without an opened
+        /// executor reports it.
+        pub remaining_bytes: Option<u64>,
+    }
+
+    /// Physical GPU-to-GPU interconnect fabric.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HardwareInterconnect {
+        NvLink,
+        PcieP2p,
+        Pcie,
+    }
+
+    /// How the inference service chooses which GPUs to serve models on.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DeviceSelectionMode {
+        #[default]
+        Automatic,
+        Custom,
+    }
+
+    /// Current active device selection on the inference host.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HardwareDeviceSelection {
+        pub mode: DeviceSelectionMode,
+        pub device_ids: Vec<HardwareDeviceId>,
+    }
+
+    /// Request to update the inference host's active GPU selection without restarting.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SetHardwareDevicesRequest {
+        pub mode: DeviceSelectionMode,
+        #[serde(default)]
+        pub device_ids: Vec<HardwareDeviceId>,
+    }
+
+    /// Bytes moved between two stores by an executor's copy mechanism.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareTransferPath {
+        pub from: MemoryDomainId,
+        pub to: MemoryDomainId,
+        pub executor: HardwareDeviceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<HardwareInterconnect>,
+    }
+
+    /// The machine's maker and model, as its firmware names them; a snapshot has none where its
+    /// firmware does not name both.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareMachineIdentity {
+        pub manufacturer: String,
+        pub model: String,
+        pub family: Option<String>,
+        pub version: Option<String>,
+    }
+
+    /// The machine's enclosure, from its firmware's chassis type.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HardwareFormFactor {
+        Portable,
+        Desktop,
+        AllInOne,
+        MiniPc,
+        Server,
+        Unknown,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareSnapshot {
+        pub captured_at: u64,
+        pub platform: String,
+        pub architecture: String,
+        /// What people call the machine: macOS's marketing name, elsewhere its model.
+        #[serde(default)]
+        pub system_product_name: Option<String>,
+        pub machine_identity: Option<HardwareMachineIdentity>,
+        pub form_factor: HardwareFormFactor,
+        pub cpu_model: Option<String>,
+        /// The chip's cores of every kind, as the host's processor topology reports them, whatever
+        /// this process may run on: what identifies the chip's variant. A virtual machine's are its
+        /// hypervisor's virtual cores.
+        pub chip_cores: usize,
+        /// The host's logical CPUs (hardware threads) in that topology: a VM's vCPUs.
+        pub logical_cpus: usize,
+        /// The cores the engine's CPU pool runs on: the performance cores this process may run
+        /// on, under its CPU quota, one thread each.
+        pub cpu_pool_cores: usize,
+        /// Engine build identity: engine version plus kernel bundle identity.
+        pub native_build: String,
+        /// Backends that discovery could not enumerate on this machine, with the engine's own reason,
+        /// for example an absent driver or a backend this build lacks. Empty when every backend
+        /// enumerated.
+        #[serde(default)]
+        pub backend_diagnostics: Vec<HardwareBackendDiagnostic>,
+        pub topology_fingerprint: String,
+        pub physical_devices: Vec<HardwarePhysicalDevice>,
+        /// The primary serving device (rank 0 for multi-GPU selection).
+        pub selected_executor: HardwareDeviceId,
+        /// All active serving devices in rank order (`[selected_executor]` for single-device,
+        /// all participating GPUs for multi-GPU selection).
+        #[serde(default)]
+        pub selected_executors: Vec<HardwareDeviceId>,
+        /// Whether the service automatically pools compatible GPUs or uses a custom subset.
+        #[serde(default)]
+        pub device_selection_mode: DeviceSelectionMode,
+        /// Strongest GPU-to-GPU interconnect across the active GPUs when multiple GPUs are selected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<HardwareInterconnect>,
+        /// Memory the OS manages; every machine has it.
+        pub host_ram: HardwareHostRam,
+        pub device_memory: Vec<HardwareDeviceMemory>,
+        /// The filesystems of the model store and the kernel cache, each tagged with its roles.
+        pub volumes: Vec<HardwareVolume>,
+        pub access_paths: Vec<HardwareAccessPath>,
+        pub transfer_paths: Vec<HardwareTransferPath>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct HardwareBackendDiagnostic {
+        pub source: HardwareDiagnosticSource,
+        pub message: String,
+    }
+
+    /// What a discovery diagnostic is about: one backend's enumeration, the OS's
+    /// adapter interface (DXGI), or the host's memory limits.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum HardwareDiagnosticSource {
+        Backend { backend: ExecutionBackend },
+        Adapters,
+        Host,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceModelSearchRequest {
+        pub query: String,
+        pub limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub cursor: Option<String>,
+    }
+
+    /// How a repository derives from its base model, as the Hub's `baseModels` states it; `unknown`
+    /// when only its GGUF names the base.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum HuggingFaceBaseRelation {
+        Quantized,
+        Finetune,
+        Merge,
+        Adapter,
+        Unknown,
+    }
+
+    /// The model a repository derives from.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceModelBase {
+        pub repository: String,
+        pub relation: HuggingFaceBaseRelation,
+    }
+
+    /// A repository's recommended version, chosen and assessed as candidate inspection chooses and
+    /// assesses it. `download_bytes` is what adding it downloads, its projector included; zero when it
+    /// is already on this computer.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceRecommendedVersion {
+        pub label: String,
+        pub model_id: crate::models::ModelId,
+        pub size_bytes: u64,
+        pub download_bytes: u64,
+        pub assessment: crate::models::ModelAssessment,
+    }
+
+    /// One repository as the Hub lists it, before any of its files is read. `architecture` is the
+    /// Hub's, from the GGUF it describes the repository by. `developer` is told by the repository's
+    /// name. `version_count` is how many GGUFs the repository's file list offers (split shards counted
+    /// once, projectors excluded), approximate since drafters are not told apart. `base` is the Hub's
+    /// `baseModels`. What the repository holds on this machine is its check
+    /// (`HuggingFaceRepositoryCheck`).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceModelSearchResult {
+        pub repository: String,
+        pub commit: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub last_modified: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub downloads: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub likes: Option<u64>,
+        pub gated: bool,
+        pub private: bool,
+        pub tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub architecture: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub developer: Option<crate::models::ModelDeveloper>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false, minimum = 1))]
+        pub version_count: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub base: Option<HuggingFaceModelBase>,
+    }
+
+    /// A listed repository to check: what the search listed it as. `architecture` is the Hub's,
+    /// which decides only when the repository's model file can't be read; `restricted` is whether the
+    /// listing is gated or private, so its reads are kept for the credential that made them.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceRepositoryCheckRequest {
+        pub repository: String,
+        pub commit: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub architecture: Option<String>,
+        pub restricted: bool,
+    }
+
+    /// What a listed repository holds on this machine, from its model file's header and the version
+    /// candidate inspection would recommend. `NotAModel` is a repository of drafters or projectors
+    /// alone: nothing in it is offered. For a `Model`, `unsupported` is empty when the engine runs it;
+    /// `architecture` is its header's, absent when the header couldn't be read; `variant_of` is the
+    /// catalog model whose shape fingerprint it has; `base` is the Hub's `baseModels`, else its model
+    /// file's `general.base_model.*`; `recommended` is the version inspection recommends, absent when
+    /// the versions couldn't be assessed in time.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum HuggingFaceRepositoryCheck {
+        NotAModel,
+        #[serde(rename_all = "camelCase")]
+        Model {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            architecture: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            variant_of: Option<crate::models::ModelId>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            developer: Option<crate::models::ModelDeveloper>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            base: Option<HuggingFaceModelBase>,
+            unsupported: Vec<crate::models::UnsupportedReason>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            recommended: Option<HuggingFaceRecommendedVersion>,
+        },
+    }
+
+    /// One page of the Hub's results, most downloaded first; catalog repositories excluded. `next_cursor` requests the page after it, absent on the last.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceModelSearchResults {
+        pub results: Vec<HuggingFaceModelSearchResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub next_cursor: Option<String>,
+    }
+
+    /// The Hugging Face token presented on every later Hub request; without one, Hub requests are
+    /// anonymous. It is write-only: no response carries it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceCredential {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub token: Option<String>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceRepositoryRequest {
+        pub repository: String,
+        pub revision: String,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceRepositoryFile {
+        #[cfg_attr(feature = "openapi", schema(value_type = String))]
+        pub path: PathBuf,
+        pub size_bytes: u64,
+        pub content: ContentIdentity,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HuggingFaceRepositorySnapshot {
+        pub repository: String,
+        pub commit: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub last_modified: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub downloads: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub likes: Option<u64>,
+        pub gated: bool,
+        pub private: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub license: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub license_url: Option<String>,
+        pub base_models: Vec<String>,
+        pub tags: Vec<String>,
+        pub gguf_files: Vec<HuggingFaceRepositoryFile>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum DownloadFailure {
+        Interrupted,
+        #[serde(rename_all = "camelCase")]
+        InsufficientDiskSpace {
+            required_bytes: u64,
+            available_bytes: u64,
+        },
+        #[serde(rename_all = "camelCase")]
+        SourceUnavailable,
+        NetworkUnavailable,
+        ProxyAuthenticationRequired,
+        LocalStorageFailure,
+        CorruptDownload,
+        #[serde(rename_all = "camelCase")]
+        HuggingFaceAccessRequired {
+            access: HuggingFaceAccess,
+        },
+        #[serde(rename_all = "camelCase")]
+        Internal {
+            message: String,
+        },
+    }
+
+    /// What Hugging Face needs before it serves a refused repository's files: a signed-in account
+    /// (no token, or one it rejected), or that the signed-in account accept the repository's terms.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum HuggingFaceAccess {
+        SignIn,
+        AcceptTerms,
+    }
+}
 
 impl MemoryDomainId {
     const SYSTEM: &'static str = "system";
@@ -44,13 +723,6 @@ impl std::fmt::Display for MemoryDomainId {
     }
 }
 
-/// Stable cross-process identity of one execution device: the serialized Seismic device
-/// selector (for example `metal:<registry-id>`, `cuda:<uuid>`, `vulkan:<uuid>`, `host-cpu`).
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HardwareDeviceId(String);
-
 impl HardwareDeviceId {
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
@@ -68,13 +740,6 @@ impl std::fmt::Display for HardwareDeviceId {
         self.0.fmt(formatter)
     }
 }
-
-/// Stable cross-process identity of one piece of hardware: the serialized Seismic physical
-/// identity (`host`, `registry:<id>` or `uuid:<uuid>`), which every executor viewing it shares.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HardwarePhysicalDeviceId(String);
 
 impl HardwarePhysicalDeviceId {
     #[must_use]
@@ -143,17 +808,6 @@ pub enum ComponentRole {
     Auxiliary,
     Draft,
     Mtp,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ContentIdentity {
-    Sha256 { value: String },
-    GitOid { value: String },
-    Xet { value: String },
-    FileIdentity { value: String },
-    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,142 +998,6 @@ pub enum ModelAvailability {
     },
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DownloadStage {
-    Queued,
-    Resolving,
-    CheckingSpace,
-    Downloading,
-    Verifying,
-    Publishing,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CapabilitySupport {
-    Supported { parallel: Option<bool> },
-    Unsupported,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReasoningCapability {
-    Unsupported {
-        evidence: CapabilityEvidence,
-    },
-    Supported {
-        control: ReasoningControlDomain,
-        visibility: ReasoningVisibility,
-        delimiters: ReasoningDelimiters,
-        evidence: CapabilityEvidence,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReasoningControlDomain {
-    Toggle {
-        default: bool,
-    },
-    Effort {
-        levels: Vec<String>,
-        default: Option<String>,
-    },
-    Budget {
-        min_tokens: u32,
-        max_tokens: u32,
-        default_tokens: u32,
-    },
-    EffortAndBudget {
-        levels: Vec<String>,
-        default_effort: Option<String>,
-        min_tokens: u32,
-        max_tokens: u32,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningVisibility {
-    Hidden,
-    Preserved,
-    Configurable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReasoningDelimiters {
-    Unavailable,
-    Known { start: String, end: String },
-}
-
-/// Product-normalized reasoning selection. Native template spellings are kept in the compiled
-/// mapping rather than exposed through this identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct NormalizedReasoningEffort(pub String);
-
-impl NormalizedReasoningEffort {
-    pub fn parse(value: &str) -> Option<Self> {
-        let normalized = match value {
-            "off" | "no_think" | "disabled" => "none",
-            "extra_high" | "extra-high" | "very_high" => "xhigh",
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "adaptive" => value,
-            _ => return None,
-        };
-        Some(Self(normalized.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AutomaticReasoningBudget {
-    Disabled,
-    FixedTokens { tokens: u32 },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct NativeReasoningControls {
-    /// `None` omits the native backend's dedicated control and preserves the authored template default.
-    pub enable_thinking: Option<bool>,
-    pub template_args: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReasoningEffortMapping {
-    pub effort: NormalizedReasoningEffort,
-    pub controls: NativeReasoningControls,
-    pub automatic_budget: AutomaticReasoningBudget,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReasoningProfile {
-    pub default_effort: Option<NormalizedReasoningEffort>,
-    pub mappings: Vec<ReasoningEffortMapping>,
-    pub template_fingerprint: String,
-}
-
-impl ReasoningProfile {
-    pub fn mapping(&self, effort: &NormalizedReasoningEffort) -> Option<&ReasoningEffortMapping> {
-        self.mappings
-            .iter()
-            .find(|mapping| &mapping.effort == effort)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CapabilityEvidence {
-    NativeTemplate { fingerprint: String },
-    BoundedTemplateProbe { fingerprint: String },
-    DeclaredMetadata { source: String },
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 // This is a wire contract: introducing a nested payload solely to equalize in-memory variant
@@ -504,244 +1022,21 @@ pub enum InventoryProperties {
     },
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HardwareDeviceKind {
-    Cpu,
-    Gpu,
-    IntegratedGpu,
-    Accelerator,
-    Unknown,
-}
-
-/// One backend's handle on a physical device.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareExecutor {
-    pub id: HardwareDeviceId,
-    pub backend: ExecutionBackend,
-    pub name: String,
-    pub description: String,
-    /// The access paths device storage is allocated from, in order.
-    pub device_placement: Vec<u32>,
-    /// The access paths upload storage is allocated from, in order.
-    pub upload_placement: Vec<u32>,
-    pub availability: HardwareExecutorAvailability,
-}
-
-/// Whether an executor can run: with its device placement's stable fit, or
-/// the reason it cannot.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HardwareExecutorAvailability {
-    Available { stable_capacity_bytes: u64 },
-    Unavailable { reason: String },
-}
-
-/// An execution backend compiled into the inference engine.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionBackend {
-    Cpu,
-    Metal,
-    Cuda,
-    Vulkan,
-}
-
-/// One piece of hardware, with every executor that views it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwarePhysicalDevice {
-    pub id: HardwarePhysicalDeviceId,
-    pub kind: HardwareDeviceKind,
-    pub executors: Vec<HardwareExecutor>,
-}
-
-/// A place bytes live, and what the service plans against in it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareStore {
-    pub id: MemoryDomainId,
-    pub total_capacity_bytes: u64,
-    /// The interface that reported the capacity.
-    pub capacity_basis: HardwareReportedBy,
-    /// The capacity within process limits, less the planning reserve.
-    pub stable_capacity_bytes: u64,
-    /// The capacity within process limits.
-    pub allocation_capacity_bytes: u64,
-    pub planning_reserve_bytes: u64,
-    pub emergency_reserve_bytes: u64,
-}
-
-/// Host RAM, memory the OS manages, with what the OS reports of it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareHostRam {
-    pub store: HardwareStore,
-    /// What the OS reports available to every program, before this
-    /// process's limits.
-    pub available_bytes: u64,
-    /// What this process may still take: the OS's availability within every
-    /// process limit.
-    pub current_free_bytes: u64,
-}
-
-/// A volume, with the space the OS reports available to this process.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareObservedStore {
-    pub store: HardwareStore,
-    pub current_free_bytes: u64,
-}
-
-/// Memory the OS does not manage, owned by one physical device. Its headroom
-/// is what opened executors leave, which only a resident worker reads.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareDeviceMemory {
-    pub physical_device_id: HardwarePhysicalDeviceId,
-    pub store: HardwareStore,
-    pub current_free_bytes: Option<u64>,
-}
-
-/// The interface, and the figure of it, a reported value comes from.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HardwareReportedBy {
-    LinuxMemTotal,
-    MacOsMemsize,
-    WindowsTotalPhys,
-    LinuxMemAvailable,
-    MachMovablePages,
-    MachAllocatablePages,
-    WindowsPhysicalAndCommit,
-    CpuAddressSpace,
-    MetalMaxBufferLength,
-    MetalRecommendedWorkingSet,
-    MetalWorkingSetUnallocated,
-    CudaTotalMemory,
-    CudaUsableMemory,
-    CudaFree,
-    VulkanHeap,
-    VulkanHeapBudget,
-    VulkanHeaps,
-    VulkanHeapsBeyondDedicated,
-    VulkanMaxAllocation,
-    CudaTotalBeyondDedicated,
-    MetalWorkingSetBeyondDedicated,
-    DxgiDedicatedMemory,
-    LinuxSysfsCache,
-    MacOsSysctlCache,
-    WindowsProcessorCache,
-    CudaL2Cache,
-    FilesystemSize,
-    FilesystemAvailable,
-}
-
-/// An executor reading and writing a store directly, under its grant.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareAccessPath {
-    /// Index in this snapshot's access paths; placements reference this index.
-    pub id: u32,
-    pub executor: HardwareDeviceId,
-    pub store: MemoryDomainId,
-    pub grant: Option<HardwareGrant>,
-}
-
-/// What an executor's driver lets this process place along one path.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareGrant {
-    pub bytes: u64,
-    /// The interface that reported the grant.
-    pub basis: HardwareReportedBy,
-    /// What is left of the grant, where a reading without an opened
-    /// executor reports it.
-    pub remaining_bytes: Option<u64>,
-}
-
-/// Bytes moved between two stores by an executor's copy mechanism.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareTransferPath {
-    pub from: MemoryDomainId,
-    pub to: MemoryDomainId,
-    pub executor: HardwareDeviceId,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareSnapshot {
-    pub captured_at: u64,
-    pub platform: String,
-    pub architecture: String,
-    #[serde(default)]
-    pub system_product_name: Option<String>,
-    pub cpu_model: Option<String>,
-    /// OS-reported physical CPU cores, independent of process scheduling limits.
-    pub physical_cores: Option<usize>,
-    pub logical_cores: usize,
-    /// Engine build identity: engine version plus kernel bundle identity.
-    pub native_build: String,
-    /// Backends that discovery could not enumerate on this machine, with the engine's own reason,
-    /// for example an absent driver or a backend this build lacks. Empty when every backend
-    /// enumerated.
-    #[serde(default)]
-    pub backend_diagnostics: Vec<HardwareBackendDiagnostic>,
-    pub topology_fingerprint: String,
-    pub physical_devices: Vec<HardwarePhysicalDevice>,
-    /// The serving device: the executor the service selected once over its topology, which it
-    /// assesses every model on and loads every model on. The service does not run without one.
-    pub selected_executor: HardwareDeviceId,
-    /// Memory the OS manages; every machine has it.
-    pub host_ram: HardwareHostRam,
-    pub device_memory: Vec<HardwareDeviceMemory>,
-    /// The filesystems of the model store and the kernel cache.
-    pub volumes: Vec<HardwareObservedStore>,
-    pub access_paths: Vec<HardwareAccessPath>,
-    pub transfer_paths: Vec<HardwareTransferPath>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HardwareBackendDiagnostic {
-    pub source: HardwareDiagnosticSource,
-    pub message: String,
-}
-
-/// What a discovery diagnostic is about: one backend's enumeration, or the
-/// OS's adapter interface (DXGI).
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum HardwareDiagnosticSource {
-    Backend { backend: ExecutionBackend },
-    Adapters,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPreviewSource {
     pub repository: String,
     pub revision: String,
-    pub primary_gguf: PathBuf,
+    /// Ordered shard paths for the primary GGUF component (1 element for an unsplit GGUF).
+    pub shards: Vec<PathBuf>,
     pub additional_components: Vec<ModelPreviewComponentSource>,
+}
+
+impl ModelPreviewSource {
+    #[must_use]
+    pub fn primary_gguf(&self) -> Option<&std::path::Path> {
+        self.shards.first().map(PathBuf::as_path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,66 +1067,17 @@ impl ModelPreviewComponentRole {
     }
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HuggingFaceModelSearchRequest {
-    pub query: String,
-    pub limit: u32,
-}
-
-/// One repository. `unsupported` is empty for a repository whose architecture the engine runs,
-/// else it names that architecture. `variant_of` is the catalog model whose shape fingerprint the
-/// repository's GGUF has. `version_count` is how many GGUFs the repository's file list offers
-/// (split shards counted once, projectors excluded), approximate since drafters are not told apart.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HuggingFaceModelSearchResult {
-    pub repository: String,
-    pub commit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub last_modified: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub downloads: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub likes: Option<u64>,
-    pub gated: bool,
-    pub private: bool,
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub architecture: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub variant_of: Option<crate::models::ModelId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false, minimum = 1))]
-    pub version_count: Option<u32>,
-    pub unsupported: Vec<crate::models::UnsupportedReason>,
-}
-
-/// Results of every architecture, unsupported ones last; catalog and drafter repositories
-/// excluded.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HuggingFaceModelSearchResults {
-    pub results: Vec<HuggingFaceModelSearchResult>,
-}
-
-/// The Hugging Face token presented on every later Hub request; without one, Hub requests are
-/// anonymous. It is write-only: no response carries it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HuggingFaceCredential {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub token: Option<String>,
+impl HuggingFaceRepositoryCheck {
+    /// Whether the check found what the repository is: not a model, or a model that doesn't run
+    /// or whose recommended version was found. An incomplete check is one whose reads or
+    /// assessments failed or ran out of time.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        match self {
+            Self::NotAModel => true,
+            Self::Model { unsupported, recommended, .. } => !unsupported.is_empty() || recommended.is_some(),
+        }
+    }
 }
 
 impl std::fmt::Debug for HuggingFaceCredential {
@@ -841,52 +1087,6 @@ impl std::fmt::Debug for HuggingFaceCredential {
             .field("token", &self.token.as_ref().map(|_| "***"))
             .finish()
     }
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HuggingFaceRepositoryRequest {
-    pub repository: String,
-    pub revision: String,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HuggingFaceRepositoryFile {
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub path: PathBuf,
-    pub size_bytes: u64,
-    pub content: ContentIdentity,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HuggingFaceRepositorySnapshot {
-    pub repository: String,
-    pub commit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub last_modified: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub downloads: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub likes: Option<u64>,
-    pub gated: bool,
-    pub private: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub license: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub license_url: Option<String>,
-    pub base_models: Vec<String>,
-    pub tags: Vec<String>,
-    pub gguf_files: Vec<HuggingFaceRepositoryFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -981,40 +1181,6 @@ pub struct DownloadFileProgress {
     pub total_bytes: u64,
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum DownloadFailure {
-    Interrupted,
-    #[serde(rename_all = "camelCase")]
-    InsufficientDiskSpace {
-        required_bytes: u64,
-        available_bytes: u64,
-    },
-    #[serde(rename_all = "camelCase")]
-    SourceUnavailable,
-    NetworkUnavailable,
-    LocalStorageFailure,
-    CorruptDownload,
-    #[serde(rename_all = "camelCase")]
-    HuggingFaceAccessRequired {
-        access: HuggingFaceAccess,
-    },
-    #[serde(rename_all = "camelCase")]
-    Internal {
-        message: String,
-    },
-}
-
-/// What Hugging Face needs before it serves a refused repository's files: a signed-in account
-/// (no token, or one it rejected), or that the signed-in account accept the repository's terms.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HuggingFaceAccess {
-    SignIn,
-    AcceptTerms,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeletePlan {
@@ -1024,16 +1190,6 @@ pub struct DeletePlan {
     pub reclaimable_bytes: u64,
     pub retained_shared_bytes: u64,
     pub paths: Vec<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeletedModel {
-    pub id: InventoryEntryId,
-    pub deleted: bool,
-    pub freed_bytes: u64,
-    pub retained_shared_bytes: u64,
-    pub plan: DeletePlan,
 }
 
 pub type DownloadEventStream = BoxStream<'static, ModelDownloadEvent>;
@@ -1046,7 +1202,6 @@ pub trait ModelInventory: Send + Sync + 'static {
         &self,
         id: &InventoryEntryId,
     ) -> BoxFuture<'_, Result<DeletePlan, InventoryError>>;
-    fn delete(&self, id: &InventoryEntryId) -> BoxFuture<'_, Result<DeletedModel, InventoryError>>;
     fn resolve_ready(
         &self,
         id: &InventoryEntryId,
@@ -1057,6 +1212,71 @@ pub trait HardwareProvider: Send + Sync + 'static {
     fn snapshot(&self) -> BoxFuture<'_, Result<HardwareSnapshot, InventoryError>>;
 }
 
+/// Manages the active GPU selection of a running inference service.
+pub trait HardwareDeviceController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>>;
+    fn set_devices(
+        &self,
+        request: SetHardwareDevicesRequest,
+    ) -> BoxFuture<'_, Result<HardwareDeviceSelection, InventoryError>>;
+}
+
+/// Manages the configured RAM and VRAM limits of a running inference service.
+pub trait HardwareMemoryLimitsController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>>;
+    fn set_memory_limits(
+        &self,
+        request: HardwareMemoryLimits,
+    ) -> BoxFuture<'_, Result<HardwareMemoryLimits, InventoryError>>;
+}
+
+/// Active Magnitude-owned model store root directory on the inference host.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelStoreLocation {
+    pub root: String,
+}
+
+/// Request to switch the running inference service's model store root directory without restarting.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetModelStoreRequest {
+    pub root: String,
+}
+
+/// Active idle-unload timeout for resident models on the inference host.
+/// `None` disables automatic idle unloading.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelIdleTimeout {
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<u16>, minimum = 1, maximum = 65535, required = true)
+    )]
+    pub minutes: Option<std::num::NonZeroU16>,
+}
+
+/// Manages the idle-unload timeout of a running inference service without restarting.
+pub trait ModelIdleTimeoutController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>>;
+    fn set_idle_timeout(
+        &self,
+        timeout: ModelIdleTimeout,
+    ) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>>;
+}
+
+/// Manages the active model store root of a running inference service.
+pub trait ModelStoreController: Send + Sync + 'static {
+    fn current(&self) -> BoxFuture<'_, Result<ModelStoreLocation, InventoryError>>;
+    fn set_root(
+        &self,
+        request: SetModelStoreRequest,
+    ) -> BoxFuture<'_, Result<ModelStoreLocation, InventoryError>>;
+}
+
 /// Live Hugging Face search and resolution. Resolved commits are immutable snapshots for a
 /// subsequent preview or download, not catalog pins.
 pub trait HuggingFaceModelCatalog: Send + Sync + 'static {
@@ -1064,6 +1284,12 @@ pub trait HuggingFaceModelCatalog: Send + Sync + 'static {
         &self,
         request: HuggingFaceModelSearchRequest,
     ) -> BoxFuture<'_, Result<HuggingFaceModelSearchResults, InventoryError>>;
+
+    /// What a repository the search listed holds on this machine.
+    fn check(
+        &self,
+        request: HuggingFaceRepositoryCheckRequest,
+    ) -> BoxFuture<'_, Result<HuggingFaceRepositoryCheck, InventoryError>>;
 
     fn resolve(
         &self,

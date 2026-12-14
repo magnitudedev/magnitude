@@ -1,11 +1,13 @@
 // `attention_decode_k8v4` and `attention_prefill_k8v4` (affine K8/V4 history)
 // in Qwen's form on every accelerator present and the CPU: against their
 // portable body (the reference interpreter, small shapes) and against a host
-// model of that body (the dense host model over the decoded history, Qwen3.5
-// geometries and 512-column heads, long contexts).
+// model of that body (the dense host model over the decoded history and the
+// fresh rows' decoded encodings, Qwen3.5 geometries and 512-column heads, long
+// contexts).
 #![allow(dead_code)]
 
 mod common;
+mod declared;
 
 use magnitude_kernels::{attention_append_k8v4, attention_decode_k8v4, attention_prefill_k8v4};
 use seismic::{
@@ -15,6 +17,7 @@ use seismic::{
 use seismic_lang::registry::{f16_bits, f16_to_f32};
 
 include!("attention_common/fixtures.rs");
+include!("attention_common/verify.rs");
 
 const KEY_BITS: u32 = 8;
 const VALUE_BITS: u32 = 4;
@@ -71,6 +74,13 @@ fn encode(x: &[f32], bits: u32) -> (Vec<u32>, Vec<u16>) {
         coefficients.extend([scale, zero]);
     }
     (words, coefficients)
+}
+
+/// A fresh vector as history holds it, which every read of it attends: its
+/// encoding decoded.
+fn held(x: &[f32], bits: u32) -> Vec<f32> {
+    let (codes, coefficients) = encode(x, bits);
+    decode(&codes, &coefficients, bits, x.len())
 }
 
 fn decode(words: &[u32], coefficients: &[u16], bits: u32, width: usize) -> Vec<f32> {
@@ -149,8 +159,9 @@ impl Encoded {
         Self { case, planes }
     }
 
-    /// The host model: the dense host model over the decoded history, and the
-    /// planes after the rows' appends (encoded prepared keys and values).
+    /// The host model: the dense host model over the decoded history, every
+    /// fresh row read as its encoding decoded, and the planes after the
+    /// rows' appends (encoded prepared keys and values).
     fn expected(&self) -> (Vec<f32>, Planes) {
         let geometry = self.case.geometry;
         let w = geometry.w();
@@ -160,7 +171,9 @@ impl Encoded {
             decoded.history_key[vector * w..][..w].copy_from_slice(&key);
             decoded.history_value[vector * w..][..w].copy_from_slice(&value);
         }
-        let (gated, keys, values) = decoded.expected();
+        let (gated, keys, values) = decoded.expected_holding(&|_, _| true, &|vector, key| {
+            held(vector, if key { KEY_BITS } else { VALUE_BITS })
+        });
         let mut planes = self.planes.clone();
         let (kw, vw) = (w * KEY_BITS as usize / 32, w * VALUE_BITS as usize / 32);
         let c = coefficient_elements(w);
@@ -188,7 +201,7 @@ fn u32_tensor(device: &Device, shape: &[usize], values: &[u32]) -> Tensor {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::u32(), &shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::u32(), &shape, &bytes).unwrap()
 }
 
 fn f16_tensor(device: &Device, shape: &[usize], bits: &[u16]) -> Tensor {
@@ -197,7 +210,7 @@ fn f16_tensor(device: &Device, shape: &[usize], bits: &[u16]) -> Tensor {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::f16(), &shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::f16(), &shape, &bytes).unwrap()
 }
 
 fn words(tensor: &Tensor) -> Vec<u32> {
@@ -250,6 +263,8 @@ struct Bound {
     value_codes: Tensor,
     value_coefficients: Tensor,
     slab_rows: u32,
+    /// What the case's kernel calls allocate through.
+    charges: seismic::Charges,
 }
 
 impl Bound {
@@ -267,11 +282,11 @@ impl Bound {
         let Geometry { kv, g, p, .. } = case.geometry;
         let (m, w, t) = (case.rows, case.geometry.w(), case.history_rows);
         assert_eq!(t % slab_rows, 0);
-        let mut slabs = SlabTensor::new(
+        let slabs = crate::common::slab_tensor(
             device,
             slab_rows as u64,
             t as u64,
-            vec![
+            &vec![
                 SlabRegion {
                     element: Element::u32(),
                     row_shape: vec![kv as u64, (w / 4) as u64],
@@ -288,16 +303,14 @@ impl Bound {
                     element: Element::f16(),
                     row_shape: vec![kv as u64, coefficient_elements(w) as u64],
                 },
-            ],
-        )
-        .unwrap();
+            ]);
         for index in 0..t / slab_rows {
-            assert_eq!(slabs.add_slab().unwrap(), index);
+            assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), index);
         }
         if reuse {
             assert!(t / slab_rows >= 3);
             slabs.free_slab(1).unwrap();
-            assert_eq!(slabs.add_slab().unwrap(), 1);
+            assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), 1);
         }
         for (region, bytes) in [
             encoded
@@ -375,6 +388,7 @@ impl Bound {
             value_codes,
             value_coefficients,
             slab_rows: slab_rows as u32,
+            charges: seismic::Charges::tally(device),
         }
     }
 
@@ -477,12 +491,13 @@ macro_rules! prefill_args {
 
 /// The Metal device, where one is present: the Metal-only tests' device.
 fn metal_device() -> Option<Device> {
-    seismic_native_tests::every_device().into_iter().find(|device| device.backend() == BackendName::Metal)
+    seismic_native_tests::devices(&[BackendName::Metal]).into_iter().next()
 }
 
 /// Whether Vulkan's vector decode form (SIMDS, SLICES, KEYWISE) is within the
-/// declaration's `where`: the per-key walk needs four subgroups, and the
-/// walk's shared bytes (the keywise walk's staging tiles among them) fit.
+/// declaration's `where`: the per-key walk needs four subgroups and the
+/// keywise walk two, and the walk's shared bytes (the keywise walk's staging
+/// tiles among them) fit.
 fn vulkan_vector_fits(geometry: Geometry, simds: u64, slices: u64, keywise: u64) -> bool {
     let (g, w) = (geometry.g as u64, geometry.w() as u64);
     let heads = g / slices;
@@ -494,12 +509,13 @@ fn vulkan_vector_fits(geometry: Geometry, simds: u64, slices: u64, keywise: u64)
             + (simds * w * 4)
                 .max(32 + g * w * 4 + simds * heads * 128 + g * w / 8 + simds * 512 * pitch)
     };
-    (keywise == 1 || simds >= 4) && bytes <= 32768
+    (simds >= 4 || (keywise == 1 && simds >= 2)) && bytes <= 32768
 }
 
-/// Vulkan's grouped-query matrix decode configurations (PARTS, SIMDS) whose
-/// SIMDS * 16 matrix rows hold the query group, within the declaration's
-/// shared bytes (the K/V tile, the subgroup scratch, the query tile).
+/// Vulkan's grouped-query matrix decode configurations (PARTS, SIMDS) of two
+/// subgroups at least whose SIMDS * 16 matrix rows hold the query group,
+/// within the declaration's shared bytes (the K/V tile, the subgroup
+/// scratch, the query tile and its rows' factors).
 fn vulkan_matrix_configs(
     geometry: Geometry,
     configs: &[(u64, u64)],
@@ -508,8 +524,9 @@ fn vulkan_matrix_configs(
     configs
         .iter()
         .filter(|(_, simds)| {
-            geometry.g as u64 <= simds * 16
-                && 64 * (w.min(256) + 8) + simds * 2048 + simds * 16 * (w + 8) * 2 <= 32768
+            *simds >= 2
+                && geometry.g as u64 <= simds * 16
+                && 64 * (w.min(256) + 8) + simds * 2048 + simds * 16 * ((w + 8) * 2 + 4) <= 32768
         })
         .map(|&(parts, simds)| {
             vec![
@@ -611,7 +628,7 @@ fn metal_matrix_configs(
     configs: &[(u64, u64, u64, u64)],
 ) -> Vec<Vec<(&'static str, u64)>> {
     let mut admitted: Vec<Vec<(&'static str, u64)>> = Vec::new();
-    for tokens in [1u64, 2, 4] {
+    for tokens in [1u64, 2, 4, 8] {
         let cols = metal_matrix_slices(geometry, tokens);
         for &(span, parts, simds, keys) in configs {
             let simds = simds.max(cols);
@@ -627,6 +644,25 @@ fn metal_matrix_configs(
             if metal_matrix_admits(geometry, tokens, simds, keys) && !admitted.contains(&config) {
                 admitted.push(config);
             }
+        }
+    }
+    // The head-band form: eight query heads of a two-row tile a
+    // threadgroup.
+    let w = geometry.w() as u64;
+    for &(span, parts, _, keys) in configs {
+        let config = vec![
+            ("SPAN", span),
+            ("PARTS", parts),
+            ("SIMDS", 4),
+            ("SLICES", 1),
+            ("MATRIX", 1),
+            ("KEYS", keys),
+            ("TOKENS", 2),
+            ("HEAD_BAND", 8),
+        ];
+        let fits = (2 * 8 * w * 2).max(keys * w * 4 + 2 * 4 * 8 * keys * 4) + 64 <= 32768;
+        if [64, 128, 256, 512].contains(&w) && fits && !admitted.contains(&config) {
+            admitted.push(config);
         }
     }
     admitted
@@ -674,10 +710,8 @@ fn decode_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'static
             ));
             configs
         }
-        BackendName::Cpu => [8, 4, 16, 1]
-            .into_iter()
-            .map(|parts| vec![("PARTS", parts)])
-            .collect(),
+        // The CPU's partitions are the pool's (`device.units`), not a setting.
+        BackendName::Cpu => vec![Vec::new()],
         // The last configuration slices the query group as finely as the
         // group and the simdgroups admit.
         BackendName::Metal => {
@@ -730,7 +764,6 @@ fn decode_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'static
             (32, 16, 8, 8),
             (32, 16, 2, 1),
             (64, 32, 2, 2),
-            (64, 16, 1, 1),
         ]
         .into_iter()
         .filter(|(_, _, _, slices)| group.is_multiple_of(*slices as usize))
@@ -751,7 +784,7 @@ fn decode_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'static
         })
         .chain(vulkan_matrix_configs(
             geometry,
-            &[(16, 1), (64, 2), (32, 4)],
+            &[(16, 2), (64, 2), (32, 4)],
         ))
         .collect(),
     }
@@ -848,11 +881,11 @@ fn prefill_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'stati
             ]
         })
         .collect(),
-        // One CPU form, without parameters.
-        BackendName::Cpu => vec![Vec::new()],
+        // Each declared row block, which never changes result bits.
+        BackendName::Cpu => [16, 8, 32, 4].into_iter().map(|rows| vec![("ROWS", rows)]).collect(),
         // ROWS = 64 is admissible at every tested geometry (ROWS / G <= 32,
         // and the W = 256 tile fits the shared bound).
-        BackendName::Vulkan => [1, 256, 512]
+        BackendName::Vulkan => [128, 256, 512]
             .into_iter()
             .map(|split| vec![("ROWS", 64), ("SPLIT_GROUPS", split)])
             .collect(),
@@ -881,6 +914,40 @@ fn prefill_configs(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'stati
                 .collect()
         }
     }
+}
+
+/// A configuration's value of parameter `name`, where it names one.
+fn param(config: &[(&'static str, u64)], name: &str) -> Option<u64> {
+    config
+        .iter()
+        .find(|(param, _)| *param == name)
+        .map(|(_, value)| *value)
+}
+
+/// The first of `decode_configs` of `backend` at `geometry` of each kernel
+/// body or branch it selects, not per tuning size: Metal's vector form and
+/// its matrix form at each row tile (TOKENS), Vulkan's vector walks
+/// (KEYWISE) and matrix form, CUDA's vector form and matrix form with
+/// queries in shared memory and in registers (QREG), over heads wider than
+/// 256 columns also each column split (COLUMNS), and the CPU's one form.
+fn decode_forms(backend: BackendName, geometry: Geometry) -> Vec<Vec<(&'static str, u64)>> {
+    let wide = geometry.w() > 256;
+    let mut forms = Vec::new();
+    let mut chosen = Vec::new();
+    for config in decode_configs(backend, geometry) {
+        let form = [
+            param(&config, "MATRIX"),
+            param(&config, "TOKENS"),
+            param(&config, "KEYWISE"),
+            param(&config, "QREG"),
+            param(&config, "COLUMNS").filter(|_| wide),
+        ];
+        if !forms.contains(&form) {
+            forms.push(form);
+            chosen.push(config);
+        }
+    }
+    chosen
 }
 
 /// The specialization of `params` on `device`: GPU forms take the geometry's
@@ -950,9 +1017,9 @@ fn decode_kernel_with_sinks(
     params: &[(&'static str, u64)],
     sinks: usize,
 ) -> seismic::NativeKernel<attention_decode_k8v4::Entry> {
-    attention_decode_k8v4::native_for_device_with(
+    declared::prepared(
         device,
-        attention_decode_k8v4::Elements { A: Element::bf16() },
+        &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
         &specialization_on(device, geometry, params).with_static("SK", sinks as u64),
     )
     .unwrap()
@@ -1022,9 +1089,9 @@ fn prefill_kernel_with_sinks(
     params: &[(&'static str, u64)],
     sinks: usize,
 ) -> seismic::NativeKernel<attention_prefill_k8v4::Entry> {
-    attention_prefill_k8v4::native_for_device_with(
+    declared::prepared(
         device,
-        attention_prefill_k8v4::Elements { A: Element::bf16() },
+        &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
         &prefill_specialization(device, geometry, params).with_static("SK", sinks as u64),
     )
     .unwrap()
@@ -1114,7 +1181,7 @@ fn metal_direct_prefill_retains_state_at_1024_rows() {
         let mut reference_bound = Bound::new(&device, &encoded);
         let reference = bf16_values(
             &prefill_kernel(&device, geometry, &default)
-                .call(prefill_args!(reference_bound, encoded.case))
+                .call(&reference_bound.charges, prefill_args!(reference_bound, encoded.case))
                 .unwrap()
                 .value,
         );
@@ -1133,7 +1200,7 @@ fn metal_direct_prefill_retains_state_at_1024_rows() {
             ];
             let mut bound = Bound::new(&device, &encoded);
             let gated = prefill_kernel(&device, geometry, &config)
-                .call(prefill_args!(bound, encoded.case))
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
                 .unwrap()
                 .value;
             let label = format!(
@@ -1175,9 +1242,9 @@ fn metal_coissue_prefill_admits_only_launches_that_fit_every_segment_class() {
                 ("DIRECT", 1),
                 ("COISSUE", 1),
             ];
-            let admitted = attention_prefill_k8v4::native_for_device_with(
+            let admitted = declared::prepared(
                 &device,
-                attention_prefill_k8v4::Elements { A: Element::bf16() },
+                &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
                 &prefill_specialization(&device, geometry, &config),
             )
             .is_ok();
@@ -1197,9 +1264,9 @@ fn metal_coissue_prefill_admits_only_launches_that_fit_every_segment_class() {
         ("COISSUE", 1),
     ];
     assert!(
-        attention_prefill_k8v4::native_for_device_with(
+        declared::prepared(
             &device,
-            attention_prefill_k8v4::Elements { A: Element::bf16() },
+            &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
             &prefill_specialization(&device, MINICPM5, &minicpm),
         )
         .is_err()
@@ -1288,7 +1355,7 @@ fn cuda_prefill_of_two_piece_heads_matches_host_model() {
                     None => Bound::new(&device, &encoded),
                 };
                 let gated = prefill_kernel(&device, geometry, &config)
-                    .call(prefill_args!(bound, encoded.case))
+                    .call(&bound.charges, prefill_args!(bound, encoded.case))
                     .unwrap()
                     .value;
                 check(
@@ -1349,14 +1416,14 @@ fn metal_form_agrees_with_the_default(
         let mut direct_bound = bind(&device);
         let reference = bf16_values(
             &prefill_kernel(&device, geometry, &default)
-                .call(prefill_args!(direct_bound, encoded.case))
+                .call(&direct_bound.charges, prefill_args!(direct_bound, encoded.case))
                 .unwrap()
                 .value,
         );
         for config in configs(geometry) {
             let mut bound = bind(&device);
             let gated = prefill_kernel(&device, geometry, &config)
-                .call(prefill_args!(bound, encoded.case))
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
                 .unwrap()
                 .value;
             let label = format!(
@@ -1539,7 +1606,7 @@ fn metal_prefill_reads_scattered_history_tiles() {
         let run = |encoded: &Encoded, config: &[(&'static str, u64)]| {
             let mut bound = Bound::new_with_slab_rows(&device, encoded, slab_rows, false);
             let gated = prefill_kernel(&device, geometry, config)
-                .call(prefill_args!(bound, encoded.case))
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
                 .unwrap()
                 .value;
             (gated, bound)
@@ -1570,9 +1637,9 @@ fn metal_prefill_reads_scattered_history_tiles() {
         // alone, which reads the history in place: the default's result bit
         // for bit. The forms over decoded history are outside its domain.
         let unlisted = |direct: u64| {
-            attention_prefill_k8v4::native_for_device_with(
+            declared::prepared(
                 &device,
-                attention_prefill_k8v4::Elements { A: Element::bf16() },
+                &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
                 &visible_prefill(&device, specialization_on(
                     &device,
                     geometry,
@@ -1590,7 +1657,7 @@ fn metal_prefill_reads_scattered_history_tiles() {
         bound.history_tiles = i32_tensor(&device, &[0, 1], &[]);
         let gated = unlisted(0)
             .unwrap()
-            .call(prefill_args!(bound, scattered.case))
+            .call(&bound.charges, prefill_args!(bound, scattered.case))
             .unwrap()
             .value;
         assert!(
@@ -1659,7 +1726,7 @@ fn metal_direct_prefill_resumes_across_rounds() {
                 .chain(form.iter().copied())
                 .collect::<Vec<_>>();
             let gated = prefill_kernel(&device, geometry, &config)
-                .call(prefill_args!(bound, encoded.case))
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
                 .unwrap()
                 .value;
             (gated, bound)
@@ -1719,9 +1786,7 @@ fn metal_direct_prefill_resumes_across_rounds() {
         .iter()
         .fold(0f32, |largest, value| largest.max(value.abs()));
     for (index, (resumed, whole)) in resumed.iter().zip(&whole).enumerate() {
-        let step = f32::from_bits(
-            (resumed.abs().max(whole.abs()).to_bits() & 0x7f80_0000).saturating_sub(7 << 23),
-        );
+        let step = bf16_step(resumed.abs().max(whole.abs()));
         assert!(
             (resumed - whole).abs() <= (2.0 * step).max(scale / 2048.0),
             "element {index}: {resumed} over rounds, {whole} in one"
@@ -1758,6 +1823,11 @@ fn metal_direct_prefill_resumes_across_rounds() {
             &expected,
         );
     }
+}
+
+/// One BF16 rounding step at the magnitude of `x` (2^-7 of its binade).
+fn bf16_step(x: f32) -> f32 {
+    f32::from_bits((x.abs().to_bits() & 0x7f80_0000).saturating_sub(7 << 23))
 }
 
 /// Gated outputs agree with the host model within bf16 publication plus
@@ -1841,7 +1911,6 @@ fn check(
 /// tolerance.
 fn check_host_model_against_portable_body(entry: &str, encoded: &Encoded) {
     use seismic_lang::{
-        checked::{SourceFile},
         entry::ElementBindings,
         failure::SourceTermination,
         interp::{Arg, Interpreter, OutcomeValue, TensorData},
@@ -1850,20 +1919,7 @@ fn check_host_model_against_portable_body(entry: &str, encoded: &Encoded) {
         types::DType,
     };
     let case = &encoded.case;
-    let mut sources = seismic_std::sources();
-    sources.push(SourceFile {
-        path: "attention.seismic".into(),
-        text: include_str!("../kernels/attention.seismic").into(),
-    });
-    sources.push(SourceFile {
-        path: "functions.seismic".into(),
-        text: include_str!("../kernels/functions.seismic").into(),
-    });
-    sources.push(SourceFile {
-        path: "rounding.seismic".into(),
-        text: include_str!("../kernels/rounding.seismic").into(),
-    });
-    let module = crate::common::check(sources);
+    let module = crate::common::kernels();
     let logical = module
         .entry(
             module.entry_named(entry).unwrap(),
@@ -2023,7 +2079,7 @@ fn decode_matches_portable_body_on(device: &Device, encoded: &Encoded) {
         let kernel = decode_kernel(device, GROUPED, &config);
         let mut bound = Bound::new(device, encoded);
         let gated = kernel
-            .call(args!(attention_decode_k8v4, bound, encoded.case))
+            .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
             .unwrap()
             .value;
         check(
@@ -2034,6 +2090,120 @@ fn decode_matches_portable_body_on(device: &Device, encoded: &Encoded) {
             &expected,
         );
     }
+}
+
+/// Every row of a verify block, at every verify width, attends its own
+/// affine history within the host model's bound (`check`), under every
+/// configuration the other tests sweep, on every backend: the same row over
+/// the same history, its earlier block rows fresh keys in the wider
+/// launches and history rows (as the widest launch appended them) in the
+/// narrower (`verify_blocks`). So a fresh key and value are read as their
+/// encoding, and a row reads its own keys' positions whichever rows share
+/// its launch or its tile and however far its tile's other rows reach; each
+/// launch appends its rows' vectors where they belong.
+///
+/// The histories: 8 rows (one key partition); 20 and 28 rows, whose block rows'
+/// 29 to 36 keys cross the first 32-key partition and tile; and two spans
+/// over 64-row slabs, whose keys run across a span edge at position 70 and a
+/// slab edge at position 123 (history row 128), both inside a 4-key batch,
+/// before the block's rows, so at every width some batch straddles each; and
+/// 2100 rows, past every swept configuration's PARTS x SPAN keys (at most
+/// 2048), so each partition holds several chunks of a row's keys.
+#[test]
+fn verify_rows_attend_their_history_at_every_width() {
+    // (label, history spans, store rows, rows per slab)
+    // Store rows are sized from each history's end + `VERIFY_ROWS` so the
+    // widest verify block's destinations always fit in the backing slabs.
+    let histories: [(&str, &[(i32, i32)], usize, usize); 5] = [
+        ("8 history rows", &[(0, 8)], 8 + VERIFY_ROWS, 8 + VERIFY_ROWS),
+        ("20 history rows", &[(0, 20)], 20 + VERIFY_ROWS, 20 + VERIFY_ROWS),
+        ("28 history rows", &[(0, 28)], 28 + VERIFY_ROWS, 28 + VERIFY_ROWS),
+        (
+            "two spans over 64-row slabs",
+            &[(0, 70), (75, 150)],
+            (150 + VERIFY_ROWS).next_multiple_of(64),
+            64,
+        ),
+        (
+            "2100 history rows",
+            &[(0, 2100)],
+            (2100 + VERIFY_ROWS).next_multiple_of(64),
+            64,
+        ),
+    ];
+    // Every configuration where other tests sweep them, one per form at
+    // Qwen3.6 35B's geometry.
+    type Configs = fn(BackendName, Geometry) -> Vec<Vec<(&'static str, u64)>>;
+    let geometries: [(&str, Geometry, u64, Configs); 3] = [
+        ("grouped", GROUPED, 120, decode_configs),
+        ("qwen35b", QWEN35B, 121, decode_forms),
+        ("sliced", SLICED, 122, decode_configs),
+    ];
+    let mut failures = Vec::new();
+    for device in seismic_native_tests::every_device() {
+        for (name, geometry, seed, configs) in geometries {
+            let row = geometry.kv * geometry.g * geometry.w();
+            for (history, spans, store, slab_rows) in histories {
+                let widest = Encoded::new(Case::new(
+                    geometry,
+                    store,
+                    spans.len(),
+                    &verify_rows(spans, 0..VERIFY_ROWS),
+                    seed,
+                ));
+                let expected = widest.expected();
+                for config in configs(device.backend(), geometry) {
+                    let label = format!("{name} {history} {:?} {config:?}", device.backend());
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let kernel = decode_kernel(&device, geometry, &config);
+                        // Each launch against the widest block's host model
+                        // (its rows `rows`), its appended vectors among the
+                        // widest block's; the planes it leaves.
+                        let run = |encoded: &Encoded, label: &str, rows: std::ops::Range<usize>| {
+                            let mut bound =
+                                Bound::new_with_slab_rows(&device, encoded, slab_rows, false);
+                            let gated = kernel
+                                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
+                                .unwrap()
+                                .value;
+                            let block = (
+                                expected.0[rows.start * row..rows.end * row].to_vec(),
+                                expected.1.clone(),
+                            );
+                            check(label, &widest, &gated, &bound, &block);
+                            bound.planes()
+                        };
+                        let planes = run(&widest, &format!("{label} width {VERIFY_ROWS}"), 0..VERIFY_ROWS);
+                        for block in verify_blocks() {
+                            let mut case = Case::new(
+                                geometry,
+                                store,
+                                spans.len(),
+                                &verify_rows(spans, block.clone()),
+                                seed,
+                            );
+                            let rows = |values: &[f32]| {
+                                let per = values.len() / VERIFY_ROWS;
+                                values[block.start * per..block.end * per].to_vec()
+                            };
+                            case.query_gate = rows(&widest.case.query_gate);
+                            case.key = rows(&widest.case.key);
+                            case.value = rows(&widest.case.value);
+                            let narrow = Encoded {
+                                case,
+                                planes: planes.clone(),
+                            };
+                            run(&narrow, &format!("{label} rows {block:?}"), block.clone());
+                        }
+                    }));
+                    if outcome.is_err() {
+                        failures.push(label);
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "failed: {failures:?}");
 }
 
 /// Nemotron 3.5 Bolt's draft attention: 2 kv heads of 16 query heads, 128
@@ -2069,7 +2239,7 @@ fn sinks_decode_and_prefill_match_host_model() {
                 let kernel = decode_kernel_with_sinks(&device, geometry, &config, 1);
                 let mut bound = Bound::new(&device, encoded);
                 let gated = kernel
-                    .call(args!(attention_decode_k8v4, bound, encoded.case))
+                    .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                     .unwrap()
                     .value;
                 check(
@@ -2087,7 +2257,7 @@ fn sinks_decode_and_prefill_match_host_model() {
                 let kernel = prefill_kernel_with_sinks(&device, geometry, &config, 1);
                 let mut bound = Bound::new(&device, encoded);
                 let gated = kernel
-                    .call(prefill_args!(bound, encoded.case))
+                    .call(&bound.charges, prefill_args!(bound, encoded.case))
                     .unwrap()
                     .value;
                 check(
@@ -2127,7 +2297,7 @@ fn decode_reads_and_writes_across_affine_history_slabs() {
         for reused in [false, true] {
             let mut bound = Bound::new_with_slab_rows(&device, &encoded, 32, reused);
             let gated = kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2171,7 +2341,7 @@ fn decode_reads_spans_crossing_affine_history_slabs() {
             for reused in [false, true] {
                 let mut bound = Bound::new_with_slab_rows(&device, &encoded, 32, reused);
                 let gated = kernel
-                    .call(args!(attention_decode_k8v4, bound, encoded.case))
+                    .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                     .unwrap()
                     .value;
                 check(
@@ -2193,7 +2363,7 @@ fn decode_reads_spans_crossing_affine_history_slabs() {
 /// and the row's key count without walking the table serially.
 #[test]
 fn decode_reads_scattered_selected_runs() {
-    scattered_selected_runs(GROUPED);
+    scattered_selected_runs(GROUPED, false);
 }
 
 /// A selected read at Flash Next's attention geometry (12 query heads a kv
@@ -2201,12 +2371,22 @@ fn decode_reads_scattered_selected_runs() {
 /// one team and two teams of slices each gather the runs' keys into tiles.
 #[test]
 fn decode_reads_scattered_selected_runs_in_column_slices() {
-    scattered_selected_runs(SLICED);
+    scattered_selected_runs(SLICED, false);
+}
+
+/// Verify rows sharing a selected read (the same scattered runs, each row its
+/// own fresh rows) at Flash Next's attention geometry: the matrix form walks
+/// the rows' union once, its key tiles straddling runs across several rounds
+/// of 32 spans.
+#[test]
+fn decode_reads_shared_scattered_selected_runs() {
+    scattered_selected_runs(SLICED, true);
 }
 
 /// Rows reading scattered few-key runs (QSA's selected blocks) beside one
-/// long run, and a second row mixing runs of other lengths.
-fn scattered_selected_runs(geometry: Geometry) {
+/// long run, and a second row mixing runs of other lengths, or (`shared`)
+/// reading the first row's runs.
+fn scattered_selected_runs(geometry: Geometry, shared: bool) {
     let mut scattered = (0..70).map(|block| (8 * block, 8 * block + 4)).collect::<Vec<_>>();
     scattered.extend([(560, 573), (0, 0), (0, 0), (0, 0)]);
     let mut mixed = vec![(3, 9), (0, 0), (30, 34)];
@@ -2215,16 +2395,16 @@ fn scattered_selected_runs(geometry: Geometry) {
     mixed.push((540, 572));
     let rows = [
         Row {
-            spans: scattered,
+            spans: scattered.clone(),
             fresh: (0, 1),
             destination: 573,
             position: 573,
         },
         Row {
-            spans: mixed,
-            fresh: (1, 2),
+            spans: if shared { scattered.clone() } else { mixed },
+            fresh: if shared { (0, 2) } else { (1, 2) },
             destination: 574,
-            position: 572,
+            position: if shared { 574 } else { 572 },
         },
     ];
     let spans = rows[0].spans.len();
@@ -2236,7 +2416,7 @@ fn scattered_selected_runs(geometry: Geometry) {
             let kernel = decode_kernel(&device, geometry, &config);
             let mut bound = Bound::new_with_slab_rows(&device, &encoded, 32, false);
             let gated = kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2280,7 +2460,7 @@ fn prefill_matches_portable_body_on(device: &Device, encoded: &Encoded) {
         let kernel = prefill_kernel(device, SMALL, &config);
         let mut bound = Bound::new(device, encoded);
         let gated = kernel
-            .call(prefill_args!(bound, encoded.case))
+            .call(&bound.charges, prefill_args!(bound, encoded.case))
             .unwrap()
             .value;
         check(
@@ -2326,7 +2506,7 @@ fn prefill_reads_and_writes_across_affine_history_slabs() {
         let kernel = prefill_kernel(&device, GROUPED, &config);
         let mut bound = Bound::new_with_slab_rows(&device, &encoded, 32, true);
         let gated = kernel
-            .call(prefill_args!(bound, encoded.case))
+            .call(&bound.charges, prefill_args!(bound, encoded.case))
             .unwrap()
             .value;
         check(
@@ -2361,7 +2541,7 @@ fn qwen_geometry_decode_and_prefill_match_host_model_on(device: &Device) {
             let kernel = decode_kernel(device, QWEN, &config);
             let mut bound = Bound::new(device, &encoded);
             let gated = kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2391,7 +2571,7 @@ fn qwen_geometry_decode_and_prefill_match_host_model_on(device: &Device) {
                 let kernel = decode_kernel(device, QWEN, config);
                 let mut bound = Bound::new(device, &encoded);
                 let gated = kernel
-                    .call(args!(attention_decode_k8v4, bound, encoded.case))
+                    .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                     .unwrap()
                     .value;
                 check(
@@ -2419,7 +2599,7 @@ fn qwen_geometry_decode_and_prefill_match_host_model_on(device: &Device) {
             let kernel = prefill_kernel(device, QWEN, &config);
             let mut bound = Bound::new(device, &encoded);
             let gated = kernel
-                .call(prefill_args!(bound, encoded.case))
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2504,26 +2684,26 @@ fn wide_head_decode_and_prefill_match_host_model() {
                 );
                 let mut bound = Bound::new(&device, encoded);
                 let result = if is_decode {
-                    attention_decode_k8v4::native_for_device_with(
+                    declared::prepared(
                         &device,
-                        attention_decode_k8v4::Elements { A: Element::bf16() },
+                        &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
                         &specialization,
                     )
                     .map(|kernel| {
                         kernel
-                            .call(args!(attention_decode_k8v4, bound, encoded.case))
+                            .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                             .unwrap()
                             .value
                     })
                 } else {
-                    attention_prefill_k8v4::native_for_device_with(
+                    declared::prepared(
                         &device,
-                        attention_prefill_k8v4::Elements { A: Element::bf16() },
+                        &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
                         &prefill_specialization(&device, geometry, &config),
                     )
                     .map(|kernel| {
                         kernel
-                            .call(prefill_args!(bound, encoded.case))
+                            .call(&bound.charges, prefill_args!(bound, encoded.case))
                             .unwrap()
                             .value
                     })
@@ -2562,7 +2742,7 @@ fn large_group_decode_and_prefill_at_4k_match_host_model(geometry: Geometry) {
             let kernel = decode_kernel(&device, geometry, &config);
             let mut bound = Bound::new(&device, &encoded);
             let gated = kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2585,7 +2765,7 @@ fn large_group_decode_and_prefill_at_4k_match_host_model(geometry: Geometry) {
             let kernel = prefill_kernel(&device, geometry, &config);
             let mut bound = Bound::new(&device, &encoded);
             let gated = kernel
-                .call(prefill_args!(bound, encoded.case))
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2636,7 +2816,7 @@ fn metal_packed_four_minicpm5_matches_host_model() {
         let kernel = decode_kernel(&device, geometry, &config);
         let mut bound = Bound::new(&device, &encoded);
         let gated = kernel
-            .call(args!(attention_decode_k8v4, bound, encoded.case))
+            .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
             .unwrap()
             .value;
         check(
@@ -2683,7 +2863,7 @@ fn metal_packed_four_qwen35b_matches_host_model() {
             let kernel = decode_kernel(&device, geometry, &config);
             let mut bound = Bound::new(&device, &encoded);
             let gated = kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2722,7 +2902,7 @@ fn metal_qwen35b_single_row_matrix_slices_match_host_model() {
         let kernel = decode_kernel(&device, geometry, &config);
         let mut bound = Bound::new(&device, &encoded);
         let gated = kernel
-            .call(args!(attention_decode_k8v4, bound, encoded.case))
+            .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
             .unwrap()
             .value;
         check(
@@ -2757,7 +2937,7 @@ fn metal_packed_four_qwen35b_long_context_matches_host_model() {
     let kernel = decode_kernel(&device, geometry, &config);
     let mut bound = Bound::new(&device, &encoded);
     let gated = kernel
-        .call(args!(attention_decode_k8v4, bound, encoded.case))
+        .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
         .unwrap()
         .value;
     check(
@@ -2808,7 +2988,7 @@ fn metal_packed_four_padded_heads_match_host_model() {
             let kernel = decode_kernel(&device, geometry, &config);
             let mut bound = Bound::new(&device, &encoded);
             let gated = kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value;
             check(
@@ -2883,7 +3063,7 @@ fn gemma_head_geometry_matches_synthetic_reference() {
         let kernel = decode_kernel(&device, geometry, &configuration);
         let mut bound = Bound::new(&device, &encoded);
         let output = kernel
-            .call(args!(attention_decode_k8v4, bound, encoded.case))
+            .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
             .unwrap()
             .value;
         check(
@@ -2932,7 +3112,7 @@ fn gemma_g8_tuning_uses_portable_reference() {
         Ok(())
     });
     let result = attention_decode_k8v4::native_tune_with(
-        &device,
+        &bound.charges,
         attention_decode_k8v4::Elements { A: Element::bf16() },
         &specialization_on(&device, geometry, &[]),
         vec![seismic::TuningPoint {
@@ -3014,14 +3194,14 @@ fn gemma_form_decode_configurations_agree() {
             )
             .with_static("I", 0)
             .with_static("NV", 1);
-            let kernel = attention_decode_k8v4::native_for_device_with(
+            let kernel = declared::prepared(
                 &device,
-                attention_decode_k8v4::Elements { A: Element::bf16() },
+                &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
                 &spec,
             )
             .unwrap();
             let out = kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value;
             let actual = bf16_values(&out);
@@ -3072,14 +3252,15 @@ fn gemma_form_decode_configurations_agree() {
 /// `scale` times 8 rounding steps of the `bf16` activations, the engine's
 /// standard α.
 fn tuning_requirement(scale: f64) -> seismic::NumericalRequirement {
-    seismic::NumericalRequirement::RoundingSteps {
-        alpha: 8. * scale,
+    seismic::NumericalRequirement::FidelityMargin {
+        margin_bits: seismic::MARGIN_BITS - scale.log2(),
         activation: Some(seismic::DType::BF16),
+        weight_noise: None,
     }
 }
 
-/// A single fresh key has a simple independent result: its normalized value,
-/// repeated for every query head. This catches the actual Gemma form defect
+/// A single fresh key has a simple independent result: its normalized value as
+/// history holds it, repeated for every query head. This catches the actual Gemma form defect
 /// without assuming the default native implementation is mathematically correct.
 #[test]
 fn gemma_tuner_rejects_corrupted_fresh_only_attention() {
@@ -3131,7 +3312,7 @@ fn gemma_fresh_only_with_scale(scale: f64) {
     .map(|tensor| (tensor.clone(), tensor.read_to_host().unwrap()))
     .collect::<Vec<_>>();
     let result = attention_decode_k8v4::native_tune_with(
-        &device,
+        &bound.charges,
         attention_decode_k8v4::Elements { A: Element::bf16() },
         &spec,
         vec![seismic::TuningPoint {
@@ -3161,27 +3342,39 @@ fn gemma_fresh_only_with_scale(scale: f64) {
     for value in encoded.case.value.chunks_exact(w) {
         let squares = value.iter().map(|v| v * v).sum::<f32>();
         let inverse = 1. / (squares / w as f32 + encoded.case.epsilon).sqrt();
+        let value = held(
+            &value.iter().map(|v| bf16(v * inverse)).collect::<Vec<_>>(),
+            VALUE_BITS,
+        );
         for _ in 0..geometry.g {
-            expected.extend(value.iter().map(|v| bf16(v * inverse)));
+            expected.extend(value.iter().map(|v| bf16(*v)));
         }
     }
-    // A survey measures and times every configuration; the ones its
-    // requirement admits are the ones a search could serve.
-    let admitted = |record: &seismic::ConfigurationRecord| {
-        matches!(record.outcome, seismic::Outcome::Measured { .. })
-            && result.admitted(record).is_ok()
+    let seismic::TuningMethod::Survey { record, .. } = &result.method else {
+        panic!("expected survey method, got {:?}", result.method);
     };
-    for record in &result.configurations {
-        if admitted(record) {
-            let kernel = attention_decode_k8v4::native_for_device_with(
+    let surveyed = &record.points[0].work;
+    // A survey measures and times every distinct work at each point; the ones
+    // its requirement admits are the ones a search could serve.
+    let verdict = |work: &seismic::SurveyedWork| {
+        work.observation.map_or(Ok(()), |observation| {
+            seismic::admit(&result.observations[observation], &result.requirement)
+        })
+    };
+    let admitted = |work: &seismic::SurveyedWork| {
+        matches!(work.outcome, seismic::WorkOutcome::Measured(_)) && verdict(work).is_ok()
+    };
+    for work in surveyed {
+        if admitted(work) {
+            let kernel = declared::prepared(
                 &device,
-                attention_decode_k8v4::Elements { A: Element::bf16() },
-                &record.configuration.specialization(),
+                &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
+                &work.configuration.specialization(),
             )
             .unwrap();
             let actual = bf16_values(
                 &kernel
-                    .call(args!(attention_decode_k8v4, bound, encoded.case))
+                    .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                     .unwrap()
                     .value,
             );
@@ -3189,26 +3382,25 @@ fn gemma_fresh_only_with_scale(scale: f64) {
                 assert!(
                     a.is_finite() && (a - r).abs() <= 0.01 + 0.01 * r.abs(),
                     "admitted {:?} element {index}: {a} vs independent {r}",
-                    record.configuration.params
+                    work.configuration.params
                 );
             }
         }
     }
-    let historical = result
-        .configurations
+    let historical = surveyed
         .iter()
-        .find(|r| r.configuration.params["SIMDS"] == 8 && r.configuration.params["SLICES"] == 4)
+        .find(|w| w.configuration.params["SIMDS"] == 8 && w.configuration.params["SLICES"] == 4)
         .unwrap();
     eprintln!(
         "Historical Gemma configuration at precision scale {scale}: {:?}, {:?}",
         historical.outcome,
-        result.admitted(historical)
+        verdict(historical)
     );
-    assert!(result.configurations.iter().any(admitted));
+    assert!(surveyed.iter().any(admitted));
 }
 
 /// The target's ordered append and prepared-cache visibility preserve the
-/// serial dense-self computation across scalar and packed matrix forms.
+/// serial computation across scalar and packed matrix forms.
 #[test]
 fn prepared_causal_verification_matches_committed_prefix() {
     let geometry = Geometry {
@@ -3256,7 +3448,7 @@ fn prepared_causal_verification_matches_committed_prefix() {
             let run = |encoded: &Encoded| {
                 let mut bound = Bound::new(&device, encoded);
                 let result = kernel
-                    .call(args!(attention_decode_k8v4, bound, encoded.case))
+                    .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                     .unwrap()
                     .value;
                 bf16_values(&result)
@@ -3265,16 +3457,17 @@ fn prepared_causal_verification_matches_committed_prefix() {
             let committed = run(&serial);
             // A separate preparation makes every destination available before
             // attention. Redirect only the prior fresh row through the cache;
-            // the query's own row remains dense, preserving serial semantics.
+            // the query's own row stays fresh, read as its encoding as the
+            // serial launch reads it.
             let mut prepared = Bound::new(&device, &batch);
-            let append = attention_append_k8v4::native_for_device_with(
+            let append = declared::prepared(
                 &device,
-                attention_append_k8v4::Elements { A: Element::bf16() },
+                &attention_append_k8v4::native_entry_with(attention_append_k8v4::Elements { A: Element::bf16() }),
                 &append_specialization(&specialization_on(&device, geometry, &[])),
             )
             .unwrap();
             append
-                .call(args!(attention_append_k8v4, prepared, batch.case))
+                .call(&prepared.charges, args!(attention_append_k8v4, prepared, batch.case))
                 .unwrap();
             let mut cached_view = Bound::new(&device, &serial);
             std::mem::swap(&mut cached_view.key_codes, &mut prepared.key_codes);
@@ -3289,16 +3482,16 @@ fn prepared_causal_verification_matches_committed_prefix() {
             );
             let normalized = bf16_values(
                 &kernel
-                    .call(args!(attention_decode_k8v4, cached_view, serial.case))
+                    .call(&cached_view.charges, args!(attention_decode_k8v4, cached_view, serial.case))
                     .unwrap()
                     .value,
             );
             assert_eq!(
                 &normalized[64..128],
                 &committed[64..128],
-                "prepared cache view must preserve dense-self serial semantics"
+                "prepared cache view must preserve the serial semantics"
             );
-            eprintln!("prepared-cache prior + dense self matches committed prefix exactly");
+            eprintln!("prepared-cache prior + fresh self matches committed prefix exactly");
             let max = batched[64..128]
                 .iter()
                 .zip(&committed[64..128])
@@ -3327,19 +3520,19 @@ fn ordered_append_matches_fused_codec() {
             let encoded = Encoded::new(Case::new(geometry, 64, 2, &decode_rows(16), 731));
             let config = decode_configs(device.backend(), geometry).remove(0);
             let decode = decode_kernel(&device, geometry, &config);
-            let append = attention_append_k8v4::native_for_device_with(
+            let append = declared::prepared(
                 &device,
-                attention_append_k8v4::Elements { A: Element::bf16() },
+                &attention_append_k8v4::native_entry_with(attention_append_k8v4::Elements { A: Element::bf16() }),
                 &append_specialization(&specialization_on(&device, geometry, &[])),
             )
             .unwrap();
             let mut fused = Bound::new(&device, &encoded);
             let mut ordered = Bound::new(&device, &encoded);
             decode
-                .call(args!(attention_decode_k8v4, fused, encoded.case))
+                .call(&fused.charges, args!(attention_decode_k8v4, fused, encoded.case))
                 .unwrap();
             append
-                .call(args!(attention_append_k8v4, ordered, encoded.case))
+                .call(&ordered.charges, args!(attention_append_k8v4, ordered, encoded.case))
                 .unwrap();
             assert_eq!(
                 ordered.planes(),
@@ -3351,7 +3544,8 @@ fn ordered_append_matches_fused_codec() {
     }
 }
 
-/// With one visible key, attention returns its normalized value. Fully
+/// With one visible key, attention returns its normalized value as history
+/// holds it. Fully
 /// rotary 512-column scalar heads exposed native BF16 casts producing F16
 /// bits (1.0 became 0.0078125), hidden by comparison to the native default.
 #[test]
@@ -3384,7 +3578,11 @@ fn metal_gemma_fresh_scalar_preserves_bf16_values() {
             .flat_map(|value| {
                 let squares = value.iter().map(|v| v * v).sum::<f32>();
                 let inverse = 1.0 / (squares / w as f32 + encoded.case.epsilon).sqrt();
-                (0..geometry.g).flat_map(move |_| value.iter().map(move |v| bf16(v * inverse)))
+                let value = held(
+                    &value.iter().map(|v| bf16(v * inverse)).collect::<Vec<_>>(),
+                    VALUE_BITS,
+                );
+                (0..geometry.g).flat_map(move |_| value.clone().into_iter().map(bf16))
             })
             .collect();
         let mut bound = Bound::new(&device, &encoded);
@@ -3412,15 +3610,15 @@ fn metal_gemma_fresh_scalar_preserves_bf16_values() {
         )
         .with_static("I", 0)
         .with_static("NV", 1);
-        let kernel = attention_decode_k8v4::native_for_device_with(
+        let kernel = declared::prepared(
             &device,
-            attention_decode_k8v4::Elements { A: Element::bf16() },
+            &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
             &spec,
         )
         .unwrap();
         let actual = bf16_values(
             &kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value,
         );
@@ -3487,14 +3685,14 @@ fn codec_group32_storage_and_single_history_value_match_independent_recipe() {
             .with_static("NQ", 0)
             .with_static("N", 0)
             .with_static("I", 0);
-        let append = attention_append_k8v4::native_for_device_with(
+        let append = declared::prepared(
             &device,
-            attention_append_k8v4::Elements { A: Element::bf16() },
+            &attention_append_k8v4::native_entry_with(attention_append_k8v4::Elements { A: Element::bf16() }),
             &append_specialization(&base),
         )
         .unwrap();
         append
-            .call(args!(attention_append_k8v4, bound, encoded.case))
+            .call(&bound.charges, args!(attention_append_k8v4, bound, encoded.case))
             .unwrap();
         let actual = bound.planes();
         let (key_codes, key_coefficients) = encode(&encoded.case.key, 8);
@@ -3521,15 +3719,15 @@ fn codec_group32_storage_and_single_history_value_match_independent_recipe() {
             .with_static("N", 0)
             .with_static("I", 0)
             .with_static("F", 0);
-        let kernel = attention_decode_k8v4::native_for_device_with(
+        let kernel = declared::prepared(
             &device,
-            attention_decode_k8v4::Elements { A: Element::bf16() },
+            &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
             &spec,
         )
         .unwrap();
         let attended = bf16_values(
             &kernel
-                .call(args!(attention_decode_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                 .unwrap()
                 .value,
         );
@@ -3632,11 +3830,11 @@ fn actual_gemma_dense_and_affine_publication_share_prepared_values() {
             let specialization = append_specialization(
                 &specialization_on(&device, geometry, &[]).with_static("NV", 1),
             );
-            let mut dense_slabs = SlabTensor::new(
+            let dense_slabs = crate::common::slab_tensor(
                 &device,
                 m as u64,
                 m as u64,
-                vec![
+                &vec![
                     SlabRegion {
                         element: Element::bf16(),
                         row_shape: vec![kv as u64, w as u64],
@@ -3645,20 +3843,18 @@ fn actual_gemma_dense_and_affine_publication_share_prepared_values() {
                         element: Element::bf16(),
                         row_shape: vec![kv as u64, w as u64],
                     },
-                ],
-            )
-            .unwrap();
-            dense_slabs.add_slab().unwrap();
+                ]);
+            dense_slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
             let mut dense_key = dense_slabs.logical_region(0).unwrap();
             let mut dense_value = dense_slabs.logical_region(1).unwrap();
-            let dense = magnitude_kernels::attention_append_dense::native_for_device_with(
+            let dense = declared::prepared(
                 &device,
-                magnitude_kernels::attention_append_dense::Elements { A: Element::bf16() },
+                &magnitude_kernels::attention_append_dense::native_entry_with(magnitude_kernels::attention_append_dense::Elements { A: Element::bf16() }),
                 &dense_specialization(&specialization),
             )
             .unwrap();
             dense
-                .call(magnitude_kernels::attention_append_dense::Args {
+                .call(&bound.charges, magnitude_kernels::attention_append_dense::Args {
                     key: &bound.key,
                     value: &bound.value,
                     key_norm: &bound.key_norm,
@@ -3698,14 +3894,14 @@ fn actual_gemma_dense_and_affine_publication_share_prepared_values() {
                     device.backend()
                 );
             }
-            let affine = attention_append_k8v4::native_for_device_with(
+            let affine = declared::prepared(
                 &device,
-                attention_append_k8v4::Elements { A: Element::bf16() },
+                &attention_append_k8v4::native_entry_with(attention_append_k8v4::Elements { A: Element::bf16() }),
                 &specialization,
             )
             .unwrap();
             affine
-                .call(args!(attention_append_k8v4, bound, encoded.case))
+                .call(&bound.charges, args!(attention_append_k8v4, bound, encoded.case))
                 .unwrap();
             let actual = bound.planes();
             let expected = Planes::encode(geometry, &dense_k, &dense_v);
@@ -3897,14 +4093,23 @@ fn actual_gemma_prepared_history_consumers_match_decoded_oracle() {
             for head in 0..h {
                 let kh = head / g;
                 let q = &case.query_gate[(row * h + head) * w..][..w];
-                let keys = (0..case.history_rows)
-                    .map(|t| (&hk[(t * kv + kh) * w..][..w], &hv[(t * kv + kh) * w..][..w]))
-                    .chain((0..=row).map(|t| {
-                        (
+                // Over encoded history, a fresh row is read as history holds it.
+                let fresh = (0..=row)
+                    .map(|t| {
+                        let (k, v) = (
                             &case.key[(t * kv + kh) * w..][..w],
                             &case.value[(t * kv + kh) * w..][..w],
-                        )
-                    }))
+                        );
+                        if planes.is_some() {
+                            (held(k, KEY_BITS), held(v, VALUE_BITS))
+                        } else {
+                            (k.to_vec(), v.to_vec())
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let keys = (0..case.history_rows)
+                    .map(|t| (&hk[(t * kv + kh) * w..][..w], &hv[(t * kv + kh) * w..][..w]))
+                    .chain(fresh.iter().map(|(k, v)| (&k[..], &v[..])))
                     .collect::<Vec<_>>();
                 let scores = keys
                     .iter()
@@ -4000,11 +4205,11 @@ fn actual_gemma_prepared_history_consumers_match_decoded_oracle() {
             let encoded_prep = Encoded::new(prep);
             let mut inputs = Bound::new(&device, &encoded_prep);
             inputs.value_norm = f32_tensor(&device, &[1, w], &vec![1.0; w]);
-            let mut dense = SlabTensor::new(
+            let dense = crate::common::slab_tensor(
                 &device,
                 m as u64,
                 m as u64,
-                vec![
+                &vec![
                     SlabRegion {
                         element: Element::bf16(),
                         row_shape: vec![kv as u64, w as u64],
@@ -4013,23 +4218,21 @@ fn actual_gemma_prepared_history_consumers_match_decoded_oracle() {
                         element: Element::bf16(),
                         row_shape: vec![kv as u64, w as u64],
                     },
-                ],
-            )
-            .unwrap();
-            dense.add_slab().unwrap();
+                ]);
+            dense.add_slab(seismic::SlabFill::Zeroed).unwrap();
             let mut dk = dense.logical_region(0).unwrap();
             let mut dv = dense.logical_region(1).unwrap();
             let spec = dense_specialization(&append_specialization(
                 &specialization_on(&device, prep_geometry, &[]).with_static("NV", 1),
             ));
-            let publish = magnitude_kernels::attention_append_dense::native_for_device_with(
+            let publish = declared::prepared(
                 &device,
-                magnitude_kernels::attention_append_dense::Elements { A: Element::bf16() },
+                &magnitude_kernels::attention_append_dense::native_entry_with(magnitude_kernels::attention_append_dense::Elements { A: Element::bf16() }),
                 &spec,
             )
             .unwrap();
             publish
-                .call(magnitude_kernels::attention_append_dense::Args {
+                .call(&inputs.charges, magnitude_kernels::attention_append_dense::Args {
                     key: &inputs.key,
                     value: &inputs.value,
                     key_norm: &inputs.key_norm,
@@ -4050,16 +4253,16 @@ fn actual_gemma_prepared_history_consumers_match_decoded_oracle() {
                     key_amax_floor: 0.0,
                 })
                 .unwrap();
-            let affine_publish = attention_append_k8v4::native_for_device_with(
+            let affine_publish = declared::prepared(
                 &device,
-                attention_append_k8v4::Elements { A: Element::bf16() },
+                &attention_append_k8v4::native_entry_with(attention_append_k8v4::Elements { A: Element::bf16() }),
                 &append_specialization(
                     &specialization_on(&device, prep_geometry, &[]).with_static("NV", 1),
                 ),
             )
             .unwrap();
             affine_publish
-                .call(args!(attention_append_k8v4, inputs, encoded_prep.case))
+                .call(&inputs.charges, args!(attention_append_k8v4, inputs, encoded_prep.case))
                 .unwrap();
             let published_planes = inputs.planes();
             let dk = bf16_values(&dk);
@@ -4158,23 +4361,23 @@ fn actual_gemma_prepared_history_consumers_match_decoded_oracle() {
                 .with_static("N", 0)
                 .with_static("NV", 0);
                 let actual = if prefill {
-                    attention_prefill_k8v4::native_for_device_with(
+                    declared::prepared(
                         &device,
-                        attention_prefill_k8v4::Elements { A: Element::bf16() },
+                        &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
                         &spec,
                     )
                     .unwrap()
-                    .call(prefill_args!(bound, encoded.case))
+                    .call(&bound.charges, prefill_args!(bound, encoded.case))
                     .unwrap()
                     .value
                 } else {
-                    attention_decode_k8v4::native_for_device_with(
+                    declared::prepared(
                         &device,
-                        attention_decode_k8v4::Elements { A: Element::bf16() },
+                        &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
                         &spec,
                     )
                     .unwrap()
-                    .call(args!(attention_decode_k8v4, bound, encoded.case))
+                    .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
                     .unwrap()
                     .value
                 };
@@ -4271,16 +4474,16 @@ fn actual_gemma_sequential_publication_matches_batch() {
             let append_spec = append_specialization(
                 &specialization_on(&device, geometry, &[]).with_static("NV", 1),
             );
-            let append = attention_append_k8v4::native_for_device_with(
+            let append = declared::prepared(
                 &device,
-                attention_append_k8v4::Elements { A: Element::bf16() },
+                &attention_append_k8v4::native_entry_with(attention_append_k8v4::Elements { A: Element::bf16() }),
                 &append_spec,
             )
             .unwrap();
             let mut batch = Bound::new(&device, &encoded);
             batch.value_norm = f32_tensor(&device, &[1, w], &vec![1.0; w]);
             append
-                .call(args!(attention_append_k8v4, batch, encoded.case))
+                .call(&batch.charges, args!(attention_append_k8v4, batch, encoded.case))
                 .unwrap();
             let expected = batch.planes();
             let one = [Row {
@@ -4314,9 +4517,9 @@ fn actual_gemma_sequential_publication_matches_batch() {
                     .next()
                     .unwrap()
             };
-            let decode = attention_decode_k8v4::native_for_device_with(
+            let decode = declared::prepared(
                 &device,
-                attention_decode_k8v4::Elements { A: Element::bf16() },
+                &attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements { A: Element::bf16() }),
                 &specialization_on(&device, geometry, &params)
                     .with_static("I", 0)
                     .with_static("NV", 1),
@@ -4336,10 +4539,10 @@ fn actual_gemma_sequential_publication_matches_batch() {
                     if fused {
                         let mut args = args!(attention_decode_k8v4, sequential, one_encoded.case);
                         args.gate_function = -1;
-                        decode.call(args).unwrap();
+                        decode.call(&sequential.charges, args).unwrap();
                     } else {
                         append
-                            .call(args!(attention_append_k8v4, sequential, one_encoded.case))
+                            .call(&sequential.charges, args!(attention_append_k8v4, sequential, one_encoded.case))
                             .unwrap();
                     }
                 }
@@ -4410,5 +4613,804 @@ fn actual_gemma_sequential_publication_matches_batch() {
     assert!(
         matches,
         "actual sequential publication differs from batch; see per-plane diagnostics"
+    );
+}
+
+/// LFM2.5-2.6B's attention: eight kv heads of four query heads, 64 columns.
+const LFM: Geometry = Geometry { kv: 8, g: 4, p: 32, s: 0 };
+
+/// The CPU's vector tier against its portable tier over affine history, bit
+/// for bit: x86-64-v2 runs the portable body (each row decoded into scratch
+/// by the portable `affine_decode`, the body every x86 tier ran before the
+/// vector body), the detected tier the vector body. The pool's partitions,
+/// histories of 17, 77 and 1000 keys (none a whole number of 32-key blocks)
+/// across 48-row slabs, and query groups of 2, 4 and 12.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn cpu_vector_tier_matches_portable_tier() {
+    let Some(device) = seismic_native_tests::devices(&[BackendName::Cpu]).into_iter().next() else {
+        return;
+    };
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for (geometry, base) in [(GROUPED, 5), (SLICED, 65), (LFM, 988)] {
+        // Whole 48-row slabs past every row's destination.
+        let history_rows = (base as usize + 64).next_multiple_of(48);
+        let encoded = Encoded::new(Case::new(geometry, history_rows, 2, &decode_rows(base), 37));
+        let run = |tier: u64| {
+            let kernel = decode_kernel(&device, geometry, &[("cpu.tier", tier)]);
+            let mut bound = Bound::new_with_slab_rows(&device, &encoded, 48, false);
+            let gated = kernel.call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case)).unwrap().value;
+            gated.read_to_host().unwrap()
+        };
+        // Tier 0 is the detected tier; 1 names x86-64-v2.
+        assert!(
+            run(0) == run(1),
+            "KV {} G {} W {}: the vector tier differs from the portable tier",
+            geometry.kv,
+            geometry.g,
+            geometry.w()
+        );
+    }
+}
+
+/// On the CPU, each (kv head, row) splits its keys into one partition per
+/// pool participant (`device.units`), max(128, ceil(keys / units)) keys
+/// each. Histories set against the pool fill one partition and leave the
+/// rest empty (one partition's merge), fill about half of them, and fill
+/// every one with more than 128 keys; each matches the host model, beside a
+/// row that sees nothing (every partition empty).
+#[test]
+fn cpu_decode_matches_host_model_at_every_partition_fill() {
+    use seismic::device::DeviceValues;
+    let Some(device) = seismic_native_tests::fresh_device(BackendName::Cpu) else { return };
+    let units = device.properties().value("units") as i32;
+    for base in [5, 64 * units, 128 * units + 65] {
+        let encoded = Encoded::new(Case::new(GROUPED, base as usize + 64, 2, &decode_rows(base), 43));
+        let expected = encoded.expected();
+        let kernel = decode_kernel(&device, GROUPED, &[]);
+        let mut bound = Bound::new(&device, &encoded);
+        let gated = kernel.call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case)).unwrap().value;
+        check(
+            &format!("Cpu decode over {} history keys on {units} participants", base + 12),
+            &encoded,
+            &gated,
+            &bound,
+            &expected,
+        );
+    }
+}
+
+/// Regression check for the Vulkan `attention_prefill_k8v4` WorkList shape
+/// (`M = 5120, B = 2049, BR = 4`, `parts = 1`) at realistic `top = 512`
+/// density: completes cleanly without tripping the GPU watchdog.
+#[test]
+fn vulkan_worklist_prefill_k8v4_large_context_completes() {
+    let Some(device) = seismic_native_tests::devices(&[BackendName::Vulkan]).into_iter().next() else {
+        return;
+    };
+    let geometry = Geometry { kv: 2, g: 4, p: 32, s: 64 };
+    let (m, context, words, block_rows, top) = (5120usize, 262_144usize, 2049usize, 4usize, 512usize);
+    let total_rows = context + m;
+    let w = geometry.w();
+    let kc = w * KEY_BITS as usize / 32;
+    let vc = w * VALUE_BITS as usize / 32;
+    let kp = coefficient_elements(w);
+    let vp = coefficient_elements(w);
+
+    let spec = specialization_on(&device, geometry, &[("ROWS", 64), ("SPLIT_GROUPS", 256)])
+        .with_static("B", words as u64)
+        .with_static("L", 0);
+    let kernel = declared::prepared(
+        &device,
+        &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
+        &spec,
+    )
+    .unwrap();
+
+    let charges = seismic::Charges::tally(&device);
+    let bf16_zero = |shape: &[usize]| -> Tensor {
+        let count: usize = shape.iter().product();
+        Tensor::from_host(
+            &charges,
+            Element::bf16(),
+            &shape.iter().map(|&d| d as u64).collect::<Vec<_>>(),
+            &vec![0u8; count * 2],
+        )
+        .unwrap()
+    };
+    let f32_ones = |shape: &[usize]| -> Tensor {
+        let count: usize = shape.iter().product();
+        let bytes = 1.0f32.to_le_bytes();
+        let mut data = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            data.extend_from_slice(&bytes);
+        }
+        Tensor::from_host(
+            &charges,
+            Element::f32(),
+            &shape.iter().map(|&d| d as u64).collect::<Vec<_>>(),
+            &data,
+        )
+        .unwrap()
+    };
+
+    let visible: Vec<i32> = (0..m).flat_map(|_| [0i32, context as i32]).collect();
+    let fresh: Vec<i32> = (0..m).flat_map(|r| [0i32, (r + 1) as i32]).collect();
+    let destinations: Vec<i32> = (0..m).map(|r| (context + r) as i32).collect();
+    let coordinates: Vec<i32> = (0..m).flat_map(|r| [(context + r) as i32, 0, 0, 0]).collect();
+    let components: Vec<i32> = (0..geometry.p).map(|_| 0i32).collect();
+    let frequencies: Vec<f32> = (0..geometry.p).map(|_| 0.0f32).collect();
+
+    let total_units = words * 32;
+    let mut selection_bits = vec![0u32; m * words];
+    for (r, row_words) in selection_bits.chunks_exact_mut(words).enumerate() {
+        let complete = ((context + r + 1) / block_rows).min(total_units);
+        let step = complete / top;
+        for pick in 0..top {
+            let unit = pick * step;
+            row_words[unit / 32] |= 1u32 << (unit % 32);
+        }
+        if complete < total_units {
+            let first_word = complete / 32;
+            let first_bit = (complete % 32) as u32;
+            row_words[first_word] |= u32::MAX << first_bit;
+            row_words[first_word + 1..].fill(u32::MAX);
+        }
+    }
+    let selection = Tensor::from_host(
+        &charges,
+        Element::u32(),
+        &[m as u64, words as u64],
+        &selection_bits.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    let slab = |element: Element, cols: usize| {
+        let slabs = crate::common::slab_tensor(
+            &device,
+            total_rows as u64,
+            total_rows as u64,
+            &vec![SlabRegion { element, row_shape: vec![geometry.kv as u64, cols as u64] }],
+        );
+        slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+        let logical = slabs.logical_region(0).unwrap();
+        (slabs, logical)
+    };
+    let (_kc_slabs, mut key_codes) = slab(Element::u32(), kc);
+    let (_kp_slabs, mut key_coefficients) = slab(Element::f16(), kp);
+    let (_vc_slabs, mut value_codes) = slab(Element::u32(), vc);
+    let (_vp_slabs, mut value_coefficients) = slab(Element::f16(), vp);
+
+    let start = std::time::Instant::now();
+    let gated = kernel
+        .call(
+            &charges,
+            attention_prefill_k8v4::Args {
+                query: &bf16_zero(&[m, geometry.kv * geometry.g, 2 * w]),
+                gate: &bf16_zero(&[m, geometry.kv * geometry.g, 0]),
+                key: &bf16_zero(&[1, m, geometry.kv * w]),
+                value: &bf16_zero(&[1, m, geometry.kv * w]),
+                query_norm: &f32_ones(&[1, w]),
+                key_norm: &f32_ones(&[1, w]),
+                value_norm: &f32_tensor(&device, &[0, w], &[]),
+                sinks: &f32_tensor(&device, &[0, geometry.kv * geometry.g], &[]),
+                rotary_components: &i32_tensor(&device, &[geometry.p], &components),
+                rotary_frequencies: &f32_tensor(&device, &[geometry.p], &frequencies),
+                rotary_amplitudes: &f32_ones(&[geometry.p]),
+                coordinates: &i32_tensor(&device, &[m, 4], &coordinates),
+                visible: &i32_tensor(&device, &[m, 1, 2], &visible),
+                fresh: &i32_tensor(&device, &[m, 2], &fresh),
+                destinations: &i32_tensor(&device, &[m], &destinations),
+                selection: &selection,
+                block_slots: &block_slots(&device, block_rows),
+                history_tiles: &i32_tensor(&device, &[0, 1], &[]),
+                history_key_codes: &mut key_codes,
+                history_key_coefficients: &mut key_coefficients,
+                history_value_codes: &mut value_codes,
+                history_value_coefficients: &mut value_coefficients,
+                form: &Tensor::from_host(&charges, Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap(),
+                epsilon: 1.0e-5,
+                scale: 1.0 / (w as f32).sqrt(),
+                gate_function: 0,
+                slab_rows: total_rows as u32,
+            },
+        )
+        .unwrap()
+        .value;
+    let elapsed = start.elapsed();
+    let values = bf16_values(&gated);
+    assert_eq!(values.len(), m * geometry.kv * geometry.g * w);
+    assert!(
+        values.iter().all(|v| v.is_finite()),
+        "large WorkList prefill produced non-finite values in {elapsed:?}"
+    );
+    eprintln!("vulkan_worklist_prefill_k8v4_large_context_completes: M={m} B={words} BR={block_rows} top={top} finished in {elapsed:?}");
+}
+
+/// Regression check for the Vulkan `attention_prefill_k8v4` Gemma 4 12B full-attention
+/// shape (`KV = 1, G = 16, P = 256, S = 0, W = 512`, `M = 512, context = 262,144`):
+/// multi-round dispatch stays below the 2 s GPU watchdog and folds softmax state
+/// accurately across both 256-column output windows.
+#[test]
+fn vulkan_wide_prefill_k8v4_large_context_completes_accurately() {
+    let Some(device) = seismic_native_tests::devices(&[BackendName::Vulkan]).into_iter().next() else {
+        return;
+    };
+    let geometry = Geometry { kv: 1, g: 16, p: 256, s: 0 };
+    let (m, context, split_row) = (512usize, 262_144usize, 65_536usize);
+    let total_rows = context + m;
+    let w = geometry.w();
+    let kc = w * KEY_BITS as usize / 32;
+    let vc = w * VALUE_BITS as usize / 32;
+    let kp = coefficient_elements(w);
+    let vp = coefficient_elements(w);
+
+    let spec = specialization_on(&device, geometry, &[("ROWS", 64), ("SPLIT_GROUPS", 256)])
+        .with_static("I", 0)
+        .with_static("NV", 1)
+        .with_static("B", 0)
+        .with_static("L", 0);
+    let kernel = declared::prepared(
+        &device,
+        &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements { A: Element::bf16() }),
+        &spec,
+    )
+    .unwrap();
+
+    let charges = seismic::Charges::tally(&device);
+    let bf16_fill = |shape: &[usize], bits: u16| -> Tensor {
+        let count: usize = shape.iter().product();
+        let le = bits.to_le_bytes();
+        let mut bytes = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            bytes.extend_from_slice(&le);
+        }
+        Tensor::from_host(
+            &charges,
+            Element::bf16(),
+            &shape.iter().map(|&d| d as u64).collect::<Vec<_>>(),
+            &bytes,
+        )
+        .unwrap()
+    };
+    let f32_ones = |shape: &[usize]| -> Tensor {
+        let count: usize = shape.iter().product();
+        let bytes = 1.0f32.to_le_bytes();
+        let mut data = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            data.extend_from_slice(&bytes);
+        }
+        Tensor::from_host(
+            &charges,
+            Element::f32(),
+            &shape.iter().map(|&d| d as u64).collect::<Vec<_>>(),
+            &data,
+        )
+        .unwrap()
+    };
+
+    let visible: Vec<i32> = (0..m).flat_map(|_| [0i32, context as i32]).collect();
+    let fresh: Vec<i32> = (0..m).flat_map(|r| [0i32, (r + 1) as i32]).collect();
+    let destinations: Vec<i32> = (0..m).map(|r| (context + r) as i32).collect();
+    let coordinates: Vec<i32> = (0..m).flat_map(|r| [(context + r) as i32, 0, 0, 0]).collect();
+    let components: Vec<i32> = vec![0i32; geometry.p];
+    let frequencies: Vec<f32> = vec![0.0f32; geometry.p];
+
+    let slab = |element: Element, cols: usize| {
+        let slabs = crate::common::slab_tensor(
+            &device,
+            total_rows as u64,
+            total_rows as u64,
+            &vec![SlabRegion { element, row_shape: vec![geometry.kv as u64, cols as u64] }],
+        );
+        slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
+        let logical = slabs.logical_region(0).unwrap();
+        (slabs, logical)
+    };
+    let (_kc_slabs, mut key_codes) = slab(Element::u32(), kc);
+    let (kp_slabs, mut key_coefficients) = slab(Element::f16(), kp);
+    let (_vc_slabs, mut value_codes) = slab(Element::u32(), vc);
+    let (vp_slabs, mut value_coefficients) = slab(Element::f16(), vp);
+
+    // Zero codes decode directly to each affine group's `zero` coefficient (f16).
+    let f16_le = |v: f32| f16_bits(v).to_le_bytes();
+    let make_coeff_row = |lo_zero: f32, hi_zero: f32| -> Vec<u8> {
+        let groups = kp / 2;
+        let half_groups = groups / 2;
+        let mut row = Vec::with_capacity(kp * 2);
+        for g in 0..groups {
+            row.extend_from_slice(&f16_le(0.0));
+            row.extend_from_slice(&f16_le(if g < half_groups { lo_zero } else { hi_zero }));
+        }
+        row
+    };
+    let fill_rows = |slabs: &seismic::SlabTensor, start: usize, count: usize, row: &[u8]| {
+        let mut chunk = Vec::with_capacity(row.len() * 4096);
+        for _ in 0..4096 {
+            chunk.extend_from_slice(row);
+        }
+        let mut offset = 0usize;
+        while offset < count {
+            let take = (count - offset).min(4096);
+            slabs
+                .region_rows(0, (start + offset) as u64, take as u64)
+                .unwrap()
+                .write_from_host(&chunk[..take * row.len()])
+                .unwrap();
+            offset += take;
+        }
+    };
+    // History rows [0, split_row): key = 0, value = (1.0 in cols 0..256, 2.0 in cols 256..512).
+    // History rows [split_row, context): key = 1, value = (3.0 in cols 0..256, 5.0 in cols 256..512).
+    fill_rows(&kp_slabs, split_row, context - split_row, &make_coeff_row(1.0, 1.0));
+    fill_rows(&vp_slabs, 0, split_row, &make_coeff_row(1.0, 2.0));
+    fill_rows(&vp_slabs, split_row, context - split_row, &make_coeff_row(3.0, 5.0));
+
+    let start = std::time::Instant::now();
+    let gated = kernel
+        .call(
+            &charges,
+            attention_prefill_k8v4::Args {
+                query: &bf16_fill(&[m, geometry.kv * geometry.g, w], (1.0f32.to_bits() >> 16) as u16),
+                gate: &bf16_fill(&[m, geometry.kv * geometry.g, 0], 0),
+                key: &bf16_fill(&[1, m, geometry.kv * w], 0),
+                value: &bf16_fill(&[1, m, geometry.kv * w], 0),
+                query_norm: &f32_ones(&[1, w]),
+                key_norm: &f32_ones(&[1, w]),
+                value_norm: &f32_ones(&[1, w]),
+                sinks: &f32_tensor(&device, &[0, geometry.kv * geometry.g], &[]),
+                rotary_components: &i32_tensor(&device, &[geometry.p], &components),
+                rotary_frequencies: &f32_tensor(&device, &[geometry.p], &frequencies),
+                rotary_amplitudes: &f32_ones(&[geometry.p]),
+                coordinates: &i32_tensor(&device, &[m, 4], &coordinates),
+                visible: &i32_tensor(&device, &[m, 1, 2], &visible),
+                fresh: &i32_tensor(&device, &[m, 2], &fresh),
+                destinations: &i32_tensor(&device, &[m], &destinations),
+                selection: &Tensor::from_host(&charges, Element::u32(), &[m as u64, 0], &[]).unwrap(),
+                block_slots: &block_slots(&device, 1),
+                history_tiles: &i32_tensor(&device, &[0, 1], &[]),
+                history_key_codes: &mut key_codes,
+                history_key_coefficients: &mut key_coefficients,
+                history_value_codes: &mut value_codes,
+                history_value_coefficients: &mut value_coefficients,
+                form: &Tensor::from_host(&charges, Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap(),
+                epsilon: 1.0e-5,
+                scale: 1.0 / (w as f32),
+                gate_function: 0,
+                slab_rows: total_rows as u32,
+            },
+        )
+        .unwrap()
+        .value;
+    let elapsed = start.elapsed();
+    let values = bf16_values(&gated);
+    assert_eq!(values.len(), m * geometry.kv * geometry.g * w);
+
+    for row in [0usize, m - 1] {
+        let w_a = split_row as f64;
+        let w_b = (context - split_row) as f64 * std::f64::consts::E;
+        let w_f = (row + 1) as f64;
+        let den = w_a + w_b + w_f;
+        let expected_lo = ((w_a * 1.0 + w_b * 3.0) / den) as f32;
+        let expected_hi = ((w_a * 2.0 + w_b * 5.0) / den) as f32;
+        for head in 0..geometry.kv * geometry.g {
+            let base = (row * geometry.kv * geometry.g + head) * w;
+            for col in 0..w {
+                let expected = if col < w / 2 { expected_lo } else { expected_hi };
+                let got = values[base + col];
+                assert!(
+                    (got - expected).abs() <= 0.05,
+                    "row={row} head={head} col={col}: got {got}, expected {expected}"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "vulkan_wide_prefill_k8v4_large_context_completes_accurately: M={m} context={context} W={w} finished in {elapsed:?}"
+    );
+}
+
+/// Regression test for Gemma 4 12B's history-only (`F = 0, NV = 0, I = 0`)
+/// attention geometry (`KV = 8, G = 2, P = 128, S = 0`). Exercises every
+/// backend's canonical default for `attention_decode_k8v4` and
+/// `attention_prefill_k8v4`, plus Vulkan's non-keywise (`KEYWISE = 0`) and
+/// matrix (`MATRIX = 1`, when admitted) decode forms, verifying numerical
+/// parity against the host model and that history planes remain untouched.
+#[test]
+fn gemma4_history_only_decode_and_prefill_match_host_model() {
+    let geometry = Geometry {
+        kv: 8,
+        g: 2,
+        p: 128,
+        s: 0,
+    };
+    let w = geometry.w();
+    let rows = [
+        Row {
+            spans: vec![(3, 71), (85, 163)],
+            fresh: (0, 0),
+            destination: -1,
+            position: 163,
+        },
+        Row {
+            spans: vec![(0, 129)],
+            fresh: (0, 0),
+            destination: -1,
+            position: 129,
+        },
+    ];
+    let mut case = Case::new(geometry, 176, 2, &rows, 97);
+    let m = case.rows;
+    let heads = geometry.kv * geometry.g;
+    // Zero the interleaved gate half so sigmoid(0) == 0.5 exactly; the ungated
+    // (`I = 0`) reference output is then exactly `2.0 * expected.0`.
+    let mut ungated_query = Vec::with_capacity(m * heads * w);
+    for chunk in case.query_gate.chunks_exact_mut(2 * w) {
+        ungated_query.extend_from_slice(&chunk[..w]);
+        chunk[w..].fill(0.0);
+    }
+    let encoded = Encoded::new(case);
+    let (gated_expected, expected_planes) = encoded.expected();
+    let ungated_expected = (
+        gated_expected.into_iter().map(|v| v * 2.0).collect::<Vec<_>>(),
+        expected_planes,
+    );
+
+    let decode_entry = attention_decode_k8v4::native_entry_with(attention_decode_k8v4::Elements {
+        A: Element::bf16(),
+    });
+    let prefill_entry = attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements {
+        A: Element::bf16(),
+    });
+
+    for device in devices() {
+        let base_spec = specialization_on(&device, geometry, &[])
+            .with_static("F", 0)
+            .with_static("I", 0)
+            .with_static("NV", 0);
+        let make_bound = || {
+            let mut bound = Bound::new(&device, &encoded);
+            bound.query = bf16_tensor(&device, &[m, heads, w], &ungated_query);
+            bound.key = bf16_tensor(&device, &[0, m, geometry.kv * w], &[]);
+            bound.value = bf16_tensor(&device, &[0, m, geometry.kv * w], &[]);
+            bound
+        };
+
+        let mut decode_specs: Vec<(String, NativeSpecialization)> = Vec::new();
+        if let Some(default_decode) = decode_entry
+            .default_specialization(&device, &base_spec)
+            .unwrap()
+        {
+            decode_specs.push(("default".into(), default_decode));
+        }
+        if device.backend() == BackendName::Vulkan {
+            let vector = [
+                ("PARTS", 16),
+                ("SPAN", 32),
+                ("SIMDS", 4),
+                ("SLICES", 1),
+                ("MATRIX", 0),
+                ("KEYWISE", 0),
+            ]
+            .into_iter()
+            .fold(base_spec.clone(), |s, (k, v)| s.with_param(k, v));
+            decode_specs.push(("vulkan-vector".into(), vector));
+        }
+        assert!(
+            !decode_specs.is_empty(),
+            "{:?}: expected at least one admitted F=0 decode specialization",
+            device.backend()
+        );
+        for (label, spec) in decode_specs {
+            let kernel = declared::prepared(&device, &decode_entry, &spec).unwrap();
+            let mut bound = make_bound();
+            let output = kernel
+                .call(&bound.charges, args!(attention_decode_k8v4, bound, encoded.case))
+                .unwrap()
+                .value;
+            check(
+                &format!("gemma4 F=0 decode ({label}, {:?})", device.backend()),
+                &encoded,
+                &output,
+                &bound,
+                &ungated_expected,
+            );
+        }
+
+        let prefill_base = prefill_specialization(&device, geometry, &[])
+            .with_static("F", 0)
+            .with_static("I", 0)
+            .with_static("NV", 0);
+        if let Some(default_prefill) = prefill_entry
+            .default_specialization(&device, &prefill_base)
+            .unwrap()
+        {
+            let kernel = declared::prepared(&device, &prefill_entry, &default_prefill).unwrap();
+            let mut bound = make_bound();
+            let output = kernel
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
+                .unwrap()
+                .value;
+            check(
+                &format!("gemma4 F=0 prefill ({:?})", device.backend()),
+                &encoded,
+                &output,
+                &bound,
+                &ungated_expected,
+            );
+        }
+    }
+}
+
+#[test]
+fn cpu_prefill_k8v4_causal_nan_isolation_and_bf16_precision() {
+    let device = seismic_native_tests::every_device()
+        .into_iter()
+        .find(|d| d.backend() == BackendName::Cpu)
+        .expect("CPU device");
+    // g = 8 (>= 8 grouped heads), w = 2*p + s = 128 (multiple of GROUP = 32)
+    // with history + causal fresh tail so AMX-BF16 `take_bf16_masked` runs on Intel AMX.
+    let geometry = Geometry { kv: 1, g: 8, p: 32, s: 64 };
+    let m = 12usize;
+    let hist = 16usize;
+    let rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32)],
+            fresh: (0, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+    let case = Case::new(geometry, hist + m, 1, &rows, 101);
+    let encoded = Encoded::new(case.clone());
+    let expected = encoded.expected();
+
+    let mut poisoned_case = case;
+    let w = geometry.w();
+    let last_start = (m - 1) * geometry.kv * w;
+    for i in 0..(geometry.kv * w) {
+        poisoned_case.value[last_start + i] = if i % 2 == 0 { f32::NAN } else { f32::INFINITY };
+    }
+    let poisoned_encoded = Encoded::new(poisoned_case);
+
+    for config in prefill_configs(BackendName::Cpu, geometry) {
+        let kernel = prefill_kernel(&device, geometry, &config);
+        let mut bound = Bound::new(&device, &encoded);
+        let clean = kernel
+            .call(&bound.charges, prefill_args!(bound, encoded.case))
+            .unwrap()
+            .value;
+        check(
+            &format!("cpu bf16 grouped-8 prefill {config:?}"),
+            &encoded,
+            &clean,
+            &bound,
+            &expected,
+        );
+
+        let mut p_bound = Bound::new(&device, &poisoned_encoded);
+        let poisoned = kernel
+            .call(&p_bound.charges, prefill_args!(p_bound, poisoned_encoded.case))
+            .unwrap()
+            .value;
+        let clean_vals = bf16_values(&clean);
+        let poisoned_vals = bf16_values(&poisoned);
+        let prefix_elems = (m - 1) * geometry.kv * geometry.g * w;
+        for i in 0..prefix_elems {
+            assert_eq!(
+                poisoned_vals[i].to_bits(),
+                clean_vals[i].to_bits(),
+                "causal NaN/Inf in future row contaminated prefix output at index {i} ({config:?})"
+            );
+        }
+    }
+
+    // Witness cached-causal layout (`visible = [(0, hist + row)], fresh = (row, row + 1)`,
+    // `destination = hist + row`), matching `target.rs` cached causal prefill:
+    // folding contiguous trailing history spans into `fresh` must produce
+    // bit-for-bit identical output to the equivalent `visible = [(0, hist)], fresh = (0, row + 1)` call.
+    let cached_rows = (0..m as i32)
+        .map(|row| Row {
+            spans: vec![(0, hist as i32 + row)],
+            fresh: (row, row + 1),
+            destination: hist as i32 + row,
+            position: hist as i32 + row,
+        })
+        .collect::<Vec<_>>();
+    let cached_case = Case::new(geometry, hist + m, 1, &cached_rows, 101);
+    let cached_encoded = Encoded::new(cached_case);
+    let kernel = prefill_kernel(&device, geometry, &[("ROWS", 32)]);
+    let mut ref_bound = Bound::new(&device, &encoded);
+    let ref_out = kernel
+        .call(&ref_bound.charges, prefill_args!(ref_bound, encoded.case))
+        .unwrap()
+        .value;
+    let mut c_bound = Bound::new(&device, &cached_encoded);
+    let c_out = kernel
+        .call(&c_bound.charges, prefill_args!(c_bound, cached_encoded.case))
+        .unwrap()
+        .value;
+    let ref_vals = bf16_values(&ref_out);
+    let c_vals = bf16_values(&c_out);
+    assert_eq!(ref_vals.len(), c_vals.len());
+    for (idx, (r, c)) in ref_vals.iter().zip(&c_vals).enumerate() {
+        assert_eq!(
+            r.to_bits(),
+            c.to_bits(),
+            "cached-causal folded prefill diverged from fresh prefill at {idx}: got={c} ref={r}"
+        );
+    }
+}
+
+#[test]
+fn metal_direct_worklist_prefill_k8v4_matches_reference() {
+    let Some(device) = metal_device() else {
+        return;
+    };
+    // Qwen3.8 geometry: KV=2, G=12, P=32, S=192 (W=256), B=8 words (BR=4 -> 1024 keys),
+    // noncontiguous multi-span history [(0, 320), (512, 832)] + ragged tail M=37 (not a multiple of 16).
+    let geometry = Geometry { kv: 2, g: 12, p: 32, s: 192 };
+    let run_case = |label_prefix: &str,
+                    store: usize,
+                    m: usize,
+                    words: usize,
+                    block_rows: usize,
+                    spans: &[(i32, i32)],
+                    dest_base: i32,
+                    pos_base: i32,
+                    seed: u64,
+                    cfgs: &[(&str, Option<u64>, u64)]| {
+        let rows = (0..m as i32)
+            .map(|row| Row {
+                spans: spans.to_vec(),
+                fresh: (0, row + 1),
+                destination: dest_base + row,
+                position: pos_base + row,
+            })
+            .collect::<Vec<_>>();
+        let case = Case::new(geometry, store, 2, &rows, seed);
+        let encoded = Encoded::new(case);
+
+        let hist_total: usize = spans.iter().map(|&(a, b)| (b - a) as usize).sum();
+        let fresh_block_lo = hist_total / block_rows;
+        let mut selection_bits = vec![0u32; m * words];
+        for (r, row_words) in selection_bits.chunks_exact_mut(words).enumerate() {
+            for block in 0..(words * 32) {
+                if (block + r * 3) % 5 == 0
+                    || (block + 2 >= fresh_block_lo && block <= fresh_block_lo + (r / block_rows))
+                {
+                    row_words[block / 32] |= 1u32 << (block % 32);
+                }
+            }
+        }
+
+        let prep = |direct: Option<u64>, listed: bool, split: u64| {
+            let mut spec = qwen_form(statics(geometry), geometry)
+                .with_static("KC", geometry.w() as u64 * KEY_BITS as u64 / 32)
+                .with_static("VC", geometry.w() as u64 * VALUE_BITS as u64 / 32)
+                .with_static("KP", coefficient_elements(geometry.w()) as u64)
+                .with_static("VP", coefficient_elements(geometry.w()) as u64)
+                .with_static("SK", 0)
+                .with_static("B", words as u64)
+                .with_static("L", u64::from(listed))
+                .with_param("QT", 16)
+                .with_param("HEADS", 4)
+                .with_param("SPLIT_GROUPS", split)
+                .with_param("COISSUE", 0);
+            if let Some(d) = direct {
+                spec = spec.with_param("DIRECT", d);
+            }
+            declared::prepared(
+                &device,
+                &attention_prefill_k8v4::native_entry_with(attention_prefill_k8v4::Elements {
+                    A: Element::bf16(),
+                }),
+                &spec,
+            )
+        };
+
+        let run_cfg = |direct: Option<u64>, listed: bool, split: u64| -> Vec<f32> {
+            let mut bound = Bound::new(&device, &encoded);
+            let tiles = if listed {
+                history_tiles(&encoded.case.visible)
+            } else {
+                Vec::new()
+            };
+            let ht = tiles.len();
+            bound.history_tiles = if listed {
+                i32_tensor(&device, &[1, ht], &tiles)
+            } else {
+                i32_tensor(&device, &[0, 1], &[])
+            };
+            bound.selection = Tensor::from_host(
+                &bound.charges,
+                Element::u32(),
+                &[m as u64, words as u64],
+                &selection_bits
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            bound.block_slots = block_slots(&device, block_rows);
+            let kernel = prep(direct, listed, split).unwrap();
+            if listed {
+                assert_eq!(
+                    kernel.specialization().param("DIRECT"),
+                    Some(1),
+                    "{label_prefix}: B>0 L=1 must resolve DIRECT=1 on Metal 4 NAX"
+                );
+            }
+            let gated = kernel
+                .call(&bound.charges, prefill_args!(bound, encoded.case))
+                .unwrap()
+                .value;
+            bf16_values(&gated)
+        };
+
+        let reference = run_cfg(Some(0), false, 1);
+        let scale = reference
+            .iter()
+            .fold(0f32, |largest, value| largest.max(value.abs()));
+        assert!(scale > 0.0, "{label_prefix}: reference output must be non-zero");
+
+        if !device.forms_tensor_operations() {
+            assert!(
+                prep(Some(1), true, 1).is_err(),
+                "{label_prefix}: non-NAX Metal 3 must reject B>0 L=1 DIRECT=1"
+            );
+            return;
+        }
+
+        for &(label, direct, split) in cfgs {
+            let got_vals = run_cfg(direct, true, split);
+            assert_eq!(got_vals.len(), reference.len());
+            let mut worst = 0.0f32;
+            for (i, (&got, &want)) in got_vals.iter().zip(&reference).enumerate() {
+                let err = (got - want).abs();
+                worst = worst.max(err);
+                let step = bf16_step(got.abs().max(want.abs()));
+                assert!(
+                    err <= (2.0 * step).max(scale / 512.0),
+                    "{label_prefix} ({label}) elem {i}: got {got}, want {want}, err={err}, scale={scale}"
+                );
+            }
+            eprintln!("metal_direct_worklist_prefill_k8v4_matches_reference {label_prefix} ({label}): PASS worst_abs={worst:.6} scale={scale:.4}");
+        }
+    };
+
+    // Single-round noncontiguous multi-span + ragged tail M=37.
+    run_case(
+        "single-round",
+        960,
+        37,
+        8,
+        4,
+        &[(0, 320), (512, 832)],
+        832,
+        640,
+        42,
+        &[
+            ("explicit DIRECT=1 split=1", Some(1), 1),
+            ("explicit DIRECT=1 split=256", Some(1), 256),
+            ("default DIRECT split=256", None, 256),
+        ],
+    );
+
+    // Multi-round selected witness: 9600 decoded-history rows across two noncontiguous
+    // spans (38 256-row tiles -> ROUNDS >= 2), ragged tail M=37, sparse WorkList B=80.
+    run_case(
+        "multi-round",
+        12544,
+        37,
+        80,
+        4,
+        &[(0, 4800), (6144, 10944)],
+        10944,
+        9600,
+        73,
+        &[("default DIRECT split=256", None, 256)],
     );
 }

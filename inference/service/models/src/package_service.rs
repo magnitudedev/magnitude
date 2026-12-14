@@ -1,16 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 use futures_util::future::BoxFuture;
 use magnitude_service_contracts::models::{
-    CatalogPackageAffiliation, CatalogPackageRole, InstalledCatalogAttribution,
     InstalledModelPackage, InstalledModelPackages, InstalledModelPackagesResponse,
     ModelBundleInput, ModelFailure, ModelFile, ModelFileId, ModelFileRelationship, ModelFileRole,
     ModelId, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin, ModelPackageOperand,
-    ModelPackageProperties, ModelPackageSource, PackageValidation,
-    RemoveInstalledModelPackageResponse, ResolvedServableModelBundle, ServableModelBundle,
-    ServingProfile,
+    ModelPackageProperties, ModelPackageSource, PackageValidation, ResolvedServableModelBundle,
+    ServableModelBundle, ServingProfile,
 };
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, ExternalOrigin, HubCacheOwner,
@@ -20,19 +17,21 @@ use magnitude_service_contracts::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::PreparedPreview;
 use crate::cache::{CachedModelAssessment, ModelIndexKind};
 use crate::inventory::{
     InstalledPackageRecord, InstalledPackageSnapshot, ManagedModelStore, UnreadableDirectory,
-    catalog_packages,
-    catalog_projector_package, catalog_store_packages,
-    catalog_target, origin_precedence,
+    catalog_projector_package, catalog_target, origin_precedence,
 };
 
+/// Resolved boxed ([`ManagedModelStore::resolve_package_operand`]): a package
+/// and its model are kilobytes, which each result and step of a bundle's
+/// resolution would otherwise copy through its future.
 struct ResolvedPackageOperand {
     package: ModelPackage,
     model: ResolvedModel,
-    resolution_guard: Option<PreparedPreview>,
+    /// What keeps what it resolved there while the resolution lives: the readers' hold of
+    /// Magnitude's files of it ([`crate::store_fs::Readers::hold`]), or a preview's workspace.
+    resolution_guard: Option<Box<dyn Send + Sync>>,
 }
 
 /// Private structural fingerprint used only by ICN's material caches and work coordination.
@@ -151,36 +150,75 @@ fn file_id(sha256: &str) -> ModelFileId {
     ModelFileId(format!("file_{sha256}"))
 }
 
-fn intrinsic_target_identity(
-    inspected: &[(ComponentRole, crate::gguf::GgufInspection)],
-) -> (Option<String>, Option<String>) {
-    let inspected = inspected
+fn ordered_weight_inspections(
+    inspected: &[(ComponentRole, Option<u32>, crate::gguf::GgufInspection)],
+) -> Vec<&crate::gguf::GgufInspection> {
+    let mut weights = inspected
         .iter()
-        .filter_map(|(role, inspection)| {
-            matches!(role, ComponentRole::Weights | ComponentRole::Shard).then_some(inspection)
-        })
+        .filter(|(role, _, _)| matches!(role, ComponentRole::Weights | ComponentRole::Shard))
+        .map(|(_, shard_index, inspection)| (*shard_index, inspection))
         .collect::<Vec<_>>();
-    let model_ids = inspected
+    weights.sort_by_key(|(shard_index, _)| *shard_index);
+    weights.into_iter().map(|(_, inspection)| inspection).collect()
+}
+
+fn intrinsic_target_identity(
+    inspected: &[(ComponentRole, Option<u32>, crate::gguf::GgufInspection)],
+) -> (Option<String>, Option<String>) {
+    let weights = ordered_weight_inspections(inspected);
+    let model_ids = weights
         .iter()
         .filter_map(|inspection| inspection.name.clone())
         .collect::<BTreeSet<_>>();
-    let quality_ids = inspected
+    let declared_file_types = weights
         .iter()
-        .filter_map(|inspection| inspection.quantization.clone())
+        .filter_map(|inspection| inspection.body_weights.declared_file_type)
         .collect::<BTreeSet<_>>();
-    let complete = !inspected.is_empty() && model_ids.len() == 1 && quality_ids.len() == 1;
+    let quality = crate::gguf::quantization_for_shards(weights.iter().copied()).0;
+    let complete =
+        !weights.is_empty() && model_ids.len() == 1 && declared_file_types.len() <= 1 && quality.is_some();
     if !complete {
         return (None, None);
     }
-    (model_ids.into_iter().next(), quality_ids.into_iter().next())
+    (model_ids.into_iter().next(), quality)
+}
+
+/// What a GGUF package intrinsically is, as its weights' headers declare it: the model they name,
+/// the architecture they are built on and the quantization they hold. The architecture belongs to
+/// it: a drafter (DFlash, DSpark, EAGLE) is published under its target's name and quantization, and
+/// only its architecture says it is not that model. Release catalog targets carry the same
+/// properties, read from their headers when the catalog is built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IntrinsicIdentity<'a> {
+    model: &'a str,
+    architecture: &'a str,
+    quality: &'a str,
+}
+
+impl std::fmt::Display for IntrinsicIdentity<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "({}, {}, {})", self.model, self.architecture, self.quality)
+    }
+}
+
+impl<'a> IntrinsicIdentity<'a> {
+    fn of(properties: &'a ModelPackageProperties) -> Option<Self> {
+        Some(Self {
+            model: properties.intrinsic_model_id.as_deref()?,
+            architecture: properties.architecture.as_str(),
+            quality: properties.intrinsic_quality_id.as_deref()?,
+        })
+    }
 }
 
 fn package_properties(
     resolved: &ResolvedModel,
-    inspections: &[(ComponentRole, crate::gguf::GgufInspection)],
+    inspections: &[(ComponentRole, Option<u32>, crate::gguf::GgufInspection)],
+    split_quantization: (Option<String>, Option<String>),
 ) -> ModelPackageProperties {
     let properties = &resolved.model.properties;
     let (intrinsic_model_id, intrinsic_quality_id) = intrinsic_target_identity(inspections);
+    let (combined_quantization, combined_quantization_name) = split_quantization;
     match properties {
         InventoryProperties::Inspected {
             architecture,
@@ -190,9 +228,11 @@ fn package_properties(
             ..
         } => ModelPackageProperties {
             format: "gguf".to_owned(),
-            quantization: quantization.clone().unwrap_or_else(|| "unknown".to_owned()),
-            quantization_name: quantization_name
-                .clone()
+            quantization: combined_quantization
+                .or_else(|| quantization.clone())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            quantization_name: combined_quantization_name
+                .or_else(|| quantization_name.clone())
                 .unwrap_or_else(|| "unknown".to_owned()),
             architecture: architecture.clone().unwrap_or_else(|| "unknown".to_owned()),
             maximum_context_length: *training_context_length,
@@ -338,7 +378,11 @@ fn package_from_resolved_with(
             .then(|| inspect(absolute, &declared.content))
             .flatten();
         if let Some(inspection) = inspection.as_ref() {
-            inspections.push((declared.role.clone(), inspection.clone()));
+            inspections.push((
+                declared.role.clone(),
+                declared.shard_index,
+                inspection.clone(),
+            ));
         }
         if matches!(declared.role, ComponentRole::Weights | ComponentRole::Shard) {
             samples.push((
@@ -416,12 +460,18 @@ fn package_from_resolved_with(
         }
     }
     relationships.sort_by_key(|relationship| format!("{relationship:?}"));
-    let properties = package_properties(resolved, &inspections);
+    let weight_inspections = ordered_weight_inspections(&inspections);
+    let split_quantization = crate::gguf::quantization_for_shards(weight_inspections.iter().copied());
+    let properties = package_properties(resolved, &inspections, split_quantization.clone());
     let id = canonical_package_id(&files, &relationships);
-    let primary = inspections
-        .iter()
-        .find(|(role, _)| matches!(role, ComponentRole::Weights | ComponentRole::Shard))
-        .map(|(_, inspection)| inspection.clone());
+    let primary = weight_inspections.first().map(|inspection| {
+        let mut primary = (*inspection).clone();
+        if split_quantization.0.is_some() {
+            primary.quantization = split_quantization.0;
+            primary.quantization_name = split_quantization.1;
+        }
+        primary
+    });
     samples.sort_by_key(|(index, _)| *index);
     let local_digest = samples
         .into_iter()
@@ -566,18 +616,17 @@ pub(crate) fn preview_package(resolved: &ResolvedModel) -> Result<ModelPackage, 
     validated_package_from_resolved(resolved).map(|validated| validated.package)
 }
 
-fn installed_path(model: &InventoryModel, resolved: &ResolvedModel) -> PathBuf {
+fn installed_path(root: &Path, model: &InventoryModel, resolved: &ResolvedModel) -> PathBuf {
     match &model.location {
-        ModelLocation::Directory { root, .. } | ModelLocation::External { root, .. } => {
-            root.clone()
-        }
         ModelLocation::File { path, .. } => path.clone(),
-        ModelLocation::HuggingFaceCache { cache_root, .. } => cache_root.clone(),
-        ModelLocation::MagnitudeCache { .. } => resolved
-            .components
-            .first()
-            .and_then(|component| component.path.parent())
-            .map(Path::to_path_buf)
+        _ => crate::service::location_base_path(root, &model.location, &model.source)
+            .or_else(|| {
+                resolved
+                    .components
+                    .first()
+                    .and_then(|component| component.path.parent())
+                    .map(Path::to_path_buf)
+            })
             .unwrap_or_default(),
     }
 }
@@ -673,11 +722,8 @@ fn hub_model_id(package: &ModelPackage) -> Option<ModelId> {
         return None;
     };
     let selector = package
-        .files
-        .iter()
-        .filter(|file| file.role == ModelFileRole::Weights)
-        .map(|file| &file.path)
-        .min()?
+        .primary_weights()?
+        .path
         .components()
         .map(|component| component.as_os_str().to_str())
         .collect::<Option<Vec<_>>>()?
@@ -729,183 +775,8 @@ pub(crate) fn exact_target_weights(target: &ModelPackage, package: &ModelPackage
 }
 
 impl ManagedModelStore {
-    fn installed_catalog_attribution(
-        &self,
-        model: &InventoryModel,
-        package: &ModelPackage,
-        hidden: bool,
-    ) -> InstalledCatalogAttribution {
-        let attributed = |model: &magnitude_service_contracts::models::RecommendableModel| {
-            InstalledCatalogAttribution::Attributed {
-                model_id: model.model_id.clone(),
-                variant_id: model.variant_id.clone(),
-            }
-        };
-        let failure = |code: &str, message: String| InstalledCatalogAttribution::Failed {
-            failure: ModelFailure {
-                code: code.to_owned(),
-                message,
-                retryable: false,
-            },
-        };
-        if hidden {
-            return InstalledCatalogAttribution::NotCatalogTarget;
-        }
-        let exact = self
-            .config
-            .catalog_models
-            .iter()
-            .filter(|catalog_model| catalog_target(catalog_model).id == package.id)
-            .collect::<Vec<_>>();
-        if exact.len() == 1 {
-            self.remember_catalog_package(exact[0], package, CatalogPackageRole::Target);
-            return attributed(exact[0]);
-        }
-        if exact.len() > 1 {
-            return failure(
-                "catalog_target_package_ambiguous",
-                format!(
-                    "package {} is the current target of multiple catalog variants",
-                    package.id.0
-                ),
-            );
-        }
-        // A version the user added from a catalog model's repository that isn't that model's exact
-        // target is a custom model, whatever its intrinsic identity: it is never an upgrade of the
-        // catalog model, and an affiliation an earlier attribution recorded for it is forgotten.
-        if self.declared_added_package(package) {
-            self.forget_catalog_package(package);
-            return InstalledCatalogAttribution::NotCatalogTarget;
-        }
-
-        let affiliated_keys = self
-            .catalog_affiliations
-            .read()
-            .ok()
-            .map(|affiliations| {
-                affiliations
-                    .entries()
-                    .filter(|affiliation| {
-                        affiliation.role == CatalogPackageRole::Target
-                            && affiliation.package_id == package.id
-                    })
-                    .map(|affiliation| {
-                        (affiliation.model_id.clone(), affiliation.variant_id.clone())
-                    })
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        let affiliated = self
-            .config
-            .catalog_models
-            .iter()
-            .filter(|catalog_model| {
-                affiliated_keys.contains(&(
-                    catalog_model.model_id.clone(),
-                    catalog_model.variant_id.clone(),
-                ))
-            })
-            .collect::<Vec<_>>();
-        if affiliated.len() == 1 {
-            return attributed(affiliated[0]);
-        }
-        if affiliated.len() > 1 {
-            return failure(
-                "catalog_package_affiliation_ambiguous",
-                format!(
-                    "package {} is affiliated with multiple catalog variants",
-                    package.id.0
-                ),
-            );
-        }
-
-        // Intrinsic upgrade attribution is reserved for Magnitude-managed
-        // installations. External material is a catalog target only when its
-        // weights are exactly a current target's.
-        if !matches!(model.location, ModelLocation::MagnitudeCache { .. }) {
-            let exact = self
-                .config
-                .catalog_models
-                .iter()
-                .filter(|catalog_model| {
-                    exact_target_weights(catalog_target(catalog_model), package)
-                })
-                .collect::<Vec<_>>();
-            return match exact.as_slice() {
-                [] => InstalledCatalogAttribution::NotCatalogTarget,
-                [catalog_model] => attributed(catalog_model),
-                _ => failure(
-                    "catalog_target_package_ambiguous",
-                    format!(
-                        "package {} holds the target weights of multiple catalog variants",
-                        package.id.0
-                    ),
-                ),
-            };
-        }
-
-        let ModelPackageSource::HuggingFace { .. } = &package.source else {
-            return failure(
-                "catalog_target_source_missing",
-                "managed catalog model has no Hugging Face target repository".to_owned(),
-            );
-        };
-        let Some(quality) = package.properties.intrinsic_quality_id.as_deref() else {
-            return failure(
-                "catalog_target_identity_missing",
-                "managed catalog model has no intrinsic GGUF quality identity".to_owned(),
-            );
-        };
-
-        let Some(intrinsic_model_id) = package.properties.intrinsic_model_id.as_deref() else {
-            return failure(
-                "catalog_target_identity_missing",
-                "managed catalog model has no intrinsic GGUF model identity".to_owned(),
-            );
-        };
-        let intrinsic = self
-            .config
-            .catalog_models
-            .iter()
-            .filter(|catalog_model| {
-                catalog_target(catalog_model)
-                    .properties
-                    .intrinsic_model_id
-                    .as_deref()
-                    == Some(intrinsic_model_id)
-                    && catalog_target(catalog_model)
-                        .properties
-                        .intrinsic_quality_id
-                        .as_deref()
-                        == Some(quality)
-            })
-            .collect::<Vec<_>>();
-        if intrinsic.len() == 1 {
-            self.remember_catalog_package(intrinsic[0], package, CatalogPackageRole::Target);
-            return attributed(intrinsic[0]);
-        }
-        if intrinsic.len() > 1 {
-            failure(
-                "catalog_intrinsic_identity_ambiguous",
-                format!(
-                    "intrinsic GGUF identity ({intrinsic_model_id}, {quality}) identifies multiple catalog variants"
-                ),
-            )
-        } else {
-            failure(
-                "catalog_target_unrecognized",
-                format!(
-                    "intrinsic GGUF identity ({intrinsic_model_id}, {quality}) is not in the catalog"
-                ),
-            )
-        }
-    }
-
     /// Whether a copy outside Magnitude's store is a found model the configuration hides: by the
-    /// ID it has as a found model, or by the catalog model whose exact target it is. Such a copy is
-    /// never a catalog model's: it is not attributed to one and no catalog model counts it as
-    /// installed, even when it is exactly a catalog package; it stays in inventory as a hidden
-    /// found model.
+    /// ID it has as a found model, or by the Explore model whose exact target it is.
     pub(crate) fn hidden_occurrence(&self, record: &InstalledPackageRecord) -> bool {
         if record.installed.origin == ModelPackageInstallationOrigin::Magnitude {
             return false;
@@ -922,92 +793,8 @@ impl ManagedModelStore {
                 (target.id == package.id || exact_target_weights(target, package))
                     && configuration
                         .hidden
-                        .contains(&ModelId::catalog(&model.model_id, &model.variant_id))
+                        .contains(&crate::catalog::explore_model_id(model))
             })
-    }
-
-    /// Whether an added custom model names exactly this package: its repository, pinned commit
-    /// and target files.
-    fn declared_added_package(&self, package: &ModelPackage) -> bool {
-        let ModelPackageSource::HuggingFace {
-            repository,
-            revision,
-        } = &package.source
-        else {
-            return false;
-        };
-        let weights = package
-            .files
-            .iter()
-            .filter(|file| file.role == ModelFileRole::Weights)
-            .map(|file| file.path.to_string_lossy().replace('\\', "/"))
-            .collect::<BTreeSet<_>>();
-        self.local_models.read().is_ok_and(|configuration| {
-            configuration.added.iter().any(|added| {
-                added.repository.as_str().eq_ignore_ascii_case(repository)
-                    && added.revision == *revision
-                    && crate::candidate_files::split_set(added.path.as_str())
-                        .iter()
-                        .all(|path| weights.contains(path))
-            })
-        })
-    }
-
-    fn forget_catalog_package(&self, package: &ModelPackage) {
-        let Ok(mut affiliations) = self.catalog_affiliations.write() else {
-            tracing::warn!("catalog affiliation lock poisoned while forgetting a package");
-            return;
-        };
-        if affiliations.forget_package(&package.id) {
-            self.catalog_affiliations_dirty
-                .store(true, Ordering::Release);
-            match affiliations.persist(&self.config.root) {
-                Ok(()) => self
-                    .catalog_affiliations_dirty
-                    .store(false, Ordering::Release),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "failed to persist catalog package affiliations; retrying on the next inventory reconciliation"
-                ),
-            }
-        }
-    }
-
-    fn remember_catalog_package(
-        &self,
-        catalog_model: &magnitude_service_contracts::models::RecommendableModel,
-        package: &ModelPackage,
-        role: CatalogPackageRole,
-    ) {
-        let ModelPackageSource::HuggingFace { repository, .. } = &package.source else {
-            return;
-        };
-        let Ok(mut affiliations) = self.catalog_affiliations.write() else {
-            tracing::warn!("catalog affiliation lock poisoned while recording installed package");
-            return;
-        };
-        let added = affiliations.add(CatalogPackageAffiliation {
-            model_id: catalog_model.model_id.clone(),
-            variant_id: catalog_model.variant_id.clone(),
-            package_id: package.id.clone(),
-            repository: repository.clone(),
-            role,
-        });
-        if added {
-            self.catalog_affiliations_dirty
-                .store(true, Ordering::Release);
-        }
-        if self.catalog_affiliations_dirty.load(Ordering::Acquire) {
-            match affiliations.persist(&self.config.root) {
-                Ok(()) => self
-                    .catalog_affiliations_dirty
-                    .store(false, Ordering::Release),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "failed to persist catalog package affiliations; retrying on the next inventory reconciliation"
-                ),
-            }
-        }
     }
 
     pub(crate) fn inspect_package_from_resolved(
@@ -1023,8 +810,8 @@ impl ManagedModelStore {
         )
     }
 
-    /// The Hub SHA-256 of a file found at the same repository, commit and path as a catalog file,
-    /// with that file's size and header digest.
+    /// The Hub SHA-256 of a file found at the same repository, commit and path as a curated
+    /// Explore file, with that file's size and header digest.
     fn catalog_file_sha256(
         &self,
         source: &ModelPackageSource,
@@ -1041,8 +828,21 @@ impl ManagedModelStore {
         self.config
             .catalog_models
             .iter()
-            .flat_map(catalog_packages)
-            .filter(|(package, _)| {
+            .flat_map(|model| {
+                let target = catalog_target(model);
+                let draft = match &model.configuration.bundle {
+                    ServableModelBundle::SpeculativeDecoding {
+                        draft_source:
+                            magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                                draft,
+                            },
+                        ..
+                    } => Some(draft),
+                    _ => None,
+                };
+                std::iter::once(target).chain(draft)
+            })
+            .filter(|package| {
                 matches!(
                     &package.source,
                     ModelPackageSource::HuggingFace {
@@ -1052,7 +852,7 @@ impl ManagedModelStore {
                         && catalog_revision == revision
                 )
             })
-            .flat_map(|(package, _)| &package.files)
+            .flat_map(|package| &package.files)
             .find(|file| {
                 file.path == component.path
                     && file.size_bytes == component.size_bytes
@@ -1068,7 +868,7 @@ impl ManagedModelStore {
     fn gguf_inspection_cache_key(path: &Path, content: &ContentIdentity) -> Option<String> {
         let evidence =
             serde_json::to_vec(&(
-                "gguf-inspection-v9",
+                "gguf-inspection-v10",
                 crate::gguf::RULES,
                 content,
                 path.metadata().ok()?.len(),
@@ -1097,7 +897,6 @@ impl ManagedModelStore {
         models: &BTreeMap<magnitude_service_contracts::InventoryEntryId, InventoryModel>,
         unreadable_directories: BTreeSet<UnreadableDirectory>,
     ) -> Result<InstalledPackageSnapshot, InventoryError> {
-        self.retry_catalog_affiliation_persistence();
         let mut records = BTreeMap::new();
         for model in models.values() {
             if !matches!(
@@ -1117,53 +916,22 @@ impl ManagedModelStore {
                 validation,
                 primary,
             } = self.inspect_package_from_resolved(&resolved)?;
-            let mut record = InstalledPackageRecord {
+            let record = InstalledPackageRecord {
                 installed: InstalledModelPackage {
-                    path: installed_path(model, &resolved),
+                    path: installed_path(&self.config.root, model, &resolved),
                     origin: installation_origin(&model.location),
                     validation,
-                    catalog_attribution: InstalledCatalogAttribution::NotCatalogTarget,
                     package,
                 },
                 model: model.clone(),
                 primary,
             };
-            let hidden = self.hidden_occurrence(&record);
-            let package = &record.installed.package;
-            for catalog_model in &self.config.catalog_models {
-                for (catalog_package, role) in catalog_store_packages(catalog_model) {
-                    if !hidden && catalog_package.id == package.id {
-                        self.remember_catalog_package(catalog_model, package, role);
-                    }
-                }
-            }
-            record.installed.catalog_attribution =
-                self.installed_catalog_attribution(model, package, hidden);
             records.insert(model.id.clone(), record);
         }
         Ok(InstalledPackageSnapshot {
             records,
             unreadable_directories,
         })
-    }
-
-    fn retry_catalog_affiliation_persistence(&self) {
-        if !self.catalog_affiliations_dirty.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(affiliations) = self.catalog_affiliations.read() else {
-            tracing::warn!("catalog affiliation lock poisoned while retrying persistence");
-            return;
-        };
-        match affiliations.persist(&self.config.root) {
-            Ok(()) => self
-                .catalog_affiliations_dirty
-                .store(false, Ordering::Release),
-            Err(error) => tracing::warn!(
-                %error,
-                "failed to persist catalog package affiliations; retrying on the next inventory reconciliation"
-            ),
-        }
     }
 
     #[must_use]
@@ -1285,120 +1053,220 @@ impl ManagedModelStore {
         }
     }
 
-    async fn resolve_package_operand(
+    /// A standalone bundle's resolution. Each kind of bundle resolves in a
+    /// future of its own: the bundles and models it builds are kilobytes,
+    /// which one future polling both kinds would hold together.
+    fn resolve_standalone(
         &self,
-        operand: ModelPackageOperand,
-    ) -> Result<ResolvedPackageOperand, InventoryError> {
-        match operand {
-            ModelPackageOperand::Installed { package_id } => {
-                let (package, model) = self.installed_package(&package_id).await?;
-                Ok(ResolvedPackageOperand {
-                    package,
-                    model,
-                    resolution_guard: None,
-                })
+        package: ModelPackageOperand,
+    ) -> BoxFuture<'_, Result<ResolvedServableModelBundle, InventoryError>> {
+        Box::pin(async move {
+            let resolved = self.resolve_package_operand(package).await?;
+            let bundle = ServableModelBundle::Standalone {
+                package: resolved.package,
+            };
+            let mut result = ResolvedServableModelBundle::new(bundle, resolved.model, None);
+            if let Some(guard) = resolved.resolution_guard {
+                result = result.retain_resolution_guard(guard);
             }
-            ModelPackageOperand::SourceBacked { package } => {
-                match self.installed_package(&package.id).await {
-                    Ok((package, model)) => {
-                        return Ok(ResolvedPackageOperand {
-                            package,
-                            model,
-                            resolution_guard: None,
-                        });
+            Ok(result)
+        })
+    }
+
+    /// A speculative-decoding bundle's resolution ([`Self::resolve_standalone`]).
+    fn resolve_speculative(
+        &self,
+        target: ModelPackageOperand,
+        draft_source: magnitude_service_contracts::models::SpeculativeDraftSourceInput,
+        method: magnitude_service_contracts::models::SpeculativeMethod,
+    ) -> BoxFuture<'_, Result<ResolvedServableModelBundle, InventoryError>> {
+        Box::pin(async move {
+            let target = self.resolve_package_operand(target).await?;
+            let (draft_source, draft_model, draft_guard) = match draft_source {
+                magnitude_service_contracts::models::SpeculativeDraftSourceInput::Embedded => (
+                    magnitude_service_contracts::models::SpeculativeDraftSource::Embedded,
+                    None,
+                    None,
+                ),
+                magnitude_service_contracts::models::SpeculativeDraftSourceInput::Separate {
+                    draft,
+                } => {
+                    let resolved = self.resolve_package_operand(draft).await?;
+                    if resolved.package.id == target.package.id {
+                        return Err(InventoryError::InvalidRequest(
+                            "a separate speculative draft must be distinct from its target"
+                                .to_owned(),
+                        ));
                     }
-                    Err(InventoryError::NotFound(_)) | Err(InventoryError::NotReady(_)) => {}
-                    Err(error) => return Err(error),
+                    (
+                        magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                            draft: resolved.package,
+                        },
+                        Some(resolved.model),
+                        resolved.resolution_guard,
+                    )
                 }
-                let ModelPackageSource::HuggingFace {
-                    repository,
-                    revision,
-                } = &package.source
-                else {
-                    return Err(InventoryError::NotReady(package.id.0));
-                };
-                let primary = package
-                    .files
-                    .iter()
-                    .filter(|file| file.role == ModelFileRole::Weights)
-                    .min_by(|left, right| left.path.cmp(&right.path))
-                    .ok_or_else(|| {
+            };
+            let bundle = ServableModelBundle::SpeculativeDecoding {
+                target: target.package,
+                draft_source,
+                method,
+            };
+            let mut result = ResolvedServableModelBundle::new(bundle, target.model, draft_model);
+            for guard in [target.resolution_guard, draft_guard].into_iter().flatten() {
+                result = result.retain_resolution_guard(guard);
+            }
+            Ok(result)
+        })
+    }
+
+    fn resolve_package_operand<'a>(
+        &'a self,
+        operand: ModelPackageOperand,
+    ) -> BoxFuture<'a, Result<Box<ResolvedPackageOperand>, InventoryError>> {
+        Box::pin(async move {
+            match operand {
+                ModelPackageOperand::Installed { package_id } => {
+                    let (package, model) = self.installed_package(&package_id).await?;
+                    let resolution_guard = self.readers_guard(&model).await?;
+                    Ok(Box::new(ResolvedPackageOperand {
+                        package,
+                        model,
+                        resolution_guard,
+                    }))
+                }
+                ModelPackageOperand::SourceBacked { package } => {
+                    match self.installed_package(&package.id).await {
+                        Ok((package, model)) => {
+                            let resolution_guard = self.readers_guard(&model).await?;
+                            return Ok(Box::new(ResolvedPackageOperand {
+                                package,
+                                model,
+                                resolution_guard,
+                            }));
+                        }
+                        Err(InventoryError::NotFound(_)) | Err(InventoryError::NotReady(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                    let ModelPackageSource::HuggingFace {
+                        repository,
+                        revision,
+                    } = &package.source
+                    else {
+                        return Err(InventoryError::NotReady(package.id.0));
+                    };
+                    let primary = package.primary_weights().ok_or_else(|| {
                         InventoryError::InvalidRequest(format!(
                             "package {} has no weights",
                             package.id.0
                         ))
                     })?;
-                let additional_components = package
-                    .files
-                    .iter()
-                    .filter(|file| file.id != primary.id)
-                    .filter_map(|file| {
-                        let role = match file.role {
-                            ModelFileRole::Projector => {
-                                magnitude_service_contracts::ModelPreviewComponentRole::Projector
-                            }
-                            ModelFileRole::Draft => {
-                                let method =
-                                    package.relationships.iter().find_map(|relationship| {
-                                        match relationship {
-                                            ModelFileRelationship::DraftFor {
-                                                draft_file_id,
-                                                weights_file_id,
-                                                method,
-                                            } if draft_file_id == &file.id
-                                                && weights_file_id == &primary.id =>
-                                            {
-                                                Some(method.clone())
+                    let mut weight_files = package
+                        .files
+                        .iter()
+                        .filter(|file| file.role == ModelFileRole::Weights)
+                        .collect::<Vec<_>>();
+                    weight_files.sort_by(|left, right| {
+                        let left_shard = package.shard_index(&left.id);
+                        let right_shard = package.shard_index(&right.id);
+                        (
+                            left_shard != Some(1),
+                            left_shard.unwrap_or(u32::MAX),
+                            left.path.as_path(),
+                        )
+                            .cmp(&(
+                                right_shard != Some(1),
+                                right_shard.unwrap_or(u32::MAX),
+                                right.path.as_path(),
+                            ))
+                    });
+                    let shards = weight_files
+                        .iter()
+                        .map(|file| file.path.clone())
+                        .collect::<Vec<_>>();
+                    let additional_components = package
+                        .files
+                        .iter()
+                        .filter(|file| file.id != primary.id)
+                        .filter_map(|file| {
+                            let role = match file.role {
+                                ModelFileRole::Projector => {
+                                    magnitude_service_contracts::ModelPreviewComponentRole::Projector
+                                }
+                                ModelFileRole::Draft => {
+                                    let method =
+                                        package.relationships.iter().find_map(|relationship| {
+                                            match relationship {
+                                                ModelFileRelationship::DraftFor {
+                                                    draft_file_id,
+                                                    weights_file_id,
+                                                    method,
+                                                } if draft_file_id == &file.id
+                                                    && weights_file_id == &primary.id =>
+                                                {
+                                                    Some(method.clone())
+                                                }
+                                                _ => None,
                                             }
-                                            _ => None,
-                                        }
-                                    });
-                                let Some(method) = method else {
-                                    return Some(Err(InventoryError::InvalidRequest(format!(
-                                        "draft file {} has no typed relationship to target {}",
-                                        file.id.0, primary.id.0
-                                    ))));
-                                };
-                                return Some(Ok(ModelPreviewComponentSource {
-                                    path: file.path.clone(),
-                                    role: magnitude_service_contracts::ModelPreviewComponentRole::Draft {
-                                        method,
-                                    },
-                                }));
-                            }
-                            ModelFileRole::Mtp => magnitude_service_contracts::ModelPreviewComponentRole::Mtp,
-                            ModelFileRole::Auxiliary => return None,
-                            ModelFileRole::Weights => return None,
-                        };
-                        Some(Ok(ModelPreviewComponentSource {
-                            path: file.path.clone(),
-                            role,
-                        }))
-                    })
-                    .collect::<Result<Vec<_>, InventoryError>>()?;
-                let prepared = self
-                    .prepare_preview(&ModelPreviewSource {
-                        repository: repository.clone(),
-                        revision: revision.clone(),
-                        primary_gguf: primary.path.clone(),
-                        additional_components,
-                    })
-                    .await?;
-                let resolved_package = preview_package(&prepared.model)?;
-                if resolved_package.id != package.id {
-                    return Err(InventoryError::Integrity(format!(
-                        "source-backed package {} resolved as {}",
-                        package.id.0, resolved_package.id.0
-                    )));
+                                        });
+                                    let Some(method) = method else {
+                                        return Some(Err(InventoryError::InvalidRequest(format!(
+                                            "draft file {} has no typed relationship to target {}",
+                                            file.id.0, primary.id.0
+                                        ))));
+                                    };
+                                    return Some(Ok(ModelPreviewComponentSource {
+                                        path: file.path.clone(),
+                                        role: magnitude_service_contracts::ModelPreviewComponentRole::Draft {
+                                            method,
+                                        },
+                                    }));
+                                }
+                                ModelFileRole::Mtp => magnitude_service_contracts::ModelPreviewComponentRole::Mtp,
+                                ModelFileRole::Auxiliary => return None,
+                                ModelFileRole::Weights => return None,
+                            };
+                            Some(Ok(ModelPreviewComponentSource {
+                                path: file.path.clone(),
+                                role,
+                            }))
+                        })
+                        .collect::<Result<Vec<_>, InventoryError>>()?;
+                    let prepared = self
+                        .prepare_preview(&ModelPreviewSource {
+                            repository: repository.clone(),
+                            revision: revision.clone(),
+                            shards,
+                            additional_components,
+                        })
+                        .await?;
+                    let resolved_package = preview_package(&prepared.model)?;
+                    if resolved_package.id != package.id {
+                        return Err(InventoryError::Integrity(format!(
+                            "source-backed package {} resolved as {}",
+                            package.id.0, resolved_package.id.0
+                        )));
+                    }
+                    let model = prepared.model.clone();
+                    Ok(Box::new(ResolvedPackageOperand {
+                        package: resolved_package,
+                        model,
+                        resolution_guard: Some(Box::new(prepared)),
+                    }))
                 }
-                let model = prepared.model.clone();
-                Ok(ResolvedPackageOperand {
-                    package: resolved_package,
-                    model,
-                    resolution_guard: Some(prepared),
-                })
             }
-        }
+        })
+    }
+
+    /// The readers' hold of Magnitude's files of `model`, as a resolution's guard: a removal of
+    /// them, in this process or another, refuses at or waits for it while the resolution lives,
+    /// and it is refused while a removal holds them.
+    async fn readers_guard(&self, model: &ResolvedModel) -> Result<Option<Box<dyn Send + Sync>>, InventoryError> {
+        Ok(self
+            .readers
+            .hold(&self.config.root, &model.model)
+            .await?
+            .map(|hold| Box::new(hold) as Box<dyn Send + Sync>))
     }
 }
 
@@ -1413,103 +1281,33 @@ impl InstalledModelPackages for ManagedModelStore {
         &self,
         bundle: ModelBundleInput,
     ) -> BoxFuture<'_, Result<ResolvedServableModelBundle, InventoryError>> {
-        Box::pin(async move {
-            match bundle {
-                ModelBundleInput::Standalone { package } => {
-                    let resolved = self.resolve_package_operand(package).await?;
-                    let bundle = ServableModelBundle::Standalone {
-                        package: resolved.package,
-                    };
-                    let mut result = ResolvedServableModelBundle::new(bundle, resolved.model, None);
-                    if let Some(guard) = resolved.resolution_guard {
-                        result = result.retain_resolution_guard(guard);
-                    }
-                    Ok(result)
-                }
-                ModelBundleInput::SpeculativeDecoding {
-                    target,
-                    draft_source,
-                    method,
-                } => {
-                    let target = self.resolve_package_operand(target).await?;
-                    let (draft_source, draft_model, draft_guard) = match draft_source {
-                        magnitude_service_contracts::models::SpeculativeDraftSourceInput::Embedded => (
-                            magnitude_service_contracts::models::SpeculativeDraftSource::Embedded,
-                            None,
-                            None,
-                        ),
-                        magnitude_service_contracts::models::SpeculativeDraftSourceInput::Separate { draft } => {
-                            let resolved = self.resolve_package_operand(draft).await?;
-                            if resolved.package.id == target.package.id {
-                                return Err(InventoryError::InvalidRequest(
-                                    "a separate speculative draft must be distinct from its target"
-                                        .to_owned(),
-                                ));
-                            }
-                            (
-                                magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
-                                    draft: resolved.package,
-                                },
-                                Some(resolved.model),
-                                resolved.resolution_guard,
-                            )
-                        }
-                    };
-                    let bundle = ServableModelBundle::SpeculativeDecoding {
-                        target: target.package,
-                        draft_source,
-                        method,
-                    };
-                    let mut result =
-                        ResolvedServableModelBundle::new(bundle, target.model, draft_model);
-                    if let Some(guard) = target.resolution_guard {
-                        result = result.retain_resolution_guard(guard);
-                    }
-                    if let Some(guard) = draft_guard {
-                        result = result.retain_resolution_guard(guard);
-                    }
-                    Ok(result)
-                }
-            }
-        })
+        match bundle {
+            ModelBundleInput::Standalone { package } => self.resolve_standalone(package),
+            ModelBundleInput::SpeculativeDecoding {
+                target,
+                draft_source,
+                method,
+            } => self.resolve_speculative(target, draft_source, method),
+        }
     }
 
-    fn remove_installed(
-        &self,
-        package_id: &ModelPackageId,
-    ) -> BoxFuture<'_, Result<RemoveInstalledModelPackageResponse, InventoryError>> {
-        let package_id = package_id.clone();
-        Box::pin(async move {
-            let (removed, freed_bytes) = self
-                .remove_managed_packages(std::slice::from_ref(&package_id))
-                .await?;
-            Ok(RemoveInstalledModelPackageResponse {
-                package_id,
-                removed,
-                freed_bytes,
-            })
-        })
-    }
-
-    fn remove_installed_packages(
-        &self,
-        package_ids: &[ModelPackageId],
-    ) -> BoxFuture<'_, Result<u64, InventoryError>> {
-        let package_ids = package_ids.to_vec();
-        Box::pin(async move {
-            Ok(self.remove_managed_packages(&package_ids).await?.1)
-        })
+    fn remove_installed_packages<'a>(
+        &'a self,
+        package_ids: &'a [ModelPackageId],
+        release_resident: BoxFuture<'a, Result<(), InventoryError>>,
+    ) -> BoxFuture<'a, Result<u64, InventoryError>> {
+        Box::pin(self.remove_managed_packages(package_ids, release_resident))
     }
 }
 
 impl ManagedModelStore {
-    /// Deletes every Magnitude occurrence of `package_ids` as one removal: whether any was
-    /// deleted, and the bytes freed.
+    /// Deletes every Magnitude occurrence of `package_ids` as one removal: the bytes freed.
     async fn remove_managed_packages(
         &self,
         package_ids: &[ModelPackageId],
-    ) -> Result<(bool, u64), InventoryError> {
-        // Occurrence ids must come from the same observation that `delete` validates against.
+        release_resident: BoxFuture<'_, Result<(), InventoryError>>,
+    ) -> Result<u64, InventoryError> {
+        // Occurrence ids must come from the same observation that the removal validates against.
         self.ensure_installed_model_inventory().await?;
         let occurrences = {
             let installed = self.installed_packages.read().map_err(|_| {
@@ -1535,15 +1333,14 @@ impl ManagedModelStore {
             occurrences.dedup();
             occurrences
         };
-        let deleted = self.delete_entries(&occurrences).await.inspect_err(|error| {
-            tracing::warn!(?package_ids, %error, "installed model package removal failed");
-        })?;
-        let removed = deleted.iter().any(|model| model.deleted);
-        let freed_bytes = deleted
-            .iter()
-            .fold(0_u64, |total, model| total.saturating_add(model.freed_bytes));
-        tracing::info!(?package_ids, removed, freed_bytes, "removed installed model packages");
-        Ok((removed, freed_bytes))
+        let freed_bytes = self
+            .remove_entries(&occurrences, release_resident)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(?package_ids, %error, "installed model package removal failed");
+            })?;
+        tracing::info!(?package_ids, freed_bytes, "removed installed model packages");
+        Ok(freed_bytes)
     }
 }
 
@@ -1769,5 +1566,277 @@ mod tests {
             PackageValidation::Invalid { failure }
                 if failure.code == "invalid_projector_relationship"
         ));
+    }
+
+    #[test]
+    fn subdirectory_sharded_magnitude_cache_primary_model_path_does_not_duplicate_subdir() {
+        let store = tempfile::tempdir().expect("tempdir");
+        let repository = "magnitudedev/Qwen4-35B-A3B-GGUF";
+        let commit = "6205f4e2717c518d64219e7e67013b1553b12290";
+        let snapshot = store
+            .path()
+            .join(crate::store_fs::repository_record(repository))
+            .join("snapshots")
+            .join(commit);
+        let subdir = snapshot.join("NVFP4");
+        std::fs::create_dir_all(&subdir).expect("create snapshot subdir");
+
+        let shard1_rel = PathBuf::from("NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf");
+        let shard2_rel = PathBuf::from("NVFP4/Qwen4-35B-A3B-NVFP4-00002-of-00002.gguf");
+        let shard1_disk = subdir.join("Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf");
+        let shard2_disk = subdir.join("Qwen4-35B-A3B-NVFP4-00002-of-00002.gguf");
+        std::fs::write(&shard1_disk, b"shard1").expect("write shard1");
+        std::fs::write(&shard2_disk, b"shard2").expect("write shard2");
+
+        let components = vec![
+            ModelComponent {
+                path: shard1_rel.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: 6,
+                content: ContentIdentity::Sha256 {
+                    value: "a".repeat(64),
+                },
+                shard_index: Some(1),
+                relationship: None,
+            },
+            ModelComponent {
+                path: shard2_rel.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: 6,
+                content: ContentIdentity::Sha256 {
+                    value: "b".repeat(64),
+                },
+                shard_index: Some(2),
+                relationship: None,
+            },
+        ];
+        let model = InventoryModel {
+            id: InventoryEntryId("qwen4-nvfp4".to_owned()),
+            content_id: ContentId("content".to_owned()),
+            created: 0,
+            name: "Qwen4-35B-A3B-NVFP4".to_owned(),
+            supported_parameters: Vec::new(),
+            availability: ModelAvailability::Available { ready_at: 0 },
+            source: ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: "main".to_owned(),
+                commit: commit.to_owned(),
+                metadata: None,
+            },
+            location: ModelLocation::MagnitudeCache {
+                components: components.clone(),
+                total_bytes: 12,
+                integrity: Integrity::Unverified {
+                    reason: "test".to_owned(),
+                },
+            },
+            properties: InventoryProperties::Inspected {
+                architecture: Some("qwen3moe".to_owned()),
+                quantization: Some("NVFP4".to_owned()),
+                quantization_name: Some("NVFP4".to_owned()),
+                parameter_count: None,
+                active_parameter_count: None,
+                training_context_length: Some(32_768),
+                nextn_predict_layers: None,
+                tokenizer: None,
+                base_models: Vec::new(),
+                evidence_fingerprint: "test".to_owned(),
+            },
+            operations: Vec::new(),
+            updated_at: 0,
+        };
+        let resolved = ResolvedModel {
+            components: crate::service::resolve_components(store.path(), &model)
+                .expect("resolve components"),
+            model: model.clone(),
+        };
+        let validated = super::validated_package_from_resolved(&resolved).expect("package");
+        let installed = magnitude_service_contracts::models::InstalledModelPackage {
+            path: super::installed_path(store.path(), &model, &resolved),
+            origin: magnitude_service_contracts::models::ModelPackageInstallationOrigin::Magnitude,
+            validation: validated.validation,
+            package: validated.package,
+        };
+
+        assert_eq!(installed.path, snapshot);
+        assert_eq!(
+            crate::model_projection::primary_model_path(&installed),
+            shard1_disk
+        );
+    }
+
+    #[test]
+    fn split_gguf_quantization_weighs_all_shards_and_excludes_per_layer_token_embd() {
+        fn build_complete_gguf(
+            file_type: Option<u32>,
+            split_no: u32,
+            split_count: u32,
+            tensors: &[(&str, &[u64], u32, u64)],
+        ) -> Vec<u8> {
+            fn push_str(buf: &mut Vec<u8>, s: &str) {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+                push_str(buf, k);
+                buf.extend_from_slice(&8_u32.to_le_bytes());
+                push_str(buf, v);
+            }
+            fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+                push_str(buf, k);
+                buf.extend_from_slice(&4_u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut entries = Vec::new();
+            push_kv_str(&mut entries, "general.architecture", "qwen4exp");
+            push_kv_str(&mut entries, "general.name", "Swift-1.5-Qwen3.8-Flash-Next");
+            push_kv_u32(&mut entries, "split.no", split_no);
+            push_kv_u32(&mut entries, "split.count", split_count);
+            let mut count = 4_u64;
+            if let Some(ft) = file_type {
+                push_kv_u32(&mut entries, "general.file_type", ft);
+                count += 1;
+            }
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&3_u32.to_le_bytes());
+            bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&entries);
+            let mut offset = 0_u64;
+            for (name, dims, ggml_type, size) in tensors {
+                push_str(&mut bytes, name);
+                bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for dim in *dims {
+                    bytes.extend_from_slice(&dim.to_le_bytes());
+                }
+                bytes.extend_from_slice(&ggml_type.to_le_bytes());
+                bytes.extend_from_slice(&offset.to_le_bytes());
+                offset = (offset + size).next_multiple_of(32);
+            }
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            let total_len = bytes.len() + usize::try_from(offset).unwrap();
+            bytes.resize(total_len, 0);
+            bytes
+        }
+
+        // Shard 1 declares file_type = 26 (IQ3_S) and carries a huge IQ4_NL PLE table plus
+        // high-precision early Q6_K body weights (and a small IQ3_S block) so shard 1's own body
+        // is mostly Q6_K; shard 2 carries the bulk of the decoder layers in IQ3_S (type 21).
+        let temp = tempfile::tempdir().expect("tempdir");
+        let model_dir = temp.path().join("swift-iq3s");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let shard1_name = PathBuf::from("Swift-IQ3_S-00001-of-00002.gguf");
+        let shard2_name = PathBuf::from("Swift-IQ3_S-00002-of-00002.gguf");
+        let shard1_bytes = build_complete_gguf(
+            Some(26),
+            0,
+            2,
+            &[
+                ("per_layer_token_embd.weight", &[256, 2048], 20, 256 * 2048 / 32 * 18),
+                ("blk.0.ffn_up.weight", &[256, 512], 14, 512 * 210),
+                ("blk.0.ffn_down.weight", &[256, 512], 14, 512 * 210),
+                ("blk.1.ffn_up.weight", &[256, 64], 21, 64 * 110),
+            ],
+        );
+        let shard2_bytes = build_complete_gguf(
+            None,
+            1,
+            2,
+            &[
+                ("blk.2.ffn_gate_exps.weight", &[256, 2048], 21, 2048 * 110),
+                ("blk.2.ffn_down_exps.weight", &[256, 2048], 21, 2048 * 110),
+                ("blk.3.ffn_gate_exps.weight", &[256, 2048], 21, 2048 * 110),
+            ],
+        );
+        let shard1_path = model_dir.join(&shard1_name);
+        let shard2_path = model_dir.join(&shard2_name);
+        std::fs::write(&shard1_path, &shard1_bytes).unwrap();
+        std::fs::write(&shard2_path, &shard2_bytes).unwrap();
+
+        let components = vec![
+            ModelComponent {
+                path: shard1_name.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: shard1_bytes.len() as u64,
+                content: ContentIdentity::Sha256 { value: "1".repeat(64) },
+                shard_index: Some(1),
+                relationship: None,
+            },
+            ModelComponent {
+                path: shard2_name.clone(),
+                role: ComponentRole::Shard,
+                size_bytes: shard2_bytes.len() as u64,
+                content: ContentIdentity::Sha256 { value: "2".repeat(64) },
+                shard_index: Some(2),
+                relationship: None,
+            },
+        ];
+        let cache = crate::cache::ModelCache::new(&temp.path().join("cache")).unwrap();
+        let location = ModelLocation::External {
+            origin: magnitude_service_contracts::ExternalOrigin::Folder,
+            root: model_dir.clone(),
+            total_bytes: (shard1_bytes.len() + shard2_bytes.len()) as u64,
+            components: components.clone(),
+            integrity: Integrity::Unverified { reason: "test".to_owned() },
+        };
+        let model = crate::inventory::build_model(
+            InventoryEntryId("swift-iq3s".to_owned()),
+            ContentId("swift-iq3s-content".to_owned()),
+            0,
+            0,
+            ModelSource::Local {
+                declared_by: magnitude_service_contracts::LocalDeclaration::Discovery,
+            },
+            location,
+            &shard1_path,
+            false,
+            &cache,
+        )
+        .expect("build_model");
+        assert!(
+            matches!(
+                &model.properties,
+                InventoryProperties::Inspected {
+                    quantization: Some(q),
+                    quantization_name: Some(bits),
+                    ..
+                } if q == "IQ3_S - 3.4375 bpw" && bits == "3-bit"
+            ),
+            "inventory properties must combine all shards: {:?}",
+            model.properties
+        );
+
+        let resolved = ResolvedModel {
+            components: vec![
+                magnitude_service_contracts::ResolvedComponent {
+                    path: shard1_path,
+                    role: ComponentRole::Shard,
+                    shard_index: Some(1),
+                    relationship: None,
+                },
+                magnitude_service_contracts::ResolvedComponent {
+                    path: shard2_path,
+                    role: ComponentRole::Shard,
+                    shard_index: Some(2),
+                    relationship: None,
+                },
+            ],
+            model,
+        };
+        let validated = super::validated_package_from_resolved(&resolved).expect("validated package");
+        assert_eq!(validated.package.properties.quantization, "IQ3_S - 3.4375 bpw");
+        assert_eq!(validated.package.properties.quantization_name, "3-bit");
+        assert_eq!(
+            validated.primary.as_ref().and_then(|p| p.quantization.as_deref()),
+            Some("IQ3_S - 3.4375 bpw")
+        );
+        assert_eq!(
+            crate::candidate_files::version_label(
+                std::path::Path::new("Swift-IQ3_S-00001-of-00002.gguf"),
+                validated.primary.as_ref().and_then(|p| p.quantization.as_deref()),
+            ),
+            "IQ3_S"
+        );
     }
 }

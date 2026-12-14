@@ -22,13 +22,19 @@ use magnitude_family_contracts::{
     FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
     PreparedModelInput, TokenPlan,
 };
-use std::{fmt, sync::Arc};
+use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
 
 /// The package's chat and input semantics: tokenizer, templates, media
-/// processor and the recognized family's input adapter.
+/// processor and the recognized family's input adapter. Holds only pure
+/// in-memory metadata and never retains an open [`Package`] or OS file
+/// descriptor.
 #[derive(Clone)]
 pub struct HostArtifacts {
-    package: Arc<Package>,
+    package_identity: PackageIdentity,
+    model_path: PathBuf,
+    model_size_bytes: u64,
+    model_name: Option<String>,
+    model_architecture: Option<String>,
     family: &'static dyn ModelFamily,
     /// The definition at the served context bound.
     definition: ModelDefinition,
@@ -305,7 +311,8 @@ impl HostArtifacts {
             .and_then(ByteBpeTokenizer::new)
             .map_err(|error| ResolveError::Unsupported(error.into()))?,
         );
-        if u64::try_from(tokenizer.vocabulary()).ok() != Some(definition.decoder.vocabulary) {
+        if u64::try_from(tokenizer.vocabulary()).ok() != Some(definition.decoder.active_vocabulary())
+        {
             return Err(ResolveError::Unsupported(vocabulary_mismatch(
                 package.tokenizer(),
             )));
@@ -313,15 +320,38 @@ impl HostArtifacts {
         let templates = gguf_templates(package.templates(), package.tokenizer())
             .map_err(|detail| ResolveError::Unsupported(UnsupportedModel::chat_template(detail)))?;
         let inspection = templates
-            .inspect()
+            .inspect_cached()
             .map_err(|detail| ResolveError::Unsupported(UnsupportedModel::chat_template(detail)))?;
         let media = media_processor(&definition).map_err(unsupported)?;
         let input_adapter = family
             .input_adapter(&definition, &TokenizerMarkers(&tokenizer))
             .map_err(|error| ResolveError::Unsupported(error.into()))?
             .into();
+        let package_identity = package.identity();
+        let target = package.target();
+        let directory = target.directory();
+        let text = |key: &str| {
+            directory
+                .value(key)
+                .and_then(Value::string)
+                .map(str::to_owned)
+        };
+        let model_path = target
+            .sources()
+            .next()
+            .expect("a GGUF artifact has at least one shard")
+            .path()
+            .to_owned();
+        let model_size_bytes = target.sources().map(|source| source.size()).sum();
+        let model_name = text("general.name");
+        let model_architecture = text("general.architecture");
+        drop(package);
         Ok(Self {
-            package: Arc::new(package),
+            package_identity,
+            model_path,
+            model_size_bytes,
+            model_name,
+            model_architecture,
             family,
             definition,
             draft_unavailable,
@@ -355,17 +385,29 @@ impl HostArtifacts {
     /// Open and interpret a package at its declared context.
     pub fn open(package: &crate::options::PackageOptions) -> Result<Self, ResolveError> {
         let opened = package.open().map_err(|error| {
-            ResolveError::Artifact(ArtifactError::from_artifacts(error, &package.target))
+            ResolveError::Artifact(ArtifactError::from_artifacts(error, package.target()))
         })?;
         Self::interpret(opened, None, None)
     }
 
-    pub fn package(&self) -> &Package {
-        &self.package
+    pub fn package_identity(&self) -> PackageIdentity {
+        self.package_identity
     }
 
-    pub fn shared_package(&self) -> Arc<Package> {
-        self.package.clone()
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
+    }
+
+    pub fn model_size_bytes(&self) -> u64 {
+        self.model_size_bytes
+    }
+
+    pub fn model_name(&self) -> Option<&str> {
+        self.model_name.as_deref()
+    }
+
+    pub fn model_architecture(&self) -> Option<&str> {
+        self.model_architecture.as_deref()
     }
 
     pub fn family(&self) -> &'static dyn ModelFamily {
@@ -422,9 +464,10 @@ impl HostArtifacts {
     pub fn prepare_input(
         &self,
         tokens: Vec<TokenId>,
+        media_slots: Vec<Range<usize>>,
         images: &[ImageInput],
     ) -> Result<PreparedModelInput, RequestError> {
-        self.prepare_with(&self.definition, tokens, images)
+        self.prepare_with(&self.definition, tokens, media_slots, images)
     }
 
     /// The same preparation bounded by the artifact's declared capability,
@@ -432,21 +475,23 @@ impl HostArtifacts {
     pub fn prepare_count_input(
         &self,
         tokens: Vec<TokenId>,
+        media_slots: Vec<Range<usize>>,
         images: &[ImageInput],
     ) -> Result<PreparedModelInput, RequestError> {
-        self.prepare_with(&self.declared, tokens, images)
+        self.prepare_with(&self.declared, tokens, media_slots, images)
     }
 
     fn prepare_with(
         &self,
         definition: &ModelDefinition,
         tokens: Vec<TokenId>,
+        media_slots: Vec<Range<usize>>,
         images: &[ImageInput],
     ) -> Result<PreparedModelInput, RequestError> {
         let invalid = |reason: String| RequestError::InvalidRequest { reason };
         let layout = InputLayout::new(tokens.len(), Vec::new()).map_err(invalid)?;
-        let token_plan =
-            TokenPlan::new(tokens, layout).map_err(|error| invalid(error.to_string()))?;
+        let token_plan = TokenPlan::with_media_slots(tokens, layout, media_slots)
+            .map_err(|error| invalid(error.to_string()))?;
         let media = if images.is_empty() {
             Vec::new()
         } else {
@@ -468,7 +513,7 @@ impl HostArtifacts {
 
 /// Bound `definition`'s image resize to at most `cells` cells per image.
 fn bound_images(definition: &mut ModelDefinition, cells: usize) -> Result<(), String> {
-    match definition.vision.as_mut() {
+    match definition.vision.as_deref_mut() {
         Some(vision) => vision
             .bound_cells(cells as u64)
             .map_err(|error| error.to_string()),
@@ -729,7 +774,7 @@ mod tests {
         let any_device = image_cell_limit(&resolved, 512, MAX_IMAGE_CELLS).unwrap();
         bound_images(&mut resolved, any_device).unwrap();
         let cell = {
-            let p = &resolved.vision.as_ref().unwrap().preprocessing;
+            let p = &resolved.vision.as_deref().unwrap().preprocessing;
             (p.patch * p.merge) as usize
         };
         let encoded = |definition: &ModelDefinition, height, width| {

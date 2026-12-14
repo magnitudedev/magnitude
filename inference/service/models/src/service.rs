@@ -1,16 +1,16 @@
-use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use futures_util::future::BoxFuture;
 use magnitude_service_contracts::{
-    DeletePlan, DeletedModel, ExternalOrigin, InventoryEntryId, InventoryError, InventoryModel, ModelAvailability,
+    DeletePlan, ExternalOrigin, ModelComponent, InventoryEntryId, InventoryError, InventoryModel, ModelAvailability,
     ModelInventory, ModelLocation, ModelSource, ResolvedComponent, ResolvedModel,
 };
 
-use crate::inventory::{LinkedFiles, ManagedModelStore, hf_repo_dir, repository_lock_path};
+use crate::inventory::{LinkedFiles, ManagedModelStore};
 use crate::snapshot_blobs::{BlobStorage, RepositoryBlobs};
-use crate::store_fs::acquire_exclusive_lock;
+use crate::store_fs::{Garbage, RepositoryGarbage, StoredFile, finish, model_store, repository_record, snapshot_entry};
 
 impl ModelInventory for ManagedModelStore {
     fn list(&self) -> BoxFuture<'_, Result<Vec<InventoryModel>, InventoryError>> {
@@ -34,16 +34,7 @@ impl ModelInventory for ManagedModelStore {
 
     fn get(&self, id: &InventoryEntryId) -> BoxFuture<'_, Result<InventoryModel, InventoryError>> {
         let id = id.clone();
-        Box::pin(async move {
-            let model = self
-                .models
-                .read()
-                .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| InventoryError::NotFound(id.0.clone()))?;
-            Ok(model)
-        })
+        Box::pin(async move { self.published_model(&id) })
     }
 
     fn plan_delete(
@@ -52,13 +43,7 @@ impl ModelInventory for ManagedModelStore {
     ) -> BoxFuture<'_, Result<DeletePlan, InventoryError>> {
         let id = id.clone();
         Box::pin(async move {
-            let model = self
-                .models
-                .read()
-                .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| InventoryError::NotFound(id.0.clone()))?;
+            let model = self.published_model(&id)?;
             ensure_deletable_status(&model)?;
             match &model.location {
                 ModelLocation::MagnitudeCache { components, .. } => {
@@ -79,29 +64,13 @@ impl ModelInventory for ManagedModelStore {
         })
     }
 
-    fn delete(&self, id: &InventoryEntryId) -> BoxFuture<'_, Result<DeletedModel, InventoryError>> {
-        let id = id.clone();
-        Box::pin(async move {
-            self.delete_entries(std::slice::from_ref(&id))
-                .await?
-                .pop()
-                .ok_or_else(|| InventoryError::NotFound(id.0.clone()))
-        })
-    }
-
     fn resolve_ready(
         &self,
         id: &InventoryEntryId,
     ) -> BoxFuture<'_, Result<ResolvedModel, InventoryError>> {
         let id = id.clone();
         Box::pin(async move {
-            let model = self
-                .models
-                .read()
-                .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| InventoryError::NotFound(id.0.clone()))?;
+            let model = self.published_model(&id)?;
             if !matches!(model.availability, ModelAvailability::Available { .. }) {
                 return Err(InventoryError::NotReady(id.0.clone()));
             }
@@ -128,6 +97,33 @@ fn ensure_deletable_status(model: &InventoryModel) -> Result<(), InventoryError>
     }
 }
 
+/// The base directory that a model's relative component paths resolve from.
+/// For a standalone `ModelLocation::File`, this is the file's parent directory.
+pub(crate) fn location_base_path(
+    root: &Path,
+    location: &ModelLocation,
+    source: &ModelSource,
+) -> Option<PathBuf> {
+    match (location, source) {
+        (
+            ModelLocation::MagnitudeCache { .. },
+            ModelSource::HuggingFace {
+                repository, commit, ..
+            },
+        ) => Some(
+            root.join(repository_record(repository))
+                .join("snapshots")
+                .join(commit),
+        ),
+        (ModelLocation::HuggingFaceCache { cache_root, .. }, _) => Some(cache_root.clone()),
+        (ModelLocation::Directory { root, .. } | ModelLocation::External { root, .. }, _) => {
+            Some(root.clone())
+        }
+        (ModelLocation::File { path, .. }, _) => path.parent().map(Path::to_path_buf),
+        (ModelLocation::MagnitudeCache { .. }, ModelSource::Local { .. }) => None,
+    }
+}
+
 /// The files a model is served from, each contained in the root its location scans. A file found
 /// in a user folder (or listed by its own path, which its folder contains) or in LM Studio's folder
 /// lies there itself or as a link to anywhere. Ollama's files are the blobs its manifests name,
@@ -144,7 +140,7 @@ pub(crate) fn resolve_components(
                 repository, commit, ..
             },
         ) => {
-            let repository_root = root.join("hub").join(hf_repo_dir(repository));
+            let repository_root = root.join(repository_record(repository));
             (
                 repository_root.join("snapshots").join(commit),
                 Some(repository_root),
@@ -227,41 +223,28 @@ pub(crate) fn resolve_components(
 }
 
 fn validate_shard_layout(components: &[ResolvedComponent]) -> Result<(), InventoryError> {
-    let mut groups = Vec::<(magnitude_service_contracts::ComponentRole, PathBuf)>::new();
+    let mut roles = Vec::<magnitude_service_contracts::ComponentRole>::new();
     for component in components
         .iter()
         .filter(|component| component.shard_index.is_some())
     {
-        let directory = component.path.parent().unwrap_or_else(|| Path::new(""));
-        if !groups
-            .iter()
-            .any(|(role, parent)| role == &component.role && parent == directory)
-        {
-            groups.push((component.role.clone(), directory.to_path_buf()));
+        if !roles.contains(&component.role) {
+            roles.push(component.role.clone());
         }
     }
-    for (role, directory) in groups {
+    for role in roles {
         let shards = components
             .iter()
-            .filter(|component| {
-                component.role == role
-                    && component.shard_index.is_some()
-                    && component.path.parent() == Some(directory.as_path())
-            })
+            .filter(|component| component.role == role && component.shard_index.is_some())
             .collect::<Vec<_>>();
         let count = u32::try_from(shards.len()).map_err(|_| invalid_split_layout(&role))?;
         let mut indices = BTreeSet::new();
+        let mut paths = BTreeSet::new();
         for component in shards {
             let index = component
                 .shard_index
                 .expect("sharded components were filtered");
-            let name = component
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            let suffix = format!("-{index:05}-of-{count:05}.gguf");
-            if !indices.insert(index) || !name.ends_with(&suffix) {
+            if !indices.insert(index) || !paths.insert(&component.path) {
                 return Err(invalid_split_layout(&role));
             }
         }
@@ -284,14 +267,24 @@ fn invalid_split_layout(role: &magnitude_service_contracts::ComponentRole) -> In
 type SnapshotFile = (String, String, PathBuf);
 
 impl ManagedModelStore {
-    /// Deletes Magnitude's copies of `ids` as one removal. A snapshot file stays while a model
-    /// outside `ids` is served from it (a variant's target holding the projector its sibling
-    /// variant shares); a file several of `ids` hold goes with the first of them.
-    pub(crate) async fn delete_entries(
+    /// Deletes Magnitude's copies of `ids` as one removal: the bytes freed. A snapshot file stays
+    /// while a model outside `ids` is served from it (a variant's target holding the projector
+    /// its sibling variant shares); a file several of `ids` hold goes with the first of them.
+    ///
+    /// The removal is its files' transitions in their owner ([`crate::store_fs::Readers`]): it
+    /// takes them from every acquirer
+    /// at once (T3), refused while a download, another process or another removal holds one, and
+    /// finds what it deletes; `release_resident` lets go of the model loading or serving them
+    /// (T4); it waits for the holds left here, which are finite (T6); commits in one durable
+    /// write, its garbage record, which removes the models (T7); and deletes the garbage (T8).
+    /// Every refusal or failure before the commit drops the removal, which leaves everything
+    /// installed (T5).
+    pub(crate) async fn remove_entries(
         &self,
         ids: &[InventoryEntryId],
-    ) -> Result<Vec<DeletedModel>, InventoryError> {
-        self.ensure_installed_model_inventory().await?;
+        release_resident: BoxFuture<'_, Result<(), InventoryError>>,
+    ) -> Result<u64, InventoryError> {
+        let root = &self.config.root;
         let removing = ids.iter().collect::<BTreeSet<_>>();
         let in_use = self
             .models
@@ -301,75 +294,63 @@ impl ManagedModelStore {
             .filter(|model| !removing.contains(&model.id))
             .flat_map(|model| snapshot_files(model).into_iter().map(|(file, _)| file))
             .collect::<BTreeSet<_>>();
-        let mut deleted_files = BTreeSet::new();
-        let mut deleted = Vec::new();
+        let (mut removals, mut deleted_files, mut repositories, mut files) =
+            (Vec::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for id in ids {
-            deleted.push(self.delete_entry(id, &in_use, &mut deleted_files).await?);
+            let model = self.published_model(id)?;
+            ensure_deletable_status(&model)?;
+            // Magnitude deletes only from its own store. Every other location belongs to the
+            // user or another tool, whatever the request.
+            let (ModelLocation::MagnitudeCache { .. }, ModelSource::HuggingFace { repository, .. }) =
+                (&model.location, &model.source)
+            else {
+                return Err(InventoryError::Unsupported(EXTERNAL_READ_ONLY.to_owned()));
+            };
+            repositories.insert(repository_record(repository));
+            let mut owned = Vec::new();
+            for (file, component) in snapshot_files(&model) {
+                if !in_use.contains(&file) && deleted_files.insert(file.clone()) {
+                    owned.push(component.clone());
+                    let (repository, commit, path) = &file;
+                    files.insert(StoredFile::new(repository, commit, path));
+                }
+            }
+            removals.push((model, owned));
         }
-        Ok(deleted)
+        let removal = self.readers.begin_removal(root, &repositories, &files).await?;
+        let garbage = magnitude_service_utils::blocking::run({
+            let root = root.clone();
+            move || garbage(&root, &removals)
+        })
+        .await?;
+        release_resident.await?;
+        removal.drained().await;
+        let store = model_store(root)?;
+        let garbage = magnitude_service_utils::blocking::run(move || garbage.commit(&store).map(|()| garbage)).await?;
+        // The commit removed the models: the inventory here takes it in at once, as every scan does.
+        self.remove_published_models(ids).await?;
+        let store = model_store(root)?;
+        let freed_bytes = magnitude_service_utils::blocking::run(move || {
+            garbage.0.keys().fold(0_u64, |freed, repository| match finish(&store, repository) {
+                Ok(bytes) => freed.saturating_add(bytes),
+                Err(error) => {
+                    tracing::warn!(repository = %repository.display(), %error, "removed model garbage is left for the repository's next holder");
+                    freed
+                }
+            })
+        })
+        .await;
+        drop(removal);
+        Ok(freed_bytes)
     }
 
-    async fn delete_entry(
-        &self,
-        id: &InventoryEntryId,
-        in_use: &BTreeSet<SnapshotFile>,
-        deleted_files: &mut BTreeSet<SnapshotFile>,
-    ) -> Result<DeletedModel, InventoryError> {
-        let observed = self
-            .models
+    fn published_model(&self, id: &InventoryEntryId) -> Result<InventoryModel, InventoryError> {
+        self.models
             .read()
             .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
             .get(id)
             .cloned()
-            .ok_or_else(|| InventoryError::NotFound(id.0.clone()))?;
-        let lock_path = match (&observed.location, &observed.source) {
-            (
-                ModelLocation::MagnitudeCache { .. },
-                ModelSource::HuggingFace { repository, .. },
-            ) => repository_lock_path(&self.config.root, repository),
-            _ => self
-                .config
-                .root
-                .join("locks")
-                .join(format!("{}.lock", id.0)),
-        };
-        let lock = acquire_delete_lock(&lock_path)?;
-        let model = self
-            .models
-            .read()
-            .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
-            .get(id)
-            .cloned()
-            .ok_or_else(|| InventoryError::NotFound(id.0.clone()))?;
-        ensure_deletable_status(&model)?;
-        // Magnitude deletes only from its own store. Every other location belongs to the
-        // user or another tool, whatever the request.
-        if !matches!(model.location, ModelLocation::MagnitudeCache { .. }) {
-            return Err(InventoryError::Unsupported(EXTERNAL_READ_ONLY.to_owned()));
-        }
-        let mut shared = Vec::new();
-        let mut owned = Vec::new();
-        for (file, component) in snapshot_files(&model) {
-            if in_use.contains(&file) {
-                shared.push(component.clone());
-            } else if deleted_files.insert(file) {
-                owned.push(component.clone());
-            }
-        }
-        let mut plan = plan_managed_delete(&self.config.root, &model, &owned)?;
-        plan.retained_shared_bytes = shared.iter().fold(plan.retained_shared_bytes, |total, component| {
-            total.saturating_add(component.size_bytes)
-        });
-        let freed_bytes = delete_managed(&self.config.root, &model, &owned)?;
-        drop(lock);
-        self.remove_published_model(id).await?;
-        Ok(DeletedModel {
-            id: id.clone(),
-            deleted: true,
-            freed_bytes,
-            retained_shared_bytes: plan.retained_shared_bytes,
-            plan,
-        })
+            .ok_or_else(|| InventoryError::NotFound(id.0.clone()))
     }
 }
 
@@ -406,13 +387,14 @@ fn plan_managed_delete(
         ));
     };
     let entries = managed_snapshot_entries(root, repository, commit, components)?;
+    let repository_root = root.join(repository_record(repository));
     for (component, ManagedSnapshotEntry { link, blob }) in components.iter().zip(entries.entries) {
         paths.push(link);
         if entries.referenced.contains(&blob) {
             retained = retained.saturating_add(component.size_bytes);
         } else {
             reclaimable = reclaimable.saturating_add(component.size_bytes);
-            paths.push(blob);
+            paths.push(repository_root.join(blob));
         }
     }
     Ok(DeletePlan {
@@ -425,43 +407,40 @@ fn plan_managed_delete(
     })
 }
 
-fn delete_managed(
-    root: &Path,
-    model: &InventoryModel,
-    components: &[magnitude_service_contracts::ModelComponent],
-) -> Result<u64, InventoryError> {
-    let ModelSource::HuggingFace {
-        repository, commit, ..
-    } = &model.source
-    else {
-        return Err(InventoryError::Internal(
-            "managed location is missing Hugging Face identity".to_owned(),
-        ));
-    };
-    let repo_root = root.join("hub").join(hf_repo_dir(repository));
-    let snapshot = repo_root.join("snapshots").join(commit);
-    let ManagedSnapshotEntries {
-        entries,
-        referenced,
-    } = managed_snapshot_entries(root, repository, commit, components)?;
-    let mut freed = 0_u64;
-    for ManagedSnapshotEntry { link, blob } in entries {
-        if link.symlink_metadata().is_ok() {
-            fs::remove_file(&link).map_err(io_error)?;
-        }
-        if !referenced.contains(&blob)
-            && let Ok(metadata) = blob.metadata()
-        {
-            fs::remove_file(&blob).map_err(io_error)?;
-            freed = freed.saturating_add(metadata.len());
-            let mut checkpoint = blob.into_os_string();
-            checkpoint.push(".integrity");
-            let _ = fs::remove_file(checkpoint);
+/// The garbage of removing `removals`' components ([`Garbage`]): every entry must resolve to a
+/// blob of its repository, and a blob another entry still publishes stays. Its caller holds the
+/// repositories' records. Each path is named under the store's root by the store's layout, as
+/// given, whatever links the root or the repository is reached through.
+fn garbage(root: &Path, removals: &[(InventoryModel, Vec<ModelComponent>)]) -> Result<Garbage, InventoryError> {
+    // By repository record: its blobs, the entries removed, and their blobs within it.
+    let mut opened = BTreeMap::<PathBuf, (RepositoryBlobs, BTreeSet<PathBuf>, BTreeSet<PathBuf>)>::new();
+    for (model, owned) in removals {
+        let ModelSource::HuggingFace { repository, commit, .. } = &model.source else {
+            return Err(InventoryError::Internal("managed location is missing Hugging Face identity".to_owned()));
+        };
+        let record = repository_record(repository);
+        let (blobs, entries, removed) = match opened.entry(record.clone()) {
+            std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                let blobs = RepositoryBlobs::open(&root.join(&record)).map_err(io_error)?;
+                vacant.insert((blobs, BTreeSet::new(), BTreeSet::new()))
+            }
+        };
+        for component in owned {
+            let entry = snapshot_entry(repository, commit, &component.path);
+            removed.insert(repository_blob(blobs, &root.join(&entry))?);
+            entries.insert(entry);
         }
     }
-    remove_empty_parents(&snapshot, &repo_root.join("snapshots"));
-    crate::store_fs::prune_empty_repository(&repo_root);
-    Ok(freed)
+    let mut garbage = Garbage::default();
+    for (record, (blobs, entries, removed)) in opened {
+        let links = entries.iter().map(|entry| root.join(entry)).collect::<BTreeSet<_>>();
+        let mut referenced = BTreeSet::new();
+        collect_other_snapshot_blobs(&root.join(&record).join("snapshots"), &blobs, &links, &mut referenced)?;
+        let freed = removed.difference(&referenced).map(|blob| record.join(blob)).collect();
+        garbage.0.insert(record, RepositoryGarbage { entries, blobs: freed });
+    }
+    Ok(garbage)
 }
 
 struct ManagedSnapshotEntry {
@@ -482,7 +461,7 @@ fn managed_snapshot_entries(
     commit: &str,
     components: &[magnitude_service_contracts::ModelComponent],
 ) -> Result<ManagedSnapshotEntries, InventoryError> {
-    let repo_root = root.join("hub").join(hf_repo_dir(repository));
+    let repo_root = root.join(repository_record(repository));
     let snapshot = repo_root.join("snapshots").join(commit);
     let blobs = RepositoryBlobs::open(&repo_root).map_err(io_error)?;
     let entries = components
@@ -510,8 +489,8 @@ fn managed_snapshot_entries(
     })
 }
 
-/// The blob a managed snapshot entry owns. Magnitude deletes only bytes its repository keeps
-/// itself, never a blob store shared with other repositories.
+/// The blob a managed snapshot entry owns, by its path within its repository. Magnitude deletes
+/// only bytes its repository keeps itself, never a blob store shared with other repositories.
 fn repository_blob(blobs: &RepositoryBlobs, link: &Path) -> Result<PathBuf, InventoryError> {
     let blob = blobs.resolve(link).map_err(io_error)?.ok_or_else(|| {
         InventoryError::DeletionUnsafe(format!(
@@ -520,7 +499,7 @@ fn repository_blob(blobs: &RepositoryBlobs, link: &Path) -> Result<PathBuf, Inve
         ))
     })?;
     match blob.storage {
-        BlobStorage::Repository => Ok(blob.entry),
+        BlobStorage::Repository => Ok(blob.within_repository()),
         BlobStorage::Shared => Err(InventoryError::DeletionUnsafe(format!(
             "snapshot entry links into a shared blob store: {}",
             link.display()
@@ -572,7 +551,7 @@ fn hf_hub_root(snapshot: &Path) -> Result<PathBuf, InventoryError> {
         .ok_or_else(|| InventoryError::DeletionUnsafe("snapshot has no hub root".to_owned()))
 }
 
-fn remove_empty_parents(path: &Path, stop: &Path) {
+pub(crate) fn remove_empty_parents(path: &Path, stop: &Path) {
     let mut current = path.to_path_buf();
     while current.starts_with(stop) && current != stop {
         if fs::remove_dir(&current).is_err() {
@@ -585,10 +564,6 @@ fn remove_empty_parents(path: &Path, stop: &Path) {
     }
 }
 
-fn acquire_delete_lock(path: &Path) -> Result<File, InventoryError> {
-    acquire_exclusive_lock(path)
-}
-
 fn io_error(error: impl std::fmt::Display) -> InventoryError {
     InventoryError::Io(error.to_string())
 }
@@ -596,6 +571,7 @@ fn io_error(error: impl std::fmt::Display) -> InventoryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inventory::hf_repo_dir;
     use magnitude_service_contracts::{
         ComponentRole, ContentId, ContentIdentity, Integrity, InventoryEntryId,
         InventoryProperties, ModelComponent,
@@ -673,30 +649,7 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        let model = InventoryModel {
-            id: InventoryEntryId("mdl_split".to_owned()),
-            content_id: ContentId("content_split".to_owned()),
-            created: 1,
-            name: "split".to_owned(),
-            supported_parameters: Vec::new(),
-            availability: ModelAvailability::Available { ready_at: 1 },
-            source: ModelSource::HuggingFace {
-                repository: repository.to_owned(),
-                requested_revision: commit.to_owned(),
-                commit: commit.to_owned(),
-                metadata: None,
-            },
-            location: ModelLocation::MagnitudeCache {
-                components,
-                total_bytes: 28,
-                integrity: Integrity::Verified {
-                    method: "test".to_owned(),
-                },
-            },
-            properties: InventoryProperties::Pending,
-            operations: Vec::new(),
-            updated_at: 1,
-        };
+        let model = managed_model(repository, commit, components);
 
         let resolved = resolve_components(root.path(), &model).expect("resolve shards");
 
@@ -708,24 +661,125 @@ mod tests {
         );
     }
 
+    /// A removal names the files it deletes under the store's root, as the store lays them out,
+    /// whatever form their blobs resolve in: through a link to the models folder, and on Windows
+    /// in the verbatim form (`\\?\C:\…`) every resolved path takes there and a root as given
+    /// never does. The snapshot entries are hard links, as Windows makes them.
     #[test]
-    fn invalid_split_filename_is_rejected_before_native_planning() {
-        let directory = tempfile::tempdir().expect("shards");
-        let components = (1..=2)
-            .map(|index| {
-                let path = directory.path().join(format!("blob-{index}"));
-                fs::write(&path, b"fixture").expect("fixture");
-                ResolvedComponent {
-                    path,
-                    role: ComponentRole::Shard,
-                    shard_index: Some(index),
-                    relationship: None,
-                }
+    fn garbage_names_the_store_files_whatever_form_the_root_resolves_in() {
+        let temporary = tempfile::tempdir().expect("temporary root");
+        let store = temporary.path().join("store");
+        #[cfg(unix)]
+        let root = {
+            let root = temporary.path().join("models");
+            std::os::unix::fs::symlink(&store, &root).expect("models folder link");
+            root
+        };
+        #[cfg(not(unix))]
+        let root = store.clone();
+        let repository = "owner/repo";
+        let record = repository_record(repository);
+        let blobs = store.join(&record).join("blobs");
+        fs::create_dir_all(&blobs).expect("blobs");
+        fs::write(blobs.join("weights"), b"weights").expect("weights blob");
+        fs::write(blobs.join("projector"), b"projector").expect("projector blob");
+        // The older snapshot still publishes the projector, so its blob stays.
+        for (commit, file, blob) in [
+            ("commit", "model.gguf", "weights"),
+            ("commit", "mmproj.gguf", "projector"),
+            ("older", "mmproj.gguf", "projector"),
+        ] {
+            let entry = store.join(snapshot_entry(repository, commit, Path::new(file)));
+            fs::create_dir_all(entry.parent().expect("snapshot")).expect("snapshot");
+            fs::hard_link(blobs.join(blob), entry).expect("snapshot entry");
+        }
+        let components = [("model.gguf", ComponentRole::Weights), ("mmproj.gguf", ComponentRole::Projector)]
+            .map(|(file, role)| ModelComponent {
+                path: PathBuf::from(file),
+                role,
+                size_bytes: 7,
+                content: ContentIdentity::Sha256 {
+                    value: "0".repeat(64),
+                },
+                shard_index: None,
+                relationship: None,
             })
-            .collect::<Vec<_>>();
+            .to_vec();
+        let model = managed_model(repository, "commit", components.clone());
 
-        let error = validate_shard_layout(&components).expect_err("invalid split layout");
+        let garbage = garbage(&root, &[(model, components)]).expect("garbage");
 
+        let removed = &garbage.0[&record];
+        assert_eq!(
+            removed.entries,
+            BTreeSet::from(["model.gguf", "mmproj.gguf"].map(|file| snapshot_entry(repository, "commit", Path::new(file))))
+        );
+        assert_eq!(removed.blobs, BTreeSet::from([record.join("blobs").join("weights")]));
+    }
+
+    fn managed_model(repository: &str, commit: &str, components: Vec<ModelComponent>) -> InventoryModel {
+        InventoryModel {
+            id: InventoryEntryId("mdl_managed".to_owned()),
+            content_id: ContentId("content_managed".to_owned()),
+            created: 1,
+            name: "managed".to_owned(),
+            supported_parameters: Vec::new(),
+            availability: ModelAvailability::Available { ready_at: 1 },
+            source: ModelSource::HuggingFace {
+                repository: repository.to_owned(),
+                requested_revision: commit.to_owned(),
+                commit: commit.to_owned(),
+                metadata: None,
+            },
+            location: ModelLocation::MagnitudeCache {
+                total_bytes: components.iter().map(|component| component.size_bytes).sum(),
+                components,
+                integrity: Integrity::Verified {
+                    method: "test".to_owned(),
+                },
+            },
+            properties: InventoryProperties::Pending,
+            operations: Vec::new(),
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn non_contiguous_or_duplicate_shard_layout_is_rejected_while_arbitrary_names_pass() {
+        let directory = tempfile::tempdir().expect("shards");
+        let sub = directory.path().join("quant");
+        fs::create_dir_all(&sub).expect("subdir");
+        let valid = vec![
+            ResolvedComponent {
+                path: sub.join("model-00001-of-00002.gguf"),
+                role: ComponentRole::Shard,
+                shard_index: Some(1),
+                relationship: None,
+            },
+            ResolvedComponent {
+                path: directory.path().join("shared-engram.gguf"),
+                role: ComponentRole::Shard,
+                shard_index: Some(2),
+                relationship: None,
+            },
+        ];
+        validate_shard_layout(&valid).expect("arbitrary cross-directory shard layout is valid");
+
+        let gap = vec![
+            ResolvedComponent {
+                path: sub.join("model-00001-of-00003.gguf"),
+                role: ComponentRole::Shard,
+                shard_index: Some(1),
+                relationship: None,
+            },
+            ResolvedComponent {
+                path: directory.path().join("shared-engram.gguf"),
+                role: ComponentRole::Shard,
+                shard_index: Some(3),
+                relationship: None,
+            },
+        ];
+        let error = validate_shard_layout(&gap).expect_err("non-contiguous split layout");
         assert!(matches!(
             error,
             InventoryError::ModelOperation { code, retryable: false, .. }

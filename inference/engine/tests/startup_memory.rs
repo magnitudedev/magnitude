@@ -11,27 +11,27 @@ use magnitude_engine::{
 };
 use magnitude_executor::{
     ExecutionPath,
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
 };
 use seismic::{BackendName, Devices};
 use std::path::PathBuf;
 
 fn model() -> ResolvedEngineConfiguration {
     EngineConfiguration {
-        package: PackageOptions {
-            target: std::env::var_os("MAGNITUDE_TEST_GGUF")
+        package: PackageOptions::single(
+            std::env::var_os("MAGNITUDE_TEST_GGUF")
                 .expect("set MAGNITUDE_TEST_GGUF")
                 .into(),
-            projector: ProjectorSelection::Disabled,
-            draft: None,
-        },
+            ProjectorSelection::Disabled,
+            None,
+        ),
         model: ModelPolicy::default(),
         context_tokens: Some(1024),
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Backend(BackendName::Cpu),
         kernel_cache: None,
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap()
@@ -63,11 +63,6 @@ impl Window {
         for byte in ballast.iter_mut().step_by(4096) {
             *byte = 1;
         }
-        let catalog = Devices::discover(&[]).unwrap();
-        let host = catalog.inventory().host_status().unwrap();
-        let reserve = MemoryReserves::of_machine(None)
-            .host_thresholds(catalog.topology().host_ram(), &host)
-            .planning_bytes;
         let used = std::fs::read_to_string(group.join("memory.current"))
             .unwrap()
             .trim()
@@ -75,10 +70,10 @@ impl Window {
             .unwrap();
         std::fs::write(
             group.join("memory.max"),
-            (used + reserve + room).to_string(),
+            (used + room).to_string(),
         )
         .unwrap();
-        eprintln!("startup cgroup: used={used}, reserve={reserve}, added room={room}");
+        eprintln!("startup cgroup: used={used}, added room={room}");
         Self {
             group,
             parent,
@@ -100,17 +95,17 @@ impl Drop for Window {
 
 #[test]
 #[ignore = "requires a real model and delegated cgroup"]
-fn zero_startup_headroom_is_memory_pressure() {
+fn zero_startup_headroom_is_insufficient_memory() {
     let resolved = model();
     let _window = Window::new(0);
-    let error = match build_native_domain(&resolved.manifest, resolved.host.shared_package()) {
-        Ok(_) => panic!("load crossed its planning reserve"),
+    let error = match build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())) {
+        Ok(_) => panic!("a load with no room in its cgroup loaded"),
         Err(error) => error,
     };
     eprintln!("zero headroom: {error}");
     assert!(error.retryable(), "{error:?}");
     assert!(
-        matches!(error, LoadError::MemoryPressure { .. }),
+        matches!(error, LoadError::InsufficientMemory { .. }),
         "{error:?}"
     );
 }
@@ -125,7 +120,7 @@ fn qualification_deficit_is_retryable_and_recovers() {
                 .map(|value| value.parse().unwrap())
                 .unwrap_or(128 * 1024 * 1024),
         );
-        let error = match build_native_domain(&resolved.manifest, resolved.host.shared_package()) {
+        let error = match build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())) {
             Ok(_) => panic!("qualification exceeded available startup memory"),
             Err(error) => error,
         };
@@ -137,7 +132,7 @@ fn qualification_deficit_is_retryable_and_recovers() {
         );
     }
     // The same model succeeds when the temporary constraint is removed.
-    build_native_domain(&resolved.manifest, resolved.host.shared_package())
+    build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap()))
         .unwrap_or_else(|error| panic!("recovery: {error}"));
 }
 
@@ -173,12 +168,8 @@ fn virtual_cpu_availability_is_enforced_before_open() {
 #[ignore = "requires a real model; reports a load under the enclosing VM or cgroup"]
 fn probe_model_load() {
     let resolved = model();
-    let catalog = Devices::discover(&[]).unwrap();
-    eprintln!(
-        "before load: {:?}",
-        catalog.inventory().host_status().unwrap()
-    );
-    match build_native_domain(&resolved.manifest, resolved.host.shared_package()) {
+    eprintln!("before load: {:?}", seismic::host_sample());
+    match build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())) {
         Ok(_) => eprintln!("probe: model loaded and warmed up"),
         Err(error) => panic!("probe: {error}"),
     }

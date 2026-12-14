@@ -13,7 +13,7 @@
 //! each owner's state as it reports it ([`Witness`]).
 //!
 //! A lane the device waits on ([`Kind::waited`]) is a file slot's (a
-//! decode layer's tier wait), a site slot's (a sited combine's sum) and a
+//! decode layer's landing launch), a site slot's (a sited combine's sum) and a
 //! scratch slot's round lanes (each round's wait, requested as the device
 //! arrives there). A scratch request's own lane is answered only once its
 //! round 0 arrives, after every earlier place's back at its layer, and the
@@ -45,7 +45,7 @@ impl Kind {
     fn waited(self, lanes: u64) -> std::ops::Range<u64> {
         match self {
             Self::File | Self::Site => 0..1,
-            Self::Scratch => constants::SCRATCH_ROUND..lanes,
+            Self::Scratch => constants::ROUND_LANE(0)..lanes,
         }
     }
 }
@@ -135,9 +135,27 @@ impl Bounds {
     }
 }
 
+/// Snapshot of an auxiliary host/device progress surface watched alongside
+/// exchange lanes and parks (e.g. a waiting `ResizeHandoff` or active
+/// `DecodeReactor` flights).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::experts) struct Progress {
+    /// Progress token: while the probe returns `Some`, an unchanged token
+    /// past `bounds.lane.limit` trips the watchdog with `summary`.
+    pub token: u64,
+    pub summary: String,
+}
+
+/// Auxiliary progress probe checked at every watchdog look.
+pub(in crate::experts) type Probe = Box<dyn Fn() -> Option<Progress> + Send>;
+
+/// Whether any step or watched host handoff is currently active.
+pub(in crate::experts) type Active = Box<dyn Fn() -> bool + Send>;
+
 /// The running watchdog: its thread, until it drops.
 pub(in crate::experts) struct Watchdog {
     stop: Arc<(Mutex<bool>, Condvar)>,
+    events: Arc<Events>,
     thread: Option<JoinHandle<()>>,
     /// Its witnesses' registrations in the process's report on demand.
     _reports: Vec<crate::diagnostics::Registered>,
@@ -145,7 +163,8 @@ pub(in crate::experts) struct Watchdog {
 
 impl Watchdog {
     /// Watch `tables` of the load and the park it waits at (`parked`),
-    /// whose steps end as `ended` says, whose events are `events` and whose
+    /// whose steps end as `ended` says and are active as `active` says,
+    /// whose events are `events` and whose
     /// reads of the read engine are as `reads` says ([`Serving`]), each
     /// lane, park and volume with pieces in flight bounded by `bounds` (read at every
     /// look, as the load's lines are measured), reporting `witnesses` and
@@ -155,6 +174,8 @@ impl Watchdog {
         tables: Vec<Watched>,
         parked: ParkedAt,
         ended: Ended,
+        active: Active,
+        probes: Vec<Probe>,
         events: Arc<Events>,
         reads: Box<dyn Fn() -> Reads + Send>,
         bounds: Box<dyn Fn() -> Bounds + Send>,
@@ -170,14 +191,13 @@ impl Watchdog {
             .collect();
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stopped = stop.clone();
-        let thread = std::thread::Builder::new()
-            .name("expert-exchange-watchdog".into())
-            .spawn(move || {
-                let watch = Watch::new(tables, parked, ended, events, reads, witnesses, Instant::now());
-                run(watch, &*bounds, trip, &stopped)
-            })
-            .map_err(|error| format!("the exchange's watchdog: {error}"))?;
-        Ok(Self { stop, thread: Some(thread), _reports: reports })
+        let wake_events = events.clone();
+        let thread = seismic::threads::spawn("expert-exchange-watchdog", move || {
+            let watch = Watch::new(tables, parked, ended, probes, events, reads, witnesses, Instant::now());
+            run(watch, &*bounds, &*active, trip, &stopped)
+        })
+        .map_err(|error| format!("the exchange's watchdog: {error}"))?;
+        Ok(Self { stop, events: wake_events, thread: Some(thread), _reports: reports })
     }
 }
 
@@ -186,6 +206,7 @@ impl Drop for Watchdog {
         let (stopped, changed) = &*self.stop;
         *stopped.lock().expect("the watchdog's stop") = true;
         changed.notify_all();
+        self.events.notify();
         if let Some(thread) = self.thread.take() {
             thread.join().expect("the exchange's watchdog never panics");
         }
@@ -210,15 +231,42 @@ fn unanswered(tables: &[Watched], ended: &dyn Fn(u64) -> bool) -> Vec<Lane> {
     open
 }
 
-/// The watchdog's thread: a look every tenth of the bound, until stopped
-/// or a lane or the park is overdue.
-fn run(mut watch: Watch, bounds: &dyn Fn() -> Bounds, trip: Trip, stop: &(Mutex<bool>, Condvar)) {
+/// The first waited lane of `tables` a kernel stored violated for the step
+/// it is requested for (`ExchangeTable::violated`), of a step not ended: its
+/// table and step.
+fn violated(tables: &[Watched], ended: &dyn Fn(u64) -> bool) -> Option<(usize, u64)> {
+    tables.iter().enumerate().find_map(|(table, watched)| {
+        let shape = watched.slots.table();
+        (0..shape.slots()).find_map(|slot| {
+            watched.kind.waited(shape.lanes()).find_map(|lane| {
+                let (request, _) = watched.slots.held(slot, lane);
+                (request != 0 && !ended(request) && watched.slots.violated(request, lane)).then_some((table, request))
+            })
+        })
+    })
+}
+
+/// The watchdog's thread: parks on the load's events while no step is active
+/// and no lane or park is open; while active, looks every tenth of the bound
+/// until stopped or a lane or the park is overdue.
+fn run(mut watch: Watch, bounds: &dyn Fn() -> Bounds, active: &dyn Fn() -> bool, trip: Trip, stop: &(Mutex<bool>, Condvar)) {
     loop {
+        if watch.is_idle() && !active() {
+            let seen = watch.events.seen();
+            if *stop.0.lock().expect("the watchdog's stop") {
+                return;
+            }
+            if !active() {
+                watch.events.wait(seen);
+                watch.reset_clock(Instant::now());
+                continue;
+            }
+        }
         let bounds = bounds();
         {
             let (stopped, changed) = stop;
             let stopped = stopped.lock().expect("the watchdog's stop");
-            let period = bounds.lane.limit / 10;
+            let period = (bounds.lane.limit / 10).max(Duration::from_millis(1));
             let (stopped, _) = changed.wait_timeout_while(stopped, period, |stopped| !*stopped).expect("the watchdog's stop");
             if *stopped {
                 return;
@@ -231,6 +279,11 @@ fn run(mut watch: Watch, bounds: &dyn Fn() -> Bounds, trip: Trip, stop: &(Mutex<
     }
 }
 
+struct WatchedProbe {
+    probe: Probe,
+    recorded: Option<(u64, Duration, u64)>,
+}
+
 /// What the watchdog watches and has seen: the load's tables, park, steps,
 /// events and reads, the lanes open, the park the device waits at, and the
 /// host's time able to answer without progress. Its looks are the
@@ -239,6 +292,7 @@ struct Watch {
     tables: Vec<Watched>,
     parked: ParkedAt,
     ended: Ended,
+    probes: Vec<WatchedProbe>,
     events: Arc<Events>,
     reads: Box<dyn Fn() -> Reads + Send>,
     witnesses: Vec<Witness>,
@@ -252,17 +306,36 @@ struct Watch {
 
 impl Watch {
     /// The watch of a load ([`Watchdog::start`]) begun at `at`.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tables: Vec<Watched>,
         parked: ParkedAt,
         ended: Ended,
+        probes: Vec<Probe>,
         events: Arc<Events>,
         reads: Box<dyn Fn() -> Reads + Send>,
         witnesses: Vec<Witness>,
         at: Instant,
     ) -> Self {
         let serving = Serving::new(&reads().engine);
-        Self { tables, parked, ended, events, reads, witnesses, open: Vec::new(), park: None, clock: HostClock::new(at), serving }
+        let probes = probes
+            .into_iter()
+            .map(|probe| WatchedProbe { probe, recorded: None })
+            .collect();
+        Self { tables, parked, ended, probes, events, reads, witnesses, open: Vec::new(), park: None, clock: HostClock::new(at), serving }
+    }
+
+    /// Whether no lane, park, or auxiliary probe is currently being tracked.
+    fn is_idle(&self) -> bool {
+        self.open.is_empty()
+            && self.park.is_none()
+            && self.probes.iter().all(|probe| probe.recorded.is_none())
+    }
+
+    /// Reset the host clock after waking from an idle park so idle time is not
+    /// credited to the next active look.
+    fn reset_clock(&mut self, at: Instant) {
+        self.clock = HostClock::new(at);
     }
 
     /// A look at `at`, a tenth of `bounds`' lane bound after the last: the
@@ -281,6 +354,16 @@ impl Watch {
             if !self.open.iter().any(|open| open.lane == lane) {
                 self.open.push(Open { lane, since: now, events: seen });
             }
+        }
+        // A kernel that found a state the protocol never reaches abandoned
+        // its claim, so the host's wait for it may never end: the violation
+        // is the report, at once, not the wait's.
+        if let Some((table, request)) = violated(tables, ended) {
+            let header = format!(
+                "magnitude-engine: a kernel found a state the exchange protocol never reaches at step {request} \
+                 (table {table})."
+            );
+            return Some(report(header, tables, &self.open, seen, now, seen, ended, &engine(), witnesses));
         }
         if let Some(oldest) = self.open.iter().filter(|open| now - open.since >= limit).min_by_key(|open| open.since) {
             let header = format!(
@@ -311,6 +394,24 @@ impl Watch {
                 }
             }
             None => self.park = None,
+        }
+        for entry in &mut self.probes {
+            match (entry.probe)() {
+                Some(progress) => {
+                    if entry.recorded.is_none_or(|(token, ..)| token != progress.token) {
+                        entry.recorded = Some((progress.token, now, seen));
+                    }
+                    let (_, since, events) = entry.recorded.expect("probe state recorded above");
+                    if now - since >= limit {
+                        let header = format!(
+                            "magnitude-engine: {} stalled without progress past its bound of {limit:?} ({derivation}).",
+                            progress.summary
+                        );
+                        return Some(report(header, tables, &self.open, events, now, seen, ended, &engine(), witnesses));
+                    }
+                }
+                None => entry.recorded = None,
+            }
         }
         None
     }

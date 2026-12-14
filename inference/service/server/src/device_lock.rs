@@ -16,17 +16,23 @@
 //! it, or its release. The model's idleness and the job's start are one decision, so no job
 //! starts once a request holds the model, and a request is served only once the job it
 //! preempted is gone ([`DeviceLock::admit_request`]): no point is timed beside a request.
+//!
+//! A measurement starts beside the idle model only once the model has been idle for a quiet
+//! period ([`Quiet`]): longer than its idle periods between requests mostly last, and doubled for
+//! each measurement in a row that a request preempted. A job started in every short idle gap
+//! would be killed by the next request each time, and keep the machine busy for nothing.
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use magnitude_engine::error::RequestError;
 use magnitude_engine::worker::protocol::RoomAnswer;
 use magnitude_service_contracts::models::ModelInstanceId;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
-
-use crate::dying_process::{self, DyingProcess};
+use tokio::time::Instant;
 
 /// What a measurement beside an idle resident model asks of that model's worker.
 pub trait ResidentRoom: Send + Sync {
@@ -34,6 +40,13 @@ pub trait ResidentRoom: Send + Sync {
     /// floor: answered once made, with why it cannot be, or released by [`Self::release`] first;
     /// failing once the model is gone. The model grows nothing until [`Self::release`].
     fn claim(&self, bytes: u64) -> BoxFuture<'static, Result<RoomAnswer, RequestError>>;
+    /// The measurement holding the room runs as `process`: its footprint is credited against the
+    /// room, so its growth is never read as another program's, until [`Self::release`], which
+    /// comes only once it is shown gone, so a reused pid is never credited. A model that credits
+    /// nothing ignores it.
+    fn attach(&self, process: seismic::ProcessId) {
+        let _ = process;
+    }
     /// The measurement ended: the model may grow into the room again.
     fn release(&self);
     /// The measurement stored new records: the model prices its experts again from them.
@@ -48,45 +61,105 @@ pub struct IdleResident {
     pub room: Arc<dyn ResidentRoom>,
 }
 
+/// Outcome published when a [`DeviceJob`] releases the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct JobRelease {
+    sequence: u64,
+    /// Whether the finished job recorded measurement progress without failing.
+    progressed: bool,
+}
+
 /// The device exclusion, shared by residency and the jobs. `released` counts the holds that
 /// ended, shares and jobs alike, so a job waiting for the device tries again after each.
+/// `job_released` counts [`DeviceJob`] releases with whether the job recorded progress.
 #[derive(Clone)]
 pub struct DeviceLock {
     lock: Arc<RwLock<()>>,
     released: Arc<watch::Sender<u64>>,
-    /// How many shares have waited on a job: each one preempts the job holding the device then.
-    wanted: Arc<watch::Sender<u64>>,
+    job_released: Arc<watch::Sender<JobRelease>>,
     /// Counts the point requests stored by loads that hold no share ([`Self::requested`]).
     requested: Arc<watch::Sender<u64>>,
-    /// The shares held, the idle resident model, and whether a measurement runs beside it.
+    /// The shares held, shares waiting to preempt a job, the idle resident model, and whether a
+    /// job holds the device.
     sharing: Arc<watch::Sender<Sharing>>,
+    /// When a measurement may start beside the idle resident model.
+    quiet: Arc<Mutex<Quiet>>,
 }
 
-/// The shares held, the resident model while no request holds it, and the job holding the
-/// device, to itself or beside that model: while one does, no share is taken.
+/// The idle periods a quiet period is judged by: the last this many that a request ended.
+const GAPS: usize = 32;
+/// The shortest quiet period.
+const QUIET_FLOOR: Duration = Duration::from_secs(5);
+/// The longest quiet period, however many measurements in a row were preempted.
+const QUIET_CEILING: Duration = Duration::from_secs(10 * 60);
+
+/// What decides how long the resident model is idle before a measurement starts beside it:
+/// `clamp(2 × p90(gaps), 5 s, 10 min) × 2^preemptions`, at most 10 min. Only the measurement job
+/// runs beside a resident model, so only its jobs are judged by it.
+#[derive(Default)]
+struct Quiet {
+    /// The last [`GAPS`] idle periods a request's lease ended, oldest first.
+    gaps: VecDeque<Duration>,
+    /// The measurement jobs in a row that were preempted.
+    preemptions: u32,
+}
+
+impl Quiet {
+    /// How long the resident model is idle before a measurement starts beside it.
+    fn period(&self) -> Duration {
+        let mut gaps = Vec::from(self.gaps.clone());
+        gaps.sort_unstable();
+        // The nearest rank's: the gap at least 90% of the others are no longer than.
+        let p90 = match gaps.len() {
+            0 => Duration::ZERO,
+            count => gaps[(count * 9).div_ceil(10) - 1],
+        };
+        (p90 * 2)
+            .clamp(QUIET_FLOOR, QUIET_CEILING)
+            .saturating_mul(2u32.saturating_pow(self.preemptions))
+            .min(QUIET_CEILING)
+    }
+
+    /// A request's lease ended the resident model's idle period of `gap`.
+    fn leased(&mut self, gap: Duration) {
+        if self.gaps.len() == GAPS {
+            self.gaps.pop_front();
+        }
+        self.gaps.push_back(gap);
+    }
+
+    /// A measurement job's hold ended: one that ran to its end unkilled ([`DeviceJob::finished`])
+    /// ends the preemptions in a row; one preempted adds to them; one that ended otherwise (its
+    /// room unmade, its time expired) leaves them.
+    fn ended_job(&mut self, finished: bool, preempted: bool) {
+        match (finished, preempted) {
+            (true, _) => self.preemptions = 0,
+            (false, true) => self.preemptions = self.preemptions.saturating_add(1),
+            (false, false) => {}
+        }
+    }
+}
+
+/// The shares held, shares waiting to preempt a job, the resident model while no request holds
+/// it, and the job holding the device, to itself or beside that model: while one does, no share
+/// is taken.
 #[derive(Clone, Default)]
 struct Sharing {
     shares: usize,
+    /// Shares currently waiting to preempt a job ([`DeviceLock::share`]): while non-zero, no job
+    /// starts and any running job's [`Preemption::preempted`] resolves.
+    wanted_shares: usize,
+    /// Incremented each time a share begins waiting, so a single waiting share preempts a job
+    /// once and a retirement retry sleeps between tries until another share arrives.
+    wanted_epoch: u64,
     idle: Option<IdleResident>,
     /// Counts the idle model's changes: each preempts a measurement beside it.
     idleness: u64,
-    job: Option<HeldJob>,
-    /// Host memory is short ([`DeviceLock::hold_off_jobs`]): no job starts, and a running one
-    /// gives way before any model does.
-    held_off: bool,
-}
-
-/// A job holding the device, as far as host memory pressure reads it.
-#[derive(Clone, Debug)]
-enum HeldJob {
-    /// Running, or told to end by its preemption and not yet killed: its owner kills it at once.
-    Live,
-    /// Its process has been killed: it gives way as the system reports its death
-    /// ([`DyingProcess`]).
-    Dying(DyingProcess),
-    /// The system refused its kill or its reap ([`DeviceJob::unretired`]): it keeps the device
-    /// until a retry shows it gone, and gives no memory back meanwhile.
-    Unretired,
+    /// Since when the resident model is idle: its idle period's start, which republishing it
+    /// idle keeps.
+    idle_since: Option<Instant>,
+    /// A job holds the device.
+    job: bool,
 }
 
 impl Default for DeviceLock {
@@ -94,10 +167,36 @@ impl Default for DeviceLock {
         Self {
             lock: Arc::default(),
             released: Arc::new(watch::Sender::new(0)),
-            wanted: Arc::new(watch::Sender::new(0)),
+            job_released: Arc::new(watch::Sender::new(JobRelease::default())),
             requested: Arc::new(watch::Sender::new(0)),
             sharing: Arc::new(watch::Sender::new(Sharing::default())),
+            quiet: Arc::default(),
         }
+    }
+}
+
+/// RAII guard for a [`DeviceLock::share`] waiting to preempt a job: increments `wanted_shares`
+/// on creation and decrements it on drop (whether the share is acquired or the wait is
+/// cancelled).
+struct ShareWaiter {
+    sharing: Arc<watch::Sender<Sharing>>,
+}
+
+impl ShareWaiter {
+    fn new(sharing: Arc<watch::Sender<Sharing>>) -> Self {
+        sharing.send_modify(|sharing| {
+            sharing.wanted_shares += 1;
+            sharing.wanted_epoch = sharing.wanted_epoch.wrapping_add(1);
+        });
+        Self { sharing }
+    }
+}
+
+impl Drop for ShareWaiter {
+    fn drop(&mut self) {
+        self.sharing.send_modify(|sharing| {
+            sharing.wanted_shares -= 1;
+        });
     }
 }
 
@@ -126,7 +225,15 @@ pub struct DeviceJob {
     hold: JobHold,
     sharing: Arc<watch::Sender<Sharing>>,
     released: Arc<watch::Sender<u64>>,
+    job_released: Arc<watch::Sender<JobRelease>>,
     preemption: Preemption,
+    /// The quiet periods of a measurement job beside the idle resident model, which its end
+    /// moves ([`Quiet::ended_job`]); none for a job with the device to itself.
+    quiet: Option<Arc<Mutex<Quiet>>>,
+    /// The job ran to its end without being killed ([`Self::finished`]).
+    finished: bool,
+    /// The job recorded at least one new measurement without failing ([`Self::progressed`]).
+    progressed: bool,
 }
 
 enum JobHold {
@@ -141,16 +248,23 @@ impl Drop for DeviceJob {
     /// an idle resident model, the room its worker made is the model's again
     /// ([`ResidentRoom::release`]) before a request waiting on the job is admitted.
     fn drop(&mut self) {
+        if let Some(quiet) = &self.quiet {
+            quiet.lock().expect("quiet lock").ended_job(self.finished, self.preemption.fired.load(Ordering::Acquire));
+        }
         match &mut self.hold {
             JobHold::Exclusive(guard) => {
-                self.sharing.send_modify(|sharing| sharing.job = None);
+                self.sharing.send_modify(|sharing| sharing.job = false);
                 drop(guard.take());
             }
             JobHold::Beside { resident } => {
                 resident.release();
-                self.sharing.send_modify(|sharing| sharing.job = None);
+                self.sharing.send_modify(|sharing| sharing.job = false);
             }
         }
+        self.job_released.send_modify(|release| {
+            release.sequence = release.sequence.wrapping_add(1);
+            release.progressed = self.progressed;
+        });
         self.released
             .send_modify(|released| *released = released.wrapping_add(1));
     }
@@ -163,9 +277,30 @@ impl DeviceJob {
         self.preemption.preempted().await;
     }
 
+    /// The job ran to its end without being killed: a measurement's preemptions in a row end
+    /// with its hold ([`Quiet::ended_job`]).
+    pub fn finished(&mut self) {
+        self.finished = true;
+    }
+
+    /// The job stored at least one new measurement record without failing, so a load waiting
+    /// on pending prices should re-preview and continue waiting if more points remain.
+    pub fn progressed(&mut self) {
+        self.progressed = true;
+    }
+
     /// The job's preemption apart from its hold, for a hold its worker keeps until retired.
     pub fn preemption(&self) -> Preemption {
         self.preemption.clone()
+    }
+
+    /// The job's process runs as `process`: beside an idle resident model, the room that model
+    /// made is credited by its footprint until the hold, and with it the room, is released
+    /// ([`ResidentRoom::attach`]).
+    pub fn credit(&self, process: seismic::ProcessId) {
+        if let Some(resident) = self.beside() {
+            resident.attach(process);
+        }
     }
 
     /// The idle resident model the job runs beside; none when it has the device to itself.
@@ -175,62 +310,59 @@ impl DeviceJob {
             JobHold::Beside { resident } => Some(resident),
         }
     }
-
-    /// The system refused the job's process its kill or its reap: it keeps the device until a
-    /// retry shows it gone, and a host memory emergency spares the resident model for it no
-    /// longer ([`DeviceLock::job_giving_way`]).
-    pub fn unretired(&self) {
-        self.sharing.send_if_modified(|sharing| {
-            let marked = matches!(sharing.job, Some(HeldJob::Live | HeldJob::Dying(_)));
-            if marked {
-                sharing.job = Some(HeldJob::Unretired);
-            }
-            marked
-        });
-    }
-
-    /// The job's process `pid` is being killed: host memory pressure judges it by its death
-    /// from here on ([`DeviceLock::job_giving_way`]). One the system refused stays so: a retry
-    /// is not a death it shows. Nothing waits on this, so no one is woken.
-    pub fn dying(&self, pid: u32) {
-        self.sharing.send_if_modified(|sharing| {
-            if matches!(sharing.job, Some(HeldJob::Live)) {
-                sharing.job = Some(HeldJob::Dying(DyingProcess::new(pid)));
-            }
-            false
-        });
-    }
 }
 
-/// When the shares wanted since a job took the device preempt it, and, beside an idle resident
-/// model, any change of the idle model since.
+/// When a waiting share preempts a job holding the device, and, beside an idle resident model,
+/// any change of the idle model since.
 #[derive(Clone)]
 pub struct Preemption {
-    wanted: watch::Receiver<u64>,
-    /// Beside an idle model: the device's sharing, and its idleness last seen, first when the
-    /// job took the device.
-    idle: Option<(watch::Receiver<Sharing>, u64)>,
+    sharing: watch::Receiver<Sharing>,
+    /// The share-waiter epoch last seen by [`Self::preempted`], so a waiting share resolves
+    /// immediately on first poll (level-triggered on `wanted_shares > 0`) without busy-spinning
+    /// a retirement retry loop until another share arrives.
+    seen_wanted: Option<u64>,
+    /// Beside an idle model: its idleness last seen, first when the job took the device.
+    idle_idleness: Option<u64>,
+    /// Whether the job was preempted: [`Self::preempted`] returned, from any of its clones.
+    fired: Arc<AtomicBool>,
 }
 
 impl Preemption {
-    /// Return once a share is wanted, or the idle model the job runs beside changed, since the
-    /// job took the device or since this last returned: each preemption is seen once, as a
-    /// change of a watch is.
+    /// Return once a share is waiting (`wanted_shares > 0`), resolving immediately if one is
+    /// already waiting, or, beside an idle resident model, once that model's idleness changed
+    /// since the job took the device or since this last returned.
     pub async fn preempted(&mut self) {
-        match &mut self.idle {
-            None => changed(&mut self.wanted).await,
-            Some((sharing, idleness)) => {
-                let seen = *idleness;
-                tokio::select! {
-                    () = changed(&mut self.wanted) => {}
-                    // The sender lives as long as the lock the hold is of.
-                    changed = sharing.wait_for(|sharing| sharing.idleness != seen) => {
-                        if let Ok(sharing) = changed {
-                            *idleness = sharing.idleness;
-                        }
-                    }
+        let seen_wanted = self.seen_wanted;
+        let idle_idleness = self.idle_idleness;
+        let updated = self
+            .sharing
+            .wait_for(|sharing| {
+                (sharing.wanted_shares > 0 && seen_wanted != Some(sharing.wanted_epoch))
+                    || idle_idleness.is_some_and(|seen| sharing.idleness != seen)
+            })
+            .await
+            .map(|sharing| (sharing.wanted_shares, sharing.wanted_epoch, sharing.idleness));
+        match updated {
+            Ok((wanted_shares, wanted_epoch, idleness)) => {
+                if wanted_shares > 0 && seen_wanted != Some(wanted_epoch) {
+                    self.seen_wanted = Some(wanted_epoch);
+                }
+                if let Some(idle) = &mut self.idle_idleness {
+                    *idle = idleness;
                 }
             }
+            // The sender lives as long as the lock the hold is of.
+            Err(_) => std::future::pending::<()>().await,
+        }
+        self.fired.store(true, Ordering::Release);
+    }
+
+    fn new(sharing: watch::Receiver<Sharing>, idle_idleness: Option<u64>) -> Self {
+        Self {
+            sharing,
+            seen_wanted: None,
+            idle_idleness,
+            fired: Arc::default(),
         }
     }
 }
@@ -275,14 +407,36 @@ impl DeviceChanges {
     }
 }
 
-/// The holds' ends, shares and jobs alike, that a waiter holding nothing of the device waits
-/// for: a job ending has stored what it measured. What ended in between is never missed.
-pub struct Releases(watch::Receiver<u64>);
+/// Explicit measurement demand signals (`DeviceLock::requested`), e.g. from a
+/// `models load` waiting on pending prices so backed-off retries wake at once.
+pub struct Requested(watch::Receiver<u64>);
+
+impl Requested {
+    /// Return at the next explicit [`DeviceLock::requested`] call since the
+    /// last (or since subscribing / [`Self::mark_seen`]); never returns once
+    /// the lock is gone.
+    pub async fn requested(&mut self) {
+        changed(&mut self.0).await;
+    }
+
+    /// Discard any `requested` signals already observed before a new job runs.
+    pub fn mark_seen(&mut self) {
+        let _ = self.0.borrow_and_update();
+    }
+}
+
+/// The job holds' ends that a waiter holding nothing of the device waits for:
+/// a measurement job ending has stored what it measured and reports whether it
+/// recorded progress. Unrelated [`DeviceShare`] releases do not wake this
+/// waiter; what ended in between is never missed.
+pub struct Releases(watch::Receiver<JobRelease>);
 
 impl Releases {
-    /// Return at the next hold's end since the last; never once the lock is gone.
-    pub async fn released(&mut self) {
+    /// Return at the next job's end since the last, reporting whether that job
+    /// recorded measurement progress; never returns once the lock is gone.
+    pub async fn released(&mut self) -> bool {
         changed(&mut self.0).await;
+        self.0.borrow().progressed
     }
 }
 
@@ -291,24 +445,6 @@ impl Releases {
 pub enum DeviceHold {
     Share(Arc<DeviceShare>),
     Job(DeviceJob),
-}
-
-impl DeviceHold {
-    /// The system refused the worker's process its kill or its reap: a job's hold says so
-    /// ([`DeviceJob::unretired`]); a load's share is no job's.
-    pub fn unretired(&self) {
-        if let Self::Job(job) = self {
-            job.unretired();
-        }
-    }
-
-    /// The worker's process `pid` is being killed: a job's hold judges it by its death
-    /// ([`DeviceJob::dying`]); a load's share is no job's.
-    pub fn dying(&self, pid: u32) {
-        if let Self::Job(job) = self {
-            job.dying(pid);
-        }
-    }
 }
 
 impl DeviceLock {
@@ -324,7 +460,7 @@ impl DeviceLock {
         if let Some(share) = self.try_share() {
             return share;
         }
-        self.wanted.send_modify(|wanted| *wanted += 1);
+        let _waiter = ShareWaiter::new(Arc::clone(&self.sharing));
         self.share_after_measurement().await
     }
 
@@ -338,7 +474,7 @@ impl DeviceLock {
                 return share;
             }
             // The sender lives as long as this lock.
-            let _ = sharing.wait_for(|sharing| sharing.job.is_none()).await;
+            let _ = sharing.wait_for(|sharing| !sharing.job).await;
         }
     }
 
@@ -348,7 +484,7 @@ impl DeviceLock {
     fn share_of(&self, guard: OwnedRwLockReadGuard<()>) -> Option<DeviceShare> {
         let mut shared = false;
         self.sharing.send_if_modified(|sharing| {
-            shared = sharing.job.is_none();
+            shared = !sharing.job;
             if shared {
                 sharing.shares += 1;
             }
@@ -363,12 +499,38 @@ impl DeviceLock {
 
     /// The resident model is idle (no request holds it), and a measurement may run beside it, or
     /// it no longer is (`None`): every change preempts a measurement beside it, and from a
-    /// `None` on none starts. Residency's alone to publish, before it hands out a lease.
+    /// `None` on none starts. Residency's alone to publish; a lease ends the idleness by
+    /// [`Self::resident_leased`] instead.
     pub fn resident_idle(&self, resident: Option<IdleResident>) {
+        self.publish_idle(resident);
+    }
+
+    /// The idle resident model was leased for a request, which ends its idleness as
+    /// [`Self::resident_idle`]`(None)` does; the idle period it ended is one the quiet period is
+    /// judged by. Residency's alone to publish, before it hands out the lease.
+    pub fn resident_leased(&self) {
+        if let Some(gap) = self.publish_idle(None) {
+            self.quiet.lock().expect("quiet lock").leased(gap);
+        }
+    }
+
+    /// Publish the resident model's idleness: the idle period this ends, if any.
+    fn publish_idle(&self, resident: Option<IdleResident>) -> Option<Duration> {
+        let now = Instant::now();
+        let mut ended = None;
         self.sharing.send_modify(|sharing| {
+            match (&resident, sharing.idle_since) {
+                (Some(_), None) => sharing.idle_since = Some(now),
+                (None, Some(since)) => {
+                    ended = Some(now - since);
+                    sharing.idle_since = None;
+                }
+                (Some(_), Some(_)) | (None, None) => {}
+            }
             sharing.idle = resident;
             sharing.idleness = sharing.idleness.wrapping_add(1);
         });
+        ended
     }
 
     /// Return once no measurement runs beside the resident model: a request holding a lease on
@@ -376,50 +538,7 @@ impl DeviceLock {
     /// once the measurement's process is shown gone, which its owner waits for.
     pub async fn admit_request(&self) {
         // The sender lives as long as this lock.
-        let _ = self.sharing.subscribe().wait_for(|sharing| sharing.job.is_none()).await;
-    }
-
-    /// Hold jobs off while host memory is short (`held`), or no longer: the memory supervisor's
-    /// alone to say. Held off, no job starts, and one running is preempted at once: a job gives
-    /// way before any model does ([`Self::job_giving_way`]). Whether this call preempted a
-    /// job: only the hold's start preempts, so a job still ending from it is not preempted
-    /// again.
-    pub fn hold_off_jobs(&self, held: bool) -> bool {
-        let mut preempted = false;
-        self.sharing.send_if_modified(|sharing| {
-            let changed = sharing.held_off != held;
-            preempted = changed && held && sharing.job.is_some();
-            sharing.held_off = held;
-            changed
-        });
-        if preempted {
-            self.wanted.send_modify(|wanted| *wanted += 1);
-        }
-        preempted
-    }
-
-    /// Whether a job holds the device that is still giving way at `now`, the host at `headroom`:
-    /// running or about to be killed, or killed and not shown hung ([`DyingProcess`]), its kill or
-    /// reap not refused by the system ([`DeviceJob::unretired`]). While one does, host memory
-    /// pressure waits for what it frees before taking a model.
-    pub fn job_giving_way(&self, now: Instant, headroom: u64) -> bool {
-        // The look is taken outside the watch's lock, which loads and jobs take.
-        let pid = match &self.sharing.borrow().job {
-            Some(HeldJob::Live) => return true,
-            None | Some(HeldJob::Unretired) => return false,
-            Some(HeldJob::Dying(dying)) => dying.pid,
-        };
-        let look = dying_process::look(pid);
-        let mut giving_way = true;
-        self.sharing.send_if_modified(|sharing| {
-            // A job gone or refused since the look is judged at the next sample, on memory read
-            // after it.
-            if let Some(HeldJob::Dying(dying)) = &mut sharing.job {
-                giving_way = dying.giving_way(look, now, headroom);
-            }
-            false
-        });
-        giving_way
+        let _ = self.sharing.subscribe().wait_for(|sharing| !sharing.job).await;
     }
 
     /// The device's changes from now on ([`DeviceChanges`]).
@@ -440,30 +559,30 @@ impl DeviceLock {
         self.requested.send_modify(|requested| *requested = requested.wrapping_add(1));
     }
 
-    /// The holds' ends from now on ([`Releases`]).
-    pub fn releases(&self) -> Releases {
-        Releases(self.released.subscribe())
+    /// Explicit measurement requests from now on ([`Requested`]).
+    pub fn requests(&self) -> Requested {
+        Requested(self.requested.subscribe())
     }
 
-    /// Take the device for a job, without waiting: `None` while residency shares it or another
-    /// job holds it. Only shares wanted from here on preempt the job.
+    /// The job holds' ends from now on ([`Releases`]).
+    pub fn releases(&self) -> Releases {
+        Releases(self.job_released.subscribe())
+    }
+
+    /// Take the device for a job, without waiting: `None` while residency shares it, a share is
+    /// waiting to preempt a job, or another job holds it.
     pub fn try_job(&self) -> Option<DeviceJob> {
-        // Held off, the write guard is not even tried, so no share is refused for it.
-        if self.sharing.borrow().held_off {
+        if self.sharing.borrow().wanted_shares > 0 {
             return None;
         }
-        let preemption = Preemption {
-            wanted: self.wanted.subscribe(),
-            idle: None,
-        };
         let guard = Arc::clone(&self.lock).try_write_owned().ok()?;
         // A measurement beside a resident model whose share has ended holds the device until it
         // ends; no share starts while the write guard is held, so none starts beside it.
         let mut taken = false;
         self.sharing.send_if_modified(|sharing| {
-            taken = sharing.job.is_none() && !sharing.held_off;
+            taken = !sharing.job && sharing.wanted_shares == 0;
             if taken {
-                sharing.job = Some(HeldJob::Live);
+                sharing.job = true;
             }
             taken
         });
@@ -471,48 +590,81 @@ impl DeviceLock {
             hold: JobHold::Exclusive(Some(guard)),
             sharing: Arc::clone(&self.sharing),
             released: Arc::clone(&self.released),
-            preemption,
+            job_released: Arc::clone(&self.job_released),
+            preemption: Preemption::new(self.sharing.subscribe(), None),
+            quiet: None,
+            finished: false,
+            progressed: false,
         })
     }
 
-    /// Take the device for the measurement job beside the idle resident model, without waiting:
-    /// `None` unless that model is idle, its share is the one held, and nothing else runs beside
-    /// it, all read in one decision with the model's idleness.
-    fn try_beside(&self) -> Option<DeviceJob> {
-        let wanted = self.wanted.subscribe();
-        let mut taken = None;
+    /// Take the device for the measurement job beside the idle resident model, without waiting,
+    /// once the model has been idle for its quiet period ([`Quiet`]); until then, `Err` of when
+    /// it will have been. `Err(None)` unless that model is idle, its share is the one held, no
+    /// share is waiting, and nothing else runs beside it, all read in one decision with the
+    /// model's idleness.
+    fn try_beside(&self) -> Result<DeviceJob, Option<Instant>> {
+        let period = self.quiet.lock().expect("quiet lock").period();
+        let now = Instant::now();
+        let mut taken = Err(None);
         self.sharing.send_if_modified(|sharing| {
-            if let (Some(idle), 1, None, false) = (&sharing.idle, sharing.shares, &sharing.job, sharing.held_off) {
-                taken = Some((Arc::clone(&idle.room), sharing.idleness));
-                sharing.job = Some(HeldJob::Live);
+            if let (Some(idle), 1, false, 0, Some(since)) = (
+                &sharing.idle,
+                sharing.shares,
+                sharing.job,
+                sharing.wanted_shares,
+                sharing.idle_since,
+            ) {
+                taken = match since + period {
+                    quiet if quiet <= now => {
+                        sharing.job = true;
+                        Ok((Arc::clone(&idle.room), sharing.idleness))
+                    }
+                    quiet => Err(Some(quiet)),
+                };
             }
-            taken.is_some()
+            taken.is_ok()
         });
         let (resident, idleness) = taken?;
-        Some(DeviceJob {
+        Ok(DeviceJob {
             hold: JobHold::Beside { resident },
             sharing: Arc::clone(&self.sharing),
             released: Arc::clone(&self.released),
-            preemption: Preemption {
-                wanted,
-                idle: Some((self.sharing.subscribe(), idleness)),
-            },
+            job_released: Arc::clone(&self.job_released),
+            preemption: Preemption::new(self.sharing.subscribe(), Some(idleness)),
+            quiet: Some(Arc::clone(&self.quiet)),
+            finished: false,
+            progressed: false,
         })
     }
 
     /// Take the device for the measurement job once nothing holds it, or once the only share
-    /// held is an idle resident model's, beside which it runs ([`DeviceJob::beside`]), trying
-    /// again after each release and each change of the device's sharing.
+    /// held is an idle resident model's, beside which it runs ([`DeviceJob::beside`]) once the
+    /// model has been idle for its quiet period, trying again after each release, each change of
+    /// the device's sharing, and the quiet period's end. The end of a job beside the model,
+    /// preempted or not, moves the quiet periods after it; one with the device to itself leaves
+    /// them.
     pub async fn measurement(&self) -> DeviceJob {
         let mut released = self.released.subscribe();
         let mut sharing = self.sharing.subscribe();
         loop {
-            if let Some(job) = self.try_job().or_else(|| self.try_beside()) {
-                return job;
-            }
+            let taken = match self.try_job() {
+                Some(job) => Ok(job),
+                None => self.try_beside(),
+            };
+            let quiet = match taken {
+                Ok(job) => return job,
+                Err(quiet) => quiet,
+            };
             tokio::select! {
                 () = changed(&mut released) => {}
                 () = changed(&mut sharing) => {}
+                () = async {
+                    match quiet {
+                        Some(quiet) => tokio::time::sleep_until(quiet).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
             }
         }
     }
@@ -622,7 +774,7 @@ mod tests {
     /// A request ending the model's idleness preempts the measurement beside it and is admitted
     /// only once that measurement's hold ends; once a request holds the model, no measurement
     /// starts beside it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_request_is_admitted_only_once_the_measurement_beside_it_ends() {
         let lock = DeviceLock::default();
         let _resident = lock.try_share().unwrap();
@@ -640,13 +792,13 @@ mod tests {
         assert!(!admitted.is_finished(), "admitted while the measurement holds the device");
         drop(job);
         admitted.await.unwrap();
-        assert!(lock.try_beside().is_none(), "no measurement starts beside a leased model");
+        assert!(lock.try_beside().is_err(), "no measurement starts beside a leased model");
     }
 
     /// A preemption is seen once: once the idle model's change preempted the measurement beside
     /// it, waiting again waits for a further change, so a retirement retried on the preemption
     /// sleeps between its tries.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_measurement_beside_the_idle_model_is_preempted_once_per_change() {
         use futures_util::FutureExt;
         let lock = DeviceLock::default();
@@ -697,7 +849,7 @@ mod tests {
 
     /// The measurement's room is the model's again before a request waiting on the measurement
     /// is admitted: the hold's end releases it, once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_measurement_room_is_released_before_a_request_is_admitted() {
         let lock = DeviceLock::default();
         let _resident = lock.try_share().unwrap();
@@ -716,5 +868,190 @@ mod tests {
         assert_eq!(room.0.load(std::sync::atomic::Ordering::SeqCst), 0, "released while held");
         drop(job);
         assert_eq!(admitted.await.unwrap(), 1, "admitted before its room was released");
+    }
+
+    /// The measurement starts beside the idle model only once it has been idle for twice the
+    /// 90th percentile of its idle periods between requests, doubled for each measurement in a
+    /// row a request preempted; one that ends without either preemption or its own finish (its
+    /// room unmade) leaves the doubling, and one that finishes resets it.
+    #[tokio::test(start_paused = true)]
+    async fn a_measurement_waits_for_the_quiet_period_and_backs_off_per_preemption() {
+        use std::time::Duration;
+        let lock = DeviceLock::default();
+        let _resident = lock.try_share().unwrap();
+        // Requests every 3 s.
+        for _ in 0..GAPS {
+            lock.resident_idle(idle("load", Arc::new(Room)));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            lock.resident_leased();
+            lock.admit_request().await;
+        }
+        // The model's idle from now on: the measurement that starts once it has been idle long
+        // enough, and how long that was.
+        async fn quiet(lock: &DeviceLock) -> (DeviceJob, Duration) {
+            lock.resident_idle(idle("load", Arc::new(Room)));
+            let idle = Instant::now();
+            let job = lock.measurement().await;
+            (job, idle.elapsed())
+        }
+        let (mut job, waited) = quiet(&lock).await;
+        assert_eq!(waited, Duration::from_secs(6), "twice the 3 s gaps");
+        // A request preempts it, twice in a row.
+        lock.resident_leased();
+        job.preempted().await;
+        drop(job);
+        let (mut job, waited) = quiet(&lock).await;
+        assert_eq!(waited, Duration::from_secs(12));
+        lock.resident_leased();
+        job.preempted().await;
+        drop(job);
+        let (job, waited) = quiet(&lock).await;
+        assert_eq!(waited, Duration::from_secs(24), "doubled for each preemption");
+        // One dropped before it ran (its room unmade), and so before any preemption, leaves it.
+        drop(job);
+        lock.resident_idle(None);
+        let (mut job, waited) = quiet(&lock).await;
+        assert_eq!(waited, Duration::from_secs(24), "left by a job that neither finished nor was preempted");
+        // One that finishes resets it.
+        job.finished();
+        drop(job);
+        lock.resident_idle(None);
+        let (_job, waited) = quiet(&lock).await;
+        assert_eq!(waited, Duration::from_secs(6), "reset by a job that finished");
+    }
+
+    /// Only a request's lease ends an idle period the quiet period is judged by: an unload ending
+    /// a long one (an idle timeout), followed by a load's admission, records none.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_lease_ends_an_idle_period_the_quiet_period_counts() {
+        use std::time::Duration;
+        let lock = DeviceLock::default();
+        let _resident = lock.try_share().unwrap();
+        // Requests every 3 s, each idle period ending in an unload after 10 min idle.
+        for _ in 0..GAPS {
+            lock.resident_idle(idle("load", Arc::new(Room)));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            lock.resident_leased();
+            lock.admit_request().await;
+            lock.resident_idle(idle("load", Arc::new(Room)));
+            tokio::time::sleep(QUIET_CEILING).await;
+            lock.resident_idle(None);
+            lock.admit_request().await;
+        }
+        lock.resident_idle(idle("load", Arc::new(Room)));
+        let started = Instant::now();
+        let _job = lock.measurement().await;
+        assert_eq!(started.elapsed(), Duration::from_secs(6), "twice the 3 s gaps the leases ended");
+    }
+
+    /// No quiet period holds a measurement with no load resident: it takes the device at once.
+    #[tokio::test(start_paused = true)]
+    async fn with_no_load_resident_the_measurement_starts_at_once() {
+        let lock = DeviceLock::default();
+        let started = Instant::now();
+        let job = lock.measurement().await;
+        assert!(job.beside().is_none());
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    /// A background job started via `try_job` or `try_beside` while a `share()` is waiting is
+    /// immediately refused so it can never slip in and miss preemption; dropping a waiting
+    /// `share()` decrements `wanted_shares` and unblocks jobs again.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_cannot_slip_in_while_a_share_is_waiting() {
+        // Exclusive job: once `share()` is waiting, releasing the first job still refuses
+        // `try_job()` until the waiting share completes.
+        let lock = DeviceLock::default();
+        let mut job = lock.try_job().unwrap();
+        let waiting = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.share().await }
+        });
+        job.preempted().await;
+        drop(job);
+        assert!(
+            lock.try_job().is_none(),
+            "a job must not slip in while a share is waiting"
+        );
+        let share = waiting.await.unwrap();
+        drop(share);
+        assert!(lock.try_job().is_some());
+
+        // Beside an idle resident model: once `share()` is waiting, releasing the beside job
+        // still refuses `try_beside()` until the waiting share completes.
+        let lock = DeviceLock::default();
+        let _resident = lock.try_share().unwrap();
+        lock.resident_idle(idle("load", Arc::new(Room)));
+        let mut job = lock.measurement().await;
+        assert!(job.beside().is_some());
+        let waiting = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.share().await }
+        });
+        job.preempted().await;
+        drop(job);
+        assert!(
+            lock.try_beside().is_err(),
+            "a beside job must not slip in while a share is waiting"
+        );
+        let share = waiting.await.unwrap();
+        drop(share);
+
+        // Cancelling a waiting `share()` releases its `ShareWaiter` guard and unblocks `job()`.
+        let lock = DeviceLock::default();
+        let mut job = lock.try_job().unwrap();
+        let mut share_fut = Box::pin(lock.share());
+        assert!(futures_util::FutureExt::now_or_never(&mut share_fut).is_none());
+        job.preempted().await;
+        drop(job);
+        assert!(lock.try_job().is_none(), "waiting share still holds off jobs");
+        let waiting_job = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.job().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting_job.is_finished());
+        // Drop the cancelled `share()` future without ever completing it.
+        drop(share_fut);
+        let _acquired = waiting_job.await.unwrap();
+    }
+
+    /// `Preemption::preempted()` is level-triggered on `wanted_shares > 0`: if a share is
+    /// already waiting before `preempted()` is first polled, it resolves immediately.
+    #[tokio::test]
+    async fn preemption_resolves_immediately_when_a_share_is_already_waiting() {
+        use futures_util::FutureExt;
+
+        let lock = DeviceLock::default();
+        let mut job = lock.try_job().unwrap();
+        let waiting = tokio::spawn({
+            let lock = lock.clone();
+            async move { lock.share().await }
+        });
+        // Wait until `share()` has registered its `ShareWaiter` (`wanted_shares > 0`).
+        let mut sharing = lock.sharing.subscribe();
+        sharing
+            .wait_for(|sharing| sharing.wanted_shares > 0)
+            .await
+            .unwrap();
+
+        // A `Preemption` cloned after `wanted_shares > 0` (and never polled before) must resolve
+        // immediately on its first poll.
+        let mut cloned = job.preemption();
+        assert!(
+            cloned.preempted().now_or_never().is_some(),
+            "cloned preemption must resolve immediately when wanted_shares > 0"
+        );
+        assert!(
+            job.preempted().now_or_never().is_some(),
+            "job preemption must resolve immediately when wanted_shares > 0"
+        );
+        // Polling again for the same waiting share waits for a further share rather than spinning.
+        assert!(
+            job.preempted().now_or_never().is_none(),
+            "same waiting share must not busy-spin a second preemption poll"
+        );
+        drop(job);
+        drop(waiting.await.unwrap());
     }
 }

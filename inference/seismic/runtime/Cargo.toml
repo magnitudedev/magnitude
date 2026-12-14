@@ -7,14 +7,17 @@ license.workspace = true
 [dependencies]
 seismic-topology.workspace = true
 seismic-discovery.workspace = true
+seismic-io.workspace = true
 seismic-measure.workspace = true
 seismic-ir.workspace = true
 seismic-lang.workspace = true
+seismic-native-library.workspace = true
 seismic-compiler.workspace = true
 seismic-native-target.workspace = true
 seismic-metal.workspace = true
 seismic-cpu.workspace = true
-seismic-reservation.workspace = true
+seismic-memory.workspace = true
+seismic-threads.workspace = true
 seismic-native-cpu.workspace = true
 seismic-cuda.workspace = true
 # Offline formation coverage forms Vulkan sources on every host.
@@ -23,6 +26,9 @@ opentelemetry = "0.33.0"
 serde.workspace = true
 postcard.workspace = true
 sha2 = "=0.11.0"
+# The artifact store's failures (writes, and stored artifacts damaged or
+# declined), as events the embedder's subscriber carries to its telemetry.
+tracing.workspace = true
 
 [features]
 # The offline formation coverage suite (`native::coverage`).
@@ -36,6 +42,8 @@ seismic-topology = { workspace = true, features = ["fixtures"] }
 # The Vulkan prefix's formation tests run on every host.
 seismic-vulkan.workspace = true
 serde_json = "1"
+# The catalog's placement arenas, gzipped (`native::graph` tests).
+flate2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -45,9 +53,13 @@ libc = "0.2"
 seismic-vulkan.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# `Win32_UI_Shell` and `Win32_System_Com`: the user's program store's
+# directory (`SHGetKnownFolderPath`, `CoTaskMemFree`).
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_System_Com",
   "Win32_System_Memory",
+  "Win32_UI_Shell",
 ] }
 
 # Serves the probe processes it starts, as every executable that runs the
@@ -55,3 +67,6 @@ windows-sys = { version = "0.61", features = [
 [[test]]
 name = "probes"
 harness = false
+
+[lints]
+workspace = true

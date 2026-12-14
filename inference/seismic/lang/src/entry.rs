@@ -29,6 +29,7 @@ use crate::span::Span;
 use crate::types::DType;
 use num_bigint::BigUint;
 use num_traits::{CheckedSub, Zero};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -38,7 +39,7 @@ use std::sync::Arc;
 
 /// Compile-time element bindings for an entry's element parameters (§14.5).
 /// The only compile-time bindings that exist.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ElementBindings {
     bindings: BTreeMap<String, RepresentationId>,
 }
@@ -191,13 +192,14 @@ pub struct Dimension {
 
 /// Entry-construction-owned elimination plan for call dimensions.
 ///
-/// Every input tensor axis is observed in schema order. Each step chooses one
-/// authored axis equation and carries the canonical inverse operations that
-/// isolate one not-yet-bound dimension. Fields are private so runtime cannot
-/// invent a different solve order or shape contract.
+/// Every input tensor axis is observed in schema order, and `axes` holds its
+/// authored extent: the one equation each observation must satisfy. Each
+/// step chooses one observation and carries the canonical inverse operations
+/// that isolate one not-yet-bound dimension from it. Fields are private so
+/// runtime cannot invent a different solve order or shape contract.
 #[derive(Debug)]
 pub struct DimensionInferencePlan {
-    observation_count: usize,
+    axes: Vec<NatExpr>,
     steps: Vec<DimensionInferenceStep>,
 }
 
@@ -205,8 +207,7 @@ pub struct DimensionInferencePlan {
 struct DimensionInferenceStep {
     dimension: SymbolId,
     observation: usize,
-    axis: NatExpr,
-    operations: Vec<DimensionInferenceOp>,
+    operations: Vec<InferenceOp<DimensionInferenceKnown>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,31 +217,48 @@ pub(crate) enum DimensionInferenceKnown {
     Int(IntExpr),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum DimensionInferenceOp {
-    Add(DimensionInferenceKnown),
-    Subtract(DimensionInferenceKnown),
-    DivideExact(DimensionInferenceKnown),
-    ReverseSubtract(DimensionInferenceKnown),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum InferenceOp<K> {
+    Add(K),
+    Subtract(K),
+    ReverseSubtract(K),
+    DivideExact(K),
+}
+
+impl<K> InferenceOp<K> {
+    pub(crate) fn operand(&self) -> &K {
+        match self {
+            Self::Add(known)
+            | Self::Subtract(known)
+            | Self::ReverseSubtract(known)
+            | Self::DivideExact(known) => known,
+        }
+    }
+
+    pub(crate) fn map<U>(self, f: impl FnOnce(K) -> U) -> InferenceOp<U> {
+        match self {
+            Self::Add(known) => InferenceOp::Add(f(known)),
+            Self::Subtract(known) => InferenceOp::Subtract(f(known)),
+            Self::ReverseSubtract(known) => InferenceOp::ReverseSubtract(f(known)),
+            Self::DivideExact(known) => InferenceOp::DivideExact(f(known)),
+        }
+    }
 }
 
 impl DimensionInferencePlan {
     pub(crate) fn new(
-        observation_count: usize,
-        steps: Vec<(SymbolId, usize, NatExpr, Vec<DimensionInferenceOp>)>,
+        axes: Vec<NatExpr>,
+        steps: Vec<(SymbolId, usize, Vec<InferenceOp<DimensionInferenceKnown>>)>,
     ) -> Self {
         Self {
-            observation_count,
+            axes,
             steps: steps
                 .into_iter()
-                .map(
-                    |(dimension, observation, axis, operations)| DimensionInferenceStep {
-                        dimension,
-                        observation,
-                        axis,
-                        operations,
-                    },
-                )
+                .map(|(dimension, observation, operations)| DimensionInferenceStep {
+                    dimension,
+                    observation,
+                    operations,
+                })
                 .collect(),
         }
     }
@@ -260,9 +278,22 @@ impl DimensionInferencePlan {
             })
             .sum::<usize>();
         assert_eq!(
-            self.observation_count, observed,
+            self.axes.len(),
+            observed,
             "DimensionInferencePlan observation count differs from its CallSchema"
         );
+        // An axis is of declared shape parameters (and the target's
+        // constants), never of a scalar parameter: inference binds the call's
+        // dimensions from tensors alone, before any scalar is read.
+        for axis in &self.axes {
+            assert!(
+                arena
+                    .free_symbols(AnyExpr::Nat(*axis))
+                    .into_iter()
+                    .all(|symbol| !matches!(arena.symbol_kind(symbol), crate::expr::SymbolKind::CallScalar(_))),
+                "DimensionInferencePlan observes a tensor axis that names a scalar parameter"
+            );
+        }
         assert_eq!(
             self.steps.len(),
             dimensions.len(),
@@ -271,21 +302,14 @@ impl DimensionInferencePlan {
         let mut seen = Vec::with_capacity(dimensions.len());
         for step in &self.steps {
             assert!(
-                step.observation < self.observation_count,
+                step.observation < self.axes.len(),
                 "DimensionInferencePlan step names an absent tensor-axis observation"
             );
-            let _ = arena.view(AnyExpr::Nat(step.axis));
             for operation in &step.operations {
-                let known = match operation {
-                    DimensionInferenceOp::Add(known)
-                    | DimensionInferenceOp::Subtract(known)
-                    | DimensionInferenceOp::DivideExact(known)
-                    | DimensionInferenceOp::ReverseSubtract(known) => known,
-                };
-                match known {
+                match operation.operand() {
                     DimensionInferenceKnown::Observation(observation) => {
                         assert!(
-                            *observation < self.observation_count,
+                            *observation < self.axes.len(),
                             "DimensionInferencePlan operation names an absent tensor-axis observation"
                         )
                     }
@@ -328,37 +352,21 @@ impl DimensionInferencePlan {
         fixed: &PartialAssignment,
     ) -> CompiledDimensionInferencePlan {
         CompiledDimensionInferencePlan {
-            observation_count: self.observation_count,
+            axes: self
+                .axes
+                .iter()
+                .map(|axis| arena.compile_nat_with(*axis, fixed))
+                .collect(),
             steps: self
                 .steps
                 .iter()
                 .map(|step| CompiledDimensionInferenceStep {
                     dimension: step.dimension,
                     observation: step.observation,
-                    axis: arena.compile_nat_with(step.axis, fixed),
                     operations: step
                         .operations
                         .iter()
-                        .map(|operation| match operation {
-                            DimensionInferenceOp::Add(known) => CompiledDimensionInferenceOp::Add(
-                                compile_known(arena, fixed, *known),
-                            ),
-                            DimensionInferenceOp::Subtract(known) => {
-                                CompiledDimensionInferenceOp::Subtract(compile_known(
-                                    arena, fixed, *known,
-                                ))
-                            }
-                            DimensionInferenceOp::DivideExact(known) => {
-                                CompiledDimensionInferenceOp::DivideExact(compile_known(
-                                    arena, fixed, *known,
-                                ))
-                            }
-                            DimensionInferenceOp::ReverseSubtract(known) => {
-                                CompiledDimensionInferenceOp::ReverseSubtract(compile_known(
-                                    arena, fixed, *known,
-                                ))
-                            }
-                        })
+                        .map(|operation| operation.map(|known| compile_known(arena, fixed, known)))
                         .collect(),
                 })
                 .collect(),
@@ -388,7 +396,7 @@ fn compile_known(
 /// plan. Evaluation only executes the entry-construction-selected steps.
 #[derive(Debug)]
 pub struct CompiledDimensionInferencePlan {
-    observation_count: usize,
+    axes: Vec<CompiledNat>,
     steps: Vec<CompiledDimensionInferenceStep>,
 }
 
@@ -396,8 +404,7 @@ pub struct CompiledDimensionInferencePlan {
 struct CompiledDimensionInferenceStep {
     dimension: SymbolId,
     observation: usize,
-    axis: CompiledNat,
-    operations: Vec<CompiledDimensionInferenceOp>,
+    operations: Vec<InferenceOp<CompiledDimensionInferenceKnown>>,
 }
 
 #[derive(Debug)]
@@ -405,14 +412,6 @@ enum CompiledDimensionInferenceKnown {
     Observation(usize),
     Nat(CompiledNat),
     Int(CompiledInt),
-}
-
-#[derive(Debug)]
-enum CompiledDimensionInferenceOp {
-    Add(CompiledDimensionInferenceKnown),
-    Subtract(CompiledDimensionInferenceKnown),
-    DivideExact(CompiledDimensionInferenceKnown),
-    ReverseSubtract(CompiledDimensionInferenceKnown),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,18 +427,20 @@ impl DimensionInferenceFailure {
 
 impl CompiledDimensionInferencePlan {
     pub fn observation_count(&self) -> usize {
-        self.observation_count
+        self.axes.len()
     }
 
     /// Bind every call dimension from the already flattened input-axis
-    /// observations. Failure means the caller's extents do not admit the
-    /// exact integer solution sealed into this entry.
+    /// observations, and check every observation against its axis: the one
+    /// check of an invocation's input extents. Failure means the caller's
+    /// extents do not admit the exact integer solution sealed into this entry,
+    /// or an axis (a fixed one included) differs from its extent.
     pub fn infer(
         &self,
         observations: &[u64],
         values: &mut InvocationValues,
     ) -> Result<(), DimensionInferenceFailure> {
-        if observations.len() != self.observation_count {
+        if observations.len() != self.axes.len() {
             panic!(
                 "CompiledDimensionInferencePlan received an observation vector that disagrees with its generated CallSchema contract"
             );
@@ -452,22 +453,22 @@ impl CompiledDimensionInferencePlan {
                     observation: step.observation,
                 };
                 match operation {
-                    CompiledDimensionInferenceOp::Add(known) => {
+                    InferenceOp::Add(known) => {
                         let known =
                             evaluate_known(known, observations, values).ok_or_else(failure)?;
                         value += known;
                     }
-                    CompiledDimensionInferenceOp::Subtract(known) => {
+                    InferenceOp::Subtract(known) => {
                         let known =
                             evaluate_known(known, observations, values).ok_or_else(failure)?;
                         value = value.checked_sub(&known).ok_or_else(failure)?;
                     }
-                    CompiledDimensionInferenceOp::ReverseSubtract(known) => {
+                    InferenceOp::ReverseSubtract(known) => {
                         let known =
                             evaluate_known(known, observations, values).ok_or_else(failure)?;
                         value = known.checked_sub(&value).ok_or_else(failure)?;
                     }
-                    CompiledDimensionInferenceOp::DivideExact(known) => {
+                    InferenceOp::DivideExact(known) => {
                         let divisor =
                             evaluate_known(known, observations, values).ok_or_else(failure)?;
                         if divisor.is_zero() || (&value % &divisor) != BigUint::zero() {
@@ -480,15 +481,11 @@ impl CompiledDimensionInferencePlan {
             values.bind(step.dimension, SymbolValue::Nat(value));
         }
         // An observed subexpression can eliminate a dimension whose own value
-        // is solved later. Validate the original equations only after the full
-        // triangular solve, retaining their partial-operation checks.
-        for step in &self.steps {
-            if step.axis.evaluate(values).ok()
-                != Some(BigUint::from(observations[step.observation]))
-            {
-                return Err(DimensionInferenceFailure {
-                    observation: step.observation,
-                });
+        // is solved later. Validate every axis's equation only after the full
+        // triangular solve, retaining the steps' partial-operation checks.
+        for (observation, (axis, actual)) in self.axes.iter().zip(observations).enumerate() {
+            if axis.evaluate(values).ok() != Some(BigUint::from(*actual)) {
+                return Err(DimensionInferenceFailure { observation });
             }
         }
         Ok(())
@@ -561,7 +558,7 @@ pub enum ParameterKind {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TensorAccess {
     /// Moved into the call; the runtime consumes the caller's tensor.
     Owned,
@@ -572,6 +569,32 @@ pub enum TensorAccess {
     /// accesses it, so the device neither reads nor writes it; launches are
     /// ordered around it as the host's access.
     Host { write: bool },
+}
+
+/// What writes a tensor buffer a call declares its access to
+/// ([`TensorAccess::writer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writer {
+    /// Its launches (`Owned`, `Mutable`).
+    Device,
+    /// Its host, once it sees the launch (`&host mut`): the device never
+    /// writes it, and a launch is ordered as though it did.
+    Host,
+}
+
+impl TensorAccess {
+    /// What writes a buffer of this access, if anything does: the one
+    /// reading of a declaration's writes. A buffer is written where this is
+    /// some, and no two tensors a call binds, either of them written, may
+    /// share a byte: the entry's alias rules ([`AliasRule`]) and every
+    /// binder's no-alias check take it.
+    pub fn writer(&self) -> Option<Writer> {
+        match self {
+            Self::Owned | Self::Mutable => Some(Writer::Device),
+            Self::Host { write: true } => Some(Writer::Host),
+            Self::Shared | Self::Host { write: false } => None,
+        }
+    }
 }
 
 /// One result leaf, by ordinal tuple path (§3.1: names never define
@@ -640,7 +663,7 @@ impl ResultKind {
 pub enum AliasRule {
     /// The two parameters must not share any byte.
     Disjoint(ParameterId, ParameterId),
-    /// The two parameters may overlap (both shared reads).
+    /// The two parameters may overlap (neither written).
     MayOverlap(ParameterId, ParameterId),
 }
 
@@ -2234,11 +2257,7 @@ pub enum FunctionParameterOrigin {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParameterAccess {
-    Owned,
-    Shared,
-    Mutable,
-    /// A host port ([`TensorAccess::Host`]).
-    Host { write: bool },
+    Tensor(TensorAccess),
     Scalar,
 }
 
@@ -2353,7 +2372,7 @@ pub enum TensorStorage {
     /// An owned allocation created in this function.
     Owned,
     /// A parameter place (shared or mutable borrow, or owned input).
-    Parameter(ParameterAccess),
+    Parameter(TensorAccess),
 }
 
 /// A view transform over a base tensor.
@@ -3995,17 +4014,16 @@ mod dimension_inference_tests {
         let (y_symbol, y) = arena.call_dimension(CallSchema::dimension_id(schema, 1));
         let sum = arena.nat_add(x, y);
         let plan = DimensionInferencePlan::new(
-            2,
+            vec![sum, y],
             vec![
                 (
                     x_symbol,
                     0,
-                    sum,
-                    vec![DimensionInferenceOp::Subtract(
+                    vec![InferenceOp::Subtract(
                         DimensionInferenceKnown::Observation(1),
                     )],
                 ),
-                (y_symbol, 1, y, Vec::new()),
+                (y_symbol, 1, Vec::new()),
             ],
         )
         .compile(&arena, &PartialAssignment::new());
@@ -4030,14 +4048,13 @@ mod dimension_inference_tests {
         let (g_symbol, g) = arena.call_dimension(CallSchema::dimension_id(schema, 1));
         let product = arena.nat_mul(n, g);
         let plan = DimensionInferencePlan::new(
-            2,
+            vec![n, product],
             vec![
-                (n_symbol, 0, n, Vec::new()),
+                (n_symbol, 0, Vec::new()),
                 (
                     g_symbol,
                     1,
-                    product,
-                    vec![DimensionInferenceOp::DivideExact(
+                    vec![InferenceOp::DivideExact(
                         DimensionInferenceKnown::Nat(n),
                     )],
                 ),
@@ -4054,6 +4071,24 @@ mod dimension_inference_tests {
         let mut values = InvocationValues::new();
         assert_eq!(
             plan.infer(&[0, 0], &mut values).unwrap_err().observation(),
+            1
+        );
+    }
+
+    #[test]
+    fn sealed_plan_rejects_a_fixed_axis_of_another_extent() {
+        let mut arena = ExprArena::new();
+        let schema = CallSchema::fresh_id();
+        let (n_symbol, n) = arena.call_dimension(CallSchema::dimension_id(schema, 0));
+        let words = arena.nat(4);
+        let plan = DimensionInferencePlan::new(vec![n, words], vec![(n_symbol, 0, Vec::new())])
+            .compile(&arena, &PartialAssignment::new());
+
+        plan.infer(&[3, 4], &mut InvocationValues::new()).unwrap();
+        assert_eq!(
+            plan.infer(&[3, 1], &mut InvocationValues::new())
+                .unwrap_err()
+                .observation(),
             1
         );
     }

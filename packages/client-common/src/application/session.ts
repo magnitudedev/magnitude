@@ -1,17 +1,19 @@
 import { Atom, Registry, Result } from "@effect-atom/atom-react"
-import { Context, Effect, Layer, Option, Schema, Stream } from "effect"
-import { CatalogFormModelIdSchema, localModelResidency, ModelLoadStageSchema, type LocalModelsState, type ModelResidency } from "@magnitudedev/sdk"
+import { Context, Effect, Layer, Option, Stream } from "effect"
+import { Mutation } from "@magnitudedev/effect-query"
+import { localModelResidency, ModelLoadStageSchema, type LocalModelsState, type ModelId, type ModelResidency } from "@magnitudedev/sdk"
 import type { AppearancePreference } from "@magnitudedev/sdk/desktop-host"
 import { LocalModels } from "../local-models/service"
-import { LOCAL_MODEL_RANKING_SCALE_VALUES } from "../local-models/options"
+import { ClientEffectQuery } from "../state/client-effect-query"
 import { formatLocalModelDisplayName } from "../utils/model-presentation"
 import { formatModelLoadPercentage, formatModelLoadStage, formatModelMemory, isMeasuredModelLoadStage } from "../utils/model-load"
 import { ApplicationHost, ApplicationHostFailed } from "./host"
 import { ApplicationRouter } from "./router"
+import { landingPage, readyToChat } from "./landing"
 import type { AddModelRequest, ApplicationPage, HostNotice, QuitFailureDecision } from "./contracts"
 import { ModelTrayPresentation, ModelTrayStatus } from "./contracts"
 
-export { AddModelRequest, ApplicationPage, HostAction, HostNotice, QuitFailureDecision, ModelTrayPresentation, ModelTrayStatus } from "./contracts"
+export { AddModelRequest, ApplicationPage, type MainPage, HostAction, HostNotice, QuitFailureDecision, ModelTrayPresentation, ModelTrayStatus } from "./contracts"
 
 export const activeLocalModel = (models: LocalModelsState) => {
   for (const model of models.models) {
@@ -65,20 +67,6 @@ export const modelTrayPresentation = (models: LocalModelsState): typeof ModelTra
   }
 }
 
-/** Connection-lifetime presentation state for Discover, independent of live model observations. */
-export const DiscoverState = Schema.Struct({
-  view: Schema.Literal("recommended", "all"),
-  search: Schema.String,
-  filter: Schema.Literal("all", "fits"),
-  lab: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
-  sort: Schema.Literal("recommended", "name", "fastest", "smartest", "smallest", "largest"),
-  machineExpanded: Schema.Boolean,
-  selectedModel: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
-  recommendedScroll: Schema.Number,
-  allScroll: Schema.Number,
-})
-export type DiscoverState = typeof DiscoverState.Type
-
 const unavailable = new ApplicationHostFailed({ message: "This action isn't available here." })
 
 const makeApplicationSession = Effect.gen(function* () {
@@ -86,31 +74,86 @@ const makeApplicationSession = Effect.gen(function* () {
   const host = yield* ApplicationHost
   const router = yield* ApplicationRouter
   const models = yield* LocalModels
-  const noticeDismissed = yield* host.foundModelsNotice.readDismissed.pipe(Effect.catchAll(error => Effect.logWarning(error.message).pipe(Effect.as(false))))
-  const foundModelsNoticeDismissed = Atom.keepAlive(Atom.make(noticeDismissed))
-  const dismissFoundModelsNotice = Atom.fn((_: void) => host.foundModelsNotice.dismiss.pipe(
-    Effect.tap(() => Effect.sync(() => registry.set(foundModelsNoticeDismissed, true))),
-  ))
-  const discover = Atom.keepAlive(Atom.make<DiscoverState>({
-    view: registry.get(router.page) === "catalog" ? "all" : "recommended", search: "", filter: "all", lab: Option.none(), sort: "recommended",
-    machineExpanded: false, selectedModel: Option.none(), recommendedScroll: 0, allScroll: 0,
+  const effectQuery = yield* ClientEffectQuery
+  const provideRegistry = Effect.provideService(Registry.AtomRegistry, registry)
+  const onboarding = effectQuery.Configuration.GetOnboarding({})
+  // Once the service reports Pending, keep onboarding visible for this session until the user
+  // finishes or skips it, while persisting Completed immediately so future launches don't reopen it.
+  const onboardingDismissed = Atom.keepAlive(Atom.make(false))
+  const onboardingShown = Atom.keepAlive(Atom.make(false))
+  const onboardingPending = Atom.keepAlive(Atom.make((get): Option.Option<boolean> => {
+    if (get(onboardingDismissed)) return Option.some(false)
+    if (get(onboardingShown)) return Option.some(true)
+    const state = get(onboarding).result
+    if (Result.isInitial(state)) return Option.none()
+    if (!Result.isSuccess(state) || state.value.onboarding !== "Pending") return Option.some(false)
+    return Option.some(true)
   }))
-  const updateDiscover = (changes: Partial<DiscoverState>) => Effect.sync(() => registry.set(discover, { ...registry.get(discover), ...changes }))
-  // Catalog links and native menu actions open the All models view of Discover.
-  const navigate = (page: ApplicationPage) => page === "catalog"
-    ? updateDiscover({ view: "all" }).pipe(Effect.zipRight(router.navigate("discover")))
-    : router.navigate(page)
-  const rankingPreference = Atom.keepAlive(Atom.make(2))
-  const setRankingPreference = (index: number) => Effect.sync(() => {
-    if (Number.isInteger(index) && index >= 0 && index < LOCAL_MODEL_RANKING_SCALE_VALUES.length) registry.set(rankingPreference, index)
-  })
+  yield* Registry.toStream(registry, onboarding).pipe(
+    Stream.filter((entry) => Result.isSuccess(entry.result) && entry.result.value.onboarding === "Pending"),
+    Stream.take(1),
+    Stream.runForEach(() => Effect.sync(() => registry.set(onboardingShown, true)).pipe(
+      Effect.zipRight(Mutation.execute(effectQuery.Configuration.CompleteOnboarding, {}).pipe(provideRegistry, Effect.ignore)),
+    )),
+    Effect.forkScoped,
+  )
+  const navigate = router.navigate
+  const landing = (result: Result.Result<LocalModelsState, unknown>) => Result.isSuccess(result) ? landingPage(result.value) : Option.none()
+  // The app opens on the page the first full answer about this computer's models calls for, unless it has moved on.
+  yield* Registry.toStream(registry, models.state).pipe(
+    Stream.filterMap(landing),
+    Stream.take(1),
+    Stream.runForEach(router.land),
+    Effect.forkScoped,
+  )
+  // The model onboarding's download fetches: once it is ready it is loaded and Chat opens, so onboarding ends in a chat.
+  const onboardingDownload = Atom.keepAlive(Atom.make(Option.none<ModelId>()))
+  type OnboardingCompletion =
+    | Option.Option<ModelId>
+    | { readonly download: Option.Option<ModelId>; readonly destination: "models" | "explore" }
+
+  const completeOnboarding = Atom.keepAlive(Atom.fn((completion: OnboardingCompletion) => {
+    const download = Option.isOption(completion) ? completion : completion.download
+    const destination = Option.isOption(completion) ? undefined : completion.destination
+    return Effect.sync(() => {
+      registry.set(onboardingDismissed, true)
+      registry.set(onboardingDownload, download)
+    }).pipe(
+      Effect.zipRight(Effect.suspend(() => destination === "explore"
+        ? requestAddModel({ _tag: "Search", query: "" })
+        : destination === "models"
+          ? navigate("models")
+          : navigate(Option.getOrElse(landing(registry.get(models.state)), (): ApplicationPage => "chat")))),
+      Effect.zipRight(Mutation.execute(effectQuery.Configuration.CompleteOnboarding, {}).pipe(provideRegistry, Effect.ignore)),
+    )
+  }))
+  yield* Registry.toStream(registry, onboardingDownload).pipe(
+    Stream.filterMap((download) => download),
+    Stream.flatMap((modelId) => Registry.toStream(registry, models.state).pipe(
+      Stream.filterMap((result): Option.Option<boolean> => {
+        if (!Result.isSuccess(result)) return Option.none()
+        const model = result.value.models.find((candidate) => candidate.modelId === modelId)
+        // Ready, it is loaded; gone (cancelled) or failed, onboarding has nothing more to do.
+        return model === undefined || model.acquisitionState._tag === "InstallFailed" ? Option.some(false)
+          : readyToChat(model) ? Option.some(true) : Option.none()
+      }),
+      Stream.take(1),
+      Stream.mapEffect((ready) => Effect.sync(() => registry.set(onboardingDownload, Option.none())).pipe(
+        Effect.zipRight(ready ? models.load(modelId).pipe(Effect.zipRight(navigate("chat")), Effect.catchAll(Effect.logError)) : Effect.void))),
+    ), { switch: true }),
+    Stream.runDrain,
+    Effect.forkScoped,
+  )
   const notices = Atom.keepAlive(Atom.make<ReadonlyArray<HostNotice>>([]))
   const dismissNotice = (notice: HostNotice) => Effect.sync(() => registry.set(notices, registry.get(notices).filter(entry => entry !== notice)))
   const quitFailed = Atom.keepAlive(Atom.make(false))
-  const addModelRequest = Atom.keepAlive(Atom.make(Option.none<AddModelRequest>()))
-  const requestAddModel = (request: AddModelRequest) => navigate("discover").pipe(
-    Effect.zipRight(Effect.sync(() => registry.set(addModelRequest, Option.some(request)))))
-  const clearAddModelRequest = Effect.sync(() => registry.set(addModelRequest, Option.none()))
+  // A request to add a model belongs to the visit to Models it opened, so opening Models again drops it.
+  const addModelRequested = Atom.keepAlive(Atom.make(Option.none<{ readonly visit: number; readonly request: AddModelRequest }>()))
+  const addModelRequest = Atom.keepAlive(Atom.make(get => Option.flatMap(get(addModelRequested),
+    entry => entry.visit === get(router.visit) ? Option.some(entry.request) : Option.none())))
+  const requestAddModel = (request: AddModelRequest) => navigate("models").pipe(
+    Effect.zipRight(Effect.sync(() => registry.set(addModelRequested, Option.some({ visit: registry.get(router.visit), request })))))
+  const clearAddModelRequest = Effect.sync(() => registry.set(addModelRequested, Option.none()))
 
   if (Option.isSome(host.shell)) {
     const shell = host.shell.value
@@ -121,7 +164,6 @@ const makeApplicationSession = Effect.gen(function* () {
           case "StopModel": return models.stop.pipe(Effect.asVoid, Effect.catchAll(Effect.logError))
           case "ShowNotice": return Effect.sync(() => registry.set(notices, [...registry.get(notices), action.notice]))
           case "QuitFailed": return Effect.sync(() => registry.set(quitFailed, true))
-          case "OpenHuggingFaceModel": return requestAddModel({ _tag: "HuggingFace", repository: action.repository, file: action.file })
         }
       }),
       Effect.catchAll(Effect.logError),
@@ -144,13 +186,12 @@ const makeApplicationSession = Effect.gen(function* () {
 
   return {
     page: router.page,
+    mainPage: router.mainPage,
+    visit: router.visit,
+    onboardingPending: onboardingPending as Atom.Atom<Option.Option<boolean>>,
+    onboardingDownload: onboardingDownload as Atom.Atom<Option.Option<ModelId>>,
     navigate,
-    discover: discover as Atom.Atom<DiscoverState>,
-    updateDiscover,
-    foundModelsNoticeDismissed: foundModelsNoticeDismissed as Atom.Atom<boolean>,
-    dismissFoundModelsNotice,
-    rankingPreference: rankingPreference as Atom.Atom<number>,
-    setRankingPreference,
+    completeOnboarding,
     notices: notices as Atom.Atom<ReadonlyArray<HostNotice>>,
     dismissNotice,
     quitFailed: quitFailed as Atom.Atom<boolean>,

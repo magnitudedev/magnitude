@@ -1,14 +1,17 @@
 import { Command } from "@commander-js/extra-typings"
-import { Effect, Option } from "effect"
+import { Effect, Option, Stream } from "effect"
 import {
-  CatalogFormModelIdSchema,
-  CustomFormModelIdSchema,
+  HuggingFaceFormModelIdSchema,
   DirectoryNotFound,
+  LocalFormModelIdSchema,
   LocalInferenceAcceleratorIdSchema,
   LocalInferenceDeviceIdSchema,
   LocalInferenceMemoryDomainIdSchema,
   ModelVersionNotRunnable,
-  type CustomLocalModel,
+  CountryCodeSchema,
+  LabIdSchema,
+  type LocalInferenceHardware,
+  type LocalModel,
   type ModelCatalogState,
 } from "@magnitudedev/sdk"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -29,45 +32,54 @@ import {
   makeInspection,
   makeInstalledCatalogModel,
   makeLocations,
+  makePreparation,
   makeSearchResponse,
+  listedSearch,
+  searchChecks,
   makeUnsupportedLocalModel,
   makeUnsupportedSearchResult,
   TEST_COMMIT,
   TEST_REPOSITORY,
   unsupportedAssessment,
   unreadableAssessment,
+  recommendedModel,
 } from "./fixtures/inference"
 import { registerInferenceCommands } from "./inference"
-import type { CliModelsClient } from "./inference-client"
+import { CliModelsConnection, type CliModelsClient } from "./inference-client"
 import { parseDrafterArgument, parsePullReference } from "./model-references"
 import { asJson, jsonDocument, renderCommandError, runCommand } from "./output"
-import { findModel } from "./model-format"
+import { findModel, fitDetailSections } from "./model-format"
 import { describeLocalHardware } from "./inference-format"
 import {
   addModelFolder,
   cancelDownload,
-  catalogStatusJson,
+  familiesJson,
+  devicesViewFromHardware,
   hardwareJson,
   hideModel,
-  inspectCandidate,
   inspectionJson,
+  resetMemoryLimits,
+  setMemoryLimits,
+  showMemoryLimits,
+  listModels,
   loadInstance,
   modelDetailJson,
-  modelsStatusJson,
+  modelsListJson,
   pullJson,
   pullModel,
   removeModel,
   removeModelFolder,
-  renderCatalog,
-  renderCatalogDetail,
-  renderCatalogStatus,
+  renderFamilies,
+  renderDevices,
+  renderHardware,
+  setDevices,
   renderInspection,
+  renderPreparation,
   downloadSizeLine,
   execute,
   renderModelDetail,
   parseAutomaticLocation,
   renderModelLocations,
-  renderModelsStatus,
   renderPull,
   renderRecommendations,
   renderSearch,
@@ -76,22 +88,23 @@ import {
   searchHuggingFace,
   searchJson,
   setModelDrafter,
-  showCatalogModel,
-  showModelsStatus,
+  showModel,
   showRecommendations,
   unhideModel,
   versionVerdict,
   ModelLocationsJsonSchema,
-  modelsStatusResultJson,
-  catalogDetailJson,
-  catalogListJson,
+  modelDetailResultJson,
+  modelsListResultJson,
   recommendationsJson,
   pull,
-  readModelsStatus,
+  readModelDetail,
+  readModelsList,
   readSearch,
-  renderModelsStatusResult,
+  renderModelDetailResult,
+  renderModelsList,
+  renderModelsListResult,
   setDrafter,
-  type ModelsStatusView,
+  type ModelsListView,
 } from "./inference-runtime"
 
 afterEach(() => {
@@ -108,18 +121,24 @@ const capture = async (command: () => Effect.Effect<void> | Promise<void>) => {
   return { stdout, stderr, exitCode: process.exitCode }
 }
 
-const fakeClient = (handlers: Record<string, (payload: never) => Effect.Effect<unknown, unknown>>) => {
+const fakeClient = (handlers: Record<string, (payload: never) => Effect.Effect<unknown, unknown> | Stream.Stream<unknown, unknown>>) => {
   const models = Object.fromEntries(Object.entries(handlers).map(([name, handler]) => [name, vi.fn(handler)]))
   return { client: { models } as unknown as CliModelsClient, models }
 }
 
+/** The inspection subscription: its result, then open until the subscriber leaves. */
+const inspected = (inspection: unknown) => () =>
+  Stream.concat(Stream.make({ _tag: "Inspected", inspection }), Stream.never)
+
 const run = <A>(effect: Effect.Effect<A, unknown>) => Effect.runPromise(Effect.either(effect))
 
-const statusView = (overrides: Partial<ModelsStatusView> = {}): ModelsStatusView => ({
+const statusView = (overrides: Partial<ModelsListView> = {}): ModelsListView => ({
   models: [],
   unsupported: [],
   hidden: [],
   all: false,
+  preparation: makePreparation(),
+  warnings: [],
   ...overrides,
 })
 
@@ -135,26 +154,22 @@ const program = () => {
 
 describe("inference argument validation", () => {
   it.each([
-    [() => showRecommendations("unknown", "10"), "Preference must be one of: fastest, faster, balanced, smarter, smartest"],
-    [() => showRecommendations("balanced", "0"), "Limit must be a positive integer"],
-    [() => showCatalogModel(""), "Invalid catalog model ID: "],
-    [() => showCatalogModel("hf:test/model/model.gguf"), "Invalid catalog model ID: hf:test/model/model.gguf"],
+    [() => showRecommendations("USA", "10"), "Country must be a two-letter ISO 3166-1 code, such as US"],
+    [() => showRecommendations(undefined, "0"), "Limit must be a positive integer"],
+    [() => showModel(""), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: "],
+    [() => showModel("not:a model"), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: not:a model"],
     [() => pullModel(""), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: "],
     [() => pullModel("not a model"), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: not a model"],
     [() => pullModel("https://example.com/owner/repo"), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: https://example.com/owner/repo"],
-    [() => pullModel("test:gguf:q4", { drafter: "none" }), "Catalog models come with their drafter; --drafter applies only to models from Hugging Face."],
-    [() => pullModel("owner/repo", { drafter: " " }), "Drafter must be auto, none, built-in, a model ID, a Hugging Face reference, or a GGUF path"],
+    [() => pullModel("test:gguf:q4", { drafter: "none" }), "Change this model's drafter with: magnitude models drafter test:gguf:q4 <auto | none | drafter>"],
+    [() => pullModel("owner/repo", { drafter: " " }), "Drafter must be auto, none, built-in, a Hugging Face reference, or a GGUF path"],
     [() => cancelDownload(""), "Invalid model ID: "],
     [() => removeModel("nonsense"), "Invalid model ID: nonsense"],
-    [() => showModelsStatus(""), "Invalid model ID: "],
     [() => loadInstance("local:not-a-digest"), "Invalid model ID: local:not-a-digest"],
     [() => searchHuggingFace("  "), "Search query must not be empty"],
-    [() => searchHuggingFace("qwen", { limit: "101" }), "Limit must be an integer from 1 to 100"],
-    [() => searchHuggingFace("qwen", { limit: "0" }), "Limit must be an integer from 1 to 100"],
-    [() => inspectCandidate(" "), "Expected a Hugging Face link or owner/repo[:QUANT]"],
-    [() => inspectCandidate("/models/qwen.gguf"), "Expected a Hugging Face link or owner/repo[:QUANT]"],
-    [() => setModelDrafter("test:gguf:q4", "auto"),
-      "test:gguf:q4 is a catalog model. Catalog models keep the drafter Magnitude ships with them; it changes only when you update with `magnitude catalog pull test:gguf:q4`."],
+    [() => searchHuggingFace("qwen", { limit: "51" }), "Limit must be an integer from 1 to 50"],
+    [() => searchHuggingFace("qwen", { limit: "0" }), "Limit must be an integer from 1 to 50"],
+    [() => showModel("/models/qwen.gguf"), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: /models/qwen.gguf"],
     [() => setModelDrafter("garbage", "auto"), "Invalid model ID: garbage"],
     [() => hideModel("nope"), "Invalid model ID: nope"],
     [() => unhideModel("nope"), "Invalid model ID: nope"],
@@ -169,22 +184,24 @@ describe("inference argument validation", () => {
 })
 
 describe("inference command surface", () => {
-  it("exposes finding and downloading under catalog and this computer under models", () => {
+  it("puts finding, downloading, and running models under models", () => {
     const root = program()
-    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "catalog", "models"])
-    expect(root.commands[1]!.commands.map((command) => command.name())).toEqual([
-      "status", "list", "show", "recommendations", "search", "inspect", "pull", "cancel", "remove",
+    expect(root.commands.map((command) => command.name())).toEqual(["hardware", "devices", "memory", "models"])
+    const devices = root.commands[1]!
+    expect(devices.commands.map((command) => command.name())).toEqual(["list", "set"])
+    const memory = root.commands[2]!
+    expect(memory.commands.map((command) => command.name())).toEqual(["show", "set", "reset"])
+    const models = root.commands[3]!
+    expect(models.commands.map((command) => command.name())).toEqual([
+      "list", "recommend", "search", "show", "pull", "cancel", "load", "stop", "rm", "drafter", "context", "hide", "unhide", "folders", "families",
     ])
-    expect(root.commands[2]!.commands.map((command) => command.name())).toEqual([
-      "status", "load", "stop", "drafter", "hide", "unhide", "folders",
-    ])
-    expect(root.commands[2]!.commands[6]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
-    expect(root.commands[2]!.commands[2]!.registeredArguments.map((argument) => argument.required)).toEqual([false])
+    expect(models.commands[13]!.commands.map((command) => command.name())).toEqual(["list", "add", "remove", "enable", "disable"])
+    expect(models.commands[7]!.registeredArguments.map((argument) => argument.required)).toEqual([false])
   })
 
   it("accepts --json on every inference command", () => {
     const leaves = leafCommands(program())
-    expect(leaves.length).toBe(21)
+    expect(leaves.length).toBe(25)
     for (const command of leaves) {
       expect(command.options.map(({ long }) => long), command.name()).toContain("--json")
     }
@@ -200,19 +217,22 @@ describe("inference command surface", () => {
     ]))
     expect(shape).toEqual({
       "magnitude hardware": { arguments: [], options: [] },
-      "catalog status": { arguments: [], options: [] },
-      "catalog list": { arguments: [], options: [] },
-      "catalog show": { arguments: ["<model-id>"], options: [] },
-      "catalog recommendations": { arguments: [], options: ["--preference", "--limit"] },
-      "catalog search": { arguments: ["<query>"], options: ["--limit"] },
-      "catalog inspect": { arguments: ["<reference>"], options: [] },
-      "catalog pull": { arguments: ["<model>"], options: ["--drafter", "--force", "--only"] },
-      "catalog cancel": { arguments: ["<model-id>"], options: [] },
-      "catalog remove": { arguments: ["<model-id>"], options: [] },
-      "models status": { arguments: ["[model-id]"], options: ["--all"] },
+      "devices list": { arguments: [], options: [] },
+      "devices set": { arguments: ["<selection>"], options: [] },
+      "memory show": { arguments: [], options: [] },
+      "memory set": { arguments: [], options: ["--ram-max", "--ram-reserve", "--vram-max", "--vram-reserve", "--device"] },
+      "memory reset": { arguments: [], options: [] },
+      "models list": { arguments: [], options: ["--all"] },
+      "models recommend": { arguments: [], options: ["--country", "--limit"] },
+      "models search": { arguments: ["<query>"], options: ["--limit", "--more"] },
+      "models show": { arguments: ["<model>"], options: [] },
+      "models pull": { arguments: ["<model>"], options: ["--drafter", "--context", "--force", "--only"] },
+      "models cancel": { arguments: ["<model-id>"], options: [] },
       "models load": { arguments: ["<model-id>"], options: [] },
       "models stop": { arguments: ["[model-id]"], options: [] },
+      "models rm": { arguments: ["<model-id>"], options: [] },
       "models drafter": { arguments: ["<model-id>", "<drafter>"], options: [] },
+      "models context": { arguments: ["<model-id>", "[context]"], options: [] },
       "models hide": { arguments: ["<model-id>"], options: [] },
       "models unhide": { arguments: ["<model-id>"], options: [] },
       "folders list": { arguments: [], options: [] },
@@ -220,6 +240,7 @@ describe("inference command surface", () => {
       "folders remove": { arguments: ["<path>"], options: [] },
       "folders enable": { arguments: ["<location>"], options: [] },
       "folders disable": { arguments: ["<location>"], options: [] },
+      "models families": { arguments: [], options: [] },
     })
   })
 
@@ -232,9 +253,10 @@ describe("inference command surface", () => {
   })
 
   it.each([
-    [["catalog", "search"]],
-    [["catalog", "inspect"]],
-    [["catalog", "pull"]],
+    [["models", "search"]],
+    [["models", "show"]],
+    [["models", "pull"]],
+    [["models", "rm"]],
     [["models", "drafter", "hf:a/b/c.gguf"]],
     [["models", "hide"]],
     [["models", "unhide"]],
@@ -247,7 +269,7 @@ describe("inference command surface", () => {
   })
 
   it.each([
-    [["catalog", "search", "qwen", "--quant", "Q4"]],
+    [["models", "search", "qwen", "--quant", "Q4"]],
     [["models", "folders", "list", "--all"]],
     [["models", "stop", "--force"]],
   ])("rejects unknown options: %j", async (args) => {
@@ -255,44 +277,64 @@ describe("inference command surface", () => {
   })
 })
 
-describe("catalog renderers", () => {
+describe("recommendations, families, and assessment progress", () => {
   it("renders assessment progress", () => {
-    const active: ModelCatalogState = {
-      ...catalogState(),
-      localModelPreparation: {
-        discovery: { complete: true, modelsFound: 4 },
-        assessment: { complete: false, settledModels: 3, totalModels: 4 },
-      },
-    }
-    expect(renderCatalogStatus(active)).toBe("Model catalog preparation\nAssessment: In progress - 3 of 4 models assessed\n")
-    expect(renderCatalogStatus({ _tag: "Initializing" })).toBe("Model catalog preparation\nAssessment: In progress\n")
+    const measured = makeCatalogModel()
+    expect(renderPreparation(makePreparation(3, 4), [measured])).toBe("Assessment: In progress - 3 of 4 models assessed")
+    expect(renderPreparation(makePreparation(4, 4), [measured])).toBe("Assessment: Complete - 4 of 4 models assessed")
+    const measuring = makeCatalogModel({ servingState: { ...measured.servingState, assessment: {
+      ...fitsAssessment(), residency: { _tag: "Resident", performance: { _tag: "Pending", measurement: { _tag: "Measuring", progress: Option.none() } } } } } as typeof measured.servingState })
+    expect(renderPreparation(makePreparation(4, 4), [measured, measuring]))
+      .toBe("Assessment: In progress - 4 of 4 models assessed, measuring the speed of 1 quant")
   })
 
-  it("renders only fitting catalog evidence and exact model IDs", () => {
+  it("says recommendations may change while quants are still measured, even once every model is assessed", () => {
     const model = makeCatalogModel()
-    const output = renderCatalog(catalogState([model, makeFoundModel()]))
-    expect(output).toContain("Local model catalog - 1 compatible model")
-    expect(output).toContain(model.modelId)
-    expect(output).not.toContain(FOUND_MODEL_ID)
-    expect(output).not.toContain("assessmentId")
+    const view = { catalog: catalogState([model]), models: [model], hardware: makeHardware(), developerCountry: Option.none() }
+    expect(renderRecommendations({ ...view, recommended: [model].map(recommendedModel), unmeasured: 3 }))
+      .toContain("Measuring 3 more quants; recommendations may change.")
+    const empty = renderRecommendations({ ...view, recommended: [], unmeasured: 1 }).split("\n")
+    expect(empty[0]).toBe("Magnitude is still measuring how models run on this computer.")
+    expect(empty[1]).toBe("Measuring 1 more quant; recommendations may change.")
+    expect(renderRecommendations({ ...view, recommended: [], unmeasured: 0 }).split("\n")[0]).toBe("No models run on this computer.")
   })
 
-  it("summarizes outstanding and failed assessment without placeholder rows", () => {
-    const assessing = makeCatalogModel({
-      modelId: CatalogFormModelIdSchema.make("assessing:gguf:q4"),
-      servingState: { _tag: "Assessing", profile: { contextLength: 32_768 } },
-    })
-    expect(renderCatalog(catalogState([makeCatalogModel(), assessing]))).toContain("Assessing 1 additional catalog model; this list may grow.")
-    expect(renderCatalog(catalogState())).toBe("No catalog models are compatible with this computer.\n")
+  it("shows each recommendation's chosen quant with its speed, context and placement, and its ladder", () => {
+    const model = makeCatalogModel()
+    const lines = renderRecommendations({ catalog: catalogState([model]), models: [model], hardware: makeHardware(), developerCountry: Option.none(), recommended: [model].map(recommendedModel), unmeasured: 0 }).split("\n")
+    expect(lines.slice(3, 9)).toEqual([
+      "1. Qwen Test (UD-Q4_K_XL) - Alibaba (CN) - Intelligence 75%",
+      "   4-bit unsloth UD-Q4_K_XL - 17.2 GB - ~24 tok/s - 32K context - Fits in GPU",
+      "   Model ID: hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf",
+      "   Acceleration DFlash - tools, structured output",
+      "   QUANT                       SIZE     SPEED      CONTEXT  PLACEMENT    MODEL ID",
+      "   4-bit unsloth UD-Q4_K_XL *  17.2 GB  ~24 tok/s  32K      Fits in GPU  hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf",
+    ])
+  })
+
+  it("lists the families Magnitude runs", () => {
+    const families = [
+      { name: "Qwen", developer: { lab: LabIdSchema.make("qwen"), name: "Alibaba", country: CountryCodeSchema.make("CN") }, architectures: ["qwen3", "qwen3moe"] as const, status: "Supported" as const },
+      { name: "DeepSeek", developer: { lab: LabIdSchema.make("deepseek"), name: "DeepSeek", country: CountryCodeSchema.make("CN") }, architectures: ["deepseek4"] as const, status: "ComingSoon" as const },
+    ]
+    expect(renderFamilies(families)).toBe([
+      "Model families Magnitude runs; their finetunes run too",
+      "",
+      "FAMILY    DEVELOPER  COUNTRY  ARCHITECTURES    STATUS",
+      "Qwen      Alibaba    CN       qwen3, qwen3moe  Supported",
+      "DeepSeek  DeepSeek   CN       deepseek4        Coming soon",
+      "",
+    ].join("\n"))
+    expect(Effect.runSync(familiesJson.encode(families))).toMatchObject({ families: [{ name: "Qwen", status: "Supported" }, { name: "DeepSeek" }] })
   })
 
   it("ends recommendations with the methodology and Hugging Face hints", () => {
     const model = makeCatalogModel()
-    const view = { catalog: catalogState([model]), models: [model], hardware: makeHardware(), preference: { label: "Balanced" } }
-    const lines = renderRecommendations({ ...view, ranked: [model] }).trimEnd().split("\n")
+    const view = { catalog: catalogState([model]), models: [model], hardware: makeHardware(), developerCountry: Option.none() }
+    const lines = renderRecommendations({ ...view, recommended: [model].map(recommendedModel), unmeasured: 0 }).trimEnd().split("\n")
     expect(lines.at(-2)).toBe("Learn more: magnitude docs recommendations")
-    expect(lines.at(-1)).toBe("Looking for a specific version, finetune, or uncensored model? magnitude catalog search \"<model name>\"")
-    expect(renderRecommendations({ ...view, ranked: [] }).trimEnd().split("\n").at(-1)).toContain("magnitude catalog search")
+    expect(lines.at(-1)).toBe("Looking for a specific version, finetune, or uncensored model? magnitude models search \"<model name>\"")
+    expect(renderRecommendations({ ...view, recommended: [], unmeasured: 0 }).trimEnd().split("\n").at(-1)).toContain("magnitude models search")
   })
 
   it("heads recommendations with the machine, and lists the device in use before available ones", () => {
@@ -303,19 +345,19 @@ describe("catalog renderers", () => {
     const hardware = { ...base, accelerators: [igpu, ...base.accelerators],
       memoryDomains: [{ memoryDomainId: system, kind: "System" as const, totalBytes: base.totalSystemMemoryBytes, availableBytes: Option.none() }, ...base.memoryDomains] }
     const model = makeCatalogModel()
-    const lines = renderRecommendations({ catalog: catalogState([model]), models: [model], hardware, preference: { label: "Balanced" }, ranked: [model] }).split("\n")
-    expect(lines[1]).toBe("Workstation · Test CPU - 68.7 GB")
+    const lines = renderRecommendations({ catalog: catalogState([model]), models: [model], hardware, developerCountry: Option.none(), recommended: [model].map(recommendedModel), unmeasured: 0 }).split("\n")
+    expect(lines[1]).toBe("Workstation · Test CPU - 64 GB")
     expect(describeLocalHardware(hardware).accelerators).toEqual([
-      { name: "Test GPU", details: "25.8 GB VRAM · CUDA acceleration · in use" },
+      { name: "Test GPU", details: "24 GB VRAM · CUDA acceleration · in use" },
       { name: "Integrated graphics", details: "shares system memory · available" },
     ])
   })
 
-  it("breaks a fitting model's memory into weights, context and overhead in catalog and model details", () => {
+  it("breaks a fitting model's memory into weights, context and overhead in model details", () => {
     const GB = 1_000_000_000
     const fitting = (served: number) => {
       const model = makeCatalogModel()
-      if (model.servingState._tag !== "Assessed" || !("rankingScores" in model.servingState)) {
+      if (model.servingState._tag !== "Assessed") {
         throw new Error("the fixture model fits")
       }
       return makeCatalogModel({ servingState: { ...model.servingState, assessment: {
@@ -327,79 +369,123 @@ describe("catalog renderers", () => {
     }
     const full = fitting(1_048_576)
     const line = /Breakdown +Weights 36 GB · 1M context 7\.1 GB · Overhead 2\.3 GB\n/
-    expect(renderCatalogDetail({ model: full, models: [full] })).toMatch(line)
-    expect(renderModelDetail({ model: full, models: [full], hardware: Option.none(), drafters: { _tag: "NotApplicable" }, hidden: false })).toMatch(line)
+    expect(renderModelDetail({ model: full, models: [full], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false })).toMatch(line)
     const reduced = fitting(262_144)
-    expect(renderCatalogDetail({ model: reduced, models: [reduced] })).toContain("256K context 7.1 GB · Overhead 2.3 GB (full 1M doesn’t fit)")
+    expect(renderModelDetail({ model: reduced, models: [reduced], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false }))
+      .toContain("256K context 7.1 GB · Overhead 2.3 GB (full 1M doesn’t fit)")
+  })
+
+  it("shows every quant of a catalog model, and where the chosen one's bytes are and its speed at each depth", () => {
+    const small = makeCatalogModel()
+    const large = makeCatalogModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q8_K_XL.gguf"), storageBytes: small.storageBytes * 2 })
+    const lines = renderModelDetail({ model: small, models: [small, large], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false }).split("\n")
+    const placement = lines.indexOf("Placement - Fits in GPU")
+    expect(lines.slice(placement, placement + 8)).toEqual([
+      "Placement - Fits in GPU",
+      "  GPU  19.3 GB",
+      "  RAM  2.1 GB",
+      "",
+      "Estimated decode speed",
+      "  25K context           ~28 tok/s",
+      "  32K context (served)  ~24 tok/s",
+      "",
+    ])
+    const quants = lines.indexOf("Quants")
+    expect(lines[quants + 1]).toMatch(/^QUANT\s+SIZE\s+SPEED\s+CONTEXT\s+PLACEMENT\s+MODEL ID$/)
+    expect(lines[quants + 2]).toMatch(/^4-bit unsloth UD-Q4_K_XL \*\s+17\.2 GB\s+~24 tok\/s\s+32K\s+Fits in GPU\s+hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q4_K_XL\.gguf$/)
+    expect(lines[quants + 3]).toMatch(/hf:unsloth\/Qwen-Test-GGUF\/Qwen-Test-UD-Q8_K_XL\.gguf$/)
   })
 
   it("prints the search command for other versions in catalog details", () => {
     const model = makeCatalogModel()
-    expect(renderCatalogDetail({ model, models: [model] }).trimEnd().split("\n").at(-1))
-      .toBe("Other versions: magnitude catalog search \"Qwen Test\"")
+    expect(renderModelDetail({ model, models: [model], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false }).trimEnd().split("\n").at(-1))
+      .toBe("Other versions: magnitude models search \"Qwen Test\"")
+  })
+})
+
+describe("placement wording", () => {
+  it("says a model on a machine without a GPU in use is held in RAM", () => {
+    const sections = fitDetailSections(Option.some(fitsAssessment()), "System")
+    expect(sections).toContain("Placement - Fits in RAM")
+    expect(sections.join("\n")).toMatch(/RAM\s+\S/)
+    expect(sections.join("\n")).not.toMatch(/GPU/)
   })
 })
 
 describe("Hugging Face search", () => {
-  it("lists repositories with the catalog model each is a variant of", () => {
-    const output = renderSearch({ query: "qwen test", response: makeSearchResponse(), models: [makeCatalogModel()] })
+  it("lists repositories with their base model and how their recommended quant runs here, and those not checked in time apart", () => {
+    const output = renderSearch({ query: "qwen test", response: makeSearchResponse(), memory: "Device" })
     expect(output).toBe([
       "Hugging Face models matching \"qwen test\"",
       "",
-      "MODEL                  UPLOADER   VARIANT OF  DOWNLOADS  REPOSITORY",
-      "Qwen Test Uncensored   HauhauCS   Qwen Test   48K        HauhauCS/Qwen-Test-Uncensored-GGUF",
-      "Qwen Test abliterated  huihui-ai  —           912        huihui-ai/Qwen-Test-abliterated-GGUF",
+      "MODEL                 BASE MODEL                  QUANT                  SIZE     SPEED      PLACEMENT    DOWNLOADS  REPOSITORY",
+      "Qwen Test Uncensored  Finetune of Qwen/Qwen-Test  4-bit HauhauCS Q4_K_P  23.4 GB  ~24 tok/s  Fits in GPU  48K        HauhauCS/Qwen-Test-Uncensored-GGUF",
       "",
-      "Inspect one: magnitude catalog inspect <repository>",
+      "Not checked in time",
+      "",
+      "MODEL                  BASE MODEL  DOWNLOADS  REPOSITORY",
+      "Qwen Test abliterated  —           912        huihui-ai/Qwen-Test-abliterated-GGUF",
+      "",
+      "See every quant: magnitude models show <repository>",
       "",
     ].join("\n"))
   })
 
   it("labels a repository whose files need access on Hugging Face", () => {
     const [first, ...rest] = makeSearchResponse().results
-    const output = renderSearch({ query: "qwen test", response: makeSearchResponse({ results: [{ ...first!, gated: true }, ...rest] }), models: [makeCatalogModel()] })
+    const output = renderSearch({ query: "qwen test", response: makeSearchResponse({ results: [{ ...first!, gated: true }, ...rest] }), memory: "Device" })
     expect(output).toContain("Qwen Test Uncensored · Requires access on Hugging Face")
   })
 
   it("lists results of architectures Magnitude doesn't run apart, with why", () => {
     const response = makeSearchResponse({ results: [...makeSearchResponse().results, makeUnsupportedSearchResult()] })
-    const output = renderSearch({ query: "qwen test", response, models: [makeCatalogModel()] })
+    const output = renderSearch({ query: "qwen test", response, memory: "Device" })
     expect(output).toContain([
       "Can't run in Magnitude",
       "",
-      "MODEL              REASON                               REPOSITORY",
-      "DeepSeek V4 Flash  Magnitude doesn't run deepseek4 yet  unsloth/DeepSeek-V4-Flash-GGUF",
+      "MODEL              ARCHITECTURE  REASON                               REPOSITORY",
+      "DeepSeek V4 Flash  deepseek4     Magnitude doesn't run deepseek4 yet  unsloth/DeepSeek-V4-Flash-GGUF",
     ].join("\n"))
     expect(output.split("Can't run in Magnitude")[0]).not.toContain("DeepSeek")
-    const only = renderSearch({ query: "deepseek", response: makeSearchResponse({ results: [makeUnsupportedSearchResult()] }), models: [] })
+    const only = renderSearch({ query: "deepseek", response: makeSearchResponse({ results: [makeUnsupportedSearchResult()] }), memory: "Device" })
     expect(only).toContain("No Hugging Face models that run in Magnitude match \"deepseek\".")
-    expect(only).not.toContain("Inspect one")
+    expect(only).not.toContain("See every quant")
   })
 })
 
 describe("candidate inspection", () => {
   it("prints the repository step with verdicts, drafters, and the download command", () => {
-    const output = renderInspection({ inspection: makeInspection(), drafters: makeDrafterCandidates(), models: [makeCatalogModel()] })
+    const output = renderInspection({ inspection: makeInspection(), drafters: makeDrafterCandidates(), models: [makeCatalogModel()], memory: "Device" })
     const lines = output.split("\n")
-    expect(lines.slice(0, 9)).toEqual([
+    expect(lines.slice(0, 22)).toEqual([
       "Qwen Test Uncensored",
       "Variant of Qwen Test · apache-2.0 · pinned to 4f1c2e9",
+      `https://huggingface.co/${TEST_REPOSITORY}`,
       "",
-      "VERSION  SIZE     ON THIS COMPUTER",
-      "Q8_K_P   43.6 GB  Too large",
-      "Q6_K_P   30.6 GB  Fits · already on this computer",
-      "Q4_K_P   23.4 GB  Fits (recommended)",
-      "Q2_K_P   15 GB    Unsupported: Q2_K weights",
+      "VERSION  BITS   SIZE     SPEED        CONTEXT  PLACEMENT    ON THIS COMPUTER",
+      "Q2_K_P   2-bit  15 GB    Can't run    —        —            Unsupported: Q2_K weights",
+      "Q4_K_P   4-bit  23.4 GB  ~24 tok/s    32K      Fits in GPU  Fits (recommended)",
+      "Q6_K_P   6-bit  30.6 GB  ~24 tok/s    32K      Fits in GPU  Fits · already on this computer",
+      "Q8_K_P   8-bit  43.6 GB  Doesn't fit  —        —            Too large",
       "",
+      "How Q4_K_P runs on this computer",
+      "",
+      "Placement - Fits in GPU",
+      "  GPU  19.3 GB",
+      "  RAM  2.1 GB",
+      "",
+      "Estimated decode speed",
+      "  25K context           ~28 tok/s",
+      "  32K context (served)  ~24 tok/s",
+      "",
+      expect.stringMatching(/^DRAFTER\s+SIZE\s+VERDICT\s+NOTE\s+USE$/),
+      expect.stringMatching(/^ {2}HauhauCS\/Qwen-Test-Uncensored-GGUF\/dflash\.gguf\s+1\.2 GB\s+Can't be used: Its drafter wasn't built for this model\s+In this repository\s+/),
     ])
-    expect(lines[9]).toMatch(/^DRAFTER\s+SIZE\s+VERDICT\s+NOTE\s+USE$/)
-    expect(lines[10]).toContain("Can't be used: Its drafter wasn't built for this model")
-    expect(lines[10]).toMatch(/^ {2}HauhauCS\/Qwen-Test-Uncensored-GGUF\/dflash\.gguf\s+1\.2 GB\s+Can't be used.*\s+In this repository\s+/)
-    expect(lines[11]).toMatch(/^\* Magnitude DFlash for Qwen Test\s+900 MB\s+Works · DFlash\s+Recommended · Trained for Qwen Test\s+qwen-test:gguf:q4$/)
-    expect(lines[12]).toMatch(/^ {2}MTP heads\s+Included\s+Works · MTP\s+Built into this model\s+built-in$/)
-    expect(lines[13]).toMatch(/^ {2}None\s+—\s+—\s+Run without a drafter\s+none$/)
+    expect(lines[22]).toMatch(/^\* Magnitude DFlash for Qwen Test\s+900 MB\s+Works · DFlash\s+Recommended · Trained for Qwen Test\s+magnitudedev\/Qwen3\.5-9B-DFlash-GGUF\/Qwen3\.5-9B-DFlash\.gguf$/)
+    expect(lines[23]).toMatch(/^ {2}MTP heads\s+Included\s+Works · MTP\s+Built into this model\s+built-in$/)
+    expect(lines[24]).toMatch(/^ {2}None\s+—\s+—\s+Run without a drafter\s+none$/)
     expect(lines.at(-3)).toBe("Download size: 24.3 GB (model 23.4 GB + drafter 900 MB)")
-    expect(lines.at(-2)).toBe(`Download: magnitude catalog pull ${TEST_REPOSITORY}:Q4_K_P`)
+    expect(lines.at(-2)).toBe(`Download: magnitude models pull ${TEST_REPOSITORY}:Q4_K_P`)
   })
 
   it("totals the download with the projector and the preselected drafter, omitting what is already here", () => {
@@ -420,9 +506,9 @@ describe("candidate inspection", () => {
 
   it("uses a selected version for the drafter list and hint", () => {
     const inspection = makeInspection({ selectedVersion: Option.some("Q6_K_P") })
-    const output = renderInspection({ inspection, drafters: [], models: [] })
+    const output = renderInspection({ inspection, drafters: [], models: [], memory: "Device" })
     expect(output).toContain("Fits (selected) · already on this computer")
-    expect(output.trimEnd().split("\n").at(-1)).toBe(`Download: magnitude catalog pull ${TEST_REPOSITORY}:Q6_K_P`)
+    expect(output.trimEnd().split("\n").at(-1)).toBe(`Download: magnitude models pull ${TEST_REPOSITORY}:Q6_K_P`)
   })
 
   it("explains an unsupported architecture instead of listing versions", () => {
@@ -430,6 +516,7 @@ describe("candidate inspection", () => {
       inspection: makeInspection({ versions: [], unsupportedArchitecture: Option.some([{ _tag: "Architecture", architecture: "deepseek4" }]) }),
       drafters: [],
       models: [],
+      memory: "Device",
     })
     expect(output).toContain("Magnitude can't run this model: No kernels for the deepseek4 architecture.")
     expect(output).not.toContain("VERSION")
@@ -440,9 +527,9 @@ describe("candidate inspection", () => {
     const tooLarge = makeInspection({
       versions: makeInspection().versions.map((version) => ({ ...version, recommended: false, assessment: Option.some(doesNotFitAssessment()) })),
     })
-    expect(renderInspection({ inspection: tooLarge, drafters: [], models: [] })).toContain("No version of this model runs on this computer. Every version is too large for this machine.")
+    expect(renderInspection({ inspection: tooLarge, drafters: [], models: [], memory: "Device" })).toContain("No version of this model runs on this computer. Every version is too large for this machine.")
     const nothingRuns = makeInspection({ versions: [makeInspection().versions[0]!, makeInspection().versions[3]!] })
-    expect(renderInspection({ inspection: nothingRuns, drafters: [], models: [] })).toContain(
+    expect(renderInspection({ inspection: nothingRuns, drafters: [], models: [], memory: "Device" })).toContain(
       "No version of this model runs on this computer. Some versions are too large for this machine, and Magnitude can't run the others: Uses Q2_K weights, which Magnitude doesn't support yet.",
     )
   })
@@ -462,7 +549,6 @@ describe("candidate inspection", () => {
 
 describe("pull and model mutations", () => {
   const added = (outcome: "Started" | "AlreadyOnThisComputer", drafter = Option.some(makeDrafterCandidate())) => ({
-    _tag: "Custom" as const,
     modelId: ADDED_MODEL_ID,
     version: "Q4_K_P",
     drafter,
@@ -475,7 +561,7 @@ describe("pull and model mutations", () => {
       `Downloading ${TEST_REPOSITORY}:Q4_K_P (the recommended version).`,
       "Drafter: Magnitude DFlash for Qwen Test",
       `Model ID: ${ADDED_MODEL_ID}`,
-      `Check progress: magnitude models status ${ADDED_MODEL_ID}`,
+      `Check progress: magnitude models show ${ADDED_MODEL_ID}`,
       "",
     ].join("\n"))
   })
@@ -491,21 +577,22 @@ describe("pull and model mutations", () => {
   })
 
   it("says whether a pull downloads, resumes, or updates a model", () => {
-    const modelId = CatalogFormModelIdSchema.make("qwen-test:gguf:q4")
-    expect(renderPull({ _tag: "Catalog", modelId, outcome: "AlreadyCurrent" })).toBe(`${modelId} is already installed and up to date.\n`)
-    expect(renderPull({ _tag: "Catalog", modelId, outcome: "Installing" }))
-      .toBe(`Downloading ${modelId}.\nCheck progress: magnitude models status ${modelId}\n`)
-    expect(renderPull({ _tag: "Catalog", modelId, outcome: "Updating" }))
-      .toBe(`Updating ${modelId}.\nCheck progress: magnitude models status ${modelId}\n`)
-    expect(renderPull({ _tag: "Custom", modelId: ADDED_MODEL_ID, outcome: "Installing" }))
-      .toBe(`Downloading ${ADDED_MODEL_ID}.\nCheck progress: magnitude models status ${ADDED_MODEL_ID}\n`)
-    expect(renderPull({ _tag: "Custom", modelId: ADDED_MODEL_ID, outcome: "DownloadingDrafter" }))
+    const modelId = makeCatalogModel().modelId
+    expect(renderPull({ _tag: "Model", modelId, outcome: "AlreadyCurrent" })).toBe(`${modelId} is already installed and up to date.\n`)
+    expect(renderPull({ _tag: "Model", modelId, outcome: "Installing" }))
+      .toBe(`Downloading ${modelId}.\nCheck progress: magnitude models show ${modelId}\n`)
+    expect(renderPull({ _tag: "Model", modelId, outcome: "Updating" }))
+      .toBe(`Updating ${modelId}.\nCheck progress: magnitude models show ${modelId}\n`)
+    expect(renderPull({ _tag: "Model", modelId: ADDED_MODEL_ID, outcome: "Installing" }))
+      .toBe(`Downloading ${ADDED_MODEL_ID}.\nCheck progress: magnitude models show ${ADDED_MODEL_ID}\n`)
+    expect(renderPull({ _tag: "Model", modelId: ADDED_MODEL_ID, outcome: "DownloadingDrafter" }))
       .toContain(`Downloading the drafter for ${ADDED_MODEL_ID}.`)
-    expect(renderPull({ _tag: "Custom", modelId: ADDED_MODEL_ID, outcome: "AlreadyCurrent" })).toBe(`${ADDED_MODEL_ID} is up to date.\n`)
+    expect(renderPull({ _tag: "Model", modelId: ADDED_MODEL_ID, outcome: "AlreadyCurrent" }))
+      .toBe(`${ADDED_MODEL_ID} is already installed and up to date.\n`)
   })
 
   it("renders drafter and removal acknowledgements", () => {
-    const modelId = CustomFormModelIdSchema.make("local:my-finetune-q4_k_m:bbbbbbbbbbbb")
+    const modelId = LocalFormModelIdSchema.make("local:my-finetune-q4_k_m:bbbbbbbbbbbb")
     expect(renderSetDrafter({ modelId, drafter: Option.none(), drafterDownloadStarted: false })).toBe(`Turned off the drafter for ${modelId}.\n`)
     expect(renderSetDrafter({ modelId, drafter: Option.none(), drafterDownloadStarted: false }, "Auto"))
       .toBe(`No drafter is known to work with ${modelId}, so it runs without one.\n`)
@@ -516,7 +603,7 @@ describe("pull and model mutations", () => {
     expect(renderRemoval(ADDED_MODEL_ID, Option.some("delete")))
       .toContain("Magnitude deleted only its own copy")
     expect(renderSetDrafter({ modelId, drafter: Option.some(makeDrafterCandidate()), drafterDownloadStarted: true }))
-      .toContain(`Downloading the drafter.\nCheck progress: magnitude models status ${modelId}`)
+      .toContain(`Downloading the drafter.\nCheck progress: magnitude models show ${modelId}`)
     const onDisk = renderSetDrafter({ modelId, drafter: Option.some(makeDrafterCandidate({ onThisComputer: false })), drafterDownloadStarted: false })
     expect(onDisk).toBe(`Drafter for ${modelId}: ${makeDrafterCandidate().name}.\n`)
     expect(onDisk).not.toContain("Downloading")
@@ -533,6 +620,7 @@ describe("pull and model mutations", () => {
       revision: Option.none(),
       version: Option.none(),
       drafter: { _tag: "Auto" },
+      context: Option.none(),
       force: false,
     })
     expect(result).toMatchObject({ _tag: "Right", right: { _tag: "HuggingFace", versionRequested: false } })
@@ -546,12 +634,12 @@ describe("pull and model mutations", () => {
     const reference = `${TEST_REPOSITORY}:Q8_0`
     const tooLarge = fakeClient({
       addHuggingFaceModel: () => Effect.fail(new ModelVersionNotRunnable({
-        reference, version: "Q8_0", verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 },
+        reference, version: "Q8_0", verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3, tightFitContextTokens: Option.none() },
       })),
     })
     const refused = await run(pull(tooLarge.client, reference, pullReference(reference), drafterArgument("auto")))
     expect(refused._tag === "Left" && (refused.left as { message: string }).message).toBe(
-      `Q8_0 needs 6.5 GB more memory than this computer can provide. Download it anyway with: magnitude catalog pull ${reference} --force`,
+      `Q8_0 needs 6.5 GB more memory than this computer can provide. Download it anyway with: magnitude models pull ${reference} --force`,
     )
     const unsupported = fakeClient({
       addHuggingFaceModel: () => Effect.fail(new ModelVersionNotRunnable({
@@ -564,24 +652,57 @@ describe("pull and model mutations", () => {
       .toBe("Magnitude can't run Q2_K: Uses Q2_K weights, which Magnitude doesn't support yet.")
   })
 
-  it("keeps catalog pull on the catalog sync", async () => {
-    const { client, models } = fakeClient({ syncLocalModel: () => Effect.succeed({ outcome: "Installing" }) })
+  it("keeps models pull of an Explore model on sync", async () => {
+    const model = makeCatalogModel({ legacyAliases: ["qwen-test:gguf:q4"] })
+    const { client, models } = fakeClient({
+      getCatalog: () => Effect.succeed(catalogState([model])),
+      syncLocalModel: () => Effect.succeed({ outcome: "Installing" }),
+    })
     const result = await run(pull(client, "qwen-test:gguf:q4", pullReference("qwen-test:gguf:q4"), drafterArgument("auto")))
-    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: "qwen-test:gguf:q4" })
-    expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Catalog", outcome: "Installing" } })
+    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: model.modelId, context: Option.none() })
+    expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: model.modelId, outcome: "Installing" } })
   })
 
-  it("passes on the service's refusal of a catalog model that doesn't fit, which can't be forced", async () => {
-    const modelId = "qwen-test:gguf:q4"
+  it("resolves an Explore group slug in models pull to the chosen quant just like models show", async () => {
+    const model = makeCatalogModel()
+    const { client, models } = fakeClient({
+      getCatalog: () => Effect.succeed(catalogState([model])),
+      getRecommendations: () => Effect.succeed({
+        models: [{
+          base: "lfm3-1.7b" as never,
+          developer: { id: "liquid" as never, name: "Liquid AI", country: "US" as never },
+          chosen: Option.some(model.modelId),
+          rungs: [model.modelId],
+          meetsTarget: true,
+        }],
+        families: [],
+        rungs: 1,
+        measured: 1,
+      }),
+      syncLocalModel: () => Effect.succeed({ outcome: "Installing" }),
+    })
+    const result = await run(pull(client, "lfm3-1.7b", pullReference("lfm3-1.7b"), drafterArgument("auto")))
+    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: model.modelId, context: Option.none() })
+    expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: model.modelId, outcome: "Installing" } })
+
+    const unknown = await run(pull(client, "owner", pullReference("owner"), drafterArgument("auto")))
+    expect(unknown._tag === "Left" && (unknown.left as { message: string }).message).toBe(
+      "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: owner",
+    )
+  })
+
+  it("passes on the service's refusal of a model that doesn't fit, which can't be forced", async () => {
+    const model = makeCatalogModel()
     const { client } = fakeClient({
+      getCatalog: () => Effect.succeed(catalogState([model])),
       syncLocalModel: () => Effect.fail(new ModelVersionNotRunnable({
-        reference: modelId, version: modelId, verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 },
+        reference: model.modelId, version: model.modelId, verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3, tightFitContextTokens: Option.none() },
       })),
     })
-    const refused = await run(pull(client, modelId, pullReference(modelId), drafterArgument("auto")))
+    const refused = await run(pull(client, model.modelId, pullReference(model.modelId), drafterArgument("auto")))
     expect(refused._tag === "Left" && refused.left).toBeInstanceOf(ModelVersionNotRunnable)
     expect(refused._tag === "Left" && renderCommandError(refused.left, false))
-      .toBe(`${modelId} needs 6.5 GB more memory than this computer can provide.\n`)
+      .toBe(`${model.modelId} needs 6.5 GB more memory than this computer can provide.\n`)
   })
 
   it("resolves a drafter reference against the chosen version before adding", async () => {
@@ -591,13 +712,13 @@ describe("pull and model mutations", () => {
       label: "mtp.gguf",
     })
     const { client, models } = fakeClient({
-      inspectModelCandidate: () => Effect.succeed(makeInspection({ selectedVersion: Option.some("Q6_K_P") })),
+      streamModelCandidateInspection: inspected(makeInspection({ selectedVersion: Option.some("Q6_K_P") })),
       listDrafterCandidates: () => Effect.succeed({ candidates: [makeDrafterCandidate(), other], entered: Option.none() }),
       addHuggingFaceModel: () => Effect.succeed(added("Started", Option.some(other))),
     })
     const input = `${TEST_REPOSITORY}:Q6_K_P`
     await run(pull(client, input, pullReference(input), drafterArgument("../drafters/mtp.gguf")))
-    expect(models.inspectModelCandidate).toHaveBeenCalledWith({ reference: input })
+    expect(models.streamModelCandidateInspection).toHaveBeenCalledWith({ reference: input })
     expect(models.listDrafterCandidates).toHaveBeenCalledWith({
       target: {
         _tag: "Candidate",
@@ -611,13 +732,14 @@ describe("pull and model mutations", () => {
       revision: Option.some(TEST_COMMIT),
       version: Option.some("Q6_K_P"),
       drafter: { _tag: "Reference", reference: { _tag: "Local", path: "/drafters/mtp.gguf" } },
+      context: Option.none(),
       force: false,
     })
   })
 
   it("resolves the version a Hugging Face file link names", async () => {
     const { client, models } = fakeClient({
-      inspectModelCandidate: () => Effect.succeed(makeInspection({ selectedVersion: Option.some("Q4_K_P") })),
+      streamModelCandidateInspection: inspected(makeInspection({ selectedVersion: Option.some("Q4_K_P") })),
       addHuggingFaceModel: () => Effect.succeed(added("Started")),
     })
     const link = `https://huggingface.co/${TEST_REPOSITORY}/blob/main/Qwen-Test-Q4_K_P.gguf`
@@ -627,6 +749,26 @@ describe("pull and model mutations", () => {
       revision: Option.some(TEST_COMMIT),
       version: Option.some("Q4_K_P"),
       drafter: { _tag: "None" },
+      context: Option.none(),
+      force: false,
+    })
+    expect(result).toMatchObject({ _tag: "Right", right: { versionRequested: true } })
+  })
+
+  it("adds a Hugging Face model by the ID search gives it, before it is on this computer", async () => {
+    const { client, models } = fakeClient({
+      getCatalog: () => Effect.succeed(catalogState()),
+      streamModelCandidateInspection: inspected(makeInspection({ selectedVersion: Option.some("Q4_K_P") })),
+      addHuggingFaceModel: () => Effect.succeed(added("Started")),
+    })
+    const result = await run(pull(client, ADDED_MODEL_ID, pullReference(ADDED_MODEL_ID), drafterArgument("none")))
+    expect(models.streamModelCandidateInspection).toHaveBeenCalledWith({ reference: `${TEST_REPOSITORY}/Qwen-Test-Q4_K_P.gguf` })
+    expect(models.addHuggingFaceModel).toHaveBeenCalledWith({
+      repository: TEST_REPOSITORY,
+      revision: Option.some(TEST_COMMIT),
+      version: Option.some("Q4_K_P"),
+      drafter: { _tag: "None" },
+      context: Option.none(),
       force: false,
     })
     expect(result).toMatchObject({ _tag: "Right", right: { versionRequested: true } })
@@ -665,23 +807,23 @@ describe("pull and model mutations", () => {
     })
   })
 
-  it("sets a catalog drafter without a lookup", async () => {
-    const { client, models } = fakeClient({ setModelDrafter: () => Effect.succeed({ drafter: Option.some(makeDrafterCandidate()) }) })
-    await run(setDrafter(client, FOUND_MODEL_ID, drafterArgument("qwen-test:gguf:q4")))
+  it("sets a built-in drafter without a lookup", async () => {
+    const { client, models } = fakeClient({ setModelDrafter: () => Effect.succeed({ drafter: Option.some(makeDrafterCandidate({ reference: { _tag: "Embedded" } })) }) })
+    await run(setDrafter(client, FOUND_MODEL_ID, drafterArgument("built-in")))
     expect(models.setModelDrafter).toHaveBeenCalledWith({
       modelId: FOUND_MODEL_ID,
-      drafter: { _tag: "Reference", reference: { _tag: "Catalog", modelId: "qwen-test:gguf:q4" } },
+      drafter: { _tag: "Reference", reference: { _tag: "Embedded" } },
     })
   })
 })
 
-describe("model status", () => {
+describe("models list and show", () => {
   it("keeps acquisition and residency in model status", () => {
     const downloading = makeAcquiringModel({
       _tag: "Installing",
       progress: { stage: "downloading", completedBytes: 50, totalBytes: 100, bytesPerSecond: Option.none() },
     })
-    const output = renderModelsStatus(statusView({ models: [downloading, makeInstalledCatalogModel({ modelId: CatalogFormModelIdSchema.make("other:gguf:q8") })] }))
+    const output = renderModelsList(statusView({ models: [downloading, makeInstalledCatalogModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:unsloth/other-GGUF/other-Q8.gguf") })] }))
     expect(output).toContain("Downloading 50%")
     expect(output).toContain("Unloaded")
     expect(output).toContain(downloading.modelId)
@@ -691,54 +833,54 @@ describe("model status", () => {
     const installed = makeInstalledCatalogModel()
     if (installed.servingState._tag !== "Assessed") throw new Error("Expected an assessed fixture")
     const tooLarge = { ...installed, servingState: { ...installed.servingState, assessment: { ...doesNotFitAssessment(), totalRequiredBytes: 11.8e9 } } } as typeof installed
-    const row = renderModelsStatus(statusView({ models: [tooLarge] })).split("\n").find((line) => line.includes(tooLarge.modelId))
-    expect(row).toMatch(/11\.8 GB at 32K\s+—\s+Doesn't fit - needs 8\.6 GB more, even at 32K/)
-    const detail = renderModelDetail({ model: tooLarge, models: [tooLarge], drafters: { _tag: "NotApplicable" }, hidden: false })
+    const row = renderModelsList(statusView({ models: [tooLarge] })).split("\n").find((line) => line.includes(tooLarge.modelId))
+    expect(row).toMatch(/Doesn't fit\s+—\s+Magnitude\s+Doesn't fit - needs 8\.6 GB more, even at 32K/)
+    const detail = renderModelDetail({ model: tooLarge, models: [tooLarge], hardware: makeHardware(), drafters: { _tag: "NotApplicable" }, hidden: false })
     expect(detail).toMatch(/Fit\s+Doesn't fit - needs 8\.6 GB more, even at 32K/)
     expect(detail).toMatch(/Memory\s+11\.8 GB at 32K/)
     expect(detail).not.toMatch(/Context\s/)
   })
 
   it("lists every visible custom model with its source and a footer for what can't run", () => {
-    const output = renderModelsStatus(statusView({
+    const output = renderModelsList(statusView({
       models: [makeCatalogModel(), makeFoundModel(), makeAddedModel(), makeFolderModel()],
       unsupported: [makeUnsupportedLocalModel(), makeUnsupportedLocalModel({ displayName: "Other" })],
-      hidden: [makeFoundModel({ modelId: CustomFormModelIdSchema.make("hf:a/b/c.gguf") })],
+      hidden: [makeFoundModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:a/b/c.gguf") })],
     }))
-    expect(output).toMatch(/MODEL\s+SOURCE\s+VARIANT OF\s+DRAFTER\s+MEMORY\s+CONTEXT\s+STATUS\s+MODEL ID/)
+    expect(output).toMatch(/MODEL\s+QUANT\s+SIZE\s+SPEED\s+CONTEXT\s+SOURCE\s+STATUS\s+MODEL ID/)
     expect(output).not.toMatch(/qwen-test:gguf:q4$/m)
-    expect(output).toContain("Qwen Test (qwen-test:gguf:q4)")
-    expect(output).toContain("Hugging Face cache")
-    expect(output.split("\n").find((line) => line.includes(makeFolderModel().modelId))).toMatch(/\smodels\s/)
+    expect(output).toContain("HF cache")
+    expect(output.split("\n").find((line) => line.includes(makeFolderModel().modelId))).toMatch(/\sfolder\s/)
     expect(output).toContain("Unavailable - The file was moved or deleted")
     expect(output).not.toContain("hf:a/b/c.gguf")
-    expect(output.trimEnd().split("\n").slice(-3)).toEqual([
+    expect(output.trimEnd().split("\n").slice(-4)).toEqual([
       "2 other models on this computer can't run in Magnitude.",
       "1 hidden model.",
-      "List them: magnitude models status --all",
+      "List them: magnitude models list --all",
+      "Assessment: Complete - 1 of 1 model assessed",
     ])
   })
 
-  it("reports a projector a found catalog target lacks as image input, never as an update, with the command that downloads only it", () => {
-    const lacking = makeInstalledCatalogModel({ missingComponents: [{ component: "Projector", downloadBytes: 1_034_945_421 }] })
-    const command = `magnitude catalog pull ${lacking.modelId} --only projector`
-    const list = renderModelsStatus(statusView({ models: [lacking] }))
+  it("reports a projector a found target lacks as image input, never as an update, with the command that downloads only it", () => {
+    const lacking = makeInstalledCatalogModel({ missingProjectorBytes: Option.some(1_034_945_421) })
+    const command = `magnitude models pull ${lacking.modelId} --only projector`
+    const list = renderModelsList(statusView({ models: [lacking] }))
     expect(list).not.toContain("Update available")
-    expect(list).toContain(`Image input for Qwen Test (Q4) isn't downloaded (1.03 GB): ${command}`)
-    const detail = renderModelDetail({ model: lacking, models: [lacking], hardware: Option.none(), drafters: { _tag:"NotApplicable" }, hidden: false })
+    expect(list).toContain(`Image input for Qwen Test (UD-Q4_K_XL) isn't downloaded (1.03 GB): ${command}`)
+    const detail = renderModelDetail({ model: lacking, models: [lacking], hardware: makeHardware(), drafters: { _tag:"NotApplicable" }, hidden: false })
     expect(detail).toMatch(new RegExp(`Image input\\s+Not downloaded \\(1\\.03 GB\\) - ${command}`))
     expect(detail).toMatch(/Installation\s+Installed/)
     expect(detail).not.toMatch(/Update\s+Available/)
     const downloading = makeInstalledCatalogModel({
-      missingComponents: lacking.missingComponents,
+      missingProjectorBytes: lacking.missingProjectorBytes,
       acquisitionState: { ...lacking.acquisitionState, _tag: "Optimizing", progress: { stage: "preparing", completed: 0, total: 0, device: Option.none() } } as never,
     })
-    expect(renderModelDetail({ model: downloading, models: [], hardware: Option.none(), drafters: { _tag:"NotApplicable" }, hidden: false })).not.toContain("Image input")
+    expect(renderModelDetail({ model: downloading, models: [], hardware: makeHardware(), drafters: { _tag:"NotApplicable" }, hidden: false })).not.toContain("Image input")
   })
 
   it("lists unsupported models with reasons and hidden models under --all", () => {
-    const hiddenId = CustomFormModelIdSchema.make("hf:a/b/c.gguf")
-    const output = renderModelsStatus(statusView({
+    const hiddenId = HuggingFaceFormModelIdSchema.make("hf:a/b/c.gguf")
+    const output = renderModelsList(statusView({
       models: [makeFoundModel()],
       unsupported: [makeUnsupportedLocalModel()],
       hidden: [makeFoundModel({ modelId: hiddenId })],
@@ -752,14 +894,14 @@ describe("model status", () => {
 
   it("lists a hidden catalog model found in an external location under --all", () => {
     const hidden = makeInstalledCatalogModel()
-    const output = renderModelsStatus(statusView({ hidden: [hidden], all: true }))
+    const output = renderModelsList(statusView({ hidden: [hidden], all: true }))
     expect(output).toMatch(new RegExp(`Hidden\\s+${hidden.modelId}`))
-    expect(encode(modelsStatusJson, statusView({ hidden: [hidden] }))).toMatchObject({ hidden: [{ modelId: hidden.modelId }] })
+    expect(encode(modelsListJson, statusView({ hidden: [hidden] }))).toMatchObject({ hidden: [{ modelId: hidden.modelId }] })
   })
 
   it("renders explicit empty states", () => {
-    expect(renderModelsStatus(statusView())).toBe("No local models are on this computer.\n")
-    expect(renderModelsStatus(statusView({ unsupported: [makeUnsupportedLocalModel()] })))
+    expect(renderModelsList(statusView())).toBe("No local models are on this computer.\nFind one: magnitude models recommend\n\nAssessment: Complete - 1 of 1 model assessed\n")
+    expect(renderModelsList(statusView({ unsupported: [makeUnsupportedLocalModel()] })))
       .toContain("1 other model on this computer can't run in Magnitude.")
   })
 
@@ -768,10 +910,10 @@ describe("model status", () => {
     const output = renderModelDetail({
       model,
       models: [makeCatalogModel(), model],
-      hardware: Option.none(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false,
+      hardware: makeHardware(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false,
     })
     expect(output).toContain(`Source        Hugging Face · ${TEST_REPOSITORY}`)
-    expect(output).toContain("Variant of    Qwen Test (qwen-test:gguf:q4)")
+    expect(output).toContain("Variant of    Qwen Test (qwen-test)")
     expect(output).toMatch(/^ {2}Drafter {7}Magnitude DFlash for Qwen Test$/m)
     expect(output).toMatch(/^DRAFTER\s+SIZE\s+VERDICT\s+NOTE\s+USE$/m)
     expect(output).toMatch(/\* Magnitude DFlash for Qwen Test/)
@@ -796,7 +938,7 @@ describe("model status", () => {
         lineage: "None", verdict, onThisComputer: true, method: Option.some({ _tag: "DSpark" }),
       }),
     ]
-    const output = renderModelDetail({ model, models: [model], hardware: Option.none(), drafters: { _tag:"Listed", candidates }, hidden: false })
+    const output = renderModelDetail({ model, models: [model], hardware: makeHardware(), drafters: { _tag:"Listed", candidates }, hidden: false })
     expect(output).toMatch(/^\* hand-dspark\.gguf\s+5 MB, no download\s+Works · DSpark\s+.*\/drafters\/hand-dspark\.gguf$/m)
     expect(output).toMatch(/^ {2}Magnitude DFlash for Qwen Test\s/m)
   })
@@ -805,26 +947,131 @@ describe("model status", () => {
     const output = renderModelDetail({
       model: makeFoundModel(),
       models: [],
-      hardware: Option.none(), drafters: { _tag:"Unavailable", message: "Hugging Face is unreachable" }, hidden: false,
+      hardware: makeHardware(), drafters: { _tag:"Unavailable", message: "Hugging Face is unreachable" }, hidden: false,
     })
     expect(output).toContain("Drafter     None · Faster with a drafter · Add (900 MB)")
     expect(output).toContain("Drafter choices are unavailable: Hugging Face is unreachable")
     expect(output).toContain("Files       On this computer, managed outside Magnitude")
   })
 
+  it("renders exactly one Drafter row on installed models when withheld or drafting with MTP", () => {
+    const baseServing = makeAddedModel().servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>
+    const withheld = renderModelDetail({
+      model: makeAddedModel({
+        drafter: Option.none(),
+        drafterWithheld: true,
+        servingState: { ...baseServing, speculativeMethod: Option.none() },
+      }),
+      models: [],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })
+    const withheldDrafterLines = withheld.split("\n").filter((line) => /^\s*Drafter\s/.test(line))
+    expect(withheldDrafterLines).toHaveLength(1)
+    expect(withheldDrafterLines[0]).toContain("Off - this model fits this computer only without it")
+
+    const withMtp = renderModelDetail({
+      model: makeAddedModel({
+        drafter: Option.some({
+          reference: { _tag: "Embedded" },
+          name: "MTP heads",
+          label: "Built into this model",
+          sizeBytes: 0,
+          verdict: { _tag: "Bound", method: { _tag: "Mtp" }, memoryBytes: 0 },
+          availability: { _tag: "Present" },
+          updateAvailable: false,
+        }),
+        drafterWithheld: false,
+        servingState: { ...baseServing, speculativeMethod: Option.some({ _tag: "Mtp" }) },
+      }),
+      models: [],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })
+    const mtpDrafterLines = withMtp.split("\n").filter((line) => /^\s*Drafter\s/.test(line))
+    expect(mtpDrafterLines).toHaveLength(1)
+    expect(mtpDrafterLines[0]).toContain("MTP heads")
+    expect(withMtp).not.toContain("Off - this model fits this computer only without it")
+  })
+
+  it("renders Acceleration None and target-only Size when an uninstalled Explore model withholds its drafter", () => {
+    const base = makeCatalogModel()
+    const baseServing = base.servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>
+    const baseExplore = Option.getOrThrow(base.explore)
+    const targetBytes = 4_200_000_000
+    const withheldExplore = makeCatalogModel({
+      storageBytes: targetBytes,
+      drafter: Option.none(),
+      drafterWithheld: true,
+      explore: Option.some({
+        ...baseExplore,
+        quant: { ...baseExplore.quant, downloadBytes: targetBytes },
+        drafter: Option.some({
+          ...Option.getOrThrow(baseExplore.drafter),
+          method: { _tag: "DFlash2" },
+          sizeBytes: 790_000_000,
+        }),
+      }),
+      servingState: {
+        ...baseServing,
+        metadata: { ...baseServing.metadata, storageBytes: targetBytes },
+        speculativeMethod: Option.none(),
+      },
+    })
+
+    const detail = renderModelDetail({
+      model: withheldExplore,
+      models: [withheldExplore],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })
+    expect(detail).toMatch(/^\s*Size\s+4\.2 GB$/m)
+    expect(detail).toMatch(/^\s*Drafter\s+Off - this model fits this computer only without it$/m)
+    expect(detail).toMatch(/^\s*Acceleration\s+None$/m)
+    expect(detail).not.toContain("DFlash2")
+    expect(encode(modelDetailJson, {
+      model: withheldExplore,
+      models: [withheldExplore],
+      hardware: makeHardware(),
+      drafters: { _tag: "NotApplicable" },
+      hidden: false,
+    })).toMatchObject({
+      model: {
+        drafterWithheld: true,
+        storageBytes: targetBytes,
+        servingState: { _tag: "Assessed" },
+      },
+    })
+
+    const rec = renderRecommendations({
+      catalog: catalogState([withheldExplore]),
+      models: [withheldExplore],
+      hardware: makeHardware(),
+      developerCountry: Option.none(),
+      recommended: [withheldExplore].map(recommendedModel),
+      unmeasured: 0,
+    })
+    expect(rec).toContain("4.2 GB")
+    expect(rec).toContain("Acceleration None")
+    expect(rec).not.toContain("DFlash2")
+  })
+
   it("marks an added model that can't run", () => {
     const unsupported = makeAddedModel({
       servingState: {
         _tag: "Assessed",
-        metadata: (makeAddedModel().servingState as Extract<CustomLocalModel["servingState"], { _tag: "Assessed" }>).metadata,
-        capabilities: (makeAddedModel().servingState as Extract<CustomLocalModel["servingState"], { _tag: "Assessed" }>).capabilities,
+        metadata: (makeAddedModel().servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>).metadata,
+        capabilities: (makeAddedModel().servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>).capabilities,
         speculativeMethod: Option.none(),
         assessment: unsupportedAssessment("IQ1_M"),
       },
     })
-    const output = renderModelDetail({ model: unsupported, models: [], hardware: Option.none(), drafters: { _tag:"NotApplicable" }, hidden: false })
+    const output = renderModelDetail({ model: unsupported, models: [], hardware: makeHardware(), drafters: { _tag:"NotApplicable" }, hidden: false })
     expect(output).toContain("Can't run     Uses IQ1_M weights, which Magnitude doesn't support yet")
-    expect(renderModelsStatus(statusView({ models: [unsupported] }))).toContain("Can't run - Uses IQ1_M weights")
+    expect(renderModelsList(statusView({ models: [unsupported] }))).toContain("Can't run - Uses IQ1_M weights")
   })
 
   it("lists the drafter candidates for an addressed custom model", async () => {
@@ -834,23 +1081,29 @@ describe("model status", () => {
       getLocalEnvironment: () => Effect.succeed(makeHardware()),
       listDrafterCandidates: () => Effect.succeed({ candidates: makeDrafterCandidates(), entered: Option.none() }),
     })
-    const detail = await run(readModelsStatus(client, Option.some(model.modelId), false))
+    const detail = await run(readModelDetail(client, model.modelId))
     expect(models.listDrafterCandidates).toHaveBeenCalledWith({ target: { _tag: "Model", modelId: model.modelId }, other: Option.none() })
-    expect(detail._tag === "Right" && renderModelsStatusResult(detail.right)).toContain("Built into this model")
-    const list = await run(readModelsStatus(client, Option.none(), true))
-    expect(list._tag === "Right" && renderModelsStatusResult(list.right)).toContain("No kernels for the deepseek4 architecture")
+    expect(detail._tag === "Right" && renderModelDetailResult(detail.right)).toContain("Built into this model")
+    const list = await run(readModelsList(client, true))
+    expect(list._tag === "Right" && renderModelsListResult(list.right)).toContain("No kernels for the deepseek4 architecture")
   })
 
-  it("does not list drafter candidates for catalog models and reports unknown IDs", async () => {
-    const catalog = makeInstalledCatalogModel()
+  it("lists drafter candidates for installed Explore models, skips them for uninstalled ones, and reports unknown IDs", async () => {
+    const installed = makeInstalledCatalogModel()
+    const notInstalled = makeCatalogModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:unsloth/other-GGUF/other-Q4.gguf") })
     const { client, models } = fakeClient({
-      getCatalog: () => Effect.succeed(catalogState([catalog])),
+      getCatalog: () => Effect.succeed(catalogState([installed, notInstalled])),
       getLocalEnvironment: () => Effect.succeed(makeHardware()),
+      listDrafterCandidates: () => Effect.succeed({ candidates: [], entered: Option.none() }),
     })
-    const detail = await run(readModelsStatus(client, Option.some(catalog.modelId), false))
-    expect(models.listDrafterCandidates).toBeUndefined()
-    expect(detail._tag === "Right" && renderModelsStatusResult(detail.right)).toContain("Source        Catalog")
-    expect(await run(readModelsStatus(client, Option.some(FOUND_MODEL_ID), false)))
+    const installedDetail = await run(readModelDetail(client, installed.modelId))
+    expect(models.listDrafterCandidates).toHaveBeenCalledWith({ target: { _tag: "Model", modelId: installed.modelId }, other: Option.none() })
+    expect(installedDetail._tag === "Right" && renderModelDetailResult(installedDetail.right)).toMatch(/Source\s+Hugging Face · unsloth\/Qwen3\.5-9B-MTP-GGUF\n/)
+    models.listDrafterCandidates!.mockClear()
+    const notInstalledDetail = await run(readModelDetail(client, notInstalled.modelId))
+    expect(models.listDrafterCandidates).not.toHaveBeenCalled()
+    expect(notInstalledDetail._tag).toBe("Right")
+    expect(await run(readModelDetail(client, FOUND_MODEL_ID)))
       .toMatchObject({ _tag: "Left", left: { message: `Unknown model: ${FOUND_MODEL_ID}` } })
   })
 
@@ -864,16 +1117,16 @@ describe("model status", () => {
       reasons: [{ _tag: "Architecture", architecture: "qwen3" }],
     })
     const { client, models } = fakeClient({ getCatalog: () => Effect.succeed(catalogState([], [unsupported])) })
-    const detail = await run(readModelsStatus(client, Option.some(FOUND_MODEL_ID), false))
+    const detail = await run(readModelDetail(client, FOUND_MODEL_ID))
     expect(models.listDrafterCandidates).toBeUndefined()
     expect(detail).toMatchObject({ _tag: "Right", right: { _tag: "Unsupported", model: unsupported } })
-    const output = detail._tag === "Right" ? renderModelsStatusResult(detail.right) : ""
+    const output = detail._tag === "Right" ? renderModelDetailResult(detail.right) : ""
     expect(output).toContain("Qwen3 0.6B")
     expect(output).toContain(`Model ID   ${FOUND_MODEL_ID}`)
     expect(output).toContain("Source     Hugging Face cache")
     expect(output).toContain(`File       ${unsupported.path}`)
     expect(output).toContain("Can't run  No kernels for the qwen3 architecture")
-    expect(detail._tag === "Right" && encode(modelsStatusResultJson, detail.right))
+    expect(detail._tag === "Right" && encode(modelDetailResultJson, detail.right))
       .toMatchObject({ unsupportedModel: { modelId: FOUND_MODEL_ID, displayName: "Qwen3 0.6B" } })
   })
 })
@@ -933,16 +1186,16 @@ const encode = <A>(document: { readonly encode: (value: A) => Effect.Effect<unkn
 describe("--json output", () => {
 
   it("encodes Option fields as present or absent keys", () => {
-    const search = encode(searchJson, { query: "q", all: false, response: makeSearchResponse(), models: [] })
+    const search = encode(searchJson, { query: "q", response: makeSearchResponse(), memory: "Device" })
     const results = search.results as Record<string, unknown>[]
-    expect(results[0]).toMatchObject({ repository: TEST_REPOSITORY, variantOf: "qwen-test:gguf:q4", downloads: 48_213 })
+    expect(results[0]).toMatchObject({ repository: TEST_REPOSITORY, variantOf: "hf:unsloth/Qwen-Test-GGUF/Qwen-Test-UD-Q4_K_XL.gguf", downloads: 48_213 })
     expect(results[1]).not.toHaveProperty("variantOf")
     expect(results[1]).not.toHaveProperty("unsupported")
     expect(JSON.stringify(search)).not.toContain("\"_id\":\"Option\"")
   })
 
   it("includes structured unsupported reasons and drafter verdicts", () => {
-    const document = encode(inspectionJson, { inspection: makeInspection(), drafters: makeDrafterCandidates(), models: [] })
+    const document = encode(inspectionJson, { inspection: makeInspection(), drafters: makeDrafterCandidates(), models: [], memory: "Device" })
     const versions = (document.inspection as { versions: Record<string, unknown>[] }).versions
     expect(versions[3]!.assessment).toMatchObject({
       _tag: "Unsupported",
@@ -958,21 +1211,21 @@ describe("--json output", () => {
     const inspection = makeInspection({
       versions: [recommended!, { ...recommended!, label: "Q3_K_M", recommended: false, assessment: Option.some(unreadableAssessment()) }],
     })
-    const output = renderInspection({ inspection, drafters: [], models: [] })
+    const output = renderInspection({ inspection, drafters: [], models: [], memory: "Device" })
     expect(output).toMatch(/Q3_K_M.*Unsupported: Magnitude can't read this file/)
-    const document = encode(inspectionJson, { inspection, drafters: [], models: [] })
+    const document = encode(inspectionJson, { inspection, drafters: [], models: [], memory: "Device" })
     const unreadable = (document.inspection as { versions: Record<string, unknown>[] }).versions[1]!.assessment
     expect(unreadable).toMatchObject({ _tag: "Unsupported", reasons: [{ _tag: "Unreadable" }] })
     expect(unreadable).not.toHaveProperty("profile")
   })
 
   it("encodes status, detail, pull, catalog, and hardware documents", () => {
-    const status = encode(modelsStatusJson, statusView({ models: [makeFoundModel(), makeCatalogModel()], unsupported: [makeUnsupportedLocalModel()] }))
+    const status = encode(modelsListJson, statusView({ models: [makeFoundModel(), makeCatalogModel()], unsupported: [makeUnsupportedLocalModel()] }))
     expect(status.initializing).toBe(false)
     expect((status.models as Record<string, unknown>[]).map(({ modelId }) => modelId)).toEqual([FOUND_MODEL_ID])
     expect((status.unsupported as Record<string, unknown>[])[0]).toMatchObject({ reasons: [{ _tag: "Architecture", architecture: "deepseek4" }] })
 
-    const detail = encode(modelDetailJson, { model: makeAddedModel(), models: [], hardware: Option.none(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false })
+    const detail = encode(modelDetailJson, { model: makeAddedModel(), models: [], hardware: makeHardware(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false })
     expect(detail.drafterCandidates).toHaveLength(3)
     expect(detail).not.toHaveProperty("drafterCandidatesUnavailable")
 
@@ -980,16 +1233,15 @@ describe("--json output", () => {
       _tag: "HuggingFace",
       repository: TEST_REPOSITORY,
       versionRequested: false,
-      added: { _tag: "Custom", modelId: ADDED_MODEL_ID, version: "Q4_K_P", drafter: Option.none(), outcome: "Started", drafterDownloadStarted: false },
+      added: { modelId: ADDED_MODEL_ID, version: "Q4_K_P", drafter: Option.none(), outcome: "Started", drafterDownloadStarted: false },
     })
     expect(pull).toEqual({
       _tag: "HuggingFace",
       repository: TEST_REPOSITORY,
       versionRequested: false,
-      added: { _tag: "Custom", modelId: ADDED_MODEL_ID, version: "Q4_K_P", outcome: "Started", drafterDownloadStarted: false },
+      added: { modelId: ADDED_MODEL_ID, version: "Q4_K_P", outcome: "Started", drafterDownloadStarted: false },
     })
 
-    expect(encode(catalogStatusJson, { _tag: "Initializing" })).toEqual({})
     const hardware = encode(hardwareJson, { hardware: makeHardware(), models: [makeFoundModel()] })
     expect(hardware).not.toHaveProperty("currentModel")
     expect((hardware.hardware as Record<string, unknown>).processor).toBe("Test CPU")
@@ -997,10 +1249,11 @@ describe("--json output", () => {
 
   it("prints one JSON document in place of the text output", async () => {
     const { client } = fakeClient({
-      searchHuggingFaceModels: () => Effect.succeed(makeSearchResponse()),
-      getCatalog: () => Effect.succeed(catalogState()),
+      searchHuggingFaceModels: () => Effect.succeed(listedSearch(makeSearchResponse())),
+      checkHuggingFaceRepository: (request: { readonly repository: string }) => Effect.succeed(searchChecks(makeSearchResponse())(request)),
+      getLocalEnvironment: () => Effect.succeed(makeHardware()),
     })
-    const effect = readSearch(client, "qwen", Option.some(5))
+    const effect = readSearch(client, "qwen", Option.some(5), Option.none())
     const json = await capture(() => runCommand({ effect, render: renderSearch, json: asJson({ json: true }, searchJson) }))
     expect(json.stderr).toBe("")
     expect(JSON.parse(json.stdout).results).toHaveLength(2)
@@ -1009,11 +1262,11 @@ describe("--json output", () => {
     expect(text.stdout).toContain("Hugging Face models matching \"qwen\"")
   })
 
-  it("encodes models status results for every form", () => {
-    expect(encode(modelsStatusResultJson, { _tag: "Initializing" })).toEqual({ initializing: true, models: [], unsupported: [], hidden: [] })
-    expect(encode(modelsStatusResultJson, { _tag: "List", view: statusView({ models: [makeFoundModel()] }) }))
-      .toMatchObject({ initializing: false, models: [{ _tag: "Custom", modelId: FOUND_MODEL_ID }] })
-    expect(encode(modelsStatusResultJson, { _tag: "Detail", view: { model: makeFoundModel(), models: [], hardware: Option.none(), drafters: { _tag:"Unavailable", message: "offline" }, hidden: false } }))
+  it("encodes models list and show results for every form", () => {
+    expect(encode(modelsListResultJson, { _tag: "Initializing" })).toEqual({ initializing: true, models: [], unsupported: [], hidden: [], warnings: [] })
+    expect(encode(modelsListResultJson, { _tag: "List", view: statusView({ models: [makeFoundModel()] }) }))
+      .toMatchObject({ initializing: false, preparation: { assessment: { complete: true } }, models: [{ modelId: FOUND_MODEL_ID }] })
+    expect(encode(modelDetailResultJson, { _tag: "Detail", view: { model: makeFoundModel(), models: [], hardware: makeHardware(), drafters: { _tag:"Unavailable", message: "offline" }, hidden: false } }))
       .toMatchObject({ model: { modelId: FOUND_MODEL_ID }, drafterCandidatesUnavailable: "offline" })
   })
 
@@ -1023,7 +1276,7 @@ describe("--json output", () => {
   })
 
   it.each([
-    [() => showModelsStatus("bad", { json: true }), "Invalid model ID: bad"],
+    [() => showModel("bad:name:x:y", { json: true }), "Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: bad:name:x:y"],
     [() => removeModel("nonsense", { json: true }), "Invalid model ID: nonsense"],
     [() => loadInstance("local:not-a-digest", { json: true }), "Invalid model ID: local:not-a-digest"],
     [() => searchHuggingFace("  ", { json: true }), "Search query must not be empty"],
@@ -1053,10 +1306,9 @@ describe("--json output", () => {
 })
 
 describe("upgraded model IDs", () => {
-  it("finds the catalog model a request names by the ID its files had as a found model", async () => {
-    const alias = CustomFormModelIdSchema.make("hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf")
-    const base = makeCatalogModel()
-    const catalog = makeCatalogModel({ catalogData: { ...base.catalogData, aliases: [alias] } })
+  it("finds the Explore model a request names by a legacy alias", async () => {
+    const alias = "qwen-test:gguf:q4"
+    const catalog = makeCatalogModel({ legacyAliases: [alias] })
     const found = await run(findModel([catalog], alias))
     expect(found._tag === "Right" && found.right.modelId).toBe(catalog.modelId)
   })
@@ -1066,54 +1318,58 @@ describe("custom model license", () => {
   it("shows a custom model's license in its details when it is known", () => {
     const base = makeFoundModel()
     const licensed = makeFoundModel({ presentation: { ...base.presentation, license: Option.some("apache-2.0") } })
-    expect(renderModelDetail({ model: licensed, models: [], hardware: Option.none(), drafters: { _tag:"NotApplicable" }, hidden: false })).toMatch(/License\s+apache-2\.0/)
-    expect(renderModelDetail({ model: makeFoundModel({ presentation: { ...base.presentation, license: Option.none() } }), models: [], hardware: Option.none(), drafters: { _tag:"NotApplicable" }, hidden: false }))
+    expect(renderModelDetail({ model: licensed, models: [], hardware: makeHardware(), drafters: { _tag:"NotApplicable" }, hidden: false })).toMatch(/License\s+apache-2\.0/)
+    expect(renderModelDetail({ model: makeFoundModel({ presentation: { ...base.presentation, license: Option.none() } }), models: [], hardware: makeHardware(), drafters: { _tag:"NotApplicable" }, hidden: false }))
       .not.toContain("License")
   })
 })
 
 describe("hidden models", () => {
   it("counts hidden models from the service in the footer and lists them marked hidden under --all", async () => {
-    const hiddenId = CustomFormModelIdSchema.make("hf:a/b/c.gguf")
+    const hiddenId = HuggingFaceFormModelIdSchema.make("hf:a/b/c.gguf")
     const hidden = makeFoundModel({ modelId: hiddenId })
     const { client } = fakeClient({ getCatalog: () => Effect.succeed(catalogState([makeAddedModel()], [], [hidden])) })
-    const list = await run(readModelsStatus(client, Option.none(), false))
-    const listed = list._tag === "Right" ? renderModelsStatusResult(list.right) : ""
+    const list = await run(readModelsList(client, false))
+    const listed = list._tag === "Right" ? renderModelsListResult(list.right) : ""
     expect(listed).toContain("1 hidden model.")
     expect(listed).not.toContain(hiddenId)
-    const all = await run(readModelsStatus(client, Option.none(), true))
-    expect(all._tag === "Right" && renderModelsStatusResult(all.right)).toMatch(new RegExp(`Hidden\\s+${hiddenId}`))
-    expect(all._tag === "Right" && encode(modelsStatusResultJson, all.right)).toMatchObject({ hidden: [{ modelId: hiddenId }] })
+    const all = await run(readModelsList(client, true))
+    expect(all._tag === "Right" && renderModelsListResult(all.right)).toMatch(new RegExp(`Hidden\\s+${hiddenId}`))
+    expect(all._tag === "Right" && encode(modelsListResultJson, all.right)).toMatchObject({ hidden: [{ modelId: hiddenId }] })
   })
 })
 
 describe("drafter updates", () => {
-  it("shows Update when the attached catalog drafter has a newer revision", () => {
+  it("shows Update when the attached curated drafter has a newer revision", () => {
     const base = makeAddedModel()
     const drafter = Option.getOrThrow(base.drafter)
     const found = makeFoundModel({ recommendedDrafter: Option.none(), drafter: Option.some({ ...drafter, updateAvailable: true }) })
-    expect(renderModelsStatus(statusView({ models: [found] }))).toContain("Update available")
-    expect(renderModelDetail({ model: found, models: [], hardware: Option.none(), drafters: { _tag:"NotApplicable" }, hidden: false }))
-      .toContain(`Update      A newer drafter is available - magnitude catalog pull ${FOUND_MODEL_ID}`)
+    expect(renderModelsList(statusView({ models: [found] }))).toContain("Update available")
+    expect(renderModelDetail({ model: found, models: [], hardware: makeHardware(), drafters: { _tag:"NotApplicable" }, hidden: false }))
+      .toContain(`Update      A newer drafter is available - magnitude models pull ${FOUND_MODEL_ID}`)
     const downloading = makeFoundModel({ drafter: Option.some({ ...drafter, updateAvailable: true, availability: { _tag: "Downloading", progress: { stage: "downloading", completedBytes: 1, totalBytes: 4, bytesPerSecond: Option.none() } } }) })
-    expect(renderModelsStatus(statusView({ models: [downloading] }))).not.toContain("Update available")
-    expect(renderModelsStatus(statusView({ models: [base] }))).not.toContain("Update available")
+    expect(renderModelsList(statusView({ models: [downloading] }))).not.toContain("Update available")
+    expect(renderModelsList(statusView({ models: [base] }))).not.toContain("Update available")
   })
 
-  it("syncs a custom model when catalog pull names its ID", async () => {
-    expect(Effect.runSync(parsePullReference(FOUND_MODEL_ID))).toEqual({ _tag: "Custom", modelId: FOUND_MODEL_ID })
-    const { client, models } = fakeClient({ syncLocalModel: () => Effect.succeed({ outcome: "Updating" }) })
+  it("syncs a known model when models pull names its ID", async () => {
+    expect(Effect.runSync(parsePullReference(FOUND_MODEL_ID))).toEqual({ _tag: "Model", modelId: FOUND_MODEL_ID })
+    const { client, models } = fakeClient({
+      getCatalog: () => Effect.succeed(catalogState([makeFoundModel()])),
+      syncLocalModel: () => Effect.succeed({ outcome: "Updating" }),
+    })
     const result = await run(pull(client, FOUND_MODEL_ID, Effect.runSync(parsePullReference(FOUND_MODEL_ID)), { _tag: "Auto" }))
-    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: FOUND_MODEL_ID })
-    expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Custom", modelId: FOUND_MODEL_ID, outcome: "Updating" } })
-    expect(renderPull({ _tag: "Custom", modelId: FOUND_MODEL_ID, outcome: "Updating" }))
-      .toBe(`Updating ${FOUND_MODEL_ID}.\nCheck progress: magnitude models status ${FOUND_MODEL_ID}\n`)
-    expect(renderPull({ _tag: "Custom", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" })).toBe(`${FOUND_MODEL_ID} is up to date.\n`)
-    expect(encode(pullJson, { _tag: "Custom", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" }))
-      .toEqual({ _tag: "Custom", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" })
+    expect(models.syncLocalModel).toHaveBeenCalledWith({ modelId: FOUND_MODEL_ID, context: Option.none() })
+    expect(result).toMatchObject({ _tag: "Right", right: { _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "Updating" } })
+    expect(renderPull({ _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "Updating" }))
+      .toBe(`Updating ${FOUND_MODEL_ID}.\nCheck progress: magnitude models show ${FOUND_MODEL_ID}\n`)
+    expect(renderPull({ _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" }))
+      .toBe(`${FOUND_MODEL_ID} is already installed and up to date.\n`)
+    expect(encode(pullJson, { _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" }))
+      .toEqual({ _tag: "Model", modelId: FOUND_MODEL_ID, outcome: "AlreadyCurrent" })
   })
 
-  it("points --drafter on a custom model ID at models drafter", async () => {
+  it("points --drafter on a model ID at models drafter", async () => {
     const result = await capture(() => pullModel(FOUND_MODEL_ID, { drafter: "none" }))
     expect(result.stderr).toBe(`Change this model's drafter with: magnitude models drafter ${FOUND_MODEL_ID} <auto | none | drafter>\n`)
     expect(result.exitCode).toBe(1)
@@ -1121,23 +1377,21 @@ describe("drafter updates", () => {
 })
 
 describe("--json internal identities", () => {
-  const internal = /"(assessmentId|environmentId|rankingScores|fidelityRank|acceleratorId|memoryDomainId|deviceId|primaryPath|ownership|limitingResource)"/
-  const loading = (model: CustomLocalModel): CustomLocalModel => model.acquisitionState._tag === "External"
+  const internal = /"(assessmentId|environmentId|acceleratorId|memoryDomainId|deviceId|primaryPath|ownership|limitingResource)"/
+  const loading = (model: LocalModel): LocalModel => model.acquisitionState._tag === "External"
     ? { ...model, acquisitionState: { ...model.acquisitionState, residencyState: { _tag: "Requested" } } }
     : model
 
   it("never includes internal identities, managed paths, ownership, or ranking inputs", () => {
-    const assessed = makeAddedModel().servingState as Extract<CustomLocalModel["servingState"], { _tag: "Assessed" }>
+    const assessed = makeAddedModel().servingState as Extract<LocalModel["servingState"], { _tag: "Assessed" }>
     const unrunnable = makeFolderModel({ servingState: { ...assessed, assessment: unsupportedAssessment("IQ1_M") } })
     const catalog = catalogState([makeCatalogModel(), makeFoundModel(), makeAddedModel()], [makeUnsupportedLocalModel()], [unrunnable])
     const documents = [
-      encode(catalogListJson, catalog),
-      encode(catalogDetailJson, { model: makeCatalogModel(), models: [] }),
-      encode(recommendationsJson, { catalog, models: [makeCatalogModel()], hardware: makeHardware(), preference: { label: "Balanced" }, ranked: [makeCatalogModel()] }),
-      encode(modelsStatusJson, statusView({ models: [makeCatalogModel(), makeFoundModel(), makeAddedModel(), unrunnable], hidden: [makeFoundModel({ modelId: CustomFormModelIdSchema.make("hf:a/b/c.gguf") })] })),
-      encode(modelDetailJson, { model: makeAddedModel(), models: [], hardware: Option.none(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false }),
-      encode(modelDetailJson, { model: makeInstalledCatalogModel(), models: [], hardware: Option.none(), drafters: { _tag:"NotApplicable" }, hidden: false }),
-      encode(inspectionJson, { inspection: makeInspection(), drafters: makeDrafterCandidates(), models: [] }),
+      encode(recommendationsJson, { catalog, models: [makeCatalogModel()], hardware: makeHardware(), developerCountry: Option.none(), recommended: [makeCatalogModel()].map(recommendedModel), unmeasured: 0 }),
+      encode(modelsListJson, statusView({ models: [makeCatalogModel(), makeFoundModel(), makeAddedModel(), unrunnable], hidden: [makeFoundModel({ modelId: HuggingFaceFormModelIdSchema.make("hf:a/b/c.gguf") })] })),
+      encode(modelDetailJson, { model: makeAddedModel(), models: [], hardware: makeHardware(), drafters: { _tag:"Listed", candidates: makeDrafterCandidates() }, hidden: false }),
+      encode(modelDetailJson, { model: makeInstalledCatalogModel(), models: [], hardware: makeHardware(), drafters: { _tag:"NotApplicable" }, hidden: false }),
+      encode(inspectionJson, { inspection: makeInspection(), drafters: makeDrafterCandidates(), models: [], memory: "Device" }),
       encode(hardwareJson, { hardware: makeHardware(), models: [loading(makeFoundModel())] }),
     ]
     for (const document of documents) expect(JSON.stringify(document)).not.toMatch(internal)
@@ -1145,13 +1399,378 @@ describe("--json internal identities", () => {
   })
 
   it("keeps the product facts of each assessment", () => {
-    const status = encode(modelsStatusJson, statusView({ models: [makeFoundModel()] }))
+    const status = encode(modelsListJson, statusView({ models: [makeFoundModel()] }))
     expect((status.models as { servingState: { assessment: Record<string, unknown> } }[])[0]!.servingState.assessment)
       .toMatchObject({ _tag: "Fits", profile: { contextLength: expect.any(Number) }, served: { contextLength: expect.any(Number) }, memory: { totalRequiredBytes: expect.any(Number) } })
     const hardware = encode(hardwareJson, { hardware: makeHardware(), models: [loading(makeFoundModel())] })
-    expect(hardware.currentModel).toMatchObject({ _tag: "Custom", modelId: FOUND_MODEL_ID, servingState: { _tag: "Assessed" } })
-    const inspection = encode(inspectionJson, { inspection: makeInspection(), drafters: [], models: [] })
+    expect(hardware.currentModel).toMatchObject({ modelId: FOUND_MODEL_ID, servingState: { _tag: "Assessed" } })
+    const inspection = encode(inspectionJson, { inspection: makeInspection(), drafters: [], models: [], memory: "Device" })
     expect((inspection.inspection as { versions: { assessment?: Record<string, unknown> }[] }).versions[3]!.assessment)
       .toMatchObject({ _tag: "Unsupported", reasons: [{ _tag: "WeightTypes" }] })
+  })
+})
+
+describe("hardware output", () => {
+  const GiB = 1024 ** 3
+
+  it("surfaces why a GPU is unavailable when running on CPU", () => {
+    const cpuOnly = makeHardware({
+      accelerators: [],
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("host-cpu"),
+      gpuUnusedReason: "vulkan: Vulkan loader not found",
+    })
+    expect(describeLocalHardware(cpuOnly).system.details).toContain("GPU unavailable: vulkan: Vulkan loader not found")
+    expect(renderHardware({ hardware: cpuOnly, models: [] })).toContain("GPU unavailable: vulkan: Vulkan loader not found")
+  })
+
+  it("surfaces why a preferred backend was rejected when falling back to Vulkan on a GPU (#549)", () => {
+    const fallback = makeHardware({
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+      accelerators: [{
+        acceleratorId: LocalInferenceAcceleratorIdSchema.make("uuid:gb10"),
+        name: "NVIDIA GB10",
+        executors: [{
+          deviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+          backend: "vulkan",
+          memoryDomainIds: [LocalInferenceMemoryDomainIdSchema.make("system")],
+        }],
+      }],
+      memoryDomains: [{
+        memoryDomainId: LocalInferenceMemoryDomainIdSchema.make("system"),
+        kind: "UnifiedMemory",
+        totalBytes: 120 * GiB,
+        availableBytes: Option.some(110 * GiB),
+      }],
+      gpuUnusedReason: "cuda: NVIDIA GB10: NVRTC is unavailable",
+    })
+    expect(describeLocalHardware(fallback).system.details).toContain(
+      "Preferred backend unavailable: cuda: NVIDIA GB10: NVRTC is unavailable",
+    )
+    expect(renderHardware({ hardware: fallback, models: [] })).toContain(
+      "Preferred backend unavailable: cuda: NVIDIA GB10: NVRTC is unavailable",
+    )
+  })
+
+  it("omits zero-byte model breakdown rows for non-participating domains and inconsistent domains", () => {
+    const base = makeHardware()
+    const systemId = LocalInferenceMemoryDomainIdSchema.make("system")
+    const gpuId = base.accelerators[0]!.executors[0]!.memoryDomainIds[0]!
+    const hardware = {
+      ...base,
+      memoryDomains: [
+        { memoryDomainId: systemId, kind: "System" as const, totalBytes: 64 * GiB, availableBytes: Option.some(50 * GiB) },
+        { memoryDomainId: gpuId, kind: "PhysicalDevice" as const, totalBytes: 24 * GiB, availableBytes: Option.some(4 * GiB) },
+      ],
+    }
+    const installed = makeInstalledCatalogModel()
+    if (installed.acquisitionState._tag !== "Installed") throw new Error("expected installed fixture")
+    const readyOnGpu = makeInstalledCatalogModel({
+      acquisitionState: {
+        ...installed.acquisitionState,
+        residencyState: {
+          _tag: "Ready",
+          allocation: {
+            contextWindowTokens: 32_768,
+            memoryDomains: [{
+              memoryDomainId: gpuId,
+              modelBytes: 16 * GiB,
+              contextBytes: 2 * GiB,
+              computeBytes: 1 * GiB,
+              auxiliaryBytes: 0,
+            }],
+            promptGroupPlaces: { held: 1, capacity: 1 },
+            streaming: Option.none(),
+          },
+          device: { deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda" },
+        },
+      },
+    })
+    const output = renderHardware({ hardware, models: [readyOnGpu] })
+    const systemSection = output.slice(output.indexOf("  System memory"), output.indexOf("  Test GPU · GPU 1"))
+    const gpuSection = output.slice(output.indexOf("  Test GPU · GPU 1"), output.indexOf("Current model"))
+    expect(systemSection).not.toContain("Weights")
+    expect(systemSection).not.toContain("Context")
+    expect(systemSection).not.toContain("Overhead")
+    expect(gpuSection).toContain("Weights")
+    expect(gpuSection).toContain("Context")
+    expect(gpuSection).toContain("Overhead")
+
+    // When allocation exceeds reported used bytes beyond tolerance, domain.status === "inconsistent".
+    const inconsistentHardware = {
+      ...hardware,
+      memoryDomains: [
+        hardware.memoryDomains[0]!,
+        { memoryDomainId: gpuId, kind: "PhysicalDevice" as const, totalBytes: 24 * GiB, availableBytes: Option.some(23 * GiB) },
+      ],
+    }
+    const inconsistentOutput = renderHardware({ hardware: inconsistentHardware, models: [readyOnGpu] })
+    const inconsistentGpu = inconsistentOutput.slice(inconsistentOutput.indexOf("  Test GPU · GPU 1"), inconsistentOutput.indexOf("Current model"))
+    expect(inconsistentGpu).toContain("Allocation and resident usage could not be reconciled.")
+    expect(inconsistentGpu).not.toContain("Weights")
+    expect(inconsistentGpu).not.toContain("Context")
+    expect(inconsistentGpu).not.toContain("Overhead")
+  })
+
+  it("renders multi-GPU pool summary, interconnect, and GPU selection table", () => {
+    const base = makeHardware({ productName: Option.some("Linux workstation") })
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("cuda-0")
+    const vram1 = LocalInferenceMemoryDomainIdSchema.make("cuda-1")
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const dualGpu = {
+      ...base,
+      accelerators: [
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu0"),
+          name: "NVIDIA GeForce RTX 5090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda" as const, memoryDomainIds: [vram0] }],
+        },
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu1"),
+          name: "NVIDIA GeForce RTX 5090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"), backend: "cuda" as const, memoryDomainIds: [vram1] }],
+        },
+      ],
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+      activeDeviceIds: [LocalInferenceDeviceIdSchema.make("cuda:0"), LocalInferenceDeviceIdSchema.make("cuda:1")],
+      deviceSelectionMode: "automatic" as const,
+      interconnect: "nvlink" as const,
+      memoryDomains: [
+        { memoryDomainId: system, kind: "System" as const, totalBytes: 128 * GiB, availableBytes: Option.some(96 * GiB) },
+        { memoryDomainId: vram0, kind: "PhysicalDevice" as const, totalBytes: 32 * GiB, availableBytes: Option.some(30 * GiB) },
+        { memoryDomainId: vram1, kind: "PhysicalDevice" as const, totalBytes: 32 * GiB, availableBytes: Option.some(30 * GiB) },
+      ],
+    }
+    const presentation = describeLocalHardware(dualGpu)
+    expect(presentation.system.details).toContain("2 of 2 GPUs active (automatic) · NVLink")
+    expect(presentation.accelerators).toEqual([
+      { name: "NVIDIA GeForce RTX 5090", details: "32 GB VRAM · CUDA acceleration · in use" },
+      { name: "NVIDIA GeForce RTX 5090", details: "32 GB VRAM · CUDA acceleration · in use" },
+    ])
+    const table = renderDevices(devicesViewFromHardware(dualGpu))
+    expect(table).toContain("Mode: automatic · 2 of 2 active · Interconnect: NVLink")
+    expect(table).toContain("DEVICE")
+    expect(table).toContain("NVIDIA GeForce RTX 5090")
+    expect(table).toContain("Active")
+  })
+
+  it("prints the updated custom device snapshot from magnitude devices set --json", async () => {
+    const GiB = 1024 ** 3
+    const system = LocalInferenceMemoryDomainIdSchema.make("host-ram")
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("gpu-0-vram")
+    const vram1 = LocalInferenceMemoryDomainIdSchema.make("gpu-1-vram")
+    const baseDualGpu = {
+      ...makeHardware(),
+      accelerators: [
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu-0"),
+          name: "NVIDIA GeForce RTX 3090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda" as const, memoryDomainIds: [vram0] }],
+        },
+        {
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("gpu-1"),
+          name: "NVIDIA GeForce RTX 3090",
+          executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"), backend: "cuda" as const, memoryDomainIds: [vram1] }],
+        },
+      ],
+      activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+      activeDeviceIds: [LocalInferenceDeviceIdSchema.make("cuda:0"), LocalInferenceDeviceIdSchema.make("cuda:1")],
+      deviceSelectionMode: "automatic" as const,
+      interconnect: "pcie" as const,
+      memoryDomains: [
+        { memoryDomainId: system, kind: "System" as const, totalBytes: 128 * GiB, availableBytes: Option.some(96 * GiB) },
+        { memoryDomainId: vram0, kind: "PhysicalDevice" as const, totalBytes: 24 * GiB, availableBytes: Option.some(24 * GiB) },
+        { memoryDomainId: vram1, kind: "PhysicalDevice" as const, totalBytes: 24 * GiB, availableBytes: Option.some(24 * GiB) },
+      ],
+    }
+
+    let currentHardware: LocalInferenceHardware = baseDualGpu
+    const setGpuDevices = vi.fn((change: { mode: "automatic" | "custom"; deviceIds: readonly string[] }) => {
+      const { interconnect: _prevInterconnect, ...withoutInterconnect } = baseDualGpu
+      currentHardware = {
+        ...withoutInterconnect,
+        deviceSelectionMode: change.mode,
+        activeDeviceIds: change.deviceIds.map((id) => LocalInferenceDeviceIdSchema.make(id)),
+        ...(change.deviceIds.length > 1 ? { interconnect: "pcie" as const } : {}),
+      }
+      return Effect.succeed({ mode: change.mode, deviceIds: [...change.deviceIds] })
+    })
+    const client = {
+      models: {
+        getLocalEnvironment: vi.fn(() => Effect.sync(() => currentHardware)),
+      },
+      configuration: {
+        setGpuDevices,
+      },
+    } as unknown as CliModelsClient
+
+    const { stdout, stderr } = await capture(() =>
+      setDevices(["1"], { json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+
+    expect(stderr).toBe("")
+    expect(setGpuDevices).toHaveBeenCalledWith({ mode: "custom", deviceIds: ["cuda:0"] })
+    const parsed = JSON.parse(stdout)
+    expect(parsed.mode).toBe("custom")
+    expect(parsed.interconnect).toBeNull()
+    expect(parsed.devices).toEqual([
+      { index: 1, name: "NVIDIA GeForce RTX 3090", vramBytes: 24 * GiB, backend: "CUDA", active: true },
+      { index: 2, name: "NVIDIA GeForce RTX 3090", vramBytes: 24 * GiB, backend: "CUDA", active: false },
+    ])
+  })
+
+  it("displays GPU-usable aperture beside total unified RAM on APUs (#492)", () => {
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const apuHardware: LocalInferenceHardware = {
+      ...makeHardware({
+        platform: "Linux",
+        architecture: "X64",
+        productName: Option.some("ThinkPad"),
+        processor: Option.some("AMD Ryzen 7 8845HS"),
+        totalSystemMemoryBytes: 32 * GiB,
+        unifiedGpuCapacityBytes: 16 * GiB,
+        activeDeviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+        accelerators: [{
+          acceleratorId: LocalInferenceAcceleratorIdSchema.make("uuid:apu"),
+          name: "AMD Radeon 780M",
+          executors: [{
+            deviceId: LocalInferenceDeviceIdSchema.make("vulkan:0"),
+            backend: "vulkan",
+            memoryDomainIds: [system],
+          }],
+        }],
+        memoryDomains: [{
+          memoryDomainId: system,
+          kind: "UnifiedMemory",
+          totalBytes: 32 * GiB,
+          availableBytes: Option.some(24 * GiB),
+        }],
+      }),
+    }
+    const presentation = describeLocalHardware(apuHardware)
+    expect(presentation.system.details[1]).toBe(
+      "32 GB unified memory (16 GB GPU) · Vulkan GPU acceleration · in use",
+    )
+    expect(presentation.accelerators).toEqual([])
+  })
+
+  it("shows, sets (global + per-device), and resets memory limits via CLI", async () => {
+    const system = LocalInferenceMemoryDomainIdSchema.make("system")
+    const vram0 = LocalInferenceMemoryDomainIdSchema.make("vram0")
+    const vram1 = LocalInferenceMemoryDomainIdSchema.make("vram1")
+    const uuid0 = LocalInferenceAcceleratorIdSchema.make("uuid:11111111111111111111111111111111")
+    const uuid1 = LocalInferenceAcceleratorIdSchema.make("uuid:22222222222222222222222222222222")
+    let limitsState: Record<string, unknown> = {}
+    const makeMultiGpuHw = (): LocalInferenceHardware => ({
+      ...makeHardware({
+        totalSystemMemoryBytes: 64 * GiB,
+        activeDeviceId: LocalInferenceDeviceIdSchema.make("cuda:0"),
+        activeDeviceIds: [
+          LocalInferenceDeviceIdSchema.make("cuda:0"),
+          LocalInferenceDeviceIdSchema.make("cuda:1"),
+        ],
+        accelerators: [
+          {
+            acceleratorId: uuid0,
+            name: "NVIDIA GeForce RTX 4060 Ti",
+            executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:0"), backend: "cuda", memoryDomainIds: [vram0] }],
+          },
+          {
+            acceleratorId: uuid1,
+            name: "NVIDIA GeForce RTX 4060 Ti",
+            executors: [{ deviceId: LocalInferenceDeviceIdSchema.make("cuda:1"), backend: "cuda", memoryDomainIds: [vram1] }],
+          },
+        ],
+        memoryDomains: [
+          {
+            memoryDomainId: system,
+            kind: "System",
+            totalBytes: 64 * GiB,
+            availableBytes: Option.some(50 * GiB),
+            allocationCapacityBytes: (limitsState.host as { maxBytes?: number } | undefined)?.maxBytes ?? 64 * GiB,
+            ...(limitsState.host ? { configuredLimit: limitsState.host as { maxBytes?: number; reserveBytes?: number } } : {}),
+          },
+          {
+            memoryDomainId: vram0,
+            kind: "PhysicalDevice",
+            totalBytes: 16 * GiB,
+            availableBytes: Option.some(15 * GiB),
+            allocationCapacityBytes: ((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0]?.maxBytes)
+              ?? (limitsState.vram as { maxBytes?: number } | undefined)?.maxBytes
+              ?? 16 * GiB,
+            ...(((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0] ?? limitsState.vram)
+              ? { configuredLimit: ((limitsState.devices as Record<string, { maxBytes?: number }> | undefined)?.[uuid0] ?? limitsState.vram) as { maxBytes?: number; reserveBytes?: number } }
+              : {}),
+            physicalDeviceId: uuid0,
+          },
+          {
+            memoryDomainId: vram1,
+            kind: "PhysicalDevice",
+            totalBytes: 16 * GiB,
+            availableBytes: Option.some(15 * GiB),
+            allocationCapacityBytes: (limitsState.vram as { maxBytes?: number } | undefined)?.maxBytes ?? 16 * GiB,
+            ...(limitsState.vram ? { configuredLimit: limitsState.vram as { maxBytes?: number; reserveBytes?: number } } : {}),
+            physicalDeviceId: uuid1,
+          },
+        ],
+      }),
+    })
+
+    const setLimitsMock = vi.fn((next: Record<string, unknown>) => {
+      limitsState = next
+      return Effect.succeed(limitsState)
+    })
+    const client = {
+      models: { getLocalEnvironment: vi.fn(() => Effect.sync(makeMultiGpuHw)) },
+      configuration: {
+        getMemoryLimits: vi.fn(() => Effect.sync(() => limitsState)),
+        setMemoryLimits: setLimitsMock,
+      },
+    } as unknown as CliModelsClient
+
+    const setRes = await capture(() =>
+      setMemoryLimits({ ramMax: "40G", vramMax: "12G", json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(setRes.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenCalledWith({
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+    })
+
+    const perDeviceRes = await capture(() =>
+      setMemoryLimits({ device: "1", vramMax: "8G", json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(perDeviceRes.stderr).toBe("")
+    expect(setLimitsMock).toHaveBeenLastCalledWith({
+      host: { maxBytes: 40 * GiB },
+      vram: { maxBytes: 12 * GiB },
+      devices: { [uuid0]: { maxBytes: 8 * GiB } },
+    })
+
+    const showRes = await capture(() =>
+      showMemoryLimits().pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(showRes.stdout).toContain("Memory limits: Custom")
+    expect(showRes.stdout).toContain("40 GB")
+    expect(showRes.stdout).toContain("8 GB")
+
+    const hwText = renderHardware({ hardware: makeMultiGpuHw(), models: [] })
+    expect(hwText).toContain("Limit         max 40 GB")
+    expect(hwText).toContain("Limit         max 8 GB")
+
+    const resetRes = await capture(() =>
+      resetMemoryLimits({ json: true }).pipe(
+        Effect.provideService(CliModelsConnection, { connect: Effect.succeed(client) }),
+      ),
+    )
+    expect(resetRes.stderr).toBe("")
+    expect(JSON.parse(resetRes.stdout).mode).toBe("automatic")
   })
 })

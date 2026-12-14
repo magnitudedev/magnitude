@@ -1,11 +1,15 @@
 //! Decode requests (`routed_route_streamed`): each expert neither the bank
 //! nor its host tier holds (the device serves the tier's itself) lands
-//! into a ready tier record of its layer's group (`experts::landing`):
-//! landed by its hint's read, or read now into staging. Each choice's
-//! record is written as its expert lands, so no landing waits for
-//! another's read, and the request's slot is answered as its last lands; a
-//! landing is no promotion into the bank, which the ranking alone decides
-//! (`promotions`).
+//! into a ready record of its layer's group (`experts::landing`): landed by
+//! its hint's read, or read now into staging, each expert by a read of its
+//! own. Each choice's record is written as its expert lands, so no landing
+//! waits for another's read, and the request's slot is answered as its
+//! last lands; a landing is no promotion into the bank, which the ranking
+//! alone decides (`promotions`). Where the bank places (unified memory)
+//! every miss read now or later lands on the device, its read's end
+//! appending it to the layer's landing list, which the step's landing
+//! launch converts as it lands (`landing::DeviceLanding`); one whose read
+//! ahead is in flight lands where that read lands, on the host.
 //!
 //! A request is served in two parts. The request service's look ([`Look`])
 //! takes the device's request with no lock of residency's and decides
@@ -13,35 +17,34 @@
 //! (`host_records::InboundTable`), whose word it claims, is read at once
 //! into a staging record taken from the pool (`staging::StagingPool`), its
 //! ranges from the load's read table (`core::ReadTable`). Residency's pass
-//! then serves the request ([`Decode::serve`]): it claims each read's tier
-//! record, builds its landing and does the request's accounting, and
+//! then serves the request ([`Decode::serve`]): it claims each read's
+//! record, joins its landing and does the request's accounting, and
 //! serves every other absent expert (kept, landing already, or one the look
 //! could not read) as before. A read's landing runs once both its read has
-//! ended and its records are claimed (`prefetch::Join`), so neither waits
+//! ended and its record is claimed (`prefetch::Join`), so neither waits
 //! for the other.
 
 use super::{Shared, Step};
 use super::core::{At, Core, ReadTable, RoutingRecord};
-use super::prefetch::{self, Join, Named, Naming, Posting, Prefetch, Reading};
+use super::prefetch::{self, Landings, Named, Naming, Posting, Prefetch, Reading};
 use super::telemetry::{Anticipation, RequestCost};
 use crate::experts::directory::{HostRecord, Park};
 use crate::experts::host_records::{Claim, Demand, Grant, InboundTable, Located};
 use crate::experts::landing::{Answer, Source};
-use crate::experts::source::Ticket;
 use crate::experts::staging::{Staged, StagingPool};
 use crate::experts::{ExchangeTable, Words};
 use crate::planning::RegionWords;
-use magnitude_kernels::{SlotTable, constants};
+use magnitude_kernels::constants;
 use std::collections::BTreeSet;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
 /// What serving a decode request reads and writes: the core, the staging,
-/// and what the watcher shares with the steps.
+/// the shared interest ledger, and what the watcher shares with the steps.
 pub(super) struct Serving<'a> {
     pub(super) core: &'a mut Core,
     pub(super) prefetch: &'a mut Prefetch,
+    pub(super) ledger: &'a mut crate::experts::interest::Ledger,
     pub(super) shared: &'a Arc<Shared>,
 }
 
@@ -51,6 +54,8 @@ pub(super) struct Serving<'a> {
 pub(super) fn fail(core: &Core, shared: &Shared, layer: usize, sequence: Step, reason: String) {
     shared.steps.fail(sequence, reason);
     core.layers[layer].file.answer(sequence, 0, true);
+    shared.transport.notify_decode_file_ready();
+    shared.events().notify();
     shared.parks.settle();
 }
 
@@ -60,6 +65,7 @@ struct Watched {
     file: ExchangeTable,
     policy: Words,
     experts: usize,
+    stack: usize,
 }
 
 /// The request service's look at the device's decode requests, taken
@@ -71,13 +77,14 @@ pub(super) struct Look {
     table: Arc<ReadTable>,
     staging: Arc<StagingPool>,
     inbound: Arc<InboundTable>,
+    overflow: Arc<crate::experts::overflow::HostOverflow>,
     /// Per layer, the last request taken.
     served: Vec<Step>,
 }
 
 /// A request the look took ([`Look::look`]): its step and layer, when it
 /// was noticed, each choice's expert (none for a held one), its absent
-/// experts, and the read it posted of those it claimed, if any.
+/// experts, and the reads it posted of those it claimed, if any.
 pub(super) struct Posted {
     pub(super) sequence: Step,
     pub(super) layer: usize,
@@ -87,13 +94,12 @@ pub(super) struct Posted {
     read: Option<PostedRead>,
 }
 
-/// The read a look posted of a request's experts: each one's staging
-/// record and its reads of the posting, when it was submitted, and the
-/// posting, or why the read engine took none.
+/// The reads a look posted of a request's experts, all at one instant
+/// (`submitted`): each one's expert, staging record, and its posting, or
+/// why the read engine took none.
 struct PostedRead {
-    landings: Vec<(usize, u32, Range<usize>)>,
+    landings: Vec<(usize, u32, Result<Posting, String>)>,
     submitted: Instant,
-    posting: Result<Posting, String>,
 }
 
 impl PostedRead {
@@ -118,12 +124,13 @@ impl Look {
             layers: core
                 .layers
                 .iter()
-                .map(|layer| Watched { file: layer.file.clone(), policy: layer.policy.clone(), experts: layer.experts })
+                .map(|layer| Watched { file: layer.file.clone(), policy: layer.policy.clone(), experts: layer.experts, stack: layer.stack })
                 .collect(),
             words: core.extents.words,
             table: core.table.clone(),
             staging,
             inbound: core.directory.inbound(),
+            overflow: core.overflow.clone(),
             served: vec![0; core.layers.len()],
         }
     }
@@ -134,38 +141,47 @@ impl Look {
     }
 
     /// Layer `layer`'s earliest file request not yet taken, taken now, by
-    /// its step: none while every slot's request is taken, or of a step
-    /// ended (read now: steps end beside the request service; one a device
-    /// error ended, which no launch waits for). A layer's requests come in
-    /// step order, the device's.
-    fn request(&mut self, shared: &Shared, layer: usize) -> Option<Step> {
+    /// its step: none while every slot's request is taken, not yet
+    /// host-visible (`Parks::decode_visible_end`), or of a step ended (read
+    /// now: steps end beside the request service; one a device error ended,
+    /// which no launch waits for). A layer's requests come in step order,
+    /// the device's.
+    fn request(&mut self, shared: &Shared, layer: usize, parked: bool) -> Option<Step> {
         let file = &self.layers[layer].file;
         let live = shared.steps.live();
-        let unserved = live.start.max(self.served[layer] + 1)..live.end;
+        let visible_end = shared.parks.decode_visible_end(layer, parked, live.end);
+        let unserved = live.start.max(self.served[layer] + 1)..visible_end;
+        if unserved.is_empty() {
+            return None;
+        }
         let sequence = file.earliest_requested(unserved, 0, |step| !shared.steps.ended(step))?;
         self.served[layer] = sequence;
         Some(sequence)
     }
 
     /// Take each layer's next request where the device's requests are the
-    /// host's to read (`Parks::parked`), each read posted at once
-    /// ([`Self::post`]): a request's reads are the step's critical path,
-    /// and nothing of residency's stands before them.
+    /// host's to read (`Parks::decode_visible_end`: parked at a `Park`,
+    /// waiting in kernels, or unified `DecodeFront` completed on a
+    /// boundary-parked backend), each read posted at once ([`Self::post`]):
+    /// a request's reads are the step's critical path, and nothing of
+    /// residency's stands before them.
     pub(super) fn look(&mut self, shared: &Shared, began: Began) -> Vec<Posted> {
-        if !shared.parks.parked() {
-            return Vec::new();
-        }
+        let parked = shared.parks.parked();
         (0..self.layers.len())
             .filter_map(|layer| {
-                let sequence = self.request(shared, layer)?;
-                Some(self.post(sequence, layer, began))
+                let sequence = self.request(shared, layer, parked)?;
+                let posted = self.post(sequence, layer, began);
+                shared.telemetry.engagement().on_layer_request(posted.noticed);
+                Some(posted)
             })
             .collect()
     }
 
-    /// Take step `sequence`'s request at `layer` and post the read of each
-    /// absent expert whose word it claims while a staging record is free;
-    /// every other absent expert is left to residency's pass.
+    /// Take step `sequence`'s request at `layer` and post a read of each
+    /// absent expert whose word it claims while a staging record is free,
+    /// each its own read engine request, all of one want, so they read in
+    /// the order posted and each lands as it ends; every other absent
+    /// expert is left to residency's pass.
     fn post(&mut self, sequence: Step, layer: usize, began: Began) -> Posted {
         let noticed = Instant::now();
         if let (Some(ended), Some(looked)) = (seismic_io::timeline::stamp(began.ended), seismic_io::timeline::stamp(began.looked)) {
@@ -192,7 +208,7 @@ impl Look {
         let mut absent: Vec<usize> = Vec::new();
         let mut choices = Vec::with_capacity(count);
         for choice in 0..count {
-            let entry = SlotTable::file_entry(choice as u64);
+            let entry = constants::FILE_ENTRY(choice as u64);
             let word = file.load(sequence, 0, entry + constants::FILE_CHOICE);
             // No record is the step's until its landing writes it
             // (`parked_reads`).
@@ -215,44 +231,64 @@ impl Look {
         seismic_io::timeline::note_at(noticed, seismic_io::timeline::Kind::Noted("notice"), sequence, (layer as i64, absent.len() as i64, count as i64));
         // Each absent expert lacked, its word claimed, into a staging
         // record: those taken beyond the claims go back.
-        let mut free = self.staging.take_up_to(absent.len());
-        let mut landings = Vec::new();
-        let mut reads = Vec::new();
+        let mut free = self.staging.take_up_to_within(absent.len(), self.table.staging_limit(layer));
+        let mut claimed = Vec::new();
         for &expert in &absent {
             if free.is_empty() {
                 break;
             }
-            if !self.inbound.claim((layer, expert)) {
+            // Already resident in pageable `HostOverflow`: skip NVMe disk read
+            // and let `Decode::resume` restore directly into `HostTier` (~35 µs).
+            if self.overflow.contains((watched.stack, expert)) {
                 continue;
             }
-            let record = free.pop().expect("a free record, looked at above");
-            let begun = reads.len();
-            reads.extend(self.table.reads(layer, expert, record));
-            landings.push((expert, record, begun..reads.len()));
+            if !self.inbound.claim((watched.stack, expert)) {
+                continue;
+            }
+            claimed.push((expert, free.pop().expect("a free record, looked at above")));
         }
         for record in free {
             self.staging.release(record);
         }
-        let read = (!landings.is_empty()).then(|| {
-            let reading = landings.len() as i64;
+        let read = (!claimed.is_empty()).then(|| {
+            let reading = claimed.len() as i64;
             seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("decided"), sequence, (layer as i64, reading, 0));
             let submitted = Instant::now();
-            let posting = prefetch::post(&self.table, reads, seismic_io::Want::now());
-            if let Ok(posting) = &posting {
-                for request in posting.ticket.requests() {
-                    seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("demand"), request, (layer as i64, sequence as i64, reading));
-                }
-            }
-            PostedRead { landings, submitted, posting }
+            let landings = claimed
+                .into_iter()
+                .map(|(expert, record)| (expert, record, read_demand(&self.table, (layer, expert), record, sequence, reading)))
+                .collect();
+            PostedRead { landings, submitted }
         });
         Posted { sequence, layer, noticed, choices, absent, read }
     }
 }
 
+/// Post a read of `staged` into staging record `record` at demand, for
+/// step `sequence`'s request: the one way a request reads its own miss, as
+/// the look posts it (`reading`, the reads it posted together) and as a miss
+/// that waited for records is read (`reading` -1). A read ahead the request
+/// finds is the ledger's to hasten (`Prefetch::want`).
+fn read_demand(table: &ReadTable, (layer, expert): Staged, record: u32, sequence: Step, reading: i64) -> Result<Posting, String> {
+    let posting = prefetch::post(
+        table,
+        table.reads(layer, expert, record),
+        table.tensor_count(layer),
+        seismic_io::Want::now(),
+        table.demand_alignment(layer),
+    );
+    if let Ok(posting) = &posting {
+        for request in posting.ticket.requests() {
+            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("demand"), request, (layer as i64, sequence as i64, reading));
+        }
+    }
+    posting
+}
+
 /// How a request's absent expert lands: read now, the look's posted read
 /// of it, its tier record
 /// claimed as residency serves it; already landed in a tier record; or once
-/// its read ahead (a hint's or the tier's fill's, hastened to demand) has
+/// its read ahead (a hint's or the cover's, hastened to demand) has
 /// landed, or, the look having read nothing of it (no staging record free,
 /// or it was not lacked then and is now), once a staging and a tier record
 /// are (`Waiting`): a shortage of records is backpressure, never a failure,
@@ -284,24 +320,23 @@ struct Waiting {
     record: bool,
 }
 
-/// A served request's posted read (`ticket`, joined by `join`), some of
-/// whose tier records were short as it was served: its `landings` wait for
-/// them, in order, its read running or ended ([`prefetch::Join`]); the
-/// others land as they would.
+/// A served request's posted reads some of whose records were short as it
+/// was served: its `landings` wait for them, in order, their reads running
+/// or ended ([`prefetch::Join`]); the others land as they would. Its host
+/// landings' measure, where the host lands them.
 struct Unclaimed {
     at: At,
     naming: Naming,
-    ticket: Arc<Ticket>,
-    join: Arc<Join>,
     landings: Vec<Landing>,
+    measured: Arc<Landings>,
 }
 
-/// A posted read's landing of one expert: its staging record and its reads
-/// of the posting, and its request's rows and answer.
+/// A posted read's landing of one expert: its staging record and posting,
+/// and its request's rows and answer.
 struct Landing {
     expert: usize,
     record: u32,
-    reads: Range<usize>,
+    posting: Posting,
     rows: BTreeSet<usize>,
     answer: Answer,
 }
@@ -330,7 +365,7 @@ impl Decode {
 }
 
 /// The records the device may still read at or after its park at `layer`
-/// of step `sequence` (its tier wait) that its route resolved there (its
+/// of step `sequence` (its landing launch) that its route resolved there (its
 /// routing record's sources), each as (group, record) of the records the
 /// host lands into (`landing::Source`, under every placer); those
 /// answered for its request are outstanding answers, which nothing takes
@@ -362,50 +397,36 @@ pub(super) fn parked_reads(core: &Core, shared: &Shared, layer: usize, sequence:
 /// the park may name ([`parked_reads`]), nor a request's outstanding answer
 /// (`HostRecords::answer`). The record taken answers the parked request
 /// once it lands. None once the parked step ended: nothing waits on it.
-fn demand_claim(core: &mut Core, shared: &Shared, staged: Staged, demand: Demand, park: &Park) -> Option<Claim> {
-    let read = parked_reads(core, shared, staged.0, park.point.sequence)?;
+fn demand_claim(core: &mut Core, shared: &Shared, (layer, expert): Staged, demand: Demand, park: &Park) -> Option<Claim> {
+    let read = parked_reads(core, shared, layer, park.point.sequence)?;
     core.directory.release(park, &read);
-    Some(core.directory.claim_demand(staged, demand, &read, park))
+    let claim = core.directory.claim_demand((core.stack(layer), expert), demand, &read, park);
+    if let Claim::Taken(ref grant) = claim {
+        shared
+            .transport
+            .bump_source_generation(core.layers[layer].group, grant.record() as usize);
+    }
+    Some(claim)
 }
 
-/// A posted read's tier record for `staged`: taken, or none while the tier
-/// has none to take or once the parked step ended (`Decode::resume` gives
-/// its read up).
-fn posted_claim(core: &mut Core, shared: &Shared, staged: Staged, park: &Park) -> Option<Grant> {
-    match demand_claim(core, shared, staged, Demand::Posted, park)? {
-        Claim::Taken(grant) => Some(grant),
-        Claim::Short => None,
-        Claim::Kept(_) | Claim::Landing => unreachable!("a posted read's claim finds its expert lacked"),
-    }
-}
-
-/// Give up a posted read's `landings` at `layer`, each (expert, staging
-/// record), whose tier records were never claimed: their experts are
-/// lacked again, the read's pieces not yet taken are cancelled where it
-/// lands nothing else, and their staging frees as the read ends
-/// (`Join::claimed`), at once where the read engine took none. Until then
-/// the records stay taken, so the load's traffic is not quiet
-/// (`Prefetch::outstanding`).
-fn give_up(core: &mut Core, prefetch: &Prefetch, shared: &Shared, layer: usize, read: Option<(Arc<Ticket>, Arc<Join>)>, landings: impl IntoIterator<Item = (usize, u32)>) {
-    let mut records = Vec::new();
-    for (expert, record) in landings {
-        core.directory.unposted(layer, expert);
-        records.push(record);
-    }
+/// Give up a posted read of `expert` at `layer` into staging record
+/// `record`, whose record was never claimed: its expert is lacked again,
+/// the read's pieces not yet taken are cancelled, and its staging frees as
+/// the read ends (`Join::claimed`), at once where the read engine took
+/// none. Until then the record stays taken, so the load's traffic is not
+/// quiet (`Prefetch::outstanding`).
+fn give_up(core: &mut Core, prefetch: &Prefetch, shared: &Shared, (layer, expert): Staged, record: u32, posting: Option<Posting>) {
+    core.directory.unposted(core.stack(layer), expert);
     let (staging, events) = (prefetch.staging.clone(), shared.events().clone());
     let free = move || {
-        for record in records {
-            staging.release(record);
-        }
+        staging.release(record);
         events.notify();
     };
-    match read {
+    match posting {
         None => free(),
-        Some((mut ticket, join)) => {
-            if let Some(ticket) = Arc::get_mut(&mut ticket) {
-                ticket.cancel();
-            }
-            join.claimed(move |_, _, _| {
+        Some(Posting { mut ticket, join, .. }) => {
+            ticket.cancel();
+            join.claimed(move |_, _| {
                 // Every request of the ticket has ended: dropping it waits
                 // for none.
                 drop(ticket);
@@ -422,11 +443,34 @@ fn give_up(core: &mut Core, prefetch: &Prefetch, shared: &Shared, layer: usize, 
 /// as they resume (`Decode::resume`), so they claim in the order they were
 /// read.
 fn posted_claims(core: &mut Core, shared: &Shared, layer: usize, experts: impl IntoIterator<Item = usize>, park: &Park) -> Vec<Option<Grant>> {
+    let experts: Vec<usize> = experts.into_iter().collect();
+    if experts.is_empty() {
+        return Vec::new();
+    }
+    let Some(read) = parked_reads(core, shared, layer, park.point.sequence) else {
+        return (0..experts.len()).map(|_| None).collect();
+    };
+    core.directory.release(park, &read);
+    let group = core.layers[layer].group;
     let mut short = false;
     experts
         .into_iter()
         .map(|expert| {
-            let grant = if short { None } else { posted_claim(core, shared, (layer, expert), park) };
+            if short {
+                return None;
+            }
+            let grant = match core.directory.claim_demand((core.stack(layer), expert), Demand::Posted, &read, park) {
+                Claim::Taken(grant) => {
+                    shared
+                        .transport
+                        .bump_source_generation(group, grant.record() as usize);
+                    Some(grant)
+                }
+                Claim::Short => None,
+                Claim::Kept(_) | Claim::Landing => {
+                    unreachable!("a posted read's claim finds its expert lacked")
+                }
+            };
             short |= grant.is_none();
             grant
         })
@@ -440,15 +484,16 @@ fn request_ended(core: &Core, shared: &Shared, layer: usize, sequence: Step) -> 
 }
 
 impl Posted {
-    /// Give up this request's posted read, serving having ended before
+    /// Give up this request's posted reads, serving having ended before
     /// residency served it ([`give_up`]); its choices are refused with the
     /// rest (`liveness::refuse`). Whether it posted any.
     pub(super) fn give_up(self, core: &mut Core, prefetch: &Prefetch, shared: &Shared) -> bool {
-        let Some(PostedRead { landings, posting, .. }) = self.read else {
+        let Some(PostedRead { landings, .. }) = self.read else {
             return false;
         };
-        let read = posting.ok().map(|Posting { ticket, join }| (Arc::new(ticket), join));
-        give_up(core, prefetch, shared, self.layer, read, landings.into_iter().map(|(expert, record, _)| (expert, record)));
+        for (expert, record, posting) in landings {
+            give_up(core, prefetch, shared, (self.layer, expert), record, posting.ok());
+        }
         true
     }
 }
@@ -469,14 +514,15 @@ impl Decode {
     /// next turn to learn it. True when any landing was learned, or any
     /// miss claimed, answered, landed or dropped.
     pub(super) fn resume(&mut self, serving: Serving<'_>) -> bool {
-        let Serving { core, prefetch, shared } = serving;
-        let mut progressed = !(self.waiting.is_empty() && self.unclaimed.is_empty()) && prefetch.settle(&mut core.directory);
+        let Serving { core, prefetch, ledger, shared } = serving;
+        let mut progressed = !(self.waiting.is_empty() && self.unclaimed.is_empty()) && prefetch.settle(&mut core.directory, ledger, shared).0;
         let ended = |core: &Core, at: At| request_ended(core, shared, at.point.layer, at.point.sequence);
         for mut unclaimed in std::mem::take(&mut self.unclaimed) {
             let (at, layer) = (unclaimed.at, unclaimed.at.point.layer);
             if ended(core, at) {
-                let Unclaimed { ticket, join, landings, .. } = unclaimed;
-                give_up(core, prefetch, shared, layer, Some((ticket, join)), landings.into_iter().map(|landing| (landing.expert, landing.record)));
+                for Landing { expert, record, posting, .. } in unclaimed.landings {
+                    give_up(core, prefetch, shared, (layer, expert), record, Some(posting));
+                }
                 progressed = true;
                 continue;
             }
@@ -491,7 +537,7 @@ impl Decode {
                 }
             }
             if !claimed.is_empty() {
-                land(core, prefetch, shared, &unclaimed, claimed, None);
+                land(core, prefetch, shared, &unclaimed, claimed);
                 progressed = true;
             }
             if !unclaimed.landings.is_empty() {
@@ -509,20 +555,24 @@ impl Decode {
         let mut index = 0;
         while let Some(waits) = waiting.get(index) {
             let (layer, expert) = (waits.at.point.layer, waits.expert);
+            let stack = core.stack(layer);
             let staged = (layer, expert);
-            match core.directory.located(layer, expert) {
+            match core.directory.located(stack, expert) {
                 // Kept already (landed meanwhile by its read ahead), or
                 // graced, taken back as it was: answered with its record.
                 Located::Kept(tier) | Located::Graced(tier) => {
-                    core.directory.answer(layer, HostRecord(tier), waits.at.point);
+                    core.directory.answer(stack, HostRecord(tier), waits.at.point);
                     waiting.remove(index).answer.publish(Some(tier));
                     progressed = true;
                     continue;
                 }
-                // A landing of it is in flight, hastened to demand: it
-                // lands it, or fails and lacks it again.
+                // A landing of it is in flight, hastened to demand as the
+                // ledger orders it (one may have begun since its request
+                // was served, the cover's): it lands it, or fails and lacks
+                // it again.
                 Located::Landing => {
-                    prefetch.hasten(staged);
+                    let at = waits.at;
+                    prefetch.want(core, ledger, shared, at, &[expert]);
                     index += 1;
                     continue;
                 }
@@ -537,7 +587,50 @@ impl Decode {
                     shared.landings.waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             };
-            let Some(record) = prefetch.staging.take_beyond(0) else {
+            // Fast path: already converted in pageable `HostOverflow` RAM ->
+            // restore directly into a claimed `HostTier` record with zero NVMe
+            // I/O, zero staging slot, and zero CPU format conversion (~35 µs).
+            if let Some(payload) = core.overflow.get((stack, expert)) {
+                let park = shared.steps.park(waits.at.point, core.layers.len());
+                let grant = match demand_claim(core, shared, staged, Demand::Lacked, &park) {
+                    Some(Claim::Taken(grant)) => grant,
+                    None => {
+                        waiting.remove(index);
+                        progressed = true;
+                        continue;
+                    }
+                    Some(_) => {
+                        short(&mut waiting);
+                        break;
+                    }
+                };
+                let tier = grant.record();
+                let group = core.layers[layer].group;
+                let tier_tensors = core.groups[group]
+                    .tier
+                    .as_ref()
+                    .expect("HostOverflow restore requires a HostTier");
+                // SAFETY: `grant` exclusively owns `Host::Landing` record `tier`
+                // (unmapped, no concurrent GPU or CPU reader/writer).
+                unsafe {
+                    crate::experts::overflow::HostOverflow::copy_to_tier(&payload, tier_tensors, tier);
+                }
+                // Remove from `HostOverflow` after restoring into `HostTier` so
+                // `VRAM ⊥ HostTier ⊥ HostOverflow` stays strictly disjoint (1-for-1
+                // lossless swap with the cold victim captured in `refill_tier`).
+                core.overflow.remove((stack, expert));
+                grant.map();
+                core.directory.landed(stack, HostRecord(tier), expert, Some(waits.at.point.sequence));
+                core.directory.answer(stack, HostRecord(tier), waits.at.point);
+                let waits = waiting.remove(index);
+                if waits.record {
+                    crate::experts::landing::LandingAccount::add(&shared.landings.waited, waits.named.elapsed());
+                }
+                waits.answer.publish(Some(tier));
+                progressed = true;
+                continue;
+            }
+            let Some(record) = prefetch.staging.take_beyond_within(0, core.table.staging_limit(layer)) else {
                 short(&mut waiting);
                 break;
             };
@@ -565,32 +658,21 @@ impl Decode {
             if waits.record {
                 crate::experts::landing::LandingAccount::add(&shared.landings.waited, waits.named.elapsed());
             }
-            let reads = core.table.reads(layer, expert, record);
-            let count = reads.len();
-            let landing = Named {
-                landing: core.landing(grant, record),
-                staged: record,
-                reads: 0..count,
-                rows: waits.rows,
-                answer: waits.answer,
-            };
             let naming = Naming { layer, sequence: waits.at.point.sequence, named: waits.named };
-            match prefetch::post(&core.table, reads, seismic_io::Want::now()) {
-                Ok(Posting { ticket, join }) => {
-                    for request in ticket.requests() {
-                        seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("demand"), request, (layer as i64, naming.sequence as i64, -1));
-                    }
+            match read_demand(&core.table, staged, record, naming.sequence, -1) {
+                Ok(posting) => {
                     seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("plan"), naming.sequence, (layer as i64, expert as i64, 5));
-                    prefetch::account(&ticket, &join, naming, None, shared);
-                    prefetch.demand((&Arc::new(ticket), &join), vec![landing], vec![(record, staged, tier, naming.sequence)], naming, None, shared)
+                    prefetch::account(&[&posting], naming, None, shared);
+                    let named = Named { expert, posting, staged: record, grant, rows: waits.rows, answer: waits.answer };
+                    prefetch.demand(core, named, naming, waits.at.point, &Landings::new(layer, 1), shared);
                 }
                 // The read was never made: as a failed read, only the rows that named the
                 // expert fail, and its wait is answered with none, so the rest of the step serves.
                 Err(reason) => {
-                    core.directory.unlanded(layer, HostRecord(tier));
+                    core.directory.unlanded(stack, HostRecord(tier));
                     prefetch.staging.release(record);
-                    shared.steps.fail_request_rows(naming.sequence, layer, &landing.rows, reason);
-                    landing.answer.publish(None);
+                    shared.steps.fail_request_rows(naming.sequence, layer, &waits.rows, reason);
+                    waits.answer.publish(None);
                 }
             }
         }
@@ -605,7 +687,7 @@ impl Decode {
     /// flight (hastened to demand), or waiting for records; and the
     /// request's accounting.
     pub(super) fn serve(&mut self, posted: Posted, at: At, serving: Serving<'_>) {
-        let Serving { core, prefetch, shared } = serving;
+        let Serving { core, prefetch, ledger, shared } = serving;
         // A request whose step ended before residency served it is given
         // up: its posted read's staging frees as it ends.
         if request_ended(core, shared, posted.layer, posted.sequence) {
@@ -626,57 +708,86 @@ impl Decode {
         let placer = core.extents.placer;
         // Each absent expert answers once, the last the slot.
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(absent.len()));
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answer_of = |expert: usize| Answer {
             layer,
             file: file.clone(),
             sequence,
             choices: named(expert).collect(),
             pending: pending.clone(),
+            failed: failed.clone(),
             placer,
             steps: shared.steps.clone(),
             parks: shared.parks.clone(),
+            transport: shared.transport.clone(),
         };
         let naming = Naming { layer, sequence, named: started };
         // Each absent expert's landing: the look's read, a read ahead's,
         // hastened to demand (reading), or one read once records are free.
         // The request's lead is the layers since its last read a route
         // issued was submitted: none where every miss had landed already, a
-        // read it never saw. A fill's read no route issued is a demand's to
-        // it: no prediction made it.
+        // read it never saw. A read no route issued (the cover's, or another
+        // request's) is a demand's to it: no prediction made it.
         let mut served = RequestCost { missed: absent.clone(), ..RequestCost::default() };
         let mut plans = Vec::with_capacity(absent.len());
         let mut lead: Option<u64> = None;
         let record_bytes = core.layers[layer].expert_bytes();
+        let stack = core.stack(layer);
         for &expert in &absent {
-            let staged = (layer, expert);
+            let staged = (stack, expert);
             let mut taken_from = |from: At| {
                 let layers = from.runs_until(at);
                 lead = Some(lead.map_or(layers, |lead| lead.min(layers)));
             };
             let (plan, anticipation) = match read.as_ref().is_some_and(|read| read.reads(expert)) {
-                true => (Plan::Posted, Some(Anticipation::Demand)),
-                false => match core.directory.located(layer, expert) {
+                true => {
+                    shared.telemetry.engagement().record_exposed(record_bytes);
+                    (Plan::Posted, Some(Anticipation::Demand))
+                }
+                false => match core.directory.located(stack, expert) {
                     // Kept already: landed after the route resolved it (a
                     // read ahead's that ended and settled since), or graced
                     // since and taken back as it was ([`HostRecords::answer`]):
                     // answered with its record, an outstanding answer from
                     // now, which no claim of the request's other misses takes.
                     Located::Kept(tier) | Located::Graced(tier) => {
-                        core.directory.answer(layer, HostRecord(tier), point);
+                        core.directory.answer(stack, HostRecord(tier), point);
+                        if let Some(lp) = prefetch.take_landed_prefetch(staged) {
+                            shared.telemetry.engagement().record_landed_hit(lp.bytes, lp.carryover);
+                        }
                         (Plan::Unread(Unread::Kept(tier)), None)
                     }
-                    // A landing of it is in flight, whoever's (a read
-                    // ahead's, another request's, the fill's): it waits for
-                    // it, hastened to demand.
-                    Located::Landing => match prefetch.hasten(staged) {
-                        Some(Reading::Hint(issued)) => {
+                    // A landing of it is in flight, whoever's (a read ahead's,
+                    // carryover's, the cover's, another request's): it waits
+                    // for it, hastened to demand ([`Prefetch::want`], below).
+                    Located::Landing => match prefetch.reading(staged) {
+                        Some(Reading::Predicted(issued)) => {
                             taken_from(issued);
+                            prefetch.mark_inbound_hit(staged);
+                            shared.telemetry.engagement().record_staged_hit(record_bytes, false);
                             (Plan::Unread(Unread::Reading), Some(Anticipation::Reading))
                         }
-                        Some(Reading::Unpredicted) | None => (Plan::Unread(Unread::Reading), Some(Anticipation::Demand)),
+                        Some(Reading::Carryover) => {
+                            prefetch.mark_inbound_hit(staged);
+                            shared.telemetry.engagement().record_staged_hit(record_bytes, true);
+                            (Plan::Unread(Unread::Reading), Some(Anticipation::Demand))
+                        }
+                        Some(Reading::Unpredicted) | None => {
+                            shared.telemetry.engagement().record_exposed(record_bytes);
+                            (Plan::Unread(Unread::Reading), Some(Anticipation::Demand))
+                        }
                     },
-                    // The look read nothing of it: it waits for records.
-                    Located::Lacked => (Plan::Unread(Unread::Waits), Some(Anticipation::Demand)),
+                    // The look read nothing of it: if held in pageable
+                    // `HostOverflow`, `Decode::resume` restores it directly
+                    // from RAM with 0 SSD bytes; else it waits for SSD records.
+                    Located::Lacked => {
+                        if core.overflow.contains(staged) {
+                            (Plan::Unread(Unread::Waits), None)
+                        } else {
+                            shared.telemetry.engagement().record_exposed(record_bytes);
+                            (Plan::Unread(Unread::Waits), Some(Anticipation::Demand))
+                        }
+                    }
                 },
             };
             let code = match (&plan, anticipation) {
@@ -694,30 +805,22 @@ impl Decode {
             }
             plans.push((expert, plan));
         }
-        // The posted read's tier records, each claimed now: a short tier
-        // leaves its landing waiting for one, its read in flight
-        // (`Self::resume`).
+        // Every absent expert is wanted now, certainly: the ledger hastens
+        // each read ahead it finds to demand.
+        prefetch.want(core, ledger, shared, at, &absent);
+        // The posted reads' records, each claimed now (of a read the engine
+        // took): a short tier leaves its landing waiting for one, its read
+        // in flight (`Self::resume`).
         let read = read.map(|read| {
-            let grants = match read.posting {
-                Ok(_) => posted_claims(core, shared, layer, read.landings.iter().map(|&(expert, ..)| expert), &shared.steps.park(point, core.layers.len())),
-                Err(_) => Vec::new(),
-            };
+            let posted = read.landings.iter().filter(|(.., posting)| posting.is_ok()).map(|&(expert, ..)| expert);
+            let grants = posted_claims(core, shared, layer, posted, &shared.steps.park(point, core.layers.len()));
             (read, grants)
         });
         let short = read.as_ref().map_or(0, |(_, grants): &(PostedRead, Vec<Option<Grant>>)| grants.iter().filter(|grant| grant.is_none()).count());
         seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("claimed"), sequence, (layer as i64, read.as_ref().map_or(0, |(read, _)| read.landings.len()) as i64, short as i64));
-        // Its own hints hastened, the device is at this layer: the hints of
-        // layers it has begun or passed read nothing more. Cancelling them
-        // frees no record now (a cancelled read frees its own as it ends).
-        prefetch.cancel_passed(core, &shared.steps, Some((sequence, layer)));
-        // The next request's victims, prepared now its reads are in flight
-        // where this one took any or they are of an earlier step: a claim
-        // then takes the first still free, scanning nothing while its step
-        // waits. Twice a request's choices, as some are read by the step a
-        // claim parks or gone by then.
-        if read.is_some() {
+        let has_read = read.is_some();
+        if has_read {
             lead = Some(0);
-            core.directory.prepare_demand(layer, 2 * width as usize, sequence);
         }
         served.lead = lead;
         served.misses = served.missed.len() as u64;
@@ -726,57 +829,47 @@ impl Decode {
         // Counted before any answer, which releases the device to complete
         // the step: no landing is registered yet, nor answer published.
         shared.telemetry.serve(layer, sequence, served);
-        // The device's convert holds its staging until the device is past
-        // this barrier, which opens only once every miss is answered, so a
-        // miss waiting for a record rules it out: the host's landings free
-        // their records without the device.
-        let convertible = short == 0 && !plans.iter().any(|(_, plan)| matches!(plan, Plan::Unread(Unread::Waits)));
-        if let Some((PostedRead { landings, submitted, posting }, grants)) = read {
-            let reading = landings.len();
-            match posting {
-                // The tier map's unmappings, a ready record's reclaim among
-                // them, were stored as each claim took its record, before
-                // any landing starts: no step after the parked one resolves
-                // an unmapped expert to a record a landing writes, however
-                // soon the landing answers.
-                Ok(Posting { ticket, join }) => {
-                    let timed = (reading == absent.len()).then_some((reading as u64 * record_bytes, submitted));
-                    prefetch::account(&ticket, &join, naming, timed, shared);
-                    let mut unclaimed = Unclaimed { at, naming, ticket: Arc::new(ticket), join, landings: Vec::new() };
-                    let mut claimed = Vec::new();
-                    for ((expert, record, reads), grant) in landings.into_iter().zip(grants) {
-                        let landing = Landing { expert, record, reads, rows: rows_of(expert), answer: answer_of(expert) };
-                        match grant {
-                            Some(grant) => claimed.push((landing, grant)),
-                            None => unclaimed.landings.push(landing),
-                        }
-                    }
-                    // Where a request's misses land is priced per request:
-                    // the device's convert past its barrier, or the host's
-                    // landing.
-                    let device = core.layers[layer]
-                        .landing
-                        .clone()
-                        .filter(|_| convertible && shared.telemetry.device_lands(layer, reading as u64))
-                        .map(|words| (words, core.layers[layer].file.clone(), point));
-                    if !claimed.is_empty() {
-                        land(core, prefetch, shared, &unclaimed, claimed, device);
-                    }
-                    if !unclaimed.landings.is_empty() {
-                        self.unclaimed.push(unclaimed);
-                    }
+        // Retire passed read-ahead interests (any needed expert in `absent` was
+        // already hastened above) before publishing answers so unneeded hints
+        // are cancelled before the device moves on.
+        prefetch.pass(core, ledger, shared, Some((sequence, layer)));
+        if let Some((PostedRead { landings, submitted }, grants)) = read {
+            // The tier map's unmappings, a ready record's reclaim among
+            // them, were stored as each claim took its record, before any
+            // landing starts: no step after the parked one resolves an
+            // unmapped expert to a record a landing writes, however soon
+            // the landing answers.
+            let (mut posted, mut failed) = (Vec::new(), Vec::new());
+            for (expert, record, posting) in landings {
+                match posting {
+                    Ok(posting) => posted.push(Landing { expert, record, posting, rows: rows_of(expert), answer: answer_of(expert) }),
+                    Err(reason) => failed.push((expert, record, reason)),
                 }
-                // The reads were never made: as failed reads, only the rows
-                // that named their experts fail, and their waits are
-                // answered with none, so the rest of the step serves.
-                Err(reason) => {
-                    let experts = landings.iter().map(|&(expert, ..)| expert).collect::<Vec<_>>();
-                    give_up(core, prefetch, shared, layer, None, landings.into_iter().map(|(expert, record, _)| (expert, record)));
-                    for expert in experts {
-                        shared.steps.fail_request_rows(sequence, layer, &rows_of(expert), reason.clone());
-                        answer_of(expert).publish(None);
-                    }
+            }
+            let reading = posted.len();
+            let timed = (reading == absent.len()).then_some((reading as u64 * record_bytes, submitted));
+            prefetch::account(&posted.iter().map(|landing| &landing.posting).collect::<Vec<_>>(), naming, timed, shared);
+            let mut unclaimed = Unclaimed { at, naming, landings: Vec::new(), measured: Landings::new(layer, reading) };
+            let mut claimed = Vec::new();
+            for (landing, grant) in posted.into_iter().zip(grants) {
+                match grant {
+                    Some(grant) => claimed.push((landing, grant)),
+                    None => unclaimed.landings.push(landing),
                 }
+            }
+            if !claimed.is_empty() {
+                land(core, prefetch, shared, &unclaimed, claimed);
+            }
+            if !unclaimed.landings.is_empty() {
+                self.unclaimed.push(unclaimed);
+            }
+            // The reads never made: as failed reads, only the rows that
+            // named their experts fail, and their waits are answered with
+            // none, so the rest of the step serves.
+            for (expert, record, reason) in failed {
+                give_up(core, prefetch, shared, (layer, expert), record, None);
+                shared.steps.fail_request_rows(sequence, layer, &rows_of(expert), reason);
+                answer_of(expert).publish(None);
             }
         }
         let mut waits = false;
@@ -798,28 +891,23 @@ impl Decode {
         // landings held until residency's advance learned their end) is
         // read now, its records free since.
         if waits {
-            self.resume(Serving { core, prefetch, shared });
+            self.resume(Serving { core, prefetch, ledger, shared });
+        }
+        // Off the parked request's critical path (landings, answers and
+        // reads are now in flight): prepare victims for subsequent requests.
+        if has_read {
+            core.directory.prepare_demand(stack, 2 * width as usize, sequence);
         }
     }
 }
 
-/// Join landings `claimed` of `unclaimed`'s read, each with its tier
-/// record, to the read (`Prefetch::demand`): landed on the device where
-/// `device` names the words of the request's barrier, else on the host.
-fn land(
-    core: &Core,
-    prefetch: &mut Prefetch,
-    shared: &Arc<Shared>,
-    unclaimed: &Unclaimed,
-    claimed: Vec<(Landing, Grant)>,
-    device: Option<(Arc<crate::experts::landing::DeviceWords>, ExchangeTable, crate::experts::directory::Point)>,
-) {
-    let Unclaimed { at, naming, ticket, join, .. } = unclaimed;
-    let (layer, sequence) = (at.point.layer, at.point.sequence);
-    let (mut named, mut tracked) = (Vec::with_capacity(claimed.len()), Vec::with_capacity(claimed.len()));
-    for (Landing { expert, record, reads, rows, answer }, grant) in claimed {
-        tracked.push((record, (layer, expert), grant.record(), sequence));
-        named.push(Named { landing: core.landing(grant, record), staged: record, reads, rows, answer });
+/// Join landings `claimed` of `unclaimed`'s reads, each with its record,
+/// to its read (`Prefetch::demand`): on the device where the bank places,
+/// else on the host.
+fn land(core: &Core, prefetch: &mut Prefetch, shared: &Arc<Shared>, unclaimed: &Unclaimed, claimed: Vec<(Landing, Grant)>) {
+    let Unclaimed { at, naming, measured, .. } = unclaimed;
+    for (Landing { expert, record, posting, rows, answer }, grant) in claimed {
+        let named = Named { expert, posting, staged: record, grant, rows, answer };
+        prefetch.demand(core, named, *naming, at.point, measured, shared);
     }
-    prefetch.demand((ticket, join), named, tracked, *naming, device, shared);
 }

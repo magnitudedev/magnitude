@@ -4,7 +4,7 @@ use pyo3::types::{PyBytes, PyTuple};
 use seismic::dynamic as d;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 fn error(e: d::Error) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err((e.kind.to_owned(), e.message))
@@ -14,20 +14,73 @@ fn element(name: &str) -> PyResult<seismic::Element> {
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("unknown element {name}")))
 }
 /// The process's devices, over the inventory discovered on first use.
-fn discovered() -> PyResult<&'static Mutex<seismic::Devices>> {
-    static DISCOVERED: OnceLock<Mutex<seismic::Devices>> = OnceLock::new();
-    if let Some(c) = DISCOVERED.get() {
-        return Ok(c);
+fn with_discovered<R>(f: impl FnOnce(&seismic::Devices) -> PyResult<R>) -> PyResult<R> {
+    static DISCOVERED: Mutex<Option<seismic::Devices>> = Mutex::new(None);
+    let mut guard = DISCOVERED.lock().expect("discovered devices lock poisoned");
+    if guard.is_none() {
+        let discovered = seismic::Devices::discover(&[])
+            .map_err(|e| error(d::Error::new("TargetError", e)))?;
+        *guard = Some(discovered);
     }
-    let c = seismic::Devices::discover(&[]).map_err(|e| error(d::Error::new("TargetError", e)))?;
-    let _ = DISCOVERED.set(Mutex::new(c));
-    Ok(DISCOVERED.get().expect("devices discovered"))
+    f(guard.as_ref().expect("devices discovered"))
+}
+
+/// Each executor opened in the process, with the tallies of its stores
+/// ([`seismic::Devices::tallies`]) it was opened over.
+static TALLIES: Mutex<Vec<(seismic::ExecutorId, Vec<seismic::memory::Tally>)>> = Mutex::new(Vec::new());
+
+/// Executor `id` of `devices`, opened once in the process over tallies of
+/// its stores.
+fn open_tallied(devices: &seismic::Devices, id: seismic::ExecutorId) -> Result<seismic::Device, seismic::OpenError> {
+    let tallies = {
+        let mut held = TALLIES.lock().expect("tally list lock poisoned");
+        match held.iter().find(|(of, _)| *of == id) {
+            Some((_, tallies)) => tallies.clone(),
+            None => {
+                let tallies = devices.tallies(id);
+                held.push((id, tallies.clone()));
+                tallies
+            }
+        }
+    };
+    let stores = tallies.iter().map(|tally| std::sync::Arc::new(tally.clone()) as std::sync::Arc<dyn seismic::memory::Store>).collect();
+    devices.open_in(id, Default::default(), stores)
+}
+
+/// The tally of `device`'s own store, of those it was opened over
+/// ([`open_tallied`], the frontend's only open).
+fn device_tally(device: &seismic::Device) -> seismic::memory::Tally {
+    let identity = device.topology().store_identity(device.device_store()).expect("the device store is of its topology");
+    let held = TALLIES.lock().expect("tally list lock poisoned");
+    held.iter()
+        .find(|(of, _)| *of == device.info().id())
+        .and_then(|(_, tallies)| tallies.iter().find(|tally| seismic::memory::Store::identity(*tally) == &identity))
+        .cloned()
+        .expect("invariant violated: a device the frontend did not open over its tallies")
 }
 
 #[pyclass(name = "Device", frozen)]
 #[derive(Clone)]
 struct Device {
     inner: seismic::Device,
+    /// The tally of the device's own store, which counts and bounds what it
+    /// holds there: the frontend keeps no ledger of its own.
+    tally: seismic::memory::Tally,
+}
+
+impl Device {
+    /// `inner`, a device the frontend opened over its tallies.
+    fn opened(inner: seismic::Device) -> Self {
+        let tally = device_tally(&inner);
+        Self { inner, tally }
+    }
+
+    /// What allocations on it are charged to: the tallies it was opened
+    /// over ([`open_tallied`]), each its store's one entry, minted for each
+    /// allocating call.
+    fn charges(&self) -> seismic::Charges {
+        seismic::Charges::tally(&self.inner)
+    }
 }
 #[pymethods]
 impl Device {
@@ -43,14 +96,12 @@ impl Device {
     fn capabilities(&self) -> Vec<String> {
         self.inner.capabilities().to_vec()
     }
-    fn device_ledger(&self) -> (u64, u64, Option<u64>, u64) {
-        let ledger = self.inner.device_ledger();
-        (ledger.charged, ledger.claim, ledger.bound, ledger.high_water)
+    fn device_ledger(&self) -> (u64, u64) {
+        (self.tally.held(), self.inner.high_water())
     }
     fn set_device_bound(&self, bytes: Option<u64>) -> PyResult<()> {
-        self.inner
-            .bound(seismic::Ledger::Own(self.inner.device_store()), bytes)
-            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+        self.tally.bound(bytes.unwrap_or(u64::MAX));
+        Ok(())
     }
     fn __repr__(&self) -> String {
         format!("Device({}, {:?})", self.backend(), self.name())
@@ -58,18 +109,19 @@ impl Device {
 }
 #[pyfunction]
 fn devices() -> PyResult<Vec<(String, String, String)>> {
-    let c = discovered()?.lock().unwrap();
-    Ok(c.topology()
-        .executors()
-        .iter()
-        .map(|i| {
-            (
-                i.selector().to_string(),
-                i.name().to_owned(),
-                i.backend().as_str().to_owned(),
-            )
-        })
-        .collect())
+    with_discovered(|c| {
+        Ok(c.topology()
+            .executors()
+            .iter()
+            .map(|i| {
+                (
+                    i.selector().to_string(),
+                    i.name().to_owned(),
+                    i.backend().as_str().to_owned(),
+                )
+            })
+            .collect())
+    })
 }
 /// Opens an exact device selector (`host-cpu`, `metal:…`, `cuda:…`), or,
 /// for low-level use, the first device of a backend name (`cpu`, `metal`).
@@ -77,28 +129,27 @@ fn devices() -> PyResult<Vec<(String, String, String)>> {
 fn device(py: Python<'_>, selector: &str) -> PyResult<Device> {
     let selector = selector.to_owned();
     py.detach(move || {
-        let c = discovered()?.lock().unwrap();
-        let id = match selector.parse::<seismic::ExecutorSelector>() {
-            Ok(exact) => c
-                .resolve(exact)
-                .map_err(|e| error(d::Error::new("TargetError", e)))?,
-            Err(_) => c
-                .topology()
-                .executors()
-                .iter()
-                .find(|i| i.backend().as_str() == selector)
-                .map(|i| i.id())
-                .ok_or_else(|| {
-                    error(d::Error::new(
-                        "TargetError",
-                        format!("no device matches `{selector}`"),
-                    ))
-                })?,
-        };
-        Ok(Device {
-            inner: c
-                .open(id)
-                .map_err(|e| error(d::Error::new("TargetError", e)))?,
+        with_discovered(|c| {
+            let id = match selector.parse::<seismic::ExecutorSelector>() {
+                Ok(exact) => c
+                    .resolve(exact)
+                    .map_err(|e| error(d::Error::new("TargetError", e)))?,
+                Err(_) => c
+                    .topology()
+                    .executors()
+                    .iter()
+                    .find(|i| i.backend().as_str() == selector)
+                    .map(|i| i.id())
+                    .ok_or_else(|| {
+                        error(d::Error::new(
+                            "TargetError",
+                            format!("no device matches `{selector}`"),
+                        ))
+                    })?,
+            };
+            let inner =
+                open_tallied(c, id).map_err(|e| error(d::Error::new("TargetError", e)))?;
+            Ok(Device::opened(inner))
         })
     })
 }
@@ -118,20 +169,20 @@ impl Tensor {
         shape: Vec<u64>,
         bytes: Vec<u8>,
     ) -> PyResult<Self> {
-        let device = device.inner.clone();
+        let charges = device.charges();
         let element = element(name)?;
         py.detach(move || {
-            d::Tensor::from_host(&device, element, &shape, &bytes)
+            d::Tensor::from_host(&charges, element, &shape, &bytes)
                 .map(|inner| Self { inner })
                 .map_err(error)
         })
     }
     #[staticmethod]
     fn zeros(py: Python<'_>, device: &Device, name: &str, shape: Vec<u64>) -> PyResult<Self> {
-        let device = device.inner.clone();
+        let charges = device.charges();
         let element = element(name)?;
         py.detach(move || {
-            d::Tensor::zeros(&device, element, &shape)
+            d::Tensor::zeros(&charges, element, &shape)
                 .map(|inner| Self { inner })
                 .map_err(error)
         })
@@ -146,9 +197,7 @@ impl Tensor {
     }
     #[getter]
     fn device(&self) -> PyResult<Device> {
-        Ok(Device {
-            inner: self.inner.device().map_err(error)?,
-        })
+        Ok(Device::opened(self.inner.device().map_err(error)?))
     }
     #[getter]
     fn nbytes(&self) -> PyResult<u64> {
@@ -162,7 +211,8 @@ impl Tensor {
         py.detach(|| self.inner.write(&bytes)).map_err(error)
     }
     fn copy(&self, py: Python<'_>) -> PyResult<Self> {
-        py.detach(|| self.inner.copy())
+        let charges = self.device()?.charges();
+        py.detach(|| self.inner.copy(&charges))
             .map(|inner| Self { inner })
             .map_err(error)
     }
@@ -510,9 +560,9 @@ impl Function {
                 .apply_scope(&mut options, &scope.inner)
                 .map_err(error)?;
         }
-        let device = device.inner.clone();
+        let charges = device.charges();
         let (session, kernel) = py
-            .detach(|| self.inner.start_feedback(&device, elements, options))
+            .detach(|| self.inner.start_feedback(&charges, elements, options))
             .map_err(error)?;
         let last_report = report_json(session.report());
         Ok((
@@ -546,7 +596,7 @@ impl Function {
                 .apply_scope(&mut options, &scope.inner)
                 .map_err(error)?;
         }
-        let device = device.inner.clone();
+        let charges = device.charges();
         let inner = py
             .detach(|| {
                 if native {
@@ -559,9 +609,9 @@ impl Function {
                         .fold(specialization, |specialization, (name, value)| {
                             specialization.with_param(name, value)
                         });
-                    self.inner.prepare_native(&device, elements, specialization)
+                    self.inner.prepare_native(&charges, elements, specialization)
                 } else {
-                    self.inner.prepare(&device, elements, options)
+                    self.inner.prepare(&charges, elements, options)
                 }
             })
             .map_err(error)?;
@@ -719,7 +769,7 @@ impl Workflow {
     #[new]
     fn new(device: &Device) -> Self {
         Self {
-            inner: d::Workflow::new(&device.inner),
+            inner: d::Workflow::new(&device.charges()),
         }
     }
     fn close(&mut self) {

@@ -41,18 +41,19 @@ struct Node {
 }
 pub struct Workflow {
     id: usize,
-    device: Device,
+    /// What its runs allocate through.
+    charges: super::super::Charges,
     nodes: Vec<Node>,
     closed: bool,
     moved_external: BTreeSet<usize>,
     moved_pending: BTreeSet<(usize, usize)>,
 }
 impl Workflow {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(charges: &super::super::Charges) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            device: device.clone(),
+            charges: charges.share(),
             nodes: Vec::new(),
             closed: false,
             moved_external: BTreeSet::new(),
@@ -71,7 +72,7 @@ impl Workflow {
         if self.closed {
             return Err(Error::new("WorkflowError", "workflow is closed"));
         }
-        if kernel.is_native() || !kernel.device.same_device(&self.device) {
+        if kernel.is_native() || !kernel.device().same_device(&self.charges.device()) {
             return Err(Error::new(
                 "WorkflowError",
                 "workflow requires ordinary kernels on its opened device",
@@ -80,10 +81,17 @@ impl Workflow {
         if args.len() != kernel.function.parameters().len() {
             return Err(Error::new("TypeError", "wrong argument count"));
         }
-        let mut external = self.moved_external.clone();
-        let mut pending = self.moved_pending.clone();
+        let mut new_external = Vec::new();
+        let mut new_pending = Vec::new();
         for ((_, ty), v) in kernel.function.parameters().iter().zip(&args) {
-            validate(self, ty, v, &kernel.elements, &mut external, &mut pending)?;
+            validate(
+                self,
+                ty,
+                v,
+                &kernel.elements,
+                &mut new_external,
+                &mut new_pending,
+            )?;
         }
         let node = self.nodes.len();
         let mut leaf = 0;
@@ -95,8 +103,8 @@ impl Workflow {
             &mut leaf,
         );
         self.nodes.push(Node { kernel, args });
-        self.moved_external = external;
-        self.moved_pending = pending;
+        self.moved_external.extend(new_external);
+        self.moved_pending.extend(new_pending);
         Ok(result)
     }
     /// Single use even when admission fails. No external moves happen until
@@ -117,7 +125,7 @@ impl Workflow {
         storages.sort_by_key(|s| Arc::as_ptr(s) as usize);
         storages.dedup_by(|a, b| Arc::ptr_eq(a, b));
         let _guards: Vec<_> = storages.iter().map(|s| lock(&s.gate)).collect();
-        let mut draft = runtime::workflow(self.device.inner())
+        let mut draft = runtime::workflow(self.charges.inner())
             .map_err(|e| Error::from(CallError::Workflow(e)))?;
         let mut refs: Vec<Vec<runtime::WorkflowResultRef>> = Vec::new();
         let mut moves = Vec::new();
@@ -191,8 +199,8 @@ fn validate(
     ty: &SignatureType,
     v: &WorkflowValue,
     elements: &BTreeMap<String, Element>,
-    external: &mut BTreeSet<usize>,
-    pending: &mut BTreeSet<(usize, usize)>,
+    new_external: &mut Vec<usize>,
+    new_pending: &mut Vec<(usize, usize)>,
 ) -> Result<(), Error> {
     match (ty, v) {
         (SignatureType::Unit, WorkflowValue::Unit) => Ok(()),
@@ -200,7 +208,7 @@ fn validate(
             if types.len() == values.len() =>
         {
             for (t, v) in types.iter().zip(values) {
-                validate(w, t, v, elements, external, pending)?;
+                validate(w, t, v, elements, new_external, new_pending)?;
             }
             Ok(())
         }
@@ -208,7 +216,8 @@ fn validate(
             let mut tensors = Vec::new();
             collect_tensors(v, &mut tensors);
             for t in &tensors {
-                if external.contains(&(Arc::as_ptr(&t.0) as usize)) {
+                let id = Arc::as_ptr(&t.0) as usize;
+                if w.moved_external.contains(&id) || new_external.contains(&id) {
                     return Err(Error::new(
                         "WorkflowError",
                         "external tensor used after move",
@@ -224,7 +233,10 @@ fn validate(
                 &mut moves,
             )?;
             for t in moves {
-                external.insert(Arc::as_ptr(&t.0) as usize);
+                let id = Arc::as_ptr(&t.0) as usize;
+                if !new_external.contains(&id) {
+                    new_external.push(id);
+                }
             }
             Ok(())
         }
@@ -235,7 +247,8 @@ fn validate(
                     "pending value belongs to another workflow",
                 ));
             }
-            if pending.contains(&(p.node, p.leaf)) {
+            let key = (p.node, p.leaf);
+            if w.moved_pending.contains(&key) || new_pending.contains(&key) {
                 return Err(Error::new("WorkflowError", "pending value used after move"));
             }
             match (ty, &p.ty) {
@@ -269,7 +282,7 @@ fn validate(
                         ));
                     }
                     if owned {
-                        pending.insert((p.node, p.leaf));
+                        new_pending.push(key);
                     }
                     Ok(())
                 }

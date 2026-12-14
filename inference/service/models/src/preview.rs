@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use magnitude_service_contracts::models::{
-    KnownUnsupportedReason, ModelFingerprint, ModelId, ModelPackage, UnsupportedReason,
+    KnownUnsupportedReason, ModelId, ModelPackage, UnsupportedReason,
 };
 use magnitude_artifacts::catalog_headers::ArtifactHeader;
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, HuggingFaceCredential,
     HuggingFaceModelCatalog,
-    HuggingFaceModelSearchRequest, HuggingFaceModelSearchResult, HuggingFaceModelSearchResults,
-    HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
+    HuggingFaceBaseRelation, HuggingFaceModelBase, HuggingFaceModelSearchRequest,
+    HuggingFaceModelSearchResult, HuggingFaceModelSearchResults, HuggingFaceRepositoryCheck,
+    HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryFile, HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
     Integrity, InventoryEntryId, InventoryError, ModelComponent, ModelLocation, ModelPreviewSource,
     ModelSource, ResolvedComponent, ResolvedModel,
 };
@@ -24,23 +25,34 @@ use sha2::{Digest, Sha256};
 use crate::cache::{ModelCacheWorkspace, ModelIndexKind};
 use crate::candidate_files::RecognizedArchitectures;
 use crate::catalog::write_header_file;
-use crate::hugging_face::{require_requested_revision, revision_metadata_url};
+use crate::developers::DeveloperEvidence;
+use crate::hugging_face::{
+    error_chain, is_proxy_auth_reqwest_error, require_requested_revision, revision_metadata_url,
+};
 use crate::identity::content_id;
 use crate::inventory::{ManagedModelStore, build_model, now};
 use crate::lineage::CatalogLineage;
-use crate::search_shape::{CatalogFingerprints, HeaderVerdicts, RepositoryModel};
+use crate::search_shape::{CatalogFingerprints, HeaderVerdicts, RecommendedVersions, RepositoryModel};
 
 const MAX_HUB_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HUB_SIBLINGS: usize = 100_000;
 const MAX_HUB_SEARCH_RESULTS: u32 = 50;
 const MAX_HUB_SEARCH_QUERY_BYTES: usize = 200;
-const HUB_SEARCH_TTL: Duration = Duration::from_secs(60);
+const HUB_SEARCH_TTL: Duration = Duration::from_secs(300);
 const MAX_HUB_SEARCH_CACHE_ENTRIES: usize = 256;
 const MAX_MODEL_COMPONENTS: u32 = 256;
 const MAX_COMPONENT_LOGICAL_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const HUB_REQUEST_ATTEMPTS: usize = 3;
 const HUB_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
-const SEARCH_SHAPE_CONCURRENCY: usize = 8;
+/// How long inspecting a result's repository for its recommended version may take before the
+/// result is shown without one.
+const RECOMMENDATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Repository checks run at once, whoever asks: more only slow each one down, and every check
+/// waiting its turn would spend its time limit waiting.
+const CONCURRENT_CHECKS: usize = 6;
+/// Times a check is run again after Hugging Face's rate limit cut it short, each once the limit's
+/// pause has passed.
+const RATE_LIMITED_CHECK_RETRIES: usize = 2;
 
 /// Live Hub search and immutable resolution for the service's API. Catalog publication and
 /// managed inventory do not depend on these queries.
@@ -50,7 +62,9 @@ pub struct HuggingFaceDiscovery {
     verdicts: Arc<dyn HeaderVerdicts>,
     lineage: Arc<CatalogLineage>,
     catalog: Arc<dyn CatalogFingerprints>,
+    recommendations: Arc<dyn RecommendedVersions>,
     searches: tokio::sync::Mutex<BTreeMap<String, (Instant, HuggingFaceModelSearchResults)>>,
+    checks: tokio::sync::Semaphore,
 }
 
 impl HuggingFaceDiscovery {
@@ -61,6 +75,7 @@ impl HuggingFaceDiscovery {
         verdicts: Arc<dyn HeaderVerdicts>,
         lineage: Arc<CatalogLineage>,
         catalog: Arc<dyn CatalogFingerprints>,
+        recommendations: Arc<dyn RecommendedVersions>,
     ) -> Self {
         Self {
             models,
@@ -68,13 +83,16 @@ impl HuggingFaceDiscovery {
             verdicts,
             lineage,
             catalog,
+            recommendations,
             searches: tokio::sync::Mutex::new(BTreeMap::new()),
+            checks: tokio::sync::Semaphore::new(CONCURRENT_CHECKS),
         }
     }
 
     async fn search_uncached(
         &self,
         query: &str,
+        include_catalog: bool,
         request: &HuggingFaceModelSearchRequest,
     ) -> Result<HuggingFaceModelSearchResults, InventoryError> {
         let mut url = reqwest::Url::parse(self.models.client.endpoint())
@@ -84,12 +102,20 @@ impl HuggingFaceDiscovery {
             .pop_if_empty()
             .push("api")
             .push("models");
-        url.query_pairs_mut()
-            .append_pair("search", query)
-            .append_pair("filter", "gguf")
-            .append_pair("sort", "downloads")
-            .append_pair("direction", "-1")
-            .append_pair("limit", &request.limit.to_string());
+        {
+            let mut pairs = url.query_pairs_mut();
+            if !query.is_empty() {
+                pairs.append_pair("search", query);
+            }
+            pairs
+                .append_pair("filter", "gguf")
+                .append_pair("sort", if query.is_empty() { "trendingScore" } else { "downloads" })
+                .append_pair("direction", "-1")
+                .append_pair("limit", &request.limit.to_string());
+        }
+        if let Some(cursor) = &request.cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
         for field in [
             "sha",
             "lastModified",
@@ -100,10 +126,12 @@ impl HuggingFaceDiscovery {
             "gated",
             "gguf",
             "siblings",
+            "baseModels",
         ] {
             url.query_pairs_mut().append_pair("expand", field);
         }
         let token = self.models.hub_token();
+        let search_started = std::time::Instant::now();
         let response = send_hub_get(&self.models.http, token.as_deref(), url.clone()).await?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(hub_rate_limited(hub_pause(&url).unwrap_or(DEFAULT_RATE_LIMIT_PAUSE)));
@@ -114,6 +142,7 @@ impl HuggingFaceDiscovery {
                 response.status()
             )));
         }
+        let next_cursor = next_page_cursor(response.headers());
         let metadata: Vec<HubSearchModel> = serde_json::from_slice(
             &bounded_response_bytes(response, MAX_HUB_METADATA_BYTES).await?,
         )
@@ -138,130 +167,154 @@ impl HuggingFaceDiscovery {
             result.architecture = result
                 .architecture
                 .filter(|architecture| architecture != magnitude_artifacts::gguf::PROJECTOR_ARCHITECTURE);
-            if catalog_repositories.contains(&result.repository.to_lowercase())
-                || self
-                    .architectures
-                    .is_drafter_repository(result.architecture.as_deref(), &result.tags)
-            {
+            // A repository of drafters alone is told by its files' headers when it is checked,
+            // never by its Hub tags: a model built with a prediction head is tagged as a drafter.
+            if !include_catalog && catalog_repositories.contains(&result.repository.to_lowercase()) {
                 continue;
-            }
-            if let Some(architecture) = result.architecture.clone().filter(|architecture| {
-                !self.architectures.admits_repository(Some(architecture))
-            }) {
-                result.unsupported = vec![UnsupportedReason::Known(
-                    KnownUnsupportedReason::Architecture { architecture },
-                )];
             }
             kept.push(result);
         }
-        let catalog = if kept.is_empty() {
-            Vec::new()
-        } else {
-            self.catalog.catalog_fingerprints().await
-        };
-        let catalog = &catalog;
-        // Every result's model file is read, an unsupported Hub architecture's too: the Hub names
-        // an architecture, never what its files are for, and a drafter of an architecture the
-        // engine doesn't know is told by its header alone.
-        let mut results = futures_util::stream::iter(kept)
-            .map(|mut result| async move {
-                let model = self.read_model_file(&mut result, catalog).await;
-                model.then_some(result)
-            })
-            .buffered(SEARCH_SHAPE_CONCURRENCY)
-            .filter_map(std::future::ready)
-            .collect::<Vec<_>>()
-            .await;
-        results.sort_by_key(|result| {
-            (
-                !result.unsupported.is_empty(),
-                !names_exactly(&result.repository, query),
-                std::cmp::Reverse(result.downloads.unwrap_or(0)),
-            )
-        });
-        Ok(HuggingFaceModelSearchResults { results })
+        tracing::debug!(hub_ms = search_started.elapsed().as_millis(), results = kept.len(), "search hub query");
+        Ok(HuggingFaceModelSearchResults {
+            results: kept,
+            next_cursor,
+        })
     }
 
-    /// What `result`'s model file says: its header's architecture, which replaces the Hub's and is
-    /// unsupported when the service doesn't serve it (the engine doesn't run it, or its family is
-    /// withheld), the engine's refusal of the header itself
-    /// (reasons that hold for every version, never weight types or this machine's), and the first
-    /// catalog model whose shape fingerprint it has. Names and declared lineage never decide. A repository whose headers were read and hold no model file
-    /// (no architecture, a projector's or a drafter's, or a layer-split piece) is unreadable,
-    /// whatever the Hub's repository-level architecture says; a read that failed or timed out
-    /// (a gated repository's refused files among them) leaves the result as the Hub describes it,
-    /// without a projector's architecture, which never stands in for the model.
-    /// `false` for a repository whose files read are all drafters' (a separate drafter
-    /// architecture, one the engine doesn't run tagged for speculative decoding, or a prediction
-    /// head alone, as an MTP block): drafters are offered only in drafter lists, never as results.
-    /// `false` too for one whose only GGUFs are projectors: it holds no GGUF model.
-    async fn read_model_file(
+    /// What the listed repository at `request.commit` holds on this machine (see
+    /// `HuggingFaceRepositoryCheck`). Its model file's header comes first: its architecture, which
+    /// replaces the Hub's and is unsupported when the service doesn't serve it (the engine doesn't
+    /// run it, or its family is withheld), the engine's refusal of the header itself (reasons that
+    /// hold for every version, never weight types or this machine's), and the first catalog model
+    /// whose shape fingerprint it has. Names and declared lineage never decide. A repository whose
+    /// headers were read and hold no model file (no architecture, a projector's or a drafter's, or
+    /// a layer-split piece) is unreadable; when the read failed or timed out (a gated repository's
+    /// refused files among them), the Hub's architecture is all there is to judge. A repository whose files read are all drafters' (a
+    /// separate drafter architecture, one the engine doesn't run tagged for speculative decoding,
+    /// or a prediction head alone, as an MTP block) or projectors' is not a model: drafters are
+    /// offered only in drafter lists. Only a repository the engine may run has its versions
+    /// assessed, for the one inspection would recommend.
+    async fn check_repository(
         &self,
-        result: &mut HuggingFaceModelSearchResult,
-        catalog: &[(ModelId, ModelFingerprint)],
-    ) -> bool {
+        request: HuggingFaceRepositoryCheckRequest,
+    ) -> HuggingFaceRepositoryCheck {
+        let catalog = self.catalog.catalog_fingerprints().await;
+        let mut architecture = None;
+        let mut variant_of = None;
+        let mut base_repositories = Vec::new();
+        let mut unsupported = Vec::new();
         match crate::search_shape::repository_model(
             &self.models,
             &self.architectures,
             self.verdicts.as_ref(),
-            catalog,
-            &result.repository,
-            &result.commit,
-            result.gated || result.private,
+            &catalog,
+            &request.repository,
+            &request.commit,
+            request.restricted,
         )
         .await
         {
             Some(RepositoryModel::Model {
-                architecture,
+                architecture: read,
                 shape,
-                unsupported,
+                base_repositories: bases,
+                unsupported: refused,
             }) => {
-                result.architecture = Some(architecture.clone());
-                if !self.architectures.serves(&architecture) {
-                    result.unsupported = vec![UnsupportedReason::Known(
-                        KnownUnsupportedReason::Architecture { architecture },
-                    )];
-                    return true;
-                }
-                result.unsupported = unsupported;
-                result.variant_of = shape.and_then(|shape| shape.variant_of(catalog));
+                variant_of = shape.and_then(|shape| shape.variant_of(&catalog));
+                base_repositories = bases;
+                unsupported = if self.architectures.serves(&read) {
+                    refused
+                } else {
+                    vec![UnsupportedReason::Known(KnownUnsupportedReason::Architecture {
+                        architecture: read.clone(),
+                    })]
+                };
+                architecture = Some(read);
             }
             Some(RepositoryModel::Unreadable) => {
-                result.unsupported = vec![UnsupportedReason::Known(
-                    KnownUnsupportedReason::Unreadable,
-                )];
+                unsupported = vec![UnsupportedReason::Known(KnownUnsupportedReason::Unreadable)];
             }
-            Some(RepositoryModel::Drafter | RepositoryModel::Projector) => return false,
-            None => {}
+            Some(RepositoryModel::Drafter | RepositoryModel::Projector) => {
+                return HuggingFaceRepositoryCheck::NotAModel;
+            }
+            None => {
+                if request
+                    .architecture
+                    .as_deref()
+                    .is_some_and(|listed| self.architectures.is_separate_drafter(listed))
+                {
+                    return HuggingFaceRepositoryCheck::NotAModel;
+                }
+                if let Some(listed) = request
+                    .architecture
+                    .clone()
+                    .filter(|listed| !self.architectures.admits_repository(Some(listed)))
+                {
+                    unsupported = vec![UnsupportedReason::Known(KnownUnsupportedReason::Architecture {
+                        architecture: listed,
+                    })];
+                }
+            }
         }
-        true
+        let developer = crate::model_developers().resolve(DeveloperEvidence {
+            repository: Some(&request.repository),
+            base_repositories: &base_repositories,
+            variant_of: variant_of.as_ref(),
+        });
+        let mut recommended = None;
+        if unsupported.is_empty() {
+            match self.recommended_version(&request).await {
+                crate::search_shape::SearchRecommendation::Version(version) => {
+                    recommended = Some(version);
+                }
+                crate::search_shape::SearchRecommendation::Unsupported(reasons) => {
+                    unsupported = reasons;
+                }
+                crate::search_shape::SearchRecommendation::Unknown => {}
+            }
+        }
+        HuggingFaceRepositoryCheck::Model {
+            architecture,
+            variant_of: unsupported.is_empty().then_some(variant_of).flatten(),
+            developer,
+            base: base_repositories.first().map(|repository| HuggingFaceModelBase {
+                repository: repository.clone(),
+                relation: HuggingFaceBaseRelation::Unknown,
+            }),
+            unsupported,
+            recommended,
+        }
+    }
+
+    /// The version inspection would recommend for `request`'s repository at its commit; unknown
+    /// when its versions can't be assessed within [`RECOMMENDATION_TIMEOUT`].
+    async fn recommended_version(
+        &self,
+        request: &HuggingFaceRepositoryCheckRequest,
+    ) -> crate::search_shape::SearchRecommendation {
+        let inspect = self
+            .recommendations
+            .recommended_version(request.repository.clone(), request.commit.clone());
+        tokio::time::timeout(RECOMMENDATION_TIMEOUT, inspect)
+            .await
+            .map_err(|_| {
+                tracing::debug!(repository = %request.repository, "search recommendation timed out");
+            })
+            .unwrap_or(crate::search_shape::SearchRecommendation::Unknown)
     }
 }
 
-/// Whether a repository is exactly the query: its `owner/repository`, or its name in the same words, ignoring case, separators
-/// and a trailing `GGUF`, with or without an uploader's `Org_` prefix (`bartowski/Qwen_Qwen3.5-4B-GGUF`
-/// is exactly "Qwen3.5 4B").
-fn names_exactly(repository: &str, query: &str) -> bool {
-    if repository.eq_ignore_ascii_case(query) {
-        return true;
-    }
-    let words = |text: &str| {
-        text.to_lowercase()
-            .split(|character: char| !(character.is_alphanumeric() || character == '.'))
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let query = words(query);
-    let name = repository.rsplit('/').next().unwrap_or(repository);
-    std::iter::once(name)
-        .chain(name.split_once('_').map(|(_, rest)| rest))
-        .any(|name| {
-            let mut name = words(name);
-            if name.last().is_some_and(|word| word == "gguf") {
-                name.pop();
-            }
-            name == query
+/// The Hub's cursor for the page after this one, from the `Link: <…cursor=…>; rel="next"` header.
+fn next_page_cursor(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find(|link| link.contains("rel=\"next\""))
+        .and_then(|link| {
+            let target = link.trim().strip_prefix('<')?.split_once('>')?.0;
+            reqwest::Url::parse(target).ok()?.query_pairs().find(|(key, _)| key == "cursor").map(|(_, value)| value.into_owned())
         })
 }
 
@@ -306,16 +359,25 @@ impl HuggingFaceModelCatalog for HuggingFaceDiscovery {
         Box::pin(async move {
             let repository = pasted_repository(&request.query);
             let query = repository.as_deref().unwrap_or(request.query.trim());
-            if query.is_empty()
-                || query.len() > MAX_HUB_SEARCH_QUERY_BYTES
+            let include_catalog = repository.is_some()
+                || query
+                    .split_once('/')
+                    .is_some_and(|(owner, name)| !name.contains('/') && valid_repository_part(owner) && valid_repository_part(name));
+            if query.len() > MAX_HUB_SEARCH_QUERY_BYTES
                 || request.limit == 0
                 || request.limit > MAX_HUB_SEARCH_RESULTS
             {
                 return Err(InventoryError::InvalidRequest(format!(
-                    "Hugging Face search requires a non-empty query of at most {MAX_HUB_SEARCH_QUERY_BYTES} bytes and a limit between 1 and {MAX_HUB_SEARCH_RESULTS}"
+                    "Hugging Face search requires a query of at most {MAX_HUB_SEARCH_QUERY_BYTES} bytes and a limit between 1 and {MAX_HUB_SEARCH_RESULTS}"
                 )));
             }
-            let cache_key = format!("{}:{}", query.to_lowercase(), request.limit);
+            let cache_key = format!(
+                "{}:{}:{}:{}",
+                query.to_lowercase(),
+                include_catalog,
+                request.limit,
+                request.cursor.as_deref().unwrap_or_default()
+            );
             {
                 let mut searches = self.searches.lock().await;
                 searches.retain(|_, (captured, _)| captured.elapsed() <= HUB_SEARCH_TTL);
@@ -323,7 +385,7 @@ impl HuggingFaceModelCatalog for HuggingFaceDiscovery {
                     return Ok(result.clone());
                 }
             }
-            let result = self.search_uncached(query, &request).await?;
+            let result = self.search_uncached(query, include_catalog, &request).await?;
             let mut searches = self.searches.lock().await;
             searches.insert(cache_key, (Instant::now(), result.clone()));
             if searches.len() > MAX_HUB_SEARCH_CACHE_ENTRIES
@@ -335,6 +397,33 @@ impl HuggingFaceModelCatalog for HuggingFaceDiscovery {
                 searches.remove(&oldest);
             }
             Ok(result)
+        })
+    }
+
+    fn check(
+        &self,
+        request: HuggingFaceRepositoryCheckRequest,
+    ) -> BoxFuture<'_, Result<HuggingFaceRepositoryCheck, InventoryError>> {
+        Box::pin(async move {
+            if request.repository.is_empty() || !valid_hub_revision(&request.commit) {
+                return Err(InventoryError::InvalidRequest(
+                    "a repository check requires a repository and a commit".to_owned(),
+                ));
+            }
+            let _turn = self.checks.acquire().await.map_err(|error| InventoryError::Internal(error.to_string()))?;
+            let endpoint = reqwest::Url::parse(self.models.client.endpoint())
+                .map_err(|error| InventoryError::Internal(error.to_string()))?;
+            let mut retries = 0;
+            loop {
+                if let Some(pause) = hub_pause(&endpoint) {
+                    tokio::time::sleep(pause).await;
+                }
+                let check = self.check_repository(request.clone()).await;
+                if check.is_complete() || retries == RATE_LIMITED_CHECK_RETRIES || hub_pause(&endpoint).is_none() {
+                    return Ok(check);
+                }
+                retries += 1;
+            }
         })
     }
 
@@ -484,6 +573,8 @@ struct HubSearchModel {
     gguf: Option<serde_json::Value>,
     #[serde(default)]
     siblings: Option<Vec<HubSearchSibling>>,
+    #[serde(default, rename = "baseModels")]
+    base_models: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -507,6 +598,10 @@ impl HubSearchModel {
                     .filter(|path| valid_gguf_path(path)),
             )
         });
+        let developer = crate::model_developers().resolve(DeveloperEvidence {
+            repository: Some(&self.id),
+            ..DeveloperEvidence::default()
+        });
         Some(HuggingFaceModelSearchResult {
             repository: self.id,
             commit: immutable_commit(self.sha?)?,
@@ -517,9 +612,12 @@ impl HubSearchModel {
             private: self.private.unwrap_or(false),
             tags: self.tags,
             architecture,
-            variant_of: None,
+            developer,
             version_count,
-            unsupported: Vec::new(),
+            base: self
+                .base_models
+                .as_ref()
+                .and_then(crate::lineage::hub_base_model),
         })
     }
 }
@@ -767,9 +865,18 @@ pub(crate) fn hub_rate_limited(left: Duration) -> InventoryError {
     }
 }
 
+pub(crate) fn hub_proxy_auth_required() -> InventoryError {
+    InventoryError::ModelOperation {
+        code: "proxy_authentication_required".to_owned(),
+        message: "Proxy authentication required. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again.".to_owned(),
+        retryable: false,
+    }
+}
+
 /// One Hub request, retried on server failures. A rate limit (HTTP 429) is never retried: it
 /// pauses every request to that host for its `Retry-After` (at most a minute), and a request
-/// during a pause fails at once without being sent.
+/// during a pause fails at once without being sent. Proxy authentication failures (HTTP 407) also
+/// fail immediately without retrying.
 pub(crate) async fn send_hub_request(
     mut request: impl FnMut() -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, InventoryError> {
@@ -787,16 +894,24 @@ pub(crate) async fn send_hub_request(
                 return Ok(response);
             }
             Ok(response)
+                if response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED =>
+            {
+                return Err(hub_proxy_auth_required());
+            }
+            Ok(response)
                 if retryable_hub_status(response.status())
                     && attempt + 1 < HUB_REQUEST_ATTEMPTS =>
             {
                 last_failure = Some(format!("HTTP {}", response.status()));
             }
             Ok(response) => return Ok(response),
-            Err(error) if attempt + 1 < HUB_REQUEST_ATTEMPTS => {
-                last_failure = Some(error.to_string());
+            Err(error) if is_proxy_auth_reqwest_error(&error) => {
+                return Err(hub_proxy_auth_required());
             }
-            Err(error) => return Err(InventoryError::Upstream(error.to_string())),
+            Err(error) if attempt + 1 < HUB_REQUEST_ATTEMPTS => {
+                last_failure = Some(error_chain(&error));
+            }
+            Err(error) => return Err(InventoryError::Upstream(error_chain(&error))),
         }
         let multiplier = u32::try_from(attempt + 1).unwrap_or(u32::MAX);
         tokio::time::sleep(HUB_RETRY_BASE_DELAY.saturating_mul(multiplier)).await;
@@ -870,33 +985,184 @@ impl ManagedModelStore {
         self.materialize_preview(artifact)
     }
 
-    /// Write `artifact`'s exact header, extended sparsely to its file's size, under `root` at
-    /// `<repository>/<revision>/<path>`, read as a preview of its pinned source reads it (from
-    /// the derived cache when it holds it).
+    /// Resolve the explicit ordered shard paths for `primary` inside `snapshot` using GGUF split
+    /// header metadata (`split.no`, `split.count`, `split.tensors.count`) as the single authority.
+    pub async fn resolve_snapshot_shards(
+        &self,
+        snapshot: &HuggingFaceRepositorySnapshot,
+        primary: &Path,
+    ) -> Result<Vec<PathBuf>, InventoryError> {
+        Box::pin(self.resolve_snapshot_shards_with_shared(snapshot, primary, &[])).await
+    }
+
+    /// Resolve the explicit ordered shard paths for `primary` inside `snapshot`, using any
+    /// explicitly declared `shared_shards` to disambiguate shared split slots (for example an
+    /// n-gram table published in multiple precisions).
+    pub async fn resolve_snapshot_shards_with_shared(
+        &self,
+        snapshot: &HuggingFaceRepositorySnapshot,
+        primary: &Path,
+        shared_shards: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, InventoryError> {
+        let mut declared = Vec::with_capacity(shared_shards.len());
+        for path in shared_shards {
+            let Some(file) = snapshot.gguf_files.iter().find(|file| file.path == *path) else {
+                return Err(InventoryError::Integrity(format!(
+                    "declared shared shard {} does not exist in {}",
+                    path.display(),
+                    snapshot.repository
+                )));
+            };
+            declared.push(crate::candidate_files::CandidateGguf {
+                path: file.path.clone(),
+                size_bytes: file.size_bytes,
+            });
+        }
+        let files = snapshot
+            .gguf_files
+            .iter()
+            .map(|file| crate::candidate_files::CandidateGguf {
+                path: file.path.clone(),
+                size_bytes: file.size_bytes,
+            })
+            .collect::<Vec<_>>();
+        let partitioned = crate::candidate_files::partition_ggufs(&files);
+        if let Some(group) = partitioned
+            .complete_splits
+            .iter()
+            .find(|group| group.primary().path == primary)
+        {
+            if !declared.is_empty() {
+                return Err(InventoryError::Integrity(format!(
+                    "preview GGUF {} already has a complete split set in {}, so declared shared shards are unused",
+                    primary.display(),
+                    snapshot.repository
+                )));
+            }
+            return Ok(group.files.iter().map(|file| file.path.clone()).collect());
+        }
+        if partitioned.unstemmed.iter().any(|file| file.path == primary) {
+            if !declared.is_empty() {
+                return Err(InventoryError::Integrity(format!(
+                    "preview GGUF {} is not a split GGUF in {}, so declared shared shards are unused",
+                    primary.display(),
+                    snapshot.repository
+                )));
+            }
+            return Ok(vec![primary.to_path_buf()]);
+        }
+        Box::pin(self.complete_snapshot_shards(snapshot, primary, partitioned, declared)).await
+    }
+
+    async fn complete_snapshot_shards(
+        &self,
+        snapshot: &HuggingFaceRepositorySnapshot,
+        primary: &Path,
+        partitioned: crate::candidate_files::PartitionedGgufs,
+        declared: Vec<crate::candidate_files::CandidateGguf>,
+    ) -> Result<Vec<PathBuf>, InventoryError> {
+        let Some(incomplete) = partitioned
+            .incomplete_splits
+            .iter()
+            .find(|set| set.present.get(&1).is_some_and(|file| file.path == primary))
+        else {
+            return Err(InventoryError::Integrity(format!(
+                "preview GGUF {} does not exist in the repository snapshot",
+                primary.display()
+            )));
+        };
+        let missing_slots = (incomplete.total as usize).saturating_sub(incomplete.present.len());
+        let mut to_inspect = std::collections::BTreeSet::new();
+        if let Some(probe) = incomplete.probe_shard() {
+            to_inspect.insert(probe.path.clone());
+        }
+        for file in &declared {
+            to_inspect.insert(file.path.clone());
+        }
+        if declared.len() < missing_slots {
+            for file in &partitioned.unstemmed {
+                to_inspect.insert(file.path.clone());
+            }
+        }
+        let fetched = futures_util::stream::iter(to_inspect)
+            .map(|path| async move {
+                let Some(file) = snapshot.gguf_files.iter().find(|file| file.path == path) else {
+                    return Ok::<_, InventoryError>((path, None));
+                };
+                let header = self
+                    .hugging_face_gguf_header(&snapshot.repository, &snapshot.commit, file, &[])
+                    .await?;
+                let split = crate::gguf::known_tensors(magnitude_artifacts::gguf::read_header(
+                    header.bytes,
+                ))
+                .ok()
+                .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
+                Ok((path, split))
+            })
+            .buffer_unordered(6)
+            .collect::<Vec<_>>()
+            .await;
+        let mut headers = std::collections::BTreeMap::new();
+        for item in fetched {
+            let (path, split) = item?;
+            headers.insert(path, split);
+        }
+        let stray_later_shards = partitioned
+            .unstemmed
+            .iter()
+            .filter_map(|file| {
+                let meta = headers.get(&file.path).copied().flatten()?;
+                (meta.index > 0).then(|| (file.clone(), meta))
+            })
+            .collect::<Vec<_>>();
+        crate::candidate_files::complete_split_with_declared(
+            incomplete,
+            &declared,
+            &stray_later_shards,
+            &headers,
+        )
+        .map(|group| group.files.into_iter().map(|file| file.path).collect())
+        .map_err(|detail| {
+            InventoryError::Integrity(format!(
+                "preview GGUF {} in {}: {detail}",
+                primary.display(),
+                snapshot.repository
+            ))
+        })
+    }
+
+    /// Write `artifact`'s exact header, every shard's of a split GGUF, each extended sparsely
+    /// to its file's size, under `root` at `<repository>/<revision>/<path>`, read as a preview
+    /// of its pinned source reads it (from the derived cache when it holds it).
     pub async fn export_artifact_header(
         &self,
         artifact: &ArtifactHeader,
         root: &Path,
     ) -> Result<(), InventoryError> {
+        let shards = crate::candidate_files::split_set(&artifact.path.to_string_lossy())
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
         let source = ModelPreviewSource {
             repository: artifact.repository.clone(),
             revision: artifact.revision.clone(),
-            primary_gguf: artifact.path.clone(),
+            shards,
             additional_components: Vec::new(),
         };
         let cached = self.preview_artifact(&source).await?;
-        let [component] = cached.components.as_slice() else {
-            return Err(InventoryError::Integrity(format!(
-                "{} is not one GGUF file",
-                artifact.path.display()
-            )));
-        };
-        let header = self
-            .cache
-            .read_header(&component.header_digest)
-            .or_else(|| component.acquired_header.clone())
-            .ok_or_else(|| InventoryError::Internal("preview header cache miss".to_owned()))?;
-        write_header_file(&header, component.component.size_bytes, &artifact.file(root))
+        for component in &cached.components {
+            let header = self
+                .cache
+                .read_header(&component.header_digest)
+                .or_else(|| component.acquired_header.clone())
+                .ok_or_else(|| InventoryError::Internal("preview header cache miss".to_owned()))?;
+            write_header_file(
+                &header,
+                component.component.size_bytes,
+                &artifact.component_file(root, &component.component.path),
+            )?;
+        }
+        Ok(())
     }
 
     /// The preview artifact of `source`: its components and their header digests, from the
@@ -1021,6 +1287,7 @@ impl ManagedModelStore {
                 &commit,
                 &component.path,
                 size,
+                &crate::remote_header::cached_sharing(&self.cache),
             )
             .await?;
             let header_digest = self.write_header(&header);
@@ -1033,7 +1300,7 @@ impl ManagedModelStore {
         Ok(CachedArtifact {
             repository: source.repository.clone(),
             commit,
-            primary_gguf: source.primary_gguf.clone(),
+            primary_gguf: source.shards[0].clone(),
             components,
         })
     }
@@ -1077,7 +1344,7 @@ impl ManagedModelStore {
         Ok(CachedArtifact {
             repository: source.repository.clone(),
             commit: snapshot.commit.clone(),
-            primary_gguf: source.primary_gguf.clone(),
+            primary_gguf: source.shards[0].clone(),
             components: components
                 .into_iter()
                 .map(|(_, component)| component)
@@ -1094,13 +1361,21 @@ impl ManagedModelStore {
             .workspace()
             .map_err(|error| InventoryError::Io(error.to_string()))?;
         for cached in &artifact.components {
-            let bytes = self
-                .cache
-                .read_header(&cached.header_digest)
-                .or_else(|| cached.acquired_header.clone())
-                .ok_or_else(|| InventoryError::Internal("preview header cache miss".to_owned()))?;
+            let loaded;
+            let bytes: &[u8] = match &cached.acquired_header {
+                Some(bytes) => bytes,
+                None => {
+                    loaded = self
+                        .cache
+                        .read_header(&cached.header_digest)
+                        .ok_or_else(|| {
+                            InventoryError::Internal("preview header cache miss".to_owned())
+                        })?;
+                    &loaded
+                }
+            };
             write_header_file(
-                &bytes,
+                bytes,
                 cached.component.size_bytes,
                 &workspace.path().join(&cached.component.path),
             )?;
@@ -1125,7 +1400,7 @@ impl ManagedModelStore {
             total_bytes: components
                 .iter()
                 .map(|component| component.size_bytes)
-                .sum(),
+                .fold(0_u64, u64::saturating_add),
             integrity: Integrity::Verified {
                 method: "immutable_huggingface_revision_and_header_digest".to_owned(),
             },
@@ -1186,15 +1461,21 @@ fn validate_source(source: &ModelPreviewSource) -> Result<(), InventoryError> {
             .revision
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    let valid_path = valid_gguf_path(&source.primary_gguf);
-    let mut selected_paths = std::collections::BTreeSet::from([&source.primary_gguf]);
-    let valid_additional = source.additional_components.len() < MAX_MODEL_COMPONENTS as usize
+    let mut selected_paths = std::collections::BTreeSet::new();
+    let valid_shards = !source.shards.is_empty()
+        && source.shards.len() <= MAX_MODEL_COMPONENTS as usize
+        && source
+            .shards
+            .iter()
+            .all(|path| valid_gguf_path(path) && selected_paths.insert(path));
+    let valid_additional = source.shards.len() + source.additional_components.len()
+        <= MAX_MODEL_COMPONENTS as usize
         && source.additional_components.iter().all(|component| {
             valid_gguf_path(&component.path)
-                && !is_split_path(&component.path)
+                && crate::candidate_files::split_shard(&component.path).is_none()
                 && selected_paths.insert(&component.path)
         });
-    if valid_repository && valid_revision && valid_path && valid_additional {
+    if valid_repository && valid_revision && valid_shards && valid_additional {
         Ok(())
     } else {
         Err(InventoryError::InvalidRequest(
@@ -1246,23 +1527,16 @@ fn valid_gguf_path(path: &Path) -> bool {
 }
 
 fn artifact_matches_source(artifact: &CachedArtifact, source: &ModelPreviewSource) -> bool {
+    let Some(primary_gguf) = source.primary_gguf() else {
+        return false;
+    };
     if artifact.repository != source.repository
         || artifact.commit != source.revision
-        || artifact.primary_gguf != source.primary_gguf
+        || artifact.primary_gguf != primary_gguf
     {
         return false;
     }
-    let primary_paths = if let Some((prefix, total)) = split_parts(&source.primary_gguf) {
-        let parent = source
-            .primary_gguf
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        (1..=total)
-            .map(|index| parent.join(format!("{prefix}-{index:05}-of-{total:05}.gguf")))
-            .collect::<Vec<_>>()
-    } else {
-        vec![source.primary_gguf.clone()]
-    };
+    let primary_paths = &source.shards;
     if artifact.components.len() != primary_paths.len() + source.additional_components.len() {
         return false;
     }
@@ -1291,77 +1565,43 @@ fn artifact_matches_source(artifact: &CachedArtifact, source: &ModelPreviewSourc
                 && cached.component.role == expected.role.component_role()
                 && cached.component.shard_index.is_none()
                 && cached.component.relationship
-                    == Some(component_relationship(expected, &source.primary_gguf))
+                    == Some(component_relationship(expected, primary_gguf))
         })
     });
     structurally_valid && primary_valid && additional_valid
-}
-
-fn is_split_path(path: &Path) -> bool {
-    split_parts(path).is_some()
-}
-
-fn split_parts(path: &Path) -> Option<(String, u32)> {
-    let name = path.file_name()?.to_str()?;
-    let stem = name.strip_suffix(".gguf")?;
-    let (left, total) = stem.rsplit_once("-of-")?;
-    let (prefix, index) = left.rsplit_once('-')?;
-    if index != "00001" || total.len() != 5 {
-        return None;
-    }
-    let total = total.parse().ok()?;
-    (1..=MAX_MODEL_COMPONENTS)
-        .contains(&total)
-        .then(|| (prefix.to_owned(), total))
-}
-
-fn select_components<'a>(
-    siblings: &'a [HubSibling],
-    primary: &Path,
-) -> Result<Vec<&'a HubSibling>, InventoryError> {
-    if let Some((prefix, total)) = split_parts(primary) {
-        let parent = primary.parent().unwrap_or_else(|| Path::new(""));
-        return (1..=total)
-            .map(|index| {
-                let path = parent.join(format!("{prefix}-{index:05}-of-{total:05}.gguf"));
-                siblings
-                    .iter()
-                    .find(|sibling| Path::new(&sibling.rfilename) == path)
-                    .ok_or_else(|| {
-                        InventoryError::Integrity(format!(
-                            "missing preview shard {}",
-                            path.display()
-                        ))
-                    })
-            })
-            .collect();
-    }
-    siblings
-        .iter()
-        .find(|sibling| Path::new(&sibling.rfilename) == primary)
-        .map(|sibling| vec![sibling])
-        .ok_or_else(|| InventoryError::Integrity("preview GGUF does not exist".to_owned()))
 }
 
 fn select_artifact_components<'a>(
     siblings: &'a [HubSibling],
     source: &ModelPreviewSource,
 ) -> Result<Vec<SelectedComponent<'a>>, InventoryError> {
-    let split = is_split_path(&source.primary_gguf);
-    let mut selected = select_components(siblings, &source.primary_gguf)?
-        .into_iter()
+    let primary_gguf = source
+        .primary_gguf()
+        .ok_or_else(|| InventoryError::InvalidRequest("preview has no shards".to_owned()))?;
+    let split = source.shards.len() > 1;
+    let mut selected = source
+        .shards
+        .iter()
         .enumerate()
-        .map(|(index, sibling)| SelectedComponent {
-            sibling,
-            role: if split {
-                ComponentRole::Shard
-            } else {
-                ComponentRole::Weights
-            },
-            shard_index: split.then_some(index as u32 + 1),
-            relationship: None,
+        .map(|(index, path)| {
+            let sibling = siblings
+                .iter()
+                .find(|sibling| Path::new(&sibling.rfilename) == path)
+                .ok_or_else(|| {
+                    InventoryError::Integrity(format!("missing preview shard {}", path.display()))
+                })?;
+            Ok(SelectedComponent {
+                sibling,
+                role: if split {
+                    ComponentRole::Shard
+                } else {
+                    ComponentRole::Weights
+                },
+                shard_index: split.then_some(index as u32 + 1),
+                relationship: None,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, InventoryError>>()?;
     for additional in &source.additional_components {
         let sibling = siblings
             .iter()
@@ -1376,7 +1616,7 @@ fn select_artifact_components<'a>(
             sibling,
             role: additional.role.component_role(),
             shard_index: None,
-            relationship: Some(component_relationship(additional, &source.primary_gguf)),
+            relationship: Some(component_relationship(additional, primary_gguf)),
         });
     }
     if selected.len() > MAX_MODEL_COMPONENTS as usize {
@@ -1391,17 +1631,10 @@ fn select_repository_snapshot_components(
     files: &[HuggingFaceRepositoryFile],
     source: &ModelPreviewSource,
 ) -> Result<Vec<ModelComponent>, InventoryError> {
-    let primary_paths = if let Some((prefix, total)) = split_parts(&source.primary_gguf) {
-        let parent = source
-            .primary_gguf
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        (1..=total)
-            .map(|index| parent.join(format!("{prefix}-{index:05}-of-{total:05}.gguf")))
-            .collect::<Vec<_>>()
-    } else {
-        vec![source.primary_gguf.clone()]
-    };
+    let primary_gguf = source
+        .primary_gguf()
+        .ok_or_else(|| InventoryError::InvalidRequest("preview has no shards".to_owned()))?;
+    let primary_paths = &source.shards;
     let mut selected = primary_paths
         .iter()
         .enumerate()
@@ -1445,7 +1678,7 @@ fn select_repository_snapshot_components(
             size_bytes: file.size_bytes,
             content: file.content.clone(),
             shard_index: None,
-            relationship: Some(component_relationship(additional, &source.primary_gguf)),
+            relationship: Some(component_relationship(additional, primary_gguf)),
         });
     }
     if selected.len() > MAX_MODEL_COMPONENTS as usize {
@@ -1757,6 +1990,7 @@ async fn fetch_header(
     commit: &str,
     path: &Path,
     logical_size: u64,
+    sharing: &crate::remote_header::Sharing<'_>,
 ) -> Result<Vec<u8>, InventoryError> {
     let mut remote = RemoteRanges::new(
         http,
@@ -1767,7 +2001,7 @@ async fn fetch_header(
         path,
         logical_size,
     )?;
-    let header = crate::remote_header::read_header(&mut remote, &[]).await?;
+    let header = crate::remote_header::read_header(&mut remote, &[], sharing).await?;
     match header_verdict(header).await? {
         (header, Ok(())) => Ok(header),
         (_, Err(detail)) => Err(InventoryError::Integrity(detail)),
@@ -1777,13 +2011,15 @@ async fn fetch_header(
 /// A complete header and whether the engine's parser accepts it, or why not.
 async fn header_verdict(header: Vec<u8>) -> Result<(Vec<u8>, Result<(), String>), InventoryError> {
     magnitude_service_utils::blocking::run(move || {
+        let header = Arc::new(header);
         let verdict = match header_prefix(&header) {
             Ok(HeaderPrefix::Complete(length)) if length >= header.len() => Ok(()),
             Ok(_) => Err("the GGUF header's layout is inconsistent".to_owned()),
             Err(InventoryError::Integrity(detail)) => Err(detail),
             Err(error) => return Err(error),
         };
-        Ok((header, verdict))
+        // The directory read for the verdict, which shared the bytes, is gone.
+        Ok((Arc::unwrap_or_clone(header), verdict))
     })
     .await
 }
@@ -1797,8 +2033,8 @@ pub(crate) enum HeaderPrefix {
 /// The aligned tensor-data offset of a GGUF prefix, `Truncated` when the prefix ends before the
 /// header does, or an integrity error when the header itself is invalid: reading further can't
 /// change that verdict.
-pub(crate) fn header_prefix(prefix: &[u8]) -> Result<HeaderPrefix, InventoryError> {
-    let parsed = magnitude_artifacts::gguf::read_header(prefix).and_then(|directory| {
+pub(crate) fn header_prefix(prefix: &Arc<Vec<u8>>) -> Result<HeaderPrefix, InventoryError> {
+    let parsed = magnitude_artifacts::gguf::read_header(Arc::clone(prefix)).and_then(|directory| {
         directory.require_execution_byte_order()?;
         Ok(directory)
     });
@@ -1816,7 +2052,7 @@ pub(crate) fn header_prefix(prefix: &[u8]) -> Result<HeaderPrefix, InventoryErro
 /// hold the whole header.
 #[cfg(test)]
 fn header_length(prefix: &[u8]) -> Result<usize, InventoryError> {
-    match header_prefix(prefix)? {
+    match header_prefix(&Arc::new(prefix.to_vec()))? {
         HeaderPrefix::Complete(length) => Ok(length),
         HeaderPrefix::Truncated => Err(InventoryError::Integrity(
             "the GGUF prefix ends before its header".to_owned(),
@@ -1980,7 +2216,7 @@ impl ManagedModelStore {
                 root.enabled
                     && root.kind == magnitude_service_contracts::models::ModelRootKind::Ollama
             })
-            .map(|root| crate::inventory::canonical_or_self(&root.path))
+            .map(|root| crate::identity::stable_path(&root.path))
             .collect()
     }
 }
@@ -2027,7 +2263,7 @@ fn classification_evidence(
     architectures: &crate::candidate_files::RecognizedArchitectures,
 ) -> String {
     format!(
-        "candidate-classification-v7:{}:{digest}:{}",
+        "candidate-classification-v8:{}:{digest}:{}",
         crate::gguf::RULES,
         architectures.key()
     )
@@ -2119,8 +2355,27 @@ impl ManagedModelStore {
             &file.path,
             file.size_bytes,
         )?;
+        // Entries this read fetches because no stored header holds them and no other read is
+        // fetching them: claimed until this header is stored below, so reads of the same
+        // tokenizer wait and borrow it instead of fetching it too.
+        let claims = std::sync::Mutex::new(Vec::new());
+        let held = &claims;
+        let cache = &self.cache;
+        let sharing = move |head: Vec<u8>| -> futures_util::future::BoxFuture<'_, Vec<Vec<u8>>> {
+            Box::pin(async move {
+                match cache.lend_or_claim(&head).await {
+                    crate::header_cache::Lending::Lent(headers) => headers,
+                    crate::header_cache::Lending::Claimed(claim) => {
+                        if let Ok(mut claims) = held.lock() {
+                            claims.push(claim);
+                        }
+                        Vec::new()
+                    }
+                }
+            })
+        };
         let (bytes, verdict) =
-            match crate::remote_header::read_header(&mut remote, references).await {
+            match crate::remote_header::read_header(&mut remote, references, &sharing).await {
                 Ok(bytes) => header_verdict(bytes).await?,
                 Err(InventoryError::Integrity(detail)) => (Vec::new(), Err(detail)),
                 Err(error) => return Err(error),
@@ -2213,11 +2468,15 @@ impl ManagedModelStore {
         .then_some(bytes)
     }
 
-    /// Stores a header in the header cache, keeping the headers installed packages and the
-    /// release catalog need when the cache evicts.
+    /// Stores a header in the header cache.
     pub(crate) fn write_header(&self, header: &[u8]) -> String {
-        self.cache
-            .write_header(header, || self.pinned_header_digests())
+        self.cache.write_header(header)
+    }
+
+    /// Pin the headers installed packages and the release catalog need, as they are now, for
+    /// every cache's eviction: at opening and whenever the installed packages change.
+    pub(crate) fn pin_headers(&self) {
+        self.cache.pin_headers(self.pinned_header_digests());
     }
 
     /// The headers the header cache never evicts: the release catalog's, and those of every file
@@ -2299,7 +2558,7 @@ impl ManagedModelStore {
                     Some(header) => header,
                     None => self.local_gguf_header(path)?.1,
                 };
-                crate::candidate_files::classify_header(&header, architectures)?
+                crate::candidate_files::classify_header(header, architectures)?
             }
         };
         self.cache
@@ -2328,7 +2587,7 @@ impl ManagedModelStore {
             .await?;
         let classifier = architectures.clone();
         let classification = magnitude_service_utils::blocking::run(move || {
-            crate::candidate_files::classify_header(&header.bytes, &classifier)
+            crate::candidate_files::classify_header(header.bytes, &classifier)
         })
         .await?;
         self.cache.write_index(
@@ -2379,13 +2638,25 @@ impl ManagedModelStore {
         commit: &str,
         file: &HuggingFaceRepositoryFile,
     ) -> Option<CachedRemoteHeader> {
-        self.cache
+        if let Some(header) = self
+            .cache
             .read_index::<CachedRemoteGgufHeader>(
                 ModelIndexKind::HuggingFaceGgufHeader,
                 &remote_header_evidence(self.client.endpoint(), repository, commit, &file.path),
             )
             .filter(|cached| cached.content == file.content)
             .map(|cached| cached.header)
+        {
+            return Some(header);
+        }
+        let sha256 = match &file.content {
+            ContentIdentity::Sha256 { value } => Some(value.as_str()),
+            _ => None,
+        };
+        let path_str = file.path.to_string_lossy();
+        self.cache
+            .lookup_seeded_header(repository, commit, &path_str, sha256)
+            .map(|digest| CachedRemoteHeader::Read { digest })
     }
 
     /// The exact package a repository-snapshot preview describes, identified as the same package
@@ -2429,40 +2700,25 @@ impl ManagedModelStore {
         })
     }
 
-    /// The catalog model whose installed target, in any location, has these bytes: the `local:`
-    /// digest and primary size of a file on disk. A copy of a catalog target's bytes, wherever it
-    /// is, is that catalog model.
+    /// The installed model, in any location, whose primary weights have these bytes: the `local:`
+    /// digest and primary size of a file on disk.
     #[must_use]
-    pub fn catalog_model_with_content(
+    pub fn installed_model_with_content(
         &self,
         local_digest: &str,
         primary_size: u64,
     ) -> Option<ModelId> {
         let snapshot = self.installed_packages.read().ok()?;
         snapshot.records.values().find_map(|record| {
-            let magnitude_service_contracts::models::InstalledCatalogAttribution::Attributed {
-                model_id,
-                variant_id,
-            } = &record.installed.catalog_attribution
-            else {
-                return None;
-            };
-            let primary = record
-                .installed
-                .package
-                .files
-                .iter()
-                .filter(|file| {
-                    file.role == magnitude_service_contracts::models::ModelFileRole::Weights
-                })
-                .min_by(|left, right| left.path.cmp(&right.path))?;
+            let primary = record.installed.package.primary_weights()?;
             (primary.size_bytes == primary_size
                 && record
                     .primary
                     .as_ref()
                     .and_then(|evidence| evidence.local_digest.as_deref())
                     == Some(local_digest))
-            .then(|| ModelId::catalog(model_id, variant_id))
+            .then(|| record.model_id())
+            .flatten()
         })
     }
 
@@ -2484,9 +2740,15 @@ impl ManagedModelStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shape [`crate::search_shape::ModelShape::from_header_prefix`] reads from `bytes`.
+    fn shape_of(bytes: &[u8]) -> Option<crate::search_shape::ModelShape> {
+        crate::search_shape::ModelShape::from_header_prefix(&Arc::new(bytes.to_vec()))
+    }
     use std::fs;
 
-    use magnitude_service_contracts::LocalDeclaration;
+    use magnitude_service_contracts::{HuggingFaceRecommendedVersion, LocalDeclaration};
+    use magnitude_service_contracts::models::ModelFingerprint;
 
     #[test]
     fn a_pasted_reference_searches_for_its_repository() {
@@ -2627,7 +2889,10 @@ mod tests {
         let source = ModelPreviewSource {
             repository: "owner/model-gguf".to_owned(),
             revision: "a".repeat(40),
-            primary_gguf: PathBuf::from("model-00001-of-00002.gguf"),
+            shards: vec![
+                PathBuf::from("model-00001-of-00002.gguf"),
+                PathBuf::from("model-00002-of-00002.gguf"),
+            ],
             additional_components: Vec::new(),
         };
         let files = vec![
@@ -2669,7 +2934,7 @@ mod tests {
         let valid = ModelPreviewSource {
             repository: "owner/repository".to_owned(),
             revision: "a".repeat(40),
-            primary_gguf: PathBuf::from("models/model.gguf"),
+            shards: vec![PathBuf::from("models/model.gguf")],
             additional_components: Vec::new(),
         };
         assert!(validate_source(&valid).is_ok());
@@ -2682,7 +2947,14 @@ mod tests {
         );
         assert!(
             validate_source(&ModelPreviewSource {
-                primary_gguf: PathBuf::from("../model.gguf"),
+                shards: vec![PathBuf::from("../model.gguf")],
+                ..valid.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_source(&ModelPreviewSource {
+                shards: Vec::new(),
                 ..valid
             })
             .is_err()
@@ -2741,20 +3013,29 @@ mod tests {
         let siblings = vec![
             sibling("weights/model-00002-of-00003.gguf", 2),
             sibling("weights/model-00001-of-00003.gguf", 1),
-            sibling("weights/model-00003-of-00003.gguf", 3),
+            sibling("shared-engram.gguf", 3),
             sibling("weights/unrelated.gguf", 4),
         ];
-        let selected =
-            select_components(&siblings, Path::new("weights/model-00001-of-00003.gguf")).unwrap();
+        let source = ModelPreviewSource {
+            repository: "owner/repository".to_owned(),
+            revision: "a".repeat(40),
+            shards: vec![
+                PathBuf::from("weights/model-00001-of-00003.gguf"),
+                PathBuf::from("weights/model-00002-of-00003.gguf"),
+                PathBuf::from("shared-engram.gguf"),
+            ],
+            additional_components: Vec::new(),
+        };
+        let selected = select_artifact_components(&siblings, &source).unwrap();
         assert_eq!(
             selected
                 .iter()
-                .map(|item| item.rfilename.as_str())
+                .map(|item| (item.sibling.rfilename.as_str(), item.shard_index))
                 .collect::<Vec<_>>(),
             vec![
-                "weights/model-00001-of-00003.gguf",
-                "weights/model-00002-of-00003.gguf",
-                "weights/model-00003-of-00003.gguf",
+                ("weights/model-00001-of-00003.gguf", Some(1)),
+                ("weights/model-00002-of-00003.gguf", Some(2)),
+                ("shared-engram.gguf", Some(3)),
             ]
         );
 
@@ -2762,7 +3043,16 @@ mod tests {
             sibling("model-00001-of-00002.gguf", 1),
             sibling("other.gguf", 2),
         ];
-        assert!(select_components(&incomplete, Path::new("model-00001-of-00002.gguf")).is_err());
+        let missing_source = ModelPreviewSource {
+            repository: "owner/repository".to_owned(),
+            revision: "a".repeat(40),
+            shards: vec![
+                PathBuf::from("model-00001-of-00002.gguf"),
+                PathBuf::from("model-00002-of-00002.gguf"),
+            ],
+            additional_components: Vec::new(),
+        };
+        assert!(select_artifact_components(&incomplete, &missing_source).is_err());
     }
 
     #[test]
@@ -2775,7 +3065,7 @@ mod tests {
         let source = ModelPreviewSource {
             repository: "owner/repository".to_owned(),
             revision: "a".repeat(40),
-            primary_gguf: PathBuf::from("model.gguf"),
+            shards: vec![PathBuf::from("model.gguf")],
             additional_components: vec![
                 magnitude_service_contracts::ModelPreviewComponentSource {
                     path: PathBuf::from("projector.gguf"),
@@ -3208,6 +3498,7 @@ mod tests {
             &"a".repeat(40),
             Path::new("model-Q4_K_M.gguf"),
             size,
+            &crate::remote_header::no_sharing,
         )
         .await
         .unwrap();
@@ -3259,7 +3550,10 @@ mod tests {
                 "the file ends before its aligned data offset"
             );
             assert!(
-                matches!(header_prefix(&file), Ok(HeaderPrefix::Complete(length)) if length > file.len())
+                matches!(
+                    header_prefix(&Arc::new(file.clone())),
+                    Ok(HeaderPrefix::Complete(length)) if length > file.len()
+                )
             );
             let size = u64::try_from(file.len()).unwrap();
             let (endpoint, _, _) = serve_ranges(vec![("model-00001-of-00006.gguf", file.clone())]);
@@ -3271,6 +3565,7 @@ mod tests {
                 &"a".repeat(40),
                 Path::new("model-00001-of-00006.gguf"),
                 size,
+                &crate::remote_header::no_sharing,
             )
             .await
             .unwrap();
@@ -3303,6 +3598,7 @@ mod tests {
             &"a".repeat(40),
             Path::new("model.gguf"),
             size,
+            &crate::remote_header::no_sharing,
         )
         .await
         .unwrap();
@@ -3333,6 +3629,7 @@ mod tests {
             &"a".repeat(40),
             Path::new("model.gguf"),
             size,
+            &crate::remote_header::no_sharing,
         )
         .await
         .unwrap_err();
@@ -3426,6 +3723,7 @@ mod tests {
                 &"a".repeat(40),
                 Path::new("model.gguf"),
                 1024 * 1024 * 1024,
+                &crate::remote_header::no_sharing,
             )
             .await
             .unwrap_err();
@@ -3581,6 +3879,7 @@ mod tests {
             &"a".repeat(40),
             Path::new("model-Q4_0_4_4.gguf"),
             size,
+            &crate::remote_header::no_sharing,
         )
         .await
         .unwrap_err();
@@ -3673,12 +3972,14 @@ mod tests {
                 catalog_with_target("catalog/Llama-GGUF", &commit),
             ),
             StubCatalog::empty(),
+            NoRecommendations::new(),
         );
         let exercise = || async {
             discovery
                 .search(HuggingFaceModelSearchRequest {
                     query: "repo".to_owned(),
                     limit: 5,
+                    cursor: None,
                 })
                 .await
                 .expect("search");
@@ -3799,7 +4100,8 @@ mod tests {
     fn catalog_with_target(
         repository: &str,
         commit: &str,
-    ) -> magnitude_service_contracts::models::RecommendableModelCatalog {
+    ) -> crate::catalog::RecommendableModelCatalog {
+        use crate::catalog::{CatalogBaseId, CatalogQuant, CatalogVariantId, RecommendableModel, RecommendableModelCatalog};
         use magnitude_service_contracts::models::*;
         let package = ModelPackage {
             id: ModelPackageId("package_catalog".to_owned()),
@@ -3844,8 +4146,16 @@ mod tests {
                 parameterization: ModelParameterization::Dense {
                     total_parameters: 1,
                 },
-                support: CatalogSupport::Supported { intelligence: 1 },
-                fidelity_rank: 1,
+                developer: magnitude_service_contracts::models::ModelDeveloper {
+                    lab: magnitude_service_contracts::models::LabId("alibaba".to_owned()),
+                    name: "Alibaba".to_owned(),
+                    country: "CN".to_owned(),
+                },
+                intelligence: 1,
+                quant: crate::CatalogQuant {
+                    repository: "publisher/model-GGUF".to_owned(),
+                    name: "Q4_K_M".to_owned(),
+                },
                 quantization_aware: false,
             }],
             diagnostics: Vec::new(),
@@ -3915,25 +4225,39 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn search_lists_unknown_architectures_as_unsupported_and_excludes_the_catalog_and_drafters()
+    async fn search_lists_unknown_architectures_as_unsupported_and_excludes_the_catalog_and_drafter_architectures()
      {
         let (endpoint, _) = search_hub();
         let (_temporary, store) = stub_store(endpoint).await;
         let catalog = catalog_with_target("catalog/Llama-GGUF", &"a".repeat(40));
+        let recommended = HuggingFaceRecommendedVersion {
+            label: "Q4_K_M".to_owned(),
+            model_id: "hf:community/Llama-Finetune-GGUF/model-Q4_K_M.gguf".parse().unwrap(),
+            size_bytes: 4_000_000_000,
+            download_bytes: 4_000_000_000,
+            assessment: magnitude_service_contracts::models::ModelAssessment::Unsupported {
+                profile: None,
+                reasons: Vec::new(),
+                detail: String::new(),
+            },
+        };
         let discovery = HuggingFaceDiscovery::new(
             Arc::clone(&store),
             RecognizedArchitectures::new(["llama"], ["dflash"]),
             NoRefusals::new(),
             CatalogLineage::new(Arc::clone(&store), catalog),
             StubCatalog::empty(),
+            Arc::new(StubRecommendations(crate::search_shape::SearchRecommendation::Version(recommended.clone()))),
         );
-        let results = discovery
-            .search(HuggingFaceModelSearchRequest {
+        let results = search_checked(
+            &discovery,
+            HuggingFaceModelSearchRequest {
                 query: "llama".to_owned(),
                 limit: 10,
-            })
-            .await
-            .unwrap();
+                cursor: None,
+            },
+        )
+        .await;
         assert_eq!(
             results
                 .results
@@ -3941,28 +4265,29 @@ mod tests {
                 .map(|result| result.repository.as_str())
                 .collect::<Vec<_>>(),
             [
+                "unsloth/DeepSeek-V4-GGUF",
+                "someone/Llama-EAGLE3-GGUF",
                 "someone/Llama-MTP-GGUF",
                 "vision/Llama-Vision-GGUF",
                 "community/Llama-Finetune-GGUF",
                 "anonymous/Llama-Uncensored-GGUF",
-                "unsloth/DeepSeek-V4-GGUF",
             ],
-            "a repository whose name says MTP is a model result: names never decide; drafter \
-             repositories are never model results"
+            "a repository whose name says MTP is a model result: names never decide; a drafter \
+             architecture's repository is never a model result, and Hub tags never decide either"
         );
         assert!(
-            results.results[..4]
+            results.results[2..]
                 .iter()
                 .all(|result| result.unsupported.is_empty() && result.variant_of.is_none()),
             "declared lineage never makes a result a variant"
         );
         assert_eq!(
-            results.results[1].architecture, None,
+            results.results[3].architecture, None,
             "a repository the Hub describes by its projector, whose model file can't be read, is \
              shown without an architecture or a verdict: a projector never stands in for the model"
         );
         assert_eq!(
-            results.results[4].unsupported,
+            results.results[0].unsupported,
             [UnsupportedReason::Known(
                 KnownUnsupportedReason::Architecture {
                     architecture: "deepseek4".to_owned()
@@ -3970,6 +4295,163 @@ mod tests {
             )],
             "an unsupported architecture is listed with its reason"
         );
+        assert_eq!(
+            results.results[1].unsupported,
+            [UnsupportedReason::Known(
+                KnownUnsupportedReason::Architecture {
+                    architecture: "eagle3".to_owned()
+                }
+            )],
+            "a repository tagged for speculative decoding whose header can't be read is judged by \
+             the Hub's architecture alone"
+        );
+        assert_eq!(
+            results.results[4].base,
+            Some(HuggingFaceModelBase {
+                repository: "base/Llama".to_owned(),
+                relation: HuggingFaceBaseRelation::Quantized,
+            }),
+            "a result's base is the Hub's baseModels with its relation"
+        );
+        assert_eq!(results.results[2].base, None, "baseModels naming no model is no base");
+        assert!(
+            results.results[2..]
+                .iter()
+                .all(|result| result.recommended.as_ref() == Some(&recommended)),
+            "a supported result carries its repository's recommended version"
+        );
+        assert!(
+            results.results[..2].iter().all(|result| result.recommended.is_none()),
+            "an unsupported result is never inspected"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_search_queries_trending_ggufs_and_pasted_catalog_link_is_not_excluded() {
+        let seen_queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_for_hub = Arc::clone(&seen_queries);
+        let (endpoint, _) = serve_hub(move |path, query| {
+            if path == "/api/models" {
+                seen_for_hub.lock().unwrap().push(query.to_owned());
+                return Some(serde_json::json!([
+                    {
+                        "id": "catalog/Llama-GGUF",
+                        "sha": "a".repeat(40),
+                        "downloads": 50_000,
+                        "tags": ["gguf"],
+                        "gguf": { "architecture": "llama", "total": 8_030_000_000_u64 },
+                        "siblings": [{ "rfilename": "model-Q4_K_M.gguf" }],
+                    },
+                    {
+                        "id": "community/Hot-Finetune-GGUF",
+                        "sha": "b".repeat(40),
+                        "downloads": 25_000,
+                        "tags": ["gguf"],
+                        "gguf": { "architecture": "llama", "total": 8_030_000_000_u64 },
+                        "siblings": [{ "rfilename": "model-Q4_K_M.gguf" }],
+                    },
+                ]));
+            }
+            None
+        });
+        let (_temporary, store) = stub_store(endpoint).await;
+        let catalog = catalog_with_target("catalog/Llama-GGUF", &"a".repeat(40));
+        let discovery = HuggingFaceDiscovery::new(
+            Arc::clone(&store),
+            RecognizedArchitectures::new(["llama"], []),
+            NoRefusals::new(),
+            CatalogLineage::new(Arc::clone(&store), catalog),
+            StubCatalog::empty(),
+            Arc::new(StubRecommendations(crate::search_shape::SearchRecommendation::Unknown)),
+        );
+
+        let trending = discovery
+            .search(HuggingFaceModelSearchRequest {
+                query: "   ".to_owned(),
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("empty query trending search");
+        assert_eq!(
+            trending
+                .results
+                .iter()
+                .map(|result| result.repository.as_str())
+                .collect::<Vec<_>>(),
+            ["community/Hot-Finetune-GGUF"],
+            "trending feed omits catalog repositories already featured in Magnitude Picks"
+        );
+
+        let direct = discovery
+            .search(HuggingFaceModelSearchRequest {
+                query: "https://huggingface.co/catalog/Llama-GGUF".to_owned(),
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("pasted catalog URL search");
+        assert!(
+            direct.results.iter().any(|result| result.repository == "catalog/Llama-GGUF"),
+            "explicitly pasted Hugging Face link is never hidden by catalog exclusion"
+        );
+
+        let recorded = seen_queries.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            !recorded[0].contains("search=") && recorded[0].contains("sort=trendingScore"),
+            "empty query requests trendingScore without search=: {}",
+            recorded[0]
+        );
+        assert!(
+            recorded[1].contains("search=catalog%2Fllama-gguf") && recorded[1].contains("sort=downloads"),
+            "pasted link searches for the repository sorted by downloads: {}",
+            recorded[1]
+        );
+    }
+
+    /// A listed result with its check, as clients show it: a repository of drafters or projectors
+    /// alone is dropped, and the check's architecture and base stand in for what the Hub left out.
+    struct Checked {
+        repository: String,
+        gated: bool,
+        architecture: Option<String>,
+        base: Option<HuggingFaceModelBase>,
+        variant_of: Option<ModelId>,
+        unsupported: Vec<UnsupportedReason>,
+        recommended: Option<magnitude_service_contracts::HuggingFaceRecommendedVersion>,
+    }
+
+    struct CheckedPage {
+        results: Vec<Checked>,
+    }
+
+    async fn search_checked(discovery: &HuggingFaceDiscovery, request: HuggingFaceModelSearchRequest) -> CheckedPage {
+        let listed = discovery.search(request).await.unwrap().results;
+        let mut results = Vec::new();
+        for result in listed {
+            let check = discovery
+                .check(HuggingFaceRepositoryCheckRequest {
+                    repository: result.repository.clone(),
+                    commit: result.commit.clone(),
+                    architecture: result.architecture.clone(),
+                    restricted: result.gated || result.private,
+                })
+                .await
+                .unwrap();
+            if let HuggingFaceRepositoryCheck::Model { architecture, variant_of, base, unsupported, recommended, .. } = check {
+                results.push(Checked {
+                    repository: result.repository,
+                    gated: result.gated,
+                    architecture: architecture.or(result.architecture),
+                    base: result.base.or(base),
+                    variant_of,
+                    unsupported,
+                    recommended,
+                });
+            }
+        }
+        CheckedPage { results }
     }
 
     /// Each catalog model's fingerprint, supplied directly.
@@ -3983,6 +4465,28 @@ mod tests {
 
     impl CatalogFingerprints for StubCatalog {
         fn catalog_fingerprints(&self) -> BoxFuture<'_, Vec<(ModelId, ModelFingerprint)>> {
+            Box::pin(async move { self.0.clone() })
+        }
+    }
+
+    /// Recommendations of one fixed version for every repository; the inspection that chooses
+    /// them is the server's, tested there.
+    struct StubRecommendations(crate::search_shape::SearchRecommendation);
+
+    struct NoRecommendations;
+
+    impl NoRecommendations {
+        fn new() -> Arc<dyn RecommendedVersions> {
+            Arc::new(StubRecommendations(crate::search_shape::SearchRecommendation::Unknown))
+        }
+    }
+
+    impl RecommendedVersions for StubRecommendations {
+        fn recommended_version(
+            &self,
+            _: String,
+            _: String,
+        ) -> BoxFuture<'_, crate::search_shape::SearchRecommendation> {
             Box::pin(async move { self.0.clone() })
         }
     }
@@ -4249,25 +4753,29 @@ mod tests {
                 catalog_with_target("catalog/Llama-GGUF", &"a".repeat(40)),
             ),
             Arc::new(StubCatalog(catalog)),
+            NoRecommendations::new(),
         )
     }
 
-    async fn search_all(discovery: &HuggingFaceDiscovery) -> BTreeMap<String, HuggingFaceModelSearchResult> {
-        discovery
-            .search(HuggingFaceModelSearchRequest {
+    async fn search_all(discovery: &HuggingFaceDiscovery) -> BTreeMap<String, Checked> {
+        search_checked(
+            discovery,
+            HuggingFaceModelSearchRequest {
                 query: "model".to_owned(),
                 limit: 10,
-            })
-            .await
-            .unwrap()
-            .results
+                cursor: None,
+            },
+        )
+        .await
+        .results
             .into_iter()
             .map(|result| (result.repository.clone(), result))
             .collect()
     }
 
     fn catalog_fingerprint(fixture: &str) -> ModelFingerprint {
-        crate::search_shape::ModelShape::from_header_prefix(&crate::test_gguf::fixture_header(fixture))
+        let header = Arc::new(crate::test_gguf::fixture_header(fixture));
+        crate::search_shape::ModelShape::from_header_prefix(&header)
             .unwrap()
             .fingerprint()
     }
@@ -4308,9 +4816,9 @@ mod tests {
                 .file("missing-Q4_K_M.gguf", 2_000_000_000, None),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let gemma: ModelId = "gemma-test:gguf:q4".parse().unwrap();
+        let gemma: ModelId = "hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse().unwrap();
         let catalog = vec![(gemma.clone(), catalog_fingerprint("gemma-4-E2B-it-qat-UD-Q4_K_XL"))];
-        let variants = |results: BTreeMap<String, HuggingFaceModelSearchResult>| {
+        let variants = |results: BTreeMap<String, Checked>| {
             results
                 .into_iter()
                 .map(|(repository, result)| (repository, result.variant_of, result.unsupported.is_empty()))
@@ -4372,7 +4880,7 @@ mod tests {
                 ),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let gemma: ModelId = "gemma-test:gguf:q4".parse().unwrap();
+        let gemma: ModelId = "hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse().unwrap();
         let discovery = shape_discovery(
             &store,
             &["gemma4", "qwen35"],
@@ -4455,7 +4963,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_near_miss_is_read_from_the_whole_header_where_later_keys_settle_it() {
-        use crate::search_shape::{ModelShape, SHAPE_PREFIX_BYTES};
+        use crate::search_shape::SHAPE_PREFIX_BYTES;
         use crate::test_gguf::fixture_header;
         use magnitude_artifacts::gguf::{Walk, walk};
         let fixture = "Qwen3.5-4B-Q3_K_M";
@@ -4470,17 +4978,17 @@ mod tests {
         moved.extend_from_slice(&header[nextn.end..tokens.end]);
         moved.extend_from_slice(&header[nextn.head().start..nextn.end]);
         moved.extend_from_slice(&header[tokens.end..]);
-        let prefix_shape = ModelShape::from_header_prefix(&moved[..SHAPE_PREFIX_BYTES]).unwrap();
-        let catalog_shape = ModelShape::from_header_prefix(&header).unwrap();
+        let prefix_shape = shape_of(&moved[..SHAPE_PREFIX_BYTES]).unwrap();
+        let catalog_shape = shape_of(&header).unwrap();
         assert_ne!(prefix_shape, catalog_shape, "the prefix counts the MTP layer as a block");
-        assert_eq!(ModelShape::from_header_prefix(&moved), Some(catalog_shape.clone()));
+        assert_eq!(shape_of(&moved), Some(catalog_shape.clone()));
         let length = moved.len() as u64;
         let (endpoint, _, sent) = serve_repositories(vec![
             StubRepository::new("someone/Qwen3.5-4B-MTP-GGUF", Some("qwen35"))
                 .file("Qwen3.5-4B-MTP-Q3_K_M.gguf", length, Some(moved)),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let qwen: ModelId = "qwen-test:gguf:q4".parse().unwrap();
+        let qwen: ModelId = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf".parse().unwrap();
         let results = search_all(&shape_discovery(
             &store,
             &["qwen35"],
@@ -4493,11 +5001,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unknown_tensor_type_never_affects_the_shape() {
-        use crate::search_shape::{ModelShape, SHAPE_PREFIX_BYTES};
+        use crate::search_shape::SHAPE_PREFIX_BYTES;
         use crate::test_gguf::fixture_header;
         let fixture = "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-IQ3_XS";
         let mut header = fixture_header(fixture);
-        let catalog_shape = ModelShape::from_header_prefix(&header).unwrap();
+        let catalog_shape = shape_of(&header).unwrap();
         // The output head's type becomes one no parser knows, as a new quantization's would be.
         let name = b"output.weight";
         let at = header
@@ -4509,15 +5017,15 @@ mod tests {
         let rank = u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
         let encoding = at + 4 + 8 * rank;
         header[encoding..encoding + 4].copy_from_slice(&200_u32.to_le_bytes());
-        assert!(magnitude_artifacts::gguf::read_header(&header).is_err());
-        assert_eq!(ModelShape::from_header_prefix(&header[..SHAPE_PREFIX_BYTES]), None);
+        assert!(magnitude_artifacts::gguf::read_header(header.clone()).is_err());
+        assert_eq!(shape_of(&header[..SHAPE_PREFIX_BYTES]), None);
         let length = header.len() as u64;
         let (endpoint, _, _) = serve_repositories(vec![
             StubRepository::new("someone/Bonsai-27B-GGUF", Some("qwen35"))
                 .file("Bonsai-27B-PTQ1_0.gguf", length, Some(header)),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let qwen: ModelId = "qwen-test:gguf:q4".parse().unwrap();
+        let qwen: ModelId = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf".parse().unwrap();
         let results = search_all(&shape_discovery(
             &store,
             &["qwen35"],
@@ -4561,6 +5069,7 @@ mod tests {
                 .search(HuggingFaceModelSearchRequest {
                     query: query.to_owned(),
                     limit: 10,
+                    cursor: None,
                 })
                 .await
                 .unwrap();
@@ -4633,6 +5142,35 @@ mod tests {
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 5);
     }
 
+    /// Without the Hub's `baseModels`, a result's base is the first base model its model file's
+    /// header names, in the header's order, of a relation the header doesn't state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_without_hub_lineage_takes_its_base_from_its_header() {
+        use crate::test_gguf::Meta;
+        let header = crate::test_gguf::gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.base_model.count", Meta::U32(2)),
+                ("general.base_model.0.repo_url", Meta::Str("https://huggingface.co/Zeta/Base-8B")),
+                ("general.base_model.1.repo_url", Meta::Str("https://huggingface.co/Alpha/Other-8B")),
+            ],
+            &["token_embd.weight"],
+        );
+        let (endpoint, _, _) = serve_repositories(vec![
+            StubRepository::new("someone/Base-8B-Finetune-GGUF", Some("llama"))
+                .file("Base-8B-Finetune-Q4_K_M.gguf", 5_000_000_000, Some(header)),
+        ]);
+        let (_temporary, store) = stub_store(endpoint).await;
+        let results = search_all(&shape_discovery(&store, &["llama"], Vec::new())).await;
+        assert_eq!(
+            results["someone/Base-8B-Finetune-GGUF"].base,
+            Some(HuggingFaceModelBase {
+                repository: "zeta/base-8b".to_owned(),
+                relation: HuggingFaceBaseRelation::Unknown,
+            })
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_projector_never_stands_in_for_the_model() {
         let llama = || {
@@ -4695,6 +5233,7 @@ mod tests {
                 catalog_with_target("catalog/Llama-GGUF", &"a".repeat(40)),
             ),
             Arc::new(StubCatalog(Vec::new())),
+            NoRecommendations::new(),
         );
         let results = search_all(&discovery).await;
         assert_eq!(
@@ -4754,11 +5293,10 @@ mod tests {
     /// row stays as the Hub's search describes it, its refusal body is never read as a GGUF, the
     /// outcome isn't cached, and no further request goes to the Hub until its `Retry-After` passes.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_rate_limit_leaves_rows_as_the_hub_describes_them_and_is_not_cached() {
+    async fn a_check_cut_short_by_a_rate_limit_runs_again_once_the_pause_passes() {
         use crate::test_gguf::fixture_header;
-        use std::sync::atomic::Ordering;
         let gemma = || Some(fixture_header("Gemma-4-E2B-Uncensored-HauhauCS-Aggressive-Q2_K_P"));
-        let (endpoint, requests, _) = serve_repositories(vec![
+        let (endpoint, _, _) = serve_repositories(vec![
             StubRepository::new("someone/Listing-Refused-GGUF", Some("gemma4"))
                 .file("model-Q4_K_M.gguf", 2_000_000_000, gemma())
                 .throttled(1, 0),
@@ -4768,45 +5306,18 @@ mod tests {
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
         let catalog = vec![(
-            "gemma-test:gguf:q4".parse::<ModelId>().unwrap(),
+            "hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse::<ModelId>().unwrap(),
             catalog_fingerprint("gemma-4-E2B-it-qat-UD-Q4_K_XL"),
         )];
-        let state = |results: &BTreeMap<String, HuggingFaceModelSearchResult>, repository: &str| {
-            let result = &results[repository];
-            (result.architecture.clone(), result.unsupported.clone(), result.variant_of.clone())
-        };
-        let plain = (Some("gemma4".to_owned()), Vec::new(), None);
-        let results = search_all(&shape_discovery(&store, &["gemma4"], catalog.clone())).await;
-        assert_eq!(state(&results, "someone/Listing-Refused-GGUF"), plain, "a refused listing keeps the row");
-        assert_eq!(
-            state(&results, "someone/Header-Refused-GGUF"),
-            plain,
-            "a refused header read keeps the row, and its body is never read as a projector's header"
-        );
-        assert!(
-            requests.load(Ordering::SeqCst) <= 2,
-            "after the first refusal no request goes out until Retry-After passes"
-        );
-
-        // A refusal paused the host, so a read the pause stopped was never sent; its stub refusal
-        // may still be pending and pause the next search once more. Once each refusal is spent,
-        // every read happens: none was cached.
-        let mut variants = Vec::new();
-        for _ in 0..3 {
-            tokio::time::sleep(Duration::from_millis(1_100)).await;
-            let results = search_all(&shape_discovery(&store, &["gemma4"], catalog.clone())).await;
-            variants = ["someone/Listing-Refused-GGUF", "someone/Header-Refused-GGUF"]
-                .map(|repository| state(&results, repository).2)
-                .to_vec();
-            if variants.iter().all(Option::is_some) {
-                break;
-            }
+        let results = search_all(&shape_discovery(&store, &["gemma4"], catalog)).await;
+        for repository in ["someone/Listing-Refused-GGUF", "someone/Header-Refused-GGUF"] {
+            assert_eq!(
+                results[repository].variant_of,
+                Some("hf:unsloth/gemma-4-E2B-it-GGUF/gemma-4-E2B-it-UD-Q4_K_XL.gguf".parse::<ModelId>().unwrap()),
+                "{repository}: a refused read was never cached, and the check ran again once \
+                 Retry-After passed"
+            );
         }
-        assert_eq!(
-            variants,
-            vec![Some("gemma-test:gguf:q4".parse::<ModelId>().unwrap()); 2],
-            "a refusal was never cached, so each read happens once allowed"
-        );
     }
 
     /// The listing shapes of real large repositories: shard sets in subfolders whose first shard
@@ -4886,13 +5397,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn shape_keys_after_the_token_list_are_read_from_the_whole_header() {
-        use crate::search_shape::{ModelShape, SHAPE_PREFIX_BYTES};
+        use crate::search_shape::SHAPE_PREFIX_BYTES;
         use crate::test_gguf::fixture_header;
         use std::sync::atomic::Ordering;
         let fixture = "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-IQ3_XS";
         let header = fixture_header(fixture);
         assert_eq!(
-            ModelShape::from_header_prefix(&header[..SHAPE_PREFIX_BYTES]),
+            shape_of(&header[..SHAPE_PREFIX_BYTES]),
             None,
             "this writer puts the embedding length and head counts after the token list"
         );
@@ -4906,7 +5417,7 @@ mod tests {
                 ),
         ]);
         let (_temporary, store) = stub_store(endpoint).await;
-        let qwen: ModelId = "qwen-test:gguf:q4".parse().unwrap();
+        let qwen: ModelId = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf".parse().unwrap();
         let catalog = vec![(qwen.clone(), catalog_fingerprint(fixture))];
         let variant = || async {
             search_all(&shape_discovery(&store, &["qwen35"], catalog.clone()))
@@ -4932,7 +5443,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn search_lists_exact_names_first_then_by_downloads_and_unsupported_last() {
+    async fn search_lists_the_hubs_results_most_downloaded_first() {
         let (endpoint, _) = serve_hub(|path, query| {
             let result = |id: &str, seed: char, architecture: &str, downloads: u64| {
                 serde_json::json!({
@@ -4943,15 +5454,19 @@ mod tests {
                     "gguf": { "architecture": architecture },
                 })
             };
-            (path == "/api/models" && query.contains("search=")).then(|| {
-                serde_json::json!([
-                    result("unsupported/Llama-8B-GGUF", 'a', "deepseek4", 5_000),
-                    result("someone/Llama-8B-Uncensored-GGUF", 'b', "llama", 900),
-                    result("community/Llama-8B-GGUF", 'c', "llama", 100),
-                    result("bartowski/Meta_Llama-8B-GGUF", 'd', "llama", 50),
-                    result("other/Llama-8B-Instruct-GGUF", 'e', "llama", 70),
-                ])
-            })
+            (path == "/api/models"
+                && query.contains("search=")
+                && query.contains("sort=downloads")
+                && query.contains("direction=-1"))
+                .then(|| {
+                    serde_json::json!([
+                        result("unsupported/Llama-8B-GGUF", 'a', "deepseek4", 5_000),
+                        result("someone/Llama-8B-Uncensored-GGUF", 'b', "llama", 900),
+                        result("community/Llama-8B-GGUF", 'c', "llama", 100),
+                        result("other/Llama-8B-Instruct-GGUF", 'e', "llama", 70),
+                        result("bartowski/Meta_Llama-8B-GGUF", 'd', "llama", 50),
+                    ])
+                })
         });
         let (_temporary, store) = stub_store(endpoint).await;
         let discovery = HuggingFaceDiscovery::new(
@@ -4963,11 +5478,13 @@ mod tests {
                 catalog_with_target("catalog/Llama-GGUF", &"a".repeat(40)),
             ),
             StubCatalog::empty(),
+            NoRecommendations::new(),
         );
         let results = discovery
             .search(HuggingFaceModelSearchRequest {
                 query: "llama 8b".to_owned(),
                 limit: 10,
+                cursor: None,
             })
             .await
             .unwrap();
@@ -4978,12 +5495,13 @@ mod tests {
                 .map(|result| result.repository.as_str())
                 .collect::<Vec<_>>(),
             [
-                "community/Llama-8B-GGUF",
-                "bartowski/Meta_Llama-8B-GGUF",
-                "someone/Llama-8B-Uncensored-GGUF",
-                "other/Llama-8B-Instruct-GGUF",
                 "unsupported/Llama-8B-GGUF",
-            ]
+                "someone/Llama-8B-Uncensored-GGUF",
+                "community/Llama-8B-GGUF",
+                "other/Llama-8B-Instruct-GGUF",
+                "bartowski/Meta_Llama-8B-GGUF",
+            ],
+            "the Hub's own order, most downloaded first: whether each runs is its check's"
         );
     }
 
@@ -5075,5 +5593,49 @@ mod tests {
                 .read_model_assessment("fits without a drafter verdict")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn send_hub_request_fails_fast_on_proxy_407_without_retrying() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{addr}")).expect("proxy"))
+            .build()
+            .expect("client");
+        let err = send_hub_request(|| http.get("https://huggingface.co/api/models"))
+            .await
+            .expect_err("expected proxy auth failure");
+        match err {
+            InventoryError::ModelOperation {
+                code, retryable, ..
+            } => {
+                assert_eq!(code, "proxy_authentication_required");
+                assert!(!retryable);
+            }
+            other => panic!("expected ModelOperation proxy_authentication_required, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

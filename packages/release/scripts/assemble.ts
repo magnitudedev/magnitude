@@ -25,6 +25,8 @@ import releasePlan from "../release-plan.json"
 import {
   acnArchive,
   cliArchive,
+  cliOnlyArchive,
+  cliOnlyPayloadPaths,
   desktopInstaller,
   desktopUpdateArchive,
   hostById,
@@ -91,11 +93,12 @@ const expectedArtifacts = new Map<string, string>([
     [`cli-${host.id}`, cliArchive(host.id)] as const,
     [`acn-${host.id}`, acnArchive(host.id)] as const,
     [`icn-base-${host.id}`, icnBaseArchive(host.id)] as const,
+    [`cli-only-${host.id}`, cliOnlyArchive(host.id)] as const,
     ...(host.id === "darwin-arm64" || host.id === "darwin-x64" ? [[`desktop-${host.id}`, desktopInstaller(host.id)] as const, [`desktop-update-${host.id}`, desktopUpdateArchive(host.id)] as const] : []),
     ...(host.id === "linux-arm64-gnu" || host.id === "linux-x64-gnu"
       ? linuxPackageFormats(host.id === "linux-arm64-gnu" ? "arm64" : "x64").map(format => [`desktop-${host.id}-${format}`, linuxDesktopInstaller(host.id as "linux-arm64-gnu" | "linux-x64-gnu", format, version, ACN_COORDINATION_REVISION)] as const)
       : []),
-    ...(host.id === "windows-x64-msvc" ? [[`desktop-${host.id}`, windowsDesktopInstaller(version)] as const] : []),
+    ...(host.id === "windows-arm64-msvc" || host.id === "windows-x64-msvc" ? [[`desktop-${host.id}`, windowsDesktopInstaller(host.id, version)] as const] : []),
   ]),
 ])
 
@@ -111,7 +114,12 @@ const validateLayout = async (
 ): Promise<void> => {
   if (artifact.kind === "desktop") {
     const host = Option.getOrThrow(artifact.host)
-    if (host === "windows-x64-msvc") {
+    if (artifact.id === `cli-only-${host}`) {
+      // The payload runs from one directory, so its files are exactly the archive's root entries.
+      if (JSON.stringify(await archiveListing(archive)) !== JSON.stringify(cliOnlyPayloadPaths(host))) throw new Error(`${artifact.id} has an invalid CLI-only payload layout`)
+      return
+    }
+    if (host === "windows-arm64-msvc" || host === "windows-x64-msvc") {
       // Native Windows consumption validates the installer and its final payload.
       // Assembly only checks the container; a renamed arbitrary file is not an installer.
       const header = new Uint8Array(await Bun.file(archive).slice(0, 64).arrayBuffer())
@@ -144,7 +152,7 @@ const validateLayout = async (
   }
   const listing = await archiveListing(archive)
   const host = Option.getOrThrow(artifact.host)
-  const extension = host === "windows-x64-msvc" ? ".exe" : ""
+  const extension = host.startsWith("windows-") ? ".exe" : ""
   if (artifact.kind === "acn" && host.startsWith("darwin-")) {
     if (MACOS_REQUIRED_FILES.some((file) => !listing.includes(`${MACOS_APP_NAME}/${file}`)) ||
         listing.some((file) => !file.startsWith(`${MACOS_APP_NAME}/Contents/`) || file.split("/").some((part) => part === ".." || part === "." || part === ""))) {
@@ -215,47 +223,54 @@ if (artifacts.length !== expectedArtifacts.size) {
 const byId = new Map(artifacts.map((artifact) => [artifact.id, artifact]))
 if (byId.size !== artifacts.length) throw new Error("candidate artifact IDs are not unique")
 
-const archiveById = new Map<string, string>()
-for (const [id, filename] of expectedArtifacts) {
-  const artifact = byId.get(id)
-  if (!artifact || artifact.filename !== filename) {
-    throw new Error(`${id} is missing or has the wrong filename`)
+const verifiedArchives = await Promise.all(
+  [...expectedArtifacts].map(async ([id, filename]) => {
+    const artifact = byId.get(id)
+    if (!artifact || artifact.filename !== filename) {
+      throw new Error(`${id} is missing or has the wrong filename`)
+    }
+    const matches = allFiles.filter((file) => basename(file) === filename)
+    if (matches.length !== 1) {
+      throw new Error(`${id} has ${matches.length} matching files`)
+    }
+    const archive = matches[0]!
+    const [info, sha256] = await Promise.all([stat(archive), fileSha256(archive)])
+    if (Number(info.size) !== artifact.bytes || sha256 !== artifact.sha256) {
+      throw new Error(`${id} bytes differ from its descriptor`)
+    }
+    await validateLayout(artifact, archive)
+    return [id, archive] as const
+  }),
+)
+const archiveById = new Map<string, string>(verifiedArchives)
+
+const plannerDigests = await Promise.all(
+  candidateHosts.map(async (host) => {
+    const base = byId.get(`icn-base-${host.id}`)!
+    const archive = archiveById.get(base.id)!
+    const bundle = await archiveEntry(archive, INFERENCE_PLANNER_BUNDLE)
+    return { id: base.id, digest: createHash("sha256").update(bundle).digest("hex") }
+  }),
+)
+const expectedPlannerDigest = plannerDigests[0]?.digest
+for (const entry of plannerDigests) {
+  if (entry.digest !== expectedPlannerDigest) {
+    throw new Error(`${entry.id} contains a different planner bundle`)
   }
-  const matches = allFiles.filter((file) => basename(file) === filename)
-  if (matches.length !== 1) {
-    throw new Error(`${id} has ${matches.length} matching files`)
-  }
-  const archive = matches[0]!
-  const info = await stat(archive)
-  if (
-    Number(info.size) !== artifact.bytes ||
-    await fileSha256(archive) !== artifact.sha256
-  ) {
-    throw new Error(`${id} bytes differ from its descriptor`)
-  }
-  await validateLayout(artifact, archive)
-  archiveById.set(id, archive)
 }
 
-let plannerBundleDigest: string | undefined
-for (const host of candidateHosts) {
-  const base = byId.get(`icn-base-${host.id}`)!
-  const archive = archiveById.get(base.id)!
-  const bundle = await archiveEntry(archive, INFERENCE_PLANNER_BUNDLE)
-  const bundleDigest = createHash("sha256").update(bundle).digest("hex")
-  if (plannerBundleDigest && plannerBundleDigest !== bundleDigest) {
-    throw new Error(`${base.id} contains a different planner bundle`)
-  }
-  plannerBundleDigest = bundleDigest
-}
-
-for (const host of candidateHosts.filter((candidate) => candidate.id.startsWith("linux-"))) {
-  await verifyLinuxElfArchives(host.id, [
-    archiveById.get(`cli-${host.id}`)!,
-    archiveById.get(`acn-${host.id}`)!,
-    archiveById.get(`icn-base-${host.id}`)!,
-  ])
-}
+await Promise.all(
+  candidateHosts
+    .filter((candidate) => candidate.id.startsWith("linux-"))
+    .map((host) =>
+      verifyLinuxElfArchives(host.id, [
+        archiveById.get(`cli-${host.id}`)!,
+        archiveById.get(`acn-${host.id}`)!,
+        archiveById.get(`icn-base-${host.id}`)!,
+        archiveById.get(`cli-only-${host.id}`)!,
+      ]),
+    ),
+)
 
 const sourceCommit = required("MAGNITUDE_SOURCE_COMMIT")
 if (!/^[a-f0-9]{40}$/.test(sourceCommit)) {
@@ -281,6 +296,8 @@ const manifestBytes = new TextEncoder().encode(
 await rm(output, { recursive: true, force: true })
 await mkdir(output, { recursive: true, mode: 0o700 })
 await writeFile(resolve(output, "magnitude-release.json"), manifestBytes)
-for (const artifact of artifacts) {
-  await copyFile(archiveById.get(artifact.id)!, resolve(output, artifact.filename))
-}
+await Promise.all(
+  artifacts.map((artifact) =>
+    copyFile(archiveById.get(artifact.id)!, resolve(output, artifact.filename)),
+  ),
+)

@@ -33,10 +33,11 @@ opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 seismic.workspace = true
+seismic-threads.workspace = true
+seismic-threads-tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sysinfo.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "process", "time"] }
 tower-http.workspace = true
 tracing.workspace = true
@@ -50,7 +51,10 @@ harness = false
 [dev-dependencies]
 flate2.workspace = true
 hf-hub.workspace = true
+# The catalog's headers (`headers`), for the header-cache skeleton test.
+magnitude-family-common = { path = "../../engine/families/common", features = ["catalog-headers"] }
 http-body-util.workspace = true
+seismic = { workspace = true, features = ["fixtures"] }
 tempfile = "3.24.0"
 tower = { workspace = true, features = ["util"] }
 tokio = { workspace = true, features = ["test-util"] }
@@ -64,3 +68,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+[lints]
+workspace = true

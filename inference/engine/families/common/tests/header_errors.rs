@@ -47,7 +47,9 @@ fn every_unknown_architecture_key_is_named() {
         ],
         &[],
     );
-    let Err(error) = Metadata::new(&header, "arch", &["block_count"]) else {
+    let m = Metadata::new(&header, "arch");
+    assert_eq!(m.integer("block_count"), Ok(1));
+    let Err(error) = m.finish() else {
         panic!("unknown keys are refused");
     };
     assert_eq!(
@@ -87,7 +89,9 @@ fn only_the_architecture_namespace_is_read_strictly() {
         ],
         &[],
     );
-    assert!(Metadata::new(&header, "arch", &["block_count"]).is_ok());
+    let m = Metadata::new(&header, "arch");
+    assert_eq!(m.integer("block_count"), Ok(1));
+    assert!(m.finish().is_ok());
     assert_eq!(
         architecture_keys(&header, "arch")
             .map(|(key, entry)| (key, entry.name.as_str()))
@@ -99,7 +103,8 @@ fn only_the_architecture_namespace_is_read_strictly() {
 #[test]
 fn every_unbound_tensor_is_named() {
     let header = directory(&[], &["bound.weight", "extra.weight", "rope_freqs.weight"]);
-    let mut tensors = Tensors::new(&header);
+    let m = Metadata::new(&header, "arch");
+    let mut tensors = Tensors::new(&m).unwrap();
     tensors.bind("bound.weight", &[32]).unwrap();
     let error = tensors.finish().unwrap_err();
     assert_eq!(
@@ -118,7 +123,7 @@ fn every_unbound_tensor_is_named() {
 /// A projector that declares no type is unreadable, not another model's.
 #[test]
 fn a_projector_of_no_declared_type_is_unreadable() {
-    let mut projector = magnitude_family_common::headers::projector("lfm3-vl-2b:gguf:q4-qat");
+    let mut projector = magnitude_family_common::headers::artifact("lfm3-vl-2b-mmproj");
     projector
         .metadata
         .retain(|entry| entry.name != "clip.vision.projector_type");

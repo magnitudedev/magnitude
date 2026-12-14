@@ -4,37 +4,42 @@
 //! Assessment reads only GGUF headers (the release catalog's header bundle before download,
 //! installed files after), opens no device and loads no model.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
 
 use magnitude_engine::assessment::{
-    AssessmentSetup, AssessmentStructure, DrafterVerdict as EngineDrafterVerdict,
-    HeaderExtent as EngineHeaderExtent,
+    AssessmentSetup, AssessmentStructure, ContextRungAssessment,
+    DrafterVerdict as EngineDrafterVerdict, HeaderExtent as EngineHeaderExtent,
     ModelAssessment as EngineAssessment, ModelAssessmentError,
     ModelCapabilities as EngineCapabilities, ModelExecution, ModelPackagePaths,
     ModelResidency as EngineResidency, Performance, PreparedModelAssessment,
     ProjectorVerdict as EngineProjectorVerdict, SpeculativeMethod as EngineSpeculativeMethod,
-    finish_model_assessment, header_refusal, prepare_model_assessment,
+    assess_context_rungs, assess_tight_fit_context, context_rungs,
+    finish_model_assessment_at_tiers, header_refusal, prepare_model_assessment,
+    prepare_model_assessment_from,
 };
-use magnitude_artifacts::gguf::Directory;
+use magnitude_artifacts::gguf::{Directory, HeaderSource};
 use magnitude_engine::error::{UnsupportedModel, UnsupportedReason as EngineUnsupportedReason};
 use magnitude_engine::fingerprint::ModelFingerprint as EngineModelFingerprint;
 use magnitude_engine::options::{ModelMethod, PROFILE_SEQUENCES};
 use magnitude_executor::assessment::{DomainFit, ExecutionFit, ExecutionShortfall, PerformanceEstimate};
 use magnitude_service_contracts::models::{
-    AssessmentEnvironmentId, DrafterVerdict, InstalledModelPackages as _, KernelStatic,
-    KnownUnsupportedReason, MemoryAssessment, MemoryBreakdown, ModelAssessment, ModelAssessmentId,
-    ModelAssessmentProfile, ModelBundleInput, ModelCapabilities, ModelFailure, ModelFingerprint,
-    ModelPackageOperand, ModelPerformance, ModelReasoningCapabilities, ModelResidency,
-    ModelServingConfiguration, PerformanceEvidence, ProjectorVerdict, ResolvedServableModelBundle, ServableModelBundle,
-    SpeculativeDraftSource, SpeculativeDraftSourceInput, SpeculativeMethod,
-    ColdExperts, StreamedBank, StreamedBankParts, UnsupportedReason, WeightTypeCount,
+    AssessmentEnvironmentId, ColdExperts, ContextChoice, DrafterVerdict, DrafterWithheldReason,
+    InstalledModelPackages as _, KernelStatic, KnownUnsupportedReason, MemoryAssessment,
+    MemoryBreakdown, ModelAssessment, ModelAssessmentId, ModelAssessmentProfile, ModelBundleInput,
+    ModelCapabilities, ModelFailure, ModelFingerprint, ModelPackageOperand, ModelPerformance,
+    ModelPlacement, ModelReasoningCapabilities, ModelResidency, ModelServingConfiguration,
+    PerformanceEvidence, ProjectorVerdict, ResolvedServableModelBundle, ServableModelBundle,
+    SpeculativeDraftSource, SpeculativeDraftSourceInput, SpeculativeMethod, StreamedBank,
+    StreamedBankParts, TightFitContext, UnsupportedReason, WeightTypeCount,
 };
 use magnitude_service_contracts::{ComponentRole, InventoryError, MemoryDomainId, ResolvedModel};
 use magnitude_service_models::{
     CachedModelAssessment, HeaderExtent, HeaderVerdicts, ManagedModelStore, ModelDomainResolver,
-    ReleaseCatalog, ServableModelBundleKey, servable_model_bundle_key_for_bundle,
+    ReleaseBundleHeaders, ReleaseCatalog, ServableModelBundleKey,
+    servable_model_bundle_key_for_bundle,
 };
 use sha2::{Digest, Sha256};
 
@@ -60,7 +65,6 @@ pub struct AssessmentWork {
     pub environment: Arc<AssessmentEnvironment>,
     pub profile: ModelAssessmentProfile,
     pub configuration: ModelServingConfiguration,
-    pub preparation: Arc<tokio::sync::OnceCell<PreparationResult>>,
 }
 
 pub type PreparationResult = Result<Arc<PreparedModelAssessment>, ModelFailure>;
@@ -85,7 +89,7 @@ pub(crate) fn preparation_error(error: ModelAssessmentError) -> InventoryError {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssessmentWorkKey(pub String);
 
 impl AssessmentWorkKey {
@@ -106,14 +110,29 @@ pub struct AssessmentOutcome {
     pub result: Result<CachedModelAssessment, ModelFailure>,
 }
 
+const MAX_PREPARATION_CACHE_ENTRIES: usize = 256;
+
 /// Assesses resolved targets in the current environment: one structure, under whatever the
 /// measurement job has stored of the machine.
 pub struct ModelAssessor {
     models: Arc<ManagedModelStore>,
     model_domains: Arc<ModelDomainResolver>,
     release_catalog: Arc<ReleaseCatalog>,
-    environment: std::sync::RwLock<Arc<AssessmentEnvironment>>,
-    work_gates: tokio::sync::Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    environment: tokio::sync::watch::Sender<Arc<AssessmentEnvironment>>,
+    work_gates: super::KeyedGate<String>,
+    /// Shared per-(structure, bundle) preparation cache so the assessment pool, candidate drafter
+    /// checks and post-measurement refinishes never prepare the same bundle twice.
+    preparations: std::sync::Mutex<
+        super::BoundedMap<
+            (Arc<str>, ServableModelBundleKey),
+            Arc<tokio::sync::OnceCell<Arc<PreparedModelAssessment>>>,
+        >,
+    >,
+    /// Shared concurrency cap across all background assessment loops (catalog assessment,
+    /// post-measurement refinish, Explore drafter fits, and custom-model enrichment) so
+    /// concurrent subscribers cannot fan out and saturate desktop CPUs.
+    background_concurrency: usize,
+    background_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl ModelAssessor {
@@ -124,37 +143,60 @@ impl ModelAssessor {
         release_catalog: Arc<ReleaseCatalog>,
         environment: Arc<AssessmentEnvironment>,
     ) -> Self {
+        let (environment, _) = tokio::sync::watch::channel(environment);
+        let background_concurrency = super::background_assessment_concurrency();
         Self {
             models,
             model_domains,
             release_catalog,
-            environment: std::sync::RwLock::new(environment),
-            work_gates: tokio::sync::Mutex::new(BTreeMap::new()),
+            environment,
+            work_gates: super::KeyedGate::new(),
+            preparations: std::sync::Mutex::new(super::BoundedMap::new(
+                MAX_PREPARATION_CACHE_ENTRIES,
+            )),
+            background_concurrency,
+            background_permits: Arc::new(tokio::sync::Semaphore::new(background_concurrency)),
         }
+    }
+
+    /// Maximum concurrent background assessment tasks allowed across all pools sharing this
+    /// assessor.
+    pub(crate) fn background_concurrency(&self) -> usize {
+        self.background_concurrency
+    }
+
+    /// Acquire one permit from the shared background assessment semaphore.
+    pub(crate) async fn acquire_background_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.background_permits).acquire_owned().await.ok()
     }
 
     /// The environment new work is assessed in.
     pub fn environment(&self) -> Arc<AssessmentEnvironment> {
-        Arc::clone(
-            &self
-                .environment
-                .read()
-                .expect("assessment environment lock poisoned"),
-        )
+        Arc::clone(&self.environment.borrow())
+    }
+
+    /// Observe transitions to new assessment environments (such as when hardware measurements
+    /// finish and [`Self::adopt`] moves the assessor to a measured environment).
+    pub fn watch_environment(&self) -> tokio::sync::watch::Receiver<Arc<AssessmentEnvironment>> {
+        self.environment.subscribe()
     }
 
     /// Assess new work under `stored`, what the stored records give assessment now
     /// ([`AssessmentEnvironment::stored`]). The new environment when its identity differs from
     /// the current one's; `None` when the records change nothing of it.
     pub fn adopt(&self, stored: AssessmentSetup) -> Option<Arc<AssessmentEnvironment>> {
-        let mut current = self
-            .environment
-            .write()
-            .expect("assessment environment lock poisoned");
-        let next = current.stored(stored);
-        let moved = next.id != current.id;
-        *current = Arc::new(next);
-        moved.then(|| Arc::clone(&current))
+        let mut moved = None;
+        self.environment.send_if_modified(|current| {
+            let next = current.stored(stored);
+            let changed = next.id != current.id;
+            let next = Arc::new(next);
+            if changed {
+                moved = Some(Arc::clone(&next));
+            }
+            *current = next;
+            changed
+        });
+        moved
     }
 
     pub fn models(&self) -> &Arc<ManagedModelStore> {
@@ -165,22 +207,81 @@ impl ModelAssessor {
         &self.release_catalog
     }
 
-    /// Resolve a bundle's exact material: release headers for a catalog bundle, installed files
-    /// or source-backed previews for everything else.
-    pub async fn resolve_material(
-        &self,
-        bundle: ServableModelBundle,
-    ) -> Result<ResolvedServableModelBundle, InventoryError> {
-        let bundle_key = servable_model_bundle_key_for_bundle(&bundle);
-        self.resolve(&bundle_key, bundle).await
+    /// Release cached model preparations and decompressed release planner headers,
+    /// then ask the platform allocator to return freed pages to the OS so
+    /// `magnitude-main` does not hold gigabytes of stale planning graphs when a
+    /// worker measures available RAM.
+    pub fn release_caches(&self) {
+        {
+            let mut cells = self
+                .preparations
+                .lock()
+                .expect("assessment preparations lock poisoned");
+            cells.clear();
+        }
+        self.release_catalog.release_cached_headers();
+        crate::allocator::release_now();
     }
 
-    /// Whether `subject`'s configuration still waits on its catalog drafter's fit.
-    pub fn awaits_catalog_drafter_fit(
+    #[cfg(test)]
+    pub(crate) fn preparation_cache_len(&self) -> usize {
+        self.preparations
+            .lock()
+            .expect("assessment preparations lock poisoned")
+            .len()
+    }
+
+    /// Resolve a bundle's exact material: release headers for a catalog bundle, installed files
+    /// or source-backed previews for everything else.
+    pub fn resolve_material<'a>(
+        &'a self,
+        bundle: ServableModelBundle,
+    ) -> BoxFuture<'a, Result<ResolvedServableModelBundle, InventoryError>> {
+        Box::pin(async move {
+            let bundle_key = servable_model_bundle_key_for_bundle(&bundle);
+            self.resolve(&bundle_key, bundle).await
+        })
+    }
+
+    /// Whether `subject`'s configuration still waits on its Explore drafter's fit.
+    pub fn awaits_explore_drafter_fit(
         &self,
         subject: &magnitude_service_contracts::models::ModelAssessmentSubject,
     ) -> bool {
-        self.model_domains.awaits_catalog_drafter_fit(subject)
+        self.model_domains.awaits_explore_drafter_fit(subject)
+    }
+
+    /// Whether `subject`'s configuration still waits on its automatic drafter fit at its current
+    /// configured context choice.
+    pub fn awaits_drafter_fit(
+        &self,
+        subject: &magnitude_service_contracts::models::ModelAssessmentSubject,
+    ) -> bool {
+        self.model_domains.awaits_drafter_fit(subject)
+    }
+
+    /// Why `model_id` is currently withheld from using its recommended drafter, if withheld.
+    pub fn model_drafter_withheld_reason(
+        &self,
+        model_id: &magnitude_service_contracts::models::ModelId,
+    ) -> Option<DrafterWithheldReason> {
+        self.model_domains.model_drafter_withheld_reason(model_id)
+    }
+
+    /// Whether `model_id` is currently withheld from using its recommended drafter.
+    pub fn model_drafter_withheld(
+        &self,
+        model_id: &magnitude_service_contracts::models::ModelId,
+    ) -> bool {
+        self.model_domains.model_drafter_withheld(model_id)
+    }
+
+    /// The serving context choice configured for `model_id` (`Auto` when none is set).
+    pub fn model_context_choice(
+        &self,
+        model_id: &magnitude_service_contracts::models::ModelId,
+    ) -> ContextChoice {
+        self.model_domains.model_context_choice(model_id)
     }
 
     pub fn configuration_for(
@@ -190,16 +291,17 @@ impl ModelAssessor {
         self.model_domains.assessment_configuration(subject)
     }
 
-    /// The work of assessing `configuration` at `profile` in `environment`.
+    /// The work of assessing `configuration` at `profile` and `context_choice` in `environment`.
     pub fn work_for(
         environment: &Arc<AssessmentEnvironment>,
         configuration: ModelServingConfiguration,
         profile: magnitude_service_contracts::models::ServingProfile,
-        preparation: Arc<tokio::sync::OnceCell<PreparationResult>>,
+        context_choice: ContextChoice,
     ) -> AssessmentWork {
         let profile = ModelAssessmentProfile {
             performance_context_tokens: performance_depths(profile.context_length),
             profile,
+            context_choice,
         };
         let bundle = servable_model_bundle_key_for_bundle(&configuration.bundle);
         AssessmentWork {
@@ -207,20 +309,93 @@ impl ModelAssessor {
             environment: Arc::clone(environment),
             profile,
             configuration,
-            preparation,
         }
+    }
+
+    /// Evaluate every selectable context rung for `bundle` in the current environment, reusing the
+    /// preparation cache.
+    pub(crate) async fn assess_rungs_for_bundle(
+        &self,
+        bundle: ServableModelBundle,
+    ) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
+        let environment = self.environment();
+        let prepared = Box::pin(self.prepare_bundle_cached(&environment, bundle))
+            .await
+            .map_err(|failure| InventoryError::ModelOperation {
+                code: failure.code,
+                message: failure.message,
+                retryable: failure.retryable,
+            })?;
+        assess_rungs_prepared(prepared, environment).await
+    }
+
+    pub(crate) fn preparation_cell(
+        &self,
+        key: &(Arc<str>, ServableModelBundleKey),
+    ) -> Arc<tokio::sync::OnceCell<Arc<PreparedModelAssessment>>> {
+        let mut cells = self
+            .preparations
+            .lock()
+            .expect("assessment preparations lock poisoned");
+        Arc::clone(
+            cells.get_or_insert_with(key.clone(), || Arc::new(tokio::sync::OnceCell::new())),
+        )
+    }
+
+    /// Resolve and prepare `bundle` on `environment`'s structure, reusing any prior preparation for
+    /// `(environment.structure_id, bundle_key)` and deduplicating concurrent work.
+    pub async fn prepare_bundle_cached(
+        &self,
+        environment: &AssessmentEnvironment,
+        bundle: ServableModelBundle,
+    ) -> PreparationResult {
+        let bundle_key = servable_model_bundle_key_for_bundle(&bundle);
+        let cache_key = (Arc::clone(&environment.structure_id), bundle_key.clone());
+        let cell = self.preparation_cell(&cache_key);
+        let structure = Arc::clone(&environment.setup.structure);
+        let result = cell
+            .get_or_try_init(|| self.prepare_bundle_uncached(structure, bundle_key, bundle))
+            .await
+            .map(Arc::clone);
+        if result.is_err() {
+            let mut cells = self
+                .preparations
+                .lock()
+                .expect("assessment preparations lock poisoned");
+            if cells
+                .get(&cache_key)
+                .is_some_and(|cached| Arc::ptr_eq(cached, &cell))
+            {
+                cells.remove(&cache_key);
+            }
+        }
+        result
     }
 
     /// Resolve and prepare one bundle from its headers on `structure`, all a preparation reads
     /// of its environment.
-    pub async fn prepare_bundle(
+    async fn prepare_bundle_uncached(
         &self,
         structure: Arc<AssessmentStructure>,
-        configuration: ModelServingConfiguration,
+        bundle_key: ServableModelBundleKey,
+        bundle: ServableModelBundle,
     ) -> PreparationResult {
-        let bundle_key = servable_model_bundle_key_for_bundle(&configuration.bundle);
+        if let Some(headers) = self
+            .release_catalog
+            .bundle_headers(&bundle)
+            .map_err(assessment_drop_failure)?
+        {
+            let package =
+                engine_release_material(&bundle, &headers).map_err(assessment_drop_failure)?;
+            let prepared = magnitude_service_utils::blocking::run(move || {
+                prepare_model_assessment_from(&package, &headers, &structure)
+            })
+            .await
+            .map_err(preparation_failure)?;
+            return Ok(Arc::new(prepared));
+        }
         let resolved = self
-            .resolve(&bundle_key, configuration.bundle)
+            .resolve(&bundle_key, bundle)
             .await
             .map_err(assessment_drop_failure)?;
         let package = engine_material(&resolved).map_err(assessment_drop_failure)?;
@@ -235,6 +410,45 @@ impl ModelAssessor {
         Ok(Arc::new(prepared))
     }
 
+    /// Prepare `paths` against `headers` on `structure`, also returning the target's training
+    /// context length when the model is unsupported.
+    pub(crate) fn prepare_from_headers(
+        paths: &ModelPackagePaths,
+        headers: &dyn HeaderSource,
+        structure: &AssessmentStructure,
+    ) -> Result<(PreparedModelAssessment, u32), InventoryError> {
+        let prepared =
+            prepare_model_assessment_from(paths, headers, structure).map_err(preparation_error)?;
+        let fallback_context = match &prepared {
+            PreparedModelAssessment::Unsupported { .. } => match headers.header(paths.target()) {
+                Ok(header) => {
+                    magnitude_service_models::gguf::training_context_length(&header.directory)
+                        .unwrap_or_default()
+                }
+                Err(magnitude_artifacts::Error::UnknownTensorTypes { directory, .. }) => {
+                    magnitude_service_models::gguf::training_context_length(&directory)
+                        .unwrap_or_default()
+                }
+                Err(
+                    magnitude_artifacts::Error::Invalid(_)
+                    | magnitude_artifacts::Error::Split(_)
+                    | magnitude_artifacts::Error::Truncated { .. }
+                    | magnitude_artifacts::Error::AmbiguousProjectors(_)
+                    | magnitude_artifacts::Error::ShortPayload
+                    | magnitude_artifacts::Error::TrailingPayload,
+                ) => 0,
+                Err(
+                    error @ (magnitude_artifacts::Error::Io(_)
+                    | magnitude_artifacts::Error::PayloadRead { .. }
+                    | magnitude_artifacts::Error::DamagedPayload { .. }
+                    | magnitude_artifacts::Error::DigestOfNonText),
+                ) => return Err(preparation_error(ModelAssessmentError::Artifact(error))),
+            },
+            PreparedModelAssessment::Planned { .. } => 0,
+        };
+        Ok((prepared, fallback_context))
+    }
+
     /// One attempt at `work`. `Ok` carries the target's terminal disposition; `Err` is an
     /// operational failure the pool records as `Dropped`.
     pub async fn assess(&self, work: AssessmentWork) -> Result<AssessmentOutcome, InventoryError> {
@@ -243,12 +457,11 @@ impl ModelAssessor {
             environment,
             profile,
             configuration,
-            preparation,
         } = work;
         let bundle_key = servable_model_bundle_key_for_bundle(&configuration.bundle);
         // The exact work identity is the assessment's identity, so it keys the cache.
         let evidence = key.0.clone();
-        if let Some(cached) = self.models.read_model_assessment(&evidence) {
+        if let Some(cached) = self.read_cached_assessment(&evidence).await {
             return Ok(AssessmentOutcome {
                 key,
                 result: Ok(cached),
@@ -258,42 +471,50 @@ impl ModelAssessor {
         // after admission so overlapping equivalent work reuses the owner's result.
         let gate_key = serde_json::to_string(&(&bundle_key.0, &environment.id.0))
             .expect("assessment gate identity is serializable");
-        let _gate = self.work_gate(&gate_key).await.lock_owned().await;
-        if let Some(cached) = self.models.read_model_assessment(&evidence) {
+        let _gate = self.work_gates.lock(gate_key).await;
+        if let Some(cached) = self.read_cached_assessment(&evidence).await {
             return Ok(AssessmentOutcome {
                 key,
                 result: Ok(cached),
             });
         }
-        let prepared = match preparation
-            .get_or_init(|| self.prepare_bundle(Arc::clone(&environment.setup.structure), configuration))
+        let prepared = match Box::pin(self.prepare_bundle_cached(&environment, configuration.bundle))
             .await
         {
-            Ok(prepared) => Arc::clone(prepared),
+            Ok(prepared) => prepared,
             Err(failure) => {
                 return Ok(AssessmentOutcome {
                     key,
-                    result: Err(failure.clone()),
+                    result: Err(failure),
                 });
             }
         };
-        let assessed = assess_prepared(prepared, &bundle_key, profile, environment).await?;
-        self.models.write_model_assessment(&evidence, &assessed);
+        let assessed =
+            Box::pin(assess_prepared(prepared, &bundle_key, profile, environment)).await?;
+        let assessed = Box::pin(self.write_cached_assessment(evidence, assessed)).await;
         Ok(AssessmentOutcome {
             key,
             result: Ok(assessed),
         })
     }
 
-    async fn work_gate(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut gates = self.work_gates.lock().await;
-        gates.retain(|_, gate| gate.strong_count() > 0);
-        if let Some(gate) = gates.get(key).and_then(Weak::upgrade) {
-            return gate;
-        }
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
-        gates.insert(key.to_owned(), Arc::downgrade(&gate));
-        gate
+    async fn read_cached_assessment(&self, evidence: &str) -> Option<CachedModelAssessment> {
+        let models = Arc::clone(&self.models);
+        let evidence = evidence.to_owned();
+        magnitude_service_utils::blocking::run(move || models.read_model_assessment(&evidence)).await
+    }
+
+    async fn write_cached_assessment(
+        &self,
+        evidence: String,
+        assessed: CachedModelAssessment,
+    ) -> CachedModelAssessment {
+        let models = Arc::clone(&self.models);
+        magnitude_service_utils::blocking::run(move || {
+            models.write_model_assessment(&evidence, &assessed);
+            assessed
+        })
+        .await
     }
 
     /// The bundle's exact material: the release catalog's header bundle for catalog bundles,
@@ -315,6 +536,51 @@ impl ModelAssessor {
     }
 }
 
+fn bundle_method(
+    bundle: &ServableModelBundle,
+    has_draft: bool,
+) -> Result<ModelMethod, InventoryError> {
+    match bundle {
+        ServableModelBundle::Standalone { .. } => Ok(ModelMethod::Plain),
+        ServableModelBundle::SpeculativeDecoding {
+            draft_source,
+            method,
+            ..
+        } => match (draft_source, method, has_draft) {
+            (SpeculativeDraftSource::Embedded, SpeculativeMethod::Mtp, false) => {
+                Ok(ModelMethod::Mtp)
+            }
+            (SpeculativeDraftSource::Separate { .. }, method, true) => Ok(match method {
+                SpeculativeMethod::DFlash => ModelMethod::DFlash,
+                SpeculativeMethod::DFlash2 => ModelMethod::DFlash2,
+                SpeculativeMethod::DSpark => ModelMethod::DSpark,
+                SpeculativeMethod::LiLiCorr => ModelMethod::LiLiCorr,
+                SpeculativeMethod::Mtp => ModelMethod::Mtp,
+            }),
+            (SpeculativeDraftSource::Embedded, _, _) => Err(InventoryError::InvalidRequest(
+                "an embedded draft is an MTP head; DFlash, DFlash2, DSpark and LiLiCorr need a separate draft"
+                    .to_owned(),
+            )),
+            (SpeculativeDraftSource::Separate { .. }, _, false) => Err(InventoryError::Integrity(
+                "a separate-draft bundle resolved without its draft".to_owned(),
+            )),
+        },
+    }
+}
+
+fn engine_release_material(
+    bundle: &ServableModelBundle,
+    headers: &ReleaseBundleHeaders,
+) -> Result<ModelPackagePaths, InventoryError> {
+    let method = bundle_method(bundle, headers.draft().is_some())?;
+    Ok(ModelPackagePaths {
+        target_shards: headers.target_shards().to_vec(),
+        projector: headers.projector().map(PathBuf::from),
+        draft: headers.draft().map(PathBuf::from),
+        method,
+    })
+}
+
 /// The components the engine reads: the target GGUF (a split target by its first shard, beside
 /// which the engine finds the others), its projector and a separate draft, with the method the
 /// bundle declares. A standalone package is served plain, even when its file carries MTP heads:
@@ -324,41 +590,19 @@ impl ModelAssessor {
 pub(crate) fn engine_material(
     resolved: &ResolvedServableModelBundle,
 ) -> Result<ModelPackagePaths, InventoryError> {
-    let (method, draft) = match &resolved.bundle {
-        ServableModelBundle::Standalone { .. } => (ModelMethod::Plain, None),
-        ServableModelBundle::SpeculativeDecoding {
-            draft_source,
-            method,
-            ..
-        } => match (draft_source, method, &resolved.draft_model) {
-            (SpeculativeDraftSource::Embedded, SpeculativeMethod::Mtp, None) => {
-                (ModelMethod::Mtp, None)
-            }
-            (SpeculativeDraftSource::Separate { .. }, method, Some(draft)) => {
-                let method = match method {
-                    SpeculativeMethod::DFlash => ModelMethod::DFlash,
-                    SpeculativeMethod::DFlash2 => ModelMethod::DFlash2,
-                    SpeculativeMethod::DSpark => ModelMethod::DSpark,
-                    SpeculativeMethod::LiLiCorr => ModelMethod::LiLiCorr,
-                    SpeculativeMethod::Mtp => ModelMethod::Mtp,
-                };
-                (method, Some(draft_weights(draft)?))
-            }
-            (SpeculativeDraftSource::Embedded, _, _) => {
-                return Err(InventoryError::InvalidRequest(
-                    "an embedded draft is an MTP head; DFlash, DFlash2, DSpark and LiLiCorr need a separate draft"
-                        .to_owned(),
-                ));
-            }
-            (SpeculativeDraftSource::Separate { .. }, _, None) => {
-                return Err(InventoryError::Integrity(
-                    "a separate-draft bundle resolved without its draft".to_owned(),
-                ));
-            }
-        },
+    let method = bundle_method(&resolved.bundle, resolved.draft_model.is_some())?;
+    let draft = match (&resolved.bundle, &resolved.draft_model) {
+        (
+            ServableModelBundle::SpeculativeDecoding {
+                draft_source: SpeculativeDraftSource::Separate { .. },
+                ..
+            },
+            Some(draft),
+        ) => Some(draft_weights(draft)?),
+        _ => None,
     };
     let components = &resolved.target_model.components;
-    let target = components
+    let mut target_components = components
         .iter()
         .filter(|component| {
             matches!(
@@ -366,9 +610,17 @@ pub(crate) fn engine_material(
                 ComponentRole::Weights | ComponentRole::Shard
             )
         })
-        .min_by_key(|component| component.shard_index.unwrap_or(0))
+        .collect::<Vec<_>>();
+    target_components.sort_by_key(|component| (component.shard_index.unwrap_or(0), &component.path));
+    let target_shards = target_components
+        .into_iter()
         .map(|component| component.path.clone())
-        .ok_or_else(|| InventoryError::NotReady("model has no runnable weights".to_owned()))?;
+        .collect::<Vec<_>>();
+    if target_shards.is_empty() {
+        return Err(InventoryError::NotReady(
+            "model has no runnable weights".to_owned(),
+        ));
+    }
     let projectors = components
         .iter()
         .filter(|component| component.role == ComponentRole::Projector)
@@ -384,7 +636,7 @@ pub(crate) fn engine_material(
         }
     };
     Ok(ModelPackagePaths {
-        target,
+        target_shards,
         projector,
         draft,
         method,
@@ -415,18 +667,105 @@ fn draft_weights(draft: &ResolvedModel) -> Result<PathBuf, InventoryError> {
     }
 }
 
+pub(crate) async fn assess_rungs_prepared(
+    prepared: Arc<PreparedModelAssessment>,
+    environment: Arc<AssessmentEnvironment>,
+) -> Result<Option<(u32, Vec<ContextRungAssessment>)>, InventoryError> {
+    let context_limit = match prepared.as_ref() {
+        PreparedModelAssessment::Unsupported { .. } => return Ok(None),
+        PreparedModelAssessment::Planned { facts, .. } => facts.context_limit,
+    };
+    let depths = performance_depths(context_limit);
+    let engine_environment = Arc::clone(&environment);
+    let rungs = magnitude_service_utils::blocking::run(move || {
+        assess_context_rungs(&prepared, &engine_environment.setup, &depths, PROFILE_SEQUENCES)
+    })
+    .await
+    .map_err(|error| InventoryError::ModelOperation {
+        code: "assessment_failed".to_owned(),
+        message: error.to_string(),
+        retryable: true,
+    })?;
+    Ok(rungs.map(|rungs| (context_limit, rungs)))
+}
+
+pub(crate) fn tiers_for_choice(
+    prepared: &PreparedModelAssessment,
+    context_choice: ContextChoice,
+) -> Result<Option<Vec<u32>>, InventoryError> {
+    let ContextChoice::Fixed { tokens } = context_choice else {
+        return Ok(None);
+    };
+    let PreparedModelAssessment::Planned { facts, .. } = prepared else {
+        return Ok(None);
+    };
+    let valid = context_rungs(facts.context_limit);
+    if !valid.contains(&tokens) {
+        return Err(InventoryError::InvalidRequest(format!(
+            "{tokens} is not a supported context rung for this model (max {})",
+            facts.context_limit
+        )));
+    }
+    Ok(Some(vec![tokens]))
+}
+
+pub(crate) fn tight_fit_from_execution(execution: Option<ModelExecution>) -> Option<TightFitContext> {
+    let ModelExecution::Fits { fit, residency } = execution? else {
+        return None;
+    };
+    let samples = match &residency {
+        EngineResidency::Resident { performance }
+        | EngineResidency::Streamed { performance, .. } => match performance {
+            Performance::Estimated(samples) => Some(samples.as_slice()),
+            Performance::Pending | Performance::Unavailable { .. } => None,
+        },
+    };
+    let estimated_tokens_per_second = samples.and_then(|samples| {
+        samples
+            .iter()
+            .find(|sample| sample.context_tokens == fit.fit_context_tokens)
+            .or_else(|| samples.last())
+            .map(|sample| sample.tokens_per_second)
+    });
+    Some(TightFitContext {
+        tokens: fit.fit_context_tokens,
+        estimated_tokens_per_second,
+    })
+}
+
 async fn assess_prepared(
     prepared: Arc<PreparedModelAssessment>,
     bundle_key: &ServableModelBundleKey,
     profile: ModelAssessmentProfile,
     environment: Arc<AssessmentEnvironment>,
 ) -> Result<CachedModelAssessment, InventoryError> {
+    let tiers_override = tiers_for_choice(&prepared, profile.context_choice)?;
     let depths = profile.performance_context_tokens.clone();
+    let check_tight_fit = profile.context_choice.is_auto();
     let engine_environment = Arc::clone(&environment);
     let started = std::time::Instant::now();
     let assessed = magnitude_service_utils::blocking::run(move || {
         let setup = &engine_environment.setup;
-        finish_model_assessment(&prepared, setup, &depths, PROFILE_SEQUENCES)
+        let outcome = finish_model_assessment_at_tiers(
+            &prepared,
+            setup,
+            tiers_override.as_deref(),
+            &depths,
+            PROFILE_SEQUENCES,
+        )?;
+        let tight_fit = if check_tight_fit
+            && matches!(
+                outcome,
+                EngineAssessment::Assessed {
+                    execution: ModelExecution::DoesNotFit(_),
+                    ..
+                }
+            ) {
+            assess_tight_fit_context(&prepared, setup, &depths, PROFILE_SEQUENCES)?
+        } else {
+            None
+        };
+        Ok::<_, ModelAssessmentError>((outcome, tight_fit))
     })
     .await;
     tracing::info!(
@@ -442,17 +781,33 @@ async fn assess_prepared(
             "engine model assessment failed"
         );
     }
-    let assessed = assessed.map_err(|error| InventoryError::ModelOperation {
+    let (assessed, tight_fit) = assessed.map_err(|error| InventoryError::ModelOperation {
         code: "assessment_failed".to_owned(),
         message: error.to_string(),
         retryable: true,
     })?;
-    model_assessment(assessed, bundle_key, profile, &environment)
+    model_assessment_with_tight_fit(
+        assessed,
+        tight_fit_from_execution(tight_fit),
+        bundle_key,
+        profile,
+        &environment,
+    )
 }
 
 /// Map the engine's complete result onto the service contract.
 pub(crate) fn model_assessment(
     assessed: EngineAssessment,
+    bundle_key: &ServableModelBundleKey,
+    requested: ModelAssessmentProfile,
+    environment: &AssessmentEnvironment,
+) -> Result<CachedModelAssessment, InventoryError> {
+    model_assessment_with_tight_fit(assessed, None, bundle_key, requested, environment)
+}
+
+pub(crate) fn model_assessment_with_tight_fit(
+    assessed: EngineAssessment,
+    tight_fit_context: Option<TightFitContext>,
     bundle_key: &ServableModelBundleKey,
     requested: ModelAssessmentProfile,
     environment: &AssessmentEnvironment,
@@ -491,6 +846,7 @@ pub(crate) fn model_assessment(
                     fit_context_tokens,
                     domains,
                     breakdown,
+                    placement,
                     ..
                 },
             residency,
@@ -506,6 +862,7 @@ pub(crate) fn model_assessment(
                 context_bytes: breakdown.context_bytes,
                 overhead_bytes: breakdown.overhead_bytes,
             },
+            placement: map_model_placement(&placement, facts.mesh.as_ref()),
             residency: model_residency(residency, &performance_depths(fit_context_tokens))?,
             projector,
             drafter,
@@ -526,6 +883,7 @@ pub(crate) fn model_assessment(
             deficit_bytes: deficit_bytes.get(),
             projector,
             drafter,
+            tight_fit_context,
         },
     };
     Ok(CachedModelAssessment {
@@ -570,6 +928,7 @@ fn unsupported_reason(reason: EngineUnsupportedReason) -> UnsupportedReason {
         EngineUnsupportedReason::KernelDomain {
             backend,
             entry,
+            elements: _,
             statics,
         } => KnownUnsupportedReason::KernelDomain {
             backend,
@@ -758,6 +1117,37 @@ fn domain_id(domain: seismic::StoreId, environment: &AssessmentEnvironment) -> M
 }
 
 /// How a fitting model holds its weights on the contract, with its speed held so.
+pub(crate) fn map_model_residency(
+    residency: EngineResidency,
+    depths: &[u32],
+) -> Result<ModelResidency, InventoryError> {
+    model_residency(residency, depths)
+}
+
+pub(crate) fn map_model_placement(
+    placement: &magnitude_executor::assessment::ModelPlacement,
+    mesh: Option<&magnitude_engine::assessment::MeshAssessmentSummary>,
+) -> ModelPlacement {
+    ModelPlacement {
+        device_bytes: placement.device_bytes,
+        host_bytes: placement.host_bytes,
+        disk_bytes: placement.disk_bytes,
+        lookup_disk_bytes: placement.lookup_disk_bytes,
+        mesh: mesh.map(|m| magnitude_service_contracts::models::ModelMeshPlacement {
+            gpu_count: u32::try_from(m.gpu_count).unwrap_or(1),
+            devices: m
+                .devices
+                .iter()
+                .map(|sel| magnitude_service_contracts::HardwareDeviceId::new(sel.to_string()))
+                .collect(),
+            split_percents: m.split_percents.clone(),
+            gpu_split_bytes: m.gpu_split_bytes.clone(),
+            interconnect: m.interconnect.map(crate::assessment::environment::hardware_interconnect),
+            single_gpu_reason: m.single_gpu_reason.clone(),
+        }),
+    }
+}
+
 fn model_residency(
     residency: EngineResidency,
     depths: &[u32],
@@ -786,7 +1176,7 @@ fn streamed_bank(shares: magnitude_executor::assessment::ExpertShares) -> Stream
         slots: shares.slots(),
         floor_slots: shares.floor(),
         cold_experts: match shares.cold() {
-            magnitude_executor::assessment::ColdSource::HostTier { .. } => ColdExperts::HostRam,
+            magnitude_executor::assessment::ColdSource::HostTier { cache_bytes, .. } => ColdExperts::HostRam { cache_bytes: *cache_bytes },
             magnitude_executor::assessment::ColdSource::File(_) => ColdExperts::Disk,
         },
     }
@@ -840,7 +1230,6 @@ fn memory_assessments(
             memory_domain_id: domain_id(domain.domain, environment),
             capacity_bytes: domain.capacity_bytes,
             required_bytes: domain.required_bytes,
-            compatibility_reserve_bytes: domain.reserve_bytes,
             remaining_bytes: domain.remaining_bytes,
         })
         .collect()
@@ -861,6 +1250,13 @@ fn assessment_id(
     let mut digest = Sha256::new();
     digest.update(bundle_key.0.as_bytes());
     digest.update(profile.profile.context_length.to_le_bytes());
+    match profile.context_choice {
+        ContextChoice::Auto => digest.update([0u8]),
+        ContextChoice::Fixed { tokens } => {
+            digest.update([1u8]);
+            digest.update(tokens.to_le_bytes());
+        }
+    }
     digest.update(environment.0.as_bytes());
     for context_tokens in &profile.performance_context_tokens {
         digest.update(context_tokens.to_le_bytes());
@@ -954,6 +1350,7 @@ mod tests {
         let profile = |context_length| ModelAssessmentProfile {
             profile: magnitude_service_contracts::models::ServingProfile { context_length },
             performance_context_tokens: Vec::new(),
+            context_choice: ContextChoice::Auto,
         };
         let unsupported = || {
             UnsupportedModel::reason(
@@ -1114,7 +1511,7 @@ mod tests {
             (SpeculativeMethod::Mtp, ModelMethod::Mtp),
         ] {
             let material = engine_material(&speculative(true, method)).unwrap();
-            assert_eq!(material.target, PathBuf::from("/models/target.gguf"));
+            assert_eq!(material.target(), std::path::Path::new("/models/target.gguf"));
             assert_eq!(material.draft, Some(PathBuf::from("/models/draft.gguf")));
             assert_eq!(material.method, expected);
         }
@@ -1154,7 +1551,7 @@ mod tests {
             64,
             192,
             std::num::NonZeroU64::new(256).unwrap(),
-            magnitude_executor::assessment::ColdSource::HostTier { slots: 256 },
+            magnitude_executor::assessment::ColdSource::HostTier { slots: 256, cache_bytes: 9_000_000_000 },
         );
         assert_eq!(
             model_residency(
@@ -1171,7 +1568,7 @@ mod tests {
                     experts: std::num::NonZeroU64::new(256).unwrap(),
                     slots: 192,
                     floor_slots: 64,
-                    cold_experts: ColdExperts::HostRam,
+                    cold_experts: ColdExperts::HostRam { cache_bytes: 9_000_000_000 },
                 }
                 .try_into()
                 .unwrap(),
@@ -1213,6 +1610,7 @@ mod tests {
                 context_length: 8_192,
             },
             performance_context_tokens: vec![8_192],
+            context_choice: ContextChoice::Auto,
         };
         assert_eq!(
             AssessmentWorkKey::new(&environment, &bundle, &profile),

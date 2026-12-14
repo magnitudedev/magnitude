@@ -103,7 +103,7 @@ impl Module {
         } else {
             SourceSet::default()
         };
-        let checked = seismic_lang::source::load(paths, prelude)?.module;
+        let checked = seismic_native_library::load(paths, prelude)?.module;
         Ok(Self {
             checked: Arc::new(checked),
         })
@@ -129,7 +129,7 @@ impl Module {
             Some(base) => seismic_lang::source::source_roots(&[base.to_path_buf()])?,
             None => Vec::new(),
         };
-        let (checked, _) = seismic_lang::source::check_with_assets(sources, base, &roots)?;
+        let (checked, _) = seismic_native_library::check_with_assets(sources, base, &roots)?;
         Ok(Self {
             checked: Arc::new(checked),
         })
@@ -223,9 +223,11 @@ impl Function {
                 b.bind(n, e.id())
             }))
     }
+    /// The entry prepared on `charges`' device, its calls allocating
+    /// through `charges`.
     pub fn prepare(
         &self,
-        device: &Device,
+        charges: &super::Charges,
         elements: BTreeMap<String, Element>,
         options: PreparationOptions,
     ) -> Result<Kernel, Error> {
@@ -235,12 +237,12 @@ impl Function {
             &self.module.checked,
             self.info().id,
             self.bindings(&elements)?,
-            device.inner(),
+            charges.inner(),
             options,
         )?;
         Ok(Kernel {
             function: self.clone(),
-            device: device.clone(),
+            charges: charges.share(),
             elements,
             inner: KernelKind::Ordinary(Arc::new(prepared)),
             preparation_seconds: start.elapsed().as_secs_f64(),
@@ -251,7 +253,7 @@ impl Function {
     /// implementations are Rust compiled into a generated-binding build.
     pub fn prepare_native(
         &self,
-        device: &Device,
+        charges: &super::Charges,
         elements: BTreeMap<String, Element>,
         specialization: crate::NativeSpecialization,
     ) -> Result<Kernel, Error> {
@@ -261,13 +263,13 @@ impl Function {
             &self.module.checked,
             self.info().id,
             bindings,
-            device.inner(),
+            charges.device().inner(),
             specialization,
             None,
         )?;
         Ok(Kernel {
             function: self.clone(),
-            device: device.clone(),
+            charges: charges.share(),
             elements,
             inner: KernelKind::Native(Arc::new(prepared)),
             preparation_seconds: start.elapsed().as_secs_f64(),
@@ -275,9 +277,27 @@ impl Function {
     }
 }
 
+static STORAGES: OnceLock<Mutex<BTreeMap<u64, Weak<Storage>>>> = OnceLock::new();
+
+fn storages() -> &'static Mutex<BTreeMap<u64, Weak<Storage>>> {
+    STORAGES.get_or_init(Default::default)
+}
+
 struct Storage {
+    allocation_id: u64,
     gate: Mutex<()>,
     handles: AtomicUsize,
+}
+impl Drop for Storage {
+    fn drop(&mut self) {
+        let mut map = lock(storages());
+        if map
+            .get(&self.allocation_id)
+            .is_some_and(|entry| entry.strong_count() == 0)
+        {
+            map.remove(&self.allocation_id);
+        }
+    }
 }
 struct TensorHandle {
     value: Mutex<Option<super::Tensor>>,
@@ -298,22 +318,26 @@ impl Drop for TensorHandle {
 }
 /// A dynamic host owner. Cloning aliases validity; views are separately tracked borrows.
 #[derive(Clone)]
+/// A tensor of a host binding: what it allocates is charged to the charges
+/// it is made through.
 pub struct Tensor(Arc<TensorHandle>);
 impl Tensor {
     fn new(value: super::Tensor, view: bool) -> Self {
-        static STORAGES: OnceLock<Mutex<BTreeMap<u64, Weak<Storage>>>> = OnceLock::new();
         let id = value.descriptor().allocation;
-        let mut map = lock(STORAGES.get_or_init(Default::default));
-        map.retain(|_, v| v.strong_count() > 0);
-        let storage = map.get(&id).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let s = Arc::new(Storage {
-                gate: Mutex::new(()),
-                handles: AtomicUsize::new(0),
+        let storage = {
+            let mut map = lock(storages());
+            let storage = map.get(&id).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let s = Arc::new(Storage {
+                    allocation_id: id,
+                    gate: Mutex::new(()),
+                    handles: AtomicUsize::new(0),
+                });
+                map.insert(id, Arc::downgrade(&s));
+                s
             });
-            map.insert(id, Arc::downgrade(&s));
-            s
-        });
-        storage.handles.fetch_add(1, Ordering::SeqCst);
+            storage.handles.fetch_add(1, Ordering::SeqCst);
+            storage
+        };
         Self(Arc::new(TensorHandle {
             value: Mutex::new(Some(value)),
             storage,
@@ -326,19 +350,19 @@ impl Tensor {
             .ok_or_else(|| Error::new("TensorError", "tensor was moved"))
     }
     pub fn from_host(
-        device: &Device,
+        charges: &super::Charges,
         element: Element,
         shape: &[u64],
         bytes: &[u8],
     ) -> Result<Self, Error> {
         Ok(Self::new(
-            super::Tensor::from_host(device, element, shape, bytes)?,
+            super::Tensor::from_host(charges, element, shape, bytes)?,
             false,
         ))
     }
-    pub fn zeros(device: &Device, element: Element, shape: &[u64]) -> Result<Self, Error> {
+    pub fn zeros(charges: &super::Charges, element: Element, shape: &[u64]) -> Result<Self, Error> {
         Ok(Self::new(
-            super::Tensor::zeros(device, element, shape)?,
+            super::Tensor::zeros(charges, element, shape)?,
             false,
         ))
     }
@@ -362,10 +386,11 @@ impl Tensor {
         let _g = lock(&self.0.storage.gate);
         Ok(self.raw()?.write_from_host(bytes)?)
     }
-    pub fn copy(&self) -> Result<Self, Error> {
+    /// A copy of it, allocated through `charges`.
+    pub fn copy(&self, charges: &super::Charges) -> Result<Self, Error> {
         let _g = lock(&self.0.storage.gate);
         let t = self.raw()?;
-        Self::from_host(&t.device(), t.element(), t.extents(), &t.read_to_host()?)
+        Self::from_host(charges, t.element(), t.extents(), &t.read_to_host()?)
     }
     pub fn copy_from(&self, source: &Self) -> Result<(), Error> {
         let mut storages = vec![self.0.storage.clone(), source.0.storage.clone()];
@@ -472,37 +497,53 @@ enum KernelKind {
 }
 pub struct Kernel {
     function: Function,
-    device: Device,
+    /// What its calls allocate through.
+    charges: super::Charges,
     elements: BTreeMap<String, Element>,
     inner: KernelKind,
     pub preparation_seconds: f64,
 }
+enum CallOutcome {
+    Terminated(
+        seismic_lang::failure::SourceTermination<Value, seismic_compiler::errors::CheckFailure>,
+    ),
+    ResourceLimit(Error),
+}
+
+fn is_allocation_capacity(e: &CallError) -> bool {
+    matches!(
+        e,
+        CallError::Invocation(InvocationError::AllocationCapacity { .. })
+            | CallError::Execution(ExecutionError::AllocationCapacity { .. })
+    )
+}
+
 impl Kernel {
     pub fn function(&self) -> &Function {
         &self.function
     }
-    pub fn device(&self) -> &Device {
-        &self.device
+    pub fn device(&self) -> Device {
+        self.charges.device()
     }
     pub fn is_native(&self) -> bool {
         matches!(self.inner, KernelKind::Native(_))
     }
     pub fn call(&self, args: &[Value]) -> Result<Value, Error> {
         match self.call_outcome_limited(args, None)? {
-            seismic_lang::failure::SourceTermination::Returned(value) => Ok(value),
-            seismic_lang::failure::SourceTermination::Failed(failure) => {
+            CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Returned(value)) => {
+                Ok(value)
+            }
+            CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Failed(failure)) => {
                 Err(Error::from(ExecutionError::DataCheckFailed(failure)))
             }
+            CallOutcome::ResourceLimit(err) => Err(err),
         }
     }
     fn call_outcome_limited(
         &self,
         args: &[Value],
         allocation_limit: Option<u64>,
-    ) -> Result<
-        seismic_lang::failure::SourceTermination<Value, seismic_compiler::errors::CheckFailure>,
-        Error,
-    > {
+    ) -> Result<CallOutcome, Error> {
         if args.len() != self.function.parameters().len() {
             return Err(Error::new("TypeError", "wrong argument count"));
         }
@@ -524,7 +565,7 @@ impl Kernel {
         }
         let result = match &self.inner {
             KernelKind::Ordinary(kernel) => {
-                let mut draft = runtime::workflow(self.device.inner())
+                let mut draft = runtime::workflow(self.charges.inner())
                     .map_err(|e| Error::from(CallError::Workflow(e)))?;
                 let mut workflow_args = runtime::EncodedWorkflowArgs::new();
                 for v in args {
@@ -534,12 +575,25 @@ impl Kernel {
                     .map_err(|e| Error::from(CallError::Workflow(e)))?;
                 let bound = runtime::bind_workflow(draft)?
                     .with_allocation_limit(allocation_limit.unwrap_or(u64::MAX));
-                let admitted = runtime::admit_workflow(bound)?;
+                let admitted = match runtime::admit_workflow(bound) {
+                    Ok(admitted) => admitted,
+                    Err(e) if is_allocation_capacity(&e) => {
+                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                };
                 for t in &moves {
                     t.commit();
                 }
-                match runtime::submit_workflow(admitted)?.outcome()? {
-                    seismic_lang::failure::SourceTermination::Returned(mut groups) => {
+                let completion = match runtime::submit_workflow(admitted) {
+                    Ok(completion) => completion,
+                    Err(e) if is_allocation_capacity(&e) => {
+                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
+                    }
+                    Err(e) => return Err(Error::from(e)),
+                };
+                match completion.outcome() {
+                    Ok(seismic_lang::failure::SourceTermination::Returned(mut groups)) => {
                         assert_eq!(
                             groups.len(),
                             1,
@@ -547,28 +601,46 @@ impl Kernel {
                         );
                         seismic_lang::failure::SourceTermination::Returned(groups.pop().unwrap())
                     }
-                    seismic_lang::failure::SourceTermination::Failed(failure) => {
+                    Ok(seismic_lang::failure::SourceTermination::Failed(failure)) => {
                         seismic_lang::failure::SourceTermination::Failed(failure)
                     }
+                    Err(e) if is_allocation_capacity(&e) => {
+                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
+                    }
+                    Err(e) => return Err(Error::from(e)),
                 }
             }
-            KernelKind::Native(kernel) => seismic_lang::failure::SourceTermination::Returned(
-                runtime::call_native_with_commit(kernel, encoded, || {
-                    for t in &moves {
-                        t.commit();
+            KernelKind::Native(kernel) => {
+                let output = match runtime::call_native_with_commit(
+                    kernel,
+                    self.charges.inner(),
+                    encoded,
+                    || {
+                        for t in &moves {
+                            t.commit();
+                        }
+                    },
+                ) {
+                    Ok(output) => output,
+                    Err(e) if is_allocation_capacity(&e) => {
+                        return Ok(CallOutcome::ResourceLimit(Error::from(e)));
                     }
-                })?
-                .into_values(),
-            ),
+                    Err(e) => return Err(Error::from(e)),
+                };
+                seismic_lang::failure::SourceTermination::Returned(output.into_values())
+            }
         };
         match result {
             seismic_lang::failure::SourceTermination::Returned(values) => {
-                decode(self.function.result_type(), &mut values.into_iter())
-                    .map(seismic_lang::failure::SourceTermination::Returned)
+                decode(self.function.result_type(), &mut values.into_iter()).map(|value| {
+                    CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Returned(
+                        value,
+                    ))
+                })
             }
-            seismic_lang::failure::SourceTermination::Failed(failure) => {
-                Ok(seismic_lang::failure::SourceTermination::Failed(failure))
-            }
+            seismic_lang::failure::SourceTermination::Failed(failure) => Ok(
+                CallOutcome::Terminated(seismic_lang::failure::SourceTermination::Failed(failure)),
+            ),
         }
     }
 }
@@ -689,7 +761,7 @@ fn decode(
                     "scalar result contract mismatch",
                 ));
             };
-            Value::Scalar(match v {
+            Value::Scalar(match v.into_value() {
                 ArgumentValue::F32(v) => Scalar::F32(v.to_bits()),
                 ArgumentValue::F16(v) => Scalar::F16(v),
                 ArgumentValue::BF16(v) => Scalar::BF16(v),
@@ -710,12 +782,14 @@ fn decode(
     })
 }
 
-// Own the device before borrowing its preparation context. The generated cell
-// drops the campaign first and never invents a static device lifetime.
+// Own the charges (and their device) before borrowing the preparation
+// context. The generated cell drops the campaign first and never invents a
+// static device lifetime. The campaign's trials, and the kernels it
+// publishes, allocate through the owned charges.
 type Campaign<'a> = runtime::FeedbackPreparation<'a>;
 self_cell::self_cell! {
     struct OwnedCampaign {
-        owner: Device,
+        owner: super::Charges,
         #[not_covariant]
         dependent: Campaign,
     }
@@ -728,7 +802,7 @@ pub struct FeedbackSession {
 impl Function {
     pub fn start_feedback(
         &self,
-        device: &Device,
+        charges: &super::Charges,
         elements: BTreeMap<String, Element>,
         options: PreparationOptions,
     ) -> Result<(FeedbackSession, Kernel), Error> {
@@ -742,7 +816,7 @@ impl Function {
         let bindings = self.bindings(&elements)?;
         let start = Instant::now();
         let mut initial = None;
-        let campaign = OwnedCampaign::try_new(device.clone(), |owner| {
+        let campaign = OwnedCampaign::try_new(charges.share(), |owner| {
             let (session, kernel) = runtime::start_feedback(
                 &self.module.checked,
                 self.info().id,
@@ -756,7 +830,7 @@ impl Function {
         })?;
         let kernel = Kernel {
             function: self.clone(),
-            device: device.clone(),
+            charges: charges.share(),
             elements: elements.clone(),
             inner: KernelKind::Ordinary(Arc::new(
                 initial.expect("successful feedback publishes kernel"),
@@ -781,7 +855,7 @@ impl FeedbackSession {
             .with_dependent_mut(|_, s| s.continue_for(duration))?;
         Ok(Kernel {
             function: self.function.clone(),
-            device: self.campaign.borrow_owner().clone(),
+            charges: self.campaign.borrow_owner().share(),
             elements: self.elements.clone(),
             inner: KernelKind::Ordinary(Arc::new(inner)),
             preparation_seconds: start.elapsed().as_secs_f64(),
@@ -874,15 +948,7 @@ impl Function {
             if !lower.matches(&ty) || !upper.matches(&ty) {
                 return Err(Error::new("TypeError", "scope endpoint type mismatch"));
             }
-            let ordered = match (&lower, &upper) {
-                (Scalar::Index(a), Scalar::Index(b)) => a <= b,
-                _ => {
-                    lower.word_number().is_finite()
-                        && upper.word_number().is_finite()
-                        && lower.word_number() <= upper.word_number()
-                }
-            };
-            if !ordered {
+            if !lower.ordered_interval(&upper) {
                 return Err(Error::new(
                     "ValueError",
                     "scope interval is inverted or nonfinite",
@@ -924,16 +990,32 @@ fn parameter_path(p: &seismic_lang::checked::ParameterSummary) -> String {
     name
 }
 impl Scalar {
-    fn word_number(&self) -> f64 {
-        match self.clone() {
-            Self::F32(v) => f32::from_bits(v) as f64,
-            Self::F16(v) => seismic_lang::registry::f16_to_f32(v) as f64,
-            Self::BF16(v) => f32::from_bits((v as u32) << 16) as f64,
-            Self::I32(v) => v as f64,
-            Self::U32(v) => v as f64,
-            Self::U64(v) => v as f64,
-            Self::Bool(v) => u8::from(v) as f64,
-            Self::Index(_) | Self::Range(..) => f64::NAN,
+    fn ordered_interval(&self, upper: &Self) -> bool {
+        match (self, upper) {
+            (Self::Index(a), Self::Index(b)) => a <= b,
+            (Self::I32(a), Self::I32(b)) => a <= b,
+            (Self::U32(a), Self::U32(b)) => a <= b,
+            (Self::U64(a), Self::U64(b)) => a <= b,
+            (Self::Bool(a), Self::Bool(b)) => a <= b,
+            (Self::F32(a), Self::F32(b)) => {
+                let (a, b) = (f32::from_bits(*a), f32::from_bits(*b));
+                a.is_finite() && b.is_finite() && a <= b
+            }
+            (Self::F16(a), Self::F16(b)) => {
+                let (a, b) = (
+                    seismic_lang::registry::f16_to_f32(*a),
+                    seismic_lang::registry::f16_to_f32(*b),
+                );
+                a.is_finite() && b.is_finite() && a <= b
+            }
+            (Self::BF16(a), Self::BF16(b)) => {
+                let (a, b) = (
+                    f32::from_bits((*a as u32) << 16),
+                    f32::from_bits((*b as u32) << 16),
+                );
+                a.is_finite() && b.is_finite() && a <= b
+            }
+            _ => false,
         }
     }
     fn symbol(&self) -> seismic_lang::expr::SymbolValue {
@@ -954,3 +1036,90 @@ impl Scalar {
 
 mod observation;
 pub use observation::CheckReport;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_rejects_inverted_u64_interval_above_f64_precision() {
+        let module = Module::source(
+            "fn id(x: u64) -> u64:\n    return x\n",
+            "scope_u64.seismic",
+            false,
+            None,
+        )
+        .unwrap();
+        let function = module.function("id").unwrap();
+        let lo = (1u64 << 53) + 2;
+        let hi = (1u64 << 53) + 1;
+        let Err(err) = function.scope(vec![(
+            ScopeKind::Scalar,
+            "x".to_owned(),
+            Scalar::U64(lo),
+            Scalar::U64(hi),
+        )]) else {
+            panic!("inverted u64 interval above 2^53 must be rejected");
+        };
+        assert_eq!(err.kind, "ValueError");
+        assert!(
+            function
+                .scope(vec![(
+                    ScopeKind::Scalar,
+                    "x".to_owned(),
+                    Scalar::U64(hi),
+                    Scalar::U64(lo),
+                )])
+                .is_ok(),
+            "ordered u64 interval above 2^53 must be accepted"
+        );
+    }
+
+    #[test]
+    fn storage_drop_removes_entry_without_clobbering_reused_id() {
+        let id = u64::MAX - 17;
+        let first = {
+            let mut map = lock(storages());
+            let s = Arc::new(Storage {
+                allocation_id: id,
+                gate: Mutex::new(()),
+                handles: AtomicUsize::new(1),
+            });
+            map.insert(id, Arc::downgrade(&s));
+            s
+        };
+        assert!(lock(storages()).contains_key(&id));
+        drop(first);
+        assert!(
+            !lock(storages()).contains_key(&id),
+            "dropping the last Storage handle must remove its STORAGES entry"
+        );
+
+        // Simulate allocation_id reuse while an older Storage is about to drop.
+        let older = Arc::new(Storage {
+            allocation_id: id,
+            gate: Mutex::new(()),
+            handles: AtomicUsize::new(0),
+        });
+        let newer = {
+            let mut map = lock(storages());
+            let s = Arc::new(Storage {
+                allocation_id: id,
+                gate: Mutex::new(()),
+                handles: AtomicUsize::new(1),
+            });
+            map.insert(id, Arc::downgrade(&s));
+            s
+        };
+        drop(older);
+        assert!(
+            lock(storages())
+                .get(&id)
+                .and_then(Weak::upgrade)
+                .is_some_and(|s| Arc::ptr_eq(&s, &newer)),
+            "dropping an older Storage must not remove a live reused allocation_id entry"
+        );
+        drop(newer);
+        assert!(!lock(storages()).contains_key(&id));
+    }
+}

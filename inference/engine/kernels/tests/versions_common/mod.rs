@@ -85,23 +85,11 @@ pub fn bf16_round(value: f32) -> f32 {
     f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
 }
 
-/// Every backend this host can open, the CPU always.
+/// Every backend the host has, or a requested one alone
+/// ([`seismic_native_tests::devices`]).
 pub fn devices() -> Vec<Device> {
-    let catalog = seismic::Devices::discover(&[]).unwrap();
-    let devices = [
-        BackendName::Metal,
-        BackendName::Cuda,
-        BackendName::Vulkan,
-        BackendName::Cpu,
-    ]
-    .into_iter()
-    .filter_map(|backend| catalog.open_backend(backend).ok())
-    .collect::<Vec<_>>();
-    println!(
-        "backends: {}",
-        devices.iter().map(|device| device.backend().as_str()).collect::<Vec<_>>().join(", ")
-    );
-    devices
+    use BackendName::{Cpu, Cuda, Metal, Vulkan};
+    seismic_native_tests::devices(&[Metal, Cuda, Vulkan, Cpu])
 }
 
 /// Every backend this host can open whose declaration offers `entry` at its
@@ -129,12 +117,14 @@ pub fn bytes(element: Element, values: &[f32]) -> Vec<u8> {
 }
 
 pub fn tensor(device: &Device, element: Element, shape: &[u64], values: &[f32]) -> Tensor {
-    Tensor::from_host(device, element, shape, &bytes(element, values)).unwrap()
+    let charges = seismic::Charges::tally(device);
+    Tensor::from_host(&charges, element, shape, &bytes(element, values)).unwrap()
 }
 
 pub fn ints(device: &Device, shape: &[u64], values: &[i32]) -> Tensor {
+    let charges = seismic::Charges::tally(device);
     Tensor::from_host(
-        device,
+        &charges,
         Element::i32(),
         shape,
         &values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>(),
@@ -168,14 +158,42 @@ pub struct SlotTensors {
 
 impl SlotTensors {
     pub fn new(device: &Device, slots: &[SlotCase], rows: usize) -> Self {
-        let count = slots.len() as u64;
-        let each = |f: fn(&SlotCase) -> usize| slots.iter().map(|slot| f(slot) as i32).collect::<Vec<_>>();
+        Self::padded(device, slots, rows, slots.len())
+    }
+
+    /// Build slot control tensors padded up to `padded_slots` with trailing
+    /// empty slots (`segments = [actual_rows, actual_rows]`, `bank = -1`,
+    /// `following_bank = -1`, `stop = 0`, `previous_tape = 0`), matching
+    /// `PackedRowTables`.
+    pub fn padded(device: &Device, slots: &[SlotCase], rows: usize, padded_slots: usize) -> Self {
+        assert!(padded_slots >= slots.len());
+        let pad = padded_slots - slots.len();
+        let count = padded_slots as u64;
+        let actual_rows: usize = slots.iter().map(|slot| slot.rows).sum();
+        let mut segs = Vec::with_capacity((padded_slots + 1) * 2);
+        let mut row = 0;
+        for slot in slots {
+            segs.extend([row as i32, (row + slot.rows) as i32]);
+            row += slot.rows;
+        }
+        let tail = if pad > 0 { actual_rows as i32 } else { rows as i32 };
+        for _ in 0..=pad {
+            segs.extend([tail, tail]);
+        }
+        let mut stop: Vec<i32> = slots.iter().map(|slot| slot.stop as i32).collect();
+        let mut previous: Vec<i32> = slots.iter().map(|slot| slot.previous as i32).collect();
+        let mut previous_tape: Vec<i32> = slots.iter().map(|slot| slot.taped as i32).collect();
+        let mut following: Vec<i32> = slots.iter().map(|slot| slot.following as i32).collect();
+        stop.resize(padded_slots, 0);
+        previous.resize(padded_slots, -1);
+        previous_tape.resize(padded_slots, 0);
+        following.resize(padded_slots, -1);
         Self {
-            segments: ints(device, &[count + 1, 2], &segments(slots, rows)),
-            stop: ints(device, &[count], &each(|slot| slot.stop)),
-            previous: ints(device, &[count], &each(|slot| slot.previous)),
-            previous_tape: ints(device, &[count], &each(|slot| slot.taped)),
-            following: ints(device, &[count], &each(|slot| slot.following)),
+            segments: ints(device, &[count + 1, 2], &segs),
+            stop: ints(device, &[count], &stop),
+            previous: ints(device, &[count], &previous),
+            previous_tape: ints(device, &[count], &previous_tape),
+            following: ints(device, &[count], &following),
         }
     }
 }
@@ -206,16 +224,16 @@ pub fn slab_arenas(
             element: arena.element,
             row_shape: arena.bank_shape.clone(),
         })
-        .collect();
-    let mut slabs = SlabTensor::new(device, slab_banks, banks as u64, regions).unwrap();
+        .collect::<Vec<_>>();
+    let slabs = crate::common::slab_tensor(device, slab_banks, banks as u64, &regions);
     let count = (banks as u64).div_ceil(slab_banks);
     for slab in 0..count {
-        assert_eq!(slabs.add_slab().unwrap(), slab as usize);
+        assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), slab as usize);
     }
     if reuse {
         assert!(count >= 3);
         slabs.free_slab(1).unwrap();
-        assert_eq!(slabs.add_slab().unwrap(), 1);
+        assert_eq!(slabs.add_slab(seismic::SlabFill::Zeroed).unwrap(), 1);
     }
     for (region, arena) in arenas.iter().enumerate() {
         let contents = bytes(arena.element, arena.values);

@@ -1,6 +1,6 @@
-//! The host: RAM capacity, the OS build, and host RAM status with the
-//! process limits that bound every path into host RAM. Host
-//! modules never load GPU drivers.
+//! The host: RAM capacity, the OS build, the CPU, and host RAM's sample at
+//! one instant ([`HostSample`]) within the process limits that bound every
+//! path into it. Host modules never load GPU drivers.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -16,61 +16,96 @@ use macos as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
-use seismic_topology::Reported;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::pressure_files;
+pub(crate) use platform::{LiveSys, Sys};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::Tree;
+
+use seismic_topology::{
+    CacheSize, DrmMemory, Firmware, HostNode, PciLocation, Processors, Reported, StoreMemoryLimit,
+};
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// One OS read: the value, or `None` when the source is missing or refused
+/// ([`seismic_memory::unanswered`]). Any other error (`EIO`, invalid UTF-8)
+/// is an invariant violation and panics.
+pub(crate) fn read<T>(what: impl fmt::Display, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) if seismic_memory::unanswered(&error) => None,
+        Err(error) => panic!("invariant violated: {what}: {error}"),
+    }
+}
+
+pub(crate) use seismic_topology::resolve;
+
+/// The host's diagnostics for the hardware report: on Linux, a container
+/// whose own cgroup sets no memory limit, so limits above it are not
+/// visible (the one line of its kind).
+pub(crate) fn diagnostics(sys: &impl Sys) -> Vec<seismic_topology::Diagnostic> {
+    platform::diagnostics(sys)
+}
+
 /// Host RAM capacity: RAM the OS can use.
-pub(crate) fn capacity() -> Result<Reported<u64>, String> {
-    platform::capacity()
+pub(crate) fn capacity(sys: &impl Sys) -> Reported<u64> {
+    platform::capacity(sys)
 }
 
 /// The OS version and build, as the OS reports it: the driver of the CPU
 /// executor and of Metal.
-pub(crate) fn os_build() -> Result<String, String> {
-    platform::os_build()
+pub(crate) fn os_build(sys: &impl Sys) -> String {
+    platform::os_build(sys)
 }
 
-/// The CPU as the OS reports it: the platform's identifying CPU fields
-/// (Linux `/proc/cpuinfo`'s model, feature and revision fields for every
-/// processor; macOS `sysctl`'s brand string, model and CPU counts;
-/// Windows' processor architecture, count, level and revision with its
-/// CPUID vendor, signature and feature, and brand leaves), then
-/// `;isa=<tier>` for the highest native tier it supports, where it supports
-/// one, and `;cache=<bytes>` for its last-level `cache`
-/// ([`last_level_cache`]), where the OS reports one.
-pub(crate) fn cpu_identity(cache: Option<u64>) -> Result<String, String> {
-    let mut identity = platform::cpu_identity()?;
+/// Human-readable CPU brand string (e.g. `"Apple M4 Pro"`, `"AMD EPYC 7763"`),
+/// falling back to `"CPU (<arch>)"` when no source answers.
+pub(crate) fn cpu_model(sys: &impl Sys) -> String {
+    platform::cpu_model(sys)
+}
+
+/// The CPU as the OS reports it: the platform's identifying CPU fields,
+/// then `;isa=<tier>` for the highest native tier it supports, and
+/// `;cache=<bytes>` for its reported cache when non-zero.
+pub(crate) fn cpu_identity(sys: &impl Sys, cache: CacheSize) -> String {
+    let mut identity = platform::cpu_identity(sys);
     if let Some(tier) = seismic_native_cpu::Tier::detected() {
         identity.push_str(&format!(";isa={}", tier.name()));
     }
-    if let Some(cache) = cache {
-        identity.push_str(&format!(";cache={cache}"));
+    if cache.bytes > 0 {
+        identity.push_str(&format!(";cache={}", cache.bytes));
     }
-    Ok(identity)
+    identity
 }
 
-/// The CPU's last-level caches: the highest-level data or unified caches the
-/// OS reports, each instance's size as the OS reports it summed over the
-/// instances (no memory-side cache, which no OS reports): part of the CPU's
-/// identity, and the host's reported cache. `None` only where the OS
-/// reports no such cache, or no size or sharing for one; a cache the OS
-/// reports but that cannot be read is an error, never a lower level
-/// standing in for it.
-pub(crate) fn last_level_cache() -> Result<Option<Reported<u64>>, String> {
-    platform::last_level_cache()
+/// The CPU's last-level cache size and whether it is the full LLC before RAM.
+pub(crate) fn last_level_cache(sys: &impl Sys) -> CacheSize {
+    platform::last_level_cache(sys)
 }
 
-/// The host's processors (`crate::processors`).
-pub(crate) fn processors() -> Result<crate::Processors, String> {
-    platform::processors()
+/// The system's firmware strings (`seismic_topology::SystemIdentity`).
+pub(crate) fn firmware(sys: &impl Sys) -> Firmware {
+    platform::firmware(sys)
 }
 
-/// The memory node of the PCI device at `location`
-/// (`crate::processors::device_node`).
-pub(crate) fn device_node(location: crate::PciLocation) -> Result<crate::DeviceNode, String> {
-    platform::device_node(location)
+/// The host's processors (`seismic_topology::Processors`).
+pub(crate) fn processors(sys: &impl Sys) -> Processors {
+    platform::processors(sys)
+}
+
+/// The memory node of the PCI device at `location`.
+pub(crate) fn device_node(sys: &impl Sys, location: PciLocation) -> HostNode {
+    platform::device_node(sys, location)
+}
+
+/// Structural DRM memory limits of the PCI device at `location`, where the
+/// OS exposes them (Linux `amdgpu` sysfs).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn device_drm_memory(sys: &impl Sys, location: PciLocation) -> Option<DrmMemory> {
+    platform::device_drm_memory(sys, location)
 }
 
 /// Place every thread of the process on `cpus`
@@ -84,564 +119,767 @@ pub(crate) fn pin(cpus: &[usize]) -> Result<(), String> {
     platform::pin(cpus)
 }
 
-/// One host RAM status read now, with the displacement windows `sampler`
-/// has formed: what every claim of host RAM and every observation between
-/// claims reads, so a decision never stands on a reading older than itself.
-pub(crate) fn status(sampler: &HostSampler) -> Result<HostStatus, ObservationError> {
-    sampler.status(platform::sample()?)
+/// Host RAM at one instant ([`HostSample`]), read now: every figure from
+/// its sources in order, or its documented value where none answers.
+pub fn host_sample() -> HostSample {
+    host_sample_with_limits(&StoreMemoryLimit::default())
 }
 
-/// The cadence the host's displacement counters are sampled at: the 1 s
-/// samples of the M1 Ultra traces the memory policy's distress rules were
-/// judged on. Every displacement window is about this long however often a
-/// consumer reads the host, so how often it reads changes no verdict.
-pub const DISPLACEMENT_CADENCE: Duration = Duration::from_secs(1);
-
-/// A reading of the host's cumulative displacement counters. Each platform
-/// declares whether it counts displacement as its
-/// `DISPLACEMENT_COUNTERS: Option<ReadCounters>`: the reading where it
-/// does, none where it does not.
-type ReadCounters = fn() -> Result<DisplacementCounters, ObservationError>;
-
-/// The displacement history of one inventory, on a platform that counts
-/// displacement: its counters, read by a thread every
-/// [`DISPLACEMENT_CADENCE`] from its start to the sampler's drop, which
-/// stops and joins it. Where the platform counts none there is nothing to
-/// sample and no thread.
-pub(crate) struct HostSampler {
-    running: Option<(Arc<Sampled>, std::thread::JoinHandle<()>)>,
+/// Host RAM at one instant ([`HostSample`]), read now with configured host
+/// memory limits applied on top of OS / cgroup / job limits.
+pub fn host_sample_with_limits(limit: &StoreMemoryLimit) -> HostSample {
+    sample_with_limits(&LiveSys, limit)
 }
 
-struct Sampled {
-    read: ReadCounters,
-    state: Mutex<SampledState>,
-    /// Signalled when the sampler is dropped.
-    stop: Condvar,
+/// Remaining host virtual commit headroom above the OS safety floor (or above
+/// zero inside an isolated job-object commit limit) on platforms where GPU
+/// VRAM allocations consume host virtual commit 1:1 (Windows WDDM); `None` on
+/// Linux and macOS.
+pub fn host_commit_headroom() -> Option<u64> {
+    platform::commit_headroom(&LiveSys)
 }
 
-struct SampledState {
-    history: DisplacementHistory,
-    /// The last tick's failed counter reading: the windows are unknown
-    /// until a reading succeeds again, which opens a fresh window.
-    failed: Option<ObservationError>,
-    stopped: bool,
+/// Clear any process-local sample history (such as macOS's latched file-cache floor)
+/// so the next [`host_sample`] starts fresh, matching a newly spawned worker process.
+pub fn reset_host_sample_history() {
+    platform::reset_sample_history();
 }
 
-impl HostSampler {
-    /// Start sampling, from a first reading now.
-    pub(crate) fn start() -> Result<Self, ObservationError> {
-        let Some(read) = platform::DISPLACEMENT_COUNTERS else {
-            return Ok(Self { running: None });
-        };
-        let mut history = DisplacementHistory::default();
-        history.record(Instant::now(), read()?);
-        let sampled = Arc::new(Sampled {
-            read,
-            state: Mutex::new(SampledState {
-                history,
-                failed: None,
-                stopped: false,
-            }),
-            stop: Condvar::new(),
-        });
-        let thread = std::thread::Builder::new()
-            .name("seismic-host".into())
-            .spawn({
-                let sampled = sampled.clone();
-                move || sampled.run()
-            })
-            .map_err(|error| ObservationError::Failed(format!("host sampler thread: {error}")))?;
-        Ok(Self {
-            running: Some((sampled, thread)),
-        })
-    }
+/// Host RAM at one instant from `sys` ([`host_sample`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sample(sys: &impl Sys) -> HostSample {
+    sample_with_limits(sys, &StoreMemoryLimit::default())
+}
 
-    /// The status of host RAM `sample` with this sampler's displacement
-    /// windows: the completed windows of the last [`DISPLACEMENT_HISTORY`],
-    /// none on a platform that counts no displacement.
-    fn status(&self, sample: HostSample) -> Result<HostStatus, ObservationError> {
-        let displacement = match &self.running {
-            None => None,
-            Some((sampled, _)) => {
-                let state = sampled.lock();
-                match &state.failed {
-                    Some(error) => return Err(error.clone()),
-                    None => Some(state.history.completed.clone()),
-                }
-            }
-        };
-        Ok(HostStatus {
-            allocatable: sample.allocatable,
-            obtainable: sample.obtainable,
-            limits: sample.limits,
-            limit_visibility: sample.limit_visibility,
-            displacement,
-            kernel_pressure: sample.kernel_pressure,
-            free_target: sample.free_target,
-            held: sample.held,
-            displaced_bytes: sample.displaced_bytes,
-        })
+/// Host RAM at one instant from `sys` with configured host memory limits.
+pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> HostSample {
+    platform::sample_with_limits(sys, limit)
+}
+
+/// Apply user-configured host memory limits (`reserve_bytes` and `max_bytes`)
+/// onto the post-binding `(total, supply)` scope without accounting drift:
+/// - `extra = reserve_bytes.saturating_sub(applied_floor).min(total)`
+/// - shifts `total -= extra` and `supply.free_beyond_target -= extra` so
+///   `used = total - supply` stays invariant (zero accounting drift)
+/// - re-clamps `cold_reclaimable` so `supply.total() <= total` holds by construction
+/// - carries `user_cap = limit.max_bytes` without shifting `used`.
+pub(crate) fn apply_host_user_limit(
+    total: u64,
+    mut supply: Supply,
+    applied_floor: u64,
+    limit: &StoreMemoryLimit,
+) -> (u64, Supply, u64, Option<u64>) {
+    let extra = limit
+        .reserve_bytes
+        .unwrap_or(0)
+        .saturating_sub(applied_floor)
+        .min(total);
+    if extra > 0 {
+        let effective_total = total - extra;
+        let extra_i64 = i64::try_from(extra).unwrap_or(i64::MAX);
+        supply.free_beyond_target = supply.free_beyond_target.saturating_sub(extra_i64);
+        let max_cold = u64::try_from(
+            (i128::from(effective_total)
+                - i128::from(supply.free_beyond_target)
+                - i128::from(supply.clean_cache))
+            .max(0),
+        )
+        .unwrap_or(0);
+        supply.cold_reclaimable = supply.cold_reclaimable.min(max_cold);
+        (effective_total, supply, extra, limit.max_bytes)
+    } else {
+        (total, supply, 0, limit.max_bytes)
     }
 }
 
-impl Sampled {
-    fn lock(&self) -> std::sync::MutexGuard<'_, SampledState> {
-        self.state
-            .lock()
-            .expect("displacement sampler lock poisoned")
-    }
-
-    fn run(&self) {
-        let mut state = self.lock();
-        loop {
-            let due = Instant::now() + DISPLACEMENT_CADENCE;
-            while !state.stopped {
-                let now = Instant::now();
-                if now >= due {
-                    break;
-                }
-                state = self
-                    .stop
-                    .wait_timeout(state, due - now)
-                    .expect("displacement sampler lock poisoned")
-                    .0;
-            }
-            if state.stopped {
-                return;
-            }
-            drop(state);
-            let reading = (self.read)();
-            state = self.lock();
-            match reading {
-                Ok(counters) => {
-                    state.history.record(Instant::now(), counters);
-                    state.failed = None;
-                }
-                Err(error) => {
-                    state.history.open = None;
-                    state.failed = Some(error);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for HostSampler {
-    fn drop(&mut self) {
-        if let Some((sampled, thread)) = self.running.take() {
-            sampled.lock().stopped = true;
-            sampled.stop.notify_all();
-            thread.join().expect("the host sampler does not panic");
-        }
-    }
-}
-
-/// One platform sample, before the displacement history of the inventory
-/// that took it is applied.
-pub(crate) struct HostSample {
-    pub(crate) allocatable: Reported<u64>,
-    pub(crate) obtainable: Reported<u64>,
-    pub(crate) limits: Vec<ProcessMemoryLimit>,
-    pub(crate) limit_visibility: LimitVisibility,
-    pub(crate) kernel_pressure: Option<KernelPressure>,
-    pub(crate) free_target: Option<u64>,
-    pub(crate) held: Option<HostHeld>,
-    pub(crate) displaced_bytes: Option<u64>,
-}
-
-/// RAM the OS holds that it cannot make available to a process, so counted
-/// in neither [`HostStatus::allocatable`] nor [`HostStatus::obtainable`];
-/// on a platform that counts it.
+/// Host RAM at one instant: what the OS can give a taker without writing
+/// anyone's dirty data ([`Supply`]), the total it is of, the OS's pressure
+/// level, and the machine's counters ([`Counted`]): other programs' cold
+/// pages, the harm that shows where their working sets lie with this
+/// process's own share of it, and on macOS the wired count the GPU's
+/// ceiling reads. Every figure is the machine's, ours included: the memory
+/// ledger attributes its own changes ([`Lag`] says how late each shows in
+/// the supply, [`Counted`] what the counters show).
+///
+/// Its total is the least of the host's RAM and each limit on this
+/// process ([`Limit`]: a Linux cgroup's, `RLIMIT_AS`, its memory nodes', a
+/// Windows job's), read again at every sample, and its supply the least
+/// any of them leaves ([`binding`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HostHeld {
-    /// Wired memory: pinned by the kernel and drivers, GPU buffers included
-    /// on unified memory.
-    pub wired_bytes: u64,
-    /// Physical memory the compressor occupies.
-    pub compressed_bytes: u64,
+pub struct HostSample {
+    /// When the reading of the live figures (`total`, `supply`,
+    /// `pressure`, `wired.limit`) began.
+    pub at: Instant,
+    /// The page size `cold`, `harm` and `wired` count in.
+    pub page_bytes: u64,
+    /// Bytes of the binding scope.
+    pub total: u64,
+    pub supply: Supply,
+    /// The OS's own active reclaim band above the floor already subtracted
+    /// from [`Supply::free_beyond_target`], in bytes:
+    /// - Linux: the zones' `high − low` watermark span (`/proc/zoneinfo`, or
+    ///   the kernel's `watermark_scale_factor` / `min_free_kbytes` distance),
+    ///   scoped to allowed NUMA nodes where `Mems_allowed` binds.
+    /// - macOS: `vm.vm_page_background_target` above `free_target` (`0` where
+    ///   unreported).
+    /// - Windows: `0` (`windows_floor` is already subtracted from
+    ///   `free_beyond_target`).
+    pub reclaim_band: u64,
+    /// When the counters below show the machine.
+    pub counted: Counted,
+    /// Cold anonymous pages machine-wide and, where the OS isolates it
+    /// (Linux solo cgroup v2), this process's own share. A counter ([`Counted`]).
+    pub cold: ColdPages,
+    /// Physical RAM bytes currently freed by OS anonymous reclamation
+    /// (compression and swap-out of anonymous pages out of RAM):
+    /// - macOS: `max(total_uncompressed_pages_in_compressor - compressor_page_count, swap_used)`
+    ///   (physical RAM savings from compressing pages into the compressor plus
+    ///   swapped-out compressor segments).
+    /// - Linux: `SwapTotal - SwapFree`.
+    /// - Windows: `0`.
+    ///
+    /// Used by the memory ledger's boundary and live headroom guards so free
+    /// pages manufactured by OS compression/swap-out are never mistaken for an
+    /// exogenous app exit freeing RAM.
+    pub evicted_anon: u64,
+    /// This process's own anonymous memory the OS holds outside RAM at the
+    /// sample, compressed or swapped ([`OwnReclaimed`]): what of the
+    /// process's allocations `total − supply` no longer shows. Read live
+    /// with `supply`, never a counter.
+    /// The OS reports it directly, where a resident figure would not
+    /// separate the process's allocations from what else is mapped into it
+    /// (a macOS task's resident size includes the Metal buffers and files
+    /// it maps; a cgroup's `memory.current` includes its page cache, which
+    /// `supply` counts).
+    /// - macOS: `task_vm_info.compressed`, the task's `internal_compressed`
+    ///   ledger: a page compressed is debited from the task's resident
+    ///   anonymous pages and credited here at a whole page, and stays here
+    ///   while its compressor segment is swapped out. Wired pages are never
+    ///   compressed.
+    /// - Linux: `/proc/self/status`'s `VmSwap`, the process's anonymous
+    ///   pages in swap, zswap's included (the mm's `MM_SWAPENTS`); none
+    ///   where the kernel reports no `VmSwap` (no `CONFIG_SWAP`, a sandbox's
+    ///   own `/proc`). It is
+    ///   the mm's counter as `/proc` reads it: per-thread caches of up to 64
+    ///   events before Linux 6.2, a per-CPU counter's approximate read
+    ///   since, so it may be off by those batches either way. A driver's
+    ///   pinned pages (CUDA's page-locked host memory) are never swapped.
+    /// - Windows: the process's private commit (`PrivateUsage`) less its
+    ///   private working set (`PrivateWorkingSetSize`): private pages
+    ///   trimmed out of the working set, an upper bound of those out of
+    ///   RAM, since a trimmed page waits on the modified list until it is
+    ///   written to the page file, and a committed page never touched
+    ///   counts too. None before Windows 10 1809, which reports no private
+    ///   working set.
+    pub own_reclaimed: Option<OwnReclaimed>,
+    /// The GPU's wired figures: on macOS only, where the GPU wires host RAM.
+    pub wired: Option<WiredFigures>,
+    /// The machine's harm and this process's share of it, counted together;
+    /// none where the OS counts no share of this process's in the machine's
+    /// unit ([`Harm`]).
+    pub harm: Option<Harm>,
+    /// The OS's pressure level; none where the OS reports none (Linux built
+    /// or booted without PSI, `psi=0`).
+    pub pressure: Option<PressureLevel>,
+    pub lag: Lag,
+    /// Extra bytes beyond the OS/cgroup floor deducted from [`Self::total`] and
+    /// [`Supply::free_beyond_target`] by configured `MemoryLimits::host.reserve_bytes`.
+    /// `0` when automatic or already covered by the OS/cgroup floor.
+    pub user_reserve: u64,
+    /// Hard ceiling on bytes Magnitude itself may hold in host RAM (and unified
+    /// memory), from configured `MemoryLimits::host.max_bytes`. Never shifts
+    /// `used = total - supply`.
+    pub user_cap: Option<u64>,
 }
 
-/// Host RAM's status in one sample.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostStatus {
-    /// RAM this process can take without the OS displacing another
-    /// program's data (compressing or swapping it): what a process that
-    /// grows and gives back while others run may take. An estimate, never
-    /// exact physical availability.
-    pub allocatable: Reported<u64>,
-    /// RAM the OS can make available to this process, displacing other
-    /// programs' data if it must: what an explicit request to load may
-    /// take. At least `allocatable`.
-    pub obtainable: Reported<u64>,
-    /// The OS limits on this process: grants on host RAM that every path
-    /// into it shares.
-    pub limits: Vec<ProcessMemoryLimit>,
-    /// Whether every applicable limit could be observed.
-    pub limit_visibility: LimitVisibility,
-    /// Displacement of programs' memory over the recent windows of the
-    /// inventory that took this sample. `None` on a platform that counts
-    /// none.
-    pub displacement: Option<HostDisplacement>,
-    /// The kernel's own pressure classification. `None` on a platform
-    /// without one.
-    pub kernel_pressure: Option<KernelPressure>,
-    /// The free memory the kernel keeps for itself and reclaims toward,
-    /// which `allocatable` still counts: below it, taking memory makes the
-    /// kernel reclaim, and where nothing cheap is left to reclaim, compress
-    /// or swap another program's data. The line a load's reserve starts
-    /// from. `Some(0)` where `allocatable` already leaves it out; `None` on
-    /// a platform that reports no such line.
-    pub free_target: Option<u64>,
-    /// What the OS holds that neither `allocatable` nor `obtainable`
-    /// counts ([`HostHeld`]). `None` on a platform that counts none.
-    pub held: Option<HostHeld>,
-    /// RAM the OS made free by displacing programs' data that is displaced
-    /// still, each displaced page counted once: what the data would take
-    /// in RAM as itself, less what it takes there compressed. `allocatable` counts this RAM as free, though it is free only
-    /// while that data stays out. `None` on a platform that counts none.
-    pub displaced_bytes: Option<u64>,
+/// What the OS can give a taker without writing anyone's dirty data, in
+/// bytes, in its three parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Supply {
+    /// Free pages less the floor the OS keeps free by reclaiming, negative
+    /// where the OS has fallen below that floor (pages taken of its reserve
+    /// that its reclaim has not yet refilled), so a fall of free memory
+    /// shows whole, above the floor or below it: macOS
+    /// `vm.page_free_count + vm.page_purgeable_count` less
+    /// `vm.vm_page_free_target` (with a small multi-GB reserve floor);
+    /// Linux `MemFree` less the zones' low watermarks (`/proc/zoneinfo`);
+    /// Windows `Free & Zero` less Windows' host safety floor. In a binding
+    /// limit, the limit less its usage.
+    pub free_beyond_target: i64,
+    /// File pages no one has dirtied, which the OS drops without writing:
+    /// macOS live file-backed pages (`vm.page_pageable_external_count`, else
+    /// `external_page_count`) above the larger of `vm.vm_page_xpmapped_min`
+    /// and any temporary compression floor while the OS compresses others'
+    /// memory;
+    /// Linux `Active(file) + Inactive(file) − Dirty − Writeback − (Mapped − Shmem)`
+    /// (regular-file mappings excluded because executables/libraries stay
+    /// resident; `Shmem` is on the anon/unevictable LRU rather than the file
+    /// LRU, while mapped `Shmem` is counted in `Mapped`), within a cgroup its
+    /// `active_file + inactive_file − file_dirty − file_writeback −
+    /// (file_mapped − shmem)`; Windows reclaimable standby
+    /// lists (`Normal Priority` + `Reserve`, keeping `Standby Cache Core`
+    /// protected), bounded with free pages by available system commit.
+    pub clean_cache: u64,
+    /// What compressing or swapping the cold anonymous pages frees, bounded
+    /// by where they can go: macOS [`HostSample::cold`] times what the
+    /// compressor saves of a page (`1 − compressor_page_count /
+    /// total_uncompressed_pages_in_compressor`, of the snapshot `cold` is
+    /// counted in, none while it stores nothing) plus free swap
+    /// (`vm.swapusage`), never more than the cold pages; Linux `Inactive(anon)` within `SwapFree`; none on Windows
+    /// ([`HostSample::cold`]) and none within a binding limit.
+    pub cold_reclaimable: u64,
 }
 
-impl HostStatus {
-    /// [`Self::allocatable`] within every process limit.
-    pub fn allocatable_bytes(&self) -> u64 {
-        self.within_limits(self.allocatable.value)
+impl Supply {
+    /// The three parts together, signed: below zero where the OS is short
+    /// of its own floor by more than its cache and cold pages give.
+    pub fn balance(&self) -> i64 {
+        let rest = i64::try_from(self.clean_cache.saturating_add(self.cold_reclaimable)).expect("a store's bytes fit i64");
+        self.free_beyond_target.saturating_add(rest)
     }
 
-    /// [`Self::obtainable`] within every process limit.
-    pub fn obtainable_bytes(&self) -> u64 {
-        self.within_limits(self.obtainable.value)
+    /// The three parts together in signed 128-bit arithmetic (never saturating
+    /// around large negative `free_beyond_target` + large cache).
+    pub fn signed_total(&self) -> i128 {
+        i128::from(self.free_beyond_target)
+            + i128::from(self.clean_cache)
+            + i128::from(self.cold_reclaimable)
     }
 
-    fn within_limits(&self, bytes: u64) -> u64 {
-        self.limits
-            .iter()
-            .fold(bytes, |bytes, limit| bytes.min(limit.remaining_bytes()))
-    }
-}
-
-/// Why a status reading could not be taken.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ObservationError {
-    /// This platform or configuration offers no qualified facility for the
-    /// observation.
-    Unsupported(String),
-    /// The native query failed.
-    Failed(String),
-}
-
-impl fmt::Display for ObservationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unsupported(message) => write!(f, "observation unsupported: {message}"),
-            Self::Failed(message) => write!(f, "observation failed: {message}"),
-        }
+    /// What a taker can have now: the balance, none where it is short.
+    pub fn total(&self) -> u64 {
+        self.balance().max(0).unsigned_abs()
     }
 }
 
-impl std::error::Error for ObservationError {}
+/// `free` less `floor`, signed: what [`Supply::free_beyond_target`] holds.
+/// Clamped to `i64::MIN..=i64::MAX` so OS limits above `i64::MAX` (such as
+/// Linux `RLIMIT_AS` or Windows working-set/job caps) never panic.
+pub(crate) fn beyond(free: u64, floor: u64) -> i64 {
+    (i128::from(free) - i128::from(floor)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
 
-/// A program's pages leaving RAM under memory demand, counted in pages
-/// since boot: compressed in memory, faulted back from compression, written
-/// to swap, and read back from swap.
+/// When a sample's counters show the machine, by the OS's mechanism that
+/// serves them: every event at least `lag` before `at` shows in them, and
+/// none after `at`. The counters are `cold`, `own_cold`, `harm` and the
+/// wired count, read together, this process's share of `harm` just after
+/// the machine's, so an event between the two is counted as its own and
+/// never as another program's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub at: Instant,
+    /// - macOS: how long before `at` the snapshot `host_statistics64`
+    ///   served may have been taken. It serves an ordinary process the
+    ///   latest snapshot any ordinary process took while a window of XNU's
+    ///   `HOST_STATISTICS_TIME_WINDOW` (1 s) holds more requests than the
+    ///   window's random allowance, so a snapshot that differs from the one
+    ///   the sample before was served was taken after that sample began, and
+    ///   within the window: `lag` is the lesser of the two, and a snapshot
+    ///   served again keeps the `at` and `lag` it was first read with.
+    /// - Linux: the slower of the folds the counters pass through, the
+    ///   per-CPU counts `/proc` sums (`vm.stat_interval`, its timer rounded
+    ///   up to the next whole second by `round_jiffies_relative`) and, where
+    ///   `harm` or `own_cold` is a cgroup's, memcg's periodic statistics
+    ///   flush (`FLUSH_TIME`, 2 s, `mm/memcontrol.c`), from when the reading
+    ///   began.
+    /// - Windows: since the reading began, the counters being the kernel's
+    ///   own counts, read in the call.
+    pub lag: Duration,
+}
+
+/// This process's own anonymous bytes the OS holds outside RAM, compressed
+/// or swapped ([`HostSample::own_reclaimed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnReclaimed {
+    /// The bytes out of RAM, counted at their uncompressed size.
+    pub bytes: u64,
+    /// Of `bytes`, what the OS's compressed store (macOS's compressor,
+    /// Linux's zswap) holds of them in RAM, at its compressed size: in
+    /// what the machine uses, and in no figure of what the process holds.
+    /// None where the OS gives no figure (Linux outside a cgroup of this
+    /// process alone or without zswap, Windows): the process's compressed
+    /// pages then read as other programs' memory, by at most that store's
+    /// size.
+    /// - macOS: `bytes` at the compressor's machine-wide ratio
+    ///   (`compressor_page_count / total_uncompressed_pages_in_compressor`),
+    ///   the task's own ratio not being reported.
+    /// - Linux: the own cgroup's `memory.stat` `zswap`.
+    pub stored: u64,
+    /// Whether `bytes` is the OS's exact count (macOS's `internal_compressed`
+    /// ledger) or approximate (Linux's batched swap count; Windows reports
+    /// `None` because `PagefileUsage` includes WDDM GPU backing commit): where
+    /// it is exact, a process's bytes the machine's use does not hold beyond
+    /// it can only be an accounting error.
+    pub exact: bool,
+}
+
+impl OwnReclaimed {
+    /// None of the process's bytes out of RAM, exactly.
+    pub const NONE: Self = Self { bytes: 0, stored: 0, exact: true };
+}
+
+/// Cold anonymous bytes machine-wide and this process's own share where the
+/// OS isolates it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) struct DisplacementCounters {
-    pub(crate) compressed_pages: u64,
-    pub(crate) decompressed_pages: u64,
-    pub(crate) swapped_out_pages: u64,
-    pub(crate) swapped_in_pages: u64,
+pub struct ColdPages {
+    /// Machine-wide cold anonymous bytes (0 where the OS has no cold queue,
+    /// e.g. Windows).
+    pub machine: u64,
+    /// This process's own share of `machine`: Linux's `inactive_anon` of this
+    /// process's own cgroup v2 (`memory.stat`); `None` on macOS, Windows, and
+    /// Linux in a shared cgroup or cgroup v1.
+    pub own: Option<u64>,
 }
 
-/// Displacement over one completed window: the span between two successive
-/// readings of the host's counters, at least one [`DISPLACEMENT_CADENCE`]
-/// apart.
+/// macOS's wired figures: the system's GPU wired ceiling and what is wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DisplacementWindow {
-    /// The span between the window's two samples.
-    pub duration: Duration,
-    /// Pages compressed in memory within the window.
-    pub compressed_pages: u64,
-    /// Pages faulted back from compression within the window.
-    pub decompressed_pages: u64,
-    /// Pages written to swap within the window.
-    pub swapped_out_pages: u64,
-    /// Pages read back from swap within the window.
-    pub swapped_in_pages: u64,
-    /// When the window ended: the reading that completed it.
-    pub ended: Instant,
+pub struct WiredFigures {
+    pub limit: WiredLimit,
+    /// Bytes wired against the GPU's wired ceiling, ours included: on Apple
+    /// Silicon, IOGPU's `AGXAccelerator` `PerformanceStatistics`
+    /// `"In use system memory"` (live at [`HostSample::at`], excluding XNU
+    /// kernel wired pages that do not count against `iogpu.wired_limit_mb` /
+    /// `recommendedMaxWorkingSetSize`), falling back to machine-wide
+    /// `vm_statistics64.wire_count` (at [`HostSample::counted`]) where
+    /// `AGXAccelerator` is unavailable.
+    pub wire_count: u64,
+    /// When `wire_count` was sampled: [`HostSample::at`] when read live from
+    /// IOGPU `AGXAccelerator`, or [`HostSample::counted`]'s `at` when falling
+    /// back to `vm_statistics64.wire_count`.
+    pub at: Instant,
 }
 
-/// The completed displacement windows of the last [`DISPLACEMENT_HISTORY`],
-/// most recent first. They are contiguous: each ends where the one before it
-/// in the list begins.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HostDisplacement {
-    /// The windows, most recent first.
-    pub windows: Vec<DisplacementWindow>,
-}
-
-/// How far back completed windows are kept: at least the longest span a
-/// memory policy judges displacement over.
-pub const DISPLACEMENT_HISTORY: Duration = Duration::from_secs(60);
-
-/// The completed displacement windows of one inventory's counter readings.
-/// Windows tumble: each reading completes the open window and opens the
-/// next, so a window is as long as the sampler's cadence makes it
-/// ([`DISPLACEMENT_CADENCE`]). A window that ended more than
-/// [`DISPLACEMENT_HISTORY`] ago is dropped.
-#[derive(Debug, Default)]
-pub(crate) struct DisplacementHistory {
-    open: Option<(Instant, DisplacementCounters)>,
-    completed: HostDisplacement,
-}
-
-impl DisplacementHistory {
-    pub(crate) fn record(
-        &mut self,
-        at: Instant,
-        counters: DisplacementCounters,
-    ) -> HostDisplacement {
-        let Some((opened_at, opening)) = self.open else {
-            self.open = Some((at, counters));
-            return self.completed.clone();
-        };
-        let duration = at.saturating_duration_since(opened_at);
-        self.completed.windows.insert(
-            0,
-            DisplacementWindow {
-                duration,
-                compressed_pages: counters
-                    .compressed_pages
-                    .saturating_sub(opening.compressed_pages),
-                decompressed_pages: counters
-                    .decompressed_pages
-                    .saturating_sub(opening.decompressed_pages),
-                swapped_out_pages: counters
-                    .swapped_out_pages
-                    .saturating_sub(opening.swapped_out_pages),
-                swapped_in_pages: counters
-                    .swapped_in_pages
-                    .saturating_sub(opening.swapped_in_pages),
-                ended: at,
-            },
-        );
-        // Windows are contiguous, so the ones after the first that ends
-        // beyond the history are older still.
-        let mut ended = at;
-        let kept = self
-            .completed
-            .windows
-            .iter()
-            .take_while(|window| {
-                let within = at.saturating_duration_since(ended) <= DISPLACEMENT_HISTORY;
-                ended = ended.checked_sub(window.duration).unwrap_or(ended);
-                within
-            })
-            .count();
-        self.completed.windows.truncate(kept);
-        self.open = Some((at, counters));
-        self.completed.clone()
-    }
-}
-
-/// A kernel's classification of system memory pressure.
+/// The ceiling on host RAM Apple silicon's GPU may wire, as the IOGPU
+/// stack's sysctls state it: `iogpu.wired_limit_mb` (macOS 14+, in MiB),
+/// then `debug.iogpu.wired_limit` (macOS 13, in bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KernelPressure {
-    /// The kernel reports no memory pressure.
+pub enum WiredLimit {
+    /// Neither set (zero): the OS's default, which is no number the host
+    /// reads; the device's `recommendedMaxWorkingSetSize` reports it, and
+    /// the memory ledger reads it there.
+    OsDefault,
+    /// Set, in bytes.
+    Set(u64),
+}
+
+/// The machine's harm: programs bringing back what the OS reclaimed from
+/// them, cumulative and never decreasing (an OS count narrower than 64 bits
+/// is widened across its wraps), and this process's share of the same
+/// events in the same unit, so its own paging never reads as another
+/// program's. One count of each OS:
+/// - macOS: pages decompressed and swapped in, the machine's
+///   (`HOST_VM_INFO64`'s `decompressions + swapins`) and the task's
+///   (`task_vm_info`'s `decompressions` plus its `ledger_swapins` bytes in
+///   pages).
+/// - Linux: pages refaulted, the machine's (`/proc/vmstat`'s
+///   `workingset_refault_anon + workingset_refault_file`,
+///   `workingset_refault` before Linux 5.9) and those of this process's
+///   own cgroup v2 (its `memory.stat`'s same counts). No count is kept per
+///   process, so a cgroup's counts are this process's only where the
+///   cgroup has a memory controller, lists this process alone and has no
+///   descendant; in a cgroup shared with any other process, an ancestor's,
+///   or without a cgroup v2 memory controller, there is no share, and no
+///   harm.
+/// - Windows: none. Windows has no unprivileged counter that separates
+///   reclaimed-page refaults from cold file, DLL, or memory-mapped reads
+///   (`\Memory\Page Reads/sec` and `HardFaultCount` count all hard faults).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Harm {
+    pub machine: u64,
+    pub own: u64,
+}
+
+/// The OS's memory pressure level now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PressureLevel {
     Normal,
-    /// The kernel warns of memory pressure.
-    Warning,
-    /// The kernel reports critical memory pressure.
+    /// macOS `kern.memorystatus_vm_pressure_level` warn; Linux PSI `some
+    /// avg10 >= 1.0`; Windows the low-memory resource notification or commit
+    /// headroom within the host safety floor.
+    Warn,
+    /// macOS critical; Linux PSI `full avg10 >= 0.5`; Windows critical
+    /// commit exhaustion (`<= floor / 2`) or low-memory notification with
+    /// physical availability within the host safety floor.
     Critical,
 }
 
-/// One applicable limit with the usage it is enforced against.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcessMemoryLimit {
-    /// Which limit it is.
-    pub kind: ProcessLimitKind,
-    /// The limit.
-    pub limit_bytes: u64,
-    /// The usage the limit is enforced against.
-    pub used_bytes: u64,
-    /// Clean inactive file cache the OS can reclaim within this limit. Zero
-    /// for address-space, data-segment and committed-memory limits, where
-    /// reclaiming physical pages does not release the accounted resource.
-    pub reclaimable_bytes: u64,
+/// How late this process's own changes to host RAM show in a sample's
+/// supply, by the OS's own mechanisms. Only the host's: a GPU allocator's
+/// release on unified memory shows by that allocator's mechanism, which its
+/// backend states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lag {
+    /// How late this process's release shows: at once everywhere (`munmap`
+    /// and `free` return the pages in the call; a cgroup's `memory.current`
+    /// and a Windows job's commit uncharge them in it).
+    pub release: Duration,
+    /// How late this process's growth shows: at once on the host and in a
+    /// Windows job (first touch, wiring and commit count in the call).
+    /// Where a Linux cgroup's supply binds ([`binding`]), its clean cache is
+    /// read from `memory.stat`, which shows the cache a growth displaced
+    /// within memcg's periodic statistics flush (`FLUSH_TIME`, 2 s,
+    /// `mm/memcontrol.c`): a growth shows whole within it.
+    pub growth: Duration,
 }
 
-impl ProcessMemoryLimit {
-    /// What the limit has left: the limit less the usage the OS cannot
-    /// reclaim within it.
-    pub fn remaining_bytes(&self) -> u64 {
-        self.limit_bytes
-            .saturating_sub(self.used_bytes.saturating_sub(self.reclaimable_bytes))
+/// A 32-bit cumulative OS count widened to 64 bits across its wraps: every
+/// reading of the count goes through one, so no wrap is missed while a
+/// reading is taken more often than the count can wrap (4.3 billion events).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct Widened(Mutex<Option<(u32, u64)>>);
+
+#[cfg(any(target_os = "macos", test))]
+impl Widened {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// The count `raw` reads, widened.
+    pub(crate) fn of(&self, raw: u32) -> u64 {
+        let mut last = self.0.lock().expect("a widened count's lock is never poisoned");
+        let wide = match *last {
+            None => u64::from(raw),
+            Some((before, wide)) => wide + u64::from(raw.wrapping_sub(before)),
+        };
+        *last = Some((raw, wide));
+        wide
+    }
+}
+
+/// A scope's total and supply: the host's, or a limit's.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Scope {
+    pub(crate) total: u64,
+    pub(crate) supply: Supply,
+}
+
+/// The binding scope of a sample ([`binding`]), and which scope its supply
+/// is.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Binding {
+    pub(crate) scope: Scope,
+    /// The index in `limits` of the limit whose supply binds; none where the
+    /// host's does. How late a growth shows in the supply is that scope's,
+    /// so of scopes leaving the same supply the earliest binds, the host's
+    /// first: a growth shows in the least supply as soon as in any of
+    /// theirs.
+    pub(crate) supplier: Option<usize>,
+}
+
+/// The binding scope of `host` and each limit of `limits`:
+/// the least total of them all, the least total supply (`balance`) any of
+/// them leaves, and the least immediate non-swapping supply
+/// (`free_beyond_target + clean_cache`) any of them leaves.
+///
+/// Bounding immediate supply independently of `cold_reclaimable` ensures a
+/// physical host with swap (`SwapFree > 0`) never masks its own immediate-RAM
+/// exhaustion behind a container cgroup whose `cold_reclaimable == 0` has a
+/// smaller total `balance` but a larger `free_beyond_target + clean_cache`.
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn binding(host: Scope, limits: &[Limit]) -> Binding {
+    let immediate = |supply: Supply| {
+        i128::from(supply.free_beyond_target) + i128::from(supply.clean_cache)
+    };
+    limits.iter().map(|limit| limit.scope(host.total)).enumerate().fold(
+        Binding { scope: host, supplier: None },
+        |least, (index, bound)| {
+            let least_bal = i128::from(least.scope.supply.balance());
+            let bound_bal = i128::from(bound.supply.balance());
+            let least_imm = immediate(least.scope.supply);
+            let bound_imm = immediate(bound.supply);
+            let min_bal = least_bal.min(bound_bal);
+            let (supply, supplier) = if bound_imm < least_imm {
+                let cold = u64::try_from((min_bal - bound_imm).max(0))
+                    .expect("a store's cold supply fits u64");
+                (
+                    Supply {
+                        free_beyond_target: bound.supply.free_beyond_target,
+                        clean_cache: bound.supply.clean_cache,
+                        cold_reclaimable: cold,
+                    },
+                    Some(index),
+                )
+            } else {
+                let cold = u64::try_from((min_bal - least_imm).max(0))
+                    .expect("a store's cold supply fits u64");
+                (
+                    Supply {
+                        free_beyond_target: least.scope.supply.free_beyond_target,
+                        clean_cache: least.scope.supply.clean_cache,
+                        cold_reclaimable: cold,
+                    },
+                    least.supplier,
+                )
+            };
+            Binding {
+                scope: Scope {
+                    total: least.scope.total.min(bound.total),
+                    supply,
+                },
+                supplier,
+            }
+        },
+    )
+}
+
+/// A limit on this process's memory, read, with the usage it is enforced
+/// against. A limit no source shows is no limit: the host's figures and the
+/// process's rlimits bound it.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Limit {
+    /// Which limit it is.
+    pub(crate) kind: ProcessLimitKind,
+    /// The limit.
+    pub(crate) limit_bytes: u64,
+    /// The usage the limit is enforced against.
+    pub(crate) used_bytes: u64,
+    /// Clean file cache the OS can reclaim within this limit. Zero for a
+    /// limit of address space or commit, where reclaiming physical pages
+    /// does not release the accounted resource.
+    pub(crate) reclaimable_bytes: u64,
+    /// Safety floor already added to `used_bytes` (e.g. Linux cgroup `oom_floor`
+    /// or `AllowedNodes` zone floor), so user `reserve_bytes` deducts only the
+    /// excess above it without double-reserving.
+    pub(crate) floor_bytes: u64,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Limit {
+    /// The limit as a scope of host RAM of `capacity` bytes: its room
+    /// beyond its usage, negative where the usage overran it (cgroup v2's
+    /// `memory.high` lets it, reclaiming and throttling past it), and the
+    /// clean file cache within it, never more than its usage (the counters
+    /// are read apart), so its supply never exceeds the limit.
+    ///
+    /// Soft throttle watermarks ([`ProcessLimitKind::CgroupV2High`]) bound
+    /// unthrottled supply without clamping hard capacity (`total`), because
+    /// the kernel does not cap capacity or invoke the OOM killer at
+    /// `memory.high`.
+    fn scope(&self, capacity: u64) -> Scope {
+        let total = match self.kind {
+            ProcessLimitKind::CgroupV2High { .. } => capacity,
+            _ => self.limit_bytes.min(capacity),
+        };
+        Scope {
+            total,
+            supply: Supply {
+                free_beyond_target: beyond(self.limit_bytes, self.used_bytes),
+                clean_cache: self.reclaimable_bytes.min(self.used_bytes),
+                cold_reclaimable: 0,
+            },
+        }
     }
 }
 
 /// An OS limit on this process's memory.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub enum ProcessLimitKind {
-    /// cgroup v1 `memory.limit_in_bytes` of this process's cgroup or a
-    /// visible ancestor in the v1 memory hierarchy, enforced against that
-    /// cgroup's `memory.usage_in_bytes`.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // each OS builds only its own kinds; a cgroup is named for Debug
+pub(crate) enum ProcessLimitKind {
+    /// cgroup v1: `memory.stat`'s `hierarchical_memory_limit` of this
+    /// process's cgroup, the least limit of it and every ancestor (past any
+    /// namespace), enforced against its `memory.usage_in_bytes`.
     CgroupV1 { cgroup: String },
-    /// cgroup v2 `memory.max` of this process's cgroup or a visible
-    /// ancestor, enforced against that cgroup's `memory.current`.
+    /// cgroup v2 hard limit (`memory.max`) of this process's cgroup or a
+    /// visible ancestor, enforced against that cgroup's `memory.current`
+    /// plus its OOM-safety floor.
     CgroupV2 { cgroup: String },
-    /// `RLIMIT_AS`, enforced against the process's virtual size.
+    /// cgroup v2 soft throttle watermark (`memory.high`) of this process's
+    /// cgroup or a visible ancestor, past which the kernel reclaims and
+    /// throttles without invoking the OOM killer. Bounds unthrottled supply
+    /// against `memory.current` (with no OOM-safety floor) without clamping
+    /// hard host capacity (`total`).
+    CgroupV2High { cgroup: String },
+    /// `RLIMIT_AS`, enforced against the process's `VmSize`.
     AddressSpace,
-    /// `RLIMIT_DATA`, enforced against the process's data segment size.
-    DataSegment,
-    /// A Windows job's per-process committed-memory limit, enforced against
-    /// this process's private commit.
-    WindowsJobProcess,
-}
-
-/// Whether a sample's process limits are all the limits that apply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-pub enum LimitVisibility {
-    /// Every limit applicable to this process was observed.
-    Complete,
-    /// This process's cgroup namespace hides ancestors above its root.
-    /// Hidden ancestor limits cannot be presumed unlimited.
-    CgroupAncestorsHidden,
+    /// The memory nodes `Mems_allowed` confines the process to, a strict
+    /// subset of those with memory: their total, enforced against their
+    /// used memory.
+    AllowedNodes { nodes: Vec<usize> },
+    /// The commit limit of the Windows job this process runs in (its job's
+    /// or its process limit), enforced against the commit it counts.
+    WindowsJobCommit,
+    /// A Windows job's working-set limit (`MaximumWorkingSetSize`): a
+    /// physical-memory scope, past which pages are trimmed.
+    WindowsJobWorkingSet,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn counters(compressed: u64, swapped_out: u64) -> DisplacementCounters {
-        DisplacementCounters {
-            compressed_pages: compressed,
-            swapped_out_pages: swapped_out,
-            ..DisplacementCounters::default()
+    const GB: u64 = 1 << 30;
+
+    fn cgroup(limit: u64, used: u64, reclaimable: u64) -> Limit {
+        Limit {
+            kind: ProcessLimitKind::CgroupV2 { cgroup: "/load".into() },
+            limit_bytes: limit,
+            used_bytes: used,
+            reclaimable_bytes: reclaimable,
+            floor_bytes: 0,
         }
     }
 
-    /// The first reading opens a window; each next one completes it, however
-    /// soon: the sampler's cadence alone sets a window's span.
+    fn host(total: u64, free: u64, clean: u64, cold: u64) -> Scope {
+        Scope { total, supply: Supply { free_beyond_target: beyond(free, 0), clean_cache: clean, cold_reclaimable: cold } }
+    }
+
+    /// A cgroup's file cache is supply within it, all of it the kernel can
+    /// reclaim, not only its inactive part; it binds where its supply is
+    /// the least.
     #[test]
-    fn each_reading_completes_the_open_window() {
-        let start = Instant::now();
-        let mut history = DisplacementHistory::default();
+    fn a_cgroups_reclaimable_file_cache_is_supply() {
+        let within = binding(host(64 * GB, 40 * GB, 0, 0), &[cgroup(32 * GB, 30 * GB, 10 * GB)]);
+        assert_eq!(within, Binding { scope: host(32 * GB, 2 * GB, 10 * GB, 0), supplier: Some(0) });
+    }
+
+    /// The host's supply binds where it is less than every limit's, cold
+    /// pages included, and the total stays the least of them.
+    #[test]
+    fn the_least_supply_binds_within_the_least_total() {
+        let machine = host(64 * GB, 8 * GB, 4 * GB, 6 * GB);
         assert_eq!(
-            history.record(start, counters(10, 0)),
-            HostDisplacement::default()
+            binding(machine, &[cgroup(32 * GB, 10 * GB, 0)]),
+            Binding { scope: host(32 * GB, 8 * GB, 4 * GB, 6 * GB), supplier: None },
+            "the host's supply binds, so a growth shows in it at once"
         );
-        let first = history.record(start + Duration::from_millis(100), counters(110, 3));
-        let [latest] = first.windows[..] else {
-            panic!("one window completed");
+    }
+
+    /// The scope never flips: as the host's supply falls past the cgroup's,
+    /// the total holds and the supply falls with the host's alone. Where the
+    /// two supplies are equal the host's binds, as it shows a growth at once
+    /// and the cgroup's only within memcg's flush.
+    #[test]
+    fn the_scope_holds_as_the_least_supply_moves() {
+        let limit = [cgroup(32 * GB, 20 * GB, 0)];
+        let readings: Vec<Binding> = [16, 13, 12, 11, 8].map(|free| binding(host(64 * GB, free * GB, 0, 0), &limit)).into();
+        assert!(readings.iter().all(|binding| binding.scope.total == 32 * GB));
+        assert_eq!(readings.iter().map(|binding| binding.scope.supply.total() / GB).collect::<Vec<_>>(), [12, 12, 12, 11, 8]);
+        assert_eq!(
+            readings.iter().map(|binding| binding.supplier).collect::<Vec<_>>(),
+            [Some(0), Some(0), None, None, None],
+            "the scope whose supply binds is named with it"
+        );
+    }
+
+    /// A cgroup v2 usage past its `memory.high` is an overrun its supply
+    /// shows, less its clean cache, not saturated to none: it binds below
+    /// a host with room, without clamping hard host capacity (`total`).
+    #[test]
+    fn a_cgroups_overrun_is_negative_supply() {
+        let high = Limit {
+            kind: ProcessLimitKind::CgroupV2High { cgroup: "/load".into() },
+            limit_bytes: 32 * GB,
+            used_bytes: 35 * GB,
+            reclaimable_bytes: GB,
+            floor_bytes: 0,
         };
-        assert_eq!(latest.duration, Duration::from_millis(100));
-        assert_eq!(latest.compressed_pages, 100);
-        assert_eq!(latest.swapped_out_pages, 3);
+        let overrun = binding(host(64 * GB, 40 * GB, 0, 0), &[high]);
+        let supply = Supply { free_beyond_target: -3 * GB as i64, clean_cache: GB, cold_reclaimable: 0 };
+        assert_eq!(overrun, Binding { scope: Scope { total: 64 * GB, supply }, supplier: Some(0) });
+        assert_eq!(supply.balance(), -2 * GB as i64);
     }
 
+    /// Soft `memory.high` bounds unthrottled supply without clamping hard
+    /// host RAM capacity (`total`), whereas hard `memory.max` clamps `total`.
     #[test]
-    fn completed_windows_are_contiguous_most_recent_first() {
-        let start = Instant::now();
-        let mut history = DisplacementHistory::default();
-        history.record(start, counters(0, 0));
-        history.record(start + Duration::from_millis(500), counters(5, 1));
-        let second = history.record(start + Duration::from_millis(1100), counters(5, 4));
-        let [latest, previous] = second.windows[..] else {
-            panic!("two windows completed");
+    fn soft_cgroup_high_bounds_supply_without_clamping_total() {
+        let high = Limit {
+            kind: ProcessLimitKind::CgroupV2High { cgroup: "/user.slice".into() },
+            limit_bytes: 14 * GB,
+            used_bytes: 10 * GB,
+            reclaimable_bytes: GB,
+            floor_bytes: 0,
         };
-        assert_eq!(previous.swapped_out_pages, 1);
-        assert_eq!(latest.duration, Duration::from_millis(600));
-        assert_eq!(latest.compressed_pages, 0);
-        assert_eq!(latest.swapped_out_pages, 3);
+        let bound = binding(host(32 * GB, 20 * GB, 0, 0), &[high]);
+        assert_eq!(bound.scope.total, 32 * GB, "soft memory.high must not clamp host RAM capacity");
+        assert_eq!(bound.scope.supply.free_beyond_target, (4 * GB) as i64);
+        assert_eq!(bound.scope.supply.clean_cache, GB);
+        assert_eq!(bound.scope.supply.total(), 5 * GB);
+        assert_eq!(bound.supplier, Some(0));
+    }
+
+    /// A cgroup with `cold_reclaimable = 0` must never inflate immediate
+    /// non-swapping supply (`free_beyond_target + clean_cache`) above the
+    /// physical host's when host swap (`cold_reclaimable > 0`) makes the
+    /// host's total `balance()` larger than the cgroup's.
+    #[test]
+    fn host_swap_never_masks_physical_immediate_ram_exhaustion_behind_cgroup() {
+        // Physical host: 64 GiB total, only 1 GiB immediate (0.5 free + 0.5 cache),
+        // plus 8 GiB swap-backed cold_reclaimable -> balance = 9 GiB.
+        let machine = host(64 * GB, GB / 2, GB / 2, 8 * GB);
+        // Cgroup: 60 GiB limit, 57 GiB used, 0.5 GiB cache -> 3.5 GiB immediate, 0 cold -> balance = 3.5 GiB.
+        let limit = [cgroup(60 * GB, 57 * GB, GB / 2)];
+        let bound = binding(machine, &limit);
+        assert_eq!(bound.scope.total, 60 * GB);
+        // Total balance is still bounded by the cgroup (3.5 GiB).
+        assert_eq!(bound.scope.supply.balance(), (3 * GB + GB / 2) as i64);
+        // Immediate non-swapping supply MUST stay bounded by the physical host (1 GiB),
+        // with the remaining 2.5 GiB explicitly accounted as swap-backed cold_reclaimable.
+        assert_eq!(bound.scope.supply.free_beyond_target, (GB / 2) as i64);
+        assert_eq!(bound.scope.supply.clean_cache, GB / 2);
+        assert_eq!(bound.scope.supply.cold_reclaimable, 2 * GB + GB / 2);
+        assert_eq!(bound.supplier, None, "host binds immediate supply");
+    }
+
+    /// A 32-bit count read across its wrap keeps rising.
+    #[test]
+    fn a_widened_count_rises_across_its_wrap() {
+        let count = Widened::new();
+        assert_eq!(count.of(u32::MAX - 1), u64::from(u32::MAX - 1));
+        assert_eq!(count.of(3), u64::from(u32::MAX) + 4);
+        assert_eq!(count.of(3), u64::from(u32::MAX) + 4);
     }
 
     #[test]
-    fn windows_that_ended_beyond_the_history_are_dropped() {
-        let start = Instant::now();
-        let mut history = DisplacementHistory::default();
-        let mut at = start;
-        history.record(at, counters(0, 0));
-        let mut displacement = HostDisplacement::default();
-        for _ in 0..200 {
-            at += Duration::from_millis(500);
-            displacement = history.record(at, counters(0, 0));
-        }
-        // Every kept window ended within the history; the next older one
-        // would not have.
-        let kept = displacement.windows.len() as u32;
-        assert_eq!(
-            Duration::from_millis(500) * (kept - 1),
-            DISPLACEMENT_HISTORY
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_room_is_read_with_and_without_compression_and_its_samples_form_displacement_windows() {
-        let reading = macos::vm_reading().unwrap();
-        let pages = &reading.statistics;
-        let allocatable = u64::from(pages.free_count) - u64::from(pages.speculative_count)
-            + u64::from(pages.external_page_count)
-            + u64::from(pages.purgeable_count);
-        let obtainable = u64::from(pages.free_count)
-            + u64::from(pages.active_count)
-            + u64::from(pages.inactive_count);
-        let sample = macos::sample_of(&reading).unwrap();
-        assert_eq!(
-            sample.allocatable,
-            Reported::new(
-                allocatable * reading.page_size,
-                seismic_topology::ReportedBy::MachAllocatablePages
-            )
-        );
-        assert_eq!(
-            sample.obtainable,
-            Reported::new(
-                obtainable * reading.page_size,
-                seismic_topology::ReportedBy::MachMovablePages
-            )
-        );
-        let started = Instant::now();
-        let sampler = HostSampler::start().unwrap();
-        let first = status(&sampler).unwrap();
-        assert!(first.kernel_pressure.is_some());
-        assert_eq!(first.displacement, Some(HostDisplacement::default()));
-        // However often a reader reads, the windows are the sampler's: each
-        // at least one cadence long, since a tick waits a whole cadence
-        // after the sample before it, so no more of them than cadences have
-        // passed.
-        let windows = loop {
-            let windows = status(&sampler).unwrap().displacement.unwrap().windows;
-            let elapsed = started.elapsed();
-            assert!(
-                windows.len() as u128 <= elapsed.as_nanos() / DISPLACEMENT_CADENCE.as_nanos(),
-                "{windows:?} after {elapsed:?}"
-            );
-            if windows.len() >= 2 {
-                break windows;
-            }
-            std::thread::sleep(DISPLACEMENT_CADENCE / 10);
+    fn apply_host_user_limit_preserves_used_and_handles_max_and_reserve() {
+        let base_total = 64 * GB;
+        let base_supply = Supply {
+            free_beyond_target: (2 * GB) as i64,
+            clean_cache: 20 * GB,
+            cold_reclaimable: 5 * GB,
         };
-        assert!(
-            windows
-                .iter()
-                .all(|window| window.duration >= DISPLACEMENT_CADENCE),
-            "{windows:?}"
-        );
-        // Dropping the sampler stops and joins its thread.
-        drop(sampler);
-    }
+        let base_used = i128::from(base_total) - i128::from(base_supply.balance());
 
-    #[test]
-    fn a_counter_that_went_backwards_reports_no_displacement() {
-        let start = Instant::now();
-        let mut history = DisplacementHistory::default();
-        history.record(start, counters(100, 100));
-        let window = history
-            .record(start + Duration::from_secs(1), counters(0, 0))
-            .windows[0];
-        assert_eq!(window.compressed_pages, 0);
-        assert_eq!(window.swapped_out_pages, 0);
+        // Default limit is a strict no-op.
+        let (t0, s0, r0, c0) =
+            apply_host_user_limit(base_total, base_supply, 256 << 20, &StoreMemoryLimit::default());
+        assert_eq!((t0, s0, r0, c0), (base_total, base_supply, 0, None));
+
+        // Reserve below applied OS floor is a no-op.
+        let (t1, s1, r1, c1) = apply_host_user_limit(
+            base_total,
+            base_supply,
+            512 << 20,
+            &StoreMemoryLimit {
+                max_bytes: Some(40 * GB),
+                reserve_bytes: Some(256 << 20),
+            },
+        );
+        assert_eq!((t1, s1, r1, c1), (base_total, base_supply, 0, Some(40 * GB)));
+
+        // Reserve exceeding applied floor shifts total and free_beyond_target equally,
+        // keeping `used = total - supply.balance()` strictly invariant (zero drift).
+        let os_floor = 256 << 20;
+        let reserve = 10 * GB;
+        let expected_extra = reserve - os_floor;
+        let (t2, s2, r2, c2) = apply_host_user_limit(
+            base_total,
+            base_supply,
+            os_floor,
+            &StoreMemoryLimit {
+                max_bytes: Some(44 * GB),
+                reserve_bytes: Some(reserve),
+            },
+        );
+        assert_eq!(r2, expected_extra);
+        assert_eq!(t2, base_total - expected_extra);
+        assert_eq!(c2, Some(44 * GB));
+        assert!(s2.total() <= t2);
+        let used2 = i128::from(t2) - i128::from(s2.balance());
+        assert_eq!(used2, base_used, "reserve_bytes must never shift used/others");
     }
 }

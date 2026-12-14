@@ -14,22 +14,26 @@ use crate::worker::EngineClient;
 use serde::{Deserialize, Serialize};
 use std::{fmt, future::Future, sync::Arc};
 
-/// Released when the invocation (and every request it admitted) is dropped:
+/// Held through host preparation and, after admission is sent, worker retirement:
 /// a service instance lease, or nothing for a standalone engine.
 pub struct ReleaseGuard {
-    _held: Option<Box<dyn Send + Sync>>,
+    held: Option<Box<dyn Send + Sync>>,
 }
 
 impl ReleaseGuard {
     pub fn new(guard: impl Send + Sync + 'static) -> Self {
         Self {
-            _held: Some(Box::new(guard)),
+            held: Some(Box::new(guard)),
         }
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
     }
 
     /// A binding that owns nothing beyond the engine itself.
     pub const fn none() -> Self {
-        Self { _held: None }
+        Self { held: None }
     }
 }
 
@@ -41,7 +45,7 @@ pub struct Invocation {
 }
 
 /// Why a model name did not produce an invocation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InvocationError {
     /// No served or catalog model has this name.
     UnknownModel { model: String },
@@ -89,6 +93,28 @@ impl SingleEngine {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Resolve an inference protocol model request against this standalone
+    /// engine's single served model: exact matches succeed, explicit canonical
+    /// (`hf:` / `local:`) mismatches fail with `UnknownModel`, and omitted or
+    /// generic/third-party names route to the served model.
+    pub fn resolve_inference(&self, model: Option<&str>) -> Result<Invocation, InvocationError> {
+        let requested = model.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(requested) = requested {
+            if requested != self.name
+                && (requested.starts_with("hf:") || requested.starts_with("local:"))
+            {
+                return Err(InvocationError::UnknownModel {
+                    model: requested.to_owned(),
+                });
+            }
+        }
+        Ok(Invocation {
+            host: self.host.clone(),
+            engine: self.engine.clone(),
+            release: ReleaseGuard::none(),
+        })
     }
 }
 

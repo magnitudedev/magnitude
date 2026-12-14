@@ -26,8 +26,8 @@ export const makeWindowsUpdateSource = (options: HostedUpdateSourceOptions & {
     }
   }
   return {
-    source: yield* hostedUpdateSource(options, (archive, release) => verifier.verify(archive).pipe(
-      Effect.zipRight(store.prepare(archive, release, options.metadata.version)),
+    source: yield* hostedUpdateSource(options, (archive, release, stageOptions) => verifier.verify(archive).pipe(
+      Effect.zipRight(store.prepare(archive, release, options.metadata.version, stageOptions)),
       Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })),
     )),
     installer: PreparedUpdateInstaller.of({

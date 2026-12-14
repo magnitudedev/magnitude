@@ -49,8 +49,14 @@ export const makeContainerApplicationUpdate = (image: string) => Effect.gen(func
   const source = yield* ApplicationUpdateSource
   const workers = yield* Scope.fork(yield* Scope.Scope, ExecutionStrategy.sequential)
   const refused = new ApplicationUpdateFailed({ message: containerUpdateRefusal(image) })
-  const state = yield* SubscriptionRef.make<ApplicationUpdateState>({ transfer: { _tag: "Idle" }, check: { _tag: "Idle" },
-    preference: { _tag: "Unavailable", message: containerUpdateRefusal(image) } })
+  const state = yield* SubscriptionRef.make<ApplicationUpdateState>({
+    transfer: { _tag: "Idle" },
+    check: { _tag: "Idle" },
+    preference: { _tag: "Unavailable", message: containerUpdateRefusal(image) },
+    previousVersion: Option.none(),
+    availableVersions: Option.some({ _tag: "Idle" }),
+    downgradeMode: Option.some("Docker"),
+  })
   const gate = yield* Effect.makeSemaphore(1)
   const settle = (f: (current: ApplicationUpdateState) => ApplicationUpdateState) =>
     SubscriptionRef.update(state, current => current.transfer._tag === "Closed" ? current : f(current))
@@ -67,12 +73,30 @@ export const makeContainerApplicationUpdate = (image: string) => Effect.gen(func
       Effect.interruptible, Effect.forkIn(workers),
     )
   })).pipe(Effect.uninterruptible)
+  const refresh = gate.withPermits(1)(Effect.gen(function* () {
+    const current = yield* SubscriptionRef.get(state)
+    if (current.transfer._tag === "Closed" || !source.listVersions) return
+    const currentVersions = Option.getOrUndefined(current.availableVersions)
+    if (currentVersions?._tag === "Loading" || currentVersions?._tag === "Loaded") return
+    yield* SubscriptionRef.set(state, { ...current, availableVersions: Option.some({ _tag: "Loading" as const }) })
+    yield* source.listVersions.pipe(
+      Effect.flatMap(versions => settle(value => ({ ...value, availableVersions: Option.some({ _tag: "Loaded", versions }) }))),
+      Effect.catchAll(error => settle(value => ({ ...value, availableVersions: Option.some({ _tag: "Failed", message: error.message }) }))),
+      Effect.catchAllDefect(() => settle(value => ({ ...value, availableVersions: Option.some({ _tag: "Failed", message: "Could not load available versions." }) }))),
+      Effect.interruptible,
+      Effect.forkIn(workers),
+    )
+  })).pipe(Effect.uninterruptible)
   const close = SubscriptionRef.update(state, (current): ApplicationUpdateState => ({ ...current, transfer: { _tag: "Closed" } })).pipe(
     Effect.zipRight(Scope.close(workers, Exit.void)), Effect.uninterruptible)
   yield* Effect.addFinalizer(() => close)
   return ApplicationUpdate.of({
-    state: SubscriptionRef.get(state), changes: state.changes, check, close,
-    download: refused, discard: refused, setAutoDownload: () => refused, requireReady: refused,
+    state: SubscriptionRef.get(state), changes: state.changes, check, close, refresh,
+    download: refused, discard: refused, setAutoDownload: () => refused, setPinnedVersion: () => refused,
+    installVersion: version => new ApplicationUpdateFailed({
+      message: `Magnitude in a container is updated by its image, not in place. Pull the image (docker pull magnitudedev/magnitude:${version}) and recreate the container.`,
+    }),
+    requireReady: refused,
   })
 })
 

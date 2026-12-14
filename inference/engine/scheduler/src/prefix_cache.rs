@@ -15,19 +15,19 @@
 //! workload (measured by the owner, see
 //! [`PrefixCache::release_beyond_workload`]), and supplies victim identity:
 //! the entry worth least, never one in submitted use. An entry is worth the
-//! prefill its hits save ([`PrefixCache::held_steps`]): the tokens it holds
+//! prefill its hits save (`PrefixCache::worth`): the tokens it holds
 //! beyond the next shorter entry a hit would fall back to, times the chance a
 //! request hits it, estimated from this cache's own lookups. Every entry's
 //! marginal state is the same (`ResourcePlan::retained_entry_bytes`), so
 //! the least valuable entry is also the least valuable per byte. What an
 //! eviction releases is Seismic's charge, observed by the memory heap after
 //! the entry's state drops.
-use crate::workload::WorkloadRates;
 use magnitude_executor::ResourcePlan;
-use magnitude_family_contracts::{InputLayout, TokenId};
+use magnitude_family_contracts::{InputLayout, InputSpan, PromptCoordinates, TokenId};
 use magnitude_generation::{Generation, MethodCheckpoint, MethodChoice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub const MIN_PREFIX_HIT: usize = 64;
 
@@ -35,6 +35,73 @@ pub const MIN_PREFIX_HIT: usize = 64;
 /// position. A branch point costs a split prefill chunk and a retained
 /// recurrent bank; below this the recomputed prefill is cheaper.
 pub const MIN_BRANCH_GAIN: usize = 128;
+
+/// Break-even token thresholds for prefix cache hits and branch checkpoints,
+/// derived from measured restore/branch overhead and prefill throughput
+/// (`ceil(overhead_s * prefill_tokens_per_s)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixThresholds {
+    pub min_prefix_hit: usize,
+    pub min_branch_gain: usize,
+}
+
+impl PrefixThresholds {
+    pub const fn default_unmeasured() -> Self {
+        Self {
+            min_prefix_hit: MIN_PREFIX_HIT,
+            min_branch_gain: MIN_BRANCH_GAIN,
+        }
+    }
+
+    /// Compute exact break-even thresholds from measured checkpoint/restore
+    /// overhead seconds and prefill rate (tokens/s).
+    pub fn from_measured(
+        restore_overhead_s: f64,
+        branch_overhead_s: f64,
+        prefill_tokens_per_s: f64,
+    ) -> Self {
+        let to_tokens = |overhead_s: f64, fallback: usize| -> usize {
+            if overhead_s.is_finite()
+                && prefill_tokens_per_s.is_finite()
+                && overhead_s > 0.0
+                && prefill_tokens_per_s > 0.0
+            {
+                (overhead_s * prefill_tokens_per_s).ceil().max(1.0) as usize
+            } else {
+                fallback
+            }
+        };
+        let min_prefix_hit = to_tokens(restore_overhead_s, MIN_PREFIX_HIT);
+        let min_branch_gain = to_tokens(branch_overhead_s, MIN_BRANCH_GAIN).max(min_prefix_hit);
+        Self {
+            min_prefix_hit,
+            min_branch_gain,
+        }
+    }
+}
+
+impl Default for PrefixThresholds {
+    fn default() -> Self {
+        Self::default_unmeasured()
+    }
+}
+
+#[cfg(test)]
+mod m10_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_thresholds_derive_exact_breakeven_from_prefill_rate() {
+        // 2 ms restore, 5 ms branch overhead at 10,000 tok/s -> 20 and 50 tokens.
+        let fast = PrefixThresholds::from_measured(0.002, 0.005, 10_000.0);
+        assert_eq!(fast.min_prefix_hit, 20);
+        assert_eq!(fast.min_branch_gain, 50);
+        // Slow GPU (500 tok/s) -> 1 and 3 tokens.
+        let slow = PrefixThresholds::from_measured(0.002, 0.005, 500.0);
+        assert_eq!(slow.min_prefix_hit, 1);
+        assert_eq!(slow.min_branch_gain, 3);
+    }
+}
 
 /// Whether a request takes part in the prefix cache (`cache_prompt`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +114,55 @@ pub enum PrefixRetention {
     /// diverge (the boundary opening the last message): the request
     /// retains a state at each one, so a later request diverging there
     /// resumes from it instead of recomputing the shared prefix.
-    Retain { cache_points: Vec<usize> },
+    /// `user_branch`, when set, marks the opening boundary of the latest
+    /// user turn so multi-step tool loops keep that pre-loop fallback
+    /// checkpoint spared within the conversation checkpoint budget.
+    /// `partition`, when set, confines the request's sharing to requests of
+    /// the same partition: it resumes from, waits on, and plans branch points
+    /// with no other. Unpartitioned requests share with each other alone.
+    Retain {
+        cache_points: Vec<usize>,
+        #[serde(default)]
+        user_branch: Option<usize>,
+        #[serde(default)]
+        partition: Option<String>,
+    },
+}
+
+/// Capability of a retained execution state to fork at or before its endpoint.
+pub trait PrefixState {
+    /// Deepest row `<= bound` at which this state can be forked.
+    /// Endpoint matches (`bound >= endpoint`) return `Some(endpoint)`.
+    /// Interior forks (`bound < endpoint`) return `Some(pos)` only when the
+    /// underlying state supports zero-copy interior truncation at `pos`, or
+    /// `None` when the state is endpoint-only (e.g. recurrent/hybrid models
+    /// or drafter-coupled states).
+    fn forkable_at(&self, bound: usize) -> Option<usize>;
+}
+
+impl PrefixState for magnitude_executor::ResumeState {
+    fn forkable_at(&self, bound: usize) -> Option<usize> {
+        magnitude_executor::ResumeState::forkable_at(self, bound)
+    }
+}
+
+impl<T: PrefixState> PrefixState for std::rc::Rc<T> {
+    fn forkable_at(&self, bound: usize) -> Option<usize> {
+        (**self).forkable_at(bound)
+    }
+}
+
+impl PrefixState for magnitude_state::MeshCheckpoint {
+    fn forkable_at(&self, bound: usize) -> Option<usize> {
+        let end = self.position();
+        if bound >= end {
+            return Some(end);
+        }
+        if bound == 0 {
+            return None;
+        }
+        self.can_fork_interior_at(bound).then_some(bound)
+    }
 }
 
 /// The most entries the cache holds, and the state the memory plan charges
@@ -79,37 +194,79 @@ impl PrefixCacheCapacity {
     }
 }
 
+/// The exact numerical prefix identity of a retained state: its tokens,
+/// 3-axis rotary coordinates, and every positioned conditioning span before
+/// the entry's boundary, within the partition that retained it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixKey {
+    partition: Option<Arc<str>>,
+    tokens: Vec<TokenId>,
+    coordinates: Vec<[i32; 3]>,
+    conditioning: Vec<InputSpan>,
+}
+
+impl PrefixKey {
+    pub fn position(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Whether `self` is an exact numerical prefix of `longer`.
+    fn is_prefix_of(&self, longer: &Self) -> bool {
+        #[cfg(test)]
+        PREFIX_KEY_COMPARISONS.with(|c| c.set(c.get() + 1));
+        let position = self.tokens.len();
+        self.partition == longer.partition
+            && longer.tokens.starts_with(&self.tokens)
+            && longer.coordinates.starts_with(&self.coordinates)
+            && longer
+                .conditioning
+                .iter()
+                .take_while(|span| span.start < position)
+                .eq(self.conditioning.iter())
+    }
+}
+
 /// A request's input path: its prompt, then its accepted output, with the
-/// media identities its layout conditions on, and the method it generates
-/// under. Derived from the generation that owns them, never stored.
+/// numerical rotary coordinates and positioned media conditioning spans owned
+/// by its prepared input, the method it generates under, and the partition it
+/// shares prefixes within. Derived from the generation that owns them, never
+/// stored.
 #[derive(Clone, Copy)]
 pub struct PrefixPath<'a> {
+    partition: Option<&'a Arc<str>>,
     prompt: &'a [TokenId],
     generated: &'a [TokenId],
     layout: &'a InputLayout,
+    coordinates: &'a PromptCoordinates,
     method: MethodChoice,
 }
 
 impl<'a> PrefixPath<'a> {
     pub fn new(
+        partition: Option<&'a Arc<str>>,
         prompt: &'a [TokenId],
         generated: &'a [TokenId],
         layout: &'a InputLayout,
+        coordinates: &'a PromptCoordinates,
         method: MethodChoice,
     ) -> Self {
         Self {
+            partition,
             prompt,
             generated,
             layout,
+            coordinates,
             method,
         }
     }
 
     pub fn of(generation: &'a Generation) -> Self {
         Self::new(
+            generation.prefix_partition(),
             generation.prompt(),
             generation.generated(),
             generation.layout(),
+            generation.coordinates(),
             generation.method_choice(),
         )
     }
@@ -122,57 +279,124 @@ impl<'a> PrefixPath<'a> {
         self.prompt.iter().chain(self.generated)
     }
 
+    fn coordinates(&self) -> impl Iterator<Item = [i32; 3]> + 'a {
+        let len = self.len();
+        let coords = self.coordinates;
+        (0..len).map(move |index| {
+            coords
+                .coordinate_at(index)
+                .expect("generation path position lies within logical coordinate range")
+        })
+    }
+
     /// Whether `position` is a legal resume point: at most the path length
     /// and not inside an indivisible media span.
     pub fn exact_boundary(&self, position: usize) -> bool {
         position <= self.len() && self.layout.boundary(position)
     }
 
-    /// The media identities conditioned before an exact boundary.
-    fn conditioning_at(&self, position: usize) -> impl Iterator<Item = &'a str> {
+    /// The positioned conditioning spans before an exact boundary.
+    fn conditioning_at(&self, position: usize) -> impl Iterator<Item = &'a InputSpan> {
         self.layout
             .spans()
             .iter()
             .take_while(move |span| span.start < position)
-            .map(|span| span.identity.as_str())
     }
 
-    /// The deepest exact boundary of this path up to which a held path (its
-    /// tokens and the media identities conditioned on them) is the same
-    /// input. Image content is part of the identity: equal placeholder tokens
-    /// with different media diverge at the image.
-    pub fn shared_boundary(&self, tokens: &[TokenId], conditioning: &[String]) -> usize {
-        self.shared(tokens.iter(), conditioning.iter().map(String::as_str))
+    /// Snapshot the exact numerical prefix identity ending at `position`.
+    fn key(&self, position: usize) -> PrefixKey {
+        PrefixKey {
+            partition: self.partition.cloned(),
+            tokens: self.tokens().take(position).copied().collect(),
+            coordinates: self.coordinates().take(position).collect(),
+            conditioning: self.conditioning_at(position).cloned().collect(),
+        }
+    }
+
+    /// The deepest exact boundary of this path up to which a retained prefix
+    /// key (its tokens, rotary coordinates, and positioned conditioning spans)
+    /// is the exact same numerical input, or zero in another partition.
+    pub fn shared_boundary(&self, key: &PrefixKey) -> usize {
+        self.shared(
+            key.partition.as_ref(),
+            key.tokens.iter(),
+            key.coordinates.iter().copied(),
+            &key.conditioning,
+            |position| {
+                !key.conditioning.iter().any(|span| {
+                    span.boundaries == magnitude_family_contracts::BoundaryRule::Indivisible
+                        && span.start < position
+                        && position < span.end
+                })
+            },
+        )
     }
 
     /// [`Self::shared_boundary`] with a live request's prompt, the part of
     /// its path it can cache at a branch point.
     pub fn shared_with_prompt_of(&self, live: PrefixPath) -> usize {
         self.shared(
+            live.partition,
             live.prompt.iter(),
-            live.layout.spans().iter().map(|span| span.identity.as_str()),
+            live.coordinates.coordinates().iter().copied(),
+            live.layout.spans(),
+            |position| live.layout.boundary(position),
         )
     }
 
     fn shared<'b>(
         &self,
+        other_partition: Option<&Arc<str>>,
         tokens: impl Iterator<Item = &'b TokenId>,
-        conditioning: impl Iterator<Item = &'b str> + Clone,
+        coordinates: impl Iterator<Item = [i32; 3]>,
+        other_spans: &[InputSpan],
+        other_boundary: impl Fn(usize) -> bool,
     ) -> usize {
+        #[cfg(test)]
+        PREFIX_SHARED_CALLS.with(|c| c.set(c.get() + 1));
+        // Lookup, branch planning and a live peer's in-flight prefill read the
+        // shared prefix from here; retention's deduplication (key equality)
+        // and valuation (`PrefixKey::is_prefix_of`) compare the partition
+        // themselves.
+        if self.partition != other_partition {
+            return 0;
+        }
+        // Conditioning spans are ordered by `start`, so `conditioning_at(p) ==
+        // other_conditioning(p)` holds iff `p <= cond_limit`, where `cond_limit`
+        // is the start of the first diverging span (or unbounded when identical).
+        let mut cond_limit = usize::MAX;
+        let mut left_spans = self.layout.spans().iter();
+        let mut right_spans = other_spans.iter();
+        loop {
+            match (left_spans.next(), right_spans.next()) {
+                (Some(left), Some(right)) if left == right => {}
+                (Some(left), Some(right)) => {
+                    cond_limit = left.start.min(right.start);
+                    break;
+                }
+                (Some(left), None) => {
+                    cond_limit = left.start;
+                    break;
+                }
+                (None, Some(right)) => {
+                    cond_limit = right.start;
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
         let common = self
             .tokens()
-            .zip(tokens)
-            .take_while(|(left, right)| left == right)
+            .zip(self.coordinates())
+            .zip(tokens.zip(coordinates))
+            .take(cond_limit)
+            .take_while(|((left_tok, left_coord), (right_tok, right_coord))| {
+                left_tok == right_tok && left_coord == right_coord
+            })
             .count();
         (0..=common)
             .rev()
-            .find(|&position| {
-                self.exact_boundary(position) && {
-                    let mut held = conditioning.clone();
-                    self.conditioning_at(position)
-                        .all(|own| held.next().is_some_and(|held| held == own))
-                }
-            })
+            .find(|&position| self.exact_boundary(position) && other_boundary(position))
             .unwrap_or(0)
     }
 }
@@ -182,9 +406,13 @@ impl<'a> PrefixPath<'a> {
 pub enum CachePoint {
     /// A planned branch point or declared cache point inside the prompt.
     Branch,
+    /// The opening boundary of the latest user turn, spared across
+    /// multi-step tool loops within the conversation checkpoint budget.
+    UserBranch,
     /// The prompt one row before its end.
     PromptBoundary,
-    /// A finished request's whole path.
+    /// A finished request's whole path, or a cancelled one's as far as its
+    /// state was computed: the conversation's latest state.
     Terminal,
 }
 
@@ -206,19 +434,53 @@ impl PrefixHit {
     }
 }
 
+/// Result of [`PrefixCache::retain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainOutcome {
+    /// The cache is disabled or full of submitted entries; nothing was cached.
+    Skipped,
+    /// An identical subsuming entry was already cached and its recency was refreshed.
+    Refreshed(u64),
+    /// A new entry was inserted with this identity.
+    Inserted(u64),
+}
+
+impl RetainOutcome {
+    pub const fn inserted(self) -> bool {
+        matches!(self, Self::Inserted(_))
+    }
+
+    pub const fn id(self) -> Option<u64> {
+        match self {
+            Self::Skipped => None,
+            Self::Refreshed(id) | Self::Inserted(id) => Some(id),
+        }
+    }
+}
+
 pub struct CachedPrefix<S> {
     id: u64,
     point: CachePoint,
     state: S,
     method: MethodCheckpoint,
-    tokens: Vec<TokenId>,
-    conditioning: Vec<String>,
+    key: PrefixKey,
+    /// Entry ID of the deepest shorter prefix entry under the same method at
+    /// depth >= [`MIN_PREFIX_HIT`] that a hit on this path would fall back to.
+    fallback_id: Option<u64>,
+    /// Cached tokens this entry saves beyond its fallback entry. Maintained on
+    /// every insertion and removal in [`PrefixCache::entries`].
+    saved_tokens: usize,
     last_use: u64,
     submitted: usize,
     /// The cache's lookups when the entry was retained, and the lookups
     /// since that hit it: what its hit chance is estimated from.
     lookups_at_retain: u64,
     hits: u64,
+    /// Set when a failed request invalidated this entry while another flight
+    /// still held a submitted reference (`submitted > 0`). Tainted entries are
+    /// invisible to lookups/checkpoints and removed as soon as `submitted`
+    /// reaches zero.
+    tainted: bool,
 }
 
 impl<S> CachedPrefix<S> {
@@ -231,7 +493,7 @@ impl<S> CachedPrefix<S> {
     }
 
     pub fn position(&self) -> usize {
-        self.tokens.len()
+        self.key.position()
     }
 }
 
@@ -240,31 +502,42 @@ impl<S> CachedPrefix<S> {
 /// generation restores the owned method checkpoint.
 pub struct PrefixCache<S> {
     capacity: PrefixCacheCapacity,
+    thresholds: PrefixThresholds,
     clock: u64,
     next_id: u64,
     /// Every lookup the cache answered, hit or miss.
     lookups: u64,
     entries: Vec<CachedPrefix<S>>,
-}
-
-/// A cached entry as the memory heap prices it: its marginal state and the
-/// serving seconds a second its hits save.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PrefixStep {
-    pub id: u64,
-    pub bytes: u64,
-    pub seconds_per_second: f64,
+    /// Cached IDs of [`Self::conversation_checkpoints`] (at most 3),
+    /// recomputed only on `push_entry`, `remove_entry`, and `evict_all`.
+    checkpoints: [u64; 3],
+    checkpoints_len: usize,
 }
 
 impl<S> PrefixCache<S> {
     pub const fn new(capacity: PrefixCacheCapacity) -> Self {
+        Self::with_thresholds(capacity, PrefixThresholds::default_unmeasured())
+    }
+
+    pub const fn with_thresholds(capacity: PrefixCacheCapacity, thresholds: PrefixThresholds) -> Self {
         Self {
             capacity,
+            thresholds,
             clock: 0,
             next_id: 1,
             lookups: 0,
             entries: Vec::new(),
+            checkpoints: [0; 3],
+            checkpoints_len: 0,
         }
+    }
+
+    pub const fn thresholds(&self) -> PrefixThresholds {
+        self.thresholds
+    }
+
+    pub fn set_thresholds(&mut self, thresholds: PrefixThresholds) {
+        self.thresholds = thresholds;
     }
 
     pub const fn max_entries(&self) -> usize {
@@ -279,31 +552,31 @@ impl<S> PrefixCache<S> {
         self.entries.len()
     }
 
-    /// Every cached state, for a census of the holdings they pin.
-    pub fn states(&self) -> impl Iterator<Item = &S> {
-        self.entries.iter().map(|entry| &entry.state)
-    }
-
     pub fn entry(&self, hit: PrefixHit) -> Result<&CachedPrefix<S>, String> {
         self.entries
             .iter()
             .find(|entry| entry.id == hit.id)
             .ok_or_else(|| "prefix hit is no longer cached".to_owned())
     }
+}
 
-    /// The deepest entry whose path is a prefix of `path`, retained under
-    /// the method `path` generates under (a request drafting without media
-    /// and one generating plainly beside it never share a drafter history).
-    /// Entries in
-    /// submitted use are hits too: every hit forks shared claims. Only
-    /// entries below position `bound` qualify: a resumed request must still
-    /// compute the row it samples from.
+impl<S: PrefixState> PrefixCache<S> {
+    /// The deepest entry whose path shares a forkable prefix with `path`,
+    /// retained under the method `path` generates under (a request drafting
+    /// without media and one generating plainly beside it never share a
+    /// drafter history), whose drafter entered no successor of its rows but
+    /// `path`'s own (`MethodCheckpoint::resumes`). For pure causal KV models
+    /// running `Plain`, an entry deeper than the LCP may also be forked at
+    /// the deepest interior boundary `<= LCP` its state supports
+    /// (`PrefixState::forkable_at`). Entries in submitted use are hits too:
+    /// every hit forks shared claims. Only positions below `bound` qualify:
+    /// a resumed request must still compute the row it samples from.
     pub fn lookup(&mut self, path: PrefixPath, bound: usize) -> Result<Option<PrefixHit>, String> {
         self.lookups = self
             .lookups
             .checked_add(1)
             .ok_or("prefix cache lookup count exhausted")?;
-        let Some(index) = self.best(path, bound) else {
+        let Some((index, position)) = self.best(path, bound) else {
             return Ok(None);
         };
         let last_use = self.tick()?;
@@ -312,15 +585,22 @@ impl<S> PrefixCache<S> {
         entry.hits += 1;
         Ok(Some(PrefixHit {
             id: entry.id,
-            position: entry.position(),
+            position,
         }))
+    }
+
+    /// Non-mutating lookup returning the best cached entry and resume position
+    /// that [`Self::lookup`] would choose, without incrementing `lookups`/`hits`
+    /// or refreshing LRU `last_use`.
+    pub fn peek(&self, path: PrefixPath, bound: usize) -> Option<(&CachedPrefix<S>, usize)> {
+        let (index, position) = self.best(path, bound)?;
+        Some((&self.entries[index], position))
     }
 
     /// The position [`Self::lookup`] would resume `path` at, or zero,
     /// without counting as a use.
     pub fn deepest(&self, path: PrefixPath, bound: usize) -> usize {
-        self.best(path, bound)
-            .map_or(0, |index| self.entries[index].position())
+        self.best(path, bound).map_or(0, |(_, position)| position)
     }
 
     /// The entries a live request holds the rows of: the one it resumed
@@ -331,49 +611,100 @@ impl<S> PrefixCache<S> {
     /// from, and the deepest is where the request's own continuation (a
     /// conversation's next turn) resumes.
     pub fn held(&self, source: Option<u64>, path: PrefixPath, resident: usize) -> impl Iterator<Item = u64> {
-        let deepest = self.best(path, resident + 1).map(|index| self.entries[index].id);
+        let deepest = self.best(path, resident + 1).map(|(index, _)| self.entries[index].id);
         source.into_iter().chain(deepest)
     }
 
-    fn best(&self, path: PrefixPath, bound: usize) -> Option<usize> {
+    fn best(&self, path: PrefixPath, bound: usize) -> Option<(usize, usize)> {
+        let Some(limit) = bound.checked_sub(1) else {
+            return None;
+        };
+        let min_hit = self.thresholds.min_prefix_hit;
         let mut best: Option<(usize, usize, u64)> = None;
         for (index, entry) in self.entries.iter().enumerate() {
-            let position = entry.position();
-            if position < MIN_PREFIX_HIT
-                || position >= bound
-                || !entry.method.resumes(path.method)
-                || path.shared_boundary(&entry.tokens, &entry.conditioning) != position
-            {
+            if entry.tainted {
                 continue;
             }
+            let entry_pos = entry.position();
+            if entry_pos < min_hit {
+                continue;
+            }
+            if let Some((_, best_position, best_last_use)) = best {
+                if entry_pos < best_position
+                    || (entry_pos == best_position && entry.last_use <= best_last_use)
+                {
+                    continue;
+                }
+            }
+            let lcp = path.shared_boundary(&entry.key);
+            let max_pos = lcp.min(limit);
+            if max_pos < min_hit {
+                continue;
+            }
+            let position = if entry_pos <= max_pos {
+                if !entry
+                    .method
+                    .resumes(path.method, entry_pos, path.tokens().nth(entry_pos).copied())
+                {
+                    continue;
+                }
+                entry_pos
+            } else {
+                // Interior LCP fork: strictly Plain target-only states whose
+                // retained KV/window history supports truncation to `max_pos`.
+                // Never clone/relabel a deeper MTP/DFlash checkpoint as Plain.
+                if path.method != MethodChoice::Plain || entry.method != MethodCheckpoint::Plain {
+                    continue;
+                }
+                let Some(fork_pos) = entry.state.forkable_at(max_pos) else {
+                    continue;
+                };
+                if fork_pos < min_hit || fork_pos > max_pos || !path.exact_boundary(fork_pos)
+                {
+                    continue;
+                }
+                fork_pos
+            };
             if best.is_none_or(|(_, best_position, last_use)| {
                 position > best_position || (position == best_position && entry.last_use > last_use)
             }) {
                 best = Some((index, position, entry.last_use));
             }
         }
-        best.map(|(index, _, _)| index)
+        best.map(|(index, position, _)| (index, position))
     }
 
     /// Whether an entry ends exactly at `position` on `path`, without
     /// counting as a use.
     pub fn holds(&self, path: PrefixPath, position: usize) -> bool {
-        self.best(path, position + 1)
-            .is_some_and(|index| self.entries[index].position() == position)
+        self.entries.iter().any(|entry| {
+            !entry.tainted
+                && entry.position() == position
+                && entry.key.partition.as_ref() == path.partition
+                && entry
+                    .method
+                    .resumes(path.method, position, path.tokens().nth(position).copied())
+                && path.shared_boundary(&entry.key) == position
+        })
     }
+}
+
+impl<S> PrefixCache<S> {
 
     /// The deepest boundary to which `path` shares any cached path, whether
     /// or not an entry ends there.
     pub fn shared_boundary(&self, path: PrefixPath) -> usize {
         self.entries
             .iter()
-            .map(|entry| path.shared_boundary(&entry.tokens, &entry.conditioning))
+            .filter(|entry| !entry.tainted)
+            .map(|entry| path.shared_boundary(&entry.key))
             .max()
             .unwrap_or(0)
     }
 
     /// Cache `state` as the prefix of `path` ending at `position`, an exact
-    /// boundary. An identical path already cached is refreshed instead.
+    /// boundary. An identical path already cached with a subsuming method
+    /// compatibility key is refreshed instead.
     /// Least-recently-used entries without submitted uses are evicted until
     /// the entry count fits its bound; returns whether the state was cached.
     pub fn retain(
@@ -383,30 +714,32 @@ impl<S> PrefixCache<S> {
         point: CachePoint,
         state: S,
         method: MethodCheckpoint,
-    ) -> Result<bool, String> {
+    ) -> Result<RetainOutcome, String> {
         if position == 0 || !path.exact_boundary(position) {
             return Err("a cached prefix must end at an exact boundary of its path".into());
         }
         if self.capacity.max_entries == 0 {
-            return Ok(false);
+            return Ok(RetainOutcome::Skipped);
         }
-        let tokens = path.tokens().take(position).copied().collect::<Vec<_>>();
-        let conditioning = path
-            .conditioning_at(position)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let key = path.key(position);
+        let compatibility = method.compatibility();
         if let Some(existing) = self
             .entries
             .iter()
             .position(|entry| {
-                entry.tokens == tokens
-                    && entry.conditioning == conditioning
-                    && std::mem::discriminant(&entry.method) == std::mem::discriminant(&method)
+                !entry.tainted
+                    && entry.key == key
+                    && entry.method.compatibility().subsumes(compatibility)
             })
         {
             let last_use = self.tick()?;
+            let existing_id = self.entries[existing].id;
             self.entries[existing].last_use = last_use;
-            return Ok(false);
+            if point == CachePoint::UserBranch && self.entries[existing].point == CachePoint::Branch {
+                self.entries[existing].point = CachePoint::UserBranch;
+                self.refresh_checkpoints();
+            }
+            return Ok(RetainOutcome::Refreshed(existing_id));
         }
         let last_use = self.tick()?;
         let id = self.next_id;
@@ -414,25 +747,29 @@ impl<S> PrefixCache<S> {
             .next_id
             .checked_add(1)
             .ok_or("prefix cache entry identity exhausted")?;
-        self.entries.push(CachedPrefix {
+        self.push_entry(CachedPrefix {
             id,
             point,
             state,
             method,
-            tokens,
-            conditioning,
+            key,
+            fallback_id: None,
+            saved_tokens: 0,
             last_use,
             submitted: 0,
             lookups_at_retain: self.lookups,
             hits: 0,
+            tainted: false,
         });
         while self.entries.len() > self.capacity.max_entries {
             if !self.evict_one_except(id) {
-                self.entries.retain(|entry| entry.id != id);
-                return Ok(false);
+                if let Some(index) = self.entries.iter().position(|entry| entry.id == id) {
+                    self.remove_entry(index);
+                }
+                return Ok(RetainOutcome::Skipped);
             }
         }
-        Ok(true)
+        Ok(RetainOutcome::Inserted(id))
     }
 
     pub fn begin_submitted(&mut self, id: u64) -> Result<(), String> {
@@ -457,42 +794,68 @@ impl<S> PrefixCache<S> {
     }
 
     pub fn end_submitted(&mut self, id: u64) -> Result<(), String> {
-        let entry = self
+        let index = self
             .entries
-            .iter_mut()
-            .find(|entry| entry.id == id)
+            .iter()
+            .position(|entry| entry.id == id)
             .ok_or("prefix cache entry is no longer cached")?;
+        let entry = &mut self.entries[index];
         entry.submitted = entry
             .submitted
             .checked_sub(1)
             .ok_or("prefix cache entry has no outstanding submitted use")?;
+        if entry.submitted == 0 && entry.tainted {
+            self.remove_entry(index);
+        }
         Ok(())
     }
 
-    /// Capacity-ladder rung zero: drop the entry worth least without
-    /// submitted uses, preferring one no live request holds (`held`, see
-    /// [`Self::held`]): such an entry's rows are the holders' own, so
-    /// dropping it releases only its bank and loses the prefix they resume
-    /// from. Returns whether an entry was eligible; the heap observes what
-    /// the drop released.
+    /// Invalidate cached entry `id` after a request that produced or resumed
+    /// from it failed (for example, non-finite sampling). Unsubmitted entries
+    /// are removed immediately; entries with an active flight are marked
+    /// tainted so they become invisible immediately and are removed as soon as
+    /// `end_submitted` releases the last flight.
+    pub fn invalidate(&mut self, id: u64) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        if self.entries[index].submitted == 0 {
+            self.remove_entry(index);
+        } else if !self.entries[index].tainted {
+            self.entries[index].tainted = true;
+            self.refresh_checkpoints();
+        }
+        true
+    }
+
+    /// The entry worth least without submitted uses ([`Self::worth`]): the
+    /// prefill tokens a hit on it saves and its hits since it was retained,
+    /// what the ledger values the prefixes' cache by, since it is the entry
+    /// their holder evicts first ([`Self::evict_one`]). None with no such
+    /// entry.
+    pub fn least_value(&self) -> Option<(u64, u64)> {
+        self.victim(|_| true)
+            .map(|index| (self.entries[index].saved_tokens as u64, self.entries[index].hits))
+    }
+
+    /// Expected prefill tokens saved on the next lookup by the least-valuable
+    /// retained entry ([`Self::worth`]): decays unhit entries as subsequent
+    /// lookups miss them so stale prefixes yield to `CacheKind::Bank`.
+    pub fn least_expected_tokens(&self) -> Option<f64> {
+        self.victim(|_| true).map(|index| self.worth(index))
+    }
+
+    /// The ledger took the retained prefixes' cache: drop the entry worth
+    /// least without submitted uses, preferring one no live request holds
+    /// (`held`, see [`Self::held`]): such an entry's rows are the holders'
+    /// own, so dropping it releases only its bank and loses the prefix they
+    /// resume from. Returns whether an entry was eligible; the slabs settle
+    /// with what the drop released.
     pub fn evict_one(&mut self, held: &BTreeSet<u64>) -> bool {
         let unused = self.victim(|entry| !held.contains(&entry.id));
         match unused.or_else(|| self.victim(|_| true)) {
             Some(index) => {
-                self.entries.remove(index);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Drop the entry `id` a settle of the memory heap released
-    /// ([`Self::held_steps`]): whether it was still cached without
-    /// submitted uses.
-    pub fn evict(&mut self, id: u64) -> bool {
-        match self.entries.iter().position(|entry| entry.id == id && entry.submitted == 0) {
-            Some(index) => {
-                self.entries.remove(index);
+                self.remove_entry(index);
                 true
             }
             None => false,
@@ -507,16 +870,12 @@ impl<S> PrefixCache<S> {
     /// the plan charges the latest
     /// conversation (see [`Self::conversation_checkpoints`]). Returns how
     /// many entries were dropped.
-    pub fn release_beyond_workload<E>(
-        &mut self,
-        held: &BTreeSet<u64>,
-        mut occupied: impl FnMut(&Self) -> Result<u64, E>,
-    ) -> Result<usize, E> {
+    pub fn release_beyond_workload(&mut self, held: &BTreeSet<u64>, occupied: impl Fn() -> u64) -> usize {
         let mut released = 0;
-        while occupied(self)? > self.capacity.workload_state_bytes && self.release_unspared(held) {
+        while occupied() > self.capacity.workload_state_bytes && self.release_unspared(held) {
             released += 1;
         }
-        Ok(released)
+        released
     }
 
     /// Whether an entry beyond the latest conversation's checkpoints, in no
@@ -537,7 +896,7 @@ impl<S> PrefixCache<S> {
         let Some(index) = self.unspared(held) else {
             return false;
         };
-        self.entries.remove(index);
+        self.remove_entry(index);
         true
     }
 
@@ -560,7 +919,7 @@ impl<S> PrefixCache<S> {
 
     /// The prefill tokens entry `index` saves a request, in expectation:
     /// the tokens it holds beyond the deepest shorter entry on its path that
-    /// a hit would fall back to ([`Self::saved_tokens`]), times its chance of
+    /// a hit would fall back to (`entry.saved_tokens`), times its chance of
     /// a hit per lookup. The chance is Laplace's estimate from the lookups
     /// since it was retained, `(hits + 1) / (lookups + 2)`: an entry no
     /// lookup has seen yet is as likely hit as not, and each lookup that
@@ -569,109 +928,167 @@ impl<S> PrefixCache<S> {
         let entry = &self.entries[index];
         let lookups = self.lookups - entry.lookups_at_retain;
         let chance = (entry.hits + 1) as f64 / (lookups + 2) as f64;
-        self.saved_tokens(index) as f64 * chance
+        entry.saved_tokens as f64 * chance
     }
 
-    /// The tokens entry `index` holds beyond the deepest other entry a hit
-    /// on its path would resume from instead: one retained under the same
-    /// method, at least [`MIN_PREFIX_HIT`] deep, whose path is a prefix of
-    /// its own.
-    fn saved_tokens(&self, index: usize) -> usize {
-        let entry = &self.entries[index];
-        let fallback = self
-            .entries
-            .iter()
-            .filter(|other| {
-                other.id != entry.id
-                    && other.position() >= MIN_PREFIX_HIT
-                    && other.position() < entry.position()
-                    && std::mem::discriminant(&other.method) == std::mem::discriminant(&entry.method)
-                    && entry.tokens.starts_with(&other.tokens)
-                    && entry.conditioning.starts_with(&other.conditioning)
-            })
-            .map(CachedPrefix::position)
-            .max()
-            .unwrap_or(0);
-        entry.position() - fallback
+    /// Compute the fallback entry ID and exact tokens `target` holds beyond
+    /// the deepest other entry in `entries` a hit on its path would resume
+    /// from instead: one retained under the same method, at least
+    /// [`MIN_PREFIX_HIT`] deep, whose path is a prefix of its own.
+    fn compute_fallback(entries: &[CachedPrefix<S>], target: &CachedPrefix<S>, min_hit: usize) -> (Option<u64>, usize) {
+        let target_pos = target.position();
+        let target_method = std::mem::discriminant(&target.method);
+        let mut best_id = None;
+        let mut best_pos = 0usize;
+        for other in entries {
+            let pos = other.position();
+            if other.id == target.id
+                || pos < min_hit
+                || pos >= target_pos
+                || pos <= best_pos
+                || std::mem::discriminant(&other.method) != target_method
+            {
+                continue;
+            }
+            if other.key.is_prefix_of(&target.key) {
+                best_id = Some(other.id);
+                best_pos = pos;
+            }
+        }
+        (best_id, target_pos - best_pos)
     }
 
-    /// Every entry without submitted uses that no live request holds
-    /// (`held`: dropping one of those releases only its bank, its rows
-    /// being the holders') as the memory heap prices it, the least
-    /// valuable first: each holds `entry_bytes` of marginal state
-    /// (`ResourcePlan::retained_entry_bytes`), and saves its expected
-    /// tokens ([`Self::worth`]) at the load's prefill rate on each of its
-    /// requests.
-    pub fn held_steps(&self, entry_bytes: u64, rates: &WorkloadRates, held: &BTreeSet<u64>) -> Vec<PrefixStep> {
-        // Prefill seconds a token, times requests a second: what one token
-        // saved per request is worth a second. A load that has timed no
-        // prefill yet (one without an expert bank meters from nothing)
-        // knows no prefill speed, and a token saves nothing known.
-        let token = match rates.prefill_tokens_per_s {
-            speed if speed > 0.0 => rates.requests_per_s / speed,
-            _ => 0.0,
-        };
-        let mut steps: Vec<(PrefixStep, u64)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.submitted == 0 && !held.contains(&entry.id))
-            .map(|(index, entry)| {
-                let step = PrefixStep {
-                    id: entry.id,
-                    bytes: entry_bytes,
-                    seconds_per_second: self.worth(index) * token,
-                };
-                (step, entry.last_use)
-            })
-            .collect();
-        steps.sort_by(|a, b| a.0.seconds_per_second.total_cmp(&b.0.seconds_per_second).then(a.1.cmp(&b.1)));
-        steps.into_iter().map(|(step, _)| step).collect()
+    /// Push `entry` into `self.entries`, initializing its fallback and
+    /// `saved_tokens` and tightening any deeper existing entries it becomes
+    /// the new fallback for.
+    fn push_entry(&mut self, mut entry: CachedPrefix<S>) {
+        let min_hit = self.thresholds.min_prefix_hit;
+        let (fallback_id, saved_tokens) = Self::compute_fallback(&self.entries, &entry, min_hit);
+        entry.fallback_id = fallback_id;
+        entry.saved_tokens = saved_tokens;
+        let new_pos = entry.position();
+        let new_id = entry.id;
+        if new_pos >= min_hit {
+            let new_method = std::mem::discriminant(&entry.method);
+            for existing in &mut self.entries {
+                let candidate = existing.position().saturating_sub(new_pos);
+                if existing.position() > new_pos
+                    && candidate < existing.saved_tokens
+                    && std::mem::discriminant(&existing.method) == new_method
+                    && entry.key.is_prefix_of(&existing.key)
+                {
+                    existing.saved_tokens = candidate;
+                    existing.fallback_id = Some(new_id);
+                }
+            }
+        }
+        self.entries.push(entry);
+        self.refresh_checkpoints();
+    }
+
+    /// Remove `self.entries[index]` and re-parent any remaining entry whose
+    /// `fallback_id` was the removed entry directly to its equal-key sibling
+    /// or its own fallback (zero prefix rescans because prefixes form a tree).
+    fn remove_entry(&mut self, index: usize) {
+        let min_hit = self.thresholds.min_prefix_hit;
+        let removed = self.entries.remove(index);
+        let removed_pos = removed.position();
+        if removed_pos >= min_hit {
+            let removed_method = std::mem::discriminant(&removed.method);
+            let removed_fallback_pos = removed_pos - removed.saved_tokens;
+            let sibling = self
+                .entries
+                .iter()
+                .find(|other| {
+                    other.position() == removed_pos
+                        && std::mem::discriminant(&other.method) == removed_method
+                        && other.key == removed.key
+                })
+                .map(|other| other.id);
+            for entry in &mut self.entries {
+                if entry.fallback_id == Some(removed.id) {
+                    if let Some(sibling_id) = sibling {
+                        entry.fallback_id = Some(sibling_id);
+                    } else {
+                        entry.fallback_id = removed.fallback_id;
+                        entry.saved_tokens = entry.position() - removed_fallback_pos;
+                    }
+                }
+            }
+        }
+        self.refresh_checkpoints();
     }
 
     /// The checkpoints the plan charges the most recently cached
     /// conversation: its latest finished turn, which its next turn extends;
     /// its latest prompt boundary, which a repeat of the prompt resumes from;
-    /// and the deepest branch point on the latest entry's path, where its
-    /// last turn began: a template that renders earlier replies anew once a
-    /// new user message arrives makes the next turn diverge there.
-    fn conversation_checkpoints(&self) -> Vec<u64> {
+    /// and the user-turn branch on the latest entry's path (falling back to
+    /// the deepest regular branch when no user-turn branch is marked), so
+    /// multi-step tool loops keep their pre-loop fallback checkpoint spared
+    /// within the conversation checkpoint budget.
+    fn conversation_checkpoints(&self) -> &[u64] {
+        &self.checkpoints[..self.checkpoints_len]
+    }
+
+    fn refresh_checkpoints(&mut self) {
         let latest = |point: CachePoint| {
             self.entries
                 .iter()
-                .filter(|entry| entry.point == point)
+                .filter(|entry| !entry.tainted && entry.point == point)
                 .max_by_key(|entry| entry.id)
         };
         let terminal = latest(CachePoint::Terminal);
         let boundary = latest(CachePoint::PromptBoundary);
-        let path = self.entries.iter().max_by_key(|entry| entry.id);
+        let path = self.entries.iter().filter(|entry| !entry.tainted).max_by_key(|entry| entry.id);
         let branch = path.and_then(|path| {
             self.entries
                 .iter()
                 .filter(|entry| {
-                    entry.point == CachePoint::Branch
-                        && path.tokens.starts_with(&entry.tokens)
-                        && path.conditioning.starts_with(&entry.conditioning)
+                    !entry.tainted
+                        && entry.point == CachePoint::UserBranch
+                        && entry.key.is_prefix_of(&path.key)
                 })
                 .max_by_key(|entry| (entry.position(), entry.id))
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .filter(|entry| {
+                            !entry.tainted
+                                && entry.point == CachePoint::Branch
+                                && entry.key.is_prefix_of(&path.key)
+                        })
+                        .max_by_key(|entry| (entry.position(), entry.id))
+                })
         });
-        [terminal, boundary, branch]
-            .into_iter()
-            .flatten()
-            .map(|entry| entry.id)
-            .collect()
+        let mut len = 0;
+        for entry in [terminal, boundary, branch].into_iter().flatten() {
+            self.checkpoints[len] = entry.id;
+            len += 1;
+        }
+        self.checkpoints_len = len;
     }
 
     /// Drop every entry without submitted uses.
     pub fn evict_all(&mut self) {
+        let before = self.entries.len();
         self.entries.retain(|entry| entry.submitted != 0);
+        if self.entries.len() != before {
+            let min_hit = self.thresholds.min_prefix_hit;
+            for i in 0..self.entries.len() {
+                let (fallback_id, saved_tokens) =
+                    Self::compute_fallback(&self.entries, &self.entries[i], min_hit);
+                self.entries[i].fallback_id = fallback_id;
+                self.entries[i].saved_tokens = saved_tokens;
+            }
+            self.refresh_checkpoints();
+        }
     }
 
     fn evict_one_except(&mut self, keep: u64) -> bool {
         let Some(index) = self.victim(|entry| entry.id != keep) else {
             return false;
         };
-        self.entries.remove(index);
+        self.remove_entry(index);
         true
     }
 
@@ -705,9 +1122,31 @@ mod tests {
     }
 
     /// A test state referencing abstract rows, like a resume state
-    /// referencing arena rows.
+    /// referencing arena rows. Endpoint-only by default (matching hybrid/SSM
+    /// or drafter-coupled states); tests exercising interior LCP fork wrap it
+    /// in [`ForkableRows`].
     #[derive(Debug, PartialEq, Eq)]
     struct Rows(BTreeSet<u32>);
+
+    impl PrefixState for Rows {
+        fn forkable_at(&self, _bound: usize) -> Option<usize> {
+            None
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ForkableRows {
+        rows: Rows,
+        /// Minimum row required to exist (0 for full causal KV; >0 simulates
+        /// a sliding window whose earlier rows were trimmed).
+        min_forkable: usize,
+    }
+
+    impl PrefixState for ForkableRows {
+        fn forkable_at(&self, bound: usize) -> Option<usize> {
+            (bound >= self.min_forkable && bound > 0).then_some(bound)
+        }
+    }
 
     impl Clone for Rows {
         fn clone(&self) -> Self {
@@ -746,11 +1185,13 @@ mod tests {
         REFERENCES.with_borrow(|references| references.get(&row).is_some_and(|count| *count > 0))
     }
 
-    /// An owned request path: prompt, accepted output and layout.
+    /// An owned request path: prompt, accepted output, layout, and numerical
+    /// prompt coordinates.
     struct Owned {
         prompt: Vec<TokenId>,
         generated: Vec<TokenId>,
         layout: InputLayout,
+        coordinates: PromptCoordinates,
     }
 
     impl Owned {
@@ -759,7 +1200,26 @@ mod tests {
         }
 
         fn under(&self, method: MethodChoice) -> PrefixPath<'_> {
-            PrefixPath::new(&self.prompt, &self.generated, &self.layout, method)
+            PrefixPath::new(
+                None,
+                &self.prompt,
+                &self.generated,
+                &self.layout,
+                &self.coordinates,
+                method,
+            )
+        }
+
+        /// [`Self::path`] within `partition`.
+        fn within<'a>(&'a self, partition: &'a Arc<str>) -> PrefixPath<'a> {
+            PrefixPath::new(
+                Some(partition),
+                &self.prompt,
+                &self.generated,
+                &self.layout,
+                &self.coordinates,
+                MethodChoice::Plain,
+            )
         }
     }
 
@@ -769,6 +1229,7 @@ mod tests {
             prompt: tokens.into_iter().map(TokenId).collect(),
             generated: Vec::new(),
             layout: InputLayout::new(count, vec![]).unwrap(),
+            coordinates: PromptCoordinates::linear(count).unwrap(),
         }
     }
 
@@ -791,6 +1252,7 @@ mod tests {
         cache
             .retain(owned.path(), position, CachePoint::Branch, state, MethodCheckpoint::Plain)
             .unwrap()
+            .inserted()
     }
 
     fn lookup_any(cache: &mut PrefixCache<Rows>, owned: &Owned) -> Option<PrefixHit> {
@@ -813,7 +1275,8 @@ mod tests {
             ] {
                 assert!(cache
                     .retain(owned.path(), position, point, state, MethodCheckpoint::Plain)
-                    .unwrap());
+                    .unwrap()
+                    .inserted());
             }
         };
         conversation(&mut cache, "a", 0);
@@ -922,12 +1385,23 @@ mod tests {
                 ],
             )
             .unwrap(),
+            coordinates: PromptCoordinates::linear(10).unwrap(),
         };
         let path = owned.path();
         assert_eq!(path.len(), 11);
         assert_eq!(path.conditioning_at(2).count(), 0);
-        assert_eq!(path.conditioning_at(3).collect::<Vec<_>>(), ["first"]);
-        assert_eq!(path.conditioning_at(11).collect::<Vec<_>>(), ["first", "second"]);
+        assert_eq!(
+            path.conditioning_at(3)
+                .map(|span| span.identity.as_str())
+                .collect::<Vec<_>>(),
+            ["first"]
+        );
+        assert_eq!(
+            path.conditioning_at(11)
+                .map(|span| span.identity.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
         assert!(!path.exact_boundary(8));
         assert!(path.exact_boundary(11));
         assert!(!path.exact_boundary(12));
@@ -1037,6 +1511,167 @@ mod tests {
         assert!(!cache.holds(text(260, "other").path(), 200));
     }
 
+    /// Two callers sending the same prompt under different partitions share
+    /// nothing: neither resumes from, holds, branches against, or values its
+    /// entries by the other's, and an identical path is cached once per
+    /// partition. Within a partition, and among unpartitioned requests,
+    /// sharing is unchanged.
+    #[test]
+    fn partitions_share_no_prefix_state() {
+        let mut cache = PrefixCache::new(capacity(8));
+        let (a, b): (Arc<str>, Arc<str>) = ("salt-a".into(), "salt-b".into());
+        let first = chat(200, 1, 260);
+        let point = CachePoint::Branch;
+        let plain = || MethodCheckpoint::Plain;
+        assert!(
+            cache
+                .retain(first.within(&a), 200, point, rows(0..200), plain())
+                .unwrap()
+                .inserted()
+        );
+        assert!(
+            cache
+                .retain(first.within(&a), 260, point, rows(0..260), plain())
+                .unwrap()
+                .inserted()
+        );
+
+        // The same prompt in another partition, and unpartitioned.
+        for path in [first.within(&b), first.path()] {
+            assert!(cache.lookup(path, usize::MAX).unwrap().is_none());
+            assert_eq!(cache.deepest(path, usize::MAX), 0);
+            assert!(!cache.holds(path, 200) && !cache.holds(path, 260));
+            assert_eq!(cache.shared_boundary(path), 0);
+            assert_eq!(path.shared_with_prompt_of(first.within(&a)), 0);
+            assert_eq!(first.within(&a).shared_with_prompt_of(path), 0);
+        }
+        // Its own partition resumes as before, and branches with a live peer.
+        let second = chat(200, 2, 250);
+        let hit = cache.lookup(second.within(&a), usize::MAX).unwrap();
+        assert_eq!(hit.map(PrefixHit::position), Some(200));
+        assert_eq!(
+            second.within(&a).shared_with_prompt_of(first.within(&a)),
+            200
+        );
+        // An equal salt held in another allocation is the same partition.
+        let again: Arc<str> = "salt-a".into();
+        assert_eq!(cache.deepest(first.within(&again), usize::MAX), 260);
+
+        // The identical path retains under `b` rather than refreshing `a`'s,
+        // and `a`'s shallower entry is no fallback in `b`'s valuation.
+        assert!(
+            cache
+                .retain(first.within(&b), 260, point, rows(1000..1260), plain())
+                .unwrap()
+                .inserted()
+        );
+        assert_eq!(cache.len(), 3);
+        let in_b = |entry: &&CachedPrefix<Rows>| entry.key.partition.as_ref() == Some(&b);
+        assert_eq!(cache.entries.iter().find(in_b).unwrap().saved_tokens, 260);
+        let hit = cache.lookup(first.within(&b), usize::MAX).unwrap();
+        assert_eq!(hit.map(PrefixHit::position), Some(260));
+        assert!(lookup_any(&mut cache, &first).is_none());
+
+        // Unpartitioned requests share with each other alone.
+        assert!(retain(&mut cache, &first, 200, rows(2000..2200)));
+        assert_eq!(lookup_any(&mut cache, &second).unwrap().position(), 200);
+        assert_eq!(second.path().shared_with_prompt_of(first.path()), 200);
+        assert_eq!(cache.deepest(second.within(&b), usize::MAX), 0);
+    }
+
+    /// On a long prompt cached under two partitions, an entry's fallback,
+    /// its re-parenting when the fallback is evicted, an interior fork of a
+    /// deeper entry, and a user-branch refresh each stay within the
+    /// entry's own partition, even past an identical path in another.
+    #[test]
+    fn partitions_stay_apart_in_fallbacks_forks_and_user_branches() {
+        let (a, b): (Arc<str>, Arc<str>) = ("salt-a".into(), "salt-b".into());
+        let long = text(4096, "long");
+        let forkable = || ForkableRows {
+            rows: rows(0..1),
+            min_forkable: 0,
+        };
+        let mut cache: PrefixCache<ForkableRows> = PrefixCache::new(capacity(16));
+        let mut keep = |path, position, point| {
+            cache
+                .retain(path, position, point, forkable(), MethodCheckpoint::Plain)
+                .unwrap()
+        };
+        for position in [64, 1024, 4096] {
+            assert!(keep(long.within(&a), position, CachePoint::Branch).inserted());
+        }
+        // Inserted after `a`'s deeper entry: no `a` entry takes it as fallback.
+        assert!(keep(long.within(&b), 1024, CachePoint::Branch).inserted());
+        let find = |cache: &PrefixCache<ForkableRows>, partition: &Arc<str>, position| {
+            let entry = cache.entries.iter().find(|entry| {
+                entry.key.partition.as_ref() == Some(partition) && entry.position() == position
+            });
+            let entry = entry.expect("an entry at that position");
+            (entry.id, entry.fallback_id, entry.saved_tokens)
+        };
+        let (a_64, ..) = find(&cache, &a, 64);
+        let (a_1024, ..) = find(&cache, &a, 1024);
+        assert_eq!(find(&cache, &a, 4096).1, Some(a_1024));
+        assert_eq!(find(&cache, &b, 1024).1, None);
+        assert_eq!(find(&cache, &b, 1024).2, 1024);
+
+        // Evicting `a`'s 1024 re-parents its 4096 to `a`'s 64, not to `b`'s
+        // entry at the same tokens.
+        let index = cache
+            .entries
+            .iter()
+            .position(|entry| entry.id == a_1024)
+            .unwrap();
+        cache.remove_entry(index);
+        assert_eq!(find(&cache, &a, 4096).1, Some(a_64));
+        assert_eq!(find(&cache, &a, 4096).2, 4096 - 64);
+        for entry in &cache.entries {
+            let (fallback_id, saved_tokens) = PrefixCache::compute_fallback(&cache.entries, entry, cache.thresholds().min_prefix_hit);
+            assert_eq!(
+                (entry.fallback_id, entry.saved_tokens),
+                (fallback_id, saved_tokens)
+            );
+        }
+
+        // A request diverging at 3000 forks the deeper entry of its own
+        // partition only; `b` resumes from its own shallower entry, and an
+        // unpartitioned request from nothing.
+        let mut diverged = text(4096, "long");
+        diverged.prompt[3000] = TokenId(99_999);
+        let at = |cache: &mut PrefixCache<ForkableRows>, path| {
+            cache
+                .lookup(path, usize::MAX)
+                .unwrap()
+                .map(PrefixHit::position)
+        };
+        assert_eq!(at(&mut cache, diverged.within(&a)), Some(3000));
+        assert_eq!(at(&mut cache, diverged.within(&b)), Some(1024));
+        assert_eq!(at(&mut cache, diverged.path()), None);
+
+        // A user branch on `a`'s path in `b` is a new entry: `a`'s branch is
+        // neither refreshed nor promoted. In `b`, its own entry is.
+        let (a_4096, ..) = find(&cache, &a, 4096);
+        let (b_1024, ..) = find(&cache, &b, 1024);
+        let mut keep = |path, position, point| {
+            cache
+                .retain(path, position, point, forkable(), MethodCheckpoint::Plain)
+                .unwrap()
+        };
+        let user = keep(long.within(&b), 4096, CachePoint::UserBranch);
+        assert!(user.inserted());
+        assert_ne!(user.id(), Some(a_4096));
+        let refreshed = keep(long.within(&b), 1024, CachePoint::UserBranch);
+        assert_eq!(refreshed, RetainOutcome::Refreshed(b_1024));
+        let point = |partition: &Arc<str>, position| {
+            let entry = cache.entries.iter().find(|entry| {
+                entry.key.partition.as_ref() == Some(partition) && entry.position() == position
+            });
+            entry.unwrap().point
+        };
+        assert_eq!(point(&a, 4096), CachePoint::Branch);
+        assert_eq!(point(&b, 1024), CachePoint::UserBranch);
+    }
+
     #[test]
     fn identical_paths_are_cached_once() {
         let mut cache = PrefixCache::new(capacity(8));
@@ -1077,6 +1712,7 @@ mod tests {
                 }],
             )
             .unwrap(),
+            coordinates: PromptCoordinates::linear(80).unwrap(),
         };
         let source = conditioned("source");
         let mut cache = PrefixCache::new(capacity(8));
@@ -1087,6 +1723,164 @@ mod tests {
         // The same tokens with another image diverge before the image.
         assert_eq!(cache.shared_boundary(changed.path()), 2);
         assert_eq!(cache.shared_boundary(conditioned("source").path()), 80);
+    }
+
+    /// Two inputs with identical tokens and identical positioned media spans
+    /// (e.g. a MiniCPM overview crop) but different 3-axis RoPE coordinates
+    /// (from different detail tilings) must not hit each other's prefix cache
+    /// or share a peer branch point past the diverging coordinate.
+    #[test]
+    fn prefix_cache_rejects_rope_coordinate_mismatch_with_identical_tokens_and_spans() {
+        let with_coords = |coords: Vec<[i32; 3]>| Owned {
+            prompt: (0..80).map(TokenId).collect(),
+            generated: Vec::new(),
+            layout: InputLayout::new(
+                80,
+                vec![InputSpan {
+                    start: 64,
+                    end: 68,
+                    identity: "overview-crop".into(),
+                    boundaries: BoundaryRule::Causal,
+                    language_history: false,
+                }],
+            )
+            .unwrap(),
+            coordinates: PromptCoordinates::new(coords, 80).unwrap(),
+        };
+        let mut unsliced_coords: Vec<[i32; 3]> = (0..80).map(|i| [i as i32; 3]).collect();
+        let mut sliced_coords = unsliced_coords.clone();
+        // Overview rows 64..68: unsliced maps [0..2, 0..2], sliced maps [0..4, 0..4].
+        for (i, &(y, x)) in [(0, 0), (0, 1), (1, 0), (1, 1)].iter().enumerate() {
+            unsliced_coords[64 + i] = [64, 64 + y, 64 + x];
+        }
+        for (i, &(y, x)) in [(0, 0), (0, 3), (3, 0), (3, 3)].iter().enumerate() {
+            sliced_coords[64 + i] = [64, 64 + y, 64 + x];
+        }
+        let unsliced = with_coords(unsliced_coords);
+        let sliced = with_coords(sliced_coords);
+
+        let mut cache = PrefixCache::new(capacity(8));
+        assert!(retain(&mut cache, &unsliced, 68, rows(0..68)));
+        // Row 65 is the first diverging coordinate, so no hit at 68.
+        assert!(lookup_any(&mut cache, &sliced).is_none());
+        assert_eq!(cache.shared_boundary(sliced.path()), 65);
+        assert_eq!(unsliced.path().shared_with_prompt_of(sliced.path()), 65);
+    }
+
+    /// Conditioning comparison is two-sided and offset-sensitive: a text-only
+    /// path cannot hit a conditioned entry with the same placeholder tokens
+    /// (nor vice versa), and identical image identities at different span
+    /// offsets or lengths diverge at the earlier span.
+    #[test]
+    fn prefix_cache_enforces_two_sided_and_positioned_conditioning() {
+        let span_at = |start: usize, end: usize| Owned {
+            prompt: (0..80).map(TokenId).collect(),
+            generated: Vec::new(),
+            layout: InputLayout::new(
+                80,
+                vec![InputSpan {
+                    start,
+                    end,
+                    identity: "same-image".into(),
+                    boundaries: BoundaryRule::Causal,
+                    language_history: false,
+                }],
+            )
+            .unwrap(),
+            coordinates: PromptCoordinates::linear(80).unwrap(),
+        };
+        let plain = tokens((0..80).collect());
+        let at_5_9 = span_at(5, 9);
+        let at_6_10 = span_at(6, 10);
+        let at_5_11 = span_at(5, 11);
+
+        let mut cache = PrefixCache::new(capacity(8));
+        assert!(retain(&mut cache, &at_5_9, 80, rows(0..80)));
+        // Text-only path must NOT hit conditioned entry (was one-sided bug).
+        assert!(lookup_any(&mut cache, &plain).is_none());
+        assert_eq!(cache.shared_boundary(plain.path()), 5);
+        // Same image identity at different offset or length must NOT hit.
+        assert!(lookup_any(&mut cache, &at_6_10).is_none());
+        assert_eq!(cache.shared_boundary(at_6_10.path()), 5);
+        assert!(lookup_any(&mut cache, &at_5_11).is_none());
+        assert_eq!(cache.shared_boundary(at_5_11.path()), 5);
+
+        // Reverse direction: conditioned path must NOT hit text-only entry.
+        let mut text_cache = PrefixCache::new(capacity(8));
+        assert!(retain(&mut text_cache, &plain, 80, rows(0..80)));
+        assert!(lookup_any(&mut text_cache, &at_5_9).is_none());
+        assert_eq!(text_cache.shared_boundary(at_5_9.path()), 5);
+    }
+
+    /// Identical prompt tokens and layout with different continuation origins
+    /// share up to the prompt end but diverge on generated rows.
+    #[test]
+    fn prefix_cache_distinguishes_continuation_coordinates() {
+        let with_continuation = |continuation: usize| Owned {
+            prompt: (0..70).map(TokenId).collect(),
+            generated: (70..80).map(TokenId).collect(),
+            layout: InputLayout::new(70, vec![]).unwrap(),
+            coordinates: PromptCoordinates::new(
+                (0..70).map(|i| [i as i32; 3]).collect(),
+                continuation,
+            )
+            .unwrap(),
+        };
+        let a = with_continuation(70);
+        let b = with_continuation(90);
+        let mut cache = PrefixCache::new(capacity(8));
+        assert!(retain(&mut cache, &a, 80, rows(0..80)));
+        assert!(lookup_any(&mut cache, &b).is_none());
+        assert_eq!(cache.shared_boundary(b.path()), 70);
+    }
+
+    /// Retention deduplication shares the method compatibility key with lookup:
+    /// an entered checkpoint for successor A does not suppress retaining an
+    /// entered checkpoint for B or a trailing checkpoint that serves every
+    /// branch, while a trailing checkpoint subsumes incoming entered ones.
+    #[test]
+    fn retain_deduplicates_by_method_compatibility_not_discriminant_alone() {
+        use magnitude_generation::DraftCheckpoint;
+
+        let mut cache = PrefixCache::new(capacity(8));
+        let branch_a = tokens((0..80).chain([1000]).collect());
+        let branch_b = tokens((0..80).chain([2000]).collect());
+        let mtp = MethodChoice::Mtp { proposals: 2 };
+
+        let entered_a = MethodCheckpoint::Mtp(DraftCheckpoint::entered_at(80, TokenId(1000)));
+        let entered_b = MethodCheckpoint::Mtp(DraftCheckpoint::entered_at(80, TokenId(2000)));
+        let trailing = MethodCheckpoint::Mtp(DraftCheckpoint::trailing_at(80));
+
+        assert!(cache
+            .retain(branch_a.under(mtp), 80, CachePoint::Branch, rows(0..80), entered_a.clone())
+            .unwrap()
+            .inserted());
+        // Different entered successor must NOT be suppressed by entered_a.
+        assert!(cache
+            .retain(branch_b.under(mtp), 80, CachePoint::Branch, rows(0..80), entered_b)
+            .unwrap()
+            .inserted());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.lookup(branch_a.under(mtp), usize::MAX).unwrap().unwrap().position(), 80);
+        assert_eq!(cache.lookup(branch_b.under(mtp), usize::MAX).unwrap().unwrap().position(), 80);
+
+        // A trailing checkpoint serves all branches and must NOT be suppressed
+        // by entered_a or entered_b.
+        assert!(cache
+            .retain(branch_a.under(mtp), 80, CachePoint::Branch, rows(0..80), trailing)
+            .unwrap()
+            .inserted());
+        assert_eq!(cache.len(), 3);
+        let branch_c = tokens((0..80).chain([3000]).collect());
+        assert_eq!(cache.lookup(branch_c.under(mtp), usize::MAX).unwrap().unwrap().position(), 80);
+
+        // Once trailing is cached, an incoming entered_a is subsumed and
+        // refreshes instead of adding a duplicate.
+        assert!(!cache
+            .retain(branch_a.under(mtp), 80, CachePoint::Branch, rows(0..80), entered_a)
+            .unwrap()
+            .inserted());
+        assert_eq!(cache.len(), 3);
     }
 
     #[test]
@@ -1159,33 +1953,6 @@ mod tests {
         assert!(referenced(0) && referenced(200));
     }
 
-    /// The heap's view: entries least valuable first, each worth its
-    /// expected tokens at the load's prefill rate on each of its requests.
-    #[test]
-    fn held_steps_price_entries_least_valuable_first() {
-        let mut cache = PrefixCache::new(capacity(8));
-        let owned = text(100, "path");
-        assert!(retain(&mut cache, &owned, 64, rows(0..64)));
-        assert!(retain(&mut cache, &owned, 100, rows(0..100)));
-        let rates = WorkloadRates {
-            decode_steps_per_s: 10.0,
-            prefill_tokens_per_s: 1000.0,
-            requests_per_s: 0.5,
-            vision_uses_per_s: 0.0,
-        };
-        let steps = cache.held_steps(7, &rates, &BTreeSet::new());
-        assert_eq!(steps.len(), 2);
-        assert!(steps.iter().all(|step| step.bytes == 7));
-        // 100 saves 36 tokens beyond 64, 64 saves 64; each as likely hit as not.
-        let expected = |tokens: f64| tokens * 0.5 * 0.5 / 1000.0;
-        assert!((steps[0].seconds_per_second - expected(36.0)).abs() < 1e-12);
-        assert!((steps[1].seconds_per_second - expected(64.0)).abs() < 1e-12);
-        // An entry a live request holds is not the heap's to release.
-        let held = BTreeSet::from([steps[0].id]);
-        assert_eq!(cache.held_steps(7, &rates, &held).iter().map(|step| step.id).collect::<Vec<_>>(), [steps[1].id]);
-        assert!(cache.evict(steps[1].id) && !cache.evict(steps[1].id));
-    }
-
     #[test]
     fn numerical_entry_capacity_evicts() {
         let mut cache = PrefixCache::new(capacity(2));
@@ -1220,14 +1987,14 @@ mod tests {
         const DEPTH: u64 = 2000;
         const THINK: usize = 4;
         let workload = DEPTH + 6 * BANK_ROWS;
-        let occupied = |_: &PrefixCache<Rows>| -> Result<u64, String> {
-            Ok(REFERENCES.with_borrow(|references| {
+        let occupied = || -> u64 {
+            REFERENCES.with_borrow(|references| {
                 references
                     .iter()
                     .filter(|(_, count)| **count > 0)
                     .map(|(&row, _)| if row >= BANK { BANK_ROWS } else { 1 })
                     .sum()
-            }))
+            })
         };
         let mut cache = PrefixCache::new(PrefixCacheCapacity {
             max_entries: 1024,
@@ -1246,8 +2013,9 @@ mod tests {
             let owned = tokens(path.to_vec());
             assert!(cache
                 .retain(owned.path(), position, point, state, MethodCheckpoint::Plain)
-                .unwrap());
-            cache.release_beyond_workload(&BTreeSet::new(), occupied).unwrap();
+                .unwrap()
+                .inserted());
+            cache.release_beyond_workload(&BTreeSet::new(), occupied);
         };
         // Each request's prompt, what it resumed at, and its reply.
         let request = |cache: &mut PrefixCache<Rows>, prompt: &[u32], declared: Option<usize>| {
@@ -1287,7 +2055,7 @@ mod tests {
             prompt.extend(fresh(300));
             let (resumed, finished) = request(&mut cache, &prompt, None);
             assert_eq!(resumed, Some(prompt.len() - 300), "turn {turn}'s tool result resumes at the call");
-            let held = occupied(&cache).unwrap();
+            let held = occupied();
             assert!(
                 held <= workload || cache.len() <= CONVERSATION_CHECKPOINTS,
                 "turn {turn}: {} entries occupy {held} of {workload}",
@@ -1312,4 +2080,427 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert!(lookup_any(&mut cache, &second).is_none());
     }
+
+    #[test]
+    fn cached_saved_tokens_matches_exact_overlap_across_retain_and_remove() {
+        let assert_invariants = |cache: &PrefixCache<Rows>| {
+            for entry in &cache.entries {
+                assert_eq!(
+                    entry.saved_tokens,
+                    PrefixCache::compute_fallback(&cache.entries, entry, cache.thresholds().min_prefix_hit).1,
+                    "cached saved_tokens drifted for entry id={} at position={}",
+                    entry.id,
+                    entry.position(),
+                );
+            }
+        };
+
+        let mut cache = PrefixCache::new(capacity(16));
+        let owned = text(200, "nested");
+        // Insert out of order (deepest first, then middle, then shallow, then below MIN_PREFIX_HIT).
+        assert!(retain(&mut cache, &owned, 160, rows(0..1)));
+        assert_invariants(&cache);
+        assert_eq!(cache.least_value(), Some((160, 0)));
+
+        assert!(retain(&mut cache, &owned, 80, rows(1..2)));
+        assert_invariants(&cache);
+        // 80 saves 80, 160 now saves 80 beyond 80.
+        assert_eq!(cache.least_value(), Some((80, 0)));
+
+        assert!(retain(&mut cache, &owned, 110, rows(2..3)));
+        assert_invariants(&cache);
+        // 110 saves 30 beyond 80, 160 saves 50 beyond 110.
+        assert_eq!(cache.least_value(), Some((30, 0)));
+
+        assert!(retain(&mut cache, &owned, 64, rows(3..4)));
+        assert_invariants(&cache);
+        // 80 now saves 16 beyond 64.
+        assert_eq!(cache.least_value(), Some((16, 0)));
+
+        // Below MIN_PREFIX_HIT: never acts as a fallback for deeper entries.
+        assert!(retain(&mut cache, &owned, 40, rows(4..5)));
+        assert_invariants(&cache);
+
+        // Separate method on the same path does not share fallbacks.
+        let mtp = MethodChoice::Mtp { proposals: 2 };
+        assert!(cache
+            .retain(
+                owned.under(mtp),
+                120,
+                CachePoint::Branch,
+                rows(5..6),
+                MethodCheckpoint::Mtp(magnitude_generation::DraftCheckpoint::trailing_at(120)),
+            )
+            .unwrap()
+            .inserted());
+        assert_invariants(&cache);
+
+        // Evict one by one and verify saved_tokens updates as fallbacks disappear.
+        // First victim: 80 (saves 16). After removing 80, 110 falls back to 64 (saves 46).
+        assert!(cache.evict_one(&BTreeSet::new()));
+        assert_invariants(&cache);
+        // Next victim: 40 (saves 40).
+        assert!(cache.evict_one(&BTreeSet::new()));
+        assert_invariants(&cache);
+        // Next victim: 110 (saves 46 beyond 64). After removing 110, 160 falls back to 64 (saves 96).
+        assert!(cache.evict_one(&BTreeSet::new()));
+        assert_invariants(&cache);
+        assert_eq!(cache.least_value(), Some((64, 0)));
+
+        // Rollback when capacity is full of submitted entries must restore saved_tokens.
+        let mut bounded = PrefixCache::new(capacity(1));
+        assert!(retain(&mut bounded, &owned, 160, rows(10..11)));
+        let hit = lookup_any(&mut bounded, &owned).unwrap();
+        bounded.begin_submitted(hit.id()).unwrap();
+        assert!(!retain(&mut bounded, &owned, 100, rows(11..12)));
+        assert_invariants(&bounded);
+        assert_eq!(bounded.entries[0].saved_tokens, 160);
+
+        // evict_all recomputes saved_tokens for surviving submitted entries.
+        let hit = lookup_any(&mut cache, &owned).unwrap();
+        assert_eq!(hit.position(), 160);
+        cache.begin_submitted(hit.id()).unwrap();
+        cache.evict_all();
+        assert_invariants(&cache);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.entries[0].saved_tokens, 160);
+    }
+
+    #[test]
+    fn shared_bounds_early_conditioning_divergence() {
+        let build = |spans: Vec<InputSpan>| Owned {
+            prompt: (0..1024).map(TokenId).collect(),
+            generated: Vec::new(),
+            layout: InputLayout::new(1024, spans).unwrap(),
+            coordinates: PromptCoordinates::linear(1024).unwrap(),
+        };
+        let span = |start, end, id: &str, boundaries| InputSpan {
+            start,
+            end,
+            identity: id.into(),
+            boundaries,
+            language_history: false,
+        };
+        let a = build(vec![
+            span(4, 10, "shared", BoundaryRule::Indivisible),
+            span(20, 30, "img-a", BoundaryRule::Indivisible),
+        ]);
+        let b = build(vec![
+            span(4, 10, "shared", BoundaryRule::Indivisible),
+            span(20, 30, "img-b", BoundaryRule::Indivisible),
+        ]);
+        let shorter_spans = build(vec![span(4, 10, "shared", BoundaryRule::Indivisible)]);
+        let shifted = build(vec![
+            span(4, 10, "shared", BoundaryRule::Indivisible),
+            span(25, 35, "img-a", BoundaryRule::Indivisible),
+        ]);
+
+        // Divergence at the second span (position 20) despite 1024 identical tokens.
+        assert_eq!(a.path().shared_with_prompt_of(b.path()), 20);
+        assert_eq!(a.path().shared_with_prompt_of(shorter_spans.path()), 20);
+        assert_eq!(shorter_spans.path().shared_with_prompt_of(a.path()), 20);
+        assert_eq!(a.path().shared_with_prompt_of(shifted.path()), 20);
+
+        // Same behavior through PrefixKey::shared_boundary.
+        let mut cache = PrefixCache::new(capacity(4));
+        assert!(retain(&mut cache, &a, 1024, rows(0..1)));
+        assert_eq!(cache.shared_boundary(b.path()), 20);
+        assert_eq!(cache.shared_boundary(shorter_spans.path()), 20);
+        assert_eq!(cache.shared_boundary(shifted.path()), 20);
+
+        // Token divergence inside a shared indivisible span rolls back to span.start.
+        let mut inside_indivisible = build(vec![span(4, 10, "shared", BoundaryRule::Indivisible)]);
+        inside_indivisible.prompt[7] = TokenId(99_999);
+        assert_eq!(a.path().shared_with_prompt_of(inside_indivisible.path()), 4);
+        assert_eq!(cache.shared_boundary(inside_indivisible.path()), 4);
+    }
+
+    #[test]
+    fn user_branch_is_spared_across_multi_step_tool_loops() {
+        let mut cache = PrefixCache::new(PrefixCacheCapacity {
+            max_entries: 16,
+            workload_state_bytes: 0,
+        });
+        let path = tokens((0..500).collect());
+        // Turn 1 user branch at 100, tool step 1 branch at 200, tool step 2 branch at 300,
+        // prompt boundary at 400, terminal at 500.
+        assert!(cache.retain(path.path(), 100, CachePoint::UserBranch, rows(0..10), MethodCheckpoint::Plain).unwrap().inserted());
+        assert!(cache.retain(path.path(), 200, CachePoint::Branch, rows(10..20), MethodCheckpoint::Plain).unwrap().inserted());
+        assert!(cache.retain(path.path(), 300, CachePoint::Branch, rows(20..30), MethodCheckpoint::Plain).unwrap().inserted());
+        assert!(cache.retain(path.path(), 400, CachePoint::PromptBoundary, rows(30..40), MethodCheckpoint::Plain).unwrap().inserted());
+        assert!(cache.retain(path.path(), 500, CachePoint::Terminal, rows(40..50), MethodCheckpoint::Plain).unwrap().inserted());
+
+        let held = BTreeSet::new();
+        let released = cache.release_beyond_workload(&held, || 1);
+        assert_eq!(released, 2, "intermediate tool-step branches are released first");
+        assert_eq!(cache.len(), CONVERSATION_CHECKPOINTS);
+        assert!(cache.holds(path.path(), 100), "user-turn branch must stay spared across tool loop");
+        assert!(cache.holds(path.path(), 400), "prompt boundary stays spared");
+        assert!(cache.holds(path.path(), 500), "terminal stays spared");
+    }
+
+    #[test]
+    fn pure_causal_kv_supports_interior_lcp_fork_for_plain_only() {
+        let base = tokens((0..300).collect());
+        let mut diverged = tokens((0..300).collect());
+        diverged.prompt[180] = TokenId(99_999);
+
+        let mut cache: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(
+            cache
+                .retain(
+                    base.path(),
+                    260,
+                    CachePoint::Terminal,
+                    ForkableRows {
+                        rows: rows(0..26),
+                        min_forkable: 0,
+                    },
+                    MethodCheckpoint::Plain,
+                )
+                .unwrap()
+                .inserted()
+        );
+
+        // Plain request diverging at 180 forks the deeper Plain KV entry at 180.
+        let hit = cache.lookup(diverged.path(), diverged.prompt.len()).unwrap();
+        assert_eq!(hit.map(PrefixHit::position), Some(180));
+
+        // MTP request must NEVER interior-fork a Plain entry or vice versa.
+        let mtp = MethodChoice::Mtp { proposals: 2 };
+        assert!(cache.lookup(diverged.under(mtp), diverged.prompt.len()).unwrap().is_none());
+
+        // An MTP entry deeper than LCP must NEVER be cloned/relabeled as Plain.
+        let mut mtp_cache: PrefixCache<ForkableRows> = PrefixCache::new(capacity(4));
+        assert!(
+            mtp_cache
+                .retain(
+                    base.path(),
+                    260,
+                    CachePoint::Terminal,
+                    ForkableRows {
+                        rows: rows(0..26),
+                        min_forkable: 0,
+                    },
+                    MethodCheckpoint::Mtp(magnitude_generation::DraftCheckpoint::trailing_at(260)),
+                )
+                .unwrap()
+                .inserted()
+        );
+        assert!(mtp_cache.lookup(diverged.path(), diverged.prompt.len()).unwrap().is_none());
+        assert!(mtp_cache.lookup(diverged.under(mtp), diverged.prompt.len()).unwrap().is_none());
+
+        // Endpoint-only deeper entry beyond LCP is a miss, falling back to an older shorter entry.
+        let mut hybrid_cache: PrefixCache<Rows> = PrefixCache::new(capacity(4));
+        assert!(hybrid_cache.retain(base.path(), 120, CachePoint::Branch, rows(0..12), MethodCheckpoint::Plain).unwrap().inserted());
+        assert!(hybrid_cache.retain(base.path(), 260, CachePoint::Terminal, rows(0..26), MethodCheckpoint::Plain).unwrap().inserted());
+        let hit = hybrid_cache.lookup(diverged.path(), diverged.prompt.len()).unwrap();
+        assert_eq!(hit.map(PrefixHit::position), Some(120));
+    }
+
+    #[test]
+    fn work_bound_prefix_cache_cached_checkpoints_reparenting_and_best_pruning() {
+        let run_case = |unrelated_count: usize| {
+            let mut cache = PrefixCache::new(capacity(64));
+            // Seed `unrelated_count` independent conversations (Terminal entries).
+            for i in 0..unrelated_count {
+                let base = (i as u32 + 1) * 10_000;
+                let conv = tokens((base..base + 256).collect());
+                assert!(cache
+                    .retain(
+                        conv.path(),
+                        256,
+                        CachePoint::Terminal,
+                        rows(0..1),
+                        MethodCheckpoint::Plain,
+                    )
+                    .unwrap()
+                    .inserted());
+            }
+            // Seed a 4-level chain (deepest inserted FIRST so best() sees it first).
+            let chain = text(512, "chain");
+            for pos in [512, 256, 128, 64] {
+                assert!(cache
+                    .retain(
+                        chain.path(),
+                        pos,
+                        CachePoint::PromptBoundary,
+                        rows(1..2),
+                        MethodCheckpoint::Plain,
+                    )
+                    .unwrap()
+                    .inserted());
+            }
+
+            // 1. `holds_unspared` must perform 0 prefix key comparisons (checkpoints cached).
+            PREFIX_KEY_COMPARISONS.with(|c| c.set(0));
+            assert!(cache.holds_unspared(&BTreeSet::new()));
+            assert_eq!(
+                PREFIX_KEY_COMPARISONS.with(|c| c.get()),
+                0,
+                "holds_unspared must not rescan prefixes"
+            );
+
+            // 2. `best()` must prune shorter entries before calling `shared_boundary`:
+            //    512 matches first, so 256, 128, 64 are skipped without `shared` calls.
+            //    (Unrelated entries have position 256 < 512, so they are skipped too
+            //    once 512 is matched; note unrelated entries appear before 512 in `entries`,
+            //    so test with a cache where deepest is first!)
+            let mut ordered = PrefixCache::new(capacity(64));
+            assert!(ordered
+                .retain(
+                    chain.path(),
+                    512,
+                    CachePoint::PromptBoundary,
+                    rows(1..2),
+                    MethodCheckpoint::Plain,
+                )
+                .unwrap()
+                .inserted());
+            for pos in (64..=64 + unrelated_count * 8).step_by(8) {
+                assert!(ordered
+                    .retain(
+                        chain.path(),
+                        pos,
+                        CachePoint::PromptBoundary,
+                        rows(1..2),
+                        MethodCheckpoint::Plain,
+                    )
+                    .unwrap()
+                    .inserted());
+            }
+            PREFIX_SHARED_CALLS.with(|c| c.set(0));
+            assert_eq!(ordered.deepest(chain.path(), usize::MAX), 512);
+            assert_eq!(
+                PREFIX_SHARED_CALLS.with(|c| c.get()),
+                1,
+                "best() must skip all shorter entries before calling shared_boundary"
+            );
+
+            // 3. Removing an internal fallback entry (128) re-parents 256 -> 64
+            //    with 0 prefix key comparisons (tree re-parenting, independent of
+            //    unrelated_count).
+            let idx_128 = cache
+                .entries
+                .iter()
+                .position(|e| e.position() == 128)
+                .expect("128 entry");
+            PREFIX_KEY_COMPARISONS.with(|c| c.set(0));
+            cache.remove_entry(idx_128);
+            assert_eq!(
+                PREFIX_KEY_COMPARISONS.with(|c| c.get()),
+                0,
+                "remove_entry must re-parent dependents with 0 prefix comparisons"
+            );
+            let entry_256 = cache
+                .entries
+                .iter()
+                .find(|e| e.position() == 256 && e.key.tokens[0] == chain.prompt[0])
+                .expect("256 entry");
+            assert_eq!(entry_256.saved_tokens, 256 - 64);
+        };
+
+        run_case(1);
+        run_case(16);
+    }
+
+    #[test]
+    fn peek_matches_lookup_without_mutating_stats_lru_or_worth() {
+        let mut cache = PrefixCache::new(capacity(16));
+        let prompt = text(128, "peek-test");
+        assert!(retain(&mut cache, &prompt, 64, rows(1..65)));
+        let retained_id = cache.entries[0].id;
+
+        let lookups_before = cache.lookups;
+        let hits_before = cache.entries[0].hits;
+        let last_use_before = cache.entries[0].last_use;
+        let worth_before = cache.worth(0);
+
+        for _ in 0..5 {
+            let (entry, pos) = cache
+                .peek(prompt.path(), prompt.prompt.len())
+                .expect("peek must find retained entry");
+            assert_eq!(entry.id, retained_id);
+            assert_eq!(pos, 64);
+        }
+
+        assert_eq!(cache.lookups, lookups_before, "peek must not increment lookups");
+        assert_eq!(cache.entries[0].hits, hits_before, "peek must not increment hits");
+        assert_eq!(cache.entries[0].last_use, last_use_before, "peek must not refresh LRU");
+        assert_eq!(cache.worth(0), worth_before, "peek must not change worth()");
+
+        let hit = cache
+            .lookup(prompt.path(), prompt.prompt.len())
+            .unwrap()
+            .expect("lookup must match peek");
+        assert_eq!(hit.id, retained_id);
+        assert_eq!(hit.position, 64);
+        assert_eq!(cache.lookups, lookups_before + 1);
+        assert_eq!(cache.entries[0].hits, hits_before + 1);
+    }
+
+    #[test]
+    fn invalidate_removes_unsubmitted_and_hides_submitted_until_release() {
+        let mut cache = PrefixCache::new(capacity(4));
+        let prompt_a = chat(128, 1, 128);
+        let id_a = cache
+            .retain(
+                prompt_a.path(),
+                127,
+                CachePoint::PromptBoundary,
+                rows(0..127),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .id()
+            .expect("retained");
+        assert!(cache.holds(prompt_a.path(), 127));
+        assert!(cache.invalidate(id_a));
+        assert_eq!(cache.len(), 0);
+        assert!(cache.lookup(prompt_a.path(), 128).unwrap().is_none());
+
+        // Submitted entry becomes invisible immediately on invalidate and is
+        // removed as soon as the final flight calls end_submitted.
+        let id_b = cache
+            .retain(
+                prompt_a.path(),
+                127,
+                CachePoint::PromptBoundary,
+                rows(0..127),
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .id()
+            .expect("retained");
+        cache.begin_submitted(id_b).unwrap();
+        assert!(cache.invalidate(id_b));
+        assert_eq!(cache.len(), 1, "submitted entry stays allocated until flight finishes");
+        assert!(!cache.holds(prompt_a.path(), 127));
+        assert!(cache.lookup(prompt_a.path(), 128).unwrap().is_none());
+        assert!(cache.peek(prompt_a.path(), 128).is_none());
+        assert_eq!(cache.deepest(prompt_a.path(), 128), 0);
+        cache.end_submitted(id_b).unwrap();
+        assert_eq!(cache.len(), 0, "tainted entry is removed on final end_submitted");
+    }
+
+    #[test]
+    fn least_expected_tokens_decays_unhit_entries_across_missed_lookups() {
+        let mut cache = PrefixCache::new(capacity(4));
+        let prompt_a = text(100, "a");
+        let prompt_b = text(100, "b");
+        assert!(retain(&mut cache, &prompt_a, 100, rows(0..1)));
+        // Freshly retained: 0 hits / 0 lookups -> chance = 1/2 -> 50 expected tokens.
+        assert!((cache.least_expected_tokens().unwrap() - 50.0).abs() < 1e-9);
+        // After 8 missed lookups on unrelated prompts: chance = 1/10 -> 10 expected tokens.
+        for _ in 0..8 {
+            assert!(lookup_any(&mut cache, &prompt_b).is_none());
+        }
+        assert!((cache.least_expected_tokens().unwrap() - 10.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFIX_KEY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREFIX_SHARED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

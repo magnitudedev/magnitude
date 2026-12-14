@@ -1,9 +1,12 @@
+import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 from gguf.constants import GGMLQuantizationType, GGUFValueType
 from gguf.quants import dequantize as ggml_dequantize
 
+from magnitude_references.contract import ContractError, read_artifacts
 from magnitude_references.gguf import Package, TensorInfo, Value, Writer, dequantize, quantize
 
 
@@ -52,3 +55,96 @@ def test_mxfp4_tables_equal_the_gguf_decoder_bit_for_bit() -> None:
     ours = dequantize(info, blocks.reshape(-1))
     theirs = ggml_dequantize(blocks.reshape(info.array_shape[0], -1), GGMLQuantizationType.MXFP4)
     assert np.array_equal(ours.view(np.uint32), np.asarray(theirs, dtype=np.float32).reshape(ours.shape).view(np.uint32))
+
+
+def _write_f32_shard(path: Path, metadata: dict[str, Value], tensors: dict[str, np.ndarray]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = Writer(path, metadata)
+    for name, values in tensors.items():
+        writer.declare(name, tuple(reversed(values.shape)), GGMLQuantizationType.F32)
+    writer.begin()
+    for name, values in tensors.items():
+        writer.write(name, np.ascontiguousarray(values, dtype=np.float32))
+    writer.close()
+
+
+def test_package_local_honors_explicit_target_files_for_non_contiguous_ngram_shard(tmp_path: Path) -> None:
+    """Split GGUF + separate ngram shard (no 00002-of-00002 file) opens via explicit target_files
+    and via a sequence of paths, reading metadata from shard 1 and tensors from both shards."""
+    primary = tmp_path / "Qwen4-35B-A3B-IQ2_XXS-00001-of-00002.gguf"
+    ngram = tmp_path / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf"
+    metadata = {"general.architecture": Value(GGUFValueType.STRING, "qwen4exp")}
+    embd = np.arange(12, dtype=np.float32).reshape(3, 4)
+    ngram_table = np.arange(8, dtype=np.float32).reshape(2, 4) + 100.0
+    _write_f32_shard(primary, metadata, {"token_embd.weight": embd})
+    _write_f32_shard(ngram, {}, {"ngram.weight": ngram_table})
+
+    # Legacy single-path call tries to expand 00002-of-00002 beside primary and fails.
+    with pytest.raises(FileNotFoundError):
+        Package.local(primary)
+
+    # Explicit target_files opens both shards without synthesizing 00002-of-00002.
+    for package in (
+        Package.local(primary, target_files=[primary, ngram]),
+        Package.local([primary, ngram]),
+    ):
+        assert package.architecture == "qwen4exp"
+        assert np.array_equal(package.tensor("token_embd.weight"), embd)
+        assert np.array_equal(package.tensor("ngram.weight"), ngram_table)
+
+    # Catalog acquisition JSON with target_files feeds Package.local cleanly.
+    artifacts_path = tmp_path / "artifacts.json"
+    artifacts_path.write_text(json.dumps({
+        "model": "qwen4-35b-a3b:gguf:iq2",
+        "target": str(primary),
+        "target_files": [str(primary), str(ngram)],
+        "target_sha256": "0" * 64,
+        "drafter": None,
+        "projector": None,
+    }))
+    artifacts = read_artifacts(artifacts_path)
+    assert artifacts.target_files == (primary, ngram)
+    package = Package.local(artifacts.target, target_files=artifacts.target_files)
+    assert np.array_equal(package.tensor("token_embd.weight"), embd)
+    assert np.array_equal(package.tensor("ngram.weight"), ngram_table)
+
+
+def test_package_local_falls_back_to_shard_paths_for_legacy_single_path(tmp_path: Path) -> None:
+    """Without target_files, Package.local still expands contiguous -00001-of-00002 shards."""
+    shard1 = tmp_path / "model-00001-of-00002.gguf"
+    shard2 = tmp_path / "model-00002-of-00002.gguf"
+    metadata = {"general.architecture": Value(GGUFValueType.STRING, "llama")}
+    t1 = np.ones((2, 4), dtype=np.float32)
+    t2 = np.full((2, 4), 2.0, dtype=np.float32)
+    _write_f32_shard(shard1, metadata, {"blk.0.weight": t1})
+    _write_f32_shard(shard2, {}, {"blk.1.weight": t2})
+
+    artifacts_path = tmp_path / "legacy-artifacts.json"
+    artifacts_path.write_text(json.dumps({
+        "model": "legacy:gguf:q4",
+        "target": str(shard1),
+        "target_sha256": "0" * 64,
+        "drafter": None,
+        "projector": None,
+    }))
+    artifacts = read_artifacts(artifacts_path)
+    assert artifacts.target_files is None
+    package = Package.local(artifacts.target, target_files=artifacts.target_files)
+    assert package.architecture == "llama"
+    assert np.array_equal(package.tensor("blk.0.weight"), t1)
+    assert np.array_equal(package.tensor("blk.1.weight"), t2)
+
+    with pytest.raises(ValueError, match="at least one GGUF path"):
+        Package.local([])
+
+    bad_artifacts = tmp_path / "bad-artifacts.json"
+    bad_artifacts.write_text(json.dumps({
+        "model": "bad:gguf:q4",
+        "target": str(shard1),
+        "target_files": str(shard1),
+        "target_sha256": "0" * 64,
+        "drafter": None,
+        "projector": None,
+    }))
+    with pytest.raises(ContractError, match="target_files"):
+        read_artifacts(bad_artifacts)

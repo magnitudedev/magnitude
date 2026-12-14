@@ -17,8 +17,8 @@ describe("installation script generation", () => {
     const scratch = mkdtempSync(join(tmpdir(), "magnitude request ' "))
     try {
       const script = await Effect.runPromise(render())
-      const start = script.indexOf("    /usr/bin/plutil -create ")
-      const end = script.indexOf("    run_step 'Installing app", start)
+      const start = script.indexOf("/usr/bin/plutil -create ")
+      const end = script.indexOf("run_step 'Installing app", start)
       expect(start).toBeGreaterThan(0)
       expect(end).toBeGreaterThan(start)
       const offer = { release: { version: "1.2.3", bytes: 123, sha256: "abc", signature: "proof" }, download: "https://github.com/magnitudedev/magnitude/releases/download/v1.2.3/app.zip" }
@@ -31,6 +31,13 @@ describe("installation script generation", () => {
       expect(JSON.parse(readFileSync(join(scratch, "request.json"), "utf8"))).toEqual({
         bundle: destination, archive: join(scratch, "magnitude.zip"), channel: "stable", offer,
       })
+      const versionResult = spawnSync("/bin/sh", ["-eu", "-c", script.slice(start, end)], {
+        encoding: "utf8", timeout: 15000, env: { ...process.env, scratch, destination, channel: "stable", requested_version: "1.2.3" },
+      })
+      expect(versionResult.status, versionResult.stderr).toBe(0)
+      expect(JSON.parse(readFileSync(join(scratch, "request.json"), "utf8"))).toEqual({
+        bundle: destination, archive: join(scratch, "magnitude.zip"), version: "1.2.3", offer,
+      })
     } finally { rmSync(scratch, { recursive: true, force: true }) }
   })
   it("canonicalizes a linked temporary directory with a trailing slash before download", async () => {
@@ -40,7 +47,8 @@ describe("installation script generation", () => {
       mkdirSync(bin); mkdirSync(temporary); symlinkSync(temporary, alias)
       writeFileSync(join(bin, "curl"), '#!/bin/sh\nprintf "%s\\n" "$@" > "$TEST_CURL_ARGUMENTS"\nexit 73\n', { mode: 0o700 })
       const script = await Effect.runPromise(render())
-      const result = spawnSync("/bin/sh", ["-s"], { input: script, encoding: "utf8", timeout: 15000,
+      // The desktop path downloads on every machine; the CLI-only path stops where a desktop is installed.
+      const result = spawnSync("/bin/sh", ["-s", "--", "--desktop"], { input: script, encoding: "utf8", timeout: 15000,
         env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: `${alias}/`, TEST_CURL_ARGUMENTS: receipt } })
       expect(result.status, result.stderr).toBe(1)
       expect(result.stderr).toContain("Check the network connection")
@@ -55,6 +63,35 @@ describe("installation script generation", () => {
     const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Publisher's Name" }).pipe(Effect.provide(NodeContext.layer)))
     expect(script).toContain("$publisher = 'Publisher''s Name'")
     expect(script).not.toMatch(/@MAGNITUDE_[A-Z_]+@/)
+  })
+  it("supports opt-in -Channel alpha and uses System32\\tar.exe in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    expect(script).toContain("[ValidateSet('stable', 'alpha')]")
+    expect(script).toContain("[string]$Channel = $(if ($env:MAGNITUDE_CHANNEL) { $env:MAGNITUDE_CHANNEL } else { 'stable' })")
+    expect(script).toContain("Assert-ReleaseChannel $resolvedVersion")
+    expect(script).toContain("$script:RequestedVersion = $Version")
+    expect(script).not.toMatch(/^\s+\$version\s*=/m)
+    expect(script).toContain("[string]$Version = $(if ($env:MAGNITUDE_VERSION) { $env:MAGNITUDE_VERSION } else { '' })")
+    expect(script).toContain("package=cli-only$selectorQuery&offer=1")
+    expect(script).toContain("package=windows-exe$selectorQuery&offer=1")
+    // Never invoke bare 'tar.exe', which may resolve to Git Bash/MSYS tar on PATH.
+    expect(script).not.toMatch(/Invoke-InstallerProcess\s+'tar\.exe'/)
+    expect(script.match(/Join-Path \$env:SystemRoot 'System32\\tar\.exe'/g)).toHaveLength(2)
+  })
+  it("detects native Windows architecture reliably for ARM64 and x64 in install.ps1", async () => {
+    const script = await Effect.runPromise(renderWindowsInstallationScript({ origin: "https://magnitude.dev", publisher: "Magnitude" }).pipe(Effect.provide(NodeContext.layer)))
+    // Check native OS registry key first so emulated PowerShell 5.1 on Windows 11 ARM64 does not misreport AMD64.
+    expect(script).toContain("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+    expect(script).toContain("PROCESSOR_ARCHITECTURE")
+    expect(script).toContain("[Runtime.InteropServices.RuntimeInformation]::OSArchitecture")
+    expect(script).toContain("$env:PROCESSOR_ARCHITEW6432")
+    expect(script).toContain("'ARM64' { return 'arm64' }")
+    expect(script).toContain('$script:HostId = "windows-${script:Arch}-msvc"')
+    expect(script).toContain("os=windows&arch=${script:Arch}&package=cli-only$selectorQuery&offer=1")
+    expect(script).toContain("os=windows&arch=${script:Arch}&package=windows-exe$selectorQuery&offer=1")
+    expect(script).toContain("magnitude-cli-${script:HostId}.tar.gz")
+    expect(script).not.toContain("arch=x64")
+    expect(script).not.toContain("magnitude-cli-windows-x64-msvc.tar.gz")
   })
   it("pins publisher configuration and emits valid shell syntax", async () => {
     const script = await Effect.runPromise(render())

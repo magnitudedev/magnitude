@@ -1,140 +1,173 @@
 // The decode down projections of the general routed feed-forward (M <=
-// DECODE_ROWS), shared by `routed_down` and `routed_down_project`; the CUDA
+// VERIFY_ROWS), shared by `routed_down` and `routed_down_project`; the CUDA
 // form of `metal/lib/routed/down.h`. The choices' down projections run in
 // parallel (block (x, m K + k) owns the output channels of tile group x for
-// choice k of row m) and publish each projection in A at `ROUTED_PROJECTED`
-// (`[M, K, H]`, row-major, of `element::Act::storage`); the sum is
-// `lib/routed/down_sum.cuh`'s. Each choice's down weights are read where its
-// source names (`routed::decode_source`): a bank record, or a host tier
-// record read in place; a choice with no record (the CPU's, or a failed
-// one) projects zero.
-//
-// The includer defines ROUTED_SOURCE_ROWS (the sources' rows: the entry's
-// XS, or SOURCE_ROWS where its layers stream) and ROUTED_PROJECTED (the
-// projections' storage, in the kernel's scope).
+// choice k of row m) and publish each projection in A through
+// `ROUTED_PROJECTED_OUT`; the sum is `lib/routed/down_sum.cuh`'s.
 #define KERNEL_W0 SEISMIC_EXPERT_DOWN
 #include "routed.cuh"
 
-// A block's one product row, read in place unless the experts take it as
-// NVFP4 operands, which the block forms in its shared memory.
+SEISMIC_PROGRAMMATIC_DEPENDENCY
+
+#ifndef ROUTED_PROJECTED_S0
+#define ROUTED_PROJECTED_S0 (SEISMIC_DIM_K * SEISMIC_DIM_H)
+#define ROUTED_PROJECTED_S1 SEISMIC_DIM_H
+#define ROUTED_PROJECTED_S2 1ull
+#endif
+
 using Raw = projection::Plain<ELEMENT_OF(SEISMIC_ELEMENT_A), projection::AllRows>;
-using Pro = projection::Operands<projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4, Raw>;
-using Source = projection::GemvSource<Pro>;
+constexpr int RECIPE = projection::OperandRecipe<packets::W0_OPERAND_RECIPE>::RECIPE;
+using Pro = projection::Operands<RECIPE, Raw>;
 
 // Where choice (m, k) of `expert` reads its down weights: a bank record, or
 // its tier record in place. In the kernel's own scope, where its ports are.
+#define DOWN_SOURCE(m, k, expert)                                                                          \
+    routed::decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS, SEISMIC_SOURCES_STRIDE_1, \
+                          SEISMIC_SOURCES_STRIDE_2, (m), (k), (expert))
 #define DOWN_WEIGHTS(m, k, expert)                                                                         \
-    routed::Place::of(SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN), SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN),      \
-                      routed::decode_source(SEISMIC_PTR(SEISMIC_BUFFER_SOURCES), ROUTED_SOURCE_ROWS,           \
-                                            SEISMIC_SOURCES_STRIDE_1, SEISMIC_SOURCES_STRIDE_2, (m), (k),  \
-                                            (expert)))
+    (slab::Experts{SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN), SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)}         \
+         .matrix(DOWN_SOURCE(m, k, expert)))
 
-
-// One choice's projection, A-rounded, into its [M, K, H] slot.
 struct ProjectedEpi {
-    element::Act::storage *projected;
+    element::Out<activation::Act> projected;
+    projection::u64 s2;
     __device__ __forceinline__ void operator()(unsigned, projection::u64 n, float value, float) const {
-        projected[n] = element::Act::store(value);
+        projected.put(n * s2, value);
     }
 };
 
-#ifdef SEISMIC_FORMING_ROUTED_DOWN
-template <int TPW, int KSPLIT>
-__global__ void routed_down(SEISMIC_KERNEL_PARAMS) {
-    using Shape = projection::GemvShape<4, TPW, KSPLIT, 1>;
-    __shared__ projection::GemvShared<Shape, Source::type> shared;
-    extern __shared__ uint4 dynamic_shared[];
-    const projection::u64 m = blockIdx.y / SEISMIC_DIM_K, k = blockIdx.y % SEISMIC_DIM_K;
-    // Block-collective: before any warp leaves.
-    const Source::type pro = Source::make(
-        Pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) + (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,
-                0, projection::AllRows{}}},
-        reinterpret_cast<projection::u8 *>(dynamic_shared), 1u, SEISMIC_DIM_F, nullptr);
-    const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));
-    const routed::Place down = DOWN_WEIGHTS(m, k, routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1]);
-    element::Act::storage *projected = ROUTED_PROJECTED + (m * SEISMIC_DIM_K + k) * SEISMIC_DIM_H;
-    if (down.stack == nullptr) {
-        // A choice reading no record: a zero
-        // projection.
-        routed::zero_block_rows<Shape>(SEISMIC_DIM_H, [&](projection::u64 n) { projected[n] = element::Act::store(0.0f); });
-        return;
-    }
-    const projection::u64 group = Shape::tile_group();
-    projection::gemv_segment<Shape>(shared, pro, 1u, SEISMIC_DIM_F / 64, group, SEISMIC_DIM_H,
-                                    KERNEL_W0_MATRIX(down.stack, down.record), projection::NoWeight{},
-                                    ProjectedEpi{projected});
-}
-#endif
+constexpr bool NVFP4 = RECIPE != 0;
 
-// The product rows the gathered GEMV reads: in place ([M, K, F]), or where
-// the experts take NVFP4 operands the rows `routed_down_stage` formed
-// ([M K, F]).
-constexpr bool NVFP4 = projection::OperandRecipe<packets::W0_OPERANDS_NVFP4>::NVFP4;
-
-#ifdef SEISMIC_FORMING_ROUTED_DOWN_STAGE
-// Choice (m, k)'s product row as NVFP4 operands, block m K + k.
-__global__ void routed_down_stage(SEISMIC_KERNEL_PARAMS) {
-    const projection::u64 m = blockIdx.x / SEISMIC_DIM_K, k = blockIdx.x % SEISMIC_DIM_K;
-    const Raw row{SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) + (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,
-                  0, projection::AllRows{}};
-    projection::form_row(projection::Nvfp4Rows<Raw>{row}, 0u, SEISMIC_DIM_F,
-                         SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) + blockIdx.x * SEISMIC_DIM_F * 2);
-}
-#endif
-
-#ifdef SEISMIC_FORMING_ROUTED_DOWN_GATHERED
-// Each GEMV row's projection, A-rounded, into its choice's [M, K, H] slot.
 struct ChoiceProjectedEpi {
-    element::Act::storage *projected;
-    const projection::u64 *slots;
+    element::Out<activation::Act> projected;
+    const projection::u64 *offsets;
+    projection::u64 s2;
     __device__ __forceinline__ void operator()(unsigned r, projection::u64 n, float value, float) const {
-        projected[slots[r] * SEISMIC_DIM_H + n] = element::Act::store(value);
+        projected.put(offsets[r] + n * s2, value);
     }
 };
 
-// A choice computes only when it is its expert's first choice: the K1 GEMV
-// over that expert's down rows for the product row of every choice of the
-// expert (`routed::expert_choices`), so each chosen expert streams once and
-// every choice gets its one-row bits.
-template <int TPW, int KSPLIT>
-__global__ void routed_down_gathered(SEISMIC_KERNEL_PARAMS) {
-    using Shape = projection::GemvShape<4, TPW, KSPLIT, 1>;
-    __shared__ projection::GemvShared<Shape, Raw> shared;
-    const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));
-    const unsigned choice = blockIdx.y, slots = (unsigned)SEISMIC_DIM_K;
-    if (!routed::first_choice(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1, slots, choice))
-        return;
-    __shared__ projection::u64 rows_at[SEISMIC_CONST_DECODE_ROWS], slots_at[SEISMIC_CONST_DECODE_ROWS];
-    __shared__ unsigned count;
-    if (threadIdx.x == 0) {
-        projection::u32 chosen[SEISMIC_CONST_DECODE_ROWS];
-        count = routed::expert_choices(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,
-                                       (unsigned)SEISMIC_DIM_M, slots, choice, chosen);
-        for (unsigned r = 0; r < count; ++r) {
-            const projection::u64 m = chosen[r] / slots, k = chosen[r] % slots;
-            rows_at[r] = NVFP4 ? chosen[r] * SEISMIC_DIM_F : m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1;
-            slots_at[r] = chosen[r];
-        }
-    }
-    __syncthreads();
-    const routed::Place down = DOWN_WEIGHTS(choice / slots, choice % slots,
-                                            routed::route(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1,
-                                                          slots, choice));
-    element::Act::storage *projected = ROUTED_PROJECTED;
-    if (down.stack == nullptr) {
-        // An expert reading no record: each of its
-        // choices' projections is zero.
-        for (unsigned r = 0; r < count; ++r)
-            routed::zero_block_rows<Shape>(SEISMIC_DIM_H,
-                                           [&](projection::u64 n) { projected[slots_at[r] * SEISMIC_DIM_H + n] = element::Act::store(0.0f); });
-        return;
-    }
-    const projection::u64 group = Shape::tile_group();
-    const projection::u8 *rows =
-        NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_OPERANDS) : SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT);
-    projection::gemv_segment<Shape>(shared, routed::GatheredRows{rows, rows_at}, count, SEISMIC_DIM_F / 64, group,
-                                    SEISMIC_DIM_H,
-                                    KERNEL_W0_MATRIX(down.stack, down.record), projection::NoWeight{},
-                                    ChoiceProjectedEpi{projected, slots_at});
-}
+#ifndef ROUTED_DOWN_MODE
+#define ROUTED_DOWN_MODE 0
 #endif
+#ifndef ROUTED_DOWN_LEFT_ABSENT
+#define ROUTED_DOWN_LEFT_ABSENT(c) true
+#endif
+
+#define ROUTED_DOWN_SUMMED_BODY(TPW, KSPLIT)                                                                       \
+    using Shape = routed::DecodeShape<TPW, KSPLIT>;                                                                \
+    using Readers = routed::DecodeReaders<packets::W0>;                                                            \
+    constexpr projection::u64 CHANNELS = Shape::GROUPS * TPW * 16;                                                 \
+    __shared__ projection::GemvShared<Shape, projection::SharedRow, 0, routed::DecodePoints<packets::W0>> shared;  \
+    const projection::u64 m = blockIdx.y / SEISMIC_DIM_K, k = blockIdx.y % SEISMIC_DIM_K;                          \
+    const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                         \
+    const slab::Source src = DOWN_SOURCE(m, k, routes[m * SEISMIC_ROUTES_STRIDE_0 + k * SEISMIC_ROUTES_STRIDE_1]); \
+    const int mode = ROUTED_DOWN_MODE;                                                                             \
+    const projection::u64 s2 = ROUTED_PROJECTED_S2;                                                                \
+    const element::Out<activation::Act> projected =                                                                \
+        ROUTED_PROJECTED_OUT.offset(m * (ROUTED_PROJECTED_S0) + k * (ROUTED_PROJECTED_S1));                        \
+    const bool skip = (mode == 2 && src.none()) ||                                                                 \
+                      (mode == 3 &&                                                                                \
+                       (src.none() ||                                                                              \
+                        !__shfl_sync(0xffffffffu,                                                                  \
+                                     (threadIdx.x & 31) == 0                                                       \
+                                         ? (int)ROUTED_DOWN_LEFT_ABSENT((unsigned)(m * SEISMIC_DIM_K + k))         \
+                                         : 0,                                                                      \
+                                     0)));                                                                         \
+    if (skip) {                                                                                                    \
+        seismic_dependency_start();                                                                                \
+    } else {                                                                                                       \
+        const slab::Matrix down = (mode == 1 && src.code < 0)                                                      \
+            ? slab::Matrix{nullptr, 0}                                                                             \
+            : slab::Experts{SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN), SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)}        \
+                  .matrix(src);                                                                                    \
+        if (down.stack == nullptr) {                                                                               \
+            seismic_dependency_start();                                                                            \
+            routed::zero_block_rows<Shape>(SEISMIC_DIM_H, [&](projection::u64 n) { projected.put(n * s2, 0.0f); });\
+        } else {                                                                                                   \
+            projection::stage_points(Readers{});                                                                   \
+            const Pro pro{Raw{SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) +                                                \
+                                  (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,               \
+                              0, projection::AllRows{}}};                                                          \
+            const projection::u64 group = Shape::tile_group();                                                     \
+            constexpr bool USE_SHARED_ROW = projection::shared_row_fits<SEISMIC_DIM_F, packets::W0>();             \
+            projection::gemv_segment_ready<Shape>(                                                                 \
+                shared,                                                                                            \
+                projection::one_row_source_after_dependency<USE_SHARED_ROW>(                                       \
+                    pro, SEISMIC_DIM_F,                                                                            \
+                    NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + blockIdx.y * SEISMIC_DIM_F * 2 \
+                          : nullptr),                                                                              \
+                1u, SEISMIC_DIM_F / 64, group, SEISMIC_DIM_H,                                                      \
+                PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},                                           \
+                ProjectedEpi{projected, s2});                                                                      \
+        }                                                                                                          \
+    }                                                                                                              \
+    ROUTED_DOWN_ARRIVED(m, static_cast<unsigned>(SEISMIC_DIM_K), m * gridDim.x + blockIdx.x, blockIdx.x * CHANNELS, CHANNELS)
+
+#define ROUTED_DOWN_STAGE_BODY                                                                                     \
+    seismic_dependency_start();                                                                                    \
+    const projection::u64 m = blockIdx.x / SEISMIC_DIM_K, k = blockIdx.x % SEISMIC_DIM_K;                          \
+    const Raw row{SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT) +                                                            \
+                      (m * SEISMIC_PRODUCT_STRIDE_0 + k * SEISMIC_PRODUCT_STRIDE_1) * 2,                           \
+                  0, projection::AllRows{}};                                                                       \
+    projection::form_gemv_row(Pro{row}, 0u, SEISMIC_DIM_F,                                                         \
+                              SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS) + blockIdx.x * SEISMIC_DIM_F * 2);
+
+#ifndef ROUTED_DOWN_ARRIVED
+#define ROUTED_DOWN_ARRIVED(m, blocks, arrival, first, channels)
+#endif
+#ifndef ROUTED_DOWN_GATHERED_ARRIVED
+#define ROUTED_DOWN_GATHERED_ARRIVED(blocks, arrival, first, channels)
+#endif
+
+#define ROUTED_DOWN_GATHERED_BODY(TPW, KSPLIT, NB)                                                                 \
+    using Shape = routed::DecodeGatheredShape<TPW, KSPLIT, NB>;                                                    \
+    using Readers = routed::DecodeReaders<packets::W0>;                                                            \
+    constexpr projection::u64 CHANNELS = Shape::GROUPS * TPW * 16;                                                 \
+    __shared__ projection::GemvShared<Shape, Raw, 0, routed::DecodePoints<packets::W0>> shared;                    \
+    __shared__ routed::Gathered table;                                                                             \
+    const int *routes = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_ROUTES));                         \
+    const unsigned at = blockIdx.y, slots = (unsigned)SEISMIC_DIM_K;                                               \
+    const int mode = ROUTED_DOWN_MODE;                                                                             \
+    const auto record = [&](unsigned c) {                                                                          \
+        const int ex = routed::route(routes, SEISMIC_ROUTES_STRIDE_0, SEISMIC_ROUTES_STRIDE_1, slots, c);          \
+        const slab::Source src = DOWN_SOURCE(c / slots, c % slots, ex);                                            \
+        const int code = (mode == 1 && src.code < 0) ? -1 : src.code;                                              \
+        const bool active = (mode == 0 || mode == 1) ||                                                            \
+                            (mode == 2 && !src.none()) ||                                                          \
+                            (mode == 3 && !src.none() && ROUTED_DOWN_LEFT_ABSENT(c));                              \
+        return routed::ChoiceKey{ex, code, active};                                                                \
+    };                                                                                                             \
+    constexpr bool INBLOCK_OP = (NB == 1) && routed::gathered_inblock_op<RECIPE>(SEISMIC_DIM_F);                   \
+    const projection::u64 row0 = INBLOCK_OP ? SEISMIC_PRODUCT_STRIDE_0                                             \
+                                            : (NVFP4 ? SEISMIC_DIM_K * SEISMIC_DIM_F : SEISMIC_PRODUCT_STRIDE_0);  \
+    const projection::u64 row1 = INBLOCK_OP ? SEISMIC_PRODUCT_STRIDE_1 : (NVFP4 ? SEISMIC_DIM_F : SEISMIC_PRODUCT_STRIDE_1); \
+    if (routed::gather(table, record, (unsigned)SEISMIC_DIM_M, slots, at, row0, row1,                              \
+                       ROUTED_PROJECTED_S0, ROUTED_PROJECTED_S1)) {                                                \
+        const slab::Source at_src = DOWN_SOURCE(at / slots, at % slots, table.expert);                             \
+        const slab::Matrix down = (mode == 1 && at_src.code < 0)                                                   \
+            ? slab::Matrix{nullptr, 0}                                                                             \
+            : slab::Experts{SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN), SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN)}        \
+                  .matrix(at_src);                                                                                 \
+        const projection::u64 s2 = ROUTED_PROJECTED_S2;                                                            \
+        const element::Out<activation::Act> projected = ROUTED_PROJECTED_OUT;                                      \
+        if (down.stack == nullptr) {                                                                               \
+            seismic_dependency_start();                                                                            \
+            for (unsigned r = 0; r < table.count; ++r)                                                             \
+                routed::zero_block_rows<Shape>(                                                                    \
+                    SEISMIC_DIM_H, [&](projection::u64 n) { projected.put(table.products[r] + n * s2, 0.0f); });   \
+        } else {                                                                                                   \
+            projection::stage_points(Readers{});                                                                   \
+            const projection::u64 group = Shape::tile_group();                                                     \
+            const projection::u8 *rows =                                                                           \
+                NVFP4 ? SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_EXPERT_DOWN_OPERANDS)                                   \
+                      : SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT);                                                       \
+            routed::gemv_gathered_or_inblock<Shape, INBLOCK_OP, RECIPE, true>(                                     \
+                shared, table, SEISMIC_PTR(SEISMIC_BUFFER_PRODUCT), rows, (unsigned)SEISMIC_DIM_M, SEISMIC_DIM_F,  \
+                group, SEISMIC_DIM_H, PACKETS_MATRIX(KERNEL_W0, down), projection::NoWeight{},                     \
+                ChoiceProjectedEpi{projected, table.products, s2});                                                \
+        }                                                                                                          \
+    } else {                                                                                                       \
+        seismic_dependency_start();                                                                                \
+    }                                                                                                              \
+    ROUTED_DOWN_GATHERED_ARRIVED(gridDim.y, blockIdx.x, blockIdx.x * CHANNELS, CHANNELS)

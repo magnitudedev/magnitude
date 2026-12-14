@@ -1,18 +1,157 @@
 use crate::Demand;
 use std::fmt;
 
-pub const MAX_CLASS_ROWS: usize = 1024;
+pub const MAX_CLASS_ROWS: usize = 4096;
 
 /// Row classes at and below this bound are powers of two (decode, verify and
-/// concurrency rows); above it they are multiples of [`PREFILL_ROW_QUANTUM`].
+/// concurrency rows); above it up to [`PREFILL_QUANTUM_LIMIT`] they are
+/// multiples of [`PREFILL_ROW_QUANTUM`].
 pub const SMALL_CLASS_ROWS: usize = 32;
-/// Prefill row classes are multiples of this quantum up to [`MAX_CLASS_ROWS`].
+/// Prefill row classes up to [`PREFILL_QUANTUM_LIMIT`] are multiples of this
+/// quantum; above it up to [`MAX_CLASS_ROWS`] they step by powers of two.
 pub const PREFILL_ROW_QUANTUM: usize = 64;
+/// Upper bound of the [`PREFILL_ROW_QUANTUM`] ladder. Above this bound, row
+/// classes step by powers of two (`2048`, `4096`).
+pub const PREFILL_QUANTUM_LIMIT: usize = 1024;
+
+/// Hardware- and budget-derived row class ladder parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowClassConfig {
+    pub max_rows: usize,
+    pub small_rows: usize,
+    pub prefill_quantum: usize,
+}
+
+impl RowClassConfig {
+    pub const DEFAULT: Self = Self {
+        max_rows: MAX_CLASS_ROWS,
+        small_rows: SMALL_CLASS_ROWS,
+        prefill_quantum: PREFILL_ROW_QUANTUM,
+    };
+
+    /// Derive row-class sizing from the device's roofline prefill knee
+    /// (`roofline_knee_rows`) and activation scratch budget
+    /// (`scratch_budget_bytes / bytes_per_row`).
+    pub fn from_hardware(
+        roofline_knee_rows: usize,
+        scratch_budget_bytes: u64,
+        bytes_per_row: u64,
+    ) -> Self {
+        let prefill_quantum = roofline_knee_rows.max(2).next_power_of_two();
+        let small_rows = (prefill_quantum / 2).max(1);
+        let budget_rows = if bytes_per_row > 0 {
+            (scratch_budget_bytes / bytes_per_row) as usize
+        } else {
+            prefill_quantum
+        };
+        let max_rows = ((budget_rows / prefill_quantum) * prefill_quantum).max(prefill_quantum);
+        Self {
+            max_rows,
+            small_rows,
+            prefill_quantum,
+        }
+    }
+}
+
+/// The row class covering `actual` rows under `cfg`.
+pub const fn row_class_with(actual: usize, cfg: RowClassConfig) -> Option<usize> {
+    if actual == 0 || actual > cfg.max_rows {
+        return None;
+    }
+    if actual <= cfg.small_rows {
+        return Some(actual.next_power_of_two());
+    }
+    Some(actual.div_ceil(cfg.prefill_quantum) * cfg.prefill_quantum)
+}
+
+/// Every row class up to `limit` under `cfg`, in ascending order.
+pub fn row_classes_with(limit: usize, cfg: RowClassConfig) -> Vec<usize> {
+    let Some(last) = row_class_with(limit, cfg) else {
+        return Vec::new();
+    };
+    let mut classes = Vec::new();
+    let mut rows = 1;
+    while rows <= last {
+        classes.push(rows);
+        rows = if rows < cfg.small_rows {
+            rows * 2
+        } else if rows == cfg.small_rows {
+            cfg.prefill_quantum
+        } else {
+            rows + cfg.prefill_quantum
+        };
+    }
+    classes
+}
+
+#[cfg(test)]
+mod m12_config_tests {
+    use super::*;
+
+    #[test]
+    fn row_class_config_derives_from_roofline_and_scratch_budget() {
+        // Knee = 64 rows, 128 MiB scratch @ 256 KiB/row -> 512 max rows.
+        let cfg = RowClassConfig::from_hardware(64, 128 << 20, 256 << 10);
+        assert_eq!(cfg.prefill_quantum, 64);
+        assert_eq!(cfg.small_rows, 32);
+        assert_eq!(cfg.max_rows, 512);
+        assert_eq!(row_class_with(65, cfg), Some(128));
+        assert_eq!(row_class_with(513, cfg), None);
+
+        // High-bandwidth GPU with 128-row roofline knee and 512 MiB scratch:
+        let wide = RowClassConfig::from_hardware(128, 512 << 20, 256 << 10);
+        assert_eq!(wide.prefill_quantum, 128);
+        assert_eq!(wide.small_rows, 64);
+        assert_eq!(wide.max_rows, 2048);
+    }
+}
+
+/// The power-of-two class covering `actual` (used for history segments and
+/// request slots): `None` for zero or overflow.
+pub const fn power_of_two_class(actual: usize) -> Option<usize> {
+    if actual == 0 {
+        return None;
+    }
+    actual.checked_next_power_of_two()
+}
+
+/// Every power-of-two class up to and including `limit`, in ascending order.
+/// Empty when `limit` is zero.
+pub fn power_of_two_classes(limit: usize) -> Vec<usize> {
+    std::iter::successors(Some(1usize).filter(|&v| v <= limit), move |&v| {
+        v.checked_mul(2).filter(|&next| next <= limit)
+    })
+    .collect()
+}
+
+/// The request slot class covering `actual` slots within `limit`: the next
+/// power of two, capped at `limit` so padded slots never exceed the runtime's
+/// slot limit. `None` for zero slots or slots beyond `limit`.
+pub const fn slot_class(actual: usize, limit: usize) -> Option<usize> {
+    if actual == 0 || actual > limit {
+        return None;
+    }
+    match actual.checked_next_power_of_two() {
+        Some(next) if next <= limit => Some(next),
+        _ => Some(limit),
+    }
+}
+
+/// Every request slot class up to and including `limit`, in ascending order:
+/// powers of two up to `limit`, plus `limit` itself when `limit` is not a
+/// power of two. Empty when `limit` is zero.
+pub fn slot_classes(limit: usize) -> Vec<usize> {
+    let mut classes = power_of_two_classes(limit);
+    if limit > 0 && classes.last().copied() != Some(limit) {
+        classes.push(limit);
+    }
+    classes
+}
 
 /// The row class covering `actual` rows: the next power of two up to
-/// [`SMALL_CLASS_ROWS`], otherwise the next multiple of
-/// [`PREFILL_ROW_QUANTUM`]. `None` for zero rows or rows beyond
-/// [`MAX_CLASS_ROWS`].
+/// [`SMALL_CLASS_ROWS`], the next multiple of [`PREFILL_ROW_QUANTUM`] up to
+/// [`PREFILL_QUANTUM_LIMIT`], and the next power of two above it (`2048`,
+/// `4096`). `None` for zero rows or rows beyond [`MAX_CLASS_ROWS`].
 pub const fn row_class(actual: usize) -> Option<usize> {
     if actual == 0 || actual > MAX_CLASS_ROWS {
         return None;
@@ -20,7 +159,10 @@ pub const fn row_class(actual: usize) -> Option<usize> {
     if actual <= SMALL_CLASS_ROWS {
         return Some(actual.next_power_of_two());
     }
-    Some(actual.div_ceil(PREFILL_ROW_QUANTUM) * PREFILL_ROW_QUANTUM)
+    if actual <= PREFILL_QUANTUM_LIMIT {
+        return Some(actual.div_ceil(PREFILL_ROW_QUANTUM) * PREFILL_ROW_QUANTUM);
+    }
+    actual.checked_next_power_of_two()
 }
 
 /// Every row class a runtime admitting at most `limit` rows can launch, in
@@ -38,21 +180,24 @@ pub fn row_classes(limit: usize) -> Vec<usize> {
             rows * 2
         } else if rows == SMALL_CLASS_ROWS {
             PREFILL_ROW_QUANTUM
-        } else {
+        } else if rows < PREFILL_QUANTUM_LIMIT {
             rows + PREFILL_ROW_QUANTUM
+        } else {
+            rows * 2
         };
     }
     classes
 }
 
-/// The launches a runtime prepared graphs for: at most `rows` rows, and at
-/// most `segments` history spans per row (the state store's span limit). No
-/// [`LaunchClass`] beyond either is constructed, so every class names a
-/// sealed graph.
+/// The launches a runtime prepared graphs for: at most `rows` rows, at most
+/// `segments` history spans per row (the state store's span limit), and at
+/// most `slots` request slots. No [`LaunchClass`] or slot table beyond these
+/// bounds is constructed, so every launch names a sealed graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClassLimits {
     pub rows: usize,
     pub segments: usize,
+    pub slots: usize,
 }
 
 /// Physical preparation class shared by native and planned execution paths.
@@ -71,6 +216,7 @@ pub enum ClassError {
     EmptyRows,
     RowsTooLarge { rows: usize, limit: usize },
     SegmentsTooLarge { segments: usize, limit: usize },
+    SlotsTooLarge { slots: usize, limit: usize },
 }
 
 impl fmt::Display for ClassError {
@@ -86,6 +232,10 @@ impl fmt::Display for ClassError {
             Self::SegmentsTooLarge { segments, limit } => write!(
                 f,
                 "launch class requires {segments} history segments but the limit is {limit}"
+            ),
+            Self::SlotsTooLarge { slots, limit } => write!(
+                f,
+                "launch class requires {slots} request slots but the limit is {limit}"
             ),
         }
     }
@@ -119,7 +269,10 @@ impl LaunchClass {
                 limit: limits.segments,
             });
         }
-        let segments = actual_segments.next_power_of_two();
+        let segments = power_of_two_class(actual_segments).ok_or(ClassError::SegmentsTooLarge {
+            segments: actual_segments,
+            limit: limits.segments,
+        })?;
         Ok(Self {
             rows,
             segments,
@@ -157,7 +310,11 @@ mod tests {
     use super::*;
 
     fn limits(rows: usize) -> ClassLimits {
-        ClassLimits { rows, segments: 63 }
+        ClassLimits {
+            rows,
+            segments: 63,
+            slots: rows,
+        }
     }
 
     #[test]
@@ -186,22 +343,46 @@ mod tests {
     }
 
     #[test]
-    fn the_row_ladder_is_small_powers_then_prefill_multiples() {
-        assert_eq!(
-            row_classes(512),
-            [1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384, 448, 512]
-        );
+    fn the_row_ladder_is_small_powers_then_prefill_multiples_then_large_powers() {
+        let base = [1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384, 448, 512];
+        assert_eq!(row_classes(512), base);
         assert_eq!(row_classes(32), [1, 2, 4, 8, 16, 32]);
         assert_eq!(row_classes(20), [1, 2, 4, 8, 16, 32]);
         assert_eq!(row_classes(100), [1, 2, 4, 8, 16, 32, 64, 128]);
         assert!(row_classes(0).is_empty());
+
+        let mut expected_1024 = base.to_vec();
+        expected_1024.extend([576, 640, 704, 768, 832, 896, 960, 1024]);
+        assert_eq!(row_classes(1024), expected_1024);
+
+        let mut expected_2048 = expected_1024.clone();
+        expected_2048.push(2048);
+        assert_eq!(row_classes(2048), expected_2048);
+
+        let mut expected_4096 = expected_2048.clone();
+        expected_4096.push(4096);
+        assert_eq!(row_classes(4096), expected_4096);
+        assert_eq!(row_classes(4096).len(), base.len() + 10);
+
+        assert_eq!(row_class(512), Some(512));
         assert_eq!(row_class(513), Some(576));
+        assert_eq!(row_class(961), Some(1024));
         assert_eq!(row_class(1024), Some(1024));
-        assert!(row_classes(1025).is_empty());
-        for actual in 1..=1024 {
-            let class = row_class(actual).unwrap();
-            assert!(class >= actual);
-            assert!(row_classes(1024).contains(&class));
+        assert_eq!(row_class(1025), Some(2048));
+        assert_eq!(row_class(2048), Some(2048));
+        assert_eq!(row_class(2049), Some(4096));
+        assert_eq!(row_class(4096), Some(4096));
+        assert_eq!(row_class(4097), None);
+        assert!(row_classes(4097).is_empty());
+
+        for limit in [512usize, 1024, 2048, 4096] {
+            let ladder = row_classes(limit);
+            assert_eq!(ladder.last().copied(), Some(limit));
+            for actual in 1..=limit {
+                let class = row_class(actual).unwrap();
+                assert!(class >= actual && class <= limit);
+                assert!(ladder.contains(&class));
+            }
         }
     }
 
@@ -235,5 +416,26 @@ mod tests {
                 limit: 63
             })
         );
+    }
+
+    #[test]
+    fn slot_classes_cap_at_non_power_of_two_limit() {
+        assert!(slot_classes(0).is_empty());
+        assert_eq!(slot_classes(1), [1]);
+        assert_eq!(slot_classes(6), [1, 2, 4, 6]);
+        assert_eq!(slot_classes(10), [1, 2, 4, 8, 10]);
+        assert_eq!(slot_classes(16), [1, 2, 4, 8, 16]);
+        assert_eq!(slot_classes(128), [1, 2, 4, 8, 16, 32, 64, 128]);
+        assert_eq!(slot_class(0, 10), None);
+        assert_eq!(slot_class(11, 10), None);
+        for limit in [1usize, 6, 10, 16, 128, 192] {
+            let ladder = slot_classes(limit);
+            assert_eq!(ladder.last().copied(), Some(limit));
+            for actual in 1..=limit {
+                let class = slot_class(actual, limit).unwrap();
+                assert!(class >= actual && class <= limit);
+                assert!(ladder.contains(&class));
+            }
+        }
     }
 }

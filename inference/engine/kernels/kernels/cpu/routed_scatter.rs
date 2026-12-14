@@ -4,6 +4,7 @@
 // position b * T + t), weights them in slot order and publishes
 // base + selected.
 
+#[inline(always)]
 fn routed_scatter<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], shared: &mut [u8]) {
     let row = group[0] as usize;
     let (h, k) = (cx.dim_h() as usize, cx.dim_k() as usize);
@@ -13,7 +14,11 @@ fn routed_scatter<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 
     let published = seismic::cpu::tensor::floats(published, h);
     selected.fill(0.0);
     for slot in 0..k {
-        let position = usize::try_from(inverse.get([row, slot])).expect("a grouped position is non-negative");
+        let pos = inverse.get([row, slot]);
+        if pos < 0 {
+            continue;
+        }
+        let position = pos as usize;
         expert_output.decode_row(position, published);
         let weight = weights.get([row, slot]);
         for (selected, published) in selected.iter_mut().zip(published.iter()) {
@@ -22,8 +27,8 @@ fn routed_scatter<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 
     }
     let base = cx.arg_base().row([row, 0]);
     // SAFETY: each work item writes its own row.
-    let out = unsafe { cx.result_0().row_mut([row, 0]) };
+    let mut out = unsafe { cx.result_0().row_mut([row, 0]) };
     for ((target, base), selected) in out.iter_mut().zip(base).zip(selected.iter()) {
-        *target = E::R::narrow(base + selected);
+        target.set(base + selected);
     }
 }

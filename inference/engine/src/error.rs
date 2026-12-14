@@ -18,7 +18,7 @@ use std::fmt;
 /// Why a loaded model stopped serving.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnloadCause {
-    /// Headroom stayed at or below the planning reserve after every release
+    /// Headroom ran out after every release
     /// (engine memory policy): the engine unloaded itself.
     MemoryPressure,
     /// The host asked the worker to shut down.
@@ -212,9 +212,12 @@ pub struct InsufficientMemory {
 
 impl fmt::Display for InsufficientMemory {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.required == 0 {
+            return formatter.write_str("insufficient memory");
+        }
         write!(
             formatter,
-            "{} bytes are required but {} are available above the planning reserve",
+            "{} bytes are required but {} are available",
             self.required, self.available
         )
     }
@@ -263,18 +266,31 @@ impl fmt::Display for WeightBoundBelowWeights {
     }
 }
 
+pub use magnitude_executor::assessment::PendingPrices;
+
 /// `ResolvedEngineConfiguration::preview`: read-only planning.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PreviewError {
     Unsupported(UnsupportedModel),
     Device(DeviceSelectionError),
     /// A required memory observation failed (Blind). Retryable.
     MemoryObservationUnavailable { reason: String },
+    /// The live memory budget cannot hold even the minimum required plan in `store`.
+    InsufficientMemory {
+        store: StoreIdentity,
+        memory: InsufficientMemory,
+    },
     /// The weight bound is below the load's least weights. Never retryable.
     WeightBound(WeightBoundBelowWeights),
     /// The plan prices its holdings on this machine's standing figures, which the measurement
-    /// job has not stored yet ([`PlanOutcome::PricesPending`]). Retryable once it has.
-    PricesPending { reason: String },
+    /// job has not stored yet. Retryable once it has.
+    PricesPending {
+        reason: String,
+        pending: PendingPrices,
+    },
+    /// The plan requires this machine's standing measurements (for example to price a streamed
+    /// model larger than device memory), but those measurements could not be obtained.
+    PricesUnavailable { reason: String },
     Internal { reason: String },
 }
 
@@ -283,12 +299,41 @@ impl fmt::Display for PreviewError {
         match self {
             Self::Unsupported(error) => error.fmt(formatter),
             Self::Device(error) => error.fmt(formatter),
+            Self::InsufficientMemory { store, memory } => {
+                write!(formatter, "insufficient memory in {store}: {memory}")
+            }
             Self::WeightBound(error) => error.fmt(formatter),
             Self::MemoryObservationUnavailable { reason } => {
                 write!(formatter, "memory observation unavailable: {reason}")
             }
-            Self::PricesPending { reason } => write!(formatter, "the plan's prices are pending: {reason}"),
+            Self::PricesPending { reason, .. } => write!(formatter, "the plan's prices are pending: {reason}"),
+            Self::PricesUnavailable { reason } => {
+                write!(formatter, "the plan's prices are unavailable: {reason}")
+            }
             Self::Internal { reason } => write!(formatter, "internal preview failure: {reason}"),
+        }
+    }
+}
+
+impl From<PreviewError> for LoadError {
+    fn from(error: PreviewError) -> Self {
+        match error {
+            PreviewError::Unsupported(error) => Self::Unsupported(error),
+            PreviewError::Device(error) => Self::Device(error),
+            PreviewError::MemoryObservationUnavailable { reason } => {
+                Self::MemoryObservationUnavailable { reason }
+            }
+            PreviewError::InsufficientMemory { store, memory } => Self::InsufficientMemory {
+                purpose: "execution planning".into(),
+                store,
+                memory,
+            },
+            PreviewError::WeightBound(bound) => Self::WeightBound(bound),
+            PreviewError::PricesPending { reason, pending } => {
+                Self::PricesPending { reason, pending }
+            }
+            PreviewError::PricesUnavailable { reason } => Self::PricesUnavailable { reason },
+            PreviewError::Internal { reason } => Self::Internal { reason },
         }
     }
 }
@@ -297,25 +342,17 @@ impl std::error::Error for PreviewError {}
 
 /// Constructing a ready engine: worker startup, device resolution, planning,
 /// program preparation, allocation and weight import.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LoadError {
     Artifact(ArtifactError),
     Unsupported(UnsupportedModel),
     Device(DeviceSelectionError),
-    /// A startup claim could not be satisfied in `store`, one of the stores
+    /// A startup allocation was not admitted in `store`, one of the stores
     /// the executor's placement charges. Retryable once memory frees.
     InsufficientMemory {
         purpose: String,
         store: StoreIdentity,
         memory: InsufficientMemory,
-    },
-    /// `store` was in the Reclaim band when the load claimed from it or
-    /// while it imported weights: its headroom was at or below the planning
-    /// reserve, or its host was in distress. No byte count describes it.
-    /// Retryable once the store recovers.
-    MemoryPressure {
-        purpose: String,
-        store: StoreIdentity,
     },
     MemoryObservationUnavailable { reason: String },
     DeviceLost { reason: String },
@@ -326,8 +363,13 @@ pub enum LoadError {
     /// The weight bound is below the load's least weights. Never retryable.
     WeightBound(WeightBoundBelowWeights),
     /// The plan prices its holdings on this machine's standing figures, which the measurement
-    /// job has not stored yet ([`PlanOutcome::PricesPending`]). Retryable once it has.
-    PricesPending { reason: String },
+    /// job has not stored yet. Retryable once it has.
+    PricesPending {
+        reason: String,
+        pending: PendingPrices,
+    },
+    /// The plan requires this machine's standing measurements, which could not be obtained.
+    PricesUnavailable { reason: String },
     Internal { reason: String },
 }
 
@@ -336,7 +378,6 @@ impl LoadError {
         matches!(
             self,
             Self::InsufficientMemory { .. }
-                | Self::MemoryPressure { .. }
                 | Self::MemoryObservationUnavailable { .. }
                 | Self::DeviceLost { .. }
                 | Self::WorkerLost { .. }
@@ -356,9 +397,6 @@ impl fmt::Display for LoadError {
                 store,
                 memory,
             } => write!(formatter, "{purpose} in {store}: {memory}"),
-            Self::MemoryPressure { purpose, store } => {
-                write!(formatter, "{purpose} in {store}: memory pressure")
-            }
             Self::MemoryObservationUnavailable { reason } => {
                 write!(formatter, "memory observation unavailable: {reason}")
             }
@@ -366,7 +404,10 @@ impl fmt::Display for LoadError {
             Self::WorkerLost { reason } => write!(formatter, "worker lost during load: {reason}"),
             Self::Configuration { reason } => write!(formatter, "invalid engine configuration: {reason}"),
             Self::WeightBound(error) => error.fmt(formatter),
-            Self::PricesPending { reason } => write!(formatter, "the plan's prices are pending: {reason}"),
+            Self::PricesPending { reason, .. } => write!(formatter, "the plan's prices are pending: {reason}"),
+            Self::PricesUnavailable { reason } => {
+                write!(formatter, "the plan's prices are unavailable: {reason}")
+            }
             Self::Internal { reason } => write!(formatter, "internal load failure: {reason}"),
         }
     }
@@ -394,11 +435,11 @@ pub enum RequestError {
     ContextLengthExceeded { required: u64, limit: u64 },
     /// A claim could not be satisfied after the release order. Retryable.
     InsufficientMemory(InsufficientMemory),
+    /// The request's context needs more memory than the loaded model can
+    /// ever give it, with nothing else left to free: not retryable as is.
+    ContextExceedsMemory(InsufficientMemory),
     /// A required memory observation failed (Blind). Retryable.
     MemoryObservationUnavailable { reason: String },
-    /// The request waited while the engine gave memory back, until only the
-    /// model's unload could make room for it (`memory_pressure`). Retryable.
-    MemoryReclaim,
     /// The model is no longer loaded.
     ModelUnloaded { cause: UnloadCause },
     /// The device cannot provision another request's numerical state. Retryable.
@@ -423,7 +464,6 @@ impl RequestError {
             self,
             Self::InsufficientMemory(_)
                 | Self::MemoryObservationUnavailable { .. }
-                | Self::MemoryReclaim
                 | Self::ModelUnloaded {
                     cause: UnloadCause::MemoryPressure
                 }
@@ -450,12 +490,14 @@ impl fmt::Display for RequestError {
                 "the input requires {required} tokens but the loaded context is {limit}"
             ),
             Self::InsufficientMemory(memory) => memory.fmt(formatter),
+            Self::ContextExceedsMemory(memory) => write!(
+                formatter,
+                "the request's context needs {} bytes of memory, past the {} the loaded model can give it",
+                memory.required, memory.available
+            ),
             Self::MemoryObservationUnavailable { reason } => {
                 write!(formatter, "memory observation unavailable: {reason}")
             }
-            Self::MemoryReclaim => formatter.write_str(
-                "memory headroom is at or below the planning reserve; reclaiming memory",
-            ),
             Self::ModelUnloaded { cause } => write!(formatter, "model unloaded: {cause}"),
             Self::Overloaded => formatter.write_str("the engine's request capacity is exhausted"),
             Self::DeviceLost { reason } => write!(formatter, "device lost: {reason}"),
@@ -475,9 +517,6 @@ impl From<magnitude_scheduler::owner::AdmissionError> for RequestError {
     fn from(error: magnitude_scheduler::owner::AdmissionError) -> Self {
         use magnitude_scheduler::{owner::AdmissionError, publication::ModelUnloadCause};
         match error {
-            AdmissionError::MemoryObservationUnavailable(reason) => {
-                Self::MemoryObservationUnavailable { reason }
-            }
             AdmissionError::ModelUnloaded {
                 cause: ModelUnloadCause::MemoryPressure,
             } => Self::ModelUnloaded {
@@ -499,16 +538,31 @@ impl From<magnitude_scheduler::publication::RequestError> for RequestError {
             Scheduled::State(magnitude_state::Error::Capacity {
                 required,
                 available_bytes,
-            }) => Self::InsufficientMemory(InsufficientMemory {
-                required,
-                available: available_bytes,
-            }),
+            }) => {
+                if required == 0 {
+                    Self::Overloaded
+                } else {
+                    Self::InsufficientMemory(InsufficientMemory {
+                        required,
+                        available: available_bytes,
+                    })
+                }
+            }
             Scheduled::State(error) => Self::internal(error.to_string()),
             Scheduled::Capacity(capacity) => match capacity.resource {
-                CapacityResource::Execution(_) => Self::InsufficientMemory(InsufficientMemory {
-                    required: capacity.required,
-                    available: capacity.available,
-                }),
+                CapacityResource::Execution(resource) => match resource.measure() {
+                    magnitude_executor::ResourceMeasure::Bytes => {
+                        if capacity.required == 0 {
+                            Self::Overloaded
+                        } else {
+                            Self::InsufficientMemory(InsufficientMemory {
+                                required: capacity.required,
+                                available: capacity.available,
+                            })
+                        }
+                    }
+                    magnitude_executor::ResourceMeasure::Count { .. } => Self::Overloaded,
+                },
                 CapacityResource::LiveSequence
                 | CapacityResource::SubmittedSuccessor
                 | CapacityResource::BranchCheckpoint
@@ -516,6 +570,9 @@ impl From<magnitude_scheduler::publication::RequestError> for RequestError {
                 | CapacityResource::RetainedMethodFeature
                 | CapacityResource::RetainedMediaFeature => Self::Overloaded,
             },
+            Scheduled::ContextExceedsMemory { required, available } => {
+                Self::ContextExceedsMemory(InsufficientMemory { required, available })
+            }
             Scheduled::Device(DeviceError::Lost(reason)) => Self::DeviceLost { reason },
             Scheduled::Device(error) => Self::DeviceLost {
                 reason: error.to_string(),
@@ -527,7 +584,6 @@ impl From<magnitude_scheduler::publication::RequestError> for RequestError {
             Scheduled::WorkerClosed => Self::WorkerLost {
                 reason: "the execution owner closed the request's stream".into(),
             },
-            Scheduled::MemoryReclaim => Self::MemoryReclaim,
             Scheduled::ModelUnloaded {
                 cause: ModelUnloadCause::MemoryPressure,
             } => Self::ModelUnloaded {
@@ -558,13 +614,35 @@ impl From<&magnitude_scheduler::publication::RequestError> for UnloadCause {
     }
 }
 
-/// An execution owner that panicked stopped without a classified cause.
-impl From<magnitude_scheduler::worker::Panicked> for UnloadCause {
-    fn from(_: magnitude_scheduler::worker::Panicked) -> Self {
-        Self::Internal {
-            reason: "execution owner panicked".into(),
-        }
-    }
+/// The persistent store identity where `executor` places its device-only
+/// allocations (`StoreIdentity::DeviceMemory` on discrete GPUs,
+/// `StoreIdentity::HostRam` on unified/CPU executors).
+pub(crate) fn device_allocation_store(
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+) -> StoreIdentity {
+    executor
+        .paths(seismic::Contract::DeviceOnly)
+        .first()
+        .and_then(|id| topology.access_path(*id))
+        .and_then(|path| topology.store_identity(path.store()))
+        .unwrap_or(StoreIdentity::HostRam)
+}
+
+/// Planner rejections of a recognized, validated definition on a known
+/// `(topology, executor)`: preserves the exact limiting store identity
+/// (`StoreIdentity::HostRam` for host staging / unified memory, or
+/// `StoreIdentity::DeviceMemory` for discrete GPU VRAM).
+pub(crate) fn classify_plan_on(
+    error: PlanError,
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+) -> PlanOutcome {
+    classify_plan_for(
+        error,
+        executor.backend(),
+        device_allocation_store(topology, executor),
+    )
 }
 
 /// Planner rejections of a recognized, validated definition are properties
@@ -572,6 +650,14 @@ impl From<magnitude_scheduler::worker::Panicked> for UnloadCause {
 /// layout the backend's planner does not execute. The others are arithmetic
 /// or resource failures of the engine itself.
 pub(crate) fn classify_plan(error: PlanError, backend: seismic::BackendName) -> PlanOutcome {
+    classify_plan_for(error, backend, StoreIdentity::HostRam)
+}
+
+pub(crate) fn classify_plan_for(
+    error: PlanError,
+    backend: seismic::BackendName,
+    device_store: StoreIdentity,
+) -> PlanOutcome {
     let unsupported = |detail: &dyn fmt::Display| {
         PlanOutcome::Unsupported(UnsupportedModel::reason(
             UnsupportedReason::Backend {
@@ -589,16 +675,37 @@ pub(crate) fn classify_plan(error: PlanError, backend: seismic::BackendName) -> 
         | PlanError::UnportedScale(_)
         | PlanError::Unstreamed(_)) => unsupported(&error),
         PlanError::WeightBound { bound, needed } => PlanOutcome::WeightBound(WeightBoundBelowWeights { bound, needed }),
-        PlanError::Unpriced { pending: true, reason } => PlanOutcome::PricesPending(reason),
+        PlanError::Pending(pending) => PlanOutcome::PricesPending(pending),
+        PlanError::Unavailable(reason) => PlanOutcome::PricesUnavailable(reason),
         PlanError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
             violation.backend.as_str(),
             violation.entry,
+            violation.elements,
             violation.statics,
         )),
+        PlanError::Resource(capacity)
+            if matches!(
+                capacity.resource,
+                magnitude_executor::ResourceKind::DeviceMemory
+                    | magnitude_executor::ResourceKind::HostStaging
+            ) =>
+        {
+            let store = match capacity.resource {
+                magnitude_executor::ResourceKind::HostStaging => StoreIdentity::HostRam,
+                magnitude_executor::ResourceKind::DeviceMemory => device_store,
+                _ => unreachable!("matched DeviceMemory or HostStaging"),
+            };
+            PlanOutcome::InsufficientMemory {
+                store,
+                memory: InsufficientMemory {
+                    required: capacity.required,
+                    available: capacity.available,
+                },
+            }
+        }
         error @ (PlanError::Arithmetic(_)
         | PlanError::ResourcePlanning(_)
-        | PlanError::Resource(_)
-        | PlanError::Unpriced { pending: false, .. }) => PlanOutcome::Internal(error.to_string()),
+        | PlanError::Resource(_)) => PlanOutcome::Internal(error.to_string()),
     }
 }
 
@@ -610,6 +717,7 @@ pub(crate) fn classify_graph(error: GraphError) -> PlanOutcome {
         GraphError::KernelDomain(violation) => PlanOutcome::Unsupported(kernel_domain(
             violation.backend.as_str(),
             violation.entry,
+            violation.elements,
             violation.statics,
         )),
         GraphError::Invalid(reason) => PlanOutcome::Internal(reason),
@@ -620,9 +728,16 @@ pub(crate) fn classify_graph(error: GraphError) -> PlanOutcome {
 /// classifying a kernel call outside its kernel's domain as the same value.
 pub(crate) fn classify_catalog(error: CatalogError) -> PlanOutcome {
     match error.failure {
-        CatalogFailure::KernelDomain { entry, statics } => {
-            PlanOutcome::Unsupported(kernel_domain(error.backend.as_str(), entry, statics))
-        }
+        CatalogFailure::KernelDomain {
+            entry,
+            elements,
+            statics,
+        } => PlanOutcome::Unsupported(kernel_domain(
+            error.backend.as_str(),
+            entry,
+            elements,
+            statics,
+        )),
         // A load that stops unprepared is taken as its own outcome before
         // any failure is classified; one that reaches here was not asked for.
         CatalogFailure::Preparation { .. }
@@ -632,12 +747,18 @@ pub(crate) fn classify_catalog(error: CatalogError) -> PlanOutcome {
     }
 }
 
-/// A kernel call of the model's program with statics outside the kernel's
-/// domain on the backend: no configuration executes them.
-fn kernel_domain(backend: &str, entry: &str, statics: Vec<(String, u64)>) -> UnsupportedModel {
+/// A kernel call of the model's program with statics or bound elements outside
+/// the kernel's domain on the backend: no configuration executes them.
+fn kernel_domain(
+    backend: &str,
+    entry: &str,
+    elements: Vec<(String, String)>,
+    statics: Vec<(String, u64)>,
+) -> UnsupportedModel {
     let reason = UnsupportedReason::KernelDomain {
         backend: backend.to_owned(),
         entry: entry.to_owned(),
+        elements,
         statics,
     };
     let detail = format!("no admissible configuration for {reason}");
@@ -646,13 +767,16 @@ fn kernel_domain(backend: &str, entry: &str, statics: Vec<(String, u64)>) -> Uns
 
 pub(crate) enum PlanOutcome {
     Unsupported(UnsupportedModel),
+    /// The live memory budget cannot hold the planned form in `store`.
+    InsufficientMemory {
+        store: StoreIdentity,
+        memory: InsufficientMemory,
+    },
     /// The caller's weight bound is below the load's least weights: no
     /// property of the model or the backend.
     WeightBound(WeightBoundBelowWeights),
-    /// The plan prices its holdings on the machine's standing figures, which the measurement
-    /// job has not stored yet: no property of the model or the engine. The engine never waits
-    /// for them; whoever holds the device for the load waits without it.
-    PricesPending(String),
+    PricesPending(PendingPrices),
+    PricesUnavailable(String),
     Internal(String),
 }
 
@@ -661,6 +785,7 @@ pub(crate) enum PlatformOutcome {
     Device(DeviceSelectionError),
     MemoryObservationUnavailable(String),
     Unsupported(UnsupportedModel),
+    DeviceLost(String),
     Internal(String),
 }
 
@@ -679,6 +804,9 @@ pub(crate) fn classify_platform(error: PlatformError) -> PlatformOutcome {
                 format!("unsupported on the {path} backend: {outcome}"),
             ))
         }
+        PlatformError::Open(seismic::OpenError::Backend(seismic::TargetError::DeviceLost(reason))) => {
+            PlatformOutcome::DeviceLost(reason)
+        }
         error @ (PlatformError::Memory(_)
         | PlatformError::Open(_)
         | PlatformError::Qualification(_)
@@ -694,7 +822,9 @@ impl From<PlatformOutcome> for PreviewError {
                 Self::MemoryObservationUnavailable { reason }
             }
             PlatformOutcome::Unsupported(error) => Self::Unsupported(error),
-            PlatformOutcome::Internal(reason) => Self::Internal { reason },
+            PlatformOutcome::DeviceLost(reason) | PlatformOutcome::Internal(reason) => {
+                Self::Internal { reason }
+            }
         }
     }
 }
@@ -707,6 +837,7 @@ impl From<PlatformOutcome> for LoadError {
                 Self::MemoryObservationUnavailable { reason }
             }
             PlatformOutcome::Unsupported(error) => Self::Unsupported(error),
+            PlatformOutcome::DeviceLost(reason) => Self::DeviceLost { reason },
             PlatformOutcome::Internal(reason) => Self::Internal { reason },
         }
     }
@@ -716,8 +847,15 @@ impl From<PlanOutcome> for PreviewError {
     fn from(outcome: PlanOutcome) -> Self {
         match outcome {
             PlanOutcome::Unsupported(error) => Self::Unsupported(error),
+            PlanOutcome::InsufficientMemory { store, memory } => {
+                Self::InsufficientMemory { store, memory }
+            }
             PlanOutcome::WeightBound(error) => Self::WeightBound(error),
-            PlanOutcome::PricesPending(reason) => Self::PricesPending { reason },
+            PlanOutcome::PricesPending(pending) => Self::PricesPending {
+                reason: pending.to_string(),
+                pending,
+            },
+            PlanOutcome::PricesUnavailable(reason) => Self::PricesUnavailable { reason },
             PlanOutcome::Internal(reason) => Self::Internal { reason },
         }
     }
@@ -727,8 +865,17 @@ impl From<PlanOutcome> for LoadError {
     fn from(outcome: PlanOutcome) -> Self {
         match outcome {
             PlanOutcome::Unsupported(error) => Self::Unsupported(error),
+            PlanOutcome::InsufficientMemory { store, memory } => Self::InsufficientMemory {
+                purpose: "execution planning".into(),
+                store,
+                memory,
+            },
             PlanOutcome::WeightBound(error) => Self::WeightBound(error),
-            PlanOutcome::PricesPending(reason) => Self::PricesPending { reason },
+            PlanOutcome::PricesPending(pending) => Self::PricesPending {
+                reason: pending.to_string(),
+                pending,
+            },
+            PlanOutcome::PricesUnavailable(reason) => Self::PricesUnavailable { reason },
             PlanOutcome::Internal(reason) => Self::Internal { reason },
         }
     }
@@ -752,6 +899,68 @@ mod tests {
         assert_eq!(load, LoadError::WeightBound(typed));
         assert!(!load.retryable());
         assert!(load.to_string().contains("2100000000") && load.to_string().contains("2130136892"));
+    }
+
+    /// A `PlanError::Resource` on device or host memory surfaces as typed
+    /// `InsufficientMemory` in both preview and load, preserving which store
+    /// ran short (`HostRam` vs discrete `DeviceMemory`), never hardcoding
+    /// `HostRam` or collapsing to `Internal` / `Unsupported`.
+    #[test]
+    fn memory_capacity_plan_error_classifies_as_insufficient_memory() {
+        let discrete_vram = StoreIdentity::DeviceMemory(seismic::PhysicalIdentity::Uuid([7; 16]));
+        for (resource, backend, device_store, expected_store) in [
+            (
+                magnitude_executor::ResourceKind::DeviceMemory,
+                seismic::BackendName::Metal,
+                StoreIdentity::HostRam,
+                StoreIdentity::HostRam,
+            ),
+            (
+                magnitude_executor::ResourceKind::DeviceMemory,
+                seismic::BackendName::Cuda,
+                discrete_vram.clone(),
+                discrete_vram.clone(),
+            ),
+            (
+                magnitude_executor::ResourceKind::HostStaging,
+                seismic::BackendName::Cuda,
+                discrete_vram,
+                StoreIdentity::HostRam,
+            ),
+        ] {
+            let cap = PlanError::Resource(magnitude_executor::CapacityError::new(
+                resource,
+                10_000,
+                4_000,
+            ));
+            let expected = InsufficientMemory { required: 10_000, available: 4_000 };
+            let preview = PreviewError::from(classify_plan_for(cap.clone(), backend, device_store.clone()));
+            assert_eq!(
+                preview,
+                PreviewError::InsufficientMemory {
+                    store: expected_store.clone(),
+                    memory: expected,
+                }
+            );
+            let load_from_preview = LoadError::from(preview);
+            assert_eq!(
+                load_from_preview,
+                LoadError::InsufficientMemory {
+                    purpose: "execution planning".into(),
+                    store: expected_store.clone(),
+                    memory: expected,
+                }
+            );
+            let load = LoadError::from(classify_plan_for(cap, backend, device_store));
+            assert_eq!(
+                load,
+                LoadError::InsufficientMemory {
+                    purpose: "execution planning".into(),
+                    store: expected_store,
+                    memory: expected,
+                }
+            );
+        }
     }
 
     /// A failed execution owner keeps its classified failure: a device loss
@@ -787,5 +996,144 @@ mod tests {
                 reason: "service worker: broken".into()
             }
         );
+
+        // A device-memory capacity refusal from submission (`AllocationCapacity`)
+        // must surface as `InsufficientMemory`, never `DeviceLost`.
+        let capacity = Scheduled::Capacity(magnitude_scheduler::publication::ServiceCapacityError {
+            resource: magnitude_scheduler::publication::CapacityResource::Execution(
+                magnitude_executor::ResourceKind::DeviceMemory,
+            ),
+            required: 40_370_176,
+            available: 34_000_000,
+        });
+        assert_eq!(
+            RequestError::from(capacity),
+            RequestError::InsufficientMemory(InsufficientMemory {
+                required: 40_370_176,
+                available: 34_000_000,
+            })
+        );
+    }
+
+    /// Unavailable standing measurements surface as typed `PricesUnavailable`
+    /// carrying the underlying measurement failure reason, never opaque `Internal`.
+    #[test]
+    fn unavailable_prices_surface_as_typed_non_retryable_error() {
+        let reason = "measuring it ended 2 measurement jobs (last failure: hung after 250s)";
+        let preview = PreviewError::from(classify_plan(
+            PlanError::Unavailable(reason.into()),
+            seismic::BackendName::Cuda,
+        ));
+        assert_eq!(
+            preview,
+            PreviewError::PricesUnavailable {
+                reason: reason.into()
+            }
+        );
+        assert!(preview.to_string().contains(reason), "{preview}");
+        let load = LoadError::from(preview);
+        assert_eq!(
+            load,
+            LoadError::PricesUnavailable {
+                reason: reason.into()
+            }
+        );
+        assert!(!load.retryable());
+        assert!(load.to_string().contains(reason), "{load}");
+    }
+
+    /// A `TargetError::DeviceLost` while opening a Vulkan device (e.g.
+    /// unrecovered post-TDR `vkQueueSubmit2: The logical device has been lost`)
+    /// surfaces as retryable `LoadError::DeviceLost`, never opaque `Internal`.
+    #[test]
+    fn platform_open_device_lost_surfaces_as_retryable_device_lost() {
+        let reason = "opening the Vulkan device failed: device lost: vkQueueSubmit2: The logical device has been lost.";
+        let error = LoadError::from(classify_platform(PlatformError::Open(
+            seismic::OpenError::Backend(seismic::TargetError::DeviceLost(reason.into())),
+        )));
+        assert_eq!(
+            error,
+            LoadError::DeviceLost {
+                reason: reason.into()
+            }
+        );
+        assert!(error.retryable());
+    }
+
+    /// Regression for #516: non-byte execution capacities (`Output`, `Workspace`,
+    /// `StateRows`, `RecurrentBanks`, `Feature`) must classify as `Overloaded`,
+    /// never as `InsufficientMemory` (which formats counts as `"bytes"`).
+    #[test]
+    fn non_byte_execution_capacity_never_formats_as_bytes() {
+        use magnitude_executor::ResourceKind;
+        use magnitude_scheduler::publication::{CapacityResource, ServiceCapacityError};
+
+        for resource in [
+            ResourceKind::Output,
+            ResourceKind::Workspace,
+            ResourceKind::StateRows,
+            ResourceKind::RecurrentBanks,
+            ResourceKind::Feature,
+        ] {
+            let scheduled = Scheduled::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(resource),
+                required: 2,
+                available: 1,
+            });
+            let error = RequestError::from(scheduled);
+            assert_eq!(
+                error,
+                RequestError::Overloaded,
+                "{resource:?} capacity refusal must map to Overloaded, not InsufficientMemory (got: {error})"
+            );
+            assert!(
+                !error.to_string().contains("bytes"),
+                "{resource:?} display must never claim bytes: {error}"
+            );
+        }
+
+        // Byte-measured memory capacities still surface as `InsufficientMemory`.
+        for resource in [
+            ResourceKind::DeviceMemory,
+            ResourceKind::HostStaging,
+            ResourceKind::RequestState,
+        ] {
+            let scheduled = Scheduled::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(resource),
+                required: 12_701_536_596,
+                available: 10_595_991_552,
+            });
+            assert_eq!(
+                RequestError::from(scheduled),
+                RequestError::InsufficientMemory(InsufficientMemory {
+                    required: 12_701_536_596,
+                    available: 10_595_991_552,
+                })
+            );
+        }
+
+        // Unsized driver memory pressure refusals (`required == 0`) must map to
+        // retryable `Overloaded`, never `"0 bytes are required but 0 are available"`.
+        for resource in [
+            ResourceKind::DeviceMemory,
+            ResourceKind::HostStaging,
+            ResourceKind::RequestState,
+        ] {
+            let unsized_cap = Scheduled::Capacity(ServiceCapacityError {
+                resource: CapacityResource::Execution(resource),
+                required: 0,
+                available: 0,
+            });
+            let error = RequestError::from(unsized_cap);
+            assert_eq!(
+                error,
+                RequestError::Overloaded,
+                "unsized {resource:?} refusal must map to Overloaded, not InsufficientMemory (got: {error})"
+            );
+            assert!(
+                !error.to_string().contains("0 bytes"),
+                "unsized {resource:?} display must never claim 0 bytes: {error}"
+            );
+        }
     }
 }

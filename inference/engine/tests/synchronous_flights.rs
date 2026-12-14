@@ -12,7 +12,7 @@ use magnitude_engine::{
     options::{ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection},
 };
 use magnitude_executor::{
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     ExecutionPath, TokenId,
 };
 use magnitude_family_contracts::{PreparedModelInput, TokenPlan};
@@ -34,18 +34,14 @@ fn each_run_reconciles_at_most_one_cpu_flight() {
     let model =
         PathBuf::from(std::env::var_os("MAGNITUDE_TEST_GGUF").expect("set MAGNITUDE_TEST_GGUF"));
     let limits = ServiceLimits {
-        prefill_tokens: 64,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(64),
         decode_tokens: 16,
         decode_share: 0.5,
         locality_seconds: 1.0,
         conversations: std::num::NonZeroUsize::MIN,
     };
     let resolved = EngineConfiguration {
-        package: PackageOptions {
-            target: model,
-            projector: ProjectorSelection::Disabled,
-            draft: None,
-        },
+        package: PackageOptions::single(model, ProjectorSelection::Disabled, None),
         model: ModelPolicy {
             draft_policy: None,
             method: ModelMethod::Plain,
@@ -55,18 +51,21 @@ fn each_run_reconciles_at_most_one_cpu_flight() {
             exported_logits_rows: 0,
             numerical_profile: None,
             weight_bound: None,
+            record_routes: false,
         },
         context_tokens: Some(1024),
         service: limits.clone(),
         path: ExecutionPath::Native,
         device: "cpu".parse::<DeviceRequest>().unwrap(),
         kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap();
     let vocabulary = resolved.manifest.definition.decoder.vocabulary as usize;
-    let package = resolved.host.shared_package();
+    let package = std::sync::Arc::new(
+        magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap(),
+    );
     let (domain, bindings, _) = build_native_domain(&resolved.manifest, package).unwrap();
     let mut host = Host::new(|wakes| Owner::new(domain, bindings, limits, wakes));
 

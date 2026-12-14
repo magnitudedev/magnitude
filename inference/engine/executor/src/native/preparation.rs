@@ -1,41 +1,44 @@
-use super::specialization::{Specializer, Tuning};
+use super::specialization::{Specializer, Tuning, UntunedEntries};
 use super::readout::{ReadoutRecipe, RecipePreparation};
 use super::tuning::streams::{StreamMixDownTuning, StreamMixUpTuning};
 use super::tuning::{
-    ModelInputs, TunedEntry, Tuner, TuningLimits, TuningWeights,
+    EntryTuning, ModelInputs, TunedEntry, Tuner, TuningLimits, TuningWeights, decode_experts,
     attention::{
         AttentionDecodeK8V4Tuning, AttentionDecodeTuning, AttentionMix, AttentionOutputTuning,
         AttentionPrefillK8V4Tuning, AttentionPrefillTuning, AttentionProjectTuning,
-        IndexerProjectTuning, LowRankQueryProjectTuning, PooledProjectInput,
-        PooledProjectTuning, PrefillListing, history_window, picked_rows,
+        AttentionRelBiasTuning, LowRankQueryProjectTuning, PooledProjectInput,
+        PooledProjectTuning, PrefillListing, PrefillRows, history_window, picked_rows,
     },
     cases::{DenseExpandTuning, DenseOutputTuning, DenseUpTuning},
+    ranged::{EVERY_ROW, narrow_served, union_range},
     general_routed::{
         RoutedDownProjectTuning, RoutedDownTuning, RoutedExpandDecodeTuning, RoutedExpertTilesTuning, RoutedGateUpTuning,
         RoutedGatedTilesTuning, RoutedScatterTuning, RoutedSelectStreamedTuning,
-        RoutedSelectTuning, RoutedUpTilesTuning, RoutedUpTuning, routing_shape,
+        RoutedSelectTuning, RoutedUpPartTuning, RoutedUpTilesTuning, RoutedUpTuning, routing_shape,
     },
-    post_norm::ProjectRowsTuning,
+    post_norm::{
+        ProjectRowsCaller, ProjectRowsTuning, ProjectSegmentsCaller, ProjectSegmentsTuning,
+    },
     readout::{
         DraftRowsTuning, HeadRowsTuning, PreparedProjectionTuning, SampleRowsTuning,
         SelectedRowsTuning, ShapeRowsTuning,
     },
     recurrent::{
-        RecurrentChunkTuning, RecurrentOutputTuning, RecurrentProjectConvolvedTuning,
-        RecurrentProjectTuning, RecurrentShape, RecurrentState, RecurrentStepConvolvedTuning,
-        RecurrentStepTuning,
+        KimiChunkTuning, KimiProjectTuning, KimiState, KimiStepTuning, RecurrentChunkTuning,
+        RecurrentOutputTuning, RecurrentProjectConvolvedTuning, RecurrentProjectTuning,
+        RecurrentShape, RecurrentState, RecurrentStepConvolvedTuning, RecurrentStepTuning,
     },
     routed::{
         RoutedChoicesTuning, RoutedCombineTuning, RoutedExpandTuning, RoutedExpertsTuning,
-        RoutedGroupTuning, RoutedOutputProjectTuning, RoutedOutputTuning, RoutedRouteSharedTuning,
-        RoutedRouteStreamedTuning,
-        RoutedRouteTuning, RoutedShape,
+        RoutedGateUpPartTuning, RoutedGroupTuning, RoutedOutputProjectTuning, RoutedOutputTuning,
+        RoutedRouteSharedTuning, RoutedRouteStreamedTuning, RoutedRouteTuning, RoutedShape, DECODE_SERVED, GROUPED_SERVED,
     },
     short_conv::{ShortConvOutputTuning, ShortConvProjectTuning},
     state_space::{
         StateSpaceChunkTuning, StateSpaceOutputTuning, StateSpaceProjectTuning, StateSpaceState,
         StateSpaceStepTuning,
     },
+    vision::{VisionLinearTuning, VisionPatchStemTuning},
 };
 use super::*;
 use crate::operators::attention::pooled::Pooling;
@@ -44,44 +47,43 @@ use crate::operators::routed::fused_graph::DecodeForm;
 use crate::operators::streams::{BlockStreams, SinkhornBinding, SiteEntryBindings};
 use crate::programs::invocation_demand::{GraphInvocationDemand, InvocationCounts};
 use crate::{
-    DenseBinding, GeneralRoutedBinding, ModelLoadPlan, ReadoutHead, ShortConvBinding,
+    DenseBinding, DraftProgramPlan, DrafterProgramPlan, GeneralRoutedBinding, HeadProgramPlan,
+    ModelLoadPlan, ReadoutHead, RecurrentForm, SharedHeadProgramPlan, ShortConvBinding,
     StateSpaceBinding, SublayerTail,
 };
 use magnitude_family_contracts::{
     ModelDefinition, SublayerIndex, WeightKind, WeightScope,
 };
 use magnitude_kernels::{
-    attention_append_dense, candidate_blocks, candidate_rows, cluster_token_rows,
+    attention_append_dense, attention_rel_bias, block_fwht_256, candidate_blocks, candidate_rows,
+    cluster_token_rows,
     conditioning_overlay, corrector_attention,
     corrector_factors, corrector_features, corrector_nodes, corrector_path, corrector_rows,
-    draft_convolve_input,
-    draft_convolve_residual, draft_gated_rows, draft_path_step, draft_top_k, feature_copy,
-    feature_rows, import_dense, indexer_keys, indexer_score, moe_tail, ngram_add, ngram_gate,
-    ngram_inject, ngram_rows, pool_rows, rows_topk,
+    draft_convolve_input, draft_convolve_residual, draft_convolve_residual_norm, draft_gated_rows,
+    draft_select_chain, draft_top_k, feature_copy,
+    feature_rows, gated_post_norm_residual, import_dense, indexer_keys, indexer_score, moe_tail,
+    ngram_add, ngram_gate,
+    ngram_inject, ngram_rows, pool_rows, rows_topk, select_unit_segments, unit_reads,
     packing_bound,
     per_layer_inputs, place_logits_rows, post_norm_residual, repack_weight, repeat_rows,
-    selection_notice, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, tap_rows,
+    routed_down_norm_combine, routed_expert_norm,
+    select_compact_rows, selection_notice, shortlist_token_rows, guess_chain, stored_rows, stream_collapse, stream_join, stream_mix_sinkhorn, tap_rows,
     token_confidence, widen_rows,
 };
 use seismic::KernelRequest;
+use super::RangedKernels;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::{cell::RefCell, rc::Rc};
 /// Each recipe's formed levels, by the programs they are.
 type ReadoutRecipeStates = Rc<RefCell<HashMap<String, RecipePreparation>>>;
 
-/// The affine Metal matrix form can share one decoded tile across four
-/// rows for these head geometries. Give that row band its own objective,
-/// independently of the model or the configuration that tuning selects.
-pub(super) fn separates_packed_attention_rows(
-    backend: seismic::BackendName,
-    group: u64,
-    width: u64,
-    max_rows: u64,
-) -> bool {
-    backend == seismic::BackendName::Metal
-        && (1..=8).contains(&group)
-        && matches!(width, 128 | 256)
-        && max_rows >= 4
+/// The active drafter's prepared kernels, mutually exclusive by construction.
+#[derive(Debug)]
+pub(super) enum PreparedDrafter {
+    Head(Box<HeadKernels>),
+    SharedHead(Box<SharedHeadKernels>),
+    Draft(Box<DraftKernels>),
 }
 
 /// The phase-one catalog. Every handle is prepared before qualification and
@@ -92,9 +94,12 @@ pub(super) struct NativePreparationCache {
     pub(super) import: ImportKernels,
     pub(super) glue: GlueKernels,
     pub(super) target: TargetKernels,
-    pub(super) head: Option<HeadKernels>,
-    pub(super) shared_head: Option<SharedHeadKernels>,
-    pub(super) draft: Option<DraftKernels>,
+    pub(super) attention_rel_bias: Option<NativeKernel<attention_rel_bias::Entry>>,
+    pub(super) block_attn_res_projects:
+        HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
+    pub(super) block_attn_res_segments:
+        HashMap<ProjectSegmentsKey, RangedKernels<magnitude_kernels::project_segments::Entry>>,
+    pub(super) drafter: Option<PreparedDrafter>,
     pub(super) vision: Option<VisionKernels>,
     pub(super) tuned: Vec<TunedEntry>,
     /// Units prepared at their canonical defaults for want of a stored
@@ -105,19 +110,28 @@ pub(super) struct NativePreparationCache {
 
 /// Everything program preparation reads.
 pub(super) struct PreparationInputs<'a> {
-    pub device: &'a Device,
+    /// What preparation allocates through, on its device: the programs'
+    /// claim.
+    pub charges: &'a seismic::Charges,
     pub plan: &'a ProgramPlan,
     pub load: &'a ModelLoadPlan,
     pub limits: TuningLimits,
     pub tuning: TuningContext<'a>,
-    /// What a search is held to; a load, which never searches, has none.
-    pub room: Option<super::tuning::TuningRoom>,
+    /// What a search is held to, read live; a load, which never searches,
+    /// has none.
+    pub room: Option<&'a dyn super::tuning::TuningRoom>,
     pub selection_limits: crate::ResourceLimits,
+    pub method: crate::PlannedMethod,
     pub graph_demand: GraphInvocationDemand,
+    /// Optional absolute wall-clock search cutoff independent of
+    /// `tuning.settings.budget` (which remains part of cache-key identity).
+    /// Used by multi-rank search to enforce one shared allowance across ranks
+    /// even across census time, without altering record keys.
+    pub cutoff: Option<std::time::Instant>,
 }
 
-/// Prepare one entry that has no tuning case. Evaluates to `Option`: `None`
-/// during a count or a listing.
+/// Prepare one entry without tuning parameters ([`seismic::Untuned`]).
+/// Evaluates to `Option`: `None` during a count or a listing.
 macro_rules! fixed {
     ($spec:expr, $module:ident, $bindings:expr, $elements:expr) => {
         fixed!($spec, $module, $bindings, $elements, statics & [])
@@ -165,26 +179,6 @@ fn ordered_layers<K: Eq>(
     ordered
 }
 
-/// A streamed binding's kernel of each `AHEAD` (`LEADS`: without hints,
-/// then at each count of leads) one of its layers launches, none of an
-/// `AHEAD` none does; or the first `AHEAD`'s failure; none where a launched
-/// one formed none (a count or a listing, which forms nothing at every
-/// `AHEAD`).
-fn each_lead<K>(
-    leads: [Option<Result<Option<K>, CatalogFailure>>; super::LEADS],
-) -> Result<Option<[Option<K>; super::LEADS]>, CatalogFailure> {
-    let leads = leads.into_iter().map(Option::transpose).collect::<Result<Vec<_>, _>>()?;
-    // An `AHEAD` no layer launches is whole without a kernel.
-    let formed = leads
-        .into_iter()
-        .map(|lead| match lead {
-            None => Some(None),
-            Some(kernel) => kernel.map(Some),
-        })
-        .collect::<Option<Vec<_>>>();
-    Ok(formed.map(|formed| formed.try_into().unwrap_or_else(|_| unreachable!("a kernel slot per AHEAD"))))
-}
-
 /// The scope of sublayer `sublayer` (0 the mixer, 1 the feed-forward) of
 /// target block `index`.
 fn sublayer_scope(index: usize, sublayer: u32) -> WeightScope {
@@ -216,60 +210,71 @@ impl NativePreparationCache {
         unprepared: super::tuning::UnpreparedUnits,
     ) -> Result<Self, CatalogFailure> {
         let PreparationInputs {
-            device,
+            charges,
             plan,
             load,
             limits,
             tuning,
             room: _,
             selection_limits,
+            method,
             graph_demand,
+            cutoff: _,
         } = inputs;
+        let device = &charges.device();
+        let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
+            *device.properties(),
+        ));
         let began = std::time::Instant::now();
-        let recipe_states = ReadoutRecipeStates::default();
         let mut spec = Specializer::new(device);
         let import = imports(&mut spec, plan)?;
-        let owner = AttestedPrograms::owner(device)?;
-        let epsilon = epsilon(tuning.definition)?;
-        let invocations = invocation_demand(
-            device,
+        let owner = AttestedPrograms::owner(charges)?;
+        let objective = super::tuning::Objective::new(graph_demand.terms.clone());
+        let walks = Walks {
             plan,
+            definition: tuning.definition,
             load,
             limits,
-            tuning,
-            selection_limits,
-            &graph_demand,
-            epsilon,
-            &recipe_states,
-        )?;
+            epsilon: epsilon(tuning.definition)?,
+            recipe_states: ReadoutRecipeStates::default(),
+            selection_limits: Some(selection_limits),
+            method: Some(method),
+            graph_demand: Some(Rc::new(graph_demand)),
+        };
+        let invocations = invocation_demand(&walks, device, load, objective)?;
         let demanded = began.elapsed();
         let forming = device.programs_formed();
-        let (glue, target, head, shared_head, draft, vision, tuned, unprepared, readout_choices) = {
-            let mut preparation = Preparation::new(
-                plan,
-                tuning.definition,
-                limits,
-                epsilon,
-                recipe_states.clone(),
-                Some(selection_limits),
+        let (
+            glue,
+            target,
+            attention_rel_bias,
+            block_attn_res_projects,
+            block_attn_res_segments,
+            drafter,
+            vision,
+            tuned,
+            unprepared,
+            readout_choices,
+        ) = {
+            let mut preparation = walks.preparation(
                 spec,
                 Tuning::Tuner(Tuner::serve(
-                    device,
+                    charges,
                     tuning,
                     limits,
-                    TuningWeights::new(device, load, tuning.weights, &import),
+                    TuningWeights::new(charges, load, tuning.weights, &import),
                     invocations,
                     unprepared,
                 )),
             );
-            preparation.graph_demand = Some(graph_demand);
             let glue = preparation.walk(plan)?;
             let Preparation {
                 tuning,
                 target,
-                head,
-                shared_head,
-                draft,
+                attention_rel_bias,
+                block_attn_res_projects,
+                block_attn_res_segments,
+                drafter,
                 vision,
                 readout_choices,
                 ..
@@ -279,9 +284,10 @@ impl NativePreparationCache {
             (
                 glue,
                 target,
-                head,
-                shared_head,
-                draft,
+                attention_rel_bias,
+                block_attn_res_projects,
+                block_attn_res_segments,
+                drafter,
                 vision,
                 tuner.conclude(),
                 unprepared,
@@ -291,16 +297,15 @@ impl NativePreparationCache {
         let formed = device.programs_formed();
         tracing::info!(
             "programs walked in {:.2} s: imports and launch demand {:.2} s, serving walk {:.2} s, \
-             forming {} programs in {:.2} s of its threads: {} compiled, {} loaded through the \
-             platform's cache in {:.2} s",
+             forming {} programs in {:.2} s of its threads: {} compiled, {} stored loads that \
+             missed (damaged, or declined by the platform)",
             began.elapsed().as_secs_f64(),
             demanded.as_secs_f64(),
             (began.elapsed() - demanded).as_secs_f64(),
             formed.programs - forming.programs,
             formed.seconds - forming.seconds,
             formed.compiles - forming.compiles,
-            formed.platform_loads - forming.platform_loads,
-            formed.platform_load_seconds - forming.platform_load_seconds,
+            formed.load_misses - forming.load_misses,
         );
         Ok(Self {
             readout_choices,
@@ -308,9 +313,10 @@ impl NativePreparationCache {
             import,
             glue,
             target,
-            head,
-            shared_head,
-            draft,
+            attention_rel_bias,
+            block_attn_res_projects,
+            block_attn_res_segments,
+            drafter,
             vision,
             tuned,
             unprepared,
@@ -327,117 +333,85 @@ impl NativePreparationCache {
     /// with its walk: the tuner, which borrows the import kernels, passes on
     /// to the next. No walk prepares the choices for serving: a load does,
     /// from the records. Returns every unit's outcome.
+    ///
+    /// The vision projections, whose objective term is their own, are
+    /// searched apart, after the text's units and within a tuning budget of
+    /// their own, as the second search of the one tuning run: the text's
+    /// search is the same with or without a vision program ([`Search`]).
     pub(super) fn search_programs(
         inputs: PreparationInputs<'_>,
     ) -> Result<Vec<TunedEntry>, CatalogFailure> {
         let PreparationInputs {
-            device,
+            charges,
             plan,
             load,
             limits,
             tuning,
             room,
             selection_limits,
+            method,
             graph_demand,
+            cutoff,
         } = inputs;
-        let recipe_states = ReadoutRecipeStates::default();
+        let device = &charges.device();
+        let _sizing = crate::programs::graph::sizing::SizingScope::enter_with_device(Some(
+            *device.properties(),
+        ));
         // The search imports the weights its units measure through the
         // import kernels.
         let import = imports(&mut Specializer::new(device), plan)?;
-        let epsilon = epsilon(tuning.definition)?;
-        let invocations = invocation_demand(
-            device,
+        let objective = super::tuning::Objective::new(graph_demand.terms.clone());
+        let walks = Walks {
             plan,
+            definition: tuning.definition,
             load,
             limits,
-            tuning,
-            selection_limits,
-            &graph_demand,
-            epsilon,
-            &recipe_states,
-        )?;
+            epsilon: epsilon(tuning.definition)?,
+            recipe_states: ReadoutRecipeStates::default(),
+            selection_limits: Some(selection_limits),
+            method: Some(method),
+            graph_demand: Some(Rc::new(graph_demand)),
+        };
+        let invocations = invocation_demand(&walks, device, load, objective)?;
+        let mut formed = HashSet::new();
+        let mut rounds = |mut tuner, search: Search| {
+            // The search runs in rounds on one tuning clock and budget. A
+            // round whose search replaced a choice a dependant was counted
+            // at (`Tuner::stale`) is followed by one that counts it at the
+            // replacement and forms and searches it there; nothing else is
+            // counted again.
+            loop {
+                let (searched, round_formed) =
+                    walks.search_round(device, tuner, std::mem::take(&mut formed), search)?;
+                formed = round_formed;
+                if !searched.stale() {
+                    break Ok::<_, CatalogFailure>(searched);
+                }
+                tuner = searched.recount();
+            }
+        };
+        // One tuning run: the text search, then the vision search of a
+        // model that sees images, each within the tuning budget from when it
+        // begins, on one clock whose progress is over both.
+        let searches = if plan.vision().is_some() { 2 } else { 1 };
         let mut tuner = Tuner::count(
-            device,
+            charges,
             tuning,
             limits,
-            TuningWeights::new(device, load, tuning.weights, &import),
+            TuningWeights::new(charges, load, tuning.weights, &import),
             invocations,
         )
-        .held_to(room);
-        let mut formed = HashSet::new();
-        // The search runs in rounds on one tuning clock and budget. A round
-        // whose search replaced a choice a dependant was counted at
-        // (`Tuner::stale`) is followed by one that counts it at the
-        // replacement and forms and searches it there; nothing else is
-        // counted again.
-        let searched = loop {
-            // The count also collects every entry without tuning
-            // parameters: the mandatory phase forms them with the units'
-            // canonical programs, so a load after the search forms nothing
-            // the search did not.
-            let (counted, untuned) = {
-                let mut count = Preparation::new(
-                    plan,
-                    tuning.definition,
-                    limits,
-                    epsilon,
-                    recipe_states.clone(),
-                    Some(selection_limits),
-                    Specializer::count_untuned(device, formed),
-                    Tuning::Tuner(tuner),
-                );
-                count.graph_demand = Some(graph_demand.clone());
-                count.walk(plan)?;
-                let Preparation { spec, tuning, .. } = count;
-                (tuning.into_tuner(), spec.into_untuned())
-            };
-            formed = untuned.formed();
-            let censused = {
-                let mut census = Preparation::new(
-                    plan,
-                    tuning.definition,
-                    limits,
-                    epsilon,
-                    recipe_states.clone(),
-                    Some(selection_limits),
-                    Specializer::count(device),
-                    Tuning::Tuner(counted.census(untuned)?),
-                );
-                census.graph_demand = Some(graph_demand.clone());
-                census.walk(plan)?;
-                census.tuning.into_tuner()
-            };
-            let searched = censused.search()?;
-            if !searched.stale() {
-                break searched;
-            }
-            tuner = searched.recount();
-        };
-        // A development survey measures the units it owns in the search's
-        // process, after the search: one more walk that forms nothing and
-        // reads every other unit's published choice. Without an installed
-        // survey there is nothing to measure and no walk.
-        #[cfg(feature = "tuning-survey")]
-        let searched = if !super::tuning::survey::installed() {
-            searched
-        } else {
-            let mut survey = Preparation::new(
-                plan,
-                tuning.definition,
-                limits,
-                epsilon,
-                recipe_states,
-                Some(selection_limits),
-                Specializer::count(device),
-                Tuning::Tuner(searched),
-            );
-            survey.graph_demand = Some(graph_demand);
-            survey.walk(plan)?;
-            survey.tuning.into_tuner()
-        };
+        .held_to(room)
+        .searches(searches);
+        if let Some(cutoff) = cutoff {
+            tuner = tuner.with_cutoff(cutoff);
+        }
+        let mut searched = rounds(tuner, Search::Text)?;
+        if plan.vision().is_some() {
+            searched = rounds(searched.next_search(), Search::Vision)?;
+        }
         // The tuner borrows the import kernels: it ends here, before them.
-        let tuned = searched.conclude();
-        Ok(tuned)
+        Ok(searched.conclude())
     }
 }
 
@@ -446,39 +420,28 @@ impl NativePreparationCache {
 /// under the same settings, so every key it records is the key the tuner
 /// looks up. Physical weight provenance is absent from this map's role and
 /// frequency decisions.
-#[allow(clippy::too_many_arguments)]
 fn invocation_demand(
+    walks: &Walks<'_>,
     device: &Device,
-    plan: &ProgramPlan,
     load: &ModelLoadPlan,
-    limits: TuningLimits,
-    tuning: TuningContext<'_>,
-    selection_limits: crate::ResourceLimits,
-    graph_demand: &GraphInvocationDemand,
-    epsilon: f32,
-    recipe_states: &ReadoutRecipeStates,
+    objective: super::tuning::Objective,
 ) -> Result<super::specialization::InvocationDemand, CatalogFailure> {
-    let mut demand = Preparation::new(
-        plan,
-        tuning.definition,
-        limits,
-        epsilon,
-        recipe_states.clone(),
-        Some(selection_limits),
+    let model = ModelInputs {
+        definition: walks.definition,
+        limits: walks.limits,
+        load,
+    };
+    let (_, served) = walks.walk(
         Specializer::count(device),
-        Tuning::demand(
-            ModelInputs {
-                definition: tuning.definition,
-                limits,
-                load,
-            },
-            device,
-            super::tuning::Objective::new(graph_demand.terms.clone()),
-        ),
-    );
-    demand.graph_demand = Some(graph_demand.clone());
-    demand.walk(plan)?;
-    Ok(demand.tuning.into_invocations())
+        Tuning::served_ranges(model),
+        None,
+    )?;
+    let (_, demand) = walks.walk(
+        Specializer::count(device),
+        Tuning::demand(model, device, objective, served.into_served_rows()),
+        None,
+    )?;
+    Ok(demand.into_invocations())
 }
 
 /// The requests of the native kernels preparing `plan` on `backend` prepares,
@@ -493,24 +456,28 @@ pub(crate) fn kernel_requests(
 ) -> Result<Vec<KernelRequest>, CatalogFailure> {
     let mut spec = Specializer::list(backend);
     imports(&mut spec, plan)?;
-    let mut listing = Preparation::new(
+    let walks = Walks {
         plan,
         definition,
+        load,
         limits,
-        epsilon(definition)?,
-        ReadoutRecipeStates::default(),
-        None,
+        epsilon: epsilon(definition)?,
+        recipe_states: ReadoutRecipeStates::default(),
+        selection_limits: None,
+        method: None,
+        graph_demand: None,
+    };
+    let (spec, _) = walks.walk(
         spec,
         Tuning::Listing(ModelInputs {
             definition,
             limits,
             load,
         }),
-    );
-    listing.walk(plan)?;
+        None,
+    )?;
     let mut seen = HashSet::new();
-    Ok(listing
-        .spec
+    Ok(spec
         .into_requests()
         .into_iter()
         .filter(|request| seen.insert(request.clone()))
@@ -530,7 +497,7 @@ fn epsilon(definition: &ModelDefinition) -> Result<f32, CatalogFailure> {
 }
 
 /// Prepare the weight-import entries of `plan`'s import slots.
-fn imports(
+pub(super) fn imports(
     spec: &mut Specializer<'_>,
     plan: &ProgramPlan,
 ) -> Result<ImportKernels, CatalogFailure> {
@@ -603,13 +570,170 @@ fn selected_row_classes(bound: usize) -> Vec<u64> {
         .collect()
 }
 
+/// What every walk of one preparation shares: the program and model it
+/// walks, the settings each walk is prepared under, and the launches a
+/// tuned walk's units are weighed by. The one maker of a [`Preparation`].
+struct Walks<'p> {
+    plan: &'p ProgramPlan,
+    definition: &'p ModelDefinition,
+    load: &'p ModelLoadPlan,
+    limits: TuningLimits,
+    epsilon: f32,
+    recipe_states: ReadoutRecipeStates,
+    selection_limits: Option<crate::ResourceLimits>,
+    method: Option<crate::PlannedMethod>,
+    /// None for a listing, which weighs nothing.
+    graph_demand: Option<Rc<GraphInvocationDemand>>,
+}
+
+impl Walks<'_> {
+    /// The preparation of one walk under `spec` and `tuning`.
+    fn preparation<'a>(&self, spec: Specializer<'a>, tuning: Tuning<'a>) -> Preparation<'a> {
+        Preparation {
+            limits: self.limits,
+            graph_demand: self.graph_demand.clone(),
+            spec,
+            tuning,
+            recipe_states: self.recipe_states.clone(),
+            selection_limits: self.selection_limits,
+            method: self.method,
+            readout_choices: Vec::new(),
+            readout_packed: HashSet::new(),
+            epsilon: self.epsilon,
+            hidden: self.definition.decoder.hidden,
+            vocabulary: self.load.target_readout_vocabulary(&self.definition.decoder),
+            drafter_vocabulary: self.definition.decoder.active_vocabulary(),
+            block_attn_res: matches!(
+                self.definition.decoder.residual,
+                magnitude_family_contracts::ResidualForm::BlockAttention { .. }
+            ),
+            target: TargetKernels::default(),
+            attention_rel_bias: None,
+            block_attn_res_projects: HashMap::new(),
+            block_attn_res_segments: HashMap::new(),
+            resident_routes: HashMap::new(),
+            resident_selects: HashMap::new(),
+            resident_plain_routes: HashMap::new(),
+            resident_outputs: HashMap::new(),
+            resident_downs: HashMap::new(),
+            resident_choices: HashMap::new(),
+            resident_gate_ups: HashMap::new(),
+            resident_ups: HashMap::new(),
+            drafter: self.plan.drafter().map(|drafter| match drafter {
+                DrafterProgramPlan::Head(_) => PreparedDrafter::Head(Box::default()),
+                DrafterProgramPlan::SharedHead(_) => PreparedDrafter::SharedHead(Box::default()),
+                DrafterProgramPlan::Draft(_) => PreparedDrafter::Draft(Box::default()),
+            }),
+            vision: self.plan.vision().map(|_| VisionKernels::default()),
+            search: None,
+            served_rows: EVERY_ROW,
+        }
+    }
+
+    /// One walk that keeps none of the kernels it meets: its specializer
+    /// and tuning, walked over the entries of `search`, or every entry.
+    fn walk<'a>(
+        &self,
+        spec: Specializer<'a>,
+        tuning: Tuning<'a>,
+        search: Option<Search>,
+    ) -> Result<(Specializer<'a>, Tuning<'a>), CatalogFailure> {
+        let mut preparation = self.preparation(spec, tuning);
+        preparation.search = search;
+        match search {
+            None | Some(Search::Text) => preparation.walk(self.plan).map(drop)?,
+            Some(Search::Vision) => preparation.vision(self.plan)?,
+        }
+        let Preparation { spec, tuning, .. } = preparation;
+        Ok((spec, tuning))
+    }
+
+    /// One round of the search, each of its walks in a frame of its own:
+    /// the count, which also collects every entry without tuning parameters
+    /// but those of `formed`; the census; the search of the censused units;
+    /// and, with a development survey installed, the survey; each over the
+    /// entries of `search`. Returns the searched tuner and every entry formed
+    /// by this round or those before.
+    fn search_round<'a>(
+        &self,
+        device: &'a Device,
+        tuner: Tuner<'a>,
+        formed: HashSet<KernelRequest>,
+        search: Search,
+    ) -> Result<(Tuner<'a>, HashSet<KernelRequest>), CatalogFailure> {
+        let (counted, untuned) = self.count(device, tuner, formed, search)?;
+        let formed = untuned.formed();
+        let searched = self.census(device, counted, untuned, search)?.search()?;
+        #[cfg(feature = "tuning-survey")]
+        let searched = if !super::tuning::survey::installed() {
+            searched
+        } else {
+            self.survey(device, searched, search)?
+        };
+        Ok((searched, formed))
+    }
+
+    /// A round's count: it also collects every entry without tuning
+    /// parameters but those of `formed`, which the mandatory phase forms
+    /// with the units' canonical programs, so a load after the search forms
+    /// nothing the search did not.
+    fn count<'a>(
+        &self,
+        device: &'a Device,
+        tuner: Tuner<'a>,
+        formed: HashSet<KernelRequest>,
+        search: Search,
+    ) -> Result<(Tuner<'a>, UntunedEntries<'a>), CatalogFailure> {
+        let (spec, tuning) = self.walk(
+            Specializer::count_untuned(device, formed),
+            Tuning::Tuner(tuner),
+            Some(search),
+        )?;
+        Ok((tuning.into_tuner(), spec.into_untuned()))
+    }
+
+    /// A round's census of the units with optional work, once the count's
+    /// mandatory phase formed `untuned` and every unit's canonical default.
+    fn census<'a>(
+        &self,
+        device: &Device,
+        counted: Tuner<'a>,
+        untuned: UntunedEntries<'a>,
+        search: Search,
+    ) -> Result<Tuner<'a>, CatalogFailure> {
+        let (_, tuning) = self.walk(
+            Specializer::count(device),
+            Tuning::Tuner(counted.census(untuned)?),
+            Some(search),
+        )?;
+        Ok(tuning.into_tuner())
+    }
+
+    /// A development survey measures the units it owns in the search's
+    /// process, after the round's search: one walk that forms nothing and
+    /// reads every settled unit's published choice, before the search checks
+    /// whether a prerequisite's choice left a dependant stale.
+    #[cfg(feature = "tuning-survey")]
+    fn survey<'a>(
+        &self,
+        device: &Device,
+        searched: Tuner<'a>,
+        search: Search,
+    ) -> Result<Tuner<'a>, CatalogFailure> {
+        let (_, tuning) =
+            self.walk(Specializer::count(device), Tuning::Tuner(searched), Some(search))?;
+        Ok(tuning.into_tuner())
+    }
+}
+
 struct Preparation<'a> {
     limits: TuningLimits,
-    graph_demand: Option<GraphInvocationDemand>,
+    graph_demand: Option<Rc<GraphInvocationDemand>>,
     spec: Specializer<'a>,
     tuning: Tuning<'a>,
     recipe_states: ReadoutRecipeStates,
     selection_limits: Option<crate::ResourceLimits>,
+    method: Option<crate::PlannedMethod>,
     readout_choices: Vec<crate::ReadoutClassChoice>,
     /// Candidate scopes a reader's recipe left packed: no reader of them
     /// may store them as planes.
@@ -617,62 +741,79 @@ struct Preparation<'a> {
     epsilon: f32,
     /// Model width: the static dimension of the feature readout.
     hidden: u64,
-    /// The target's vocabulary: the static dimension of token selection.
+    /// The target's readout vocabulary: rank-local sharded target readout
+    /// width on `P >= 2`, or the full active vocabulary on `P == 1`.
     vocabulary: u64,
+    /// The drafter's readout vocabulary: always the full unsharded active
+    /// vocabulary (`definition.decoder.active_vocabulary()`), since rank-0
+    /// drafters run unsharded over the complete token space even when target
+    /// readout is vocab-sharded across ranks.
+    drafter_vocabulary: u64,
+    block_attn_res: bool,
     target: TargetKernels,
-    /// The tuning case of each fused binding's resident decode route: the
-    /// unit a streamed layer's route follows (`Self::bank_route`).
+    attention_rel_bias: Option<NativeKernel<attention_rel_bias::Entry>>,
+    block_attn_res_projects: HashMap<ProjectRowsKey, RangedKernels<project_rows::Entry>>,
+    block_attn_res_segments:
+        HashMap<ProjectSegmentsKey, RangedKernels<magnitude_kernels::project_segments::Entry>>,
+    /// The tuning case of each fused binding's resident decode route over
+    /// every row it serves, whose ranges a streamed layer's route follows
+    /// (`Self::bank_route`).
     resident_routes: HashMap<RoutedBinding, RoutedRouteSharedTuning>,
     /// The tuning case of each general binding's resident selection: the
     /// unit a streamed layer's selection follows.
     resident_selects: HashMap<GeneralRoutedBinding, RoutedSelectTuning>,
-    /// Each fused binding's resident output, which a streamed layer's
-    /// combine with the CPU site follows.
+    /// Resident plain-input (`LowRankGated` `HyperConnections`) general routed
+    /// layers' route tunings, reused with `S = 0` when preparing
+    /// `routed_route_streamed` for streamed banks.
+    resident_plain_routes: HashMap<GeneralRoutedBinding, RoutedRouteSharedTuning>,
+    /// Each fused binding's resident output over every row it serves, whose
+    /// ranges a streamed layer's combine with the CPU site follows.
     resident_outputs: HashMap<RoutedBinding, RoutedOutputTuning>,
-    /// Each general binding's resident down, which a streamed layer's
-    /// combine with the CPU site follows.
+    /// Each general binding's resident down over every row it serves, whose
+    /// ranges a streamed layer's combine with the CPU site follows.
     resident_downs: HashMap<GeneralRoutedBinding, RoutedDownTuning>,
-    head: Option<HeadKernels>,
-    shared_head: Option<SharedHeadKernels>,
-    draft: Option<DraftKernels>,
+    /// Each fused binding's resident choices' gate/up, which a streamed
+    /// layer's gate/up passes follow.
+    resident_choices: HashMap<RoutedBinding, RoutedChoicesTuning>,
+    /// Each gated general binding's resident gate/up, which a streamed
+    /// layer's gate/up passes follow.
+    resident_gate_ups: HashMap<GeneralRoutedBinding, RoutedGateUpTuning>,
+    resident_ups: HashMap<GeneralRoutedBinding, RoutedUpTuning>,
+    drafter: Option<PreparedDrafter>,
     vision: Option<VisionKernels>,
+    /// The search whose units the walk prepares; none for a walk of every
+    /// entry (a load's, a demand walk or a listing).
+    search: Option<Search>,
+    /// The reachable row-count range of the graph call site currently being
+    /// prepared, derived from its shape contracts.
+    served_rows: Range<u64>,
+}
+
+/// Reachable row-count ranges of a separate draft's non-injection passes,
+/// derived from `draft_graph_classes` shape contracts.
+#[derive(Clone, Debug)]
+struct DraftServedBounds {
+    block: Range<u64>,
+    outputs: Range<u64>,
+    mask_outputs: Range<u64>,
+    slots: Range<u64>,
+    max_mask_outputs: u64,
+}
+
+/// One search of the units of a load. The vision projections tune by an
+/// objective term of their own, so they are searched apart from the text's
+/// units, after them and within a tuning budget of their own
+/// (`search_programs`): the text's search is the same with or without a
+/// vision program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Search {
+    /// Every entry but the vision projections.
+    Text,
+    /// The vision projections alone.
+    Vision,
 }
 
 impl<'a> Preparation<'a> {
-    fn new(
-        plan: &ProgramPlan,
-        definition: &ModelDefinition,
-        limits: TuningLimits,
-        epsilon: f32,
-        recipe_states: ReadoutRecipeStates,
-        selection_limits: Option<crate::ResourceLimits>,
-        spec: Specializer<'a>,
-        tuning: Tuning<'a>,
-    ) -> Self {
-        Self {
-            limits,
-            graph_demand: None,
-            spec,
-            tuning,
-            recipe_states,
-            selection_limits,
-            readout_choices: Vec::new(),
-            readout_packed: HashSet::new(),
-            epsilon,
-            hidden: definition.decoder.hidden,
-            vocabulary: definition.decoder.vocabulary,
-            target: TargetKernels::default(),
-            resident_routes: HashMap::new(),
-            resident_selects: HashMap::new(),
-            resident_outputs: HashMap::new(),
-            resident_downs: HashMap::new(),
-            head: plan.head().map(|_| HeadKernels::default()),
-            shared_head: plan.shared_head().map(|_| SharedHeadKernels::default()),
-            draft: plan.draft().map(|_| DraftKernels::default()),
-            vision: plan.vision().map(|_| VisionKernels::default()),
-        }
-    }
-
     /// Store `scope` as its planes when its head admits them and the
     /// backend has their kernels (`super::readout`): this reader's
     /// selections of up to the backend's `certified_rows` run the certified
@@ -686,6 +827,7 @@ impl<'a> Preparation<'a> {
         norm_scope: WeightScope,
         norm: Element,
         activation: Element,
+        vocabulary: u64,
         prepared: bool,
         selected_rows: Vec<u64>,
         canonical: Option<ProjectionKernels>,
@@ -699,6 +841,7 @@ impl<'a> Preparation<'a> {
         let Some(device) = self.tuning.device() else {
             return Ok(None);
         };
+        let device = &device;
         let backend = device.backend();
         if !crate::programs::graph::readout::reads_progressive_heads(backend)
             .map_err(|outcome| CatalogFailure::Preparation {
@@ -744,7 +887,7 @@ impl<'a> Preparation<'a> {
         let recipe = ReadoutRecipe {
             norm,
             activation,
-            vocabulary: stored_vocabulary.min(self.vocabulary),
+            vocabulary: stored_vocabulary.min(vocabulary),
             hidden,
             parts,
             norm_extent,
@@ -809,7 +952,7 @@ impl<'a> Preparation<'a> {
     fn walk(&mut self, plan: &ProgramPlan) -> Result<GlueKernels, CatalogFailure> {
         if let Some(demand) = &self.graph_demand {
             let mut selection = demand.target.clone();
-            if plan.head().is_some() || plan.shared_head().is_some() {
+            if plan.drafts_with_head() {
                 selection.add(&demand.head);
             }
             self.tuning.set_invocations(selection, true);
@@ -819,9 +962,12 @@ impl<'a> Preparation<'a> {
             self.tuning.set_invocations(demand.target.clone(), true);
         }
         self.target(plan)?;
-        self.head(plan)?;
-        self.shared_head(plan)?;
-        self.draft(plan)?;
+        match plan.drafter() {
+            Some(DrafterProgramPlan::Head(head)) => self.head(head)?,
+            Some(DrafterProgramPlan::SharedHead(head)) => self.shared_head(head)?,
+            Some(DrafterProgramPlan::Draft(draft)) => self.draft(draft)?,
+            None => {}
+        }
         self.vision(plan)?;
         Ok(glue)
     }
@@ -853,12 +999,14 @@ impl<'a> Preparation<'a> {
                     vocabulary: self.vocabulary,
                 },
             )?,
-            token_confidence: match plan.drafts_with_head() || plan.draft().is_some() {
+            // Every drafter's proposals, a fronting load's head's among
+            // them: it drafts a verify pass's (§7.1).
+            token_confidence: match plan.drafter().is_some() {
                 true => fixed!(self.spec, token_confidence, String::new()),
                 false => None,
             },
             conditioning_overlay: fixed!(self.spec, conditioning_overlay, "fixed"),
-            selection_notice: match plan.notices_selection() {
+            selection_notice: match plan.copies_token_rows() {
                 true => fixed!(self.spec, selection_notice, "fixed"),
                 false => None,
             },
@@ -907,6 +1055,15 @@ impl<'a> Preparation<'a> {
             }),
         )? {
             self.target.embedding.insert(b, kernel);
+        }
+        if let Some(nw) = target.entry_norm() {
+            if let Some(kernel) = spec.fixed(
+                &format!("entry_norm {nw:?}"),
+                &[],
+                post_norm_residual::native_entry_with(post_norm_residual::Elements { NW: nw }),
+            )? {
+                self.target.entry_norm.insert(nw, kernel);
+            }
         }
         // The decoder blocks of a draft head reading target history are
         // prepared with the target's, by binding: their layers are the
@@ -1027,83 +1184,148 @@ impl<'a> Preparation<'a> {
         // and a walk that tunes nothing (the count, the census) must not
         // meet it again at each of them, or its launches per step would be
         // counted once per layer.
+        let shared_head_served = self.shared_head_served_rows();
+        let is_block_attn_res = self.block_attn_res;
         let mut mixers = HashSet::new();
         let mut feeds = HashSet::new();
-        for block in target.blocks().iter().chain(head_blocks) {
-            if let Some(calls) = mixer_demand.get(&block.mixer()) {
-                self.tuning.set_invocations(calls.clone(), false);
-            }
-            match Some(block.mixer()).filter(|slot| mixers.insert(*slot)) {
-                Some(MixerProgramSlot::Attention(b)) if !self.target.attention.contains_key(&b) => {
-                    if let Some(kernels) = self.attention(b, attention_layers.scopes(b))? {
-                        self.target.attention.insert(b, kernels);
-                    }
+        for (block, block_served) in target
+            .blocks()
+            .iter()
+            .map(|block| (block, EVERY_ROW))
+            .chain(
+                head_blocks
+                    .iter()
+                    .map(|block| (block, shared_head_served.clone())),
+            )
+        {
+            self.with_served_rows(block_served, |this| {
+                if let Some(calls) = mixer_demand.get(&block.mixer()) {
+                    this.tuning.set_invocations(calls.clone(), false);
                 }
-                Some(MixerProgramSlot::Recurrent(b)) if !self.target.recurrent.contains_key(&b) => {
-                    if let Some(kernels) = self.recurrent(b, recurrent_layers.scopes(b))? {
-                        self.target.recurrent.insert(b, kernels);
-                    }
-                }
-                Some(MixerProgramSlot::StateSpace(b))
-                    if !self.target.state_space.contains_key(&b) =>
-                {
-                    if let Some(kernels) = self.state_space(b, state_space_layers.scopes(b))? {
-                        self.target.state_space.insert(b, kernels);
-                    }
-                }
-                Some(MixerProgramSlot::ShortConv(b))
-                    if !self.target.short_conv.contains_key(&b) =>
-                {
-                    if let Some(kernels) = self.short_conv(b, short_conv_layers.scopes(b))? {
-                        self.target.short_conv.insert(b, kernels);
-                    }
-                }
-                Some(
-                    MixerProgramSlot::Attention(_)
-                    | MixerProgramSlot::Recurrent(_)
-                    | MixerProgramSlot::StateSpace(_)
-                    | MixerProgramSlot::ShortConv(_),
-                )
-                | None => {}
-            }
-            if let Some(calls) = block.feed_forward().and_then(|feed| feed_demand.get(&feed)) {
-                self.tuning.set_invocations(calls.clone(), false);
-            }
-            match block.feed_forward().filter(|slot| feeds.insert(*slot)) {
-                Some(FeedForwardProgramSlot::Dense(b)) if !self.target.dense.contains_key(&b) => {
-                    if let Some(kernels) = self.dense(b, dense_layers.scopes(b))? {
-                        self.target.dense.insert(b, kernels);
-                    }
-                }
-                Some(FeedForwardProgramSlot::Routed(b)) if !self.target.routed.contains_key(&b) => {
-                    if let Some(kernels) = self.routed(b, routed_layers.scopes(b))? {
-                        self.target.routed.insert(b, kernels);
-                    }
-                }
-                Some(FeedForwardProgramSlot::GeneralRouted(b))
-                    if !self.target.general_routed.contains_key(&b) =>
-                {
-                    if let Some(kernels) =
-                        self.general_routed(b, general_routed_layers.scopes(b))?
+                match Some(block.mixer()).filter(|slot| mixers.insert(*slot)) {
+                    Some(MixerProgramSlot::Attention(_)) if is_block_attn_res => {}
+                    Some(MixerProgramSlot::Attention(b))
+                        if !this.target.attention.contains_key(&b) =>
                     {
-                        self.target.general_routed.insert(b, kernels);
+                        if let Some(kernels) = this.attention(b, attention_layers.scopes(b))? {
+                            this.target.attention.insert(b, kernels);
+                        }
+                    }
+                    Some(MixerProgramSlot::Recurrent(b))
+                        if !this.target.recurrent.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.recurrent(b, recurrent_layers.scopes(b))? {
+                            this.target.recurrent.insert(b, kernels);
+                        }
+                    }
+                    Some(MixerProgramSlot::StateSpace(b))
+                        if !this.target.state_space.contains_key(&b) =>
+                    {
+                        if let Some(kernels) =
+                            this.state_space(b, state_space_layers.scopes(b))?
+                        {
+                            this.target.state_space.insert(b, kernels);
+                        }
+                    }
+                    Some(MixerProgramSlot::ShortConv(b))
+                        if !this.target.short_conv.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.short_conv(b, short_conv_layers.scopes(b))? {
+                            this.target.short_conv.insert(b, kernels);
+                        }
+                    }
+                    Some(
+                        MixerProgramSlot::Attention(_)
+                        | MixerProgramSlot::Recurrent(_)
+                        | MixerProgramSlot::StateSpace(_)
+                        | MixerProgramSlot::ShortConv(_),
+                    )
+                    | None => {}
+                }
+                if let Some(calls) = block.feed_forward().and_then(|feed| feed_demand.get(&feed)) {
+                    this.tuning.set_invocations(calls.clone(), false);
+                }
+                match block.feed_forward().filter(|slot| feeds.insert(*slot)) {
+                    Some(FeedForwardProgramSlot::Dense(b))
+                        if !this.target.dense.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.dense(b, dense_layers.scopes(b))? {
+                            this.target.dense.insert(b, kernels);
+                        }
+                    }
+                    Some(FeedForwardProgramSlot::Routed(b))
+                        if !this.target.routed.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.routed(b, routed_layers.scopes(b))? {
+                            this.target.routed.insert(b, kernels);
+                        }
+                    }
+                    Some(FeedForwardProgramSlot::GeneralRouted(b))
+                        if !this.target.general_routed.contains_key(&b) =>
+                    {
+                        if let Some(kernels) =
+                            this.general_routed(b, general_routed_layers.scopes(b))?
+                        {
+                            this.target.general_routed.insert(b, kernels);
+                        }
+                    }
+                    Some(FeedForwardProgramSlot::Parallel(b))
+                        if !this.target.parallel.contains_key(&b) =>
+                    {
+                        if let Some(kernels) = this.parallel(b, parallel_layers.scopes(b))? {
+                            this.target.parallel.insert(b, kernels);
+                        }
+                    }
+                    Some(
+                        FeedForwardProgramSlot::Dense(_)
+                        | FeedForwardProgramSlot::Routed(_)
+                        | FeedForwardProgramSlot::GeneralRouted(_)
+                        | FeedForwardProgramSlot::Parallel(_),
+                    )
+                    | None => {}
+                }
+                Ok::<_, CatalogFailure>(())
+            })?;
+        }
+        if is_block_attn_res {
+            let mut rel_bias_scopes = Vec::new();
+            let mut rel_bias_activation = None;
+            let mut rel_bias_widths = None;
+            let mut rel_bias_demand = InvocationCounts::default();
+            for (index, block) in target.blocks().iter().enumerate() {
+                if let MixerProgramSlot::Attention(binding) = block.mixer() {
+                    rel_bias_scopes.push(sublayer_scope(index, 0));
+                    rel_bias_activation.get_or_insert(binding.activation);
+                    rel_bias_widths.get_or_insert(binding.shape.widths);
+                    if let Some(demand) = &self.graph_demand {
+                        rel_bias_demand.add(&demand.target);
                     }
                 }
-                Some(FeedForwardProgramSlot::Parallel(b))
-                    if !self.target.parallel.contains_key(&b) =>
-                {
-                    if let Some(kernels) = self.parallel(b, parallel_layers.scopes(b))? {
-                        self.target.parallel.insert(b, kernels);
-                    }
-                }
-                Some(
-                    FeedForwardProgramSlot::Dense(_)
-                    | FeedForwardProgramSlot::Routed(_)
-                    | FeedForwardProgramSlot::GeneralRouted(_)
-                    | FeedForwardProgramSlot::Parallel(_),
-                )
-                | None => {}
             }
+            if let Some(activation) = rel_bias_activation {
+                let window = history_window(&self.tuning.model(), &rel_bias_scopes).map_err(
+                    |outcome| CatalogFailure::Preparation {
+                        entry: "attention_rel_bias",
+                        bindings: format!("A={}", activation.name()),
+                        outcome,
+                    },
+                )?;
+                self.tuning.set_invocations(rel_bias_demand, false);
+                if let Some(kernel) = self.spec.tuned(
+                    &mut self.tuning,
+                    &AttentionRelBiasTuning {
+                        activation,
+                        scopes: rel_bias_scopes,
+                        window,
+                        kv_heads: rel_bias_widths.map_or(1, |w| w.kv_heads),
+                        group: rel_bias_widths.map_or(1, |w| w.group),
+                        head_dim: rel_bias_widths.map_or(128, |w| w.width),
+                    },
+                )? {
+                    self.attention_rel_bias = Some(kernel);
+                }
+            }
+            self.block_attn_res_projections()?;
         }
         if let Some(demand) = &self.graph_demand {
             self.tuning.set_invocations(demand.target.clone(), true);
@@ -1173,47 +1395,46 @@ impl<'a> Preparation<'a> {
             }
         }
         let mut sites = Vec::new();
+        let mut low_rank = Vec::new();
         let mut sinkhorn = Vec::new();
         for (index, block) in target.blocks().iter().enumerate() {
             match block.block_streams() {
                 None => {}
-                Some(BlockStreams::LowRank(binding)) => sites.extend(binding.entries().scoped([
-                    sublayer_scope(index, 0),
-                    sublayer_scope(index, 1),
-                    WeightScope::Target,
-                ])),
+                Some(BlockStreams::LowRank(binding)) => {
+                    low_rank.push(binding.geometry);
+                    sites.extend(binding.entries().scoped([
+                        sublayer_scope(index, 0),
+                        sublayer_scope(index, 1),
+                        WeightScope::Target,
+                    ]));
+                }
                 Some(BlockStreams::Sinkhorn(binding)) => sinkhorn.push(binding),
             }
         }
         let mut streams = std::mem::take(&mut self.target.streams);
-        self.streams(&mut streams, &sites, &sinkhorn)?;
+        self.streams(&mut streams, &sites, &low_rank, &sinkhorn)?;
         self.target.streams = streams;
         let b = target.readout();
         let bindings = format!("{b:?}");
-        let features = self.target_features(&bindings, b.norm, b.activation)?;
+        let features = self.readout_features(WeightScope::Target, &bindings, b.norm, b.activation)?;
         let head = match b.head {
             ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
-                let head = self.spec.tuned(
-                    &mut self.tuning,
-                    &HeadRowsTuning {
-                        projection_scope: WeightScope::Target,
-                        norm_scope: WeightScope::Target,
-                        norm: b.norm,
-                        weight,
-                        activation: b.activation,
-                        epsilon: self.epsilon,
-                        rows: None,
-                    },
-                )?;
-                let selected = self.spec.tuned(
-                    &mut self.tuning,
-                    &SelectedRowsTuning {
-                        norm: b.norm,
-                        weight,
-                        activation: b.activation,
-                        epsilon: self.epsilon,
-                    },
-                )?;
+                let head = self.projection(HeadRowsTuning {
+                    projection_scope: WeightScope::Target,
+                    norm_scope: WeightScope::Target,
+                    norm: b.norm,
+                    weight,
+                    activation: b.activation,
+                    epsilon: self.epsilon,
+                    rows: Some(self.vocabulary),
+                })?;
+                let selected = self.projection(SelectedRowsTuning {
+                    norm: b.norm,
+                    weight,
+                    activation: b.activation,
+                    epsilon: self.epsilon,
+                    rows: Some(self.vocabulary),
+                })?;
                 head.zip(selected)
                     .map(|(head, selected)| ReadoutHeadKernels::Packed { head, selected })
             }
@@ -1223,6 +1444,7 @@ impl<'a> Preparation<'a> {
             WeightScope::Target,
             b.norm,
             b.activation,
+            self.vocabulary,
             false,
             selected_row_classes(
                 self.selection_limits
@@ -1251,11 +1473,13 @@ impl<'a> Preparation<'a> {
                 .insert(b, ReadoutKernels { features, head });
         }
         if let Some(b) = target.features() {
-            if let Some(kernel) = self.target_features(&format!("{b:?}"), b.norm, b.activation)? {
+            if let Some(kernel) =
+                self.readout_features(WeightScope::Target, &format!("{b:?}"), b.norm, b.activation)?
+            {
                 self.target.features.insert(b, kernel);
             }
         }
-        if let Some(taps) = target.taps() {
+        if let Some(taps) = target.taps().filter(|t| t.linear_fusion) {
             self.taps(taps)?;
         }
         Ok(())
@@ -1272,26 +1496,37 @@ impl<'a> Preparation<'a> {
             bindings,
             tap_rows::Elements { A: activation }
         );
-        let fusion = self.spec.tuned(
-            &mut self.tuning,
-            &ProjectRowsTuning {
-                weight: taps.fusion,
-                activation,
-                kind: WeightKind::DraftFusion,
-                groups: 1,
-                output: Element::f32(),
-                scopes: vec![WeightScope::Draft],
-            },
-        )?;
+        let collapse = match taps.streams {
+            None => Some(None),
+            Some(streams) => self
+                .spec
+                .fixed(
+                    &format!("H={} S={streams} P=0", self.hidden),
+                    &[("H", self.hidden), ("S", streams), ("P", 0)],
+                    stream_collapse::native_entry(),
+                )?
+                .map(Some),
+        };
+        let fusion = self.projection(ProjectRowsTuning::single(
+            taps.fusion,
+            activation,
+            WeightKind::DraftFusion,
+            1,
+            Element::f32(),
+            vec![WeightScope::Draft],
+        ))?;
         let features = fixed!(
             self.spec,
             feature_rows,
             bindings,
             feature_rows::Elements { A: activation }
         );
-        if let (Some(tap), Some(fusion), Some(features)) = (tap, fusion, features) {
+        if let (Some(tap), Some(collapse), Some(fusion), Some(features)) =
+            (tap, collapse, fusion, features)
+        {
             self.target.taps = Some(TapKernels {
                 tap,
+                collapse,
                 fusion,
                 features,
             });
@@ -1299,10 +1534,13 @@ impl<'a> Preparation<'a> {
         Ok(())
     }
 
-    /// `readout_features_rows` over the target decoder's exit: the exit
-    /// site's partial rows, or the final row under the output norm.
-    fn target_features(
+    /// `readout_features_rows` over `scope`'s readout input form
+    /// (`ModelInputs::readout_form`): a low-rank exit site's collapsed plain
+    /// row (`PT = 1, NM = 0`), or the final row under the output norm
+    /// (`PT = 1, NM = D`).
+    fn readout_features(
         &mut self,
+        scope: WeightScope,
         bindings: &str,
         norm: Element,
         activation: Element,
@@ -1310,7 +1548,7 @@ impl<'a> Preparation<'a> {
         let form = self
             .tuning
             .model()
-            .readout_form(WeightScope::Target, self.hidden)
+            .readout_form(scope, self.hidden)
             .map_err(|outcome| CatalogFailure::Preparation {
                 entry: "readout_features_rows",
                 bindings: bindings.into(),
@@ -1339,6 +1577,58 @@ impl<'a> Preparation<'a> {
         )
     }
 
+    /// Prepare the affine history prefill kernels: `Unlisted` and, when a
+    /// launch lists the tiles its rows see, `Listed` as well.
+    fn affine_prefill_kernels(
+        &mut self,
+        binding: AttentionBinding,
+        window: Option<u64>,
+        base: AttentionMix,
+    ) -> Result<
+        Option<(
+            NativeKernel<attention_prefill_k8v4::Entry>,
+            Option<NativeKernel<attention_prefill_k8v4::Entry>>,
+        )>,
+        CatalogFailure,
+    > {
+        let lists = crate::operators::attention::graph::lists_history_tiles(binding)
+            && crate::planning::reads_decoded_history(
+                self.spec.backend(),
+                self.spec.forms_tensor_operations(),
+                binding.shape.widths.width,
+                binding.selection.is_some(),
+            );
+        // A launch whose rows see at most one request's history lists the tiles
+        // they see; the unlisted kernel serves the others, or every launch
+        // where nothing lists.
+        let capacity = super::tuning::request_history_rows(
+            &self.tuning.model(),
+            magnitude_state::KvCodec::AffineK8V4,
+            window,
+        )
+        .map_err(|outcome| CatalogFailure::Preparation {
+            entry: "attention_prefill_k8v4",
+            bindings: format!("{:?}", binding.shape),
+            outcome,
+        })?;
+        let mut unlisted = base.clone();
+        if lists {
+            unlisted.listing = PrefillListing::Unlisted { capacity };
+        }
+        let prefill = self
+            .spec
+            .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(unlisted))?;
+        let prefill_listed = if lists {
+            let mut listed = base;
+            listed.listing = PrefillListing::Listed { capacity };
+            self.spec
+                .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(listed))?
+        } else {
+            None
+        };
+        Ok(prefill.map(|prefill| (prefill, prefill_listed)))
+    }
+
     fn attention(
         &mut self,
         binding: AttentionBinding,
@@ -1350,14 +1640,11 @@ impl<'a> Preparation<'a> {
             output,
             ..
         } = binding;
-        let project = self.spec.tuned(
-            &mut self.tuning,
-            &AttentionProjectTuning {
-                binding,
-                scopes: scopes.clone(),
-                epsilon: self.epsilon,
-            },
-        )?;
+        let project = self.projection(AttentionProjectTuning {
+            binding,
+            scopes: scopes.clone(),
+            epsilon: self.epsilon,
+        })?;
         // A low-rank query's widening and up projection, tuned over the
         // layers' `up` weights.
         let low_rank_query = match binding.low_rank_query {
@@ -1369,14 +1656,11 @@ impl<'a> Preparation<'a> {
                     format!("A={}", activation.name()),
                     widen_rows::Elements { A: activation }
                 );
-                let project = self.spec.tuned(
-                    &mut self.tuning,
-                    &LowRankQueryProjectTuning {
-                        binding,
-                        low_rank,
-                        scopes: scopes.clone(),
-                    },
-                )?;
+                let project = self.projection(LowRankQueryProjectTuning {
+                    binding,
+                    low_rank,
+                    scopes: scopes.clone(),
+                })?;
                 widen
                     .zip(project)
                     .map(|(widen, project)| Some(LowRankQueryKernels { widen, project }))
@@ -1397,13 +1681,13 @@ impl<'a> Preparation<'a> {
                 outcome,
             }
         })?;
+        let epsilon = self.epsilon;
         let mix = || AttentionMix {
             codec: binding.history,
             activation,
-            shape,
+            shape: shape.unit(),
             scopes: scopes.clone(),
-            epsilon: self.epsilon,
-            decode_rows: None,
+            epsilon,
             listing: PrefillListing::Every,
             window,
             selection: binding.selection,
@@ -1424,49 +1708,26 @@ impl<'a> Preparation<'a> {
                 })?;
         let history = match binding.history.encoding() {
             magnitude_state::HistoryEncoding::Dense => {
-                // As for K8/V4, multi-row launches (draft blocks,
-                // verification) get their own tuning identity, so their
-                // grouped form is not displaced by the single-row one. CUDA
-                // also changes history-tile row capacity with its warp count.
-                let split_decode = matches!(
-                    self.spec.backend(),
-                    seismic::BackendName::Metal
-                        | seismic::BackendName::Vulkan
-                        | seismic::BackendName::Cuda
-                ) && self.limits.max_rows >= 2;
+                // One decode kernel serves every decode row: its tuned
+                // parameters set each row's reduction order, so no row class
+                // is tuned apart.
                 let decode = if crate::operators::attention::graph::dense_decodes(
                     self.spec.backend(),
                     binding,
                 )? {
-                    let mut single = mix();
-                    if split_decode {
-                        single.decode_rows = Some(1..2);
-                    }
-                    let single = self
-                        .spec
-                        .tuned(&mut self.tuning, &AttentionDecodeTuning(single))?;
-                    let verify = if split_decode {
-                        let mut selected = mix();
-                        selected.decode_rows =
-                            Some(2..crate::operators::attention::graph::DECODE_ROWS + 1);
-                        self.spec
-                            .tuned(&mut self.tuning, &AttentionDecodeTuning(selected))?
-                    } else {
-                        None
-                    };
-                    single.map(|single| DenseDecodeKernels::Decode { single, verify })
+                    self.spec
+                        .tuned(&mut self.tuning, &AttentionDecodeTuning(mix()))?
+                        .map(DenseDecodeKernels::Decode)
                 } else {
                     // The prefill entry attends the decode row classes, tuned
                     // on them alone.
-                    let mut rows = visible();
-                    rows.decode_rows = Some(1..crate::operators::attention::graph::DECODE_ROWS + 1);
                     self.spec
-                        .tuned(&mut self.tuning, &AttentionPrefillTuning(rows))?
+                        .tuned(&mut self.tuning, &AttentionPrefillTuning(visible(), PrefillRows::Decode))?
                         .map(DenseDecodeKernels::Prefill)
                 };
                 let prefill = self
                     .spec
-                    .tuned(&mut self.tuning, &AttentionPrefillTuning(visible()))?;
+                    .tuned(&mut self.tuning, &AttentionPrefillTuning(visible(), PrefillRows::Prefill))?;
                 let append = fixed!(
                     self.spec,
                     attention_append_dense,
@@ -1488,102 +1749,19 @@ impl<'a> Preparation<'a> {
                     )
             }
             magnitude_state::HistoryEncoding::Affine => {
-                let split_decode = matches!(
-                    self.spec.backend(),
-                    seismic::BackendName::Metal
-                        | seismic::BackendName::Vulkan
-                        | seismic::BackendName::Cuda
-                ) && self.limits.max_rows >= 2;
-                let mut single = mix();
-                // The base kernel serves only single-row decode when the
-                // graph binds separate verification kernels. Pricing their
-                // rows here as well would duplicate the same served work.
-                if split_decode {
-                    single.decode_rows = Some(1..2);
-                }
-                let decode = self
-                    .spec
-                    .tuned(&mut self.tuning, &AttentionDecodeK8V4Tuning(single))?;
-                let packed_four_rows = split_decode
-                    && separates_packed_attention_rows(
-                        self.spec.backend(),
-                        shape.widths.group,
-                        shape.widths.width,
-                        self.limits.max_rows,
-                    );
-                let verify = if split_decode {
-                    let mut selected = mix();
-                    selected.decode_rows = Some(
-                        2..if packed_four_rows {
-                            4
-                        } else {
-                            crate::operators::attention::graph::DECODE_ROWS + 1
-                        },
-                    );
-                    self.spec
-                        .tuned(&mut self.tuning, &AttentionDecodeK8V4Tuning(selected))?
-                } else {
-                    None
-                };
-                // The packed form reuses each K/V tile across four Verify
-                // rows. Give that workload its own tuning identity so
-                // shorter and wider rows cannot displace its form.
-                let verify_four = if packed_four_rows {
-                    let mut selected = mix();
-                    selected.decode_rows = Some(4..5);
-                    self.spec
-                        .tuned(&mut self.tuning, &AttentionDecodeK8V4Tuning(selected))?
-                } else {
-                    None
-                };
-                let verify_eight = if packed_four_rows && self.limits.max_rows >= 5 {
-                    let mut selected = mix();
-                    selected.decode_rows =
-                        Some(5..crate::operators::attention::graph::DECODE_ROWS + 1);
-                    self.spec
-                        .tuned(&mut self.tuning, &AttentionDecodeK8V4Tuning(selected))?
-                } else {
-                    None
-                };
+                // Ranged across decode rows (`1..2` vs `2..VERIFY_ROWS+1`) so
+                // multi-row verify selects `attention_decode_k8v4_partial_multi`
+                // without affecting `M = 1` decode.
+                let decode = self.served_projection(
+                    DECODE_SERVED,
+                    AttentionDecodeK8V4Tuning(mix()),
+                )?;
                 // Where the entry's forms differ by it, a launch that lists
                 // the history row tiles its rows see and one that does not
                 // are two kernels with their own admissible forms.
                 // (`StateResourcePlan::lists_history_tiles`, of the opened
                 // device's own fact; graph preparation checks they agree.)
-                let lists = crate::operators::attention::graph::lists_history_tiles(binding)
-                    && crate::planning::reads_decoded_history(
-                        self.spec.backend(),
-                        self.spec.forms_tensor_operations(),
-                        shape.widths.width,
-                    );
-                // A launch whose rows see at most one request's history
-                // lists the tiles they see; the unlisted kernel serves the
-                // others, or every launch where nothing lists.
-                let capacity = super::tuning::request_history_rows(
-                    &self.tuning.model(),
-                    magnitude_state::KvCodec::AffineK8V4,
-                    window,
-                )
-                .map_err(|outcome| CatalogFailure::Preparation {
-                    entry: "attention_prefill_k8v4",
-                    bindings: format!("{shape:?}"),
-                    outcome,
-                })?;
-                let mut unlisted = visible();
-                if lists {
-                    unlisted.listing = PrefillListing::Unlisted { capacity };
-                }
-                let prefill = self
-                    .spec
-                    .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(unlisted))?;
-                let prefill_listed = if lists {
-                    let mut listed = visible();
-                    listed.listing = PrefillListing::Listed { capacity };
-                    self.spec
-                        .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(listed))?
-                } else {
-                    None
-                };
+                let prefill = self.affine_prefill_kernels(binding, window, visible())?;
                 let append = fixed!(
                     self.spec,
                     attention_append_k8v4,
@@ -1597,14 +1775,13 @@ impl<'a> Preparation<'a> {
                     .zip(prefill)
                     .zip(append)
                     .map(
-                        |((decode, prefill), append)| AttentionHistoryKernels::AffineK8V4 {
-                            append,
-                            decode,
-                            verify,
-                            verify_four,
-                            verify_eight,
-                            prefill,
-                            prefill_listed,
+                        |((decode, (prefill, prefill_listed)), append)| {
+                            AttentionHistoryKernels::AffineK8V4 {
+                                append,
+                                decode,
+                                prefill,
+                                prefill_listed,
+                            }
                         },
                     )
             }
@@ -1612,53 +1789,26 @@ impl<'a> Preparation<'a> {
                 unreachable!("the attention form refuses a rotated K4/V4 history")
             }
         };
-        // A selected read's indexer: its projection, tuned over the layers'
-        // indexer weights, and its selection at the attention's rotary.
+        // A selected read's keys, indexer and reads, and its codec's
+        // WorkList prefill.
         let selection = match binding.selection {
             None => Some(None),
             Some(selection) => {
-                let project = self.spec.tuned(
-                    &mut self.tuning,
-                    &IndexerProjectTuning {
-                        binding,
-                        selection,
-                        scopes: scopes.clone(),
-                        epsilon: self.epsilon,
-                    },
-                )?;
-                let select = fixed!(
-                    self.spec,
-                    indexer_select,
-                    format!("{selection:?};P={}", shape.widths.rotary_pairs),
-                    indexer_select::Elements {
-                        A: binding.activation
-                    },
-                    statics
-                        & [
-                            ("H", selection.shape.heads),
-                            ("P", shape.widths.rotary_pairs),
-                            ("S", selection.shape.width - 2 * shape.widths.rotary_pairs),
-                            ("SB", selection.shape.block),
-                        ]
-                );
                 let prefill = match binding.history.encoding() {
                     magnitude_state::HistoryEncoding::Affine => self
-                        .spec
-                        .tuned(&mut self.tuning, &AttentionPrefillK8V4Tuning(mix()))?
-                        .map(SelectedPrefillKernel::AffineK8V4),
+                        .affine_prefill_kernels(binding, window, mix())?
+                        .map(|(prefill, prefill_listed)| SelectedPrefillKernel::AffineK8V4 {
+                            prefill,
+                            prefill_listed,
+                        }),
                     _ => self
                         .spec
-                        .tuned(&mut self.tuning, &AttentionPrefillTuning(mix()))?
+                        .tuned(&mut self.tuning, &AttentionPrefillTuning(mix(), PrefillRows::Prefill))?
                         .map(SelectedPrefillKernel::Dense),
                 };
-                match (project, select, prefill) {
-                    (Some(project), Some(select), Some(prefill)) => Some(Some(SelectionKernels {
-                        project,
-                        select,
-                        prefill,
-                    })),
-                    _ => None,
-                }
+                // Every entry is prepared whatever another yields: a demand
+                // walk collects each one's launches.
+                self.selection(binding, selection, &scopes, prefill)?.map(Some)
             }
         };
         // A grouped output's first product publishes the activation rows the
@@ -1666,33 +1816,40 @@ impl<'a> Preparation<'a> {
         let grouped = match binding.grouped {
             None => Some(None),
             Some(grouped) => self
-                .spec
-                .tuned(
-                    &mut self.tuning,
-                    &ProjectRowsTuning {
-                        weight: grouped.element,
-                        activation,
-                        kind: WeightKind::AttentionOutputGrouped,
-                        groups: grouped.shape.groups,
-                        output: activation,
-                        scopes: scopes.clone(),
-                    },
-                )?
+                .projection(ProjectRowsTuning::single(
+                    grouped.element,
+                    activation,
+                    WeightKind::AttentionOutputGrouped,
+                    grouped.shape.groups,
+                    activation,
+                    scopes.clone(),
+                ))?
+                .map(Some),
+        };
+        // An absorbed query's per-head products publish the activation
+        // rows the history entry attends with.
+        let absorbed = match binding.absorbed() {
+            None => Some(None),
+            Some(absorbed) => self
+                .projection(ProjectRowsTuning::single(
+                    absorbed.element,
+                    activation,
+                    WeightKind::QueryKeys,
+                    absorbed.shape.heads,
+                    activation,
+                    scopes.clone(),
+                ))?
                 .map(Some),
         };
         let output = match binding.tail {
             SublayerTail::Residual => self
-                .spec
-                .tuned(
-                    &mut self.tuning,
-                    &AttentionOutputTuning {
-                        output,
-                        activation,
-                        shape,
-                        input: binding.output_input(),
-                        scopes,
-                    },
-                )?
+                .projection(AttentionOutputTuning {
+                    output,
+                    activation,
+                    shape: shape.unit(),
+                    input: binding.output_input(),
+                    scopes,
+                })?
                 .map(SublayerOutput::Residual),
             SublayerTail::PostNorm { norm, .. } => self
                 .post_norm(
@@ -1703,13 +1860,24 @@ impl<'a> Preparation<'a> {
                     scopes,
                 )?
                 .map(SublayerOutput::PostNorm),
+            SublayerTail::GatedPostNorm { norm, gate } => self
+                .gated_post_norm(
+                    WeightKind::AttentionOutput,
+                    output,
+                    activation,
+                    norm,
+                    gate,
+                    scopes,
+                )?
+                .map(SublayerOutput::GatedPostNorm),
         };
-        Ok(match (project, history, output, grouped, selection, low_rank_query, picked) {
+        Ok(match (project, history, output, grouped, absorbed, selection, low_rank_query, picked) {
             (
                 Some(project),
                 Some(history),
                 Some(output),
                 Some(grouped),
+                Some(absorbed),
                 Some(selection),
                 Some(low_rank_query),
                 Some(picked),
@@ -1720,6 +1888,7 @@ impl<'a> Preparation<'a> {
                     history,
                     output,
                     grouped,
+                    absorbed,
                     selection,
                     low_rank_query,
                     picked,
@@ -1743,20 +1912,17 @@ impl<'a> Preparation<'a> {
         let Some(elements) = crate::operators::attention::pooled::PickedElements::of(binding) else {
             return Ok(Some(None));
         };
-        let index = elements.indexer;
+        let index = elements.indexer.indexer;
         let shape = binding.shape;
         let activation = binding.activation;
         let project = |this: &mut Self, elements, segments, input| {
-            this.spec.tuned(
-                &mut this.tuning,
-                &PooledProjectTuning {
-                    elements,
-                    segments,
-                    input,
-                    scopes: scopes.to_vec(),
-                    epsilon: this.epsilon,
-                },
-            )
+            this.projection(PooledProjectTuning {
+                elements,
+                segments,
+                input,
+                scopes: scopes.to_vec(),
+                epsilon: this.epsilon,
+            })
         };
         let hidden = PooledProjectInput::Hidden { hidden: shape.widths.hidden };
         let pairs = shape.widths.rotary_pairs;
@@ -1783,12 +1949,16 @@ impl<'a> Preparation<'a> {
                         Pooling::Identity => PooledProjectInput::Tokens { width: shape.widths.width },
                     },
                 )?;
-                let widen = fixed!(
-                    self.spec,
-                    widen_rows,
-                    format!("A={}", activation.name()),
-                    widen_rows::Elements { A: activation }
-                );
+                let widen = match rows.pooling {
+                    Pooling::Identity => fixed!(
+                        self.spec,
+                        widen_rows,
+                        format!("A={}", activation.name()),
+                        widen_rows::Elements { A: activation }
+                    )
+                    .map(Some),
+                    Pooling::Grouped => Some(None),
+                };
                 let width = [("P", pairs), ("S", shape.widths.width - 2 * pairs)];
                 let pool = match rows.pooling {
                     Pooling::Identity => fixed!(
@@ -1804,11 +1974,11 @@ impl<'a> Preparation<'a> {
                         self.spec,
                         pool_rows,
                         format!("{pooled:?};{shape:?}"),
-                        pool_rows::Elements { A: activation },
+                        pool_rows::Elements { A: activation, Y: activation },
                         statics
                             & [
                                 width.as_slice(),
-                                &[("GT", pooled.gt()), ("RATE", pooled.rate)],
+                                &[("GT", pooled.gt()), ("PR", 0), ("TN", 0), ("RATE", pooled.rate)],
                                 &rotary,
                             ]
                             .concat()
@@ -1841,21 +2011,51 @@ impl<'a> Preparation<'a> {
                  {picked:?} with rows {rows:?}"
             ),
         };
-        let query_project = project(
-            self,
-            elements.query_project,
-            [Some(WeightKind::IndexerQuery), None],
-            PooledProjectInput::QueryRank { rank: elements.query_rank },
-        )?;
-        let weights_project = match elements.weights_project {
-            None => Some(None),
-            Some(elements) => project(
-                self,
+        let indexer = self.indexer(binding, elements.indexer, scopes)?;
+        Ok(rows.zip(indexer).map(|(rows, indexer)| Some(PickedKernels { rows, indexer })))
+    }
+
+    /// An indexer's entries (`IndexerKernels`, `operators::attention::selection`):
+    /// its query and head-weight projections, each tuned over the layers'
+    /// weights at the elements `IndexerElements` assigns, its scores at the
+    /// attention's rotary, its picks and a producing indexer's candidate
+    /// pool.
+    fn indexer(
+        &mut self,
+        binding: AttentionBinding,
+        elements: crate::operators::attention::selection::IndexerElements,
+        scopes: &[WeightScope],
+    ) -> Result<Option<IndexerKernels>, CatalogFailure> {
+        let index = elements.indexer;
+        let shape = binding.shape;
+        let activation = binding.activation;
+        let pairs = shape.widths.rotary_pairs;
+        let project = |this: &mut Self, elements, kind, input| {
+            this.projection(PooledProjectTuning {
                 elements,
-                [Some(WeightKind::IndexerHeadWeights), None],
-                hidden,
+                segments: [Some(kind), None],
+                input,
+                scopes: scopes.to_vec(),
+                epsilon: this.epsilon,
+            })
+        };
+        let hidden = PooledProjectInput::Hidden { hidden: shape.widths.hidden };
+        let query_project = match elements.query_project {
+            None => Some(None),
+            Some(query_elements) => project(
+                self,
+                query_elements,
+                WeightKind::IndexerQuery,
+                match elements.query_rank {
+                    None => hidden,
+                    Some(rank) => PooledProjectInput::QueryRank { rank },
+                },
             )?
             .map(Some),
+        };
+        let weights_project = match elements.weights_project {
+            None => Some(None),
+            Some(elements) => project(self, elements, WeightKind::IndexerHeadWeights, hidden)?.map(Some),
         };
         let score = fixed!(
             self.spec,
@@ -1864,17 +2064,14 @@ impl<'a> Preparation<'a> {
             indexer_score::Elements { A: activation },
             statics
                 & [
-                    [
-                        ("H", index.heads),
-                        ("P", pairs),
-                        ("S", index.width - 2 * pairs),
-                        ("NQ", index.query_norm),
-                        ("HW", if index.head_weights.is_some() { index.heads } else { 0 }),
-                    ]
-                    .as_slice(),
-                    &rotary,
+                    ("H", index.heads),
+                    ("P", pairs),
+                    ("S", index.width - 2 * pairs),
+                    ("NQ", index.query_norm),
+                    ("HW", if index.head_weights.is_some() { index.heads } else { 0 }),
+                    ("RA", u64::from(shape.form.rotary_adjacent)),
+                    ("RT", u64::from(shape.form.rotary_trailing)),
                 ]
-                .concat()
         );
         let topk = fixed!(self.spec, rows_topk, format!("{index:?}"));
         // A producing indexer's candidate pool.
@@ -1888,28 +2085,100 @@ impl<'a> Preparation<'a> {
             }
             crate::CandidatesBinding::All | crate::CandidatesBinding::Restrict(_) => Some(None),
         };
-        Ok(
-            match (rows, query_project, weights_project, score, topk, candidates) {
-                (
-                    Some(rows),
-                    Some(query_project),
-                    Some(weights_project),
-                    Some(score),
-                    Some(topk),
-                    Some(candidates),
-                ) => Some(Some(PickedKernels {
-                    rows,
-                    indexer: IndexerKernels {
-                        query_project,
-                        weights_project,
-                        score,
-                        topk,
-                        candidates,
-                    },
-                })),
-                _ => None,
-            },
+        Ok(match (query_project, weights_project, score, topk, candidates) {
+            (Some(query_project), Some(weights_project), Some(score), Some(topk), Some(candidates)) => {
+                Some(IndexerKernels { query_project, weights_project, score, topk, candidates })
+            }
+            _ => None,
+        })
+    }
+
+    /// A selected read's entries over token rows (`SelectionKernels`): its
+    /// keys' `u | g` projection over `x` (tuned over the layers' weights at
+    /// the elements `pooled::tokens_project` assigns), their widening and
+    /// pooling into F32 keys (`pool_rows`), its indexer ([`Self::indexer`]),
+    /// its reads (`unit_reads`, and `candidate_rows` listing a row's units,
+    /// no fill), beside the codec's WorkList `prefill`.
+    fn selection(
+        &mut self,
+        binding: AttentionBinding,
+        selection: crate::SelectionBinding,
+        scopes: &[WeightScope],
+        prefill: Option<SelectedPrefillKernel>,
+    ) -> Result<Option<SelectionKernels>, CatalogFailure> {
+        let shape = binding.shape;
+        let activation = binding.activation;
+        let (keys, index) = (selection.keys, selection.indexer);
+        let pairs = shape.widths.rotary_pairs;
+        let fused = binding.fuses_selection_projections();
+        let project = if fused {
+            Some(None)
+        } else {
+            self.projection(PooledProjectTuning {
+                elements: crate::operators::attention::pooled::tokens_project(
+                    activation,
+                    binding.norm,
+                    keys.projection,
+                    keys.gate,
+                    Pooling::Grouped,
+                ),
+                segments: [Some(WeightKind::IndexerKey), keys.gate.map(|_| WeightKind::IndexerKeyGate)],
+                input: PooledProjectInput::Hidden { hidden: shape.widths.hidden },
+                scopes: scopes.to_vec(),
+                epsilon: self.epsilon,
+            })?
+            .map(Some)
+        };
+        let pool = fixed!(
+            self.spec,
+            pool_rows,
+            format!("{selection:?};{shape:?}"),
+            pool_rows::Elements { A: activation, Y: Element::f32() },
+            statics
+                & [
+                    ("P", pairs),
+                    ("S", index.width - 2 * pairs),
+                    ("GT", keys.gt()),
+                    ("PR", keys.pr(selection.shape.block)),
+                    ("TN", keys.tn()),
+                    ("RATE", selection.shape.block),
+                    ("RA", u64::from(shape.form.rotary_adjacent)),
+                    ("RT", u64::from(shape.form.rotary_trailing)),
+                ]
+        );
+        let indexer = self.indexer(
+            binding,
+            crate::operators::attention::selection::IndexerElements::of(
+                binding,
+                index,
+                fused && !binding.key_value_only,
+            ),
+            scopes,
+        )?;
+        let reads = fixed!(self.spec, unit_reads, format!("{selection:?}"));
+        let rows = fixed!(self.spec, candidate_rows, format!("{selection:?}"));
+        let unit_segments = if <select_unit_segments::Entry as seismic::EntryContract>::contract_node_shape(
+            self.spec.backend(),
         )
+        .is_ok()
+        {
+            fixed!(self.spec, select_unit_segments, format!("{selection:?}"))
+        } else {
+            None
+        };
+        Ok(match (project, pool, indexer, reads, rows, prefill) {
+            (Some(project), Some(pool), Some(indexer), Some(reads), Some(rows), Some(prefill)) => {
+                Some(SelectionKernels {
+                    keys: SelectionKeyKernels { project, pool },
+                    indexer,
+                    reads,
+                    rows,
+                    unit_segments,
+                    prefill,
+                })
+            }
+            _ => None,
+        })
     }
 
     /// The state-space entries (`operators::state_space`): the projection and
@@ -1919,14 +2188,11 @@ impl<'a> Preparation<'a> {
         binding: StateSpaceBinding,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<StateSpaceKernels>, CatalogFailure> {
-        let project = self.spec.tuned(
-            &mut self.tuning,
-            &StateSpaceProjectTuning {
-                binding,
-                scopes: scopes.clone(),
-                epsilon: self.epsilon,
-            },
-        )?;
+        let project = self.projection(StateSpaceProjectTuning {
+            binding,
+            scopes: scopes.clone(),
+            epsilon: self.epsilon,
+        })?;
         let state = || StateSpaceState {
             activation: binding.activation,
             shape: binding.shape,
@@ -1953,10 +2219,7 @@ impl<'a> Preparation<'a> {
                     ("P", shape.head_width)
                 ]
         );
-        let output = self.spec.tuned(
-            &mut self.tuning,
-            &StateSpaceOutputTuning { binding, scopes },
-        )?;
+        let output = self.projection(StateSpaceOutputTuning { binding, scopes })?;
         Ok(match (project, step, chunk, gate, output) {
             (Some(project), Some(step), Some(chunk), Some(gate), Some(output)) => {
                 Some(StateSpaceKernels {
@@ -1978,14 +2241,11 @@ impl<'a> Preparation<'a> {
         binding: ShortConvBinding,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<ShortConvKernels>, CatalogFailure> {
-        let project = self.spec.tuned(
-            &mut self.tuning,
-            &ShortConvProjectTuning {
-                binding,
-                scopes: scopes.clone(),
-                epsilon: self.epsilon,
-            },
-        )?;
+        let project = self.projection(ShortConvProjectTuning {
+            binding,
+            scopes: scopes.clone(),
+            epsilon: self.epsilon,
+        })?;
         let rows = fixed!(
             self.spec,
             short_conv_rows,
@@ -1996,14 +2256,10 @@ impl<'a> Preparation<'a> {
         );
         let output = match binding.tail {
             SublayerTail::Residual => self
-                .spec
-                .tuned(
-                    &mut self.tuning,
-                    &ShortConvOutputTuning {
-                        binding,
-                        scopes,
-                    },
-                )?
+                .projection(ShortConvOutputTuning {
+                    binding,
+                    scopes,
+                })?
                 .map(SublayerOutput::Residual),
             SublayerTail::PostNorm { norm, .. } => self
                 .post_norm(
@@ -2014,6 +2270,16 @@ impl<'a> Preparation<'a> {
                     scopes,
                 )?
                 .map(SublayerOutput::PostNorm),
+            SublayerTail::GatedPostNorm { norm, gate } => self
+                .gated_post_norm(
+                    WeightKind::RecurrentOutput,
+                    binding.output,
+                    binding.activation,
+                    norm,
+                    gate,
+                    scopes,
+                )?
+                .map(SublayerOutput::GatedPostNorm),
         };
         Ok(match (project, rows, output) {
             (Some(project), Some(rows), Some(output)) => Some(ShortConvKernels {
@@ -2035,20 +2301,44 @@ impl<'a> Preparation<'a> {
             value_heads: b.value_heads,
             width: b.width,
             convolution_width: b.convolution_width,
+            decay_width: b.decay_width,
             scopes,
         };
+        let epsilon = self.epsilon;
         let state = || RecurrentState {
             recurrent_norm: b.recurrent_norm,
             activation: b.activation,
             shape: shape.clone(),
-            epsilon: self.epsilon,
+            epsilon,
         };
+        let form = match b.form {
+            RecurrentForm::PerHead => self.gated_delta(b, &shape, state())?,
+            RecurrentForm::PerChannel { gate_up, alpha_up, gate_rank, alpha_rank, .. } => {
+                self.kimi_delta(b, [gate_up, alpha_up], [gate_rank, alpha_rank], &shape, state())?
+            }
+        };
+        let output = self.projection(RecurrentOutputTuning {
+            output: b.output,
+            activation: b.activation,
+            shape,
+        })?;
+        Ok(form.zip(output).map(|(form, output)| RecurrentKernels { form, output }))
+    }
+
+    /// A Gated DeltaNet layer's projection and state entries.
+    fn gated_delta(
+        &mut self,
+        b: RecurrentBinding,
+        shape: &RecurrentShape,
+        state: RecurrentState,
+    ) -> Result<Option<RecurrentFormKernels>, CatalogFailure> {
         let form =
             StepForm::of(self.spec.backend()).map_err(|outcome| CatalogFailure::Preparation {
                 entry: "gated_delta_step_convolved",
                 bindings: format!("{b:?}"),
                 outcome,
             })?;
+        let epsilon = self.epsilon;
         let project_tuning = || RecurrentProjectTuning {
             norm: b.norm,
             qkv: b.qkv,
@@ -2057,21 +2347,18 @@ impl<'a> Preparation<'a> {
             beta: b.beta,
             activation: b.activation,
             shape: shape.clone(),
-            epsilon: self.epsilon,
+            epsilon,
         };
         let step = match form {
             StepForm::Step => self
                 .spec
-                .tuned(&mut self.tuning, &RecurrentStepTuning(state()))?
+                .tuned(&mut self.tuning, &RecurrentStepTuning(state.clone()))?
                 .map(RecurrentStepKernels::Step),
             StepForm::Convolved => {
-                let project = self.spec.tuned(
-                    &mut self.tuning,
-                    &RecurrentProjectConvolvedTuning(project_tuning()),
-                )?;
+                let project = self.projection(RecurrentProjectConvolvedTuning(project_tuning()))?;
                 let step = self
                     .spec
-                    .tuned(&mut self.tuning, &RecurrentStepConvolvedTuning(state()))?;
+                    .tuned(&mut self.tuning, &RecurrentStepConvolvedTuning(state.clone()))?;
                 project
                     .zip(step)
                     .map(|(project, step)| RecurrentStepKernels::Convolved { project, step })
@@ -2079,23 +2366,66 @@ impl<'a> Preparation<'a> {
         };
         let chunk = self
             .spec
-            .tuned(&mut self.tuning, &RecurrentChunkTuning(state()))?;
-        let project = self.spec.tuned(&mut self.tuning, &project_tuning())?;
-        let output = self.spec.tuned(
-            &mut self.tuning,
-            &RecurrentOutputTuning {
-                output: b.output,
-                activation: b.activation,
-                shape,
-            },
-        )?;
-        Ok(match (project, step, chunk, output) {
-            (Some(project), Some(step), Some(chunk), Some(output)) => Some(RecurrentKernels {
+            .tuned(&mut self.tuning, &RecurrentChunkTuning(state))?;
+        let project = self.projection(project_tuning())?;
+        Ok(match (project, step, chunk) {
+            (Some(project), Some(step), Some(chunk)) => Some(RecurrentFormKernels::Gated {
                 project,
                 step,
                 chunk,
-                output,
             }),
+            _ => None,
+        })
+    }
+
+    /// A Kimi Delta Attention layer's projection, up projections (publishing
+    /// its gate and decay inputs in A) and state entries.
+    fn kimi_delta(
+        &mut self,
+        b: RecurrentBinding,
+        [gate_up, alpha_up]: [Element; 2],
+        ranks: [u64; 2],
+        shape: &RecurrentShape,
+        state: RecurrentState,
+    ) -> Result<Option<RecurrentFormKernels>, CatalogFailure> {
+        let state = KimiState(state);
+        let step = self
+            .spec
+            .tuned(&mut self.tuning, &KimiStepTuning(state.clone()))?;
+        let chunk = self.spec.tuned(&mut self.tuning, &KimiChunkTuning(state))?;
+        let project = self.projection(KimiProjectTuning {
+            norm: b.norm,
+            qkv: b.qkv,
+            gate: b.gate,
+            alpha: b.alpha,
+            beta: b.beta,
+            activation: b.activation,
+            ranks,
+            shape: shape.clone(),
+            epsilon: self.epsilon,
+        })?;
+        let mut up = |weight, kind| {
+            self.projection(ProjectRowsTuning::single(
+                weight,
+                b.activation,
+                kind,
+                1,
+                b.activation,
+                shape.scopes.clone(),
+            ))
+        };
+        let gate_up = up(gate_up, WeightKind::RecurrentGateUp)?;
+        let alpha_up = up(alpha_up, WeightKind::RecurrentAlphaUp)?;
+        Ok(match (project, gate_up, alpha_up, step, chunk) {
+            (Some(project), Some(gate_up), Some(alpha_up), Some(step), Some(chunk)) => {
+                Some(RecurrentFormKernels::Kimi(KimiKernels {
+                    project,
+                    gate_up,
+                    alpha_up,
+                    step,
+                    chunk,
+                }))
+            }
             _ => None,
         })
     }
@@ -2106,7 +2436,7 @@ impl<'a> Preparation<'a> {
         scopes: Vec<WeightScope>,
     ) -> Result<Option<DenseKernels>, CatalogFailure> {
         let DenseBinding {
-            features: _,
+            features,
             norm,
             gate,
             up,
@@ -2118,37 +2448,56 @@ impl<'a> Preparation<'a> {
             // The tunings read their scale ports' extents from the plan.
             scales: _,
         } = binding;
-        let expand = self.spec.tuned(
-            &mut self.tuning,
-            &DenseExpandTuning {
-                norm,
-                gate,
-                up,
-                activation,
-                gate_kind: WeightKind::DenseGate,
-                up_kind: WeightKind::DenseUp,
-                function,
-                limit,
-                scopes: scopes.clone(),
-                epsilon: self.epsilon,
-            },
-        )?;
+        let hidden = self.hidden;
+        let expand = match gate {
+            Some(gate) => self
+                .projection(DenseExpandTuning {
+                    hidden,
+                    features,
+                    norm,
+                    gate,
+                    up,
+                    activation,
+                    gate_kind: WeightKind::DenseGate,
+                    up_kind: WeightKind::DenseUp,
+                    function,
+                    limit,
+                    scopes: scopes.clone(),
+                    epsilon: self.epsilon,
+                    pre_normed: false,
+                })?
+                .map(DenseExpansionKernel::Gated),
+            None => self
+                .projection(DenseUpTuning {
+                    hidden,
+                    features,
+                    norm,
+                    up,
+                    activation,
+                    up_kind: WeightKind::DenseUp,
+                    function,
+                    scopes: scopes.clone(),
+                    epsilon: self.epsilon,
+                })?
+                .map(DenseExpansionKernel::Plain),
+        };
         let output = match tail {
             SublayerTail::Residual => self
-                .spec
-                .tuned(
-                    &mut self.tuning,
-                    &DenseOutputTuning {
-                        down,
-                        activation,
-                        down_kind: WeightKind::DenseDown,
-                        scopes,
-                    },
-                )?
+                .projection(DenseOutputTuning {
+                    hidden,
+                    features,
+                    down,
+                    activation,
+                    down_kind: WeightKind::DenseDown,
+                    scopes,
+                })?
                 .map(SublayerOutput::Residual),
             SublayerTail::PostNorm { norm, .. } => self
                 .post_norm(WeightKind::DenseDown, down, activation, norm, scopes)?
                 .map(SublayerOutput::PostNorm),
+            SublayerTail::GatedPostNorm { norm, gate } => self
+                .gated_post_norm(WeightKind::DenseDown, down, activation, norm, gate, scopes)?
+                .map(SublayerOutput::GatedPostNorm),
         };
         Ok(match (expand, output) {
             (Some(expand), Some(output)) => Some(DenseKernels { expand, output }),
@@ -2170,13 +2519,10 @@ impl<'a> Preparation<'a> {
                 outcome: "a per-layer input sublayer ends in a post-norm tail".into(),
             });
         };
-        let gate = self.spec.tuned(
-            &mut self.tuning,
-            &super::tuning::per_layer::PerLayerGateTuning {
-                binding,
-                scopes: scopes.clone(),
-            },
-        )?;
+        let gate = self.projection(super::tuning::per_layer::PerLayerGateTuning {
+            binding,
+            scopes: scopes.clone(),
+        })?;
         let output = self.post_norm(
             WeightKind::PerLayerProjection,
             binding.projection,
@@ -2195,23 +2541,21 @@ impl<'a> Preparation<'a> {
         binding: crate::NGramBinding,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<NGramKernels>, CatalogFailure> {
-        let projection = |kind| ProjectRowsTuning {
-            weight: match kind {
-                WeightKind::NGramKey => binding.key,
-                _ => binding.value,
-            },
-            activation: binding.activation,
-            kind,
-            groups: 1,
-            output: Element::f32(),
-            scopes: scopes.clone(),
+        let projection = |kind| {
+            ProjectRowsTuning::single(
+                match kind {
+                    WeightKind::NGramKey => binding.key,
+                    _ => binding.value,
+                },
+                binding.activation,
+                kind,
+                1,
+                Element::f32(),
+                scopes.clone(),
+            )
         };
-        let key = self
-            .spec
-            .tuned(&mut self.tuning, &projection(WeightKind::NGramKey))?;
-        let value = self
-            .spec
-            .tuned(&mut self.tuning, &projection(WeightKind::NGramValue))?;
+        let key = self.projection(projection(WeightKind::NGramKey))?;
+        let value = self.projection(projection(WeightKind::NGramValue))?;
         let rows = self.spec.fixed(
             "fixed",
             &binding.rule.statics(),
@@ -2286,27 +2630,78 @@ impl<'a> Preparation<'a> {
         &mut self,
         prepared: &mut StreamsEntryKernels,
         sites: &[(SiteEntryBindings, WeightScope)],
+        low_rank: &[crate::operators::streams::LowRankGeometry],
         sinkhorn: &[SinkhornBinding],
     ) -> Result<(), CatalogFailure> {
-        if sites.is_empty() && sinkhorn.is_empty() {
+        if sites.is_empty() && low_rank.is_empty() && sinkhorn.is_empty() {
             return Ok(());
         }
         for &binding in sinkhorn {
             if prepared.sinkhorn.contains_key(&binding) {
                 continue;
             }
-            let SinkhornBinding { hidden, streams, .. } = binding;
-            let label = format!("H={hidden} S={streams}");
+            let SinkhornBinding { hidden, streams, exit, .. } = binding;
+            let carried = binding.carried();
+            let join_width = streams + streams * streams;
+            let label = format!("H={hidden} S={streams} P={carried}");
             let spec = &mut self.spec;
-            let site = spec.fixed(&label, &[("H", hidden), ("S", streams)], stream_mix_sinkhorn::native_entry())?;
-            let collapse = spec.fixed(&label, &[("H", hidden), ("S", streams)], stream_collapse::native_entry())?;
-            let join = spec.fixed(
+            let site = spec.at_defaults(
                 &label,
-                &[("H", hidden), ("SN", streams), ("IN", streams + streams * streams)],
+                &[("H", hidden), ("S", streams), ("P", carried)],
+                stream_mix_sinkhorn::native_entry(),
+            )?;
+            let collapse = spec.fixed(
+                &format!("H={hidden} S={streams} P={}", exit.previous()),
+                &[("H", hidden), ("S", streams), ("P", exit.previous())],
+                stream_collapse::native_entry(),
+            )?;
+            let join = spec.fixed(
+                &format!("H={hidden} SN={streams} IN={join_width}"),
+                &[("H", hidden), ("SN", streams), ("IN", join_width)],
                 stream_join::native_entry(),
             )?;
+            let extract = if exit.previous() == 1 {
+                collapse.clone()
+            } else if let Some(existing) = prepared.extract.get(&(hidden, streams)) {
+                Some(existing.clone())
+            } else {
+                spec.fixed(
+                    &format!("H={hidden} S={streams} P=1"),
+                    &[("H", hidden), ("S", streams), ("P", 1)],
+                    stream_collapse::native_entry(),
+                )?
+            };
+            if let Some(extract) = extract {
+                prepared.extract.insert((hidden, streams), extract);
+            }
             if let (Some(site), Some(collapse), Some(join)) = (site, collapse, join) {
+                prepared.join.insert((hidden, streams, join_width), join.clone());
                 prepared.sinkhorn.insert(binding, SinkhornKernels { site, collapse, join });
+            }
+        }
+        let mut seen_low_rank = HashSet::new();
+        for &geom in low_rank {
+            if !seen_low_rank.insert((geom.hidden, geom.streams)) {
+                continue;
+            }
+            let (hidden, streams) = (geom.hidden, geom.streams);
+            if !prepared.join.contains_key(&(hidden, streams, streams)) {
+                if let Some(join) = self.spec.fixed(
+                    &format!("H={hidden} SN={streams} IN={streams}"),
+                    &[("H", hidden), ("SN", streams), ("IN", streams)],
+                    stream_join::native_entry(),
+                )? {
+                    prepared.join.insert((hidden, streams, streams), join);
+                }
+            }
+            if !prepared.extract.contains_key(&(hidden, streams)) {
+                if let Some(extract) = self.spec.fixed(
+                    &format!("H={hidden} S={streams} P=1"),
+                    &[("H", hidden), ("S", streams), ("P", 1)],
+                    stream_collapse::native_entry(),
+                )? {
+                    prepared.extract.insert((hidden, streams), extract);
+                }
             }
         }
         let downs = ordered_layers(sites.iter().map(|(site, scope)| (site.down, *scope)));
@@ -2314,14 +2709,11 @@ impl<'a> Preparation<'a> {
             if prepared.down.contains_key(&binding) {
                 continue;
             }
-            let kernel = self.spec.tuned(
-                &mut self.tuning,
-                &StreamMixDownTuning {
-                    binding,
-                    scopes,
-                    epsilon: self.epsilon,
-                },
-            )?;
+            let kernel = self.projection(StreamMixDownTuning {
+                binding,
+                scopes,
+                epsilon: self.epsilon,
+            })?;
             if let Some(kernel) = kernel {
                 prepared.down.insert(binding, kernel);
             }
@@ -2331,9 +2723,7 @@ impl<'a> Preparation<'a> {
             if prepared.up.contains_key(&binding) {
                 continue;
             }
-            let kernel = self
-                .spec
-                .tuned(&mut self.tuning, &StreamMixUpTuning { binding, scopes })?;
+            let kernel = self.projection(StreamMixUpTuning { binding, scopes })?;
             if let Some(kernel) = kernel {
                 prepared.up.insert(binding, kernel);
             }
@@ -2351,17 +2741,14 @@ impl<'a> Preparation<'a> {
         &mut self,
         binding: crate::PerLayerEntryBinding,
     ) -> Result<Option<PerLayerEntryKernels>, CatalogFailure> {
-        let project = self.spec.tuned(
-            &mut self.tuning,
-            &ProjectRowsTuning {
-                weight: binding.projection,
-                activation: binding.activation,
-                kind: WeightKind::PerLayerModelProjection,
-                groups: 1,
-                output: Element::f32(),
-                scopes: vec![WeightScope::Target],
-            },
-        )?;
+        let project = self.projection(ProjectRowsTuning::single(
+            binding.projection,
+            binding.activation,
+            WeightKind::PerLayerModelProjection,
+            1,
+            Element::f32(),
+            vec![WeightScope::Target],
+        ))?;
         let spec = &mut self.spec;
         let activation = binding
             .activation
@@ -2449,32 +2836,29 @@ impl<'a> Preparation<'a> {
         };
         let (dense_scopes, routed_scopes) = (branch_scopes(0)?, branch_scopes(1)?);
         let dense = binding.dense;
-        let expand = self.spec.tuned(
-            &mut self.tuning,
-            &DenseExpandTuning {
-                norm: dense.norm,
-                gate: dense.gate,
-                up: dense.up,
-                activation: dense.activation,
-                gate_kind: WeightKind::DenseGate,
-                up_kind: WeightKind::DenseUp,
-                function: dense.function,
-                limit: dense.limit,
-                scopes: dense_scopes.clone(),
-                epsilon: self.epsilon,
-            },
-        )?;
-        let down = self.spec.tuned(
-            &mut self.tuning,
-            &ProjectRowsTuning {
-                weight: dense.down,
-                activation: dense.activation,
-                kind: WeightKind::DenseDown,
-                groups: 1,
-                output: Element::f32(),
-                scopes: dense_scopes,
-            },
-        )?;
+        let expand = self.projection(DenseExpandTuning {
+            hidden: self.hidden,
+            features: dense.features,
+            norm: dense.norm,
+            gate: dense.gate,
+            up: dense.up,
+            activation: dense.activation,
+            gate_kind: WeightKind::DenseGate,
+            up_kind: WeightKind::DenseUp,
+            function: dense.function,
+            limit: dense.limit,
+            scopes: dense_scopes.clone(),
+            epsilon: self.epsilon,
+            pre_normed: false,
+        })?;
+        let down = self.projection(ProjectRowsTuning::single(
+            dense.down,
+            dense.activation,
+            WeightKind::DenseDown,
+            1,
+            Element::f32(),
+            dense_scopes,
+        ))?;
         let routed = self.general_routed(binding.routed, routed_scopes)?;
         let tail = fixed!(
             self.spec,
@@ -2493,6 +2877,777 @@ impl<'a> Preparation<'a> {
         })
     }
 
+    /// Execute `f` with `self.served_rows` set to `served`, restoring the
+    /// prior range afterwards.
+    fn with_served_rows<R>(&mut self, served: Range<u64>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = std::mem::replace(&mut self.served_rows, served);
+        let result = f(self);
+        self.served_rows = previous;
+        result
+    }
+
+    /// Reachable row-count range of a shared draft head reading target
+    /// history (`shared_head_graph_classes`): every pass runs one row per
+    /// active drafting slot.
+    fn shared_head_served_rows(&self) -> Range<u64> {
+        let Some(limits) = self.selection_limits else {
+            return EVERY_ROW;
+        };
+        let slot_bound = crate::programs::native_shared_head::shared_head_slot_bound(limits);
+        let max_slots = magnitude_batching::row_classes(slot_bound)
+            .last()
+            .copied()
+            .unwrap_or(0) as u64;
+        if max_slots == 0 {
+            EVERY_ROW
+        } else {
+            1..(max_slots + 1)
+        }
+    }
+
+    /// Reachable row-count ranges of a causal draft head's drafting and
+    /// readout passes (`head_graph_classes`). Priming/causal-only passes
+    /// still run up to `max_launch_rows` (`EVERY_ROW`).
+    fn head_served_bounds(&self, head_plan: &HeadProgramPlan) -> Option<(Range<u64>, Range<u64>)> {
+        let limits = self.selection_limits?;
+        let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
+        let slot_bound = limits.max_launch_slots.min(limits.max_launch_rows);
+        let slot_classes = magnitude_batching::row_classes(slot_bound);
+        let method = self.method?;
+        let model = self.tuning.model();
+        let proposals = method.draft_rows();
+        let fronts = model.load.chains_front();
+        let banked = head_plan.has_bank();
+        let front_max = if fronts {
+            row_classes
+                .iter()
+                .map(|&rows| rows as u64)
+                .filter(|&rows| rows <= magnitude_kernels::constants::VERIFY_ROWS)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut max_draft_slots = 0u64;
+        let mut max_draft_rows = front_max;
+        for slots in slot_classes.iter().map(|&slots| slots as u64) {
+            let Some(entry_bound) = crate::programs::native_head::head_draft_entry_bound(
+                limits,
+                proposals,
+                banked,
+                slots,
+            ) else {
+                continue;
+            };
+            max_draft_slots = max_draft_slots.max(slots);
+            if let Some(entry_max) = row_classes
+                .iter()
+                .map(|&rows| rows as u64)
+                .filter(|&rows| rows >= slots && rows <= entry_bound)
+                .max()
+            {
+                max_draft_rows = max_draft_rows.max(entry_max);
+            }
+        }
+        if max_draft_rows == 0 {
+            return None;
+        }
+        let max_readout_rows = max_draft_slots.max(front_max).max(1);
+        Some((1..(max_draft_rows + 1), 1..(max_readout_rows + 1)))
+    }
+
+    /// Reachable row-count ranges of a separate draft's block, readout,
+    /// selector, markov, and corrector passes (`draft_graph_classes`).
+    /// Context injection runs at `entry_rows` up to `max_launch_rows`
+    /// (`EVERY_ROW`).
+    fn draft_served_bounds(&self, draft_plan: &DraftProgramPlan) -> Option<DraftServedBounds> {
+        let limits = self.selection_limits?;
+        let model = self.tuning.model();
+        let draft = model.definition.draft.as_ref()?;
+        let method = self.method?;
+        let max_proposals = method.draft_rows();
+        let banked = draft_plan.has_bank();
+        let slot_classes = magnitude_batching::row_classes(limits.max_drafting_slots);
+        let generated = method.block_widths();
+        let mut max_block_rows = 0u64;
+        let mut max_output_rows = 0u64;
+        let mut max_mask_outputs = 0u64;
+        let mut max_slots = 0u64;
+        for &g in &generated {
+            let block = draft.block_rows(g as u64);
+            let mask_rows = block.saturating_sub(1);
+            for &slots in &slot_classes {
+                let slots = slots as u64;
+                if crate::programs::native_draft::draft_entry_bound(
+                    limits,
+                    max_proposals,
+                    draft,
+                    banked,
+                    slots,
+                    g as u64,
+                )
+                .is_some()
+                {
+                    max_slots = max_slots.max(slots);
+                    max_block_rows = max_block_rows.max(slots * block);
+                    max_output_rows = max_output_rows.max(slots * (g as u64));
+                    max_mask_outputs = max_mask_outputs.max(slots * mask_rows);
+                }
+            }
+        }
+        if max_block_rows == 0 {
+            return None;
+        }
+        Some(DraftServedBounds {
+            block: 1..(max_block_rows + 1),
+            outputs: 1..(max_output_rows.max(1) + 1),
+            mask_outputs: 1..(max_mask_outputs.max(1) + 1),
+            slots: 1..(max_slots.max(1) + 1),
+            max_mask_outputs,
+        })
+    }
+
+    /// A projecting entry's kernels: `case` tuned at each range of its rows
+    /// ([`Specializer::tuned_ranges`]), each range its own unit, which a
+    /// graph node binds by its rows.
+    fn projection<T: EntryTuning>(
+        &mut self,
+        case: T,
+    ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        self.served_projection(EVERY_ROW, case)
+    }
+
+    /// [`Self::projection`] of an entry whose launches take the rows of
+    /// `served` alone (a routed form's decode or grouped rows): its
+    /// partition's ranges of them, intersected with the active graph call
+    /// site's reachable row range (`self.served_rows`).
+    fn served_projection<T: EntryTuning>(
+        &mut self,
+        served: Range<u64>,
+        case: T,
+    ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        let served = narrow_served(served, self.served_rows.clone());
+        self.spec.tuned_ranges(&mut self.tuning, served, case)
+    }
+
+    /// [`Self::served_projection`] for a grouped routed-experts entry that
+    /// executes across merged prompt passes (`routed_experts`,
+    /// `routed_experts_up`): when the entry serves target layers, its demand
+    /// walk uses `graph_demand.target_pass` over those target layers rather
+    /// than per-launch `target` demand.
+    fn served_pass_projection<T: EntryTuning>(
+        &mut self,
+        served: Range<u64>,
+        scopes: &[WeightScope],
+        case: T,
+    ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        let target_layers = scopes
+            .iter()
+            .filter(|scope| matches!(scope, WeightScope::TargetSublayer(_)))
+            .count();
+        let previous = self
+            .graph_demand
+            .as_ref()
+            .filter(|_| target_layers > 0)
+            .and_then(|demand| {
+                self.tuning
+                    .swap_invocations(demand.target_pass.scaled(target_layers), false)
+            });
+        let result = self.served_projection(served, case);
+        if let Some((calls, repeat_case)) = previous {
+            self.tuning.set_invocations(calls, repeat_case);
+        }
+        result
+    }
+
+    /// [`Self::served_projection`] of a dependant of `prerequisite`'s
+    /// ranges over the same rows ([`Specializer::tuned_ranges_following`]):
+    /// each range keeps the bits of the prerequisite's kernel of its rows.
+    fn served_projection_following<T: EntryTuning, P: EntryTuning>(
+        &mut self,
+        served: Range<u64>,
+        case: T,
+        prerequisite: P,
+    ) -> Result<Option<RangedKernels<T::Entry>>, CatalogFailure> {
+        let served = narrow_served(served, self.served_rows.clone());
+        self.spec
+            .tuned_ranges_following(&mut self.tuning, served, case, prerequisite)
+    }
+
+    /// Tune and prepare every `project_rows` and `project_segments` kernel
+    /// executed by `PreparedBlockAttnRes` (target `ResidualForm::BlockAttention`
+    /// decoders) as `RangedKernels` over `EVERY_ROW`, weighted by their live
+    /// per-step invocation counts.
+    fn block_attn_res_projections(&mut self) -> Result<(), CatalogFailure> {
+        use magnitude_family_contracts::{
+            AttentionGate, AttentionSinks, BlockAttentionStream, CrossPassInput, InputNorm,
+            MessageControllerPart, Operator, WeightRole,
+        };
+
+        #[derive(Clone, Copy)]
+        struct Meta {
+            element: Element,
+            n: u64,
+            k: u64,
+            scale_extent: u64,
+            bound_extent: u64,
+        }
+
+        struct RowJob {
+            key: ProjectRowsKey,
+            callers: Vec<ProjectRowsCaller>,
+            calls: usize,
+            served: Range<u64>,
+        }
+
+        struct SegJob {
+            key: ProjectSegmentsKey,
+            callers: Vec<ProjectSegmentsCaller>,
+            calls: usize,
+        }
+
+        let output_served = DECODE_SERVED;
+
+        let (row_jobs, seg_jobs) = {
+            let model = self.tuning.model();
+            let decoder = &model.definition.decoder;
+            let load = model.load;
+            let activation =
+                Element::dense(crate::planning::activation_dtype(decoder.activation_dtype));
+
+            let weight_meta = |role: WeightRole| -> Option<Meta> {
+                let wp = load.weight_by_role(role)?;
+                let [n, k] = match wp.shape.as_slice() {
+                    [rows, cols] if *rows > 0 && *cols > 0 => [*rows, *cols],
+                    _ => return None,
+                };
+                Some(Meta {
+                    element: wp.resident,
+                    n,
+                    k,
+                    scale_extent: wp.scale_extent(),
+                    bound_extent: wp.bound,
+                })
+            };
+
+            let mut row_jobs: Vec<RowJob> = Vec::new();
+            let mut row_index: HashMap<ProjectRowsKey, usize> = HashMap::new();
+            let mut record_row = |a: Element,
+                                  w: Meta,
+                                  y: Element,
+                                  g: u64,
+                                  kinds: &[WeightKind],
+                                  scope: WeightScope,
+                                  calls: usize| {
+                let stacked = kinds.len() > 1;
+                let key = ProjectRowsKey {
+                    activation: a,
+                    weight: w.element,
+                    output: y,
+                    groups: g,
+                    k: w.k,
+                    n: w.n,
+                    scale_extent: if stacked { 0 } else { w.scale_extent },
+                    bound_extent: if stacked { 0 } else { w.bound_extent },
+                };
+                if let Some(&idx) = row_index.get(&key) {
+                    let job = &mut row_jobs[idx];
+                    if let Some(caller) = job.callers.iter_mut().find(|c| c.kinds == kinds) {
+                        if !caller.scopes.contains(&scope) {
+                            caller.scopes.push(scope);
+                        }
+                    } else {
+                        job.callers.push(ProjectRowsCaller {
+                            kinds: kinds.to_vec(),
+                            scopes: vec![scope],
+                        });
+                    }
+                    job.calls += calls;
+                    let caller_served = if kinds == [WeightKind::Output] {
+                        output_served.clone()
+                    } else {
+                        EVERY_ROW
+                    };
+                    job.served = super::tuning::ranged::union_range(job.served.clone(), caller_served);
+                } else {
+                    let idx = row_jobs.len();
+                    row_index.insert(key, idx);
+                    let caller_served = if kinds == [WeightKind::Output] {
+                        output_served.clone()
+                    } else {
+                        EVERY_ROW
+                    };
+                    row_jobs.push(RowJob {
+                        key,
+                        callers: vec![ProjectRowsCaller {
+                            kinds: kinds.to_vec(),
+                            scopes: vec![scope],
+                        }],
+                        calls,
+                        served: caller_served,
+                    });
+                }
+            };
+
+            let mut seg_jobs: Vec<SegJob> = Vec::new();
+            let mut seg_index: HashMap<ProjectSegmentsKey, usize> = HashMap::new();
+            let mut record_seg = |a: Element,
+                                  segs: &[(WeightKind, Meta)],
+                                  y: Element,
+                                  scope: WeightScope,
+                                  calls: usize| {
+                if segs.len() < 2 || segs.len() > 4 {
+                    return;
+                }
+                let k_dim = segs[0].1.k;
+                if !segs.iter().all(|(_, w)| w.k == k_dim && w.n > 0) {
+                    return;
+                }
+                let pad_elem = segs[0].1.element;
+                let mut slot = [(pad_elem, 0u64, 0u64, 0u64); 4];
+                let mut kinds = [None; 4];
+                for (i, (kind, w)) in segs.iter().enumerate() {
+                    slot[i] = (w.element, w.n, w.scale_extent, w.bound_extent);
+                    kinds[i] = Some(*kind);
+                }
+                let key = ProjectSegmentsKey {
+                    activation: a,
+                    output: y,
+                    k: k_dim,
+                    segments: slot,
+                };
+                if let Some(&idx) = seg_index.get(&key) {
+                    let job = &mut seg_jobs[idx];
+                    if let Some(caller) = job.callers.iter_mut().find(|c| c.kinds == kinds) {
+                        if !caller.scopes.contains(&scope) {
+                            caller.scopes.push(scope);
+                        }
+                    } else {
+                        job.callers.push(ProjectSegmentsCaller {
+                            kinds,
+                            scopes: vec![scope],
+                        });
+                    }
+                    job.calls += calls;
+                } else {
+                    let idx = seg_jobs.len();
+                    seg_index.insert(key, idx);
+                    seg_jobs.push(SegJob {
+                        key,
+                        callers: vec![ProjectSegmentsCaller {
+                            kinds,
+                            scopes: vec![scope],
+                        }],
+                        calls,
+                    });
+                }
+            };
+
+            if let Some(out_meta) = weight_meta(WeightRole {
+                scope: WeightScope::Target,
+                kind: WeightKind::Output,
+            }) {
+                // Live graphed serving runs `readout_head_rows` for the target
+                // LM head; `PreparedBlockAttnRes::projects[Output]` is only
+                // reached by ungraphed fallback/test calls, so give it zero
+                // live demand instead of burning tuning budget on N=vocab.
+                record_row(
+                    activation,
+                    out_meta,
+                    Element::f32(),
+                    1,
+                    &[WeightKind::Output],
+                    WeightScope::Target,
+                    0,
+                );
+            }
+
+            for (b_idx, block) in decoder.blocks.iter().enumerate() {
+                for (s_idx, sublayer) in block.sublayers.iter().enumerate() {
+                    let scope = sublayer_scope(b_idx, s_idx as u32);
+                    if let InputNorm::BlockAttention(input) = &sublayer.input {
+                        let streams: &[BlockAttentionStream] = match &input.cross_pass {
+                            CrossPassInput::None => &[],
+                            CrossPassInput::Single(_) => &[BlockAttentionStream::Shared],
+                            CrossPassInput::SplitQkv { .. } => &[
+                                BlockAttentionStream::Query,
+                                BlockAttentionStream::Key,
+                                BlockAttentionStream::Value,
+                            ],
+                        };
+                        let mut split_metas: Vec<(BlockAttentionStream, Meta, Meta, Meta)> =
+                            Vec::with_capacity(streams.len());
+                        for &stream in streams {
+                            let down_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Down,
+                            };
+                            let gain_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Gain,
+                            };
+                            let forget_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Forget,
+                            };
+                            if let (Some(down_w), Some(gain_w), Some(forget_w)) = (
+                                weight_meta(WeightRole { scope, kind: down_kind }),
+                                weight_meta(WeightRole { scope, kind: gain_kind }),
+                                weight_meta(WeightRole { scope, kind: forget_kind }),
+                            ) {
+                                split_metas.push((stream, down_w, gain_w, forget_w));
+                            }
+                        }
+                        let down_g3 = split_metas.len() == 3 && {
+                            let d0 = split_metas[0].1;
+                            d0.element.logical_group().is_none()
+                                && d0.scale_extent == 0
+                                && d0.bound_extent == 0
+                                && split_metas.iter().all(|(_, d, _, _)| {
+                                    d.element == d0.element
+                                        && d.k == d0.k
+                                        && d.n == d0.n
+                                        && d.scale_extent == 0
+                                        && d.bound_extent == 0
+                                })
+                        };
+                        let gf_g3 = split_metas.len() == 3 && {
+                            let g0 = split_metas[0].2;
+                            g0.element.logical_group().is_none()
+                                && g0.scale_extent == 0
+                                && g0.bound_extent == 0
+                                && split_metas.iter().all(|(_, _, g, f)| {
+                                    g.element == g0.element
+                                        && g.k == g0.k
+                                        && g.n == g0.n
+                                        && g.scale_extent == 0
+                                        && g.bound_extent == 0
+                                        && f.element == g0.element
+                                        && f.k == g0.k
+                                        && f.n == g0.n
+                                        && f.scale_extent == 0
+                                        && f.bound_extent == 0
+                                })
+                        };
+                        let grouped_fast = down_g3 && gf_g3;
+                        if down_g3 {
+                            let d0 = split_metas[0].1;
+                            let down_kinds = [
+                                WeightKind::MessageController {
+                                    stream: split_metas[0].0,
+                                    part: MessageControllerPart::Down,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[1].0,
+                                    part: MessageControllerPart::Down,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[2].0,
+                                    part: MessageControllerPart::Down,
+                                },
+                            ];
+                            record_row(
+                                activation,
+                                d0,
+                                activation,
+                                3,
+                                &down_kinds,
+                                scope,
+                                usize::from(grouped_fast),
+                            );
+                        }
+                        if gf_g3 {
+                            let g0 = split_metas[0].2;
+                            let gf_meta = Meta { n: g0.n * 2, ..g0 };
+                            let gf_kinds = [
+                                WeightKind::MessageController {
+                                    stream: split_metas[0].0,
+                                    part: MessageControllerPart::Gain,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[0].0,
+                                    part: MessageControllerPart::Forget,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[1].0,
+                                    part: MessageControllerPart::Gain,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[1].0,
+                                    part: MessageControllerPart::Forget,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[2].0,
+                                    part: MessageControllerPart::Gain,
+                                },
+                                WeightKind::MessageController {
+                                    stream: split_metas[2].0,
+                                    part: MessageControllerPart::Forget,
+                                },
+                            ];
+                            record_row(
+                                activation,
+                                gf_meta,
+                                Element::f32(),
+                                3,
+                                &gf_kinds,
+                                scope,
+                                usize::from(grouped_fast),
+                            );
+                        }
+                        let single_calls = usize::from(!grouped_fast);
+                        for &(stream, down_w, gain_w, forget_w) in &split_metas {
+                            let down_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Down,
+                            };
+                            let gain_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Gain,
+                            };
+                            let forget_kind = WeightKind::MessageController {
+                                stream,
+                                part: MessageControllerPart::Forget,
+                            };
+                            record_row(
+                                activation,
+                                down_w,
+                                activation,
+                                1,
+                                &[down_kind],
+                                scope,
+                                single_calls,
+                            );
+                            record_row(
+                                activation,
+                                gain_w,
+                                Element::f32(),
+                                1,
+                                &[gain_kind],
+                                scope,
+                                0,
+                            );
+                            record_row(
+                                activation,
+                                forget_w,
+                                Element::f32(),
+                                1,
+                                &[forget_kind],
+                                scope,
+                                0,
+                            );
+                            record_seg(
+                                activation,
+                                &[(gain_kind, gain_w), (forget_kind, forget_w)],
+                                Element::f32(),
+                                scope,
+                                single_calls,
+                            );
+                        }
+                    }
+
+                    if let Operator::Attention(attn) = &sublayer.op {
+                        let wq = weight_meta(WeightRole { scope, kind: WeightKind::Query });
+                        let wk = weight_meta(WeightRole { scope, kind: WeightKind::Key });
+                        let wv = weight_meta(WeightRole { scope, kind: WeightKind::Value });
+                        let wg = weight_meta(WeightRole { scope, kind: WeightKind::AttentionGate });
+                        let wr = weight_meta(WeightRole { scope, kind: WeightKind::RelativeQuery });
+                        let wo =
+                            weight_meta(WeightRole { scope, kind: WeightKind::AttentionOutput });
+
+                        let split_streams = matches!(
+                            &sublayer.input,
+                            InputNorm::BlockAttention(i)
+                                if matches!(i.cross_pass, CrossPassInput::SplitQkv { .. })
+                        );
+                        let fused_qgr = matches!(attn.gate, AttentionGate::Separate { .. })
+                            && attn.relative_bias.is_some()
+                            && wq.is_some()
+                            && wg.is_some()
+                            && wr.is_some();
+                        let fused_kv = !split_streams && wk.is_some() && wv.is_some();
+
+                        if let Some(w) = wq {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::Query],
+                                scope,
+                                usize::from(!fused_qgr),
+                            );
+                        }
+                        if let Some(w) = wk {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::Key],
+                                scope,
+                                usize::from(!fused_kv),
+                            );
+                        }
+                        if let Some(w) = wv {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::Value],
+                                scope,
+                                usize::from(!fused_kv),
+                            );
+                        }
+                        if let Some(w) = wg {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::AttentionGate],
+                                scope,
+                                usize::from(!fused_qgr),
+                            );
+                        }
+                        if let Some(w) = wr {
+                            record_row(
+                                activation,
+                                w,
+                                activation,
+                                1,
+                                &[WeightKind::RelativeQuery],
+                                scope,
+                                usize::from(!fused_qgr),
+                            );
+                        }
+                        if let Some(w) = wo {
+                            let wo_sharded = load
+                                .weight_by_role(WeightRole {
+                                    scope,
+                                    kind: WeightKind::AttentionOutput,
+                                })
+                                .is_some_and(|wp| wp.slice != crate::mesh::AxisSlice::Full);
+                            let out_elem = if sublayer.post_conv.is_some() && !wo_sharded {
+                                activation
+                            } else {
+                                Element::f32()
+                            };
+                            record_row(
+                                activation,
+                                w,
+                                out_elem,
+                                1,
+                                &[WeightKind::AttentionOutput],
+                                scope,
+                                1,
+                            );
+                        }
+                        if let (Some(wq), Some(wg), Some(wr)) = (wq, wg, wr) {
+                            record_seg(
+                                activation,
+                                &[
+                                    (WeightKind::Query, wq),
+                                    (WeightKind::AttentionGate, wg),
+                                    (WeightKind::RelativeQuery, wr),
+                                ],
+                                activation,
+                                scope,
+                                usize::from(fused_qgr),
+                            );
+                        }
+                        if let (Some(wk), Some(wv)) = (wk, wv) {
+                            record_seg(
+                                activation,
+                                &[(WeightKind::Key, wk), (WeightKind::Value, wv)],
+                                activation,
+                                scope,
+                                usize::from(fused_kv),
+                            );
+                        }
+                        if matches!(attn.sinks, AttentionSinks::Dynamic(_)) {
+                            if let Some(w) =
+                                weight_meta(WeightRole { scope, kind: WeightKind::AttentionSinks })
+                            {
+                                record_row(
+                                    activation,
+                                    w,
+                                    Element::f32(),
+                                    1,
+                                    &[WeightKind::AttentionSinks],
+                                    scope,
+                                    1,
+                                );
+                            }
+                        }
+                        for kind in [
+                            WeightKind::KeyShortConvDynamic,
+                            WeightKind::ValueShortConvDynamic,
+                        ] {
+                            if let Some(w) = weight_meta(WeightRole { scope, kind }) {
+                                record_row(
+                                    activation,
+                                    w,
+                                    Element::f32(),
+                                    1,
+                                    &[kind],
+                                    scope,
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            (row_jobs, seg_jobs)
+        };
+
+        for job in row_jobs {
+            if let Some(demand) = &self.graph_demand {
+                let counts = if job.calls == 0 {
+                    InvocationCounts::default()
+                } else {
+                    demand.target.scaled(job.calls)
+                };
+                self.tuning.set_invocations(counts, false);
+            }
+            if let Some(ranged) = self.served_projection(
+                job.served,
+                ProjectRowsTuning {
+                    weight: job.key.weight,
+                    activation: job.key.activation,
+                    groups: job.key.groups,
+                    output: job.key.output,
+                    callers: job.callers,
+                },
+            )? {
+                self.block_attn_res_projects.insert(job.key, ranged);
+            }
+        }
+
+        for job in seg_jobs {
+            if let Some(demand) = &self.graph_demand {
+                let counts = if job.calls == 0 {
+                    InvocationCounts::default()
+                } else {
+                    demand.target.scaled(job.calls)
+                };
+                self.tuning.set_invocations(counts, false);
+            }
+            if let Some(ranged) = self.projection(ProjectSegmentsTuning {
+                weights: job.key.segments.map(|s| s.0),
+                activation: job.key.activation,
+                output: job.key.output,
+                callers: job.callers,
+            })? {
+                self.block_attn_res_segments.insert(job.key, ranged);
+            }
+        }
+
+        Ok(())
+    }
+
     /// A post-norm tail: the output projection `kind` into F32 rows, then the
     /// row op that normalizes them into the residual.
     fn post_norm(
@@ -2503,17 +3658,14 @@ impl<'a> Preparation<'a> {
         norm: Element,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<PostNormKernels>, CatalogFailure> {
-        let project = self.spec.tuned(
-            &mut self.tuning,
-            &ProjectRowsTuning {
-                weight,
-                activation,
-                kind,
-                groups: 1,
-                output: Element::f32(),
-                scopes,
-            },
-        )?;
+        let project = self.projection(ProjectRowsTuning::single(
+            weight,
+            activation,
+            kind,
+            1,
+            Element::f32(),
+            scopes,
+        ))?;
         let residual = fixed!(
             self.spec,
             post_norm_residual,
@@ -2523,6 +3675,47 @@ impl<'a> Preparation<'a> {
         Ok(project
             .zip(residual)
             .map(|(project, residual)| PostNormKernels { project, residual }))
+    }
+
+    /// A gated post-norm tail: the output projection `kind` into F32 rows, then
+    /// the row op that normalizes and spherically gates them into the residual.
+    fn gated_post_norm(
+        &mut self,
+        kind: WeightKind,
+        weight: Element,
+        activation: Element,
+        norm: Element,
+        gate: Element,
+        scopes: Vec<WeightScope>,
+    ) -> Result<Option<GatedPostNormKernels>, CatalogFailure> {
+        let project = self.projection(ProjectRowsTuning::single(
+            weight,
+            activation,
+            kind,
+            1,
+            Element::f32(),
+            scopes,
+        ))?;
+        let residual = fixed!(
+            self.spec,
+            gated_post_norm_residual,
+            format!("NW={},GW={}", norm.name(), gate.name()),
+            gated_post_norm_residual::Elements { NW: norm, GW: gate }
+        );
+        Ok(project
+            .zip(residual)
+            .map(|(project, residual)| GatedPostNormKernels { project, residual }))
+    }
+
+    /// The experts a decode launch of `scopes` reads its gate and up stacks
+    /// at, and its down stack at ([`decode_experts`]), of a layer of
+    /// `experts`: the bank's slots where the load serves them.
+    fn decode_reads(&self, scopes: &[WeightScope], experts: u64) -> (u64, u64) {
+        let load = self.tuning.model().load;
+        (
+            decode_experts(load, scopes, &[WeightKind::ExpertGate, WeightKind::ExpertUp], experts),
+            decode_experts(load, scopes, &[WeightKind::ExpertDown], experts),
+        )
     }
 
     /// The general routed entries (`operators::routed`), with the shared
@@ -2536,38 +3729,76 @@ impl<'a> Preparation<'a> {
         let shape = binding.shape;
         let activation = binding.activation;
         let epsilon = self.epsilon;
-        let resident_select = RoutedSelectTuning {
-            binding,
-            scopes: scopes.clone(),
-            epsilon,
+        let select = if binding.plain_input {
+            let route_shape = RoutedShape {
+                hidden: shape.hidden,
+                experts: shape.experts,
+                selected: shape.selected,
+                features: shape.intermediate,
+                shared: 0,
+            };
+            let route_tuning = RoutedRouteTuning {
+                norm: Element::f32(),
+                router: binding.router,
+                activation,
+                shape: route_shape,
+                scopes: scopes.clone(),
+                epsilon,
+                decode: true,
+            };
+            let select = self
+                .spec
+                .tuned(&mut self.tuning, &route_tuning)?
+                .map(GeneralRoutedSelectKernel::PlainRoute);
+            self.resident_plain_routes.insert(
+                binding,
+                RoutedRouteSharedTuning {
+                    route: route_tuning,
+                    shared_gate: activation,
+                    shared_up: activation,
+                },
+            );
+            select
+        } else {
+            let resident_select = RoutedSelectTuning {
+                binding,
+                scopes: scopes.clone(),
+                epsilon,
+            };
+            let select = self
+                .spec
+                .tuned(&mut self.tuning, &resident_select)?
+                .map(GeneralRoutedSelectKernel::Select);
+            self.resident_selects.insert(binding, resident_select);
+            select
         };
-        let select = self.spec.tuned(&mut self.tuning, &resident_select)?;
-        self.resident_selects.insert(binding, resident_select);
+        let (up_experts, down_experts) = self.decode_reads(&scopes, shape.local_experts);
         let decode = || RoutedExpandDecodeTuning {
             binding,
             scopes: scopes.clone(),
+            experts: up_experts,
         };
+        let chunk_div = self.tuning.model().load.pass_chunk_div();
         let tiles = || RoutedExpertTilesTuning {
             binding,
             scopes: scopes.clone(),
+            chunk_div,
         };
         let experts = if shape.experts_expansion.gated {
-            let decode = self
-                .spec
-                .tuned(&mut self.tuning, &RoutedGateUpTuning(decode()))?;
-            let grouped = self
-                .spec
-                .tuned(&mut self.tuning, &RoutedGatedTilesTuning(tiles()))?;
+            let resident_gate_up = RoutedGateUpTuning(decode());
+            let decode = self.served_projection(DECODE_SERVED, resident_gate_up.clone())?;
+            self.resident_gate_ups.insert(binding, resident_gate_up);
+            let grouped =
+                self.served_pass_projection(GROUPED_SERVED, &scopes, RoutedGatedTilesTuning(tiles()))?;
             decode
                 .zip(grouped)
                 .map(|(decode, grouped)| ExpertKernels::Gated { decode, grouped })
         } else {
-            let decode = self
-                .spec
-                .tuned(&mut self.tuning, &RoutedUpTuning(decode()))?;
-            let grouped = self
-                .spec
-                .tuned(&mut self.tuning, &RoutedUpTilesTuning(tiles()))?;
+            let resident_up = RoutedUpTuning(decode());
+            let decode = self.served_projection(DECODE_SERVED, resident_up.clone())?;
+            self.resident_ups.insert(binding, resident_up);
+            let grouped =
+                self.served_pass_projection(GROUPED_SERVED, &scopes, RoutedUpTilesTuning(tiles()))?;
             decode
                 .zip(grouped)
                 .map(|(decode, grouped)| ExpertKernels::Plain { decode, grouped })
@@ -2575,9 +3806,10 @@ impl<'a> Preparation<'a> {
         let resident_down = RoutedDownTuning {
             binding,
             scopes: scopes.clone(),
+            experts: down_experts,
         };
-        let down = self.spec.tuned(&mut self.tuning, &resident_down)?;
-        self.resident_downs.insert(binding, resident_down);
+        let down = self.served_projection(DECODE_SERVED, resident_down.clone())?;
+        self.resident_downs.insert(binding, resident_down.clone());
         let group = self.spec.tuned(
             &mut self.tuning,
             &RoutedGroupTuning {
@@ -2593,51 +3825,54 @@ impl<'a> Preparation<'a> {
             },
         )?;
         let shared = match (shape.shared, binding.shared) {
-            (Some((_, expansion)), Some((gate, up, down))) => {
+            (Some((shared_features, expansion)), Some((gate, up, down))) => {
                 let expansion = match gate {
                     Some(gate) => self
-                        .spec
-                        .tuned(
-                            &mut self.tuning,
-                            &DenseExpandTuning {
-                                norm: binding.norm,
-                                gate,
-                                up,
-                                activation,
-                                gate_kind: WeightKind::SharedGate,
-                                up_kind: WeightKind::SharedUp,
-                                function: expansion.activation,
-                                limit: expansion.limit,
-                                scopes: scopes.clone(),
-                                epsilon,
-                            },
-                        )?
+                        .projection(DenseExpandTuning {
+                            hidden: shape.hidden,
+                            features: shared_features,
+                            norm: binding.norm,
+                            gate,
+                            up,
+                            activation,
+                            gate_kind: WeightKind::SharedGate,
+                            up_kind: WeightKind::SharedUp,
+                            function: expansion.activation,
+                            limit: expansion.limit,
+                            scopes: scopes.clone(),
+                            epsilon,
+                            pre_normed: false,
+                        })?
                         .map(DenseExpansionKernel::Gated),
                     None => self
-                        .spec
-                        .tuned(
-                            &mut self.tuning,
-                            &DenseUpTuning {
-                                norm: binding.norm,
-                                up,
-                                activation,
-                                up_kind: WeightKind::SharedUp,
-                                function: expansion.activation,
-                                scopes: scopes.clone(),
-                                epsilon,
-                            },
-                        )?
+                        .projection(DenseUpTuning {
+                            hidden: shape.hidden,
+                            features: shared_features,
+                            norm: binding.norm,
+                            up,
+                            activation,
+                            up_kind: WeightKind::SharedUp,
+                            function: expansion.activation,
+                            scopes: scopes.clone(),
+                            epsilon,
+                        })?
                         .map(DenseExpansionKernel::Plain),
                 };
-                let output = self.spec.tuned(
-                    &mut self.tuning,
-                    &DenseOutputTuning {
-                        down,
-                        activation,
-                        down_kind: WeightKind::SharedDown,
-                        scopes: scopes.clone(),
-                    },
-                )?;
+                let output = match binding.shared_output_norm {
+                    Some(norm) => self
+                        .post_norm(WeightKind::SharedDown, down, activation, norm, scopes.clone())?
+                        .map(SublayerOutput::PostNorm),
+                    None => self
+                        .projection(DenseOutputTuning {
+                            hidden: shape.hidden,
+                            features: shared_features,
+                            down,
+                            activation,
+                            down_kind: WeightKind::SharedDown,
+                            scopes: scopes.clone(),
+                        })?
+                        .map(SublayerOutput::Residual),
+                };
                 Some(expansion.zip(output))
             }
             (None, None) => None,
@@ -2651,29 +3886,102 @@ impl<'a> Preparation<'a> {
         };
         let latent = match binding.latent {
             Some((down, up)) => {
-                let project = self.spec.tuned(
-                    &mut self.tuning,
-                    &ProjectRowsTuning {
-                        weight: down,
-                        activation,
-                        kind: WeightKind::LatentDown,
-                        groups: 1,
-                        output: activation,
-                        scopes: scopes.clone(),
-                    },
-                )?;
-                let output = self.spec.tuned(
-                    &mut self.tuning,
-                    &DenseOutputTuning {
-                        down: up,
-                        activation,
-                        down_kind: WeightKind::LatentUp,
-                        scopes,
-                    },
-                )?;
+                let project = self.projection(ProjectRowsTuning::single(
+                    down,
+                    activation,
+                    WeightKind::LatentDown,
+                    1,
+                    activation,
+                    scopes.clone(),
+                ))?;
+                let output = self.projection(DenseOutputTuning {
+                    hidden: shape.hidden,
+                    features: shape.expert_hidden,
+                    down: up,
+                    activation,
+                    down_kind: WeightKind::LatentUp,
+                    scopes: scopes.clone(),
+                })?;
                 Some(project.zip(output))
             }
             None => None,
+        };
+        let expert_norm = match binding.expert_output_norm {
+            Some(norm_element) => {
+                let norm = fixed!(
+                    self.spec,
+                    routed_expert_norm,
+                    format!("A={},NW={}", activation.name(), norm_element.name()),
+                    routed_expert_norm::Elements {
+                        A: activation,
+                        NW: norm_element,
+                    }
+                );
+                let case = RoutedDownProjectTuning {
+                    resident: resident_down.clone(),
+                    layers: scopes.clone(),
+                    bank: None,
+                };
+                let project =
+                    self.served_projection_following(DECODE_SERVED, case, resident_down)?;
+                let sum_element = crate::operators::routed::graph::sum_element(&binding);
+                let combine = fixed!(
+                    self.spec,
+                    routed_down_norm_combine,
+                    format!(
+                        "A={},NW={},R={}",
+                        activation.name(),
+                        norm_element.name(),
+                        sum_element.name()
+                    ),
+                    routed_down_norm_combine::Elements {
+                        A: activation,
+                        NW: norm_element,
+                        R: sum_element,
+                    }
+                );
+                Some(
+                    norm.zip(project)
+                        .zip(combine)
+                        .map(|((norm, project), combine)| ExpertOutputNormKernels {
+                            norm,
+                            project,
+                            combine,
+                        }),
+                )
+            }
+            None => None,
+        };
+        let rht = if binding.shape.input_basis {
+            Some(fixed!(
+                self.spec,
+                block_fwht_256,
+                format!("A={}", activation.name()),
+                block_fwht_256::Elements { A: activation }
+            ))
+        } else {
+            None
+        };
+        let tail = match binding.tail {
+            SublayerTail::Residual => None,
+            SublayerTail::PostNorm { norm, .. } => Some(
+                fixed!(
+                    self.spec,
+                    post_norm_residual,
+                    format!("NW={}", norm.name()),
+                    post_norm_residual::Elements { NW: norm }
+                )
+                .map(GeneralRoutedTailKernel::PostNorm),
+            ),
+            SublayerTail::GatedPostNorm { norm, gate } => Some(
+                fixed!(
+                    self.spec,
+                    gated_post_norm_residual,
+                    format!("NW={},GW={}", norm.name(), gate.name()),
+                    gated_post_norm_residual::Elements { NW: norm, GW: gate }
+                )
+                .map(GeneralRoutedTailKernel::GatedPostNorm),
+            ),
         };
         // `None` anywhere is a tuning count or a missing implementation.
         Ok(match (select, experts, down, group, scatter) {
@@ -2688,6 +3996,21 @@ impl<'a> Preparation<'a> {
                     Some(None) => return Ok(None),
                     None => None,
                 };
+                let expert_norm = match expert_norm {
+                    Some(Some(expert_norm)) => Some(expert_norm),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
+                let rht = match rht {
+                    Some(Some(rht)) => Some(rht),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
+                let tail = match tail {
+                    Some(Some(tail)) => Some(tail),
+                    Some(None) => return Ok(None),
+                    None => None,
+                };
                 Some(GeneralRoutedKernels {
                     select,
                     experts,
@@ -2696,6 +4019,9 @@ impl<'a> Preparation<'a> {
                     scatter,
                     shared,
                     latent,
+                    expert_norm,
+                    rht,
+                    tail,
                 })
             }
             _ => None,
@@ -2711,17 +4037,34 @@ impl<'a> Preparation<'a> {
         layers: &[WeightScope],
     ) -> Result<Option<super::ExpertBankKernels>, CatalogFailure> {
         use magnitude_kernels::{
-            routed_convert, routed_copy, routed_list_grid, routed_list_stage, routed_move, routed_pass_map, routed_scratch_grids, routed_scratch_request,
-            routed_scratch_wait, routed_seed_commit, routed_step, routed_tier_wait,
+            routed_copy, routed_land, routed_list_grid, routed_pass_map, routed_round, routed_scratch_grids,
+            routed_scratch_request, routed_seed_commit, routed_step,
         };
         let bindings = format!("{slot:?} {bank:?}");
         let ([experts, selected], route) = self.bank_route(slot, bank, layers, &bindings)?;
         let spec = &mut self.spec;
         let crate::planning::RecordTensors { gate, up, down } = bank.record;
-        let tier_wait = spec.fixed(
+        // A landing launch converts each record from its stored element
+        // into its resident one; an up-only record's gate views are empty,
+        // in its up's elements.
+        let gate = gate.unwrap_or(up);
+        let activation = match slot {
+            crate::planning::BankedFeedForward::Routed(binding) => binding.activation,
+            crate::planning::BankedFeedForward::GeneralRouted(binding)
+            | crate::planning::BankedFeedForward::Parallel(crate::ParallelBinding { routed: binding, .. }) => binding.activation,
+        };
+        let land = spec.fixed(
             &bindings,
             &[("K", selected)],
-            routed_tier_wait::native_entry(),
+            routed_land::native_entry_with(routed_land::Elements {
+                SG: gate.source,
+                SU: up.source,
+                SD: down.source,
+                UG: gate.resident,
+                UU: up.resident,
+                UD: down.resident,
+                A: activation,
+            }),
         )?;
         let step = spec.fixed(&bindings, &[], routed_step::native_entry())?;
         let table = bank.words.scratch();
@@ -2732,76 +4075,63 @@ impl<'a> Preparation<'a> {
             &[&[("K", selected), ("E", bank.widest)], scratch.as_slice()].concat(),
             routed_scratch_request::native_entry(),
         )?;
-        // An up-only record's gate conveyor is empty, in its up's stored
-        // element.
-        let scratch_wait = spec.fixed(
+        let round = spec.fixed(
             &bindings,
             &scratch,
-            routed_scratch_wait::native_entry_with(routed_scratch_wait::Elements {
-                SG: gate.map_or(up.source, |gate| gate.source),
+            routed_round::native_entry_with(routed_round::Elements {
+                SG: gate.source,
                 SU: up.source,
                 SD: down.source,
+                UG: gate.resident,
+                UU: up.resident,
+                UD: down.resident,
             }),
         )?;
         let scratch_grids = spec.fixed(
             &bindings,
-            &[scratch.as_slice(), &[("R", bank.words.rounds)]].concat(),
+            &[scratch.as_slice(), &[("RW", bank.window_rounds)]].concat(),
             routed_scratch_grids::native_entry(),
         )?;
-        let list_stage = spec.fixed(&bindings, &[], routed_list_stage::native_entry())?;
         let pass_map = spec.fixed(&bindings, &[], routed_pass_map::native_entry())?;
-        // The device's placements, only where it places.
-        let places = bank.placer == crate::planning::Placer::Tier;
-        let seed = places
-            .then(|| {
-                bank.record.try_map(|_, tensor| {
-                    let [n, k] = tensor.matrix;
-                    spec.fixed(
-                        &bindings,
-                        &[("S", experts), ("D", bank.records), ("L", bank.widest), ("N", n), ("K", k)],
-                        routed_copy::native_entry_with(routed_copy::Elements { U: tensor.resident }),
-                    )
-                })
-            })
-            .transpose()?;
-        let convert = bank.record.try_map(|_, tensor| {
+        // The device's placements, a prompt group's seeds, whoever places.
+        let seed = bank.record.try_map(|_, tensor| {
             let [n, k] = tensor.matrix;
             spec.fixed(
                 &bindings,
-                &[
-                    ("V", bank.conveyor),
-                    ("L", bank.round_records),
-                    ("S", experts),
-                    ("N", n),
-                    ("K", k),
-                ],
-                routed_convert::native_entry_with(routed_convert::Elements {
-                    ST: tensor.source,
-                    U: tensor.resident,
-                }),
+                &[("S", experts.min(bank.window_slots)), ("D", bank.records), ("L", bank.window_slots), ("N", n), ("K", k)],
+                routed_copy::native_entry_with(routed_copy::Elements { U: tensor.resident }),
             )
         })?;
-        let seed_commit = places
-            .then(|| {
-                spec.fixed(
-                    &bindings,
-                    &[&[("X", bank.widest), ("BANK", bank.records)], scratch.as_slice()].concat(),
-                    routed_seed_commit::native_entry(),
-                )
-            })
-            .transpose()?;
-        let list_grid = places.then(|| spec.fixed(&bindings, &[], routed_list_grid::native_entry())).transpose()?;
-        // Each routed tensor's records, whoever places: a shrink's moves run
-        // on the device in queue order.
-        let moves = bank.record.try_map(|_, tensor| {
-            let [n, k] = tensor.matrix;
-            spec.fixed(
+        let seed_commit = spec.fixed(
+            &bindings,
+            &[&[("X", bank.window_slots), ("BANK", bank.records)], scratch.as_slice()].concat(),
+            routed_seed_commit::native_entry(),
+        )?;
+        let list_grid = spec.fixed(&bindings, &[], routed_list_grid::native_entry())?;
+        let combine = self.bank_combine(slot, bank, layers, &bindings)?;
+        let site = self.bank_site(slot, bank, &bindings)?;
+        let expansion = self.bank_expansion(slot, bank, layers, &bindings)?;
+        let stage_host = if bank.tier > 0
+            && <magnitude_kernels::routed_stage_host::Entry as seismic::EntryContract>::contract_node_shape(
+                self.spec.backend(),
+            )
+            .is_ok()
+        {
+            let gate_elem = bank.record.gate.map_or(bank.record.up.resident, |g| g.resident);
+            Some(self.spec.fixed(
                 &bindings,
-                &[("D", bank.records), ("L", bank.moves), ("N", n), ("K", k)],
-                routed_move::native_entry_with(routed_move::Elements { U: tensor.resident }),
-            )
-        })?;
-        let site = self.bank_site(slot, bank, layers, &bindings)?;
+                &[("K", bank.selected)],
+                magnitude_kernels::routed_stage_host::native_entry_with(
+                    magnitude_kernels::routed_stage_host::Elements {
+                        UG: gate_elem,
+                        UU: bank.record.up.resident,
+                        UD: bank.record.down.resident,
+                    },
+                ),
+            )?)
+        } else {
+            None
+        };
         /// Every tensor's kernel, or none where one is a count or a listing.
         fn formed<T>(kernels: crate::planning::RecordTensors<Option<T>>) -> Option<crate::planning::RecordTensors<T>> {
             kernels.try_map(|_, kernel| kernel.ok_or(())).ok()
@@ -2809,66 +4139,194 @@ impl<'a> Preparation<'a> {
         // `None` anywhere: a count or a listing, which forms nothing.
         let (
             Some(route),
-            Some(tier_wait),
+            Some(land),
             Some(step),
             Some(scratch_request),
-            Some(scratch_wait),
+            Some(round),
             Some(scratch_grids),
-            Some(list_stage),
             Some(pass_map),
-        ) = (route, tier_wait, step, scratch_request, scratch_wait, scratch_grids, list_stage, pass_map)
+            Some(seed_commit),
+            Some(list_grid),
+        ) = (route, land, step, scratch_request, round, scratch_grids, pass_map, seed_commit, list_grid)
         else {
             return Ok(None);
         };
-        let (Some(convert), Some(moves)) = (formed(convert), formed(moves)) else {
+        let Some(seed) = formed(seed) else {
             return Ok(None);
         };
-        let placement = match (seed, seed_commit, list_grid) {
-            (Some(seed), Some(seed_commit), Some(list_grid)) => {
-                let (Some(seed), Some(seed_commit), Some(list_grid)) = (formed(seed), seed_commit, list_grid) else {
-                    return Ok(None);
-                };
-                Some(super::DevicePlacement { seed, seed_commit, list_grid })
-            }
-            _ => None,
+        let placement = super::DevicePlacement { seed, seed_commit, list_grid };
+        let combine = match combine {
+            Some(None) => return Ok(None),
+            combine => combine.flatten(),
         };
         let site = match site {
             Some(None) => return Ok(None),
             site => site.flatten(),
         };
+        let expansion = match expansion {
+            Some(None) => return Ok(None),
+            expansion => expansion.flatten(),
+        };
+        let stage_host = match stage_host {
+            Some(None) => return Ok(None),
+            stage_host => stage_host.flatten(),
+        };
         Ok(Some(super::ExpertBankKernels {
             route,
-            tier_wait,
+            land,
             step,
             scratch_request,
-            scratch_wait,
+            round,
             scratch_grids,
-            list_stage,
             pass_map,
-            convert,
             placement,
-            moves: super::BankMoves { records: moves },
             site,
+            combine,
+            expansion,
+            stage_host,
         }))
     }
 
-    /// The CPU site entries of a streamed layer of feed-forward `slot` whose
-    /// bank is `bank`, over its streamed `layers`: none where the bank has
-    /// no host tier or the backend serves none of the site's entries
-    /// (`routed_site_request` and the combine of the layer's form);
-    /// `Some(None)` where one is a count or a listing. The combine's
-    /// projections follow the binding's resident combine
-    /// (`Specializer::tuned_following`), so they keep that combine's bits; its
-    /// sum has no parameter.
-    fn bank_site(
+    /// The expansion passes of a streamed layer of feed-forward `slot` whose
+    /// bank is `bank` (`routed_gate_up_part` for gated experts,
+    /// `routed_up_part` for plain experts), over its streamed `layers`;
+    /// `Some(None)` where it is a count or a listing. Each follows its
+    /// binding's resident expansion range by range
+    /// (`Specializer::tuned_ranges_following`), so each choice's product
+    /// keeps that expansion's bits at every row.
+    fn bank_expansion(
         &mut self,
         slot: crate::planning::BankedFeedForward,
         bank: crate::BankBinding,
         layers: &[WeightScope],
         bindings: &str,
+    ) -> Result<Option<Option<super::BankExpansionPart>>, CatalogFailure> {
+        use crate::planning::BankedFeedForward;
+        let unprepared = |entry| CatalogFailure::Preparation {
+            entry,
+            bindings: bindings.to_owned(),
+            outcome: "a streamed layer's expansion was not prepared before it".into(),
+        };
+        let layers = layers.to_vec();
+        match slot {
+            BankedFeedForward::Routed(b) => {
+                let resident = self
+                    .resident_choices
+                    .get(&b)
+                    .cloned()
+                    .ok_or_else(|| unprepared("routed_gate_up_part"))?;
+                let case = RoutedGateUpPartTuning { resident: resident.clone(), layers, bank };
+                self.served_projection_following(DECODE_SERVED, case, resident)
+                    .map(|r| Some(r.map(super::BankExpansionPart::Gated)))
+            }
+            BankedFeedForward::GeneralRouted(b)
+            | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
+                if b.shape.experts_expansion.gated {
+                    let resident = self
+                        .resident_gate_ups
+                        .get(&b)
+                        .cloned()
+                        .ok_or_else(|| unprepared("routed_gate_up_part"))?;
+                    let case = RoutedGateUpPartTuning { resident: resident.clone(), layers, bank };
+                    self.served_projection_following(DECODE_SERVED, case, resident)
+                        .map(|r| Some(r.map(super::BankExpansionPart::Gated)))
+                } else {
+                    let resident = self
+                        .resident_ups
+                        .get(&b)
+                        .cloned()
+                        .ok_or_else(|| unprepared("routed_up_part"))?;
+                    let case = RoutedUpPartTuning { resident: resident.clone(), layers, bank };
+                    self.served_projection_following(DECODE_SERVED, case, resident)
+                        .map(|r| Some(r.map(super::BankExpansionPart::Plain)))
+                }
+            }
+        }
+    }
+
+    /// The split decode combine of a streamed layer of feed-forward `slot`
+    /// whose bank is `bank`, over its streamed `layers`: for general routed
+    /// layers, prepared whenever the backend declares `routed_down_project`
+    /// and `routed_down_sited` (independent of `bank.tier > 0`); for fused
+    /// layers, only where `BankCombine::served` holds.
+    fn bank_combine(
+        &mut self,
+        slot: crate::planning::BankedFeedForward,
+        bank: crate::BankBinding,
+        layers: &[WeightScope],
+        bindings: &str,
+    ) -> Result<Option<Option<super::BankCombine>>, CatalogFailure> {
+        use crate::planning::BankedFeedForward;
+        use magnitude_kernels::{routed_down_sited, routed_output_sited};
+        let failure = |entry: &'static str, outcome: String| CatalogFailure::Preparation {
+            entry,
+            bindings: bindings.to_owned(),
+            outcome,
+        };
+        if !super::BankCombine::served(slot, bank, self.spec.backend()) {
+            return Ok(None);
+        }
+        let combine = match slot {
+            BankedFeedForward::Routed(b) => {
+                let resident = self.resident_outputs.get(&b).cloned().ok_or_else(|| {
+                    failure("routed_output_project", "a streamed layer's output was not prepared before it".into())
+                })?;
+                if <magnitude_kernels::routed_output_streamed::Entry as seismic::EntryContract>::contract_node_shape(self.spec.backend()).is_ok() {
+                    let case = crate::native::tuning::routed::RoutedOutputStreamedTuning {
+                        resident: resident.clone(),
+                        layers: layers.to_vec(),
+                    };
+                    self.served_projection_following(DECODE_SERVED, case, resident)?
+                        .map(super::BankCombine::FusedInline)
+                } else {
+                    let case = RoutedOutputProjectTuning { resident: resident.clone(), layers: layers.to_vec() };
+                    let project = self.served_projection_following(DECODE_SERVED, case, resident)?;
+                    let (streams, inject) =
+                        self.tuning.model().join(layers).map_err(|outcome| failure("routed_output_sited", outcome))?;
+                    let sited = self.spec.fixed(
+                        bindings,
+                        &[("H", b.hidden), ("SN", streams), ("IN", inject), ("K", bank.selected)],
+                        routed_output_sited::native_entry_with(routed_output_sited::Elements { A: b.activation }),
+                    )?;
+                    project.zip(sited).map(|(project, sited)| super::BankCombine::Fused { project, sited })
+                }
+            }
+            BankedFeedForward::GeneralRouted(b) | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
+                let resident = self.resident_downs.get(&b).cloned().ok_or_else(|| {
+                    failure("routed_down_project", "a streamed layer's down was not prepared before it".into())
+                })?;
+                let case = RoutedDownProjectTuning {
+                    resident: resident.clone(),
+                    layers: layers.to_vec(),
+                    bank: Some(bank),
+                };
+                let project = self.served_projection_following(DECODE_SERVED, case, resident)?;
+                let sited = self.spec.fixed(
+                    bindings,
+                    &[("H", b.shape.expert_hidden), ("K", bank.selected)],
+                    routed_down_sited::native_entry_with(routed_down_sited::Elements {
+                        A: b.activation,
+                        R: crate::operators::routed::graph::sum_element(&b),
+                    }),
+                )?;
+                project.zip(sited).map(|(project, sited)| super::BankCombine::General { project, sited })
+            }
+        };
+        Ok(Some(combine))
+    }
+
+    /// The CPU site request entry of a streamed layer of feed-forward `slot`
+    /// whose bank is `bank`: none where the bank has no host tier or the
+    /// backend serves none of the site's entries (`BankSite::served`);
+    /// `Some(None)` where it is a count or a listing.
+    fn bank_site(
+        &mut self,
+        slot: crate::planning::BankedFeedForward,
+        bank: crate::BankBinding,
+        bindings: &str,
     ) -> Result<Option<Option<super::BankSite>>, CatalogFailure> {
         use crate::planning::BankedFeedForward;
-        use magnitude_kernels::{routed_down_sited, routed_output_sited, routed_site_request};
+        use magnitude_kernels::routed_site_request;
         let failure = |entry: &'static str, outcome: String| CatalogFailure::Preparation {
             entry,
             bindings: bindings.to_owned(),
@@ -2878,39 +4336,10 @@ impl<'a> Preparation<'a> {
             return Ok(None);
         }
         let form = super::SiteForm::of(slot);
-        let (hidden, combine) = match slot {
-            BankedFeedForward::Routed(b) => {
-                let resident = self.resident_outputs.get(&b).cloned().ok_or_else(|| {
-                    failure("routed_output_project", "a streamed layer's output was not prepared before it".into())
-                })?;
-                let case = RoutedOutputProjectTuning { resident: resident.clone(), layers: layers.to_vec() };
-                let project = self.spec.tuned_following(&mut self.tuning, &case, &resident)?;
-                let (streams, inject) =
-                    self.tuning.model().join(layers).map_err(|outcome| failure("routed_output_sited", outcome))?;
-                let sited = self.spec.fixed(
-                    bindings,
-                    &[("H", b.hidden), ("SN", streams), ("IN", inject), ("K", bank.selected)],
-                    routed_output_sited::native_entry_with(routed_output_sited::Elements { A: b.activation }),
-                )?;
-                let combine = project.zip(sited).map(|(project, sited)| super::BankCombine::Fused { project, sited });
-                (b.hidden, combine)
-            }
+        let hidden = match slot {
+            BankedFeedForward::Routed(b) => b.hidden,
             BankedFeedForward::GeneralRouted(b) | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
-                let resident = self.resident_downs.get(&b).cloned().ok_or_else(|| {
-                    failure("routed_down_project", "a streamed layer's down was not prepared before it".into())
-                })?;
-                let case = RoutedDownProjectTuning { resident: resident.clone(), layers: layers.to_vec() };
-                let project = self.spec.tuned_following(&mut self.tuning, &case, &resident)?;
-                let sited = self.spec.fixed(
-                    bindings,
-                    &[("H", b.shape.expert_hidden), ("K", bank.selected)],
-                    routed_down_sited::native_entry_with(routed_down_sited::Elements {
-                        A: b.activation,
-                        R: crate::operators::routed::graph::sum_element(&b),
-                    }),
-                )?;
-                let combine = project.zip(sited).map(|(project, sited)| super::BankCombine::General { project, sited });
-                (b.shape.expert_hidden, combine)
+                b.shape.expert_hidden
             }
         };
         let request = self.spec.fixed(
@@ -2918,7 +4347,7 @@ impl<'a> Preparation<'a> {
             &[("H", hidden), ("K", bank.selected)],
             routed_site_request::native_entry_with(routed_site_request::Elements { A: form.activation }),
         )?;
-        Ok(Some(request.zip(combine).map(|(request, combine)| super::BankSite { request, combine, form, admitted: None })))
+        Ok(Some(request.map(|request| super::BankSite { request, form, admitted: None })))
     }
 
     /// The extents of a streamed layer of feed-forward `slot` (H, E, K, F:
@@ -2927,10 +4356,11 @@ impl<'a> Preparation<'a> {
     /// at each count of leads, `ExpertBankPlan::ahead`) in that form, over
     /// its streamed `layers`.
     /// Each is a unit of its own that follows its resident decode entry of
-    /// this binding (`Specializer::tuned_following`): at that entry's
-    /// arithmetic choice, so its bits, and tuned in its launch shape over
-    /// the layers that launch it at its `AHEAD`; none at an `AHEAD` none of
-    /// `layers` launches.
+    /// this binding (`Specializer::tuned_following`; the fused form's route,
+    /// a projection, range by range, `Specializer::tuned_ranges_following`):
+    /// at that entry's arithmetic choice, so its bits, and tuned in its
+    /// launch shape over the layers that launch it at its `AHEAD`; none at an
+    /// `AHEAD` none of `layers` launches.
     fn bank_route(
         &mut self,
         slot: crate::planning::BankedFeedForward,
@@ -2944,69 +4374,64 @@ impl<'a> Preparation<'a> {
             bindings: bindings.to_owned(),
             outcome,
         };
-        // The layers of each `AHEAD`: the last streamed layer, at 0, then
-        // each layer at the leads its route has (`ExpertBankPlan::ahead`). A
-        // binding need not hold every one (its layers are those of its
-        // weights' forms): an `AHEAD` none of its layers launches has no
-        // kernel.
-        let model = self.tuning.model();
-        let mut leads: [Vec<WeightScope>; super::LEADS] = Default::default();
-        let plan = model.load.expert_bank().ok_or_else(|| failure("routed_bank", "a streamed layer's load holds no bank".into()))?;
-        for &scope in layers {
-            let (index, _) = plan
-                .layer(scope)
-                .ok_or_else(|| failure("routed_bank", format!("{scope:?} is not a streamed layer")))?;
-            leads[plan.ahead(index) as usize].push(scope);
-        }
         match slot {
             BankedFeedForward::Routed(b) => {
+                if layers.is_empty() {
+                    return Ok(([b.experts, b.selected], None));
+                }
                 let entry = "routed_route_streamed";
                 let resident = self.resident_routes.get(&b).cloned().ok_or_else(|| {
                     failure(entry, "a streamed layer's decode needs the shared-route form".into())
                 })?;
-                let mut ahead = 0;
-                let routes = leads.map(|layers| {
-                    let lead = ahead;
-                    ahead += 1;
-                    (!layers.is_empty()).then(|| {
-                        let case = RoutedRouteStreamedTuning {
-                            resident: resident.clone(),
-                            layers,
-                            bank,
-                            ahead: lead,
-                        };
-                        self.spec.tuned_following(&mut self.tuning, &case, &resident)
-                    })
-                });
+                let route_case = RoutedRouteStreamedTuning {
+                    resident: resident.clone(),
+                    layers: layers.to_vec(),
+                    bank,
+                };
+                let route = self.served_projection_following(DECODE_SERVED, route_case, resident.clone())?;
                 Ok((
                     [b.experts, b.selected],
-                    each_lead(routes)?.map(super::BankRouteKernels::Fused),
+                    route.map(|route| super::BankRouteKernels::Fused { activation: b.activation, route }),
+                ))
+            }
+            BankedFeedForward::GeneralRouted(b) if b.plain_input => {
+                if layers.is_empty() {
+                    return Ok(([b.shape.experts, b.shape.selected], None));
+                }
+                let entry = "routed_route_streamed";
+                let resident = self.resident_plain_routes.get(&b).cloned().ok_or_else(|| {
+                    failure(entry, "a streamed plain-input layer's route was not prepared before it".into())
+                })?;
+                let route_case = RoutedRouteStreamedTuning {
+                    resident,
+                    layers: layers.to_vec(),
+                    bank,
+                };
+                let route = self.served_projection(DECODE_SERVED, route_case)?;
+                Ok((
+                    [b.shape.experts, b.shape.selected],
+                    route.map(|route| super::BankRouteKernels::Fused { activation: b.activation, route }),
                 ))
             }
             // A parallel block's routed branch is general: its selection is
             // the branch's.
             BankedFeedForward::GeneralRouted(b) | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
+                if layers.is_empty() {
+                    return Ok(([b.shape.experts, b.shape.selected], None));
+                }
                 let entry = "routed_select_streamed";
                 let resident = self.resident_selects.get(&b).cloned().ok_or_else(|| {
                     failure(entry, "a streamed layer's selection was not prepared before it".into())
                 })?;
-                let mut ahead = 0;
-                let selects = leads.map(|layers| {
-                    let lead = ahead;
-                    ahead += 1;
-                    (!layers.is_empty()).then(|| {
-                        let case = RoutedSelectStreamedTuning {
-                            resident: resident.clone(),
-                            layers,
-                            bank,
-                            ahead: lead,
-                        };
-                        self.spec.tuned_following(&mut self.tuning, &case, &resident)
-                    })
-                });
+                let select_case = RoutedSelectStreamedTuning {
+                    resident: resident.clone(),
+                    layers: layers.to_vec(),
+                    bank,
+                };
+                let select = self.spec.tuned_following(&mut self.tuning, &select_case, &resident)?;
                 Ok((
                     [b.shape.experts, b.shape.selected],
-                    each_lead(selects)?.map(super::BankRouteKernels::General),
+                    select.map(|select| super::BankRouteKernels::General { activation: b.activation, select }),
                 ))
             }
         }
@@ -3017,13 +4442,9 @@ impl<'a> Preparation<'a> {
         b: RoutedBinding,
         scopes: Vec<WeightScope>,
     ) -> Result<Option<RoutedKernels>, CatalogFailure> {
-        let shape = RoutedShape {
-            hidden: b.hidden,
-            experts: b.experts,
-            selected: b.selected,
-            features: b.features,
-            shared: b.shared,
-        };
+        let route_shape = RoutedShape::of(&b);
+        let local_shape = RoutedShape::local_of(&b);
+        let (up_experts, down_experts) = self.decode_reads(&scopes, b.local_experts);
         let form =
             DecodeForm::of(self.spec.backend()).map_err(|outcome| CatalogFailure::Preparation {
                 entry: "routed_route_shared",
@@ -3034,7 +4455,7 @@ impl<'a> Preparation<'a> {
             norm: b.norm,
             router: b.router,
             activation: b.activation,
-            shape,
+            shape: route_shape,
             scopes: scopes.clone(),
             epsilon: self.epsilon,
             decode: form == DecodeForm::Expand,
@@ -3043,23 +4464,23 @@ impl<'a> Preparation<'a> {
         let group = self.spec.tuned(
             &mut self.tuning,
             &RoutedGroupTuning {
-                shape,
+                shape: local_shape,
                 layers: scopes.len(),
             },
         )?;
         let decode = match form {
             DecodeForm::Expand => self
-                .spec
-                .tuned(
-                    &mut self.tuning,
-                    &RoutedExpandTuning {
+                .served_projection(
+                    DECODE_SERVED,
+                    RoutedExpandTuning {
                         expert_gate: b.expert_gate,
                         expert_up: b.expert_up,
                         shared_gate: b.shared_gate,
                         shared_up: b.shared_up,
                         activation: b.activation,
-                        shape,
+                        shape: local_shape,
                         scopes: scopes.clone(),
+                        experts: up_experts,
                     },
                 )?
                 .map(RoutedDecodeKernels::Expand),
@@ -3069,18 +4490,18 @@ impl<'a> Preparation<'a> {
                     shared_gate: b.shared_gate,
                     shared_up: b.shared_up,
                 };
-                let route = self.spec.tuned(&mut self.tuning, &shared_route)?;
+                let route = self.served_projection(DECODE_SERVED, shared_route.clone())?;
                 self.resident_routes.insert(b, shared_route);
-                let choices = self.spec.tuned(
-                    &mut self.tuning,
-                    &RoutedChoicesTuning {
-                        expert_gate: b.expert_gate,
-                        expert_up: b.expert_up,
-                        activation: b.activation,
-                        shape,
-                        scopes: scopes.clone(),
-                    },
-                )?;
+                let resident_choices = RoutedChoicesTuning {
+                    expert_gate: b.expert_gate,
+                    expert_up: b.expert_up,
+                    activation: b.activation,
+                    shape: local_shape,
+                    scopes: scopes.clone(),
+                    experts: up_experts,
+                };
+                let choices = self.served_projection(DECODE_SERVED, resident_choices.clone())?;
+                self.resident_choices.insert(b, resident_choices);
                 route
                     .zip(choices)
                     .map(|(route, choices)| RoutedDecodeKernels::SharedRoute { route, choices })
@@ -3089,31 +4510,35 @@ impl<'a> Preparation<'a> {
         let resident_output = RoutedOutputTuning {
             expert_down: b.expert_down,
             shared_down: b.shared_down,
+            norm: b.norm,
             activation: b.activation,
-            shape,
+            shape: local_shape,
             scopes: scopes.clone(),
+            experts: down_experts,
         };
-        let output = self.spec.tuned(&mut self.tuning, &resident_output)?;
+        let output = self.served_projection(DECODE_SERVED, resident_output.clone())?;
         self.resident_outputs.insert(b, resident_output);
-        let experts = self.spec.tuned(
-            &mut self.tuning,
-            &RoutedExpertsTuning {
+        let experts = self.served_pass_projection(
+            GROUPED_SERVED,
+            &scopes,
+            RoutedExpertsTuning {
                 expert_gate: b.expert_gate,
                 expert_up: b.expert_up,
                 expert_down: b.expert_down,
                 activation: b.activation,
-                shape,
+                shape: local_shape,
                 scopes: scopes.clone(),
+                chunk_div: self.tuning.model().load.pass_chunk_div(),
             },
         )?;
-        let combine = self.spec.tuned(
-            &mut self.tuning,
-            &RoutedCombineTuning {
+        let combine = self.served_projection(
+            GROUPED_SERVED,
+            RoutedCombineTuning {
                 shared_gate: b.shared_gate,
                 shared_up: b.shared_up,
                 shared_down: b.shared_down,
                 activation: b.activation,
-                shape,
+                shape: local_shape,
                 scopes,
             },
         )?;
@@ -3129,6 +4554,7 @@ impl<'a> Preparation<'a> {
                 route,
                 decode,
                 output,
+                operand_norm: b.norm,
                 group,
                 experts,
                 combine,
@@ -3137,15 +4563,12 @@ impl<'a> Preparation<'a> {
         })
     }
 
-    fn head(&mut self, plan: &ProgramPlan) -> Result<(), CatalogFailure> {
+    fn head(&mut self, head_plan: &HeadProgramPlan) -> Result<(), CatalogFailure> {
         if let Some(demand) = &self.graph_demand {
             let mut calls = demand.head.clone();
             calls.add(&demand.head_prefix);
             self.tuning.set_invocations(calls, true);
         }
-        let Some(head_plan) = plan.head() else {
-            return Ok(());
-        };
         let scoped = |scope: fn(usize) -> WeightScope| {
             BindingLayers::of(
                 head_plan
@@ -3155,16 +4578,19 @@ impl<'a> Preparation<'a> {
                     .map(|(index, binding)| (*binding, scope(index))),
             )
         };
+        let (head_draft_served, head_readout_served) = self
+            .head_served_bounds(head_plan)
+            .unwrap_or((EVERY_ROW, EVERY_ROW));
         let layers = scoped(head_scope);
         let attention_layers = scoped(|index| head_sublayer_scope(index, 0));
         let feed_forward_layers = scoped(|index| head_sublayer_scope(index, 1));
         let mut registered = HashSet::new();
         for (head_index, &b) in head_plan.blocks().iter().enumerate() {
             if !registered.insert(b)
-                || self
-                    .head
-                    .as_ref()
-                    .is_some_and(|head| head.input.contains_key(&b))
+                || matches!(
+                    &self.drafter,
+                    Some(PreparedDrafter::Head(head)) if head.input.contains_key(&b)
+                )
             {
                 continue;
             }
@@ -3185,7 +4611,7 @@ impl<'a> Preparation<'a> {
                             head_scope(head_index),
                         ])
                         .collect::<Vec<_>>();
-                    self.streams(&mut prepared, &sites, &[])?;
+                    self.streams(&mut prepared, &sites, &[streams.geometry], &[])?;
                     prepared.kernels(BlockStreams::LowRank(streams))
                 }
                 None => None,
@@ -3202,59 +4628,64 @@ impl<'a> Preparation<'a> {
                 &bindings,
                 feature_rows::Elements { A: b.conditioning }
             );
-            let input = self.spec.tuned(
-                &mut self.tuning,
-                &DraftRowsTuning {
-                    conditioning: b.conditioning,
-                    streams: b.streams.map_or(1, |s| s.geometry.streams),
-                    embedding: b.embedding_table,
-                    embedding_norm: b.embedding_norm,
-                    hidden_norm: b.hidden_norm,
-                    combine: b.combine,
-                    activation: b.activation,
-                    scopes: layers.scopes(b),
-                    epsilon: self.epsilon,
-                },
-            )?;
+            let input = self.projection(DraftRowsTuning {
+                conditioning: b.conditioning,
+                streams: b.streams.map_or(1, |s| s.geometry.streams),
+                embedding: b.embedding_table,
+                embedding_norm: b.embedding_norm,
+                hidden_norm: b.hidden_norm,
+                combine: b.combine,
+                activation: b.activation,
+                scopes: layers.scopes(b),
+                epsilon: self.epsilon,
+            })?;
             // Priming injects K/V only: it does not run attention or FFN.
             if let Some(demand) = &self.graph_demand {
                 self.tuning.set_invocations(demand.head.clone(), true);
             }
             // The draft head's history is always dense (its binding says so).
-            let attention = self.attention(b.attention, attention_layers.scopes(b))?;
+            let attention = self.with_served_rows(head_draft_served.clone(), |this| {
+                this.attention(b.attention, attention_layers.scopes(b))
+            })?;
             if let Some(demand) = &self.graph_demand {
                 self.tuning
                     .set_invocations(demand.head_prefix.clone(), true);
             }
-            let priming_project = self.spec.tuned(
-                &mut self.tuning,
-                &AttentionProjectTuning {
-                    binding: AttentionBinding {
-                        key_value_only: true,
-                        ..b.attention
-                    },
-                    scopes: attention_layers.scopes(b),
-                    epsilon: self.epsilon,
-                },
-            )?;
+            let priming_project = self.projection(AttentionProjectTuning {
+                binding: b.attention.as_key_value_only(b.attention.norm),
+                scopes: attention_layers.scopes(b),
+                epsilon: self.epsilon,
+            })?;
             if let Some(demand) = &self.graph_demand {
                 self.tuning.set_invocations(demand.head.clone(), true);
             }
-            let feed_forward = match b.feed_forward {
-                FeedForwardProgramSlot::Dense(binding) => self
-                    .dense(binding, feed_forward_layers.scopes(b))?
-                    .map(AttestedFeedForward::Dense),
-                FeedForwardProgramSlot::Routed(binding) => self
-                    .routed(binding, feed_forward_layers.scopes(b))?
-                    .map(AttestedFeedForward::Routed),
-                // `operators::admit` keeps draft heads on the fused form.
-                FeedForwardProgramSlot::GeneralRouted(_) | FeedForwardProgramSlot::Parallel(_) => {
-                    return Err(CatalogFailure::Preparation {
+            let feed_forward = self.with_served_rows(head_draft_served.clone(), |this| {
+                match b.feed_forward {
+                    FeedForwardProgramSlot::Dense(binding) => this
+                        .dense(binding, feed_forward_layers.scopes(b))
+                        .map(|kernels| kernels.map(AttestedFeedForward::Dense)),
+                    FeedForwardProgramSlot::Routed(binding) => this
+                        .routed(binding, feed_forward_layers.scopes(b))
+                        .map(|kernels| kernels.map(AttestedFeedForward::Routed)),
+                    FeedForwardProgramSlot::GeneralRouted(binding) => this
+                        .general_routed(binding, feed_forward_layers.scopes(b))
+                        .map(|kernels| kernels.map(AttestedFeedForward::GeneralRouted)),
+                    // `operators::admit` refuses a draft head's parallel form.
+                    FeedForwardProgramSlot::Parallel(_) => Err(CatalogFailure::Preparation {
                         entry: "routed_select",
                         bindings: format!("{b:?}"),
-                        outcome: "draft heads run the fused routed form only".into(),
-                    });
+                        outcome: "draft heads run no parallel feed-forward form".into(),
+                    }),
                 }
+            })?;
+            let bank = match head_plan.bank(head_index) {
+                Some((slot, bank)) if !self.head_kernels().banks.contains_key(&(slot, bank)) => {
+                    self.with_served_rows(head_draft_served.clone(), |this| {
+                        this.bank(slot, bank, &feed_forward_layers.scopes(b))
+                    })?
+                    .map(|kernels| ((slot, bank), kernels))
+                }
+                _ => None,
             };
             if let Some(demand) = &self.graph_demand {
                 let mut calls = InvocationCounts::default();
@@ -3263,44 +4694,85 @@ impl<'a> Preparation<'a> {
                 }
                 self.tuning.set_invocations(calls, false);
             }
-            let form = b
-                .streams
-                .map_or((1, self.hidden), |streams| (streams.geometry.streams, 0));
-            let features =
-                self.features_at(&bindings, b.output_norm, b.activation, self.hidden, form)?;
-            let logits = match b.projection {
-                ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => self
-                    .spec
-                    .tuned(
-                        &mut self.tuning,
-                        &PreparedProjectionTuning {
+            let features = self.readout_features(
+                head_scope(head_index),
+                &bindings,
+                b.output_norm,
+                b.activation,
+            )?;
+            let shortlist_columns = b.shortlist.map(|_| crate::shortlist::SHORTLIST_K);
+            let logits = self.with_served_rows(head_readout_served.clone(), |this| {
+                match b.projection {
+                    ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => {
+                        this.projection(PreparedProjectionTuning {
                             scope: WeightScope::Target,
                             kind: WeightKind::Output,
                             weight,
                             activation: b.activation,
+                            rows: None,
+                            columns: shortlist_columns,
+                            indexed: shortlist_columns.is_some(),
+                            softcap: 0.0,
+                        })
+                        .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked))
+                    }
+                }
+            })?;
+            let qualified = if shortlist_columns.is_none() {
+                self.qualified_readout(
+                    WeightScope::Target,
+                    head_scope(head_index),
+                    b.output_norm,
+                    b.activation,
+                    self.drafter_vocabulary,
+                    true,
+                    selected_row_classes(self.selection_limits.map_or(0, |limits| {
+                        limits.max_launch_slots.min(limits.max_launch_rows)
+                    })),
+                    logits.clone(),
+                )?
+            } else {
+                None
+            };
+            let logits = qualified.or(logits);
+            let shortlist = match b.shortlist {
+                Some(coarse_weight) => {
+                    let coarse = self.with_served_rows(head_readout_served.clone(), |this| {
+                        this.projection(PreparedProjectionTuning {
+                            scope: head_scope(head_index),
+                            kind: WeightKind::DraftOutput,
+                            weight: coarse_weight,
+                            activation: b.activation,
+                            rows: None,
                             columns: None,
                             indexed: false,
                             softcap: 0.0,
-                        },
-                    )?
-                    .map(ProjectionKernels::PreparedPacked),
+                        })
+                    })?;
+                    let selection = fixed!(self.spec, draft_top_k, "head shortlist");
+                    let rows = fixed!(self.spec, shortlist_token_rows, "head shortlist");
+                    let compact_select = fixed!(self.spec, select_compact_rows, "head shortlist");
+                    let placement = fixed!(self.spec, place_logits_rows, "head shortlist");
+                    match (coarse, selection, rows, compact_select, placement) {
+                        (
+                            Some(coarse),
+                            Some(selection),
+                            Some(rows),
+                            Some(compact_select),
+                            Some(placement),
+                        ) => Some(super::ShortlistReadoutKernels {
+                            coarse,
+                            selection,
+                            rows,
+                            compact_select,
+                            placement,
+                        }),
+                        _ => None,
+                    }
+                }
+                None => None,
             };
-            let qualified = self.qualified_readout(
-                WeightScope::Target,
-                head_scope(head_index),
-                b.output_norm,
-                b.activation,
-                true,
-                selected_row_classes(self.selection_limits.map_or(0, |limits| {
-                    limits.max_launch_slots.min(limits.max_launch_rows)
-                })),
-                logits.clone(),
-            )?;
-            let logits = qualified.or(logits);
-            let head = self
-                .head
-                .as_mut()
-                .expect("a head plan creates the head group");
+            let head = self.head_kernels();
             if let (
                 Some(input),
                 Some(attention),
@@ -3316,6 +4788,9 @@ impl<'a> Preparation<'a> {
                 features,
                 logits,
             ) {
+                if let Some(shortlist) = shortlist {
+                    head.shortlist.insert(b, shortlist);
+                }
                 if let Some(streams) = stream_kernels {
                     head.streams.insert(b, streams);
                 }
@@ -3335,32 +4810,40 @@ impl<'a> Preparation<'a> {
                     AttestedFeedForward::Routed(routed) => {
                         head.routed.insert(b, routed);
                     }
-                    AttestedFeedForward::GeneralRouted(_) | AttestedFeedForward::Parallel(_) => {
+                    AttestedFeedForward::GeneralRouted(general) => {
+                        head.general_routed.insert(b, general);
+                    }
+                    AttestedFeedForward::Parallel(_) => {
                         return Err(CatalogFailure::Preparation {
                             entry: "routed_select",
                             bindings: format!("{b:?}"),
-                            outcome: "draft heads run the fused routed form only".into(),
+                            outcome: "draft heads run no parallel feed-forward form".into(),
                         });
                     }
+                }
+                if let Some((key, bank)) = bank {
+                    head.banks.insert(key, bank);
                 }
                 head.features.insert(b, features);
                 head.logits.insert(b, logits);
             }
         }
-        // Token selection over the draft vocabulary.
-        let vocabulary = self.vocabulary;
+        // Token selection over the full unsharded draft vocabulary.
+        let vocabulary = self.drafter_vocabulary;
         let shape = self
             .spec
             .tuned(&mut self.tuning, &ShapeRowsTuning { vocabulary })?;
         let sample = self
             .spec
             .tuned(&mut self.tuning, &SampleRowsTuning { vocabulary })?;
-        let head = self
-            .head
-            .as_mut()
-            .expect("a head plan creates the head group");
+        let chain = match self.tuning.model().load.chains_front() {
+            true => fixed!(self.spec, guess_chain, "head"),
+            false => None,
+        };
+        let head = self.head_kernels();
         head.shape = shape;
         head.sample = sample;
+        head.chain = chain;
         Ok(())
     }
 
@@ -3368,13 +4851,15 @@ impl<'a> Preparation<'a> {
     /// (prepared with the target's): the join of its input halves, the
     /// projections into and out of its width, its normalized output and its
     /// own vocabulary table.
-    fn shared_head(&mut self, plan: &ProgramPlan) -> Result<(), CatalogFailure> {
+    fn shared_head(&mut self, head: &SharedHeadProgramPlan) -> Result<(), CatalogFailure> {
+        let served = self.shared_head_served_rows();
+        self.with_served_rows(served, |this| this.shared_head_body(head))
+    }
+
+    fn shared_head_body(&mut self, head: &SharedHeadProgramPlan) -> Result<(), CatalogFailure> {
         if let Some(demand) = &self.graph_demand {
             self.tuning.set_invocations(demand.head.clone(), true);
         }
-        let Some(head) = plan.shared_head() else {
-            return Ok(());
-        };
         let activation = head.activation;
         let scopes = vec![head_scope(0)];
         let bindings = format!("A={}", activation.name());
@@ -3387,17 +4872,14 @@ impl<'a> Preparation<'a> {
         // Both projections publish F32 rows: the residual the blocks read,
         // and the hidden row the next step joins.
         let project = |this: &mut Self, weight: Element, kind: WeightKind| {
-            this.spec.tuned(
-                &mut this.tuning,
-                &ProjectRowsTuning {
-                    weight,
-                    activation,
-                    kind,
-                    groups: 1,
-                    output: Element::f32(),
-                    scopes: scopes.clone(),
-                },
-            )
+            this.projection(ProjectRowsTuning::single(
+                weight,
+                activation,
+                kind,
+                1,
+                Element::f32(),
+                scopes.clone(),
+            ))
         };
         let input = project(self, head.input.element, WeightKind::HeadInputProjection)?;
         let chain = project(self, head.chain.element, WeightKind::HeadChainProjection)?;
@@ -3413,19 +4895,16 @@ impl<'a> Preparation<'a> {
         });
         let projection = match head.projection {
             ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => self
-                .spec
-                .tuned(
-                    &mut self.tuning,
-                    &PreparedProjectionTuning {
-                        scope: head_scope(0),
-                        kind: WeightKind::Output,
-                        weight,
-                        activation,
-                        columns: compact_columns,
-                        indexed: head.clustered.is_some(),
-                        softcap: 0.0,
-                    },
-                )?
+                .projection(PreparedProjectionTuning {
+                    scope: head_scope(0),
+                    kind: WeightKind::Output,
+                    weight,
+                    activation,
+                    rows: None,
+                    columns: compact_columns,
+                    indexed: head.clustered.is_some(),
+                    softcap: 0.0,
+                })?
                 .map(ProjectionKernels::PreparedPacked),
         };
         let qualified = if head.clustered.is_none() {
@@ -3434,6 +4913,7 @@ impl<'a> Preparation<'a> {
                 head_scope(0),
                 head.output_norm,
                 activation,
+                self.drafter_vocabulary,
                 true,
                 selected_row_classes(self.selection_limits.map_or(0, |limits| {
                     limits
@@ -3447,46 +4927,41 @@ impl<'a> Preparation<'a> {
             None
         };
         let projection = qualified.or(projection);
-        let centroids = head
-            .clustered
-            .as_ref()
-            .map(|cluster| {
-                self.spec.tuned(
-                    &mut self.tuning,
-                    &PreparedProjectionTuning {
-                        scope: head_scope(0),
-                        kind: WeightKind::OutputCentroids,
-                        weight: cluster.centroids.element,
-                        activation,
-                        columns: None,
-                        indexed: false,
-                        softcap: 0.0,
-                    },
-                )
-            })
-            .transpose()?
-            .flatten();
-        let (cluster_selection, cluster_rows, placement) = if head.clustered.is_some() {
-            (
-                fixed!(self.spec, draft_top_k, ""),
-                fixed!(self.spec, cluster_token_rows, ""),
-                fixed!(self.spec, place_logits_rows, ""),
-            )
-        } else {
-            (None, None, None)
+        let clustered = match &head.clustered {
+            Some(cluster) => {
+                let centroids = self.projection(PreparedProjectionTuning {
+                    scope: head_scope(0),
+                    kind: WeightKind::OutputCentroids,
+                    weight: cluster.centroids.element,
+                    activation,
+                    rows: None,
+                    columns: None,
+                    indexed: false,
+                    softcap: 0.0,
+                })?;
+                let selection = fixed!(self.spec, draft_top_k, "");
+                let rows = fixed!(self.spec, cluster_token_rows, "");
+                let placement = fixed!(self.spec, place_logits_rows, "");
+                match (centroids, selection, rows, placement) {
+                    (Some(centroids), Some(selection), Some(rows), Some(placement)) => {
+                        Some(ClusteredReadoutKernels {
+                            centroids,
+                            selection,
+                            rows,
+                            placement,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
         };
-        let kernels = self
-            .shared_head
-            .as_mut()
-            .expect("a shared head plan creates its group");
+        let kernels = self.shared_head_kernels();
         kernels.join = join;
         kernels.input = input;
         kernels.features = features;
         kernels.projection = projection;
-        kernels.centroids = centroids;
-        kernels.cluster_selection = cluster_selection;
-        kernels.cluster_rows = cluster_rows;
-        kernels.placement = placement;
+        kernels.clustered = clustered;
         kernels.chain = chain;
         Ok(())
     }
@@ -3494,13 +4969,10 @@ impl<'a> Preparation<'a> {
     /// A separate draft: per distinct binding, its layers' attention (block
     /// and injection) and dense entries; the block embedding; the output
     /// norm and projection of the proposing rows; DSpark's chain entries.
-    fn draft(&mut self, plan: &ProgramPlan) -> Result<(), CatalogFailure> {
+    fn draft(&mut self, draft_plan: &DraftProgramPlan) -> Result<(), CatalogFailure> {
         if let Some(demand) = &self.graph_demand {
             self.tuning.set_invocations(demand.draft.clone(), true);
         }
-        let Some(draft_plan) = plan.draft() else {
-            return Ok(());
-        };
         let draft_scope = |index: usize, sublayer: u32| {
             WeightScope::DraftSublayer(SublayerIndex {
                 block: u32::try_from(index).expect("draft block count fits u32"),
@@ -3515,15 +4987,65 @@ impl<'a> Preparation<'a> {
                 ]
             },
         ));
-        let dense_layers = BindingLayers::of(
+        let dense_layers = BindingLayers::of(draft_plan.blocks().iter().enumerate().filter_map(
+            |(index, b)| match b.feed_forward {
+                FeedForwardProgramSlot::Dense(binding) => Some((binding, draft_scope(index, 1))),
+                _ => None,
+            },
+        ));
+        let routed_layers = BindingLayers::of(draft_plan.blocks().iter().enumerate().filter_map(
+            |(index, b)| match b.feed_forward {
+                FeedForwardProgramSlot::Routed(binding) => Some((binding, draft_scope(index, 1))),
+                _ => None,
+            },
+        ));
+        let general_routed_layers = BindingLayers::of(
             draft_plan
                 .blocks()
                 .iter()
                 .enumerate()
-                .map(|(index, b)| (b.feed_forward, draft_scope(index, 1))),
+                .filter_map(|(index, b)| match b.feed_forward {
+                    FeedForwardProgramSlot::GeneralRouted(binding) => {
+                        Some((binding, draft_scope(index, 1)))
+                    }
+                    _ => None,
+                }),
         );
+        let bank_layers = BindingLayers::of(
+            draft_plan
+                .blocks()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, b)| b.bank().map(|bank| (bank, draft_scope(index, 1)))),
+        );
+        let draft_bounds = self.draft_served_bounds(draft_plan);
+        let block_served = draft_bounds
+            .as_ref()
+            .map_or(EVERY_ROW, |bounds| bounds.block.clone());
+        let readout_served = draft_bounds.as_ref().map_or(EVERY_ROW, |bounds| {
+            1..bounds.outputs.end.max(bounds.mask_outputs.end)
+        });
+        let markov_served = draft_bounds
+            .as_ref()
+            .map_or(EVERY_ROW, |bounds| bounds.outputs.clone());
+        let mut attention_served: HashMap<AttentionBinding, Range<u64>> = HashMap::new();
+        for b in draft_plan.blocks() {
+            attention_served
+                .entry(b.attention)
+                .and_modify(|existing| {
+                    *existing = union_range(existing.clone(), block_served.clone())
+                })
+                .or_insert_with(|| block_served.clone());
+            attention_served
+                .entry(b.injection)
+                .and_modify(|existing| *existing = union_range(existing.clone(), EVERY_ROW))
+                .or_insert(EVERY_ROW);
+        }
         let mut registered_attention = HashSet::new();
         let mut registered_dense = HashSet::new();
+        let mut registered_routed = HashSet::new();
+        let mut registered_general_routed = HashSet::new();
+        let mut registered_banks = HashSet::new();
         for b in draft_plan.blocks() {
             for attention in [b.attention, b.injection] {
                 if !registered_attention.insert(attention)
@@ -3531,21 +5053,78 @@ impl<'a> Preparation<'a> {
                 {
                     continue;
                 }
-                if let Some(kernels) =
-                    self.attention(attention, attention_layers.scopes(attention))?
-                {
+                let served = attention_served
+                    .get(&attention)
+                    .cloned()
+                    .unwrap_or(EVERY_ROW);
+                if let Some(kernels) = self.with_served_rows(served, |this| {
+                    this.attention(attention, attention_layers.scopes(attention))
+                })? {
                     self.draft_kernels().attention.insert(attention, kernels);
                 }
             }
-            if registered_dense.insert(b.feed_forward)
-                && !self.draft_kernels().dense.contains_key(&b.feed_forward)
-            {
-                if let Some(kernels) =
-                    self.dense(b.feed_forward, dense_layers.scopes(b.feed_forward))?
-                {
-                    self.draft_kernels().dense.insert(b.feed_forward, kernels);
+            self.with_served_rows(block_served.clone(), |this| {
+                match b.feed_forward {
+                    FeedForwardProgramSlot::Dense(dense) => {
+                        if registered_dense.insert(dense)
+                            && !this.draft_kernels().dense.contains_key(&dense)
+                        {
+                            if let Some(kernels) = this.dense(dense, dense_layers.scopes(dense))? {
+                                this.draft_kernels().dense.insert(dense, kernels);
+                            }
+                        }
+                    }
+                    FeedForwardProgramSlot::Routed(routed) => {
+                        if registered_routed.insert(routed)
+                            && !this.draft_kernels().routed.contains_key(&routed)
+                        {
+                            if let Some(kernels) =
+                                this.routed(routed, routed_layers.scopes(routed))?
+                            {
+                                this.draft_kernels().routed.insert(routed, kernels);
+                            }
+                        }
+                    }
+                    FeedForwardProgramSlot::GeneralRouted(routed) => {
+                        if registered_general_routed.insert(routed)
+                            && !this.draft_kernels().general_routed.contains_key(&routed)
+                        {
+                            if let Some(kernels) = this
+                                .general_routed(routed, general_routed_layers.scopes(routed))?
+                            {
+                                this.draft_kernels().general_routed.insert(routed, kernels);
+                            }
+                        }
+                    }
+                    FeedForwardProgramSlot::Parallel(_) => {
+                        return Err(CatalogFailure::Preparation {
+                            entry: "draft_feed_forward",
+                            bindings: format!("{:?}", b.feed_forward),
+                            outcome: "draft layers run no parallel feed-forward form".into(),
+                        });
+                    }
                 }
-            }
+                if let Some((slot, bank)) = b.bank() {
+                    if registered_banks.insert((slot, bank))
+                        && !this.draft_kernels().banks.contains_key(&(slot, bank))
+                    {
+                        if let Some(kernels) =
+                            this.bank(slot, bank, &bank_layers.scopes((slot, bank)))?
+                        {
+                            this.draft_kernels().banks.insert((slot, bank), kernels);
+                        }
+                    }
+                }
+                Ok::<_, CatalogFailure>(())
+            })?;
+        }
+        if let Some(binding) = draft_plan.streams() {
+            let mut streams = std::mem::take(&mut self.draft_kernels().streams);
+            let result = self.with_served_rows(block_served.clone(), |this| {
+                this.streams(&mut streams, &[], &[], &[binding])
+            });
+            self.draft_kernels().streams = streams;
+            result?;
         }
         let b = draft_plan.embedding();
         let embedding = self.spec.fixed(
@@ -3556,51 +5135,126 @@ impl<'a> Preparation<'a> {
                 A: b.activation,
             }),
         )?;
-        let head = match draft_plan.projection() {
-            ReadoutHead::Packed { weight, .. } | ReadoutHead::Qualified { weight, .. } => self
-                .spec
-                .tuned(
-                    &mut self.tuning,
-                    &HeadRowsTuning {
-                        projection_scope: draft_plan.projection_scope(),
-                        norm_scope: WeightScope::Draft,
-                        norm: draft_plan.output_norm(),
-                        weight,
-                        activation: draft_plan.activation(),
-                        epsilon: self.epsilon,
-                        rows: Some(self.vocabulary),
-                    },
-                )?
-                .map(ProjectionKernels::RawPacked),
+        let entry_norm = match draft_plan.entry_norm() {
+            Some(nw) => self.spec.fixed(
+                &format!("entry_norm {nw:?}"),
+                &[],
+                post_norm_residual::native_entry_with(post_norm_residual::Elements { NW: nw }),
+            )?,
+            None => None,
         };
-        // A draft through the target's projection reads it as it is stored:
-        // its planes, through their full pass, when the scope is stored as
-        // them. The draft certifies no class of its own: its proposals'
-        // confidences read every logit.
-        let head = match draft_plan.projection_scope() {
-            WeightScope::Target => self
-                .qualified_readout(
-                    WeightScope::Target,
+        let (head, shortlist_features, shortlist) = match draft_plan.shortlist() {
+            Some(coarse_weight) => {
+                let shortlist_features = self.readout_features(
                     WeightScope::Draft,
+                    &format!(
+                        "draft shortlist NW={} A={}",
+                        draft_plan.output_norm().name(),
+                        draft_plan.activation().name()
+                    ),
                     draft_plan.output_norm(),
                     draft_plan.activation(),
-                    false,
-                    Vec::new(),
-                    head.clone(),
-                )?
-                .or(head),
-            _ => head,
+                )?;
+                let head = self.with_served_rows(readout_served.clone(), |this| {
+                    match draft_plan.projection() {
+                        ReadoutHead::Packed { weight, .. }
+                        | ReadoutHead::Qualified { weight, .. } => this
+                            .projection(PreparedProjectionTuning {
+                                scope: draft_plan.projection_scope(),
+                                kind: WeightKind::Output,
+                                weight,
+                                activation: draft_plan.activation(),
+                                rows: Some(this.drafter_vocabulary),
+                                columns: Some(crate::shortlist::SHORTLIST_K),
+                                indexed: true,
+                                softcap: 0.0,
+                            })
+                            .map(|kernels| kernels.map(ProjectionKernels::PreparedPacked)),
+                    }
+                })?;
+                let coarse = self.with_served_rows(readout_served.clone(), |this| {
+                    this.projection(PreparedProjectionTuning {
+                        scope: WeightScope::Draft,
+                        kind: WeightKind::DraftOutput,
+                        weight: coarse_weight,
+                        activation: draft_plan.activation(),
+                        rows: Some(this.drafter_vocabulary),
+                        columns: None,
+                        indexed: false,
+                        softcap: 0.0,
+                    })
+                })?;
+                let selection = fixed!(self.spec, draft_top_k, "draft shortlist");
+                let rows = fixed!(self.spec, shortlist_token_rows, "draft shortlist");
+                let compact_select = fixed!(self.spec, select_compact_rows, "draft shortlist");
+                let placement = fixed!(self.spec, place_logits_rows, "draft shortlist");
+                let shortlist = match (coarse, selection, rows, compact_select, placement) {
+                    (
+                        Some(coarse),
+                        Some(selection),
+                        Some(rows),
+                        Some(compact_select),
+                        Some(placement),
+                    ) => Some(super::ShortlistReadoutKernels {
+                        coarse,
+                        selection,
+                        rows,
+                        compact_select,
+                        placement,
+                    }),
+                    _ => None,
+                };
+                (head, shortlist_features, shortlist)
+            }
+            None => {
+                let head = self.with_served_rows(readout_served.clone(), |this| {
+                    match draft_plan.projection() {
+                        ReadoutHead::Packed { weight, .. }
+                        | ReadoutHead::Qualified { weight, .. } => this
+                            .projection(HeadRowsTuning {
+                                projection_scope: draft_plan.projection_scope(),
+                                norm_scope: WeightScope::Draft,
+                                norm: draft_plan.output_norm(),
+                                weight,
+                                activation: draft_plan.activation(),
+                                epsilon: this.epsilon,
+                                rows: Some(this.drafter_vocabulary),
+                            })
+                            .map(|kernels| kernels.map(ProjectionKernels::RawPacked)),
+                    }
+                })?;
+                // A draft through the target's projection reads it as it is stored:
+                // its planes, through their full pass, when the scope is stored as
+                // them. The draft certifies no class of its own: its proposals'
+                // confidences read every logit.
+                let head = match draft_plan.projection_scope() {
+                    WeightScope::Target => self
+                        .qualified_readout(
+                            WeightScope::Target,
+                            WeightScope::Draft,
+                            draft_plan.output_norm(),
+                            draft_plan.activation(),
+                            self.drafter_vocabulary,
+                            false,
+                            Vec::new(),
+                            head.clone(),
+                        )?
+                        .or(head),
+                    _ => head,
+                };
+                (head, None, None)
+            }
         };
         let shape = self.spec.tuned(
             &mut self.tuning,
             &ShapeRowsTuning {
-                vocabulary: self.vocabulary,
+                vocabulary: self.drafter_vocabulary,
             },
         )?;
         let sample = self.spec.tuned(
             &mut self.tuning,
             &SampleRowsTuning {
-                vocabulary: self.vocabulary,
+                vocabulary: self.drafter_vocabulary,
             },
         )?;
         let widen = fixed!(
@@ -3625,15 +5279,16 @@ impl<'a> Preparation<'a> {
                         A: activation,
                     }),
                 )?;
-                let projection = self.spec.tuned(
-                    &mut self.tuning,
-                    &DenseOutputTuning {
+                let projection = self.with_served_rows(markov_served, |this| {
+                    this.projection(DenseOutputTuning {
+                        hidden: this.hidden,
+                        features: markov.rank,
                         down: markov.projection,
                         activation,
-                        down_kind: WeightKind::MarkovProjection,
+                        down_kind: markov.projection_kind,
                         scopes: vec![WeightScope::Draft],
-                    },
-                )?;
+                    })
+                })?;
                 match (embedding, projection) {
                     (Some(embedding), Some(projection)) => Some(MarkovKernels {
                         embedding,
@@ -3643,10 +5298,13 @@ impl<'a> Preparation<'a> {
                 }
             }
         };
-        self.draft_stages(draft_plan)?;
+        self.draft_stages(draft_plan, draft_bounds.as_ref())?;
         let draft = self.draft_kernels();
         draft.embedding = embedding;
+        draft.entry_norm = entry_norm;
         draft.head = head;
+        draft.shortlist_features = shortlist_features;
+        draft.shortlist = shortlist;
         draft.shape = shape;
         draft.sample = sample;
         draft.widen = widen;
@@ -3660,24 +5318,69 @@ impl<'a> Preparation<'a> {
     /// backbone's convolution halves and gated product, DFlash2's top-k,
     /// codebook gathers and path step, and LiLiCorr's corrector entries.
     /// Leaves a stage absent during a tuning count.
-    fn draft_stages(&mut self, plan: &crate::DraftProgramPlan) -> Result<(), CatalogFailure> {
+    fn draft_stages(
+        &mut self,
+        plan: &crate::DraftProgramPlan,
+        bounds: Option<&DraftServedBounds>,
+    ) -> Result<(), CatalogFailure> {
         let activation = plan.activation();
-        let (projections, norm_keys) = super::draft::stage_entries(plan);
+        let (projections, segments, norm_keys) = super::draft::stage_entries(plan);
+        let stage_served = |kind: WeightKind| -> Range<u64> {
+            let Some(bounds) = bounds else {
+                return EVERY_ROW;
+            };
+            match kind {
+                WeightKind::SelectorHidden => bounds.outputs.clone(),
+                WeightKind::Corrector(
+                    magnitude_family_contracts::CorrectorWeight::Affine { site, .. },
+                ) => match site {
+                    magnitude_family_contracts::CorrectorSite::Context
+                    | magnitude_family_contracts::CorrectorSite::Anchor => bounds.slots.clone(),
+                    magnitude_family_contracts::CorrectorSite::Pass => bounds.mask_outputs.clone(),
+                    _ => plan
+                        .corrector()
+                        .and_then(|corrector| {
+                            bounds
+                                .max_mask_outputs
+                                .checked_mul(corrector.top_k)
+                                .filter(|&rows| rows > 0)
+                                .map(|rows| 1..(rows + 1))
+                        })
+                        .unwrap_or(EVERY_ROW),
+                },
+                _ => bounds.block.clone(),
+            }
+        };
         for ((kind, weight, output), scopes) in projections {
-            if let Some(kernel) = self.spec.tuned(
-                &mut self.tuning,
-                &ProjectRowsTuning {
+            let served = stage_served(kind);
+            if let Some(kernel) = self.with_served_rows(served, |this| {
+                this.projection(ProjectRowsTuning::single(
                     weight,
                     activation,
                     kind,
-                    groups: 1,
+                    1,
                     output,
                     scopes,
-                },
-            )? {
+                ))
+            })? {
                 self.draft_kernels()
                     .projections
                     .insert((kind, weight, output), kernel);
+            }
+        }
+        let segment_served = bounds.map_or(EVERY_ROW, |bounds| bounds.block.clone());
+        for ((kinds, weights, output), scopes) in segments {
+            if let Some(kernel) = self.with_served_rows(segment_served.clone(), |this| {
+                this.projection(ProjectSegmentsTuning {
+                    weights,
+                    activation,
+                    output,
+                    callers: vec![ProjectSegmentsCaller { kinds, scopes }],
+                })
+            })? {
+                self.draft_kernels()
+                    .segments
+                    .insert((kinds, weights, output), kernel);
             }
         }
         for (norm, width) in norm_keys {
@@ -3692,58 +5395,150 @@ impl<'a> Preparation<'a> {
             }
         }
         let bindings = format!("A={}", activation.name());
-        if plan.convolutions().is_some() {
+        if let Some(convolutions) = plan.convolutions() {
             let convolve_input = fixed!(
                 self.spec,
                 draft_convolve_input,
-                bindings,
-                draft_convolve_input::Elements { A: activation }
+                format!("A={},Y={}", activation.name(), activation.name()),
+                draft_convolve_input::Elements {
+                    A: activation,
+                    Y: activation,
+                }
+            );
+            let convolve_input_f32 = fixed!(
+                self.spec,
+                draft_convolve_input,
+                format!("A={},Y=f32", activation.name()),
+                draft_convolve_input::Elements {
+                    A: activation,
+                    Y: Element::f32(),
+                }
             );
             let convolve_residual = fixed!(self.spec, draft_convolve_residual, "");
+            let mut convolve_residual_norm = HashMap::new();
+            let mut all_residual_norms = true;
+            for layer in &convolutions.layers {
+                for nw in [layer.attention_norm, layer.feed_forward_norm] {
+                    if !convolve_residual_norm.contains_key(&nw) {
+                        if let Some(kernel) = fixed!(
+                            self.spec,
+                            draft_convolve_residual_norm,
+                            format!("NW={},A={}", nw.name(), activation.name()),
+                            draft_convolve_residual_norm::Elements {
+                                NW: nw,
+                                A: activation,
+                            }
+                        ) {
+                            convolve_residual_norm.insert(nw, kernel);
+                        } else {
+                            all_residual_norms = false;
+                        }
+                    }
+                }
+            }
+            let mut expand_groups: Vec<((Element, Element), u64, Vec<WeightScope>)> = Vec::new();
+            for (index, layer) in convolutions.layers.iter().enumerate() {
+                if layer.gate.element == layer.up.element {
+                    let key = (layer.gate.element, layer.up.element);
+                    let features = match plan.blocks().get(index).map(|l| l.feed_forward) {
+                        Some(FeedForwardProgramSlot::Dense(dense)) => dense.features,
+                        _ => 0,
+                    };
+                    let scope = WeightScope::DraftSublayer(SublayerIndex {
+                        block: index as u32,
+                        sublayer: 1,
+                    });
+                    if let Some((_, _, scopes)) =
+                        expand_groups.iter_mut().find(|(k, _, _)| *k == key)
+                    {
+                        scopes.push(scope);
+                    } else {
+                        expand_groups.push((key, features, vec![scope]));
+                    }
+                }
+            }
+            let mut expand = HashMap::new();
+            let mut all_expands = true;
+            let expand_served = bounds.map_or(EVERY_ROW, |bounds| bounds.block.clone());
+            for ((gate, up), features, scopes) in expand_groups {
+                if let Some(kernel) = self.with_served_rows(expand_served.clone(), |this| {
+                    this.projection(DenseExpandTuning {
+                        hidden: plan.hidden(),
+                        features,
+                        norm: Element::f32(),
+                        gate,
+                        up,
+                        activation,
+                        gate_kind: WeightKind::DenseGate,
+                        up_kind: WeightKind::DenseUp,
+                        function: 0,
+                        limit: None,
+                        scopes,
+                        epsilon: this.epsilon,
+                        pre_normed: true,
+                    })
+                })? {
+                    expand.insert((gate, up), kernel);
+                } else {
+                    all_expands = false;
+                }
+            }
             let gated = fixed!(
                 self.spec,
                 draft_gated_rows,
                 bindings,
                 draft_gated_rows::Elements { A: activation }
             );
-            self.draft_kernels().convolved = match (convolve_input, convolve_residual, gated) {
-                (Some(convolve_input), Some(convolve_residual), Some(gated)) => {
-                    Some(ConvolvedKernels {
-                        convolve_input,
-                        convolve_residual,
-                        gated,
-                    })
-                }
+            self.draft_kernels().convolved = match (
+                convolve_input,
+                convolve_input_f32,
+                convolve_residual,
+                gated,
+                all_residual_norms,
+                all_expands,
+            ) {
+                (
+                    Some(convolve_input),
+                    Some(convolve_input_f32),
+                    Some(convolve_residual),
+                    Some(gated),
+                    true,
+                    true,
+                ) => Some(ConvolvedKernels {
+                    convolve_input,
+                    convolve_input_f32,
+                    convolve_residual,
+                    convolve_residual_norm,
+                    expand,
+                    gated,
+                }),
                 _ => None,
             };
         }
         if let Some(selector) = plan.selector() {
             let top_k = fixed!(self.spec, draft_top_k, "");
-            let path = fixed!(
-                self.spec,
-                draft_path_step,
-                bindings,
-                draft_path_step::Elements { A: activation }
-            );
-            let codebook = |spec: &mut Specializer, table: Element| {
-                spec.fixed(
-                    &format!("selector EW={}", table.name()),
-                    &[("D", selector.rank)],
-                    embedding_rows::native_entry_with(embedding_rows::Elements {
-                        EW: table,
-                        A: activation,
-                    }),
-                )
-            };
-            let predecessor = codebook(&mut self.spec, selector.predecessor)?;
-            let successor = codebook(&mut self.spec, selector.successor)?;
-            self.draft_kernels().selector = match (top_k, path, predecessor, successor) {
-                (Some(top_k), Some(path), Some(predecessor), Some(successor)) => {
+            let chain = self.spec.fixed(
+                &format!("selector chain EW={} A={}", selector.predecessor.name(), activation.name()),
+                &[("R", selector.rank)],
+                draft_select_chain::native_entry_with(draft_select_chain::Elements {
+                    EW: selector.predecessor,
+                    A: activation,
+                }),
+            )?;
+            let successor = self.spec.fixed(
+                &format!("selector EW={}", selector.successor.name()),
+                &[("D", selector.rank)],
+                embedding_rows::native_entry_with(embedding_rows::Elements {
+                    EW: selector.successor,
+                    A: activation,
+                }),
+            )?;
+            self.draft_kernels().selector = match (top_k, chain, successor) {
+                (Some(top_k), Some(chain), Some(successor)) => {
                     Some(SelectorKernels {
                         top_k,
-                        predecessor,
                         successor,
-                        path,
+                        chain,
                     })
                 }
                 _ => None,
@@ -3774,7 +5569,7 @@ impl<'a> Preparation<'a> {
             corrector_features,
             bindings,
             corrector_features::Elements { A: activation },
-            statics & [("V", self.vocabulary), ("K", top_k), ("H", width)]
+            statics & [("V", self.drafter_vocabulary), ("K", top_k), ("H", width)]
         );
         let mut rows = HashMap::new();
         let mut complete = true;
@@ -3846,25 +5641,47 @@ impl<'a> Preparation<'a> {
         )
     }
 
+    fn head_kernels(&mut self) -> &mut HeadKernels {
+        match self.drafter.as_mut() {
+            Some(PreparedDrafter::Head(head)) => head,
+            _ => panic!("a head plan creates the head group"),
+        }
+    }
+
+    fn shared_head_kernels(&mut self) -> &mut SharedHeadKernels {
+        match self.drafter.as_mut() {
+            Some(PreparedDrafter::SharedHead(shared_head)) => shared_head,
+            _ => panic!("a shared head plan creates its group"),
+        }
+    }
+
     fn draft_kernels(&mut self) -> &mut DraftKernels {
-        self.draft
-            .as_mut()
-            .expect("a draft plan creates the draft group")
+        match self.drafter.as_mut() {
+            Some(PreparedDrafter::Draft(draft)) => draft,
+            _ => panic!("a draft plan creates the draft group"),
+        }
+    }
+
+    /// The vision group's kernels, which a vision plan creates.
+    fn vision_kernels(&mut self) -> &mut VisionKernels {
+        self.vision.as_mut().expect("a vision plan creates the vision group")
     }
 
     fn vision(&mut self, plan: &ProgramPlan) -> Result<(), CatalogFailure> {
-        if let Some(demand) = &self.graph_demand {
-            self.tuning.set_invocations(demand.target.clone(), true);
-        }
         let Some(vision_plan) = plan.vision() else {
             return Ok(());
         };
-        let spec = &mut self.spec;
-        let vision = self
-            .vision
-            .as_mut()
-            .expect("a vision plan creates the vision group");
+        let geometry = vision_plan.geometry();
         for kernel in vision_plan.kernels() {
+            let projects = matches!(kernel.entry, VisionEntry::PatchStem | VisionEntry::Linear);
+            let walked = match self.search {
+                None => true,
+                Some(Search::Text) => !projects,
+                Some(Search::Vision) => projects,
+            };
+            if !walked {
+                continue;
+            }
             let label = format!("{kernel:?}");
             let statics = kernel.statics.as_slice();
             macro_rules! element {
@@ -3875,23 +5692,36 @@ impl<'a> Preparation<'a> {
             macro_rules! prepare {
                 ($module:ident, $map:ident, $elements:expr) => {{
                     let elements = $elements;
-                    if let Some(native) = fixed!(spec, $module, label, elements, statics & statics)
+                    if let Some(native) =
+                        fixed!(self.spec, $module, label, elements, statics & statics)
                     {
-                        vision.$map.insert(kernel.clone(), native);
+                        self.vision_kernels().$map.insert(kernel.clone(), native);
+                    }
+                }};
+            }
+            // A projecting entry's kernels by rows (`Self::projection`). Its
+            // demand is each image term's image: one launch per invocation,
+            // at the rows the invocation takes.
+            macro_rules! project {
+                ($map:ident, $case:ident) => {{
+                    let projections = vision_plan.projections(kernel);
+                    if let Some(demand) = &self.graph_demand {
+                        let calls = demand.image_launches(|cells| {
+                            projections
+                                .iter()
+                                .map(|projection| geometry.rows(projection.rows, cells))
+                                .collect()
+                        });
+                        self.tuning.set_invocations(calls, false);
+                    }
+                    let case = $case::new(kernel, projections, geometry)?;
+                    if let Some(kernels) = self.projection(case)? {
+                        self.vision_kernels().$map.insert(kernel.clone(), kernels);
                     }
                 }};
             }
             match kernel.entry {
-                VisionEntry::PatchStem => prepare!(
-                    vision_patch_stem,
-                    patch_stem,
-                    vision_patch_stem::Elements {
-                        W0: element!(vision_patch_stem, "W0"),
-                        W1: element!(vision_patch_stem, "W1"),
-                        B: element!(vision_patch_stem, "B"),
-                        PE: element!(vision_patch_stem, "PE"),
-                    }
-                ),
+                VisionEntry::PatchStem => project!(patch_stem, VisionPatchStemTuning),
                 VisionEntry::Norm => prepare!(
                     vision_norm,
                     norm,
@@ -3901,16 +5731,7 @@ impl<'a> Preparation<'a> {
                         Y: element!(vision_norm, "Y"),
                     }
                 ),
-                VisionEntry::Linear => prepare!(
-                    vision_linear,
-                    linear,
-                    vision_linear::Elements {
-                        A: element!(vision_linear, "A"),
-                        W: element!(vision_linear, "W"),
-                        B: element!(vision_linear, "B"),
-                        Y: element!(vision_linear, "Y"),
-                    }
-                ),
+                VisionEntry::Linear => project!(linear, VisionLinearTuning),
                 VisionEntry::Clamp => prepare!(
                     vision_clamp,
                     clamp,
@@ -3955,8 +5776,441 @@ impl<'a> Preparation<'a> {
                         NW: element!(post_norm_residual, "NW"),
                     }
                 ),
+                VisionEntry::ResidualAdd => {
+                    if let Some(native) =
+                        self.spec.fixed(&label, statics, stream_join::native_entry())?
+                    {
+                        self.vision_kernels()
+                            .residual_add
+                            .insert(kernel.clone(), native);
+                    }
+                }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planning::fixtures::{LIMITS, descriptor, fixture_definition, fixture_manifest};
+    use crate::{ComponentSelection, ModelLoadPlan, PlannedMethod};
+    use magnitude_family_contracts::{
+        HeadNorm, HistoryRows, Operator, OutputProjection, ProjectedRows, QueryProjection, RmsNorm,
+        Rotary, RowProducer, ValueSource,
+    };
+    use magnitude_state::KvCodec;
+    use seismic::{BackendName, Layout};
+
+    struct TestMetalQueries {
+        tensor_ops: bool,
+    }
+
+    impl seismic::device::metal::Queries for TestMetalQueries {
+        fn max_threadgroup_memory_length(&self) -> Option<u64> {
+            Some(32 * 1024)
+        }
+        fn gpu_cores(&self) -> Option<u64> {
+            Some(16)
+        }
+        fn thread_execution_width(&self) -> Option<u64> {
+            Some(32)
+        }
+        fn max_threads_per_threadgroup(&self) -> Option<u64> {
+            Some(1024)
+        }
+        fn max_grid_dim(&self) -> Option<u64> {
+            Some(u64::from(u32::MAX))
+        }
+        fn apple10_family(&self) -> Option<bool> {
+            Some(self.tensor_ops)
+        }
+        fn tensor_matmul_forms(&self) -> Option<bool> {
+            Some(self.tensor_ops)
+        }
+    }
+
+    struct TestCpuQueries;
+
+    impl seismic::device::cpu::Queries for TestCpuQueries {
+        fn worker_cores(&self) -> Option<u64> {
+            Some(4)
+        }
+        fn bf16_tiles(&self) -> Option<bool> {
+            Some(false)
+        }
+    }
+
+    fn metal_properties(tensor_ops: bool) -> seismic::device::DeviceProperties {
+        seismic::device::DeviceProperties::Metal(
+            seismic::device::metal::describe(
+                &TestMetalQueries { tensor_ops },
+                &seismic::device::metal::Probed::default(),
+            )
+            .expect("all Metal queries answered"),
+        )
+    }
+
+    fn cpu_properties() -> seismic::device::DeviceProperties {
+        seismic::device::DeviceProperties::Cpu(
+            seismic::device::cpu::describe(
+                &TestCpuQueries,
+                &seismic::device::cpu::Probed::default(),
+            )
+            .expect("all CPU queries answered"),
+        )
+    }
+
+    fn affine_fixture(head_width: u64) -> (ModelDefinition, ModelLoadPlan, ProgramPlan) {
+        let mut definition = fixture_definition();
+        let hidden = definition.decoder.hidden;
+        let Operator::Attention(attention) =
+            &mut definition.decoder.blocks[0].sublayers[0].op
+        else {
+            unreachable!("fixture block starts with attention");
+        };
+        attention.width = head_width;
+        attention.query = QueryProjection::Full(descriptor(
+            "qg",
+            &[2 * attention.heads * head_width, hidden],
+        ));
+        attention.query_norm = HeadNorm::Rms(RmsNorm {
+            weight: descriptor("qn", &[head_width]),
+            epsilon: 1e-6,
+        });
+        if let HistoryRows::Own(RowProducer::Projected(ProjectedRows {
+            key,
+            value: ValueSource::Projected(value),
+            key_norm: HeadNorm::Rms(key_norm),
+            ..
+        })) = &mut attention.history[0].rows
+        {
+            *key = descriptor("k", &[attention.kv_heads * head_width, hidden]);
+            *value = descriptor("v", &[attention.kv_heads * head_width, hidden]);
+            key_norm.weight = descriptor("kn", &[head_width]);
+        }
+        if let Rotary::Interleaved {
+            width, sections, ..
+        } = &mut attention.rotary
+        {
+            *width = head_width / 2;
+            *sections = vec![head_width / 4];
+        }
+        attention.scale = 1.0 / (head_width as f64).sqrt();
+        attention.output = OutputProjection::Full(descriptor(
+            "o",
+            &[hidden, attention.heads * head_width],
+        ));
+        let manifest = fixture_manifest(&definition);
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection {
+                head: false,
+                vision: false,
+            },
+            Layout::Rows16,
+            PlannedMethod::Plain,
+            LIMITS,
+        )
+        .unwrap();
+        let programs = load.program_plan(&definition, KvCodec::AffineK8V4).unwrap();
+        (definition, load, programs)
+    }
+
+    fn prefill_listings_in_requests(
+        backend: BackendName,
+        definition: &ModelDefinition,
+        load: &ModelLoadPlan,
+        programs: &ProgramPlan,
+    ) -> Vec<Option<u64>> {
+        let limits = TuningLimits::of(LIMITS, load, definition);
+        let mut levels: Vec<Option<u64>> =
+            kernel_requests(backend, programs, definition, load, limits)
+                .unwrap()
+                .into_iter()
+                .filter(|request| request.entry == "attention_prefill_k8v4")
+                .map(|request| request.statics.get("L").copied())
+                .collect();
+        levels.sort_unstable();
+        levels
+    }
+
+    fn prefill_listings_in_demand(
+        definition: &ModelDefinition,
+        load: &ModelLoadPlan,
+        programs: &ProgramPlan,
+        properties: seismic::device::DeviceProperties,
+        tensor_operations: bool,
+    ) -> Vec<Option<u64>> {
+        let limits = TuningLimits::of(LIMITS, load, definition);
+        let terms = super::tuning::workload::terms(limits, &[], false);
+        let graph_demand = GraphInvocationDemand::new(
+            PlannedMethod::Plain,
+            terms.clone(),
+            None,
+            limits.max_rows,
+            limits.max_pass_rows,
+        );
+        let walks = Walks {
+            plan: programs,
+            definition,
+            load,
+            limits,
+            epsilon: epsilon(definition).unwrap(),
+            recipe_states: ReadoutRecipeStates::default(),
+            selection_limits: Some(LIMITS),
+            method: Some(PlannedMethod::Plain),
+            graph_demand: Some(Rc::new(graph_demand)),
+        };
+        let model = ModelInputs {
+            definition,
+            limits,
+            load,
+        };
+        let (_, served) = walks
+            .walk(
+                Specializer::count_properties(properties, tensor_operations),
+                Tuning::served_ranges(model),
+                None,
+            )
+            .unwrap();
+        let (_, demand) = walks
+            .walk(
+                Specializer::count_properties(properties, tensor_operations),
+                Tuning::demand_properties(
+                    model,
+                    properties,
+                    super::tuning::Objective::new(terms),
+                    served.into_served_rows(),
+                ),
+                None,
+            )
+            .unwrap();
+        let mut levels: Vec<Option<u64>> = demand
+            .into_invocations()
+            .units
+            .into_keys()
+            .filter(|(entry, _, _)| *entry == "attention_prefill_k8v4")
+            .map(|(_, _, statics)| statics.get("L").copied())
+            .collect();
+        levels.sort_unstable();
+        levels
+    }
+
+    #[test]
+    fn affine_prefill_demand_and_listing_visit_listed_only_when_decoded_history_is_read() {
+        let (def64, load64, prog64) = affine_fixture(64);
+        let (def128, load128, prog128) = affine_fixture(128);
+
+        // Listing: Metal enables tensor operations (reads decoded history for any head width);
+        // Vulkan and CPU never read decoded history.
+        assert_eq!(
+            prefill_listings_in_requests(BackendName::Metal, &def64, &load64, &prog64),
+            vec![Some(0), Some(1)]
+        );
+        assert_eq!(
+            prefill_listings_in_requests(BackendName::Vulkan, &def64, &load64, &prog64),
+            vec![None]
+        );
+        assert_eq!(
+            prefill_listings_in_requests(BackendName::Cpu, &def64, &load64, &prog64),
+            vec![None]
+        );
+
+        // Demand: Metal 3 (`tensor_operations = false`) reads decoded history at head width 128
+        // (both unlisted and listed) and does not at head width 64 (only unlisted); Metal 4
+        // reads decoded history at head width 64 (both); CPU does not (only unlisted).
+        assert_eq!(
+            prefill_listings_in_demand(&def128, &load128, &prog128, metal_properties(false), false),
+            vec![Some(0), Some(1)]
+        );
+        assert_eq!(
+            prefill_listings_in_demand(&def64, &load64, &prog64, metal_properties(true), true),
+            vec![Some(0), Some(1)]
+        );
+        assert_eq!(
+            prefill_listings_in_demand(&def64, &load64, &prog64, metal_properties(false), false),
+            vec![Some(0)]
+        );
+        assert_eq!(
+            prefill_listings_in_demand(&def64, &load64, &prog64, cpu_properties(), false),
+            vec![None]
+        );
+    }
+
+    /// Regression check for Issue #371: `Preparation::bank` must visit
+    /// `routed_stage_host` before its count/listing early returns so both
+    /// `Mode::List` (`kernel_requests`) and `Mode::CountUntuned` (`Prepare`'s
+    /// census) collect it on discrete linked-tier backends (`Vulkan`, `Cuda`).
+    #[test]
+    fn bank_listing_collects_routed_stage_host_for_linked_tier() {
+        use crate::planning::fixtures::{qwen4exp_fixture_definition, streamed_experts_manifest};
+        use crate::planning::{HostTier, resident_layout};
+
+        let definition = qwen4exp_fixture_definition();
+        let manifest = streamed_experts_manifest(&definition);
+        let selection = ComponentSelection {
+            head: false,
+            vision: false,
+        };
+        for backend in [BackendName::Vulkan, BackendName::Cuda] {
+            let layout = resident_layout(crate::ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                selection,
+                layout,
+                PlannedMethod::Plain,
+                LIMITS,
+            )
+            .unwrap();
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap();
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap();
+            let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
+            let limits = TuningLimits::of(LIMITS, &load, &definition);
+            let requests = kernel_requests(backend, &programs, &definition, &load, limits).unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.entry == "routed_stage_host"),
+                "expected `routed_stage_host` in {backend:?} linked-tier listing"
+            );
+        }
+    }
+
+    /// Regression check: a multi-stream hyper-connection MTP draft head
+    /// (`streams = 4`, such as Qwen3.8 Flash Next) collapses its exit mix site
+    /// inside `stream_mix_up` to `InputForm::PLAIN` (`PT = 1, NM = 0`).
+    /// `Preparation::head` must prepare `readout_features_rows` through
+    /// `ModelInputs::readout_form` (`PT = 1, NM = 0`), never `PT = streams`,
+    /// both with a `q2g64` shortlist and without one, across every backend.
+    #[test]
+    fn multi_stream_head_readout_features_prepares_collapsed_pt_1() {
+        use crate::planning::fixtures::{
+            exit_norm, fixture_manifest, hyper_connection_fixture_definition, mix_input,
+            with_mtp_head,
+        };
+        use crate::planning::resident_layout;
+        use magnitude_family_contracts::{ExitNorm, HeadChain, HeadInput, OutputForm, WeightDescriptor};
+
+        let base = with_mtp_head(hyper_connection_fixture_definition());
+        let build_fixture = |vocabulary: u64| {
+            let mut definition = base.clone();
+            let hidden = definition.decoder.hidden;
+            definition.decoder.vocabulary = vocabulary;
+            definition.decoder.entry.embedding.shape[0] = vocabulary;
+            definition.decoder.exit.output.shape[0] = vocabulary;
+            let mut site = match &definition.decoder.exit.norm {
+                ExitNorm::HyperConnectionHead(exit) => {
+                    match crate::operators::ExitMix::of(exit).unwrap() {
+                        crate::operators::ExitMix::Own(site) => site.clone(),
+                        _ => unreachable!("hyper-connection fixture uses an own exit site"),
+                    }
+                }
+                _ => unreachable!("hyper-connection fixture uses a hyper-connection exit"),
+            };
+            let head = &mut definition.head.as_mut().unwrap().blocks[0];
+            head.residual = definition.decoder.residual.clone();
+            head.chain = HeadChain::Residual;
+            let HeadInput::Combine { hidden_norm, .. } = &mut head.input else {
+                unreachable!("MTP fixture uses Combine input")
+            };
+            hidden_norm.weight.shape = vec![4 * hidden];
+            for (index, sublayer) in head.blocks[0].sublayers.iter_mut().enumerate() {
+                site.norm.weight.name = format!("head_mix_{index}_norm");
+                site.down.name = format!("head_mix_{index}_down");
+                site.up.name = format!("head_mix_{index}_up");
+                site.inject = Some(WeightDescriptor::stored(
+                    &format!("head_mix_{index}_inject"),
+                    &[4, 4 * hidden],
+                ));
+                sublayer.input = mix_input(site.clone());
+                sublayer.output = OutputForm::Scatter;
+            }
+            site.norm.weight.name = "head_exit_norm".into();
+            site.down.name = "head_exit_down".into();
+            site.up.name = "head_exit_up".into();
+            site.inject = None;
+            head.output_norm = exit_norm(site);
+            definition.validate().unwrap();
+            definition
+        };
+
+        for (vocabulary, expect_shortlist) in [(4096, true), (256, false)] {
+            let definition = build_fixture(vocabulary);
+            let manifest = fixture_manifest(&definition);
+            let selection = ComponentSelection {
+                head: true,
+                vision: false,
+            };
+            for backend in BackendName::ALL {
+                let layout = resident_layout(crate::ExecutionPath::Native, backend);
+                let load = ModelLoadPlan::derive(
+                    &manifest,
+                    &definition,
+                    selection,
+                    layout,
+                    PlannedMethod::Plain,
+                    LIMITS,
+                )
+                .unwrap();
+                let programs = load.program_plan(&definition, KvCodec::Dense).unwrap();
+                let head_binding = programs.head().unwrap().blocks()[0];
+                assert_eq!(
+                    head_binding.streams.unwrap().geometry.streams,
+                    4,
+                    "fixture head must have 4 streams on {backend:?}"
+                );
+                assert_eq!(
+                    head_binding.shortlist.is_some(),
+                    expect_shortlist,
+                    "shortlist mismatch for vocab={vocabulary} on {backend:?}"
+                );
+                let limits = TuningLimits::of(LIMITS, &load, &definition);
+                let requests =
+                    kernel_requests(backend, &programs, &definition, &load, limits).unwrap();
+                let readout_features: Vec<_> = requests
+                    .iter()
+                    .filter(|request| request.entry == "readout_features_rows")
+                    .collect();
+                assert!(
+                    !readout_features.is_empty(),
+                    "expected readout_features_rows requests on {backend:?}"
+                );
+                for request in readout_features {
+                    if backend == BackendName::Cpu {
+                        assert!(
+                            !request.statics.contains_key("PT"),
+                            "CPU readout_features_rows must stay shape-polymorphic"
+                        );
+                    } else {
+                        assert_eq!(
+                            request.statics.get("PT").copied(),
+                            Some(1),
+                            "multi-stream readout_features_rows must prepare PT=1 (collapsed) on {backend:?} (vocab={vocabulary}), got {:?}",
+                            request.statics
+                        );
+                        assert_eq!(
+                            request.statics.get("NM").copied(),
+                            Some(0),
+                            "multi-stream readout_features_rows must prepare NM=0 on {backend:?} (vocab={vocabulary}), got {:?}",
+                            request.statics
+                        );
+                    }
+                }
+            }
+        }
     }
 }

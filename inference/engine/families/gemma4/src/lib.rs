@@ -25,48 +25,21 @@ use magnitude_artifacts::{
 };
 use magnitude_family_common::{rotary, HeaderError, Metadata, Tensors};
 use magnitude_family_contracts::{
-    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, Block, Branch,
+    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
+    Block, Branch,
     BranchOutput, Decoder, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm,
     ExpertSelection, FamilyId, FeedForwardUp, HeadNorm, HistoryRows, HistorySource,
     ImportTransform, InputNorm, InputSemantics, MediaRowAttention, ModelDefinition,
     ProjectedRows, RowProducer, RowRounding, TokenDomain,
     Operator, OutputForm, OutputProjection, PerLayerEntry, PerLayerInput,
-    QueryProjection, ResidualForm, RmsNorm, Rotary,
-    RouteNormalization, RoutedFfn, Router, RouterInput, RowRange,
+    QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
+    RouteNormalization, RoutedFfn, Router, RouterInput,
     ScoreFunction, Sublayer, SublayerIndex,
     UnweightedRms, ValueNorm, ValueSource, WeightDescriptor,
 };
 
 /// The GGUF architecture and family identity.
 pub const ARCHITECTURE: &str = "gemma4";
-
-/// Every `gemma4.` metadata key this family interprets. A key outside this
-/// set would change the model in a way the definition does not express.
-const METADATA_KEYS: &[&str] = &[
-    "block_count",
-    "context_length",
-    "embedding_length",
-    "embedding_length_per_layer_input",
-    "feed_forward_length",
-    "expert_count",
-    "expert_used_count",
-    "expert_feed_forward_length",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-    "attention.key_length_swa",
-    "attention.value_length_swa",
-    "attention.layer_norm_rms_epsilon",
-    "attention.sliding_window",
-    "attention.sliding_window_pattern",
-    "attention.shared_kv_layers",
-    "rope.freq_base",
-    "rope.freq_base_swa",
-    "rope.dimension_count",
-    "rope.dimension_count_swa",
-    "final_logit_softcapping",
-];
 
 /// Full-attention layers rotate only the first quarter of each head's pairs
 /// ("proportional" rotary, `partial_rotary_factor = 0.25` in the released
@@ -149,13 +122,16 @@ fn window_media_rows(per_layer_inputs: bool) -> MediaRowAttention {
 /// reading the last `attention.sliding_window` rows.
 fn window_geometry(m: &Metadata, media_rows: MediaRowAttention) -> Result<KindGeometry, Error> {
     let width = m.integer("attention.key_length_swa")?;
-    if m.integer("attention.value_length_swa")? != width
-        || m.integer("rope.dimension_count_swa")? != width
-    {
-        return Err(invalid(
-            "Gemma window layers must rotate whole heads of equal key and value width",
-        ));
-    }
+    m.invariant_count(
+        "attention.value_length_swa",
+        width,
+        "equal to attention.key_length_swa",
+    )?;
+    m.invariant_count(
+        "rope.dimension_count_swa",
+        width,
+        "equal to attention.key_length_swa",
+    )?;
     Ok(KindGeometry {
         width,
         rotary: rotary::table(width, width, m.positive_number("rope.freq_base_swa")?)?,
@@ -169,13 +145,16 @@ fn window_geometry(m: &Metadata, media_rows: MediaRowAttention) -> Result<KindGe
 /// The geometry of full layers, binding the stored rotary divisors.
 fn full_geometry(m: &Metadata, b: &mut Tensors) -> Result<KindGeometry, Error> {
     let width = m.integer("attention.key_length")?;
-    if m.integer("attention.value_length")? != width
-        || m.integer("rope.dimension_count")? != width
-    {
-        return Err(invalid(
-            "Gemma full layers must span whole heads of equal key and value width",
-        ));
-    }
+    m.invariant_count(
+        "attention.value_length",
+        width,
+        "equal to attention.key_length",
+    )?;
+    m.invariant_count(
+        "rope.dimension_count",
+        width,
+        "equal to attention.key_length",
+    )?;
     // The stored divisors encode the rotated fraction; the importer checks
     // them against this table.
     let divisors = b.bind("rope_freqs.weight", &[width / 2])?;
@@ -245,13 +224,8 @@ pub fn inspect_components(
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, Error> {
     recognize(directory)?;
-    let m = Metadata::new(directory, ARCHITECTURE, METADATA_KEYS)?;
-    let layers = m.integer("block_count")?;
-    // Each layer binds distinct stored weights; reject impossible counts
-    // before allocating per-layer vectors from untrusted metadata.
-    if layers > directory.tensors.len() as u64 {
-        return Err(invalid("Gemma layer count exceeds available weight roles"));
-    }
+    let m = Metadata::new(directory, ARCHITECTURE);
+    let layers = m.bounded_block_count("block_count")?;
     let shape = Shape {
         hidden: m.integer("embedding_length")?,
         heads: m.integer("attention.head_count")?,
@@ -263,16 +237,16 @@ pub fn inspect_components(
     let feed_forward = m.per_layer("feed_forward_length", layers)?;
     let kinds = layer_kinds(&m, layers)?;
     let softcap = m.positive_number("final_logit_softcapping")?;
-    let shared = m.count("attention.shared_kv_layers")?;
-    let per_layer_width = m.count("embedding_length_per_layer_input")?;
+    let shared = m.default_count("attention.shared_kv_layers", 0)?;
+    let per_layer_width = m.default_count("embedding_length_per_layer_input", 0)?;
     let owning = layers
         .checked_sub(shared)
         .filter(|owning| *owning > 0)
         .ok_or_else(|| invalid("Gemma shares history into more layers than it has"))?;
-    let experts = match m.value("expert_count") {
+    let experts = match m.optional_count("expert_count")?.filter(|&count| count > 0) {
         None => None,
-        Some(_) => Some(Experts {
-            count: m.integer("expert_count")?,
+        Some(count) => Some(Experts {
+            count,
             selected: m.integer("expert_used_count")?,
             intermediate: m.integer("expert_feed_forward_length")?,
         }),
@@ -280,8 +254,8 @@ pub fn inspect_components(
 
     let window = window_geometry(&m, window_media_rows(per_layer_width > 0))?;
 
-    let mut b = Tensors::new(directory);
-    let vocabulary = b.rows("token_embd.weight")?;
+    let mut b = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(b.rows("token_embd.weight")?)?;
     let embedding = b.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_norm = b.bind("output_norm.weight", &[hidden])?;
     let full = full_geometry(&m, &mut b)?;
@@ -382,6 +356,7 @@ pub fn inspect_components(
             None => sublayers.push(Sublayer {
                 input,
                 op,
+                post_conv: None,
                 output: OutputForm::ScaledPostNorm {
                     norm: post_feed_forward,
                     layer_scale,
@@ -391,6 +366,7 @@ pub fn inspect_components(
                 sublayers.push(Sublayer {
                     input,
                     op,
+                    post_conv: None,
                     output: OutputForm::PostNorm(post_feed_forward),
                 });
                 sublayers.push(Sublayer {
@@ -402,6 +378,7 @@ pub fn inspect_components(
                         gate: b.bind(&format!("{p}inp_gate.weight"), &[entry.width, hidden])?,
                         projection: b.bind(&format!("{p}proj.weight"), &[hidden, entry.width])?,
                     })),
+                    post_conv: None,
                     output: OutputForm::ScaledPostNorm {
                         norm: shape.rms(b.bind(&format!("{p}post_norm.weight"), &[hidden])?),
                         layer_scale,
@@ -409,11 +386,15 @@ pub fn inspect_components(
                 });
             }
         }
-        blocks.push(Block { sublayers });
+        blocks.push(Block {
+            sublayers,
+            transition: None,
+        });
     }
     if experts.is_some() && routed_layers == 0 {
         return Err(invalid("Gemma expert metadata names no routed layer"));
     }
+    m.finish()?;
     b.finish()?;
     let vision = projector
         .map(|projector| describe_projector(projector, hidden))
@@ -441,6 +422,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(shape.rms(output_norm)),
                 output: embedding,
                 softcap: Some(softcap),
+                unpadded_vocabulary: None,
             },
         },
         head: None,
@@ -481,6 +463,8 @@ fn attention(
                 } else {
                     ValueSource::RawKey
                 },
+                key_conv: None,
+                value_conv: None,
                 key_norm: HeadNorm::Rms(
                     shape.rms(b.bind(&format!("{p}attn_k_norm.weight"), &[width])?),
                 ),
@@ -506,17 +490,21 @@ fn attention(
             kv_heads,
             width,
             query,
+            query_keys: QueryKeys::Direct,
             gate: AttentionGate::None,
             query_norm,
             history: vec![HistorySource::visible(rows)],
             rotary: geometry.rotary.clone(),
+            relative_bias: None,
+            log_scale: None,
             scale: 1.0,
             media_rows: geometry.media_rows,
-            sinks: None,
+            sinks: AttentionSinks::None,
             output: OutputProjection::Full(
                 b.bind(&format!("{p}attn_output.weight"), &[hidden, head_rows])?,
             ),
         })),
+        post_conv: None,
         output: OutputForm::PostNorm(
             shape.rms(b.bind(&format!("{p}post_attention_norm.weight"), &[hidden])?),
         ),
@@ -545,22 +533,20 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
     let hidden = shape.hidden;
     let fused = format!("{p}ffn_gate_up_exps.weight");
     let fused_shape = [experts.count, product(&[2, experts.intermediate])?, hidden];
-    let mut half = |start: u64| {
-        b.bind_transformed(
-            &fused,
-            &fused_shape,
-            vec![ImportTransform::Rows(RowRange {
-                start,
-                rows: experts.intermediate,
-            })],
-        )
-    };
+    let fused = b.bind(&fused, &fused_shape)?;
     let expert_up = FeedForwardUp::Gated {
         activation: ActivationFunction::GeluTanh,
         limit: None,
-        gate: half(0)?,
-        up: half(experts.intermediate)?,
+        gate: fused
+            .slice_rows(0, experts.intermediate)
+            .map_err(|error| Error::invalid(error.to_string()))?,
+        up: fused
+            .slice_rows(experts.intermediate, experts.intermediate)
+            .map_err(|error| Error::invalid(error.to_string()))?,
     };
+    // Bind architectural `.scale` tensors before their `.weight` counterparts
+    // so `Tensors::companion_scale` treats them as model parameters rather than
+    // quantization companion scales.
     let router_input = b.bind_transformed(
         &format!("{p}ffn_gate_inp.scale"),
         &[hidden],
@@ -568,6 +554,7 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             factor: 1.0 / (hidden as f64).sqrt(),
         }],
     )?;
+    let expert_scale = b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?;
     Ok(Operator::RoutedFfn(Box::new(RoutedFfn {
         experts: experts.count,
         selected: experts.selected,
@@ -588,7 +575,9 @@ fn routed(b: &mut Tensors, shape: &Shape, p: &str, experts: &Experts) -> Result<
             &format!("{p}ffn_down_exps.weight"),
             &[experts.count, hidden, experts.intermediate],
         )?,
-        expert_scale: Some(b.bind(&format!("{p}ffn_down_exps.scale"), &[experts.count])?),
+        expert_scale: Some(expert_scale),
+        expert_output_norm: None,
+        input_basis: None,
         latent: None,
         shared: None,
     })))

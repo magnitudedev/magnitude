@@ -34,12 +34,12 @@
 // the GEMV or GEMM body with that segment's weight and epilogue.
 //
 // Row classes pick the launch:
-// - GEMV (M below the entry's BATCH_FROM; `gemv.h`): lane groups own weight rows, lanes
+// - GEMV (M up to VERIFY_ROWS; `gemv.h`): lane groups own weight rows, lanes
 //   own packets, and each weight is dequantized to F32 once and applied to
 //   every activation row with one F32 FMA. The activations are staged once
 //   per threadgroup in threadgroup memory (A storage). A launch may select
 //   the form over row tiles instead for one or two rows (`gemv_tile_row`).
-// - Batched GEMV (BATCH_FROM <= M <= 16): 8-row weight blocks decoded by the
+// - Batched GEMV (M above VERIFY_ROWS up to 16): 8-row weight blocks decoded by the
 //   lanes straight into F32 matrix fragments, multiplied with the staged F32
 //   activations on the matrix units (the verify shapes of speculative decode).
 // - GEMM (M > 16): TM x TN output tiles over simdgroups of 32 x 32 (16 x 32
@@ -56,58 +56,41 @@
 
 #include "../core/activation.h"
 #include "../core/functions.h"
-#include <seismic/packets.h>
+#include "join.h"
+#include <seismic/forms.h>
+#include <seismic/activation.h>
 
 namespace projection {
-
-using packets::Rows16;
-
-// Register-array loops are fully unrolled: an array indexed by a rolled loop
-// lives in stack memory.
-#define PROJECTION_UNROLL _Pragma("clang loop unroll(full)")
 
 // ---------------------------------------------------------------------------
 // Shared pieces.
 
-// Row maps: which input row feeds projected row m.
-struct AllRows {
-    uint at(uint m) const { return m; }
-};
-struct SelectedRows {
-    device const int *table;
-    uint at(uint m) const { return uint(table[m]); }
-};
-
 // The rows of one weight tensor (decoder W, `k` logical values per row),
-// optionally gathered through a row table (the selected vocabulary rows),
-// read in the bound weights' space (`packets::weight_bytes`).
+// optionally gathered through a row table (the selected vocabulary rows):
+// the library's matrix (`packets::Matrix`, read in the bound weights' space)
+// under the entry's row map, row n of the view its stored row `stored(n)`.
 template <typename W>
 struct Weights {
-    packets::weight_bytes base;
-    Rows16 layout;
-    uint k;
+    packets::Matrix<W> matrix;
     device const int *table;
     // The tensor row of this view's row 0 (a view over a row range).
     ulong first;
     ulong table_stride = 1;
+    typedef typename packets::Matrix<W>::located located;
     // Rows of one stored row tile (1: rows stored one after another).
-    uint tile() const { return layout.tile; }
-    // The tensor row behind row n.
-    ulong stored(uint n) const { return (table ? ulong(table[ulong(n) * table_stride]) : ulong(n)) + first; }
-    // Row n as the packet decoders address it: its base (its row tile's
-    // first row) and its geometry (`Rows16::of`).
-    packets::weight_bytes row(uint n) const { return layout.base_of(base, stored(n)); }
-    Rows16 geometry(uint n) const { return layout.of(stored(n)); }
-    typename W::packet packet(uint n, uint p) const {
-        return packets::Loader<W>::load(row(n), geometry(n), p, k);
-    }
-    // Row n's coefficient run positioned at packet p, and the packet a run
-    // is positioned at (`packets::Block`).
-    typename packets::Block<W>::state run(uint n, uint p) const {
-        return packets::Block<W>::load(row(n), geometry(n), p);
-    }
-    typename W::packet packet(uint n, uint p, thread typename packets::Block<W>::state &state) const {
-        return packets::Block<W>::packet(row(n), geometry(n), p, k, state);
+    uint tile() const { return matrix.tile(); }
+    // The tensor row behind row n. An entry whose table may select past the
+    // tensor's rows states them (`PROJECTION_TABLE_ROWS`): such a row reads
+    // row 0, whose results the entry masks.
+    ulong stored(uint n) const {
+        if (!table)
+            return ulong(n) + first;
+        const ulong row = ulong(table[ulong(n) * table_stride]);
+#ifdef PROJECTION_TABLE_ROWS
+        return (row < ulong(PROJECTION_TABLE_ROWS) ? row : 0ul) + first;
+#else
+        return row + first;
+#endif
     }
     // Row n resolved once for a lane that loads many packets of several
     // rows: the rows' addresses and geometry are 64-bit arithmetic that a
@@ -116,46 +99,47 @@ struct Weights {
     // is state the lane holds across its walk, and with four activation
     // rows' accumulators that costs more than the arithmetic (M4 Pro,
     // `dense_expand` over Q8_0 at four rows: 118.5 against 114.9 µs).
-    struct located {
+    located locate(uint n) const { return matrix.locate(stored(n)); }
+    struct located_row {
         packets::weight_bytes row;
-        Rows16 geometry;
+        uint r;
     };
-    located locate(uint n) const { return located{row(n), geometry(n)}; }
+    located_row locate_row(uint n) const {
+        const ulong s = stored(n);
+        return located_row{matrix.layout.base_of(matrix.base, s), uint(s % matrix.layout.tile)};
+    }
+    located at_row(located_row ref) const {
+        packets::Rows16 geom = matrix.layout;
+        geom.r = ref.r;
+        return located{ref.row, geom};
+    }
+    typename W::packet packet(uint n, uint p) const { return matrix.packet(locate(n), p); }
+    // Row n's coefficient run positioned at packet p, and the packet a run
+    // is positioned at (`packets::Block`).
+    typename packets::Block<W>::state run(uint n, uint p) const { return matrix.run(locate(n), p); }
+    typename W::packet packet(uint n, uint p, thread typename packets::Block<W>::state &state) const {
+        return matrix.packet(locate(n), p, state);
+    }
     // Whether rows g * R .. g * R + R - 1 of a view of `rows` rows lie in
     // one row tile for every g, each stored after the one before: no row
     // table, whole groups, and tiles of whole groups.
     template <uint R>
     bool together(uint rows) const {
-        return table == nullptr && layout.tile > 1u && layout.tile % R == 0u && first % R == 0ul && rows % R == 0u;
+        return table == nullptr && matrix.template tiles<R>() && first % R == 0ul && rows % R == 0u;
     }
-    // The row `r` rows after a located row of the same tile: the same base,
-    // so a lane that holds several rows of a tile holds one address for
-    // them (on the M1 a launch of 512 threads leaves a thread 104 registers,
-    // and each base a lane holds past that is stack traffic at every
-    // packet).
-    static located after(located at, uint r) {
-        at.geometry.r += r;
-        return at;
-    }
-    typename W::packet packet(thread const located &at, uint p) const {
-        return packets::Loader<W>::load(at.row, at.geometry, p, k);
-    }
-    typename packets::Block<W>::state run(thread const located &at, uint p) const {
-        return packets::Block<W>::load(at.row, at.geometry, p);
-    }
+    // The row `r` rows after a located row of the same tile
+    // (`packets::Matrix::after`).
+    static located after(located at, uint r) { return packets::Matrix<W>::after(at, r); }
+    typename W::packet packet(thread const located &at, uint p) const { return matrix.packet(at, p); }
+    typename packets::Block<W>::state run(thread const located &at, uint p) const { return matrix.run(at, p); }
     typename W::packet packet(thread const located &at, uint p,
         thread typename packets::Block<W>::state &state) const {
-        return packets::Block<W>::packet(at.row, at.geometry, p, k, state);
+        return matrix.packet(at, p, state);
     }
-    // The 32-bit offset from `base` of unit `unit` (of `bytes` bytes) of row
-    // n's code plane.
-    uint codes_at(uint n, uint bytes, uint unit) const {
-        return uint(geometry(n).at(row(n), layout.codes, bytes, unit) - base);
-    }
-    // The same in the plane of high code bits.
-    uint high_at(uint n, uint bytes, uint unit) const {
-        return uint(geometry(n).at(row(n), layout.high, bytes, unit) - base);
-    }
+    // The 32-bit offset from the tensor of unit `unit` (of `bytes` bytes) of
+    // row n's code plane, and the same in the plane of high code bits.
+    uint codes_at(uint n, uint bytes, uint unit) const { return matrix.codes_at(locate(n), bytes, unit); }
+    uint high_at(uint n, uint bytes, uint unit) const { return matrix.high_at(locate(n), bytes, unit); }
 };
 
 #include "stage.h"
@@ -168,12 +152,11 @@ struct Weights {
 // y[m, column + n] rounded to the stored element E (logits: element::F32).
 template <typename E>
 struct Store {
-    device uchar *y;
+    element::Out<E> y;
     ulong stride0, stride1;
     ulong column;
     void store(uint m, uint n, float value) const {
-        reinterpret_cast<device typename E::storage *>(y)
-            [ulong(m) * stride0 + (column + n) * stride1] = E::store(value);
+        y.put(ulong(m) * stride0 + (column + n) * stride1, value);
     }
     void store2(uint m, uint n, float first, float second) const {
         store(m, n, first);
@@ -181,184 +164,39 @@ struct Store {
     }
     // Row m resolved once, for a caller that stores several columns of it.
     struct Row {
-        device typename E::storage *y;
+        element::Out<E> y;
         ulong stride1;
-        void store(uint n, float value) const { y[ulong(n) * stride1] = E::store(value); }
+        void store(uint n, float value) const { y.put(ulong(n) * stride1, value); }
     };
     Row row(uint m) const {
-        return Row{reinterpret_cast<device typename E::storage *>(y) + ulong(m) * stride0 + column * stride1,
+        return Row{y.offset(ulong(m) * stride0 + column * stride1),
             stride1};
     }
 };
 
-template <typename A, typename Rows>
-struct Residual {
-    device float *y;
+struct CoherentStore {
+    coherent(device) device float *y;
     ulong stride0, stride1;
-    device const float *residual;
-    ulong residual0, residual1;
-    Rows rows;
+    ulong column;
     void store(uint m, uint n, float value) const {
-        y[ulong(m) * stride0 + ulong(n) * stride1] =
-            residual[ulong(rows.at(m)) * residual0 + ulong(n) * residual1] + A::round(value);
+        y[ulong(m) * stride0 + (column + n) * stride1] = value;
     }
     void store2(uint m, uint n, float first, float second) const {
         store(m, n, first);
         store(m, n + 1u, second);
     }
-    // Row m resolved once (its result row and its residual row), for a
-    // caller that stores several columns of it.
-    struct Row {
-        device float *y;
-        device const float *residual;
-        ulong stride1, residual1;
-        void store(uint n, float value) const {
-            y[ulong(n) * stride1] = residual[ulong(n) * residual1] + A::round(value);
-        }
-        // Columns n .. n + 7 from their sums as (even, odd): two vector
-        // loads and stores on unit strides.
-        void store8(uint n, float4 even, float4 odd) const {
-            float4 low = float4(even.x, odd.x, even.y, odd.y), high = float4(even.z, odd.z, even.w, odd.w);
-            PROJECTION_UNROLL
-            for (uint i = 0; i < 4; ++i) {
-                low[i] = A::round(low[i]);
-                high[i] = A::round(high[i]);
-            }
-            if (stride1 == 1 && residual1 == 1) {
-                device packed_float4 *to = reinterpret_cast<device packed_float4 *>(y + n);
-                device const packed_float4 *from = reinterpret_cast<device const packed_float4 *>(residual + n);
-                to[0] = float4(from[0]) + low;
-                to[1] = float4(from[1]) + high;
-                return;
-            }
-            PROJECTION_UNROLL
-            for (uint i = 0; i < 4; ++i) {
-                y[ulong(n + i) * stride1] = residual[ulong(n + i) * residual1] + low[i];
-                y[ulong(n + 4u + i) * stride1] = residual[ulong(n + 4u + i) * residual1] + high[i];
-            }
-        }
-    };
-    Row row(uint m) const {
-        return Row{y + ulong(m) * stride0, residual + ulong(rows.at(m)) * residual0, stride1, residual1};
-    }
 };
-
-// `scatter`: each of the STREAMS hyper-connection streams of the residual
-// plus the output times the stream's inject value,
-//   y[m, s * width + n] = residual[row(m), s * width + n] + round_A(acc) * inject[m, s]   (F32),
-// or (COMBED) the streams mixed by the comb that follows the inject values,
-//   y[m, d * width + n] = sum_s comb[m, s, d] residual[row(m), s * width + n] + round_A(acc) * inject[m, d],
-// with `Residual`'s interface (column strides are the streams' too).
-template <typename A, typename Rows, uint STREAMS, bool COMBED>
-struct Scatter {
-    device float *y;
-    ulong stride0, stride1;
-    device const float *residual;
-    ulong residual0, residual1;
-    Rows rows;
-    device const float *inject;
-    ulong inject0;
-    uint width;
-    struct Row {
-        device float *y;
-        device const float *residual;
-        ulong stride1, residual1;
-        device const float *inject;
-        uint width;
-        void store(uint n, float value) const {
-            const float rounded = A::round(value);
-            if (!COMBED) {
-                PROJECTION_UNROLL
-                for (uint s = 0; s < STREAMS; ++s) {
-                    const ulong column = ulong(s * width + n);
-                    y[column * stride1] = residual[column * residual1] + rounded * inject[s];
-                }
-                return;
-            }
-            float streams[STREAMS];
-            PROJECTION_UNROLL
-            for (uint s = 0; s < STREAMS; ++s) {
-                streams[s] = residual[ulong(s * width + n) * residual1];
-            }
-            device const float *comb = inject + STREAMS;
-            PROJECTION_UNROLL
-            for (uint d = 0; d < STREAMS; ++d) {
-                float mixed = 0.0f;
-                PROJECTION_UNROLL
-                for (uint s = 0; s < STREAMS; ++s) {
-                    mixed = mixed + comb[s * STREAMS + d] * streams[s];
-                }
-                y[ulong(d * width + n) * stride1] = mixed + rounded * inject[d];
-            }
-        }
-        void store8(uint n, float4 even, float4 odd) const {
-            PROJECTION_UNROLL
-            for (uint i = 0; i < 4; ++i) {
-                store(n + 2u * i, even[i]);
-                store(n + 2u * i + 1u, odd[i]);
-            }
-        }
-    };
-    Row row(uint m) const {
-        return Row{y + ulong(m) * stride0, residual + ulong(rows.at(m)) * residual0, stride1, residual1,
-            inject + ulong(m) * inject0, width};
-    }
-    void store(uint m, uint n, float value) const { row(m).store(n, value); }
-    void store2(uint m, uint n, float first, float second) const {
-        store(m, n, first);
-        store(m, n + 1u, second);
-    }
-};
-
-// An output entry's epilogue: `Residual`, or `Scatter` over STREAMS streams
-// when the entry takes inject values (COMBED: and a comb after them). `make`
-// forms either from every field (`Residual` reads the leading ones).
-template <typename A, typename Rows, uint STREAMS, bool INJECTED, bool COMBED>
-struct OutputOf {
-    typedef Scatter<A, Rows, STREAMS, COMBED> type;
-    static type make(device float *y, ulong stride0, ulong stride1, device const float *residual, ulong residual0,
-        ulong residual1, Rows rows, device const float *inject, ulong inject0, uint width) {
-        return type{y, stride0, stride1, residual, residual0, residual1, rows, inject, inject0, width};
-    }
-};
-template <typename A, typename Rows>
-struct OutputOf<A, Rows, 1, false, false> {
-    typedef Residual<A, Rows> type;
-    static type make(device float *y, ulong stride0, ulong stride1, device const float *residual, ulong residual0,
-        ulong residual1, Rows rows, device const float *, ulong, uint) {
-        return type{y, stride0, stride1, residual, residual0, residual1, rows};
-    }
-};
-
-// A routed sublayer's column n joining its row's residual (`routed_output`,
-// `routed_combine`): residual + selected + shared, in that order, or (INJECTED)
-// for each of the STREAMS streams residual[s] + (selected + shared) * inject[s].
-// `out`, `residual` and `inject` point at the row; strides are column strides.
-template <uint STREAMS, bool INJECTED>
-inline void routed_join(device float *out, ulong out1, device const float *residual, ulong residual1,
-    device const float *inject, ulong width, ulong n, float selected, float shared) {
-    if (!INJECTED) {
-        out[n * out1] = residual[n * residual1] + selected + shared;
-        return;
-    }
-    PROJECTION_UNROLL
-    for (uint s = 0; s < STREAMS; ++s) {
-        const ulong column = ulong(s) * width + n;
-        out[column * out1] = residual[column * residual1] + (selected + shared) * inject[s];
-    }
-}
 
 // A mix site's low-rank rows (`stream_mix_down`), over S streams:
 //   y = round_A(silu(acc / S))
 template <typename A>
 struct MixLow {
-    device uchar *y;
+    element::Out<A> y;
     ulong stride0, stride1;
     float streams;
     void store(uint m, uint n, float value) const {
         const float v = value / streams;
-        reinterpret_cast<device typename A::storage *>(y)[ulong(m) * stride0 + ulong(n) * stride1] =
-            A::store(v / (1.0f + metal::exp(-v)));
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, v / (1.0f + metal::exp(-v)));
     }
     void store2(uint m, uint n, float first, float second) const {
         store(m, n, first);
@@ -369,11 +207,11 @@ struct MixLow {
 // A mix site's inject values (`stream_mix_down`), over S streams:
 //   y = 2 sigmoid(acc / S)                                              (F32)
 struct MixInject {
-    device float *y;
+    element::Out<element::F32> y;
     ulong stride0, stride1;
     float streams;
     void store(uint m, uint n, float value) const {
-        y[ulong(m) * stride0 + ulong(n) * stride1] = 2.0f / (1.0f + metal::exp(-value / streams));
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, 2.0f / (1.0f + metal::exp(-value / streams)));
     }
     void store2(uint m, uint n, float first, float second) const {
         store(m, n, first);
@@ -386,7 +224,7 @@ struct MixInject {
 //   y = sigmoid(acc) * x[m, n] * inverse[m, s] * norm[n] / S             (F32)
 template <typename N>
 struct Mix {
-    device float *y;
+    element::Out<element::F32> y;
     ulong stride0, stride1;
     device const float *x;
     ulong x0, x1;
@@ -407,7 +245,7 @@ struct Mix {
     }
     void store(uint m, uint n, float value, thread const early &e) const {
         const float gate = 1.0f / (1.0f + metal::exp(-value));
-        y[ulong(m) * stride0 + ulong(n) * stride1] = gate * e.normalized / streams;
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, gate * e.normalized / streams);
     }
     void store(uint m, uint n, float value) const { store(m, n, value, load_early(m, n)); }
     void store2(uint m, uint n, float first, float second) const {
@@ -418,14 +256,16 @@ struct Mix {
 
 template <typename A>
 struct SiluMul {
-    device uchar *y;
+    element::Out<A> y;
     ulong stride0, stride1;
-    void store_pair(uint m, uint n, float gate_sum, float up_sum) const {
+    float eval(float gate_sum, float up_sum) const {
         float gate = A::round(gate_sum);
         float up = A::round(up_sum);
         float activated = A::round(gate / (1.0f + metal::exp(-gate)));
-        reinterpret_cast<device typename A::storage *>(y)
-            [ulong(m) * stride0 + ulong(n) * stride1] = A::store(activated * up);
+        return activated * up;
+    }
+    void store_pair(uint m, uint n, float gate_sum, float up_sum) const {
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, eval(gate_sum, up_sum));
     }
 };
 
@@ -438,21 +278,29 @@ struct SiluMul {
 // NaN. Any other entry compiles none.
 template <typename A>
 struct Glu {
-    device uchar *y;
+    element::Out<A> y;
     ulong stride0, stride1;
     int function;
-    void store_pair(uint m, uint n, float gate_sum, float up_sum) const {
+    float eval(float gate_sum, float up_sum) const {
         float gate = A::round(gate_sum);
         float up = A::round(up_sum);
 #if defined(PROJECTION_GLU_LIMIT)
+        if (function == functions::situ) {
+            const uint bits = uint(PROJECTION_GLU_LIMIT);
+            const float gate_cap = as_type<float>(bits & 0xFFFF0000u);
+            const float up_cap = as_type<float>((bits & 0x0000FFFFu) << 16u);
+            return functions::softcap(gate_cap, gate) * functions::sigmoid(gate) * functions::softcap(up_cap, up);
+        }
         const float limit = as_type<float>(uint(PROJECTION_GLU_LIMIT));
         gate = gate > limit ? limit : gate;
         up = up > limit ? limit : up;
         up = up < -limit ? -limit : up;
 #endif
         float activated = A::round(functions::activate(function, gate));
-        reinterpret_cast<device typename A::storage *>(y)
-            [ulong(m) * stride0 + ulong(n) * stride1] = A::store(activated * up);
+        return activated * up;
+    }
+    void store_pair(uint m, uint n, float gate_sum, float up_sum) const {
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, eval(gate_sum, up_sum));
     }
 };
 
@@ -460,12 +308,14 @@ struct Glu {
 //   y = round_A(act(round_A(acc)))
 template <typename A>
 struct Activated {
-    device uchar *y;
+    element::Out<A> y;
     ulong stride0, stride1;
     int function;
+    float eval(float value) const {
+        return functions::activate(function, A::round(value));
+    }
     void store(uint m, uint n, float value) const {
-        reinterpret_cast<device typename A::storage *>(y)[ulong(m) * stride0 + ulong(n) * stride1] =
-            A::store(functions::activate(function, A::round(value)));
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, eval(value));
     }
     void store2(uint m, uint n, float first, float second) const {
         store(m, n, first);
@@ -476,10 +326,10 @@ struct Activated {
 // The F32 product of two projections of one input (paired), unrounded:
 //   y = gate * up
 struct Mul {
-    device float *y;
+    element::Out<element::F32> y;
     ulong stride0, stride1;
     void store_pair(uint m, uint n, float gate_sum, float up_sum) const {
-        y[ulong(m) * stride0 + ulong(n) * stride1] = gate_sum * up_sum;
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, gate_sum * up_sum);
     }
 };
 
@@ -487,15 +337,14 @@ struct Mul {
 //   y = round_A(round_A(act(round_A(acc))) * external[m, n])
 template <typename A>
 struct ActivatedMul {
-    device uchar *y;
+    element::Out<A> y;
     ulong stride0, stride1;
     device const float *external;
     ulong external0, external1;
     int function;
     void store(uint m, uint n, float value) const {
         float activated = A::round(functions::activate(function, A::round(value)));
-        reinterpret_cast<device typename A::storage *>(y)[ulong(m) * stride0 + ulong(n) * stride1] =
-            A::store(activated * external[ulong(m) * external0 + ulong(n) * external1]);
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, activated * external[ulong(m) * external0 + ulong(n) * external1]);
     }
     void store2(uint m, uint n, float first, float second) const {
         store(m, n, first);
@@ -506,18 +355,51 @@ struct ActivatedMul {
 // F32 logits, softcapped in F32 from the accumulator when `cap` > 0:
 //   y = cap > 0 ? cap * tanh(acc / cap) : acc
 struct Logits {
-    device uchar *y;
+    element::Out<element::F32> y;
     ulong stride0, stride1;
     float cap;
     void store(uint m, uint n, float value) const {
-        reinterpret_cast<device float *>(y)[ulong(m) * stride0 + ulong(n) * stride1] =
-            cap > 0.0f ? functions::softcap(cap, value) : value;
+        y.put(ulong(m) * stride0 + ulong(n) * stride1, cap > 0.0f ? functions::softcap(cap, value) : value);
     }
     void store2(uint m, uint n, float first, float second) const {
         store(m, n, first);
         store(m, n + 1u, second);
     }
+    // Row m resolved once, for a caller that stores several columns of it.
+    struct Row {
+        element::Out<element::F32> y;
+        ulong stride1;
+        float cap;
+        void store(uint n, float value) const {
+            y.put(ulong(n) * stride1, cap > 0.0f ? functions::softcap(cap, value) : value);
+        }
+    };
+    Row row(uint m) const { return Row{y.offset(ulong(m) * stride0), stride1, cap}; }
 };
+
+// Row m of an epilogue, for a caller that stores several columns of it (the
+// int8 and packed tiles): the epilogue's own resolved row where it has one
+// (`row`), else its stores at row m, so every epilogue takes every form.
+// The epilogue is taken by value: a wrapping epilogue passes its own member,
+// which Metal 4.1 reaches through `this` in no stated address space.
+template <typename Out>
+struct StoreRow {
+    Out out;
+    uint m;
+    void store(uint n, float value) const { out.store(m, n, value); }
+};
+template <typename Out>
+inline auto row_of(Out out, uint m, int) -> decltype(out.row(m)) {
+    return out.row(m);
+}
+template <typename Out>
+inline StoreRow<Out> row_of(Out out, uint m, long) {
+    return StoreRow<Out>{out, m};
+}
+template <typename Out>
+inline auto row_of(Out out, uint m) -> decltype(row_of(out, m, 0)) {
+    return row_of(out, m, 0);
+}
 
 // A weight's second-level scale (NVFP4 `.scale`, per tensor or per expert)
 // on the F32 accumulator, before the wrapped epilogue: `first` scales the
@@ -540,7 +422,25 @@ struct Scaled {
         void store(uint n, float value) const { row.store(n, value * first); }
         void store8(uint n, float4 even, float4 odd) const { row.store8(n, even * first, odd * first); }
     };
-    auto row(uint m) const { return Row<decltype(out.row(m))>{out.row(m), first}; }
+    template <typename Inner>
+    static Row<Inner> make_row(Inner row, float first) { return Row<Inner>{row, first}; }
+    auto row(uint m) const { return make_row(row_of(out, m), first); }
+};
+
+template <typename Out>
+struct EpilogueRound<Scaled<Out>> {
+    static constant constexpr bool CONDITIONAL = EpilogueRound<Out>::CONDITIONAL;
+    static bool is_unrounded(thread const Scaled<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
+    template <typename Inner>
+    static Scaled<Inner> rewrap(Inner inner, thread const Scaled<Out> &s) {
+        return Scaled<Inner>{inner, s.first, s.second};
+    }
+    static auto static_rounded(thread const Scaled<Out> &s) {
+        return rewrap(EpilogueRound<Out>::static_rounded(s.out), s);
+    }
+    static auto unrounded(thread const Scaled<Out> &s) {
+        return rewrap(EpilogueRound<Out>::unrounded(s.out), s);
+    }
 };
 
 // The epilogue of a projection with scale ports of static extents: the
@@ -710,12 +610,12 @@ struct SharedNorm {
 // SharedNorm applies it: inverses[m * stride0 + group * stride1].
 template <typename In>
 inline void publish_inverses(thread const In &in, uint m_rows, threadgroup const float *squares,
-    device float *inverses, ulong stride0, ulong stride1, uint thread_index, uint threads) {
+    element::Out<element::F32> inverses, ulong stride0, ulong stride1, uint thread_index, uint threads) {
     for (uint item = thread_index; item < m_rows * in.groups(); item += threads) {
         uint m = item / in.groups(), group = item % in.groups();
         float sum = sum_parts<In::parts>(squares + item * In::parts);
-        inverses[ulong(m) * stride0 + ulong(group) * stride1] =
-            metal::rsqrt(sum / float(in.width()) + in.epsilon());
+        inverses.put(ulong(m) * stride0 + ulong(group) * stride1,
+            metal::rsqrt(sum / float(in.width()) + in.epsilon()));
     }
 }
 
@@ -741,12 +641,12 @@ inline SharedNorm<In> shared_norm(In in, threadgroup const float *squares) {
 // (`device_normalize`, one norm group per row): the row's largest magnitude
 // under its inverse, reduced across the threadgroup through `partials`,
 // then the row formed.
-#define PROJECTION_OPERANDS_SHARED(name, NVFP4) threadgroup float name[(NVFP4) ? 16 : 1]
+#define PROJECTION_OPERANDS_SHARED(name, RECIPE) threadgroup float name[((RECIPE) == 1 || (RECIPE) == 2) ? 16 : 1]
 
-template <bool NVFP4>
+template <int RECIPE>
 struct operands;
 template <>
-struct operands<false> {
+struct operands<0> {
     template <typename In>
     static In rows(In in, uint, uint, threadgroup float *, uint, uint, uint) {
         return in;
@@ -765,38 +665,45 @@ struct operands<false> {
         threadgroup float *partials, uint thread_index) {
         normalize<THREADS, RowOrder<typename In::activation>>(in, item, x, columns, partials, thread_index);
     }
+    template <uint THREADS, typename In>
+    static void form(thread const In &in, uint m, device uchar *x, uint columns, threadgroup float *,
+        uint thread_index) {
+        device_normalize_with<THREADS, RowOrder<typename In::activation>>(in, m, 0, 0.0f, x, columns, thread_index);
+    }
+    template <uint THREADS, typename A>
+    static void form_in_place(device uchar *, uint, threadgroup float *, uint) {}
 };
-template <>
-struct operands<true> {
+template <bool FOUR_OVER_SIX_MAE>
+struct nvfp4_operands_impl {
     template <typename In>
-    static Nvfp4Rows<In, RowGlobals> rows(In in, uint m_rows, uint columns, threadgroup float *globals,
-        uint simdgroups, uint sg, uint lane) {
+    static Nvfp4Rows<In, RowGlobals, FOUR_OVER_SIX_MAE> rows(In in, uint m_rows, uint columns,
+        threadgroup float *globals, uint simdgroups, uint sg, uint lane) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint m = sg; m < m_rows; m += simdgroups) {
-            float amax = 0.0f;
+            uint amax = 0u;
             for (uint k = 8u * lane; k < columns; k += 256u) {
                 float4 even, odd;
                 in.load8(m, k, 0.0f, even, odd);
-                amax = metal::max(amax, nvfp4::magnitude(even, odd));
+                amax = packets::magnitude_peak(amax, even, odd);
             }
             amax = simd_max(amax);
             if (lane == 0)
-                globals[m] = nvfp4::global_scale(amax);
+                globals[m] = packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(as_type<float>(amax));
         }
-        return Nvfp4Rows<In, RowGlobals>{in, {globals}};
+        return Nvfp4Rows<In, RowGlobals, FOUR_OVER_SIX_MAE>{in, {globals}};
     }
     // Row 0 of `in` (`columns` values) as one simdgroup forms it alone: its
     // largest magnitude reduced across the simdgroup, without a barrier
     // (the decode down projections, `routed::project_channels`).
     template <typename In>
-    static Nvfp4Rows<In, OneGlobal> lone_row(In in, uint columns, uint lane) {
-        float amax = 0.0f;
+    static Nvfp4Rows<In, OneGlobal, FOUR_OVER_SIX_MAE> lone_row(In in, uint columns, uint lane) {
+        uint amax = 0u;
         for (uint k = 8u * lane; k < columns; k += 256u) {
             float4 even, odd;
             in.load8(0, k, 0.0f, even, odd);
-            amax = metal::max(amax, nvfp4::magnitude(even, odd));
+            amax = packets::magnitude_peak(amax, even, odd);
         }
-        return Nvfp4Rows<In, OneGlobal>{in, {nvfp4::global_scale(simd_max(amax))}};
+        return Nvfp4Rows<In, OneGlobal, FOUR_OVER_SIX_MAE>{in, {packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(as_type<float>(simd_max(amax)))}};
     }
     template <uint THREADS, typename In>
     static void normalize(thread const In &in, uint item, device uchar *x, uint columns,
@@ -823,7 +730,7 @@ struct operands<true> {
     static void form_in_place(device uchar *row, uint columns, threadgroup float *partials, uint thread_index) {
         const Plain<A, AllRows> in{row, 0, 1, columns, {}};
         const float amax = row_maximum<THREADS>(in, 0, 0.0f, partials, thread_index);
-        const Nvfp4Rows<Plain<A, AllRows>, OneGlobal> formed{in, {nvfp4::global_scale(amax)}};
+        const Nvfp4Rows<Plain<A, AllRows>, OneGlobal, FOUR_OVER_SIX_MAE> formed{in, {packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(amax)}};
         device typename A::storage *values = reinterpret_cast<device typename A::storage *>(row);
         for (uint block = 16u * thread_index; block < columns; block += 16u * THREADS) {
             float4 even[2], odd[2];
@@ -835,35 +742,84 @@ struct operands<true> {
     }
 
 private:
-    // Row m's largest magnitude under its norm inverse, reduced across the
-    // threadgroup through `partials` (whose previous contents every thread
-    // has read: a normalization's square sums).
     template <uint THREADS, typename In>
     static float row_maximum(thread const In &in, uint m, float inverse, threadgroup float *partials,
         uint thread_index) {
         static_assert(THREADS % 32u == 0 && THREADS / 32u <= 32u, "whole simdgroups, one partial each");
-        float amax = 0.0f;
+        uint amax = 0u;
         for (uint k = 8u * thread_index; k < in.width(); k += 8u * THREADS) {
             float4 even, odd;
             in.load8(m, k, inverse, even, odd);
-            amax = metal::max(amax, nvfp4::magnitude(even, odd));
+            amax = packets::magnitude_peak(amax, even, odd);
         }
         amax = simd_max(amax);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (thread_index % 32u == 0)
-            partials[thread_index / 32u] = amax;
+            partials[thread_index / 32u] = as_type<float>(amax);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint s = 0; s < THREADS / 32u; ++s)
-            amax = metal::max(amax, partials[s]);
-        return amax;
+            amax = metal::max(amax, as_type<uint>(partials[s]));
+        return as_type<float>(amax);
     }
-    // Row m under its norm inverse, formed into x.
     template <uint THREADS, typename Order, typename In>
     static void form_row(thread const In &in, uint m, float inverse, device uchar *x, uint columns,
         threadgroup float *partials, uint thread_index) {
         const float amax = row_maximum<THREADS>(in, m, inverse, partials, thread_index);
-        const Nvfp4Rows<In, OneGlobal> formed{in, {nvfp4::global_scale(amax)}};
+        const Nvfp4Rows<In, OneGlobal, FOUR_OVER_SIX_MAE> formed{in, {packets::nvfp4::global_scale<FOUR_OVER_SIX_MAE>(amax)}};
         device_normalize_with<THREADS, Order>(formed, m, 0, inverse, x, columns, thread_index);
+    }
+};
+template <>
+struct operands<1> : nvfp4_operands_impl<false> {};
+template <>
+struct operands<2> : nvfp4_operands_impl<true> {};
+template <>
+struct operands<3> {
+    template <typename In>
+    static Mxfp8Rows<In> rows(In in, uint, uint, threadgroup float *, uint, uint, uint) {
+        return Mxfp8Rows<In>{in};
+    }
+    template <typename In>
+    static Mxfp8Rows<In> lone_row(In in, uint, uint) {
+        return Mxfp8Rows<In>{in};
+    }
+    template <uint THREADS, typename In>
+    static void normalize(thread const In &in, uint item, device uchar *x, uint columns,
+        threadgroup float *partials, uint thread_index) {
+        normalize<THREADS, RowOrder<typename In::activation>>(in, item, x, columns, partials, thread_index);
+    }
+    template <uint THREADS, typename Order, typename In>
+    static void normalize(thread const In &in, uint item, device uchar *x, uint columns,
+        threadgroup float *partials, uint thread_index) {
+        const float inverse = normalization_inverse<THREADS>(in, item, 0, partials, thread_index);
+        const Mxfp8Rows<In> formed{in};
+        device_normalize_with<THREADS, Order>(formed, item, 0, inverse, x, columns, thread_index);
+    }
+    template <uint THREADS, typename In>
+    static void form(thread const In &in, uint m, device uchar *x, uint columns, threadgroup float *,
+        uint thread_index) {
+        const Mxfp8Rows<In> formed{in};
+        device_normalize_with<THREADS, RowOrder<typename In::activation>>(formed, m, 0, 0.0f, x, columns, thread_index);
+    }
+    template <uint THREADS, typename A>
+    static void form_in_place(device uchar *row, uint columns, threadgroup float *, uint thread_index) {
+        const Plain<A, AllRows> in{row, 0, 1, columns, {}};
+        device typename A::storage *values = reinterpret_cast<device typename A::storage *>(row);
+        for (uint block = 32u * thread_index; block < columns; block += 32u * THREADS) {
+            float4 e[4], o[4];
+            uint amax = 0u;
+            for (uint q = 0u; q < 4u; ++q) {
+                in.load8(0, block + q * 8u, 0.0f, e[q], o[q]);
+                amax = packets::magnitude_peak(amax, e[q], o[q]);
+            }
+            const float s = packets::mxfp8::block_scale(amax);
+            for (uint q = 0u; q < 4u; ++q) {
+                const float4 qe = packets::mxfp8::values(e[q], s);
+                const float4 qo = packets::mxfp8::values(o[q], s);
+                for (uint j = 0u; j < 8u && block + q * 8u + j < columns; ++j)
+                    values[block + q * 8u + j] = A::store((j & 1u) ? qo[j >> 1] : qe[j >> 1]);
+            }
+        }
     }
 };
 
@@ -872,9 +828,11 @@ private:
 // they are not a dependent round trip after the lane-group sum. The same
 // values in the same arithmetic as the epilogue's own store. An epilogue
 // that declares none (every one but `Mix`) stores as `emit` does.
+struct no_early_values {};
+
 template <typename Out>
 struct early {
-    struct values {};
+    typedef no_early_values values;
     static values load(thread const Out &, uint, uint) { return values{}; }
     static void store(thread const Out &out, uint m, uint n, float value, thread const values &) {
         out.store(m, n, value);
@@ -888,6 +846,12 @@ struct early<Mix<N>> {
         out.store(m, n, value, e);
     }
 };
+
+template <typename Out>
+inline void early_store(thread const Out &out, uint m, uint n, float value,
+    thread const typename early<Out>::values &e) {
+    early<Out>::store(out, m, n, value, e);
+}
 
 // The epilogue call of every projection body: plain epilogues store one
 // sum; paired epilogues combine gate and up.
@@ -931,8 +895,12 @@ struct emit<true> {
 // A GEMM launch declares max(TM, 64) * TN / 32 threads.
 
 constant constexpr uint gemm_k = 32;
+#if SEISMIC_HAS_TENSOR_OPS
+constant constexpr uint gemm_lda = gemm_k;
+#else
 constant constexpr uint gemm_lda = gemm_k + 8;
-constant constexpr uint gemm_halves = gemm_k / 16;   // half-packets (16 codes) per step and row
+#endif
+constant constexpr uint gemm_step_halves = gemm_k / 16;   // half-packets (16 codes) per step and row
 
 // The fixed geometry of the 17..64-row GEMM launches (`…_gemm_small`): few
 // threadgroups at small M, so the narrowest tile and, for the N = 2560 output
@@ -952,6 +920,9 @@ struct gemm_tile {
     static constant constexpr uint wm = TM / (8u * fm);
     static constant constexpr uint wn = TN / (8u * fn);
     static constant constexpr uint threads = wm * wn * 32u;
+    // Whether the one-row fast path (`gemm_row_run`) applies to this tile:
+    // simdgroup-matrix devices only, where every simdgroup owns 16 weight rows.
+    static constant constexpr bool one_row = !SEISMIC_HAS_TENSOR_OPS && threads == TN * 2u;
     // 8-column activation words one thread stages per step.
     static constant constexpr uint a_items = (TM * (gemm_k / 8u) + threads - 1u) / threads;
     static constant constexpr uint bytes = (TM + TN) * gemm_lda * 2u;
@@ -962,25 +933,108 @@ struct gemm_tile {
     threadgroup float4 name##_words[projection::gemm_tile<TM, TN>::bytes / 16];                     \
     threadgroup uchar *name = reinterpret_cast<threadgroup uchar *>(name##_words)
 
-// The staging buffer's A tile (activation scalars E) and B tile (half).
-template <uint TM, uint TN, typename E>
+// Whether W is a dense 16-bit weight (f16 or bf16) that `gemm` stages directly
+// without 32-element packet decoding or f32 -> half round-trips.
+template <typename W>
+struct gemm_dense16 {
+    static constant constexpr bool value = false;
+    typedef half native;
+    typedef element::F16 elem;
+};
+template <typename E>
+struct gemm_dense16<packets::Dense<E>> {
+    static constant constexpr bool value = (E::bytes == 2u);
+    typedef typename E::native native;
+    typedef E elem;
+};
+
+// Shared-memory B element type for a GEMM tile of activation element `A` and
+// weights `W` (and `U` when `PAIRED`): native `bfloat` when both weights are
+// dense BF16 and the activation is `bfloat` (avoiding `bf16 -> f32 -> half`
+// conversion and precision loss), else `half` (which mixes with both `half`
+// and `bfloat` activations in `simdgroup_multiply_accumulate`).
+template <typename A, typename W, typename U, bool PAIRED>
+struct gemm_b_element {
+    static constant constexpr bool bf16 =
+        metal::is_same<A, bfloat>::value
+        && metal::is_same<W, packets::Dense<element::Bf16>>::value
+        && (!PAIRED || metal::is_same<U, packets::Dense<element::Bf16>>::value);
+    typedef typename metal::conditional<bf16, bfloat, half>::type type;
+};
+
+// The staging buffer's A tile (activation scalars E) and B tile (B = half or bfloat).
+template <uint TM, uint TN, typename E, typename B = half>
 struct gemm_buffer {
     threadgroup E *a;
-    threadgroup half *b;
+    threadgroup B *b;
     static gemm_buffer at(threadgroup uchar *base) {
         gemm_buffer buffer;
         buffer.a = reinterpret_cast<threadgroup E *>(base);
-        buffer.b = reinterpret_cast<threadgroup half *>(buffer.a + TM * gemm_lda);
+        buffer.b = reinterpret_cast<threadgroup B *>(buffer.a + TM * gemm_lda);
         return buffer;
     }
 };
 
+// Pre-resolved activation row access for the GEMM K-loop: avoids repeating
+// gather (`order[]` / `rows.at(m)`) and 64-bit row stride arithmetic on every
+// K-step. Default delegates to `in.words8(m, k)`.
+template <typename In>
+struct gemm_row_access {
+    typedef uint handle;
+    static handle locate(thread const In &, uint m) { return m; }
+    static uint4 words8(thread const In &in, handle h, uint k) { return in.words8(h, k); }
+};
+
+template <typename A, typename Rows>
+struct gemm_row_access<Plain<A, Rows>> {
+    typedef device const typename A::storage *handle;
+    static handle locate(thread const Plain<A, Rows> &in, uint m) {
+        return reinterpret_cast<device const typename A::storage *>(in.x) + ulong(in.rows.at(m)) * in.stride0;
+    }
+    static uint4 words8(thread const Plain<A, Rows> &in, handle row, uint k) {
+        return words8_storage<A>(row, in.stride1, k, in.columns, in.stride1 == 1 && (in.stride0 & 7u) == 0);
+    }
+};
+
 // Activation words one thread stages per step: item i is columns
-// 8 * (i % 4) .. of the tile's row i / 4, as the operand's `words8`.
+// 8 * (i % (gemm_k / 8)) .. of the tile's row i / (gemm_k / 8), as the
+// operand's `words8`.
 template <uint ITEMS>
 struct gemm_a_registers {
     uint4 words[ITEMS];
 };
+
+template <uint TM, uint THREADS, uint ITEMS, typename In>
+struct gemm_a_rows {
+    typedef typename gemm_row_access<In>::handle handle;
+    handle row[ITEMS];
+    bool valid[ITEMS];
+    static gemm_a_rows prepare(thread const In &in, uint m0, uint m_rows, uint thread_index) {
+        constexpr uint parts = gemm_k / 8u;
+        gemm_a_rows out;
+        PROJECTION_UNROLL
+        for (uint j = 0; j < ITEMS; ++j) {
+            uint item = thread_index + j * THREADS;
+            uint r = item / parts;
+            out.valid[j] = (ITEMS * THREADS == TM * parts || r < TM) && m0 + r < m_rows;
+            if (out.valid[j])
+                out.row[j] = gemm_row_access<In>::locate(in, m0 + r);
+        }
+        return out;
+    }
+};
+
+template <uint TM, uint THREADS, uint ITEMS, typename In>
+inline void gemm_load_a(thread const In &in, thread const gemm_a_rows<TM, THREADS, ITEMS, In> &rows, uint k0, uint k,
+    uint thread_index, thread gemm_a_registers<ITEMS> &regs) {
+    constexpr uint parts = gemm_k / 8u;
+    PROJECTION_UNROLL
+    for (uint j = 0; j < ITEMS; ++j) {
+        uint item = thread_index + j * THREADS;
+        uint column = k0 + 8u * (item % parts);
+        regs.words[j] = (rows.valid[j] && column < k) ? gemm_row_access<In>::words8(in, rows.row[j], column) : uint4(0);
+    }
+}
 
 template <uint TM, uint THREADS, uint ITEMS, typename In>
 inline void gemm_load_a(thread const In &in, uint m0, uint m_rows, uint k0, uint k, uint thread_index,
@@ -1007,49 +1061,178 @@ inline void gemm_store_a(thread const gemm_a_registers<ITEMS> &regs, threadgroup
     }
 }
 
-// Weight packets one thread stages per step: COUNT items, item i being the
-// half-packet (16 codes with their coefficient group) i % gemm_halves of the
-// tile's local row i / gemm_halves.
-// A thread stages the same weight rows on every step, so it keeps each
-// item's coefficient run (`packets::Block`) in registers across steps.
-template <typename W, uint COUNT>
+// B-staging mode:
+//   0: generic quantized — one thread per full 32-element packet (zero duplicate loads).
+//   1: dense 16-bit — one thread per 16-element half-packet (two uint4 loads).
+//   2: half-direct — one thread per 16-element half-packet (`packets::HalfPacket<W>`, decoded at store).
+//   3: pre-decoded half-direct — on Metal 4 tensor ops, decode `values_half4` during load so decode ALU
+//      overlaps `matmul2d` and `gemm_store_b` is four contiguous SLM `half4` stores.
+template <typename W>
+constexpr uint gemm_b_mode() {
+#if SEISMIC_HAS_TENSOR_OPS
+    return gemm_dense16<W>::value ? 1u
+        : (packets::HalfPacket<W>::supported
+            ? (packets::HalfPacket<W>::predecode_half ? 3u : 2u)
+            : 0u);
+#else
+    return gemm_dense16<W>::value ? 1u : (packets::HalfPacket<W>::supported ? 2u : 0u);
+#endif
+}
+
+template <typename W, uint THREADS>
+constexpr uint gemm_b_items(uint count) {
+    return gemm_b_mode<W>() == 0u
+        ? (count + THREADS - 1u) / THREADS
+        : (count * gemm_step_halves + THREADS - 1u) / THREADS;
+}
+
+// Weight packets one thread stages per step. Mode 0 loads one full 32-element
+// packet per thread (`local = item`), keeping its coefficient run in registers
+// across steps; mode 1 loads one 16-element dense half-packet; mode 2 loads
+// one 16-element direct half-packet (`packets::HalfPacket<W>`); mode 3 decodes
+// one 16-element direct half-packet to four `half4`s during load.
+template <typename W, uint COUNT, uint MODE = gemm_b_mode<W>()>
 struct gemm_b_registers {
     typename W::packet packet[COUNT];
     typename packets::Block<W>::state run[COUNT];
     bool valid[COUNT];
 };
 
-// Whether a TM-row tile keeps coefficient runs. On simdgroup matrices a
-// staging thread carries its runs beside its fragments: a 32-row tile has no
-// registers to spare (the runs cost it 6-17% on Apple GPU family 7), nor has
-// a paired tile with a run per stream (2% on family 9), so those load every
-// packet's coefficients as before.
+template <typename W, uint COUNT>
+struct gemm_b_registers<W, COUNT, 1u> {
+    uint4 words[COUNT][2];
+};
+
+template <typename W, uint COUNT>
+struct gemm_b_registers<W, COUNT, 2u> {
+    typename packets::HalfPacket<W>::half_packet half_pkt[COUNT];
+    bool valid[COUNT];
+};
+
+template <typename W, uint COUNT>
+struct gemm_b_registers<W, COUNT, 3u> {
+    half4 vals[COUNT][4];
+};
+
+// Whether a TM-row tile keeps coefficient runs. On tensor operations the
+// matrix accumulators live in the tensor register file, so every tile keeps
+// its runs (avoiding 8x redundant superblock header loads). On simdgroup
+// matrices a staging thread carries its runs beside its fragments: a 32-row
+// tile has no registers to spare (the runs cost it 6-17% on Apple GPU family
+// 7), nor has a paired tile with a run per stream (2% on family 9), so those
+// load every packet's coefficients as before.
 template <uint TM, bool PAIRED>
 constexpr bool gemm_runs() {
-    return TM >= 64 && (SEISMIC_HAS_TENSOR_OPS || !PAIRED);
+    return SEISMIC_HAS_TENSOR_OPS || (TM >= 64 && !PAIRED);
 }
 
-// Loads the step at column k0. With RUNS, `fresh` on a tile's first step
-// opens its coefficient runs wherever in a run it starts, and later steps
-// open a run as they enter it.
+// Pre-resolved weight row locations for the GEMM K-loop: avoids repeating
+// `stored(n)` (row table lookup) and 64-bit `Rows16` tile modulo/stride math
+// on every K-step.
+template <typename W, uint THREADS, uint COUNT>
+struct gemm_b_rows {
+    typename Weights<W>::located_row row[COUNT];
+    bool valid[COUNT];
+    static gemm_b_rows prepare(thread const Weights<W> &w, uint first, uint count, uint rows, uint thread_index) {
+        gemm_b_rows out;
+        PROJECTION_UNROLL
+        for (uint j = 0; j < COUNT; ++j) {
+            uint item = thread_index + j * THREADS;
+            uint local = gemm_b_mode<W>() == 0u ? item : (item / gemm_step_halves);
+            out.valid[j] = local < count;
+            if (out.valid[j])
+                out.row[j] = w.locate_row(min(first + local, rows - 1u));
+        }
+        return out;
+    }
+};
+
+// Loads the step at column k0. Mode 0: one thread per full 32-element packet
+// (zero duplicate loads). With RUNS, `fresh` on a tile's first step opens its
+// coefficient runs wherever in a run it starts, and later steps open a run as
+// they enter it.
 template <typename W, uint THREADS, uint COUNT, bool RUNS>
-inline void gemm_load_b(thread const Weights<W> &w, uint first, uint count, uint rows, uint k0,
-    uint k, uint thread_index, bool fresh, thread gemm_b_registers<W, COUNT> &regs) {
+inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, THREADS, COUNT> &b_rows, uint k0,
+    uint k, uint, bool fresh, thread gemm_b_registers<W, COUNT, 0u> &regs) {
+    uint p = k0 / 32u;
+    PROJECTION_UNROLL
+    for (uint j = 0; j < COUNT; ++j) {
+        regs.valid[j] = b_rows.valid[j] && 32u * p < k;
+        if (regs.valid[j]) {
+            const auto loc = w.at_row(b_rows.row[j]);
+            if (RUNS) {
+                if (fresh || p % packets::Block<W>::packets == 0)
+                    regs.run[j] = w.run(loc, p);
+                regs.packet[j] = w.packet(loc, p, regs.run[j]);
+            } else {
+                regs.packet[j] = w.packet(loc, p);
+            }
+        }
+    }
+}
+
+template <typename W, uint THREADS, uint COUNT, bool RUNS>
+inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, THREADS, COUNT> &b_rows, uint k0,
+    uint k, uint thread_index, bool, thread gemm_b_registers<W, COUNT, 1u> &regs) {
+    typedef typename gemm_dense16<W>::elem WE;
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
         uint item = thread_index + j * THREADS;
-        uint local = item / gemm_halves;
-        uint p = k0 / 32u + (item % gemm_halves) / 2u;
-        regs.valid[j] = local < count && 32u * p < k;
-        if (regs.valid[j]) {
-            uint n = min(first + local, rows - 1);
-            if (RUNS) {
-                if (fresh || p % packets::Block<W>::packets == 0)
-                    regs.run[j] = w.run(n, p);
-                regs.packet[j] = w.packet(n, p, regs.run[j]);
+        uint half_index = item % gemm_step_halves;
+        uint col = k0 + 16u * half_index;
+        if (b_rows.valid[j] && col < k) {
+            const packets::weight_bytes ptr = packets::Dense<WE>::row_values(w.at_row(b_rows.row[j])) + ulong(col) * 2u;
+            if (col + 16u <= k) {
+                const auto v = slab::as<uint4>(ptr);
+                regs.words[j][0] = v[0];
+                regs.words[j][1] = v[1];
             } else {
-                regs.packet[j] = w.packet(n, p);
+                const auto s = slab::as<ushort>(ptr);
+                ushort buf[16];
+                PROJECTION_UNROLL
+                for (uint t = 0; t < 16u; ++t)
+                    buf[t] = (col + t < k) ? s[t] : ushort(0);
+                regs.words[j][0] = *reinterpret_cast<thread const uint4 *>(buf);
+                regs.words[j][1] = *reinterpret_cast<thread const uint4 *>(buf + 8);
             }
+        } else {
+            regs.words[j][0] = uint4(0);
+            regs.words[j][1] = uint4(0);
+        }
+    }
+}
+
+template <typename W, uint THREADS, uint COUNT, bool RUNS>
+inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, THREADS, COUNT> &b_rows, uint k0,
+    uint k, uint thread_index, bool, thread gemm_b_registers<W, COUNT, 2u> &regs) {
+    uint p = k0 / 32u;
+    PROJECTION_UNROLL
+    for (uint j = 0; j < COUNT; ++j) {
+        uint item = thread_index + j * THREADS;
+        uint half_index = item % gemm_step_halves;
+        regs.valid[j] = b_rows.valid[j] && (k0 + 16u * half_index) < k;
+        if (regs.valid[j])
+            regs.half_pkt[j] = packets::HalfPacket<W>::load(w.at_row(b_rows.row[j]), p, half_index);
+    }
+}
+
+template <typename W, uint THREADS, uint COUNT, bool RUNS>
+inline void gemm_load_b(thread const Weights<W> &w, thread const gemm_b_rows<W, THREADS, COUNT> &b_rows, uint k0,
+    uint k, uint thread_index, bool, thread gemm_b_registers<W, COUNT, 3u> &regs) {
+    uint p = k0 / 32u;
+    PROJECTION_UNROLL
+    for (uint j = 0; j < COUNT; ++j) {
+        uint item = thread_index + j * THREADS;
+        uint half_index = item % gemm_step_halves;
+        if (b_rows.valid[j] && (k0 + 16u * half_index) < k) {
+            const auto hp = packets::HalfPacket<W>::load(w.at_row(b_rows.row[j]), p, half_index);
+            packets::HalfPacket<W>::values_half4(hp, 0u, regs.vals[j][0], regs.vals[j][1]);
+            packets::HalfPacket<W>::values_half4(hp, 1u, regs.vals[j][2], regs.vals[j][3]);
+        } else {
+            regs.vals[j][0] = half4(0.0h);
+            regs.vals[j][1] = half4(0.0h);
+            regs.vals[j][2] = half4(0.0h);
+            regs.vals[j][3] = half4(0.0h);
         }
     }
 }
@@ -1068,27 +1251,114 @@ inline void gemm_store_step(thread const typename W::packet &k, uint step, threa
 // Decode the staged packets (`gemm_store_step`). Local
 // row r of this tensor becomes tile row tile_row0 + r * spacing (a paired
 // tile interleaves gate and up rows).
-template <typename W, uint THREADS, uint COUNT>
-inline void gemm_store_b(thread const gemm_b_registers<W, COUNT> &regs, uint count, uint tile_row0,
-    uint spacing, threadgroup half *b, uint thread_index) {
+template <typename W, uint THREADS, uint COUNT, typename B>
+inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 0u> &regs, uint count, uint tile_row0,
+    uint spacing, threadgroup B *b, uint thread_index) {
     PROJECTION_UNROLL
     for (uint j = 0; j < COUNT; ++j) {
-        uint item = thread_index + j * THREADS;
-        uint local = item / gemm_halves, half_index = item % gemm_halves;
+        uint local = thread_index + j * THREADS;
         if (local >= count)
             continue;
         uint tile_row = tile_row0 + local * spacing;
-        uint within = half_index & 1u;   // half of its packet
-        threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(b + tile_row * gemm_lda + 16u * half_index);
+        threadgroup half *row = reinterpret_cast<threadgroup half *>(b) + tile_row * gemm_lda;
         if (regs.valid[j]) {
             PROJECTION_UNROLL
-            for (uint s = 0; s < 2; ++s)
-                gemm_store_step<W>(regs.packet[j], 2u * within + s, b + tile_row * gemm_lda);
+            for (uint s = 0; s < 4u; ++s)
+                gemm_store_step<W>(regs.packet[j], s, row);
         } else {
+            threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(row);
             PROJECTION_UNROLL
-            for (uint s = 0; s < 4; ++s)
+            for (uint s = 0; s < 8u; ++s)
                 out[s] = half4(0.0h);
         }
+    }
+}
+
+template <typename W, uint THREADS, uint COUNT, typename B>
+inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 1u> &regs, uint count, uint tile_row0,
+    uint spacing, threadgroup B *b, uint thread_index) {
+    typedef typename gemm_dense16<W>::elem WE;
+    PROJECTION_UNROLL
+    for (uint j = 0; j < COUNT; ++j) {
+        uint item = thread_index + j * THREADS;
+        uint local = item / gemm_step_halves, half_index = item % gemm_step_halves;
+        if (local >= count)
+            continue;
+        uint tile_row = tile_row0 + local * spacing;
+        if constexpr (metal::is_same<B, typename WE::native>::value) {
+            threadgroup uint4 *out = reinterpret_cast<threadgroup uint4 *>(b + tile_row * gemm_lda + 16u * half_index);
+            out[0] = regs.words[j][0];
+            out[1] = regs.words[j][1];
+        } else {
+            threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(
+                reinterpret_cast<threadgroup half *>(b) + tile_row * gemm_lda + 16u * half_index);
+            PROJECTION_UNROLL
+            for (uint p = 0; p < 2u; ++p) {
+                const ushort4 lo = as_type<ushort4>(regs.words[j][p].xy);
+                const ushort4 hi = as_type<ushort4>(regs.words[j][p].zw);
+                out[2u * p] = half4(half(WE::load(lo.x)), half(WE::load(lo.y)), half(WE::load(lo.z)), half(WE::load(lo.w)));
+                out[2u * p + 1u] = half4(half(WE::load(hi.x)), half(WE::load(hi.y)), half(WE::load(hi.z)), half(WE::load(hi.w)));
+            }
+        }
+    }
+}
+
+template <typename W, uint THREADS, uint COUNT, typename B>
+inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 2u> &regs, uint count, uint tile_row0,
+    uint spacing, threadgroup B *b, uint thread_index) {
+    PROJECTION_UNROLL
+    for (uint j = 0; j < COUNT; ++j) {
+        uint item = thread_index + j * THREADS;
+        uint local = item / gemm_step_halves, half_index = item % gemm_step_halves;
+        if (local >= count)
+            continue;
+        uint tile_row = tile_row0 + local * spacing;
+        threadgroup half *dst = reinterpret_cast<threadgroup half *>(b) + tile_row * gemm_lda + 16u * half_index;
+        if (regs.valid[j]) {
+            if constexpr (packets::HalfPacket<W>::direct_half) {
+                PROJECTION_UNROLL
+                for (uint step = 0; step < 2u; ++step) {
+                    half4 lo, hi;
+                    packets::HalfPacket<W>::values_half4(regs.half_pkt[j], step, lo, hi);
+                    threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(dst + 8u * step);
+                    out[0] = lo;
+                    out[1] = hi;
+                }
+            } else {
+                PROJECTION_UNROLL
+                for (uint step = 0; step < 2u; ++step) {
+                    float4 even, odd;
+                    packets::HalfPacket<W>::values(regs.half_pkt[j], step, even, odd);
+                    threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(dst + 8u * step);
+                    out[0] = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
+                    out[1] = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
+                }
+            }
+        } else {
+            threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(dst);
+            PROJECTION_UNROLL
+            for (uint step = 0; step < 4u; ++step)
+                out[step] = half4(0.0h);
+        }
+    }
+}
+
+template <typename W, uint THREADS, uint COUNT, typename B>
+inline void gemm_store_b(thread const gemm_b_registers<W, COUNT, 3u> &regs, uint count, uint tile_row0,
+    uint spacing, threadgroup B *b, uint thread_index) {
+    PROJECTION_UNROLL
+    for (uint j = 0; j < COUNT; ++j) {
+        uint item = thread_index + j * THREADS;
+        uint local = item / gemm_step_halves, half_index = item % gemm_step_halves;
+        if (local >= count)
+            continue;
+        uint tile_row = tile_row0 + local * spacing;
+        threadgroup half4 *out = reinterpret_cast<threadgroup half4 *>(
+            reinterpret_cast<threadgroup half *>(b) + tile_row * gemm_lda + 16u * half_index);
+        out[0] = regs.vals[j][0];
+        out[1] = regs.vals[j][1];
+        out[2] = regs.vals[j][2];
+        out[3] = regs.vals[j][3];
     }
 }
 
@@ -1135,30 +1405,31 @@ using gemm_accumulators = simdgroup_float8x8[gemm_tile<TM, TN>::fm][gemm_tile<TM
 // The B fragment of B tile rows n .. n + 7 at columns k .. k + 7, `at`
 // being this lane's element (row n + x, column k + y): it holds rows x and
 // x + 1 at column y.
-inline simdgroup_half8x8 gemm_b_fragment(threadgroup const half *at) {
-    simdgroup_half8x8 b;
-    reinterpret_cast<thread half2 &>(b.thread_elements()) = half2(at[0], at[gemm_lda]);
+template <typename B>
+inline simdgroup_matrix<B, 8, 8> gemm_b_fragment(threadgroup const B *at) {
+    simdgroup_matrix<B, 8, 8> b;
+    reinterpret_cast<thread vec<B, 2> &>(b.thread_elements()) = vec<B, 2>(at[0], at[gemm_lda]);
     return b;
 }
 
-template <uint TM, uint TN, typename E, uint FM>
-inline void gemm_multiply(gemm_buffer<TM, TN, E> buffer, gemm_fragments<TM, TN> at,
+template <uint TM, uint TN, typename E, typename B, uint FM>
+inline void gemm_multiply(gemm_buffer<TM, TN, E, B> buffer, gemm_fragments<TM, TN> at,
     thread gemm_accumulators<TM, TN> &acc) {
     constexpr uint FN = gemm_tile<TM, TN>::fn;
     threadgroup const E *a_lane = buffer.a + (at.row0 + at.coordinate.y) * gemm_lda + at.coordinate.x;
-    threadgroup const half *b_lane = buffer.b + (at.column0 + at.coordinate.x) * gemm_lda + at.coordinate.y;
+    threadgroup const B *b_lane = buffer.b + (at.column0 + at.coordinate.x) * gemm_lda + at.coordinate.y;
     PROJECTION_UNROLL
     for (uint step = 0; step < gemm_k / 8u; ++step) {
         uint kk = step * 8u;
         simdgroup_matrix<E, 8, 8> a[FM];
-        simdgroup_half8x8 b[FN];
+        simdgroup_matrix<B, 8, 8> b[FN];
         PROJECTION_UNROLL
         for (uint i = 0; i < FM; ++i)
             reinterpret_cast<thread vec<E, 2> &>(a[i].thread_elements()) =
                 *reinterpret_cast<threadgroup const vec<E, 2> *>(a_lane + 8u * i * gemm_lda + kk);
         PROJECTION_UNROLL
         for (uint j = 0; j < FN; ++j)
-            b[j] = gemm_b_fragment(b_lane + 8u * j * gemm_lda + kk);
+            b[j] = gemm_b_fragment<B>(b_lane + 8u * j * gemm_lda + kk);
         PROJECTION_UNROLL
         for (uint i = 0; i < FM; ++i)
             PROJECTION_UNROLL
@@ -1177,15 +1448,15 @@ inline uint gemm_live_fragments(gemm_fragments<TM, TN> at, uint m0, uint m_rows)
     return first >= m_rows ? 0u : min(FM, (m_rows - first + 7u) / 8u);
 }
 
-template <uint TM, uint TN, typename E>
-inline void gemm_multiply_live(gemm_buffer<TM, TN, E> buffer, gemm_fragments<TM, TN> at, uint live,
+template <uint TM, uint TN, typename E, typename B>
+inline void gemm_multiply_live(gemm_buffer<TM, TN, E, B> buffer, gemm_fragments<TM, TN> at, uint live,
     thread gemm_accumulators<TM, TN> &acc) {
     static_assert(gemm_tile<TM, TN>::fm == 4, "live counts are instantiated for 4 fragment rows");
     switch (live) {
-    case 4: gemm_multiply<TM, TN, E, 4>(buffer, at, acc); break;
-    case 3: gemm_multiply<TM, TN, E, 3>(buffer, at, acc); break;
-    case 2: gemm_multiply<TM, TN, E, 2>(buffer, at, acc); break;
-    case 1: gemm_multiply<TM, TN, E, 1>(buffer, at, acc); break;
+    case 4: gemm_multiply<TM, TN, E, B, 4>(buffer, at, acc); break;
+    case 3: gemm_multiply<TM, TN, E, B, 3>(buffer, at, acc); break;
+    case 2: gemm_multiply<TM, TN, E, B, 2>(buffer, at, acc); break;
+    case 1: gemm_multiply<TM, TN, E, B, 1>(buffer, at, acc); break;
     default: break;
     }
 }
@@ -1232,168 +1503,9 @@ struct gemm_fragment_engine {
     }
 };
 
-template <uint TM, uint TN, typename E, bool PAIRED>
-inline void gemm_step(gemm_buffer<TM, TN, E> buffer, thread gemm_fragment_engine<TM, TN, E, PAIRED> &engine) {
-    gemm_multiply_live<TM, TN, E>(buffer, engine.at, engine.live, engine.acc);
-}
-
-#if SEISMIC_HAS_TENSOR_OPS
-// The tensor operation as GEMM accumulators: one `matmul2d` over all the
-// tile's simdgroups multiplies the staged step (A rows and B weight rows at
-// pitch gemm_lda) into a cooperative F32 destination. A paired tile runs one
-// product per stream over its interleaved B rows (row stride 2 gemm_lda), so
-// both destinations share one layout and element i of each is the same
-// (row, feature). Live rows are not distinguished: padding rows multiply
-// their staged zeros. Cooperative tensors live in the caller's frame.
-template <uint TM, uint TN, typename E, bool PAIRED>
-struct gemm_tensor {
-    typedef gemm_tile<TM, TN> tile;
-    static constant constexpr uint columns = PAIRED ? TN / 2u : TN;
-    static constant constexpr int32_t pitch = int32_t(gemm_lda) * (PAIRED ? 2 : 1);
-    typedef metal::extents<int32_t, gemm_k, TM> a_extents;
-    typedef metal::extents<int32_t, gemm_k, columns> b_extents;
-    typedef metal::tensor<threadgroup E, a_extents, metal::tensor_inline> a_tensor;
-    typedef metal::tensor<threadgroup half, b_extents, metal::tensor_inline> b_tensor;
-    typedef mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(TM, columns, gemm_k, false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        metal::execution_simdgroups<tile::threads / 32u>> operation;
-    typedef typename operation::template cooperative_tensor_destination_t<a_tensor, b_tensor, float> destination;
-
-    static destination zero() {
-        operation op;
-        destination acc = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
-        PROJECTION_UNROLL
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i)
-            if (acc.is_valid_element(i))
-                acc[i] = 0.0f;
-        return acc;
-    }
-
-    // B rows from `row` (0 or 1) at the tile's B row pitch.
-    static b_tensor weights(gemm_buffer<TM, TN, E> buffer, uint row) {
-        return b_tensor(buffer.b + row * gemm_lda, b_extents(), metal::array<int32_t, 2>{1, pitch});
-    }
-
-    static a_tensor activations(gemm_buffer<TM, TN, E> buffer) {
-        return a_tensor(buffer.a, a_extents(), metal::array<int32_t, 2>{1, int32_t(gemm_lda)});
-    }
-
-    template <typename F>
-    static void emit(thread const destination &acc, thread const destination &acc2, thread const F &f) {
-        PROJECTION_UNROLL
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                auto index = acc.get_multidimensional_index(i);
-                f(uint(index[1]), uint(index[0]), acc[i], PAIRED ? acc2[i] : 0.0f);
-            }
-        }
-    }
-};
-
-// A plain tile's step (one destination), and a paired tile's (one per stream).
-template <uint TM, uint TN, typename E, typename D>
-inline void gemm_step(gemm_buffer<TM, TN, E> buffer, thread D &acc) {
-    typedef gemm_tensor<TM, TN, E, false> T;
-    typename T::operation op;
-    auto a = T::activations(buffer);
-    auto b = T::weights(buffer, 0);
-    op.run(a, b, acc);
-}
-
-template <uint TM, uint TN, typename E, typename D>
-inline void gemm_step(gemm_buffer<TM, TN, E> buffer, thread D &gate, thread D &up) {
-    typedef gemm_tensor<TM, TN, E, true> T;
-    typename T::operation op;
-    auto a = T::activations(buffer);
-    auto g = T::weights(buffer, 0);
-    auto u = T::weights(buffer, 1);
-    op.run(a, g, gate);
-    op.run(a, u, up);
-}
-#endif
-
-// The K loop over one TM x TN tile, steps [step_begin, step_end): `U` is the
-// second weight of a paired tile (its rows interleave with W's) or the same
-// type for a plain tile; `gemm_step` multiplies each staged step into the
-// accumulators `acc`.
-template <typename W, typename U, bool PAIRED, uint TM, uint TN, typename In, typename... Acc>
-inline void gemm_accumulate(thread const In &in, thread const Weights<W> &w,
-    thread const Weights<U> &u, uint first, uint rows, uint m0, uint m_rows, uint k,
-    uint step_begin, uint step_end, threadgroup uchar *shared, uint sg, uint lane,
-    thread Acc &... acc) {
-    typedef gemm_tile<TM, TN> tile;
-    typedef typename In::activation::native E;
-    constexpr uint count = PAIRED ? TN / 2u : TN;
-    constexpr uint spacing = PAIRED ? 2u : 1u;
-    constexpr uint items = (count * gemm_halves + tile::threads - 1) / tile::threads;
-    uint thread_index = sg * 32u + lane;
-    gemm_buffer<TM, TN, E> buffer = gemm_buffer<TM, TN, E>::at(shared);
-    if (step_begin >= step_end)
-        return;
-    gemm_a_registers<tile::a_items> a_regs;
-    gemm_b_registers<W, items> w_regs;
-    gemm_b_registers<U, items> u_regs;
-    uint k0 = step_begin * gemm_k;
-    gemm_load_a<TM, tile::threads, tile::a_items>(in, m0, m_rows, k0, k, thread_index, a_regs);
-    gemm_load_b<W, tile::threads, items, gemm_runs<TM, PAIRED>()>(w, first, count, rows, k0, k, thread_index, true, w_regs);
-    if (PAIRED)
-        gemm_load_b<U, tile::threads, items, gemm_runs<TM, PAIRED>()>(u, first, count, rows, k0, k, thread_index, true, u_regs);
-    gemm_store_a<TM, tile::threads, tile::a_items>(a_regs, buffer.a, thread_index);
-    gemm_store_b<W, tile::threads, items>(w_regs, count, 0, spacing, buffer.b, thread_index);
-    if (PAIRED)
-        gemm_store_b<U, tile::threads, items>(u_regs, count, 1, spacing, buffer.b, thread_index);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint t = step_begin; t < step_end; ++t) {
-        bool more = t + 1 < step_end;
-        uint k1 = (t + 1) * gemm_k;
-        if (more) {
-            gemm_load_a<TM, tile::threads, tile::a_items>(in, m0, m_rows, k1, k, thread_index, a_regs);
-            gemm_load_b<W, tile::threads, items, gemm_runs<TM, PAIRED>()>(w, first, count, rows, k1, k, thread_index, false, w_regs);
-            if (PAIRED)
-                gemm_load_b<U, tile::threads, items, gemm_runs<TM, PAIRED>()>(u, first, count, rows, k1, k, thread_index, false, u_regs);
-        }
-        gemm_step(buffer, acc...);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (more) {
-            gemm_store_a<TM, tile::threads, tile::a_items>(a_regs, buffer.a, thread_index);
-            gemm_store_b<W, tile::threads, items>(w_regs, count, 0, spacing, buffer.b, thread_index);
-            if (PAIRED)
-                gemm_store_b<U, tile::threads, items>(u_regs, count, 1, spacing, buffer.b, thread_index);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
-// One tile's K steps [step_begin, step_end) on the device's matrix facility,
-// then `emit(m, n, first, second)` per output (gemm_fragment_engine::emit).
-// Rows at or past `live_rows` are known zero.
-template <typename W, typename U, bool PAIRED, uint TM, uint TN, typename In, typename F>
-inline void gemm_run(thread const In &in, thread const Weights<W> &w, thread const Weights<U> &u,
-    uint first, uint rows, uint m0, uint m_rows, uint k, uint step_begin, uint step_end, uint live_rows,
-    threadgroup uchar *shared, uint sg, uint lane, thread const F &emit) {
-    typedef typename In::activation::native E;
-#if SEISMIC_HAS_TENSOR_OPS
-    typedef gemm_tensor<TM, TN, E, PAIRED> T;
-    typename T::destination acc = T::zero();
-    if constexpr (PAIRED) {
-        typename T::destination acc2 = T::zero();
-        gemm_accumulate<W, U, PAIRED, TM, TN>(in, w, u, first, rows, m0, m_rows, k, step_begin, step_end,
-            shared, sg, lane, acc, acc2);
-        T::emit(acc, acc2, emit);
-    } else {
-        gemm_accumulate<W, U, PAIRED, TM, TN>(in, w, u, first, rows, m0, m_rows, k, step_begin, step_end,
-            shared, sg, lane, acc);
-        T::emit(acc, acc, emit);
-    }
-#else
-    typedef gemm_fragment_engine<TM, TN, E, PAIRED> Engine;
-    Engine engine;
-    Engine::zero(engine, sg, lane, m0, min(m_rows, live_rows));
-    gemm_accumulate<W, U, PAIRED, TM, TN>(in, w, u, first, rows, m0, m_rows, k, step_begin, step_end,
-        shared, sg, lane, engine);
-    Engine::emit(engine, emit);
-#endif
+template <uint TM, uint TN, typename E, typename B, bool PAIRED>
+inline void gemm_step(gemm_buffer<TM, TN, E, B> buffer, thread gemm_fragment_engine<TM, TN, E, PAIRED> &engine) {
+    gemm_multiply_live<TM, TN, E, B>(buffer, engine.at, engine.live, engine.acc);
 }
 
 // Emitters of a finished tile (tile row m, column or feature n, from m0 and
@@ -1405,6 +1517,22 @@ struct gemm_store {
     void operator()(uint m, uint n, float value, float) const {
         if (m0 + m < m_rows && first + n < rows)
             out.store(m0 + m, first + n, value);
+    }
+};
+
+template <typename Out>
+struct EpilogueRound<gemm_store<Out>> {
+    static constant constexpr bool CONDITIONAL = EpilogueRound<Out>::CONDITIONAL;
+    static bool is_unrounded(thread const gemm_store<Out> &s) { return EpilogueRound<Out>::is_unrounded(s.out); }
+    template <typename Inner>
+    static gemm_store<Inner> rewrap(Inner inner, thread const gemm_store<Out> &s) {
+        return gemm_store<Inner>{inner, s.m0, s.m_rows, s.first, s.rows};
+    }
+    static auto static_rounded(thread const gemm_store<Out> &s) {
+        return rewrap(EpilogueRound<Out>::static_rounded(s.out), s);
+    }
+    static auto unrounded(thread const gemm_store<Out> &s) {
+        return rewrap(EpilogueRound<Out>::unrounded(s.out), s);
     }
 };
 
@@ -1426,6 +1554,472 @@ struct gemm_store_part {
             own[ulong(m0 + m) * rows + first + n] = value;
     }
 };
+
+// Flushes up to 8 16-bit elements from SLM to device output `y` at `base`,
+// emitting a 16-byte vector store only when the destination pointer itself is
+// 16-byte aligned and all 8 columns are valid.
+template <typename A>
+inline void gemm_flush8(element::Out<A> y, ulong base, uint c, uint valid_cols,
+    threadgroup const ushort *slm_row) {
+    if (((reinterpret_cast<ulong>(y.stored(base)) & 15ul) == 0ul) && c + 8u <= valid_cols) {
+        y.put_raw8(base, *reinterpret_cast<threadgroup const uint4 *>(slm_row + c));
+    } else {
+        for (uint j = 0u; j < 8u && c + j < valid_cols; ++j)
+            y.put_raw(base + j, as_type<typename A::storage>(slm_row[c + j]));
+    }
+}
+
+// Trait for SLM-coalesced 16-byte epilogue stores in `gemm_tensor::emit`.
+// Enabled for contiguous 16-bit (BF16/F16) epilogues; all other epilogues fall
+// back to direct scalar `f(m, n, first, second)`.
+template <typename F>
+struct gemm_coalesce {
+    static constant constexpr bool enabled = false;
+};
+
+template <typename A>
+struct gemm_coalesce<gemm_store<Store<A>>> {
+    static constant constexpr bool enabled = (A::bytes == 2u);
+    static bool contiguous(thread const gemm_store<Store<A>> &f) { return f.out.stride1 == 1ul; }
+    static uint tile_rows(thread const gemm_store<Store<A>> &f) {
+        return f.m0 < f.m_rows ? (f.m_rows - f.m0) : 0u;
+    }
+    static uint tile_cols(thread const gemm_store<Store<A>> &f) {
+        return f.first < f.rows ? (f.rows - f.first) : 0u;
+    }
+    static ushort encode(thread const gemm_store<Store<A>> &, float value, float) {
+        return as_type<ushort>(A::store(value));
+    }
+    static void flush8(thread const gemm_store<Store<A>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        const ulong base = ulong(f.m0 + m) * f.out.stride0 + f.out.column + ulong(f.first + c);
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
+    }
+};
+
+template <typename A>
+struct gemm_coalesce<gemm_store<Activated<A>>> {
+    static constant constexpr bool enabled = (A::bytes == 2u);
+    static bool contiguous(thread const gemm_store<Activated<A>> &f) { return f.out.stride1 == 1ul; }
+    static uint tile_rows(thread const gemm_store<Activated<A>> &f) {
+        return f.m0 < f.m_rows ? (f.m_rows - f.m0) : 0u;
+    }
+    static uint tile_cols(thread const gemm_store<Activated<A>> &f) {
+        return f.first < f.rows ? (f.rows - f.first) : 0u;
+    }
+    static ushort encode(thread const gemm_store<Activated<A>> &f, float value, float) {
+        return as_type<ushort>(A::store(f.out.eval(value)));
+    }
+    static void flush8(thread const gemm_store<Activated<A>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        const ulong base = ulong(f.m0 + m) * f.out.stride0 + ulong(f.first + c);
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
+    }
+};
+
+template <typename Inner>
+struct gemm_coalesce<gemm_store<Scaled<Inner>>> {
+    typedef gemm_coalesce<gemm_store<Inner>> base_t;
+    static constant constexpr bool enabled = base_t::enabled;
+    static gemm_store<Inner> unwrap(thread const gemm_store<Scaled<Inner>> &f) {
+        return gemm_store<Inner>{f.out.out, f.m0, f.m_rows, f.first, f.rows};
+    }
+    static bool contiguous(thread const gemm_store<Scaled<Inner>> &f) { return base_t::contiguous(unwrap(f)); }
+    static uint tile_rows(thread const gemm_store<Scaled<Inner>> &f) { return base_t::tile_rows(unwrap(f)); }
+    static uint tile_cols(thread const gemm_store<Scaled<Inner>> &f) { return base_t::tile_cols(unwrap(f)); }
+    static ushort encode(thread const gemm_store<Scaled<Inner>> &f, float value, float second) {
+        return base_t::encode(unwrap(f), value * f.out.first, second);
+    }
+    static void flush8(thread const gemm_store<Scaled<Inner>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        base_t::flush8(unwrap(f), m, c, valid_cols, slm_row);
+    }
+};
+
+template <typename A>
+struct gemm_coalesce<gemm_store_pair<Glu<A>>> {
+    static constant constexpr bool enabled = (A::bytes == 2u);
+    static bool contiguous(thread const gemm_store_pair<Glu<A>> &f) { return f.out.stride1 == 1ul; }
+    static uint tile_rows(thread const gemm_store_pair<Glu<A>> &f) {
+        return f.m0 < f.m_rows ? (f.m_rows - f.m0) : 0u;
+    }
+    static uint tile_cols(thread const gemm_store_pair<Glu<A>> &f) {
+        return f.first < f.rows ? (f.rows - f.first) : 0u;
+    }
+    static ushort encode(thread const gemm_store_pair<Glu<A>> &f, float gate, float up) {
+        return as_type<ushort>(A::store(f.out.eval(gate, up)));
+    }
+    static void flush8(thread const gemm_store_pair<Glu<A>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        const ulong base = ulong(f.m0 + m) * f.out.stride0 + ulong(f.first + c);
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
+    }
+};
+
+template <typename A>
+struct gemm_coalesce<gemm_store_pair<SiluMul<A>>> {
+    static constant constexpr bool enabled = (A::bytes == 2u);
+    static bool contiguous(thread const gemm_store_pair<SiluMul<A>> &f) { return f.out.stride1 == 1ul; }
+    static uint tile_rows(thread const gemm_store_pair<SiluMul<A>> &f) {
+        return f.m0 < f.m_rows ? (f.m_rows - f.m0) : 0u;
+    }
+    static uint tile_cols(thread const gemm_store_pair<SiluMul<A>> &f) {
+        return f.first < f.rows ? (f.rows - f.first) : 0u;
+    }
+    static ushort encode(thread const gemm_store_pair<SiluMul<A>> &f, float gate, float up) {
+        return as_type<ushort>(A::store(f.out.eval(gate, up)));
+    }
+    static void flush8(thread const gemm_store_pair<SiluMul<A>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        const ulong base = ulong(f.m0 + m) * f.out.stride0 + ulong(f.first + c);
+        gemm_flush8(f.out.y, base, c, valid_cols, slm_row);
+    }
+};
+
+template <typename Inner>
+struct gemm_coalesce<gemm_store_pair<Scaled<Inner>>> {
+    typedef gemm_coalesce<gemm_store_pair<Inner>> base_t;
+    static constant constexpr bool enabled = base_t::enabled;
+    static gemm_store_pair<Inner> unwrap(thread const gemm_store_pair<Scaled<Inner>> &f) {
+        return gemm_store_pair<Inner>{f.out.out, f.m0, f.m_rows, f.first, f.rows};
+    }
+    static bool contiguous(thread const gemm_store_pair<Scaled<Inner>> &f) { return base_t::contiguous(unwrap(f)); }
+    static uint tile_rows(thread const gemm_store_pair<Scaled<Inner>> &f) { return base_t::tile_rows(unwrap(f)); }
+    static uint tile_cols(thread const gemm_store_pair<Scaled<Inner>> &f) { return base_t::tile_cols(unwrap(f)); }
+    static ushort encode(thread const gemm_store_pair<Scaled<Inner>> &f, float gate, float up) {
+        return base_t::encode(unwrap(f), gate * f.out.first, up * f.out.second);
+    }
+    static void flush8(thread const gemm_store_pair<Scaled<Inner>> &f, uint m, uint c, uint valid_cols,
+        threadgroup const ushort *slm_row) {
+        base_t::flush8(unwrap(f), m, c, valid_cols, slm_row);
+    }
+};
+
+#if SEISMIC_HAS_TENSOR_OPS
+// The tensor operation as GEMM accumulators: one `matmul2d(TM, TN, gemm_k)`
+// over all the tile's simdgroups multiplies the staged step (A rows and all
+// TN staged B weight rows at pitch gemm_lda) into a single cooperative F32
+// destination. For a paired tile, B holds `TN / 2` gate rows followed by
+// `TN / 2` up rows, so one `matmul2d` reads A once and accumulates both
+// streams into one cooperative tensor; `emit` pairs `(c, c + TN / 2)` in F32
+// through threadgroup memory before applying the paired epilogue.
+// Live rows are not distinguished: padding rows multiply their staged zeros.
+// Cooperative tensors live in the caller's frame.
+template <uint TM, uint TN, typename E, typename B, bool PAIRED>
+struct gemm_tensor {
+    typedef gemm_tile<TM, TN> tile;
+    static constant constexpr uint columns = PAIRED ? TN / 2u : TN;
+    static constant constexpr int32_t pitch = int32_t(gemm_lda);
+    typedef metal::extents<int32_t, gemm_k, TM> a_extents;
+    typedef metal::extents<int32_t, gemm_k, TN> b_extents;
+    typedef metal::tensor<threadgroup E, a_extents, metal::tensor_inline> a_tensor;
+    typedef metal::tensor<threadgroup B, b_extents, metal::tensor_inline> b_tensor;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(TM, TN, gemm_k, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        metal::execution_simdgroups<tile::threads / 32u>> operation;
+    typedef typename operation::template cooperative_tensor_destination_t<a_tensor, b_tensor, float> destination;
+
+    static destination zero() {
+        operation op;
+        destination acc = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+        PROJECTION_UNROLL
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i))
+                acc[i] = 0.0f;
+        return acc;
+    }
+
+    static b_tensor weights(gemm_buffer<TM, TN, E, B> buffer) {
+        return b_tensor(buffer.b, b_extents(), metal::array<int32_t, 2>{1, pitch});
+    }
+
+    static a_tensor activations(gemm_buffer<TM, TN, E, B> buffer) {
+        return a_tensor(buffer.a, a_extents(), metal::array<int32_t, 2>{1, int32_t(gemm_lda)});
+    }
+
+    template <typename F>
+    static void emit(thread const destination &acc, thread const F &f,
+        threadgroup uchar *shared, uint thread_index) {
+        if constexpr (PAIRED) {
+            constexpr uint half_n = TN / 2u;
+            if constexpr (gemm_coalesce<F>::enabled) {
+                if (gemm_coalesce<F>::contiguous(f)) {
+                    constexpr uint max_rows = tile::bytes / (TN * 4u + half_n * 2u);
+                    constexpr uint col_chunks = half_n / 8u;
+                    const uint valid_rows = min(TM, gemm_coalesce<F>::tile_rows(f));
+                    const uint valid_cols = min(half_n, gemm_coalesce<F>::tile_cols(f));
+                    threadgroup float *fslm = reinterpret_cast<threadgroup float *>(shared);
+                    threadgroup ushort *slm_out = reinterpret_cast<threadgroup ushort *>(fslm + max_rows * TN);
+                    for (uint row_lo = 0u; row_lo < valid_rows; row_lo += max_rows) {
+                        const uint row_hi = min(valid_rows, row_lo + max_rows);
+                        const uint pass_rows = row_hi - row_lo;
+                        PROJECTION_UNROLL
+                        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                            if (acc.is_valid_element(i)) {
+                                auto index = acc.get_multidimensional_index(i);
+                                const uint r = uint(index[1]);
+                                const uint c = uint(index[0]);
+                                if (r >= row_lo && r < row_hi)
+                                    fslm[(r - row_lo) * TN + c] = acc[i];
+                            }
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        const uint total_pairs = pass_rows * half_n;
+                        for (uint idx = thread_index; idx < total_pairs; idx += tile::threads) {
+                            const uint r = idx / half_n;
+                            const uint c = idx % half_n;
+                            if (c < valid_cols)
+                                slm_out[r * half_n + c] = gemm_coalesce<F>::encode(
+                                    f, fslm[r * TN + c], fslm[r * TN + half_n + c]);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        const uint total_chunks = pass_rows * col_chunks;
+                        for (uint chunk = thread_index; chunk < total_chunks; chunk += tile::threads) {
+                            const uint r = chunk / col_chunks;
+                            const uint c = (chunk % col_chunks) * 8u;
+                            if (c < valid_cols)
+                                gemm_coalesce<F>::flush8(f, row_lo + r, c, valid_cols, slm_out + r * half_n);
+                        }
+                        if (row_hi < valid_rows)
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    return;
+                }
+            }
+            constexpr uint max_rows = (tile::bytes / 4u) / TN;
+            threadgroup float *fslm = reinterpret_cast<threadgroup float *>(shared);
+            for (uint row_lo = 0u; row_lo < TM; row_lo += max_rows) {
+                const uint row_hi = min(TM, row_lo + max_rows);
+                const uint pass_rows = row_hi - row_lo;
+                PROJECTION_UNROLL
+                for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                    if (acc.is_valid_element(i)) {
+                        auto index = acc.get_multidimensional_index(i);
+                        const uint r = uint(index[1]);
+                        const uint c = uint(index[0]);
+                        if (r >= row_lo && r < row_hi)
+                            fslm[(r - row_lo) * TN + c] = acc[i];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint total_pairs = pass_rows * half_n;
+                for (uint idx = thread_index; idx < total_pairs; idx += tile::threads) {
+                    const uint r = idx / half_n;
+                    const uint c = idx % half_n;
+                    f(row_lo + r, c, fslm[r * TN + c], fslm[r * TN + half_n + c]);
+                }
+                if (row_hi < TM)
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            return;
+        }
+        if constexpr (gemm_coalesce<F>::enabled) {
+            if (gemm_coalesce<F>::contiguous(f)) {
+                constexpr uint max_rows = (tile::bytes / 2u) / columns;
+                constexpr uint col_chunks = columns / 8u;
+                const uint valid_rows = min(TM, gemm_coalesce<F>::tile_rows(f));
+                const uint valid_cols = min(columns, gemm_coalesce<F>::tile_cols(f));
+                threadgroup ushort *slm = reinterpret_cast<threadgroup ushort *>(shared);
+                for (uint row_lo = 0u; row_lo < valid_rows; row_lo += max_rows) {
+                    const uint row_hi = min(valid_rows, row_lo + max_rows);
+                    const uint pass_rows = row_hi - row_lo;
+                    PROJECTION_UNROLL
+                    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                        if (acc.is_valid_element(i)) {
+                            auto index = acc.get_multidimensional_index(i);
+                            const uint r = uint(index[1]);
+                            const uint c = uint(index[0]);
+                            if (r >= row_lo && r < row_hi && c < valid_cols)
+                                slm[(r - row_lo) * columns + c] =
+                                    gemm_coalesce<F>::encode(f, acc[i], 0.0f);
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint total_chunks = pass_rows * col_chunks;
+                    for (uint chunk = thread_index; chunk < total_chunks; chunk += tile::threads) {
+                        const uint r = chunk / col_chunks;
+                        const uint c = (chunk % col_chunks) * 8u;
+                        if (c < valid_cols)
+                            gemm_coalesce<F>::flush8(f, row_lo + r, c, valid_cols, slm + r * columns);
+                    }
+                    if (row_hi < valid_rows)
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                return;
+            }
+        }
+        PROJECTION_UNROLL
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto index = acc.get_multidimensional_index(i);
+                f(uint(index[1]), uint(index[0]), acc[i], 0.0f);
+            }
+        }
+    }
+};
+
+// One tile step (plain or fused paired): one `matmul2d(TM, TN, gemm_k)` into `acc`.
+template <uint TM, uint TN, typename E, typename B, typename D>
+inline void gemm_step(gemm_buffer<TM, TN, E, B> buffer, thread D &acc) {
+    typedef gemm_tensor<TM, TN, E, B, false> T;
+    typename T::operation op;
+    auto a = T::activations(buffer);
+    auto b = T::weights(buffer);
+    op.run(a, b, acc);
+}
+#endif
+
+// B-operand staging state for `gemm_accumulate`: collapses to one row table and
+// one register bank when `W` and `U` share a format (`SAME == true`), and keeps
+// separate `W`/`U` tables and register banks only for heterogeneous paired weights.
+template <typename W, typename U, bool PAIRED, uint TM, uint COUNT, uint B_THREADS,
+    bool SAME = metal::is_same<W, U>::value>
+struct gemm_b_stage;
+
+template <typename W, typename U, bool PAIRED, uint TM, uint COUNT, uint B_THREADS>
+struct gemm_b_stage<W, U, PAIRED, TM, COUNT, B_THREADS, true> {
+    static constant constexpr uint items = gemm_b_items<W, B_THREADS>(COUNT);
+    Weights<W> bw;
+    uint b_row0;
+    gemm_b_rows<W, B_THREADS, items> rows;
+    gemm_b_registers<W, items> regs;
+
+    static gemm_b_stage prepare(thread const Weights<W> &w, thread const Weights<U> &u, uint first, uint n_rows,
+        bool is_u, uint u_row0, uint b_tid) {
+        gemm_b_stage st;
+        st.bw = is_u ? u : w;
+        st.b_row0 = is_u ? u_row0 : 0u;
+        st.rows = gemm_b_rows<W, B_THREADS, items>::prepare(st.bw, first, COUNT, n_rows, b_tid);
+        return st;
+    }
+    void load(uint k0, uint k, uint b_tid, bool fresh) thread {
+        gemm_load_b<W, B_THREADS, items, gemm_runs<TM, PAIRED>()>(bw, rows, k0, k, b_tid, fresh, regs);
+    }
+    template <typename B>
+    void store(uint spacing, threadgroup B *b, uint b_tid) const thread {
+        gemm_store_b<W, B_THREADS, items>(regs, COUNT, b_row0, spacing, b, b_tid);
+    }
+};
+
+template <typename W, typename U, bool PAIRED, uint TM, uint COUNT, uint B_THREADS>
+struct gemm_b_stage<W, U, PAIRED, TM, COUNT, B_THREADS, false> {
+    static constant constexpr uint w_items = gemm_b_items<W, B_THREADS>(COUNT);
+    static constant constexpr uint u_items = gemm_b_items<U, B_THREADS>(COUNT);
+    Weights<W> w;
+    Weights<U> u;
+    bool is_u;
+    uint u_row0;
+    gemm_b_rows<W, B_THREADS, w_items> w_rows;
+    gemm_b_rows<U, B_THREADS, u_items> u_rows;
+    gemm_b_registers<W, w_items> w_regs;
+    gemm_b_registers<U, u_items> u_regs;
+
+    static gemm_b_stage prepare(thread const Weights<W> &w_, thread const Weights<U> &u_, uint first, uint n_rows,
+        bool is_u_, uint u_row0_, uint b_tid) {
+        gemm_b_stage st;
+        st.w = w_;
+        st.u = u_;
+        st.is_u = is_u_;
+        st.u_row0 = u_row0_;
+        st.w_rows = !is_u_ ? gemm_b_rows<W, B_THREADS, w_items>::prepare(w_, first, COUNT, n_rows, b_tid)
+                           : gemm_b_rows<W, B_THREADS, w_items>{};
+        st.u_rows = is_u_ ? gemm_b_rows<U, B_THREADS, u_items>::prepare(u_, first, COUNT, n_rows, b_tid)
+                          : gemm_b_rows<U, B_THREADS, u_items>{};
+        return st;
+    }
+    void load(uint k0, uint k, uint b_tid, bool fresh) thread {
+        if (!is_u)
+            gemm_load_b<W, B_THREADS, w_items, gemm_runs<TM, PAIRED>()>(w, w_rows, k0, k, b_tid, fresh, w_regs);
+        else
+            gemm_load_b<U, B_THREADS, u_items, gemm_runs<TM, PAIRED>()>(u, u_rows, k0, k, b_tid, fresh, u_regs);
+    }
+    template <typename B>
+    void store(uint spacing, threadgroup B *b, uint b_tid) const thread {
+        if (!is_u)
+            gemm_store_b<W, B_THREADS, w_items>(w_regs, COUNT, 0u, spacing, b, b_tid);
+        else
+            gemm_store_b<U, B_THREADS, u_items>(u_regs, COUNT, u_row0, spacing, b, b_tid);
+    }
+};
+
+// The K loop over one TM x TN tile, steps [step_begin, step_end): `U` is the
+// second weight of a paired tile (its rows interleave with W's) or the same
+// type for a plain tile; `gemm_step` multiplies each staged step into the
+// accumulators `acc`.
+template <typename W, typename U, bool PAIRED, uint TM, uint TN, typename In, typename... Acc>
+inline void gemm_accumulate(thread const In &in, thread const Weights<W> &w,
+    thread const Weights<U> &u, uint first, uint rows, uint m0, uint m_rows, uint k,
+    uint step_begin, uint step_end, threadgroup uchar *shared, uint sg, uint lane,
+    thread Acc &... acc) {
+    typedef gemm_tile<TM, TN> tile;
+    typedef typename In::activation::native E;
+    typedef typename gemm_b_element<E, W, U, PAIRED>::type B;
+    constexpr uint count = PAIRED ? TN / 2u : TN;
+#if SEISMIC_HAS_TENSOR_OPS
+    constexpr uint spacing = 1u;
+    constexpr uint u_row0 = count;
+#else
+    constexpr uint spacing = PAIRED ? 2u : 1u;
+    constexpr uint u_row0 = 1u;
+#endif
+    constexpr uint b_threads = PAIRED ? tile::threads / 2u : tile::threads;
+    uint thread_index = sg * 32u + lane;
+    const bool is_u = PAIRED && (thread_index >= b_threads);
+    const uint b_tid = is_u ? (thread_index - b_threads) : thread_index;
+    gemm_buffer<TM, TN, E, B> buffer = gemm_buffer<TM, TN, E, B>::at(shared);
+    if (step_begin >= step_end)
+        return;
+    const auto a_rows = gemm_a_rows<TM, tile::threads, tile::a_items, In>::prepare(in, m0, m_rows, thread_index);
+    gemm_a_registers<tile::a_items> a_regs;
+    auto b_stage = gemm_b_stage<W, U, PAIRED, TM, count, b_threads>::prepare(w, u, first, rows, is_u, u_row0, b_tid);
+    uint k0 = step_begin * gemm_k;
+    gemm_load_a<TM, tile::threads, tile::a_items>(in, a_rows, k0, k, thread_index, a_regs);
+    b_stage.load(k0, k, b_tid, true);
+    gemm_store_a<TM, tile::threads, tile::a_items>(a_regs, buffer.a, thread_index);
+    b_stage.store(spacing, buffer.b, b_tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = step_begin; t < step_end; ++t) {
+        bool more = t + 1 < step_end;
+        uint k1 = (t + 1) * gemm_k;
+        if (more) {
+            gemm_load_a<TM, tile::threads, tile::a_items>(in, a_rows, k1, k, thread_index, a_regs);
+            b_stage.load(k1, k, b_tid, false);
+        }
+        gemm_step(buffer, acc...);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (more) {
+            gemm_store_a<TM, tile::threads, tile::a_items>(a_regs, buffer.a, thread_index);
+            b_stage.store(spacing, buffer.b, b_tid);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// One tile's K steps [step_begin, step_end) on the device's matrix facility,
+// then `emit(m, n, first, second)` per output (gemm_fragment_engine::emit).
+// Rows at or past `live_rows` are known zero.
+template <typename W, typename U, bool PAIRED, uint TM, uint TN, typename In, typename F>
+inline void gemm_run(thread const In &in, thread const Weights<W> &w, thread const Weights<U> &u,
+    uint first, uint rows, uint m0, uint m_rows, uint k, uint step_begin, uint step_end, uint live_rows,
+    threadgroup uchar *shared, uint sg, uint lane, thread const F &emit) {
+    typedef typename In::activation::native E;
+    typedef typename gemm_b_element<E, W, U, PAIRED>::type B;
+#if SEISMIC_HAS_TENSOR_OPS
+    typedef gemm_tensor<TM, TN, E, B, PAIRED> T;
+    typename T::destination acc = T::zero();
+    gemm_accumulate<W, U, PAIRED, TM, TN>(in, w, u, first, rows, m0, m_rows, k, step_begin, step_end,
+        shared, sg, lane, acc);
+    with_static_round(emit, [&](auto resolved) { T::emit(acc, resolved, shared, sg * 32u + lane); });
+#else
+    typedef gemm_fragment_engine<TM, TN, E, PAIRED> Engine;
+    Engine engine;
+    Engine::zero(engine, sg, lane, m0, min(m_rows, live_rows));
+    gemm_accumulate<W, U, PAIRED, TM, TN>(in, w, u, first, rows, m0, m_rows, k, step_begin, step_end,
+        shared, sg, lane, engine);
+    with_static_round(emit, [&](auto resolved) { Engine::emit(engine, resolved); });
+#endif
+}
 
 // One GEMM tile of a plain (unpaired) projection: output rows tm * TM .. of
 // the activations, weight rows tn * TN .. of `w`. Rows at or past `live_rows`
@@ -1463,7 +2057,7 @@ inline void gemm_reduce(thread const Out &out, device const float *partials, uin
     float total = 0.0f;
     for (uint part = 0; part < split; ++part)
         total += partials[ulong(part) * m_rows * rows + index];
-    out.store(index / rows, index % rows, total);
+    with_static_round(out, [&](auto resolved) { resolved.store(index / rows, index % rows, total); });
 }
 
 // One GEMM tile of a paired projection: TN / 2 features of gate and up, the
@@ -1477,6 +2071,31 @@ inline void gemm_paired(thread const In &in, thread const Out &out, thread const
         live_rows, shared, sg, lane, gemm_store_pair<Out>{out, m0, m_rows, first, rows});
 }
 
+// A 32-row tile of 128 weight rows (64 features of a pair) as two staged
+// 32 x 64 tiles, tile column tn of that width: the default form's results
+// in a threadgroup of the 32-row int8 and packed tiles' grid (the tile of
+// rows that share their weights only 32 at a time, a grouped expert
+// block's), the second tile past `rows` absent.
+template <typename W, typename In, typename Out>
+inline void gemm_halves(thread const In &in, thread const Out &out, thread const Weights<W> &w, uint m_rows,
+    uint rows, uint k, uint tm, uint tn, threadgroup uchar *shared, uint sg, uint lane) {
+    PROJECTION_UNROLL
+    for (uint h = 0; h < 2; ++h) {
+        if ((2u * tn + h) * 64u < rows)
+            gemm<W, 32, 64>(in, out, w, m_rows, rows, k, tm, 2u * tn + h, shared, sg, lane);
+    }
+}
+template <typename G, typename U, typename In, typename Out>
+inline void gemm_paired_halves(thread const In &in, thread const Out &out, thread const Weights<G> &gate,
+    thread const Weights<U> &up, uint m_rows, uint rows, uint k, uint tm, uint tn, threadgroup uchar *shared,
+    uint sg, uint lane) {
+    PROJECTION_UNROLL
+    for (uint h = 0; h < 2; ++h) {
+        if ((2u * tn + h) * 32u < rows)
+            gemm_paired<G, U, 32, 64>(in, out, gate, up, m_rows, rows, k, tm, 2u * tn + h, shared, sg, lane);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tall GEMM (M > 64, the TALL form).
 //
@@ -1488,14 +2107,17 @@ inline void gemm_paired(thread const In &in, thread const Out &out, thread const
 // take their activations straight from device memory. The staged tile above
 // decodes every weight once per TM <= 128 rows and stages the activations too.
 //
-// K is a multiple of KS (the entries admit the form for K % 128 == 0), so
-// every stage is whole. Products accumulate in F32 in K order per output,
-// as in the staged tile.
+// K is a multiple of KS (the entries admit the form for K % 64 == 0, requiring
+// KS == 64 unless K % 128 == 0), so every stage is whole. Products accumulate
+// in F32 in K order per output, as in the staged tile.
 //
 // The activations are a `Tall` operand: with tensor operations the plain
 // row-major operand itself, read as a device tensor; on simdgroup matrices a
 // fragment-ordered copy (`Fragments`), written by the entry's pre-pass
 // (`TallOrder` in `device_normalize`) or by `tall_relayout` from a plain input.
+// Rows a prologue gathers (any input but plain rows in order: a grouped
+// expert block's) are read through the copy `tall_relayout` writes on either
+// facility, row-major with tensor operations.
 constant constexpr uint tall_n = 32;
 
 // Threadgroup storage of one tall threadgroup staging KS columns, as
@@ -1546,9 +2168,36 @@ inline Tall<A> tall_operand(Plain<A, AllRows> rows, device const uchar *) {
     return rows;
 }
 
-// The relayout pass of a plain operand: nothing, the tensor reads it in place.
+// Gathered rows: their row-major copy.
 template <typename In>
-inline void tall_relayout(thread const In &, device uchar *, uint, uint, uint) {}
+inline Tall<typename In::activation> tall_operand(In rows, device const uchar *copy) {
+    return {copy, rows.columns, 1, rows.columns, {}};
+}
+
+// The relayout pass of a plain operand: nothing, the tensor reads it in place.
+template <typename A>
+inline void tall_relayout(thread const Plain<A, AllRows> &, device uchar *, uint, uint, uint) {}
+
+// The relayout pass of gathered rows, over the items of the fragment-ordered
+// one (`ceil(m_rows / 64) * columns`): item = (64-row tile, 32-column span,
+// lane), a thread copying the span of the tile's rows 2 lane and 2 lane + 1
+// that lie below `m_rows`.
+template <typename In>
+inline void tall_relayout(thread const In &in, device uchar *x, uint m_rows, uint columns, uint item) {
+    uint lane = item % 32u, span = item / 32u;
+    uint spans = columns / 32u;
+    uint t = span / spans, k0 = 32u * (span % spans);
+    PROJECTION_UNROLL
+    for (uint r = 0; r < 2; ++r) {
+        uint m = 64u * t + 2u * lane + r;
+        if (m >= m_rows)
+            continue;
+        device uint *to = reinterpret_cast<device uint *>(x) + (ulong(m) * columns + k0) / 2u;
+        PROJECTION_UNROLL
+        for (uint w = 0; w < 16; ++w)
+            to[w] = in.words2(m, k0 + 2u * w, m_rows);
+    }
+}
 
 // The staged weights of two stages: tile row r of buffer `slot` holds its KS
 // columns in order. Tile rows are weight rows first .. (plain), or 16 gate
@@ -1564,6 +2213,33 @@ struct gemm_tall_stage {
 template <typename X, uint KS>
 inline void gemm_tall_stage_item(thread const Weights<X> &x, uint n, uint group, uint within, bool fresh,
     thread typename packets::Block<X>::state &run, threadgroup half *row) {
+    if constexpr (packets::HalfPacket<X>::supported) {
+        const auto located = x.locate(n);
+        PROJECTION_UNROLL
+        for (uint i = 0; i < KS / 32u; ++i) {
+            uint p = group * (KS / 32u) + i;
+            const auto hp = packets::HalfPacket<X>::load(located, p, within);
+            threadgroup half4 *to = reinterpret_cast<threadgroup half4 *>(row + 32u * i + 16u * within);
+            if constexpr (packets::HalfPacket<X>::direct_half) {
+                PROJECTION_UNROLL
+                for (uint s = 0; s < 2u; ++s) {
+                    half4 lo, hi;
+                    packets::HalfPacket<X>::values_half4(hp, s, lo, hi);
+                    to[2u * s] = lo;
+                    to[2u * s + 1u] = hi;
+                }
+            } else {
+                PROJECTION_UNROLL
+                for (uint s = 0; s < 2u; ++s) {
+                    float4 even, odd;
+                    packets::HalfPacket<X>::values(hp, s, even, odd);
+                    to[2u * s] = half4(half(even.x), half(odd.x), half(even.y), half(odd.y));
+                    to[2u * s + 1u] = half4(half(even.z), half(odd.z), half(even.w), half(odd.w));
+                }
+            }
+        }
+        return;
+    }
     PROJECTION_UNROLL
     for (uint i = 0; i < KS / 32u; ++i) {
         uint p = group * (KS / 32u) + i;
@@ -1687,15 +2363,15 @@ using Tall = Fragments<A>;
 template <typename A>
 using TallOrder = Fragments<A>;
 
-template <typename A>
-inline Tall<A> tall_operand(Plain<A, AllRows> rows, device const uchar *fragments) {
+template <typename In>
+inline Tall<typename In::activation> tall_operand(In rows, device const uchar *fragments) {
     return {fragments, rows.columns};
 }
 
-// The relayout pass of a plain operand: item = (64-row tile, 32-column span,
-// lane). A thread gathers its lane's pairs of the span's four blocks from
-// the tile's rows (zero past the operand's last row) and stores each block's
-// as two uint4.
+// The relayout pass of plain or gathered rows: item = (64-row tile, 32-column
+// span, lane). A thread gathers its lane's pairs of the span's four blocks
+// from the tile's rows (zero past the operand's last row) and stores each
+// block's as two uint4.
 template <typename In>
 inline void tall_relayout(thread const In &in, device uchar *x, uint m_rows, uint columns, uint item) {
     uint lane = item % 32u, span = item / 32u;
@@ -1833,20 +2509,22 @@ inline void gemm_tall_run(thread const In &in, thread const Weights<W> &w, threa
     }
     if (!live)
         return;
-    PROJECTION_UNROLL
-    for (uint i = 0; i < TI; ++i) {
+    with_static_round(emit, [&](auto resolved) {
         PROJECTION_UNROLL
-        for (uint j = 0; j < TJ; ++j) {
-            float2 c = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
-            uint m = local * 64u + 8u * i + at.y, n = 16u * side + 8u * j + at.x;
-            if (PAIRED) {
-                emit(m, n / 2u, c.x, c.y);
-            } else {
-                emit(m, n, c.x, 0.0f);
-                emit(m, n + 1u, c.y, 0.0f);
+        for (uint i = 0; i < TI; ++i) {
+            PROJECTION_UNROLL
+            for (uint j = 0; j < TJ; ++j) {
+                float2 c = reinterpret_cast<thread float2 &>(acc[i][j].thread_elements());
+                uint m = local * 64u + 8u * i + at.y, n = 16u * side + 8u * j + at.x;
+                if (PAIRED) {
+                    resolved(m, n / 2u, c.x, c.y);
+                } else {
+                    resolved(m, n, c.x, 0.0f);
+                    resolved(m, n + 1u, c.y, 0.0f);
+                }
             }
         }
-    }
+    });
 }
 #endif
 
@@ -1871,7 +2549,7 @@ inline void gemm_tall_paired(thread const In &in, thread const Out &out, thread 
 }
 
 // ---------------------------------------------------------------------------
-// Batched GEMV on the matrix units (BATCH_FROM <= M <= 16).
+// Batched GEMV on the matrix units (M above VERIFY_ROWS up to 16).
 //
 // C^T = W X^T per block of 8 weight rows, in F32: the A fragment holds 8
 // weight rows by 8 columns, each lane decoding its two values (lane (y, x)
@@ -1889,15 +2567,54 @@ inline void gemm_tall_paired(thread const In &in, thread const Out &out, thread 
 // activations in chunks
 // of `gemv_batch_chunk<NB>` columns, and each lane loads its next packet while
 // the current one multiplies. A batched GEMV launch declares
-//   shared_bytes (16640)
+//   shared_bytes (15488)
 // (8 * NB staged rows of `gemv_batch_chunk<NB> + 4` floats; a chunk is a
-// whole number of packets: 512 columns for NB = 1, 256 for NB = 2).
+// whole number of packets: 480 columns for NB = 1, 224 for NB = 2, leaving
+// headroom below 16 KiB for static threadgroup state so two threadgroups fit
+// per core).
 
-constant constexpr uint gemv_batch_shared_bytes = 16640;
-template <uint NB>
+constant constexpr uint gemv_batch_shared_bytes = 15488;
+template <uint NB, typename T = float>
 constexpr uint gemv_batch_chunk() {
-    return (gemv_batch_shared_bytes / (32u * NB) - 4u) / 32u * 32u;
+    constexpr uint pad = (sizeof(T) == 2u) ? 8u : 4u;
+    return (gemv_batch_shared_bytes / (8u * NB * uint(sizeof(T))) - pad) / 32u * 32u;
 }
+
+// Narrow 16-bit operand admission shared by `gemv_batch_body` (Metal 3.1+
+// `simdgroup_matrix<bfloat/half, 8, 8>`) and `gemv_batch_tensor` (Metal 4
+// `matmul2d`): every admitted weight reconstructs bit-exactly into the 16-bit
+// matrix operand (`float(T(w)) == w`), so `Form::F32` holds by construction:
+//   - Dense F16 weights (both when paired) use `half` under `half` activations.
+//   - Dense BF16 weights and unbiased MXFP4 (`SEISMIC_CODEBOOK_MXFP4`, <= 2
+//     significant bits) with UE4M3 (<= 4 sig bits, product <= 6 sig bits) or
+//     E8M0 (1 sig bit, min nonzero 2^-128 exact in bfloat subnormals) direct
+//     scales use `bfloat` (8 sig bits, full F32 exponent range) under `bfloat`
+//     activations.
+//   - All F16/F32/hierarchical-scaled quantized packets (whose `scale * code`
+//     exceeds BF16's 7-bit mantissa), dense F32, progressive views, and mixed
+//     F16/BF16 combinations stay on exact F32 `simdgroup_float8x8`.
+template <typename W>
+struct gemv_batch_is_f16 {
+    static constant constexpr bool value = false;
+};
+template <>
+struct gemv_batch_is_f16<packets::Dense<element::F16>> {
+    static constant constexpr bool value = true;
+};
+
+template <typename E, typename W, typename U, bool PAIRED>
+struct gemv_batch_operand {
+    static constant constexpr bool all_f16 =
+        metal::is_same<E, half>::value
+        && gemv_batch_is_f16<W>::value
+        && (!PAIRED || gemv_batch_is_f16<U>::value);
+    static constant constexpr bool use_bfloat =
+        metal::is_same<E, bfloat>::value
+        && packets::bf16_exact<W>::value
+        && (!PAIRED || packets::bf16_exact<U>::value);
+    typedef typename metal::conditional<use_bfloat, bfloat,
+        typename metal::conditional<all_f16, half, float>::type>::type type;
+};
 
 // Weight rows of one batched GEMV threadgroup.
 template <uint SG, uint R>
@@ -1928,8 +2645,9 @@ struct gemv_batch_rows {
 // planes once per run instead of once per packet.
 template <typename W>
 inline typename W::packet gemv_batch_load(thread const Weights<W> &w,
-    thread const typename Weights<W>::located &at, uint p, thread typename packets::Block<W>::state &run) {
-    if (p % packets::Block<W>::packets == 0u)
+    thread const typename Weights<W>::located &at, uint p, thread typename packets::Block<W>::state &run,
+    bool fresh = false) {
+    if (fresh || p % packets::Block<W>::packets == 0u)
         run = w.run(at, p);
     return w.packet(at, p, run);
 }
@@ -1949,6 +2667,17 @@ struct gemv_batch_quarters {
     static constant constexpr bool value = false;
 };
 
+// Whether packets W are projected at the GEMV's rows by a recipe of their own
+// (`gemv_recipe_rows`) rather than the row mapping: a view whose products
+// must equal another kernel's bit for bit names that kernel's recipe,
+// `decode(packet)` (its codes, decoded once for every row) and
+// `dot(packet, codes, even, odd)` (a row's products with one packet's
+// activations, by quarter). None by default.
+template <typename W>
+struct gemv_recipe {
+    static constant constexpr bool value = false;
+};
+
 // Where the staging places packet column c (0..31) of a batched GEMV:
 // matrix step s's eight contracted columns are staged consecutively, so its
 // step c / 8 in step order, and the transposed quarter order
@@ -1958,20 +2687,57 @@ constexpr uint gemv_batch_column(uint c) {
     return QUARTERS ? 8u * ((c % 8u) / 2u) + 2u * (c / 8u) + c % 2u : c;
 }
 
-// Accumulate one packet of this lane's weight row into `acc`: the decoded
-// F32 values times the staged steps `x`.
-template <typename W, uint NB>
-inline void gemv_batch_packet(thread simdgroup_float8x8 (&acc)[NB], thread const typename W::packet &a,
-    thread const simdgroup_float8x8 (&x)[4][NB], uint pair_index) {
-    float4 even, odd;
-    if (gemv_batch_quarters<W>::value)
-        W::values(a, pair_index, even, odd);
+// Accumulate one 32-column packet of this lane's weight rows into `acc` (and
+// `acc2` when PAIRED), streaming each 8x8 activation tile `x` from threadgroup
+// staging one (step, bb) at a time so NB=2 never spills `x[4][NB]` to stack.
+template <typename T, typename W, typename U, bool PAIRED, uint R, uint NB>
+inline void gemv_batch_step(thread simdgroup_float8x8 (&acc)[R][NB],
+    thread simdgroup_float8x8 (&acc2)[PAIRED ? R : 1][PAIRED ? NB : 1],
+    thread const typename W::packet (&a)[R], thread const typename U::packet (&b)[PAIRED ? R : 1],
+    threadgroup const T *packet_staged, uint pitch, uint pair_index) {
+    float4 a_even[R], a_odd[R];
+    float4 b_even[PAIRED ? R : 1], b_odd[PAIRED ? R : 1];
+    if constexpr (gemv_batch_quarters<W>::value) {
+        for (uint r = 0; r < R; ++r)
+            W::values(a[r], pair_index, a_even[r], a_odd[r]);
+        if constexpr (PAIRED) {
+            for (uint r = 0; r < R; ++r)
+                U::values(b[r], pair_index, b_even[r], b_odd[r]);
+        }
+    }
+    simdgroup_matrix<T, 8, 8> x[NB];
+    for (uint bb = 0; bb < NB; ++bb)
+        simdgroup_load(x[bb], packet_staged + 8u * bb * pitch, pitch, ulong2(0, 0), true);
     for (uint step = 0; step < 4; ++step) {
-        simdgroup_float8x8 weights;
-        reinterpret_cast<thread float2 &>(weights.thread_elements())
-            = gemv_batch_quarters<W>::value ? float2(even[step], odd[step]) : W::pair_values(a, step, pair_index);
-        for (uint b = 0; b < NB; ++b)
-            simdgroup_multiply_accumulate(acc[b], weights, x[step][b], acc[b]);
+        simdgroup_matrix<T, 8, 8> wa[R];
+        simdgroup_matrix<T, 8, 8> wb[PAIRED ? R : 1];
+        for (uint r = 0; r < R; ++r) {
+            const float2 pv = gemv_batch_quarters<W>::value ? float2(a_even[r][step], a_odd[r][step])
+                                                            : W::pair_values(a[r], step, pair_index);
+            reinterpret_cast<thread vec<T, 2> &>(wa[r].thread_elements()) = vec<T, 2>(T(pv.x), T(pv.y));
+            if constexpr (PAIRED) {
+                const float2 pv2 = gemv_batch_quarters<U>::value ? float2(b_even[r][step], b_odd[r][step])
+                                                                 : U::pair_values(b[r], step, pair_index);
+                reinterpret_cast<thread vec<T, 2> &>(wb[r].thread_elements()) = vec<T, 2>(T(pv2.x), T(pv2.y));
+            }
+        }
+        simdgroup_matrix<T, 8, 8> x_next[NB];
+        if (step + 1u < 4u) {
+            for (uint bb = 0; bb < NB; ++bb)
+                simdgroup_load(x_next[bb], packet_staged + 8u * bb * pitch + 8u * (step + 1u), pitch,
+                    ulong2(0, 0), true);
+        }
+        for (uint r = 0; r < R; ++r) {
+            for (uint bb = 0; bb < NB; ++bb) {
+                simdgroup_multiply_accumulate(acc[r][bb], wa[r], x[bb], acc[r][bb]);
+                if constexpr (PAIRED)
+                    simdgroup_multiply_accumulate(acc2[r][bb], wb[r], x[bb], acc2[r][bb]);
+            }
+        }
+        if (step + 1u < 4u) {
+            for (uint bb = 0; bb < NB; ++bb)
+                x[bb] = x_next[bb];
+        }
     }
 }
 
@@ -1985,14 +2751,17 @@ template <>
 struct gemv_batch_emit<false> {
     template <bool PAIRED, uint R, uint NB, typename Out>
     static void run(thread const Out &out, thread simdgroup_float8x8 (&acc)[R][NB],
-        thread simdgroup_float8x8 (&acc2)[R][NB], uint m_rows, uint rows, gemv_batch_rows map, ushort2 at) {
+        thread simdgroup_float8x8 (&acc2)[PAIRED ? R : 1][PAIRED ? NB : 1], uint m_rows, uint rows,
+        gemv_batch_rows map, ushort2 at) {
         for (uint r = 0; r < R; ++r) {
             uint n = map.at(r, at.y);
             if (n >= rows)
                 continue;
             for (uint bb = 0; bb < NB; ++bb) {
                 float2 c = reinterpret_cast<thread float2 &>(acc[r][bb].thread_elements());
-                float2 c2 = reinterpret_cast<thread float2 &>(acc2[r][bb].thread_elements());
+                float2 c2 = float2(0.0f);
+                if constexpr (PAIRED)
+                    c2 = reinterpret_cast<thread float2 &>(acc2[r][bb].thread_elements());
                 uint m = 8u * bb + at.x;
                 if (m < m_rows)
                     emit<PAIRED>::run(out, m, n, c.x, c2.x);
@@ -2006,7 +2775,8 @@ template <>
 struct gemv_batch_emit<true> {
     template <bool PAIRED, uint R, uint NB, typename Out>
     static void run(thread const Out &out, thread simdgroup_float8x8 (&acc)[R][NB],
-        thread simdgroup_float8x8 (&)[R][NB], uint m_rows, uint rows, gemv_batch_rows map, ushort2 at) {
+        thread simdgroup_float8x8 (&)[PAIRED ? R : 1][PAIRED ? NB : 1], uint m_rows, uint rows,
+        gemv_batch_rows map, ushort2 at) {
         static_assert(!PAIRED, "a column epilogue is plain");
         for (uint r = 0; r < R; ++r) {
             float column[8 * NB];
@@ -2035,13 +2805,14 @@ struct gemv_batch_emit<true> {
 template <typename W, typename U, bool PAIRED, uint R, uint NB, bool COLUMNS = false, typename In, typename Out>
 inline void gemv_batch_body(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
-    uint simdgroups, uint sg, uint lane) {
-    constexpr uint chunk = gemv_batch_chunk<NB>();
-    constexpr uint pitch = chunk + 4u;
+    uint simdgroups, uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
+    typedef typename gemv_batch_operand<typename In::activation::native, W, U, PAIRED>::type T;
+    constexpr uint chunk = gemv_batch_chunk<NB, T>();
+    constexpr uint pitch = chunk + ((sizeof(T) == 2u) ? 8u : 4u);
     constexpr bool QUARTERS = gemv_batch_quarters<W>::value;
     static_assert(!PAIRED || gemv_batch_quarters<U>::value == QUARTERS,
         "a paired batched GEMV stages one column order for both tensors");
-    threadgroup float *staged = reinterpret_cast<threadgroup float *>(shared);
+    threadgroup T *staged = reinterpret_cast<threadgroup T *>(shared);
     ushort2 at = fragment_coordinate(lane);
     uint pair_index = at.x / 2u;
     gemv_batch_rows map{tile * simdgroups * R * 8u, sg * R,
@@ -2058,17 +2829,18 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
         if (PAIRED)
             b_at[r] = u.locate(n);
     }
-    simdgroup_float8x8 acc[R][NB], acc2[R][NB];
+    simdgroup_float8x8 acc[R][NB], acc2[PAIRED ? R : 1][PAIRED ? NB : 1];
     for (uint r = 0; r < R; ++r) {
         for (uint b = 0; b < NB; ++b) {
             acc[r][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            acc2[r][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            if constexpr (PAIRED)
+                acc2[r][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
     }
     typename W::packet a[R], a_next[R];
-    typename U::packet b[R], b_next[R];
+    typename U::packet b[PAIRED ? R : 1], b_next[PAIRED ? R : 1];
     typename packets::Block<W>::state a_run[R];
-    typename packets::Block<U>::state b_run[R];
+    typename packets::Block<U>::state b_run[PAIRED ? R : 1];
     for (uint c0 = 0; c0 < k; c0 += chunk) {
         uint packets = (min(chunk, k - c0) + 31u) / 32u;
         // The chunk's first packets load while the threadgroup stages it; a
@@ -2076,9 +2848,9 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
         // chunk or call finishes reading the staging first.
         if (active) {
             for (uint r = 0; r < R; ++r) {
-                a[r] = gemv_batch_load(w, a_at[r], c0 / 32u, a_run[r]);
-                if (PAIRED)
-                    b[r] = gemv_batch_load(u, b_at[r], c0 / 32u, b_run[r]);
+                a[r] = gemv_batch_load(w, a_at[r], first_packet + c0 / 32u, a_run[r], c0 == 0u);
+                if constexpr (PAIRED)
+                    b[r] = gemv_batch_load(u, b_at[r], first_packet + c0 / 32u, b_run[r], c0 == 0u);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2086,17 +2858,17 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
             uint m = item / (4u * packets), g = item % (4u * packets);
             float4 even = float4(0.0f), odd = float4(0.0f);
             if (m < m_rows)
-                in.load8(m, c0 + 8u * g, 0.0f, even, odd);
+                in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
             if (QUARTERS) {
                 // Step g % 4's pair j is packet columns 8 (g % 4) + 2j, + 1.
-                threadgroup float *packet = staged + m * pitch + 32u * (g / 4u);
+                threadgroup T *packet = staged + m * pitch + 32u * (g / 4u);
                 for (uint j = 0; j < 4u; ++j)
-                    *reinterpret_cast<threadgroup float2 *>(packet + gemv_batch_column<true>(8u * (g % 4u) + 2u * j))
-                        = float2(even[j], odd[j]);
+                    *reinterpret_cast<threadgroup vec<T, 2> *>(packet + gemv_batch_column<true>(8u * (g % 4u) + 2u * j))
+                        = vec<T, 2>(T(even[j]), T(odd[j]));
             } else {
-                threadgroup float4 *dst = reinterpret_cast<threadgroup float4 *>(staged + m * pitch + 8u * g);
-                dst[0] = float4(even.x, odd.x, even.y, odd.y);
-                dst[1] = float4(even.z, odd.z, even.w, odd.w);
+                threadgroup vec<T, 4> *dst = reinterpret_cast<threadgroup vec<T, 4> *>(staged + m * pitch + 8u * g);
+                dst[0] = vec<T, 4>(T(even.x), T(odd.x), T(even.y), T(odd.y));
+                dst[1] = vec<T, 4>(T(even.z), T(odd.z), T(even.w), T(odd.w));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2105,24 +2877,15 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
         for (uint local = 0; local < packets; ++local) {
             if (local + 1u < packets) {
                 for (uint r = 0; r < R; ++r) {
-                    a_next[r] = gemv_batch_load(w, a_at[r], c0 / 32u + local + 1u, a_run[r]);
-                    if (PAIRED)
-                        b_next[r] = gemv_batch_load(u, b_at[r], c0 / 32u + local + 1u, b_run[r]);
+                    a_next[r] = gemv_batch_load(w, a_at[r], first_packet + c0 / 32u + local + 1u, a_run[r]);
+                    if constexpr (PAIRED)
+                        b_next[r] = gemv_batch_load(u, b_at[r], first_packet + c0 / 32u + local + 1u, b_run[r]);
                 }
             }
-            simdgroup_float8x8 x[4][NB];
-            for (uint step = 0; step < 4; ++step)
-                for (uint bb = 0; bb < NB; ++bb)
-                    simdgroup_load(x[step][bb], staged + 8u * bb * pitch + 32u * local + 8u * step, pitch,
-                        ulong2(0, 0), true);
-            for (uint r = 0; r < R; ++r) {
-                gemv_batch_packet<W, NB>(acc[r], a[r], x, pair_index);
-                if (PAIRED)
-                    gemv_batch_packet<U, NB>(acc2[r], b[r], x, pair_index);
-            }
+            gemv_batch_step<T, W, U, PAIRED, R, NB>(acc, acc2, a, b, staged + 32u * local, pitch, pair_index);
             for (uint r = 0; r < R; ++r) {
                 a[r] = a_next[r];
-                if (PAIRED)
+                if constexpr (PAIRED)
                     b[r] = b_next[r];
             }
         }
@@ -2130,14 +2893,252 @@ inline void gemv_batch_body(thread const In &in, thread const Out &out, thread c
     gemv_batch_emit<COLUMNS>::template run<PAIRED, R, NB>(out, acc, acc2, m_rows, rows, map, at);
 }
 
+#if SEISMIC_HAS_TENSOR_OPS
+// Admission and B-tile element type for `gemv_batch_tensor` (`R == 1` so
+// `cooperative_tensor` accumulators stay plain locals, reusing
+// `gemv_batch_is_f16` and `packets::bf16_exact`).
+template <typename E, typename W, typename U, bool PAIRED, uint R>
+struct gemv_batch_tensor_traits {
+    static constant constexpr bool all_f16 =
+        gemv_batch_is_f16<W>::value && (!PAIRED || gemv_batch_is_f16<U>::value);
+    static constant constexpr bool use_bfloat =
+        metal::is_same<E, bfloat>::value
+        && packets::bf16_exact<W>::value
+        && (!PAIRED || packets::bf16_exact<U>::value);
+    static constant constexpr bool admitted = (R == 1u) && (all_f16 || use_bfloat);
+    typedef typename metal::conditional<use_bfloat, bfloat, half>::type B;
+};
+
+// Weight loader/stager for `gemv_batch_tensor`: each of the 32 lanes in a
+// simdgroup owns one quarter (8 consecutive columns) of one of the block's 8
+// weight rows (`row_local = lane / 4`, `quarter = lane % 4`). Dense 16-bit
+// weights load only their own 8 elements (one `uint4` = 16 bytes) directly;
+// <= 4-bit quantized weights load one packet through coefficient runs and
+// decode their own quarter once into `bfloat` (preserving F32 exponent range).
+template <typename W, typename B, bool DENSE16 = gemm_dense16<W>::value>
+struct gemv_batch_tensor_weight {
+    typename W::packet packet;
+
+    inline void load(thread const Weights<W> &w, thread const typename Weights<W>::located &at,
+        uint global_packet, uint, uint, uint, bool fresh, thread typename packets::Block<W>::state &run) thread {
+        packet = gemv_batch_load(w, at, global_packet, run, fresh);
+    }
+
+    inline void stage(threadgroup B *b_row, uint quarter) const thread {
+        static_assert(metal::is_same<B, bfloat>::value,
+            "quantized gemv_batch_tensor stages into bfloat to preserve F32 exponent range");
+        float4 even, odd;
+        W::values(packet, quarter, even, odd);
+        threadgroup bfloat4 *out = reinterpret_cast<threadgroup bfloat4 *>(b_row + 8u * quarter);
+        out[0] = bfloat4(bfloat(even.x), bfloat(odd.x), bfloat(even.y), bfloat(odd.y));
+        out[1] = bfloat4(bfloat(even.z), bfloat(odd.z), bfloat(even.w), bfloat(odd.w));
+    }
+};
+
+template <typename W, typename B>
+struct gemv_batch_tensor_weight<W, B, true> {
+    typedef typename gemm_dense16<W>::elem WE;
+    uint4 words;
+
+    inline void load(thread const Weights<W> &, thread const typename Weights<W>::located &at,
+        uint global_packet, uint local_col, uint k, uint quarter, bool,
+        thread typename packets::Block<W>::state &) thread {
+        const uint col = local_col + 8u * quarter;
+        if (col < k) {
+            const uint global_col = global_packet * 32u + 8u * quarter;
+            const packets::weight_bytes ptr = packets::Dense<WE>::row_values(at) + ulong(global_col) * 2u;
+            if (col + 8u <= k && packets::Dense<WE>::aligned16(at)) {
+                words = *slab::as<uint4>(ptr);
+            } else {
+                const auto s = slab::as<ushort>(ptr);
+                const ushort4 lo = ushort4(
+                    col + 0u < k ? s[0] : ushort(0),
+                    col + 1u < k ? s[1] : ushort(0),
+                    col + 2u < k ? s[2] : ushort(0),
+                    col + 3u < k ? s[3] : ushort(0));
+                const ushort4 hi = ushort4(
+                    col + 4u < k ? s[4] : ushort(0),
+                    col + 5u < k ? s[5] : ushort(0),
+                    col + 6u < k ? s[6] : ushort(0),
+                    col + 7u < k ? s[7] : ushort(0));
+                words = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+            }
+        } else {
+            words = uint4(0);
+        }
+    }
+
+    inline void stage(threadgroup B *b_row, uint quarter) const thread {
+        static_assert(metal::is_same<B, typename WE::native>::value,
+            "gemv_batch_tensor never narrows dense 16-bit weights across element types");
+        *reinterpret_cast<threadgroup uint4 *>(b_row + 8u * quarter) = words;
+    }
+};
+
+// Batched GEMV on Metal 4 tensor operations (`matmul2d` 16 x 8 x 32 per
+// simdgroup, F32 accumulator, `R = 1`): handles M = 1..16 in a single 16-row
+// tile with activations staged in native A (`half` or `bfloat`) and
+// per-simdgroup 8 x 32 weight staging in
+// `gemv_batch_tensor_traits<E, W, U, PAIRED, 1>::B`. Fits inside
+// `gemv_batch_shared_bytes` (15488 B) for any `simdgroups <= 16`.
+template <typename W, typename U, bool PAIRED, bool COLUMNS = false, typename In, typename Out>
+inline void gemv_batch_tensor(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+    thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
+    uint simdgroups, uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
+    typedef typename In::activation::native E;
+    typedef typename gemv_batch_tensor_traits<E, W, U, PAIRED, 1u>::B B;
+    constexpr uint b_pitch = 40u;
+    constexpr uint b_sg_elems = 8u * b_pitch;
+    const uint b_bytes = simdgroups * b_sg_elems * uint(sizeof(B));
+    const uint a_bytes = gemv_batch_shared_bytes - b_bytes;
+    const uint chunk = ((a_bytes / (16u * uint(sizeof(E)))) - 8u) / 32u * 32u;
+    const uint a_pitch = chunk + 8u;
+    threadgroup E *staged_a = reinterpret_cast<threadgroup E *>(shared);
+    threadgroup B *b_sg = reinterpret_cast<threadgroup B *>(shared + gemv_batch_shared_bytes - b_bytes)
+        + sg * b_sg_elems;
+
+    typedef metal::extents<int32_t, 32, 16> a_extents;
+    typedef metal::extents<int32_t, 32, 8> b_extents;
+    typedef metal::tensor<threadgroup E, a_extents, metal::tensor_inline> a_tensor;
+    typedef metal::tensor<threadgroup B, b_extents, metal::tensor_inline> b_tensor;
+    typedef mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(16, 8, 32, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        metal::execution_simdgroup> operation;
+    typedef typename operation::template cooperative_tensor_destination_t<a_tensor, b_tensor, float> destination;
+
+    const uint row_local = lane / 4u, quarter = lane % 4u;
+    const uint thread_index = sg * 32u + lane;
+    gemv_batch_rows map{tile * simdgroups * 8u, sg,
+        w.tile() == 32u && simdgroups % 4u == 0u};
+
+    const bool active = map.at(0u, 0u) < rows;
+    const uint clamped_n = min(map.at(0u, row_local), rows - 1u);
+    typename Weights<W>::located a_at = w.locate(clamped_n);
+    typename Weights<U>::located b_at;
+    if constexpr (PAIRED)
+        b_at = u.locate(clamped_n);
+
+    operation op;
+    destination acc = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    destination acc2 = op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+    PROJECTION_UNROLL
+    for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+        if (acc.is_valid_element(e)) {
+            acc[e] = 0.0f;
+            if constexpr (PAIRED)
+                acc2[e] = 0.0f;
+        }
+    }
+
+    gemv_batch_tensor_weight<W, B> a, a_next;
+    gemv_batch_tensor_weight<U, B> b, b_next;
+    typename packets::Block<W>::state a_run;
+    typename packets::Block<U>::state b_run;
+    b_tensor b_tile(b_sg, b_extents(), metal::array<int32_t, 2>{1, int32_t(b_pitch)});
+
+    for (uint c0 = 0; c0 < k; c0 += chunk) {
+        const uint packets = (min(chunk, k - c0) + 31u) / 32u;
+        const uint p0 = first_packet + c0 / 32u;
+        if (active) {
+            a.load(w, a_at, p0, c0, k, quarter, c0 == 0u, a_run);
+            if constexpr (PAIRED)
+                b.load(u, b_at, p0, c0, k, quarter, c0 == 0u, b_run);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint item = thread_index; item < 16u * 4u * packets; item += simdgroups * 32u) {
+            const uint m = item / (4u * packets), g = item % (4u * packets);
+            float4 even = float4(0.0f), odd = float4(0.0f);
+            if (m < m_rows)
+                in.load8(m, in_col0 + c0 + 8u * g, 0.0f, even, odd);
+            threadgroup vec<E, 4> *dst = reinterpret_cast<threadgroup vec<E, 4> *>(staged_a + m * a_pitch + 8u * g);
+            dst[0] = vec<E, 4>(E(even.x), E(odd.x), E(even.y), E(odd.y));
+            dst[1] = vec<E, 4>(E(even.z), E(odd.z), E(even.w), E(odd.w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!active)
+            continue;
+        for (uint local = 0; local < packets; ++local) {
+            if (local + 1u < packets) {
+                const uint p_next = p0 + local + 1u;
+                const uint col_next = c0 + 32u * (local + 1u);
+                a_next.load(w, a_at, p_next, col_next, k, quarter, false, a_run);
+                if constexpr (PAIRED)
+                    b_next.load(u, b_at, p_next, col_next, k, quarter, false, b_run);
+            }
+            a_tensor a_tile(staged_a + 32u * local, a_extents(), metal::array<int32_t, 2>{1, int32_t(a_pitch)});
+            a.stage(b_sg + row_local * b_pitch, quarter);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(a_tile, b_tile, acc);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if constexpr (PAIRED) {
+                b.stage(b_sg + row_local * b_pitch, quarter);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                op.run(a_tile, b_tile, acc2);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            a = a_next;
+            if constexpr (PAIRED)
+                b = b_next;
+        }
+    }
+    if (!active)
+        return;
+    if constexpr (COLUMNS) {
+        static_assert(!PAIRED, "a column epilogue is plain");
+        threadgroup float *scratch = reinterpret_cast<threadgroup float *>(b_sg);
+        PROJECTION_UNROLL
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (acc.is_valid_element(e)) {
+                auto idx = acc.get_multidimensional_index(e);
+                scratch[uint(idx[0]) * 16u + uint(idx[1])] = acc[e];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint n = map.at(0u, row_local);
+        if (n < rows) {
+            float column[16];
+            PROJECTION_UNROLL
+            for (uint m = 0; m < 16u; ++m)
+                column[m] = scratch[row_local * 16u + m];
+            for (uint m = quarter; m < m_rows; m += 4u)
+                out.store_column(m, n, column);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        PROJECTION_UNROLL
+        for (uint16_t e = 0; e < acc.get_capacity(); ++e) {
+            if (!acc.is_valid_element(e))
+                continue;
+            auto idx = acc.get_multidimensional_index(e);
+            const uint m = uint(idx[1]);
+            const uint n = map.at(0u, uint(idx[0]));
+            if (m < m_rows && n < rows)
+                emit<PAIRED>::run(out, m, n, acc[e], PAIRED ? acc2[e] : 0.0f);
+        }
+    }
+}
+#endif
+
 template <typename W, uint R, typename In, typename Out>
 inline void gemv_batch_runtime(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared, uint simdgroups,
-    uint sg, uint lane) {
+    uint sg, uint lane, uint first_packet = 0, uint in_col0 = 0) {
+#if SEISMIC_HAS_TENSOR_OPS
+    if constexpr (gemv_batch_tensor_traits<typename In::activation::native, W, W, false, R>::admitted) {
+        if (simdgroups <= 16u) {
+            gemv_batch_tensor<W, W, false, false>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg,
+                lane, first_packet, in_col0);
+            return;
+        }
+    }
+#endif
     if (m_rows <= 8)
-        gemv_batch_body<W, W, false, R, 1>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg, lane);
+        gemv_batch_body<W, W, false, R, 1>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg, lane,
+            first_packet, in_col0);
     else
-        gemv_batch_body<W, W, false, R, 2>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg, lane);
+        gemv_batch_body<W, W, false, R, 2>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg, lane,
+            first_packet, in_col0);
 }
 
 // `gemv_batch_runtime` with a column epilogue (`gemv_emit<true>`).
@@ -2145,6 +3146,15 @@ template <typename W, uint R, typename In, typename Out>
 inline void gemv_batch_columns_runtime(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared, uint simdgroups,
     uint sg, uint lane) {
+#if SEISMIC_HAS_TENSOR_OPS
+    if constexpr (gemv_batch_tensor_traits<typename In::activation::native, W, W, false, R>::admitted) {
+        if (simdgroups <= 16u) {
+            gemv_batch_tensor<W, W, false, true>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg,
+                lane);
+            return;
+        }
+    }
+#endif
     if (m_rows <= 8)
         gemv_batch_body<W, W, false, R, 1, true>(in, out, w, w, m_rows, rows, k, tile, shared, simdgroups, sg, lane);
     else
@@ -2155,6 +3165,15 @@ template <typename G, typename U, uint R, typename In, typename Out>
 inline void gemv_batch_paired_runtime(thread const In &in, thread const Out &out, thread const Weights<G> &gate,
     thread const Weights<U> &up, uint m_rows, uint rows, uint k, uint tile, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane) {
+#if SEISMIC_HAS_TENSOR_OPS
+    if constexpr (gemv_batch_tensor_traits<typename In::activation::native, G, U, true, R>::admitted) {
+        if (simdgroups <= 16u) {
+            gemv_batch_tensor<G, U, true, false>(in, out, gate, up, m_rows, rows, k, tile, shared, simdgroups, sg,
+                lane);
+            return;
+        }
+    }
+#endif
     if (m_rows <= 8)
         gemv_batch_body<G, U, true, R, 1>(in, out, gate, up, m_rows, rows, k, tile, shared, simdgroups, sg, lane);
     else
@@ -2311,410 +3330,29 @@ inline void gemm_row_paired(thread const In &in, thread const Out &out, thread c
 // `shared` holds PARTS-independent 16 bytes per thread and activation
 // fragment.
 
-// Lane codes: the operand the matrix GEMV and the token-packing GEMM
-// (`packing.h`) take from a weight's producer. Chunk k of a packet is its
-// columns 8 k .. 8 k + 7; a lane that holds a chunk takes its codes two at a
-// time, p and p + 4 (`pair`, position p < 4), as unsigned integers in the
-// two halves of a word whose values are the codes less `zero()`, each below
-// 1024 (a half of the same bits is the code times 2^-24, exactly). `at` is
-// a lane's place of chunk k in a row's planes (32-bit offsets from the
-// tensor), `load<INDEXED>` its words of packet g (or of the chunk `chunks`
-// chunks on, by the same base), and `shift` words moved on by `positions`
-// positions (pair p of the result is pair p + positions of the words);
-// code planes split a load into its loads alone (`fetch<INDEXED>`, its
-// `fields`) and their words (`spread`, or `moved` on by positions), which
-// PACK carries ahead apart (`packing_fetch`). One reader per code source:
-// linear codes of code planes of every split the registry makes
-// (`registry::code_planes`), entering as their stored codes or above them; a
-// codebook's values, entering at 128 (`codebooks::pairs`); and grid entries'
-// values, entering at any ZERO. Where `bytes()`, a chunk's words are its
-// eight codes as bytes in column order, as `packing_byte_step` reads them.
-
-// The codes of one plane of B-bit codes (B 1, 2 or 4) in a chunk: B bytes at
-// byte B k of the packet's unit of 4 B bytes, code i at bit B i
-// (`packets::Fields`, `packets::Planes`); `fetch` reads them, `spread`
-// spreads them, codes 0..3 and 4..7 in the two halves of a word (`load`
-// both), and `moved` spreads them moved on by a lane's `positions`
-// positions. A spread's bits past a half's four codes are no pair's (even
-// moved on by three positions) and every reader masks its pair, so a moved
-// spread, past whose variable shift the compiler cannot drop a mask, takes
-// none; a byte's field and its copy 12 bits above it do not overlap, so
-// one multiply spreads them (exact; a 2-bit plane's 16-bit field and its
-// copy overlap, and the carry of their sum would reach code 4).
-template <uint B>
-struct chunk_plane {
-    static_assert(B == 1u || B == 2u || B == 4u, "a plane's chunk is one, two or four bytes");
-    typedef metal::conditional_t<B == 1u, uchar, metal::conditional_t<B == 2u, ushort, uint>> unit;
-    template <typename W>
-    static uint at(thread const Weights<W> &w, thread const typename Weights<W>::located &row, ulong plane, uint k) {
-        return uint(row.geometry.at(row.row, plane, 4ul * B, 0ul) - w.base) + k * B;
-    }
-    // A load INDEXED from the lane's place (a base and a 32-bit index of its
-    // units), as the matrix GEMV's block loop takes it, or from the sum of
-    // the place, the packet's 32-bit offset and the chunks' offset, as PACK's
-    // does: indexed, PACK over q5g32s is 1.7% slower (M4 Pro, `dense_output`
-    // at M = 512, 5448 against 5353 µs) and over iq4xs 1%. The chunks'
-    // offset is a constant beside the 32-bit sum, so a load of a later chunk
-    // takes it as the load's own (inside the sum, which may wrap, it is one
-    // more add a load).
-    template <bool INDEXED, typename W>
-    static uint fetch(thread const Weights<W> &w, uint at, uint g, uint chunks) {
-        if constexpr (INDEXED)
-            return uint(slab::as<unit>(w.base + at)[g * 4u * w.layout.tile + chunks]);
-        else
-            return uint(*slab::as<unit>(w.base + at + g * 4u * B * w.layout.tile + chunks * B));
-    }
-    static uint spread(uint field) {
-        if constexpr (B == 4u)
-            return field;
-        else
-            return (field | (field << (16u - 4u * B))) & (((1u << (4u * B)) - 1u) * 0x00010001u);
-    }
-    template <bool INDEXED, typename W>
-    static uint load(thread const Weights<W> &w, uint at, uint g, uint chunks) {
-        return spread(fetch<INDEXED>(w, at, g, chunks));
-    }
-    static uint moved(uint field, uint positions) {
-        if constexpr (B == 4u)
-            return field >> (4u * positions);
-        else if constexpr (B == 2u)
-            return (field | (field << 8)) >> (2u * positions);
-        else
-            return (field * 0x1001u) >> positions;
-    }
-    static uint pair(uint spread, uint p) { return (spread >> (B * p)) & (((1u << B) - 1u) * 0x00010001u); }
-};
-
-// A chunk's eight codes as bytes (columns 0..3 in x, 4..7 in y): pair p is
-// byte p of each word.
-inline uint chunk_byte_pair(uint2 codes, uint p) {
-    return ((codes.x >> (8u * p)) & 0xffu) | (((codes.y >> (8u * p)) & 0xffu) << 16);
-}
-
-// The zero code a producer's codes enter at by themselves: a linear code's
-// stored zero, else 128 (a codebook's pairs, and grid values as bytes).
-template <typename P, typename C>
-struct lane_zero {
-    static constexpr int value() { return 128; }
-};
-template <typename P, uint MASK, int Z>
-struct lane_zero<P, packets::Linear<MASK, Z>> {
-    static constexpr int value() { return Z; }
-};
-
-// The lane codes of decoders of codes in planes P interpreted by C, entering
-// at ZERO (`implemented()`); none by default.
-template <typename P, typename C, int ZERO = lane_zero<P, C>::value()>
-struct lane_codes {
-    static constexpr bool implemented() { return false; }
-};
-
-// Linear codes of code planes, whose value zero is code Z: a low plane of
-// LOW bits (1, 2 or 4) and, HIGH, a high plane of HIGH bits above them,
-// entering at any ZERO from Z on (one add moves both of a pair).
-template <uint LOW, uint HIGH, uint MASK, int Z, int ZERO>
-struct lane_codes<packets::Planes<LOW, HIGH>, packets::Linear<MASK, Z>, ZERO> {
-    typedef chunk_plane<LOW> low_plane;
-    typedef metal::conditional_t<HIGH == 0u, uint, uint2> place;
-    typedef place words;
-    typedef place fields;
-    static constexpr bool implemented() { return MASK == 0u && LOW <= 4u && HIGH <= 2u && ZERO >= Z; }
-    static constexpr int zero() { return ZERO; }
-    static constexpr bool bytes() { return false; }
-    static constexpr bool byte_words() { return false; }
-    template <typename W>
-    static place at(thread const Weights<W> &w, thread const typename Weights<W>::located &row, uint k) {
-        const uint low = low_plane::at(w, row, w.layout.codes, k);
-        if constexpr (HIGH == 0u)
-            return low;
-        else
-            return uint2(low, chunk_plane<HIGH>::at(w, row, w.layout.high, k));
-    }
-    template <bool INDEXED, typename W>
-    static fields fetch(thread const Weights<W> &w, place at, uint g, uint chunks = 0u) {
-        if constexpr (HIGH == 0u)
-            return low_plane::template fetch<INDEXED>(w, at, g, chunks);
-        else
-            return uint2(low_plane::template fetch<INDEXED>(w, at.x, g, chunks),
-                chunk_plane<HIGH>::template fetch<INDEXED>(w, at.y, g, chunks));
-    }
-    static words spread(fields codes) {
-        if constexpr (HIGH == 0u)
-            return low_plane::spread(codes);
-        else
-            return uint2(low_plane::spread(codes.x), chunk_plane<HIGH>::spread(codes.y));
-    }
-    template <bool INDEXED, typename W>
-    static words load(thread const Weights<W> &w, place at, uint g, uint chunks = 0u) {
-        return spread(fetch<INDEXED>(w, at, g, chunks));
-    }
-    static uint pair(words codes, uint p) {
-        uint stored;
-        if constexpr (HIGH == 0u)
-            stored = low_plane::pair(codes, p);
-        else
-            stored = low_plane::pair(codes.x, p) | (chunk_plane<HIGH>::pair(codes.y, p) << LOW);
-        if constexpr (ZERO != Z)
-            return stored + uint(ZERO - Z) * 0x00010001u;
-        else
-            return stored;
-    }
-    // Its fetched fields spread moved on by `positions` positions.
-    static words moved(fields codes, uint positions) {
-        if constexpr (HIGH == 0u)
-            return low_plane::moved(codes, positions);
-        else
-            return uint2(low_plane::moved(codes.x, positions), chunk_plane<HIGH>::moved(codes.y, positions));
-    }
-};
-
-// Linear codes of a plane of bytes, MASK flipped (two's complement bytes
-// become offset binary), entering at their zero.
-template <uint MASK, int Z, int ZERO>
-struct lane_codes<packets::Planes<8, 0>, packets::Linear<MASK, Z>, ZERO> {
-    typedef uint place;
-    typedef uint2 words;
-    static constexpr bool implemented() { return ZERO == Z; }
-    static constexpr int zero() { return Z; }
-    static constexpr bool bytes() { return true; }
-    static constexpr bool byte_words() { return true; }
-    static uint2 byte_codes(words codes) { return codes; }
-    template <typename W>
-    static place at(thread const Weights<W> &w, thread const typename Weights<W>::located &row, uint k) {
-        return uint(row.geometry.at(row.row, w.layout.codes, 32ul, 0ul) - w.base) + k * 8u;
-    }
-    // A row tile's rows of one block are adjacent: 32 bytes a row.
-    template <bool INDEXED, typename W>
-    static words load(thread const Weights<W> &w, place at, uint g, uint chunks = 0u) {
-        if constexpr (INDEXED)
-            return slab::as<uint2>(w.base + at)[g * 4u * w.layout.tile + chunks] ^ MASK;
-        else
-            return *slab::as<uint2>(w.base + at + g * 32u * w.layout.tile + chunks * 8u) ^ MASK;
-    }
-    static uint pair(words codes, uint p) { return chunk_byte_pair(codes, p); }
-    static words shift(words codes, uint positions) { return codes >> (8u * positions); }
-};
-
-// A codebook's 4-bit codes: the lane's four bytes of codes become its eight
-// values + 128 (`codebooks::pairs`, each code byte's two values), a byte
-// each.
-template <uint ID, int ZERO>
-struct lane_codes<packets::Planes<4, 0>, packets::Table<ID>, ZERO> {
-    typedef uint place;
-    typedef uint2 words;
-    static constexpr bool implemented() { return ZERO == 128; }
-    static constexpr int zero() { return 128; }
-    static constexpr bool bytes() { return true; }
-    static constexpr bool byte_words() { return true; }
-    static uint2 byte_codes(words codes) { return codes; }
-    template <typename W>
-    static place at(thread const Weights<W> &w, thread const typename Weights<W>::located &row, uint k) {
-        return chunk_plane<4>::at(w, row, w.layout.codes, k);
-    }
-    template <bool INDEXED, typename W>
-    static words load(thread const Weights<W> &w, place at, uint g, uint chunks = 0u) {
-        constant ushort *pairs = codebooks::pairs<ID>::values();
-        const uint codes = chunk_plane<4>::template load<INDEXED>(w, at, g, chunks);
-        return uint2(uint(pairs[codes & 0xffu]) | (uint(pairs[(codes >> 8) & 0xffu]) << 16),
-            uint(pairs[(codes >> 16) & 0xffu]) | (uint(pairs[codes >> 24]) << 16));
-    }
-    static uint pair(words codes, uint p) { return chunk_byte_pair(codes, p); }
-    static words shift(words codes, uint positions) { return codes >> (8u * positions); }
-};
-
-// Grid codes: a chunk is one entry (`packets::Entries::chunk_entry`), whose
-// eight values (`packets::Grid`: its points, signed by its sign bits, then
-// moved by its delta) enter at ZERO. A lane's place is its entry's in the
-// packet units of the grids plane and of the grid high plane, its shifts
-// there (`packets::EntryChunk`) and the entry. Without a delta an entry's
-// values + 128 are its words' bytes, formed four at a time when it loads: a
-// two's complement point's bytes with their sign bits flipped, or its
-// magnitudes signed as bytes (`packets::signed_bytes`). With a delta a pair
-// is formed at each step, 2^DELTA_EXPONENT (value + 128) moved by the
-// delta, in halves that stay below 2^16.
-template <uint BYTES, uint HIGH, uint GRID, uint INDEX_BITS, uint LANES, uint SIGNS, bool DELTA,
-    uint DELTA_EXPONENT, uint SIGN_BIT, uint SIGN_BITS, uint DELTA_BIT, int ZERO>
-struct lane_codes<packets::Entries<BYTES, HIGH>,
-    packets::Grid<GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT>, ZERO> {
-    typedef packets::Entries<BYTES, HIGH> E;
-    typedef packets::Grid<GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT, SIGN_BITS, DELTA_BIT> G;
-    typedef uint4 place;
-    // The entry's bytes (its values + 128 without a delta; its points with
-    // one), its sign bits with a delta (columns 0..3 at bits 0.., 4..7 at
-    // bits 16..), and what moves a pair to the values + ZERO, in both halves
-    // of a word.
-    struct words {
-        uint2 points;
-        uint signs;
-        uint offset;
-    };
-    static constexpr bool implemented() { return true; }
-    static constexpr int zero() { return ZERO; }
-    static constexpr bool bytes() { return false; }
-    // Its values + 128 as bytes, without a delta.
-    static constexpr bool byte_words() { return !DELTA && ZERO == 128; }
-    static uint2 byte_codes(thread const words &codes) { return codes.points; }
-    template <typename W>
-    static place at(thread const Weights<W> &w, thread const typename Weights<W>::located &row, uint k) {
-        const packets::EntryChunk chunk = E::chunk_of(k);
-        return uint4(uint(row.geometry.at(row.row, w.layout.codes, ulong(E::unit_bytes()), 0ul) - w.base) + chunk.offset,
-            uint(row.geometry.at(row.row, w.layout.high, ulong(E::high_bytes()), 0ul) - w.base),
-            chunk.shift | (chunk.high_shift << 8), k);
-    }
-    // Addressed by sums either way (INDEXED: the consumer's choice for
-    // planes).
-    template <bool INDEXED, typename W>
-    static words load(thread const Weights<W> &w, place at, uint g, uint chunks = 0u) {
-        // The entry `chunks` on: its offset from this one's, and its shifts.
-        const packets::EntryChunk later = E::chunk_of(at.w + chunks);
-        const uint offset = later.offset - E::chunk_of(at.w).offset;
-        const uint shifts = chunks == 0u ? at.z : later.shift | (later.high_shift << 8);
-        const uint entry = E::chunk_entry(w.base + at.x + offset + g * E::unit_bytes() * w.layout.tile,
-            w.base + at.y + g * E::high_bytes() * w.layout.tile, packets::EntryChunk{0u, shifts & 0xffu, shifts >> 8});
-        words codes;
-        const uint2 points = G::points::point(entry);
-        codes.signs = 0u;
-        if constexpr (DELTA) {
-            codes.points = points;
-            if constexpr (!G::signed_points()) {
-                const uint signs = G::signs(entry);
-                codes.signs = (signs & 15u) | ((signs & 0xf0u) << 12);
-            }
-            const int delta = ((entry >> DELTA_BIT) & 1u) != 0u ? -1 : 1;
-            codes.offset = uint(ZERO + delta - (128 << DELTA_EXPONENT)) * 0x00010001u;
-        } else {
-            if constexpr (G::signed_points()) {
-                codes.points = points ^ 0x80808080u;
-            } else {
-                const uint signs = G::signs(entry);
-                codes.points = uint2(packets::signed_bytes(points.x, signs & 15u),
-                    packets::signed_bytes(points.y, signs >> 4));
-            }
-            codes.offset = uint(ZERO - 128) * 0x00010001u;
-        }
-        return codes;
-    }
-    static uint pair(thread const words &codes, uint p) {
-        const uint pair = chunk_byte_pair(codes.points, p);
-        if constexpr (DELTA) {
-            uint shifted;
-            if constexpr (G::signed_points())
-                shifted = pair ^ 0x00800080u;
-            else {
-                const uint negative = (codes.signs >> p) & 0x00010001u;
-                shifted = pair + 0x00800080u - ((pair << 1) & ((negative << 16) - negative));
-            }
-            return (shifted << DELTA_EXPONENT) + codes.offset;
-        } else if constexpr (ZERO != 128) {
-            return pair + codes.offset;
-        } else {
-            return pair;
-        }
-    }
-    static words shift(words codes, uint positions) {
-        codes.points >>= 8u * positions;
-        codes.signs >>= positions;
-        return codes;
-    }
-};
-
-// A lane's pairs of chunk codes (`lane_codes`) less their zero as exact
+// A lane's pairs of chunk codes (`packets::lane`) less their zero as exact
 // halves, the operands of the matrix GEMV (`pair(p)`: codes p and p + 4).
 // Codes of bytes (`byte_words()`) are taken when they load, a word at a
-// time, four codes by two half subtractions (`packets::byte_floats`); others
-// a pair at each step (`packets::code_pair`), the same arithmetic over fewer
-// registers. An integer conversion costs several times a half subtraction,
-// and the matrix GEMV at M = 8 is bound by its lanes' arithmetic.
+// time, four codes by two half subtractions (`packets::byte_operands`); others
+// a pair at each step (`operand`, in place where the lane reader can), the
+// same arithmetic over fewer registers. An integer conversion costs several
+// times a half subtraction, and the matrix GEMV at M = 8 is bound by its
+// lanes' arithmetic.
 template <typename L, bool BYTES = L::byte_words()>
 struct lane_operands {
     typename L::words codes;
     static lane_operands of(thread const typename L::words &codes) { return lane_operands{codes}; }
-    half2 pair(uint p) const { return as_type<half2>(L::pair(codes, p) | 0x64006400u) - half2(half(1024 + L::zero())); }
+    half2 pair(uint p) const { return L::operand(codes, p); }
 };
 template <typename L>
 struct lane_operands<L, true> {
     half2 pairs[4];
     static lane_operands of(thread const typename L::words &codes) {
-        const half2 zero = half2(half(1024 + L::zero()));
-        const uint2 bytes = L::byte_codes(codes);
-        const half2 low_even = as_type<half2>((bytes.x & 0x00ff00ffu) | 0x64006400u) - zero;
-        const half2 low_odd = as_type<half2>(((bytes.x >> 8) & 0x00ff00ffu) | 0x64006400u) - zero;
-        const half2 high_even = as_type<half2>((bytes.y & 0x00ff00ffu) | 0x64006400u) - zero;
-        const half2 high_odd = as_type<half2>(((bytes.y >> 8) & 0x00ff00ffu) | 0x64006400u) - zero;
         lane_operands operands;
-        operands.pairs[0] = half2(low_even.x, high_even.x);
-        operands.pairs[1] = half2(low_odd.x, high_odd.x);
-        operands.pairs[2] = half2(low_even.y, high_even.y);
-        operands.pairs[3] = half2(low_odd.y, high_odd.y);
+        packets::byte_operands<L>(codes, operands.pairs);
         return operands;
     }
     half2 pair(uint p) const { return pairs[p]; }
-};
-
-// Weights with a matrix GEMV whose products fold a block's local scale codes
-// into the left operand: unsigned codes (`lane_codes`) under hierarchical
-// coefficients with a minimum, an unsigned local scale code per 32 columns
-// and factors per 256, which the runtime admits where a code times a scale
-// code stays below 2048 (an exact F16 integer of the operand's 2^-24). `at`
-// is a lane's place in its row's planes (fragment column x holds chunk
-// x / 2), `load` its words of block g, `pair` its two codes of step s in the
-// halves of one word.
-template <typename W>
-struct matrix_codes {
-    static constexpr bool implemented() { return false; }
-};
-template <typename P, typename FS, int EXPONENT, uint LOCAL_BITS, int BIAS_SIGN, typename F>
-struct matrix_codes<packets::Packet<P, packets::Unsigned,
-    packets::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, packets::LocalUnsigned<LOCAL_BITS>, 32u, true, BIAS_SIGN, 0u>, F>> {
-    typedef packets::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, packets::LocalUnsigned<LOCAL_BITS>, 32u, true, BIAS_SIGN, 0u> K;
-    typedef lane_codes<P, packets::Unsigned> lanes;
-    static constexpr bool implemented() { return lanes::implemented(); }
-    typedef typename lanes::place place;
-    typedef typename lanes::words words;
-    template <typename W>
-    static place at(thread const Weights<W> &w, thread const typename Weights<W>::located &row, uint x) {
-        return lanes::at(w, row, x / 2u);
-    }
-    template <typename W>
-    static words load(thread const Weights<W> &w, place at, uint g) { return lanes::template load<true>(w, at, g); }
-    static uint pair(words codes, uint s) { return lanes::pair(codes, s); }
-};
-
-// The weights the matrix GEMV over a block's runs serves: integer codes
-// (`lane_codes`) under hierarchical coefficients without a bias, a local
-// scale code per GROUP (16 or 32) columns and factors per 256
-// (`gemv_matrix_runs_body`): a lane's chunk lies in one group.
-template <typename W>
-struct matrix_runs {
-    static constexpr bool implemented() { return false; }
-};
-template <typename P, typename C, typename FS, int EXPONENT, uint LOCAL_BITS, typename L, uint GROUP, int BIAS_SIGN,
-    typename F>
-struct matrix_runs<packets::Packet<P, C, packets::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, GROUP, false, BIAS_SIGN, 0u>,
-    F>> {
-    typedef packets::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, L, GROUP, false, BIAS_SIGN, 0u> K;
-    typedef L local;
-    typedef lane_codes<P, C> lanes;
-    static constexpr bool implemented() { return lanes::implemented(); }
-    // The group of a packet's chunk k.
-    static uint group_of(uint k) { return k / (GROUP / 8u); }
-    // Whether a code times its scale code is an exact F16 operand.
-    static constexpr bool halves() { return F::matrix_runs_halves(); }
-};
-
-// The weights the symmetric matrix GEMV serves: integer codes
-// (`lane_codes`) under a direct scale per 32 columns or per a multiple of
-// them, which every 32-column block of a group repeats
-// (`gemv_matrix_symmetric_body`).
-template <typename W>
-struct matrix_symmetric {
-    static constexpr bool implemented() { return false; }
-};
-template <typename P, typename C, typename S, uint GROUP, uint STORAGE, typename F>
-struct matrix_symmetric<packets::Packet<P, C, packets::Direct<S, GROUP, false, STORAGE, 0>, F>> {
-    typedef packets::Direct<S, GROUP, false, STORAGE, 0> K;
-    typedef lane_codes<P, C> lanes;
-    static constexpr bool implemented() { return lanes::implemented() && GROUP % 32u == 0u; }
 };
 
 // Whether an operand's rows are read with whole-word loads. The matrix GEMV
@@ -2846,7 +3484,7 @@ constexpr uint matrix_run() {
     return 8u / NB;
 }
 
-// The matrix GEMV over a block's runs (`matrix_runs`): a lane's two matrix
+// The matrix GEMV over a block's runs (`packets::matrix_runs`): a lane's two matrix
 // columns of a step lie in one run of its row, so its left elements are
 // (code - zero) times the run's local scale code as integers, F16 where the
 // runtime admits them exact in it (`matrix_runs::halves`) and F32 otherwise,
@@ -2858,11 +3496,10 @@ template <typename W, uint NB, uint PARTS, bool UNIT, typename In, typename Out>
 inline void gemv_matrix_runs_body(thread const In &in, thread const Out &out,
     thread const Weights<W> &w, uint m_rows, uint rows, uint k, uint group, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane) {
-    typedef typename matrix_runs<W>::K K;
-    typedef typename matrix_runs<W>::local L;
-    typedef typename matrix_runs<W>::lanes lanes;
+    typedef packets::matrix_runs<W> runs;
+    typedef typename runs::lanes lanes;
     typedef typename In::activation A;
-    constexpr bool halves = matrix_runs<W>::halves();
+    constexpr bool halves = runs::halves();
     typedef metal::conditional_t<halves, half2, float2> operand;
     constexpr uint RUN = matrix_run<NB>();
     threadgroup float2 *parts = reinterpret_cast<threadgroup float2 *>(shared);
@@ -2870,8 +3507,8 @@ inline void gemv_matrix_runs_body(thread const In &in, thread const Out &out,
     const uint index = group * simdgroups + sg, piece = index / PARTS, part = index % PARTS;
     const uint n = piece * 8u + at.y;
     const typename Weights<W>::located row = w.locate(min(n, rows - 1u));
-    const typename lanes::place codes = lanes::at(w, row, at.x / 2u);
-    const uint run_of = matrix_runs<W>::group_of(at.x / 2u);
+    const typename lanes::place codes = lanes::at(w.matrix, row, at.x / 2u);
+    const uint run_of = runs::group_of(at.x / 2u);
     const uint blocks = k / 256u;
     device const typename A::storage *stored_rows[NB][2];
     float2 y[NB];
@@ -2887,16 +3524,16 @@ inline void gemv_matrix_runs_body(thread const In &in, thread const Out &out,
     for (uint block = part * blocks / PARTS; block < (part + 1u) * blocks / PARTS; ++block) {
         // The row's local scale codes of the block (the lane's run of packet
         // b is its chunk's group) and its factor.
-        const typename K::fields::words scales = K::group_fields(row.row, row.geometry, block);
-        const float d = K::factors(row.row, row.geometry, block).scale(0);
+        const typename runs::fields scales = runs::block_fields(row, block);
+        const float d = runs::block_factor(row, block);
         _Pragma("clang loop unroll(disable)")
         for (uint run = 0; run < 8; run += RUN) {
             PROJECTION_UNROLL
             for (uint i = 0; i < RUN; ++i) {
                 const uint b = run + i;
                 const uint g = block * 8u + b;
-                const float scale = L::value(K::scale_code(K::field_of(scales, b), run_of));
-                const typename lanes::words words = lanes::template load<true>(w, codes, g);
+                const float scale = runs::run_scale(scales, b, run_of);
+                const typename lanes::words words = lanes::template load<true>(w.matrix, codes, g);
                 const lane_operands<lanes> pairs = lane_operands<lanes>::of(words);
                 uint2 stored[NB][2];
                 PROJECTION_UNROLL
@@ -2927,39 +3564,118 @@ inline void gemv_matrix_runs_body(thread const In &in, thread const Out &out,
         for (uint f = 0; f < NB; ++f)
             y[f] = metal::fma(float2(d), reinterpret_cast<thread float2 &>(acc[f].thread_elements()), y[f]);
     }
+    const uint tail = (k / 32u) & 7u;
+    if (tail != 0u && part == PARTS - 1u) {
+        const uint block = blocks;
+        const typename runs::fields scales = runs::block_fields(row, block);
+        const float d = runs::block_factor(row, block);
+        _Pragma("clang loop unroll(disable)")
+        for (uint b = 0; b < tail; ++b) {
+            const uint g = block * 8u + b;
+            const float scale = runs::run_scale(scales, b, run_of);
+            const typename lanes::words words = lanes::template load<true>(w.matrix, codes, g);
+            const lane_operands<lanes> pairs = lane_operands<lanes>::of(words);
+            uint2 stored[NB][2];
+            PROJECTION_UNROLL
+            for (uint f = 0; f < NB; ++f) {
+                PROJECTION_UNROLL
+                for (uint j = 0; j < 2; ++j)
+                    stored[f][j] = matrix_stored<UNIT>(in, stored_rows[f][j], 32u * g,
+                        8u * (at.y / 2u) + 4u * (at.y & 1u));
+            }
+            PROJECTION_UNROLL
+            for (uint s = 0; s < 4; ++s) {
+                metal::conditional_t<halves, simdgroup_half8x8, simdgroup_float8x8> left;
+                reinterpret_cast<thread operand &>(left.thread_elements()) = operand(pairs.pair(s)) * operand(scale);
+                PROJECTION_UNROLL
+                for (uint f = 0; f < NB; ++f) {
+                    simdgroup_float8x8 right;
+                    reinterpret_cast<thread float2 &>(right.thread_elements()) = float2(
+                        matrix_value<A>(stored[f][0], s), matrix_value<A>(stored[f][1], s));
+                    if (b == 0 && s == 0)
+                        simdgroup_multiply(acc[f], left, right);
+                    else
+                        simdgroup_multiply_accumulate(acc[f], left, right, acc[f]);
+                }
+            }
+        }
+        PROJECTION_UNROLL
+        for (uint f = 0; f < NB; ++f)
+            y[f] = metal::fma(float2(d), reinterpret_cast<thread float2 &>(acc[f].thread_elements()), y[f]);
+    }
     if (!matrix_exchange<NB, PARTS>(y, parts, part, sg, lane) || n >= rows)
         return;
-    PROJECTION_UNROLL
-    for (uint f = 0; f < NB; ++f) {
-        if (8u * f + at.x < m_rows)
-            out.store(8u * f + at.x, n, y[f].x);
-        if (8u * f + at.x + 1u < m_rows)
-            out.store(8u * f + at.x + 1u, n, y[f].y);
-    }
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL
+        for (uint f = 0; f < NB; ++f) {
+            if (8u * f + at.x < m_rows)
+                resolved.store(8u * f + at.x, n, y[f].x);
+            if (8u * f + at.x + 1u < m_rows)
+                resolved.store(8u * f + at.x + 1u, n, y[f].y);
+        }
+    });
 }
 
-// The symmetric 32-column matrix GEMV (`matrix_symmetric`): decode each code
-// once into an exact integer matrix operand (`lane_operands`), share it
-// across the activation rows, then fold the block scale into the F32 sums. No rounded weight
-// operand or token packing.
-template <bool PAIRED, uint NB, uint PARTS, bool UNIT, typename W, typename U, typename In, typename Out>
+// The biases of blocks b, b + 1 of a biased 32-column weight's row whose
+// coefficients are at `supers` (`packets::matrix_symmetric::supers`), 0
+// outside blocks [first, end).
+template <typename W>
+inline float2 matrix_block_biases(packets::weight_bytes supers, uint b, uint first, uint end) {
+    float2 biases = float2(0.0f);
+    PROJECTION_UNROLL for (uint i = 0; i < 2; ++i) {
+        if (b + i >= first && b + i < end)
+            biases[i] = packets::matrix_symmetric<W>::block_bias(supers, b + i);
+    }
+    return biases;
+}
+
+// Stages the activation rows' block sums once per threadgroup behind the
+// exchange of a matrix GEMV of NB fragments (block_sums[(8 NB) g + m],
+// `matrix_block_sum`), which the products folding a min term or a bias read.
+template <uint NB, bool UNIT, typename In>
+inline threadgroup float *matrix_stage_block_sums(thread const In &in, uint m_rows, uint k,
+    threadgroup uchar *shared, uint simdgroups, uint sg, uint lane, bool stage) {
+    threadgroup float *block_sums =
+        reinterpret_cast<threadgroup float *>(reinterpret_cast<threadgroup float2 *>(shared) + simdgroups * 32u * NB);
+    if (stage) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint item = sg * 32u + lane; item < 8u * NB * (k / 32u); item += simdgroups * 32u) {
+            const uint row_m = item % (8u * NB);
+            block_sums[item] = row_m < m_rows ? matrix_block_sum<UNIT>(in, row_m, item / (8u * NB)) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return block_sums;
+}
+
+// The 32-column matrix GEMV (`packets::matrix_symmetric`): decode each code once
+// into an exact integer matrix operand (`lane_operands`), share it across
+// the activation rows, then fold the block scale into the F32 sums, and a
+// biased block's bias times the activation rows' block sums (staged where
+// STAGED, already by the gate's product where PREPARED, else the lane's
+// own). No rounded weight operand or token packing.
+template <bool PAIRED, uint NB, uint PARTS, bool UNIT, bool STAGED, bool PREPARED, typename W, typename U,
+    typename In, typename Out>
 inline void gemv_matrix_symmetric_body(thread const In &in, thread const Out &out,
     thread const Weights<W> &w, thread const Weights<U> &u,
     uint m_rows, uint rows, uint k, uint group, threadgroup uchar *shared,
     uint simdgroups, uint sg, uint lane) {
+    typedef packets::matrix_symmetric<W> symmetric;
+    typedef packets::matrix_symmetric<U> up_symmetric;
+    constexpr bool BIASED = symmetric::biased || (PAIRED && up_symmetric::biased);
     typedef typename In::activation A;
     threadgroup float2 *parts = reinterpret_cast<threadgroup float2 *>(shared);
     const ushort2 at = fragment_coordinate(lane);
     const uint index = group * simdgroups + sg, piece = index / PARTS, part = index % PARTS;
     const uint n = piece * 8u + at.y;
-    typedef typename matrix_symmetric<W>::lanes lanes;
-    typedef typename matrix_symmetric<U>::lanes up_lanes;
+    typedef typename symmetric::lanes lanes;
+    typedef typename up_symmetric::lanes up_lanes;
     const auto row = w.locate(min(n, rows - 1u));
-    const typename lanes::place codes = lanes::at(w, row, at.x / 2u);
+    const typename lanes::place codes = lanes::at(w.matrix, row, at.x / 2u);
     const auto up_row = u.locate(min(n, rows - 1u));
-    const typename up_lanes::place up_codes = up_lanes::at(u, up_row, at.x / 2u);
-    packets::weight_bytes supers = row.geometry.super_at(row.row, 0ul);
-    packets::weight_bytes up_supers = up_row.geometry.super_at(up_row.row, 0ul);
+    const typename up_lanes::place up_codes = up_lanes::at(u.matrix, up_row, at.x / 2u);
+    packets::weight_bytes supers = symmetric::supers(row);
+    packets::weight_bytes up_supers = up_symmetric::supers(up_row);
     const uint blocks = k / 32u;
     device const typename A::storage *stored_rows[NB][2];
     float2 y[NB], y_up[NB];
@@ -2970,17 +3686,20 @@ inline void gemv_matrix_symmetric_body(thread const In &in, thread const Out &ou
             stored_rows[f][j] = reinterpret_cast<device const typename A::storage *>(in.x)
                 + ulong(in.rows.at(min(8u * f + at.x + j, m_rows - 1u))) * in.stride0;
     }
+    threadgroup float *block_sums = nullptr;
+    if constexpr (BIASED && STAGED)
+        block_sums = matrix_stage_block_sums<NB, UNIT>(in, m_rows, k, shared, simdgroups, sg, lane, !PREPARED);
     for (uint g = part * blocks / PARTS; g < (part + 1u) * blocks / PARTS; ++g) {
-        const typename lanes::words word = lanes::template load<true>(w, codes, g);
+        const typename lanes::words word = lanes::template load<true>(w.matrix, codes, g);
         const lane_operands<lanes> pairs = lane_operands<lanes>::of(word);
         lane_operands<up_lanes> up_pairs;
-        const float d = matrix_symmetric<W>::K::at(supers, g).scale(0);
+        const float d = symmetric::block_scale(supers, g);
         typename up_lanes::words up_word;
         float up_d;
         if constexpr (PAIRED) {
-            up_word = up_lanes::template load<true>(u, up_codes, g);
+            up_word = up_lanes::template load<true>(u.matrix, up_codes, g);
             up_pairs = lane_operands<up_lanes>::of(up_word);
-            up_d = matrix_symmetric<U>::K::at(up_supers, g).scale(0);
+            up_d = up_symmetric::block_scale(up_supers, g);
         }
         uint2 stored[NB][2];
         simdgroup_float8x8 acc[NB], acc_up[NB];
@@ -3013,18 +3732,57 @@ inline void gemv_matrix_symmetric_body(thread const In &in, thread const Out &ou
                 y_up[f] = metal::fma(float2(up_d), reinterpret_cast<thread float2 &>(acc_up[f].thread_elements()), y_up[f]);
         }
     }
+    if constexpr (BIASED) {
+        // The biases times the activation rows' block sums, eight blocks a
+        // product: the left operand is the lane's row's biases of blocks
+        // c + x, c + x + 1, the right one the block sums of block c + y of
+        // the lane's two activation rows; blocks outside the part's are 0.
+        const uint first = part * blocks / PARTS, end = (part + 1u) * blocks / PARTS;
+        for (uint c = first & ~7u; c < end; c += 8u) {
+            simdgroup_float8x8 left, up_left;
+            if constexpr (symmetric::biased)
+                reinterpret_cast<thread float2 &>(left.thread_elements()) =
+                    matrix_block_biases<W>(supers, c + at.x, first, end);
+            if constexpr (PAIRED && up_symmetric::biased)
+                reinterpret_cast<thread float2 &>(up_left.thread_elements()) =
+                    matrix_block_biases<U>(up_supers, c + at.x, first, end);
+            const uint b = c + at.y;
+            PROJECTION_UNROLL for (uint f = 0; f < NB; ++f) {
+                float2 sums = float2(0.0f);
+                if (b >= first && b < end) {
+                    if constexpr (STAGED)
+                        sums = *reinterpret_cast<threadgroup const float2 *>(block_sums + b * 8u * NB + 8u * f + at.x);
+                    else
+                        sums = matrix_block_sums<UNIT>(in, min(8u * f + at.x, m_rows - 1u),
+                            min(8u * f + at.x + 1u, m_rows - 1u), b);
+                }
+                simdgroup_float8x8 right, product;
+                reinterpret_cast<thread float2 &>(right.thread_elements()) = sums;
+                if constexpr (symmetric::biased) {
+                    simdgroup_multiply(product, left, right);
+                    y[f] += reinterpret_cast<thread float2 &>(product.thread_elements());
+                }
+                if constexpr (PAIRED && up_symmetric::biased) {
+                    simdgroup_multiply(product, up_left, right);
+                    y_up[f] += reinterpret_cast<thread float2 &>(product.thread_elements());
+                }
+            }
+        }
+    }
     if constexpr (PAIRED) {
         const bool owner = matrix_exchange<NB, PARTS>(y, parts, part, sg, lane);
         matrix_exchange<NB, PARTS>(y_up, parts, part, sg, lane);
         if (!owner) return;
     } else if (!matrix_exchange<NB, PARTS>(y, parts, part, sg, lane)) return;
     if (n >= rows) return;
-    PROJECTION_UNROLL for (uint f = 0; f < NB; ++f) {
-        if (8u * f + at.x < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
-        if (8u * f + at.x + 1u < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
-    }
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL for (uint f = 0; f < NB; ++f) {
+            if (8u * f + at.x < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
+            if (8u * f + at.x + 1u < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
+        }
+    });
 }
 
 // NB activation fragments (8 rows each) against the eight weight rows of
@@ -3036,10 +3794,8 @@ inline void gemv_matrix_symmetric_body(thread const In &in, thread const Out &ou
 template <typename W, typename U, bool PAIRED, uint NB, uint PARTS, bool UNIT, bool STAGED, bool PREPARED, typename In, typename Out>
 inline void gemv_matrix_products(thread const In &in, thread const Out &out, thread const Weights<W> &w, thread const Weights<U> &u, uint m_rows,
     uint rows, uint k, uint group, threadgroup uchar *shared, uint simdgroups, uint sg, uint lane) {
-    typedef matrix_codes<W> coded;
-    typedef matrix_codes<U> coded_up;
-    typedef typename coded::K K;
-    typedef typename coded_up::K K_up;
+    typedef packets::matrix_codes<W> coded;
+    typedef packets::matrix_codes<U> coded_up;
     typedef typename In::activation A;
     constexpr uint RUN = matrix_run<NB>();
     threadgroup float2 *parts = reinterpret_cast<threadgroup float2 *>(shared);
@@ -3047,12 +3803,12 @@ inline void gemv_matrix_products(thread const In &in, thread const Out &out, thr
     const uint index = group * simdgroups + sg, piece = index / PARTS, part = index % PARTS;
     const uint n = piece * 8u + at.y;
     const typename Weights<W>::located row = w.locate(min(n, rows - 1u));
-    const typename coded::place codes = coded::at(w, row, at.x);
+    const typename coded::place codes = coded::at(w.matrix, row, at.x);
     typename Weights<U>::located up_row;
     typename coded_up::place up_codes;
     if constexpr (PAIRED) {
         up_row = u.locate(min(n, rows - 1u));
-        up_codes = coded_up::at(u, up_row, at.x);
+        up_codes = coded_up::at(u.matrix, up_row, at.x);
     }
     const uint blocks = k / 256u;
     // The lane's two activation rows of each fragment (a row at or past
@@ -3081,26 +3837,19 @@ inline void gemv_matrix_products(thread const In &in, thread const Out &out, thr
         if constexpr (PAIRED)
             y_up[f] = float2(0.0f);
     }
-    // The activation rows' block sums, staged once per threadgroup behind
-    // the exchange where they fit (block_sums[(8 NB) g + m]); a lane sums its
-    // own otherwise. Either way a sum is `matrix_block_sum`.
-    threadgroup float *block_sums = reinterpret_cast<threadgroup float *>(parts + simdgroups * 32u * NB);
-    if constexpr (STAGED && !PREPARED) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint item = sg * 32u + lane; item < 8u * NB * (k / 32u); item += simdgroups * 32u) {
-            const uint row_m = item % (8u * NB);
-            block_sums[item] = row_m < m_rows ? matrix_block_sum<UNIT>(in, row_m, item / (8u * NB)) : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+    // The activation rows' block sums, staged where they fit; a lane sums
+    // its own otherwise. Either way a sum is `matrix_block_sum`.
+    threadgroup float *block_sums = matrix_stage_block_sums<NB, UNIT>(in, m_rows, k, shared, simdgroups, sg, lane,
+        STAGED && !PREPARED);
     for (uint block = part * blocks / PARTS; block < (part + 1u) * blocks / PARTS; ++block) {
-        const typename K::fields::words fields = K::group_fields(row.row, row.geometry, block);
-        const typename K::group_factors factors = K::factors(row.row, row.geometry, block);
-        typename K_up::fields::words up_fields;
-        typename K_up::group_factors up_factors;
+        // The block's local codes and factors (scale, minimum).
+        const typename coded::fields fields = coded::block_fields(row, block);
+        const float2 factors = coded::block_factors(row, block);
+        typename coded_up::fields up_fields;
+        float2 up_factors;
         if constexpr (PAIRED) {
-            up_fields = K_up::group_fields(up_row.row, up_row.geometry, block);
-            up_factors = K_up::factors(up_row.row, up_row.geometry, block);
+            up_fields = coded_up::block_fields(up_row, block);
+            up_factors = coded_up::block_factors(up_row, block);
         }
         _Pragma("clang loop unroll(disable)")
         for (uint run = 0; run < 8; run += RUN) {
@@ -3108,13 +3857,13 @@ inline void gemv_matrix_products(thread const In &in, thread const Out &out, thr
             for (uint i = 0; i < RUN; ++i) {
                 const uint b = run + i;
                 const uint g = block * 8u + b;
-                const uint scale = K::scale_code(K::field_of(fields, b), 0u);
-                const typename coded::words words = coded::load(w, codes, g);
+                const uint scale = coded::scale_code(fields, b);
+                const typename coded::words words = coded::load(w.matrix, codes, g);
                 uint up_scale;
                 typename coded_up::words up_words;
                 if constexpr (PAIRED) {
-                    up_scale = K_up::scale_code(K_up::field_of(up_fields, b), 0u);
-                    up_words = coded_up::load(u, up_codes, g);
+                    up_scale = coded_up::scale_code(up_fields, b);
+                    up_words = coded_up::load(u.matrix, up_codes, g);
                 }
                 // The lane's four values of each of its activation rows, as
                 // stored: two words of the eight from its column group.
@@ -3157,12 +3906,11 @@ inline void gemv_matrix_products(thread const In &in, thread const Out &out, thr
         }
         simdgroup_half8x8 left;
         reinterpret_cast<thread half2 &>(left.thread_elements()) = as_type<half2>(
-            K::min_code(K::field_of(fields, at.x), 0u) | (K::min_code(K::field_of(fields, at.x + 1u), 0u) << 16));
+            coded::min_code(fields, at.x) | (coded::min_code(fields, at.x + 1u) << 16));
         simdgroup_half8x8 up_left;
         if constexpr (PAIRED)
             reinterpret_cast<thread half2 &>(up_left.thread_elements()) = as_type<half2>(
-                K_up::min_code(K_up::field_of(up_fields, at.x), 0u)
-                | (K_up::min_code(K_up::field_of(up_fields, at.x + 1u), 0u) << 16));
+                coded_up::min_code(up_fields, at.x) | (coded_up::min_code(up_fields, at.x + 1u) << 16));
         PROJECTION_UNROLL
         for (uint f = 0; f < NB; ++f) {
             // The lane's two activation rows' sums over block 8 block + y.
@@ -3176,13 +3924,104 @@ inline void gemv_matrix_products(thread const In &in, thread const Out &out, thr
             reinterpret_cast<thread float2 &>(right.thread_elements()) = sums;
             simdgroup_multiply(mins[f], left, right);
             // The accumulators carry the 2^-24 of the F16 integers.
-            y[f] = metal::fma(float2(factors.scale(0) * 0x1p24f), reinterpret_cast<thread float2 &>(acc[f].thread_elements()),
-                metal::fma(float2(factors.bias(0) * 0x1p24f), reinterpret_cast<thread float2 &>(mins[f].thread_elements()),
+            y[f] = metal::fma(float2(factors.x * 0x1p24f), reinterpret_cast<thread float2 &>(acc[f].thread_elements()),
+                metal::fma(float2(factors.y * 0x1p24f), reinterpret_cast<thread float2 &>(mins[f].thread_elements()),
                     y[f]));
             if constexpr (PAIRED) {
                 simdgroup_multiply(mins_up[f], up_left, right);
-                y_up[f] = metal::fma(float2(up_factors.scale(0) * 0x1p24f), reinterpret_cast<thread float2 &>(acc_up[f].thread_elements()),
-                    metal::fma(float2(up_factors.bias(0) * 0x1p24f), reinterpret_cast<thread float2 &>(mins_up[f].thread_elements()), y_up[f]));
+                y_up[f] = metal::fma(float2(up_factors.x * 0x1p24f), reinterpret_cast<thread float2 &>(acc_up[f].thread_elements()),
+                    metal::fma(float2(up_factors.y * 0x1p24f), reinterpret_cast<thread float2 &>(mins_up[f].thread_elements()), y_up[f]));
+            }
+        }
+    }
+    const uint tail = (k / 32u) & 7u;
+    if (tail != 0u && part == PARTS - 1u) {
+        const uint block = blocks;
+        const typename coded::fields fields = coded::block_fields(row, block);
+        const float2 factors = coded::block_factors(row, block);
+        typename coded_up::fields up_fields;
+        float2 up_factors;
+        if constexpr (PAIRED) {
+            up_fields = coded_up::block_fields(up_row, block);
+            up_factors = coded_up::block_factors(up_row, block);
+        }
+        _Pragma("clang loop unroll(disable)")
+        for (uint b = 0; b < tail; ++b) {
+            const uint g = block * 8u + b;
+            const uint scale = coded::scale_code(fields, b);
+            const typename coded::words words = coded::load(w.matrix, codes, g);
+            uint up_scale;
+            typename coded_up::words up_words;
+            if constexpr (PAIRED) {
+                up_scale = coded_up::scale_code(up_fields, b);
+                up_words = coded_up::load(u.matrix, up_codes, g);
+            }
+            uint2 stored[NB][2];
+            PROJECTION_UNROLL
+            for (uint f = 0; f < NB; ++f) {
+                PROJECTION_UNROLL
+                for (uint j = 0; j < 2; ++j) {
+                    stored[f][j] = matrix_stored<UNIT>(in, stored_rows[f][j], 32u * g,
+                        8u * (at.y / 2u) + 4u * (at.y & 1u));
+                }
+            }
+            PROJECTION_UNROLL
+            for (uint s = 0; s < 4; ++s) {
+                simdgroup_half8x8 left;
+                reinterpret_cast<thread half2 &>(left.thread_elements()) =
+                    as_type<half2>(coded::pair(words, s) * scale);
+                simdgroup_half8x8 up_left;
+                if constexpr (PAIRED)
+                    reinterpret_cast<thread half2 &>(up_left.thread_elements()) =
+                        as_type<half2>(coded_up::pair(up_words, s) * up_scale);
+                PROJECTION_UNROLL
+                for (uint f = 0; f < NB; ++f) {
+                    simdgroup_float8x8 right;
+                    reinterpret_cast<thread float2 &>(right.thread_elements()) = float2(
+                        matrix_value<A>(stored[f][0], s), matrix_value<A>(stored[f][1], s));
+                    if (b == 0 && s == 0)
+                        simdgroup_multiply(acc[f], left, right);
+                    else
+                        simdgroup_multiply_accumulate(acc[f], left, right, acc[f]);
+                    if constexpr (PAIRED) {
+                        if (b == 0 && s == 0)
+                            simdgroup_multiply(acc_up[f], up_left, right);
+                        else
+                            simdgroup_multiply_accumulate(acc_up[f], up_left, right, acc_up[f]);
+                    }
+                }
+            }
+        }
+        simdgroup_half8x8 left;
+        const uint mc0 = at.x < tail ? coded::min_code(fields, at.x) : 0u;
+        const uint mc1 = at.x + 1u < tail ? coded::min_code(fields, at.x + 1u) : 0u;
+        reinterpret_cast<thread half2 &>(left.thread_elements()) = as_type<half2>(mc0 | (mc1 << 16));
+        simdgroup_half8x8 up_left;
+        if constexpr (PAIRED) {
+            const uint umc0 = at.x < tail ? coded_up::min_code(up_fields, at.x) : 0u;
+            const uint umc1 = at.x + 1u < tail ? coded_up::min_code(up_fields, at.x + 1u) : 0u;
+            reinterpret_cast<thread half2 &>(up_left.thread_elements()) = as_type<half2>(umc0 | (umc1 << 16));
+        }
+        PROJECTION_UNROLL
+        for (uint f = 0; f < NB; ++f) {
+            float2 sums = float2(0.0f);
+            if (at.y < tail) {
+                if constexpr (STAGED)
+                    sums = *reinterpret_cast<threadgroup const float2 *>(
+                        block_sums + (block * 8u + at.y) * 8u * NB + 8u * f + at.x);
+                else
+                    sums = matrix_block_sums<UNIT>(in, m[f][0], m[f][1], block * 8u + at.y);
+            }
+            simdgroup_float8x8 right;
+            reinterpret_cast<thread float2 &>(right.thread_elements()) = sums;
+            simdgroup_multiply(mins[f], left, right);
+            y[f] = metal::fma(float2(factors.x * 0x1p24f), reinterpret_cast<thread float2 &>(acc[f].thread_elements()),
+                metal::fma(float2(factors.y * 0x1p24f), reinterpret_cast<thread float2 &>(mins[f].thread_elements()),
+                    y[f]));
+            if constexpr (PAIRED) {
+                simdgroup_multiply(mins_up[f], up_left, right);
+                y_up[f] = metal::fma(float2(up_factors.x * 0x1p24f), reinterpret_cast<thread float2 &>(acc_up[f].thread_elements()),
+                    metal::fma(float2(up_factors.y * 0x1p24f), reinterpret_cast<thread float2 &>(mins_up[f].thread_elements()), y_up[f]));
             }
         }
     }
@@ -3210,13 +4049,15 @@ inline void gemv_matrix_products(thread const In &in, thread const Out &out, thr
     }
     if (n >= rows)
         return;
-    PROJECTION_UNROLL
-    for (uint f = 0; f < NB; ++f) {
-        if (8u * f + at.x < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
-        if (8u * f + at.x + 1u < m_rows)
-            emit<PAIRED>::run(out, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
-    }
+    with_static_round(out, [&](auto resolved) {
+        PROJECTION_UNROLL
+        for (uint f = 0; f < NB; ++f) {
+            if (8u * f + at.x < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x, n, y[f].x, PAIRED ? y_up[f].x : 0.0f);
+            if (8u * f + at.x + 1u < m_rows)
+                emit<PAIRED>::run(resolved, 8u * f + at.x + 1u, n, y[f].y, PAIRED ? y_up[f].y : 0.0f);
+        }
+    });
 }
 
 template <typename W, uint NB, uint PARTS, bool UNIT, bool STAGED, bool PREPARED = false, typename In, typename Out>
@@ -3226,25 +4067,14 @@ inline void gemv_matrix_body(thread const In &in, thread const Out &out, thread 
         m_rows, rows, k, group, shared, simdgroups, sg, lane);
 }
 
-// The matrix GEMV products the runtime admits weights W to
-// (`packets::Forms`, `_FORM_MATRIX_*`, at most one): none by default.
-template <typename W>
-struct matrix_admitted {
-    static constant constexpr bool codes = false, runs = false, symmetric = false;
-};
-template <typename P, typename C, typename K, typename F>
-struct matrix_admitted<packets::Packet<P, C, K, F>> {
-    static constant constexpr bool codes = F::matrix_codes, runs = F::matrix_runs, symmetric = F::matrix_symmetric;
-};
-
 // The matrix GEMV of weights W (`available`), by the product the runtime
 // admits it to: the products folding a block's scale codes (`matrix_codes`),
 // the runs of a block (`matrix_runs`) or the symmetric 32 columns
 // (`matrix_symmetric`), each asserted to serve W. `run` takes the body for
 // the operand's strides and for whether the block sums are staged, once per
 // call.
-template <typename W, bool CODES = matrix_admitted<W>::codes, bool RUNS = matrix_admitted<W>::runs,
-    bool SYMMETRIC = matrix_admitted<W>::symmetric>
+template <typename W, bool CODES = packets::admits<W>::matrix_codes, bool RUNS = packets::admits<W>::matrix_runs,
+    bool SYMMETRIC = packets::admits<W>::matrix_symmetric>
 struct matrix_form;
 template <typename W>
 struct matrix_form<W, false, false, false> {
@@ -3254,7 +4084,7 @@ struct matrix_form<W, false, false, false> {
 };
 template <typename W>
 struct matrix_form<W, true, false, false> {
-    static_assert(matrix_codes<W>::implemented(), "an admitted weight has the matrix GEMV folding its scale codes");
+    static_assert(packets::matrix_codes<W>::implemented(), "an admitted weight has the matrix GEMV folding its scale codes");
     static constant constexpr bool available = true;
     static constant constexpr bool symmetric32 = false;
     static constant constexpr bool stages_block_sums = true;
@@ -3280,7 +4110,7 @@ struct matrix_form<W, true, false, false> {
 };
 template <typename W>
 struct matrix_form<W, false, true, false> {
-    static_assert(matrix_runs<W>::implemented(), "an admitted weight has the matrix GEMV over its runs");
+    static_assert(packets::matrix_runs<W>::implemented(), "an admitted weight has the matrix GEMV over its runs");
     static constant constexpr bool available = true;
     static constant constexpr bool symmetric32 = false;
     static constant constexpr bool stages_block_sums = false;
@@ -3294,27 +4124,44 @@ struct matrix_form<W, false, true, false> {
                 lane);
     }
 };
+// The 32-column matrix GEMV of `gate` and, PAIRED, `up` (`matrix_symmetric`),
+// for the operand's strides and, where a weight is biased, whether the block
+// sums are staged (PREPARED: by a product before it).
+template <bool PAIRED, uint NB, uint PARTS, bool PREPARED, typename W, typename U, typename In, typename Out>
+inline void gemv_matrix_symmetric(thread const In &in, thread const Out &out, thread const Weights<W> &w,
+    thread const Weights<U> &u, uint m_rows, uint rows, uint k, uint group, threadgroup uchar *shared,
+    uint simdgroups, uint sg, uint lane) {
+    const bool staged = (packets::matrix_symmetric<W>::biased || (PAIRED && packets::matrix_symmetric<U>::biased))
+        && gemv_matrix_shared_bytes(k, NB, simdgroups) <= gemv_matrix_staged_bytes;
+    if (matrix_unit(in)) {
+        if (staged)
+            gemv_matrix_symmetric_body<PAIRED, NB, PARTS, true, true, PREPARED>(in, out, w, u, m_rows, rows, k, group,
+                shared, simdgroups, sg, lane);
+        else
+            gemv_matrix_symmetric_body<PAIRED, NB, PARTS, true, false, false>(in, out, w, u, m_rows, rows, k, group,
+                shared, simdgroups, sg, lane);
+    } else if (staged) {
+        gemv_matrix_symmetric_body<PAIRED, NB, PARTS, false, true, PREPARED>(in, out, w, u, m_rows, rows, k, group,
+            shared, simdgroups, sg, lane);
+    } else {
+        gemv_matrix_symmetric_body<PAIRED, NB, PARTS, false, false, false>(in, out, w, u, m_rows, rows, k, group,
+            shared, simdgroups, sg, lane);
+    }
+}
 template <typename W>
 struct matrix_form<W, false, false, true> {
-    static_assert(matrix_symmetric<W>::implemented(), "an admitted weight has the symmetric matrix GEMV");
+    static_assert(packets::matrix_symmetric<W>::implemented(), "an admitted weight has the symmetric matrix GEMV");
     static constant constexpr bool available = true;
-    static constant constexpr bool stages_block_sums = false;
+    static constant constexpr bool stages_block_sums = packets::matrix_symmetric<W>::biased;
     static constant constexpr bool symmetric32 = true;
     template <uint NB, uint PARTS, bool PREPARED = false, typename In, typename Out>
     static void run(thread const In &in, thread const Out &out, thread const Weights<W> &w,
         uint m_rows, uint rows, uint k, uint group, threadgroup uchar *shared,
         uint simdgroups, uint sg, uint lane) {
-        if (matrix_unit(in))
-            gemv_matrix_symmetric_body<false, NB, PARTS, true>(in, out, w, w, m_rows, rows, k, group, shared, simdgroups, sg, lane);
-        else
-            gemv_matrix_symmetric_body<false, NB, PARTS, false>(in, out, w, w, m_rows, rows, k, group, shared, simdgroups, sg, lane);
+        gemv_matrix_symmetric<false, NB, PARTS, PREPARED>(in, out, w, w, m_rows, rows, k, group, shared, simdgroups,
+            sg, lane);
     }
 };
-
-// Threadgroups a matrix GEMV over `rows` weight rows needs.
-inline uint gemv_matrix_groups(uint rows, uint parts, uint simdgroups) {
-    return ((rows + 7u) / 8u * parts + simdgroups - 1u) / simdgroups;
-}
 
 template <typename W, uint PARTS, typename In, typename Out>
 inline void gemv_matrix(thread const In &in, thread const Out &out, thread const Weights<W> &w, uint m_rows,
@@ -3409,15 +4256,12 @@ inline void gemv_matrix_paired_body(thread const In &in, thread const Out &out,
     uint rows, uint k, uint group, threadgroup uchar *shared, uint simdgroups,
     uint sg, uint lane) {
     if constexpr (matrix_form<G>::symmetric32 && matrix_form<U>::symmetric32) {
-        if (matrix_unit(in))
-            gemv_matrix_symmetric_body<true, NB, PARTS, true>(in, out, gate, up, m_rows, rows, k, group, shared, simdgroups, sg, lane);
-        else
-            gemv_matrix_symmetric_body<true, NB, PARTS, false>(in, out, gate, up, m_rows, rows, k, group, shared, simdgroups, sg, lane);
+        gemv_matrix_symmetric<true, NB, PARTS, false>(in, out, gate, up, m_rows, rows, k, group, shared, simdgroups,
+            sg, lane);
         return;
-    }
-    // The two products share each loaded and decoded activation fragment.
-    // Each accumulator keeps the single-product instruction order.
-    if constexpr (matrix_form<G>::stages_block_sums && matrix_form<U>::stages_block_sums) {
+    } else if constexpr (matrix_form<G>::stages_block_sums && matrix_form<U>::stages_block_sums) {
+        // The two products share each loaded and decoded activation fragment.
+        // Each accumulator keeps the single-product instruction order.
         const bool staged = gemv_matrix_shared_bytes(k, NB, simdgroups) <= gemv_matrix_staged_bytes;
         if (matrix_unit(in)) {
             if (staged)
@@ -3434,13 +4278,14 @@ inline void gemv_matrix_paired_body(thread const In &in, thread const Out &out,
                 m_rows, rows, k, group, shared, simdgroups, sg, lane);
         }
         return;
+    } else {
+        float2 gate_sums[NB];
+        const matrix_pair_gate first{gate_sums};
+        const matrix_pair_up<Out> second{out, gate_sums};
+        matrix_form<G>::template run<NB, PARTS>(in, first, gate, m_rows, rows, k, group, shared, simdgroups, sg, lane);
+        matrix_form<U>::template run<NB, PARTS, matrix_form<G>::stages_block_sums>(in, second, up,
+            m_rows, rows, k, group, shared, simdgroups, sg, lane);
     }
-    float2 gate_sums[NB];
-    const matrix_pair_gate first{gate_sums};
-    const matrix_pair_up<Out> second{out, gate_sums};
-    matrix_form<G>::template run<NB, PARTS>(in, first, gate, m_rows, rows, k, group, shared, simdgroups, sg, lane);
-    matrix_form<U>::template run<NB, PARTS, matrix_form<G>::stages_block_sums>(in, second, up,
-        m_rows, rows, k, group, shared, simdgroups, sg, lane);
 }
 
 template <typename G, typename U, uint PARTS, typename In, typename Out>
@@ -3494,18 +4339,19 @@ struct int8_lane {
 // inference/docs/kernels/lane-order.md) and the operand rows the right.
 //   quantized     32 int8 per (32-row tile, block, lane): the right fragment,
 //                 element e the row r + 8 ((e >> 2) & 3) and the lane's
-//                 column (e & 3) + 4 (e >> 4) of its eight (in the weight
-//                 format's order, `int8_codes::interleaved`)
+//                 column (e & 3) + 4 (e >> 4) of its eight, in sequential
+//                 column order
 //   row_scales    1 F16 per (32-row tile, block, row), a lane's eight operand
 //                 rows adjacent (`int8_scale_at`)
 //   block_sums    32 F16 per (32-row tile, 32 blocks, lane): the quantized
 //                 rows' block sums / 64, the min-term product's right
 //                 fragment (`int8_sum_at`)
 //   coefficients  the block scales of weight rows r, r + 8, r + 16, r + 24.
-//                 `int8_codes::factored`, per 32-row weight tile: 4 F32 per
+//                 `packets::int8::factored`, per 32-row weight tile: 4 F32 per
 //                 (256 columns, r), the rows' factors, then 16 bytes per
-//                 (4 blocks, r), a block's four bytes the rows' integer
-//                 scales. Otherwise 4 F32 per (32-row weight tile, block, r)
+//                 (4 / local_groups blocks, r), each local group's four bytes
+//                 the rows' integer scales (signed when `signed_scales`).
+//                 Otherwise 4 F32 per (32-row weight tile, block, r)
 //   biases        16 F16 per (16-row weight tile, 32 blocks, lane): the
 //                 block's bias, signed minimum factor * minimum code, the
 //                 min-term product's left fragment
@@ -3516,125 +4362,40 @@ struct int8_scratch {
     device half *block_sums;
     device float *coefficients;
     device half *biases;
+    device uint4 *codes;
 };
 
-// Weights whose stored codes enter the int8 product (on tensor operations):
-// how a lane reads its codes of one row and block, whether the weights have a
-// min term, and a row's block scales and biases of the eight blocks of one
-// 256-column block: block i's scale is `factor * scale[i]`. `factored`: the
-// scales are integers below 256 and the factor is the 256 columns'. The
-// product takes the stored codes themselves, so its codes are unsigned 4-bit
-// codes under hierarchical coefficients (the local codes integers under the
-// factor) or two's complement 8-bit codes under direct ones, a scale per
-// block; none otherwise. An INT8 = 1 configuration names the product only
-// of weights the runtime admits to it (`packets::Forms::int8`, `_FORM_INT8`,
-// a declaration's `form(W, INT8)`), whose codes have one on a device with
-// tensor operations (`int8_path`).
-template <typename W>
-struct int8_admitted {
-    static constant constexpr bool value = false;
-};
-template <typename P, typename C, typename K, typename F>
-struct int8_admitted<packets::Packet<P, C, K, F>> {
-    static constant constexpr bool value = F::int8;
-};
-template <typename W>
-struct int8_codes {
-    static_assert(!SEISMIC_HAS_TENSOR_OPS || !int8_admitted<W>::value,
-        "an admitted weight's codes enter the int8 product");
-    static constant constexpr bool biased = false;
-    static constant constexpr bool factored = false;
-    static constant constexpr bool interleaved = false;
-    static void coefficients(packets::weight_bytes, Rows16, uint, thread float &, thread float (&)[8],
-        thread float (&)[8]) {}
-};
-#if SEISMIC_HAS_TENSOR_OPS
-// Unsigned 4-bit codes: two bytes hold four codes, a nibble each; value =
-// factor * scale code * code + bias factor * minimum code.
-template <typename FS, int EXPONENT, uint LOCAL_BITS, bool MIN, int BIAS_SIGN, typename F>
-struct int8_codes<packets::Packet<packets::Planes<4, 0>, packets::Unsigned,
-    packets::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, packets::LocalUnsigned<LOCAL_BITS>, 32u, MIN, BIAS_SIGN, 0u>, F>> {
-    typedef packets::Hier<FS, 256u, EXPONENT, 0, LOCAL_BITS, packets::LocalUnsigned<LOCAL_BITS>, 32u, MIN, BIAS_SIGN, 0u> K;
-    // Admitted where a factor of at most 16 bits times a byte code is exact
-    // in F32.
-    static constant constexpr bool biased = MIN;
-    static constant constexpr uint block_bytes = 16;
-    // A lane's eight codes of one row and block are one 4-byte word: byte x
-    // holds columns 2x (low nibble) and 2x + 1 of the lane's eight. The
-    // fragment's first four positions take the even columns, the last four
-    // the odd ones (`interleaved`; the operand is quantized to match).
-    static constant constexpr bool interleaved = true;
-    static constant constexpr uint slot_bytes = 4;
-    // Bytes of a block and of a lane's slot in the plane of high code bits
-    // (none here).
-    static constant constexpr uint high_block_bytes = 0, high_slot_bytes = 0;
-    static void slot(packets::weight_bytes at, packets::weight_bytes, thread char4 &first, thread char4 &second) {
-        const uint word = *slab::as<uint>(at);
-        first = as_type<char4>(word & 0x0f0f0f0fu);
-        second = as_type<char4>((word >> 4) & 0x0f0f0f0fu);
-    }
-    // A block's scale is factor * scale code, exact in F32 (a 16-bit
-    // factor's significand times a code of at most 8 bits): the factor is
-    // the 256 columns' and the scales are the integer codes, a byte each in
-    // the scratch.
-    static constant constexpr bool factored = true;
-    static void coefficients(packets::weight_bytes row, Rows16 layout, uint block, thread float &factor,
-        thread float (&scale)[8], thread float (&bias)[8]) {
-        typename K::run run = K::start(row, layout, block * K::packets);
-        factor = run.factor.scale(0);
-        // A block's bias, bias factor * minimum code, is exact in F32.
-        PROJECTION_UNROLL
-        for (uint i = 0; i < 8; ++i) {
-            const uint field = K::next(run);
-            scale[i] = float(K::scale_code(field, 0u));
-            bias[i] = MIN ? run.factor.bias(0) * float(K::min_code(field, 0u)) : 0.0f;
-        }
-    }
-};
-// Two's complement 8-bit codes, a scale per block.
-template <typename S, uint STORAGE, typename F>
-struct int8_codes<packets::Packet<packets::Planes<8, 0>, packets::Twos,
-    packets::Direct<S, 32u, false, STORAGE, 0>, F>> {
-    typedef packets::Direct<S, 32u, false, STORAGE, 0> K;
-    static constant constexpr bool biased = false;
-    static constant constexpr uint block_bytes = 32;
-    // A lane's eight codes of one row and block are eight bytes, in column
-    // order.
-    static constant constexpr bool interleaved = false;
-    static constant constexpr uint slot_bytes = 8;
-    static constant constexpr uint high_block_bytes = 0, high_slot_bytes = 0;
-    static void slot(packets::weight_bytes at, packets::weight_bytes, thread char4 &first, thread char4 &second) {
-        const uint2 words = *slab::as<uint2>(at);
-        first = as_type<char4>(words.x);
-        second = as_type<char4>(words.y);
-    }
-    static constant constexpr bool factored = false;
-    static void coefficients(packets::weight_bytes row, Rows16 layout, uint block, thread float &factor,
-        thread float (&scale)[8], thread float (&bias)[8]) {
-        packets::weight_bytes supers = layout.super_at(row, 0ul);
-        factor = 1.0f;
-        PROJECTION_UNROLL
-        for (uint i = 0; i < 8; ++i) {
-            scale[i] = K::at(supers, block * 8u + i).scale(0);
-            bias[i] = 0.0f;
-        }
-    }
-};
-#endif
+// Unpacks the five typed scratch buffers (`operand` for quantized rows,
+// `operand_factors` for row scales, `operand_scales` for block sums,
+// `biases` for weight biases, and `coefficients` for weight block coefficients
+// followed by quantized int8 codes for floating dense weights) into an
+// `int8_scratch` view matching `dense.seismic`.
+inline int8_scratch int8_scratch_of(device float *operand, device half *operand_factors,
+    device float *operand_scales, device half *biases, device float *coefficients, ulong coef_offset_rows,
+    ulong coef_total_rows, uint columns, ulong code_offset_rows = 0ul) {
+    const ulong min_chunks = (ulong(columns) / 32u + 31u) / 32u;
+    const ulong coef_blocks = metal::max(ulong(columns) / 32u, 3ul);
+    return {
+        reinterpret_cast<device uchar *>(operand),
+        operand_factors,
+        reinterpret_cast<device half *>(operand_scales),
+        coefficients + coef_offset_rows * coef_blocks,
+        biases + coef_offset_rows * min_chunks * 32u,
+        reinterpret_cast<device uint4 *>(
+            coefficients + coef_total_rows * coef_blocks + code_offset_rows * (ulong(columns) / 4u)),
+    };
+}
 
 // Whether an INT8 launch over the weights W, V... runs the int8 products:
 // on a device with tensor operations; elsewhere it takes the staged 64 x 64
 // tiles of the default form, with their results. INT8 = 1 names the int8
-// GEMM only of weights admitted to it whose codes one quantized operand
-// serves (`form(W, INT8)`, `INT8_INTERLEAVED`), which the declaration's
-// `where` requires; only a configuration that runs a launch forms it.
-// A function, not a class's constant: a class's static data member is a
-// constant of the program, which moves what follows it.
+// GEMM only of weights admitted to it (`form(W, INT8)`), which all share
+// the sequential quantized operand; only a configuration that runs a launch
+// forms it. A function, not a class's constant: a class's static data member
+// is a constant of the program, which moves what follows it.
 template <typename W, typename... V> constexpr bool int8_path() {
-    static_assert(int8_admitted<W>::value && (int8_admitted<V>::value && ...),
+    static_assert(packets::admits<W>::int8 && (packets::admits<V>::int8 && ...),
         "INT8 = 1 names the int8 GEMM of weights admitted to it");
-    static_assert(((int8_codes<V>::interleaved == int8_codes<W>::interleaved) && ...),
-        "INT8 = 1 names the int8 GEMM of weights one quantized operand serves");
     return SEISMIC_HAS_TENSOR_OPS;
 }
 
@@ -3664,10 +4425,10 @@ inline ulong int8_scale_at(uint m, uint g, uint groups) {
 
 // The activation pass: one threadgroup of 256 threads per row; a thread takes
 // 8 columns at a time, four neighbouring lanes one 32-column block. The block
-// is scaled by its largest magnitude / 127 (rounded to F16, the scale the
-// fold uses), rounded to nearest and stored in fragment order. Rows at or
-// past `m_rows` are zero.
-template <bool INTERLEAVED, typename In>
+// is scaled by `packets::int8_scale_of` of its peak
+// (`packets::magnitude_peak`), coded by `packets::int8_code_of` and stored in
+// sequential fragment order. Rows at or past `m_rows` are zero.
+template <typename In>
 inline void int8_quantize(thread const In &in, thread const int8_scratch &s, uint m_rows, uint columns, uint m,
     uint thread_index, uint lane, float inverse) {
     const uint groups = columns / 32u;
@@ -3678,22 +4439,20 @@ inline void int8_quantize(thread const In &in, thread const int8_scratch &s, uin
             in.load8(m, chunk * 8u, inverse, even, odd);
         const float4 a = float4(even.x, odd.x, even.y, odd.y), b = float4(even.z, odd.z, even.w, odd.w);
         const uint g = chunk / 4u, first = (chunk % 4u) * 8u;
-        const float4 peaks = metal::max(metal::abs(a), metal::abs(b));
-        float peak = metal::max(metal::max(peaks.x, peaks.y), metal::max(peaks.z, peaks.w));
+        uint peak = packets::magnitude_peak(0u, even, odd);
         peak = metal::max(peak, simd_shuffle_xor(peak, ushort(1)));
         peak = metal::max(peak, simd_shuffle_xor(peak, ushort(2)));
-        const float scale = float(half(peak / 127.0f));
-        const float reciprocal = scale > 0.0f ? 1.0f / scale : 0.0f;
-        const int4 qa = metal::clamp(int4(metal::rint(a * reciprocal)), -127, 127);
-        const int4 qb = metal::clamp(int4(metal::rint(b * reciprocal)), -127, 127);
+        const float scale = packets::int8_scale_of(as_type<float>(peak));
+        const int4 qa = int4(packets::int8_code_of(a.x, scale), packets::int8_code_of(a.y, scale),
+            packets::int8_code_of(a.z, scale), packets::int8_code_of(a.w, scale));
+        const int4 qb = int4(packets::int8_code_of(b.x, scale), packets::int8_code_of(b.y, scale),
+            packets::int8_code_of(b.z, scale), packets::int8_code_of(b.w, scale));
         // The chunk's eight columns are one lane's of the block (column
-        // class `first / 2`); its fragment holds them as two fours.
-        const char4 low = INTERLEAVED ? char4(int4(qa.x, qa.z, qb.x, qb.z)) : char4(qa);
-        const char4 high = INTERLEAVED ? char4(int4(qa.y, qa.w, qb.y, qb.w)) : char4(qb);
+        // class `first / 2`); its fragment holds them sequentially as two fours.
         device char4 *to = reinterpret_cast<device char4 *>(s.quantized
             + ((ulong(tile) * groups + g) * 32u + int8_lane::of(rr, first / 2u)) * 32u);
-        to[h] = low;
-        to[4u + h] = high;
+        to[h] = char4(qa);
+        to[4u + h] = char4(qb);
         float sum = float(qa.x + qa.y + qa.z + qa.w + qb.x + qb.y + qb.z + qb.w);
         sum += simd_shuffle_xor(sum, ushort(1));
         sum += simd_shuffle_xor(sum, ushort(2));
@@ -3708,13 +4467,90 @@ inline void int8_quantize(thread const In &in, thread const int8_scratch &s, uin
 }
 
 // A 32-row weight tile's factored coefficients, in 16-byte words: the rows'
-// factors of 256-column block `block`, and their scale bytes of the four
-// blocks from `g` (a multiple of four), for row class r.
+// factors of 256-column block `block`, and their scale bytes of four
+// 32-column groups (`local_groups == 1`) or two 32-column groups of two
+// 16-column halves (`local_groups == 2`), for row class r.
+inline uint int8_blocks(uint groups) { return (groups + 7u) / 8u; }
+template <uint LOCAL_GROUPS>
 inline ulong int8_factor_at(uint tile, uint block, uint r, uint groups) {
-    return ulong(tile) * groups * 3u + block * 8u + r;
+    const uint blocks = int8_blocks(groups);
+    const uint tile_words = LOCAL_GROUPS == 2u ? (blocks + (groups + 1u) / 2u) * 8u : blocks * 24u;
+    return ulong(tile) * tile_words + block * 8u + r;
 }
+template <uint LOCAL_GROUPS>
 inline ulong int8_scale_bytes_at(uint tile, uint g, uint r, uint groups) {
-    return ulong(tile) * groups * 3u + groups + g * 2u + r;
+    const uint blocks = int8_blocks(groups);
+    const uint tile_words = LOCAL_GROUPS == 2u ? (blocks + (groups + 1u) / 2u) * 8u : blocks * 24u;
+    const uint scale_word = LOCAL_GROUPS == 2u ? (g / 2u) * 8u : g * 2u;
+    return ulong(tile) * tile_words + blocks * 8u + scale_word + r;
+}
+
+// Pack four rows' local scale values at index `idx` into unsigned or signed byte word.
+template <bool SIGNED>
+inline uint int8_pack_scale_word(thread const float (&scale)[4][16], uint idx) {
+    const float4 v = float4(scale[0][idx], scale[1][idx], scale[2][idx], scale[3][idx]);
+    return SIGNED ? as_type<uint>(char4(v)) : as_type<uint>(uchar4(v));
+}
+
+inline int8_t int8_quantize_dense_value(float x, float scale, float inverse) {
+    const float scaled = inverse > 0.0f ? x * inverse : (scale > 0.0f ? x / scale : 0.0f);
+    return int8_t(int(metal::clamp(metal::rint(scaled), -127.0f, 127.0f)));
+}
+
+template <typename W>
+inline void int8_dense_coefficients(thread const Weights<W> &w, thread const int8_scratch &s, uint tile, uint r,
+    uint block, uint groups, uint count) {
+    typename Weights<W>::located_row row_loc[4];
+    PROJECTION_UNROLL
+    for (uint q = 0; q < 4; ++q)
+        row_loc[q] = w.locate_row(tile * 32u + r + 8u * q);
+    device float4 *scales = reinterpret_cast<device float4 *>(s.coefficients)
+        + (ulong(tile) * groups + block * 8u) * 8u + r;
+    for (uint i = 0; i < count; ++i) {
+        const uint g = block * 8u + i;
+        float row_scale[4];
+        uint2 packed[4][4];
+        PROJECTION_UNROLL
+        for (uint q = 0; q < 4; ++q) {
+            const typename W::packet pkt = w.matrix.packet(w.at_row(row_loc[q]), g);
+            float4 even[4], odd[4];
+            uint peak = 0u;
+            PROJECTION_UNROLL
+            for (uint slot = 0; slot < 4; ++slot) {
+                W::values(pkt, slot, even[slot], odd[slot]);
+                peak = packets::magnitude_peak(peak, even[slot], odd[slot]);
+            }
+            const float p = as_type<float>(peak);
+            float d = NAN;
+            if (p < INFINITY) {
+                d = p == 0.0f ? 0.0f : p * (1.0f / 127.0f);
+                if (d > 0.0f && d * 127.0f < p)
+                    d = as_type<float>(as_type<uint>(d) + 1u);
+            }
+            const float inv = d >= 0x1p-120f ? (1.0f / d) : 0.0f;
+            row_scale[q] = d;
+            PROJECTION_UNROLL
+            for (uint slot = 0; slot < 4; ++slot) {
+                const char4 first = char4(
+                    int8_quantize_dense_value(even[slot].x, d, inv), int8_quantize_dense_value(odd[slot].x, d, inv),
+                    int8_quantize_dense_value(even[slot].y, d, inv), int8_quantize_dense_value(odd[slot].y, d, inv));
+                const char4 second = char4(
+                    int8_quantize_dense_value(even[slot].z, d, inv), int8_quantize_dense_value(odd[slot].z, d, inv),
+                    int8_quantize_dense_value(even[slot].w, d, inv), int8_quantize_dense_value(odd[slot].w, d, inv));
+                packed[q][slot] = uint2(as_type<uint>(first), as_type<uint>(second));
+            }
+        }
+        scales[i * 8u] = float4(row_scale[0], row_scale[1], row_scale[2], row_scale[3]);
+        const ulong base = ((ulong(tile) * groups + g) * 2u) * 32u;
+        PROJECTION_UNROLL
+        for (uint h = 0; h < 2; ++h) {
+            PROJECTION_UNROLL
+            for (uint slot = 0; slot < 4; ++slot) {
+                s.codes[base + h * 32u + int8_lane::of(r, slot * 4u)] = uint4(packed[2u * h][slot],
+                    packed[2u * h + 1u][slot]);
+            }
+        }
+    }
 }
 
 // The coefficient pass: one thread per (32-row weight tile, row class r,
@@ -3722,65 +4558,223 @@ inline ulong int8_scale_bytes_at(uint tile, uint g, uint r, uint groups) {
 template <typename W>
 inline void int8_coefficients(thread const Weights<W> &w, thread const int8_scratch &s, uint rows, uint columns,
     uint item) {
-    const uint groups = columns / 32u, blocks = columns / 256u;
+    const uint groups = columns / 32u, blocks = int8_blocks(groups);
     const uint set = item / blocks, block = item % blocks;
     const uint tile = set / 8u, r = set & 7u;
     if (tile * 32u >= rows)
         return;
-    float4 factor;
-    float scale[4][8], bias[4][8];
-    PROJECTION_UNROLL
-    for (uint q = 0; q < 4; ++q) {
-        const uint n = tile * 32u + r + 8u * q;
-        float row_factor;
-        int8_codes<W>::coefficients(w.row(n), w.geometry(n), block, row_factor, scale[q], bias[q]);
-        factor[q] = row_factor;
-    }
-    if constexpr (int8_codes<W>::factored) {
-        device uint4 *words = reinterpret_cast<device uint4 *>(s.coefficients);
-        words[int8_factor_at(tile, block, r, groups)] = as_type<uint4>(factor);
-        PROJECTION_UNROLL
-        for (uint j = 0; j < 2; ++j) {
-            uint4 bytes;
-            PROJECTION_UNROLL
-            for (uint x = 0; x < 4; ++x) {
-                const uint i = 4u * j + x;
-                bytes[x] = as_type<uint>(uchar4(float4(scale[0][i], scale[1][i], scale[2][i], scale[3][i])));
-            }
-            words[int8_scale_bytes_at(tile, block * 8u + 4u * j, r, groups)] = bytes;
-        }
+    const uint count = metal::min(8u, groups - block * 8u);
+    if constexpr (packets::dense_weight<W>::value) {
+        int8_dense_coefficients(w, s, tile, r, block, groups, count);
+        return;
     } else {
-        device float4 *scales = reinterpret_cast<device float4 *>(s.coefficients)
-            + (ulong(tile) * groups + block * 8u) * 8u + r;
+        float4 factor;
+        float scale[4][16], bias[4][8];
         PROJECTION_UNROLL
-        for (uint i = 0; i < 8; ++i)
-            scales[i * 8u] = factor * float4(scale[0][i], scale[1][i], scale[2][i], scale[3][i]);
-    }
-    if constexpr (int8_codes<W>::biased) {
-        // A 16-row tile's rows r, r + 8 by four blocks are a lane's eight
-        // biases of half a fragment.
-        PROJECTION_UNROLL
-        for (uint pair = 0; pair < 2; ++pair) {
-            const uint n = tile * 32u + 16u * pair + r;
+        for (uint q = 0; q < 4; ++q) {
+            const uint n = tile * 32u + r + 8u * q;
+            float row_factor;
+            packets::int8<W>::coefficients(w.locate(n), block, count, row_factor, scale[q], bias[q]);
+            factor[q] = row_factor;
+        }
+        constexpr bool SIGNED = packets::int8<W>::signed_scales;
+        constexpr uint LOCAL_GROUPS = packets::int8<W>::local_groups;
+        static_assert(!packets::int8<W>::biased || LOCAL_GROUPS == 1u, "biased int8 uses one local group per 32 cols");
+        if constexpr (packets::int8<W>::factored) {
+            device uint4 *words = reinterpret_cast<device uint4 *>(s.coefficients);
+            words[int8_factor_at<LOCAL_GROUPS>(tile, block, r, groups)] = as_type<uint4>(factor);
+            constexpr uint WORD_GROUPS = LOCAL_GROUPS == 2u ? 2u : 4u;
+            constexpr uint J_COUNT = 8u / WORD_GROUPS;
             PROJECTION_UNROLL
-            for (uint j = 0; j < 2; ++j) {
-                const half4 near = half4(float4(bias[2u * pair][4u * j], bias[2u * pair][4u * j + 1u],
-                    bias[2u * pair][4u * j + 2u], bias[2u * pair][4u * j + 3u]));
-                const half4 far = half4(float4(bias[2u * pair + 1u][4u * j], bias[2u * pair + 1u][4u * j + 1u],
-                    bias[2u * pair + 1u][4u * j + 2u], bias[2u * pair + 1u][4u * j + 3u]));
-                *reinterpret_cast<device uint4 *>(s.biases + int8_bias_at(n, block * 8u + 4u * j, groups))
-                    = uint4(as_type<uint2>(near), as_type<uint2>(far));
+            for (uint j = 0; j < J_COUNT; ++j) {
+                if (LOCAL_GROUPS == 2u && j * 2u >= count)
+                    break;
+                uint4 bytes;
+                PROJECTION_UNROLL
+                for (uint x = 0; x < 4; ++x)
+                    bytes[x] = int8_pack_scale_word<SIGNED>(scale, 4u * j + x);
+                words[int8_scale_bytes_at<LOCAL_GROUPS>(tile, block * 8u + WORD_GROUPS * j, r, groups)] = bytes;
             }
-            // The blocks that pad the min-term product's last 32 are zero.
-            if (block == blocks - 1u) {
-                for (uint g = groups; g < int8_min_chunks(groups) * 32u; g += 4u)
-                    *reinterpret_cast<device uint4 *>(s.biases + int8_bias_at(n, g, groups)) = uint4(0u);
+        } else {
+            device float4 *scales = reinterpret_cast<device float4 *>(s.coefficients)
+                + (ulong(tile) * groups + block * 8u) * 8u + r;
+            PROJECTION_UNROLL
+            for (uint i = 0; i < 8; ++i) {
+                if (i < count)
+                    scales[i * 8u] = factor * float4(scale[0][i], scale[1][i], scale[2][i], scale[3][i]);
+            }
+        }
+        if constexpr (packets::int8<W>::biased) {
+            // A 16-row tile's rows r, r + 8 by four blocks are a lane's eight
+            // biases of half a fragment.
+            PROJECTION_UNROLL
+            for (uint pair = 0; pair < 2; ++pair) {
+                const uint n = tile * 32u + 16u * pair + r;
+                PROJECTION_UNROLL
+                for (uint j = 0; j < 2; ++j) {
+                    const half4 near = half4(float4(bias[2u * pair][4u * j], bias[2u * pair][4u * j + 1u],
+                        bias[2u * pair][4u * j + 2u], bias[2u * pair][4u * j + 3u]));
+                    const half4 far = half4(float4(bias[2u * pair + 1u][4u * j], bias[2u * pair + 1u][4u * j + 1u],
+                        bias[2u * pair + 1u][4u * j + 2u], bias[2u * pair + 1u][4u * j + 3u]));
+                    *reinterpret_cast<device uint4 *>(s.biases + int8_bias_at(n, block * 8u + 4u * j, groups))
+                        = uint4(as_type<uint2>(near), as_type<uint2>(far));
+                }
+                // The blocks that pad the min-term product's last 32 are zero.
+                if (block == blocks - 1u) {
+                    for (uint g = blocks * 8u; g < int8_min_chunks(groups) * 32u; g += 4u)
+                        *reinterpret_cast<device uint4 *>(s.biases + int8_bias_at(n, g, groups)) = uint4(0u);
+                }
             }
         }
     }
 }
 
+template <typename W, bool DENSE = packets::dense_weight<W>::value>
+struct int8_weight_reader {
+    uint codes[4], high[4];
+    uint block_step, high_step;
+
+    int8_weight_reader(thread const Weights<W> &w, thread const int8_scratch &, uint tile_n, uint, uint,
+        int8_lane at) {
+        const uint n0 = tile_n * 32u;
+        constexpr uint SLOT = packets::int8<W>::slot_bytes;
+        constexpr uint HIGH = packets::int8<W>::high_block_bytes;
+        PROJECTION_UNROLL
+        for (uint q = 0; q < 4; ++q) {
+            codes[q] = w.codes_at(n0 + at.r + 8u * q, packets::int8<W>::block_bytes, 0u) + at.c / 4u * SLOT;
+            high[q] = HIGH != 0 ? w.high_at(n0 + at.r + 8u * q, HIGH, 0u) + at.c / 4u * packets::int8<W>::high_slot_bytes
+                : 0u;
+        }
+        block_step = packets::int8<W>::block_bytes * w.tile();
+        high_step = HIGH * w.tile();
+    }
+
+    inline void load_pair(thread const Weights<W> &w, uint g, uint i, thread char4 (&first)[2],
+        thread char4 (&second)[2]) const {
+        PROJECTION_UNROLL
+        for (uint h = 0; h < 2; ++h) {
+            packets::int8<W>::slot(w.matrix.base + codes[2u * i + h] + g * block_step,
+                w.matrix.base + high[2u * i + h] + g * high_step, first[h], second[h]);
+        }
+    }
+};
+
+template <typename W>
+struct int8_weight_reader<W, true> {
+    device const uint4 *dense_codes;
+
+    int8_weight_reader(thread const Weights<W> &, thread const int8_scratch &s, uint tile_n, uint groups,
+        uint lane, int8_lane)
+        : dense_codes(s.codes + ulong(tile_n) * groups * 64u + lane) {}
+
+    inline void load_pair(thread const Weights<W> &, uint g, uint i, thread char4 (&first)[2],
+        thread char4 (&second)[2]) const {
+        const uint4 pair = dense_codes[g * 64u + i * 32u];
+        first[0] = as_type<char4>(pair.x);
+        second[0] = as_type<char4>(pair.y);
+        first[1] = as_type<char4>(pair.z);
+        second[1] = as_type<char4>(pair.w);
+    }
+};
+
 #if SEISMIC_HAS_TENSOR_OPS
+
+template <typename W>
+struct int8_scale_cursor {
+    device const uint4 *scales;
+    device const uint4 *coefficients;
+    uint scales_at, coefficients_at, factors_at, half_id;
+    float4 factor;
+    uint4 scale_bytes;
+
+    int8_scale_cursor(thread const int8_scratch &s, uint tile_m, uint tile_n, uint groups, int8_lane at)
+        : scales(reinterpret_cast<device const uint4 *>(s.row_scales)),
+          coefficients(reinterpret_cast<device const uint4 *>(s.coefficients)),
+          scales_at(tile_m * groups * 4u + at.c / 4u),
+          coefficients_at(packets::int8<W>::factored
+                  ? uint(int8_scale_bytes_at<packets::int8<W>::local_groups>(tile_n, 0u, at.r, groups))
+                  : tile_n * groups * 8u + at.r),
+          factors_at(uint(int8_factor_at<packets::int8<W>::local_groups>(tile_n, 0u, at.r, groups))),
+          half_id((at.c >> 3u) & 1u),
+          factor(float4(0.0f)),
+          scale_bytes(uint4(0u)) {}
+
+    inline void load(uint g, thread float4 &near, thread float4 &far, thread float4 &weight, thread int4 &row_ls) {
+        const uint4 operand = scales[scales_at + g * 4u];
+        near = float4(as_type<half4>(operand.xy));
+        far = float4(as_type<half4>(operand.zw));
+        row_ls = int4(1);
+        if constexpr (packets::int8<W>::factored) {
+            constexpr bool SIGNED_SCALES = packets::int8<W>::signed_scales;
+            if ((g & 7u) == 0u)
+                factor = as_type<float4>(coefficients[factors_at + g]);
+            if constexpr (packets::int8<W>::local_groups == 2u) {
+                if ((g & 1u) == 0u)
+                    scale_bytes = coefficients[coefficients_at + g * 4u];
+                const uint ls_word = scale_bytes[(g & 1u) * 2u + half_id];
+                row_ls = SIGNED_SCALES ? int4(as_type<char4>(ls_word)) : int4(as_type<uchar4>(ls_word));
+                weight = factor;
+            } else {
+                if ((g & 3u) == 0u)
+                    scale_bytes = coefficients[coefficients_at + g * 2u];
+                const float4 local_scale = SIGNED_SCALES
+                    ? float4(as_type<char4>(scale_bytes[g & 3u]))
+                    : float4(as_type<uchar4>(scale_bytes[g & 3u]));
+                weight = factor * local_scale;
+            }
+        } else {
+            weight = as_type<float4>(coefficients[coefficients_at + g * 8u]);
+        }
+    }
+};
+
+template <typename W, typename In>
+inline float int8_exact_group_dot(thread const In &in, thread const Weights<W> &w, uint m, uint n, uint g) {
+    const typename W::packet pkt = w.packet(n, g);
+    float sum = 0.0f;
+    PROJECTION_UNROLL
+    for (uint slot = 0; slot < 4u; ++slot) {
+        float4 ae, ao, we, wo;
+        in.load8(m, g * 32u + slot * 8u, 1.0f, ae, ao);
+        W::values(pkt, slot, we, wo);
+        const float4 e = ae * we, o = ao * wo;
+        sum += (e.x + o.x) + (e.y + o.y) + (e.z + o.z) + (e.w + o.w);
+    }
+    return sum;
+}
+
+template <typename W, typename In>
+inline void gemm_int8_exceptional_groups(thread const In &in, thread const Weights<W> &w,
+    thread const int8_scratch &s, uint m_rows, uint rows, uint groups, uint m0, uint n0, int8_lane at,
+    thread float (&f)[2][16]) {
+    int8_scale_cursor<W> cursor(s, m0 / 32u, n0 / 32u, groups, at);
+    for (uint g = 0; g < groups; ++g) {
+        float4 near, far, weight;
+        int4 row_ls;
+        cursor.load(g, near, far, weight, row_ls);
+        PROJECTION_UNROLL
+        for (uint i = 0; i < 2; ++i) {
+            const float4 s00 = near * weight[2u * i], s10 = near * weight[2u * i + 1u];
+            const float4 s01 = far * weight[2u * i], s11 = far * weight[2u * i + 1u];
+            if (metal::all(metal::isfinite(s00)) && metal::all(metal::isfinite(s10))
+                && metal::all(metal::isfinite(s01)) && metal::all(metal::isfinite(s11)))
+                continue;
+            const uint n_lo = n0 + 16u * i + at.r, n_hi = n_lo + 8u;
+            PROJECTION_UNROLL
+            for (uint16_t x = 0; x < 4; ++x) {
+                const uint m_near = m0 + at.c + x, m_far = m_near + 16u;
+                if (!metal::isfinite(s00[x]) && m_near < m_rows && n_lo < rows)
+                    f[i][x] += int8_exact_group_dot(in, w, m_near, n_lo, g);
+                if (!metal::isfinite(s10[x]) && m_near < m_rows && n_hi < rows)
+                    f[i][4 + x] += int8_exact_group_dot(in, w, m_near, n_hi, g);
+                if (!metal::isfinite(s01[x]) && m_far < m_rows && n_lo < rows)
+                    f[i][8 + x] += int8_exact_group_dot(in, w, m_far, n_lo, g);
+                if (!metal::isfinite(s11[x]) && m_far < m_rows && n_hi < rows)
+                    f[i][12 + x] += int8_exact_group_dot(in, w, m_far, n_hi, g);
+            }
+        }
+    }
+}
 
 // One simdgroup's 32 x 32 tile at (m0, n0) with the weights as the left
 // operand: two 16-row weight fragments against one 32-row operand fragment
@@ -3788,10 +4782,12 @@ inline void int8_coefficients(thread const Weights<W> &w, thread const int8_scra
 // n0 + 16 i + r + 8 ((e >> 2) & 1) and operand row
 // m0 + c + (e & 3) + 16 (e >> 3) (`int8_weight_row`, `int8_operand_row`). A
 // lane reads each of its four weight rows' codes of a block in one load of
-// that row's packet.
-template <typename W>
-inline void gemm_int8_products(thread const Weights<W> &w, thread const int8_scratch &s, uint k, uint m0, uint n0,
-    uint lane, thread float (&f)[2][16]) {
+// that row's packet. Exceptional blocks (non-finite scales or scale-product
+// overflow) skip the quantized contribution and fall back to exact F32 group
+// dots after the quantized pass, keeping the finite fast path untouched.
+template <typename W, typename In>
+inline void gemm_int8_products(thread const In &in, thread const Weights<W> &w, thread const int8_scratch &s,
+    uint m_rows, uint rows, uint k, uint m0, uint n0, uint lane, thread float (&f)[2][16]) {
     const uint groups = k / 32u;
     const int8_lane at(lane);
     const uint tile_m = m0 / 32u, tile_n = n0 / 32u;
@@ -3809,7 +4805,7 @@ inline void gemm_int8_products(thread const Weights<W> &w, thread const int8_scr
     }
     // The min term: sum over blocks of (weight block bias) x (row block
     // sum), 32 blocks per F16 product.
-    if constexpr (int8_codes<W>::biased) {
+    if constexpr (packets::int8<W>::biased) {
         constexpr auto bias_descriptor = mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
         mpp::tensor_ops::matmul2d<bias_descriptor, metal::execution_simdgroup> bias_op;
@@ -3859,50 +4855,21 @@ inline void gemm_int8_products(thread const Weights<W> &w, thread const int8_scr
             f[1][e] = min1[e] * 64.0f;
         }
     }
-    // The lane's positions as 32-bit offsets from the bound buffers: a
-    // per-lane pointer is a 64-bit register held through the loop. Weight
-    // row q of the lane is n0 + r + 8 q (fragment q / 2, its row q % 2).
-    constexpr uint SLOT = int8_codes<W>::slot_bytes;
-    constexpr uint HIGH = int8_codes<W>::high_block_bytes;
-    uint codes[4], high[4];
-    PROJECTION_UNROLL
-    for (uint q = 0; q < 4; ++q) {
-        codes[q] = w.codes_at(n0 + at.r + 8u * q, int8_codes<W>::block_bytes, 0u) + at.c / 4u * SLOT;
-        high[q] = HIGH != 0 ? w.high_at(n0 + at.r + 8u * q, HIGH, 0u) + at.c / 4u * int8_codes<W>::high_slot_bytes
-            : 0u;
-    }
-    // Bytes between a row's consecutive blocks (a row tile's rows of one
-    // block are adjacent).
-    const uint block_step = int8_codes<W>::block_bytes * w.layout.tile, high_step = HIGH * w.layout.tile;
+    // For quantized weights, the lane's positions as 32-bit offsets from the
+    // bound buffers (weight row q is n0 + r + 8 q); for floating dense weights,
+    // one pre-offset coalesced uint4 pointer into quantized scratch codes.
+    const int8_weight_reader<W> reader(w, s, tile_n, groups, lane, at);
     device const uint4 *right_codes = reinterpret_cast<device const uint4 *>(s.quantized);
-    device const uint4 *scales = reinterpret_cast<device const uint4 *>(s.row_scales);
-    device const uint4 *coefficients = reinterpret_cast<device const uint4 *>(s.coefficients);
     const uint right_at = (tile_m * groups * 32u + lane) * 2u;
-    const uint scales_at = tile_m * groups * 4u + at.c / 4u;
-    constexpr bool FACTORED = int8_codes<W>::factored;
-    const uint coefficients_at = FACTORED ? uint(int8_scale_bytes_at(tile_n, 0u, at.r, groups))
-        : tile_n * groups * 8u + at.r;
-    const uint factors_at = uint(int8_factor_at(tile_n, 0u, at.r, groups));
-    // FACTORED: the four rows' factors of the 256 columns and their scale
-    // bytes of four blocks, each one load for its blocks.
-    float4 factor = float4(0.0f);
-    uint4 scale_bytes = uint4(0u);
+    int8_scale_cursor<W> cursor(s, tile_m, tile_n, groups, at);
+    constexpr uint LOCAL_GROUPS = packets::int8<W>::local_groups;
+    bool has_exceptional = false;
+    (void)has_exceptional;
     for (uint g = 0; g < groups; ++g) {
         const uint4 a0 = right_codes[right_at + g * 64u], a1 = right_codes[right_at + g * 64u + 1u];
-        // The operand rows' scales (columns c .. c + 3 and c + 16 .. c + 19
-        // of the destination) and the four weight rows' coefficients.
-        const uint4 operand = scales[scales_at + g * 4u];
-        const float4 near = float4(as_type<half4>(operand.xy)), far = float4(as_type<half4>(operand.zw));
-        float4 weight;
-        if constexpr (FACTORED) {
-            if ((g & 7u) == 0u)
-                factor = as_type<float4>(coefficients[factors_at + g]);
-            if ((g & 3u) == 0u)
-                scale_bytes = coefficients[coefficients_at + g * 2u];
-            weight = factor * float4(as_type<uchar4>(scale_bytes[g & 3u]));
-        } else {
-            weight = as_type<float4>(coefficients[coefficients_at + g * 8u]);
-        }
+        float4 near, far, weight;
+        int4 row_ls;
+        cursor.load(g, near, far, weight, row_ls);
         right_t right = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
         PROJECTION_UNROLL
         for (uint16_t e = 0; e < 16; ++e) {
@@ -3912,11 +4879,16 @@ inline void gemm_int8_products(thread const Weights<W> &w, thread const int8_scr
         PROJECTION_UNROLL
         for (uint i = 0; i < 2; ++i) {
             left_t left = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+            char4 pair_first[2], pair_second[2];
+            reader.load_pair(w, g, i, pair_first, pair_second);
             PROJECTION_UNROLL
             for (uint16_t h = 0; h < 2; ++h) {
-                char4 first, second;
-                int8_codes<W>::slot(w.base + codes[2u * i + h] + g * block_step,
-                    w.base + high[2u * i + h] + g * high_step, first, second);
+                char4 first = pair_first[h], second = pair_second[h];
+                if constexpr (LOCAL_GROUPS == 2u) {
+                    const int s_q = row_ls[2u * i + h];
+                    first = char4(int4(first) * s_q);
+                    second = char4(int4(second) * s_q);
+                }
                 PROJECTION_UNROLL
                 for (uint16_t x = 0; x < 4; ++x) {
                     left[uint16_t(4 * h) + x] = first[x];
@@ -3927,14 +4899,29 @@ inline void gemm_int8_products(thread const Weights<W> &w, thread const int8_scr
             op.run(left, right, product);
             const float4 s00 = near * weight[2u * i], s10 = near * weight[2u * i + 1u];
             const float4 s01 = far * weight[2u * i], s11 = far * weight[2u * i + 1u];
+            float4 g00 = s00, g10 = s10, g01 = s01, g11 = s11;
+            if constexpr (packets::dense_weight<W>::value) {
+                if (!(metal::all(metal::isfinite(s00)) && metal::all(metal::isfinite(s10))
+                        && metal::all(metal::isfinite(s01)) && metal::all(metal::isfinite(s11)))) {
+                    has_exceptional = true;
+                    g00 = metal::select(s00, float4(0.0f), !metal::isfinite(s00));
+                    g10 = metal::select(s10, float4(0.0f), !metal::isfinite(s10));
+                    g01 = metal::select(s01, float4(0.0f), !metal::isfinite(s01));
+                    g11 = metal::select(s11, float4(0.0f), !metal::isfinite(s11));
+                }
+            }
             PROJECTION_UNROLL
             for (uint16_t x = 0; x < 4; ++x) {
-                f[i][x] = metal::fma(float(product[x]), s00[x], f[i][x]);
-                f[i][4 + x] = metal::fma(float(product[4 + x]), s10[x], f[i][4 + x]);
-                f[i][8 + x] = metal::fma(float(product[8 + x]), s01[x], f[i][8 + x]);
-                f[i][12 + x] = metal::fma(float(product[12 + x]), s11[x], f[i][12 + x]);
+                f[i][x] = metal::fma(float(product[x]), g00[x], f[i][x]);
+                f[i][4 + x] = metal::fma(float(product[4 + x]), g10[x], f[i][4 + x]);
+                f[i][8 + x] = metal::fma(float(product[8 + x]), g01[x], f[i][8 + x]);
+                f[i][12 + x] = metal::fma(float(product[12 + x]), g11[x], f[i][12 + x]);
             }
         }
+    }
+    if constexpr (packets::dense_weight<W>::value) {
+        if (has_exceptional)
+            gemm_int8_exceptional_groups(in, w, s, m_rows, rows, groups, m0, n0, at, f);
     }
 }
 
@@ -3946,47 +4933,57 @@ inline uint int8_operand_row(int8_lane at, uint e) { return at.c + (e & 3u) + 16
 #endif
 
 // The INT8 launch: threadgroups of four simdgroups, each one 32 x 32
-// `gemm_int8_products`, in one of two tile shapes (the grid's physical shape
+// `gemm_int8_products`, in one of three tile shapes (the grid's physical shape
 // decides the rate, so the shape is the launch's). TILE 128, grid
 // (ceil(M / 128), rows / 32): 128 rows by 32 weight rows. TILE 64, grid
-// (rows / 64, ceil(M / 64)): 64 x 64, a simdgroup a quarter each, where the
-// launch runs the int8 products (PATH, `int8_path`); otherwise the staged
-// 64 x 64 tiles of the default form, with its results (the TILE 128 grid's
-// threadgroups in order take them in order; rows is a multiple of 64).
+// (rows / 64, ceil(M / 64)): 64 x 64, a simdgroup a quarter each. TILE 32,
+// grid (ceil(M / 32), ceil(rows / 128)): 32 rows by 128 weight rows, the
+// tile of rows that share one weight only 32 at a time (a grouped expert
+// block's). That where the launch runs the int8 products (PATH,
+// `int8_path`); otherwise the staged tiles of the default form, with its
+// results: 64 x 64 (the TILE 128 grid's threadgroups in order take them in
+// order; rows is a multiple of 64), or a TILE 32 threadgroup's two 32 x 64.
 template <typename W, uint TILE, bool PATH, typename In, typename Out>
 inline void gemm_int8(thread const In &in, thread const Out &out, thread const Weights<W> &w,
     thread const int8_scratch &s, uint m_rows, uint rows, uint k, uint gx, uint gy, threadgroup uchar *shared,
     uint sg, uint lane) {
-    static_assert(TILE == 128 || TILE == 64, "an int8 tile is 128 x 32 or 64 x 64");
+    static_assert(TILE == 128 || TILE == 64 || TILE == 32, "an int8 tile is 128 x 32, 64 x 64 or 32 x 128");
 #if SEISMIC_HAS_TENSOR_OPS
     if constexpr (PATH) {
-        const uint m0 = TILE == 128 ? gx * 128u + sg * 32u : gx * 64u + (sg / 2u) * 32u;
-        const uint n0 = TILE == 128 ? gy * 32u : gy * 64u + (sg % 2u) * 32u;
+        const uint m0 = TILE == 128 ? gx * 128u + sg * 32u : TILE == 64 ? gx * 64u + (sg / 2u) * 32u : gx * 32u;
+        const uint n0 = TILE == 128 ? gy * 32u : TILE == 64 ? gy * 64u + (sg % 2u) * 32u : gy * 128u + sg * 32u;
+        // A TILE 32 threadgroup's last weight rows may lie past `rows`.
+        if (TILE == 32 && n0 >= rows)
+            return;
         const int8_lane at(lane);
         float f[2][16];
-        gemm_int8_products<W>(w, s, k, m0, n0, lane, f);
+        gemm_int8_products<W>(in, w, s, m_rows, rows, k, m0, n0, lane, f);
         // A lane holds eight operand rows (elements e with the same
         // (e & 3) + 4 (e >> 3)), four weight rows of each: a row's result
         // and residual rows are resolved once.
-        PROJECTION_UNROLL
-        for (uint column = 0; column < 8; ++column) {
-            const uint e0 = (column & 3u) + 8u * (column >> 2);
-            const uint m = m0 + int8_operand_row(at, e0);
-            if (m < m_rows) {
-                const auto row = out.row(m);
-                PROJECTION_UNROLL
-                for (uint i = 0; i < 2; ++i) {
+        with_static_round(out, [&](auto resolved) {
+            PROJECTION_UNROLL
+            for (uint column = 0; column < 8; ++column) {
+                const uint e0 = (column & 3u) + 8u * (column >> 2);
+                const uint m = m0 + int8_operand_row(at, e0);
+                if (m < m_rows) {
+                    const auto row = row_of(resolved, m);
                     PROJECTION_UNROLL
-                    for (uint h = 0; h < 2; ++h)
-                        row.store(n0 + int8_weight_row(at, i, e0 + 4u * h), f[i][e0 + 4u * h]);
+                    for (uint i = 0; i < 2; ++i) {
+                        PROJECTION_UNROLL
+                        for (uint h = 0; h < 2; ++h)
+                            row.store(n0 + int8_weight_row(at, i, e0 + 4u * h), f[i][e0 + 4u * h]);
+                    }
                 }
             }
-        }
+        });
         return;
     }
 #endif
     if constexpr (TILE == 64) {
         gemm<W, 64, 64>(in, out, w, m_rows, rows, k, gx, gy, shared, sg, lane);
+    } else if constexpr (TILE == 32) {
+        gemm_halves<W>(in, out, w, m_rows, rows, k, gx, gy, shared, sg, lane);
     } else {
         const uint columns = rows / 64u;
         const uint index = gy * ((m_rows + 127u) / 128u) + gx;
@@ -3996,37 +4993,47 @@ inline void gemm_int8(thread const In &in, thread const Out &out, thread const W
 }
 
 // The paired INT8 launch (gate and up weights over one operand): a tile of
-// 64 rows by 32 features; simdgroups 0 and 2 sum the gate weights' products
-// for the tile's two 32-row halves, 1 and 3 the up weights', and each up
+// two 32 x 32 halves, 64 rows by 32 features (TILE 64) or, for rows that
+// share their weights only 32 at a time (a grouped expert block's), 32 rows
+// by 64 features (TILE 32); simdgroups 0 and 2 sum the gate weights'
+// products of the two halves, 1 and 3 the up weights', and each up
 // simdgroup stores the pair with its gate simdgroup's sums, exchanged through
 // `exchange` (2 x 32 x 32 floats). `gate_scratch` and `up_scratch` share the
 // operand, quantized in the order both weights' codes take (`interleaved`),
 // and differ in the weights' coefficients and biases. Where the launch does
-// not run the int8 products (PATH, `int8_path`), the staged paired 64 x 64
-// tile of the default form runs, with its results.
-template <typename G, typename U, bool PATH, typename In, typename Out>
+// not run the int8 products (PATH, `int8_path`), the staged paired tiles of
+// the default form run, with its results: 64 x 64, or a TILE 32 tile's two
+// 32 x 64.
+template <typename G, typename U, bool PATH, uint TILE, typename In, typename Out>
 inline void gemm_int8_paired(thread const In &in, thread const Out &out, thread const Weights<G> &gate,
     thread const Weights<U> &up, thread const int8_scratch &gate_scratch, thread const int8_scratch &up_scratch,
     uint m_rows, uint rows, uint k, uint tm, uint tn, threadgroup uchar *shared, threadgroup float *exchange,
     uint sg, uint lane) {
+    static_assert(TILE == 64 || TILE == 32, "a paired int8 tile is 64 x 32 or 32 x 64");
 #if SEISMIC_HAS_TENSOR_OPS
     if constexpr (PATH) {
-        const uint half_tile = sg / 2u, m0 = tm * 64u + half_tile * 32u, n0 = tn * 32u;
+        const uint half_tile = sg / 2u;
+        const uint m0 = TILE == 64 ? tm * 64u + half_tile * 32u : tm * 32u;
+        const uint n0 = TILE == 64 ? tn * 32u : tn * 64u + half_tile * 32u;
+        // A TILE 32 tile's second half may lie past `rows`.
+        const bool live = TILE == 64 || n0 < rows;
         const int8_lane at(lane);
         const bool second = (sg % 2u) != 0;
         float f[2][16];
-        if (second)
-            gemm_int8_products<U>(up, up_scratch, k, m0, n0, lane, f);
-        else
-            gemm_int8_products<G>(gate, gate_scratch, k, m0, n0, lane, f);
+        if (live) {
+            if (second)
+                gemm_int8_products<U>(in, up, up_scratch, m_rows, rows, k, m0, n0, lane, f);
+            else
+                gemm_int8_products<G>(in, gate, gate_scratch, m_rows, rows, k, m0, n0, lane, f);
+        }
         threadgroup float *slot = exchange + (half_tile * 32u + lane) * 32u;
-        if (!second) {
+        if (live && !second) {
             PROJECTION_UNROLL
             for (uint e = 0; e < 32; ++e)
                 slot[e] = f[e >> 4][e & 15u];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!second)
+        if (!live || !second)
             return;
         PROJECTION_UNROLL
         for (uint i = 0; i < 2; ++i) {
@@ -4040,7 +5047,11 @@ inline void gemm_int8_paired(thread const In &in, thread const Out &out, thread 
         return;
     }
 #endif
-    gemm_paired<G, U, 64, 64>(in, out, gate, up, m_rows, rows, k, tm, tn, shared, sg, lane);
+    if constexpr (TILE == 64) {
+        gemm_paired<G, U, 64, 64>(in, out, gate, up, m_rows, rows, k, tm, tn, shared, sg, lane);
+    } else {
+        gemm_paired_halves<G, U>(in, out, gate, up, m_rows, rows, k, tm, tn, shared, sg, lane);
+    }
 }
 
 } // namespace projection

@@ -135,6 +135,18 @@ pub struct RowHistory {
     pub destination: i32,
 }
 
+/// Ascending visible spans with adjacent spans merged.
+pub fn coalesce_spans(spans: &[[i32; 2]]) -> Vec<[i32; 2]> {
+    let mut merged: Vec<[i32; 2]> = Vec::with_capacity(spans.len());
+    for &span in spans {
+        match merged.last_mut() {
+            Some(previous) if previous[1] == span[0] => previous[1] = span[1],
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
 /// One history domain's row tables: per row its visible ranges, its fresh
 /// batch rows `[start, end)` and its destination.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,8 +161,14 @@ pub struct HistoryTables {
 /// `previous_tape`): the bank's state advanced by that many of its tape rows.
 /// They publish the state after the first `stop` rows to bank
 /// `following_bank` and record the rows after `stop` on its tape. A
-/// successor is never the zero seed (bank 0), the slot's own bank, or another
+/// successor is never the zero seed (bank 0), any slot's bank, or another
 /// slot's successor.
+///
+/// A slot's last `front` rows are front rows, a pass's rows that only run
+/// ahead (`Rows`), such as a two-row decode pass's provisional row: they
+/// follow `stop` and are never accepted (only the slot's rows before them
+/// may be), and in the decode form they read only the experts their step
+/// holds. A slot has a committed row before its front rows (`stop` >= 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
     pub rows: Vec<Row>,
@@ -158,6 +176,7 @@ pub struct Slot {
     pub previous_tape: i32,
     pub following_bank: i32,
     pub stop: i32,
+    pub front: usize,
 }
 
 /// Fully padded logical row tables.
@@ -180,6 +199,8 @@ pub struct PackedRowTables {
     pub previous_tape: Vec<i32>,
     pub following_bank: Vec<i32>,
     pub stop: Vec<i32>,
+    /// Per row, whether it is a front row (`Slot::front`).
+    pub front: Vec<bool>,
     pub plane_base: Vec<i32>,
     pub out_rows: Vec<i32>,
     pub select_rows: Vec<i32>,
@@ -207,7 +228,8 @@ pub enum PackError {
         bank: i32,
         following_bank: i32,
     },
-    /// A negative read tape, or a publication point outside the slot's rows.
+    /// A negative read tape, or a publication point outside the slot's rows
+    /// before its front rows.
     InvalidRecurrentVersion {
         slot: usize,
         previous_tape: i32,
@@ -269,6 +291,16 @@ pub enum PackError {
     HeadSteps {
         slot: usize,
     },
+    /// A front head slot that is not one committed row then its front rows,
+    /// each with a selection.
+    FrontSlot {
+        slot: usize,
+    },
+    /// A token row of the step queued behind a front batch that continues
+    /// no slot of it.
+    FrontContinuation {
+        row: usize,
+    },
     EmptyVocabulary,
 }
 
@@ -287,7 +319,7 @@ impl fmt::Display for PackError {
                 following_bank,
             } => write!(
                 f,
-                "slot {slot} successor bank {following_bank} is the zero seed, its own bank {bank}, or another slot's successor"
+                "slot {slot} successor bank {following_bank} is the zero seed, a slot's bank (own bank {bank}), or another slot's successor"
             ),
             Self::InvalidRecurrentVersion {
                 slot,
@@ -349,6 +381,13 @@ impl fmt::Display for PackError {
                 f,
                 "head slot {slot} has a proposal or chained row count other than the batch's steps"
             ),
+            Self::FrontSlot { slot } => write!(
+                f,
+                "front head slot {slot} is not one committed row then its front rows, each with a selection"
+            ),
+            Self::FrontContinuation { row } => {
+                write!(f, "queued row {row} continues no slot of its front head batch")
+            }
             Self::EmptyVocabulary => f.write_str("vocabulary must contain at least one token"),
         }
     }
@@ -394,9 +433,6 @@ impl PackedRowTables {
                 .ok_or(PackError::IntegerOverflow("row count"))
         })?;
         let actual_slots = slots.len();
-        let padded_slots = actual_slots
-            .checked_next_power_of_two()
-            .ok_or(PackError::IntegerOverflow("slot count"))?;
 
         let domains = slots
             .first()
@@ -416,7 +452,7 @@ impl PackedRowTables {
                 });
             }
             if slot.following_bank <= 0
-                || slot.following_bank == slot.bank
+                || slots.iter().any(|other| other.bank == slot.following_bank)
                 || slots[..slot_index]
                     .iter()
                     .any(|other| other.following_bank == slot.following_bank)
@@ -427,9 +463,11 @@ impl PackedRowTables {
                     following_bank: slot.following_bank,
                 });
             }
+            // A slot commits a nonempty prefix of its rows before its front
+            // rows: a front row runs ahead of a committed row, never alone.
+            let accepted = slot.rows.len().saturating_sub(slot.front);
             if slot.previous_tape < 0
-                || slot.stop < 1
-                || usize::try_from(slot.stop).is_ok_and(|stop| stop > slot.rows.len())
+                || !usize::try_from(slot.stop).is_ok_and(|stop| (1..=accepted).contains(&stop))
             {
                 return Err(PackError::InvalidRecurrentVersion {
                     slot: slot_index,
@@ -438,7 +476,7 @@ impl PackedRowTables {
                 });
             }
             for (offset, row) in slot.rows.iter().enumerate() {
-                if row.token < 0 {
+                if row.token < 0 || (row.token as usize) >= vocabulary_size {
                     return Err(PackError::InvalidToken {
                         row: index,
                         token: row.token,
@@ -490,7 +528,20 @@ impl PackedRowTables {
         let class = LaunchClass::covering(actual_rows, max_segments, union, limits)?;
         let m = class.rows();
         let r = class.segments();
-        let m_i32 = i32::try_from(m).map_err(|_| PackError::IntegerOverflow("class rows"))?;
+        if actual_slots > limits.slots {
+            return Err(PackError::Class(ClassError::SlotsTooLarge {
+                slots: actual_slots,
+                limit: limits.slots,
+            }));
+        }
+        let padded_slots = crate::slot_class(actual_slots, m.min(limits.slots)).ok_or(
+            PackError::Class(ClassError::SlotsTooLarge {
+                slots: actual_slots,
+                limit: m.min(limits.slots),
+            }),
+        )?;
+        let actual_rows_i32 =
+            i32::try_from(actual_rows).map_err(|_| PackError::IntegerOverflow("actual rows"))?;
         let b_i32 =
             i32::try_from(padded_slots).map_err(|_| PackError::IntegerOverflow("class slots"))?;
 
@@ -513,11 +564,16 @@ impl PackedRowTables {
             ],
             row_slots: vec![b_i32; m],
             demand: vec![0; m],
-            segments: vec![[m_i32, m_i32]; padded_slots + 1],
+            // Trailing padded slots carry empty [actual_rows, actual_rows]
+            // ranges so `covered_end` (`segments[B - 1, 1]`) equals
+            // `actual_rows` and `slot_index_of_row` binary search stays
+            // monotonic and excludes padded rows.
+            segments: vec![[actual_rows_i32, actual_rows_i32]; padded_slots + 1],
             bank: vec![-1; padded_slots + 1],
             previous_tape: vec![0; padded_slots + 1],
             following_bank: vec![-1; padded_slots + 1],
             stop: vec![0; padded_slots + 1],
+            front: vec![false; m],
             plane_base: vec![0; padded_slots + 1],
             out_rows: Vec::new(),
             select_rows: Vec::new(),
@@ -532,6 +588,13 @@ impl PackedRowTables {
         for (slot_index, slot) in slots.iter().enumerate() {
             let lo = row_index;
             let hi = lo + slot.rows.len();
+            // Empty slots are rejected above (`PackError::EmptySlot`); every
+            // real slot has `lo < hi`, reserving `lo == hi` exclusively for
+            // trailing padded slots.
+            assert!(
+                hi > lo,
+                "invariant violated: real slot {slot_index} is empty; lo == hi is reserved for padded slots"
+            );
             packed.segments[slot_index] =
                 [as_i32(lo, "segment start")?, as_i32(hi, "segment end")?];
             packed.bank[slot_index] = slot.bank;
@@ -553,16 +616,14 @@ impl PackedRowTables {
                 }
                 packed.row_slots[row_index] = as_i32(slot_index, "row slot")?;
                 packed.demand[row_index] = row.demand.bits();
+                packed.front[row_index] = offset + slot.front >= slot.rows.len();
 
-                if row
-                    .demand
-                    .intersects(Demand::LOGITS | Demand::FEATURES | Demand::SELECT)
-                {
+                if row.demand.computes_logits() || row.demand.computes_features() {
                     let out_index = packed.out_rows.len();
                     packed.out_rows.push(as_i32(row_index, "output row")?);
                     if let Some(select) = &row.select {
                         packed.select_rows.push(as_i32(out_index, "select row")?);
-                        append_select(&mut packed, row_index, select)?;
+                        append_select(&mut packed, row_index, select, vocabulary_size)?;
                     }
                 }
                 row_index += 1;
@@ -610,10 +671,19 @@ pub fn history_tiles(spans: impl IntoIterator<Item = [i32; 2]>, count: usize) ->
 }
 
 fn validate_visible(row: usize, ranges: &[[i32; 2]]) -> Result<(), PackError> {
-    for &range in ranges {
+    let mut ascending_disjoint = true;
+    let mut prev_end = 0i32;
+    for (index, &range) in ranges.iter().enumerate() {
         if range[0] < 0 || range[0] >= range[1] {
             return Err(PackError::InvalidVisibleRange { row, range });
         }
+        if index > 0 && range[0] < prev_end {
+            ascending_disjoint = false;
+        }
+        prev_end = range[1];
+    }
+    if ascending_disjoint {
+        return Ok(());
     }
     let mut ordered = ranges.to_vec();
     ordered.sort_unstable();
@@ -627,6 +697,7 @@ fn append_select(
     packed: &mut PackedRowTables,
     row: usize,
     select: &Select,
+    vocabulary_size: usize,
 ) -> Result<(), PackError> {
     if select.draw.domain > 3 {
         return Err(PackError::InvalidDrawDomain {
@@ -666,6 +737,11 @@ fn append_select(
             actual: select.history.len(),
         });
     }
+    for &token in &select.history {
+        if token < -1 || (token >= 0 && (token as usize) >= vocabulary_size) {
+            return Err(PackError::InvalidToken { row, token });
+        }
+    }
     let mut history = [-1; HISTORY_WIDTH];
     history[..select.history.len()].copy_from_slice(&select.history);
     packed.history.push(history);
@@ -687,6 +763,7 @@ mod tests {
     const LIMITS: ClassLimits = ClassLimits {
         rows: 512,
         segments: 63,
+        slots: 512,
     };
 
     fn row(token: i32, demand: Demand) -> Row {
@@ -732,6 +809,7 @@ mod tests {
                 previous_tape: 2,
                 following_bank: 8,
                 stop: 1,
+                front: 0,
             },
             Slot {
                 rows: vec![row(4, Demand::LOGITS)],
@@ -739,6 +817,7 @@ mod tests {
                 previous_tape: 0,
                 following_bank: 10,
                 stop: 1,
+                front: 0,
             },
             Slot {
                 rows: vec![row(5, Demand::NONE), row(6, Demand::NONE)],
@@ -746,6 +825,7 @@ mod tests {
                 previous_tape: 0,
                 following_bank: 12,
                 stop: 2,
+                front: 0,
             },
         ];
         let packed = PackedRowTables::pack(&slots, 33, LIMITS).unwrap();
@@ -753,7 +833,7 @@ mod tests {
         assert_eq!((packed.actual_slots, packed.slots), (3, 4));
         assert_eq!(
             packed.segments,
-            vec![[0, 3], [3, 4], [4, 6], [8, 8], [8, 8]]
+            vec![[0, 3], [3, 4], [4, 6], [6, 6], [6, 6]]
         );
         assert_eq!(packed.bank, vec![7, 9, 11, -1, -1]);
         assert_eq!(packed.previous_tape, vec![2, 0, 0, 0, 0]);
@@ -807,6 +887,7 @@ mod tests {
             previous_tape: 0,
             following_bank: 1,
             stop: 3,
+            front: 0,
         }];
         let packed = PackedRowTables::pack(&slots, 33, LIMITS).unwrap();
         assert_eq!(packed.histories.len(), 2);
@@ -859,6 +940,7 @@ mod tests {
                 previous_tape: 0,
                 following_bank: 1,
                 stop: 1,
+                front: 0,
             }],
             33,
             LIMITS,
@@ -890,6 +972,7 @@ mod tests {
                     previous_tape: 0,
                     following_bank: 1,
                     stop: 1,
+                    front: 0,
                 }],
                 32,
                 LIMITS
@@ -906,6 +989,7 @@ mod tests {
                     previous_tape: 0,
                     following_bank: 1,
                     stop: 1,
+                    front: 0,
                 }],
                 32,
                 LIMITS
@@ -921,6 +1005,7 @@ mod tests {
                     previous_tape: 0,
                     following_bank: 1,
                     stop: 1,
+                    front: 0,
                 }],
                 32,
                 LIMITS
@@ -939,6 +1024,7 @@ mod tests {
                         previous_tape: 0,
                         following_bank: 1,
                         stop: 1,
+                        front: 0,
                     }],
                     32,
                     LIMITS
@@ -959,6 +1045,7 @@ mod tests {
                 previous_tape: 0,
                 following_bank: 1,
                 stop: 1,
+                front: 0,
             }],
             32,
             LIMITS,
@@ -1013,6 +1100,7 @@ mod tests {
                         previous_tape: 0,
                         following_bank,
                         stop: 1,
+                        front: 0,
                     })
                     .collect::<Vec<_>>(),
                 32,
@@ -1025,11 +1113,54 @@ mod tests {
             (&[(2, 2)][..], 0),
             (&[(0, -1)][..], 0),
             (&[(0, 3), (5, 3)][..], 1),
+            (&[(2, 3), (3, 4)][..], 0),
+            (&[(3, 4), (2, 3)][..], 1),
         ] {
             assert!(matches!(
                 pack(slots),
                 Err(PackError::InvalidFollowingBank { slot: actual, .. }) if actual == slot
             ));
+        }
+    }
+
+    #[test]
+    fn tokens_and_selection_history_are_bounded_by_vocabulary() {
+        let pack_row = |entry: Row| {
+            PackedRowTables::pack(
+                &[Slot {
+                    rows: vec![entry],
+                    bank: 0,
+                    previous_tape: 0,
+                    following_bank: 1,
+                    stop: 1,
+                    front: 0,
+                }],
+                16,
+                LIMITS,
+            )
+        };
+        assert_eq!(
+            pack_row(row(16, Demand::NONE)).unwrap_err(),
+            PackError::InvalidToken { row: 0, token: 16 }
+        );
+        let mut valid_hist = row(15, Demand::SELECT);
+        let mut select = selection(None);
+        select.history = vec![-1, 0, 15];
+        valid_hist.select = Some(select);
+        assert!(pack_row(valid_hist).is_ok());
+
+        for bad_token in [-2, 16] {
+            let mut bad_hist = row(1, Demand::SELECT);
+            let mut select = selection(None);
+            select.history = vec![0, bad_token];
+            bad_hist.select = Some(select);
+            assert_eq!(
+                pack_row(bad_hist).unwrap_err(),
+                PackError::InvalidToken {
+                    row: 0,
+                    token: bad_token,
+                }
+            );
         }
     }
 
@@ -1043,6 +1174,7 @@ mod tests {
                     previous_tape,
                     following_bank: 1,
                     stop,
+                    front: 0,
                 }],
                 32,
                 LIMITS,
@@ -1056,5 +1188,43 @@ mod tests {
                 Err(PackError::InvalidRecurrentVersion { slot: 0, .. })
             ));
         }
+    }
+
+    #[test]
+    fn padded_slots_never_exceed_non_power_of_two_slot_limit() {
+        let make_slots = |count: usize| -> Vec<Slot> {
+            (0..count)
+                .map(|i| Slot {
+                    rows: vec![row(i as i32 + 1, Demand::NONE)],
+                    bank: (i * 2) as i32,
+                    previous_tape: 0,
+                    following_bank: (i * 2 + 1) as i32,
+                    stop: 1,
+                    front: 0,
+                })
+                .collect()
+        };
+        let limits = ClassLimits {
+            rows: 16,
+            segments: 63,
+            slots: 10,
+        };
+        // 5 -> 8 (power of two below limit)
+        let five = PackedRowTables::pack(&make_slots(5), 32, limits).unwrap();
+        assert_eq!((five.actual_slots, five.slots), (5, 8));
+        // 9 -> 10 (capped at non-power-of-two limit, not 16)
+        let nine = PackedRowTables::pack(&make_slots(9), 32, limits).unwrap();
+        assert_eq!((nine.actual_slots, nine.slots), (9, 10));
+        assert_eq!(nine.segments.len(), 11);
+        assert_eq!(nine.segments[9], [9, 9]);
+        assert_eq!(nine.segments[10], [9, 9]);
+        // 11 -> rejected as SlotsTooLarge
+        assert_eq!(
+            PackedRowTables::pack(&make_slots(11), 32, limits),
+            Err(PackError::Class(ClassError::SlotsTooLarge {
+                slots: 11,
+                limit: 10,
+            }))
+        );
     }
 }

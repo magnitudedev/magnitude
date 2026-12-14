@@ -12,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 
@@ -19,6 +20,9 @@ namespace jinja {
 
 struct value_t;
 using value = std::shared_ptr<value_t>;
+
+void drain_value_children(std::vector<value> & children) noexcept;
+void drain_value_child(value & child) noexcept;
 
 
 // Helper to check the type of a value
@@ -100,7 +104,7 @@ using func_hptr = value(const func_args &);
 using func_handler = std::function<func_hptr>;
 using func_builtins = std::map<std::string, func_handler>;
 
-enum value_compare_op { eq, ge, gt, lt, ne };
+enum value_compare_op { eq, ge, gt, le, lt, ne };
 bool value_compare(const value & a, const value & b, value_compare_op op);
 
 struct value_t {
@@ -115,23 +119,40 @@ struct value_t {
 
     // only used if ctx.is_get_stats = true
     struct stats_t {
+        static constexpr uint8_t OP_TEST_IS_STRING = 1u << 0;
+        static constexpr uint8_t OP_SELECTATTR     = 1u << 1;
+        static constexpr uint8_t OP_ARRAY_ACCESS   = 1u << 2;
+
         bool used = false;
-        // ops can be builtin calls or operators: "array_access", "object_access"
-        std::set<std::string> ops;
+        uint8_t op_flags = 0;
+
+        void record_op(std::string_view op_name) noexcept {
+            if (op_name == "test_is_string") {
+                op_flags |= OP_TEST_IS_STRING;
+            } else if (op_name == "selectattr") {
+                op_flags |= OP_SELECTATTR;
+            } else if (op_name == "array_access") {
+                op_flags |= OP_ARRAY_ACCESS;
+            }
+        }
+        bool has_op(uint8_t flag) const noexcept {
+            return (op_flags & flag) != 0;
+        }
         // utility to recursively mark value and its children as used
-        static void mark_used(value & val, bool deep = false);
+        static void mark_used(value & val, bool deep = false, int depth = 0);
     } stats;
 
     value_t() = default;
     value_t(const value_t &) = default;
-    virtual ~value_t() = default;
+    virtual ~value_t();
 
     // Note: only for debugging and error reporting purposes
     virtual std::string type() const { return ""; }
 
     virtual int64_t as_int() const { throw_type_error("is not an int value"); }
     virtual double as_float() const { throw_type_error("is not a float value"); }
-    virtual string as_string() const { throw_type_error("is not a string value"); }
+    virtual string as_string() const { return as_string_depth(0, JINJA_DEFAULT_MAX_OUTPUT_BYTES); }
+    virtual string as_string_depth(int /* depth */, size_t /* max_bytes */) const { throw_type_error("is not a string value"); }
     virtual bool as_bool() const { throw_type_error("is not a bool value"); }
     virtual const std::vector<value> & as_array() const { throw_type_error("is not an array value"); }
     virtual const std::vector<std::pair<value, value>> & as_ordered_object() const { throw_type_error("is not an object value"); }
@@ -139,6 +160,7 @@ struct value_t {
     virtual bool is_none() const { return false; }
     virtual bool is_undefined() const { return false; }
     virtual const func_builtins & get_builtins() const { throw_type_error("has no builtins"); }
+    virtual const func_builtins & get_filters() const { return get_builtins(); }
 
     virtual bool has_key(const value &) { throw_type_error("is not an object value"); }
     virtual void insert(const value & /* key */, const value & /* val */) { throw_type_error("is not an object value"); }
@@ -150,16 +172,20 @@ struct value_t {
     virtual value & at(int64_t /* idx */) { throw_type_error("is not an array value"); }
 
     virtual bool is_numeric() const { return false; }
-    virtual bool is_hashable() const { return false; }
+    bool is_hashable() const { return is_hashable_depth(0); }
+    virtual bool is_hashable_depth(int /* depth */) const { return false; }
     virtual bool is_immutable() const { return true; }
-    virtual hasher unique_hash() const noexcept = 0;
+    hasher unique_hash() const noexcept { return unique_hash_depth(0); }
+    virtual hasher unique_hash_depth(int /* depth */) const noexcept = 0;
     // TODO: C++20 <=> operator
     // NOTE: We are treating == as equivalent (for normal comparisons) and != as strict nonequal (for strict (is) comparisons)
-    virtual bool operator==(const value_t & other) const { return equivalent(other); }
+    virtual bool operator==(const value_t & other) const { return equivalent_depth(other, 0); }
     virtual bool operator!=(const value_t & other) const { return nonequal(other); }
+    bool equivalent_at_depth(const value_t & other, int depth) const { return equivalent_depth(other, depth); }
 
     // Note: only for debugging purposes
-    virtual std::string as_repr() const { return as_string().str(); }
+    std::string as_repr() const { return as_repr_depth(0, JINJA_DEFAULT_MAX_OUTPUT_BYTES); }
+    virtual std::string as_repr_depth(int depth, size_t max_bytes) const { return as_string_depth(depth, max_bytes).str(); }
 
 private:
     [[noreturn]] void throw_type_error(const char* expected) const {
@@ -167,7 +193,8 @@ private:
     }
 
 protected:
-    virtual bool equivalent(const value_t &) const = 0;
+    virtual bool equivalent_depth(const value_t &, int depth) const = 0;
+    bool equivalent(const value_t & other) const { return equivalent_depth(other, 0); }
     virtual bool nonequal(const value_t & other) const { return !equivalent(other); }
 };
 
@@ -177,10 +204,10 @@ protected:
 
 const func_builtins & global_builtins();
 
-std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ");
+std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ", bool sort_keys = false, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES);
 
 // Note: only used for debugging purposes
-std::string value_to_string_repr(const value & val);
+std::string value_to_string_repr(const value & val, int depth = 0, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES);
 
 struct not_implemented_exception : public std::runtime_error {
     not_implemented_exception(const std::string & msg) : std::runtime_error("NotImplemented: " + msg) {}
@@ -215,27 +242,27 @@ struct value_int_t : public value_t {
     value_int_t(int64_t v) {
         val_int = v;
         val_flt = static_cast<double>(v);
-        if (static_cast<int64_t>(val_flt) != v) {
+        if (val_flt >= 9223372036854775808.0 || val_flt < -9223372036854775808.0 || static_cast<int64_t>(val_flt) != v) {
             val_flt = v < 0 ? -INFINITY : INFINITY;
         }
     }
     virtual std::string type() const override { return "Integer"; }
     virtual int64_t as_int() const override { return val_int; }
     virtual double as_float() const override { return val_flt; }
-    virtual string as_string() const override { return std::to_string(val_int); }
+    virtual string as_string_depth(int, size_t) const override { return std::to_string(val_int); }
     virtual bool as_bool() const override {
         return val_int != 0;
     }
     virtual const func_builtins & get_builtins() const override;
     virtual bool is_numeric() const override { return true; }
-    virtual bool is_hashable() const override { return true; }
-    virtual hasher unique_hash() const noexcept override {
+    virtual bool is_hashable_depth(int) const override { return true; }
+    virtual hasher unique_hash_depth(int) const noexcept override {
         return hasher(typeid(*this))
             .update(&val_int, sizeof(val_int))
             .update(&val_flt, sizeof(val_flt));
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
     }
     virtual bool nonequal(const value_t & other) const override {
@@ -246,19 +273,17 @@ using value_int = std::shared_ptr<value_int_t>;
 
 
 struct value_float_t : public value_t {
-    value val;
     value_float_t(double v) {
         val_flt = v;
-        val_int = std::isfinite(v) ? static_cast<int64_t>(v) : 0;
-        val = mk_val<value_int>(val_int);
+        val_int = (std::isfinite(v) && v >= -9223372036854775808.0 && v < 9223372036854775808.0) ? static_cast<int64_t>(v) : 0;
     }
     virtual std::string type() const override { return "Float"; }
     virtual double as_float() const override { return val_flt; }
     virtual int64_t as_int() const override { return val_int; }
-    virtual string as_string() const override {
+    virtual string as_string_depth(int, size_t) const override {
         std::string out = std::to_string(val_flt);
         out.erase(out.find_last_not_of('0') + 1, std::string::npos); // remove trailing zeros
-        if (out.back() == '.') out.push_back('0'); // leave one zero if no decimals
+        if (!out.empty() && out.back() == '.') out.push_back('0'); // leave one zero if no decimals
         return out;
     }
     virtual bool as_bool() const override {
@@ -266,10 +291,12 @@ struct value_float_t : public value_t {
     }
     virtual const func_builtins & get_builtins() const override;
     virtual bool is_numeric() const override { return true; }
-    virtual bool is_hashable() const override { return true; }
-    virtual hasher unique_hash() const noexcept override {
+    virtual bool is_hashable_depth(int) const override { return true; }
+    virtual hasher unique_hash_depth(int) const noexcept override {
         if (static_cast<double>(val_int) == val_flt) {
-            return val->unique_hash();
+            return hasher(typeid(value_int_t))
+                .update(&val_int, sizeof(val_int))
+                .update(&val_flt, sizeof(val_flt));
         } else {
             return hasher(typeid(*this))
                 .update(&val_int, sizeof(val_int))
@@ -277,7 +304,7 @@ struct value_float_t : public value_t {
         }
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
     }
     virtual bool nonequal(const value_t & other) const override {
@@ -292,8 +319,8 @@ struct value_string_t : public value_t {
     value_string_t(const std::string & v) { val_str = string(v); }
     value_string_t(const string & v) { val_str = v; }
     virtual std::string type() const override { return "String"; }
-    virtual string as_string() const override { return val_str; }
-    virtual std::string as_repr() const override {
+    virtual string as_string_depth(int, size_t) const override { return val_str; }
+    virtual std::string as_repr_depth(int, size_t) const override {
         std::ostringstream ss;
         for (const auto & part : val_str.parts) {
             ss << (part.is_input ? "INPUT: " : "TMPL:  ") << part.val << "\n";
@@ -304,8 +331,8 @@ struct value_string_t : public value_t {
         return val_str.length() > 0;
     }
     virtual const func_builtins & get_builtins() const override;
-    virtual bool is_hashable() const override { return true; }
-    virtual hasher unique_hash() const noexcept override {
+    virtual bool is_hashable_depth(int) const override { return true; }
+    virtual hasher unique_hash_depth(int) const noexcept override {
         const auto type_hash = typeid(*this).hash_code();
         auto hash = hasher();
         hash.update(&type_hash, sizeof(type_hash));
@@ -316,7 +343,7 @@ struct value_string_t : public value_t {
         val_str.mark_input();
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         return typeid(*this) == typeid(other) && val_str.equals(other.val_str);
     }
 };
@@ -324,24 +351,24 @@ using value_string = std::shared_ptr<value_string_t>;
 
 
 struct value_bool_t : public value_t {
-    value val;
     value_bool_t(bool v) {
         val_int = static_cast<int64_t>(v);
         val_flt = static_cast<double>(v);
-        val = mk_val<value_int>(val_int);
     }
     virtual std::string type() const override { return "Boolean"; }
     virtual int64_t as_int() const override { return val_int; }
     virtual bool as_bool() const override { return val_int; }
-    virtual string as_string() const override { return std::string(val_int ? "True" : "False"); }
+    virtual string as_string_depth(int, size_t) const override { return std::string(val_int ? "True" : "False"); }
     virtual const func_builtins & get_builtins() const override;
     virtual bool is_numeric() const override { return true; }
-    virtual bool is_hashable() const override { return true; }
-    virtual hasher unique_hash() const noexcept override {
-        return val->unique_hash();
+    virtual bool is_hashable_depth(int) const override { return true; }
+    virtual hasher unique_hash_depth(int) const noexcept override {
+        return hasher(typeid(value_int_t))
+            .update(&val_int, sizeof(val_int))
+            .update(&val_flt, sizeof(val_flt));
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
     }
     virtual bool nonequal(const value_t & other) const override {
@@ -397,20 +424,26 @@ struct value_array_t : public value_t {
     virtual std::string type() const override { return "Array"; }
     virtual bool is_immutable() const override { return false; }
     virtual const std::vector<value> & as_array() const override { return val_arr; }
-    virtual string as_string() const override {
+    virtual string as_string_depth(int depth, size_t max_bytes) const override {
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            throw std::runtime_error("maximum recursion depth exceeded");
+        }
         const bool immutable = is_immutable();
-        std::ostringstream ss;
-        ss << (immutable ? "(" : "[");
+        std::string out;
+        out.push_back(immutable ? '(' : '[');
         for (size_t i = 0; i < val_arr.size(); i++) {
-            if (i > 0) ss << ", ";
+            if (i > 0) out += ", ";
             value val = val_arr.at(i);
-            ss << value_to_string_repr(val);
+            out += value_to_string_repr(val, depth + 1, max_bytes);
+            if (out.size() > max_bytes) {
+                throw std::runtime_error("string conversion exceeded byte limit");
+            }
         }
         if (immutable && val_arr.size() == 1) {
-            ss << ",";
+            out.push_back(',');
         }
-        ss << (immutable ? ")" : "]");
-        return ss.str();
+        out.push_back(immutable ? ')' : ']');
+        return out;
     }
     virtual bool as_bool() const override {
         return !val_arr.empty();
@@ -434,27 +467,44 @@ struct value_array_t : public value_t {
         return val_arr[index];
     }
     virtual const func_builtins & get_builtins() const override;
-    virtual bool is_hashable() const override {
-        if (std::all_of(val_arr.begin(), val_arr.end(), [&](auto & val) -> bool {
-            return val->is_immutable() && val->is_hashable();
-        })) {
-            return true;
+    virtual bool is_hashable_depth(int depth) const override {
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            return false;
         }
-        return false;
+        return std::all_of(val_arr.begin(), val_arr.end(), [&](const auto & val) -> bool {
+            return val->is_immutable() && val->is_hashable_depth(depth + 1);
+        });
     }
-    virtual hasher unique_hash() const noexcept override {
+    virtual hasher unique_hash_depth(int depth) const noexcept override {
         auto hash = hasher(typeid(*this));
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            return hash;
+        }
         for (const auto & val : val_arr) {
             // must use digest to prevent problems from "concatenation" property of hasher
             // for ex. hash of [ "ab", "c" ] should be different from [ "a", "bc" ]
-            const size_t val_hash = val->unique_hash().digest();
+            const size_t val_hash = val->unique_hash_depth(depth + 1).digest();
             hash.update(&val_hash, sizeof(size_t));
         }
         return hash;
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() && std::equal(val_arr.begin(), val_arr.end(), other.val_arr.begin(), other.val_arr.end(), value_equivalence());
+    virtual bool equivalent_depth(const value_t & other, int depth) const override {
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            throw std::runtime_error("maximum recursion depth exceeded");
+        }
+        if (typeid(*this) != typeid(other) || val_arr.size() != other.val_arr.size()) {
+            return false;
+        }
+        if (!is_hashable_depth(depth) || !other.is_hashable_depth(depth)) {
+            return false;
+        }
+        for (size_t i = 0; i < val_arr.size(); ++i) {
+            if (!val_arr[i]->equivalent_at_depth(*other.val_arr[i], depth + 1)) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 using value_array = std::shared_ptr<value_array_t>;
@@ -500,22 +550,42 @@ struct value_object_t : public value_t {
             insert(pair.first, pair.second);
         }
     }
+    ~value_object_t() override {
+        if (!val_obj.empty() || !unordered.empty()) {
+            std::vector<value> children;
+            children.reserve(val_obj.size() * 2);
+            for (auto & pair : val_obj) {
+                if (pair.first) children.push_back(std::move(pair.first));
+                if (pair.second) children.push_back(std::move(pair.second));
+            }
+            val_obj.clear();
+            unordered.clear();
+            drain_value_children(children);
+        }
+    }
     void insert(const std::string & key, const value & val) {
         insert(mk_val<value_string>(key), val);
     }
     virtual std::string type() const override { return "Object"; }
     virtual bool is_immutable() const override { return false; }
     virtual const std::vector<std::pair<value, value>> & as_ordered_object() const override { return val_obj; }
-    virtual string as_string() const override {
-        std::ostringstream ss;
-        ss << "{";
-        for (size_t i = 0; i < val_obj.size(); i++) {
-            if (i > 0) ss << ", ";
-            auto & [key, val] = val_obj.at(i);
-            ss << value_to_string_repr(key) << ": " << value_to_string_repr(val);
+    virtual string as_string_depth(int depth, size_t max_bytes) const override {
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            throw std::runtime_error("maximum recursion depth exceeded");
         }
-        ss << "}";
-        return ss.str();
+        std::string out = "{";
+        for (size_t i = 0; i < val_obj.size(); i++) {
+            if (i > 0) out += ", ";
+            auto & [key, val] = val_obj.at(i);
+            out += value_to_string_repr(key, depth + 1, max_bytes);
+            out += ": ";
+            out += value_to_string_repr(val, depth + 1, max_bytes);
+            if (out.size() > max_bytes) {
+                throw std::runtime_error("string conversion exceeded byte limit");
+            }
+        }
+        out.push_back('}');
+        return out;
     }
     virtual bool as_bool() const override {
         return !unordered.empty();
@@ -527,70 +597,129 @@ struct value_object_t : public value_t {
         return unordered.find(key) != unordered.end();
     }
     virtual void insert(const value & key, const value & val) override {
-        bool replaced = false;
         if (is_immutable()) {
             throw std::runtime_error("Attempting to modify immutable type");
         }
-        if (has_key(key)) {
-            // if key exists, replace value in ordered list instead of appending
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto [it, inserted] = unordered.emplace(key, val);
+        if (inserted) {
+            val_obj.push_back({key, val});
+        } else {
+            it->second = val;
             for (auto & pair : val_obj) {
                 if (*(pair.first) == *key) {
                     pair.second = val;
-                    replaced = true;
                     break;
                 }
             }
         }
-        unordered[key] = val;
-        if (!replaced) {
-            val_obj.push_back({key, val});
+    }
+    void erase(const value & key) {
+        if (is_immutable()) {
+            throw std::runtime_error("Attempting to modify immutable type");
         }
+        if (unordered.erase(key) == 0) {
+            return;
+        }
+        // a key added last is erased first, so search from the end
+        for (auto it = val_obj.rbegin(); it != val_obj.rend(); ++it) {
+            if (*(it->first) == *key) {
+                val_obj.erase(std::next(it).base());
+                break;
+            }
+        }
+    }
+    static value & scratch_string_key(const std::string & key) {
+        thread_local value_string scratch = mk_val<value_string>("");
+        thread_local value scratch_val = scratch;
+        scratch->val_str.parts[0].val = key;
+        return scratch_val;
+    }
+    value * find_key(const std::string & key) {
+        auto it = unordered.find(scratch_string_key(key));
+        return it == unordered.end() ? nullptr : &it->second;
+    }
+    value * find_key(const value & key) {
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto it = unordered.find(key);
+        return it == unordered.end() ? nullptr : &it->second;
     }
     virtual value & at(const value & key, value & default_val) override {
-        if (!has_key(key)) {
-            return default_val;
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
         }
-        return unordered.at(key);
+        auto it = unordered.find(key);
+        return it == unordered.end() ? default_val : it->second;
     }
     virtual value & at(const value & key) override {
-        if (!has_key(key)) {
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto it = unordered.find(key);
+        if (it == unordered.end()) {
             throw std::runtime_error("Key '" + key->as_string().str() + "' not found in value of type " + type());
         }
-        return unordered.at(key);
+        return it->second;
     }
     virtual value & at(const std::string & key, value & default_val) override {
-        value key_val = mk_val<value_string>(key);
-        return at(key_val, default_val);
+        auto it = unordered.find(scratch_string_key(key));
+        return it == unordered.end() ? default_val : it->second;
     }
     virtual value & at(const std::string & key) override {
-        value key_val = mk_val<value_string>(key);
-        return at(key_val);
+        auto it = unordered.find(scratch_string_key(key));
+        if (it == unordered.end()) {
+            throw std::runtime_error("Key '" + key + "' not found in value of type " + type());
+        }
+        return it->second;
     }
     virtual const func_builtins & get_builtins() const override;
-    virtual bool is_hashable() const override {
-        if (std::all_of(val_obj.begin(), val_obj.end(), [&](auto & pair) -> bool {
-            const auto & val = pair.second;
-            return val->is_immutable() && val->is_hashable();
-        })) {
-            return true;
+    virtual const func_builtins & get_filters() const override;
+    virtual bool is_hashable_depth(int depth) const override {
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            return false;
         }
-        return false;
+        return std::all_of(val_obj.begin(), val_obj.end(), [&](const auto & pair) -> bool {
+            const auto & val = pair.second;
+            return val->is_immutable() && val->is_hashable_depth(depth + 1);
+        });
     }
-    virtual hasher unique_hash() const noexcept override {
+    virtual hasher unique_hash_depth(int depth) const noexcept override {
         auto hash = hasher(typeid(*this));
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            return hash;
+        }
         for (const auto & [key, val] : val_obj) {
             // must use digest to prevent problems from "concatenation" property of hasher
             // for ex. hash of key="ab", value="c" should be different from key="a", value="bc"
-            const size_t key_hash = key->unique_hash().digest();
-            const size_t val_hash = val->unique_hash().digest();
+            const size_t key_hash = key->unique_hash_depth(depth + 1).digest();
+            const size_t val_hash = val->unique_hash_depth(depth + 1).digest();
             hash.update(&key_hash, sizeof(key_hash));
             hash.update(&val_hash, sizeof(val_hash));
         }
         return hash;
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() && std::equal(val_obj.begin(), val_obj.end(), other.val_obj.begin(), other.val_obj.end(), value_equivalence());
+    virtual bool equivalent_depth(const value_t & other, int depth) const override {
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            throw std::runtime_error("maximum recursion depth exceeded");
+        }
+        if (typeid(*this) != typeid(other) || val_obj.size() != other.val_obj.size()) {
+            return false;
+        }
+        if (!is_hashable_depth(depth) || !other.is_hashable_depth(depth)) {
+            return false;
+        }
+        for (size_t i = 0; i < val_obj.size(); ++i) {
+            if (!val_obj[i].first->equivalent_at_depth(*other.val_obj[i].first, depth + 1) ||
+                !val_obj[i].second->equivalent_at_depth(*other.val_obj[i].second, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 using value_object = std::shared_ptr<value_object_t>;
@@ -603,15 +732,15 @@ struct value_none_t : public value_t {
     virtual std::string type() const override { return "None"; }
     virtual bool is_none() const override { return true; }
     virtual bool as_bool() const override { return false; }
-    virtual string as_string() const override { return string(type()); }
-    virtual std::string as_repr() const override { return type(); }
+    virtual string as_string_depth(int, size_t) const override { return string(type()); }
+    virtual std::string as_repr_depth(int, size_t) const override { return type(); }
     virtual const func_builtins & get_builtins() const override;
-    virtual bool is_hashable() const override { return true; }
-    virtual hasher unique_hash() const noexcept override {
+    virtual bool is_hashable_depth(int) const override { return true; }
+    virtual hasher unique_hash_depth(int) const noexcept override {
         return hasher(typeid(*this));
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         return typeid(*this) == typeid(other);
     }
 };
@@ -623,13 +752,13 @@ struct value_undefined_t : public value_t {
     virtual std::string type() const override { return hint.empty() ? "Undefined" : "Undefined (hint: '" + hint + "')"; }
     virtual bool is_undefined() const override { return true; }
     virtual bool as_bool() const override { return false; }
-    virtual std::string as_repr() const override { return type(); }
+    virtual std::string as_repr_depth(int, size_t) const override { return type(); }
     virtual const func_builtins & get_builtins() const override;
-    virtual hasher unique_hash() const noexcept override {
+    virtual hasher unique_hash_depth(int) const noexcept override {
         return hasher(typeid(*this));
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         return is_undefined() == other.is_undefined();
     }
 };
@@ -703,6 +832,9 @@ struct value_func_t : public value_t {
     value_func_t(const std::string & name, const func_handler & func, const value & arg_this) : name(name), arg0(arg_this) {
         val_func = func;
     }
+    ~value_func_t() override {
+        drain_value_child(arg0);
+    }
     virtual value invoke(const func_args & args) const override {
         func_args new_args(args); // copy
         new_args.func_name = name;
@@ -712,16 +844,21 @@ struct value_func_t : public value_t {
         return val_func(new_args);
     }
     virtual std::string type() const override { return "Function"; }
-    virtual std::string as_repr() const override { return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr() : "") + ")"; }
-    virtual bool is_hashable() const override { return false; }
-    virtual hasher unique_hash() const noexcept override {
+    virtual std::string as_repr_depth(int depth, size_t max_bytes) const override {
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            throw std::runtime_error("maximum recursion depth exceeded");
+        }
+        return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr_depth(depth + 1, max_bytes) : "") + ")";
+    }
+    virtual bool is_hashable_depth(int) const override { return false; }
+    virtual hasher unique_hash_depth(int) const noexcept override {
         // Note: this is unused for now, we don't support function as object keys
         // use function pointer as unique identifier
         const auto target = val_func.target<func_hptr>();
         return hasher(typeid(*this)).update(&target, sizeof(target));
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         // Note: this is unused for now, we don't support function as object keys
         // compare function pointers
         // (val_func == other.val_func does not work as std::function::operator== is only used for nullptr check)
@@ -737,18 +874,24 @@ struct value_kwarg_t : public value_t {
     std::string key;
     value val;
     value_kwarg_t(const std::string & k, const value & v) : key(k), val(v) {}
+    ~value_kwarg_t() override {
+        drain_value_child(val);
+    }
     virtual std::string type() const override { return "KwArg"; }
-    virtual std::string as_repr() const override { return type(); }
-    virtual bool is_hashable() const override { return true; }
-    virtual hasher unique_hash() const noexcept override {
+    virtual std::string as_repr_depth(int, size_t) const override { return type(); }
+    virtual bool is_hashable_depth(int) const override { return true; }
+    virtual hasher unique_hash_depth(int depth) const noexcept override {
         const auto type_hash = typeid(*this).hash_code();
-        auto hash = val->unique_hash();
+        if (depth > JINJA_RECURSIVE_LIMIT) {
+            return hasher(typeid(*this));
+        }
+        auto hash = val->unique_hash_depth(depth + 1);
         hash.update(&type_hash, sizeof(type_hash))
             .update(key.data(), key.size());
         return hash;
     }
 protected:
-    virtual bool equivalent(const value_t & other) const override {
+    virtual bool equivalent_depth(const value_t & other, int) const override {
         const value_kwarg_t & other_val = static_cast<const value_kwarg_t &>(other);
         return typeid(*this) == typeid(other) && key == other_val.key && val == other_val.val;
     }

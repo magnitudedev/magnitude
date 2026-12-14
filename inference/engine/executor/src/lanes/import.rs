@@ -4,7 +4,7 @@ use crate::{
     ImportArtifactTensor, ImportWorkspaceLease, InvariantError, PoolClass, ResourceDomainId,
     WeightPlan, WeightStorageIdentity,
 };
-use seismic::{Device, Tensor};
+use seismic::Tensor;
 
 /// A persistent destination allocated once from an admitted weight plan.
 /// Dropping it before residency publication releases the uncommitted memory.
@@ -17,7 +17,8 @@ pub struct ResidentWeightSlot {
 }
 
 impl ResidentWeightSlot {
-    pub fn new(plan: &WeightPlan, device: &Device, tensor: Tensor) -> Result<Self, InvariantError> {
+    pub fn new(plan: &WeightPlan, charges: &seismic::Charges, tensor: Tensor) -> Result<Self, InvariantError> {
+        let device = &charges.device();
         let invariant = |detail: String| InvariantError {
             context: "resident weight slot",
             detail,
@@ -41,7 +42,7 @@ impl ResidentWeightSlot {
             )));
         }
         let bound = (plan.bound != 0)
-            .then(|| Tensor::zeros(device, seismic::Element::f32(), &[plan.bound]))
+            .then(|| Tensor::zeros(charges, seismic::Element::f32(), &[plan.bound]))
             .transpose()
             .map_err(|error| invariant(error.to_string()))?;
         Ok(Self {
@@ -101,24 +102,34 @@ impl ValidatedImportLaunch {
         inputs: ImportLaunchInputs,
         domain: &ResourceDomainId,
     ) -> Result<Self, (ImportLaunchInputs, InvariantError)> {
-        let count = crate::planning::elements(&inputs.plan.shape);
         let source_tensor = inputs.workspace.source();
         let source_matches = source_tensor.element() == inputs.plan.upload
-            && count.is_some_and(|count| source_tensor.extents() == [count])
+            && crate::resources::source_extents(&inputs.plan).is_ok_and(|extents| source_tensor.extents() == extents)
             && source_tensor.byte_len() == inputs.plan.source_bytes
             && source_tensor.belongs_to(&inputs.destination.tensor().device());
         // A transformed weight uploads the transformed bytes of the stored
         // tensor: the plan holds their logical shape and byte count.
         let stored = inputs.source.stored();
         let transformed = inputs.plan.host_prepared();
+        let sliced = !inputs.plan.slice.is_full();
         let valid = inputs.source.artifact() == inputs.plan.component.identity
             && inputs
                 .plan
                 .descriptor
                 .transformed_shape(stored.shape())
-                .is_ok_and(|shape| shape == inputs.plan.shape)
+                .is_ok_and(|shape| {
+                    if sliced {
+                        inputs
+                            .plan
+                            .slice
+                            .sliced_shape(&shape)
+                            .is_ok_and(|s| s == inputs.plan.shape)
+                    } else {
+                        shape == inputs.plan.shape
+                    }
+                })
             && stored.source_element() == Some(inputs.plan.source)
-            && (transformed || stored.source_bytes() == inputs.plan.source_bytes)
+            && (transformed || sliced || stored.source_bytes() == inputs.plan.source_bytes)
             && inputs.destination.identity() == &inputs.plan.storage_identity()
             && inputs.workspace.domain() == domain
             && inputs.workspace.class()

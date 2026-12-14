@@ -1,6 +1,8 @@
 //! Interpretation of every catalog Nemotron-H header, plus negative cases.
 //!
-//! The headers are the locked catalog components' (`headers::target`).
+//! The headers are the locked catalog components' (`headers::target`), and
+//! Nemotron 3.5 Lightning's, which the catalog does not list, at pinned
+//! artifacts (`headers::artifact`).
 
 use magnitude_artifacts::{
     gguf::{Array, Directory, Encoding, Metadata, Scalar, TensorDescriptor, Value},
@@ -27,15 +29,15 @@ fn inspect(directory: &Directory) -> Result<ModelDefinition, Error> {
 }
 
 const LIGHTNING: [&str; 3] = [
-    "nemotron-3.5-lightning-30b-a3b:gguf:nvfp4-qat",
-    "nemotron-3.5-lightning-30b-a3b:gguf:q4",
-    "nemotron-3.5-lightning-30b-a3b:gguf:q8",
+    "nemotron-3.5-lightning-30b-a3b-nvfp4",
+    "nemotron-3.5-lightning-30b-a3b-q4",
+    "nemotron-3.5-lightning-30b-a3b-q8",
 ];
 const SUPER: [&str; 2] = [
-    "nemotron-3-super-120b-a12b:gguf:mxfp4",
-    "nemotron-3-super-120b-a12b:gguf:q4",
+    "nemotron-3-super-120b-a12b-mxfp4",
+    "nemotron-3-super-120b-a12b-q4",
 ];
-const ULTRA: &str = "nemotron-3-ultra-550b-a55b:gguf:mxfp4";
+const ULTRA: &str = "nemotron-3-ultra-550b-a55b-mxfp4";
 
 /// NVIDIA's 24GB Bolt release (IQ2_XXS experts, NVFP4 state space).
 fn bolt() -> Directory {
@@ -221,7 +223,7 @@ fn lightning() -> Expected {
 #[test]
 fn every_lightning_variant_binds_with_its_prediction_block_skipped() {
     for file in LIGHTNING {
-        let definition = inspect(&headers::target(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
+        let definition = inspect(&headers::artifact(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
         check(&definition, &lightning());
         // One block per mixer (23 state space, 6 attention); 6 lone state
         // space blocks.
@@ -237,7 +239,7 @@ fn every_lightning_variant_binds_with_its_prediction_block_skipped() {
 #[test]
 fn super_and_ultra_bind_latent_experts() {
     for file in SUPER {
-        let definition = inspect(&headers::target(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
+        let definition = inspect(&headers::artifact(file)).unwrap_or_else(|error| panic!("{file}: {error}"));
         check(
             &definition,
             &Expected {
@@ -255,7 +257,7 @@ fn super_and_ultra_bind_latent_experts() {
             },
         );
     }
-    let definition = inspect(&headers::target(ULTRA)).unwrap();
+    let definition = inspect(&headers::artifact(ULTRA)).unwrap();
     check(
         &definition,
         &Expected {
@@ -401,7 +403,7 @@ fn rejects_softmax_gating_and_oversized_layer_selections() {
 
 #[test]
 fn nvfp4_second_level_scales_bind_to_their_weights() {
-    let definition = inspect(&headers::target(LIGHTNING[0])).unwrap();
+    let definition = inspect(&headers::artifact(LIGHTNING[0])).unwrap();
     // Every second-level scale scales the weight it belongs to (the
     // executor applies it on that projection's accumulator).
     assert_eq!(
@@ -444,10 +446,13 @@ fn nvfp4_second_level_scales_bind_to_their_weights() {
 
 #[test]
 fn recognizes_only_the_nemotron_h_architecture() {
-    for file in LIGHTNING.iter().chain(&SUPER).chain([&ULTRA]) {
-        assert!(recognize(&headers::target(file)).is_ok(), "{file}");
+    for file in LIGHTNING {
+        assert!(recognize(&headers::artifact(file)).is_ok(), "{file}");
     }
-    let draft = headers::draft("nemotron-3.5-lightning-30b-a3b:gguf:q4");
+    for file in SUPER.iter().chain([&ULTRA]) {
+        assert!(recognize(&headers::artifact(file)).is_ok(), "{file}");
+    }
+    let draft = headers::artifact("nemotron-3.5-lightning-30b-a3b-dflash");
     assert!(matches!(recognize(&draft), Err(Error::Architecture(_))));
     let qwen = headers::target("qwen3.5-4b:gguf:q4");
     assert!(matches!(recognize(&qwen), Err(Error::Architecture(_))));
@@ -466,6 +471,8 @@ fn edit_counts(directory: &mut Directory, key: &str, edit: impl FnOnce(&mut Vec<
         panic!("{name} is not an array");
     };
     let mut values = array
+        .elements()
+        .unwrap()
         .iter()
         .map(|value| value.unsigned().unwrap())
         .collect::<Vec<_>>();
@@ -474,7 +481,7 @@ fn edit_counts(directory: &mut Directory, key: &str, edit: impl FnOnce(&mut Vec<
 }
 
 fn lightning_q8() -> Directory {
-    headers::target(LIGHTNING[2])
+    headers::artifact(LIGHTNING[2])
 }
 
 #[test]
@@ -531,7 +538,7 @@ fn rejects_unknown_metadata_and_unbound_tensors() {
 
 #[test]
 fn rejects_a_misshapen_second_level_scale() {
-    let mut directory = headers::target(LIGHTNING[0]);
+    let mut directory = headers::artifact(LIGHTNING[0]);
     let scale = directory
         .tensors
         .iter_mut()

@@ -12,12 +12,13 @@ import {
   currentHost,
   installArtifact,
   ICN_EXECUTABLE_NAME,
-  hostById,
-  inferenceRequiredPaths,
+  isCompleteInferenceArtifact,
   type HostId,
   NodeArchiveExtractor,
   type ReleaseAcquisitionError,
+  releaseArtifactRoot,
   releaseBundleSizes,
+  releaseManifestDirectory,
   selectArtifact,
   type ReleaseArtifact,
 } from "@magnitudedev/release"
@@ -54,6 +55,10 @@ export const acquisitionError = (baseUrl: string) => (cause: ReleaseAcquisitionE
   const detail = cause.message.replace(/^release endpoint returned /, "").replace(/^release /, "")
   const host = URL.canParse(baseUrl) ? ` from ${new URL(baseUrl).host}` : ""
   const advice = /^HTTP (404|410)$/.test(detail) ? "This release isn't available for download. Update Magnitude, or try again later."
+    : cause.category === "tls" ? "If you're on a corporate network, ensure your organization's root CA is trusted by the system or set NODE_EXTRA_CA_CERTS."
+    : cause.category === "proxy-auth" ? "Your network proxy requires authentication. Check your system proxy credentials or HTTPS_PROXY settings."
+    : cause.category === "proxy" ? "Check your system proxy or HTTPS_PROXY settings."
+    : cause.category === "dns" ? "Check your internet connection, VPN, or proxy settings."
     : cause.transient ? "Check your internet connection."
     : "The release host refused the download. Try again later."
   // The download already retried what was transient; what remains won't change on a restart.
@@ -118,33 +123,8 @@ const run = (
     }),
   )
 
-const isNonEmptyFile = (
-  path: string
-): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem
-    const info = yield* fs.stat(path).pipe(Effect.option)
-    return (
-      Option.isSome(info) &&
-      info.value.type === "File" &&
-      Number(info.value.size) > 0
-    )
-  })
-
 /** The inference artifact is one complete installation layout with every backend of its host. */
-export const isCompleteArtifact = (
-  directory: string,
-  host: HostId,
-): Effect.Effect<boolean, never, FileSystem.FileSystem | Path.Path> =>
-  Effect.gen(function* () {
-    const path = yield* Path.Path
-    const files = yield* Effect.all(
-      inferenceRequiredPaths(hostById(host)).map((required) =>
-        isNonEmptyFile(path.join(directory, required))
-      )
-    )
-    return files.every((present) => present)
-  })
+export const isCompleteArtifact = isCompleteInferenceArtifact
 
 const ensureArtifact = (
   baseUrl: string,
@@ -315,14 +295,12 @@ export const resolveReleaseIcnInstallation = (
 > =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
-    const path = yield* Path.Path
     const reporter = yield* IcnPreparationReporter
     const host = currentHost()
-    const releaseRoot = path.join(dataDir, "releases")
     const release = yield* retryAcquisition(acquireRelease(
       baseUrl,
       version,
-      path.join(releaseRoot, "manifests", version)
+      releaseManifestDirectory(dataDir, version)
     ).pipe(
       Effect.mapError(acquisitionError(baseUrl))
     ))
@@ -340,7 +318,7 @@ export const resolveReleaseIcnInstallation = (
     ).pipe(
       Effect.mapError((cause) => installationError("acquire", cause.message))
     )
-    const artifactRoot = path.join(releaseRoot, "artifacts", version, host)
+    const artifactRoot = releaseArtifactRoot(dataDir, version, host)
     const prepare = Effect.suspend(() =>
       Effect.gen(function* () {
         const root = yield* retryAcquisition(ensureArtifact(baseUrl, version, artifact, artifactRoot, host))

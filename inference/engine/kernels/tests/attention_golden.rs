@@ -18,6 +18,7 @@
 // ```
 #![allow(dead_code)]
 
+mod common;
 mod declared;
 
 use magnitude_kernels::{
@@ -191,21 +192,19 @@ fn history(
     let kv = case.geometry.kv;
     let rows = case.history_rows;
     let planes = planes(case, affine);
-    let mut slabs = SlabTensor::new(
+    let slabs = crate::common::slab_tensor(
         device,
         slab_rows as u64,
         rows as u64,
-        planes
+        &planes
             .iter()
             .map(|plane| SlabRegion {
                 element: plane.element,
                 row_shape: vec![kv as u64, plane.width as u64],
             })
-            .collect(),
-    )
-    .unwrap();
+            .collect::<Vec<_>>());
     for index in 0..rows.div_ceil(slab_rows) {
-        slabs.add_slab().unwrap();
+        slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
         let start = index * slab_rows;
         let count = slab_rows.min(rows - start);
         for (region, plane) in planes.iter().enumerate() {
@@ -320,10 +319,8 @@ fn cases(kind: Kind, geometry: Geometry) -> Vec<Named> {
 /// variations, each admissible at both geometries.
 fn configurations(backend: BackendName, kind: Kind) -> Vec<Vec<(&'static str, u64)>> {
     match (backend, kind.decode()) {
-        (BackendName::Cpu, true) => {
-            vec![vec![("PARTS", 8)], vec![("PARTS", 1)], vec![("PARTS", 16)]]
-        }
-        (BackendName::Cpu, false) => vec![vec![]],
+        // The CPU's decode partitions are the pool's (`device.units`).
+        (BackendName::Cpu, _) => vec![vec![]],
         (BackendName::Metal, true) => vec![
             vec![("SPAN", 32), ("PARTS", 16), ("SIMDS", 4)],
             vec![("SPAN", 64), ("PARTS", 8), ("SIMDS", 8)],
@@ -345,10 +342,13 @@ fn configurations(backend: BackendName, kind: Kind) -> Vec<Vec<(&'static str, u6
             vec![("SPAN", 64), ("PARTS", 8), ("SIMDS", 8), ("SLICES", 2)],
             vec![("SPAN", 128), ("PARTS", 32), ("SIMDS", 4), ("SLICES", 1)],
         ],
+        // The matrix form, whose walks the goldens record (the vector form
+        // is checked against the host model in `attention.rs`); the other
+        // parameters at their declared defaults.
         (BackendName::Vulkan, false) => vec![
-            vec![("ROWS", 64), ("SPLIT_GROUPS", 256)],
-            vec![("ROWS", 64), ("SPLIT_GROUPS", 1)],
-            vec![("ROWS", 128), ("SPLIT_GROUPS", 512)],
+            vec![("MATRIX", 1), ("ROWS", 64), ("SPLIT_GROUPS", 256)],
+            vec![("MATRIX", 1), ("ROWS", 64), ("SPLIT_GROUPS", 128)],
+            vec![("MATRIX", 1), ("ROWS", 128), ("SPLIT_GROUPS", 512)],
         ],
         (other, _) => panic!("no attention configurations for {other:?}"),
     }
@@ -415,8 +415,9 @@ impl Family {
         let Geometry { kv, g, p, .. } = case.geometry;
         let (m, w) = (case.rows as u64, case.geometry.w() as u64);
         let heads = (kv * g) as u64;
+        let charges = seismic::Charges::tally(device);
         let empty = |element: Element, shape: &[u64]| {
-            Tensor::from_host(device, element, shape, &[]).unwrap()
+            Tensor::from_host(&charges, element, shape, &[]).unwrap()
         };
         Self {
             query: inputs.query_gate.reshape(&[m, heads, 2 * w]).unwrap(),
@@ -470,6 +471,7 @@ fn run_family(
     history: &mut [Tensor],
     named: &Named,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let charges = seismic::Charges::tally(device);
     let case = &named.case;
     let slab_rows = named.slab_rows as u32;
     let elements = Element::bf16();
@@ -482,7 +484,7 @@ fn run_family(
         specialization.clone().with_static("B", 0)
     };
     let rows = inputs.destinations.extents()[0];
-    let selection = Tensor::from_host(device, Element::u32(), &[rows, 0], &[]).unwrap();
+    let selection = Tensor::from_host(&charges, Element::u32(), &[rows, 0], &[]).unwrap();
     let every_key = block_slots(device, 1);
     {
         // Half-split leading rotary pairs, no output rotary (the dense
@@ -510,7 +512,7 @@ fn run_family(
                     panic!("dense history has two planes")
                 };
                 kernel
-                    .call($module::Args {
+                    .call(&charges, $module::Args {
                         query: &family.query,
                         gate: &family.gate,
                         key: &family.key,
@@ -566,7 +568,7 @@ fn run_family(
                     panic!("affine history has four planes")
                 };
                 kernel
-                    .call($module::Args {
+                    .call(&charges, $module::Args {
                         query: &family.query,
                         gate: &family.gate,
                         key: &family.key,
@@ -717,10 +719,11 @@ fn attention_golden() {
                         specialization = specialization
                             .with_param("HEADS", (geometry.g.next_power_of_two() as u64).min(16))
                             .with_param("DIRECT", 0);
-                        if kind == Kind::PrefillK8V4 {
-                            specialization =
-                                specialization.with_static("L", 1).with_param("COISSUE", 0);
-                        }
+                        specialization = if kind == Kind::PrefillK8V4 {
+                            specialization.with_static("L", 1).with_param("COISSUE", 0)
+                        } else {
+                            specialization.with_param("KEYS", 8)
+                        };
                     }
                     // CUDA's prefill also splits key tiles; the goldens are
                     // one partition's walk.

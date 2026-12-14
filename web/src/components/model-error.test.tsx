@@ -18,11 +18,17 @@ describe("desktop failure presentation", () => {
     expect(html).not.toMatch(/PRIVATE|bytes|32358673408|title=|<details/)
     expect(html.match(/role="alert"/g)).toHaveLength(1)
   })
-  it("states a load stopped under pressure without any byte figure", () => {
-    const html = renderToStaticMarkup(<ModelLoadNotice failure={shortage({ _tag: "UnderPressure" })} />)
-    expect(html).toContain("Your computer is under heavy memory pressure")
-    expect(html).toContain("Loading stopped to keep other apps responsive. Quit apps you aren’t using, or try again in a moment.")
-    expect(html).not.toMatch(/PRIVATE|bytes|\d GB/)
+  it("names GPU VRAM and hints about other GPU apps when a GPU memory shortage occurs", () => {
+    const vram = shortage({
+      _tag: "Blocked",
+      requiredBytes: 12_701_536_596,
+      availableBytes: 10_595_991_552,
+      domain: "gpu_memory",
+    })
+    const html = renderToStaticMarkup(<ModelLoadNotice failure={vram} />)
+    expect(html).toContain("Not enough GPU memory right now")
+    expect(html).toContain("This model needs 12.8 GB of GPU memory (VRAM) and 10.6 GB is available. Close other apps or services using the GPU, or choose a smaller model.")
+    expect(html).not.toMatch(/PRIVATE|bytes|12701536596/)
   })
   it("marks a failed row with a labelled amber indicator instead of an alert", () => {
     const html = renderToStaticMarkup(<ModelLoadFailureIndicator failure={memory} />)
@@ -64,5 +70,10 @@ describe("desktop failure presentation", () => {
     expect(modelCommandNotice({ operation: "hide", rejection }).title).toBe("Couldn’t hide this model")
     expect(modelCommandNotice({ operation: "unhide", rejection }).title).toBe("Couldn’t show this model again")
     for (const operation of ["drafter", "hide", "unhide"] as const) expect(JSON.stringify(modelCommandNotice({ operation, rejection }))).not.toContain("PRIVATE")
+  })
+  it("explains non-retryable load rejections without retry advice or service text", () => {
+    const nonRetryable = modelCommandNotice({ operation: "load", rejection: Option.some(new LocalModelMutationFailed({ code: "load_preview_failed", message: "PRIVATE", retryable: false })) })
+    expect(nonRetryable.title).toBe("This model couldn’t load")
+    expect(JSON.stringify(nonRetryable)).not.toMatch(/PRIVATE|Try loading/)
   })
 })

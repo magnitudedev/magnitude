@@ -1,10 +1,8 @@
-import { Effect, Either, Layer, Option, Schema, Stream } from "effect"
+import { Effect, Either, Option, Schema, Stream } from "effect"
 import { expect, it } from "vitest"
-import { IcnCatalog, IcnCatalogInstallations, IcnClient, IcnInstances } from "@magnitudedev/icn"
+import { IcnClient, IcnInstances } from "@magnitudedev/icn"
 import { ModelIdSchema, ModelVersionNotRunnable } from "@magnitudedev/acn-protocol"
-import { CatalogModelSyncLive } from "./catalog-model-sync"
 import { CustomModelCommands } from "./custom-model-commands"
-import { LocalModelRemovals } from "./local-model-removals"
 import { LocalModels } from "./local-models"
 import { ModelCommands, ModelCommandsLive } from "./model-commands"
 import { ModelSlotController } from "./model-slot-controller"
@@ -17,8 +15,8 @@ const reasons = [{ _tag: "UnrecognizedTensor", name: "rope_freqs.weight" }] as c
 const localModels = {
   state: Effect.succeed({
     models: [
-      { _tag: "Custom", modelId: ADDED, servingState: { _tag: "Assessed", assessment: { _tag: "Unsupported", reasons } } },
-      { _tag: "Custom", modelId: RUNNABLE, servingState: { _tag: "Assessed", assessment: { _tag: "Fits" } } },
+      { modelId: ADDED, legacyAliases: [], servingState: { _tag: "Assessed", assessment: { _tag: "Unsupported", reasons } } },
+      { modelId: RUNNABLE, legacyAliases: [], servingState: { _tag: "Assessed", assessment: { _tag: "Fits" } } },
     ],
     unsupported: [{ modelId: Option.some(FOUND), reasons }],
     hidden: [],
@@ -33,7 +31,7 @@ it("refuses to load a model the engine can't run, with its reasons", async () =>
     return yield* commands.loadModel(Schema.decodeUnknownSync(ModelIdSchema)(model))
   }).pipe(
     Effect.either,
-    Effect.provide(ModelCommandsLive.pipe(Layer.provide(CatalogModelSyncLive))),
+    Effect.provide(ModelCommandsLive),
     Effect.provideService(CustomModelCommands, {} as never),
     Effect.provideService(LocalModels, localModels),
     Effect.provideService(IcnInstances, { get: Effect.succeed({ revision: 0, instances: [] }), changes: Stream.never } as never),
@@ -46,9 +44,6 @@ it("refuses to load a model the engine can't run, with its reasons", async () =>
       },
     } as never),
     Effect.provideService(ModelSlotController, {} as never),
-    Effect.provideService(IcnCatalog, {} as never),
-    Effect.provideService(IcnCatalogInstallations, {} as never),
-    Effect.provideService(LocalModelRemovals, {} as never),
     Effect.scoped,
   )
 

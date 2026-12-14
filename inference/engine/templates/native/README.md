@@ -85,6 +85,135 @@ parameter tags are then V4.1's, each name after a space (`<｜DSML｜ calls>`). 
 ported; its other V4.1 parts serve request fields the extraction never receives. For V4.1, as for V4, a
 JSON-schema reply is the value in a ```` ```json ```` fence.
 
+Patch 0031 completes the comparison filters as Jinja defines them: `unique` keeps each item whose
+key is new, in order; `sort`, `dictsort`, `min`, `max` and `unique` compare a string by its lower
+case unless `case_sensitive` (upstream ignored the argument and always compared exactly), take the
+key from `attribute` where Jinja does, and sorts are stable in either direction.
+
+Patch 0032 gives each iteration of a loop body its own scope, as Jinja does: an assignment in the
+body is undone when its iteration ends, so the next iteration sees the value from before the loop
+(upstream carried it over). The undo costs only the iteration's own assignments, never the scope's
+size.
+
+Patch 0033 makes a Gemma 4 call opener close the thought it interrupts when tools are callable. The
+tool grammar ends the text before the calls at the first `<|tool_call>`, inside a thought or not, and
+a reply to a tool result starts inside the thought its generation prompt opens. The parser read
+such a thought on to the next `<channel|>`: it streamed the call as reasoning, and when the call's
+arguments held `<channel|>`, read the rest of them as content and a later call opener in them as a
+call, then retracted that call; a thought that never closed lost its calls instead. The thought now
+ends at `<channel|>` or a call opener, as Qwen3-Coder's reasoning does, so the parser reads the
+grammar's text before the calls one way.
+
+Patch 0034 opens a DeepSeek reply as its template renders it. The template opens a reply to the
+user with `<｜Assistant｜>` and a reply to tool results with `\n\n`, each followed by the reasoning
+tag; the handler expected `<｜Assistant｜>` in both, so every reply to tool results failed on its
+first byte. The handler now takes the opener from the rendered generation prompt, before its
+reasoning tag, and a continued reply opens the same way.
+
+Patch 0035 makes DeepSeek's tool grammar and parser read the same text. With tools, the parser
+read reasoning the generation prompt opens as optional, and refused content beginning with
+`<think>` by lookahead, which has no GBNF form: the grammar admitted reasoning closed by `</think>`
+and content beginning with `<think>`, or reasoning skipped and the prompt's `<think>` read as
+content, which the parser then refused or read again as reasoning. Reasoning the generation
+prompt opens is now only reasoning, ending at `</think>` or at the calls block, as Qwen3-Coder's
+does, and content may begin with anything.
+
+Patch 0036 makes Kimi K2's tool grammar and parser read the same text. Its reasoning ends at
+`</think>` or at a call opener, and the closing `</think>` was optional, so the grammar let
+reasoning end anywhere and content take the rest: a call opener split between them was admitted
+without a call after it, and the parser, reading the whole opener, refused the text. Reasoning now
+closes with `</think>`, followed by content and calls, or runs directly into calls that begin with
+their opener.
+
+Patch 0037 makes the end of output end reasoning in every tool grammar and parser, unless a call is
+required. Most tool grammars refused the end of output inside reasoning, so a model that stopped
+there was made to keep reasoning; Kimi K2's grammar admitted it until patch 0036. The stream
+publishes reasoning as it arrives, but the parsers read reasoning only once it closed, so a strict
+reading of the whole output took it as content (Kimi K2, DeepSeek, Qwen3-Coder, LFM2, MiniCPM5,
+MiniMax-M3, Ministral 3, generic formats), as untagged text (Gemma 4, Muse Glimmer, GPT-OSS) or
+refused it (Cohere2 MoE), and only the stream's end-of-output fallback kept the published reading.
+Reasoning that never closes is now read to the end of output as reasoning, with no content and no
+calls, and the grammar admits that end as its last alternative, so no text follows it. Where content
+may begin with the reasoning tag, or the turn needs a body after reasoning (DeepSeek reasoning the
+model opens, LFM2, MiniCPM5, MiniMax-M3, Ministral 3, Cohere2 MoE, generic formats), that reading is
+tried first. Kimi K3 already read and admitted it, and Functionary v3.2 and GigaChat v3 have no
+reasoning. Chat turns, which have no grammar, still rely on the stream: it also keeps the published
+reading when output ends between sections (after a closed GPT-OSS or Muse Glimmer analysis, after
+Cohere2 MoE reasoning with no text) or inside constrained output a stop string cut short.
+
+Patch 0038 completes the Jinja2 and HuggingFace `transformers` chat-template features missing from
+upstream. It adds the standard global builtins (`dict`, `zip`, `enumerate`, `len`, `str`, `int`,
+`float`, `bool`, `list`, `min`, `max`, `sum`, `abs`, `round`, `sorted`, `reversed`, `any`, `all`),
+separates filter dispatch from member lookup on objects so filters such as `default` and `length`
+never shadow dict keys like `param.default`, implements `tojson(sort_keys=...)`, `from_json`,
+distinct `select`/`reject` vs `selectattr`/`rejectattr`, the `le` test, `is iterable` on dicts,
+`sum`/`list`/`replace(..., count)`/`str.join`, dict/string/list methods (`update`, `pop`,
+`setdefault`, `copy`, `clear`, `find`, `rfind`, `splitlines`, `removeprefix`, `removesuffix`,
+`count`, tuple `startswith`/`endswith`, whitespace `split`/`rsplit`, negative string indexing,
+`extend`, `insert`, `remove`, `index`), `{% do ... %}` (`jinja2.ext.do`), and `{% for ch in str %}`.
+
+Patch 0039 closes an open tag-based reasoning block in the differential autoparser when
+`enable_thinking` is explicitly false. Templates that unconditionally open a reasoning tag in
+`add_generation_prompt` without inspecting `enable_thinking` (such as GLM-5.3-Flash, which always
+ends with `<|assistant|><think>` while rendering non-thinking history turns as `<think></think>`)
+now append the closing reasoning tag (`</think>`) to `prompt` and `generation_prompt` when
+`enable_thinking` is false. When `enable_thinking` is false and the reasoning block is already
+closed in `generation_prompt`, the parser matches the entire closed prefix literally with reasoning
+extraction disabled so no whitespace inside the empty block leaks into `reasoning_content` and
+constrained grammars begin directly after the closed block. The generic autoparser declares
+`enable_thinking` in `handler_context_variables` so pruned and unpruned reasoning discovery agree.
+
+Patch 0040 brings the same thinking-disabled behavior to the Qwen3-Coder (used by LFM3, Qwen3.5,
+Qwen3.6, and Nemotron) and LFM2 specialized handlers. In `qwen3-coder.cpp`, an unclosed `<think>`
+left at the end of `generation_prompt` when `enable_thinking` is false is closed with `</think>`,
+`thinking_opened` checks for an unclosed `<think>` rather than any `<think>` substring (which
+previously misfired on closed `<think></think>` prefixes), and when `enable_thinking` is false with
+a closed `<think>...</think>` prefix, both `qwen3-coder.cpp` and `lfm2.cpp` match the closed
+`generation_prompt` literally with reasoning extraction disabled so plain text, tool-call, and
+JSON-schema replies start directly after the closed block with zero `<think>` rules in the grammar.
+`specialized_handler::qwen3_coder` declares `enable_thinking` in `handler_context_variables` so
+pruned and unpruned reasoning discovery agree.
+
+Patch 0041 ports Qwen4's chat format from upstream llama.cpp PR #33626 to `qwen3-coder.cpp`:
+`<|im_start|>tool\n` is recognized as a tool-turn delimiter, and assistant continuations detect
+Qwen4's compact `<think>...</think>` layout (no newlines around the tags) by probing
+`enable_thinking = false` only when `inputs.has_continuation()` is set.
+
+Patch 0042 hardens the vendored Jinja lexer, parser, runtime, and value operations against
+denial-of-service crashes from crafted `tokenizer.chat_template` strings (#482): enforces a
+128-level recursion limit (`JINJA_RECURSIVE_LIMIT`) across parser descent, left-leaning AST
+chains, runtime execution (including recursive macros and `{% call %}`/`caller()`), string
+gathering, JSON serialization, `from_json`, string/repr conversion, hashing/equality, and stats
+marking; guards integer division/modulo by zero (`is divisibleby`, `/`, `%`), `INT64_MIN % -1`,
+and signed integer overflow traps (`-`, `abs`, `slice`, `range`, float-to-int conversions);
+replaces `assert()` in AST node validation (`chk_type` and `mk_stmt`) with catchable exceptions;
+adds iterative O(1)-stack `value_t` destruction for deeply nested values; and bounds per-render
+execution steps, output bytes, `tojson`/`indent` widths, and collection sizes (with tighter
+budgets during `caps_get` model-inspection probes).
+
+Patch 0043 makes reasoning-and-content tool preambles unambiguous across the differential autoparser
+and the Ministral 3, MiniMax-M3, and DeepSeek specialized handlers (#512). When a tool has a
+recursive schema (such as `"arguments": {"type": "object"}`), an optional reasoning block followed by
+unguarded `until(tool_marker)` lets content without reasoning begin with the reasoning opener and
+overrun unclosed or closed reasoning in GBNF, degrading the grammar to character-level Earley rules
+that can exceed llguidance's item limit over large vocabularies (e.g. GLM-5.3-Flash). When the
+generation prompt already leaves the reasoning opener unclosed (or the format is delimiter-only with
+no opening tag), closed reasoning is now mandatory before content and tool calls; when the model
+chooses whether to open reasoning, unwrapped content on the no-reasoning path is guarded with
+`unopened_text_grammar` and tool turns join directly without inserting leading `space` before the
+reasoning/content choice. `unopened_text_grammar` now decodes UTF-8 codepoints instead of raw bytes
+so multi-byte delimiters (such as DeepSeek's `<｜DSML｜...>`) emit valid Unicode GBNF character
+classes.
+
+Patch 0044 preserves typed `media_marker` content parts for the Inkling 2 specialized handler in
+`common/chat.cpp` (`render_message_to_json` / `msg_to_json_preserving_media`) instead of flattening
+them into plain strings, and deletes the string-splitting fallback in `common/parsers/inkling2.cpp`
+that hijacked plain user text containing literal `<|content_image|><|unused_200054|><|end_message|>`
+into `{"type": "image"}` (#520). When typed `media_marker` parts carry custom out-of-band sentinels,
+`inkling2.cpp` masks literal image placeholders inside text/tool strings across template rendering,
+substitutes each template-emitted image placeholder with its sentinel in prompt order, and unmasks
+literal text verbatim.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.

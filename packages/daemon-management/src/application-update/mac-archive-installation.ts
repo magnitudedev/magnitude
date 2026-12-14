@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { ApplicationUpdateFailed } from "./application-update"
 import { GuardedCommand } from "@magnitudedev/utils/guarded-command"
 import { MacApplicationInstallation } from "../desktop-native/mac-update-installation"
-import { MacUpdateFilesystem } from "../desktop-native/mac-update-filesystem"
+import { MAC_UPDATE_PERMISSION_DENIED_MESSAGE, MacUpdateFilesystem } from "../desktop-native/mac-update-filesystem"
 import { MacUpdateArchiveStager } from "../desktop-native/mac-update-staging"
 import { openMacUpdateWorkspace, MacUpdateInstallationBusy } from "../desktop-native/mac-update-workspace"
 
@@ -42,7 +42,13 @@ export const installMacApplicationArchive = (options: {
     onNone: () => workspace.publish({ version: options.release.version, architecture: options.architecture }),
     onSome: version => workspace.exchange({ previous: version, replacement: options.release.version, architecture: options.architecture }),
   })
-  if (result._tag !== "Installed") return yield* new ApplicationUpdateFailed({ message: "The previous application was preserved. Retry installation explicitly." })
+  if (result._tag !== "Installed") {
+    yield* workspace.retire.pipe(Effect.ignore)
+    const message = result._tag === "Preserved" && result.reason === "PermissionDenied"
+      ? MAC_UPDATE_PERMISSION_DENIED_MESSAGE
+      : "The previous application was preserved. Retry installation explicitly."
+    return yield* new ApplicationUpdateFailed({ message })
+  }
   yield* workspace.retire
   return result
 })).pipe(Effect.mapError(error => new ApplicationUpdateFailed({ message: error.message })))

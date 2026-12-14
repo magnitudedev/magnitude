@@ -10,10 +10,9 @@ pub mod policy;
 pub mod prefix_cache;
 pub mod protocol;
 pub mod publication;
-mod release;
 pub mod round_driver;
 pub mod serving;
 pub mod worker;
 pub use magnitude_executor::workload;
 
-pub use policy::ServiceLimits;
+pub use policy::{PrefillAllowance, ServiceLimits};

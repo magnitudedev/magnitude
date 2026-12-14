@@ -12,6 +12,7 @@ import {
 } from "@magnitudedev/icn-protocol";
 import { GeneratedClientTransportError } from "@magnitudedev/openapi-effect/client-runtime";
 import { FSM } from "@magnitudedev/utils";
+import { writeFileAtomic } from "@magnitudedev/utils/atomic-file";
 import { openLogFile, type LogFile } from "@magnitudedev/utils/log-file";
 import { dirname, join } from "node:path";
 import { LocalModelsConfiguration } from "@magnitudedev/icn-protocol/schemas";
@@ -36,6 +37,7 @@ import {
   IcnBinaryNotExecutable,
   IcnBinaryNotFound,
   IcnCapabilityMissing,
+  IcnEnginePortUnavailable,
   IcnExitedBeforeReady,
   IcnHealthIdentityMismatch,
   IcnIdentityProbeTimedOut,
@@ -93,6 +95,31 @@ export class IcnBinaryResolutionConfig extends Schema.Class<IcnBinaryResolutionC
   ),
 }) {}
 
+export const IcnDevicePreferenceSchema = Schema.Struct({
+  mode: Schema.Literal("automatic", "custom"),
+  deviceIds: Schema.Array(Schema.String),
+});
+export type IcnDevicePreference = typeof IcnDevicePreferenceSchema.Type;
+
+const NonNegativeSafeInt = Schema.Number.pipe(
+  Schema.int(),
+  Schema.nonNegative(),
+  Schema.lessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+);
+
+export const IcnStoreMemoryLimitSchema = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInt),
+  reserveBytes: Schema.optional(NonNegativeSafeInt),
+});
+export type IcnStoreMemoryLimit = typeof IcnStoreMemoryLimitSchema.Type;
+
+export const IcnMemoryLimitsSchema = Schema.Struct({
+  host: Schema.optional(IcnStoreMemoryLimitSchema),
+  vram: Schema.optional(IcnStoreMemoryLimitSchema),
+  devices: Schema.optional(Schema.Record({ key: Schema.String, value: IcnStoreMemoryLimitSchema })),
+});
+export type IcnMemoryLimits = typeof IcnMemoryLimitsSchema.Type;
+
 export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   "IcnStorageConfig"
 )({
@@ -100,6 +127,10 @@ export class IcnStorageConfig extends Schema.Class<IcnStorageConfig>(
   cacheRoot: Schema.optionalWith(NonEmpty, { as: "Option", exact: true }),
   localModelsConfigurationFile: NonEmpty,
   localModels: LocalModelsConfiguration,
+  devicesConfigurationFile: Schema.optional(NonEmpty),
+  devices: Schema.optional(IcnDevicePreferenceSchema),
+  memoryLimitsConfigurationFile: Schema.optional(NonEmpty),
+  memoryLimits: Schema.optional(IcnMemoryLimitsSchema),
 }) {}
 
 export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
@@ -107,7 +138,14 @@ export class IcnLifecycleConfig extends Schema.Class<IcnLifecycleConfig>(
 )({
   binary: IcnBinaryResolutionConfig,
   storage: IcnStorageConfig,
+  modelIdleTimeoutMinutes: Schema.optionalWith(
+    Schema.NullOr(Schema.Int.pipe(Schema.between(1, 65_535))),
+    { as: "Option", exact: true },
+  ),
   host: Schema.Literal("127.0.0.1", "::1"),
+  port: Schema.optionalWith(Schema.Int.pipe(Schema.between(0, 65535)), {
+    default: () => 0,
+  }),
   startupTimeout: Schema.DurationFromSelf.pipe(
     Schema.greaterThanDuration(Duration.zero)
   ),
@@ -361,7 +399,7 @@ export const renderIcnArguments = (
 ): ReadonlyArray<string> => [
   "serve",
   "--bind",
-  `${config.host === "::1" ? "[::1]" : config.host}:0`,
+  `${config.host === "::1" ? "[::1]" : config.host}:${config.port}`,
   "--instance-id",
   instanceId,
   "--exit-on-stdin-eof",
@@ -377,17 +415,46 @@ export const renderIcnArguments = (
   }),
   "--local-models-config",
   config.storage.localModelsConfigurationFile,
+  ...(config.storage.devicesConfigurationFile !== undefined && config.storage.devices !== undefined
+    ? ["--devices-config", config.storage.devicesConfigurationFile]
+    : []),
+  ...Option.match(config.modelIdleTimeoutMinutes, {
+    onNone: () => [],
+    onSome: (minutes) => ["--model-idle-timeout-minutes", minutes === null ? "0" : String(minutes)],
+  }),
+  ...(config.storage.memoryLimitsConfigurationFile !== undefined && config.storage.memoryLimits !== undefined
+    ? ["--memory-limits-config", config.storage.memoryLimitsConfigurationFile]
+    : []),
 ];
+
+/**
+ * What an early engine exit says about a pinned bind port: a port another process already holds is
+ * reported as such, with the port to change, instead of a bare exit code. An ephemeral port (`0`)
+ * is never pinned, so its exit is left unexplained by the port.
+ */
+export const enginePortUnavailable = (
+  config: Pick<IcnLifecycleConfig, "host" | "port">,
+  output: string,
+): Option.Option<IcnEnginePortUnavailable> =>
+  config.port !== 0 &&
+    /address already in use|EADDRINUSE|only one usage of each socket address|\bos error 10048\b/i.test(output)
+    ? Option.some(new IcnEnginePortUnavailable({ host: config.host, port: config.port, output }))
+    : Option.none();
 
 /** ICN's first scan reads this snapshot, so it must exist before the child starts. */
 export const writeLocalModelsConfiguration = (storage: IcnStorageConfig) =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const file = storage.localModelsConfigurationFile;
     const encoded = yield* Schema.encode(Schema.parseJson(LocalModelsConfiguration))(storage.localModels);
-    yield* fs.makeDirectory(dirname(file), { recursive: true });
-    yield* fs.writeFileString(`${file}.pending`, encoded);
-    yield* fs.rename(`${file}.pending`, file);
+    // A temporary name of this writer's own, then a rename: two writers at once never tear it.
+    yield* writeFileAtomic(storage.localModelsConfigurationFile, encoded);
+    if (storage.devicesConfigurationFile !== undefined && storage.devices !== undefined) {
+      const devicesJson = yield* Schema.encode(Schema.parseJson(IcnDevicePreferenceSchema))(storage.devices);
+      yield* writeFileAtomic(storage.devicesConfigurationFile, devicesJson);
+    }
+    if (storage.memoryLimitsConfigurationFile !== undefined && storage.memoryLimits !== undefined) {
+      const memoryLimitsJson = yield* Schema.encode(Schema.parseJson(IcnMemoryLimitsSchema))(storage.memoryLimits);
+      yield* writeFileAtomic(storage.memoryLimitsConfigurationFile, memoryLimitsJson);
+    }
   });
 
 /**
@@ -524,15 +591,24 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       Effect.forkScoped
     );
 
-    const earlyExit = Deferred.await(exited).pipe(
-      Effect.flatMap(({ code, diagnostic }) => Effect.fail(new IcnExitedBeforeReady({
-        pid: Number(process.pid),
-        code,
-        output: diagnostic,
-      }))),
-      Effect.tapErrorTag("IcnExitedBeforeReady", error => error.output.trim()
+    const logEarlyExitOutput = (error: IcnExitedBeforeReady | IcnEnginePortUnavailable) =>
+      error.output.trim()
         ? Effect.logError("Inference process exited before readiness", error.output)
-        : Effect.void),
+        : Effect.void;
+
+    const earlyExit = Deferred.await(exited).pipe(
+      Effect.flatMap(({ code, diagnostic }) => Effect.fail(
+        Option.getOrElse(
+          enginePortUnavailable(config, diagnostic),
+          () => new IcnExitedBeforeReady({
+            pid: Number(process.pid),
+            code,
+            output: diagnostic,
+          }),
+        ),
+      )),
+      Effect.tapErrorTag("IcnExitedBeforeReady", logEarlyExitOutput),
+      Effect.tapErrorTag("IcnEnginePortUnavailable", logEarlyExitOutput),
     );
     const startupResult = yield* Effect.raceFirst(
       Deferred.await(startupRecord),

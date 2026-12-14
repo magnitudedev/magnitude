@@ -5,7 +5,7 @@ use super::{
 use magnitude_generation::ReasoningBudget;
 use magnitude_grammar::{CompileReport, Grammar};
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, ops::Range};
 
 /// A compiled output constraint. The execution owner binds it to its own
 /// vocabulary, which must be the one the prefix was tokenized with.
@@ -26,6 +26,10 @@ pub struct PreparedChatInput {
     pub artifact_identity: String,
     pub tokenizer_identity: String,
     pub tokens: Vec<TokenId>,
+    /// Token index ranges inside `tokens` that stand for real attached media
+    /// placements, in prompt order. Literal text outside these ranges is never
+    /// treated as a media placeholder.
+    pub media_slots: Vec<Range<usize>>,
     pub constraint: Option<ConstraintPlan>,
 }
 
@@ -38,8 +42,12 @@ pub struct ConstraintSource {
 /// Prompt, token input, and parser all derive from one prepared native request.
 pub struct PreparedChat {
     native: PreparedRequest,
+    /// Placeholder-restored prompt when `native.description().prompt` contains
+    /// an internal media sentinel; `None` when no sentinel was used.
+    restored_prompt: Option<String>,
     input: PreparedChatInput,
-    /// Where the prompt's added tokens end, from its one encoding.
+    /// Where the prompt's added tokens end, from its one encoding (offsets
+    /// against `native.description().prompt`).
     added_token_ends: Vec<AddedTokenEnd>,
     constraint: Option<ConstraintSource>,
     reasoning: ResolvedReasoning,
@@ -99,12 +107,40 @@ impl PreparedChat {
     ) -> Result<Self, ChatError> {
         let (native, reasoning) = bundle.prepare(request, selection)?;
         let description = native.description();
-        let EncodedSequence {
-            tokens,
-            added_token_ends,
-        } = tokenizer
-            .encode_sequence(&description.prompt)
-            .map_err(internal)?;
+        let (
+            EncodedSequence {
+                tokens,
+                added_token_ends,
+            },
+            media_slots,
+            restored_prompt,
+        ) = match &request.media_marker {
+            None => (
+                tokenizer
+                    .encode_sequence(&description.prompt)
+                    .map_err(internal)?,
+                Vec::new(),
+                None,
+            ),
+            Some(marker) => {
+                if marker.sentinel.is_empty() || marker.placeholder.is_empty() {
+                    return Err(ChatError::InvalidRequest(
+                        "media marker sentinel and placeholder must be nonempty".into(),
+                    ));
+                }
+                let (encoded, slots) = tokenizer
+                    .encode_sequence_with_media(
+                        &description.prompt,
+                        &marker.sentinel,
+                        &marker.placeholder,
+                    )
+                    .map_err(internal)?;
+                let restored = description
+                    .prompt
+                    .replace(&marker.sentinel, &marker.placeholder);
+                (encoded, slots, Some(restored))
+            }
+        };
         if tokens.is_empty() {
             return Err(ChatError::InvalidRequest(
                 "chat template produced no input tokens".into(),
@@ -163,10 +199,12 @@ impl PreparedChat {
         };
         Ok(Self {
             native,
+            restored_prompt,
             input: PreparedChatInput {
                 artifact_identity: tokenizer.artifact_identity().into(),
                 tokenizer_identity: tokenizer.identity().into(),
                 tokens,
+                media_slots,
                 constraint: plan,
             },
             added_token_ends,
@@ -191,19 +229,47 @@ impl PreparedChat {
         request: &ChatRequest,
         selection: &TemplateSelection<'_>,
     ) -> Option<usize> {
+        self.message_boundary_at(bundle, request, selection, request.messages.len().checked_sub(1)?)
+    }
+
+    /// The prompt token position that opens the latest user message: identical
+    /// to [`Self::last_message_boundary`] when the request ends on a user turn,
+    /// and locates the pre-loop user turn during multi-step tool loops.
+    pub fn last_user_turn_boundary(
+        &self,
+        bundle: &TemplateBundle,
+        request: &ChatRequest,
+        selection: &TemplateSelection<'_>,
+    ) -> Option<usize> {
+        let index = request
+            .messages
+            .iter()
+            .rposition(|message| message.get("role").and_then(|r| r.as_str()) == Some("user"))?;
+        self.message_boundary_at(bundle, request, selection, index)
+    }
+
+    fn message_boundary_at(
+        &self,
+        bundle: &TemplateBundle,
+        request: &ChatRequest,
+        selection: &TemplateSelection<'_>,
+        index: usize,
+    ) -> Option<usize> {
+        if !self.has_internal_added_token() {
+            return None;
+        }
         let mut probe = request.clone();
         probe
             .messages
-            .last_mut()?
+            .get_mut(index)?
             .as_object_mut()?
             .insert("content".into(), CONTENT_PROBE.into());
-        let (native, _) = bundle.prepare(&probe, selection).ok()?;
-        let prompt = self.prompt();
-        let probed = &native.description().prompt;
+        let probed = bundle.render_prompt(&probe, selection).ok()?;
+        let prompt = self.raw_prompt();
         if prompt == probed {
             return None;
         }
-        self.shared_boundary(probed)
+        self.shared_boundary(&probed)
     }
 
     /// The prompt token position where the conversation's next turn leaves
@@ -224,21 +290,30 @@ impl PreparedChat {
         request: &ChatRequest,
         selection: &TemplateSelection<'_>,
     ) -> Option<usize> {
+        if !self.has_internal_added_token() {
+            return None;
+        }
         let mut probe = request.clone();
         for role in ["assistant", "user"] {
             probe
                 .messages
                 .push(serde_json::json!({"role": role, "content": CONTENT_PROBE}));
         }
-        let (native, _) = bundle.prepare(&probe, selection).ok()?;
-        self.shared_boundary(&native.description().prompt)
+        let probed = bundle.render_prompt(&probe, selection).ok()?;
+        self.shared_boundary(&probed)
+    }
+
+    fn has_internal_added_token(&self) -> bool {
+        self.added_token_ends
+            .iter()
+            .any(|end| end.position < self.input.tokens.len())
     }
 
     /// The position after the last added token within the bytes this prompt
     /// shares with `other`, when it lies inside the prompt.
     fn shared_boundary(&self, other: &str) -> Option<usize> {
         let shared = self
-            .prompt()
+            .raw_prompt()
             .bytes()
             .zip(other.bytes())
             .take_while(|(left, right)| left == right)
@@ -251,12 +326,18 @@ impl PreparedChat {
             .filter(|&position| position < self.input.tokens.len())
     }
 
+    fn raw_prompt(&self) -> &str {
+        &self.native.description().prompt
+    }
+
     /// The output constraint's GBNF and compile report, when constrained.
     pub fn constraint(&self) -> Option<&ConstraintSource> {
         self.constraint.as_ref()
     }
     pub fn prompt(&self) -> &str {
-        &self.native.description().prompt
+        self.restored_prompt
+            .as_deref()
+            .unwrap_or(&self.native.description().prompt)
     }
     pub fn input(&self) -> &PreparedChatInput {
         &self.input

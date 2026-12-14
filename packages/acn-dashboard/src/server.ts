@@ -1,19 +1,25 @@
-import { readdir, readFile, rm } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
-import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { Schema } from 'effect'
 import {
-  AcnVersionRegistryJson,
-  type AcnRegistration,
+  AcnHealthResponseSchema,
+  MAGNITUDE_SERVICE_ORIGIN,
 } from '@magnitudedev/acn-protocol'
-import type { AcnInfo, KillAllAcnResult, RpcTraceSummary } from './lib/types'
+import type { AcnInfo, AcnRegistration, KillAllAcnResult, RpcTraceSummary } from './lib/types'
 
 const PORT = Number(process.env.ACN_DASH_API_PORT ?? 4886)
 const MOTEL_URL = process.env.MAGNITUDE_MOTEL_URL ?? 'http://127.0.0.1:27686'
-const DATA_DIR = join(homedir(), '.magnitude')
-const ACN_DIR = join(DATA_DIR, 'acn')
 const DIST_DIR = join(import.meta.dir, '..', 'dist')
-const decodeRegistry = Schema.decodeUnknownSync(AcnVersionRegistryJson)
+const decodeHealth = Schema.decodeUnknownSync(AcnHealthResponseSchema)
+
+function candidateOrigins(): string[] {
+  const devPort = process.env.MAGNITUDE_DEV_PORT ?? '11101'
+  const origins = [
+    process.env.MAGNITUDE_SERVICE_ORIGIN,
+    MAGNITUDE_SERVICE_ORIGIN,
+    `http://127.0.0.1:${devPort}`,
+  ].filter((origin): origin is string => typeof origin === 'string' && origin.length > 0)
+  return [...new Set(origins.map((origin) => origin.replace(/\/+$/, '')))]
+}
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -31,11 +37,16 @@ function json(body: unknown, init?: ResponseInit): Response {
   })
 }
 
-async function readRegistration(path: string): Promise<AcnRegistration | null> {
+async function readRegistration(origin: string): Promise<AcnRegistration | null> {
   try {
-    const text = await readFile(path, 'utf8')
-    if (text.trim().length === 0) return null
-    return decodeRegistry(text).registration
+    const payload = await fetchJson(`${origin}/health`)
+    const health = decodeHealth(payload)
+    return {
+      url: origin,
+      version: health.version,
+      pid: health.pid,
+      timestamp: Date.now(),
+    }
   } catch {
     return null
   }
@@ -46,11 +57,6 @@ function isMissingProcess(error: unknown): boolean {
     error !== null &&
     'code' in error &&
     Reflect.get(error, 'code') === 'ESRCH'
-}
-
-async function removeStaleRegistration(registryPath: string): Promise<void> {
-  await rm(registryPath, { force: true })
-  await rm(dirname(registryPath), { recursive: false }).catch(() => undefined)
 }
 
 async function fetchJson(url: string, timeoutMs = 800): Promise<unknown> {
@@ -179,20 +185,11 @@ async function listAcns(): Promise<AcnInfo[]> {
 }
 
 async function listRegistrations(): Promise<Array<{ registration: AcnRegistration; registryPath: string }>> {
-  let entries: string[] = []
-  try {
-    entries = await readdir(ACN_DIR)
-  } catch {
-    return []
-  }
-
   const registrations: Array<{ registration: AcnRegistration; registryPath: string }> = []
-  for (const entry of entries) {
-    const registryPath = join(ACN_DIR, entry, 'registry.json')
-    const registration = await readRegistration(registryPath)
-    if (registration) registrations.push({ registration, registryPath })
+  for (const origin of candidateOrigins()) {
+    const registration = await readRegistration(origin)
+    if (registration) registrations.push({ registration, registryPath: `${origin}/health` })
   }
-
   return registrations
 }
 
@@ -200,7 +197,7 @@ async function killAllAcns(): Promise<KillAllAcnResult[]> {
   const registrations = await listRegistrations()
   const results: KillAllAcnResult[] = []
 
-  for (const { registration, registryPath } of registrations) {
+  for (const { registration } of registrations) {
     if (registration.pid === process.pid) {
       results.push({
         version: registration.version,
@@ -219,7 +216,6 @@ async function killAllAcns(): Promise<KillAllAcnResult[]> {
       })
     } catch (error) {
       if (isMissingProcess(error)) {
-        await removeStaleRegistration(registryPath)
         results.push({
           version: registration.version,
           pid: registration.pid,

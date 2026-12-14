@@ -12,8 +12,6 @@
 //! the backend has no native of an entry the load prepares; any other
 //! failure of its terms fails.
 
-use super::demand::DecodeDemand;
-use super::launches::Declarations;
 use super::AssessmentError;
 use crate::{
     resident_layout, AssessmentGraphResourceBounds, AssessmentMemoryTerms, ComponentSelection,
@@ -41,18 +39,16 @@ use std::path::Path;
 /// alone. DeepSeek V4.1 Flash is disabled for users until it passes on real
 /// text, but its loads plan on every backend, so a call outside a
 /// declaration's domain at its shapes fails here, not at a device's load.
-const REQUIRED: [&str; 2] = ["qwen3.8-flash-next:gguf:q4", "deepseek-v4.1-flash:gguf:mxfp4"];
+const REQUIRED: [&str; 2] = ["qwen3.8-flash-next:gguf:q6", "deepseek-v4.1-flash:gguf:mxfp4"];
 
-/// Whether the catalog serves a model: its support level
-/// (`catalog/models.json`) is neither disabled nor deprecated.
+/// Whether the catalog serves a model: it is listed in `catalog/models.json`.
 pub(super) fn serves() -> impl Fn(&str) -> bool + Sync {
-    let levels = support_levels();
-    move |name| !matches!(levels.get(name).map(String::as_str), Some("disabled" | "deprecated"))
+    let models = catalog_model_ids();
+    move |name| models.contains(name)
 }
 
-/// Each catalog model's support level (`catalog/models.json`), by catalog
-/// model ID.
-fn support_levels() -> BTreeMap<String, String> {
+/// Every catalog model ID declared in `catalog/models.json`.
+fn catalog_model_ids() -> std::collections::BTreeSet<String> {
     let catalog: serde_json::Value =
         serde_json::from_slice(include_bytes!("../../../../catalog/models.json")).unwrap();
     catalog["models"]
@@ -61,18 +57,12 @@ fn support_levels() -> BTreeMap<String, String> {
         .iter()
         .flat_map(|model| {
             let id = model["id"].as_str().unwrap();
-            let level = model["support"]["level"].as_str().unwrap();
             model["sources"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .flat_map(|source| source["variants"].as_array().unwrap())
-                .map(move |variant| {
-                    (
-                        format!("{id}:{}", variant["variantId"].as_str().unwrap()),
-                        level.to_owned(),
-                    )
-                })
+                .map(move |variant| format!("{id}:{}", variant["variantId"].as_str().unwrap()))
         })
         .collect()
 }
@@ -80,6 +70,7 @@ fn support_levels() -> BTreeMap<String, String> {
 /// The standard service's limits, as assessment plans them.
 pub(super) const LIMITS: ResourceLimits = ResourceLimits {
     max_launch_rows: 512,
+    max_prefill_rows: 512,
     max_launch_slots: 8,
     max_selected_rows: 8,
     max_drafting_slots: 8,
@@ -113,9 +104,24 @@ pub(super) fn served_targets() -> Vec<(String, magnitude_family_contracts::Model
         if crate::operators::admit(&definition, false).is_err() {
             continue;
         }
-        targets.push((name.to_owned(), definition, target_manifest(component, &target, identity)));
+        targets.push((name.to_owned(), definition, target_manifest(component.file(), &target, identity)));
     }
     targets
+}
+
+/// Pinned artifact `name`'s target, as [`served_targets`] gives a catalog
+/// target's.
+pub(super) fn artifact_target(name: &str) -> (String, magnitude_family_contracts::ModelDefinition, PackageManifest) {
+    let identity = PackageIdentity { target: ArtifactIdentity([7; 32]), projector: None };
+    let target = headers::artifact(name);
+    let family = FAMILIES
+        .iter()
+        .find(|family| family.recognizes(&target))
+        .unwrap_or_else(|| panic!("{name}: a family recognizes the target"));
+    let definition = family
+        .inspect(&target, None, identity)
+        .unwrap_or_else(|error| panic!("{name}: its family inspects it: {error}"));
+    (name.to_owned(), definition, target_manifest(Path::new(name), &target, identity))
 }
 
 /// The catalog's targets on `backend`, each derived on its own thread: a
@@ -129,17 +135,17 @@ fn every_admitted_catalog_target_derives_complete_terms_on(backend: BackendName)
         .filter(|component| component.role == ComponentRole::Target)
         .collect::<Vec<_>>();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let threads = seismic::threads::quota().get();
     let derived = std::thread::scope(|scope| {
         let workers = (0..threads.min(targets.len()))
             .map(|_| {
-                scope.spawn(|| {
+                seismic::threads::spawn_scoped(scope, "catalog-derive", || {
                     let mut derived = Vec::new();
                     while let Some(component) = targets.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         derived.push((component.model.as_str(), derive_target(component, backend, required(component.model.as_str()))));
                     }
                     derived
-                })
+                }).expect("invariant violated: the host starts a thread")
             })
             .collect::<Vec<_>>();
         workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect::<BTreeMap<_, _>>()
@@ -221,7 +227,7 @@ fn derive_target(component: &CatalogComponent, backend: BackendName, required: b
         refused.push(format!("{name}: {error}"));
         return derived;
     }
-    let manifest = target_manifest(component, &target, identity);
+    let manifest = target_manifest(component.file(), &target, identity);
     let load = match plain_load(&manifest, &definition, backend) {
         Ok(load) => load,
         // A required target derives its load on every backend; another
@@ -234,9 +240,9 @@ fn derive_target(component: &CatalogComponent, backend: BackendName, required: b
     // Experts that stream on the backend are planned in its bank too, at its
     // floor: what the most constrained streamed load holds. Experts that do
     // not stream are refused with their reason.
-    let banked = match bank_reservations(&definition, backend) {
-        Ok((reservation, host)) => Some(load.bank_floor(&definition, 1, LIMITS.flights(), reservation, host).and_then(|floor| {
-            load.clone().with_expert_bank(&definition, floor, 1, LIMITS.flights(), reservation, host)
+    let banked = match recorded_substrate(&definition, backend) {
+        Ok(substrate) => Some(load.bank_floor(&definition, 1, LIMITS.flights(), substrate).and_then(|floor| {
+            load.clone().with_expert_bank(&definition, floor, None, 1, LIMITS.flights(), substrate)
         })),
         // A required target that routes experts streams them on every backend
         // whose recorded device streams experts at all: only a fact of the
@@ -285,7 +291,7 @@ fn sort(line: String, required: bool, failures: &mut Vec<String>, refused: &mut 
 /// every model alike, rather than of the model.
 pub(super) fn refused_by_the_device(reason: &UnstreamedExperts) -> bool {
     use UnstreamedExperts::*;
-    matches!(reason, Backend(_) | Unreserved(_) | Unreservable { .. } | Untiered { .. })
+    matches!(reason, Backend(_) | Untiered { .. })
 }
 
 /// The components a plain load of a target selects: neither an embedded
@@ -302,7 +308,7 @@ const HEAD_SELECTION: ComponentSelection = ComponentSelection { head: true, visi
 /// The package of catalog target `component` alone, its directory
 /// `target`.
 pub(super) fn target_manifest(
-    component: &CatalogComponent,
+    path: &Path,
     target: &magnitude_artifacts::gguf::Directory,
     identity: PackageIdentity,
 ) -> PackageManifest {
@@ -310,7 +316,7 @@ pub(super) fn target_manifest(
         identity,
         target: ComponentManifest {
             files: vec![ComponentFile {
-                path: component.path.clone(),
+                path: path.to_owned(),
                 size: target.tensors.iter().map(|tensor| tensor.nbytes).sum(),
             }],
             identity: identity.target,
@@ -332,18 +338,19 @@ pub(super) fn plain_load(
     ModelLoadPlan::derive(manifest, definition, SELECTION, layout, PlannedMethod::Plain, LIMITS)
 }
 
-/// Where the experts of `definition` stream on `backend`: the device's and
-/// the host tier's reservations of the recorded machine of the backend.
-/// Experts that do not stream are refused with their reason.
-pub(super) fn bank_reservations(
+/// Where the experts of `definition` stream on `backend`: the substrate of
+/// the recorded machine of the backend. Experts that do not stream are
+/// refused with their reason.
+pub(super) fn recorded_substrate(
     definition: &magnitude_family_contracts::ModelDefinition,
     backend: BackendName,
-) -> Result<(seismic::Reservation, crate::planning::HostTier), PlanError> {
-    let recorded = recorded_reservation(backend).map_err(|why| why.to_string());
+) -> Result<crate::planning::BankSubstrate, PlanError> {
     let substrate = crate::planning::bank_substrate(
         backend,
-        recorded.as_ref().map(|recorded| recorded.map(|(reservation, _)| reservation)).map_err(String::as_str),
-        Ok(recorded.as_ref().ok().copied().flatten().and_then(|(_, host)| host)),
+        recorded_allocations(backend),
+        recorded_host_tier(backend),
+        backend.fills_beside_compute(),
+        recorded_wddm(backend),
         definition,
     )?;
     crate::planning::routed_experts(definition)?;
@@ -393,18 +400,18 @@ fn every_streamed_record_converts_on_the_host_as_its_reference() {
         if !routes {
             continue;
         }
-        let manifest = target_manifest(component, &target, identity);
+        let manifest = target_manifest(component.file(), &target, identity);
         for backend in BackendName::ALL {
-            let (reservation, host) = match bank_reservations(&definition, backend) {
+            let load = plain_load(&manifest, &definition, backend)
+                .unwrap_or_else(|error| panic!("{name}: its plain load plans on {}: {error}", backend.as_str()));
+            let substrate = match recorded_substrate(&definition, backend) {
                 Ok(substrate) => substrate,
                 Err(PlanError::Unstreamed(reason)) if refused_by_the_device(&reason) => continue,
                 Err(error) => panic!("{name}: its bank's substrate on {}: {error}", backend.as_str()),
             };
-            let load = plain_load(&manifest, &definition, backend)
-                .unwrap_or_else(|error| panic!("{name}: its plain load plans on {}: {error}", backend.as_str()));
             let banked = load
-                .bank_floor(&definition, 1, LIMITS.flights(), reservation, host)
-                .and_then(|floor| load.with_expert_bank(&definition, floor, 1, LIMITS.flights(), reservation, host))
+                .bank_floor(&definition, 1, LIMITS.flights(), substrate)
+                .and_then(|floor| load.with_expert_bank(&definition, floor, None, 1, LIMITS.flights(), substrate))
                 .unwrap_or_else(|error| panic!("{name}: its bank plans on {}: {error}", backend.as_str()));
             let bank = banked.expert_bank().expect("a banked load has a bank");
             for group in bank.groups() {
@@ -438,21 +445,21 @@ fn every_streamed_record_converts_on_the_host_as_its_reference() {
         let conversion = seismic::cpu::repack::resolve(source.name(), resident.name())
             .unwrap_or_else(|| panic!("{context}: no host conversion into a row layout"));
         let (n, k) = (*n as usize, *k as usize);
-        let (tile, row) = (conversion.tile(), conversion.source_row_bytes(k));
-        let bytes = (0..n * row)
+        let (tile, record) = (conversion.tile(), conversion.source_bytes(n, k));
+        let bytes = (0..record)
             .map(|index| (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) as u8)
             .collect();
-        let stored = resident.repack_source(source, bytes).unwrap();
+        let stored = resident.repack_source(source, &[n as u64, k as u64], bytes).unwrap();
         let expected = resident
             .repack_reference(source, &[n as u64, k as u64], &stored)
             .unwrap_or_else(|| panic!("{context}: no reference"));
-        let largest = ((128 << 10) / (tile * row)).max(1);
+        let largest = ((128 << 10) / conversion.source_bytes(tile, k)).max(1);
         for tiles in [1, largest] {
             let mut converted = vec![0xa5; expected.len()];
             let pieces = std::num::NonZeroUsize::new(tiles).unwrap();
-            for (from, to) in conversion.pieces(k, n, pieces).expect("a stored row") {
+            for (rows, to) in conversion.pieces(k, n, pieces).expect("a stored row") {
                 conversion
-                    .piece(k, &stored[from], &mut converted[to])
+                    .piece(k, n, rows, &stored, &mut converted[to])
                     .unwrap_or_else(|| panic!("{context}: a piece of {tiles} tiles"));
             }
             assert!(
@@ -464,23 +471,41 @@ fn every_streamed_record_converts_on_the_host_as_its_reference() {
     }
 }
 
-/// The address reservation a recorded machine's executor of `backend`
-/// makes for an expert bank (`seismic::fixtures::recorded`): the first that
-/// reserves; none where none reserves, and why where one would but cannot.
-fn recorded_reservation(
-    backend: BackendName,
-) -> Result<Option<(seismic::Reservation, Option<crate::planning::HostTier>)>, seismic::Unreservable> {
+/// How a recorded machine's executor of `backend` holds an expert bank's
+/// host tier (`seismic::fixtures::recorded`, `platform::host_tier`): the
+/// first executor's; none where no recorded machine has the backend.
+/// How the recorded machine of `backend` makes its native allocations; a
+/// backend no recorded machine has rounds nothing.
+fn recorded_allocations(backend: BackendName) -> seismic::NativeAllocations {
+    use seismic::fixtures::recorded;
+    [recorded::m4_pro(), recorded::rtx3090()]
+        .iter()
+        .find_map(|topology| topology.executors().iter().find(|executor| executor.backend() == backend).map(|executor| executor.limits().allocations()))
+        .unwrap_or(seismic::NativeAllocations::EXACT)
+}
+
+fn recorded_host_tier(backend: BackendName) -> Option<crate::planning::HostTier> {
     use seismic::fixtures::recorded;
     for topology in [recorded::m4_pro(), recorded::rtx3090()] {
-        for executor in topology.executors().iter().filter(|executor| executor.backend() == backend) {
-            let contract = crate::planning::BankTier::Bank.contract(&topology, executor);
-            if let Some(reservation) = executor.reserving(contract).map_err(Clone::clone)? {
-                let host = crate::platform::host_tier(&topology, executor).expect("a recorded machine reads how it reserves host storage");
-                return Ok(Some((reservation, host)));
-            }
+        if let Some(executor) = topology.executors().iter().find(|executor| executor.backend() == backend) {
+            return crate::platform::host_tier(&topology, executor);
         }
     }
-    Ok(None)
+    None
+}
+
+fn recorded_wddm(backend: BackendName) -> bool {
+    use seismic::fixtures::recorded;
+    [recorded::m4_pro(), recorded::rtx3090()]
+        .iter()
+        .find_map(|topology| {
+            topology
+                .executors()
+                .iter()
+                .find(|executor| executor.backend() == backend)
+                .map(seismic::Executor::is_wddm)
+        })
+        .unwrap_or(false)
 }
 
 /// The assessment terms `load` of `definition` derives on `backend`: its
@@ -501,20 +526,10 @@ fn derive_terms(
     let demands = [KvCodec::Dense, KvCodec::AffineK8V4]
         .into_iter()
         .map(|codec| {
-            let program = load
-                .program_plan(definition, codec)
-                .map_err(|error| AssessmentError::Demand(error.to_string()))?;
-            let declarations = Declarations::of_load(
-                backend,
-                &program,
-                definition,
-                load,
-                crate::native::TuningLimits::of(LIMITS, definition),
-            )?;
-            let demand = DecodeDemand::from_model(definition, load, codec, &declarations)?;
+            let demand = crate::assessment::demand::tests::demand_on(definition, load, codec, backend)?;
             // Every call's launches at one and at the decode rows' most.
             for call in &demand.calls {
-                for rows in [1, crate::operators::attention::graph::DECODE_ROWS] {
+                for rows in [1, magnitude_kernels::constants::VERIFY_ROWS] {
                     call.launches.at(rows)?;
                 }
             }
@@ -540,6 +555,7 @@ fn derive_terms(
         ResourceCapacity {
             domain_bytes: 64 << 30,
             tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
         },
     )
     .and_then(|state| {
@@ -618,43 +634,49 @@ pub(super) const fn catalog_draft(model: &'static str) -> Header {
     Header::Catalog(model, ComponentRole::Draft)
 }
 
-/// Separate drafts of the qualification artifacts (target's catalog model,
-/// draft header) and their target families. Each plans its draft program and
+/// Catalog model `model`'s target.
+const fn catalog_target(model: &'static str) -> Header {
+    Header::Catalog(model, ComponentRole::Target)
+}
+
+/// Separate drafts of the qualification artifacts (target header, draft
+/// header) and their target families: the catalog's, and pinned artifacts of
+/// architectures the catalog does not list. Each plans its draft program and
 /// charges its weights, state and every draft graph class from headers
 /// alone, on every backend: the draft graphs are sealed exactly, in
 /// metadata, for the planned method's proposals.
-const SEPARATE_DRAFTS: [(&str, Header, &dyn ModelFamily); 6] = [
+const SEPARATE_DRAFTS: [(Header, Header, &dyn ModelFamily); 6] = [
     (
-        "qwen3.6-35b-a3b:gguf:q4",
+        catalog_target("qwen3.6-35b-a3b:gguf:q4"),
         catalog_draft("qwen3.6-35b-a3b:gguf:q4"),
         &Qwen35Family,
     ),
     (
-        "lfm2.5-2.6b:gguf:q4",
-        catalog_draft("lfm2.5-2.6b:gguf:q4"),
+        Header::Artifact("lfm2.5-2.6b-q4"),
+        Header::Artifact("lfm2.5-2.6b-dspark"),
         &Lfm2Family,
     ),
     (
-        "qwen3.8-27b:gguf:q4",
+        catalog_target("qwen3.8-27b:gguf:q4"),
         Header::Artifact("qwen3.8-27b-dspark"),
         &Qwen35Family,
     ),
     // The catalog's DFlash2 draft.
     (
-        "qwen3.8-27b:gguf:q4",
+        catalog_target("qwen3.8-27b:gguf:q4"),
         catalog_draft("qwen3.8-27b:gguf:q4"),
         &Qwen35Family,
     ),
     // An NVFP4 draft (scaled fusion and feed-forward) beside a Q4_K_M
     // target, and beside the NVFP4 target (a scaled vocabulary projection).
     (
-        "nemotron-3.5-lightning-30b-a3b:gguf:q4",
-        catalog_draft("nemotron-3.5-lightning-30b-a3b:gguf:q4"),
+        Header::Artifact("nemotron-3.5-lightning-30b-a3b-q4"),
+        Header::Artifact("nemotron-3.5-lightning-30b-a3b-dflash"),
         &NemotronHFamily,
     ),
     (
-        "nemotron-3.5-lightning-30b-a3b:gguf:nvfp4-qat",
-        catalog_draft("nemotron-3.5-lightning-30b-a3b:gguf:nvfp4-qat"),
+        Header::Artifact("nemotron-3.5-lightning-30b-a3b-nvfp4"),
+        Header::Artifact("nemotron-3.5-lightning-30b-a3b-dflash"),
         &NemotronHFamily,
     ),
 ];
@@ -669,14 +691,10 @@ pub(super) fn synthetic_separate_draft_directory(draft: Header) -> magnitude_art
         Header::Catalog("qwen3.6-35b-a3b:gguf:q4", ComponentRole::Draft) => {
             &[true, true, true, true, true, false]
         }
-        Header::Catalog("lfm2.5-2.6b:gguf:q4", ComponentRole::Draft) => &[false; 5],
+        Header::Artifact("lfm2.5-2.6b-dspark") => &[false; 5],
         Header::Artifact("qwen3.8-27b-dspark") => &[false; 5],
         Header::Catalog("qwen3.8-27b:gguf:q4", ComponentRole::Draft) => &[false; 5],
-        Header::Catalog(
-            "nemotron-3.5-lightning-30b-a3b:gguf:q4"
-            | "nemotron-3.5-lightning-30b-a3b:gguf:nvfp4-qat",
-            ComponentRole::Draft,
-        ) => &[false; 6],
+        Header::Artifact("nemotron-3.5-lightning-30b-a3b-dflash") => &[false; 6],
         draft => panic!("no synthetic attention semantics for {draft}"),
     };
     let mut directory = draft.directory();
@@ -694,7 +712,7 @@ pub(super) fn synthetic_separate_draft_directory(draft: Header) -> magnitude_art
 fn synthetic_separate_drafts_plan_and_charge_every_graph_class() {
     for (target, draft, family) in SEPARATE_DRAFTS {
         plan_and_charge_separate_draft(
-            (target, &headers::target(target)),
+            (&target.to_string(), &target.directory()),
             (&draft.to_string(), &synthetic_separate_draft_directory(draft)),
             family,
         );
@@ -764,7 +782,7 @@ fn plan_and_charge_separate_draft(
             family.layer_entry(&declared, layer)
         })
         .unwrap_or_else(|error| panic!("{draft_file}: {error}"));
-        let proposals = u8::try_from(bound.max_proposals()).unwrap();
+        let proposals = crate::draft_proposals(&bound);
         // A separate-draft load executes the draft, never an embedded head.
         let definition = magnitude_family_contracts::ModelDefinition {
             head: None,
@@ -789,6 +807,7 @@ fn plan_and_charge_separate_draft(
                 proposals as usize,
                 &[generated][..usize::from(generated > 0)],
                 definition.draft.as_ref().unwrap(),
+                false,
             )
             .unwrap();
             let actual: std::collections::BTreeSet<_> = classes
@@ -833,6 +852,7 @@ fn plan_and_charge_separate_draft(
                 ResourceCapacity {
                     domain_bytes: 64 << 30,
                     tensor_operations: crate::TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
                 },
             )
             .unwrap_or_else(|error| panic!("{context}: {error}"));
@@ -861,6 +881,7 @@ fn plan_and_charge_separate_draft(
                 method.draft_rows(),
                 &method.block_widths(),
                 definition.draft.as_ref().unwrap(),
+                programs.draft().unwrap().has_bank(),
             )
             .unwrap_or_else(|error| panic!("{context}: {error}"));
             crate::programs::native_draft::verify_draft_family_certificates(
@@ -899,7 +920,7 @@ pub(super) fn served_drafted_targets() -> Vec<(String, magnitude_family_contract
             let manifest = PackageManifest {
                 draft: Some(ComponentManifest {
                     files: vec![ComponentFile {
-                        path: component.path.clone(),
+                        path: component.file().to_path_buf(),
                         size: draft.tensors.iter().map(|tensor| tensor.nbytes).sum(),
                     }],
                     identity: ArtifactIdentity([9; 32]),
@@ -983,7 +1004,7 @@ fn every_catalog_variant_lists_kernels_over_every_finalized_readout() {
             components
                 .iter()
                 .find(|component| component.role == role)
-                .map(|component| (component.path.clone(), headers::component(component)))
+                .map(|component| (component.file().to_path_buf(), headers::component(component)))
         };
         let projector = file(ComponentRole::Projector);
         let draft = file(ComponentRole::Draft);
@@ -995,7 +1016,7 @@ fn every_catalog_variant_lists_kernels_over_every_finalized_readout() {
             if target_component.role != ComponentRole::Target {
                 continue;
             }
-            let target_file = &target_component.path;
+            let target_file = target_component.file();
             let target = headers::component(target_component);
             let context = &target_component.model;
             let Some(family) = FAMILIES.iter().find(|family| family.recognizes(&target)) else {
@@ -1162,7 +1183,7 @@ fn state_at_limits(
         method,
         KvCodec::AffineK8V4,
         LIMITS,
-        ResourceCapacity { domain_bytes: 64 << 30, tensor_operations: crate::TensorOperations::Absent },
+        ResourceCapacity { domain_bytes: 64 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT },
     )
 }
 
@@ -1233,7 +1254,7 @@ fn every_served_target_outlines_its_state_copies_from_traces(backend: BackendNam
             .unwrap_or_else(|error| panic!("{line}: its state plans: {error}"));
         let classes = state_copy_classes(state.target_state(), state.head_state(), &row_classes)
             .unwrap_or_else(|error| panic!("{line}: its copy classes: {error}"));
-        let outlined = tally.outline(copy_traces_recorded, || certify_copy_family::<seismic::NativeGraphOutline>(backend, &classes));
+        let outlined = tally.outline(copy_traces_recorded, || certify_copy_family::<crate::programs::graph::sizing::SizingOutline>(backend, &classes));
         let certified = certify_copy_family::<seismic::NativeGraphLayout>(backend, &classes);
         rows += 1;
         match (outlined, certified) {
@@ -1305,18 +1326,12 @@ fn every_served_head_outlines_its_graphs_from_traces(backend: BackendName) {
         let (Some(head_program), Some(head_state)) = (program.head(), state.head_state()) else {
             panic!("{line}: a selected causal head plans no head program or state");
         };
-        let history = head_state.sole_history().unwrap_or_else(|error| panic!("{line}: {error}"));
-        let classes = head_graph_classes(
-            LIMITS,
-            history.rows as u64,
-            history.slab_rows,
-            head_state.span_limit(),
-            HEAD_METHOD.draft_rows(),
-        )
+        let geometry = head_state.head_geometry().unwrap_or_else(|error| panic!("{line}: {error}"));
+        let classes = head_graph_classes(LIMITS, geometry, HEAD_METHOD.draft_rows(), load.chains_front(), head_program.has_bank())
         .unwrap_or_else(|error| panic!("{line}: its head classes: {error}"));
         let binding = head_program.blocks()[0];
         let outlined = tally.outline(head_traces_recorded, || {
-            certify_head_family::<seismic::NativeGraphOutline>(backend, &load, &definition.decoder, head_block, binding, &classes)
+            certify_head_family::<crate::programs::graph::sizing::SizingOutline>(backend, &load, &definition.decoder, head_block, binding, &classes)
                 .map(|(storage, outlines)| (storage, class_terms(outlines.values())))
         });
         let laid = certify_head_family::<seismic::NativeGraphLayout>(backend, &load, &definition.decoder, head_block, binding, &classes)
@@ -1387,7 +1402,7 @@ fn every_served_shared_head_outlines_its_graphs_from_traces(backend: BackendName
         let classes = shared_head_graph_classes(LIMITS, HEAD_METHOD.draft_rows())
             .unwrap_or_else(|error| panic!("{line}: its shared head classes: {error}"));
         let outlined = tally.outline(shared_head_traces_recorded, || {
-            certify_shared_head_family::<seismic::NativeGraphOutline>(backend, &load, &geometry, classes.iter().copied())
+            certify_shared_head_family::<crate::programs::graph::sizing::SizingOutline>(backend, &load, &geometry, classes.iter().copied())
                 .map(|(storage, outlines)| (storage, class_terms(outlines.values())))
         });
         let laid = certify_shared_head_family::<seismic::NativeGraphLayout>(backend, &load, &geometry, classes.iter().copied())

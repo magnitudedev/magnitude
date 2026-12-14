@@ -10,4 +10,12 @@ export * from "./rpc-version"
 export { harnessCommand, harnessInstallationUrl, shellArgument } from "./harness-command"
 
 export * from "./service-endpoint"
-export { projectInferenceAllocation, projectInferenceLoadDevice, projectInferenceLoadPlan, projectInferenceResidency } from "./inference-projection"
+export {
+  projectInferenceAllocation,
+  projectInferenceInterconnect,
+  projectInferenceLoadDevice,
+  projectInferenceLoadPlan,
+  projectInferenceMeshPlacement,
+  projectInferencePlacement,
+  projectInferenceResidency,
+} from "./inference-projection"

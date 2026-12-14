@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use magnitude_service_contracts::InventoryError;
 use magnitude_service_contracts::models::{
-    CatalogModelOptimizer, CatalogOptimizationProgress, CatalogPackageRemover, ModelAssessment,
-    ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments, ModelId,
-    ModelPackageId, ModelPerformance, ModelResidency,
+    ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments,
+    ModelId, ModelOptimizationProgress, ModelOptimizer, ModelPackageId, ModelPerformance,
+    ModelResidency, PackageRemover,
 };
 use magnitude_service_models::{
     InventoryConfig, ManagedModelDownloads, ModelDomainResolver, load_release_catalog,
@@ -36,22 +36,23 @@ use serde_json::json;
 
 const POLL: Duration = Duration::from_millis(20);
 
-struct NoCatalogEffects;
+struct NoModelEffects;
 
-impl CatalogModelOptimizer for NoCatalogEffects {
-    fn optimize_catalog_model(
+impl ModelOptimizer for NoModelEffects {
+    fn optimize_model(
         &self,
         _model_id: ModelId,
-        _progress: Box<dyn Fn(CatalogOptimizationProgress) + Send + Sync>,
+        _progress: Box<dyn Fn(ModelOptimizationProgress) + Send + Sync>,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
 }
 
-impl CatalogPackageRemover for NoCatalogEffects {
-    fn remove_catalog_packages(
+impl PackageRemover for NoModelEffects {
+    fn remove_packages(
         &self,
         _package_ids: Vec<ModelPackageId>,
+        _loaded: magnitude_service_contracts::models::LoadedPackages,
     ) -> BoxFuture<'_, Result<u64, InventoryError>> {
         Box::pin(async {
             Err(InventoryError::Unsupported(
@@ -90,12 +91,11 @@ fn required(arguments: &[String], name: &str) -> PathBuf {
 
 fn main() -> anyhow::Result<()> {
     let process_started = Instant::now();
-    magnitude_engine::telemetry::log_to_stderr().map_err(anyhow::Error::msg)?;
-    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(assess_catalog(arguments, process_started))
+    magnitude_executor::main("magnitude-main", move || {
+        magnitude_engine::telemetry::log_to_stderr().map_err(anyhow::Error::msg)?;
+        let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+        seismic_threads_tokio::runtime()?.block_on(assess_catalog(arguments, process_started))
+    })
 }
 
 async fn assess_catalog(arguments: Vec<String>, process_started: Instant) -> anyhow::Result<()> {
@@ -120,12 +120,13 @@ async fn assess_catalog(arguments: Vec<String>, process_started: Instant) -> any
     let services = managed_model_services(
         resolver.clone(),
         downloads,
-        Arc::new(NoCatalogEffects),
-        Arc::new(NoCatalogEffects),
+        Arc::new(NoModelEffects),
+        Arc::new(NoModelEffects),
     )?;
+    let serving = ServingDevice::select(&catalog)?;
     let structure = Arc::new(assessment_structure(
         &catalog,
-        ServingDevice::select(&catalog)?,
+        &serving,
         Some(kernels.as_path()),
     )?);
     let stored = structure.stored(&kernels, inventory.root());
@@ -144,7 +145,7 @@ async fn assess_catalog(arguments: Vec<String>, process_started: Instant) -> any
     let (_measurement, status) = tokio::sync::watch::channel(MeasurementStatus::stored(stored));
     let pool = ManagedModelAssessments::start(
         assessor,
-        services.catalog.clone(),
+        services.explore.clone(),
         services.local.clone(),
         status,
         HostDevice::new(&DeviceLock::default(), false),
@@ -152,7 +153,7 @@ async fn assess_catalog(arguments: Vec<String>, process_started: Instant) -> any
     let pool_started = Instant::now();
     let snapshot = loop {
         let snapshot = pool.snapshot().await?;
-        if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.catalog
+        if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.models
             && entries
                 .iter()
                 .all(|entry| !matches!(entry.state, ModelAssessmentEntryState::Assessing))
@@ -162,8 +163,8 @@ async fn assess_catalog(arguments: Vec<String>, process_started: Instant) -> any
         tokio::time::sleep(POLL).await;
     };
     let settled = pool_started.elapsed();
-    let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.catalog else {
-        unreachable!("the loop returns an available catalog");
+    let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.models else {
+        unreachable!("the loop returns available models");
     };
     for entry in entries {
         let summary = match &entry.state {

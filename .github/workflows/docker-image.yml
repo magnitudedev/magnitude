@@ -1,6 +1,6 @@
 name: Docker image
 
-# Builds the image of a release from its own .deb and engine, natively per architecture, pushes
+# Builds the image of a release from its own CLI-only payload and engine, natively per architecture, pushes
 # each by digest (untagged, so unpublished) and smoke-tests exactly that digest. The release build
 # calls it with the candidate's artifacts before anything is published, and the release tags the
 # tested digests after publication with docker-tags.yml. Dispatch it to rebuild and tag a published
@@ -88,10 +88,14 @@ jobs:
         with:
           name: host-${{ matrix.host }}
           path: ${{ runner.temp }}/artifacts
+      - name: Install Linux packaging tools
+        if: inputs.candidate
+        uses: ./.github/actions/linux-build-tools
+        with:
+          packages: binutils rpm libarchive-tools
       - name: Assemble the candidate for this architecture
         if: inputs.candidate
         run: |
-          sudo apt-get update && sudo apt-get install -y binutils rpm libarchive-tools
           bun run packages/release/scripts/assemble.ts "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/candidate" --host "${{ matrix.host }}"
           echo "CANDIDATE=$RUNNER_TEMP/candidate" >> "$GITHUB_ENV"
         env:

@@ -2,16 +2,49 @@
 use super::ast::*;
 use super::lexer::lex;
 use super::token::{Kw, Op, Tok, Token};
-use crate::checked::{DiagnosticRule, Encoded};
+use crate::check::ir::MAX_NESTING;
+use crate::checked::{ConstantBody, ConstantFunction, DiagnosticRule, Encoded};
 use crate::span::{Diagnostic, Span};
 use std::collections::BTreeMap;
 
 /// Parse one file of a source set whose module constants are `constants`
-/// (every file's `const` declarations): a name of one in an expression is
-/// its integer literal, and a binding may not take one's name.
-pub(crate) fn parse(text: &str, constants: &BTreeMap<String, u64>) -> Result<File, Diagnostic> {
+/// and constant functions `functions` (every file's `const` declarations): a
+/// name of a constant in an expression is its integer literal, and a binding
+/// may not take one's name; a call of a constant function is its body at the
+/// call's arguments.
+pub(crate) fn parse(
+    text: &str,
+    constants: &BTreeMap<String, u64>,
+    functions: &BTreeMap<String, ConstantFunction>,
+) -> Result<File, Diagnostic> {
     let tokens = lex(text)?;
-    Parser { tokens, pos: 0, constants: constants.clone() }.file()
+    Parser { tokens, pos: 0, constants: constants.clone(), functions: functions.clone(), open: 0 }.file()
+}
+
+/// `body`, a constant function's, as an expression at `span`, each of its
+/// parameters (`parameters`, in order) the argument in its place.
+fn called(body: &ConstantBody, parameters: &[String], arguments: &[Expr], span: Span) -> Expr {
+    let binary = |op, left: &ConstantBody, right: &ConstantBody| ExprKind::Binary {
+        op,
+        lhs: Box::new(called(left, parameters, arguments, span)),
+        rhs: Box::new(called(right, parameters, arguments, span)),
+    };
+    let kind = match body {
+        ConstantBody::Constant(value) => ExprKind::Int(*value),
+        ConstantBody::Parameter(name) => {
+            let parameter = parameters
+                .iter()
+                .position(|parameter| parameter == name)
+                .unwrap_or_else(|| panic!("a constant function reads only its parameters, not `{name}`"));
+            return arguments[parameter].clone();
+        }
+        ConstantBody::Add(left, right) => binary(BinaryOp::Add, left, right),
+        ConstantBody::Sub(left, right) => binary(BinaryOp::Sub, left, right),
+        ConstantBody::Mul(left, right) => binary(BinaryOp::Mul, left, right),
+        ConstantBody::Div(left, right) => binary(BinaryOp::Div, left, right),
+        ConstantBody::Rem(left, right) => binary(BinaryOp::Rem, left, right),
+    };
+    Expr { kind, span }
 }
 
 /// Binding powers, shared with the printer. Binary operators use twice their `precedence()`
@@ -27,6 +60,42 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     constants: BTreeMap<String, u64>,
+    functions: BTreeMap<String, ConstantFunction>,
+    /// The statements, expressions, patterns and types open on the parse's
+    /// path ([`Parser::nested`]).
+    open: usize,
+}
+
+/// How deep `expr` nests: its levels on its deepest path, each expression
+/// one, as a checked body counts them. Measured without recursion, so a
+/// tree of any depth is measured on the parser's stack.
+fn nesting(expr: &Expr) -> usize {
+    let mut deepest = 0;
+    let mut open: Vec<(&Expr, usize)> = vec![(expr, 1)];
+    while let Some((expr, level)) = open.pop() {
+        deepest = deepest.max(level);
+        let below: Vec<&Expr> = match &expr.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Inf | ExprKind::Bool(_) | ExprKind::Name(_) => Vec::new(),
+            ExprKind::Tuple(items) => items.iter().collect(),
+            ExprKind::Range { lo, hi } => vec![&**lo, &**hi],
+            ExprKind::Tensor { shape, .. } => shape.iter().collect(),
+            ExprKind::Call { callee, bindings, args } => std::iter::once(&**callee)
+                .chain(bindings.iter().map(|(_, value)| value))
+                .chain(args.iter().map(|arg| &arg.value))
+                .collect(),
+            ExprKind::Index { base, indices } => std::iter::once(&**base)
+                .chain(indices.iter().flat_map(|index| match index {
+                    Index::Expr(value) => vec![value],
+                    Index::Slice { start, end } => start.iter().chain(end).collect(),
+                }))
+                .collect(),
+            ExprKind::Attr { base, .. } => vec![&**base],
+            ExprKind::Unary { expr, .. } => vec![&**expr],
+            ExprKind::Binary { lhs, rhs, .. } => vec![&**lhs, &**rhs],
+        };
+        open.extend(below.into_iter().map(|child| (child, level + 1)));
+    }
+    deepest
 }
 
 type PResult<T> = Result<T, Diagnostic>;
@@ -192,6 +261,31 @@ impl Parser {
         Diagnostic::with_rule(DiagnosticRule::Syntax, self.span(), message)
     }
 
+    /// `parse` with one more statement, expression, pattern or type open on
+    /// the parse's path: refused past [`MAX_NESTING`], which bounds every
+    /// walk of a body (this parse, the checker's, monomorphization's, the
+    /// encode's and the decode's) by construction. Every recursion of the
+    /// parser opens one; a chain that nests without it recursing (binary
+    /// operators, postfix accesses) is measured where its expression ends
+    /// ([`Parser::expr`]).
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        if self.open == MAX_NESTING {
+            return Err(self.too_deep(self.span()));
+        }
+        self.open += 1;
+        let parsed = parse(self);
+        self.open -= 1;
+        parsed
+    }
+
+    fn too_deep(&self, span: Span) -> Diagnostic {
+        Diagnostic::with_rule(
+            DiagnosticRule::Nesting,
+            span,
+            format!("nested past the {MAX_NESTING} statements and expressions that bound a program's stack"),
+        )
+    }
+
     /// `item ("," item)*`
     fn comma_list<T>(&mut self, mut item: impl FnMut(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
         let mut items = vec![item(self)?];
@@ -206,16 +300,23 @@ impl Parser {
     fn file(&mut self) -> PResult<File> {
         let mut decls = Vec::new();
         let mut constants = Vec::new();
+        let mut constant_functions = Vec::new();
         loop {
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
             }
             match self.peek() {
                 Tok::Eof => break,
+                Tok::Kw(Kw::Const) if matches!(self.peek_at(2), Tok::Op(Op::LParen)) => {
+                    constant_functions.push(self.const_fn_decl()?)
+                }
                 Tok::Kw(Kw::Const) => constants.push(self.const_decl()?),
                 Tok::Kw(Kw::Fn) => decls.push(Decl::Fn(self.fn_decl()?)),
                 Tok::Kw(Kw::Lower) => decls.push(Decl::Lower(self.lower_decl()?)),
                 Tok::Kw(Kw::Native) => decls.push(Decl::Native(self.native_decl()?)),
+                Tok::Name(word) if word == "projection" => {
+                    decls.push(Decl::Projection(self.projection_decl()?))
+                }
                 Tok::Indent => {
                     return Err(self.error(
                         "unexpected indentation; declarations start at the left margin".into(),
@@ -223,13 +324,13 @@ impl Parser {
                 }
                 other => {
                     return Err(self.error(format!(
-                        "expected `const`, `fn`, `lower`, or `native`, found {}",
+                        "expected `const`, `fn`, `lower`, `native`, or `projection`, found {}",
                         other.describe()
                     )));
                 }
             }
         }
-        Ok(File { decls, constants })
+        Ok(File { decls, constants, constant_functions })
     }
 
     /// `const NAME = INTEGER`.
@@ -252,6 +353,20 @@ impl Parser {
         let span = start.to(self.prev_span());
         self.expect_newline()?;
         Ok(ConstDecl { name, value, span })
+    }
+
+    /// `const NAME(PARAMETER, ..) = EXPR`.
+    fn const_fn_decl(&mut self) -> PResult<ConstFnDecl> {
+        let start = self.expect_kw(Kw::Const)?;
+        let name = self.expect_name()?;
+        self.expect_op(Op::LParen)?;
+        let parameters = if self.at_op(Op::RParen) { Vec::new() } else { self.comma_list(Self::binding_name)? };
+        self.expect_op(Op::RParen)?;
+        self.expect_op(Op::Assign)?;
+        let body = self.expr()?;
+        let span = start.to(self.prev_span());
+        self.expect_newline()?;
+        Ok(ConstFnDecl { name, parameters, body, span })
     }
 
     /// A name a declaration binds (a parameter, a dimension, a `let` or
@@ -401,32 +516,265 @@ impl Parser {
             self.expect_newline()?;
         }
         let mut scratch = Vec::new();
-        while self.at_word("scratch") {
-            let begin = self.bump().span;
-            let name = self.binding_name()?;
-            if !self.at_word("bytes") {
-                return Err(self.error(format!(
-                    "expected `bytes (<size>)` after the scratch name, found {}",
-                    self.peek().describe()
-                )));
-            }
-            self.bump();
-            self.expect_op(Op::LParen)?;
-            let bytes = self.expr()?;
-            self.expect_op(Op::RParen)?;
-            let sync = self.at_word("sync");
-            if sync {
+        let mut project = None;
+        loop {
+            if self.at_word("scratch") {
+                scratch.push(self.native_scratch()?);
+                self.expect_newline()?;
+            } else if self.at_word("project") && project.is_none() {
+                let begin = self.bump().span;
+                let projection = self.expect_name()?;
+                // `project NAME emits (..)`: a producer's line, which takes
+                // only the projection's emitted buffers.
+                if self.at_word("emits") && matches!(self.peek_at(1), Tok::Op(Op::LParen)) {
+                    let variant = Ident { name: "emits".to_owned(), span: self.span() };
+                    let emits = self.project_emits()?;
+                    project = Some(NativeProjectDecl {
+                        projection,
+                        variant,
+                        weights: Vec::new(),
+                        weight_overs: Vec::new(),
+                        weight_planes: Vec::new(),
+                        over: None,
+                        served: Vec::new(),
+                        shared: Vec::new(),
+                        down: None,
+                        groups: None,
+                        parts: None,
+                        mappings: Vec::new(),
+                        gathered: None,
+                        rows: None,
+                        publishes: None,
+                        ordered: Vec::new(),
+                        guard: Vec::new(),
+                        restated: Vec::new(),
+                        operands: Vec::new(),
+                        emits,
+                        scratch_before: scratch.len(),
+                        span: begin.to(self.prev_span()),
+                    });
+                    self.expect_newline()?;
+                    continue;
+                }
+                let variant = self.expect_name()?;
+                self.expect_op(Op::LParen)?;
+                let mut weights = Vec::new();
+                let mut weight_overs = Vec::new();
+                let mut weight_planes = Vec::new();
+                let mut served = Vec::new();
+                let mut grouped = false;
+                loop {
+                    // A plane set in place of a weight: `planes (PLANE, ..)
+                    // over (ROWS, WIDTH)`.
+                    if self.at_word("planes") && matches!(self.peek_at(1), Tok::Op(Op::LParen)) {
+                        let name = Ident { name: "planes".to_owned(), span: self.bump().span };
+                        self.expect_op(Op::LParen)?;
+                        weight_planes.push(self.comma_list(Self::expect_name)?);
+                        self.expect_op(Op::RParen)?;
+                        weights.push(name);
+                        weight_overs.push(self.project_over()?);
+                        served.push(1);
+                    } else if self.eat_op(Op::LParen) {
+                        let pair = self.comma_list(|parser| {
+                            let name = parser.expect_name()?;
+                            Ok((name, parser.project_over()?))
+                        })?;
+                        self.expect_op(Op::RParen)?;
+                        served.push(pair.len());
+                        for (name, over) in pair {
+                            weights.push(name);
+                            weight_overs.push(over);
+                            weight_planes.push(Vec::new());
+                        }
+                        grouped = true;
+                    } else {
+                        weights.push(self.expect_name()?);
+                        weight_overs.push(self.project_over()?);
+                        weight_planes.push(Vec::new());
+                        served.push(1);
+                    }
+                    if !self.eat_op(Op::Comma) {
+                        break;
+                    }
+                }
+                if !grouped {
+                    served.clear();
+                }
+                self.expect_op(Op::RParen)?;
+                let over = self.project_over()?;
+                // A routed projection's second weights: the shared expert's
+                // (`shared (..)`) or the expansion's down weight (`down (..)`).
+                let mut shared = Vec::new();
+                if self.at_word("shared") {
+                    self.bump();
+                    self.expect_op(Op::LParen)?;
+                    shared = self.comma_list(Self::expect_name)?;
+                    self.expect_op(Op::RParen)?;
+                }
+                let down = if self.at_word("down") {
+                    self.bump();
+                    self.expect_op(Op::LParen)?;
+                    let down = self.expect_name()?;
+                    self.expect_op(Op::RParen)?;
+                    Some(down)
+                } else {
+                    None
+                };
+                let groups = if self.at_word("groups") {
+                    self.bump();
+                    Some(self.expect_name()?)
+                } else {
+                    None
+                };
+                let parts = if self.at_word("parts") {
+                    self.bump();
+                    Some(self.expect_name()?)
+                } else {
+                    None
+                };
+                let gathered = if self.at_word("gathered") {
+                    self.bump();
+                    Some(self.expect_name()?)
+                } else {
+                    None
+                };
+                let rows = if self.at_word("rows") {
+                    self.bump();
+                    Some(self.expect_name()?)
+                } else {
+                    None
+                };
+                let publishes = if self.at_word("publishes") {
+                    let begin = self.bump().span;
+                    self.expect_op(Op::LParen)?;
+                    let result = match (self.at_word("result"), self.peek_at(1).clone()) {
+                        (true, Tok::Int(ordinal)) => {
+                            self.bump();
+                            self.bump();
+                            ordinal
+                        }
+                        _ => {
+                            return Err(self.error(format!(
+                                "a published result is named `result N`, found {}",
+                                self.peek().describe()
+                            )));
+                        }
+                    };
+                    self.expect_op(Op::RParen)?;
+                    Some(NativePublishDecl { result, span: begin.to(self.prev_span()) })
+                } else {
+                    None
+                };
+                let ordered = if self.at_word("ordered") {
+                    self.bump();
+                    self.expect_op(Op::LParen)?;
+                    let ordered = self.comma_list(Self::expect_name)?;
+                    self.expect_op(Op::RParen)?;
+                    ordered
+                } else {
+                    Vec::new()
+                };
+                let operands = if self.at_word("operand") {
+                    self.bump();
+                    self.expect_op(Op::LParen)?;
+                    let operands = self.comma_list(|parser| {
+                        let source = if parser.at_word("emitted") {
+                            OperandSourceDecl::Emitted(parser.bump().span)
+                        } else if parser.at_word("values") {
+                            parser.bump();
+                            parser.expect_op(Op::LParen)?;
+                            let function = parser.expect_name()?;
+                            parser.expect_op(Op::RParen)?;
+                            OperandSourceDecl::Values(function)
+                        } else {
+                            let parameter = parser.expect_name()?;
+                            let at = if parser.at_word("at") {
+                                parser.bump();
+                                parser.expect_op(Op::LParen)?;
+                                let at = parser.expect_name()?;
+                                parser.expect_op(Op::RParen)?;
+                                Some(at)
+                            } else {
+                                None
+                            };
+                            let within = if parser.at_word("within") {
+                                parser.bump();
+                                parser.expect_op(Op::LParen)?;
+                                let first = parser.expect_name()?;
+                                parser.expect_op(Op::Comma)?;
+                                let count = parser.expect_name()?;
+                                parser.expect_op(Op::RParen)?;
+                                Some([first, count])
+                            } else {
+                                None
+                            };
+                            let norm = parser.operand_norm()?;
+                            OperandSourceDecl::Parameter { parameter, at, within, norm }
+                        };
+                        let tiles = parser.operand_clause("tiles")?;
+                        Ok(NativeOperandDecl { source, tiles })
+                    })?;
+                    self.expect_op(Op::RParen)?;
+                    operands
+                } else {
+                    Vec::new()
+                };
+                let emits = if self.at_word("emits") { self.project_emits()? } else { Vec::new() };
+                project = Some(NativeProjectDecl {
+                    projection,
+                    variant,
+                    weights,
+                    weight_overs,
+                    weight_planes,
+                    over,
+                    served,
+                    shared,
+                    down,
+                    groups,
+                    parts,
+                    mappings: Vec::new(),
+                    gathered,
+                    rows,
+                    publishes,
+                    ordered,
+                    guard: Vec::new(),
+                    restated: Vec::new(),
+                    operands,
+                    emits,
+                    scratch_before: scratch.len(),
+                    span: begin.to(self.prev_span()),
+                });
+                self.expect_newline()?;
+            } else if project.is_some() && (self.at_kw(Kw::If) || self.at_word("unless")) {
+                let conditions = self.native_conditions()?;
+                if let Some(project) = project.as_mut() {
+                    project.guard.extend(conditions);
+                }
+            } else if self.at_word("restate") && project.is_some() {
                 self.bump();
+                // `restate MAPPING` takes a projection's mapping.
+                if matches!(self.peek(), Tok::Name(_)) && matches!(self.peek_at(1), Tok::Newline) {
+                    let mapping = self.expect_name()?;
+                    if let Some(project) = project.as_mut() {
+                        project.mappings.push(mapping);
+                    }
+                    self.expect_newline()?;
+                    continue;
+                }
+                // `restate NAME in ..` (or with a flag first) restates an entry-wide parameter;
+                // `restate LAUNCH NAME in ..` a launch's.
+                let entry_wide = self.at_word("arithmetic")
+                    || self.at_word("form")
+                    || matches!(self.peek_at(1), Tok::Kw(Kw::In));
+                let launch = if entry_wide { None } else { Some(self.expect_name()?) };
+                let param = self.native_param()?;
+                if let Some(project) = project.as_mut() {
+                    project.restated.push(NativeRestateDecl { launch, param });
+                }
+                self.expect_newline()?;
+            } else {
+                break;
             }
-            let when = self.native_when()?;
-            scratch.push(NativeScratchDecl {
-                name,
-                bytes,
-                sync,
-                when,
-                span: begin.to(self.prev_span()),
-            });
-            self.expect_newline()?;
         }
         let mut launches = Vec::new();
         let mut repeat = None;
@@ -461,7 +809,9 @@ impl Parser {
                 break;
             }
         }
-        if launches.is_empty() {
+        // A projecting declaration's launches are its projection's; it may
+        // add none of its own.
+        if launches.is_empty() && project.is_none() {
             return Err(self.error(format!(
                 "expected `launch <kernel>:`, found {}; a native declaration lists `static`, `params`, `elements`, `let`, `where`, `scratch`, then one or more launches",
                 self.peek().describe()
@@ -479,8 +829,273 @@ impl Parser {
             terms,
             constraint,
             scratch,
+            project,
+            projected_rows: None,
+            projected_segments: None,
+            projected_ordered: Vec::new(),
+            projected_weights: Vec::new(),
+            formation: None,
             launches,
             repeat,
+            span: start.to(self.prev_span()),
+        })
+    }
+
+    /// `scratch NAME bytes (EXPR) [sync] [when CONDITION]`, before its line's end.
+    fn native_scratch(&mut self) -> PResult<NativeScratchDecl> {
+        let begin = self.bump().span;
+        let name = self.binding_name()?;
+        if !self.at_word("bytes") {
+            return Err(self.error(format!(
+                "expected `bytes (<size>)` after the scratch name, found {}",
+                self.peek().describe()
+            )));
+        }
+        self.bump();
+        self.expect_op(Op::LParen)?;
+        let bytes = self.expr()?;
+        self.expect_op(Op::RParen)?;
+        let sync = self.at_word("sync");
+        if sync {
+            self.bump();
+        }
+        let when = self.native_when()?;
+        Ok(NativeScratchDecl {
+            name,
+            bytes,
+            sync,
+            when,
+            operand: None,
+            emission: None,
+            span: begin.to(self.prev_span()),
+        })
+    }
+
+    /// A buffer of a projection: a native one (`native_scratch`), then
+    /// `operand [rows] [when PAIRS] [formed (COND)] [recipe (EXPR)]` where it
+    /// holds a form of an operand of the entry (`ScratchOperandDecl`). An
+    /// entry's own buffers hold none: the operator owns every form.
+    fn projection_scratch(&mut self) -> PResult<NativeScratchDecl> {
+        let mut scratch = self.native_scratch()?;
+        if self.at_word("operand") {
+            self.bump();
+            let rows = self.at_word("rows");
+            if rows {
+                self.bump();
+            }
+            let when = self.native_when()?;
+            let formed = self.operand_clause("formed")?;
+            let recipe = self.operand_clause("recipe")?;
+            scratch.operand = Some(ScratchOperandDecl::Declared { rows, when, formed, recipe });
+            scratch.span = scratch.span.to(self.prev_span());
+        }
+        Ok(scratch)
+    }
+
+    /// An optional `WORD (CONDITION)` of an operand buffer or of a `project`
+    /// line's operand.
+    fn operand_clause(&mut self, word: &str) -> PResult<Option<Expr>> {
+        if !self.at_word(word) {
+            return Ok(None);
+        }
+        self.bump();
+        self.expect_op(Op::LParen)?;
+        let condition = self.expr()?;
+        self.expect_op(Op::RParen)?;
+        Ok(Some(condition))
+    }
+
+    /// An optional `normed (WEIGHT, EPSILON)` of an operand.
+    fn operand_norm(&mut self) -> PResult<Option<OperandNormDecl>> {
+        if !self.at_word("normed") {
+            return Ok(None);
+        }
+        let begin = self.bump().span;
+        self.expect_op(Op::LParen)?;
+        let weight = self.expect_name()?;
+        self.expect_op(Op::Comma)?;
+        let epsilon = self.expect_name()?;
+        self.expect_op(Op::RParen)?;
+        Ok(Some(OperandNormDecl { weight, epsilon, span: begin.to(self.prev_span()) }))
+    }
+
+    /// `emits (result N over (ROWS, WIDTH), ..)` of a `project` line.
+    fn project_emits(&mut self) -> PResult<Vec<NativeEmitDecl>> {
+        self.bump();
+        self.expect_op(Op::LParen)?;
+        let emits = self.comma_list(|parser| {
+            let begin = parser.span();
+            let result = match (parser.at_word("result"), parser.peek_at(1).clone()) {
+                (true, Tok::Int(ordinal)) => {
+                    parser.bump();
+                    parser.bump();
+                    ordinal
+                }
+                _ => {
+                    return Err(parser.error(format!(
+                        "an emitted operand names its result, `result N over (ROWS, WIDTH)`, found {}",
+                        parser.peek().describe()
+                    )));
+                }
+            };
+            let Some(over) = parser.project_over()? else {
+                return Err(parser.error(format!(
+                    "expected `over (ROWS, WIDTH)` after `result {result}`, found {}",
+                    parser.peek().describe()
+                )));
+            };
+            let norm = parser.operand_norm()?;
+            Ok(NativeEmitDecl { result, over, norm, span: begin.to(parser.prev_span()) })
+        })?;
+        self.expect_op(Op::RParen)?;
+        Ok(emits)
+    }
+
+    /// An optional `over (ROWS, WIDTH)` of a `project` line.
+    fn project_over(&mut self) -> PResult<Option<NativeProjectOver>> {
+        if !self.at_word("over") {
+            return Ok(None);
+        }
+        self.bump();
+        self.expect_op(Op::LParen)?;
+        let rows = self.expr()?;
+        self.expect_op(Op::Comma)?;
+        let width = self.expr()?;
+        self.expect_op(Op::RParen)?;
+        Ok(Some(NativeProjectOver { rows, width }))
+    }
+
+    /// An optional `for VARIANT | ..`: the projection variants an item
+    /// belongs to (none: every one).
+    fn variants(&mut self) -> PResult<Vec<Ident>> {
+        let mut variants = Vec::new();
+        if self.eat_kw(Kw::For) {
+            variants.push(self.expect_name()?);
+            while self.eat_op(Op::Pipe) {
+                variants.push(self.expect_name()?);
+            }
+        }
+        Ok(variants)
+    }
+
+    fn gated<T>(&mut self, item: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<Gated<T>> {
+        let item = item(self)?;
+        let variants = self.variants()?;
+        Ok(Gated { item, variants })
+    }
+
+    /// `projection NAME for TARGET:` and its indented body
+    /// ([`ProjectionDecl`]).
+    fn projection_decl(&mut self) -> PResult<ProjectionDecl> {
+        let start = self.bump().span;
+        let name = self.expect_name()?;
+        self.expect_kw(Kw::For)?;
+        let target = self.expect_name()?;
+        self.expect_op(Op::Colon)?;
+        self.native_block_start("projection")?;
+        let mut terms = Vec::new();
+        while matches!(self.peek(), Tok::Kw(Kw::Let)) {
+            terms.push(self.gated(|parser| {
+                let begin = parser.bump().span;
+                let name = parser.binding_name()?;
+                parser.expect_op(Op::Assign)?;
+                let value = parser.expr()?;
+                Ok(NativeTermDecl {
+                    name,
+                    value,
+                    span: begin.to(parser.prev_span()),
+                })
+            })?);
+            self.expect_newline()?;
+        }
+        let mut params = Vec::new();
+        if self.at_word("params") {
+            self.bump();
+            self.expect_op(Op::LParen)?;
+            params = self.comma_list(|parser| parser.gated(Self::native_param))?;
+            self.expect_op(Op::RParen)?;
+            self.expect_newline()?;
+        }
+        let mut constraints = Vec::new();
+        while self.eat_kw(Kw::Where) {
+            constraints.push(self.gated(Self::expr)?);
+            self.expect_newline()?;
+        }
+        let mut scratch = Vec::new();
+        loop {
+            if self.at_word("scratch") {
+                scratch.push(ProjectionScratchDecl::One(self.gated(Self::projection_scratch)?));
+                self.expect_newline()?;
+            } else if self.at_word("each") {
+                self.bump();
+                let formal = self.expect_name()?;
+                if formal.name != "W" {
+                    return Err(Diagnostic::with_rule(
+                        crate::checked::DiagnosticRule::Syntax,
+                        formal.span,
+                        format!("`each` ranges over the weights, `W`, not `{}`", formal.name),
+                    ));
+                }
+                self.expect_op(Op::Colon)?;
+                self.native_block_start("each")?;
+                let mut each = Vec::new();
+                while self.at_word("scratch") {
+                    each.push(self.gated(Self::projection_scratch)?);
+                    self.expect_newline()?;
+                }
+                if each.is_empty() {
+                    return Err(self.error(format!(
+                        "expected `scratch` in the `each W` block, found {}",
+                        self.peek().describe()
+                    )));
+                }
+                self.native_block_end("each")?;
+                scratch.push(ProjectionScratchDecl::Each(each));
+            } else {
+                break;
+            }
+        }
+        let mut launches = Vec::new();
+        while self.at_word("launch") {
+            launches.push(self.launch(true)?);
+        }
+        let mut mappings = Vec::new();
+        while self.at_word("mapping") {
+            let begin = self.bump().span;
+            let name = self.expect_name()?;
+            self.expect_op(Op::Colon)?;
+            self.native_block_start("mapping")?;
+            let mut restated = Vec::new();
+            while self.at_word("restate") {
+                self.bump();
+                let entry_wide = self.at_word("arithmetic")
+                    || self.at_word("form")
+                    || matches!(self.peek_at(1), Tok::Kw(Kw::In));
+                let launch = if entry_wide { None } else { Some(self.expect_name()?) };
+                let param = self.native_param()?;
+                restated.push(NativeRestateDecl { launch, param });
+                self.expect_newline()?;
+            }
+            if restated.is_empty() {
+                return Err(self.error(format!(
+                    "expected `restate` in the `mapping {}` block, found {}",
+                    name.name,
+                    self.peek().describe()
+                )));
+            }
+            self.native_block_end("mapping")?;
+            mappings.push(ProjectionMapping { name, restated, span: begin.to(self.prev_span()) });
+        }
+        self.native_block_end("projection")?;
+        Ok(ProjectionDecl {
+            name,
+            target,
+            terms,
+            params,
+            constraints,
+            scratch,
+            launches,
+            mappings,
             span: start.to(self.prev_span()),
         })
     }
@@ -505,8 +1120,25 @@ impl Parser {
         }
     }
 
-    /// `[arithmetic] [form] NAME in [V, ..] default DEFAULT`, the default
     /// `EXPR`, `least where CONDITION` or `greatest where CONDITION`.
+    fn native_default(&mut self) -> PResult<NativeDefaultDecl> {
+        if self.at_word("least") || self.at_word("greatest") {
+            let least = self.at_word("least");
+            self.bump();
+            self.expect_kw(Kw::Where)?;
+            let condition = self.expr()?;
+            if least {
+                Ok(NativeDefaultDecl::Least(condition))
+            } else {
+                Ok(NativeDefaultDecl::Greatest(condition))
+            }
+        } else {
+            Ok(NativeDefaultDecl::Value(self.expr()?))
+        }
+    }
+
+    /// `[arithmetic] [form] NAME in [V, ..] default DEFAULT [reference DEFAULT]`,
+    /// each default/reference `EXPR`, `least where CONDITION` or `greatest where CONDITION`.
     fn native_param(&mut self) -> PResult<NativeParamDecl> {
         let begin = self.span();
         let mut arithmetic = false;
@@ -544,18 +1176,12 @@ impl Parser {
             )));
         }
         self.bump();
-        let default = if self.at_word("least") || self.at_word("greatest") {
-            let least = self.at_word("least");
+        let default = self.native_default()?;
+        let reference = if self.at_word("reference") {
             self.bump();
-            self.expect_kw(Kw::Where)?;
-            let condition = self.expr()?;
-            if least {
-                NativeDefaultDecl::Least(condition)
-            } else {
-                NativeDefaultDecl::Greatest(condition)
-            }
+            Some(self.native_default()?)
         } else {
-            NativeDefaultDecl::Value(self.expr()?)
+            None
         };
         Ok(NativeParamDecl {
             name,
@@ -563,6 +1189,7 @@ impl Parser {
             form,
             values,
             default,
+            reference,
             span: begin.to(self.prev_span()),
         })
     }
@@ -606,11 +1233,30 @@ impl Parser {
         Ok(Some(self.expr()?))
     }
 
-    /// `launch KERNEL [resident (BARRIER)] [when CONDITION]:` followed by its
-    /// indented geometry.
+    /// `launch KERNEL [before LAUNCH] [resident (BARRIER)] [when CONDITION]:`
+    /// followed by its indented geometry.
     fn native_launch(&mut self) -> PResult<NativeLaunchDecl> {
+        Ok(self.launch(false)?.launch)
+    }
+
+    /// A native launch or (`projection`) a projection's: `launch NAME [for
+    /// VARIANT] [when CONDITION]:`, its parameters each `[for VARIANT]`.
+    fn launch(&mut self, projection: bool) -> PResult<ProjectionLaunchDecl> {
         let begin = self.bump().span;
         let kernel = self.expect_name()?;
+        let variants = if projection { self.variants()? } else { Vec::new() };
+        let before = if !projection && self.at_word("before") {
+            self.bump();
+            Some(self.expect_name()?)
+        } else {
+            None
+        };
+        let replaces = if !projection && before.is_none() && self.at_word("replaces") {
+            self.bump();
+            Some(self.expect_name()?)
+        } else {
+            None
+        };
         let resident = if self.at_word("resident") {
             self.bump();
             self.expect_op(Op::LParen)?;
@@ -624,10 +1270,18 @@ impl Parser {
         self.expect_op(Op::Colon)?;
         self.native_block_start("launch")?;
         let mut params = Vec::new();
+        let mut param_variants = Vec::new();
         if self.at_word("params") {
             self.bump();
             self.expect_op(Op::LParen)?;
-            params = self.comma_list(Self::native_param)?;
+            for param in self.comma_list(|parser| {
+                let param = parser.native_param()?;
+                let variants = if projection { parser.variants()? } else { Vec::new() };
+                Ok((param, variants))
+            })? {
+                params.push(param.0);
+                param_variants.push(param.1);
+            }
             self.expect_op(Op::RParen)?;
             self.expect_newline()?;
         }
@@ -645,6 +1299,23 @@ impl Parser {
             reads
         } else {
             Vec::new()
+        };
+        let alike = if self.at_word("alike") {
+            self.bump();
+            self.expect_op(Op::LParen)?;
+            let alike = self.expect_name()?;
+            self.expect_op(Op::RParen)?;
+            self.expect_newline()?;
+            Some(alike)
+        } else {
+            None
+        };
+        let staging = if self.at_word("staging") {
+            self.bump();
+            self.expect_newline()?;
+            true
+        } else {
+            false
         };
         let records = if self.at_word("records") {
             self.bump();
@@ -668,6 +1339,49 @@ impl Parser {
         } else {
             None
         };
+        let conditions = self.native_conditions()?;
+        let threads_per_threadgroup = self.native_launch_property("threads_per_threadgroup")?;
+        self.expect_newline()?;
+        let shared_bytes = if self.at_word("shared_bytes") {
+            self.bump();
+            self.expect_op(Op::LParen)?;
+            let bytes = self.expr()?;
+            self.expect_op(Op::RParen)?;
+            self.expect_newline()?;
+            Some(bytes)
+        } else {
+            None
+        };
+        self.native_block_end("launch")?;
+        let launch = NativeLaunchDecl {
+            kernel,
+            before,
+            replaces,
+            resident,
+            when,
+            params,
+            constraint,
+            reads,
+            alike,
+            staging,
+            records,
+            threadgroups,
+            grid,
+            conditions,
+            threads_per_threadgroup,
+            shared_bytes,
+            span: begin.to(self.prev_span()),
+        };
+        Ok(ProjectionLaunchDecl {
+            launch,
+            variants,
+            param_variants,
+        })
+    }
+
+    /// The `if (WORD)` and `unless (WORD)` lines at the cursor, a launch's or
+    /// a `project` line's.
+    fn native_conditions(&mut self) -> PResult<Vec<NativeConditionDecl>> {
         let mut conditions = Vec::new();
         loop {
             let encoded = if self.at_kw(Kw::If) {
@@ -675,7 +1389,7 @@ impl Parser {
             } else if self.at_word("unless") {
                 Encoded::WhileClear
             } else {
-                break;
+                return Ok(conditions);
             };
             self.bump();
             self.expect_op(Op::LParen)?;
@@ -691,34 +1405,6 @@ impl Parser {
             self.expect_newline()?;
             conditions.push(NativeConditionDecl { encoded, word, index });
         }
-        let threads_per_threadgroup = self.native_launch_property("threads_per_threadgroup")?;
-        self.expect_newline()?;
-        let shared_bytes = if self.at_word("shared_bytes") {
-            self.bump();
-            self.expect_op(Op::LParen)?;
-            let bytes = self.expr()?;
-            self.expect_op(Op::RParen)?;
-            self.expect_newline()?;
-            Some(bytes)
-        } else {
-            None
-        };
-        self.native_block_end("launch")?;
-        Ok(NativeLaunchDecl {
-            kernel,
-            resident,
-            when,
-            params,
-            constraint,
-            reads,
-            records,
-            threadgroups,
-            grid,
-            conditions,
-            threads_per_threadgroup,
-            shared_bytes,
-            span: begin.to(self.prev_span()),
-        })
     }
 
     fn native_launch_property(&mut self, expected: &str) -> PResult<[Expr; 3]> {
@@ -868,7 +1554,7 @@ impl Parser {
             }
             Tok::Op(Op::LParen) => {
                 self.bump();
-                let mut items = self.comma_list(Self::type_expr)?;
+                let mut items = self.comma_list(|parser| parser.nested(Self::type_expr))?;
                 self.expect_op(Op::RParen)?;
                 if items.len() == 1 {
                     return Ok(items.remove(0));
@@ -994,14 +1680,14 @@ impl Parser {
         let kind = match self.peek() {
             Tok::Kw(Kw::For) => {
                 self.bump();
-                self.logical_for(false)?
+                self.nested(|parser| parser.logical_for(false))?
             }
             Tok::Kw(Kw::Parallel) if self.peek_at(1) == &Tok::Kw(Kw::For) => {
                 self.bump();
                 self.bump();
-                self.logical_for(true)?
+                self.nested(|parser| parser.logical_for(true))?
             }
-            Tok::Kw(Kw::If) => self.if_stmt()?,
+            Tok::Kw(Kw::If) => self.nested(Self::if_stmt)?,
             Tok::Kw(Kw::Else) => return Err(self.error("`else` without a matching `if`".into())),
             Tok::Indent => return Err(self.error("unexpected indentation".into())),
             _ => return self.simple_statements(out),
@@ -1037,7 +1723,7 @@ impl Parser {
         if self.eat_kw(Kw::Else) {
             els = Some(if self.at_kw(Kw::If) {
                 let start = self.span();
-                let kind = self.if_stmt()?;
+                let kind = self.nested(Self::if_stmt)?;
                 let span = start.to(self.prev_span());
                 Block {
                     stmts: vec![Stmt { kind, span }],
@@ -1063,7 +1749,7 @@ impl Parser {
 
     fn pattern_atom(&mut self) -> PResult<Pattern> {
         if self.eat_op(Op::LParen) {
-            let inner = self.pattern()?;
+            let inner = self.nested(Self::pattern)?;
             self.expect_op(Op::RParen)?;
             return Ok(inner);
         }
@@ -1087,6 +1773,11 @@ impl Parser {
 
     /// The statement and whether a region value already consumed the end of its line.
     fn simple_statement(&mut self) -> PResult<(Stmt, bool)> {
+        self.nested(Self::open_simple_statement)
+    }
+
+    /// [`Parser::simple_statement`], open on the parse's path.
+    fn open_simple_statement(&mut self) -> PResult<(Stmt, bool)> {
         let start = self.span();
         let mut ended = false;
         let kind = match self.peek() {
@@ -1157,8 +1848,14 @@ impl Parser {
 
     // ---- expressions ----
 
+    /// An expression, refused where it nests, under what is open above it,
+    /// past [`MAX_NESTING`].
     fn expr(&mut self) -> PResult<Expr> {
-        self.expr_bp(0)
+        let expr = self.nested(|parser| parser.expr_bp(0))?;
+        if self.open + nesting(&expr) > MAX_NESTING {
+            return Err(self.too_deep(expr.span));
+        }
+        Ok(expr)
     }
 
     fn expr_bp(&mut self, min_bp: u8) -> PResult<Expr> {
@@ -1205,7 +1902,7 @@ impl Parser {
             _ => return self.postfix(),
         };
         let start = self.bump().span;
-        let expr = self.expr_bp(bp - 1)?;
+        let expr = self.nested(|parser| parser.expr_bp(bp - 1))?;
         let span = start.to(expr.span);
         Ok(Expr {
             kind: ExprKind::Unary {
@@ -1221,6 +1918,30 @@ impl Parser {
         loop {
             let start = e.span;
             let kind = match self.peek() {
+                // A constant function's call is its body at the arguments.
+                Tok::Op(Op::LParen)
+                    if matches!(&e.kind, ExprKind::Name(name) if self.functions.contains_key(&name.name)) =>
+                {
+                    let ExprKind::Name(name) = &e.kind else { unreachable!("the guard matched a name") };
+                    let function = self.functions[&name.name].clone();
+                    let args = self.args()?;
+                    let span = start.to(self.prev_span());
+                    if args.len() != function.parameters().len() || args.iter().any(|arg| arg.name.is_some()) {
+                        return Err(Diagnostic::with_rule(
+                            DiagnosticRule::Resolution,
+                            span,
+                            format!(
+                                "`{}` takes {} positional arguments ({})",
+                                function.name(),
+                                function.parameters().len(),
+                                function.parameters().join(", ")
+                            ),
+                        ));
+                    }
+                    let arguments = args.into_iter().map(|arg| arg.value).collect::<Vec<_>>();
+                    e = called(function.body(), function.parameters(), &arguments, span);
+                    continue;
+                }
                 Tok::Op(Op::LParen) => ExprKind::Call {
                     callee: Box::new(e),
                     bindings: Vec::new(),
@@ -1390,12 +2111,12 @@ mod tests {
     /// A file parsed with its own constants, as the first of `check_closed`'s two passes
     /// gives them.
     fn parse(text: &str) -> Result<File, Diagnostic> {
-        let constants = super::parse(text, &BTreeMap::new())?
+        let constants = super::parse(text, &BTreeMap::new(), &BTreeMap::new())?
             .constants
             .iter()
             .map(|constant| (constant.name.name.clone(), constant.value))
             .collect();
-        super::parse(text, &constants)
+        super::parse(text, &constants, &BTreeMap::new())
     }
 
     /// A module constant is the integer it names wherever an expression names it, a
@@ -1421,6 +2142,20 @@ mod tests {
             assert!(parse(bound).unwrap_err().message.contains("module constant"), "{bound}");
         }
         assert!(parse("const N = M\n").is_err());
+    }
+
+    /// A module constant function's body reads module constants as their
+    /// integers, prints back to itself, and binds no constant's name.
+    #[test]
+    fn module_constant_functions_round_trip() {
+        let file = round_trip("const WIDE = 64\nconst GROUPS(STAGED) = 1 + STAGED * (WIDE - 1)\n");
+        let [function] = file.constant_functions.as_slice() else {
+            panic!("one constant function");
+        };
+        assert_eq!(function.name.name, "GROUPS");
+        assert_eq!(function.parameters.iter().map(|parameter| parameter.name.as_str()).collect::<Vec<_>>(), ["STAGED"]);
+        assert!(format!("{:?}", function.body).contains("Int(64)") && !format!("{:?}", function.body).contains("WIDE"));
+        assert!(parse("const N = 1\nconst F(N) = N\n").unwrap_err().message.contains("module constant"));
     }
 
 
@@ -1558,6 +2293,21 @@ mod tests {
             NativeDefaultDecl::Value(Expr { kind: ExprKind::Attr { .. }, .. })
         ));
         assert!(native.launches[0].constraint.is_some());
+    }
+
+    #[test]
+    fn parameter_reference_round_trips() {
+        let file = round_trip(
+            "native project for cpu from \"project.rs\":\n    params (arithmetic form INT8 in [0, 1] default 1 reference 0, ROWS in [8, 4] default 8)\n    launch project:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
+        );
+        let [Decl::Native(native)] = file.decls.as_slice() else {
+            panic!("expected one native implementation")
+        };
+        assert!(matches!(
+            native.params[0].reference,
+            Some(NativeDefaultDecl::Value(Expr { kind: ExprKind::Int(0), .. }))
+        ));
+        assert!(native.params[1].reference.is_none());
     }
 
     #[test]
@@ -1712,6 +2462,102 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["PARTS", "SPARE"]
         );
+    }
+
+    #[test]
+    fn projections_and_project_lines_round_trip() {
+        let file = round_trip(
+            "projection lanes for metal:\n    let SPLITS = 1 for paired\n    let SPLITS = SPLIT for single\n    params (SPLIT in [1, 2] default 1 for single, form WIDE in [0, 1] default 0)\n    where (WIDE == 0 or each(W, form(W, INT8) == 1))\n    where K % 2 == 0 for paired\n    scratch partials bytes (SPLITS * M * N * 4) when M > 4 for single\n    each W:\n        scratch factors bytes (N * 4)\n        scratch scales bytes (N) when WIDE == 1 for paired\n    launch gemv for single when M < 2:\n        params (ROWS in [1, 2] default 1 for paired, ROWS in [2, 1] default 2 for single)\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n\nnative rows for metal from \"rows.metal\":\n    where O > 0\n    scratch staged bytes (O * 4)\n    project lanes paired (gate_weight, up_weight)\n    scratch after bytes (O)\n    launch rows_stage before gemv when O > 1:\n        threadgroups (O, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n\nnative fast for metal from \"fast.metal\":\n    project lanes single (weight)\n    launch fast_gemv replaces gemv when O > 1:\n        threadgroups (O, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+        );
+        let [Decl::Projection(projection), Decl::Native(native), Decl::Native(replaced)] = file.decls.as_slice() else {
+            panic!("expected a projection and two native implementations")
+        };
+        assert_eq!(projection.launches[0].param_variants.len(), 2);
+        let project = native.project.as_ref().expect("the native projects");
+        assert_eq!((project.scratch_before, project.weights.len()), (1, 2));
+        assert_eq!(native.launches[0].before.as_ref().map(|before| before.name.as_str()), Some("gemv"));
+        assert_eq!(replaced.launches[0].replaces.as_ref().map(|replaces| replaces.name.as_str()), Some("gemv"));
+        assert!(parse("native rows for metal from \"rows.metal\":\n    launch rows for single:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n").is_err());
+    }
+
+    /// A plane set in place of a weight (`planes (PLANE, ..) over (ROWS,
+    /// WIDTH)`).
+    #[test]
+    fn plane_sets_round_trip() {
+        let file = round_trip(
+            "native planes for cuda from \"planes.cu\":\n    project dense single (planes (top, bit3, rest, scales) over (V, D)) rows rms\n",
+        );
+        let [Decl::Native(native)] = file.decls.as_slice() else { panic!("expected a native implementation") };
+        let project = native.project.as_ref().expect("the native projects");
+        let planes: Vec<&str> = project.weight_planes[0].iter().map(|plane| plane.name.as_str()).collect();
+        assert_eq!((project.weights.len(), planes), (1, vec!["top", "bit3", "rest", "scales"]));
+        assert!(project.weight_overs[0].is_some());
+    }
+
+    /// A `project` line names the result its formed rows are (`publishes
+    /// (result N)`) and holds its launches under `if` and `unless` lines.
+    #[test]
+    fn a_published_result_and_a_launch_guard_round_trip() {
+        let file = round_trip(
+            "native route for metal from \"route.metal\":\n    project dense segmented (router, gate) rows rms publishes (result 1)\n    unless (policy[2])\n    if (next)\n    restate SIMDGROUPS in [2, 4] default 2\n",
+        );
+        let [Decl::Native(native)] = file.decls.as_slice() else { panic!("expected a native implementation") };
+        let project = native.project.as_ref().expect("the native projects");
+        assert_eq!(project.publishes.as_ref().map(|publishes| publishes.result), Some(1));
+        let guard: Vec<(Encoded, &str)> =
+            project.guard.iter().map(|condition| (condition.encoded, condition.word.name.as_str())).collect();
+        assert_eq!(guard, [(Encoded::WhileClear, "policy"), (Encoded::WhileSet, "next")]);
+        assert_eq!(project.restated.len(), 1);
+        let file = round_trip("native route for metal from \"route.metal\":\n    project dense single (weight) rows rms ordered (weight)\n");
+        let [Decl::Native(native)] = file.decls.as_slice() else { panic!("expected a native implementation") };
+        assert!(native.project.as_ref().is_some_and(|project| project.ordered.len() == 1));
+        assert!(parse("native route for metal from \"route.metal\":\n    project dense single (weight) rows rms publishes (rows 1)\n").is_err());
+    }
+
+    /// An operand buffer's clauses (`operand [rows] [when PAIRS] [formed
+    /// (COND)] [recipe (EXPR)]`), on a projection's buffers alone, and the
+    /// `operand`/`emits` of a `project` line.
+    #[test]
+    fn operand_clauses_round_trip() {
+        let file = round_trip(
+            "projection quantized for cpu:\n    scratch quantized bytes (M * K) operand when (G * M == 1) formed (INT8 == 1) for tiled\n    scratch staged bytes (M * K * 4) when M > 0 operand rows when (NM > 0) recipe (operands(W)) for tiled\n    scratch rows bytes (M * K * 4) operand rows for emits\n\nnative rows for cpu from \"rows.rs\":\n    project quantized rows (W, V over (R, N)) over (M, K) operand (x at (picked) within (first, count) normed (norm, eps) tiles (M == 1), emitted) emits (result 0 over (M, N))\n    launch rows_project:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
+        );
+        let [Decl::Projection(projection), Decl::Native(native)] = file.decls.as_slice() else {
+            panic!("expected a projection and a native implementation")
+        };
+        let ProjectionScratchDecl::One(quantized) = &projection.scratch[0] else { panic!("one buffer") };
+        assert!(matches!(
+            &quantized.item.operand,
+            Some(ScratchOperandDecl::Declared { rows: false, when: Some(_), formed: Some(_), recipe: None })
+        ));
+        let ProjectionScratchDecl::One(staged) = &projection.scratch[1] else { panic!("one buffer") };
+        assert!(matches!(
+            &staged.item.operand,
+            Some(ScratchOperandDecl::Declared { rows: true, when: Some(_), formed: None, recipe: Some(_) })
+        ));
+        let project = native.project.as_ref().expect("a project line");
+        assert!(matches!(
+            project.operands.as_slice(),
+            [
+                NativeOperandDecl {
+                    source: OperandSourceDecl::Parameter { at: Some(at), within: Some(_), norm: Some(_), .. },
+                    tiles: Some(_),
+                },
+                NativeOperandDecl { source: OperandSourceDecl::Emitted(_), tiles: None },
+            ] if at.name == "picked"
+        ));
+        let computed = "native rows for cpu from \"rows.rs\":\n    project quantized tiled (W) over (M, K) operand (values (joined))\n";
+        let computed = parse(computed).expect("a computed operand parses");
+        let [Decl::Native(native)] = computed.decls.as_slice() else { panic!("one native") };
+        assert!(matches!(
+            native.project.as_ref().map(|project| &project.operands[..]),
+            Some([NativeOperandDecl { source: OperandSourceDecl::Values(function), .. }]) if function.name == "joined"
+        ));
+        let malformed = "projection quantized for cpu:\n    scratch staged bytes (4) operand rows formed INT8 == 1\n";
+        assert!(parse(malformed).unwrap_err().message.contains("expected `(`"));
+        // An entry's buffer holds no operand form: the operator owns them.
+        let owned = "native rows for cpu from \"rows.rs\":\n    scratch staged bytes (4) operand rows\n    launch rows_stage:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n";
+        assert!(parse(owned).is_err());
     }
 
     #[test]

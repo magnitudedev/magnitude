@@ -1,25 +1,34 @@
 import {
   AutomaticModelLocationKindSchema,
-  CustomFormModelIdSchema,
+  comparisonTokensPerSecond,
+  ContextCandidatesResponseSchema,
+  ContextChoiceSchema,
   ModelIdSchema,
   ModelLocationSchema,
   Models,
   type AutomaticModelLocationKind,
-  type CustomFormModelId,
+  type ContextCandidatesResponse,
+  type ContextChoice,
+  type ContextRungPreview,
   type ModelId,
   type ModelLocation,
   type ModelLocationKind,
   type ModelLocationState,
 } from "@magnitudedev/sdk"
-import { shownModelLocationPaths, unreadableModelLocationMessage } from "@magnitudedev/client-common"
+import {
+  formatMemorySize,
+  formatSpeculativeMethod,
+  shownModelLocationPaths,
+  unreadableModelLocationMessage,
+} from "@magnitudedev/client-common"
 import { Effect, Option, Schema } from "effect"
 import { resolveDrafterChoice } from "./hugging-face-runtime"
-import { withClient, type CliModelsClient } from "./inference-client"
+import { addressableModels, readCatalog, withClient, withResolvedModelId, type CliModelsClient } from "./inference-client"
+import { formatContext } from "./inference-format"
 import {
   absolutePath,
-  decodeCustomModelId,
-  decodeModelId,
   ModelCommandError,
+  parseContextArgument,
   parseDrafterArgument,
   type DrafterArgument,
 } from "./model-references"
@@ -32,11 +41,8 @@ const requirePath = (input: string, what: string): Effect.Effect<string, ModelCo
     : Effect.succeed(absolutePath(trimmed))
 }
 
-export const catalogDrafterRefusal = (modelId: string): string =>
-  `${modelId} is a catalog model. Catalog models keep the drafter Magnitude ships with them; it changes only when you update with \`magnitude catalog pull ${modelId}\`.`
-
 export const SetDrafterResultSchema = Schema.extend(
-  Schema.Struct({ modelId: CustomFormModelIdSchema }),
+  Schema.Struct({ modelId: ModelIdSchema }),
   Models.setModelDrafter.successSchema,
 )
 export type SetDrafterResult = typeof SetDrafterResultSchema.Type
@@ -48,12 +54,12 @@ export const renderSetDrafter = (result: SetDrafterResult, requested: DrafterArg
   onSome: (drafter) => ensureTrailingNewline([
     `Drafter for ${result.modelId}: ${drafter.name}.`,
     ...(result.drafterDownloadStarted
-      ? ["Downloading the drafter.", `Check progress: magnitude models status ${result.modelId}`]
+      ? ["Downloading the drafter.", `Check progress: magnitude models show ${result.modelId}`]
       : []),
   ].join("\n")),
 })
 
-export const setDrafter = (client: CliModelsClient, modelId: CustomFormModelId, argument: DrafterArgument) =>
+export const setDrafter = (client: CliModelsClient, modelId: ModelId, argument: DrafterArgument) =>
   Effect.gen(function* () {
     const drafter = yield* resolveDrafterChoice(client, { _tag: "Model", modelId }, argument)
     const result = yield* client.models.setModelDrafter({ modelId, drafter })
@@ -62,29 +68,154 @@ export const setDrafter = (client: CliModelsClient, modelId: CustomFormModelId, 
 
 export const setModelDrafter = (modelInput: string, drafterInput: string, options: JsonOption = {}) => commandEffect({
   effect: Effect.gen(function* () {
-    const modelId = yield* decodeCustomModelId(modelInput.trim(), catalogDrafterRefusal)
     const argument = yield* parseDrafterArgument(drafterInput)
-    const result = yield* withClient((client) => setDrafter(client, modelId, argument))
+    const result = yield* withResolvedModelId(modelInput, (client, modelId) => setDrafter(client, modelId, argument))
     return { result, requested: argument._tag }
   }),
   render: ({ result, requested }) => renderSetDrafter(result, requested),
   json: asJson(options, jsonDocument(SetDrafterResultSchema, ({ result }: { readonly result: SetDrafterResult }) => result)),
 })
 
+export const SetContextResultSchema = Schema.Struct({
+  modelId: ModelIdSchema,
+  context: ContextChoiceSchema,
+})
+export type SetContextResult = typeof SetContextResultSchema.Type
+
+export const ContextRungsViewSchema = Schema.extend(
+  Schema.Struct({
+    modelId: ModelIdSchema,
+    current: ContextChoiceSchema,
+  }),
+  ContextCandidatesResponseSchema,
+)
+export type ContextRungsView = typeof ContextRungsViewSchema.Type
+
+const rungPlacementLabel = (rung: ContextRungPreview): string => Option.match(rung.residency, {
+  onNone: () => "—",
+  onSome: (residency) => {
+    if (residency._tag === "Resident") return "All in memory"
+    const pct = Math.round((residency.bank.slots / residency.bank.experts) * 100)
+    return `Streamed (${pct}% in memory)`
+  },
+})
+
+const rungSpeedLabel = (rung: ContextRungPreview): string => Option.match(rung.residency, {
+  onNone: () => "—",
+  onSome: (residency) => {
+    if (residency.performance._tag === "Pending") return "Measuring…"
+    return Option.match(comparisonTokensPerSecond(residency.performance, rung.tokens), {
+      onNone: () => "—",
+      onSome: (tps) => `~${Math.round(tps)} tok/s`,
+    })
+  },
+})
+
+const rungNotesLabel = (rung: ContextRungPreview, autoRung: Option.Option<number>): string => {
+  const notes: string[] = []
+  if (Option.contains(autoRung, rung.tokens)) notes.push("Auto")
+  if (rung.isNative) notes.push("Native max")
+  if (Option.isSome(rung.drafterEffect)) {
+    const method = formatSpeculativeMethod(rung.drafterEffect.value.method)
+    notes.push(rung.drafterEffect.value._tag === "Unlocks" ? `Unlocks ${method}` : `Without ${method}`)
+  }
+  return notes.length > 0 ? notes.join(" · ") : "—"
+}
+
+export const renderContextRungs = (view: ContextRungsView): string => {
+  const firstFit = view.rungs.find((rung) => rung.fits)?.tokens
+  const currentLabel = view.current._tag === "Auto"
+    ? Option.match(view.autoRung, {
+        onNone: () => firstFit !== undefined ? "Automatic (needs smaller context)" : "Automatic (doesn't fit)",
+        onSome: (tokens) => `Automatic (${formatContext(tokens)})`,
+      })
+    : `${formatContext(view.current.tokens)} (custom)`
+  const activeTokens = view.current._tag === "Fixed"
+    ? Option.some(view.current.tokens)
+    : view.autoRung
+  const footer = firstFit !== undefined
+    ? ["", `Change: magnitude models context ${view.modelId} <auto | ${formatContext(firstFit).toLowerCase()} | ...>`]
+    : []
+  return ensureTrailingNewline([
+    `Context options for ${view.modelId}`,
+    `Current: ${currentLabel} · Native max: ${formatContext(view.nativeLimit)}`,
+    "",
+    renderTable(view.rungs, [
+      {
+        heading: "CONTEXT",
+        value: (rung) => `${formatContext(rung.tokens)}${Option.contains(activeTokens, rung.tokens) ? " *" : ""}`,
+      },
+      {
+        heading: "FIT",
+        value: (rung) => rung.fits
+          ? "Fits"
+          : `Needs ${formatMemorySize(Option.getOrElse(rung.shortfallBytes, () => 0), { rounding: "up" })} more`,
+      },
+      { heading: "MEMORY", value: (rung) => formatMemorySize(rung.memoryBytes) },
+      { heading: "PLACEMENT", value: rungPlacementLabel },
+      { heading: "SPEED", value: rungSpeedLabel },
+      { heading: "NOTES", value: (rung) => rungNotesLabel(rung, view.autoRung) },
+    ]).trimEnd(),
+    ...footer,
+  ].join("\n"))
+}
+
+export const renderSetContext = (result: SetContextResult): string =>
+  result.context._tag === "Auto"
+    ? `Context for ${result.modelId} set to automatic.\n`
+    : `Context for ${result.modelId} set to ${formatContext(result.context.tokens)}.\n`
+
+export const manageModelContext = (
+  modelInput: string,
+  contextInput: string | undefined,
+  options: JsonOption = {},
+) => {
+  if (contextInput === undefined) {
+    return commandEffect({
+      effect: withResolvedModelId(modelInput, (client, modelId) => Effect.gen(function* () {
+        const [catalog, response] = yield* Effect.all([
+          readCatalog(client),
+          client.models.listContextRungs({ target: { _tag: "Model", modelId } }),
+        ])
+        const model = catalog._tag === "Initializing"
+          ? undefined
+          : addressableModels(catalog).find((candidate) => candidate.modelId === modelId)
+        const current: ContextChoice = model?.contextChoice ?? { _tag: "Auto" }
+        return { modelId, current, ...response } satisfies ContextRungsView
+      })),
+      render: renderContextRungs,
+      json: asJson(options, jsonDocument(ContextRungsViewSchema, (view: ContextRungsView) => view)),
+    })
+  }
+  return commandEffect({
+    effect: Effect.gen(function* () {
+      const choice = yield* parseContextArgument(contextInput)
+      return yield* withResolvedModelId(modelInput, (client, modelId) =>
+        client.models.setModelContext({ modelId, context: choice }).pipe(
+          Effect.map(({ context }): SetContextResult => ({ modelId, context })),
+        ))
+    }),
+    render: renderSetContext,
+    json: asJson(options, jsonDocument(SetContextResultSchema, (result: SetContextResult) => result)),
+  })
+}
+
 const ModelIdJsonSchema = Schema.Struct({ modelId: ModelIdSchema })
 const modelIdJson = jsonDocument(ModelIdJsonSchema, (modelId: ModelId) => ({ modelId }))
 
-/** Found models, including a catalog model whose files are only in an external location; the service refuses others. */
+/** Found models whose files are only in an external location; the service refuses others. */
 export const hideModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
-  effect: decodeModelId(modelInput.trim()).pipe(Effect.flatMap((modelId) =>
-    withClient((client) => client.models.hideModel({ modelId }).pipe(Effect.as(modelId))))),
+  effect: withResolvedModelId(modelInput, (client, modelId) =>
+    client.models.hideModel({ modelId }).pipe(Effect.as(modelId)),
+  ),
   render: (modelId) => `Hid ${modelId} from Magnitude. Its files are untouched.\nUnhide it: magnitude models unhide ${modelId}\n`,
   json: asJson(options, modelIdJson),
 })
 
 export const unhideModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
-  effect: decodeModelId(modelInput.trim()).pipe(Effect.flatMap((modelId) =>
-    withClient((client) => client.models.unhideModel({ modelId }).pipe(Effect.as(modelId))))),
+  effect: withResolvedModelId(modelInput, (client, modelId) =>
+    client.models.unhideModel({ modelId }).pipe(Effect.as(modelId)),
+  ),
   render: (modelId) => `${modelId} is visible in Magnitude again.\n`,
   json: asJson(options, modelIdJson),
 })
@@ -161,7 +292,7 @@ const folderJson = jsonDocument(FolderJsonSchema, (path: string) => ({ path }))
 export const addModelFolder = (pathInput: string, options: JsonOption = {}) => commandEffect({
   effect: requirePath(pathInput, "a folder path").pipe(Effect.flatMap((path) =>
     withClient((client) => client.models.addModelFolder({ path }).pipe(Effect.as(path))))),
-  render: (path) => `Added ${path}. Magnitude watches it for GGUF files.\nSee them: magnitude models status\n`,
+  render: (path) => `Added ${path}. Magnitude watches it for GGUF files.\nSee them: magnitude models list\n`,
   json: asJson(options, folderJson),
 })
 

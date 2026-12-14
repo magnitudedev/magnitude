@@ -78,7 +78,7 @@ fn state_space_rows[M, B, S, NH, P, G, N, C, T](
                             current[head, channel, column] = fma(input,
                                 tape[source, entry, NH * P + group * N + column],
                                 current[head, channel, column] * factor)
-        if publish == lo:
+        if lo < hi and publish == lo:
             for head in 0..NH:
                 for channel in 0..P:
                     for column in 0..N:
@@ -128,13 +128,14 @@ fn state_space_rows[M, B, S, NH, P, G, N, C, T](
                         for channel in 0..P:
                             for column in 0..N:
                                 state[target, head, channel, column] = current[head, channel, column]
-        for tap in 0..C - 1 + T:
-            if tap < C - 1 or publish + tap - (C - 1) < hi:
-                for channel in 0..NH * P + 2 * G * N:
-                    if stop[slot] + tap < C - 1:
-                        window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
-                    else:
-                        window[target, tap, channel] = projection[publish + tap - (C - 1), NH * P + channel]
+        if lo < hi:
+            for tap in 0..C - 1 + T:
+                if tap < C - 1 or publish + tap - (C - 1) < hi:
+                    for channel in 0..NH * P + 2 * G * N:
+                        if stop[slot] + tap < C - 1:
+                            window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
+                        else:
+                            window[target, tap, channel] = projection[publish + tap - (C - 1), NH * P + channel]
     return mixed
 
 
@@ -163,7 +164,7 @@ fn state_space_step[M, B, S, NH, P, G, N, C, T](
 native state_space_step for metal from "metal/state_space_step.metal":
     static (NH, P, G, N, C)
     params (ROWS in [32, 16, 64] default 32)
-    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) <= 8192
+    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) * 4 <= device.shared_bytes_per_group
     launch state_space_step:
         threadgroups (NH, P / ROWS, B + 1)
         threads_per_threadgroup (128, 1, 1)
@@ -174,7 +175,7 @@ native state_space_step for metal from "metal/state_space_step.metal":
 native state_space_step for cuda from "cuda/state_space_step.cu":
     static (NH, P, G, N, C)
     params (ROWS in [32, 16, 64] default 32)
-    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) <= 8192
+    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) * 4 <= device.shared_bytes_per_group
     launch state_space_step:
         reads (ROWS)
         threadgroups (NH, P / ROWS, B + 1)
@@ -184,7 +185,7 @@ native state_space_step for cuda from "cuda/state_space_step.cu":
 native state_space_step for vulkan from "vulkan/state_space_step.comp":
     static (NH, P, G, N, C)
     params (ROWS in [32, 16, 64] default 32)
-    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) <= 8192
+    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) * 4 <= device.shared_bytes_per_group
     launch state_space_step:
         threadgroups (NH, P / ROWS, B + 1)
         threads_per_threadgroup (128, 1, 1)
@@ -236,7 +237,7 @@ fn state_space_chunk[M, B, S, NH, P, G, N, C, T](
 native state_space_chunk for metal from "metal/state_space_chunk.metal":
     static (NH, P, G, N, C)
     params (ROWS in [32, 16, 64] default 32)
-    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) <= 8192
+    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) * 4 <= device.shared_bytes_per_group and (2 * 32 * ROWS + 32 * 33 + 3 * 32) * 4 <= device.shared_bytes_per_group
     scratch inputs bytes (M * (2 * G * N + 2 * NH) * 4)
     scratch products bytes ((ceil_div(M, 32) + B) * G * 32 * 32 * 4)
     launch state_space_chunk_inputs:
@@ -252,7 +253,7 @@ native state_space_chunk for metal from "metal/state_space_chunk.metal":
 native state_space_chunk for cuda from "cuda/state_space_chunk.cu":
     static (NH, P, G, N, C)
     params (ROWS in [32, 16, 64] default 32)
-    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) <= 8192
+    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) * 4 <= device.shared_bytes_per_group and (2 * 32 * ROWS + 32 * 33 + 3 * 32) * 4 <= device.shared_bytes_per_group
     scratch inputs bytes (M * (2 * G * N + 2 * NH) * 4)
     scratch products bytes ((ceil_div(M, 32) + B) * G * 32 * 32 * 4)
     launch state_space_chunk_inputs:
@@ -269,7 +270,7 @@ native state_space_chunk for cuda from "cuda/state_space_chunk.cu":
 native state_space_chunk for vulkan from "vulkan/state_space_chunk.comp":
     static (NH, P, G, N, C)
     params (ROWS in [32, 16, 64] default 32)
-    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) <= 8192
+    where N % 32 == 0 and N <= 256 and P % ROWS == 0 and G <= NH and 2048 / N * (2 * N + ROWS + 2) * 4 <= device.shared_bytes_per_group and (2 * 32 * ROWS + 32 * 33 + 3 * 32) * 4 <= device.shared_bytes_per_group
     scratch inputs bytes (M * (2 * G * N + 2 * NH) * 4)
     scratch products bytes ((ceil_div(M, 32) + B) * G * 32 * 32 * 4)
     launch state_space_chunk_inputs:
@@ -282,7 +283,7 @@ native state_space_chunk for vulkan from "vulkan/state_space_chunk.comp":
     launch state_space_chunk_scan:
         threadgroups (NH, P / ROWS, B + 1)
         threads_per_threadgroup (128, 1, 1)
-        shared_bytes (max(2048 / N * (2 * N + ROWS) + 2 * (2048 / N), 32 * ROWS + 32 * 33 + 4 * 32) * 4)
+        shared_bytes (max(2048 / N * (2 * N + ROWS) + 2 * (2048 / N), 2 * 32 * ROWS + 32 * 33 + 3 * 32) * 4)
 
 # CPU: `inputs` convolves each slot row once into scratch (a work item per
 # row) with the step's functions; the scan advances every slot

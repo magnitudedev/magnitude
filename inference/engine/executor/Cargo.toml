@@ -8,11 +8,16 @@ license.workspace = true
 libc = "0.2"
 magnitude-artifacts = { path = "../artifacts" }
 magnitude-batching = { path = "../batching" }
+magnitude-cost-model = { path = "../cost-model" }
 magnitude-family-contracts = { path = "../families/contracts" }
+magnitude-ggml.workspace = true
 magnitude-kernels = { path = "../kernels" }
+magnitude-line-kernels = { path = "../line-kernels", optional = true }
 magnitude-state = { path = "../state" }
 seismic.workspace = true
+seismic-collectives.workspace = true
 seismic-io.workspace = true
+seismic-threads.workspace = true
 serde.workspace = true
 # Persisted precision policies and objective weights retain their exact f64 identity.
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
@@ -29,11 +34,16 @@ tuning-survey = []
 # over a run's recorded routing. Enabled only through `magnitude-engine`'s
 # `expert-routing` feature by `magnitude-harness`; never by a served engine.
 expert-routing = []
+# Development-only machine line (`assessment::line`): what the hardware
+# itself reaches, measured on request by a tool's measurement job. Enabled
+# only through `magnitude-engine`'s `machine-line` feature by
+# `magnitude-harness` and `magnitude-assess`; never by a served engine.
+machine-line = ["dep:magnitude-line-kernels"]
 # Test-only: the controlled execution domain (`fixtures`), its family and its
 # fake expert bank, for the tests of the owners above the domain, and the
 # expert watchers' stall (`starve`). Enabled only as a
 # dev-dependency; never by a served engine.
-fixtures = []
+fixtures = ["seismic/fixtures", "magnitude-cost-model/fixtures"]
 
 # The report's stacks on x86-64 Linux, unwound through the images' tables
 # without allocating (`diagnostics::stacks::cfi`).
@@ -41,6 +51,8 @@ fixtures = []
 gimli = { version = "0.32", default-features = false, features = ["read-core"] }
 
 [dev-dependencies]
+# The reference lines (`magnitude_cost_model`).
+magnitude-cost-model = { path = "../cost-model", features = ["fixtures"] }
 # The registered families and the catalog's headers, for the assessment terms
 # of every catalog target, and the families its drafts name
 # (`assessment::catalog`).
@@ -58,7 +70,11 @@ seismic = { workspace = true, features = ["fixtures"] }
 # The kernels' reference bodies, which the cost function's host test runs
 # (`assessment::cost`).
 seismic-lang.workspace = true
+seismic-native-library.workspace = true
 seismic-std.workspace = true
 
 [build-dependencies]
 magnitude-source-identity = { path = "../source-identity" }
+
+[lints]
+workspace = true

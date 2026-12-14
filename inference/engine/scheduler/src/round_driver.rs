@@ -1,7 +1,7 @@
 use magnitude_generation::{Generation, MethodEffects, PreparedGenerationTransition, StartedRound};
 use magnitude_executor::{
     ConditioningRef, DomainError, ExecutorDomain, FeatureRef, Operation, Outcome,
-    PendingOperationOutcome, PhysicalDecision, ProgramFamily, RequestId, RowResult,
+    PendingOperationOutcome, ProgramFamily, RequestId, RowResult,
 };
 
 pub enum RoundError {
@@ -54,19 +54,13 @@ pub fn reconcile_forward<F: ProgramFamily>(
     pending: PendingOperationOutcome,
 ) -> Result<(Generation, MethodEffects), (Generation, RoundError)> {
     // The round's step was interrupted: its outputs are discarded and its
-    // accepted state returns; the round runs again from it, or, where its
-    // state was released with its chain, the generation re-prefills.
-    if let Outcome::Interrupted { reason, resident } = pending.outcome() {
-        let (reason, resident) = (reason.clone(), *resident);
+    // accepted state returns; the round runs again from it.
+    if let Outcome::Interrupted { reason } = pending.outcome() {
+        let reason = reason.clone();
         if let Err(physical) = domain.abort(pending) {
             return Err((round.fail(), RoundError::Physical(physical)));
         }
-        let generation = if resident {
-            round.abandon()
-        } else {
-            round.evicted().expect("an evicted generation keeps its logical history")
-        };
-        return Err((generation, RoundError::Interrupted(reason)));
+        return Err((round.abandon(), RoundError::Interrupted(reason)));
     }
     // The sequence's table rows could not be read: its outputs are
     // discarded and the round fails with the typed cause.
@@ -88,11 +82,9 @@ pub fn reconcile_forward<F: ProgramFamily>(
             return Err((round.fail(), error));
         }
     };
-    let accepted_rows = transition.decision().accepted_rows;
-    if let Err(error) = domain.reconcile(pending, PhysicalDecision { accepted_rows }) {
-        return Err((round.fail(), RoundError::Physical(error)));
-    }
-    Ok(round.commit(transition))
+    round
+        .reconcile(transition, |decision| domain.reconcile(pending, decision))
+        .map_err(|(round, error)| (round.fail(), RoundError::Physical(error)))
 }
 
 fn stage_forward<F: ProgramFamily>(
@@ -101,42 +93,23 @@ fn stage_forward<F: ProgramFamily>(
     request: RequestId,
     pending: &PendingOperationOutcome,
 ) -> Result<PreparedGenerationTransition, String> {
+    stage_outcome(round, domain, request, pending.outcome())
+}
+
+fn stage_outcome(
+    round: &StartedRound,
+    reader: &mut dyn magnitude_executor::FeatureReader,
+    request: RequestId,
+    outcome: &Outcome,
+) -> Result<PreparedGenerationTransition, String> {
     let forward = round.round_forward();
-    let expected_rows = forward.tokens.len();
     let features_required = forward
         .demand
         .contains(magnitude_executor::Demand::FEATURES);
-    let Outcome::Forward { rows } = pending.outcome() else {
+    let Outcome::Forward { rows, guesses } = outcome else {
         return Err("target round returned a non-forward outcome".into());
     };
-    if rows.len() != expected_rows {
-        return Err("target round returned the wrong number of rows".into());
-    }
-    let samples = if !forward.selects.is_empty() {
-        let selected_rows = rows
-            .iter()
-            .filter(|row| row.selected.is_some())
-            .collect::<Vec<_>>();
-        if selected_rows.len() != forward.selects.len() {
-            return Err("target round selection count differs from its rows".into());
-        }
-        selected_rows
-            .into_iter()
-            .map(|row| match row.selected {
-                Some(selected) if selected.status == 0 => Ok(selected.token),
-                Some(selected) if selected.status == 1 => Err("sampling distribution is empty"),
-                Some(selected) if selected.status == 2 => Err("sampling distribution is nonfinite"),
-                Some(_) => Err("sampling returned an unknown status"),
-                None => Err("target verification row has no selected token"),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(str::to_owned)?
-    } else {
-        if rows.iter().any(|row| row.selected.is_some()) {
-            return Err("non-selecting target round returned an unexpected sample".into());
-        }
-        Vec::new()
-    };
+    let samples = forward.samples(rows)?;
     if std::env::var_os("MAGNITUDE_TRACE_TARGET").is_some() {
         eprintln!(
             "target round {:?} input_rows={} selections={} samples={:?}",
@@ -146,8 +119,8 @@ fn stage_forward<F: ProgramFamily>(
             samples
         );
     }
-    let features = common_features(&rows, features_required)?;
-    round.prepare_round_transition(request, &samples, features, domain)
+    let features = common_features(rows, features_required)?;
+    round.prepare_round_transition(request, &samples, guesses.clone(), features, reader)
 }
 
 /// A forward may attach one aggregate `[rows, D]` lease to exactly one row, or
@@ -172,4 +145,128 @@ fn common_features(rows: &[RowResult], required: bool) -> Result<Option<FeatureR
         return Err("forward rows returned an ambiguous feature-lease layout".into());
     }
     Ok(Some(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnitude_executor::{
+        Demand, FeatureReader, FeatureRows, FeatureSpan, FrontGrant, Guess, GuessKind,
+        ResourceDomainId, Sampling, Selected, Shaping, TokenId,
+    };
+    use magnitude_generation::{EndOfGeneration, InputLayout, MethodChoice, Mtp, Options, RoundStart};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    struct DummyFeatures;
+
+    impl FeatureReader for DummyFeatures {
+        fn read(&mut self, span: &FeatureSpan) -> Result<FeatureRows, String> {
+            let bytes = vec![0u8; span.count * 4];
+            FeatureRows::new(bytes.into(), span.count).map_err(|error| error.to_string())
+        }
+    }
+
+    fn lease(rows: usize) -> FeatureRef {
+        FeatureRef::logical(ResourceDomainId::new("round-driver-test").unwrap(), rows, 4).unwrap()
+    }
+
+    fn selected(token: u32) -> Selected {
+        Selected::Token(TokenId(token))
+    }
+
+    #[test]
+    fn chained_decode_uses_device_only_features_while_verify_requires_host_lease() {
+        let options = Options {
+            max_tokens: 16,
+            output_capacity: 16,
+            context_limit: 64,
+            vocabulary: 100,
+            stop_tokens: BTreeSet::from([TokenId(99)]),
+            suppressed_tokens: BTreeSet::new(),
+            sampling: Sampling::Greedy,
+            shaping: Shaping { temperature: 0.0, ..Default::default() },
+            seed: 42,
+            forced_quantum: 4,
+            method: MethodChoice::Mtp { proposals: 3 },
+            end_of_generation: EndOfGeneration::Stop,
+            reasoning_budget: None,
+        };
+        let prompt = (1..=17).map(TokenId).collect::<Vec<_>>();
+        let layout = InputLayout::new(17, vec![]).unwrap();
+        let method = Arc::new(Mtp::new("fixture", 3).unwrap().fronting().unwrap());
+        let mut generation = Generation::new_with_method(prompt, layout, options, None, method).unwrap();
+        generation.resume_at(None).unwrap();
+
+        let request = RequestId(1);
+        let mut reader = DummyFeatures;
+
+        let start = |generation: Generation, allowance: usize, grant: FrontGrant| match generation
+            .start_round(request, allowance, grant)
+        {
+            Ok(RoundStart::Target(round)) => round,
+            _ => panic!("expected target round"),
+        };
+
+        // 1. Closing prefill chunk demands host-read FEATURES.
+        let closing = start(generation, 32, FrontGrant::UpTo(0));
+        assert!(closing.round_forward().demand.contains(Demand::FEATURES));
+        let mut prefill_rows = vec![RowResult::default(); 17];
+        prefill_rows[16].selected = Some(selected(10));
+        let no_lease = Outcome::Forward {
+            rows: prefill_rows.clone(),
+            guesses: vec![Guess { token: TokenId(11), kind: GuessKind::Head }],
+        };
+        assert_eq!(
+            stage_outcome(&closing, &mut reader, request, &no_lease).err().as_deref(),
+            Some("feature-demanding forward returned no feature lease"),
+        );
+        prefill_rows[0].features = Some(lease(17));
+        let with_lease = Outcome::Forward {
+            rows: prefill_rows,
+            guesses: vec![Guess { token: TokenId(11), kind: GuessKind::Head }],
+        };
+        let transition = stage_outcome(&closing, &mut reader, request, &with_lease).unwrap();
+        let (generation, _) = closing.commit(transition);
+
+        // 2. Chained front-row decode demands DEVICE_FEATURES (not host FEATURES)
+        //    and succeeds in stage_outcome with no host feature lease.
+        let chained = start(generation, 4, FrontGrant::UpTo(1));
+        assert_eq!(chained.round_forward().demand, Demand::SELECT | Demand::DEVICE_FEATURES);
+        assert!(chained.round_forward().chain.is_some());
+        lower_round(&chained, request, 17, None).unwrap();
+        let chained_outcome = Outcome::Forward {
+            rows: vec![RowResult { selected: Some(selected(11)), features: None, logits: None }],
+            guesses: vec![Guess { token: TokenId(12), kind: GuessKind::Chained }],
+        };
+        let transition = stage_outcome(&chained, &mut reader, request, &chained_outcome)
+            .expect("chained decode with device-only features needs no host lease");
+        let (generation, _) = chained.commit(transition);
+
+        // 3. Verify pass demands host-read FEATURES: missing lease fails,
+        //    present lease succeeds.
+        let verify = start(generation, 4, FrontGrant::Verify(1));
+        assert_eq!(verify.round_forward().demand, Demand::SELECT | Demand::FEATURES);
+        assert!(verify.round_forward().chain.is_none());
+        let verify_no_lease = Outcome::Forward {
+            rows: vec![
+                RowResult { selected: Some(selected(12)), features: None, logits: None },
+                RowResult { selected: Some(selected(13)), features: None, logits: None },
+            ],
+            guesses: Vec::new(),
+        };
+        assert_eq!(
+            stage_outcome(&verify, &mut reader, request, &verify_no_lease).err().as_deref(),
+            Some("feature-demanding forward returned no feature lease"),
+        );
+        let verify_with_lease = Outcome::Forward {
+            rows: vec![
+                RowResult { selected: Some(selected(12)), features: Some(lease(2)), logits: None },
+                RowResult { selected: Some(selected(13)), features: None, logits: None },
+            ],
+            guesses: Vec::new(),
+        };
+        stage_outcome(&verify, &mut reader, request, &verify_with_lease)
+            .expect("verify pass with host feature lease succeeds");
+    }
 }

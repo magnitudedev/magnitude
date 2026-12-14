@@ -3,23 +3,18 @@
 //! topology revision.
 
 use crate::host;
-use seismic_topology::{Availability, CpuReport, Reports, VolumeReport};
+use seismic_native_target::ArtifactStore;
+use seismic_topology::{
+    Availability, CpuReport, HostNode, Processors, Reported, Reports, SystemIdentity, VolumeReport,
+};
 use std::fmt;
 use std::path::PathBuf;
 
 /// Why no topology could be discovered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscoveryError {
-    /// Host RAM capacity could not be established; no topology is complete
-    /// without it.
-    HostMemory(String),
-    /// The OS build, the CPU's and Metal's driver, could not be read.
-    OsBuild(String),
-    /// The CPU as the OS reports it could not be read.
-    CpuIdentity(String),
-    /// A cache the OS reports for the CPU, part of its identity, could not
-    /// be read.
-    CpuCache(String),
+    /// The host's page, which its allocations round to, could not be read.
+    HostPage(String),
     /// A served path's volume could not be identified or sized.
     Volume { path: PathBuf, message: String },
 }
@@ -27,12 +22,7 @@ pub enum DiscoveryError {
 impl fmt::Display for DiscoveryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::HostMemory(message) => write!(f, "host memory discovery failed: {message}"),
-            Self::OsBuild(message) => write!(f, "the OS build could not be read: {message}"),
-            Self::CpuIdentity(message) => {
-                write!(f, "the CPU identity could not be read: {message}")
-            }
-            Self::CpuCache(message) => write!(f, "the CPU's caches could not be read: {message}"),
+            Self::HostPage(message) => write!(f, "the host's page could not be read: {message}"),
             Self::Volume { path, message } => {
                 write!(
                     f,
@@ -65,48 +55,78 @@ pub(crate) struct Natives {
 
 /// Read the backend crates and the OS. Only cheap native queries run, except
 /// what the backends themselves need to establish availability, grants and
-/// capability: a Metal device's language and tensor-operation probes
-/// (compiles), and a discrete CUDA device's usable memory, which needs its
-/// context (once per process).
-pub(crate) fn gather(paths: &[PathBuf]) -> Result<Gathered, DiscoveryError> {
-    let host = host::capacity().map_err(DiscoveryError::HostMemory)?;
-    let os_build = host::os_build().map_err(DiscoveryError::OsBuild)?;
-    let mut diagnostics = Vec::new();
-
-    let cache = host::last_level_cache().map_err(DiscoveryError::CpuCache)?;
-    let cpu = CpuReport {
-        name: format!("Host CPU ({})", std::env::consts::ARCH),
-        identity: host::cpu_identity(cache.map(|cache| cache.value))
-            .map_err(DiscoveryError::CpuIdentity)?,
-        cache,
-        availability: cpu_availability(seismic_native_cpu::Tier::detected()),
-        max_allocation: seismic_cpu::MAX_ALLOCATION_BYTES,
-        kind: seismic_cpu::topology::kind()
-            .map_err(|error| DiscoveryError::CpuIdentity(format!("the host page: {error}")))?,
-    };
+/// capability: a Metal device's capability probes (compiles), whose answers
+/// are read from `store` and run only where it lacks them, and a discrete
+/// CUDA device's usable memory, which needs its context (once per process).
+pub(crate) fn gather(paths: &[PathBuf], store: &dyn ArtifactStore) -> Result<Gathered, DiscoveryError> {
+    tracing::debug!(served_paths = paths.len(), "starting host discovery");
+    let HostReports {
+        host,
+        cpu_model,
+        os_build,
+        processors,
+        system,
+        cpu,
+    } = host_reports(&host::LiveSys);
+    let page = seismic_memory::host_page().map_err(|error| DiscoveryError::HostPage(error.to_string()))?;
+    let mut diagnostics = host::diagnostics(&host::LiveSys);
+    tracing::debug!(
+        os_build = %os_build,
+        cpu_model = %cpu_model,
+        host_ram_bytes = host.value,
+        page_bytes = page,
+        "finished host discovery"
+    );
 
     #[cfg(target_os = "macos")]
     let (metal, natives) = {
-        let (metal, handles) = seismic_metal::topology::describe(&mut diagnostics)
-            .into_iter()
-            .unzip();
+        tracing::debug!("starting Metal device discovery");
+        let (metal, handles): (Vec<_>, Vec<_>) =
+            seismic_metal::topology::describe(&mut diagnostics, store)
+                .into_iter()
+                .unzip();
+        tracing::debug!(device_count = metal.len(), "finished Metal device discovery");
         (metal, Natives { metal: handles })
     };
+    #[cfg(not(target_os = "macos"))]
+    let _ = store;
     #[cfg(not(target_os = "macos"))]
     let mut natives = Natives::default();
     #[cfg(not(target_os = "macos"))]
     let metal = Vec::new();
 
-    let cuda = seismic_cuda::topology::describe(&mut diagnostics);
+    tracing::debug!("starting CUDA device discovery");
+    let cuda: Vec<_> = seismic_cuda::topology::describe(&mut diagnostics)
+        .into_iter()
+        .map(|(mut report, pci)| {
+            report.host_node = pci.map_or(HostNode::Any, |location| {
+                host::device_node(&host::LiveSys, location)
+            });
+            report
+        })
+        .collect();
+    tracing::debug!(device_count = cuda.len(), "finished CUDA device discovery");
 
     #[cfg(not(target_os = "macos"))]
     let vulkan = {
+        tracing::debug!("starting Vulkan device discovery");
         let described = seismic_vulkan::topology::describe(&mut diagnostics);
         natives.vulkan = described
             .iter()
-            .map(|(report, handle)| (report.uuid, handle.clone()))
+            .map(|(report, handle, _)| (report.uuid, handle.clone()))
             .collect();
-        described.into_iter().map(|(report, _)| report).collect()
+        let reports: Vec<_> = described
+            .into_iter()
+            .map(|(mut report, _, pci)| {
+                if let Some(location) = pci {
+                    report.host_node = host::device_node(&host::LiveSys, location);
+                    report.memory.drm = host::device_drm_memory(&host::LiveSys, location);
+                }
+                report
+            })
+            .collect();
+        tracing::debug!(device_count = reports.len(), "finished Vulkan device discovery");
+        reports
     };
     // Vulkan is not built on macOS (MoltenVK is not supported).
     #[cfg(target_os = "macos")]
@@ -121,20 +141,28 @@ pub(crate) fn gather(paths: &[PathBuf]) -> Result<Gathered, DiscoveryError> {
     };
 
     #[cfg(windows)]
-    let adapters = match crate::adapters::adapters() {
-        Ok(adapters) => adapters,
-        Err(message) => {
-            diagnostics.push(seismic_topology::Diagnostic {
-                source: seismic_topology::DiagnosticSource::Adapters,
-                message,
-            });
-            Vec::new()
-        }
+    let adapters = {
+        tracing::debug!("starting Windows DXGI adapter discovery");
+        let adapters = match crate::adapters::adapters() {
+            Ok(adapters) => adapters,
+            Err(message) => {
+                diagnostics.push(seismic_topology::Diagnostic {
+                    source: seismic_topology::DiagnosticSource::Adapters,
+                    message,
+                });
+                Vec::new()
+            }
+        };
+        tracing::debug!(
+            adapter_count = adapters.len(),
+            "finished Windows DXGI adapter discovery"
+        );
+        adapters
     };
     #[cfg(not(windows))]
     let adapters = Vec::new();
 
-    let volumes = paths
+    let volumes: Vec<_> = paths
         .iter()
         .map(|path| {
             let failed = |error: std::io::Error| DiscoveryError::Volume {
@@ -148,11 +176,20 @@ pub(crate) fn gather(paths: &[PathBuf]) -> Result<Gathered, DiscoveryError> {
             })
         })
         .collect::<Result<_, DiscoveryError>>()?;
+    tracing::debug!(
+        volume_count = volumes.len(),
+        diagnostic_count = diagnostics.len(),
+        "finished machine discovery"
+    );
 
     Ok(Gathered {
         reports: Reports {
             host,
+            cpu_model,
             os_build,
+            page,
+            processors,
+            system,
             cpu,
             metal,
             cuda,
@@ -163,6 +200,62 @@ pub(crate) fn gather(paths: &[PathBuf]) -> Result<Gathered, DiscoveryError> {
         },
         natives,
     })
+}
+
+/// What discovery reads of the host itself, from the OS's readings.
+pub(crate) struct HostReports {
+    pub(crate) host: Reported<u64>,
+    pub(crate) cpu_model: String,
+    pub(crate) os_build: String,
+    pub(crate) processors: Processors,
+    pub(crate) system: SystemIdentity,
+    pub(crate) cpu: CpuReport,
+}
+
+/// The host's reports from `sys`: host RAM's capacity, the CPU brand string,
+/// the OS build (the CPU's and Metal's driver, which compiled programs are
+/// kept by), the host's processors and firmware identity, the CPU's identity
+/// (which measurements are kept by) and its last-level caches, each from its
+/// sources in order or its documented value.
+pub(crate) fn host_reports(sys: &impl host::Sys) -> HostReports {
+    let cache = host::last_level_cache(sys);
+    let processors = host::processors(sys);
+    struct HostCores(u64);
+    impl seismic_lang::device::cpu::Queries for HostCores {
+        fn worker_cores(&self) -> Option<u64> {
+            Some(self.0)
+        }
+
+        fn bf16_tiles(&self) -> Option<bool> {
+            Some(seismic_lang::cpu::host_bf16_tiles())
+        }
+    }
+    let cpu_properties = seismic_lang::device::cpu::describe(
+        &HostCores(
+            processors
+                .cores()
+                .map_or(1, |cores| u64::try_from(cores.get()).unwrap_or(1)),
+        ),
+        &Default::default(),
+    )
+    .ok()
+    .map(seismic_lang::device::DeviceProperties::Cpu);
+    HostReports {
+        host: host::capacity(sys),
+        cpu_model: host::cpu_model(sys),
+        os_build: host::os_build(sys),
+        processors,
+        system: SystemIdentity::from_firmware(host::firmware(sys)),
+        cpu: CpuReport {
+            name: format!("Host CPU ({})", std::env::consts::ARCH),
+            identity: host::cpu_identity(sys, cache),
+            cache,
+            availability: cpu_availability(seismic_native_cpu::Tier::detected()),
+            max_allocation: seismic_cpu::MAX_ALLOCATION_BYTES,
+            kind: seismic_cpu::topology::kind(),
+            properties: cpu_properties,
+        },
+    }
 }
 
 /// Discovery must enforce the same minimum instruction set as native

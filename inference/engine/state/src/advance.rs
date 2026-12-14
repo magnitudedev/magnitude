@@ -1,15 +1,16 @@
 //! Owned tentative state, movable through an in-flight program submission.
 
+#![allow(clippy::result_large_err)]
+
 use super::{
     append_ranges, install_commit, ranges_from, BankHandle, Claims, Codec, ComponentDescriptor,
-    ComponentRole,
-    Error, HistoryDomainId, HistoryValue, KvCodec, LayerRef, PlaneBuffer, SequenceState, StateStore, StoreCopy,
-    Tail, Transaction, VectorKind,
+    ComponentRole, Error, HistoryDomainId, HistoryValue, KvCodec, LayerRef, LayoutError,
+    PlaneBuffer, SequenceState, StateStore, StoreCopy, Tail, VectorKind,
 };
 use seismic::Tensor;
 use std::{cell::Cell, rc::Rc};
 
-/// A read-only view whose tensors and row claims are owned by the transaction.
+/// A read-only view whose tensors and row claims are owned by the advance.
 /// `recurrent` holds one arena per recurrent component; the advance reads
 /// version (`previous_bank`, `previous_tape`) and writes only bank
 /// `following_bank` of each. It publishes its recurrent state after `stop`
@@ -29,18 +30,18 @@ pub struct OwnedAdvanceBindings<'a> {
     pub destinations: &'a [Vec<usize>],
 }
 
+/// One domain's reserved rows, as row indices in logical order.
+fn domain_destinations(claims: &Claims) -> Vec<usize> {
+    claims
+        .ranges()
+        .into_iter()
+        .flat_map(|(start, count)| start..start + count)
+        .collect()
+}
+
 /// Each domain's reserved rows, as row indices in logical order.
 fn destinations(claims: &[Claims]) -> Vec<Vec<usize>> {
-    claims
-        .iter()
-        .map(|claims| {
-            claims
-                .ranges()
-                .into_iter()
-                .flat_map(|(start, count)| start..start + count)
-                .collect()
-        })
-        .collect()
+    claims.iter().map(domain_destinations).collect()
 }
 
 /// Tentative successor state. Moving this value into a launch and submission
@@ -52,13 +53,15 @@ pub struct OwnedStateAdvance {
     /// The rows that always commit; the recurrent state is published after
     /// them and every later row is recorded on the tape.
     committed: usize,
+    /// The longest prefix a commit may accept: the committed rows and the
+    /// acceptable rows, never a front row.
+    acceptable: usize,
     /// The advance's tentative rows, per stored domain.
     claims: Vec<Claims>,
     following: BankHandle,
     history: Vec<PlaneBuffer>,
     recurrent: Rc<[Tensor]>,
     destinations: Vec<Vec<usize>>,
-    _transaction: Transaction,
 }
 
 /// Tentative copy of one domain's partial last page into a free page, for a
@@ -71,7 +74,6 @@ pub struct OwnedTailRelocation {
     domain: HistoryDomainId,
     destination: Claims,
     copy: StoreCopy,
-    _transaction: Transaction,
 }
 
 /// One semantic vector conversion. A codec can use several physical planes;
@@ -91,7 +93,7 @@ pub struct CodecConversionStep {
     pub to: Vec<usize>,
 }
 
-/// Physical buffers remain pinned by the owned transaction through finish.
+/// Physical buffers remain pinned by the owned conversion through finish.
 /// Recurrent state moves from bank `source_bank` of the source arenas to bank
 /// `destination_bank` of the destination arenas, a successor claimed for the
 /// conversion (never the destination's zero seed).
@@ -120,8 +122,6 @@ pub struct OwnedCodecAdvance {
     source_codec: KvCodec,
     destination_codec: KvCodec,
     rows: usize,
-    _source_transaction: Transaction,
-    _transaction: Transaction,
 }
 
 impl OwnedCodecAdvance {
@@ -132,34 +132,44 @@ impl OwnedCodecAdvance {
         match Self::prepare(&source, &destination) {
             Ok((source_codec, destination_codec, from)) => {
                 let counts = from.iter().map(Vec::len).collect::<Vec<_>>();
-                let claims = match destination.store.reserve_rows(&vec![Tail::NEW; counts.len()], &counts)
+                let claims = match destination
+                    .snapshot
+                    .store
+                    .reserve_rows(&vec![Tail::New; counts.len()], &counts)
                 {
                     Ok(claims) => claims,
                     Err(error) => return Err((source, destination, error)),
                 };
-                let destination_bank = match destination.store.successor_bank() {
+                let destination_bank = match destination.snapshot.store.successor_bank() {
                     Ok(bank) => bank,
                     Err(error) => return Err((source, destination, error)),
                 };
                 let to = destinations(&claims);
-                let rows = counts.iter().sum::<usize>();
-                let source_history = match source.store.history_planes() {
+                let rows = match counts
+                    .iter()
+                    .try_fold(0usize, |total, &count| total.checked_add(count))
+                {
+                    Some(rows) => rows,
+                    None => {
+                        return Err((
+                            source,
+                            destination,
+                            LayoutError::ArithmeticOverflow("codec conversion row count").into(),
+                        ));
+                    }
+                };
+                let source_history = match source.snapshot.store.history_planes() {
                     Ok(planes) => planes,
                     Err(error) => return Err((source, destination, error)),
                 };
-                let destination_history = match destination.store.history_planes() {
+                let destination_history = match destination.snapshot.store.history_planes() {
                     Ok(planes) => planes,
                     Err(error) => return Err((source, destination, error)),
                 };
                 let conversions = conversion_steps(&source, &destination, &from, &to);
-                let mut source_transaction = source.store.begin_transaction();
-                source_transaction.track(&source.claims, &source.bank);
-                let mut transaction = destination.store.begin_transaction();
-                transaction.track(&destination.claims, &destination.bank);
-                transaction.track(&claims, &destination_bank);
                 Ok(Self {
-                    source_recurrent: source.store.recurrent_arenas(),
-                    destination_recurrent: destination.store.recurrent_arenas(),
+                    source_recurrent: source.snapshot.store.recurrent_arenas(),
+                    destination_recurrent: destination.snapshot.store.recurrent_arenas(),
                     source,
                     destination,
                     claims,
@@ -170,8 +180,6 @@ impl OwnedCodecAdvance {
                     source_codec,
                     destination_codec,
                     rows,
-                    _source_transaction: source_transaction,
-                    _transaction: transaction,
                 })
             }
             Err(error) => Err((source, destination, error)),
@@ -184,23 +192,31 @@ impl OwnedCodecAdvance {
         source: &SequenceState,
         destination: &SequenceState,
     ) -> Result<(KvCodec, KvCodec, Vec<Vec<usize>>), Error> {
-        if Rc::ptr_eq(&source.store, &destination.store)
-            || !Rc::ptr_eq(&source.store.device, &destination.store.device)
-            || destination.position != 0
-            || destination.claims.iter().any(|claims| !claims.is_empty())
-            || destination.history_start != 0
-            || source.store.component_specs != destination.store.component_specs
-            || source.store.shared != destination.store.shared
-            || source.position > destination.store.context_capacity
-            || source.expected_end > destination.store.context_capacity
+        if Rc::ptr_eq(&source.snapshot.store, &destination.snapshot.store)
+            || !source
+                .snapshot
+                .store
+                .device
+                .same_device(&destination.snapshot.store.device)
+            || destination.snapshot.position != 0
+            || destination
+                .snapshot
+                .domains
+                .iter()
+                .any(|domain| !domain.claims.is_empty())
+            || destination.snapshot.history_start != 0
+            || source.snapshot.store.component_specs != destination.snapshot.store.component_specs
+            || source.snapshot.store.shared != destination.snapshot.store.shared
+            || source.snapshot.position > destination.snapshot.store.context_capacity
+            || source.expected_end > destination.snapshot.store.context_capacity
         {
             return Err(Error::Request(
                 "codec conversion requires a fresh compatible destination on the same device"
                     .into(),
             ));
         }
-        let source_domains = &source.store.domains;
-        let destination_domains = &destination.store.domains;
+        let source_domains = &source.snapshot.store.domains;
+        let destination_domains = &destination.snapshot.store.domains;
         if source_domains.is_empty()
             || source_domains.len() != destination_domains.len()
             || source_domains
@@ -293,7 +309,7 @@ impl OwnedCodecAdvance {
             source_history: &self.source_history,
             destination_history: &self.destination_history,
             source_recurrent: &self.source_recurrent,
-            source_bank: self.source.bank.index(),
+            source_bank: self.source.bank_index(),
             destination_recurrent: &self.destination_recurrent,
             destination_bank: self.destination_bank.index(),
             conversions: &self.conversions,
@@ -310,15 +326,21 @@ impl OwnedCodecAdvance {
             mut destination_bank,
             ..
         } = self;
-        destination.position = source.position;
+        destination.snapshot.position = source.snapshot.position;
         destination.expected_end = source.expected_end;
-        destination.history_start = source.history_start;
-        destination.starts = source.starts.clone();
-        for (history, claims) in destination.claims.iter_mut().zip(claims) {
-            history.append(claims);
+        destination.snapshot.history_start = source.snapshot.history_start;
+        for ((dst, src), claims) in destination
+            .snapshot
+            .domains
+            .iter_mut()
+            .zip(&source.snapshot.domains)
+            .zip(claims)
+        {
+            dst.start = src.start;
+            dst.claims.append(claims);
         }
-        std::mem::swap(&mut destination.bank, &mut destination_bank);
-        destination.tape = source.tape;
+        std::mem::swap(&mut destination.snapshot.bank, &mut destination_bank);
+        destination.snapshot.tape = source.snapshot.tape;
         destination
     }
 }
@@ -361,10 +383,11 @@ fn conversion_steps(
     let mut source_base = 0;
     let mut destination_base = 0;
     let pairs = source
+        .snapshot
         .store
         .domains
         .iter()
-        .zip(&destination.store.domains)
+        .zip(&destination.snapshot.store.domains)
         .enumerate()
         .flat_map(|(domain, (before, after))| {
             before
@@ -438,20 +461,22 @@ impl OwnedTailRelocation {
         let ranges = state.history_ranges(domain);
         let &(last, count) = ranges.last().expect("a blocked history has rows");
         let end = last + count;
-        let page_rows = state.store.history_page_rows(domain);
+        let page_rows = state.snapshot.store.history_page_rows(domain);
         // A page is filled in place from its first row, so the history's
         // rows of its last page are one run.
         let first = last.max((end - 1) / page_rows * page_rows);
         let moved = end - first;
-        let Some(destination) = state.store.reserve_page(domain, moved) else {
-            let required = page_rows as u64 * state.store.history_row_bytes(domain);
-            return Err((
-                state,
-                Error::Capacity {
+        let Some(destination) = state.snapshot.store.reserve_page(domain, moved) else {
+            let error = match (page_rows as u64)
+                .checked_mul(state.snapshot.store.history_row_bytes(domain))
+            {
+                Some(required) => Error::Capacity {
                     required,
                     available_bytes: 0,
                 },
-            ));
+                None => LayoutError::ArithmeticOverflow("relocation page bytes").into(),
+            };
+            return Err((state, error));
         };
         let to = destination
             .ranges()
@@ -459,21 +484,18 @@ impl OwnedTailRelocation {
             .flat_map(|(start, count)| start..start + count)
             .collect::<Vec<_>>();
         let copy = match state
+            .snapshot
             .store
             .history_row_copy(domain, (first..end).collect(), to)
         {
             Ok(copy) => copy,
             Err(error) => return Err((state, error)),
         };
-        let mut transaction = state.store.begin_transaction();
-        transaction.track(&state.claims, &state.bank);
-        transaction.track_history(domain, &destination);
         Ok(Self {
             state,
             domain,
             destination,
             copy,
-            _transaction: transaction,
         })
     }
 
@@ -494,7 +516,7 @@ impl OwnedTailRelocation {
             destination,
             ..
         } = self;
-        let claims = &mut state.claims[domain.0];
+        let claims = &mut state.snapshot.domains[domain.0].claims;
         let kept = claims.rows() - destination.rows();
         drop(claims.split_off(kept));
         claims.append(destination);
@@ -510,61 +532,83 @@ impl OwnedStateAdvance {
     /// An advance whose rows all commit. Returns ownership of the unchanged
     /// source state if reservation fails.
     pub fn begin(state: SequenceState, count: usize) -> Result<Self, (SequenceState, Error)> {
-        Self::begin_speculative(state, count, count)
+        Self::begin_rows(state, count, 0, 0)
     }
 
-    /// An advance of which only the first `committed` rows always commit
-    /// (a verification: the anchor, then proposals). Its recurrent state is
-    /// published after the committed rows and the later rows are recorded
-    /// on the successor bank's tape, so any accepted prefix of at least
-    /// `committed` rows commits as a version of that one bank, with no
-    /// second pass.
-    pub fn begin_speculative(
+    /// An advance of a pass's rows: its `committed` rows (at least one),
+    /// which always commit, then `acceptable` rows that a commit may accept (a
+    /// verification's proposals, a drafter's chained rows), then `front`
+    /// rows that it never accepts (a two-row decode's front row). Its
+    /// recurrent state is published after the committed rows and the later
+    /// rows are recorded on the successor bank's tape, so any accepted
+    /// prefix of at least the committed rows commits as a version of that
+    /// one bank, with no second pass.
+    pub fn begin_rows(
         state: SequenceState,
-        count: usize,
         committed: usize,
+        acceptable: usize,
+        front: usize,
     ) -> Result<Self, (SequenceState, Error)> {
-        if count == 0 || count > state.store.context_capacity.saturating_sub(state.position) {
-            return Err((state, Error::from("advance exceeds context capacity")));
-        }
-        if committed == 0 || committed > count {
+        let Some(acceptable_end) = committed.checked_add(acceptable) else {
             return Err((
                 state,
-                Error::from("committed rows must be a nonempty prefix of the advance"),
+                LayoutError::ArithmeticOverflow("advance row count").into(),
             ));
+        };
+        let Some(count) = acceptable_end.checked_add(front) else {
+            return Err((
+                state,
+                LayoutError::ArithmeticOverflow("advance row count").into(),
+            ));
+        };
+        // Every pass commits a row: acceptable rows extend a commit of the
+        // rows before them, and a front row runs beside the row it guesses
+        // the successor of.
+        if committed == 0 {
+            return Err((state, Error::from("an advance commits rows")));
         }
-        let claims = match state.store.reserve(&state.tails(), state.position, count) {
+        if count
+            > state
+                .snapshot
+                .store
+                .context_capacity
+                .saturating_sub(state.snapshot.position)
+        {
+            return Err((state, Error::from("advance exceeds context capacity")));
+        }
+        let claims = match state
+            .snapshot
+            .store
+            .reserve(&state.tails(), state.snapshot.position, count)
+        {
             Ok(claims) => claims,
             Err(error) => return Err((state, error)),
         };
-        let following = match state.store.successor_bank() {
+        let following = match state.snapshot.store.successor_bank() {
             Ok(following) => following,
             Err(error) => return Err((state, error)),
         };
-        let history = match state.store.history_planes() {
+        let history = match state.snapshot.store.history_planes() {
             Ok(history) => history,
             Err(error) => return Err((state, error)),
         };
         let destinations = destinations(&claims);
-        let recurrent = state.store.recurrent_arenas();
-        let mut transaction = state.store.begin_transaction();
-        transaction.track(&state.claims, &state.bank);
-        transaction.track(&claims, &following);
+        let recurrent = state.snapshot.store.recurrent_arenas();
         Ok(Self {
             state,
             count,
             committed,
+            acceptable: acceptable_end,
             claims,
             following,
             history,
             recurrent,
             destinations,
-            _transaction: transaction,
         })
     }
 
     pub fn position(&self) -> usize {
-        self.state.position
+        self.state.position()
     }
 
     pub fn rows(&self) -> usize {
@@ -592,6 +636,9 @@ impl OwnedStateAdvance {
     pub fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)> {
         self.state.visible_ranges(domain, from)
     }
+    pub fn domain_span_count(&self, domain: HistoryDomainId) -> usize {
+        self.state.domain_span_count(domain)
+    }
     pub fn span_count(&self) -> usize {
         self.state.span_count()
     }
@@ -599,8 +646,8 @@ impl OwnedStateAdvance {
     pub fn bindings(&self) -> OwnedAdvanceBindings<'_> {
         OwnedAdvanceBindings {
             recurrent: &self.recurrent,
-            previous_bank: self.state.bank.index(),
-            previous_tape: self.state.tape,
+            previous_bank: self.state.bank_index(),
+            previous_tape: self.state.tape_rows(),
             following_bank: self.following.index(),
             stop: self.committed,
             history: &self.history,
@@ -609,7 +656,7 @@ impl OwnedStateAdvance {
     }
 
     /// Abort a submission that did not complete successfully and recover its
-    /// unchanged accepted state. Dropping the transaction also releases every
+    /// unchanged accepted state. Dropping the advance also releases every
     /// tentative claim, for terminal teardown that needs no source recovery.
     pub fn abort(self) -> SequenceState {
         self.state
@@ -623,12 +670,14 @@ impl OwnedStateAdvance {
     /// Publish exactly the accepted physical prefix. Recurrent state commits
     /// as version (successor bank, accepted - committed): an accepted prefix
     /// shorter than the committed rows has no recurrent version and is
-    /// refused. Stores without recurrent state commit any prefix.
+    /// refused. Stores without recurrent state commit any prefix. A front
+    /// row is never accepted.
     pub fn commit(self, accepted: usize) -> Result<OwnedAdvanceResolution, (SequenceState, Error)> {
         let Self {
             mut state,
             count,
             committed,
+            acceptable,
             mut claims,
             mut following,
             ..
@@ -639,10 +688,13 @@ impl OwnedStateAdvance {
                 Error::from("accepted prefix exceeds advance row count"),
             ));
         }
+        if accepted > acceptable {
+            return Err((state, Error::from("accepted prefix includes a front row")));
+        }
         if accepted == 0 {
             return Ok(OwnedAdvanceResolution::Aborted(state));
         }
-        let tape = if state.store.has_recurrent_components() {
+        let tape = if state.snapshot.store.has_recurrent_components() {
             let Some(tape) = accepted.checked_sub(committed) else {
                 return Err((
                     state,
@@ -653,7 +705,12 @@ impl OwnedStateAdvance {
         } else {
             0
         };
-        keep_accepted(&state.store, &mut claims, state.position, accepted);
+        keep_accepted(
+            &state.snapshot.store,
+            &mut claims,
+            state.snapshot.position,
+            accepted,
+        );
         install_commit(&mut state, claims, &mut following, tape, accepted);
         Ok(OwnedAdvanceResolution::Committed(state))
     }
@@ -670,7 +727,7 @@ impl OwnedStateAdvance {
             return Err(Error::from("a chain follows an advance whose rows all commit"));
         }
         Ok(Link {
-            predecessor: self.predecessor(),
+            predecessor: self.predecessor()?,
             count,
             reads: self.following.clone(),
             writes: None,
@@ -687,118 +744,257 @@ fn keep_accepted(store: &StateStore, claims: &mut [Claims], position: usize, acc
     }
 }
 
-/// The tape rows of the version an advance of `count` rows publishes when
-/// all of them commit.
-fn published_tape(store: &StateStore, count: usize, committed: usize) -> usize {
-    if store.has_recurrent_components() {
-        count - committed
-    } else {
-        0
-    }
-}
-
 impl OwnedStateAdvance {
     /// Tentative rows following this advance's rows, formed before this
-    /// advance is reconciled; see [`OwnedSuccessorAdvance`].
+    /// advance is reconciled, every one of which commits; see
+    /// [`OwnedSuccessorAdvance`].
     pub fn successor(&self, count: usize) -> Result<OwnedSuccessorAdvance, Error> {
-        follow_one(self.predecessor(), count, None)
+        follow_one(self.predecessor()?, count, 0, None)
     }
 
-    fn predecessor(&self) -> Predecessor<'_> {
-        let end = self.state.position + self.count;
-        let (starts, ranges) = following_history(
-            &self.state.store,
-            self.state.history_start,
-            &self.state.starts,
-            self.state.domain_ranges(),
-            &self.claims,
-            end,
-        );
-        Predecessor {
-            store: &self.state.store,
-            end,
-            bank: self.following.index(),
-            tape: published_tape(&self.state.store, self.count, self.committed),
-            floor: self.state.history_start,
-            starts,
-            ranges,
-            history: &self.history,
-            recurrent: &self.recurrent,
-            live: self.state.claims.iter().map(|claims| claims.id).collect(),
+    /// What a successor follows: the state this advance publishes once its
+    /// committed rows commit, its front rows' rows inherited. An advance
+    /// with acceptable rows has none: what it commits is decided only when
+    /// it is reconciled.
+    pub(super) fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
+        if self.acceptable != self.committed {
+            return Err(Error::from("a successor follows an advance whose commit is decided by its reconciliation"));
         }
+        Ok(Predecessor::of(
+            &self.state.snapshot.store,
+            self.state.snapshot.position,
+            self.committed,
+            self.state.snapshot.history_start,
+            self.following.index(),
+            &self.history,
+            &self.recurrent,
+            self.state
+                .snapshot
+                .domains
+                .iter()
+                .zip(&self.claims)
+                .map(|(domain, claims)| {
+                    (domain.start, domain.claims.ranges(), claims, domain.claims.id)
+                }),
+        ))
     }
 }
 
-/// Each domain's history once a predecessor ending at `end` commits: its
-/// accepted `ranges` (from `starts`) followed by the predecessor's tentative
-/// rows, less the rows the domain no longer references at `end` (exactly
-/// what committing trims).
-fn following_history(
-    store: &StateStore,
-    floor: usize,
-    starts: &[usize],
-    ranges: Vec<Vec<(usize, usize)>>,
-    claims: &[Claims],
-    end: usize,
-) -> (Vec<usize>, Vec<Vec<(usize, usize)>>) {
-    store
-        .domains
-        .iter()
-        .zip(starts)
-        .zip(ranges)
-        .zip(claims)
-        .map(|(((domain, &start), mut ranges), claims)| {
-            append_ranges(&mut ranges, claims.ranges(), claims.slab_rows());
-            let retained = domain.history_start(end, floor).max(start);
-            (retained, ranges_from(&ranges, start, retained))
-        })
-        .unzip()
+/// Per-domain state a successor inherits from its predecessor once the
+/// predecessor's committed rows commit.
+struct DomainPredecessor {
+    /// First logical position of the history once the predecessor commits.
+    start: usize,
+    /// Rows of the history once the predecessor commits.
+    ranges: Vec<(usize, usize)>,
+    /// A reference of the successor's own on the predecessor's rows past
+    /// its committed rows, in logical order.
+    front: Claims,
+    /// The live history (its arena entry) the rows extend.
+    live: u64,
 }
 
-/// What a successor needs of the tentative rows it follows.
-struct Predecessor<'a> {
+/// What a successor needs of the tentative rows it follows: the state they
+/// publish once their committed rows commit. Their front rows never commit:
+/// the successor's first rows take over their rows (`front`), each written
+/// anew at the same position, so the successor grows in place as the next
+/// pass would once the predecessor commits and its front rows' rows free.
+pub(super) struct Predecessor<'a> {
     store: &'a Rc<StateStore>,
-    /// The position after the predecessor's rows.
+    /// The position after the predecessor's committed rows.
     end: usize,
-    /// The version the predecessor publishes when all its rows commit.
+    /// The version the predecessor publishes when its committed rows
+    /// commit: its successor bank, at tape 0 (every row after the committed
+    /// ones is a front row, recorded on the tape but never accepted).
     bank: usize,
-    tape: usize,
-    /// The trim floor, and per domain the first position and the rows of
-    /// the history once the predecessor commits.
+    /// The trim floor.
     floor: usize,
-    starts: Vec<usize>,
-    ranges: Vec<Vec<(usize, usize)>>,
+    /// Per stored domain, the history once the predecessor commits, its
+    /// inherited front rows, and the live history entry its rows extend.
+    domains: Vec<DomainPredecessor>,
     history: &'a [PlaneBuffer],
     recurrent: &'a Rc<[Tensor]>,
-    /// Per domain, the live history (its arena entry) the rows extend.
-    live: Vec<u64>,
 }
 
-impl Predecessor<'_> {
-    /// Per domain, where its successor grows once the predecessor commits,
-    /// as the committed state would: after the history's last row,
-    /// extending the live history.
-    fn tails(&self) -> Vec<Tail> {
-        self.ranges
+impl SequenceState {
+    /// Tentative rows following this accepted state, every one of which
+    /// commits ([`OwnedSuccessorAdvance`]). Admits backed slabs for `count`
+    /// rows and reserves them until attached to this state or dropped.
+    pub fn successor(&self, count: usize) -> Result<OwnedSuccessorAdvance, Error> {
+        if self.snapshot.tape_rows() != 0 {
+            return Err(Error::from(
+                "a successor follows an accepted state without tape rows",
+            ));
+        }
+        let store = &self.snapshot.store;
+        let history = store.history_planes()?;
+        let recurrent = store.recurrent_arenas();
+        let predecessor = Predecessor::of_state(self, &history, &recurrent);
+        follow_one(predecessor, count, 0, None)
+    }
+}
+
+impl<'a> Predecessor<'a> {
+    /// The predecessor formed directly from an accepted [`SequenceState`]
+    /// (zero in-flight committed rows, no front rows).
+    fn of_state(
+        state: &'a SequenceState,
+        history: &'a [PlaneBuffer],
+        recurrent: &'a Rc<[Tensor]>,
+    ) -> Self {
+        let store = &state.snapshot.store;
+        let end = state.snapshot.position;
+        let floor = state.snapshot.history_start;
+        let domains = store
+            .domains
             .iter()
-            .zip(&self.live)
-            .map(|(ranges, &history)| Tail {
-                end: ranges.last().map(|(start, count)| start + count),
-                history: Some(history),
+            .zip(&state.snapshot.domains)
+            .map(|(store_domain, domain)| {
+                let retained = store_domain.history_start(end, floor).max(domain.start);
+                let ranges = ranges_from(&domain.claims.ranges(), domain.start, retained);
+                DomainPredecessor {
+                    start: retained,
+                    ranges,
+                    front: Claims::new(&store_domain.arena, Vec::new()),
+                    live: domain.claims.id,
+                }
+            })
+            .collect();
+        Self {
+            store,
+            end,
+            bank: state.snapshot.bank_index(),
+            floor,
+            domains,
+            history,
+            recurrent,
+        }
+    }
+
+    /// The predecessor an advance from `position` makes of its first
+    /// `committed` rows, read from each domain's accepted `(start, ranges,
+    /// claims, live)` above trim `floor` and publishing `bank`. Each
+    /// domain's history is its accepted `ranges` (from `start`) followed by
+    /// the predecessor's committed rows, less the rows the domain no longer
+    /// references at `position + committed` (exactly what committing trims).
+    #[allow(clippy::too_many_arguments)]
+    fn of<'d>(
+        store: &'a Rc<StateStore>,
+        position: usize,
+        committed: usize,
+        floor: usize,
+        bank: usize,
+        history: &'a [PlaneBuffer],
+        recurrent: &'a Rc<[Tensor]>,
+        domains: impl IntoIterator<Item = (usize, Vec<(usize, usize)>, &'d Claims, u64)>,
+    ) -> Self {
+        let end = position + committed;
+        let domains = store
+            .domains
+            .iter()
+            .zip(domains)
+            .map(|(store_domain, (start, mut ranges, claims, live))| {
+                // A reference of its own on every row, the committed rows'
+                // dropped again with `kept`.
+                let mut kept = claims.clone();
+                let front = kept.split_off(store_domain.kind.advance_rows(position, committed));
+                append_ranges(&mut ranges, kept.ranges(), store_domain.slab_rows);
+                let retained = store_domain.history_start(end, floor).max(start);
+                let ranges = ranges_from(&ranges, start, retained);
+                DomainPredecessor {
+                    start: retained,
+                    ranges,
+                    front,
+                    live,
+                }
+            })
+            .collect();
+        Self {
+            store,
+            end,
+            bank,
+            floor,
+            domains,
+            history,
+            recurrent,
+        }
+    }
+
+    /// Per domain, where its successor's own rows grow, as the committed
+    /// state would once its front rows' rows are taken over: after them,
+    /// else after the history's last row, extending the live history.
+    fn tails(&self) -> Vec<Tail> {
+        self.domains
+            .iter()
+            .map(|domain| {
+                match domain
+                    .front
+                    .end()
+                    .or_else(|| domain.ranges.last().map(|(start, count)| start + count))
+                {
+                    Some(end) => Tail::Extending {
+                        end,
+                        history: domain.live,
+                    },
+                    None => Tail::New,
+                }
+            })
+            .collect()
+    }
+
+    /// Fit the front rows' rows to a successor of `count` rows: it takes
+    /// over only those its own rows reach, and its references on the rest
+    /// drop (the running predecessor keeps its own), so a successor
+    /// shallower than its predecessor's front costs nothing more.
+    fn fit(&mut self, count: usize) {
+        for (store_domain, domain) in self.store.domains.iter().zip(&mut self.domains) {
+            let reached = store_domain.kind.advance_rows(self.end, count);
+            if domain.front.rows() > reached {
+                drop(domain.front.split_off(reached));
+            }
+        }
+    }
+
+    /// Per domain, the rows a successor of `count` rows reserves beyond the
+    /// front rows' rows it takes over, fitted to it ([`Self::fit`]).
+    fn counts(&self, count: usize) -> Vec<usize> {
+        self.store
+            .domains
+            .iter()
+            .zip(&self.domains)
+            .map(|(store_domain, domain)| {
+                store_domain
+                    .kind
+                    .advance_rows(self.end, count)
+                    .checked_sub(domain.front.rows())
+                    .expect("invariant violated: a fitted successor takes over more front rows than it reaches")
             })
             .collect()
     }
 }
 
-/// The successors of one queued step, each of `count` rows following its
-/// slot's predecessor and writing `writes`, or a fresh successor bank. The
-/// step's demands are admitted together before any row is reserved, as
-/// provisioning admits a step's ([`StateStore::admit`]), so each successor
-/// takes exactly the pages its step takes provisioned alone once its
-/// predecessors commit.
-fn follow(
-    slots: Vec<(Predecessor<'_>, usize, Option<BankHandle>)>,
+/// The successors of one queued step, each of `committed` committed rows and
+/// `front` front rows following its slot's predecessor and writing `writes`,
+/// or a fresh successor bank. The step's demands are admitted together
+/// before any row is reserved, as provisioning admits a step's
+/// ([`StateStore::admit`]), so each successor takes exactly the pages its
+/// step takes provisioned alone once its predecessors commit.
+pub(super) fn follow(
+    mut slots: Vec<(Predecessor<'_>, usize, usize, Option<BankHandle>)>,
 ) -> Result<Vec<OwnedSuccessorAdvance>, Error> {
+    let mut counts = Vec::with_capacity(slots.len());
+    for (predecessor, committed, front, _) in &mut slots {
+        let count = committed
+            .checked_add(*front)
+            .ok_or(LayoutError::ArithmeticOverflow("successor row count"))?;
+        if *committed == 0
+            || count > predecessor.store.context_capacity.saturating_sub(predecessor.end)
+        {
+            return Err(Error::from("successor advance exceeds context capacity"));
+        }
+        predecessor.fit(count);
+        counts.push(count);
+    }
     let Some((first, ..)) = slots.first() else {
         return Ok(Vec::new());
     };
@@ -811,8 +1007,9 @@ fn follow(
     }
     let demands = slots
         .iter()
-        .flat_map(|(predecessor, count, _)| {
-            store.demands(&predecessor.tails(), predecessor.end, *count)
+        .zip(&counts)
+        .flat_map(|((predecessor, ..), &count)| {
+            store.demands(&predecessor.tails(), &predecessor.counts(count))
         })
         .collect::<Vec<_>>();
     let admission = Rc::new(Admission {
@@ -822,8 +1019,9 @@ fn follow(
     });
     slots
         .into_iter()
-        .map(|(predecessor, count, writes)| {
-            OwnedSuccessorAdvance::reserve(predecessor, count, writes, &admission)
+        .zip(counts)
+        .map(|((predecessor, committed, _, writes), count)| {
+            OwnedSuccessorAdvance::reserve(predecessor, committed, count, writes, &admission)
         })
         .collect()
 }
@@ -832,10 +1030,11 @@ fn follow(
 /// successor bank.
 fn follow_one(
     predecessor: Predecessor<'_>,
-    count: usize,
+    committed: usize,
+    front: usize,
     writes: Option<BankHandle>,
 ) -> Result<OwnedSuccessorAdvance, Error> {
-    Ok(follow(vec![(predecessor, count, writes)])?
+    Ok(follow(vec![(predecessor, committed, front, writes)])?
         .pop()
         .expect("one successor follows each predecessor"))
 }
@@ -859,30 +1058,45 @@ impl Drop for Admission {
     }
 }
 
+/// Per-domain history and tentative row claims of a queued successor advance.
+struct DomainSuccessor {
+    /// First logical position of the history once the predecessor commits.
+    start: usize,
+    /// Rows of the history once the predecessor commits.
+    ranges: Vec<(usize, usize)>,
+    /// This successor's tentative rows (inherited front rows plus newly
+    /// reserved rows), in logical order.
+    claims: Claims,
+    /// The live history (its arena entry) its rows extend.
+    live: u64,
+}
+
 /// Tentative rows that follow an in-flight advance (or successor) before it
 /// is reconciled, so the next step can be submitted while the previous one
-/// executes. It reads the predecessor's published bank and history and
-/// writes only its own rows and bank; its source state is the predecessor's
+/// executes. It reads the version the predecessor publishes once its
+/// committed rows commit and that history, and writes only its own rows and
+/// bank: rows it reserved, after the predecessor's front rows' rows, which
+/// it takes over (each written anew at the same position, so it grows in
+/// place as the next pass would). Its source state is the predecessor's
 /// committed state, joined by [`OwnedSuccessorAdvance::attach`] once the
-/// predecessor committed every row. Dropping it releases its rows and bank.
-/// Its captured bindings pin slab placement until it drops.
+/// predecessor committed its committed rows. Its own rows are `committed`
+/// rows that commit, then front rows that never do. Dropping it releases
+/// its rows and bank. Its captured bindings pin slab placement until it
+/// drops.
 pub struct OwnedSuccessorAdvance {
     store: Rc<StateStore>,
     position: usize,
     previous_bank: usize,
-    previous_tape: usize,
     floor: usize,
-    starts: Vec<usize>,
-    ranges: Vec<Vec<(usize, usize)>>,
+    domains: Vec<DomainSuccessor>,
     count: usize,
-    claims: Vec<Claims>,
+    committed: usize,
     following: BankHandle,
     history: Vec<PlaneBuffer>,
     recurrent: Rc<[Tensor]>,
+    /// Per domain, the advance's reserved row indices in logical order,
+    /// stored contiguously to back [`OwnedAdvanceBindings::destinations`].
     destinations: Vec<Vec<usize>>,
-    transaction: Transaction,
-    /// Per domain, the live history (its arena entry) its rows extend.
-    live: Vec<u64>,
     /// Dropped last, after the rows it may return to reserve.
     admission: Rc<Admission>,
 }
@@ -890,69 +1104,79 @@ pub struct OwnedSuccessorAdvance {
 impl OwnedSuccessorAdvance {
     fn reserve(
         predecessor: Predecessor<'_>,
+        committed: usize,
         count: usize,
         writes: Option<BankHandle>,
         admission: &Rc<Admission>,
     ) -> Result<Self, Error> {
         let store = predecessor.store;
-        if count == 0 || count > store.context_capacity.saturating_sub(predecessor.end) {
-            return Err(Error::from("successor advance exceeds context capacity"));
-        }
-        let claims = store.reserve(&predecessor.tails(), predecessor.end, count)?;
+        let reserved = store.reserve_rows(&predecessor.tails(), &predecessor.counts(count))?;
         let following = match writes {
             Some(bank) => bank,
             None => store.successor_bank()?,
         };
-        let destinations = destinations(&claims);
-        let mut transaction = store.begin_transaction();
-        transaction.track(&claims, &following);
+        let Predecessor {
+            end,
+            bank,
+            floor,
+            domains,
+            history,
+            recurrent,
+            ..
+        } = predecessor;
+        let domains: Vec<DomainSuccessor> = domains
+            .into_iter()
+            .zip(reserved)
+            .map(|(domain, reserved)| {
+                let mut claims = domain.front;
+                claims.append(reserved);
+                DomainSuccessor {
+                    start: domain.start,
+                    ranges: domain.ranges,
+                    claims,
+                    live: domain.live,
+                }
+            })
+            .collect();
+        let destinations = domains
+            .iter()
+            .map(|domain| domain_destinations(&domain.claims))
+            .collect();
         Ok(Self {
             store: store.clone(),
-            position: predecessor.end,
-            previous_bank: predecessor.bank,
-            previous_tape: predecessor.tape,
-            floor: predecessor.floor,
-            starts: predecessor.starts,
-            ranges: predecessor.ranges,
+            position: end,
+            previous_bank: bank,
+            floor,
+            domains,
             count,
-            claims,
+            committed,
             following,
-            history: predecessor.history.to_vec(),
-            recurrent: predecessor.recurrent.clone(),
+            history: history.to_vec(),
+            recurrent: recurrent.clone(),
             destinations,
-            transaction,
-            live: predecessor.live,
             admission: admission.clone(),
         })
     }
 
-    /// Tentative rows following this successor's rows.
+    /// Tentative rows following this successor's committed rows, every one
+    /// of which commits.
     pub fn successor(&self, count: usize) -> Result<OwnedSuccessorAdvance, Error> {
-        follow_one(self.predecessor(), count, None)
+        follow_one(self.predecessor(), count, 0, None)
     }
 
-    fn predecessor(&self) -> Predecessor<'_> {
-        let end = self.position + self.count;
-        let (starts, ranges) = following_history(
+    pub(super) fn predecessor(&self) -> Predecessor<'_> {
+        Predecessor::of(
             &self.store,
+            self.position,
+            self.committed,
             self.floor,
-            &self.starts,
-            self.ranges.clone(),
-            &self.claims,
-            end,
-        );
-        Predecessor {
-            store: &self.store,
-            end,
-            bank: self.following.index(),
-            tape: 0,
-            floor: self.floor,
-            starts,
-            ranges,
-            history: &self.history,
-            recurrent: &self.recurrent,
-            live: self.live.clone(),
-        }
+            self.following.index(),
+            &self.history,
+            &self.recurrent,
+            self.domains
+                .iter()
+                .map(|domain| (domain.start, domain.ranges.clone(), &domain.claims, domain.live)),
+        )
     }
 
     pub fn position(&self) -> usize {
@@ -970,28 +1194,36 @@ impl OwnedSuccessorAdvance {
     /// The rows the successor reads in a domain once its predecessor
     /// commits, from position [`OwnedSuccessorAdvance::history_start`].
     pub fn history_ranges(&self, domain: HistoryDomainId) -> Vec<(usize, usize)> {
-        self.ranges[domain.0].clone()
+        self.domains[domain.0].ranges.clone()
     }
     pub fn domain_ranges(&self) -> Vec<Vec<(usize, usize)>> {
-        self.ranges.clone()
+        self.domains.iter().map(|domain| domain.ranges.clone()).collect()
     }
     pub fn history_start(&self, domain: HistoryDomainId) -> usize {
-        self.starts[domain.0]
+        self.domains[domain.0].start
     }
     pub fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)> {
-        ranges_from(&self.ranges[domain.0], self.starts[domain.0], from)
+        let domain = &self.domains[domain.0];
+        ranges_from(&domain.ranges, domain.start, from)
+    }
+    pub fn domain_span_count(&self, domain: HistoryDomainId) -> usize {
+        self.domains[domain.0].ranges.len()
     }
     pub fn span_count(&self) -> usize {
-        self.ranges.iter().map(Vec::len).max().unwrap_or(0)
+        self.domains
+            .iter()
+            .map(|domain| domain.ranges.len())
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn bindings(&self) -> OwnedAdvanceBindings<'_> {
         OwnedAdvanceBindings {
             recurrent: &self.recurrent,
             previous_bank: self.previous_bank,
-            previous_tape: self.previous_tape,
+            previous_tape: 0,
             following_bank: self.following.index(),
-            stop: self.count,
+            stop: self.committed,
             history: &self.history,
             destinations: &self.destinations,
         }
@@ -1002,11 +1234,18 @@ impl OwnedSuccessorAdvance {
     /// state the predecessor published (position, version and history).
     pub fn attach(self, state: SequenceState) -> Result<OwnedStateAdvance, (SequenceState, Error)> {
         if !state.belongs_to(&self.store)
-            || state.position != self.position
-            || state.bank.index() != self.previous_bank
-            || state.tape != self.previous_tape
-            || state.starts != self.starts
-            || state.domain_ranges() != self.ranges
+            || state.position() != self.position
+            || state.bank_index() != self.previous_bank
+            || state.tape_rows() != 0
+            || state.snapshot.domains.len() != self.domains.len()
+            || state
+                .snapshot
+                .domains
+                .iter()
+                .zip(&self.domains)
+                .any(|(actual, expected)| {
+                    actual.start != expected.start || actual.claims.ranges() != expected.ranges
+                })
         {
             return Err((
                 state,
@@ -1017,25 +1256,25 @@ impl OwnedSuccessorAdvance {
         self.admission.kept.set(true);
         let Self {
             count,
-            claims,
+            committed,
+            domains,
             following,
             history,
             recurrent,
             destinations,
-            mut transaction,
             ..
         } = self;
-        transaction.track(&state.claims, &state.bank);
+        let claims = domains.into_iter().map(|domain| domain.claims).collect();
         Ok(OwnedStateAdvance {
             state,
             count,
-            committed: count,
+            committed,
+            acceptable: committed,
             claims,
             following,
             history,
             recurrent,
             destinations,
-            _transaction: transaction,
         })
     }
 }
@@ -1051,7 +1290,7 @@ impl OwnedSuccessorAdvance {
 /// joins an accepted state of its own, and the chain commits whole
 /// ([`OwnedChainAdvance`]).
 pub struct OwnedChainedAdvance {
-    advance: OwnedSuccessorAdvance,
+    pub(super) advance: OwnedSuccessorAdvance,
     /// The bank it reads, which the chunk after it writes.
     reads: BankHandle,
 }
@@ -1087,7 +1326,7 @@ struct Link<'a> {
 fn chain(links: Vec<Link<'_>>) -> Result<Vec<OwnedChainedAdvance>, Error> {
     let (slots, reads): (Vec<_>, Vec<_>) = links
         .into_iter()
-        .map(|link| ((link.predecessor, link.count, link.writes), link.reads))
+        .map(|link| ((link.predecessor, link.count, 0, link.writes), link.reads))
         .unzip();
     Ok(follow(slots)?
         .into_iter()
@@ -1126,9 +1365,11 @@ impl OwnedChainAdvance {
 
     /// The position after the last joined chunk.
     pub fn end(&self) -> usize {
-        self.chunks.last().map_or(self.first.state.position + self.first.count, |chunk| {
-            chunk.advance.position + chunk.advance.count
-        })
+        self.chunks
+            .last()
+            .map_or(self.first.state.position() + self.first.count, |chunk| {
+                chunk.advance.position + chunk.advance.count
+            })
     }
 
     /// Join the chunk chained behind the last one joined; any other is
@@ -1141,7 +1382,7 @@ impl OwnedChainAdvance {
             .chunks
             .last()
             .map_or(&self.first.following, |last| &last.advance.following);
-        if !Rc::ptr_eq(&chunk.advance.store, &self.first.state.store)
+        if !Rc::ptr_eq(&chunk.advance.store, &self.first.state.snapshot.store)
             || chunk.advance.position != self.end()
             || chunk.advance.previous_bank != bank.index()
         {
@@ -1161,8 +1402,8 @@ impl OwnedChainAdvance {
             mut following,
             ..
         } = first;
-        let store = state.store.clone();
-        keep_accepted(&store, &mut claims, state.position, count);
+        let store = state.snapshot.store.clone();
+        keep_accepted(&store, &mut claims, state.snapshot.position, count);
         let mut rows = count;
         for chunk in chunks {
             // Its step ran: what it admitted stays admitted.
@@ -1170,13 +1411,19 @@ impl OwnedChainAdvance {
             let OwnedSuccessorAdvance {
                 position,
                 count,
-                claims: mut chunk_claims,
+                domains,
                 following: written,
                 ..
             } = chunk.advance;
-            keep_accepted(&store, &mut chunk_claims, position, count);
-            for (history, chunk_claims) in claims.iter_mut().zip(chunk_claims) {
-                history.append(chunk_claims);
+            for ((history, store_domain), mut domain) in
+                claims.iter_mut().zip(&store.domains).zip(domains)
+            {
+                drop(
+                    domain
+                        .claims
+                        .split_off(store_domain.kind.advance_rows(position, count)),
+                );
+                history.append(domain.claims);
             }
             rows += count;
             following = written;
@@ -1219,6 +1466,7 @@ impl TentativeAdvance {
         }
     }
 
+
     pub fn belongs_to(&self, store: &Rc<StateStore>) -> bool {
         match self {
             Self::Accepted(advance) => advance.belongs_to(store),
@@ -1259,6 +1507,15 @@ impl TentativeAdvance {
         }
     }
 
+    /// The spans of `domain`'s history.
+    pub fn domain_span_count(&self, domain: HistoryDomainId) -> usize {
+        match self {
+            Self::Accepted(advance) => advance.domain_span_count(domain),
+            Self::Successor(advance) => advance.domain_span_count(domain),
+            Self::Chained(chunk) => chunk.advance.domain_span_count(domain),
+        }
+    }
+
     /// The most spans any domain's history has.
     pub fn span_count(&self) -> usize {
         match self {
@@ -1277,19 +1534,20 @@ impl TentativeAdvance {
     }
 
     pub fn successor(&self, count: usize) -> Result<OwnedSuccessorAdvance, Error> {
-        follow_one(self.predecessor()?, count, None)
+        follow_one(self.predecessor()?, count, 0, None)
     }
 
-    /// The successors of one queued step: per slot, `count` rows following
-    /// its advance, admitted and placed as the step would be provisioned
-    /// and placed alone once these advances commit.
+    /// The successors of one queued step: per slot, `committed` committed
+    /// rows then `front` front rows following its advance's committed rows,
+    /// admitted and placed as the step would be provisioned and placed
+    /// alone once those commit.
     pub fn successors<'a>(
-        slots: impl IntoIterator<Item = (&'a TentativeAdvance, usize)>,
+        slots: impl IntoIterator<Item = (&'a TentativeAdvance, usize, usize)>,
     ) -> Result<Vec<OwnedSuccessorAdvance>, Error> {
         follow(
             slots
                 .into_iter()
-                .map(|(advance, count)| Ok((advance.predecessor()?, count, None)))
+                .map(|(advance, committed, front)| Ok((advance.predecessor()?, committed, front, None)))
                 .collect::<Result<_, Error>>()?,
         )
     }
@@ -1316,9 +1574,9 @@ impl TentativeAdvance {
 
     /// What a successor follows. A chained chunk's published state is
     /// overwritten while its chain runs: only its chain follows it.
-    fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
+    pub(super) fn predecessor(&self) -> Result<Predecessor<'_>, Error> {
         match self {
-            Self::Accepted(advance) => Ok(advance.predecessor()),
+            Self::Accepted(advance) => advance.predecessor(),
             Self::Successor(advance) => Ok(advance.predecessor()),
             Self::Chained(_) => Err(Error::from("only its chain follows a chained chunk")),
         }
@@ -1335,40 +1593,40 @@ mod tests {
     use super::*;
     use crate::{
         BankCapacity, CodecSpec, ComponentDescriptor, ComponentSpec, HistoryDomainLayout,
-        HistoryDomainPlan, LayerRef, StateStore, StoreBindings,
+        HistoryDomainPlan, LayerRef, OwnDevice, StoreBindings,
     };
-    use seismic::{BackendName, DType, Device};
+    use seismic::DType;
 
     const TOKEN: HistoryDomainId = HistoryDomainId(0);
 
     /// A store of one Token domain, as Qwen's stores are.
     fn token_store(
-        device: Rc<Device>,
+        device: &OwnDevice,
         context: usize,
         rows: usize,
         components: Vec<ComponentDescriptor>,
         specs: Vec<ComponentSpec>,
         banks: BankCapacity,
     ) -> Result<StoreBindings, Error> {
-        StateStore::new(
-            device,
-            context,
-            context,
-            vec![HistoryDomainPlan {
-                layout: HistoryDomainLayout::Token { components },
-                logical_rows: rows,
-            }],
-            specs,
-            banks,
-        )
-        .map(|(_, bindings)| bindings)
+        device
+            .store(
+                context,
+                context,
+                vec![HistoryDomainPlan {
+                    layout: HistoryDomainLayout::Token { components },
+                    logical_rows: rows,
+                }],
+                specs,
+                banks,
+            )
+            .map(|(_, bindings)| bindings)
     }
 
     #[test]
     fn abort_recovers_source_and_releases_tentative_capacity() {
-        let device = cpu_device();
+        let device = OwnDevice::cpu();
         let store = token_store(
-            Rc::new(device),
+            &device,
             4,
             4,
             vec![ComponentDescriptor::new(
@@ -1389,9 +1647,7 @@ mod tests {
         let advance = OwnedStateAdvance::begin(state, 2).ok().unwrap();
         assert_eq!(advance.bindings().destinations[0].len(), 2);
         assert_eq!(store.occupied_rows(TOKEN), 2);
-        let in_flight = store.holding_census(&[], &[], &[]).unwrap();
-        assert_eq!(in_flight.in_flight, 2 * store.history_row_bytes(TOKEN));
-        assert_eq!(in_flight.total(), store.committed_bytes());
+        assert_eq!(store.referenced_bytes(), 2 * store.history_row_bytes(TOKEN));
         let state = advance.abort();
         assert_eq!(state.position(), 0);
         assert_eq!(store.occupied_rows(TOKEN), 0);
@@ -1404,36 +1660,19 @@ mod tests {
         assert_eq!(store.occupied_rows(TOKEN), 2);
         let retained = state.checkpoint();
         let advance = OwnedStateAdvance::begin(state, 1).ok().unwrap();
-        let during = store
-            .holding_census(&[], &[crate::Holder::Checkpoint(&retained)], &[])
-            .unwrap();
-        assert_eq!(during.in_flight, 3 * store.history_row_bytes(TOKEN));
-        assert_eq!(during.retained, 0);
-        assert_eq!(during.total(), store.committed_bytes());
+        // The checkpoint shares the committed rows; the advance adds one.
+        assert_eq!(store.referenced_bytes(), 3 * store.history_row_bytes(TOKEN));
         let state = advance.abort();
-        let after = store
-            .holding_census(
-                &[crate::Holder::State(&state)],
-                &[crate::Holder::Checkpoint(&retained)],
-                &[],
-            )
-            .unwrap();
-        assert_eq!(after.in_flight, 0);
-        assert_eq!(after.live, 2 * store.history_row_bytes(TOKEN));
-        let flight = crate::InFlightState::new(state);
-        let held = store
-            .holding_census(&[], &[crate::Holder::Checkpoint(&retained)], &[])
-            .unwrap();
-        assert_eq!(held.in_flight, 2 * store.history_row_bytes(TOKEN));
-        let state = flight.into_state();
         assert_eq!(state.position(), 2);
+        assert_eq!(store.referenced_bytes(), 2 * store.history_row_bytes(TOKEN));
+        drop(retained);
     }
 
     #[test]
     fn successors_follow_in_flight_advances_and_attach_to_their_commits() {
-        let device = cpu_device();
+        let device = OwnDevice::cpu();
         let store = token_store(
-            Rc::new(device),
+            &device,
             8,
             8,
             vec![ComponentDescriptor::new(
@@ -1483,9 +1722,7 @@ mod tests {
             [second.bindings().destinations[0][0] + 1]
         );
         assert_eq!(store.occupied_rows(TOKEN), 4);
-        let submitted = store.holding_census(&[], &[], &[]).unwrap();
-        assert_eq!(submitted.in_flight, 4 * store.history_row_bytes(TOKEN));
-        assert_eq!(submitted.total(), store.committed_bytes());
+        assert_eq!(store.referenced_bytes(), 4 * store.history_row_bytes(TOKEN));
 
         let OwnedAdvanceResolution::Committed(state) = first.commit_all().ok().unwrap() else {
             panic!("full accepted prefix must commit");
@@ -1511,10 +1748,9 @@ mod tests {
 
     #[test]
     fn codec_conversion_reserves_and_publishes_only_after_completion() {
-        let device = cpu_device();
-        let device = Rc::new(device);
+        let device = OwnDevice::cpu();
         let source_store = token_store(
-            device.clone(),
+            &device,
             4,
             4,
             vec![ComponentDescriptor::new(
@@ -1532,7 +1768,7 @@ mod tests {
         )
         .unwrap();
         let destination_store = token_store(
-            device,
+            &device,
             4,
             4,
             vec![ComponentDescriptor::new(
@@ -1556,7 +1792,7 @@ mod tests {
             panic!("source rows must commit");
         };
         let destination = destination_store.create().unwrap();
-        let conversion = OwnedCodecAdvance::begin(source, destination).ok().unwrap();
+        let conversion = OwnedCodecAdvance::begin(source, destination).unwrap_or_else(|(_, _, error)| panic!("the conversion begins: {error}"));
         assert_eq!(conversion.rows(), 2);
         assert_eq!(conversion.source_codec(), KvCodec::Dense);
         assert_eq!(conversion.destination_codec(), KvCodec::AffineK8V4);
@@ -1564,26 +1800,19 @@ mod tests {
         // Codes and coefficient planes per vector kind.
         assert_eq!(conversion.bindings().destination_history.len(), 4);
         assert_eq!(destination_store.occupied_rows(TOKEN), 2);
-        let source_flight = source_store.holding_census(&[], &[], &[]).unwrap();
-        let destination_flight = destination_store.holding_census(&[], &[], &[]).unwrap();
         assert_eq!(
-            source_flight.in_flight,
+            source_store.referenced_bytes(),
             2 * source_store.history_row_bytes(TOKEN)
         );
         assert_eq!(
-            destination_flight.in_flight,
+            destination_store.referenced_bytes(),
             2 * destination_store.history_row_bytes(TOKEN)
-        );
-        assert_eq!(source_flight.total(), source_store.committed_bytes());
-        assert_eq!(
-            destination_flight.total(),
-            destination_store.committed_bytes()
         );
         let (source, destination) = conversion.abort();
         assert_eq!(source.position(), 2);
         assert_eq!(destination.position(), 0);
         assert_eq!(destination_store.occupied_rows(TOKEN), 0);
-        let conversion = OwnedCodecAdvance::begin(source, destination).ok().unwrap();
+        let conversion = OwnedCodecAdvance::begin(source, destination).unwrap_or_else(|(_, _, error)| panic!("the conversion begins: {error}"));
         let destination = conversion.commit();
         assert_eq!(destination.position(), 2);
         assert_eq!(
@@ -1597,16 +1826,9 @@ mod tests {
         assert_eq!(destination_store.occupied_rows(TOKEN), 2);
     }
 
-    fn cpu_device() -> Device {
-        seismic::Devices::discover(&[])
-            .expect("devices are discovered")
-            .open_backend(BackendName::Cpu)
-            .expect("the CPU backend opens")
-    }
-
     fn recurrent_store(context: usize, in_flight: usize) -> StoreBindings {
         token_store(
-            Rc::new(cpu_device()),
+            &OwnDevice::cpu(),
             context,
             context,
             vec![ComponentDescriptor::new(
@@ -1636,16 +1858,15 @@ mod tests {
     fn speculative_prefixes_commit_as_tape_versions() {
         let store = recurrent_store(8, 2);
         let state = store.create().unwrap();
-        let advance = OwnedStateAdvance::begin_speculative(state, 4, 1)
+        let advance = OwnedStateAdvance::begin_rows(state, 1, 3, 0)
             .ok()
             .unwrap();
         let bank_bytes = store.allocation_trace().unwrap().recurrent_bank_bytes;
-        let first_census = store.holding_census(&[], &[], &[]).unwrap();
         assert_eq!(
-            first_census.in_flight,
+            store.referenced_bytes(),
             4 * store.history_row_bytes(TOKEN) + bank_bytes
         );
-        assert_eq!(first_census.model_seed, bank_bytes);
+        assert_eq!(store.occupied_bytes() - store.referenced_bytes(), bank_bytes, "the model's seed bank");
         let bindings = advance.bindings();
         assert_eq!((bindings.stop, bindings.previous_tape), (1, 0));
         let following = bindings.following_bank;
@@ -1663,12 +1884,9 @@ mod tests {
         assert_eq!(checkpoint.tape_rows(), 2);
         assert_eq!(checkpoint.fork().tape_rows(), 2);
         let advance = OwnedStateAdvance::begin(state, 1).ok().unwrap();
-        let shared_census = store
-            .holding_census(&[], &[crate::Holder::Checkpoint(&checkpoint)], &[])
-            .unwrap();
-        assert_eq!(shared_census.retained, 0);
+        // The checkpoint shares the advance's source rows and bank, counted once.
         assert_eq!(
-            shared_census.in_flight,
+            store.referenced_bytes(),
             4 * store.history_row_bytes(TOKEN) + 2 * bank_bytes
         );
         let bindings = advance.bindings();
@@ -1686,20 +1904,100 @@ mod tests {
         assert_eq!((state.position(), state.tape_rows()), (4, 0));
 
         // A prefix ending before the published state has no version.
-        let advance = OwnedStateAdvance::begin_speculative(state, 3, 2)
+        let advance = OwnedStateAdvance::begin_rows(state, 2, 1, 0)
             .ok()
             .unwrap();
         let (state, _) = advance.commit(1).err().unwrap();
         assert_eq!((state.position(), state.tape_rows()), (4, 0));
         assert_eq!(store.occupied_rows(TOKEN), 4);
-        let advance = OwnedStateAdvance::begin_speculative(state, 3, 2)
+        let advance = OwnedStateAdvance::begin_rows(state, 2, 1, 0)
             .ok()
             .unwrap();
         let OwnedAdvanceResolution::Aborted(state) = advance.commit(0).ok().unwrap() else {
             panic!("an empty prefix aborts");
         };
         assert_eq!(state.position(), 4);
-        assert!(OwnedStateAdvance::begin_speculative(state, 2, 0).is_err());
+        // A paired pass commits its exact row, never its front row.
+        let advance = OwnedStateAdvance::begin_rows(state, 1, 0, 1).ok().unwrap();
+        let (state, _) = advance.commit(2).err().unwrap();
+        assert_eq!((state.position(), state.tape_rows()), (4, 0));
+        // Every advance commits a row: a front row alone, or acceptable
+        // rows with no committed row before them, has none.
+        let (state, _) = OwnedStateAdvance::begin_rows(state, 0, 0, 1).err().unwrap();
+        let (state, _) = OwnedStateAdvance::begin_rows(state, 0, 1, 1).err().unwrap();
+        assert!(OwnedStateAdvance::begin_rows(state, 0, 0, 0).is_err());
+    }
+
+    /// The successor of a paired pass, queued while the pass runs, follows
+    /// what the pass publishes once its exact row commits: it reads the
+    /// successor bank at tape 0, and its exact row takes over the front
+    /// row's row, written anew at that position, so its rows run on in
+    /// place as the next pass's would once the pass commits. It attaches
+    /// to that commit, itself a paired pass, publishing after its exact
+    /// row and committing it alone. An advance whose acceptable rows its
+    /// reconciliation decides has no successor.
+    #[test]
+    fn a_paired_pass_is_followed_from_its_exact_row() {
+        let store = recurrent_store(8, 3);
+        let first = OwnedStateAdvance::begin_rows(store.create().unwrap(), 1, 0, 1).ok().unwrap();
+        let rows = first.bindings().destinations[0].clone();
+        let pass = TentativeAdvance::Accepted(first);
+        let [next]: [OwnedSuccessorAdvance; 1] =
+            TentativeAdvance::successors([(&pass, 1, 1)]).unwrap().try_into().ok().unwrap();
+        let TentativeAdvance::Accepted(first) = pass else { unreachable!() };
+        assert_eq!(next.position(), 1);
+        let bindings = next.bindings();
+        assert_eq!(
+            (bindings.previous_bank, bindings.previous_tape, bindings.stop),
+            (first.bindings().following_bank, 0, 1)
+        );
+        assert_eq!(bindings.destinations[0], [rows[1], rows[1] + 1], "the front row's row, then the next in place");
+        assert_eq!(next.history_ranges(TOKEN), [(rows[0], 1)]);
+        assert_eq!(store.occupied_rows(TOKEN), 3);
+
+        let OwnedAdvanceResolution::Committed(state) = first.commit(1).ok().unwrap() else {
+            panic!("the exact row commits");
+        };
+        // The front row's row stays the successor's.
+        assert_eq!(store.occupied_rows(TOKEN), 3);
+        let next = next.attach(state).ok().unwrap();
+        assert_eq!(next.bindings().stop, 1);
+        let OwnedAdvanceResolution::Committed(state) = next.commit(1).ok().unwrap() else {
+            panic!("the exact row commits");
+        };
+        assert_eq!((state.position(), state.tape_rows(), store.occupied_rows(TOKEN)), (2, 0, 2));
+
+        let verification = OwnedStateAdvance::begin_rows(state, 1, 1, 0).ok().unwrap();
+        assert!(verification.successor(1).is_err());
+    }
+
+    /// A successor shallower than its predecessor's front (depth 0 queued
+    /// behind depth 2) takes over only the front rows' rows its own rows
+    /// reach and drops its references on the rest, which the running pass
+    /// keeps: getting shallower costs nothing, and they free as the pass
+    /// commits.
+    #[test]
+    fn a_shallower_successor_takes_over_only_the_front_rows_it_reaches() {
+        let store = recurrent_store(8, 3);
+        let first = OwnedStateAdvance::begin_rows(store.create().unwrap(), 1, 0, 2).ok().unwrap();
+        let rows = first.bindings().destinations[0].clone();
+        let pass = TentativeAdvance::Accepted(first);
+        let [next]: [OwnedSuccessorAdvance; 1] =
+            TentativeAdvance::successors([(&pass, 1, 0)]).unwrap().try_into().ok().unwrap();
+        let TentativeAdvance::Accepted(first) = pass else { unreachable!() };
+        assert_eq!(next.position(), 1);
+        assert_eq!(next.bindings().destinations[0], [rows[1]], "the first front row's row, written anew");
+        assert_eq!(store.occupied_rows(TOKEN), 3, "the pass keeps its every row; the successor reserves none");
+
+        let OwnedAdvanceResolution::Committed(state) = first.commit(1).ok().unwrap() else {
+            panic!("the exact row commits");
+        };
+        assert_eq!(store.occupied_rows(TOKEN), 2, "the dropped front row's row frees with the pass");
+        let next = next.attach(state).ok().unwrap();
+        let OwnedAdvanceResolution::Committed(state) = next.commit(1).ok().unwrap() else {
+            panic!("the exact row commits");
+        };
+        assert_eq!((state.position(), store.occupied_rows(TOKEN)), (2, 2));
     }
 
     /// A chain of four chunks runs on two successor banks, alternating
@@ -1738,7 +2036,7 @@ mod tests {
         };
 
         let mut chain = OwnedChainAdvance::begin(first).ok().unwrap();
-        let (third, _) = chain.join(third).err().expect("a chunk out of order");
+        let (third, _) = chain.join(third).expect_err("a chunk out of order");
         chain.join(second).ok().unwrap();
         chain.join(third).ok().unwrap();
         chain.join(fourth).ok().unwrap();
@@ -1758,50 +2056,68 @@ mod tests {
         let state = chain.abort();
         assert_eq!((state.position(), state.bank_index()), (4, other));
         assert_eq!(store.occupied_rows(TOKEN), 4);
-        let speculative = OwnedStateAdvance::begin_speculative(state, 2, 1).ok().unwrap();
+        let speculative = OwnedStateAdvance::begin_rows(state, 1, 1, 0).ok().unwrap();
         assert!(speculative.chained(1).is_err(), "a chain carries no speculation");
         assert!(OwnedChainAdvance::begin(speculative).is_err());
     }
 
-    /// A successor of a verification follows the version the verification
-    /// publishes when every row is accepted, and attaches only to it.
+    /// A verification publishes whichever prefix of its rows is accepted
+    /// as a version of its one successor bank's tape: every row accepted,
+    /// both acceptable rows; a prefix, only those. Nothing follows it
+    /// before then: what it commits is decided only by its reconciliation,
+    /// so the design refuses it a successor (`OwnedStateAdvance::predecessor`;
+    /// no decode queues behind a verify pass), and the next advance begins
+    /// from the version it published.
     #[test]
     fn successors_follow_the_tape_version_of_a_speculative_advance() {
         let mut store = recurrent_store(8, 3);
-        let first = OwnedStateAdvance::begin_speculative(store.create().unwrap(), 3, 1)
+        let first = OwnedStateAdvance::begin_rows(store.create().unwrap(), 1, 2, 0)
             .ok()
             .unwrap();
-        let second = first.successor(1).unwrap();
-        let bindings = second.bindings();
-        assert_eq!(
-            (
-                bindings.previous_bank,
-                bindings.previous_tape,
-                bindings.stop
-            ),
-            (first.bindings().following_bank, 2, 1)
-        );
+        assert!(first.successor(1).is_err(), "no successor follows an undecided verification");
         let OwnedAdvanceResolution::Committed(state) = first.commit_all().ok().unwrap() else {
             panic!("full accepted prefix must commit");
         };
         assert_eq!(state.tape_rows(), 2);
-        let second = second.attach(state).ok().unwrap();
+        let second = OwnedStateAdvance::begin(state, 1).ok().unwrap();
         let OwnedAdvanceResolution::Committed(state) = second.commit_all().ok().unwrap() else {
             panic!("full accepted prefix must commit");
         };
         assert_eq!((state.position(), state.tape_rows()), (4, 0));
 
-        // A partially accepted verification publishes another version. A
-        // launch commits the banks of both steps before either begins.
-        store.provision(&[], 2).unwrap();
-        let first = OwnedStateAdvance::begin_speculative(state, 3, 1)
+        // A partially accepted verification publishes another version.
+        store.provision(&[], 1).unwrap();
+        let first = OwnedStateAdvance::begin_rows(state, 1, 2, 0)
             .ok()
             .unwrap();
-        let second = first.successor(1).unwrap();
+        assert!(first.successor(1).is_err(), "no successor follows an undecided verification");
         let OwnedAdvanceResolution::Committed(state) = first.commit(2).ok().unwrap() else {
             panic!("an accepted prefix commits");
         };
-        assert_eq!(state.tape_rows(), 1);
-        assert!(second.attach(state).is_err());
+        assert_eq!((state.position(), state.tape_rows()), (6, 1));
+    }
+
+    #[test]
+    fn follow_rejects_out_of_context_capacity_successor_before_admitting() {
+        let store = recurrent_store(8, 3);
+        let first = OwnedStateAdvance::begin(store.create().unwrap(), 2)
+            .ok()
+            .unwrap();
+        let occupied = store.occupied_rows(TOKEN);
+        let free_banks = store.available_banks();
+        assert!(matches!(
+            first.successor(0),
+            Err(Error::Request(ref msg)) if msg.contains("context capacity")
+        ));
+        assert!(matches!(
+            first.successor(7),
+            Err(Error::Request(ref msg)) if msg.contains("context capacity")
+        ));
+        assert!(matches!(
+            first.successor(usize::MAX),
+            Err(Error::Request(ref msg)) if msg.contains("context capacity")
+        ));
+        assert_eq!(store.occupied_rows(TOKEN), occupied);
+        assert_eq!(store.available_banks(), free_banks);
     }
 }

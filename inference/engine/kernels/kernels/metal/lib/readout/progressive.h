@@ -1,6 +1,6 @@
 // Progressive head readout (`readout.seismic`): the bit planes of a Q8_0 head
 // in significance order, the levels of a certified selection over them, and
-// the full exact pass. Selection rows: at most PROGRESSIVE_ROWS.
+// the full exact pass. Selection rows: at most SEISMIC_CONST_VERIFY_ROWS.
 //
 //   top[v, w]       bits 7..4 of codes 8w..8w+7, code 8w + e in nibble e
 //   bit3[v, g]      bit 3 of the codes of group g, code 32g + 8q + e in bit 4e + q
@@ -11,8 +11,10 @@
 // shift and mask away: `(plane >> q) & 0x11111111` holds the bit of code
 // 8q + e in nibble e, as `top` holds its high bits.
 //
-// The top level and the full pass are the projection library's GEMV,
-// batched GEMV and GEMM over the views' packets; the later levels gather the
+// The top level and the full pass are the `dense` projection's GEMV, batched
+// GEMV and GEMM over the views' packets, the exact view's GEMV by the exact
+// level's own recipe (`gemv_recipe`), so the full pass and a certified
+// selection project a row alike bit for bit; the later levels gather the
 // survivors' remaining planes. The views are bounded (`radius`) rather than
 // exact; their comparisons keep a relative margin of PROGRESSIVE_MARGIN, so
 // F32 rounding only ever keeps extra rows.
@@ -26,6 +28,10 @@
 #define PROGRESSIVE_OFFSET (1u << (2u * PROGRESSIVE_HALF_BITS - 1u))
 #define PROGRESSIVE_COARSE_SCALE (1u << PROGRESSIVE_HALF_BITS)
 #define PROGRESSIVE_COARSE_BIAS (0.5f * float(PROGRESSIVE_COARSE_SCALE - 1u) - float(PROGRESSIVE_OFFSET))
+// Every reader here is written for the planes' bit order (`readout.seismic`):
+// a plane word per group of 32 codes, its 8 lanes the quarters' nibbles.
+static_assert(SEISMIC_CONST_PROGRESSIVE_GROUP == 32 && SEISMIC_CONST_PROGRESSIVE_LANES == 8,
+    "a plane word is one group, its nibbles the quarters' codes");
 
 inline uint4 progressive_high(device const uint *row, uint group) {
     if constexpr (PROGRESSIVE_LOW_PLANES == 3u)
@@ -37,7 +43,6 @@ inline uint4 progressive_high(device const uint *row, uint group) {
     return high;
 }
 
-#define PROGRESSIVE_ROWS 8u
 #define PROGRESSIVE_MARGIN 0x1p-18f
 // The largest Gumbel noise the sampler draws: -log(-log u) at the largest
 // uniform u = 1 - 2^-24, about 16.64.
@@ -46,12 +51,12 @@ inline uint4 progressive_high(device const uint *row, uint group) {
 // four rows of 2,048 A values. Its launch declares the rows' own bytes,
 // min(O × D × 2, 16 KiB), so a level of fewer rows keeps more threadgroups
 // resident.
-#define PROGRESSIVE_STAGE_WORDS 1024u
+#define PROGRESSIVE_STAGE_WORDS ((uint(SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP) / 2u) / 16u)
 
 // The two views of a progressive head as projection-library packets, so the
 // library's GEMV, batched GEMV and GEMM project its planes. A packet is one
 // group of 32 codes, consumed in four steps (quarters) of 8.
-namespace packets {
+namespace readout {
 
 // The 4-bit view: the top plane's nibbles H, in q4k's low-nibble order, at
 // scale 16 s and bias -120.5 s (the code's missing bits at their midpoint).
@@ -66,13 +71,13 @@ struct ProgressiveTop {
     // Step `step`'s eight values, fma(scale, H, bias), and two of them.
     static void values(thread const packet &k, uint step, thread float4 &even, thread float4 &odd) {
         uint e, o;
-        split_nibbles(k.low[step], e, o);
-        even = metal::fma(float4(k.scale), unsigned_bytes(e), float4(k.bias));
-        odd = metal::fma(float4(k.scale), unsigned_bytes(o), float4(k.bias));
+        packets::split_nibbles(k.low[step], e, o);
+        even = metal::fma(float4(k.scale), packets::unsigned_bytes(e), float4(k.bias));
+        odd = metal::fma(float4(k.scale), packets::unsigned_bytes(o), float4(k.bias));
     }
     static float2 pair_values(thread const packet &k, uint step, uint j) {
         uint b = (k.low[step] >> (8u * j)) & 0xffu;
-        return metal::fma(float2(k.scale), code_pair((b & 15u) | ((b >> 4) << 16), 1024.0h), float2(k.bias));
+        return metal::fma(float2(k.scale), packets::code_pair((b & 15u) | ((b >> 4) << 16), 1024.0h), float2(k.bias));
     }
     // The factored form the library's GEMV sums (`projection::gemv_factored`):
     // step `step`'s eight values over `factor`, H + bias / scale, each exact in
@@ -92,7 +97,8 @@ struct ProgressiveTop {
         even = float4(c04.x, c26.x, c04.y, c26.y);
         odd = float4(c15.x, c37.x, c15.y, c37.y);
     }
-    static float factor(thread const packet &k) { return k.scale; }
+    static constexpr bool factored() { return true; }
+    static float factor(thread const packet &k, uint) { return k.scale; }
 };
 
 // The exact view: the offset-binary codes u of every plane, as c = u - 128,
@@ -117,44 +123,47 @@ struct ProgressiveExact {
     static void values(thread const packet &k, uint step, thread float4 &even, thread float4 &odd) {
         uint e, o;
         bytes(k, step, e, o);
-        even = k.scale * byte_floats(e, half(1024u + PROGRESSIVE_OFFSET));
-        odd = k.scale * byte_floats(o, half(1024u + PROGRESSIVE_OFFSET));
+        even = k.scale * packets::byte_floats(e, half(1024u + PROGRESSIVE_OFFSET));
+        odd = k.scale * packets::byte_floats(o, half(1024u + PROGRESSIVE_OFFSET));
     }
     static float2 pair_values(thread const packet &k, uint step, uint j) {
         uint e, o;
         bytes(k, step, e, o);
         return k.scale
-            * code_pair(((e >> (8u * j)) & 0xffu) | (((o >> (8u * j)) & 0xffu) << 16), half(1024u + PROGRESSIVE_OFFSET));
+            * packets::code_pair(((e >> (8u * j)) & 0xffu) | (((o >> (8u * j)) & 0xffu) << 16), half(1024u + PROGRESSIVE_OFFSET));
     }
 };
 
-} // namespace packets
+} // namespace readout
 
 namespace projection {
 
 // A progressive head's planes as the library's weights of each view.
 template <>
-struct Weights<packets::ProgressiveTop> {
+struct Weights<readout::ProgressiveTop> {
     device const uint *top;
     ulong top_stride;
     device const half *scales;
     ulong scale_stride;
-    packets::ProgressiveTop::packet packet(uint n, uint p) const {
+    readout::ProgressiveTop::packet packet(uint n, uint p) const {
         const float s = float(scales[ulong(n) * scale_stride + p]);
         return {progressive_high(top + ulong(n) * top_stride, p), float(PROGRESSIVE_COARSE_SCALE) * s,
             PROGRESSIVE_COARSE_BIAS * s};
     }
     // The planes keep no coefficient run (every packet has its own scale)
     // and no row tiles.
-    packets::Block<packets::ProgressiveTop>::state run(uint, uint) const { return {}; }
-    packets::ProgressiveTop::packet packet(uint n, uint p,
-        thread packets::Block<packets::ProgressiveTop>::state &) const {
+    packets::Block<readout::ProgressiveTop>::state run(uint, uint) const { return {}; }
+    readout::ProgressiveTop::packet packet(uint n, uint p,
+        thread packets::Block<readout::ProgressiveTop>::state &) const {
         return packet(n, p);
     }
     uint tile() const { return 1u; }
     // A row is located by its index.
     typedef uint located;
     located locate(uint n) const { return n; }
+    typedef uint located_row;
+    located_row locate_row(uint n) const { return n; }
+    located at_row(located_row ref) const { return ref; }
     template <uint R>
     bool together(uint) const { return false; }
     static located after(located at, uint r) { return at + r; }
@@ -164,12 +173,12 @@ struct Weights<packets::ProgressiveTop> {
 // once, so its batched GEMV decodes by quarter (`gemv_batch_quarters`): a
 // pair alone costs the whole step.
 template <>
-struct gemv_batch_quarters<packets::ProgressiveExact> {
+struct gemv_batch_quarters<readout::ProgressiveExact> {
     static constant constexpr bool value = true;
 };
 
 template <>
-struct Weights<packets::ProgressiveExact> {
+struct Weights<readout::ProgressiveExact> {
     device const uint *top;
     ulong top_stride;
     device const uint *bit3;
@@ -178,21 +187,24 @@ struct Weights<packets::ProgressiveExact> {
     ulong rest_row, rest_group, rest_plane;
     device const half *scales;
     ulong scale_stride;
-    packets::ProgressiveExact::packet packet(uint n, uint p) const {
+    readout::ProgressiveExact::packet packet(uint n, uint p) const {
         device const uint *low = rest + ulong(n) * rest_row + ulong(p) * rest_group;
         return {progressive_high(top + ulong(n) * top_stride, p),
             uint4(bit3[ulong(n) * bit3_stride + p], low[0], PROGRESSIVE_LOW_PLANES == 3u ? low[rest_plane] : 0u, PROGRESSIVE_LOW_PLANES == 3u ? low[2u * rest_plane] : 0u),
             float(scales[ulong(n) * scale_stride + p])};
     }
     // The planes keep no coefficient run: every packet has its own scale.
-    packets::Block<packets::ProgressiveExact>::state run(uint, uint) const { return {}; }
-    packets::ProgressiveExact::packet packet(uint n, uint p,
-        thread packets::Block<packets::ProgressiveExact>::state &) const {
+    packets::Block<readout::ProgressiveExact>::state run(uint, uint) const { return {}; }
+    readout::ProgressiveExact::packet packet(uint n, uint p,
+        thread packets::Block<readout::ProgressiveExact>::state &) const {
         return packet(n, p);
     }
     uint tile() const { return 1u; }
     typedef uint located;
     located locate(uint n) const { return n; }
+    typedef uint located_row;
+    located_row locate_row(uint n) const { return n; }
+    located at_row(located_row ref) const { return ref; }
     template <uint R>
     bool together(uint) const { return false; }
     static located after(located at, uint r) { return at + r; }
@@ -202,7 +214,7 @@ struct Weights<packets::ProgressiveExact> {
 
 namespace progressive {
 
-typedef element::Act activation;
+typedef activation::Act activation;
 static_assert(activation::bytes == 2, "the progressive readout requires a bf16 or f16 activation element");
 
 // Order-preserving key of an F32 (larger float, larger key; every key of a
@@ -232,14 +244,22 @@ struct Codes {
     float4 even[4], odd[4];
 };
 
+// The group's bit-3 signs: +1 where bit 3 is set, -1 elsewhere.
+inline Codes sign_codes(uint plane) {
+    Codes codes;
+    for (uint q = 0; q < 4u; ++q)
+        signs(plane, q, codes.even[q], codes.odd[q]);
+    return codes;
+}
+
 // The group's exact signed codes c = u - 128: the exact view's code bytes
-// (`packets::ProgressiveExact`) as exact floats, by half subtraction rather
+// (`readout::ProgressiveExact`) as exact floats, by half subtraction rather
 // than integer conversion.
-inline Codes exact_codes(thread const packets::ProgressiveExact::packet &group) {
+inline Codes exact_codes(thread const readout::ProgressiveExact::packet &group) {
     Codes codes;
     for (uint q = 0; q < 4u; ++q) {
         uint even, odd;
-        packets::ProgressiveExact::bytes(group, q, even, odd);
+        readout::ProgressiveExact::bytes(group, q, even, odd);
         codes.even[q] = packets::byte_floats(even, half(1024u + PROGRESSIVE_OFFSET));
         codes.odd[q] = packets::byte_floats(odd, half(1024u + PROGRESSIVE_OFFSET));
     }
@@ -317,19 +337,19 @@ struct Selection {
 // Each row's largest lower-bound score, raised by every threadgroup; the
 // last to arrive publishes max(floor, raised), or -inf where the row's length
 // is not finite (no bound holds), and clears the keys. `bounds`: sync scratch,
-// PROGRESSIVE_ROWS keys then the arrival counter.
+// SEISMIC_CONST_VERIFY_ROWS keys then the arrival counter.
 inline void publish(threadgroup atomic_uint *lowest, device atomic_uint *bounds, threadgroup uint *last, uint tiles,
     uint rows, uint tid, device const float *floor, ulong floor_stride, device const float *lengths,
-    ulong length_stride, device float *threshold, ulong threshold_stride) {
+    ulong length_stride, element::Out<element::F32> threshold, ulong threshold_stride) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < rows)
         atomic_fetch_max_explicit(&bounds[tid], atomic_load_explicit(&lowest[tid], memory_order_relaxed),
             memory_order_relaxed);
-    if (arrive::last(&bounds[PROGRESSIVE_ROWS], tiles, last, tid) && tid < rows) {
+    if (arrive::last(&bounds[SEISMIC_CONST_VERIFY_ROWS], tiles, last, tid) && tid < rows) {
         const uint k = atomic_load_explicit(&bounds[tid], memory_order_relaxed);
         const float raised = k == 0u ? -INFINITY : order::value(k);
         const float floored = floor ? metal::max(floor[tid * floor_stride], raised) : raised;
-        threshold[tid * threshold_stride] = metal::isfinite(lengths[tid * length_stride]) ? floored : -INFINITY;
+        threshold.put(tid * threshold_stride, metal::isfinite(lengths[tid * length_stride]) ? floored : -INFINITY);
         atomic_store_explicit(&bounds[tid], 0u, memory_order_relaxed);
     }
 }
@@ -362,12 +382,42 @@ struct Planes {
     uint third(uint v, uint g) const {
         return bit3[ulong(v) * bit3_stride + g];
     }
-    packets::ProgressiveExact::packet group(uint v, uint g) const {
+    readout::ProgressiveExact::packet group(uint v, uint g) const {
         device const uint *low = rest + ulong(v) * rest_row + ulong(g) * rest_group;
         return {high(v, g), uint4(third(v, g), low[0], PROGRESSIVE_LOW_PLANES == 3u ? low[rest_plane] : 0u,
             PROGRESSIVE_LOW_PLANES == 3u ? low[2u * rest_plane] : 0u), scale(v, g)};
     }
 };
+
+inline void load_features(device const uchar *features, ulong feature_stride, threadgroup const uint4 *stage,
+    uint groups, bool staged, uint m, uint g, thread float4 (&xe)[4], thread float4 (&xo)[4]) {
+    if (staged)
+        for (uint q = 0; q < 4u; ++q)
+            activation::split8(stage[(m * 4u + q) * groups + g], xe[q], xo[q]);
+    else
+        features_group(features, feature_stride, m, g, xe, xo);
+}
+
+template <bool REFINE>
+inline Codes decode_group(thread const Planes &planes, uint v, uint g, thread float &scale) {
+    if (REFINE) {
+        scale = planes.scale(v, g) * float(1u << (PROGRESSIVE_LOW_PLANES - 1u));
+        return sign_codes(planes.third(v, g));
+    } else {
+        const readout::ProgressiveExact::packet group = planes.group(v, g);
+        scale = group.scale;
+        return exact_codes(group);
+    }
+}
+
+template <bool REFINE>
+inline float accumulate_group(float acc, float scale, thread const Codes &codes, thread const float4 (&xe)[4],
+    thread const float4 (&xo)[4]) {
+    if (REFINE)
+        return metal::fma(scale, codes_dot(codes, xe, xo), acc);
+    else
+        return acc + exact(scale, codes, xe, xo);
+}
 
 // A later level: one simdgroup per 32 vocabulary rows. Lane l decides row l
 // for every output row: it survives when the previous level's upper-bound
@@ -381,11 +431,11 @@ template <bool REFINE>
 inline void gather(device const uchar *features, ulong feature_stride, thread const Planes &planes,
     device const float *radius_previous, device const float *radius_next, ulong radius_stride, device const float *coarse,
     ulong coarse_row, ulong coarse_col, device const float *floor, ulong floor_stride, device const float *lengths, ulong length_stride,
-    thread const Selection &selection, device float *out, ulong out_row, ulong out_col, device float *threshold,
-    ulong threshold_stride, device atomic_uint *bounds, uint rows, uint vocabulary, uint d,
+    thread const Selection &selection, element::Out<element::F32> out, ulong out_row, ulong out_col,
+    element::Out<element::F32> threshold, ulong threshold_stride, device atomic_uint *bounds, uint rows, uint vocabulary, uint d,
     threadgroup atomic_uint *lowest, threadgroup uint *last, threadgroup uint4 *stage, uint tile, uint tiles, uint tid,
     uint threads, uint simdgroups, uint sg, uint lane) {
-    if (REFINE && tid < PROGRESSIVE_ROWS)
+    if (REFINE && tid < SEISMIC_CONST_VERIFY_ROWS)
         atomic_store_explicit(&lowest[tid], 0u, memory_order_relaxed);
     // The features in threadgroup memory when they fit, quarter-major
     // ([row][quarter][group]) so a simdgroup's reads are contiguous; every
@@ -405,50 +455,68 @@ inline void gather(device const uchar *features, ulong feature_stride, thread co
     const uint n = first + lane;
     // Bit m: output row m keeps vocabulary row n.
     uint candidate = 0u;
-    if (n < vocabulary)
+    if (n < vocabulary) {
+        const float radius = radius_previous[ulong(n) * radius_stride];
         for (uint m = 0; m < rows; ++m) {
-            const float reach = radius_previous[n * radius_stride] * lengths[m * length_stride];
+            const float reach = radius * lengths[m * length_stride];
             if (selection.survives(m, n, coarse[m * coarse_row + ulong(n) * coarse_col], reach,
                     floor[m * floor_stride]))
                 candidate |= 1u << m;
             else
-                out[m * out_row + ulong(n) * out_col] = -INFINITY;
+                out.put(m * out_row + ulong(n) * out_col, -INFINITY);
         }
+    }
     for (uint pending = uint(uint64_t(simd_ballot(candidate != 0u))); pending != 0u; pending &= pending - 1u) {
         const uint i = ctz(pending);
         const uint v = first + i;
         const uint which = simd_shuffle(candidate, ushort(i));
-        for (uint m = 0; m < rows; ++m) {
-            if ((which >> m & 1u) == 0u)
-                continue;
+        const float next_radius = REFINE && lane == 0u ? radius_next[ulong(v) * radius_stride] : 0.0f;
+        if ((which & (which - 1u)) == 0u) {
+            const uint m = ctz(which);
             float acc = 0.0f;
             for (uint g = lane; g < groups; g += 32u) {
                 float4 xe[4], xo[4];
-                if (staged)
-                    for (uint q = 0; q < 4u; ++q)
-                        activation::split8(stage[(m * 4u + q) * groups + g], xe[q], xo[q]);
-                else
-                    features_group(features, feature_stride, m, g, xe, xo);
-                if (REFINE) {
-                    const uint plane = planes.third(v, g);
-                    float dot = 0.0f;
-                    for (uint q = 0; q < 4u; ++q) {
-                        float4 se, so;
-                        signs(plane, q, se, so);
-                        dot += metal::dot(se, xe[q]) + metal::dot(so, xo[q]);
-                    }
-                    acc = metal::fma(planes.scale(v, g) * float(1u << (PROGRESSIVE_LOW_PLANES - 1u)), dot, acc);
-                } else {
-                    acc += exact(planes.scale(v, g), exact_codes(planes.group(v, g)), xe, xo);
-                }
+                load_features(features, feature_stride, stage, groups, staged, m, g, xe, xo);
+                float scale;
+                const Codes codes = decode_group<REFINE>(planes, v, g, scale);
+                acc = accumulate_group<REFINE>(acc, scale, codes, xe, xo);
             }
             acc = simd_sum(acc);
-            if (lane != 0u)
-                continue;
-            const float logit = REFINE ? coarse[m * coarse_row + ulong(v) * coarse_col] + acc : acc;
-            out[m * out_row + ulong(v) * out_col] = REFINE ? logit : selection.transform(logit);
-            if (REFINE && selection.competes(m, v))
-                selection.raise(&lowest[m], m, v, logit - radius_next[v * radius_stride] * lengths[m * length_stride]);
+            if (lane == 0u) {
+                const float logit = REFINE ? coarse[m * coarse_row + ulong(v) * coarse_col] + acc : acc;
+                out.put(m * out_row + ulong(v) * out_col, REFINE ? logit : selection.transform(logit));
+                if (REFINE && selection.competes(m, v))
+                    selection.raise(&lowest[m], m, v, logit - next_radius * lengths[m * length_stride]);
+            }
+        } else {
+            float acc[SEISMIC_CONST_VERIFY_ROWS];
+            _Pragma("clang loop unroll(full)")
+            for (uint m = 0; m < SEISMIC_CONST_VERIFY_ROWS; ++m)
+                acc[m] = 0.0f;
+            for (uint g = lane; g < groups; g += 32u) {
+                float scale;
+                const Codes codes = decode_group<REFINE>(planes, v, g, scale);
+                _Pragma("clang loop unroll(full)")
+                for (uint m = 0; m < SEISMIC_CONST_VERIFY_ROWS; ++m) {
+                    if ((which >> m & 1u) == 0u)
+                        continue;
+                    float4 xe[4], xo[4];
+                    load_features(features, feature_stride, stage, groups, staged, m, g, xe, xo);
+                    acc[m] = accumulate_group<REFINE>(acc[m], scale, codes, xe, xo);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint m = 0; m < SEISMIC_CONST_VERIFY_ROWS; ++m) {
+                if ((which >> m & 1u) == 0u)
+                    continue;
+                const float total = simd_sum(acc[m]);
+                if (lane == 0u) {
+                    const float logit = REFINE ? coarse[m * coarse_row + ulong(v) * coarse_col] + total : total;
+                    out.put(m * out_row + ulong(v) * out_col, REFINE ? logit : selection.transform(logit));
+                    if (REFINE && selection.competes(m, v))
+                        selection.raise(&lowest[m], m, v, logit - next_radius * lengths[m * length_stride]);
+                }
+            }
         }
     }
     if (REFINE)
@@ -457,3 +525,20 @@ inline void gather(device const uchar *features, ulong feature_stride, thread co
 }
 
 } // namespace progressive
+
+namespace projection {
+
+// The exact view at the GEMV's rows: the exact level's recipe.
+template <>
+struct gemv_recipe<readout::ProgressiveExact> {
+    static constant constexpr bool value = true;
+    static progressive::Codes decode(thread const readout::ProgressiveExact::packet &packet) {
+        return progressive::exact_codes(packet);
+    }
+    static float dot(thread const readout::ProgressiveExact::packet &packet, thread const progressive::Codes &codes,
+        thread const float4 (&even)[4], thread const float4 (&odd)[4]) {
+        return progressive::exact(packet.scale, codes, even, odd);
+    }
+};
+
+} // namespace projection

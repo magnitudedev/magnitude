@@ -1,8 +1,11 @@
 //! One actual Qwen3.5-4B block-zero recurrent path, independent CPU GGUF fixture.
 //! Run only with MAGNITUDE_REAL_RECURRENT_FIXTURE set to its generated directory.
 
+mod common;
+mod declared;
+
 use magnitude_kernels::{attention_output, gated_delta_project, gated_delta_step, repack_weight};
-use seismic::{BackendName, Device, Element, SlabRegion, SlabTensor, Tensor};
+use seismic::{BackendName, Device, Element, SlabRegion, Tensor};
 use std::{fs, path::Path};
 
 fn bytes(path: &Path, name: &str, extension: &str) -> Vec<u8> {
@@ -18,7 +21,7 @@ fn expected(path: &Path, name: &str) -> Vec<f32> {
 
 fn f32_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
     Tensor::from_host(
-        device,
+        &seismic::Charges::tally(device),
         Element::f32(),
         shape,
         &values
@@ -31,7 +34,7 @@ fn f32_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
 
 fn bf16_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
     Tensor::from_host(
-        device,
+        &seismic::Charges::tally(device),
         Element::bf16(),
         shape,
         &values
@@ -50,21 +53,22 @@ fn repacked(
     resident: &str,
     shape: &[u64],
 ) -> Tensor {
+    let charges = seismic::Charges::tally(device);
     let source_element = Element::named(source).unwrap();
     let resident_element = Element::named(resident).unwrap();
     let wire = bytes(path, name, "wire");
     let logical = shape.iter().product::<u64>();
-    let input = Tensor::from_host(device, source_element, &[1, 1, logical], &wire).unwrap();
-    repack_weight::native_for_device_with(
+    let input = Tensor::from_host(&charges, source_element, &[1, 1, logical], &wire).unwrap();
+    declared::prepared(
         device,
-        repack_weight::Elements {
+        &repack_weight::native_entry_with(repack_weight::Elements {
             E: source_element,
             U: resident_element,
-        },
+        }),
         &seismic::NativeSpecialization::new(),
     )
     .unwrap()
-    .call(repack_weight::Args { source: &input })
+    .call(&charges, repack_weight::Args { source: &input })
     .unwrap()
     .value
     .reshape(shape)
@@ -134,13 +138,10 @@ fn report(path: &Path, label: &str, actual: Vec<f32>) {
     }
 }
 
-/// Metal and the CPU device.
+/// Metal and the CPU device; a requested one alone
+/// ([`seismic_native_tests::devices`]).
 fn devices() -> Vec<Device> {
-    let catalog = seismic::Devices::discover(&[]).unwrap();
-    vec![
-        catalog.open_backend(BackendName::Metal).unwrap(),
-        catalog.open_backend(BackendName::Cpu).unwrap(),
-    ]
+    seismic_native_tests::devices(&[BackendName::Metal, BackendName::Cpu])
 }
 
 #[test]
@@ -169,6 +170,7 @@ fn step_specialization(device: &Device) -> seismic::NativeSpecialization {
 }
 
 fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &Path) {
+    let charges = seismic::Charges::tally(device);
     println!("{}:", device.backend().as_str());
     let f32e = Element::f32();
     let bf16 = Element::bf16();
@@ -188,7 +190,7 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
     let recurrent_norm = f32_tensor(&device, &[128], &expected(path, "recurrent_norm"));
     let indices = |shape: &[u64], values: &[i32]| {
         Tensor::from_host(
-            &device,
+            &charges,
             Element::i32(),
             shape,
             &values
@@ -202,11 +204,11 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
     // Bank 0 is the zero seed the advance reads; bank 1 is its successor.
     // One tape row per bank: the window holds C - 1 + 1 rows.
     let tape_row = (32 + 16) * 128 + 32;
-    let mut slabs = SlabTensor::new(
+    let slabs = crate::common::slab_tensor(
         &device,
         2,
         2,
-        vec![
+        &vec![
             SlabRegion {
                 element: Element::bf16(),
                 row_shape: vec![4, 8192],
@@ -219,10 +221,8 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
                 element: Element::f32(),
                 row_shape: vec![1, tape_row as u64],
             },
-        ],
-    )
-    .unwrap();
-    slabs.add_slab().unwrap();
+        ]);
+    slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
     for (region, bytes) in [
         vec![0u8; 2 * 4 * 8192 * 2],
         vec![0u8; 2 * 32 * 128 * 128 * 4],
@@ -241,20 +241,20 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
     let mut delta = slabs.logical_region(1).unwrap();
     let mut tape = slabs.logical_region(2).unwrap();
 
-    let projection = gated_delta_project::native_for_device_with(
+    let projection = declared::prepared(
         &device,
-        gated_delta_project::Elements {
+        &gated_delta_project::native_entry_with(gated_delta_project::Elements {
             NW: f32e,
             QW: q5,
             GW: q4,
             AW: q8,
             BW: q8,
             A: bf16,
-        },
+        }),
         &seismic::NativeSpecialization::new(),
     )
     .unwrap()
-    .call(gated_delta_project::Args {
+    .call(&charges, gated_delta_project::Args {
         hidden: &hidden,
         input_norm: &norm,
         qkv_weight: &qkv,
@@ -270,13 +270,13 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
     report(path, "projection", read_bf16(&projection));
 
     // The step publishes the gated rows; its raw outputs are internal.
-    let gated = gated_delta_step::native_for_device_with(
+    let gated = declared::prepared(
         &device,
-        gated_delta_step::Elements { RN: f32e, A: bf16 },
+        &gated_delta_step::native_entry_with(gated_delta_step::Elements { RN: f32e, A: bf16 }),
         &step_specialization(device),
     )
     .unwrap()
-    .call(gated_delta_step::Args {
+    .call(&charges, gated_delta_step::Args {
         projection: &projection,
         convolution: &convolution,
         rate: &rate,
@@ -299,17 +299,18 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
     .unwrap()
     .value;
     report(path, "delta", read_f32(&delta.slice_leading(1, 2).unwrap()));
-    let projected = attention_output::native_for_device_with(
+    let projected = declared::prepared(
         &device,
-        attention_output::Elements { OW: q5, A: bf16 },
+        &attention_output::native_entry_with(attention_output::Elements { OW: q5, A: bf16 }),
         &seismic::NativeSpecialization::new(),
     )
     .unwrap()
-    .call(attention_output::Args {
+    .call(&charges, attention_output::Args {
         hidden: &hidden,
         inject: &no_inject(&device, hidden.extents()[0]),
         gated: &gated,
         output_weight: &output,
+        unrounded: 0,
         output_scale: &f32_tensor(device, &[0], &[]),
         output_bound: &f32_tensor(device, &[0], &[]),
     })
@@ -320,5 +321,5 @@ fn actual_4b_recurrent_stage_boundaries_vs_cpu_gguf_on(device: &Device, path: &P
 
 /// The inject port of a single residual stream: no columns.
 fn no_inject(device: &seismic::Device, rows: u64) -> seismic::Tensor {
-    seismic::Tensor::zeros(device, seismic::Element::f32(), &[rows, 0]).unwrap()
+    seismic::Tensor::zeros(&seismic::Charges::tally(device), seismic::Element::f32(), &[rows, 0]).unwrap()
 }

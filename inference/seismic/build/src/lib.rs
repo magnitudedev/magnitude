@@ -20,7 +20,10 @@
 //! static __MODULE: seismic::generated::OnceLock<Result<seismic::generated::Module, seismic::CheckedBundleError>> = ...;
 //! pub fn module() -> Result<&'static seismic::generated::Module, seismic::CheckedBundleError>;
 //! pub const IDENTITY: &str = "<hex digest of sources + compiler semantic version>";
-//! pub mod constants { pub const <NAME>: u64 = <value>; .. }   // every `const NAME = INTEGER`
+//! pub mod constants {
+//!     pub const <NAME>: u64 = <value>; ..                    // every `const NAME = INTEGER`
+//!     pub const fn <NAME>(<P>: u64, ..) -> u64; ..           // every `const NAME(P, ..) = EXPR`
+//! }
 //!
 //! pub mod <entry> {                       // one per exported entry (every portable family)
 //!     pub struct Args<'a> {               // source parameter order, source names
@@ -39,9 +42,10 @@
 //!     }
 //!     pub struct Elements { pub <ELEM>: seismic::Element, .. }   // polymorphic entries only
 //!     pub struct Entry;                   // impl seismic::Entry
-//!     pub fn for_device(device: &seismic::Device, options: seismic::PreparationOptions)
+//!     impl seismic::Untuned for Entry {}  // no native implementation declares a tuning parameter
+//!     pub fn for_device(charges: &seismic::Charges, options: seismic::PreparationOptions)
 //!         -> Result<seismic::Kernel<Entry>, seismic::LoadError>;                 // monomorphic
-//!     pub fn for_device_with(device: &seismic::Device, options: seismic::PreparationOptions, elements: Elements)
+//!     pub fn for_device_with(charges: &seismic::Charges, options: seismic::PreparationOptions, elements: Elements)
 //!         -> Result<seismic::Kernel<Entry>, seismic::LoadError>;                 // polymorphic
 //!     pub fn native_for_device(device: &seismic::Device)
 //!         -> Result<seismic::NativeKernel<Entry>, seismic::LoadError>;           // when declared
@@ -53,8 +57,8 @@
 
 use seismic_lang::checked::SourceError;
 use seismic_lang::checked::{
-    EntryInfo, NativeImplementation, ParameterSummary, ParameterSummaryKind, ResultSummaryKind,
-    SourceSet, TensorAccess,
+    EntryInfo, NativeImplementation, ParameterSummary, ParameterSummaryKind,
+    ResultSummaryKind, SourceSet, TensorAccess,
 };
 pub use seismic_lang::registry::BackendName;
 use seismic_lang::types::DType;
@@ -97,10 +101,12 @@ pub enum BuildError {
         slots: usize,
         limit: usize,
     },
-    /// A Vulkan asset (or an included file) uses a construct the generated
-    /// prefix and suffix own: `#version`, `#extension`, the workgroup size,
-    /// push constants, a `shared` declaration, `main`, or an unordered float
-    /// subgroup sum.
+    /// A native asset (or an included file) uses a reserved construct: in
+    /// every dialect, a literal buffer index, `Cell<`, or a handle built over
+    /// memory; in Vulkan, a construct the generated prefix and suffix own
+    /// (`#version`, `#extension`, the workgroup size, push constants, a
+    /// `shared` declaration, `main`, an unordered float subgroup sum) or a
+    /// handle's field.
     NativeReserved {
         entry: String,
         path: PathBuf,
@@ -108,10 +114,29 @@ pub enum BuildError {
         column: usize,
         construct: String,
     },
+    /// An authored native file crosses the library boundary
+    /// (`boundary`): it names a library internal or a library-visibility
+    /// ABI symbol, opens or defines into the library, or pastes an ABI name.
+    LibraryBoundary {
+        path: PathBuf,
+        line: usize,
+        column: usize,
+        rule: String,
+    },
     /// A launch names a kernel function the asset does not define.
     NativeKernelMissing {
         entry: String,
         kernel: String,
+    },
+    /// A CUDA launch whose block size may exceed 256 threads omits
+    /// `__launch_bounds__` (or `WRITTEN_GRID_LAUNCH_BOUNDS` for a written grid),
+    /// allowing `ptxas` to allocate more registers per thread than the block size
+    /// permits and cap `CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` below the launch.
+    CudaLaunchBoundsMissing {
+        entry: String,
+        kernel: String,
+        max_threads: Option<u64>,
+        written_grid: bool,
     },
     /// A CPU library file or CPU native signature the generated Rust cannot
     /// express.
@@ -119,6 +144,10 @@ pub enum BuildError {
         path: PathBuf,
         reason: String,
     },
+    /// Every native source violation of the build, each one of the native
+    /// variants above, in the order the sources are checked: one build
+    /// names them all.
+    Natives(Vec<BuildError>),
 }
 
 impl std::fmt::Display for BuildError {
@@ -164,20 +193,81 @@ impl std::fmt::Display for BuildError {
                 construct,
             } => write!(
                 f,
-                "native Vulkan implementation of `{entry}`: {}:{line}:{column}: {construct}",
+                "native implementation of `{entry}`: {}:{line}:{column}: {construct}",
                 path.display()
             ),
+            Self::LibraryBoundary {
+                path,
+                line,
+                column,
+                rule,
+            } => write!(f, "library boundary: {}:{line}:{column}: {rule}", path.display()),
             Self::NativeKernelMissing { entry, kernel } => write!(
                 f,
                 "native Vulkan implementation of `{entry}` launches `{kernel}`, but its source defines no `void {kernel}()`"
             ),
+            Self::CudaLaunchBoundsMissing {
+                entry,
+                kernel,
+                max_threads,
+                written_grid,
+            } => {
+                let requirement = if *written_grid {
+                    "`WRITTEN_GRID_LAUNCH_BOUNDS`"
+                } else {
+                    "`__launch_bounds__`"
+                };
+                let limit = internals::CUDA_UNBOUNDED_THREADS_LIMIT;
+                match max_threads {
+                    Some(threads) => write!(
+                        f,
+                        "native CUDA implementation of `{entry}` launches `{kernel}` with up to {threads} threads per block (> {limit}), but its source omits {requirement}"
+                    ),
+                    None => write!(
+                        f,
+                        "native CUDA implementation of `{entry}` launches `{kernel}` with an unbounded block size (may exceed {limit} threads), but its source omits {requirement}"
+                    ),
+                }
+            }
             Self::CpuNative { path, reason } => {
                 write!(f, "CPU native source {}: {reason}", path.display())
+            }
+            Self::Natives(violations) => {
+                write!(f, "{} native source violations:", violations.len())?;
+                for violation in violations {
+                    write!(f, "\n  {violation}")?;
+                }
+                Ok(())
             }
         }
     }
 }
 impl std::error::Error for BuildError {}
+
+/// Which slice of a Seismic module's generated Rust to emit.
+#[derive(Clone, Debug, Default)]
+pub enum EmitMode {
+    /// Emit `<module>.seismicbundle` and full `<module>.rs` (default).
+    #[default]
+    Monolith,
+    /// Emit `<module>.seismicbundle` and a minimal `<module>.rs` exposing
+    /// `pub fn module()` and `pub fn identity() -> &'static str`.
+    /// Watches all `.seismic` and native assets.
+    Bundle,
+    /// Emit only `<module>.rs` with `pub mod <entry> { pub mod __contract { ... } }`,
+    /// `#[cfg]`-gated per target OS. Watches only `.seismic` files.
+    Contracts,
+    /// Emit only `<module>.rs` with `cpu_library` and `pub mod <entry> { pub mod cpu_native { ... } }`.
+    /// Watches only `.seismic` files and CPU native `.rs` sources.
+    CpuNative,
+    /// Emit only the thin façade `<module>.rs` delegating bundle, contracts, and CPU
+    /// native launchers to the split crates. Watches only `.seismic` files.
+    Facade {
+        bundle_crate: String,
+        contracts_crate: String,
+        cpu_crate: String,
+    },
+}
 
 /// One module build.
 #[derive(Debug)]
@@ -186,6 +276,8 @@ pub struct Build {
     sources: Vec<PathBuf>,
     include_std: bool,
     out_dir: Option<PathBuf>,
+    mode: EmitMode,
+    native_library: &'static [(&'static str, &'static str)],
 }
 
 impl Build {
@@ -196,7 +288,20 @@ impl Build {
             sources: Vec::new(),
             include_std: true,
             out_dir: None,
+            mode: EmitMode::Monolith,
+            native_library: &[],
         }
+    }
+    /// Supply the embedded GPU native shader library (`seismic_native_library::NATIVE_LIBRARY`)
+    /// for modes that expand GPU native assets (`EmitMode::Bundle` and `EmitMode::Monolith`).
+    pub fn native_library(mut self, library: &'static [(&'static str, &'static str)]) -> Self {
+        self.native_library = library;
+        self
+    }
+    /// Select which slice of the generated module to emit.
+    pub fn mode(mut self, mode: EmitMode) -> Self {
+        self.mode = mode;
+        self
     }
     /// A `.seismic` file or a directory searched recursively.
     pub fn source(mut self, path: impl Into<PathBuf>) -> Self {
@@ -232,6 +337,12 @@ impl Build {
     pub(crate) fn output_directory(&self) -> Option<&PathBuf> {
         self.out_dir.as_ref()
     }
+    pub(crate) fn emit_mode(&self) -> &EmitMode {
+        &self.mode
+    }
+    pub(crate) fn embedded_native_library(&self) -> &'static [(&'static str, &'static str)] {
+        self.native_library
+    }
 }
 
 /// Where the outputs landed.
@@ -256,12 +367,21 @@ pub struct NativeCoverage {
     pub asset: PathBuf,
 }
 
+mod boundary;
+mod render_contract;
+
 mod internals {
     use super::*;
-    use seismic_lang::checked::{ElementSummary, ElementTarget, NativeElementCoverage};
+    use crate::boundary::{
+        violation as boundary_violation, visibility as boundary_visibility, Boundary, Rule, Visibility,
+        CONVERSION_FAMILIES, TENSOR_FAMILIES,
+    };
+    use seismic_lang::checked::{CpuBinding, ElementSummary, NativeElementCoverage, RecordPort};
     use seismic_lang::entry::ResultClass;
     use seismic_lang::registry::{self, RepresentationInfo, SourceDialect};
-    use seismic_lang::native_parameter::native_parameter_names;
+    use seismic_lang::native_parameter::{
+        OwnerReach, element_reach, native_parameter_names, parameter_reach,
+    };
     use std::collections::hash_map::Entry;
     use std::collections::{HashMap, HashSet};
     use std::fmt;
@@ -273,6 +393,9 @@ mod internals {
     struct EntryNative<'a> {
         entry: seismic_lang::ids::EntryId,
         cpu: Option<CpuAsset<'a>>,
+        /// Whether an implementation of the entry, on any backend, declares
+        /// tuning parameters.
+        tuned: bool,
     }
 
     /// A CPU native implementation and its authored source.
@@ -281,6 +404,88 @@ mod internals {
         /// Canonical path of the authored asset, which the bindings include.
         path: PathBuf,
         text: &'a str,
+    }
+
+    /// Return `cargo:rerun-if-changed` paths for `mode`, ensuring GPU shader
+    /// directories (`metal`, `cuda`, `vulkan`) are NEVER covered by any
+    /// directory watch in `Contracts`, `CpuNative`, or `Facade` (Cargo's
+    /// `rerun-if-changed=<dir>` is recursive, so watching a parent directory
+    /// containing `metal/`/`cuda/`/`vulkan/` would invalidate on shader edits).
+    pub(super) fn rerun_watch_paths(
+        mode: &EmitMode,
+        sources: &[PathBuf],
+        dependencies: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, BuildError> {
+        fn has_gpu_subdir(dir: &std::path::Path) -> Result<bool, BuildError> {
+            for entry in fs::read_dir(dir).map_err(BuildError::Io)? {
+                let path = entry.map_err(BuildError::Io)?.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if path.is_dir() && matches!(name, "metal" | "cuda" | "vulkan") {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        fn collect_non_gpu_dirs(
+            dir: &std::path::Path,
+            skip_cpu: bool,
+            out: &mut Vec<PathBuf>,
+        ) -> Result<(), BuildError> {
+            // Only watch a directory directly if it does NOT contain GPU shader
+            // subdirectories (otherwise Cargo's recursive dir watch would fire on
+            // `.metal`/`.cu`/`.comp` edits).
+            if !has_gpu_subdir(dir)? {
+                out.push(dir.to_path_buf());
+                return Ok(());
+            }
+            for entry in fs::read_dir(dir).map_err(BuildError::Io)? {
+                let path = entry.map_err(BuildError::Io)?.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with('.') || !path.is_dir() {
+                    continue;
+                }
+                if matches!(name, "metal" | "cuda" | "vulkan") || (skip_cpu && name == "cpu") {
+                    continue;
+                }
+                collect_non_gpu_dirs(&path, skip_cpu, out)?;
+            }
+            Ok(())
+        }
+        let mut watches = Vec::new();
+        match mode {
+            EmitMode::Monolith | EmitMode::Bundle => {
+                watches.extend(dependencies.iter().cloned());
+                watches.extend(sources.iter().cloned());
+            }
+            EmitMode::Contracts | EmitMode::Facade { .. } => {
+                for source in sources {
+                    if source.is_dir() {
+                        let root = source.canonicalize().map_err(BuildError::Io)?;
+                        collect_non_gpu_dirs(&root, true, &mut watches)?;
+                    }
+                }
+                for path in dependencies {
+                    if path.extension().and_then(|e| e.to_str()) == Some("seismic") {
+                        watches.push(path.clone());
+                    }
+                }
+            }
+            EmitMode::CpuNative => {
+                for source in sources {
+                    if source.is_dir() {
+                        let root = source.canonicalize().map_err(BuildError::Io)?;
+                        collect_non_gpu_dirs(&root, false, &mut watches)?;
+                    }
+                }
+                for path in dependencies {
+                    let ext = path.extension().and_then(|e| e.to_str());
+                    if matches!(ext, Some("seismic" | "rs")) {
+                        watches.push(path.clone());
+                    }
+                }
+            }
+        }
+        Ok(watches)
     }
 
     pub(super) fn run(build: Build) -> Result<Artifacts, BuildError> {
@@ -299,26 +504,115 @@ mod internals {
         } else {
             SourceSet::default()
         };
-        let loaded = seismic_lang::source::load(build.sources(), prelude).map_err(|e| match e {
+        let mode = build.emit_mode();
+        let native_assets = match mode {
+            EmitMode::Monolith | EmitMode::Bundle | EmitMode::Contracts => {
+                seismic_lang::source::NativeAssets::All(build.embedded_native_library())
+            }
+            EmitMode::CpuNative | EmitMode::Facade { .. } => {
+                seismic_lang::source::NativeAssets::CpuOnly
+            }
+        };
+        let loaded = seismic_lang::source::load(build.sources(), prelude, native_assets).map_err(|e| match e {
             seismic_lang::source::LoadError::Io(e) => BuildError::Io(e),
             seismic_lang::source::LoadError::Source(e) => BuildError::Source(e),
             seismic_lang::source::LoadError::Invalid(e) => BuildError::Environment(e),
             seismic_lang::source::LoadError::NativeInclude(e) => BuildError::NativeInclude(e),
         })?;
-        for path in loaded.dependencies() {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
-        for path in build.sources() {
+        let deps: Vec<PathBuf> = loaded.dependencies().map(std::path::Path::to_path_buf).collect();
+        for path in rerun_watch_paths(mode, build.sources(), &deps)? {
             println!("cargo:rerun-if-changed={}", path.display());
         }
         // No directory watch is needed: an include resolves from its directive
         // and the including file alone, so a new file cannot change a successful
         // build, and a missing include fails the build, which Cargo reruns.
         let checked = &loaded.module;
+        let bundle = output.join(format!("{}.seismicbundle", build.module()));
+        let bindings = output.join(format!("{}.rs", build.module()));
+
+        match mode {
+            EmitMode::Bundle => {
+                let encoded = seismic_lang::bundle::encode_checked_bundle(checked);
+                let _ = resolve_native_assets(checked, &loaded.assets, &output, true)?;
+                let mut identity_hasher = Sha256::new();
+                identity_hasher.update(&encoded);
+                let bundle_digest: [u8; 32] = identity_hasher.finalize().into();
+                let identity = hex(&bundle_digest);
+                fs::write(&bundle, &encoded).map_err(BuildError::Io)?;
+                let rendered = render_bundle_only(build.module(), &identity);
+                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                return Ok(Artifacts {
+                    bundle,
+                    bindings,
+                    identity,
+                    natives: native_coverage(checked, &loaded.assets),
+                });
+            }
+            EmitMode::Contracts => {
+                let rendered = render_contracts_only(checked)?;
+                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                return Ok(Artifacts {
+                    bundle,
+                    bindings,
+                    identity: String::new(),
+                    natives: native_coverage(checked, &loaded.assets),
+                });
+            }
+            EmitMode::CpuNative => {
+                let native_assets = resolve_native_assets(checked, &loaded.assets, &output, false)?;
+                let cpu_assets = native_assets
+                    .iter()
+                    .filter_map(|native| native.cpu.as_ref().map(|cpu| cpu.path.as_path()))
+                    .collect::<Vec<_>>();
+                let cpu_library = if cpu_assets.is_empty() {
+                    None
+                } else {
+                    let roots =
+                        seismic_lang::source::source_roots(build.sources()).map_err(
+                            |error| match error {
+                                seismic_lang::source::LoadError::Io(error) => BuildError::Io(error),
+                                other => BuildError::Environment(format!("{other:?}")),
+                            },
+                        )?;
+                    Some(cpu_library(&roots, &cpu_assets)?)
+                };
+                let rendered = render_cpu_only(checked, &native_assets, cpu_library.as_ref())?;
+                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                return Ok(Artifacts {
+                    bundle,
+                    bindings,
+                    identity: String::new(),
+                    natives: native_coverage(checked, &loaded.assets),
+                });
+            }
+            EmitMode::Facade {
+                bundle_crate,
+                contracts_crate,
+                cpu_crate,
+            } => {
+                let native_assets = resolve_native_assets(checked, &loaded.assets, &output, false)?;
+                let rendered = render_facade(
+                    checked,
+                    &native_assets,
+                    bundle_crate,
+                    contracts_crate,
+                    cpu_crate,
+                )?;
+                fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
+                return Ok(Artifacts {
+                    bundle,
+                    bindings,
+                    identity: String::new(),
+                    natives: native_coverage(checked, &loaded.assets),
+                });
+            }
+            EmitMode::Monolith => {}
+        }
+
         // Captured Metal/CUDA/Vulkan assets carry their includes inlined, so
         // the bundle digest below covers every included file.
         let encoded = seismic_lang::bundle::encode_checked_bundle(checked);
-        let native_assets = resolve_native_assets(checked, &loaded.assets, &output)?;
+        let native_assets = resolve_native_assets(checked, &loaded.assets, &output, true)?;
         let cpu_assets = native_assets
             .iter()
             .filter_map(|native| native.cpu.as_ref().map(|cpu| cpu.path.as_path()))
@@ -345,20 +639,15 @@ mod internals {
         identity_hasher.update(&encoded);
         let bundle_digest: [u8; 32] = identity_hasher.finalize().into();
         let identity = hex(&bundle_digest);
-        let bundle = output.join(format!("{}.seismicbundle", build.module()));
-        let bindings = output.join(format!("{}.rs", build.module()));
-        fs::write(&bundle, encoded).map_err(BuildError::Io)?;
-        fs::write(
-            &bindings,
-            render(
-                checked,
-                build.module(),
-                &identity,
-                &native_assets,
-                cpu_library.as_ref(),
-            )?,
-        )
-        .map_err(BuildError::Io)?;
+        fs::write(&bundle, &encoded).map_err(BuildError::Io)?;
+        let rendered = render(
+            checked,
+            build.module(),
+            &identity,
+            &native_assets,
+            cpu_library.as_ref(),
+        )?;
+        fs::write(&bindings, rendered.as_bytes()).map_err(BuildError::Io)?;
         Ok(Artifacts {
             bundle,
             bindings,
@@ -393,25 +682,30 @@ mod internals {
         module: &'a seismic_lang::checked::CheckedModule,
         captured: &[seismic_lang::source::CapturedAsset],
         output: &std::path::Path,
+        validate_gpu: bool,
     ) -> Result<Vec<EntryNative<'a>>, BuildError> {
         use seismic_lang::registry::BackendName;
         let mut natives = Vec::new();
+        let mut boundary = Boundary::default();
+        let mut violations = Vec::new();
         for entry in module.entries() {
             let mut any = false;
+            let mut tuned = false;
             let mut cpu = None;
             for backend in BackendName::ALL {
                 let Some(definition) = module.native_implementation(entry.id, backend) else {
                     continue;
                 };
                 any = true;
-                let source = module
-                    .native_asset(entry.id, backend)
-                    .expect("shared loader captures native assets")
-                    .text;
+                tuned |= definition.has_tuning_parameters();
                 // CPU assets are Rust, compiled into the embedding crate from
                 // their authored path, so compiler diagnostics and tools point
                 // at the authored file.
                 let Some(dialect) = backend.source_dialect() else {
+                    let source = module
+                        .native_asset(entry.id, backend)
+                        .expect("shared loader captures native assets")
+                        .text;
                     let files = captured
                         .iter()
                         .find(|asset| asset.entry == entry.id && asset.backend == backend)
@@ -423,6 +717,13 @@ mod internals {
                     });
                     continue;
                 };
+                if !validate_gpu {
+                    continue;
+                }
+                let source = module
+                    .native_asset(entry.id, backend)
+                    .expect("shared loader captures native assets")
+                    .text;
                 let extension = match dialect {
                     SourceDialect::Metal => "metal",
                     SourceDialect::Cuda => "cu",
@@ -437,35 +738,59 @@ mod internals {
                 // Included files are validated against the including entry's
                 // ABI, exactly like the asset itself. The ABI is independent
                 // of the file, so build its symbol set once for this entry.
-                let allowed = native_abi_symbols(entry, definition, dialect, module.constants())?;
-                for file in std::iter::once(&files.asset).chain(&files.includes) {
-                    validate_native_abi(entry, &allowed, &file.path, &file.text)?;
-                    if dialect == SourceDialect::Vulkan {
-                        validate_vulkan_reserved(entry, &file.path, &file.text)?;
+                let allowed = match native_abi_symbols(entry, definition, dialect, module.constants(), module.constant_functions()) {
+                    Ok(allowed) => allowed,
+                    Err(error) => {
+                        violations.push(error);
+                        continue;
                     }
+                };
+                for file in std::iter::once(&files.asset).chain(&files.includes) {
+                    validate_native_abi(entry, &allowed, &file.path, &file.text, &mut violations);
+                    boundary.check(&file.path, &file.text, &mut violations);
+                    validate_reserved(entry, dialect, &file.path, &file.text, &mut violations);
                 }
                 match dialect {
-                    SourceDialect::Metal => validate_metal_buffer_slots(entry, definition)?,
-                    SourceDialect::Vulkan => validate_vulkan_kernels(entry, definition, source)?,
-                    SourceDialect::Cuda => {}
+                    SourceDialect::Metal => validate_metal_buffer_slots(entry, definition, &mut violations),
+                    SourceDialect::Vulkan => validate_vulkan_kernels(entry, definition, source, &mut violations),
+                    SourceDialect::Cuda => validate_cuda_launch_bounds(entry, definition, source, &mut violations),
                 }
             }
             if any {
                 natives.push(EntryNative {
                     entry: entry.id,
                     cpu,
+                    tuned,
                 });
             }
+        }
+        // A library file every including entry checks breaks a reserved or
+        // boundary rule once, wherever it is included.
+        let mut reported = HashSet::new();
+        violations.retain(|violation| match violation {
+            BuildError::NativeReserved { path, line, column, construct, .. } => {
+                reported.insert((path.clone(), *line, *column, construct.clone()))
+            }
+            BuildError::LibraryBoundary { path, line, column, rule } => {
+                reported.insert((path.clone(), *line, *column, rule.clone()))
+            }
+            _ => true,
+        });
+        if !violations.is_empty() {
+            return Err(BuildError::Natives(violations));
         }
         Ok(natives)
     }
 
+    /// Every `SEISMIC_*` name `source` spells is generated for the entry, and
+    /// of surface visibility.
     fn validate_native_abi(
         entry: &EntryInfo,
-        allowed: &HashSet<String>,
+        allowed: &HashMap<String, Visibility>,
         path: &std::path::Path,
         source: &str,
-    ) -> Result<(), BuildError> {
+        violations: &mut Vec<BuildError>,
+    ) {
         let failure = |offset: usize, symbol: &str| {
             let (line, column) = location(source, offset);
             BuildError::NativeAbi {
@@ -477,11 +802,14 @@ mod internals {
             }
         };
         for (symbol, offset) in seismic_identifiers(source) {
-            if !allowed.contains(symbol) {
-                return Err(failure(offset, symbol));
+            match allowed.get(symbol) {
+                None => violations.push(failure(offset, symbol)),
+                Some(Visibility::Surface) => {}
+                Some(Visibility::Library) => {
+                    violations.push(boundary_violation(path, source, offset, Rule::LibrarySymbol(symbol.to_owned())));
+                }
             }
         }
-        Ok(())
     }
 
     /// Metal's argument table holds 31 buffers. The native ABI binds every
@@ -492,7 +820,8 @@ mod internals {
     fn validate_metal_buffer_slots(
         entry: &EntryInfo,
         definition: &NativeImplementation,
-    ) -> Result<(), BuildError> {
+        violations: &mut Vec<BuildError>,
+    ) {
         let tensors = entry
             .parameters
             .iter()
@@ -508,17 +837,24 @@ mod internals {
                 .count();
         let slots = tensors + definition.scratch.len() + 2;
         if slots > METAL_BUFFER_SLOTS {
-            return Err(BuildError::MetalBufferSlots {
+            violations.push(BuildError::MetalBufferSlots {
                 entry: entry.name.clone(),
                 slots,
                 limit: METAL_BUFFER_SLOTS,
             });
         }
-        Ok(())
     }
 
     /// Metal's per-stage buffer argument table size.
     const METAL_BUFFER_SLOTS: usize = 31;
+
+    /// CUDA guarantees 65,536 32-bit registers per block across SM_70..SM_120 and
+    /// at most 255 registers per thread (allocated in 8-register granules = 256).
+    /// Blocks of at most 256 threads always fit (`256 * 256 == 65,536`); any wider
+    /// block can exceed the register budget unless the kernel declares
+    /// `__launch_bounds__` so `ptxas` caps registers per thread and cannot drop
+    /// `CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK` below the launch's thread count.
+    pub(super) const CUDA_UNBOUNDED_THREADS_LIMIT: u64 = 256;
 
     /// The typed group-memory views of the Vulkan prefix
     /// (`seismic_runtime`'s `VULKAN_SHARED_VIEWS`), as `SEISMIC_SHARED_<view>`.
@@ -527,8 +863,12 @@ mod internals {
 
     /// Identifiers a Vulkan asset may not use, with why: the prefix and
     /// suffix own the workgroup size, push constants, group memory and
-    /// `main`; float subgroup sums have an implementation-defined order.
-    const VULKAN_RESERVED_IDENTIFIERS: [(&str, &str); 13] = [
+    /// `main`, and the device library owns the reconvergence mode.
+    const VULKAN_RESERVED_IDENTIFIERS: [(&str, &str); 10] = [
+        (
+            "SEISMIC_HAS_MAXIMAL_RECONVERGENCE",
+            "the device library's `seismic_strided*` loops and `seismic_rejoin` own the reconvergence mode",
+        ),
         ("local_size_x", "the workgroup size is generated"),
         ("local_size_y", "the workgroup size is generated"),
         ("local_size_z", "the workgroup size is generated"),
@@ -544,19 +884,183 @@ mod internals {
             "group memory is the generated `seismic_shared_*` views of `shared_bytes`",
         ),
         ("main", "`main` is generated and calls the launch's kernel"),
-        (
-            "subgroupAdd",
-            "float subgroup sums have no fixed order; use `seismic_subgroup_sum_f32` or `seismic_redux_add_*`",
-        ),
-        ("subgroupInclusiveAdd", "subgroup scans have no fixed order"),
-        ("subgroupExclusiveAdd", "subgroup scans have no fixed order"),
-        ("subgroupClusteredAdd", "clustered sums have no fixed order"),
     ];
+
+    /// Why a Vulkan asset may not use the subgroup built-in `identifier`, if
+    /// it may not. Kernels are written for the 32-lane logical subgroup,
+    /// which on 64-lane hardware is half the hardware subgroup; the device
+    /// library maps it to the hardware (`vulkan_prelude.glsl`). A built-in
+    /// that names hardware lanes or subgroups, or spans the hardware
+    /// subgroup, breaks that mapping on 64-lane hardware. Xor shuffles by a
+    /// mask below 32, up and down shuffles whose edge lanes are discarded,
+    /// and subgroup barriers stay within a logical subgroup on both widths.
+    fn vulkan_subgroup_rule(identifier: &str) -> Option<&'static str> {
+        if identifier.starts_with("gl_Subgroup") || identifier == "gl_NumSubgroups" {
+            return Some(
+                "it names hardware lanes or subgroups; use `SEISMIC_LANE`, `SEISMIC_SUBGROUP`, \
+                 `SEISMIC_SUBGROUPS`, `SEISMIC_THREAD` or `SEISMIC_HARDWARE_SUBGROUP`",
+            );
+        }
+        // GLSL's subgroup built-in functions, `subgroup` then a capital;
+        // kernels' own names are snake case.
+        let operation = identifier.strip_prefix("subgroup")?;
+        if !operation.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        match operation {
+            "ShuffleXor" | "ShuffleUp" | "ShuffleDown" | "Barrier" | "MemoryBarrier"
+            | "MemoryBarrierBuffer" | "MemoryBarrierShared" | "MemoryBarrierImage" => None,
+            "Shuffle" => Some("its lane is a hardware lane; use `seismic_shuffle`"),
+            _ if operation.starts_with("Quad") => {
+                Some("quad operations are xor shuffles by a mask below 4 or `seismic_shuffle`")
+            }
+            _ => Some(
+                "it spans the hardware subgroup, both logical subgroups on 64-lane hardware; \
+                 use `seismic_subgroup_*`, `seismic_ballot`, `seismic_uniform_*`, `seismic_steer` or `seismic_hardware_first`",
+            ),
+        }
+    }
+
+    /// Why `identifier` at `offset` in a Vulkan asset breaks the steering form,
+    /// if it does. The hardware subgroup is steered only by `seismic_steer`
+    /// (`vulkan_prelude.glsl`), as the whole condition of an `if`, `while` or
+    /// `for`, so the logical subgroup's predicate it binds is the literal true
+    /// in a 32-lane module and a loop it steers exits at its header: steering
+    /// written otherwise (the 32-lane join called directly, an exit in a
+    /// loop's body) keeps the predicate and the exit in the module the 32-lane
+    /// driver compiles, which it does not fold away.
+    fn vulkan_steering_rule(source: &str, identifier: &str, offset: usize) -> Option<String> {
+        use seismic_lang::native_source::{tokens, TokenKind};
+        if identifier == "seismic_hardware_any" {
+            return Some("`seismic_hardware_any` is `seismic_steer`'s; steer by `seismic_steer`".to_owned());
+        }
+        if identifier != "seismic_steer" {
+            return None;
+        }
+        let whole = "`seismic_steer` is the whole condition of an `if`, `while` or `for`";
+        let toks: Vec<_> = tokens(source).collect();
+        let Some(pos) = toks.iter().position(|t| t.offset == offset) else {
+            return Some(whole.to_owned());
+        };
+        // The condition's opening parenthesis: the innermost one open at `pos`.
+        let mut depth = 0usize;
+        let open = toks[..pos].iter().enumerate().rev().find_map(|(i, t)| {
+            if t.kind == TokenKind::Punctuator {
+                match t.text {
+                    ")" => {
+                        depth += 1;
+                        None
+                    }
+                    "(" if depth == 0 => Some(i),
+                    "(" => {
+                        depth -= 1;
+                        None
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        let Some(open) = open else {
+            return Some(whole.to_owned());
+        };
+        let keyword = open
+            .checked_sub(1)
+            .map(|i| toks[i])
+            .filter(|t| t.kind == TokenKind::Identifier)
+            .map(|t| t.text)
+            .unwrap_or("");
+        let inside = &toks[open + 1..pos];
+        let leading = match keyword {
+            "if" | "while" => {
+                inside.is_empty()
+                    || (inside.len() == 1
+                        && inside[0].kind == TokenKind::Punctuator
+                        && inside[0].text == "!")
+            }
+            // The condition: after the header's one `;` at its own depth.
+            "for" => {
+                let mut semi_count = 0usize;
+                let mut d = 0usize;
+                for t in inside {
+                    if t.kind == TokenKind::Punctuator {
+                        match t.text {
+                            "(" => d += 1,
+                            ")" => d = d.saturating_sub(1),
+                            ";" if d == 0 => semi_count += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                semi_count == 1
+                    && inside
+                        .last()
+                        .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == ";")
+            }
+            _ => false,
+        };
+        // The call's closing parenthesis, and what follows it.
+        if !toks
+            .get(pos + 1)
+            .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == "(")
+        {
+            return Some(whole.to_owned());
+        }
+        let mut depth = 0usize;
+        let close = toks[pos + 1..].iter().enumerate().find_map(|(rel, t)| {
+            if t.kind == TokenKind::Punctuator {
+                match t.text {
+                    "(" => {
+                        depth += 1;
+                        None
+                    }
+                    ")" if depth == 1 => Some(pos + 1 + rel),
+                    ")" => {
+                        depth -= 1;
+                        None
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        let Some(close) = close else {
+            return Some(whole.to_owned());
+        };
+        let trailing = match keyword {
+            "for" => toks
+                .get(close + 1)
+                .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == ";"),
+            _ => toks
+                .get(close + 1)
+                .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == ")"),
+        };
+        if !leading || !trailing {
+            return Some(whole.to_owned());
+        }
+        if keyword == "if" {
+            let body = toks[close + 2..]
+                .iter()
+                .find(|t| !(t.kind == TokenKind::Punctuator && t.text == "{"));
+            if body.is_some_and(|t| {
+                t.kind == TokenKind::Identifier && matches!(t.text, "break" | "continue")
+            }) {
+                return Some(
+                    "a loop steered by `seismic_steer` exits at its header, `for (...; seismic_steer(live, p); ...)` \
+                     or `while (seismic_steer(live, p))`, not by a `break` or `continue` in its body"
+                        .to_owned(),
+                );
+            }
+        }
+        None
+    }
 
     /// Directives the prefix owns.
     const VULKAN_RESERVED_DIRECTIVES: [&str; 2] = ["version", "extension"];
 
-    fn location(source: &str, offset: usize) -> (usize, usize) {
+    pub(crate) fn location(source: &str, offset: usize) -> (usize, usize) {
         let prefix = &source[..offset];
         let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
         let column = prefix
@@ -565,11 +1069,17 @@ mod internals {
         (line, column)
     }
 
-    fn validate_vulkan_reserved(
+    /// Refuses, in every dialect's authored sources, the constructs that would reach a floating
+    /// result or mutated tensor other than through its owner handle, and in Vulkan the constructs
+    /// the generated prefix and suffix own and the subgroup built-ins that break the logical
+    /// subgroup ([`vulkan_subgroup_rule`]). Each refusal names its rule.
+    fn validate_reserved(
         entry: &EntryInfo,
+        dialect: SourceDialect,
         path: &std::path::Path,
         source: &str,
-    ) -> Result<(), BuildError> {
+        violations: &mut Vec<BuildError>,
+    ) {
         let reserved = |offset: usize, construct: String| {
             let (line, column) = location(source, offset);
             BuildError::NativeReserved {
@@ -580,36 +1090,194 @@ mod internals {
                 construct,
             }
         };
-        let mut offset = 0;
-        for line in source.split_inclusive('\n') {
-            let trimmed = line.trim_start();
-            if let Some(directive) = trimmed.strip_prefix('#') {
-                let name = directive
-                    .trim_start()
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap_or("");
-                if VULKAN_RESERVED_DIRECTIVES.contains(&name) {
-                    return Err(reserved(
-                        offset + (line.len() - trimmed.len()),
-                        format!("`#{name}` is generated by the Vulkan prefix"),
-                    ));
+        if dialect == SourceDialect::Vulkan {
+            use seismic_lang::native_source::{tokens, TokenKind};
+            let mut iter = tokens(source).peekable();
+            while let Some(tok) = iter.next() {
+                if tok.first && tok.kind == TokenKind::Punctuator && tok.text == "#" {
+                    if let Some(next) = iter.peek() {
+                        if !next.first
+                            && next.kind == TokenKind::Identifier
+                            && VULKAN_RESERVED_DIRECTIVES.contains(&next.text)
+                        {
+                            let name = next.text;
+                            violations.push(reserved(
+                                tok.offset,
+                                format!("prefix-owned directive: `#{name}` is generated by the Vulkan prefix"),
+                            ));
+                        }
+                    }
                 }
             }
-            offset += line.len();
         }
         for (identifier, offset) in identifiers(source) {
+            if let Some(rule) = owner_rule(dialect, source, identifier, offset) {
+                violations.push(reserved(offset, rule));
+            }
+            if dialect != SourceDialect::Vulkan {
+                continue;
+            }
             if let Some((_, why)) = VULKAN_RESERVED_IDENTIFIERS
                 .iter()
                 .find(|(name, _)| *name == identifier)
             {
-                return Err(reserved(
+                violations.push(reserved(
                     offset,
-                    format!("`{identifier}` is reserved: {why}"),
+                    format!("reserved identifier: `{identifier}` is reserved: {why}"),
+                ));
+            }
+            if let Some(why) = vulkan_subgroup_rule(identifier) {
+                violations.push(reserved(
+                    offset,
+                    format!("logical subgroup: `{identifier}` is refused: {why}"),
+                ));
+            }
+            if let Some(why) = vulkan_steering_rule(source, identifier, offset) {
+                violations.push(reserved(offset, format!("hardware steering: {why}")));
+            }
+            if matches!(identifier, "seismic_base" | "seismic_kind" | "seismic_table") {
+                violations.push(reserved(
+                    offset,
+                    format!("handle field: `{identifier}` is a field of the element owner's handle"),
                 ));
             }
         }
-        Ok(())
+    }
+
+    /// The owner rule `identifier` at `offset` breaks, if any:
+    /// - a literal buffer index (`SEISMIC_PTR(<n>`, `[[buffer(<n>`, `seismic_buffer_<n>`), which
+    ///   reaches a buffer around the ABI macros that define which tensors have one;
+    /// - `Cell<`: a Metal handle's typed cells come only from the generated parameter declaration
+    ///   and `out_over_scratch`;
+    /// - a handle construction where the dialect builds a handle from an address
+    ///   ([`handle_built_from_memory`]): only the ABI macros and the library build one.
+    fn owner_rule(
+        dialect: SourceDialect,
+        source: &str,
+        identifier: &str,
+        offset: usize,
+    ) -> Option<String> {
+        let after = &source[offset + identifier.len()..];
+        let literal_argument = |after: &str| {
+            after
+                .trim_start()
+                .strip_prefix('(')
+                .is_some_and(|argument| argument.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        };
+        let literal = match identifier {
+            "SEISMIC_PTR" => literal_argument(after),
+            "buffer" => source[..offset].trim_end().ends_with("[[") && literal_argument(after),
+            _ => identifier
+                .strip_prefix("seismic_buffer_")
+                .is_some_and(|index| index.starts_with(|c: char| c.is_ascii_digit())),
+        };
+        if literal {
+            return Some(format!(
+                "literal buffer index: `{identifier}` with a number reaches a buffer by position; \
+                 a tensor is reached by its ABI macro, a floating result or mutated tensor only by \
+                 its owner handle"
+            ));
+        }
+        if identifier == "Cell" && after.trim_start().starts_with('<') {
+            return Some(
+                "typed cells: `Cell<` is the owner's; a handle's cells come only from the generated \
+                 parameter declaration and `out_over_scratch`"
+                    .to_owned(),
+            );
+        }
+        if matches!(identifier, "abi_out" | "abi_slab_out") {
+            return Some(format!(
+                "ABI constructor: `{identifier}` is the ABI prefix's; a kernel reaches its handle \
+                 through `SEISMIC_RESULT_<n>_OUT` or `SEISMIC_OUT_<NAME>`, and scratch through \
+                 `out_over_scratch`"
+            ));
+        }
+        if matches!(identifier, "Out" | "SlabOut" | "Stored")
+            && handle_built_from_memory(dialect)
+            && handle_construction(after)
+        {
+            return Some(format!(
+                "handle construction: `{identifier}` is built over memory only by the ABI macros \
+                 (`SEISMIC_RESULT_<n>_OUT`, `SEISMIC_OUT_<NAME>`) and `out_over_scratch`"
+            ));
+        }
+        None
+    }
+
+    /// Whether the dialect builds an owner handle from an address. CUDA (`Out(u8 *)`) and Vulkan
+    /// (`Out(uint64_t, kind)`) do, so a kernel may not construct one. A Metal handle is built from
+    /// `device Cell<E> *` cells of its own element, which a kernel holds only from the generated
+    /// parameter declaration or `out_over_scratch`, so constructing one over them is the kernel's.
+    fn handle_built_from_memory(dialect: SourceDialect) -> bool {
+        match dialect {
+            SourceDialect::Metal => false,
+            SourceDialect::Cuda | SourceDialect::Vulkan => true,
+        }
+    }
+
+    /// Whether `rest`, the source after `Out` or `SlabOut`, constructs a handle: a call or brace
+    /// initializer, with or without template arguments, or a declaration initialized directly
+    /// (`Out<E> name(..);`, `name{..}`, `name = {..}`). A function returning a handle (`) {`), a
+    /// reference or pointer to one, and the null handle (`(nullptr)`) are not.
+    fn handle_construction(rest: &str) -> bool {
+        let mut rest = rest.trim_start();
+        if rest.starts_with('<') {
+            let Some(end) = matching(rest) else {
+                return false;
+            };
+            rest = rest[end..].trim_start();
+        }
+        if rest.starts_with(['(', '{']) {
+            return !null_handle(rest);
+        }
+        let name = rest
+            .bytes()
+            .take_while(|byte| *byte == b'_' || byte.is_ascii_alphanumeric())
+            .count();
+        if name == 0 || rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return false;
+        }
+        let initializer = rest[name..].trim_start();
+        if initializer.starts_with('{') {
+            return !null_handle(initializer);
+        }
+        if let Some(value) = initializer.strip_prefix('=') {
+            return value.trim_start().starts_with('{');
+        }
+        initializer.starts_with('(')
+            && !null_handle(initializer)
+            && matching(initializer)
+                .is_some_and(|end| initializer[end..].trim_start().starts_with([';', ',']))
+    }
+
+    /// The end of the bracketed text `text` opens (`<`, `(` or `{`), past its closing bracket.
+    /// Template arguments end at a `;`, `{` or `}` first: then `<` was not one.
+    fn matching(text: &str) -> Option<usize> {
+        let (open, close) = match text.as_bytes().first()? {
+            b'<' => (b'<', b'>'),
+            b'(' => (b'(', b')'),
+            b'{' => (b'{', b'}'),
+            _ => return None,
+        };
+        let mut depth = 0usize;
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == open {
+                depth += 1;
+            } else if byte == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            } else if open == b'<' && matches!(byte, b';' | b'{' | b'}') {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether the bracketed `text` holds only `nullptr`: the null handle, over no memory.
+    fn null_handle(text: &str) -> bool {
+        matching(text).is_some_and(|end| text[1..end - 1].trim() == "nullptr")
     }
 
     /// Every launch's kernel is a `void <kernel>()` function of the expanded
@@ -618,7 +1286,8 @@ mod internals {
         entry: &EntryInfo,
         definition: &NativeImplementation,
         source: &str,
-    ) -> Result<(), BuildError> {
+        violations: &mut Vec<BuildError>,
+    ) {
         let tokens = identifiers(source);
         for launch in &definition.launches {
             let defined = tokens.windows(2).any(|pair| {
@@ -633,13 +1302,261 @@ mod internals {
                         .is_some_and(|rest| rest.trim_start().starts_with(')'))
             });
             if !defined {
-                return Err(BuildError::NativeKernelMissing {
+                violations.push(BuildError::NativeKernelMissing {
                     entry: entry.name.clone(),
                     kernel: launch.kernel.clone(),
                 });
             }
         }
-        Ok(())
+    }
+
+    fn validate_cuda_launch_bounds(
+        entry: &EntryInfo,
+        definition: &NativeImplementation,
+        source: &str,
+        violations: &mut Vec<BuildError>,
+    ) {
+        use seismic_lang::native_source::{tokens, TokenKind};
+        let toks: Vec<_> = tokens(source).collect();
+        for launch in &definition.launches {
+            let param_range = |name: &str| {
+                launch
+                    .params
+                    .iter()
+                    .chain(&definition.params)
+                    .find(|param| param.name == name)
+                    .and_then(|param| {
+                        let min = *param.values.iter().min()?;
+                        let max = *param.values.iter().max()?;
+                        Some((min, max))
+                    })
+            };
+            let max_threads = launch.group_extent.iter().try_fold(1u64, |product, axis| {
+                let (_, hi) = cuda_nat_bounds(axis, &param_range);
+                match (product, hi) {
+                    (0, _) | (_, Some(0)) => Some(0),
+                    (p, Some(h)) => p.checked_mul(h),
+                    _ => None,
+                }
+            });
+            if max_threads.is_some_and(|max| max <= CUDA_UNBOUNDED_THREADS_LIMIT) {
+                continue;
+            }
+            let written_grid = launch.grid.is_some();
+            let has_bounds = if written_grid {
+                toks.iter().any(|token| {
+                    token.kind == TokenKind::Identifier
+                        && token.text == "WRITTEN_GRID_LAUNCH_BOUNDS"
+                })
+            } else {
+                cuda_kernel_has_launch_bounds(&toks, &launch.kernel)
+            };
+            if !has_bounds {
+                violations.push(BuildError::CudaLaunchBoundsMissing {
+                    entry: entry.name.clone(),
+                    kernel: launch.kernel.clone(),
+                    max_threads,
+                    written_grid,
+                });
+            }
+        }
+    }
+
+    /// Inclusive `(lower, upper)` bounds on a CUDA launch expression, returning
+    /// `None` for an unbounded end. Conservative on the upper end so any launch
+    /// that may exceed [`CUDA_UNBOUNDED_THREADS_LIMIT`] requires `__launch_bounds__`.
+    fn cuda_nat_bounds(
+        expr: &seismic_lang::checked::NativeNatExpr,
+        param_range: &impl Fn(&str) -> Option<(u64, u64)>,
+    ) -> (Option<u64>, Option<u64>) {
+        use seismic_lang::checked::NativeNatExpr;
+        match expr {
+            NativeNatExpr::Constant(value) => (Some(*value), Some(*value)),
+            NativeNatExpr::Parameter(name) => match param_range(name) {
+                Some((lo, hi)) => (Some(lo), Some(hi)),
+                None => (Some(0), None),
+            },
+            NativeNatExpr::Dimension(_) | NativeNatExpr::Element(..) | NativeNatExpr::Device(_) => {
+                (Some(0), None)
+            }
+            NativeNatExpr::Add(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                (
+                    alo.and_then(|x| blo.and_then(|y| x.checked_add(y))),
+                    ahi.and_then(|x| bhi.and_then(|y| x.checked_add(y))),
+                )
+            }
+            NativeNatExpr::Sub(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo
+                    .and_then(|x| bhi.map(|y| x.saturating_sub(y)))
+                    .or(Some(0));
+                let hi = ahi.map(|x| x.saturating_sub(blo.unwrap_or(0)));
+                (lo, hi)
+            }
+            NativeNatExpr::Mul(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo.and_then(|x| blo.and_then(|y| x.checked_mul(y)));
+                let hi = match (ahi, bhi) {
+                    (Some(0), _) | (_, Some(0)) => Some(0),
+                    (Some(x), Some(y)) => x.checked_mul(y),
+                    _ => None,
+                };
+                (lo, hi)
+            }
+            NativeNatExpr::Div(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo
+                    .and_then(|x| bhi.filter(|&y| y > 0).map(|y| x / y))
+                    .or(Some(0));
+                let hi = ahi.map(|x| match blo {
+                    Some(y) if y > 0 => x / y,
+                    _ => x,
+                });
+                (lo, hi)
+            }
+            NativeNatExpr::CeilDiv(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo
+                    .and_then(|x| bhi.filter(|&y| y > 0).map(|y| x.div_ceil(y)))
+                    .or(Some(0));
+                let hi = ahi.map(|x| match blo {
+                    Some(y) if y > 0 => x.div_ceil(y),
+                    _ => x,
+                });
+                (lo, hi)
+            }
+            NativeNatExpr::Rem(a, b) => {
+                let (_, ahi) = cuda_nat_bounds(a, param_range);
+                let (_, bhi) = cuda_nat_bounds(b, param_range);
+                let hi = match (ahi, bhi) {
+                    (Some(x), Some(y)) if y > 0 => Some(x.min(y - 1)),
+                    (_, Some(y)) if y > 0 => Some(y - 1),
+                    (Some(x), None) => Some(x),
+                    _ => None,
+                };
+                (Some(0), hi)
+            }
+            NativeNatExpr::Min(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = alo.and_then(|x| blo.map(|y| x.min(y)));
+                let hi = match (ahi, bhi) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                };
+                (lo, hi)
+            }
+            NativeNatExpr::Max(a, b) => {
+                let (alo, ahi) = cuda_nat_bounds(a, param_range);
+                let (blo, bhi) = cuda_nat_bounds(b, param_range);
+                let lo = match (alo, blo) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                };
+                let hi = ahi.and_then(|x| bhi.map(|y| x.max(y)));
+                (lo, hi)
+            }
+        }
+    }
+
+    /// Whether every `__global__` definition of `kernel` in `toks` carries a
+    /// `__launch_bounds__(...)` attribute (placed before `__global__`, between
+    /// `__global__` and `void`, or between `void` and `kernel`).
+    fn cuda_kernel_has_launch_bounds(
+        toks: &[seismic_lang::native_source::Token<'_>],
+        kernel: &str,
+    ) -> bool {
+        use seismic_lang::native_source::TokenKind;
+        let skip_launch_bounds = |start: usize| -> (usize, bool) {
+            if toks.get(start).is_some_and(|t| {
+                t.kind == TokenKind::Identifier && t.text == "__launch_bounds__"
+            }) && toks
+                .get(start + 1)
+                .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == "(")
+            {
+                let mut depth = 0usize;
+                let mut i = start + 1;
+                while i < toks.len() {
+                    if toks[i].kind == TokenKind::Punctuator {
+                        if toks[i].text == "(" {
+                            depth += 1;
+                        } else if toks[i].text == ")" {
+                            depth -= 1;
+                            if depth == 0 {
+                                return (i + 1, true);
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            (start, false)
+        };
+        let preceded_by_launch_bounds = |global_index: usize| -> bool {
+            if global_index < 3
+                || toks[global_index - 1].kind != TokenKind::Punctuator
+                || toks[global_index - 1].text != ")"
+            {
+                return false;
+            }
+            let mut depth = 0usize;
+            let mut i = global_index - 1;
+            loop {
+                if toks[i].kind == TokenKind::Punctuator {
+                    if toks[i].text == ")" {
+                        depth += 1;
+                    } else if toks[i].text == "(" {
+                        depth -= 1;
+                        if depth == 0 {
+                            return i > 0
+                                && toks[i - 1].kind == TokenKind::Identifier
+                                && toks[i - 1].text == "__launch_bounds__";
+                        }
+                    }
+                }
+                if i == 0 {
+                    return false;
+                }
+                i -= 1;
+            }
+        };
+
+        let mut definitions = 0usize;
+        for (index, token) in toks.iter().enumerate() {
+            if token.kind != TokenKind::Identifier || token.text != "__global__" {
+                continue;
+            }
+            let (after_global, lb_after_global) = skip_launch_bounds(index + 1);
+            if !toks
+                .get(after_global)
+                .is_some_and(|t| t.kind == TokenKind::Identifier && t.text == "void")
+            {
+                continue;
+            }
+            let (after_void, lb_after_void) = skip_launch_bounds(after_global + 1);
+            if !toks
+                .get(after_void)
+                .is_some_and(|t| t.kind == TokenKind::Identifier && t.text == kernel)
+                || !toks
+                    .get(after_void + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Punctuator && t.text == "(")
+            {
+                continue;
+            }
+            definitions += 1;
+            if !(preceded_by_launch_bounds(index) || lb_after_global || lb_after_void) {
+                return false;
+            }
+        }
+        definitions > 0
     }
 
     fn native_abi_symbols(
@@ -647,23 +1564,25 @@ mod internals {
         definition: &NativeImplementation,
         dialect: SourceDialect,
         constants: &[(String, u64)],
-    ) -> Result<HashSet<String>, BuildError> {
+        functions: &[seismic_lang::checked::ConstantFunction],
+    ) -> Result<HashMap<String, Visibility>, BuildError> {
         let mut abi = AbiSymbols {
             entry: &entry.name,
             symbols: HashMap::new(),
         };
-        // Every module constant, which the rendered source defines when named.
-        for (name, _) in constants {
+        // Every module constant and constant function, which the rendered
+        // source defines when named.
+        for name in constants.iter().map(|(name, _)| name.as_str()).chain(functions.iter().map(|function| function.name())) {
             abi.define(
-                AbiMeaning::Constant(name.clone()),
-                [format!("SEISMIC_CONST_{}", native_macro(name))],
+                AbiMeaning::Constant(name.to_owned()),
+                Symbols::surface([format!("SEISMIC_CONST_{}", native_macro(name))]),
             )?;
         }
         if !definition.launch_scoped() {
             for parameter in &definition.params {
                 abi.define(
                     AbiMeaning::Tune(parameter.name.clone()),
-                    [format!("SEISMIC_TUNE_{}", native_macro(&parameter.name))],
+                    Symbols::surface([format!("SEISMIC_TUNE_{}", native_macro(&parameter.name))]),
                 )?;
             }
         } else {
@@ -678,13 +1597,13 @@ mod internals {
             for parameter in runtime {
                 abi.define(
                     AbiMeaning::Runtime(parameter.name.clone()),
-                    [format!("SEISMIC_RUNTIME_{}", native_macro(&parameter.name))],
+                    Symbols::surface([format!("SEISMIC_RUNTIME_{}", native_macro(&parameter.name))]),
                 )?;
             }
             for launch in &definition.launches {
                 abi.define(
                     AbiMeaning::Forming(launch.kernel.clone()),
-                    [format!("SEISMIC_FORMING_{}", native_macro(&launch.kernel))],
+                    Symbols::surface([format!("SEISMIC_FORMING_{}", native_macro(&launch.kernel))]),
                 )?;
             }
         }
@@ -696,26 +1615,44 @@ mod internals {
             resident = true;
             abi.define(
                 AbiMeaning::Resident(launch.kernel.clone()),
-                [format!("SEISMIC_RESIDENT_{}", native_macro(&launch.kernel))],
+                Symbols::surface([format!("SEISMIC_RESIDENT_{}", native_macro(&launch.kernel))]),
             )?;
         }
         if resident {
             abi.define(
                 AbiMeaning::Abi,
-                ["SEISMIC_GRID_BARRIER".to_owned(), "SEISMIC_RESIDENT_GIVE_UP_WORD".to_owned()],
+                Symbols::surface(["SEISMIC_GRID_BARRIER".to_owned(), "SEISMIC_RESIDENT_GIVE_UP_WORD".to_owned()]),
             )?;
         }
         for scratch in &definition.scratch {
             abi.define(
                 AbiMeaning::Scratch(scratch.name.clone()),
-                [format!("SEISMIC_BUFFER_SCRATCH_{}", native_macro(&scratch.name))],
+                Symbols::surface([format!("SEISMIC_BUFFER_SCRATCH_{}", native_macro(&scratch.name))]),
             )?;
         }
         // The ABI's own names, fixed by the dialect; and the backend's
         // fact every dialect's prefix states.
-        let mut symbols = HashSet::new();
+        let mut symbols = Symbols::default();
         symbols.insert("SEISMIC_BUFFER_SCALAR_RESULTS".to_owned());
         symbols.insert("SEISMIC_PARKS_IN_KERNELS".to_owned());
+        // A `segmented` projection's grouping, stated in every source (no
+        // segments where the entry projects none); a library pastes a
+        // segment's number onto the stem.
+        symbols.insert("SEISMIC_PROJECTION_SEGMENTS".to_owned());
+        symbols.insert("SEISMIC_SEGMENT_WEIGHTS_".to_owned());
+        symbols.insert("SEISMIC_SEGMENT_ORDERED_".to_owned());
+        for segment in 0..seismic_lang::checked::PROJECTION_SEGMENTS {
+            symbols.insert(format!("SEISMIC_SEGMENT_WEIGHTS_{segment}"));
+            symbols.insert(format!("SEISMIC_SEGMENT_ORDERED_{segment}"));
+        }
+        // The device library's names, surface like the names the ABI fixes:
+        // kernels spell them.
+        symbols.extend(library_symbols(dialect));
+        // Universal GPU device properties propagated into every GPU kernel
+        // source (`SEISMIC_DEVICE_*`).
+        for symbol in seismic_lang::device::UNIVERSAL_GPU_MACROS {
+            symbols.insert(symbol.to_owned());
+        }
         match dialect {
             SourceDialect::Cuda => {
                 symbols.insert("SEISMIC_BUFFER_WORDS".to_owned());
@@ -724,8 +1661,6 @@ mod internals {
                     "SEISMIC_PTR",
                     "SEISMIC_PTR_",
                     "SEISMIC_SCALAR_RESULTS",
-                    // Device library (`cuda_prelude.cuh`).
-                    "SEISMIC_PROGRAMMATIC_DEPENDENCY",
                     // Device facts.
                     "SEISMIC_MULTIPROCESSORS",
                 ] {
@@ -742,16 +1677,14 @@ mod internals {
                     "SEISMIC_SCALAR_RESULTS",
                     "SEISMIC_KERNEL",
                     "SEISMIC_SUBGROUP_LANES",
-                    "SEISMIC_LANE",
-                    "SEISMIC_LANE_BASE",
-                    "SEISMIC_SUBGROUP",
-                    "SEISMIC_SUBGROUPS",
                     "SEISMIC_HAS_FLOAT16",
                     "SEISMIC_HAS_MATRIX",
+                    "SEISMIC_HAS_MATRIX_HARDWARE",
                     "SEISMIC_HAS_WIDE_ACCUMULATORS",
                     "SEISMIC_HAS_MIXED_DOT",
                     "SEISMIC_HAS_F32_ATOMIC_ADD",
                     "SEISMIC_HAS_SHARED_INT64_ATOMICS",
+                    "SEISMIC_HAS_MAXIMAL_RECONVERGENCE",
                 ] {
                     symbols.insert(symbol.to_owned());
                 }
@@ -768,18 +1701,18 @@ mod internals {
         for dimension in &entry.dimensions {
             abi.define(
                 AbiMeaning::Dimension(dimension.clone()),
-                [format!("SEISMIC_DIM_{}", native_macro(dimension))],
+                Symbols::surface([format!("SEISMIC_DIM_{}", native_macro(dimension))]),
             )?;
         }
         // A static extent as a plain integer, for `#if` guards.
         for dimension in &definition.statics {
             abi.define(
                 AbiMeaning::Dimension(dimension.clone()),
-                [format!("SEISMIC_STATIC_{}", native_macro(dimension))],
+                Symbols::surface([format!("SEISMIC_STATIC_{}", native_macro(dimension))]),
             )?;
         }
         for element in &entry.element_parameters {
-            let mut symbols = HashSet::new();
+            let mut symbols = Symbols::default();
             add_representation_symbols(
                 &mut symbols,
                 &format!("SEISMIC_ELEMENT_{}", native_macro(element)),
@@ -793,7 +1726,7 @@ mod internals {
         // CUDA's stage (its row, tile and lanes) and fixed words' loads.
         for from in &entry.element_parameters {
             for to in &entry.element_parameters {
-                let mut symbols = HashSet::new();
+                let mut symbols = Symbols::default();
                 let prefix = format!(
                     "SEISMIC_CONVERSION_{}_{}",
                     native_macro(from),
@@ -810,30 +1743,35 @@ mod internals {
                     "KBLOCK_BYTES",
                     "KBLOCK_ALIGNMENT",
                 ] {
-                    symbols.insert(format!("{prefix}_{suffix}"));
+                    symbols.conversion(&prefix, &format!("_{suffix}"));
                 }
                 if dialect == SourceDialect::Cuda {
                     for suffix in ["STAGE_WORDS", "TILE_ROWS", "LANES", "FIXED_LOADS", "FIXED_LOAD"] {
-                        symbols.insert(format!("{prefix}_{suffix}"));
+                        symbols.conversion(&prefix, &format!("_{suffix}"));
                     }
                 }
                 for role in registry::RowPlaneRole::ALL {
                     let role = native_macro(role.name());
-                    symbols.insert(format!("{prefix}_{role}_WORD"));
-                    symbols.insert(format!("{prefix}_{role}_BYTES"));
-                    symbols.insert(format!("{prefix}_{role}_ALIGNMENT"));
+                    for suffix in ["WORD", "BYTES", "ALIGNMENT"] {
+                        symbols.conversion(&prefix, &format!("_{role}_{suffix}"));
+                    }
                 }
                 // The code planes' segments of their span.
                 for role in registry::RowPlaneRole::CODES {
                     let role = native_macro(role.name());
-                    symbols.insert(format!("{prefix}_{role}_FIRST"));
-                    symbols.insert(format!("{prefix}_{role}_UNIT_WORDS"));
-                    symbols.insert(format!("{prefix}_{role}_REST_ALIGNMENT"));
-                    symbols.insert(format!("{prefix}_{role}_CHUNK_BYTES"));
-                    symbols.insert(format!("{prefix}_{role}_CHUNK_ALIGNMENT"));
-                    symbols.insert(format!("{prefix}_{role}_FRAGMENT_ALIGNMENT"));
+                    for suffix in [
+                        "FIRST",
+                        "UNIT_WORDS",
+                        "REST_ALIGNMENT",
+                        "CHUNK_BYTES",
+                        "CHUNK_ALIGNMENT",
+                        "FRAGMENT_ALIGNMENT",
+                    ] {
+                        symbols.conversion(&prefix, &format!("_{role}_{suffix}"));
+                    }
                 }
-                symbols.insert(prefix);
+                // The bare prefix, a binding argument.
+                symbols.conversion(&prefix, "");
                 abi.define(AbiMeaning::Conversion(from.clone(), to.clone()), symbols)?;
             }
         }
@@ -846,20 +1784,32 @@ mod internals {
                 .collect::<Vec<_>>(),
         );
         for ((ordinal, parameter), names) in entry.parameters.iter().enumerate().zip(&names) {
-            let mut symbols = HashSet::new();
+            let mut symbols = Symbols::default();
             match &parameter.kind {
                 // A host port defines nothing: the kernel never accesses it.
                 ParameterSummaryKind::Tensor {
                     access: seismic_lang::checked::TensorAccess::Host { .. },
                     ..
                 } => {}
-                ParameterSummaryKind::Tensor { rank, element, .. } => {
-                    symbols.extend(names.tensor_buffers());
-                    for prefix in names.tensor_prefixes() {
-                        for axis in 0..*rank {
-                            symbols.insert(format!("{prefix}_EXTENT_{axis}"));
-                            symbols.insert(format!("{prefix}_STRIDE_{axis}"));
+                ParameterSummaryKind::Tensor { rank, element, access } => {
+                    let mutated = matches!(access, seismic_lang::checked::TensorAccess::Mutable);
+                    let record = RecordPort::Parameter(parameter.name.clone());
+                    // Each launch's source is formed with that launch's record ports (an entry
+                    // formed whole, at launch 0's), so the asset may name any launch's symbols.
+                    for launch in 0..definition.launches.len().max(1) {
+                        let record_port = definition.launch_records(launch).contains(&record);
+                        match parameter_reach(element_reach(element), mutated, record_port) {
+                            OwnerReach::Raw => symbols.extend(names.tensor_buffers()),
+                            OwnerReach::Owner => symbols.extend(names.tensor_handles(dialect == SourceDialect::Metal)),
+                            // An element parameter binds at formation: the buffer or the handle.
+                            OwnerReach::Bound => {
+                                symbols.extend(names.tensor_buffers());
+                                symbols.extend(names.tensor_handles(dialect == SourceDialect::Metal));
+                            }
                         }
+                    }
+                    for prefix in names.tensor_prefixes() {
+                        add_shape_symbols(&mut symbols, &prefix, *rank);
                         add_element_representation_symbols(&mut symbols, &prefix, element);
                     }
                 }
@@ -884,15 +1834,24 @@ mod internals {
         }
 
         for (ordinal, result) in entry.results.iter().enumerate() {
-            let mut symbols = HashSet::new();
+            let mut symbols = Symbols::default();
             match &result.kind {
                 ResultSummaryKind::Tensor { rank, element } => {
                     let prefix = format!("SEISMIC_RESULT_{ordinal}");
-                    symbols.insert(format!("{prefix}_BUFFER"));
-                    for axis in 0..*rank {
-                        symbols.insert(format!("{prefix}_EXTENT_{axis}"));
-                        symbols.insert(format!("{prefix}_STRIDE_{axis}"));
+                    match element_reach(element) {
+                        OwnerReach::Raw => {
+                            symbols.insert(format!("{prefix}_BUFFER"));
+                        }
+                        // A floating result has an owner handle and no buffer index.
+                        OwnerReach::Owner => {
+                            symbols.extend(owner_result_symbols(dialect, ordinal));
+                        }
+                        OwnerReach::Bound => {
+                            symbols.insert(format!("{prefix}_BUFFER"));
+                            symbols.extend(owner_result_symbols(dialect, ordinal));
+                        }
                     }
+                    add_shape_symbols(&mut symbols, &prefix, *rank);
                     add_element_representation_symbols(&mut symbols, &prefix, element);
                 }
                 ResultSummaryKind::Scalar(_)
@@ -903,7 +1862,11 @@ mod internals {
             }
             abi.define(AbiMeaning::Result(ordinal), symbols)?;
         }
-        Ok(abi.symbols.into_keys().collect())
+        Ok(abi
+            .symbols
+            .into_iter()
+            .map(|(symbol, (_, visibility))| (symbol, visibility))
+            .collect())
     }
 
     /// The declaration a generated ABI symbol stands for.
@@ -944,33 +1907,37 @@ mod internals {
         }
     }
 
-    /// Every symbol an entry's native ABI defines, with its meaning. Every
-    /// generated symbol enters through [`AbiSymbols::define`].
+    /// Every symbol an entry's native ABI defines, with its meaning and
+    /// visibility. Every generated symbol enters through
+    /// [`AbiSymbols::define`].
     struct AbiSymbols<'a> {
         entry: &'a str,
-        symbols: HashMap<String, AbiMeaning>,
+        symbols: HashMap<String, (AbiMeaning, Visibility)>,
     }
 
     impl AbiSymbols<'_> {
         /// Defines `symbols` as `meaning`. A symbol already defined with
         /// another meaning is a collision: the rendered source's later
         /// definition replaces the earlier, so no asset could address both.
-        fn define(
-            &mut self,
-            meaning: AbiMeaning,
-            symbols: impl IntoIterator<Item = String>,
-        ) -> Result<(), BuildError> {
-            for symbol in symbols {
+        fn define(&mut self, meaning: AbiMeaning, symbols: Symbols) -> Result<(), BuildError> {
+            for (symbol, visibility) in symbols.0 {
                 match self.symbols.entry(symbol) {
                     Entry::Vacant(vacant) => {
-                        vacant.insert(meaning.clone());
+                        vacant.insert((meaning.clone(), visibility));
                     }
-                    Entry::Occupied(occupied) if *occupied.get() == meaning => {}
+                    Entry::Occupied(occupied) if occupied.get().0 == meaning => {
+                        assert_eq!(
+                            occupied.get().1,
+                            visibility,
+                            "`{}` has one visibility for one meaning",
+                            occupied.key()
+                        );
+                    }
                     Entry::Occupied(occupied) => {
                         return Err(BuildError::NativeAbiCollision {
                             entry: self.entry.to_owned(),
                             symbol: occupied.key().clone(),
-                            first: occupied.get().to_string(),
+                            first: occupied.get().0.to_string(),
                             second: meaning.to_string(),
                         });
                     }
@@ -980,8 +1947,65 @@ mod internals {
         }
     }
 
+    /// Generated ABI symbols of one declaration, each with who may spell it.
+    #[derive(Default)]
+    struct Symbols(HashMap<String, Visibility>);
+
+    impl Symbols {
+        /// `symbols`, every one of surface visibility.
+        fn surface(symbols: impl IntoIterator<Item = String>) -> Self {
+            let mut out = Self::default();
+            out.extend(symbols);
+            out
+        }
+
+        /// A name the ABI fixes or an entry's own binding name: surface.
+        fn insert(&mut self, symbol: String) {
+            self.add(symbol, Visibility::Surface);
+        }
+
+        fn extend(&mut self, symbols: impl IntoIterator<Item = String>) {
+            for symbol in symbols {
+                self.insert(symbol);
+            }
+        }
+
+        /// `<prefix><suffix>` of a tensor's, element's or result's prefix,
+        /// visible as the visibility table's suffix family states.
+        fn tensor(&mut self, prefix: &str, suffix: &str) {
+            self.add(format!("{prefix}{suffix}"), boundary_visibility(suffix, TENSOR_FAMILIES));
+        }
+
+        /// `<prefix><suffix>` of a conversion's prefix.
+        fn conversion(&mut self, prefix: &str, suffix: &str) {
+            self.add(format!("{prefix}{suffix}"), boundary_visibility(suffix, CONVERSION_FAMILIES));
+        }
+
+        fn add(&mut self, symbol: String, visibility: Visibility) {
+            let previous = self.0.insert(symbol, visibility);
+            assert!(
+                previous.is_none_or(|previous| previous == visibility),
+                "a generated symbol has one visibility"
+            );
+        }
+    }
+
+    /// A tensor's or result's rank, extents and strides.
+    fn add_shape_symbols(symbols: &mut Symbols, prefix: &str, rank: u32) {
+        symbols.tensor(prefix, "_RANK");
+        for axis in 0..rank {
+            symbols.tensor(prefix, &format!("_EXTENT_{axis}"));
+            symbols.tensor(prefix, &format!("_STRIDE_{axis}"));
+        }
+    }
+
+    /// The symbol of a result's owner handle, as the dialect names it.
+    fn owner_result_symbols(dialect: SourceDialect, ordinal: usize) -> Vec<String> {
+        vec![seismic_lang::native_parameter::result_handle(ordinal, dialect == SourceDialect::Metal)]
+    }
+
     fn add_element_representation_symbols(
-        symbols: &mut HashSet<String>,
+        symbols: &mut Symbols,
         prefix: &str,
         element: &ElementSummary,
     ) {
@@ -1002,52 +2026,44 @@ mod internals {
     }
 
     fn add_representation_symbols<'a>(
-        symbols: &mut HashSet<String>,
+        symbols: &mut Symbols,
         prefix: &str,
         representations: impl Iterator<Item = &'a RepresentationInfo>,
     ) {
-        // Authored helper macros commonly receive the ABI family prefix and
-        // token-paste suffixes such as `_PACKET_SIZE` onto it.
-        symbols.insert(prefix.to_owned());
-        symbols.insert(format!("{prefix}_REPRESENTATION"));
+        // The bare prefix, which entries pass as a binding argument.
+        symbols.tensor(prefix, "");
+        symbols.tensor(prefix, "_REPRESENTATION");
         for representation in representations {
-            symbols.insert(format!(
-                "{prefix}_REPRESENTATION_{}",
-                native_macro(representation.representation)
-            ));
-            symbols.insert(format!(
-                "{prefix}_DECODED_{}",
-                native_macro(representation.decoded.name())
-            ));
-            if representation.operands == registry::OperandRecipe::Nvfp4Rows {
-                symbols.insert(format!("{prefix}_OPERANDS_NVFP4"));
-            }
-            symbols.insert(format!("{prefix}_PACKET_SIZE"));
-            symbols.insert(format!("{prefix}_PACKET_ALIGNMENT"));
-            symbols.insert(format!("{prefix}_LOGICAL_GROUP"));
-            symbols.insert(format!("{prefix}_PLANE_COUNT"));
+            symbols.tensor(prefix, &format!("_REPRESENTATION_{}", native_macro(representation.representation)));
+            symbols.tensor(prefix, &format!("_DECODED_{}", native_macro(representation.decoded.name())));
+            symbols.tensor(prefix, "_OPERAND_RECIPE");
+            symbols.tensor(prefix, "_PACKET_SIZE");
+            symbols.tensor(prefix, "_PACKET_ALIGNMENT");
+            symbols.tensor(prefix, "_LOGICAL_GROUP");
+            symbols.tensor(prefix, "_PLANE_COUNT");
             match &representation.kind {
                 registry::RepresentationKind::Dense(_) => {
-                    symbols.insert(format!("{prefix}_KIND_DENSE"));
+                    symbols.tensor(prefix, "_KIND_DENSE");
                 }
                 registry::RepresentationKind::External(_) => {
-                    symbols.insert(format!("{prefix}_KIND_EXTERNAL"));
+                    symbols.tensor(prefix, "_KIND_EXTERNAL");
+                    symbols.tensor(prefix, "_GRID_PLANAR");
+                    symbols.tensor(prefix, "_GRID_SCALE_BYTES");
+                    symbols.tensor(prefix, "_GRID_TILE_ROWS");
+                    symbols.tensor(prefix, "_GRID_TILE_COLUMNS");
                 }
                 // The row-layout ABI of the frozen weight-storage interface
                 // (native-program-execution.md, "Weight storage").
                 registry::RepresentationKind::PackedRows(layout) => {
-                    symbols.insert(format!("{prefix}_KIND_PACKED"));
-                    symbols.insert(format!(
-                        "{prefix}_LAYOUT_{}",
-                        native_macro(layout.layout.as_str())
-                    ));
-                    symbols.insert(format!("{prefix}_ROW_STRIDE_BYTES"));
+                    symbols.tensor(prefix, "_KIND_PACKED");
+                    symbols.tensor(prefix, &format!("_LAYOUT_{}", native_macro(layout.layout.as_str())));
+                    symbols.tensor(prefix, "_ROW_STRIDE_BYTES");
                     // Row planes by role (`render_row_roles`).
                     for role in registry::RowPlaneRole::ALL {
                         let role = native_macro(role.name());
-                        symbols.insert(format!("{prefix}_ROW_{role}"));
-                        symbols.insert(format!("{prefix}_ROW_{role}_BYTES"));
-                        symbols.insert(format!("{prefix}_ROW_{role}_TAIL"));
+                        symbols.tensor(prefix, &format!("_ROW_{role}"));
+                        symbols.tensor(prefix, &format!("_ROW_{role}_BYTES"));
+                        symbols.tensor(prefix, &format!("_ROW_{role}_TAIL"));
                     }
                     for suffix in [
                         "ROW_GROUPS",
@@ -1055,6 +2071,7 @@ mod internals {
                         "ROW_ALIGNMENT",
                         "TILE_ROWS",
                         "MMA_KBLOCK",
+                        "MMA_FP4",
                         "MMA_LANES",
                         "MMA_STEP",
                         "MMA_STEP_SLOTS",
@@ -1064,11 +2081,11 @@ mod internals {
                         "RECORD_ENTRY",
                         "RECORD_FACTOR",
                     ] {
-                        symbols.insert(format!("{prefix}_{suffix}"));
+                        symbols.tensor(prefix, &format!("_{suffix}"));
                     }
                     for plane in &layout.planes {
-                        let plane_prefix = format!("{prefix}_PLANE_{}", native_macro(plane.name));
-                        symbols.insert(plane_prefix.clone());
+                        let plane_suffix = format!("_PLANE_{}", native_macro(plane.name));
+                        symbols.tensor(prefix, &plane_suffix);
                         for suffix in [
                             "ROW_OFFSET",
                             "BYTES_PER_ROW",
@@ -1080,16 +2097,16 @@ mod internals {
                             "ENTRY_BITS",
                             "KBLOCK_ENTRIES",
                         ] {
-                            symbols.insert(format!("{plane_prefix}_{suffix}"));
+                            symbols.tensor(prefix, &format!("{plane_suffix}_{suffix}"));
                         }
                     }
                 }
                 registry::RepresentationKind::Packed(layout) => {
-                    symbols.insert(format!("{prefix}_KIND_PACKED"));
-                    symbols.insert(format!("{prefix}_LAYOUT_PACKET"));
+                    symbols.tensor(prefix, "_KIND_PACKED");
+                    symbols.tensor(prefix, "_LAYOUT_PACKET");
                     for (ordinal, plane) in layout.planes.iter().enumerate() {
-                        let plane_prefix = format!("{prefix}_PLANE_{ordinal}");
-                        symbols.insert(format!("{plane_prefix}_NAME_{}", native_macro(plane.name)));
+                        let plane_suffix = format!("_PLANE_{ordinal}");
+                        symbols.tensor(prefix, &format!("{plane_suffix}_NAME_{}", native_macro(plane.name)));
                         for suffix in [
                             "OFFSET",
                             "BYTES_PER_GROUP",
@@ -1098,12 +2115,12 @@ mod internals {
                             "FIELDS",
                             "ENTRY_BITS",
                         ] {
-                            symbols.insert(format!("{plane_prefix}_{suffix}"));
+                            symbols.tensor(prefix, &format!("{plane_suffix}_{suffix}"));
                         }
-                        symbols.insert(format!(
-                            "{plane_prefix}_STORAGE_{}",
-                            native_macro(plane.storage_dtype.name())
-                        ));
+                        symbols.tensor(
+                            prefix,
+                            &format!("{plane_suffix}_STORAGE_{}", native_macro(plane.storage_dtype.name())),
+                        );
                     }
                 }
             }
@@ -1121,6 +2138,111 @@ mod internals {
 
     use seismic_lang::native_name::native_macro;
 
+    fn render_bundle_only(name: &str, identity: &str) -> String {
+        let mut out = String::new();
+        out.push_str("// @generated by seismic-build (bundle); do not edit.\n");
+        out.push_str(&format!(
+            "static __BUNDLE: &[u8] = include_bytes!({:?});\n",
+            format!("{name}.seismicbundle")
+        ));
+        out.push_str("static __MODULE: seismic::generated::ModuleSlot = seismic::generated::ModuleSlot::new();\n");
+        out.push_str("/// The checked module, an opaque token for Seismic's module-wide services.\n");
+        out.push_str("pub fn module() -> Result<std::sync::Arc<seismic::generated::Module>, seismic::CheckedBundleError> { seismic::generated::module_from_bundle(&__MODULE, __BUNDLE) }\n");
+        out.push_str("/// The embedded checked bundle bytes.\n");
+        out.push_str("pub fn bundle_bytes() -> &'static [u8] { __BUNDLE }\n");
+        out.push_str("/// Hex digest of sources plus compiler semantic version.\n");
+        out.push_str(&format!("pub fn identity() -> &'static str {{ {:?} }}\n", identity));
+        out
+    }
+
+    fn render_contracts_only(
+        module: &seismic_lang::checked::CheckedModule,
+    ) -> Result<String, BuildError> {
+        let mut out = String::new();
+        out.push_str("// @generated by seismic-build (contracts); do not edit.\n");
+        for entry in module.entries() {
+            let module_name = rust_ident(&entry.name);
+            out.push_str(&format!("pub mod {module_name} {{\n"));
+            crate::render_contract::render_contract_helpers_only(&mut out, module, entry)?;
+            out.push_str("}\n");
+        }
+        Ok(out)
+    }
+
+    fn render_cpu_only(
+        module: &seismic_lang::checked::CheckedModule,
+        native_assets: &[EntryNative<'_>],
+        cpu_library: Option<&CpuLibrary>,
+    ) -> Result<String, BuildError> {
+        let mut out = String::new();
+        out.push_str("// @generated by seismic-build (cpu-native); do not edit.\n");
+        out.push_str("mod seismic {\n");
+        out.push_str("  pub use seismic_native_cpu as cpu;\n");
+        out.push_str("  pub use seismic_native_cpu::abi as native_cpu;\n");
+        out.push_str("  pub use seismic_native_cpu::OperandRecipe;\n");
+        out.push_str("}\n");
+        out.push_str("pub mod constants {\n");
+        for (name, value) in module.constants() {
+            out.push_str(&format!("  pub const {name}: u64 = {value};\n"));
+        }
+        for function in module.constant_functions() {
+            render_constant_function(&mut out, function);
+        }
+        out.push_str("}\n");
+        if let Some(library) = cpu_library {
+            render_cpu_library(&mut out, library, true);
+        }
+        for entry in module.entries() {
+            let Some(native) = native_assets.iter().find(|native| native.entry == entry.id) else {
+                continue;
+            };
+            let Some(cpu) = &native.cpu else {
+                continue;
+            };
+            let library =
+                cpu_library.expect("a build with a CPU implementation scans its CPU library");
+            let module_name = rust_ident(&entry.name);
+            out.push_str(&format!("pub mod {module_name} {{\n"));
+            out.push_str("  #[allow(unused_imports)]\n  use super::seismic;\n");
+            render_cpu_native(&mut out, entry, cpu, library, true)?;
+            out.push_str("}\n");
+        }
+        Ok(out)
+    }
+
+    fn render_facade(
+        module: &seismic_lang::checked::CheckedModule,
+        native_assets: &[EntryNative<'_>],
+        bundle_crate: &str,
+        contracts_crate: &str,
+        cpu_crate: &str,
+    ) -> Result<String, BuildError> {
+        let mut out = String::new();
+        out.push_str("// @generated by seismic-build (facade); do not edit.\n");
+        out.push_str(&format!("pub use {bundle_crate}::{{bundle_bytes, identity, module}};\n"));
+        out.push_str(&format!("pub use {cpu_crate}::cpu_library;\n"));
+        out.push_str("/// The module constants (`const NAME = INTEGER`) and constant functions (`const NAME(P, ..) = EXPR`), which natives read as `SEISMIC_CONST_NAME`.\npub mod constants {\n");
+        for (name, value) in module.constants() {
+            out.push_str(&format!("  pub const {name}: u64 = {value};\n"));
+        }
+        for function in module.constant_functions() {
+            render_constant_function(&mut out, function);
+        }
+        out.push_str("}\n");
+        for entry in module.entries() {
+            let native = native_assets.iter().find(|native| native.entry == entry.id);
+            render_entry_split(
+                &mut out,
+                module,
+                entry,
+                native,
+                Some((contracts_crate, cpu_crate)),
+                None,
+            )?;
+        }
+        Ok(out)
+    }
+
     fn render(
         module: &seismic_lang::checked::CheckedModule,
         name: &str,
@@ -1134,34 +2256,41 @@ mod internals {
             "static __BUNDLE: &[u8] = include_bytes!({:?});\n",
             format!("{name}.seismicbundle")
         ));
-        out.push_str("static __MODULE: seismic::generated::OnceLock<Result<seismic::generated::Module, seismic::CheckedBundleError>> = seismic::generated::OnceLock::new();\n");
+        out.push_str("static __MODULE: seismic::generated::ModuleSlot = seismic::generated::ModuleSlot::new();\n");
         out.push_str(
             "/// The checked module, an opaque token for Seismic's module-wide services.\n",
         );
-        out.push_str("pub fn module() -> Result<&'static seismic::generated::Module, seismic::CheckedBundleError> { seismic::generated::module_from_bundle(&__MODULE, __BUNDLE) }\n");
+        out.push_str("pub fn module() -> Result<std::sync::Arc<seismic::generated::Module>, seismic::CheckedBundleError> { seismic::generated::module_from_bundle(&__MODULE, __BUNDLE) }\n");
+        out.push_str("/// The embedded checked bundle bytes.\n");
+        out.push_str("pub fn bundle_bytes() -> &'static [u8] { __BUNDLE }\n");
         out.push_str(&format!("pub const IDENTITY: &str = {:?};\n", identity));
-        out.push_str("/// The module constants (`const NAME = INTEGER`), which natives read as `SEISMIC_CONST_NAME`.\npub mod constants {\n");
+        out.push_str("/// The module constants (`const NAME = INTEGER`) and constant functions (`const NAME(P, ..) = EXPR`), which natives read as `SEISMIC_CONST_NAME`.\npub mod constants {\n");
         for (name, value) in module.constants() {
             out.push_str(&format!("  pub const {name}: u64 = {value};\n"));
         }
+        for function in module.constant_functions() {
+            render_constant_function(&mut out, function);
+        }
         out.push_str("}\n");
         if let Some(library) = cpu_library {
-            render_cpu_library(&mut out, library);
+            render_cpu_library(&mut out, library, false);
         }
         for entry in module.entries() {
             let native = native_assets.iter().find(|native| native.entry == entry.id);
-            render_entry(&mut out, entry, native, cpu_library)?;
+            render_entry_split(&mut out, module, entry, native, None, cpu_library)?;
         }
         Ok(out)
     }
 
-    fn render_entry(
+    fn render_entry_split(
         out: &mut String,
+        module: &seismic_lang::checked::CheckedModule,
         entry: &EntryInfo,
         native: Option<&EntryNative<'_>>,
+        split: Option<(&str, &str)>,
         cpu_library: Option<&CpuLibrary>,
     ) -> Result<(), BuildError> {
-        let module_name = ident(&entry.name);
+        let module_name = rust_ident(&entry.name);
         out.push_str(&format!("pub mod {module_name} {{\n"));
         let borrowed = entry.parameters.iter().any(|parameter| {
             matches!(
@@ -1186,7 +2315,7 @@ mod internals {
             let parameter = parameters[0];
             out.push_str(&format!(
                 "    pub {}: {},\n",
-                ident(&parameter.name),
+                rust_ident(&parameter.name),
                 source_parameter_type(parameters, 0)
             ));
         }
@@ -1201,7 +2330,7 @@ mod internals {
             let parameter = parameters[0];
             out.push_str(&format!(
                 "    pub {}: {},\n",
-                ident(&parameter.name),
+                rust_ident(&parameter.name),
                 source_workflow_parameter_type(parameters, 0)
             ));
         }
@@ -1250,7 +2379,7 @@ mod internals {
             for parameter in &entry.element_parameters {
                 out.push_str(&format!(
                     "    pub {}: seismic::Element,\n",
-                    ident(parameter)
+                    rust_ident(parameter)
                 ));
             }
             out.push_str("  }\n");
@@ -1279,6 +2408,15 @@ mod internals {
             "    const NAME: &'static str = {:?};\n",
             entry.name
         ));
+        let matrix_weights = entry
+            .matrix_weights
+            .iter()
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "    const MATRIX_WEIGHTS: &'static [&'static str] = &[{matrix_weights}];\n"
+        ));
         // Argument words travel by value; a prepared native implementation
         // owns only its scalar-result slots, none without scalar results.
         let scalar_words = entry
@@ -1290,7 +2428,7 @@ mod internals {
             "    const NATIVE_SCALAR_RESULT_BYTES: u64 = {};\n",
             scalar_words * ResultClass::WORD_BYTES
         ));
-        out.push_str("    fn module() -> Result<&'static seismic::generated::Module, seismic::CheckedBundleError> { super::module() }\n");
+        out.push_str("    fn module() -> Result<std::sync::Arc<seismic::generated::Module>, seismic::CheckedBundleError> { super::module() }\n");
         out.push_str(&format!(
             "    fn resolve(module: &seismic::generated::Module) -> Result<seismic::generated::EntryToken, seismic::CheckedBundleError> {{ module.entry_named({:?}).ok_or(seismic::CheckedBundleError::Corrupt) }}\n",
             entry.name
@@ -1299,7 +2437,7 @@ mod internals {
         out.push_str("      let mut encoder = seismic::generated::ArgsEncoder::new();\n");
         for parameters in &sources {
             let source = parameters[0];
-            let field = ident(&source.name);
+            let field = rust_ident(&source.name);
             for parameter in parameters {
                 let expression = parameter_access(&field, &parameter.path);
                 match &parameter.kind {
@@ -1371,7 +2509,7 @@ mod internals {
         out.push_str("      let mut encoder = seismic::generated::WorkflowArgsEncoder::new();\n");
         for parameters in &sources {
             let source = parameters[0];
-            let field = ident(&source.name);
+            let field = rust_ident(&source.name);
             for parameter in parameters {
                 let expression = parameter_access(&field, &parameter.path);
                 match &parameter.kind {
@@ -1438,39 +2576,116 @@ mod internals {
         render_invocation_scope(out, entry);
 
         if entry.element_parameters.is_empty() {
-            out.push_str("  pub fn for_device(device: &seismic::Device, options: seismic::PreparationOptions) -> Result<seismic::Kernel<Entry>, seismic::LoadError> { seismic::generated::prepare::<Entry>(device, options, &[]) }\n");
+            out.push_str("  pub fn for_device(charges: &seismic::Charges, options: seismic::PreparationOptions) -> Result<seismic::Kernel<Entry>, seismic::LoadError> { seismic::generated::prepare::<Entry>(charges, options, &[]) }\n");
         } else {
-            out.push_str("  pub fn for_device_with(device: &seismic::Device, options: seismic::PreparationOptions, elements: Elements) -> Result<seismic::Kernel<Entry>, seismic::LoadError> {\n");
-            out.push_str("    seismic::generated::prepare::<Entry>(device, options, &[\n");
+            out.push_str("  pub fn for_device_with(charges: &seismic::Charges, options: seismic::PreparationOptions, elements: Elements) -> Result<seismic::Kernel<Entry>, seismic::LoadError> {\n");
+            out.push_str("    seismic::generated::prepare::<Entry>(charges, options, &[\n");
             for parameter in &entry.element_parameters {
                 out.push_str(&format!(
                     "      ({:?}, elements.{}),\n",
                     parameter,
-                    ident(parameter)
+                    rust_ident(parameter)
                 ));
             }
             out.push_str("    ])\n  }\n");
         }
         if entry.element_parameters.is_empty() {
-            out.push_str("  pub fn start_feedback(device: &seismic::Device, precision: seismic::PrecisionPolicy, options: seismic::FeedbackOptions) -> Result<(seismic::FeedbackPreparation<'_, Entry>, seismic::Kernel<Entry>), seismic::LoadError> { seismic::generated::start_feedback::<Entry>(device, precision, options, &[]) }\n");
+            out.push_str("  pub fn start_feedback(charges: &seismic::Charges, precision: seismic::PrecisionPolicy, options: seismic::FeedbackOptions) -> Result<(seismic::FeedbackPreparation<'_, Entry>, seismic::Kernel<Entry>), seismic::LoadError> { seismic::generated::start_feedback::<Entry>(charges, precision, options, &[]) }\n");
         } else {
-            out.push_str("  pub fn start_feedback_with(device: &seismic::Device, precision: seismic::PrecisionPolicy, options: seismic::FeedbackOptions, elements: Elements) -> Result<(seismic::FeedbackPreparation<'_, Entry>, seismic::Kernel<Entry>), seismic::LoadError> {\n");
+            out.push_str("  pub fn start_feedback_with(charges: &seismic::Charges, precision: seismic::PrecisionPolicy, options: seismic::FeedbackOptions, elements: Elements) -> Result<(seismic::FeedbackPreparation<'_, Entry>, seismic::Kernel<Entry>), seismic::LoadError> {\n");
             out.push_str(
-                "    seismic::generated::start_feedback::<Entry>(device, precision, options, &[\n",
+                "    seismic::generated::start_feedback::<Entry>(charges, precision, options, &[\n",
             );
             for parameter in &entry.element_parameters {
                 out.push_str(&format!(
                     "      ({:?}, elements.{}),\n",
                     parameter,
-                    ident(parameter)
+                    rust_ident(parameter)
                 ));
             }
             out.push_str("    ])\n  }\n");
         }
-        if let Some(native) = native {
-            render_native(out, entry, native, cpu_library)?;
+        if let Some((contracts_crate, cpu_crate)) = split {
+            let prefix = format!("{contracts_crate}::{module_name}::__contract");
+            crate::render_contract::render_contract_delegating(out, module, entry, &prefix)?;
+            if let Some(native) = native {
+                render_native_delegating(out, entry, native, cpu_crate, &module_name)?;
+            }
+        } else {
+            crate::render_contract::render_contract(out, module, entry)?;
+            if let Some(native) = native {
+                render_native(out, entry, native, cpu_library)?;
+            }
         }
         out.push_str("}\n");
+        Ok(())
+    }
+
+    fn render_native_delegating(
+        out: &mut String,
+        entry: &EntryInfo,
+        native: &EntryNative<'_>,
+        cpu_crate: &str,
+        module_name: &str,
+    ) -> Result<(), BuildError> {
+        let elements = !entry.element_parameters.is_empty();
+        let element_list = |out: &mut String| {
+            for parameter in &entry.element_parameters {
+                out.push_str(&format!(
+                    "      ({:?}, elements.{}),\n",
+                    parameter,
+                    rust_ident(parameter)
+                ));
+            }
+        };
+        let cpu = if native.cpu.is_some() {
+            format!("Some(&{cpu_crate}::{module_name}::cpu_native::KERNELS)")
+        } else {
+            "None".to_owned()
+        };
+        if elements {
+            out.push_str("  pub fn native_for_device_with(device: &seismic::Device, elements: Elements, specialization: &seismic::NativeSpecialization) -> Result<seismic::NativeKernel<Entry>, seismic::LoadError> {\n");
+            out.push_str("    seismic::generated::prepare_native::<Entry>(device, specialization, &[\n");
+            element_list(out);
+            out.push_str(&format!("    ], {cpu})\n  }}\n"));
+            out.push_str("  /// Whether preparation on a `backend` device takes `specialization` at `elements`, decided without a device.\n");
+            out.push_str("  pub fn native_admission_with(backend: seismic::BackendName, elements: Elements, specialization: &seismic::NativeSpecialization) -> Result<seismic::NativeAdmission, seismic::CheckedBundleError> {\n");
+            out.push_str("    seismic::generated::admit_native::<Entry>(backend, specialization, &[\n");
+            element_list(out);
+            out.push_str(&format!("    ], {cpu})\n  }}\n"));
+            out.push_str("  pub fn native_entry_with(elements: Elements) -> seismic::BoundEntry<Entry> {\n");
+            out.push_str("    seismic::generated::bound_entry::<Entry>(&[\n");
+            element_list(out);
+            out.push_str(&format!("    ], {cpu})\n  }}\n"));
+            out.push_str("  pub fn native_tune_with<'a>(charges: &seismic::Charges, elements: Elements, statics: &seismic::NativeSpecialization, mut points: impl seismic::PointSource<'a, Entry>, validation: seismic::NumericalRequirement, strategy: seismic::Strategy) -> Result<seismic::TuningResult, seismic::TuneError> {\n");
+            out.push_str("    seismic::generated::tune_native::<Entry>(charges, statics, &[\n");
+            element_list(out);
+            out.push_str(&format!("    ], {cpu}, &mut points, validation, strategy)\n  }}\n"));
+            out.push_str("  pub fn native_search_with<'a>(charges: &seismic::Charges, elements: Elements, statics: &seismic::NativeSpecialization, validation: seismic::NumericalRequirement) -> Result<seismic::NativeSearch<'a, Entry>, seismic::TuneError> {\n");
+            out.push_str("    seismic::generated::search_native::<Entry>(charges, statics, &[\n");
+            element_list(out);
+            out.push_str(&format!("    ], {cpu}, validation)\n  }}\n"));
+            out.push_str("  pub fn native_digest_with(device: &seismic::Device, elements: Elements, statics: &seismic::NativeSpecialization) -> Result<String, seismic::TuneError> {\n");
+            out.push_str("    seismic::generated::digest_native::<Entry>(device, statics, &[\n");
+            element_list(out);
+            out.push_str(&format!("    ], {cpu})\n  }}\n"));
+        } else {
+            out.push_str(&format!("  pub fn native_for_device(device: &seismic::Device, specialization: &seismic::NativeSpecialization) -> Result<seismic::NativeKernel<Entry>, seismic::LoadError> {{ seismic::generated::prepare_native::<Entry>(device, specialization, &[], {cpu}) }}\n"));
+            out.push_str("  /// Whether preparation on a `backend` device takes `specialization`, decided without a device.\n");
+            out.push_str(&format!("  pub fn native_admission(backend: seismic::BackendName, specialization: &seismic::NativeSpecialization) -> Result<seismic::NativeAdmission, seismic::CheckedBundleError> {{ seismic::generated::admit_native::<Entry>(backend, specialization, &[], {cpu}) }}\n"));
+            out.push_str(&format!("  pub fn native_entry() -> seismic::BoundEntry<Entry> {{ seismic::generated::bound_entry::<Entry>(&[], {cpu}) }}\n"));
+            out.push_str(&format!("  pub fn native_tune<'a>(charges: &seismic::Charges, statics: &seismic::NativeSpecialization, mut points: impl seismic::PointSource<'a, Entry>, validation: seismic::NumericalRequirement, strategy: seismic::Strategy) -> Result<seismic::TuningResult, seismic::TuneError> {{ seismic::generated::tune_native::<Entry>(charges, statics, &[], {cpu}, &mut points, validation, strategy) }}\n"));
+            out.push_str(&format!("  pub fn native_search<'a>(charges: &seismic::Charges, statics: &seismic::NativeSpecialization, validation: seismic::NumericalRequirement) -> Result<seismic::NativeSearch<'a, Entry>, seismic::TuneError> {{ seismic::generated::search_native::<Entry>(charges, statics, &[], {cpu}, validation) }}\n"));
+            out.push_str(&format!("  pub fn native_digest(device: &seismic::Device, statics: &seismic::NativeSpecialization) -> Result<String, seismic::TuneError> {{ seismic::generated::digest_native::<Entry>(device, statics, &[], {cpu}) }}\n"));
+        }
+        if !native.tuned {
+            out.push_str("  impl seismic::Untuned for Entry {}\n");
+        }
+        out.push_str("  /// The checked native implementation for the device's backend.\n");
+        out.push_str("  pub fn native_implementation(device: &seismic::Device) -> Result<Option<seismic::OnDevice>, seismic::CheckedBundleError> { seismic::generated::native_implementation::<Entry>(device) }\n");
+        if native.cpu.is_some() {
+            out.push_str(&format!("  pub use {cpu_crate}::{module_name}::cpu_native;\n"));
+        }
         Ok(())
     }
 
@@ -1488,7 +2703,7 @@ mod internals {
                 out.push_str(&format!(
                     "      ({:?}, elements.{}),\n",
                     parameter,
-                    ident(parameter)
+                    rust_ident(parameter)
                 ));
             }
         };
@@ -1515,14 +2730,14 @@ mod internals {
             out.push_str("    seismic::generated::bound_entry::<Entry>(&[\n");
             element_list(out);
             out.push_str(&format!("    ], {cpu})\n  }}\n"));
-            out.push_str("  pub fn native_tune_with<'a>(device: &seismic::Device, elements: Elements, statics: &seismic::NativeSpecialization, mut points: impl seismic::PointSource<'a, Entry>, validation: seismic::NumericalRequirement, strategy: seismic::Strategy) -> Result<seismic::TuningResult, seismic::TuneError> {\n");
-            out.push_str("    seismic::generated::tune_native::<Entry>(device, statics, &[\n");
+            out.push_str("  pub fn native_tune_with<'a>(charges: &seismic::Charges, elements: Elements, statics: &seismic::NativeSpecialization, mut points: impl seismic::PointSource<'a, Entry>, validation: seismic::NumericalRequirement, strategy: seismic::Strategy) -> Result<seismic::TuningResult, seismic::TuneError> {\n");
+            out.push_str("    seismic::generated::tune_native::<Entry>(charges, statics, &[\n");
             element_list(out);
             out.push_str(&format!(
                 "    ], {cpu}, &mut points, validation, strategy)\n  }}\n"
             ));
-            out.push_str("  pub fn native_search_with<'a>(device: &seismic::Device, elements: Elements, statics: &seismic::NativeSpecialization, validation: seismic::NumericalRequirement) -> Result<seismic::NativeSearch<'a, Entry>, seismic::TuneError> {\n");
-            out.push_str("    seismic::generated::search_native::<Entry>(device, statics, &[\n");
+            out.push_str("  pub fn native_search_with<'a>(charges: &seismic::Charges, elements: Elements, statics: &seismic::NativeSpecialization, validation: seismic::NumericalRequirement) -> Result<seismic::NativeSearch<'a, Entry>, seismic::TuneError> {\n");
+            out.push_str("    seismic::generated::search_native::<Entry>(charges, statics, &[\n");
             element_list(out);
             out.push_str(&format!("    ], {cpu}, validation)\n  }}\n"));
             out.push_str("  pub fn native_digest_with(device: &seismic::Device, elements: Elements, statics: &seismic::NativeSpecialization) -> Result<String, seismic::TuneError> {\n");
@@ -1534,16 +2749,19 @@ mod internals {
             out.push_str("  /// Whether preparation on a `backend` device takes `specialization`, decided without a device.\n");
             out.push_str(&format!("  pub fn native_admission(backend: seismic::BackendName, specialization: &seismic::NativeSpecialization) -> Result<seismic::NativeAdmission, seismic::CheckedBundleError> {{ seismic::generated::admit_native::<Entry>(backend, specialization, &[], {cpu}) }}\n"));
             out.push_str(&format!("  pub fn native_entry() -> seismic::BoundEntry<Entry> {{ seismic::generated::bound_entry::<Entry>(&[], {cpu}) }}\n"));
-            out.push_str(&format!("  pub fn native_tune<'a>(device: &seismic::Device, statics: &seismic::NativeSpecialization, mut points: impl seismic::PointSource<'a, Entry>, validation: seismic::NumericalRequirement, strategy: seismic::Strategy) -> Result<seismic::TuningResult, seismic::TuneError> {{ seismic::generated::tune_native::<Entry>(device, statics, &[], {cpu}, &mut points, validation, strategy) }}\n"));
-            out.push_str(&format!("  pub fn native_search<'a>(device: &seismic::Device, statics: &seismic::NativeSpecialization, validation: seismic::NumericalRequirement) -> Result<seismic::NativeSearch<'a, Entry>, seismic::TuneError> {{ seismic::generated::search_native::<Entry>(device, statics, &[], {cpu}, validation) }}\n"));
+            out.push_str(&format!("  pub fn native_tune<'a>(charges: &seismic::Charges, statics: &seismic::NativeSpecialization, mut points: impl seismic::PointSource<'a, Entry>, validation: seismic::NumericalRequirement, strategy: seismic::Strategy) -> Result<seismic::TuningResult, seismic::TuneError> {{ seismic::generated::tune_native::<Entry>(charges, statics, &[], {cpu}, &mut points, validation, strategy) }}\n"));
+            out.push_str(&format!("  pub fn native_search<'a>(charges: &seismic::Charges, statics: &seismic::NativeSpecialization, validation: seismic::NumericalRequirement) -> Result<seismic::NativeSearch<'a, Entry>, seismic::TuneError> {{ seismic::generated::search_native::<Entry>(charges, statics, &[], {cpu}, validation) }}\n"));
             out.push_str(&format!("  pub fn native_digest(device: &seismic::Device, statics: &seismic::NativeSpecialization) -> Result<String, seismic::TuneError> {{ seismic::generated::digest_native::<Entry>(device, statics, &[], {cpu}) }}\n"));
+        }
+        if !native.tuned {
+            out.push_str("  impl seismic::Untuned for Entry {}\n");
         }
         out.push_str("  /// The checked native implementation for the device's backend.\n");
         out.push_str("  pub fn native_implementation(device: &seismic::Device) -> Result<Option<seismic::OnDevice>, seismic::CheckedBundleError> { seismic::generated::native_implementation::<Entry>(device) }\n");
         if let Some(cpu) = &native.cpu {
             let library =
                 cpu_library.expect("a build with a CPU implementation scans its CPU library");
-            render_cpu_native(out, entry, cpu, library)?;
+            render_cpu_native(out, entry, cpu, library, false)?;
         }
         Ok(())
     }
@@ -1570,32 +2788,40 @@ mod internals {
             directory: &std::path::Path,
             assets: &[&std::path::Path],
             files: &mut Vec<(Vec<String>, PathBuf)>,
-        ) -> Result<(), BuildError> {
-            // A new library file changes every CPU implementation's module
-            // tree and digest.
-            println!("cargo:rerun-if-changed={}", directory.display());
+        ) -> Result<bool, BuildError> {
             let mut entries = fs::read_dir(directory)
                 .map_err(BuildError::Io)?
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(BuildError::Io)?;
             entries.sort();
+            let mut has_rs = false;
             for path in entries {
-                let hidden = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with('.'));
-                if hidden {
+                let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                if name.starts_with('.') {
                     continue;
                 }
                 if path.is_dir() {
-                    scan(root, &path, assets, files)?;
+                    // GPU shader trees contain no CPU `.rs` library files; never
+                    // emit `rerun-if-changed` on them so GPU shader edits do not
+                    // invalidate CPU native builds.
+                    if directory == root && matches!(name, "metal" | "cuda" | "vulkan") {
+                        continue;
+                    }
+                    if scan(root, &path, assets, files)? {
+                        has_rs = true;
+                    }
                 } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    has_rs = true;
                     let path = path.canonicalize().map_err(BuildError::Io)?;
                     if assets.contains(&path.as_path()) {
                         continue;
                     }
                     println!("cargo:rerun-if-changed={}", path.display());
+                    let text = fs::read_to_string(&path).map_err(BuildError::Io)?;
+                    if let Some(function) = out_of_line(&text) {
+                        return Err(BuildError::CpuNative { reason: out_of_line_reason(function), path });
+                    }
                     let modules = path
                         .strip_prefix(root)
                         .expect("a scanned file lies under its root")
@@ -1604,7 +2830,7 @@ mod internals {
                         .map(|component| component.as_os_str().to_string_lossy().into_owned())
                         .collect::<Vec<_>>();
                     for module in &modules {
-                        if ident(module) != *module {
+                        if rust_ident(module) != *module {
                             return Err(BuildError::CpuNative {
                                 path,
                                 reason: format!(
@@ -1616,7 +2842,12 @@ mod internals {
                     files.push((modules, path));
                 }
             }
-            Ok(())
+            // Watch subdirectories containing CPU library files (never the root
+            // directory itself, which also contains GPU shader subdirectories).
+            if has_rs && directory != root {
+                println!("cargo:rerun-if-changed={}", directory.display());
+            }
+            Ok(has_rs)
         }
         let mut files = Vec::new();
         for root in roots {
@@ -1648,15 +2879,18 @@ mod internals {
     }
 
     /// The library module tree, once per bindings module.
-    fn render_cpu_library(out: &mut String, library: &CpuLibrary) {
+    fn render_cpu_library(out: &mut String, library: &CpuLibrary, local_seismic: bool) {
         #[derive(Default)]
         struct Node {
             file: Option<PathBuf>,
             children: std::collections::BTreeMap<String, Node>,
         }
-        fn render(out: &mut String, name: &str, node: &Node, depth: usize) {
+        fn render(out: &mut String, name: &str, node: &Node, depth: usize, local_seismic: bool) {
             let indent = "  ".repeat(depth);
             out.push_str(&format!("{indent}pub mod {name} {{\n"));
+            if local_seismic {
+                out.push_str(&format!("{indent}  use super::seismic;\n"));
+            }
             if let Some(file) = &node.file {
                 out.push_str(&format!(
                     "{indent}  include!({:?});\n",
@@ -1664,7 +2898,7 @@ mod internals {
                 ));
             }
             for (child, node) in &node.children {
-                render(out, child, node, depth + 1);
+                render(out, child, node, depth + 1, local_seismic);
             }
             out.push_str(&format!("{indent}}}\n"));
         }
@@ -1679,7 +2913,7 @@ mod internals {
             "/// The CPU library files of the build's source roots, one module per file.\n",
         );
         out.push_str("#[allow(dead_code, unused_imports)]\n");
-        render(out, "cpu_library", &tree, 0);
+        render(out, "cpu_library", &tree, 0, local_seismic);
     }
 
     /// The CPU library element type of a dense dtype a CPU form covers.
@@ -1697,47 +2931,279 @@ mod internals {
 
     /// How a CPU form binds each element parameter of an entry.
     struct CpuElements {
-        /// Parameters the entry stores, with the dense types the form is
-        /// monomorphized over (declared, or the floating default).
+        /// Parameters bound as dense typed buffers, with the dense types the
+        /// form is monomorphized over (declared, or the floating default).
         dense: Vec<(String, Vec<DType>)>,
+        /// Weight operands, reaching the kernel through their resolved
+        /// components.
+        weights: Vec<String>,
         /// External sources the entry only converts.
         external: Vec<String>,
         /// Conversion targets: packed results written by a conversion.
         packed: Vec<String>,
     }
 
-    /// Every other element parameter is only read: a weight operand,
-    /// reaching the kernel through its resolved components.
+    /// Every element parameter's binding is the checker's
+    /// ([`NativeImplementation::cpu_binding`]); a CPU native declaration is
+    /// admitted only when every parameter has one.
     fn cpu_elements(entry: &EntryInfo, definition: &NativeImplementation) -> CpuElements {
-        let domain = &entry.element_domain;
-        let converted = |name: &str| {
-            domain
-                .conversions()
-                .iter()
-                .any(|conversion| conversion.target == ElementTarget::Parameter(name.to_owned()))
-        };
         let mut elements = CpuElements {
             dense: Vec::new(),
+            weights: Vec::new(),
             external: Vec::new(),
             packed: Vec::new(),
         };
-        for parameter in domain.parameters() {
+        for parameter in entry.element_domain.parameters() {
             let name = parameter.name.clone();
-            if converted(&name) {
-                elements.packed.push(name);
-            } else if parameter.uses.stored || parameter.uses.partial_copy {
-                let dtypes = definition
-                    .elements
-                    .iter()
-                    .find(|coverage| coverage.parameter == name)
-                    .map(|coverage| coverage.dtypes.clone())
-                    .unwrap_or_else(|| NativeElementCoverage::DEFAULT.to_vec());
-                elements.dense.push((name, dtypes));
-            } else if parameter.uses.conversion_source && !parameter.uses.decoded_read {
-                elements.external.push(name);
+            match definition.cpu_binding(entry, &name) {
+                Some(CpuBinding::Dense) => {
+                    let dtypes = definition
+                        .elements
+                        .iter()
+                        .find(|coverage| coverage.parameter == name)
+                        .map(|coverage| coverage.dtypes.clone())
+                        .unwrap_or_else(|| NativeElementCoverage::DEFAULT.to_vec());
+                    elements.dense.push((name, dtypes));
+                }
+                Some(CpuBinding::Weights) => elements.weights.push(name),
+                Some(CpuBinding::External) => elements.external.push(name),
+                Some(CpuBinding::Packed) => elements.packed.push(name),
+                None => unreachable!(
+                    "the checker admits a CPU native only where every element parameter has a binding"
+                ),
             }
         }
         elements
+    }
+
+    /// The accessor of entry parameter `ordinal` on a CPU `Context`:
+    /// `arg_<name>`, or `arg_<ordinal>` where another parameter shares the
+    /// lowered sanitized name.
+    fn cpu_argument(entry: &EntryInfo, ordinal: usize) -> String {
+        let key = ident_fragment(&entry.parameters[ordinal].name).to_lowercase();
+        let unique = entry
+            .parameters
+            .iter()
+            .filter(|candidate| ident_fragment(&candidate.name).to_lowercase() == key)
+            .count()
+            == 1;
+        if unique {
+            format!("arg_{key}")
+        } else {
+            format!("arg_{ordinal}")
+        }
+    }
+
+    /// `expression` as a Rust `u64` expression, `const` wherever `read`'s
+    /// are, `read` writing each name it reads (`None`: one it cannot). Its
+    /// arithmetic is the checker's (`NativeNatExpr::evaluate`): an overflow
+    /// or a zero divisor, which fails evaluation there, panics here.
+    fn rust_nat(
+        expression: &seismic_lang::checked::NativeNatExpr,
+        read: &dyn Fn(&seismic_lang::checked::NativeNatExpr) -> Option<String>,
+    ) -> Option<String> {
+        use seismic_lang::checked::NativeNatExpr as E;
+        let pair = |left: &E, right: &E| Some((rust_nat(left, read)?, rust_nat(right, read)?));
+        let checked = |left: &E, right: &E, operation: &str| {
+            pair(left, right).map(|(l, r)| {
+                format!("({l}).checked_{operation}({r}).expect(\"native arithmetic stays within u64\")")
+            })
+        };
+        let select = |left: &E, right: &E, keeps: &str| {
+            pair(left, right).map(|(l, r)| {
+                format!("({{ let (left, right) = ({l}, {r}); if left {keeps} right {{ left }} else {{ right }} }})")
+            })
+        };
+        match expression {
+            E::Constant(value) => Some(format!("{value}u64")),
+            E::Dimension(_) | E::Parameter(_) | E::Element(..) | E::Device(_) => read(expression),
+            E::Add(left, right) => checked(left, right, "add"),
+            E::Sub(left, right) => checked(left, right, "sub"),
+            E::Mul(left, right) => checked(left, right, "mul"),
+            E::Div(left, right) => checked(left, right, "div"),
+            E::Rem(left, right) => checked(left, right, "rem"),
+            E::CeilDiv(left, right) => pair(left, right).map(|(l, r)| format!("({l}).div_ceil({r})")),
+            E::Min(left, right) => select(left, right, "<="),
+            E::Max(left, right) => select(left, right, ">="),
+        }
+    }
+
+    /// `expression` as a CPU kernel's `u64` ([`rust_nat`]), its dimensions
+    /// and parameters read from `cx`; `None` for one that reads an element
+    /// or the device, which a formation's shape never does.
+    fn cpu_nat(expression: &seismic_lang::checked::NativeNatExpr) -> Option<String> {
+        use seismic_lang::checked::NativeNatExpr as E;
+        rust_nat(expression, &|read| match read {
+            E::Dimension(name) => Some(format!("cx.dim_{}()", ident_fragment(name).to_lowercase())),
+            E::Parameter(name) => Some(format!("cx.param_{}()", ident_fragment(name).to_lowercase())),
+            _ => None,
+        })
+    }
+
+    /// A module constant function as a `const fn` of its parameters
+    /// ([`rust_nat`]), so a host derives what a declaration calls it for by
+    /// the declaration's own definition.
+    fn render_constant_function(out: &mut String, function: &seismic_lang::checked::ConstantFunction) {
+        use seismic_lang::checked::NativeNatExpr as E;
+        let parameters = function
+            .parameters()
+            .iter()
+            .map(|parameter| format!("{}: u64", rust_ident(parameter)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = rust_nat(&function.body().nat(), &|read| match read {
+            E::Dimension(name) => Some(rust_ident(name)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("constant function `{}` reads only its parameters", function.name()));
+        out.push_str(&format!(
+            "  #[allow(non_snake_case)]\n  pub const fn {}({parameters}) -> u64 {{\n    {body}\n  }}\n",
+            rust_ident(function.name())
+        ));
+    }
+
+    /// `condition` as a CPU kernel's `bool` ([`cpu_nat`]).
+    fn cpu_condition(condition: &seismic_lang::checked::NativeCondition) -> Option<String> {
+        use seismic_lang::checked::NativeCondition;
+        Some(match condition {
+            NativeCondition::Compare { comparison, left, right } => {
+                format!("({} {} {})", cpu_nat(left)?, comparison.as_str(), cpu_nat(right)?)
+            }
+            NativeCondition::And(left, right) => format!("({} && {})", cpu_condition(left)?, cpu_condition(right)?),
+            NativeCondition::Or(left, right) => format!("({} || {})", cpu_condition(left)?, cpu_condition(right)?),
+        })
+    }
+
+    /// The CPU operator's formation launch of `definition`
+    /// (`NativeFormation`): `<entry>_form`, one work item a part of a row of
+    /// every operand's rows in turn (a window's rows alone), each operand's
+    /// values its prologue (its parameter's rows staged, rounded to the
+    /// activation element `A`, or formed under its norm: `form_input`; or
+    /// the entry's function's whole row), its forms written by
+    /// `projection::form`. The entry's source writes no stage launch.
+    fn render_cpu_formation(
+        out: &mut String,
+        entry: &EntryInfo,
+        cpu: &CpuAsset<'_>,
+        definition: &NativeImplementation,
+        formation: &seismic_lang::checked::NativeFormation,
+        elements: &CpuElements,
+    ) -> Result<(), BuildError> {
+        use seismic_lang::checked::{NativeFormedValues, NativeOperand};
+        let refuse = |reason: String| BuildError::CpuNative { path: cpu.path.clone(), reason };
+        let nat = |expression: &seismic_lang::checked::NativeNatExpr| cpu_nat(expression).ok_or_else(|| refuse(format!("a formation of `{}` reads an element or the device in its shape", entry.name)));
+        let kernel = &definition.launches[formation.launch as usize].kernel;
+        // Each operand's source rows and groups: it forms `groups` runs of
+        // each source row, so `sources * groups` rows (group-major), which
+        // the launch's grid and the operand's buffers hold.
+        let mut shapes = Vec::new();
+        for operand in &formation.operands {
+            shapes.push((format!("({} as usize)", nat(&operand.rows)?), format!("({} as usize)", nat(&operand.groups)?)));
+        }
+        out.push_str(&format!(
+            "    #[inline(always)]\n    fn {kernel}<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], shared: &mut [u8]) {{\n      use lib::projection::projection as operator;\n      let total = {};\n      let mut first = 0usize;\n",
+            shapes.iter().map(|(sources, groups)| format!("{sources} * {groups}")).collect::<Vec<_>>().join(" + ")
+        ));
+        for (operand, (sources, groups)) in formation.operands.iter().zip(&shapes) {
+            let formed = cpu_condition(&operand.formed).ok_or_else(|| refuse(format!("a formation of `{}` reads an element or the device in `formed`", entry.name)))?;
+            let tiles = cpu_condition(&operand.tiles).ok_or_else(|| refuse(format!("a formation of `{}` reads an element or the device in `tiles`", entry.name)))?;
+            let weight_binds = operand
+                .weights
+                .iter()
+                .enumerate()
+                .map(|(index, weight)| format!("let weight_{index} = cx.{}();", cpu_argument(entry, *weight as usize)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let weight_refs = (0..operand.weights.len())
+                .map(|index| format!("&weight_{index} as &dyn operator::Recipe"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let scratch = |ordinal: u32| ident_fragment(&definition.scratch[ordinal as usize].name).to_lowercase();
+            out.push_str(&format!(
+                "      {{\n        let (sources, width, groups) = ({sources}, {} as usize, {groups});\n        let rows = sources * groups;\n        {weight_binds}\n        let weights: [&dyn operator::Recipe; {}] = [{weight_refs}];\n",
+                nat(&operand.width)?,
+                operand.weights.len(),
+            ));
+            // The rows formed (all, or the window's), whether each is formed
+            // whole by its first part, the item's private bytes as the
+            // values read them, and the values of columns `columns` of row
+            // `row` into `out`.
+            let (window, whole, shared, values) = match &operand.values {
+                // The entry's function computes a whole row.
+                NativeFormedValues::Function(function) => {
+                    ("0..rows", true, "shared", format!("{function}(cx, row, out, shared)"))
+                }
+                NativeFormedValues::Parameter { at, within } => {
+                    let Some(NativeOperand::Formed { parameter, norm, .. }) = &definition.scratch[operand.staged as usize].operand else {
+                        return Err(refuse(format!("the formed rows of a `{}` operand are not a formed operand buffer", entry.name)));
+                    };
+                    if !elements.dense.iter().any(|(name, _)| name == "A") {
+                        return Err(refuse(format!("`{}` forms operands but has no activation element `A`", entry.name)));
+                    }
+                    let ParameterSummaryKind::Tensor { rank, element, .. } = &entry.parameters[*parameter as usize].kind else {
+                        return Err(refuse(format!("a `{}` operand is of no tensor parameter", entry.name)));
+                    };
+                    let CpuView::Dense(source_element) = cpu_view(element, elements) else {
+                        return Err(refuse(format!("a `{}` operand's parameter is not dense rows", entry.name)));
+                    };
+                    out.push_str(&format!("        let source = cx.{}();\n", cpu_argument(entry, *parameter as usize)));
+                    let row = match at {
+                        Some(at) => {
+                            out.push_str(&format!("        let at = cx.{}();\n", cpu_argument(entry, *at as usize)));
+                            "at.get([row]) as usize".to_owned()
+                        }
+                        // Formed row `row` is run `row / sources` of source
+                        // row `row % sources`: row `row % sources * groups +
+                        // row / sources` of the source's runs. Only a formed
+                        // row reads it (`row < sources * groups`), so
+                        // `sources` is not zero.
+                        None => "row % sources * groups + row / sources".to_owned(),
+                    };
+                    let window = match within {
+                        Some([first, count]) => {
+                            out.push_str(&format!(
+                                "        let window = {{\n          let first = usize::try_from(cx.{}().get([0])).expect(\"a window's first row is not negative\");\n          first..first + usize::try_from(cx.{}().get([0])).expect(\"a window's row count is not negative\")\n        }};\n",
+                                cpu_argument(entry, *first as usize),
+                                cpu_argument(entry, *count as usize),
+                            ));
+                            "window"
+                        }
+                        None => "0..rows",
+                    };
+                    let values = match norm {
+                        Some(norm) => {
+                            if source_element != "seismic::cpu::F32" || *rank != 2 {
+                                return Err(refuse(format!("a `{}` operand formed under a norm is not of `[ROWS, WIDTH] f32` rows", entry.name)));
+                            }
+                            out.push_str(&format!(
+                                "        let (norm, epsilon) = (cx.{}(), cx.{}());\n",
+                                cpu_argument(entry, norm.weight as usize),
+                                cpu_argument(entry, norm.epsilon as usize)
+                            ));
+                            format!(
+                                "operator::form_input_columns::<E::A>(source.row([{row}, 0]), (norm.k() > 0).then_some(&norm), epsilon, shared, width, columns, out)"
+                            )
+                        }
+                        None if source_element == "E::A" => {
+                            format!("operator::flat_values::<{source_element}, {rank}>(&source, {row}, width, columns, out)")
+                        }
+                        None => format!(
+                            "{{ operator::flat_values::<{source_element}, {rank}>(&source, {row}, width, columns, out); operator::publish_row::<E::A>(out) }}"
+                        ),
+                    };
+                    // Only a normed prologue decodes into the item's private bytes.
+                    (window, false, if norm.is_some() { "shared" } else { "_shared" }, values)
+                }
+            };
+            let columns = if whole { "_columns" } else { "columns" };
+            out.push_str(&format!(
+                "        let formed = operator::Formed {{ rows, width, groups, window: {window}, whole: {whole}, staged: cx.scratch_{}(), quantized: {formed}.then(|| cx.scratch_{}()), tiles: {tiles} && operator::tiled(sources, &weights), weights: &weights }};\n        // SAFETY: the declaration's buffers; every item of the launch forms the same operands, each column of a row once.\n        unsafe {{ operator::form(formed, first, total, group, shared, |row, {columns}, out, {shared}| {values}) }};\n        first += rows;\n      }}\n",
+                scratch(operand.staged),
+                scratch(operand.quantized),
+            ));
+        }
+        out.push_str("      let _ = first;\n    }\n");
+        Ok(())
     }
 
     /// How a CPU kernel views a tensor of one element.
@@ -1756,16 +3222,19 @@ mod internals {
 
     fn cpu_view(element: &ElementSummary, elements: &CpuElements) -> CpuView {
         match element {
-            ElementSummary::Parameter(name)
-                if elements.dense.iter().any(|(dense, _)| dense == name) =>
-            {
-                CpuView::Dense(format!("E::{}", ident(name)))
+            ElementSummary::Parameter(name) => {
+                if elements.dense.iter().any(|(dense, _)| dense == name) {
+                    CpuView::Dense(format!("E::{}", rust_ident(name)))
+                } else if elements.weights.contains(name) {
+                    CpuView::Weights
+                } else if elements.external.contains(name) {
+                    CpuView::External
+                } else if elements.packed.contains(name) {
+                    CpuView::Packed
+                } else {
+                    unreachable!("every element parameter of the entry is bound")
+                }
             }
-            ElementSummary::Parameter(name) if elements.external.contains(name) => {
-                CpuView::External
-            }
-            ElementSummary::Parameter(name) if elements.packed.contains(name) => CpuView::Packed,
-            ElementSummary::Parameter(_) => CpuView::Weights,
             ElementSummary::Fixed(name) => match name.as_str() {
                 "f32" => CpuView::Dense("seismic::cpu::F32".to_owned()),
                 "bf16" => CpuView::Dense("seismic::cpu::Bf16".to_owned()),
@@ -1774,9 +3243,437 @@ mod internals {
                 "u32" => CpuView::Scalars("u32"),
                 "u64" => CpuView::Scalars("u64"),
                 "bool" => CpuView::Scalars("u8"),
+                // Any other fixed element is a registered packed
+                // representation, read through its components.
                 _ => CpuView::Weights,
             },
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RustTokenKind {
+        Ident,
+        Literal,
+        Punct,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct RustToken<'a> {
+        kind: RustTokenKind,
+        text: &'a str,
+    }
+
+    /// Minimal Rust token stream for [`out_of_line`]: skips whitespace and
+    /// comments (including nested block comments) and keeps string/char
+    /// literals opaque while distinguishing lifetimes from char literals.
+    fn rust_tokens(text: &str) -> Vec<RustToken<'_>> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let start = i;
+            match bytes[i] {
+                b if b.is_ascii_whitespace() => {
+                    i += 1;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i + 1 < bytes.len() && depth > 0 {
+                        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                            depth += 1;
+                            i += 2;
+                        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth > 0 {
+                        i = bytes.len();
+                    }
+                }
+                // Raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) and raw idents (`r#ident`).
+                b'r' | b'b' | b'c' => {
+                    let raw_pos = if bytes[i] == b'r' {
+                        Some(i + 1)
+                    } else if bytes.get(i + 1) == Some(&b'r') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                    if let Some(p) = raw_pos {
+                        let mut hashes = 0usize;
+                        while bytes.get(p + hashes) == Some(&b'#') {
+                            hashes += 1;
+                        }
+                        if bytes.get(p + hashes) == Some(&b'"') {
+                            i = p + hashes + 1;
+                            while i < bytes.len() {
+                                if bytes[i] == b'"'
+                                    && i + 1 + hashes <= bytes.len()
+                                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                                {
+                                    i += 1 + hashes;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            out.push(RustToken {
+                                kind: RustTokenKind::Literal,
+                                text: &text[start..i],
+                            });
+                            continue;
+                        } else if bytes[i] == b'r'
+                            && hashes == 1
+                            && bytes
+                                .get(p + 1)
+                                .is_some_and(|&b| b == b'_' || b.is_ascii_alphabetic())
+                        {
+                            i = p + 2;
+                            while i < bytes.len()
+                                && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric())
+                            {
+                                i += 1;
+                            }
+                            out.push(RustToken {
+                                kind: RustTokenKind::Ident,
+                                text: &text[start..i],
+                            });
+                            continue;
+                        }
+                    }
+                    // Byte/C string literals (`b"..."`, `c"..."`) and byte char literals (`b'...'`).
+                    if (bytes[i] == b'b' || bytes[i] == b'c') && bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                            } else if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        out.push(RustToken {
+                            kind: RustTokenKind::Literal,
+                            text: &text[start..i],
+                        });
+                    } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                            } else if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        out.push(RustToken {
+                            kind: RustTokenKind::Literal,
+                            text: &text[start..i],
+                        });
+                    } else {
+                        i += 1;
+                        while i < bytes.len()
+                            && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric())
+                        {
+                            i += 1;
+                        }
+                        out.push(RustToken {
+                            kind: RustTokenKind::Ident,
+                            text: &text[start..i],
+                        });
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    out.push(RustToken {
+                        kind: RustTokenKind::Literal,
+                        text: &text[start..i],
+                    });
+                }
+                b'\'' => {
+                    if bytes.get(i + 1) == Some(&b'\\') {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                            } else if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        out.push(RustToken {
+                            kind: RustTokenKind::Literal,
+                            text: &text[start..i],
+                        });
+                    } else if let Some(ch) = text[i + 1..].chars().next() {
+                        let end = i + 1 + ch.len_utf8();
+                        if bytes.get(end) == Some(&b'\'') {
+                            i = end + 1;
+                            out.push(RustToken {
+                                kind: RustTokenKind::Literal,
+                                text: &text[start..i],
+                            });
+                        } else {
+                            // Lifetime tick `'a`, `'static`, `'_`.
+                            i += 1;
+                            out.push(RustToken {
+                                kind: RustTokenKind::Punct,
+                                text: &text[start..i],
+                            });
+                        }
+                    } else {
+                        i += 1;
+                        out.push(RustToken {
+                            kind: RustTokenKind::Punct,
+                            text: &text[start..i],
+                        });
+                    }
+                }
+                b if b == b'_' || b.is_ascii_alphabetic() => {
+                    i += 1;
+                    while i < bytes.len()
+                        && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric())
+                    {
+                        i += 1;
+                    }
+                    out.push(RustToken {
+                        kind: RustTokenKind::Ident,
+                        text: &text[start..i],
+                    });
+                }
+                b if b.is_ascii_digit() => {
+                    i += 1;
+                    while i < bytes.len()
+                        && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric())
+                    {
+                        i += 1;
+                    }
+                    out.push(RustToken {
+                        kind: RustTokenKind::Literal,
+                        text: &text[start..i],
+                    });
+                }
+                _ => {
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
+                    out.push(RustToken {
+                        kind: RustTokenKind::Punct,
+                        text: &text[start..i],
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The first function with a body in the CPU source `text` that is not
+    /// `#[inline(always)]`. Each form of a CPU entry is a `#[target_feature]`
+    /// function of its tier, into which the authored kernel and everything it
+    /// calls must inline: a function compiled out of line is compiled once,
+    /// without the tier's features, and so are the vector intrinsics it
+    /// reaches. Tests and functions with their own target features are exempt.
+    fn out_of_line(text: &str) -> Option<&str> {
+        let toks = rust_tokens(text);
+        for (i, tok) in toks.iter().enumerate() {
+            if tok.kind != RustTokenKind::Ident || tok.text != "fn" {
+                continue;
+            }
+            let Some(name_tok) = toks.get(i + 1) else {
+                continue;
+            };
+            if name_tok.kind != RustTokenKind::Ident {
+                continue;
+            }
+            let name = name_tok.text;
+
+            // A trait's required method or extern declaration ends at `;`
+            // (outside `(...)` and `[...]`) before any body `{`.
+            let mut parens = 0i32;
+            let mut brackets = 0i32;
+            let has_body = toks[i + 2..].iter().find_map(|t| {
+                if t.kind == RustTokenKind::Punct {
+                    match t.text {
+                        "(" => parens += 1,
+                        ")" => parens -= 1,
+                        "[" => brackets += 1,
+                        "]" => brackets -= 1,
+                        "{" if parens == 0 && brackets == 0 => return Some(true),
+                        ";" if parens == 0 && brackets == 0 => return Some(false),
+                        _ => {}
+                    }
+                }
+                None
+            });
+            if has_body != Some(true) {
+                continue;
+            }
+
+            // Walk backward past arbitrary `fn` qualifiers:
+            // `pub`, `pub(...)`, `const`, `async`, `unsafe`, `default`, `extern`, `extern "ABI"`.
+            let mut pos = i;
+            loop {
+                if pos == 0 {
+                    break;
+                }
+                let prev = toks[pos - 1];
+                if prev.kind == RustTokenKind::Ident
+                    && matches!(
+                        prev.text,
+                        "pub" | "const" | "async" | "unsafe" | "default" | "extern"
+                    )
+                {
+                    pos -= 1;
+                } else if prev.kind == RustTokenKind::Literal
+                    && pos >= 2
+                    && toks[pos - 2].kind == RustTokenKind::Ident
+                    && toks[pos - 2].text == "extern"
+                {
+                    pos -= 2;
+                } else if prev.kind == RustTokenKind::Punct && prev.text == ")" {
+                    let mut depth = 0usize;
+                    let open = toks[..pos].iter().enumerate().rev().find_map(|(k, t)| {
+                        if t.kind == RustTokenKind::Punct {
+                            match t.text {
+                                ")" => {
+                                    depth += 1;
+                                    None
+                                }
+                                "(" if depth == 1 => Some(k),
+                                "(" => {
+                                    depth -= 1;
+                                    None
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(open) = open {
+                        if open > 0
+                            && toks[open - 1].kind == RustTokenKind::Ident
+                            && toks[open - 1].text == "pub"
+                        {
+                            pos = open - 1;
+                            continue;
+                        }
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+
+            // Walk backward across consecutive outer attributes `#[...]`.
+            let mut exempt = false;
+            while pos > 0
+                && toks[pos - 1].kind == RustTokenKind::Punct
+                && toks[pos - 1].text == "]"
+            {
+                let mut depth = 0usize;
+                let open = toks[..pos].iter().enumerate().rev().find_map(|(k, t)| {
+                    if t.kind == RustTokenKind::Punct {
+                        match t.text {
+                            "]" => {
+                                depth += 1;
+                                None
+                            }
+                            "[" if depth == 1 => Some(k),
+                            "[" => {
+                                depth -= 1;
+                                None
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let Some(open) = open else {
+                    break;
+                };
+                if open == 0
+                    || toks[open - 1].kind != RustTokenKind::Punct
+                    || toks[open - 1].text != "#"
+                {
+                    break;
+                }
+                let attr = &toks[open + 1..pos - 1];
+                let is_inline_always = attr.len() == 4
+                    && attr[0]
+                        == RustToken {
+                            kind: RustTokenKind::Ident,
+                            text: "inline",
+                        }
+                    && attr[1]
+                        == RustToken {
+                            kind: RustTokenKind::Punct,
+                            text: "(",
+                        }
+                    && attr[2]
+                        == RustToken {
+                            kind: RustTokenKind::Ident,
+                            text: "always",
+                        }
+                    && attr[3]
+                        == RustToken {
+                            kind: RustTokenKind::Punct,
+                            text: ")",
+                        };
+                let is_test = attr.len() == 1
+                    && attr[0]
+                        == RustToken {
+                            kind: RustTokenKind::Ident,
+                            text: "test",
+                        };
+                let is_target_feature = attr.first().is_some_and(|t| {
+                    *t == RustToken {
+                        kind: RustTokenKind::Ident,
+                        text: "target_feature",
+                    }
+                });
+                if is_inline_always || is_test || is_target_feature {
+                    exempt = true;
+                    break;
+                }
+                pos = open - 1;
+            }
+
+            if !exempt {
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    fn out_of_line_reason(function: &str) -> String {
+        format!(
+            "`{function}` is not declared `#[inline(always)]`: it must inline into its tier boundary, or it is compiled without the tier's features"
+        )
     }
 
     /// The typed CPU view of an entry's native ABI, the authored source, and
@@ -1787,6 +3684,7 @@ mod internals {
         entry: &EntryInfo,
         cpu: &CpuAsset<'_>,
         library: &CpuLibrary,
+        local_seismic: bool,
     ) -> Result<(), BuildError> {
         let definition = cpu.definition;
         let elements = cpu_elements(entry, definition);
@@ -1794,6 +3692,9 @@ mod internals {
         out.push_str(
             "    #![allow(dead_code, non_camel_case_types, unused_imports, clippy::all)]\n",
         );
+        if local_seismic {
+            out.push_str("    use super::seismic;\n");
+        }
         out.push_str("    use seismic::native_cpu::{CpuInvocation, CpuKernelFn, CpuLaunchVariants, CpuNativeKernels, CpuVariant};\n");
         out.push_str("    use seismic::cpu::{Dense, Element, Isa};\n");
         // The asset's own directory: its library neighbours are in scope by
@@ -1847,7 +3748,7 @@ mod internals {
             } else {
                 "Element"
             };
-            out.push_str(&format!("      type {}: {bound};\n", ident(element)));
+            out.push_str(&format!("      type {}: {bound};\n", rust_ident(element)));
         }
         out.push_str("    }\n");
         out.push_str(&format!(
@@ -1865,9 +3766,19 @@ mod internals {
         for dimension in &entry.dimensions {
             out.push_str(&format!(
                 "      pub fn dim_{}(&self) -> u64 {{ self.invocation.word({word}) }}\n",
-                ident(dimension).to_lowercase()
+                ident_fragment(dimension).to_lowercase()
             ));
             word += 1;
+        }
+        // A record port's accessor gives its records (`Records`), each the
+        // port's view without its leading axis at its record's address; the
+        // launches of a CPU form share one context, so they bind the same.
+        let records = &definition.records;
+        if (0..definition.launches.len()).any(|launch| definition.launch_records(launch) != records.as_slice()) {
+            return Err(BuildError::CpuNative {
+                path: cpu.path.clone(),
+                reason: format!("the launches of `{}` share one context, so they list the same record ports", entry.name),
+            });
         }
         let mut buffer = 0usize;
         let tensor = |out: &mut String,
@@ -1875,47 +3786,61 @@ mod internals {
                       view: CpuView,
                       buffer: usize,
                       word: usize,
-                      rank: usize| {
-            let extents = (0..rank)
-                .map(|axis| format!("self.invocation.word({})", word + axis))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let strides = (0..rank)
-                .map(|axis| format!("self.invocation.word({})", word + rank + axis))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let safety =
-                "// SAFETY: the runtime binds every view inside its allocation for the call.";
-            match view {
-                CpuView::Dense(element) => out.push_str(&format!(
-                    "      pub fn {name}(&self) -> seismic::cpu::Tensor<'a, {element}, {rank}> {{ {safety}\n        unsafe {{ seismic::cpu::Tensor::from_raw(self.invocation.buffer({buffer}), [{extents}], [{strides}]) }} }}\n"
-                )),
-                CpuView::Scalars(scalar) => out.push_str(&format!(
-                    "      pub fn {name}(&self) -> seismic::cpu::Scalars<'a, {scalar}, {rank}> {{ {safety}\n        unsafe {{ seismic::cpu::Scalars::from_raw(self.invocation.buffer({buffer}), [{extents}], [{strides}]) }} }}\n"
-                )),
-                CpuView::Weights => out.push_str(&format!(
-                    "      pub fn {name}(&self) -> seismic::cpu::Weights<'a> {{ {safety}\n        unsafe {{ seismic::cpu::Weights::from_tensor(self.invocation.buffer({buffer}), &[{extents}], &[{strides}], self.invocation.weights({buffer})) }} }}\n"
-                )),
-                CpuView::External => out.push_str(&format!(
-                    "      pub fn {name}(&self) -> seismic::cpu::External<'a> {{ {safety}\n        unsafe {{ seismic::cpu::External::from_tensor(self.invocation.buffer({buffer}), &[{extents}], &[{strides}], self.invocation.representation({buffer})) }} }}\n"
-                )),
-                CpuView::Packed => out.push_str(&format!(
-                    "      pub fn {name}(&self) -> seismic::cpu::Packed<'a> {{ {safety}\n        unsafe {{ seismic::cpu::Packed::from_tensor(self.invocation.buffer({buffer}), &[{extents}], &[{strides}], self.invocation.representation({buffer})) }} }}\n"
-                )),
-            }
+                      rank: usize,
+                      record: bool|
+         -> Result<(), BuildError> {
+            let axes = |from: usize, first: usize| {
+                (first..rank)
+                    .map(|axis| format!("self.invocation.word({})", from + axis))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let first = usize::from(record);
+            let (extents, strides) = (axes(word, first), axes(word + rank, first));
+            let (base, constant) = match record {
+                true => ("std::ptr::null_mut()".to_owned(), "std::ptr::null()".to_owned()),
+                false => (format!("self.invocation.buffer({buffer})"), format!("self.invocation.buffer({buffer})")),
+            };
+            let view_rank = rank - first;
+            let (ty, view) = match view {
+                CpuView::Dense(element) => (
+                    format!("seismic::cpu::Tensor<'a, {element}, {view_rank}>"),
+                    format!("seismic::cpu::Tensor::from_raw({base}, [{extents}], [{strides}])"),
+                ),
+                CpuView::Scalars(scalar) => (
+                    format!("seismic::cpu::Scalars<'a, {scalar}, {view_rank}>"),
+                    format!("seismic::cpu::Scalars::from_raw({base}, [{extents}], [{strides}])"),
+                ),
+                CpuView::Weights => (
+                    "seismic::cpu::Weights<'a>".to_owned(),
+                    format!("seismic::cpu::Weights::from_tensor({constant}, &[{extents}], &[{strides}], self.invocation.weights({buffer}))"),
+                ),
+                CpuView::External | CpuView::Packed if record => {
+                    return Err(BuildError::CpuNative {
+                        path: cpu.path.clone(),
+                        reason: format!("record port `{name}` of `{}`: a CPU record is a dense, scalar or weight view", entry.name),
+                    });
+                }
+                CpuView::External => (
+                    "seismic::cpu::External<'a>".to_owned(),
+                    format!("seismic::cpu::External::from_tensor({constant}, &[{extents}], &[{strides}], self.invocation.representation({buffer}))"),
+                ),
+                CpuView::Packed => (
+                    "seismic::cpu::Packed<'a>".to_owned(),
+                    format!("seismic::cpu::Packed::from_tensor({base}, &[{extents}], &[{strides}], self.invocation.representation({buffer}))"),
+                ),
+            };
+            let safety = "// SAFETY: the runtime binds every view inside its allocation for the call, and a record port as its records' table.";
+            out.push_str(&match record {
+                true => format!(
+                    "      pub fn {name}(&self) -> seismic::cpu::slab::Records<{ty}> {{ {safety}\n        unsafe {{ seismic::cpu::slab::Records::from_table(self.invocation.buffer({buffer}), self.invocation.word({word}), {view}) }} }}\n"
+                ),
+                false => format!("      pub fn {name}(&self) -> {ty} {{ {safety}\n        unsafe {{ {view} }} }}\n"),
+            });
+            Ok(())
         };
         for (ordinal, parameter) in entry.parameters.iter().enumerate() {
-            let unique = entry
-                .parameters
-                .iter()
-                .filter(|candidate| candidate.name == parameter.name)
-                .count()
-                == 1;
-            let name = if unique {
-                format!("arg_{}", ident(&parameter.name).to_lowercase())
-            } else {
-                format!("arg_{ordinal}")
-            };
+            let name = cpu_argument(entry, ordinal);
             match &parameter.kind {
                 // A host port is in the words but bound to no buffer
                 // (`abi::bound`): the kernel never accesses it.
@@ -1928,7 +3853,8 @@ mod internals {
                 }
                 ParameterSummaryKind::Tensor { rank, element, .. } => {
                     let rank = *rank as usize;
-                    tensor(out, &name, cpu_view(element, &elements), buffer, word, rank);
+                    let record = records.contains(&RecordPort::Parameter(parameter.name.clone()));
+                    tensor(out, &name, cpu_view(element, &elements), buffer, word, rank, record)?;
                     buffer += 1;
                     word += rank * 2;
                 }
@@ -1976,7 +3902,8 @@ mod internals {
                             ),
                         });
                     }
-                    tensor(out, &format!("result_{ordinal}"), view, buffer, word, rank);
+                    let record = records.contains(&RecordPort::Result(ordinal as u32));
+                    tensor(out, &format!("result_{ordinal}"), view, buffer, word, rank, record)?;
                     buffer += 1;
                     word += rank * 2;
                 }
@@ -1995,10 +3922,29 @@ mod internals {
                 }
             }
         }
+        // One word per emitted operand buffer, after the schema's words, in
+        // buffer order (`abi::emitted_words`), set when a graph is sealed
+        // from the forms of the consumer it pairs the buffer with: bit 0,
+        // the call emits it; on the rows, bits 1.., the consumer's
+        // `OperandRecipe::code`.
+        for scratch in &definition.scratch {
+            if let Some(seismic_lang::checked::NativeOperand::Emitted { result, rows, .. }) = &scratch.operand {
+                let name = ident_fragment(&scratch.name).to_lowercase();
+                out.push_str(&format!(
+                    "      /// Whether the call emits result {result}'s operand into `scratch_{name}`: a sealed graph pairs it.\n      pub fn emits_{name}(&self) -> bool {{ self.invocation.word({word}) & 1 != 0 }}\n"
+                ));
+                if *rows {
+                    out.push_str(&format!(
+                        "      /// The operand recipe of the emitted rows in `scratch_{name}`: its consumer's.\n      pub fn recipe_{name}(&self) -> seismic::OperandRecipe {{ seismic::OperandRecipe::from_code(self.invocation.word({word}) >> 1).expect(\"emitted operand recipe\") }}\n"
+                    ));
+                }
+                word += 1;
+            }
+        }
         for scratch in &definition.scratch {
             out.push_str(&format!(
                 "      pub fn scratch_{}(&self) -> seismic::cpu::Scratch<'a> {{ // SAFETY: the runtime places every scratch buffer for the call, 256-byte aligned.\n        unsafe {{ seismic::cpu::Scratch::from_raw(self.invocation.buffer({buffer})) }} }}\n",
-                ident(&scratch.name).to_lowercase()
+                ident_fragment(&scratch.name).to_lowercase()
             ));
             buffer += 1;
         }
@@ -2006,10 +3952,13 @@ mod internals {
             out.push_str(&format!(
                 "      /// Tuning parameter `{}`.\n      pub fn param_{}(&self) -> u64 {{ self.invocation.param({index}) }}\n",
                 parameter.name,
-                ident(&parameter.name).to_lowercase()
+                ident_fragment(&parameter.name).to_lowercase()
             ));
         }
         out.push_str("    }\n");
+        if let Some(formation) = &definition.formation {
+            render_cpu_formation(out, entry, cpu, definition, formation, &elements)?;
+        }
         out.push_str(&format!(
             "    include!({:?});\n",
             cpu.path.to_string_lossy()
@@ -2046,20 +3995,32 @@ mod internals {
                 "    pub struct {name};\n    impl Elements for {name} {{"
             ));
             for ((element, _), (_, ty)) in elements.dense.iter().zip(binding) {
-                out.push_str(&format!(" type {} = seismic::cpu::{ty};", ident(element)));
+                out.push_str(&format!(" type {} = seismic::cpu::{ty};", rust_ident(element)));
             }
             out.push_str(" }\n");
         }
 
         // The tier boundaries: each form is a `#[target_feature]` function
-        // of its tier, into which the authored kernel and everything it
-        // calls inline.
-        for tier in seismic_native_cpu::Tier::EVERY {
+        // of its tier. The asset is included from its authored path, so the
+        // rule that everything inlines into them is checked here rather than
+        // written in. Everything inlining makes each form a whole copy of its
+        // kernel, so each is the one item of its own module: rustc partitions
+        // codegen units by module, and an entry's forms sharing one would
+        // optimize serially in one LLVM job.
+        if let Some(function) = out_of_line(cpu.text) {
+            return Err(BuildError::CpuNative { path: cpu.path.clone(), reason: out_of_line_reason(function) });
+        }
+        let launch_seismic = if local_seismic {
+            "      use super::seismic;\n"
+        } else {
+            ""
+        };
+        for tier in seismic_cpu_tiers::Tier::EVERY {
             for (launch_index, launch) in definition.launches.iter().enumerate() {
                 for binding in &bindings {
                     let elements = binding_name(binding);
                     out.push_str(&format!(
-                        "    #[cfg(target_arch = {arch:?})]\n    #[target_feature(enable = {features:?})]\n    unsafe fn launch_{launch_index}_{tier}_{elements}(invocation: &CpuInvocation<'_>, group: [u64; 3], shared: &mut [u8]) {{\n      // SAFETY: the runtime calls a form only on a device whose detected tier includes the form's.\n      let l = unsafe {{ <seismic::cpu::{token} as Isa>::assume_detected() }};\n      {kernel}::<seismic::cpu::{token}, {elements}>(l, &Context::new(invocation), group, shared)\n    }}\n",
+                        "    #[cfg(target_arch = {arch:?})]\n    mod launch_{launch_index}_{tier}_{elements} {{\n{launch_seismic}      #[target_feature(enable = {features:?})]\n      pub(super) unsafe fn form(invocation: &seismic::native_cpu::CpuInvocation<'_>, group: [u64; 3], shared: &mut [u8]) {{\n        // SAFETY: the runtime calls a form only on a device whose detected tier includes the form's.\n        let l = unsafe {{ <seismic::cpu::{token} as seismic::cpu::Isa>::assume_detected() }};\n        super::{kernel}::<seismic::cpu::{token}, super::{elements}>(l, &super::Context::new(invocation), group, shared)\n      }}\n    }}\n",
                         arch = tier.arch(),
                         features = tier.features(),
                         tier = tier.name(),
@@ -2072,8 +4033,10 @@ mod internals {
 
         let mut digest = Sha256::new();
         digest.update(cpu.text.as_bytes());
+        // The generated formation is code of the form as its source is.
+        digest.update(format!("{:?}", definition.formation).as_bytes());
         digest.update(library.digest);
-        digest.update(seismic_native_cpu::VERSION.as_bytes());
+        digest.update(seismic_cpu_tiers::VERSION.as_bytes());
         let digest = hex(&digest.finalize().into());
         let element_names = elements
             .dense
@@ -2091,7 +4054,7 @@ mod internals {
                     "      CpuLaunchVariants {{ kernel: {:?}, variants: &[\n",
                     launch.kernel
                 ));
-                for tier in seismic_native_cpu::Tier::EVERY
+                for tier in seismic_cpu_tiers::Tier::EVERY
                     .into_iter()
                     .filter(|tier| tier.arch() == arch)
                 {
@@ -2102,7 +4065,7 @@ mod internals {
                             .collect::<Vec<_>>()
                             .join(", ");
                         out.push_str(&format!(
-                            "        CpuVariant {{ tier: seismic::cpu::Tier::{token}, elements: &[{names}], function: launch_{launch_index}_{tier}_{elements} as CpuKernelFn }},\n",
+                            "        CpuVariant {{ tier: seismic::cpu::Tier::{token}, elements: &[{names}], function: launch_{launch_index}_{tier}_{elements}::form as CpuKernelFn }},\n",
                             token = tier.token(),
                             tier = tier.name(),
                             elements = binding_name(binding),
@@ -2275,7 +4238,7 @@ mod internals {
         for (ordinal, name) in entry.dimensions.iter().enumerate() {
             render_range(
                 out,
-                &format!("dimension_{}", ident(name)),
+                &format!("dimension_{}", ident_fragment(name)),
                 "seismic::BigUint",
                 "Nat",
                 false,
@@ -2297,7 +4260,7 @@ mod internals {
                         .join("_")
                 )
             };
-            let name = format!("{}_{}{}", "parameter", ident(&parameter.name), suffix);
+            let name = format!("{}_{}{}", "parameter", ident_fragment(&parameter.name), suffix);
             match parameter.kind {
                 ParameterSummaryKind::Tensor { .. } => {}
                 ParameterSummaryKind::Scalar(dtype) => {
@@ -2394,7 +4357,7 @@ mod internals {
     }
 
     fn validate_identifier(value: &str) -> Result<(), BuildError> {
-        if ident(value) != value || value.is_empty() {
+        if rust_ident(value) != value || value.is_empty() {
             return Err(BuildError::Environment(format!(
                 "`{value}` is not a Rust module identifier"
             )));
@@ -2402,8 +4365,29 @@ mod internals {
         Ok(())
     }
 
-    fn ident(value: &str) -> String {
-        let mut result = String::new();
+    /// Sanitized ASCII alphanumeric/underscore fragment suitable for prefixed
+    /// Rust identifiers (`arg_<fragment>`, `dim_<fragment>`, `param_<fragment>`,
+    /// etc.). Never emits `r#`.
+    fn ident_fragment(value: &str) -> String {
+        let mut result = String::with_capacity(value.len());
+        for character in value.chars() {
+            if character == '_' || character.is_ascii_alphanumeric() {
+                result.push(character);
+            } else {
+                result.push('_');
+            }
+        }
+        if result.is_empty() {
+            result.push('_');
+        }
+        result
+    }
+
+    /// Standalone Rust identifier: escapes keywords that Rust allows as raw
+    /// identifiers with `r#`, and suffixes `_` for `self`/`Self`/`super`/`crate`
+    /// (which Rust forbids as raw identifiers).
+    fn rust_ident(value: &str) -> String {
+        let mut result = String::with_capacity(value.len());
         for (index, character) in value.chars().enumerate() {
             if character == '_'
                 || character.is_ascii_alphabetic()
@@ -2417,47 +4401,19 @@ mod internals {
         if result.is_empty() || result.as_bytes()[0].is_ascii_digit() {
             result.insert(0, '_');
         }
-        if matches!(
-            result.as_str(),
-            "as" | "break"
-                | "const"
-                | "continue"
-                | "crate"
-                | "else"
-                | "enum"
-                | "extern"
-                | "false"
-                | "fn"
-                | "for"
-                | "if"
-                | "impl"
-                | "in"
-                | "let"
-                | "loop"
-                | "match"
-                | "mod"
-                | "move"
-                | "mut"
-                | "pub"
-                | "ref"
-                | "return"
-                | "self"
-                | "Self"
-                | "static"
-                | "struct"
-                | "super"
-                | "trait"
-                | "true"
-                | "type"
-                | "unsafe"
-                | "use"
-                | "where"
-                | "while"
-                | "async"
-                | "await"
-                | "dyn"
-        ) {
-            result.insert_str(0, "r#");
+        match result.as_str() {
+            "self" | "Self" | "super" | "crate" => {
+                result.push('_');
+            }
+            "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false"
+            | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move"
+            | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait" | "true"
+            | "type" | "unsafe" | "use" | "where" | "while" | "async" | "await" | "dyn"
+            | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override" | "priv"
+            | "try" | "typeof" | "unsized" | "virtual" | "yield" | "gen" => {
+                result.insert_str(0, "r#");
+            }
+            _ => {}
         }
         result
     }
@@ -2470,6 +4426,171 @@ mod internals {
             output.push(DIGITS[(byte & 0xf) as usize] as char);
         }
         output
+    }
+
+    /// The device library every source of `dialect` is formed with, as the
+    /// runtime pastes it into the source's prefix. Metal has none: its one
+    /// library, the resident grid barrier, is pasted only beside a resident
+    /// launch, whose names are defined with it.
+    fn device_library(dialect: SourceDialect) -> &'static str {
+        match dialect {
+            SourceDialect::Cuda => include_str!("../../runtime/src/native/cuda_prelude.cuh"),
+            SourceDialect::Vulkan => include_str!("../../runtime/src/native/vulkan_prelude.glsl"),
+            SourceDialect::Metal => "",
+        }
+    }
+
+    /// The ABI names `dialect`'s device library defines (each `#define
+    /// SEISMIC_*` in it): read from the library, its one source.
+    fn library_symbols(dialect: SourceDialect) -> impl Iterator<Item = String> {
+        device_library(dialect).lines().filter_map(|line| {
+            let name = line.trim_start().strip_prefix("#define")?.trim_start();
+            let name = &name[..name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(name.len())];
+            name.starts_with("SEISMIC_").then(|| name.to_owned())
+        })
+    }
+
+    #[cfg(test)]
+    mod visibility_tests {
+        use super::*;
+
+        /// Every symbol of a representation prefix belongs to a family of the
+        /// visibility table, and only the bare prefix, the kinds, the decoded
+        /// types and the shape are surface.
+        #[test]
+        fn representation_symbols_take_their_family_visibility() {
+            let mut symbols = Symbols::default();
+            add_shape_symbols(&mut symbols, "SEISMIC_WEIGHT", 2);
+            add_representation_symbols(&mut symbols, "SEISMIC_WEIGHT", registry::representations().iter());
+            for (symbol, visibility) in &symbols.0 {
+                let suffix = &symbol["SEISMIC_WEIGHT".len()..];
+                let surface = suffix.is_empty()
+                    || ["_RANK", "_EXTENT_", "_STRIDE_", "_KIND_", "_DECODED_"]
+                        .iter()
+                        .any(|family| suffix.starts_with(family));
+                let expected = if surface { Visibility::Surface } else { Visibility::Library };
+                assert_eq!(*visibility, expected, "{symbol}");
+            }
+            for (symbol, visibility) in [
+                ("SEISMIC_WEIGHT", Visibility::Surface),
+                ("SEISMIC_WEIGHT_STRIDE_1", Visibility::Surface),
+                ("SEISMIC_WEIGHT_KIND_PACKED", Visibility::Surface),
+                ("SEISMIC_WEIGHT_DECODED_F32", Visibility::Surface),
+                ("SEISMIC_WEIGHT_REPRESENTATION", Visibility::Library),
+                ("SEISMIC_WEIGHT_OPERAND_RECIPE", Visibility::Library),
+                ("SEISMIC_WEIGHT_LAYOUT_ROWS16", Visibility::Library),
+                ("SEISMIC_WEIGHT_PACKET_SIZE", Visibility::Library),
+                ("SEISMIC_WEIGHT_ROW_STRIDE_BYTES", Visibility::Library),
+                ("SEISMIC_WEIGHT_TILE_ROWS", Visibility::Library),
+            ] {
+                assert_eq!(symbols.0.get(symbol), Some(&visibility), "{symbol}");
+            }
+        }
+
+        /// A conversion's bare prefix is a binding argument; every suffix is
+        /// the library's.
+        #[test]
+        fn conversion_symbols_are_the_librarys_but_the_prefix() {
+            let mut symbols = Symbols::default();
+            symbols.conversion("SEISMIC_CONVERSION_S_D", "");
+            symbols.conversion("SEISMIC_CONVERSION_S_D", "_WORDS");
+            symbols.conversion("SEISMIC_CONVERSION_S_D", "_CODES_FIRST");
+            assert_eq!(symbols.0["SEISMIC_CONVERSION_S_D"], Visibility::Surface);
+            assert_eq!(symbols.0["SEISMIC_CONVERSION_S_D_WORDS"], Visibility::Library);
+            assert_eq!(symbols.0["SEISMIC_CONVERSION_S_D_CODES_FIRST"], Visibility::Library);
+        }
+
+        #[test]
+        fn rust_ident_and_ident_fragment_handle_keywords_and_prefixes() {
+            assert_eq!(ident_fragment("type"), "type");
+            assert_eq!(ident_fragment("self"), "self");
+            assert_eq!(ident_fragment("a-b.0"), "a_b_0");
+            assert_eq!(ident_fragment(""), "_");
+
+            assert_eq!(rust_ident("type"), "r#type");
+            assert_eq!(rust_ident("match"), "r#match");
+            assert_eq!(rust_ident("async"), "r#async");
+            assert_eq!(rust_ident("self"), "self_");
+            assert_eq!(rust_ident("Self"), "Self_");
+            assert_eq!(rust_ident("super"), "super_");
+            assert_eq!(rust_ident("crate"), "crate_");
+            assert_eq!(rust_ident("0abc"), "_abc");
+            assert_eq!(rust_ident("valid_1"), "valid_1");
+            assert!(validate_identifier("valid_1").is_ok());
+            assert!(validate_identifier("self").is_err());
+            assert!(validate_identifier("type").is_err());
+            assert!(validate_identifier("").is_err());
+        }
+
+        #[test]
+        fn vulkan_steering_rule_is_token_driven() {
+            let check = |src: &str| {
+                let offset = src.find("seismic_steer").expect("contains seismic_steer");
+                vulkan_steering_rule(src, "seismic_steer", offset)
+            };
+
+            assert!(check("if (seismic_steer(live, p)) { x = 1; }").is_none());
+            assert!(check("if (!seismic_steer(live, p)) { x = 1; }").is_none());
+            assert!(check("while (seismic_steer(live, p)) { x = 1; }").is_none());
+            assert!(check("for (uint i = 0; seismic_steer(live, i < n); ++i) { x = 1; }").is_none());
+
+            // Exact token match: `breaker()` and `continued` are not `break`/`continue`.
+            assert!(check("if (seismic_steer(live, p)) { breaker(); }").is_none());
+            assert!(check("if (seismic_steer(live, p)) { continued = true; }").is_none());
+            assert!(check("if (seismic_steer(live, p)) { /* comment */ break; }").is_some());
+            assert!(check("if (seismic_steer(live, p)) continue;").is_some());
+
+            // Comments containing parens or semicolons do not fool the rule.
+            assert!(check("/* ( */ if (seismic_steer(live, p /* ) */)) { x = 1; }").is_none());
+            assert!(check("for (uint i = 0; /* ; */ seismic_steer(live, i < n); ++i) {}").is_none());
+
+            // Unbalanced call or non-whole condition must be rejected (never silently `None`).
+            assert!(check("if (seismic_steer(live, p").is_some());
+            assert!(check("if (a && seismic_steer(live, p)) {}").is_some());
+            assert!(check("if (seismic_steer(live, p) && a) {}").is_some());
+        }
+
+        #[test]
+        fn out_of_line_handles_comments_strings_multiline_attrs_and_qualifiers() {
+            let ok = r##"
+                // fn commented_out() {}
+                /* nested /* fn also_commented() {} */ */
+                const S: &str = "fn in_string() {}";
+                const R: &str = r#"fn in_raw_string() {}"#;
+                type Callback = unsafe extern "C" fn(u32) -> u32;
+
+                trait Helper {
+                    fn required(&self) -> [u8; 4];
+                }
+
+                #[inline(
+                    always
+                )]
+                #[allow(dead_code)]
+                pub(crate) unsafe const fn ok_qualifiers<'a>(x: &'a u8) -> u8 {
+                    let _ = '{';
+                    *x
+                }
+
+                #[target_feature(
+                    enable = "avx2"
+                )]
+                pub unsafe extern "C" fn ok_target() {}
+
+                #[test]
+                async fn ok_test() {}
+            "##;
+            assert_eq!(out_of_line(ok), None);
+
+            let bad_unsafe_const = "pub(crate) unsafe const fn missing_inline() {}";
+            assert_eq!(out_of_line(bad_unsafe_const), Some("missing_inline"));
+
+            let bad_extern = "pub extern \"C\" fn missing_inline_extern() {}";
+            assert_eq!(out_of_line(bad_extern), Some("missing_inline_extern"));
+
+            let bad_async = "pub async fn missing_inline_async() {}";
+            assert_eq!(out_of_line(bad_async), Some("missing_inline_async"));
+        }
     }
 }
 
@@ -2504,7 +4625,7 @@ mod native_tests {
             .source(&source)
             .std(false)
             .out_dir(&output)
-            .run()
+            .run().map_err(first_violation)
             .expect("first build");
         let generated = fs::read_to_string(&first.bindings).expect("generated bindings");
         assert!(generated.contains("pub fn native_for_device"));
@@ -2517,10 +4638,19 @@ mod native_tests {
             .source(&source)
             .std(false)
             .out_dir(&output)
-            .run()
+            .run().map_err(first_violation)
             .expect("second build");
         assert_ne!(first.identity, second.identity);
         fs::remove_dir_all(&root).expect("remove fixture directory");
+    }
+
+    /// The first violation a failed build names: the one each test below is
+    /// about, which the checks reach in the order they once stopped at.
+    fn first_violation(error: BuildError) -> BuildError {
+        match error {
+            BuildError::Natives(mut violations) => violations.remove(0),
+            other => other,
+        }
     }
 
     /// Build a one-entry module whose Vulkan asset is `asset`.
@@ -2545,7 +4675,7 @@ mod native_tests {
             .source(&source)
             .std(false)
             .out_dir(root.join("out"))
-            .run();
+            .run().map_err(first_violation);
         fs::remove_dir_all(&root).expect("remove fixture directory");
         result
     }
@@ -2553,7 +4683,7 @@ mod native_tests {
     #[test]
     fn vulkan_assets_admit_the_vulkan_abi() {
         build_vulkan(
-            "void scale() {\n    seismic_f32 x = seismic_f32(SEISMIC_PTR(SEISMIC_BUFFER_X));\n    const bool read_only = SEISMIC_READONLY(SEISMIC_BUFFER_X);\n#if SEISMIC_HAS_MATRIX\n#endif\n    seismic_shared_f32[0] = x[uint(SEISMIC_X_STRIDE_0 * SEISMIC_SHARED_F32)].v + float(SEISMIC_TUNE_WIDTH);\n    seismic_f32(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER))[0].v = seismic_shared_f32[0];\n}\n",
+            "void scale() {\n    seismic_f32 x = seismic_f32(SEISMIC_PTR(SEISMIC_BUFFER_X));\n    const bool read_only = SEISMIC_READONLY(SEISMIC_BUFFER_X);\n#if SEISMIC_HAS_MATRIX\n#endif\n    seismic_shared_f32[0] = x[uint(SEISMIC_X_STRIDE_0 * SEISMIC_SHARED_F32)].v + float(SEISMIC_TUNE_WIDTH);\n    out_put(ELEMENT_F32, SEISMIC_RESULT_0_OUT, 0ul, seismic_shared_f32[0]);\n}\n",
         )
         .expect("a Vulkan asset over its generated ABI builds");
     }
@@ -2584,10 +4714,11 @@ mod native_tests {
             ),
             ("void scale() {}\nvoid main() { scale(); }\n", "`main`", 2),
             (
-                "void scale() { float x = subgroupAdd(1.0); }\n",
-                "`subgroupAdd`",
+                "void scale() { uint64_t raw = SEISMIC_RESULT_0_OUT.seismic_base; }\n",
+                "`seismic_base`",
                 1,
             ),
+            ("void scale() { Out o = Out(0ul, 0); }\n", "handle construction", 1),
         ] {
             match build_vulkan(asset) {
                 Err(BuildError::NativeReserved {
@@ -2613,6 +4744,84 @@ mod native_tests {
         ));
     }
 
+    /// A Vulkan asset names lanes and subgroups, and reduces, votes, ballots
+    /// and shuffles by absolute lane, only through the device library's
+    /// logical-subgroup helpers.
+    #[test]
+    fn vulkan_assets_keep_to_the_logical_subgroup() {
+        for identifier in [
+            "gl_SubgroupInvocationID",
+            "gl_SubgroupID",
+            "gl_SubgroupSize",
+            "gl_NumSubgroups",
+            "gl_SubgroupEqMask",
+            "subgroupElect",
+            "subgroupAll",
+            "subgroupAny",
+            "subgroupAllEqual",
+            "subgroupBroadcast",
+            "subgroupBroadcastFirst",
+            "subgroupBallot",
+            "subgroupBallotBitCount",
+            "subgroupAdd",
+            "subgroupMax",
+            "subgroupXor",
+            "subgroupInclusiveAdd",
+            "subgroupExclusiveMin",
+            "subgroupClusteredAdd",
+            "subgroupShuffle",
+            "subgroupQuadSwapHorizontal",
+        ] {
+            let asset = format!("void scale() {{\n    uint x = 0u;\n    x += uint({identifier});\n}}\n");
+            match build_vulkan(&asset) {
+                Err(BuildError::NativeReserved { construct, line, .. }) => {
+                    assert!(construct.contains(&format!("`{identifier}`")), "{construct}");
+                    assert_eq!(line, 3, "{identifier}");
+                }
+                other => panic!("{identifier}: expected a refusal, got {other:?}"),
+            }
+        }
+        build_vulkan(
+            "// gl_SubgroupID subgroupBallot\nvoid scale() {\n    const uint subgroup = SEISMIC_SUBGROUP;\n    \
+             uint x = subgroupShuffleXor(subgroup, 16u);\n    x += subgroupShuffleUp(x, 1u) + subgroupShuffleDown(x, 1u);\n    \
+             subgroupBarrier();\n    subgroupMemoryBarrierShared();\n    x += seismic_ballot(x != 0u);\n}\n",
+        )
+        .expect("xor, up and down shuffles, subgroup barriers, the library's helpers and comments are admitted");
+    }
+
+    /// A Vulkan asset steers the hardware subgroup only by `seismic_steer`, as
+    /// the whole condition of an `if`, `while` or `for`, with a steered loop
+    /// exiting at its header.
+    #[test]
+    fn vulkan_assets_steer_at_conditions() {
+        for (body, refused) in [
+            ("if (seismic_hardware_any(n > 0u)) x = 1u;", "`seismic_hardware_any` is `seismic_steer`'s"),
+            ("const bool any = seismic_steer(live, n > 0u);", "whole condition"),
+            ("if (seismic_steer(live, n > 0u) && x > 0u) x = 1u;", "whole condition"),
+            ("for (uint i = 0u; i < 4u && seismic_steer(live, i < n); ++i) x += i;", "whole condition"),
+            (
+                "for (uint i = 0u;; ++i) { if (!seismic_steer(live, i < n)) break; x += i; }",
+                "exits at its header",
+            ),
+            ("while (true) { if (!seismic_steer(live, x < n)) { continue; } x += 1u; }", "exits at its header"),
+        ] {
+            let asset = format!("void scale() {{\n    uint x = 0u;\n    bool live;\n    {body}\n}}\n");
+            match build_vulkan(&asset) {
+                Err(BuildError::NativeReserved { construct, line, .. }) => {
+                    assert!(construct.contains(refused), "{body}: {construct}");
+                    assert_eq!(line, 4, "{body}");
+                }
+                other => panic!("{body}: expected a refusal, got {other:?}"),
+            }
+        }
+        build_vulkan(
+            "void scale() {\n    uint x = 0u;\n    bool live;\n    if (!seismic_steer(live, n > 0u))\n        return;\n    \
+             if (seismic_steer(live, x < n)) x = 1u;\n    while (seismic_steer(live, x < n)) x += 1u;\n    \
+             for (uint i = min(x, 2u); seismic_steer(live, i < n); ++i) x += live ? i : 0u;\n}\n",
+        )
+        .expect("`seismic_steer` as an `if`, `while` or `for` condition is admitted");
+    }
+
     #[test]
     fn vulkan_launches_name_defined_kernels() {
         match build_vulkan("void scaled() {}\nvoid other(uint x) {}\n") {
@@ -2623,6 +4832,33 @@ mod native_tests {
         }
         build_vulkan("void helper() {}\n\nvoid scale ( ) {\n    helper();\n}\n")
             .expect("the kernel is defined");
+    }
+
+    #[test]
+    fn one_build_names_every_native_violation() {
+        let asset = "void scaled() { uint64_t w = SEISMIC_BUFFER_WORDS; }\nshared float staging[64];\n";
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+        let root = std::env::temp_dir().join(format!("seismic-native-violations-{}-{unique}", std::process::id()));
+        fs::create_dir_all(root.join("vulkan")).expect("fixture directories");
+        let source = root.join("ops.seismic");
+        fs::write(&source, "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for vulkan from \"vulkan/scale.comp\":\n    launch scale:\n        threadgroups (ceil_div(N, 64), 1, 1)\n        threads_per_threadgroup (64, 1, 1)\n").expect("Seismic fixture");
+        fs::write(root.join("vulkan/scale.comp"), asset).expect("Vulkan fixture");
+        let result = Build::new("fixture").source(&source).std(false).out_dir(root.join("out")).run();
+        fs::remove_dir_all(&root).expect("remove fixture directory");
+        match result {
+            Err(BuildError::Natives(violations)) => assert!(
+                matches!(
+                    violations.as_slice(),
+                    [
+                        BuildError::NativeAbi { symbol, .. },
+                        BuildError::NativeReserved { line: 2, .. },
+                        BuildError::NativeKernelMissing { kernel, .. },
+                    ] if symbol == "SEISMIC_BUFFER_WORDS" && kernel == "scale"
+                ),
+                "{violations:?}"
+            ),
+            other => panic!("expected every violation, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2654,7 +4890,7 @@ mod native_tests {
             .source(&source)
             .std(false)
             .out_dir(&output)
-            .run()
+            .run().map_err(first_violation)
             .expect_err("unknown entry ABI symbol must fail the consumer build");
         match error {
             BuildError::NativeAbi {
@@ -2687,7 +4923,7 @@ mod native_tests {
             .source(&source)
             .std(false)
             .out_dir(root.join("out"))
-            .run();
+            .run().map_err(first_violation);
         fs::remove_dir_all(&root).expect("remove fixture directory");
         result
     }
@@ -2775,7 +5011,7 @@ mod native_tests {
         .expect("Seismic fixture");
         fs::write(
             &metal,
-            "// SEISMIC_DIM_NOT_AN_ABI_SYMBOL inside a comment is inert.\n#define PACKET_SIZE(PREFIX) PREFIX##_PACKET_SIZE\nkernel void scale(device const float *x [[buffer(SEISMIC_BUFFER_X)]], device float *output [[buffer(SEISMIC_RESULT_0_BUFFER)]], constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]], uint index [[thread_position_in_grid]]) {\n#if defined(SEISMIC_X_REPRESENTATION_F32) && defined(SEISMIC_RESULT_0_KIND_DENSE)\n    ulong packet_size = PACKET_SIZE(SEISMIC_X);\n    if (packet_size > 0 && index < SEISMIC_DIM_N) output[index * SEISMIC_RESULT_0_STRIDE_0] = x[index * SEISMIC_X_STRIDE_0];\n#endif\n}\n",
+            "// SEISMIC_DIM_NOT_AN_ABI_SYMBOL inside a comment is inert.\nkernel void scale(device const float *x [[buffer(SEISMIC_BUFFER_X)]], SEISMIC_RESULT_0_PARAM(output), constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]], uint index [[thread_position_in_grid]]) {\n#if defined(SEISMIC_X_KIND_DENSE) && defined(SEISMIC_RESULT_0_KIND_DENSE)\n    if (index < SEISMIC_DIM_N) output[index * SEISMIC_RESULT_0_STRIDE_0] = x[index * SEISMIC_X_STRIDE_0];\n#endif\n}\n",
         )
         .expect("Metal fixture");
 
@@ -2783,7 +5019,7 @@ mod native_tests {
             .source(&source)
             .std(false)
             .out_dir(&output)
-            .run()
+            .run().map_err(first_violation)
             .expect("exact entry ABI symbols must pass the consumer build");
         fs::remove_dir_all(&root).expect("remove fixture directory");
     }
@@ -2792,7 +5028,7 @@ mod native_tests {
     fn module_constants_are_generated_and_admitted_by_name() {
         let root = fixture("constants");
         let source = root.join("ops.seismic");
-        fs::write(&source, "const WIDTH = 256\n\nfn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"native/scale.metal\":\n    launch scale:\n        threadgroups (ceil_div(N, WIDTH), 1, 1)\n        threads_per_threadgroup (WIDTH, 1, 1)\n").unwrap();
+        fs::write(&source, "const WIDTH = 256\nconst GROUPS(STAGED) = 1 + STAGED * (WIDTH - 1)\n\nfn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"native/scale.metal\":\n    launch scale:\n        threadgroups (ceil_div(N, WIDTH), 1, 1)\n        threads_per_threadgroup (WIDTH, 1, 1)\n").unwrap();
         let asset = root.join("native/scale.metal");
         let build = |text: &str, name: &str| {
             fs::write(&asset, text).unwrap();
@@ -2800,7 +5036,7 @@ mod native_tests {
                 .source(&source)
                 .std(false)
                 .out_dir(root.join(name))
-                .run()
+                .run().map_err(first_violation)
         };
         let built = build(
             "kernel void scale(uint index [[thread_position_in_grid]]) { if (index < SEISMIC_CONST_WIDTH) {} }\n",
@@ -2808,7 +5044,13 @@ mod native_tests {
         )
         .expect("a declared module constant is part of the ABI");
         let generated = fs::read_to_string(&built.bindings).unwrap();
-        assert!(generated.contains("pub mod constants {\n  pub const WIDTH: u64 = 256;\n}"));
+        let checked = |operation: &str, left: &str, right: &str| {
+            format!("({left}).checked_{operation}({right}).expect(\"native arithmetic stays within u64\")")
+        };
+        let groups = checked("add", "1u64", &checked("mul", "STAGED", &checked("sub", "256u64", "1u64")));
+        assert!(generated.contains(&format!(
+            "pub mod constants {{\n  pub const WIDTH: u64 = 256;\n  #[allow(non_snake_case)]\n  pub const fn GROUPS(STAGED: u64) -> u64 {{\n    {groups}\n  }}\n}}"
+        )));
         match build(
             "kernel void scale(uint index [[thread_position_in_grid]]) { if (index < SEISMIC_CONST_HEIGHT) {} }\n",
             "unknown",
@@ -2834,7 +5076,7 @@ mod native_tests {
 
     const SPECIALIZED: &str = "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cuda from \"native/scale.cu\":\n    static (N)\n    params (TILE in [32, 64] default 32)\n    scratch staging bytes (N * 4)\n    launch scale:\n        threadgroups (ceil_div(N, TILE), 1, 1)\n        threads_per_threadgroup (TILE, 1, 1)\n\nnative scale for cpu from \"native/scale.rs\":\n    params (TILE in [32, 64] default 32, UNROLL in [1, 2, 4] default 1)\n    launch scale:\n        threadgroups (ceil_div(N, TILE), 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n";
 
-    const CPU_SCALE: &str = "fn scale<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {\n    let (x, output, tile) = (cx.arg_x(), cx.result_0(), cx.param_tile());\n    for i in group[0] * tile..((group[0] + 1) * tile).min(cx.dim_n()) {\n        unsafe { output.set([i as usize], x.get([i as usize])) };\n    }\n    let _ = cx.param_unroll();\n}\n";
+    const CPU_SCALE: &str = "#[inline(always)]\nfn scale<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {\n    let (x, output, tile) = (cx.arg_x(), cx.result_0(), cx.param_tile());\n    for i in group[0] * tile..((group[0] + 1) * tile).min(cx.dim_n()) {\n        unsafe { output.set([i as usize], x.get([i as usize])) };\n    }\n    let _ = cx.param_unroll();\n}\n";
 
     #[test]
     fn launch_scoped_assets_use_forming_guards_without_tuning_macros() {
@@ -2848,7 +5090,7 @@ mod native_tests {
                 .source(&source)
                 .std(false)
                 .out_dir(root.join(name))
-                .run()
+                .run().map_err(first_violation)
         };
         build("valid").expect("forming guards are part of the scoped native ABI");
         fs::write(&asset, "#ifdef SEISMIC_FORMING_SCALE_A\ntemplate <unsigned TILE>\n__global__ void scale_a() { (void)SEISMIC_TUNE_TILE; }\n#endif\n#ifdef SEISMIC_FORMING_SCALE_B\ntemplate <unsigned TILE>\n__global__ void scale_b() {}\n#endif\n").unwrap();
@@ -2872,7 +5114,7 @@ mod native_tests {
                 .source(&source)
                 .std(false)
                 .out_dir(root.join(name))
-                .run()
+                .run().map_err(first_violation)
         };
         fs::write(&asset, format!("{small}{large}")).unwrap();
         build("valid").unwrap();
@@ -2937,7 +5179,7 @@ mod native_tests {
                 .source(&source)
                 .std(false)
                 .out_dir(root.join(name))
-                .run()
+                .run().map_err(first_violation)
         };
         fs::write(&asset, format!("{small}{large}")).unwrap();
         build("valid").unwrap();
@@ -2958,6 +5200,20 @@ mod native_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A CPU function compiled out of line would run without its tier's
+    /// features, so one not declared `#[inline(always)]` is refused.
+    #[test]
+    fn cpu_functions_must_inline_into_their_tier_boundary() {
+        let root = fixture("cpu-inline");
+        let source = root.join("ops.seismic");
+        fs::write(&source, "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cpu from \"native/scale.rs\":\n    launch scale:\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n").expect("Seismic fixture");
+        fs::create_dir_all(root.join("native")).expect("native directory");
+        fs::write(root.join("native/scale.rs"), "fn scale<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {\n    let i = group[0] as usize;\n    unsafe { cx.result_0().set([i], cx.arg_x().get([i])) };\n}\n").expect("CPU fixture");
+        let error = Build::new("fixture").source(&source).std(false).out_dir(root.join("out")).run().map_err(first_violation).expect_err("an out-of-line function is refused");
+        assert!(error.to_string().contains("`scale` is not declared `#[inline(always)]`"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn cuda_assets_admit_tuning_and_scratch_symbols_and_reject_headers() {
         let root = fixture("cuda");
@@ -2975,20 +5231,20 @@ mod native_tests {
                 .source(&source)
                 .std(false)
                 .out_dir(root.join(name))
-                .run()
+                .run().map_err(first_violation)
         };
         let artifacts = build("out").expect("tuning and scratch symbols are generated ABI");
         let generated = fs::read_to_string(&artifacts.bindings).expect("generated bindings");
         assert!(generated.contains("Some(&cpu_native::KERNELS)"));
-        // Tuning parameters are runtime values: one form per tier (four on
-        // x86-64, one on aarch64) of the one launch, none per value.
-        assert_eq!(generated.matches("as CpuKernelFn").count(), 5);
+        // Tuning parameters are runtime values: one form per tier of the
+        // one launch, none per value.
+        assert_eq!(generated.matches("as CpuKernelFn").count(), seismic_cpu_tiers::Tier::EVERY.len());
         assert!(generated.contains("pub fn param_tile(&self) -> u64 { self.invocation.param(0) }"));
         assert!(
             generated.contains("pub fn param_unroll(&self) -> u64 { self.invocation.param(1) }")
         );
         assert!(generated.contains("#[target_feature(enable = \"sse3,ssse3,sse4.1,sse4.2,popcnt,avx,avx2,fma,f16c,bmi1,bmi2,lzcnt,movbe\")]"));
-        assert!(generated.contains("scale::<seismic::cpu::X86V3, Elements_>"));
+        assert!(generated.contains("super::scale::<seismic::cpu::X86V3, super::Elements_>"));
 
         fs::write(&cuda, "#include <cuda_fp16.h>\nextern \"C\" __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n")
             .expect("CUDA fixture");
@@ -3012,6 +5268,108 @@ mod native_tests {
         fs::remove_dir_all(&root).expect("remove fixture directory");
     }
 
+    #[test]
+    fn cuda_launches_above_256_threads_require_launch_bounds() {
+        let root = fixture("cuda-launch-bounds");
+        fs::create_dir_all(root.join("native")).expect("native directory");
+        let source = root.join("ops.seismic");
+        let cuda = root.join("native/scale.cu");
+        let build = |name: &str| {
+            Build::new("fixture")
+                .source(&source)
+                .std(false)
+                .out_dir(root.join(name))
+                .run()
+                .map_err(first_violation)
+        };
+
+        // 1. Fixed 1024-thread block without __launch_bounds__ is rejected.
+        fs::write(
+            &source,
+            "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cuda from \"native/scale.cu\":\n    launch scale:\n        threadgroups (ceil_div(N, 1024), 1, 1)\n        threads_per_threadgroup (1024, 1, 1)\n",
+        )
+        .expect("Seismic fixture");
+        fs::write(&cuda, "extern \"C\" __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n")
+            .expect("CUDA fixture");
+        match build("reject-1024").expect_err("1024-thread launch without __launch_bounds__ is rejected") {
+            BuildError::CudaLaunchBoundsMissing {
+                entry,
+                kernel,
+                max_threads,
+                written_grid,
+            } => {
+                assert_eq!(entry, "scale");
+                assert_eq!(kernel, "scale");
+                assert_eq!(max_threads, Some(1024));
+                assert!(!written_grid);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // 2. All three legal CUDA placements of __launch_bounds__ are accepted.
+        for (label, decl) in [
+            (
+                "after-void",
+                "extern \"C\" __global__ void __launch_bounds__(1024) scale(SEISMIC_KERNEL_PARAMS) {}\n",
+            ),
+            (
+                "before-global",
+                "extern \"C\" __launch_bounds__(1024, 1) __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n",
+            ),
+            (
+                "after-global",
+                "extern \"C\" __global__ __launch_bounds__(1024) void scale(SEISMIC_KERNEL_PARAMS) {}\n",
+            ),
+        ] {
+            fs::write(&cuda, decl).expect("CUDA fixture");
+            build(label).unwrap_or_else(|e| panic!("{label} should pass: {e}"));
+        }
+
+        // 3. Tuned WIDTH in [256, 512] requires __launch_bounds__, while <= 256 does not.
+        fs::write(
+            &source,
+            "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cuda from \"native/scale.cu\":\n    params (WIDTH in [256, 512] default 256)\n    launch scale:\n        threadgroups (ceil_div(N, WIDTH), 1, 1)\n        threads_per_threadgroup (WIDTH, 1, 1)\n",
+        )
+        .expect("Seismic fixture");
+        fs::write(&cuda, "extern \"C\" __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n")
+            .expect("CUDA fixture");
+        match build("reject-width-512").expect_err("WIDTH up to 512 without __launch_bounds__ is rejected") {
+            BuildError::CudaLaunchBoundsMissing { max_threads, .. } => {
+                assert_eq!(max_threads, Some(512));
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        fs::write(
+            &cuda,
+            "extern \"C\" __global__ void __launch_bounds__(SEISMIC_TUNE_WIDTH) scale(SEISMIC_KERNEL_PARAMS) {}\n",
+        )
+        .expect("CUDA fixture");
+        build("accept-width-512").expect("WIDTH with __launch_bounds__(SEISMIC_TUNE_WIDTH) passes");
+
+        // 4. Dimension-dependent unbounded block size requires __launch_bounds__.
+        fs::write(
+            &source,
+            "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cuda from \"native/scale.cu\":\n    static (N)\n    launch scale:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (N, 1, 1)\n",
+        )
+        .expect("Seismic fixture");
+        fs::write(&cuda, "extern \"C\" __global__ void scale(SEISMIC_KERNEL_PARAMS) {}\n")
+            .expect("CUDA fixture");
+        match build("reject-unbounded").expect_err("unbounded thread count without __launch_bounds__ is rejected") {
+            BuildError::CudaLaunchBoundsMissing { max_threads, .. } => {
+                assert_eq!(max_threads, None);
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        fs::write(
+            &cuda,
+            "extern \"C\" __global__ void __launch_bounds__(SEISMIC_DIM_N) scale(SEISMIC_KERNEL_PARAMS) {}\n",
+        )
+        .expect("CUDA fixture");
+        build("accept-unbounded").expect("unbounded thread count with __launch_bounds__ passes");
+
+        fs::remove_dir_all(&root).expect("remove fixture directory");
+    }
+
     /// A host port occupies its extent and stride words but no buffer
     /// (`abi::bound`), so the CPU context numbers the buffers after it from
     /// the first bound one.
@@ -3020,12 +5378,12 @@ mod native_tests {
         let root = fixture("cpu-host-port");
         let source = root.join("ops.seismic");
         fs::write(&source, "fn scale[N](layout: &host tensor[N] i32, x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for cpu from \"native/scale.rs\":\n    launch scale:\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n").expect("Seismic fixture");
-        fs::write(root.join("native/scale.rs"), "fn scale<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {\n    let i = group[0] as usize;\n    unsafe { cx.result_0().set([i], cx.arg_x().get([i])) };\n}\n").expect("CPU fixture");
+        fs::write(root.join("native/scale.rs"), "#[inline(always)]\nfn scale<L: Isa, E: Elements>(_l: L, cx: &Context<'_, E>, group: [u64; 3], _shared: &mut [u8]) {\n    let i = group[0] as usize;\n    unsafe { cx.result_0().set([i], cx.arg_x().get([i])) };\n}\n").expect("CPU fixture");
         let artifacts = Build::new("fixture")
             .source(&source)
             .std(false)
             .out_dir(root.join("out"))
-            .run()
+            .run().map_err(first_violation)
             .expect("a CPU entry with a host port builds");
         let generated = fs::read_to_string(&artifacts.bindings).expect("generated bindings");
         let accessor = |name: &str| {
@@ -3048,6 +5406,132 @@ mod native_tests {
 
     const SCALE_METAL: &str = "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative scale for metal from \"native/scale.metal\":\n    launch scale:\n        threadgroups (ceil_div(N, 256), 1, 1)\n        threads_per_threadgroup (256, 1, 1)\n";
 
+    /// A floating result has an owner handle and no buffer index, so a raw `SEISMIC_RESULT_<n>_BUFFER`
+    /// of one is not an ABI symbol: the build rejects it in an asset of every dialect, while the
+    /// handle passes. A mutated floating tensor's `SEISMIC_BUFFER_<NAME>` is rejected the same way.
+    #[test]
+    fn a_floating_result_or_mutated_tensor_has_no_buffer_symbol() {
+        let metal_result = |asset: &str| build_scale("metal", "metal", asset);
+        metal_result("kernel void scale(SEISMIC_RESULT_0_PARAM(output)) {}\n")
+            .expect("a Metal asset reaches its floating result through the handle");
+        match metal_result("kernel void scale(device float *output [[buffer(SEISMIC_RESULT_0_BUFFER)]]) {}\n") {
+            Err(BuildError::NativeAbi { symbol, .. }) => assert_eq!(symbol, "SEISMIC_RESULT_0_BUFFER"),
+            other => panic!("a raw Metal result buffer must be rejected, got {other:?}"),
+        }
+
+        let vulkan = "void scale() { Out out = SEISMIC_RESULT_0_OUT; }\n";
+        build_vulkan(vulkan).expect("a Vulkan asset reaches its floating result through the handle");
+        match build_vulkan("void scale() { uint64_t raw = SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER); }\n") {
+            Err(BuildError::NativeAbi { symbol, .. }) => assert_eq!(symbol, "SEISMIC_RESULT_0_BUFFER"),
+            other => panic!("a raw Vulkan result buffer must be rejected, got {other:?}"),
+        }
+
+        // A floating tensor the kernel mutates has a handle and no buffer symbol either.
+        let mutated = |asset: &str| {
+            let root = fixture("handle-mutated");
+            let source = root.join("ops.seismic");
+            fs::write(
+                &source,
+                "fn fill[N](grid: &mut tensor[N] f32):\n    grid[0] = 1.0\n\nnative fill for metal from \"native/fill.metal\":\n    launch fill:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+            )
+            .expect("Seismic fixture");
+            fs::write(root.join("native/fill.metal"), asset).expect("Metal fixture");
+            let result = Build::new("fixture").source(&source).std(false).out_dir(root.join("out")).run().map_err(first_violation);
+            fs::remove_dir_all(&root).expect("remove fixture directory");
+            result
+        };
+        mutated("kernel void fill(SEISMIC_OUT_GRID_PARAM(grid)) {}\n")
+            .expect("a mutated floating tensor is reached through the handle");
+        match mutated("kernel void fill(device float *grid [[buffer(SEISMIC_BUFFER_GRID)]]) {}\n") {
+            Err(BuildError::NativeAbi { symbol, .. }) => assert_eq!(symbol, "SEISMIC_BUFFER_GRID"),
+            other => panic!("a raw mutated-tensor buffer must be rejected, got {other:?}"),
+        }
+
+        let cuda_result = |asset: &str| build_scale("cuda", "cu", asset);
+        cuda_result("void scale() { auto output = SEISMIC_RESULT_0_OUT; }\n")
+            .expect("a CUDA asset reaches its floating result through the handle");
+        match cuda_result("void scale() { auto output = SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER); }\n") {
+            Err(BuildError::NativeAbi { symbol, .. }) => assert_eq!(symbol, "SEISMIC_RESULT_0_BUFFER"),
+            other => panic!("a raw CUDA result buffer must be rejected, got {other:?}"),
+        }
+    }
+
+    /// Builds `SCALE_METAL`'s entry with its native for `backend` instead, from
+    /// `native/scale.<extension>` holding `asset`.
+    fn build_scale(backend: &str, extension: &str, asset: &str) -> Result<Artifacts, BuildError> {
+        let root = fixture(&format!("scale-{backend}"));
+        let source = root.join("ops.seismic");
+        let text = SCALE_METAL.replace(
+            "for metal from \"native/scale.metal\"",
+            &format!("for {backend} from \"native/scale.{extension}\""),
+        );
+        fs::write(&source, text).expect("Seismic fixture");
+        fs::write(root.join(format!("native/scale.{extension}")), asset).expect("native fixture");
+        let result = Build::new("fixture").source(&source).std(false).out_dir(root.join("out")).run().map_err(first_violation);
+        fs::remove_dir_all(&root).expect("remove fixture directory");
+        result
+    }
+
+    /// Every dialect refuses a literal buffer index and `Cell<`; CUDA and Vulkan, whose handles are
+    /// built from an address, refuse every handle a kernel constructs, and Metal admits a handle
+    /// over the typed cells its parameter declaration gives.
+    #[test]
+    fn every_dialect_refuses_raw_owner_constructs() {
+        let metal = |asset: &str| build_scale("metal", "metal", asset);
+        let cuda = |asset: &str| build_scale("cuda", "cu", asset);
+        let refusals: [(&dyn Fn(&str) -> Result<Artifacts, BuildError>, &str, &str); 21] = [
+            (&metal, "kernel void scale(device const float *x [[buffer(0)]]) {}\n", "literal buffer index"),
+            (&metal, "kernel void scale(device float *seismic_buffer_1) {}\n", "literal buffer index"),
+            (
+                &metal,
+                "kernel void scale(device uchar *s) { element::Out<element::F32>(reinterpret_cast<device element::Cell<element::F32> *>(s)); }\n",
+                "typed cells",
+            ),
+            (&cuda, "void scale() { auto x = SEISMIC_PTR(0); }\n", "literal buffer index"),
+            (&cuda, "void scale() { auto x = seismic_buffer_1; }\n", "literal buffer index"),
+            (&cuda, "void scale() { element::Cell<element::F32> *c; }\n", "typed cells"),
+            (
+                &cuda,
+                "void scale() { element::Out<element::F32>(SEISMIC_PTR(SEISMIC_BUFFER_X)).put(0, 1.0f); }\n",
+                "handle construction",
+            ),
+            (&cuda, "void scale(u8 *p) { auto o = element::Out(p); }\n", "handle construction"),
+            (&cuda, "void scale(u8 *p) { auto o = element::Out<element::F32>{p}; }\n", "handle construction"),
+            (&cuda, "void scale(u8 *p) { const element::Out<element::F32> o(p); }\n", "handle construction"),
+            (&cuda, "void scale(u8 *p) { element::Out<element::F32> o{p}; }\n", "handle construction"),
+            (&cuda, "void scale(u8 *p) { element::Out<element::F32> o = {p}; }\n", "handle construction"),
+            (&cuda, "void scale(u8 *p) { element::SlabOut<element::F32> s(p); }\n", "handle construction"),
+            (&cuda, "void scale(u8 *p) { auto o = element::abi_out<element::F32>(p); }\n", "ABI constructor"),
+            (&cuda, "void scale(const u8 *p) { auto s = element::abi_slab_out<element::F32>(p); }\n", "ABI constructor"),
+            (&build_vulkan, "void scale() { uint64_t a = SEISMIC_PTR(0); }\n", "literal buffer index"),
+            (&build_vulkan, "void scale() { uint64_t a = seismic_buffer_0; }\n", "literal buffer index"),
+            (&build_vulkan, "void scale() { Out o = Out(0ul, ELEMENT_F32); }\n", "handle construction"),
+            (&build_vulkan, "void scale() { SlabOut s = SlabOut(0ul, ELEMENT_F32); }\n", "handle construction"),
+            (&build_vulkan, "void scale() { Stored s = Stored(0ul, ELEMENT_F32); }\n", "handle construction"),
+            (&build_vulkan, "void scale() { Stored s = {0ul, ELEMENT_F32}; }\n", "handle construction"),
+        ];
+        for (build, asset, rule) in refusals {
+            match build(asset) {
+                Err(BuildError::NativeReserved { construct, line, .. }) => {
+                    assert!(construct.starts_with(rule), "{asset}: {construct}");
+                    assert_eq!(line, 1, "{asset}");
+                }
+                other => panic!("{asset}: expected `{rule}`, got {other:?}"),
+            }
+        }
+
+        metal(
+            "kernel void scale(device const float *x [[buffer(SEISMIC_BUFFER_X)]], SEISMIC_RESULT_0_PARAM(output_cells)) {\n    const element::Out<element::F32> result(output_cells);\n    element::Out<element::F32>(output_cells).put(0, x[0]);\n    result.put(1, x[1]);\n}\n",
+        )
+        .expect("a Metal handle over its parameter's typed cells builds");
+        cuda(
+            "__device__ element::Out<element::F32> row(const element::Out<element::F32> &out, u64 r) { return out.offset(r); }\nvoid scale() {\n    const element::Out<element::F32> out = SEISMIC_RESULT_0_OUT;\n    const element::Out<element::F32> none(nullptr);\n    row(out, 1).put(0, 1.0f);\n}\n",
+        )
+        .expect("a CUDA kernel holding the ABI's handle, a function returning one and the null handle build");
+        build_vulkan("void scale() { Out out = SEISMIC_RESULT_0_OUT; Stored from = out_stored(out, 0u); out_move_stored(out, 1u, from, 1u); }\n")
+            .expect("a Vulkan kernel binding an out_stored token builds");
+    }
+
     #[test]
     fn includes_are_inlined_validated_and_part_of_identity() {
         let root = fixture("include");
@@ -3062,7 +5546,7 @@ mod native_tests {
         .expect("header fixture");
         fs::write(
             root.join("native/scale.metal"),
-            "#include \"common/copy.h\"\nkernel void scale(device const float *x [[buffer(SEISMIC_BUFFER_X)]], device float *output [[buffer(SEISMIC_RESULT_0_BUFFER)]], constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]], uint index [[thread_position_in_grid]]) { if (index < SEISMIC_DIM_N) COPY(index); }\n",
+            "#include \"common/copy.h\"\nkernel void scale(device const float *x [[buffer(SEISMIC_BUFFER_X)]], SEISMIC_RESULT_0_PARAM(output), constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]], uint index [[thread_position_in_grid]]) { if (index < SEISMIC_DIM_N) COPY(index); }\n",
         )
         .expect("Metal fixture");
         let build = |name: &str| {
@@ -3070,7 +5554,7 @@ mod native_tests {
                 .source(&source)
                 .std(false)
                 .out_dir(root.join(name))
-                .run()
+                .run().map_err(first_violation)
         };
         let first = build("first").expect("an include builds");
         let rendered = fs::read_to_string(root.join("first/scale.metal")).expect("rendered asset");
@@ -3144,7 +5628,7 @@ mod native_tests {
             .source(&source)
             .std(false)
             .out_dir(root.join("out"))
-            .run()
+            .run().map_err(first_violation)
         {
             Err(BuildError::MetalBufferSlots {
                 entry,
@@ -3159,5 +5643,107 @@ mod native_tests {
             Ok(_) => panic!("32 buffers must not build for Metal"),
         }
         fs::remove_dir_all(&root).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn bundle_identity_is_checkout_path_independent_and_tracks_shader_edits() {
+        let root_a = fixture("bundle-id-a");
+        let root_b = fixture("bundle-id-b");
+        let seismic_src = "fn id_op[N](x: &tensor[N] f32) -> tensor[N] f32:\n    let mut output = tensor[N] f32\n    for i in 0..N:\n        output[i] = x[i]\n    return output\n\nnative id_op for metal from \"native/id_op.metal\":\n    launch id_op:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n";
+        let metal_src = "kernel void id_op() {}\n";
+
+        for root in [&root_a, &root_b] {
+            fs::write(root.join("ops.seismic"), seismic_src).expect("Seismic fixture");
+            fs::write(root.join("native/id_op.metal"), metal_src).expect("Metal fixture");
+        }
+
+        let a = Build::new("fixture")
+            .source(&root_a)
+            .std(false)
+            .mode(EmitMode::Bundle)
+            .out_dir(root_a.join("out"))
+            .run()
+            .expect("build a");
+        let b = Build::new("fixture")
+            .source(&root_b)
+            .std(false)
+            .mode(EmitMode::Bundle)
+            .out_dir(root_b.join("out"))
+            .run()
+            .expect("build b");
+        assert_eq!(a.identity, b.identity, "identical trees in different checkouts must share bundle identity");
+        assert_eq!(
+            fs::read(&a.bundle).expect("read bundle a"),
+            fs::read(&b.bundle).expect("read bundle b"),
+            "checked bundles must be byte-identical across checkout paths"
+        );
+
+        // A 1-byte shader edit must change the bundle identity.
+        fs::write(root_b.join("native/id_op.metal"), "kernel void id_op() { }\n").expect("edit metal");
+        let b_edited = Build::new("fixture")
+            .source(&root_b)
+            .std(false)
+            .mode(EmitMode::Bundle)
+            .out_dir(root_b.join("out2"))
+            .run()
+            .expect("build b edited");
+        assert_ne!(a.identity, b_edited.identity, "shader edit must change bundle identity");
+
+        fs::remove_dir_all(&root_a).expect("remove fixture a");
+        fs::remove_dir_all(&root_b).expect("remove fixture b");
+    }
+
+    #[test]
+    fn non_bundle_watch_paths_never_cover_gpu_shader_dirs() {
+        let root = fixture("watch-isolation");
+        fs::create_dir_all(root.join("metal")).expect("metal dir");
+        fs::create_dir_all(root.join("cuda")).expect("cuda dir");
+        fs::create_dir_all(root.join("vulkan")).expect("vulkan dir");
+        fs::create_dir_all(root.join("cpu")).expect("cpu dir");
+        fs::write(root.join("ops.seismic"), "").expect("seismic");
+        fs::write(root.join("metal/op.metal"), "").expect("metal");
+        fs::write(root.join("cuda/op.cu"), "").expect("cuda");
+        fs::write(root.join("vulkan/op.comp"), "").expect("vulkan");
+        fs::write(root.join("cpu/op.rs"), "").expect("cpu");
+
+        let deps = vec![
+            root.join("ops.seismic").canonicalize().unwrap(),
+            root.join("metal/op.metal").canonicalize().unwrap(),
+            root.join("cuda/op.cu").canonicalize().unwrap(),
+            root.join("vulkan/op.comp").canonicalize().unwrap(),
+            root.join("cpu/op.rs").canonicalize().unwrap(),
+        ];
+        let gpu_dirs = [
+            root.join("metal").canonicalize().unwrap(),
+            root.join("cuda").canonicalize().unwrap(),
+            root.join("vulkan").canonicalize().unwrap(),
+        ];
+
+        for mode in [
+            EmitMode::Contracts,
+            EmitMode::CpuNative,
+            EmitMode::Facade {
+                bundle_crate: "b".into(),
+                contracts_crate: "c".into(),
+                cpu_crate: "u".into(),
+            },
+        ] {
+            let watches = internals::rerun_watch_paths(&mode, std::slice::from_ref(&root), &deps)
+                .expect("watch paths");
+            for watch in &watches {
+                if watch.is_dir() {
+                    for gpu in &gpu_dirs {
+                        assert!(
+                            !gpu.starts_with(watch),
+                            "mode {mode:?} emitted recursive dir watch {} covering GPU dir {}",
+                            watch.display(),
+                            gpu.display()
+                        );
+                    }
+                }
+            }
+            assert!(watches.contains(&deps[0]), "mode {mode:?} must watch .seismic file");
+        }
+        fs::remove_dir_all(&root).expect("remove fixture");
     }
 }

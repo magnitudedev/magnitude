@@ -15,10 +15,11 @@ export const UpdateInstallation = Schema.Union(
     kind: Schema.optionalWith(UpdateFailureReason, { default: () => "install", exact: true }),
   }),
 )
-/** `from` is the version that prepared the update; preparations recorded by older clients lack it. */
+/** `from` is the version that prepared the update; `explicit` marks an intentional version switch (upgrade or downgrade). */
 export const PreparedUpdate = Schema.Struct({
   release: UpdateRelease,
   from: Schema.optionalWith(Version, { as: "Option", exact: true }),
+  explicit: Schema.optional(Schema.Boolean),
   installation: UpdateInstallation,
 })
 export type PreparedUpdate = typeof PreparedUpdate.Type
@@ -44,7 +45,7 @@ export class PreparedUpdateFailed extends Schema.TaggedError<PreparedUpdateFaile
 export interface PreparedUpdateStore {
   readonly read: Effect.Effect<Option.Option<PreparedUpdate>, PreparedUpdateFailed>
   /** `from` is the running version, reported with the attempt's outcome. */
-  readonly prepare: (archive: string, release: UpdateRelease, from: string) => Effect.Effect<void, PreparedUpdateFailed>
+  readonly prepare: (archive: string, release: UpdateRelease, from: string, options?: { readonly explicit?: boolean }) => Effect.Effect<void, PreparedUpdateFailed>
   readonly verify: (release: UpdateRelease) => Effect.Effect<string, PreparedUpdateFailed>
   readonly recordAttempt: (release: UpdateRelease) => Effect.Effect<void, PreparedUpdateFailed>
   readonly recordFailure: (release: UpdateRelease, kind: UpdateFailureReason, reason: string) => Effect.Effect<void, PreparedUpdateFailed>
@@ -53,6 +54,8 @@ export interface PreparedUpdateStore {
   readonly discard: Effect.Effect<void, PreparedUpdateFailed>
   readonly removeAbandonedTransfers: Effect.Effect<void, PreparedUpdateFailed>
   readonly outcome: Effect.Effect<Option.Option<UpdateOutcome>, PreparedUpdateFailed>
+  /** The previous version recorded by the last applied update, even after its outcome has been reported. */
+  readonly previousVersion: Effect.Effect<Option.Option<string>, PreparedUpdateFailed>
   readonly recordOutcome: (outcome: UpdateOutcome) => Effect.Effect<void, PreparedUpdateFailed>
   readonly markOutcomeReported: Effect.Effect<void, PreparedUpdateFailed>
   readonly hold: Effect.Effect<Option.Option<UnattendedHold>, PreparedUpdateFailed>
@@ -117,6 +120,8 @@ const makePreparedUpdateRecord = (dataDirectory: string) => Effect.gen(function*
   const equalOutcome = Schema.equivalence(UpdateOutcome)
   const readOutcome = outcomes.read.pipe(Effect.catchAll(() => fs.remove(outcomes.path, { force: true }).pipe(Effect.ignore, Effect.as(Option.none<UpdateOutcomeRecord>()))))
   const outcome = readOutcome.pipe(Effect.map(Option.flatMap(record => record.reported ? Option.none() : Option.some(record.outcome))))
+  const previousVersion = readOutcome.pipe(Effect.map(Option.flatMap(record =>
+    record.outcome.outcome === "applied" ? record.outcome.from : Option.none())))
   const recordOutcome = (value: UpdateOutcome) => Effect.gen(function* () {
     const current = yield* readOutcome
     if (Option.isSome(current) && equalOutcome(current.value.outcome, value)) return
@@ -133,7 +138,7 @@ const makePreparedUpdateRecord = (dataDirectory: string) => Effect.gen(function*
   const recordHold = (value: UnattendedHold) => holds.write(value).pipe(Effect.mapError(() => failed("The update hold could not be saved.")))
   const releaseHold = fs.remove(holds.path, { force: true }).pipe(Effect.mapError(() => failed("The update hold could not be removed.")))
 
-  return { read, write, change, directory, metadata, syncDirectory, outcome, recordOutcome, markOutcomeReported, hold, recordHold, releaseHold }
+  return { read, write, change, directory, metadata, syncDirectory, outcome, previousVersion, recordOutcome, markOutcomeReported, hold, recordHold, releaseHold }
 })
 
 /** The helper records only its exact attempt, while retaining the native installation lease. */
@@ -148,7 +153,7 @@ export const makePreparedUpdateStore = (options: {
 }) => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const permissions = yield* PrivateFilePermissions
-  const { read, write, change, directory, metadata, syncDirectory, outcome, recordOutcome, markOutcomeReported, hold, recordHold, releaseHold } = yield* makePreparedUpdateRecord(options.dataDirectory)
+  const { read, write, change, directory, metadata, syncDirectory, outcome, previousVersion, recordOutcome, markOutcomeReported, hold, recordHold, releaseHold } = yield* makePreparedUpdateRecord(options.dataDirectory)
   const installer = join(directory, updateInstallerFilename(options.target))
   const verifyFile = (path: string, release: UpdateRelease) => Effect.gen(function* () {
     yield* verifyUpdateRelease(release, options.target, options.trustedPublishers)
@@ -175,17 +180,17 @@ export const makePreparedUpdateStore = (options: {
   }).pipe(Effect.uninterruptible, Effect.mapError(() => failed("The prepared update could not be removed.")))
 
   return PreparedUpdateStore.of({
-    read, outcome, recordOutcome, markOutcomeReported, hold, recordHold, releaseHold,
+    read, outcome, previousVersion, recordOutcome, markOutcomeReported, hold, recordHold, releaseHold,
     verify: release => verifyFile(installer, release),
     recordAttempt: release => change(release, { _tag: "Attempted" }),
     recordFailure: (release, kind, reason) => change(release, failureState(kind, reason)),
     complete: release => read.pipe(
       Effect.flatMap(current => recordOutcome({ outcome: "applied", version: release.version, from: Option.flatMap(current, current => current.from), reason: Option.none() })),
       Effect.zipRight(discard)),
-    prepare: (archive, release, from) => Effect.gen(function* () {
+    prepare: (archive, release, from, prepareOptions) => Effect.gen(function* () {
       yield* verifyUpdateRelease(release, options.target, options.trustedPublishers)
       const current = yield* read
-      if (Option.isSome(current) && !isNewerVersion(release.version, current.value.release.version)) return yield* failed("An update is already prepared.")
+      if (!prepareOptions?.explicit && Option.isSome(current) && !isNewerVersion(release.version, current.value.release.version)) return yield* failed("An update is already prepared.")
       yield* permissions.prepareDirectory(directory)
       const temporary = join(directory, `installer-${randomUUID()}.tmp`)
       yield* Effect.acquireUseRelease(permissions.createFile(temporary), () => Effect.gen(function* () {
@@ -193,7 +198,7 @@ export const makePreparedUpdateStore = (options: {
         yield* verifyFile(temporary, release)
         yield* Effect.scoped(fs.open(temporary, { flag: "r+" }).pipe(Effect.flatMap(file => file.sync)))
         yield* Effect.gen(function* () {
-          // A newer release replaces an older preparation. Its metadata goes first: an interruption then
+          // A newer or explicit release replaces an older preparation. Its metadata goes first: an interruption then
           // leaves no preparation, and cleanup removes the orphan installer, never a mismatched pair.
           if (Option.isSome(current)) {
             yield* fs.remove(metadata, { force: true })
@@ -201,7 +206,7 @@ export const makePreparedUpdateStore = (options: {
           }
           yield* fs.rename(temporary, installer)
           yield* syncDirectory
-          yield* write({ release, from: Option.some(from), installation: { _tag: "Unattempted" } })
+          yield* write({ release, from: Option.some(from), ...(prepareOptions?.explicit ? { explicit: true } : {}), installation: { _tag: "Unattempted" } })
         }).pipe(Effect.uninterruptible)
       }), () => fs.remove(temporary, { force: true }).pipe(Effect.ignore))
     }).pipe(Effect.mapError(error => error instanceof PreparedUpdateFailed ? error : failed("The downloaded update could not be saved."))),

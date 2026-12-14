@@ -8,7 +8,7 @@ use magnitude_artifacts::{Package, PackageIdentity, PackageManifest};
 use magnitude_chat::generation::MethodPolicy;
 use magnitude_executor::{
     ExecutionPath, MAX_DRAFT_PROPOSALS, ResourcePlan, TuningSettings,
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
 };
 use magnitude_family_contracts::{DraftVariant, HeadHistory, ModelDefinition, ModelFamily};
 use magnitude_generation::{DFlash, Method, Mtp, Plain};
@@ -18,13 +18,16 @@ use crate::census::AllocationCensus;
 use magnitude_scheduler::ServiceLimits;
 use magnitude_state::KvCodec;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// The standalone engine's service limits. Loading and metadata-only
 /// assessment use the same token and time-share policy.
 pub fn standard_service_limits() -> ServiceLimits {
     ServiceLimits {
-        prefill_tokens: 512,
+        prefill: magnitude_scheduler::PrefillAllowance::Auto,
         decode_tokens: 32,
         decode_share: 0.5,
         locality_seconds: 1.0,
@@ -46,19 +49,44 @@ pub enum ProjectorSelection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageOptions {
-    pub target: PathBuf,
+    /// Target GGUF file(s) in shard order: one file for an unsplit GGUF or a
+    /// standard-named split's first shard, or every shard explicitly.
+    pub target_shards: Vec<PathBuf>,
     pub projector: ProjectorSelection,
     /// A separate draft model (DFlash, DSpark) for the target.
     pub draft: Option<PathBuf>,
 }
 
 impl PackageOptions {
+    pub fn single(
+        target: PathBuf,
+        projector: ProjectorSelection,
+        draft: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            target_shards: vec![target],
+            projector,
+            draft,
+        }
+    }
+
+    pub fn target(&self) -> &Path {
+        self.target_shards
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new(""))
+    }
+
     pub fn open(&self) -> Result<Package, magnitude_artifacts::Error> {
         let package = match &self.projector {
-            ProjectorSelection::Discover => Package::open(&self.target),
-            ProjectorSelection::Disabled => Package::open_without_projector(&self.target),
+            ProjectorSelection::Discover => {
+                Package::open_target_shards_discovering_projector(&self.target_shards)
+            }
+            ProjectorSelection::Disabled => {
+                Package::open_target_shards(&self.target_shards, None)
+            }
             ProjectorSelection::Explicit(projector) => {
-                Package::open_with_projector(&self.target, projector)
+                Package::open_target_shards(&self.target_shards, Some(projector))
             }
         }?;
         match &self.draft {
@@ -86,7 +114,7 @@ pub enum ModelMethod {
 
 impl ModelMethod {
     /// The separate-draft variant this method requests, if it requests one.
-    fn draft_variant(self) -> Option<DraftVariant> {
+    pub fn draft_variant(self) -> Option<DraftVariant> {
         match self {
             Self::DFlash => Some(DraftVariant::DFlash),
             Self::DSpark => Some(DraftVariant::DSpark),
@@ -96,7 +124,8 @@ impl ModelMethod {
         }
     }
 
-    const ALL: [Self; 7] = [
+    /// Every method, in the order a host lists them.
+    pub const ALL: [Self; 7] = [
         Self::Auto,
         Self::Plain,
         Self::Mtp,
@@ -159,6 +188,11 @@ pub struct ModelPolicy {
     /// a device room bounds only what the device holds, a discrete GPU's host
     /// tier sized by host memory alone (`ExecutionPlanDraft::bank_ceiling`).
     pub weight_bound: Option<magnitude_executor::WeightBound>,
+    /// Record every decode-form step's choices and every row's selection key
+    /// of every expert at each streamed layer, and its front rows' verdicts
+    /// (`ExecutorDomain::take_routes`): a diagnostic, which only a streamed
+    /// load serves; none for serving.
+    pub record_routes: bool,
 }
 
 impl Default for ModelPolicy {
@@ -172,6 +206,7 @@ impl Default for ModelPolicy {
             exported_logits_rows: 0,
             numerical_profile: None,
             weight_bound: None,
+            record_routes: false,
         }
     }
 }
@@ -232,6 +267,30 @@ impl ResolvedMethod {
         }
     }
 
+    /// Cap this resolved method's proposal counts to at most `max_proposals`,
+    /// matching what the loaded executor domain actually prepared (e.g. after
+    /// a tight-memory `decode_rows` step-down from 16 to 8).
+    pub fn capped_to(self, max_proposals: u8) -> Self {
+        if max_proposals == 0 {
+            return Self::Plain;
+        }
+        match self {
+            Self::Plain => Self::Plain,
+            Self::Mtp {
+                greedy_proposals,
+                sampled_proposals,
+                history,
+            } => Self::Mtp {
+                greedy_proposals: greedy_proposals.min(max_proposals),
+                sampled_proposals: sampled_proposals.min(max_proposals),
+                history,
+            },
+            Self::DFlash { proposals } => Self::DFlash {
+                proposals: proposals.min(max_proposals),
+            },
+        }
+    }
+
     /// The definition a load of this method executes: it carries at most
     /// the drafter the method runs (a plain load keeps its draft head, which
     /// it never selects).
@@ -261,6 +320,8 @@ pub struct ResolvedModelPolicy {
     pub numerical_profile: Option<magnitude_executor::NumericalProfile>,
     /// The caller's bound on the load's weights (`ModelPolicy::weight_bound`).
     pub weight_bound: Option<magnitude_executor::WeightBound>,
+    /// Whether the load records its routing (`ModelPolicy::record_routes`).
+    pub record_routes: bool,
 }
 
 impl ResolvedModelPolicy {
@@ -288,80 +349,150 @@ impl ResolvedModelPolicy {
         }
     }
 
-    /// This policy as a load serves it whose verifies read each streamed
-    /// expert once for all their rows up to `verify_rows` rows (a streaming
-    /// load's decode form; none where every expert is resident). Its
-    /// adaptive MTP rounds draft at most one proposal fewer, so the widest
-    /// verify, the proposals and their anchor, fits: a wider one runs the
-    /// prompt path's scratch protocol instead. An explicit width or budget
-    /// keeps what it asks for, and a separate draft's width is its block's.
-    pub fn verifying_within(self, verify_rows: Option<usize>) -> Self {
-        let ResolvedMethod::Mtp { greedy_proposals, sampled_proposals, history } = self.method else {
-            return self;
-        };
-        let (Some(rows), Some(DraftPolicy::Adaptive)) = (verify_rows, self.draft_policy) else {
-            return self;
-        };
-        let widest = u8::try_from(rows - 1).expect("a verify's rows past its anchor are a draft width");
-        Self {
-            method: ResolvedMethod::Mtp {
-                greedy_proposals: greedy_proposals.min(widest),
-                sampled_proposals: sampled_proposals.min(widest),
-                history,
-            },
-            ..self
-        }
+    /// The method a load of this policy serves with, of a load that
+    /// `fronts` where it does (`magnitude_executor::ExecutorDomain::fronts`):
+    /// there its MTP head of its own history drafts nothing, its
+    /// generations decoding in front passes (`Mtp::fronting`), whatever the
+    /// draft policy.
+    pub fn factory(&self, artifact_identity: &str, fronts: bool) -> Result<Arc<dyn Method>, String> {
+        self.factory_with_verify_limit(artifact_identity, fronts, self.method.proposals())
     }
 
-    pub fn factory(&self, artifact_identity: &str) -> Result<Arc<dyn Method>, String> {
+    /// Like [`Self::factory`], allowing adaptive block drafters (`DFlash` /
+    /// `DSpark`) to verify up to `max_verify` proposals (e.g. `15` for
+    /// zero-cost PLD leaf-grafting) when the prepared executor domain supports
+    /// that linear verify width.
+    pub fn factory_with_verify_limit(
+        &self,
+        artifact_identity: &str,
+        fronts: bool,
+        max_verify: usize,
+    ) -> Result<Arc<dyn Method>, String> {
+        self.factory_for_domain(artifact_identity, fronts, max_verify, None, false)
+    }
+
+    pub fn factory_for_domain(
+        &self,
+        artifact_identity: &str,
+        fronts: bool,
+        max_verify: usize,
+        max_entry_rows: Option<usize>,
+        defer_prefill_priming: bool,
+    ) -> Result<Arc<dyn Method>, String> {
+        if fronts {
+            let ResolvedMethod::Mtp { history, .. } = self.method else {
+                return Err("a load fronts only through its MTP head".into());
+            };
+            let mut method = mtp(history, artifact_identity, self.method.proposals())?.fronting()?;
+            if let Some(cap) = max_entry_rows {
+                method = method.with_max_entry_rows(cap);
+            }
+            return Ok(Arc::new(method));
+        }
         match (self.method, self.draft_policy) {
-            (ResolvedMethod::Mtp { history, .. }, Some(policy)) => {
-                let method = mtp(history, artifact_identity, self.method.proposals())?;
+            (ResolvedMethod::Mtp { history, .. }, policy) => {
+                let mut method = mtp(history, artifact_identity, self.method.proposals())?;
+                if let Some(cap) = max_entry_rows {
+                    method = if defer_prefill_priming {
+                        method.with_deferred_prefill_priming(cap)
+                    } else {
+                        method.with_max_entry_rows(cap)
+                    };
+                }
                 Ok(Arc::new(match policy {
-                    DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
-                    DraftPolicy::Adaptive => method.adaptive(),
+                    Some(DraftPolicy::Fixed(budget)) => method.with_budget(budget)?,
+                    Some(DraftPolicy::Adaptive) => method.adaptive(),
+                    None => method,
                 }))
             }
-            (ResolvedMethod::DFlash { .. }, Some(policy)) => {
-                let method = DFlash::new(artifact_identity, self.method.proposals())?;
+            (ResolvedMethod::DFlash { .. }, policy) => {
+                let proposals = self.method.proposals();
+                let mut method = DFlash::new(artifact_identity, proposals)?;
+                if let Some(cap) = max_entry_rows {
+                    method = if defer_prefill_priming {
+                        method.with_deferred_prefill_priming(cap)
+                    } else {
+                        method.with_max_entry_rows(cap)
+                    };
+                }
                 Ok(Arc::new(match policy {
-                    DraftPolicy::Fixed(budget) => method.with_budget(budget)?,
-                    DraftPolicy::Adaptive => method.adaptive(),
+                    Some(DraftPolicy::Fixed(budget)) => method.with_budget(budget)?,
+                    Some(DraftPolicy::Adaptive) => method
+                        .with_max_verify_proposals(max_verify.max(proposals))?
+                        .adaptive(),
+                    None => method,
                 }))
             }
             _ => self.method.factory(artifact_identity),
+        }
+    }
+
+    /// Align this resolved policy with the drafting width actually prepared by
+    /// the loaded executor domain (`ExecutorDomain::execution_method`), so
+    /// generation never proposes a block width the loaded graphs did not seal.
+    pub fn capped_to_execution_method(
+        &self,
+        prepared: magnitude_executor::PlannedMethod,
+    ) -> Self {
+        let cap_usize = prepared.draft_rows().min(usize::from(u8::MAX));
+        let cap = cap_usize as u8;
+        let method = self.method.capped_to(cap);
+        let draft_policy = self.draft_policy.map(|policy| match policy {
+            DraftPolicy::Adaptive => DraftPolicy::Adaptive,
+            DraftPolicy::Fixed(budget) => {
+                let generated = budget.generated.min(cap_usize);
+                let verified = budget.verified.min(generated);
+                DraftPolicy::Fixed(DraftBudget {
+                    generated,
+                    verified: if generated == 0 { 0 } else { verified.max(1) },
+                })
+            }
+        });
+        Self {
+            method,
+            draft_policy,
+            ..self.clone()
         }
     }
 }
 
 impl ModelPolicy {
     /// Optional draft admission is host policy, never a numerical model
-    /// property: when the package's separate draft is unavailable, a method
-    /// that would draft with it (a separate-draft method, or MTP on a target
-    /// without its own draft head) resolves as plain generation. Assessment
-    /// reports that drafter `Rejected` from the same binding.
+    /// property: when the package's separate draft is unavailable, `Auto` (and
+    /// `Mtp` on a target without its own draft head) resolves as plain
+    /// generation, while an explicitly requested separate-draft method
+    /// (`DFlash`, `DSpark`, `DFlash2`, `LiLiCorr`) fails instead of silently
+    /// downgrading. Assessment reports that drafter `Rejected` from the same
+    /// binding.
     pub(crate) fn resolve_admitted(
         &self,
         definition: &ModelDefinition,
         draft_unavailable: Option<&crate::host::DraftUnavailable>,
     ) -> Result<ResolvedModelPolicy, String> {
-        let drafts_with_separate = match self.method {
-            ModelMethod::Auto
-            | ModelMethod::DFlash
-            | ModelMethod::DSpark
-            | ModelMethod::DFlash2
-            | ModelMethod::LiLiCorr => true,
-            ModelMethod::Mtp => definition.head.is_none(),
-            ModelMethod::Plain => false,
-        };
-        if draft_unavailable.is_some() && drafts_with_separate {
-            return Self {
-                method: ModelMethod::Plain,
-                draft_policy: None,
-                mtp_proposals: None,
-                ..self.clone()
+        if let Some(reason) = draft_unavailable {
+            if let Some(variant) = self.method.draft_variant() {
+                return Err(format!(
+                    "{variant} draft requested, but the package's draft is unavailable: {reason}"
+                ));
             }
-            .resolve(definition);
+            let drafts_with_separate = match self.method {
+                ModelMethod::Auto => true,
+                ModelMethod::Mtp => definition.head.is_none(),
+                ModelMethod::Plain => false,
+                ModelMethod::DFlash
+                | ModelMethod::DSpark
+                | ModelMethod::DFlash2
+                | ModelMethod::LiLiCorr => unreachable!("handled by draft_variant"),
+            };
+            if drafts_with_separate {
+                return Self {
+                    method: ModelMethod::Plain,
+                    draft_policy: None,
+                    mtp_proposals: None,
+                    ..self.clone()
+                }
+                .resolve(definition);
+            }
         }
         self.resolve(definition)
     }
@@ -399,11 +530,43 @@ impl ModelPolicy {
             exported_logits_rows: self.exported_logits_rows,
             numerical_profile: self.numerical_profile.clone(),
             weight_bound: self.weight_bound,
+            record_routes: self.record_routes,
         })
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Unified single- or multi-device selection carried on [`ExecutionManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceSelection {
+    /// Single-device execution (`P == 1`) via [`DeviceRequest`].
+    Single(DeviceRequest),
+    /// Explicit ordered list of devices (`P >= 1`) forming a unified mesh.
+    Mesh(Vec<seismic::ExecutorSelector>),
+    /// Automatic multi-device selection across all usable GPUs of `backend`
+    /// (or the first usable backend when `None`).
+    AutoMesh {
+        backend: Option<seismic::BackendName>,
+    },
+}
+
+impl Default for DeviceSelection {
+    fn default() -> Self {
+        Self::Single(DeviceRequest::Automatic)
+    }
+}
+
+impl DeviceSelection {
+    /// True iff this selection explicitly targets a single device (`P == 1`).
+    pub fn is_single(&self) -> bool {
+        match self {
+            Self::Single(_) => true,
+            Self::Mesh(selectors) => selectors.len() <= 1,
+            Self::AutoMesh { .. } => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ExecutionManifest {
     pub package: PackageManifest,
     pub definition: ModelDefinition,
@@ -411,6 +574,9 @@ pub struct ExecutionManifest {
     pub service: ServiceLimits,
     pub path: ExecutionPath,
     pub device: DeviceRequest,
+    /// Multi-device or single-device selection (`DeviceSelection::Single(device)`
+    /// for `P == 1`).
+    pub device_selection: DeviceSelection,
     /// The kernel cache directory the host names; `None` caches nothing.
     pub kernel_cache: Option<PathBuf>,
     /// The model store of the opened target (`Package::store`): where the
@@ -418,9 +584,9 @@ pub struct ExecutionManifest {
     /// its reads. None of a manifest no package was opened for (an
     /// assessment's, of headers), which no load is resolved from.
     pub model_store: Option<PathBuf>,
-    /// The host's threshold policy: every engine claim keeps each domain's
-    /// headroom above its planning reserve.
-    pub reserves: MemoryReserves,
+    /// The machine's page-release rate, which a load's searches price giving
+    /// memory back by.
+    pub release: ReleaseRate,
     /// How the model's Prepare tunes, and the budget its load reads records
     /// under: [`TuningSettings::STANDARD`] unless a diagnostic host chooses
     /// a budget or fresh tuning. A load never searches and reads stored
@@ -429,6 +595,346 @@ pub struct ExecutionManifest {
     /// Where the Prepare and the load each append their tuning trace (JSON
     /// Lines); `None` records none.
     pub tuning_trace: Option<PathBuf>,
+    /// The plan form decided once at load preview (`Whole` vs `Streamed`),
+    /// stamped onto the manifest before Prepare/Load so both tune and execute
+    /// the exact same form. `None` when not yet decided.
+    pub plan_form: Option<magnitude_executor::PlanForm>,
+    /// User-configured RAM/VRAM limits overlaid onto the worker's device catalog
+    /// so service assessment, preview, and worker runtime enforcement share the
+    /// exact same limits.
+    #[serde(default)]
+    pub memory_limits: seismic::MemoryLimits,
+}
+
+fn canonical_device_for_selection(selection: &DeviceSelection) -> Option<DeviceRequest> {
+    match selection {
+        DeviceSelection::Single(req) => Some(*req),
+        DeviceSelection::Mesh(selectors) => {
+            selectors.first().copied().map(DeviceRequest::Selector)
+        }
+        DeviceSelection::AutoMesh { backend } => Some(match backend {
+            Some(b) => DeviceRequest::Backend(*b),
+            None => DeviceRequest::Automatic,
+        }),
+    }
+}
+
+/// Reconcile `device` and `device_selection`, upgrading legacy direct
+/// `.device = d` mutations over `Single(Automatic)` into `Single(d)` while
+/// rejecting genuinely conflicting explicit pairs.
+fn reconcile_device_selection(
+    device: DeviceRequest,
+    selection: DeviceSelection,
+) -> Result<DeviceSelection, String> {
+    match selection {
+        DeviceSelection::Single(DeviceRequest::Automatic) => Ok(DeviceSelection::Single(device)),
+        other => {
+            if let Some(expected) = canonical_device_for_selection(&other) {
+                if device != expected {
+                    return Err(format!(
+                        "manifest device `{device}` disagrees with device_selection {other:?}"
+                    ));
+                }
+            }
+            Ok(other)
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExecutionManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        const FIELDS: &[&str] = &[
+            "package",
+            "definition",
+            "model",
+            "service",
+            "path",
+            "device",
+            "device_selection",
+            "kernel_cache",
+            "model_store",
+            "release",
+            "tuning",
+            "tuning_trace",
+            "plan_form",
+            "memory_limits",
+        ];
+
+        enum Field {
+            Package,
+            Definition,
+            Model,
+            Service,
+            Path,
+            Device,
+            DeviceSelection,
+            KernelCache,
+            ModelStore,
+            Release,
+            Tuning,
+            TuningTrace,
+            PlanForm,
+            MemoryLimits,
+            Ignore,
+        }
+
+        impl<'de> serde::Deserialize<'de> for Field {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("field identifier")
+                    }
+
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Field, E> {
+                        Ok(match value {
+                            "package" => Field::Package,
+                            "definition" => Field::Definition,
+                            "model" => Field::Model,
+                            "service" => Field::Service,
+                            "path" => Field::Path,
+                            "device" => Field::Device,
+                            "device_selection" => Field::DeviceSelection,
+                            "kernel_cache" => Field::KernelCache,
+                            "model_store" => Field::ModelStore,
+                            "release" => Field::Release,
+                            "tuning" => Field::Tuning,
+                            "tuning_trace" => Field::TuningTrace,
+                            "plan_form" => Field::PlanForm,
+                            "memory_limits" => Field::MemoryLimits,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct ExecutionManifestVisitor;
+
+        impl<'de> Visitor<'de> for ExecutionManifestVisitor {
+            type Value = ExecutionManifest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("struct ExecutionManifest")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ExecutionManifest, A::Error> {
+                let package = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let definition = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let model = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                let service = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(3, &self))?;
+                let path = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(4, &self))?;
+                let device = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(5, &self))?;
+                let device_selection = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(6, &self))?;
+                let kernel_cache = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(7, &self))?;
+                let model_store = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(8, &self))?;
+                let release = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(9, &self))?;
+                let tuning = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(10, &self))?;
+                let tuning_trace = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(11, &self))?;
+                let plan_form = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(12, &self))?;
+                let memory_limits = seq.next_element()?.unwrap_or_default();
+                let device_selection = reconcile_device_selection(device, device_selection)
+                    .map_err(de::Error::custom)?;
+                Ok(ExecutionManifest {
+                    package,
+                    definition,
+                    model,
+                    service,
+                    path,
+                    device,
+                    device_selection,
+                    kernel_cache,
+                    model_store,
+                    release,
+                    tuning,
+                    tuning_trace,
+                    plan_form,
+                    memory_limits,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ExecutionManifest, A::Error> {
+                let mut package = None;
+                let mut definition = None;
+                let mut model = None;
+                let mut service = None;
+                let mut path = None;
+                let mut device = None;
+                let mut device_selection = None;
+                let mut kernel_cache = None;
+                let mut model_store = None;
+                let mut release = None;
+                let mut tuning = None;
+                let mut tuning_trace = None;
+                let mut plan_form = None;
+                let mut memory_limits = None;
+
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        Field::Package => {
+                            if package.is_some() {
+                                return Err(de::Error::duplicate_field("package"));
+                            }
+                            package = Some(map.next_value()?);
+                        }
+                        Field::Definition => {
+                            if definition.is_some() {
+                                return Err(de::Error::duplicate_field("definition"));
+                            }
+                            definition = Some(map.next_value()?);
+                        }
+                        Field::Model => {
+                            if model.is_some() {
+                                return Err(de::Error::duplicate_field("model"));
+                            }
+                            model = Some(map.next_value()?);
+                        }
+                        Field::Service => {
+                            if service.is_some() {
+                                return Err(de::Error::duplicate_field("service"));
+                            }
+                            service = Some(map.next_value()?);
+                        }
+                        Field::Path => {
+                            if path.is_some() {
+                                return Err(de::Error::duplicate_field("path"));
+                            }
+                            path = Some(map.next_value()?);
+                        }
+                        Field::Device => {
+                            if device.is_some() {
+                                return Err(de::Error::duplicate_field("device"));
+                            }
+                            device = Some(map.next_value()?);
+                        }
+                        Field::DeviceSelection => {
+                            if device_selection.is_some() {
+                                return Err(de::Error::duplicate_field("device_selection"));
+                            }
+                            device_selection = Some(map.next_value()?);
+                        }
+                        Field::KernelCache => {
+                            if kernel_cache.is_some() {
+                                return Err(de::Error::duplicate_field("kernel_cache"));
+                            }
+                            kernel_cache = Some(map.next_value()?);
+                        }
+                        Field::ModelStore => {
+                            if model_store.is_some() {
+                                return Err(de::Error::duplicate_field("model_store"));
+                            }
+                            model_store = Some(map.next_value()?);
+                        }
+                        Field::Release => {
+                            if release.is_some() {
+                                return Err(de::Error::duplicate_field("release"));
+                            }
+                            release = Some(map.next_value()?);
+                        }
+                        Field::Tuning => {
+                            if tuning.is_some() {
+                                return Err(de::Error::duplicate_field("tuning"));
+                            }
+                            tuning = Some(map.next_value()?);
+                        }
+                        Field::TuningTrace => {
+                            if tuning_trace.is_some() {
+                                return Err(de::Error::duplicate_field("tuning_trace"));
+                            }
+                            tuning_trace = Some(map.next_value()?);
+                        }
+                        Field::PlanForm => {
+                            if plan_form.is_some() {
+                                return Err(de::Error::duplicate_field("plan_form"));
+                            }
+                            plan_form = Some(map.next_value()?);
+                        }
+                        Field::MemoryLimits => {
+                            if memory_limits.is_some() {
+                                return Err(de::Error::duplicate_field("memory_limits"));
+                            }
+                            memory_limits = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                let package = package.ok_or_else(|| de::Error::missing_field("package"))?;
+                let definition =
+                    definition.ok_or_else(|| de::Error::missing_field("definition"))?;
+                let model = model.ok_or_else(|| de::Error::missing_field("model"))?;
+                let service = service.ok_or_else(|| de::Error::missing_field("service"))?;
+                let path = path.ok_or_else(|| de::Error::missing_field("path"))?;
+                let device: DeviceRequest =
+                    device.ok_or_else(|| de::Error::missing_field("device"))?;
+                let device_selection = reconcile_device_selection(
+                    device,
+                    device_selection.unwrap_or(DeviceSelection::Single(device)),
+                )
+                .map_err(de::Error::custom)?;
+                let kernel_cache = kernel_cache.unwrap_or(None);
+                let model_store = model_store.unwrap_or(None);
+                let release = release.ok_or_else(|| de::Error::missing_field("release"))?;
+                let tuning = tuning.ok_or_else(|| de::Error::missing_field("tuning"))?;
+                let tuning_trace = tuning_trace.unwrap_or(None);
+                let plan_form = plan_form.unwrap_or(None);
+                let memory_limits = memory_limits.unwrap_or_default();
+
+                Ok(ExecutionManifest {
+                    package,
+                    definition,
+                    model,
+                    service,
+                    path,
+                    device,
+                    device_selection,
+                    kernel_cache,
+                    model_store,
+                    release,
+                    tuning,
+                    tuning_trace,
+                    plan_form,
+                    memory_limits,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("ExecutionManifest", FIELDS, ExecutionManifestVisitor)
+    }
 }
 
 /// Device-free readiness evidence returned only after worker construction has
@@ -507,8 +1013,23 @@ pub struct ReadyInfo {
     pub service: ServiceLimits,
     pub resources: ResourcePlanSummary,
     pub path: ExecutionPath,
-    /// The device the worker resolved and opened.
+    /// The device the worker resolved and opened (rank 0 for multi-device loads).
     pub device: seismic::ExecutorSelector,
+    /// All active execution devices in rank order (`[device]` for single-device loads,
+    /// every participating GPU for sharded multi-GPU loads).
+    #[serde(default)]
+    pub active_devices: Vec<seismic::ExecutorSelector>,
+    /// Per-rank weight share percentages (summing to 100) for sharded multi-GPU loads;
+    /// empty for single-device loads.
+    #[serde(default)]
+    pub split_percents: Vec<u8>,
+    /// Physical interconnect used across active devices when `active_devices.len() > 1`.
+    #[serde(default)]
+    pub interconnect: Option<seismic::InterconnectKind>,
+    /// When multiple GPUs were available to the load but the placement solver kept it on
+    /// one GPU, a short user-facing explanation.
+    #[serde(default)]
+    pub single_gpu_reason: Option<String>,
     /// The backend of the opened device the native path executes on.
     pub backend: seismic::BackendName,
     /// The memory heap's standing when readiness was published.
@@ -554,7 +1075,7 @@ impl ExecutionManifest {
         device: DeviceRequest,
         kernel_cache: Option<PathBuf>,
         model_store: Option<PathBuf>,
-        reserves: MemoryReserves,
+        release: ReleaseRate,
     ) -> Result<Self, String> {
         let definition = model.method.executed(definition);
         definition.validate().map_err(|error| error.to_string())?;
@@ -569,12 +1090,59 @@ impl ExecutionManifest {
             service,
             path,
             device,
+            device_selection: DeviceSelection::Single(device),
             kernel_cache,
             model_store,
-            reserves,
+            release,
             tuning: TuningSettings::STANDARD,
             tuning_trace: None,
+            plan_form: None,
+            memory_limits: seismic::MemoryLimits::default(),
         })
+    }
+
+    /// Return a copy of this manifest stamped with configured [`seismic::MemoryLimits`].
+    pub fn with_memory_limits(mut self, memory_limits: seismic::MemoryLimits) -> Self {
+        self.memory_limits = memory_limits;
+        self
+    }
+
+    /// Return a copy of this manifest stamped with the decided [`PlanForm`].
+    pub fn with_plan_form(mut self, form: magnitude_executor::PlanForm) -> Self {
+        self.plan_form = Some(form);
+        self
+    }
+
+    /// Return a copy of this manifest configured with `selection` (`P >= 1`).
+    pub fn with_device_selection(mut self, selection: DeviceSelection) -> Self {
+        if let Some(req) = canonical_device_for_selection(&selection) {
+            self.device = req;
+        }
+        self.device_selection = selection;
+        self
+    }
+
+    /// Single canonical device request resolved from `device_selection` (and
+    /// preserving direct legacy `.device` mutations over an `Automatic` base).
+    pub fn primary_device_request(&self) -> DeviceRequest {
+        match &self.device_selection {
+            DeviceSelection::Single(req) => {
+                if self.device != *req && *req == DeviceRequest::Automatic {
+                    self.device
+                } else {
+                    *req
+                }
+            }
+            DeviceSelection::Mesh(selectors) => selectors
+                .first()
+                .copied()
+                .map(DeviceRequest::Selector)
+                .unwrap_or(self.device),
+            DeviceSelection::AutoMesh { backend } => match self.device {
+                DeviceRequest::Selector(_) => self.device,
+                _ => backend.map_or(DeviceRequest::Automatic, DeviceRequest::Backend),
+            },
+        }
     }
 }
 
@@ -605,13 +1173,12 @@ fn resolve_method(
                 ));
             }
         }
-        let bound = u8::try_from(draft.max_proposals())
-            .map_err(|_| "the draft's block exceeds the proposal width range")?;
+        let bound = magnitude_executor::draft_proposals(draft);
         let proposals = match override_width {
             Some(0) => return Err("mtp_proposals must be positive".into()),
             Some(width) if width > bound => {
                 return Err(format!(
-                    "the draft proposes at most {bound} tokens per block"
+                    "the draft proposes at most {bound} tokens per round"
                 ));
             }
             Some(width) => width,
@@ -678,7 +1245,7 @@ pub(crate) mod tests {
         EmbeddingScale, EntryForm, ExitForm, ExitNorm, FeedForwardUp, GateFunction, Head,
         HeadBlock, HeadChain, HeadComponent, HeadHistory, HeadInput, HeadNorm, HeadReadout,
         HistoryRows, HistorySource, InputNorm, MediaRowAttention, Operator, OutputForm,
-        OutputProjection, ProjectedRows, QueryProjection, ResidualForm, RmsNorm, Rotary,
+        OutputProjection, ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
         RowProducer, RowRounding, Sublayer, TokenDomain, ValueNorm, ValueSource,
         VocabularyProjection, WeightDescriptor,
     };
@@ -701,6 +1268,7 @@ pub(crate) mod tests {
             kv_heads: 1,
             width: 2,
             query: QueryProjection::Full(weight(&format!("{p}qg"), &[4, 2])),
+            query_keys: QueryKeys::Direct,
             gate: AttentionGate::Interleaved {
                 function: GateFunction::Sigmoid,
             },
@@ -709,6 +1277,8 @@ pub(crate) mod tests {
                 ProjectedRows {
                     key: weight(&format!("{p}k"), &[2, 2]),
                     value: ValueSource::Projected(weight(&format!("{p}v"), &[2, 2])),
+                    key_conv: None,
+                    value_conv: None,
                     key_norm: HeadNorm::Rms(rms(&format!("{p}kn"))),
                     value_norm: ValueNorm::None,
                     domain: TokenDomain::Token,
@@ -721,9 +1291,11 @@ pub(crate) mod tests {
                 sections: vec![1],
                 axis_pattern: vec![0],
             },
+            relative_bias: None,
+            log_scale: None,
             scale: 1.0 / 2f64.sqrt(),
             media_rows: MediaRowAttention::Causal,
-            sinks: None,
+            sinks: magnitude_family_contracts::AttentionSinks::None,
             output: OutputProjection::Full(weight(&format!("{p}o"), &[2, 2])),
         };
         let dense = DenseFfn {
@@ -737,15 +1309,18 @@ pub(crate) mod tests {
             down: weight(&format!("{p}d"), &[2, 4]),
         };
         Block {
+            transition: None,
             sublayers: vec![
                 Sublayer {
                     input: InputNorm::Rms(rms(&format!("{p}in"))),
                     op: Operator::Attention(Box::new(attention)),
+                    post_conv: None,
                     output: OutputForm::Residual,
                 },
                 Sublayer {
                     input: InputNorm::Rms(rms(&format!("{p}fn"))),
                     op: Operator::DenseFfn(Box::new(dense)),
+                    post_conv: None,
                     output: OutputForm::Residual,
                 },
             ],
@@ -793,6 +1368,7 @@ pub(crate) mod tests {
                     norm: ExitNorm::Rms(rms("on")),
                     output: weight("out", &[8, 2]),
                     softcap: None,
+                    unpadded_vocabulary: None,
                 },
             },
             head,
@@ -827,17 +1403,17 @@ pub(crate) mod tests {
             }
             .resolve(&model)
             .unwrap()
-            .factory("test")
+            .factory("test", false)
             .unwrap();
             assert!(adaptive.identity().ends_with(":adaptive"));
-            let configured = resolved.factory("test").unwrap();
+            let configured = resolved.factory("test", false).unwrap();
             let default = ModelPolicy {
                 method,
                 ..ModelPolicy::default()
             }
             .resolve(&model)
             .unwrap()
-            .factory("test")
+            .factory("test", false)
             .unwrap();
             assert_ne!(configured.identity(), default.identity());
             let encoded = serde_json::to_vec(&resolved).unwrap();
@@ -871,12 +1447,12 @@ pub(crate) mod tests {
                 )
                 .is_err()
         );
-        let fallback = ModelPolicy {
-            method: ModelMethod::DFlash,
-            ..plain
+        let auto_fallback = ModelPolicy {
+            method: ModelMethod::Auto,
+            ..plain.clone()
         };
         assert!(
-            fallback
+            auto_fallback
                 .resolve_admitted(
                     &definition(true),
                     Some(&DraftUnavailable::Block(
@@ -887,18 +1463,43 @@ pub(crate) mod tests {
                 .draft_policy
                 .is_none()
         );
+        let explicit = ModelPolicy {
+            method: ModelMethod::DFlash,
+            ..plain
+        };
+        assert!(
+            explicit
+                .resolve_admitted(
+                    &definition(true),
+                    Some(&DraftUnavailable::Block(
+                        magnitude_family_dflash::Error::MissingCausality
+                    ))
+                )
+                .is_err()
+        );
     }
 
     #[test]
-    fn unavailable_separate_draft_resolves_plain_even_with_mtp_head_and_width() {
+    fn unavailable_separate_draft_resolves_plain_for_auto_and_errors_for_explicit_methods() {
         let missing = DraftUnavailable::Block(magnitude_family_dflash::Error::MissingCausality);
         let malformed = DraftUnavailable::Block(magnitude_family_dflash::Error::Metadata {
             key: "dflash.attention.causal".into(),
             expected: "BOOL",
         });
         for reason in [&missing, &malformed] {
+            let auto_policy = ModelPolicy {
+                method: ModelMethod::Auto,
+                mtp_proposals: Some(3),
+                ..ModelPolicy::default()
+            };
+            assert_eq!(
+                auto_policy
+                    .resolve_admitted(&definition(true), Some(reason))
+                    .unwrap()
+                    .method,
+                ResolvedMethod::Plain
+            );
             for method in [
-                ModelMethod::Auto,
                 ModelMethod::DFlash,
                 ModelMethod::DSpark,
                 ModelMethod::DFlash2,
@@ -909,12 +1510,11 @@ pub(crate) mod tests {
                     mtp_proposals: Some(3),
                     ..ModelPolicy::default()
                 };
-                assert_eq!(
+                assert!(
                     policy
                         .resolve_admitted(&definition(true), Some(reason))
-                        .unwrap()
-                        .method,
-                    ResolvedMethod::Plain
+                        .is_err(),
+                    "explicit {method:?} must return Err when draft is unavailable"
                 );
             }
         }
@@ -976,31 +1576,6 @@ pub(crate) mod tests {
         assert_eq!(mtp.draft_policy, Some(DraftPolicy::Adaptive));
     }
 
-    /// An adaptive load whose verifies read each streamed expert once up to
-    /// the decode form's rows drafts at most one proposal fewer, so its
-    /// widest verify fits; a load with every expert resident, an explicit
-    /// width and an explicit fixed budget keep theirs.
-    #[test]
-    fn a_streaming_load_drafts_within_its_single_landing_verify() {
-        let mtp = |policy: Option<DraftPolicy>, proposals: Option<u8>| ModelPolicy {
-            mtp_proposals: proposals,
-            draft_policy: policy,
-            ..ModelPolicy::default()
-        }
-        .resolve(&definition(true))
-        .unwrap();
-        let widths = |policy: ResolvedModelPolicy| match policy.method {
-            ResolvedMethod::Mtp { greedy_proposals, sampled_proposals, .. } => (greedy_proposals, sampled_proposals),
-            other => panic!("not MTP: {other:?}"),
-        };
-        let widest = MAX_DRAFT_PROPOSALS;
-        assert_eq!(widths(mtp(None, None).verifying_within(Some(8))), (7, 7));
-        assert_eq!(widths(mtp(None, None).verifying_within(None)), (widest, widest));
-        assert_eq!(widths(mtp(None, Some(widest)).verifying_within(Some(8))), (widest, widest));
-        let fixed = DraftPolicy::Fixed(DraftBudget { generated: 8, verified: 8 });
-        assert_eq!(widths(mtp(Some(fixed), None).verifying_within(Some(8))), (widest, widest));
-    }
-
     #[test]
     fn explicit_method_and_budget_are_strict() {
         let mut options = ModelPolicy {
@@ -1018,8 +1593,8 @@ pub(crate) mod tests {
 
     fn with_draft(method: magnitude_family_contracts::DraftMethod) -> ModelDefinition {
         use magnitude_family_contracts::{
-            BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, SublayerIndex, TapPoint,
-            TokenId,
+            BlockAttention, BlockLayout, DraftDefinition, DraftEmbedding, DraftFusion, DraftMask,
+            SublayerIndex, TapPoint, TokenId,
         };
         ModelDefinition {
             draft: Some(DraftDefinition {
@@ -1029,17 +1604,21 @@ pub(crate) mod tests {
                     block: 0,
                     sublayer: 0,
                 })],
-                fusion: weight("fc", &[2, 2]),
-                fusion_norm: rms("enc"),
+                fusion: DraftFusion::Linear {
+                    projection: weight("fc", &[2, 2]),
+                    norm: rms("enc"),
+                },
                 embedding: DraftEmbedding::Target,
                 output: None,
                 embedding_scale: 1.0,
+                residual: magnitude_family_contracts::ResidualForm::Single,
                 blocks: vec![block("d")],
+                context_projections: None,
                 block_attention: vec![BlockAttention::Bidirectional],
                 output_norm: rms("don"),
                 logit_softcap: None,
                 block_size: 4,
-                mask_token: TokenId(7),
+                mask: DraftMask::Token(TokenId(7)),
                 layout: BlockLayout::MaskSlots,
             }),
             ..definition(true)
@@ -1139,80 +1718,82 @@ pub(crate) mod tests {
         assert_send::<ExecutionManifest>();
     }
 
+    /// An in-memory byte stream for testing worker IPC framing.
+    #[derive(Clone, Default)]
+    struct TestIpcStream(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for TestIpcStream {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn round_trip_host_messages(
+        messages: Vec<crate::worker::protocol::HostMessage>,
+    ) -> Vec<crate::worker::protocol::HostMessage> {
+        use crate::worker::protocol::{HostMessage, WorkerMessage};
+        use crate::worker::transport::{FramedTransport, MessageReceiver, MessageSender, Transport};
+
+        let stream = TestIpcStream::default();
+        let (_, mut sender) =
+            FramedTransport::<std::io::Empty, TestIpcStream, WorkerMessage, HostMessage>::new(
+                std::io::empty(),
+                stream.clone(),
+            )
+            .split();
+        for message in messages {
+            sender.send(message).unwrap();
+        }
+        let bytes = stream.0.lock().unwrap().clone();
+        let (mut receiver, _) = FramedTransport::<_, std::io::Sink, HostMessage, WorkerMessage>::new(
+            std::io::Cursor::new(bytes),
+            std::io::sink(),
+        )
+        .split();
+        let mut decoded = Vec::new();
+        while let Some(message) = receiver.receive().unwrap() {
+            decoded.push(message);
+        }
+        decoded
+    }
+
     /// The manifest crosses to a worker process in the protocol encoding, as
     /// the `Load` the host frames for it (`FramedTransport`), and arrives
     /// unchanged, whichever of its optional parts are known: every path the
-    /// host may or may not name, and reserves whose host motion has or has
-    /// not seen a sustained take, with or without a device's motion, either
-    /// way. Postcard is positional, so a field a serializer omits when absent
-    /// (`skip_serializing_if`) misreads everything after it; every field is
-    /// compared, not just the encoding.
+    /// host may or may not name. Postcard is positional, so a field a
+    /// serializer omits when absent (`skip_serializing_if`) misreads
+    /// everything after it; every field is compared, not just the encoding.
     #[test]
     fn execution_manifest_round_trips_through_the_worker_encoding() {
-        use crate::worker::protocol::{HostMessage, WorkerMessage};
-        use crate::worker::transport::{FramedTransport, MessageReceiver, MessageSender, Transport};
-        use magnitude_executor::platform::{MemoryReserves, StoreMotion};
-        /// A byte stream both ends share.
-        #[derive(Clone, Default)]
-        struct Stream(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Stream {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        use crate::worker::protocol::HostMessage;
         let path = |known: bool, name: &str| known.then(|| PathBuf::from(name));
-        let base = manifest_with_kernel_cache(None).reserves;
-        let motions = [None, Some(StoreMotion::prior(1e9)), Some(StoreMotion::new(4096, 2e9))];
         for known in [false, true] {
-            for host in motions {
-                for device in motions {
-                    let mut manifest = manifest_with_kernel_cache(path(known, "/cache/kernels"));
-                    manifest.model_store = path(known, "/models");
-                    manifest.tuning_trace = path(known, "/traces/tuning.jsonl");
-                    manifest.reserves = MemoryReserves::measured(base, host, device);
-                    let stream = Stream::default();
-                    let (_, mut sender) =
-                        FramedTransport::<std::io::Empty, Stream, WorkerMessage, HostMessage>::new(
-                            std::io::empty(),
-                            stream.clone(),
-                        )
-                        .split();
-                    sender
-                        .send(HostMessage::Load {
-                            manifest: manifest.clone(),
-                            unprepared: magnitude_executor::UnpreparedUnits::Report,
-                        })
-                        .unwrap();
-                    let bytes = stream.0.lock().unwrap().clone();
-                    let (mut receiver, _) = FramedTransport::<_, std::io::Sink, HostMessage, WorkerMessage>::new(
-                        std::io::Cursor::new(bytes),
-                        std::io::sink(),
-                    )
-                    .split();
-                    let case = format!("paths known {known}, host {host:?}, device {device:?}");
-                    let Some(HostMessage::Load { manifest: decoded, .. }) =
-                        receiver.receive().unwrap_or_else(|error| panic!("{case}: {error}"))
-                    else {
-                        panic!("{case}: the frame is not the Load sent");
-                    };
-                    assert_eq!(decoded.package, manifest.package, "{case}");
-                    assert_eq!(decoded.definition, manifest.definition, "{case}");
-                    assert_eq!(decoded.model, manifest.model, "{case}");
-                    assert_eq!(format!("{:?}", decoded.service), format!("{:?}", manifest.service), "{case}");
-                    assert_eq!(decoded.path, manifest.path, "{case}");
-                    assert_eq!(decoded.device, manifest.device, "{case}");
-                    assert_eq!(decoded.kernel_cache, manifest.kernel_cache, "{case}");
-                    assert_eq!(decoded.model_store, manifest.model_store, "{case}");
-                    assert_eq!(decoded.reserves, manifest.reserves, "{case}");
-                    assert_eq!(decoded.tuning, manifest.tuning, "{case}");
-                    assert_eq!(decoded.tuning_trace, manifest.tuning_trace, "{case}");
-                    assert!(receiver.receive().unwrap().is_none(), "{case}: one frame");
-                }
-            }
+            let mut manifest = manifest_with_kernel_cache(path(known, "/cache/kernels"));
+            manifest.model_store = path(known, "/models");
+            manifest.tuning_trace = path(known, "/traces/tuning.jsonl");
+            let case = format!("paths known {known}");
+            let mut decoded_msgs = round_trip_host_messages(vec![HostMessage::Load {
+                manifest: manifest.clone(),
+                unprepared: magnitude_executor::UnpreparedUnits::Report,
+            }]);
+            assert_eq!(decoded_msgs.len(), 1, "{case}: one frame");
+            let HostMessage::Load { manifest: decoded, .. } = decoded_msgs.pop().unwrap() else {
+                panic!("{case}: the frame is not the Load sent");
+            };
+            assert_eq!(decoded.package, manifest.package, "{case}");
+            assert_eq!(decoded.definition, manifest.definition, "{case}");
+            assert_eq!(decoded.model, manifest.model, "{case}");
+            assert_eq!(format!("{:?}", decoded.service), format!("{:?}", manifest.service), "{case}");
+            assert_eq!(decoded.path, manifest.path, "{case}");
+            assert_eq!(decoded.device, manifest.device, "{case}");
+            assert_eq!(decoded.kernel_cache, manifest.kernel_cache, "{case}");
+            assert_eq!(decoded.model_store, manifest.model_store, "{case}");
+            assert_eq!(decoded.release, manifest.release, "{case}");
+            assert_eq!(decoded.tuning, manifest.tuning, "{case}");
+            assert_eq!(decoded.tuning_trace, manifest.tuning_trace, "{case}");
         }
     }
 
@@ -1252,8 +1833,235 @@ pub(crate) mod tests {
             "metal:00000001000004a5".parse().unwrap(),
             kernel_cache,
             Some(PathBuf::from("/models")),
-            MemoryReserves::of_machine(None),
+            ReleaseRate::of_machine(None),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn capped_to_execution_method_aligns_dflash_mtp_and_plain() {
+        use magnitude_executor::{DraftWidths, PlannedMethod};
+        let base = ResolvedModelPolicy {
+            draft_policy: Some(DraftPolicy::Fixed(DraftBudget {
+                generated: 15,
+                verified: 15,
+            })),
+            method: ResolvedMethod::DFlash { proposals: 15 },
+            kv_codec: KvCodec::Dense,
+            lookahead: false,
+            exported_logits_rows: 1,
+            numerical_profile: None,
+            weight_bound: None,
+            record_routes: false,
+        };
+        let stepped = base.capped_to_execution_method(PlannedMethod::DFlash {
+            proposals: 7,
+            widths: DraftWidths::Adaptive,
+        });
+        assert_eq!(stepped.method, ResolvedMethod::DFlash { proposals: 7 });
+        assert_eq!(
+            stepped.draft_policy,
+            Some(DraftPolicy::Fixed(DraftBudget {
+                generated: 7,
+                verified: 7,
+            }))
+        );
+        assert!(stepped.factory("test-artifact", false).is_ok());
+
+        let mtp_fronting = ResolvedModelPolicy {
+            draft_policy: Some(DraftPolicy::Fixed(DraftBudget {
+                generated: 0,
+                verified: 0,
+            })),
+            method: ResolvedMethod::Mtp {
+                greedy_proposals: 1,
+                sampled_proposals: 1,
+                history: HeadHistory::Own,
+            },
+            ..base.clone()
+        };
+        let kept = mtp_fronting.capped_to_execution_method(PlannedMethod::Mtp {
+            greedy_proposals: 1,
+            sampled_proposals: 1,
+            widths: DraftWidths::Fixed(0),
+        });
+        assert_eq!(kept.method, mtp_fronting.method);
+        assert_eq!(kept.draft_policy, mtp_fronting.draft_policy);
+        assert!(kept.factory("test-artifact", true).is_ok());
+
+        let plain = base.capped_to_execution_method(PlannedMethod::Plain);
+        assert_eq!(plain.method, ResolvedMethod::Plain);
+        assert!(plain.factory("test-artifact", false).is_ok());
+    }
+
+    #[test]
+    fn legacy_execution_manifest_json_derives_device_selection_and_rejects_mismatch() {
+        let selector: seismic::ExecutorSelector = "cuda:00112233-4455-6677-8899-aabbccddeeff"
+            .parse()
+            .unwrap();
+        let other_selector: seismic::ExecutorSelector =
+            "cuda:ffeeddcc-bbaa-9988-7766-554433221100"
+                .parse()
+                .unwrap();
+        let base = manifest_with_kernel_cache(None)
+            .with_device_selection(DeviceSelection::Single(DeviceRequest::Selector(selector)));
+        let mut json_val = serde_json::to_value(&base).unwrap();
+        let obj = json_val.as_object_mut().unwrap();
+        obj.remove("device_selection");
+        obj.remove("plan_form");
+
+        let decoded: ExecutionManifest = serde_json::from_value(json_val.clone()).unwrap();
+        assert_eq!(decoded.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            decoded.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+        assert_eq!(decoded.plan_form, None);
+
+        // Valid legacy P = 1 JSON omitting all Option<_> fields and `device_selection`
+        // must deserialize cleanly with every omitted Option as `None`.
+        let mut minimal_p1 = json_val.clone();
+        let minimal_obj = minimal_p1.as_object_mut().unwrap();
+        minimal_obj.remove("kernel_cache");
+        minimal_obj.remove("model_store");
+        minimal_obj.remove("tuning_trace");
+        let decoded_minimal: ExecutionManifest = serde_json::from_value(minimal_p1).unwrap();
+        assert_eq!(decoded_minimal.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            decoded_minimal.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+        assert_eq!(decoded_minimal.kernel_cache, None);
+        assert_eq!(decoded_minimal.model_store, None);
+        assert_eq!(decoded_minimal.tuning_trace, None);
+        assert_eq!(decoded_minimal.plan_form, None);
+
+        // Inconsistent explicit device vs device_selection must be rejected.
+        let mut mismatch_single = json_val.clone();
+        mismatch_single["device_selection"] = serde_json::to_value(DeviceSelection::Single(
+            DeviceRequest::Selector(other_selector),
+        ))
+        .unwrap();
+        let err = serde_json::from_value::<ExecutionManifest>(mismatch_single)
+            .expect_err("conflicting explicit Single(Selector(B)) must be rejected");
+        assert!(err.to_string().contains("disagrees"), "unexpected err: {err}");
+
+        let mut mismatch_auto_vs_explicit = json_val.clone();
+        mismatch_auto_vs_explicit["device"] =
+            serde_json::to_value(DeviceRequest::Automatic).unwrap();
+        mismatch_auto_vs_explicit["device_selection"] =
+            serde_json::to_value(DeviceSelection::Single(DeviceRequest::Selector(selector)))
+                .unwrap();
+        assert!(
+            serde_json::from_value::<ExecutionManifest>(mismatch_auto_vs_explicit).is_err(),
+            "conflicting Automatic device vs Single(Selector) must be rejected"
+        );
+
+        let mut mismatch_mesh = json_val.clone();
+        mismatch_mesh["device_selection"] = serde_json::to_value(DeviceSelection::Mesh(vec![
+            seismic::ExecutorSelector::HostCpu,
+            selector,
+        ]))
+        .unwrap();
+        assert!(
+            serde_json::from_value::<ExecutionManifest>(mismatch_mesh).is_err(),
+            "mismatched Mesh primary device must be rejected"
+        );
+
+        let mut mismatch_automesh = json_val;
+        mismatch_automesh["device_selection"] = serde_json::to_value(DeviceSelection::AutoMesh {
+            backend: Some(seismic::BackendName::Cuda),
+        })
+        .unwrap();
+        assert!(
+            serde_json::from_value::<ExecutionManifest>(mismatch_automesh).is_err(),
+            "mismatched AutoMesh backend vs device must be rejected"
+        );
+
+        // Consistent Mesh & AutoMesh manifests round-trip through JSON and postcard.
+        let mesh_manifest = base
+            .clone()
+            .with_device_selection(DeviceSelection::Mesh(vec![
+                selector,
+                seismic::ExecutorSelector::HostCpu,
+            ]));
+        let mesh_json = serde_json::to_string(&mesh_manifest).unwrap();
+        let mesh_rt: ExecutionManifest = serde_json::from_str(&mesh_json).unwrap();
+        assert_eq!(mesh_rt.device, DeviceRequest::Selector(selector));
+        assert_eq!(mesh_rt.device_selection, mesh_manifest.device_selection);
+
+        let auto_manifest = base.with_device_selection(DeviceSelection::AutoMesh {
+            backend: Some(seismic::BackendName::Cuda),
+        });
+        let auto_json = serde_json::to_string(&auto_manifest).unwrap();
+        let auto_rt: ExecutionManifest = serde_json::from_str(&auto_json).unwrap();
+        assert_eq!(
+            auto_rt.device,
+            DeviceRequest::Backend(seismic::BackendName::Cuda)
+        );
+        assert_eq!(auto_rt.device_selection, auto_manifest.device_selection);
+    }
+
+    #[test]
+    fn legacy_direct_device_mutation_over_single_automatic_round_trips_ipc_and_json() {
+        use crate::worker::protocol::HostMessage;
+
+        let selector: seismic::ExecutorSelector = "cuda:00112233-4455-6677-8899-aabbccddeeff"
+            .parse()
+            .unwrap();
+        let mut manifest = manifest_with_kernel_cache(None)
+            .with_device_selection(DeviceSelection::Single(DeviceRequest::Automatic));
+        // Direct legacy `.device = Selector(X)` mutation without updating `device_selection`.
+        manifest.device = DeviceRequest::Selector(selector);
+        assert_eq!(
+            manifest.primary_device_request(),
+            DeviceRequest::Selector(selector)
+        );
+
+        // JSON round-trip normalizes `device_selection` to `Single(Selector(X))`.
+        let json = serde_json::to_string(&manifest).unwrap();
+        let json_decoded: ExecutionManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(json_decoded.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            json_decoded.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+        assert_eq!(
+            json_decoded.primary_device_request(),
+            DeviceRequest::Selector(selector)
+        );
+
+        // Worker IPC (`postcard` via `FramedTransport`) round-trips `Load` and `Prepare`.
+        let decoded = round_trip_host_messages(vec![
+            HostMessage::Load {
+                manifest: manifest.clone(),
+                unprepared: magnitude_executor::UnpreparedUnits::Report,
+            },
+            HostMessage::Prepare { manifest },
+        ]);
+        assert_eq!(decoded.len(), 2);
+        let HostMessage::Load {
+            manifest: ipc_load, ..
+        } = &decoded[0]
+        else {
+            panic!("expected HostMessage::Load");
+        };
+        assert_eq!(ipc_load.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            ipc_load.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
+
+        let HostMessage::Prepare {
+            manifest: ipc_prepare,
+        } = &decoded[1]
+        else {
+            panic!("expected HostMessage::Prepare");
+        };
+        assert_eq!(ipc_prepare.device, DeviceRequest::Selector(selector));
+        assert_eq!(
+            ipc_prepare.device_selection,
+            DeviceSelection::Single(DeviceRequest::Selector(selector))
+        );
     }
 }

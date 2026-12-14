@@ -8,7 +8,7 @@ import { makePreparedUpdateStore, PreparedUpdateStore } from "../desktop-native/
 import { acquireApplicationMaintenance } from "../desktop-native/application-owner"
 import { acquireUpdateInstallationLease } from "../desktop-native/update-installation-lease"
 import { MacUpdateAdmission, MAC_UPDATE_LEASE_DESCRIPTOR, nativeMacUpdateAdmission } from "../desktop-native/mac-update-lease"
-import { MacUpdateFilesystem, nativeMacUpdateFilesystem } from "../desktop-native/mac-update-filesystem"
+import { MAC_UPDATE_PERMISSION_DENIED_MESSAGE, MacUpdateFilesystem, nativeMacUpdateFilesystem } from "../desktop-native/mac-update-filesystem"
 import { nativeMacBundleVerifier } from "../desktop-native/mac-update-validation"
 import { nativeHostLayer } from "../desktop-native/index"
 import { unixPrivateFilePermissions } from "../desktop-native/private-files"
@@ -70,7 +70,12 @@ export const runMacInstallerCommand = (payload: string, version: string) => Effe
       Effect.provideService(PreparedUpdateStore, store), Effect.provideService(MacUpdateArchiveStager, stager))
   }).pipe(Effect.provide([nativeHostLayer(addon), nativeMacUpdateAdmission(addon), nativeMacUpdateFilesystem(addon),
     nativeMacBundleVerifier(addon), NativeMacApplicationInstallation, guardedCommandLayer(join(directory, "magnitude-command")), unixPrivateFilePermissions])))
-  if (result._tag !== "Installed" && request.operation === "Install") return yield* new ApplicationUpdateFailed({ message: "The previous installation was preserved. Retry the update explicitly." })
+  if (result._tag !== "Installed" && request.operation === "Install") {
+    const message = result._tag === "Preserved" && result.reason === "PermissionDenied"
+      ? MAC_UPDATE_PERMISSION_DENIED_MESSAGE
+      : "The previous installation was preserved. Retry the update explicitly."
+    return yield* new ApplicationUpdateFailed({ message })
+  }
   if (request.continuation._tag === "Foreground") return yield* continuation.replace(join(request.bundle, "Contents/Resources/magnitude"), request.continuation.arguments, process.env)
   if (request.continuation._tag === "Desktop") return yield* continuation.replace(join(request.bundle, "Contents/MacOS/Magnitude"),
     request.continuation.showWindow ? [] : ["--background"], process.env)

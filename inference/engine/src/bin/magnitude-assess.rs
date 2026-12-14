@@ -11,8 +11,11 @@
 //! assessment result, with the model's capabilities and template
 //! fingerprint alongside. `--topology` prints the topology, its discovery
 //! diagnostics and the executor's costs (each with its samples and interval)
-//! instead; `--breakdown` prints each model's step call by call. The
-//! evaluation rig runs it per model, and for the topology.
+//! instead; `--breakdown` prints each model's step call by call. Built with
+//! the `machine-line` feature, `--line` also measures the machine's line,
+//! in a job of its own, and `--topology` prints it: a development
+//! measurement, which no served engine's job takes. The evaluation rig
+//! runs it per model, and for the topology.
 
 use magnitude_engine::{
     assessment::{
@@ -22,15 +25,22 @@ use magnitude_engine::{
     },
     error::UnsupportedModel,
     options::{standard_service_limits, ModelMethod, ModelPolicy, PROFILE_SEQUENCES},
-    worker::measure::{end_measured, measure_machine, MeasureEnd, MeasureEvent, MeasureJob, MeasureRequest},
+    worker::measure::{hang_silence, measure_machine, observe_measurement, report_measurement, MeasureEvent, MeasureJob, MeasureRequest},
+    worker::transport::{worker_process_transport, Transport},
+    worker::{start_worker_process, WorkerExit, WorkerProcess, WorkerReport},
 };
+#[cfg(feature = "machine-line")]
+use magnitude_engine::worker::measure::measure_line;
 use magnitude_executor::{
     assessment::{
-        decode_pricing, step_seconds, Derived, DomainFit, ExecutionFit, ExecutionShortfall, ExecutorCosts,
-        FormatRates, HistoryCosts, MatrixCosts, MeasuredCost, WeightRate, MEASUREMENT_SECONDS,
+        lookahead, Derived, DomainFit, ExecutionFit, ExecutionShortfall, ExecutorCosts, FormatRates,
+        HistoryCosts, MatrixCosts, MeasuredCost, Outstanding, PointRequests, StoredCosts,
+        WeightRate, MEASUREMENT_SECONDS,
     },
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
+    KernelCache,
 };
+use seismic::measure::pricing::{CallSeconds, Pricing, Storage};
 use seismic::{Devices, DiagnosticSource, Element, ExecutorSelector, StoreId, StoreIdentity};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -54,9 +64,13 @@ struct Options {
     /// The measurement job's time, its service's by default.
     time: Duration,
     /// This process is the measurement job of the process that started it
-    /// ([`bounded_job`]), of the executor that process selected: measure,
-    /// and assess nothing.
-    job: Option<ExecutorSelector>,
+    /// ([`bounded_job`]), of the executor that process selected, taking the
+    /// requests of the kind: measure, and assess nothing.
+    job: Option<(ExecutorSelector, Job)>,
+    /// Also measure the machine's line (`--line`): a development measurement
+    /// the runtime never takes, in a job of its own after the machine's.
+    #[cfg(feature = "machine-line")]
+    line: bool,
     /// Print the topology, its discovery diagnostics, its measurements and
     /// the executor costs rather than assess models.
     topology: bool,
@@ -75,14 +89,33 @@ struct Options {
 /// its measurement does, and not again to select it.
 const JOB_ONLY: &str = "--measurement-job-only";
 
+/// As [`JOB_ONLY`], for the job of the machine's line alone ([`Job::Line`]).
+#[cfg(feature = "machine-line")]
+const LINE_JOB_ONLY: &str = "--measurement-line-job-only";
+
 const USAGE: &str = "magnitude-assess --device auto|metal|cuda|vulkan|cpu --kernels DIR \
      [--storage DIR] [--seconds 10] [--depths 25000,50000,75000] [--sequences 1] [--breakdown] \
      [--method auto|plain] [--weight-cap BYTES | --device-room BYTES] [--context TOKENS] \
      (--topology | TARGET.gguf[,[PROJECTOR.gguf][,DRAFT.gguf]]...)";
 
+/// The requests a measurement job takes.
+#[derive(Clone, Copy)]
+enum Job {
+    /// The machine's.
+    Machine,
+    /// The machine's line alone, a development measurement.
+    #[cfg(feature = "machine-line")]
+    Line,
+}
+
 fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+/// The executor a job's flag `argument` names.
+fn job_executor(argument: &str, args: &mut impl Iterator<Item = String>) -> Result<ExecutorSelector, String> {
+    value(argument, args)?.parse().map_err(|error| format!("{argument}: {error}"))
 }
 
 fn parse() -> Result<Options, String> {
@@ -96,6 +129,8 @@ fn parse() -> Result<Options, String> {
     let mut seconds = MEASUREMENT_SECONDS;
     let mut method = ModelMethod::Auto;
     let mut topology = false;
+    #[cfg(feature = "machine-line")]
+    let mut line = false;
     let mut weight_bound = None;
     let mut context = None;
     let mut job = None;
@@ -141,6 +176,8 @@ fn parse() -> Result<Options, String> {
                 }
             }
             "--topology" => topology = true,
+            #[cfg(feature = "machine-line")]
+            "--line" => line = true,
             "--weight-cap" | "--device-room" => {
                 let bytes = value(&argument, &mut args)?
                     .parse()
@@ -160,13 +197,54 @@ fn parse() -> Result<Options, String> {
                         .map_err(|error| format!("--context: {error}"))?,
                 )
             }
-            JOB_ONLY => {
-                job = Some(
-                    value(&argument, &mut args)?
-                        .parse()
-                        .map_err(|error| format!("{JOB_ONLY}: {error}"))?,
-                )
+            "--artifacts" => {
+                let path = PathBuf::from(value(&argument, &mut args)?);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|error| format!("--artifacts {}: {error}", path.display()))?;
+                let raw: Value = serde_json::from_str(&text)
+                    .map_err(|error| format!("--artifacts {}: {error}", path.display()))?;
+                let target_shards = raw
+                    .get("target_files")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| {
+                                item.as_str()
+                                    .map(PathBuf::from)
+                                    .ok_or_else(|| format!("--artifacts {}: target_files entry must be a string", path.display()))
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?
+                    .filter(|files| !files.is_empty())
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        raw.get("target")
+                            .and_then(Value::as_str)
+                            .map(|target| vec![PathBuf::from(target)])
+                            .ok_or_else(|| format!("--artifacts {}: missing target", path.display()))
+                    })?;
+                let projector = raw
+                    .get("projector")
+                    .and_then(|value| value.get("path"))
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                let draft = raw
+                    .get("drafter")
+                    .and_then(|value| value.get("path"))
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                models.push(ModelPackagePaths {
+                    target_shards,
+                    projector,
+                    draft,
+                    method: ModelMethod::Auto,
+                });
             }
+            JOB_ONLY => job = Some((job_executor(&argument, &mut args)?, Job::Machine)),
+            #[cfg(feature = "machine-line")]
+            LINE_JOB_ONLY => job = Some((job_executor(&argument, &mut args)?, Job::Line)),
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -180,12 +258,12 @@ fn parse() -> Result<Options, String> {
                 let component = |path: Option<&str>| {
                     path.filter(|path| !path.is_empty()).map(PathBuf::from)
                 };
-                models.push(ModelPackagePaths {
-                    target: PathBuf::from(components.next().expect("split yields one part")),
-                    projector: component(components.next()),
-                    draft: component(components.next()),
-                    method: ModelMethod::Auto,
-                });
+                models.push(ModelPackagePaths::single(
+                    PathBuf::from(components.next().expect("split yields one part")),
+                    component(components.next()),
+                    component(components.next()),
+                    ModelMethod::Auto,
+                ));
             }
         }
     }
@@ -208,6 +286,8 @@ fn parse() -> Result<Options, String> {
         time: Duration::try_from_secs_f64(seconds)
             .map_err(|error| format!("--seconds: {error}"))?,
         job,
+        #[cfg(feature = "machine-line")]
+        line,
         topology,
         weight_bound,
         context,
@@ -215,63 +295,158 @@ fn parse() -> Result<Options, String> {
     })
 }
 
-/// How many times its own time the measurement job is waited for: it ends by
-/// its own deadline, counted from inside its process, so its kill comes well
-/// after that deadline and a job that ends by it is never killed.
-const JOB_KILLED_AT: u32 = 2;
+/// Outcome of one measurement job process ([`bounded_job`]).
+struct JobOutcome {
+    seconds: f64,
+    /// Whether the job reported its outcome with no failures.
+    measured: bool,
+    /// Whether the job stored at least one record.
+    recorded: bool,
+    /// Whether the job hung or was lost without reporting its outcome.
+    ended_abnormally: bool,
+}
 
-/// Run the measurement job in a process of its own and wait for it at most
-/// [`JOB_KILLED_AT`] times its time: a native submission, a driver call or a
-/// compile cannot be cancelled, so only the kill bounds it, whatever the
+/// Run the measurement job in a process of its own, reading its events as
+/// it reports them ([`report_measurement`]), until it reports its outcome
+/// or hangs: silent past [`hang_silence`], the one hang policy every host
+/// of a job keeps, when it is killed. A native submission, a driver call or
+/// a compile cannot be cancelled, so only the kill bounds it, whatever the
 /// kernel cache holds. What it stored stands; a point it was attempting
 /// counts as ended this job, and one that ends two is recorded unobtainable,
-/// so a point that hangs does not hang every job. The seconds it took, and
-/// whether it ended on its own with nothing unmeasured.
-fn bounded_job(time: Duration, executor: ExecutorSelector) -> Result<(f64, bool), String> {
-    let limit = time * JOB_KILLED_AT;
-    eprintln!(
-        "magnitude-assess: measuring this machine, {:.0} s, killed at {:.0} s",
-        time.as_secs_f64(),
-        limit.as_secs_f64()
-    );
+/// so a point that hangs does not hang every job.
+fn bounded_job(time: Duration, executor: ExecutorSelector, scope: Job) -> Result<JobOutcome, String> {
+    eprintln!("magnitude-assess: measuring this machine, {:.0} s", time.as_secs_f64());
     let started = Instant::now();
-    let measured;
-    let mut job = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+    let mut command = std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
         .args(std::env::args_os().skip(1))
-        .arg(JOB_ONLY)
-        .arg(executor.to_string())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("the measurement job: {error}"))?;
-    loop {
-        match job.try_wait().map_err(|error| format!("the measurement job: {error}"))? {
-            Some(status) => {
-                if !status.success() {
-                    eprintln!("magnitude-assess: the measurement job ended {status}");
-                }
-                measured = status.success();
-                break;
+        .arg(match scope {
+            Job::Machine => JOB_ONLY,
+            #[cfg(feature = "machine-line")]
+            Job::Line => LINE_JOB_ONLY,
+        })
+        .arg(executor.to_string());
+    let WorkerProcess { transport, retire } =
+        start_worker_process(&mut command).map_err(|error| format!("the measurement job: {error}"))?;
+    let (events, heard) = std::sync::mpsc::channel();
+    let reader = seismic::threads::spawn("measurement-job-reader", move || {
+        observe_measurement(transport, |event| {
+            let _ = events.send(event);
+        })
+    })
+    .map_err(|error| format!("the measurement job's reader: {error}"))?;
+    let mut opened = false;
+    let mut recorded = false;
+    let hung = loop {
+        match heard.recv_timeout(hang_silence(opened)) {
+            Ok(MeasureEvent::Opened) => opened = true,
+            Ok(MeasureEvent::Recorded(key, record)) => {
+                recorded = true;
+                eprintln!("magnitude-assess: {:.3} s: {key:?}: {record:?}", started.elapsed().as_secs_f64())
             }
-            None if started.elapsed() >= limit => {
-                job.kill().map_err(|error| format!("the measurement job: {error}"))?;
-                job.wait().map_err(|error| format!("the measurement job: {error}"))?;
-                eprintln!("magnitude-assess: the measurement job was killed at its limit; what it stored stands");
-                measured = false;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            Ok(MeasureEvent::Attempting(_) | MeasureEvent::Progress(_)) => {}
+            // The reader ended: the job reported its outcome, or its stream ended.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break true,
         }
-    }
+    };
+    let retire = |report| retire(report).map_err(|error| format!("the measurement job: {error}"));
+    let joined = |reader: std::thread::JoinHandle<_>| reader.join().expect("the measurement job's reader's panic ends the process");
+    let (measured, ended_abnormally) = if hung {
+        // Killing it ends its stream, and so its reader.
+        let ended = retire(WorkerReport::Unreported)?;
+        let _ = joined(reader);
+        eprintln!("magnitude-assess: the measurement job hung and was killed ({ended}); what it stored stands");
+        (false, true)
+    } else {
+        // Its stream ended, its outcome reported or not: it is waited for.
+        let outcome = joined(reader);
+        let ended = retire(match outcome {
+            Ok(_) => WorkerReport::Reported,
+            Err(_) => WorkerReport::Ended,
+        })?;
+        match outcome {
+            Ok(failures) => {
+                for failure in &failures {
+                    eprintln!("magnitude-assess: not measured: {failure}");
+                }
+                (failures.is_empty(), false)
+            }
+            Err(lost) => {
+                eprintln!("magnitude-assess: the measurement job was lost: {lost}; it {ended}");
+                (false, true)
+            }
+        }
+    };
     let seconds = started.elapsed().as_secs_f64();
     eprintln!("magnitude-assess: measured in {seconds:.3} s");
-    Ok((seconds, measured))
+    Ok(JobOutcome { seconds, measured, recorded, ended_abnormally })
+}
+
+/// The requests a measurement job of `scope` still has points of left to
+/// measure, in its order.
+fn outstanding_requests(
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+    options: &Options,
+    scope: Job,
+) -> Result<Outstanding, String> {
+    let records = KernelCache::measurement_records(&options.kernels);
+    let costs = StoredCosts::outstanding_of(&ExecutorCosts::stored(topology, executor, &records));
+    match scope {
+        Job::Machine => PointRequests::new(&options.kernels).outstanding(
+            topology,
+            executor,
+            &options.storage,
+            &records,
+            costs,
+        ),
+        #[cfg(feature = "machine-line")]
+        Job::Line => Ok(magnitude_executor::assessment::line_outstanding(
+            topology, executor, &records, costs,
+        )),
+    }
+}
+
+/// Run [`bounded_job`] for `scope` until nothing of `scope` remains
+/// outstanding, or a job makes no progress (recorded nothing and left the
+/// outstanding set unchanged) or ends abnormally.
+///
+/// Returns `(total_seconds, measured)` where `measured` is true only when
+/// every job reported no failures and nothing of `scope` remains outstanding.
+fn settle_bounded_jobs(
+    topology: &seismic::DeviceTopology,
+    executor: &seismic::Executor,
+    options: &Options,
+    scope: Job,
+) -> Result<(f64, bool), String> {
+    let mut total_seconds = 0.0;
+    let mut measured = true;
+    let mut before = outstanding_requests(topology, executor, options, scope)?;
+    loop {
+        let outcome = bounded_job(options.time, executor.selector(), scope)?;
+        total_seconds += outcome.seconds;
+        measured &= outcome.measured;
+        let after = outstanding_requests(topology, executor, options, scope)?;
+        if after.is_empty() {
+            return Ok((total_seconds, measured));
+        }
+        if outcome.ended_abnormally {
+            return Ok((total_seconds, false));
+        }
+        if !outcome.recorded && after == before {
+            eprintln!("magnitude-assess: not measured: a measurement job measured nothing of {after:?}");
+            return Ok((total_seconds, false));
+        }
+        before = after;
+    }
 }
 
 fn main() {
-    // The measurement job's device probes run in processes of this executable.
-    seismic::serve_probe_if_asked();
-    magnitude_executor::diagnostics::install();
-    magnitude_executor::platform::relax_gpu_watchdog();
+    magnitude_executor::main("magnitude-main", start)
+}
+
+fn start() {
     if let Err(error) = magnitude_engine::telemetry::log_to_stderr() {
         eprintln!("magnitude-assess: {error}");
         std::process::exit(1);
@@ -294,51 +469,50 @@ fn run() -> Result<bool, String> {
     std::fs::create_dir_all(&options.kernels).map_err(|error| error.to_string())?;
     let mut served = vec![options.kernels.clone()];
     for model in &options.models {
-        let directory = std::path::absolute(&model.target)
+        let directory = std::path::absolute(model.target())
             .map_err(|error| error.to_string())?
             .parent()
-            .ok_or_else(|| format!("{} has no directory", model.target.display()))?
+            .ok_or_else(|| format!("{} has no directory", model.target().display()))?
             .to_path_buf();
         if !served.contains(&directory) {
             served.push(directory);
         }
     }
-    if let Some(executor) = options.job {
-        // Measured as the job measures: what is stored is kept, and each
-        // record stored now is printed.
-        let started = Instant::now();
-        let MeasureEnd { failures, held } = measure_machine(
-            &MeasureRequest {
-                paths: served,
-                kernels: options.kernels.clone(),
-                storage: options.storage.clone(),
-                executor,
-                // Nothing preempts the tool's job; its process names it.
-                job: MeasureJob(u64::from(std::process::id())),
-                time: options.time,
-            },
-            &mut |event| {
-                if let MeasureEvent::Recorded(key, record) = event {
-                    eprintln!(
-                        "magnitude-assess: {:.3} s: {key:?}: {record:?}",
-                        started.elapsed().as_secs_f64()
-                    )
-                }
-            },
-        );
-        for failure in &failures {
-            eprintln!("magnitude-assess: not measured: {failure}");
-        }
+    if let Some((executor, scope)) = options.job {
+        // Measured as the job measures, its events reported to the process
+        // that started it ([`bounded_job`]), which keeps its hang guard.
+        let job = match scope {
+            Job::Machine => measure_machine,
+            #[cfg(feature = "machine-line")]
+            Job::Line => measure_line,
+        };
+        let request = MeasureRequest {
+            paths: served,
+            kernels: options.kernels.clone(),
+            storage: options.storage.clone(),
+            executor,
+            // Nothing preempts the tool's job; its process names it.
+            job: MeasureJob(u64::from(std::process::id())),
+            time: options.time,
+        };
+        let (_, sender) = worker_process_transport()
+            .map_err(|error| format!("failed to open measurement worker transport: {error}"))?
+            .split();
+        let served = report_measurement(&request, sender, job);
         // Every record is stored: the job's process ends as the service's
         // measurement worker's does.
-        end_measured(held, if failures.is_empty() { 0 } else { 1 });
+        let code = match &served.exit {
+            WorkerExit::Measured => 0,
+            _ => 1,
+        };
+        served.end_process(code);
     }
     let catalog = Devices::discover(&served).map_err(|error| error.to_string())?;
     let mut structure = AssessmentStructure::discover(
         &catalog,
         options.device,
         Some(options.kernels.as_path()),
-        MemoryReserves::of_machine(Some((options.kernels.as_path(), &*catalog.topology()))),
+        ReleaseRate::of_machine(Some((options.kernels.as_path(), &*catalog.topology()))),
         ModelPolicy { weight_bound: options.weight_bound, ..ModelPolicy::default() },
         standard_service_limits(),
     )
@@ -364,7 +538,17 @@ fn run() -> Result<bool, String> {
             )
         })
         .collect::<Vec<_>>();
-    let (measure_seconds, measured) = bounded_job(options.time, executor.selector())?;
+    let topology = catalog.topology();
+    #[cfg_attr(not(feature = "machine-line"), allow(unused_mut))]
+    let (mut measure_seconds, mut measured) =
+        settle_bounded_jobs(&topology, executor, &options, Job::Machine)?;
+    #[cfg(feature = "machine-line")]
+    if options.line {
+        let (seconds, line_measured) =
+            settle_bounded_jobs(&topology, executor, &options, Job::Line)?;
+        measure_seconds += seconds;
+        measured &= line_measured;
+    }
     let measurements = structure.stored_measurements(&options.kernels, &options.storage);
 
     if options.topology {
@@ -374,10 +558,9 @@ fn run() -> Result<bool, String> {
                 pending,
                 ..
             } => costs(measured, executor.backend(), *pending),
-            Measurements::Pending => json!("pending"),
+            Measurements::Pending(_) => json!("pending"),
             Measurements::Unavailable { reason } => json!({ "unavailable": reason }),
         };
-        let topology = catalog.topology();
         // Why a backend or adapter is absent from the graph (an absent
         // driver, an enumeration failure), as discovery retained it.
         let diagnostics = topology
@@ -387,23 +570,27 @@ fn run() -> Result<bool, String> {
                 let source = match diagnostic.source {
                     DiagnosticSource::Backend(backend) => json!({ "backend": backend.as_str() }),
                     DiagnosticSource::Adapters => json!("adapters"),
+                    DiagnosticSource::Host => json!("host"),
                 };
                 json!({ "source": source, "message": diagnostic.message })
             })
             .collect::<Vec<_>>();
         let normalized: Value =
             serde_json::from_str(&topology.normalized()).expect("the normalized topology is JSON");
-        println!(
-            "{}",
-            json!({
-                "topology": normalized,
-                "diagnostics": diagnostics,
-                "executor": executor.selector().to_string(),
-                "executorCosts": costs,
-                "measured": measured,
-                "measureSeconds": measure_seconds,
-            })
-        );
+        #[cfg_attr(not(feature = "machine-line"), allow(unused_mut))]
+        let mut report = json!({
+            "topology": normalized,
+            "diagnostics": diagnostics,
+            "executor": executor.selector().to_string(),
+            "executorCosts": costs,
+            "measured": measured,
+            "measureSeconds": measure_seconds,
+        });
+        #[cfg(feature = "machine-line")]
+        {
+            report["machineLine"] = machine_line::stored(&topology, executor, &options.kernels);
+        }
+        println!("{report}");
         return Ok(measured);
     }
 
@@ -423,14 +610,14 @@ fn run() -> Result<bool, String> {
         match assessed {
             Ok(assessment) => {
                 let mut object = render(&setup, &assessment);
-                object["model"] = json!(model.target.display().to_string());
+                object["model"] = json!(model.target().display().to_string());
                 object["assessmentSeconds"] =
                     json!((preparation + started.elapsed()).as_secs_f64());
                 println!("{object}");
             }
             Err(error) => {
                 complete = false;
-                eprintln!("magnitude-assess: {}: {error}", model.target.display());
+                eprintln!("magnitude-assess: {}: {error}", model.target().display());
             }
         }
     }
@@ -439,6 +626,69 @@ fn run() -> Result<bool, String> {
 
 fn cost(cost: &MeasuredCost) -> Value {
     json!({ "value": cost.value, "interval": cost.interval, "samples": cost.samples })
+}
+
+/// The machine's line as the topology report holds it, a development
+/// measurement (`--line`).
+#[cfg(feature = "machine-line")]
+mod machine_line {
+    use super::cost;
+    use magnitude_executor::assessment::{Line, MachineLine, Peak, Stream};
+    use magnitude_executor::KernelCache;
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    /// The line `kernels`' records give `executor`, or why there is none.
+    pub(super) fn stored(topology: &seismic::DeviceTopology, executor: &seismic::Executor, kernels: &Path) -> Value {
+        match MachineLine::stored(topology, executor, &KernelCache::measurement_records(kernels)) {
+            Ok(line) => report(&line),
+            Err(error) => json!({ "unavailable": error.to_string() }),
+        }
+    }
+
+    /// The machine's line: the stream's bytes a second and each operand's
+    /// operations a second (its marginal rate, where its work scales with the
+    /// steps; otherwise unscaled, with the ratio of its increments, 2 where
+    /// the work is done), each at the UNROLL it was fastest at and whether a
+    /// larger one ran no faster (its launch is the executor costs'), a
+    /// device's stream also at the row length it was fastest in.
+    fn report(line: &MachineLine) -> Value {
+        let figure = |line: &Line, reached: bool| {
+            json!({ "perSecond": cost(&line.per_second), "unroll": line.unroll, "reached": reached })
+        };
+        json!({
+            "streamBytes": match &line.stream {
+                Stream::Kernel(rate) => {
+                    let mut stream = figure(&rate.figure().line, rate.is_reached());
+                    stream["rowBytes"] = json!(rate.figure().row_bytes);
+                    stream
+                }
+                Stream::Host(rate) => json!({
+                    "perSecond": cost(&rate.figure().per_second),
+                    "readers": rate.figure().readers,
+                    "reached": rate.is_reached(),
+                    "hostMemory": true,
+                }),
+                Stream::Defect(reason) => json!({ "defect": reason.as_str() }),
+                Stream::Unobtainable(reason) => json!({ "unobtainable": reason.as_str() }),
+            },
+            "peakOps": line.peaks.iter().map(|(operand, peak)| match peak {
+                Peak::Rate(rate) => {
+                    json!({ "operand": operand.name(), "line": figure(rate.figure(), rate.is_reached()) })
+                }
+                Peak::Unscaled { unroll, ratio, seconds } => json!({
+                    "operand": operand.name(),
+                    "unscaled": {
+                        "unroll": unroll,
+                        "incrementRatio": ratio,
+                        "secondsAtSAnd2SAnd4S": seconds.iter().map(cost).collect::<Vec<_>>(),
+                    },
+                }),
+                Peak::Defect(reason) => json!({ "operand": operand.name(), "defect": reason.as_str() }),
+                Peak::Unobtainable(reason) => json!({ "operand": operand.name(), "unobtainable": reason.as_str() }),
+            }).collect::<Vec<_>>(),
+        })
+    }
 }
 
 /// The executor's costs, each with its interval and samples, the figures
@@ -510,6 +760,10 @@ fn costs(costs: &ExecutorCosts, backend: seismic::BackendName, pending: bool) ->
             .map(|measured| matrix(Element::bf16(), measured))
             .chain(costs.matrices.iter().map(|(format, measured)| matrix(*format, measured)))
             .collect::<Vec<_>>(),
+        "decodeLine": costs.decode_line.map(|line| json!({
+            "fixedSecondsPerFlop": line.fixed,
+            "rowSecondsPerFlop": line.row,
+        })),
         "history": [history(&costs.dense), history(&costs.affine)],
         "composition": match costs.composition() {
             Ok(composition) => cost(&composition),
@@ -525,6 +779,7 @@ fn costs(costs: &ExecutorCosts, backend: seismic::BackendName, pending: bool) ->
                 json!({ "weightRate": { "route": route, "format": format.name() } })
             }
             Derived::ActivationMatrix => json!("activationMatrix"),
+            Derived::DecodeLine => json!("decodeLine"),
             Derived::MatrixThroughput(format) => {
                 json!({ "matrixThroughput": format.name() })
             }
@@ -543,16 +798,14 @@ fn print_breakdown(
     setup: &AssessmentSetup,
     options: &Options,
 ) -> Result<(), magnitude_engine::assessment::ModelAssessmentError> {
-    let PreparedModelAssessment::Planned {
-        definition, execution, ..
-    } = prepared
-    else {
+    let PreparedModelAssessment::Planned { execution, .. } = prepared else {
         return Ok(());
     };
+    let definition = execution.definition();
     let Measurements::Measured { costs, .. } = &setup.measurements else {
         eprintln!(
             "magnitude-assess: {}: no breakdown without measurements",
-            model.target.display()
+            model.target().display()
         );
         return Ok(());
     };
@@ -561,17 +814,18 @@ fn print_breakdown(
     let host = &bounds.host_process;
     eprintln!(
         "magnitude-assess: {}: memory {}",
-        model.target.display(),
+        model.target().display(),
         json!({
             "exact_resident_bytes": charge.exact_resident_bytes,
             "state_bytes": charge.state_bytes,
             "startup_state_bytes": charge.startup_state_bytes,
-            "loaded_state_bytes": charge.loaded_state_bytes,
             "graph_bytes": bounds.graph_bytes,
             "recorded_graph_bytes": bounds.recorded_graph_bytes,
-            "startup_additional_bytes": bounds.startup_additional_bytes,
+            "qualification_peak_bytes": bounds.qualification_peak_bytes,
+            "target_upload_peak_bytes": bounds.target_upload_peak_bytes,
             "component_upload_bytes": bounds.component_upload_bytes,
             "serving_bytes": charge.serving_bytes,
+            "phase_b_allocation_bytes": charge.phase_b_allocation_bytes,
             "allocation_bytes": charge.allocation_bytes,
             "host_table_bytes": charge.host_table_bytes,
             "sealed_graph_host_bytes": bounds.sealed_graph_host_bytes.at_most,
@@ -590,47 +844,45 @@ fn print_breakdown(
     );
     let failed = magnitude_engine::assessment::ModelAssessmentError::Assessment;
     let sequences = u64::from(options.sequences);
-    let pricing = decode_pricing(execution.draft(), costs);
-    let demand = execution.demand();
+    let census = execution.demand().census();
+    let figures = costs.figures(&[&census]);
+    let pricing = Pricing { figures: &figures, lookahead: lookahead(execution.draft()) };
     eprintln!(
-        "magnitude-assess: {}: {} calls, {sequences} sequences, lookahead {}, activations at \
+        "magnitude-assess: {}: {} calls of {} kinds, {sequences} sequences, lookahead {}, activations at \
          {:.1} GB/s, uploads at {:.1} GB/s",
-        model.target.display(),
-        demand.calls.len(),
+        model.target().display(),
+        (0..census.kinds().len()).map(|kind| census.multiplicity(kind)).sum::<u64>(),
+        census.kinds().len(),
         pricing.lookahead,
-        pricing.activations(magnitude_executor::assessment::OperandStorage::Device) / 1e9,
-        pricing.activations(magnitude_executor::assessment::OperandStorage::Upload) / 1e9,
+        figures.rates.activations(Storage::Device) / 1e9,
+        figures.rates.activations(Storage::Upload) / 1e9,
     );
     for &depth in &options.depths {
-        let step = step_seconds(demand, &pricing, sequences, depth).map_err(failed)?;
-        let bound = |compute: bool| {
-            step.calls
-                .iter()
-                .filter(|call| call.compute_bound() == compute)
-                .map(|call| call.bytes.max(call.compute))
-                .sum::<f64>()
-        };
+        let step = magnitude_cost_model::step_seconds(&census, &pricing, sequences, depth).map_err(|error| failed(error.into()))?;
+        let sum = |part: &dyn Fn(&CallSeconds) -> f64| step.calls.iter().map(|call| call.multiplicity as f64 * part(&call.seconds)).sum::<f64>();
+        let bound = |compute: bool| sum(&|call| if call.compute_bound() == compute { call.bytes.max(call.compute) } else { 0. });
         eprintln!(
             "magnitude-assess:   at {depth}: {:.1} µs per step = {:.3} × (bytes-bound {:.1} + \
-             compute-bound {:.1} + attention fixed {:.1} + {} launches {:.1}) + step {:.1}",
+             compute-bound {:.1} + attention fixed {:.1} + {} launches {:.1}) + step {:.1} + boundaries {:.1}",
             step.total() * 1e6,
             step.composition,
             bound(false) * 1e6,
             bound(true) * 1e6,
-            step.calls.iter().map(|call| call.fixed).sum::<f64>() * 1e6,
-            step.calls.iter().map(|call| call.launches).sum::<u64>(),
-            step.calls.iter().map(|call| call.launch).sum::<f64>() * 1e6,
+            sum(&|call| call.fixed) * 1e6,
+            step.calls.iter().map(|call| call.multiplicity * call.seconds.launches).sum::<u64>(),
+            sum(&|call| call.launch) * 1e6,
             step.step * 1e6,
+            step.boundaries * 1e6,
         );
-        for (call, seconds) in demand.calls.iter().zip(&step.calls) {
+        for (kind, call) in step.calls.iter().enumerate() {
             eprintln!(
-                "magnitude-assess:     {:<32} {:>9.2} µs bytes {:>9.2} µs compute \
+                "magnitude-assess:     kind {kind:<3} × {:<4} {:>9.2} µs bytes {:>9.2} µs compute \
                  {:>7.2} µs fixed {} launches",
-                call.launches.kernel().name(),
-                seconds.bytes * 1e6,
-                seconds.compute * 1e6,
-                seconds.fixed * 1e6,
-                seconds.launches,
+                call.multiplicity,
+                call.seconds.bytes * 1e6,
+                call.seconds.compute * 1e6,
+                call.seconds.fixed * 1e6,
+                call.seconds.launches,
             );
         }
     }
@@ -658,7 +910,6 @@ fn render(setup: &AssessmentSetup, assessment: &ModelAssessment) -> Value {
                     "memoryDomainId": domain_id(setup, domain.domain),
                     "capacityBytes": domain.capacity_bytes,
                     "requiredBytes": domain.required_bytes,
-                    "compatibilityReserveBytes": domain.reserve_bytes,
                     "remainingBytes": domain.remaining_bytes,
                 })
             })
@@ -680,7 +931,7 @@ fn render(setup: &AssessmentSetup, assessment: &ModelAssessment) -> Value {
     let cold = |cold: &magnitude_executor::assessment::ColdSource| {
         use magnitude_executor::assessment::{ColdSource, FileOnly};
         match cold {
-            ColdSource::HostTier { slots } => json!({ "hostRam": { "slots": slots } }),
+            ColdSource::HostTier { slots, cache_bytes } => json!({ "hostRam": { "slots": slots, "cacheBytes": cache_bytes } }),
             ColdSource::File(FileOnly::Unified) => json!({ "file": "unified memory" }),
             ColdSource::File(FileOnly::NoHostRoom) => json!({ "file": "host memory admits no tier slot" }),
         }
@@ -704,7 +955,9 @@ fn render(setup: &AssessmentSetup, assessment: &ModelAssessment) -> Value {
                     fit_context_tokens,
                     domains,
                     breakdown,
+                    placement,
                     bank: planned,
+                    short_context_resident: _,
                 },
             residency,
         } => json!({
@@ -715,6 +968,11 @@ fn render(setup: &AssessmentSetup, assessment: &ModelAssessment) -> Value {
                 "weightsBytes": breakdown.weights_bytes,
                 "contextBytes": breakdown.context_bytes,
                 "overheadBytes": breakdown.overhead_bytes,
+            },
+            "placement": {
+                "deviceBytes": placement.device_bytes,
+                "hostBytes": placement.host_bytes,
+                "diskBytes": placement.disk_bytes,
             },
             "expertBank": planned.as_ref().map(bank),
             "residency": match residency {

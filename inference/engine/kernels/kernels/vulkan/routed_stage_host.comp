@@ -1,0 +1,194 @@
+// Unified device-classified 3-tier decode staging (`routed_stage_host` in
+// routed.seismic) for Vulkan:
+//
+// 1. Classifies every choice in `front_sources` into:
+//    - `VRAM_HIT` (`source >= 0`): already served by `DecodeHits` (masked to -1
+//      in `back_sources` when `READY_RING_MASK_HITS != 0`, else preserved).
+//    - `HOST_STAGE` (`source <= -2`, unique host-RAM count `<= DECODE_STAGE_SLOTS`
+//      and `< policy[POLICY_CE_MIN_EXPERTS]`, with `!file_pending && !cpu_sited`):
+//      deduplicated by physical `tier_record`, assigned VRAM scratch slot
+//      `stage_base + s`, copied by all workgroups x 256 threads via 16-byte
+//      vectorized `streaming_copy_bytes`.
+//    - `HOST_WORK` (NVMe miss `land_grid[0] != 0`, CPU-sited `site >= 0`, or
+//      host-RAM burst `>= ce_min` / `> DECODE_STAGE_SLOTS`): leaves `-2 - tr`
+//      in `back_sources` for `DecodeReactor` async DMA on `TransferQueue`.
+// 2. Workgroup 0 writes `back_sources` and `file_sources`, then invocation 0
+//    publishes `ready_slot` (`READY_RING_SEQUENCE`, `READY_RING_FLAGS`, and
+//    release-store `READY_RING_READY_GEN = gen`). Because Vulkan `Gate`
+//    timelines are `vk::Semaphore`s (`gate_addr == 0`), `DecodeReactor`
+//    observes `ready_gen == gen`:
+//    - When `flags == 0`, `DecodeReactor` immediately signals `land_gate` and
+//      `file_gate` with zero DMA or residency locking, releasing `DecodeBack`
+//      behind `DecodeFront` on the compute queue.
+//    - When `flags != 0`, `DecodeReactor` services residual `HOST_WORK` via
+//      async `TransferQueue` DMA and signals `land_gate` / `file_gate`.
+#include <seismic/slab.glsl>
+#include <seismic/repack.glsl>
+#include "lib/streaming/control.glsl"
+
+#if REPACK_ROWS(SEISMIC_TIER_GATE)
+#define TIER_GATE_STRIDE_BYTES uint64_t(REPACK_ROW_BYTES(SEISMIC_TIER_GATE))
+#else
+#define TIER_GATE_STRIDE_BYTES uint64_t(REPACK_PACKET_BYTES(SEISMIC_TIER_GATE))
+#endif
+#if REPACK_ROWS(SEISMIC_TIER_UP)
+#define TIER_UP_STRIDE_BYTES uint64_t(REPACK_ROW_BYTES(SEISMIC_TIER_UP))
+#else
+#define TIER_UP_STRIDE_BYTES uint64_t(REPACK_PACKET_BYTES(SEISMIC_TIER_UP))
+#endif
+#if REPACK_ROWS(SEISMIC_TIER_DOWN)
+#define TIER_DOWN_STRIDE_BYTES uint64_t(REPACK_ROW_BYTES(SEISMIC_TIER_DOWN))
+#else
+#define TIER_DOWN_STRIDE_BYTES uint64_t(REPACK_PACKET_BYTES(SEISMIC_TIER_DOWN))
+#endif
+
+#define STAGE_COUNT_SLOT (uint(SEISMIC_CONST_DECODE_STAGE_SLOTS) + 0u)
+#define STAGE_FLAGS_SLOT (uint(SEISMIC_CONST_DECODE_STAGE_SLOTS) + 1u)
+#define STAGE_BASE_SLOT (uint(SEISMIC_CONST_DECODE_STAGE_SLOTS) + 2u)
+#define STAGE_MASK_HITS_SLOT (uint(SEISMIC_CONST_DECODE_STAGE_SLOTS) + 3u)
+
+void routed_stage_host() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint K = uint(SEISMIC_DIM_K);
+    const uint choices = uint(SEISMIC_DIM_M) * K;
+    const uint64_t front = SEISMIC_PTR(SEISMIC_BUFFER_FRONT_SOURCES);
+    const uint64_t front_host = SEISMIC_PTR(SEISMIC_BUFFER_FRONT_SOURCES_HOST);
+    const uint64_t back = SEISMIC_PTR(SEISMIC_BUFFER_BACK_SOURCES);
+    const uint64_t file_src = SEISMIC_PTR(SEISMIC_BUFFER_FILE_SOURCES);
+    const uint64_t policy = SEISMIC_PTR(SEISMIC_BUFFER_POLICY);
+    const uint64_t step = SEISMIC_PTR(SEISMIC_BUFFER_STEP);
+    const uint64_t land_grid = SEISMIC_PTR(SEISMIC_BUFFER_LAND_GRID);
+    const uint64_t ready = SEISMIC_PTR(SEISMIC_BUFFER_READY_SLOT);
+
+    if (tid == 0u) {
+        const int ce_min = streaming_load(STREAMING_AT(policy, SEISMIC_CONST_POLICY_CE_MIN_EXPERTS * SEISMIC_POLICY_STRIDE_0));
+        const int stage_base = streaming_load(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_STAGE_BASE * SEISMIC_READY_SLOT_STRIDE_0));
+        const int mask_hits = streaming_load(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_MASK_HITS * SEISMIC_READY_SLOT_STRIDE_0));
+        const bool file_pending = (streaming_load(land_grid) != 0);
+        bool cpu_sited = false;
+        uint unique_host_ram = 0u;
+        for (uint c = 0u; c < choices; ++c) {
+            const uint64_t at = uint64_t(c / K) * SEISMIC_FRONT_SOURCES_STRIDE_1 + uint64_t(c % K) * SEISMIC_FRONT_SOURCES_STRIDE_2;
+            const int src = streaming_load(STREAMING_AT(front, SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FRONT_SOURCES_STRIDE_0 + at));
+            const int site = streaming_load(STREAMING_AT(front, SEISMIC_CONST_SOURCE_SITE * SEISMIC_FRONT_SOURCES_STRIDE_0 + at));
+            if (site >= 0) {
+                cpu_sited = true;
+            }
+            if (src <= -2) {
+                const int tr = -2 - src;
+                bool seen = false;
+                const uint cap = min(unique_host_ram, uint(SEISMIC_CONST_DECODE_STAGE_SLOTS));
+                for (uint i = 0u; i < cap; ++i) {
+                    if (seismic_shared_i32[i] == tr) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (unique_host_ram < uint(SEISMIC_CONST_DECODE_STAGE_SLOTS)) {
+                        seismic_shared_i32[unique_host_ram] = tr;
+                    }
+                    ++unique_host_ram;
+                }
+            }
+        }
+        const bool direct_tier = (SEISMIC_PARAM_DIRECT_TIER != 0);
+        const uint max_stage = uint(min(SEISMIC_DIM_E, uint64_t(SEISMIC_CONST_DECODE_STAGE_SLOTS)));
+        const bool sm_beats_ce = (ce_min > 0) && (uint(ce_min) > max_stage);
+        const bool use_sm_stage = !direct_tier && !file_pending && (!cpu_sited || sm_beats_ce)
+            && (unique_host_ram > 0u) && (stage_base >= 0)
+            && (unique_host_ram <= max_stage)
+            && (ce_min > 0) && (unique_host_ram < uint(ce_min));
+        const bool ce_dma = !direct_tier && (unique_host_ram > 0u) && !use_sm_stage;
+        int flags = 0;
+        if (file_pending)
+            flags |= SEISMIC_CONST_READY_FLAG_FILE_PENDING;
+        if (cpu_sited)
+            flags |= SEISMIC_CONST_READY_FLAG_CPU_SITED;
+        if (ce_dma)
+            flags |= SEISMIC_CONST_READY_FLAG_CE_DMA;
+        seismic_shared_i32[STAGE_COUNT_SLOT] = use_sm_stage ? int(unique_host_ram) : 0;
+        seismic_shared_i32[STAGE_FLAGS_SLOT] = flags;
+        seismic_shared_i32[STAGE_BASE_SLOT] = stage_base;
+        seismic_shared_i32[STAGE_MASK_HITS_SLOT] = mask_hits;
+    }
+    streaming_barrier();
+
+    const uint stage_count = uint(seismic_shared_i32[STAGE_COUNT_SLOT]);
+    const int stage_base = seismic_shared_i32[STAGE_BASE_SLOT];
+
+    if (gl_WorkGroupID.x == 0u) {
+        const int mask_hits = seismic_shared_i32[STAGE_MASK_HITS_SLOT];
+        const bool publish_host = (seismic_shared_i32[STAGE_FLAGS_SLOT] != 0) || (stage_count > 0u);
+        for (uint c = tid; c < choices; c += gl_WorkGroupSize.x) {
+            const uint64_t f_at = uint64_t(c / K) * SEISMIC_FRONT_SOURCES_STRIDE_1 + uint64_t(c % K) * SEISMIC_FRONT_SOURCES_STRIDE_2;
+            const uint64_t b_at = uint64_t(c / K) * SEISMIC_BACK_SOURCES_STRIDE_1 + uint64_t(c % K) * SEISMIC_BACK_SOURCES_STRIDE_2;
+            const int src = streaming_load(STREAMING_AT(front, SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FRONT_SOURCES_STRIDE_0 + f_at));
+            const int site = streaming_load(STREAMING_AT(front, SEISMIC_CONST_SOURCE_SITE * SEISMIC_FRONT_SOURCES_STRIDE_0 + f_at));
+            if (publish_host) {
+                const uint64_t fh_at = uint64_t(c / K) * SEISMIC_FRONT_SOURCES_HOST_STRIDE_1 + uint64_t(c % K) * SEISMIC_FRONT_SOURCES_HOST_STRIDE_2;
+                streaming_store(STREAMING_AT(front_host, SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FRONT_SOURCES_HOST_STRIDE_0 + fh_at), src);
+                streaming_store(STREAMING_AT(front_host, SEISMIC_CONST_SOURCE_SITE * SEISMIC_FRONT_SOURCES_HOST_STRIDE_0 + fh_at), site);
+            }
+            int back_rec = -1;
+            if (src >= 0) {
+                back_rec = (mask_hits != 0) ? -1 : src;
+            } else if (src <= -2) {
+                if (stage_count > 0u) {
+                    const int tr = -2 - src;
+                    for (uint i = 0u; i < stage_count; ++i) {
+                        if (seismic_shared_i32[i] == tr) {
+                            back_rec = stage_base + int(i);
+                            break;
+                        }
+                    }
+                } else {
+                    back_rec = src;
+                }
+            }
+            streaming_store(STREAMING_AT(back, SEISMIC_CONST_SOURCE_RECORD * SEISMIC_BACK_SOURCES_STRIDE_0 + b_at), back_rec);
+            streaming_store(STREAMING_AT(back, SEISMIC_CONST_SOURCE_SITE * SEISMIC_BACK_SOURCES_STRIDE_0 + b_at), site);
+            const uint64_t fi_at = uint64_t(c / K) * SEISMIC_FILE_SOURCES_STRIDE_1 + uint64_t(c % K) * SEISMIC_FILE_SOURCES_STRIDE_2;
+            const int file_rec = (SEISMIC_PARAM_DIRECT_TIER == 0 && mask_hits == 0 && src < 0) ? back_rec : -1;
+            const int file_site = (mask_hits == 0 && src < 0) ? site : -1;
+            streaming_store(STREAMING_AT(file_src, SEISMIC_CONST_SOURCE_RECORD * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at), file_rec);
+            streaming_store(STREAMING_AT(file_src, SEISMIC_CONST_SOURCE_SITE * SEISMIC_FILE_SOURCES_STRIDE_0 + fi_at), file_site);
+        }
+        streaming_device_barrier();
+        if (tid == 0u) {
+            streaming_system_fence();
+            const uint64_t gen = streaming_load_u64(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_GEN * SEISMIC_READY_SLOT_STRIDE_0));
+            const uint64_t q = streaming_step(step, SEISMIC_STEP_STRIDE_0);
+            const uint64_t seq_idx = SEISMIC_CONST_READY_RING_SEQUENCE * SEISMIC_READY_SLOT_STRIDE_0;
+            streaming_store(STREAMING_AT(ready, seq_idx), int(uint(q & 0xFFFFFFFFul)));
+            streaming_store(STREAMING_AT(ready, seq_idx + 1ul), int(uint(q >> 32ul)));
+            streaming_store(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_FLAGS * SEISMIC_READY_SLOT_STRIDE_0), seismic_shared_i32[STAGE_FLAGS_SLOT]);
+            streaming_store_u64_release(STREAMING_AT(ready, SEISMIC_CONST_READY_RING_READY_GEN * SEISMIC_READY_SLOT_STRIDE_0), gen);
+        }
+    }
+
+    if (stage_count == 0u)
+        return;
+
+    const uint64_t lane = uint64_t(gl_WorkGroupID.x) * uint64_t(gl_WorkGroupSize.x) + uint64_t(tid);
+    const uint64_t lanes = uint64_t(gl_NumWorkGroups.x) * uint64_t(gl_WorkGroupSize.x);
+    const uint64_t t_gate = SEISMIC_PTR(SEISMIC_BUFFER_TIER_GATE);
+    const uint64_t t_up = SEISMIC_PTR(SEISMIC_BUFFER_TIER_UP);
+    const uint64_t t_down = SEISMIC_PTR(SEISMIC_BUFFER_TIER_DOWN);
+    const uint64_t e_gate = SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_GATE);
+    const uint64_t e_up = SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_UP);
+    const uint64_t e_down = SEISMIC_PTR(SEISMIC_BUFFER_EXPERT_DOWN);
+    const uint64_t gate_bytes = (SEISMIC_DIM_GV > 0ul) ? uint64_t(SEISMIC_TIER_GATE_STRIDE_0) * TIER_GATE_STRIDE_BYTES : 0ul;
+    const uint64_t up_bytes = uint64_t(SEISMIC_TIER_UP_STRIDE_0) * TIER_UP_STRIDE_BYTES;
+    const uint64_t down_bytes = uint64_t(SEISMIC_TIER_DOWN_STRIDE_0) * TIER_DOWN_STRIDE_BYTES;
+
+    for (uint i = 0u; i < stage_count; ++i) {
+        const uint64_t src_rec = uint64_t(seismic_shared_i32[i]);
+        const uint64_t dst_rec = uint64_t(i);
+        if (gate_bytes > 0ul) {
+            streaming_copy_bytes(slab_region(t_gate, src_rec), slab_region(e_gate, dst_rec), gate_bytes, lane, lanes);
+        }
+        streaming_copy_bytes(slab_region(t_up, src_rec), slab_region(e_up, dst_rec), up_bytes, lane, lanes);
+        streaming_copy_bytes(slab_region(t_down, src_rec), slab_region(e_down, dst_rec), down_bytes, lane, lanes);
+    }
+}

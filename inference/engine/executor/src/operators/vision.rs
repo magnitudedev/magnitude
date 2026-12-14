@@ -12,9 +12,9 @@
 use crate::error::PlanError;
 use magnitude_family_contracts::{
     CellReduction, LinearPart, NormPart, VisionActivation, VisionAttentionScale,
-    VisionAttentionSpan, VisionBlock, VisionDescription, VisionGatedConvolution, VisionLinear,
-    VisionLinearSite, VisionNorm, VisionNormSite, VisionOperator, VisionStem, VisionUp,
-    VisionWeight, WeightKind, WeightRole, WeightScope,
+    VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeedForward,
+    VisionGatedConvolution, VisionLinear, VisionLinearSite, VisionNorm, VisionNormSite,
+    VisionOperator, VisionStem, VisionUp, VisionWeight, WeightKind, WeightRole, WeightScope,
 };
 use crate::programs::graph::facts::Numbers;
 use seismic::Element;
@@ -32,6 +32,9 @@ pub enum VisionEntry {
     Position,
     /// The decoder's sandwich-norm tail (`post_norm_residual`).
     PostNormResidual,
+    /// F32 residual add (`stream_join` with `SN = 1, IN = 0`), used after
+    /// LayerScale (`ls1` / `ls2`).
+    ResidualAdd,
 }
 
 /// One specialization of a vision entry: its element bindings and the static
@@ -43,12 +46,50 @@ pub struct VisionKernel {
     pub statics: Vec<(&'static str, u64)>,
 }
 
+impl VisionKernel {
+    /// The static dimension `name`, where the kernel fixes it.
+    pub fn dimension(&self, name: &str) -> Option<u64> {
+        self.statics
+            .iter()
+            .find(|(bound, _)| *bound == name)
+            .map(|(_, value)| *value)
+    }
+}
+
 /// How many rows an operand has: one per tower row (the image's patches,
 /// after the stem's register rows), or one per merged cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VisionRows {
     Patches,
     Cells,
+}
+
+/// The tower's rows of one image: its register rows and patches, and its
+/// merged cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisionGeometry {
+    /// Patch rows per merged cell.
+    pub cell_rows: u64,
+    /// Register rows the tower holds ahead of each image's patch rows.
+    pub registers: u64,
+}
+
+impl VisionGeometry {
+    /// The rows of `rows` an image of `cells` merged cells has.
+    pub fn rows(&self, rows: VisionRows, cells: u64) -> u64 {
+        match rows {
+            VisionRows::Patches => cells * self.cell_rows + self.registers,
+            VisionRows::Cells => cells,
+        }
+    }
+}
+
+/// One invocation of a projecting vision entry: the rows it projects and
+/// the matrices it projects them through, in operand order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisionProjection {
+    pub rows: VisionRows,
+    pub weights: Vec<WeightRole>,
 }
 
 /// A value of the tower: a graph input, or the result of an earlier
@@ -62,6 +103,96 @@ pub enum VisionValue {
     /// The patch rows of an earlier tower result: its rows after the
     /// stem's register rows.
     PatchRows(usize),
+}
+
+/// The bounds a linear's output is clamped to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinearBounds {
+    /// Stored `[1]` F32 weights (a clippable linear's).
+    Stored { minimum: WeightRole, maximum: WeightRole },
+    /// Constants of the description, F32 bits (a gated feed-forward's limit).
+    Fixed { minimum: u32, maximum: u32 },
+}
+
+/// What a linear does with its projection before optional output clamping:
+/// stores it directly, adds a residual row, multiplies by a gate row, or
+/// applies an activation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LinearTail<V = VisionValue> {
+    #[default]
+    Plain,
+    Residual(V),
+    Gate(V),
+    Activated(VisionActivation),
+}
+
+impl<V> LinearTail<V> {
+    pub fn map<U>(self, f: impl FnOnce(V) -> U) -> LinearTail<U> {
+        match self {
+            Self::Plain => LinearTail::Plain,
+            Self::Residual(v) => LinearTail::Residual(f(v)),
+            Self::Gate(v) => LinearTail::Gate(f(v)),
+            Self::Activated(act) => LinearTail::Activated(act),
+        }
+    }
+
+    pub fn try_map<U>(self, f: impl FnOnce(V) -> Option<U>) -> Option<LinearTail<U>> {
+        Some(match self {
+            Self::Plain => LinearTail::Plain,
+            Self::Residual(v) => LinearTail::Residual(f(v)?),
+            Self::Gate(v) => LinearTail::Gate(f(v)?),
+            Self::Activated(act) => LinearTail::Activated(act),
+        })
+    }
+}
+
+/// The kind of normalization a vision norm performs and the weights it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VisionNormKind {
+    /// Centered layer norm: always weighted and biased.
+    Layer {
+        weight: WeightRole,
+        bias: WeightRole,
+    },
+    /// Root-mean-square norm: optionally weighted, never biased.
+    Rms {
+        weight: Option<WeightRole>,
+    },
+    /// Identity pass-through: gathers/concatenates and casts F32 rows to `Y`
+    /// without normalization (used when a vision merger concatenates cells with
+    /// neither a tower post-norm nor a projection norm, e.g. Inkling 2).
+    Identity,
+}
+
+impl VisionNormKind {
+    pub fn weight(self) -> Option<WeightRole> {
+        match self {
+            Self::Layer { weight, .. } => Some(weight),
+            Self::Rms { weight } => weight,
+            Self::Identity => None,
+        }
+    }
+
+    pub fn bias(self) -> Option<WeightRole> {
+        match self {
+            Self::Layer { bias, .. } => Some(bias),
+            Self::Rms { .. } | Self::Identity => None,
+        }
+    }
+
+    pub fn centered(self) -> bool {
+        matches!(self, Self::Layer { .. })
+    }
+
+    /// `vision_norm`'s `centered` scalar argument: `1` for LayerNorm, `0` for
+    /// RMSNorm, `-1` for identity cast/concatenation pass-through.
+    pub fn centered_code(self) -> i32 {
+        match self {
+            Self::Layer { .. } => 1,
+            Self::Rms { .. } => 0,
+            Self::Identity => -1,
+        }
+    }
 }
 
 /// The operands of one invocation. Absent optional weights bind an empty
@@ -80,24 +211,22 @@ pub enum VisionOperands<R = f32> {
         source: VisionValue,
         /// The rows of the source (and of the result's cells).
         rows: VisionRows,
-        weight: Option<WeightRole>,
-        bias: Option<WeightRole>,
+        kind: VisionNormKind,
         /// The result gathers the source rows through the merge order input.
         gathered: bool,
         epsilon: R,
-        centered: bool,
         interleave: bool,
+        /// The activation applied to the normalized row.
+        activation: Option<VisionActivation>,
     },
     Linear {
         x: VisionValue,
         rows: VisionRows,
         weight: WeightRole,
         bias: Option<WeightRole>,
-        residual: Option<VisionValue>,
-        gate: Option<VisionValue>,
+        tail: LinearTail,
         /// Output clamp bounds.
-        bounds: Option<(WeightRole, WeightRole)>,
-        activation: i32,
+        bounds: Option<LinearBounds>,
     },
     Clamp {
         x: VisionValue,
@@ -125,7 +254,8 @@ pub enum VisionOperands<R = f32> {
     },
     Pool {
         source: VisionValue,
-        standard: Option<(WeightRole, WeightRole)>,
+        rows: VisionRows,
+        standard: Option<(Option<WeightRole>, WeightRole)>,
         weight: R,
         scale: R,
     },
@@ -146,6 +276,10 @@ pub enum VisionOperands<R = f32> {
         norm: WeightRole,
         epsilon: R,
     },
+    ResidualAdd {
+        residual: VisionValue,
+        branch: VisionValue,
+    },
 }
 
 impl<R> Numbers<R> for VisionOperands<R> {
@@ -155,11 +289,19 @@ impl<R> Numbers<R> for VisionOperands<R> {
             Self::PatchStem { frame, next_frame, bias, table } => {
                 VisionOperands::PatchStem { frame, next_frame, bias, table }
             }
-            Self::Norm { source, rows, weight, bias, gathered, epsilon, centered, interleave } => {
-                VisionOperands::Norm { source, rows, weight, bias, gathered, epsilon: f(epsilon), centered, interleave }
+            Self::Norm { source, rows, kind, gathered, epsilon, interleave, activation } => {
+                VisionOperands::Norm {
+                    source,
+                    rows,
+                    kind,
+                    gathered,
+                    epsilon: f(epsilon),
+                    interleave,
+                    activation,
+                }
             }
-            Self::Linear { x, rows, weight, bias, residual, gate, bounds, activation } => {
-                VisionOperands::Linear { x, rows, weight, bias, residual, gate, bounds, activation }
+            Self::Linear { x, rows, weight, bias, tail, bounds } => {
+                VisionOperands::Linear { x, rows, weight, bias, tail, bounds }
             }
             Self::Clamp { x, rows, minimum, maximum } => VisionOperands::Clamp { x, rows, minimum, maximum },
             Self::Attention {
@@ -189,14 +331,17 @@ impl<R> Numbers<R> for VisionOperands<R> {
                 }
             }
             Self::GatedConvolution { value, gate, kernel } => VisionOperands::GatedConvolution { value, gate, kernel },
-            Self::Pool { source, standard, weight, scale } => {
+            Self::Pool { source, rows, standard, weight, scale } => {
                 let weight = f(weight);
-                VisionOperands::Pool { source, standard, weight, scale: f(scale) }
+                VisionOperands::Pool { source, rows, standard, weight, scale: f(scale) }
             }
             Self::Position { source, table } => VisionOperands::Position { source, table },
             Self::Registers { source, table } => VisionOperands::Registers { source, table },
             Self::PostNormResidual { residual, projected, norm, epsilon } => {
                 VisionOperands::PostNormResidual { residual, projected, norm, epsilon: f(epsilon) }
+            }
+            Self::ResidualAdd { residual, branch } => {
+                VisionOperands::ResidualAdd { residual, branch }
             }
         }
     }
@@ -209,21 +354,43 @@ impl<R> VisionOperands<R> {
             Self::PatchStem { frame, next_frame, bias, table } => {
                 std::iter::once(*frame).chain(*next_frame).chain(*bias).chain(*table).collect()
             }
-            Self::Norm { weight, bias, .. } => weight.iter().chain(bias).copied().collect(),
+            Self::Norm { kind, .. } => kind.weight().into_iter().chain(kind.bias()).collect(),
             Self::Linear { weight, bias, bounds, .. } => std::iter::once(*weight)
                 .chain(*bias)
-                .chain(bounds.iter().flat_map(|&(minimum, maximum)| [minimum, maximum]))
+                .chain(bounds.iter().flat_map(|bounds| match *bounds {
+                    LinearBounds::Stored { minimum, maximum } => vec![minimum, maximum],
+                    LinearBounds::Fixed { .. } => Vec::new(),
+                }))
                 .collect(),
             Self::Clamp { minimum, maximum, .. } => vec![*minimum, *maximum],
             Self::Attention { query_norm, key_norm, .. } => {
                 query_norm.iter().chain(key_norm).copied().collect()
             }
             Self::GatedConvolution { kernel, .. } => vec![*kernel],
-            Self::Pool { standard, .. } => {
-                standard.iter().flat_map(|&(bias, scale)| [bias, scale]).collect()
-            }
+            Self::Pool { standard, .. } => standard
+                .iter()
+                .flat_map(|&(bias, scale)| bias.into_iter().chain(std::iter::once(scale)))
+                .collect(),
             Self::Position { table, .. } | Self::Registers { table, .. } => vec![*table],
             Self::PostNormResidual { norm, .. } => vec![*norm],
+            Self::ResidualAdd { .. } => Vec::new(),
+        }
+    }
+
+    /// What the invocation projects: the patch stem's patch rows through
+    /// its frames, a linear's rows through its weight; none for another
+    /// entry.
+    pub fn projection(&self) -> Option<VisionProjection> {
+        match self {
+            Self::PatchStem { frame, next_frame, .. } => Some(VisionProjection {
+                rows: VisionRows::Patches,
+                weights: std::iter::once(*frame).chain(*next_frame).collect(),
+            }),
+            Self::Linear { rows, weight, .. } => Some(VisionProjection {
+                rows: *rows,
+                weights: vec![*weight],
+            }),
+            _ => None,
         }
     }
 }
@@ -273,16 +440,6 @@ fn unsupported(what: &'static str) -> PlanError {
     PlanError::Unsupported(what)
 }
 
-fn activation_code(activation: VisionActivation) -> i32 {
-    match activation {
-        VisionActivation::GeluTanh => 1,
-        VisionActivation::GeluErf => 2,
-        VisionActivation::GeluQuick => 3,
-        VisionActivation::ReluSquared => 4,
-        VisionActivation::Silu => 5,
-    }
-}
-
 fn role(scope: WeightScope, weight: VisionWeight) -> WeightRole {
     WeightRole {
         scope,
@@ -294,6 +451,14 @@ fn block_scope(index: usize) -> Result<WeightScope, PlanError> {
     Ok(WeightScope::VisionBlock(u32::try_from(index).map_err(
         |_| PlanError::Arithmetic("vision block index exceeds u32"),
     )?))
+}
+
+/// What a linear does with its projection: its tail operation and the bounds
+/// of a feed-forward's limit.
+#[derive(Clone, Copy, Default)]
+struct Epilogue {
+    tail: LinearTail,
+    limit: Option<LinearBounds>,
 }
 
 struct Builder<'a> {
@@ -342,28 +507,28 @@ impl Builder<'_> {
         output: Element,
         gathered: bool,
         interleave: bool,
+        activation: Option<VisionActivation>,
     ) -> Result<VisionValue, PlanError> {
         let part = |part| role(scope, VisionWeight::Norm { site, part });
-        let (weight, bias, centered) = match norm {
-            VisionNorm::Layer { .. } => (
-                Some(part(NormPart::Weight)),
-                Some(part(NormPart::Bias)),
-                true,
-            ),
-            VisionNorm::Rms { weight, .. } => {
-                (weight.as_ref().map(|_| part(NormPart::Weight)), None, false)
-            }
+        let kind = match norm {
+            VisionNorm::Layer { .. } => VisionNormKind::Layer {
+                weight: part(NormPart::Weight),
+                bias: part(NormPart::Bias),
+            },
+            VisionNorm::Rms { weight, .. } => VisionNormKind::Rms {
+                weight: weight.as_ref().map(|_| part(NormPart::Weight)),
+            },
         };
         let elements = vec![
-            ("NWE", self.element(weight)?),
-            ("NBE", self.element(bias)?),
+            ("NWE", self.element(kind.weight())?),
+            ("NBE", self.element(kind.bias())?),
             ("Y", output),
         ];
         let statics = vec![
             ("G", members),
             ("H", width),
-            ("NW", u64::from(weight.is_some())),
-            ("NB", u64::from(bias.is_some())),
+            ("NW", u64::from(kind.weight().is_some())),
+            ("NB", u64::from(kind.bias().is_some())),
             ("NO", u64::from(gathered)),
         ];
         Ok(self.push(
@@ -374,18 +539,59 @@ impl Builder<'_> {
             VisionOperands::Norm {
                 source,
                 rows,
-                weight,
-                bias,
+                kind,
                 gathered,
                 epsilon: norm.epsilon() as f32,
-                centered,
                 interleave,
+                activation,
+            },
+        ))
+    }
+
+    /// Gather/concatenate `members` F32 rows of width `width` and cast directly
+    /// to `output` without normalization.
+    #[allow(clippy::too_many_arguments)]
+    fn identity_cast(
+        &mut self,
+        source: VisionValue,
+        rows: VisionRows,
+        members: u64,
+        width: u64,
+        output: Element,
+        gathered: bool,
+        interleave: bool,
+    ) -> Result<VisionValue, PlanError> {
+        let elements = vec![
+            ("NWE", self.element(None)?),
+            ("NBE", self.element(None)?),
+            ("Y", output),
+        ];
+        let statics = vec![
+            ("G", members),
+            ("H", width),
+            ("NW", 0),
+            ("NB", 0),
+            ("NO", u64::from(gathered)),
+        ];
+        Ok(self.push(
+            VisionEntry::Norm,
+            elements,
+            statics,
+            members * width,
+            VisionOperands::Norm {
+                source,
+                rows,
+                kind: VisionNormKind::Identity,
+                gathered,
+                epsilon: 0.0,
+                interleave,
+                activation: None,
             },
         ))
     }
 
     /// `linear` over `x` (`inputs` wide), its input clamped first when it
-    /// is clippable.
+    /// is clippable, then its `epilogue`.
     #[allow(clippy::too_many_arguments)]
     fn linear(
         &mut self,
@@ -396,10 +602,9 @@ impl Builder<'_> {
         scope: WeightScope,
         site: VisionLinearSite,
         output: Element,
-        residual: Option<VisionValue>,
-        gate: Option<VisionValue>,
-        activation: i32,
+        epilogue: Epilogue,
     ) -> Result<VisionValue, PlanError> {
+        let Epilogue { tail, limit } = epilogue;
         let part = |part| role(scope, VisionWeight::Linear { site, part });
         let x = match &linear.clamp {
             None => x,
@@ -425,12 +630,16 @@ impl Builder<'_> {
         };
         let weight = part(LinearPart::Weight);
         let bias = linear.bias.as_ref().map(|_| part(LinearPart::Bias));
-        let bounds = linear.clamp.as_ref().map(|_| {
-            (
-                part(LinearPart::OutputMinimum),
-                part(LinearPart::OutputMaximum),
-            )
-        });
+        let bounds = match (&linear.clamp, limit) {
+            (None, limit) => limit,
+            (Some(_), None) => Some(LinearBounds::Stored {
+                minimum: part(LinearPart::OutputMinimum),
+                maximum: part(LinearPart::OutputMaximum),
+            }),
+            (Some(_), Some(_)) => {
+                return Err(unsupported("a clippable vision linear under a feed-forward limit"));
+            }
+        };
         let outputs = linear.outputs();
         let elements = vec![
             ("A", self.activation),
@@ -442,8 +651,8 @@ impl Builder<'_> {
             ("N", outputs),
             ("K", inputs),
             ("NB", u64::from(bias.is_some())),
-            ("NR", u64::from(residual.is_some())),
-            ("NG", u64::from(gate.is_some())),
+            ("NR", u64::from(matches!(tail, LinearTail::Residual(_)))),
+            ("NG", u64::from(matches!(tail, LinearTail::Gate(_)))),
             ("NC", u64::from(bounds.is_some())),
         ];
         Ok(self.push(
@@ -456,10 +665,8 @@ impl Builder<'_> {
                 rows,
                 weight,
                 bias,
-                residual,
-                gate,
+                tail,
                 bounds,
-                activation,
             },
         ))
     }
@@ -503,6 +710,41 @@ impl Builder<'_> {
         ))
     }
 
+    /// `residual + gamma ⊙ projected` (LayerScale residual add in F32).
+    fn layer_scale_residual(
+        &mut self,
+        residual: VisionValue,
+        projected: VisionValue,
+        width: u64,
+        gamma: WeightRole,
+    ) -> Result<VisionValue, PlanError> {
+        let elements = vec![("SB", Element::f32()), ("SS", self.element(Some(gamma))?)];
+        let statics = vec![("G", 1), ("H", width), ("NS", 1)];
+        let scaled = self.push(
+            VisionEntry::Pool,
+            elements,
+            statics,
+            width,
+            VisionOperands::Pool {
+                source: projected,
+                rows: VisionRows::Patches,
+                standard: Some((None, gamma)),
+                weight: 1.0,
+                scale: 1.0,
+            },
+        );
+        Ok(self.push(
+            VisionEntry::ResidualAdd,
+            Vec::new(),
+            vec![("H", width), ("SN", 1), ("IN", 0)],
+            width,
+            VisionOperands::ResidualAdd {
+                residual,
+                branch: scaled,
+            },
+        ))
+    }
+
     /// `C ⊙ conv(B ⊙ X)` of `normalized`: the gated input published by the
     /// value projection's gate epilogue, the output gate, then the
     /// convolution.
@@ -522,9 +764,7 @@ impl Builder<'_> {
             scope,
             VisionLinearSite::ConvolutionInputGate,
             a,
-            None,
-            None,
-            0,
+            Epilogue::default(),
         )?;
         let value = self.linear(
             normalized,
@@ -534,9 +774,7 @@ impl Builder<'_> {
             scope,
             VisionLinearSite::ConvolutionValue,
             a,
-            None,
-            Some(input_gate),
-            0,
+            Epilogue { tail: LinearTail::Gate(input_gate), limit: None },
         )?;
         let gate = self.linear(
             normalized,
@@ -546,9 +784,7 @@ impl Builder<'_> {
             scope,
             VisionLinearSite::ConvolutionOutputGate,
             a,
-            None,
-            None,
-            0,
+            Epilogue::default(),
         )?;
         let kernel = role(scope, VisionWeight::ConvolutionKernel);
         let side = convolution.side();
@@ -565,6 +801,70 @@ impl Builder<'_> {
                 kernel,
             },
         ))
+    }
+
+    /// The activated up half of `feedforward` over `x` (`width` wide): the
+    /// up projection's rows, or a gated one's, whose gate projection
+    /// publishes its activation for the up projection to multiply by.
+    fn feed_forward_up(
+        &mut self,
+        x: VisionValue,
+        rows: VisionRows,
+        width: u64,
+        feedforward: &VisionFeedForward,
+        scope: WeightScope,
+    ) -> Result<VisionValue, PlanError> {
+        let a = self.activation;
+        match &feedforward.up {
+            VisionUp::Plain(up) => self.linear(
+                x,
+                rows,
+                width,
+                up,
+                scope,
+                VisionLinearSite::Up,
+                a,
+                Epilogue {
+                    tail: LinearTail::Activated(feedforward.activation),
+                    limit: None,
+                },
+            ),
+            VisionUp::Gated { gate, up, limit } => {
+                let bounds = |minimum: f64, maximum: f64| {
+                    limit.map(|_| LinearBounds::Fixed {
+                        minimum: (minimum as f32).to_bits(),
+                        maximum: (maximum as f32).to_bits(),
+                    })
+                };
+                let limit = limit.unwrap_or(0.0);
+                let gate = self.linear(
+                    x,
+                    rows,
+                    width,
+                    gate,
+                    scope,
+                    VisionLinearSite::Gate,
+                    a,
+                    Epilogue {
+                        tail: LinearTail::Activated(feedforward.activation),
+                        limit: bounds(f64::NEG_INFINITY, limit),
+                    },
+                )?;
+                self.linear(
+                    x,
+                    rows,
+                    width,
+                    up,
+                    scope,
+                    VisionLinearSite::Up,
+                    a,
+                    Epilogue {
+                        tail: LinearTail::Gate(gate),
+                        limit: bounds(-limit, limit),
+                    },
+                )
+            }
+        }
     }
 
     fn block(
@@ -588,6 +888,7 @@ impl Builder<'_> {
             a,
             false,
             false,
+            None,
         )?;
         let (mixed, inner, output, site) = match &block.operator {
             VisionOperator::Attention(attention) => {
@@ -600,9 +901,7 @@ impl Builder<'_> {
                     scope,
                     VisionLinearSite::Query,
                     a,
-                    None,
-                    None,
-                    0,
+                    Epilogue::default(),
                 )?;
                 let key = self.linear(
                     normalized,
@@ -612,9 +911,7 @@ impl Builder<'_> {
                     scope,
                     VisionLinearSite::Key,
                     a,
-                    None,
-                    None,
-                    0,
+                    Epilogue::default(),
                 )?;
                 let value = self.linear(
                     normalized,
@@ -624,9 +921,7 @@ impl Builder<'_> {
                     scope,
                     VisionLinearSite::Value,
                     a,
-                    None,
-                    None,
-                    0,
+                    Epilogue::default(),
                 )?;
                 let epsilons = [
                     attention.query_norm.as_ref().map(|norm| norm.epsilon),
@@ -688,8 +983,8 @@ impl Builder<'_> {
                 VisionLinearSite::ConvolutionOutput,
             ),
         };
-        let h = match &block.operator_post_norm {
-            None => self.linear(
+        let h = match (&block.operator_post_norm, &block.ls1) {
+            (None, None) => self.linear(
                 mixed,
                 patches,
                 inner,
@@ -697,13 +992,36 @@ impl Builder<'_> {
                 scope,
                 site,
                 f32e,
-                Some(h),
-                None,
-                0,
+                Epilogue { tail: LinearTail::Residual(h), limit: None },
             )?,
-            Some(norm) => {
+            (None, Some(_)) => {
                 let projected = self.linear(
-                    mixed, patches, inner, output, scope, site, f32e, None, None, 0,
+                    mixed,
+                    patches,
+                    inner,
+                    output,
+                    scope,
+                    site,
+                    f32e,
+                    Epilogue::default(),
+                )?;
+                self.layer_scale_residual(
+                    h,
+                    projected,
+                    hidden,
+                    role(scope, VisionWeight::OperatorLayerScale),
+                )?
+            }
+            (Some(norm), None) => {
+                let projected = self.linear(
+                    mixed,
+                    patches,
+                    inner,
+                    output,
+                    scope,
+                    site,
+                    f32e,
+                    Epilogue::default(),
                 )?;
                 self.post_norm(
                     h,
@@ -713,6 +1031,11 @@ impl Builder<'_> {
                     scope,
                     VisionNormSite::OperatorOutput,
                 )?
+            }
+            (Some(_), Some(_)) => {
+                return Err(unsupported(
+                    "vision block with both post-norm and LayerScale",
+                ));
             }
         };
         let feedforward = &block.feedforward;
@@ -728,50 +1051,11 @@ impl Builder<'_> {
             a,
             false,
             false,
+            None,
         )?;
-        let code = activation_code(feedforward.activation);
-        let up = match &feedforward.up {
-            VisionUp::Plain(up) => self.linear(
-                normalized,
-                patches,
-                hidden,
-                up,
-                scope,
-                VisionLinearSite::Up,
-                a,
-                None,
-                None,
-                code,
-            )?,
-            VisionUp::Gated { gate, up } => {
-                let gate = self.linear(
-                    normalized,
-                    patches,
-                    hidden,
-                    gate,
-                    scope,
-                    VisionLinearSite::Gate,
-                    a,
-                    None,
-                    None,
-                    code,
-                )?;
-                self.linear(
-                    normalized,
-                    patches,
-                    hidden,
-                    up,
-                    scope,
-                    VisionLinearSite::Up,
-                    a,
-                    None,
-                    Some(gate),
-                    0,
-                )?
-            }
-        };
-        Ok(match &block.feedforward_post_norm {
-            None => self.linear(
+        let up = self.feed_forward_up(normalized, patches, hidden, feedforward, scope)?;
+        Ok(match (&block.feedforward_post_norm, &block.ls2) {
+            (None, None) => self.linear(
                 up,
                 patches,
                 intermediate,
@@ -779,11 +1063,9 @@ impl Builder<'_> {
                 scope,
                 VisionLinearSite::Down,
                 f32e,
-                Some(h),
-                None,
-                0,
+                Epilogue { tail: LinearTail::Residual(h), limit: None },
             )?,
-            Some(norm) => {
+            (None, Some(_)) => {
                 let projected = self.linear(
                     up,
                     patches,
@@ -792,9 +1074,25 @@ impl Builder<'_> {
                     scope,
                     VisionLinearSite::Down,
                     f32e,
-                    None,
-                    None,
-                    0,
+                    Epilogue::default(),
+                )?;
+                self.layer_scale_residual(
+                    h,
+                    projected,
+                    hidden,
+                    role(scope, VisionWeight::FeedForwardLayerScale),
+                )?
+            }
+            (Some(norm), None) => {
+                let projected = self.linear(
+                    up,
+                    patches,
+                    intermediate,
+                    &feedforward.down,
+                    scope,
+                    VisionLinearSite::Down,
+                    f32e,
+                    Epilogue::default(),
                 )?;
                 self.post_norm(
                     h,
@@ -804,6 +1102,11 @@ impl Builder<'_> {
                     scope,
                     VisionNormSite::FeedForwardOutput,
                 )?
+            }
+            (Some(_), Some(_)) => {
+                return Err(unsupported(
+                    "vision block with both post-norm and LayerScale",
+                ));
             }
         })
     }
@@ -838,15 +1141,14 @@ pub(crate) fn vision_program(
             positions,
             norm,
             registers: register_table,
+            register_positions,
         } => {
             // Register rows enter the stem as zero pixels with no position
-            // blend and receive their table rows after it: exact only for a
-            // stem without a bias (which would reach them) or a norm (which
-            // would precede their rows).
-            if register_table.is_some() && (bias.is_some() || norm.is_some()) {
-                return Err(unsupported(
-                    "vision register rows with a patch bias or stem norm",
-                ));
+            // blend and receive their table rows (and optional register
+            // position embeddings) before any stem norm: exact only for a stem
+            // without a patch bias (which would reach the zero register rows).
+            if register_table.is_some() && bias.is_some() {
+                return Err(unsupported("vision register rows with a patch bias"));
             }
             let frame = role(WeightScope::VisionPatch(0), VisionWeight::PatchFrame);
             let next_frame = match frames.len() {
@@ -870,7 +1172,7 @@ pub(crate) fn vision_program(
                 ("NB", u64::from(bias.is_some())),
                 ("NT", u64::from(table.is_some())),
             ];
-            let h = b.push(
+            let mut h = b.push(
                 VisionEntry::PatchStem,
                 elements,
                 statics,
@@ -882,7 +1184,29 @@ pub(crate) fn vision_program(
                     table,
                 },
             );
-            let h = match norm {
+            if register_table.is_some() {
+                let table = role(vision, VisionWeight::Registers);
+                let elements = vec![("PE", b.element(Some(table))?)];
+                h = b.push(
+                    VisionEntry::Position,
+                    elements,
+                    vec![("H", hidden)],
+                    hidden,
+                    VisionOperands::Registers { source: h, table },
+                );
+            }
+            if register_positions.is_some() {
+                let table = role(vision, VisionWeight::RegisterPosition);
+                let elements = vec![("PE", b.element(Some(table))?)];
+                h = b.push(
+                    VisionEntry::Position,
+                    elements,
+                    vec![("H", hidden)],
+                    hidden,
+                    VisionOperands::Registers { source: h, table },
+                );
+            }
+            match norm {
                 None => h,
                 Some(norm) => b.norm(
                     h,
@@ -895,21 +1219,8 @@ pub(crate) fn vision_program(
                     f32e,
                     false,
                     false,
+                    None,
                 )?,
-            };
-            match register_table {
-                None => h,
-                Some(_) => {
-                    let table = role(vision, VisionWeight::Registers);
-                    let elements = vec![("PE", b.element(Some(table))?)];
-                    b.push(
-                        VisionEntry::Position,
-                        elements,
-                        vec![("H", hidden)],
-                        hidden,
-                        VisionOperands::Registers { source: h, table },
-                    )
-                }
             }
         }
         VisionStem::NormalizedPatch {
@@ -930,6 +1241,7 @@ pub(crate) fn vision_program(
                 activation,
                 false,
                 false,
+                None,
             )?;
             let projected = b.linear(
                 normalized,
@@ -939,9 +1251,7 @@ pub(crate) fn vision_program(
                 vision,
                 VisionLinearSite::Patch,
                 f32e,
-                None,
-                None,
-                0,
+                Epilogue::default(),
             )?;
             let projected = b.norm(
                 projected,
@@ -954,6 +1264,7 @@ pub(crate) fn vision_program(
                 f32e,
                 false,
                 false,
+                None,
             )?;
             let elements = vec![("PE", b.element(Some(table))?)];
             let positioned = b.push(
@@ -977,6 +1288,7 @@ pub(crate) fn vision_program(
                 f32e,
                 false,
                 false,
+                None,
             )?
         }
     };
@@ -1041,6 +1353,7 @@ pub(crate) fn vision_program(
                         f32e,
                         false,
                         false,
+                        None,
                     )?;
                     b.norm(
                         patch_rows(normalized),
@@ -1053,6 +1366,7 @@ pub(crate) fn vision_program(
                         activation,
                         false,
                         false,
+                        None,
                     )?
                 }
                 // The projection norm alone over each contiguous cell.
@@ -1067,6 +1381,7 @@ pub(crate) fn vision_program(
                     activation,
                     false,
                     false,
+                    None,
                 )?,
                 (Some(norm), None) => b.norm(
                     patch_rows(h),
@@ -1079,6 +1394,7 @@ pub(crate) fn vision_program(
                     activation,
                     windows,
                     interleave,
+                    None,
                 )?,
                 (None, Some(norm)) if cell_rows == 1 => b.norm(
                     patch_rows(h),
@@ -1088,6 +1404,16 @@ pub(crate) fn vision_program(
                     norm,
                     vision,
                     VisionNormSite::MergerProjection,
+                    activation,
+                    windows,
+                    interleave,
+                    None,
+                )?,
+                (None, None) => b.identity_cast(
+                    patch_rows(h),
+                    VisionRows::Cells,
+                    cell_rows,
+                    hidden,
                     activation,
                     windows,
                     interleave,
@@ -1130,7 +1456,8 @@ pub(crate) fn vision_program(
                 hidden,
                 VisionOperands::Pool {
                     source: patch_rows(h),
-                    standard,
+                    rows: VisionRows::Cells,
+                    standard: standard.map(|(bias, scale)| (Some(bias), scale)),
                     weight: (1.0 / cell_rows as f64) as f32,
                     scale: scale as f32,
                 },
@@ -1146,6 +1473,7 @@ pub(crate) fn vision_program(
                 activation,
                 false,
                 false,
+                None,
             )?
         }
     };
@@ -1156,14 +1484,22 @@ pub(crate) fn vision_program(
             u32::try_from(stage_index)
                 .map_err(|_| PlanError::Arithmetic("vision merger stage index"))?,
         );
-        let output = if stage_index == last {
+        // The last operator's rows are F32 (the features, or the output
+        // norm's source); the others are the next operator's activations. A
+        // stage's linear publishes F32 rows for its own norm to read.
+        let terminal = stage_index == last && merger.feed_forward.is_none();
+        let tail = if stage.norm.is_some() {
+            LinearTail::Plain
+        } else {
+            stage
+                .activation
+                .map_or(LinearTail::Plain, LinearTail::Activated)
+        };
+        let output = if terminal || stage.norm.is_some() {
             f32e
         } else {
             activation
         };
-        if (stage_index == last) == stage.activation.is_some() {
-            return Err(unsupported("vision merger activation placement"));
-        }
         x = b.linear(
             x,
             VisionRows::Cells,
@@ -1172,11 +1508,42 @@ pub(crate) fn vision_program(
             scope,
             VisionLinearSite::Merger,
             output,
-            None,
-            None,
-            stage.activation.map_or(0, activation_code),
+            Epilogue { tail, limit: None },
         )?;
         width = stage.linear.outputs();
+        if let Some(norm) = &stage.norm {
+            x = b.norm(
+                x,
+                VisionRows::Cells,
+                1,
+                width,
+                norm,
+                scope,
+                VisionNormSite::MergerStage,
+                if terminal { f32e } else { activation },
+                false,
+                false,
+                stage.activation,
+            )?;
+        }
+    }
+    if let Some(feed_forward) = &merger.feed_forward {
+        let scope = WeightScope::VisionMerger(
+            u32::try_from(merger.stages.len())
+                .map_err(|_| PlanError::Arithmetic("vision merger stage index"))?,
+        );
+        let up = b.feed_forward_up(x, VisionRows::Cells, width, feed_forward, scope)?;
+        x = b.linear(
+            up,
+            VisionRows::Cells,
+            feed_forward.intermediate(),
+            &feed_forward.down,
+            scope,
+            VisionLinearSite::Down,
+            f32e,
+            Epilogue::default(),
+        )?;
+        width = feed_forward.down.outputs();
     }
     if let Some(norm) = &merger.output_norm {
         b.norm(
@@ -1190,6 +1557,7 @@ pub(crate) fn vision_program(
             f32e,
             false,
             false,
+            None,
         )?;
     }
     Ok(VisionProgram {

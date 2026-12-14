@@ -3,7 +3,7 @@
 use crate::reference_math::{ReferenceScalar, float_literal};
 
 use crate::ids::RepresentationId;
-use crate::registry::{self, DecodeStep, PlaneEncoding, RepresentationKind};
+use crate::registry::{self, PlaneEncoding, RepresentationKind};
 use crate::types::DType;
 
 #[derive(Clone, Debug)]
@@ -180,8 +180,39 @@ impl TensorData {
     /// Decode the logical contents through the representation's registered
     /// reference recipe, in row-major order.
     pub fn values(&self) -> Result<Vec<f64>, String> {
-        let count = self.shape().iter().product();
-        Ok((0..count).map(|index| self.read(index)).collect())
+        match self {
+            Self::Dense {
+                representation,
+                shape,
+                bytes,
+                initialized,
+            } => {
+                let RepresentationKind::Dense(dtype) =
+                    registry::representation_info(*representation).kind
+                else {
+                    unreachable!("dense oracle storage has a non-dense representation")
+                };
+                let count = element_count(shape)?;
+                let width = dtype.bytes() as usize;
+                let mut out = Vec::with_capacity(count);
+                for flat in 0..count {
+                    match initialized.get(flat) {
+                        Some(true) => {}
+                        Some(false) => {
+                            unreachable!("checked source reads an uninitialized tensor element")
+                        }
+                        None => unreachable!("checked read lies outside its tensor"),
+                    }
+                    out.push(read_dense(dtype, &bytes[flat * width..(flat + 1) * width]).to_f64());
+                }
+                Ok(out)
+            }
+            Self::Encoded {
+                representation,
+                shape,
+                bytes,
+            } => decode_encoded(*representation, shape, bytes, None),
+        }
     }
 
     /// One registry decode component of every element, in row-major order.
@@ -194,21 +225,7 @@ impl TensorData {
         else {
             return Err("decode components exist only for packed representations".into());
         };
-        let recipe = registry::decode_recipe(
-            *representation,
-            registry::representation_info(*representation).decoded,
-        )
-        .ok_or("the representation has no decode recipe")?;
-        if recipe.component(role).is_none() {
-            return Err(format!(
-                "the representation has no `{}` component",
-                role.name()
-            ));
-        }
-        let count: usize = shape.iter().product();
-        Ok((0..count)
-            .map(|flat| decode(*representation, shape, bytes, flat, Some(role)).to_f64())
-            .collect())
+        decode_encoded(*representation, shape, bytes, Some(role))
     }
 
     pub(super) fn read(&self, flat: usize) -> f64 {
@@ -335,53 +352,112 @@ pub(super) fn encoded_bytes(
     representation: RepresentationId,
     shape: &[usize],
 ) -> Result<usize, String> {
-    let (last, outer) = shape
-        .split_last()
-        .ok_or("encoded representation requires rank at least one")?;
-    let rows = outer.iter().try_fold(1u64, |value, axis| {
-        value
-            .checked_mul(*axis as u64)
-            .ok_or("tensor size overflow")
-    })?;
-    let bytes = match &registry::representation_info(representation).kind {
-        RepresentationKind::Packed(layout) => layout
-            .bytes(rows, *last as u64)
-            .ok_or("packed tensor size overflow")?,
-        RepresentationKind::PackedRows(layout) => layout
-            .bytes(
-                &shape
-                    .iter()
-                    .map(|extent| *extent as u64)
-                    .collect::<Vec<_>>(),
-            )
-            .ok_or("row-layout tensor size overflow or rank below its layout's")?,
-        RepresentationKind::External(layout) => rows
-            .checked_mul((*last as u64).div_ceil(u64::from(layout.logical_group)))
-            .and_then(|packets| packets.checked_mul(u64::from(layout.packet_size)))
-            .ok_or("external tensor size overflow")?,
-        RepresentationKind::Dense(dtype) => rows
-            .checked_mul(*last as u64)
-            .and_then(|elements| elements.checked_mul(u64::from(dtype.bytes())))
-            .ok_or("dense tensor size overflow")?,
-    };
+    let extents: Vec<u64> = shape.iter().map(|extent| *extent as u64).collect();
+    let bytes = registry::canonical_bytes(representation, &extents)
+        .ok_or("tensor size overflow, or rank below its representation's")?;
     usize::try_from(bytes).map_err(|_| "tensor is not host-addressable".to_owned())
 }
 
-fn decode(
+/// Host reference decode of canonical dense or packed bytes of a tensor of
+/// `shape` into logical values in row-major order without copying `bytes`.
+/// Returns `Err` for external storage or a mismatched byte count.
+pub fn decode_values(
     representation: RepresentationId,
     shape: &[usize],
     bytes: &[u8],
-    flat: usize,
-    component: Option<registry::QuantizedComponent>,
-) -> ReferenceScalar {
-    let info = registry::representation_info(representation);
-    if let Some(registry::DecodeComponent::Constant(value)) = component.and_then(|role| {
-        registry::decode_recipe(representation, info.decoded)
-            .and_then(|recipe| recipe.component(role))
-    }) {
-        return value;
+) -> Result<Vec<f64>, String> {
+    match &registry::representation_info(representation).kind {
+        RepresentationKind::Dense(dtype) => {
+            let count = element_count(shape)?;
+            let width = dtype.bytes() as usize;
+            let expected = count.checked_mul(width).ok_or("tensor size overflow")?;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "dense tensor has {} bytes; canonical layout requires {expected}",
+                    bytes.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(count);
+            for chunk in bytes.chunks_exact(width) {
+                out.push(read_dense(*dtype, chunk).to_f64());
+            }
+            Ok(out)
+        }
+        RepresentationKind::Packed(_) | RepresentationKind::PackedRows(_) => {
+            let expected = encoded_bytes(representation, shape)?;
+            if bytes.len() != expected {
+                return Err(format!(
+                    "encoded tensor has {} bytes; canonical layout requires {expected}",
+                    bytes.len()
+                ));
+            }
+            decode_encoded(representation, shape, bytes, None)
+        }
+        RepresentationKind::External(_) => {
+            Err("external storage does not decode directly on the host".into())
+        }
     }
-    let storage = match &info.kind {
+}
+
+/// Decode every logical element (or one `component` of it) of canonical
+/// packed `bytes`, resolving the representation's decode recipe and plane
+/// storage once outside the element loop.
+fn decode_encoded(
+    representation: RepresentationId,
+    shape: &[usize],
+    bytes: &[u8],
+    component: Option<registry::QuantizedComponent>,
+) -> Result<Vec<f64>, String> {
+    let info = registry::representation_info(representation);
+    let recipe = registry::decode_recipe(representation, info.decoded)
+        .ok_or("the representation has no decode recipe")?;
+    let target = match component {
+        Some(role) => recipe
+            .target(Some(role))
+            .ok_or_else(|| format!("the representation has no `{}` component", role.name()))?,
+        None => recipe
+            .target(None)
+            .expect("checked representation supports decoded value"),
+    };
+    let count = element_count(shape)?;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if let registry::DecodeComponent::Constant(value) = target {
+        return Ok(vec![value.to_f64(); count]);
+    }
+    let storage = plane_storage(info, shape);
+    let width = *shape
+        .last()
+        .unwrap_or_else(|| unreachable!("packed storage has rank zero"));
+    let rows = count / width;
+    let group = storage.packet().group as usize;
+    let mut scratch = Vec::with_capacity(recipe.steps().len());
+    let mut out = Vec::with_capacity(count);
+    for row in 0..rows {
+        for column in 0..width {
+            let Ok(value) = recipe.decode_with_scratch(
+                &mut ReferenceDecode {
+                    storage: &storage,
+                    bytes,
+                    row,
+                    packet: column / group,
+                    local: (column % group) as u64,
+                },
+                target,
+                &mut scratch,
+            );
+            out.push(value.to_f64());
+        }
+    }
+    Ok(out)
+}
+
+fn plane_storage<'a>(
+    info: &'a registry::RepresentationInfo,
+    shape: &[usize],
+) -> PlaneStorage<'a> {
+    match &info.kind {
         RepresentationKind::Packed(layout) => PlaneStorage::Packet {
             layout,
             packets_per_row: shape
@@ -409,7 +485,26 @@ fn decode(
         RepresentationKind::Dense(_) | RepresentationKind::External(_) => {
             unreachable!("checked source decodes a conversion-only external representation")
         }
-    };
+    }
+}
+
+fn decode(
+    representation: RepresentationId,
+    shape: &[usize],
+    bytes: &[u8],
+    flat: usize,
+    component: Option<registry::QuantizedComponent>,
+) -> ReferenceScalar {
+    let info = registry::representation_info(representation);
+    let recipe = registry::decode_recipe(representation, info.decoded)
+        .unwrap_or_else(|| unreachable!("registered packed representation has no decode recipe"));
+    let target = recipe
+        .target(component)
+        .expect("checked representation supports role");
+    if let registry::DecodeComponent::Constant(value) = target {
+        return value;
+    }
+    let storage = plane_storage(info, shape);
     let width = *shape
         .last()
         .unwrap_or_else(|| unreachable!("packed storage has rank zero"));
@@ -421,92 +516,154 @@ fn decode(
     let group = storage.packet().group as usize;
     let packet = column / group;
     let local = (column % group) as u64;
-    let recipe = registry::decode_recipe(representation, info.decoded)
-        .unwrap_or_else(|| unreachable!("registered packed representation has no decode recipe"));
-    let mut temporaries = vec![ReferenceScalar::U32(0); recipe.temporary_count()];
-    for step in recipe.steps() {
-        let value = match step {
-            DecodeStep::ReadPlaneField { plane, field, .. } => {
-                let schema = &recipe.planes()[*plane as usize];
-                let entry = schema.entry(local, *field);
-                storage.read_plane(bytes, row, packet, *plane as usize, entry)
-            }
-            DecodeStep::InterpretCode {
-                raw,
-                bits,
-                interpretation,
-                ..
-            } => ReferenceScalar::I32(
-                interpretation.decode(temporaries[recipe.ordinal(*raw)].bits() as u32, *bits),
-            ),
-            DecodeStep::SignedCode { code, raw, bit, .. } => crate::reference_math::evaluate(
-                &crate::reference_math::signed_code_recipe(*bit),
-                &[
-                    temporaries[recipe.ordinal(*code)],
-                    temporaries[recipe.ordinal(*raw)],
-                ],
-            )
-            .expect("a signed code is total"),
-            DecodeStep::ReadPlaneLane { plane, .. } => {
-                ReferenceScalar::U32(recipe.planes()[*plane as usize].lane(local))
-            }
-            DecodeStep::InterpretGridCode {
-                raw, lane, grid, ..
-            } => ReferenceScalar::I32(grid.code(
-                temporaries[recipe.ordinal(*raw)].bits() as u32,
-                temporaries[recipe.ordinal(*lane)].bits() as u32,
-            )),
-            DecodeStep::DecodeFloatCode { raw, format, .. } => {
-                let scalar = crate::reference_math::float_code_recipe(*format);
-                crate::reference_math::evaluate(&scalar, &[temporaries[recipe.ordinal(*raw)]])
-                    .expect("floating code interpretation is total")
-            }
-            DecodeStep::ConvertToF32 { from, .. } => {
-                super::scalar::cast(DType::F32, temporaries[recipe.ordinal(*from)])
-            }
-            DecodeStep::Constant { value, .. } => *value,
-            DecodeStep::Multiply { left, right, .. } => super::scalar::binary(
-                crate::syntax::ast::BinaryOp::Mul,
-                temporaries[recipe.ordinal(*left)],
-                temporaries[recipe.ordinal(*right)],
-                Some(DType::F32),
-            )
-            .expect("registered packed decode arithmetic is total"),
-            DecodeStep::Negate { from, .. } => super::scalar::unary(
-                crate::syntax::ast::UnaryOp::Neg,
-                temporaries[recipe.ordinal(*from)],
-            )
-            .expect("registered packed decode arithmetic is total"),
-            DecodeStep::MultiplyAdd {
-                factor,
-                multiplicand,
-                addend,
-                ..
-            } => super::scalar::math(
-                crate::intrinsics::MathOp::Fma,
-                &[
-                    temporaries[recipe.ordinal(*factor)],
-                    temporaries[recipe.ordinal(*multiplicand)],
-                    temporaries[recipe.ordinal(*addend)],
-                ],
-            )
-            .expect("registered packed decode arithmetic is total"),
-            DecodeStep::Cast { from, to, .. } => {
-                super::scalar::cast(*to, temporaries[recipe.ordinal(*from)])
-            }
-        };
-        let into = step.defines();
-        temporaries[recipe.ordinal(into)] = value;
-    }
-    match component {
-        None => temporaries[recipe.ordinal(recipe.output())],
-        Some(role) => match recipe
-            .component(role)
-            .expect("checked representation supports role")
-        {
-            registry::DecodeComponent::Temporary(temp) => temporaries[recipe.ordinal(temp)],
-            registry::DecodeComponent::Constant(value) => value,
+    let Ok(value) = recipe.decode(
+        &mut ReferenceDecode {
+            storage: &storage,
+            bytes,
+            row,
+            packet,
+            local,
         },
+        target,
+    );
+    value
+}
+
+/// The reference decode of logical value `local` of packet `packet` of
+/// logical row `row`.
+struct ReferenceDecode<'a> {
+    storage: &'a PlaneStorage<'a>,
+    bytes: &'a [u8],
+    row: usize,
+    packet: usize,
+    local: u64,
+}
+
+impl registry::DecodeDomain for ReferenceDecode<'_> {
+    type Value = ReferenceScalar;
+    type Error = std::convert::Infallible;
+
+    fn read_plane_field(
+        &mut self,
+        plane: &registry::PlaneSchema,
+        field: u32,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        let entry = plane.entry(self.local, field);
+        Ok(self.storage.read_plane(
+            self.bytes,
+            self.row,
+            self.packet,
+            plane.ordinal as usize,
+            entry,
+        ))
+    }
+
+    fn read_plane_lane(
+        &mut self,
+        plane: &registry::PlaneSchema,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(ReferenceScalar::U32(plane.lane(self.local)))
+    }
+
+    fn interpret_code(
+        &mut self,
+        raw: &ReferenceScalar,
+        _: u32,
+        bits: u32,
+        interpretation: &registry::CodeInterpretation,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(ReferenceScalar::I32(
+            interpretation.decode(raw.bits() as u32, bits),
+        ))
+    }
+
+    fn signed_code(
+        &mut self,
+        code: &ReferenceScalar,
+        raw: &ReferenceScalar,
+        bit: u32,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(crate::reference_math::evaluate(
+            &crate::reference_math::signed_code_recipe(bit),
+            &[*code, *raw],
+        )
+        .expect("a signed code is total"))
+    }
+
+    fn interpret_grid_code(
+        &mut self,
+        raw: &ReferenceScalar,
+        lane: &ReferenceScalar,
+        grid: &'static registry::GridCodes,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(ReferenceScalar::I32(
+            grid.code(raw.bits() as u32, lane.bits() as u32),
+        ))
+    }
+
+    fn decode_float_code(
+        &mut self,
+        raw: &ReferenceScalar,
+        format: registry::FloatCodeFormat,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        let scalar = crate::reference_math::float_code_recipe(format);
+        Ok(crate::reference_math::evaluate(&scalar, &[*raw])
+            .expect("floating code interpretation is total"))
+    }
+
+    fn convert_to_f32(
+        &mut self,
+        from: &ReferenceScalar,
+        _: DType,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(super::scalar::cast(DType::F32, *from))
+    }
+
+    fn constant(&mut self, value: ReferenceScalar) -> Result<ReferenceScalar, Self::Error> {
+        Ok(value)
+    }
+
+    fn multiply(
+        &mut self,
+        left: &ReferenceScalar,
+        right: &ReferenceScalar,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(super::scalar::binary(
+            crate::syntax::ast::BinaryOp::Mul,
+            *left,
+            *right,
+            Some(DType::F32),
+        )
+        .expect("registered packed decode arithmetic is total"))
+    }
+
+    fn negate(&mut self, from: &ReferenceScalar) -> Result<ReferenceScalar, Self::Error> {
+        Ok(
+            super::scalar::unary(crate::syntax::ast::UnaryOp::Neg, *from)
+                .expect("registered packed decode arithmetic is total"),
+        )
+    }
+
+    fn multiply_add(
+        &mut self,
+        factor: &ReferenceScalar,
+        multiplicand: &ReferenceScalar,
+        addend: &ReferenceScalar,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(super::scalar::math(
+            crate::intrinsics::MathOp::Fma,
+            &[*factor, *multiplicand, *addend],
+        )
+        .expect("registered packed decode arithmetic is total"))
+    }
+
+    fn cast(
+        &mut self,
+        from: &ReferenceScalar,
+        _: DType,
+        to: DType,
+    ) -> Result<ReferenceScalar, Self::Error> {
+        Ok(super::scalar::cast(to, *from))
     }
 }
 

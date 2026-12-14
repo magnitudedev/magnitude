@@ -1,7 +1,7 @@
 //! Revision-independent material for hardware fingerprints. Stable native
 //! selectors and store identities replace every revision-local identifier.
 
-use crate::{AccessPath, DeviceTopology, ExecutorId, Placing, StoreId};
+use crate::{AccessPath, Contract, DeviceTopology, ExecutorId, StoreId};
 use serde_json::{json, Value};
 
 impl DeviceTopology {
@@ -33,6 +33,7 @@ impl DeviceTopology {
                     "identity": device.identity(),
                     "memory": device.memory(),
                     "cache": device.cache(),
+                    "host_node": device.host_node(),
                 })
             })
             .collect::<Vec<_>>();
@@ -57,11 +58,11 @@ impl DeviceTopology {
                 let physical = self
                     .physical_device(executor.physical())
                     .expect("an executor's device is of its revision");
-                let placements = Placing::ALL
+                let placements = Contract::ALL
                     .into_iter()
-                    .map(|placing| {
+                    .map(|contract| {
                         executor
-                            .placement(placing)
+                            .placement(contract)
                             .iter()
                             .map(|&id| {
                                 let kind = self
@@ -81,7 +82,6 @@ impl DeviceTopology {
                                     "native": kind.native(),
                                     "name": kind.name(),
                                     "reach": kind.reach(),
-                                    "obtained": kind.obtained(),
                                     "paths": paths,
                                 })
                             })
@@ -95,7 +95,7 @@ impl DeviceTopology {
                     "kind": executor.kind(),
                     "driver": executor.driver(),
                     "availability": executor.availability(),
-                    "max_allocation": executor.limits().max_allocation,
+                    "max_allocation": executor.limits().max_allocation.reported(),
                     "tensor_operations": executor.forms_tensor_operations(),
                     "placements": placements,
                 })
@@ -106,7 +106,7 @@ impl DeviceTopology {
         let mut access = self
             .access_paths()
             .iter()
-            .map(|path| access_key(path))
+            .map(access_key)
             .collect::<Vec<_>>();
         access.sort_by_key(Value::to_string);
 
@@ -118,6 +118,7 @@ impl DeviceTopology {
                     "executor": selector(path.by()),
                     "from": store(path.from()),
                     "to": store(path.to()),
+                    "interconnect": path.interconnect(),
                 })
             })
             .collect::<Vec<_>>();

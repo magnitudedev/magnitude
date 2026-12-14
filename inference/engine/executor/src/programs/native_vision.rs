@@ -9,37 +9,46 @@
 //! (`seismic::trace`): assessment evaluates it at every later model of the
 //! same topology, and a load certifies the same recorder at its own numbers.
 
-use super::graph::facts::{FactIndex, FactSink, Facts, Numbers, RealIndex, constant, constant_reals};
-use super::graph::{GraphError, draft::{Certified, GraphDraft}};
+use super::graph::facts::{Numbers, constant, constant_reals};
+use super::graph::{
+    GraphError,
+    draft::{Certified, ElementBoundDraft, GraphDraft},
+    sizing::SizingOutline,
+};
 use super::native_target_graph::{GraphWeights, PlannedWeights};
 use super::native_constants::{
     CheckedGraphFamilyResources, CheckedGraphResources, ConstantTensors, GraphConstant,
-    RecordedConstant,
+    distinct_storage_bytes,
 };
 use super::{ReadySubmission, VisionProgram};
 use crate::error::PlanError;
 use crate::native::{AttestedVision, VisionKernels};
 use crate::operators::vision::{
-    VisionEntry, VisionKernel, VisionOperands, VisionProgram as VisionOps, VisionRows,
-    VisionValue, vision_program,
+    LinearBounds, LinearTail, VisionEntry, VisionKernel, VisionNormKind, VisionOp, VisionOperands,
+    VisionProgram as VisionOps, VisionRows, VisionValue, vision_program,
 };
 use crate::{
-    DeviceError, GraphOutputTensor, InvariantError, ModelLoadPlan, NativeGraphOutputLease,
+    GraphOutputTensor, InvariantError, ModelLoadPlan, NativeGraphOutputLease,
     NativeGraphWorkspaceLease, ResidentVision, SubmitError, ValidatedVisionLaunch,
     VisionLaunchCore, VisionProgramPlan,
 };
-use magnitude_family_contracts::{VisionAttentionSpan, VisionDescription, WeightRole};
+use magnitude_family_contracts::{
+    VisionActivation, VisionAttentionSpan, VisionDescription, WeightKind, WeightRole, WeightScope,
+};
 use magnitude_kernels::{
-    post_norm_residual, vision_attention, vision_clamp, vision_gated_convolution, vision_linear,
-    vision_norm, vision_patch_stem, vision_pool, vision_position,
+    post_norm_residual, stream_join, vision_attention, vision_clamp, vision_gated_convolution,
+    vision_linear, vision_norm, vision_patch_stem, vision_pool, vision_position,
 };
+#[cfg(test)]
+use seismic::NativeGraphMetadata;
 use seismic::{
-    Argument, BackendName, BoundNativeGraphPlan, ClassFact, Device, Dim, Element, NativeGraph, NativeGraphClassSlice,
-    NativeGraphFamily, NativeGraphFamilySlot, NativeGraphLayout, NativeGraphMetadata,
-    NativeGraphPlan, NativeGraphResourceTemplate, NativeGraphStorageBytes, NativeGraphTraces,
-    NativeKernel, NativePort, Reals, Tensor, WorkflowTensor, WorkflowTensorView,
+    Argument, BackendName, BoundNativeGraphPlan, ContractNodeShape, Device, Dim, Element,
+    EntryContract, GraphCensus, NativeGraph, NativeGraphFamily,
+    NativeGraphFamilySlot, NativeGraphLayout, NativeGraphPlan, NativeGraphStorageBytes,
+    NativeKernel, NativePort, Tensor, WorkflowTensor, WorkflowTensorView,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 fn invalid(detail: impl Into<String>) -> SubmitError {
@@ -49,23 +58,35 @@ fn invalid(detail: impl Into<String>) -> SubmitError {
     })
 }
 
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
+/// The kernel's integer code for a vision activation (`0` for none).
+fn vision_activation_code(activation: Option<VisionActivation>) -> i32 {
+    match activation {
+        None => 0,
+        Some(VisionActivation::GeluTanh) => 1,
+        Some(VisionActivation::GeluErf) => 2,
+        Some(VisionActivation::GeluQuick) => 3,
+        Some(VisionActivation::ReluSquared) => 4,
+        Some(VisionActivation::Silu) => 5,
+    }
 }
 
 /// The class scope of the invocations whose rows are merged cells; the
 /// others' rows are patches.
-const CELLS: &str = "vision_cells";
 
 /// The projector's vision program over the planned resident elements.
 fn planned_program(
     description: &VisionDescription,
     load: &ModelLoadPlan,
 ) -> Result<VisionOps, GraphError> {
+    let vision_weights: HashMap<WeightRole, Element> = load
+        .weights()
+        .filter(|plan| matches!(plan.role.kind, WeightKind::Vision(_)))
+        .map(|plan| (plan.role, plan.resident))
+        .collect();
     vision_program(description, &|role| {
-        load.weights()
-            .find(|plan| plan.role == role)
-            .map(|plan| plan.resident)
+        vision_weights
+            .get(&role)
+            .copied()
             .ok_or(PlanError::Topology("a vision weight is not planned"))
     })
     .map_err(|error| error.to_string().into())
@@ -161,15 +182,6 @@ impl<D> Numbers<D> for VisionNumbers<D> {
     }
 }
 
-/// A vision graph's trace key: its topology, and its numbers and weights
-/// with each number its fact's index.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct VisionKey {
-    topology: VisionTopology<RealIndex>,
-    numbers: VisionNumbers<FactIndex>,
-    weights: GraphWeights<FactIndex>,
-}
-
 /// The topology and numbers of `program`'s graph on `backend` at a class of
 /// `patches` patch rows, and the weights of `load` it reads.
 fn split(
@@ -219,42 +231,27 @@ fn split(
     Ok((topology, numbers, weights))
 }
 
-/// The vision graphs' traces, one per topology.
-static VISION_TRACES: NativeGraphTraces<VisionKey, Vec<RecordedConstant>> = NativeGraphTraces::new();
-
-/// How many vision traces this process recorded.
+/// Direct contract sizing records zero traces.
 #[cfg(test)]
 pub(crate) fn vision_traces_recorded() -> usize {
-    VISION_TRACES.recorded()
-}
-
-/// The template of a vision graph of `key` at `facts` and `reals`, and the
-/// constants its binding uploads.
-fn record_vision_graph(
-    key: &VisionKey,
-    facts: &[Dim],
-    reals: &Reals,
-) -> Result<(NativeGraphResourceTemplate, Vec<RecordedConstant>), GraphError> {
-    let facts = Facts::new(facts, reals);
-    let topology = facts.arguments(key.topology.clone());
-    let (graph, ports) = vision_graph_draft(
-        NativeGraphMetadata::new_template(key.topology.backend),
-        &topology,
-        &topology,
-        &facts.dims(key.numbers.clone()),
-        &facts.dims(key.weights.clone()),
-    )?;
-    let constants = ports.constants.iter().map(GraphConstant::recorded).collect();
-    Ok((graph.seal_template()?, constants))
+    0
 }
 
 /// The kernel a graph binds for invocation `index`: the prepared native
 /// kernel, or the element bindings of a metadata graph.
 trait VisionBindings<G: GraphDraft> {
-    fn patch_stem(&self, index: usize)
-    -> Result<G::Binding<'_, vision_patch_stem::Entry>, GraphError>;
+    /// The projecting entries bind the kernel of the range `rows` lie in.
+    fn patch_stem(
+        &self,
+        index: usize,
+        rows: &Dim,
+    ) -> Result<G::Binding<'_, vision_patch_stem::Entry>, GraphError>;
     fn norm(&self, index: usize) -> Result<G::Binding<'_, vision_norm::Entry>, GraphError>;
-    fn linear(&self, index: usize) -> Result<G::Binding<'_, vision_linear::Entry>, GraphError>;
+    fn linear(
+        &self,
+        index: usize,
+        rows: &Dim,
+    ) -> Result<G::Binding<'_, vision_linear::Entry>, GraphError>;
     fn clamp(&self, index: usize) -> Result<G::Binding<'_, vision_clamp::Entry>, GraphError>;
     fn attention(&self, index: usize)
     -> Result<G::Binding<'_, vision_attention::Entry>, GraphError>;
@@ -267,6 +264,8 @@ trait VisionBindings<G: GraphDraft> {
     -> Result<G::Binding<'_, vision_position::Entry>, GraphError>;
     fn post_norm(&self, index: usize)
     -> Result<G::Binding<'_, post_norm_residual::Entry>, GraphError>;
+    fn residual_add(&self, index: usize)
+    -> Result<G::Binding<'_, stream_join::Entry>, GraphError>;
 }
 
 /// The prepared kernels of a program's invocations.
@@ -285,24 +284,28 @@ impl PreparedBindings<'_> {
     }
 }
 
-fn prepared<'a, E: seismic::Entry>(
-    kernels: &'a HashMap<VisionKernel, NativeKernel<E>>,
+fn prepared<'a, K>(
+    kernels: &'a HashMap<VisionKernel, K>,
     kernel: &VisionKernel,
-) -> Result<&'a NativeKernel<E>, GraphError> {
+) -> Result<&'a K, GraphError> {
     kernels
         .get(kernel)
         .ok_or_else(|| format!("vision kernel {kernel:?} was not prepared").into())
 }
 
 impl VisionBindings<NativeGraph> for PreparedBindings<'_> {
-    fn patch_stem(&self, index: usize) -> Result<&NativeKernel<vision_patch_stem::Entry>, GraphError> {
-        prepared(&self.kernels.patch_stem, self.kernel(index)?)
+    fn patch_stem(
+        &self,
+        index: usize,
+        rows: &Dim,
+    ) -> Result<&NativeKernel<vision_patch_stem::Entry>, GraphError> {
+        Ok(prepared(&self.kernels.patch_stem, self.kernel(index)?)?.for_rows(rows))
     }
     fn norm(&self, index: usize) -> Result<&NativeKernel<vision_norm::Entry>, GraphError> {
         prepared(&self.kernels.norm, self.kernel(index)?)
     }
-    fn linear(&self, index: usize) -> Result<&NativeKernel<vision_linear::Entry>, GraphError> {
-        prepared(&self.kernels.linear, self.kernel(index)?)
+    fn linear(&self, index: usize, rows: &Dim) -> Result<&NativeKernel<vision_linear::Entry>, GraphError> {
+        Ok(prepared(&self.kernels.linear, self.kernel(index)?)?.for_rows(rows))
     }
     fn clamp(&self, index: usize) -> Result<&NativeKernel<vision_clamp::Entry>, GraphError> {
         prepared(&self.kernels.clamp, self.kernel(index)?)
@@ -325,6 +328,9 @@ impl VisionBindings<NativeGraph> for PreparedBindings<'_> {
     fn post_norm(&self, index: usize) -> Result<&NativeKernel<post_norm_residual::Entry>, GraphError> {
         prepared(&self.kernels.post_norm, self.kernel(index)?)
     }
+    fn residual_add(&self, index: usize) -> Result<&NativeKernel<stream_join::Entry>, GraphError> {
+        prepared(&self.kernels.residual_add, self.kernel(index)?)
+    }
 }
 
 impl<R> VisionTopology<R> {
@@ -337,33 +343,36 @@ impl<R> VisionTopology<R> {
     }
 }
 
-impl<R> VisionBindings<NativeGraphMetadata> for VisionTopology<R> {
-    fn patch_stem(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+impl<G: ElementBoundDraft, R> VisionBindings<G> for VisionTopology<R> {
+    fn patch_stem(&self, index: usize, _rows: &Dim) -> Result<G::Binding<'_, vision_patch_stem::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn norm(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn norm(&self, index: usize) -> Result<G::Binding<'_, vision_norm::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn linear(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn linear(&self, index: usize, _rows: &Dim) -> Result<G::Binding<'_, vision_linear::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn clamp(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn clamp(&self, index: usize) -> Result<G::Binding<'_, vision_clamp::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn attention(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn attention(&self, index: usize) -> Result<G::Binding<'_, vision_attention::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn gated_convolution(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn gated_convolution(&self, index: usize) -> Result<G::Binding<'_, vision_gated_convolution::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn pool(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn pool(&self, index: usize) -> Result<G::Binding<'_, vision_pool::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn position(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn position(&self, index: usize) -> Result<G::Binding<'_, vision_position::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
-    fn post_norm(&self, index: usize) -> Result<&[(&str, Element)], GraphError> {
-        self.elements(index)
+    fn post_norm(&self, index: usize) -> Result<G::Binding<'_, post_norm_residual::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
+    }
+    fn residual_add(&self, index: usize) -> Result<G::Binding<'_, stream_join::Entry>, GraphError> {
+        Ok(G::bind(self.elements(index)?))
     }
 }
 
@@ -377,8 +386,12 @@ enum Constant {
     EmptyI32,
     /// The unit rows of a weightless value norm of one head width.
     Unit(Dim),
+    /// A `[1, width]` F32 zero row (e.g., LayerScale's zero standardization bias).
+    Zero(Dim),
     /// The row identity of the post-norms' output rows.
     Identity,
+    /// One F32 value (a feed-forward limit's bound), as its bits.
+    Bound(u32),
 }
 
 impl Constant {
@@ -389,7 +402,10 @@ impl Constant {
             (Self::EmptyF32, Self::EmptyF32)
             | (Self::EmptyI32, Self::EmptyI32)
             | (Self::Identity, Self::Identity) => true,
-            (Self::Unit(width), Self::Unit(other)) => width.equals(other),
+            (Self::Unit(width), Self::Unit(other)) | (Self::Zero(width), Self::Zero(other)) => {
+                width.equals(other)
+            }
+            (Self::Bound(bits), Self::Bound(other)) => bits == other,
             _ => false,
         }
     }
@@ -399,15 +415,25 @@ impl Constant {
     fn of(topology: &VisionTopology, numbers: &VisionNumbers<Dim>) -> Result<Vec<Self>, GraphError> {
         let mut constants = vec![Self::EmptyF32, Self::EmptyI32];
         for (index, op) in topology.ops.iter().enumerate() {
-            let constant = match op.operands {
+            let needed = match op.operands {
                 VisionOperands::Attention { value_norm: true, .. } => {
-                    Self::Unit(static_value(topology, numbers, index, "P")? * 4u64)
+                    vec![Self::Unit(static_value(topology, numbers, index, "P")? * 4u64)]
                 }
-                VisionOperands::PostNormResidual { .. } => Self::Identity,
+                VisionOperands::Pool {
+                    standard: Some((None, _)),
+                    ..
+                } => vec![Self::Zero(static_value(topology, numbers, index, "H")?)],
+                VisionOperands::PostNormResidual { .. } => vec![Self::Identity],
+                VisionOperands::Linear {
+                    bounds: Some(LinearBounds::Fixed { minimum, maximum }),
+                    ..
+                } => vec![Self::Bound(minimum), Self::Bound(maximum)],
                 _ => continue,
             };
-            if !constants.iter().any(|known| known.is(&constant)) {
-                constants.push(constant);
+            for constant in needed {
+                if !constants.iter().any(|known| known.is(&constant)) {
+                    constants.push(constant);
+                }
             }
         }
         Ok(constants)
@@ -419,7 +445,9 @@ impl Constant {
             Self::EmptyF32 => GraphConstant::f32_shaped(graph, &[1], &[0.0]),
             Self::EmptyI32 => GraphConstant::i32(graph, &[0]),
             Self::Unit(width) => GraphConstant::f32_filled(graph, &[Dim::from(1u64), width.clone()], 1.0),
+            Self::Zero(width) => GraphConstant::f32_filled(graph, &[Dim::from(1u64), width.clone()], 0.0),
             Self::Identity => GraphConstant::row_identity(graph, rows.clone(), Some("O")),
+            Self::Bound(bits) => GraphConstant::f32_shaped(graph, &[1], &[f32::from_bits(*bits)]),
         }
     }
 }
@@ -444,8 +472,8 @@ struct VisionGraphPorts {
     pixels: NativePort,
     indices: NativePort,
     coefficients: NativePort,
-    /// The register rows' blend of the register table.
-    register_blend: Option<(NativePort, NativePort)>,
+    /// The register rows' blends of the register (and optional register-position) tables.
+    register_blends: Vec<(NativePort, NativePort)>,
     coordinates: Option<NativePort>,
     window_spans: Option<NativePort>,
     image_spans: Option<NativePort>,
@@ -468,7 +496,7 @@ struct Draft<'b, G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized
     values: Vec<WorkflowTensor>,
     pixels: Option<NativePort>,
     indices: Option<(NativePort, NativePort)>,
-    register_blend: Option<(NativePort, NativePort)>,
+    register_blends: Vec<(NativePort, NativePort)>,
     coordinates: Option<NativePort>,
     window_spans: Option<NativePort>,
     image_spans: Option<NativePort>,
@@ -484,14 +512,6 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
             VisionRows::Patches => self.rows.clone(),
             VisionRows::Cells => self.cells.clone(),
         }
-    }
-
-    /// Scopes the next invocation's class dimensions to its rows.
-    fn scope(&mut self, rows: VisionRows) {
-        self.graph.set_class_scope(match rows {
-            VisionRows::Patches => None,
-            VisionRows::Cells => Some(CELLS),
-        });
     }
 
     fn weight(&mut self, role: WeightRole, extents: &[Dim]) -> Result<WorkflowTensorView, GraphError> {
@@ -633,7 +653,7 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                     None => Dim::from(0u64),
                 };
                 let dims = [
-                    ("M", rows),
+                    ("M", rows.clone()),
                     ("C", c.clone()),
                     ("S", s),
                     ("P", p.clone()),
@@ -642,7 +662,7 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                     ("NB", statics("NB")?),
                     ("NT", statics("NT")?),
                 ];
-                let binding = self.bindings.patch_stem(index)?;
+                let binding = self.bindings.patch_stem(index, &rows)?;
                 let pixels = self.graph.input_for(binding, "pixels", &dims)?;
                 let indices = self.graph.input_for(binding, "indices", &dims)?;
                 let coefficients = self.graph.input_for(binding, "coefficients", &dims)?;
@@ -685,18 +705,17 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
             VisionOperands::Norm {
                 source,
                 rows: row_kind,
-                weight,
-                bias,
+                kind,
                 gathered,
                 epsilon,
-                centered,
                 interleave,
+                activation,
             } => {
                 let (g, h) = (statics("G")?, statics("H")?);
                 // A norm of G > 1 member rows per cell reads patch rows and
                 // publishes cells.
-                let kind = if g.equals(1u64) { *row_kind } else { VisionRows::Cells };
-                let cells = self.count(kind);
+                let row_kind = if g.equals(1u64) { *row_kind } else { VisionRows::Cells };
+                let cells = self.count(row_kind);
                 let dims = [
                     ("C", cells.clone()),
                     ("G", g.clone()),
@@ -706,13 +725,12 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                     ("NO", statics("NO")?),
                 ];
                 let binding = self.bindings.norm(index)?;
-                self.scope(kind);
                 if *source == VisionValue::Pixels {
                     self.pixels = Some(self.graph.input_for(binding, "source", &dims)?);
                 }
                 let source = self.value(*source, &[cells.clone(), g.clone(), h.clone()])?;
-                let weight = self.rows_of(*weight, &[h.clone()])?;
-                let bias = self.rows_of(*bias, &[h])?;
+                let weight = self.rows_of(kind.weight(), &[h.clone()])?;
+                let bias = self.rows_of(kind.bias(), &[h])?;
                 let members = &cells * &g;
                 let order = if *gathered {
                     let port = self.graph.input_for(binding, "order", &dims)?;
@@ -732,8 +750,9 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                             bias: (&bias).into(),
                             order: (&order).into(),
                             epsilon: epsilon.f32(),
-                            centered: i32::from(*centered).into(),
+                            centered: kind.centered_code().into(),
                             interleave: i32::from(*interleave).into(),
+                            activation: vision_activation_code(*activation).into(),
                         },
                     )?
                     .value
@@ -743,10 +762,8 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                 rows: row_kind,
                 weight,
                 bias,
-                residual,
-                gate,
+                tail,
                 bounds,
-                activation,
             } => {
                 let (n, k) = (statics("N")?, statics("K")?);
                 let m = self.count(*row_kind);
@@ -759,24 +776,34 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                     ("NG", statics("NG")?),
                     ("NC", statics("NC")?),
                 ];
-                let binding = self.bindings.linear(index)?;
-                self.scope(*row_kind);
+                let binding = self.bindings.linear(index, &m)?;
                 let x = self.value(*x, &[m.clone(), k.clone()])?;
                 let weight = self.weight(*weight, &[n.clone(), k])?;
                 let bias = self.rows_of(*bias, &[n.clone()])?;
+                let (residual, gate, activation) = match *tail {
+                    LinearTail::Plain => (None, None, None),
+                    LinearTail::Residual(value) => (Some(value), None, None),
+                    LinearTail::Gate(value) => (None, Some(value), None),
+                    LinearTail::Activated(activation) => (None, None, Some(activation)),
+                };
                 let rows_by_width = [Dim::from(1u64), m.clone(), n.clone()];
                 let residual = match residual {
-                    Some(value) => self.value(*value, &rows_by_width)?,
+                    Some(value) => self.value(value, &rows_by_width)?,
                     None => self.empty(Constant::EmptyF32, &[m.clone(), n.clone()])?,
                 };
                 let gate = match gate {
-                    Some(value) => self.value(*value, &rows_by_width)?,
+                    Some(value) => self.value(value, &rows_by_width)?,
                     None => x.slice_leading(0u64, 0u64).reshape(&[Dim::from(0u64), m, n]),
                 };
+                let unit = [Dim::from(1u64)];
                 let (minimum, maximum) = match bounds {
-                    Some((minimum, maximum)) => (
-                        self.weight(*minimum, &[Dim::from(1u64)])?,
-                        self.weight(*maximum, &[Dim::from(1u64)])?,
+                    Some(LinearBounds::Stored { minimum, maximum }) => (
+                        self.weight(*minimum, &unit)?,
+                        self.weight(*maximum, &unit)?,
+                    ),
+                    Some(LinearBounds::Fixed { minimum, maximum }) => (
+                        self.constant(&Constant::Bound(*minimum))?.reshape(&unit),
+                        self.constant(&Constant::Bound(*maximum))?.reshape(&unit),
                     ),
                     None => (
                         self.empty(Constant::EmptyF32, &[])?,
@@ -795,7 +822,7 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                             gate: (&gate).into(),
                             minimum: (&minimum).into(),
                             maximum: (&maximum).into(),
-                            activation: (*activation).into(),
+                            activation: vision_activation_code(activation).into(),
                         },
                     )?
                     .value
@@ -810,7 +837,6 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                 let n = self.width(*x)?;
                 let dims = [("M", m.clone()), ("N", n.clone())];
                 let binding = self.bindings.clamp(index)?;
-                self.scope(*row_kind);
                 let x = self.value(*x, &[m, n])?;
                 let minimum = self.weight(*minimum, &[Dim::from(1u64)])?;
                 let maximum = self.weight(*maximum, &[Dim::from(1u64)])?;
@@ -925,22 +951,31 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
             }
             VisionOperands::Pool {
                 source,
+                rows: pool_rows,
                 standard,
                 weight,
                 scale,
             } => {
                 let (g, h) = (statics("G")?, statics("H")?);
-                let cells = self.cells.clone();
+                let m = match pool_rows {
+                    VisionRows::Patches => rows,
+                    VisionRows::Cells => self.cells.clone(),
+                };
                 let dims = [
-                    ("M", cells.clone()),
+                    ("M", m.clone()),
                     ("G", g.clone()),
                     ("H", h.clone()),
                     ("NS", statics("NS")?),
                 ];
                 let binding = self.bindings.pool(index)?;
-                self.scope(VisionRows::Cells);
-                let source = self.value(*source, &[cells, g, h.clone()])?;
-                let standard_bias = self.rows_of(standard.map(|(bias, _)| bias), &[h.clone()])?;
+                let source = self.value(*source, &[m, g, h.clone()])?;
+                let standard_bias = match standard {
+                    Some((Some(bias), _)) => self.rows_of(Some(*bias), &[h.clone()])?,
+                    Some((None, _)) => self
+                        .constant(&Constant::Zero(h.clone()))?
+                        .reshape(&[Dim::from(1u64), h.clone()]),
+                    None => self.rows_of(None, &[h.clone()])?,
+                };
                 let standard_scale = self.rows_of(standard.map(|(_, scale)| scale), &[h])?;
                 self.graph
                     .enqueue::<vision_pool::Entry>(
@@ -963,7 +998,7 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
             }
             VisionOperands::Registers { source, table } => {
                 let (value, blend) = self.blend(index, *source, *table)?;
-                self.register_blend = Some(blend);
+                self.register_blends.push(blend);
                 value
             }
             VisionOperands::PostNormResidual {
@@ -994,8 +1029,34 @@ impl<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?Sized> Draft<'_, 
                     )?
                     .value
             }
+            VisionOperands::ResidualAdd { residual, branch } => {
+                let width = self.width(*branch)?;
+                let dims = [
+                    ("M", rows.clone()),
+                    ("H", width.clone()),
+                    ("SN", Dim::from(1u64)),
+                    ("IN", Dim::from(0u64)),
+                ];
+                let binding = self.bindings.residual_add(index)?;
+                let residual = self.value(*residual, &[rows.clone(), width.clone()])?;
+                let branch = self.value(*branch, &[rows.clone(), width])?;
+                let inject = self
+                    .constant(&Constant::EmptyF32)?
+                    .slice_leading(0u64, 0u64)
+                    .reshape(&[rows, Dim::from(0u64)]);
+                self.graph
+                    .enqueue::<stream_join::Entry>(
+                        binding,
+                        &dims,
+                        stream_join::WorkflowArgs {
+                            residual: (&residual).into(),
+                            y: (&branch).into(),
+                            inject: (&inject).into(),
+                        },
+                    )?
+                    .value
+            }
         };
-        self.graph.set_class_scope(None);
         Ok(result)
     }
 }
@@ -1072,7 +1133,7 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
         values: Vec::with_capacity(topology.ops.len()),
         pixels: None,
         indices: None,
-        register_blend: None,
+        register_blends: Vec::new(),
         coordinates: None,
         window_spans: None,
         image_spans: None,
@@ -1098,7 +1159,7 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
     if draft.coordinates.is_some() != topology.coordinates
         || draft.window_spans.is_some() != topology.windows
         || draft.order.is_some() != topology.windows
-        || draft.register_blend.is_some() != !numbers.registers.is_zero()
+        || !draft.register_blends.is_empty() != !numbers.registers.is_zero()
         || draft.neighbors.is_some() != topology.convolution
     {
         return Err("the vision program's inputs disagree with its invocations".into());
@@ -1109,7 +1170,7 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
             pixels,
             indices,
             coefficients,
-            register_blend: draft.register_blend,
+            register_blends: draft.register_blends,
             coordinates: draft.coordinates,
             window_spans: draft.window_spans,
             image_spans: draft.image_spans,
@@ -1126,6 +1187,839 @@ fn vision_graph_draft<G: GraphDraft, B: VisionBindings<G>, W: PlannedWeights + ?
     ))
 }
 
+/// Single-owner per-kind composition for a vision encoder family.
+///
+/// A vision tower is a sequential pipeline `stem -> blocks[0..L] -> merger`.
+/// Identical consecutive blocks (and periodic block patterns) are collapsed so
+/// each distinct stage/block kind is drafted and sized once while preserving
+/// exact inter-layer carry lifetimes, R_b colouring parity, upload/output/sync
+/// storage, full-depth `GraphCensus`, binding constants, host heap, and kernel
+/// requests.
+pub(crate) struct VisionFamilyComposition {
+    pub(crate) resources: CheckedGraphResources,
+    pub(crate) kernels: HashSet<seismic::KernelRequest>,
+    /// Per-patch-class storage bytes, in `patch_rows` order.
+    pub(crate) class_storage: Vec<NativeGraphStorageBytes>,
+}
+
+struct VisionStages {
+    stem: Range<usize>,
+    blocks: Vec<Range<usize>>,
+    merger: Range<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RelativeValue {
+    Pixels,
+    Carry,
+    Local(usize),
+    PatchCarry,
+    PatchLocal(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RelativeNormKind {
+    Layer,
+    Rms { weighted: bool },
+    Identity,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RelativeBounds {
+    Stored,
+    Fixed { minimum: u32, maximum: u32 },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum RelativeOperands {
+    PatchStem {
+        has_next_frame: bool,
+        has_bias: bool,
+        has_table: bool,
+    },
+    Norm {
+        source: RelativeValue,
+        rows: VisionRows,
+        kind: RelativeNormKind,
+        gathered: bool,
+        epsilon_bits: u32,
+        interleave: bool,
+        activation: Option<VisionActivation>,
+    },
+    Linear {
+        x: RelativeValue,
+        rows: VisionRows,
+        has_bias: bool,
+        tail: LinearTail<RelativeValue>,
+        bounds: Option<RelativeBounds>,
+    },
+    Clamp {
+        x: RelativeValue,
+        rows: VisionRows,
+    },
+    Attention {
+        query: RelativeValue,
+        key: RelativeValue,
+        value: RelativeValue,
+        has_query_norm: bool,
+        has_key_norm: bool,
+        value_norm: bool,
+        span: VisionAttentionSpan,
+        log_base_bits: u32,
+        epsilon_bits: u32,
+        unit_scale: bool,
+    },
+    GatedConvolution {
+        value: RelativeValue,
+        gate: RelativeValue,
+    },
+    Pool {
+        source: RelativeValue,
+        has_standard: bool,
+        weight_bits: u32,
+        scale_bits: u32,
+    },
+    Position {
+        source: RelativeValue,
+    },
+    Registers {
+        source: RelativeValue,
+    },
+    PostNormResidual {
+        residual: RelativeValue,
+        projected: RelativeValue,
+        epsilon_bits: u32,
+    },
+    ResidualAdd {
+        residual: RelativeValue,
+        branch: RelativeValue,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BlockOpSignature {
+    kernel: VisionKernel,
+    width: u64,
+    operands: RelativeOperands,
+    weight_specs: Vec<(Element, Vec<u64>)>,
+}
+
+fn for_each_operand_value(operands: &VisionOperands, mut f: impl FnMut(VisionValue)) {
+    match operands {
+        VisionOperands::PatchStem { .. } => {}
+        VisionOperands::Norm { source, .. }
+        | VisionOperands::Pool { source, .. }
+        | VisionOperands::Position { source, .. }
+        | VisionOperands::Registers { source, .. } => f(*source),
+        VisionOperands::Linear { x, tail, .. } => {
+            f(*x);
+            match tail {
+                LinearTail::Residual(v) | LinearTail::Gate(v) => f(*v),
+                LinearTail::Plain | LinearTail::Activated(_) => {}
+            }
+        }
+        VisionOperands::Clamp { x, .. } => f(*x),
+        VisionOperands::Attention { query, key, value, .. } => {
+            f(*query);
+            f(*key);
+            f(*value);
+        }
+        VisionOperands::GatedConvolution { value, gate, .. } => {
+            f(*value);
+            f(*gate);
+        }
+        VisionOperands::PostNormResidual { residual, projected, .. } => {
+            f(*residual);
+            f(*projected);
+        }
+        VisionOperands::ResidualAdd { residual, branch } => {
+            f(*residual);
+            f(*branch);
+        }
+    }
+}
+
+fn remap_operand_values(
+    operands: &VisionOperands,
+    mut remap: impl FnMut(VisionValue) -> VisionValue,
+) -> VisionOperands {
+    match operands.clone() {
+        VisionOperands::PatchStem { frame, next_frame, bias, table } => {
+            VisionOperands::PatchStem { frame, next_frame, bias, table }
+        }
+        VisionOperands::Norm {
+            source,
+            rows,
+            kind,
+            gathered,
+            epsilon,
+            interleave,
+            activation,
+        } => VisionOperands::Norm {
+            source: remap(source),
+            rows,
+            kind,
+            gathered,
+            epsilon,
+            interleave,
+            activation,
+        },
+        VisionOperands::Linear {
+            x,
+            rows,
+            weight,
+            bias,
+            tail,
+            bounds,
+        } => VisionOperands::Linear {
+            x: remap(x),
+            rows,
+            weight,
+            bias,
+            tail: tail.map(&mut remap),
+            bounds,
+        },
+        VisionOperands::Clamp { x, rows, minimum, maximum } => {
+            VisionOperands::Clamp { x: remap(x), rows, minimum, maximum }
+        }
+        VisionOperands::Attention {
+            query,
+            key,
+            value,
+            query_norm,
+            key_norm,
+            value_norm,
+            span,
+            log_base,
+            epsilon,
+            unit_scale,
+        } => VisionOperands::Attention {
+            query: remap(query),
+            key: remap(key),
+            value: remap(value),
+            query_norm,
+            key_norm,
+            value_norm,
+            span,
+            log_base,
+            epsilon,
+            unit_scale,
+        },
+        VisionOperands::GatedConvolution { value, gate, kernel } => {
+            VisionOperands::GatedConvolution { value: remap(value), gate: remap(gate), kernel }
+        }
+        VisionOperands::Pool { source, rows, standard, weight, scale } => {
+            VisionOperands::Pool { source: remap(source), rows, standard, weight, scale }
+        }
+        VisionOperands::Position { source, table } => {
+            VisionOperands::Position { source: remap(source), table }
+        }
+        VisionOperands::Registers { source, table } => {
+            VisionOperands::Registers { source: remap(source), table }
+        }
+        VisionOperands::PostNormResidual { residual, projected, norm, epsilon } => {
+            VisionOperands::PostNormResidual {
+                residual: remap(residual),
+                projected: remap(projected),
+                norm,
+                epsilon,
+            }
+        }
+        VisionOperands::ResidualAdd { residual, branch } => VisionOperands::ResidualAdd {
+            residual: remap(residual),
+            branch: remap(branch),
+        },
+    }
+}
+
+fn op_output_element(op: &VisionOp) -> Element {
+    match op.kernel.entry {
+        VisionEntry::Norm | VisionEntry::Linear => op
+            .kernel
+            .elements
+            .iter()
+            .find(|(name, _)| *name == "Y")
+            .map(|(_, el)| *el)
+            .unwrap_or_else(Element::f32),
+        VisionEntry::Clamp | VisionEntry::Attention | VisionEntry::GatedConvolution => op
+            .kernel
+            .elements
+            .iter()
+            .find(|(name, _)| *name == "A")
+            .map(|(_, el)| *el)
+            .unwrap_or_else(Element::f32),
+        VisionEntry::PatchStem
+        | VisionEntry::Pool
+        | VisionEntry::Position
+        | VisionEntry::PostNormResidual
+        | VisionEntry::ResidualAdd => Element::f32(),
+    }
+}
+
+/// Partition `program.ops` into `stem`, `blocks[0..L]`, and `merger`, verifying
+/// that every stage boundary carries only the single hidden tensor `h`.
+fn partition_vision_stages(program: &VisionOps) -> Option<VisionStages> {
+    let mut last_op: Vec<Option<usize>> = Vec::new();
+    for (idx, op) in program.ops.iter().enumerate() {
+        for role in op.operands.weights() {
+            if let WeightScope::VisionBlock(block) = role.scope {
+                let block = block as usize;
+                if block >= last_op.len() {
+                    last_op.resize(block + 1, None);
+                }
+                let end = if matches!(
+                    program.ops.get(idx + 1).map(|next| &next.operands),
+                    Some(VisionOperands::ResidualAdd { .. })
+                ) {
+                    idx + 1
+                } else {
+                    idx
+                };
+                last_op[block] = Some(end);
+            }
+        }
+    }
+    if last_op.is_empty() {
+        return None;
+    }
+    let last_ops: Vec<usize> = last_op.into_iter().collect::<Option<Vec<_>>>()?;
+    if last_ops.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return None;
+    }
+    // Block 0's operator output reads the stem's output `h` as its residual.
+    let first_block0_residual = program
+        .ops
+        .iter()
+        .take(last_ops[0] + 1)
+        .enumerate()
+        .find_map(|(idx, op)| {
+            let is_block0 = op
+                .operands
+                .weights()
+                .into_iter()
+                .any(|role| role.scope == WeightScope::VisionBlock(0))
+                || matches!(op.operands, VisionOperands::ResidualAdd { .. });
+            if !is_block0 {
+                return None;
+            }
+            match op.operands {
+                VisionOperands::Linear {
+                    tail: LinearTail::Residual(VisionValue::Result(r)),
+                    ..
+                }
+                | VisionOperands::PostNormResidual { residual: VisionValue::Result(r), .. }
+                | VisionOperands::ResidualAdd { residual: VisionValue::Result(r), .. }
+                    if r < idx =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            }
+        })?;
+    let stem_end = first_block0_residual + 1;
+    if stem_end == 0 || stem_end > last_ops[0] {
+        return None;
+    }
+    let stem = 0..stem_end;
+    let mut blocks = Vec::with_capacity(last_ops.len());
+    let mut start = stem_end;
+    for &end_inclusive in &last_ops {
+        let end = end_inclusive + 1;
+        if start >= end {
+            return None;
+        }
+        blocks.push(start..end);
+        start = end;
+    }
+    let merger = start..program.ops.len();
+    if merger.is_empty() {
+        return None;
+    }
+    // Verify that every stage boundary carries only the single hidden tensor `h`
+    // of uniform width and element.
+    let carry_op = &program.ops[stem.end - 1];
+    let carry_width = carry_op.width;
+    let carry_element = op_output_element(carry_op);
+    for range in &blocks {
+        let out_op = &program.ops[range.end - 1];
+        if out_op.width != carry_width || op_output_element(out_op) != carry_element {
+            return None;
+        }
+        for idx in range.clone() {
+            let mut valid = true;
+            for_each_operand_value(&program.ops[idx].operands, |value| match value {
+                VisionValue::Result(src) | VisionValue::PatchRows(src) => {
+                    if src != range.start - 1 && !(range.start <= src && src < idx) {
+                        valid = false;
+                    }
+                }
+                VisionValue::Pixels => valid = false,
+            });
+            if !valid {
+                return None;
+            }
+        }
+    }
+    for idx in merger.clone() {
+        let mut valid = true;
+        for_each_operand_value(&program.ops[idx].operands, |value| match value {
+            VisionValue::Result(src) | VisionValue::PatchRows(src) => {
+                if src != merger.start - 1 && !(merger.start <= src && src < idx) {
+                    valid = false;
+                }
+            }
+            VisionValue::Pixels => valid = false,
+        });
+        if !valid {
+            return None;
+        }
+    }
+    Some(VisionStages { stem, blocks, merger })
+}
+
+fn relative_value(value: VisionValue, stage_start: usize) -> Option<RelativeValue> {
+    Some(match value {
+        VisionValue::Pixels => RelativeValue::Pixels,
+        VisionValue::Result(idx) if idx + 1 == stage_start => RelativeValue::Carry,
+        VisionValue::Result(idx) if idx >= stage_start => RelativeValue::Local(idx - stage_start),
+        VisionValue::PatchRows(idx) if idx + 1 == stage_start => RelativeValue::PatchCarry,
+        VisionValue::PatchRows(idx) if idx >= stage_start => {
+            RelativeValue::PatchLocal(idx - stage_start)
+        }
+        _ => return None,
+    })
+}
+
+fn block_signature(
+    ops: &[VisionOp],
+    stage_start: usize,
+    weights: &HashMap<WeightRole, (Element, &[u64])>,
+) -> Option<Vec<BlockOpSignature>> {
+    let mut sig = Vec::with_capacity(ops.len());
+    for op in ops {
+        let rel = |v| relative_value(v, stage_start);
+        let operands = match &op.operands {
+            VisionOperands::PatchStem { next_frame, bias, table, .. } => {
+                RelativeOperands::PatchStem {
+                    has_next_frame: next_frame.is_some(),
+                    has_bias: bias.is_some(),
+                    has_table: table.is_some(),
+                }
+            }
+            VisionOperands::Norm {
+                source,
+                rows,
+                kind,
+                gathered,
+                epsilon,
+                interleave,
+                activation,
+            } => RelativeOperands::Norm {
+                source: rel(*source)?,
+                rows: *rows,
+                kind: match kind {
+                    VisionNormKind::Layer { .. } => RelativeNormKind::Layer,
+                    VisionNormKind::Rms { weight } => RelativeNormKind::Rms {
+                        weighted: weight.is_some(),
+                    },
+                    VisionNormKind::Identity => RelativeNormKind::Identity,
+                },
+                gathered: *gathered,
+                epsilon_bits: epsilon.to_bits(),
+                interleave: *interleave,
+                activation: *activation,
+            },
+            VisionOperands::Linear {
+                x,
+                rows,
+                bias,
+                tail,
+                bounds,
+                ..
+            } => RelativeOperands::Linear {
+                x: rel(*x)?,
+                rows: *rows,
+                has_bias: bias.is_some(),
+                tail: tail.try_map(rel)?,
+                bounds: bounds.map(|b| match b {
+                    LinearBounds::Stored { .. } => RelativeBounds::Stored,
+                    LinearBounds::Fixed { minimum, maximum } => {
+                        RelativeBounds::Fixed { minimum, maximum }
+                    }
+                }),
+            },
+            VisionOperands::Clamp { x, rows, .. } => {
+                RelativeOperands::Clamp { x: rel(*x)?, rows: *rows }
+            }
+            VisionOperands::Attention {
+                query,
+                key,
+                value,
+                query_norm,
+                key_norm,
+                value_norm,
+                span,
+                log_base,
+                epsilon,
+                unit_scale,
+            } => RelativeOperands::Attention {
+                query: rel(*query)?,
+                key: rel(*key)?,
+                value: rel(*value)?,
+                has_query_norm: query_norm.is_some(),
+                has_key_norm: key_norm.is_some(),
+                value_norm: *value_norm,
+                span: *span,
+                log_base_bits: log_base.to_bits(),
+                epsilon_bits: epsilon.to_bits(),
+                unit_scale: *unit_scale,
+            },
+            VisionOperands::GatedConvolution { value, gate, .. } => {
+                RelativeOperands::GatedConvolution { value: rel(*value)?, gate: rel(*gate)? }
+            }
+            VisionOperands::Pool { source, standard, weight, scale, .. } => RelativeOperands::Pool {
+                source: rel(*source)?,
+                has_standard: standard.is_some(),
+                weight_bits: weight.to_bits(),
+                scale_bits: scale.to_bits(),
+            },
+            VisionOperands::Position { source, .. } => {
+                RelativeOperands::Position { source: rel(*source)? }
+            }
+            VisionOperands::Registers { source, .. } => {
+                RelativeOperands::Registers { source: rel(*source)? }
+            }
+            VisionOperands::PostNormResidual { residual, projected, epsilon, .. } => {
+                RelativeOperands::PostNormResidual {
+                    residual: rel(*residual)?,
+                    projected: rel(*projected)?,
+                    epsilon_bits: epsilon.to_bits(),
+                }
+            }
+            VisionOperands::ResidualAdd { residual, branch } => RelativeOperands::ResidualAdd {
+                residual: rel(*residual)?,
+                branch: rel(*branch)?,
+            },
+        };
+        let mut weight_specs = Vec::new();
+        for role in op.operands.weights() {
+            let &(element, shape) = weights.get(&role)?;
+            weight_specs.push((element, shape.to_vec()));
+        }
+        sig.push(BlockOpSignature {
+            kernel: op.kernel.clone(),
+            width: op.width,
+            operands,
+            weight_specs,
+        });
+    }
+    Some(sig)
+}
+
+/// Whether `block_ops` preserves R_b two-ended stack parity between its
+/// incoming carry `h_in` and its outgoing carry `h_out`.
+fn block_even_crossing_parity(block_ops: &[VisionOp], block_start: usize) -> bool {
+    let n = block_ops.len();
+    if n == 0 {
+        return true;
+    }
+    // Index 0 is `h_in`, indices 1..=n are `block_ops[0..n]`.
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(n + 1);
+    spans.push((1, 1));
+    for k in 0..n {
+        let start = (k + 1) * 2 + 1;
+        spans.push((start, start));
+    }
+    for (k, op) in block_ops.iter().enumerate() {
+        let consumer_end = (k + 1) * 2 + 1;
+        for_each_operand_value(&op.operands, |value| match value {
+            VisionValue::Result(src) | VisionValue::PatchRows(src) => {
+                if src + 1 == block_start {
+                    spans[0].1 = spans[0].1.max(consumer_end);
+                } else if src >= block_start && src - block_start < n {
+                    let slot = (src - block_start) + 1;
+                    spans[slot].1 = spans[slot].1.max(consumer_end);
+                }
+            }
+            VisionValue::Pixels => {}
+        });
+    }
+    // `h_out` (index `n`) lives into the following block or merger.
+    spans[n].1 = (n + 1) * 2 + 1;
+
+    let crosses = |a: (usize, usize), b: (usize, usize)| {
+        a.0 <= b.1
+            && b.0 <= a.1
+            && !(a.0 <= b.0 && b.1 <= a.1)
+            && !(b.0 <= a.0 && a.1 <= b.1)
+    };
+    let mut colour: Vec<Option<u8>> = vec![None; n + 1];
+    let mut queue = std::collections::VecDeque::new();
+    colour[0] = Some(0);
+    queue.push_back(0usize);
+    while let Some(u) = queue.pop_front() {
+        let cu = colour[u].unwrap();
+        for v in 0..=n {
+            if u != v && crosses(spans[u], spans[v]) {
+                match colour[v] {
+                    None => {
+                        colour[v] = Some(cu ^ 1);
+                        queue.push_back(v);
+                    }
+                    Some(cv) if cv == cu => return false,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    !matches!(colour[n], Some(1))
+}
+
+/// Collapse runs of identical consecutive blocks (and periodic repetitions of
+/// even-parity block patterns) so each distinct stage/block kind is drafted
+/// and sized once. Returns `None` when no collapsing reduces the block count,
+/// or `Some((collapsed_program, kept_block_count))`.
+fn collapse_vision_program(
+    program: &VisionOps,
+    load: &ModelLoadPlan,
+) -> Option<(VisionOps, usize, Vec<usize>)> {
+    let stages = partition_vision_stages(program)?;
+    if stages.blocks.len() <= 1 {
+        return None;
+    }
+    let weights: HashMap<WeightRole, (Element, &[u64])> = load
+        .weights()
+        .filter(|plan| matches!(plan.role.kind, WeightKind::Vision(_)))
+        .map(|plan| (plan.role, (plan.resident, plan.shape.as_slice())))
+        .collect();
+
+    let mut kind_ids: HashMap<Vec<BlockOpSignature>, usize> = HashMap::new();
+    let mut kind_even_parity: Vec<bool> = Vec::new();
+    let mut block_kinds: Vec<usize> = Vec::with_capacity(stages.blocks.len());
+    for range in &stages.blocks {
+        let sig = block_signature(&program.ops[range.clone()], range.start, &weights)?;
+        let kind = match kind_ids.get(&sig) {
+            Some(&id) => id,
+            None => {
+                let id = kind_even_parity.len();
+                let even = block_even_crossing_parity(&program.ops[range.clone()], range.start);
+                kind_even_parity.push(even);
+                kind_ids.insert(sig, id);
+                id
+            }
+        };
+        block_kinds.push(kind);
+    }
+
+    // Group consecutive identical blocks into runs and collapse each run while
+    // preserving R_b crossing parity.
+    let mut collapsed: Vec<(usize, usize)> = Vec::new(); // (kind, representative_block_idx)
+    let mut i = 0;
+    while i < block_kinds.len() {
+        let kind = block_kinds[i];
+        let start = i;
+        while i < block_kinds.len() && block_kinds[i] == kind {
+            i += 1;
+        }
+        let count = i - start;
+        let kept = if count == 1 {
+            1
+        } else if kind_even_parity[kind] {
+            // Keep 2 blocks for any run of length >= 2 so `prev -> B`,
+            // `B -> B`, and `B -> next` transitions are all preserved (e.g. a
+            // sandwich post-norm block whose carry uses `"O"` rather than the
+            // stem's sliced `"M"`).
+            2
+        } else if count % 2 == 0 {
+            2
+        } else {
+            3.min(count)
+        };
+        for offset in 0..kept {
+            collapsed.push((kind, start + offset));
+        }
+    }
+
+    // Collapse periodic repetitions of an even-parity multi-block pattern,
+    // keeping 2 periods so the wrap-around transition `last -> first` is also
+    // preserved alongside `stem -> first` and `last -> merger`.
+    let m = collapsed.len();
+    for period in 2..=(m / 2) {
+        if m % period != 0 || m <= period * 2 {
+            continue;
+        }
+        let repeats = (0..m).all(|idx| collapsed[idx].0 == collapsed[idx % period].0);
+        if repeats && collapsed[..period].iter().all(|&(k, _)| kind_even_parity[k]) {
+            collapsed.truncate(period * 2);
+            break;
+        }
+    }
+
+    if collapsed.len() >= stages.blocks.len() {
+        return None;
+    }
+
+    let mut ops = Vec::with_capacity(
+        stages.stem.len()
+            + collapsed.iter().map(|&(_, b)| stages.blocks[b].len()).sum::<usize>()
+            + stages.merger.len(),
+    );
+    ops.extend(program.ops[stages.stem.clone()].iter().cloned());
+    let mut prev_out = ops.len() - 1;
+    let remap = |value: VisionValue, old_start: usize, new_start: usize, prev_out: usize| match value {
+        VisionValue::Pixels => VisionValue::Pixels,
+        VisionValue::Result(idx) if idx + 1 == old_start => VisionValue::Result(prev_out),
+        VisionValue::Result(idx) => VisionValue::Result(new_start + (idx - old_start)),
+        VisionValue::PatchRows(idx) if idx + 1 == old_start => VisionValue::PatchRows(prev_out),
+        VisionValue::PatchRows(idx) => VisionValue::PatchRows(new_start + (idx - old_start)),
+    };
+    let mut kind_first_start: Vec<Option<usize>> = vec![None; kind_ids.len()];
+    for &(kind, block_idx) in &collapsed {
+        let range = &stages.blocks[block_idx];
+        let new_start = ops.len();
+        if kind_first_start[kind].is_none() {
+            kind_first_start[kind] = Some(new_start);
+        }
+        for op in &program.ops[range.clone()] {
+            let mut cloned = op.clone();
+            cloned.operands = remap_operand_values(&op.operands, |v| {
+                remap(v, range.start, new_start, prev_out)
+            });
+            ops.push(cloned);
+        }
+        prev_out = ops.len() - 1;
+    }
+    let new_merger_start = ops.len();
+    for op in &program.ops[stages.merger.clone()] {
+        let mut cloned = op.clone();
+        cloned.operands = remap_operand_values(&op.operands, |v| {
+            remap(v, stages.merger.start, new_merger_start, prev_out)
+        });
+        ops.push(cloned);
+    }
+    let mut op_to_collapsed = Vec::with_capacity(program.ops.len());
+    op_to_collapsed.extend(0..stages.stem.len());
+    for (block_idx, range) in stages.blocks.iter().enumerate() {
+        let kind = block_kinds[block_idx];
+        let start = kind_first_start[kind].expect("every block kind is kept in collapsed");
+        op_to_collapsed.extend(start..start + range.len());
+    }
+    op_to_collapsed.extend(new_merger_start..new_merger_start + stages.merger.len());
+    debug_assert_eq!(op_to_collapsed.len(), program.ops.len());
+    Some((VisionOps { ops, ..*program }, collapsed.len(), op_to_collapsed))
+}
+
+fn vision_entry_node_shape(
+    entry: VisionEntry,
+    backend: BackendName,
+) -> Result<ContractNodeShape, GraphError> {
+    let result = match entry {
+        VisionEntry::PatchStem => vision_patch_stem::Entry::contract_node_shape(backend),
+        VisionEntry::Norm => vision_norm::Entry::contract_node_shape(backend),
+        VisionEntry::Linear => vision_linear::Entry::contract_node_shape(backend),
+        VisionEntry::Clamp => vision_clamp::Entry::contract_node_shape(backend),
+        VisionEntry::Attention => vision_attention::Entry::contract_node_shape(backend),
+        VisionEntry::GatedConvolution => {
+            vision_gated_convolution::Entry::contract_node_shape(backend)
+        }
+        VisionEntry::Pool => vision_pool::Entry::contract_node_shape(backend),
+        VisionEntry::Position => vision_position::Entry::contract_node_shape(backend),
+        VisionEntry::PostNormResidual => post_norm_residual::Entry::contract_node_shape(backend),
+        VisionEntry::ResidualAdd => stream_join::Entry::contract_node_shape(backend),
+    };
+    result.map_err(|error| GraphError::Invalid(format!("vision entry {entry:?}: {error}")))
+}
+
+/// Exact `GraphCensus` over every op of the full unrolled vision program,
+/// composed through `outline.compose_recorded` so active CUDA launches and
+/// static non-CUDA launches share one backend-agnostic path.
+fn full_recorded_census(
+    backend: BackendName,
+    outline: &SizingOutline,
+    program: &VisionOps,
+    op_to_collapsed: &[usize],
+) -> Result<GraphCensus, GraphError> {
+    let mut shapes: HashMap<VisionEntry, (usize, usize, usize)> = HashMap::new();
+    let mut census_nodes = Vec::with_capacity(program.ops.len());
+    for (op, &collapsed_idx) in program.ops.iter().zip(op_to_collapsed) {
+        let entry = op.kernel.entry;
+        let triple = match shapes.get(&entry) {
+            Some(&triple) => triple,
+            None => {
+                let shape = vision_entry_node_shape(entry, backend)?;
+                let triple = (shape.arguments, shape.words, shape.launches);
+                shapes.insert(entry, triple);
+                triple
+            }
+        };
+        census_nodes.push((collapsed_idx, triple));
+    }
+    Ok(outline.compose_recorded(backend, &census_nodes, &[]))
+}
+
+impl VisionFamilyComposition {
+    pub(crate) fn certify(
+        backend: BackendName,
+        load: &ModelLoadPlan,
+        program: &VisionOps,
+        patch_rows: &[u64],
+    ) -> Result<Self, GraphError> {
+        let collapsed = collapse_vision_program(program, load);
+        let sized_program = collapsed.as_ref().map_or(program, |(c, _, _)| c);
+        let family = VisionFamily::of(backend, load, sized_program, patch_rows)?;
+        let (collapsed_storage, classes) = family.certify::<SizingOutline>()?;
+        // Sync scratch is allocated disjointly per node across all layers; if
+        // any vision kernel ever requests sync scratch while collapsed, size
+        // the full unrolled program so `sync` remains exact.
+        let (classes, op_to_collapsed) = if collapsed.is_some() && collapsed_storage.sync != 0 {
+            let full_family = VisionFamily::of(backend, load, program, patch_rows)?;
+            let (_, full_classes) = full_family.certify::<SizingOutline>()?;
+            (full_classes, None)
+        } else {
+            (classes, collapsed.map(|(_, _, map)| map))
+        };
+
+        let mut class_storage = Vec::with_capacity(classes.len());
+        for (outline, _) in &classes {
+            let mut storage = outline.storage_bytes();
+            if let Some(map) = &op_to_collapsed {
+                storage.recorded = full_recorded_census(backend, outline, program, map)?;
+            }
+            class_storage.push(storage);
+        }
+        let storage = class_storage
+            .iter()
+            .copied()
+            .fold(NativeGraphStorageBytes::default(), NativeGraphStorageBytes::most);
+
+        let mut resources = CheckedGraphFamilyResources::new();
+        let mut kernels = HashSet::new();
+        // Each class's layout, a graph of its own; an encode runs on its own
+        // lane, never in a decode step's launch.
+        for &class_s in &class_storage {
+            resources.include_graph(class_s.recorded, false);
+        }
+        if let Some((first, _)) = classes.first() {
+            kernels.extend(first.kernels().iter().cloned());
+        }
+        for (&patches, (_, constants)) in patch_rows.iter().zip(&classes) {
+            let (rows, _) = class_rows(program.registers, program.cell_rows, patches)?;
+            resources.include(
+                storage,
+                constants
+                    .iter()
+                    .map(|constant| constant.at_rows(rows))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        Ok(Self {
+            resources: resources.finish()?,
+            kernels,
+            class_storage,
+        })
+    }
+}
+
 /// Whether every kernel of `program` is one `plan` planned.
 fn planned_by(program: &VisionOps, plan: &VisionProgramPlan) -> Result<(), GraphError> {
     match program.kernels().into_iter().find(|kernel| !plan.kernels().contains(kernel)) {
@@ -1136,6 +2030,7 @@ fn planned_by(program: &VisionOps, plan: &VisionProgramPlan) -> Result<(), Graph
 
 /// The graph family's storage and the distinct constants its binding
 /// uploads, for assessment.
+#[cfg(test)]
 pub(crate) fn checked_vision_family_resources(
     backend: BackendName,
     load: &ModelLoadPlan,
@@ -1143,28 +2038,22 @@ pub(crate) fn checked_vision_family_resources(
     plan: &VisionProgramPlan,
     patch_rows: impl IntoIterator<Item = u64>,
 ) -> Result<CheckedGraphResources, GraphError> {
+    checked_vision_family_with_kernels(backend, load, description, plan, patch_rows)
+        .map(|(resources, _)| resources)
+}
+
+pub(crate) fn checked_vision_family_with_kernels(
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    description: &VisionDescription,
+    plan: &VisionProgramPlan,
+    patch_rows: impl IntoIterator<Item = u64>,
+) -> Result<(CheckedGraphResources, HashSet<seismic::KernelRequest>), GraphError> {
     let patch_rows = patch_rows.into_iter().collect::<Vec<_>>();
     let program = planned_program(description, load)?;
     planned_by(&program, plan)?;
-    let family = VisionFamily::of(backend, load, &program, &patch_rows)?;
-    let (storage, classes) = family.certify::<seismic::NativeGraphOutline>()?;
-    let mut resources = CheckedGraphFamilyResources::new();
-    // Each class's layout, a graph of its own; an encode runs on its own
-    // lane, never in a decode step's launch.
-    for (layout, _) in &classes {
-        resources.include_graph(layout.storage_bytes().recorded, false);
-    }
-    for (&patches, (_, constants)) in patch_rows.iter().zip(&classes) {
-        let (rows, _) = class_rows(program.registers, program.cell_rows, patches)?;
-        resources.include(
-            storage,
-            constants
-                .iter()
-                .map(|constant| constant.at_rows(rows))
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-    }
-    Ok(resources.finish()?)
+    let composition = VisionFamilyComposition::certify(backend, load, &program, &patch_rows)?;
+    Ok((composition.resources, composition.kernels))
 }
 
 /// A vision graph family: its trace key and the split it indexes (its
@@ -1173,8 +2062,6 @@ pub(crate) fn checked_vision_family_resources(
 /// classes' patch rows: what its recordings and its load's graphs alike are
 /// built of.
 struct VisionFamily {
-    key: VisionKey,
-    facts: FactSink,
     topology: VisionTopology<f64>,
     numbers: VisionNumbers<u64>,
     weights: GraphWeights<u64>,
@@ -1203,51 +2090,30 @@ impl VisionFamily {
             return Err("the vision graph patch classes are invalid or duplicated".into());
         }
         let (topology, numbers, weights) = split(backend, program, load, largest)?;
-        let mut facts = FactSink::new();
-        let key = VisionKey {
-            topology: facts.index_reals(topology.clone()),
-            numbers: facts.index(numbers.clone()),
-            weights: facts.index(weights.clone()),
-        };
-        Ok(Self { key, facts, topology, numbers, weights, patch_rows: patch_rows.to_vec() })
+        Ok(Self { topology, numbers, weights, patch_rows: patch_rows.to_vec() })
     }
 
-    /// Each class's layout and the family's storage, the largest of each
-    /// part.
-    ///
-    /// Patch-row invocations read the class's tower rows (its register rows,
-    /// then its patch rows); cell-row ones its cells. The norm's rows are its
-    /// `C` (the stem's `C` is its channels). Each class has its own layout,
-    /// so its outputs hold its own image's features rather than the largest
-    /// class's.
     fn certify<L: Certified>(
         &self,
     ) -> Result<(NativeGraphStorageBytes, Vec<(L, Vec<GraphConstant>)>), GraphError> {
-        let slice_sets = self
-            .patch_rows
-            .iter()
-            .map(|&patches| {
-                let (rows, cells) = class_rows(self.numbers.registers, self.numbers.cell_rows, patches)?;
-                Ok(vec![NativeGraphClassSlice::new()
-                    .dimension("M", [rows])
-                    .dimension("O", [rows])
-                    .scoped(<vision_norm::Entry as seismic::Entry>::NAME, "C", [rows])
-                    .scoped(CELLS, "M", [cells])
-                    .scoped(CELLS, "C", [cells])])
-            })
-            .collect::<Result<Vec<_>, GraphError>>()?;
-        let classes = [
-            ClassFact { fact: self.key.numbers.rows.position(), scope: None, dimension: "M" },
-            ClassFact { fact: self.key.numbers.cells.position(), scope: Some(CELLS), dimension: "M" },
-        ];
-        let layouts = L::traced_each(
-            &VISION_TRACES,
-            &self.key,
-            &self.facts,
-            &classes,
-            &slice_sets,
-            record_vision_graph,
-        )?;
+        let topology = constant_reals(self.topology.clone());
+        let weights = constant(self.weights.clone());
+        let mut layouts = Vec::with_capacity(self.patch_rows.len());
+        for &patches in &self.patch_rows {
+            let numbers = self.class(patches)?;
+            let (layout, mut all_constants) = L::certify_group(self.topology.backend, &[patches], |draft, _| {
+                let (draft, ports) = vision_graph_draft(
+                    draft,
+                    &topology,
+                    &topology,
+                    &numbers,
+                    &weights,
+                )?;
+                Ok((draft, ports.constants))
+            })?;
+            let constants = all_constants.pop().unwrap_or_default();
+            layouts.push((layout, constants));
+        }
         let storage = layouts
             .iter()
             .map(|(layout, _)| layout.storage_bytes())
@@ -1316,11 +2182,6 @@ pub struct NativeVisionProgram {
 }
 
 impl NativeVisionProgram {
-    /// Visit the graph constants the program binds.
-    pub(crate) fn visit_constants(&self, visit: &mut dyn FnMut(&seismic::Tensor)) {
-        self.graphs.constants.iter().for_each(visit);
-    }
-
     pub(crate) fn new(graphs: BoundVisionGraphs) -> Self {
         Self { graphs }
     }
@@ -1333,7 +2194,7 @@ impl NativeVisionProgram {
         &self,
         core: &VisionLaunchCore,
         workspace: &mut NativeGraphWorkspaceLease,
-        output: &mut Option<NativeGraphOutputLease>,
+        output: &mut NativeGraphOutputLease,
     ) -> Result<GraphOutputTensor, SubmitError> {
         let input = core.batch().input();
         let class = core.batch().class_patch_rows();
@@ -1437,9 +2298,6 @@ impl NativeVisionProgram {
             .chain(pixels.iter().copied())
             .chain(std::iter::repeat_n(0, padding * pixel_row))
             .collect::<Vec<_>>();
-        let output = output
-            .take()
-            .ok_or_else(|| invalid("vision graph output lease is absent"))?;
         Ok(prepared
             .run(
                 rows,
@@ -1510,7 +2368,6 @@ struct PreparedVisionGraph {
 }
 
 pub struct PreparedVisionGraphs {
-    device: Device,
     variants: Vec<PreparedVisionGraph>,
     family: NativeGraphFamily,
     /// Register rows ahead of each image's patch rows.
@@ -1551,9 +2408,22 @@ impl PreparedVisionGraphs {
         description: &VisionDescription,
         patch_rows: impl IntoIterator<Item = u64>,
     ) -> Result<Self, SubmitError> {
+        let _sizing = super::graph::sizing::SizingScope::enter_with_device(Some(
+            *target_device.properties(),
+        ));
         let graph_error = |error: GraphError| invalid(error.to_string());
         let patch_rows = patch_rows.into_iter().collect::<Vec<_>>();
         let program = planned_program(description, load).map_err(graph_error)?;
+        // Single-owner reservation and census via per-kind composition; the
+        // sealed full-depth plans below are checked against it as an
+        // independent witness.
+        let composition = VisionFamilyComposition::certify(
+            target_device.backend(),
+            load,
+            &program,
+            &patch_rows,
+        )
+        .map_err(graph_error)?;
         let family = VisionFamily::of(target_device.backend(), load, &program, &patch_rows)
             .map_err(graph_error)?;
         let (_, layouts) = family.certify::<NativeGraphLayout>().map_err(graph_error)?;
@@ -1561,18 +2431,12 @@ impl PreparedVisionGraphs {
         let bindings = PreparedBindings { kernels: &handles.kernels, program: &program };
         let topology = constant_reals(family.topology.clone());
         let weights = constant(family.weights.clone());
-        // What the planner charged (`checked_vision_family_resources`), of
-        // `layouts`.
-        let planned = |layouts: &mut dyn Iterator<Item = &NativeGraphLayout>| {
-            seismic::LaunchGraphs::of(
-                layouts.map(|layout| seismic::LaunchedGraph { graph: layout.storage_bytes().recorded, pinned_runs: 0, runs: 1 }),
-                Vec::new(),
-            )
-            .ok_or_else(|| invalid("vision graph census overflows"))
-        };
-        let family_graphs = planned(&mut layouts.iter())?;
         let mut variants = Vec::new();
-        for (rows, layout) in patch_rows.into_iter().zip(&layouts) {
+        for ((rows, layout), &class_storage) in patch_rows
+            .into_iter()
+            .zip(&layouts)
+            .zip(&composition.class_storage)
+        {
             if variants
                 .iter()
                 .any(|variant: &PreparedVisionGraph| variant.patch_rows == rows)
@@ -1587,10 +2451,23 @@ impl PreparedVisionGraphs {
                 &weights,
             )
             .map_err(graph_error)?;
-            let plan = graph.seal().map_err(device)?;
+            let plan = graph.seal().map_err(SubmitError::from)?;
+            let class_graphs = seismic::LaunchGraphs::of_serial([seismic::LaunchedGraph {
+                graph: class_storage.recorded,
+                pinned_runs: 0,
+                runs: 1,
+            }])
+            .ok_or_else(|| invalid("vision graph census overflows"))?;
+            let outputs = super::graph::serial_family(
+                "vision output",
+                [(false, plan.clone())],
+                &class_graphs,
+            )
+            .map_err(SubmitError::from)?;
+            super::graph::assert_storage_eq("vision output", &outputs, class_storage);
             variants.push(PreparedVisionGraph {
                 patch_rows: rows,
-                outputs: super::graph::serial_family("vision output", [(false, plan.clone())], &planned(&mut std::iter::once(layout))?).map_err(device)?,
+                outputs,
                 plan,
                 ports,
             });
@@ -1599,9 +2476,10 @@ impl PreparedVisionGraphs {
             return Err(invalid("vision graph family has no patch class"));
         }
         let plans = variants.iter().map(|variant| (false, variant.plan.clone()));
-        let family = super::graph::serial_family("vision", plans, &family_graphs).map_err(device)?;
+        let family = super::graph::serial_family("vision", plans, &composition.resources.graphs)
+            .map_err(SubmitError::from)?;
+        super::graph::assert_storage_eq("vision", &family, composition.resources.storage);
         Ok(Self {
-            device: target_device.clone(),
             variants,
             family,
             registers: program.registers,
@@ -1611,6 +2489,18 @@ impl PreparedVisionGraphs {
 
     pub fn workspace_bytes_max(&self) -> u64 {
         self.family.workspace_bytes()
+    }
+
+    /// The bytes of the distinct graph constants a binding uploads
+    /// ([`Self::bind_weights`]).
+    pub fn binding_constant_allocations(&self) -> Result<Vec<u64>, String> {
+        crate::programs::native_constants::distinct_storage_allocations(
+            self.variants.iter().flat_map(|variant| variant.ports.constants.iter()),
+        )
+    }
+
+    pub fn binding_constant_bytes(&self) -> Result<u64, String> {
+        distinct_storage_bytes(self.variants.iter().flat_map(|variant| variant.ports.constants.iter()))
     }
 
     pub fn output_bytes_max(&self) -> u64 {
@@ -1629,11 +2519,52 @@ impl PreparedVisionGraphs {
             .map(|variant| (variant.patch_rows, &variant.outputs))
     }
 
+    /// Peak per-contract claim demand of one max-class vision encode
+    /// (`VisionGraphPool` activation workspace, sync, upload region, output
+    /// arena, and incremental recorded graph memory on `device`).
+    pub fn max_runtime_slot_demand(
+        &self,
+        device: &Device,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        let mut max_demand = crate::memory::ClaimDemand::default();
+        for variant in &self.variants {
+            let family = &variant.outputs;
+            let upload_regions = crate::planning::serial_upload_regions(family.upload_bytes());
+            let footprint =
+                seismic::UploadRegionFootprint::of(&upload_regions, family.mirrors_upload())
+                    .ok_or_else(|| "vision runtime upload footprint overflows".to_owned())?;
+            let class_graphs = family
+                .graphs()
+                .held(1)
+                .ok_or_else(|| "vision runtime graph census overflows".to_owned())?;
+            let graphs = crate::planning::graph_demand(
+                device.graph_cost(),
+                device.graph_budget(),
+                class_graphs,
+            )?;
+            let device_bytes = family
+                .workspace_bytes()
+                .checked_add(family.sync_bytes())
+                .and_then(|bytes| bytes.checked_add(footprint.device))
+                .and_then(|bytes| bytes.checked_add(family.output_bytes()))
+                .and_then(|bytes| bytes.checked_add(graphs.device))
+                .ok_or_else(|| "vision runtime device demand overflows".to_owned())?;
+            let upload_bytes = footprint
+                .upload
+                .checked_add(graphs.upload)
+                .ok_or_else(|| "vision runtime upload demand overflows".to_owned())?;
+            max_demand.device = max_demand.device.max(device_bytes);
+            max_demand.upload = max_demand.upload.max(upload_bytes);
+        }
+        Ok(max_demand)
+    }
+
     pub(crate) fn bind_weights(
         self: &Rc<Self>,
+        charges: &seismic::Charges,
         resident: &ResidentVision,
     ) -> Result<BoundVisionGraphs, SubmitError> {
-        let mut uploaded = ConstantTensors::new(self.device.clone());
+        let mut uploaded = ConstantTensors::new(charges);
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let constants = variant
@@ -1647,7 +2578,7 @@ impl PreparedVisionGraphs {
                 fixed.push((port, resident.weights.get(*role).map_err(invalid)?.tensor()));
             }
             fixed.extend(constants.iter().map(|(port, tensor)| (*port, tensor)));
-            variants.push(variant.plan.bind_static(&fixed).map_err(device)?);
+            variants.push(variant.plan.bind_static(charges, &fixed).map_err(SubmitError::from)?);
         }
         Ok(BoundVisionGraphs {
             prepared: self.clone(),
@@ -1661,7 +2592,7 @@ impl PreparedVisionGraphs {
         patch_rows: u64,
         bound: &BoundNativeGraphPlan,
         slot: &mut NativeGraphFamilySlot,
-        mut output: NativeGraphOutputLease,
+        output: &mut NativeGraphOutputLease,
         uploads: VisionGraphUploads<'_>,
     ) -> Result<VisionGraphResult, SubmitError> {
         let variant = self
@@ -1671,17 +2602,19 @@ impl PreparedVisionGraphs {
             .ok_or_else(|| invalid("vision graph patch class was not prepared"))?;
         let ports = &variant.ports;
         let bindings = bound.bindings();
-        let mut active = slot.activate(&variant.plan).map_err(device)?;
-        let register_blend = ports.register_blend.as_ref();
+        let mut active = slot.activate(&variant.plan).map_err(SubmitError::from)?;
+        for (indices, coefficients) in &ports.register_blends {
+            active
+                .write_input(indices, uploads.register_indices)
+                .map_err(SubmitError::from)?;
+            active
+                .write_input(coefficients, uploads.register_coefficients)
+                .map_err(SubmitError::from)?;
+        }
         for (port, bytes) in [
             (Some(&ports.pixels), uploads.pixels),
             (Some(&ports.indices), uploads.indices),
             (Some(&ports.coefficients), uploads.coefficients),
-            (register_blend.map(|(indices, _)| indices), uploads.register_indices),
-            (
-                register_blend.map(|(_, coefficients)| coefficients),
-                uploads.register_coefficients,
-            ),
             (ports.coordinates.as_ref(), uploads.coordinates),
             (ports.window_spans.as_ref(), uploads.window_spans),
             (ports.image_spans.as_ref(), uploads.image_spans),
@@ -1689,17 +2622,16 @@ impl PreparedVisionGraphs {
             (ports.neighbors.as_ref(), uploads.neighbors),
         ] {
             if let Some(port) = port {
-                active.write_input(port, bytes).map_err(device)?;
+                active.write_input(port, bytes).map_err(SubmitError::from)?;
             }
         }
-        let outputs = output
+        let active_output = output
             .activate(&variant.plan)
             .map_err(SubmitError::Invariant)?;
-        let outputs = active
-            .attach(bindings, outputs)
-            .and_then(super::run_graph)
-            .map_err(device)?;
-        let owner = output.publish(outputs);
+        let active_output = active_output
+            .run_outputs(|outputs| active.attach(bindings, outputs).and_then(super::run_graph))
+            .map_err(SubmitError::from)?;
+        let owner = active_output.publish();
         let features = owner
             .tensor(&ports.features)
             .ok_or_else(|| invalid("vision graph omitted retained features"))?;
@@ -1784,5 +2716,293 @@ mod tests {
         assert_eq!(window(3), [0, 1, 4, 2, 3, 6, 8, 9, 12]);
         assert!(neighbors[16 * 9..].iter().all(|tap| *tap == -1));
         assert!(convolution_neighbors(&[[4, 0]], [4, 4], 3, 1).is_err());
+    }
+
+    #[test]
+    fn vision_family_composition_matches_unrolled_multi_layer_graphs() {
+        use super::{
+            VisionFamily, VisionFamilyComposition, class_rows, collapse_vision_program,
+            planned_program,
+        };
+        use crate::programs::graph::sizing::SizingOutline;
+        use crate::programs::native_constants::CheckedGraphFamilyResources;
+        use crate::{ArtifactComponent, ArtifactComponentKind, ModelLoadPlan, WeightPlan};
+        use magnitude_artifacts::ArtifactIdentity;
+        use magnitude_family_contracts::{
+            ActivationDType, CellReduction, MergerStage, PositionSampling, VisionActivation,
+            VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
+            VisionDescription, VisionFeedForward, VisionLinear, VisionMerger, VisionNorm,
+            VisionOperator, VisionPositions, VisionPreprocessing, VisionResampling, VisionResize,
+            VisionStem, VisionUp, WeightDescriptor,
+        };
+        use seismic::{BackendName, Element, NativeGraphLayout};
+        use std::collections::HashSet;
+
+        let f32 = Element::f32();
+        let stored = |name: &str, shape: &[u64]| WeightDescriptor::stored(name, shape);
+        let linear = |name: &str, outputs: u64, inputs: u64| VisionLinear {
+            weight: stored(&format!("{name}.weight"), &[outputs, inputs]),
+            bias: Some(stored(&format!("{name}.bias"), &[outputs])),
+            clamp: None,
+        };
+        let layer_norm = |name: &str, width: u64| VisionNorm::Layer {
+            weight: stored(&format!("{name}.weight"), &[width]),
+            bias: stored(&format!("{name}.bias"), &[width]),
+            epsilon: 1e-6,
+        };
+        let rms_norm = |name: &str, width: u64| VisionNorm::Rms {
+            weight: Some(stored(&format!("{name}.weight"), &[width])),
+            epsilon: 1e-6,
+        };
+        let make_block = |prefix: &str, span: VisionAttentionSpan, sandwich: bool, gated: bool| {
+            VisionBlock {
+                operator_norm: layer_norm(&format!("{prefix}.ln1"), 128),
+                operator: VisionOperator::Attention(VisionAttention {
+                    heads: 1,
+                    kv_heads: 1,
+                    width: 128,
+                    query: linear(&format!("{prefix}.q"), 128, 128),
+                    key: linear(&format!("{prefix}.k"), 128, 128),
+                    value: linear(&format!("{prefix}.v"), 128, 128),
+                    query_norm: None,
+                    key_norm: None,
+                    value_norm: None,
+                    rotary_base: Some(10000.0),
+                    scale: VisionAttentionScale::InverseSqrtWidth,
+                    span,
+                    output: linear(&format!("{prefix}.o"), 128, 128),
+                }),
+                operator_post_norm: sandwich
+                    .then(|| rms_norm(&format!("{prefix}.op_post"), 128)),
+                ls1: None,
+                feedforward_norm: layer_norm(&format!("{prefix}.ln2"), 128),
+                feedforward: VisionFeedForward {
+                    up: if gated {
+                        VisionUp::Gated {
+                            gate: linear(&format!("{prefix}.gate"), 256, 128),
+                            up: linear(&format!("{prefix}.up"), 256, 128),
+                            limit: Some(7.0),
+                        }
+                    } else {
+                        VisionUp::Plain(linear(&format!("{prefix}.up"), 256, 128))
+                    },
+                    activation: VisionActivation::GeluTanh,
+                    down: linear(&format!("{prefix}.down"), 128, 256),
+                },
+                feedforward_post_norm: sandwich
+                    .then(|| rms_norm(&format!("{prefix}.ff_post"), 128)),
+                ls2: None,
+            }
+        };
+
+        let base_preprocessing = VisionPreprocessing {
+            resize: VisionResize::PixelBounds { min_pixels: 16, max_pixels: 256 },
+            resampling: VisionResampling::Bicubic,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            channels: 3,
+            patch: 2,
+            merge: 2,
+        };
+        let base_stem = VisionStem::Patch {
+            frames: vec![
+                stored("patch.0", &[128, 3, 2, 2]),
+                stored("patch.1", &[128, 3, 2, 2]),
+            ],
+            bias: Some(stored("patch.bias", &[128])),
+            positions: Some(VisionPositions {
+                table: stored("position", &[16, 128]),
+                sampling: PositionSampling::AlignedCorners { side: 4 },
+            }),
+            norm: None,
+            registers: None,
+            register_positions: None,
+        };
+        let base_merger = VisionMerger {
+            norm: Some(layer_norm("post", 128)),
+            reduction: CellReduction::Concatenate,
+            standardize: None,
+            projection_norm: None,
+            stages: vec![
+                MergerStage {
+                    norm: None,
+                    linear: linear("mm.0", 512, 512),
+                    activation: Some(VisionActivation::GeluErf),
+                },
+                MergerStage {
+                    norm: None,
+                    linear: linear("mm.2", 128, 512),
+                    activation: None,
+                },
+            ],
+            feed_forward: None,
+            output_norm: None,
+        };
+
+        // 1. 27-layer uniform vision tower (Qwen3.5-shaped): collapses 27 -> 2 blocks.
+        let uniform_27 = VisionDescription {
+            activation_dtype: ActivationDType::BF16,
+            hidden: 128,
+            output_hidden: 128,
+            preprocessing: base_preprocessing.clone(),
+            stem: base_stem.clone(),
+            window: None,
+            blocks: (0..27)
+                .map(|i| make_block(&format!("b{i}"), VisionAttentionSpan::Full, false, false))
+                .collect(),
+            merger: base_merger.clone(),
+        };
+
+        // 2. 16-layer mixed Window + Full attention tower (Qwen2.5-VL-shaped):
+        //    collapses 16 -> 6 blocks (`[Window, Window, Full] * 2`).
+        let mixed_16 = VisionDescription {
+            activation_dtype: ActivationDType::BF16,
+            hidden: 128,
+            output_hidden: 128,
+            preprocessing: base_preprocessing.clone(),
+            stem: base_stem.clone(),
+            window: Some(4),
+            blocks: (0..16)
+                .map(|i| {
+                    let span = if (i + 1) % 4 == 0 {
+                        VisionAttentionSpan::Full
+                    } else {
+                        VisionAttentionSpan::Window
+                    };
+                    make_block(&format!("m{i}"), span, false, false)
+                })
+                .collect(),
+            merger: base_merger.clone(),
+        };
+
+        // 3. 12-layer sandwich post-norm + register rows + gated FFN with fixed bounds:
+        //    exercises row-dependent `Identity` constant, `Bound` constants, `register_blend`,
+        //    and `PostNormResidual`. Collapses 12 -> 2 blocks.
+        let sandwich_12 = VisionDescription {
+            activation_dtype: ActivationDType::BF16,
+            hidden: 128,
+            output_hidden: 128,
+            preprocessing: base_preprocessing,
+            stem: VisionStem::Patch {
+                frames: vec![stored("patch.0", &[128, 3, 2, 2])],
+                bias: None,
+                positions: Some(VisionPositions {
+                    table: stored("position", &[16, 128]),
+                    sampling: PositionSampling::CroppedSquare { side: 4 },
+                }),
+                norm: None,
+                registers: Some(stored("registers", &[3, 128])),
+                register_positions: None,
+            },
+            window: None,
+            blocks: (0..12)
+                .map(|i| make_block(&format!("s{i}"), VisionAttentionSpan::Full, true, true))
+                .collect(),
+            merger: base_merger,
+        };
+
+        let patch_rows = [4u64, 8, 16];
+        let cases = [
+            ("uniform_27", uniform_27, 2usize),
+            ("mixed_16", mixed_16, 6usize),
+            ("sandwich_12", sandwich_12, 2usize),
+        ];
+
+        for (label, description, expected_collapsed_blocks) in cases {
+            description.validate().unwrap_or_else(|e| panic!("{label}: invalid fixture: {e}"));
+            let component = ArtifactComponent {
+                kind: ArtifactComponentKind::Projector,
+                identity: ArtifactIdentity([9; 32]),
+            };
+            let weights = description
+                .weights()
+                .into_iter()
+                .map(|(role, descriptor)| {
+                    let bytes = descriptor.shape.iter().product::<u64>() * 4;
+                    WeightPlan {
+                        role,
+                        component,
+                        source: f32,
+                        upload: f32,
+                        resident: f32,
+                        shape: descriptor.shape.clone(),
+                        descriptor: descriptor.clone(),
+                        source_bytes: bytes,
+                        resident_bytes: bytes,
+                        scale: None,
+                        bound: 0,
+                        holding: crate::Holding::Whole,
+                        slice: crate::mesh::AxisSlice::Full,
+                    }
+                })
+                .collect();
+            let load = ModelLoadPlan::from_vision(weights);
+            let program = planned_program(&description, &load).unwrap();
+
+            // Verify collapsing actually reduced the block count as expected.
+            let (_, kept_blocks, _) = collapse_vision_program(&program, &load)
+                .unwrap_or_else(|| panic!("{label}: expected vision program to collapse"));
+            assert_eq!(
+                kept_blocks, expected_collapsed_blocks,
+                "{label}: collapsed block count"
+            );
+
+            let composed =
+                VisionFamilyComposition::certify(BackendName::Cpu, &load, &program, &patch_rows)
+                    .unwrap();
+
+            // Reference 1: full unrolled `SizingOutline`.
+            let full_family = VisionFamily::of(BackendName::Cpu, &load, &program, &patch_rows).unwrap();
+            let (ref_storage, ref_outlines) = full_family.certify::<SizingOutline>().unwrap();
+            let mut ref_resources = CheckedGraphFamilyResources::new();
+            let mut ref_kernels = HashSet::new();
+            for (outline, _) in &ref_outlines {
+                ref_resources.include_graph(outline.storage_bytes().recorded, false);
+                ref_kernels.extend(outline.kernels().iter().cloned());
+            }
+            for (&patches, (_, constants)) in patch_rows.iter().zip(&ref_outlines) {
+                let (rows, _) = class_rows(program.registers, program.cell_rows, patches).unwrap();
+                ref_resources.include(
+                    ref_storage,
+                    constants
+                        .iter()
+                        .map(|constant| constant.at_rows(rows))
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                );
+            }
+            let ref_resources = ref_resources.finish().unwrap();
+
+            assert_eq!(
+                composed.resources, ref_resources,
+                "{label}: VisionFamilyComposition resources must match full unrolled SizingOutline"
+            );
+            assert_eq!(
+                composed.kernels, ref_kernels,
+                "{label}: VisionFamilyComposition kernels must match full unrolled SizingOutline"
+            );
+            for (idx, (outline, _)) in ref_outlines.iter().enumerate() {
+                assert_eq!(
+                    composed.class_storage[idx],
+                    outline.storage_bytes(),
+                    "{label}: class {idx} storage must match full unrolled SizingOutline"
+                );
+            }
+
+            // Reference 2: full unrolled `NativeGraphLayout`.
+            let (layout_storage, ref_layouts) =
+                full_family.certify::<NativeGraphLayout>().unwrap();
+            assert_eq!(
+                composed.resources.storage, layout_storage,
+                "{label}: VisionFamilyComposition storage must match full unrolled NativeGraphLayout"
+            );
+            for (idx, (layout, _)) in ref_layouts.iter().enumerate() {
+                assert_eq!(
+                    composed.class_storage[idx],
+                    layout.storage_bytes(),
+                    "{label}: class {idx} storage must match full unrolled NativeGraphLayout"
+                );
+            }
+        }
     }
 }

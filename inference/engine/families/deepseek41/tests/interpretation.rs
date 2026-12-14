@@ -5,16 +5,16 @@
 //! the header's own metadata and tensor directory.
 
 use magnitude_artifacts::{
-    gguf::{self, Array, Directory, Scalar, Value},
+    gguf::{self, Array, Directory, Elements, Scalar, Value},
     ArtifactIdentity, PackageIdentity,
 };
-use magnitude_family_common::{architecture_keys, Metadata};
+use magnitude_family_common::Metadata;
 use magnitude_family_contracts::{
     Attention, BlockElement, BlockRounding, BlockScale, ExitNorm, ExitSite, ExpertSelection, FeedForwardUp, GluLimit, HeadNorm,
     HistoryReads, HistoryRows, HistorySource, HyperConnectionMixing, HyperConnectionWeights,
     InputNorm, ProjectedRows, RowProducer, RowRounding, TokenDomain,
     ImportTransform, ModelDefinition, ModelFamily, NGramGate, NGramHash, NGramInput, NGramMedia,
-    Operator, OutputForm, RowRange, ScaleCodes, OutputProjection, OutputRotary,
+    Operator, OutputForm, RowRange, ScaleCodes, ScaledActivations, OutputProjection, OutputRotary,
     QueryProjection, ResidualForm, Rotary, RouteNormalization, RoutedFfn, ScoreFunction,
     SharedExpertGate, ValueNorm, ValueSource,
 };
@@ -36,7 +36,7 @@ fn header(compressed: &[u8]) -> Directory {
     flate2::read::GzDecoder::new(compressed)
         .read_to_end(&mut header)
         .unwrap();
-    gguf::read_header(&header).unwrap()
+    gguf::read_header(header).unwrap()
 }
 
 fn identity() -> PackageIdentity {
@@ -72,7 +72,10 @@ fn number(directory: &Directory, key: &str) -> f64 {
 
 fn numbers(directory: &Directory, key: &str) -> Vec<f64> {
     match value(directory, key) {
-        Value::Array(Array::Float(values)) => values.clone(),
+        Value::Array(array) => match array.elements() {
+            Ok(Elements::Float(values)) => values.clone(),
+            other => panic!("{key} holds {other:?}"),
+        },
         other => panic!("{key} is {other:?}"),
     }
 }
@@ -109,6 +112,7 @@ fn slice_a_binds_every_layer_zero_form_from_its_header() {
                 iterations: integer(&directory, "hyper_connection.sinkhorn_iterations"),
                 epsilon: number(&directory, "hyper_connection.epsilon"),
                 norm_epsilon: epsilon,
+                input: magnitude_family_contracts::SinkhornInput::PreviousSite,
             },
         })
     );
@@ -198,6 +202,8 @@ fn check_attention(
             HistoryRows::Own(RowProducer::Projected(ProjectedRows {
                 key,
                 value,
+                key_conv: None,
+                value_conv: None,
                 key_norm,
                 value_norm,
                 domain,
@@ -255,7 +261,10 @@ fn check_attention(
         assert_eq!(rotation.amplitude, 1.0);
     }
     assert_eq!(attention.scale, (width as f64).powf(-0.5));
-    assert_eq!(attention.sinks.as_ref().unwrap().shape, [heads]);
+    assert!(matches!(
+        &attention.sinks,
+        magnitude_family_contracts::AttentionSinks::Static(sinks) if sinks.shape == [heads]
+    ));
     let OutputProjection::GroupedLowRank {
         groups: g,
         rank: r,
@@ -359,10 +368,7 @@ fn the_compressed_layers_rotary_is_yarn_at_unit_amplitude() {
         5.680529398e-07,
     ];
     let directory = slice();
-    let keys = architecture_keys(&directory, FAMILY_ID)
-        .map(|(key, _)| key)
-        .collect::<Vec<_>>();
-    let m = Metadata::new(&directory, FAMILY_ID, &keys).unwrap();
+    let m = Metadata::new(&directory, FAMILY_ID);
     let Rotary::Table {
         pairs,
         layout,
@@ -442,7 +448,7 @@ fn a_compressed_layer_without_a_source_is_invalid() {
     set(
         &mut directory,
         &ratios,
-        Value::Array(Array::Unsigned(vec![2, 0, 0, 0])),
+        Value::Array(Array::from(vec![2_u64, 0, 0, 0])),
     );
     let error = inspect(&directory).unwrap_err();
     assert!(
@@ -454,9 +460,12 @@ fn a_compressed_layer_without_a_source_is_invalid() {
 /// `deepseek41.<key>`'s nonnegative integers, of whichever integer type the
 /// header stores them in.
 fn counts(directory: &Directory, key: &str) -> Vec<u64> {
-    match value(directory, key) {
-        Value::Array(Array::Unsigned(values)) => values.clone(),
-        Value::Array(Array::Signed(values)) => values
+    let Value::Array(array) = value(directory, key) else {
+        panic!("{key} is no integer array");
+    };
+    match array.elements() {
+        Ok(Elements::Unsigned(values)) => values.clone(),
+        Ok(Elements::Signed(values)) => values
             .iter()
             .map(|value| u64::try_from(*value).unwrap_or_else(|_| panic!("{key} holds {value}")))
             .collect(),
@@ -542,6 +551,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
             tensor: "per_layer_token_embd.scale".into(),
             tile: [1, 32],
             codes: ScaleCodes::Ue8m0,
+            activations: ScaledActivations::Rounded,
         }]
     );
     let wide = streams * hidden;
@@ -558,6 +568,7 @@ fn slice_b_binds_its_engram_layer_from_its_header() {
                     tensor: "blk.1.engram_kv.scale".into(),
                     tile: [32, 32],
                     codes: ScaleCodes::Ue8m0,
+                    activations: ScaledActivations::Rounded,
                 },
                 ImportTransform::Rows(RowRange { start, rows: count }),
             ]
@@ -606,6 +617,63 @@ fn slice_b_rows_equal_the_reference_rows_of_the_r1_fixtures() {
         chunked.extend(input.hash.rows(&tokens[..split], &tokens[split..]));
         assert_eq!(chunked, rows);
     }
+}
+
+#[test]
+fn admits_output_embedding_width_engram_provenance_and_dspark_sibling_metadata() {
+    let baseline = header(SLICE_B);
+    let hidden = baseline
+        .value(&format!("{FAMILY_ID}.embedding_length"))
+        .and_then(Value::unsigned)
+        .unwrap();
+    let streams = baseline
+        .value(&format!("{FAMILY_ID}.hyper_connection.count"))
+        .and_then(Value::unsigned)
+        .unwrap();
+    let mut extended = baseline.clone();
+    set(
+        &mut extended,
+        &format!("{FAMILY_ID}.embedding_length_out"),
+        Value::Scalar(Scalar::Unsigned(hidden * streams)),
+    );
+    set(
+        &mut extended,
+        &format!("{FAMILY_ID}.engram.vocab_size"),
+        Value::Scalar(Scalar::Unsigned(129_280)),
+    );
+    set(
+        &mut extended,
+        &format!("{FAMILY_ID}.engram.compressed_vocab_size"),
+        Value::Scalar(Scalar::Unsigned(65_536)),
+    );
+    for (suffix, value) in [
+        ("dspark.block_size", Value::Scalar(Scalar::Unsigned(16))),
+        ("dspark.noise_token_id", Value::Scalar(Scalar::Unsigned(0))),
+        ("dspark.markov_rank", Value::Scalar(Scalar::Unsigned(64))),
+        ("dspark.expert_count", Value::Scalar(Scalar::Unsigned(16))),
+        ("dspark.expert_used_count", Value::Scalar(Scalar::Unsigned(2))),
+    ] {
+        set(&mut extended, &format!("{FAMILY_ID}.{suffix}"), value);
+    }
+    assert_eq!(inspect(&extended).unwrap(), inspect(&baseline).unwrap());
+
+    let mut wrong_out = baseline.clone();
+    set(
+        &mut wrong_out,
+        &format!("{FAMILY_ID}.embedding_length_out"),
+        Value::Scalar(Scalar::Unsigned(hidden * streams + 1)),
+    );
+    let err = inspect(&wrong_out).unwrap_err().to_string();
+    assert!(err.contains("deepseek41.embedding_length_out"), "{err}");
+
+    let mut unknown = baseline;
+    set(
+        &mut unknown,
+        &format!("{FAMILY_ID}.unknown_switch"),
+        Value::Scalar(Scalar::Bool(true)),
+    );
+    let err = inspect(&unknown).unwrap_err().to_string();
+    assert!(err.contains("deepseek41.unknown_switch"), "{err}");
 }
 
 fn set(directory: &mut Directory, name: &str, value: Value) {

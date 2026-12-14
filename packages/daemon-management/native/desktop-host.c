@@ -14,6 +14,7 @@ void magnitude_register_windows_pipes(napi_env env, napi_value exports);
 void magnitude_register_windows_jobs(napi_env env, napi_value exports);
 void magnitude_register_windows_observers(napi_env env, napi_value exports);
 void magnitude_register_windows_updates(napi_env env, napi_value exports);
+void magnitude_register_windows_proxy(napi_env env, napi_value exports);
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -26,7 +27,6 @@ void magnitude_register_windows_updates(napi_env env, napi_value exports);
 
 
 void magnitude_register_application_memory(napi_env env, napi_value exports);
-void magnitude_register_machine_identity(napi_env env, napi_value exports);
 #ifdef __APPLE__
 void magnitude_register_mac_updates(napi_env env, napi_value exports);
 void magnitude_register_mac_update_filesystem(napi_env env, napi_value exports);
@@ -331,7 +331,9 @@ static napi_value guard(napi_env env, napi_callback_info info) {
   if (napi_get_cb_info(env, info, &argc, &arg, NULL, NULL) != napi_ok || argc != 1 ||
       napi_get_value_int32(env, arg, &descriptor) != napi_ok || descriptor != 0)
     return failure(env, "Invalid Windows ownership admission");
-  if (guarded) return failure(env, "Parent ownership already validated");
+  /* A kill-on-close job without breakaway cannot be left, so a later admission in the same process
+     (a serve resuming after the desktop, or restarting in place) needs no new validation. */
+  if (guarded) { napi_get_undefined(env, &result); return result; }
   if (magnitude_owned_validate_current() != ERROR_SUCCESS)
     return failure(env, "Windows child requires a containing kill-on-close job without breakaway");
   guarded = 1;
@@ -502,9 +504,9 @@ static napi_value init(napi_env env, napi_value exports) {
   magnitude_register_windows_jobs(env, exports);
   magnitude_register_windows_observers(env, exports);
   magnitude_register_windows_updates(env, exports);
+  magnitude_register_windows_proxy(env, exports);
   #endif
   magnitude_register_application_memory(env, exports);
-  magnitude_register_machine_identity(env, exports);
   #ifdef __APPLE__
   magnitude_register_mac_updates(env, exports);
   magnitude_register_mac_update_filesystem(env, exports);

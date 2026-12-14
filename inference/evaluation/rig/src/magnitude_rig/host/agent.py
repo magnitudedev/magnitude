@@ -10,9 +10,9 @@ versions never replace one another's, and a runner records the agent it runs (`r
     agent.py start   --root R --run ID   (prints {"staging"}; then the plan on stdin; prints
                                           {"agent", "pid"}; or, once started, {"started"})
     agent.py follow  --root R --run ID --after SEQ
-    agent.py stop    --root R --run ID
-    agent.py fetched --root R --run ID
-    agent.py status  --root R [--source KEY ...]
+    agent.py stop    --root R --run ID [--queued]
+    agent.py fetched --root R --run ID [--wait]
+    agent.py status  --root R [--ahead-of ID] [--env JSON] [--source KEY ...]
     agent.py install --from S --to D
 
 A hold is what a phase of a run needs from the host. Kinds, and which conflict:
@@ -87,13 +87,15 @@ in `logs/<phase>.log`:
                                               shares a checkout its tree is installed in;
                                               `tests` writes the test executables the
                                               build's cargo steps produced to PATH first
-                                              (`[[executable, manifest], ...]`)
-    {"op": "built", "side": S, "release": R,  record the units the build's cargo steps
-     "provenance": P}                         reference, trim the checkout's target to what
-                                              its kept builds reference, record its bytes
-                                              and the build's seconds by its warmth;
-                                              complete the build's output (the executables
-                                              build provenance record P kept) and, with R,
+                                              (`{"tests": [[executable, manifest, target,
+                                              kind], ...], "build_scripts": {out_dir:
+                                              script or null}}`)
+    {"op": "built", "side": S, "release": R,  complete the build's output (the executables
+     "provenance": P}                         build provenance record P kept); record the
+                                              units the build's cargo steps reference, trim
+                                              the checkout's target to what its kept builds
+                                              reference, record its bytes and the build's
+                                              seconds by its warmth; with R,
                                               release the checkout (without it, a job of
                                               the side reads it: held until the run ends);
                                               then keep the rig's checkouts within its
@@ -119,7 +121,8 @@ which streams every line, minutes behind a run long ended. A step whose output i
 
 The run ends after its last operation, at the first failure, or on `stop`: the runner kills
 its command's whole process group, withdraws its entries, writes `ended.json` (each job's
-exit code, each phase's seconds, the failure if any) and the `ended` event, and exits.
+exit code, each phase's seconds, the failure if any, `moved` in it when `stop --queued` ended
+the run) and the `ended` event, and exits.
 `follow` prints the events after a sequence number until `ended` (output only as it is written
 from then on: each phase's log keeps what came before), so a caller that loses its connection
 follows again from the last event it saw; `fetched` removes the directory of an ended run once
@@ -157,8 +160,9 @@ link keeps the bytes it was made of); the build's environment (`venv`) is synced
 build itself, without editable installs, so it names no checkout. When the build ends, the
 output gets every executable of the target's profile and example directories and every test
 executable the build's cargo steps produced, linked at their paths under its `target`, and the
-list of those test executables with their packages' directories in its `src` (`TESTS`), and is
-complete (`OUTPUT_DONE`): a run of the same tree and build that finds it complete reuses it.
+list of those test executables with their packages' directories and their ledger keys
+(`binary_key`) in its `src` (`TESTS`), and is complete (`OUTPUT_DONE`): a run of the same tree
+and build that finds it complete reuses it.
 Its `src` and `target` are each made aside and moved in under the guard, so the first run to
 finish one gives it and an output is never completed from parts; one no live run holds that
 is not complete was left by a run that died making it, and is discarded before it is held.
@@ -171,8 +175,8 @@ holds (one whose run died).
 
 A target keeps what its builds reference and nothing else. The runner carries out each cargo
 build step with cargo's JSON messages, showing each diagnostic as the step's own format would
-and collecting every unit the step references, fresh or built (its artifacts and its build
-scripts' output directories). After the build, `built` keeps that set as B's in the checkout (`references`, the latest `BUILDS_KEPT` builds), and removes from the target's
+and collecting every unit the step references, fresh or built (its artifacts, an uplifted one by
+its unit's hashed entry, and its build scripts' output directories). After the build, `built` keeps that set as B's in the checkout (`references`, the latest `BUILDS_KEPT` builds), and removes from the target's
 `deps`, `build` and `examples` directories every hashed artifact no kept build references; a
 unit removed that a later build needs is one cargo rebuilds (its outputs are missing), so
 trimming never makes a build wrong. A checkout therefore holds the units of the builds it
@@ -258,16 +262,21 @@ from __future__ import annotations
 import argparse
 import errno
 import filecmp
+import glob
 import json
 import os
+import platform
 import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import traceback
 from datetime import datetime, timezone
 
 POLL_SECONDS = 0.5
@@ -289,6 +298,8 @@ LINE_HEAD, LINE_TAIL = 1 << 20, 1 << 10
 # that left the group (a session of its own) holds it, and it is no longer waited for.
 OUTPUT_GRACE_SECONDS = 10.0
 _WINDOWS = os.name == "nt"
+# The signal `stop --queued` sends a runner: it ends recording that it was stopped to move (`Moved`).
+MOVE_SIGNAL = "SIGUSR2"
 # This agent's module in the deployed host package.
 MODULE = "magnitude_rig.host.agent"
 # A timed measurement shares its host with nothing that loads it: another run's build, device
@@ -320,13 +331,29 @@ RUNNER_LOG = "runner.log"
 # anything (nor while one waits on it), so waits across protocols form no cycle: no run holding
 # a checkout waits for the device behind a run of another protocol that, holding its own
 # checkout, waits for that one.
-PROTOCOL = 7
+PROTOCOL = 8
 # The kinds a session claims rather than requests: a checkout, while it builds there (or its jobs
 # read it), and a build output, while its jobs read it.
 CLAIMED = ("checkout:", "output:")
 # In `<root>/outputs/<tree>-<build>/`: a build's output (`Runner.materialize`), complete once
 # `OUTPUT_DONE` is there, kept while a live run holds it.
-OUTPUTS, OUTPUT_DONE, TESTS = "outputs", "complete", "tests.json"
+OUTPUTS, OUTPUT_DONE, OUTPUT_PROVENANCE, TESTS = "outputs", "complete", "provenance.json", "tests.json"
+# Cargo's target kinds whose test executable is named by `--<kind> NAME`; every other kind (lib,
+# rlib, proc-macro, cdylib...) is the package's library, `--lib`.
+NAMED_KINDS = ("bin", "test", "bench", "example")
+
+
+def target_kind(kinds: list) -> str:
+    """The kind of a cargo target (its `kind` list, as cargo's messages and metadata give it):
+    one of `NAMED_KINDS`, or `lib`."""
+    return next((kind for kind in kinds if kind in NAMED_KINDS), "lib")
+
+
+def binary_key(package: str, kind: str, name: str) -> str:
+    """A test executable's name across builds: its package's directory in the workspace, its
+    target kind and its target name (`engine/kernels:test:routed`), the ledger's key
+    (`ledger.py`)."""
+    return "%s:%s:%s" % (package, kind, name)
 # In a checkout: the key of the source last installed into it, and the tree it holds once installed.
 SOURCE, TREE = "source", "tree"
 # In a checkout: for each build (`engine.build_key`) it keeps, the units its latest build
@@ -343,12 +370,14 @@ SHARE = 0.4
 HASHED = re.compile(r"-([0-9a-f]{16})(?:\.|$)")
 # The target directories of a profile whose entries are units' artifacts (`trim`).
 UNIT_DIRECTORIES = ("deps", "build", "examples")
+# The unit directories holding the entry of a root unit cargo uplifts (`units_of`).
+UPLIFTED_FROM = ("deps", "examples")
 # In `REFERENCES`: the units a checkout held before it first recorded a build's, kept as the
 # oldest build's until `BUILDS_KEPT` builds of any kind have been recorded since (`left`, the
 # count still to come).
 UNRECORDED = "unrecorded"
 # The cargo commands whose units a build keeps (`Runner._units`).
-CARGO_BUILDS = ("build", "check", "test", "bench", "rustc")
+CARGO_BUILDS = ("build", "check", "clippy", "test", "bench", "rustc")
 # How warm a claimed checkout's target is for the run's source, so how long its build takes:
 # last installed from that source, from another source (rebuilds what differs), or built from
 # nothing (a new checkout).
@@ -357,15 +386,178 @@ WARMTH = (SAME, OTHER, COLD) = (0, 1, 2)
 # checkout yet owes, and what an entry of another version, which records no price, does.
 BUILD_PRIOR_SECONDS = 1200
 # The latest builds of each build kept with its measurements.
-BUILDS_KEPT = 8
+BUILDS_KEPT = 3
 # In a checkout: the commit it last built.
 COMMIT = "commit"
+GiB = 1 << 30
+_HARDWARE: tuple[int | None, int | None] | None = None
+
+
+def _linux_cgroup_limits() -> tuple[int | None, int | None]:
+    """Return `(memory_limit_bytes, cpu_limit_cores)` from Linux cgroup v2/v1 if bounded."""
+    mem_limit: int | None = None
+    cpu_limit: float | None = None
+    try:
+        with open("/proc/self/cgroup") as stream:
+            lines = stream.read().splitlines()
+    except OSError:
+        return None, None
+    mount = "/sys/fs/cgroup"
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, controllers, path = parts
+        rel = path.lstrip("/")
+        if controllers == "":  # cgroup v2
+            cur = os.path.join(mount, rel) if rel else mount
+            while True:
+                try:
+                    with open(os.path.join(cur, "cpu.max")) as f:
+                        q, p = f.read().split()
+                        if q != "max":
+                            val = int(q) / int(p)
+                            cpu_limit = val if cpu_limit is None else min(cpu_limit, val)
+                except (OSError, ValueError, ZeroDivisionError):
+                    pass
+                try:
+                    with open(os.path.join(cur, "memory.max")) as f:
+                        raw = f.read().strip()
+                        if raw != "max":
+                            val_m = int(raw)
+                            mem_limit = val_m if mem_limit is None else min(mem_limit, val_m)
+                except (OSError, ValueError):
+                    pass
+                if os.path.abspath(cur) == os.path.abspath(mount):
+                    break
+                cur = os.path.dirname(cur)
+        else:
+            ctrl_set = set(controllers.split(","))
+            if "cpu" in ctrl_set:
+                for sub in ("cpu,cpuacct", "cpu"):
+                    root_c = os.path.join(mount, sub)
+                    if not os.path.isdir(root_c):
+                        continue
+                    cur = os.path.join(root_c, rel) if rel else root_c
+                    while True:
+                        try:
+                            with open(os.path.join(cur, "cpu.cfs_quota_us")) as fq, \
+                                 open(os.path.join(cur, "cpu.cfs_period_us")) as fp:
+                                q, p = int(fq.read().strip()), int(fp.read().strip())
+                                if q > 0 and p > 0:
+                                    val = q / p
+                                    cpu_limit = val if cpu_limit is None else min(cpu_limit, val)
+                        except (OSError, ValueError, ZeroDivisionError):
+                            pass
+                        if os.path.abspath(cur) == os.path.abspath(root_c):
+                            break
+                        cur = os.path.dirname(cur)
+            if "memory" in ctrl_set:
+                root_m = os.path.join(mount, "memory")
+                if os.path.isdir(root_m):
+                    cur = os.path.join(root_m, rel) if rel else root_m
+                    while True:
+                        try:
+                            with open(os.path.join(cur, "memory.limit_in_bytes")) as fm:
+                                val_m = int(fm.read().strip())
+                                if 0 < val_m < (1 << 60):
+                                    mem_limit = val_m if mem_limit is None else min(mem_limit, val_m)
+                        except (OSError, ValueError):
+                            pass
+                        if os.path.abspath(cur) == os.path.abspath(root_m):
+                            break
+                        cur = os.path.dirname(cur)
+    return mem_limit, (max(1, int(cpu_limit)) if cpu_limit is not None else None)
+
+
+def _host_hardware() -> tuple[int | None, int | None]:
+    """Probe `(memory_bytes, cpu_cores_physical)` on the local host using stdlib only,
+    respecting Linux CPU affinity (`os.sched_getaffinity`) and cgroup CPU/RAM limits."""
+    global _HARDWARE
+    if _HARDWARE is not None:
+        return _HARDWARE
+    mem_bytes: int | None = None
+    phys_cores: int | None = None
+    try:
+        if sys.platform == "darwin":
+            mem_bytes = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=5).strip())
+            phys_cores = int(subprocess.check_output(["sysctl", "-n", "hw.physicalcpu"], text=True, timeout=5).strip())
+        elif sys.platform.startswith("linux"):
+            with open("/proc/meminfo") as stream:
+                for line in stream:
+                    if line.startswith("MemTotal:"):
+                        mem_bytes = int(line.split()[1]) * 1024
+                        break
+            allowed_cpus = None
+            if hasattr(os, "sched_getaffinity"):
+                try:
+                    allowed_cpus = os.sched_getaffinity(0)
+                except OSError:
+                    allowed_cpus = None
+            cores = set()
+            for topo in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology"):
+                cpu_dir = os.path.basename(os.path.dirname(topo))
+                if allowed_cpus is not None and cpu_dir.startswith("cpu"):
+                    try:
+                        if int(cpu_dir[3:]) not in allowed_cpus:
+                            continue
+                    except ValueError:
+                        continue
+                try:
+                    with open(os.path.join(topo, "physical_package_id")) as f1, \
+                         open(os.path.join(topo, "core_id")) as f2:
+                        cores.add((f1.read().strip(), f2.read().strip()))
+                except OSError:
+                    pass
+            if cores:
+                phys_cores = len(cores)
+            elif allowed_cpus is not None and len(allowed_cpus) > 0:
+                phys_cores = len(allowed_cpus)
+            else:
+                phys_cores = os.cpu_count()
+            cg_mem, cg_cpu = _linux_cgroup_limits()
+            if cg_mem is not None:
+                mem_bytes = min(mem_bytes, cg_mem) if mem_bytes is not None else cg_mem
+            if cg_cpu is not None:
+                phys_cores = min(phys_cores, cg_cpu) if phys_cores is not None else cg_cpu
+        else:
+            phys_cores = os.cpu_count()
+    except Exception:
+        if phys_cores is None:
+            phys_cores = os.cpu_count()
+    _HARDWARE = (mem_bytes, phys_cores)
+    return _HARDWARE
+
+
+def max_builds(memory_bytes: int | None, cpu_cores_physical: int | None, *, builds: bool = True) -> int:
+    """Hardware-derived concurrent build admission cap:
+    `min(max(1, (ram - 16GiB) // 24GiB), max(1, phys_cores // 16))`, or 0 when `builds` is False."""
+    if not builds:
+        return 0
+    if memory_bytes is None or cpu_cores_physical is None:
+        return 1
+    ram_slots = max(1, int((memory_bytes - 16 * GiB) // (24 * GiB)))
+    cpu_slots = max(1, int(cpu_cores_physical) // 16)
+    return min(ram_slots, cpu_slots)
+
+
+def cargo_build_jobs(cpu_cores_physical: int | None, limit: int) -> int:
+    """Per-build `CARGO_BUILD_JOBS` cap: `max(1, phys_cores // max_builds)`."""
+    if cpu_cores_physical is None or limit <= 0:
+        return 1
+    return max(1, int(cpu_cores_physical) // limit)
 
 
 def conflicts(a: str, b: str) -> bool:
     if a.startswith(CLAIMED) or b.startswith(CLAIMED):
         return False  # claimed, never requested: the claim takes only a checkout no one holds
     return (a, b) in CONFLICTS or (b, a) in CONFLICTS
+
+
+def comes_before(entry: dict, mine: str) -> bool:
+    """Whether live entry `entry` comes before the waiting request entered as `mine` (its name) in
+    the order holds are granted: held, wherever it was entered, or entered before it."""
+    return entry["state"] == "held" or entry["entry"] < mine
 
 
 class FileLock:
@@ -414,11 +606,14 @@ def _now() -> str:
 class Rig:
     """The host's rig directory: entries and the guard serializing every change to them."""
 
-    def __init__(self, root: str):
+    def __init__(self, root: str, *, max_builds_limit: int | None = None, cpu_cores_physical: int | None = None):
         self.root = root
         self.directory = os.path.join(root, "rig")
         self.entries = os.path.join(self.directory, "entries")
         os.makedirs(self.entries, exist_ok=True)
+        mem_bytes, probed_cores = _host_hardware()
+        self.cpu_cores_physical = probed_cores if cpu_cores_physical is None else cpu_cores_physical
+        self.max_builds = max_builds(mem_bytes, self.cpu_cores_physical) if max_builds_limit is None else max_builds_limit
 
     def guarded(self, action):
         guard = FileLock(os.path.join(self.directory, "guard.lock"))
@@ -693,21 +888,21 @@ class Session:
         self.rig.guarded(take)
 
     def end_outputs(self) -> list:
-        """Release every output the session holds and remove each no other live run holds: moved
-        aside under the guard, removed outside it. The outputs removed."""
+        """Release every output the session holds and remove each no other live run holds:
+        withdrawal and move-aside happen in one guarded transaction, removal outside the guard.
+        The outputs removed."""
         trash = os.path.join(self.rig.directory, TRASH)
         removed = []
         for kind in [kind for kind in self.entries if kind.startswith("output:")]:
-            self.release(kind)
             key = kind.split(":", 1)[1]
 
-            def unheld():
+            def release_and_discard():
+                self._withdraw(kind)
                 if kind in {e["kind"] for e in self.rig.live()}:
                     return False
-                _discard_output(self.rig.root, trash, key)
-                return True
+                return _discard_output(self.rig.root, trash, key)
 
-            if self.rig.guarded(unheld):
+            if self.rig.guarded(release_and_discard):
                 removed.append(key)
         for name in _directories(trash):
             _remove_tree(os.path.join(trash, name))
@@ -731,22 +926,23 @@ class Session:
 
         def judge():
             mine = os.path.basename(self.entries[kind][0])
-            ahead = True
-            blockers = []
-            for entry in self.rig.live():
-                if entry["entry"] == mine:
-                    ahead = False
-                    continue
-                if entry["run"] == self.info["run"]:
-                    continue
-                if entry.get("protocol") != PROTOCOL:
-                    continue  # a run of another protocol that came after this one waits on it
-                if not conflicts(entry["kind"], kind):
-                    continue
-                if entry["state"] == "held" or ahead:
-                    blockers.append(entry)
+            live = self.rig.live()
+            # A run of another protocol that came after this one waits on it.
+            blockers = [entry for entry in live
+                        if entry["run"] != self.info["run"] and entry.get("protocol") == PROTOCOL
+                        and conflicts(entry["kind"], kind) and comes_before(entry, mine)]
             if blockers:
                 return blockers
+            if kind == "build":
+                limit = self.rig.max_builds
+                if limit <= 0:
+                    return [{"kind": "build", "who": "host disables builds (max_builds=0)",
+                             "run": None, "state": "held"}]
+                ahead_builds = [entry for entry in live
+                                if entry["run"] != self.info["run"] and entry.get("protocol") == PROTOCOL
+                                and entry["kind"] == "build" and comes_before(entry, mine)]
+                if len(ahead_builds) >= limit:
+                    return ahead_builds
             if kind in DEVICE_KINDS and self.device is None:
                 device = FileLock(os.path.join(self.rig.root, "lock"))
                 if not device.try_acquire():
@@ -761,24 +957,24 @@ class Session:
 
         return self.rig.guarded(judge)
 
-    def release(self, kind: str) -> None:
-        def withdraw():
-            entry = self.entries.pop(kind, None)
-            if entry is None:
-                return
-            path, lock = entry
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
-            lock.close()
-            self.held.discard(kind)
-            self._account()
-            if self.device is not None and not self.held.intersection(DEVICE_KINDS):
-                self.device.close()
-                self.device = None
+    def _withdraw(self, kind: str) -> None:
+        entry = self.entries.pop(kind, None)
+        if entry is None:
+            return
+        path, lock = entry
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        lock.close()
+        self.held.discard(kind)
+        self._account()
+        if self.device is not None and not self.held.intersection(DEVICE_KINDS):
+            self.device.close()
+            self.device = None
 
-        self.rig.guarded(withdraw)
+    def release(self, kind: str) -> None:
+        self.rig.guarded(lambda: self._withdraw(kind))
 
     def release_all(self) -> None:
         for kind in list(self.entries):
@@ -786,17 +982,22 @@ class Session:
 
     def evict(self, keep: str) -> dict:
         base = os.path.join(self.rig.root, "checkouts")
+        trash = os.path.join(self.rig.directory, TRASH)
         # Each building checkout's bytes, measured outside the guard as `built` measures them
         # (a large target takes seconds, and every hold and status waits on the guard); under
         # it, only which checkouts are held is read again, and one held meanwhile is measured.
+        # Evicted directories are moved into `trash` under the guard and removed outside it,
+        # re-checking `room_free` after each removal so `guard.lock` is never held across rmtree.
         sizes = {}
+        removed = []
+        before = room_free(self.rig.root)
 
-        def act():
+        def step():
             live = self.rig.live()
             held = held_checkouts(live)
             if (held | {keep}) - set(sizes):
-                return None
-            before = shutil.disk_usage(self.rig.root).free
+                return ("measure", None)
+            free = room_free(self.rig.root)
             fallback = largest(self.rig.directory)
             entries = checkout_entries(live)
 
@@ -814,23 +1015,32 @@ class Session:
             building = {key for key, runs in holders.items() if key not in mine and not runs <= later}
             others = {key: runs for key, runs in holders.items() if key in building and not runs & later}
             needed = sum(growth(key) for key in mine | building)
-            removed = _remove_least_recent(self.rig.root, live, keep, needed)
-            return {
+            if free < needed:
+                moved = _move_least_recent(self.rig.root, live, trash, {keep})
+                if moved is not None:
+                    return ("moved", moved)
+            return ("done", {
                 "removed": removed,
-                "free_bytes": shutil.disk_usage(self.rig.root).free,
-                "freed_bytes": shutil.disk_usage(self.rig.root).free - before,
+                "free_bytes": free,
+                "freed_bytes": free - before,
                 "needed_bytes": needed,
                 "own_bytes": sum(growth(key) for key in own),
                 "releasable_bytes": sum(sizes[key] for key in others),
                 "releasing": sorted(set().union(*others.values())),
-            }
+            })
 
+        for name in _directories(trash):
+            _remove_tree(os.path.join(trash, name))
         while True:
             for key in (self.rig.guarded(lambda: held_checkouts(self.rig.live())) | {keep}) - set(sizes):
                 sizes[key] = checkout_bytes(os.path.join(base, key))
-            evicted = self.rig.guarded(act)
-            if evicted is not None:
-                return evicted
+            status, payload = self.rig.guarded(step)
+            if status == "done":
+                return payload
+            if status == "moved":
+                kind, name, aside = payload
+                _remove_tree(aside)
+                removed.append("%s/%s" % (kind, name))
 
     def reclaim(self) -> dict:
         """After a build: remove the checkouts no live run holds, least recently used first,
@@ -852,26 +1062,43 @@ class Session:
             return found
 
         removed += ["%s/%s" % (OUTPUTS, key) for key in self.rig.guarded(outputs)]
+        max_checkouts = self.rig.max_builds + 1
+
+        def evict_one():
+            live = self.rig.live()
+            current = _directories(base)
+            # Re-evaluate both total bytes and checkout count under the guard so concurrent
+            # reclaimers cannot race and discard warm checkouts past `max_checkouts`.
+            total_bytes = sum(
+                sizes[name] if name in sizes else _held_bytes(os.path.join(base, name))
+                for name in current
+            )
+            if total_bytes <= budget and len(current) <= max_checkouts:
+                return None
+            return _move_least_recent(root, live, trash, checkouts_only=True)
+
         while True:
             for name in _directories(trash):  # moved aside, by this reclaim or one that did not finish
                 _remove_tree(os.path.join(trash, name))
-            if sum(sizes.values()) <= budget:
-                break
-            moved = self.rig.guarded(lambda: _move_least_recent(root, self.rig.live(), trash))
+            moved = self.rig.guarded(evict_one)
             if moved is None:
                 break
-            name, aside = moved
+            _, name, aside = moved
             # One made since `sizes` was taken is measured where it was moved.
             freed += sizes.pop(name) if name in sizes else checkout_bytes(aside)
             removed.append("checkouts/" + name)
         return {"removed": removed, "freed_bytes": freed}
 
 
-def _discard_output(root: str, trash: str, key: str) -> None:
-    """Move build output `key` into `trash`, removed from there outside the guard. Call guarded."""
+def _discard_output(root: str, trash: str, key: str) -> bool:
+    """Move build output `key` into `trash`, removed from there outside the guard. Call guarded.
+    Returns whether the output directory existed and was moved."""
+    source = os.path.join(root, OUTPUTS, key)
+    if not os.path.exists(source):
+        return False
     os.makedirs(trash, exist_ok=True)
-    os.rename(os.path.join(root, OUTPUTS, key),
-              os.path.join(trash, "output-%s-%d-%d" % (key, os.getpid(), time.time_ns())))
+    os.rename(source, os.path.join(trash, "output-%s-%d-%d" % (key, os.getpid(), time.time_ns())))
+    return True
 
 
 def _link_tree(origin: str, destination: str) -> None:
@@ -908,14 +1135,16 @@ def _remove_tree(path: str) -> None:
     shutil.rmtree(path, **({"onexc": gone} if sys.version_info >= (3, 12) else {"onerror": gone}))
 
 
-def _least_recent(root: str, live: list, keep) -> list:
-    """The checkouts no live run holds (but `keep`) and the directories of gone runs, never an
-    ended one not yet fetched, least recently used first: each as `(kind, name)`. Call guarded."""
+def _least_recent(root: str, live: list, keep: set) -> list:
+    """What a run whose checkouts are `keep` may evict, the one owner of it (its eviction,
+    `_move_least_recent`, and the room placement counts it to find, `room`): the checkouts
+    no live run holds, but its own, and the directories of gone runs, never an ended one not
+    yet fetched, least recently used first: each as `(kind, name)`. Call guarded."""
     base, runs = os.path.join(root, "checkouts"), os.path.join(root, "runs")
     held, running = held_checkouts(live), {e["run"] for e in live}
     candidates = [
         (_mtime(os.path.join(base, key, "used")), "checkouts", key)
-        for key in _directories(base) if key not in held and key != keep
+        for key in _directories(base) if key not in held and key not in keep
     ] + [
         (_mtime(os.path.join(runs, run)), "runs", run)
         for run in _directories(runs) if run not in running
@@ -937,27 +1166,16 @@ def _unheld_outputs(root: str, live: list) -> list:
     return [key for key in _directories(os.path.join(root, OUTPUTS)) if key not in held]
 
 
-def _remove_least_recent(root: str, live: list, keep, wanted: float) -> list:
-    """Remove the least recently used of `_least_recent` until the volume has `wanted` bytes
-    free: the paths removed, relative to the root. Call guarded."""
-    removed = []
-    for kind, name in _least_recent(root, live, keep):
-        if shutil.disk_usage(root).free >= wanted:
-            break
-        _remove_tree(os.path.join(root, kind, name))
-        removed.append("%s/%s" % (kind, name))
-    return removed
-
-
-def _move_least_recent(root: str, live: list, trash: str):
-    """Move the least recently used checkout no live run holds into `trash` (no run takes it
-    from there): its name and where it was moved, or None when there is none. Call guarded."""
-    for kind, name in _least_recent(root, live, None):
-        if kind == "checkouts":
-            os.makedirs(trash, exist_ok=True)
-            aside = os.path.join(trash, "%s-%d-%d" % (name, os.getpid(), time.time_ns()))
-            os.rename(os.path.join(root, kind, name), aside)
-            return name, aside
+def _move_least_recent(root: str, live: list, trash: str, keep: set | None = None, *, checkouts_only: bool = False):
+    """Move the least recently used evictable entry (`_least_recent`) into `trash` (no run takes
+    it from there): `(kind, name, aside)`, or None when there is none. Call guarded."""
+    for kind, name in _least_recent(root, live, keep or set()):
+        if checkouts_only and kind != "checkouts":
+            continue
+        os.makedirs(trash, exist_ok=True)
+        aside = os.path.join(trash, "%s-%s-%d-%d" % (kind, name, os.getpid(), time.time_ns()))
+        os.rename(os.path.join(root, kind, name), aside)
+        return kind, name, aside
     return None
 
 
@@ -994,9 +1212,12 @@ def shareable(live: list, own: set, tree: str, build: str):
     return None
 
 
+def _names(directory: str) -> list:
+    return os.listdir(directory) if os.path.isdir(directory) else []
+
+
 def _directories(base: str) -> list:
-    names = os.listdir(base) if os.path.isdir(base) else []
-    return [name for name in names if os.path.isdir(os.path.join(base, name))]
+    return [name for name in _names(base) if os.path.isdir(os.path.join(base, name))]
 
 
 def _waited(rig: Rig, run: str) -> dict:
@@ -1117,19 +1338,38 @@ def _references(checkout: str) -> dict:
 
 def units_of(target: str, paths) -> set:
     """The units of `target` the artifact paths `paths` name: `<profile>/<dir>/<hash>` for each
-    under a profile's unit directory (`UNIT_DIRECTORIES`) whose entry there is hashed; paths
-    elsewhere (a profile's own outputs, another target) name none."""
+    under a profile's unit directory (`UNIT_DIRECTORIES`) whose entry there is hashed, and for
+    each artifact of a root unit cargo uplifted (an executable or library it put unhashed in
+    its profile or `examples/`, a hard link or a copy of the unit's own entry, and the only
+    path it reports for it), the unit of each hashed entry of that name with its contents;
+    paths elsewhere (another target, a profile's own output no unit's entry matches) name
+    none. Cargo's symlink of an uplifted executable's debug bundle names no more than the
+    executable."""
     units = set()
+    listed = {}  # profile, relative to `target` -> the (directory, name) of each entry it may uplift
     for path in paths:
         parts = os.path.relpath(path, target).split(os.sep)
         if parts[0] == os.pardir:
             continue
-        for index, part in enumerate(parts[:-1]):
-            if part in UNIT_DIRECTORIES:
-                found = HASHED.search(parts[index + 1])
-                if found:
-                    units.add("/".join(parts[:index + 1] + [found.group(1)]))
-                break
+        under = next((index for index, part in enumerate(parts[:-1]) if part in UNIT_DIRECTORIES), None)
+        found = HASHED.search(parts[under + 1]) if under is not None else None
+        if found:
+            units.add("/".join(parts[:under + 1] + [found.group(1)]))
+            continue
+        profile = parts[:-2] if len(parts) > 2 and parts[-2] in UNIT_DIRECTORIES else parts[:-1]
+        if not profile or not stat.S_ISREG(os.lstat(path).st_mode):  # cargo reports what its step produced
+            continue
+        relative = "/".join(profile)
+        if relative not in listed:
+            listed[relative] = [(directory, name) for directory in UPLIFTED_FROM
+                                for name in _names(os.path.join(target, *profile, directory))]
+        stem, dot, suffix = parts[-1].partition(".")  # its unit's entry: `<crate name>-<hash>`, then the suffix
+        entry = re.compile("%s-([0-9a-f]{16})%s\\Z" % ("[-_]".join(re.escape(word) for word in re.split("[-_]", stem)),
+                                                       re.escape(dot + suffix)))
+        for directory, name in listed[relative]:
+            found = entry.match(name)
+            if found and filecmp.cmp(path, os.path.join(target, *profile, directory, name), shallow=False):
+                units.add("%s/%s/%s" % (relative, directory, found.group(1)))
     return units
 
 
@@ -1153,10 +1393,24 @@ def present_units(target: str) -> set:
             for name in os.listdir(os.path.join(target, *relative.split("/"))) if (found := HASHED.search(name))}
 
 
+def _incremental_directories(target: str) -> list:
+    """Each profile's `incremental` directory (`<profile>/incremental` and `<triple>/<profile>/incremental`)."""
+    found = []
+    for first in _directories(target):
+        for second in _directories(os.path.join(target, first)):
+            if second == "incremental":
+                found.append(os.path.join(target, first, second))
+                continue
+            inc = os.path.join(target, first, second, "incremental")
+            if os.path.isdir(inc):
+                found.append(inc)
+    return found
+
+
 def trim(target: str, kept: dict) -> dict:
     """Remove from `target` every hashed entry of a unit directory that no build of `kept`
-    (`_references`) references, never its incremental directories (see the module
-    documentation): the bytes and the entries removed."""
+    (`_references`) references, plus any stale `incremental/` directories (builds run with
+    `CARGO_INCREMENTAL=0`): the bytes and the entries removed."""
     units = {unit for build in kept.values() for unit in build["units"]}
     freed = entries = 0
     for relative in _unit_directories(target):
@@ -1169,6 +1423,10 @@ def trim(target: str, kept: dict) -> dict:
             freed += checkout_bytes(path) if os.path.isdir(path) and not os.path.islink(path) else os.lstat(path).st_size
             entries += 1
             _clear(path)
+    for directory in _incremental_directories(target):
+        freed += checkout_bytes(directory)
+        entries += 1
+        _clear(directory)
     return {"bytes": freed, "entries": entries}
 
 
@@ -1447,6 +1705,10 @@ class Failed(Exception):
     """The run ends here: a step failed, or it was stopped."""
 
 
+class Moved(Failed):
+    """The run ends here, stopped while it queued to start on another host (`stop --queued`)."""
+
+
 class Runner:
     """Carries out one run's plan to its end; see the module documentation."""
 
@@ -1456,7 +1718,9 @@ class Runner:
         with open(os.path.join(self.directory, PLAN)) as stream:
             self.plan = json.load(stream)
         self.events = Events(self.directory)
-        self.stopping = threading.Event()
+        # The stops asked (`stop`): plainly, and to move the run to another host; and whether it
+        # has been granted its build, which voids a stop to move asked at any time.
+        self.stopped = self.move_asked = self.granted = False
         info = dict(self.plan["info"], run=run, started=time.time(), protocol=PROTOCOL,
                     pid=os.getpid(), hostname=socket.gethostname())
         self.session = Session(rig, info)
@@ -1470,7 +1734,9 @@ class Runner:
         # What the current build's cargo steps reference (None before its first), and whether one
         # left it unknown (`_units`).
         self.units, self.unknown = None, False
-        self.tests = []  # the test executables the current build's cargo steps produced: (executable, manifest)
+        self.tests = []  # the test executables the current build's cargo steps produced, resolved: (executable, manifest, target, kind)
+        self.scripts = {}  # its build scripts' executables, by package id
+        self.build_scripts = {}  # its build scripts' executables, by the output directory each run wrote
         self.outputs = {}  # side -> its build output's directory
         self._phase_started = time.monotonic()
 
@@ -1542,28 +1808,40 @@ class Runner:
         """Complete the side's output from its build, once: every executable of the target's
         profile and example directories that its build provenance (`proven`, its record) kept,
         and every test executable the build produced, linked at
-        its path under the output's `target`, and the list of the test executables with their
-        packages' directories in the output's source (`TESTS`). The executables linked."""
+        its path under the output's `target`, the list of the test executables with their
+        packages' directories in the output's source (`TESTS`), and the build provenance
+        (`OUTPUT_PROVENANCE`) matching those executables. When another build of the same tree and
+        build already completed the output, its `OUTPUT_PROVENANCE` replaces `proven` so the run's
+        provenance names the exact executables its jobs execute. The executables linked."""
         output, checkout = self.outputs[side], self.rig.checkout(self.checkouts[side])
-        tests, self.tests = self.tests, []
+        tests, self.tests, self.scripts, self.build_scripts = self.tests, [], {}, {}
+        output_provenance = os.path.join(output, OUTPUT_PROVENANCE)
         if os.path.exists(os.path.join(output, OUTPUT_DONE)):
+            if os.path.exists(output_provenance):
+                shutil.copyfile(output_provenance, proven)
             return 0
         target, into = os.path.realpath(os.path.join(checkout, "target")), os.path.join(output, "target")
         staged = os.path.join(output, ".target.%d" % os.getpid())
         os.makedirs(staged)
-        tests = [(os.path.realpath(path), manifest) for path, manifest in tests]
         with open(proven) as stream:
-            executables = set(json.load(stream)["kept"]) | {path for path, _ in tests}
+            proof = json.load(stream)
+        executables = set(proof["kept"]) | {path for path, *_ in tests}
         for path in executables:
             relative = os.path.relpath(path, target)
             os.makedirs(os.path.dirname(os.path.join(staged, relative)), exist_ok=True)
             os.link(path, os.path.join(staged, relative))
-        source = os.path.join(checkout, "src")
-        listed = [{"executable": os.path.join(into, os.path.relpath(path, target)),
-                   "directory": os.path.join(output, "src", os.path.relpath(os.path.dirname(manifest), source))}
-                  for path, manifest in tests]
+        source = os.path.realpath(os.path.join(checkout, "src"))
+        listed = []
+        for path, manifest, name, kind in tests:
+            package = os.path.relpath(os.path.dirname(manifest), source)
+            listed.append({"executable": os.path.join(into, os.path.relpath(path, target)),
+                           "directory": os.path.join(output, "src", package),
+                           "binary": binary_key(package, kind, name)})
         moved = self._move_in(staged, into, (os.path.join(output, TESTS), listed),
+                              (output_provenance, proof),
                               (os.path.join(output, OUTPUT_DONE), _now()))
+        if not moved and os.path.exists(output_provenance):
+            shutil.copyfile(output_provenance, proven)
         return len(executables) if moved else 0
 
     def _units(self, request: dict):
@@ -1597,16 +1875,38 @@ class Runner:
                 self.events.output("stderr", message["message"]["rendered"])
             elif message.get("reason") == "compiler-artifact":
                 paths.extend(message["filenames"])
+                if "custom-build" in message["target"]["kind"]:
+                    self.scripts[message["package_id"]] = message["filenames"][0]
                 if message.get("executable") and message["profile"]["test"]:
-                    self.tests.append((message["executable"], message["manifest_path"]))
+                    target = message["target"]
+                    # Resolved here, on the host they belong to: the controller reads them as they are.
+                    self.tests.append((os.path.realpath(message["executable"]),
+                                       os.path.realpath(message["manifest_path"]), target["name"],
+                                       target_kind(target["kind"])))
             elif message.get("reason") == "build-script-executed":
                 paths.append(message["out_dir"])
+                # None where configuration overrides the script (`links`): nothing compiled it.
+                self.build_scripts[message["out_dir"]] = self.scripts.get(message["package_id"])
 
         return dict(request, argv=argv[:2] + [messages] + argv[2:]), output, paths
 
+    def stop(self, moving: bool) -> None:
+        """A signal's handler: record the stop asked, `moving`, to start the run on another host.
+        Each stop sets only its own flag, so none undoes another."""
+        if moving:
+            self.move_asked = True
+        else:
+            self.stopped = True
+
+    def _stopping(self) -> bool:
+        """Whether the run is to end: stopped plainly, or to move while its build is not granted.
+        The runner, which owns the grant, judges a stop to move against it, so one asked while it
+        waited for the grant is void once it is granted."""
+        return self.stopped or (self.move_asked and not self.granted)
+
     def _check_stop(self) -> None:
-        if self.stopping.is_set():
-            raise Failed("stopped by mrig stop")
+        if self._stopping():
+            raise Failed("stopped by mrig stop") if self.stopped else Moved("stopped by mrig to start on another host")
 
     def hold(self, kind: str) -> None:
         reported = None
@@ -1618,6 +1918,7 @@ class Runner:
                 entered = not others
             blockers = [_public(e) for e in (self.session.blocking(kind) if entered else others)]
             if not blockers:
+                self.granted = self.granted or kind == "build"
                 self.events.emit("held", kind=kind)
                 return
             if [b.get("run") for b in blockers] != reported:
@@ -1647,7 +1948,8 @@ class Runner:
             short = (needed - free) / 1e9
             if free + evicted["releasable_bytes"] < evicted["own_bytes"]:
                 raise Failed(
-                    "%s: its building checkouts may grow by %.1f GB but only %.1f GB is free with "
+                    "%s: its building checkouts may grow by %.1f GB but only %.1f GB is free beyond "
+                    "the volume's floor (`SYSTEM_FLOOR`) with "
                     "every unheld checkout and ended run evicted (%.1f GB short), and the live runs' "
                     "checkouts would not cover its own %.1f GB as they end"
                     % (host, needed / 1e9, free / 1e9, short, evicted["own_bytes"] / 1e9))
@@ -1660,8 +1962,8 @@ class Runner:
                     {"kind": "disk", "run": run, "state": "held"} for run in reported])
             self.session.release("install")
             runs = lambda: self.rig.guarded(lambda: {e["run"] for e in self.rig.live()})
-            live = runs()
-            while live <= runs():  # until one of them ends: what frees room
+            releasing = set(evicted["releasing"])
+            while releasing and releasing <= runs():  # until one of them ends: what frees room
                 self._check_stop()
                 time.sleep(POLL_SECONDS)
             self.hold("install")
@@ -1674,11 +1976,20 @@ class Runner:
             return
         request = dict(op, argv=argv, cwd=self._fill(op["cwd"]),
                        env={k: self._fill(v) for k, v in op.get("env", {}).items()})
+        request["env"].setdefault("CARGO_INCREMENTAL", "0")
+        request["env"].setdefault(
+            "CARGO_BUILD_JOBS",
+            str(cargo_build_jobs(self.rig.cpu_cores_physical, self.rig.max_builds)),
+        )
         if "install" in op and op["install"] in self.shared:
             self.events.note("skipped `%s`: checkout %s holds this tree" % (" ".join(argv)[:160], self.checkouts[op["install"]]))
             return
+        short = short_volumes(self.rig.root, request["env"])
+        if short:
+            raise Failed(short_reason(short))
         if "tests" in op:  # the build's test executables, for its provenance step
-            _write_json(self._fill(op["tests"]), [list(test) for test in self.tests])
+            _write_json(self._fill(op["tests"]), {"tests": [list(test) for test in self.tests],
+                                                  "build_scripts": self.build_scripts})
         self.events.note("$ " + " ".join(argv))
         watch = None
         if "job" in op:
@@ -1690,27 +2001,43 @@ class Runner:
             output = lambda stream, text: (watch is not None and watch.saw(text), self.events.output(stream, text))
         elif not {"install", "capture", "stdout_to"} & set(op) and (found := self._units(request)) is not None:
             request, output, paths = found
-        try:
-            self.child = Child(request, output, whole="capture" in op or "stdout_to" in op)
-        except (FileNotFoundError, PermissionError) as error:
-            # The command cannot run, as a shell reports it: 127 not found, 126 not executable.
-            self.events.output("stderr", "agent: %s\n" % error)
-            code, stdout = (127 if isinstance(error, FileNotFoundError) else 126), ""
-        else:
+        def run_once(req: dict) -> tuple[int, str]:
+            nonlocal watch
+            watch = None
+            try:
+                self.child = Child(req, output, whole="capture" in op or "stdout_to" in op)
+            except (FileNotFoundError, PermissionError) as error:
+                # The command cannot run, as a shell reports it: 127 not found, 126 not executable.
+                self.events.output("stderr", "agent: %s\n" % error)
+                return (127 if isinstance(error, FileNotFoundError) else 126), ""
             if "job" in op:
                 watch = Watch(stacks, self.child.process.pid, self._held, self.session.info["estimate"], self._asked)
             while not self.child.finished.wait(POLL_SECONDS):
-                if self.stopping.is_set():
+                if self._stopping():
                     self.child.kill()
                 if watch is not None:
                     watch.check()
             code, stdout = self.child.code, "".join(self.child.stdout)
             self._check_stop()
+            return code, stdout
+
+        # Fast-path frozen `uv sync` offline against UV_CACHE_DIR, falling back to online only on
+        # a cache miss so routine builds never block on or fail from PyPI network round-trips.
+        if "job" not in op and argv[:3] == ["uv", "sync", "--frozen"] and "--offline" not in argv:
+            offline = dict(request, argv=[*argv[:2], "--offline", *argv[2:]])
+            code, stdout = run_once(offline)
+            if code not in (0, 126, 127):
+                self.events.note("uv sync --offline missed cache (exited %d); retrying online" % code)
+                code, stdout = run_once(request)
+        else:
+            code, stdout = run_once(request)
         self.events.emit("exited", code=code)
         if "job" in op:
             self.codes[op["job"]] = code
         elif op.get("check", True) and code != 0:
-            raise Failed("`%s` exited %d" % (" ".join(argv)[:160], code))
+            # Each path by its name, so the command shows what it ran whatever root it lies in.
+            named = " ".join(os.path.basename(argument) if os.path.isabs(argument) else argument for argument in argv)
+            raise Failed("`%s` exited %d" % (named[:160], code))
         if "install" in op:  # its output has the tree before any run can share the checkout
             self.snapshot(op["install"])
             self.session.installed(self.checkouts[op["install"]])
@@ -1758,12 +2085,14 @@ class Runner:
             name = self.checkouts[op["side"]]
             units = None if self.unknown else self.units
             self.units, self.unknown = None, False
+            # Before the trim: what the provenance record kept is linked into the output while
+            # the checkout still holds all of it.
+            linked = self.materialize(op["side"], op["provenance"])
             shared = op["side"] in self.shared
             if shared:
                 self.session.shared_built(name)
             else:
                 built = self.session.built(name, seconds, units)
-            linked = self.materialize(op["side"], op["provenance"])
             if op["release"]:
                 self.session.release("checkout:" + name)
                 self.events.note("released checkout %s: this run's later steps read its build output %s (%d executables)"
@@ -1800,12 +2129,19 @@ class Runner:
                 self.operate(op)
         except Failed as failure:
             failed = {"phase": self.events.phase, "detail": str(failure)}
+            if isinstance(failure, Moved):
+                failed["moved"] = True
         except Exception as error:  # the run's end is recorded whatever ends it
-            failed = {"phase": self.events.phase, "detail": "agent: %r" % error}
-        if self.child is not None and not self.child.finished.is_set():
-            self.child.kill()
-        self.session.end_outputs()
-        self.session.release_all()
+            failed = {"phase": self.events.phase, "detail": "agent: %s" % _fault(error)}
+        try:
+            if self.child is not None and not self.child.finished.is_set():
+                self.child.kill()
+            self.session.end_outputs()
+        except Exception as error:
+            if failed is None:
+                failed = {"phase": self.events.phase, "detail": "agent: %s" % _fault(error)}
+        finally:
+            self.session.release_all()
         self.phases.append({"phase": self.events.phase,
                             "seconds": round(time.monotonic() - self._phase_started, 3)})
         ended = {"codes": self.codes, "phases": self.phases, "failed": failed}
@@ -1815,6 +2151,14 @@ class Runner:
         os.replace(staged, os.path.join(self.directory, ENDED))
         self.events.emit("ended", **ended)
         return ended
+
+
+def _fault(error: Exception) -> str:
+    """An unexpected exception as a run's failure records it: its type, its message (an
+    `OSError`'s with the paths it names) and where it was raised, from `carry_out` down."""
+    frames = traceback.extract_tb(error.__traceback__)
+    return "%s: %s at %s" % (type(error).__name__, error, " > ".join(
+        "%s:%d %s" % (os.path.basename(frame.filename), frame.lineno, frame.name) for frame in frames))
 
 
 def invocation() -> list:
@@ -1831,7 +2175,9 @@ def runner(arguments) -> int:
     current = Runner(Rig(arguments.root), arguments.run)
     for name in ("SIGTERM", "SIGINT"):
         if hasattr(signal, name):
-            signal.signal(getattr(signal, name), lambda signum, frame: current.stopping.set())
+            signal.signal(getattr(signal, name), lambda signum, frame: current.stop(False))
+    if hasattr(signal, MOVE_SIGNAL):
+        signal.signal(getattr(signal, MOVE_SIGNAL), lambda signum, frame: current.stop(True))
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)  # no connection's end ends the run
     staged = os.path.join(current.directory, ".%s.%d" % (RUNNER, os.getpid()))
@@ -2001,20 +2347,26 @@ def stop(arguments) -> int:
     """Stop the run's runner: it ends its command, releases its holds and records the stop.
     Signalled only under the guard while it runs (it holds the run's lock and has recorded no
     end), so its pid is the runner's, never one the OS has since given another process. Prints
-    whether it was stopped, and why not."""
+    whether the stop was delivered, and why not. With `--queued`, a stop to move it: the runner
+    ends only while it has not been granted its build, judged by the runner itself
+    (`Runner._stopping`), recording that it was stopped to move (`Moved`); a runner with no
+    signal to handle (Windows) cannot, so none there is sent."""
     rig = Rig(arguments.root)
     directory = rig.run(arguments.run)
 
     def deliver():
         if not _owned(directory) or os.path.exists(os.path.join(directory, ENDED)):
             return "run %s is not running" % arguments.run
+        if arguments.queued:
+            if _WINDOWS:
+                return "run %s: a stop here records no end, so it is not moved" % arguments.run
         with open(os.path.join(directory, RUNNER)) as stream:
             pid = json.load(stream)["pid"]
         if _WINDOWS:  # no signal to handle there: its process tree ends, and its locks with it
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, getattr(signal, MOVE_SIGNAL) if arguments.queued else signal.SIGTERM)
         return None
 
     reason = rig.guarded(deliver)
@@ -2022,10 +2374,17 @@ def stop(arguments) -> int:
     return 0
 
 
+# Seconds `fetched` waits for a runner that has recorded its end to exit, releasing its run.
+EXIT_SECONDS = 30.0
+
+
 def fetched(arguments) -> int:
-    """Remove an ended run's directory once its caller has fetched it."""
+    """Remove an ended run's directory once its caller has fetched it. With `--wait`, a runner
+    that has recorded its end (its caller may have followed it there) is waited for until it
+    exits, `EXIT_SECONDS` at most; else, and any runner that has not, refuses at once."""
     rig = Rig(arguments.root)
     directory = rig.run(arguments.run)
+    deadline = time.monotonic() + EXIT_SECONDS
 
     def remove():
         if _owned(directory):
@@ -2034,6 +2393,10 @@ def fetched(arguments) -> int:
         return None
 
     refusal = rig.guarded(remove)
+    while (refusal is not None and arguments.wait and os.path.exists(os.path.join(directory, ENDED))
+           and time.monotonic() < deadline):
+        time.sleep(POLL_SECONDS)
+        refusal = rig.guarded(remove)
     print(json.dumps({"removed": refusal is None, "reason": refusal}))
     return 0 if refusal is None else 1
 
@@ -2041,11 +2404,37 @@ def fetched(arguments) -> int:
 def status(arguments) -> int:
     if not len(arguments.build) == len(arguments.tree) == len(arguments.source):
         raise SystemExit("status: one --tree and one --build for each --source")
-    print(json.dumps(report(arguments.root, list(zip(arguments.source, arguments.tree, arguments.build)))))
+    env = json.loads(arguments.env)
+    found = report(arguments.root, list(zip(arguments.source, arguments.tree, arguments.build)), arguments.ahead_of, env)
+    print(json.dumps(dict(found, **capabilities(arguments.root, env))))
     return 0
 
 
-def report(root: str, sides: list) -> dict:
+def capabilities(root: str, env: dict) -> dict:
+    """What the host can run now (`backends`; its step environment `env`, `~` expanded, may name
+    a Vulkan driver of its own) and whether `mrig setup` verified it (`ready`)."""
+    backends = ["cpu"]
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        backends.append("metal")
+    if shutil.which("nvidia-smi") or os.path.exists("/dev/nvidiactl"):
+        backends.append("cuda")
+    icds = [p for p in env.get("VK_ICD_FILENAMES", "").split(os.pathsep) if p]
+    icds += glob.glob("/usr/share/vulkan/icd.d/*.json") + glob.glob("/etc/vulkan/icd.d/*.json")
+    if any(os.path.exists(p) for p in icds):
+        backends.append("vulkan")
+    return {"backends": backends, "ready": os.path.exists(os.path.join(root, "rig", "ready.json"))}
+
+
+def waiting_request(live: list, run: str):
+    """The name of run `run`'s waiting request for a hold among the live entries; None while it
+    waits for none. A session waits for one hold at a time; its request for room (`make_room`),
+    which no hold's grant judges, may wait beside it and decides nothing here."""
+    names = [e["entry"] for e in live if e.get("run") == run and e["state"] == "waiting" and e["kind"] != "room"]
+    assert len(names) <= 1, "run %s waits for %d holds at once" % (run, len(names))
+    return names[0] if names else None
+
+
+def report(root: str, sides: list, ahead_of: str | None = None, env: dict | None = None) -> dict:
     """The host's live entries, each with the time its run is expected to take still and how far
     it is past its estimate (`remaining`, `over`), the wait of a new request of each kind behind
     the runs holding or queued for a conflicting hold (each once, by its `remaining`: `waits`),
@@ -2055,18 +2444,27 @@ def report(root: str, sides: list) -> dict:
     with its warmth for that source (None: none is free, a cold build), the commit it last built
     and whether it keeps that build (`built`); and the bytes its build may add as measured here (`need`,
     None when unmeasured), each build's measurements here (`measured`), the largest build of any
-    (`largest`), the slowest (`slowest`), and the room its builds would find (`room`)."""
+    (`largest`), the slowest (`slowest`), the room its builds would find (`room`), and the
+    volumes outside the rig root too full to run on, under the step environment `env`
+    (`short_volumes`, which a step refuses on: `short`). Given
+    `ahead_of`, a run queued here, the host as that run sees it: only the other runs' entries
+    that come before its waiting request (`comes_before`), and, while it waits for none, every
+    other run, as a request it entered now would come after all of them."""
     rig = Rig(root)
     base = os.path.join(root, "checkouts")
 
     def read():
-        live = rig.live()
-        # Every live run: those with entries, and those staged or claiming, which hold none yet.
+        everything = rig.live()
+        mine = None if ahead_of is None else waiting_request(everything, ahead_of)
+        live = everything if ahead_of is None else [
+            e for e in everything if e.get("run") != ahead_of and (mine is None or comes_before(e, mine))]
+        # Every live run: those with entries, and those staged or claiming, which hold none yet
+        # and so enter after any waiting request.
         directories = [rig.run(name) for name in _directories(os.path.join(root, "runs"))]
-        live_runs = {e.get("run") for e in live} | {
+        live_runs = {e.get("run") for e in live} | (set() if mine is not None else {
             os.path.basename(d) for d in directories
             if not os.path.exists(os.path.join(d, ENDED)) and (_owned(d) or _owned(d, STAGE_LOCK))
-        }
+        } - {ahead_of})
         taken, own, checkouts, needs = held_checkouts(live), set(), [], []
         for source, tree, build in sides:
             shared = shareable(live, own, tree, build)
@@ -2077,6 +2475,7 @@ def report(root: str, sides: list) -> dict:
                 "name": name, "source": _read(os.path.join(base, name, SOURCE)),
                 "size": _recorded(os.path.join(base, name, "size")),
                 "warmth": SAME if shared is not None else warmth_of(base, name, source),
+                "same_tree": shared is not None or _read(os.path.join(base, name, TREE)) == tree,
                 "commit": _read(os.path.join(base, name, COMMIT)),
                 "built": build in _references(os.path.join(base, name)), "shared": shared is not None,
             })
@@ -2084,9 +2483,12 @@ def report(root: str, sides: list) -> dict:
                          need(rig.directory, None if name is None else os.path.join(base, name), build, None))
         # Only this protocol's runs record their waits.
         waited = {run: _waited(rig, run) for run in {e["run"] for e in live if e.get("protocol") == PROTOCOL}}
-        return live, live_runs, checkouts, needs, waited
+        # What its eviction could take: never the checkouts it would claim.
+        evictable = [name for kind, name in _least_recent(root, live, {c["name"] for c in checkouts if c})
+                     if kind == "checkouts"]
+        return live, live_runs, checkouts, needs, waited, evictable
 
-    entries, live_runs, checkouts, needs, waited = rig.guarded(read)
+    entries, live_runs, checkouts, needs, waited, evictable = rig.guarded(read)
     now = time.time()
     runs = {}  # run -> (remaining, over, queued, held), from any of its entries: each carries its run's info
     for e in entries:
@@ -2117,21 +2519,73 @@ def report(root: str, sides: list) -> dict:
                     for e in entries],
         "waits": waits,
         "building": [owed for owed in (owing(entries, run, seconds, now) for run in live_runs) if owed > 0],
-        "room": room(root, entries, {run: left for run, (left, *_) in runs.items()}),
+        "room": room(root, entries, {run: left for run, (left, *_) in runs.items()}, evictable),
         "device_lock_held_elsewhere": legacy,
-        "free_bytes": shutil.disk_usage(root).free,
+        "free_bytes": room_free(root),
+        "short": short_volumes(root, env or {}),
         "checkouts": checkouts,
         "needs": needs,
         "measured": {build: _measured(rig.directory, build) for _, _, build in sides},
         "largest": largest(rig.directory),
         "slowest": seconds,
+        "max_builds": rig.max_builds,
     }
     return found
 
 
-def room(root: str, live: list, left: dict) -> dict:
+# The bytes each volume a run writes keeps free: the rig root's, whose room is what lies beyond
+# it (`room_free`), and each other one (`short_volumes`). Below it, Metal's shader caches,
+# temporary files and crash reports fail to write, and a Metal process dies of it silently, with
+# no test failure.
+SYSTEM_FLOOR = 5 << 30
+DARWIN_USER_CACHE_DIR = 65538  # `confstr`'s `_CS_DARWIN_USER_CACHE_DIR`: where Metal caches
+
+
+def short_volumes(root: str, env: dict) -> list[dict]:
+    """The volumes a run writes on outside the rig root `root` that hold less than `SYSTEM_FLOOR`
+    free, each by the first of its directories a run writes (`path`) and its free bytes: the
+    temporary directory of the step environment `env` and, on macOS, the user's cache directory
+    (where the system names one) and its crash reports. The rig root's own volume is never one:
+    its floor is in its room (`room_free`), which its runs' builds and evictions keep."""
+    paths = [env.get("TMPDIR") or os.environ.get("TMPDIR") or tempfile.gettempdir()]
+    if sys.platform == "darwin":
+        paths += [os.confstr(DARWIN_USER_CACHE_DIR), os.path.expanduser("~/Library/Logs/DiagnosticReports")]
+    paths = [os.path.abspath(path) for path in paths if path]
+    seen, found = {volume(root)[0]}, []
+    for path in paths:
+        device, free = volume(path)
+        if device not in seen and free < SYSTEM_FLOOR:
+            found.append({"path": path, "free_bytes": free})
+        seen.add(device)
+    return found
+
+
+def volume(path: str) -> tuple[int, int]:
+    """The volume `path` lies on, or would be made on, and its free bytes."""
+    path = os.path.abspath(path)
+    while not os.path.exists(path):  # the root always exists, so this ends
+        path = os.path.dirname(path)
+    return os.stat(path).st_dev, shutil.disk_usage(path).free
+
+
+def room_free(root: str) -> int:
+    """The bytes the rig root's volume holds free beyond `SYSTEM_FLOOR`, which its runs write
+    there too: the room every build's need and eviction counts (`room`, `Session.evict`), below
+    zero where the floor is not kept."""
+    return volume(root)[1] - SYSTEM_FLOOR
+
+
+def short_reason(short: list[dict]) -> str:
+    """Why a host whose `short_volumes` are `short` runs nothing."""
+    return "; ".join("%s has %.1f GB free, under the %.1f GB a run needs there (Metal caches, temporary "
+                     "files, crash reports)" % (found["path"], found["free_bytes"] / 1e9, SYSTEM_FLOOR / 1e9)
+                     for found in short)
+
+
+def room(root: str, live: list, left: dict, evictable: list) -> dict:
     """The room a new run's builds would find (`evict`), by the time each live run is expected
-    to take still (`left`, by run): the bytes free and in unheld checkouts (`available`), what
+    to take still (`left`, by run): the bytes free and in the checkouts it may evict
+    (`available`: `evictable`, `_least_recent`'s for it, never its own), what
     the live checkouts' builds still owe (`owed`), and, the first ending first, each
     live checkout's run's end with the bytes that frees and the debt it ends (`ending`: each is
     evictable and owes nothing then). From the recorded sizes and needs, measuring nothing."""
@@ -2142,7 +2596,7 @@ def room(root: str, live: list, left: dict) -> dict:
     debt = lambda name: max(owed(entry, fallback) for entry in held[name])
     ends = lambda name: max(left[entry["run"]] for entry in held[name])  # once every holder has ended
     return {
-        "available": shutil.disk_usage(root).free + sum(size(name) for name in _directories(base) if name not in held),
+        "available": room_free(root) + sum(size(name) for name in evictable),
         "owed": sum(debt(name) for name in held),
         "ending": [[end, size(name), owes] for end, name, owes in sorted((ends(name), name, debt(name)) for name in held)],
     }
@@ -2251,11 +2705,18 @@ def main() -> int:
         command.set_defaults(handler=handler)
         if name == "follow":
             command.add_argument("--after", type=int, default=0)
+        if name == "fetched":
+            command.add_argument("--wait", action="store_true", help="for a runner that has recorded its end to exit")
+        if name == "stop":
+            command.add_argument("--queued", action="store_true",
+                                 help="to move the run: it ends only while it has not been granted its build")
     command = commands.add_parser("status")
     command.add_argument("--root", required=True)
     command.add_argument("--source", action="append", default=[])
     command.add_argument("--tree", action="append", default=[], help="each --source's tree (`engine.tree_key`)")
     command.add_argument("--build", action="append", default=[], help="each --source's build (`engine.build_key`)")
+    command.add_argument("--ahead-of", help="a run queued here: report only what is ahead of it")
+    command.add_argument("--env", default="{}", help="the host's step environment (JSON, `~` expanded)")
     command.set_defaults(handler=status)
     command = commands.add_parser("install")
     command.add_argument("--from", dest="source", required=True)

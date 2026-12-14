@@ -1,12 +1,17 @@
+#![allow(clippy::disallowed_methods, reason = "a test starts threads of its own")]
+
 use magnitude_templates::{
-    build_info, Event, Relaxation, RelaxationReason, RelaxationSubject, Request, Template,
-    TerminalCause, ToolChoice,
+    build_info, Event, Relaxation, RelaxationReason, RelaxationSubject, Request, SpecialTokens,
+    Template, TerminalCause, ToolChoice,
 };
 use serde_json::json;
 
 const QWEN: &str = include_str!("assets/Qwen-Qwen3-0.6B.jinja");
 const QWEN35: &str = include_str!("assets/Qwen3.5-4B.jinja");
 const QWEN36: &str = include_str!("assets/Qwen3.6-35B-A3B.jinja");
+const DEEPSEEK: &str = include_str!("assets/DeepSeek-V3.2.jinja");
+const GEMMA4: &str = include_str!("assets/gemma-4-12B-it.jinja");
+const LLAMA32: &str = include_str!("assets/Llama-3.2-3B-Instruct.jinja");
 
 fn request() -> Request {
     let mut request = Request::new(vec![json!({"role":"user","content":"Hello"})], 946684800);
@@ -316,4 +321,319 @@ fn templates_without_preserve_thinking_render_unchanged() {
         two_task_prompts(QWEN35, json!({"preserve_thinking": false}))
     );
     assert!(!defaults.1.contains("I should search first."));
+}
+
+#[test]
+fn peg_parser_save_and_grammar_match_expected_across_families() {
+    struct OrderedRuleEntries(Vec<(String, usize)>);
+
+    impl<'de> serde::Deserialize<'de> for OrderedRuleEntries {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct EntriesVisitor;
+            impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
+                type Value = OrderedRuleEntries;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object mapping rule names to parser IDs")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> Result<Self::Value, M::Error> {
+                    let mut entries = Vec::new();
+                    while let Some((key, value)) = map.next_entry::<String, usize>()? {
+                        entries.push((key, value));
+                    }
+                    Ok(OrderedRuleEntries(entries))
+                }
+            }
+            deserializer.deserialize_map(EntriesVisitor)
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SavedPegArena {
+        parsers: Vec<serde_json::Value>,
+        root: usize,
+        rules: OrderedRuleEntries,
+    }
+
+    let special = |bos: &str, eos: &str| -> SpecialTokens {
+        [
+            ("bos_token".to_string(), bos.to_string()),
+            ("eos_token".to_string(), eos.to_string()),
+        ]
+        .into()
+    };
+
+    let mut req = request();
+    req.template_arguments
+        .insert("enable_thinking".into(), json!(true));
+
+    let cases = [
+        (
+            "deepseek",
+            DEEPSEEK,
+            special("<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"),
+            true,
+        ),
+        ("qwen3_coder", QWEN35, special("", "<|im_end|>"), true),
+        ("gemma4", GEMMA4, special("<bos>", "<eos>"), true),
+        (
+            "llama",
+            LLAMA32,
+            special("<|begin_of_text|>", "<|eot_id|>"),
+            false,
+        ),
+    ];
+
+    for (family, source, tokens, expect_grammar) in cases {
+        let plan = Template::new(source, &tokens)
+            .unwrap_or_else(|e| panic!("{family}: template init failed: {e}"))
+            .prepare(&req)
+            .unwrap_or_else(|e| panic!("{family}: prepare failed: {e}"));
+        let desc = plan.description();
+        assert_eq!(desc.grammar_dialect, "gbnf", "{family}");
+
+        let saved: SavedPegArena = serde_json::from_str(&desc.parser)
+            .unwrap_or_else(|e| panic!("{family}: invalid saved PEG parser JSON: {e}"));
+        assert!(
+            !saved.parsers.is_empty(),
+            "{family}: saved PEG parser has no parsers"
+        );
+        assert!(
+            saved.parsers.iter().all(|p| p.get("type").and_then(|v| v.as_str()).is_some()),
+            "{family}: every parser variant must have a string type"
+        );
+        assert!(
+            saved.root < saved.parsers.len(),
+            "{family}: root {} out of bounds for {} parsers",
+            saved.root,
+            saved.parsers.len()
+        );
+        assert!(
+            saved.rules.0.windows(2).all(|w| w[0].0 < w[1].0),
+            "{family}: rule keys are not strictly sorted in serialized JSON"
+        );
+        assert!(
+            saved.rules.0.iter().all(|(_, id)| *id < saved.parsers.len()),
+            "{family}: rule parser ID out of bounds"
+        );
+
+        let mut stream = plan
+            .stream(4096)
+            .unwrap_or_else(|e| panic!("{family}: open stream failed: {e}"));
+        let mut transcript = Transcript::default();
+        transcript.accept(
+            stream
+                .feed(b"hello")
+                .unwrap_or_else(|e| panic!("{family}: stream feed failed: {e}")),
+        );
+        transcript.accept(
+            stream
+                .finish(TerminalCause::Length)
+                .unwrap_or_else(|e| panic!("{family}: stream finish failed: {e}")),
+        );
+        assert_eq!(transcript.finish, Some(TerminalCause::Length), "{family}");
+
+        if expect_grammar {
+            let grammar = &desc.grammar;
+            assert!(!grammar.is_empty(), "{family}: expected non-empty grammar");
+            assert!(
+                grammar.lines().any(|line| {
+                    line.strip_prefix("root ::= ")
+                        .is_some_and(|rhs| !rhs.is_empty())
+                }),
+                "{family}: grammar missing non-empty root rule"
+            );
+            assert!(
+                grammar.lines().all(|line| {
+                    line.split_once(" ::= ")
+                        .is_some_and(|(name, _)| !name.is_empty())
+                }),
+                "{family}: malformed GBNF rule line in grammar"
+            );
+        }
+    }
+}
+
+#[test]
+fn preserve_policy_covers_all_template_toggle_names_and_thinking_transitions() {
+    const NEMOTRON35: &str = include_str!("assets/NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja");
+    const LFM25_THINKING: &str = include_str!("assets/LFM2.5-1.2B-Thinking.jinja");
+    const LAGUNA: &str = include_str!("assets/Laguna-S-2.1.jinja");
+
+    let render = |source: &str, messages: Vec<serde_json::Value>, args: serde_json::Value| {
+        let template = Template::new(source, &Default::default()).unwrap();
+        let mut req = Request::new(messages, 946684800);
+        req.template_arguments = args.as_object().unwrap().clone();
+        template.prepare(&req).unwrap().description().prompt.clone()
+    };
+
+    // Nemotron-3.5: defaults `truncate_history_thinking=false` (preserves reasoning), caller override wins.
+    let (n1, n2) = two_task_prompts(NEMOTRON35, json!({}));
+    assert!(n2.contains("I should search first."), "Nemotron default must preserve reasoning:\n{n2}");
+    assert!(n2.starts_with(&n1), "Nemotron default must be append-only:\n{n1:?}\n{n2:?}");
+    let (_, n2_override) = two_task_prompts(NEMOTRON35, json!({"truncate_history_thinking": true}));
+    assert!(!n2_override.contains("I should search first."), "Nemotron explicit override must win");
+
+    // LFM2.5-1.2B-Thinking: defaults `keep_past_thinking=true`, caller override wins.
+    let lfm_msgs = vec![
+        json!({"role":"user","content":"First?"}),
+        json!({"role":"assistant","content":"<think>Plan A</think>Ans A"}),
+        json!({"role":"user","content":"Second?"}),
+        json!({"role":"assistant","content":"<think>Plan B</think>Ans B"}),
+        json!({"role":"user","content":"Third?"}),
+    ];
+    let lfm_default = render(LFM25_THINKING, lfm_msgs.clone(), json!({}));
+    assert!(lfm_default.contains("Plan A"), "LFM2.5-1.2B must default keep_past_thinking=true:\n{lfm_default}");
+    let lfm_override = render(LFM25_THINKING, lfm_msgs, json!({"keep_past_thinking": false}));
+    assert!(!lfm_override.contains("Plan A"), "LFM2.5-1.2B explicit override must win");
+
+    // Laguna-S-2.1: OFF->OFF must NOT inject `preserve_thinking=true` (which would emit `<think></think>` vs `</think>`),
+    // while ON->ON and ON->OFF MUST preserve historical reasoning.
+    let u1 = vec![json!({"role":"user","content":"Hi"})];
+    let u1_off = render(LAGUNA, u1.clone(), json!({"enable_thinking": false}));
+    let u2_off_off = render(
+        LAGUNA,
+        vec![
+            json!({"role":"user","content":"Hi"}),
+            json!({"role":"assistant","content":"Hello"}),
+            json!({"role":"user","content":"Again"}),
+        ],
+        json!({"enable_thinking": false}),
+    );
+    assert!(
+        u2_off_off.starts_with(&u1_off),
+        "Laguna OFF->OFF must stay append-only:\n{u1_off:?}\n{u2_off_off:?}"
+    );
+    let u2_on_off = render(
+        LAGUNA,
+        vec![
+            json!({"role":"user","content":"Hi"}),
+            json!({"role":"assistant","content":"Hello","reasoning_content":"Think 1"}),
+            json!({"role":"user","content":"Again"}),
+        ],
+        json!({"enable_thinking": false}),
+    );
+    assert!(
+        u2_on_off.contains("<think>Think 1</think>"),
+        "Laguna ON->OFF must preserve prior turn reasoning:\n{u2_on_off}"
+    );
+
+    // Qwen3.6: OFF->OFF keeps `<think>\n\n</think>\n\n` via `preserve_thinking=true` so prefix is preserved.
+    let q1_off = render(QWEN36, u1.clone(), json!({"enable_thinking": false}));
+    let q2_off_off = render(
+        QWEN36,
+        vec![
+            json!({"role":"user","content":"Hi"}),
+            json!({"role":"assistant","content":"Hello"}),
+            json!({"role":"user","content":"Again"}),
+        ],
+        json!({"enable_thinking": false}),
+    );
+    assert!(
+        q2_off_off.starts_with(&q1_off),
+        "Qwen3.6 OFF->OFF must preserve empty think block:\n{q1_off:?}\n{q2_off_off:?}"
+    );
+
+    // Synthetic `clear_thinking` (GLM-4.7-Flash) and `drop_thinking` (DeepSeek-V4) polarity checks.
+    let clear_tmpl = "{%- set clear_thinking = clear_thinking | default(true) -%}\
+        {%- for m in messages -%}\
+        {%- if m.role == 'assistant' -%}<|assistant|>{% if not clear_thinking and m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}<|end|>\
+        {%- else -%}<|{{ m.role }}|>{{ m.content }}<|end|>{%- endif -%}\
+        {%- endfor -%}{% if add_generation_prompt %}<|assistant|><think>{% endif %}";
+    let drop_tmpl = clear_tmpl.replace("clear_thinking", "drop_thinking");
+    let two_turns = vec![
+        json!({"role":"user","content":"Q1"}),
+        json!({"role":"assistant","content":"A1","reasoning_content":"R1"}),
+        json!({"role":"user","content":"Q2"}),
+    ];
+    assert!(render(clear_tmpl, two_turns.clone(), json!({})).contains("<think>R1</think>"));
+    assert!(!render(clear_tmpl, two_turns.clone(), json!({"clear_thinking": true})).contains("<think>R1</think>"));
+    assert!(render(&drop_tmpl, two_turns.clone(), json!({})).contains("<think>R1</think>"));
+    assert!(!render(&drop_tmpl, two_turns, json!({"drop_thinking": true})).contains("<think>R1</think>"));
+}
+
+#[test]
+fn concurrent_filter_statement_and_utf8_case_filters_are_thread_safe() {
+    use std::sync::{Arc, Barrier};
+
+    let source = "{% for m in messages %}{% filter upper %}{{ m.role }}{% endfilter %}: {% filter trim %}{{ m.content }}{% endfilter %}\n{% endfor %}";
+    let template = Arc::new(Template::new(source, &Default::default()).unwrap());
+    let threads = 8;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let template = Arc::clone(&template);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..64 {
+                let req = Request::new(
+                    vec![json!({"role": "user", "content": "  héllo 世界  "})],
+                    0,
+                );
+                let prompt = template.prepare(&req).unwrap().description().prompt.clone();
+                assert_eq!(prompt, "USER: héllo 世界");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("concurrent filter_statement thread panicked");
+    }
+}
+
+#[test]
+fn qwen4_compact_think_tool_calls_and_continuation() {
+    const QWEN4: &str = include_str!("assets/qwen4-35b-a3b.jinja");
+    let template = Template::new(QWEN4, &Default::default()).unwrap();
+
+    // Default thinking on: compact "<|im_start|>assistant\n<think>" without newline after <think>.
+    let mut req = Request::new(vec![json!({"role": "user", "content": "Hello"})], 0);
+    req.tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        }
+    })];
+    let prep = template.prepare(&req).unwrap();
+    let desc = prep.description();
+    assert_eq!(desc.generation_prefix, "<|im_start|>assistant\n<think>");
+    assert_eq!(desc.thinking_ends, vec!["</think>", "<tool_call>"]);
+
+    // Parse compact reasoning + content + tool call.
+    let output = "Checking weather</think>Sure!<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let mut stream = prep.stream(4096).unwrap();
+    let mut transcript = Transcript::default();
+    transcript.accept(stream.feed(output.as_bytes()).unwrap());
+    transcript.accept(stream.finish(TerminalCause::Natural).unwrap());
+    assert_eq!(transcript.reasoning, "Checking weather");
+    assert_eq!(transcript.content, "Sure!");
+    assert_eq!(transcript.calls.len(), 1);
+    assert_eq!(transcript.calls[0].0, "get_weather");
+    assert_eq!(transcript.calls[0].2, r#"{"city":"Paris"}"#);
+    assert!(transcript.calls[0].3);
+
+    // Thinking off: compact "<|im_start|>assistant\n<think></think>", content only.
+    let mut off = req.clone();
+    off.template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let off_prep = template.prepare(&off).unwrap();
+    assert_eq!(
+        off_prep.description().generation_prefix,
+        "<|im_start|>assistant\n<think></think>"
+    );
+    let mut off_stream = off_prep.stream(4096).unwrap();
+    let mut off_transcript = Transcript::default();
+    off_transcript.accept(off_stream.feed(b"Hello, world!").unwrap());
+    off_transcript.accept(off_stream.finish(TerminalCause::Natural).unwrap());
+    assert_eq!(off_transcript.reasoning, "");
+    assert_eq!(off_transcript.content, "Hello, world!");
 }

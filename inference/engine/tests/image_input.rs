@@ -30,11 +30,11 @@ fn artifacts() -> HostArtifacts {
         .map(|relative| home(relative))
         .find(|path| path.exists())
         .expect("the pinned 4B GGUF");
-    HostArtifacts::open(&PackageOptions {
+    HostArtifacts::open(&PackageOptions::single(
         target,
-        projector: ProjectorSelection::Explicit(home(PROJECTOR)),
-        draft: None,
-    })
+        ProjectorSelection::Explicit(home(PROJECTOR)),
+        None,
+    ))
     .unwrap()
 }
 
@@ -53,12 +53,12 @@ fn image() -> ImageInput {
 fn prepare(artifacts: &HostArtifacts, images: usize) -> magnitude_family_contracts::PreparedModelInput {
     let placeholder = artifacts.media_placeholder().expect("a vision model");
     let prompt = format!("Compare:{}Describe it.", placeholder.repeat(images));
-    let tokens = artifacts
+    let (encoded, media_slots) = artifacts
         .tokenizer()
-        .encode(&prompt, magnitude_engine::inputs::SpecialTokens::Recognize)
+        .encode_sequence_with_media(&prompt, placeholder, placeholder)
         .unwrap();
     artifacts
-        .prepare_input(tokens, &vec![image(); images])
+        .prepare_input(encoded.tokens, media_slots, &vec![image(); images])
         .unwrap()
 }
 

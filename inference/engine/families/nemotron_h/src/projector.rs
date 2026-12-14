@@ -17,36 +17,15 @@
 //! patch kernel only.
 
 use crate::Error;
-use magnitude_artifacts::gguf::{Directory, Element, Scalar, Value};
-use magnitude_family_common::{Tensors, projector_type};
+use magnitude_artifacts::gguf::Directory;
+use magnitude_family_common::{ProjectorMetadata, projector_type, Tensors};
 use magnitude_family_contracts::{
-    checked_product, ActivationDType, CellReduction, ImportTransform, MergerStage,
-    PositionSampling, RowRange, VisionActivation, VisionAttention, VisionAttentionScale,
+    checked_product, ActivationDType, CellReduction, MergerStage,
+    PositionSampling, VisionActivation, VisionAttention, VisionAttentionScale,
     VisionAttentionSpan, VisionBlock, VisionDescription, VisionFeedForward, VisionLinear,
     VisionMerger, VisionNorm, VisionOperator, VisionPositions, VisionPreprocessing,
     VisionResampling, VisionResize, VisionStem, VisionUp, WeightDescriptor,
 };
-
-/// Every projector metadata key the family reads, beside `general.*`.
-const KEYS: &[&str] = &[
-    "clip.has_vision_encoder",
-    "clip.projector_type",
-    "clip.use_gelu",
-    "clip.vision.nemotron_omni",
-    "clip.vision.projection_dim",
-    "clip.vision.image_size",
-    "clip.vision.patch_size",
-    "clip.vision.embedding_length",
-    "clip.vision.feed_forward_length",
-    "clip.vision.block_count",
-    "clip.vision.attention.head_count",
-    "clip.vision.attention.layer_norm_epsilon",
-    "clip.vision.image_mean",
-    "clip.vision.image_std",
-    "clip.vision.projector.scale_factor",
-    "clip.vision.image_min_pixels",
-    "clip.vision.image_max_pixels",
-];
 
 /// The released projector MLP's RMS norm epsilon (`NemotronH_Omni_RMSNorm`
 /// of `mlp1`); the converter does not store it.
@@ -57,45 +36,15 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 struct Reader<'a> {
-    directory: &'a Directory,
+    meta: ProjectorMetadata<'a>,
     tensors: Tensors<'a>,
     epsilon: f64,
 }
 
 impl Reader<'_> {
-    fn count(&self, key: &str) -> Result<u64, Error> {
-        self.directory
-            .value(key)
-            .and_then(Value::unsigned)
-            .filter(|value| *value > 0)
-            .ok_or_else(|| invalid(format!("{key} must be a positive integer")))
-    }
-
-    fn flag(&self, key: &str) -> Option<bool> {
-        match self.directory.value(key) {
-            Some(Value::Scalar(Scalar::Bool(value))) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn triple(&self, key: &str) -> Result<[f64; 3], Error> {
-        let Some(Value::Array(values)) = self.directory.value(key) else {
-            return Err(invalid(format!("{key} must contain three numbers")));
-        };
-        values
-            .iter()
-            .map(|value| match value {
-                Element::Float(value) if value.is_finite() => Some(value),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .and_then(|values| values.try_into().ok())
-            .ok_or_else(|| invalid(format!("{key} must contain three finite numbers")))
-    }
-
     /// Image pixel bound `key` as whole patches.
     fn patches(&self, key: &str, patch: u64) -> Result<u64, Error> {
-        let pixels = self.count(key)?;
+        let pixels = self.meta.integer(key)?;
         let area = patch * patch;
         if !pixels.is_multiple_of(area) {
             return Err(invalid(format!("{key} is not a whole number of patches")));
@@ -145,23 +94,26 @@ impl Reader<'_> {
             .tensors
             .bind(&format!("{fused}.weight"), &[rows, hidden])?;
         let bias = self.tensors.bind(&format!("{fused}.bias"), &[rows])?;
-        let part = |stored: &WeightDescriptor, index: u64| {
-            let mut shape = stored.shape.clone();
-            shape[0] = hidden;
-            WeightDescriptor {
-                name: stored.name.clone(),
-                shape,
-                transforms: vec![ImportTransform::Rows(RowRange {
-                    start: index * hidden,
-                    rows: hidden,
-                })],
-            }
+        let part = |stored: &WeightDescriptor, index: u64| -> Result<WeightDescriptor, Error> {
+            Ok(stored.slice_rows(index * hidden, hidden)?)
         };
-        Ok([0, 1, 2].map(|index| VisionLinear {
-            weight: part(&weight, index),
-            bias: Some(part(&bias, index)),
-            clamp: None,
-        }))
+        Ok([
+            VisionLinear {
+                weight: part(&weight, 0)?,
+                bias: Some(part(&bias, 0)?),
+                clamp: None,
+            },
+            VisionLinear {
+                weight: part(&weight, 1)?,
+                bias: Some(part(&bias, 1)?),
+                clamp: None,
+            },
+            VisionLinear {
+                weight: part(&weight, 2)?,
+                bias: Some(part(&bias, 2)?),
+                clamp: None,
+            },
+        ])
     }
 }
 
@@ -170,49 +122,31 @@ impl Reader<'_> {
 pub fn describe_projector(
     directory: &Directory,
     target_width: u64,
-) -> Result<VisionDescription, Error> {
+) -> Result<Box<VisionDescription>, Error> {
     projector_type(directory, &[("nemotron_omni", ())], target_width)
         .map_err(Error::ProjectorIdentity)?;
-    if let Some(entry) = directory
-        .metadata
-        .iter()
-        .find(|entry| !entry.name.starts_with("general.") && !KEYS.contains(&entry.name.as_str()))
-    {
-        return Err(invalid(format!(
-            "unknown projector metadata {:?}",
-            entry.name
-        )));
-    }
-    let epsilon = match directory.value("clip.vision.attention.layer_norm_epsilon") {
-        Some(Value::Scalar(Scalar::Float(value))) if value.is_finite() && *value > 0.0 => *value,
-        _ => return Err(invalid("projector declares no positive layer norm epsilon")),
-    };
+    let meta = ProjectorMetadata::open(directory);
+    let epsilon = meta.positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    let tensors = meta.tensors()?;
     let mut r = Reader {
-        directory,
-        tensors: Tensors::new(directory),
+        meta,
+        tensors,
         epsilon,
     };
     // The released tower's feed-forward is the erf GELU.
-    if r.flag("clip.use_gelu") != Some(true) {
-        return Err(invalid("the Nemotron tower requires its GELU feed-forward"));
-    }
-    if directory.value("clip.vision.nemotron_omni").is_some()
-        && r.flag("clip.vision.nemotron_omni") != Some(true)
-    {
-        return Err(invalid("clip.vision.nemotron_omni must be true"));
-    }
-    let hidden = r.count("clip.vision.embedding_length")?;
-    let output_hidden = r.count("clip.vision.projection_dim")?;
-    let intermediate = r.count("clip.vision.feed_forward_length")?;
-    let depth = r.count("clip.vision.block_count")?;
-    let heads = r.count("clip.vision.attention.head_count")?;
-    let patch = r.count("clip.vision.patch_size")?;
-    let merge = r.count("clip.vision.projector.scale_factor")?;
-    r.count("clip.vision.image_size")?;
-    if !hidden.is_multiple_of(heads)
-        || !(hidden / heads).is_multiple_of(4)
-        || depth > directory.tensors.len() as u64
-    {
+    r.meta
+        .invariant_flag("clip.use_gelu", true, "true (GELU feed-forward)")?;
+    r.meta
+        .invariant_flag("clip.vision.nemotron_omni", true, "true")?;
+    let hidden = r.meta.integer("clip.vision.embedding_length")?;
+    let output_hidden = r.meta.integer("clip.vision.projection_dim")?;
+    let intermediate = r.meta.integer("clip.vision.feed_forward_length")?;
+    let depth = r.meta.bounded_block_count("clip.vision.block_count")?;
+    let heads = r.meta.integer("clip.vision.attention.head_count")?;
+    let patch = r.meta.integer("clip.vision.patch_size")?;
+    let merge = r.meta.integer("clip.vision.projector.scale_factor")?;
+    r.meta.optional_integer("clip.vision.image_size")?;
+    if !hidden.is_multiple_of(heads) || !(hidden / heads).is_multiple_of(4) {
         return Err(invalid("invalid Nemotron tower geometry"));
     }
     let min_patches = r.patches("clip.vision.image_min_pixels", patch)?;
@@ -226,26 +160,19 @@ pub fn describe_projector(
         r.tensors
             .bind("v.patch_embd.weight.1", &[hidden, 6, patch, patch])?;
     }
-    let (table, stored) = match r.tensors.shape("v.position_embd.weight")? {
-        [rows, width] => (*rows, vec![*rows, *width]),
-        [1, rows, width] => (*rows, vec![1, *rows, *width]),
-        _ => return Err(invalid("position embedding must be a matrix")),
-    };
+    let (table, width) = r
+        .tensors
+        .matrix_or_batched_shape("v.position_embd.weight")?;
     let side = (table as f64).sqrt() as u64;
-    if side.checked_mul(side) != Some(table) || stored.last() != Some(&hidden) {
+    if side.checked_mul(side) != Some(table) || width != hidden {
         return Err(invalid(
             "position embedding must be a square grid of tower rows",
         ));
     }
-    let transforms = if stored.len() == 3 {
-        vec![ImportTransform::DropUnitAxis]
-    } else {
-        Vec::new()
-    };
     let positions = VisionPositions {
         table: r
             .tensors
-            .bind_transformed("v.position_embd.weight", &stored, transforms)?,
+            .bind_matrix_or_batched("v.position_embd.weight", table, hidden)?,
         sampling: PositionSampling::CroppedSquare { side },
     };
     let registers = match r.tensors.shape("v.class_embd")? {
@@ -258,6 +185,7 @@ pub fn describe_projector(
         positions: Some(positions),
         norm: None,
         registers: Some(r.tensors.bind("v.class_embd", &[registers, hidden])?),
+        register_positions: None,
     };
 
     let mut blocks = Vec::with_capacity(depth as usize);
@@ -289,6 +217,8 @@ pub fn describe_projector(
                 down: r.linear(&format!("{p}.ffn_down"), hidden, intermediate)?,
             },
             feedforward_post_norm: None,
+            ls1: None,
+            ls2: None,
         });
     }
 
@@ -308,14 +238,17 @@ pub fn describe_projector(
         }),
         stages: vec![
             MergerStage {
+                norm: None,
                 linear: r.unbiased("mm.model.mlp.1.weight", projection, cell)?,
                 activation: Some(VisionActivation::ReluSquared),
             },
             MergerStage {
+                norm: None,
                 linear: r.unbiased("mm.model.mlp.3.weight", output_hidden, projection)?,
                 activation: None,
             },
         ],
+        feed_forward: None,
         output_norm: None,
     };
     let preprocessing = VisionPreprocessing {
@@ -328,14 +261,15 @@ pub fn describe_projector(
         // the samples unquantized where this one rounds them to 8 bits, at
         // most half an 8-bit step per channel.
         resampling: VisionResampling::Bicubic,
-        mean: r.triple("clip.vision.image_mean")?,
-        std: r.triple("clip.vision.image_std")?,
+        mean: r.meta.f64_array("clip.vision.image_mean")?,
+        std: r.meta.f64_array("clip.vision.image_std")?,
         channels: 3,
         patch,
         merge,
     };
+    r.meta.finish()?;
     r.tensors.finish()?;
-    let description = VisionDescription {
+    let description = Box::new(VisionDescription {
         // The squared ReLU publishes the square of its input, which f16
         // (at most 65504) holds only below 256; bf16 intermediates around
         // the F32 residual stream keep the released bf16 forward's range.
@@ -347,7 +281,7 @@ pub fn describe_projector(
         window: None,
         blocks,
         merger,
-    };
+    });
     description.validate()?;
     Ok(description)
 }

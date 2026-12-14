@@ -88,8 +88,10 @@ impl Evidence {
 /// What every point of a unit shares: the default, what candidates are
 /// held to against it, and what was observed so far.
 struct Shared {
-    /// The declaration's native default: the canonical kernel itself.
-    default: Arc<NativePrepared>,
+    /// The declaration's numerical validation reference oracle.
+    default: RefCell<Arc<NativePrepared>>,
+    /// What its observations' calls and placements allocate through.
+    charges: crate::memory::Charges,
     requirement: NumericalRequirement,
     logical: Arc<LogicalEntry>,
     pages: RefCell<ReferencePages>,
@@ -165,7 +167,6 @@ impl<'a> PreparedPoint<'a> {
         }
         let started = Instant::now();
         let shared = &self.shared;
-        let execution = |error: &dyn std::fmt::Display| Exclusion::Execution(error.to_string());
         let result = (|| {
             for rotation in missing {
                 deadline.check(Duration::ZERO)?;
@@ -175,13 +176,13 @@ impl<'a> PreparedPoint<'a> {
                 // and before each candidate, so neither sees the other's
                 // state.
                 if let Some(reset) = &inputs.initialize {
-                    reset.borrow_mut()().map_err(|e| execution(&e))?;
+                    reset.borrow_mut()().map_err(Exclusion::execution)?;
                 }
                 deadline.check(Duration::ZERO)?;
-                let results = shared
-                    .default
-                    .call(args.clone())
-                    .map_err(|e| execution(&e))?;
+                let reference = shared.default.borrow().clone();
+                let results = reference
+                    .call(&shared.charges, args.clone())
+                    .map_err(Exclusion::execution)?;
                 let expected = observe(
                     results.into_values(),
                     args,
@@ -199,6 +200,11 @@ impl<'a> PreparedPoint<'a> {
         result
     }
 
+    /// Whether `kernel` is the validation reference oracle itself.
+    pub(super) fn is_reference(&self, kernel: &NativePrepared) -> bool {
+        kernel.artifact() == self.shared.default.borrow().artifact()
+    }
+
     /// The census's run of the native default at this point: its first
     /// pass over the workload rotation is observed and retained as the
     /// reference there, so no candidate ever needs another default run at
@@ -210,7 +216,7 @@ impl<'a> PreparedPoint<'a> {
     ) -> Result<(), WorkError<Exclusion>> {
         let shared = &self.shared;
         let inputs = self.inputs();
-        if timing.prepared().artifact() != shared.default.artifact()
+        if timing.prepared().artifact() != shared.default.borrow().artifact()
             || inputs
                 .workload
                 .iter()
@@ -263,6 +269,7 @@ impl<'a> PreparedPoint<'a> {
         let inputs = self.inputs();
         let mut witnesses = PointTiming::new(
             kernel,
+            &self.shared.charges,
             rotations
                 .iter()
                 .map(|rotation| inputs.rotation[*rotation].clone())
@@ -298,7 +305,7 @@ impl<'a> PreparedPoint<'a> {
         let shared = &self.shared;
         let inputs = self.inputs();
         let artifact = &kernel.artifact().0;
-        if *artifact == shared.default.artifact().0 {
+        if *artifact == shared.default.borrow().artifact().0 {
             return Ok(None);
         }
         let all = (0..inputs.rotation.len()).collect::<Vec<_>>();
@@ -403,7 +410,7 @@ impl<'a> PreparedPoint<'a> {
     /// reference itself, or that work was observed here before.
     pub(super) fn witnessed(&self, artifact: &str, key: &LaunchKey) -> bool {
         let shared = &self.shared;
-        artifact == shared.default.artifact().0
+        artifact == shared.default.borrow().artifact().0
             || shared
                 .evidence
                 .borrow()
@@ -440,11 +447,13 @@ impl Validator {
         mutable: &[(usize, String)],
         requirement: &NumericalRequirement,
         default: &Arc<NativePrepared>,
+        charges: &crate::memory::Charges,
     ) -> Self {
         Self {
             mutable: mutable.to_vec(),
             shared: Rc::new(Shared {
-                default: default.clone(),
+                default: RefCell::new(default.clone()),
+                charges: charges.clone(),
                 requirement: requirement.clone(),
                 logical: logical.clone(),
                 pages: RefCell::new(ReferencePages::default()),
@@ -452,6 +461,11 @@ impl Validator {
                 evidence: RefCell::new(Evidence::default()),
             }),
         }
+    }
+
+    /// Replace the validation reference oracle once prepared lazily.
+    pub(super) fn set_reference(&self, reference: &Arc<NativePrepared>) {
+        *self.shared.default.borrow_mut() = reference.clone();
     }
 
     /// Time spent executing the default as the reference so far.
@@ -499,6 +513,39 @@ impl Validator {
         let evidence = self.shared.evidence.borrow();
         self.held(artifact).iter().all(|observation| {
             admit(&evidence.observations[*observation], &self.shared.requirement).is_ok()
+        })
+    }
+
+    /// Whether `artifact` satisfies the exact `ChosenEvidence::qualified_at`
+    /// contract: zero rejected observations against `self.shared.requirement`,
+    /// and (unless `is_reference`) an admitted observation at every point label
+    /// in `required_points`.
+    pub(super) fn validated_at<'a>(
+        &self,
+        artifact: &str,
+        is_reference: bool,
+        mut required_points: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        let evidence = self.shared.evidence.borrow();
+        let indices = evidence.by_artifact.get(artifact);
+        if let Some(indices) = indices {
+            if !indices
+                .iter()
+                .all(|&idx| admit(&evidence.observations[idx], &self.shared.requirement).is_ok())
+            {
+                return false;
+            }
+        }
+        if is_reference {
+            return true;
+        }
+        let Some(indices) = indices else {
+            return required_points.next().is_none();
+        };
+        required_points.all(|label| {
+            indices
+                .iter()
+                .any(|&idx| evidence.observations[idx].point == label)
         })
     }
 
@@ -565,5 +612,41 @@ impl Validator {
             workload: point.workload,
             copies: point.copies,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Exclusion;
+    use crate::api::{CallError, TensorError};
+    use seismic_compiler::errors::ExecutionError;
+
+    /// Capacity refusals during validation or observation map to
+    /// `Exclusion::Refused` (allowing eviction + retry) rather than fatal
+    /// `Exclusion::Execution`, while non-capacity errors still map to
+    /// `Exclusion::Execution`.
+    #[test]
+    fn allocation_capacity_maps_to_refused_not_execution() {
+        let capacity = || ExecutionError::AllocationCapacity {
+            required: 128u64.into(),
+            available: 64,
+        };
+        let refused = Exclusion::Refused {
+            required: 128,
+            available: 64,
+        };
+        assert_eq!(Exclusion::execution(capacity()), refused);
+        assert_eq!(
+            Exclusion::execution(CallError::Execution(capacity())),
+            refused
+        );
+        assert_eq!(
+            Exclusion::execution(TensorError::Execution(capacity())),
+            refused
+        );
+        assert!(matches!(
+            Exclusion::execution(ExecutionError::AllocationFailed("driver".into())),
+            Exclusion::Execution(_)
+        ));
     }
 }

@@ -1,20 +1,28 @@
 use super::{OpenError, ResolveError};
 use crate::api::device::DeviceInner;
 use crate::artifacts::DeviceOptions;
-use crate::memory::{path_claim, store_ledger, DeviceLedgers};
+use crate::memory::{DeviceStores, Store, Tally};
 use seismic_discovery::{DiscoveryError, Inventory, RuntimeStatus, Status};
 use seismic_topology::{
     Availability, BackendName, DeviceMemory, DeviceTopology, DiagnosticSource, ExecutorId,
-    ExecutorSelector, Reported, ReportedBy,
+    ExecutorSelector, MemoryLimits, Reported, ReportedBy,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
-/// The executors this process has open, shared by every [`Devices`].
-fn opened() -> &'static Mutex<HashMap<ExecutorId, Weak<DeviceInner>>> {
+/// The executors this process has open, shared by every [`Devices`], held
+/// across an open so that an executor opens once. An open that panics has
+/// changed nothing (an executor is entered only once it opened, and the
+/// entries of dropped ones are only ever removed), so the panic is that
+/// open's alone: the lock does not pass it on to every later open of the
+/// process as poison.
+fn opened() -> MutexGuard<'static, HashMap<ExecutorId, Weak<DeviceInner>>> {
     static OPENED: OnceLock<Mutex<HashMap<ExecutorId, Weak<DeviceInner>>>> = OnceLock::new();
-    OPENED.get_or_init(Mutex::default)
+    OPENED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Runtime resources over an inventory. Machine discovery and sampling
@@ -29,9 +37,26 @@ impl Devices {
         Self { inventory }
     }
 
-    /// Devices over a newly discovered inventory serving `paths`.
+    /// Devices over a newly discovered inventory serving `paths`, its
+    /// probe answers (Metal's capability probes) read from and kept in the
+    /// process's store ([`crate::artifacts::ProgramStore::user`]).
     pub fn discover(paths: &[PathBuf]) -> Result<Self, DiscoveryError> {
-        Inventory::discover(paths).map(|inventory| Self::new(Arc::new(inventory)))
+        Self::discover_with_limits(paths, MemoryLimits::default())
+    }
+
+    /// Devices over a newly discovered inventory serving `paths` with
+    /// configured [`MemoryLimits`] overlaid onto all samples and opened devices.
+    pub fn discover_with_limits(
+        paths: &[PathBuf],
+        limits: MemoryLimits,
+    ) -> Result<Self, DiscoveryError> {
+        Inventory::discover_with_limits(paths, crate::artifacts::ProgramStore::user(), limits)
+            .map(|inventory| Self::new(Arc::new(inventory)))
+    }
+
+    /// Configured memory limits active on these devices' inventory.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inventory.memory_limits()
     }
 
     /// The inventory these devices are over.
@@ -59,25 +84,48 @@ impl Devices {
         self.open_with(id, DeviceOptions::default())
     }
 
-    /// Open `id` with `options`. An executor already open is shared; asking
-    /// it for a different artifact store is an error.
-    pub fn open_with(
+    /// Open `id` with `options`, outside any embedder's ledger: an executor
+    /// already open is shared, and one not open yet charges a [`Tally`] of
+    /// each store it reaches, its own. Asking an open executor for a
+    /// different artifact store is an error.
+    pub fn open_with(&self, id: ExecutorId, options: DeviceOptions) -> Result<Arc<DeviceInner>, OpenError> {
+        self.open_shared(id, options, None)
+    }
+
+    /// Open `id` with `options`, charging `stores`, the embedder's ledger of
+    /// every store it reaches: the product's open. An executor already open
+    /// is shared where it charges these same stores; asking it for others,
+    /// or for a different artifact store, is an error.
+    pub fn open_in(
         &self,
         id: ExecutorId,
         options: DeviceOptions,
+        stores: Vec<Arc<dyn Store>>,
+    ) -> Result<Arc<DeviceInner>, OpenError> {
+        self.open_shared(id, options, Some(stores))
+    }
+
+    fn open_shared(
+        &self,
+        id: ExecutorId,
+        options: DeviceOptions,
+        stores: Option<Vec<Arc<dyn Store>>>,
     ) -> Result<Arc<DeviceInner>, OpenError> {
         let topology = self.topology();
         let info = topology.executor(id).ok_or(OpenError::Stale(id))?.clone();
-        let mut opened = opened().lock().expect("opened executors lock poisoned");
+        let mut opened = opened();
         opened.retain(|_, device| device.strong_count() != 0);
         if let Some(device) = opened.get(&id).and_then(Weak::upgrade) {
-            let same = match (&device.artifacts, &options.artifacts) {
-                (_, None) => true,
-                (Some(open), Some(requested)) => Arc::ptr_eq(open, requested),
-                (None, Some(_)) => false,
-            };
-            if !same {
+            if options.artifacts.as_ref().is_some_and(|requested| !Arc::ptr_eq(&device.artifacts, requested)) {
                 return Err(OpenError::ArtifactStoreConflict(info.selector()));
+            }
+            if stores.as_ref().is_some_and(|stores| !device.memory.opened_with(stores)) {
+                return Err(OpenError::StoreConflict(info.selector()));
+            }
+            // A test that shares an open device opened it too, and is credited with the work
+            // its threads do on it (`seismic_lang::registry::TestDevice`).
+            if let Some(test) = &device.test {
+                test.reopened();
             }
             return Ok(device);
         }
@@ -87,10 +135,46 @@ impl Devices {
                 reason: reason.clone(),
             });
         }
-        let memory = DeviceLedgers::new(&topology, &info);
-        let device = crate::backends::open(info, topology, memory, options)?;
+        let shared_in = stores.is_some();
+        let stores = stores.unwrap_or_else(|| tallies(&topology, &info));
+        let memory = DeviceStores::new(&topology, &info, stores, shared_in);
+        let device = crate::backends::open(
+            info,
+            topology,
+            memory,
+            Arc::clone(self.inventory.memory_limits()),
+            options,
+        )?;
         opened.insert(id, Arc::downgrade(&device));
         Ok(device)
+    }
+
+    /// Open `id` with `options` as a device of its own, charging `stores`,
+    /// shared with no other open: for a test, whose process other tests
+    /// share, reading and bounding what its own stores count.
+    #[doc(hidden)]
+    pub fn open_own(
+        &self,
+        id: ExecutorId,
+        options: DeviceOptions,
+        stores: Vec<Arc<dyn Store>>,
+    ) -> Result<Arc<DeviceInner>, OpenError> {
+        let topology = self.topology();
+        let info = topology.executor(id).ok_or(OpenError::Stale(id))?.clone();
+        if let Availability::Unavailable { reason } = info.availability() {
+            return Err(OpenError::Unavailable {
+                selector: info.selector(),
+                reason: reason.clone(),
+            });
+        }
+        let memory = DeviceStores::new(&topology, &info, stores, false);
+        crate::backends::open(
+            info,
+            topology,
+            memory,
+            Arc::clone(self.inventory.memory_limits()),
+            options,
+        )
     }
 
     /// The measurement job's running of executor `id`'s probes: each its
@@ -116,15 +200,14 @@ impl Devices {
                 let program = std::env::current_exe()
                     .map_err(|error| unavailable(format!("locating the running executable for its probes: {error}")))?;
                 let device = seismic_vulkan::probe::argument(&uuid);
-                crate::probes::run::<seismic_vulkan::Probed>(
+                Ok(crate::probes::run::<seismic_vulkan::Probed>(
                     store,
                     &identity,
                     seismic_vulkan::probe::REVISION,
                     &program,
                     &["vulkan", device.as_str()],
                     deadline,
-                )
-                .map_err(unavailable)
+                ))
             }
             #[cfg(target_os = "macos")]
             ExecutorSelector::Vulkan { .. } => unreachable!("this build discovers no Vulkan executor"),
@@ -143,6 +226,12 @@ impl Devices {
 
     /// [`Devices::open_backend`] with `options`, as [`Devices::open_with`].
     pub fn open_backend_with(&self, backend: BackendName, options: DeviceOptions) -> Result<Arc<DeviceInner>, OpenError> {
+        self.open_with(self.executor_of(backend)?, options)
+    }
+
+    /// The first discovered executor of `backend`.
+    #[doc(hidden)]
+    pub fn executor_of(&self, backend: BackendName) -> Result<ExecutorId, OpenError> {
         let topology = self.topology();
         let executor = topology
             .executors()
@@ -157,34 +246,38 @@ impl Devices {
                     .map(|diagnostic| diagnostic.message.clone())
                     .collect(),
             })?;
-        self.open_with(executor.id(), options)
+        Ok(executor.id())
     }
 
     /// The status of `executor` of `topology`: a sample of the stores and
     /// of the executor's grants, with what this process's opened executors
     /// hold.
     pub fn status(&self, topology: &DeviceTopology, executor: ExecutorId) -> Status {
-        Status {
-            sample: self.inventory.sample(topology, &[executor]),
-            runtime: self.runtime_status(topology, executor),
-        }
-    }
-
-    /// What only opened executors know: each store's ledger, and what is
-    /// left of each grant of `of` when it is an opened CUDA executor.
-    fn runtime_status(&self, topology: &DeviceTopology, of: ExecutorId) -> RuntimeStatus {
-        let charges = topology
-            .stores()
-            .iter()
-            .map(|store| (store.id(), store_ledger(topology, store.id()).claim()))
-            .collect();
         // Read outside the lock: a driver query must not hold up an open.
         let devices = opened()
-            .lock()
-            .expect("opened executors lock poisoned")
             .values()
             .filter_map(Weak::upgrade)
             .collect::<Vec<_>>();
+        Status {
+            sample: self.inventory.sample(topology, &[executor]),
+            runtime: Self::runtime_status(&devices, topology, executor),
+        }
+    }
+
+    /// The status of opened `device`, as [`Self::status`] reads it.
+    pub fn device_status(&self, device: &Arc<DeviceInner>) -> Status {
+        let (topology, executor) = (device.topology(), device.info().id());
+        Status {
+            sample: self.inventory.sample(topology, &[executor]),
+            runtime: Self::runtime_status(std::slice::from_ref(device), topology, executor),
+        }
+    }
+
+    /// What only opened executors know: what is left of each grant of `of`
+    /// on its own memory when it is one of `devices`, an opened CUDA
+    /// executor (`cuMemGetInfo`'s free). A grant on host memory is the
+    /// host's figure, read by the embedder's ledger beside what it holds.
+    fn runtime_status(devices: &[Arc<DeviceInner>], topology: &DeviceTopology, of: ExecutorId) -> RuntimeStatus {
         let free = devices
             .iter()
             .filter(|device| {
@@ -199,44 +292,43 @@ impl Devices {
             });
         let mut grants = Vec::new();
         if let Some(free) = free {
-            let executor = topology
-                .executor(of)
-                .expect("opened executor belongs to topology");
+            let executor = topology.executor(of).expect("opened executor belongs to topology");
             let memory = topology
                 .physical_device(executor.physical())
                 .expect("an executor's device belongs to topology")
                 .memory();
-            for path in topology
-                .access_paths()
-                .iter()
-                .filter(|path| path.executor() == of)
-            {
-                let Some(grant) = path.grant() else {
-                    continue;
-                };
-                let remaining = match memory {
-                    // CUDA's free figure for its own memory bounds the grant.
-                    DeviceMemory::Own => free
-                        .clone()
-                        .map(|value| Reported::new(value, ReportedBy::CudaFree)),
-                    // The free figure of a device whose memory is the host's
-                    // excludes reclaimable page cache and is no bound: the
-                    // grant less what the executor holds is.
-                    DeviceMemory::Host => Ok(Reported::new(
-                        grant
-                            .value
-                            .saturating_sub(path_claim(topology, executor, path)),
-                        grant.by,
-                    )),
-                    DeviceMemory::Undecided => {
-                        unreachable!("an executor of an undecided device has no access path")
-                    }
-                };
-                grants.push((path.id(), remaining));
+            if memory == DeviceMemory::Own {
+                for path in topology.access_paths().iter().filter(|path| {
+                    path.executor() == of
+                        && path
+                            .grant()
+                            .is_some_and(|grant| grant.kind == seismic_topology::GrantKind::DeviceOpened)
+                }) {
+                    grants.push((path.id(), free.clone().map(|value| Reported::new(value, ReportedBy::CudaFree))));
+                }
             }
         }
-        RuntimeStatus { charges, grants }
+        RuntimeStatus { grants }
     }
+}
+
+/// An unbounded [`Tally`] of every store `executor` of `topology` reaches:
+/// the stores of a device opened outside any embedder's ledger.
+fn tallies(topology: &DeviceTopology, executor: &seismic_topology::Executor) -> Vec<Arc<dyn Store>> {
+    let mut identities = Vec::new();
+    let reached = topology
+        .access_paths()
+        .iter()
+        .filter(|path| path.executor() == executor.id())
+        .map(|path| path.store())
+        .chain([topology.host_ram().id()]);
+    for store in reached {
+        let identity = topology.store_identity(store).expect("a path's store belongs to its topology");
+        if !identities.contains(&identity) {
+            identities.push(identity);
+        }
+    }
+    identities.into_iter().map(|identity| Arc::new(Tally::unbounded(identity)) as Arc<dyn Store>).collect()
 }
 
 /// Vulkan is not built on macOS: there a Vulkan request is refused with the
@@ -255,5 +347,23 @@ mod tests {
                 diagnostics: vec!["this build has no Vulkan runtime".into()],
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod opened_tests {
+    use super::*;
+
+    /// An open that panics while it holds the opened executors leaves
+    /// every later open of the process working.
+    #[test]
+    fn a_panicked_open_leaves_later_opens_working() {
+        let panicked = std::thread::spawn(|| {
+            let _held = opened();
+            panic!("the open failed");
+        })
+        .join();
+        assert!(panicked.is_err());
+        Devices::discover(&[]).unwrap().open_backend(BackendName::Cpu).unwrap();
     }
 }

@@ -9,9 +9,12 @@
 //! declaration gains multiplies it: a group is its parameters with their
 //! declared values and form flags ([`Group`]), what admits an assignment
 //! of it is asked of its domain ([`Domain`]), and an assignment exists only
-//! when the search asks for it, one step from one it holds. Planning
+//! when the search asks for it, one step from one it holds, or, for the
+//! rest of a group, when its domain yields it as admissible, a batch at a
+//! time from a walk the restrictions prune ([`Domain::admissible`]). Planning
 //! therefore takes time and memory in the number of declared parameters and
-//! values and in what the search measures, never in their product, and
+//! values, in what the restrictions leave open and in what the search
+//! measures, never in their product, and
 //! nothing bounds it by a count or an instant: neither would be a property
 //! of the declaration, and either would change which configurations exist.
 //!
@@ -26,6 +29,7 @@ use seismic_lang::checked::{
     NativeCondition, NativeEvalError, NativeImplementation, NativeParameter, NativeSpecialization,
     NativeSpecializationError,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What admits configurations of a planned domain, asked one configuration
@@ -52,6 +56,32 @@ pub trait Domain {
         values: &[u64],
     ) -> Result<Option<NativeSpecialization>, PlanError>;
 
+    /// The next at most `limit` assignments of `parameters` that change
+    /// every one of them from `base` and that [`Domain::place`] admits
+    /// under `base` (every other parameter as `base` has it), strictly
+    /// after `after` when given: in the order of the declaration's walk,
+    /// `parameters` in the order given, each over its declared values in
+    /// declaration order, the last varying fastest. What the rest of a
+    /// group is asked for from, one set of changed coordinates at a time,
+    /// so a search never places what does not exist. The work of a batch
+    /// is the declared assignments between the resume point and the
+    /// batch's last item that no prefix of the declaration's `where`
+    /// excludes (a `where` that decides no prefix, such as `A + B + C + D
+    /// == 4`, walks them all to yield one item or none): never the set's
+    /// whole product unless the walk is to exhaustion, and then at most
+    /// the group's declared product. V4.1's Metal
+    /// attention_decode declares 129,024 assignments of which 28 are
+    /// admissible; a walk that placed every declared one took the tuning
+    /// budget's planning time on a load, and over ten minutes in a
+    /// survey's replay of thousands of searches.
+    fn admissible(
+        &self,
+        base: &NativeSpecialization,
+        parameters: &[ParameterAddress],
+        after: Option<&[u64]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u64>>, PlanError>;
+
     /// The key `specialization` is expected to run under at timed point
     /// `point`, where the configuration it is a change of ran under
     /// `baseline`: what it would be measured as there, known before it is
@@ -74,9 +104,21 @@ pub fn distance(
     base: &NativeSpecialization,
     candidate: &NativeSpecialization,
 ) -> (usize, usize) {
+    distance_of(
+        parameters
+            .iter()
+            .map(|(address, values)| (*values, address.value(base), address.value(candidate))),
+    )
+}
+
+/// [`distance`] over each parameter's declared values with its value in the
+/// base and in the candidate, for a domain that holds its configurations'
+/// values by position rather than by name.
+pub(crate) fn distance_of<'v>(
+    parameters: impl IntoIterator<Item = (&'v [u64], u64, u64)>,
+) -> (usize, usize) {
     let mut distance = (0, 0);
-    for (address, values) in parameters {
-        let (from, to) = (address.value(base), address.value(candidate));
+    for (values, from, to) in parameters {
         if from != to {
             let between = values
                 .iter()
@@ -96,13 +138,22 @@ pub struct PointShape {
 }
 
 /// The lexical address of one tuning parameter.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ParameterAddress {
     Entry(String),
     Launch { ordinal: usize, name: String },
 }
 
 impl ParameterAddress {
+    /// The address as a declaration's walk names a parameter: its launch's
+    /// ordinal, none for an entry parameter, and its name.
+    pub(crate) fn site(&self) -> (Option<usize>, &str) {
+        match self {
+            Self::Entry(name) => (None, name),
+            Self::Launch { ordinal, name } => (Some(*ordinal), name),
+        }
+    }
+
     pub(crate) fn value(&self, specialization: &NativeSpecialization) -> u64 {
         match self {
             Self::Entry(name) => specialization.param(name),
@@ -208,18 +259,22 @@ impl Iterator for Assignments<'_> {
     }
 }
 
-/// Every subset of `count` of the positions `0..of`, in lexicographic
-/// order, one at a time.
-struct Subsets {
+/// Every non-empty subset of the positions `0..of`, one at a time, nearest
+/// first: the fewer positions first and, of one number, in lexicographic
+/// order. The order in which a change of a configuration is looked for
+/// coordinate by coordinate, by [`TuningPartition::nearest`] and by a
+/// search asking for the rest of a group: one coordinate changed, then two,
+/// and so on.
+pub(crate) struct Subsets {
     of: usize,
     next: Option<Vec<usize>>,
 }
 
 impl Subsets {
-    fn new(of: usize, count: usize) -> Self {
+    pub(crate) fn nearest_first(of: usize) -> Self {
         Self {
             of,
-            next: (count <= of).then(|| (0..count).collect()),
+            next: (of > 0).then(|| vec![0]),
         }
     }
 }
@@ -230,18 +285,23 @@ impl Iterator for Subsets {
     fn next(&mut self) -> Option<Vec<usize>> {
         let current = self.next.take()?;
         let count = current.len();
-        // The last position that can still move right.
-        if let Some(moved) = (0..count)
+        // The last position that can still move right, those after it
+        // following it; past the last subset of a number, the first of one
+        // more.
+        self.next = match (0..count)
             .rev()
             .find(|&position| current[position] < self.of - (count - position))
         {
-            let mut following = current.clone();
-            following[moved] += 1;
-            for position in moved + 1..count {
-                following[position] = following[position - 1] + 1;
+            Some(moved) => {
+                let mut following = current.clone();
+                following[moved] += 1;
+                for position in moved + 1..count {
+                    following[position] = following[position - 1] + 1;
+                }
+                Some(following)
             }
-            self.next = Some(following);
-        }
+            None => (count < self.of).then(|| (0..=count).collect()),
+        };
         Some(current)
     }
 }
@@ -254,7 +314,7 @@ impl Iterator for Subsets {
 /// it has ([`Group::steps`], [`Group::form_starts`],
 /// [`Group::neighbours`]), and its domain says which of them the
 /// declaration admits ([`Domain`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub launches: Vec<usize>,
     pub parameters: Vec<ParameterAddress>,
@@ -367,7 +427,7 @@ impl Group {
 /// The partition of a declared domain: its independent groups, the
 /// parameters that only choose which launch serves which rows, and the
 /// launches each point can run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuningPartition {
     pub groups: Vec<Group>,
     /// Entry parameters used solely to choose a launch's active row band,
@@ -412,7 +472,7 @@ impl TuningPartition {
     /// that configuration as it stands; none when it does not. The checked
     /// declaration is the admissibility authority.
     pub fn place(
-        implementation: &NativeImplementation,
+        implementation: &seismic_lang::checked::OnDevice,
         base: &NativeSpecialization,
         parameters: &[ParameterAddress],
         values: &[u64],
@@ -429,6 +489,36 @@ impl TuningPartition {
             Err(NativeSpecializationError::Inadmissible) => Ok(None),
             Err(error) => Err(PlanError::Declaration(error)),
         }
+    }
+
+    /// The next at most `limit` assignments changing every one of
+    /// `parameters` that the declaration admits with every other parameter
+    /// as `base` has it, after `after` ([`Domain::admissible`]): the
+    /// declaration's own walk of its admissible configurations
+    /// ([`NativeImplementation::walk_admissible_moving`]), which does not
+    /// extend a prefix its restrictions already exclude and resumes past
+    /// `after` without visiting what precedes it, so the work follows what
+    /// they leave open up to the batch, not the declared product. Each
+    /// assignment yielded is one [`Self::place`] admits.
+    pub fn admissible(
+        implementation: &seismic_lang::checked::OnDevice,
+        base: &NativeSpecialization,
+        parameters: &[ParameterAddress],
+        after: Option<&[u64]>,
+        limit: usize,
+    ) -> Result<Vec<Vec<u64>>, PlanError> {
+        let mut admitted = Vec::new();
+        if limit == 0 {
+            return Ok(admitted);
+        }
+        let moved = parameters.iter().map(ParameterAddress::site).collect::<Vec<_>>();
+        implementation
+            .walk_admissible_moving(base, &moved, after, || true, |configuration| {
+                admitted.push(parameters.iter().map(|address| address.value(configuration)).collect());
+                admitted.len() < limit
+            })
+            .map_err(PlanError::Declaration)?;
+        Ok(admitted)
     }
 
     /// The admissible configuration that has `parameters` at `values`
@@ -451,7 +541,7 @@ impl TuningPartition {
     /// admits any: the work is the size of the restrictions the change
     /// violates, not of the domain.
     pub fn nearest(
-        implementation: &NativeImplementation,
+        implementation: &seismic_lang::checked::OnDevice,
         base: &NativeSpecialization,
         parameters: &[ParameterAddress],
         values: &[u64],
@@ -463,7 +553,7 @@ impl TuningPartition {
             .iter()
             .zip(values)
             .fold(base.clone(), |fixed, (address, value)| address.set(fixed, *value));
-        let mut narrowed = implementation.clone();
+        let mut narrowed = implementation.implementation().clone();
         narrowed.constraint = match implementation
             .constraint
             .as_ref()
@@ -510,45 +600,33 @@ impl TuningPartition {
                 (address, values)
             })
             .collect::<Vec<_>>();
-        for changed in 1..=free.len() {
-            let mut nearest = None::<((usize, usize), NativeSpecialization)>;
-            for moved in Subsets::new(free.len(), changed) {
-                let others = moved
-                    .iter()
-                    .map(|position| {
-                        let (address, values) = &free[*position];
-                        let held = address.value(&fixed);
-                        values
-                            .iter()
-                            .copied()
-                            .filter(|value| *value != held)
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                for assignment in Assignments::of(others.iter().map(Vec::as_slice).collect()) {
-                    let candidate = moved
-                        .iter()
-                        .zip(assignment)
-                        .fold(fixed.clone(), |candidate, (position, value)| {
-                            free[*position].0.set(candidate, value)
-                        });
-                    match implementation.validate(&candidate) {
-                        Ok(()) => {
-                            let distance = distance(&free, &fixed, &candidate);
-                            if nearest.as_ref().is_none_or(|(least, _)| distance < *least) {
-                                nearest = Some((distance, candidate));
-                            }
-                        }
-                        Err(NativeSpecializationError::Inadmissible) => {}
-                        Err(error) => return Err(PlanError::Declaration(error)),
+        // Each set of free parameters changed, nearest first, walked by the
+        // declaration's own walk of what it admits changing exactly that
+        // set ([`NativeImplementation::walk_admissible_moving`]), in the
+        // order of the tie-break: a set of one more changed parameter is
+        // farther than any change of fewer, so the first number that
+        // admits any decides.
+        let mut nearest = None::<((usize, usize), NativeSpecialization)>;
+        for moved in Subsets::nearest_first(free.len()) {
+            if nearest.as_ref().is_some_and(|((changed, _), _)| *changed < moved.len()) {
+                break;
+            }
+            let addresses = moved.iter().map(|position| &free[*position].0).collect::<Vec<_>>();
+            let sites = addresses.iter().map(|address| address.site()).collect::<Vec<_>>();
+            implementation
+                .walk_admissible_moving(&fixed, &sites, None, || true, |admitted| {
+                    let candidate = addresses.iter().fold(fixed.clone(), |candidate, address| {
+                        address.set(candidate, address.value(admitted))
+                    });
+                    let distance = distance(&free, &fixed, &candidate);
+                    if nearest.as_ref().is_none_or(|(least, _)| distance < *least) {
+                        nearest = Some((distance, candidate));
                     }
-                }
-            }
-            if let Some((_, nearest)) = nearest {
-                return Ok(Some(nearest));
-            }
+                    true
+                })
+                .map_err(PlanError::Declaration)?;
         }
-        Ok(None)
+        Ok(nearest.map(|(_, nearest)| nearest))
     }
 
     /// Every parameter the plan moves with its value in a configuration
@@ -602,7 +680,7 @@ pub fn whole(
 
 /// One point as planned: the launches that can run there, each under some
 /// assignment of the parameters its condition reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedPoint {
     pub label: String,
     pub active: Vec<usize>,
@@ -837,7 +915,7 @@ fn declared_values<'i>(
 /// parameters conditions read are assigned for this, a launch or a pair at
 /// a time; the domain's other parameters are never assigned at all.
 pub fn partition(
-    implementation: &NativeImplementation,
+    implementation: &seismic_lang::checked::OnDevice,
     statics: &NativeSpecialization,
     points: &[PointShape],
 ) -> Result<TuningPartition, PlanError> {
@@ -1042,19 +1120,20 @@ pub fn partition(
         });
     }
     let mut components = BTreeMap::<usize, Vec<usize>>::new();
-    for launch in tuned {
+    for launch in measured {
         components
             .entry(root(&mut parents, launch))
             .or_default()
             .push(launch);
     }
-    // A bounded workload need not reach every declared launch. An entirely
-    // unserved independent component keeps its declared default; there is no
-    // measurement from which to choose a different configuration. Components
-    // coupled to a served launch still participate in that launch's search.
+    // A bounded workload need not reach every declared launch. Unserved
+    // launches keep their declared defaults: there is no measurement from
+    // which to choose a different configuration for their parameters, and
+    // including them in a served launch's group would inflate the group with
+    // inert axes. Served launches coupled by shared parameters or `where`
+    // restrictions stay in one group.
     let mut groups = components
         .into_values()
-        .filter(|launches| launches.iter().any(|launch| measured.contains(launch)))
         .map(|launches| {
             let parameters = owners
                 .iter()
@@ -1108,7 +1187,7 @@ mod tests {
     use seismic_lang::checked::{SourceFile, SourceSet};
     use seismic_lang::registry::BackendName;
 
-    fn implementation(last_when: &str) -> NativeImplementation {
+    fn implementation(last_when: &str) -> seismic_lang::checked::OnDevice {
         checked(format!(
             "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"scale.metal\":\n    params (BATCH_FROM in [5, 3] default 5)\n    launch gemv when N < BATCH_FROM:\n        params (SIMDGROUPS in [16, 8] default 16, ROWS in [1, 2] default 1)\n        threadgroups (ceil_div(N, SIMDGROUPS * ROWS), 1, 1)\n        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)\n    launch batch when N >= BATCH_FROM and N <= 16:\n        params (SIMDGROUPS in [8, 4] default 8, ROWS in [2, 1] default 2)\n        threadgroups (ceil_div(N, SIMDGROUPS * ROWS), 1, 1)\n        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)\n    launch gemm when {last_when}:\n        params (TILE in [64, 128] default 64)\n        threadgroups (ceil_div(N, TILE), 1, 1)\n        threads_per_threadgroup (128, 1, 1)\n"
         ))
@@ -1126,7 +1205,7 @@ mod tests {
 
     /// The fixture's implementation, checked with a source whose kernels
     /// take `ROWS`, `TILE` and `TOKENS` as template parameters.
-    fn checked(text: String) -> NativeImplementation {
+    fn checked(text: String) -> seismic_lang::checked::OnDevice {
         let module = seismic_lang::native_source::check_fixture(
             SourceSet::new(vec![SourceFile {
                 path: "scale.seismic".into(),
@@ -1138,19 +1217,19 @@ mod tests {
         module
             .native_implementation(module.entries()[0].id, BackendName::Metal)
             .unwrap()
-            .clone()
+            .at_device(&seismic_lang::device::BackendFloor(BackendName::Metal))
     }
 
     /// Structural forms whose launch parameters `where` holds at their
     /// defaults outside the form, as the projection entries declare them.
-    fn forms() -> NativeImplementation {
+    fn forms() -> seismic_lang::checked::OnDevice {
         checked(
             "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"scale.metal\":\n    params (BATCH_FROM in [5, 3] default 5, form TALL in [1, 0] default 1, form PACK in [0, 1] default 0)\n    where (PACK == 0 or TALL == 1) and (TALL == 1 or TILE == 64) and (PACK == 1 or (TOKENS == 4 and AHEAD == 0))\n    scratch staged bytes (N * 4 + TALL * 64) when N > 16\n    launch gemv when N < BATCH_FROM:\n        params (SIMDGROUPS in [16, 8, 4] default 16, ROWS in [1, 2, 4] default 1)\n        threadgroups (ceil_div(N, SIMDGROUPS * ROWS), 1, 1)\n        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)\n    launch batch when N >= BATCH_FROM and N <= 16:\n        params (SIMDGROUPS in [8, 4] default 8, ROWS in [2, 1] default 2)\n        threadgroups (ceil_div(N, SIMDGROUPS * ROWS), 1, 1)\n        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)\n    launch gemm when N > 16 and PACK == 0:\n        params (TILE in [64, 128, 32] default 64)\n        threadgroups (ceil_div(N, TILE), 1, 1)\n        threads_per_threadgroup (128, 1, 1)\n    launch packed when N > 16 and PACK == 1 and TALL == 1:\n        params (TOKENS in [4, 2] default 4, AHEAD in [0, 1] default 0)\n        threadgroups (ceil_div(N, TOKENS), 1, 1)\n        threads_per_threadgroup (128, 1, 1)\n"
                 .into(),
         )
     }
 
-    fn constrained() -> NativeImplementation {
+    fn constrained() -> seismic_lang::checked::OnDevice {
         checked("fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"scale.metal\":\n    params (BATCH_FROM in [5, 3] default 5)\n    where BATCH_FROM >= 3\n    launch gemv when N < BATCH_FROM:\n        params (ROWS in [1, 2] default 1)\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch batch when N >= BATCH_FROM:\n        params (ROWS in [1, 2] default 1)\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n".into())
     }
 
@@ -1158,12 +1237,12 @@ mod tests {
     /// declaration admits that configuration.
     fn assemble(
         plan: &TuningPartition,
-        implementation: &NativeImplementation,
+        implementation: &seismic_lang::checked::OnDevice,
         groups: &[Vec<u64>],
         boundary: &[u64],
     ) -> Option<NativeSpecialization> {
         let default = implementation
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let (parameters, values) = plan.assembled(groups, boundary);
         TuningPartition::place(implementation, &default, &parameters, &values).unwrap()
@@ -1179,12 +1258,15 @@ mod tests {
     }
 
     impl Materialised {
-        fn of(implementation: &NativeImplementation) -> Self {
-            Self {
-                admissible: implementation
-                    .admissible(&NativeSpecialization::new())
-                    .unwrap(),
-            }
+        fn of(implementation: &seismic_lang::checked::OnDevice) -> Self {
+            let mut admissible = Vec::new();
+            implementation
+                .walk_admissible(&NativeSpecialization::new(), |configuration| {
+                    admissible.push(configuration.clone());
+                    true
+                })
+                .unwrap();
+            Self { admissible }
         }
 
         fn active_sets(
@@ -1296,7 +1378,7 @@ mod tests {
         assert_eq!(plan.points[1].active, [0, 1]);
         assert_eq!(plan.points[4].active, [2]);
         let defaults = implementation
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         assert_eq!(code_values(&implementation, &defaults, 0), [1]);
         assert_eq!(code_values(&implementation, &defaults, 1), [2]);
@@ -1316,25 +1398,29 @@ mod tests {
 
     #[test]
     fn guarded_boundary_completes_with_a_legal_local_witness() {
-        let mut implementation = forms();
-        let constraint = implementation.constraint.take().unwrap();
-        implementation.constraint = Some(NativeCondition::And(
-            Box::new(constraint),
-            Box::new(NativeCondition::Or(
-                Box::new(NativeCondition::Compare {
-                    left: seismic_lang::checked::NativeNatExpr::Parameter("PACK".into()),
-                    comparison: seismic_lang::checked::NativeComparison::Eq,
-                    right: seismic_lang::checked::NativeNatExpr::Constant(0),
-                }),
-                Box::new(NativeCondition::Compare {
-                    left: seismic_lang::checked::NativeNatExpr::Parameter("TILE".into()),
-                    comparison: seismic_lang::checked::NativeComparison::Eq,
-                    right: seismic_lang::checked::NativeNatExpr::Constant(128),
-                }),
-            )),
-        ));
+        let implementation = forms()
+            .adjusted::<std::convert::Infallible>(|implementation| {
+                let constraint = implementation.constraint.take().unwrap();
+                implementation.constraint = Some(NativeCondition::And(
+                    Box::new(constraint),
+                    Box::new(NativeCondition::Or(
+                        Box::new(NativeCondition::Compare {
+                            left: seismic_lang::checked::NativeNatExpr::Parameter("PACK".into()),
+                            comparison: seismic_lang::checked::CmpOp::Eq,
+                            right: seismic_lang::checked::NativeNatExpr::Constant(0),
+                        }),
+                        Box::new(NativeCondition::Compare {
+                            left: seismic_lang::checked::NativeNatExpr::Parameter("TILE".into()),
+                            comparison: seismic_lang::checked::CmpOp::Eq,
+                            right: seismic_lang::checked::NativeNatExpr::Constant(128),
+                        }),
+                    )),
+                ));
+                Ok(())
+            })
+            .unwrap();
         let statics = NativeSpecialization::new();
-        let default = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let default = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         let pack = [ParameterAddress::Entry("PACK".into())];
         // The defaults with the boundary moved are not admissible: the
         // packed form needs the other tile.
@@ -1384,7 +1470,7 @@ mod tests {
                 .into(),
         );
         let default = implementation
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let wide = [ParameterAddress::Entry("WIDE".into())];
         let values = |specialization: &NativeSpecialization| {
@@ -1409,7 +1495,7 @@ mod tests {
                 .into(),
         );
         let default = tied
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let nearest = TuningPartition::nearest(&tied, &default, &wide, &[1])
             .unwrap()
@@ -1436,7 +1522,7 @@ mod tests {
             forms(),
         ] {
             let statics = NativeSpecialization::new();
-            let default = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+            let default = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
             let materialised = Materialised::of(&implementation);
             // Every served range, and ranges that leave launches unserved.
             for served in [&points()[..], &points()[..2], &points()[3..]] {
@@ -1666,10 +1752,37 @@ mod tests {
             Some(5)
         );
         assert_eq!(assemble(&plan, &implementation, &first, &[3]), None);
-        let default = implementation.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let default = implementation.default_specialization_without_device(&statics).unwrap().unwrap();
         assert_eq!(
             TuningPartition::nearest(&implementation, &default, &plan.boundary, &[3]),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn unserved_coupled_launches_do_not_pollute_served_group() {
+        let implementation = checked(
+            "fn scale[N](x: &tensor[N] f32) -> tensor[N] f32:\n    return to_owned(x)\n\nnative scale for metal from \"scale.metal\":\n    params (LANES in [16, 32] default 32, DEAD_ENTRY in [0, 1] default 0)\n    where LANES >= 16 or DEAD_ENTRY == 0\n    launch active_gemv when N <= 8:\n        params (ROWS in [1, 2] default 1)\n        threadgroups (ceil_div(N, ROWS * 32 / LANES), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch dead_batch when N > 16:\n        params (TILE in [16, 32, 64, 128] default 16, TOKENS in [1, 2, 4, 8] default 1)\n        reads (LANES, DEAD_ENTRY)\n        threadgroups (ceil_div(N, TILE * TOKENS), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n"
+                .into(),
+        );
+        let served = [PointShape {
+            label: "m8".into(),
+            dimensions: BTreeMap::from([("N".into(), 8)]),
+        }];
+        let plan = partition(&implementation, &NativeSpecialization::new(), &served).unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        let group = &plan.groups[0];
+        assert_eq!(group.launches, [0]);
+        assert_eq!(
+            group.parameters,
+            [
+                ParameterAddress::Entry("LANES".into()),
+                ParameterAddress::Launch {
+                    ordinal: 0,
+                    name: "ROWS".into(),
+                },
+            ]
+        );
+        assert_eq!(group.declared(), 4);
     }
 }

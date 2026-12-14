@@ -11,36 +11,59 @@
 //! prepared the model the job ends; a load whose Prepare did not finish leaves the job waiting.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use magnitude_engine::worker::Preparation as WorkerPreparation;
+use futures_util::StreamExt as _;
+use magnitude_engine::worker::{
+    Preparation as WorkerPreparation, PricedError, PricedFailure, run_priced,
+};
 use magnitude_engine::worker::protocol::LoadProgress;
 use magnitude_service_contracts::models::{
-    CatalogOptimizationProgress, CatalogOptimizationStage, ModelId, ModelLoadDevice,
+    ModelAssessments, ModelId, ModelLoadDevice, ModelOptimizationProgress, ModelOptimizationStage,
 };
 use magnitude_service_models::{ServableModelBundleKey, servable_model_bundle_key_for_bundle};
 use tokio::sync::watch;
 
-use super::controller::{ResidencyEnvironment, load_plan, preview, priced, request_prices};
+use super::controller::{
+    ASSESSMENT_WAIT, ResidencyEnvironment, ServedProfile, load_plan, preview, request_prices,
+    served_profile, settle_prices,
+};
 use super::worker::EngineWorker;
 use super::{ModelOperationFailure, ResidencyWorker as _};
 use crate::device_lock::{DeviceHold, DeviceJob, DeviceLock};
 
-type Report = Arc<dyn Fn(CatalogOptimizationProgress) + Send + Sync>;
+type Report = Arc<dyn Fn(ModelOptimizationProgress) + Send + Sync>;
 
-/// The preparation jobs, one per bundle, running or waiting for the device, and the loads of
-/// each bundle requested and not yet ended.
+/// The identity of a preparation job or load: its bundle and the served context length it tunes for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PreparationKey {
+    pub(crate) bundle: ServableModelBundleKey,
+    pub(crate) context_length: u32,
+}
+
+impl PreparationKey {
+    pub(crate) fn new(bundle: ServableModelBundleKey, context_length: u32) -> Self {
+        Self {
+            bundle,
+            context_length,
+        }
+    }
+}
+
+/// The preparation jobs, one per `(bundle, context_length)`, running or waiting for the device,
+/// and the loads of each key requested and not yet ended.
 #[derive(Clone, Default)]
 pub(crate) struct PreparationJobs(Arc<Mutex<Preparations>>);
 
 #[derive(Default)]
 struct Preparations {
-    jobs: HashMap<ServableModelBundleKey, PreparationJob>,
-    loads: HashMap<ServableModelBundleKey, usize>,
+    jobs: HashMap<PreparationKey, PreparationJob>,
+    loads: HashMap<PreparationKey, usize>,
 }
 
-/// A job's progress report, its worker while one runs, and what loads of its bundle did:
-/// whether one's Prepare reports for the waiting job, and whether one prepared the bundle.
+/// A job's progress report, its worker while one runs, and what loads of its key did:
+/// whether one's Prepare reports for the waiting job, whether one prepared the key, and whether
+/// the job was cancelled by a configuration change.
 struct PreparationJob {
     report: Report,
     device: Option<ModelLoadDevice>,
@@ -48,28 +71,29 @@ struct PreparationJob {
     running: bool,
     load_reporting: bool,
     prepared: bool,
+    cancelled: bool,
     changed: watch::Sender<()>,
 }
 
 /// A registered job; dropping it unregisters the job.
 struct PreparationGuard {
     jobs: PreparationJobs,
-    key: ServableModelBundleKey,
+    key: PreparationKey,
     changed: watch::Receiver<()>,
 }
 
-/// A requested load of a bundle, until the request ends: a job of that bundle leaves the device
+/// A requested load of a key, until the request ends: a job of that key leaves the device
 /// to it meanwhile.
 pub(crate) struct LoadRequest {
     jobs: PreparationJobs,
-    key: ServableModelBundleKey,
+    key: PreparationKey,
 }
 
-/// A load's Prepare sequence for a bundle, reported as its job's progress while the job waits.
+/// A load's Prepare sequence for a key, reported as its job's progress while the job waits.
 /// Dropped without [`LoadPreparation::prepared`], the job waits again.
 pub(crate) struct LoadPreparation {
     jobs: PreparationJobs,
-    key: ServableModelBundleKey,
+    key: PreparationKey,
     progression: OptimizationProgression,
     prepared: bool,
 }
@@ -77,7 +101,7 @@ pub(crate) struct LoadPreparation {
 impl PreparationJobs {
     /// Register a job for `key`, reporting through `report`, unless one already runs or waits
     /// for it.
-    fn register(&self, key: ServableModelBundleKey, report: Report) -> Option<PreparationGuard> {
+    fn register(&self, key: PreparationKey, report: Report) -> Option<PreparationGuard> {
         let mut preparations = self.0.lock().expect("preparation job lock");
         if preparations.jobs.contains_key(&key) {
             return None;
@@ -92,6 +116,7 @@ impl PreparationJobs {
                 running: false,
                 load_reporting: false,
                 prepared: false,
+                cancelled: false,
                 changed,
             },
         );
@@ -102,10 +127,44 @@ impl PreparationJobs {
         })
     }
 
-    /// A load of `key` was requested: a job of that bundle leaves the device to it until the
+    /// Cancel any running or waiting optimization jobs for `bundle` (for example when its serving
+    /// context changed), terminating their worker processes if active.
+    pub(crate) fn cancel_bundle(&self, bundle: &ServableModelBundleKey) {
+        let workers = {
+            let mut preparations = self.0.lock().expect("preparation job lock");
+            let mut workers = Vec::new();
+            for (key, job) in &mut preparations.jobs {
+                if &key.bundle == bundle {
+                    job.cancelled = true;
+                    job.changed.send_replace(());
+                    if let Some(worker) = job.worker.take() {
+                        workers.push(worker);
+                    }
+                }
+            }
+            workers
+        };
+        for worker in workers {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(magnitude_service_utils::blocking::run(move || {
+                    worker.end(
+                        "preparation_cancelled",
+                        "the model's serving configuration changed",
+                    );
+                }));
+            } else {
+                worker.end(
+                    "preparation_cancelled",
+                    "the model's serving configuration changed",
+                );
+            }
+        }
+    }
+
+    /// A load of `key` was requested: a job of that key leaves the device to it until the
     /// request ends. Taken before the residency releases another model, whose release frees the
     /// device.
-    pub(crate) fn request(&self, key: ServableModelBundleKey) -> LoadRequest {
+    pub(crate) fn request(&self, key: PreparationKey) -> LoadRequest {
         let mut preparations = self.0.lock().expect("preparation job lock");
         *preparations.loads.entry(key.clone()).or_default() += 1;
         if let Some(job) = preparations.jobs.get(&key) {
@@ -118,7 +177,7 @@ impl PreparationJobs {
     }
 
     /// A load of `key` on `device` starts its Prepare sequence.
-    pub(crate) fn load(&self, key: ServableModelBundleKey, device: ModelLoadDevice) -> LoadPreparation {
+    pub(crate) fn load(&self, key: PreparationKey, device: ModelLoadDevice) -> LoadPreparation {
         LoadPreparation {
             jobs: self.clone(),
             key,
@@ -130,7 +189,7 @@ impl PreparationJobs {
     /// `f` on `key`'s job, if one is registered, with whether a load of `key` is requested.
     fn with_job<T>(
         &self,
-        key: &ServableModelBundleKey,
+        key: &PreparationKey,
         f: impl FnOnce(&mut PreparationJob, bool) -> T,
     ) -> Option<T> {
         let mut preparations = self.0.lock().expect("preparation job lock");
@@ -182,7 +241,7 @@ impl Drop for LoadPreparation {
                 job.prepared = true;
                 job.changed.send_replace(());
             } else if std::mem::take(&mut job.load_reporting) && !job.running {
-                (job.report)(CatalogOptimizationProgress::waiting(job.device.clone()));
+                (job.report)(ModelOptimizationProgress::waiting(job.device.clone()));
             }
         });
     }
@@ -193,6 +252,7 @@ enum Admission {
     Run(DeviceJob),
     Wait { loading: bool },
     Prepared,
+    Cancelled,
 }
 
 impl PreparationGuard {
@@ -202,13 +262,17 @@ impl PreparationGuard {
             .expect("a guarded job is registered")
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.job(|job, _| job.cancelled)
+    }
+
     /// The device a load of the job's model selects, once previewed.
     fn select(&self, device: ModelLoadDevice) {
         self.job(|job, _| job.device = Some(device));
     }
 
     /// Report the job's own progress.
-    fn report(&self, progress: CatalogOptimizationProgress) {
+    fn report(&self, progress: ModelOptimizationProgress) {
         self.job(|job, _| (job.report)(progress));
     }
 
@@ -217,10 +281,13 @@ impl PreparationGuard {
         self.job(|job, _| job.worker = Some(worker));
     }
 
-    /// The device for the job, `taken` or from `device`, unless a load of its bundle has
-    /// prepared it or wants the device.
+    /// The device for the job, `taken` or from `device`, unless a load of its key has
+    /// prepared it, cancelled it, or wants the device.
     fn admit(&self, device: &DeviceLock, taken: Option<DeviceJob>) -> Admission {
         self.job(|job, loading| {
+            if job.cancelled {
+                return Admission::Cancelled;
+            }
             if job.prepared {
                 return Admission::Prepared;
             }
@@ -245,7 +312,7 @@ impl PreparationGuard {
             job.running = false;
             job.worker = None;
             if !job.load_reporting {
-                (job.report)(CatalogOptimizationProgress::waiting(job.device.clone()));
+                (job.report)(ModelOptimizationProgress::waiting(job.device.clone()));
             }
         });
     }
@@ -264,7 +331,13 @@ impl Drop for PreparationGuard {
             .remove(&self.key)
             .and_then(|job| job.worker);
         if let Some(worker) = worker {
-            worker.end("preparation_ended", "the installation's optimization ended");
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(magnitude_service_utils::blocking::run(move || {
+                    worker.end("preparation_ended", "the installation's optimization ended");
+                }));
+            } else {
+                worker.end("preparation_ended", "the installation's optimization ended");
+            }
         }
     }
 }
@@ -273,11 +346,12 @@ impl Drop for PreparationGuard {
 /// model installed; one that did not finish is logged and left to the next load.
 pub(crate) async fn optimize(
     environment: &ResidencyEnvironment,
+    assessments: &OnceLock<Arc<dyn ModelAssessments>>,
     jobs: &PreparationJobs,
     model_id: &ModelId,
     progress: Report,
 ) {
-    let outcome = prepare(environment, jobs, model_id, progress).await;
+    let outcome = prepare(environment, assessments, jobs, model_id, progress).await;
     match outcome {
         Ok(Preparation::Prepared) => tracing::info!(%model_id, "installed model optimized"),
         Ok(Preparation::Skipped(reason)) => {
@@ -299,107 +373,214 @@ enum Preparation {
 
 async fn prepare(
     environment: &ResidencyEnvironment,
+    assessments: &OnceLock<Arc<dyn ModelAssessments>>,
     jobs: &PreparationJobs,
     model_id: &ModelId,
     progress: Report,
 ) -> Result<Preparation, ModelOperationFailure> {
-    let configuration = environment.model_variants.serving_configuration(model_id)?;
-    let key = servable_model_bundle_key_for_bundle(&configuration.bundle);
-    let Some(mut job) = jobs.register(key, Arc::clone(&progress)) else {
-        return Ok(Preparation::Skipped("the bundle is already being prepared"));
-    };
-    let resolved = environment.configurations.resolve(&configuration).await?;
-    // A model this device cannot load has nothing to tune for.
-    // Its plan waits for its prices as a load's does, holding nothing of the device.
-    let previewed = priced(
-        &environment.device,
-        || preview(&environment.catalog, &resolved),
-        || request_prices(&environment.catalog, &resolved),
-    );
-    let Ok(preview) = previewed.await else {
-        return Ok(Preparation::Skipped("the load preview failed"));
-    };
-    let device = load_plan(&preview)?.device;
-    job.select(device.clone());
-    let manifest = resolved.manifest.clone();
-    loop {
-        let Some(hold) = take_device(&environment.device, &mut job).await else {
-            return Ok(Preparation::Skipped("its model was loaded, and the load prepared it"));
-        };
-        job.report(CatalogOptimizationProgress::preparing(Some(device.clone())));
-        let mut preemption = hold.preemption();
-        let spawned = EngineWorker::spawn(&environment.launcher, DeviceHold::Job(hold)).map_err(
-            |error| ModelOperationFailure::new("worker_spawn_failed", format!("{error:#}"), true),
-        )?;
-        let worker = Arc::clone(&spawned.worker);
-        job.attach(Arc::clone(&worker));
-        let preparing = magnitude_service_utils::blocking::run({
-            let manifest = manifest.clone();
-            let progress = Arc::clone(&progress);
-            let mut progression = OptimizationProgression::new(device.clone());
-            move || {
-                magnitude_engine::worker::prepare(
-                    &manifest,
-                    || Ok(spawned.into_process()),
-                    move |update| {
-                        if let Some(update) = progression.advance(update) {
-                            progress(update);
-                        }
-                    },
-                )
+    let mut configuration = environment.model_variants.serving_configuration(model_id)?;
+    if let Some(assessments) = assessments.get() {
+        let mut changes = assessments.watch();
+        let deadline = tokio::time::Instant::now() + ASSESSMENT_WAIT;
+        loop {
+            let expected_choice = environment.model_variants.model_context_choice(model_id);
+            let snapshot = assessments.snapshot().await?;
+            match served_profile(&snapshot, model_id, &configuration.profile, expected_choice) {
+                ServedProfile::Served(profile) => {
+                    configuration = environment.model_variants.serving_configuration(model_id)?;
+                    if environment.model_variants.model_context_choice(model_id) != expected_choice
+                    {
+                        continue;
+                    }
+                    configuration.profile = profile;
+                    break;
+                }
+                ServedProfile::Refused(_) => {
+                    return Ok(Preparation::Skipped(
+                        "the model does not fit or is unsupported",
+                    ));
+                }
+                ServedProfile::Unassessed => break,
+                ServedProfile::Assessing => {}
             }
-        });
-        tokio::pin!(preparing);
-        // A load wanting the device preempts the job: its worker is killed, and the load proceeds
-        // once it is proven retired.
-        let (prepared, preempted) = tokio::select! {
-            prepared = &mut preparing => (prepared, false),
-            () = preemption.preempted() => {
-                worker.end("preparation_preempted", "a load takes the device");
-                (preparing.as_mut().await, true)
-            }
-        };
-        match prepared {
-            Ok(WorkerPreparation::Prepared | WorkerPreparation::Unneeded) => {
-                return Ok(Preparation::Prepared);
-            }
-            Ok(WorkerPreparation::Unshared) => {
-                return Ok(Preparation::Skipped("the configuration names no kernel cache"));
-            }
-            Ok(WorkerPreparation::Incomplete(_)) | Err(_) if preempted => {
-                tracing::info!(%model_id, "installed model optimization preempted; it waits for the device again");
-            }
-            Ok(WorkerPreparation::Incomplete(error)) | Err(error) => {
-                return Err(ModelOperationFailure::new(
-                    "model_optimization_failed",
-                    match worker.diagnostics() {
-                        diagnostics if diagnostics.is_empty() => error.to_string(),
-                        diagnostics => format!("{error}; worker diagnostics: {diagnostics}"),
-                    },
-                    error.retryable(),
-                ));
+            match tokio::time::timeout_at(deadline, changes.next()).await {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    return Ok(Preparation::Skipped("assessment timed out"));
+                }
             }
         }
     }
+    let key = PreparationKey::new(
+        servable_model_bundle_key_for_bundle(&configuration.bundle),
+        configuration.profile.context_length,
+    );
+    let Some(job) = jobs.register(key, Arc::clone(&progress)) else {
+        return Ok(Preparation::Skipped("the bundle is already being prepared"));
+    };
+    let resolved = environment.configurations.resolve(&configuration).await?;
+    let manifest = resolved.manifest.clone();
+    // A model this device cannot load has nothing to tune for; its plan and Prepare wait for
+    // standing figures through `run_priced` while holding nothing of the device.
+    let outcome = run_priced(
+        || preview(&environment.catalog, &resolved.configuration),
+        || {
+            settle_prices(
+                &environment.device,
+                &environment.measurement,
+                request_prices(&environment.catalog, &resolved.configuration),
+            )
+        },
+        || std::future::ready(Ok(())),
+        |()| {},
+        job,
+        |previewed, &(), mut job| {
+            let device = load_plan(previewed).map(|plan| plan.device);
+            let manifest = manifest.clone().with_plan_form(previewed.form);
+            let progress = Arc::clone(&progress);
+            async move {
+                let device = device.map_err(PricedFailure::Host)?;
+                loop {
+                    job.select(device.clone());
+                    let hold = match take_device(&environment.device, &mut job).await {
+                        TakeDevice::Hold(hold) => hold,
+                        TakeDevice::Prepared => {
+                            return Ok(Preparation::Skipped(
+                                "its model was loaded, and the load prepared it",
+                            ));
+                        }
+                        TakeDevice::Cancelled => {
+                            return Ok(Preparation::Skipped(
+                                "the model's serving configuration changed",
+                            ));
+                        }
+                    };
+                    job.report(ModelOptimizationProgress::preparing(Some(device.clone())));
+                    let mut preemption = hold.preemption();
+                    let launcher = environment.launcher.clone();
+                    let spawned = magnitude_service_utils::blocking::run(move || {
+                        EngineWorker::spawn(&launcher, DeviceHold::Job(hold))
+                    })
+                    .await
+                    .map_err(|error| {
+                        PricedFailure::Host(ModelOperationFailure::new(
+                            "worker_spawn_failed",
+                            format!("{error:#}"),
+                            true,
+                        ))
+                    })?;
+                    let worker = Arc::clone(&spawned.worker);
+                    job.attach(Arc::clone(&worker));
+                    if job.is_cancelled() {
+                        let worker = Arc::clone(&worker);
+                        magnitude_service_utils::blocking::run(move || {
+                            worker.end(
+                                "preparation_cancelled",
+                                "the model's serving configuration changed",
+                            );
+                        })
+                        .await;
+                        return Ok(Preparation::Skipped(
+                            "the model's serving configuration changed",
+                        ));
+                    }
+                    let preparing = magnitude_service_utils::blocking::run({
+                        let manifest = manifest.clone();
+                        let progress = Arc::clone(&progress);
+                        let mut progression = OptimizationProgression::new(device.clone());
+                        move || {
+                            magnitude_engine::worker::prepare(
+                                &manifest,
+                                || Ok(spawned.into_process()),
+                                move |update| {
+                                    if let Some(update) = progression.advance(update) {
+                                        progress(update);
+                                    }
+                                },
+                            )
+                        }
+                    });
+                    tokio::pin!(preparing);
+                    // A load wanting the device preempts the job: its worker is killed, and the
+                    // load proceeds once it is proven retired.
+                    let (prepared, preempted) = tokio::select! {
+                        prepared = &mut preparing => (prepared, false),
+                        () = preemption.preempted() => {
+                            let worker = Arc::clone(&worker);
+                            magnitude_service_utils::blocking::run(move || {
+                                worker.end("preparation_preempted", "a load takes the device");
+                            })
+                            .await;
+                            (preparing.as_mut().await, true)
+                        }
+                    };
+                    if job.is_cancelled() {
+                        return Ok(Preparation::Skipped(
+                            "the model's serving configuration changed",
+                        ));
+                    }
+                    match prepared {
+                        Ok(WorkerPreparation::Prepared | WorkerPreparation::Unneeded) => {
+                            return Ok(Preparation::Prepared);
+                        }
+                        Ok(WorkerPreparation::Unshared) => {
+                            return Ok(Preparation::Skipped(
+                                "the configuration names no kernel cache",
+                            ));
+                        }
+                        Ok(WorkerPreparation::Incomplete(_)) | Err(_) if preempted => {
+                            tracing::info!(
+                                %model_id,
+                                "installed model optimization preempted; it waits for the device again"
+                            );
+                        }
+                        Ok(WorkerPreparation::Incomplete(error)) | Err(error) => {
+                            return Err(PricedFailure::Load(error, worker, job));
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    match outcome {
+        Ok((preparation, _, ())) => Ok(preparation),
+        Err(PricedError::Preview(_)) => Ok(Preparation::Skipped("the load preview failed")),
+        Err(PricedError::Host(failure)) => Err(failure),
+        Err(PricedError::Load(error, worker)) => Err(ModelOperationFailure::new(
+            "model_optimization_failed",
+            match worker.diagnostics() {
+                diagnostics if diagnostics.is_empty() => error.to_string(),
+                diagnostics => format!("{error}; worker diagnostics: {diagnostics}"),
+            },
+            error.retryable(),
+        )),
+    }
+}
+
+enum TakeDevice {
+    Hold(DeviceJob),
+    Prepared,
+    Cancelled,
 }
 
 /// The device to itself for `job`, at once or once nothing else holds it and no load of its
-/// bundle is requested. While it waits the job reports `Waiting`, or a load's Prepare of its
-/// bundle reports for it, and it tries again after each release of the device and each change
-/// to its bundle's loads, as the measurement job does. `None` once a load of its bundle has
-/// prepared it.
-async fn take_device(device: &DeviceLock, job: &mut PreparationGuard) -> Option<DeviceJob> {
+/// key is requested. While it waits the job reports `Waiting`, or a load's Prepare of its
+/// key reports for it, and it tries again after each release of the device and each change
+/// to its key's loads, as the measurement job does.
+async fn take_device(device: &DeviceLock, job: &mut PreparationGuard) -> TakeDevice {
     let mut taken = None;
     loop {
         // A change after this is seen by `changed` below; the device's releases are counted.
         job.changed.borrow_and_update();
         let loading = match job.admit(device, taken.take()) {
-            Admission::Run(hold) => return Some(hold),
-            Admission::Prepared => return None,
+            Admission::Run(hold) => return TakeDevice::Hold(hold),
+            Admission::Prepared => return TakeDevice::Prepared,
+            Admission::Cancelled => return TakeDevice::Cancelled,
             Admission::Wait { loading } => loading,
         };
         job.wait();
-        // While a load of its bundle is requested the job does not contend for the device.
+        // While a load of its key is requested the job does not contend for the device.
         taken = tokio::select! {
             hold = device.job(), if !loading => Some(hold),
             _ = job.changed.changed() => None,
@@ -414,7 +595,7 @@ const REPORT_STEPS: u64 = 200;
 /// A job's reported progress from its worker's: preparation, then tuning by work units.
 struct OptimizationProgression {
     device: ModelLoadDevice,
-    reported: Option<(CatalogOptimizationStage, u64)>,
+    reported: Option<(ModelOptimizationStage, u64)>,
 }
 
 impl OptimizationProgression {
@@ -425,13 +606,18 @@ impl OptimizationProgression {
         }
     }
 
-    fn advance(&mut self, progress: LoadProgress) -> Option<CatalogOptimizationProgress> {
+    fn advance(&mut self, progress: LoadProgress) -> Option<ModelOptimizationProgress> {
         let (stage, completed, total) = match progress {
-            LoadProgress::Preparing => (CatalogOptimizationStage::Preparing, 0, 0),
-            LoadProgress::Tuning { completed, total, .. } => {
-                (CatalogOptimizationStage::Tuning, completed.min(total), total)
+            LoadProgress::Preparing => (ModelOptimizationStage::Preparing, 0, 0),
+            LoadProgress::Compiling { completed, total } => {
+                (ModelOptimizationStage::Compiling, completed.min(total), total)
             }
-            LoadProgress::ImportingWeights { .. } | LoadProgress::Finalizing => return None,
+            LoadProgress::Tuning { completed, total, .. } => {
+                (ModelOptimizationStage::Tuning, completed.min(total), total)
+            }
+            LoadProgress::Initializing
+            | LoadProgress::ImportingWeights { .. }
+            | LoadProgress::Finalizing => return None,
         };
         let step = completed
             .saturating_mul(REPORT_STEPS)
@@ -441,7 +627,7 @@ impl OptimizationProgression {
             return None;
         }
         self.reported = Some((stage, step));
-        Some(CatalogOptimizationProgress {
+        Some(ModelOptimizationProgress {
             stage,
             completed,
             total,
@@ -455,8 +641,8 @@ mod tests {
     use super::*;
     use magnitude_service_contracts::{ExecutionBackend, HardwareDeviceId};
 
-    fn bundle(name: &str) -> ServableModelBundleKey {
-        ServableModelBundleKey(name.to_owned())
+    fn bundle(name: &str) -> PreparationKey {
+        PreparationKey::new(ServableModelBundleKey(name.to_owned()), 32_768)
     }
 
     fn metal() -> ModelLoadDevice {
@@ -468,7 +654,7 @@ mod tests {
 
     /// A job's reports, in order.
     #[derive(Clone, Default)]
-    struct Reports(Arc<Mutex<Vec<CatalogOptimizationProgress>>>);
+    struct Reports(Arc<Mutex<Vec<ModelOptimizationProgress>>>);
 
     impl Reports {
         fn report(&self) -> Report {
@@ -476,7 +662,7 @@ mod tests {
             Arc::new(move |progress| reports.0.lock().unwrap().push(progress))
         }
 
-        fn last(&self) -> Option<CatalogOptimizationProgress> {
+        fn last(&self) -> Option<ModelOptimizationProgress> {
             self.0.lock().unwrap().last().cloned()
         }
     }
@@ -513,11 +699,16 @@ mod tests {
         let resident = device.try_share().unwrap();
         let taking = tokio::spawn({
             let device = device.clone();
-            async move { take_device(&device, &mut job).await.map(|hold| (hold, job)) }
+            async move {
+                match take_device(&device, &mut job).await {
+                    TakeDevice::Hold(hold) => Some((hold, job)),
+                    _ => None,
+                }
+            }
         });
         settle().await;
         assert!(!taking.is_finished(), "the job waits while a model is resident");
-        assert_eq!(reports.last(), Some(CatalogOptimizationProgress::waiting(Some(metal()))));
+        assert_eq!(reports.last(), Some(ModelOptimizationProgress::waiting(Some(metal()))));
         let other = jobs.request(bundle("resident"));
         drop(other);
         drop(resident);
@@ -537,18 +728,18 @@ mod tests {
         let request = jobs.request(bundle("downloaded"));
         let taking = tokio::spawn({
             let device = device.clone();
-            async move { take_device(&device, &mut job).await.is_some() }
+            async move { matches!(take_device(&device, &mut job).await, TakeDevice::Hold(_)) }
         });
         settle().await;
         assert!(!taking.is_finished(), "the job leaves a free device to the requested load");
-        assert_eq!(reports.last(), Some(CatalogOptimizationProgress::waiting(Some(metal()))));
+        assert_eq!(reports.last(), Some(ModelOptimizationProgress::waiting(Some(metal()))));
         let share = device.try_share().unwrap();
         let mut load = jobs.load(bundle("downloaded"), metal());
         load.report(tuning(3, 10));
         assert_eq!(
             reports.last(),
-            Some(CatalogOptimizationProgress {
-                stage: CatalogOptimizationStage::Tuning,
+            Some(ModelOptimizationProgress {
+                stage: ModelOptimizationStage::Tuning,
                 completed: 3,
                 total: 10,
                 device: Some(metal()),
@@ -558,7 +749,7 @@ mod tests {
         load.report(tuning(10, 10));
         load.prepared();
         assert!(!taking.await.unwrap(), "the prepared model's job takes nothing");
-        assert_eq!(reports.last().map(|last| last.stage), Some(CatalogOptimizationStage::Tuning));
+        assert_eq!(reports.last().map(|last| last.stage), Some(ModelOptimizationStage::Tuning));
         drop(share);
         drop(request);
         assert!(device.try_job().is_some(), "the job released the device");
@@ -576,13 +767,18 @@ mod tests {
         let share = device.try_share().unwrap();
         let taking = tokio::spawn({
             let device = device.clone();
-            async move { take_device(&device, &mut job).await.map(|hold| (hold, job)) }
+            async move {
+                match take_device(&device, &mut job).await {
+                    TakeDevice::Hold(hold) => Some((hold, job)),
+                    _ => None,
+                }
+            }
         });
         settle().await;
         let mut load = jobs.load(bundle("downloaded"), metal());
         load.report(tuning(3, 10));
         drop(load);
-        assert_eq!(reports.last(), Some(CatalogOptimizationProgress::waiting(Some(metal()))));
+        assert_eq!(reports.last(), Some(ModelOptimizationProgress::waiting(Some(metal()))));
         drop(share);
         settle().await;
         assert!(!taking.is_finished(), "the job waits while the load is requested");
@@ -598,7 +794,7 @@ mod tests {
         let reports = Reports::default();
         let mut job = register(&jobs, &reports);
         let hold = take_device(&device, &mut job).await;
-        assert!(hold.is_some());
+        assert!(matches!(hold, TakeDevice::Hold(_)));
         assert_eq!(reports.last(), None);
     }
 
@@ -609,8 +805,16 @@ mod tests {
             backend: ExecutionBackend::Metal,
         });
         let preparing = progression.advance(LoadProgress::Preparing).unwrap();
-        assert_eq!(preparing.stage, CatalogOptimizationStage::Preparing);
+        assert_eq!(preparing.stage, ModelOptimizationStage::Preparing);
         assert!(progression.advance(LoadProgress::Preparing).is_none());
+        let compiling = progression
+            .advance(LoadProgress::Compiling {
+                completed: 12,
+                total: 40,
+            })
+            .unwrap();
+        assert_eq!(compiling.stage, ModelOptimizationStage::Compiling);
+        assert_eq!((compiling.completed, compiling.total), (12, 40));
         let reported = (0..=10_000)
             .filter_map(|completed| {
                 progression.advance(LoadProgress::Tuning {
@@ -625,6 +829,7 @@ mod tests {
         assert_eq!(reported.len(), REPORT_STEPS as usize + 1);
         let last = reported.last().unwrap();
         assert_eq!((last.completed, last.total), (10_000, 10_000));
+        assert!(progression.advance(LoadProgress::Initializing).is_none());
         assert!(
             progression
                 .advance(LoadProgress::ImportingWeights {

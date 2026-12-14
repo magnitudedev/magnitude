@@ -15,11 +15,9 @@ use crate::{
     PreparedTargetGraphs, PreparedTargetReadoutGraphs, PreparedVisionGraphs, ResourceDomainId,
     WeightPlan,
 };
-use magnitude_artifacts::FileSource;
 use magnitude_batching::LaunchClass;
-use seismic::{BackendName, Device, HostRegion, ReadOnlyMappedRegion, Tensor};
+use seismic::Tensor;
 use std::fmt;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PoolClass {
@@ -29,122 +27,52 @@ pub enum PoolClass {
     Import { bytes: u64 },
 }
 
-/// One plan-backed source tensor owned through import completion. On Metal it
-/// views an immutable artifact mapping; other backends own a staged upload.
+/// One plan-backed source tensor owned through import completion: an upload
+/// of the weight's source bytes, which its importer fills
+/// ([`crate::programs::native_import::fill_staged_source`]) before binding it.
 pub struct ImportWorkspaceLease {
     domain: ResourceDomainId,
     class: PoolClass,
     bytes: u64,
-    source: ImportSource,
+    upload: Tensor,
 }
 
-/// The tensor one import entry reads a weight from: a view of the mapped
-/// artifact, or an upload its importer fills.
-pub(crate) enum ImportSource {
-    Mapped(Tensor),
-    Staged(Tensor),
+/// An upload of `weight`'s source bytes on `device`, not yet written.
+///
+/// # Safety
+/// The caller fills it
+/// ([`crate::programs::native_import::fill_staged_source`]) before binding
+/// it as a kernel source.
+pub(crate) unsafe fn import_upload(weight: &WeightPlan, charges: &seismic::Charges) -> Result<Tensor, AllocationError> {
+    unsafe { Tensor::uninitialized(charges, weight.upload, &source_extents(weight)?) }
+        .map_err(AllocationError::Tensor)
 }
 
-impl ImportSource {
-    /// Whether `weight`'s import reads `stored` in place on `device`: the
-    /// device reads mapped pages ([`ImportWindow::serves`]), the weight is
-    /// uploaded as stored, and its bytes in the file keep its source's
-    /// alignment (a GGUF tensor starts at a multiple of its file's
-    /// `general.alignment`, any power of two; a window maps whole pages, so
-    /// its view of the bytes is aligned as their file offset is).
-    pub(crate) fn reads_in_place(
-        weight: &WeightPlan,
-        stored: &Stored,
-        device: &Device,
-    ) -> Result<bool, AllocationError> {
-        Ok(ImportWindow::serves(device)
-            && !weight.host_prepared()
-            && ReadOnlyMappedRegion::keeps_alignment(
-                weight.source,
-                &[source_count(weight)?],
-                stored.file_range().1,
-            )
-            .map_err(AllocationError::Tensor)?)
-    }
+/// An upload of `weight`'s source bytes on `device`, filled from `stored`
+/// ([`crate::programs::native_import::fill_staged_source`]): the source a
+/// weight imported outside a load's batches (an expert bank's stacks, a
+/// tuning unit's weights) is imported from.
+pub(crate) fn filled_import(
+    weight: &WeightPlan,
+    stored: &Stored,
+    charges: &seismic::Charges,
+) -> Result<Tensor, crate::WeightImportError> {
+    // SAFETY: filled here, before any entry binds it.
+    let mut upload =
+        unsafe { import_upload(weight, charges) }.map_err(crate::WeightImportError::Allocation)?;
+    crate::programs::native_import::fill_staged_source(stored, weight, &mut upload)
+        .map_err(crate::WeightImportError::Submit)?;
+    Ok(upload)
+}
 
-    /// The source of `weight`'s import on `device`, the one way every
-    /// import takes it, a load's and a tuning unit's alike. A weight read
-    /// in place ([`Self::reads_in_place`]) is a view of `window` where one
-    /// is given: the artifact's own pages, which the process's footprint
-    /// does not count. Any other is an upload of the weight's source bytes
-    /// on the device, not yet written
-    /// ([`crate::programs::native_import::fill_staged_source`] writes it).
-    pub(crate) fn acquire(
-        weight: &WeightPlan,
-        stored: &Stored,
-        window: Option<&ImportWindow>,
-        device: &Device,
-    ) -> Result<Self, AllocationError> {
-        let count = source_count(weight)?;
-        match window {
-            Some(window) if Self::reads_in_place(weight, stored, device)? => {
-                Ok(Self::Mapped(window.tensor(stored, weight, count)?))
-            }
-            // SAFETY: the importer fills this exact tensor before binding
-            // it as a kernel source.
-            _ => unsafe { Self::upload(weight, device) }.map(Self::Staged),
-        }
+/// The extents of `weight`'s source and of its upload: its packets in one
+/// run, or, a source under a companion grid whose planes are a matrix's,
+/// its logical shape.
+pub(crate) fn source_extents(weight: &WeightPlan) -> Result<Vec<u64>, AllocationError> {
+    if weight.source.is_planar() {
+        return Ok(weight.shape.clone());
     }
-
-    /// An upload of `weight`'s source bytes on `device`, not yet written.
-    ///
-    /// # Safety
-    /// The caller fills it
-    /// ([`crate::programs::native_import::fill_staged_source`]) before
-    /// binding it as a kernel source.
-    pub(crate) unsafe fn upload(
-        weight: &WeightPlan,
-        device: &Device,
-    ) -> Result<Tensor, AllocationError> {
-        unsafe { Tensor::uninitialized(device, weight.upload, &[source_count(weight)?]) }
-            .map_err(AllocationError::Tensor)
-    }
-
-    /// An upload of `weight`'s source bytes on `device`, filled by a read of
-    /// `artifact` around the file cache: what an expert bank's stacks are
-    /// imported from, a load's or a tuning unit's: none of their bytes stay
-    /// in it.
-    pub(crate) fn uncached(
-        weight: &WeightPlan,
-        artifact: &magnitude_artifacts::gguf::GgufArtifact,
-        device: &Device,
-    ) -> Result<Tensor, String> {
-        let stored = Stored::from_gguf(artifact, &weight.descriptor).map_err(|error| error.to_string())?;
-        // SAFETY: filled here, before any entry binds it.
-        let mut upload = unsafe { Self::upload(weight, device) }.map_err(|error| error.to_string())?;
-        crate::programs::native_import::fill_staged_source(
-            &stored,
-            weight,
-            &mut upload,
-            seismic_io::CachePolicy::Uncached,
-        )
-        .map_err(|error| error.to_string())?;
-        Ok(upload)
-    }
-
-    pub(crate) fn tensor(&self) -> &Tensor {
-        match self {
-            Self::Mapped(tensor) | Self::Staged(tensor) => tensor,
-        }
-    }
-
-    pub(crate) fn staged_mut(&mut self) -> Option<&mut Tensor> {
-        match self {
-            Self::Mapped(_) => None,
-            Self::Staged(tensor) => Some(tensor),
-        }
-    }
-
-    pub(crate) fn into_tensor(self) -> Tensor {
-        match self {
-            Self::Mapped(tensor) | Self::Staged(tensor) => tensor,
-        }
-    }
+    source_count(weight).map(|count| vec![count])
 }
 
 /// The elements of `weight`'s source (and of its upload).
@@ -155,123 +83,6 @@ fn source_count(weight: &WeightPlan) -> Result<u64, AllocationError> {
             detail: "weight element count overflows".into(),
         })
     })
-}
-
-/// One page-rounded artifact range charged once and shared by the source
-/// tensor views of an ordered import batch.
-pub(crate) struct ImportWindow {
-    source: Arc<FileSource>,
-    start: u64,
-    end: u64,
-    data_offset: u64,
-    region: ReadOnlyMappedRegion,
-}
-
-impl ImportWindow {
-    /// The window of exactly `stored`'s range in its artifact.
-    pub(crate) fn of(device: &Device, stored: &Stored) -> Result<Self, AllocationError> {
-        let (file, start, end) = stored_range(stored)?;
-        Self::map(device, file, start, end)
-    }
-}
-
-/// `stored`'s file and the range of it the tensor occupies.
-fn stored_range(stored: &Stored) -> Result<(Arc<FileSource>, u64, u64), AllocationError> {
-    let (file, offset, length) = stored.file_range();
-    let end = offset.checked_add(length).ok_or_else(|| {
-        AllocationError::Plan(InvariantError {
-            context: "import window",
-            detail: "source range overflows".into(),
-        })
-    })?;
-    Ok((file.clone(), offset, end))
-}
-
-impl ImportWindow {
-    /// Whether `device` reads an artifact's mapped pages in place: where it
-    /// does, a weight uploaded as stored whose bytes there keep its source's
-    /// alignment is imported from a window and nowhere else; any other is
-    /// uploaded ([`ImportSource::reads_in_place`]).
-    pub(crate) fn serves(device: &Device) -> bool {
-        cfg!(unix) && device.backend() == BackendName::Metal
-    }
-
-    /// The page-rounded range `start..end` of `source`, mapped for `device`.
-    #[cfg(unix)]
-    pub(crate) fn map(
-        device: &Device,
-        source: Arc<FileSource>,
-        start: u64,
-        end: u64,
-    ) -> Result<Self, AllocationError> {
-        let invalid = |detail: &str| {
-            AllocationError::Plan(InvariantError {
-                context: "import window",
-                detail: detail.into(),
-            })
-        };
-        if device.backend() != BackendName::Metal || end <= start {
-            return Err(invalid(
-                "a mapped window requires Metal and a nonempty range",
-            ));
-        }
-        let window = source
-            .map_window(start, end - start)
-            .map_err(|error| AllocationError::Mapping(error.to_string()))?;
-        let pointer = std::ptr::NonNull::new(window.as_ref().as_ref().as_ptr() as *mut u8)
-            .ok_or_else(|| invalid("mapped artifact window has no address"))?;
-        // SAFETY: the window owns the immutable mapped range through every
-        // device view and every in-flight submission using it.
-        let host = unsafe { HostRegion::new(pointer, window.mapped_len(), window.clone()) };
-        let region = ReadOnlyMappedRegion::new(device, host).map_err(AllocationError::Tensor)?;
-        Ok(Self {
-            source,
-            start,
-            end,
-            data_offset: window.data_offset() as u64,
-            region,
-        })
-    }
-
-    #[cfg(not(unix))]
-    pub(crate) fn map(
-        _device: &Device,
-        _source: Arc<FileSource>,
-        _start: u64,
-        _end: u64,
-    ) -> Result<Self, AllocationError> {
-        Err(AllocationError::Mapping(
-            "mapped import windows require a Unix host".into(),
-        ))
-    }
-
-    pub(crate) fn tensor(
-        &self,
-        stored: &Stored,
-        weight: &WeightPlan,
-        count: u64,
-    ) -> Result<Tensor, AllocationError> {
-        let (source, offset, length) = stored.file_range();
-        let end = offset.checked_add(length).ok_or_else(|| {
-            AllocationError::Plan(InvariantError {
-                context: "import window",
-                detail: "source range overflows".into(),
-            })
-        })?;
-        if !Arc::ptr_eq(source, &self.source) || offset < self.start || end > self.end {
-            return Err(AllocationError::Plan(InvariantError {
-                context: "import window",
-                detail: "source tensor lies outside its mapped window".into(),
-            }));
-        }
-        self.region
-            .tensor(
-                weight.source,
-                &[count],
-                self.data_offset + offset - self.start,
-            )
-            .map_err(AllocationError::Tensor)
-    }
 }
 
 impl ImportWorkspaceLease {
@@ -285,10 +96,10 @@ impl ImportWorkspaceLease {
         self.bytes
     }
     pub fn source(&self) -> &Tensor {
-        self.source.tensor()
+        &self.upload
     }
-    pub fn staged_mut(&mut self) -> Option<&mut Tensor> {
-        self.source.staged_mut()
+    pub fn upload_mut(&mut self) -> &mut Tensor {
+        &mut self.upload
     }
 }
 
@@ -311,9 +122,6 @@ pub enum AllocationError {
     /// A graph slot the device could not form, its capacity refusals (a
     /// slot's tensors) among them.
     Workflow(seismic::WorkflowError),
-    /// An artifact window the host could not map: never a capacity
-    /// refusal.
-    Mapping(String),
     /// A thread the load's storage work runs on that could not start.
     Thread(String),
     Plan(InvariantError),
@@ -324,7 +132,6 @@ impl fmt::Display for AllocationError {
         match self {
             Self::Tensor(error) => write!(formatter, "resource allocation: {error}"),
             Self::Workflow(error) => write!(formatter, "resource allocation: {error}"),
-            Self::Mapping(error) => write!(formatter, "resource allocation: {error}"),
             Self::Thread(error) => write!(formatter, "resource allocation: {error}"),
             Self::Plan(error) => error.fmt(formatter),
         }
@@ -360,7 +167,6 @@ enum ReadoutPool {
 /// allocated class is held.
 #[must_use]
 pub(crate) struct GrownClass {
-    places: std::num::NonZeroUsize,
     slots: crate::StartupSlots,
 }
 
@@ -381,18 +187,19 @@ pub struct AllocatedResources {
     head_graph: Option<NativeGraphPool>,
     vision_graph: Option<VisionGraphPool>,
     state_graph: NativeGraphPool,
-    /// The places of the prompt-group class the pools hold: at least the
-    /// floor's one.
-    places: std::num::NonZeroUsize,
+    /// The ledgers of the stores the device reaches, which the load's
+    /// committed claims are taken from: the one handle the load holds.
+    ledgers: crate::memory::ledger::DeviceLedgers,
     /// The load's release thread, which the pools' idle slots release on.
     releases: crate::Releases,
     /// The idle slots on their way there, until a boundary finds them
     /// released ([`Self::released_slots`]).
-    releasing: Option<SlotsReleasing>,
+    releasing: std::cell::RefCell<Option<SlotsReleasing>>,
 }
 
-/// Idle graph slots handed to the release thread at `began`: how many, and
-/// their release's outcome once it ends there, the bytes it released.
+/// Idle graph slots handed to the release thread at `began`: how many,
+/// their release's outcome once it ends there, the bytes it released, and
+/// the cache a closed group's idle slots held, which goes with them.
 struct SlotsReleasing {
     slots: usize,
     began: std::time::Instant,
@@ -442,6 +249,12 @@ impl AllocatedResources {
         &self.domain
     }
 
+    /// Byte capacity of the shared startup execution workspace arena bound by
+    /// every startup graph pool's slots.
+    pub fn arena_bytes(&self) -> u64 {
+        self.arena.bytes()
+    }
+
     pub fn target_graph(&self) -> &NativeGraphPool {
         &self.target_graph
     }
@@ -483,9 +296,6 @@ impl AllocatedResources {
     pub fn vision_graph(&self) -> Option<&VisionGraphPool> {
         self.vision_graph.as_ref()
     }
-    pub(crate) fn vision_graph_mut(&mut self) -> Option<&mut VisionGraphPool> {
-        self.vision_graph.as_mut()
-    }
     pub fn state_graph(&self) -> &NativeGraphPool {
         &self.state_graph
     }
@@ -495,33 +305,39 @@ impl AllocatedResources {
     /// or head outputs. A target launch's is the readout pool it takes its
     /// slots from ([`Self::readout_pool`]). Encoded images hold slots of
     /// their own class ([`VisionGraphPool`]).
-    pub(crate) fn retained_outputs_mut(
-        &mut self,
+    pub(crate) fn retained_outputs(
+        &self,
         lane: crate::domain::ReservationLane,
         projected: usize,
-    ) -> Option<&mut NativeGraphPool> {
+    ) -> Option<&NativeGraphPool> {
         match lane {
             crate::domain::ReservationLane::Target => Some(match self.readout_pool(projected) {
-                ReadoutPool::Launch => &mut self.target_readout_graph,
-                ReadoutPool::Chunk => &mut self.target_readout_chunk_graph,
+                ReadoutPool::Launch => &self.target_readout_graph,
+                ReadoutPool::Chunk => &self.target_readout_chunk_graph,
             }),
-            crate::domain::ReservationLane::Head => self.head_graph.as_mut(),
+            crate::domain::ReservationLane::Head => self.head_graph.as_ref(),
             crate::domain::ReservationLane::Vision => None,
         }
     }
 
-    /// The places of the prompt-group class held ([`Self::hold_class`]): a
-    /// chain runs at most that many launches. The one record of it: the
-    /// family's group buffers are held with it (`grant_group`).
-    pub fn group_places(&self) -> std::num::NonZeroUsize {
-        self.places
+    /// The ledgers of the stores the device reaches
+    /// ([`crate::memory::ledger::DeviceLedgers`]).
+    pub fn ledgers(&self) -> &crate::memory::ledger::DeviceLedgers {
+        &self.ledgers
     }
 
-    /// The bytes [`Self::grow_class`] of `slots` allocates.
-    pub(crate) fn class_bytes(&mut self, slots: crate::StartupSlots) -> Result<u64, &'static str> {
-        self.class_pools(slots).try_fold(0u64, |bytes, (pool, slots)| {
-            bytes
-                .checked_add(pool.hold_bytes(slots)?)
+    /// Replace this load's ledgers in unit tests (e.g. to exercise split-store
+    /// discrete-GPU paths on unified/CPU hosts).
+    #[cfg(test)]
+    pub(crate) fn set_test_ledgers(&mut self, ledgers: crate::memory::ledger::DeviceLedgers) {
+        self.ledgers = ledgers;
+    }
+
+    /// Per-contract claim demand [`Self::grow_class`] of `slots` allocates.
+    pub(crate) fn class_demand(&self, slots: crate::StartupSlots) -> Result<crate::memory::ClaimDemand, &'static str> {
+        self.class_pools(slots).try_fold(crate::memory::ClaimDemand::default(), |demand, (pool, slots)| {
+            demand
+                .checked_plus(pool.hold_demand(slots)?)
                 .ok_or("a graph class's bytes overflow")
         })
     }
@@ -529,7 +345,7 @@ impl AllocatedResources {
     /// What the pools' slots of a class whose pools hold `slots` add to the
     /// device's graph budget beyond those allocated
     /// ([`NativeGraphPool::hold_graphs`]).
-    pub(crate) fn class_graphs(&mut self, slots: crate::StartupSlots) -> Result<seismic::GraphCensus, &'static str> {
+    pub(crate) fn class_graphs(&self, slots: crate::StartupSlots) -> Result<seismic::GraphCensus, &'static str> {
         self.class_pools(slots).try_fold(seismic::GraphCensus::default(), |census, (pool, slots)| {
             pool.hold_graphs(slots)
                 .and_then(|graphs| census.plus(graphs))
@@ -537,115 +353,313 @@ impl AllocatedResources {
         })
     }
 
-    /// Allocate the pools' slots of the class of `places` places, whose
-    /// pools hold `slots` (`ResourceLimits::class_slots`), to be held by
-    /// [`Self::hold_class`]. The caller holds a heap claim for
-    /// [`Self::class_bytes`] across this call. On a failure the class held
-    /// before stays, and what was allocated idles until released.
+    /// Allocate the pools' slots of a prompt-group class whose pools hold
+    /// `slots` (`ResourceLimits::class_slots`), to be held
+    /// by [`Self::hold_class`]. The caller holds a heap claim for
+    /// [`Self::class_demand`] across this call. On a failure what was
+    /// allocated idles until released.
     pub(crate) fn grow_class(
-        &mut self,
-        places: std::num::NonZeroUsize,
+        &self,
+        charges: &seismic::Charges,
         slots: crate::StartupSlots,
     ) -> Result<GrownClass, AllocationError> {
         for (pool, slots) in self.class_pools(slots) {
-            pool.grow(slots)?;
+            pool.grow(charges, slots)?;
         }
-        Ok(GrownClass { places, slots })
+        Ok(GrownClass { slots })
     }
 
     /// Hold the class [`Self::grow_class`] allocated.
-    pub(crate) fn hold_class(&mut self, grown: GrownClass) {
+    pub(crate) fn hold_class(&self, grown: GrownClass) {
         for (pool, slots) in self.class_pools(grown.slots) {
             pool.hold(slots);
         }
-        self.places = grown.places;
+    }
+
+    /// Re-hold `slots` in place without allocating if every pool already holds
+    /// at least `slots` allocated (e.g. reclaiming a warm `IdleClass` across a
+    /// prefill/decode transition). Returns `false` if any pool needs growth.
+    pub(crate) fn rehold_class(&self, slots: crate::StartupSlots) -> bool {
+        if !self.class_pools(slots).all(|(pool, slots)| pool.has_allocated(slots)) {
+            return false;
+        }
+        for (pool, slots) in self.class_pools(slots) {
+            pool.hold(slots);
+        }
+        true
+    }
+
+    /// Hold the floor's class of one place again: the slots beyond it idle
+    /// until released ([`Self::release_idle_slots`]).
+    pub(crate) fn release_class(&self) {
+        for pool in [Some(&self.target_graph), Some(&self.target_readout_chunk_graph), self.head_graph.as_ref()].into_iter().flatten() {
+            pool.hold_floor();
+        }
     }
 
     /// The pools a prompt group's class sizes, each with its slots of
     /// `slots`. The class's readout slots beyond the launch pool's floor run
     /// prompt chunks' readouts: they are the chunk pool's.
     fn class_pools(
-        &mut self,
+        &self,
         slots: crate::StartupSlots,
-    ) -> impl Iterator<Item = (&mut NativeGraphPool, crate::GraphSlots)> {
+    ) -> impl Iterator<Item = (&NativeGraphPool, crate::GraphSlots)> {
         let floor = self.target_readout_graph.floor();
         let chunks = crate::GraphSlots {
             activations: slots.readout.activations.saturating_sub(floor.activations),
             output: slots.readout.output.saturating_sub(floor.output),
         };
         [
-            (Some(&mut self.target_graph), slots.target),
-            (Some(&mut self.target_readout_chunk_graph), chunks),
-            (self.head_graph.as_mut(), slots.head),
+            (Some(&self.target_graph), slots.target),
+            (Some(&self.target_readout_chunk_graph), chunks),
+            (self.head_graph.as_ref(), slots.head),
         ]
         .into_iter()
         .filter_map(|(pool, slots)| pool.map(|pool| (pool, slots)))
     }
 
-    /// Release every pool's free slots beyond its held class, the held
-    /// prompt-group class down to `class`'s places where given (the
-    /// places of a class whose pools hold its slots: a settle's target,
-    /// or Reclaim's floor of one place), and vision's free storage, on the
-    /// load's release thread (`Releases`), `wake` completed once they are
-    /// released: whether a release began, which a later boundary finishes
-    /// ([`Self::released_slots`]). None begins while one runs
-    /// ([`Self::releasing_slots`]).
+    /// Release every pool's free slots beyond its held class, and vision's
+    /// free storage, on the load's release thread (`Releases`), `wake`
+    /// completed once they are released: whether a release began, which a
+    /// later boundary finishes ([`Self::released_slots`]). `cache`, a
+    /// closed group's idle slots' cache, what claims took of it included,
+    /// is let go with the slots' memory, in one change with their free.
+    /// None begins while one runs ([`Self::releasing_slots`]); with no slot
+    /// idle, `cache` is let go as a change of its own.
     pub(crate) fn release_idle_slots(
-        &mut self,
-        class: Option<(std::num::NonZeroUsize, crate::StartupSlots)>,
+        &self,
+        cache: Vec<crate::memory::ledger::Cached>,
+        retired: Option<Box<dyn FnOnce() + Send>>,
         wake: crate::CompletionWake,
     ) -> bool {
-        assert!(self.releasing.is_none(), "a graph slot release begins only once the one before it finished");
-        if let Some((places, slots)) = class {
-            assert!(places <= self.places, "a class is released to no more places than it holds");
-            for (pool, slots) in self.class_pools(slots) {
-                pool.keep(slots);
-            }
-            self.places = places;
-        }
+        assert!(self.releasing.borrow().is_none(), "a graph slot release begins only once the one before it finished");
         let mut idle = IdleSlots::default();
         for pool in [
-            Some(&mut self.target_graph),
-            Some(&mut self.target_readout_graph),
-            Some(&mut self.target_readout_chunk_graph),
-            self.head_graph.as_mut(),
-            Some(&mut self.state_graph),
+            Some(&self.target_graph),
+            Some(&self.target_readout_graph),
+            Some(&self.target_readout_chunk_graph),
+            self.head_graph.as_ref(),
+            Some(&self.state_graph),
         ]
         .into_iter()
         .flatten()
         {
             pool.release_idle(&mut idle);
         }
-        if let Some(vision) = self.vision_graph.as_mut() {
+        if let Some(vision) = self.vision_graph.as_ref() {
             vision.release_idle(&mut idle);
         }
         let slots = idle.len();
-        if slots == 0 {
+        let has_retired = retired.is_some();
+        if slots == 0 && !has_retired {
+            // A claim took the cache of slots no longer idle: what it lent
+            // is let go, one change on the owner's thread.
+            self.ledgers.changes().clone().change(|_| drop(cache));
             return false;
         }
         let began = std::time::Instant::now();
-        let done = self.releases.run(wake, move || idle.release());
-        self.releasing = Some(SlotsReleasing { slots, began, done });
+        // The detached prompt group buffers / elastic prefill arena, the idle
+        // slots' free, and the release of their claims and cache are one
+        // change on the existing `Releases` worker so retiring bytes stay
+        // charged per store until actually reusable and decode proceeds without
+        // blocking on `cuMemFreeHost`.
+        let changes = self.ledgers.changes().clone();
+        let done = self.releases.run(wake, move || {
+            let worker_began = std::time::Instant::now();
+            let queue_delay_micros = began.elapsed().as_micros() as u64;
+            changes.back(|_| {
+                let group_drop_began = std::time::Instant::now();
+                if let Some(release_group) = retired {
+                    release_group();
+                }
+                let group_drop_micros = group_drop_began.elapsed().as_micros() as u64;
+                let slots_drop_began = std::time::Instant::now();
+                let released = idle.release();
+                let slots_drop_micros = slots_drop_began.elapsed().as_micros() as u64;
+                drop(cache);
+                tracing::info!(
+                    slots,
+                    has_retired,
+                    released,
+                    queue_delay_micros,
+                    group_drop_micros,
+                    slots_drop_micros,
+                    worker_micros = worker_began.elapsed().as_micros() as u64,
+                    "release worker dropped retired group buffers and idle graph slots"
+                );
+                released
+            })
+        });
+        *self.releasing.borrow_mut() = Some(SlotsReleasing { slots, began, done });
+
         true
     }
 
     /// Whether idle slots are being released ([`Self::release_idle_slots`]).
     pub(crate) fn releasing_slots(&self) -> bool {
-        self.releasing.is_some()
+        self.releasing.borrow().is_some()
     }
 
     /// The idle slots' release, once the release thread has ended it; none
-    /// while it runs or where none was begun. Its panic is the device's
-    /// invariant violation, reported as one.
-    pub(crate) fn released_slots(&mut self) -> Result<Option<SlotsReleased>, String> {
-        let Some(release) = self.releasing.as_ref() else {
-            return Ok(None);
+    /// while it runs or where none was begun.
+    pub(crate) fn released_slots(&self) -> Option<SlotsReleased> {
+        let mut releasing = self.releasing.borrow_mut();
+        let (bytes, released) = releasing.as_ref()?.done.lock().expect("graph slot release outcome").take()?;
+        let SlotsReleasing { slots, began, .. } = releasing.take().expect("a release in hand");
+        Some(SlotsReleased { slots, bytes, began, released })
+    }
+
+    /// Enable `decode_copies = 2` on pools after all mandatory startup capacity
+    /// (weights, KV floor, expert bank, drafter) is allocated and claimed on
+    /// `self.ledgers`, only when remaining ledger room BEYOND
+    /// `reserved_device_bytes` (full-context elastic KV growth, any 1-place
+    /// elastic prefill arena beyond the shared startup arena, and lazy vision
+    /// serving headroom) covers the extra permanently-pinned decode graphs
+    /// without displacing serving capacity.
+    pub fn enable_decode_copies_if_headroom(
+        &self,
+        device: &seismic::Device,
+        reserved_device_bytes: u64,
+    ) {
+        let unified = self.ledgers.host().store() == self.ledgers.device().store();
+        let mut device_free = self
+            .ledgers
+            .device()
+            .estimate()
+            .bank_free()
+            .saturating_sub(reserved_device_bytes);
+        let mut upload_free = self.ledgers.host().estimate().free();
+        for pool in [
+            Some(&self.target_graph),
+            Some(&self.target_readout_graph),
+            Some(&self.target_readout_chunk_graph),
+            self.head_graph.as_ref(),
+            Some(&self.state_graph),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(extra_census) = pool.decode_extra_census() else {
+                continue;
+            };
+            let Ok(extra) = crate::planning::graph_demand(device.graph_cost(), device.graph_budget(), extra_census)
+            else {
+                continue;
+            };
+            let fits = if unified {
+                extra
+                    .device
+                    .checked_add(extra.upload)
+                    .is_some_and(|total| total <= device_free)
+            } else {
+                extra.device <= device_free && extra.upload <= upload_free
+            };
+            if fits && pool.try_enable_decode_copies(2) {
+                if unified {
+                    device_free = device_free.saturating_sub(extra.device.saturating_add(extra.upload));
+                    upload_free = device_free;
+                } else {
+                    device_free = device_free.saturating_sub(extra.device);
+                    upload_free = upload_free.saturating_sub(extra.upload);
+                }
+            }
+        }
+    }
+
+    /// Synchronously drain any in-flight async slot release and immediately
+    /// free every pool's idle slots and `retired` group buffers on the owner's
+    /// thread so their device VRAM is physically available before the next
+    /// allocation. Joins any active `Changes::change` on the owner thread.
+    pub(crate) fn release_idle_slots_now(
+        &self,
+        cache: Vec<crate::memory::ledger::Cached>,
+        retired: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        while self.releasing_slots() {
+            if self.released_slots().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut idle = IdleSlots::default();
+        for pool in [
+            Some(&self.target_graph),
+            Some(&self.target_readout_graph),
+            Some(&self.target_readout_chunk_graph),
+            self.head_graph.as_ref(),
+            Some(&self.state_graph),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pool.release_idle(&mut idle);
+        }
+        if let Some(vision) = self.vision_graph.as_ref() {
+            vision.release_idle(&mut idle);
+        }
+        if idle.len() == 0 && retired.is_none() && cache.is_empty() {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            if let Some(release_group) = retired {
+                release_group();
+            }
+            let _ = idle.release();
+            drop(cache);
+        });
+    }
+
+    /// Synchronously free all idle (unlent) activation and output slots in
+    /// `VisionGraphPool`, releasing their device/upload storage and ledger
+    /// claims immediately. Joins any active `Changes::change` on the owner
+    /// thread.
+    pub(crate) fn release_idle_vision_slots_now(&self) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
         };
-        let Some((outcome, released)) = release.done.lock().expect("graph slot release outcome").take() else {
-            return Ok(None);
+        let mut idle = IdleSlots::default();
+        vision.release_idle(&mut idle);
+        if idle.len() == 0 {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            let _ = idle.release();
+        });
+    }
+
+    /// Synchronously free idle (unlent) activation and output slots in
+    /// `VisionGraphPool` for every patch class *other* than `keep_patch_rows`
+    /// so sequential encodes of different image sizes never accumulate idle
+    /// workspaces across classes.
+    pub(crate) fn release_idle_vision_slots_except(&self, keep_patch_rows: u64) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
         };
-        let SlotsReleasing { slots, began, .. } = self.releasing.take().expect("a release in hand");
-        outcome.map(|bytes| Some(SlotsReleased { slots, bytes, began, released }))
+        let mut idle = IdleSlots::default();
+        vision.release_idle_except(keep_patch_rows, &mut idle);
+        if idle.len() == 0 {
+            return;
+        }
+        self.ledgers.changes().clone().change(|_| {
+            let _ = idle.release();
+        });
+    }
+
+    /// Re-commit any cached idle slots for `patch_rows` in a change's keep
+    /// phase before `provision_vision` checks availability and `reserve`
+    /// acquires them, immediately releasing any slot whose cached claim was
+    /// logically taken by an earlier in-flight relief pass.
+    pub(crate) fn keep_vision_class_slots(&self, patch_rows: u64) {
+        let Some(vision) = self.vision_graph.as_ref() else {
+            return;
+        };
+        let mut taken = IdleSlots::default();
+        self.ledgers.changes().clone().change(|keeping| {
+            vision.keep_class_slots(patch_rows, &keeping, &mut taken);
+            if taken.len() > 0 {
+                let _ = taken.release();
+            }
+        });
     }
 
     /// The load's release thread (`Releases`), which the expert bank
@@ -663,9 +677,7 @@ impl ResourceAllocator {
     pub(crate) fn import_workspace(
         execution: &ExecutionPlan,
         weight: &WeightPlan,
-        stored: &Stored,
-        window: Option<&ImportWindow>,
-        device: &Device,
+        charges: &seismic::Charges,
         domain: ResourceDomainId,
     ) -> Result<ImportWorkspaceLease, AllocationError> {
         let invalid = |detail: &str| {
@@ -677,25 +689,15 @@ impl ResourceAllocator {
         if !execution.weights().any(|planned| planned == weight) {
             return Err(invalid("weight is absent from the execution plan"));
         }
-        let count = crate::planning::elements(&weight.shape)
-            .ok_or_else(|| invalid("weight element count overflows"))?;
-        // A weight imported alone and read in place has a window of its own
-        // range; its source view keeps the mapping.
-        let own = match window {
-            None if ImportSource::reads_in_place(weight, stored, device)? => {
-                let (file, start, end) = stored_range(stored)?;
-                Some(ImportWindow::map(device, file, start, end)?)
-            }
-            _ => None,
-        };
-        let source = ImportSource::acquire(weight, stored, window.or(own.as_ref()), device)?;
-        let tensor = source.tensor();
-        if !tensor.belongs_to(device)
-            || tensor.element() != weight.upload
-            || tensor.extents() != [count]
-            || tensor.byte_len() != weight.source_bytes
-            || matches!(&source, ImportSource::Staged(_))
-                && tensor.storage_bytes() != weight.source_bytes
+        let extents = source_extents(weight).map_err(|error| invalid(&error.to_string()))?;
+        // SAFETY: the importer fills it before binding it
+        // (`NativeImportProgram::enqueue`, `submit`).
+        let upload = unsafe { import_upload(weight, charges) }?;
+        if !upload.belongs_to(&charges.device())
+            || upload.element() != weight.upload
+            || upload.extents() != extents
+            || upload.byte_len() != weight.source_bytes
+            || upload.storage_bytes() != weight.source_bytes
         {
             return Err(invalid(
                 "source tensor differs from the admitted import contract",
@@ -707,20 +709,22 @@ impl ResourceAllocator {
                 bytes: weight.source_bytes,
             },
             bytes: weight.source_bytes,
-            source,
+            upload,
         })
     }
 
     pub fn allocate(
         execution: &ExecutionPlan,
-        device: &Device,
+        charges: &seismic::Charges,
         domain: ResourceDomainId,
         target_graphs: &PreparedTargetGraphs,
         target_readout_graphs: &PreparedTargetReadoutGraphs,
         head_graphs: Option<&PreparedDrafterGraphs>,
         vision_graphs: Option<&PreparedVisionGraphs>,
         state_graphs: &PreparedStateCopyGraphs,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
     ) -> Result<AllocatedResources, AllocationError> {
+        let device = &charges.device();
         if device.backend() != execution.device().backend()
             || device.info().name() != execution.device().name()
         {
@@ -733,21 +737,25 @@ impl ResourceAllocator {
         // The admitted charge was derived from a serial family's footprint.
         let admitted = |family: &seismic::NativeGraphFamily, charge: &crate::NativeGraphCharge| {
             family.workspace_bytes() == charge.workspace_bytes
+                && family.sync_bytes() == charge.sync_bytes
                 && family.output_bytes() == charge.output_bytes
+                && family.mirrors_upload() == charge.mirrors_upload
                 && crate::planning::serial_upload_regions(family.upload_bytes())
                     == charge.upload_regions
         };
-        let arena = device
-            .execution_arena(plan.arena_bytes())
-            .map_err(AllocationError::Tensor)?;
-        // The target's charge is the prepared graphs' footprint
-        // (`NativeGraphCharge::from_prepared`).
+        let arena = seismic::NativeExecutionArena::new(charges, plan.arena_bytes()).map_err(AllocationError::Tensor)?;
+        // Start all pools with `decode_copies = 1` so optional 2nd decode
+        // copies never precede mandatory startup allocations (weights, KV
+        // floor, expert bank); `enable_decode_copies_if_headroom` upgrades
+        // pools post-load when remaining ledger room covers them.
         let target_graph = NativeGraphPool::new(
             domain.clone(),
             target_graphs.family(),
             plan.target_graph(),
             &arena,
+            charges,
             Outputs::Device,
+            1,
         )?;
         let readout_charge = plan.target_readout_graph();
         let chunk_charge = plan.target_readout_chunk_graph();
@@ -765,19 +773,29 @@ impl ResourceAllocator {
             target_readout_graphs.family(),
             readout_charge,
             &arena,
+            charges,
             Outputs::Host,
+            1,
         )?;
         let target_readout_chunk_graph = NativeGraphPool::new(
             domain.clone(),
             target_readout_graphs.chunk_family(),
             chunk_charge,
             &arena,
+            charges,
             Outputs::Host,
+            1,
         )?;
         let head_graph = match (head_graphs, plan.head_graph()) {
-            (Some(graphs), Some(charge)) if admitted(graphs.family(), charge) => Some(
-                NativeGraphPool::new(domain.clone(), graphs.family(), charge, &arena, Outputs::Host)?,
-            ),
+            (Some(graphs), Some(charge)) if admitted(graphs.family(), charge) => Some(NativeGraphPool::new(
+                domain.clone(),
+                graphs.family(),
+                charge,
+                &arena,
+                charges,
+                Outputs::Host,
+                1,
+            )?),
             (None, None) => None,
             _ => {
                 return Err(AllocationError::Plan(InvariantError {
@@ -805,8 +823,15 @@ impl ResourceAllocator {
                 detail: "prepared state graph differs from admitted Seismic footprint".into(),
             }));
         }
-        let state_graph =
-            NativeGraphPool::new(domain.clone(), state_graphs.family(), state_charge, &arena, Outputs::Device)?;
+        let state_graph = NativeGraphPool::new(
+            domain.clone(),
+            state_graphs.family(),
+            state_charge,
+            &arena,
+            charges,
+            Outputs::Device,
+            1,
+        )?;
         let allocated = AllocatedResources {
             domain: domain.clone(),
             arena,
@@ -816,9 +841,9 @@ impl ResourceAllocator {
             head_graph,
             vision_graph,
             state_graph,
-            places: std::num::NonZeroUsize::MIN,
+            ledgers: ledgers.clone(),
             releases: crate::Releases::start().map_err(AllocationError::Thread)?,
-            releasing: None,
+            releasing: std::cell::RefCell::new(None),
         };
         Ok(allocated)
     }

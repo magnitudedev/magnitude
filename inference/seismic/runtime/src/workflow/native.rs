@@ -2,9 +2,11 @@
 use crate::driver::workflow::{
     AccessMode, AllocationDescription, AllocationKind, ArgumentBinding, BoundInvocation, BoundNode,
     ByteRange, OutputDescription, OutputRef, PlanError, PreparedPolicy, ResourceId,
-    ScalarDescriptor, ScalarValue, TensorDescriptor, WorkflowId, WorkflowPlanDraft,
+    ScalarDescriptor, TensorDescriptor, WorkflowId, WorkflowPlanDraft,
 };
+use crate::api::tensor::{exclusive_pairs, meet};
 use crate::driver::AdmittedCommand;
+use crate::memory::Charges;
 use crate::driver::*;
 use crate::execution::{AdmittedNode, AdmittedOutput, AdmittedRun, AdmittedScalarOutput};
 use crate::resources::{
@@ -146,18 +148,34 @@ impl<T: TargetFamily, E: NativeExecutor<T>> PreparedPolicy for InvocationTarget<
             .parameters()
             .iter()
             .map(|parameter| match &parameter.kind {
-                ParameterKind::Tensor { access, .. } => Some(match access {
-                    TensorAccess::Shared | TensorAccess::Host { write: false } => AccessMode::Read,
-                    // Ordered as the host's rewrite once it sees the launch.
-                    TensorAccess::Owned | TensorAccess::Mutable | TensorAccess::Host { write: true } => {
-                        AccessMode::ReadWrite
-                    }
+                // A host rewrite is ordered as the launch's own write.
+                ParameterKind::Tensor { access, .. } => Some(match access.writer() {
+                    Some(_) => AccessMode::ReadWrite,
+                    None => AccessMode::Read,
                 }),
                 ParameterKind::Scalar { .. }
                 | ParameterKind::Index { .. }
                 | ParameterKind::Range { .. } => None,
             })
             .collect::<Vec<_>>();
+        // No two tensors it writes either of share a byte of one resource.
+        let bytes = |range: ByteRange| range.offset..range.offset + range.len;
+        let aliased = exclusive_pairs(arguments.len(), |argument| {
+            argument_access[argument].is_some_and(AccessMode::writes)
+        })
+        .find(|&(first, second)| match (&arguments[first], &arguments[second]) {
+            (
+                crate::driver::workflow::ValueDescriptor::Tensor(first),
+                crate::driver::workflow::ValueDescriptor::Tensor(second),
+            ) => first.resource == second.resource && meet(&bytes(first.range), &bytes(second.range)),
+            _ => false,
+        });
+        if let Some((first, second)) = aliased {
+            return Err(CallError::Invocation(InvocationError::IllegalAliasing {
+                first: schema.parameters()[first].name.clone(),
+                second: schema.parameters()[second].name.clone(),
+            }));
+        }
 
         let mut allocations = Vec::with_capacity(executable.allocations().len());
         let mut private_allocations = Vec::new();
@@ -252,26 +270,12 @@ fn descriptor_argument(
             })
         }
         crate::driver::workflow::ValueDescriptor::Scalar(ScalarDescriptor::HostReady(value)) => {
-            scalar_argument(value.clone())
+            value.value()
         }
         crate::driver::workflow::ValueDescriptor::PendingTensor { .. }
         | crate::driver::workflow::ValueDescriptor::Scalar(ScalarDescriptor::DeviceProduced) => {
             unreachable!("device-produced scalars are rejected at the workflow boundary")
         }
-    }
-}
-
-fn scalar_argument(value: ScalarValue) -> ArgumentValue {
-    match value {
-        ScalarValue::F32Bits(bits) => ArgumentValue::F32(f32::from_bits(bits)),
-        ScalarValue::F16(value) => ArgumentValue::F16(value),
-        ScalarValue::BF16(value) => ArgumentValue::BF16(value),
-        ScalarValue::I32(value) => ArgumentValue::I32(value),
-        ScalarValue::U32(value) => ArgumentValue::U32(value),
-        ScalarValue::U64(value) => ArgumentValue::U64(value),
-        ScalarValue::Bool(value) => ArgumentValue::Bool(value),
-        ScalarValue::Index(value) => ArgumentValue::Index(value),
-        ScalarValue::Range { start, end } => ArgumentValue::Range { start, end },
     }
 }
 
@@ -305,6 +309,8 @@ struct QueuedNode<T: TargetFamily, E: NativeExecutor<T>> {
 pub(crate) struct WorkflowGraphDraft<T: TargetFamily, E: NativeExecutor<T>> {
     identity: WorkflowId,
     device: Arc<Opened<T, E>>,
+    /// What every allocation its run makes is charged to.
+    charges: Charges,
     nodes: Vec<QueuedNode<T, E>>,
     result_counts: Vec<u32>,
 }
@@ -317,6 +323,7 @@ pub(crate) struct BoundWorkflowGraph<T: TargetFamily, E: NativeExecutor<T>> {
     keys: BTreeMap<(u64, usize, usize), Arc<PersistentTable>>,
     allocation_limit: u64,
     device: Arc<Opened<T, E>>,
+    charges: Charges,
 }
 
 pub(crate) struct WorkflowContinuation<T: TargetFamily, E: NativeExecutor<T>> {
@@ -370,8 +377,8 @@ impl<T: TargetFamily, E: NativeExecutor<T>> WorkflowContinuation<T, E> {
     }
     pub(crate) fn next(
         &mut self,
-        device: &Arc<Opened<T, E>>,
         resources: &mut AdmittedResources,
+        charges: &Charges,
     ) -> Result<Option<AdmittedNode<T, E>>, CallError> {
         if self.planner.bound_node(self.next_node).is_none() {
             if !self.bind_next()? {
@@ -383,7 +390,7 @@ impl<T: TargetFamily, E: NativeExecutor<T>> WorkflowContinuation<T, E> {
             .bound_node(self.next_node)
             .expect("node just bound")
             .clone();
-        let admitted = admit_reached_node(node, &mut self.physical, device, resources)?;
+        let admitted = admit_reached_node(node, &mut self.physical, resources, charges)?;
         self.next_node += 1;
         Ok(Some(admitted))
     }
@@ -536,13 +543,7 @@ fn preclaim_resources<T: TargetFamily, E: NativeExecutor<T>>(
         .iter()
         .map(|(key, table)| (*key, table.claim_growth((key.1, key.2))))
         .collect();
-    let reservation = device.memory.device().reserve(0).map_err(|capacity| {
-        CallError::Invocation(InvocationError::AllocationCapacity {
-            required: capacity.required.into(),
-            available: capacity.available,
-        })
-    })?;
-    let mut resources = AdmittedResources::new(reservation, access);
+    let mut resources = AdmittedResources::new(access);
     resources.retain_preclaims(claims);
     drop(guard);
     Ok(resources)
@@ -551,8 +552,8 @@ fn preclaim_resources<T: TargetFamily, E: NativeExecutor<T>>(
 fn admit_reached_node<T: TargetFamily, E: NativeExecutor<T>>(
     node: BoundNode<PlannedNode<T, E>>,
     physical: &mut BTreeMap<ResourceId, Arc<Allocation>>,
-    device: &Arc<Opened<T, E>>,
     resources: &mut AdmittedResources,
+    charges: &Charges,
 ) -> Result<AdmittedNode<T, E>, CallError> {
     let mut demands = Vec::new();
     for requirement in &node.private_resources {
@@ -592,16 +593,12 @@ fn admit_reached_node<T: TargetFamily, E: NativeExecutor<T>>(
     resources
         .check_reached_capacity(required)
         .map_err(CallError::Execution)?;
-    let mut reservation = device.memory.device().reserve(required).map_err(|capacity| {
-        CallError::Invocation(InvocationError::AllocationCapacity {
-            required: capacity.required.into(),
-            available: capacity.available,
-        })
-    })?;
+    // Each allocation's backend charges it as it is made; a refusal drops
+    // those made before it, freeing their charges.
     let mut replacements = Vec::new();
     for (requirement, bytes) in demands {
-        let allocation = device
-            .allocate_reserved(bytes, requirement.alignment, &mut reservation)
+        let allocation = charges
+            .allocate(bytes, requirement.alignment)
             .map_err(CallError::Execution)?;
         if let ResourceId::Persistent {
             owner,
@@ -667,10 +664,21 @@ fn admit_reached_node<T: TargetFamily, E: NativeExecutor<T>>(
 }
 
 impl<T: TargetFamily, E: NativeExecutor<T>> WorkflowGraphDraft<T, E> {
-    pub(crate) fn new(device: Arc<Opened<T, E>>) -> Self {
+    /// A workflow on `device`, every allocation its run makes charged to
+    /// `charges`.
+    ///
+    /// # Panics
+    /// Where `charges` are another device's: what a workflow of `device`
+    /// allocates is charged through `device`'s charges alone.
+    pub(crate) fn new(device: Arc<Opened<T, E>>, charges: Charges) -> Self {
+        assert!(
+            device.identity() == charges.device().kind.identity(),
+            "invariant violated: a workflow of one device charged through another device's charges"
+        );
         Self {
             identity: WorkflowId::fresh(),
             device,
+            charges,
             nodes: Vec::new(),
             result_counts: Vec::new(),
         }
@@ -693,14 +701,11 @@ impl<T: TargetFamily, E: NativeExecutor<T>> WorkflowGraphDraft<T, E> {
             .zip(args.arguments())
         {
             if let (
-                ParameterKind::Tensor {
-                    access: TensorAccess::Owned | TensorAccess::Mutable,
-                    ..
-                },
+                ParameterKind::Tensor { access, .. },
                 EncodedWorkflowArgument::Tensor(WorkflowTensorArgument::External(tensor)),
             ) = (&parameter.kind, argument)
             {
-                if tensor.allocation().storage().read_only() {
+                if access.writer().is_some() && tensor.is_read_only() {
                     return Err(crate::api::WorkflowError::ReadOnlyTensor {
                         parameter: parameter.name.clone(),
                     });
@@ -803,6 +808,7 @@ impl<T: TargetFamily, E: NativeExecutor<T>> WorkflowGraphDraft<T, E> {
             keys,
             allocation_limit: u64::MAX,
             device: self.device,
+            charges: self.charges,
         })
     }
 }
@@ -840,7 +846,7 @@ impl<T: TargetFamily, E: NativeExecutor<T>> BoundWorkflowGraph<T, E> {
             .map_err(CallError::Execution)?;
         let first = self
             .continuation
-            .next(&self.device, &mut resources)?
+            .next(&mut resources, &self.charges)?
             .expect("first node is already bound");
         let identity = self.continuation.planner.identity.raw();
         let mut run = AdmittedRun::new(
@@ -850,6 +856,7 @@ impl<T: TargetFamily, E: NativeExecutor<T>> BoundWorkflowGraph<T, E> {
             vec![first],
             resources,
             submission,
+            self.charges,
         );
         run.set_continuation(self.continuation);
         Ok(run)
@@ -858,9 +865,10 @@ impl<T: TargetFamily, E: NativeExecutor<T>> BoundWorkflowGraph<T, E> {
 
 pub(crate) fn call_one<T: TargetFamily + 'static, E: NativeExecutor<T>>(
     kernel: Arc<PreparedHandle<T, E>>,
+    charges: &Charges,
     args: EncodedArgs,
 ) -> Result<(DecodedResults, u64), CallError> {
-    let mut workflow = WorkflowGraphDraft::new(kernel.prepared.device.clone());
+    let mut workflow = WorkflowGraphDraft::new(kernel.prepared.device.clone(), charges.clone());
     workflow
         .enqueue(kernel, args.into_workflow())
         .map_err(CallError::Workflow)?;
@@ -878,10 +886,10 @@ pub(crate) fn call_one<T: TargetFamily + 'static, E: NativeExecutor<T>>(
 /// planner and resource transaction as an ordinary selected variant.
 pub(crate) fn admit_trial<T: TargetFamily, E: NativeExecutor<T>>(
     device: &Arc<Opened<T, E>>,
-    public_device: &Arc<crate::api::device::DeviceInner>,
     executable: &ExecutableVariant<T, E::Handle>,
     args: EncodedArgs,
     allocation_limit: u64,
+    charges: &Charges,
 ) -> Result<AdmittedRun<T, E>, CallError> {
     let mut physical = BTreeMap::new();
     let mut descriptors = Vec::new();
@@ -903,7 +911,7 @@ pub(crate) fn admit_trial<T: TargetFamily, E: NativeExecutor<T>>(
         owner: NEXT_PREPARED.fetch_add(1, Ordering::Relaxed),
         variant: 0,
         persistent: Arc::new(PersistentTable::new()),
-        output_device: public_device.clone(),
+        output_device: charges.device().clone(),
     });
     let mut planner = WorkflowPlanDraft::new();
     let bindings = descriptors
@@ -927,6 +935,7 @@ pub(crate) fn admit_trial<T: TargetFamily, E: NativeExecutor<T>>(
         keys,
         allocation_limit,
         device: device.clone(),
+        charges: charges.clone(),
     }
     .admit_with_limit(allocation_limit)
 }
@@ -935,14 +944,8 @@ fn output_ref(reference: crate::api::kernel::WorkflowResultRef) -> OutputRef {
     OutputRef::from_raw(reference.workflow, reference.node, reference.result)
 }
 
-/// The binding of `tensor`, argument `ordinal` of a language kernel, which
-/// binds views whole: chunked storage, which has no one buffer, is refused.
+/// The binding of `tensor`, argument `ordinal` of a language kernel.
 fn tensor_descriptor(tensor: &TensorInner, ordinal: usize) -> Result<TensorDescriptor, CallError> {
-    if tensor.chunked() {
-        return Err(CallError::Workflow(crate::api::WorkflowError::ChunkedBinding {
-            parameter: format!("argument {ordinal}"),
-        }));
-    }
     let source = tensor.descriptor();
     Ok(TensorDescriptor {
         device: source.device,
@@ -1154,12 +1157,15 @@ mod preclaim_tests {
     #[test]
     fn opposite_graph_key_orders_preclaim_without_deadlock_or_unused_capacity() {
         let devices = crate::devices::Devices::discover(&[]).unwrap();
-        let device = devices.open_backend(registry::BackendName::Cpu).unwrap();
+        let id = devices.executor_of(registry::BackendName::Cpu).unwrap();
+        let tally = crate::memory::Tally::unbounded(seismic_topology::StoreIdentity::HostRam);
+        let device = devices.open_own(id, Default::default(), vec![Arc::new(tally.clone())]).unwrap();
         let crate::backends::OpenedKind::Cpu(opened) = &device.kind else {
             unreachable!()
         };
-        let first = opened.allocate_storage(16, 4).unwrap();
-        let second = opened.allocate_storage(16, 4).unwrap();
+        let charges = Charges::tally(&device);
+        let first = charges.allocate(16, 4).unwrap();
+        let second = charges.allocate(16, 4).unwrap();
         let table = Arc::new(PersistentTable::new());
         let mut prior = table.claim_growth((0, 0));
         prior.install_reached(PersistentBinding {
@@ -1167,8 +1173,8 @@ mod preclaim_tests {
             capacity: 16,
         });
         drop(prior);
-        let baseline = opened.memory.device_ledger().view().charged;
-        opened.memory.device_ledger().set_bound(Some(baseline));
+        let baseline = tally.held();
+        tally.bound(baseline);
         let gate = Arc::new(std::sync::Barrier::new(3));
         let (send, receive) = std::sync::mpsc::channel();
         let mut workers = Vec::new();
@@ -1179,6 +1185,7 @@ mod preclaim_tests {
             let second = second.clone();
             let gate = gate.clone();
             let send = send.clone();
+            let tally = tally.clone();
             workers.push(std::thread::spawn(move || {
                 let mut keys = BTreeMap::new();
                 for slot in if reverse { [1, 0] } else { [0, 1] } {
@@ -1196,7 +1203,7 @@ mod preclaim_tests {
                 gate.wait();
                 let resources = preclaim_resources(&opened, &keys, &external).unwrap();
                 assert_eq!(resources.reached_allocated(), 0);
-                assert_eq!(opened.memory.device_ledger().view().charged, baseline);
+                assert_eq!(tally.held(), baseline);
                 // The absent key belongs to an unselected portfolio arm. No
                 // allocation is made even though the memory limit is full.
                 assert!(resources.preclaimed_binding((1, 0, 1)).is_none());
@@ -1217,6 +1224,6 @@ mod preclaim_tests {
             table.preclaim_availability((0, 1)),
             PersistentAvailability::Grow { old: None }
         ));
-        assert_eq!(opened.memory.device_ledger().view().charged, baseline);
+        assert_eq!(tally.held(), baseline);
     }
 }

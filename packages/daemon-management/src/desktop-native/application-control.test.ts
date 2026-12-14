@@ -2,7 +2,7 @@ import { ApplicationUpdateControlFailed, ApplicationUpdateState, LoginStartupFai
 import { mkdtemp, rm, writeFile, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Effect, Fiber, Ref, Schema } from "effect"
+import { Effect, Fiber, Option, Ref, Schema } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import { createServer as createHttpServer } from "node:http"
 import { createServer as createLocalServer, Socket } from "node:net"
@@ -15,17 +15,26 @@ describe("local application control", () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const root = yield* setup
       const path = join(root, "application.sock")
-      const ready = ApplicationUpdateState.make({ transfer: { _tag: "Ready", version: "2.0.0" }, check: { _tag: "Succeeded", at: 1 }, preference: { _tag: "Known", autoDownload: false } })
+      const ready = ApplicationUpdateState.make({
+        transfer: { _tag: "Ready", version: "2.0.0" },
+        check: { _tag: "Succeeded", at: 1 },
+        preference: { _tag: "Known", autoDownload: false, pinnedVersion: Option.none() },
+        previousVersion: Option.none(),
+        availableVersions: Option.some({ _tag: "Idle" }),
+        downgradeMode: Option.some("InPlace"),
+      })
       const actions = yield* Ref.make<string[]>([])
       yield* serveApplicationControl(path, { snapshot: Effect.succeed(snapshot), login: () => Effect.die("Unexpected login request"), dispatch: () => Effect.die("Updates cannot show a window"),
-        update: action => action === "download" ? new ApplicationUpdateControlFailed({ message: "Already prepared" }) : Effect.succeed({ state: ready, afterReply: Ref.update(actions, values => [...values, action]) }),
+        update: (action, targetVersion) => action === "download" ? new ApplicationUpdateControlFailed({ message: "Already prepared" })
+          : Effect.succeed({ state: ready, afterReply: Ref.update(actions, values => [...values, Option.isSome(targetVersion ?? Option.none()) ? `${action}:${Option.getOrThrow(targetVersion!)}` : action]) }),
       })
       expect(yield* requestApplicationUpdate(path, "status")).toEqual(ready)
       expect(yield* requestApplicationUpdate(path, "install")).toEqual(ready)
+      expect(yield* requestApplicationUpdate(path, "install", Option.some("0.3.16"))).toEqual(ready)
       const refused = yield* requestApplicationUpdate(path, "download").pipe(Effect.either)
       expect(refused._tag).toBe("Left")
       if (refused._tag === "Left") expect(refused.left.message).toBe("Already prepared")
-      expect(yield* Ref.get(actions)).toEqual(["status", "install"])
+      expect(yield* Ref.get(actions)).toEqual(["status", "install", "install:0.3.16"])
     })))
   })
   it.each([`/tmp/${"模型".repeat(30)}.sock`, "/tmp/magnitude\0ignored.sock"])("rejects invalid client path %j before connecting for every request", async path => {
@@ -39,7 +48,7 @@ describe("local application control", () => {
         const result = await Effect.runPromise(Effect.either(request))
         expect(result._tag).toBe("Left")
         if (result._tag === "Left") {
-          expect(result.left._tag).toBe("ApplicationControlFailed")
+          expect(result.left._tag).toBe("DataFolderUnusable")
           expect(result.left.message).toContain("Use a shorter application state directory")
         }
       }
@@ -127,18 +136,6 @@ describe("local application control", () => {
       expect(yield* Ref.get(intents)).toEqual(["EnsureRunning", "ShowWindow", "Observe", "Retry", "Quit", "Yield"])
       yield* Fiber.interrupt(server)
       expect(yield* Effect.promise(() => stat(path).then(() => true, () => false))).toBe(false)
-    })))
-  })
-  it("forwards an opened link to the owner after replying, and rejects an unbounded one before dispatch", async () => {
-    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      const path = join(yield* setup, "app.sock")
-      const intents = yield* Ref.make<ApplicationIntent[]>([])
-      yield* serveApplicationControl(path, { snapshot: Effect.succeed(snapshot), update: () => Effect.die("Unexpected update request"), login: () => Effect.succeed({ _tag: "Disabled" }), dispatch: intent => Ref.update(intents, list => [...list, intent]) })
-      const url = "magnitude://open_from_hf?model=owner/repo&file=model-Q4_K_M.gguf"
-      expect((yield* requestApplication(path, { _tag: "OpenUrl", url })).pid).toBe(process.pid)
-      const overlong = yield* requestApplication(path, { _tag: "OpenUrl", url: `magnitude://${"a".repeat(5000)}` }).pipe(Effect.either)
-      expect(overlong._tag).toBe("Left")
-      expect(yield* Ref.get(intents)).toEqual([{ _tag: "OpenUrl", url }])
     })))
   })
   it("does not remove ordinary files at the socket path", async () => {

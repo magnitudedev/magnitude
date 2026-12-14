@@ -3,23 +3,337 @@
 use crate::blocks::Blocks;
 use crate::buffer::Buffer;
 use crate::command::{CompiledKernel, LaunchFrame};
-use crate::driver::{
-    Context, Driver, DriverError, HostMapped, PinnedUpload, RangeMemory, ReservedMemory, Stream,
-};
+use crate::driver::{Context, Driver, DriverError, Event, HostMapped, PinnedUpload, Stream};
 use crate::{Cuda, CudaLaunchMode};
-use seismic_compiler::errors::{ExecutionError, RefusalReading};
+use seismic_compiler::errors::{ExecutionError, RefusalReading, TargetError};
 use seismic_compiler::executable::{
     CompiledBufferView, CompiledLocalClassTotals, CompiledLocalLayout, DeviceService,
     ExecutableAllocationId, ExecutableCommand, ExecutableKernelId, ExecutionEnvironment,
     KernelAbiBindings, NativeExecution, NativeExecutor, NativeSubmission, RuntimeBuffer,
 };
-use seismic_ir::physical_target::KernelAbiAllocationRole;
+use seismic_ir::physical_target::{KernelAbiAllocationRole, KernelWordValues, LocalWordValues};
 use seismic_ir::schedule::{AnyScalarSlot, FillValue};
 use seismic_lang::expr::compiled::InvocationValues;
-use seismic_lang::expr::SymbolValue;
-use seismic_reservation::{time_backing, Backing, BackingPhase, Reserved, Resizer};
+use seismic_memory::entry::{Entry, Store};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Exclusive guard proving no host-gated `WAIT_VALUE_32` flight is active on
+/// the CUDA device for its lifetime ([`Device::drain_host_gated_flights`],
+/// [`Device::try_drain_host_gated_flights`]).
+pub struct HostGatedDrainGuard<'a>(#[allow(dead_code)] crate::driver::ChangingMemoryGuard<'a>);
+
+/// Per-device pool of completed CUDA [`Event`] handles, eliminating per-submission
+/// and per-transfer `cuEventCreate`/`cuEventDestroy_v2` driver calls on hot decode
+/// and DMA paths (those calls take `libcuda`'s context `pthread_rwlock_wrlock`,
+/// which deadlocks if a compute-stream `cuGraphLaunch` is waiting behind a
+/// host-gated `WAIT_VALUE_32` flight).
+///
+/// Only events whose recorded stream work has already completed (or events that
+/// were never recorded) are returned to a ready list; events dropped while still
+/// in flight or while a host-gated flight is active are deferred until safe.
+pub(crate) struct EventPool {
+    /// Timed events (`CU_EVENT_BLOCKING_SYNC`) for observed/timed batches.
+    timed: Mutex<Vec<Event>>,
+    /// Sync-only events (`CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING`)
+    /// for unobserved production batches.
+    sync: Mutex<Vec<Event>>,
+    /// Non-blocking stream-ordering events (`CU_EVENT_DISABLE_TIMING`) for
+    /// `TransferQueue::copy_after_events` / `TransferSync`.
+    stream_sync: Mutex<StreamSyncPool>,
+    /// Overflow events whose destruction (`cuEventDestroy_v2`) was deferred
+    /// because a host-gated `WAIT_VALUE_32` flight was active on the device.
+    deferred_destroy: Mutex<Vec<Event>>,
+}
+
+#[derive(Default)]
+struct StreamSyncPool {
+    /// Idle events ready for immediate reuse without any CUDA driver call.
+    ready: Vec<Event>,
+    /// Dropped `PooledEvent`s whose recorded transfer had not yet completed
+    /// when dropped; reclaimed once `cuEventQuery` reports complete.
+    in_flight: Vec<Event>,
+}
+
+/// Upper bound on idle pooled events per kind so a burst never hoards handles.
+const MAX_POOLED_EVENTS: usize = 512;
+
+/// Number of `CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING` events
+/// pre-warmed at device open for unobserved compute submissions (large enough
+/// that 40–80+ layer models with pipelined step overlap never call
+/// `cuEventCreate` while a host-gated `WAIT_VALUE_32` flight is active).
+const PREWARM_SYNC_EVENTS: usize = 256;
+
+/// Number of `CU_EVENT_DISABLE_TIMING` events pre-warmed at device open for
+/// `TransferQueue` / `TransferSync` batches and host-gated flight tracking.
+const PREWARM_STREAM_SYNC_EVENTS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PooledEventKind {
+    Timed,
+    Sync,
+    StreamSync,
+}
+
+/// A pooled CUDA [`Event`] returned automatically to its owning [`EventPool`]
+/// on drop without invoking `cuEventDestroy_v2` on hot or host-gated paths.
+///
+/// Wrapped in `Arc<PooledEvent>` whenever shared across streams via
+/// `cuStreamWaitEvent`, so the underlying `CUevent` handle cannot return to
+/// [`EventPool`] (and be re-recorded by another stream) until BOTH its
+/// producer submission AND every waiting stream submission have completed.
+pub struct PooledEvent {
+    event: Option<Event>,
+    pool: Arc<EventPool>,
+    kind: PooledEventKind,
+    recycle: AtomicBool,
+}
+
+impl PooledEvent {
+    /// Prevent this event from being returned to the pool on drop (e.g. when
+    /// its producing submission failed to synchronize on drop or faulted).
+    pub(crate) fn disable_recycle(&self) {
+        self.recycle.store(false, Ordering::Relaxed);
+    }
+}
+
+impl std::ops::Deref for PooledEvent {
+    type Target = Event;
+
+    fn deref(&self) -> &Self::Target {
+        self.event
+            .as_ref()
+            .expect("PooledEvent holds its Event until Drop")
+    }
+}
+
+impl Drop for PooledEvent {
+    fn drop(&mut self) {
+        if let Some(event) = self.event.take() {
+            if !self.recycle.load(Ordering::Relaxed) {
+                self.pool.defer_or_drop(event);
+                return;
+            }
+            match self.kind {
+                PooledEventKind::Timed => self.pool.release_timed(event),
+                PooledEventKind::Sync => self.pool.release_sync(event),
+                PooledEventKind::StreamSync => self.pool.release_stream_sync(event),
+            }
+        }
+    }
+}
+
+impl EventPool {
+    pub(crate) fn new(context: &Arc<Context>) -> Result<Self, DriverError> {
+        let mut sync = Vec::with_capacity(PREWARM_SYNC_EVENTS);
+        for _ in 0..PREWARM_SYNC_EVENTS {
+            sync.push(Event::blocking_sync_only(context)?);
+        }
+        let mut ready = Vec::with_capacity(PREWARM_STREAM_SYNC_EVENTS);
+        for _ in 0..PREWARM_STREAM_SYNC_EVENTS {
+            ready.push(Event::sync_only(context)?);
+        }
+        Ok(Self {
+            timed: Mutex::new(Vec::new()),
+            sync: Mutex::new(sync),
+            stream_sync: Mutex::new(StreamSyncPool {
+                ready,
+                in_flight: Vec::new(),
+            }),
+            deferred_destroy: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn defer_or_drop(&self, event: Event) {
+        if event.context().has_active_host_gated_flight() {
+            self.deferred_destroy
+                .lock()
+                .expect("CUDA deferred event destroy lock")
+                .push(event);
+        } else {
+            let drained = {
+                let mut deferred = self
+                    .deferred_destroy
+                    .lock()
+                    .expect("CUDA deferred event destroy lock");
+                if deferred.is_empty() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut *deferred)
+                }
+            };
+            drop(event);
+            drop(drained);
+        }
+    }
+
+    fn drain_deferred_if_safe(&self, context: &Context) {
+        if context.has_active_host_gated_flight() {
+            return;
+        }
+        let drained = {
+            let mut deferred = self
+                .deferred_destroy
+                .lock()
+                .expect("CUDA deferred event destroy lock");
+            if deferred.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *deferred)
+        };
+        drop(drained);
+    }
+
+    pub(crate) fn acquire_timed(&self, context: &Arc<Context>) -> Result<Event, DriverError> {
+        if let Some(event) = self.timed.lock().expect("CUDA timed event pool lock").pop() {
+            return Ok(event);
+        }
+        Event::new(context)
+    }
+
+    pub(crate) fn acquire_sync(&self, context: &Arc<Context>) -> Result<Event, DriverError> {
+        if let Some(event) = self.sync.lock().expect("CUDA sync event pool lock").pop() {
+            return Ok(event);
+        }
+        Event::blocking_sync_only(context)
+    }
+
+    pub(crate) fn acquire_timed_pooled(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let event = self.acquire_timed(context)?;
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+            kind: PooledEventKind::Timed,
+            recycle: AtomicBool::new(true),
+        })
+    }
+
+    pub(crate) fn acquire_sync_pooled(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let event = self.acquire_sync(context)?;
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+            kind: PooledEventKind::Sync,
+            recycle: AtomicBool::new(true),
+        })
+    }
+
+    pub(crate) fn acquire_stream_sync(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+    ) -> Result<PooledEvent, DriverError> {
+        let mut reclaimed: Option<Event> = None;
+        let mut overflow: Vec<Event> = Vec::new();
+        {
+            let mut pool = self
+                .stream_sync
+                .lock()
+                .expect("CUDA stream-sync event pool lock");
+            if let Some(event) = pool.ready.pop() {
+                reclaimed = Some(event);
+            } else if !pool.in_flight.is_empty() {
+                let mut idx = 0;
+                while idx < pool.in_flight.len() {
+                    if pool.in_flight[idx].query().unwrap_or(false) {
+                        let event = pool.in_flight.swap_remove(idx);
+                        if reclaimed.is_none() {
+                            reclaimed = Some(event);
+                        } else if pool.ready.len() < MAX_POOLED_EVENTS {
+                            pool.ready.push(event);
+                        } else {
+                            overflow.push(event);
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        for event in overflow {
+            self.defer_or_drop(event);
+        }
+        let event = match reclaimed {
+            Some(event) => event,
+            None => Event::sync_only(context)?,
+        };
+        Ok(PooledEvent {
+            event: Some(event),
+            pool: Arc::clone(self),
+            kind: PooledEventKind::StreamSync,
+            recycle: AtomicBool::new(true),
+        })
+    }
+
+    pub(crate) fn release_timed(&self, event: Event) {
+        if !event.query().unwrap_or(false) {
+            self.defer_or_drop(event);
+            return;
+        }
+        let overflow = {
+            let mut pool = self.timed.lock().expect("CUDA timed event pool lock");
+            if pool.len() < MAX_POOLED_EVENTS {
+                pool.push(event);
+                None
+            } else {
+                Some(event)
+            }
+        };
+        if let Some(event) = overflow {
+            self.defer_or_drop(event);
+        }
+    }
+
+    pub(crate) fn release_sync(&self, event: Event) {
+        if !event.query().unwrap_or(false) {
+            self.defer_or_drop(event);
+            return;
+        }
+        let overflow = {
+            let mut pool = self.sync.lock().expect("CUDA sync event pool lock");
+            if pool.len() < MAX_POOLED_EVENTS {
+                pool.push(event);
+                None
+            } else {
+                Some(event)
+            }
+        };
+        if let Some(event) = overflow {
+            self.defer_or_drop(event);
+        }
+    }
+
+    fn release_stream_sync(&self, event: Event) {
+        let context = event.context().clone();
+        let completed = event.query().unwrap_or(false);
+        let overflow = {
+            let mut pool = self
+                .stream_sync
+                .lock()
+                .expect("CUDA stream-sync event pool lock");
+            if !completed {
+                pool.in_flight.push(event);
+                None
+            } else if pool.ready.len() < MAX_POOLED_EVENTS {
+                pool.ready.push(event);
+                None
+            } else {
+                Some(event)
+            }
+        };
+        if let Some(event) = overflow {
+            self.defer_or_drop(event);
+        } else {
+            self.drain_deferred_if_safe(&context);
+        }
+    }
+}
 
 /// A native stream of the device: the one its native work runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,29 +345,46 @@ pub enum NativeStream {
     Fill,
 }
 
-/// The accounts a device's own allocations are charged to, which it is
-/// opened with: device memory (blocks, graphs' driver memory), pinned host
-/// memory the device reads (`upload`) and pinned host staging (`host`).
+/// The embedder's ledgers of the stores a device's memory lies in, which it
+/// is opened with: its device memory (`device`: blocks, graphs' driver
+/// memory, the stack the driver grows) and host RAM (`host`: pinned host
+/// memory, staging and the words device work signals). Where the device's
+/// memory is the host's, one store twice.
 #[derive(Clone)]
-pub struct MemoryAccounts {
-    pub device: Arc<dyn seismic_compiler::executable::MemoryAccount>,
-    pub upload: Arc<dyn seismic_compiler::executable::MemoryAccount>,
-    pub host: Arc<dyn seismic_compiler::executable::MemoryAccount>,
+pub struct CudaStores {
+    pub device: Arc<dyn Store>,
+    pub host: Arc<dyn Store>,
 }
 
 #[derive(Clone)]
 pub struct Device {
     context: Arc<Context>,
-    accounts: MemoryAccounts,
+    stores: CudaStores,
     stream: Arc<Stream>,
     /// The fill stream ([`NativeStream::Fill`]).
     fill: Arc<Stream>,
     blocks: Arc<Blocks>,
     graphs: Arc<crate::graph_cost::GraphPool>,
+    events: Arc<EventPool>,
     /// The word a graph's word nodes name as it is recorded, before a
     /// replay binds its run's own ([`Self::placeholder_word`]).
     placeholder: Arc<crate::direct::HostWord>,
-    stack_growth: Arc<crate::driver::StackGrowth>,
+    launch_limits: crate::profile::DeviceLaunchLimits,
+    /// Whether the device shares host memory (integrated or NUMA host-backed,
+    /// e.g. GB10) rather than having discrete VRAM across PCIe.
+    memory_is_host: bool,
+    /// Whether this device prefers direct stream-ordered launches over CUDA
+    /// graph replay for large compute-heavy prefill runs.
+    prefers_direct_prefill: bool,
+    /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM;
+    /// `None` on Linux and Windows TCC.
+    luid: Option<[u8; 8]>,
+    /// Live NVML handle for discrete Windows WDDM devices (`luid.is_some() &&
+    /// !memory_is_host`) so [`Self::memory_info`] sees external processes'
+    /// VRAM allocations immediately while this process is idle (WDDM VidMm
+    /// lazily defers lowering an idle process's DXGI budget / `cuMemGetInfo`
+    /// free figure until it next submits GPU work).
+    nvml: Option<crate::nvml::NvmlDevice>,
 }
 
 /// One `cuMemGetInfo` sample.
@@ -89,35 +420,83 @@ pub(crate) fn memory_info(context: &Context) -> Result<MemoryInfo, ExecutionErro
 }
 
 impl Device {
-    /// Device `ordinal`, its own allocations charged to `accounts`.
-    pub fn open(ordinal: u32, accounts: MemoryAccounts) -> Result<Self, ExecutionError> {
-        let driver = Driver::load().map_err(ExecutionError::SubmissionFailed)?;
+    /// Device `ordinal`, what it holds that no caller names charged to its
+    /// stores' own entries.
+    pub fn open(ordinal: u32, stores: CudaStores) -> Result<Self, TargetError> {
+        let unavailable = |error: ExecutionError| TargetError::DeviceUnavailable(error.to_string());
+        let driver = Driver::load().map_err(|error| unavailable(ExecutionError::SubmissionFailed(error)))?;
         let ordinal = i32::try_from(ordinal).map_err(|_| {
-            ExecutionError::SubmissionFailed("CUDA device ordinal exceeds driver ABI".into())
+            unavailable(ExecutionError::SubmissionFailed("CUDA device ordinal exceeds driver ABI".into()))
         })?;
-        let context = Context::retain(driver, ordinal).map_err(submission_error)?;
-        let stream = Stream::new(&context).map_err(submission_error)?;
-        let fill = Stream::new(&context).map_err(submission_error)?;
-        let blocks = Arc::new(Blocks::new(context.clone(), accounts.device.clone()).map_err(submission_error)?);
-        if let Some(memory) = counted_driver_memory(context.ordinal() as u32)? {
+        let context = Context::retain(driver, ordinal).map_err(opening_error)?;
+        let stream = Stream::new(&context).map_err(opening_error)?;
+        let fill = Stream::new(&context).map_err(opening_error)?;
+        let blocks = Arc::new(Blocks::new(context.clone(), stores.device.own()).map_err(opening_error)?);
+        if let Some(memory) = counted_driver_memory(context.ordinal() as u32).map_err(unavailable)? {
             assert!(
                 context.driver_memory.set(memory).is_ok(),
                 "a context's driver memory is counted once, at its opening"
             );
         }
-        let placeholder = Arc::new(crate::direct::HostWord::on(&context, &accounts.upload)?);
-        let graphs = Arc::new(crate::graph_cost::GraphPool::new(accounts.device.clone(), context.clone()));
-        context.charge_stack_to(accounts.device.clone());
+        let placeholder = Arc::new(crate::direct::HostWord::on(&context, &stores.host.own()).map_err(unavailable)?);
+        let graphs = Arc::new(crate::graph_cost::GraphPool::new(
+            context.ordinal() as u32,
+            stores.device.own(),
+            context.clone(),
+        ));
+        let events = Arc::new(EventPool::new(&context).map_err(opening_error)?);
+        let launch_limits = crate::profile::DeviceLaunchLimits::query(&context.driver, context.ordinal())?;
+        let descriptor = crate::profile::describe(context.ordinal() as u32)?;
+        let memory_is_host = descriptor.memory_is_host();
+        let prefers_direct_prefill = descriptor.prefers_direct_prefill();
+        let luid = descriptor.luid;
+        let nvml = (luid.is_some() && !memory_is_host)
+            .then(|| crate::nvml::NvmlDevice::open(descriptor.uuid))
+            .flatten();
+        context.charge_own_to(stores.device.own());
         Ok(Self {
             context,
-            accounts,
+            stores,
             stream,
             fill,
             blocks,
             graphs,
+            events,
             placeholder,
-            stack_growth: crate::driver::stack_growth(ordinal),
+            launch_limits,
+            memory_is_host,
+            prefers_direct_prefill,
+            luid,
+            nvml,
         })
+    }
+
+    /// Whether the device shares host memory (integrated or NUMA host-backed)
+    /// rather than having discrete VRAM across PCIe.
+    pub fn memory_is_host(&self) -> bool {
+        self.memory_is_host
+    }
+
+    /// Whether this device prefers direct stream-ordered launches over CUDA
+    /// graph replay for large compute-heavy prefill runs (`sm_121` / GB10).
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.prefers_direct_prefill
+    }
+
+    /// OS adapter LUID reported by `cuDeviceGetLuid` under Windows WDDM, or
+    /// `None` on Linux and Windows TCC.
+    pub fn luid(&self) -> Option<[u8; 8]> {
+        self.luid
+    }
+
+    /// Live host bytes currently registered with `cuMemHostRegister` on this
+    /// device's context.
+    pub fn registered_host_bytes(&self) -> u64 {
+        self.context.registered_host_bytes()
+    }
+
+    pub(crate) fn event_pool(&self) -> &Arc<EventPool> {
+        &self.events
     }
 
     /// Whether the process's footprint holds this device's allocations
@@ -131,6 +510,53 @@ impl Device {
         self.context.ordinal() as u32
     }
 
+    /// Acquire a shared permit before submitting a compute-stream flight that
+    /// may park on a host-signaled `WAIT_VALUE_32` gate.
+    pub(crate) fn begin_host_gated_flight(&self) -> crate::driver::HostGatedFlightGuard {
+        self.context.begin_host_gated_flight()
+    }
+
+    /// Whether any compute-stream flight that may park on a host-signaled
+    /// `WAIT_VALUE_32` gate is currently active on this device. Lock-free on
+    /// the idle path; acquires no exclusive guard.
+    pub fn has_active_host_gated_flight(&self) -> bool {
+        self.context.has_active_host_gated_flight()
+    }
+
+    /// Lock-free check for whether any `Context::changing_memory()` call is
+    /// currently waiting or active on this device.
+    pub fn has_changing_memory_pending(&self) -> bool {
+        self.context.has_changing_memory_pending()
+    }
+
+    /// Wait (outside `device.native.order` and allocation permits) until all
+    /// active and waiting `Context::changing_memory()` calls have completed.
+    pub fn wait_for_changing_memory(&self) {
+        self.context.wait_for_changing_memory();
+    }
+
+    /// Wait until every active host-gated `WAIT_VALUE_32` flight on the compute
+    /// stream has completed, returning an exclusive [`HostGatedDrainGuard`].
+    ///
+    /// **Lock-ordering invariant**: `device.native.order` strictly precedes
+    /// `StackGrowth::memory_gate`. Callers MUST NEVER acquire
+    /// `device.native.order` while holding [`HostGatedDrainGuard`] (compute
+    /// submissions acquire `device.native.order` before
+    /// `begin_host_gated_flight()`, so reversing that order AB-BA deadlocks).
+    pub fn drain_host_gated_flights(&self) -> HostGatedDrainGuard<'_> {
+        HostGatedDrainGuard(self.context.changing_memory())
+    }
+
+    /// Non-blocking variant of [`Self::drain_host_gated_flights`]: acquires
+    /// the exclusive drain guard iff no host-gated `WAIT_VALUE_32` flight and
+    /// no concurrent memory change is active, otherwise returns `None`
+    /// immediately. Safe to call *inside* `device.native.order` because it
+    /// never blocks; callers MUST drop the returned guard before acquiring
+    /// any outer lock (and never acquire `device.native.order` while holding it).
+    pub fn try_drain_host_gated_flights(&self) -> Option<HostGatedDrainGuard<'_>> {
+        self.context.try_changing_memory().map(HostGatedDrainGuard)
+    }
+
     /// The device's memory as a refusal reads it ([`device_free`]).
     pub(crate) fn refusal_reading(&self) -> RefusalReading {
         device_free(&self.context)
@@ -139,34 +565,28 @@ impl Device {
     /// `cuMemGetInfo` on this opened context: device-wide free memory (other
     /// processes' and this process's allocations already excluded) and the
     /// total memory of the exposed device.
+    ///
+    /// Under Windows WDDM, VidMm lazily defers updating an idle process's
+    /// per-process DXGI budget (and `cuMemGetInfo().free`, which wraps it)
+    /// until the process next submits GPU work. Bounding `free_bytes` by live
+    /// device-wide NVML free VRAM (`nvmlDeviceGetMemoryInfo_v2`) surfaces
+    /// external VRAM contention immediately while idle without lowering
+    /// uncontended WDDM headroom (where `cuMemGetInfo().free < nvml.free`).
     pub fn memory_info(&self) -> Result<MemoryInfo, ExecutionError> {
-        memory_info(&self.context)
+        let mut info = memory_info(&self.context)?;
+        if let Some(sample) = self.nvml.as_ref().and_then(crate::nvml::NvmlDevice::sample) {
+            info.free_bytes = info.free_bytes.min(sample.free);
+        }
+        Ok(info)
     }
 
-    /// Device storage of `bytes` as a range of a block. `room`, when given,
-    /// is the device memory this allocation may add, before the free space
-    /// the device's blocks already hold is taken off it.
-    pub fn allocate_within(
-        &self,
-        bytes: u64,
-        alignment: u64,
-        room: Option<u64>,
-    ) -> Result<Buffer, ExecutionError> {
+    /// Device storage of `bytes` as a range of a block, its bytes carved
+    /// for `entry`, an entry of the device store.
+    pub fn allocate_device(&self, bytes: u64, alignment: u64, entry: &Arc<dyn Entry>) -> Result<Buffer, ExecutionError> {
         if alignment > 256 || !alignment.is_power_of_two() {
             panic!("prepared CUDA allocation asks for unsupported alignment")
         }
-        let room = room.map(|room| room.saturating_sub(self.blocks.unallocated_bytes()));
-        self.blocks
-            .allocate(bytes, alignment, room)
-            .map(Buffer::device)
-    }
-
-    /// Device memory held beyond the live ranges: the blocks' free space,
-    /// the instantiated graphs' driver memory and the stack the driver
-    /// reserved beyond what every context reserves. Held by this process,
-    /// charged to no allocation.
-    pub fn held_beyond_ranges(&self) -> u64 {
-        self.blocks.unallocated_bytes() + self.graphs.bytes() + self.stack_growth.bytes()
+        self.blocks.allocate(bytes, alignment, entry).map(Buffer::device)
     }
 
     /// The word every graph's word nodes name as it is recorded, held from
@@ -182,18 +602,60 @@ impl Device {
         &self.graphs
     }
 
+    /// Install the device's resolved [`seismic_compiler::graph_cost::GraphCost`]
+    /// on its retained graph pool so graph instantiation charges at the exact
+    /// same cost as `Device::graph_cost()` even when a cached cost skips
+    /// per-process probing.
+    pub fn set_graph_cost(&self, cost: seismic_compiler::graph_cost::GraphCost) {
+        self.graphs.set_cost(cost);
+    }
+
+    /// The resolved [`seismic_compiler::graph_cost::GraphCost`] recorded on this
+    /// opened device's graph pool, if any.
+    pub(crate) fn resolved_graph_cost(&self) -> Option<seismic_compiler::graph_cost::GraphCost> {
+        self.graphs.resolved_cost()
+    }
+
+    /// Device bytes currently charged to the driver's retained graph pool.
+    pub fn recorded_graph_bytes(&self) -> u64 {
+        self.graphs.peak_bytes()
+    }
+
     pub(crate) fn context(&self) -> &Arc<Context> {
         &self.context
     }
 
-    /// The accounts the device was opened with.
-    pub(crate) fn accounts(&self) -> &MemoryAccounts {
-        &self.accounts
+    pub(crate) fn launch_contract(
+        &self,
+        max_threads_per_block: u64,
+    ) -> seismic_compiler::direct_launch::DirectLaunchContract {
+        seismic_compiler::direct_launch::DirectLaunchContract {
+            max_buffer_slots: None,
+            max_grid: self.launch_limits.max_grid,
+            workgroup: seismic_compiler::direct_launch::WorkgroupContract::Dynamic {
+                max_size: self.launch_limits.max_block,
+                max_threads: max_threads_per_block,
+                max_shared_bytes: self.launch_limits.max_shared_bytes,
+            },
+            max_param_bytes: Some(self.launch_limits.max_param_bytes),
+        }
+    }
+
+    /// The stores the device was opened with.
+    pub(crate) fn stores(&self) -> &CudaStores {
+        &self.stores
     }
 
     /// The compute stream.
     pub(crate) fn stream(&self) -> &Arc<Stream> {
         &self.stream
+    }
+
+    /// Raw CUDA driver `CUstream` handle for the compute stream, enabling
+    /// cross-device collectives to enqueue directly in stream order with zero
+    /// host synchronization.
+    pub fn compute_stream_raw(&self) -> *mut std::ffi::c_void {
+        self.stream.raw()
     }
 
     /// Native stream `which`.
@@ -205,179 +667,98 @@ impl Device {
     }
 
     /// Wait until every launch queued so far on the device's native streams
-    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]).
+    /// has completed, sleeping ([`crate::driver::Stream::synchronize`]) and
+    /// then retiring stream-level state via `cuStreamSynchronize` so
+    /// [`Self::idle`] (`cuStreamQuery`) observes an idle stream on WDDM.
     pub fn drain(&self) -> Result<(), ExecutionError> {
         self.stream.synchronize().map_err(submission_error)?;
-        self.fill.synchronize().map_err(submission_error)
+        self.stream.synchronize_direct().map_err(submission_error)?;
+        self.fill.synchronize().map_err(submission_error)?;
+        self.fill.synchronize_direct().map_err(submission_error)
+    }
+
+    /// Whether every launch queued on `(compute, fill)` streams has completed,
+    /// as of now: it waits for nothing.
+    pub fn idle_streams(&self) -> Result<(bool, bool), ExecutionError> {
+        Ok((
+            self.stream.query().map_err(submission_error)?,
+            self.fill.query().map_err(submission_error)?,
+        ))
     }
 
     /// Whether every launch queued on the device's native streams has
     /// completed, as of now: it waits for nothing.
     pub fn idle(&self) -> Result<bool, ExecutionError> {
-        Ok(self.stream.query().map_err(submission_error)? && self.fill.query().map_err(submission_error)?)
-    }
-
-    /// Storage of `kind` (`crate::topology`) that is allocated whole: device
-    /// memory or pinned host memory. `room` as for [`Self::allocate_within`].
-    pub fn allocate_kind(&self, kind: u32, bytes: u64, alignment: u64, room: Option<u64>) -> Result<Buffer, ExecutionError> {
-        match kind {
-            crate::topology::DEVICE_KIND => self.allocate_within(bytes, alignment, room),
-            crate::topology::PINNED_KIND => self.allocate_mapped(bytes),
-            kind => Err(ExecutionError::AllocationFailed(format!("CUDA allocates no whole storage of kind {kind}"))),
-        }
+        let (compute, fill) = self.idle_streams()?;
+        Ok(compute && fill)
     }
 
     /// Pinned host memory mapped into the device address space, for inputs
     /// the host fills before each submission: the host writes it in place,
-    /// without a driver copy that would wait for queued device work.
-    pub fn allocate_mapped(&self, bytes: u64) -> Result<Buffer, ExecutionError> {
+    /// without a driver copy that would wait for queued device work. Its
+    /// whole host pages are charged to `entry`, an entry of host RAM.
+    pub fn allocate_mapped(&self, bytes: u64, entry: &Arc<dyn Entry>) -> Result<Buffer, ExecutionError> {
         let bytes = usize::try_from(bytes).map_err(|_| {
             ExecutionError::AllocationFailed("CUDA allocation exceeds host address space".into())
         })?;
-        HostMapped::new(&self.context, &self.accounts.upload, bytes).map(Buffer::mapped)
+        HostMapped::new(&self.context, entry, bytes).map(Buffer::mapped)
     }
 
-    /// `memory` over a reserved address range of `reserved` bytes in
-    /// `granule`-byte granules ([`crate::reservation_granule`]), charged to
-    /// `account`, with the leading `committed` bytes backed and zeroed, and
-    /// its resizer ([`Resizer::prepare`]), which changes the backed prefix
-    /// without moving it.
-    pub fn allocate_reserved(
-        &self,
-        committed: u64,
-        reserved: u64,
-        granule: u64,
-        memory: RangeMemory,
-        account: Arc<dyn seismic_compiler::executable::MemoryAccount>,
-    ) -> Result<(Buffer, CudaResizer), ExecutionError> {
-        let host = |bytes: u64| {
-            usize::try_from(bytes).map_err(|_| {
-                ExecutionError::AllocationFailed(
-                    "CUDA reservation exceeds host address space".into(),
-                )
-            })
-        };
-        let (reserved, granule) = (host(reserved)?, host(granule)?);
-        let memory = ReservedMemory::new(&self.context, reserved, granule, memory, account)
-            .map_err(allocation_error(reserved as u64, || device_free(&self.context)))?;
-        let (reservation, resizer) = Reserved::new(memory, committed)?;
-        Ok((Buffer::reserved(reservation), resizer))
-    }
-}
-
-/// The right to resize one reserved buffer ([`Device::allocate_reserved`]).
-pub type CudaResizer = Resizer<ReservedMemory>;
-
-/// Granules mapped in one address range, in place: nothing device work binds
-/// changes with them.
-impl Backing for ReservedMemory {
-    type Error = ExecutionError;
-    type View = ();
-    type Change = ();
-    type Retired = ();
-    type Form = ();
-
-    fn granule(&self) -> usize {
-        self.granularity
-    }
-
-    fn granules(&self) -> usize {
-        self.reserved / self.granularity
-    }
-
-    /// Map granules `[from, to)`, zero: those their backing did not give
-    /// zeroed (created granules, or registered ones it kept) are zeroed.
-    fn back(&self, from: usize, to: usize) -> Result<(), ExecutionError> {
-        let (start, end) = (from * self.granularity, to * self.granularity);
-        let zeroed = self.commit(end)?;
-        let stale = start as u64..end.min(zeroed) as u64;
-        if stale.is_empty() {
-            return Ok(());
-        }
-        time_backing(BackingPhase::Zero, || self.zero(stale)).inspect_err(|error| {
-            // Nothing is published: restore the old prefix so its backing
-            // and charge agree.
-            self.commit(start).unwrap_or_else(|rollback| {
-                panic!("CUDA resize zero failed ({error}); backing rollback failed ({rollback})")
-            });
-        })
-    }
-
-    /// Unmap the granules from `from`, the tail. Driver failures after the
-    /// first unmap cannot leave the backing valid, so `commit` treats them
-    /// as fatal; an unmap is refused nothing else.
-    fn unback(&self, from: usize, to: usize) {
-        if from < to {
-            self.commit(from * self.granularity).expect("a CUDA reservation unmaps what it backs");
+    /// One block of a granule pool, of `kind`: a native allocation of its
+    /// own (never a range of a shared block), every byte backed and zero,
+    /// charged exactly to `entry` and returned to the driver and the OS as
+    /// it drops. Device memory is one `cuMemAlloc`; host memory is a range
+    /// of host pages (large pages where the host has them) backed whole and
+    /// registered for the device (`cuMemHostRegister`), which reads it in
+    /// place.
+    pub fn allocate_block(&self, kind: u32, bytes: u64, entry: &Arc<dyn Entry>, fill: seismic_memory::SlabFill) -> Result<Buffer, ExecutionError> {
+        match kind {
+            crate::topology::DEVICE_KIND => self.blocks.allocate_block(bytes, entry, fill).map(Buffer::block),
+            crate::topology::PINNED_KIND => {
+                if self.allocations_in_process_footprint()
+                    && crate::driver::can_alloc_managed(&self.context).map_err(submission_error)?
+                {
+                    crate::driver::ManagedBlock::new(&self.context, entry, bytes).map(Buffer::managed)
+                } else if self.allocations_in_process_footprint()
+                    && crate::driver::can_create_host_node(&self.context).map_err(submission_error)?
+                {
+                    crate::driver::HostNodeBlock::new(&self.context, entry, bytes).map(Buffer::host_node)
+                } else {
+                    crate::registered::RegisteredBlock::new(&self.context, entry, bytes).map(Buffer::registered)
+                }
+            }
+            kind => panic!("invariant violated: CUDA has no memory kind {kind}"),
         }
     }
 
-    /// Zero `bytes`, which no queued device work reaches: host memory in
-    /// place (the driver refuses a memset across its separately created
-    /// granules: `cuMemsetD8Async` returned `CUDA_ERROR_INVALID_VALUE` on an
-    /// RTX 3090), device memory on the reservation's own stream, waited
-    /// for: behind none of the device's queued work, which a resize prepared
-    /// while decode runs would otherwise wait out.
-    fn zero(&self, bytes: std::ops::Range<u64>) -> Result<(), ExecutionError> {
-        let (pointer, length) = (self.base + bytes.start, (bytes.end - bytes.start) as usize);
-        if self.memory.host_addressed() {
-            // SAFETY: backed bytes of the reservation, which the host maps
-            // and no device work reaches.
-            unsafe { std::ptr::write_bytes(pointer as *mut u8, 0, length) };
-            return Ok(());
-        }
-        let context = self.context();
-        {
-            let _current = context.enter().map_err(submission_error)?;
-            let status = unsafe { context.issuing().map_err(submission_error)?.memset_d8_async(pointer, 0, length, self.stream.raw()) };
-            context.driver.check(status, "reservation zero fill").map_err(submission_error)?;
-        }
-        self.stream.synchronize().map_err(submission_error)
-    }
-
-    fn form(&self, (): &()) {}
-
-    fn view(&self, _: usize, (): ()) -> Result<(), ExecutionError> {
-        Ok(())
-    }
-
-    fn change(&self, _: (usize, ()), _: usize, (): (), _: seismic_reservation::Forming) -> Result<(), ExecutionError> {
-        Ok(())
-    }
-
-    fn apply(&self, _: &mut (), _: ()) {}
 }
 
 impl DeviceService<Cuda> for Device {
     type Buffer = Buffer;
     /// CUDA maps no read-only host memory: every buffer is one it allocated.
     type Writable = Buffer;
-    fn allocate(&self, bytes: u64, alignment: u64) -> Result<Buffer, ExecutionError> {
-        Device::allocate_within(self, bytes, alignment, None)
-    }
-    fn allocate_within(
-        &self,
-        bytes: u64,
-        alignment: u64,
-        room: Option<u64>,
-    ) -> Result<Buffer, ExecutionError> {
-        Device::allocate_within(self, bytes, alignment, room)
-    }
-    fn held_beyond_allocations(&self) -> u64 {
-        self.held_beyond_ranges()
-    }
-    fn unallocated(&self) -> u64 {
-        self.blocks.unallocated_bytes()
+    /// Storage of `kind` (`crate::topology`): a range of a device block, or
+    /// pinned host memory.
+    fn allocate(&self, kind: u32, bytes: u64, alignment: u64, entry: &Arc<dyn Entry>) -> Result<Buffer, ExecutionError> {
+        match kind {
+            crate::topology::DEVICE_KIND => self.allocate_device(bytes, alignment, entry),
+            crate::topology::PINNED_KIND => self.allocate_mapped(bytes, entry),
+            kind => panic!("invariant violated: CUDA has no memory kind {kind}"),
+        }
     }
     fn write(&self, buffer: &Buffer, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
         let offset = usize::try_from(offset)
             .unwrap_or_else(|_| panic!("prepared CUDA upload offset exceeds usize"));
-        buffer.upload_at(offset, bytes).map_err(submission_error)
+        buffer
+            .upload_at(offset, bytes)
+            .map_err(|error| transfer_error(error, bytes.len() as u64, || device_free(&self.context)))
     }
     fn read(&self, buffer: &Buffer, offset: u64, into: &mut [u8]) -> Result<(), ExecutionError> {
         let offset = usize::try_from(offset)
             .unwrap_or_else(|_| panic!("prepared CUDA download offset exceeds usize"));
-        buffer.download_at(offset, into).map_err(submission_error)
+        buffer
+            .download_at(offset, into)
+            .map_err(|error| transfer_error(error, into.len() as u64, || device_free(&self.context)))
     }
     fn buffer_len(&self, buffer: &Buffer) -> u64 {
         buffer.len()
@@ -407,19 +788,79 @@ impl NativeExecutor<Cuda> for Executor {
     fn begin_submission(&self) -> Result<Self::Submission, ExecutionError> {
         Ok(Submission {
             device: self.device.clone(),
-            in_flight_uploads: Vec::new(),
+            in_flight_uploads: InFlightUploads::new(self.device.stream.clone()),
         })
+    }
+}
+
+trait PendingStream {
+    fn synchronize(&self) -> Result<(), DriverError>;
+}
+
+impl PendingStream for Arc<Stream> {
+    fn synchronize(&self) -> Result<(), DriverError> {
+        Stream::synchronize(self)
+    }
+}
+
+struct InFlightUploads<S: PendingStream = Arc<Stream>, U = PinnedUpload> {
+    stream: S,
+    uploads: Vec<U>,
+    enqueued: bool,
+}
+
+impl<S: PendingStream, U> InFlightUploads<S, U> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            uploads: Vec::new(),
+            enqueued: false,
+        }
+    }
+
+    fn mark_enqueued(&mut self) {
+        self.enqueued = true;
+    }
+
+    fn push(&mut self, upload: U) {
+        self.enqueued = true;
+        self.uploads.push(upload);
+    }
+
+    fn complete(&mut self) -> Result<(), ExecutionError> {
+        self.stream
+            .synchronize()
+            .map_err(synchronization_error)?;
+        self.uploads.clear();
+        self.enqueued = false;
+        Ok(())
+    }
+}
+
+impl<S: PendingStream, U> Drop for InFlightUploads<S, U> {
+    fn drop(&mut self) {
+        if !self.enqueued && self.uploads.is_empty() {
+            return;
+        }
+        if self.stream.synchronize().is_ok() {
+            self.uploads.clear();
+            self.enqueued = false;
+        } else if !self.uploads.is_empty() {
+            // Never free pinned memory that a live DMA may still read. On a
+            // lost device/context this is a bounded process-lifetime leak;
+            // it is safer than violating the CUDA async-copy contract.
+            std::mem::forget(std::mem::take(&mut self.uploads));
+        }
     }
 }
 
 pub struct Submission {
     device: Device,
-    in_flight_uploads: Vec<PinnedUpload>,
+    in_flight_uploads: InFlightUploads,
 }
 
 pub struct Execution {
-    device: Device,
-    in_flight_uploads: Vec<PinnedUpload>,
+    in_flight_uploads: InFlightUploads,
 }
 
 impl NativeSubmission<Cuda> for Submission {
@@ -494,90 +935,115 @@ impl NativeSubmission<Cuda> for Submission {
         self.synchronize_pending()
     }
 
-    fn submit(mut self) -> Self::Execution {
+    fn submit(self) -> Self::Execution {
         Execution {
-            device: self.device.clone(),
-            in_flight_uploads: std::mem::take(&mut self.in_flight_uploads),
+            in_flight_uploads: self.in_flight_uploads,
         }
     }
 }
 
 impl NativeExecution for Execution {
     fn complete(&mut self) -> Result<(), ExecutionError> {
-        synchronize(&self.device, &mut self.in_flight_uploads)
+        self.in_flight_uploads.complete()
     }
 }
 
 impl Submission {
-    /// One fill of `bytes` bytes at device address `pointer`, within one of
-    /// its buffer's copy spans ([`Submission::fill`]).
+    /// One fill of `bytes` bytes at device address `pointer`
+    /// ([`Submission::fill`]).
     fn fill_piece(
-        &self,
-        issue: &crate::registered::issue::Issuing<'_>,
+        device: &Device,
+        in_flight: &mut InFlightUploads,
+        issue: &crate::enqueue::Enqueue,
         pointer: u64,
         value: FillValue,
         bytes: u64,
     ) -> Result<(), ExecutionError> {
         let count = usize::try_from(bytes / value.width())
             .unwrap_or_else(|_| panic!("prepared CUDA fill exceeds usize"));
-        let driver = &self.device.context.driver;
+        let driver = &device.context.driver;
         unsafe {
             match value {
-                FillValue::U8(pattern) => driver.check(
-                    issue.memset_d8_async(pointer, pattern[0], count, self.device.stream.raw()),
-                    "device fill",
-                ),
-                FillValue::U16(pattern) => driver.check(
-                    issue.memset_d16_async(
-                        pointer,
-                        u16::from_le_bytes(pattern),
-                        count,
-                        self.device.stream.raw(),
-                    ),
-                    "device fill",
-                ),
-                FillValue::U32(pattern) => driver.check(
-                    issue.memset_d32_async(
-                        pointer,
-                        u32::from_le_bytes(pattern),
-                        count,
-                        self.device.stream.raw(),
-                    ),
-                    "device fill",
-                ),
+                FillValue::U8(pattern) => {
+                    driver
+                        .check(
+                            issue.memset_d8_async(pointer, pattern[0], count, device.stream.raw()),
+                            "device fill",
+                        )
+                        .map_err(submission_error)?;
+                    in_flight.mark_enqueued();
+                    Ok(())
+                }
+                FillValue::U16(pattern) => {
+                    driver
+                        .check(
+                            issue.memset_d16_async(
+                                pointer,
+                                u16::from_le_bytes(pattern),
+                                count,
+                                device.stream.raw(),
+                            ),
+                            "device fill",
+                        )
+                        .map_err(submission_error)?;
+                    in_flight.mark_enqueued();
+                    Ok(())
+                }
+                FillValue::U32(pattern) => {
+                    driver
+                        .check(
+                            issue.memset_d32_async(
+                                pointer,
+                                u32::from_le_bytes(pattern),
+                                count,
+                                device.stream.raw(),
+                            ),
+                            "device fill",
+                        )
+                        .map_err(submission_error)?;
+                    in_flight.mark_enqueued();
+                    Ok(())
+                }
                 // Each 32-bit half of every element: one strided pass per half,
                 // or a single pass when the halves agree.
                 FillValue::U64(pattern) => {
                     let low = u32::from_le_bytes([pattern[0], pattern[1], pattern[2], pattern[3]]);
                     let high = u32::from_le_bytes([pattern[4], pattern[5], pattern[6], pattern[7]]);
                     if low == high {
-                        driver.check(
-                            issue.memset_d32_async(
-                                pointer,
-                                low,
-                                count * 2,
-                                self.device.stream.raw(),
-                            ),
-                            "device fill",
-                        )
-                    } else {
-                        [(0, low), (4, high)].into_iter().try_for_each(|(offset, half)| {
-                            driver.check(
-                                issue.memset_d2d32_async(
-                                    pointer + offset,
-                                    8,
-                                    half,
-                                    1,
-                                    count,
-                                    self.device.stream.raw(),
+                        driver
+                            .check(
+                                issue.memset_d32_async(
+                                    pointer,
+                                    low,
+                                    count * 2,
+                                    device.stream.raw(),
                                 ),
                                 "device fill",
                             )
-                        })
+                            .map_err(submission_error)?;
+                        in_flight.mark_enqueued();
+                        Ok(())
+                    } else {
+                        for (offset, half) in [(0, low), (4, high)] {
+                            driver
+                                .check(
+                                    issue.memset_d2d32_async(
+                                        pointer + offset,
+                                        8,
+                                        half,
+                                        1,
+                                        count,
+                                        device.stream.raw(),
+                                    ),
+                                    "device fill",
+                                )
+                                .map_err(submission_error)?;
+                            in_flight.mark_enqueued();
+                        }
+                        Ok(())
                     }
                 }
             }
-            .map_err(submission_error)
         }
     }
 
@@ -613,62 +1079,63 @@ impl Submission {
         if grid.contains(&0) || workgroup.contains(&0) {
             return Ok(());
         }
-        let mut buffer_words = Vec::with_capacity(bindings.len());
-        let mut words = vec![0u64; kernel.layout.words.total as usize];
-        for (position, binding) in bindings.iter().enumerate() {
-            let resolved = env.resolve_view(binding)?;
-            buffer_words.push(
+        let mut resolved_views = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            resolved_views.push(env.resolve_view(binding)?);
+        }
+        let buffer_words = resolved_views
+            .iter()
+            .map(|resolved| {
                 resolved
                     .buffer
                     .pointer()
                     .checked_add(resolved.byte_offset)
-                    .unwrap_or_else(|| panic!("prepared CUDA buffer address overflows")),
-            );
-            let layout = kernel.layout.words.bindings[position];
-            words[layout.first as usize..layout.first as usize + layout.rank as usize]
-                .copy_from_slice(&resolved.extents);
-            words[layout.first as usize + layout.rank as usize
-                ..layout.first as usize + 2 * layout.rank as usize]
-                .copy_from_slice(&resolved.strides);
-        }
-        for (index, value) in nat_args.iter().enumerate() {
-            words[kernel.layout.words.nat_first as usize + index] = evaluate(value, env.values());
-        }
-        for (index, symbol) in scalar_args.iter().copied().enumerate() {
-            words[kernel.layout.words.scalar_first as usize + index] = encode_symbol(
-                env.values()
-                    .get(symbol)
-                    .unwrap_or_else(|| panic!("prepared CUDA scalar argument is unbound")),
-            )?;
-        }
-        let workgroup_bytes = evaluate(&totals.workgroup_bytes, env.values());
-        let participant_bytes = evaluate(&totals.participant_bytes, env.values());
-        let register_bytes = evaluate(&totals.register_bytes, env.values());
-        for (position, local) in locals.iter().enumerate() {
-            let layout = kernel.layout.words.locals[position];
-            let offset = evaluate(&local.byte_offset, env.values());
-            words[layout.first as usize] = offset;
-            for (axis, value) in local.extents.iter().enumerate() {
-                words[layout.first as usize + 1 + axis] = evaluate(value, env.values());
-            }
-            for (axis, value) in local.strides.iter().enumerate() {
-                words[layout.first as usize + 1 + layout.rank as usize + axis] =
-                    evaluate(value, env.values());
-            }
-        }
-        for (position, resource) in addressable_resources.iter().enumerate() {
-            let layout = kernel.layout.words.addressable_resources[position];
-            words[layout.offset_units as usize] = evaluate(&resource.offset_units, env.values());
-            words[layout.units as usize] = evaluate(&resource.units, env.values());
-        }
-        words[kernel.layout.words.grid_first as usize..kernel.layout.words.grid_first as usize + 3]
-            .copy_from_slice(&grid);
-        words[kernel.layout.words.workgroup_first as usize
-            ..kernel.layout.words.workgroup_first as usize + 3]
-            .copy_from_slice(&workgroup);
-        words[kernel.layout.words.local_total_first as usize
-            ..kernel.layout.words.local_total_first as usize + 3]
-            .copy_from_slice(&[workgroup_bytes, participant_bytes, register_bytes]);
+                    .unwrap_or_else(|| panic!("prepared CUDA buffer address overflows"))
+            })
+            .collect::<Vec<_>>();
+        let values = env.values();
+        let workgroup_bytes = evaluate(&totals.workgroup_bytes, values);
+        let participant_bytes = evaluate(&totals.participant_bytes, values);
+        let register_bytes = evaluate(&totals.register_bytes, values);
+        let words = kernel
+            .layout
+            .words
+            .populate(KernelWordValues {
+                nat_args: nat_args.iter().map(|value| evaluate(value, values)),
+                scalar_args: scalar_args.iter().copied().map(|symbol| {
+                    values
+                        .get(symbol)
+                        .unwrap_or_else(|| panic!("prepared CUDA scalar argument is unbound"))
+                }),
+                bindings: resolved_views
+                    .iter()
+                    .map(|view| (view.extents.as_slice(), view.strides.as_slice())),
+                locals: locals.iter().map(|local| LocalWordValues {
+                    byte_offset: evaluate(&local.byte_offset, values),
+                    extents: local
+                        .extents
+                        .iter()
+                        .map(move |value| evaluate(value, values)),
+                    strides: local
+                        .strides
+                        .iter()
+                        .map(move |value| evaluate(value, values)),
+                }),
+                addressable_resources: addressable_resources.iter().map(|resource| {
+                    (
+                        evaluate(&resource.offset_units, values),
+                        evaluate(&resource.units, values),
+                    )
+                }),
+                grid,
+                workgroup,
+                local_totals: [workgroup_bytes, participant_bytes, register_bytes],
+            })
+            .map_err(|error| {
+                ExecutionError::ConstructionContradiction(format!(
+                    "native scalar ABI quantity does not fit its planned word: {error:?}"
+                ))
+            })?;
 
         let buffers = abi_buffer(abi, KernelAbiAllocationRole::BufferTable, env);
         let word_table = abi_buffer(abi, KernelAbiAllocationRole::WordTable, env);
@@ -717,6 +1184,7 @@ impl Submission {
             workgroup,
             workgroup_bytes,
         )?;
+        self.in_flight_uploads.mark_enqueued();
         // Ordinary launches remain asynchronous in the opened device's
         // production stream. A
         // schedule scalar is a host-side dependency for subsequent command
@@ -753,7 +1221,7 @@ impl Submission {
         if total == 0 {
             return Ok(());
         }
-        let mut staging = PinnedUpload::new(&self.device.context, &self.device.accounts.host, total)?;
+        let mut staging = PinnedUpload::new(&self.device.context, &self.device.stores.host.own(), total)?;
         let mut segments = Vec::with_capacity(uploads.len());
         let mut source_offset = 0usize;
         for (buffer, bytes) in uploads {
@@ -780,11 +1248,11 @@ impl Submission {
     }
 
     fn synchronize_pending(&mut self) -> Result<(), ExecutionError> {
-        synchronize(&self.device, &mut self.in_flight_uploads)
+        self.in_flight_uploads.complete()
     }
 
     fn copy(
-        &self,
+        &mut self,
         source: &CompiledBufferView,
         destination: &CompiledBufferView,
         bytes: u64,
@@ -793,37 +1261,29 @@ impl Submission {
         let source = env.resolve_view(source)?;
         let destination = env.resolve_view(destination)?;
         let _current = self.device.context.enter().map_err(submission_error)?;
-        let issue = self.device.context.issuing().map_err(submission_error)?;
-        // No copy crosses a host reservation's granule (`copy_pieces`).
-        for (from, to, piece) in crate::buffer::copy_pieces(
-            source.buffer,
-            source.byte_offset,
-            destination.buffer,
-            destination.byte_offset,
-            bytes,
-        ) {
-            let count =
-                usize::try_from(piece).unwrap_or_else(|_| panic!("prepared CUDA copy exceeds usize"));
-            unsafe {
-                self.device
-                    .context
-                    .driver
-                    .check(
-                        issue.memcpy_device_async(
-                            destination.buffer.pointer() + to,
-                            source.buffer.pointer() + from,
-                            count,
-                            self.device.stream.raw(),
-                        ),
-                        "device copy",
-                    )
-                    .map_err(submission_error)?;
-            }
+        let issue = self.device.context.enqueue();
+        let count =
+            usize::try_from(bytes).unwrap_or_else(|_| panic!("prepared CUDA copy exceeds usize"));
+        unsafe {
+            self.device
+                .context
+                .driver
+                .check(
+                    issue.memcpy_device_async(
+                        destination.buffer.pointer() + destination.byte_offset,
+                        source.buffer.pointer() + source.byte_offset,
+                        count,
+                        self.device.stream.raw(),
+                    ),
+                    "device copy",
+                )
+                .map_err(submission_error)?;
         }
+        self.in_flight_uploads.mark_enqueued();
         Ok(())
     }
     fn fill(
-        &self,
+        &mut self,
         destination: &CompiledBufferView,
         value: FillValue,
         bytes: u64,
@@ -834,13 +1294,15 @@ impl Submission {
             panic!("prepared CUDA fill is not element aligned")
         }
         let _current = self.device.context.enter().map_err(submission_error)?;
-        let issue = self.device.context.issuing().map_err(submission_error)?;
-        // No fill crosses a host reservation's granule (`fill_pieces`); a
-        // granule is whole elements, so each piece is.
-        for (offset, piece) in crate::buffer::fill_pieces(destination.buffer, destination.byte_offset, bytes) {
-            self.fill_piece(&issue, destination.buffer.pointer() + offset, value, piece)?;
-        }
-        Ok(())
+        let issue = self.device.context.enqueue();
+        Self::fill_piece(
+            &self.device,
+            &mut self.in_flight_uploads,
+            issue,
+            destination.buffer.pointer() + destination.byte_offset,
+            value,
+            bytes,
+        )
     }
     fn scalar_read(
         &mut self,
@@ -882,8 +1344,8 @@ fn launch(
     block: [u64; 3],
     shared: u64,
 ) -> Result<(), ExecutionError> {
-    let _keep_module_alive = &kernel.module;
-    if kernel.module.context.ordinal() != device.context.ordinal() {
+    let module = kernel.module();
+    if module.context().ordinal() != device.context.ordinal() {
         panic!("compiled CUDA kernel and execution device use different primary contexts")
     }
     let grid = grid.map(|v| {
@@ -896,12 +1358,12 @@ fn launch(
         .unwrap_or_else(|_| panic!("prepared CUDA workgroup storage exceeds driver ABI"));
     let mut frame = frame;
     let mut params = [(&mut frame as *mut u64).cast::<c_void>()];
-    let context = &kernel.module.context;
+    let context = module.context();
     let _current = context.enter().map_err(submission_error)?;
     let status = unsafe {
-        context.issuing().map_err(submission_error)?.launch(
+        context.enqueue().launch(
             mode == CudaLaunchMode::CooperativeGrid,
-            kernel.function,
+            module.function(kernel.function),
             grid,
             block,
             shared,
@@ -935,15 +1397,6 @@ fn abi_buffer<'a>(
     env.buffer(bindings.allocation(role))
 }
 
-fn synchronize(
-    device: &Device,
-    in_flight_uploads: &mut Vec<PinnedUpload>,
-) -> Result<(), ExecutionError> {
-    device.stream.synchronize().map_err(synchronization_error)?;
-    in_flight_uploads.clear();
-    Ok(())
-}
-
 fn abi_offset(buffer: &RuntimeBuffer<Buffer>) -> usize {
     usize::try_from(buffer.base_offset)
         .unwrap_or_else(|_| panic!("prepared CUDA ABI offset exceeds usize"))
@@ -964,13 +1417,6 @@ fn evaluate(value: &seismic_lang::expr::compiled::CompiledNat, values: &Invocati
     value
         .evaluate_u64(values)
         .unwrap_or_else(|error| panic!("prepared CUDA expression failed evaluation: {error:?}"))
-}
-fn encode_symbol(value: SymbolValue) -> Result<u64, ExecutionError> {
-    value.try_word64().map_err(|error| {
-        ExecutionError::ConstructionContradiction(format!(
-            "native scalar ABI quantity does not fit its planned word: {error:?}"
-        ))
-    })
 }
 /// The error of an allocation of `bytes` the driver failed: a device loss,
 /// a capacity refusal where the driver is out of memory
@@ -1022,6 +1468,67 @@ fn counted_driver_memory(
     Ok(None)
 }
 
+/// Opening the device failed on `error`: busy where the driver is out of
+/// memory or another process holds the device ([`DriverError::is_busy`]),
+/// stated as the submission's failure.
+fn opening_error(error: DriverError) -> TargetError {
+    let busy = error.is_busy();
+    let reason = submission_error(error).to_string();
+    match busy {
+        true => TargetError::DeviceBusy(reason),
+        false => TargetError::DeviceUnavailable(reason),
+    }
+}
+
+/// Available headroom for additional `cuMemHostRegister(..., DEVICEMAP)` host-tier
+/// pool blocks on a Windows WDDM discrete CUDA adapter, derived from DXGI's
+/// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL` (`Budget`, `CurrentUsage`) and live
+/// tracked registered host bytes (`tracked_registered`).
+///
+/// Reserves `(budget / 16).clamp(256 MiB, 1024 MiB).min(budget)` below `budget`
+/// for CUDA command-submission staging, pinned control words, upload buffers,
+/// and WDDM VidMm non-local overhead (continuous and strictly monotone in
+/// `budget`), and floors usage at `tracked_registered` to guard against DXGI
+/// `CurrentUsage` counter lag right after `cuMemHostRegister`.
+///
+/// Returns `None` when `budget == 0` (no non-local cap reported).
+/// Live `(available, excess)` headroom on a Windows WDDM non-local shared GPU
+/// memory segment (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping a bounded
+/// submission reserve free and guarding against lagging `CurrentUsage` via
+/// `tracked_registered`.
+pub fn wddm_non_local_room(
+    budget: u64,
+    current_usage: u64,
+    tracked_registered: u64,
+) -> Option<(u64, u64)> {
+    seismic_topology::wddm_non_local_room(budget, current_usage, tracked_registered)
+}
+
+pub fn wddm_non_local_headroom(
+    budget: u64,
+    current_usage: u64,
+    tracked_registered: u64,
+) -> Option<u64> {
+    seismic_topology::wddm_non_local_headroom(budget, current_usage, tracked_registered)
+}
+
+fn transfer_error(
+    error: DriverError,
+    bytes: u64,
+    reading: impl FnOnce() -> RefusalReading,
+) -> ExecutionError {
+    if error.is_device_loss() {
+        ExecutionError::DeviceLost(error.to_string())
+    } else if error.code == OUT_OF_MEMORY {
+        ExecutionError::DeviceRefused {
+            required: bytes.max(1),
+            reading: reading(),
+        }
+    } else {
+        ExecutionError::SubmissionFailed(error.to_string())
+    }
+}
+
 fn submission_error(error: DriverError) -> ExecutionError {
     if error.is_device_loss() {
         ExecutionError::DeviceLost(error.to_string())
@@ -1037,18 +1544,207 @@ fn synchronization_error(error: DriverError) -> ExecutionError {
     }
 }
 
-impl Drop for Submission {
-    fn drop(&mut self) {
-        if self.in_flight_uploads.is_empty() {
-            return;
+#[cfg(test)]
+mod tests {
+    use super::{InFlightUploads, PendingStream};
+    use crate::driver::DriverError;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct MockStream {
+        syncs: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl MockStream {
+        fn new(fail: bool) -> Self {
+            Self {
+                syncs: Arc::new(AtomicUsize::new(0)),
+                fail: Arc::new(AtomicBool::new(fail)),
+            }
         }
-        if self.device.stream.synchronize().is_ok() {
-            self.in_flight_uploads.clear();
-        } else {
-            // Never free pinned memory that a live DMA may still read. On a
-            // lost device/context this is a bounded process-lifetime leak;
-            // it is safer than violating the CUDA async-copy contract.
-            std::mem::forget(std::mem::take(&mut self.in_flight_uploads));
+    }
+
+    impl PendingStream for MockStream {
+        fn synchronize(&self) -> Result<(), DriverError> {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                Err(DriverError {
+                    operation: "stream synchronization",
+                    code: 700,
+                    description: "illegal address".into(),
+                })
+            } else {
+                Ok(())
+            }
         }
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn empty_in_flight_does_not_synchronize_on_drop() {
+        let stream = MockStream::new(false);
+        let in_flight = InFlightUploads::<MockStream, DropCounter>::new(stream.clone());
+        drop(in_flight);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn enqueued_work_without_uploads_synchronizes_on_early_drop() {
+        let stream = MockStream::new(false);
+        let mut in_flight = InFlightUploads::<MockStream, DropCounter>::new(stream.clone());
+        in_flight.mark_enqueued();
+        drop(in_flight);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn completed_work_does_not_synchronize_again_on_drop() {
+        let stream = MockStream::new(false);
+        let mut in_flight = InFlightUploads::<MockStream, DropCounter>::new(stream.clone());
+        in_flight.mark_enqueued();
+        in_flight.complete().unwrap();
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+        drop(in_flight);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn drop_frees_uploads_when_sync_succeeds_and_leaks_when_sync_fails() {
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let ok_stream = MockStream::new(false);
+        let mut ok_in_flight = InFlightUploads::new(ok_stream.clone());
+        ok_in_flight.push(DropCounter(drops.clone()));
+        drop(ok_in_flight);
+        assert_eq!(ok_stream.syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let err_stream = MockStream::new(true);
+        let mut err_in_flight = InFlightUploads::new(err_stream.clone());
+        err_in_flight.push(DropCounter(drops.clone()));
+        drop(err_in_flight);
+        assert_eq!(err_stream.syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_complete_retains_enqueued_flag_so_drop_retries_sync_and_leaks_uploads() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let stream = MockStream::new(true);
+        let mut in_flight = InFlightUploads::new(stream.clone());
+        in_flight.push(DropCounter(drops.clone()));
+        assert!(in_flight.complete().is_err());
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+        drop(in_flight);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn wddm_non_local_headroom_reserves_submission_margin_and_guards_dxgi_lag() {
+        use super::wddm_non_local_headroom;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Zero budget means DXGI reported no non-local cap.
+        assert_eq!(wddm_non_local_headroom(0, 0, 0), None);
+
+        // 8 GiB shared GPU budget (16 GB RAM laptop): reserve = 512 MiB.
+        assert_eq!(
+            wddm_non_local_headroom(8 * GIB, 512 * MIB, 0),
+            Some(8 * GIB - 512 * MIB - 512 * MIB)
+        );
+        // 16 GiB shared GPU budget (32 GB RAM laptop): reserve = 1 GiB.
+        assert_eq!(
+            wddm_non_local_headroom(16 * GIB, 2 * GIB, 0),
+            Some(16 * GIB - GIB - 2 * GIB)
+        );
+        // 32 GiB shared GPU budget (64 GB RAM workstation): reserve capped at 1 GiB.
+        assert_eq!(
+            wddm_non_local_headroom(32 * GIB, 0, 0),
+            Some(32 * GIB - GIB)
+        );
+        // Tracked registered host bytes guard against lagging DXGI CurrentUsage.
+        assert_eq!(
+            wddm_non_local_headroom(16 * GIB, GIB, 12 * GIB),
+            Some(16 * GIB - GIB - 12 * GIB)
+        );
+        // Exhaustion clamps cleanly to 0 without underflow.
+        assert_eq!(wddm_non_local_headroom(16 * GIB, 15 * GIB + 512 * MIB, 0), Some(0));
+        assert_eq!(wddm_non_local_headroom(16 * GIB, 0, 16 * GIB), Some(0));
+        assert_eq!(wddm_non_local_headroom(128 * MIB, 0, 0), Some(0));
+
+        // Continuous and strictly monotone across the 4 GiB and 16 GiB clamp boundaries.
+        for &(lo, hi) in &[
+            (4 * GIB - 1, 4 * GIB),
+            (4 * GIB, 4 * GIB + 1),
+            (16 * GIB - 1, 16 * GIB),
+            (16 * GIB, 16 * GIB + 1),
+        ] {
+            let lo_room = wddm_non_local_headroom(lo, 0, 0).unwrap();
+            let hi_room = wddm_non_local_headroom(hi, 0, 0).unwrap();
+            assert!(
+                lo_room <= hi_room && hi_room - lo_room <= 1,
+                "wddm_non_local_headroom must be continuous and monotone across {lo} -> {hi}: {lo_room} vs {hi_room}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_error_preserves_oom_as_device_refused_and_device_loss() {
+        use super::{transfer_error, OUT_OF_MEMORY};
+        use seismic_compiler::errors::{ExecutionError, RefusalReading};
+
+        let oom = DriverError {
+            operation: "upload",
+            code: OUT_OF_MEMORY,
+            description: "out of memory".into(),
+        };
+        let mapped = transfer_error(oom, 12, || RefusalReading::DeviceFree {
+            free: 4096,
+            total: 8 << 30,
+        });
+        assert!(
+            mapped.capacity_refusal().is_some(),
+            "CUDA upload OOM must produce a typed capacity refusal, got {mapped:?}"
+        );
+        assert!(matches!(
+            mapped,
+            ExecutionError::DeviceRefused {
+                required: 12,
+                reading: RefusalReading::DeviceFree { free: 4096, total },
+            } if total == (8 << 30)
+        ));
+
+        let generic = DriverError {
+            operation: "upload",
+            code: 1, // CUDA_ERROR_INVALID_VALUE
+            description: "invalid argument".into(),
+        };
+        assert!(matches!(
+            transfer_error(generic, 12, || RefusalReading::Unread),
+            ExecutionError::SubmissionFailed(_)
+        ));
+    }
+
+    #[test]
+    fn small_transfer_staging_threshold_covers_record_tables_and_control_writes() {
+        use crate::driver::{use_pinned_transfer_staging, SMALL_TRANSFER_STAGING_BYTES};
+        assert!(!use_pinned_transfer_staging(0));
+        assert!(use_pinned_transfer_staging(4)); // window index
+        assert!(use_pinned_transfer_staging(8)); // single-matrix record table
+        assert!(use_pinned_transfer_staging(12)); // write_blocks [blocks, 0, 1]
+        assert!(use_pinned_transfer_staging(64)); // 8-matrix record table
+        assert!(use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES));
+        assert!(!use_pinned_transfer_staging(SMALL_TRANSFER_STAGING_BYTES + 1));
     }
 }

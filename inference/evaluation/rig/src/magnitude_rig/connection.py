@@ -6,6 +6,7 @@ import io
 import json
 import shlex
 import subprocess
+import threading
 import zipfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -43,7 +44,7 @@ models = os.path.abspath(os.path.expanduser(sys.argv[2]))
 env = {{name: os.path.expanduser(value) for name, value in json.loads(sys.argv[3]).items()}}
 source = base64.b64decode({source!r})
 package = os.path.join(root, "agent", hashlib.sha256(source).hexdigest()[:16] + ".zip")
-for directory in (os.path.dirname(package), os.path.join(root, "src"), models):  # src: steps' cwd
+for directory in (os.path.dirname(package), os.path.join(root, "src"), models, os.path.join(models, "hub")):  # src: steps' cwd
     try:
         os.makedirs(directory, exist_ok=True)
     except PermissionError:
@@ -53,19 +54,10 @@ if not os.path.exists(package):
     with open(temporary, "wb") as stream:
         stream.write(source)
     os.replace(temporary, package)
-import glob, platform, shutil
-backends = ["cpu"]
-if platform.system() == "Darwin" and platform.machine() == "arm64":
-    backends.append("metal")
-if shutil.which("nvidia-smi") or os.path.exists("/dev/nvidiactl"):
-    backends.append("cuda")
-icds = [p for p in env.get("VK_ICD_FILENAMES", "").split(os.pathsep) if p]
-icds += glob.glob("/usr/share/vulkan/icd.d/*.json") + glob.glob("/etc/vulkan/icd.d/*.json")
-if any(os.path.exists(p) for p in icds):
-    backends.append("vulkan")
-ready = os.path.exists(os.path.join(root, "rig", "ready.json"))
-print(json.dumps({{"root": root, "models": models, "package": package, "env": env,
-                  "backends": backends, "ready": ready}}))
+sys.path.insert(0, package)
+from magnitude_rig.host.agent import capabilities
+print(json.dumps(dict({{"root": root, "models": models, "package": package, "env": env}},
+                      **capabilities(root, env))))
 """
 
 
@@ -115,9 +107,10 @@ class Remote:
     models: str
     package: str  # the deployed host package (`host`)
     env: dict[str, str]  # the host's own step environment, `~` expanded on the host
-    backends: tuple[str, ...]  # what the host can run, probed on connect
-    ready: bool  # `mrig setup` verified the host
+    backends: tuple[str, ...]  # what the host can run, probed on connect (`host_status`: now)
+    ready: bool  # `mrig setup` verified the host, probed on connect (`host_status`: now)
     temperatures: bool = True  # the host exposes temperature sensors (`HostConfig.temperatures`)
+    builds: bool = True  # the host may run local cargo builds (`HostConfig.builds`)
 
     def command(self, argv: list[str], *, login: bool = False, cwd: str | None = None) -> list[str]:
         """The ssh argv running `argv` on the host (in a login shell when asked, on POSIX)."""
@@ -204,6 +197,7 @@ def connect(config: HostConfig) -> Remote:
     return Remote(
         config.alias, config.local, windows, system, machine, python, **probed,
         temperatures=config.temperatures,
+        builds=config.builds,
     )
 
 
@@ -240,15 +234,20 @@ def setup(config: HostConfig) -> str:
     return _ssh(config, f"sh -c {shlex.quote(script)}")
 
 
-def host_status(remote: Remote, sides: list[tuple[str, str, str]] = ()) -> dict:
+def host_status(remote: Remote, sides: list[tuple[str, str, str]] = (), ahead_of: str | None = None) -> dict:
     """The host agent's `status`: live holds and requests, queue estimates, free disk, and, for
     a run whose sides are `sides` (each its source's key, its tree's, `engine.tree_key`, and its
     build's, `engine.build_key`), the checkout each would claim or share now, what its build
-    would need and the room it would find."""
-    argv = remote.host(AGENT, "status", "--root", remote.root)
+    would need and the room it would find; `ahead_of`, a run queued there, as that run sees it
+    (only what is ahead of it); and what the host can run now and whether it is set up
+    (`backends`, `ready`, as `connect` probes them). A reply that does not parse is the agent's
+    failure (`CommandFailed`)."""
+    argv = remote.host(AGENT, "status", "--root", remote.root, "--env", json.dumps(remote.env))
+    if ahead_of is not None:
+        argv += ["--ahead-of", ahead_of]
     for source, tree, build in sides:
         argv += ["--source", source, "--tree", tree, "--build", build]
-    return json.loads(_ssh(remote, remote.command(argv)[-1]).strip().splitlines()[-1])
+    return _json_line(_ssh(remote, remote.command(argv)[-1]))
 
 
 def run_state(remote: Remote, run: str) -> str:
@@ -264,6 +263,18 @@ class HostRun:
 
     def __init__(self, remote: Remote, run: str, agent: list[str]):
         self.remote, self.run, self.agent = remote, run, agent
+        self._follow_lock = threading.Lock()
+        self._follow_process: subprocess.Popen | None = None
+        self._follow_aborted = False
+
+    def abort_follow(self) -> None:
+        """Terminate an in-flight `follow` ssh subprocess immediately (e.g. when the host is
+        determined unreachable while stopping)."""
+        with self._follow_lock:
+            self._follow_aborted = True
+            process = self._follow_process
+        if process is not None and process.poll() is None:
+            process.kill()
 
     @classmethod
     @contextlib.contextmanager
@@ -314,10 +325,14 @@ class HostRun:
         """The run's events after sequence `after`, as the runner writes them, through `ended`
         (or `vanished`); a lost connection raises `HostUnavailable`, the agent's own failure
         `CommandFailed`."""
-        process = subprocess.Popen(
-            self.remote.command(self._argv("follow", "--after", str(after))),
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
+        with self._follow_lock:
+            if self._follow_aborted:
+                raise HostUnavailable(f"{self.remote.alias}: following run {self.run} aborted (host unreachable)")
+            process = subprocess.Popen(
+                self.remote.command(self._argv("follow", "--after", str(after))),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self._follow_process = process
         try:
             for line in process.stdout:
                 try:
@@ -330,24 +345,36 @@ class HostRun:
                 if event["event"] in ("ended", "vanished"):
                     return
             process.wait()
-            failure = HostUnavailable if unreachable(self.remote, process.returncode) else CommandFailed
+            with self._follow_lock:
+                aborted = self._follow_aborted
+            failure = HostUnavailable if (aborted or unreachable(self.remote, process.returncode)) else CommandFailed
             raise failure(f"{self.remote.alias}: following run {self.run} ended: "
                           f"{process.stderr.read().strip()}")
         finally:
+            with self._follow_lock:
+                if self._follow_process is process:
+                    self._follow_process = None
             if process.poll() is None:
                 process.kill()
             process.wait()
 
-    def stop(self) -> dict:
-        """Stop the runner if it still runs (the agent's `stop`): whether it was stopped, and
-        why not; the agent's own failure raises `CommandFailed`."""
-        return _json_line(_ssh(self.remote, self.remote.command(self._argv("stop"))[-1]))
+    def stop(self, queued: bool = False) -> dict:
+        """Signal the runner to stop if it still runs (the agent's `stop`); `queued`, to move it,
+        which the runner heeds only before it has been granted its build, its end then saying
+        so. `stopped`: whether the signal was delivered, and why not; the agent's own failure
+        raises `CommandFailed`."""
+        return _json_line(_ssh(self.remote, self.remote.command(self._argv("stop", *(["--queued"] * queued)))[-1]))
 
-    def fetched(self) -> None:
-        """The run's directory is fetched: the runner's agent removes it."""
-        _ssh(self.remote, self.remote.command(self._argv("fetched"))[-1])
+    def fetched(self, wait: bool = False) -> None:
+        """The run's directory is fetched: the runner's agent removes it, `wait`ing for a runner
+        that has recorded its end to exit (the agent's `fetched --wait`)."""
+        _ssh(self.remote, self.remote.command(self._argv("fetched", *(["--wait"] * wait)))[-1])
 
 
 def _json_line(output: str) -> dict:
-    return json.loads(output.strip().splitlines()[-1])
+    """The agent's reply, its last line; one that does not parse is its failure."""
+    try:
+        return json.loads(output.strip().splitlines()[-1])
+    except (IndexError, ValueError) as error:
+        raise CommandFailed(f"the agent replied no JSON: {output[-200:]!r}") from error
 

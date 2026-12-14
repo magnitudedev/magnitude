@@ -3,6 +3,8 @@
 // history, the host model of the portable body, the devices, device tensors
 // and the row builders.
 
+include!("vulkan_prefill.rs");
+
 fn bf16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
@@ -202,6 +204,17 @@ impl Case {
     /// `expected` where row `row` reads its key `o` (spans in order, then
     /// fresh rows) only when `reads(row, o)`: a WorkList prefill.
     fn expected_reading(&self, reads: &dyn Fn(usize, usize) -> bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        self.expected_holding(reads, &|vector, _| vector.to_vec())
+    }
+
+    /// `expected_reading` over a history that holds a fresh row's prepared
+    /// key (`key`) or value as `held(vector, key)`, which is what every read
+    /// of the row attends; the histories returned hold the prepared rows.
+    fn expected_holding(
+        &self,
+        reads: &dyn Fn(usize, usize) -> bool,
+        held: &dyn Fn(&[f32], bool) -> Vec<f32>,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let Geometry { kv, g, .. } = self.geometry;
         let w = self.geometry.w();
         let keys = (0..self.rows)
@@ -212,6 +225,18 @@ impl Case {
                             &self.key[(row * kv + head) * w..][..w],
                             &self.key_norm,
                             row,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let fresh = (0..self.rows)
+            .map(|row| {
+                (0..kv)
+                    .map(|head| {
+                        (
+                            held(&keys[row][head], true),
+                            held(&self.value[(row * kv + head) * w..][..w], false),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -238,10 +263,8 @@ impl Case {
                 }
                 for token in self.fresh[row * 2].max(0)..self.fresh[row * 2 + 1] {
                     let token = token as usize;
-                    entries.push((
-                        &keys[token][kv_head],
-                        &self.value[(token * kv + kv_head) * w..][..w],
-                    ));
+                    let (key, value) = &fresh[token][kv_head];
+                    entries.push((&key[..], &value[..]));
                 }
                 let entries = entries
                     .into_iter()
@@ -304,30 +327,26 @@ impl Case {
 
 /// Metal on macOS, elsewhere Vulkan when present (both run the Metal
 /// decode/prefill contract with the same decode parameters), and the CPU
-/// device.
+/// device; a requested backend among them alone
+/// ([`seismic_native_tests::first_and_cpu`]).
 fn devices() -> Vec<Device> {
-    let catalog = seismic::Devices::discover(&[]).unwrap();
-    let gpu = if cfg!(target_os = "macos") {
-        Some(catalog.open_backend(BackendName::Metal).unwrap())
-    } else {
-        catalog.open_backend(BackendName::Vulkan).ok()
-    };
-    gpu.into_iter()
-        .chain(std::iter::once(catalog.open_backend(BackendName::Cpu).unwrap()))
-        .collect()
+    use BackendName::{Cpu, Metal, Vulkan};
+    let gpu = if cfg!(target_os = "macos") { Metal } else { Vulkan };
+    seismic_native_tests::first_and_cpu(&[gpu], &[gpu, Cpu])
 }
 
 fn is_cpu(device: &Device) -> bool {
     device.backend() == BackendName::Cpu
 }
 
+#[allow(dead_code)]
 fn bf16_tensor(device: &Device, shape: &[usize], values: &[f32]) -> Tensor {
     let shape = shape.iter().map(|x| *x as u64).collect::<Vec<_>>();
     let bytes = values
         .iter()
         .flat_map(|value| bf16_bits(*value).to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::bf16(), &shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::bf16(), &shape, &bytes).unwrap()
 }
 
 fn f32_tensor(device: &Device, shape: &[usize], values: &[f32]) -> Tensor {
@@ -336,7 +355,7 @@ fn f32_tensor(device: &Device, shape: &[usize], values: &[f32]) -> Tensor {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::f32(), &shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::f32(), &shape, &bytes).unwrap()
 }
 
 /// The history row tiles (256 rows) holding a row of any of the `visible`
@@ -361,7 +380,7 @@ fn i32_tensor(device: &Device, shape: &[usize], values: &[i32]) -> Tensor {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::i32(), &shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &shape, &bytes).unwrap()
 }
 
 fn bf16_values(tensor: &Tensor) -> Vec<f32> {
@@ -385,14 +404,14 @@ fn visible_prefill(device: &Device, specialization: NativeSpecialization) -> Nat
 
 /// A prefill's absent WorkList bitmap: `rows` rows of no words.
 fn no_selection(device: &Device, rows: usize) -> Tensor {
-    Tensor::from_host(device, Element::u32(), &[rows as u64, 0], &[]).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::u32(), &[rows as u64, 0], &[]).unwrap()
 }
 
 /// A prefill's WorkList block keys `keys` (`BR`), carried by the extent of
 /// an empty table: 1 for a read of every visible row.
 #[allow(dead_code)]
 fn block_slots(device: &Device, keys: usize) -> Tensor {
-    Tensor::from_host(device, Element::i32(), &[0, keys as u64], &[]).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, keys as u64], &[]).unwrap()
 }
 
 /// The mix entries' `form` (`RA`, `RT`, `RO`, `VK`), carried by the extents
@@ -400,35 +419,36 @@ fn block_slots(device: &Device, keys: usize) -> Tensor {
 /// rotary, values of their own.
 #[allow(dead_code)]
 fn half_split_layout(device: &Device) -> Tensor {
-    Tensor::from_host(device, Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap()
 }
 
 /// The appends' `form` (`RA`, `RT`, `VK`): half-split leading, values of
 /// their own.
 #[allow(dead_code)]
 fn half_split_append_layout(device: &Device) -> Tensor {
-    Tensor::from_host(device, Element::i32(), &[0, 0, 0, 0], &[]).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0], &[]).unwrap()
 }
 
-/// The dense entries' `form` (`RA`, `RT`, `RO`, `VK`, `KR`): half-split
-/// leading, no output rotary, values of their own, no key rounding.
+/// The dense entries' `form` (`RA`, `RT`, `RO`, `VK`, `KR`, `AB`): half-split
+/// leading, no output rotary, values of their own, no key rounding, no
+/// absorbed latent read.
 #[allow(dead_code)]
 fn dense_layout(device: &Device) -> Tensor {
-    Tensor::from_host(device, Element::i32(), &[0, 0, 0, 0, 0, 0], &[]).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0, 0, 0, 0], &[]).unwrap()
 }
 
 /// The dense append's `form` (`RA`, `RT`, `VK`, `KR`): half-split leading,
 /// values of their own, no key rounding.
 #[allow(dead_code)]
 fn dense_append_layout(device: &Device) -> Tensor {
-    Tensor::from_host(device, Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[0, 0, 0, 0, 0], &[]).unwrap()
 }
 
 /// The dense mix entries' statics `specialization` with no key rounding
 /// (`KR`) and no index-list source (`KS`).
 #[allow(dead_code)]
 fn dense_statics(specialization: NativeSpecialization) -> NativeSpecialization {
-    specialization.with_static("KR", 0).with_static("KS", 0)
+    specialization.with_static("KR", 0).with_static("AB", 0).with_static("KS", 0)
 }
 
 /// A dense entry's absent index-list source: `rows` rows of no picks
@@ -436,8 +456,8 @@ fn dense_statics(specialization: NativeSpecialization) -> NativeSpecialization {
 #[allow(dead_code)]
 fn no_picks(device: &Device, rows: usize, kv: usize, w: usize) -> (Tensor, Tensor) {
     (
-        Tensor::from_host(device, Element::i32(), &[rows as u64, 0], &[]).unwrap(),
-        Tensor::from_host(device, Element::bf16(), &[0, kv as u64, w as u64], &[]).unwrap(),
+        Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &[rows as u64, 0], &[]).unwrap(),
+        Tensor::from_host(&seismic::Charges::tally(device), Element::bf16(), &[0, kv as u64, w as u64], &[]).unwrap(),
     )
 }
 

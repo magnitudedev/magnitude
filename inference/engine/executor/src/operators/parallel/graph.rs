@@ -22,7 +22,7 @@ use crate::programs::native_target_graph::{PlannedWeights, WeightPort, packed_we
 use crate::{GeneralRoutedShape, ModelLoadPlan, ParallelBinding};
 use magnitude_family_contracts::{SublayerIndex, WeightKind, WeightScope};
 use magnitude_kernels::{dense_expand, moe_tail, project_rows};
-use seismic::{Argument, Dim, Element, NativeGraph, NativeGraphMetadata, NativePort, WorkflowTensor};
+use seismic::{Argument, Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
 /// What decides a parallel sublayer's graph beside its numbers: its dense
 /// branch's expansion and its routed branch's topology.
@@ -70,16 +70,24 @@ pub(crate) fn split<G: GraphDraft>(
     let [dense_scope, routed_scope] = DenseBesideRouted::scopes(sublayer);
     let (expansion, dense) = crate::operators::dense_ffn::graph::split(load, dense_scope, &branches.dense.up)?;
     let shape = GeneralRoutedShape::of(hidden, branches.routed).map_err(|error| error.to_string())?;
-    let (routed_topology, routed) = crate::operators::routed::graph::split(load, routed_scope, &shape, bank)?;
+    let (routed_topology, routed) = crate::operators::routed::graph::split(
+        load,
+        routed_scope,
+        &shape,
+        branches.routed.input_basis,
+        None,
+        bank,
+    )?;
     Ok((
         ParallelTopology { dense: expansion, routed: routed_topology, scale: f64::from(scale) },
         ParallelNumbers { dense, routed },
     ))
 }
 
+/// A parallel block's entries; the dense branch's projections by row range.
 pub(crate) struct ParallelGraphEntries<'a, G: GraphDraft + 'a> {
-    pub expand: G::Binding<'a, dense_expand::Entry>,
-    pub down: G::Binding<'a, project_rows::Entry>,
+    pub expand: G::Ranged<'a, dense_expand::Entry>,
+    pub down: G::Ranged<'a, project_rows::Entry>,
     pub routed: GeneralRoutedGraphEntries<'a, G>,
     pub tail: G::Binding<'a, moe_tail::Entry>,
 }
@@ -124,12 +132,14 @@ impl CheckedParallelEntries {
         }
     }
 
-    pub(crate) fn entries(&self) -> ParallelGraphEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> ParallelGraphEntries<'_, G> {
         ParallelGraphEntries {
-            expand: &self.expand,
-            down: &self.down,
+            expand: G::bind_ranged(&self.expand),
+            down: G::bind_ranged(&self.down),
             routed: self.routed.entries(),
-            tail: &self.tail,
+            tail: G::bind(&self.tail),
         }
     }
 }
@@ -137,7 +147,9 @@ impl CheckedParallelEntries {
 /// The parallel sublayer `sublayer` over `residual` (`[rows, D]` F32): the
 /// new residual, and the sequence input a run of a streamed routed branch
 /// writes (its `bank`, `general_routed`). A split sublayer's front is its
-/// routed branch's, and its back the rest.
+/// routed branch's, and its back the rest. Only a decode split's hits
+/// (`Split::DecodeHits`) of a routed branch without a shared expert read
+/// no residual (`general_routed`); every other graph reads it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
     graph: &mut G,
@@ -149,11 +161,11 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
     sublayer: SublayerIndex,
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
-    residual: &WorkflowTensor,
+    residual: Option<&WorkflowTensor>,
     rows: &Dim,
     epsilon: Argument<f32>,
     split: Option<Split<'_>>,
-) -> Result<(WorkflowTensor, Option<NativePort>), GraphError> {
+) -> Result<(WorkflowTensor, Option<crate::operators::routed::streamed::StepInputs>), GraphError> {
     let [dense_scope, routed_scope] = DenseBesideRouted::scopes(sublayer);
     let front = matches!(split, Some(Split::Front(_)));
     let (routed, sequence) = general_routed(
@@ -175,6 +187,7 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
     if front {
         return Ok((routed, sequence));
     }
+    let residual = residual.ok_or("a parallel sublayer's dense branch reads no residual")?;
     let (expansion, dense_numbers) = (topology.dense, &numbers.dense);
     let dimensions = dense_numbers.dimensions(rows);
     let (hidden, features) = (&dense_numbers.hidden, &dense_numbers.features);
@@ -196,15 +209,17 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
     let down = packed(graph, WeightKind::DenseDown)?;
     let product = graph
         .enqueue(
-            entries.expand,
+            G::pick(entries.expand, rows),
             &[
                 dimensions.as_slice(),
                 &[
+                    ("PT", Dim::from(1)),
+                    ("NM", dense_numbers.hidden.clone()),
                     ("GS", gate.operands.scale.extent.clone()),
                     ("US", up.operands.scale.extent.clone()),
                     ("GB", gate.operands.bound.extent.clone()),
                     ("UB", up.operands.bound.extent.clone()),
-                    ("LB", Dim::from(magnitude_family_contracts::GluLimit::word(expansion.limit))),
+                    ("LB", Dim::from(crate::operators::glu_limit_word(expansion.limit))),
                 ],
             ]
             .concat(),
@@ -226,7 +241,7 @@ pub(crate) fn parallel<'a, G: GraphDraft + 'a>(
         .value;
     let dense = graph
         .enqueue(
-            entries.down,
+            G::pick(entries.down, rows),
             &[
                 ("M", rows.clone()),
                 ("G", Dim::from(1)),

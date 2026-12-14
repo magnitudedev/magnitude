@@ -1,0 +1,4270 @@
+// Seismic native library (CUDA): packed-weight decoders and weight slot
+// bindings, over the CUDA prelude (`seismic_*` PTX helpers).
+// `#include <seismic/packets.cuh>`.
+//
+// Resident CUDA weights use the `mma16` layout (registry
+// `PackedRowLayout::code_bit`): the `rows16` row structure (every plane at a
+// fixed offset inside a 16 B-aligned row, rows padded to whole 16-row tiles)
+// with the code planes of each 16-row tile permuted into m16n8k16 A-fragment
+// order. For a tile, the concatenation of one code plane over its 16 rows (b
+// bits per code) is laid out as [K/64 k-blocks][32 lanes][4*b bytes]; lane
+// l = 4g+t holds, for the four k16 steps s of the k-block, the fragment
+// elements in the bits [8b*s, 8b*(s+1)) with slot order
+// [a0,a2,a4,a6,a1,a3,a5,a7], each slot b bits wide. So for 4-bit codes
+// `(word >> 4i) & 0x000f000f` isolates the two codes of A register i (a
+// narrower plane is first spread to that form, `LowPlane`). Scales and super factors
+// keep the rows16 per-row placement.
+//
+// Weight tensors are bound to slots before this file is included:
+//     #define KERNEL_W0 SEISMIC_GATE_WEIGHT
+// which defines `packets::W0` (the decoder type of the bound representation)
+// and `KERNEL_W0_AT(pointer)` (its value for a tensor base pointer) and
+// `KERNEL_W0_MATRIX(pointer, index)` (its value for one matrix of a stacked
+// [B, N, K] tensor, such as one expert) and `KERNEL_W0_MATRIX_BYTES` (the
+// bytes of one such matrix: a stacked tensor's record). Slots W0..W3 exist. Dense element types are `element` (<seismic/element.cuh>).
+
+#pragma once
+
+#include <seismic/element.cuh>
+#include <seismic/producers.cuh>
+#include <seismic/tables.cuh>
+
+namespace packets {
+
+using element::u8;
+using element::u16;
+using element::u32;
+using element::u64;
+using element::Same;
+using element::Select;
+
+// Everything below `detail` is how the built-in formats are laid out and
+// decoded: kernels name only the surface outside it (the slot bindings, the
+// decoders' members, and the functions and types declared in `packets`
+// itself). No free function in `detail` takes a parameter of class type
+// (such helpers are static members), so a kernel's unqualified call whose
+// arguments are decoder values never finds one by argument-dependent lookup.
+namespace detail {
+
+// A member a configuration has no use for.
+struct None {};
+
+__device__ __forceinline__ u32 prmt(u32 a, u32 b, u32 selector) {
+    u32 value;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(value) : "r"(a), "r"(b), "r"(selector));
+    return value;
+}
+
+// Word `index` of a 16-byte vector.
+struct Vector {
+    __device__ static __forceinline__ u32 word(const uint4 &value, int index) {
+        return index == 0 ? value.x : index == 1 ? value.y : index == 2 ? value.z : value.w;
+    }
+};
+
+// int8 fragments. Within a 32-code group (k16 steps 2h and 2h+1) the s8 MMA's
+// virtual k 4t..4t+3 is real k {2t, 2t+1, 2t+8, 2t+9} of step 2h and virtual
+// 16 + 4t.. the same of step 2h+1, so one mma16 step word gives the s8 bytes
+// of rows g and g+8 of lane (g, t) directly: slots [0, 4, 2, 6] and [1, 5, 3, 7].
+struct S8Pair {
+    u32 row_g;
+    u32 row_g8;
+};
+// Four 4-bit slot values -> s8 bytes in virtual order.
+__device__ __forceinline__ S8Pair s8_nibbles(u32 word) {
+    return S8Pair{prmt(word & 0x0F0F0F0Fu, 0u, 0x3120u), prmt((word >> 4) & 0x0F0F0F0Fu, 0u, 0x3120u)};
+}
+// Codes below 128 per byte less OFFSET (at most 128), as s8: each byte
+// with its top bit set is at least OFFSET, so one subtraction borrows
+// across no byte, and clearing that bit again leaves code - OFFSET modulo
+// 256 (three instructions for any OFFSET).
+template <u32 OFFSET> __device__ __forceinline__ u32 s8_less(u32 bytes) {
+    static_assert(OFFSET <= 128, "an offset within s8");
+    return ((bytes | 0x80808080u) - OFFSET * 0x01010101u) ^ 0x80808080u;
+}
+
+} // namespace detail
+
+// Each s8 byte times `factor` modulo 256 (`factor` below 256, the
+// multiplier's low byte): even and odd bytes multiply in the 16-bit halves of
+// a word, where a product of two bytes carries into no other half, and each
+// product's low byte is the s8 product wherever that is of s8.
+__device__ __forceinline__ u32 s8_times(u32 bytes, u32 factor) {
+    return detail::prmt((bytes & 0x00FF00FFu) * factor, ((bytes >> 8) & 0x00FF00FFu) * factor, 0x6240u);
+}
+
+namespace detail {
+
+// Two's complement 8-bit codes in a step's slots 0..3 (`low`) and 4..7
+// (`high`), the form every byte code reaches: the four A registers (exact
+// 16-bit operands, `O::bytes`), the s8 fragments of rows g and g+8, and
+// one slot's code.
+template <class O> __device__ __forceinline__ void slot_operands(u32 low, u32 high, u32 (&a)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        a[i] = O::bytes(low, high, i);
+}
+__device__ __forceinline__ S8Pair slot_s8(u32 low, u32 high) {
+    return S8Pair{prmt(low, high, 0x6240u), prmt(low, high, 0x7351u)};
+}
+__device__ __forceinline__ u32 slot_code(u32 low, u32 high, u32 slot) {
+    return ((slot < 4 ? low : high) >> (8 * (slot % 4))) & 0xFFu;
+}
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
+// MMA operand types. Codes are small integers, exact in both 16-bit formats;
+// they are formed by OR-ing the code into the mantissa of a power of two and
+// subtracting that power (plus the representation's code offset) exactly.
+
+struct OpBF16 {
+    __device__ static __forceinline__ u32 pack(float low, float high) { return seismic_pack_bf16x2(low, high); }
+    // Two codes (bits 0..7 and 16..23, each < 128) minus `OFFSET`.
+    template <u32 OFFSET> __device__ static __forceinline__ u32 codes(u32 pair) {
+        const u32 biased = pair | 0x43004300u;     // 128 + code
+        constexpr u32 negative = 0xC300u + OFFSET; // -(128 + OFFSET), OFFSET < 128
+        u32 value;
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;"
+            : "=r"(value)
+            : "r"(biased), "r"(0x3F803F80u), "r"(negative | (negative << 16)));
+        return value;
+    }
+    // Signed bytes `i` of `slots_low` and `slots_high`. A byte b is
+    // (b & 127) - 128 (b >> 7): each half is 128 + (b & 127), exact in the
+    // binade [128, 256), minus 128 or 256, the powers whose exponents differ
+    // in their low bit, which is b's sign bit where the byte sits.
+    __device__ static __forceinline__ u32 bytes(u32 slots_low, u32 slots_high, int i) {
+        const u32 pair = detail::prmt(slots_low, slots_high, (u32)i | ((u32)(4 + i) << 8));
+        const u32 biased = (pair & 0x007F007Fu) | 0x43004300u;   // 128 + (b & 127)
+        const u32 negative = (pair & 0x00800080u) | 0xC300C300u; // -128, or -256 where b < 0
+        u32 value;
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3F803F80u), "r"(negative));
+        return value;
+    }
+    __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
+        seismic_mma_m16n8k16_bf16(c, a, b);
+    }
+    __device__ static __forceinline__ float2 unpack(u32 pair) { return seismic_unpack_bf16x2(pair); }
+    static constexpr u32 ONES = 0x3F803F80u;
+    // Explicit mantissa bits, and 2^bias (the factor from an integer
+    // exponent field's value to its real value).
+    static constexpr int MANTISSA = 7;
+    static constexpr u32 BIAS_POWER = 0x7F00u;
+    // pair * factor (both halves; exact for powers of two), +0 for -0.
+    __device__ static __forceinline__ u32 scale(u32 pair, u32 factor) {
+        u32 value;
+        asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
+        return value;
+    }
+};
+
+struct OpF16 {
+    __device__ static __forceinline__ u32 pack(float low, float high) { return seismic_pack_f16x2(low, high); }
+    template <u32 OFFSET> __device__ static __forceinline__ u32 codes(u32 pair) {
+        const u32 biased = pair | 0x64006400u;     // 1024 + code
+        constexpr u32 negative = 0xE400u + OFFSET; // -(1024 + OFFSET), OFFSET < 1024
+        u32 value;
+        asm("fma.rn.f16x2 %0, %1, %2, %3;"
+            : "=r"(value)
+            : "r"(biased), "r"(0x3C003C00u), "r"(negative | (negative << 16)));
+        return value;
+    }
+    __device__ static __forceinline__ u32 bytes(u32 slots_low, u32 slots_high, int i) {
+        // 1024 + (code + 128) in each half, then subtract 1152.
+        const u32 pair =
+            detail::prmt(slots_low ^ 0x80808080u, slots_high ^ 0x80808080u, (u32)i | ((u32)(4 + i) << 4));
+        const u32 biased = detail::prmt(pair, 0x64646464u, 0x4140u);
+        u32 value;
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(biased), "r"(0x3C003C00u), "r"(0xE480E480u));
+        return value;
+    }
+    __device__ static __forceinline__ void mma(float (&c)[4], const u32 (&a)[4], const u32 (&b)[2]) {
+        seismic_mma_m16n8k16_f16(c, a, b);
+    }
+    __device__ static __forceinline__ float2 unpack(u32 pair) { return seismic_unpack_f16x2(pair); }
+    static constexpr u32 ONES = 0x3C003C00u;
+    static constexpr int MANTISSA = 10;
+    static constexpr u32 BIAS_POWER = 0x7800u;
+    __device__ static __forceinline__ u32 scale(u32 pair, u32 factor) {
+        u32 value;
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(value) : "r"(pair), "r"(factor), "r"(0u));
+        return value;
+    }
+};
+
+// The MMA operand type of a 16-bit dense element. An F32 element has no exact
+// 16-bit operand, so it has none.
+template <class E> struct OperandOf;
+template <> struct OperandOf<element::Bf16> {
+    using type = OpBF16;
+};
+template <> struct OperandOf<element::F16> {
+    using type = OpF16;
+};
+namespace detail {
+
+// Whether O is element E's own operand type (E's values enter it exactly).
+template <class O, class E> struct NativeOperand {
+    static constexpr bool value = false;
+};
+template <> struct NativeOperand<OpBF16, element::Bf16> {
+    static constexpr bool value = true;
+};
+template <> struct NativeOperand<OpF16, element::F16> {
+    static constexpr bool value = true;
+};
+
+// ---------------------------------------------------------------------------
+// Packed weights in the mma16 layout. Every decoder provides
+//   GEMV:  Super fetch_superblock(tile, superblock, kblocks, lane) (the lane
+//          chunks of 4 k-blocks), Raw raw(super, q, lane) (k-block q; warp-
+//          collective), decode<Op>(raw, step, a), Block block(tile,
+//          superblock, lane) (packed coefficients, one vector load per row),
+//          coefficients(block, q, c)
+//   GEMM:  CHUNKS (16-byte chunks, or CHUNK_BYTES), chunk_source(tile, kb,
+//          chunk), from_shared(staged, lane), SUPER_WORDS, super_word(row, superblock, word) (the 4-byte words
+//          of a row's coefficient record for one superblock, staged once per
+//          superblock), word_kblock(word) (the first k-block of the
+//          superblock that reads the word: a partial last superblock stages
+//          only the words of its k-blocks), staged_coefficient(record,
+//          codes, r, kb, group, scale, bias) (k-block kb of the record's
+//          superblock for row r of its tile, whose staged chunks of kb are
+//          `codes`)
+//   rows:  Raw fetch(tile, kb, lane), code(raw, step, slot), apply(code,
+//          scale, bias), coefficient(row, kb, group, scale, bias)
+//   gathered rows (a GEMV over rows a table selects, `projection::Gathered`):
+//          Raw fetch_rows(a, b, kb, t) and Block block_rows(a, b,
+//          superblock), lane (g, t)'s fragment and coefficients with any
+//          two rows a and b as its rows g and g + 8
+// with value = scale * code - bias per group of GROUP codes (GROUPS per
+// 64-code k-block; a coefficient group spanning k-blocks is GROUP = 64 here,
+// each k-block's share of it).
+
+// One code plane: every plane of an mma16 tile is contiguous across its 16
+// rows, starting at `tile * 16 * stride + offset * 16`.
+struct CodePlane {
+    u64 offset;
+    __device__ __forceinline__ const u8 *chunk(const u8 *base, u64 stride, u64 tile, u32 virtual_byte) const {
+        return base + tile * 16 * stride + offset * 16 + virtual_byte;
+    }
+};
+
+// The place of row `r` (0..15) of its tile among a superblock's tile-packed
+// factors (`PackedRowLayout::record_factor`: `[g = 0..7][row g, row g + 8]`).
+__device__ __forceinline__ u32 record_factor_place(u32 r) { return 2u * (r % 8u) + r / 8u; }
+
+// A tensor's rows in the mma16 row layout (the emitted `_ROW_*` roles):
+// its base, row stride and contiguous tile planes (`supers` holds the merged
+// `TileFactors` plane, 0 where absent).
+struct Rows {
+    const u8 *base;
+    u64 stride;
+    CodePlane low;
+    CodePlane high;
+    u64 supers;
+    u64 supers_bytes; // payload bytes per row of the TileFactors plane
+    // Where tile `tile`'s rows begin: row 16 tile, every plane of the tile at
+    // `offset * 16` from the tile base.
+    __device__ __forceinline__ const u8 *tile_base(u64 tile) const { return base + 16 * tile * stride; }
+};
+
+} // namespace detail
+
+// Coefficients of one k-block for the fragment rows g and g+8, per group.
+template <int GROUPS> struct Coefficients {
+    float scale[2][GROUPS];
+    float bias[2][GROUPS];
+};
+
+namespace detail {
+
+__device__ __forceinline__ float f16_at(const u8 *address) {
+    return seismic_f16_to_f32(*reinterpret_cast<const u16 *>(address));
+}
+
+// ---------------------------------------------------------------------------
+// Decoders composed from the registry's decode axes (`registry::decode_axes`,
+// emitted as each bound element's `_CODE*` and `_COEFF*` macros):
+// `Packed<P, C, K, SCALED>` is code planes P (fetch, staging, a step's codes
+// as 16-bit operand pairs, s8 bytes or one slot), their interpretation C
+// (operands, s8 values and the code term of `apply`) and coefficients K
+// (scales and biases, with their staging). SCALED selects the scaled GEMM.
+
+// Gathered rows: in every code plane a lane chunk's B-bit slots alternate
+// between its rows g (even slots) and g + 8 (odd), so a lane chunk holding
+// row a as its g and row b as its g + 8 is a word of row a's lane chunk
+// (lane 4 (a % 8) + t of a's tile, its slots of parity `ua`, a's half of
+// the tile) and the same word of row b's (parity `ub`), each moved to its
+// parity: a shift and a mask a word (2B divides 32).
+template <int B> struct RowsWord {
+    static_assert(B == 1 || B == 2 || B == 4 || B == 8, "slots of 1, 2, 4 or 8 bits");
+    __device__ static __forceinline__ u32 of(u32 a, u32 ua, u32 b, u32 ub) {
+        constexpr u32 EVEN = B == 1 ? 0x55555555u : B == 2 ? 0x33333333u : B == 4 ? 0x0F0F0F0Fu : 0x00FF00FFu;
+        return ((ua != 0 ? a >> B : a) & EVEN) | ((ub != 0 ? b : b << B) & ~EVEN);
+    }
+    __device__ static __forceinline__ uint2 of(uint2 a, u32 ua, uint2 b, u32 ub) {
+        return make_uint2(of(a.x, ua, b.x, ub), of(a.y, ua, b.y, ub));
+    }
+    __device__ static __forceinline__ uint4 of(uint4 a, u32 ua, uint4 b, u32 ub) {
+        return make_uint4(of(a.x, ua, b.x, ub), of(a.y, ua, b.y, ub), of(a.z, ua, b.z, ub), of(a.w, ua, b.w, ub));
+    }
+};
+// The lane holding row `row` (lane 4 (row % 8) + t of its tile) and its half
+// of the lane's slots (0: the even ones, row g's; 1: the odd ones, g + 8's).
+__device__ __forceinline__ u32 row_lane(u64 row, u32 t) { return 4 * (u32)(row % 8) + t; }
+__device__ __forceinline__ u32 row_half(u64 row) { return (u32)(row % 16) / 8; }
+
+// Code planes `Planes<LOW, HIGH, WHOLE>` (`registry::code_planes`): a lane
+// chunk's codes as a LOW-bit and a HIGH-bit plane; WHOLE when rows hold whole
+// 256-code superblocks, so a superblock's four k-blocks always exist and its
+// high plane is fetched warp-coalesced. `W` is the decoder value (its base,
+// stride and planes).
+//
+// A sub-byte low plane `LowPlane<LOW>`: a lane chunk of a k-block is its
+// 4 LOW bytes (`Words`, `load`, `shared`), step s its bits [8 LOW s, 8 LOW
+// (s + 1)), slot j's code at bit LOW j of the step. `nibbles` spreads a
+// step to the 4-bit slot form, slot j's code in the low bits of nibble j,
+// which every fragment read below takes; `field` is one slot's code.
+template <int LOW> struct LowPlane;
+template <> struct LowPlane<4> {
+    typedef uint4 Words;
+    __device__ static __forceinline__ Words load(const u8 *at) { return seismic_ld_nc_na_v4(at); }
+    __device__ static __forceinline__ Words shared(const u8 *at) { return *reinterpret_cast<const uint4 *>(at); }
+    __device__ static __forceinline__ u32 nibbles(const Words &low, int step) { return Vector::word(low, step); }
+    __device__ static __forceinline__ u32 field(const Words &low, int step, u32 slot) {
+        return (Vector::word(low, step) >> (4 * slot)) & 15u;
+    }
+};
+template <> struct LowPlane<2> {
+    typedef uint2 Words;
+    __device__ static __forceinline__ Words load(const u8 *at) { return seismic_ld_nc_na_v2(at); }
+    __device__ static __forceinline__ Words shared(const u8 *at) { return *reinterpret_cast<const uint2 *>(at); }
+    __device__ static __forceinline__ u32 bits(const Words &low, int step) {
+        return (step < 2 ? low.x : low.y) >> (16 * (step % 2));
+    }
+    // The step's 16 bits, slot j's code moved from bit 2j to bit 4j.
+    __device__ static __forceinline__ u32 nibbles(const Words &low, int step) {
+        u32 x = bits(low, step) & 0xFFFFu;
+        x = (x | (x << 8)) & 0x00FF00FFu;
+        x = (x | (x << 4)) & 0x0F0F0F0Fu;
+        return (x | (x << 2)) & 0x33333333u;
+    }
+    __device__ static __forceinline__ u32 field(const Words &low, int step, u32 slot) {
+        return (bits(low, step) >> (2 * slot)) & 3u;
+    }
+};
+
+template <> struct LowPlane<1> {
+    typedef u32 Words;
+    __device__ static __forceinline__ Words load(const u8 *at) { return seismic_ld_nc_u32(at); }
+    __device__ static __forceinline__ Words shared(const u8 *at) { return *reinterpret_cast<const u32 *>(at); }
+    // The step's 8 bits, slot j's code moved from bit j to bit 4j.
+    __device__ static __forceinline__ u32 nibbles(const Words &low, int step) {
+        u32 x = (low >> (8 * step)) & 0xFFu;
+        x = (x | (x << 12)) & 0x000F000Fu;
+        x = (x | (x << 6)) & 0x03030303u;
+        return (x | (x << 3)) & 0x11111111u;
+    }
+    __device__ static __forceinline__ u32 field(const Words &low, int step, u32 slot) {
+        return (low >> (8 * step + slot)) & 1u;
+    }
+};
+
+// Sub-byte codes: a LOW-bit low plane with a 1-bit high plane (bit LOW of a
+// code) or none. Empty bases eliminate zero-high padding (`PlaneHigh<false>`)
+// so `Planes<4, 0, WHOLE>` keeps `sizeof(Raw) == 16` and `sizeof(Super) == 64`
+// (`can_kblock_pipe`).
+template <bool HAS_HIGH, class High> struct PlaneHigh {
+    High high;
+};
+template <class High> struct PlaneHigh<false, High> {};
+
+template <int LOW, int HIGH, bool WHOLE> struct Planes {
+    static_assert(HIGH <= 1, "a 2-bit high plane needs rows of whole superblocks (Planes<4, 2, true>)");
+    static constexpr int BITS = LOW + HIGH;
+    typedef LowPlane<LOW> L;
+    // Low-plane bytes of a lane chunk and of a tile's k-block, and the 16 B
+    // staging chunks of the latter.
+    static constexpr int LANE_BYTES = 4 * LOW;
+    static constexpr int KBLOCK_BYTES = 32 * LANE_BYTES;
+    static constexpr int LOW_CHUNKS = KBLOCK_BYTES / 16;
+    struct Raw : PlaneHigh<HIGH == 1, u32> {
+        typename L::Words low;
+    };
+    template <class W> __device__ static __forceinline__ Raw fetch(const W &w, u64 tile, u64 kblock, u32 lane) {
+        Raw raw;
+        raw.low = L::load(w.low.chunk(w.base, w.stride, tile, kblock * KBLOCK_BYTES + lane * LANE_BYTES));
+        if constexpr (HIGH == 1)
+            raw.high = seismic_ld_nc_u32(w.high.chunk(w.base, w.stride, tile, kblock * 128 + lane * 4));
+        return raw;
+    }
+    template <class W> __device__ static __forceinline__ Raw fetch_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
+        const Raw x = fetch(w, a / 16, kblock, row_lane(a, t)), y = fetch(w, b / 16, kblock, row_lane(b, t));
+        Raw raw;
+        raw.low = RowsWord<LOW>::of(x.low, row_half(a), y.low, row_half(b));
+        if constexpr (HIGH == 1)
+            raw.high = RowsWord<1>::of(x.high, row_half(a), y.high, row_half(b));
+        return raw;
+    }
+    // The lane chunks of one superblock (4 k-blocks). With WHOLE the warp's
+    // high bits of the superblock are 512 contiguous bytes, fetched as one
+    // 16 B load per lane and redistributed by `raw` (warp-collective);
+    // otherwise a row's last superblock may be partial and its missing
+    // k-blocks are not fetched.
+    struct Super : PlaneHigh<WHOLE && HIGH == 1, uint4> {
+        Raw raw[4];
+    };
+    template <class W>
+    __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64 kblocks,
+                                                             u32 lane) {
+        Super super;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            if (WHOLE || 4 * superblock + q < kblocks) {
+                if constexpr (WHOLE) {
+                    super.raw[q].low = L::load(w.low.chunk(w.base, w.stride, tile,
+                                                           (4 * superblock + q) * KBLOCK_BYTES + lane * LANE_BYTES));
+                } else {
+                    super.raw[q] = fetch(w, tile, 4 * superblock + q, lane);
+                }
+            }
+        if constexpr (WHOLE && HIGH == 1)
+            super.high = seismic_ld_nc_na_v4(w.high.chunk(w.base, w.stride, tile, superblock * 512 + lane * 16));
+        return super;
+    }
+    __device__ static __forceinline__ Raw raw(const Super &super, int q, u32 lane) {
+        Raw raw = super.raw[q];
+        if constexpr (WHOLE && HIGH == 1) {
+            // Word 32q + lane of the superblock sits in lane 8q + lane/4, component lane % 4.
+            const u32 source = 8 * (u32)q + lane / 4;
+            const u32 x = seismic_shfl_idx_u32(super.high.x, source);
+            const u32 y = seismic_shfl_idx_u32(super.high.y, source);
+            const u32 z = seismic_shfl_idx_u32(super.high.z, source);
+            const u32 w = seismic_shfl_idx_u32(super.high.w, source);
+            const u32 component = lane % 4;
+            raw.high = component == 0 ? x : component == 1 ? y : component == 2 ? z : w;
+        }
+        return raw;
+    }
+    // The step's eight codes, one nibble a slot (a codebook's indices), where
+    // a code fits a nibble: a high plane's bits join the low plane's nibbles
+    // once a step, so each read of the step takes whole codes.
+    __device__ static __forceinline__ u32 nibbles(const Raw &raw, int step) {
+        static_assert(BITS <= 4, "codes of a nibble");
+        u32 codes = L::nibbles(raw.low, step);
+        if constexpr (HIGH == 1)
+            codes |= LowPlane<1>::nibbles(raw.high, step) << LOW;
+        return codes;
+    }
+    // Register i's two codes of step `step` (slots 2i, 2i + 1, in bits 0..
+    // and 16..): of the step's nibbles, or wider codes' high bit joined to
+    // the register's.
+    __device__ static __forceinline__ u32 pair(const Raw &raw, int step, int i) {
+        if constexpr (BITS <= 4) {
+            return (nibbles(raw, step) >> (4 * i)) & 0x000F000Fu;
+        } else {
+            u32 pair = (L::nibbles(raw.low, step) >> (4 * i)) & 0x000F000Fu;
+            const u32 bits = raw.high >> (8 * step + i);
+            pair |= ((bits << LOW) & (1u << LOW)) | ((bits << (12 + LOW)) & (1u << (16 + LOW)));
+            return pair;
+        }
+    }
+    // Unsigned s8 bytes of rows g and g+8 of step `step` (virtual order): of
+    // the step's nibbles, or wider codes' high bits joined to each byte.
+    __device__ static __forceinline__ S8Pair s8(const Raw &raw, int step) {
+        if constexpr (BITS <= 4) {
+            return s8_nibbles(nibbles(raw, step));
+        } else {
+            S8Pair pair = s8_nibbles(L::nibbles(raw.low, step));
+            const u32 bits = raw.high >> (8 * step);
+            pair.row_g |= ((bits & 1u) << LOW) | (((bits >> 4) & 1u) << (8 + LOW)) |
+                          (((bits >> 2) & 1u) << (16 + LOW)) | (((bits >> 6) & 1u) << (24 + LOW));
+            pair.row_g8 |= (((bits >> 1) & 1u) << LOW) | (((bits >> 5) & 1u) << (8 + LOW)) |
+                           (((bits >> 3) & 1u) << (16 + LOW)) | (((bits >> 7) & 1u) << (24 + LOW));
+            return pair;
+        }
+    }
+    // Unsigned code of fragment slot `slot` in step `step`.
+    __device__ static __forceinline__ u32 code(const Raw &raw, int step, u32 slot) {
+        u32 value = L::field(raw.low, step, slot);
+        if constexpr (HIGH == 1)
+            value |= ((raw.high >> (8 * step + slot)) & 1u) << LOW;
+        return value;
+    }
+    // GEMM staging: the 16 B chunks of one tile's k-block, low plane first.
+    static constexpr int CHUNKS = LOW_CHUNKS + (HIGH == 1 ? 8 : 0);
+    static constexpr int CHUNK_BYTES = 16;
+    template <class W> __device__ static __forceinline__ const u8 *chunk_source(const W &w, u64 tile, u64 kblock, u32 chunk) {
+        if constexpr (HIGH != 0)
+            if (chunk >= LOW_CHUNKS)
+                return w.high.chunk(w.base, w.stride, tile, kblock * 128 + (chunk - LOW_CHUNKS) * 16);
+        return w.low.chunk(w.base, w.stride, tile, kblock * KBLOCK_BYTES + chunk * 16);
+    }
+    __device__ static __forceinline__ Raw from_shared(const u8 *staged, u32 lane) {
+        Raw raw;
+        raw.low = L::shared(staged + lane * LANE_BYTES);
+        if constexpr (HIGH == 1)
+            raw.high = *reinterpret_cast<const u32 *>(staged + KBLOCK_BYTES + lane * 4);
+        return raw;
+    }
+};
+
+// 4 + 2 bit codes in rows of whole superblocks: the warp's high bits of
+// a superblock are 1024 contiguous bytes, fetched as two 16 B loads per lane
+// and redistributed by `raw` (warp-collective).
+template <> struct Planes<4, 2, true> {
+    static constexpr int BITS = 6;
+    struct Raw {
+        uint4 low;
+        uint2 high;
+    };
+    template <class W> __device__ static __forceinline__ Raw fetch(const W &w, u64 tile, u64 kblock, u32 lane) {
+        Raw raw;
+        raw.low = seismic_ld_nc_na_v4(w.low.chunk(w.base, w.stride, tile, kblock * 512 + lane * 16));
+        raw.high = seismic_ld_nc_v2(w.high.chunk(w.base, w.stride, tile, kblock * 256 + lane * 8));
+        return raw;
+    }
+    template <class W> __device__ static __forceinline__ Raw fetch_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
+        const Raw x = fetch(w, a / 16, kblock, row_lane(a, t)), y = fetch(w, b / 16, kblock, row_lane(b, t));
+        Raw raw;
+        raw.low = RowsWord<4>::of(x.low, row_half(a), y.low, row_half(b));
+        raw.high = RowsWord<2>::of(x.high, row_half(a), y.high, row_half(b));
+        return raw;
+    }
+    struct Super {
+        uint4 low[4];
+        uint4 high[2];
+    };
+    template <class W>
+    __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64, u32 lane) {
+        Super super;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            super.low[q] =
+                seismic_ld_nc_na_v4(w.low.chunk(w.base, w.stride, tile, (4 * superblock + q) * 512 + lane * 16));
+        const u8 *high_chunk = w.high.chunk(w.base, w.stride, tile, superblock * 1024 + lane * 32);
+        super.high[0] = seismic_ld_nc_na_v4(high_chunk);
+        super.high[1] = seismic_ld_nc_na_v4(high_chunk + 16);
+        return super;
+    }
+    __device__ static __forceinline__ Raw raw(const Super &super, int q, u32 lane) {
+        // 8-byte word 32q + lane sits in lane 8q + lane/4, word lane % 4.
+        const u32 source = 8 * (u32)q + lane / 4;
+        const u32 component = lane % 4;
+        const uint4 &half0 = super.high[0];
+        const uint4 &half1 = super.high[1];
+        const u32 first[4] = {half0.x, half0.z, half1.x, half1.z};
+        const u32 second[4] = {half0.y, half0.w, half1.y, half1.w};
+        u32 shuffled_first[4], shuffled_second[4];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            shuffled_first[w] = seismic_shfl_idx_u32(first[w], source);
+            shuffled_second[w] = seismic_shfl_idx_u32(second[w], source);
+        }
+        Raw raw;
+        raw.low = super.low[q];
+        raw.high.x = component == 0 ? shuffled_first[0] : component == 1 ? shuffled_first[1] : component == 2 ? shuffled_first[2] : shuffled_first[3];
+        raw.high.y = component == 0 ? shuffled_second[0] : component == 1 ? shuffled_second[1] : component == 2 ? shuffled_second[2] : shuffled_second[3];
+        return raw;
+    }
+    __device__ static __forceinline__ u32 high_bits(const Raw &raw, int step) {
+        return ((step < 2 ? raw.high.x : raw.high.y) >> (16 * (step % 2))) & 0xFFFFu;
+    }
+    __device__ static __forceinline__ u32 pair(const Raw &raw, int step, int i) {
+        const u32 high = high_bits(raw, step);
+        u32 pair = (Vector::word(raw.low, step) >> (4 * i)) & 0x000F000Fu;
+        pair |= (((high >> (2 * i)) & 3u) << 4) | (((high >> (2 * i + 8)) & 3u) << 20);
+        return pair;
+    }
+    __device__ static __forceinline__ S8Pair s8(const Raw &raw, int step) {
+        S8Pair pair = s8_nibbles(Vector::word(raw.low, step));
+        const u32 high = high_bits(raw, step);
+        pair.row_g |= ((high & 3u) << 4) | (((high >> 8) & 3u) << 12) | (((high >> 4) & 3u) << 20) |
+                      (((high >> 12) & 3u) << 28);
+        pair.row_g8 |= (((high >> 2) & 3u) << 4) | (((high >> 10) & 3u) << 12) | (((high >> 6) & 3u) << 20) |
+                       (((high >> 14) & 3u) << 28);
+        return pair;
+    }
+    __device__ static __forceinline__ u32 code(const Raw &raw, int step, u32 slot) {
+        return ((Vector::word(raw.low, step) >> (4 * slot)) & 15u) | (((high_bits(raw, step) >> (2 * slot)) & 3u) << 4);
+    }
+    static constexpr int CHUNKS = 32 + 16;
+    static constexpr int CHUNK_BYTES = 16;
+    template <class W> __device__ static __forceinline__ const u8 *chunk_source(const W &w, u64 tile, u64 kblock, u32 chunk) {
+        if (chunk < 32)
+            return w.low.chunk(w.base, w.stride, tile, kblock * 512 + chunk * 16);
+        return w.high.chunk(w.base, w.stride, tile, kblock * 256 + (chunk - 32) * 16);
+    }
+    __device__ static __forceinline__ Raw from_shared(const u8 *staged, u32 lane) {
+        Raw raw;
+        raw.low = *reinterpret_cast<const uint4 *>(staged + lane * 16);
+        raw.high = *reinterpret_cast<const uint2 *>(staged + 512 + lane * 8);
+        return raw;
+    }
+};
+
+// 8-bit codes: rows may end in a partial superblock.
+template <> struct Planes<8, 0, false> {
+    static constexpr int BITS = 8;
+    struct Raw {
+        uint4 first;
+        uint4 second;
+    };
+    template <class W> __device__ static __forceinline__ Raw fetch(const W &w, u64 tile, u64 kblock, u32 lane) {
+        const u8 *chunk = w.low.chunk(w.base, w.stride, tile, kblock * 1024 + lane * 32);
+        Raw raw;
+        raw.first = seismic_ld_nc_na_v4(chunk);
+        raw.second = seismic_ld_nc_na_v4(chunk + 16);
+        return raw;
+    }
+    template <class W> __device__ static __forceinline__ Raw fetch_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
+        const Raw x = fetch(w, a / 16, kblock, row_lane(a, t)), y = fetch(w, b / 16, kblock, row_lane(b, t));
+        Raw raw;
+        raw.first = RowsWord<8>::of(x.first, row_half(a), y.first, row_half(b));
+        raw.second = RowsWord<8>::of(x.second, row_half(a), y.second, row_half(b));
+        return raw;
+    }
+    struct Super {
+        Raw raw[4];
+    };
+    template <class W>
+    __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64 kblocks,
+                                                             u32 lane) {
+        Super super;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            if (4 * superblock + q < kblocks)
+                super.raw[q] = fetch(w, tile, 4 * superblock + q, lane);
+        return super;
+    }
+    __device__ static __forceinline__ Raw raw(const Super &super, int q, u32) { return super.raw[q]; }
+    // Slots 0..3 (low) and 4..7 (high) of step `step`.
+    __device__ static __forceinline__ void slots(const Raw &raw, int step, u32 &low, u32 &high) {
+        const uint4 &half = step < 2 ? raw.first : raw.second;
+        low = step % 2 == 0 ? half.x : half.z;
+        high = step % 2 == 0 ? half.y : half.w;
+    }
+    __device__ static __forceinline__ u32 code(const Raw &raw, int step, u32 slot) {
+        u32 low, high;
+        slots(raw, step, low, high);
+        return slot_code(low, high, slot);
+    }
+    static constexpr int CHUNKS = 64;
+    static constexpr int CHUNK_BYTES = 16;
+    template <class W> __device__ static __forceinline__ const u8 *chunk_source(const W &w, u64 tile, u64 kblock, u32 chunk) {
+        return w.low.chunk(w.base, w.stride, tile, kblock * 1024 + chunk * 16);
+    }
+    __device__ static __forceinline__ Raw from_shared(const u8 *staged, u32 lane) {
+        Raw raw;
+        raw.first = *reinterpret_cast<const uint4 *>(staged + lane * 32);
+        raw.second = *reinterpret_cast<const uint4 *>(staged + lane * 32 + 16);
+        return raw;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Codebook codes: a 4-bit code names one of sixteen exact integer values of a
+// codebook (all within s8). A codebook decodes one mma16 step word (the eight
+// 4-bit slots of a lane): `decode<O>` into the four A registers and `s8` into
+// the s8 fragments of rows g and g+8; after `values` every path is two's
+// complement 8-bit codes' (`slot_operands`, `slot_s8`).
+
+// A codebook as little-endian s8 bytes: word w holds the values of codes
+// 4w..4w+3.
+template <u32 W0, u32 W1, u32 W2, u32 W3> struct Codebook {
+    // The s8 table values of the four 4-bit codes in bits 0..15 of `codes`,
+    // as bytes 0..3. Two byte permutes look each code's low three bits up in
+    // both table halves; a third keeps the half its high bit names (selector
+    // +4). Raw `prmt` reads bit 3 of a selector nibble as sign replication,
+    // so the lookup selectors carry only the low three bits.
+    __device__ static __forceinline__ u32 values(u32 codes) {
+        const u32 low = prmt(W0, W1, codes & 0x7777u);
+        const u32 high = prmt(W2, W3, codes & 0x7777u);
+        return prmt(low, high, 0x3210u | ((codes & 0x8888u) >> 1));
+    }
+    template <class O> __device__ static __forceinline__ void decode(u32 word, u32 (&a)[4]) {
+        slot_operands<O>(values(word & 0xFFFFu), values(word >> 16), a);
+    }
+    __device__ static __forceinline__ S8Pair s8(u32 word) { return slot_s8(values(word & 0xFFFFu), values(word >> 16)); }
+};
+// Codebook ID's codes (`codebooks::words<ID>`); an E2M1 codebook's
+// (`codebooks::e2m1<ID>`) also decode without the table.
+template <u32 ID, bool E2M1 = codebooks::e2m1<ID>::value>
+struct CodebookOf {
+    typedef Codebook<codebooks::words<ID>::W0, codebooks::words<ID>::W1, codebooks::words<ID>::W2,
+                     codebooks::words<ID>::W3>
+        type;
+};
+// An E2M1 codebook, E2M1 doubled. `decode` forms the operands without
+// the table: a code's magnitude bits (e1 e0 m) placed at the operand's two
+// low exponent bits and top mantissa bit read 2^(e - bias) (1 + m/2) for
+// e > 0 and m 2^-bias for e = 0, in both cases the doubled value times
+// 2^-bias, so one exact scaling by 2^bias forms it; the code's sign bit is
+// the operand's (-0 becomes +0, as the codebook's). The operands are the
+// codebook's values exactly, without its conversions.
+template <u32 ID>
+struct CodebookOf<ID, true> {
+    struct type : Codebook<codebooks::words<ID>::W0, codebooks::words<ID>::W1, codebooks::words<ID>::W2,
+                           codebooks::words<ID>::W3> {
+        template <class O> __device__ static __forceinline__ void decode(u32 word, u32 (&a)[4]) {
+            constexpr int P = O::MANTISSA - 1;
+            constexpr u32 MAGNITUDE = (7u << P) * 0x00010001u;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                // Register i holds the codes of nibbles i and i + 4 (slots 2i,
+                // 2i + 1): its magnitude bits at 4i, sign bit at 4i + 3.
+                const u32 magnitude = (P >= 4 * i ? word << (P - 4 * i) : word >> (4 * i - P)) & MAGNITUDE;
+                const u32 sign = (word << (12 - 4 * i)) & 0x80008000u;
+                a[i] = O::scale(magnitude | sign, O::BIAS_POWER * 0x00010001u);
+            }
+        }
+    };
+};
+
+// 2^N, exactly.
+template <int N> __host__ __device__ constexpr float power2() {
+    return N >= 0 ? (float)(1u << N) : 1.0f / (float)(1u << -N);
+}
+// x 2^N (exact for the scales it takes).
+template <int N> __device__ __forceinline__ float times_power2(float x) {
+    if constexpr (N != 0)
+        return x * power2<N>();
+    else
+        return x;
+}
+
+// Stored scales: `BYTES` a scale, `decode` its value from its bits and `read`
+// it at an address.
+struct F32Scale {
+    static constexpr int BYTES = 4;
+    __device__ static __forceinline__ float decode(u32 bits) { return __uint_as_float(bits); }
+    __device__ static __forceinline__ float read(const u8 *at) { return *reinterpret_cast<const float *>(at); }
+};
+struct F16Scale {
+    static constexpr int BYTES = 2;
+    __device__ static __forceinline__ float decode(u32 bits) { return seismic_f16_to_f32((u16)bits); }
+    __device__ static __forceinline__ float read(const u8 *at) { return f16_at(at); }
+};
+struct BF16Scale {
+    static constexpr int BYTES = 2;
+    __device__ static __forceinline__ float decode(u32 bits) { return __uint_as_float(bits << 16); }
+    __device__ static __forceinline__ float read(const u8 *at) {
+        return decode(*reinterpret_cast<const u16 *>(at));
+    }
+};
+// E8M0: 2^(e - 127) (e = 0 is the F32 subnormal 2^-127); 0xff is NaN.
+struct E8M0Scale {
+    static constexpr int BYTES = 1;
+    __device__ static __forceinline__ float decode(u32 e) {
+        e &= 0xFFu;
+        return __uint_as_float(e == 0u ? 0x00400000u : e == 255u ? 0x7FC00000u : e << 23);
+    }
+    __device__ static __forceinline__ float read(const u8 *at) { return decode(*at); }
+    // `decode(e) * 2^N`, folding negative powers of two into the F32 exponent
+    // (or subnormal mantissa bit) with zero FP32 multiply.
+    template <int N> __device__ static __forceinline__ float decode_scaled(u32 e) {
+        if constexpr (N == 0) {
+            return decode(e);
+        } else if constexpr (N == -1) {
+            e &= 0xFFu;
+            return __uint_as_float(e < 2u ? (e + 1u) << 21 : e == 255u ? 0x7FC00000u : (e - 1u) << 23);
+        } else if constexpr (N >= -22 && N < 0) {
+            e &= 0xFFu;
+            constexpr u32 SHIFT = (u32)(-N);
+            return __uint_as_float(e <= SHIFT ? 1u << ((22u - SHIFT) + e)
+                                              : e == 255u ? 0x7FC00000u : (e - SHIFT) << 23);
+        } else {
+            return times_power2<N>(decode(e));
+        }
+    }
+    template <int N> __device__ static __forceinline__ float read_scaled(const u8 *at) {
+        return decode_scaled<N>(*at);
+    }
+};
+// UE4M3 (sign bit ignored; 0x7f is NaN): (1 + m/8) 2^(e - 7), or m 2^-9 when
+// e = 0.
+struct UE4M3Scale {
+    static constexpr int BYTES = 1;
+    __device__ static __forceinline__ float decode(u32 raw) {
+        raw &= 0x7Fu;
+        const u32 e = raw >> 3, m = raw & 7u;
+        const float normal = __uint_as_float(((e + 120u) << 23) | (m << 20));
+        return raw == 0x7Fu ? __uint_as_float(0x7FC00000u) : e == 0u ? (float)m * 0.001953125f : normal;
+    }
+    __device__ static __forceinline__ float read(const u8 *at) { return decode(*at); }
+    // Four consecutive scales of a word, `decode`'s values times 2^N: the
+    // fields without their sign bits are E4M3 (0x7f NaN), converted two at a
+    // time to f16 and scaled there, a pair a multiply (both exact: the
+    // values lie in [2^-9, 448]), where the device converts E4M3 (sm_89 on),
+    // one `decode` each before.
+    template <int N> __device__ static __forceinline__ void decode4(u32 word, float (&scale)[4]) {
+        static_assert(N >= -14 && N <= 7, "scaled UE4M3 values are exact f16 normals or subnormals");
+        const u32 fields = word & 0x7F7F7F7Fu;
+#if __CUDA_ARCH__ >= 890
+        constexpr u32 FACTOR = (u32)(15 + N) << 10; // 2^N in f16
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            u32 pair;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"((u16)(fields >> (16 * h))));
+            if constexpr (N != 0)
+                asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            const float2 values = seismic_unpack_f16x2(pair);
+            scale[2 * h] = values.x;
+            scale[2 * h + 1] = values.y;
+        }
+#else
+        // Below sm_89, in f16 without a conversion: a field x = e m (7 bits) placed at bit 7 is the f16 whose
+        // exponent field is e and mantissa top bits m, 2^(e - 15) (1 + m/8) for e > 0 and m 2^-17 for e = 0,
+        // so one exact multiply by 2^(8 + N) reads UE4M3 (2^(e - 7) (1 + m/8), m 2^-9) times 2^N. The NaN
+        // field 0x7f has bits 7..13 all ones, which one carry into bit 14 detects; setting that bit makes
+        // the f16 a NaN. Each field's bit 7 (the sign, ignored) is 0 by `fields`' mask, so it places no
+        // bit at 14 or 15, and the carry cannot leave its half. Exact while the multiplier 2^(8 + N) is an
+        // f16 (N <= 7) and the largest value, 448 2^N, is finite in f16 (the same N <= 7: 448 2^7 = 57344
+        // <= 65504), the smallest, 2^(N - 9), at least the f16 subnormal 2^-24 (N >= -15, `decode4`'s -14).
+        static_assert(8 + N <= 15 && N >= -15 && 448.0 * (double)(1u << (N > 0 ? N : 0)) <= 65504.0,
+                      "the f16 multiply neither overflows nor loses a scaled UE4M3 value, and 2^(8 + N) is an f16 normal");
+        constexpr u32 FACTOR = (u32)(23 + N) << 10; // 2^(8 + N) in f16
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const u32 placed = prmt(fields, 0u, h == 0 ? 0x4140u : 0x4342u) << 7;
+            u32 pair = placed | ((placed + 0x00800080u) & 0x40004000u);
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            const float2 values = seismic_unpack_f16x2(pair);
+            scale[2 * h] = values.x;
+            scale[2 * h + 1] = values.y;
+        }
+#endif
+    }
+    // Two consecutive UE4M3 scales in bits 0..15 of `two_bytes`, scaled by 2^N
+    // and packed directly into 16-bit operand format `O` (`OpBF16` or `OpF16`),
+    // exact for every finite UE4M3 value and preserving 0x7f as NaN.
+    template <class O, int N> __device__ static __forceinline__ u32 decode_pair(u32 two_bytes) {
+        const u32 fields = two_bytes & 0x7F7Fu;
+        if constexpr (Same<O, OpF16>::value) {
+#if __CUDA_ARCH__ >= 890
+            static_assert(N >= -14 && N <= 7, "scaled UE4M3 values are exact f16 normals or subnormals");
+            constexpr u32 FACTOR = (u32)(15 + N) << 10; // 2^N in f16
+            u32 pair;
+            asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair) : "h"((u16)fields));
+            if constexpr (N != 0)
+                asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            return pair;
+#else
+            static_assert(8 + N <= 15 && N >= -15 && 448.0 * (double)(1u << (N > 0 ? N : 0)) <= 65504.0,
+                          "the f16 multiply neither overflows nor loses a scaled UE4M3 value, and 2^(8 + N) is an f16 normal");
+            constexpr u32 FACTOR = (u32)(23 + N) << 10; // 2^(8 + N) in f16
+            const u32 placed = prmt(fields, 0u, 0x4140u) << 7;
+            u32 pair = placed | ((placed + 0x00800080u) & 0x40004000u);
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(pair) : "r"(pair), "r"(FACTOR * 0x00010001u));
+            return pair;
+#endif
+        } else {
+            static_assert(Same<O, OpBF16>::value, "direct operand scale decoding targets OpBF16 or OpF16");
+            static_assert(120 + N >= -126 && 120 + N <= 127, "2^(120 + N) is a normal bf16");
+            // Placing 7-bit field x = e m at bit 4 forms BF16 2^(e - 127)(1 + m/8)
+            // for e > 0 and subnormal m 2^-129 for e = 0; scaling by 2^(120 + N)
+            // yields exact UE4M3 * 2^N for both. The NaN field 0x7f carries into
+            // bit 11 on +0x0010, setting bits 14..11 to form quiet BF16 NaN 0x7ff0.
+            constexpr u32 FACTOR = (u32)(127 + 120 + N) << 7;
+            const u32 placed = prmt(fields, 0u, 0x4140u) << 4;
+            const u32 nan_bit = (placed + 0x00100010u) & 0x08000800u;
+            const u32 pair = placed | ((nan_bit << 4) - nan_bit);
+            return OpBF16::scale(pair, FACTOR * 0x00010001u);
+        }
+    }
+};
+
+// `S::decode_scaled` / `S::read_scaled` where `S` implements them (`E8M0Scale`),
+// else `times_power2<N>(S::decode / read)`.
+template <class S, class = void> struct DecodeScaled {
+    template <int N> __device__ static __forceinline__ float decode(u32 bits) {
+        return times_power2<N>(S::decode(bits));
+    }
+    template <int N> __device__ static __forceinline__ float read(const u8 *at) {
+        return times_power2<N>(S::read(at));
+    }
+};
+template <class S> struct DecodeScaled<S, decltype((void)&S::template decode_scaled<0>)> {
+    template <int N> __device__ static __forceinline__ float decode(u32 bits) {
+        return S::template decode_scaled<N>(bits);
+    }
+    template <int N> __device__ static __forceinline__ float read(const u8 *at) {
+        return S::template read_scaled<N>(at);
+    }
+};
+template <class S, class = void> struct Decode4 {
+    template <int N> __device__ static __forceinline__ void get(u32 word, float (&scale)[4]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            scale[i] = DecodeScaled<S>::template decode<N>(word >> (8 * i));
+    }
+};
+template <class S> struct Decode4<S, decltype((void)&S::template decode4<0>)> {
+    template <int N> __device__ static __forceinline__ void get(u32 word, float (&scale)[4]) {
+        S::template decode4<N>(word, scale);
+    }
+};
+
+// Bits [bit, bit + WIDTH) of WORDS little-endian words (WIDTH <= 32), the
+// words they lie in chosen by selects (a runtime index would place the
+// words in local memory): where WIDTH divides 32 bit is a multiple of it, so
+// the field lies in one word; else in two.
+template <u32 WIDTH, int WORDS> __device__ __forceinline__ u32 bits_of(const u32 (&w)[WORDS], u32 bit) {
+    constexpr u32 MASK = WIDTH == 32 ? ~0u : (1u << WIDTH) - 1u;
+    const u32 word = bit / 32;
+    u32 low = w[0], high = 0u;
+#pragma unroll
+    for (int i = 1; i < WORDS; ++i) {
+        low = (u32)i == word ? w[i] : low;
+        if constexpr (32 % WIDTH != 0)
+            high = (u32)i == word + 1 ? w[i] : high;
+    }
+    if constexpr (32 % WIDTH == 0)
+        return (low >> (bit % 32)) & MASK;
+    else
+        return (u32)((((u64)high << 32) | low) >> (bit % 32)) & MASK;
+}
+
+// Scalar interpretations of a code: its `integer` value and that value as
+// F32 (`value`, exact), for local coefficient codes (`Hier`) and for the
+// fragment interpretations below, which build on them.
+// Unsigned codes less OFFSET (`Offset(c)`, Unsigned at 0).
+template <int OFFSET> struct OffsetCode {
+    __device__ static __forceinline__ int integer(u32 code) { return (int)code - OFFSET; }
+    __device__ static __forceinline__ float value(u32 code) { return (float)integer(code); }
+};
+// BITS-bit two's complement codes.
+template <u32 BITS> struct TwosCode {
+    __device__ static __forceinline__ int integer(u32 code) { return (int)(code << (32 - BITS)) >> (32 - BITS); }
+    __device__ static __forceinline__ float value(u32 code) { return (float)integer(code); }
+};
+// 2 (c - K) + 1 (`Odd(K)`): for K = 0 its F32 value is 2^23 + (2c + 1)
+// less 2^23.
+template <int K> struct OddCode {
+    __device__ static __forceinline__ int integer(u32 code) { return 2 * (int)code + 1 - 2 * K; }
+    __device__ static __forceinline__ float value(u32 code) {
+        if constexpr (K == 0)
+            return __uint_as_float(2u * code + 0x4B000001u) - 8388608.0f;
+        else
+            return (float)integer(code);
+    }
+};
+
+// Interpretations of a step's codes: their scalar `value` (of a code as
+// `P::code` reads it), `decode<O, P>` the four A registers, `s8<P>` the s8
+// fragments of rows g and g+8, and `READS<BITS>` whether it reads codes of
+// BITS bits.
+
+// Where a decoder reads grid points (`grids::table<GRID>`): in global memory
+// (`GlobalPoints`, through the read-only path), or in the block's copy in
+// shared memory (`BlockPoints`), which `stage_block_points` fills and which a
+// GEMV block reads once a block rather than once a lane per entry, as an L1
+// gather of up to one line a lane.
+template <class T> struct Pointee;
+template <class T> struct Pointee<const T *> {
+    typedef T type;
+};
+template <u32 GRID> struct PointsTable {
+    typedef typename Pointee<decltype(grids::table<GRID>::points())>::type Element;
+    static constexpr u32 SIZE = grids::table<GRID>::SIZE;
+};
+struct GlobalPoints {
+    template <u32 GRID> __device__ static __forceinline__ u32 word(u32 index) {
+        return seismic_ld_nc_u32(reinterpret_cast<const u32 *>(grids::table<GRID>::points()) + index);
+    }
+    template <u32 GRID> __device__ static __forceinline__ uint2 pair(u32 index) {
+        return seismic_ld_nc_v2(reinterpret_cast<const uint2 *>(grids::table<GRID>::points()) + index);
+    }
+};
+// The block's copy of grid GRID's points (one per kernel that reads it).
+template <u32 GRID> __device__ __forceinline__ typename PointsTable<GRID>::Element *block_points() {
+    __shared__ typename PointsTable<GRID>::Element table[PointsTable<GRID>::SIZE];
+    return table;
+}
+struct BlockPoints {
+    template <u32 GRID> __device__ static __forceinline__ u32 word(u32 index) {
+        return reinterpret_cast<const u32 *>(block_points<GRID>())[index];
+    }
+    template <u32 GRID> __device__ static __forceinline__ uint2 pair(u32 index) {
+        return reinterpret_cast<const uint2 *>(block_points<GRID>())[index];
+    }
+};
+// Fill the block's copy of grid GRID's points (block-collective; the caller
+// synchronizes the block before any read).
+template <u32 GRID> __device__ __forceinline__ void stage_block_points() {
+    typename PointsTable<GRID>::Element *table = block_points<GRID>();
+    for (u32 i = threadIdx.x; i < PointsTable<GRID>::SIZE; i += blockDim.x)
+        table[i] = grids::table<GRID>::points()[i];
+}
+
+// A step's slots of planes P (`P::slots`), grid planes' with their points
+// read from Src.
+template <class G> struct GridPlanes;
+template <class P> struct IsGridPlanes {
+    static constexpr bool value = false;
+};
+template <class G> struct IsGridPlanes<GridPlanes<G>> {
+    static constexpr bool value = true;
+};
+// The int8 GEMV's superblock of planes P whose whole superblock is S: grid
+// planes' lane entries where they hold less (`GridPlanes::LANE_FETCH`,
+// `LaneSuper`), else S.
+template <class P, class S> struct LaneSuperOf {
+    typedef S type;
+};
+template <class G, class S> struct LaneSuperOf<GridPlanes<G>, S> {
+    typedef typename Select<GridPlanes<G>::LANE_FETCH, typename GridPlanes<G>::LaneSuper, S>::type type;
+};
+// The order the int8 GEMM reads a weight's codes in (`S8_GEMM_ENTRIES`), from
+// the two costs that compete. Entry order costs a masked k32 MMA a group
+// wherever a group's codes straddle the k16 halves of the MMA (groups of 16
+// codes). Slot order costs, for a grid whose points are not magnitudes under
+// sign bits (signed points or a delta: `GridCodes::magnitudes`), a point
+// lookup by each of an entry's four lanes, where entry order takes one. A
+// grid weight reads entry order where it pays no masked MMA or saves those
+// lookups, else slot order; every other weight reads slot order. On an RTX
+// 3090 (dense_output 4096x12288, 512 rows, INT8, BLOCKS 1; run
+// 20261117T213836Z-script-736743), entry order against slot order: IQ2_XS
+// 4-10% and IQ2_S 6-8% slower (magnitude grids, groups of 16; IQ2_S spilling
+// 104 stack bytes, not 24), IQ1_M 3-6% faster (a delta grid, groups of 16).
+template <class P, int GROUP> __host__ __device__ constexpr bool s8_gemm_entries() {
+    if constexpr (IsGridPlanes<P>::value)
+        return GROUP >= 32 || !P::codes::magnitudes();
+    else
+        return false;
+}
+
+template <class P, class Src> struct SlotsOf {
+    template <class Raw> __device__ static __forceinline__ void read(const Raw &raw, int step, u32 &low, u32 &high) {
+        if constexpr (IsGridPlanes<P>::value)
+            P::template slots<Src>(raw, step, low, high);
+        else
+            P::slots(raw, step, low, high);
+    }
+};
+
+// Linear codes (`OffsetCode`): the offset subtracted exactly in the
+// operand (`O::codes<OFFSET>`), in the s8 bytes (`s8_less`) and in the
+// integer value; codes below 128.
+template <u32 OFFSET> struct Linear : OffsetCode<(int)OFFSET> {
+    template <int BITS> static constexpr bool READS = BITS < 8;
+    template <class O, class P, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a[i] = O::template codes<OFFSET>(P::pair(raw, step, i));
+    }
+    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
+        const S8Pair pair = P::s8(raw, step);
+        if constexpr (OFFSET != 0)
+            return S8Pair{s8_less<OFFSET>(pair.row_g), s8_less<OFFSET>(pair.row_g8)};
+        else
+            return pair;
+    }
+};
+
+// Odd codes 2 (c - K) + 1 (`OddCode`): each code doubled with its low bit
+// set, 2c + 1, then K twice subtracted as `Linear` subtracts its offset (in
+// the operand, the s8 bytes and the integer value); codes below 64.
+template <u32 K> struct Odd : OddCode<(int)K> {
+    template <int BITS> static constexpr bool READS = BITS < 7;
+    template <class O, class P, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a[i] = O::template codes<2 * K>((P::pair(raw, step, i) << 1) | 0x00010001u);
+    }
+    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
+        const S8Pair pair = P::s8(raw, step);
+        const S8Pair odd{(pair.row_g << 1) | 0x01010101u, (pair.row_g8 << 1) | 0x01010101u};
+        if constexpr (K != 0)
+            return S8Pair{s8_less<2 * K>(odd.row_g), s8_less<2 * K>(odd.row_g8)};
+        else
+            return odd;
+    }
+};
+
+// Two's complement 8-bit codes, the operand bytes themselves, read from a
+// step's slots (`P::slots`).
+struct Twos : TwosCode<8> {
+    template <int BITS> static constexpr bool READS = BITS == 8;
+    template <class O, class P, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
+        u32 low, high;
+        SlotsOf<P, Src>::read(raw, step, low, high);
+        slot_operands<O>(low, high, a);
+    }
+    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
+        u32 low, high;
+        SlotsOf<P, GlobalPoints>::read(raw, step, low, high);
+        return slot_s8(low, high);
+    }
+};
+
+// Codebook ID's codes, read from a step's 4-bit nibbles: s8 table values.
+template <u32 ID> struct Table {
+    typedef typename CodebookOf<ID>::type B;
+    template <int BITS> static constexpr bool READS = BITS == 4;
+    __device__ static __forceinline__ float value(u32 code) { return (float)(int)(signed char)B::values(code); }
+    template <class O> __device__ static __forceinline__ void decode_word(u32 word, u32 (&a)[4]) {
+        B::template decode<O>(word, a);
+    }
+    template <class O, class P, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
+        decode_word<O>(P::nibbles(raw, step), a);
+    }
+    template <class P> __device__ static __forceinline__ S8Pair s8(const typename P::Raw &raw, int step) {
+        return B::s8(P::nibbles(raw, step));
+    }
+};
+
+// E4M3 bytes (`registry::ValueCodes::E4m3`), read from a step's slots
+// (`P::slots`) as their exact values v, which both 16-bit operands hold
+// exactly (E4M3's values, 2^-9 .. 448 with three mantissa bits, lie in
+// F16's and BF16's). A code's sign is kept on a zero; both NaN codes
+// (S.1111.111) are the registry's one NaN, 0x7fc00000 (an operand's quiet
+// NaN, which widens to it). No int8 form takes them (`forms::cuda_int8`),
+// so they have no s8 bytes.
+struct E4M3 {
+    template <int BITS> static constexpr bool READS = BITS == 8;
+    // v: an E4M3 code's magnitude is the UE4M3 value of its bits
+    // (`UE4M3Scale::decode`, which ignores the sign bit), under its sign but
+    // a NaN code's.
+    __device__ static __forceinline__ float value(u32 code) {
+        const float magnitude = UE4M3Scale::decode(code);
+        return (code & 0x7Fu) == 0x7Fu ? magnitude
+                                       : __uint_as_float(__float_as_uint(magnitude) | ((code & 0x80u) << 24));
+    }
+    // The codes in bits 0..7 and 16..23 of `pair` (its other bits ignored)
+    // as an O pair. A code's magnitude bits (e e e e m m m) at the operand's
+    // low exponent bits and top mantissa bits read v 2^(7 - bias), for e = 0
+    // the operand's subnormal, so one exact scaling by 2^(bias - 7) forms v;
+    // its sign bit is the operand's but a NaN code's, and a NaN code's
+    // operand takes a positive quiet NaN's exponent and top mantissa bit.
+    template <class O> __device__ static __forceinline__ u32 operands(u32 pair) {
+        constexpr u32 FACTOR = O::BIAS_POWER - (7u << O::MANTISSA);
+        constexpr u32 QUIET_NAN = 0x7FFFu & ~((1u << (O::MANTISSA - 1)) - 1u);
+        const u32 magnitude = pair & 0x007F007Fu;
+        const u32 nan = ((magnitude + 0x00010001u) >> 7) & 0x00010001u;
+        return O::scale(magnitude << (O::MANTISSA - 3), FACTOR * 0x00010001u) |
+               (((pair & 0x00800080u) << 8) & ~(nan * 0x8000u)) | nan * QUIET_NAN;
+    }
+    // Register i: slots i (low half) and 4 + i, byte i of `low` and `high`.
+    template <class O, class P, class Src = GlobalPoints>
+    __device__ static __forceinline__ void decode(const typename P::Raw &raw, int step, u32 (&a)[4]) {
+        u32 low, high;
+        SlotsOf<P, Src>::read(raw, step, low, high);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            a[i] = operands<O>(prmt(low, high, (u32)i | ((u32)(4 + i) << 8)));
+    }
+};
+
+// value = scale * C's value of `code` - bias (the registry's decode
+// recipe): an offset code's value is its exact integer difference
+// (`OffsetCode`), times the scale; a stored bias is subtracted exactly.
+template <class C, bool BIAS> __device__ __forceinline__ float coded_value(u32 code, float scale, float bias) {
+    if constexpr (BIAS)
+        return seismic_fma_rn(scale, C::value(code), -bias);
+    else
+        return scale * C::value(code);
+}
+
+// Coefficients. A component reads, for a decoder value `w` (its base,
+// stride, `scales` and `supers` offsets and `supers_bytes`), a row's
+// coefficient of one group (`coefficient`), a superblock's packed fields of
+// rows g and g+8 (`block`) and one k-block's coefficients from them
+// (`coefficients`), and the GEMM's staged words of a superblock
+// (`SUPER_WORDS`, `super_word`, `word_kblock`, `staged_coefficient`). Scales
+// carry the codes' exponent CODE_EXPONENT; a bias is the value subtracted
+// (value = scale * code - bias).
+
+// Coalesced warp loader for an mma16 tile's `TileFactors` plane: one
+// superblock holds `16 * ROW_BYTES` contiguous bytes in
+// `[g = 0..7][row g (ROW_BYTES B), row g+8 (ROW_BYTES B)]` order.
+// Split into `fetch` (coalesced global loads ONLY — zero shuffles, so
+// double-buffered `load(next, sb + 1)` stays 100% asynchronous and overlaps
+// with `compute(current, sb)`) and `unpack` (warp shuffles at consume time,
+// once per superblock).
+template <int ROW_BYTES> struct TileFactors {
+    static_assert(ROW_BYTES >= 2 && ROW_BYTES % 2 == 0, "tile factors are whole half words per row");
+    static constexpr int ROW_WORDS = (ROW_BYTES + 3) / 4;
+    static constexpr int QUAD_WORDS = ROW_BYTES / 2;
+    static constexpr int TILE_WORDS = 4 * ROW_BYTES;
+    static constexpr int PASSES = (TILE_WORDS + 31) / 32;
+    static constexpr int RAW_WORDS = ROW_BYTES == 32 ? 4 : ROW_BYTES == 16 ? 2 : ROW_BYTES == 8 ? 1 : PASSES;
+
+    struct Raw {
+        u32 v[RAW_WORDS];
+    };
+
+    __device__ static __forceinline__ Raw fetch(const u8 *base, u32 lane) {
+        Raw raw;
+        if constexpr (ROW_BYTES == 32) {
+            const uint4 x = seismic_ld_nc_v4(base + 16 * lane);
+            raw.v[0] = x.x, raw.v[1] = x.y, raw.v[2] = x.z, raw.v[3] = x.w;
+        } else if constexpr (ROW_BYTES == 16) {
+            const uint2 x = seismic_ld_nc_v2(base + 8 * lane);
+            raw.v[0] = x.x, raw.v[1] = x.y;
+        } else if constexpr (ROW_BYTES == 8) {
+            raw.v[0] = seismic_ld_nc_u32(base + 4 * lane);
+        } else {
+#pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                const u32 idx = (u32)(32 * p) + lane;
+                raw.v[p] = idx < (u32)TILE_WORDS ? seismic_ld_nc_u32(base + 4 * idx) : 0u;
+            }
+        }
+        return raw;
+    }
+
+    __device__ static __forceinline__ void unpack(const Raw &raw, u32 lane, u32 (&out)[2][ROW_WORDS]) {
+        u32 q[QUAD_WORDS];
+        if constexpr (ROW_BYTES == 32) {
+            const u32 quad = lane & ~3u;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                q[4 * t + 0] = seismic_shfl_idx_u32(raw.v[0], quad + (u32)t);
+                q[4 * t + 1] = seismic_shfl_idx_u32(raw.v[1], quad + (u32)t);
+                q[4 * t + 2] = seismic_shfl_idx_u32(raw.v[2], quad + (u32)t);
+                q[4 * t + 3] = seismic_shfl_idx_u32(raw.v[3], quad + (u32)t);
+            }
+        } else if constexpr (ROW_BYTES == 16) {
+            const u32 quad = lane & ~3u;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                q[2 * t + 0] = seismic_shfl_idx_u32(raw.v[0], quad + (u32)t);
+                q[2 * t + 1] = seismic_shfl_idx_u32(raw.v[1], quad + (u32)t);
+            }
+        } else if constexpr (ROW_BYTES == 8) {
+            const u32 quad = lane & ~3u;
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+                q[t] = seismic_shfl_idx_u32(raw.v[0], quad + (u32)t);
+        } else {
+            const u32 g = lane / 4;
+#pragma unroll
+            for (int i = 0; i < QUAD_WORDS; ++i) {
+                const u32 idx = g * (u32)QUAD_WORDS + (u32)i;
+                const u32 src = idx & 31u;
+                const u32 pass = idx >> 5;
+                u32 val = 0u;
+#pragma unroll
+                for (int p = 0; p < PASSES; ++p) {
+                    const u32 s = seismic_shfl_idx_u32(raw.v[p], src);
+                    if (pass == (u32)p)
+                        val = s;
+                }
+                q[i] = val;
+            }
+        }
+        if constexpr (ROW_BYTES % 4 == 0) {
+#pragma unroll
+            for (int w = 0; w < ROW_WORDS; ++w) {
+                out[0][w] = q[w];
+                out[1][w] = q[ROW_WORDS + w];
+            }
+        } else {
+#pragma unroll
+            for (int w = 0; w < ROW_WORDS - 1; ++w) {
+                out[0][w] = q[w];
+                out[1][w] = __funnelshift_r(q[ROW_WORDS - 1 + w], q[ROW_WORDS + w], 16);
+            }
+            out[0][ROW_WORDS - 1] = q[ROW_WORDS - 1] & 0xFFFFu;
+            out[1][ROW_WORDS - 1] = q[QUAD_WORDS - 1] >> 16;
+        }
+    }
+};
+
+// Direct coefficients: a scale S (with BIAS a bias after it) per GROUP
+// codes, rows holding whole storage groups of STORAGE codes. A 64-code
+// k-block holds GROUPS whole groups, or lies in one group of whole k-blocks
+// (GROUPS 1). WHOLE when rows hold whole superblocks.
+template <class S, int GROUP_, bool BIAS_, int STORAGE, int CODE_EXPONENT> struct Direct {
+    static constexpr int GROUP = GROUP_;
+    // Codes of a superblock, the GEMV's and GEMM's unit of coefficients,
+    // and its k-blocks.
+    static constexpr int SUPER = 256;
+    static constexpr int KBLOCKS = SUPER / 64;
+    static_assert(SUPER % GROUP == 0, "a superblock holds whole groups (and a k-block whole groups or one's share)");
+    static constexpr int GROUPS = GROUP <= 64 ? 64 / GROUP : 1;
+    static constexpr bool BIAS = BIAS_;
+    static constexpr bool WHOLE = STORAGE % SUPER == 0;
+    // Whether group scales decode directly into packed 16-bit MMA operands
+    // (`OpBF16` / `OpF16`) in registers without F32 `COEF_AREA` staging.
+    static constexpr bool DIRECT_OPERAND_SCALE =
+        Same<S, UE4M3Scale>::value && GROUP_ == 16 && !BIAS_ && CODE_EXPONENT == -1;
+    template <class O, int SHIFT = 0>
+    __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
+        static_assert(DIRECT_OPERAND_SCALE, "direct operand scale requires UE4M3 group-16 scales");
+        return UE4M3Scale::template decode_pair<O, CODE_EXPONENT + SHIFT>(words[kblock % KBLOCKS] >> (16 * half));
+    }
+    // The group (of a row's, or of a superblock's from its k-block q) of
+    // group `group` of k-block `kblock`.
+    template <class T> __host__ __device__ static constexpr T group_of(T kblock, int group) {
+        if constexpr (GROUP <= 64)
+            return kblock * GROUPS + (T)group;
+        else
+            return kblock / (GROUP / 64);
+    }
+    // Bytes of a group's coefficients, and of a full superblock's per row.
+    static_assert(!BIAS || STORAGE == GROUP, "a group's bias follows its scale");
+    static constexpr int GROUP_BYTES = S::BYTES * (BIAS ? 2 : 1);
+    static constexpr int BLOCK_BYTES = SUPER / GROUP * GROUP_BYTES;
+    static_assert(BLOCK_BYTES == 2 || BLOCK_BYTES == 4 || BLOCK_BYTES == 8 || BLOCK_BYTES % 16 == 0,
+                  "a superblock's coefficients are 2, 4, 8 or whole 16 bytes");
+    static constexpr int BLOCK_WORDS = (BLOCK_BYTES + 3) / 4;
+    // Bytes per row held by superblock `sb` in `TileFactors` (`BLOCK_BYTES`
+    // for every full superblock, smaller only for a partial last superblock
+    // when `!WHOLE`).
+    __device__ static __forceinline__ u32 sb_row_bytes(u64 supers_bytes, u64 sb) {
+        if constexpr (WHOLE)
+            return (u32)BLOCK_BYTES;
+        const u64 rem = supers_bytes - sb * BLOCK_BYTES;
+        return rem < (u64)BLOCK_BYTES ? (u32)rem : (u32)BLOCK_BYTES;
+    }
+    template <class W> __device__ static __forceinline__ const u8 *sb_base(const W &w, u64 tile, u64 sb) {
+        return w.base + tile * 16 * w.stride + w.supers * 16 + sb * 16 * BLOCK_BYTES;
+    }
+    // Byte offset of group g's scale within a superblock; its bias follows it.
+    __host__ __device__ static constexpr u64 scale_offset(u64 g) { return g * GROUP_BYTES; }
+    // Group `g` of a row's (or superblock's) factors at `supers` (also called by `rows16.cuh`).
+    __device__ static __forceinline__ void at(const u8 *, const u8 *supers, u64 g, float &scale, float &bias) {
+        scale = DecodeScaled<S>::template read<CODE_EXPONENT>(supers + scale_offset(g));
+        bias = BIAS ? -S::read(supers + scale_offset(g) + S::BYTES) : 0.0f;
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficient(const W &w, u64 row, u64 kblock, int group, float &scale,
+                                                       float &bias) {
+        const u64 sb = kblock / KBLOCKS;
+        const u32 rb = sb_row_bytes(w.supers_bytes, sb);
+        const u8 *row_sb = sb_base(w, row / 16, sb) + record_factor_place((u32)(row % 16)) * (u64)rb;
+        at(nullptr, row_sb, group_of(kblock % KBLOCKS, group), scale, bias);
+    }
+    // The scale (and bias) at byte `at` of a superblock's coefficient
+    // words, and group g of them (its first group's at byte 0).
+    __device__ static __forceinline__ void decode_at(const u32 *words, u64 at, float &scale, float &bias) {
+        scale = DecodeScaled<S>::template decode<CODE_EXPONENT>(words[at / 4] >> (8 * (at % 4)));
+        if constexpr (BIAS) {
+            const u64 b = at + S::BYTES;
+            bias = -S::decode(words[b / 4] >> (8 * (b % 4)));
+        } else {
+            bias = 0.0f;
+        }
+    }
+    __device__ static __forceinline__ void decode(const u32 *words, int g, float &scale, float &bias) {
+        decode_at(words, scale_offset((u64)g), scale, bias);
+    }
+    // The coefficient words of one superblock of rows g, g+8.
+    struct Block {
+        u32 words[2][BLOCK_WORDS];
+    };
+    __device__ static __forceinline__ void load_row(const u8 *fields, u32 rb, u32 (&words)[BLOCK_WORDS]) {
+        if constexpr (BLOCK_BYTES == 2) {
+            words[0] = *reinterpret_cast<const u16 *>(fields);
+        } else if constexpr (BLOCK_BYTES == 4) {
+            words[0] = rb == 4u ? seismic_ld_nc_u32(fields) : (u32)*reinterpret_cast<const u16 *>(fields);
+        } else if constexpr (WHOLE) {
+#pragma unroll
+            for (int w = 0; w < BLOCK_WORDS; ++w)
+                words[w] = seismic_ld_nc_u32(fields + 4 * w);
+        } else {
+            if (rb == (u32)BLOCK_BYTES) {
+                if constexpr (BLOCK_BYTES == 8) {
+                    const uint2 v = seismic_ld_nc_v2(fields);
+                    words[0] = v.x;
+                    words[1] = v.y;
+                } else {
+#pragma unroll
+                    for (int c = 0; c < BLOCK_BYTES / 16; ++c) {
+                        const uint4 v = seismic_ld_nc_v4(fields + 16 * c);
+                        words[4 * c] = v.x, words[4 * c + 1] = v.y, words[4 * c + 2] = v.z, words[4 * c + 3] = v.w;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int w = 0; w < BLOCK_WORDS; ++w)
+                    words[w] = 0u;
+#pragma unroll
+                for (int h = 0; h < BLOCK_BYTES / 2; ++h)
+                    if ((u32)(2 * h) < rb)
+                        words[h / 2] |= (u32)reinterpret_cast<const u16 *>(fields)[h] << (16 * (h % 2));
+            }
+        }
+    }
+    typedef typename TileFactors<BLOCK_BYTES>::Raw SuperBlock;
+    template <class W>
+    __device__ static __forceinline__ SuperBlock block(const W &w, u64 tile, u64 superblock, u32 lane) {
+        const u32 rb = sb_row_bytes(w.supers_bytes, superblock);
+        if (WHOLE || rb == (u32)BLOCK_BYTES)
+            return TileFactors<BLOCK_BYTES>::fetch(sb_base(w, tile, superblock), lane);
+        return SuperBlock{};
+    }
+    template <class W>
+    __device__ static __forceinline__ Block unpack_block(const W &w, const SuperBlock &raw, u64 tile, u64 superblock,
+                                                         u32 lane) {
+        Block blk;
+        const u32 rb = sb_row_bytes(w.supers_bytes, superblock);
+        if (WHOLE || rb == (u32)BLOCK_BYTES) {
+            TileFactors<BLOCK_BYTES>::unpack(raw, lane, blk.words);
+        } else {
+            const u8 *base = sb_base(w, tile, superblock);
+            const u32 g = lane / 4;
+            load_row(base + (2u * g) * rb, rb, blk.words[0]);
+            load_row(base + (2u * g + 1u) * rb, rb, blk.words[1]);
+        }
+        return blk;
+    }
+    template <class W> __device__ static __forceinline__ Block block_rows(const W &w, u64 a, u64 b, u64 superblock) {
+        Block blk;
+        const u32 rb = sb_row_bytes(w.supers_bytes, superblock);
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const u64 row = r == 0 ? a : b;
+            load_row(sb_base(w, row / 16, superblock) + record_factor_place((u32)(row % 16)) * (u64)rb, rb,
+                     blk.words[r]);
+        }
+        return blk;
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficients(const W &, const Block &block, int q, Coefficients<GROUPS> &c) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if constexpr (GROUPS == 4 && !BIAS && S::BYTES == 1) {
+                // A k-block's four one-byte scales are one word.
+                Decode4<S>::template get<CODE_EXPONENT>(block.words[r][q], c.scale[r]);
+#pragma unroll
+                for (int group = 0; group < 4; ++group)
+                    c.bias[r][group] = 0.0f;
+            } else {
+#pragma unroll
+                for (int group = 0; group < GROUPS; ++group)
+                    decode(block.words[r], group_of(q, group), c.scale[r][group], c.bias[r][group]);
+            }
+        }
+    }
+    // GEMM staging: the superblock's aligned 4-byte coefficient words in
+    // `TileFactors`. A word's first k-block is that of the first group whose
+    // scale or bias it holds.
+    static constexpr int SUPER_WORDS = BLOCK_WORDS;
+    template <class W> __device__ static __forceinline__ const u8 *super_word(const W &w, u64 row, u64 superblock, int word) {
+        const u32 rb = sb_row_bytes(w.supers_bytes, superblock);
+        const u32 off = (record_factor_place((u32)(row % 16)) * rb) & ~3u;
+        return sb_base(w, row / 16, superblock) + off + 4 * word;
+    }
+    __host__ __device__ static constexpr int word_kblock(int word) {
+        return (int)((u64)(4 * word) / GROUP_BYTES * GROUP / 64);
+    }
+    template <class W>
+    __device__ static __forceinline__ void staged_coefficient(const W &w, const u32 *words, u32 r, u64 kblock,
+                                                              int group, float &scale, float &bias) {
+        const u32 rb = sb_row_bytes(w.supers_bytes, kblock / KBLOCKS);
+        const u32 phase = (record_factor_place(r) * rb) & 3u;
+        decode_at(words, phase + scale_offset(group_of(kblock % KBLOCKS, group)), scale, bias);
+    }
+};
+
+// A hierarchical group's bias term (`registry::LocalBias`): none, a minimum
+// code under the minimum factor, subtracted (SIGN < 0) or added
+// (`MinimumBias`), or a signed bias of 2^EXPONENT times the group's scale,
+// signed by the top bit of its carried local code past its SCALE_BITS-bit
+// scale code (`SignedBias`).
+struct NoBias {
+    __host__ __device__ static constexpr bool minimum() { return false; }
+    __host__ __device__ static constexpr bool signed_bias() { return false; }
+};
+template <int SIGN> struct MinimumBias {
+    __host__ __device__ static constexpr bool minimum() { return true; }
+    __host__ __device__ static constexpr bool signed_bias() { return false; }
+    __host__ __device__ static constexpr bool subtracted() { return SIGN < 0; }
+};
+template <int EXPONENT, u32 SCALE_BITS> struct SignedBias {
+    __host__ __device__ static constexpr bool minimum() { return false; }
+    __host__ __device__ static constexpr bool signed_bias() { return true; }
+    __host__ __device__ static constexpr int exponent() { return EXPONENT; }
+    __host__ __device__ static constexpr u32 scale_bits() { return SCALE_BITS; }
+};
+
+// Hierarchical coefficients: per GROUP codes a LOCAL_BITS-bit scale code
+// (and with a minimum bias B a minimum code after it), interpreted by L,
+// under a factor FS (and a minimum factor) per FACTOR_GROUP codes: scale =
+// factor 2^(EXPONENT + CODE_EXPONENT) L(scale code) and value = scale code -
+// bias with bias = -(+-minimum factor 2^EXPONENT L(minimum code)). With a
+// signed bias B the scale code is the local code's low B::scale_bits() bits:
+// scale = factor 2^(EXPONENT + CODE_EXPONENT) L(scale code), and the bias
+// adds factor 2^(EXPONENT + B::exponent()) (+-L(scale code)), - where the
+// code's top bit is set. A factor group's factors are a half word or a word
+// of the supers plane, and it is the storage group (`Repr::storage_group`),
+// so rows hold whole ones. The GEMV and GEMM take coefficients a superblock
+// of 256 codes at a time (`block`, `super_word`), each from one factor
+// group, so they require factor groups of 256 codes. Where the codes are is
+// the component: the scales plane (`Hier`) or carried in grid entries
+// (`CarriedHier`, the only codes with a signed bias); `HierFactors` is what
+// both share.
+template <class FS, int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, class L, int GROUP_, int FACTOR_GROUP, class B>
+struct HierFactors {
+    typedef L local;
+    static constexpr int GROUP = GROUP_;
+    static constexpr int GROUPS = 64 / GROUP;
+    // Codes of a factor group (`_COEFF_FACTOR_GROUP`), and its k-blocks.
+    __host__ __device__ static constexpr int factor_group() { return FACTOR_GROUP; }
+    static_assert(FACTOR_GROUP == 256, "the GEMV's and GEMM's superblock of 256 codes is one factor group");
+    static constexpr int KBLOCKS = FACTOR_GROUP / 64;
+    static constexpr bool BIAS = B::minimum() || B::signed_bias();
+    static constexpr bool WHOLE = true;
+    // Bits of a group's codes.
+    static constexpr u32 WIDTH = LOCAL_BITS * (B::minimum() ? 2 : 1);
+    // Bytes of a superblock's factors, and of the aligned word holding them.
+    static constexpr int FACTOR_BYTES = FS::BYTES * (B::minimum() ? 2 : 1);
+    static_assert(FACTOR_BYTES == 2 || FACTOR_BYTES == 4, "a superblock's factors are a half word or a word");
+    // The superblock's factors from the bits of their word: (scale factor
+    // 2^(EXPONENT + CODE_EXPONENT), the factor of the bias as subtracted:
+    // the minimum factor 2^EXPONENT, negated where it is added, or the
+    // signed bias's factor 2^(EXPONENT + B::exponent())).
+    __device__ static __forceinline__ float2 factors(u32 bits) {
+        const float factor = FS::decode(bits) * power2<EXPONENT + CODE_EXPONENT>();
+        if constexpr (B::signed_bias())
+            return make_float2(factor, FS::decode(bits) * power2<EXPONENT + B::exponent()>());
+        else if constexpr (B::minimum()) {
+            const float minimum = FS::decode(bits >> (8 * FS::BYTES)) * power2<EXPONENT>();
+            return make_float2(factor, B::subtracted() ? minimum : -minimum);
+        } else
+            return make_float2(factor, 0.0f);
+    }
+    // The word holding superblock sb's factors in the supers plane at
+    // `supers`, its factors shifted to bit 0.
+    __device__ static __forceinline__ u32 factor_word(const u8 *supers, u64 sb) {
+        const u64 at = sb * FACTOR_BYTES;
+        if constexpr (FACTOR_BYTES == 4)
+            return seismic_ld_nc_u32(supers + at);
+        else
+            return *reinterpret_cast<const u16 *>(supers + at);
+    }
+    // Group j (of a superblock's) from its codes `fields` (group j's at bit
+    // `WIDTH` j) under `factor`.
+    template <int N>
+    __device__ static __forceinline__ void form(const u32 (&fields)[N], int j, float2 factor, float &scale, float &bias) {
+        const u32 bit = (u32)j * WIDTH;
+        if constexpr (B::signed_bias()) {
+            const u32 code = bits_of<LOCAL_BITS>(fields, bit);
+            const float magnitude = L::value(code & ((1u << B::scale_bits()) - 1u));
+            scale = factor.x * magnitude;
+            const float term = factor.y * magnitude;
+            bias = (code >> B::scale_bits()) & 1u ? term : -term;
+            return;
+        }
+        scale = factor.x * L::value(bits_of<LOCAL_BITS>(fields, bit));
+        bias = B::minimum() ? factor.y * L::value(bits_of<LOCAL_BITS>(fields, bit + LOCAL_BITS)) : 0.0f;
+    }
+};
+
+// Hierarchical coefficients whose codes are carried in grid entries: bit j
+// of a group's code at entry bit CARRIED of its entry j (no minimum; a
+// signed bias or none, B).
+template <class FS, int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, class L, int GROUP, int FACTOR_GROUP, u32 CARRIED_,
+          class B>
+struct CarriedHier : HierFactors<FS, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP, FACTOR_GROUP, B> {
+    static constexpr u32 CARRIED = CARRIED_;
+};
+template <class K> struct IsCarried {
+    static constexpr bool value = false;
+};
+template <class FS, int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, class L, int GROUP, int FACTOR_GROUP, u32 CARRIED,
+          class B>
+struct IsCarried<CarriedHier<FS, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP, FACTOR_GROUP, CARRIED, B>> {
+    static constexpr bool value = true;
+};
+
+// Hierarchical coefficients whose codes are in the scales plane: a
+// superblock's are `field_bytes()` whole half words, one superblock's after
+// another's, held in WORDS words (a superblock's fields of whole words are
+// those words; others start at byte `phase` of the aligned word holding
+// their first).
+// (No minimum or a minimum, B: a scales plane's codes sign no bias.)
+template <class FS, int EXPONENT, int CODE_EXPONENT, u32 LOCAL_BITS, class L, int GROUP_, int FACTOR_GROUP, class B>
+struct Hier : HierFactors<FS, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP_, FACTOR_GROUP, B> {
+    typedef HierFactors<FS, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, GROUP_, FACTOR_GROUP, B> F;
+    using F::FACTOR_BYTES;
+    using F::KBLOCKS;
+    using F::GROUP;
+    using F::GROUPS;
+    using F::WIDTH;
+    using F::factor_word;
+    using F::factors;
+    static_assert(FACTOR_GROUP / GROUP * WIDTH % 16 == 0, "a factor group's fields fill whole half words");
+    __host__ __device__ static constexpr u64 field_bytes() { return FACTOR_GROUP / GROUP * WIDTH / 8; }
+    static constexpr int ROW_FACTOR_BYTES = (int)field_bytes() + FACTOR_BYTES;
+    static_assert(FACTOR_BYTES == 2 || field_bytes() % 4 == 0, "a 4-byte super factor starts on a word boundary");
+    static constexpr int WORDS = (int)((field_bytes() + 3) / 4);
+    static constexpr int SUPER_WORDS = (ROW_FACTOR_BYTES + 3) / 4;
+    template <class W> __device__ static __forceinline__ const u8 *sb_base(const W &w, u64 tile, u64 sb) {
+        return w.base + tile * 16 * w.stride + w.supers * 16 + sb * 16 * ROW_FACTOR_BYTES;
+    }
+    // Group `g` of a row's (or superblock's) local codes at `scales` and super
+    // factors at `supers` (also called by `rows16.cuh`).
+    __device__ static __forceinline__ void at(const u8 *scales, const u8 *supers, u64 g, float &scale, float &bias) {
+        const u64 bit = g * WIDTH;
+        const u32 shift = (u32)(bit % 8);
+        const u8 *field = scales + bit / 8;
+        const u32 window = (u32)field[0] | (shift + WIDTH > 8 ? (u32)field[1] << 8 : 0u)
+                           | (shift + WIDTH > 16 ? (u32)field[2] << 16 : 0u)
+                           | (shift + WIDTH > 24 ? (u32)field[3] << 24 : 0u);
+        const u32 codes[1] = {window >> shift};
+        F::template form<1>(codes, 0, factors(factor_word(supers, g / (FACTOR_GROUP / GROUP))), scale, bias);
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficient(const W &w, u64 row, u64 kblock, int group, float &scale,
+                                                       float &bias) {
+        const u64 sb = kblock / KBLOCKS;
+        const u8 *p = sb_base(w, row / 16, sb) + record_factor_place((u32)(row % 16)) * ROW_FACTOR_BYTES;
+        at(p, p + field_bytes(), (kblock % KBLOCKS) * GROUPS + (u64)group, scale, bias);
+    }
+    // A superblock's factors as a Block holds them: a single factor decoded
+    // once (in the one register its word takes), two as their word, decoded
+    // per k-block (decoded, they would take two).
+    struct FactorWord {
+        u32 word;
+        __device__ __forceinline__ float2 get() const { return factors(word); }
+    };
+    struct Factor {
+        float2 value;
+        __device__ __forceinline__ float2 get() const { return value; }
+    };
+    typedef typename Select<B::minimum(), FactorWord, Factor>::type Held;
+    __device__ static __forceinline__ Held hold(u32 word) {
+        if constexpr (B::minimum())
+            return Held{word};
+        else
+            return Held{factors(word)};
+    }
+    // A superblock's codes and factors of rows g and g+8.
+    struct Block {
+        u32 fields[2][WORDS];
+        Held factors[2];
+    };
+    typedef typename TileFactors<ROW_FACTOR_BYTES>::Raw SuperBlock;
+    template <class W>
+    __device__ static __forceinline__ SuperBlock block(const W &w, u64 tile, u64 superblock, u32 lane) {
+        return TileFactors<ROW_FACTOR_BYTES>::fetch(sb_base(w, tile, superblock), lane);
+    }
+    template <class W>
+    __device__ static __forceinline__ Block unpack_block(const W &, const SuperBlock &raw_sb, u64, u64, u32 lane) {
+        u32 raw[2][SUPER_WORDS];
+        TileFactors<ROW_FACTOR_BYTES>::unpack(raw_sb, lane, raw);
+        Block blk;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+            for (int i = 0; i < WORDS; ++i)
+                blk.fields[r][i] = raw[r][i];
+            const u32 fword = raw[r][field_bytes() / 4] >> (8 * (field_bytes() % 4));
+            blk.factors[r] = hold(fword);
+        }
+        return blk;
+    }
+    template <class W> __device__ static __forceinline__ Block block_rows(const W &w, u64 a, u64 b, u64 superblock) {
+        Block blk;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const u64 row = r == 0 ? a : b;
+            const u8 *p = sb_base(w, row / 16, superblock) + record_factor_place((u32)(row % 16)) * ROW_FACTOR_BYTES;
+            if constexpr (ROW_FACTOR_BYTES % 4 != 0 || field_bytes() % 4 != 0) {
+#pragma unroll
+                for (int i = 0; i < WORDS; ++i)
+                    blk.fields[r][i] = 0u;
+#pragma unroll
+                for (int h = 0; h < (int)field_bytes() / 2; ++h)
+                    blk.fields[r][h / 2] |= (u32)reinterpret_cast<const u16 *>(p)[h] << (16 * (h % 2));
+            } else if constexpr (WORDS == 4) {
+                const uint4 v = seismic_ld_nc_v4(p);
+                blk.fields[r][0] = v.x, blk.fields[r][1] = v.y, blk.fields[r][2] = v.z, blk.fields[r][3] = v.w;
+            } else {
+#pragma unroll
+                for (int i = 0; i < WORDS; ++i)
+                    blk.fields[r][i] = seismic_ld_nc_u32(p + 4 * i);
+            }
+            blk.factors[r] = hold(factor_word(p + field_bytes(), 0));
+        }
+        return blk;
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficients(const W &, const Block &block, int q, Coefficients<GROUPS> &c) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float2 factor = block.factors[r].get();
+#pragma unroll
+            for (int group = 0; group < GROUPS; ++group)
+                F::template form<WORDS>(block.fields[r], q * GROUPS + group, factor, c.scale[r][group], c.bias[r][group]);
+        }
+    }
+    // GEMM staging: the superblock's aligned 4-byte factor words in `TileFactors`.
+    template <class W> __device__ static __forceinline__ const u8 *super_word(const W &w, u64 row, u64 superblock, int word) {
+        const u32 off = (record_factor_place((u32)(row % 16)) * ROW_FACTOR_BYTES) & ~3u;
+        return sb_base(w, row / 16, superblock) + off + 4 * word;
+    }
+    __host__ __device__ static constexpr int word_kblock(int) { return 0; }
+    // Group `group` of k-block `kblock` of a staged record's words: its
+    // codes, and the bits of its superblock's factors from bit 0.
+    __device__ static __forceinline__ u32 staged_codes(const u32 *words, u32 r, u64 kblock, int group, u32 &factor) {
+        const u32 phase = (ROW_FACTOR_BYTES % 4 != 0 && r >= 8u) ? 2u : 0u;
+        const u32 fbyte = phase + (u32)field_bytes();
+        factor = words[fbyte / 4] >> (8 * (fbyte % 4));
+        const u32 bit = 8u * phase + (u32)((kblock % KBLOCKS) * GROUPS + group) * WIDTH;
+        const u32 *at = words + bit / 32;
+        u32 two[2] = {at[0], 0u};
+        if constexpr (32 % WIDTH != 0 || ROW_FACTOR_BYTES % 4 != 0)
+            two[1] = bit / 32 + 1 < (u32)SUPER_WORDS ? at[1] : 0u;
+        return bits_of<WIDTH>(two, bit % 32);
+    }
+    template <class W>
+    __device__ static __forceinline__ void staged_coefficient(const W &, const u32 *words, u32 r, u64 kblock, int group,
+                                                              float &scale, float &bias) {
+        u32 factor;
+        const u32 codes[1] = {staged_codes(words, r, kblock, group, factor)};
+        F::template form<1>(codes, 0, factors(factor), scale, bias);
+    }
+    // Group `group` of k-block `kblock` of a staged record's words, for its
+    // local code multiplied into its codes (`s8_times`) times SIGN (1 or
+    // -1): that product's multiplier, and the superblock's factor times
+    // SIGN. Local codes without a bias.
+    template <int SIGN>
+    __device__ static __forceinline__ void staged_local(const u32 *words, u32 r, u64 kblock, int group, float &factor,
+                                                        u32 &multiplier) {
+        static_assert(!F::BIAS, "a local code multiplies the codes of groups without a bias");
+        u32 bits;
+        const u32 code = staged_codes(words, r, kblock, group, bits);
+        factor = (float)SIGN * factors(bits).x;
+        multiplier = (u32)(SIGN * L::integer(code)) & 0xFFu;
+    }
+};
+
+// The GEMV order of code planes P under coefficient groups of GROUP values
+// (`P::Order<GROUP>`, such as grid entries' entry order), where P has one.
+template <class P, int GROUP, class = void> struct OrderOf {
+    typedef None type;
+};
+template <class P, int GROUP> struct OrderOf<P, GROUP, decltype((void)sizeof(typename P::template Order<GROUP>))> {
+    typedef typename P::template Order<GROUP> type;
+};
+
+// Carried coefficients of grid code planes in the high plane (below).
+template <class K, class P> struct CarriedPlanes;
+
+// The GEMM's staged coefficient of k-block `kblock`, group `group`: from
+// a record's words alone, or (`CarriedPlanes`) with row r's staged codes of
+// the k-block.
+template <class K> struct StagedCoefficient {
+    template <class W>
+    __device__ static __forceinline__ void of(const W &w, const u32 *words, const u8 *, u32 r, u64 kblock, int group,
+                                              float &scale, float &bias) {
+        K::staged_coefficient(w, words, r, kblock, group, scale, bias);
+    }
+};
+template <class K, class P> struct StagedCoefficient<CarriedPlanes<K, P>> {
+    template <class W>
+    __device__ static __forceinline__ void of(const W &, const u32 *words, const u8 *codes, u32 r, u64 kblock,
+                                              int group, float &scale, float &bias) {
+        CarriedPlanes<K, P>::staged_coefficient(words, codes, r, kblock, group, scale, bias);
+    }
+};
+
+template <class K, class = void> struct DirectOperandScaleOf {
+    static constexpr bool value = false;
+};
+template <class K> struct DirectOperandScaleOf<K, decltype(void(K::DIRECT_OPERAND_SCALE))> {
+    static constexpr bool value = K::DIRECT_OPERAND_SCALE;
+};
+
+// A packed decoder of code planes P, interpretation C and coefficients K (see
+// the interface above); SCALED selects the scaled GEMM (projection.cuh
+// `gemm_tile_half`), OPERANDS that products take NVFP4 operand rows (the
+// registry's operand recipe, `_OPERANDS_NVFP4`: an element of any form of
+// E2M1 codes in 16-value groups under UE4M3 scales).
+// Biased coefficients take the fragment-order GEMV, whose operand sums fold
+// their biases: P's GEMV order (`OrderOf`) is for unbiased ones.
+template <class P, class C, class K, bool SCALED, int OPERAND_RECIPE_ = 0, int LOCAL = 0>
+struct Packed : Rows, Select<K::BIAS, None, typename OrderOf<P, K::GROUP>::type>::type {
+    typedef P planes;
+    static_assert(C::template READS<P::BITS>, "the interpretation reads codes of the planes' width (Linear: below "
+                                              "8 bits, Twos: 8, Table: 4, E4M3: 8)");
+    // The codes a coefficient covers within a k-block: its group, or the
+    // k-block where the group spans k-blocks.
+    static constexpr int GROUP = 64 / K::GROUPS;
+    static constexpr int GROUPS = K::GROUPS;
+    static constexpr bool BIAS = K::BIAS;
+    static constexpr bool DENSE = false;
+    static constexpr bool SCALED_GEMM = SCALED;
+    static constexpr int OPERAND_RECIPE = OPERAND_RECIPE_;
+    static constexpr bool NVFP4_OPERANDS = (OPERAND_RECIPE_ == 1 || OPERAND_RECIPE_ == 2);
+    static constexpr bool MXFP8_OPERANDS = (OPERAND_RECIPE_ == 3);
+    static constexpr bool DIRECT_OPERAND_SCALE = !SCALED && P::BITS == 4 && DirectOperandScaleOf<K>::value;
+    template <class O, int SHIFT = 0>
+    __device__ static __forceinline__ u32 staged_scale_pair(const u32 *words, u64 kblock, int half) {
+        return K::template staged_scale_pair<O, SHIFT>(words, kblock, half);
+    }
+    typedef typename P::Raw Raw;
+    typedef typename P::Super Super;
+    typedef typename K::Block Block;
+    typedef typename K::SuperBlock SuperBlock;
+
+    __device__ __forceinline__ Raw fetch(u64 tile, u64 kblock, u32 lane) const { return P::fetch(*this, tile, kblock, lane); }
+    __device__ __forceinline__ Super fetch_superblock(u64 tile, u64 superblock, u64 kblocks, u32 lane) const {
+        return P::fetch_superblock(*this, tile, superblock, kblocks, lane);
+    }
+    __device__ __forceinline__ Raw raw(const Super &super, int q, u32 lane) const { return P::raw(super, q, lane); }
+    // The INT8 GEMV's superblock (`projection::S8Superblock`): under grid
+    // planes of multi-byte entries each lane's own entries
+    // (`GridPlanes::LaneSuper`), else whole.
+    typedef typename LaneSuperOf<P, Super>::type S8Super;
+    __device__ __forceinline__ S8Super fetch_s8_superblock(u64 tile, u64 superblock, u64 kblocks, u32 lane) const {
+        if constexpr (!Same<S8Super, Super>::value)
+            return P::fetch_lane_superblock(*this, tile, superblock, lane);
+        else
+            return fetch_superblock(tile, superblock, kblocks, lane);
+    }
+    __device__ __forceinline__ auto s8_raw(const S8Super &super, int q, u32 lane) const {
+        if constexpr (!Same<S8Super, Super>::value)
+            return super.raw[q];
+        else
+            return raw(super, q, lane);
+    }
+    template <class O, class Src = GlobalPoints>
+    __device__ __forceinline__ void decode(const Raw &raw, int step, u32 (&a)[4]) const {
+        C::template decode<O, P, Src>(raw, step, a);
+    }
+    // The int8 MMA's registers of k-block half h: in entry order (ENTRIES,
+    // which only grid planes take: `GridPlanes::s8_half`), or the s8 words
+    // of steps 2h and 2h + 1 (the slot order of `S8Pair`), which every
+    // planes take. The GEMV reads grid planes in entry order (S8_ENTRIES),
+    // and the int8 GEMM in the order its rows were staged in, which follows
+    // S8_GEMM_ENTRIES. From a whole k-block (`Raw`), or in entry order the
+    // lane's own entries (`S8Super`).
+    static constexpr bool S8_ENTRIES = IsGridPlanes<P>::value;
+    static constexpr bool S8_GEMM_ENTRIES = s8_gemm_entries<P, GROUP>();
+    template <class Src = GlobalPoints, bool ENTRIES = S8_ENTRIES, class R>
+    __device__ __forceinline__ void s8_half(const R &raw, int h, u32 (&a)[4]) const {
+        static_assert(!ENTRIES || S8_ENTRIES, "only grid planes' int8 codes take entry order");
+        if constexpr (ENTRIES) {
+            static_assert(Same<C, Twos>::value, "grid planes' codes are their s8 bytes");
+            P::template s8_half<Src>(raw, h, a);
+        } else {
+            static_assert(Same<R, Raw>::value, "slot order reads whole k-blocks");
+            const S8Pair first = C::template s8<P>(raw, 2 * h), second = C::template s8<P>(raw, 2 * h + 1);
+            a[0] = first.row_g, a[1] = first.row_g8, a[2] = second.row_g, a[3] = second.row_g8;
+        }
+    }
+    __device__ __forceinline__ void coefficient(u64 row, u64 kblock, int group, float &scale, float &bias) const {
+        K::coefficient(*this, row, kblock, group, scale, bias);
+    }
+    __device__ __forceinline__ SuperBlock block(u64 tile, u64 superblock, u32 lane) const {
+        return K::block(*this, tile, superblock, lane);
+    }
+    __device__ __forceinline__ Block unpack_block(const SuperBlock &sb, u64 tile, u64 superblock, u32 lane) const {
+        return K::unpack_block(*this, sb, tile, superblock, lane);
+    }
+    __device__ __forceinline__ Raw fetch_rows(u64 a, u64 b, u64 kblock, u32 t) const {
+        if constexpr (NVFP4_OPERANDS) {
+            const Raw x = fetch(a / 16, kblock, row_lane(a, t));
+            const Raw y = fetch(b / 16, kblock, row_lane(b, t));
+            const u32 ua = row_half(a), ub = row_half(b);
+            Raw raw;
+            raw.low.x = ua ? x.low.y : x.low.x;
+            raw.low.y = ub ? y.low.y : y.low.x;
+            raw.low.z = ua ? x.low.w : x.low.z;
+            raw.low.w = ub ? y.low.w : y.low.z;
+            return raw;
+        } else {
+            return P::fetch_rows(*this, a, b, kblock, t);
+        }
+    }
+    __device__ __forceinline__ Block block_rows(u64 a, u64 b, u64 superblock) const {
+        return K::block_rows(*this, a, b, superblock);
+    }
+    static constexpr int SUPER_WORDS = K::SUPER_WORDS;
+    __device__ __forceinline__ const u8 *super_word(u64 row, u64 superblock, int word) const {
+        return K::super_word(*this, row, superblock, word);
+    }
+    __device__ static __forceinline__ int word_kblock(int word) { return K::word_kblock(word); }
+    __device__ __forceinline__ void staged_coefficient(const u32 *words, const u8 *codes, u32 r, u64 kblock,
+                                                       int group, float &scale, float &bias) const {
+        StagedCoefficient<K>::of(*this, words, codes, r, kblock, group, scale, bias);
+    }
+    __device__ __forceinline__ void coefficients(const Block &block, int q, Coefficients<GROUPS> &c) const {
+        K::coefficients(*this, block, q, c);
+    }
+    // The sign (1 or -1) with which the int8 GEMM multiplies a group's
+    // local code into its codes (`_FORM_INT8_LOCAL`), 0 where it does not,
+    // and a staged group's multiplier and factor (`Hier::staged_local`).
+    __host__ __device__ static constexpr int int8_local() { return LOCAL; }
+    // Its producer reads local codes of the scales plane only, as its
+    // declaration states (`producers::INT8_LOCAL`, `producers.decl`).
+    static_assert(LOCAL == 0 ||
+                      producers::INT8_LOCAL(0u, 0u, 0u, IsCarried<K>::value ? producers::CARRIED : producers::PLANE),
+                  "the int8 GEMM's local scale codes are read where a producer is declared");
+    __device__ static __forceinline__ void staged_local(const u32 *words, u32 r, u64 kblock, int group, float &factor,
+                                                        u32 &multiplier) {
+        K::template staged_local<LOCAL>(words, r, kblock, group, factor, multiplier);
+    }
+    __device__ __forceinline__ u32 code(const Raw &raw, int step, u32 slot) const { return P::code(raw, step, slot); }
+    __device__ static __forceinline__ float apply(u32 code, float scale, float bias) {
+        return coded_value<C, BIAS>(code, scale, bias);
+    }
+    static constexpr int CHUNKS = P::CHUNKS;
+    static constexpr int CHUNK_BYTES = P::CHUNK_BYTES;
+    __device__ __forceinline__ const u8 *chunk_source(u64 tile, u64 kblock, u32 chunk) const {
+        return P::chunk_source(*this, tile, kblock, chunk);
+    }
+    __device__ static __forceinline__ u32 fp4_step_word(const u8 *staged, u32 lane, int step) {
+        const u32 g = lane / 4, t = lane % 4;
+        const u32 half = (u32)(step / 2), sub = (u32)(step % 2);
+        const u32 lo_g = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 0) * 4 + t];
+        const u32 lo_g8 = staged[(4 * g + 2 * sub + 0) * 16 + (2 * half + 1) * 4 + t];
+        const u32 hi_g = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 0) * 4 + t];
+        const u32 hi_g8 = staged[(4 * g + 2 * sub + 1) * 16 + (2 * half + 1) * 4 + t];
+        return (lo_g & 0xFu) | ((lo_g8 & 0xFu) << 4) | ((hi_g & 0xFu) << 8) | ((hi_g8 & 0xFu) << 12) |
+               ((lo_g >> 4) << 16) | ((lo_g8 >> 4) << 20) | ((hi_g >> 4) << 24) | ((hi_g8 >> 4) << 28);
+    }
+    __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
+        if constexpr (NVFP4_OPERANDS) {
+            // Non-SM120 W4A16 prefill fallback: unpack native m16n8k64 SMEM
+            // chunks into m16n8k16 A-fragment slot order.
+            u32 words[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                words[s] = fp4_step_word(staged, lane, s);
+            Raw raw;
+            raw.low = make_uint4(words[0], words[1], words[2], words[3]);
+            return raw;
+        } else {
+            return P::from_shared(staged, lane);
+        }
+    }
+    __device__ static __forceinline__ uint2 fp4_half_words(const u8 *staged, u32 lane, int half) {
+        static_assert(NVFP4_OPERANDS && P::BITS == 4 && P::CHUNK_BYTES == 16,
+                      "FP4 half words read native m16n8k64 SMEM chunks");
+        return make_uint2(fp4_step_word(staged, lane, 2 * half), fp4_step_word(staged, lane, 2 * half + 1));
+    }
+    template <class O>
+    __device__ static __forceinline__ void decode_fp4_word(u32 word, u32 (&a)[4]) {
+        static_assert(NVFP4_OPERANDS && P::BITS == 4, "FP4 word decode is for NVFP4 weights");
+        C::template decode_word<O>(word, a);
+    }
+    // Decode one 16-col step (`half` in 0..1, `local` in 0..1) of a native
+    // m16n8k64 NVFP4 lane chunk for m16n8k16 GEMV: pairs nibbles (i, i+4)
+    // of row g (`wg`) and row g+8 (`wg8`) directly into 16-bit operands
+    // without warp shuffles.
+    template <class O>
+    __device__ __forceinline__ void decode_fp4_gemv(const Raw &raw, int half, int local, u32 (&a)[4]) const {
+        static_assert(NVFP4_OPERANDS && P::BITS == 4, "FP4 GEMV decode is for NVFP4 W4A4 weights");
+        constexpr int P_SHIFT = O::MANTISSA - 1;
+        constexpr u32 MAGNITUDE = (7u << P_SHIFT) * 0x00010001u;
+        const u32 wg = half == 0 ? raw.low.x : raw.low.z;
+        const u32 wg8 = half == 0 ? raw.low.y : raw.low.w;
+        auto pair = [&](u32 word, int i) -> u32 {
+            const u32 magnitude =
+                (P_SHIFT >= 4 * i ? word << (P_SHIFT - 4 * i) : word >> (4 * i - P_SHIFT)) & MAGNITUDE;
+            const u32 sign = (word << (12 - 4 * i)) & 0x80008000u;
+            return O::scale(magnitude | sign, O::BIAS_POWER * 0x00010001u);
+        };
+        const int i0 = 2 * local;
+        a[0] = pair(wg, i0);
+        a[1] = pair(wg8, i0);
+        a[2] = pair(wg, i0 + 1);
+        a[3] = pair(wg8, i0 + 1);
+    }
+    // The decoder with its tiles renumbered from `tile`: the start of tile
+    // `tile` becomes its start of tile 0, so a code chunk or coefficient word
+    // of tile 0 of the result, at any row within it, is that of tile `tile`.
+    __device__ __forceinline__ Packed at_tile(u64 tile) const {
+        Packed at = *this;
+        at.base = tile_base(tile);
+        return at;
+    }
+    // FP4 tensor operations over NVFP4 weights: the B fragments `b[h]` of a
+    // staged k-block's 8-row halves h of a tile (`PackedRowLayout::fp4_mma`:
+    // lane = 4g + t holds `[b[0][0], b[1][0], b[0][1], b[1][1]]` contiguously
+    // in its 16-byte chunk) and their UE4M3 scale words `sb[h]` (column g's
+    // four, the k-block's word of the row's staged record): `chunk` the tile's
+    // staged chunks (`from_shared`'s), `records` the staged records, RECORD
+    // bytes a row, of its rows from row0.
+    template <int RECORD>
+    __device__ static __forceinline__ void fp4_fragments(const u8 *chunk, const u8 *records, u32 row0, u64 kblock,
+                                                         u32 lane, u32 (&b)[2][2], u32 (&sb)[2]) {
+        static_assert(NVFP4_OPERANDS && P::BITS == 4 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 4,
+                      "FP4 fragments are NVFP4 weights' 4-bit codes under a UE4M3 scale word a k-block");
+        const u32 g = lane / 4;
+        // Native SM120 m16n8k64 B-fragment order (`PackedRowLayout::fp4_mma`):
+        // one bank-conflict-free 128-bit load per lane, zero warp shuffles,
+        // zero __byte_perm, zero SWAR repacking.
+        const uint4 v = *reinterpret_cast<const uint4 *>(chunk + lane * 16);
+        b[0][0] = v.x;
+        b[1][0] = v.y;
+        b[0][1] = v.z;
+        b[1][1] = v.w;
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            sb[h] = *reinterpret_cast<const u32 *>(records + (row0 + h * 8 + g) * RECORD + (kblock % 4) * 4);
+    }
+    // MXFP8 tensor operations over MXFP8 weights: the B fragments of one
+    // 32-value half `half` (0: k 0..31, 1: k 32..63) of a staged k-block for
+    // both 8-row halves `h_row` (0: rows g, 1: rows g + 8) in slot order
+    // (`slot_s8`, zero warp shuffles), and each 8-row half's two UE8M0 scale
+    // bytes packed in the low 16 bits of `sb[h_row]` (byte 0 = half 0, byte 1
+    // = half 1).
+    template <int RECORD>
+    __device__ __forceinline__ void mxfp8_scales(const u8 *records, u32 row0, u64 kblock, u32 lane,
+                                                 u32 (&sb)[2]) const {
+        static_assert(MXFP8_OPERANDS && P::BITS == 8 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 2,
+                      "MXFP8 scales are UE8M0 pairs per k-block");
+        const u32 g = lane / 4;
+        const u32 rb = K::sb_row_bytes(this->supers_bytes, kblock / 4);
+        const u64 q_off = (kblock % 4) * 2;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const u32 phase = (record_factor_place((u32)(h * 8 + g)) * rb) & 3u;
+            sb[h] = (u32)*reinterpret_cast<const u16 *>(records + (row0 + h * 8 + g) * RECORD + phase + q_off);
+        }
+    }
+    __device__ static __forceinline__ void mxfp8_half_fragments(const u8 *chunk, int half, u32 lane, u32 (&b)[2][2]) {
+        static_assert(MXFP8_OPERANDS && P::BITS == 8 && P::CHUNK_BYTES == 16 && SUPER_WORDS == 2,
+                      "MXFP8 fragments are MXFP8 weights' 8-bit E4M3 codes");
+        const uint4 v = *reinterpret_cast<const uint4 *>(chunk + lane * 32 + half * 16);
+        const S8Pair s0 = slot_s8(v.x, v.y);
+        const S8Pair s1 = slot_s8(v.z, v.w);
+        b[0][0] = s0.row_g;
+        b[0][1] = s1.row_g;
+        b[1][0] = s0.row_g8;
+        b[1][1] = s1.row_g8;
+    }
+};
+
+// The sign with which the int8 GEMM multiplies weights W's local codes into
+// their codes (`Packed::int8_local`), 0 for weights without one.
+template <class W> __host__ __device__ constexpr auto int8_local_of(int) -> decltype(W::int8_local()) {
+    return W::int8_local();
+}
+template <class W> __host__ __device__ constexpr int int8_local_of(long) { return 0; }
+
+} // namespace detail
+
+template <class W> __host__ __device__ constexpr int int8_local() { return detail::int8_local_of<W>(0); }
+
+// Whether products over weights W take NVFP4 operand rows.
+template <class W, class = void> struct nvfp4_operands {
+    static constexpr bool value = false;
+};
+template <class W> struct nvfp4_operands<W, decltype(void(W::NVFP4_OPERANDS))> {
+    static constexpr bool value = W::NVFP4_OPERANDS;
+};
+
+// Whether products over weights W take MXFP8 operand rows.
+template <class W, class = void> struct mxfp8_operands {
+    static constexpr bool value = false;
+};
+template <class W> struct mxfp8_operands<W, decltype(void(W::MXFP8_OPERANDS))> {
+    static constexpr bool value = W::MXFP8_OPERANDS;
+};
+
+namespace detail {
+
+// ---------------------------------------------------------------------------
+// Vector-coded weights (the registry's grid codes: iq2xs, iq3xxs, iq2xxs). An
+// entry of the grids plane codes eight values: grid indices name their
+// magnitudes (<seismic/tables.cuh>), and seven sign bits, completed by an
+// eighth of even parity, their signs. Entries cannot be split across fragment lanes, so a
+// tile's grids plane (iq2xs, iq3xxs; iq2xxs's `mma16` storage is records,
+// below) is [k-block][row][k-block bytes] (registry
+// `PackedRowLayout::code_bit`): lane (g, t) reads the k-block bytes of rows
+// g and g + 8 whole (the four lanes of a row share each load) and forms its
+// slots of step s from lanes 2t, 2t + 1 of entries 2s (k 2t, 2t + 1) and
+// 2s + 1 (k 2t + 8, 2t + 9). From the slots on every path is two's
+// complement 8-bit codes': the codes are s8 (magnitudes up to 62), exact
+// 16-bit operands and s8 fragments. Their coefficients are hierarchical
+// (`Hier`). Rows hold whole 256-value groups.
+
+// The eight lane sign bits of an entry's seven: the eighth makes the count
+// of set bits even.
+__device__ __forceinline__ u32 grid_signs(u32 signs) { return signs | ((__popc(signs) & 1u) << 7); }
+
+// Four sign bits as four 0x00 / 0xff bytes (bit i to byte i).
+__device__ __forceinline__ u32 sign_bytes(u32 bits) { return ((bits * 0x00204081u) & 0x01010101u) * 0xFFu; }
+
+// A grids plane's entries `Entries<BYTES>`: a row's k-block holds eight
+// BYTES-byte entries, WORDS words; entry e at bit 8 BYTES e
+// (`GridCodes::entry`). `read` is one entry at an address. One-byte entries
+// are the primary template (its members exist where it is read).
+template <int BYTES_> struct Entries {
+    static_assert(BYTES_ == 1, "grid entries are of one byte here, of two or three in their specializations");
+    static constexpr int BYTES = 1;
+    static constexpr int WORDS = 2;
+    __device__ static __forceinline__ u32 read(const u8 *at) { return *at; }
+    __device__ static __forceinline__ void load(const u8 *global, u32 (&w)[WORDS]) {
+        const uint2 v = seismic_ld_nc_na_v2(global);
+        w[0] = v.x, w[1] = v.y;
+    }
+    __device__ static __forceinline__ void load_shared(const u8 *shared, u32 (&w)[WORDS]) {
+        const uint2 v = *reinterpret_cast<const uint2 *>(shared);
+        w[0] = v.x, w[1] = v.y;
+    }
+};
+template <> struct Entries<2> {
+    static constexpr int BYTES = 2;
+    static constexpr int WORDS = 4;
+    __device__ static __forceinline__ u32 read(const u8 *at) { return *reinterpret_cast<const u16 *>(at); }
+    // Each entry from its own word (words t / 2 and 2 + t / 2).
+    __device__ static __forceinline__ void load_lane(const u8 *global, u32 t, u32 (&e)[2]) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            e[h] = (seismic_ld_nc_u32(global + 4 * (2 * h + t / 2)) >> (16 * (t % 2))) & 0xFFFFu;
+    }
+    __device__ static __forceinline__ void load(const u8 *global, u32 (&w)[WORDS]) {
+        const uint4 v = seismic_ld_nc_na_v4(global);
+        w[0] = v.x, w[1] = v.y, w[2] = v.z, w[3] = v.w;
+    }
+    __device__ static __forceinline__ void load_shared(const u8 *shared, u32 (&w)[WORDS]) {
+        const uint4 v = *reinterpret_cast<const uint4 *>(shared);
+        w[0] = v.x, w[1] = v.y, w[2] = v.z, w[3] = v.w;
+    }
+};
+template <> struct Entries<3> {
+    static constexpr int BYTES = 3;
+    static constexpr int WORDS = 6;
+    __device__ static __forceinline__ u32 read(const u8 *at) {
+        return (u32)at[0] | ((u32)at[1] << 8) | ((u32)at[2] << 16);
+    }
+    // Each entry's three bytes from the word holding its first and the word
+    // holding its last (the same word where it does not straddle, so no
+    // word past the k-block's is read).
+    __device__ static __forceinline__ void load_lane(const u8 *global, u32 t, u32 (&e)[2]) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const u32 first = 3 * (4 * h + t);
+            const u32 low = seismic_ld_nc_u32(global + 4 * (first / 4));
+            const u32 high = seismic_ld_nc_u32(global + 4 * ((first + 2) / 4));
+            e[h] = __funnelshift_r(low, high, 8 * (first % 4)) & 0xFFFFFFu;
+        }
+    }
+    __device__ static __forceinline__ void load(const u8 *global, u32 (&w)[WORDS]) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const uint2 v = seismic_ld_nc_na_v2(global + 8 * i);
+            w[2 * i] = v.x, w[2 * i + 1] = v.y;
+        }
+    }
+    __device__ static __forceinline__ void load_shared(const u8 *shared, u32 (&w)[WORDS]) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const uint2 v = reinterpret_cast<const uint2 *>(shared)[i];
+            w[2 * i] = v.x, w[2 * i + 1] = v.y;
+        }
+    }
+};
+
+// An entry's grid points (`grids::table<GRID>`, LANES values a point, its
+// first INDEX_BITS-bit index lowest), read from Src (`GlobalPoints`,
+// `BlockPoints`).
+template <u32 GRID, int INDEX_BITS, int LANES> struct Points;
+template <u32 GRID_, int INDEX_BITS> struct Points<GRID_, INDEX_BITS, 8> {
+    static constexpr int LANES = 8;
+    static constexpr u32 GRID = GRID_;
+    static constexpr u32 MASK = (1u << INDEX_BITS) - 1u;
+    // Lanes 2t, 2t + 1's magnitudes (bytes 0, 1).
+    template <class Src> __device__ static __forceinline__ u32 lanes(u32 entry, u32 t) {
+        return Src::template word<GRID>(2 * (entry & MASK) + t / 2) >> (16 * (t % 2));
+    }
+    // Lanes 4h .. 4h + 3's magnitudes (bytes 0..3).
+    template <class Src> __device__ static __forceinline__ u32 half(u32 entry, int h) {
+        return Src::template word<GRID>(2 * (entry & MASK) + (u32)h);
+    }
+    template <class Src> __device__ static __forceinline__ uint2 point(u32 entry) {
+        return Src::template pair<GRID>(entry & MASK);
+    }
+};
+template <u32 GRID_, int INDEX_BITS> struct Points<GRID_, INDEX_BITS, 4> {
+    static constexpr int LANES = 4;
+    static constexpr u32 GRID = GRID_;
+    static constexpr u32 MASK = (1u << INDEX_BITS) - 1u;
+    template <class Src> __device__ static __forceinline__ u32 lanes(u32 entry, u32 t) {
+        return Src::template word<GRID>((entry >> (INDEX_BITS * (t / 2))) & MASK) >> (16 * (t % 2));
+    }
+    template <class Src> __device__ static __forceinline__ u32 half(u32 entry, int h) {
+        return Src::template word<GRID>((entry >> (INDEX_BITS * h)) & MASK);
+    }
+    template <class Src> __device__ static __forceinline__ uint2 point(u32 entry) {
+        return make_uint2(Src::template word<GRID>(entry & MASK),
+                          Src::template word<GRID>((entry >> INDEX_BITS) & MASK));
+    }
+};
+
+// The lane signs of an entry under grid signs SIGNS (`GridSigns`) of BITS
+// sign bits (`_CODES_GRID_SIGN_BITS`), the entry's bits from its first sign
+// bit on: seven completed by an eighth of even parity, eight explicit, or
+// none (the points are signed).
+template <u32 SIGNS, u32 BITS> struct SignsOf;
+template <u32 BITS> struct SignsOf<SEISMIC_GRID_SIGNS_PARITY_PLUS7, BITS> {
+    __device__ static __forceinline__ u32 of(u32 bits) { return grid_signs(bits & ((1u << BITS) - 1u)); }
+};
+template <u32 BITS> struct SignsOf<SEISMIC_GRID_SIGNS_EXPLICIT8, BITS> {
+    __device__ static __forceinline__ u32 of(u32 bits) { return bits & ((1u << BITS) - 1u); }
+};
+template <u32 BITS> struct SignsOf<SEISMIC_GRID_SIGNS_NONE, BITS> {
+    __device__ static __forceinline__ u32 of(u32) { return 0u; }
+};
+
+// A grid code of entries E and points Pts under signs SIGNS from entry bit
+// SIGN_BIT, an entry's bits past its whole bytes HIGH (in a grid high
+// plane: `GridPlanes`) and with DELTA >= 0 a delta bit (entry bit
+// DELTA_BIT), its value 2^DELTA v + 1, or - 1 where the bit is set
+// (`GridCodes::values`); the bits are the registry's (`_CODES_GRID_SIGN_BIT`,
+// `_CODES_GRID_DELTA_BIT`). A row's k-block words are its entries' whole
+// bytes (E's words), then with HIGH their high bits, the eight entries' HIGH
+// bits each in one word (entry e at bit HIGH e).
+template <class E, class Pts, u32 SIGNS, int HIGH, int DELTA, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT>
+struct GridCodes {
+    typedef E entries;
+    typedef Pts points;
+    typedef SignsOf<SIGNS, SIGN_BITS> S;
+    static constexpr int WORDS = E::WORDS + (HIGH != 0 ? 1 : 0); // words of a row's k-block entries
+    __host__ __device__ static constexpr int high_bits() { return HIGH; }
+    // Whether an entry's values are its points' magnitudes under its signs
+    // alone (unsigned points and no delta).
+    __host__ __device__ static constexpr bool magnitudes() { return SIGNS != SEISMIC_GRID_SIGNS_NONE && DELTA < 0; }
+    __host__ __device__ static constexpr int delta_bit() { return (int)DELTA_BIT; }
+    // A row's k-block words: its entries' bytes at `global` (or `shared`)
+    // and, with HIGH, their high bits `high` (unread without).
+    __device__ static __forceinline__ void load(const u8 *global, u32 high, u32 (&w)[WORDS]) {
+        if constexpr (HIGH == 0) {
+            E::load(global, w);
+        } else {
+            u32 low[E::WORDS];
+            E::load(global, low);
+#pragma unroll
+            for (int i = 0; i < E::WORDS; ++i)
+                w[i] = low[i];
+            w[E::WORDS] = high;
+        }
+    }
+    __device__ static __forceinline__ void load_shared(const u8 *shared, u32 high, u32 (&w)[WORDS]) {
+        if constexpr (HIGH == 0) {
+            E::load_shared(shared, w);
+        } else {
+            u32 low[E::WORDS];
+            E::load_shared(shared, low);
+#pragma unroll
+            for (int i = 0; i < E::WORDS; ++i)
+                w[i] = low[i];
+            w[E::WORDS] = high;
+        }
+    }
+    __device__ static __forceinline__ u32 signs(u32 entry) { return S::of(entry >> SIGN_BIT); }
+    // Lane t's entries t and 4 + t of a row's k-block, read alone: their
+    // whole bytes at `global` (`E::load_lane`) and, with HIGH, their high
+    // bits from `high` (unread without).
+    __device__ static __forceinline__ void load_lane(const u8 *global, u32 high, u32 t, u32 (&e)[2]) {
+        E::load_lane(global, t, e);
+        if constexpr (HIGH != 0) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                e[h] |= ((high >> (HIGH * (4 * h + t))) & ((1u << HIGH) - 1u)) << (8 * E::BYTES);
+        }
+    }
+    // Entry e of a row's k-block words.
+    __device__ static __forceinline__ u32 entry(const u32 (&w)[WORDS], int e) {
+        if constexpr (HIGH == 0)
+            return bits_of<8 * E::BYTES>(w, 8 * E::BYTES * (u32)e);
+        else
+            return bits_of<8 * E::BYTES>(w, 8 * E::BYTES * (u32)e) |
+                   (((w[E::WORDS] >> (HIGH * (u32)e)) & ((1u << HIGH) - 1u)) << (8 * E::BYTES));
+    }
+    // Lanes 2t, 2t + 1 of entry e: their magnitudes (bytes 0, 1) and sign
+    // bits (bits 0, 1).
+    template <class Src> __device__ static __forceinline__ u32 lanes(const u32 (&w)[WORDS], int e, u32 t, u32 &signs_) {
+        const u32 entry = GridCodes::entry(w, e);
+        signs_ = signs(entry) >> (2 * t);
+        return Pts::template lanes<Src>(entry, t);
+    }
+    // Entry e whole: its eight magnitudes (lanes 0..3 in x) and eight signs.
+    template <class Src> __device__ static __forceinline__ uint2 point(const u32 (&w)[WORDS], int e, u32 &signs_) {
+        const u32 entry = GridCodes::entry(w, e);
+        signs_ = signs(entry);
+        return Pts::template point<Src>(entry);
+    }
+    // The values (s8 bytes) of `bytes`, lanes of an entry whose sign bits
+    // are `signs` (bit i lane byte i) and delta bit `delta`: signed, then
+    // 2^DELTA v + 1 or - 1 (no byte carries: v's low DELTA bits are clear).
+    __device__ static __forceinline__ u32 values(u32 bytes, u32 signs_, u32 delta) {
+        u32 v = bytes;
+        if constexpr (SIGNS != SEISMIC_GRID_SIGNS_NONE) {
+            const u32 negate = sign_bytes(signs_ & 15u);
+            v = __vsub4(v ^ negate, negate);
+        }
+        if constexpr (DELTA >= 0) {
+            constexpr u32 KEEP = ((0xFFu << DELTA) & 0xFFu) * 0x01010101u;
+            v = __vadd4((v << DELTA) & KEEP, delta ? 0xFFFFFFFFu : 0x01010101u);
+        }
+        return v;
+    }
+    // The values of lanes 2t, 2t + 1 of entry e (bytes 0, 1).
+    template <class Src> __device__ static __forceinline__ u32 lane_values(const u32 (&w)[WORDS], int e, u32 t) {
+        const u32 entry = GridCodes::entry(w, e);
+        const u32 delta = DELTA >= 0 ? (entry >> delta_bit()) & 1u : 0u;
+        return values(Pts::template lanes<Src>(entry, t) & 0xFFFFu, (signs(entry) >> (2 * t)) & 3u, delta) & 0xFFFFu;
+    }
+    // The values of lanes 4h .. 4h + 3 of `entry` (bytes 0..3).
+    template <class Src> __device__ static __forceinline__ u32 entry_values(u32 entry, int h) {
+        const u32 bytes = Pts::template half<Src>(entry, h);
+        const u32 delta = DELTA >= 0 ? (entry >> delta_bit()) & 1u : 0u;
+        return values(bytes, signs(entry) >> (4 * h), delta);
+    }
+    // The values of all eight lanes of `entry` from one point: lanes 0..3
+    // (`low`) and 4..7 (`high`), s8 bytes.
+    template <class Src> __device__ static __forceinline__ void entry_s8(u32 entry, u32 &low, u32 &high) {
+        const uint2 point = Pts::template point<Src>(entry);
+        const u32 delta = DELTA >= 0 ? (entry >> delta_bit()) & 1u : 0u;
+        const u32 sign = signs(entry);
+        low = values(point.x, sign, delta);
+        high = values(point.y, sign >> 4, delta);
+    }
+};
+
+// The grid code of a packed element's grid axes: entries of LOW / 8 bytes
+// and HIGH bits more, points of INDEX_BITS-bit indices, LANES values each,
+// signs SIGNS of SIGN_BITS bits from bit SIGN_BIT and, with DELTA, a delta
+// of exponent DELTA_EXPONENT at bit DELTA_BIT.
+template <u32 LOW, u32 HIGH, u32 GRID, u32 INDEX_BITS, u32 LANES, u32 SIGNS, u32 DELTA, u32 DELTA_EXPONENT,
+          u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT>
+struct GridCodesOf {
+    typedef GridCodes<Entries<(int)LOW / 8>, Points<GRID, (int)INDEX_BITS, (int)LANES>, SIGNS, (int)HIGH,
+                      DELTA != 0 ? (int)DELTA_EXPONENT : -1, SIGN_BIT, SIGN_BITS, DELTA_BIT>
+        type;
+};
+
+// The staged chunk bytes of grid planes whose entries have `high` high
+// bits (`GridPlanes::CHUNK_BYTES`; 0, 2 or 4, so a row's k-block holds 0, 8
+// or 16 high bytes): 16, or 8 where those are not whole 16 B.
+__host__ __device__ constexpr int grid_chunk_bytes(int high) {
+    return 4 * high % 16 == 0 ? 16 : 8;
+}
+
+// Grid code planes (`Packed<GridPlanes<G>, Twos, K>`): the grids plane of
+// grid codes G is the low code plane, and a step's slots are two's
+// complement 8-bit codes (`Twos`), so they read as 8-bit codes. Entries with
+// bits past their whole bytes (`G::high_bits()`, HIGH) hold those in the
+// high plane, placed as the grids plane is (`PackedRowLayout::code_bit`): a
+// tile's [k-block][row][the row's eight entries' HIGH bytes].
+template <class G> struct GridPlanes {
+    typedef G codes;
+    static constexpr int BITS = 8;
+    // Bytes of a row's k-block of entries.
+    static constexpr int KBLOCK_BYTES = 4 * G::entries::WORDS;
+    // Bytes of a row's k-block of high bits.
+    __host__ __device__ static constexpr int high_bytes() { return G::high_bits(); }
+    // A lane's entries of one k-block: rows g and g + 8, and its t.
+    struct Raw {
+        u32 g[G::WORDS];
+        u32 g8[G::WORDS];
+        u32 t;
+    };
+    // The high bits of row r's k-block `kblock`, at bit 0 (none: 0).
+    static_assert(G::high_bits() == 0 || G::high_bits() == 2 || G::high_bits() == 4,
+                  "high bits of two or four bytes a row's k-block");
+    template <class W> __device__ static __forceinline__ u32 high_word(const W &w, u64 tile, u64 kblock, u32 r) {
+        if constexpr (high_bytes() == 0) {
+            return 0u;
+        } else {
+            const u8 *at = w.high.chunk(w.base, w.stride, tile, (kblock * 16 + r) * high_bytes());
+            if constexpr (high_bytes() == 4)
+                return seismic_ld_nc_u32(at);
+            else
+                return *reinterpret_cast<const u16 *>(at);
+        }
+    }
+    // Staged: row r's k-block high bits, past the tile's entries.
+    __device__ static __forceinline__ u32 staged_high_word(const u8 *staged, u32 r) {
+        if constexpr (high_bytes() == 0) {
+            return 0u;
+        } else {
+            const u8 *at = staged + 16 * KBLOCK_BYTES + r * high_bytes();
+            if constexpr (high_bytes() == 4)
+                return *reinterpret_cast<const u32 *>(at);
+            else
+                return *reinterpret_cast<const u16 *>(at);
+        }
+    }
+    // A carried code of CODE_BITS bits from a k-block's high bits `high`:
+    // its bit j at entry bit CARRIED of entry e0 + j.
+    template <u32 CARRIED, u32 CODE_BITS> __device__ static __forceinline__ u32 carried(u32 high, int e0) {
+        constexpr u32 AT = CARRIED - 8 * G::entries::BYTES;
+        static_assert(CARRIED >= 8 * G::entries::BYTES && AT < (u32)G::high_bits(), "codes carried in high bits");
+        u32 code = 0u;
+#pragma unroll
+        for (u32 j = 0; j < CODE_BITS; ++j)
+            code |= ((high >> (G::high_bits() * ((u32)e0 + j) + AT)) & 1u) << j;
+        return code;
+    }
+    // Row `row`'s k-block entries (row row % 16 of its tile's grids plane).
+    template <class W>
+    __device__ static __forceinline__ void load_row(const W &w, u64 row, u64 kblock, u32 (&entries)[G::WORDS]) {
+        const u64 tile = row / 16;
+        const u32 r = (u32)(row % 16);
+        G::load(w.low.chunk(w.base, w.stride, tile, (kblock * 16 + r) * KBLOCK_BYTES), high_word(w, tile, kblock, r),
+                entries);
+    }
+    // Rows a and b as the lane's rows g and g + 8: each row's own entries.
+    template <class W> __device__ static __forceinline__ Raw fetch_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
+        Raw raw;
+        load_row(w, a, kblock, raw.g);
+        load_row(w, b, kblock, raw.g8);
+        raw.t = t;
+        return raw;
+    }
+    template <class W> __device__ static __forceinline__ Raw fetch(const W &w, u64 tile, u64 kblock, u32 lane) {
+        return fetch_rows(w, tile * 16 + lane / 4, tile * 16 + lane / 4 + 8, kblock, lane % 4);
+    }
+    // Rows hold whole 256-value groups, so a superblock's four k-blocks exist.
+    struct Super {
+        Raw raw[4];
+    };
+    template <class W>
+    __device__ static __forceinline__ Super fetch_superblock(const W &w, u64 tile, u64 superblock, u64, u32 lane) {
+        Super super;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            super.raw[q] = fetch(w, tile, 4 * superblock + q, lane);
+        return super;
+    }
+    __device__ static __forceinline__ Raw raw(const Super &super, int q, u32) { return super.raw[q]; }
+    // Slots 0..3 (low) and 4..7 (high) of step `step`, as q8's: the codes at
+    // k 2t of (row g, entry 2s), (row g + 8, entry 2s), (row g, entry 2s + 1)
+    // and (row g + 8, entry 2s + 1), and at k 2t + 1. A byte negates where
+    // its sign bit is set (mask 0xff: (m ^ mask) - mask). Points are read
+    // from Src (`GlobalPoints`, `BlockPoints`).
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ void slots(const Raw &raw, int step, u32 &low, u32 &high) {
+        if constexpr (!G::magnitudes()) {
+            // Signed points or a delta: each entry's lane values whole.
+            const u32 x = G::template lane_values<Src>(raw.g, 2 * step, raw.t) |
+                          (G::template lane_values<Src>(raw.g8, 2 * step, raw.t) << 16);
+            const u32 y = G::template lane_values<Src>(raw.g, 2 * step + 1, raw.t) |
+                          (G::template lane_values<Src>(raw.g8, 2 * step + 1, raw.t) << 16);
+            low = prmt(x, y, 0x6420u);
+            high = prmt(x, y, 0x7531u);
+            return;
+        }
+        u32 s0, s1, s2, s3;
+        const u32 m0 = G::template lanes<Src>(raw.g, 2 * step, raw.t, s0);
+        const u32 m1 = G::template lanes<Src>(raw.g8, 2 * step, raw.t, s1);
+        const u32 m2 = G::template lanes<Src>(raw.g, 2 * step + 1, raw.t, s2);
+        const u32 m3 = G::template lanes<Src>(raw.g8, 2 * step + 1, raw.t, s3);
+        const u32 x = (m0 & 0xFFFFu) | (m1 << 16), y = (m2 & 0xFFFFu) | (m3 << 16);
+        const u32 mx = sign_bytes((s0 & 3u) | ((s1 & 3u) << 2)), my = sign_bytes((s2 & 3u) | ((s3 & 3u) << 2));
+        const u32 sx = __vsub4(x ^ mx, mx), sy = __vsub4(y ^ my, my);
+        low = prmt(sx, sy, 0x6420u);
+        high = prmt(sx, sy, 0x7531u);
+    }
+    // The int8 MMA's registers of k-block half h in entry order
+    // (`Packed::S8_ENTRIES`, `s8_real_offset`): lane t takes entry 4h + t
+    // of rows g and g + 8, its values 0..3 at virtual k 4t .. 4t + 3 and 4..7
+    // at 16 + 4t .., so each entry is read, looked up and signed once, by one
+    // lane. a = {row g low, row g + 8 low, row g high, row g + 8 high}. From
+    // a whole k-block (`Raw`, the GEMM's) or the lane's own entries
+    // (`LaneRaw`, the GEMV's).
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ void s8_half(const Raw &raw, int h, u32 (&a)[4]) {
+        const int e = 4 * h + (int)raw.t;
+        s8_entries<Src>(G::entry(raw.g, e), G::entry(raw.g8, e), a);
+    }
+    // The entries of one k-block the int8 path multiplies on lane t: t and
+    // 4 + t (halves 0 and 1) of rows g and g + 8, read alone, so a lane
+    // holds a quarter of its rows' codes in flight (`LaneSuper`). Only
+    // entries of two or more bytes (LANE_FETCH): a lane's two one-byte
+    // entries span its row's whole eight bytes, so it would hold no less.
+    static constexpr bool LANE_FETCH = G::entries::BYTES > 1;
+    struct LaneRaw {
+        u32 g[2];
+        u32 g8[2];
+    };
+    struct LaneSuper {
+        LaneRaw raw[4];
+    };
+    template <class W>
+    __device__ static __forceinline__ LaneRaw fetch_lane(const W &w, u64 tile, u64 kblock, u32 lane) {
+        const u32 r = lane / 4, t = lane % 4;
+        const u8 *g = w.low.chunk(w.base, w.stride, tile, (kblock * 16 + r) * KBLOCK_BYTES);
+        const u8 *g8 = w.low.chunk(w.base, w.stride, tile, (kblock * 16 + r + 8) * KBLOCK_BYTES);
+        const u32 high_g = high_word(w, tile, kblock, r), high_g8 = high_word(w, tile, kblock, r + 8);
+        LaneRaw raw;
+        G::load_lane(g, high_g, t, raw.g);
+        G::load_lane(g8, high_g8, t, raw.g8);
+        return raw;
+    }
+    template <class W>
+    __device__ static __forceinline__ LaneSuper fetch_lane_superblock(const W &w, u64 tile, u64 superblock,
+                                                                      u32 lane) {
+        LaneSuper super;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            super.raw[q] = fetch_lane(w, tile, 4 * superblock + q, lane);
+        return super;
+    }
+    template <class Src = GlobalPoints>
+    __device__ static __forceinline__ void s8_half(const LaneRaw &raw, int h, u32 (&a)[4]) {
+        s8_entries<Src>(raw.g[h], raw.g8[h], a);
+    }
+    template <class Src>
+    __device__ static __forceinline__ void s8_entries(u32 g, u32 g8, u32 (&a)[4]) {
+        G::template entry_s8<Src>(g, a[0], a[2]);
+        G::template entry_s8<Src>(g8, a[1], a[3]);
+    }
+    __device__ static __forceinline__ u32 code(const Raw &raw, int step, u32 slot) {
+        u32 low, high;
+        slots(raw, step, low, high);
+        return slot_code(low, high, slot);
+    }
+    // A tile's k-block is its 16 rows' k-block bytes, row by row, then
+    // their high bits, row by row, in chunks of `CHUNK_BYTES`: 16, or
+    // fewer where a row's high bits of a 256-value group (4 HIGH bytes, a
+    // multiple of which its high plane is) are not whole 16 B.
+    static constexpr int CHUNK_BYTES = grid_chunk_bytes(G::high_bits());
+    static constexpr int CHUNKS = (16 * KBLOCK_BYTES + 16 * G::high_bits()) / CHUNK_BYTES;
+    template <class W> __device__ static __forceinline__ const u8 *chunk_source(const W &w, u64 tile, u64 kblock, u32 chunk) {
+        if constexpr (G::high_bits() != 0) {
+            constexpr u32 LOW_CHUNKS = 16 * KBLOCK_BYTES / CHUNK_BYTES;
+            if (chunk >= LOW_CHUNKS)
+                return w.high.chunk(w.base, w.stride, tile,
+                                    kblock * 16 * high_bytes() + (chunk - LOW_CHUNKS) * CHUNK_BYTES);
+            return w.low.chunk(w.base, w.stride, tile, kblock * 16 * KBLOCK_BYTES + chunk * CHUNK_BYTES);
+        }
+        return w.low.chunk(w.base, w.stride, tile, kblock * 16 * KBLOCK_BYTES + chunk * 16);
+    }
+    __device__ static __forceinline__ Raw from_shared(const u8 *staged, u32 lane) {
+        Raw raw;
+        G::load_shared(staged + (lane / 4) * KBLOCK_BYTES, staged_high_word(staged, lane / 4), raw.g);
+        G::load_shared(staged + (lane / 4 + 8) * KBLOCK_BYTES, staged_high_word(staged, lane / 4 + 8), raw.g8);
+        raw.t = lane % 4;
+        return raw;
+    }
+    // GEMV in entry order (`projection::gemv_entries_group`) for coefficient
+    // groups of GROUP values: the k of a step is permuted within its group
+    // so that lane t's four A values of a row are half of one entry, and an
+    // entry is looked up once per row. Step j of group G: lane t holds values
+    // 4 h .. 4 h + 3 of entry `gemv_entry`, h = `gemv_half`; the activations
+    // read the same places.
+    template <int GROUP> struct Order {
+        static constexpr bool GEMV_ENTRIES = true;
+        static constexpr int GROUP_ENTRIES = GROUP / 8; // entries of a group
+        static constexpr int GROUP_STEPS = GROUP / 16;  // MMA steps of a group
+        __device__ static __forceinline__ int gemv_entry(int group, u32 t) {
+            return GROUP_ENTRIES * group + (int)t / (4 / GROUP_ENTRIES);
+        }
+        __device__ static __forceinline__ int gemv_half(int step, u32 t) {
+            return GROUP_STEPS == 2 ? step : (int)(t % 2);
+        }
+        // A quad's cooperative raw k-block chunks for rows g and g + 8, loaded
+        // with L1 bypass (`_na`) so streaming weights do not evict activations:
+        // - BYTES == 1 (8B low): lanes 0..1 load low[0..1] in `u32 v[2]`.
+        // - BYTES == 2 (16B low): lanes 0..3 load low[0..3] in `u32 v[2]`.
+        // - BYTES == 3 (24B low): lanes 0..2 load 8B chunks in `uint2 v[2]`.
+        // When high bits are present, lanes 0..1 load rows g and g+8's high
+        // words into `u32 high` (single non-divergent plane load).
+        // Shuffling happens at decode (`entry_of`) so double-buffered loads
+        // overlap compute without load-to-shuffle stalls.
+        template <int BYTES, bool HAS_HIGH, class = void> struct QuadEntriesOf {
+            u32 v[2];
+        };
+        template <int BYTES, class Dummy> struct QuadEntriesOf<BYTES, true, Dummy> {
+            u32 v[2];
+            u32 high;
+        };
+        template <class Dummy> struct QuadEntriesOf<3, false, Dummy> {
+            uint2 v[2];
+        };
+        template <class Dummy> struct QuadEntriesOf<3, true, Dummy> {
+            uint2 v[2];
+            u32 high;
+        };
+        typedef QuadEntriesOf<G::entries::BYTES, G::high_bits() != 0> EntryRaw;
+        // The k-block's entries lane `lane` reads in entry order.
+        template <class W>
+        __device__ static __forceinline__ EntryRaw fetch_entries(const W &w, u64 tile, u64 kblock, u32 lane) {
+            return fetch_entries_rows(w, tile * 16 + lane / 4, tile * 16 + lane / 4 + 8, kblock, lane % 4);
+        }
+        // The same with rows a and b as the lane's rows g and g + 8.
+        template <class W>
+        __device__ static __forceinline__ EntryRaw fetch_entries_rows(const W &w, u64 a, u64 b, u64 kblock, u32 t) {
+            constexpr int BYTES = G::entries::BYTES;
+            static_assert(BYTES == 1 || BYTES == 2 || BYTES == 3, "grid entries are 1, 2, or 3 bytes");
+            EntryRaw raw;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const u64 tile = (r == 0 ? a : b) / 16;
+                const u32 row = (u32)((r == 0 ? a : b) % 16);
+                const u8 *entries = w.low.chunk(w.base, w.stride, tile, (kblock * 16 + row) * KBLOCK_BYTES);
+                if constexpr (BYTES == 1) {
+                    raw.v[r] = t < 2 ? seismic_ld_nc_na_u32(entries + 4 * t) : 0u;
+                } else if constexpr (BYTES == 2) {
+                    raw.v[r] = seismic_ld_nc_na_u32(entries + 4 * t);
+                } else {
+                    raw.v[r] = t < 3 ? seismic_ld_nc_na_v2(entries + 8 * t) : make_uint2(0u, 0u);
+                }
+            }
+            if constexpr (G::high_bits() != 0) {
+                if (t < 2) {
+                    const u64 row_idx = t == 0 ? a : b;
+                    const u64 tile = row_idx / 16;
+                    const u32 row = (u32)(row_idx % 16);
+                    if constexpr (high_bytes() == 4)
+                        raw.high = seismic_ld_nc_na_u32(
+                            w.high.chunk(w.base, w.stride, tile, (kblock * 16 + row) * high_bytes()));
+                    else
+                        raw.high = high_word(w, tile, kblock, row);
+                } else {
+                    raw.high = 0u;
+                }
+            }
+            return raw;
+        }
+        // Pre-broadcast k-block entries across the quad once per k-block when
+        // multiple groups reuse the same words (e.g. IQ1_M: 6 shuffles instead
+        // of 16 per k-block); pass through unchanged otherwise.
+        struct PreparedCompact {
+            u32 v[2][2];
+            u32 high[2];
+        };
+        static constexpr bool COMPACT_PREPARE = (G::entries::BYTES == 1 && G::high_bits() != 0);
+        typedef typename Select<COMPACT_PREPARE, PreparedCompact, EntryRaw>::type PreparedEntries;
+        __device__ static __forceinline__ PreparedEntries prepare_entries(const EntryRaw &raw) {
+            if constexpr (COMPACT_PREPARE) {
+                const u32 quad = (threadIdx.x % 32) & ~3u;
+                PreparedCompact p;
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    p.v[r][0] = seismic_shfl_idx_u32(raw.v[r], quad);
+                    p.v[r][1] = seismic_shfl_idx_u32(raw.v[r], quad + 1u);
+                    p.high[r] = seismic_shfl_idx_u32(raw.high, quad + (u32)r);
+                }
+                return p;
+            } else {
+                return raw;
+            }
+        }
+        // Entry of coefficient group `group` for row g (`row` 0) or g + 8 (1)
+        // of lane t's k-block entries (quad-collective).
+        __device__ static __forceinline__ u32 entry_of(const PreparedEntries &raw, int row, int group, u32 t) {
+            constexpr int BYTES = G::entries::BYTES;
+            const u32 e = (u32)gemv_entry(group, t);
+            if constexpr (COMPACT_PREPARE) {
+                const u32 low_word = raw.v[row][e / 4];
+                u32 entry = (low_word >> (8 * (e % 4))) & 0xFFu;
+                entry |= ((raw.high[row] >> (G::high_bits() * e)) & ((1u << G::high_bits()) - 1u)) << 8;
+                return entry;
+            } else {
+                const u32 quad = (threadIdx.x % 32) & ~3u;
+                u32 entry;
+                if constexpr (BYTES == 1) {
+                    const u32 low_word = seismic_shfl_idx_u32(raw.v[row], quad + e / 4);
+                    entry = (low_word >> (8 * (e % 4))) & 0xFFu;
+                } else if constexpr (BYTES == 2) {
+                    const u32 word = seismic_shfl_idx_u32(raw.v[row], quad + e / 2);
+                    entry = (word >> (16 * (e % 2))) & 0xFFFFu;
+                } else {
+                    const u32 first = 3u * e, last = first + 2u;
+                    const u32 w0 = first / 4, w1 = last / 4;
+                    // Since BYTES == 3, w1 - w0 is 0 or 1, so {w0, w1} contains at
+                    // most one even word (in v.x) and at most one odd word (in v.y).
+                    const u32 even_w = (w0 & 1u) ? w1 : w0;
+                    const u32 odd_w = (w0 & 1u) ? w0 : w1;
+                    const uint2 v = raw.v[row];
+                    const u32 even_val = seismic_shfl_idx_u32(v.x, quad + even_w / 2);
+                    const u32 odd_val = seismic_shfl_idx_u32(v.y, quad + odd_w / 2);
+                    const u32 lo = (w0 & 1u) ? odd_val : even_val;
+                    const u32 hi = (w0 & 1u) ? even_val : odd_val;
+                    entry = __funnelshift_r(lo, hi, 8 * (first % 4)) & 0xFFFFFFu;
+                }
+                if constexpr (G::high_bits() != 0) {
+                    const u32 hw = seismic_shfl_idx_u32(raw.high, quad + (u32)row);
+                    entry |= ((hw >> (G::high_bits() * e)) & ((1u << G::high_bits()) - 1u)) << (8 * BYTES);
+                }
+                return entry;
+            }
+        }
+        // The A pairs of values (4 h, 4 h + 1) and (4 h + 2, 4 h + 3) of
+        // coefficient group `group`'s entry of row g (`row` 0) or g + 8 (1)
+        // of lane t's k-block entries, signed, as O operands.
+        template <class O, class Src = GlobalPoints>
+        __device__ static __forceinline__ void entry_pairs(const PreparedEntries &raw, int row, int group, u32 t, int h,
+                                                           u32 &low, u32 &high) {
+            entry_pairs_of<O, Src>(entry_of(raw, row, group, t), h, low, high);
+        }
+        // The same of entry `entry`.
+        template <class O, class Src = GlobalPoints>
+        __device__ static __forceinline__ void entry_pairs_of(u32 entry, int h, u32 &low, u32 &high) {
+            if constexpr (!G::magnitudes()) {
+                if constexpr (G::points::GRID == SEISMIC_GRID_IQ1S && G::delta_bit() == 11 &&
+                              (Same<O, OpBF16>::value || Same<O, OpF16>::value)) {
+                    // IQ1_M: points are trits in {-1, 0, +1}, so 8*g +/- 1 takes
+                    // only 3 values per delta bit; select BF16/F16 bytes directly
+                    // via PRMT without s8-to-float FMAs.
+                    const u32 bytes = G::points::template half<Src>(entry, h);
+                    const u32 c = __vadd4(bytes, 0x01010101u);
+                    const u32 p01 = (c & 0x0303u) * 0x11u + 0x4040u;
+                    const u32 p23 = (c >> 16) * 0x11u + 0x4040u;
+                    const bool d = ((entry >> G::delta_bit()) & 1u) != 0u;
+                    if constexpr (Same<O, OpBF16>::value) {
+                        const u32 lo_tbl = d ? 0x00E08010u : 0x001080E0u;
+                        const u32 hi_tbl = d ? 0x0040BFC1u : 0x00413FC0u;
+                        low = prmt(lo_tbl, hi_tbl, p01);
+                        high = prmt(lo_tbl, hi_tbl, p23);
+                    } else {
+                        const u32 lo_tbl = d ? 0x00000080u : 0x00800000u;
+                        const u32 hi_tbl = d ? 0x0047BCC8u : 0x00483CC7u;
+                        low = prmt(lo_tbl, hi_tbl, p01);
+                        high = prmt(lo_tbl, hi_tbl, p23);
+                    }
+                    return;
+                }
+                // Signed points or a delta: the half's values as s8 bytes.
+                const u32 v = G::template entry_values<Src>(entry, h);
+                low = O::bytes(v, v >> 8, 0);
+                high = O::bytes(v, v >> 8, 2);
+                return;
+            }
+            const u32 signs = G::signs(entry);
+            const u32 bytes = G::points::template half<Src>(entry, h);
+            // sign bit j of the half to bit 8 j + 7, then to the pairs' bits 15 and 31
+            const u32 negate = (((signs >> (4 * h)) & 15u) * 0x10204080u) & 0x80808080u;
+            low = O::template codes<0>(prmt(bytes, 0u, 0x4140u)) ^ prmt(negate, 0u, 0x1404u);
+            high = O::template codes<0>(prmt(bytes, 0u, 0x4342u)) ^ prmt(negate, 0u, 0x3424u);
+        }
+        // All four A pairs of coefficient group `group`'s entry of row g (`row`
+        // 0) or g + 8 (1): pairs[0..1] for half 0 (values 0..3), pairs[2..3]
+        // for half 1 (values 4..7), from a single point lookup and sign decode.
+        template <class O, class Src = GlobalPoints>
+        __device__ static __forceinline__ void entry_all_pairs(const PreparedEntries &raw, int row, int group, u32 t,
+                                                               u32 (&pairs)[4]) {
+            entry_all_pairs_of<O, Src>(entry_of(raw, row, group, t), pairs);
+        }
+        template <class O, class Src = GlobalPoints>
+        __device__ static __forceinline__ void entry_all_pairs_of(u32 entry, u32 (&pairs)[4]) {
+            if constexpr (!G::magnitudes()) {
+                u32 v0, v1;
+                G::template entry_s8<Src>(entry, v0, v1);
+                pairs[0] = O::bytes(v0, v0 >> 8, 0);
+                pairs[1] = O::bytes(v0, v0 >> 8, 2);
+                pairs[2] = O::bytes(v1, v1 >> 8, 0);
+                pairs[3] = O::bytes(v1, v1 >> 8, 2);
+                return;
+            }
+            const u32 signs = G::signs(entry);
+            const uint2 magnitudes = G::points::template point<Src>(entry);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const u32 bytes = h ? magnitudes.y : magnitudes.x;
+                const u32 negate = (((signs >> (4 * h)) & 15u) * 0x10204080u) & 0x80808080u;
+                pairs[2 * h] = O::template codes<0>(prmt(bytes, 0u, 0x4140u)) ^ prmt(negate, 0u, 0x1404u);
+                pairs[2 * h + 1] = O::template codes<0>(prmt(bytes, 0u, 0x4342u)) ^ prmt(negate, 0u, 0x3424u);
+            }
+        }
+    };
+};
+
+// Carried hierarchical coefficients K (`CarriedHier`) of grid code planes P
+// whose entries carry their codes past their whole bytes, in the high plane
+// (`GridPlanes::carried`; `mma16` rows of such a representation are planes,
+// not records): a group's code from its entries' high bits, under its
+// factor group's factors (the supers plane). The GEMV's block holds rows g
+// and g + 8's high words of a factor group's k-blocks; the GEMM stages the
+// factors' word and reads the codes from the k-block's staged high bits.
+template <class K, class P> struct CarriedPlanes : K {
+    static_assert(IsCarried<K>::value, "carried coefficients");
+    static constexpr int ENTRIES = K::GROUP / 8;
+    static_assert(K::WIDTH <= (u32)ENTRIES, "a group's entries carry its code, one bit each");
+    struct Block {
+        u32 high[2][K::KBLOCKS];
+        float2 factor[2];
+    };
+    struct SuperBlock {
+        u32 high[2][K::KBLOCKS];
+        typename TileFactors<K::FACTOR_BYTES>::Raw factor;
+    };
+    template <class W> __device__ static __forceinline__ const u8 *sb_base(const W &w, u64 tile, u64 sb) {
+        return w.base + tile * 16 * w.stride + w.supers * 16 + sb * 16 * K::FACTOR_BYTES;
+    }
+    template <class W>
+    __device__ static __forceinline__ SuperBlock block(const W &w, u64 tile, u64 superblock, u32 lane) {
+        SuperBlock sb;
+        sb.factor = TileFactors<K::FACTOR_BYTES>::fetch(sb_base(w, tile, superblock), lane);
+        const u32 g = lane / 4;
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int q = 0; q < K::KBLOCKS; ++q)
+                sb.high[r][q] = P::high_word(w, tile, K::KBLOCKS * superblock + q, g + 8u * (u32)r);
+        return sb;
+    }
+    template <class W>
+    __device__ static __forceinline__ Block unpack_block(const W &, const SuperBlock &sb, u64, u64, u32 lane) {
+        u32 raw[2][1];
+        TileFactors<K::FACTOR_BYTES>::unpack(sb.factor, lane, raw);
+        Block blk;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            blk.factor[r] = K::factors(raw[r][0]);
+#pragma unroll
+            for (int q = 0; q < K::KBLOCKS; ++q)
+                blk.high[r][q] = sb.high[r][q];
+        }
+        return blk;
+    }
+    template <class W> __device__ static __forceinline__ Block block_rows(const W &w, u64 a, u64 b, u64 superblock) {
+        Block blk;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const u64 row = r == 0 ? a : b;
+            const u8 *p = sb_base(w, row / 16, superblock) + record_factor_place((u32)(row % 16)) * K::FACTOR_BYTES;
+            blk.factor[r] = K::factors(K::factor_word(p, 0));
+#pragma unroll
+            for (int q = 0; q < K::KBLOCKS; ++q)
+                blk.high[r][q] = P::high_word(w, row / 16, K::KBLOCKS * superblock + q, (u32)(row % 16));
+        }
+        return blk;
+    }
+    __device__ static __forceinline__ void form(u32 high, int group, float2 factor, float &scale, float &bias) {
+        const u32 codes[1] = {P::template carried<K::CARRIED, K::WIDTH>(high, group * ENTRIES)};
+        K::template form<1>(codes, 0, factor, scale, bias);
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficients(const W &, const Block &block, int q,
+                                                        Coefficients<K::GROUPS> &c) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int group = 0; group < K::GROUPS; ++group)
+                form(block.high[r][q], group, block.factor[r], c.scale[r][group], c.bias[r][group]);
+    }
+    template <class W>
+    __device__ static __forceinline__ void coefficient(const W &w, u64 row, u64 kblock, int group, float &scale,
+                                                       float &bias) {
+        const u8 *p =
+            sb_base(w, row / 16, kblock / K::KBLOCKS) + record_factor_place((u32)(row % 16)) * K::FACTOR_BYTES;
+        const float2 factor = K::factors(K::factor_word(p, 0));
+        form(P::high_word(w, row / 16, kblock, (u32)(row % 16)), group, factor, scale, bias);
+    }
+    // GEMM staging: the aligned word holding the factor group's factors.
+    static constexpr int SUPER_WORDS = 1;
+    template <class W> __device__ static __forceinline__ const u8 *super_word(const W &w, u64 row, u64 superblock, int) {
+        const u32 off = (record_factor_place((u32)(row % 16)) * K::FACTOR_BYTES) & ~3u;
+        return sb_base(w, row / 16, superblock) + off;
+    }
+    __host__ __device__ static constexpr int word_kblock(int) { return 0; }
+    __device__ static __forceinline__ void staged_coefficient(const u32 *words, const u8 *codes, u32 r, u64 kblock,
+                                                              int group, float &scale, float &bias) {
+        const u32 phase = (K::FACTOR_BYTES % 4 != 0 && r >= 8u) ? 2u : 0u;
+        const float2 factor = K::factors(words[0] >> (8u * phase));
+        form(P::staged_high_word(codes, r), group, factor, scale, bias);
+    }
+};
+
+// Helpers to query carried bit and per-row factor bytes across `CarriedHier`
+// (`iq2xxs`) and `Hier` (`iq1m`, `iq2xs`) without requiring `CARRIED` or
+// `field_bytes()` on the other.
+template <class K, bool = IsCarried<K>::value> struct CarriedBitOf {
+    static constexpr u32 value = 0u;
+};
+template <class K> struct CarriedBitOf<K, true> {
+    static constexpr u32 value = K::CARRIED;
+};
+template <class K, bool = IsCarried<K>::value> struct RecordFactorBytesOf {
+    static constexpr u32 value = (u32)(K::field_bytes() + K::FACTOR_BYTES);
+};
+template <class K> struct RecordFactorBytesOf<K, true> {
+    static constexpr u32 value = (u32)K::FACTOR_BYTES;
+};
+
+// Spread 4 nibbles in bits 0..15 to even nibbles (bits 0..3, 8..11, 16..19, 24..27).
+__device__ __forceinline__ u32 spread_nibbles(u32 x) {
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    return (x | (x << 4)) & 0x0F0F0F0Fu;
+}
+
+// Grid codes packed as superblock records in `mma16` (`PackedRowLayout::record_byte`):
+// - `iq2xxs` (`CARRIED_COEFFS`, `GROUP == 32`, 16-bit entries, 1024 B entries + 32 B factors)
+// - `iq2xs`  (`!CARRIED_COEFFS`, `GROUP == 16`, 16-bit entries, 1024 B entries + 192 B factors)
+// - `iq1m`   (`!CARRIED_COEFFS`, `GROUP == 16`, 12-bit entries, 768 B entries [512 B low + 256 B high] + 128 B factors)
+template <class G, class K> struct Records {
+    typedef typename G::points Pts;
+    typedef typename K::local L;
+    static constexpr bool CARRIED_COEFFS = IsCarried<K>::value;
+    static constexpr u32 CARRIED = CarriedBitOf<K>::value;
+    static constexpr bool COMPACT12 = (G::entries::BYTES == 1 && G::high_bits() == 4);
+    static_assert(Pts::LANES == 8 && !K::BIAS, "records hold 8-value points without bias");
+    static_assert((CARRIED_COEFFS && G::WORDS == 4 && K::GROUP == 32 && K::WIDTH == 4 && K::FACTOR_BYTES == 2) ||
+                      (!CARRIED_COEFFS && K::GROUP == 16 &&
+                       ((G::entries::BYTES == 2 && G::high_bits() == 0) || COMPACT12)),
+                  "records hold carried group-32 16-bit entries or explicit group-16 12/16-bit entries");
+    const u8 *base;
+    u64 stride;
+    // Offset within a tile of its factors, past every group's entries.
+    u64 factors;
+
+    static constexpr int GROUP = K::GROUP;
+    static constexpr int GROUPS = K::GROUPS;
+    static constexpr bool BIAS = K::BIAS;
+    static constexpr bool DENSE = false;
+    static constexpr bool SCALED_GEMM = true;
+    // The GEMV reads the weight as records (`projection::gemv_records_group`).
+    static constexpr bool GEMV_RECORDS = true;
+    // Bytes of one group's entries and of its factors.
+    static constexpr u64 ENTRIES = COMPACT12 ? 768 : 1024;
+    static constexpr u32 ROW_FACTOR_BYTES = RecordFactorBytesOf<K>::value;
+    static constexpr u64 FACTORS = 16ull * ROW_FACTOR_BYTES;
+
+    // Where tile `tile`'s records begin: every group's entries, then its
+    // factors (`factors`), each row's at its place within the tile.
+    __device__ __forceinline__ const u8 *tile_base(u64 tile) const { return base + tile * 16 * stride; }
+    // The records with their tiles renumbered from `tile` (`Packed::at_tile`):
+    // a row within a tile stays the layout's to place (`chunk_source`,
+    // `super_word`), not at a multiple of the row stride.
+    __device__ __forceinline__ Records at_tile(u64 tile) const {
+        Records at = *this;
+        at.base = tile_base(tile);
+        return at;
+    }
+    __device__ __forceinline__ const u8 *entries_at(u64 tile, u64 superblock) const {
+        return tile_base(tile) + superblock * ENTRIES;
+    }
+    __device__ __forceinline__ const u8 *factors_at(u64 tile, u64 superblock) const {
+        return tile_base(tile) + factors + superblock * FACTORS;
+    }
+
+    // ---- GEMV in records (`gemv_records_group`).
+    struct RecordCarried {
+        u32 w[8];
+        u32 factors;
+    };
+    struct Record16 {
+        u32 w[8];
+        uint2 f;
+    };
+    struct Record12 {
+        u32 lo[4];
+        u32 hi[2];
+        u32 factors;
+    };
+    typedef typename Select<CARRIED_COEFFS, RecordCarried, typename Select<COMPACT12, Record12, Record16>::type>::type
+        Record;
+
+    __device__ __forceinline__ Record record(u64 tile, u64 superblock, u32 lane) const {
+        const u8 *at = entries_at(tile, superblock);
+        Record rec;
+        if constexpr (CARRIED_COEFFS) {
+            const uint4 low = seismic_ld_nc_na_v4(at + 16 * lane), high = seismic_ld_nc_na_v4(at + 512 + 16 * lane);
+            rec.w[0] = low.x, rec.w[1] = low.y, rec.w[2] = low.z, rec.w[3] = low.w;
+            rec.w[4] = high.x, rec.w[5] = high.y, rec.w[6] = high.z, rec.w[7] = high.w;
+            rec.factors = seismic_ld_nc_u32(factors_at(tile, superblock) + 4 * (lane / 4));
+        } else if constexpr (COMPACT12) {
+            const uint4 lo = seismic_ld_nc_na_v4(at + 16 * lane);
+            const uint2 hi = seismic_ld_nc_na_v2(at + 512 + 8 * lane);
+            rec.lo[0] = lo.x, rec.lo[1] = lo.y, rec.lo[2] = lo.z, rec.lo[3] = lo.w;
+            rec.hi[0] = hi.x, rec.hi[1] = hi.y;
+            rec.factors = seismic_ld_nc_u32(factors_at(tile, superblock) + 4 * lane);
+        } else {
+            const uint4 low = seismic_ld_nc_na_v4(at + 16 * lane), high = seismic_ld_nc_na_v4(at + 512 + 16 * lane);
+            rec.w[0] = low.x, rec.w[1] = low.y, rec.w[2] = low.z, rec.w[3] = low.w;
+            rec.w[4] = high.x, rec.w[5] = high.y, rec.w[6] = high.z, rec.w[7] = high.w;
+            const u32 g = lane / 4, t = lane % 4;
+            rec.f = t < 3 ? seismic_ld_nc_v2(factors_at(tile, superblock) + 24 * g + 8 * t) : make_uint2(0u, 0u);
+        }
+        return rec;
+    }
+
+    // Rows a and b as the lane's rows g and g + 8.
+    __device__ __forceinline__ Record record_rows(u64 a, u64 b, u64 superblock, u32 t) const {
+        const Record x = record(a / 16, superblock, row_lane(a, t)), y = record(b / 16, superblock, row_lane(b, t));
+        const u32 ua = row_half(a), ub = row_half(b);
+        Record rows;
+        if constexpr (CARRIED_COEFFS) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                rows.w[2 * q] = ua != 0 ? x.w[2 * q + 1] : x.w[2 * q];
+                rows.w[2 * q + 1] = ub != 0 ? y.w[2 * q + 1] : y.w[2 * q];
+            }
+            rows.factors = ((ua != 0 ? x.factors >> 16 : x.factors) & 0xFFFFu) |
+                           (ub != 0 ? y.factors & 0xFFFF0000u : y.factors << 16);
+        } else if constexpr (COMPACT12) {
+            rows.lo[0] = ua != 0 ? x.lo[1] : x.lo[0];
+            rows.lo[1] = ub != 0 ? y.lo[1] : y.lo[0];
+            rows.lo[2] = ua != 0 ? x.lo[3] : x.lo[2];
+            rows.lo[3] = ub != 0 ? y.lo[3] : y.lo[2];
+            rows.hi[0] = ((ua != 0 ? x.hi[0] >> 16 : x.hi[0]) & 0xFFFFu) |
+                         (ub != 0 ? y.hi[0] & 0xFFFF0000u : y.hi[0] << 16);
+            rows.hi[1] = ((ua != 0 ? x.hi[1] >> 16 : x.hi[1]) & 0xFFFFu) |
+                         (ub != 0 ? y.hi[1] & 0xFFFF0000u : y.hi[1] << 16);
+            const u8 *fa = factors_at(a / 16, superblock) + record_factor_place((u32)(a % 16)) * 8;
+            const u8 *fb = factors_at(b / 16, superblock) + record_factor_place((u32)(b % 16)) * 8;
+            rows.factors = seismic_ld_nc_u32((t < 2 ? fa : fb) + 4 * (t % 2));
+        } else {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                rows.w[2 * q] = ua != 0 ? x.w[2 * q + 1] : x.w[2 * q];
+                rows.w[2 * q + 1] = ub != 0 ? y.w[2 * q + 1] : y.w[2 * q];
+            }
+            const u8 *fa = factors_at(a / 16, superblock) + record_factor_place((u32)(a % 16)) * 12;
+            const u8 *fb = factors_at(b / 16, superblock) + record_factor_place((u32)(b % 16)) * 12;
+            if (t == 0)
+                rows.f = make_uint2(seismic_ld_nc_u32(fa), seismic_ld_nc_u32(fa + 4));
+            else if (t == 1)
+                rows.f = make_uint2(seismic_ld_nc_u32(fa + 8), seismic_ld_nc_u32(fb));
+            else if (t == 2)
+                rows.f = make_uint2(seismic_ld_nc_u32(fb + 4), seismic_ld_nc_u32(fb + 8));
+            else
+                rows.f = make_uint2(0u, 0u);
+        }
+        return rows;
+    }
+
+    // Per-k-block entry preparation for GROUP == 16 records GEMV.
+    struct Kblock16 {
+        u32 g01, g23, g8_01, g8_23;
+    };
+    struct Kblock12 {
+        u32 lo_g, lo_g8, hi;
+    };
+    typedef typename Select<COMPACT12, Kblock12, Kblock16>::type KblockEntries;
+
+    __device__ static __forceinline__ KblockEntries kblock_entries(const Record &rec, int q, u32 lane) {
+        if constexpr (COMPACT12) {
+            const u32 src_lo = (lane & ~1u) | (u32)(q / 2);
+            const u32 src_hi = (lane & ~3u) + (u32)q;
+            const u32 lo_g = seismic_shfl_idx_u32(rec.lo[2 * (q % 2)], src_lo);
+            const u32 lo_g8 = seismic_shfl_idx_u32(rec.lo[2 * (q % 2) + 1], src_lo);
+            const u32 hi0 = seismic_shfl_idx_u32(rec.hi[0], src_hi);
+            const u32 hi1 = seismic_shfl_idx_u32(rec.hi[1], src_hi);
+            return Kblock12{lo_g, lo_g8, (lane % 4) < 2 ? hi0 : hi1};
+        } else {
+            const u32 w0 = rec.w[2 * q], w1 = rec.w[2 * q + 1];
+            const u32 o0 = seismic_shfl_xor_u32(w0, 1);
+            const u32 o1 = seismic_shfl_xor_u32(w1, 1);
+            const bool odd = (lane & 1u) != 0u;
+            return Kblock16{odd ? o0 : w0, odd ? w0 : o0, odd ? o1 : w1, odd ? w1 : o1};
+        }
+    }
+    __device__ static __forceinline__ void group_entries(const KblockEntries &kb, int group, u32 &e_g, u32 &e_g8) {
+        if constexpr (COMPACT12) {
+            e_g = ((kb.lo_g >> (8 * group)) & 0xFFu) | (((kb.hi >> (4 * group)) & 0xFu) << 8);
+            e_g8 = ((kb.lo_g8 >> (8 * group)) & 0xFFu) | (((kb.hi >> (16 + 4 * group)) & 0xFu) << 8);
+        } else {
+            const u32 shift = 16u * (u32)(group & 1);
+            e_g = ((group < 2 ? kb.g01 : kb.g23) >> shift) & 0xFFFFu;
+            e_g8 = ((group < 2 ? kb.g8_01 : kb.g8_23) >> shift) & 0xFFFFu;
+        }
+    }
+
+    // The scales of the record's groups of the lane's rows.
+    struct ScalesCarried {
+        u32 codes[2];
+        float d[2];
+        __device__ __forceinline__ float operator()(int r, int n) const {
+            const u32 code = (codes[r] >> (4 * (n / 2 + 4 * (n % 2)))) & 15u;
+            return d[r] * L::value(code);
+        }
+    };
+    struct ScalesHier {
+        u32 codes[2][2];
+        float d[2];
+        __device__ __forceinline__ float operator()(int r, int n) const {
+            if constexpr (COMPACT12) {
+                return d[r] * L::value(bits_of<3>(codes[r], 3u * (u32)n));
+            } else {
+                const u32 code = (codes[r][n / 8] >> (4 * (n % 8))) & 15u;
+                return d[r] * L::value(code);
+            }
+        }
+    };
+    typedef typename Select<CARRIED_COEFFS, ScalesCarried, ScalesHier>::type Scales;
+
+    __device__ static __forceinline__ Scales scales(const Record &rec, u32 t) {
+        Scales sc;
+        if constexpr (CARRIED_COEFFS) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                u32 codes = 0u;
+#pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    codes |= ((rec.w[2 * q + r] >> CARRIED) & 0x00010001u) << (4 * q);
+                codes <<= t;
+                codes |= seismic_shfl_xor_u32(codes, 1);
+                codes |= seismic_shfl_xor_u32(codes, 2);
+                sc.codes[r] = codes;
+                sc.d[r] = K::factors(rec.factors >> (16 * r)).x;
+            }
+        } else if constexpr (COMPACT12) {
+            const u32 quad = (threadIdx.x % 32) & ~3u;
+            const u32 w0 = seismic_shfl_idx_u32(rec.factors, quad + 0u);
+            const u32 w1 = seismic_shfl_idx_u32(rec.factors, quad + 1u);
+            const u32 w2 = seismic_shfl_idx_u32(rec.factors, quad + 2u);
+            const u32 w3 = seismic_shfl_idx_u32(rec.factors, quad + 3u);
+            sc.codes[0][0] = w0, sc.codes[0][1] = w1;
+            sc.codes[1][0] = w2, sc.codes[1][1] = w3;
+            sc.d[0] = K::factors(w1 >> 16).x;
+            sc.d[1] = K::factors(w3 >> 16).x;
+        } else {
+            const u32 quad = (threadIdx.x % 32) & ~3u;
+            sc.codes[0][0] = seismic_shfl_idx_u32(rec.f.x, quad + 0u);
+            sc.codes[0][1] = seismic_shfl_idx_u32(rec.f.y, quad + 0u);
+            sc.d[0] = K::factors(seismic_shfl_idx_u32(rec.f.x, quad + 1u)).x;
+            sc.codes[1][0] = seismic_shfl_idx_u32(rec.f.y, quad + 1u);
+            sc.codes[1][1] = seismic_shfl_idx_u32(rec.f.x, quad + 2u);
+            sc.d[1] = K::factors(seismic_shfl_idx_u32(rec.f.y, quad + 2u)).x;
+        }
+        return sc;
+    }
+
+    // Shared-memory point table:
+    // - magnitude grids (`iq2xxs` 1 KiB, `iq2xs` 2 KiB): 8 × 4-bit magnitude codes per point (`u32`)
+    // - trit grid (`iq1m` 4 KiB): 8 × 2-bit `(trit + 1)` codes per point (`u16`)
+    struct Table {
+        typename Select<G::magnitudes(), u32, u16>::type points[Pts::MASK + 1];
+    };
+    // The magnitude codes of a point word's four lanes, lane i at nibble i.
+    __device__ static __forceinline__ u32 magnitude_codes(u32 magnitudes) {
+        const u32 c = (magnitudes >> grids::magnitudes<Pts::GRID>::SHIFT) & 0x03030303u;
+        return (c & 0xFu) | ((c >> 4) & 0xF0u) | ((c >> 8) & 0xF00u) | ((c >> 12) & 0xF000u);
+    }
+    __device__ static __forceinline__ void form_table(Table &table, u32 thread, u32 threads) {
+        for (u32 i = thread; i <= Pts::MASK; i += threads) {
+            const uint2 point = Pts::template point<GlobalPoints>(i);
+            if constexpr (G::magnitudes()) {
+                table.points[i] = magnitude_codes(point.x) | (magnitude_codes(point.y) << 16);
+            } else {
+                const u32 c0 = __vadd4(point.x, 0x01010101u);
+                const u32 c1 = __vadd4(point.y, 0x01010101u);
+                const u32 lo = (c0 & 3u) | ((c0 >> 6) & 0xCu) | ((c0 >> 12) & 0x30u) | ((c0 >> 18) & 0xC0u);
+                const u32 hi = (c1 & 3u) | ((c1 >> 6) & 0xCu) | ((c1 >> 12) & 0x30u) | ((c1 >> 18) & 0xC0u);
+                table.points[i] = u16(lo | (hi << 8));
+            }
+        }
+    }
+    // All four operand pairs (values 2j, 2j + 1 in a[j]) of `entry` (group 32).
+    template <class O> __device__ static __forceinline__ void operands(const Table &table, u32 entry, u32 (&a)[4]);
+    // One half (values 4h..4h+3 in `low`, `high`) of `entry` (group 16).
+    template <class O>
+    __device__ static __forceinline__ void operands_half(const Table &table, u32 entry, int h, u32 &low, u32 &high);
+
+    // ---- GEMV in fragment order (`gemv_mma_group`, a pair with another
+    // representation or INT8 GEMV): the k-block's entries of rows g and g + 8
+    // gathered from the quad, and the record's scales.
+    typedef typename GridPlanes<G>::Raw Raw;
+    typedef Record Super;
+    __device__ __forceinline__ Super fetch_superblock(u64 tile, u64 superblock, u64, u32 lane) const {
+        return record(tile, superblock, lane);
+    }
+    // Rows g, g + 8 of k-block q (warp-collective).
+    __device__ __forceinline__ Raw raw(const Super &super, int q, u32 lane) const {
+        Raw raw;
+        const u32 quad = lane & ~3u;
+        if constexpr (COMPACT12) {
+            const u32 src0 = quad + (u32)(q / 2);
+            const u32 src1 = quad + 2u + (u32)(q / 2);
+            const u32 hi0 = seismic_shfl_idx_u32(super.hi[0], quad + (u32)q);
+            const u32 hi1 = seismic_shfl_idx_u32(super.hi[1], quad + (u32)q);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const u32 lo0 = seismic_shfl_idx_u32(super.lo[2 * (q % 2) + r], src0);
+                const u32 lo1 = seismic_shfl_idx_u32(super.lo[2 * (q % 2) + r], src1);
+                u32 *row = r == 0 ? raw.g : raw.g8;
+                row[0] = prmt(lo0, lo1, 0x5140u);
+                row[1] = prmt(lo0, lo1, 0x7362u);
+                row[2] = spread_nibbles((hi0 >> (16 * r)) & 0xFFFFu) |
+                         (spread_nibbles((hi1 >> (16 * r)) & 0xFFFFu) << 4);
+            }
+        } else {
+            u32 e[2][4];
+#pragma unroll
+            for (int r = 0; r < 2; ++r)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    e[r][j] = seismic_shfl_idx_u32(super.w[2 * q + r], quad + (u32)j);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                u32 *row = r == 0 ? raw.g : raw.g8;
+                if constexpr (GROUP == 32) {
+                    row[0] = prmt(e[r][0], e[r][1], 0x5410u);
+                    row[1] = prmt(e[r][2], e[r][3], 0x5410u);
+                    row[2] = prmt(e[r][0], e[r][1], 0x7632u);
+                    row[3] = prmt(e[r][2], e[r][3], 0x7632u);
+                } else {
+                    row[0] = prmt(e[r][0], e[r][2], 0x5410u);
+                    row[1] = prmt(e[r][0], e[r][2], 0x7632u);
+                    row[2] = prmt(e[r][1], e[r][3], 0x5410u);
+                    row[3] = prmt(e[r][1], e[r][3], 0x7632u);
+                }
+            }
+        }
+        raw.t = lane % 4;
+        return raw;
+    }
+    struct Block {
+        float scale[2][4 * GROUPS];
+    };
+    __device__ __forceinline__ Block block(u64 tile, u64 superblock, u32 lane) const {
+        const Scales scale = scales(record(tile, superblock, lane), lane % 4);
+        Block blk;
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int n = 0; n < 4 * GROUPS; ++n)
+                blk.scale[r][n] = scale(r, n);
+        return blk;
+    }
+    __device__ __forceinline__ void coefficients(const Block &blk, int q, Coefficients<GROUPS> &c) const {
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int group = 0; group < GROUPS; ++group)
+                c.scale[r][group] = blk.scale[r][GROUPS * q + group];
+    }
+    template <class O, class Src = GlobalPoints>
+    __device__ __forceinline__ void decode(const Raw &raw, int step, u32 (&a)[4]) const {
+        Twos::template decode<O, GridPlanes<G>, Src>(raw, step, a);
+    }
+    // The int8 MMA's registers of k-block half h, in entry order
+    // (`GridPlanes::s8_half`) or slot order (`Packed::s8_half`), the GEMM's
+    // as `s8_gemm_entries` derives it.
+    static constexpr bool S8_ENTRIES = true;
+    static constexpr bool S8_GEMM_ENTRIES = s8_gemm_entries<GridPlanes<G>, GROUP>();
+    template <class Src = GlobalPoints, bool ENTRIES = S8_ENTRIES>
+    __device__ __forceinline__ void s8_half(const Raw &raw, int h, u32 (&a)[4]) const {
+        if constexpr (ENTRIES) {
+            GridPlanes<G>::template s8_half<Src>(raw, h, a);
+        } else {
+            const S8Pair first = Twos::template s8<GridPlanes<G>>(raw, 2 * h),
+                         second = Twos::template s8<GridPlanes<G>>(raw, 2 * h + 1);
+            a[0] = first.row_g, a[1] = first.row_g8, a[2] = second.row_g, a[3] = second.row_g8;
+        }
+    }
+
+    // ---- GEMM: 8-byte chunks per k-block (32 chunks for 16b, 24 for 12b).
+    static constexpr int CHUNKS = COMPACT12 ? 24 : 32;
+    static constexpr int CHUNK_BYTES = 8;
+    __device__ __forceinline__ const u8 *chunk_source(u64 tile, u64 kblock, u32 chunk) const {
+        if constexpr (COMPACT12) {
+            const u64 sb = kblock / 4;
+            const u32 q = (u32)(kblock % 4);
+            if (chunk < 16) {
+                const u32 g = chunk / 2, par = chunk % 2;
+                const u32 lane = 4 * g + 2 * par + q / 2;
+                return entries_at(tile, sb) + lane * 16 + (q % 2) * 8;
+            }
+            const u32 g = chunk - 16;
+            return entries_at(tile, sb) + 512 + (4 * g + q) * 8;
+        } else {
+            return entries_at(tile, kblock / 4) + kblock % 4 / 2 * 512 + chunk * 16 + kblock % 2 * 8;
+        }
+    }
+    __device__ __forceinline__ Raw from_shared(const u8 *staged, u32 lane) const {
+        Raw raw;
+        if constexpr (COMPACT12) {
+            const u32 g = lane / 4;
+            const uint4 lo = *reinterpret_cast<const uint4 *>(staged + 16 * g);
+            const uint2 hi = *reinterpret_cast<const uint2 *>(staged + 128 + 8 * g);
+            raw.g[0] = prmt(lo.x, lo.z, 0x5140u);
+            raw.g[1] = prmt(lo.x, lo.z, 0x7362u);
+            raw.g[2] = spread_nibbles(hi.x & 0xFFFFu) | (spread_nibbles(hi.y & 0xFFFFu) << 4);
+            raw.g8[0] = prmt(lo.y, lo.w, 0x5140u);
+            raw.g8[1] = prmt(lo.y, lo.w, 0x7362u);
+            raw.g8[2] = spread_nibbles(hi.x >> 16) | (spread_nibbles(hi.y >> 16) << 4);
+        } else {
+            // Lanes 4g .. 4g + 3's staged bytes.
+            const uint4 low = *reinterpret_cast<const uint4 *>(staged + 32 * (lane / 4));
+            const uint4 high = *reinterpret_cast<const uint4 *>(staged + 32 * (lane / 4) + 16);
+            const uint2 e[4] = {make_uint2(low.x, low.y), make_uint2(low.z, low.w), make_uint2(high.x, high.y),
+                                make_uint2(high.z, high.w)};
+            if constexpr (GROUP == 32) {
+                raw.g[0] = prmt(e[0].x, e[1].x, 0x5410u), raw.g[1] = prmt(e[2].x, e[3].x, 0x5410u);
+                raw.g[2] = prmt(e[0].x, e[1].x, 0x7632u), raw.g[3] = prmt(e[2].x, e[3].x, 0x7632u);
+                raw.g8[0] = prmt(e[0].y, e[1].y, 0x5410u), raw.g8[1] = prmt(e[2].y, e[3].y, 0x5410u);
+                raw.g8[2] = prmt(e[0].y, e[1].y, 0x7632u), raw.g8[3] = prmt(e[2].y, e[3].y, 0x7632u);
+            } else {
+                raw.g[0] = prmt(e[0].x, e[2].x, 0x5410u), raw.g[1] = prmt(e[0].x, e[2].x, 0x7632u);
+                raw.g[2] = prmt(e[1].x, e[3].x, 0x5410u), raw.g[3] = prmt(e[1].x, e[3].x, 0x7632u);
+                raw.g8[0] = prmt(e[0].y, e[2].y, 0x5410u), raw.g8[1] = prmt(e[0].y, e[2].y, 0x7632u);
+                raw.g8[2] = prmt(e[1].y, e[3].y, 0x5410u), raw.g8[3] = prmt(e[1].y, e[3].y, 0x7632u);
+            }
+        }
+        raw.t = lane % 4;
+        return raw;
+    }
+    // A row's staged factor words per superblock: 1 (iq2xxs), 2 (iq1m), 3 (iq2xs).
+    static constexpr int SUPER_WORDS = CARRIED_COEFFS ? 1 : (int)(ROW_FACTOR_BYTES / 4);
+    __device__ __forceinline__ const u8 *super_word(u64 row, u64 superblock, int word) const {
+        if constexpr (CARRIED_COEFFS) {
+            return factors_at(row / 16, superblock) + 4 * (row % 8);
+        } else {
+            return factors_at(row / 16, superblock) + record_factor_place((u32)(row % 16)) * ROW_FACTOR_BYTES +
+                   4 * (u32)word;
+        }
+    }
+    __device__ static __forceinline__ int word_kblock(int) { return 0; }
+    __device__ __forceinline__ void staged_coefficient(const u32 *words, const u8 *codes, u32 r, u64 kblock, int group,
+                                                       float &scale, float &bias) const {
+        if constexpr (CARRIED_COEFFS) {
+            const uint4 low = *reinterpret_cast<const uint4 *>(codes + 32 * (r % 8));
+            const uint4 high = *reinterpret_cast<const uint4 *>(codes + 32 * (r % 8) + 16);
+            const u32 half = r / 8, shift = CARRIED + 16 * group;
+            const u32 code = (((half ? low.y : low.x) >> shift) & 1u) | ((((half ? low.w : low.z) >> shift) & 1u) << 1) |
+                             ((((half ? high.y : high.x) >> shift) & 1u) << 2) |
+                             ((((half ? high.w : high.z) >> shift) & 1u) << 3);
+            scale = K::factors(words[0] >> (16 * (r / 8))).x * L::value(code);
+        } else if constexpr (COMPACT12) {
+            const u32 g = (u32)(kblock % 4) * 4u + (u32)group;
+            const u32 w[2] = {words[0], words[1]};
+            const u32 code = bits_of<3>(w, 3u * g);
+            scale = K::factors(words[1] >> 16).x * L::value(code);
+        } else {
+            const u32 g = (u32)(kblock % 4) * 4u + (u32)group;
+            const u32 code = (words[g / 8] >> (4 * (g % 8))) & 15u;
+            scale = K::factors(words[2]).x * L::value(code);
+        }
+        bias = 0.0f;
+    }
+
+    // ---- One row's values (`row_values16`), read by a lane alone.
+    __device__ __forceinline__ u32 entry_word(u64 tile, u64 kblock, u32 lane, u32 r) const {
+        return seismic_ld_nc_u32(entries_at(tile, kblock / 4) + kblock % 4 / 2 * 512 + 16 * lane +
+                                 4 * (kblock % 2 * 2 + r));
+    }
+    __device__ __forceinline__ Raw fetch(u64 tile, u64 kblock, u32 lane) const {
+        Raw raw;
+        if constexpr (COMPACT12) {
+            const u64 sb = kblock / 4;
+            const u32 q = (u32)(kblock % 4), g = lane / 4;
+            const u8 *at = entries_at(tile, sb);
+            const u32 l0 = 4 * g + q / 2, l1 = 4 * g + 2 + q / 2;
+            const u32 lo0_g = seismic_ld_nc_u32(at + l0 * 16 + (q % 2) * 8);
+            const u32 lo0_g8 = seismic_ld_nc_u32(at + l0 * 16 + (q % 2) * 8 + 4);
+            const u32 lo1_g = seismic_ld_nc_u32(at + l1 * 16 + (q % 2) * 8);
+            const u32 lo1_g8 = seismic_ld_nc_u32(at + l1 * 16 + (q % 2) * 8 + 4);
+            const uint2 hi = seismic_ld_nc_v2(at + 512 + (4 * g + q) * 8);
+            raw.g[0] = prmt(lo0_g, lo1_g, 0x5140u);
+            raw.g[1] = prmt(lo0_g, lo1_g, 0x7362u);
+            raw.g[2] = spread_nibbles(hi.x & 0xFFFFu) | (spread_nibbles(hi.y & 0xFFFFu) << 4);
+            raw.g8[0] = prmt(lo0_g8, lo1_g8, 0x5140u);
+            raw.g8[1] = prmt(lo0_g8, lo1_g8, 0x7362u);
+            raw.g8[2] = spread_nibbles(hi.x >> 16) | (spread_nibbles(hi.y >> 16) << 4);
+        } else {
+            const u32 quad = lane & ~3u;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                u32 e[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    e[j] = entry_word(tile, kblock, quad + (u32)j, (u32)r);
+                u32 *row = r == 0 ? raw.g : raw.g8;
+                if constexpr (GROUP == 32) {
+                    row[0] = prmt(e[0], e[1], 0x5410u);
+                    row[1] = prmt(e[2], e[3], 0x5410u);
+                    row[2] = prmt(e[0], e[1], 0x7632u);
+                    row[3] = prmt(e[2], e[3], 0x7632u);
+                } else {
+                    row[0] = prmt(e[0], e[2], 0x5410u);
+                    row[1] = prmt(e[0], e[2], 0x7632u);
+                    row[2] = prmt(e[1], e[3], 0x5410u);
+                    row[3] = prmt(e[1], e[3], 0x7632u);
+                }
+            }
+        }
+        raw.t = lane % 4;
+        return raw;
+    }
+    __device__ __forceinline__ void coefficient(u64 row, u64 kblock, int group, float &scale, float &bias) const {
+        const u64 tile = row / 16;
+        if constexpr (CARRIED_COEFFS) {
+            const u32 g = (u32)(row % 8), r = (u32)(row % 16 / 8);
+            u32 s = 0;
+#pragma unroll
+            for (u32 j = 0; j < 4; ++j)
+                s |= ((entry_word(tile, kblock, 4 * g + j, r) >> (CARRIED + 16 * group)) & 1u) << j;
+            const u32 d = seismic_ld_nc_u32(factors_at(tile, kblock / 4) + 4 * g);
+            scale = K::factors(d >> (16 * r)).x * L::value(s);
+        } else if constexpr (COMPACT12) {
+            const u8 *f = factors_at(tile, kblock / 4) + record_factor_place((u32)(row % 16)) * 8;
+            const u32 w[2] = {seismic_ld_nc_u32(f), seismic_ld_nc_u32(f + 4)};
+            const u32 g = (u32)(kblock % 4) * 4u + (u32)group;
+            scale = K::factors(w[1] >> 16).x * L::value(bits_of<3>(w, 3u * g));
+        } else {
+            const u8 *f = factors_at(tile, kblock / 4) + record_factor_place((u32)(row % 16)) * 12;
+            const u32 g = (u32)(kblock % 4) * 4u + (u32)group;
+            const u32 sw = seismic_ld_nc_u32(f + 4 * (g / 8));
+            const u32 d = seismic_ld_nc_u32(f + 8);
+            scale = K::factors(d).x * L::value((sw >> (4 * (g % 8))) & 15u);
+        }
+        bias = 0.0f;
+    }
+    __device__ __forceinline__ u32 code(const Raw &raw, int step, u32 slot) const {
+        return GridPlanes<G>::code(raw, step, slot);
+    }
+    __device__ static __forceinline__ float apply(u32 code, float scale, float bias) {
+        return coded_value<Twos, BIAS>(code, scale, bias);
+    }
+};
+
+// A records grid's magnitude operands per operand type O
+// (`grids::magnitudes`): its operand bytes and the PRMT selector byte of each
+// magnitude code's positive operand; bf16 negates by selector (sign bit i to
+// bit 6 of the selector), f16 by the operand's sign bit.
+template <u32 GRID, class O> struct GridOperands;
+template <u32 GRID> struct GridOperands<GRID, OpBF16> : grids::magnitudes<GRID>::bf16 {
+    static constexpr bool SIGNED_SELECTORS = true;
+};
+template <u32 GRID> struct GridOperands<GRID, OpF16> : grids::magnitudes<GRID>::f16 {
+    static constexpr bool SIGNED_SELECTORS = false;
+};
+
+template <class G, class K>
+template <class O>
+__device__ __forceinline__ void Records<G, K>::operands(const Table &table, u32 entry, u32 (&a)[4]) {
+    using P = GridOperands<Pts::GRID, O>;
+    const u32 codes = table.points[entry & Pts::MASK];
+    const u32 signs = G::signs(entry);
+    // Selector bytes of values 0..3 and 4..7.
+    u32 low = prmt(P::SELECTORS, 0u, codes), high = prmt(P::SELECTORS, 0u, codes >> 16);
+    if constexpr (P::SIGNED_SELECTORS) {
+        // Sign bit i to bit 6 of selector byte i % 4.
+        low |= ((signs & 15u) * (0x00204081u << 6)) & 0x40404040u;
+        high |= ((signs >> 4) * (0x00204081u << 6)) & 0x40404040u;
+    }
+    a[0] = prmt(P::LOW, P::HIGH, low);
+    a[1] = prmt(P::LOW, P::HIGH, low >> 16);
+    a[2] = prmt(P::LOW, P::HIGH, high);
+    a[3] = prmt(P::LOW, P::HIGH, high >> 16);
+    if constexpr (!P::SIGNED_SELECTORS) {
+        // Sign bits 2j, 2j + 1 to bits 15, 31 of pair j.
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            a[j] ^= (((signs >> (2 * j)) & 1u) << 15) | (((signs >> (2 * j + 1)) & 1u) << 31);
+    }
+}
+
+template <class G, class K>
+template <class O>
+__device__ __forceinline__ void Records<G, K>::operands_half(const Table &table, u32 entry, int h, u32 &low,
+                                                             u32 &high) {
+    if constexpr (G::magnitudes()) {
+        using P = GridOperands<Pts::GRID, O>;
+        const u32 codes = table.points[entry & Pts::MASK];
+        const u32 signs = G::signs(entry);
+        u32 sel = prmt(P::SELECTORS, 0u, h ? (codes >> 16) : codes);
+        if constexpr (P::SIGNED_SELECTORS) {
+            sel |= (((h ? (signs >> 4) : (signs & 15u)) * (0x00204081u << 6)) & 0x40404040u);
+        }
+        low = prmt(P::LOW, P::HIGH, sel);
+        high = prmt(P::LOW, P::HIGH, sel >> 16);
+        if constexpr (!P::SIGNED_SELECTORS) {
+            const u32 hs = signs >> (4 * h);
+            low ^= ((hs & 1u) << 15) | (((hs >> 1) & 1u) << 31);
+            high ^= (((hs >> 2) & 1u) << 15) | (((hs >> 3) & 1u) << 31);
+        }
+    } else {
+        // IQ1_M: 8 × 2-bit (trit + 1) in `u16`; half h is byte h.
+        const u32 packed = (u32)table.points[entry & Pts::MASK] >> (8 * h);
+        const u32 p01 = ((packed & 3u) | ((packed & 0xCu) << 6)) * 0x11u + 0x4040u;
+        const u32 p23 = (((packed >> 4) & 3u) | (((packed >> 4) & 0xCu) << 6)) * 0x11u + 0x4040u;
+        const bool d = ((entry >> G::delta_bit()) & 1u) != 0u;
+        if constexpr (Same<O, OpBF16>::value) {
+            const u32 lo_tbl = d ? 0x00E08010u : 0x001080E0u;
+            const u32 hi_tbl = d ? 0x0040BFC1u : 0x00413FC0u;
+            low = prmt(lo_tbl, hi_tbl, p01);
+            high = prmt(lo_tbl, hi_tbl, p23);
+        } else {
+            const u32 lo_tbl = d ? 0x00000080u : 0x00800000u;
+            const u32 hi_tbl = d ? 0x0047BCC8u : 0x00483CC7u;
+            low = prmt(lo_tbl, hi_tbl, p01);
+            high = prmt(lo_tbl, hi_tbl, p23);
+        }
+    }
+}
+
+
+// Dense weights of element E (row-major [rows, K], unpadded, row stride
+// `stride` elements) in the decoder interface: the lane's fragment elements are
+// loaded directly (rows past `rows` read as zero), and there is no scale or
+// bias (one group of 32 codes with scale 1). An operand of E's own 16-bit
+// type is exact; any other E is rounded to the operand type (as the GEMM
+// rounds dequantized packed weights). The GEMM reads fragments from global
+// memory rather than staging them (`DENSE`); 16-bit dense weights (BF16/F16)
+// also admit the INT8 GEMM via on-the-fly per-32 symmetric s8 quantization.
+template <class E> struct Dense {
+    using Elem = E;
+    const u8 *base;
+    u64 stride;
+    u64 rows;
+    u64 col_stride = 1;
+
+    __device__ __forceinline__ float ordered_at(u64 row, u64 col, u64 cols) const {
+        return (row < rows && col < cols) ? element::at<E>(base, row * stride + col * col_stride) : 0.0f;
+    }
+    // Element `col` of row `row` (a gather's, <seismic/gather.cuh>).
+    __device__ __forceinline__ float value(u64 row, u64 col) const {
+        return element::at<E>(base, row * stride + col * col_stride);
+    }
+
+    static constexpr int GROUP = 32;
+    static constexpr int GROUPS = 2;
+    static constexpr bool BIAS = false;
+    static constexpr bool DENSE = true;
+    static constexpr bool SCALED_GEMM = false;
+    static constexpr bool S8_GEMM_ENTRIES = true;
+    static constexpr int WORDS = E::bytes / 2; // 32-bit words per fragment register
+    // Fragment register i of k16 step s: elements (2 per register) in words
+    // w[s][i][0..WORDS).
+    struct Raw {
+        u32 w[4][4][WORDS];
+    };
+    __device__ __forceinline__ Raw fetch(u64 tile, u64 kblock, u32 lane) const {
+        return fetch_rows(tile * 16 + lane / 4, tile * 16 + lane / 4 + 8, kblock, lane % 4);
+    }
+    // Rows a and b as the lane's rows g and g + 8.
+    __device__ __forceinline__ Raw fetch_rows(u64 a, u64 b, u64 kblock, u32 t) const {
+        Raw raw;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const u64 row = half == 0 ? a : b;
+            const bool valid = row < rows;
+            const u8 *line = base + (valid ? row : 0) * stride * E::bytes;
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+#pragma unroll
+                for (int upper = 0; upper < 2; ++upper) {
+                    // Register half + 2 * upper: k = 16 s + 2 t (+ 8 when upper).
+                    const u8 *at = line + (kblock * 64 + 16 * s + 2 * t + 8 * upper) * E::bytes;
+#pragma unroll
+                    for (int word = 0; word < WORDS; ++word)
+                        raw.w[s][half + 2 * upper][word] =
+                            valid ? seismic_ld_nc_u32(at + 4 * word) : 0u;
+                }
+        }
+        return raw;
+    }
+    // GEMV: a superblock's k-blocks, fetched when the superblock is staged so
+    // that its loads are in flight while the previous one computes.
+    struct Super {
+        Raw raw[4];
+    };
+    __device__ __forceinline__ Super fetch_superblock(u64 tile, u64 superblock, u64 kblocks, u32 lane) const {
+        Super super;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            if (4 * superblock + q < kblocks)
+                super.raw[q] = fetch(tile, 4 * superblock + q, lane);
+        return super;
+    }
+    __device__ __forceinline__ Raw raw(const Super &super, int q, u32) const { return super.raw[q]; }
+    // GEMV in the permuted column order (`gemv_column`): lane (g, t) holds
+    // k-block columns 16 t .. 16 t + 15 of rows g and g + 8, register
+    // (s, half + 2 upper) the pair at 16 t + 4 s + 2 upper, so each row's 16
+    // columns load as whole 16-byte vectors. A GEMV sums over k, so the
+    // activations read the same columns and the product is unchanged.
+    static constexpr bool GEMV_PERMUTED = true;
+    __device__ __forceinline__ Super fetch_superblock_permuted(u64 tile, u64 superblock, u64 kblocks,
+                                                               u32 lane) const {
+        Super super;
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+            if (4 * superblock + q < kblocks)
+                super.raw[q] = fetch_rows_permuted(tile * 16 + lane / 4, tile * 16 + lane / 4 + 8, 4 * superblock + q,
+                                                   lane % 4);
+        return super;
+    }
+    // Rows a and b as the lane's rows g and g + 8, in the permuted order.
+    __device__ __forceinline__ Raw fetch_rows_permuted(u64 a, u64 b, u64 kblock, u32 t) const {
+        constexpr int VECTORS = E::bytes; // 16-byte vectors of a lane's 16 columns
+        Raw raw;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const u64 row = half == 0 ? a : b;
+            const bool valid = row < rows;
+            const u8 *at = base + ((valid ? row : 0) * stride + kblock * 64 + 16 * t) * E::bytes;
+            u32 words[4 * VECTORS];
+#pragma unroll
+            for (int v = 0; v < VECTORS; ++v) {
+                const uint4 x = valid ? seismic_ld_nc_v4(at + 16 * v) : make_uint4(0u, 0u, 0u, 0u);
+                words[4 * v] = x.x, words[4 * v + 1] = x.y, words[4 * v + 2] = x.z, words[4 * v + 3] = x.w;
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+#pragma unroll
+                for (int upper = 0; upper < 2; ++upper)
+#pragma unroll
+                    for (int word = 0; word < WORDS; ++word)
+                        raw.w[s][half + 2 * upper][word] = words[(4 * s + 2 * upper) * E::bytes / 4 + word];
+        }
+        return raw;
+    }
+    // The two elements of register i, as F32.
+    __device__ static __forceinline__ float2 pair(const Raw &raw, int step, int i) {
+        if constexpr (E::bytes == 4)
+            return make_float2(__uint_as_float(raw.w[step][i][0]), __uint_as_float(raw.w[step][i][1]));
+        else
+            return E::unpack2(raw.w[step][i][0]);
+    }
+    // (Dense values read no grid points: `Src` is the decoders' common signature.)
+    template <class O, class = GlobalPoints>
+    __device__ __forceinline__ void decode(const Raw &raw, int step, u32 (&a)[4]) const {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if constexpr (NativeOperand<O, E>::value) {
+                a[i] = raw.w[step][i][0];
+            } else {
+                const float2 values = pair(raw, step, i);
+                a[i] = O::pack(values.x, values.y);
+            }
+        }
+    }
+    // Convert four 16-bit dense fragment registers loaded directly from shared
+    // memory (`ldmatrix.x4`) into operand `O` (a no-op when `E` is already `O`).
+    template <class O>
+    __device__ static __forceinline__ void decode_staged(u32 (&a)[4]) {
+        static_assert(E::bytes == 2, "staged dense fragments are 16-bit");
+        if constexpr (!NativeOperand<O, E>::value) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 values = E::unpack2(a[i]);
+                a[i] = O::pack(values.x, values.y);
+            }
+        }
+    }
+    struct Block {};
+    __device__ __forceinline__ Block block(u64, u64, u32) const { return Block{}; }
+    __device__ __forceinline__ Block block_rows(u64, u64, u64) const { return Block{}; }
+    __device__ __forceinline__ void coefficients(const Block &, int, Coefficients<GROUPS> &c) const {
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int group = 0; group < GROUPS; ++group) {
+                c.scale[r][group] = 1.0f;
+                c.bias[r][group] = 0.0f;
+            }
+    }
+    // GEMM: nothing is staged; fragments come from `fetch`.
+    static constexpr int CHUNKS = 0;
+    static constexpr int CHUNK_BYTES = 16;
+    static constexpr int SUPER_WORDS = 0;
+    __device__ __forceinline__ const u8 *chunk_source(u64, u64, u32) const { return base; }
+    __device__ __forceinline__ const u8 *super_word(u64, u64, int) const { return base; }
+    __device__ static __forceinline__ int word_kblock(int) { return 0; }
+    __device__ __forceinline__ void staged_coefficient(const u32 *, const u8 *, u32, u64, int, float &scale,
+                                                       float &bias) const {
+        scale = 1.0f;
+        bias = 0.0f;
+    }
+    // Rows: the element of fragment slot `slot` (register slot % 4, low half
+    // for slot < 4) of step `step`, as bits; `apply` converts it.
+    __device__ __forceinline__ u32 code(const Raw &raw, int step, u32 slot) const {
+        if constexpr (E::bytes == 4)
+            return raw.w[step][slot % 4][slot / 4];
+        else
+            return (raw.w[step][slot % 4][0] >> (16 * (slot / 4))) & 0xFFFFu;
+    }
+    __device__ static __forceinline__ float apply(u32 code, float, float) {
+        if constexpr (E::bytes == 4)
+            return __uint_as_float(code);
+        else
+            return E::load((typename E::storage)code);
+    }
+    __device__ __forceinline__ void coefficient(u64, u64, int, float &scale, float &bias) const {
+        scale = 1.0f;
+        bias = 0.0f;
+    }
+};
+
+// The decoder of a packed element's emitted decode axes (`_CODE*`,
+// `_COEFF*`): each axis value's component, chosen in one place.
+
+template <u32 CODES, int OFFSET, u32 TABLE> struct CodesOf;
+template <int OFFSET, u32 TABLE> struct CodesOf<SEISMIC_CODES_UNSIGNED, OFFSET, TABLE> { typedef Linear<0> type; };
+template <int OFFSET, u32 TABLE> struct CodesOf<SEISMIC_CODES_OFFSET, OFFSET, TABLE> { typedef Linear<(u32)OFFSET> type; };
+template <int OFFSET, u32 TABLE> struct CodesOf<SEISMIC_CODES_TWOS, OFFSET, TABLE> { typedef Twos type; };
+template <int OFFSET, u32 TABLE> struct CodesOf<SEISMIC_CODES_TABLE, OFFSET, TABLE> { typedef Table<TABLE> type; };
+template <int OFFSET, u32 TABLE> struct CodesOf<SEISMIC_CODES_ODD, OFFSET, TABLE> { typedef Odd<(u32)OFFSET> type; };
+template <int OFFSET, u32 TABLE> struct CodesOf<SEISMIC_CODES_E4M3, OFFSET, TABLE> { typedef E4M3 type; };
+
+template <u32 SCALE> struct ScaleOf;
+template <> struct ScaleOf<SEISMIC_SCALE_F16> { typedef F16Scale type; };
+template <> struct ScaleOf<SEISMIC_SCALE_BF16> { typedef BF16Scale type; };
+template <> struct ScaleOf<SEISMIC_SCALE_F32> { typedef F32Scale type; };
+template <> struct ScaleOf<SEISMIC_SCALE_E8M0> { typedef E8M0Scale type; };
+template <> struct ScaleOf<SEISMIC_SCALE_UE4M3> { typedef UE4M3Scale type; };
+
+template <u32 LOCAL, u32 BITS, int OFFSET> struct LocalOf;
+template <u32 BITS, int OFFSET> struct LocalOf<SEISMIC_CODES_UNSIGNED, BITS, OFFSET> { typedef OffsetCode<0> type; };
+template <u32 BITS, int OFFSET> struct LocalOf<SEISMIC_CODES_TWOS, BITS, OFFSET> { typedef TwosCode<BITS> type; };
+template <u32 BITS, int OFFSET> struct LocalOf<SEISMIC_CODES_OFFSET, BITS, OFFSET> { typedef OffsetCode<OFFSET> type; };
+template <u32 BITS, int OFFSET> struct LocalOf<SEISMIC_CODES_ODD, BITS, OFFSET> { typedef OddCode<OFFSET> type; };
+
+// A hierarchical group's bias of kind BIAS (`SEISMIC_BIAS_KIND_*`, 0 for
+// none): a minimum of sign SIGN or a signed bias of exponent
+// SIGNED_EXPONENT under SCALE_BITS-bit scale codes.
+template <u32 BIAS, int SIGN, int SIGNED_EXPONENT, u32 SCALE_BITS> struct BiasOf;
+template <int SIGN, int SIGNED_EXPONENT, u32 SCALE_BITS> struct BiasOf<0, SIGN, SIGNED_EXPONENT, SCALE_BITS> {
+    typedef NoBias type;
+};
+template <int SIGN, int SIGNED_EXPONENT, u32 SCALE_BITS>
+struct BiasOf<SEISMIC_BIAS_KIND_MINIMUM, SIGN, SIGNED_EXPONENT, SCALE_BITS> {
+    typedef MinimumBias<SIGN> type;
+};
+template <int SIGN, int SIGNED_EXPONENT, u32 SCALE_BITS>
+struct BiasOf<SEISMIC_BIAS_KIND_SIGNED, SIGN, SIGNED_EXPONENT, SCALE_BITS> {
+    typedef SignedBias<SIGNED_EXPONENT, SCALE_BITS> type;
+};
+
+template <u32 COEFF, u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
+          int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
+          int SIGNED_EXPONENT>
+struct CoefficientsOf;
+template <u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
+          int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
+          int SIGNED_EXPONENT>
+struct CoefficientsOf<SEISMIC_COEFF_DIRECT, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP, EXPONENT,
+                      CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
+                      SIGNED_EXPONENT> {
+    typedef Direct<typename ScaleOf<SCALE>::type, (int)GROUP, BIAS == SEISMIC_BIAS_KIND_MINIMUM, (int)STORAGE,
+                   CODE_EXPONENT>
+        type;
+};
+// Hierarchical coefficients' factors are per factor group; their
+// local codes are in the scales plane (`Hier`) or, where CARRIED is not 0,
+// at entry bit CARRIED of grid entries (`CarriedHier`); a scale code is
+// LOCAL_SCALE_BITS of a local code's LOCAL_BITS (under a signed bias, all
+// but its sign bit).
+template <u32 SCALE, u32 BIAS, int BIAS_SIGN, u32 GROUP, u32 STORAGE, u32 FACTOR_GROUP, int EXPONENT,
+          int CODE_EXPONENT, u32 LOCAL_BITS, u32 LOCAL_SCALE_BITS, u32 LOCAL, int LOCAL_OFFSET, u32 CARRIED,
+          int SIGNED_EXPONENT>
+struct CoefficientsOf<SEISMIC_COEFF_HIER, SCALE, BIAS, BIAS_SIGN, GROUP, STORAGE, FACTOR_GROUP, EXPONENT,
+                      CODE_EXPONENT, LOCAL_BITS, LOCAL_SCALE_BITS, LOCAL, LOCAL_OFFSET, CARRIED,
+                      SIGNED_EXPONENT> {
+    typedef typename ScaleOf<SCALE>::type FS;
+    typedef typename BiasOf<BIAS, BIAS_SIGN, SIGNED_EXPONENT, LOCAL_SCALE_BITS>::type B;
+    typedef typename LocalOf<LOCAL, LOCAL_SCALE_BITS, LOCAL_OFFSET>::type L;
+    typedef typename Select<CARRIED != 0,
+                            CarriedHier<FS, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, (int)GROUP, (int)FACTOR_GROUP,
+                                        CARRIED, B>,
+                            Hier<FS, EXPONENT, CODE_EXPONENT, LOCAL_BITS, L, (int)GROUP, (int)FACTOR_GROUP, B>>::type type;
+};
+
+// The decoder of code axes CODES .. LANES, SIGNS .. DELTA_BIT (grid codes)
+// under coefficients K (`PACKETS_COEFFICIENTS`), RECORDS when
+// the GEMV reads the weight as records (`_FORM_GEMV_RECORDS`, the runtime's
+// form admission, whose layout holds the codes in records), FOLD when the
+// weight is admitted to the scaled GEMM (`_FORM_GEMM_FOLD`, the runtime's
+// form admission) and LOCAL the sign with which the int8 GEMM multiplies
+// local codes into the codes (`_FORM_INT8_LOCAL`, `Packed::int8_local`), and
+// S8_ENTRIES the order of its int8 codes as the runtime declares it
+// (`_FORM_S8_ENTRIES`), which its producer's own (`S8_ENTRIES`) must be.
+template <u32 CODES, u32 LOW, u32 HIGH, int OFFSET, u32 TABLE, u32 GRID, u32 INDEX_BITS, u32 LANES, u32 SIGNS,
+          u32 DELTA, u32 DELTA_EXPONENT, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT, class K, bool RECORDS,
+          int OPERAND_RECIPE, bool FOLD, int LOCAL, bool S8_ENTRIES>
+struct Decoder {
+    static_assert(!RECORDS, "only grid codes are held in records");
+    static_assert(!S8_ENTRIES, "only grid codes' int8 codes are in entry order");
+    typedef Packed<Planes<(int)LOW, (int)HIGH, K::WHOLE>, typename CodesOf<CODES, OFFSET, TABLE>::type, K, FOLD,
+                   OPERAND_RECIPE, LOCAL>
+        type;
+};
+// A grid code under its coefficients: with carried coefficient codes of
+// whole-byte entries, the `mma16` records, else the grids plane (and its
+// high plane, carrying such codes past the entries' whole bytes:
+// `CarriedPlanes`), all multiplied through the scaled GEMM.
+template <u32 LOW, u32 HIGH, int OFFSET, u32 TABLE, u32 GRID, u32 INDEX_BITS, u32 LANES, u32 SIGNS, u32 DELTA,
+          u32 DELTA_EXPONENT, u32 SIGN_BIT, u32 SIGN_BITS, u32 DELTA_BIT, class K, bool RECORDS, int OPERAND_RECIPE,
+          bool FOLD, int LOCAL, bool S8_ENTRIES>
+struct Decoder<SEISMIC_CODES_GRID, LOW, HIGH, OFFSET, TABLE, GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT,
+               SIGN_BIT, SIGN_BITS, DELTA_BIT, K, RECORDS, OPERAND_RECIPE, FOLD, LOCAL, S8_ENTRIES> {
+    static_assert(OPERAND_RECIPE == 0, "grid codes have no quantized operand recipe");
+    static_assert(FOLD, "grid codes are admitted to the scaled GEMM only");
+    static_assert(S8_ENTRIES, "grid codes' int8 codes are in entry order (`GridPlanes::s8_half`)");
+    typedef typename GridCodesOf<LOW, HIGH, GRID, INDEX_BITS, LANES, SIGNS, DELTA, DELTA_EXPONENT, SIGN_BIT,
+                                 SIGN_BITS, DELTA_BIT>::type Codes;
+    typedef GridPlanes<Codes> P;
+    typedef typename Select<IsCarried<K>::value && !RECORDS, CarriedPlanes<K, P>, K>::type PK;
+    typedef typename Select<RECORDS, Records<Codes, K>, Packed<P, Twos, PK, FOLD, 0, LOCAL>>::type type;
+};
+
+// The grid whose points weights W decode (`GridPlanes`, `Records`), 0 for
+// weights that read none.
+template <class W, class = void> struct GridOf {
+    static constexpr u32 value = 0;
+};
+template <class W> struct GridOf<W, decltype(void(W::planes::codes::points::GRID))> {
+    static constexpr u32 value = W::planes::codes::points::GRID;
+};
+template <class G, class K> struct GridOf<Records<G, K>> {
+    static constexpr u32 value = G::points::GRID;
+};
+// A list of weight types.
+template <class... Ws> struct List {};
+// Fills the block's copy of each distinct grid the listed weights read.
+template <u32... SEEN> struct PointsStager {
+    __device__ static __forceinline__ void run(List<>) {}
+    template <class W, class... Rest> __device__ static __forceinline__ void run(List<W, Rest...>) {
+        constexpr u32 GRID = GridOf<W>::value;
+        if constexpr (GRID != 0 && ((GRID != SEEN) && ...)) {
+            stage_block_points<GRID>();
+            PointsStager<SEEN..., GRID>::run(List<Rest...>{});
+        } else {
+            PointsStager<SEEN...>::run(List<Rest...>{});
+        }
+    }
+};
+
+} // namespace detail
+
+// The grid weights W decode (its `SEISMIC_GRID_*` id), 0 for weights that
+// read none.
+template <class W> constexpr u32 grid_of = detail::GridOf<W>::value;
+// Where the decoders of weights Ws read grid points when one block runs them
+// all (their `decode`'s and `s8_half`'s `Src`): the block's own copy where any
+// reads a grid (`stage_points` fills it), else global memory. `points_of<>`
+// is global memory.
+template <class... Ws>
+using points_of = typename Select<((grid_of<Ws> != 0) || ...), detail::BlockPoints, detail::GlobalPoints>::type;
+// Fill the block's copy of each distinct grid weights Ws read, then
+// synchronize the block, where any reads one (`points_of`); nothing
+// otherwise. Block-collective.
+template <class... Ws> __device__ __forceinline__ void stage_points() {
+    if constexpr (((grid_of<Ws> != 0) || ...)) {
+        detail::PointsStager<>::run(detail::List<Ws...>{});
+        __syncthreads();
+    }
+}
+
+// One row's values at k = 64*kb + 16*s + {2t, 2t+1, 2t+8, 2t+9} (s = 0..3)
+// into v[4*s + j]: the part of the row held by the lane chunk of lane
+// 4*(row % 8) + t, decoded with the row's coefficients.
+template <class W> __device__ __forceinline__ void row_values16(const W &w, u64 row, u64 kb, u32 t, float (&v)[16]) {
+    const u32 local = (u32)(row % 16);
+    const u32 upper = local / 8;
+    const u32 g = local % 8;
+    if constexpr (nvfp4_operands<W>::value) {
+        const u64 tile = row / 16;
+        const u32 offsets[4] = {2 * t, 2 * t + 1, 2 * t + 8, 2 * t + 9};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const u32 half = (u32)(s / 2), sub = (u32)(s % 2);
+            const u32 lo = *w.low.chunk(w.base, w.stride, tile,
+                                        kb * 512 + (4 * g + 2 * sub + 0) * 16 + (2 * half + upper) * 4 + t);
+            const u32 hi = *w.low.chunk(w.base, w.stride, tile,
+                                        kb * 512 + (4 * g + 2 * sub + 1) * 16 + (2 * half + upper) * 4 + t);
+            const u32 codes[4] = {lo & 0xFu, lo >> 4, hi & 0xFu, hi >> 4};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float scale;
+                float bias;
+                w.coefficient(row, kb, (int)((16 * s + offsets[j]) / W::GROUP), scale, bias);
+                v[4 * s + j] = W::apply(codes[j], scale, bias);
+            }
+        }
+        return;
+    }
+    const typename W::Raw raw = w.fetch(row / 16, kb, 4 * g + t);
+    const u32 slots[4] = {upper, upper + 4, upper + 2, upper + 6};
+    const u32 offsets[4] = {2 * t, 2 * t + 1, 2 * t + 8, 2 * t + 9};
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float scale;
+            float bias;
+            w.coefficient(row, kb, (int)((16 * s + offsets[j]) / W::GROUP), scale, bias);
+            v[4 * s + j] = W::apply(w.code(raw, s, slots[j]), scale, bias);
+        }
+    }
+}
+
+namespace detail {
+// The column of value 4 s + j of work item (k-block `kb`, column pair `t`),
+// counted from the row's first: k-block column 16 s + {2t, 2t + 1, 2t + 8,
+// 2t + 9}[j] (`row_values16`'s). The one statement of a row's visit order.
+__device__ __forceinline__ u64 item16_column(u64 kb, u32 t, int s, int j) {
+    return kb * 64 + 16 * s + 2 * t + (j & 1) + 8 * (j >> 1);
+}
+} // namespace detail
+
+// `visit(column, value)` for every column of row `row` of `w` from column
+// `first` (a multiple of 64) for `width` columns (a multiple of 64), `column`
+// counted from `first`, by work items `start`, `start + step`, ...: item
+// (k-block, column pair t) holds 16 values (`row_values16`), visited in
+// `detail::item16_column` order.
+template <class W, class Visit>
+__device__ __forceinline__ void row_items16(const W &w, u64 row, u64 first, u64 width, u64 start, u64 step,
+                                            Visit visit) {
+    for (u64 item = start; item < width / 64 * 4; item += step) {
+        const u64 kb = item / 4;
+        const u32 t = (u32)(item % 4);
+        float values[16];
+        row_values16(w, row, first / 64 + kb, t, values);
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                visit(detail::item16_column(kb, t, s, j), values[4 * s + j]);
+    }
+}
+
+// One 32-value packet's four lane values at k = 32*packet + 8*s + u (s = 0..3)
+// for lane u in 0..7 (`u = lane & 7`), in ascending column order.
+template <class W>
+__device__ __forceinline__ void row_packet8(const W &w, u64 row, u64 rows, u64 packet, u64 cols, u32 u,
+                                            float (&out)[4]) {
+    if constexpr (W::DENSE) {
+        const u64 base_col = 32 * packet + u;
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            out[s] = row < rows ? w.ordered_at(row, base_col + 8 * (u64)s, cols) : 0.0f;
+    } else {
+        if (row >= rows || 32 * packet >= cols) {
+            out[0] = out[1] = out[2] = out[3] = 0.0f;
+            return;
+        }
+        const u64 kb = packet / 2;
+        const int half = (int)(packet & 1u);
+        const u32 local = (u32)(row % 16);
+        const u32 upper = local / 8;
+        const u32 g = local % 8;
+        if constexpr (nvfp4_operands<W>::value) {
+            const u64 tile = row / 16;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const u32 byte = *w.low.chunk(w.base, w.stride, tile,
+                                              kb * 512 + (4 * g + (u32)s) * 16 + (2 * (u32)half + upper) * 4 + (u >> 1));
+                const u32 code = (u & 1u) ? (byte >> 4) : (byte & 0xFu);
+                float sc, bi;
+                w.coefficient(row, kb, (int)((32 * half + 8 * s + (int)u) / W::GROUP), sc, bi);
+                out[s] = W::apply(code, sc, bi);
+            }
+            return;
+        }
+        const u32 t = u >> 1;
+        const u32 par = u & 1u;
+        const typename W::Raw raw = w.fetch(row / 16, kb, 4 * g + t);
+        const u32 slot0 = upper + 4 * par;
+        const u32 slot8 = upper + 2 + 4 * par;
+        const u32 off0 = 2 * t + par;
+        const u32 off8 = 2 * t + 8 + par;
+#pragma unroll
+        for (int step = 0; step < 2; ++step) {
+            const int s = 2 * half + step;
+            float sc0, b0, sc8, b8;
+            w.coefficient(row, kb, (int)((16 * s + off0) / W::GROUP), sc0, b0);
+            w.coefficient(row, kb, (int)((16 * s + off8) / W::GROUP), sc8, b8);
+            out[2 * step] = W::apply(w.code(raw, s, slot0), sc0, b0);
+            out[2 * step + 1] = W::apply(w.code(raw, s, slot8), sc8, b8);
+        }
+    }
+}
+
+} // namespace packets
+
+// A packed element's coefficients component (`packets::Direct`,
+// `packets::Hier`) for a tensor prefix `P`, in any row layout.
+#define PACKETS_COEFFICIENTS(P)                                                                          \
+    packets::detail::CoefficientsOf<ELEMENT_CAT(P, _COEFF), ELEMENT_CAT(P, _COEFF_SCALE), ELEMENT_CAT(P, _COEFF_BIAS),  \
+                            ELEMENT_CAT(P, _COEFF_BIAS_SIGN), ELEMENT_CAT(P, _COEFF_GROUP),                    \
+                            ELEMENT_CAT(P, _LOGICAL_GROUP), ELEMENT_CAT(P, _COEFF_FACTOR_GROUP),               \
+                            ELEMENT_CAT(P, _COEFF_EXPONENT),                                                   \
+                            ELEMENT_CAT(P, _CODES_EXPONENT),                                                   \
+                            ELEMENT_CAT(P, _COEFF_LOCAL_BITS), ELEMENT_CAT(P, _COEFF_LOCAL_SCALE_BITS),        \
+                            ELEMENT_CAT(P, _COEFF_LOCAL),                                                      \
+                            ELEMENT_CAT(P, _COEFF_LOCAL_OFFSET), ELEMENT_CAT(P, _COEFF_CARRIED),                \
+                            ELEMENT_CAT(P, _COEFF_SIGNED_BIAS_EXPONENT)>::type
+
+// A packed element's decoder type, and its value at `pointer`.
+#define PACKETS_DECODER(P)                                                                               \
+    packets::detail::Decoder<ELEMENT_CAT(P, _CODES), ELEMENT_CAT(P, _CODE_LOW_BITS), ELEMENT_CAT(P, _CODE_HIGH_BITS), \
+                     ELEMENT_CAT(P, _CODES_OFFSET), ELEMENT_CAT(P, _CODES_TABLE), ELEMENT_CAT(P, _CODES_GRID),     \
+                     ELEMENT_CAT(P, _CODES_GRID_INDEX_BITS), ELEMENT_CAT(P, _CODES_GRID_LANES),                  \
+                     ELEMENT_CAT(P, _CODES_GRID_SIGNS), ELEMENT_CAT(P, _CODES_GRID_DELTA),                       \
+                     ELEMENT_CAT(P, _CODES_GRID_DELTA_EXPONENT), ELEMENT_CAT(P, _CODES_GRID_SIGN_BIT),            \
+                     ELEMENT_CAT(P, _CODES_GRID_SIGN_BITS), ELEMENT_CAT(P, _CODES_GRID_DELTA_BIT),               \
+                     PACKETS_COEFFICIENTS(P), ELEMENT_CAT(P, _FORM_GEMV_RECORDS) != 0,                           \
+                     ELEMENT_CAT(P, _OPERAND_RECIPE), ELEMENT_CAT(P, _FORM_GEMM_FOLD) != 0,                      \
+                     ELEMENT_CAT(P, _FORM_INT8_LOCAL) * (1 - 2 * ELEMENT_CAT(P, _FORM_INT8_LOCAL_NEGATED)),     \
+                     ELEMENT_CAT(P, _FORM_S8_ENTRIES) != 0>::type
+#define PACKETS_MAKE(TYPE, P, pointer)                                                                   \
+    TYPE {                                                                                               \
+        packets::detail::Rows {                                                                          \
+            (const packets::u8 *)(pointer), ELEMENT_CAT(P, _ROW_STRIDE_BYTES),                            \
+                packets::detail::CodePlane{ELEMENT_CAT(P, _ROW_CODES)},                                  \
+                packets::detail::CodePlane{ELEMENT_CAT(P, _ROW_HIGH)},                                   \
+                ELEMENT_CAT(P, _ROW_SUPERS), ELEMENT_CAT(P, _ROW_SUPERS_BYTES)                           \
+        }                                                                                                \
+    }
+
+// A records layout's value (its factors past a tile's entries).
+#define PACKETS_MAKE_RECORDS(TYPE, P, pointer)                                                           \
+    TYPE {                                                                                               \
+        (const packets::u8 *)(pointer), ELEMENT_CAT(P, _ROW_STRIDE_BYTES), ELEMENT_CAT(P, _PLANE_RECORDS_FACTORS_OFFSET) \
+    }
+// Dense weights: the tensor's rows (extent 0) at its row stride (stride 0,
+// elements), or the single row of a rank-1 [K] vector.
+#define PACKETS_MAKE_DENSE_1(P, pointer)                                                                 \
+    packets::detail::Dense<ELEMENT_OF(P)> {                                                                      \
+        (const packets::u8 *)(pointer),                                                                  \
+            (packets::u64)ELEMENT_CAT(P, _EXTENT_0) * ELEMENT_CAT(P, _STRIDE_0), 1ull,                   \
+            (packets::u64)ELEMENT_CAT(P, _STRIDE_0)                                                      \
+    }
+#define PACKETS_MAKE_DENSE_2(P, pointer)                                                                 \
+    packets::detail::Dense<ELEMENT_OF(P)> {                                                                      \
+        (const packets::u8 *)(pointer), (packets::u64)ELEMENT_CAT(P, _STRIDE_0),                         \
+            (packets::u64)ELEMENT_CAT(P, _EXTENT_0), (packets::u64)ELEMENT_CAT(P, _STRIDE_1)             \
+    }
+#define PACKETS_MAKE_DENSE_RANK_(rank, P, pointer) ELEMENT_CAT(PACKETS_MAKE_DENSE_, rank)(P, pointer)
+#define PACKETS_MAKE_DENSE(P, pointer) PACKETS_MAKE_DENSE_RANK_(ELEMENT_CAT(P, _RANK), P, pointer)
+
+// Matrix `index` of a stacked rank-3 [B, N, K] tensor (such as expert
+// weights [E, N, K]), at `index` matrices' bytes (`ELEMENT_MATRIX_BYTES`, a
+// stacked tensor's record) from the tensor's base: dense, N rows at row
+// stride stride 1 within it; packed, its rows at the layout's row stride.
+#define PACKETS_DENSE_MATRIX(P, pointer, index)                                                          \
+    packets::detail::Dense<ELEMENT_OF(P)> {                                                                      \
+        (const packets::u8 *)(pointer) + (packets::u64)(index) * ELEMENT_MATRIX_BYTES(P),                \
+            (packets::u64)ELEMENT_CAT(P, _STRIDE_1), (packets::u64)ELEMENT_CAT(P, _EXTENT_1),            \
+            (packets::u64)ELEMENT_CAT(P, _STRIDE_2)                                                      \
+    }
+#define PACKETS_PACKED_MATRIX(P, pointer, index)                                                         \
+    ((const packets::u8 *)(pointer) + (packets::u64)(index) * ELEMENT_MATRIX_BYTES(P))
+// The bytes of one row of a rank-2 [rows, K] tensor: dense, its row stride
+// (stride 0, elements: `ELEMENT_MATRIX_BYTES`); packed, the layout's row
+// stride. Row r's decoder value is `KERNEL_Wn_AT` at r rows' bytes from the
+// base, for a packed r on a whole row tile (`_TILE_ROWS`).
+#define PACKETS_DENSE_ROW_BYTES(P) ELEMENT_MATRIX_BYTES(P)
+#define PACKETS_PACKED_ROW_BYTES(P) ((packets::u64)ELEMENT_CAT(P, _ROW_STRIDE_BYTES))
+
+// Slot bindings. Each bound slot must name a dense tensor or a tensor in the
+// mma16 layout. `KERNEL_Wn_MATRIX(pointer, index)` is the decoder value of
+// matrix `index` of a stacked [B, N, K] tensor bound to slot n, and
+// `KERNEL_Wn_ROW_BYTES` the bytes of one row of a rank-2 tensor bound to it.
+// A slot's admission to the int8 GEMM (`form(W, INT8)`, `_FORM_INT8`, or 16-bit
+// dense weights quantized on the fly per 32 columns), as a constant expression
+// of the slot `KERNEL_Wn`.
+#define PACKETS_FORM_INT8(slot)                                                                          \
+    (ELEMENT_HAS(slot, _FORM_INT8) || ELEMENT_HAS(slot, _REPRESENTATION_BF16) ||                         \
+     ELEMENT_HAS(slot, _REPRESENTATION_F16))
+// The decoder value of slot `slot` (`KERNEL_Wn`, pasted unexpanded onto its
+// `_MATRIX`) over the record at `base`, a stacked tensor's matrix: its rows
+// 0.. from there.
+#define PACKETS_RECORD(slot, base) slot##_MATRIX(base, 0)
+// The decoder value of slot `slot` over matrix `matrix`, a `slab::Matrix`
+// naming a record in an address table: its record's region, then rows 0..
+#define PACKETS_MATRIX(slot, matrix) slot##_MATRIX(slab::region((matrix).stack, (matrix).record), 0)
+
+#if defined(KERNEL_W0)
+#if ELEMENT_HAS(KERNEL_W0, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W0)> W0; }
+#define KERNEL_W0_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W0, pointer)
+#elif !ELEMENT_HAS(KERNEL_W0, _LAYOUT_MMA16)
+#error "KERNEL_W0 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W0) W0; }
+#if ELEMENT_HAS(KERNEL_W0, _PLANE_RECORDS)
+#define KERNEL_W0_AT(pointer) PACKETS_MAKE_RECORDS(packets::W0, KERNEL_W0, pointer)
+#else
+#define KERNEL_W0_AT(pointer) PACKETS_MAKE(packets::W0, KERNEL_W0, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W0, _KIND_DENSE)
+#define KERNEL_W0_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W0, pointer, index)
+#define KERNEL_W0_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W0)
+#define KERNEL_W0_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W0)
+#else
+#define KERNEL_W0_MATRIX(pointer, index) KERNEL_W0_AT(PACKETS_PACKED_MATRIX(KERNEL_W0, pointer, index))
+#define KERNEL_W0_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W0)
+#define KERNEL_W0_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W0)
+#endif
+// The slot's operand recipe (`operands(W)`): 0 = rounded, 1 = NVFP4 amax/6,
+// 2 = NVFP4 four-over-six MAE, 3 = MXFP8.
+namespace packets { constexpr int W0_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W0, _OPERAND_RECIPE); }
+#endif
+
+#if defined(KERNEL_W1)
+#if ELEMENT_HAS(KERNEL_W1, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W1)> W1; }
+#define KERNEL_W1_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W1, pointer)
+#elif !ELEMENT_HAS(KERNEL_W1, _LAYOUT_MMA16)
+#error "KERNEL_W1 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W1) W1; }
+#if ELEMENT_HAS(KERNEL_W1, _PLANE_RECORDS)
+#define KERNEL_W1_AT(pointer) PACKETS_MAKE_RECORDS(packets::W1, KERNEL_W1, pointer)
+#else
+#define KERNEL_W1_AT(pointer) PACKETS_MAKE(packets::W1, KERNEL_W1, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W1, _KIND_DENSE)
+#define KERNEL_W1_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W1, pointer, index)
+#define KERNEL_W1_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W1)
+#define KERNEL_W1_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W1)
+#else
+#define KERNEL_W1_MATRIX(pointer, index) KERNEL_W1_AT(PACKETS_PACKED_MATRIX(KERNEL_W1, pointer, index))
+#define KERNEL_W1_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W1)
+#define KERNEL_W1_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W1)
+#endif
+namespace packets { constexpr int W1_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W1, _OPERAND_RECIPE); }
+#endif
+
+#if defined(KERNEL_W2)
+#if ELEMENT_HAS(KERNEL_W2, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W2)> W2; }
+#define KERNEL_W2_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W2, pointer)
+#elif !ELEMENT_HAS(KERNEL_W2, _LAYOUT_MMA16)
+#error "KERNEL_W2 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W2) W2; }
+#if ELEMENT_HAS(KERNEL_W2, _PLANE_RECORDS)
+#define KERNEL_W2_AT(pointer) PACKETS_MAKE_RECORDS(packets::W2, KERNEL_W2, pointer)
+#else
+#define KERNEL_W2_AT(pointer) PACKETS_MAKE(packets::W2, KERNEL_W2, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W2, _KIND_DENSE)
+#define KERNEL_W2_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W2, pointer, index)
+#define KERNEL_W2_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W2)
+#define KERNEL_W2_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W2)
+#else
+#define KERNEL_W2_MATRIX(pointer, index) KERNEL_W2_AT(PACKETS_PACKED_MATRIX(KERNEL_W2, pointer, index))
+#define KERNEL_W2_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W2)
+#define KERNEL_W2_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W2)
+#endif
+namespace packets { constexpr int W2_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W2, _OPERAND_RECIPE); }
+#endif
+
+#if defined(KERNEL_W3)
+#if ELEMENT_HAS(KERNEL_W3, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W3)> W3; }
+#define KERNEL_W3_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W3, pointer)
+#elif !ELEMENT_HAS(KERNEL_W3, _LAYOUT_MMA16)
+#error "KERNEL_W3 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W3) W3; }
+#if ELEMENT_HAS(KERNEL_W3, _PLANE_RECORDS)
+#define KERNEL_W3_AT(pointer) PACKETS_MAKE_RECORDS(packets::W3, KERNEL_W3, pointer)
+#else
+#define KERNEL_W3_AT(pointer) PACKETS_MAKE(packets::W3, KERNEL_W3, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W3, _KIND_DENSE)
+#define KERNEL_W3_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W3, pointer, index)
+#define KERNEL_W3_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W3)
+#define KERNEL_W3_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W3)
+#else
+#define KERNEL_W3_MATRIX(pointer, index) KERNEL_W3_AT(PACKETS_PACKED_MATRIX(KERNEL_W3, pointer, index))
+#define KERNEL_W3_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W3)
+#define KERNEL_W3_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W3)
+#endif
+namespace packets { constexpr int W3_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W3, _OPERAND_RECIPE); }
+#endif
+
+#if defined(KERNEL_W4)
+#if ELEMENT_HAS(KERNEL_W4, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W4)> W4; }
+#define KERNEL_W4_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W4, pointer)
+#elif !ELEMENT_HAS(KERNEL_W4, _LAYOUT_MMA16)
+#error "KERNEL_W4 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W4) W4; }
+#if ELEMENT_HAS(KERNEL_W4, _PLANE_RECORDS)
+#define KERNEL_W4_AT(pointer) PACKETS_MAKE_RECORDS(packets::W4, KERNEL_W4, pointer)
+#else
+#define KERNEL_W4_AT(pointer) PACKETS_MAKE(packets::W4, KERNEL_W4, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W4, _KIND_DENSE)
+#define KERNEL_W4_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W4, pointer, index)
+#define KERNEL_W4_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W4)
+#define KERNEL_W4_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W4)
+#else
+#define KERNEL_W4_MATRIX(pointer, index) KERNEL_W4_AT(PACKETS_PACKED_MATRIX(KERNEL_W4, pointer, index))
+#define KERNEL_W4_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W4)
+#define KERNEL_W4_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W4)
+#endif
+namespace packets { constexpr int W4_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W4, _OPERAND_RECIPE); }
+#endif
+
+#if defined(KERNEL_W5)
+#if ELEMENT_HAS(KERNEL_W5, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W5)> W5; }
+#define KERNEL_W5_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W5, pointer)
+#elif !ELEMENT_HAS(KERNEL_W5, _LAYOUT_MMA16)
+#error "KERNEL_W5 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W5) W5; }
+#if ELEMENT_HAS(KERNEL_W5, _PLANE_RECORDS)
+#define KERNEL_W5_AT(pointer) PACKETS_MAKE_RECORDS(packets::W5, KERNEL_W5, pointer)
+#else
+#define KERNEL_W5_AT(pointer) PACKETS_MAKE(packets::W5, KERNEL_W5, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W5, _KIND_DENSE)
+#define KERNEL_W5_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W5, pointer, index)
+#define KERNEL_W5_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W5)
+#define KERNEL_W5_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W5)
+#else
+#define KERNEL_W5_MATRIX(pointer, index) KERNEL_W5_AT(PACKETS_PACKED_MATRIX(KERNEL_W5, pointer, index))
+#define KERNEL_W5_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W5)
+#define KERNEL_W5_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W5)
+#endif
+namespace packets { constexpr int W5_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W5, _OPERAND_RECIPE); }
+#endif
+
+#if defined(KERNEL_W6)
+#if ELEMENT_HAS(KERNEL_W6, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W6)> W6; }
+#define KERNEL_W6_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W6, pointer)
+#elif !ELEMENT_HAS(KERNEL_W6, _LAYOUT_MMA16)
+#error "KERNEL_W6 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W6) W6; }
+#if ELEMENT_HAS(KERNEL_W6, _PLANE_RECORDS)
+#define KERNEL_W6_AT(pointer) PACKETS_MAKE_RECORDS(packets::W6, KERNEL_W6, pointer)
+#else
+#define KERNEL_W6_AT(pointer) PACKETS_MAKE(packets::W6, KERNEL_W6, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W6, _KIND_DENSE)
+#define KERNEL_W6_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W6, pointer, index)
+#define KERNEL_W6_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W6)
+#define KERNEL_W6_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W6)
+#else
+#define KERNEL_W6_MATRIX(pointer, index) KERNEL_W6_AT(PACKETS_PACKED_MATRIX(KERNEL_W6, pointer, index))
+#define KERNEL_W6_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W6)
+#define KERNEL_W6_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W6)
+#endif
+namespace packets { constexpr int W6_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W6, _OPERAND_RECIPE); }
+#endif
+
+#if defined(KERNEL_W7)
+#if ELEMENT_HAS(KERNEL_W7, _KIND_DENSE)
+namespace packets { typedef detail::Dense<ELEMENT_OF(KERNEL_W7)> W7; }
+#define KERNEL_W7_AT(pointer) PACKETS_MAKE_DENSE(KERNEL_W7, pointer)
+#elif !ELEMENT_HAS(KERNEL_W7, _LAYOUT_MMA16)
+#error "KERNEL_W7 must be dense or bound in the mma16 layout"
+#else
+namespace packets { typedef PACKETS_DECODER(KERNEL_W7) W7; }
+#if ELEMENT_HAS(KERNEL_W7, _PLANE_RECORDS)
+#define KERNEL_W7_AT(pointer) PACKETS_MAKE_RECORDS(packets::W7, KERNEL_W7, pointer)
+#else
+#define KERNEL_W7_AT(pointer) PACKETS_MAKE(packets::W7, KERNEL_W7, pointer)
+#endif
+#endif
+#if ELEMENT_HAS(KERNEL_W7, _KIND_DENSE)
+#define KERNEL_W7_MATRIX(pointer, index) PACKETS_DENSE_MATRIX(KERNEL_W7, pointer, index)
+#define KERNEL_W7_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W7)
+#define KERNEL_W7_ROW_BYTES PACKETS_DENSE_ROW_BYTES(KERNEL_W7)
+#else
+#define KERNEL_W7_MATRIX(pointer, index) KERNEL_W7_AT(PACKETS_PACKED_MATRIX(KERNEL_W7, pointer, index))
+#define KERNEL_W7_MATRIX_BYTES ELEMENT_MATRIX_BYTES(KERNEL_W7)
+#define KERNEL_W7_ROW_BYTES PACKETS_PACKED_ROW_BYTES(KERNEL_W7)
+#endif
+namespace packets { constexpr int W7_OPERAND_RECIPE = ELEMENT_CAT(KERNEL_W7, _OPERAND_RECIPE); }
+#endif

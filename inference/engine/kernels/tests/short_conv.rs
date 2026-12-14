@@ -10,6 +10,7 @@
 // no bank other than each slot's successor changes.
 
 mod common;
+mod declared;
 mod versions_common;
 
 use magnitude_kernels::short_conv_rows;
@@ -133,7 +134,6 @@ impl Case {
     /// The portable body executed by the Seismic interpreter.
     fn oracle(&self, activation: Element) -> Outcome {
         use seismic_lang::{
-            checked::{SourceFile},
             entry::ElementBindings,
             failure::SourceTermination,
             interp::{Arg, Interpreter, OutcomeValue, TensorData},
@@ -141,12 +141,7 @@ impl Case {
             registry,
             types::DType,
         };
-        let mut sources = seismic_std::sources();
-        sources.push(SourceFile {
-            path: "short_conv.seismic".into(),
-            text: include_str!("../kernels/short_conv.seismic").into(),
-        });
-        let module = crate::common::check(sources);
+        let module = crate::common::kernels();
         let dtype = if activation == Element::bf16() { DType::BF16 } else { DType::F32 };
         let elements = ElementBindings::new().bind("A", registry::dense(dtype));
         let logical = module
@@ -201,8 +196,9 @@ impl Case {
     /// The native entry on `device` in `activation`; `reuse` places the banks
     /// with an interior slab freed and reused.
     fn native(&self, device: &Device, activation: Element, reuse: bool) -> Outcome {
+        let charges = seismic::Charges::tally(device);
         let mut bound = self.bind(device, reuse);
-        let gated = kernel(device, activation).call(bound.args(self.slab_banks)).unwrap().value;
+        let gated = kernel(device, activation).call(&charges, bound.args(self.slab_banks)).unwrap().value;
         Outcome {
             gated: read(&gated),
             window: read(&bound.window),
@@ -235,9 +231,9 @@ impl Case {
 }
 
 fn kernel(device: &Device, activation: Element) -> seismic::NativeKernel<short_conv_rows::Entry> {
-    short_conv_rows::native_for_device_with(
+    declared::prepared(
         device,
-        short_conv_rows::Elements { A: activation },
+        &short_conv_rows::native_entry_with(short_conv_rows::Elements { A: activation }),
         &NativeSpecialization::new(),
     )
     .unwrap()
@@ -439,5 +435,43 @@ fn tape_versions_equal_runs_that_stopped_there() {
                 1 + accepted
             );
         }
+    }
+}
+
+/// Trailing power-of-two padded empty slots (`segments = [actual_rows, actual_rows]`,
+/// `previous = -1`, `following = -1`) leave outputs and all banks bit-identical
+/// to an unpadded launch.
+#[test]
+fn padded_empty_slots_match_unpadded_bits() {
+    let geometry = Geometry {
+        channels: 16,
+        taps: 3,
+        banks: 8,
+        tape: 4,
+    };
+    let slots = vec![slot(3, 3, 0, 1), slot(2, 1, 2, 3), slot(1, 1, 4, 5)];
+    let case = Case::new(geometry, 8, slots, 77);
+    for device in devices() {
+        let backend = device.backend().as_str();
+        let expected = case.native(&device, Element::f32(), false);
+        let charges = seismic::Charges::tally(&device);
+        let mut bound = case.bind(&device, false);
+        bound.slots = SlotTensors::padded(&device, &case.slots, case.rows, 4);
+        let gated = kernel(&device, Element::f32())
+            .call(&charges, bound.args(case.slab_banks))
+            .unwrap()
+            .value;
+        let actual = Outcome {
+            gated: read(&gated),
+            window: read(&bound.window),
+        };
+        assert!(
+            same_bits(&actual.gated[..6 * geometry.channels], &expected.gated[..6 * geometry.channels]),
+            "{backend}: padded-slot gated output differs"
+        );
+        assert!(
+            same_bits(&actual.window, &expected.window),
+            "{backend}: padded-slot window arena differs"
+        );
     }
 }

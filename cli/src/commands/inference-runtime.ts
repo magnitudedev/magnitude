@@ -1,64 +1,81 @@
 import {
-  catalogSupportLabel,
   deriveHardwareMemoryView,
+  deriveHardwareRoles,
   formatLocalInferenceBackend,
   formatLocalModelDisplayName,
+  formatMemoryCapacity,
   formatMemorySize,
   formatStorageSize,
-  LOCAL_MODEL_RANKING_SCALE_LABELS,
-  LOCAL_MODEL_RANKING_SCALE_VALUES,
   localModelAllocation,
   localModelExpertFacts,
-  localModelFitFacts,
-  localModelIsInstalled,
-  localModelRadarAxes,
   modelServingFacts,
-  rankedLocalModelOptions,
-  targetPhysicalMemoryBytes,
 } from "@magnitudedev/client-common"
 import {
-  LocalModelPreparationSchema,
-  localModelDeprecation,
+  CountryCodeSchema,
+  LocalModelFamilySchema,
+  TARGET_TOKENS_PER_SECOND,
   localModelIntelligence,
-  type AvailableCatalogLocalModel,
-  type CatalogLocalModel,
+  localModelIsRecommended,
+  type CountryCode,
+  type LocalModelFamily,
+  type RecommendedModel,
+  type Recommendations,
   type LocalInferenceHardware,
   type LocalModel,
+  type MemoryLimitsSettings,
   type ModelCatalogState,
+  type StoreMemoryLimit,
 } from "@magnitudedev/sdk"
+import { normalizeMemoryLimitsConfig, parseMemorySizeBytes } from "@magnitudedev/storage"
 import { Effect, Option, Schema } from "effect"
 import {
   catalogProducts,
+  knowsModel,
   readCatalog,
   readHardware,
+  readRecommendations,
+  resolveExploreGroupModelId,
+  resolveModelId,
   withClient,
 } from "./inference-client"
-import { describeLocalHardware, formatContext } from "./inference-format"
-import { CatalogModelJsonSchema, LocalInferenceHardwareJsonSchema, LocalModelJsonSchema } from "./json-schemas"
-import { decodeCatalogId, ModelCommandError } from "./model-references"
+import { describeLocalHardware, formatContext, formatInterconnect } from "./inference-format"
+import { inspectionJson, readInspection, renderInspection, type InspectionView } from "./hugging-face-runtime"
+import { ExploreModelJsonSchema, LocalInferenceHardwareJsonSchema, LocalModelJsonSchema } from "./json-schemas"
+import {
+  huggingFaceFileOfModelId,
+  ModelCommandError,
+  parsePullReference,
+} from "./model-references"
+import {
+  modelDetailResultJson,
+  readModelDetail,
+  renderModelDetailResult,
+  type ModelDetailResult,
+} from "./models-status-runtime"
 import {
   ensureTrailingNewline,
   jsonDocument,
-  renderFields,
   renderTable,
   commandEffect,
   asJson,
+  type JsonDocument,
   type JsonOption,
 } from "./output"
 import {
   optional,
   plural,
-  findModel,
-  isCatalogModel,
   residencyState,
-  modelContext,
-  memoryBreakdownFields,
-  modelMemory,
-  supportFields,
   accelerationLabel,
+  assessmentContext,
+  assessmentPlacement,
+  assessmentSpeed,
+  assessmentSpeedKnown,
   capabilityLabels,
+  modelAssessment,
+  modelQuant,
+  renderQuantLadder,
+  residencyFailureReason,
   residencyLabel,
-  requireLocalModels,
 } from "./model-format"
 export * from "./hugging-face-runtime"
 
@@ -69,151 +86,29 @@ export const execute = (command: Effect.Effect<void> | Promise<void>): Promise<v
 export * from "./custom-models-runtime"
 export * from "./models-status-runtime"
 
-const catalogModels = (catalog: ModelCatalogState): readonly CatalogLocalModel[] =>
-  catalogProducts(catalog).flatMap((model) => model._tag === "Catalog" ? [model] : [])
+const exploreModels = (catalog: ModelCatalogState): readonly LocalModel[] =>
+  catalogProducts(catalog).filter(localModelIsRecommended)
 
-export const renderCatalogStatus = (catalog: ModelCatalogState): string => {
-  if (catalog._tag === "Initializing") return ensureTrailingNewline([
-    "Model catalog preparation",
-    "Assessment: In progress",
-  ].join("\n"))
+const failedCount = (models: readonly LocalModel[]): number => models.filter((model) =>
+  model.servingState._tag === "Failed").length
 
-  const { assessment } = catalog.localModelPreparation
-  const progress = `${assessment.settledModels} of ${plural(assessment.totalModels, "model")} assessed`
-  const status = assessment.complete
-    ? `Complete - ${progress}`
-    : assessment.totalModels === 0
-      ? "Not complete - no assessment targets reported"
-      : `In progress - ${progress}`
-  return ensureTrailingNewline([
-    "Model catalog preparation",
-    `Assessment: ${status}`,
-  ].join("\n"))
-}
-
-export const CatalogStatusJsonSchema = Schema.Struct({ preparation: optional(LocalModelPreparationSchema) })
-
-export const catalogStatusJson = jsonDocument(CatalogStatusJsonSchema, (catalog: ModelCatalogState) => ({
-  preparation: catalog._tag === "Initializing" ? Option.none() : Option.some(catalog.localModelPreparation),
-}))
-
-export const showCatalogStatus = (options: JsonOption = {}) => commandEffect({
-  effect: withClient(readCatalog),
-  render: renderCatalogStatus,
-  json: asJson(options, catalogStatusJson),
-})
-
-const assessmentSummary = (models: readonly CatalogLocalModel[]): { assessing: number; failed: number } => ({
-  assessing: models.filter((model) => model.servingState._tag === "Assessing").length,
-  failed: models.filter((model) => model.servingState._tag === "Failed").length,
-})
-
-const assessmentNotice = (
-  models: readonly CatalogLocalModel[],
-  subject: "list" | "recommendations",
-): string[] => {
-  const { assessing, failed } = assessmentSummary(models)
+/** Recommendations wait for each quant's speed measurement, which continues after the model itself is assessed. */
+const assessmentNotice = (models: readonly LocalModel[], unmeasured: number): string[] => {
+  const failed = failedCount(models)
   return [
-    ...(assessing > 0 ? [`Assessing ${plural(assessing, "additional catalog model")}; ${
-      subject === "list" ? "this list may grow" : "recommendations may change"
-    }.`] : []),
-    ...(failed > 0 ? [`Assessment failed for ${plural(failed, "catalog model")}.`] : []),
+    ...(unmeasured > 0 ? [`Measuring ${plural(unmeasured, "more quant")}; recommendations may change.`] : []),
+    ...(failed > 0 ? [`Assessment failed for ${plural(failed, "model")}.`] : []),
   ]
 }
 
-const catalogFailureMessages = (catalog: ModelCatalogState): string[] => catalog._tag === "Initializing"
-  ? []
-  : [...new Set(catalog.failures.map(({ message }) => message.trim()).filter(Boolean))]
-
-const catalogWarnings = (catalog: ModelCatalogState): string[] =>
-  catalogFailureMessages(catalog).map((message) => `Catalog warning: ${message}`)
-
-const fittingCatalogModels = (models: readonly CatalogLocalModel[]): CatalogLocalModel[] => models
-  .filter(model => Option.isNone(localModelDeprecation(model))
-    && model.servingState._tag === "Assessed"
-    && model.servingState.assessment._tag === "Fits")
-  .sort((left, right) => left.presentation.displayName.localeCompare(right.presentation.displayName)
-    || String(left.presentation.variantLabel).localeCompare(String(right.presentation.variantLabel))
-    || left.modelId.localeCompare(right.modelId))
-
-const radarDetail = (model: CatalogLocalModel, label: string): string =>
-  Option.getOrUndefined(localModelRadarAxes(model))?.find((axis) => axis.label === label)?.detail ?? "—"
-
-const speedLabel = (model: CatalogLocalModel): string => radarDetail(model, "SPEED")
-
-const intelligenceLabel = (model: CatalogLocalModel): string =>
-  Option.match(localModelIntelligence(model), { onNone: () => "not rated", onSome: (score) => `${score}%` })
-
-const labeledModelName = (model: CatalogLocalModel): string => Option.match(
-  catalogSupportLabel(model.catalogData.support), {
-    onNone: () => formatLocalModelDisplayName(model),
-    onSome: (label) => `${formatLocalModelDisplayName(model)} [${label}]`,
-  })
-
-export const renderCatalog = (catalog: ModelCatalogState): string => {
-  if (catalog._tag === "Initializing") return "The local model catalog is initializing.\n"
-  const models = catalogModels(catalog)
-  const compatible = fittingCatalogModels(models)
-  const notice = [...assessmentNotice(models, "list"), ...catalogWarnings(catalog)]
-  if (compatible.length === 0) {
-    const lead = notice.length > 0
-      ? "No compatible catalog models are available yet."
-      : "No catalog models are compatible with this computer."
-    return ensureTrailingNewline([lead, ...notice].join("\n"))
-  }
-  const table = renderTable(compatible, [
-    { heading: "MODEL", value: labeledModelName },
-    { heading: "MEMORY", value: modelMemory },
-    { heading: "SPEED", value: speedLabel },
-    { heading: "CONTEXT", value: modelContext },
-    { heading: "ACCELERATION", value: accelerationLabel },
-    { heading: "MODEL ID", value: ({ modelId }) => modelId },
-  ])
-  return ensureTrailingNewline([
-    `Local model catalog - ${plural(compatible.length, "compatible model")}`,
-    "",
-    table.trimEnd(),
-    ...(notice.length > 0 ? ["", ...notice] : []),
-  ].join("\n"))
-}
-
-export const CatalogListJsonSchema = Schema.Struct({
-  initializing: Schema.Boolean,
-  models: Schema.Array(CatalogModelJsonSchema),
-  assessing: Schema.Int,
-  failed: Schema.Int,
-  warnings: Schema.Array(Schema.String),
-})
-
-export const catalogListJson = jsonDocument(CatalogListJsonSchema, (catalog: ModelCatalogState) => {
-  const models = catalogModels(catalog)
-  return {
-    initializing: catalog._tag === "Initializing",
-    models: fittingCatalogModels(models),
-    ...assessmentSummary(models),
-    warnings: catalogFailureMessages(catalog),
-  }
-})
-
-export const showModelCatalog = (options: JsonOption = {}) => commandEffect({
-  effect: withClient(readCatalog),
-  render: renderCatalog,
-  json: asJson(options, catalogListJson),
-})
-
-const preferenceNames = ["fastest", "faster", "balanced", "smarter", "smartest"] as const
-
-const parsePreference = (input: string) => {
-  const index = preferenceNames.indexOf(input.toLowerCase() as typeof preferenceNames[number])
-  return index < 0
-    ? Effect.fail(new ModelCommandError({
-        message: "Preference must be one of: fastest, faster, balanced, smarter, smartest",
-      }))
-    : Effect.succeed({
-        label: LOCAL_MODEL_RANKING_SCALE_LABELS[index]!,
-        value: LOCAL_MODEL_RANKING_SCALE_VALUES[index]!,
-      })
-}
+const parseCountry = (input: string | undefined) => input === undefined
+  ? Effect.succeed(Option.none<CountryCode>())
+  : Schema.decodeUnknown(CountryCodeSchema)(input.toUpperCase()).pipe(
+      Effect.map(Option.some),
+      Effect.mapError(() => new ModelCommandError({
+        message: "Country must be a two-letter ISO 3166-1 code, such as US",
+      })),
+    )
 
 export const parseLimit = (input: string, maximum = Number.MAX_SAFE_INTEGER) => {
   const limit = Number(input)
@@ -226,177 +121,226 @@ export const parseLimit = (input: string, maximum = Number.MAX_SAFE_INTEGER) => 
       }))
 }
 
+/** A recommended model with its chosen rung and every rung of its ladder. */
+export interface RecommendedCatalogModel {
+  readonly recommendation: RecommendedModel
+  readonly chosen: LocalModel
+  readonly rungs: readonly LocalModel[]
+}
+
+const intelligenceLabel = (model: LocalModel): string =>
+  Option.match(localModelIntelligence(model), { onNone: () => "not rated", onSome: (score) => `${score}%` })
+
+const indent = (text: string, prefix: string): string =>
+  text.trimEnd().split("\n").map((line) => `${prefix}${line}`).join("\n")
+
 const renderRecommendation = (hardware: LocalInferenceHardware) => (
-  model: AvailableCatalogLocalModel,
+  { recommendation, chosen: model, rungs }: RecommendedCatalogModel,
   index: number,
 ): string => {
+  const memory = deriveHardwareRoles(hardware).servingMemory
+  const assessment = modelAssessment(model)
   const capabilities = capabilityLabels(model)
   const expertFields = localModelExpertFacts(model, Option.some(hardware))
+  const { developer } = recommendation
   return [
-    `${index + 1}. ${labeledModelName(model)}`,
-    `   ID: ${model.modelId}`,
-    `   ${speedLabel(model)} - ${modelMemory(model)} memory - ${modelContext(model)} context`,
-    `   Intelligence ${model.catalogData.intelligence}% - Fidelity ${radarDetail(model, "FIDELITY")} - Acceleration ${accelerationLabel(model)}`,
+    `${index + 1}. ${formatLocalModelDisplayName(model)} - ${developer.name} (${developer.country}) - Intelligence ${intelligenceLabel(model)}`,
+    `   ${modelQuant(model)} - ${formatStorageSize(model.storageBytes)} - ${assessmentSpeed(assessment)} - ${assessmentContext(assessment)} context - ${assessmentPlacement(assessment, memory)}`,
+    `   Model ID: ${model.modelId}${recommendation.meetsTarget || !assessmentSpeedKnown(assessment) ? "" : ` - below ${TARGET_TOKENS_PER_SECOND} tok/s on this computer`}`,
     ...(expertFields.length > 0 ? [`   ${expertFields.map(([label, value]) => `${label} ${value}`).join(" - ")}`] : []),
-    ...(capabilities.length > 0 ? [`   ${capabilities.join(", ")}`] : []),
+    `   Acceleration ${accelerationLabel(model)}${capabilities.length > 0 ? ` - ${capabilities.join(", ")}` : ""}`,
+    indent(renderQuantLadder(rungs, Option.some(model.modelId), memory), "   "),
   ].join("\n")
 }
 
 export const HUGGING_FACE_HINT =
-  "Looking for a specific version, finetune, or uncensored model? magnitude catalog search \"<model name>\""
+  "Looking for a specific version, finetune, or uncensored model? magnitude models search \"<model name>\""
 
 export interface RecommendationsView {
   readonly catalog: ModelCatalogState
-  readonly models: readonly CatalogLocalModel[]
+  readonly models: readonly LocalModel[]
   readonly hardware: LocalInferenceHardware
-  readonly preference: { readonly label: string }
-  readonly ranked: readonly AvailableCatalogLocalModel[]
+  readonly developerCountry: Option.Option<CountryCode>
+  readonly recommended: readonly RecommendedCatalogModel[]
+  readonly unmeasured: number
 }
 
 export const RecommendationsJsonSchema = Schema.Struct({
   initializing: Schema.Boolean,
-  preference: Schema.String,
-  models: Schema.Array(CatalogModelJsonSchema),
+  developerCountry: optional(Schema.String),
+  models: Schema.Array(Schema.Struct({
+    base: Schema.String,
+    rungs: Schema.Array(Schema.String),
+    meetsTarget: Schema.Boolean,
+    model: ExploreModelJsonSchema,
+  })),
 })
 
 export const recommendationsJson = jsonDocument(RecommendationsJsonSchema, (view: RecommendationsView) => ({
   initializing: view.catalog._tag === "Initializing",
-  preference: view.preference.label,
-  models: view.ranked,
+  developerCountry: view.developerCountry,
+  models: view.recommended.map(({ recommendation, chosen }) => ({
+    base: recommendation.base,
+    rungs: recommendation.rungs,
+    meetsTarget: recommendation.meetsTarget,
+    model: chosen,
+  })),
 }))
 
-export const showRecommendations = (preferenceInput: string, limitInput: string, options: JsonOption = {}) => commandEffect({
-  effect: Effect.all([parsePreference(preferenceInput), parseLimit(limitInput)]).pipe(
-    Effect.flatMap(([preference, limit]) => withClient((client) => Effect.gen(function* () {
-      const [catalog, hardware] = yield* Effect.all([readCatalog(client), readHardware(client)])
-      const models = catalogModels(catalog)
-      const ranked = rankedLocalModelOptions(models.map((model) => ({
-        id: String(model.modelId),
-        kind: localModelIsInstalled(model) ? "stored" as const : "downloadable" as const,
-        model,
-      })), {
-        fastToSmart: preference.value,
-        memoryBudgetBytes: targetPhysicalMemoryBytes(hardware),
-      }, limit).map(({ model }) => model)
-      return { catalog, models, hardware, preference, ranked }
+/** The recommendations with a chosen rung, in order, each with its chosen model and its ladder's. */
+export const recommendedCatalogModels = (
+  recommendations: Recommendations,
+  models: readonly LocalModel[],
+  limit: number,
+): readonly RecommendedCatalogModel[] => {
+  const byId = new Map(models.map((model) => [model.modelId as string, model] as const))
+  return recommendations.models.flatMap((recommendation) => Option.match(
+    Option.flatMap(recommendation.chosen, (id) => Option.fromNullable(byId.get(id))), {
+      onNone: () => [],
+      onSome: (chosen) => [{
+        recommendation,
+        chosen,
+        rungs: recommendation.rungs.flatMap((id) => Option.toArray(Option.fromNullable(byId.get(id)))),
+      }],
+    })).slice(0, limit)
+}
+
+export const showRecommendations = (
+  countryInput: string | undefined,
+  limitInput: string,
+  options: JsonOption = {},
+) => commandEffect({
+  effect: Effect.all([parseCountry(countryInput), parseLimit(limitInput)]).pipe(
+    Effect.flatMap(([developerCountry, limit]) => withClient((client) => Effect.gen(function* () {
+      const [catalog, hardware, recommendations] = yield* Effect.all([
+        readCatalog(client),
+        readHardware(client),
+        readRecommendations(client, developerCountry),
+      ])
+      const models = exploreModels(catalog)
+      return {
+        catalog,
+        models,
+        hardware,
+        developerCountry,
+        recommended: recommendedCatalogModels(recommendations, models, limit),
+        unmeasured: recommendations.rungs - recommendations.measured,
+      }
     }))),
   ),
   render: renderRecommendations,
   json: asJson(options, recommendationsJson),
 })
 
+const catalogWarnings = (catalog: ModelCatalogState): string[] => catalog._tag === "Initializing"
+  ? []
+  : [...new Set(catalog.failures.map(({ message }) => message.trim()).filter(Boolean))].map((message) => `Model warning: ${message}`)
+
 export function renderRecommendations({
   catalog,
   models,
   hardware,
-  preference,
-  ranked,
+  developerCountry,
+  recommended,
+  unmeasured,
 }: RecommendationsView): string {
-  if (catalog._tag === "Initializing") return "The local model catalog is initializing.\n"
+  if (catalog._tag === "Initializing") return "Magnitude is still preparing its recommendations.\n"
   const system = describeLocalHardware(hardware).system.name
-  const notice = [...assessmentNotice(models, "recommendations"), ...catalogWarnings(catalog)]
-  if (ranked.length === 0) return ensureTrailingNewline([
-    `No compatible recommendations are available for ${preference.label}.`,
+  const notice = [...assessmentNotice(models, unmeasured), ...catalogWarnings(catalog)]
+  const scope = Option.match(developerCountry, { onNone: () => "", onSome: (country) => ` from ${country} developers` })
+  if (recommended.length === 0) return ensureTrailingNewline([
+    unmeasured > 0
+      ? `Magnitude is still measuring how models${scope} run on this computer.`
+      : `No models${scope} run on this computer.`,
     ...notice,
     "",
     HUGGING_FACE_HINT,
   ].join("\n"))
+  const hardwareMemory = hardware.unifiedGpuCapacityBytes !== undefined
+    && hardware.unifiedGpuCapacityBytes < hardware.totalSystemMemoryBytes
+    ? `${formatMemoryCapacity(hardware.totalSystemMemoryBytes)} (${formatMemoryCapacity(hardware.unifiedGpuCapacityBytes)} GPU)`
+    : formatMemoryCapacity(hardware.totalSystemMemoryBytes)
   return ensureTrailingNewline([
-    `Local model recommendations - ${preference.label}`,
-    `${system} - ${formatMemorySize(hardware.totalSystemMemoryBytes)}`,
+    `Recommended for this computer${scope}`,
+    `${system} - ${hardwareMemory}`,
     "",
-    ranked.map(renderRecommendation(hardware)).join("\n\n"),
+    recommended.map(renderRecommendation(hardware)).join("\n\n"),
     ...(notice.length > 0 ? ["", ...notice] : []),
     "",
+    "* the quant chosen for this computer. Speeds are estimates in a long agent conversation.",
     "Learn more: magnitude docs recommendations",
     HUGGING_FACE_HINT,
   ].join("\n"))
 }
 
-const formatParameters = (model: CatalogLocalModel): string => {
-  const format = (value: number) => value >= 1_000_000_000
-    ? `${Number((value / 1_000_000_000).toPrecision(3))}B`
-    : `${Number((value / 1_000_000).toPrecision(3))}M`
-  const parameters = model.catalogData.parameterization
-  return parameters.architecture === "dense"
-    ? `Dense - ${format(parameters.totalParameters)}`
-    : `MoE - ${format(parameters.totalParameters)} total / ${format(parameters.activeParameters)} active`
+const familyStatus = (status: LocalModelFamily["status"]): string => status === "ComingSoon" ? "Coming soon" : "Supported"
+
+export const renderFamilies = (families: readonly LocalModelFamily[]): string => families.length === 0
+  ? "Magnitude lists no model families.\n"
+  : ensureTrailingNewline([
+      "Model families Magnitude runs; their finetunes run too",
+      "",
+      renderTable(families, [
+        { heading: "FAMILY", value: ({ name }) => name },
+        { heading: "DEVELOPER", value: ({ developer }) => developer.name },
+        { heading: "COUNTRY", value: ({ developer }) => developer.country },
+        { heading: "ARCHITECTURES", value: ({ architectures }) => architectures.join(", ") },
+        { heading: "STATUS", value: ({ status }) => familyStatus(status) },
+      ]).trimEnd(),
+    ].join("\n"))
+
+export const FamiliesJsonSchema = Schema.Struct({ families: Schema.Array(LocalModelFamilySchema) })
+
+export const familiesJson = jsonDocument(FamiliesJsonSchema, (families: readonly LocalModelFamily[]) => ({ families }))
+
+export const showFamilies = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => readRecommendations(client, Option.none())).pipe(Effect.map(({ families }) => families)),
+  render: renderFamilies,
+  json: asJson(options, familiesJson),
+})
+
+/** What `models show` names: a model by ID, or a Hugging Face repository to inspect. */
+export type ShowResult =
+  | { readonly _tag: "Model"; readonly result: ModelDetailResult }
+  | { readonly _tag: "Repository"; readonly view: InspectionView }
+
+export const showResultJson: JsonDocument<ShowResult> = {
+  encode: (result) => result._tag === "Model"
+    ? modelDetailResultJson.encode(result.result)
+    : inspectionJson.encode(result.view),
 }
 
-const formatReleaseDate = (value: string): string => {
-  const date = new Date(`${value.length === 7 ? `${value}-01` : value}T00:00:00Z`)
-  return Number.isNaN(date.valueOf())
-    ? value
-    : new Intl.DateTimeFormat("en", { month: "long", year: "numeric", timeZone: "UTC" }).format(date)
-}
+export const renderShowResult = (result: ShowResult): string => result._tag === "Model"
+  ? renderModelDetailResult(result.result)
+  : renderInspection(result.view)
 
-export interface CatalogDetailView {
-  readonly model: CatalogLocalModel
-  readonly models: readonly LocalModel[]
-}
-
-export const otherVersionsCommand = (model: CatalogLocalModel): string =>
-  `magnitude catalog search ${JSON.stringify(model.presentation.displayName)}`
-
-export const renderCatalogDetail = ({ model, models }: CatalogDetailView): string => {
-  const serving = model.servingState
-  const header = [
-    formatLocalModelDisplayName(model),
-    ...(model.presentation.description.trim().length > 0 ? [model.presentation.description.trim()] : []),
-    renderFields([
-      ["Model ID", model.modelId],
-      ...supportFields(model, models),
-      ["Released", formatReleaseDate(model.catalogData.releaseDate)],
-      ["Architecture", formatParameters(model)],
-      ["Context", modelContext(model)],
-      ...(serving._tag === "Assessed" ? [["Capabilities", capabilityLabels(model).join(", ") || "Text"]] as const : []),
-    ]),
-  ]
-  const performance = (() => {
-    if (serving._tag === "Assessing") return ["Assessment", renderFields([["Status", "Assessing memory and speed…"]])]
-    if (serving._tag === "Failed") return ["Assessment", renderFields([["Status", "Assessment failed."], ["Reason", serving.failure.message]])]
-    if (serving.assessment._tag === "DoesNotFit") return ["Performance on this machine", renderFields([
-      ["Status", "Does not fit"],
-      ["Memory required", formatMemorySize(serving.assessment.totalRequiredBytes)],
-      ["Additional memory", formatMemorySize(serving.assessment.deficitBytes)],
-    ])]
-    return ["Performance on this machine", renderFields([
-      ["Speed", speedLabel(model)],
-      ["Fit", radarDetail(model, "FIT")],
-      ...localModelFitFacts(model),
-      ...memoryBreakdownFields(model),
-      ["Intelligence", intelligenceLabel(model)],
-      ["Fidelity", radarDetail(model, "FIDELITY")],
-      ["Acceleration", accelerationLabel(model)],
-    ])]
-  })()
-  return ensureTrailingNewline([
-    ...header,
-    "",
-    ...performance,
-    "",
-    "Distribution",
-    renderFields([
-      ["Download size", formatStorageSize(model.storageBytes)],
-      ...(Option.isSome(model.presentation.license) ? [["License", model.presentation.license.value]] as const : []),
-      ...(model.presentation.sourceUrls[0] === undefined ? [] : [["Source", model.presentation.sourceUrls[0]]] as const),
-    ]),
-    "",
-    `Other versions: ${otherVersionsCommand(model)}`,
-  ].join("\n"))
-}
-
-export const CatalogDetailJsonSchema = Schema.Struct({ model: CatalogModelJsonSchema })
-
-export const catalogDetailJson = jsonDocument(CatalogDetailJsonSchema, ({ model }: CatalogDetailView) => ({ model }))
-
-export const showCatalogModel = (modelInput: string, options: JsonOption = {}) => commandEffect({
-  effect: decodeCatalogId(modelInput).pipe(Effect.flatMap(modelId => withClient((client) => Effect.gen(function* () {
-    const models = yield* requireLocalModels(yield* readCatalog(client))
-    return { model: yield* findModel(models, modelId, "catalog model", isCatalogModel), models }
-  })))),
-  render: renderCatalogDetail,
-  json: asJson(options, catalogDetailJson),
+export const showModel = (input: string, options: JsonOption = {}) => commandEffect({
+  effect: Effect.gen(function* () {
+    const reference = input.trim()
+    const parsed = yield* parsePullReference(reference)
+    switch (parsed._tag) {
+      case "Model":
+      case "Legacy":
+        return yield* withClient((client) => Effect.gen(function* () {
+          const modelId = yield* resolveModelId(client, reference)
+          // A Hugging Face model's ID names its file, so one not on this computer is shown as that file in its repository.
+          const hubFile = huggingFaceFileOfModelId(modelId)
+          if (Option.isSome(hubFile) && !(yield* knowsModel(client, modelId))) {
+            return { _tag: "Repository" as const, view: yield* readInspection(client, hubFile.value) }
+          }
+          return { _tag: "Model" as const, result: yield* readModelDetail(client, modelId) }
+        }))
+      case "ExploreGroup":
+        return yield* withClient((client) => resolveExploreGroupModelId(client, parsed.groupId).pipe(
+          Effect.flatMap((modelId) => readModelDetail(client, modelId)),
+          Effect.map((result) => ({ _tag: "Model" as const, result })),
+        ))
+      case "HuggingFace":
+        return { _tag: "Repository" as const, view: yield* withClient((client) => readInspection(client, reference)) }
+    }
+  }),
+  render: renderShowResult,
+  json: asJson(options, showResultJson),
 })
 
 const activePlan = (model: LocalModel) => {
@@ -418,35 +362,72 @@ const currentModel = (models: readonly LocalModel[]) => models.find((model) => {
   return state === "Requested" || state === "Loading" || state === "Ready" || state === "Stopping"
 })
 
+const currentModelPlacementLine = (model: LocalModel, hardware: LocalInferenceHardware): string | null => {
+  const residency = residencyState(model)
+  if (residency?._tag !== "Ready") return null
+  const discreteCount = hardware.memoryDomains.filter((d) => d.kind === "PhysicalDevice").length
+  if (discreteCount < 2) return null
+  const mesh = residency.mesh
+  const activeCount = residency.devices?.length ?? mesh?.gpuCount ?? 1
+  if (activeCount > 1) {
+    const parts = [`Across ${activeCount} GPUs`]
+    if (mesh && mesh.splitPercents.length === activeCount) {
+      parts.push(`${mesh.splitPercents.map((p) => `${p}%`).join(" / ")} split`)
+    }
+    const link = formatInterconnect(mesh?.interconnect ?? hardware.interconnect)
+    if (link !== null) parts.push(link)
+    return `  Placement: ${parts.join(" · ")}`
+  }
+  const suffix = mesh?.singleGpuReason ? ` (${mesh.singleGpuReason})` : ""
+  return `  Placement: GPU 1 of ${discreteCount}${suffix}`
+}
+
 export const renderHardware = ({ hardware, models }: HardwareView): string => {
   const presentation = describeLocalHardware(hardware)
   const current = currentModel(models)
   const allocation = current === undefined ? Option.none() : localModelAllocation(current)
   const plan = current === undefined ? Option.none() : activePlan(current)
   const memory = deriveHardwareMemoryView(hardware, allocation)
+  const placementLine = current === undefined ? null : currentModelPlacementLine(current, hardware)
   const sections = [
     presentation.system.name,
     `  ${presentation.system.details.join("\n  ")}`,
     ...presentation.accelerators.flatMap((accelerator) => ["", accelerator.name, `  ${accelerator.details}`]),
     "",
     "Memory",
-    ...memory.domains.flatMap((domain) => [
-      `  ${domain.label}`,
-      ...(domain.usedBytes === null || domain.freeBytes === null ? [`  ${domain.notice ?? "Current memory usage is unavailable."}`] : [
-        `  ${formatMemorySize(domain.usedBytes)} / ${formatMemorySize(domain.totalBytes)} used`,
-        ...(Option.isSome(allocation) ? [
-          `  Weights       ${formatMemorySize(domain.weightsBytes ?? 0)}`,
-          `  Context       ${formatMemorySize(domain.kvCacheBytes ?? 0)}`,
-          `  Overhead      ${formatMemorySize(domain.overheadBytes ?? 0)}`,
-          `  System & apps ${formatMemorySize(domain.systemAndAppsBytes ?? 0)}`,
-        ] : []),
-        `  Free          ${formatMemorySize(domain.freeBytes)}`,
-      ]),
-    ]),
+    ...memory.domains.flatMap((domain) => {
+      const hasModelBreakdown = domain.status !== "inconsistent"
+        && domain.weightsBytes !== null
+        && domain.kvCacheBytes !== null
+        && domain.overheadBytes !== null
+        && domain.systemAndAppsBytes !== null
+        && domain.weightsBytes + domain.kvCacheBytes + domain.overheadBytes > 0
+      const limitSummary = formatStoreLimit(domain.configuredLimit)
+      return [
+        `  ${domain.label}`,
+        ...(domain.usedBytes === null || domain.freeBytes === null ? [
+          ...(limitSummary !== null ? [`  Limit         ${limitSummary} (of ${formatMemoryCapacity(domain.totalBytes)})`] : []),
+          `  ${domain.notice ?? "Current memory usage is unavailable."}`,
+        ] : [
+          `  ${formatMemoryCapacity(domain.usedBytes)} / ${formatMemoryCapacity(domain.totalBytes)} used`,
+          ...(limitSummary !== null ? [`  Limit         ${limitSummary}`] : []),
+          ...(domain.status === "inconsistent" && domain.notice !== null ? [`  ${domain.notice}`] : []),
+          ...(hasModelBreakdown ? [
+            `  Weights       ${formatMemoryCapacity(domain.weightsBytes)}`,
+            `  Context       ${formatMemoryCapacity(domain.kvCacheBytes)}`,
+            `  Overhead      ${formatMemoryCapacity(domain.overheadBytes)}`,
+            `  System & apps ${formatMemoryCapacity(domain.systemAndAppsBytes)}`,
+          ] : []),
+          `  Free          ${formatMemoryCapacity(domain.freeBytes)}`,
+        ]),
+      ]
+    }),
     "",
     "Current model",
     ...(current === undefined ? ["  None"] : [
       `  ${formatLocalModelDisplayName(current)} - ${residencyLabel(current)}`,
+      ...(placementLine !== null ? [placementLine] : []),
+      ...Option.match(residencyFailureReason(current), { onNone: () => [], onSome: (reason) => [`  Reason: ${reason}`] }),
       ...Option.match(allocation, {
         onSome: (value) => [`  Context ${formatContext(value.contextWindowTokens)}`],
         onNone: () => Option.match(plan, {
@@ -478,4 +459,437 @@ export const showHardware = (options: JsonOption = {}) => commandEffect({
   })).pipe(Effect.map(({ hardware, catalog }) => ({ hardware, models: catalogProducts(catalog) }))),
   render: renderHardware,
   json: asJson(options, hardwareJson),
+})
+
+export interface DeviceEntryView {
+  readonly index: number
+  readonly name: string
+  readonly vramBytes: number | null
+  readonly backend: string
+  readonly active: boolean
+  readonly deviceId: string
+}
+
+export interface DevicesView {
+  readonly mode: "automatic" | "custom"
+  readonly interconnect: string | null
+  readonly devices: readonly DeviceEntryView[]
+}
+
+export const devicesViewFromHardware = (hardware: LocalInferenceHardware): DevicesView => {
+  const roles = deriveHardwareRoles(hardware)
+  const activeIds = new Set(
+    hardware.activeDeviceIds && hardware.activeDeviceIds.length > 0
+      ? hardware.activeDeviceIds
+      : [hardware.activeDeviceId],
+  )
+  const discrete = roles.devices.filter(({ dedicatedMemoryBytes }) => Option.isSome(dedicatedMemoryBytes))
+  const list = discrete.length > 0 ? discrete : roles.devices
+  const devices: DeviceEntryView[] = list.map((device, index) => {
+    const activeExec = device.accelerator.executors.find((e) => activeIds.has(e.deviceId))
+    const primaryExec = activeExec ?? device.accelerator.executors[0]
+    return {
+      index: index + 1,
+      name: device.accelerator.name.trim() || "GPU",
+      vramBytes: Option.getOrNull(device.dedicatedMemoryBytes),
+      backend: primaryExec ? formatLocalInferenceBackend(primaryExec.backend) : "Unknown",
+      active: activeExec !== undefined,
+      deviceId: primaryExec?.deviceId ?? "",
+    }
+  })
+  return {
+    mode: hardware.deviceSelectionMode ?? "automatic",
+    interconnect: formatInterconnect(hardware.interconnect),
+    devices,
+  }
+}
+
+export const renderDevices = (view: DevicesView): string => {
+  if (view.devices.length === 0) {
+    return "No devices detected on this computer.\n"
+  }
+  const activeCount = view.devices.filter((d) => d.active).length
+  const headerParts = [
+    `Mode: ${view.mode}`,
+    `${activeCount} of ${view.devices.length} active`,
+    ...(activeCount > 1 && view.interconnect !== null ? [`Interconnect: ${view.interconnect}`] : []),
+  ]
+  return ensureTrailingNewline([
+    headerParts.join(" · "),
+    "",
+    renderTable(view.devices, [
+      { heading: "DEVICE", value: (device) => String(device.index) },
+      { heading: "NAME", value: (device) => device.name },
+      { heading: "MEMORY", value: (device) => device.vramBytes === null ? "Unified" : formatMemoryCapacity(device.vramBytes) },
+      { heading: "BACKEND", value: (device) => device.backend },
+      { heading: "STATUS", value: (device) => device.active ? "Active" : "Inactive" },
+    ]).trimEnd(),
+  ].join("\n"))
+}
+
+export const DevicesJsonSchema = Schema.Struct({
+  mode: Schema.Literal("automatic", "custom"),
+  interconnect: Schema.NullOr(Schema.String),
+  devices: Schema.Array(Schema.Struct({
+    index: Schema.Int,
+    name: Schema.String,
+    vramBytes: Schema.NullOr(Schema.Int),
+    backend: Schema.String,
+    active: Schema.Boolean,
+  })),
+})
+
+export const devicesJson = jsonDocument(DevicesJsonSchema, (view: DevicesView) => ({
+  mode: view.mode,
+  interconnect: view.interconnect,
+  devices: view.devices.map(({ index, name, vramBytes, backend, active }) => ({
+    index,
+    name,
+    vramBytes,
+    backend,
+    active,
+  })),
+}))
+
+export const listDevices = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => readHardware(client)).pipe(Effect.map(devicesViewFromHardware)),
+  render: renderDevices,
+  json: asJson(options, devicesJson),
+})
+
+export const setDevices = (targets: readonly string[], options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const tokens = targets
+      .flatMap((token) => token.split(","))
+      .map((token) => token.trim())
+      .filter((token) => token.length > 0)
+    if (tokens.length === 0) {
+      return yield* new ModelCommandError({ message: "Specify 'auto' or one or more device numbers (for example: magnitude devices set 1 2)." })
+    }
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "Device configuration is not available on this connection." })
+    }
+    const isAuto = tokens.length === 1 && (tokens[0]!.toLowerCase() === "auto" || tokens[0]!.toLowerCase() === "automatic")
+    if (isAuto) {
+      yield* configuration.setGpuDevices({ mode: "automatic", deviceIds: [] }).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      )
+    } else {
+      const hardware = yield* readHardware(client)
+      const current = devicesViewFromHardware(hardware)
+      const deviceIds: string[] = []
+      for (const token of tokens) {
+        const numeric = Number(token)
+        const byIndex = Number.isInteger(numeric) && numeric >= 1 && numeric <= current.devices.length
+          ? current.devices[numeric - 1]
+          : undefined
+        const match = byIndex ?? current.devices.find((device) => device.deviceId === token)
+        if (!match || !match.deviceId) {
+          return yield* new ModelCommandError({
+            message: `Unknown device '${token}'. Run 'magnitude devices list' to see available devices (1-${current.devices.length}).`,
+          })
+        }
+        if (!deviceIds.includes(match.deviceId)) {
+          deviceIds.push(match.deviceId)
+        }
+      }
+      yield* configuration.setGpuDevices({ mode: "custom", deviceIds }).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      )
+    }
+    const updated = yield* readHardware(client)
+    return devicesViewFromHardware(updated)
+  })),
+  render: renderDevices,
+  json: asJson(options, devicesJson),
+})
+
+const formatStoreLimit = (limit: StoreMemoryLimit | undefined): string | null => {
+  if (!limit) return null
+  const parts: string[] = []
+  if (limit.maxBytes !== undefined) parts.push(`max ${formatMemoryCapacity(limit.maxBytes)}`)
+  if (limit.reserveBytes !== undefined && limit.reserveBytes > 0) {
+    parts.push(`reserve ${formatMemoryCapacity(limit.reserveBytes)}`)
+  }
+  return parts.length > 0 ? parts.join(", ") : null
+}
+
+export interface MemoryLimitRowView {
+  readonly pool: string
+  readonly kind: "UnifiedMemory" | "System" | "PhysicalDevice"
+  readonly physicalBytes: number
+  readonly effectiveBytes: number
+  readonly maxBytes: number | null
+  readonly reserveBytes: number | null
+  readonly mode: "automatic" | "custom"
+  readonly deviceIndex?: number
+  readonly physicalDeviceId?: string
+}
+
+export interface MemoryLimitsView {
+  readonly mode: "automatic" | "custom"
+  readonly limits: MemoryLimitsSettings
+  readonly pools: readonly MemoryLimitRowView[]
+}
+
+export const memoryLimitsViewFromState = (
+  hardware: LocalInferenceHardware,
+  limits: MemoryLimitsSettings,
+): MemoryLimitsView => {
+  const memory = deriveHardwareMemoryView(hardware, Option.none())
+  let gpuIndex = 0
+  const pools: MemoryLimitRowView[] = memory.domains.map((domain) => {
+    const rawDomain = hardware.memoryDomains.find((d) => d.memoryDomainId === domain.id)
+    const isGpu = domain.kind === "PhysicalDevice"
+    if (isGpu) gpuIndex += 1
+    const configured = domain.configuredLimit
+    const maxBytes = configured?.maxBytes ?? null
+    const reserveBytes = configured?.reserveBytes !== undefined && configured.reserveBytes > 0
+      ? configured.reserveBytes
+      : null
+    const isCustom = maxBytes !== null || reserveBytes !== null
+    return {
+      pool: domain.label,
+      kind: domain.kind,
+      physicalBytes: domain.totalBytes,
+      effectiveBytes: domain.allocationCapacityBytes ?? domain.totalBytes,
+      maxBytes,
+      reserveBytes,
+      mode: isCustom ? "custom" : "automatic",
+      ...(isGpu ? { deviceIndex: gpuIndex } : {}),
+      ...(rawDomain?.physicalDeviceId ? { physicalDeviceId: rawDomain.physicalDeviceId as string } : {}),
+    }
+  })
+  const hasAny = limits.host !== undefined
+    || limits.vram !== undefined
+    || (limits.devices !== undefined && Object.keys(limits.devices).length > 0)
+  return {
+    mode: hasAny ? "custom" : "automatic",
+    limits,
+    pools,
+  }
+}
+
+export const renderMemoryLimits = (view: MemoryLimitsView): string => {
+  const lines = [
+    `Memory limits: ${view.mode === "custom" ? "Custom" : "Automatic"}`,
+    "",
+    renderTable(view.pools, [
+      { heading: "POOL", value: (row) => row.pool },
+      { heading: "PHYSICAL", value: (row) => formatMemoryCapacity(row.physicalBytes) },
+      { heading: "EFFECTIVE", value: (row) => formatMemoryCapacity(row.effectiveBytes) },
+      { heading: "MAX LIMIT", value: (row) => row.maxBytes === null ? "Auto" : formatMemoryCapacity(row.maxBytes) },
+      { heading: "RESERVE", value: (row) => row.reserveBytes === null ? "Auto" : formatMemoryCapacity(row.reserveBytes) },
+    ]).trimEnd(),
+  ]
+  return ensureTrailingNewline(lines.join("\n"))
+}
+
+const StoreMemoryLimitJsonSchema = Schema.Struct({
+  maxBytes: Schema.optional(Schema.Int),
+  reserveBytes: Schema.optional(Schema.Int),
+})
+
+export const MemoryLimitsJsonSchema = Schema.Struct({
+  mode: Schema.Literal("automatic", "custom"),
+  limits: Schema.Struct({
+    host: Schema.optional(StoreMemoryLimitJsonSchema),
+    vram: Schema.optional(StoreMemoryLimitJsonSchema),
+    devices: Schema.optional(Schema.Record({ key: Schema.String, value: StoreMemoryLimitJsonSchema })),
+  }),
+  pools: Schema.Array(Schema.Struct({
+    pool: Schema.String,
+    kind: Schema.Literal("UnifiedMemory", "System", "PhysicalDevice"),
+    physicalBytes: Schema.Int,
+    effectiveBytes: Schema.Int,
+    maxBytes: Schema.NullOr(Schema.Int),
+    reserveBytes: Schema.NullOr(Schema.Int),
+    mode: Schema.Literal("automatic", "custom"),
+  })),
+})
+
+export const memoryLimitsJson = jsonDocument(MemoryLimitsJsonSchema, (view: MemoryLimitsView) => ({
+  mode: view.mode,
+  limits: view.limits,
+  pools: view.pools.map(({ pool, kind, physicalBytes, effectiveBytes, maxBytes, reserveBytes, mode }) => ({
+    pool,
+    kind,
+    physicalBytes,
+    effectiveBytes,
+    maxBytes,
+    reserveBytes,
+    mode,
+  })),
+}))
+
+const parseLimitFlagValue = (
+  flag: string,
+  raw: string,
+): Effect.Effect<number | null, ModelCommandError> => {
+  const trimmed = raw.trim()
+  const lower = trimmed.toLowerCase()
+  if (lower === "auto" || lower === "automatic" || lower === "none" || lower === "reset") {
+    return Effect.succeed(null)
+  }
+  const parsed = parseMemorySizeBytes(trimmed)
+  if (Option.isNone(parsed)) {
+    return Effect.fail(new ModelCommandError({
+      message: `Invalid size for ${flag}: '${raw}'. Use a size such as 44G, 16GiB, 512M, or 'auto'.`,
+    }))
+  }
+  return Effect.succeed(parsed.value)
+}
+
+const mergeStoreLimitField = (
+  current: StoreMemoryLimit | undefined,
+  field: "maxBytes" | "reserveBytes",
+  value: number | null | undefined,
+): StoreMemoryLimit | undefined => {
+  if (value === undefined) return current
+  const next: { maxBytes?: number; reserveBytes?: number } = { ...(current ?? {}) }
+  if (value === null || (field === "reserveBytes" && value === 0)) {
+    delete next[field]
+  } else {
+    next[field] = value
+  }
+  return next.maxBytes === undefined && next.reserveBytes === undefined ? undefined : next
+}
+
+export interface SetMemoryLimitsOptions extends JsonOption {
+  readonly ramMax?: string
+  readonly ramReserve?: string
+  readonly vramMax?: string
+  readonly vramReserve?: string
+  readonly device?: string
+}
+
+export const showMemoryLimits = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "Memory limit configuration is not available on this connection." })
+    }
+    const [hardware, limits] = yield* Effect.all([
+      readHardware(client),
+      configuration.getMemoryLimits({}).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      ),
+    ])
+    return memoryLimitsViewFromState(hardware, limits)
+  })),
+  render: renderMemoryLimits,
+  json: asJson(options, memoryLimitsJson),
+})
+
+export const setMemoryLimits = (options: SetMemoryLimitsOptions) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "Memory limit configuration is not available on this connection." })
+    }
+    const hasFlag = options.ramMax !== undefined
+      || options.ramReserve !== undefined
+      || options.vramMax !== undefined
+      || options.vramReserve !== undefined
+    if (!hasFlag) {
+      return yield* new ModelCommandError({
+        message: "Specify at least one limit flag (--ram-max, --ram-reserve, --vram-max, or --vram-reserve), or use `magnitude memory reset`.",
+      })
+    }
+    if (options.device !== undefined && options.vramMax === undefined && options.vramReserve === undefined) {
+      return yield* new ModelCommandError({
+        message: "--device requires --vram-max or --vram-reserve.",
+      })
+    }
+    const ramMax = options.ramMax !== undefined ? yield* parseLimitFlagValue("--ram-max", options.ramMax) : undefined
+    const ramReserve = options.ramReserve !== undefined ? yield* parseLimitFlagValue("--ram-reserve", options.ramReserve) : undefined
+    const vramMax = options.vramMax !== undefined ? yield* parseLimitFlagValue("--vram-max", options.vramMax) : undefined
+    const vramReserve = options.vramReserve !== undefined ? yield* parseLimitFlagValue("--vram-reserve", options.vramReserve) : undefined
+
+    const [hardware, current] = yield* Effect.all([
+      readHardware(client),
+      configuration.getMemoryLimits({}).pipe(
+        Effect.mapError((error) => new ModelCommandError({
+          message: error instanceof Error ? error.message : String(error),
+        })),
+      ),
+    ])
+
+    let nextHost = mergeStoreLimitField(current.host, "maxBytes", ramMax)
+    nextHost = mergeStoreLimitField(nextHost, "reserveBytes", ramReserve)
+    let nextVram = current.vram
+    const nextDevices: Record<string, StoreMemoryLimit> = { ...(current.devices ?? {}) }
+
+    if (options.device !== undefined) {
+      const token = options.device.trim()
+      const discreteDomains = hardware.memoryDomains.filter((d) => d.kind === "PhysicalDevice")
+      const numeric = Number(token)
+      let targetPhysicalId: string | undefined
+      if (Number.isInteger(numeric) && numeric >= 1 && numeric <= discreteDomains.length) {
+        targetPhysicalId = discreteDomains[numeric - 1]?.physicalDeviceId as string | undefined
+      } else {
+        const direct = discreteDomains.find((d) => (d.physicalDeviceId as string | undefined) === token)
+        targetPhysicalId = direct?.physicalDeviceId as string | undefined
+      }
+      if (!targetPhysicalId) {
+        return yield* new ModelCommandError({
+          message: `Unknown GPU device '${token}'. Run 'magnitude devices list' to see available GPU numbers (1-${discreteDomains.length}).`,
+        })
+      }
+      let nextDevice = mergeStoreLimitField(nextDevices[targetPhysicalId], "maxBytes", vramMax)
+      nextDevice = mergeStoreLimitField(nextDevice, "reserveBytes", vramReserve)
+      if (nextDevice === undefined) {
+        delete nextDevices[targetPhysicalId]
+      } else {
+        nextDevices[targetPhysicalId] = nextDevice
+      }
+    } else {
+      nextVram = mergeStoreLimitField(nextVram, "maxBytes", vramMax)
+      nextVram = mergeStoreLimitField(nextVram, "reserveBytes", vramReserve)
+    }
+
+    const normalized = Option.getOrElse(
+      normalizeMemoryLimitsConfig({
+        ...(nextHost !== undefined ? { host: nextHost } : {}),
+        ...(nextVram !== undefined ? { vram: nextVram } : {}),
+        ...(Object.keys(nextDevices).length > 0 ? { devices: nextDevices } : {}),
+      }),
+      (): MemoryLimitsSettings => ({}),
+    )
+
+    const applied = yield* configuration.setMemoryLimits(normalized).pipe(
+      Effect.mapError((error) => new ModelCommandError({
+        message: error instanceof Error ? error.message : String(error),
+      })),
+    )
+    const updatedHardware = yield* readHardware(client)
+    return memoryLimitsViewFromState(updatedHardware, applied)
+  })),
+  render: renderMemoryLimits,
+  json: asJson(options, memoryLimitsJson),
+})
+
+export const resetMemoryLimits = (options: JsonOption = {}) => commandEffect({
+  effect: withClient((client) => Effect.gen(function* () {
+    const configuration = client.configuration
+    if (!configuration) {
+      return yield* new ModelCommandError({ message: "Memory limit configuration is not available on this connection." })
+    }
+    const applied = yield* configuration.setMemoryLimits({}).pipe(
+      Effect.mapError((error) => new ModelCommandError({
+        message: error instanceof Error ? error.message : String(error),
+      })),
+    )
+    const updatedHardware = yield* readHardware(client)
+    return memoryLimitsViewFromState(updatedHardware, applied)
+  })),
+  render: renderMemoryLimits,
+  json: asJson(options, memoryLimitsJson),
 })

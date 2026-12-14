@@ -16,18 +16,17 @@ use crate::api::{
 use crate::devices::OpenError;
 use crate::driver::{self, Opened, PreparedHandle};
 use crate::formation::ProgramFormer;
-use crate::memory::DeviceLedgers;
+use crate::memory::{AllocationCharge, Charges, DeviceStores};
 use seismic_compiler::errors::{ExecutionError, TargetError};
-use seismic_compiler::executable::{DeviceService, NativeExecutor};
+use seismic_compiler::executable::NativeExecutor;
 use seismic_compiler::feedback::PreparationOptions;
 use seismic_compiler::graph_cost::GraphCost;
 use seismic_lang::checked::CheckedModule;
 use seismic_lang::entry::{ElementBindings, LogicalEntry};
 use seismic_lang::ids::{EntryId, RepresentationId};
-use seismic_reservation as host;
-use seismic_native_target::{TargetFamily, Toolchain};
+use seismic_native_target::{Programs, TargetFamily, Toolchain};
 use seismic_discovery::ObservationError;
-use seismic_topology::{Contract, DeviceTopology, Executor, ExecutorSelector, Placing};
+use seismic_topology::{Contract, DeviceTopology, Executor, ExecutorSelector};
 use std::sync::Arc;
 
 type CpuExecutor = seismic_cpu::Executor;
@@ -137,12 +136,12 @@ impl PreparedKind {
         }
     }
 
-    pub(crate) fn call(&self, args: EncodedArgs) -> Result<DecodedResults, CallError> {
+    pub(crate) fn call(&self, charges: &Charges, args: EncodedArgs) -> Result<DecodedResults, CallError> {
         match self {
-            Self::Cpu(kernel) => kernel.call(args),
+            Self::Cpu(kernel) => kernel.call(charges, args),
             #[cfg(target_os = "macos")]
-            Self::Metal(kernel) => kernel.call(args),
-            Self::Cuda(kernel) => kernel.call(args),
+            Self::Metal(kernel) => kernel.call(charges, args),
+            Self::Cuda(kernel) => kernel.call(charges, args),
         }
     }
 }
@@ -259,56 +258,72 @@ pub fn unmeasured_graph_cost(backend: seismic_lang::registry::BackendName) -> Gr
 pub(crate) fn open(
     info: Executor,
     topology: Arc<DeviceTopology>,
-    memory: Arc<DeviceLedgers>,
+    memory: Arc<DeviceStores>,
+    memory_limits: Arc<seismic_topology::MemoryLimits>,
     options: crate::artifacts::DeviceOptions,
 ) -> Result<Arc<DeviceInner>, OpenError> {
     let selector = info.selector();
-    let mut programs = DevicePrograms::Cpu;
+    let store = options.artifacts.clone().unwrap_or_else(crate::artifacts::ProgramStore::user);
+    // Probe answers are the machine's, whatever store the opener names for
+    // programs (`crate::artifacts`).
+    let probes = crate::artifacts::ProgramStore::user();
     // The CPU records no graphs, and a Metal schedule is host data: only
     // CUDA's and Vulkan's graphs hold device memory, measured on opening
     // unless the opener has it.
     let mut graph_cost = GraphCost::None;
     let given = options.graph_cost;
-    let kind = match selector {
+    // Each arm builds the device's formers before anything it opens forms
+    // a program (graph cost, the analytical context), which forms through
+    // them.
+    let (kind, programs) = match selector {
         ExecutorSelector::HostCpu => {
             let seismic_cpu::OpenedCpu {
                 service,
                 executor,
                 device,
-            } = seismic_cpu::open_host(host_cores().map_err(|reason| OpenError::Unavailable { selector, reason })?)
-                .map_err(OpenError::Backend)?;
-            OpenedKind::Cpu(Arc::new(Opened::new(
+            } = seismic_cpu::open_host(
+                topology.host().processors.cores().map_err(|reason| OpenError::Unavailable { selector, reason })?,
+                memory.store(Contract::DeviceOnly),
+            )
+            .map_err(OpenError::Backend)?;
+            let cpu = DeviceFormer::new(seismic_cpu::toolchain::CpuToolchain::new(&device), &store);
+            let kind = OpenedKind::Cpu(Arc::new(Opened::new(
                 service,
                 executor,
                 seismic_cpu::registry(),
                 device,
                 |_, executor, device| executor.analytical(device),
                 memory.clone(),
-            )))
+            )));
+            (kind, DevicePrograms::Cpu { cpu })
         }
         #[cfg(target_os = "macos")]
         ExecutorSelector::Metal { registry_id } => {
             let handle = seismic_metal::DeviceHandle::discover()
+                .map_err(OpenError::Backend)?
                 .into_iter()
-                .find(|handle| handle.registry_id() == registry_id)
+                .find(|handle| handle.try_registry_id().ok() == Some(registry_id))
                 .ok_or(OpenError::IdentityChanged(selector))?;
             let service =
-                seismic_metal::MetalDevice::open(handle.clone()).map_err(OpenError::Backend)?;
+                seismic_metal::MetalDevice::open(handle.clone(), memory.store(Contract::DeviceOnly))
+                    .map_err(OpenError::Backend)?;
             let device =
-                seismic_metal::profile::open_device(&service).map_err(OpenError::Backend)?;
+                seismic_metal::profile::open_device(&service, &*probes).map_err(OpenError::Backend)?;
             let executor = seismic_metal::MetalExecutor::new(service.clone());
-            programs = DevicePrograms::Metal(ProgramFormer::new(
-                seismic_metal::toolchain::MetalToolchain::new(service.clone(), device.facts()),
-                options.artifacts.clone(),
-            ));
-            OpenedKind::Metal(Arc::new(Opened::new(
+            let metal = DeviceFormer::new(
+                seismic_metal::toolchain::MetalToolchain::new(service.clone(), device.device_info()),
+                &store,
+            );
+            let analytical = metal.programs().clone();
+            let kind = OpenedKind::Metal(Arc::new(Opened::new(
                 service,
                 executor,
                 seismic_metal::profile::registry(),
                 device,
-                |service, _, device| seismic_metal::profile::open_analytical(service, device),
+                move |service, _, device| seismic_metal::profile::open_analytical(service, device, &analytical),
                 memory.clone(),
-            )))
+            )));
+            (kind, DevicePrograms::Metal { metal })
         }
         ExecutorSelector::Cuda { uuid } => {
             let mut ordinal = None;
@@ -319,49 +334,51 @@ pub(crate) fn open(
                 }
             }
             let ordinal = ordinal.ok_or(OpenError::IdentityChanged(selector))?;
-            let account = |placement| -> Arc<dyn seismic_compiler::executable::MemoryAccount> {
-                Arc::new(crate::memory::MemoryAccount(placement))
-            };
-            let accounts = seismic_cuda::MemoryAccounts {
-                device: account(memory.device().physical()),
-                upload: account(memory.upload().physical()),
-                host: account(memory.staging.clone()),
+            // One store twice on unified memory.
+            let stores = seismic_cuda::CudaStores {
+                device: memory.store(Contract::DeviceOnly),
+                host: memory.host_store(),
             };
             let seismic_cuda::OpenedCuda { service, device } =
-                seismic_cuda::open(ordinal, accounts).map_err(open_error)?;
-            graph_cost = given.map_or_else(|| seismic_cuda::graph_cost(&service).map_err(open_error), Ok)?;
+                seismic_cuda::open(ordinal, stores).map_err(OpenError::Backend)?;
+            let capability = device.device_info().compute_capability;
+            let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+            let cuda = DeviceFormer::new(seismic_cuda::toolchain::CudaToolchain::new(service.clone(), architecture), &store);
+            let cuda_ptx =
+                DeviceFormer::new(seismic_cuda::toolchain::CudaPtxToolchain::new(service.clone(), architecture), &store);
+            graph_cost = match given {
+                Some(cost) => {
+                    service.set_graph_cost(cost);
+                    cost
+                }
+                None => seismic_cuda::graph_cost(&service, cuda_ptx.programs()).map_err(open_error)?,
+            };
             let executor = seismic_cuda::Executor::new(service.clone());
-            let capability = device.facts().compute_capability;
-            programs = DevicePrograms::Cuda(ProgramFormer::new(
-                seismic_cuda::toolchain::CudaToolchain::new(
-                    service.clone(),
-                    u32::from(capability.major) * 10 + u32::from(capability.minor),
-                ),
-                options.artifacts.clone(),
-            ));
-            OpenedKind::Cuda(Arc::new(Opened::new(
+            let analytical = cuda_ptx.programs().clone();
+            let kind = OpenedKind::Cuda(Arc::new(Opened::new(
                 service,
                 executor,
                 seismic_cuda::registry(),
                 device,
-                |service, _, device| seismic_cuda::open_analytical(service, device),
+                move |service, _, device| seismic_cuda::open_analytical(service, device, &analytical),
                 memory.clone(),
-            )))
+            )));
+            (kind, DevicePrograms::Cuda { cuda, cuda_ptx })
         }
         #[cfg(not(target_os = "macos"))]
         ExecutorSelector::Vulkan { uuid } => {
             // What the measurement job stored of its probes, keyed by the
-            // executor's identity.
+            // executor's identity, in the user's store.
             let identity = topology.executor_identity(info.id()).expect("the executor is of its topology");
-            let probed = crate::probes::stored(options.artifacts.as_deref(), &identity, seismic_vulkan::probe::REVISION)
-                .map_err(|reason| OpenError::Unavailable { selector, reason })?;
+            let probed = crate::probes::stored(&*probes, &identity, seismic_vulkan::probe::REVISION);
             let opened = VulkanOpened::open(uuid, &info, memory.clone(), &probed)?;
-            graph_cost = given.map_or_else(|| seismic_vulkan::graph_cost(opened.service()).map_err(open_error), Ok)?;
-            programs = DevicePrograms::Vulkan(ProgramFormer::new(
-                seismic_vulkan::toolchain::VulkanToolchain::new(opened.service().clone()),
-                options.artifacts.clone(),
-            ));
-            OpenedKind::Vulkan(Arc::new(opened))
+            let vulkan =
+                DeviceFormer::new(seismic_vulkan::toolchain::VulkanToolchain::new(opened.service().clone()), &store);
+            graph_cost = given.map_or_else(
+                || seismic_vulkan::graph_cost(opened.service(), vulkan.programs()).map_err(open_error),
+                Ok,
+            )?;
+            (OpenedKind::Vulkan(Arc::new(opened)), DevicePrograms::Vulkan { vulkan })
         }
         // `info` is an executor of this process's topology, whose discovery
         // reports no executor of a backend the build lacks.
@@ -374,100 +391,168 @@ pub(crate) fn open(
         OpenedKind::Cpu(opened) => seismic_lang::device::DeviceProperties::Cpu(*opened.executor().properties()),
         #[cfg(target_os = "macos")]
         OpenedKind::Metal(opened) => {
-            seismic_lang::device::DeviceProperties::Metal(*opened.device_description().facts().properties())
+            seismic_lang::device::DeviceProperties::Metal(*opened.device_description().device_info().properties())
         }
         OpenedKind::Cuda(opened) => {
-            seismic_lang::device::DeviceProperties::Cuda(opened.device_description().facts().properties)
+            seismic_lang::device::DeviceProperties::Cuda(opened.device_description().device_info().properties)
         }
         #[cfg(not(target_os = "macos"))]
         OpenedKind::Vulkan(opened) => seismic_lang::device::DeviceProperties::Vulkan(*opened.service().properties()),
     };
+    static NEXT_DEVICE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let device_id = NEXT_DEVICE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let test = seismic_lang::registry::TestDevice::opened(info.backend());
     Ok(Arc::new(DeviceInner {
+        device_id,
+        test,
         info,
         topology,
         memory,
+        memory_limits,
         capabilities: std::sync::OnceLock::new(),
         kind,
         properties,
         programs,
         trace: std::sync::Mutex::new(None),
-        artifacts: options.artifacts,
+        artifacts: store,
         native: crate::native::NativeState::default(),
+        pending_slab_repairs: crate::pool::PendingSlabRepairs::default(),
         graph_cost,
         chosen: std::sync::Mutex::new(std::collections::HashMap::new()),
     }))
 }
 
-/// The program former of an opened device, by backend. The CPU backend
-/// renders no programs.
+/// One toolchain's former on an opened device, and the same former as the
+/// backend code that forms through it takes it ([`seismic_native_target::Programs`]).
+pub(crate) struct DeviceFormer<T: Toolchain> {
+    former: Arc<ProgramFormer<T>>,
+    programs: Arc<dyn Programs<T>>,
+}
+
+impl<T: Toolchain> DeviceFormer<T> {
+    /// The former of `toolchain`, forming through `store`.
+    fn new(toolchain: T, store: &Arc<crate::artifacts::ProgramStore>) -> Self {
+        let former = Arc::new(ProgramFormer::new(toolchain, store.clone()));
+        Self { programs: former.clone(), former }
+    }
+
+    /// The former as backend code forms through it.
+    pub(crate) fn programs(&self) -> &Arc<dyn Programs<T>> {
+        &self.programs
+    }
+}
+
+impl<T: Toolchain> std::ops::Deref for DeviceFormer<T> {
+    type Target = ProgramFormer<T>;
+
+    fn deref(&self) -> &ProgramFormer<T> {
+        &self.former
+    }
+}
+
+/// The program formers of an opened device, one for each toolchain its
+/// backend forms programs with, all over the device's store: what the
+/// device's native entries, its Seismic-IR kernels, its graph-cost kernel
+/// and its analytical-service probes form through. The native entries'
+/// toolchain is Metal's, CUDA's (`cuda`) and Vulkan's; the CPU's native
+/// entries are compiled into the binary, so it forms only Seismic-IR
+/// kernels (`cpu`), as CUDA forms them and its device kernels from PTX
+/// (`cuda_ptx`).
 pub(crate) enum DevicePrograms {
-    Cpu,
+    Cpu {
+        cpu: DeviceFormer<seismic_cpu::toolchain::CpuToolchain>,
+    },
     #[cfg(target_os = "macos")]
-    Metal(ProgramFormer<seismic_metal::toolchain::MetalToolchain>),
-    Cuda(ProgramFormer<seismic_cuda::toolchain::CudaToolchain>),
+    Metal {
+        metal: DeviceFormer<seismic_metal::toolchain::MetalToolchain>,
+    },
+    Cuda {
+        cuda: DeviceFormer<seismic_cuda::toolchain::CudaToolchain>,
+        cuda_ptx: DeviceFormer<seismic_cuda::toolchain::CudaPtxToolchain>,
+    },
     #[cfg(not(target_os = "macos"))]
-    Vulkan(ProgramFormer<seismic_vulkan::toolchain::VulkanToolchain>),
+    Vulkan {
+        vulkan: DeviceFormer<seismic_vulkan::toolchain::VulkanToolchain>,
+    },
 }
 
 impl DevicePrograms {
-    /// Lend the device's former `workers`, or take them back
-    /// ([`ProgramFormer::staff`]).
+    /// Lend the former of the device's native entries `workers`, or take
+    /// them back ([`ProgramFormer::staff`]). The CPU forms no native
+    /// entries; every other former forms on the thread that asks.
     pub(crate) fn staff(
         &self,
         workers: Option<Arc<seismic_native_target::workers::Workers>>,
     ) {
         match self {
-            Self::Cpu => {}
+            Self::Cpu { .. } => {}
             #[cfg(target_os = "macos")]
-            Self::Metal(former) => former.staff(workers),
-            Self::Cuda(former) => former.staff(workers),
+            Self::Metal { metal } => metal.staff(workers),
+            Self::Cuda { cuda, .. } => cuda.staff(workers),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => former.staff(workers),
+            Self::Vulkan { vulkan } => vulkan.staff(workers),
         }
     }
 
-    /// The threads lent to the device's former, if any.
+    /// The threads lent to the former of the device's native entries, if
+    /// any.
     pub(crate) fn workers(&self) -> Option<Arc<seismic_native_target::workers::Workers>> {
         match self {
-            Self::Cpu => None,
+            Self::Cpu { .. } => None,
             #[cfg(target_os = "macos")]
-            Self::Metal(former) => former.workers(),
-            Self::Cuda(former) => former.workers(),
+            Self::Metal { metal } => metal.workers(),
+            Self::Cuda { cuda, .. } => cuda.workers(),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => former.workers(),
+            Self::Vulkan { vulkan } => vulkan.workers(),
         }
     }
 
-    /// What besides the source determines the programs this device's
-    /// toolchain forms ([`seismic_native_target::ToolchainIdentity`]): its
-    /// compiler, target and options. The CPU backend forms none: its
-    /// kernels are compiled into the binary.
-    pub(crate) fn toolchain(&self) -> Option<&str> {
+    /// What besides the source determines the native entries this device's
+    /// toolchain forms ([`seismic_native_target::ToolchainIdentity`]). The
+    /// CPU backend forms none: its native entries are compiled into the
+    /// binary.
+    pub(crate) fn toolchain(&self) -> Option<&seismic_native_target::ToolchainIdentity> {
         match self {
-            Self::Cpu => None,
+            Self::Cpu { .. } => None,
             #[cfg(target_os = "macos")]
-            Self::Metal(former) => Some(&former.toolchain().identity().material),
-            Self::Cuda(former) => Some(&former.toolchain().identity().material),
+            Self::Metal { metal } => Some(metal.toolchain().identity()),
+            Self::Cuda { cuda, .. } => Some(cuda.toolchain().identity()),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => Some(&former.toolchain().identity().material),
+            Self::Vulkan { vulkan } => Some(vulkan.toolchain().identity()),
         }
     }
 
-    /// The native programs this device's toolchain has formed, and the
-    /// time its calls took.
+    /// The programs every toolchain of this device has formed, and the
+    /// time their calls took.
     pub(crate) fn programs_formed(&self) -> crate::formation::FormedPrograms {
         match self {
-            Self::Cpu => crate::formation::FormedPrograms::default(),
+            Self::Cpu { cpu } => cpu.programs_formed(),
             #[cfg(target_os = "macos")]
-            Self::Metal(former) => former.programs_formed(),
-            Self::Cuda(former) => former.programs_formed(),
+            Self::Metal { metal } => metal.programs_formed(),
+            Self::Cuda { cuda, cuda_ptx } => [cuda.programs_formed(), cuda_ptx.programs_formed()].into_iter().sum(),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => former.programs_formed(),
+            Self::Vulkan { vulkan } => vulkan.programs_formed(),
         }
     }
 
-    /// `sources` as this device's former reads them
-    /// ([`ProgramFormer::keyed`]). The CPU backend forms no programs.
+    /// Release cached program-store lookup entries held by this device's
+    /// program formers once load-time formation has finished.
+    pub(crate) fn release_formation_cache(&self) {
+        match self {
+            Self::Cpu { cpu } => cpu.clear_stored(),
+            #[cfg(target_os = "macos")]
+            Self::Metal { metal } => metal.clear_stored(),
+            Self::Cuda { cuda, cuda_ptx } => {
+                cuda.clear_stored();
+                cuda_ptx.clear_stored();
+            }
+            #[cfg(not(target_os = "macos"))]
+            Self::Vulkan { vulkan } => vulkan.clear_stored(),
+        }
+    }
+
+    /// `sources` as the former of this device's native entries reads them
+    /// ([`ProgramFormer::keyed`]). The CPU backend forms no native entries.
     pub(crate) fn keyed(
         &self,
         sources: Vec<seismic_native_target::ProgramSource>,
@@ -476,87 +561,162 @@ impl DevicePrograms {
             sources.into_iter().map(key).collect()
         };
         match self {
-            Self::Cpu => Vec::new(),
+            Self::Cpu { .. } => Vec::new(),
             #[cfg(target_os = "macos")]
-            Self::Metal(former) => keyed(&|source| former.keyed(source)),
-            Self::Cuda(former) => keyed(&|source| former.keyed(source)),
+            Self::Metal { metal } => keyed(&|source| metal.keyed(source)),
+            Self::Cuda { cuda, .. } => keyed(&|source| cuda.keyed(source)),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => keyed(&|source| former.keyed(source)),
+            Self::Vulkan { vulkan } => keyed(&|source| vulkan.keyed(source)),
         }
     }
 
-    /// What forming `sources` together on this device does, known before
-    /// they are formed, and the most entries one source's compile forms.
+    /// What forming native entries' `sources` together on this device
+    /// does, known before they are formed, and the most entries one
+    /// source's compile forms.
     pub(crate) fn class(
         &self,
         sources: &[crate::formation::Keyed],
     ) -> (crate::formation::FormationClass, usize) {
         match self {
-            Self::Cpu => (crate::formation::FormationClass::Kept, 0),
+            Self::Cpu { .. } => (crate::formation::FormationClass::Kept, 0),
             #[cfg(target_os = "macos")]
-            Self::Metal(former) => former.class(sources),
-            Self::Cuda(former) => former.class(sources),
+            Self::Metal { metal } => metal.class(sources),
+            Self::Cuda { cuda, .. } => cuda.class(sources),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => former.class(sources),
+            Self::Vulkan { vulkan } => vulkan.class(sources),
         }
     }
 
-    /// Whether this device's toolchain loads a stored program through a
-    /// platform cache ([`seismic_native_target::Load::PlatformCached`]):
-    /// a load the platform no longer serves takes a compile's time.
-    pub(crate) fn platform_cached(&self) -> bool {
-        match self {
-            Self::Cpu => false,
-            #[cfg(target_os = "macos")]
-            Self::Metal(former) => former.platform_cached(),
-            Self::Cuda(former) => former.platform_cached(),
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => former.platform_cached(),
-        }
-    }
-
-    /// What this device's toolchain's compiles have taken in this process,
-    /// by the entries each formed.
+    /// What the compiles of this device's native entries have taken in
+    /// this process, by the entries each formed.
     pub(crate) fn compiled(&self) -> crate::native::Linear {
         match self {
-            Self::Cpu => crate::native::Linear::default(),
+            Self::Cpu { .. } => crate::native::Linear::default(),
             #[cfg(target_os = "macos")]
-            Self::Metal(former) => former.compiled(),
-            Self::Cuda(former) => former.compiled(),
+            Self::Metal { metal } => metal.compiled(),
+            Self::Cuda { cuda, .. } => cuda.compiled(),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(former) => former.compiled(),
+            Self::Vulkan { vulkan } => vulkan.compiled(),
         }
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn metal(&self) -> &ProgramFormer<seismic_metal::toolchain::MetalToolchain> {
-        let Self::Metal(former) = self else {
+        let Self::Metal { metal } = self else {
             unreachable!("a Metal device forms Metal programs");
         };
-        former
+        metal
+    }
+
+    /// The programs a Metal device's Seismic-IR kernels form through: its
+    /// native entries' former.
+    #[cfg(target_os = "macos")]
+    fn metal_programs(&self) -> &seismic_metal::MetalPrograms {
+        let Self::Metal { metal } = self else {
+            unreachable!("a Metal device forms Metal programs");
+        };
+        metal.programs()
     }
 
     pub(crate) fn cuda(&self) -> &ProgramFormer<seismic_cuda::toolchain::CudaToolchain> {
-        let Self::Cuda(former) = self else {
+        let Self::Cuda { cuda, .. } = self else {
             unreachable!("a CUDA device forms CUDA programs");
         };
-        former
+        cuda
     }
 
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn vulkan(&self) -> &ProgramFormer<seismic_vulkan::toolchain::VulkanToolchain> {
-        let Self::Vulkan(former) = self else {
+        let Self::Vulkan { vulkan } = self else {
             unreachable!("a Vulkan device forms Vulkan programs");
         };
-        former
+        vulkan
+    }
+
+    /// The programs a CPU device's Seismic-IR kernels form through.
+    fn cpu_programs(&self) -> &seismic_cpu::CpuPrograms {
+        let Self::Cpu { cpu } = self else {
+            unreachable!("a CPU device forms CPU programs");
+        };
+        cpu.programs()
+    }
+
+    /// The programs a CUDA device's Seismic-IR kernels form through.
+    fn cuda_ptx_programs(&self) -> &seismic_cuda::CudaPtxPrograms {
+        let Self::Cuda { cuda_ptx, .. } = self else {
+            unreachable!("a CUDA device forms CUDA programs");
+        };
+        cuda_ptx.programs()
     }
 }
 
-/// The performance cores the process may run on, as the host's processors
-/// report them: the CPU device's pool (`seismic_cpu::open_host`).
+/// The machine's cores as this process sees them (`Processors::cores`): the
+/// CPU device's pool (`seismic_cpu::open_host`). Never the process's thread
+/// share: the pool's size is part of the CPU device's identity, which every
+/// process of the machine, serving or measuring, must open alike.
+/// A device's memory comes only through these, so each allocation is work its
+/// test did on it ([`DeviceInner::ran_work`]).
+impl DeviceInner {
+    /// [`OpenedKind::allocate_contract`] on this device.
+    pub(crate) fn allocate_contract(
+        &self,
+        charge: AllocationCharge<'_>,
+        bytes: u64,
+        alignment: u64,
+        access: Option<Arc<driver::AccessGroup>>,
+    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
+        seismic_memory::assert_blocking_allocation_allowed("DeviceInner::allocate_contract");
+        self.ran_work();
+        self.kind.allocate_contract(charge, bytes, alignment, access)
+    }
+
+    /// [`OpenedKind::allocate_block`] on this device.
+    pub(crate) fn allocate_block(
+        &self,
+        kinds: &[u32],
+        bytes: u64,
+        entry: &Arc<dyn crate::memory::Entry>,
+        access: Arc<driver::AccessGroup>,
+        fill: seismic_memory::SlabFill,
+    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
+        seismic_memory::assert_blocking_allocation_allowed("DeviceInner::allocate_block");
+        self.ran_work();
+        self.kind.allocate_block(kinds, bytes, entry, access, fill)
+    }
+
+    /// [`OpenedKind::map_read_only_host_region`] on this device.
+    pub(crate) fn map_read_only_host_region(
+        &self,
+        region: crate::api::HostRegion,
+        alignment: u64,
+    ) -> Result<Arc<driver::Allocation>, crate::api::TensorError> {
+        seismic_memory::assert_blocking_allocation_allowed("DeviceInner::map_read_only_host_region");
+        self.ran_work();
+        self.kind.map_read_only_host_region(region, alignment).map_err(crate::api::TensorError::Execution)
+    }
+
+    /// Wait until every parked/active host-gated submission on this device's
+    /// compute queue has opened/drained, outside any submission-order or pool
+    /// locks. Used by synchronous pool reclaim (`Pool::return_freed_sync`)
+    /// after non-blocking compaction deferred behind a parked host gate.
+    pub(crate) fn wait_host_gates_open(&self) -> Result<(), ExecutionError> {
+        seismic_memory::assert_blocking_allocation_allowed("DeviceInner::wait_host_gates_open");
+        match &self.kind {
+            #[cfg(not(target_os = "macos"))]
+            OpenedKind::Vulkan(opened) => opened.service().wait_host_gates_open(),
+            OpenedKind::Cuda(opened) => {
+                drop(opened.service().drain_host_gated_flights());
+                Ok(())
+            }
+            OpenedKind::Cpu(_) => Ok(()),
+            #[cfg(target_os = "macos")]
+            OpenedKind::Metal(_) => Ok(()),
+        }
+    }
+}
+
 pub(crate) fn host_cores() -> Result<std::num::NonZeroUsize, String> {
-    let processors = seismic_discovery::Processors::discover().map_err(|error| format!("the host's processors: {error}"))?;
-    std::num::NonZeroUsize::new(processors.performance_cores()).ok_or_else(|| "the process may run on no performance core".to_owned())
+    seismic_discovery::unplaced_processors().cores()
 }
 
 fn open_error(error: ExecutionError) -> OpenError {
@@ -579,17 +739,34 @@ impl OpenedKind {
         }
     }
 
-    pub(crate) fn workflow(&self) -> Result<WorkflowDraftKind, WorkflowError> {
+    /// Raw CUDA driver `CUstream` handle for the compute stream; `None` on
+    /// non-CUDA backends.
+    pub(crate) fn cuda_compute_stream_raw(&self) -> Option<*mut std::ffi::c_void> {
+        match self {
+            Self::Cuda(device) => Some(device.service().compute_stream_raw()),
+            _ => None,
+        }
+    }
+
+    /// CUDA device ordinal; `None` on non-CUDA backends.
+    pub(crate) fn cuda_ordinal(&self) -> Option<u32> {
+        match self {
+            Self::Cuda(device) => Some(device.service().ordinal()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn workflow(&self, charges: &Charges) -> Result<WorkflowDraftKind, WorkflowError> {
         Ok(match self {
             Self::Cpu(device) => {
-                WorkflowDraftKind::Cpu(driver::WorkflowGraphDraft::new(device.clone()))
+                WorkflowDraftKind::Cpu(driver::WorkflowGraphDraft::new(device.clone(), charges.clone()))
             }
             #[cfg(target_os = "macos")]
             Self::Metal(device) => {
-                WorkflowDraftKind::Metal(driver::WorkflowGraphDraft::new(device.clone()))
+                WorkflowDraftKind::Metal(driver::WorkflowGraphDraft::new(device.clone(), charges.clone()))
             }
             Self::Cuda(device) => {
-                WorkflowDraftKind::Cuda(driver::WorkflowGraphDraft::new(device.clone()))
+                WorkflowDraftKind::Cuda(driver::WorkflowGraphDraft::new(device.clone(), charges.clone()))
             }
             #[cfg(not(target_os = "macos"))]
             Self::Vulkan(_) => {
@@ -611,19 +788,6 @@ impl OpenedKind {
         }
     }
 
-    /// What the backend holds for fixed buffers of `contract` beyond their
-    /// allocations.
-    pub(crate) fn backend_held(&self, kind: Contract) -> crate::devices::BackendHeld {
-        match self {
-            Self::Cpu(device) => device.backend_held(kind),
-            #[cfg(target_os = "macos")]
-            Self::Metal(device) => device.backend_held(kind),
-            Self::Cuda(device) => device.backend_held(kind),
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.backend_held(kind),
-        }
-    }
-
     pub(crate) fn identity(&self) -> seismic_compiler::prepared::DeviceIdentity {
         match self {
             Self::Cpu(device) => device.identity(),
@@ -639,7 +803,7 @@ impl OpenedKind {
     /// one: CUDA's L2. Metal, Vulkan and the CPU route report none.
     pub(crate) fn last_level_cache_bytes(&self) -> Option<u64> {
         match self {
-            Self::Cuda(device) => Some(device.device_description().facts().properties.l2_bytes.get()),
+            Self::Cuda(device) => Some(device.device_description().device_info().properties.l2_bytes.get()),
             _ => None,
         }
     }
@@ -654,30 +818,30 @@ impl OpenedKind {
             // The detected tier fixes which native forms exist, and the CPU
             // library version their machine code.
             Self::Cpu(device) => {
-                let facts = device.device_description().facts();
+                let info = device.device_description().device_info();
                 format!(
                     "cpu;{};workers {};simd {:?};tier {};library {}",
                     std::env::consts::ARCH,
-                    facts.workers,
-                    facts.simd,
+                    info.workers,
+                    info.simd,
                     seismic_native_cpu::Tier::detected().map_or("none", |tier| tier.name()),
                     seismic_native_cpu::VERSION
                 )
             }
             #[cfg(target_os = "macos")]
-            Self::Metal(device) => device.device_description().facts().tuning_material(),
+            Self::Metal(device) => device.device_description().device_info().tuning_material(),
             // The driver runs CUDA code: an update can change which
             // configuration wins.
             Self::Cuda(device) => {
-                let facts = device.device_description().facts();
+                let info = device.device_description().device_info();
                 format!(
                     "cuda;sm {};multiprocessors {};driver {}",
-                    facts.compute_capability, facts.properties.units.get(), facts.driver_api
+                    info.compute_capability, info.properties.units.get(), info.driver_api
                 )
             }
             // A driver update changes the key (§7.5).
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.service().facts().tuning_identity(),
+            Self::Vulkan(device) => device.service().info().tuning_identity(),
         }
     }
 
@@ -726,76 +890,63 @@ impl OpenedKind {
         }
     }
 
-    pub(crate) fn allocate(
+    /// A fixed buffer charged as `charge` says, landing in the first of its
+    /// kinds with room and lying along that kind's path, ordered by
+    /// `access`'s hazard domain where given (a slab store's address table,
+    /// its pool's).
+    fn allocate_contract(
         &self,
-        bytes: u64,
-        alignment: u64,
-    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
-        self.allocate_in(bytes, alignment, None)
-    }
-
-    pub(crate) fn allocate_in(
-        &self,
+        charge: AllocationCharge<'_>,
         bytes: u64,
         alignment: u64,
         access: Option<Arc<driver::AccessGroup>>,
     ) -> Result<Arc<driver::Allocation>, ExecutionError> {
         match self {
-            Self::Cpu(device) => device.allocate_storage_in(bytes, alignment, access),
+            Self::Cpu(device) => device.allocate_contract(charge, bytes, alignment, access),
             #[cfg(target_os = "macos")]
-            Self::Metal(device) => device.allocate_storage_in(bytes, alignment, access),
-            Self::Cuda(device) => device.allocate_storage_in(bytes, alignment, access),
+            Self::Metal(device) => device.allocate_contract(charge, bytes, alignment, access),
+            Self::Cuda(device) => device.allocate_contract(charge, bytes, alignment, access),
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.allocate_in(bytes, alignment, access),
+            Self::Vulkan(device) => device.allocate_contract(charge, bytes, alignment, access),
         }
     }
 
-    /// Storage that reads zero, backed ([`Self::zeroed`]).
-    pub(crate) fn allocate_zeroed(
+    /// One block of the granule pool of `contract`'s store: one native
+    /// allocation of `bytes` of the first of `contract`'s kinds that admits
+    /// it, in `kinds` (those of the pool's store, in placement order),
+    /// charged exactly to `entry`, in `access`'s hazard domain, lying along
+    /// the path of the kind it landed in (`driver::Opened::allocate_block`).
+    /// A refusal by `entry` is the last kind's refusal: every kind charges
+    /// the same store.
+    fn allocate_block(
         &self,
+        kinds: &[u32],
         bytes: u64,
-        alignment: u64,
+        entry: &Arc<dyn crate::memory::Entry>,
+        access: Arc<driver::AccessGroup>,
+        fill: seismic_memory::SlabFill,
     ) -> Result<Arc<driver::Allocation>, ExecutionError> {
-        self.zeroed(self.allocate(bytes, alignment)?, bytes)
-    }
-
-    /// A fixed buffer of a mapped `contract` ([`Self::allocate_mapped`]) that
-    /// reads zero, backed as [`Self::zeroed`] says.
-    pub(crate) fn allocate_mapped_zeroed(
-        &self,
-        contract: Contract,
-        bytes: u64,
-        alignment: u64,
-    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
-        self.zeroed(self.allocate_mapped(contract, bytes, alignment)?, bytes)
-    }
-
-    /// A fixed buffer of `contract`, which the host reaches in place, in the
-    /// kinds its placement names, charged to it. CPU and Metal have one kind.
-    pub(crate) fn allocate_mapped(
-        &self,
-        contract: Contract,
-        bytes: u64,
-        alignment: u64,
-    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
-        match self {
-            Self::Cpu(device) => device.allocate_visible_with(contract, bytes, alignment, |service| {
-                service.allocate(bytes, alignment)
-            }),
+        #[cfg(not(target_os = "macos"))]
+        if let Self::Vulkan(device) = self {
+            return device.allocate_block(kinds, bytes, entry, access, fill);
+        }
+        let allocate = |kind: u32| match self {
+            Self::Cpu(device) => {
+                device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
+            }
             #[cfg(target_os = "macos")]
-            Self::Metal(device) => device.allocate_visible_with(contract, bytes, alignment, |service| {
-                service.allocate(bytes, alignment)
-            }),
+            Self::Metal(device) => {
+                device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
+            }
             Self::Cuda(device) => {
-                let kind = device.memory().kinds(Placing::Fixed(contract))[0];
-                device.allocate_visible_with(contract, bytes, alignment, |service| {
-                    service.allocate_kind(kind, bytes, alignment, None)
-                })
+                device.allocate_block(kind, bytes, access.clone(), |service| service.allocate_block(kind, bytes, entry, fill))
             }
             #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.allocate_mapped(contract, bytes, alignment),
-        }
+            Self::Vulkan(_) => unreachable!("Vulkan handles kinds directly above"),
+        };
+        allocate_across_kinds(kinds, allocate)
     }
+
 
     /// `allocation`, fresh storage of `bytes`, reading zero. The CPU's
     /// allocations are zero-filled (`alloc_zeroed`) and Metal's are cleared
@@ -807,27 +958,17 @@ impl OpenedKind {
         allocation: Arc<driver::Allocation>,
         bytes: u64,
     ) -> Result<Arc<driver::Allocation>, ExecutionError> {
+        seismic_memory::assert_blocking_allocation_allowed("OpenedKind::zeroed");
         match self {
             Self::Cpu(_) => {}
             #[cfg(target_os = "macos")]
             Self::Metal(_) => {}
-            _ => driver::write_zeros(allocation.storage(), bytes)?,
+            _ => driver::write_zeros(allocation.storage(), 0, bytes)?,
         }
         Ok(allocation)
     }
 
-    /// Storage for inputs the host only writes before each submission. Host
-    /// writes to it are plain memory writes that never wait for queued
-    /// device work. The host never reads it: what it reads is `Shared`.
-    pub(crate) fn allocate_upload(
-        &self,
-        bytes: u64,
-        alignment: u64,
-    ) -> Result<Arc<driver::Allocation>, ExecutionError> {
-        self.allocate_mapped(Contract::Upload, bytes, alignment)
-    }
-
-    pub(crate) fn map_read_only_host_region(
+    fn map_read_only_host_region(
         &self,
         region: crate::api::HostRegion,
         alignment: u64,
@@ -858,19 +999,17 @@ impl OpenedKind {
         }
     }
 
-    /// Device address of byte `offset` of an allocation (of chunked
-    /// storage, a byte of a backed chunk). Only Seismic uses this to build
-    /// slab and record tables; lifetime still follows the allocation.
+    /// Device address of byte `offset` of an allocation. Only Seismic uses
+    /// this to build slab and record tables; lifetime still follows the
+    /// allocation.
     pub(crate) fn allocation_address(&self, allocation: &Arc<driver::Allocation>, offset: u64) -> u64 {
         match self {
             Self::Cpu(_) => driver::typed_buffer::<seismic_cpu::Cpu, CpuExecutor>(allocation)
                 .data_pointer() as u64 + offset,
             #[cfg(target_os = "macos")]
-            Self::Metal(_) => match allocation.storage().as_any().downcast_ref::<MetalReserved>() {
-                Some(MetalReserved(reserved)) => reserved.gpu_address(offset),
-                None => driver::typed_buffer::<seismic_metal::Metal, MetalExecutor>(allocation)
-                    .gpu_address(offset),
-            },
+            Self::Metal(_) => {
+                driver::typed_buffer::<seismic_metal::Metal, MetalExecutor>(allocation).gpu_address(offset)
+            }
             Self::Cuda(_) => {
                 driver::typed_buffer::<seismic_cuda::Cuda, CudaExecutor>(allocation).pointer() + offset
             }
@@ -883,41 +1022,39 @@ impl OpenedKind {
         &self,
         logical: LogicalEntry,
         bindings: ElementBindings,
-        public_device: &Arc<DeviceInner>,
+        charges: &Charges,
         options: PreparationOptions,
     ) -> Result<PreparedKind, crate::api::kernel::PrepareError> {
+        let public_device = charges.device();
         match self {
             Self::Cpu(device) => prepare(
                 device,
                 seismic_cpu::native_compiler(),
-                &(),
+                public_device.programs.cpu_programs(),
                 logical,
                 bindings,
-                public_device,
+                charges,
                 options,
             )
             .map(PreparedKind::Cpu),
             #[cfg(target_os = "macos")]
-            Self::Metal(device) => {
-                let context = device.service_arc().handle().clone();
-                prepare(
-                    device,
-                    seismic_metal::native_compiler(),
-                    &context,
-                    logical,
-                    bindings,
-                    public_device,
-                    options,
-                )
-                .map(PreparedKind::Metal)
-            }
+            Self::Metal(device) => prepare(
+                device,
+                seismic_metal::native_compiler(),
+                public_device.programs.metal_programs(),
+                logical,
+                bindings,
+                charges,
+                options,
+            )
+            .map(PreparedKind::Metal),
             Self::Cuda(device) => prepare(
                 device,
                 seismic_cuda::native_compiler(),
-                &(),
+                public_device.programs.cuda_ptx_programs(),
                 logical,
                 bindings,
-                public_device,
+                charges,
                 options,
             )
             .map(PreparedKind::Cuda),
@@ -931,19 +1068,20 @@ impl OpenedKind {
         module: &CheckedModule,
         entry: EntryId,
         bindings: ElementBindings,
-        public_device: &Arc<DeviceInner>,
+        charges: &'a Charges,
         precision: seismic_lang::precision::PrecisionPolicy,
         options: seismic_compiler::feedback::FeedbackOptions,
     ) -> Result<(FeedbackKind<'a>, PreparedKind), crate::api::kernel::PrepareError> {
+        let public_device = charges.device();
         match self {
             Self::Cpu(device) => driver::FeedbackCampaign::start(
                 device,
                 seismic_cpu::native_compiler(),
-                &(),
+                public_device.programs.cpu_programs(),
                 module,
                 entry,
                 bindings,
-                public_device,
+                charges,
                 precision,
                 options,
             )
@@ -952,11 +1090,11 @@ impl OpenedKind {
             Self::Metal(device) => driver::FeedbackCampaign::start(
                 device,
                 seismic_metal::native_compiler(),
-                device.service().handle(),
+                public_device.programs.metal_programs(),
                 module,
                 entry,
                 bindings,
-                public_device,
+                charges,
                 precision,
                 options,
             )
@@ -964,11 +1102,11 @@ impl OpenedKind {
             Self::Cuda(device) => driver::FeedbackCampaign::start(
                 device,
                 seismic_cuda::native_compiler(),
-                &(),
+                public_device.programs.cuda_ptx_programs(),
                 module,
                 entry,
                 bindings,
-                public_device,
+                charges,
                 precision,
                 options,
             )
@@ -996,7 +1134,7 @@ fn prepare<T, E, C>(
     native_context: &C::Context,
     logical: LogicalEntry,
     bindings: ElementBindings,
-    public_device: &Arc<DeviceInner>,
+    charges: &Charges,
     options: PreparationOptions,
 ) -> Result<Arc<PreparedHandle<T, E>>, crate::api::kernel::PrepareError>
 where
@@ -1010,282 +1148,108 @@ where
         native_context,
         logical,
         bindings,
-        public_device,
+        charges,
         options,
     )?;
     Ok(Arc::new(PreparedHandle {
         prepared,
-        device: public_device.clone(),
+        device: charges.device().clone(),
     }))
 }
 
-impl OpenedKind {
-    /// Zero-filled storage of a reserved tensor of `reservation`'s records,
-    /// its leading `committed` rows backed and charged for what backs them,
-    /// and the resizer that resizes it in place, under a contract the device
-    /// reserves ([`seismic_topology::Executor::reserving`]).
-    pub(crate) fn allocate_reserved_tensor(
-        &self,
-        reservation: driver::ReservedRange,
-        committed: u64,
-        alignment: u64,
-    ) -> Result<driver::Resizer, crate::api::TensorError> {
-        let bytes = reservation.committed_bytes(committed)?;
-        let (reserved, granule) = (reservation.bytes, reservation.span.granule);
-        Ok(match self {
-            Self::Cpu(device) => device.allocate_reservation_with(reservation, bytes, alignment, |cpu| {
-                cpu.allocate_reserved(bytes, reserved, granule).map(|(buffer, resizer)| {
-                    let storage = driver::buffer_storage::<seismic_cpu::Cpu, CpuExecutor>(cpu, buffer);
-                    (storage, ReservedResizer::Cpu(resizer), None)
-                })
-            }),
-            #[cfg(target_os = "macos")]
-            Self::Metal(device) => device.allocate_reservation_with(reservation, bytes, alignment, |metal| {
-                metal
-                    .allocate_reserved(bytes, reserved, granule, reservation.record.get())
-                    .map(|(buffer, resizer)| {
-                        let table = buffer.table();
-                        let storage: Box<dyn driver::Storage> = Box::new(MetalReserved(buffer));
-                        (storage, ReservedResizer::Metal(resizer), Some(table))
-                    })
-            }),
-            Self::Cuda(device) => device.allocate_reservation_with(reservation, bytes, alignment, |cuda| {
-                let (kind, memory) = (device.memory().kinds(Placing::Reserved(reservation.contract))[0], device.memory());
-                let range = seismic_cuda::RangeMemory::of(kind).expect("the rule reserves only in kinds that reserve");
-                let account: Arc<dyn seismic_compiler::executable::MemoryAccount> =
-                    Arc::new(crate::memory::MemoryAccount(memory.placement(Placing::Reserved(reservation.contract)).physical()));
-                cuda.allocate_reserved(bytes, reserved, granule, range, account)
-                    .map(|(buffer, resizer)| {
-                        let storage =
-                            driver::buffer_storage::<seismic_cuda::Cuda, CudaExecutor>(cuda, buffer);
-                        (storage, ReservedResizer::Cuda(resizer), None)
-                    })
-            }),
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(device) => device.allocate_reservation(reservation, bytes, alignment),
-        }?)
-    }
-}
-
-/// Metal's reserved storage: chunks the host reads and writes in place
-/// and device work reaches through record tables, or, while every granule
-/// is backed, binds directly as one buffer ([`metal_binding`]). It is no
-/// `MetalBuffer`.
-#[cfg(target_os = "macos")]
-struct MetalReserved(seismic_metal::ReservedBuffer);
-
-/// Whether `allocation`'s storage is a reservation in one buffer over its
-/// whole range now (`seismic_metal::ReservedBuffer::is_whole`).
-#[cfg(target_os = "macos")]
-pub(crate) fn bound_whole(allocation: &driver::Allocation) -> bool {
-    allocation
-        .storage()
-        .as_any()
-        .downcast_ref::<MetalReserved>()
-        .is_some_and(|MetalReserved(reserved)| reserved.is_whole())
-}
-
-/// No storage but Metal's binds a reserved range whole.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn bound_whole(_allocation: &driver::Allocation) -> bool {
-    false
-}
-
-/// What a Metal launch binds for `allocation`: its buffer, or a reservation's
-/// buffer over its whole range.
-#[cfg(target_os = "macos")]
-pub(crate) fn metal_binding(allocation: &driver::Allocation) -> seismic_metal::Binding<'_> {
-    match allocation.storage().as_any().downcast_ref::<MetalReserved>() {
-        Some(MetalReserved(reserved)) => seismic_metal::Binding::Reserved(reserved),
-        None => seismic_metal::Binding::Buffer(driver::typed_buffer::<seismic_metal::Metal, MetalExecutor>(allocation)),
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl driver::Storage for MetalReserved {
-    fn read(&self, offset: u64, into: &mut [u8]) -> Result<(), ExecutionError> {
-        self.0.read_bytes(offset, into);
-        Ok(())
-    }
-    fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
-        self.0.write_bytes(offset, bytes);
-        Ok(())
-    }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn host_address(&self) -> Option<std::ptr::NonNull<u8>> {
-        Some(self.0.host_base())
-    }
-}
-
-/// A reserving backend's resizer (`driver::Resizer`): the one reservation's
-/// over the backend's backing (the CPU backend's pages, Metal's granules,
-/// CUDA's reserved memory, Vulkan's chunks).
-pub(crate) enum ReservedResizer {
-    Cpu(host::Resizer<host::Pages>),
-    #[cfg(target_os = "macos")]
-    Metal(host::Resizer<seismic_metal::Granules>),
-    Cuda(seismic_cuda::CudaResizer),
-    #[cfg(not(target_os = "macos"))]
-    Vulkan(seismic_vulkan::VulkanResizer),
-}
-
-/// A reserving backend's prepared commitment.
-pub(crate) enum ReservedPrepared {
-    Cpu(host::Prepared<host::Pages>),
-    #[cfg(target_os = "macos")]
-    Metal(host::Prepared<seismic_metal::Granules>),
-    Cuda(host::Prepared<seismic_cuda::ReservedMemory>),
-    #[cfg(not(target_os = "macos"))]
-    Vulkan(host::Prepared<seismic_vulkan::reservation::Chunks>),
-}
-
-/// A reserving backend's installed commitment, until its release.
-pub(crate) enum ReservedPending {
-    Cpu(host::Pending<host::Pages>),
-    #[cfg(target_os = "macos")]
-    Metal(host::Pending<seismic_metal::Granules>),
-    Cuda(host::Pending<seismic_cuda::ReservedMemory>),
-    #[cfg(not(target_os = "macos"))]
-    Vulkan(host::Pending<seismic_vulkan::reservation::Chunks>),
-}
-
-impl ReservedResizer {
-    /// Whether its view is one buffer over the whole range (Metal's whole
-    /// form); never on a backend whose view has one form.
-    pub(crate) fn whole(&self) -> bool {
-        match self {
-            #[cfg(target_os = "macos")]
-            Self::Metal(resizer) => resizer.form() == seismic_metal::ViewForm::Whole,
-            _ => false,
+/// Allocate in the first kind of `kinds` that admits it: a kind short of room
+/// (any capacity refusal: [`ExecutionError::capacity_refusal`]) passes the
+/// block to the next; any other failure returns immediately.
+fn allocate_across_kinds<T>(
+    kinds: &[u32],
+    mut allocate: impl FnMut(u32) -> Result<T, ExecutionError>,
+) -> Result<T, ExecutionError> {
+    let (last, earlier) = kinds.split_last().expect("a pool's store has a kind its contract places in");
+    for &kind in earlier {
+        match allocate(kind) {
+            Err(ref error) if error.capacity_refusal().is_some() => continue,
+            done => return done,
         }
     }
-
-    /// The backend's prepare of exactly `bytes`, a changed view in `form`,
-    /// a change of form's buffers formed where `forming` says; a refusal
-    /// returns the resizer.
-    ///
-    /// # Panics
-    /// Where `form` is not chunks formed beside on a backend whose view has
-    /// one form.
-    pub(crate) fn prepare(
-        self,
-        bytes: u64,
-        form: driver::ReservedForm,
-        forming: host::Forming,
-    ) -> Result<ReservedPrepared, (Self, ExecutionError)> {
-        let one_form = || {
-            assert_eq!(form, driver::ReservedForm::Chunks, "only Metal binds a reserved range whole");
-            assert_eq!(forming, host::Forming::Beside, "only Metal changes a view's form");
-        };
-        match self {
-            Self::Cpu(resizer) => {
-                one_form();
-                resizer.prepare(bytes).map(ReservedPrepared::Cpu).map_err(|(resizer, failure)| {
-                    let error = ExecutionError::AllocationFailed(failure.to_string());
-                    (Self::Cpu(resizer), error)
-                })
-            }
-            #[cfg(target_os = "macos")]
-            Self::Metal(resizer) => {
-                let form = match form {
-                    driver::ReservedForm::Chunks => seismic_metal::ViewForm::Chunks,
-                    driver::ReservedForm::Whole => seismic_metal::ViewForm::Whole,
-                };
-                resizer
-                    .prepare_as(bytes, form, forming)
-                    .map(ReservedPrepared::Metal)
-                    .map_err(|(resizer, error)| (Self::Metal(resizer), error))
-            }
-            Self::Cuda(resizer) => {
-                one_form();
-                resizer
-                    .prepare(bytes)
-                    .map(ReservedPrepared::Cuda)
-                    .map_err(|(resizer, error)| (Self::Cuda(resizer), error))
-            }
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(resizer) => {
-                one_form();
-                resizer
-                    .prepare(bytes)
-                    .map(ReservedPrepared::Vulkan)
-                    .map_err(|(resizer, error)| (Self::Vulkan(resizer), error))
-            }
-        }
-    }
+    allocate(*last)
 }
 
-impl ReservedPrepared {
-    /// How its install moves records device work already reaches
-    /// (`seismic_reservation::Backing::rebinding`).
-    pub(crate) fn rebinding(&self) -> host::Rebinding {
-        match self {
-            Self::Cpu(prepared) => prepared.rebinding(),
-            #[cfg(target_os = "macos")]
-            Self::Metal(prepared) => prepared.rebinding(),
-            Self::Cuda(prepared) => prepared.rebinding(),
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(prepared) => prepared.rebinding(),
-        }
-    }
-
-    pub(crate) fn install(self) -> ReservedPending {
-        match self {
-            Self::Cpu(prepared) => ReservedPending::Cpu(prepared.install()),
-            #[cfg(target_os = "macos")]
-            Self::Metal(prepared) => ReservedPending::Metal(prepared.install()),
-            Self::Cuda(prepared) => ReservedPending::Cuda(prepared.install()),
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(prepared) => ReservedPending::Vulkan(prepared.install()),
-        }
-    }
-
-    pub(crate) fn abandon(self) -> ReservedResizer {
-        match self {
-            Self::Cpu(prepared) => ReservedResizer::Cpu(prepared.abandon()),
-            #[cfg(target_os = "macos")]
-            Self::Metal(prepared) => ReservedResizer::Metal(prepared.abandon()),
-            Self::Cuda(prepared) => ReservedResizer::Cuda(prepared.abandon()),
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(prepared) => ReservedResizer::Vulkan(prepared.abandon()),
-        }
-    }
-}
-
-impl ReservedPending {
-    pub(crate) fn release(self) -> ReservedResizer {
-        match self {
-            Self::Cpu(pending) => ReservedResizer::Cpu(pending.release()),
-            #[cfg(target_os = "macos")]
-            Self::Metal(pending) => ReservedResizer::Metal(pending.release()),
-            Self::Cuda(pending) => ReservedResizer::Cuda(pending.release()),
-            #[cfg(not(target_os = "macos"))]
-            Self::Vulkan(pending) => ReservedResizer::Vulkan(pending.release()),
-        }
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
+    use super::allocate_across_kinds;
+    use seismic_compiler::errors::{ExecutionError, RefusalReading};
     use seismic_lang::registry::BackendName;
 
-    /// A stored tuning result is valid only for the programs it measured:
-    /// the toolchain that formed them (Metal's: the OS build and the
-    /// language version) is part of the identity it is keyed by.
     #[test]
-    fn the_tuning_identity_names_the_toolchain() {
-        let device = crate::devices::Devices::discover(&[])
-            .expect("device discovery")
-            .open_backend(BackendName::Metal)
-            .expect("Metal device");
-        let super::OpenedKind::Metal(metal) = &device.kind else {
-            panic!("a Metal device opens as Metal");
-        };
-        let os = metal.device_description().facts().operating_system().to_owned();
-        let toolchain = device.programs.toolchain().expect("Metal forms programs");
-        assert!(toolchain.starts_with(&format!("metal;{os};msl-")));
-        assert!(device.tuning_identity().contains(&format!(";toolchain {toolchain}")));
+    fn allocate_across_kinds_falls_back_on_capacity_and_device_refused() {
+        let mut tried = Vec::new();
+        let landed = allocate_across_kinds(&[1, 2, 3], |kind| {
+            tried.push(kind);
+            match kind {
+                1 => Err(ExecutionError::AllocationCapacity { available: 0, required: 64u64.into() }),
+                2 => Err(ExecutionError::DeviceRefused { required: 64, reading: RefusalReading::Host }),
+                3 => Ok(kind),
+                _ => unreachable!(),
+            }
+        })
+        .expect("third kind admits");
+        assert_eq!(landed, 3);
+        assert_eq!(tried, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn allocate_across_kinds_stops_on_non_capacity_error_and_returns_last_refusal() {
+        let mut tried = Vec::new();
+        let failed = allocate_across_kinds::<u32>(&[1, 2], |kind| {
+            tried.push(kind);
+            Err(ExecutionError::AllocationFailed(format!("kind {kind}")))
+        });
+        assert!(matches!(failed, Err(ExecutionError::AllocationFailed(_))));
+        assert_eq!(tried, vec![1]);
+
+        let mut tried = Vec::new();
+        let lost = allocate_across_kinds::<u32>(&[1, 2], |kind| {
+            tried.push(kind);
+            Err(ExecutionError::DeviceLost(format!("kind {kind}")))
+        });
+        assert!(matches!(lost, Err(ExecutionError::DeviceLost(_))));
+        assert_eq!(tried, vec![1]);
+
+        let mut tried = Vec::new();
+        let refused = allocate_across_kinds::<u32>(&[1, 2], |kind| {
+            tried.push(kind);
+            Err(ExecutionError::DeviceRefused { required: u64::from(kind), reading: RefusalReading::Host })
+        });
+        assert!(matches!(refused, Err(ExecutionError::DeviceRefused { required: 2, .. })));
+        assert_eq!(tried, vec![1, 2]);
+    }
+
+    /// A stored tuning result is valid only for the programs it measured:
+    /// the toolchain's material that formed them (Metal's: the OS build and
+    /// the language version) is part of the identity it is keyed by. The
+    /// build of the backend's formation code is not, so a rebuild keeps
+    /// every tuning record while its stored programs miss
+    /// (`formation::tests::a_rebuilt_formation_misses_the_programs_stored_before`).
+    /// Checked on each accelerator the host opens; Metal is on every Mac.
+    #[test]
+    fn the_tuning_identity_names_the_toolchain_and_not_its_build() {
+        let devices = crate::devices::Devices::discover(&[]).expect("device discovery");
+        for backend in [BackendName::Metal, BackendName::Cuda, BackendName::Vulkan] {
+            let device = match devices.open_backend(backend) {
+                Ok(device) => device,
+                Err(_) if !(cfg!(target_os = "macos") && backend == BackendName::Metal) => continue,
+                Err(error) => panic!("a Mac opens Metal: {error:?}"),
+            };
+            #[cfg(target_os = "macos")]
+            if let super::OpenedKind::Metal(metal) = &device.kind {
+                let os = metal.device_description().device_info().operating_system().to_owned();
+                let toolchain = device.programs.toolchain().expect("Metal forms programs");
+                assert!(toolchain.material.starts_with(&format!("metal;{os};msl-")));
+            }
+            let toolchain = device.programs.toolchain().expect("an accelerator forms programs");
+            let tuning = device.tuning_identity();
+            assert!(tuning.contains(&format!(";toolchain {}", toolchain.material)), "{tuning}");
+            assert!(!tuning.contains(&toolchain.stored), "{tuning}");
+        }
     }
 }

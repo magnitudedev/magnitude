@@ -218,6 +218,16 @@ impl TimelineHost<Gate> {
     pub fn wait_signalled(&self, value: u64, timeout: Duration) -> Result<bool, ExecutionError> {
         self.inner.wait_gated(value, timeout)
     }
+
+    /// The device address of the gate word on backends whose device kernels
+    /// can write the gate directly (CUDA mapped pinned `HostWord`); `None` on
+    /// backends whose gates are host-only semaphores or events.
+    pub fn device_address(&self) -> Option<u64> {
+        match &self.inner.kind {
+            TimelineKind::Cuda(sides) => Some(sides.gate.device_address()),
+            _ => None,
+        }
+    }
 }
 
 impl TimelineHost<Reached> {
@@ -231,6 +241,13 @@ impl TimelineHost<Reached> {
     /// its word); the device's loss where it cannot say.
     pub fn current(&self) -> Result<u64, ExecutionError> {
         self.inner.current()
+    }
+
+    /// Whether a reading `current` obtained from [`Self::current`] has reached
+    /// `value`, respecting the backend's timeline width (32-bit wrap on CUDA,
+    /// 64-bit monotonic elsewhere).
+    pub fn covers(&self, current: u64, value: u64) -> bool {
+        self.inner.covers(current, value)
     }
 
     /// Wait at most `timeout` for the device to raise the timeline to
@@ -247,6 +264,16 @@ impl TimelineHost<Reached> {
     pub fn reach(&self, value: u64) -> Result<(), ExecutionError> {
         self.inner.reach(value)
     }
+
+    /// The device address of the reached word on backends whose device kernels
+    /// can address it directly (CUDA mapped pinned `HostWord`); `None` on
+    /// backends whose timelines are semaphores or events.
+    pub fn device_address(&self) -> Option<u64> {
+        match &self.inner.kind {
+            TimelineKind::Cuda(sides) => Some(sides.reached.device_address()),
+            _ => None,
+        }
+    }
 }
 
 impl TimelineHost<Parks> {
@@ -259,10 +286,27 @@ impl TimelineHost<Parks> {
         self.inner.reached(value)
     }
 
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host (on Vulkan, blocking on `vkWaitSemaphores` so arrival wakes
+    /// directly on the GPU signal without OS timer-tick quantization). Returns
+    /// whether the device reached `value`, or the device's loss where it cannot
+    /// say.
+    pub fn wait(&self, value: u64, timeout: Duration) -> Result<bool, ExecutionError> {
+        self.inner.wait(value, timeout)
+    }
+
     /// The value the device has raised the timeline to; the device's loss
     /// where it cannot say.
     pub fn current(&self) -> Result<u64, ExecutionError> {
         self.inner.current()
+    }
+
+    /// Whether a reading `current` obtained from [`Self::current`] has reached
+    /// `value`, respecting the backend's timeline width (32-bit wrap on CUDA,
+    /// 64-bit monotonic elsewhere).
+    pub fn covers(&self, current: u64, value: u64) -> bool {
+        self.inner.covers(current, value)
     }
 
     /// Raise what the device raises to `value`, as the device would: a host

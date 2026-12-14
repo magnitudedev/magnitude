@@ -3,6 +3,7 @@ import { ModelLoadDetails } from "@magnitudedev/icn-protocol/schemas"
 import { Millis, optional, tagged } from "./codec"
 import { MessageId } from "./identifier"
 import {
+  ChatAttachment,
   type ResponseFailure,
   ResponseOutcome,
   ResponseReasoningEffort,
@@ -11,6 +12,7 @@ import {
   ResponseUsage,
 } from "./session-event"
 import { ServingModelId } from "./serving-usage"
+import { engineFailureSentence } from "./engine-failure"
 
 // A chat's transcript as folded from its session's log (spec section 4), and its running response's
 // live state. These shapes are derived: a change to them is a change to the fold, never to stored
@@ -36,7 +38,12 @@ export const appendOutput = (
     : Arr.append(content, part)
 }
 
-export const ChatUserMessage = tagged("user", { id: MessageId, text: Schema.String, time: Millis })
+export const ChatUserMessage = tagged("user", {
+  id: MessageId,
+  text: Schema.String,
+  attachments: Schema.optionalWith(Schema.Array(ChatAttachment), { default: () => [] }),
+  time: Millis,
+})
 export type ChatUserMessage = typeof ChatUserMessage.Type
 
 /** How a response ended, as observed. */
@@ -68,7 +75,22 @@ export type ChatMessage = typeof ChatMessage.Type
 export const latestResponse = (messages: ReadonlyArray<ChatMessage>): Option.Option<ChatAssistantMessage> =>
   Arr.findLast(messages, (message): message is ChatAssistantMessage => message._tag === "assistant")
 
-export const ModelLoadingStage = Schema.Literal("queued", "preparing", "optimizing", "loading_weights", "finalizing")
+/**
+ * The chat's running response: its latest, until that ends. It runs from the moment it starts, through waiting, the
+ * model loading and preparing, thinking and streaming, and stopping, until its end is recorded however it ended.
+ */
+export const runningResponse = (messages: ReadonlyArray<ChatMessage>): Option.Option<ChatAssistantMessage> =>
+  Option.filter(latestResponse(messages), (response) => Option.isNone(response.end))
+
+export const ModelLoadingStage = Schema.Literal(
+  "queued",
+  "preparing",
+  "compiling",
+  "optimizing",
+  "initializing",
+  "loading_weights",
+  "finalizing",
+)
 export type ModelLoadingStage = typeof ModelLoadingStage.Type
 
 export const ResponsePhase = Schema.Union(
@@ -146,14 +168,13 @@ const statusLabels: { readonly [Status in ResponseStatus]: Option.Option<string>
 
 /**
  * What a failure tells the reader. Each message but the inference service's is a sentence written
- * where the failure was found; the service's own message is shown as its report.
+ * where the failure was found; the service's is written from its code, since its message is
+ * diagnostic text ([`failureDetail`]).
  */
-const failureText = (error: ResponseFailure): string => {
+export const failureText = (error: ResponseFailure): string => {
   switch (error._tag) {
     case "inference":
-      return error.code === CONTEXT_LENGTH_EXCEEDED
-        ? "This chat is longer than the context this computer serves this model at. Start a new chat to continue."
-        : `The inference service failed: ${error.message}`
+      return engineFailureSentence(error.code)
     case "unreachable":
     case "rejected":
     case "storage":
@@ -161,6 +182,10 @@ const failureText = (error: ResponseFailure): string => {
       return error.message
   }
 }
+
+/** The inference service's own message about a failure, for a bug report: shown collapsed, never as the summary. */
+export const failureDetail = (error: ResponseFailure): Option.Option<string> =>
+  error._tag === "inference" && error.message.trim() !== "" ? Option.some(error.message) : Option.none()
 
 const CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
 
@@ -175,13 +200,14 @@ export const responseExceedsContext = (message: ChatAssistantMessage): boolean =
     && outcome.error.code === CONTEXT_LENGTH_EXCEEDED,
 )
 
-/** How a response's status is labelled, and what went wrong with it, if anything. */
+/** How a response's status is labelled, what went wrong with it, if anything, and the service's own report of it. */
 export const responseStatusText = (
   message: ChatAssistantMessage
-): { readonly label: Option.Option<string>; readonly problem: Option.Option<string> } => {
+): { readonly label: Option.Option<string>; readonly problem: Option.Option<string>; readonly detail: Option.Option<string> } => {
   const status = responseStatus(message)
   return {
     label: statusLabels[status],
+    detail: Option.flatMap(message.end, ({ outcome }) => outcome._tag === "failed" ? failureDetail(outcome.error) : Option.none()),
     problem: Option.flatMap(message.end, ({ outcome }) => {
       switch (outcome._tag) {
         case "failed":
@@ -201,6 +227,8 @@ export const responseStatusText = (
 
 /** What the engine measured of a response, from its usage and timings; absent when not reported. */
 export interface EngineMetrics {
+  /** The engine's measured time from inference start to first output token. */
+  readonly ttftMs: Option.Option<number>
   /** The engine's measured decoding time, when it measured any. */
   readonly generationMs: Option.Option<number>
   readonly tokensPerSecond: Option.Option<number>
@@ -212,13 +240,13 @@ export interface EngineMetrics {
 
 /** A response's measurements, each derived from its transcript (spec section 4); absent when not observed. */
 export interface ResponseMetrics extends EngineMetrics {
-  /** From the response's start to its first delta of any part. */
+  /** From inference start to first output token (engine-reported when available, otherwise response start to first delta). */
   readonly ttftMs: Option.Option<number>
   /** From the response's start to its first answer delta. */
   readonly firstAnswerMs: Option.Option<number>
   /** The reasoning parts' durations, summed. */
   readonly thoughtForMs: Option.Option<number>
-  /** From the response's start to its end. */
+  /** Total inference duration when engine timings are available, otherwise response start to end. */
   readonly totalMs: Option.Option<number>
 }
 
@@ -227,20 +255,34 @@ const between = (from: DateTime.Utc, to: DateTime.Utc) => DateTime.toEpochMillis
 /** Tokens a second over a measured span; none when nothing was measured. */
 const rate = (tokens: number, ms: number) => (ms > 0 ? Option.some((tokens / ms) * 1000) : Option.none<number>())
 
+/**
+ * Decode speed, as the engine reports it: `responses` responses generated `tokens` in all over `ms` of decoding, and
+ * each one's first token comes from its prompt's pass, so decode made the rest. None where decode made nothing, as in
+ * a response of one token.
+ */
+export const decodeRate = (tokens: number, ms: number, responses = 1): Option.Option<number> => {
+  const decoded = tokens - responses
+  return decoded > 0 ? rate(decoded, ms) : Option.none()
+}
+
 /** The engine's report of a response: its usage and timings, both or neither. */
 export interface EngineReport {
   readonly usage: Option.Option<ResponseUsage>
   readonly timings: Option.Option<ResponseTimings>
 }
 
-/** Output tokens a second, from the engine's report: final, or the latest while a response runs. */
+/**
+ * Output tokens a second, from the engine's report: final, or the latest while a response runs. The engine's
+ * `predicted_ms` is its decode work after the first token ([`decodeRate`]).
+ */
 export const tokensPerSecond = ({ usage, timings }: EngineReport) =>
-  Option.flatMap(Option.all([usage, timings]), ([u, t]) => rate(u.completionTokens, t.predictedMs))
+  Option.flatMap(Option.all([usage, timings]), ([u, t]) => decodeRate(u.completionTokens, t.predictedMs))
 
 /** What the engine measured of a response, read from its report. */
 export const engineMetrics = (report: EngineReport): EngineMetrics => {
   const { usage, timings } = report
   return {
+    ttftMs: Option.filter(Option.map(timings, (t) => t.timeToFirstTokenMs), (ms) => ms >= 0),
     generationMs: Option.filter(Option.map(timings, (t) => t.predictedMs), (ms) => ms > 0),
     tokensPerSecond: tokensPerSecond(report),
     // The prompt's tokens processed, those found in the cache aside.
@@ -257,8 +299,16 @@ const unreported: EngineReport = { usage: Option.none(), timings: Option.none() 
 export const responseMetrics = ({ content, started, end }: ChatAssistantMessage): ResponseMetrics => {
   const sinceStart = (at: DateTime.Utc) => between(started, at)
   const reasoning = content.filter((part) => part._tag === "reasoning")
+  const report = Option.getOrElse(end, () => unreported)
+  const engine = engineMetrics(report)
+  const engineTotalMs = Option.flatMap(report.timings, (t) =>
+    t.timeToFirstTokenMs >= 0 && t.predictedMs >= 0
+      ? Option.some(t.timeToFirstTokenMs + t.predictedMs)
+      : Option.none()
+  )
   return {
-    ttftMs: Option.map(Option.fromNullable(content[0]), (part) => sinceStart(part.time.started)),
+    ...engine,
+    ttftMs: Option.orElse(engine.ttftMs, () => Option.map(Option.fromNullable(content[0]), (part) => sinceStart(part.time.started))),
     firstAnswerMs: Option.map(
       Option.fromNullable(content.find((part) => part._tag === "text")),
       (part) => sinceStart(part.time.started)
@@ -266,7 +316,6 @@ export const responseMetrics = ({ content, started, end }: ChatAssistantMessage)
     thoughtForMs: reasoning.length
       ? Option.some(reasoning.reduce((sum, part) => sum + between(part.time.started, part.time.ended), 0))
       : Option.none(),
-    totalMs: Option.map(end, (ended) => sinceStart(ended.time)),
-    ...engineMetrics(Option.getOrElse(end, () => unreported)),
+    totalMs: Option.orElse(engineTotalMs, () => Option.map(end, (ended) => sinceStart(ended.time))),
   }
 }

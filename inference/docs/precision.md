@@ -273,9 +273,15 @@ A GGUF stores an FP8 checkpoint's block-scaled weights as the checkpoint ships t
 c]` (with the stack's leading extent), one scale per `[r, c]` tile, the same tile for every
 matrix. A reader takes the tile as the quotient of the two shapes. That is unambiguous only for
 whole power-of-two tiles, so a file holds whole tiles only. The grid's stored type names its
-scales' encoding, so each grid is read in its own and one file can hold both. (Published
-files also carry a file-wide `magnitude.scale_encoding`, `"ue8m0"` or `"f32"`; it agrees with
-their grids' type, and no reader reads it.)
+scales' encoding, so each grid is read in its own and one file can hold both. (Files published
+before GLM-5.3-Flash also carry a file-wide `magnitude.scale_encoding`, `"ue8m0"` or `"f32"`; it
+agrees with their grids' type, no reader reads it, and the converter no longer writes it.)
+
+The importer reads a weight as the file stores it, planar: each matrix's codes, then its grid.
+Each registered grid is a source of its own, named for its scales and tile
+(`gguf_f8_e4m3_e8m0_1x32`, `gguf_f8_e4m3_e8m0_32x32`, `gguf_f8_e4m3_f32_128x128`), which the
+resident conversion reads in place. A weight under any other tile has no source, and planning
+refuses it, naming the weight and its tile.
 
 - I8: UE8M0 bytes b, the scale 2^(b − 127) (OCP MX's E8M0: 255 is NaN). DeepSeek V4.1's
   dense FP8 weights have 32 × 32 tiles, and its Engram table 1 × 32. The weight is resident as
@@ -307,6 +313,58 @@ least 2^−117 · 2^−9 = 2^−126, an F32 normal, which a device that flushes 
 A kernel that applies a group's scale after summing its products reorders the arithmetic,
 and admission judges it against α like any other reordering.
 
+## Absorbed latent attention
+
+Multi-head latent attention without positions (GLM-5.3-Flash) stores one latent row c per token,
+which every head reads as key k_h = W_UK_h c and value v_h = W_UV_h c. The engine never forms
+k_h or v_h, and never composes a weight from two stored ones: each head's query is absorbed at
+run time, q'_h = W_UK_hᵀ q_h, so q_h · k_h = q'_h · c, and its attended latent row goes through
+W_UV_h after the softmax (`QueryKeys::Absorbed`, `OutputProjection::GroupedLowRank`). The
+chain, with A the activation element, which is BF16 for this form (the planner refuses an F16
+activation):
+
+- q_h: the low-rank query's up projection, F32 sums published in A.
+- q'_h: `project_rows` over the heads stages q_h in A (an exact copy), sums each head's
+  products in F32 and publishes them in A. A rounds q'_h once, as it rounds any query; it has
+  F32's exponent range, so a query absorbed far past F16's largest value stays finite. NoPE
+  latent attention broke under llama.cpp's F16 attention cast for this reason.
+- c: the key projection's F32 sums published in A, its RMS norm in F32, the normalized row
+  stored in A (`history_codec`: a stored-key history is the model's own dense store under every
+  KV policy).
+- Scores q'_h · c and the softmax are F32. The CPU entries read q'_h, c and the values in A and
+  keep everything else in F32. Metal's and CUDA's prefill entries stage queries, history rows
+  and probabilities as A operands of F32-accumulated products (CUDA's dense MMA operands are
+  the activation element, `cuda/lib/attention/prefill.cuh`'s `Operands`).
+- The attended latent row is published in A, goes through W_UV_h (`project_rows`, F32 sums
+  published in A), and the output projection sums into the F32 residual.
+
+Nothing in an absorbed read is staged in F16. A BF16 value is exact in F16 when
+2^−17 <= |x| <= 65280 or x = 0 (BF16's 8-bit significand fits F16's subnormal grid down to
+2^−17), so a smaller latent value would lose bits that A holds, and no bound on the stored norm
+weight keeps every value above it. Metal's decode matrix forms (`decode_matrix`, `decode_shared`)
+and its shared-tile prefill with picks (KS > 0) stage queries, keys, values and probabilities in
+`dense_history::KeyOperand` (the activation element A), so they never round to F16 and are
+admitted for absorbed reads. Every decode and prefill form that rounds an operand to F16
+(Vulkan's decode and prefill matrix forms) is refused for an absorbed read by the declarations
+themselves: the dense entries' form table carries an axis `AB`, 1 for `QueryKeys::Absorbed`, and
+Vulkan's `where` clauses exclude `MATRIX` for it (`attention.seismic`). The catalog decides which
+entry attends: Metal's shared-tile decode holds GLM's 64 queries of 512 in A, Vulkan's vector
+decode holds it in A with F32 products, and CUDA's decode holds no stored key (VK = 1), so CUDA's
+decode rows attend with its prefill entry (`graph::dense_decodes`); a selected read's rows (the
+indexer's WorkList bitmap) attend with the prefill entry on every backend, since the bitmap only
+chooses the keys and no operand is staged differently.
+
+Vulkan's prefill entry has two forms. Where a stored key is read as the value (VK = 1) its
+canonical default is the vector form (MATRIX = 0, `vulkan/lib/attention/vector.glsl`), which
+reads q'_h, c and the values in A and keeps every product in F32, as the CPU does: staging that
+operand in F16 is a precision choice, so it is a tuned alternative, never the untuned default.
+Where VK = 0 the matrix form alone is declared, as before. Its cooperative-matrix form
+(MATRIX = 1) stages queries, history rows and probabilities as F16 operands, so it is a
+candidate the tuner admits only where its measured r ≤ α against the default at the point;
+nothing about it is declared admissible. It is no candidate for an absorbed read (AB = 1),
+which the layer's own latent range could not keep exact; a latent-norm bound on its weights would
+keep every value finite in F16 but not exact, and no such admission has been measured.
+
 ## Evidence and boundaries
 
 Development evaluation measures the four relations together: scaling at fixed structure;
@@ -318,6 +376,20 @@ random noise, or only prompt logits cannot discharge these obligations.
 
 Whole-model checks use rendered chat fixtures and sane independent references, retain the full
 quality distribution, and distinguish default-relative movement from added reference loss.
+
+**Open defect: the per-row storage-resolution bar rejects noise.** The whole-model bar
+(`magnitude_references.kl`, D11) gives each row α² times the largest KL to the reference over a
+few perturbation draws, and admits a build only when every judgeable row is within its own bar.
+On near-certain rows one draw's KL can sit three decades past the others', so the largest of a
+few draws is no stable estimate of a row's resolution noise: a build that is itself one more
+draw can exceed it at a few rows of thousands and fail. The rule cannot be repaired in the
+tooling alone. More draws make such a failure rarer without bounding it, at a whole reference
+build each. A
+rule that admits some rows over, as many as each draw shows against the others, changes what the
+bar admits: whether it still rejects an error concentrated on a few rows is a property of the
+draws' per-row spread, which only measured draws on the host that holds the model can establish.
+Until then a failure of this bar is read with its rows' ratios and top-1 flips, never as proof
+that the build is worse than noise.
 Changing a KV codec has its own model-quality obligation: matching a compressed canonical kernel
 does not establish that the compression itself is suitable. `inference/evaluation`
 owns these measurements; empirical results and implementation status are recorded separately

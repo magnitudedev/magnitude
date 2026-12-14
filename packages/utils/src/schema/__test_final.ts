@@ -1,8 +1,6 @@
 // This file is kept as a permanent proof-of-correctness test for JsonSafeSchema.
-// Run: npx tsc --noEmit --moduleResolution bundler --module esnext --target es2022 --strict --skipLibCheck packages/utils/src/schema/__test_final.ts
-//
-// Expected output: exactly 7 errors, all on REJECT cases (lines marked ERROR).
-// Zero errors on ACCEPT cases.
+// All ACCEPT cases must compile cleanly; all 7 REJECT cases must remain compile errors
+// (enforced by `@ts-expect-error` during `tsc --noEmit`).
 
 import { Schema, Option } from 'effect'
 import type { JsonSafeSchema } from './json-safe'
@@ -83,39 +81,45 @@ const NonExactOption = Schema.Struct({
 compilePatchMap(NonExactOption)
 
 // ---------------------------------------------------------------------------
-// REJECT cases (should produce compile errors)
+// REJECT cases (must produce compile errors)
 // ---------------------------------------------------------------------------
 
 // 11. Schema.optional (bare)
 const BareOptional = Schema.Struct({ a: Schema.String, b: Schema.optional(Schema.Number) })
-compilePatchMap(BareOptional) // ERROR
+// @ts-expect-error bare Schema.optional is not JSON-safe
+compilePatchMap(BareOptional)
 
 // 12. Schema.UndefinedOr
 const UndefOr = Schema.Struct({ a: Schema.String, b: Schema.UndefinedOr(Schema.Number) })
-compilePatchMap(UndefOr) // ERROR
+// @ts-expect-error Schema.UndefinedOr is not JSON-safe
+compilePatchMap(UndefOr)
 
 // 13. Nested bare optional
 const NestedBare = Schema.Struct({
   a: Schema.String,
   inner: Schema.Struct({ x: Schema.optional(Schema.String) }),
 })
-compilePatchMap(NestedBare) // ERROR
+// @ts-expect-error nested bare Schema.optional is not JSON-safe
+compilePatchMap(NestedBare)
 
 // 14. Array of unsafe structs
 const UnsafeArray = Schema.Struct({
   items: Schema.Array(Schema.Struct({ x: Schema.optional(Schema.String) })),
 })
-compilePatchMap(UnsafeArray) // ERROR
+// @ts-expect-error array element with bare Schema.optional is not JSON-safe
+compilePatchMap(UnsafeArray)
 
 // 15. Union with bare optional member
 const UnsafeUnion = Schema.Union(
   Schema.Struct({ type: Schema.Literal('a'), x: Schema.String }),
   Schema.Struct({ type: Schema.Literal('b'), y: Schema.optional(Schema.String) }),
 )
-compilePatchMap(UnsafeUnion) // ERROR
+// @ts-expect-error union member with bare Schema.optional is not JSON-safe
+compilePatchMap(UnsafeUnion)
 
 // 16. define() with bare optional
-define({ state: BareOptional, initial: { a: '' } }) // ERROR
+// @ts-expect-error define() state with bare Schema.optional is not JSON-safe
+define({ state: BareOptional, initial: { a: '' } })
 
 // 17. Atif-like schema (mimicking production pattern)
 const AtifLike = Schema.Struct({
@@ -124,4 +128,5 @@ const AtifLike = Schema.Struct({
   session_id: Schema.optional(Schema.String),
   extra: Schema.optional(Schema.Record({ key: Schema.String, value: Schema.String })),
 })
-compilePatchMap(AtifLike) // ERROR
+// @ts-expect-error bare Schema.optional fields are not JSON-safe
+compilePatchMap(AtifLike)

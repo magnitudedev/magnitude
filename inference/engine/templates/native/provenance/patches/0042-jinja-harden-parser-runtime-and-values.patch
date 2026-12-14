@@ -1,0 +1,2029 @@
+diff --git a/common/jinja/caps.cpp b/common/jinja/caps.cpp
+index eac9034f3..f1314cb98 100644
+--- a/common/jinja/caps.cpp
++++ b/common/jinja/caps.cpp
+@@ -40,6 +40,11 @@ static void caps_try_execute(jinja::program & prog,
+     context ctx;
+     ctx.current_time = 946684800; // Frozen capability inspection context.
+     ctx.is_get_stats = track_stats;
++    // Capability probes run on tiny synthetic conversations at model-inspection time.
++    // Use tight execution budgets so crafted templates fail fast without exhausting memory or CPU.
++    ctx.state->max_steps = 200000;
++    ctx.state->max_output_bytes = 4 * 1024 * 1024;
++    ctx.state->max_collection_size = 10000;
+     jinja::global_from_json(ctx, input, track_stats);
+ 
+     if (ctx_fn) {
+@@ -54,7 +59,7 @@ static void caps_try_execute(jinja::program & prog,
+     try {
+         jinja::runtime runtime(ctx);
+         auto results = runtime.execute(prog);
+-        auto parts = jinja::runtime::gather_string_parts(results);
++        auto parts = jinja::runtime::gather_string_parts(results, ctx.state->max_output_bytes);
+         result = parts->as_string().str();
+         success = true;
+     } catch (const std::exception & e) {
+diff --git a/common/jinja/lexer.cpp b/common/jinja/lexer.cpp
+index d3d370d5b..65d286cf0 100644
+--- a/common/jinja/lexer.cpp
++++ b/common/jinja/lexer.cpp
+@@ -65,7 +65,7 @@ lexer_result lexer::tokenize(const std::string & source) {
+     using pred = std::function<bool(char)>;
+     auto consume_while = [&](const pred & predicate) -> std::string {
+         std::string str;
+-        while (predicate(src[pos])) {
++        while (pos < src.size() && predicate(src[pos])) {
+             // check for escape char
+             if (src[pos] == '\\') {
+                 // consume backslash
+@@ -85,9 +85,6 @@ lexer_result lexer::tokenize(const std::string & source) {
+             }
+ 
+             str += src[pos++];
+-            if (pos > src.size()) {
+-                throw lexer_exception("unexpected end of input during consume_while", source, pos);
+-            }
+         }
+         return str;
+     };
+@@ -160,7 +157,7 @@ lexer_result lexer::tokenize(const std::string & source) {
+             }
+ 
+             // equivalent to hf.js code: template.replace(/^[ \t]*({[#%-])/gm, "$1");
+-            if (opt_lstrip_blocks && src[pos] == '{' && next_pos_is({'%', '#', '-'})) {
++            if (opt_lstrip_blocks && pos < src.size() && src[pos] == '{' && next_pos_is({'%', '#', '-'})) {
+                 size_t current = end;
+                 while (current > start) {
+                     char c = src[current - 1];
+@@ -195,7 +192,7 @@ lexer_result lexer::tokenize(const std::string & source) {
+                 string_lstrip(text, " \t\r\n");
+             }
+ 
+-            is_lstrip_block = src[pos] == '{' && next_pos_is({'{', '%', '#'}) && next_pos_is({'-'}, 2);
++            is_lstrip_block = pos < src.size() && src[pos] == '{' && next_pos_is({'{', '%', '#'}) && next_pos_is({'-'}, 2);
+             if (is_lstrip_block) {
+                 // example: text[space]{current_block}
+                 // doing rstrip on text, effectively lstrip the CURRENT block
+@@ -212,16 +209,19 @@ lexer_result lexer::tokenize(const std::string & source) {
+ 
+         // Possibly consume a comment
+         // TODO: handle lstrip/rstrip for comments? (not important for now)
+-        if (src[pos] == '{' && next_pos_is( {'#'} )) {
++        if (pos < src.size() && src[pos] == '{' && next_pos_is( {'#'} )) {
+             start_pos = pos;
+             pos += 2; // Skip the opening {#
+             std::string comment;
+-            while (!(src[pos] == '#' && next_pos_is( {'}'} ))) {
++            while (pos < src.size() && !(src[pos] == '#' && next_pos_is( {'}'} ))) {
+                 if (pos + 2 >= src.size()) {
+                     throw lexer_exception("missing end of comment tag", source, pos);
+                 }
+                 comment += src[pos++];
+             }
++            if (pos + 1 >= src.size() || src[pos] != '#' || src[pos + 1] != '}') {
++                throw lexer_exception("missing end of comment tag", source, pos);
++            }
+             JJ_DEBUG("consumed comment: '%s'", comment.c_str());
+             tokens.push_back({token::comment, comment, start_pos});
+             pos += 2; // Skip the closing #}
+@@ -294,7 +294,9 @@ lexer_result lexer::tokenize(const std::string & source) {
+                 } else if (typ == token::open_curly_bracket) {
+                     ++curly_bracket_depth;
+                 } else if (typ == token::close_curly_bracket) {
+-                    --curly_bracket_depth;
++                    if (curly_bracket_depth > 0) {
++                        --curly_bracket_depth;
++                    }
+                 }
+ 
+                 pos += seq.size();
+@@ -309,6 +311,9 @@ lexer_result lexer::tokenize(const std::string & source) {
+             start_pos = pos;
+             ++pos; // Skip opening quote
+             std::string str = consume_while([ch](char c) { return c != ch; });
++            if (pos >= src.size() || src[pos] != ch) {
++                throw lexer_exception("unterminated string literal", source, start_pos);
++            }
+             // JJ_DEBUG("consumed string literal: '%s'", str.c_str());
+             tokens.push_back({token::string_literal, str, start_pos});
+             ++pos; // Skip closing quote
+diff --git a/common/jinja/parser.cpp b/common/jinja/parser.cpp
+index 13a79389e..8a4dd1755 100644
+--- a/common/jinja/parser.cpp
++++ b/common/jinja/parser.cpp
+@@ -21,9 +21,39 @@ static bool is_type(const statement_ptr & ptr) {
+ class parser {
+     const std::vector<token> & tokens;
+     size_t current = 0;
++    int depth = 0;
+ 
+     std::string source; // for error reporting
+ 
++    struct depth_guard {
++        parser & p;
++        explicit depth_guard(parser & p) : p(p) {
++            if (p.depth >= JINJA_RECURSIVE_LIMIT) {
++                throw parser_exception(
++                    "template is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep",
++                    p.source, p.peek().pos);
++            }
++            ++p.depth;
++        }
++        ~depth_guard() { --p.depth; }
++    };
++
++    struct chain_depth_guard {
++        parser & p;
++        int added = 0;
++        explicit chain_depth_guard(parser & p) : p(p) {}
++        void step() {
++            if (p.depth >= JINJA_RECURSIVE_LIMIT) {
++                throw parser_exception(
++                    "template is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep",
++                    p.source, p.peek().pos);
++            }
++            ++p.depth;
++            ++added;
++        }
++        ~chain_depth_guard() { p.depth -= added; }
++    };
++
+ public:
+     parser(const std::vector<token> & t, const std::string & src) : tokens(t), source(src) {}
+ 
+@@ -39,8 +69,9 @@ public:
+     template<typename T, typename... Args>
+     std::unique_ptr<T> mk_stmt(size_t start_pos, Args&&... args) {
+         auto ptr = std::make_unique<T>(std::forward<Args>(args)...);
+-        assert(start_pos < tokens.size());
+-        ptr->pos = tokens[start_pos].pos;
++        ptr->pos = start_pos < tokens.size()
++            ? tokens[start_pos].pos
++            : (tokens.empty() ? 0 : tokens.back().pos);
+         return ptr;
+     }
+ 
+@@ -94,6 +125,7 @@ private:
+     }
+ 
+     statement_ptr parse_any() {
++        depth_guard dg(*this);
+         size_t start_pos = current;
+         switch (peek().t) {
+             case token::comment:
+@@ -212,8 +244,8 @@ private:
+         } else if (name == "generation" || name == "endgeneration") {
+             // Ignore generation blocks (transformers-specific)
+             // See https://github.com/huggingface/transformers/pull/30650 for more information.
++            expect(token::close_statement, "Expected %}");
+             result = mk_stmt<noop_statement>(start_pos);
+-            ++current;
+ 
+         } else {
+             throw std::runtime_error("Unknown statement: " + name);
+@@ -244,6 +276,7 @@ private:
+     }
+ 
+     statement_ptr parse_if_statement(size_t start_pos) {
++        depth_guard dg(*this);
+         auto test = parse_expression();
+         expect(token::close_statement, "Expected %}");
+ 
+@@ -343,6 +376,7 @@ private:
+             auto test = parse_logical_or_expression();
+             if (is_identifier("else")) {
+                 // Ternary expression with else
++                depth_guard dg(*this);
+                 size_t pos0 = current;
+                 ++current; // consume 'else'
+                 auto false_expr = parse_if_expression(); // recurse to support chained ternaries
+@@ -356,8 +390,10 @@ private:
+     }
+ 
+     statement_ptr parse_logical_or_expression() {
++        chain_depth_guard cg(*this);
+         auto left = parse_logical_and_expression();
+         while (is_identifier("or")) {
++            cg.step();
+             size_t start_pos = current;
+             token op = next();
+             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_logical_and_expression());
+@@ -366,8 +402,10 @@ private:
+     }
+ 
+     statement_ptr parse_logical_and_expression() {
++        chain_depth_guard cg(*this);
+         auto left = parse_logical_negation_expression();
+         while (is_identifier("and")) {
++            cg.step();
+             size_t start_pos = current;
+             auto op = next();
+             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_logical_negation_expression());
+@@ -378,6 +416,7 @@ private:
+     statement_ptr parse_logical_negation_expression() {
+         // Try parse unary operators
+         if (is_identifier("not")) {
++            depth_guard dg(*this);
+             size_t start_pos = current;
+             auto op = next();
+             return mk_stmt<unary_expression>(start_pos, op, parse_logical_negation_expression());
+@@ -388,6 +427,7 @@ private:
+     statement_ptr parse_comparison_expression() {
+         // NOTE: membership has same precedence as comparison
+         // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in 'banana')))
++        chain_depth_guard cg(*this);
+         auto left = parse_additive_expression();
+         while (true) {
+             token op;
+@@ -401,14 +441,17 @@ private:
+             } else if (is(token::comparison_binary_operator)) {
+                 op = next();
+             } else break;
++            cg.step();
+             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_additive_expression());
+         }
+         return left;
+     }
+ 
+     statement_ptr parse_additive_expression() {
++        chain_depth_guard cg(*this);
+         auto left = parse_multiplicative_expression();
+         while (is(token::additive_binary_operator)) {
++            cg.step();
+             size_t start_pos = current;
+             auto op = next();
+             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_multiplicative_expression());
+@@ -417,8 +460,10 @@ private:
+     }
+ 
+     statement_ptr parse_multiplicative_expression() {
++        chain_depth_guard cg(*this);
+         auto left = parse_test_expression();
+         while (is(token::multiplicative_binary_operator)) {
++            cg.step();
+             size_t start_pos = current;
+             auto op = next();
+             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_test_expression());
+@@ -447,8 +492,10 @@ private:
+     }
+ 
+     statement_ptr parse_test_expression() {
++        chain_depth_guard cg(*this);
+         auto operand = parse_filter_expression();
+         while (is_identifier("is")) {
++            cg.step();
+             size_t start_pos = current;
+             ++current; // consume 'is'
+             bool negate = false;
+@@ -468,8 +515,10 @@ private:
+     }
+ 
+     statement_ptr parse_filter_expression() {
++        chain_depth_guard cg(*this);
+         auto operand = parse_call_member_expression();
+         while (is(token::pipe)) {
++            cg.step();
+             size_t start_pos = current;
+             ++current; // consume pipe
+             auto filter = parse_primary_expression();
+@@ -488,6 +537,7 @@ private:
+     }
+ 
+     statement_ptr parse_call_expression(statement_ptr callee) {
++        depth_guard dg(*this);
+         size_t start_pos = current;
+         auto expr = mk_stmt<call_expression>(start_pos, std::move(callee), parse_args());
+         auto member = parse_member_expression(std::move(expr)); // foo.x().y
+@@ -532,8 +582,10 @@ private:
+     }
+ 
+     statement_ptr parse_member_expression(statement_ptr object) {
++        chain_depth_guard cg(*this);
+         size_t start_pos = current;
+         while (is(token::dot) || is(token::open_square_bracket)) {
++            cg.step();
+             auto op = next();
+             bool computed = op.t == token::open_square_bracket;
+             statement_ptr prop;
+@@ -582,6 +634,7 @@ private:
+     }
+ 
+     statement_ptr parse_primary_expression() {
++        depth_guard dg(*this);
+         size_t start_pos = current;
+         auto t = next();
+         switch (t.t) {
+diff --git a/common/jinja/runtime.cpp b/common/jinja/runtime.cpp
+index 062039f35..87fd16478 100644
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -7,6 +7,7 @@
+ #include <vector>
+ #include <memory>
+ #include <cmath>
++#include <limits>
+ 
+ #define FILENAME "jinja-runtime"
+ 
+@@ -20,9 +21,11 @@ void enable_debug(bool enable) {
+ 
+ static value_string exec_statements(const statements & stmts, context & ctx) {
+     value_string str = mk_val<value_string>();
++    size_t total_bytes = 0;
++    const size_t max_bytes = ctx.state->max_output_bytes;
+     for (const auto & stmt : stmts) {
+         JJ_DEBUG("Executing statement of type %s", stmt->type().c_str());
+-        gather_string_parts_recursive(stmt->execute(ctx), str);
++        gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
+     }
+     return str;
+ }
+@@ -49,7 +52,19 @@ static void ensure_key_type_allowed(const value & val) {
+ 
+ // execute with error handling
+ value statement::execute(context & ctx) {
++    struct exec_depth_guard {
++        exec_state * state;
++        explicit exec_depth_guard(exec_state * s) : state(s) {
++            if (state->depth >= state->max_depth) {
++                throw std::runtime_error("maximum recursion depth exceeded (" + std::to_string(state->max_depth) + ")");
++            }
++            ++state->depth;
++        }
++        ~exec_depth_guard() { --state->depth; }
++    };
+     try {
++        exec_depth_guard dg(ctx.state.get());
++        ctx.state->check_step();
+         return execute_impl(ctx);
+     } catch (const continue_statement::signal & /* ex */) {
+         throw;
+@@ -192,18 +207,30 @@ value binary_expression::execute_impl(context & ctx) {
+             if (is_float) {
+                 return mk_val<value_float>(res);
+             } else {
++                if (!std::isfinite(res) || res < -9223372036854775808.0 || res >= 9223372036854775808.0) {
++                    throw std::overflow_error("integer overflow");
++                }
+                 return mk_val<value_int>(static_cast<int64_t>(res));
+             }
+         } else if (op.value == "/") {
+             JJ_DEBUG("Division operation: %f / %f", a, b);
++            if (b == 0.0) {
++                throw std::runtime_error("division by zero");
++            }
+             return mk_val<value_float>(a / b);
+         } else if (op.value == "%") {
++            if (b == 0.0) {
++                throw std::runtime_error("modulo by zero");
++            }
+             double rem = std::fmod(a, b);
+             JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
+             bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
+             if (is_float) {
+                 return mk_val<value_float>(rem);
+             } else {
++                if (!std::isfinite(rem) || rem < -9223372036854775808.0 || rem >= 9223372036854775808.0) {
++                    throw std::overflow_error("integer overflow");
++                }
+                 return mk_val<value_int>(static_cast<int64_t>(rem));
+             }
+         } else if (op.value == "<") {
+@@ -226,6 +253,10 @@ value binary_expression::execute_impl(context & ctx) {
+         if (op.value == "+") {
+             auto & left_arr = left_val->as_array();
+             auto & right_arr = right_val->as_array();
++            const size_t max_coll = ctx.state->max_collection_size;
++            if (left_arr.size() > max_coll || right_arr.size() > max_coll - left_arr.size()) {
++                ctx.state->check_collection_size(max_coll + 1);
++            }
+             auto result = mk_val<value_array>();
+             for (const auto & item : left_arr) {
+                 result->push_back(item);
+@@ -249,7 +280,15 @@ value binary_expression::execute_impl(context & ctx) {
+     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
+             (op.value == "~" || op.value == "+")) {
+         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
+-        auto output = left_val->as_string().append(right_val->as_string());
++        const size_t max_bytes = ctx.state->max_output_bytes;
++        string left_str = left_val->as_string_depth(0, max_bytes);
++        string right_str = right_val->as_string_depth(0, max_bytes);
++        const size_t left_len = left_str.length();
++        const size_t right_len = right_str.length();
++        if (left_len > max_bytes || right_len > max_bytes - left_len) {
++            ctx.state->check_output_bytes(max_bytes + 1);
++        }
++        auto output = left_str.append(right_str);
+         auto res = mk_val<value_string>();
+         res->val_str = std::move(output);
+         return res;
+@@ -263,9 +302,14 @@ value binary_expression::execute_impl(context & ctx) {
+         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
+         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
+         auto res = mk_val<value_string>();
+-        if (repeat <= 0) {
++        const size_t str_len = str.length();
++        if (repeat <= 0 || str_len == 0) {
+             return res;
+         }
++        const size_t max_bytes = ctx.state->max_output_bytes;
++        if (static_cast<size_t>(repeat) > max_bytes / str_len) {
++            ctx.state->check_output_bytes(max_bytes + 1);
++        }
+         for (int64_t i = 0; i < repeat; ++i) {
+             res->val_str.append(str);
+         }
+@@ -395,7 +439,8 @@ value filter_statement::execute_impl(context & ctx) {
+     // eval body as string, then apply filter without mutating the shared AST
+     auto body_val = exec_statements(body, ctx);
+     value_string parts = mk_val<value_string>();
+-    gather_string_parts_recursive(body_val, parts);
++    size_t total_bytes = 0;
++    gather_string_parts_recursive(body_val, parts, total_bytes, ctx.state->max_output_bytes, 0);
+ 
+     JJ_DEBUG("FilterStatement: applying filter to body string of length %zu", parts->val_str.length());
+     return apply_filter_node(ctx, std::move(parts), filter);
+@@ -458,7 +503,11 @@ value unary_expression::execute_impl(context & ctx) {
+         return mk_val<value_bool>(!operand_val->as_bool());
+     } else if (op.value == "-") {
+         if (is_val<value_int>(operand_val)) {
+-            return mk_val<value_int>(-operand_val->as_int());
++            int64_t v = operand_val->as_int();
++            if (v == std::numeric_limits<int64_t>::min()) {
++                throw std::overflow_error("integer overflow");
++            }
++            return mk_val<value_int>(-v);
+         } else if (is_val<value_float>(operand_val)) {
+             return mk_val<value_float>(-operand_val->as_float());
+         } else {
+@@ -473,15 +522,17 @@ value if_statement::execute_impl(context & ctx) {
+     value test_val = test->execute(ctx);
+ 
+     value_string str = mk_val<value_string>();
++    size_t total_bytes = 0;
++    const size_t max_bytes = ctx.state->max_output_bytes;
+     if (test_val->as_bool()) {
+         for (auto & stmt : body) {
+             JJ_DEBUG("IF --> Executing THEN body, current block: %s", stmt->type().c_str());
+-            gather_string_parts_recursive(stmt->execute(ctx), str);
++            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
+         }
+     } else {
+         for (auto & stmt : alternate) {
+             JJ_DEBUG("IF --> Executing ELSE body, current block: %s", stmt->type().c_str());
+-            gather_string_parts_recursive(stmt->execute(ctx), str);
++            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
+         }
+     }
+     return str;
+@@ -525,6 +576,7 @@ value for_statement::execute_impl(context & ctx) {
+     if (is_val<value_object>(iterable_val)) {
+         JJ_DEBUG("%s", "For loop over object keys");
+         auto & obj = iterable_val->as_ordered_object();
++        ctx.state->check_collection_size(obj.size());
+         items.reserve(obj.size());
+         for (auto & p : obj) {
+             auto tuple = mk_val<value_tuple>(p);
+@@ -537,6 +589,7 @@ value for_statement::execute_impl(context & ctx) {
+         JJ_DEBUG("%s", "For loop over string characters");
+         const auto & jstr = iterable_val->as_string();
+         const std::string s = jstr.str();
++        ctx.state->check_collection_size(s.size());
+         items.reserve(s.size());
+         for (char ch : s) {
+             auto c = mk_val<value_string>(std::string(1, ch));
+@@ -549,6 +602,7 @@ value for_statement::execute_impl(context & ctx) {
+     } else {
+         JJ_DEBUG("%s", "For loop over array items");
+         auto & arr = iterable_val->as_array();
++        ctx.state->check_collection_size(arr.size());
+         items.reserve(arr.size());
+         for (const auto & item : arr) {
+             items.push_back(item);
+@@ -622,10 +676,13 @@ value for_statement::execute_impl(context & ctx) {
+     JJ_DEBUG("For loop: %zu items after filtering", filtered_items.size());
+ 
+     value_string str = mk_val<value_string>();
++    size_t total_bytes = 0;
++    const size_t max_bytes = ctx.state->max_output_bytes;
+ 
+     std::vector<std::pair<std::string, value>> iteration_assignments;
+     bool noIteration = true;
+     for (size_t i = 0; i < filtered_items.size(); i++) {
++        ctx.state->check_step(8);
+         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
+         value_object loop_obj = mk_val<value_object>();
+         loop_obj->has_builtins = false; // loop object has no builtins
+@@ -645,7 +702,7 @@ value for_statement::execute_impl(context & ctx) {
+         bool broken = false;
+         try {
+             for (auto & stmt : body) {
+-                gather_string_parts_recursive(stmt->execute(scope), str);
++                gather_string_parts_recursive(stmt->execute(scope), str, total_bytes, max_bytes, 0);
+             }
+         } catch (const continue_statement::signal &) {
+         } catch (const break_statement::signal &) {
+@@ -661,7 +718,7 @@ value for_statement::execute_impl(context & ctx) {
+     JJ_DEBUG("For loop complete, total iterations: %zu", filtered_items.size());
+     if (noIteration) {
+         for (auto & stmt : default_block) {
+-            gather_string_parts_recursive(stmt->execute(ctx), str);
++            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
+         }
+     }
+ 
+diff --git a/common/jinja/runtime.h b/common/jinja/runtime.h
+index 82a561b19..ad17a3fed 100644
+--- a/common/jinja/runtime.h
++++ b/common/jinja/runtime.h
+@@ -52,8 +52,35 @@ void enable_debug(bool enable);
+ using visitor_pair = std::pair<std::string, std::vector<statement *>>;
+ using visitor_fn = std::function<void(bool, statement *, std::vector<visitor_pair>)>;
+ 
++struct exec_state {
++    size_t depth = 0;
++    size_t steps = 0;
++    size_t max_depth = JINJA_RECURSIVE_LIMIT;
++    size_t max_steps = JINJA_DEFAULT_MAX_STEPS;
++    size_t max_output_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES;
++    size_t max_collection_size = JINJA_DEFAULT_MAX_COLLECTION_SIZE;
++
++    void check_step(size_t cost = 1) {
++        if (cost > max_steps || steps > max_steps - cost) {
++            throw std::runtime_error("template execution exceeded step limit (" + std::to_string(max_steps) + ")");
++        }
++        steps += cost;
++    }
++    void check_output_bytes(size_t bytes) const {
++        if (bytes > max_output_bytes) {
++            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_output_bytes) + ")");
++        }
++    }
++    void check_collection_size(size_t count) const {
++        if (count > max_collection_size) {
++            throw std::runtime_error("template collection exceeded size limit (" + std::to_string(max_collection_size) + ")");
++        }
++    }
++};
++
+ struct context {
+     std::shared_ptr<std::string> src; // for debugging; use shared_ptr to avoid copying on scope creation
++    std::shared_ptr<exec_state> state; // shared across child/macro/caller scopes for unified depth & budget limits
+     std::time_t current_time; // for functions that need current time
+ 
+     bool is_get_stats = false; // whether to collect stats
+@@ -61,7 +88,9 @@ struct context {
+     visitor_fn visitor;
+ 
+     // src is optional, used for error reporting
+-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
++    context(std::string src = "")
++        : src(std::make_shared<std::string>(std::move(src))),
++          state(std::make_shared<exec_state>()) {
+         env.reserve(16);
+         auto v_true  = mk_val<value_bool>(true);
+         auto v_false = mk_val<value_bool>(false);
+@@ -78,6 +107,7 @@ struct context {
+ 
+     context(const context & parent)
+         : src(parent.src),
++          state(parent.state),
+           current_time(parent.current_time),
+           is_get_stats(parent.is_get_stats),
+           env(parent.env) {}
+@@ -169,13 +199,17 @@ private:
+ template<typename T>
+ static void chk_type(const statement_ptr & ptr) {
+     if (!ptr) return; // Allow null for optional fields
+-    assert(dynamic_cast<T *>(ptr.get()) != nullptr);
++    if (dynamic_cast<T *>(ptr.get()) == nullptr) {
++        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
++    }
+ }
+ 
+ template<typename T, typename U>
+ static void chk_type(const statement_ptr & ptr) {
+     if (!ptr) return;
+-    assert(dynamic_cast<T *>(ptr.get()) != nullptr || dynamic_cast<U *>(ptr.get()) != nullptr);
++    if (dynamic_cast<T *>(ptr.get()) == nullptr && dynamic_cast<U *>(ptr.get()) == nullptr) {
++        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
++    }
+ }
+ 
+ // Base Types
+@@ -586,11 +620,11 @@ struct select_expression : public expression {
+     }
+     std::string type() const override { return "SelectExpression"; }
+     value execute_impl(context & ctx) override {
+-        auto predicate = test->execute_impl(ctx);
++        auto predicate = test->execute(ctx);
+         if (!predicate->as_bool()) {
+             return mk_val<value_undefined>();
+         }
+-        return lhs->execute_impl(ctx);
++        return lhs->execute(ctx);
+     }
+     void visit(context & ctx) override {
+         ctx.visitor(false, this, {
+@@ -771,22 +805,40 @@ struct rethrown_exception : public std::exception {
+ 
+ //////////////////////
+ 
+-static void gather_string_parts_recursive(const value & val, value_string & parts) {
++static void gather_string_parts_recursive(const value & val, value_string & parts, size_t & total_bytes, size_t max_bytes, int depth = 0) {
++    if (depth > JINJA_RECURSIVE_LIMIT) {
++        throw std::runtime_error("maximum recursion depth exceeded");
++    }
+     // TODO: probably allow print value_none as "None" string? currently this breaks some templates
+     if (is_val<value_string>(val)) {
+         const auto & str_val = cast_val<value_string>(val)->val_str;
++        const size_t add = str_val.length();
++        if (add > max_bytes || total_bytes > max_bytes - add) {
++            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
++        }
++        total_bytes += add;
+         parts->val_str.append(str_val);
+     } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
+         std::string str_val = val->as_string().str();
++        const size_t add = str_val.size();
++        if (add > max_bytes || total_bytes > max_bytes - add) {
++            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
++        }
++        total_bytes += add;
+         parts->val_str.append(str_val);
+     } else if (is_val<value_array>(val)) {
+         const auto & items = cast_val<value_array>(val)->as_array();
+         for (const auto & item : items) {
+-            gather_string_parts_recursive(item, parts);
++            gather_string_parts_recursive(item, parts, total_bytes, max_bytes, depth + 1);
+         }
+     }
+ }
+ 
++static void gather_string_parts_recursive(const value & val, value_string & parts) {
++    size_t total_bytes = parts->val_str.length();
++    gather_string_parts_recursive(val, parts, total_bytes, JINJA_DEFAULT_MAX_OUTPUT_BYTES, 0);
++}
++
+ static std::string render_string_parts(const value_string & parts) {
+     std::ostringstream oss;
+     for (const auto & part : parts->val_str.parts) {
+@@ -808,9 +860,10 @@ struct runtime {
+         return results;
+     }
+ 
+-    static value_string gather_string_parts(const value & val) {
++    static value_string gather_string_parts(const value & val, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES) {
+         value_string parts = mk_val<value_string>();
+-        gather_string_parts_recursive(val, parts);
++        size_t total_bytes = 0;
++        gather_string_parts_recursive(val, parts, total_bytes, max_bytes, 0);
+         // join consecutive parts with the same type
+         auto & p = parts->val_str.parts;
+         if (p.empty()) {
+diff --git a/common/jinja/utils.h b/common/jinja/utils.h
+index de6947fc2..9b3d5d140 100644
+--- a/common/jinja/utils.h
++++ b/common/jinja/utils.h
+@@ -8,6 +8,15 @@
+ 
+ namespace jinja {
+ 
++#ifndef JINJA_RECURSIVE_LIMIT
++#define JINJA_RECURSIVE_LIMIT 128
++#endif
++
++static constexpr size_t JINJA_DEFAULT_MAX_STEPS           = 2000000;           // 2M AST evals / loop steps
++static constexpr size_t JINJA_DEFAULT_MAX_OUTPUT_BYTES    = 64 * 1024 * 1024;  // 64 MiB
++static constexpr size_t JINJA_DEFAULT_MAX_COLLECTION_SIZE = 1000000;           // 1M items per collection op
++static constexpr int    JINJA_MAX_JSON_INDENT             = 128;               // max spaces per JSON indent level
++
+ static void string_replace_all(std::string & s, const std::string & search, const std::string & replace) {
+     if (search.empty()) {
+         return;
+@@ -30,6 +39,7 @@ static std::string peak_source(const std::string & source, size_t pos, size_t ma
+     if (source.empty()) {
+         return "(no source available)";
+     }
++    pos = std::min(pos, source.length());
+     std::string output;
+     size_t start = (pos >= max_peak_chars) ? (pos - max_peak_chars) : 0;
+     size_t end = std::min(pos + max_peak_chars, source.length());
+diff --git a/common/jinja/value.cpp b/common/jinja/value.cpp
+index 9311dbf5d..39e92fcd6 100644
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -12,6 +12,7 @@
+ #include <vector>
+ #include <optional>
+ #include <algorithm>
++#include <limits>
+ #include <unordered_set>
+ #ifdef _MSC_VER
+ #include <cstdint>
+@@ -22,6 +23,91 @@
+ 
+ namespace jinja {
+ 
++void drain_value_children(std::vector<value> & children) noexcept {
++    if (children.empty()) {
++        return;
++    }
++    thread_local bool draining = false;
++    thread_local std::vector<value> queue;
++    if (draining) {
++        queue.insert(queue.end(), std::make_move_iterator(children.begin()), std::make_move_iterator(children.end()));
++        children.clear();
++        return;
++    }
++    draining = true;
++    struct drain_guard {
++        bool & flag;
++        ~drain_guard() { flag = false; }
++    } guard{draining};
++    queue.insert(queue.end(), std::make_move_iterator(children.begin()), std::make_move_iterator(children.end()));
++    children.clear();
++    while (!queue.empty()) {
++        value next = std::move(queue.back());
++        queue.pop_back();
++    }
++}
++
++void drain_value_child(value & child) noexcept {
++    if (!child) {
++        return;
++    }
++    std::vector<value> one;
++    one.push_back(std::move(child));
++    drain_value_children(one);
++}
++
++value_t::~value_t() {
++    if (!val_arr.empty()) {
++        drain_value_children(val_arr);
++    }
++    if (!val_obj.empty()) {
++        std::vector<value> children;
++        children.reserve(val_obj.size() * 2);
++        for (auto & pair : val_obj) {
++            if (pair.first) children.push_back(std::move(pair.first));
++            if (pair.second) children.push_back(std::move(pair.second));
++        }
++        val_obj.clear();
++        drain_value_children(children);
++    }
++}
++
++static int64_t safe_double_to_int64(double v, const char * fn_name) {
++    if (!std::isfinite(v) || v < -9223372036854775808.0 || v >= 9223372036854775808.0) {
++        throw raised_exception(std::string(fn_name) + ": float value out of integer range");
++    }
++    return static_cast<int64_t>(v);
++}
++
++static void check_json_nesting_depth(const std::string & text, size_t max_depth) {
++    size_t depth = 0;
++    bool in_string = false;
++    bool escaped = false;
++    for (char ch : text) {
++        if (in_string) {
++            if (escaped) {
++                escaped = false;
++            } else if (ch == '\\') {
++                escaped = true;
++            } else if (ch == '"') {
++                in_string = false;
++            }
++            continue;
++        }
++        if (ch == '"') {
++            in_string = true;
++        } else if (ch == '[' || ch == '{') {
++            if (++depth > max_depth) {
++                throw raised_exception("from_json: JSON is nested more than " + std::to_string(max_depth) + " levels deep");
++            }
++        } else if (ch == ']' || ch == '}') {
++            if (depth > 0) {
++                --depth;
++            }
++        }
++    }
++}
++
+ // func_args method implementations
+ 
+ value func_args::get_kwarg(const std::string & key, value default_val) const {
+@@ -111,12 +197,28 @@ static T slice(const T & array, int64_t start, int64_t stop, int64_t step = 1) {
+         }
+     }
+     T result;
+-    if (direction == 0) {
+-        return result;
+-    }
+-    for (int64_t i = start_val; direction * i < direction * stop_val; i += step) {
+-        if (i >= 0 && i < len) {
+-            result.push_back(array[static_cast<size_t>(i)]);
++    if (step > 0) {
++        for (int64_t i = start_val; i < stop_val; ) {
++            if (i >= 0 && i < len) {
++                result.push_back(array[static_cast<size_t>(i)]);
++            }
++            const uint64_t dist = static_cast<uint64_t>(stop_val) - static_cast<uint64_t>(i);
++            if (static_cast<uint64_t>(step) >= dist) {
++                break;
++            }
++            i += step;
++        }
++    } else if (step < 0) {
++        const uint64_t ustep = static_cast<uint64_t>(-(step + 1)) + 1;
++        for (int64_t i = start_val; i > stop_val; ) {
++            if (i >= 0 && i < len) {
++                result.push_back(array[static_cast<size_t>(i)]);
++            }
++            const uint64_t dist = static_cast<uint64_t>(i) - static_cast<uint64_t>(stop_val);
++            if (ustep >= dist) {
++                break;
++            }
++            i += step;
+         }
+     }
+     return result;
+@@ -147,7 +249,7 @@ static value test_compare_fn(const func_args & args) {
+     return mk_val<value_bool>(value_compare(args.get_pos(0), args.get_pos(1), op));
+ }
+ 
+-static value from_json(const common_json & j, bool mark_input);
++static value from_json(const common_json & j, bool mark_input, int depth = 0);
+ 
+ // The value an item is compared by in `sort`, `unique`, `min`, `max` and `dictsort`, as Jinja's
+ // `make_attrgetter(..., postprocess=ignore_case)`: the item's `attribute` (an index of an array or a
+@@ -246,15 +348,22 @@ static void dict_update_from_args(value_object_t & obj, const func_args & args,
+     }
+ }
+ 
+-static value sum_values(const std::vector<value> & items, const value & start_val, const value & attribute) {
++static value sum_values(const std::vector<value> & items, const value & start_val, const value & attribute, size_t max_collection_size) {
+     if (!start_val->is_undefined() && is_val<value_array>(start_val)) {
+         auto out = mk_val<value_array>(start_val->as_array());
++        if (out->val_arr.size() > max_collection_size) {
++            throw raised_exception("sum: collection exceeded size limit");
++        }
+         for (const auto & item : items) {
+             value v = comparison_key(item, attribute, true);
+             if (!is_val<value_array>(v)) {
+                 throw raised_exception("sum: expected array item, got " + v->type());
+             }
+-            for (const auto & elem : v->as_array()) {
++            const auto & arr = v->as_array();
++            if (arr.size() > max_collection_size - out->val_arr.size()) {
++                throw raised_exception("sum: collection exceeded size limit");
++            }
++            for (const auto & elem : arr) {
+                 out->push_back(elem);
+             }
+         }
+@@ -345,14 +454,28 @@ static value round_value(const func_args & args) {
+         if (is_val<value_int>(v) || is_val<value_bool>(v)) {
+             return mk_val<value_int>(v->as_int());
+         }
+-        return mk_val<value_int>(static_cast<int64_t>(std::llrint(v->as_float())));
++        return mk_val<value_int>(safe_double_to_int64(std::rint(v->as_float()), "round"));
+     }
+     int64_t n = ndigits->as_int();
+-    double scale = std::pow(10.0, static_cast<double>(n));
+-    double r = std::rint(v->as_float() * scale) / scale;
+     if (is_val<value_int>(v) || is_val<value_bool>(v)) {
+-        return n >= 0 ? mk_val<value_int>(v->as_int()) : mk_val<value_int>(static_cast<int64_t>(r));
++        if (n >= 0) {
++            return mk_val<value_int>(v->as_int());
++        }
++        if (n < -308) {
++            return mk_val<value_int>(0);
++        }
++        double scale = std::pow(10.0, static_cast<double>(n));
++        double r = std::rint(v->as_float() * scale) / scale;
++        return mk_val<value_int>(safe_double_to_int64(r, "round"));
++    }
++    if (n > 308) {
++        return mk_val<value_float>(v->as_float());
+     }
++    if (n < -308) {
++        return mk_val<value_float>(0.0);
++    }
++    double scale = std::pow(10.0, static_cast<double>(n));
++    double r = std::rint(v->as_float() * scale) / scale;
+     return mk_val<value_float>(r);
+ }
+ 
+@@ -373,7 +496,7 @@ static void append_codepoint_as_ascii_json_escape(std::string & out, uint32_t co
+     append_u16(0xDC00 + (codepoint & 0x3FF));
+ }
+ 
+-static std::string json_ensure_ascii_preserving_format(const std::string & json_str) {
++static std::string json_ensure_ascii_preserving_format(const std::string & json_str, size_t max_bytes) {
+     std::string output;
+     output.reserve(json_str.size());
+ 
+@@ -427,6 +550,9 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
+         }
+ 
+         append_codepoint_as_ascii_json_escape(output, parsed.codepoint);
++        if (output.size() > max_bytes) {
++            throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
++        }
+         pos += parsed.bytes_consumed;
+     }
+ 
+@@ -446,16 +572,21 @@ static value tojson(const func_args & args) {
+         value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
+     }
+     if (is_val<value_int>(val_indent)) {
+-        indent = static_cast<int>(val_indent->as_int());
++        const int64_t raw_indent = val_indent->as_int();
++        if (raw_indent > JINJA_MAX_JSON_INDENT) {
++            throw raised_exception("tojson: indent exceeds maximum (" + std::to_string(JINJA_MAX_JSON_INDENT) + ")");
++        }
++        indent = raw_indent < 0 ? -1 : static_cast<int>(raw_indent);
+     }
+     const bool sort_keys = val_sort->as_bool(); // undefined == false
+     const bool ensure_ascii = val_ascii->as_bool(); // undefined == false
+     auto separators = (is_val<value_array>(val_separators) ? val_separators : mk_val<value_array>())->as_array();
+     std::string item_sep = separators.size() > 0 ? separators[0]->as_string().str() : (indent < 0 ? ", " : ",");
+     std::string key_sep = separators.size() > 1 ? separators[1]->as_string().str() : ": ";
+-    std::string json_str = value_to_json(args.get_pos(0), indent, item_sep, key_sep, sort_keys);
++    const size_t max_bytes = args.ctx.state->max_output_bytes;
++    std::string json_str = value_to_json(args.get_pos(0), indent, item_sep, key_sep, sort_keys, max_bytes);
+     if (ensure_ascii) {
+-        json_str = json_ensure_ascii_preserving_format(json_str);
++        json_str = json_ensure_ascii_preserving_format(json_str, max_bytes);
+     }
+     return mk_val<value_string>(json_str);
+ }
+@@ -613,13 +744,33 @@ const func_builtins & global_builtins() {
+             if (step == 0) {
+                 throw raised_exception("range() step argument must not be zero");
+             }
++            uint64_t count = 0;
+             if (step > 0) {
+-                for (int64_t i = start; i < stop; i += step) {
+-                    out->push_back(mk_val<value_int>(i));
++                if (start < stop) {
++                    const uint64_t diff = static_cast<uint64_t>(stop) - static_cast<uint64_t>(start);
++                    const uint64_t ustep = static_cast<uint64_t>(step);
++                    count = (diff - 1) / ustep + 1;
+                 }
+             } else {
+-                for (int64_t i = start; i > stop; i += step) {
+-                    out->push_back(mk_val<value_int>(i));
++                if (start > stop) {
++                    const uint64_t diff = static_cast<uint64_t>(start) - static_cast<uint64_t>(stop);
++                    const uint64_t ustep = static_cast<uint64_t>(-(step + 1)) + 1;
++                    count = (diff - 1) / ustep + 1;
++                }
++            }
++            if (count > args.ctx.state->max_collection_size) {
++                throw raised_exception("range() size exceeds limit (" + std::to_string(args.ctx.state->max_collection_size) + ")");
++            }
++            if (count > args.ctx.state->max_steps || args.ctx.state->steps > args.ctx.state->max_steps - count) {
++                throw std::runtime_error("template execution exceeded step limit (" + std::to_string(args.ctx.state->max_steps) + ")");
++            }
++            args.ctx.state->steps += static_cast<size_t>(count);
++            out->val_arr.reserve(static_cast<size_t>(count));
++            int64_t curr = start;
++            for (uint64_t k = 0; k < count; ++k) {
++                out->push_back(mk_val<value_int>(curr));
++                if (k + 1 < count) {
++                    curr += step;
+                 }
+             }
+             return out;
+@@ -688,7 +839,7 @@ const func_builtins & global_builtins() {
+             if (args.count() == 0 || args.get_pos(0)->is_undefined()) {
+                 return mk_val<value_string>("");
+             }
+-            return mk_val<value_string>(args.get_pos(0)->as_string());
++            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
+         }},
+         {"int", [](const func_args & args) -> value {
+             args.ensure_count(0, 2);
+@@ -698,11 +849,11 @@ const func_builtins & global_builtins() {
+             value v = args.get_pos(0);
+             value val_base = args.get_kwarg_or_pos("base", 1);
+             if (is_val<value_string>(v)) {
+-                const int base = val_base->is_undefined() ? 10 : static_cast<int>(val_base->as_int());
++                const int64_t base = val_base->is_undefined() ? 10 : val_base->as_int();
+                 if (base != 0 && (base < 2 || base > 36)) {
+                     throw raised_exception("int() base must be 0 or between 2 and 36");
+                 }
+-                return mk_val<value_int>(std::stoll(v->as_string().str(), nullptr, base));
++                return mk_val<value_int>(std::stoll(v->as_string().str(), nullptr, static_cast<int>(base)));
+             }
+             if (!val_base->is_undefined()) {
+                 throw raised_exception("int() can't convert non-string with explicit base");
+@@ -711,7 +862,7 @@ const func_builtins & global_builtins() {
+                 return mk_val<value_int>(v->as_int());
+             }
+             if (is_val<value_float>(v)) {
+-                return mk_val<value_int>(static_cast<int64_t>(v->as_float()));
++                return mk_val<value_int>(safe_double_to_int64(v->as_float(), "int"));
+             }
+             throw raised_exception("int(): cannot convert " + v->type());
+         }},
+@@ -749,13 +900,16 @@ const func_builtins & global_builtins() {
+             args.ensure_count(1, 2);
+             const auto items = to_iterable_items(args.get_pos(0), "sum");
+             value start_val = args.get_kwarg_or_pos("start", 1);
+-            return sum_values(items, start_val, mk_val<value_undefined>());
++            return sum_values(items, start_val, mk_val<value_undefined>(), args.ctx.state->max_collection_size);
+         }},
+         {"abs", [](const func_args & args) -> value {
+             args.ensure_count(1, 1);
+             value v = args.get_pos(0);
+             if (is_val<value_int>(v) || is_val<value_bool>(v)) {
+                 int64_t n = v->as_int();
++                if (n == std::numeric_limits<int64_t>::min()) {
++                    throw raised_exception("abs(): integer overflow");
++                }
+                 return mk_val<value_int>(n < 0 ? -n : n);
+             }
+             if (is_val<value_float>(v)) {
+@@ -820,7 +974,12 @@ const func_builtins & global_builtins() {
+         }},
+         {"test_is_divisibleby", [](const func_args & args) -> value {
+             args.ensure_vals<value_int, value_int>();
+-            bool res = args.get_pos(0)->val_int % args.get_pos(1)->val_int == 0;
++            const int64_t a = args.get_pos(0)->val_int;
++            const int64_t b = args.get_pos(1)->val_int;
++            if (b == 0) {
++                throw raised_exception("divisibleby: division by zero");
++            }
++            bool res = b == -1 || a % b == 0;
+             return mk_val<value_bool>(res);
+         }},
+         {"test_is_string", test_type_fn<value_string>},
+@@ -921,6 +1080,9 @@ const func_builtins & value_int_t::get_builtins() const {
+         {"abs", [](const func_args & args) -> value {
+             args.ensure_vals<value_int>();
+             int64_t val = args.get_pos(0)->as_int();
++            if (val == std::numeric_limits<int64_t>::min()) {
++                throw raised_exception("abs(): integer overflow");
++            }
+             return mk_val<value_int>(val < 0 ? -val : val);
+         }},
+         {"int", [](const func_args & args) -> value {
+@@ -951,7 +1113,7 @@ const func_builtins & value_float_t::get_builtins() const {
+         }},
+         {"int", [](const func_args & args) -> value {
+             args.ensure_vals<value_float>();
+-            int64_t val = static_cast<int64_t>(args.get_pos(0)->as_float());
++            int64_t val = safe_double_to_int64(args.get_pos(0)->as_float(), "int");
+             return mk_val<value_int>(val);
+         }},
+         {"float", [](const func_args & args) -> value {
+@@ -1166,15 +1328,22 @@ const func_builtins & value_string_t::get_builtins() const {
+             std::string new_str = args.get_pos(2)->as_string().str();
+             int64_t count = args.count() > 3 ? args.get_pos(3)->as_int() : -1;
+             if (count != 0 && old_str != new_str) {
++                const size_t max_bytes = args.ctx.state->max_output_bytes;
+                 int64_t remaining = count;
+                 if (old_str.empty()) {
+                     std::string new_res;
+                     for (size_t i = 0; i <= str.length(); ++i) {
+                         if (remaining != 0) {
++                            if (new_str.size() > max_bytes || new_res.size() > max_bytes - new_str.size()) {
++                                throw raised_exception("replace(): output exceeded byte limit");
++                            }
+                             new_res += new_str;
+                             if (remaining > 0) --remaining;
+                         }
+                         if (i < str.length()) {
++                            if (new_res.size() >= max_bytes) {
++                                throw raised_exception("replace(): output exceeded byte limit");
++                            }
+                             new_res.push_back(str[i]);
+                         }
+                     }
+@@ -1182,6 +1351,12 @@ const func_builtins & value_string_t::get_builtins() const {
+                 } else {
+                     size_t pos = 0;
+                     while (remaining != 0 && (pos = str.find(old_str, pos)) != std::string::npos) {
++                        if (new_str.length() > old_str.length()) {
++                            const size_t growth = new_str.length() - old_str.length();
++                            if (growth > max_bytes || str.size() > max_bytes - growth) {
++                                throw raised_exception("replace(): output exceeded byte limit");
++                            }
++                        }
+                         str.replace(pos, old_str.length(), new_str);
+                         pos += new_str.length();
+                         if (remaining > 0) --remaining;
+@@ -1231,7 +1406,7 @@ const func_builtins & value_string_t::get_builtins() const {
+             value val_input   = args.get_pos(0);
+             value val_default = args.get_kwarg_or_pos("default", 1);
+             value val_base    = args.get_kwarg_or_pos("base",    2);
+-            const int base = val_base->is_undefined() ? 10 : val_base->as_int();
++            const int64_t base = val_base->is_undefined() ? 10 : val_base->as_int();
+             if (base != 0 && (base < 2 || base > 36)) {
+                 // an out-of-range base makes std::stoi fail fast on the MSVC CRT instead of throwing
+                 throw raised_exception("int() base must be 0 or between 2 and 36");
+@@ -1241,7 +1416,7 @@ const func_builtins & value_string_t::get_builtins() const {
+             }
+             std::string str = val_input->as_string().str();
+             try {
+-                return mk_val<value_int>(std::stoi(str, nullptr, base));
++                return mk_val<value_int>(std::stoi(str, nullptr, static_cast<int>(base)));
+             } catch (...) {
+                 return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
+             }
+@@ -1307,31 +1482,50 @@ const func_builtins & value_string_t::get_builtins() const {
+             if (!is_val<value_string>(val_input)) {
+                 throw raised_exception("indent() first argument must be a string");
+             }
++            const size_t max_bytes = args.ctx.state->max_output_bytes;
+             std::string indent;
+             if (is_val<value_int>(val_width)) {
+-                indent.assign(val_width->as_int(), ' ');
++                const int64_t width = val_width->as_int();
++                if (width > 0) {
++                    if (static_cast<uint64_t>(width) > max_bytes) {
++                        throw raised_exception("indent(): width exceeds byte limit");
++                    }
++                    indent.assign(static_cast<size_t>(width), ' ');
++                }
+             } else if (is_val<value_string>(val_width)) {
+                 indent = val_width->as_string().str();
+             } else {
+                 indent = "    ";
+             }
++            auto append_bounded = [&](std::string & dst, const std::string & src) {
++                if (src.size() > max_bytes || dst.size() > max_bytes - src.size()) {
++                    throw raised_exception("indent(): output exceeded byte limit");
++                }
++                dst += src;
++            };
+             std::string indented;
+             std::string input = val_input->as_string().str();
+             std::istringstream iss = std::istringstream(input);
+             std::string line;
+             while (std::getline(iss, line)) {
+                 if (!indented.empty()) {
++                    if (indented.size() >= max_bytes) {
++                        throw raised_exception("indent(): output exceeded byte limit");
++                    }
+                     indented.push_back('\n');
+                 }
+                 if ((indented.empty() ? first : (!line.empty() || blank))) {
+-                    indented += indent;
++                    append_bounded(indented, indent);
+                 }
+-                indented += line;
++                append_bounded(indented, line);
+             }
+             if (!input.empty() && input.back() == '\n') {
++                if (indented.size() >= max_bytes) {
++                    throw raised_exception("indent(): output exceeded byte limit");
++                }
+                 indented.push_back('\n');
+                 if (blank) {
+-                    indented += indent;
++                    append_bounded(indented, indent);
+                 }
+             }
+ 
+@@ -1342,21 +1536,31 @@ const func_builtins & value_string_t::get_builtins() const {
+         {"join", [](const func_args & args) -> value {
+             args.ensure_count(2, 2);
+             args.ensure_vals<value_string>();
++            const size_t max_bytes = args.ctx.state->max_output_bytes;
+             const std::string delim = args.get_pos(0)->as_string().str();
+             const auto items = to_iterable_items(args.get_pos(1), "join");
+             std::string result;
+             for (size_t i = 0; i < items.size(); ++i) {
+                 if (i > 0) {
++                    if (delim.size() > max_bytes || result.size() > max_bytes - delim.size()) {
++                        throw raised_exception("join(): output exceeded byte limit");
++                    }
+                     result += delim;
+                 }
+-                result += items[i]->as_string().str();
++                const std::string item_str = items[i]->as_string_depth(0, max_bytes).str();
++                if (item_str.size() > max_bytes || result.size() > max_bytes - item_str.size()) {
++                    throw raised_exception("join(): output exceeded byte limit");
++                }
++                result += item_str;
+             }
+             return mk_val<value_string>(result);
+         }},
+         {"from_json", [](const func_args & args) -> value {
+             args.ensure_vals<value_string>();
+             const jinja::string & str = args.get_pos(0)->as_string();
+-            return from_json(common_json::parse(str.str()), str.all_parts_are_input());
++            const std::string raw = str.str();
++            check_json_nesting_depth(raw, JINJA_RECURSIVE_LIMIT);
++            return from_json(common_json::parse(raw), str.all_parts_are_input(), 0);
+         }},
+         {"list", [](const func_args & args) -> value {
+             args.ensure_vals<value_string>();
+@@ -1572,6 +1776,7 @@ const func_builtins & value_array_t::get_builtins() const {
+             }
+             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
+             const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
++            const size_t max_bytes = args.ctx.state->max_output_bytes;
+             std::string result;
+             for (size_t i = 0; i < arr.size(); ++i) {
+                 value val_arr = arr[i];
+@@ -1585,8 +1790,15 @@ const func_builtins & value_array_t::get_builtins() const {
+                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
+                     throw raised_exception("join() can only join arrays of strings or numerics");
+                 }
+-                result += val_arr->as_string().str();
++                const std::string item_str = val_arr->as_string().str();
++                if (item_str.size() > max_bytes || result.size() > max_bytes - item_str.size()) {
++                    throw raised_exception("join(): output exceeded byte limit");
++                }
++                result += item_str;
+                 if (i < arr.size() - 1) {
++                    if (delim.size() > max_bytes || result.size() > max_bytes - delim.size()) {
++                        throw raised_exception("join(): output exceeded byte limit");
++                    }
+                     result += delim;
+                 }
+             }
+@@ -1599,7 +1811,7 @@ const func_builtins & value_array_t::get_builtins() const {
+                 auto val_input = args.get_pos(0);
+                 value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
+             }
+-            return mk_val<value_string>(args.get_pos(0)->as_string());
++            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
+         }},
+         {"tojson", tojson},
+         {"map", [](const func_args & args) -> value {
+@@ -1637,6 +1849,7 @@ const func_builtins & value_array_t::get_builtins() const {
+                 throw raised_exception("append: first argument must be an array");
+             }
+             const value_array_t * arr = cast_val<value_array>(args.get_pos(0));
++            args.ctx.state->check_collection_size(arr->val_arr.size() + 1);
+             // need to use const_cast here to modify the array
+             value_array_t * arr_editable = const_cast<value_array_t *>(arr);
+             arr_editable->push_back(args.get_pos(1));
+@@ -1744,13 +1957,18 @@ const func_builtins & value_array_t::get_builtins() const {
+             args.ensure_vals<value_array>();
+             value attribute = args.get_kwarg_or_pos("attribute", 1);
+             value start_val = args.get_kwarg_or_pos("start",     2);
+-            return sum_values(args.get_pos(0)->as_array(), start_val, attribute);
++            return sum_values(args.get_pos(0)->as_array(), start_val, attribute, args.ctx.state->max_collection_size);
+         }},
+         {"extend", [](const func_args & args) -> value {
+             args.ensure_count(2, 2);
+             args.ensure_vals<value_array>();
+             auto * arr = const_cast<value_array_t *>(cast_val<value_array>(args.get_pos(0)));
+-            for (const auto & item : to_iterable_items(args.get_pos(1), "extend")) {
++            const auto items = to_iterable_items(args.get_pos(1), "extend");
++            const size_t max_coll = args.ctx.state->max_collection_size;
++            if (arr->val_arr.size() > max_coll || items.size() > max_coll - arr->val_arr.size()) {
++                args.ctx.state->check_collection_size(max_coll + 1);
++            }
++            for (const auto & item : items) {
+                 arr->push_back(item);
+             }
+             return mk_val<value_none>();
+@@ -1762,6 +1980,7 @@ const func_builtins & value_array_t::get_builtins() const {
+             if (arr->is_immutable()) {
+                 throw std::runtime_error("Attempting to modify immutable type");
+             }
++            args.ctx.state->check_collection_size(arr->val_arr.size() + 1);
+             int64_t n = static_cast<int64_t>(arr->val_arr.size());
+             int64_t idx = args.get_pos(1)->as_int();
+             if (idx < 0) idx += n;
+@@ -1955,11 +2174,11 @@ const func_builtins & value_object_t::get_filters() const {
+                 auto val_input = args.get_pos(0);
+                 value_t::stats_t::mark_used(const_cast<value&>(val_input), true);
+             }
+-            return mk_val<value_string>(args.get_pos(0)->as_string());
++            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
+         }},
+         {"safe", [](const func_args & args) -> value {
+             args.ensure_vals<value_object>();
+-            return mk_val<value_string>(args.get_pos(0)->as_string());
++            return mk_val<value_string>(args.get_pos(0)->as_string_depth(0, args.ctx.state->max_output_bytes));
+         }},
+         {"length", [](const func_args & args) -> value {
+             args.ensure_vals<value_object>();
+@@ -2055,7 +2274,10 @@ const func_builtins & value_undefined_t::get_builtins() const {
+ //////////////////////////////////
+ 
+ 
+-static value from_json(const common_json & j, bool mark_input) {
++static value from_json(const common_json & j, bool mark_input, int depth) {
++    if (depth > JINJA_RECURSIVE_LIMIT) {
++        throw std::runtime_error("from_json: maximum recursion depth exceeded");
++    }
+     if (j.is_null()) {
+         return mk_val<value_none>();
+     } else if (j.is_boolean()) {
+@@ -2073,13 +2295,13 @@ static value from_json(const common_json & j, bool mark_input) {
+     } else if (j.is_array()) {
+         auto arr = mk_val<value_array>();
+         for (const auto & item : j) {
+-            arr->push_back(from_json(item, mark_input));
++            arr->push_back(from_json(item, mark_input, depth + 1));
+         }
+         return arr;
+     } else if (j.is_object()) {
+         auto obj = mk_val<value_object>();
+         for (auto it = j.begin(); it != j.end(); ++it) {
+-            obj->insert(it.key(), from_json(it.value(), mark_input));
++            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
+         }
+         return obj;
+     } else {
+@@ -2192,49 +2414,80 @@ static void append_json_string(std::string & out, const std::string & text) {
+ }
+ 
+ // recursively convert value to JSON string
+-// TODO: avoid circular references
+-static void value_to_json_internal(std::string & out, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
++static void value_to_json_internal(std::string & out, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys, size_t max_bytes) {
++    if (curr_lvl > JINJA_RECURSIVE_LIMIT) {
++        throw std::runtime_error("tojson: maximum recursion depth exceeded");
++    }
++    auto check_growth = [&](size_t add) {
++        if (add > max_bytes || out.size() > max_bytes - add) {
++            throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
++        }
++    };
+     auto append_indent = [&](int extra) {
+         if (indent > 0) {
+-            out.append(static_cast<size_t>((curr_lvl + extra) * indent), ' ');
++            const size_t level = static_cast<size_t>(curr_lvl + extra);
++            const size_t uindent = static_cast<size_t>(indent);
++            if (level > max_bytes / uindent) {
++                throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
++            }
++            const size_t spaces = level * uindent;
++            check_growth(spaces);
++            out.append(spaces, ' ');
+         }
+     };
+     auto append_newline = [&]() {
+         if (indent >= 0) {
++            check_growth(1);
+             out.push_back('\n');
+         }
+     };
+ 
+     if (is_val<value_none>(val) || val->is_undefined()) {
++        check_growth(4);
+         out.append("null");
+     } else if (is_val<value_bool>(val)) {
+-        out.append(val->as_bool() ? "true" : "false");
++        const bool b = val->as_bool();
++        check_growth(b ? 4 : 5);
++        out.append(b ? "true" : "false");
+     } else if (is_val<value_int>(val)) {
+-        out.append(std::to_string(val->as_int()));
++        std::string s = std::to_string(val->as_int());
++        check_growth(s.size());
++        out.append(s);
+     } else if (is_val<value_float>(val)) {
+         std::ostringstream oss;
+         oss << val->as_float();
+-        out.append(oss.str());
++        std::string s = oss.str();
++        check_growth(s.size());
++        out.append(s);
+     } else if (is_val<value_string>(val)) {
+-        append_json_string(out, val->as_string().str());
++        std::string s = val->as_string().str();
++        check_growth(s.size() + 2);
++        append_json_string(out, s);
++        if (out.size() > max_bytes) {
++            throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
++        }
+     } else if (is_val<value_array>(val)) {
+         const auto & arr = val->as_array();
++        check_growth(2);
+         out.push_back('[');
+         if (!arr.empty()) {
+             append_newline();
+             for (size_t i = 0; i < arr.size(); ++i) {
+                 append_indent(1);
+-                value_to_json_internal(out, arr[i], curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
++                value_to_json_internal(out, arr[i], curr_lvl + 1, indent, item_sep, key_sep, sort_keys, max_bytes);
+                 if (i < arr.size() - 1) {
++                    check_growth(item_sep.size());
+                     out.append(item_sep);
+                 }
+                 append_newline();
+             }
+             append_indent(0);
+         }
++        check_growth(1);
+         out.push_back(']');
+     } else if (is_val<value_object>(val)) {
+         const auto & obj = val->as_ordered_object(); // IMPORTANT: need to keep exact order unless sort_keys
++        check_growth(2);
+         out.push_back('{');
+         if (!obj.empty()) {
+             append_newline();
+@@ -2250,57 +2503,73 @@ static void value_to_json_internal(std::string & out, const value & val, int cur
+             for (size_t i = 0; i < order.size(); ++i) {
+                 const auto & pair = obj[order[i]];
+                 append_indent(1);
+-                append_json_string(out, pair.first->as_string().str());
++                std::string k = pair.first->as_string().str();
++                check_growth(k.size() + 2 + key_sep.size());
++                append_json_string(out, k);
+                 out.append(key_sep);
+-                value_to_json_internal(out, pair.second, curr_lvl + 1, indent, item_sep, key_sep, sort_keys);
++                if (out.size() > max_bytes) {
++                    throw std::runtime_error("tojson: output exceeded byte limit (" + std::to_string(max_bytes) + ")");
++                }
++                value_to_json_internal(out, pair.second, curr_lvl + 1, indent, item_sep, key_sep, sort_keys, max_bytes);
+                 if (i < order.size() - 1) {
++                    check_growth(item_sep.size());
+                     out.append(item_sep);
+                 }
+                 append_newline();
+             }
+             append_indent(0);
+         }
++        check_growth(1);
+         out.push_back('}');
+     } else {
++        check_growth(4);
+         out.append("null");
+     }
+ }
+ 
+-std::string value_to_json(const value & val, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
++std::string value_to_json(const value & val, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys, size_t max_bytes) {
++    if (indent > JINJA_MAX_JSON_INDENT) {
++        throw std::runtime_error("tojson: indent exceeds maximum (" + std::to_string(JINJA_MAX_JSON_INDENT) + ")");
++    }
+     std::string out;
+     out.reserve(64);
+-    value_to_json_internal(out, val, 0, indent, item_sep, key_sep, sort_keys);
++    value_to_json_internal(out, val, 0, indent, item_sep, key_sep, sort_keys, max_bytes);
+     JJ_DEBUG("value_to_json: result=%s", out.c_str());
+     return out;
+ }
+ 
+-// TODO: avoid circular references
+-std::string value_to_string_repr(const value & val) {
++std::string value_to_string_repr(const value & val, int depth, size_t max_bytes) {
++    if (depth > JINJA_RECURSIVE_LIMIT) {
++        throw std::runtime_error("maximum recursion depth exceeded");
++    }
+     if (is_val<value_string>(val)) {
+         const std::string val_str = val->as_string().str();
+ 
+         if (val_str.find('\'') != std::string::npos) {
+-            return value_to_json(val);
++            return value_to_json(val, -1, ", ", ": ", false, max_bytes);
+         } else {
+             return "'" + val_str + "'";
+         }
+     } else {
+-        return val->as_repr();
++        return val->as_repr_depth(depth, max_bytes);
+     }
+ }
+ 
+ // stats utility
+-void value_t::stats_t::mark_used(value & val, bool deep) {
++void value_t::stats_t::mark_used(value & val, bool deep, int depth) {
++    if (!val || depth > JINJA_RECURSIVE_LIMIT) {
++        return;
++    }
+     val->stats.used = true;
+     if (deep) {
+         if (is_val<value_array>(val)) {
+             for (auto & item : val->val_arr) {
+-                mark_used(item, deep);
++                mark_used(item, deep, depth + 1);
+             }
+         } else if (is_val<value_object>(val)) {
+             for (auto & pair : val->val_obj) {
+-                mark_used(pair.first, deep);
+-                mark_used(pair.second, deep);
++                mark_used(pair.first, deep, depth + 1);
++                mark_used(pair.second, deep, depth + 1);
+             }
+         }
+     }
+diff --git a/common/jinja/value.h b/common/jinja/value.h
+index e6e64399a..02d7948ea 100644
+--- a/common/jinja/value.h
++++ b/common/jinja/value.h
+@@ -21,6 +21,9 @@ namespace jinja {
+ struct value_t;
+ using value = std::shared_ptr<value_t>;
+ 
++void drain_value_children(std::vector<value> & children) noexcept;
++void drain_value_child(value & child) noexcept;
++
+ 
+ // Helper to check the type of a value
+ template<typename T>
+@@ -136,19 +139,20 @@ struct value_t {
+             return (op_flags & flag) != 0;
+         }
+         // utility to recursively mark value and its children as used
+-        static void mark_used(value & val, bool deep = false);
++        static void mark_used(value & val, bool deep = false, int depth = 0);
+     } stats;
+ 
+     value_t() = default;
+     value_t(const value_t &) = default;
+-    virtual ~value_t() = default;
++    virtual ~value_t();
+ 
+     // Note: only for debugging and error reporting purposes
+     virtual std::string type() const { return ""; }
+ 
+     virtual int64_t as_int() const { throw_type_error("is not an int value"); }
+     virtual double as_float() const { throw_type_error("is not a float value"); }
+-    virtual string as_string() const { throw_type_error("is not a string value"); }
++    virtual string as_string() const { return as_string_depth(0, JINJA_DEFAULT_MAX_OUTPUT_BYTES); }
++    virtual string as_string_depth(int /* depth */, size_t /* max_bytes */) const { throw_type_error("is not a string value"); }
+     virtual bool as_bool() const { throw_type_error("is not a bool value"); }
+     virtual const std::vector<value> & as_array() const { throw_type_error("is not an array value"); }
+     virtual const std::vector<std::pair<value, value>> & as_ordered_object() const { throw_type_error("is not an object value"); }
+@@ -168,16 +172,20 @@ struct value_t {
+     virtual value & at(int64_t /* idx */) { throw_type_error("is not an array value"); }
+ 
+     virtual bool is_numeric() const { return false; }
+-    virtual bool is_hashable() const { return false; }
++    bool is_hashable() const { return is_hashable_depth(0); }
++    virtual bool is_hashable_depth(int /* depth */) const { return false; }
+     virtual bool is_immutable() const { return true; }
+-    virtual hasher unique_hash() const noexcept = 0;
++    hasher unique_hash() const noexcept { return unique_hash_depth(0); }
++    virtual hasher unique_hash_depth(int /* depth */) const noexcept = 0;
+     // TODO: C++20 <=> operator
+     // NOTE: We are treating == as equivalent (for normal comparisons) and != as strict nonequal (for strict (is) comparisons)
+-    virtual bool operator==(const value_t & other) const { return equivalent(other); }
++    virtual bool operator==(const value_t & other) const { return equivalent_depth(other, 0); }
+     virtual bool operator!=(const value_t & other) const { return nonequal(other); }
++    bool equivalent_at_depth(const value_t & other, int depth) const { return equivalent_depth(other, depth); }
+ 
+     // Note: only for debugging purposes
+-    virtual std::string as_repr() const { return as_string().str(); }
++    std::string as_repr() const { return as_repr_depth(0, JINJA_DEFAULT_MAX_OUTPUT_BYTES); }
++    virtual std::string as_repr_depth(int depth, size_t max_bytes) const { return as_string_depth(depth, max_bytes).str(); }
+ 
+ private:
+     [[noreturn]] void throw_type_error(const char* expected) const {
+@@ -185,7 +193,8 @@ private:
+     }
+ 
+ protected:
+-    virtual bool equivalent(const value_t &) const = 0;
++    virtual bool equivalent_depth(const value_t &, int depth) const = 0;
++    bool equivalent(const value_t & other) const { return equivalent_depth(other, 0); }
+     virtual bool nonequal(const value_t & other) const { return !equivalent(other); }
+ };
+ 
+@@ -195,10 +204,10 @@ protected:
+ 
+ const func_builtins & global_builtins();
+ 
+-std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ", bool sort_keys = false);
++std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ", bool sort_keys = false, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES);
+ 
+ // Note: only used for debugging purposes
+-std::string value_to_string_repr(const value & val);
++std::string value_to_string_repr(const value & val, int depth = 0, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES);
+ 
+ struct not_implemented_exception : public std::runtime_error {
+     not_implemented_exception(const std::string & msg) : std::runtime_error("NotImplemented: " + msg) {}
+@@ -233,27 +242,27 @@ struct value_int_t : public value_t {
+     value_int_t(int64_t v) {
+         val_int = v;
+         val_flt = static_cast<double>(v);
+-        if (static_cast<int64_t>(val_flt) != v) {
++        if (val_flt >= 9223372036854775808.0 || val_flt < -9223372036854775808.0 || static_cast<int64_t>(val_flt) != v) {
+             val_flt = v < 0 ? -INFINITY : INFINITY;
+         }
+     }
+     virtual std::string type() const override { return "Integer"; }
+     virtual int64_t as_int() const override { return val_int; }
+     virtual double as_float() const override { return val_flt; }
+-    virtual string as_string() const override { return std::to_string(val_int); }
++    virtual string as_string_depth(int, size_t) const override { return std::to_string(val_int); }
+     virtual bool as_bool() const override {
+         return val_int != 0;
+     }
+     virtual const func_builtins & get_builtins() const override;
+     virtual bool is_numeric() const override { return true; }
+-    virtual bool is_hashable() const override { return true; }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual bool is_hashable_depth(int) const override { return true; }
++    virtual hasher unique_hash_depth(int) const noexcept override {
+         return hasher(typeid(*this))
+             .update(&val_int, sizeof(val_int))
+             .update(&val_flt, sizeof(val_flt));
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+     }
+     virtual bool nonequal(const value_t & other) const override {
+@@ -266,15 +275,15 @@ using value_int = std::shared_ptr<value_int_t>;
+ struct value_float_t : public value_t {
+     value_float_t(double v) {
+         val_flt = v;
+-        val_int = std::isfinite(v) ? static_cast<int64_t>(v) : 0;
++        val_int = (std::isfinite(v) && v >= -9223372036854775808.0 && v < 9223372036854775808.0) ? static_cast<int64_t>(v) : 0;
+     }
+     virtual std::string type() const override { return "Float"; }
+     virtual double as_float() const override { return val_flt; }
+     virtual int64_t as_int() const override { return val_int; }
+-    virtual string as_string() const override {
++    virtual string as_string_depth(int, size_t) const override {
+         std::string out = std::to_string(val_flt);
+         out.erase(out.find_last_not_of('0') + 1, std::string::npos); // remove trailing zeros
+-        if (out.back() == '.') out.push_back('0'); // leave one zero if no decimals
++        if (!out.empty() && out.back() == '.') out.push_back('0'); // leave one zero if no decimals
+         return out;
+     }
+     virtual bool as_bool() const override {
+@@ -282,8 +291,8 @@ struct value_float_t : public value_t {
+     }
+     virtual const func_builtins & get_builtins() const override;
+     virtual bool is_numeric() const override { return true; }
+-    virtual bool is_hashable() const override { return true; }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual bool is_hashable_depth(int) const override { return true; }
++    virtual hasher unique_hash_depth(int) const noexcept override {
+         if (static_cast<double>(val_int) == val_flt) {
+             return hasher(typeid(value_int_t))
+                 .update(&val_int, sizeof(val_int))
+@@ -295,7 +304,7 @@ struct value_float_t : public value_t {
+         }
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+     }
+     virtual bool nonequal(const value_t & other) const override {
+@@ -310,8 +319,8 @@ struct value_string_t : public value_t {
+     value_string_t(const std::string & v) { val_str = string(v); }
+     value_string_t(const string & v) { val_str = v; }
+     virtual std::string type() const override { return "String"; }
+-    virtual string as_string() const override { return val_str; }
+-    virtual std::string as_repr() const override {
++    virtual string as_string_depth(int, size_t) const override { return val_str; }
++    virtual std::string as_repr_depth(int, size_t) const override {
+         std::ostringstream ss;
+         for (const auto & part : val_str.parts) {
+             ss << (part.is_input ? "INPUT: " : "TMPL:  ") << part.val << "\n";
+@@ -322,8 +331,8 @@ struct value_string_t : public value_t {
+         return val_str.length() > 0;
+     }
+     virtual const func_builtins & get_builtins() const override;
+-    virtual bool is_hashable() const override { return true; }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual bool is_hashable_depth(int) const override { return true; }
++    virtual hasher unique_hash_depth(int) const noexcept override {
+         const auto type_hash = typeid(*this).hash_code();
+         auto hash = hasher();
+         hash.update(&type_hash, sizeof(type_hash));
+@@ -334,7 +343,7 @@ struct value_string_t : public value_t {
+         val_str.mark_input();
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         return typeid(*this) == typeid(other) && val_str.equals(other.val_str);
+     }
+ };
+@@ -349,17 +358,17 @@ struct value_bool_t : public value_t {
+     virtual std::string type() const override { return "Boolean"; }
+     virtual int64_t as_int() const override { return val_int; }
+     virtual bool as_bool() const override { return val_int; }
+-    virtual string as_string() const override { return std::string(val_int ? "True" : "False"); }
++    virtual string as_string_depth(int, size_t) const override { return std::string(val_int ? "True" : "False"); }
+     virtual const func_builtins & get_builtins() const override;
+     virtual bool is_numeric() const override { return true; }
+-    virtual bool is_hashable() const override { return true; }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual bool is_hashable_depth(int) const override { return true; }
++    virtual hasher unique_hash_depth(int) const noexcept override {
+         return hasher(typeid(value_int_t))
+             .update(&val_int, sizeof(val_int))
+             .update(&val_flt, sizeof(val_flt));
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+     }
+     virtual bool nonequal(const value_t & other) const override {
+@@ -415,20 +424,26 @@ struct value_array_t : public value_t {
+     virtual std::string type() const override { return "Array"; }
+     virtual bool is_immutable() const override { return false; }
+     virtual const std::vector<value> & as_array() const override { return val_arr; }
+-    virtual string as_string() const override {
++    virtual string as_string_depth(int depth, size_t max_bytes) const override {
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            throw std::runtime_error("maximum recursion depth exceeded");
++        }
+         const bool immutable = is_immutable();
+-        std::ostringstream ss;
+-        ss << (immutable ? "(" : "[");
++        std::string out;
++        out.push_back(immutable ? '(' : '[');
+         for (size_t i = 0; i < val_arr.size(); i++) {
+-            if (i > 0) ss << ", ";
++            if (i > 0) out += ", ";
+             value val = val_arr.at(i);
+-            ss << value_to_string_repr(val);
++            out += value_to_string_repr(val, depth + 1, max_bytes);
++            if (out.size() > max_bytes) {
++                throw std::runtime_error("string conversion exceeded byte limit");
++            }
+         }
+         if (immutable && val_arr.size() == 1) {
+-            ss << ",";
++            out.push_back(',');
+         }
+-        ss << (immutable ? ")" : "]");
+-        return ss.str();
++        out.push_back(immutable ? ')' : ']');
++        return out;
+     }
+     virtual bool as_bool() const override {
+         return !val_arr.empty();
+@@ -452,27 +467,44 @@ struct value_array_t : public value_t {
+         return val_arr[index];
+     }
+     virtual const func_builtins & get_builtins() const override;
+-    virtual bool is_hashable() const override {
+-        if (std::all_of(val_arr.begin(), val_arr.end(), [&](auto & val) -> bool {
+-            return val->is_immutable() && val->is_hashable();
+-        })) {
+-            return true;
++    virtual bool is_hashable_depth(int depth) const override {
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            return false;
+         }
+-        return false;
++        return std::all_of(val_arr.begin(), val_arr.end(), [&](const auto & val) -> bool {
++            return val->is_immutable() && val->is_hashable_depth(depth + 1);
++        });
+     }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual hasher unique_hash_depth(int depth) const noexcept override {
+         auto hash = hasher(typeid(*this));
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            return hash;
++        }
+         for (const auto & val : val_arr) {
+             // must use digest to prevent problems from "concatenation" property of hasher
+             // for ex. hash of [ "ab", "c" ] should be different from [ "a", "bc" ]
+-            const size_t val_hash = val->unique_hash().digest();
++            const size_t val_hash = val->unique_hash_depth(depth + 1).digest();
+             hash.update(&val_hash, sizeof(size_t));
+         }
+         return hash;
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
+-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() && std::equal(val_arr.begin(), val_arr.end(), other.val_arr.begin(), other.val_arr.end(), value_equivalence());
++    virtual bool equivalent_depth(const value_t & other, int depth) const override {
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            throw std::runtime_error("maximum recursion depth exceeded");
++        }
++        if (typeid(*this) != typeid(other) || val_arr.size() != other.val_arr.size()) {
++            return false;
++        }
++        if (!is_hashable_depth(depth) || !other.is_hashable_depth(depth)) {
++            return false;
++        }
++        for (size_t i = 0; i < val_arr.size(); ++i) {
++            if (!val_arr[i]->equivalent_at_depth(*other.val_arr[i], depth + 1)) {
++                return false;
++            }
++        }
++        return true;
+     }
+ };
+ using value_array = std::shared_ptr<value_array_t>;
+@@ -518,22 +550,42 @@ struct value_object_t : public value_t {
+             insert(pair.first, pair.second);
+         }
+     }
++    ~value_object_t() override {
++        if (!val_obj.empty() || !unordered.empty()) {
++            std::vector<value> children;
++            children.reserve(val_obj.size() * 2);
++            for (auto & pair : val_obj) {
++                if (pair.first) children.push_back(std::move(pair.first));
++                if (pair.second) children.push_back(std::move(pair.second));
++            }
++            val_obj.clear();
++            unordered.clear();
++            drain_value_children(children);
++        }
++    }
+     void insert(const std::string & key, const value & val) {
+         insert(mk_val<value_string>(key), val);
+     }
+     virtual std::string type() const override { return "Object"; }
+     virtual bool is_immutable() const override { return false; }
+     virtual const std::vector<std::pair<value, value>> & as_ordered_object() const override { return val_obj; }
+-    virtual string as_string() const override {
+-        std::ostringstream ss;
+-        ss << "{";
++    virtual string as_string_depth(int depth, size_t max_bytes) const override {
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            throw std::runtime_error("maximum recursion depth exceeded");
++        }
++        std::string out = "{";
+         for (size_t i = 0; i < val_obj.size(); i++) {
+-            if (i > 0) ss << ", ";
++            if (i > 0) out += ", ";
+             auto & [key, val] = val_obj.at(i);
+-            ss << value_to_string_repr(key) << ": " << value_to_string_repr(val);
++            out += value_to_string_repr(key, depth + 1, max_bytes);
++            out += ": ";
++            out += value_to_string_repr(val, depth + 1, max_bytes);
++            if (out.size() > max_bytes) {
++                throw std::runtime_error("string conversion exceeded byte limit");
++            }
+         }
+-        ss << "}";
+-        return ss.str();
++        out.push_back('}');
++        return out;
+     }
+     virtual bool as_bool() const override {
+         return !unordered.empty();
+@@ -626,30 +678,48 @@ struct value_object_t : public value_t {
+     }
+     virtual const func_builtins & get_builtins() const override;
+     virtual const func_builtins & get_filters() const override;
+-    virtual bool is_hashable() const override {
+-        if (std::all_of(val_obj.begin(), val_obj.end(), [&](auto & pair) -> bool {
+-            const auto & val = pair.second;
+-            return val->is_immutable() && val->is_hashable();
+-        })) {
+-            return true;
++    virtual bool is_hashable_depth(int depth) const override {
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            return false;
+         }
+-        return false;
++        return std::all_of(val_obj.begin(), val_obj.end(), [&](const auto & pair) -> bool {
++            const auto & val = pair.second;
++            return val->is_immutable() && val->is_hashable_depth(depth + 1);
++        });
+     }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual hasher unique_hash_depth(int depth) const noexcept override {
+         auto hash = hasher(typeid(*this));
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            return hash;
++        }
+         for (const auto & [key, val] : val_obj) {
+             // must use digest to prevent problems from "concatenation" property of hasher
+             // for ex. hash of key="ab", value="c" should be different from key="a", value="bc"
+-            const size_t key_hash = key->unique_hash().digest();
+-            const size_t val_hash = val->unique_hash().digest();
++            const size_t key_hash = key->unique_hash_depth(depth + 1).digest();
++            const size_t val_hash = val->unique_hash_depth(depth + 1).digest();
+             hash.update(&key_hash, sizeof(key_hash));
+             hash.update(&val_hash, sizeof(val_hash));
+         }
+         return hash;
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
+-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() && std::equal(val_obj.begin(), val_obj.end(), other.val_obj.begin(), other.val_obj.end(), value_equivalence());
++    virtual bool equivalent_depth(const value_t & other, int depth) const override {
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            throw std::runtime_error("maximum recursion depth exceeded");
++        }
++        if (typeid(*this) != typeid(other) || val_obj.size() != other.val_obj.size()) {
++            return false;
++        }
++        if (!is_hashable_depth(depth) || !other.is_hashable_depth(depth)) {
++            return false;
++        }
++        for (size_t i = 0; i < val_obj.size(); ++i) {
++            if (!val_obj[i].first->equivalent_at_depth(*other.val_obj[i].first, depth + 1) ||
++                !val_obj[i].second->equivalent_at_depth(*other.val_obj[i].second, depth + 1)) {
++                return false;
++            }
++        }
++        return true;
+     }
+ };
+ using value_object = std::shared_ptr<value_object_t>;
+@@ -662,15 +732,15 @@ struct value_none_t : public value_t {
+     virtual std::string type() const override { return "None"; }
+     virtual bool is_none() const override { return true; }
+     virtual bool as_bool() const override { return false; }
+-    virtual string as_string() const override { return string(type()); }
+-    virtual std::string as_repr() const override { return type(); }
++    virtual string as_string_depth(int, size_t) const override { return string(type()); }
++    virtual std::string as_repr_depth(int, size_t) const override { return type(); }
+     virtual const func_builtins & get_builtins() const override;
+-    virtual bool is_hashable() const override { return true; }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual bool is_hashable_depth(int) const override { return true; }
++    virtual hasher unique_hash_depth(int) const noexcept override {
+         return hasher(typeid(*this));
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         return typeid(*this) == typeid(other);
+     }
+ };
+@@ -682,13 +752,13 @@ struct value_undefined_t : public value_t {
+     virtual std::string type() const override { return hint.empty() ? "Undefined" : "Undefined (hint: '" + hint + "')"; }
+     virtual bool is_undefined() const override { return true; }
+     virtual bool as_bool() const override { return false; }
+-    virtual std::string as_repr() const override { return type(); }
++    virtual std::string as_repr_depth(int, size_t) const override { return type(); }
+     virtual const func_builtins & get_builtins() const override;
+-    virtual hasher unique_hash() const noexcept override {
++    virtual hasher unique_hash_depth(int) const noexcept override {
+         return hasher(typeid(*this));
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         return is_undefined() == other.is_undefined();
+     }
+ };
+@@ -762,6 +832,9 @@ struct value_func_t : public value_t {
+     value_func_t(const std::string & name, const func_handler & func, const value & arg_this) : name(name), arg0(arg_this) {
+         val_func = func;
+     }
++    ~value_func_t() override {
++        drain_value_child(arg0);
++    }
+     virtual value invoke(const func_args & args) const override {
+         func_args new_args(args); // copy
+         new_args.func_name = name;
+@@ -771,16 +844,21 @@ struct value_func_t : public value_t {
+         return val_func(new_args);
+     }
+     virtual std::string type() const override { return "Function"; }
+-    virtual std::string as_repr() const override { return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr() : "") + ")"; }
+-    virtual bool is_hashable() const override { return false; }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual std::string as_repr_depth(int depth, size_t max_bytes) const override {
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            throw std::runtime_error("maximum recursion depth exceeded");
++        }
++        return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr_depth(depth + 1, max_bytes) : "") + ")";
++    }
++    virtual bool is_hashable_depth(int) const override { return false; }
++    virtual hasher unique_hash_depth(int) const noexcept override {
+         // Note: this is unused for now, we don't support function as object keys
+         // use function pointer as unique identifier
+         const auto target = val_func.target<func_hptr>();
+         return hasher(typeid(*this)).update(&target, sizeof(target));
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         // Note: this is unused for now, we don't support function as object keys
+         // compare function pointers
+         // (val_func == other.val_func does not work as std::function::operator== is only used for nullptr check)
+@@ -796,18 +874,24 @@ struct value_kwarg_t : public value_t {
+     std::string key;
+     value val;
+     value_kwarg_t(const std::string & k, const value & v) : key(k), val(v) {}
++    ~value_kwarg_t() override {
++        drain_value_child(val);
++    }
+     virtual std::string type() const override { return "KwArg"; }
+-    virtual std::string as_repr() const override { return type(); }
+-    virtual bool is_hashable() const override { return true; }
+-    virtual hasher unique_hash() const noexcept override {
++    virtual std::string as_repr_depth(int, size_t) const override { return type(); }
++    virtual bool is_hashable_depth(int) const override { return true; }
++    virtual hasher unique_hash_depth(int depth) const noexcept override {
+         const auto type_hash = typeid(*this).hash_code();
+-        auto hash = val->unique_hash();
++        if (depth > JINJA_RECURSIVE_LIMIT) {
++            return hasher(typeid(*this));
++        }
++        auto hash = val->unique_hash_depth(depth + 1);
+         hash.update(&type_hash, sizeof(type_hash))
+             .update(key.data(), key.size());
+         return hash;
+     }
+ protected:
+-    virtual bool equivalent(const value_t & other) const override {
++    virtual bool equivalent_depth(const value_t & other, int) const override {
+         const value_kwarg_t & other_val = static_cast<const value_kwarg_t &>(other);
+         return typeid(*this) == typeid(other) && key == other_val.key && val == other_val.val;
+     }

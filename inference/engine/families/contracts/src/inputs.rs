@@ -3,27 +3,53 @@
 use crate::{ModelDefinition, VisionPositions};
 use magnitude_artifacts::{
     media::{DType, PreparedMedia, PreparedTensor},
-    InputLayout, TokenId,
+    InputLayout, PromptCoordinates, TokenId,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, error, fmt};
+use std::{collections::BTreeMap, error, fmt, ops::Range};
 
 /// Tokenized host input before a model family assigns numerical coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenPlan {
     tokens: Vec<TokenId>,
     layout: InputLayout,
+    /// Ordered, disjoint, non-empty token index ranges in `tokens` that
+    /// correspond to real attached media placements. Empty for text-only or
+    /// already-expanded plans.
+    media_slots: Vec<Range<usize>>,
 }
 
 impl TokenPlan {
     pub fn new(tokens: Vec<TokenId>, layout: InputLayout) -> Result<Self, InputPreparationError> {
+        Self::with_media_slots(tokens, layout, Vec::new())
+    }
+
+    pub fn with_media_slots(
+        tokens: Vec<TokenId>,
+        layout: InputLayout,
+        media_slots: Vec<Range<usize>>,
+    ) -> Result<Self, InputPreparationError> {
         if tokens.iter().any(|token| token.0 > i32::MAX as u32) {
             return Err(InputPreparationError::TokenDomain);
         }
         if layout.count() != tokens.len() {
             return Err(InputPreparationError::InputAlignment);
         }
-        Ok(Self { tokens, layout })
+        if !media_slots.is_empty() && !layout.spans().is_empty() {
+            return Err(InputPreparationError::InputAlignment);
+        }
+        let mut prev_end = 0usize;
+        for slot in &media_slots {
+            if slot.start >= slot.end || slot.end > tokens.len() || slot.start < prev_end {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            prev_end = slot.end;
+        }
+        Ok(Self {
+            tokens,
+            layout,
+            media_slots,
+        })
     }
 
     pub fn tokens(&self) -> &[TokenId] {
@@ -34,8 +60,12 @@ impl TokenPlan {
         &self.layout
     }
 
-    pub fn into_parts(self) -> (Vec<TokenId>, InputLayout) {
-        (self.tokens, self.layout)
+    pub fn media_slots(&self) -> &[Range<usize>] {
+        &self.media_slots
+    }
+
+    pub fn into_parts(self) -> (Vec<TokenId>, InputLayout, Vec<Range<usize>>) {
+        (self.tokens, self.layout, self.media_slots)
     }
 }
 
@@ -230,6 +260,7 @@ pub struct PreparedModelInput {
     layout: InputLayout,
     coordinates: Vec<[i32; 3]>,
     continuation: usize,
+    source_boundaries: Vec<usize>,
     vision: BTreeMap<String, PreparedVisionInput>,
 }
 
@@ -241,8 +272,9 @@ impl PreparedModelInput {
         plan: TokenPlan,
         coordinates: Vec<[i32; 3]>,
     ) -> Result<Self, InputPreparationError> {
-        let (tokens, layout) = plan.into_parts();
+        let (tokens, layout, media_slots) = plan.into_parts();
         if !layout.spans().is_empty()
+            || !media_slots.is_empty()
             || coordinates.len() != tokens.len()
             || tokens.len() > i32::MAX as usize
             || coordinates
@@ -252,11 +284,13 @@ impl PreparedModelInput {
             return Err(InputPreparationError::InputAlignment);
         }
         let continuation = tokens.len();
+        let source_boundaries = (0..=tokens.len()).collect();
         Ok(Self {
             tokens,
             layout,
             coordinates,
             continuation,
+            source_boundaries,
             vision: BTreeMap::new(),
         })
     }
@@ -270,6 +304,7 @@ impl PreparedModelInput {
             layout: InputLayout::new(0, Vec::new()).expect("an empty layout is valid"),
             coordinates: Vec::new(),
             continuation: 0,
+            source_boundaries: vec![0],
             vision: BTreeMap::new(),
         }
     }
@@ -279,15 +314,30 @@ impl PreparedModelInput {
         tokens: TokenPlan,
         coordinates: Vec<[i32; 3]>,
         continuation: usize,
+        source_boundaries: Vec<usize>,
         vision: BTreeMap<String, PreparedVisionInput>,
     ) -> Result<Self, InputPreparationError> {
-        let (tokens, layout) = tokens.into_parts();
+        let (tokens, layout, media_slots) = tokens.into_parts();
+        if !media_slots.is_empty() {
+            return Err(InputPreparationError::InputAlignment);
+        }
+        if tokens
+            .iter()
+            .any(|token| u64::from(token.0) >= definition.decoder.vocabulary)
+        {
+            return Err(InputPreparationError::TokenDomain);
+        }
         let spans = layout.spans();
         if coordinates.len() != tokens.len()
             || continuation > i32::MAX as usize
             || coordinates
                 .iter()
                 .any(|axes| axes.iter().any(|coordinate| *coordinate < 0))
+            || source_boundaries.first() != Some(&0)
+            || source_boundaries.last() != Some(&tokens.len())
+            || source_boundaries
+                .windows(2)
+                .any(|pair| pair[0] > pair[1])
             || spans.iter().any(|span| !vision.contains_key(&span.identity))
             || vision
                 .keys()
@@ -317,6 +367,7 @@ impl PreparedModelInput {
             layout,
             coordinates,
             continuation,
+            source_boundaries,
             vision,
         })
     }
@@ -337,22 +388,26 @@ impl PreparedModelInput {
         self.continuation
     }
 
+    /// The numerical prompt coordinates and continuation origin owned by this
+    /// prepared input, for prefix identity and cache matching.
+    pub fn prompt_coordinates(&self) -> PromptCoordinates {
+        PromptCoordinates::new(self.coordinates.clone(), self.continuation)
+            .expect("prepared input coordinates are validated at construction")
+    }
+
     /// The distinct images, keyed by the identity their spans name.
     pub fn vision(&self) -> &BTreeMap<String, PreparedVisionInput> {
         &self.vision
     }
 
-    /// The input row at prompt token position `position`: prompt tokens
-    /// are rows in order, except that each span's placeholder token expands
-    /// to the span's rows (see [`ModelInputAdapter`]).
-    pub fn prompt_position_row(&self, position: usize) -> usize {
-        self.layout.spans().iter().fold(position, |row, span| {
-            if row > span.start {
-                row + (span.end - span.start) - 1
-            } else {
-                row
-            }
-        })
+    /// The prepared row index at source prompt token boundary `position`,
+    /// recorded directly by the expanding [`ModelInputAdapter`].
+    pub fn prompt_position_row(&self, position: usize) -> Option<usize> {
+        self.source_boundaries.get(position).copied()
+    }
+
+    pub fn source_boundaries(&self) -> &[usize] {
+        &self.source_boundaries
     }
 
     /// Re-establish every construction invariant against `definition`. A
@@ -387,6 +442,7 @@ impl PreparedModelInput {
             TokenPlan::new(self.tokens, self.layout)?,
             self.coordinates,
             self.continuation,
+            self.source_boundaries,
             vision,
         )
     }

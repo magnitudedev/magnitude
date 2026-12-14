@@ -1,6 +1,14 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"
+    )
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -12,29 +20,30 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{future::BoxFuture, stream::BoxStream};
 use magnitude_service_contracts::bootstrap_protocol::{
-    IcnBinaryIdentity, IcnInstallationDeclaration, IcnParentCommand, IcnParentCommandType,
-    IcnStartupRecord, IcnStartupRecordType,
+    API_VERSION, IcnBinaryIdentity, IcnInstallationDeclaration, IcnParentCommand,
+    IcnParentCommandType, IcnStartupRecord, IcnStartupRecordType,
 };
 use magnitude_service_contracts::models::{
     CandidateInspection, CandidateInspectionEvent, CandidateInspectionProgress,
-    CandidateInspectionProgressSink, CandidateInspectionRequest, CatalogComponent,
-    CatalogInstallationAdmission, CatalogInstallationOperation, CatalogInstallationOperationId,
-    CatalogInstallationRemoval, CatalogInstallations, CatalogInstallationsResponse, CatalogModel,
-    CatalogModelState, CatalogModels, CatalogModelsResponse, CustomModel, CustomModelOrigin,
-    CustomModelState, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning,
-    EffectiveModel, FoundSource, LocalModelRemoval, LocalModels, LocalModelsConfiguration,
+    CandidateInspectionProgressSink, CandidateInspectionRequest, ContextAttachment,
+    ContextCandidatesRequest, ContextCandidatesResponse, ContextChoice, ContextDrafterEffect,
+    ContextRungPreview, DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterPruning,
+    DrafterWithheldReason, ExploreCatalog, ExploreResponse, FoundSource, LocalModel,
+    LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration,
     LocalModelsResponse, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
     ModelAssessmentSubject, ModelAssessments, ModelAssessmentsSnapshot, ModelCandidate,
     ModelCandidates, ModelCapabilities, ModelDownload, ModelDownloadId, ModelDownloads,
     ModelDownloadsResponse, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
-    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ParsedModelId,
-    StartModelDownloadRequest, StartModelDownloadResponse,
+    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelMeshPlacement, ParsedModelId,
+    StartModelDownloadRequest, StartModelDownloadResponse, TightFitContext,
 };
 use magnitude_service_contracts::{
-    ExecutionBackend, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
-    HuggingFaceModelCatalog,
-    HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults, HuggingFaceRepositoryRequest,
-    HuggingFaceRepositorySnapshot, InventoryError,
+    DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
+    HardwareInterconnect, HardwareMemoryLimits, HardwareMemoryLimitsController, HardwareProvider,
+    HardwareSnapshot, HardwareStoreMemoryLimit, HuggingFaceCredential, HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
+    HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
+    HuggingFaceRepositorySnapshot, InventoryError, ModelIdleTimeout, ModelIdleTimeoutController,
+    ModelStoreController, ModelStoreLocation, SetHardwareDevicesRequest, SetModelStoreRequest,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::extensions::Extensions;
@@ -57,12 +66,12 @@ use magnitude_serving::chat::{
     AllowedToolsType, ApplyTemplateRequest, ApplyTemplateResponse, ChatCompletionChoice,
     ChatCompletionChunk, ChatCompletionMessage, ChatCompletionRequest, ChatCompletionResponse,
     ChatCompletionStreamEvent, ChatContentPartRequest, ChatContentRequest, ChatMessageRequest,
-    ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta, ChunkFunctionDelta,
-    ChunkToolCall, CompletionFunctionCall, CompletionToolCall, FunctionDefinitionRequest,
-    FunctionNameRequest, FunctionToolChoiceRequest, FunctionType, GrammarTriggerResponse,
-    ImageUrlRequest, JsonSchemaRequest, NamedFunctionCallRequest, ReasoningEffortRequest,
-    ResponseFormatRequest, StopRequest, StreamOptions, Timings, ToolChoiceModeRequest,
-    ToolChoiceRequest, Usage,
+    ChatReasoningRequest, ChatToolCallRequest, ChatToolRequest, ChunkChoice, ChunkDelta,
+    ChunkFunctionDelta, ChunkToolCall, CompletionFunctionCall, CompletionToolCall,
+    FunctionDefinitionRequest, FunctionNameRequest, FunctionToolChoiceRequest, FunctionType,
+    GrammarTriggerResponse, ImageUrlRequest, JsonSchemaRequest, NamedFunctionCallRequest,
+    ReasoningEffortRequest, ResponseFormatRequest, StopRequest, StreamOptions, Timings,
+    ToolChoiceModeRequest, ToolChoiceRequest, Usage,
 };
 use magnitude_serving::properties::{
     DefaultGenerationSettings, Modalities, PropsResponse, TemplateCapabilitiesResponse,
@@ -75,19 +84,21 @@ static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct AppState {
-    catalog_models: Option<Arc<dyn CatalogModels>>,
+    explore: Option<Arc<dyn ExploreCatalog>>,
     local_models: Option<Arc<dyn LocalModels>>,
-    catalog_installations: Option<Arc<dyn CatalogInstallations>>,
     model_assessments: Option<Arc<dyn ModelAssessments>>,
     model_downloads: Option<Arc<dyn ModelDownloads>>,
     model_candidates: Option<Arc<dyn ModelCandidates>>,
     hardware: Option<Arc<dyn HardwareProvider>>,
+    hardware_devices: Option<Arc<dyn HardwareDeviceController>>,
+    hardware_memory_limits: Option<Arc<dyn HardwareMemoryLimitsController>>,
+    model_store: Option<Arc<dyn ModelStoreController>>,
+    model_idle_timeout: Option<Arc<dyn ModelIdleTimeoutController>>,
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
     model_controller: Option<Arc<dyn ModelInstanceController>>,
     identity: ServerIdentity,
     authorization: Option<Arc<str>>,
-    resource_revision: Arc<AtomicU64>,
-    resource_changes: tokio::sync::broadcast::Sender<InferenceResourceInvalidation>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -142,10 +153,8 @@ pub struct EnsureModelInstanceRequest {
 #[serde(rename_all = "kebab-case")]
 pub enum InferenceResourceTopic {
     Hardware,
-    Catalog,
     LocalModels,
     ModelAssessments,
-    CatalogInstallations,
     Downloads,
     Instances,
 }
@@ -154,10 +163,8 @@ impl InferenceResourceTopic {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Hardware => "hardware",
-            Self::Catalog => "catalog",
             Self::LocalModels => "local-models",
             Self::ModelAssessments => "model-assessments",
-            Self::CatalogInstallations => "catalog-installations",
             Self::Downloads => "downloads",
             Self::Instances => "instances",
         }
@@ -166,10 +173,8 @@ impl InferenceResourceTopic {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "hardware" => Some(Self::Hardware),
-            "catalog" => Some(Self::Catalog),
             "local-models" => Some(Self::LocalModels),
             "model-assessments" => Some(Self::ModelAssessments),
-            "catalog-installations" => Some(Self::CatalogInstallations),
             "downloads" => Some(Self::Downloads),
             "instances" => Some(Self::Instances),
             _ => None,
@@ -199,7 +204,7 @@ impl Default for ServerIdentity {
     fn default() -> Self {
         Self {
             instance_id: "embedded".to_owned(),
-            api_version: 1,
+            api_version: API_VERSION,
             native_build: "unknown".to_owned(),
         }
     }
@@ -208,33 +213,32 @@ impl Default for ServerIdentity {
 impl AppState {
     /// Management state with no domain configured; the `with_*` builders configure each.
     pub fn new() -> Self {
-        let (resource_changes, _) = tokio::sync::broadcast::channel(64);
         Self {
-            catalog_models: None,
+            explore: None,
             local_models: None,
-            catalog_installations: None,
             model_assessments: None,
             model_downloads: None,
             model_candidates: None,
             hardware: None,
+            hardware_devices: None,
+            hardware_memory_limits: None,
+            model_store: None,
+            model_idle_timeout: None,
             hugging_face_catalog: None,
             model_controller: None,
             identity: ServerIdentity::default(),
             authorization: None,
-            resource_revision: Arc::new(AtomicU64::new(0)),
-            resource_changes,
+            shutdown: None,
         }
     }
 
     pub fn with_model_domains(
         mut self,
-        catalog_models: Arc<dyn CatalogModels>,
+        explore: Arc<dyn ExploreCatalog>,
         local_models: Arc<dyn LocalModels>,
-        catalog_installations: Arc<dyn CatalogInstallations>,
     ) -> Self {
-        self.catalog_models = Some(catalog_models);
+        self.explore = Some(explore);
         self.local_models = Some(local_models);
-        self.catalog_installations = Some(catalog_installations);
         self
     }
 
@@ -258,6 +262,35 @@ impl AppState {
         self
     }
 
+    pub fn with_hardware_devices(
+        mut self,
+        hardware_devices: Arc<dyn HardwareDeviceController>,
+    ) -> Self {
+        self.hardware_devices = Some(hardware_devices);
+        self
+    }
+
+    pub fn with_hardware_memory_limits(
+        mut self,
+        hardware_memory_limits: Arc<dyn HardwareMemoryLimitsController>,
+    ) -> Self {
+        self.hardware_memory_limits = Some(hardware_memory_limits);
+        self
+    }
+
+    pub fn with_model_store(mut self, model_store: Arc<dyn ModelStoreController>) -> Self {
+        self.model_store = Some(model_store);
+        self
+    }
+
+    pub fn with_model_idle_timeout(
+        mut self,
+        model_idle_timeout: Arc<dyn ModelIdleTimeoutController>,
+    ) -> Self {
+        self.model_idle_timeout = Some(model_idle_timeout);
+        self
+    }
+
     pub fn with_hugging_face_catalog(mut self, catalog: Arc<dyn HuggingFaceModelCatalog>) -> Self {
         self.hugging_face_catalog = Some(catalog);
         self
@@ -277,17 +310,9 @@ impl AppState {
         self.authorization = Some(capability.into());
         self
     }
-
-    fn invalidate_resources(&self, topics: impl IntoIterator<Item = InferenceResourceTopic>) {
-        for topic in topics {
-            let revision = self
-                .resource_revision
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            let _ = self
-                .resource_changes
-                .send(InferenceResourceInvalidation { topic, revision });
-        }
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 }
 
@@ -296,33 +321,23 @@ impl AppState {
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
     let mut protected = Router::new()
         .route("/api/v1/hardware", get(hardware))
-        .route("/api/v1/catalog/models", get(catalog_models))
-        .route("/api/v1/catalog/models/{model_id}", get(catalog_model))
         .route(
-            "/api/v1/catalog/models/{model_id}/install",
-            post(install_catalog_model),
+            "/api/v1/hardware/devices",
+            get(get_hardware_devices).put(set_hardware_devices),
         )
         .route(
-            "/api/v1/catalog/models/{model_id}/components/{component}/install",
-            post(install_catalog_component),
+            "/api/v1/hardware/memory-limits",
+            get(get_hardware_memory_limits).put(set_hardware_memory_limits),
         )
         .route(
-            "/api/v1/catalog/models/{model_id}/installation",
-            axum::routing::delete(remove_catalog_model_installation),
-        )
-        .route("/api/v1/catalog/installations", get(catalog_installations))
-        .route(
-            "/api/v1/catalog/installations/{operation_id}",
-            get(catalog_installation),
+            "/api/v1/model-store",
+            get(get_model_store).put(set_model_store),
         )
         .route(
-            "/api/v1/catalog/installations/{operation_id}/cancel",
-            post(cancel_catalog_installation),
+            "/api/v1/residency/idle-timeout",
+            get(get_model_idle_timeout).put(set_model_idle_timeout),
         )
-        .route(
-            "/api/v1/catalog/installations/{operation_id}/acknowledge-failure",
-            post(acknowledge_catalog_installation_failure),
-        )
+        .route("/api/v1/explore", get(get_explore))
         .route(
             "/api/v1/local-models/configuration",
             get(local_models_configuration).put(configure_local_models),
@@ -343,6 +358,7 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
             post(stream_model_candidate_inspection),
         )
         .route("/api/v1/candidates/drafters", post(drafter_candidates))
+        .route("/api/v1/candidates/contexts", post(context_candidates))
         .route("/api/v1/model-assessments", get(model_assessments))
         .route(
             "/api/v1/model-assessments/candidates",
@@ -377,6 +393,10 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         .route(
             "/api/v1/sources/hugging-face/search",
             post(search_hugging_face_models),
+        )
+        .route(
+            "/api/v1/sources/hugging-face/check",
+            post(check_hugging_face_repository),
         )
         .route(
             "/api/v1/sources/hugging-face/resolve",
@@ -420,14 +440,57 @@ async fn authorize(State(capability): State<Arc<str>>, request: Request, next: N
     if matches {
         next.run(request).await
     } else {
-        StatusCode::UNAUTHORIZED.into_response()
+        (
+            StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Bearer realm=\"magnitude\"")],
+        )
+            .into_response()
     }
 }
 
-async fn serve_openapi() -> Result<Json<OpenApiDocument>, ApiError> {
-    openapi()
-        .map(Json)
-        .map_err(|error| ApiError::server(format!("OpenAPI export failed: {error}")))
+async fn serve_openapi() -> Result<Response, ApiError> {
+    static JSON: OnceLock<String> = OnceLock::new();
+    let body: &'static str = if let Some(cached) = JSON.get() {
+        cached.as_str()
+    } else {
+        let document = openapi()
+            .map_err(|error| ApiError::server(format!("OpenAPI export failed: {error}")))?;
+        let serialized = serde_json::to_string(&document)
+            .map_err(|error| ApiError::server(format!("OpenAPI export failed: {error}")))?;
+        JSON.get_or_init(|| serialized).as_str()
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response())
+}
+
+async fn shutdown_triggered(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match shutdown {
+        Some(receiver) => {
+            let _ = receiver.wait_for(|shutdown| *shutdown).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+fn until_shutdown<S: futures_util::Stream + Send + 'static>(
+    stream: S,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> impl futures_util::Stream<Item = S::Item> + Send + 'static {
+    futures_util::stream::unfold(
+        (Box::pin(stream), shutdown),
+        |(mut stream, mut shutdown)| async move {
+            tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => None,
+                item = futures_util::StreamExt::next(&mut stream) => {
+                    item.map(|item| (item, (stream, shutdown)))
+                }
+            }
+        },
+    )
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -786,14 +849,6 @@ async fn watch_inference_events(
         .model_controller
         .as_ref()
         .ok_or_else(|| ApiError::server("model control is not configured"))?;
-    let installations = state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?;
-    let catalog = state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?;
     let local = state
         .local_models
         .as_ref()
@@ -819,19 +874,6 @@ async fn watch_inference_events(
                 }),
             )
         });
-    let installation_events =
-        futures_util::StreamExt::map(installations.watch_catalog_installations(), |event| {
-            InferenceResourceInvalidation {
-                topic: InferenceResourceTopic::CatalogInstallations,
-                revision: event.revision,
-            }
-        });
-    let catalog_events = futures_util::StreamExt::map(catalog.watch_catalog(), |event| {
-        InferenceResourceInvalidation {
-            topic: InferenceResourceTopic::Catalog,
-            revision: event.revision,
-        }
-    });
     let local_events =
         futures_util::StreamExt::map(local.watch_local(), |event| InferenceResourceInvalidation {
             topic: InferenceResourceTopic::LocalModels,
@@ -847,27 +889,9 @@ async fn watch_inference_events(
             topic: InferenceResourceTopic::ModelAssessments,
             revision: event.revision,
         });
-    let direct_events = futures_util::stream::unfold(
-        state.resource_changes.subscribe(),
-        |mut receiver| async move {
-            loop {
-                match receiver.recv().await {
-                    Ok(event) => return Some((event, receiver)),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        },
-    );
     let events = futures_util::stream::select(
-        futures_util::stream::select(
-            futures_util::stream::select(
-                futures_util::stream::select(instance_events, installation_events),
-                catalog_events,
-            ),
-            futures_util::stream::select(local_events, download_events),
-        ),
-        futures_util::stream::select(assessment_events, direct_events),
+        futures_util::stream::select(instance_events, local_events),
+        futures_util::stream::select(download_events, assessment_events),
     );
     let events = futures_util::StreamExt::filter(events, move |event| {
         std::future::ready(
@@ -881,7 +905,7 @@ async fn watch_inference_events(
             serde_json::to_string(&invalidation).expect("inference invalidation is serializable"),
         ))
     });
-    Ok(Sse::new(framed).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(until_shutdown(framed, state.shutdown)).keep_alive(KeepAlive::default()))
 }
 
 #[utoipa::path(get, path = "/api/v1/hardware", operation_id = "getHardware", tag = "system", responses(
@@ -896,6 +920,181 @@ async fn hardware(State(state): State<AppState>) -> Result<Json<HardwareSnapshot
         .ok_or_else(|| ApiError::server("hardware discovery is not configured"))?;
     provider
         .snapshot()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/hardware/devices", operation_id = "getHardwareDevices", tag = "system", responses(
+    (status = 200, description = "Active GPU selection on the inference host", body = HardwareDeviceSelection),
+    (status = 500, description = "GPU device control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.hardware.devices.get", skip_all, err(Debug))]
+async fn get_hardware_devices(
+    State(state): State<AppState>,
+) -> Result<Json<HardwareDeviceSelection>, ApiError> {
+    let controller = state
+        .hardware_devices
+        .as_ref()
+        .ok_or_else(|| ApiError::server("GPU device selection is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/hardware/devices", operation_id = "setHardwareDevices", tag = "system",
+    request_body = SetHardwareDevicesRequest,
+    responses(
+        (status = 200, description = "Updated active GPU selection without restarting", body = HardwareDeviceSelection),
+        (status = 400, description = "Invalid GPU selection", body = ErrorResponse),
+        (status = 409, description = "Cannot switch GPU selection right now", body = ErrorResponse),
+        (status = 500, description = "Failed to switch GPU selection", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.hardware.devices.set", skip_all, err(Debug))]
+async fn set_hardware_devices(
+    State(state): State<AppState>,
+    Json(request): Json<SetHardwareDevicesRequest>,
+) -> Result<Json<HardwareDeviceSelection>, ApiError> {
+    let controller = state
+        .hardware_devices
+        .as_ref()
+        .ok_or_else(|| ApiError::server("GPU device selection is not configured"))?;
+    controller
+        .set_devices(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/hardware/memory-limits", operation_id = "getHardwareMemoryLimits", tag = "system", responses(
+    (status = 200, description = "Active RAM and VRAM memory limits on the inference host", body = HardwareMemoryLimits),
+    (status = 500, description = "Memory limits control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.hardware.memory_limits.get", skip_all, err(Debug))]
+async fn get_hardware_memory_limits(
+    State(state): State<AppState>,
+) -> Result<Json<HardwareMemoryLimits>, ApiError> {
+    let controller = state
+        .hardware_memory_limits
+        .as_ref()
+        .ok_or_else(|| ApiError::server("memory limits control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/hardware/memory-limits", operation_id = "setHardwareMemoryLimits", tag = "system",
+    request_body = HardwareMemoryLimits,
+    responses(
+        (status = 200, description = "Updated RAM and VRAM memory limits without restarting", body = HardwareMemoryLimits),
+        (status = 400, description = "Invalid memory limits", body = ErrorResponse),
+        (status = 409, description = "Cannot update memory limits right now", body = ErrorResponse),
+        (status = 500, description = "Failed to update memory limits", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.hardware.memory_limits.set", skip_all, err(Debug))]
+async fn set_hardware_memory_limits(
+    State(state): State<AppState>,
+    Json(request): Json<HardwareMemoryLimits>,
+) -> Result<Json<HardwareMemoryLimits>, ApiError> {
+    let controller = state
+        .hardware_memory_limits
+        .as_ref()
+        .ok_or_else(|| ApiError::server("memory limits control is not configured"))?;
+    controller
+        .set_memory_limits(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/model-store", operation_id = "getModelStore", tag = "system", responses(
+    (status = 200, description = "Active Magnitude-owned model store root", body = ModelStoreLocation),
+    (status = 500, description = "Model store control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.model_store.get", skip_all, err(Debug))]
+async fn get_model_store(
+    State(state): State<AppState>,
+) -> Result<Json<ModelStoreLocation>, ApiError> {
+    let controller = state
+        .model_store
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model store control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/model-store", operation_id = "setModelStore", tag = "system",
+    request_body = SetModelStoreRequest,
+    responses(
+        (status = 200, description = "Switched Magnitude-owned model store root without restarting", body = ModelStoreLocation),
+        (status = 400, description = "Invalid model store path", body = ErrorResponse),
+        (status = 409, description = "Cannot switch model store while a model is loaded or downloading", body = ErrorResponse),
+        (status = 500, description = "Failed to switch model store", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.model_store.set", skip_all, err(Debug))]
+async fn set_model_store(
+    State(state): State<AppState>,
+    Json(request): Json<SetModelStoreRequest>,
+) -> Result<Json<ModelStoreLocation>, ApiError> {
+    let controller = state
+        .model_store
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model store control is not configured"))?;
+    controller
+        .set_root(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(get, path = "/api/v1/residency/idle-timeout", operation_id = "getModelIdleTimeout", tag = "system", responses(
+    (status = 200, description = "Active idle-unload timeout for resident models", body = ModelIdleTimeout),
+    (status = 500, description = "Idle-unload timeout control unavailable", body = ErrorResponse)
+))]
+#[tracing::instrument(name = "icn.residency.idle_timeout.get", skip_all, err(Debug))]
+async fn get_model_idle_timeout(
+    State(state): State<AppState>,
+) -> Result<Json<ModelIdleTimeout>, ApiError> {
+    let controller = state
+        .model_idle_timeout
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model idle timeout control is not configured"))?;
+    controller
+        .current()
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(put, path = "/api/v1/residency/idle-timeout", operation_id = "setModelIdleTimeout", tag = "system",
+    request_body = ModelIdleTimeout,
+    responses(
+        (status = 200, description = "Updated idle-unload timeout for resident models without restarting", body = ModelIdleTimeout),
+        (status = 400, description = "Invalid idle-unload timeout", body = ErrorResponse),
+        (status = 500, description = "Failed to update idle-unload timeout", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.residency.idle_timeout.set", skip_all, err(Debug))]
+async fn set_model_idle_timeout(
+    State(state): State<AppState>,
+    Json(request): Json<ModelIdleTimeout>,
+) -> Result<Json<ModelIdleTimeout>, ApiError> {
+    let controller = state
+        .model_idle_timeout
+        .as_ref()
+        .ok_or_else(|| ApiError::server("model idle timeout control is not configured"))?;
+    controller
+        .set_idle_timeout(request)
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -923,6 +1122,33 @@ async fn search_hugging_face_models(
         .ok_or_else(|| ApiError::server("Hugging Face discovery is not configured"))?;
     catalog
         .search(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
+#[utoipa::path(post, path = "/api/v1/sources/hugging-face/check", operation_id = "checkHuggingFaceRepository", tag = "hugging-face",
+    request_body(content = HuggingFaceRepositoryCheckRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "What a listed repository holds on this machine", body = HuggingFaceRepositoryCheck),
+        (status = 400, description = "Invalid check request", body = ErrorResponse),
+        (status = 404, description = "Repository or revision not found", body = ErrorResponse),
+        (status = 409, description = "The operation conflicts with the model's current state", body = ErrorResponse),
+        (status = 422, description = "The repository's metadata or a file's header is invalid", body = ErrorResponse),
+        (status = 500, description = "The check failed", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.hugging_face.check", skip_all, err(Debug))]
+async fn check_hugging_face_repository(
+    State(state): State<AppState>,
+    Json(request): Json<HuggingFaceRepositoryCheckRequest>,
+) -> Result<Json<HuggingFaceRepositoryCheck>, ApiError> {
+    let catalog = state
+        .hugging_face_catalog
+        .as_ref()
+        .ok_or_else(|| ApiError::server("Hugging Face discovery is not configured"))?;
+    catalog
+        .check(request)
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
@@ -986,230 +1212,21 @@ async fn configure_hugging_face_credential(
         .map_err(ApiError::from_inventory)
 }
 
-#[utoipa::path(get, path = "/api/v1/catalog/models", operation_id = "listCatalogModels", tag = "catalog",
+#[utoipa::path(get, path = "/api/v1/explore", operation_id = "getExplore", tag = "explore",
     responses(
-        (status = 200, description = "Catalog declarations and current managed local state", body = CatalogModelsResponse),
-        (status = 500, description = "Catalog state unavailable", body = ErrorResponse)
+        (status = 200, description = "Read-only Explore overlay: curated models, families, and legacy alias maps", body = ExploreResponse),
+        (status = 500, description = "Explore feed unavailable", body = ErrorResponse)
     )
 )]
-async fn catalog_models(
-    State(state): State<AppState>,
-) -> Result<Json<CatalogModelsResponse>, ApiError> {
+async fn get_explore(State(state): State<AppState>) -> Result<Json<ExploreResponse>, ApiError> {
     state
-        .catalog_models
+        .explore
         .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .list_catalog()
+        .ok_or_else(|| ApiError::server("explore catalog is not configured"))?
+        .explore()
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(get, path = "/api/v1/catalog/models/{model_id}", operation_id = "getCatalogModel", tag = "catalog",
-    params(("model_id" = String, Path, description = "Canonical catalog model ID")),
-    responses(
-        (status = 200, description = "Exact catalog model", body = CatalogModel),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 500, description = "Catalog state unavailable", body = ErrorResponse)
-    )
-)]
-async fn catalog_model(
-    State(state): State<AppState>,
-    Path(model_id): Path<String>,
-) -> Result<Json<CatalogModel>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .list_catalog()
-        .await
-        .map_err(ApiError::from_inventory)?
-        .models
-        .into_iter()
-        .find(|model| model.id == parsed_id)
-        .map(Json)
-        .ok_or_else(|| ApiError::from_inventory(InventoryError::NotFound(model_id)))
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/models/{model_id}/install", operation_id = "installCatalogModel", tag = "catalog",
-    params(("model_id" = String, Path, description = "Canonical catalog model ID")),
-    responses(
-        (status = 200, description = "Catalog installation admission", body = CatalogInstallationAdmission),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 409, description = "Installation cannot be admitted", body = ErrorResponse),
-        (status = 500, description = "Installation failed", body = ErrorResponse)
-    )
-)]
-async fn install_catalog_model(
-    State(state): State<AppState>,
-    Path(model_id): Path<String>,
-) -> Result<Json<CatalogInstallationAdmission>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if !matches!(parsed_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "catalog installation requires a catalog model ID",
-        ));
-    }
-    let result = state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .install_catalog_model(&parsed_id)
-        .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([
-        InferenceResourceTopic::Catalog,
-        InferenceResourceTopic::CatalogInstallations,
-    ]);
-    Ok(Json(result))
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/models/{model_id}/components/{component}/install", operation_id = "installCatalogComponent", tag = "catalog",
-    params(
-        ("model_id" = String, Path, description = "Canonical catalog model ID"),
-        ("component" = CatalogComponent, Path, description = "The one component to fetch")
-    ),
-    responses(
-        (status = 200, description = "Catalog installation admission", body = CatalogInstallationAdmission),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 409, description = "Installation cannot be admitted", body = ErrorResponse),
-        (status = 500, description = "Installation failed", body = ErrorResponse)
-    )
-)]
-async fn install_catalog_component(
-    State(state): State<AppState>,
-    Path((model_id, component)): Path<(String, CatalogComponent)>,
-) -> Result<Json<CatalogInstallationAdmission>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if !matches!(parsed_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "catalog installation requires a catalog model ID",
-        ));
-    }
-    let result = state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .install_catalog_component(&parsed_id, component)
-        .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([
-        InferenceResourceTopic::Catalog,
-        InferenceResourceTopic::CatalogInstallations,
-    ]);
-    Ok(Json(result))
-}
-
-#[utoipa::path(delete, path = "/api/v1/catalog/models/{model_id}/installation", operation_id = "removeCatalogModelInstallation", tag = "catalog",
-    params(("model_id" = String, Path, description = "Canonical catalog model ID")),
-    responses(
-        (status = 200, description = "Managed catalog installation removal result", body = CatalogInstallationRemoval),
-        (status = 404, description = "Catalog model not found", body = ErrorResponse),
-        (status = 409, description = "Model is live", body = ErrorResponse),
-        (status = 500, description = "Removal failed", body = ErrorResponse)
-    )
-)]
-async fn remove_catalog_model_installation(
-    State(state): State<AppState>,
-    Path(model_id): Path<String>,
-) -> Result<Json<CatalogInstallationRemoval>, ApiError> {
-    let parsed_id = model_id
-        .parse::<ModelId>()
-        .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if !matches!(parsed_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "catalog removal requires a catalog model ID",
-        ));
-    }
-    let result = state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .remove_catalog_model_installation(&parsed_id)
-        .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::Catalog]);
-    Ok(Json(result))
-}
-
-#[utoipa::path(get, path = "/api/v1/catalog/installations", operation_id = "listCatalogInstallations", tag = "catalog",
-    responses((status = 200, description = "Managed catalog installation occurrences", body = CatalogInstallationsResponse))
-)]
-async fn catalog_installations(
-    State(state): State<AppState>,
-) -> Result<Json<CatalogInstallationsResponse>, ApiError> {
-    state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .list_catalog_installations()
-        .await
-        .map(Json)
-        .map_err(ApiError::from_inventory)
-}
-
-#[utoipa::path(get, path = "/api/v1/catalog/installations/{operation_id}", operation_id = "getCatalogInstallation", tag = "catalog",
-    params(("operation_id" = String, Path)), responses((status = 200, body = CatalogInstallationOperation), (status = 404, body = ErrorResponse))
-)]
-async fn catalog_installation(
-    State(state): State<AppState>,
-    Path(operation_id): Path<String>,
-) -> Result<Json<CatalogInstallationOperation>, ApiError> {
-    state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .list_catalog_installations()
-        .await
-        .map_err(ApiError::from_inventory)?
-        .operations
-        .into_iter()
-        .find(|operation| operation.operation_id.0 == operation_id)
-        .map(Json)
-        .ok_or_else(|| ApiError::from_inventory(InventoryError::NotFound(operation_id)))
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/installations/{operation_id}/cancel", operation_id = "cancelCatalogInstallation", tag = "catalog",
-    params(("operation_id" = String, Path)), responses((status = 200, body = CatalogInstallationOperation), (status = 404, body = ErrorResponse))
-)]
-async fn cancel_catalog_installation(
-    State(state): State<AppState>,
-    Path(operation_id): Path<String>,
-) -> Result<Json<CatalogInstallationOperation>, ApiError> {
-    let result = state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .cancel_catalog_installation(&CatalogInstallationOperationId(operation_id))
-        .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::CatalogInstallations]);
-    Ok(Json(result))
-}
-
-#[utoipa::path(post, path = "/api/v1/catalog/installations/{operation_id}/acknowledge-failure", operation_id = "acknowledgeCatalogInstallationFailure", tag = "catalog",
-    params(("operation_id" = String, Path)), responses((status = 200, body = CatalogInstallationOperation), (status = 404, body = ErrorResponse))
-)]
-async fn acknowledge_catalog_installation_failure(
-    State(state): State<AppState>,
-    Path(operation_id): Path<String>,
-) -> Result<Json<CatalogInstallationOperation>, ApiError> {
-    let result = state
-        .catalog_installations
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog installations are not configured"))?
-        .acknowledge_catalog_installation_failure(&CatalogInstallationOperationId(operation_id))
-        .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::CatalogInstallations]);
-    Ok(Json(result))
 }
 
 fn local_models_domain(state: &AppState) -> Result<&Arc<dyn LocalModels>, ApiError> {
@@ -1262,12 +1279,11 @@ async fn configure_local_models(
     State(state): State<AppState>,
     Json(configuration): Json<LocalModelsConfiguration>,
 ) -> Result<Json<LocalModelsConfiguration>, ApiError> {
-    let result = local_models_domain(&state)?
+    local_models_domain(&state)?
         .configure(configuration)
         .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::LocalModels]);
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ApiError::from_inventory)
 }
 
 #[utoipa::path(get, path = "/api/v1/local-models", operation_id = "listLocalModels", tag = "local-models",
@@ -1295,12 +1311,11 @@ async fn local_models(
 async fn refresh_local_models(
     State(state): State<AppState>,
 ) -> Result<Json<LocalModelsResponse>, ApiError> {
-    let result = local_models_domain(&state)?
+    local_models_domain(&state)?
         .refresh_local()
         .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::LocalModels]);
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ApiError::from_inventory)
 }
 
 #[utoipa::path(delete, path = "/api/v1/local-models/{model_id}/files", operation_id = "removeLocalModelFiles", tag = "local-models",
@@ -1320,17 +1335,11 @@ async fn remove_local_model_files(
     let model_id = model_id
         .parse::<ModelId>()
         .map_err(|error| ApiError::invalid(error.to_string()))?;
-    if matches!(model_id.parsed(), ParsedModelId::Catalog { .. }) {
-        return Err(ApiError::invalid(
-            "local-model removal requires a custom model ID",
-        ));
-    }
-    let result = local_models_domain(&state)?
+    local_models_domain(&state)?
         .remove_local(&model_id)
         .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::LocalModels]);
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ApiError::from_inventory)
 }
 
 #[utoipa::path(post, path = "/api/v1/local-models/drafters/prune", operation_id = "pruneLocalDrafters", tag = "local-models",
@@ -1343,14 +1352,11 @@ async fn remove_local_model_files(
 async fn prune_local_drafters(
     State(state): State<AppState>,
 ) -> Result<Json<DrafterPruning>, ApiError> {
-    let result = local_models_domain(&state)?
+    local_models_domain(&state)?
         .prune_drafters()
         .await
-        .map_err(ApiError::from_inventory)?;
-    if !result.removed.is_empty() {
-        state.invalidate_resources([InferenceResourceTopic::LocalModels]);
-    }
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ApiError::from_inventory)
 }
 
 #[utoipa::path(post, path = "/api/v1/candidates/inspect", operation_id = "inspectModelCandidate", tag = "candidates",
@@ -1393,6 +1399,7 @@ async fn stream_model_candidate_inspection(
     Json(request): Json<CandidateInspectionRequest>,
 ) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let candidates = Arc::clone(model_candidates_domain(&state)?);
+    let mut shutdown = state.shutdown;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let progress = CandidateInspectionProgressSink::new(move |progress| {
         let _ = sender.send(progress);
@@ -1403,6 +1410,7 @@ async fn stream_model_candidate_inspection(
     // the response's own status, as the request/response inspection reports it.
     let stage = tokio::select! {
         biased;
+        () = shutdown_triggered(&mut shutdown) => InspectionStage::Done,
         Some(progress) = receiver.recv() => InspectionStage::Running { first: Some(progress), receiver, inspection },
         result = &mut inspection => match receiver.try_recv() {
             Ok(progress) => InspectionStage::Draining { first: Some(progress), receiver, result },
@@ -1466,7 +1474,7 @@ async fn stream_model_candidate_inspection(
             InspectionStage::Done => None,
         }
     });
-    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(until_shutdown(events, shutdown)).keep_alive(KeepAlive::default()))
 }
 
 /// The stream's progress through an inspection: running, then any progress still buffered once
@@ -1532,6 +1540,29 @@ async fn drafter_candidates(
         .map_err(ApiError::from_inventory)
 }
 
+#[utoipa::path(post, path = "/api/v1/candidates/contexts", operation_id = "listContextCandidates", tag = "candidates",
+    request_body(content = ContextCandidatesRequest, content_type = "application/json"),
+    responses(
+        (status = 200, description = "Context rungs for the target, assessed from its native limit down to 4K", body = ContextCandidatesResponse),
+        (status = 400, description = "Invalid target", body = ErrorResponse),
+        (status = 404, description = "Target not found", body = ErrorResponse),
+        (status = 409, description = "The operation conflicts with the model's current state", body = ErrorResponse),
+        (status = 422, description = "The repository's metadata or a file's header is invalid", body = ErrorResponse),
+        (status = 500, description = "Context rung assessment failed", body = ErrorResponse)
+    )
+)]
+#[tracing::instrument(name = "icn.candidates.contexts", skip_all, err(Debug))]
+async fn context_candidates(
+    State(state): State<AppState>,
+    Json(request): Json<ContextCandidatesRequest>,
+) -> Result<Json<ContextCandidatesResponse>, ApiError> {
+    model_candidates_domain(&state)?
+        .contexts(request)
+        .await
+        .map(Json)
+        .map_err(ApiError::from_inventory)
+}
+
 #[utoipa::path(post, path = "/api/v1/model-assessments/candidates", operation_id = "assessModelCandidate", tag = "models",
     request_body(content = ModelCandidate, content_type = "application/json"),
     responses(
@@ -1585,12 +1616,11 @@ async fn start_model_download(
     State(state): State<AppState>,
     Json(request): Json<StartModelDownloadRequest>,
 ) -> Result<Json<StartModelDownloadResponse>, ApiError> {
-    let result = model_downloads_domain(&state)?
+    model_downloads_domain(&state)?
         .start(request)
         .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::Downloads]);
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ApiError::from_inventory)
 }
 
 #[utoipa::path(post, path = "/api/v1/downloads/{download_id}/cancel", operation_id = "cancelModelDownload", tag = "downloads",
@@ -1605,12 +1635,11 @@ async fn cancel_model_download(
     State(state): State<AppState>,
     Path(download_id): Path<String>,
 ) -> Result<Json<ModelDownload>, ApiError> {
-    let result = model_downloads_domain(&state)?
+    model_downloads_domain(&state)?
         .cancel(&ModelDownloadId(download_id))
         .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::Downloads]);
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ApiError::from_inventory)
 }
 
 #[utoipa::path(post, path = "/api/v1/downloads/{download_id}/acknowledge-failure", operation_id = "acknowledgeModelDownloadFailure", tag = "downloads",
@@ -1626,12 +1655,11 @@ async fn acknowledge_model_download_failure(
     State(state): State<AppState>,
     Path(download_id): Path<String>,
 ) -> Result<Json<ModelDownload>, ApiError> {
-    let result = model_downloads_domain(&state)?
+    model_downloads_domain(&state)?
         .acknowledge_failure(&ModelDownloadId(download_id))
         .await
-        .map_err(ApiError::from_inventory)?;
-    state.invalidate_resources([InferenceResourceTopic::Downloads]);
-    Ok(Json(result))
+        .map(Json)
+        .map_err(ApiError::from_inventory)
 }
 
 #[utoipa::path(get, path = "/api/v1/model-assessments", operation_id = "getModelAssessments", tag = "models",
@@ -1660,13 +1688,17 @@ async fn model_assessments(
 async fn standard_models(
     State(state): State<AppState>,
 ) -> Result<Json<OpenAiModelsResponse>, ApiError> {
-    let catalog = state
-        .catalog_models
-        .as_ref()
-        .ok_or_else(|| ApiError::server("catalog models are not configured"))?
-        .list_catalog()
-        .await
-        .map_err(ApiError::from_inventory)?;
+    let explore_by_id = match &state.explore {
+        Some(explore) => explore
+            .explore()
+            .await
+            .map_err(ApiError::from_inventory)?
+            .models
+            .into_iter()
+            .map(|model| (model.id.clone(), model))
+            .collect::<BTreeMap<_, _>>(),
+        None => BTreeMap::new(),
+    };
     let local = local_models_domain(&state)?
         .list_local()
         .await
@@ -1679,68 +1711,59 @@ async fn standard_models(
         .await
         .map_err(ApiError::from_inventory)?;
     let offered = offered_models(&assessment_snapshot);
-    let catalog_models = catalog.models.into_iter().filter_map(|model| {
-        let CatalogModelState::Installed { effective, .. } = model.local_state else {
-            return None;
-        };
-        let EffectiveModel::Ready { .. } = effective else {
-            return None;
-        };
-        let offered = offered.get(&ModelAssessmentSubject::Catalog {
-            model_id: model.id.clone(),
-            selection: magnitude_service_contracts::models::CatalogModelSelection::Effective,
-        })?;
-        let name = format!("{} ({})", model.display_name, model.variant_label);
-        let id = model.id.to_string();
-        open_ai_model(
-            id,
-            "magnitude",
-            name,
-            model.description,
-            offered.served.context_length,
-            offered.capabilities.clone(),
-        )
-    });
-    let custom_models = local.models.into_iter().filter_map(|model| {
-        let CustomModelState::Ready { .. } = &model.state else {
-            return None;
-        };
-        let offered = offered.get(&ModelAssessmentSubject::Custom {
-            model_id: model.model_id.clone(),
-        })?;
-        let (owned_by, description) = custom_model_source(&model);
-        open_ai_model(
-            model.model_id.to_string(),
-            owned_by,
-            model.display_name,
-            description,
-            offered.served.context_length,
-            offered.capabilities.clone(),
-        )
-    });
-    let data = catalog_models.chain(custom_models).collect();
+    let data = local
+        .models
+        .into_iter()
+        .filter_map(|model| {
+            let LocalModelState::Ready { .. } = &model.state else {
+                return None;
+            };
+            let offered = offered.get(&ModelAssessmentSubject {
+                model_id: model.model_id.clone(),
+            })?;
+            let (owned_by, name, description) = match explore_by_id.get(&model.model_id) {
+                Some(explore) => (
+                    "magnitude",
+                    format!("{} ({})", explore.display_name, explore.variant_label),
+                    explore.description.clone(),
+                ),
+                None => {
+                    let (owned_by, description) = local_model_source(&model);
+                    (owned_by, model.display_name, description)
+                }
+            };
+            open_ai_model(
+                model.model_id.to_string(),
+                owned_by,
+                name,
+                description,
+                offered.served.context_length,
+                offered.capabilities.clone(),
+            )
+        })
+        .collect();
     Ok(Json(OpenAiModelsResponse {
         object: "list",
         data,
     }))
 }
 
-/// The `owned_by` label and description of a custom model, which name where its files came from.
-fn custom_model_source(model: &CustomModel) -> (&'static str, String) {
+/// The `owned_by` label and description of a local model, which name where its files came from.
+fn local_model_source(model: &LocalModel) -> (&'static str, String) {
     let repository = match model.model_id.parsed() {
         ParsedModelId::HuggingFace { repository_id, .. } => Some(repository_id),
-        ParsedModelId::Catalog { .. } | ParsedModelId::Local { .. } => None,
+        ParsedModelId::Local { .. } => None,
     };
     let from = |label: &str| match &repository {
         Some(repository) => format!("{label} ({repository})", repository = repository.as_str()),
         None => label.to_owned(),
     };
     match &model.origin {
-        CustomModelOrigin::Added { repository, .. } => (
+        LocalModelOrigin::Added { repository, .. } => (
             "huggingface",
             format!("Added from Hugging Face ({})", repository.as_str()),
         ),
-        CustomModelOrigin::Found { source } => match source {
+        LocalModelOrigin::Found { source } => match source {
             FoundSource::HuggingFaceCache => {
                 ("huggingface-cache", from("Found in the Hugging Face cache"))
             }
@@ -1761,13 +1784,12 @@ struct OfferedModel {
 /// Every offered model: one whose assessment is `Fits`. A model that does not fit or that the
 /// engine cannot run is never offered for inference.
 fn offered_models(snapshot: &ModelAssessmentsSnapshot) -> BTreeMap<ModelAssessmentSubject, OfferedModel> {
-    [&snapshot.catalog, &snapshot.custom]
-        .into_iter()
-        .filter_map(|domain| match domain {
-            ModelAssessmentDomainSnapshot::Available { entries, .. } => Some(entries),
-            ModelAssessmentDomainSnapshot::Pending { .. } => None,
-        })
-        .flatten()
+    let entries = match &snapshot.models {
+        ModelAssessmentDomainSnapshot::Available { entries, .. } => entries.as_slice(),
+        ModelAssessmentDomainSnapshot::Pending { .. } => &[],
+    };
+    entries
+        .iter()
         .filter_map(|entry| match &entry.state {
             ModelAssessmentEntryState::Assessed {
                 capabilities,
@@ -1783,9 +1805,7 @@ fn offered_models(snapshot: &ModelAssessmentsSnapshot) -> BTreeMap<ModelAssessme
                 )),
                 _ => None,
             },
-            ModelAssessmentEntryState::Assessed { .. }
-            | ModelAssessmentEntryState::Assessing
-            | ModelAssessmentEntryState::Dropped => None,
+            ModelAssessmentEntryState::Assessing | ModelAssessmentEntryState::Dropped => None,
         })
         .collect()
 }
@@ -1814,7 +1834,7 @@ fn open_ai_model(
     ) {
         (false, _) => None,
         (true, Some(default_effort)) => {
-            supported_parameters.push("reasoning");
+            supported_parameters.extend(["reasoning", "reasoning_effort"]);
             Some(OpenAiModelReasoning {
                 default_enabled: default_effort != "none",
                 mandatory: !capabilities
@@ -1853,149 +1873,181 @@ fn open_ai_model(
     })
 }
 
-#[derive(OpenApi)]
-#[openapi(
-    info(title = "Magnitude Inference Control Node", version = "0.1.0"),
-    paths(
-        health,
-        hardware,
-        catalog_models,
-        catalog_model,
-        install_catalog_model,
-        install_catalog_component,
-        remove_catalog_model_installation,
-        catalog_installations,
-        catalog_installation,
-        cancel_catalog_installation,
-        acknowledge_catalog_installation_failure,
-        local_models_configuration,
-        configure_local_models,
-        local_models,
-        refresh_local_models,
-        remove_local_model_files,
-        prune_local_drafters,
-        inspect_model_candidate,
-        stream_model_candidate_inspection,
-        drafter_candidates,
-        model_assessments,
-        assess_model_candidate,
-        model_downloads,
-        start_model_download,
-        cancel_model_download,
-        acknowledge_model_download_failure,
-        standard_models,
-        search_hugging_face_models,
-        resolve_hugging_face_repository,
-        configure_hugging_face_credential,
-        preview_model_load,
-        ensure_model_instance,
-        model_instances,
-        model_instance,
-        watch_inference_events,
-        stop_model_instance,
-        magnitude_serving::properties::props,
-        magnitude_serving::chat::apply_template,
-        magnitude_serving::chat::chat_completions,
-        magnitude_serving::responses::responses,
-        magnitude_serving::anthropic::anthropic_messages,
-        magnitude_serving::anthropic::anthropic_count_tokens
-    ),
-    components(schemas(
-        HealthResponse,
-        HardwareSnapshot,
-        CatalogModelsResponse,
-        LocalModelsConfiguration,
-        LocalModelsResponse,
-        LocalModelRemoval,
-        DrafterPruning,
-        CandidateInspectionRequest,
-        CandidateInspection,
-        DrafterCandidatesRequest,
-        DrafterCandidatesResponse,
-        ModelCandidate,
-        ModelAssessment,
-        ModelDownloadsResponse,
-        StartModelDownloadRequest,
-        StartModelDownloadResponse,
-        ModelDownload,
-        ModelAssessmentsSnapshot,
-        CatalogInstallationsResponse,
-        CatalogInstallationAdmission,
-        CatalogInstallationRemoval,
-        CatalogComponent,
-        EnsureModelInstanceRequest,
-        OpenAiModel,
-        OpenAiModelArchitecture,
-        OpenAiModelReasoning,
-        OpenAiTopProvider,
-        OpenAiModelsResponse,
-        HuggingFaceModelSearchRequest,
-        HuggingFaceModelSearchResults,
-        HuggingFaceRepositoryRequest,
-        HuggingFaceRepositorySnapshot,
-        HuggingFaceCredential,
-        ModelLoadPlan,
-        ModelInstancesSnapshot,
-        ModelInstancesInvalidation,
-        InferenceResourceInvalidation,
-        PropsResponse,
-        DefaultGenerationSettings,
-        Modalities,
-        TemplateCapabilitiesResponse,
-        ApplyTemplateRequest,
-        ApplyTemplateResponse,
-        GrammarTriggerResponse,
-        ChatCompletionRequest,
-        ResponseCreateRequest,
-        magnitude_serving::responses::ResponseObject,
-        ChatMessageRequest,
-        ChatContentRequest,
-        ChatContentPartRequest,
-        ImageUrlRequest,
-        ChatToolCallRequest,
-        NamedFunctionCallRequest,
-        ChatToolRequest,
-        FunctionDefinitionRequest,
-        FunctionType,
-        ToolChoiceRequest,
-        ToolChoiceModeRequest,
-        FunctionToolChoiceRequest,
-        FunctionNameRequest,
-        AllowedToolsChoiceRequest,
-        AllowedToolsType,
-        AllowedToolsRequest,
-        AllowedToolsModeRequest,
-        AllowedToolRequest,
-        ReasoningEffortRequest,
-        ResponseFormatRequest,
-        JsonSchemaRequest,
-        StopRequest,
-        StreamOptions,
-        ChatCompletionChunk,
-        ChatCompletionResponse,
-        ChatCompletionChoice,
-        ChatCompletionMessage,
-        CompletionToolCall,
-        CompletionFunctionCall,
-        ChunkChoice,
-        ChunkDelta,
-        ChunkToolCall,
-        ChunkFunctionDelta,
-        Usage,
-        Timings,
-        ErrorResponse,
-        ApiErrorBody,
-        IcnBinaryIdentity,
-        IcnStartupRecord,
-        IcnStartupRecordType,
-        IcnParentCommand,
-        IcnParentCommandType,
-        IcnInstallationDeclaration,
-        ExecutionBackend,
-        ModelLoadDevice
-    ))
-)]
-struct IcnOpenApi;
+/// The service's OpenAPI document, in a module of its own for the lint
+/// its derived frame needs.
+mod document {
+    #![allow(
+        clippy::large_stack_frames,
+        reason = "utoipa's derived `OpenApi::openapi` builds the whole document in one generated frame; it runs only as the document is built"
+    )]
+
+    use super::*;
+
+    #[derive(OpenApi)]
+    #[openapi(
+        info(title = "Magnitude Inference Control Node", version = "0.1.0"),
+        paths(
+            health,
+            hardware,
+            get_hardware_devices,
+            set_hardware_devices,
+            get_hardware_memory_limits,
+            set_hardware_memory_limits,
+            get_model_store,
+            set_model_store,
+            get_model_idle_timeout,
+            set_model_idle_timeout,
+            get_explore,
+            local_models_configuration,
+            configure_local_models,
+            local_models,
+            refresh_local_models,
+            remove_local_model_files,
+            prune_local_drafters,
+            inspect_model_candidate,
+            stream_model_candidate_inspection,
+            drafter_candidates,
+            context_candidates,
+            model_assessments,
+            assess_model_candidate,
+            model_downloads,
+            start_model_download,
+            cancel_model_download,
+            acknowledge_model_download_failure,
+            standard_models,
+            search_hugging_face_models,
+            check_hugging_face_repository,
+            resolve_hugging_face_repository,
+            configure_hugging_face_credential,
+            preview_model_load,
+            ensure_model_instance,
+            model_instances,
+            model_instance,
+            watch_inference_events,
+            stop_model_instance,
+            magnitude_serving::properties::props,
+            magnitude_serving::chat::apply_template,
+            magnitude_serving::chat::chat_completions,
+            magnitude_serving::responses::responses,
+            magnitude_serving::anthropic::anthropic_messages,
+            magnitude_serving::anthropic::anthropic_count_tokens
+        ),
+        components(schemas(
+            HealthResponse,
+            HardwareSnapshot,
+            ExploreResponse,
+            LocalModelsConfiguration,
+            LocalModelsResponse,
+            LocalModelRemoval,
+            DrafterPruning,
+            CandidateInspectionRequest,
+            CandidateInspection,
+            DrafterCandidatesRequest,
+            DrafterCandidatesResponse,
+            ContextChoice,
+            ContextAttachment,
+            TightFitContext,
+            ContextCandidatesRequest,
+            ContextDrafterEffect,
+            ContextRungPreview,
+            ContextCandidatesResponse,
+            DrafterWithheldReason,
+            ModelCandidate,
+            ModelAssessment,
+            ModelDownloadsResponse,
+            StartModelDownloadRequest,
+            StartModelDownloadResponse,
+            ModelDownload,
+            ModelAssessmentsSnapshot,
+            EnsureModelInstanceRequest,
+            OpenAiModel,
+            OpenAiModelArchitecture,
+            OpenAiModelReasoning,
+            OpenAiTopProvider,
+            OpenAiModelsResponse,
+            HuggingFaceModelSearchRequest,
+            HuggingFaceModelSearchResults,
+            HuggingFaceRepositoryCheckRequest,
+            HuggingFaceRepositoryCheck,
+            HuggingFaceRepositoryRequest,
+            HuggingFaceRepositorySnapshot,
+            HuggingFaceCredential,
+            ModelLoadPlan,
+            ModelInstancesSnapshot,
+            ModelInstancesInvalidation,
+            InferenceResourceInvalidation,
+            PropsResponse,
+            DefaultGenerationSettings,
+            Modalities,
+            TemplateCapabilitiesResponse,
+            ApplyTemplateRequest,
+            ApplyTemplateResponse,
+            GrammarTriggerResponse,
+            ChatCompletionRequest,
+            ResponseCreateRequest,
+            magnitude_serving::responses::ResponseObject,
+            ChatMessageRequest,
+            ChatContentRequest,
+            ChatContentPartRequest,
+            ChatReasoningRequest,
+            ImageUrlRequest,
+            ChatToolCallRequest,
+            NamedFunctionCallRequest,
+            ChatToolRequest,
+            FunctionDefinitionRequest,
+            FunctionType,
+            ToolChoiceRequest,
+            ToolChoiceModeRequest,
+            FunctionToolChoiceRequest,
+            FunctionNameRequest,
+            AllowedToolsChoiceRequest,
+            AllowedToolsType,
+            AllowedToolsRequest,
+            AllowedToolsModeRequest,
+            AllowedToolRequest,
+            ReasoningEffortRequest,
+            ResponseFormatRequest,
+            JsonSchemaRequest,
+            StopRequest,
+            StreamOptions,
+            ChatCompletionChunk,
+            ChatCompletionResponse,
+            ChatCompletionChoice,
+            ChatCompletionMessage,
+            CompletionToolCall,
+            CompletionFunctionCall,
+            ChunkChoice,
+            ChunkDelta,
+            ChunkToolCall,
+            ChunkFunctionDelta,
+            Usage,
+            Timings,
+            ErrorResponse,
+            ApiErrorBody,
+            IcnBinaryIdentity,
+            IcnStartupRecord,
+            IcnStartupRecordType,
+            IcnParentCommand,
+            IcnParentCommandType,
+            IcnInstallationDeclaration,
+            ExecutionBackend,
+            ModelLoadDevice,
+            ModelMeshPlacement,
+            HardwareInterconnect,
+            DeviceSelectionMode,
+            HardwareDeviceSelection,
+            SetHardwareDevicesRequest,
+            HardwareMemoryLimits,
+            HardwareStoreMemoryLimit,
+            ModelStoreLocation,
+            SetModelStoreRequest,
+            ModelIdleTimeout
+        ))
+    )]
+    pub(super) struct IcnOpenApi;
+}
+
+use document::IcnOpenApi;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -2162,6 +2214,15 @@ pub enum OpenApiExportError {
 }
 
 pub fn openapi() -> Result<OpenApiDocument, OpenApiExportError> {
+    static CACHED: OnceLock<OpenApiDocument> = OnceLock::new();
+    if let Some(document) = CACHED.get() {
+        return Ok(document.clone());
+    }
+    let document = build_openapi()?;
+    Ok(CACHED.get_or_init(|| document).clone())
+}
+
+fn build_openapi() -> Result<OpenApiDocument, OpenApiExportError> {
     let mut document = IcnOpenApi::openapi();
     preserve_typed_request_client_contract(&mut document);
     attach_stream_contract::<ChatCompletionStream>(
@@ -2188,11 +2249,12 @@ pub fn openapi() -> Result<OpenApiDocument, OpenApiExportError> {
 }
 
 fn preserve_typed_request_client_contract(document: &mut OpenApiDocument) {
-    const TYPED_REQUEST_SCHEMAS: [&str; 25] = [
+    const TYPED_REQUEST_SCHEMAS: [&str; 26] = [
         "AllowedToolRequest",
         "AllowedToolsChoiceRequest",
         "AllowedToolsRequest",
         "ChatCompletionRequest",
+        "ChatReasoningRequest",
         "ChatToolCallRequest",
         "ChatToolRequest",
         "CountTokensRequest",
@@ -2307,8 +2369,8 @@ mod tests {
         ModelAssessmentsInvalidation, ModelInstanceAllocation, ModelInstanceLifecycle,
     };
     use magnitude_serving::{
-        HostChat, LoadProgress, ModelInvocation, ModelUnavailable, ServedModels, Serving,
-        ServingError,
+        BoundInvocation, HostChat, LoadProgress, ModelLookup, ModelUnavailable, ServedModels,
+        Serving, ServingError,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -2319,15 +2381,21 @@ mod tests {
     impl ServedModels for NoModels {
         fn invoke(
             &self,
-            model: &str,
+            model: Option<&str>,
             _progress: Option<LoadProgress>,
-        ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
-            let model = model.to_owned();
+        ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+            let model = model.unwrap_or_default().to_owned();
             Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
         }
 
-        fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
-            let model = model.to_owned();
+        fn host(
+            &self,
+            lookup: ModelLookup<'_>,
+        ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+            let model = match lookup {
+                ModelLookup::Inference(model) => model.unwrap_or_default().to_owned(),
+                ModelLookup::Exact(model) => model.to_owned(),
+            };
             Box::pin(async move { Err(ServingError::Model(ModelUnavailable::NotFound(model))) })
         }
     }
@@ -2370,29 +2438,9 @@ mod tests {
         );
         assert_eq!(value["reasoning"]["default_effort"], "high");
         assert_eq!(value["reasoning"]["mandatory"], false);
-        assert!(
-            value["supported_parameters"]
-                .as_array()
-                .expect("parameters")
-                .contains(&json!("reasoning"))
-        );
-    }
-
-    #[tokio::test]
-    async fn direct_resource_invalidations_are_published_with_monotonic_revisions() {
-        let state = AppState::new();
-        let mut changes = state.resource_changes.subscribe();
-
-        state.invalidate_resources([
-            InferenceResourceTopic::Catalog,
-            InferenceResourceTopic::Catalog,
-        ]);
-
-        let models = changes.recv().await.expect("models invalidation");
-        let packages = changes.recv().await.expect("packages invalidation");
-        assert_eq!(models.topic, InferenceResourceTopic::Catalog);
-        assert_eq!(packages.topic, InferenceResourceTopic::Catalog);
-        assert!(packages.revision > models.revision);
+        let params = value["supported_parameters"].as_array().expect("parameters");
+        assert!(params.contains(&json!("reasoning")));
+        assert!(params.contains(&json!("reasoning_effort")));
     }
 
     #[tokio::test]
@@ -2450,10 +2498,34 @@ mod tests {
                         private: false,
                         tags: vec!["gguf".to_owned()],
                         architecture: Some("qwen35moe".to_owned()),
-                        variant_of: Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()),
+                        developer: None,
                         version_count: Some(3),
-                        unsupported: Vec::new(),
+                        base: Some(magnitude_service_contracts::HuggingFaceModelBase {
+                            repository: "Qwen/Qwen3.6-35B-A3B".to_owned(),
+                            relation: magnitude_service_contracts::HuggingFaceBaseRelation::Quantized,
+                        }),
                     }],
+                    next_cursor: None,
+                })
+            })
+        }
+
+        fn check(
+            &self,
+            request: HuggingFaceRepositoryCheckRequest,
+        ) -> BoxFuture<'_, Result<HuggingFaceRepositoryCheck, InventoryError>> {
+            Box::pin(async move {
+                Ok(HuggingFaceRepositoryCheck::Model {
+                    architecture: request.architecture,
+                    variant_of: Some(
+                        "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+                            .parse()
+                            .unwrap(),
+                    ),
+                    developer: None,
+                    base: None,
+                    unsupported: Vec::new(),
+                    recommended: None,
                 })
             })
         }
@@ -2502,21 +2574,20 @@ mod tests {
                     "captured_at": 10,
                     "platform": "test",
                     "architecture": "test64",
+                    "form_factor": "unknown",
                     "cpu_model": "Test CPU",
-                    "logical_cores": 8,
+                    "chip_cores": 4,
+                    "logical_cpus": 8,
+                    "cpu_pool_cores": 4,
                     "native_build": "test-build",
                     "topology_fingerprint": "topology",
                     "host_ram": {
                         "store": {
                             "id": "system",
                             "total_capacity_bytes": 1024,
-                            "stable_capacity_bytes": 768,
                             "allocation_capacity_bytes": 1024,
-                            "planning_reserve_bytes": 256,
-                            "emergency_reserve_bytes": 64,
                             "capacity_basis": "linux_mem_total"
                         },
-                        "available_bytes": 640,
                         "current_free_bytes": 512
                     },
                     "device_memory": [],
@@ -2558,7 +2629,7 @@ mod tests {
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(body["topology_fingerprint"], "topology");
-        assert_eq!(body["host_ram"]["store"]["stable_capacity_bytes"], 768);
+        assert_eq!(body["host_ram"]["store"]["allocation_capacity_bytes"], 1024);
     }
 
     #[tokio::test]
@@ -2580,11 +2651,34 @@ mod tests {
             serde_json::from_slice(&search.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(search_body["results"][0]["repository"], "owner/model");
-        assert_eq!(
-            search_body["results"][0]["variantOf"],
-            "qwen3.6-35b-a3b:gguf:q4"
-        );
         assert!(search_body["results"][0].get("lastModified").is_none());
+        assert_eq!(
+            search_body["results"][0]["base"],
+            serde_json::json!({ "repository": "Qwen/Qwen3.6-35B-A3B", "relation": "quantized" })
+        );
+
+        let check = test_app(state.clone())
+            .oneshot(
+                Request::post("/api/v1/sources/hugging-face/check")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "repository": "owner/model", "commit": "a".repeat(40), "architecture": "qwen35moe", "restricted": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.status(), StatusCode::OK);
+        let check_body: Value =
+            serde_json::from_slice(&check.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(check_body["_tag"], "Model");
+        assert_eq!(
+            check_body["variantOf"],
+            "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+        );
+        assert_eq!(check_body["unsupported"], json!([]));
+        assert!(check_body.get("recommended").is_none());
 
         let resolve = test_app(state)
             .oneshot(
@@ -2693,7 +2787,7 @@ mod tests {
                     revision: 0,
                     instances: vec![ModelInstance {
                         id: ModelInstanceId("test-instance".to_owned()),
-                        model_id: "test-model:gguf:f16".parse().unwrap(),
+                        model_id: "hf:test/model/model-f16.gguf".parse().unwrap(),
                         lifecycle: ModelInstanceLifecycle::Ready {
                             allocation: ModelInstanceAllocation {
                                 context_window_tokens: 1,
@@ -2712,6 +2806,8 @@ mod tests {
                                 ),
                                 backend: ExecutionBackend::Cpu,
                             },
+                            devices: Vec::new(),
+                            mesh: None,
                         },
                     }],
                 })
@@ -2751,9 +2847,10 @@ mod tests {
             environment_id: magnitude_service_contracts::models::AssessmentEnvironmentId(
                 "environment".to_owned(),
             ),
-            catalog: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
-            custom: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
-            measurement: magnitude_service_contracts::models::MeasurementState::Measuring,
+            models: ModelAssessmentDomainSnapshot::Pending { source_revision: 0 },
+            measurement: magnitude_service_contracts::models::MeasurementState::Measuring {
+                progress: None,
+            },
         }));
         let response = test_app(AppState::new().with_model_assessments(assessments))
             .oneshot(
@@ -2770,7 +2867,7 @@ mod tests {
                 .unwrap();
         assert_eq!(body["revision"], 7);
         assert_eq!(body["environmentId"], "environment");
-        assert_eq!(body["catalog"]["_tag"], "Pending");
+        assert_eq!(body["models"]["_tag"], "Pending");
         assert_eq!(body["measurement"]["_tag"], "Measuring");
     }
 
@@ -2791,6 +2888,9 @@ mod tests {
         );
         let schemas = &value["components"]["schemas"];
         assert!(schemas["ChatCompletionRequest"]["properties"]["tools"].is_object());
+        assert!(schemas["ChatCompletionRequest"]["properties"]["reasoning"].is_object());
+        assert!(schemas["ChatCompletionRequest"]["properties"]["enable_thinking"].is_object());
+        assert!(schemas["ChatReasoningRequest"].is_object());
         assert!(schemas["ChunkDelta"]["properties"]["reasoning_content"].is_object());
         assert!(schemas["ChunkDelta"]["properties"]["tool_calls"].is_object());
         assert!(
@@ -2837,6 +2937,7 @@ mod tests {
         let value = serde_json::to_value(openapi().unwrap()).unwrap();
         for path in [
             "/api/v1/sources/hugging-face/search",
+            "/api/v1/sources/hugging-face/check",
             "/api/v1/sources/hugging-face/resolve",
             "/api/v1/candidates/inspect",
             "/api/v1/candidates/drafters",
@@ -2912,6 +3013,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+            let challenge = denied
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok());
+            assert_eq!(challenge, Some("Bearer realm=\"magnitude\""), "{method} {path}");
         }
 
         let allowed = service
@@ -2941,11 +3047,11 @@ mod tests {
     }
 
     use magnitude_service_contracts::models::{
-        CandidateFile, CandidateSource, CatalogInstallationAdmission, CatalogInstallationRemoval,
-        CustomModelCatalogAttribution, CustomModelFile, DrafterCandidate, DrafterCategory,
-        DrafterLineage, DrafterReference, DrafterVerdict, KnownUnsupportedReason,
-        ModelDomainInvalidation, ModelDownloadState, ModelDownloadsInvalidation, ModelMetadata,
-        ModelPackage, ModelPackageId, ModelPackageProperties, ModelPackageSource, ReadyModel,
+        CandidateFile, CandidateSource, DrafterCandidate, DrafterCategory, DrafterLineage,
+        DrafterReference, DrafterVerdict, ExploreCatalog, ExploreResponse,
+        KnownUnsupportedReason, LocalModel, LocalModelFile, LocalModelOrigin, LocalModelState,
+        ModelDomainInvalidation, ModelDownloadState, ModelDownloadsInvalidation, ModelMetadata, ModelPackage,
+        ModelPackageId, ModelPackageProperties, ModelPackageSource, ReadyModel,
         ResolvedModelInstallation, ServableModelBundle, ServingProfile, SpeculativeMethod,
         UnsupportedLocalModel, UnsupportedReason,
     };
@@ -2954,14 +3060,19 @@ mod tests {
         "local:model-q4_k_m:abababababab".parse().unwrap()
     }
 
-    fn custom_model(model_id: ModelId, origin: CustomModelOrigin) -> CustomModel {
-        CustomModel {
+    fn custom_model(model_id: ModelId, origin: LocalModelOrigin) -> LocalModel {
+        LocalModel {
             model_id,
             origin,
             display_name: "Fine Tune".to_owned(),
             variant_label: Some("Q4_K_M".to_owned()),
-            variant_of: Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()),
-            files: vec![CustomModelFile {
+            variant_of: Some(
+                "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+                    .parse()
+                    .unwrap(),
+            ),
+            developer: None,
+            files: vec![LocalModelFile {
                 path: "/models/fine-tune.gguf".into(),
                 size_bytes: 100,
             }],
@@ -2969,13 +3080,17 @@ mod tests {
             projector: None,
             drafter: None,
             drafter_pending: false,
+            drafter_withheld: false,
+            drafter_withheld_reason: None,
             recommended_drafter: None,
             license: None,
             profile: ServingProfile {
                 context_length: 8192,
             },
+            context_choice: ContextChoice::Auto,
             update_commit: None,
-            state: CustomModelState::Ready {
+            legacy_aliases: Vec::new(),
+            state: LocalModelState::Ready {
                 installation: ResolvedModelInstallation::Resolved {
                     installed_bytes: 100,
                     primary_path: "/models/fine-tune.gguf".into(),
@@ -2996,7 +3111,6 @@ mod tests {
                     },
                     speculative_method: None,
                 },
-                catalog_attribution: CustomModelCatalogAttribution::NotInCatalog,
             },
         }
     }
@@ -3018,14 +3132,14 @@ mod tests {
                 reconciliation_complete: true,
                 models: vec![custom_model(
                     local_model_id(),
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::Ollama,
                     },
                 )],
                 hidden: Vec::new(),
                 unsupported: vec![UnsupportedLocalModel {
                     display_name: "DeepSeek V4 Flash".to_owned(),
-                    origin: CustomModelOrigin::Found {
+                    origin: LocalModelOrigin::Found {
                         source: FoundSource::LmStudio,
                     },
                     path: "/lmstudio/deepseek.gguf".into(),
@@ -3123,6 +3237,13 @@ mod tests {
                 context_bytes: 0,
                 overhead_bytes: 0,
             },
+            placement: magnitude_service_contracts::models::ModelPlacement {
+                device_bytes: 0,
+                host_bytes: 0,
+                disk_bytes: 0,
+                lookup_disk_bytes: 0,
+                mesh: None,
+            },
             residency: magnitude_service_contracts::models::ModelResidency::Resident {
                 performance: magnitude_service_contracts::models::ModelPerformance::Pending,
             },
@@ -3173,6 +3294,7 @@ mod tests {
                     display_name: "Repo".to_owned(),
                     license: Some("apache-2.0".to_owned()),
                     variant_of: None,
+                    developer: None,
                     versions: vec![magnitude_service_contracts::models::CandidateVersion {
                         label: "Q4_K_M".to_owned(),
                         model_id: "hf:owner/repo/repo-Q4_K_M.gguf".parse().unwrap(),
@@ -3184,8 +3306,8 @@ mod tests {
                         download_bytes: 100,
                         assessment: Some(fits_assessment()),
                         recommended: true,
-                        catalog_model: None,
                         on_this_computer: None,
+                        drafter: None,
                     }],
                     projector: None,
                     unsupported_architecture: None,
@@ -3200,9 +3322,14 @@ mod tests {
             Box::pin(async {
                 Ok(DrafterCandidatesResponse {
                     candidates: vec![DrafterCandidate {
-                        category: DrafterCategory::CatalogDrafter,
-                        reference: DrafterReference::Catalog {
-                            model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap(),
+                        category: DrafterCategory::CuratedDrafter,
+                        reference: DrafterReference::HuggingFace {
+                            repository: magnitude_service_contracts::models::HuggingFaceRepositoryId::new(
+                                "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF",
+                            )
+                            .unwrap(),
+                            commit: "a".repeat(40),
+                            path: "Qwen3.6-35B-A3B-DFlash-Q8_0.gguf".to_owned(),
                         },
                         name: "Magnitude DFlash for Qwen3.6 35B-A3B".to_owned(),
                         label: "Trained for Qwen3.6 35B-A3B".to_owned(),
@@ -3213,10 +3340,25 @@ mod tests {
                             memory_bytes: 900,
                         },
                         automatic: true,
+                        withheld_reason: None,
                         on_this_computer: false,
                         method: Some(SpeculativeMethod::DFlash),
                     }],
                     entered: None,
+                })
+            })
+        }
+
+        fn contexts(
+            &self,
+            _request: ContextCandidatesRequest,
+        ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>> {
+            Box::pin(async {
+                Ok(ContextCandidatesResponse {
+                    native_limit: 8192,
+                    auto_rung: Some(8192),
+                    auto_shortfall_bytes: None,
+                    rungs: Vec::new(),
                 })
             })
         }
@@ -3338,88 +3480,23 @@ mod tests {
         }
     }
 
-    struct EmptyCatalog;
+    struct EmptyExplore;
 
-    impl CatalogModels for EmptyCatalog {
-        fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>> {
+    impl ExploreCatalog for EmptyExplore {
+        fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>> {
             Box::pin(async {
-                Ok(CatalogModelsResponse {
-                    revision: 0,
-                    reconciliation_complete: true,
+                Ok(ExploreResponse {
                     models: Vec::new(),
+                    families: Vec::new(),
+                    legacy_aliases: std::collections::BTreeMap::new(),
+                    legacy_drafter_aliases: std::collections::BTreeMap::new(),
                 })
             })
-        }
-
-        fn install_catalog_model(
-            &self,
-            model_id: &ModelId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-            let model_id = model_id.to_string();
-            Box::pin(async move { Err(InventoryError::NotFound(model_id)) })
-        }
-
-        fn install_catalog_component(
-            &self,
-            model_id: &ModelId,
-            _component: CatalogComponent,
-        ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-            let model_id = model_id.to_string();
-            Box::pin(async move { Err(InventoryError::NotFound(model_id)) })
-        }
-
-        fn remove_catalog_model_installation(
-            &self,
-            model_id: &ModelId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationRemoval, InventoryError>> {
-            let model_id = model_id.to_string();
-            Box::pin(async move { Err(InventoryError::NotFound(model_id)) })
-        }
-
-        fn watch_catalog(&self) -> BoxStream<'static, ModelDomainInvalidation> {
-            Box::pin(futures_util::stream::empty())
-        }
-    }
-
-    struct NoInstallations;
-
-    impl CatalogInstallations for NoInstallations {
-        fn watch_catalog_installations(
-            &self,
-        ) -> BoxStream<'static, magnitude_service_contracts::models::CatalogInstallationsInvalidation>
-        {
-            Box::pin(futures_util::stream::empty())
-        }
-
-        fn list_catalog_installations(
-            &self,
-        ) -> BoxFuture<'_, Result<CatalogInstallationsResponse, InventoryError>> {
-            Box::pin(async {
-                Ok(CatalogInstallationsResponse {
-                    operations: Vec::new(),
-                })
-            })
-        }
-
-        fn cancel_catalog_installation(
-            &self,
-            id: &CatalogInstallationOperationId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>> {
-            let id = id.0.clone();
-            Box::pin(async move { Err(InventoryError::NotFound(id)) })
-        }
-
-        fn acknowledge_catalog_installation_failure(
-            &self,
-            id: &CatalogInstallationOperationId,
-        ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>> {
-            let id = id.0.clone();
-            Box::pin(async move { Err(InventoryError::NotFound(id)) })
         }
     }
 
     fn local_models_state(local: Arc<StubLocalModels>) -> AppState {
-        AppState::new().with_model_domains(Arc::new(EmptyCatalog), local, Arc::new(NoInstallations))
+        AppState::new().with_model_domains(Arc::new(EmptyExplore), local)
     }
 
     async fn send(app: Router, request: Request<Body>) -> (StatusCode, Value) {
@@ -3443,7 +3520,6 @@ mod tests {
     #[tokio::test]
     async fn local_models_configuration_is_replaced_whole_and_read_back() {
         let state = local_models_state(StubLocalModels::new());
-        let mut changes = state.resource_changes.subscribe();
         let configuration = json!({
             "roots": [{ "kind": "Ollama", "path": "/home/u/.ollama/models", "enabled": true }],
             "added": [{
@@ -3453,7 +3529,8 @@ mod tests {
                 "projector": "mmproj-F16.gguf"
             }],
             "hidden": [local_model_id()],
-            "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }]
+            "drafters": [{ "modelId": local_model_id(), "drafter": { "_tag": "None" } }],
+            "contexts": [{ "modelId": local_model_id(), "context": { "_tag": "Fixed", "tokens": 24576 } }]
         });
         let (status, body) = send(
             test_app(state.clone()),
@@ -3466,10 +3543,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, configuration);
-        assert_eq!(
-            changes.recv().await.unwrap().topic,
-            InferenceResourceTopic::LocalModels
-        );
 
         let (status, body) = send(
             test_app(state),
@@ -3514,7 +3587,6 @@ mod tests {
             json!({ "_tag": "Architecture", "architecture": "deepseek4" })
         );
 
-        let mut changes = state.resource_changes.subscribe();
         let (status, body) = send(
             test_app(state),
             Request::post("/api/v1/local-models/refresh")
@@ -3524,10 +3596,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["revision"], 4);
-        assert_eq!(
-            changes.recv().await.unwrap().topic,
-            InferenceResourceTopic::LocalModels
-        );
     }
 
     #[tokio::test]
@@ -3564,7 +3632,7 @@ mod tests {
 
         let (status, _) = send(
             test_app(state),
-            Request::delete("/api/v1/local-models/qwen3.6-35b-a3b:gguf:q4/files")
+            Request::delete("/api/v1/local-models/not-a-valid-model-id/files")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3702,7 +3770,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["candidates"][0]["category"], "CatalogDrafter");
+        assert_eq!(body["candidates"][0]["category"], "CuratedDrafter");
         assert_eq!(body["candidates"][0]["lineage"], "Lineage");
         assert_eq!(body["candidates"][0]["onThisComputer"], false);
 
@@ -3749,7 +3817,6 @@ mod tests {
     #[tokio::test]
     async fn download_routes_list_start_cancel_and_acknowledge() {
         let state = AppState::new().with_model_downloads(Arc::new(StubModelDownloads));
-        let mut changes = state.resource_changes.subscribe();
 
         let (status, body) = send(
             test_app(state.clone()),
@@ -3774,10 +3841,6 @@ mod tests {
         assert_eq!(body["download"]["id"], "download-1");
         assert_eq!(body["download"]["forModel"], "hf:owner/repo/model.gguf");
         assert_eq!(body["download"]["state"]["totalBytes"], 100);
-        assert_eq!(
-            changes.recv().await.unwrap().topic,
-            InferenceResourceTopic::Downloads
-        );
 
         let (status, body) = send(
             test_app(state.clone()),
@@ -3825,6 +3888,7 @@ mod tests {
             deficit_bytes: 1,
             projector: magnitude_service_contracts::models::ProjectorVerdict::None,
             drafter: DrafterVerdict::None,
+            tight_fit_context: None,
         }
     }
 
@@ -3857,40 +3921,37 @@ mod tests {
                 },
                 template_fingerprint: "template".to_owned(),
                 fingerprint: None,
+                drafter_withheld: false,
+                context_choice: ContextChoice::Auto,
+                drafter_withheld_reason: None,
                 profiles: vec![assessment],
             },
         }
     }
 
     fn assessments_snapshot(
-        catalog: Vec<magnitude_service_contracts::models::ModelAssessmentEntry>,
-        custom: Vec<magnitude_service_contracts::models::ModelAssessmentEntry>,
+        models: Vec<magnitude_service_contracts::models::ModelAssessmentEntry>,
     ) -> ModelAssessmentsSnapshot {
         ModelAssessmentsSnapshot {
             revision: 1,
             environment_id: magnitude_service_contracts::models::AssessmentEnvironmentId(
                 "environment".to_owned(),
             ),
-            catalog: ModelAssessmentDomainSnapshot::Available {
-                source_revision: 3,
-                entries: catalog,
-            },
-            custom: ModelAssessmentDomainSnapshot::Available {
+            models: ModelAssessmentDomainSnapshot::Available {
                 source_revision: 4,
-                entries: custom,
+                entries: models,
             },
             measurement: magnitude_service_contracts::models::MeasurementState::Measured,
         }
     }
 
     async fn standard_models_with_custom_assessment(assessment: ModelAssessment) -> Value {
-        let custom = ModelAssessmentSubject::Custom {
+        let subject = ModelAssessmentSubject {
             model_id: local_model_id(),
         };
-        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(
-            Vec::new(),
-            vec![assessed_entry(custom, assessment)],
-        )));
+        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(vec![
+            assessed_entry(subject, assessment),
+        ])));
         let state = local_models_state(StubLocalModels::new()).with_model_assessments(assessments);
         let (status, body) = send(
             test_app(state),
@@ -3925,8 +3986,8 @@ mod tests {
     #[tokio::test]
     async fn standard_models_list_the_served_context() {
         let ModelAssessment::Fits {
-            profile, served: _, assessment_id, memory, memory_breakdown, residency, projector,
-            drafter,
+            profile, served: _, assessment_id, memory, memory_breakdown, placement, residency,
+            projector, drafter,
         } = fits_assessment()
         else {
             unreachable!()
@@ -3939,6 +4000,7 @@ mod tests {
             assessment_id,
             memory,
             memory_breakdown,
+            placement,
             residency,
             projector,
             drafter,
@@ -3950,7 +4012,7 @@ mod tests {
     #[tokio::test]
     async fn standard_models_omit_a_reasoning_model_without_a_default_effort() {
         let mut entry = assessed_entry(
-            ModelAssessmentSubject::Custom {
+            ModelAssessmentSubject {
                 model_id: local_model_id(),
             },
             fits_assessment(),
@@ -3963,10 +4025,7 @@ mod tests {
             efforts: vec!["none".to_owned(), "high".to_owned()],
             default_effort: None,
         };
-        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(
-            Vec::new(),
-            vec![entry],
-        )));
+        let assessments = Arc::new(StubModelAssessments(assessments_snapshot(vec![entry])));
         let state = local_models_state(StubLocalModels::new()).with_model_assessments(assessments);
         let (status, body) = send(
             test_app(state),
@@ -3987,36 +4046,34 @@ mod tests {
 
     #[test]
     fn only_fitting_models_are_offered() {
-        let catalog_fits = ModelAssessmentSubject::Catalog {
-            model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap(),
-            selection: magnitude_service_contracts::models::CatalogModelSelection::Effective,
+        let explore_fits = ModelAssessmentSubject {
+            model_id: "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"
+                .parse()
+                .unwrap(),
         };
-        let catalog_too_large = ModelAssessmentSubject::Catalog {
-            model_id: "qwen3.6-27b:gguf:q4".parse().unwrap(),
-            selection: magnitude_service_contracts::models::CatalogModelSelection::Effective,
+        let explore_too_large = ModelAssessmentSubject {
+            model_id: "hf:unsloth/Qwen3.6-27B-GGUF/Qwen3.6-27B-UD-Q4_K_XL.gguf"
+                .parse()
+                .unwrap(),
         };
-        let custom_fits = ModelAssessmentSubject::Custom {
+        let custom_fits = ModelAssessmentSubject {
             model_id: "hf:owner/repo/fits.gguf".parse().unwrap(),
         };
-        let custom_unsupported = ModelAssessmentSubject::Custom {
+        let custom_unsupported = ModelAssessmentSubject {
             model_id: "hf:owner/repo/unsupported.gguf".parse().unwrap(),
         };
-        let snapshot = assessments_snapshot(
-            vec![
-                assessed_entry(catalog_fits.clone(), fits_assessment()),
-                assessed_entry(catalog_too_large, does_not_fit_assessment()),
-            ],
-            vec![
-                assessed_entry(custom_fits.clone(), fits_assessment()),
-                assessed_entry(custom_unsupported, unsupported_assessment()),
-            ],
-        );
+        let snapshot = assessments_snapshot(vec![
+            assessed_entry(explore_fits.clone(), fits_assessment()),
+            assessed_entry(explore_too_large, does_not_fit_assessment()),
+            assessed_entry(custom_fits.clone(), fits_assessment()),
+            assessed_entry(custom_unsupported, unsupported_assessment()),
+        ]);
         assert_eq!(
             offered_models(&snapshot)
                 .into_keys()
                 .collect::<Vec<_>>(),
             {
-                let mut expected = vec![catalog_fits, custom_fits];
+                let mut expected = vec![explore_fits, custom_fits];
                 expected.sort();
                 expected
             }
@@ -4033,7 +4090,7 @@ mod tests {
             (
                 custom_model(
                     hf_id.clone(),
-                    CustomModelOrigin::Added {
+                    LocalModelOrigin::Added {
                         repository,
                         commit: "c".repeat(40),
                     },
@@ -4043,7 +4100,7 @@ mod tests {
             (
                 custom_model(
                     hf_id.clone(),
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::HuggingFaceCache,
                     },
                 ),
@@ -4055,7 +4112,7 @@ mod tests {
             (
                 custom_model(
                     hf_id,
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::LmStudio,
                     },
                 ),
@@ -4064,7 +4121,7 @@ mod tests {
             (
                 custom_model(
                     local_model_id(),
-                    CustomModelOrigin::Found {
+                    LocalModelOrigin::Found {
                         source: FoundSource::Folder {
                             path: "/models".into(),
                         },
@@ -4075,7 +4132,7 @@ mod tests {
         ];
         for (model, (owned_by, description)) in cases {
             assert_eq!(
-                custom_model_source(&model),
+                local_model_source(&model),
                 (owned_by, description.to_owned())
             );
         }
@@ -4102,6 +4159,8 @@ mod tests {
     fn exported_document_declares_every_custom_model_operation() {
         let value = serde_json::to_value(openapi().unwrap()).unwrap();
         for (path, method) in [
+            ("/api/v1/residency/idle-timeout", "get"),
+            ("/api/v1/residency/idle-timeout", "put"),
             ("/api/v1/local-models/configuration", "get"),
             ("/api/v1/local-models/configuration", "put"),
             ("/api/v1/local-models", "get"),
@@ -4130,17 +4189,103 @@ mod tests {
             "DrafterVerdict",
             "ProjectorVerdict",
             "ModelFingerprint",
-            "CustomModel",
+            "LocalModel",
             "LocalModelsConfiguration",
             "HuggingFaceCredential",
             "HuggingFaceAccess",
             "CandidateInspection",
             "DrafterCandidate",
+            "DrafterWithheldReason",
+            "ModelIdleTimeout",
         ] {
             assert!(
                 schemas[schema].is_object(),
                 "schema {schema} is not exported"
             );
         }
+    }
+
+    struct StubModelIdleTimeout {
+        current: std::sync::Mutex<ModelIdleTimeout>,
+    }
+
+    impl ModelIdleTimeoutController for StubModelIdleTimeout {
+        fn current(&self) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+            let value = *self.current.lock().unwrap();
+            Box::pin(async move { Ok(value) })
+        }
+
+        fn set_idle_timeout(
+            &self,
+            timeout: ModelIdleTimeout,
+        ) -> BoxFuture<'_, Result<ModelIdleTimeout, InventoryError>> {
+            *self.current.lock().unwrap() = timeout;
+            Box::pin(async move { Ok(timeout) })
+        }
+    }
+
+    #[tokio::test]
+    async fn model_idle_timeout_endpoints_read_update_and_reject_zero() {
+        let controller = Arc::new(StubModelIdleTimeout {
+            current: std::sync::Mutex::new(ModelIdleTimeout {
+                minutes: std::num::NonZeroU16::new(60),
+            }),
+        });
+        let state = AppState::new()
+            .with_model_idle_timeout(controller)
+            .with_authorization("secret-token");
+
+        let unauth = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/residency/idle-timeout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let initial = test_app(state.clone())
+            .oneshot(
+                Request::get("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let initial_body: Value =
+            serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(initial_body, json!({ "minutes": 60 }));
+
+        let updated = test_app(state.clone())
+            .oneshot(
+                Request::put("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "minutes": null }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let updated_body: Value =
+            serde_json::from_slice(&updated.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(updated_body, json!({ "minutes": null }));
+
+        let zero = test_app(state)
+            .oneshot(
+                Request::put("/api/v1/residency/idle-timeout")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "minutes": 0 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

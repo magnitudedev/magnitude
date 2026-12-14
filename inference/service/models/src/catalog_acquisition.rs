@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt;
 use magnitude_service_contracts::models::{
-    ModelFile, ModelFileRole, ModelPackage, ModelPackageSource, RecommendableModel,
-    ServableModelBundle, SpeculativeDraftSource, SpeculativeMethod,
+    ModelFile, ModelFileRole, ModelPackage, ModelPackageSource, ServableModelBundle,
+    SpeculativeDraftSource, SpeculativeMethod,
 };
 use magnitude_service_contracts::{
     DownloadEventStream, InventoryError, ModelDownloadEvent, ModelSource,
 };
+
+use crate::catalog::RecommendableModel;
 
 use crate::inventory::{
     ManagedModelStore, catalog_components_present, components_for_catalog_package, hf_repo_dir,
@@ -36,6 +38,8 @@ pub struct AcquiredDrafter {
 pub struct AcquiredCatalogModel {
     /// The primary weights GGUF (its first shard when sharded).
     pub target: AcquiredFile,
+    /// All target weights GGUF files in shard order (always non-empty; first is `target`).
+    pub target_files: Vec<AcquiredFile>,
     pub drafter: Option<AcquiredDrafter>,
     pub projector: Option<AcquiredFile>,
 }
@@ -58,7 +62,14 @@ impl ManagedModelStore {
             Some(draft) => Some(self.acquire_package(draft, &progress).await?),
             None => None,
         };
-        let target_file = acquired(&target_snapshot, primary_weights(target)?);
+        let target_files: Vec<AcquiredFile> = target
+            .ordered_weights()
+            .into_iter()
+            .map(|file| acquired(&target_snapshot, file))
+            .collect();
+        let target_file = target_files.first().cloned().ok_or_else(|| {
+            InventoryError::Integrity(format!("package {} has no weights", target.id.0))
+        })?;
         let projector = target
             .files
             .iter()
@@ -77,6 +88,7 @@ impl ManagedModelStore {
         };
         Ok(AcquiredCatalogModel {
             target: target_file,
+            target_files,
             drafter,
             projector,
         })
@@ -185,14 +197,9 @@ fn bundle_parts(
 
 /// A package's primary weights file: the sole weights file, or the first shard.
 fn primary_weights(package: &ModelPackage) -> Result<&ModelFile, InventoryError> {
-    package
-        .files
-        .iter()
-        .filter(|file| file.role == ModelFileRole::Weights)
-        .min_by(|left, right| left.path.cmp(&right.path))
-        .ok_or_else(|| {
-            InventoryError::Integrity(format!("package {} has no weights", package.id.0))
-        })
+    package.primary_weights().ok_or_else(|| {
+        InventoryError::Integrity(format!("package {} has no weights", package.id.0))
+    })
 }
 
 fn acquired(snapshot: &Path, file: &ModelFile) -> AcquiredFile {

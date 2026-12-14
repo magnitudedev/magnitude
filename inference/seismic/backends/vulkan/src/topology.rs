@@ -1,30 +1,18 @@
 //! The Vulkan backend's description of its devices in the topology's terms
-//! (`seismic_topology::VulkanReport`): its memory types and imported host
-//! pages, as kinds.
+//! (`seismic_topology::VulkanReport`): its memory types, as kinds.
 
 use crate::DeviceHandle;
 use seismic_lang::registry::BackendName;
 use seismic_topology::{
-    Contract, Diagnostic, DiagnosticSource, ExecutorKind, HostReads, KindMemory, KindReport, Obtained, Reach,
-    Reservation, ReservationChunks, Reserving, VulkanHeap, VulkanMemory, VulkanReport,
+    Diagnostic, DiagnosticSource, ExecutorKind, HostNode, HostReads, KindMemory, KindReport,
+    PciLocation, Reach, VulkanHeap, VulkanMemory, VulkanReport,
 };
 
-/// The kind identifier of imported host pages; every memory type's is its
-/// index.
-pub const IMPORTED_KIND: u32 = u32::MAX;
-
-/// How `facts` reserves in `kind`.
-fn reserving(facts: &crate::Facts, kind: u32) -> Reserving {
-    facts.reservation(kind).map(|form| form.map(vulkan_reservation))
-}
-
-/// The kinds of `layout`, each reserving as `reserving` says: each memory
-/// type a kind on its heap, which the host maps where the type is mappable,
-/// through its caches where it is host-cached, and only the device reaches
-/// otherwise; and imported host pages, where a reservation can be backed in
-/// them or says why not.
-fn layout_kinds(layout: &crate::MemoryLayout, reserving: impl Fn(u32) -> Reserving) -> Vec<KindReport> {
-    let mut kinds = (0..)
+/// The kinds of `layout`: each memory type a kind on its heap, which the
+/// host maps where the type is mappable, through its caches where it is
+/// host-cached, and only the device reaches otherwise.
+pub(crate) fn layout_kinds(layout: &crate::MemoryLayout) -> Vec<KindReport> {
+    (0..)
         .zip(&layout.types)
         .map(|(id, memory)| {
             let heap = &layout.heaps[memory.heap as usize];
@@ -36,54 +24,72 @@ fn layout_kinds(layout: &crate::MemoryLayout, reserving: impl Fn(u32) -> Reservi
                     (true, false) => Reach::Mapped { reads: HostReads::Uncached },
                     (false, _) => Reach::Device,
                 },
-                obtained: Obtained::Allocated,
                 memory: KindMemory::Heap { index: memory.heap as usize, device_local: heap.device_local, bytes: heap.bytes },
-                reservation: reserving(id),
             }
         })
-        .collect::<Vec<_>>();
-    let imported = reserving(IMPORTED_KIND);
-    if imported != Ok(None) {
-        kinds.push(KindReport {
-            id: IMPORTED_KIND,
-            name: "imported host pages".into(),
-            reach: Reach::Mapped { reads: HostReads::Cached },
-            obtained: Obtained::ImportedHostPages,
-            memory: KindMemory::HostRam,
-            reservation: imported,
-        });
-    }
-    kinds
+        .collect()
 }
 
-/// The kinds `facts` allocates.
-pub(crate) fn kinds(facts: &crate::Facts) -> Vec<KindReport> {
-    layout_kinds(&facts.memory, |kind| reserving(facts, kind))
+/// The kinds `info` allocates.
+pub(crate) fn kinds(info: &crate::DeviceInfo) -> Vec<KindReport> {
+    layout_kinds(&info.memory)
 }
 
-/// `layout`'s heaps as its report states them.
+/// `layout`'s physical heaps as its report states them. Dynamic
+/// `VK_EXT_memory_budget` `heapBudget` is read live through status samples,
+/// never frozen into static `DeviceTopology` capacity (#382).
 fn heaps(layout: &crate::MemoryLayout) -> Vec<VulkanHeap> {
-    layout.heaps.iter().map(|heap| VulkanHeap { bytes: heap.bytes, device_local: heap.device_local }).collect()
+    layout
+        .heaps
+        .iter()
+        .map(|heap| VulkanHeap {
+            bytes: heap.bytes,
+            device_local: heap.device_local,
+        })
+        .collect()
 }
 
 /// Every Vulkan device's report, with its handle, which status samples
-/// read; why none can be enumerated, as `diagnostics`.
-pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(VulkanReport, DeviceHandle)> {
-    match crate::discover() {
+/// read, and its PCI bus location when reported; why none can be enumerated,
+/// as `diagnostics`.
+pub fn describe(
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(VulkanReport, DeviceHandle, Option<PciLocation>)> {
+    tracing::debug!("describing Vulkan topology");
+    match crate::discover_reported() {
         Err(error) => {
+            tracing::debug!(%error, "Vulkan discovery unavailable");
             diagnostics.push(Diagnostic {
                 source: DiagnosticSource::Backend(BackendName::Vulkan),
                 message: error.to_string(),
             });
             Vec::new()
         }
-        Ok(descriptions) => {
-            if descriptions.is_empty() {
+        Ok((descriptions, skipped)) => {
+            let skipped_count = skipped.len();
+            for message in skipped {
+                diagnostics.push(Diagnostic {
+                    source: DiagnosticSource::Backend(BackendName::Vulkan),
+                    message,
+                });
+            }
+            if descriptions.is_empty() && skipped_count == 0 {
                 diagnostics.push(Diagnostic::no_device(BackendName::Vulkan));
             }
+            tracing::debug!(
+                device_count = descriptions.len(),
+                skipped_count,
+                "described Vulkan topology"
+            );
             descriptions
                 .iter()
-                .map(|description| (vulkan_report(description), description.handle.clone()))
+                .map(|description| {
+                    (
+                        vulkan_report(description),
+                        description.handle.clone(),
+                        description.info.pci,
+                    )
+                })
                 .collect()
         }
     }
@@ -91,7 +97,7 @@ pub fn describe(diagnostics: &mut Vec<Diagnostic>) -> Vec<(VulkanReport, DeviceH
 
 /// The Vulkan backend's description of one device.
 fn vulkan_report(description: &crate::Description) -> VulkanReport {
-    let device = &description.facts;
+    let device = &description.info;
     let kind = match device.device_type {
         crate::DeviceType::Cpu => ExecutorKind::Cpu,
         crate::DeviceType::Integrated => ExecutorKind::IntegratedGpu,
@@ -110,28 +116,26 @@ fn vulkan_report(description: &crate::Description) -> VulkanReport {
             device.driver_id, device.driver_version
         ),
         max_allocation: device.limits.max_allocation_bytes,
+        least_object: crate::memory::least_object(device),
+        host_node: HostNode::Any,
         memory: VulkanMemory {
             luid: device.luid,
             heaps: heaps(&device.memory),
+            drm: None,
         },
         kinds: kinds(device),
-    }
-}
-
-/// The reservation a Vulkan device's form describes: chunks of its unit,
-/// addressed through a record table in upload storage.
-fn vulkan_reservation(form: crate::ReservationForm) -> Reservation {
-    Reservation {
-        granule: form.granule,
-        host_addressed: form.host_addressed,
-        chunks: Some(ReservationChunks { unit: form.chunk_unit, table: Contract::Upload, whole: false }),
+        properties: description
+            .properties(&Default::default())
+            .ok()
+            .map(seismic_lang::device::DeviceProperties::Vulkan),
+        has_side_queue: device.side_family.is_some(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::layout_kinds;
-    use crate::{MemoryHeap, MemoryLayout, MemoryType, facts::chunk_backing};
+    use crate::{MemoryHeap, MemoryLayout, MemoryType};
     use seismic_topology::fixtures::{self, Layout};
     use seismic_topology::{Reports, VulkanReport};
 
@@ -160,10 +164,9 @@ mod tests {
         }
     }
 
-    /// Every recorded Vulkan device's kinds are the ones this backend
-    /// declares for its memory layout: each kind's reach, memory and
-    /// obtaining, and which kinds reserve. How one reserves is the
-    /// recording's.
+    /// Every recorded Vulkan device's memory types are the kinds this
+    /// backend declares for its memory layout: each kind's reach and
+    /// memory.
     #[test]
     fn the_recorded_vulkan_kinds_are_the_backends() {
         let only = |reports: Reports| reports.vulkan.into_iter().next().unwrap();
@@ -173,22 +176,33 @@ mod tests {
             (only(fixtures::gb10()), fixtures::GB10_LAYOUT),
             (fixtures::strix_halo_linux_vulkan(), fixtures::RADV_LAYOUT),
             (only(fixtures::strix_halo_windows()), fixtures::STRIX_HALO_WINDOWS_LAYOUT),
+            (only(fixtures::radeon_780m_windows()), fixtures::RADEON_780M_WINDOWS_LAYOUT),
+            (only(fixtures::ryzen_7530u_windows()), fixtures::RADEON_780M_WINDOWS_LAYOUT),
             (only(fixtures::lunar_lake()), fixtures::LUNAR_LAKE_LAYOUT),
+            (only(fixtures::arrow_lake_linux()), fixtures::ARROW_LAKE_ANV_LAYOUT),
             (ryzen_igpu, fixtures::RADV_LAYOUT),
             (rtx4070, fixtures::RTX4070_LAYOUT),
             (only(fixtures::a10_8q()), fixtures::A10_8Q_LAYOUT),
         ] {
             let layout = layout(&report, recorded);
-            let memory_is_host = report.memory_is_host.unwrap();
-            let reservation = |kind| {
-                let recorded = report.kinds.iter().find(|each| each.id == kind);
-                recorded.map_or(Ok(None), |recorded| recorded.reservation.clone())
-            };
-            // Whether a device maps at a placed address is recorded only by
-            // what reserves, so a kind may reserve under either answer.
-            let reserves = |kind| [false, true].iter().any(|&placed| chunk_backing(&layout, memory_is_host, placed, kind).is_some());
-            let declared = layout_kinds(&layout, |kind| if reserves(kind) { reservation(kind) } else { Ok(None) });
-            assert_eq!(declared, report.kinds, "{}", report.name);
+            assert_eq!(layout_kinds(&layout), report.kinds, "{}", report.name);
         }
+    }
+
+    #[test]
+    fn heaps_report_physical_sizes_without_freezing_discovery_budgets() {
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 9_126_805_504, device_local: true },
+                MemoryHeap { bytes: 16 << 30, device_local: false },
+                MemoryHeap { bytes: 256 << 20, device_local: true },
+            ],
+            types: Vec::new(),
+        };
+        let reported = super::heaps(&layout);
+        assert_eq!(reported.len(), 3);
+        assert_eq!((reported[0].bytes, reported[0].device_local), (9_126_805_504, true));
+        assert_eq!((reported[1].bytes, reported[1].device_local), (16 << 30, false));
+        assert_eq!((reported[2].bytes, reported[2].device_local), (256 << 20, true));
     }
 }

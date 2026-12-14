@@ -2,7 +2,7 @@ import { useCallback, useMemo } from "react"
 import { Option, type Equivalence } from "effect"
 import { Atom, Result, useAtomSet, useAtomValue } from "@effect-atom/atom-react"
 import {
-  type CatalogFormModelId,
+  type HuggingFaceFormModelId,
   type LocalModelsState,
   type SlotId,
   type SlotSelection,
@@ -130,7 +130,7 @@ export function useLocalModelActions() {
   return {
     ...mutations,
     installAndAssign: useCallback((
-      modelId: CatalogFormModelId,
+      modelId: HuggingFaceFormModelId,
       slotId: SlotId,
       reasoningEffort: SlotSelection["reasoningEffort"],
     ) => {

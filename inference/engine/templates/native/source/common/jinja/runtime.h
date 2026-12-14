@@ -52,8 +52,35 @@ void enable_debug(bool enable);
 using visitor_pair = std::pair<std::string, std::vector<statement *>>;
 using visitor_fn = std::function<void(bool, statement *, std::vector<visitor_pair>)>;
 
+struct exec_state {
+    size_t depth = 0;
+    size_t steps = 0;
+    size_t max_depth = JINJA_RECURSIVE_LIMIT;
+    size_t max_steps = JINJA_DEFAULT_MAX_STEPS;
+    size_t max_output_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES;
+    size_t max_collection_size = JINJA_DEFAULT_MAX_COLLECTION_SIZE;
+
+    void check_step(size_t cost = 1) {
+        if (cost > max_steps || steps > max_steps - cost) {
+            throw std::runtime_error("template execution exceeded step limit (" + std::to_string(max_steps) + ")");
+        }
+        steps += cost;
+    }
+    void check_output_bytes(size_t bytes) const {
+        if (bytes > max_output_bytes) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_output_bytes) + ")");
+        }
+    }
+    void check_collection_size(size_t count) const {
+        if (count > max_collection_size) {
+            throw std::runtime_error("template collection exceeded size limit (" + std::to_string(max_collection_size) + ")");
+        }
+    }
+};
+
 struct context {
     std::shared_ptr<std::string> src; // for debugging; use shared_ptr to avoid copying on scope creation
+    std::shared_ptr<exec_state> state; // shared across child/macro/caller scopes for unified depth & budget limits
     std::time_t current_time; // for functions that need current time
 
     bool is_get_stats = false; // whether to collect stats
@@ -61,49 +88,81 @@ struct context {
     visitor_fn visitor;
 
     // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
-        env = mk_val<value_object>();
-        env->has_builtins = false; // context object has no builtins
-        env->insert("true",  mk_val<value_bool>(true));
-        env->insert("True",  mk_val<value_bool>(true));
-        env->insert("false", mk_val<value_bool>(false));
-        env->insert("False", mk_val<value_bool>(false));
-        env->insert("none",  mk_val<value_none>());
-        env->insert("None",  mk_val<value_none>());
+    context(std::string src = "")
+        : src(std::make_shared<std::string>(std::move(src))),
+          state(std::make_shared<exec_state>()) {
+        env.reserve(16);
+        auto v_true  = mk_val<value_bool>(true);
+        auto v_false = mk_val<value_bool>(false);
+        auto v_none  = mk_val<value_none>();
+        env.emplace("true",  v_true);
+        env.emplace("True",  std::move(v_true));
+        env.emplace("false", v_false);
+        env.emplace("False", std::move(v_false));
+        env.emplace("none",  v_none);
+        env.emplace("None",  std::move(v_none));
         current_time = std::time(nullptr);
     }
     ~context() = default;
 
-    context(const context & parent) : context() {
-        // inherit variables (for example, when entering a new scope)
-        auto & pvar = parent.env->as_ordered_object();
-        for (const auto & pair : pvar) {
-            set_val(pair.first, pair.second);
-        }
-        current_time = parent.current_time;
-        is_get_stats = parent.is_get_stats;
-        src = parent.src;
+    context(const context & parent)
+        : src(parent.src),
+          state(parent.state),
+          current_time(parent.current_time),
+          is_get_stats(parent.is_get_stats),
+          env(parent.env) {}
+
+    value * find_val(const std::string & name) {
+        auto it = env.find(name);
+        return it == env.end() ? nullptr : &it->second;
     }
 
     value get_val(const std::string & name) {
-        value default_val = mk_val<value_undefined>(name);
-        return env->at(name, default_val);
+        auto it = env.find(name);
+        return it == env.end() ? mk_val<value_undefined>(name) : it->second;
     }
 
     void set_val(const std::string & name, const value & val) {
-        env->insert(name, val);
+        if (iteration_assignments) {
+            auto it = env.find(name);
+            iteration_assignments->emplace_back(name, it != env.end() ? it->second : nullptr);
+            if (it != env.end()) {
+                it->second = val;
+            } else {
+                env.emplace(name, val);
+            }
+        } else {
+            env[name] = val;
+        }
     }
 
-    void set_val(const value & name, const value & val) {
-        env->insert(name, val);
+    // Each assignment made while a loop iteration runs, with the value its name had (null when it
+    // had none), so the iteration's scope ends with it: Jinja gives every iteration of a loop body
+    // its own scope. Null outside a loop body; a copied context starts outside one.
+    std::vector<std::pair<std::string, value>> * iteration_assignments = nullptr;
+
+    // Undo the iteration's assignments, latest first.
+    void end_iteration() {
+        for (auto it = iteration_assignments->rbegin(); it != iteration_assignments->rend(); ++it) {
+            if (it->second) {
+                env[it->first] = std::move(it->second);
+            } else {
+                env.erase(it->first);
+            }
+        }
+        iteration_assignments->clear();
     }
 
     void print_vars() const {
-        printf("Context Variables:\n%s\n", value_to_json(env, 2).c_str());
+        auto obj = mk_val<value_object>();
+        for (const auto & pair : env) {
+            obj->insert(pair.first, pair.second);
+        }
+        printf("Context Variables:\n%s\n", value_to_json(obj, 2).c_str());
     }
 
 private:
-    value_object env;
+    std::unordered_map<std::string, value> env;
 };
 
 // utils for visiting AST nodes
@@ -140,13 +199,17 @@ private:
 template<typename T>
 static void chk_type(const statement_ptr & ptr) {
     if (!ptr) return; // Allow null for optional fields
-    assert(dynamic_cast<T *>(ptr.get()) != nullptr);
+    if (dynamic_cast<T *>(ptr.get()) == nullptr) {
+        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
+    }
 }
 
 template<typename T, typename U>
 static void chk_type(const statement_ptr & ptr) {
     if (!ptr) return;
-    assert(dynamic_cast<T *>(ptr.get()) != nullptr || dynamic_cast<U *>(ptr.get()) != nullptr);
+    if (dynamic_cast<T *>(ptr.get()) == nullptr && dynamic_cast<U *>(ptr.get()) == nullptr) {
+        throw std::runtime_error("Unexpected AST node type: " + ptr->type());
+    }
 }
 
 // Base Types
@@ -257,6 +320,25 @@ struct noop_statement : public statement {
     std::string type() const override { return "Noop"; }
     value execute_impl(context &) override {
         return mk_val<value_undefined>();
+    }
+};
+
+// evaluate an expression for its side effects without emitting output (`{% do ... %}`)
+struct do_statement : public statement {
+    statement_ptr expr;
+
+    explicit do_statement(statement_ptr && expr) : expr(std::move(expr)) {
+        chk_type<expression>(this->expr);
+    }
+    std::string type() const override { return "Do"; }
+    value execute_impl(context & ctx) override {
+        expr->execute(ctx);
+        return mk_val<value_undefined>();
+    }
+    void visit(context & ctx) override {
+        ctx.visitor(false, this, {
+            {"expr", {expr.get()}}
+        });
     }
 };
 
@@ -538,11 +620,11 @@ struct select_expression : public expression {
     }
     std::string type() const override { return "SelectExpression"; }
     value execute_impl(context & ctx) override {
-        auto predicate = test->execute_impl(ctx);
+        auto predicate = test->execute(ctx);
         if (!predicate->as_bool()) {
             return mk_val<value_undefined>();
         }
-        return lhs->execute_impl(ctx);
+        return lhs->execute(ctx);
     }
     void visit(context & ctx) override {
         ctx.visitor(false, this, {
@@ -641,10 +723,12 @@ struct keyword_argument_expression : public expression {
 
 struct spread_expression : public expression {
     statement_ptr argument;
-    explicit spread_expression(statement_ptr && argument) : argument(std::move(argument)) {
+    bool is_kwargs = false;
+    explicit spread_expression(statement_ptr && argument, bool is_kwargs = false)
+        : argument(std::move(argument)), is_kwargs(is_kwargs) {
         chk_type<expression>(this->argument);
     }
-    std::string type() const override { return "SpreadExpression"; }
+    std::string type() const override { return is_kwargs ? "KwargsSpreadExpression" : "SpreadExpression"; }
     void visit(context & ctx) override {
         ctx.visitor(false, this, {
             {"argument", {argument.get()}}
@@ -721,20 +805,38 @@ struct rethrown_exception : public std::exception {
 
 //////////////////////
 
-static void gather_string_parts_recursive(const value & val, value_string & parts) {
+static void gather_string_parts_recursive(const value & val, value_string & parts, size_t & total_bytes, size_t max_bytes, int depth = 0) {
+    if (depth > JINJA_RECURSIVE_LIMIT) {
+        throw std::runtime_error("maximum recursion depth exceeded");
+    }
     // TODO: probably allow print value_none as "None" string? currently this breaks some templates
     if (is_val<value_string>(val)) {
         const auto & str_val = cast_val<value_string>(val)->val_str;
+        const size_t add = str_val.length();
+        if (add > max_bytes || total_bytes > max_bytes - add) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
+        total_bytes += add;
         parts->val_str.append(str_val);
     } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
         std::string str_val = val->as_string().str();
+        const size_t add = str_val.size();
+        if (add > max_bytes || total_bytes > max_bytes - add) {
+            throw std::runtime_error("template output exceeded byte limit (" + std::to_string(max_bytes) + ")");
+        }
+        total_bytes += add;
         parts->val_str.append(str_val);
     } else if (is_val<value_array>(val)) {
-        auto items = cast_val<value_array>(val)->as_array();
+        const auto & items = cast_val<value_array>(val)->as_array();
         for (const auto & item : items) {
-            gather_string_parts_recursive(item, parts);
+            gather_string_parts_recursive(item, parts, total_bytes, max_bytes, depth + 1);
         }
     }
+}
+
+static void gather_string_parts_recursive(const value & val, value_string & parts) {
+    size_t total_bytes = parts->val_str.length();
+    gather_string_parts_recursive(val, parts, total_bytes, JINJA_DEFAULT_MAX_OUTPUT_BYTES, 0);
 }
 
 static std::string render_string_parts(const value_string & parts) {
@@ -758,9 +860,10 @@ struct runtime {
         return results;
     }
 
-    static value_string gather_string_parts(const value & val) {
+    static value_string gather_string_parts(const value & val, size_t max_bytes = JINJA_DEFAULT_MAX_OUTPUT_BYTES) {
         value_string parts = mk_val<value_string>();
-        gather_string_parts_recursive(val, parts);
+        size_t total_bytes = 0;
+        gather_string_parts_recursive(val, parts, total_bytes, max_bytes, 0);
         // join consecutive parts with the same type
         auto & p = parts->val_str.parts;
         if (p.empty()) {

@@ -21,8 +21,38 @@ static bool is_type(const statement_ptr & ptr) {
 class parser {
     const std::vector<token> & tokens;
     size_t current = 0;
+    int depth = 0;
 
     std::string source; // for error reporting
+
+    struct depth_guard {
+        parser & p;
+        explicit depth_guard(parser & p) : p(p) {
+            if (p.depth >= JINJA_RECURSIVE_LIMIT) {
+                throw parser_exception(
+                    "template is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep",
+                    p.source, p.peek().pos);
+            }
+            ++p.depth;
+        }
+        ~depth_guard() { --p.depth; }
+    };
+
+    struct chain_depth_guard {
+        parser & p;
+        int added = 0;
+        explicit chain_depth_guard(parser & p) : p(p) {}
+        void step() {
+            if (p.depth >= JINJA_RECURSIVE_LIMIT) {
+                throw parser_exception(
+                    "template is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep",
+                    p.source, p.peek().pos);
+            }
+            ++p.depth;
+            ++added;
+        }
+        ~chain_depth_guard() { p.depth -= added; }
+    };
 
 public:
     parser(const std::vector<token> & t, const std::string & src) : tokens(t), source(src) {}
@@ -39,8 +69,9 @@ public:
     template<typename T, typename... Args>
     std::unique_ptr<T> mk_stmt(size_t start_pos, Args&&... args) {
         auto ptr = std::make_unique<T>(std::forward<Args>(args)...);
-        assert(start_pos < tokens.size());
-        ptr->pos = tokens[start_pos].pos;
+        ptr->pos = start_pos < tokens.size()
+            ? tokens[start_pos].pos
+            : (tokens.empty() ? 0 : tokens.back().pos);
         return ptr;
     }
 
@@ -94,6 +125,7 @@ private:
     }
 
     statement_ptr parse_any() {
+        depth_guard dg(*this);
         size_t start_pos = current;
         switch (peek().t) {
             case token::comment:
@@ -204,11 +236,16 @@ private:
             expect(token::close_statement, "Expected %}");
             result = mk_stmt<filter_statement>(start_pos, std::move(filter_node), std::move(body));
 
+        } else if (name == "do") {
+            auto expr = parse_expression();
+            expect(token::close_statement, "Expected %}");
+            result = mk_stmt<do_statement>(start_pos, std::move(expr));
+
         } else if (name == "generation" || name == "endgeneration") {
             // Ignore generation blocks (transformers-specific)
             // See https://github.com/huggingface/transformers/pull/30650 for more information.
+            expect(token::close_statement, "Expected %}");
             result = mk_stmt<noop_statement>(start_pos);
-            ++current;
 
         } else {
             throw std::runtime_error("Unknown statement: " + name);
@@ -239,6 +276,7 @@ private:
     }
 
     statement_ptr parse_if_statement(size_t start_pos) {
+        depth_guard dg(*this);
         auto test = parse_expression();
         expect(token::close_statement, "Expected %}");
 
@@ -338,6 +376,7 @@ private:
             auto test = parse_logical_or_expression();
             if (is_identifier("else")) {
                 // Ternary expression with else
+                depth_guard dg(*this);
                 size_t pos0 = current;
                 ++current; // consume 'else'
                 auto false_expr = parse_if_expression(); // recurse to support chained ternaries
@@ -351,8 +390,10 @@ private:
     }
 
     statement_ptr parse_logical_or_expression() {
+        chain_depth_guard cg(*this);
         auto left = parse_logical_and_expression();
         while (is_identifier("or")) {
+            cg.step();
             size_t start_pos = current;
             token op = next();
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_logical_and_expression());
@@ -361,8 +402,10 @@ private:
     }
 
     statement_ptr parse_logical_and_expression() {
+        chain_depth_guard cg(*this);
         auto left = parse_logical_negation_expression();
         while (is_identifier("and")) {
+            cg.step();
             size_t start_pos = current;
             auto op = next();
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_logical_negation_expression());
@@ -373,6 +416,7 @@ private:
     statement_ptr parse_logical_negation_expression() {
         // Try parse unary operators
         if (is_identifier("not")) {
+            depth_guard dg(*this);
             size_t start_pos = current;
             auto op = next();
             return mk_stmt<unary_expression>(start_pos, op, parse_logical_negation_expression());
@@ -383,6 +427,7 @@ private:
     statement_ptr parse_comparison_expression() {
         // NOTE: membership has same precedence as comparison
         // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in 'banana')))
+        chain_depth_guard cg(*this);
         auto left = parse_additive_expression();
         while (true) {
             token op;
@@ -396,14 +441,17 @@ private:
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
             } else break;
+            cg.step();
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_additive_expression());
         }
         return left;
     }
 
     statement_ptr parse_additive_expression() {
+        chain_depth_guard cg(*this);
         auto left = parse_multiplicative_expression();
         while (is(token::additive_binary_operator)) {
+            cg.step();
             size_t start_pos = current;
             auto op = next();
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_multiplicative_expression());
@@ -412,8 +460,10 @@ private:
     }
 
     statement_ptr parse_multiplicative_expression() {
+        chain_depth_guard cg(*this);
         auto left = parse_test_expression();
         while (is(token::multiplicative_binary_operator)) {
+            cg.step();
             size_t start_pos = current;
             auto op = next();
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_test_expression());
@@ -421,24 +471,54 @@ private:
         return left;
     }
 
+    bool starts_bare_test_arg() const {
+        if (current >= tokens.size()) return false;
+        const auto & t = peek();
+        switch (t.t) {
+            case token::numeric_literal:
+            case token::string_literal:
+            case token::open_square_bracket:
+            case token::open_curly_bracket:
+                return true;
+            case token::identifier:
+                return t.value != "and" && t.value != "or" && t.value != "not"
+                    && t.value != "in" && t.value != "is" && t.value != "if"
+                    && t.value != "else" && t.value != "elif" && t.value != "endif"
+                    && t.value != "for" && t.value != "endfor" && t.value != "as"
+                    && t.value != "with" && t.value != "without";
+            default:
+                return false;
+        }
+    }
+
     statement_ptr parse_test_expression() {
+        chain_depth_guard cg(*this);
         auto operand = parse_filter_expression();
         while (is_identifier("is")) {
+            cg.step();
             size_t start_pos = current;
             ++current; // consume 'is'
             bool negate = false;
             if (is_identifier("not")) { ++current; negate = true; }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (starts_bare_test_arg()) {
+                size_t arg_pos = current;
+                statements args;
+                args.push_back(parse_call_member_expression());
+                test_id = mk_stmt<call_expression>(arg_pos, std::move(test_id), std::move(args));
+            }
             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
         return operand;
     }
 
     statement_ptr parse_filter_expression() {
+        chain_depth_guard cg(*this);
         auto operand = parse_call_member_expression();
         while (is(token::pipe)) {
+            cg.step();
             size_t start_pos = current;
             ++current; // consume pipe
             auto filter = parse_primary_expression();
@@ -457,6 +537,7 @@ private:
     }
 
     statement_ptr parse_call_expression(statement_ptr callee) {
+        depth_guard dg(*this);
         size_t start_pos = current;
         auto expr = mk_stmt<call_expression>(start_pos, std::move(callee), parse_args());
         auto member = parse_member_expression(std::move(expr)); // foo.x().y
@@ -471,11 +552,16 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
+            // unpacking: **expr (kwargs) or *expr (positional)
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                bool is_kwargs = false;
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+                    ++current; // consume second *
+                    is_kwargs = true;
+                }
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), is_kwargs);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {
@@ -496,8 +582,10 @@ private:
     }
 
     statement_ptr parse_member_expression(statement_ptr object) {
+        chain_depth_guard cg(*this);
         size_t start_pos = current;
         while (is(token::dot) || is(token::open_square_bracket)) {
+            cg.step();
             auto op = next();
             bool computed = op.t == token::open_square_bracket;
             statement_ptr prop;
@@ -546,6 +634,7 @@ private:
     }
 
     statement_ptr parse_primary_expression() {
+        depth_guard dg(*this);
         size_t start_pos = current;
         auto t = next();
         switch (t.t) {

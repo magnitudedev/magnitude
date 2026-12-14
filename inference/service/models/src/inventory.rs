@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use hf_hub::HFClient;
 use magnitude_service_contracts::models::{
-    CatalogPackageRole, FoundSource, InstalledCatalogAttribution,
-    InstalledModelPackage, InstalledModelPackagesResponse, PackageValidation, LocalModelsConfiguration, ModelFileRelationship, ModelFileRole,
-    ModelPackage, ModelPackageId, ModelPackageInstallationOrigin, ModelPackageSource, ModelRoot,
-    ModelRootKind, RecommendableModel, ServableModelBundle, SpeculativeDraftSource,
+    FoundSource, InstalledModelPackage, InstalledModelPackagesResponse, LocalModelsConfiguration,
+    ModelFileRelationship, ModelFileRole, ModelPackage, ModelPackageId,
+    ModelPackageInstallationOrigin, ModelPackageSource, ModelRoot, ModelRootKind,
+    PackageValidation, ServableModelBundle,
 };
 use magnitude_service_contracts::{
     ComponentRelationship, ComponentRole, ContentIdentity, HubCacheOwner, Integrity,
@@ -23,13 +24,13 @@ use sha2::{Digest, Sha256};
 
 use crate::cache::{ModelCache, ModelIndexKind};
 use crate::candidate_files::RecognizedArchitectures;
-use crate::catalog_affiliations::CatalogAffiliations;
+use crate::catalog::RecommendableModel;
 use crate::download::blob_key;
 use crate::gguf;
 use crate::hugging_face::HubCredential;
-use crate::identity::{content_id, fingerprint, inventory_entry_id};
+use crate::identity::{content_id, fingerprint, inventory_entry_id, stable_path};
 use crate::package_service::PrimaryEvidence;
-use crate::snapshot_blobs::{RepositoryBlob, RepositoryBlobs};
+use crate::snapshot_blobs::RepositoryBlobs;
 use crate::store_fs::ensure_store_layout;
 
 /// The failure code of a model whose files are in a format the engine can't read.
@@ -37,6 +38,9 @@ pub(crate) const UNSUPPORTED_FORMAT_CODE: &str = "unsupported_format";
 /// The failure code of a found model whose file can't be opened.
 const UNREADABLE_CODE: &str = "unreadable";
 const MAX_SCAN_ENTRIES: usize = 100_000;
+/// Upper bound on total filesystem entries visited during one recursive model scan, keeping
+/// broad directories (such as a drive root) bounded even when few `.gguf` files are present.
+const MAX_SCAN_VISITED_ENTRIES: usize = 100_000;
 const MAX_SCAN_DEPTH: usize = 8;
 const BACKGROUND_RECONCILIATION_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_secs(1);
@@ -55,20 +59,38 @@ pub(crate) struct CachedModelMetadata {
     pub(crate) supported_parameters: Vec<String>,
 }
 
+/// The inventory index: what a scan found, and the evidence each cacheable model was inspected
+/// from, which the next scan reuses where it still holds. It is derived from the models on disk
+/// alone, so what it lacks is inspected again; the installed packages are derived from its models
+/// whenever they are read, and are not kept in it.
 #[derive(Debug, serde::Serialize)]
 struct InventoryCache {
     models: BTreeMap<InventoryEntryId, InventoryModel>,
     evidence: BTreeMap<InventoryEntryId, CacheEvidence>,
-    installed: InstalledPackageSnapshot,
 }
 
 type HydratedInventory = (
     BTreeMap<InventoryEntryId, InventoryModel>,
     BTreeMap<InventoryEntryId, CacheEvidence>,
-    InstalledPackageSnapshot,
 );
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// What a process changes of the inventory index ([`persist_inventory_index`]).
+enum IndexChange {
+    /// A whole scan: the index is then what it found.
+    Scanned {
+        models: BTreeMap<InventoryEntryId, InventoryModel>,
+        evidence: BTreeMap<InventoryEntryId, CacheEvidence>,
+    },
+    /// One model published, with its evidence where it is cacheable.
+    Published {
+        model: InventoryModel,
+        evidence: Option<CacheEvidence>,
+    },
+    /// One model removed.
+    Removed(InventoryEntryId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InstalledPackageRecord {
     pub(crate) installed: InstalledModelPackage,
     pub(crate) model: InventoryModel,
@@ -77,7 +99,7 @@ pub(crate) struct InstalledPackageRecord {
 
 /// Every installed package occurrence, and every directory inside a location that could not be
 /// read. An unreadable directory is skipped so the rest of its location is still listed.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct InstalledPackageSnapshot {
     pub(crate) records: BTreeMap<InventoryEntryId, InstalledPackageRecord>,
     pub(crate) unreadable_directories: BTreeSet<UnreadableDirectory>,
@@ -85,7 +107,7 @@ pub(crate) struct InstalledPackageSnapshot {
 
 /// A directory inside the location `source` names, rooted at `root`, that Magnitude could not
 /// read, with why.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct UnreadableDirectory {
     pub(crate) source: FoundSource,
     pub(crate) root: PathBuf,
@@ -234,14 +256,23 @@ pub(crate) fn origin_precedence(origin: ModelPackageInstallationOrigin) -> u8 {
 /// supplies one at runtime: the model roots to scan, added models, hidden models and drafters.
 #[derive(Debug, Clone)]
 pub struct InventoryConfig {
+    /// The model store's root, as given. A store path is named under it by the store's layout
+    /// and only joined to it, never compared with a resolved path, which may reach the same file
+    /// through links or, on Windows, in the verbatim form: a comparison is between paths resolved
+    /// alike (`identity::stable_path`).
     pub root: PathBuf,
     pub cache_root: PathBuf,
     pub local_models: LocalModelsConfiguration,
     pub max_concurrent_downloads: usize,
     pub catalog_models: Vec<RecommendableModel>,
     pub catalog_header_digests: BTreeMap<String, String>,
+    pub header_seed: Option<Arc<dyn crate::HeaderSeed>>,
     pub hub_endpoint: Option<String>,
     pub architectures: RecognizedArchitectures,
+    pub header_cache_capacity: u64,
+    /// The threads root scans may run at once: the service's share of the machine for
+    /// background work; one unless the service sets it.
+    pub scan_threads: std::num::NonZeroUsize,
 }
 
 pub(crate) fn catalog_target(model: &RecommendableModel) -> &ModelPackage {
@@ -251,28 +282,10 @@ pub(crate) fn catalog_target(model: &RecommendableModel) -> &ModelPackage {
     }
 }
 
-pub(crate) fn catalog_packages(
-    model: &RecommendableModel,
-) -> impl Iterator<Item = (&ModelPackage, CatalogPackageRole)> {
-    let target = std::iter::once((catalog_target(model), CatalogPackageRole::Target));
-    let dependency = match &model.configuration.bundle {
-        ServableModelBundle::SpeculativeDecoding {
-            draft_source: SpeculativeDraftSource::Separate { draft },
-            ..
-        } => Some((draft, CatalogPackageRole::Dependency)),
-        ServableModelBundle::Standalone { .. }
-        | ServableModelBundle::SpeculativeDecoding {
-            draft_source: SpeculativeDraftSource::Embedded,
-            ..
-        } => None,
-    };
-    target.chain(dependency)
-}
-
-/// A catalog target's projector as a package of its own: what Magnitude stores when the target's
+/// A model target's projector as a package of its own: what Magnitude stores when the target's
 /// weights are found in another app's location, so those weights are never copied. Its one file
 /// is the target's projector file, so the target composed of the found weights and this package
-/// is exactly the catalog's target package.
+/// is exactly the target package.
 pub(crate) fn catalog_projector_package(target: &ModelPackage) -> Option<ModelPackage> {
     let projector = target
         .files
@@ -286,19 +299,6 @@ pub(crate) fn catalog_projector_package(target: &ModelPackage) -> Option<ModelPa
         relationships: Vec::new(),
         properties: target.properties.clone(),
     })
-}
-
-/// Every package Magnitude's store may hold for a catalog model: its bundle's packages and its
-/// target's projector package.
-pub(crate) fn catalog_store_packages(
-    model: &RecommendableModel,
-) -> impl Iterator<Item = (ModelPackage, CatalogPackageRole)> + '_ {
-    catalog_packages(model)
-        .map(|(package, role)| (package.clone(), role))
-        .chain(
-            catalog_projector_package(catalog_target(model))
-                .map(|package| (package, CatalogPackageRole::Dependency)),
-        )
 }
 
 /// The file a store package is known by: its first weights file, or the projector of a projector
@@ -323,22 +323,29 @@ impl InventoryConfig {
             .map_err(io_error)
     }
 
+    fn user_home_dir() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+            .map(PathBuf::from)
+    }
+
     pub fn default_root() -> Result<PathBuf, InventoryError> {
-        let home = std::env::var_os("HOME").ok_or_else(|| {
+        let home = Self::user_home_dir().ok_or_else(|| {
             InventoryError::InvalidRequest(
                 "cannot determine the user home directory for the model store".to_owned(),
             )
         })?;
-        Ok(PathBuf::from(home).join(".magnitude/models"))
+        Ok(home.join(".magnitude").join("models"))
     }
 
     pub fn default_cache_root() -> Result<PathBuf, InventoryError> {
-        let home = std::env::var_os("HOME").ok_or_else(|| {
+        let home = Self::user_home_dir().ok_or_else(|| {
             InventoryError::InvalidRequest(
                 "cannot determine the user home directory for the cache".to_owned(),
             )
         })?;
-        Ok(PathBuf::from(home).join(".magnitude/cache"))
+        Ok(home.join(".magnitude").join("cache"))
     }
 
     /// Adds enabled Hugging Face cache locations to the initial configuration.
@@ -365,10 +372,29 @@ impl InventoryConfig {
             max_concurrent_downloads: 2,
             catalog_models: Vec::new(),
             catalog_header_digests: BTreeMap::new(),
+            header_seed: None,
             architectures: RecognizedArchitectures::default(),
             hub_endpoint: None,
+            header_cache_capacity: crate::header_cache::HEADER_CAPACITY_BYTES,
+            scan_threads: std::num::NonZeroUsize::MIN,
         })
     }
+}
+
+/// Connect timeout for Hub/registry metadata and header-range requests so
+/// blackholed endpoints fail promptly instead of stalling ~127 s per OS TCP SYN retry.
+pub(crate) const HUB_HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Per-request timeout for Hub/registry metadata and small header-range reads
+/// (bulk model weight downloads use their own streaming client with stall detection).
+pub(crate) const HUB_HTTP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Build the HTTP client used for Hub/registry metadata and header-range requests.
+pub(crate) fn build_metadata_http_client() -> Result<reqwest::Client, InventoryError> {
+    crate::http_tls::with_extra_ca_certificates(reqwest::Client::builder())
+        .connect_timeout(HUB_HTTP_CONNECT_TIMEOUT)
+        .timeout(HUB_HTTP_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| InventoryError::Upstream(error.to_string()))
 }
 
 /// A Hub client presenting `token`, or an anonymous one. ICN starts with implicit Hub credentials
@@ -376,6 +402,20 @@ impl InventoryConfig {
 /// token from the environment or the Hugging Face token file.
 fn hub_client(config: &InventoryConfig, token: Option<String>) -> Result<HFClient, InventoryError> {
     let mut builder = HFClient::builder().cache_dir(config.root.join("hub"));
+    let extra_certs = crate::http_tls::extra_ca_certificates_from_env();
+    if !extra_certs.is_empty() {
+        let mut client_builder = reqwest::Client::builder().user_agent(format!(
+            "magnitude-inference/{}",
+            env!("CARGO_PKG_VERSION")
+        ));
+        for cert in extra_certs {
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+        let custom = client_builder
+            .build()
+            .map_err(|error| InventoryError::Upstream(error.to_string()))?;
+        builder = builder.client(custom);
+    }
     if let Some(endpoint) = &config.hub_endpoint {
         builder = builder.endpoint(endpoint.clone());
     }
@@ -403,8 +443,9 @@ pub struct ManagedModelStore {
     pub(crate) installed_packages: Arc<RwLock<InstalledPackageSnapshot>>,
     pub(crate) model_assessments:
         Arc<RwLock<BTreeMap<String, crate::cache::CachedModelAssessment>>>,
-    pub(crate) catalog_affiliations: Arc<RwLock<CatalogAffiliations>>,
-    pub(crate) catalog_affiliations_dirty: Arc<AtomicBool>,
+    /// Legacy `<base>:<variant>` aliases read once at startup from any pre-upgrade
+    /// `catalog-affiliations.json` for retired models. Never written.
+    pub(crate) legacy_package_aliases: Arc<BTreeMap<ModelPackageId, Vec<String>>>,
     cache_evidence: Arc<RwLock<BTreeMap<InventoryEntryId, CacheEvidence>>>,
     ensure_gate: Arc<tokio::sync::Mutex<()>>,
     ensure_generation: Arc<AtomicU64>,
@@ -415,6 +456,8 @@ pub struct ManagedModelStore {
     reconciliation_complete: Arc<AtomicBool>,
     installed_packages_observer: Arc<RwLock<Option<Weak<dyn InstalledPackagesObserver>>>>,
     ollama_hub_resolution: Arc<AtomicBool>,
+    /// The readers of the store's files here, and which of them a removal has claimed.
+    pub(crate) readers: Arc<crate::store_fs::Readers>,
 }
 
 /// The space the model store's downloads may take on its volume, above the
@@ -474,8 +517,7 @@ impl Clone for ManagedModelStore {
             root_scans: Arc::clone(&self.root_scans),
             installed_packages: Arc::clone(&self.installed_packages),
             model_assessments: Arc::clone(&self.model_assessments),
-            catalog_affiliations: Arc::clone(&self.catalog_affiliations),
-            catalog_affiliations_dirty: Arc::clone(&self.catalog_affiliations_dirty),
+            legacy_package_aliases: Arc::clone(&self.legacy_package_aliases),
             cache_evidence: Arc::clone(&self.cache_evidence),
             ensure_gate: Arc::clone(&self.ensure_gate),
             ensure_generation: Arc::clone(&self.ensure_generation),
@@ -484,6 +526,7 @@ impl Clone for ManagedModelStore {
             reconciliation_complete: Arc::clone(&self.reconciliation_complete),
             installed_packages_observer: Arc::clone(&self.installed_packages_observer),
             ollama_hub_resolution: Arc::clone(&self.ollama_hub_resolution),
+            readers: Arc::clone(&self.readers),
         }
     }
 }
@@ -501,6 +544,7 @@ impl ManagedModelStore {
     }
 
     fn notify_installed_packages_changed(&self) {
+        self.pin_headers();
         let observer = self
             .installed_packages_observer
             .read()
@@ -590,10 +634,6 @@ impl ManagedModelStore {
                         package: target.clone(),
                         origin: weights.installed.origin,
                         validation,
-                        catalog_attribution: InstalledCatalogAttribution::Attributed {
-                            model_id: model.model_id.clone(),
-                            variant_id: model.variant_id.clone(),
-                        },
                     },
                     weights.clone(),
                     stored.clone(),
@@ -629,11 +669,8 @@ impl ManagedModelStore {
         let mut components = resolve(&weights)?;
         let weights_path = composed
             .package
-            .files
-            .iter()
-            .filter(|file| file.role == ModelFileRole::Weights)
+            .primary_weights()
             .map(|file| file.path.clone())
-            .min()
             .ok_or_else(|| InventoryError::NotFound(package_id.0.clone()))?;
         for projector in resolve(&stored)? {
             let declared = stored
@@ -667,42 +704,53 @@ impl ManagedModelStore {
 
     /// Open the store of `config`, whose downloads take the space
     /// `download_space` reports.
-    pub async fn open(
+    pub fn open(
         config: InventoryConfig,
         download_space: Arc<dyn DownloadSpace>,
-    ) -> Result<Self, InventoryError> {
-        config.prepare_roots().await?;
-        let client = hub_client(&config, None)?;
-        let cache = ModelCache::new(&config.cache_root);
-        let catalog_affiliations = CatalogAffiliations::load(&config.root);
-        let local_models = Arc::new(RwLock::new(config.local_models.clone()));
-        let manager = Self {
-            volume: Arc::new(crate::download::VolumeWrites::new(download_space)),
-            download_slots: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_downloads)),
-            config,
-            client,
-            hub_credential: Arc::new(RwLock::new(None)),
-            http: reqwest::Client::new(),
-            models: Arc::new(RwLock::new(BTreeMap::new())),
-            operations: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
-            cache,
-            local_models,
-            root_scans: Arc::default(),
-            installed_packages: Arc::new(RwLock::new(InstalledPackageSnapshot::default())),
-            model_assessments: Arc::new(RwLock::new(BTreeMap::new())),
-            catalog_affiliations: Arc::new(RwLock::new(catalog_affiliations)),
-            catalog_affiliations_dirty: Arc::new(AtomicBool::new(false)),
-            cache_evidence: Arc::new(RwLock::new(BTreeMap::new())),
-            ensure_gate: Arc::new(tokio::sync::Mutex::new(())),
-            ensure_generation: Arc::new(AtomicU64::new(0)),
-            packages_revision: Arc::new(AtomicU64::new(0)),
-            reconciliation_running: Arc::new(AtomicBool::new(false)),
-            reconciliation_complete: Arc::new(AtomicBool::new(false)),
-            installed_packages_observer: Arc::new(RwLock::new(None)),
-            ollama_hub_resolution: Arc::new(AtomicBool::new(false)),
-        };
-        manager.request_installed_model_reconciliation();
-        Ok(manager)
+    ) -> BoxFuture<'static, Result<Self, InventoryError>> {
+        Box::pin(async move {
+            config.prepare_roots().await?;
+            let client = hub_client(&config, None)?;
+            let http = build_metadata_http_client()?;
+            let cache = ModelCache::with_header_capacity_and_seed(
+                &config.cache_root,
+                config.header_cache_capacity,
+                config.header_seed.clone(),
+            )
+            .map_err(io_error)?;
+            let legacy_package_aliases = crate::catalog::load_legacy_package_aliases(&config.root);
+            let local_models = Arc::new(RwLock::new(config.local_models.clone()));
+            let manager = Self {
+                volume: Arc::new(crate::download::VolumeWrites::new(download_space)),
+                download_slots: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_downloads)),
+                config,
+                client,
+                hub_credential: Arc::new(RwLock::new(None)),
+                http,
+                models: Arc::new(RwLock::new(BTreeMap::new())),
+                operations: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+                cache,
+                local_models,
+                root_scans: Arc::default(),
+                installed_packages: Arc::new(RwLock::new(InstalledPackageSnapshot::default())),
+                model_assessments: Arc::new(RwLock::new(BTreeMap::new())),
+                legacy_package_aliases: Arc::new(legacy_package_aliases),
+                cache_evidence: Arc::new(RwLock::new(BTreeMap::new())),
+                ensure_gate: Arc::new(tokio::sync::Mutex::new(())),
+                ensure_generation: Arc::new(AtomicU64::new(0)),
+                packages_revision: Arc::new(AtomicU64::new(0)),
+                reconciliation_running: Arc::new(AtomicBool::new(false)),
+                reconciliation_complete: Arc::new(AtomicBool::new(false)),
+                installed_packages_observer: Arc::new(RwLock::new(None)),
+                ollama_hub_resolution: Arc::new(AtomicBool::new(false)),
+                readers: Arc::default(),
+            };
+            // The release catalog's headers are pinned from the start; the installed packages' once
+            // reconciliation finds them.
+            manager.pin_headers();
+            manager.request_installed_model_reconciliation();
+            Ok(manager)
+        })
     }
 
     /// Resolves the Hub files of unresolved `hf.co` Ollama pulls in the background, and rescans the
@@ -810,7 +858,7 @@ impl ManagedModelStore {
                 .roots
                 .iter()
                 .filter(|root| !current.roots.contains(root))
-                .map(|root| canonical_or_self(&root.path))
+                .map(|root| stable_path(&root.path))
                 .collect::<BTreeSet<_>>();
             (
                 std::mem::replace(&mut *current, configuration.clone()),
@@ -939,10 +987,12 @@ impl ManagedModelStore {
 
         persist_inventory_index(
             &self.cache,
-            &discovered,
-            &next_evidence,
-            &installed_packages,
-        );
+            IndexChange::Scanned {
+                models: discovered.clone(),
+                evidence: next_evidence.clone(),
+            },
+        )
+        .await;
         *self
             .models
             .write()
@@ -964,6 +1014,9 @@ impl ManagedModelStore {
         self.ensure_generation.fetch_add(1, Ordering::AcqRel);
         self.request_ollama_hub_resolution();
         let became_authoritative = !self.reconciliation_complete.swap(true, Ordering::AcqRel);
+        if installed_packages_changed {
+            self.pin_headers();
+        }
         if !(installed_packages_changed || became_authoritative) {
             return Ok(());
         }
@@ -1126,41 +1179,45 @@ impl ManagedModelStore {
                 })
             })
             .transpose()?;
-        let mut models = self
-            .models
-            .read()
+        let installed = {
+            let mut snapshot_models = self
+                .models
+                .read()
+                .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
+                .clone();
+            snapshot_models.insert(model.id.clone(), model.clone());
+            let unreadable_directories = self
+                .installed_packages
+                .read()
+                .map_err(|_| {
+                    InventoryError::Internal("installed package snapshot lock poisoned".to_owned())
+                })?
+                .unreadable_directories
+                .clone();
+            self.build_installed_package_snapshot(&snapshot_models, unreadable_directories)?
+        };
+        persist_inventory_index(
+            &self.cache,
+            IndexChange::Published {
+                model: model.clone(),
+                evidence: evidence.clone(),
+            },
+        )
+        .await;
+        self.models
+            .write()
             .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
-            .clone();
-        let mut cache = self
-            .cache_evidence
-            .read()
-            .map_err(|_| InventoryError::Internal("inventory cache lock poisoned".to_owned()))?
-            .clone();
-        models.insert(model.id.clone(), model.clone());
-        if let Some(evidence) = evidence {
-            cache.insert(model.id.clone(), evidence);
-        } else {
-            cache.remove(&model.id);
+            .insert(model.id.clone(), model.clone());
+        {
+            let mut cache = self.cache_evidence.write().map_err(|_| {
+                InventoryError::Internal("inventory cache lock poisoned".to_owned())
+            })?;
+            if let Some(evidence) = evidence {
+                cache.insert(model.id.clone(), evidence);
+            } else {
+                cache.remove(&model.id);
+            }
         }
-        let unreadable_directories = self
-            .installed_packages
-            .read()
-            .map_err(|_| {
-                InventoryError::Internal("installed package snapshot lock poisoned".to_owned())
-            })?
-            .unreadable_directories
-            .clone();
-        let installed = self.build_installed_package_snapshot(&models, unreadable_directories)?;
-        persist_inventory_index(&self.cache, &models, &cache, &installed);
-        *self
-            .models
-            .write()
-            .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))? = models;
-        *self
-            .cache_evidence
-            .write()
-            .map_err(|_| InventoryError::Internal("inventory cache lock poisoned".to_owned()))? =
-            cache;
         *self.installed_packages.write().map_err(|_| {
             InventoryError::Internal("installed package snapshot lock poisoned".to_owned())
         })? = installed;
@@ -1170,44 +1227,40 @@ impl ManagedModelStore {
         Ok(model)
     }
 
-    pub(crate) async fn remove_published_model(
+    /// Let the models `ids` go from the inventory, in one step.
+    pub(crate) async fn remove_published_models(
         &self,
-        id: &InventoryEntryId,
+        ids: &[InventoryEntryId],
     ) -> Result<(), InventoryError> {
         let _guard = self.ensure_gate.lock().await;
-        let mut models = self
-            .models
-            .read()
-            .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?
-            .clone();
-        let mut cache = self
-            .cache_evidence
-            .read()
-            .map_err(|_| InventoryError::Internal("inventory cache lock poisoned".to_owned()))?
-            .clone();
-        models.remove(id);
-        cache.remove(id);
-        let mut installed = self
-            .installed_packages
-            .read()
-            .map_err(|_| {
+        for id in ids {
+            persist_inventory_index(&self.cache, IndexChange::Removed(id.clone())).await;
+        }
+        {
+            let mut models = self
+                .models
+                .write()
+                .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))?;
+            for id in ids {
+                models.remove(id);
+            }
+        }
+        {
+            let mut cache = self.cache_evidence.write().map_err(|_| {
+                InventoryError::Internal("inventory cache lock poisoned".to_owned())
+            })?;
+            for id in ids {
+                cache.remove(id);
+            }
+        }
+        {
+            let mut installed = self.installed_packages.write().map_err(|_| {
                 InventoryError::Internal("installed package snapshot lock poisoned".to_owned())
-            })?
-            .clone();
-        installed.records.remove(id);
-        persist_inventory_index(&self.cache, &models, &cache, &installed);
-        *self
-            .models
-            .write()
-            .map_err(|_| InventoryError::Internal("inventory lock poisoned".to_owned()))? = models;
-        *self
-            .cache_evidence
-            .write()
-            .map_err(|_| InventoryError::Internal("inventory cache lock poisoned".to_owned()))? =
-            cache;
-        *self.installed_packages.write().map_err(|_| {
-            InventoryError::Internal("installed package snapshot lock poisoned".to_owned())
-        })? = installed;
+            })?;
+            for id in ids {
+                installed.records.remove(id);
+            }
+        }
         self.ensure_generation.fetch_add(1, Ordering::Release);
         self.packages_revision.fetch_add(1, Ordering::Release);
         self.notify_installed_packages_changed();
@@ -1264,19 +1317,19 @@ fn inventory_snapshot_is_current(
 }
 
 fn load_inventory_index(cache: &ModelCache) -> HydratedInventory {
-    let Some(mut index) = cache.read_inventory() else {
-        return (
-            BTreeMap::new(),
-            BTreeMap::new(),
-            InstalledPackageSnapshot::default(),
-        );
+    decode_inventory_index(cache.read_inventory())
+}
+
+/// The models and evidence of the inventory index `index`, each entry that decodes, none where
+/// there is no index.
+fn decode_inventory_index(
+    index: Option<serde_json::Map<String, serde_json::Value>>,
+) -> HydratedInventory {
+    let Some(mut index) = index else {
+        return (BTreeMap::new(), BTreeMap::new());
     };
     let raw_models = recover_map::<InventoryModel>(index.remove("models"), MAX_SCAN_ENTRIES);
     let raw_evidence = recover_map::<CacheEvidence>(index.remove("evidence"), MAX_SCAN_ENTRIES);
-    let installed = index
-        .remove("installed")
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
     let mut models = BTreeMap::new();
     for (raw_id, model) in raw_models {
         let Ok(id) = InventoryEntryId::parse(raw_id) else {
@@ -1297,29 +1350,52 @@ fn load_inventory_index(cache: &ModelCache) -> HydratedInventory {
         }
         evidence.insert(id, entry);
     }
-    (models, evidence, installed)
+    (models, evidence)
 }
 
-fn persist_inventory_index(
-    cache: &ModelCache,
-    models: &BTreeMap<InventoryEntryId, InventoryModel>,
-    evidence: &BTreeMap<InventoryEntryId, CacheEvidence>,
-    installed: &InstalledPackageSnapshot,
-) {
-    cache.write_inventory(&InventoryCache {
-        models: models.clone(),
-        evidence: evidence.clone(),
-        installed: installed.clone(),
-    });
+/// Apply `change` to the inventory index as it is on disk, its record's lock held from the read
+/// to the write, so what another process published or removed meanwhile is kept: a model
+/// published or removed changes its own entry alone. A scan replaces the whole index, as it is
+/// the index derived again from every model on disk; a model another process published after the
+/// scan read the disk is then inspected again by the next scan, never served from evidence that
+/// does not hold. It runs on the blocking pool, as another process may hold the lock.
+async fn persist_inventory_index(cache: &ModelCache, change: IndexChange) {
+    let cache = cache.clone();
+    magnitude_service_utils::blocking::run(move || {
+        cache.update_inventory(|held| {
+            let (models, evidence) = match change {
+                IndexChange::Scanned { models, evidence } => (models, evidence),
+                IndexChange::Published {
+                    model,
+                    evidence: published,
+                } => {
+                    let (mut models, mut evidence) = decode_inventory_index(held);
+                    match published {
+                        Some(published) => {
+                            evidence.insert(model.id.clone(), published);
+                        }
+                        None => {
+                            evidence.remove(&model.id);
+                        }
+                    }
+                    models.insert(model.id.clone(), model);
+                    (models, evidence)
+                }
+                IndexChange::Removed(id) => {
+                    let (mut models, mut evidence) = decode_inventory_index(held);
+                    models.remove(&id);
+                    evidence.remove(&id);
+                    (models, evidence)
+                }
+            };
+            InventoryCache { models, evidence }
+        });
+    })
+    .await;
 }
 
 fn model_primary_path(root: &Path, model: &InventoryModel) -> Option<PathBuf> {
-    let component = model.location.components().iter().find(|component| {
-        matches!(
-            component.role,
-            ComponentRole::Weights | ComponentRole::Shard
-        )
-    })?;
+    let component = primary_weight_component(model.location.components())?;
     let path = match (&model.location, &model.source) {
         (
             ModelLocation::MagnitudeCache { .. },
@@ -1367,6 +1443,16 @@ fn validate_local_models(configuration: &LocalModelsConfiguration) -> Result<(),
             return Err(InventoryError::InvalidRequest(format!(
                 "model location must be absolute: {}",
                 root.path.display()
+            )));
+        }
+    }
+    for attachment in &configuration.contexts {
+        if let magnitude_service_contracts::models::ContextChoice::Fixed { tokens: 0 } =
+            attachment.context
+        {
+            return Err(InventoryError::InvalidRequest(format!(
+                "context length for {} must be positive",
+                attachment.model_id
             )));
         }
     }
@@ -1440,65 +1526,57 @@ fn scan(
     live_models: &BTreeMap<InventoryEntryId, InventoryModel>,
     scanned: &ScannedRoots,
 ) -> Result<InventoryScan, InventoryError> {
-    let declared = DeclaredProjectors::new(local);
+    let declared = DeclaredProjectors::new(local, &config.catalog_models);
     let mut discovered = Vec::new();
     scan_managed(config, &declared, cache, &mut discovered)?;
 
     // Roots scan in precedence order, so the first occurrence of a path is the preferred one. A
     // root that cannot be read is skipped for this reconciliation rather than hiding every other
     // location's models; a directory inside a root that cannot be read is skipped and reported,
-    // rather than hiding the rest of its root.
-    let managed_hub = canonical_or_self(&config.root.join("hub"));
+    // rather than hiding the rest of its root. Each root is keyed by its path resolved once, so
+    // a link changed during the scan never splits one root's keys.
+    let managed_hub = stable_path(&config.root.join("hub"));
     let mut distinct = BTreeSet::new();
     let mut roots = local
         .roots
         .iter()
         .filter(|root| root.enabled)
-        .cloned()
+        .map(|root| ((root.kind, stable_path(&root.path)), root.clone()))
         .collect::<Vec<_>>();
-    roots.sort_by_key(|root| root.kind);
-    roots.retain(|root| {
-        let canonical = canonical_or_self(&root.path);
-        canonical != managed_hub && distinct.insert(canonical)
-    });
+    roots.sort_by_key(|((kind, _), _)| *kind);
+    roots.retain(|((_, resolved), _)| *resolved != managed_hub && distinct.insert(resolved.clone()));
     let mut root_scans = RootScans::new();
     let mut stale_roots = Vec::new();
-    for root in &roots {
-        let key = (root.kind, canonical_or_self(&root.path));
-        match scanned.reusable(&key, &config.root) {
+    for (key, root) in &roots {
+        match scanned.reusable(key, &config.root) {
             Some(scan) => {
-                root_scans.insert(key, scan.clone());
+                root_scans.insert(key.clone(), scan.clone());
             }
-            None => stale_roots.push(root.clone()),
+            None => stale_roots.push((key.clone(), root.clone())),
         }
     }
-    let concurrency = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
+    let concurrency = config.scan_threads.get().min(8);
     for roots in stale_roots.chunks(concurrency) {
         let root_results = std::thread::scope(|scope| {
             roots
                 .iter()
-                .map(|root| {
+                .map(|(_, root)| {
                     let declared = &declared;
-                    scope.spawn(move || {
+                    seismic_threads::spawn_scoped(scope, "inventory-scan", move || {
                         crate::local_roots::scan_root(
                             root,
                             declared,
                             cache,
                             &config.architectures,
                         )
-                    })
+                    }).expect("invariant violated: the host starts a thread")
                 })
                 .collect::<Vec<_>>()
                 .into_iter()
                 .zip(roots)
-                .map(|(handle, root)| {
-                    let result = handle.join().map_err(|_| {
-                        InventoryError::Internal("model discovery worker panicked".to_owned())
-                    })?;
-                    Ok::<_, InventoryError>(result.unwrap_or_else(|error| {
+                .map(|(handle, (_, root))| {
+                    let result = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    result.unwrap_or_else(|error| {
                         tracing::warn!(
                             root = %root.path.display(),
                             kind = ?root.kind,
@@ -1506,17 +1584,17 @@ fn scan(
                             "model location could not be scanned"
                         );
                         LocationScan::default()
-                    }))
+                    })
                 })
-                .collect::<Result<Vec<_>, InventoryError>>()
-        })?;
-        for (root, scan) in roots.iter().zip(root_results) {
-            root_scans.insert((root.kind, canonical_or_self(&root.path)), scan);
+                .collect::<Vec<_>>()
+        });
+        for ((key, _), scan) in roots.iter().zip(root_results) {
+            root_scans.insert(key.clone(), scan);
         }
     }
     let mut unreadable_directories = BTreeSet::new();
-    for root in &roots {
-        if let Some(scan) = root_scans.get(&(root.kind, canonical_or_self(&root.path))) {
+    for (key, root) in &roots {
+        if let Some(scan) = root_scans.get(key) {
             discovered.extend(scan.candidates.iter().cloned());
             unreadable_directories.extend(scan.unreadable.iter().map(|(path, detail)| {
                 UnreadableDirectory::of(root, path.clone(), detail.clone())
@@ -1524,8 +1602,8 @@ fn scan(
         }
     }
     crate::local_roots::scan_attached_drafters(local, &mut discovered);
-    let (mut cached_models, cached_evidence, _) =
-        load_inventory_index(&ModelCache::new(&config.cache_root));
+    let (mut cached_models, cached_evidence) =
+        load_inventory_index(&ModelCache::new(&config.cache_root).map_err(io_error)?);
     // The durable entry controls cache validity. Overlay only transient runtime state for an entry
     // that independently survived durable schema validation.
     for (id, durable) in &mut cached_models {
@@ -1545,8 +1623,7 @@ fn scan(
     let mut metadata_keys = BTreeMap::new();
     let mut stale = Vec::new();
     for candidate in discovered {
-        let path = candidate.primary_path().to_path_buf();
-        let canonical = path.canonicalize().unwrap_or(path);
+        let canonical = stable_path(candidate.primary_path());
         let path_is_distinct = match &candidate {
             DiscoveryCandidate::Artifact(candidate) => {
                 if matches!(candidate.location, ModelLocation::MagnitudeCache { .. }) {
@@ -1599,14 +1676,10 @@ fn scan(
         let enriched = std::thread::scope(|scope| {
             candidates
                 .iter()
-                .map(|candidate| scope.spawn(move || enrich_candidate(candidate, cache)))
+                .map(|candidate| seismic_threads::spawn_scoped(scope, "inventory-enrich", move || enrich_candidate(candidate, cache)).expect("invariant violated: the host starts a thread"))
                 .collect::<Vec<_>>()
                 .into_iter()
-                .map(|handle| {
-                    handle.join().map_err(|_| {
-                        InventoryError::Internal("model enrichment worker panicked".to_owned())
-                    })?
-                })
+                .map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
                 .collect::<Result<Vec<_>, InventoryError>>()
         })?;
         for model in enriched {
@@ -1634,6 +1707,9 @@ fn scan_managed(
     if !managed.is_dir() {
         return Ok(());
     }
+    // A committed removal's models are gone, whatever of their files is left on disk.
+    let removed = crate::store_fs::committed_entries(&crate::store_fs::model_store(&config.root)?)?;
+    let found = output.len();
     let mut count = 0;
     for repo_entry in read_dir_sorted(&managed)? {
         let repo_name = repo_entry.file_name().to_string_lossy().into_owned();
@@ -1644,7 +1720,9 @@ fn scan_managed(
         let snapshots = read_dir_sorted(&repository_root.join("snapshots"))?;
         for snapshot_entry in snapshots {
             let snapshot_kind = snapshot_entry.file_type().map_err(io_error)?;
-            if !snapshot_kind.is_dir() || snapshot_kind.is_symlink() {
+            // A snapshot being staged, or set aside, is the store's temporary
+            // (`seismic_io::Store::stage`), never a commit.
+            if !snapshot_kind.is_dir() || snapshot_kind.is_symlink() || snapshot_entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
             count += 1;
@@ -1668,8 +1746,22 @@ fn scan_managed(
             for package in config
                 .catalog_models
                 .iter()
-                .flat_map(catalog_store_packages)
-                .map(|(package, _)| package)
+                .flat_map(|model| {
+                    let target = catalog_target(model);
+                    let draft = match &model.configuration.bundle {
+                        ServableModelBundle::SpeculativeDecoding {
+                            draft_source:
+                                magnitude_service_contracts::models::SpeculativeDraftSource::Separate {
+                                    draft,
+                                },
+                            ..
+                        } => Some(draft.clone()),
+                        _ => None,
+                    };
+                    std::iter::once(target.clone())
+                        .chain(draft)
+                        .chain(catalog_projector_package(target))
+                })
             {
                 let ModelPackageSource::HuggingFace {
                     repository: package_repository,
@@ -1678,7 +1770,7 @@ fn scan_managed(
                 else {
                     continue;
                 };
-                if package_repository != &repository {
+                if !package_repository.eq_ignore_ascii_case(&repository) {
                     continue;
                 }
                 let components = components_for_catalog_package(&package)?;
@@ -1704,7 +1796,10 @@ fn scan_managed(
                         metadata: None,
                     },
                     location: ModelLocation::MagnitudeCache {
-                        total_bytes: components.iter().map(|item| item.size_bytes).sum(),
+                        total_bytes: components
+                            .iter()
+                            .map(|item| item.size_bytes)
+                            .fold(0_u64, u64::saturating_add),
                         components,
                         integrity: Integrity::Verified {
                             method: "catalog_content_identity".to_owned(),
@@ -1717,7 +1812,25 @@ fn scan_managed(
             }
         }
     }
+    if !removed.is_empty() {
+        let mut scanned = output.split_off(found);
+        scanned.retain(|candidate| !removed_by(&removed, candidate));
+        output.append(&mut scanned);
+    }
     Ok(())
+}
+
+/// Whether a committed removal named one of `candidate`'s snapshot entries ([`scan_managed`]).
+fn removed_by(removed: &BTreeSet<PathBuf>, candidate: &DiscoveryCandidate) -> bool {
+    let DiscoveryCandidate::Artifact(candidate) = candidate;
+    let (ModelLocation::MagnitudeCache { components, .. }, ModelSource::HuggingFace { repository, commit, .. }) =
+        (&candidate.location, &candidate.source)
+    else {
+        return false;
+    };
+    components
+        .iter()
+        .any(|component| removed.contains(&crate::store_fs::snapshot_entry(repository, commit, &component.path)))
 }
 
 pub(crate) fn components_for_catalog_package(
@@ -1848,6 +1961,7 @@ fn append_discovered_groups(
         snapshot,
         repository_root,
         LinkedFiles::WithinRoot,
+        ProjectorScope::WithinRepository(snapshot),
         cache,
         architectures,
         declared,
@@ -1876,7 +1990,10 @@ fn append_discovered_groups(
                 metadata: None,
             },
             location: ModelLocation::MagnitudeCache {
-                total_bytes: components.iter().map(|item| item.size_bytes).sum(),
+                total_bytes: components
+                    .iter()
+                    .map(|item| item.size_bytes)
+                    .fold(0_u64, u64::saturating_add),
                 components,
                 integrity: Integrity::Unverified {
                     reason: "filesystem_discovery".to_owned(),
@@ -1929,6 +2046,7 @@ pub(crate) fn scan_hf_cache(
                 &snapshot,
                 cache,
                 LinkedFiles::WithinRoot,
+                ProjectorScope::WithinRepository(&snapshot),
                 inspections,
                 architectures,
                 &declared.for_snapshot(&repository, &commit, &snapshot),
@@ -1974,7 +2092,10 @@ pub(crate) fn scan_hf_cache(
                         cache_root: snapshot.clone(),
                         repository: repository.clone(),
                         commit: commit.clone(),
-                        total_bytes: components.iter().map(|item| item.size_bytes).sum(),
+                        total_bytes: components
+                            .iter()
+                            .map(|item| item.size_bytes)
+                            .fold(0_u64, u64::saturating_add),
                         components,
                         integrity: Integrity::Unverified {
                             reason: "external_cache".to_owned(),
@@ -2150,6 +2271,29 @@ pub(crate) fn build_model(
             .and_then(gguf::LocalGguf::complete)
         {
             Ok(inspection) => {
+                let sibling_shards = sibling_weight_shard_paths(&location, primary);
+                let (quantization, quantization_name) = if sibling_shards.is_empty() {
+                    (
+                        inspection.quantization.clone(),
+                        inspection.quantization_name.clone(),
+                    )
+                } else {
+                    let mut all_shards = Vec::with_capacity(1 + sibling_shards.len());
+                    all_shards.push(inspection.clone());
+                    for shard_path in sibling_shards {
+                        if let Ok(shard) = shard_path
+                            .metadata()
+                            .map_err(gguf::GgufError::from)
+                            .and_then(|metadata| {
+                                local_gguf_of(cache, &shard_path, &metadata, |_| {})
+                            })
+                            .and_then(gguf::LocalGguf::complete)
+                        {
+                            all_shards.push(shard);
+                        }
+                    }
+                    gguf::quantization_for_shards(&all_shards)
+                };
                 let evidence = fingerprint(&inspection.fingerprint_material);
                 let name = inspection.name.clone().unwrap_or_else(|| {
                     primary
@@ -2162,8 +2306,8 @@ pub(crate) fn build_model(
                     name,
                     properties: InventoryProperties::Inspected {
                         architecture: inspection.architecture,
-                        quantization: inspection.quantization,
-                        quantization_name: inspection.quantization_name,
+                        quantization,
+                        quantization_name,
                         parameter_count: inspection.parameter_count,
                         active_parameter_count: inspection.active_parameter_count,
                         training_context_length: inspection.training_context_length,
@@ -2234,17 +2378,57 @@ fn model_metadata_evidence(
         .map_err(|error| InventoryError::Internal(error.to_string()))
 }
 
-fn model_metadata_evidence_for_model(model: &InventoryModel) -> Result<String, InventoryError> {
-    let primary_name = model
-        .location
+/// Non-primary weight shard paths belonging to `location`, sorted by `shard_index`, so split GGUF
+/// quantization weighs decoder body tensors across all shards rather than shard 1 alone.
+fn sibling_weight_shard_paths(location: &ModelLocation, primary: &Path) -> Vec<PathBuf> {
+    let base: PathBuf = match location {
+        ModelLocation::File { .. } => return Vec::new(),
+        ModelLocation::Directory { root, .. }
+        | ModelLocation::External { root, .. }
+        | ModelLocation::HuggingFaceCache {
+            cache_root: root, ..
+        } => root.clone(),
+        ModelLocation::MagnitudeCache { components, .. } => {
+            let Some(primary_component) = primary_weight_component(components) else {
+                return Vec::new();
+            };
+            let Some(stripped) = strip_path_suffix(primary, &primary_component.path) else {
+                return Vec::new();
+            };
+            stripped
+        }
+    };
+    let mut shards = location
         .components()
         .iter()
-        .find(|component| {
+        .filter(|component| {
             matches!(
                 component.role,
                 ComponentRole::Weights | ComponentRole::Shard
             )
         })
+        .map(|component| (component.shard_index.unwrap_or(0), base.join(&component.path)))
+        .filter(|(_, path)| path != primary)
+        .collect::<Vec<_>>();
+    shards.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    shards.into_iter().map(|(_, path)| path).collect()
+}
+
+fn strip_path_suffix(path: &Path, suffix: &Path) -> Option<PathBuf> {
+    let suffix_count = suffix.components().count();
+    let mut current = path;
+    for expected in suffix.components().rev() {
+        let actual = current.components().next_back()?;
+        if actual != expected {
+            return None;
+        }
+        current = current.parent()?;
+    }
+    (suffix_count > 0).then(|| current.to_path_buf())
+}
+
+fn model_metadata_evidence_for_model(model: &InventoryModel) -> Result<String, InventoryError> {
+    let primary_name = primary_weight_component(model.location.components())
         .and_then(|component| Path::new(&component.path).file_name())
         .and_then(|value| value.to_str())
         .unwrap_or("local model");
@@ -2306,24 +2490,104 @@ pub(crate) struct ModelGroup {
     pub(crate) projector: Option<PathBuf>,
 }
 
-/// Projectors that added models pair with their targets, by absolute path. An added model names
-/// its projector, so it wins over guessing from the directory.
+/// Projectors that catalog models and user-added models pair with their targets, by absolute path.
+/// Explicit declarations win over directory-level guessing, and repository lookup is ASCII
+/// case-insensitive to match Hugging Face repository identifiers.
 pub(crate) struct DeclaredProjectors {
-    added: BTreeMap<(String, String), Vec<(String, String)>>,
+    /// `(repository.to_ascii_lowercase(), commit)` -> `target_posix_path -> projector_posix_path`.
+    by_snapshot: BTreeMap<(String, String), BTreeMap<String, String>>,
 }
 
 impl DeclaredProjectors {
-    pub(crate) fn new(configuration: &LocalModelsConfiguration) -> Self {
-        let mut added = BTreeMap::<(String, String), Vec<(String, String)>>::new();
+    pub(crate) fn new(
+        configuration: &LocalModelsConfiguration,
+        catalog_models: &[RecommendableModel],
+    ) -> Self {
+        let mut by_snapshot = BTreeMap::<(String, String), BTreeMap<String, String>>::new();
+        for definition in catalog_models {
+            let target = catalog_target(definition);
+            let ModelPackageSource::HuggingFace {
+                repository,
+                revision,
+            } = &target.source
+            else {
+                continue;
+            };
+            let Some(primary) = target.primary_weights() else {
+                continue;
+            };
+            let Some(projector) = target
+                .files
+                .iter()
+                .find(|file| file.role == ModelFileRole::Projector)
+            else {
+                continue;
+            };
+            by_snapshot
+                .entry((repository.to_ascii_lowercase(), revision.clone()))
+                .or_default()
+                .insert(
+                    crate::identity::normalize_relative_posix(&primary.path),
+                    crate::identity::normalize_relative_posix(&projector.path),
+                );
+        }
+        // User-added models override catalog defaults for the same `(repository, commit, target)`.
         for model in &configuration.added {
             if let Some(projector) = &model.projector {
-                added
-                    .entry((model.repository.as_str().to_owned(), model.revision.clone()))
+                by_snapshot
+                    .entry((
+                        model.repository.as_str().to_ascii_lowercase(),
+                        model.revision.clone(),
+                    ))
                     .or_default()
-                    .push((model.path.as_str().to_owned(), projector.clone()));
+                    .insert(
+                        model.path.as_str().to_owned(),
+                        crate::identity::normalize_relative_posix(Path::new(projector)),
+                    );
             }
         }
-        Self { added }
+        Self { by_snapshot }
+    }
+
+    /// Declared `(target -> projector)` pairings for `repository` that agree across all declared
+    /// commits of that repository, used when no commit-exact declaration exists (such as LM Studio
+    /// layouts or another commit of the same repository).
+    fn repository_pairings(&self, repository: &str) -> BTreeMap<String, String> {
+        let repo_lower = repository.to_ascii_lowercase();
+        let mut agreed = BTreeMap::<String, Option<String>>::new();
+        for ((repo, _), entries) in self
+            .by_snapshot
+            .range((repo_lower.clone(), String::new())..)
+        {
+            if repo != &repo_lower {
+                break;
+            }
+            for (target, projector) in entries {
+                agreed
+                    .entry(target.clone())
+                    .and_modify(|existing| {
+                        if existing.as_deref() != Some(projector.as_str()) {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(projector.clone()));
+            }
+        }
+        agreed
+            .into_iter()
+            .filter_map(|(target, projector)| Some((target, projector?)))
+            .collect()
+    }
+
+    pub(crate) fn for_repository(
+        &self,
+        repository: &str,
+        repository_root: &Path,
+    ) -> BTreeMap<PathBuf, PathBuf> {
+        self.repository_pairings(repository)
+            .into_iter()
+            .map(|(target, projector)| (repository_root.join(target), repository_root.join(projector)))
+            .collect()
     }
 
     pub(crate) fn for_snapshot(
@@ -2332,12 +2596,64 @@ impl DeclaredProjectors {
         commit: &str,
         snapshot: &Path,
     ) -> BTreeMap<PathBuf, PathBuf> {
-        self.added
-            .get(&(repository.to_owned(), commit.to_owned()))
-            .into_iter()
-            .flatten()
-            .map(|(target, projector)| (snapshot.join(target), snapshot.join(projector)))
-            .collect()
+        let mut resolved = self.for_repository(repository, snapshot);
+        if let Some(exact) = self
+            .by_snapshot
+            .get(&(repository.to_ascii_lowercase(), commit.to_owned()))
+        {
+            for (target, projector) in exact {
+                resolved.insert(snapshot.join(target), snapshot.join(projector));
+            }
+        }
+        resolved
+    }
+
+    /// Declared pairings for every `<publisher>/<repository>` directory present under an LM Studio
+    /// models root.
+    pub(crate) fn for_lm_studio(&self, root: &Path) -> BTreeMap<PathBuf, PathBuf> {
+        if self.by_snapshot.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut resolved = BTreeMap::new();
+        let Ok(publishers) = fs::read_dir(root) else {
+            return resolved;
+        };
+        for publisher_entry in publishers.flatten() {
+            if !publisher_entry
+                .file_type()
+                .is_ok_and(|file_type| file_type.is_dir())
+            {
+                continue;
+            }
+            let publisher = publisher_entry.file_name();
+            let Some(publisher_str) = publisher.to_str() else {
+                continue;
+            };
+            if publisher_str.starts_with('.') {
+                continue;
+            }
+            let Ok(repos) = fs::read_dir(publisher_entry.path()) else {
+                continue;
+            };
+            for repo_entry in repos.flatten() {
+                if !repo_entry
+                    .file_type()
+                    .is_ok_and(|file_type| file_type.is_dir())
+                {
+                    continue;
+                }
+                let repo = repo_entry.file_name();
+                let Some(repo_str) = repo.to_str() else {
+                    continue;
+                };
+                if repo_str.starts_with('.') {
+                    continue;
+                }
+                let repository = format!("{publisher_str}/{repo_str}");
+                resolved.extend(self.for_repository(&repository, &repo_entry.path()));
+            }
+        }
+        resolved
     }
 }
 
@@ -2403,22 +2719,48 @@ impl ManagedModelStore {
         let mut read = None;
         let gguf = local_gguf_cached(&self.cache, path, |local| {
             self.write_header(&local.header);
-            read = Some(local.header.clone());
+            read = Some(local.header.to_vec());
         })?;
         if let Some(header) = read.or_else(|| self.cache.read_header(&gguf.inspection.header_digest))
         {
             return Ok((gguf, header));
         }
-        let local = gguf::read_local(path)
+        let gguf::LocalGgufRead {
+            gguf,
+            header,
+            directory,
+        } = gguf::read_local(path)
             .map_err(|error| InventoryError::Integrity(format!("{}: {error}", path.display())))?;
-        self.write_header(&local.header);
-        Ok((local.gguf, local.header))
+        self.write_header(&header);
+        // The directory's arrays share the header's bytes; without them the bytes are the
+        // header's alone.
+        drop(directory);
+        Ok((gguf, Arc::unwrap_or_clone(header)))
     }
 
     /// The GGUF header with this digest, when the header cache holds it.
     #[must_use]
     pub fn cached_header(&self, digest: &str) -> Option<Vec<u8>> {
         self.cache.read_header(digest)
+    }
+
+    /// Discards the GGUF header with this digest from the header cache: a payload of its skeleton
+    /// failed to read ([`magnitude_artifacts::gguf::Array::lost_payload`]).
+    pub fn discard_cached_header(&self, digest: &str) {
+        self.cache.discard_header(digest);
+    }
+
+    /// The directory of the GGUF header with this digest, as reading the header gives it, when
+    /// the header cache holds it: read from the header's skeleton, each large array's payload
+    /// read from the cache only when a reader needs its elements.
+    #[must_use]
+    pub fn cached_header_directory(
+        &self,
+        digest: &str,
+    ) -> Option<Result<magnitude_artifacts::gguf::Directory, magnitude_artifacts::Error>> {
+        self.cache
+            .read_header_skeleton(digest)
+            .map(magnitude_artifacts::gguf::read_skeleton)
     }
 }
 
@@ -2431,15 +2773,33 @@ pub(crate) enum LinkedFiles {
     Anywhere,
 }
 
+/// How far from a model's directory a single unambiguous projector may sit when no declaration
+/// names one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectorScope<'a> {
+    /// Only in the model's immediate directory (arbitrary user folders and flat caches, so a loose
+    /// top-level projector never attaches to an unrelated model in a subfolder).
+    SameDirectory,
+    /// Anywhere inside a single repository root (a Hugging Face or llama.cpp hub snapshot),
+    /// preferring the closest ancestor directory up to the repository root before falling back to
+    /// a sole projector elsewhere in that repository.
+    WithinRepository(&'a Path),
+    /// Per `<publisher>/<repository>` directory under an LM Studio models root; files shallower
+    /// than `<publisher>/<repository>/<file>` stay scoped to their own directory.
+    LmStudioRoot(&'a Path),
+}
+
 /// Every complete GGUF group under `root`. Projectors are recognized from their headers and pair
-/// with a model by declaration, else as the only projector in its directory. Drafters and
+/// with a model by declaration, else as the unique projector within `projector_scope`. Drafters and
 /// unreadable files form their own groups; what they are is decided from their headers later,
 /// never from their names. A directory that can't be read is recorded in `unreadable` and the
 /// rest of `root` is still discovered.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_groups(
     root: &Path,
     containment_root: &Path,
     linked_files: LinkedFiles,
+    projector_scope: ProjectorScope<'_>,
     cache: &ModelCache,
     architectures: &RecognizedArchitectures,
     declared: &BTreeMap<PathBuf, PathBuf>,
@@ -2448,24 +2808,45 @@ pub(crate) fn discover_groups(
     let mut files = Vec::new();
     collect_gguf(
         root,
-        &canonical_or_self(containment_root),
+        &stable_path(containment_root),
         linked_files,
         0,
         &mut files,
         unreadable,
     );
-    let mut groups: BTreeMap<PathBuf, Vec<(u32, u32, PathBuf)>> = BTreeMap::new();
-    let mut standalone = Vec::new();
-    let mut projectors = Vec::new();
-    for path in files {
-        if let Some((prefix, index, total)) = split_shard_name(&path) {
-            groups.entry(prefix).or_default().push((index, total, path));
-            continue;
+    let candidate_files = files
+        .into_iter()
+        .map(|path| crate::candidate_files::CandidateGguf {
+            path,
+            size_bytes: 0,
+        })
+        .collect::<Vec<_>>();
+    let partitioned = crate::candidate_files::partition_ggufs(&candidate_files);
+    let mut split_headers = BTreeMap::new();
+    for file in &partitioned.unstemmed {
+        let split = crate::candidate_files::local_directory(&file.path)
+            .ok()
+            .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
+        split_headers.insert(file.path.clone(), split);
+    }
+    for incomplete in &partitioned.incomplete_splits {
+        if let Some(probe) = incomplete.probe_shard() {
+            let split = crate::candidate_files::local_directory(&probe.path)
+                .ok()
+                .and_then(|directory| crate::candidate_files::SplitMetadata::of(&directory));
+            split_headers.insert(probe.path.clone(), split);
         }
-        let role = inspect_cached(cache, &path).map(|inspection| inspection.role(architectures));
-        match role {
-            Some(gguf::GgufRole::Projector) => projectors.push(path),
-            role => standalone.push((path, role)),
+    }
+    let resolved_groups = crate::candidate_files::resolve_split_groups(partitioned, &split_headers);
+    let mut projectors = Vec::new();
+    let mut candidates = Vec::new();
+    for group in resolved_groups {
+        let primary = &group.primary().path;
+        let role = inspect_cached(cache, primary).map(|inspection| inspection.role(architectures));
+        if group.files.len() == 1 && role == Some(gguf::GgufRole::Projector) {
+            projectors.push(primary.clone());
+        } else if role != Some(gguf::GgufRole::Projector) {
+            candidates.push((group, role));
         }
     }
     let pairing = |path: &Path, role: Option<&gguf::GgufRole>| match role {
@@ -2473,40 +2854,19 @@ pub(crate) fn discover_groups(
             .get(path)
             .filter(|projector| projectors.contains(projector))
             .cloned()
-            .or_else(|| unique_projector_for(path, &projectors)),
+            .or_else(|| unique_projector_for(path, &projectors, projector_scope)),
         _ => None,
     };
-    let mut output = standalone
-        .iter()
-        .map(|(path, role)| ModelGroup {
-            projector: pairing(path, role.as_ref()),
-            paths: vec![path.clone()],
+    let output = candidates
+        .into_iter()
+        .map(|(group, role)| {
+            let first = group.primary().path.clone();
+            ModelGroup {
+                projector: pairing(&first, role.as_ref()),
+                paths: group.files.into_iter().map(|file| file.path).collect(),
+            }
         })
         .collect::<Vec<_>>();
-    for (_prefix, mut shards) in groups {
-        shards.sort_by_key(|(index, _, _)| *index);
-        let total = shards.first().map(|(_, total, _)| *total).unwrap_or(0);
-        if total == 0
-            || shards.len() != total as usize
-            || shards
-                .iter()
-                .enumerate()
-                .any(|(offset, (index, candidate_total, _))| {
-                    *index != offset as u32 + 1 || *candidate_total != total
-                })
-        {
-            continue;
-        }
-        let first = shards[0].2.clone();
-        let role = inspect_cached(cache, &first).map(|inspection| inspection.role(architectures));
-        if role == Some(gguf::GgufRole::Projector) {
-            continue;
-        }
-        output.push(ModelGroup {
-            projector: pairing(&first, role.as_ref()),
-            paths: shards.into_iter().map(|(_, _, path)| path).collect(),
-        });
-    }
     Ok(output)
 }
 
@@ -2517,12 +2877,14 @@ pub(crate) fn components_for_group(
 ) -> Result<Vec<ModelComponent>, InventoryError> {
     let mut components = Vec::new();
     for (offset, path) in group.paths.iter().enumerate() {
-        let relative = path.strip_prefix(root).map_err(|_| {
-            InventoryError::Io("discovered model escaped its configured root".to_owned())
-        })?;
+        let relative = PathBuf::from(crate::identity::normalize_relative_posix(
+            path.strip_prefix(root).map_err(|_| {
+                InventoryError::Io("discovered model escaped its configured root".to_owned())
+            })?,
+        ));
         let metadata = path.metadata().map_err(io_error)?;
         components.push(ModelComponent {
-            path: relative.to_path_buf(),
+            path: relative,
             role: if group.paths.len() == 1 {
                 ComponentRole::Weights
             } else {
@@ -2535,19 +2897,21 @@ pub(crate) fn components_for_group(
         });
     }
     if let Some(projector) = group.projector.as_ref() {
-        let relative = projector.strip_prefix(root).map_err(|_| {
-            InventoryError::Io("discovered projector escaped its configured root".to_owned())
-        })?;
+        let relative = PathBuf::from(crate::identity::normalize_relative_posix(
+            projector.strip_prefix(root).map_err(|_| {
+                InventoryError::Io("discovered projector escaped its configured root".to_owned())
+            })?,
+        ));
         let metadata = projector.metadata().map_err(io_error)?;
         components.push(ModelComponent {
-            path: relative.to_path_buf(),
+            path: relative.clone(),
             role: ComponentRole::Projector,
             size_bytes: metadata.len(),
             content: content_identity_for_file(projector, &metadata, blobs),
             shard_index: None,
             relationship: components.first().map(|model| {
                 magnitude_service_contracts::ComponentRelationship::ProjectorFor {
-                    projector: relative.to_path_buf(),
+                    projector: relative,
                     model: model.path.clone(),
                 }
             }),
@@ -2564,12 +2928,40 @@ fn collect_gguf(
     output: &mut Vec<PathBuf>,
     unreadable: &mut UnreadableDirectories,
 ) {
-    if depth > MAX_SCAN_DEPTH || output.len() >= MAX_SCAN_ENTRIES {
+    let mut visited = 0_usize;
+    collect_gguf_bounded(
+        directory,
+        containment_root,
+        linked_files,
+        depth,
+        MAX_SCAN_VISITED_ENTRIES,
+        &mut visited,
+        output,
+        unreadable,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_gguf_bounded(
+    directory: &Path,
+    containment_root: &Path,
+    linked_files: LinkedFiles,
+    depth: usize,
+    max_visited: usize,
+    visited: &mut usize,
+    output: &mut Vec<PathBuf>,
+    unreadable: &mut UnreadableDirectories,
+) {
+    if depth > MAX_SCAN_DEPTH || output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
         return;
     }
     for entry in readable_entries(directory, unreadable) {
+        if *visited >= max_visited || output.len() >= MAX_SCAN_ENTRIES {
+            break;
+        }
+        *visited += 1;
         let path = entry.path();
-        if entry.file_name().to_string_lossy().starts_with('.')
+        if crate::local_roots::is_ignored_dir_name(&entry.file_name())
             || crate::local_roots::is_partial_download(&path)
         {
             continue;
@@ -2596,11 +2988,13 @@ fn collect_gguf(
                 output.push(path);
             }
         } else if file_type.is_dir() {
-            collect_gguf(
+            collect_gguf_bounded(
                 &path,
                 containment_root,
                 linked_files,
                 depth + 1,
+                max_visited,
+                visited,
                 output,
                 unreadable,
             );
@@ -2612,46 +3006,72 @@ fn collect_gguf(
         {
             output.push(path);
         }
-        if output.len() >= MAX_SCAN_ENTRIES {
+        if output.len() >= MAX_SCAN_ENTRIES || *visited >= max_visited {
             break;
         }
     }
 }
 
-pub(crate) fn split_shard_name(path: &Path) -> Option<(PathBuf, u32, u32)> {
-    if !path.extension()?.to_str()?.eq_ignore_ascii_case("gguf") {
+fn lm_studio_repository_root(root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut components = path.strip_prefix(root).ok()?.components();
+    let (
+        Some(std::path::Component::Normal(publisher)),
+        Some(std::path::Component::Normal(repository)),
+        Some(std::path::Component::Normal(_)),
+    ) = (components.next(), components.next(), components.next())
+    else {
         return None;
-    }
-    let stem = path.file_stem()?.to_str()?;
-    let (left, total) = stem.rsplit_once("-of-")?;
-    let (prefix, index) = left.rsplit_once('-')?;
-    if index.len() != 5 || total.len() != 5 {
-        return None;
-    }
-    let index = index.parse().ok()?;
-    let total = total.parse().ok()?;
-    Some((path.parent()?.join(prefix), index, total))
+    };
+    Some(root.join(publisher).join(repository))
 }
 
-fn unique_projector_for(model: &Path, projectors: &[PathBuf]) -> Option<PathBuf> {
+fn unique_projector_for(
+    model: &Path,
+    projectors: &[PathBuf],
+    scope: ProjectorScope<'_>,
+) -> Option<PathBuf> {
     let parent = model.parent()?;
-    let matches = projectors
+    let repo_root = match scope {
+        ProjectorScope::SameDirectory => None,
+        ProjectorScope::WithinRepository(root) => {
+            parent.starts_with(root).then(|| root.to_path_buf())
+        }
+        ProjectorScope::LmStudioRoot(root) => lm_studio_repository_root(root, model),
+    };
+    let stop = repo_root.as_deref().unwrap_or(parent);
+    let mut current = Some(parent);
+    while let Some(dir) = current.filter(|dir| dir.starts_with(stop)) {
+        let matches = projectors
+            .iter()
+            .filter(|path| path.parent() == Some(dir))
+            .collect::<Vec<_>>();
+        if !matches.is_empty() {
+            return (matches.len() == 1).then(|| matches[0].clone());
+        }
+        current = dir.parent();
+    }
+    let repo_root = repo_root?;
+    let in_repo = projectors
         .iter()
-        .filter(|path| path.parent() == Some(parent))
+        .filter(|path| path.starts_with(&repo_root))
         .collect::<Vec<_>>();
-    (matches.len() == 1).then(|| matches[0].clone())
+    (in_repo.len() == 1).then(|| in_repo[0].clone())
 }
 
-pub(crate) fn primary_path(root: &Path, components: &[ModelComponent]) -> Option<PathBuf> {
+fn primary_weight_component(components: &[ModelComponent]) -> Option<&ModelComponent> {
     components
         .iter()
-        .find(|component| {
+        .filter(|component| {
             matches!(
                 component.role,
                 ComponentRole::Weights | ComponentRole::Shard
             )
         })
-        .map(|component| root.join(&component.path))
+        .min_by_key(|component| component.shard_index.unwrap_or(0))
+}
+
+pub(crate) fn primary_path(root: &Path, components: &[ModelComponent]) -> Option<PathBuf> {
+    primary_weight_component(components).map(|component| root.join(&component.path))
 }
 
 pub(crate) fn read_dir_sorted(path: &Path) -> Result<Vec<fs::DirEntry>, InventoryError> {
@@ -2700,11 +3120,6 @@ fn parse_hf_repo_dir(value: &str) -> Option<String> {
 
 pub(crate) fn hf_repo_dir(repository: &str) -> String {
     format!("models--{}", repository.replace('/', "--"))
-}
-
-pub(crate) fn repository_lock_path(root: &Path, repository: &str) -> PathBuf {
-    root.join("locks")
-        .join(format!("{}.lock", hf_repo_dir(repository)))
 }
 
 pub(crate) fn modified_seconds(path: &Path) -> Option<u64> {
@@ -2796,12 +3211,7 @@ fn broken_link_identity(path: &Path) -> Option<String> {
 
 fn file_identity(path: &Path, metadata: &fs::Metadata) -> String {
     let mut digest = Sha256::new();
-    digest.update(
-        path.canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .as_bytes(),
-    );
+    digest.update(stable_path(path).to_string_lossy().as_bytes());
     digest.update(metadata.len().to_le_bytes());
     if let Ok(modified) = metadata.modified()
         && let Ok(duration) = modified.duration_since(UNIX_EPOCH)
@@ -2818,7 +3228,7 @@ fn content_identity_for_file(
 ) -> ContentIdentity {
     let blob = blobs.and_then(|blobs| blobs.resolve(path).ok().flatten());
     let in_blob_store = blob.is_some();
-    let name = blob.as_ref().and_then(RepositoryBlob::name);
+    let name = blob.as_ref().and_then(|blob| blob.name().to_str());
     if in_blob_store
         && let Some(value) = name.and_then(|value| value.strip_prefix("lfs-sha256-"))
         && value.len() == 64
@@ -2858,10 +3268,6 @@ pub(crate) fn now() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
 pub(crate) fn io_error(error: impl std::fmt::Display) -> InventoryError {
     InventoryError::Io(error.to_string())
 }
@@ -2871,11 +3277,14 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    use crate::{
+        CatalogBaseId, CatalogQuant, CatalogVariantId, RecommendableModel,
+        RecommendableModelCatalog,
+    };
     use magnitude_service_contracts::models::{
-        CatalogBaseId, CatalogVariantId, InstalledCatalogAttribution, InstalledModelPackages,
-        ModelFile, ModelFileId, ModelFileRole, ModelPackageInstallationOrigin,
-        ModelPackageProperties, ModelReleaseDate, ModelServingConfiguration, PackageValidation,
-        RecommendableModel, ServableModelBundle, ServingProfile,
+        InstalledModelPackages, ModelFile, ModelFileId, ModelFileRole,
+        ModelPackageInstallationOrigin, ModelPackageProperties, ModelReleaseDate,
+        ModelServingConfiguration, PackageValidation, ServableModelBundle, ServingProfile,
     };
 
     fn catalog_model(package: ModelPackage) -> RecommendableModel {
@@ -2896,10 +3305,16 @@ mod tests {
             parameterization: magnitude_service_contracts::models::ModelParameterization::Dense {
                 total_parameters: 8_000_000_000,
             },
-            support: magnitude_service_contracts::models::CatalogSupport::Supported {
-                intelligence: 0,
+            developer: magnitude_service_contracts::models::ModelDeveloper {
+                lab: magnitude_service_contracts::models::LabId("alibaba".to_owned()),
+                name: "Alibaba".to_owned(),
+                country: "CN".to_owned(),
             },
-            fidelity_rank: 0,
+            intelligence: 0,
+            quant: CatalogQuant {
+                repository: "publisher/model-GGUF".to_owned(),
+                name: "Q4_K_M".to_owned(),
+            },
             quantization_aware: false,
         }
     }
@@ -2923,7 +3338,7 @@ mod tests {
             .canonicalize()
             .expect("canonical temp")
             .join("store");
-        let cache = ModelCache::new(&temporary.path().join("cache"));
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
         let repository = "owner/model";
         let commit = "commit";
         let repository_root = store.join("hub").join(hf_repo_dir(repository));
@@ -3046,7 +3461,7 @@ mod tests {
             .canonicalize()
             .expect("canonical temp")
             .join("store");
-        let cache = ModelCache::new(&temporary.path().join("cache"));
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
         let repository = "owner/model";
         let repository_root = store.join("hub").join(hf_repo_dir(repository));
         let snapshot = repository_root.join("snapshots/commit");
@@ -3252,12 +3667,33 @@ mod tests {
             installed.packages[0].origin,
             ModelPackageInstallationOrigin::Magnitude
         );
-        let removed = manager
-            .remove_installed(&installed.packages[0].package.id)
+        // A resolution of its files here delays the removal while it lives: no removal unlinks
+        // a file a load reads.
+        let resolution = manager
+            .resolve_bundle(magnitude_service_contracts::models::ModelBundleInput::Standalone {
+                package: magnitude_service_contracts::models::ModelPackageOperand::Installed {
+                    package_id: installed.packages[0].package.id.clone(),
+                },
+            })
             .await
             .unwrap();
-        assert!(removed.removed);
-        assert_eq!(removed.freed_bytes, u64::try_from(bytes.len()).unwrap());
+        let package_ids = [installed.packages[0].package.id.clone()];
+        let (begun, on_begun) = tokio::sync::oneshot::channel();
+        let mut removal = manager.remove_installed_packages(
+            &package_ids,
+            Box::pin(async move {
+                let _ = begun.send(());
+                Ok(())
+            }),
+        );
+        tokio::select! {
+            _ = &mut removal => panic!("the removal ends before the resolution goes"),
+            _ = on_begun => {}
+        }
+        assert!(blob.exists());
+        drop(resolution);
+        let freed_bytes = removal.await.unwrap();
+        assert_eq!(freed_bytes, u64::try_from(bytes.len()).unwrap());
         assert!(!blob.exists());
         assert!(!snapshot.join("model.gguf").exists());
         assert!(
@@ -3265,6 +3701,253 @@ mod tests {
             "a repository folder left without a model is removed from Magnitude's store"
         );
         assert!(manager.list().await.unwrap().is_empty());
+    }
+
+    /// A catalog package of `repository` at `commit`, one weights file `file` of its own bytes
+    /// (named `name`), stored in Magnitude's store at `store` as a download leaves it.
+    fn stored_catalog_package(store: &Path, repository: &str, commit: &str, file: &str, name: &str) -> ModelPackage {
+        let repository_root = store.join("hub").join(hf_repo_dir(repository));
+        let (snapshot, blobs) = (repository_root.join("snapshots").join(commit), repository_root.join("blobs"));
+        fs::create_dir_all(&snapshot).unwrap();
+        fs::create_dir_all(&blobs).unwrap();
+        let written = snapshot.join(file);
+        write_minimal_gguf_with_string_metadata(&written, &[("general.name", name)]);
+        let bytes = fs::read(&written).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let blob = blobs.join(blob_key(&ContentIdentity::Sha256 { value: digest.clone() }));
+        fs::rename(&written, &blob).unwrap();
+        fs::hard_link(&blob, &written).unwrap();
+        ModelPackage {
+            id: ModelPackageId(format!("package_{name}")),
+            source: ModelPackageSource::HuggingFace {
+                repository: repository.to_owned(),
+                revision: commit.to_owned(),
+            },
+            files: vec![ModelFile {
+                id: ModelFileId(format!("file_{digest}")),
+                path: PathBuf::from(file),
+                role: ModelFileRole::Weights,
+                size_bytes: u64::try_from(bytes.len()).unwrap(),
+                tensor_storage_bytes: None,
+                sha256: digest,
+            }],
+            relationships: Vec::new(),
+            properties: ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "unknown".to_owned(),
+                quantization_name: "unknown".to_owned(),
+                architecture: "unknown".to_owned(),
+                maximum_context_length: Some(4_096),
+                intrinsic_model_id: None,
+                intrinsic_quality_id: None,
+            },
+        }
+    }
+
+    /// The installed package Magnitude's store at `store` holds as `file` of `repository`'s
+    /// snapshot `commit`.
+    async fn installed_id(manager: &ManagedModelStore, repository: &str, commit: &str, file: &str) -> ModelPackageId {
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
+        manager
+            .list_installed()
+            .await
+            .unwrap()
+            .packages
+            .into_iter()
+            .find(|installed| {
+                matches!(&installed.package.source, ModelPackageSource::HuggingFace { repository: found, revision }
+                    if found == repository && revision == commit)
+                    && installed.package.files.iter().any(|stored| stored.path == Path::new(file))
+            })
+            .unwrap_or_else(|| panic!("{file} of {repository} at {commit} is installed"))
+            .package
+            .id
+    }
+
+    /// The installed packages of Magnitude's store at `store`, each a catalog model's variant.
+    async fn store_of(temporary: &Path, store: &Path, packages: &[(&ModelPackage, &str)]) -> ManagedModelStore {
+        let mut config = InventoryConfig::with_roots(store.to_owned(), temporary.join("cache")).unwrap();
+        config.catalog_models = packages
+            .iter()
+            .map(|(package, variant)| RecommendableModel {
+                variant_id: CatalogVariantId::new(*variant).unwrap(),
+                ..catalog_model((*package).clone())
+            })
+            .collect();
+        let manager = ManagedModelStore::open_unbounded(config).await.unwrap();
+        manager.ensure_installed_model_inventory().await.unwrap();
+        manager
+    }
+
+    fn resolve<'a>(manager: &'a ManagedModelStore, package_id: &ModelPackageId) -> futures_util::future::BoxFuture<'a, Result<magnitude_service_contracts::models::ResolvedServableModelBundle, InventoryError>> {
+        use magnitude_service_contracts::models::{InstalledModelPackages as _, ModelBundleInput, ModelPackageOperand};
+        manager.resolve_bundle(ModelBundleInput::Standalone {
+            package: ModelPackageOperand::Installed { package_id: package_id.clone() },
+        })
+    }
+
+    /// A removal that lets go of no resident model.
+    fn alone<'a>() -> futures_util::future::BoxFuture<'a, Result<(), InventoryError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// A resolution here holds exactly the files it reads: while one of a repository's Q4 lives
+    /// (a load), the same snapshot's Q8 is removed, and so is an older commit's copy an update
+    /// replaced; the Q4's own removal waits for it (T6), refusing every resolution of the file
+    /// meanwhile, and ends once it goes.
+    #[tokio::test]
+    async fn a_resolution_delays_only_the_removal_of_the_files_it_reads() {
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store = temporary.path().join("store");
+        let repository = "owner/model";
+        let q4 = stored_catalog_package(&store, repository, "new", "model-Q4.gguf", "q4");
+        let q8 = stored_catalog_package(&store, repository, "new", "model-Q8.gguf", "q8");
+        let replaced = stored_catalog_package(&store, repository, "old", "model-Q4.gguf", "replaced");
+        let manager = store_of(temporary.path(), &store, &[(&q4, "gguf:q4"), (&q8, "gguf:q8"), (&replaced, "gguf:old")]).await;
+        assert_eq!(manager.list_installed().await.unwrap().packages.len(), 3);
+        let [q4, q8, replaced] = [("new", "model-Q4.gguf"), ("new", "model-Q8.gguf"), ("old", "model-Q4.gguf")];
+        let (q4, q8, replaced) = (
+            installed_id(&manager, repository, q4.0, q4.1).await,
+            installed_id(&manager, repository, q8.0, q8.1).await,
+            installed_id(&manager, repository, replaced.0, replaced.1).await,
+        );
+        let resolution = resolve(&manager, &q4).await.unwrap();
+        assert!(manager.remove_installed_packages(std::slice::from_ref(&q8), alone()).await.unwrap() > 0, "the same snapshot's other file");
+        assert!(manager.remove_installed_packages(std::slice::from_ref(&replaced), alone()).await.unwrap() > 0, "the replaced commit's copy");
+        let (begun, on_begun) = tokio::sync::oneshot::channel();
+        let mut removal = manager.remove_installed_packages(
+            std::slice::from_ref(&q4),
+            Box::pin(async move {
+                let _ = begun.send(());
+                Ok(())
+            }),
+        );
+        tokio::select! {
+            _ = &mut removal => panic!("the removal ends before the resolution goes"),
+            _ = on_begun => {}
+        }
+        assert!(matches!(resolve(&manager, &q4).await, Err(InventoryError::Busy(_))), "no resolution begins once the removal has");
+        drop(resolution);
+        assert!(removal.await.unwrap() > 0);
+    }
+
+    /// A reader in another process refuses a removal at once, naming it, before any model is
+    /// released (T3), and the files stay installed; a holder here (an assessment reading the
+    /// headers) is waited for (T6), as the resident model the removal releases (T4) is, and
+    /// no resolution of the files begins meanwhile.
+    #[tokio::test]
+    async fn a_removal_refuses_another_process_at_once_and_waits_for_this_ones() {
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store = temporary.path().join("store");
+        let packages = [
+            stored_catalog_package(&store, "owner/model", "commit", "model-Q4.gguf", "resident"),
+            stored_catalog_package(&store, "owner/model", "commit", "model-Q8.gguf", "assessed"),
+        ];
+        let manager = store_of(temporary.path(), &store, &[(&packages[0], "gguf:q4"), (&packages[1], "gguf:q8")]).await;
+        let resident = installed_id(&manager, "owner/model", "commit", "model-Q4.gguf").await;
+        let assessed = installed_id(&manager, "owner/model", "commit", "model-Q8.gguf").await;
+        let snapshot = store.join("hub").join(hf_repo_dir("owner/model")).join("snapshots/commit");
+        let package_ids = [resident.clone(), assessed.clone()];
+        let loaded = resolve(&manager, &resident).await.unwrap();
+
+        // Another process reads the resident model's file.
+        let elsewhere = crate::store_fs::model_store(&store)
+            .unwrap()
+            .lease(&Path::new("readers").join(hf_repo_dir("owner/model")).join("commit/model-Q4.gguf"))
+            .unwrap();
+        let released = AtomicBool::new(false);
+        let refused = manager
+            .remove_installed_packages(&package_ids, Box::pin(async {
+                released.store(true, Ordering::Release);
+                Ok(())
+            }))
+            .await;
+        assert!(matches!(&refused, Err(InventoryError::Busy(holder)) if holder.contains("process")), "{refused:?}");
+        assert!(!released.load(Ordering::Acquire), "a refused removal releases no model");
+        assert!(snapshot.join("model-Q4.gguf").exists() && snapshot.join("model-Q8.gguf").exists());
+        assert_eq!(manager.list_installed().await.unwrap().packages.len(), 2);
+        drop(elsewhere);
+
+        // An assessment here reads the other file.
+        let assessing = resolve(&manager, &assessed).await.unwrap();
+        let (begun, on_begun) = tokio::sync::oneshot::channel();
+        let mut removal = manager.remove_installed_packages(
+            &package_ids,
+            Box::pin(async move {
+                let _ = begun.send(());
+                drop(loaded);
+                Ok(())
+            }),
+        );
+        tokio::select! {
+            _ = &mut removal => panic!("the removal ends before the assessment does"),
+            _ = on_begun => {}
+        }
+        assert!(matches!(resolve(&manager, &resident).await, Err(InventoryError::Busy(_))), "no load of the files begins once the removal has");
+        assert!(snapshot.join("model-Q4.gguf").exists() && snapshot.join("model-Q8.gguf").exists());
+        drop(assessing);
+        assert!(removal.await.unwrap() > 0);
+        assert!(!snapshot.join("model-Q4.gguf").exists() && !snapshot.join("model-Q8.gguf").exists());
+        assert!(manager.list_installed().await.unwrap().packages.is_empty());
+    }
+
+    /// A committed removal is final whatever is left of its files: garbage that cannot be deleted
+    /// now leaves the models gone, here and from every scan of the store (another process's
+    /// opening), and the repository's next holder deletes it once it can. An entry that becomes
+    /// a non-empty directory once the removal has resolved its files cannot be deleted as a
+    /// file by any user, root included.
+    #[tokio::test]
+    async fn a_committed_removal_is_final_and_its_garbage_goes_with_the_repositorys_next_holder() {
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let store = temporary.path().join("store");
+        let packages = [
+            stored_catalog_package(&store, "owner/model", "a", "model.gguf", "first"),
+            stored_catalog_package(&store, "owner/model", "b", "model.gguf", "second"),
+        ];
+        let installed = [(&packages[0], "gguf:a"), (&packages[1], "gguf:b")];
+        let manager = store_of(temporary.path(), &store, &installed).await;
+        let package_ids = [
+            installed_id(&manager, "owner/model", "a", "model.gguf").await,
+            installed_id(&manager, "owner/model", "b", "model.gguf").await,
+        ];
+        // The second snapshot's entry cannot be deleted: it is replaced by a non-empty directory
+        // after the removal resolved it, before the commit.
+        let snapshots = store.join("hub").join(hf_repo_dir("owner/model")).join("snapshots");
+        let undeletable = snapshots.join("b/model.gguf");
+        let release = {
+            let undeletable = undeletable.clone();
+            Box::pin(async move {
+                fs::remove_file(&undeletable).unwrap();
+                fs::create_dir(&undeletable).unwrap();
+                fs::write(undeletable.join("kept"), b"kept").unwrap();
+                Ok::<(), InventoryError>(())
+            })
+        };
+        manager.remove_installed_packages(&package_ids, release).await.expect("the removal commits");
+        assert!(snapshots.join("b/model.gguf").exists(), "what cannot be deleted is left");
+        assert!(manager.list_installed().await.unwrap().packages.is_empty());
+        for package_id in &package_ids {
+            assert!(resolve(&manager, package_id).await.is_err(), "a removed model does not resolve");
+        }
+        drop(manager);
+
+        let reopened = store_of(temporary.path(), &store, &installed).await;
+        assert!(reopened.list_installed().await.unwrap().packages.is_empty(), "no scan finds a removed model");
+        assert!(snapshots.join("b/model.gguf").exists());
+        drop(reopened);
+
+        fs::remove_dir_all(&undeletable).unwrap();
+        fs::write(&undeletable, b"deletable").unwrap();
+        let reopened = store_of(temporary.path(), &store, &installed).await;
+        assert!(!snapshots.join("b/model.gguf").exists(), "the opening finishes the removal");
+        assert!(reopened.list_installed().await.unwrap().packages.is_empty());
+        assert!(crate::store_fs::model_store(&store).unwrap().list(Path::new("removed")).unwrap().is_empty(), "its record goes with its garbage");
     }
 
     #[tokio::test]
@@ -3317,13 +4000,10 @@ mod tests {
             installed.packages[0].origin,
             ModelPackageInstallationOrigin::HuggingFaceCache
         );
-        assert!(matches!(
-            installed.packages[0].catalog_attribution,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
+        assert_eq!(installed.packages[0].package.id, package.id);
         drop(manager);
 
-        let mut future_package = package;
+        let mut future_package = package.clone();
         future_package.id = ModelPackageId("future-package".to_owned());
         let mut updated = InventoryConfig::with_roots(store, cache).unwrap();
         updated.add_hugging_face_caches([hf_cache]);
@@ -3331,10 +4011,7 @@ mod tests {
         let manager = ManagedModelStore::open_unbounded(updated).await.unwrap();
         manager.ensure_installed_model_inventory().await.unwrap();
         let installed = manager.list_installed().await.unwrap();
-        assert!(matches!(
-            installed.packages[0].catalog_attribution,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
+        assert_eq!(installed.packages[0].package.id, package.id);
     }
 
     /// The catalog's exact target found in a Hugging Face cache, the same repository, commit and
@@ -3375,31 +4052,11 @@ mod tests {
                 weights_file_id: weights.id.clone(),
             },
         ];
-        let attribution =
-            |target: ModelPackage, hidden: Vec<magnitude_service_contracts::models::ModelId>| {
-                let (store, cache, hf_cache) = (store.clone(), cache.clone(), hf_cache.clone());
-                async move {
-                    let mut configured = InventoryConfig::with_roots(store, cache).unwrap();
-                    configured.add_hugging_face_caches([hf_cache]);
-                    configured.local_models.hidden = hidden;
-                    configured.catalog_models = vec![catalog_model(target)];
-                    let manager = ManagedModelStore::open_unbounded(configured).await.unwrap();
-                    manager.ensure_installed_model_inventory().await.unwrap();
-                    manager.list_installed().await.unwrap().packages[0]
-                        .catalog_attribution
-                        .clone()
-                }
-            };
-
-        assert!(matches!(
-            attribution(target.clone(), Vec::new()).await,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
         let found_id = crate::package_service::copy_model_id(&found, None).unwrap();
         assert_eq!(found_id.to_string(), "hf:test/model/model.gguf");
 
-        // Requests and references made before the upgrade, naming the found model's `hf:` ID, are
-        // the catalog model's.
+        // An external HF copy matching an Explore model is unified under the canonical `hf:` ID,
+        // and the legacy `<base>:<variant>` ID resolves to that canonical ID.
         let mut configured = InventoryConfig::with_roots(store.clone(), cache.clone()).unwrap();
         configured.add_hugging_face_caches([hf_cache.clone()]);
         let definition = catalog_model(target.clone());
@@ -3408,31 +4065,34 @@ mod tests {
         manager.ensure_installed_model_inventory().await.unwrap();
         let resolver = crate::model_domains::ModelDomainResolver::new(
             manager,
-            magnitude_service_contracts::models::RecommendableModelCatalog {
+            RecommendableModelCatalog {
                 models: vec![definition.clone()],
                 diagnostics: Vec::new(),
             },
         );
-        let catalog_id = magnitude_service_contracts::models::ModelId::catalog(
-            &definition.model_id,
-            &definition.variant_id,
+        let legacy_catalog_id = crate::catalog::legacy_catalog_id_str(&definition);
+        let canonical_catalog_id = crate::catalog::explore_model_id(&definition);
+        assert_eq!(canonical_catalog_id, found_id);
+        assert_eq!(
+            resolver.resolve_model_id(found_id.as_str()).unwrap(),
+            canonical_catalog_id
         );
         assert_eq!(
-            resolver.canonical_model_id(found_id.clone()).unwrap(),
-            catalog_id
+            resolver.resolve_model_id(&legacy_catalog_id).unwrap(),
+            canonical_catalog_id
         );
         assert_eq!(
-            resolver.canonical_model_id(catalog_id.clone()).unwrap(),
-            catalog_id
+            resolver.explore_snapshot().unwrap().legacy_aliases.get(&legacy_catalog_id),
+            Some(&canonical_catalog_id)
         );
-        assert_eq!(
-            resolver.catalog_snapshot().unwrap().models[0].aliases,
-            vec![found_id.clone()]
-        );
+        let locals = resolver.local_models_snapshot().unwrap();
+        assert_eq!(locals.models.len(), 1);
+        assert_eq!(locals.models[0].model_id, found_id);
+        assert_eq!(locals.models[0].legacy_aliases, vec![legacy_catalog_id.clone()]);
         drop(resolver);
 
-        // Hidden, the copy is a hidden found model, served under its own ID, and the catalog still
-        // lists the alias so the catalog ID can unhide it.
+        // Hidden, the copy stays hidden under its canonical ID, and the legacy alias still
+        // resolves to it so unhiding by legacy ID works.
         let mut hidden = InventoryConfig::with_roots(store.clone(), cache.clone()).unwrap();
         hidden.add_hugging_face_caches([hf_cache.clone()]);
         hidden.local_models.hidden = vec![found_id.clone()];
@@ -3441,34 +4101,24 @@ mod tests {
         manager.ensure_installed_model_inventory().await.unwrap();
         let resolver = crate::model_domains::ModelDomainResolver::new(
             manager,
-            magnitude_service_contracts::models::RecommendableModelCatalog {
+            RecommendableModelCatalog {
                 models: vec![definition.clone()],
                 diagnostics: Vec::new(),
             },
         );
         assert_eq!(
-            resolver.canonical_model_id(found_id.clone()).unwrap(),
+            resolver.resolve_model_id(found_id.as_str()).unwrap(),
             found_id
         );
         assert_eq!(
-            resolver.catalog_snapshot().unwrap().models[0].aliases,
-            vec![found_id.clone()]
+            resolver.resolve_model_id(&legacy_catalog_id).unwrap(),
+            found_id
         );
+        let locals = resolver.local_models_snapshot().unwrap();
+        assert!(locals.models.is_empty());
+        assert_eq!(locals.hidden.len(), 1);
+        assert_eq!(locals.hidden[0].model_id, found_id);
         drop(resolver);
-        assert_eq!(
-            attribution(target.clone(), vec![found_id]).await,
-            InstalledCatalogAttribution::NotCatalogTarget,
-            "a hidden found copy of the catalog target stays a hidden found model"
-        );
-        let mut other_commit = target;
-        other_commit.source = ModelPackageSource::HuggingFace {
-            repository: "test/model".to_owned(),
-            revision: "f".repeat(40),
-        };
-        assert_eq!(
-            attribution(other_commit, Vec::new()).await,
-            InstalledCatalogAttribution::NotCatalogTarget
-        );
     }
 
     /// `huggingface_hub` without symlink support (Windows without Developer Mode, or
@@ -3541,19 +4191,12 @@ mod tests {
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].package.files[0].sha256, sha256);
         assert_eq!(packages[0].package.id, target.id);
-        assert!(matches!(
-            packages[0].catalog_attribution,
-            InstalledCatalogAttribution::Attributed { .. }
-        ));
 
         // A copy whose header differs from the catalog file's is not that file.
         let packages = installed(BTreeMap::from([(sha256.clone(), "0".repeat(64))])).await;
         assert_eq!(packages.len(), 1);
         assert_ne!(packages[0].package.files[0].sha256, sha256);
-        assert_eq!(
-            packages[0].catalog_attribution,
-            InstalledCatalogAttribution::NotCatalogTarget
-        );
+        assert_ne!(packages[0].package.id, target.id);
     }
 
     #[tokio::test]
@@ -3748,21 +4391,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn recognizes_only_complete_split_names() {
-        let first = Path::new("model-00001-of-00002.gguf");
-        assert_eq!(
-            split_shard_name(first).map(|(_, index, total)| (index, total)),
-            Some((1, 2))
-        );
-        assert_eq!(
-            split_shard_name(Path::new("model-00002-of-00002.GGUF"))
-                .map(|(_, index, total)| (index, total)),
-            Some((2, 2))
-        );
-        assert!(split_shard_name(Path::new("model-1-of-2.gguf")).is_none());
-    }
-
     #[cfg(unix)]
     #[test]
     fn discovers_case_insensitive_gguf_snapshot_links() {
@@ -3780,7 +4408,8 @@ mod tests {
                 .canonicalize()
                 .expect("canonical temporary root"),
             LinkedFiles::WithinRoot,
-            &ModelCache::new(&temporary.path().join("cache")),
+            ProjectorScope::WithinRepository(&snapshot),
+            &ModelCache::new(&temporary.path().join("cache")).unwrap(),
             &RecognizedArchitectures::default(),
             &BTreeMap::new(),
             &mut UnreadableDirectories::new(),
@@ -3806,7 +4435,8 @@ mod tests {
             &folder,
             &folder,
             LinkedFiles::WithinRoot,
-            &ModelCache::new(&temporary.path().join("cache")),
+            ProjectorScope::SameDirectory,
+            &ModelCache::new(&temporary.path().join("cache")).unwrap(),
             &RecognizedArchitectures::default(),
             &BTreeMap::new(),
             &mut UnreadableDirectories::new(),
@@ -3828,7 +4458,7 @@ mod tests {
             write_dflash_drafter, write_model, write_mtp_model, write_projector,
         };
         let temporary = tempfile::tempdir().unwrap();
-        let cache = ModelCache::new(&temporary.path().join("cache"));
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
         let models = temporary.path().join("models");
         write_model(&models.join("laguna-s-2.1-Q4_K_M.gguf"), "laguna");
         write_dflash_drafter(&models.join("unlabelled-companion.gguf"), "drafter");
@@ -3841,6 +4471,7 @@ mod tests {
             &models,
             &models,
             LinkedFiles::WithinRoot,
+            ProjectorScope::SameDirectory,
             &cache,
             &crate::test_gguf::engine_architectures(),
             &BTreeMap::new(),
@@ -3884,7 +4515,7 @@ mod tests {
     fn declared_projector_wins_over_directory_guess() {
         use crate::test_gguf::{write_model, write_projector};
         let temporary = tempfile::tempdir().unwrap();
-        let cache = ModelCache::new(&temporary.path().join("cache"));
+        let cache = ModelCache::new(&temporary.path().join("cache")).unwrap();
         let models = temporary.path().join("models");
         write_model(&models.join("model.gguf"), "model");
         write_projector(&models.join("mmproj-f16.gguf"), "f16");
@@ -3894,6 +4525,7 @@ mod tests {
             &models,
             &models,
             LinkedFiles::WithinRoot,
+            ProjectorScope::SameDirectory,
             &cache,
             &RecognizedArchitectures::default(),
             &BTreeMap::new(),
@@ -3910,6 +4542,7 @@ mod tests {
             &models,
             &models,
             LinkedFiles::WithinRoot,
+            ProjectorScope::SameDirectory,
             &cache,
             &RecognizedArchitectures::default(),
             &declared,
@@ -3917,6 +4550,335 @@ mod tests {
         )
         .unwrap();
         assert_eq!(groups[0].projector, Some(models.join("mmproj-q8.gguf")));
+    }
+
+    /// Writes a blob into a Hugging Face cache repository's `blobs/` and links `relative` inside
+    /// `snapshots/<commit>/` to it, returning `(sha256, size_bytes)`.
+    #[cfg(unix)]
+    fn write_hf_blob_link(
+        repo_root: &Path,
+        commit: &str,
+        relative: &str,
+        bytes: &[u8],
+    ) -> (String, u64) {
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let blobs = repo_root.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(blobs.join(&sha256), bytes).unwrap();
+        let entry = repo_root.join("snapshots").join(commit).join(relative);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let depth = Path::new(relative).components().count();
+        let mut target = PathBuf::new();
+        for _ in 0..depth {
+            target.push("..");
+        }
+        target.push("..");
+        target.push("blobs");
+        target.push(&sha256);
+        std::os::unix::fs::symlink(target, &entry).unwrap();
+        (sha256, bytes.len() as u64)
+    }
+
+    /// Builds a catalog `ModelPackage` for a two-shard subdirectory model paired with a root
+    /// projector.
+    fn sharded_vlm_catalog_package(
+        repository: &str,
+        commit: &str,
+        shard1: (&str, &str, u64),
+        shard2: (&str, &str, u64),
+        projector: (&str, &str, u64),
+    ) -> ModelPackage {
+        let shard1_file = ModelFile {
+            id: ModelFileId(format!("file_{}", shard1.1)),
+            path: PathBuf::from(shard1.0),
+            role: ModelFileRole::Weights,
+            size_bytes: shard1.2,
+            tensor_storage_bytes: None,
+            sha256: shard1.1.to_owned(),
+        };
+        let shard2_file = ModelFile {
+            id: ModelFileId(format!("file_{}", shard2.1)),
+            path: PathBuf::from(shard2.0),
+            role: ModelFileRole::Weights,
+            size_bytes: shard2.2,
+            tensor_storage_bytes: None,
+            sha256: shard2.1.to_owned(),
+        };
+        let projector_file = ModelFile {
+            id: ModelFileId(format!("file_{}", projector.1)),
+            path: PathBuf::from(projector.0),
+            role: ModelFileRole::Projector,
+            size_bytes: projector.2,
+            tensor_storage_bytes: None,
+            sha256: projector.1.to_owned(),
+        };
+        let mut files = vec![shard1_file.clone(), shard2_file.clone(), projector_file.clone()];
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        let mut relationships = vec![
+            ModelFileRelationship::Shard {
+                file_id: shard1_file.id.clone(),
+                index: 1,
+                count: 2,
+            },
+            ModelFileRelationship::Shard {
+                file_id: shard2_file.id.clone(),
+                index: 2,
+                count: 2,
+            },
+            ModelFileRelationship::ProjectorFor {
+                projector_file_id: projector_file.id.clone(),
+                weights_file_id: shard1_file.id.clone(),
+            },
+        ];
+        relationships.sort_by_key(|relationship| format!("{relationship:?}"));
+        ModelPackage {
+            id: crate::package_service::canonical_package_id(&files, &relationships),
+            source: ModelPackageSource::HuggingFace {
+                repository: repository.to_owned(),
+                revision: commit.to_owned(),
+            },
+            files,
+            relationships,
+            properties: ModelPackageProperties {
+                format: "gguf".to_owned(),
+                quantization: "unknown".to_owned(),
+                quantization_name: "unknown".to_owned(),
+                architecture: "llama".to_owned(),
+                maximum_context_length: None,
+                intrinsic_model_id: None,
+                intrinsic_quality_id: None,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_hf_subdir_shards_pair_with_single_root_projector_for_custom_and_catalog_models() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+        use magnitude_service_contracts::models::LocalModelState;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let hf_cache = temporary.path().join("hf");
+        let repository = "unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
+        let commit = "1".repeat(40);
+        let repo_root = hf_cache.join(hf_repo_dir(repository));
+        fs::create_dir_all(repo_root.join("refs")).unwrap();
+        fs::write(repo_root.join("refs/main"), &commit).unwrap();
+
+        let shard1_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00002.gguf";
+        let shard2_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00002-of-00002.gguf";
+        let projector_path = "mmproj-BF16.gguf";
+        let shard1_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        let shard2_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["blk.1.attn_q.weight"],
+        );
+        let projector_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-bf16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        let (shard1_sha, shard1_size) = write_hf_blob_link(&repo_root, &commit, shard1_path, &shard1_bytes);
+        let (shard2_sha, shard2_size) = write_hf_blob_link(&repo_root, &commit, shard2_path, &shard2_bytes);
+        let (proj_sha, proj_size) = write_hf_blob_link(&repo_root, &commit, projector_path, &projector_bytes);
+
+        // 1. Custom model (no catalog entry): still pairs the sole root projector.
+        let mut custom_config = InventoryConfig::with_roots(
+            temporary.path().join("store-custom"),
+            temporary.path().join("cache-custom"),
+        )
+        .unwrap();
+        custom_config.add_hugging_face_caches([hf_cache.clone()]);
+        let custom_store = ManagedModelStore::open_unbounded(custom_config).await.unwrap();
+        custom_store.ensure_installed_model_inventory().await.unwrap();
+        let custom_packages = custom_store.list_installed().await.unwrap().packages;
+        assert_eq!(custom_packages.len(), 1);
+        assert!(
+            custom_packages[0]
+                .package
+                .files
+                .iter()
+                .any(|file| file.role == ModelFileRole::Projector
+                    && file.path == Path::new(projector_path)),
+            "custom sharded VLM in HF cache must pair root mmproj: {:?}",
+            custom_packages[0].package.files
+        );
+        assert_eq!(custom_packages[0].validation, PackageValidation::Valid);
+
+        // 2. Catalog model: exact target is matched with its projector and has no missing Projector.
+        let target = sharded_vlm_catalog_package(
+            repository,
+            &commit,
+            (shard1_path, &shard1_sha, shard1_size),
+            (shard2_path, &shard2_sha, shard2_size),
+            (projector_path, &proj_sha, proj_size),
+        );
+        let definition = catalog_model(target.clone());
+        let mut catalog_config = InventoryConfig::with_roots(
+            temporary.path().join("store-catalog"),
+            temporary.path().join("cache-catalog"),
+        )
+        .unwrap();
+        catalog_config.add_hugging_face_caches([hf_cache]);
+        catalog_config.catalog_models = vec![definition.clone()];
+        let manager = Arc::new(ManagedModelStore::open_unbounded(catalog_config).await.unwrap());
+        manager.ensure_installed_model_inventory().await.unwrap();
+        let packages = manager.list_installed().await.unwrap().packages;
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].package.id, target.id);
+        let resolver = crate::model_domains::ModelDomainResolver::new(
+            manager,
+            RecommendableModelCatalog {
+                models: vec![definition],
+                diagnostics: Vec::new(),
+            },
+        );
+        let snapshot = resolver.local_models_snapshot().unwrap();
+        assert_eq!(snapshot.models.len(), 1);
+        assert!(matches!(snapshot.models[0].state, LocalModelState::Ready { .. }));
+        assert!(
+            snapshot.models[0]
+                .projector
+                .as_ref()
+                .is_some_and(|file| file.path.ends_with(projector_path)),
+            "external sharded VLM with root mmproj must pair its projector: {:?}",
+            snapshot.models[0].projector
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_hf_subdir_shards_pair_with_declared_catalog_projector_among_multiple_root_projectors_case_insensitively() {
+        use crate::test_gguf::{Meta, gguf_bytes};
+        use magnitude_service_contracts::models::{
+            AddedModel, HuggingFaceArtifactSelector, HuggingFaceRepositoryId, LocalModelState,
+        };
+
+        let temporary = tempfile::tempdir().unwrap();
+        let hf_cache = temporary.path().join("hf");
+        // Disk uses mixed case while catalog/added declarations use lowercase owner.
+        let disk_repository = "Unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
+        let catalog_repository = "unsloth/DeepSeek-V4.1-Flash-1017-GGUF";
+        let commit = "2".repeat(40);
+        let repo_root = hf_cache.join(hf_repo_dir(disk_repository));
+        fs::create_dir_all(repo_root.join("refs")).unwrap();
+        fs::write(repo_root.join("refs/main"), &commit).unwrap();
+
+        let shard1_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00001-of-00002.gguf";
+        let shard2_path = "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ3_XXS-00002-of-00002.gguf";
+        let bf16_path = "mmproj-BF16.gguf";
+        let f16_path = "mmproj-F16.gguf";
+        let shard1_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        let shard2_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("llama")),
+                ("general.name", Meta::Str("DeepSeek-V4.1-Flash")),
+            ],
+            &["blk.1.attn_q.weight"],
+        );
+        let bf16_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-bf16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        let f16_bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("clip")),
+                ("general.name", Meta::Str("mmproj-f16")),
+            ],
+            &["v.patch_embd.weight"],
+        );
+        let (shard1_sha, shard1_size) = write_hf_blob_link(&repo_root, &commit, shard1_path, &shard1_bytes);
+        let (shard2_sha, shard2_size) = write_hf_blob_link(&repo_root, &commit, shard2_path, &shard2_bytes);
+        let (bf16_sha, bf16_size) = write_hf_blob_link(&repo_root, &commit, bf16_path, &bf16_bytes);
+        write_hf_blob_link(&repo_root, &commit, f16_path, &f16_bytes);
+
+        // 1. Catalog model disambiguates between mmproj-BF16.gguf and mmproj-F16.gguf despite repo case difference.
+        let target = sharded_vlm_catalog_package(
+            catalog_repository,
+            &commit,
+            (shard1_path, &shard1_sha, shard1_size),
+            (shard2_path, &shard2_sha, shard2_size),
+            (bf16_path, &bf16_sha, bf16_size),
+        );
+        let definition = catalog_model(target.clone());
+        let mut config = InventoryConfig::with_roots(
+            temporary.path().join("store-catalog"),
+            temporary.path().join("cache-catalog"),
+        )
+        .unwrap();
+        config.add_hugging_face_caches([hf_cache.clone()]);
+        config.catalog_models = vec![definition.clone()];
+        let manager = Arc::new(ManagedModelStore::open_unbounded(config).await.unwrap());
+        manager.ensure_installed_model_inventory().await.unwrap();
+        let packages = manager.list_installed().await.unwrap().packages;
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].package.id, target.id);
+        let resolver = crate::model_domains::ModelDomainResolver::new(
+            manager,
+            RecommendableModelCatalog {
+                models: vec![definition],
+                diagnostics: Vec::new(),
+            },
+        );
+        let snapshot = resolver.local_models_snapshot().unwrap();
+        assert_eq!(snapshot.models.len(), 1);
+        assert!(matches!(snapshot.models[0].state, LocalModelState::Ready { .. }));
+        assert!(
+            snapshot.models[0]
+                .projector
+                .as_ref()
+                .is_some_and(|file| file.path.ends_with(bf16_path)),
+            "declared catalog projector must pair across multiple root projectors: {:?}",
+            snapshot.models[0].projector
+        );
+
+        // 2. AddedModel declaration also matches repository case-insensitively and disambiguates.
+        let mut added_config = InventoryConfig::with_roots(
+            temporary.path().join("store-added"),
+            temporary.path().join("cache-added"),
+        )
+        .unwrap();
+        added_config.add_hugging_face_caches([hf_cache]);
+        added_config.local_models.added.push(AddedModel {
+            repository: HuggingFaceRepositoryId::new(catalog_repository).unwrap(),
+            path: HuggingFaceArtifactSelector::new(shard1_path).unwrap(),
+            revision: commit,
+            projector: Some(f16_path.to_owned()),
+        });
+        let added_store = ManagedModelStore::open_unbounded(added_config).await.unwrap();
+        added_store.ensure_installed_model_inventory().await.unwrap();
+        let added_packages = added_store.list_installed().await.unwrap().packages;
+        assert_eq!(added_packages.len(), 1);
+        assert!(
+            added_packages[0]
+                .package
+                .files
+                .iter()
+                .any(|file| file.role == ModelFileRole::Projector
+                    && file.path == Path::new(f16_path)),
+            "added model must pair declared projector case-insensitively: {:?}",
+            added_packages[0].package.files
+        );
     }
 
     #[test]
@@ -4013,7 +4975,7 @@ mod tests {
             serde_json::to_string(&(&stale.content_id.0, "model.gguf")).unwrap();
         index["evidence"][&id]["metadata_key"] = serde_json::json!(earlier_key);
         fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
-        ModelCache::new(&cache_root).write_index(
+        ModelCache::new(&cache_root).unwrap().write_index(
             ModelIndexKind::InventoryMetadata,
             &earlier_key,
             &CachedModelMetadata {
@@ -4145,5 +5107,159 @@ mod tests {
         let uncached = ManagedModelStore::open_unbounded(config).await.unwrap();
         uncached.ensure_installed_model_inventory().await.unwrap();
         assert_eq!(uncached.list().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_and_remove_published_models_preserve_concurrent_downloading_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let store = temporary.path().join("store");
+        let cache_root = temporary.path().join("cache");
+        let model_file = temporary.path().join("published.gguf");
+        write_minimal_gguf(&model_file);
+
+        let config = InventoryConfig::with_roots(store, cache_root).unwrap();
+        let manager = ManagedModelStore::open_unbounded(config).await.unwrap();
+
+        let downloading_id = InventoryEntryId("mdl_downloading_concurrent".to_owned());
+        let downloading_model = InventoryModel {
+            id: downloading_id.clone(),
+            content_id: content_id(&[]),
+            created: 1,
+            name: "owner/concurrent".to_owned(),
+            supported_parameters: Vec::new(),
+            availability: ModelAvailability::Downloading {
+                operation_id: "op_1".to_owned(),
+                stage: magnitude_service_contracts::DownloadStage::Downloading,
+                completed_bytes: 5,
+                total_bytes: 10,
+                current_component: None,
+                started_at: 1,
+                updated_at: 1,
+            },
+            source: ModelSource::HuggingFace {
+                repository: "owner/concurrent".to_owned(),
+                requested_revision: "main".to_owned(),
+                commit: "abc123".to_owned(),
+                metadata: None,
+            },
+            location: ModelLocation::MagnitudeCache {
+                components: Vec::new(),
+                total_bytes: 10,
+                integrity: Integrity::Unverified {
+                    reason: "download_in_progress".to_owned(),
+                },
+            },
+            properties: InventoryProperties::Pending,
+            operations: Vec::new(),
+            updated_at: 1,
+        };
+        manager
+            .models
+            .write()
+            .unwrap()
+            .insert(downloading_id.clone(), downloading_model);
+
+        let published_id = manager
+            .register_active_model(&model_file, Some("published"))
+            .await
+            .unwrap();
+        {
+            let models = manager.models.read().unwrap();
+            assert!(models.contains_key(&published_id));
+            assert!(
+                models.contains_key(&downloading_id),
+                "complete_and_publish_model must not clobber unrelated entries"
+            );
+        }
+
+        manager
+            .remove_published_models(std::slice::from_ref(&published_id))
+            .await
+            .unwrap();
+        {
+            let models = manager.models.read().unwrap();
+            assert!(!models.contains_key(&published_id));
+            assert!(
+                models.contains_key(&downloading_id),
+                "remove_published_models must not clobber unrelated entries"
+            );
+        }
+    }
+
+    /// The Hub metadata HTTP client configures bounded connect and request timeouts
+    /// so unreachable endpoints fail promptly instead of stalling on OS TCP SYN retries.
+    #[test]
+    fn metadata_http_client_builds_with_bounded_timeouts() {
+        assert!(HUB_HTTP_CONNECT_TIMEOUT >= std::time::Duration::from_secs(5));
+        assert!(HUB_HTTP_CONNECT_TIMEOUT <= std::time::Duration::from_secs(30));
+        assert!(HUB_HTTP_REQUEST_TIMEOUT >= HUB_HTTP_CONNECT_TIMEOUT);
+        assert!(HUB_HTTP_REQUEST_TIMEOUT <= std::time::Duration::from_secs(120));
+        let _client = build_metadata_http_client().expect("metadata http client builds");
+    }
+
+    #[test]
+    fn collect_gguf_skips_volume_system_dirs_and_dot_dirs() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let good = root.join("models").join("valid.gguf");
+        fs::create_dir_all(good.parent().unwrap()).unwrap();
+        fs::write(&good, b"gguf").unwrap();
+
+        for ignored_dir in [
+            "$RECYCLE.BIN",
+            "System Volume Information",
+            "$WinREAgent",
+            "Config.Msi",
+            "Recovery",
+            "lost+found",
+            ".Spotlight-V100",
+            ".Trashes",
+        ] {
+            let dir = root.join(ignored_dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("ignored.gguf"), b"gguf").unwrap();
+        }
+
+        let mut files = Vec::new();
+        let mut unreadable = UnreadableDirectories::new();
+        collect_gguf(
+            root,
+            &stable_path(root),
+            LinkedFiles::Anywhere,
+            0,
+            &mut files,
+            &mut unreadable,
+        );
+        assert_eq!(files, vec![good]);
+        assert!(unreadable.is_empty());
+    }
+
+    #[test]
+    fn collect_gguf_enforces_total_visited_entry_bound() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        for idx in 0..20 {
+            fs::write(root.join(format!("file-{idx:02}.txt")), b"x").unwrap();
+        }
+        // Sorted after all `file-*.txt` entries, so a cap of 5 visited entries must stop before
+        // reaching `zzz-model.gguf`.
+        fs::write(root.join("zzz-model.gguf"), b"gguf").unwrap();
+
+        let mut visited = 0;
+        let mut files = Vec::new();
+        let mut unreadable = UnreadableDirectories::new();
+        collect_gguf_bounded(
+            root,
+            &stable_path(root),
+            LinkedFiles::Anywhere,
+            0,
+            5,
+            &mut visited,
+            &mut files,
+            &mut unreadable,
+        );
+        assert_eq!(visited, 5);
+        assert!(files.is_empty());
+        assert!(unreadable.is_empty());
     }
 }

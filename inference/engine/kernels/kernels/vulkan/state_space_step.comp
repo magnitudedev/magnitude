@@ -10,6 +10,7 @@
 // with the window and the tape of the rows after it. Grid z = B zeroes the
 // mixed rows no slot covers. ROWS never changes result bits, and
 // `state_space_chunk` gives its short slots the same bits.
+#define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/recurrent/state_space.glsl"
 
 void state_space_step() {
@@ -21,6 +22,7 @@ void state_space_step() {
         return;
     }
     const versions_slot slot = versions_slot_of(gl_WorkGroupID.z);
+    if (slot.lo == slot.hi) return;
     float rows[SS_LANE_ROWS][SS_COLUMNS];
     ss_load_version(slot, head, row0, rows);
     ss_publish_window(slot, head, gl_WorkGroupID.y, gl_NumWorkGroups.y);

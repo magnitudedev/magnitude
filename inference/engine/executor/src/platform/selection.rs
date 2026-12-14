@@ -257,7 +257,7 @@ mod tests {
     /// automatic selection always succeeds.
     #[test]
     fn automatic_selection_takes_a_usable_device_of_the_first_usable_backend() {
-        let catalog = seismic::Inventory::discover(&[]).unwrap();
+        let catalog = seismic::Inventory::discover(&[], seismic::ProgramStore::user()).unwrap();
         let topology = catalog.topology();
         let usable = |backend| {
             topology.executors().iter().filter(move |device| {
@@ -332,7 +332,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn automatic_selection_prefers_metal_on_apple_silicon() {
-        let catalog = seismic::Inventory::discover(&[]).unwrap();
+        let catalog = seismic::Inventory::discover(&[], seismic::ProgramStore::user()).unwrap();
         let selected = select(
             &catalog.topology(),
             ExecutionPath::Native,
@@ -345,7 +345,7 @@ mod tests {
     /// A software Vulkan device is never an automatic candidate.
     #[test]
     fn automatic_selection_leaves_software_vulkan_devices_out() {
-        let catalog = seismic::Inventory::discover(&[]).unwrap();
+        let catalog = seismic::Inventory::discover(&[], seismic::ProgramStore::user()).unwrap();
         let topology = catalog.topology();
         for device in topology
             .executors()
@@ -360,7 +360,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_vulkan_request_is_refused_with_the_missing_runtime() {
-        let catalog = seismic::Inventory::discover(&[]).unwrap();
+        let catalog = seismic::Inventory::discover(&[], seismic::ProgramStore::user()).unwrap();
         let request: DeviceRequest = "vulkan".parse().unwrap();
         assert_eq!(
             select(&catalog.topology(), ExecutionPath::Native, request),
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn explicit_backend_and_selector_requests_select_exactly_that_device() {
-        let catalog = seismic::Inventory::discover(&[]).unwrap();
+        let catalog = seismic::Inventory::discover(&[], seismic::ProgramStore::user()).unwrap();
         let topology = catalog.topology();
         for device in topology
             .executors()
@@ -405,5 +405,89 @@ mod tests {
             ),
             Err(SelectionError::NoCandidate { .. })
         ));
+    }
+
+    /// When CUDA admission fails at discovery (for example NVRTC unavailable,
+    /// driver too old for PTX forward-compatibility, or unsupported
+    /// architecture), automatic selection falls back cleanly to Vulkan on the
+    /// same GPU (both discrete and unified-memory), while explicit `cuda`
+    /// requests fail with CUDA's typed admission reason and healthy CUDA
+    /// setups continue selecting CUDA.
+    #[test]
+    fn automatic_selection_falls_back_from_unadmitted_cuda_to_vulkan() {
+        let reason = "NVIDIA GPU: architecture sm_110 is not supported by the loaded NVRTC";
+
+        for (label, mut reports, expected_kind) in [
+            ("discrete rtx3090", seismic::fixtures::rtx3090(), ExecutorKind::DiscreteGpu),
+            ("unified gb10", seismic::fixtures::gb10(), ExecutorKind::IntegratedGpu),
+        ] {
+            // Healthy CUDA still wins over Vulkan.
+            let healthy = seismic::fixtures::topology(&reports);
+            let selected = select(&healthy, ExecutionPath::Native, DeviceRequest::Automatic)
+                .expect("healthy CUDA selects");
+            assert_eq!(selected.backend(), BackendName::Cuda, "{label}: healthy CUDA must win");
+
+            // When CUDA admission fails, automatic selection falls back to Vulkan.
+            reports.cuda[0].admission = Err(reason.to_owned());
+            let fallback = seismic::fixtures::topology(&reports);
+            seismic::fixtures::assert_consistent(&fallback);
+
+            let auto = select(&fallback, ExecutionPath::Native, DeviceRequest::Automatic)
+                .expect("automatic selection must fall back to Vulkan");
+            assert_eq!(auto.backend(), BackendName::Vulkan, "{label}: expected Vulkan fallback");
+            assert_eq!(auto.kind(), expected_kind, "{label}: preserved GPU kind");
+
+            // Explicit CUDA request is NOT silently redirected to Vulkan; it
+            // surfaces CUDA's exact typed unavailability reason.
+            let cuda_err = select(
+                &fallback,
+                ExecutionPath::Native,
+                DeviceRequest::Backend(BackendName::Cuda),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&cuda_err, SelectionError::NoCandidate { evidence, .. } if evidence.iter().any(|item| item.contains(reason))),
+                "{label}: explicit CUDA request must report typed reason, got {cuda_err:?}"
+            );
+        }
+    }
+
+    /// Issue #458: when a ZLUDA shim exposes an AMD GPU as a CUDA device whose
+    /// driver rejects CUDA graphs (`CUDA_ERROR_NOT_SUPPORTED` 801 on
+    /// `cuGraphAddKernelNode_v2`), discovery rejects CUDA admission and
+    /// `DeviceRequest::Automatic` falls back cleanly to the Vulkan GPU while an
+    /// explicit `cuda` request surfaces the exact graph-support error.
+    #[test]
+    fn automatic_selection_falls_back_from_zluda_without_cuda_graphs_to_vulkan() {
+        let reason = "AMD Radeon 780M Graphics [ZLUDA]: CUDA driver does not support required \
+                      CUDA graph operations (CUDA kernel graph node: operation not supported (801))";
+        let mut reports = seismic::fixtures::gb10();
+        reports.cuda[0].name = "AMD Radeon 780M Graphics [ZLUDA]".into();
+        reports.cuda[0].uuid = [0; 16];
+        reports.cuda[0].admission = Err(reason.to_owned());
+        reports.vulkan[0].name = "AMD Radeon 780M Graphics".into();
+
+        let topology = seismic::fixtures::topology(&reports);
+        seismic::fixtures::assert_consistent(&topology);
+
+        let auto = select(&topology, ExecutionPath::Native, DeviceRequest::Automatic)
+            .expect("automatic selection must skip ZLUDA and select Vulkan");
+        assert_eq!(auto.backend(), BackendName::Vulkan);
+        assert_eq!(auto.name(), "AMD Radeon 780M Graphics");
+
+        let explicit_cuda = select(
+            &topology,
+            ExecutionPath::Native,
+            DeviceRequest::Backend(BackendName::Cuda),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &explicit_cuda,
+                SelectionError::NoCandidate { evidence, .. }
+                    if evidence.iter().any(|item| item.contains("801") && item.contains("CUDA graph operations"))
+            ),
+            "explicit CUDA request must report ZLUDA graph error, got {explicit_cuda:?}"
+        );
     }
 }

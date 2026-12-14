@@ -8,8 +8,6 @@ use cranelift_codegen::ir::{
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::JITModule;
-use cranelift_module::Module;
 use seismic_ir::kernel::ops::{
     BarrierScope, BinaryOp, BitOp, Block, ClosedDensePlace, ClosedExternalGlobalPlace,
     ClosedOpView, ClosedPackedGlobalPlace, ClosedPackedPlace, ClosedPlace, ClosedPlaceKind,
@@ -22,20 +20,18 @@ use seismic_ir::physical_target::{
 };
 use seismic_ir::storage::LaunchLocalKind;
 use seismic_lang::intrinsics::MathOp;
-use seismic_lang::registry::{PlaneEncoding, PlaneInfo, PlaneRepackRecipe, RepackExpr};
+use seismic_lang::registry::{PlaneEncoding, PlaneInfo, PlaneRepackRecipe, RepackExpr, RepackTable};
 use seismic_lang::types::DType;
 use seismic_native_target::NativeCompilationError;
 use std::collections::{BTreeSet, HashMap};
 
-pub(crate) struct Import {
-    pub name: &'static str,
-    pub signature: ir::Signature,
-    pub reference: ir::FuncRef,
-}
-
+/// One kernel's function and the read-only data it addresses: data object
+/// `i` is the symbol [`crate::toolchain::data_symbol`]`(i)`. Every function
+/// it calls is a host symbol it names ([`crate::numeric::host_symbols`]),
+/// so the function holds no address of this process.
 pub(crate) struct EmittedKernel {
     pub function: ir::Function,
-    pub imports: Vec<Import>,
+    pub data: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -214,13 +210,11 @@ fn atomic_import(dtype: DType, op: seismic_lang::intrinsics::AtomicOp) -> HostIm
 }
 
 pub(crate) fn emit(
-    module: &mut JITModule,
     kernel: &Kernel<Cpu>,
     layout: &KernelEmissionLayout,
     call_conv: CallConv,
 ) -> Result<EmittedKernel, NativeCompilationError> {
-    let mut signature = module.make_signature();
-    signature.call_conv = call_conv;
+    let mut signature = ir::Signature::new(call_conv);
     signature.params.extend([
         AbiParam::new(types::I64), // frame
         AbiParam::new(types::I64), // barrier
@@ -231,7 +225,7 @@ pub(crate) fn emit(
         AbiParam::new(types::I64), // register scratch
     ]);
     let mut function = ir::Function::with_name_signature(
-        ir::UserFuncName::testcase("seismic_cpu_kernel"),
+        ir::UserFuncName::testcase(crate::toolchain::KERNEL_SYMBOL),
         signature,
     );
     let mut context = FunctionBuilderContext::new();
@@ -266,6 +260,7 @@ pub(crate) fn emit(
         kernel,
         layout,
         imports,
+        tables: Vec::new(),
         values: HashMap::new(),
         buffers,
         words,
@@ -282,20 +277,19 @@ pub(crate) fn emit(
         panic!("root kernel block yielded values");
     }
     emitter.builder.ins().return_(&[]);
-    let import_records = emitter
-        .imports
+    let data = emitter
+        .tables
         .iter()
-        .map(|(kind, reference)| Import {
-            name: kind.name(),
-            signature: kind.signature(call_conv),
-            reference: *reference,
+        .map(|(table, _)| {
+            table
+                .values()
+                .iter()
+                .flat_map(|value| value.to_ne_bytes())
+                .collect()
         })
-        .collect::<Vec<_>>();
+        .collect();
     drop(emitter);
-    Ok(EmittedKernel {
-        function,
-        imports: import_records,
-    })
+    Ok(EmittedKernel { function, data })
 }
 
 fn collect_imports(kernel: &Kernel<Cpu>) -> BTreeSet<HostImport> {
@@ -389,6 +383,9 @@ struct Emitter<'a, 'b> {
     kernel: &'b Kernel<Cpu>,
     layout: &'b KernelEmissionLayout,
     imports: HashMap<HostImport, ir::FuncRef>,
+    /// The lookup tables the function addresses, each by the data symbol
+    /// of its position.
+    tables: Vec<(RepackTable, ir::GlobalValue)>,
     values: HashMap<ErasedValue, Value>,
     buffers: Value,
     words: Value,
@@ -490,11 +487,17 @@ impl Emitter<'_, '_> {
                         BitOp::And => self.builder.ins().band(a, b),
                         BitOp::Or => self.builder.ins().bor(a, b),
                         BitOp::Xor => self.builder.ins().bxor(a, b),
-                        BitOp::Shl => self.builder.ins().ishl(a, b),
+                        BitOp::Shl => self.map_vector_binary(out.ty, a, b, |this, a, b| {
+                            this.builder.ins().ishl(a, b)
+                        }),
                         BitOp::Shr if vector_dtype(out.ty) == DType::I32 => {
-                            self.builder.ins().sshr(a, b)
+                            self.map_vector_binary(out.ty, a, b, |this, a, b| {
+                                this.builder.ins().sshr(a, b)
+                            })
                         }
-                        BitOp::Shr => self.builder.ins().ushr(a, b),
+                        BitOp::Shr => self.map_vector_binary(out.ty, a, b, |this, a, b| {
+                            this.builder.ins().ushr(a, b)
+                        }),
                     };
                     self.define(out.value, value);
                 }
@@ -1026,8 +1029,13 @@ impl Emitter<'_, '_> {
                     this.builder.ins().select(negative, neg, lane)
                 }),
             }
+        } else if matches!(dtype, DType::U32 | DType::U64) {
+            match op {
+                UnaryOp::Neg => self.builder.ins().ineg(value),
+                UnaryOp::Abs => value,
+            }
         } else {
-            panic!("unsigned vector reached a signed unary operation")
+            panic!("unsupported vector unary dtype {dtype:?}")
         };
         value
     }
@@ -1635,6 +1643,7 @@ impl Emitter<'_, '_> {
         packet: Value,
     ) {
         let source_layout = &source.geometry.layout;
+        assert!(source_layout.planes.is_none(), "{}", seismic_lang::registry::PLANAR_SOURCE_IS_CONVERSION_ONLY);
         let destination_layout = &destination.geometry.layout;
         let source_base = self.buffer(source.buffer_ordinal as usize);
         let source_offset = self
@@ -1761,15 +1770,13 @@ impl Emitter<'_, '_> {
                 self.builder.ins().fmul(value, factor)
             }
             RepackExpr::Lookup { index, table } => {
-                // Registered tables are process-lifetime statics and the JIT
-                // runs in this process, so the table is addressed directly.
+                // The table is a data object of the program, addressed by
+                // its symbol: the function holds no address of this process.
                 let index = self.repack_expression(source_packet, index);
                 let index = self.builder.ins().uextend(types::I64, index);
                 let offset = self.builder.ins().imul_imm(index, 4);
-                let base = self
-                    .builder
-                    .ins()
-                    .iconst(types::I64, table.values().as_ptr() as i64);
+                let table = self.table(*table);
+                let base = self.builder.ins().symbol_value(types::I64, table);
                 let address = self.builder.ins().iadd(base, offset);
                 self.builder
                     .ins()
@@ -1871,10 +1878,8 @@ impl Emitter<'_, '_> {
         self.builder
             .ins()
             .brif(condition, then_block, &[], else_block, &[]);
-        let parent = self.values.clone();
         self.builder.switch_to_block(then_block);
         self.builder.seal_block(then_block);
-        self.values = parent.clone();
         let then_values = self
             .emit_block(then_id)
             .expect("typed branch arm ends in Yield");
@@ -1885,7 +1890,6 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(join, &then_args);
         self.builder.switch_to_block(else_block);
         self.builder.seal_block(else_block);
-        self.values = parent.clone();
         let else_values = self
             .emit_block(else_id)
             .expect("typed branch arm ends in Yield");
@@ -1896,7 +1900,6 @@ impl Emitter<'_, '_> {
         self.builder.ins().jump(join, &else_args);
         self.builder.switch_to_block(join);
         self.builder.seal_block(join);
-        self.values = parent;
         let params = self.builder.block_params(join).to_vec();
         for (out, value) in outs.iter().zip(params) {
             self.define(out.value, value);
@@ -1953,10 +1956,9 @@ impl Emitter<'_, '_> {
         );
         self.builder.switch_to_block(body_block);
         self.builder.seal_block(body_block);
-        let parent = self.values.clone();
-        self.values.insert(binder, current);
+        self.define(binder, current);
         for (parameter, value) in carry_params.iter().zip(params.iter().copied().skip(1)) {
-            self.values.insert(parameter.value, value);
+            self.define(parameter.value, value);
         }
         let yielded = self
             .emit_block(body)
@@ -1973,11 +1975,25 @@ impl Emitter<'_, '_> {
         self.builder.seal_block(header);
         self.builder.switch_to_block(done);
         self.builder.seal_block(done);
-        self.values = parent;
         let results = self.builder.block_params(done).to_vec();
         for (out, value) in outs.iter().zip(results) {
             self.define(out.value, value);
         }
+    }
+
+    /// The data symbol of `table`, declared at its first use.
+    fn table(&mut self, table: RepackTable) -> ir::GlobalValue {
+        if let Some((_, symbol)) = self.tables.iter().find(|(held, _)| *held == table) {
+            return *symbol;
+        }
+        let symbol = self.builder.create_global_value(ir::GlobalValueData::Symbol {
+            name: ir::ExternalName::testcase(crate::toolchain::data_symbol(self.tables.len())),
+            offset: ir::immediates::Imm64::new(0),
+            colocated: false,
+            tls: false,
+        });
+        self.tables.push((table, symbol));
+        symbol
     }
 
     fn call(&mut self, import: HostImport, args: &[Value]) -> Value {
@@ -2035,6 +2051,10 @@ fn native_type(ty: ValueType) -> ir::Type {
     }
 }
 
+pub(crate) fn native_scalar_bits(dtype: DType) -> u16 {
+    u16::try_from(native_scalar_type(dtype).bits()).expect("native scalar bit width fits in u16")
+}
+
 fn native_scalar_type(dtype: DType) -> ir::Type {
     if dtype == DType::F32 {
         types::F32
@@ -2060,6 +2080,6 @@ fn scalar_zero(builder: &mut FunctionBuilder<'_>, dtype: DType) -> Value {
     if dtype == DType::F32 {
         builder.ins().f32const(0.0)
     } else {
-        builder.ins().iconst(types::I32, 0)
+        builder.ins().iconst(native_scalar_type(dtype), 0)
     }
 }

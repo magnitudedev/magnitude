@@ -3,6 +3,15 @@ import * as Path from "@effect/platform/Path"
 import { Effect } from "effect"
 import { randomUUID } from "node:crypto"
 
+/**
+ * A name beside `file` no other writer holds, as the inference engine's stores
+ * (`seismic_io::store`) name a write under way: `.<name>.<pid>.<unique>.tmp`.
+ * A store whose root holds `file` removes one a dead writer left once it is
+ * abandoned.
+ */
+const temporaryName = (path: Path.Path, file: string) =>
+  path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`)
+
 /** Replace a user-owned configuration file without exposing partial contents. */
 export const writeFileAtomic = (file: string, contents: string) => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
@@ -13,9 +22,10 @@ export const writeFileAtomic = (file: string, contents: string) => Effect.gen(fu
   const target = yield* fs.realPath(file).pipe(
     Effect.catchTag("SystemError", (error) => error.reason === "NotFound" ? Effect.succeed(file) : Effect.fail(error)),
   )
-  const occurrence = `${process.pid}.${randomUUID()}`
-  const temporary = `${target}.${occurrence}.tmp`
-  const backup = `${target}.${occurrence}.bak`
+  const temporary = temporaryName(path, target)
+  // The original, kept aside while the replacement lands, is a real file: a name outside the
+  // temporary convention, so no sweep removes the only copy a crash between the renames leaves.
+  const backup = `${target}.${process.pid}.${randomUUID()}.bak`
   yield* fs.writeFileString(temporary, contents, { mode: 0o600 })
   yield* fs.rename(temporary, target).pipe(
     Effect.catchAll((replacementError) => Effect.gen(function* () {

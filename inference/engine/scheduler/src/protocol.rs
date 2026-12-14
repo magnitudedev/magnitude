@@ -10,7 +10,7 @@ use crate::publication::PublicationReceiver;
 use crate::serving::ServingCensus;
 use crate::owner::{AdmissionError, Status};
 use magnitude_executor::platform::DomainReading;
-use magnitude_executor::{MemoryChargeReconciliation, RequestId};
+use magnitude_executor::{RequestId, StoreAllocation};
 use magnitude_family_contracts::PreparedModelInput;
 use magnitude_generation::GenerationSeed;
 use serde::{Deserialize, Serialize};
@@ -33,13 +33,14 @@ pub enum WorkerCommand {
     Status { request: RequestId },
     /// The memory heap's classified holdings and standing.
     Observe,
-    /// Make `bytes` of device memory free beside the model for the
-    /// service's measurement job, in place of any claim before: the bank
-    /// shrinks toward its floor until it is, and grows nothing until the
-    /// claim is released.
+    /// Claim `bytes` of device memory beside the model for the service's
+    /// measurement job, in place of any claim before: committed on the
+    /// device's ledger, which cache yields to at once, and held until
+    /// released.
     ClaimMeasurementRoom { bytes: u64 },
-    /// The measurement job ended: the bank may grow into its room again.
-    ReleaseMeasurementRoom,
+    /// The measurement job holding the room was started as `process`: its
+    /// footprint is credited against the room from now.
+    AttachMeasurementProcess { process: magnitude_executor::ProcessId },
     /// The measurement job stored new records: price the experts again
     /// from what is stored.
     Reprice,
@@ -57,28 +58,21 @@ pub enum RoomAnswer {
     Released,
 }
 
-/// Why a measurement room cannot be made, and by how many bytes it is short.
+/// Why a measurement room cannot be made (the ledger's refusal,
+/// `memory::ledger::Short`). Cache never refuses it: it yields to the claim
+/// at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoomRefusal {
-    /// Short by more than the expert bank holds above its floor
-    /// (`releasable`): no shrink can meet it.
-    BeyondFloor { short: u64, releasable: u64 },
-    /// The expert bank is at its floor.
-    AtFloor { short: u64 },
+    /// With the model's committed memory, it exceeds what the process may
+    /// hold by `bytes`.
+    Short { bytes: u64 },
 }
 
 impl fmt::Display for RoomRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (why, short) = match self {
-            Self::BeyondFloor { short, releasable } => {
-                return write!(
-                    f,
-                    "the model holds {releasable} bytes above its floor, which leave it {short} bytes short of the measurement's room"
-                );
-            }
-            Self::AtFloor { short } => ("the expert bank is at its floor", short),
-        };
-        write!(f, "{why}, {short} bytes short of the measurement's room")
+        match self {
+            Self::Short { bytes } => write!(f, "the model's committed memory leaves the measurement's room {bytes} bytes short"),
+        }
     }
 }
 
@@ -106,6 +100,14 @@ impl RoomGrant {
     /// The grant of a claim no owner holds: released at once.
     pub fn released() -> Self {
         Self::new().1
+    }
+
+    /// A grant answered immediately with `answer` (for owners that resolve a
+    /// measurement room claim synchronously without a background shrink).
+    pub fn answered(answer: RoomAnswer) -> Self {
+        let (mut granter, grant) = Self::new();
+        granter.fill(answer);
+        grant
     }
 
     pub fn poll_answer(&mut self, context: &mut Context<'_>) -> Poll<RoomAnswer> {
@@ -171,8 +173,8 @@ pub enum WorkerReply {
     /// `None` when the request is not live.
     Status(Option<RequestSnapshot>),
     Observed {
-        /// Seismic's charge classified by every holder the owner keeps.
-        reconciliation: MemoryChargeReconciliation,
+        /// What each store's ledger holds allocated, by class.
+        stores: Vec<StoreAllocation>,
         /// A fresh reading of every memory domain the device uses.
         readings: Vec<DomainReading>,
         serving: ServingCensus,

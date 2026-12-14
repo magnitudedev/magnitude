@@ -43,10 +43,13 @@ export const reconcilePreparedUpdate = (installedVersion: string) => Effect.gen(
   const pending = yield* store.read
   if (Option.isNone(pending)) return pending
   const prepared = pending.value.release.version
-  // Only the prepared version itself was applied. A newer installed version (installed some other
-  // way) supersedes the download: report its own attempt, if any, and drop it.
+  // Only the prepared version itself was applied. For channel updates, a newer installed version
+  // supersedes the download; for explicit version switches (including downgrades), only a change
+  // away from the version that prepared it supersedes the download.
   const applied = prepared === installedVersion
-  const superseded = isNewerVersion(installedVersion, prepared)
+  const superseded = pending.value.explicit
+    ? Option.exists(pending.value.from, from => installedVersion !== from)
+    : isNewerVersion(installedVersion, prepared)
   yield* Option.match(outcomeOf(pending.value, applied), { onNone: () => Effect.void, onSome: store.recordOutcome }).pipe(Effect.ignore)
   if (applied || superseded) {
     yield* store.discard

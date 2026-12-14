@@ -1,41 +1,32 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"
+    )
+)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use magnitude_executor::platform::MemoryReserves;
 use magnitude_service_api::{AppState, ServerIdentity, app};
-use magnitude_service_contracts::bootstrap_protocol::{IcnStartupRecord, IcnStartupRecordType};
-use magnitude_service_models::lineage::CatalogLineage;
-use magnitude_service_models::{
-    HuggingFaceDiscovery, InventoryConfig, ManagedModelDownloads, ModelDomainResolver,
-    managed_model_services,
+use magnitude_service_contracts::bootstrap_protocol::{
+    API_VERSION, IcnStartupRecord, IcnStartupRecordType,
 };
-use magnitude_service_server::assessment::assessor::{EngineHeaderVerdicts, ModelAssessor};
-use magnitude_service_server::assessment::candidates::{
-    ManagedModelCandidates, engine_architectures,
-};
-use magnitude_service_server::assessment::environment::{
-    AssessmentEnvironment, ServingDevice, assessment_structure,
-};
-use magnitude_service_server::assessment::measurement::{self, ServiceMachine};
-use magnitude_service_server::assessment::{HostDevice, ManagedModelAssessments};
+use magnitude_service_contracts::models::LocalModelsConfiguration;
+use magnitude_service_models::InventoryConfig;
+use magnitude_service_server::allocator;
 use magnitude_service_server::build_identity;
-use magnitude_service_server::configurations::{LoadBounds, ResolvedConfigurations};
-use magnitude_service_server::device_lock::DeviceLock;
-use magnitude_service_server::hardware::HardwareInventory;
-use magnitude_service_server::model_store::{ServedStore, open_served_store};
-use magnitude_service_server::residency::controller::{
-    MODEL_IDLE_TIMEOUT, ModelInstances, ResidencyEnvironment,
-};
-use magnitude_service_server::residency::supervisor::SeismicHostMemory;
+use magnitude_service_server::configurations::LoadBounds;
+use magnitude_service_server::machine_budget::{Duty, MachineBudget};
 use magnitude_service_server::residency::worker::run_inference_worker;
-use magnitude_service_server::serving::ServiceModels;
+use magnitude_service_server::store_runtime::{StoreRuntimeConfig, SwappableRuntime};
 use magnitude_service_server::worker_process::{self, WorkerLauncher};
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 
-mod allocator;
 mod installation;
 mod parent_control;
 mod startup;
@@ -52,6 +43,32 @@ use startup::open_installation_catalog;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Parsed `--model-idle-timeout-minutes` value: `1..=65535` minutes, or `0`/`never` to disable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelIdleTimeoutArg(Option<std::num::NonZeroU16>);
+
+impl ModelIdleTimeoutArg {
+    fn as_duration(self) -> Option<std::time::Duration> {
+        self.0
+            .map(|minutes| std::time::Duration::from_secs(u64::from(minutes.get()) * 60))
+    }
+}
+
+impl std::str::FromStr for ModelIdleTimeoutArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("never") || trimmed == "0" {
+            return Ok(Self(None));
+        }
+        let parsed = trimmed
+            .parse::<std::num::NonZeroU16>()
+            .map_err(|_| format!("expected 1..=65535, 0, or \"never\", got \"{raw}\""))?;
+        Ok(Self(Some(parsed)))
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -78,9 +95,20 @@ enum Command {
         /// effect before the first scan; the owner replaces it at runtime.
         #[arg(long)]
         local_models_config: Option<PathBuf>,
+        /// JSON GPU device selection (automatic or custom device IDs) in effect at startup;
+        /// the owner replaces it at runtime via `PUT /api/v1/hardware/devices`.
+        #[arg(long)]
+        devices_config: Option<PathBuf>,
+        /// JSON RAM/VRAM memory limits configuration in effect at startup;
+        /// the owner replaces it at runtime via `PUT /api/v1/hardware/memory-limits`.
+        #[arg(long)]
+        memory_limits_config: Option<PathBuf>,
         /// Verified release or prepared development installation.
         #[arg(long)]
         installation: PathBuf,
+        /// Minutes a loaded model stays resident without requests before it is unloaded (`0` or `never` disables idle unloading).
+        #[arg(long, default_value = "60")]
+        model_idle_timeout_minutes: ModelIdleTimeoutArg,
         /// Evaluation: the ceiling on every load's weights.
         #[arg(long, hide = true)]
         weight_cap: Option<u64>,
@@ -96,37 +124,77 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The contained engine worker: load one model and serve it over standard streams.
+    /// The contained engine worker: load one model and serve it over its dedicated IPC pipe.
     #[command(hide = true)]
-    InferenceWorker,
+    InferenceWorker {
+        /// The threads the worker may run at once: its share of the machine.
+        #[arg(long)]
+        threads: std::num::NonZeroUsize,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
-    // The measurement job's device probes run in processes of this executable.
-    seismic::serve_probe_if_asked();
     // SAFETY: no other thread has started yet.
     unsafe { magnitude_service_server::isolate_hub_credentials() };
-    magnitude_executor::diagnostics::install();
-    magnitude_executor::platform::relax_gpu_watchdog();
-    let cli = Cli::parse();
-    match cli.command {
-        // The engine worker owns standard output for its protocol: it exports no telemetry and
-        // runs no async runtime of the service's. Its events go to standard error, which the
-        // service records in its log, at the level the launcher sets (`RUST_LOG`).
-        Command::InferenceWorker => {
-            worker_process::install_parent_watchdog()?;
-            telemetry::init_worker()?;
-            run_inference_worker()
-        }
-        command => {
-            if matches!(command, Command::Serve { .. }) {
+    magnitude_executor::main_with_setup(
+        "magnitude-main",
+        || {
+            let cli = Cli::parse();
+            if uses_service_heap_policy(&cli.command) {
                 allocator::configure();
             }
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
+            cli.command
+        },
+        serve,
+    )
+}
+
+/// Whether `command` uses the service process's capped-arena heap policy (`M_ARENA_MAX=2`).
+///
+/// The inference worker runs parallel C++ shader compilation (`glslang` / `spirv-tools`)
+/// across many threads and must keep default per-thread glibc arenas; it trims freed pages
+/// explicitly after model load via `seismic::return_freed_pages()`.
+fn uses_service_heap_policy(command: &Command) -> bool {
+    matches!(command, Command::Serve { .. })
+}
+
+fn serve(command: Command) -> anyhow::Result<()> {
+    match command {
+        // The engine worker speaks framed IPC over stdin and its dedicated inherited write pipe
+        // (stdout is redirected to stderr at spawn time). It exports no telemetry and runs no
+        // async runtime of the service's; diagnostics go to stderr, which the service records.
+        Command::InferenceWorker { threads } => {
+            worker_process::install_parent_watchdog()?;
+            telemetry::init_worker()?;
+            run_inference_worker(threads)
+        }
+        command => {
+            if uses_service_heap_policy(&command) {
+                // The service's own pools (catalog assessment, inventory scans, the engine's
+                // auxiliary pools it opens) are background work beside a serving worker.
+                seismic::threads::set_share(MachineBudget::host().share(Duty::Background).get());
+            }
+            seismic_threads_tokio::runtime()
                 .context("failed to start the service runtime")?
                 .block_on(run(command))
+        }
+    }
+}
+
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn shutdown_with_deadline(
+    shutdown: impl std::future::Future<Output = ()>,
+    timeout: std::time::Duration,
+) -> bool {
+    match tokio::time::timeout(timeout, shutdown).await {
+        Ok(()) => true,
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                "runtime shutdown exceeded deadline; continuing exit"
+            );
+            false
         }
     }
 }
@@ -153,7 +221,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
             model_store,
             cache_root,
             local_models_config,
+            devices_config,
+            memory_limits_config,
             installation,
+            model_idle_timeout_minutes,
             weight_cap,
             context_tokens,
             plain,
@@ -174,163 +245,86 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 None => InventoryConfig::default_cache_root()
                     .context("failed to determine default cache root")?,
             };
-            let mut inventory_config = InventoryConfig::with_roots(inventory_root, cache_root)
-                .context("invalid model inventory configuration")?;
-            if let Some(path) = local_models_config {
-                inventory_config.local_models = read_local_models_configuration(&path)?;
-            }
-            inventory_config.catalog_models = release_catalog.catalog().models.clone();
-            inventory_config.catalog_header_digests = release_catalog.file_header_digests();
-            inventory_config.architectures = engine_architectures();
-            let ServedStore {
-                store: inventory,
-                devices: catalog,
-                volumes,
-            } = open_served_store(inventory_config).await?;
-            let kernels = inventory.derived_cache().kernel_directory();
-            let storage = inventory.root().to_owned();
-            // The machine's motion, its page-fill rate kept with its figures in the kernel cache.
-            let reserves = MemoryReserves::of_machine(Some((kernels.as_path(), &*catalog.topology())));
-            // The serving device is decided once over the discovered topology. Every model is
-            // assessed on it, from that topology and a status sample, under what the
-            // measurement job has stored of this machine; every load and the hardware report
-            // use it. Nothing is measured here: the service is ready at once, and the job
-            // measures what is missing in a worker of its own: the executor's fixed cost
-            // points, whatever the models.
-            let (serving, structure, stored) = {
-                let catalog = Arc::clone(&catalog);
-                let (kernels, storage) = (kernels.clone(), storage.clone());
-                magnitude_service_utils::blocking::run(move || {
-                    let serving = ServingDevice::select(&catalog)?;
-                    let structure = Arc::new(assessment_structure(&catalog, serving, Some(kernels.as_path()))?);
-                    let stored = structure.stored(&kernels, &storage);
-                    anyhow::Ok((serving, structure, stored))
-                })
-                .await
-                .context("failed to establish the assessment structure")?
+            let initial_local_models = match local_models_config {
+                Some(path) => read_local_models_configuration(&path)?,
+                None => LocalModelsConfiguration::default(),
             };
-            let assessment_environment = Arc::new(
-                AssessmentEnvironment::new(Arc::clone(&stored.structure), stored.measurements.clone())
-                    .context("failed to establish the assessment environment")?,
-            );
-            let device = DeviceLock::default();
-            let host = HostDevice::new(
-                &device,
-                serving.selector().backend() == seismic::BackendName::Cpu,
-            );
-            let measurement = measurement::start(
-                Arc::new(ServiceMachine::new(
-                    structure,
-                    worker_launcher.clone(),
-                    inventory.served_paths(),
-                    kernels.clone(),
-                    storage,
-                )),
-                stored,
-                device.clone(),
-                host.settled(),
-            );
-            let model_downloads = Arc::new(
-                ManagedModelDownloads::open(inventory.clone())
-                    .await
-                    .context("failed to initialize model downloads")?,
-            );
-            let native_build = build_identity::native_build();
-            let model_variants =
-                ModelDomainResolver::new(inventory.clone(), release_catalog.catalog().clone());
-            let assessor = Arc::new(ModelAssessor::new(
-                inventory.clone(),
-                model_variants.clone(),
-                release_catalog.clone(),
-                assessment_environment,
-            ));
-            let instances = ModelInstances::start(ResidencyEnvironment {
-                models: inventory.clone(),
-                model_variants: model_variants.clone(),
-                configurations: Arc::new(ResolvedConfigurations::new(
-                    inventory.clone(),
-                    kernels,
-                    reserves,
-                    serving,
+            let initial_devices = match devices_config {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!("failed to read devices configuration at {}", path.display())
+                    })?;
+                    let parsed: magnitude_service_contracts::SetHardwareDevicesRequest =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!("failed to parse devices configuration at {}", path.display())
+                        })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let initial_memory_limits = match memory_limits_config {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!(
+                            "failed to read memory limits configuration at {}",
+                            path.display()
+                        )
+                    })?;
+                    let parsed: magnitude_service_contracts::HardwareMemoryLimits =
+                        serde_json::from_str(&raw).with_context(|| {
+                            format!(
+                                "failed to parse memory limits configuration at {}",
+                                path.display()
+                            )
+                        })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let runtime = SwappableRuntime::start_with_memory_limits(
+                StoreRuntimeConfig {
+                    cache_root,
+                    release_catalog,
+                    worker_launcher,
                     bounds,
-                )),
-                host_memory: Arc::new(SeismicHostMemory::new(catalog.clone(), reserves)),
-                catalog: catalog.clone(),
-                reserves,
-                idle_timeout: MODEL_IDLE_TIMEOUT,
-                launcher: worker_launcher,
-                device,
-                instance_id_namespace: instance_id.clone(),
-            });
-            let model_services = managed_model_services(
-                model_variants.clone(),
-                model_downloads.clone(),
-                Arc::new(instances.clone()),
-                Arc::new(instances.clone()),
+                    instance_id: instance_id.clone(),
+                    idle_timeout: model_idle_timeout_minutes.as_duration(),
+                },
+                inventory_root,
+                initial_local_models,
+                initial_devices,
+                initial_memory_limits,
             )
-            .context("failed to initialize model domains")?;
-            let architectures = engine_architectures();
-            let lineage = CatalogLineage::new(inventory.clone(), release_catalog.catalog().clone());
-            let candidates = ManagedModelCandidates::new(
-                assessor.clone(),
-                lineage.clone(),
-                architectures.clone(),
-                model_services.catalog.clone(),
-                model_services.local.clone(),
-                host.clone(),
-            );
-            candidates.start_enrichment(model_variants.clone());
-            // Requested downloads of custom models resolve against the local-models configuration
-            // read before the first scan, so every request resumes once its files can be worked out.
-            model_downloads.set_custom_model_acquisition(candidates.clone());
-            magnitude_service_utils::owner::spawn("the requested downloads' resumption", {
-                let installations = model_services.installations.clone();
-                async move { installations.resume_requested_downloads().await }
-            });
-            let assessments = ManagedModelAssessments::start(
-                assessor,
-                model_services.catalog.clone(),
-                model_services.local.clone(),
-                measurement,
-                host,
-            );
-            // Assessment judges a model unbounded: its verdict does not speak to a bounded load.
-            if bounds == LoadBounds::default() {
-                instances.attach_assessments(assessments.clone());
-            }
+            .await?;
+            let native_build = build_identity::native_build();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let shutdown_tx = Arc::new(shutdown_tx);
             let mut state = AppState::new()
-                .with_model_downloads(model_downloads)
-                .with_hugging_face_catalog(Arc::new(HuggingFaceDiscovery::new(
-                    inventory.clone(),
-                    architectures,
-                    Arc::new(EngineHeaderVerdicts),
-                    lineage,
-                    candidates.clone(),
-                )))
-                .with_model_candidates(candidates)
+                .with_shutdown(shutdown_rx.clone())
+                .with_model_downloads(Arc::new(runtime.clone()))
+                .with_hugging_face_catalog(Arc::new(runtime.clone()))
+                .with_model_candidates(Arc::new(runtime.clone()))
                 .with_identity(ServerIdentity {
                     instance_id: instance_id.clone(),
-                    api_version: 1,
+                    api_version: API_VERSION,
                     native_build: native_build.clone(),
                 })
                 .with_model_domains(
-                    model_services.catalog.clone(),
-                    model_services.local.clone(),
-                    model_services.installations.clone(),
+                    Arc::new(runtime.clone()),
+                    Arc::new(runtime.clone()),
                 )
-                .with_model_assessments(assessments)
-                .with_hardware(Arc::new(HardwareInventory::new(
-                    Arc::clone(catalog.inventory()),
-                    reserves,
-                    volumes,
-                    serving,
-                    Arc::new(instances.clone()),
-                )))
-                .with_model_controller(Arc::new(instances.clone()));
+                .with_model_assessments(Arc::new(runtime.clone()))
+                .with_hardware(Arc::new(runtime.clone()))
+                .with_hardware_devices(Arc::new(runtime.clone()))
+                .with_hardware_memory_limits(Arc::new(runtime.clone()))
+                .with_model_store(Arc::new(runtime.clone()))
+                .with_model_idle_timeout(Arc::new(runtime.clone()))
+                .with_model_controller(Arc::new(runtime.clone()));
             if let Some(auth_token) = auth_token {
                 state = state.with_authorization(auth_token);
             }
-            let serving = magnitude_serving::Serving::new(Arc::new(ServiceModels::new(instances)));
+            let serving =
+                magnitude_serving::Serving::new(Arc::new(runtime.clone())).with_shutdown(shutdown_rx);
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
                 .with_context(|| format!("failed to bind {bind}"))?;
@@ -343,7 +337,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 origin: format!("http://{address}"),
                 instance_id: instance_id.clone(),
                 pid: std::process::id(),
-                api_version: 1,
+                api_version: API_VERSION,
                 native_build,
             };
             println!("MAGNITUDE_ICN_READY {}", serde_json::to_string(&startup)?);
@@ -357,7 +351,8 @@ async fn run(command: Command) -> anyhow::Result<()> {
                     .make_span_with(telemetry::http_request_span)
                     .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
             );
-            axum::serve(listener, app)
+            let graceful_shutdown_tx = Arc::clone(&shutdown_tx);
+            let served = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     match parent_shutdown.as_mut() {
                         Some(receiver) => tokio::select! {
@@ -366,8 +361,12 @@ async fn run(command: Command) -> anyhow::Result<()> {
                         },
                         None => interrupt_signal().await,
                     }
+                    graceful_shutdown_tx.send_replace(true);
                 })
-                .await?;
+                .await;
+            shutdown_tx.send_replace(true);
+            let _ = shutdown_with_deadline(runtime.shutdown(), RUNTIME_SHUTDOWN_TIMEOUT).await;
+            served?;
             tracing::info!("inference service stopped");
         }
         Command::Doctor => println!("inference engine loaded successfully"),
@@ -378,7 +377,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 println!("{}", env!("CARGO_PKG_VERSION"));
             }
         }
-        Command::InferenceWorker => {
+        Command::InferenceWorker { .. } => {
             unreachable!("the inference worker runs without the service runtime")
         }
     }
@@ -450,6 +449,45 @@ mod tests {
     }
 
     #[test]
+    fn model_idle_timeout_defaults_to_an_hour_and_supports_never() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                env!("CARGO_BIN_NAME"),
+                "serve",
+                "--installation",
+                "/tmp/installation.json",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args).map(|cli| {
+                let Command::Serve {
+                    model_idle_timeout_minutes,
+                    ..
+                } = cli.command
+                else {
+                    panic!("expected serve command")
+                };
+                model_idle_timeout_minutes.0.map(std::num::NonZeroU16::get)
+            })
+        };
+        assert_eq!(parse(&[]).expect("default"), Some(60));
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "15"]).expect("configured"),
+            Some(15)
+        );
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "0"]).expect("zero disables"),
+            None
+        );
+        assert_eq!(
+            parse(&["--model-idle-timeout-minutes", "never"]).expect("never disables"),
+            None
+        );
+        assert!(parse(&["--model-idle-timeout-minutes", "65536"]).is_err());
+        assert!(parse(&["--model-idle-timeout-minutes", "-1"]).is_err());
+        assert!(parse(&["--model-idle-timeout-minutes", "invalid"]).is_err());
+    }
+
+    #[test]
     fn local_models_configuration_is_read_before_the_first_scan() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("local-models.json");
@@ -513,5 +551,53 @@ mod tests {
         assert_eq!(value.native_build, build_identity::native_build());
         assert_eq!(value.target, build_identity::TARGET);
         assert_eq!(value.profile, build_identity::PROFILE);
+    }
+
+    #[test]
+    fn service_heap_policy_applies_only_to_serve_not_inference_worker() {
+        let serve = Cli::try_parse_from([
+            env!("CARGO_BIN_NAME"),
+            "serve",
+            "--installation",
+            "/tmp/installation.json",
+        ])
+        .expect("serve parses");
+        assert!(uses_service_heap_policy(&serve.command));
+
+        let worker = Cli::try_parse_from([
+            env!("CARGO_BIN_NAME"),
+            "inference-worker",
+            "--threads",
+            "8",
+        ])
+        .expect("inference-worker parses");
+        assert!(!uses_service_heap_policy(&worker.command));
+
+        let doctor = Cli::try_parse_from([env!("CARGO_BIN_NAME"), "doctor"]).expect("doctor parses");
+        assert!(!uses_service_heap_policy(&doctor.command));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_shutdown_completes_within_deadline() {
+        let completed = shutdown_with_deadline(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            },
+            RUNTIME_SHUTDOWN_TIMEOUT,
+        )
+        .await;
+        assert!(completed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_shutdown_returns_when_deadline_expires() {
+        let started = tokio::time::Instant::now();
+        let completed = shutdown_with_deadline(
+            std::future::pending::<()>(),
+            RUNTIME_SHUTDOWN_TIMEOUT,
+        )
+        .await;
+        assert!(!completed);
+        assert_eq!(started.elapsed(), RUNTIME_SHUTDOWN_TIMEOUT);
     }
 }

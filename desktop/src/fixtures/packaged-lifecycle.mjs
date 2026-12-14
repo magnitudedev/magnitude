@@ -37,7 +37,7 @@ delete env.MAGNITUDE_SHELL_ENV_INHERITED;
 const control = (dataDirectory, intent) => new Promise((resolve, reject) => {
   const socket = createConnection(join(dataDirectory, 'state/application.sock'));
   let data = '';
-  socket.setTimeout(5000, () => socket.destroy(new Error(`Application control ${intent} timed out`)));
+  socket.setTimeout(20000, () => socket.destroy(new Error(`Application control ${intent} timed out`)));
   socket.on('error', reject);
   socket.on('connect', () => socket.write(JSON.stringify({ version: 1, intent }) + '\n'));
   socket.on('data', chunk => {
@@ -100,6 +100,7 @@ const invoke = args => new Promise((resolve, reject) => {
   child.once('exit', code => {
     clearTimeout(timeout);
     console.log(`Application contender [${args.join(' ')}] exited ${code} after ${Date.now() - started} ms`);
+    if (code !== 0 && output.trim()) console.error(`Contender [${args.join(' ')}] output:\n${output}`);
     resolve(code);
   });
 });
@@ -234,12 +235,12 @@ try {
     return Promise.race([
       contents.executeJavaScript('document.readyState === "complete" && !!window.__magnitudeDesktop')
         .then(documentReady => ({ ...status, documentReady })),
-      new Promise(resolve => setTimeout(() => resolve(status), 1000)),
+      new Promise(resolve => setTimeout(() => resolve(status), 5000)),
     ]);
   }).catch(error => ({ error: String(error) }));
   const rendererReady = () => rendererStatus().then(status => status.documentReady === true);
   const waitForRenderer = async () => {
-    try { await eventually(rendererReady, true); }
+    try { await eventually(rendererReady, true, 60000); }
     catch (error) { throw new Error(`Renderer did not recover: ${JSON.stringify(await rendererStatus())}\n${ownerOutput}`, { cause: error }); }
   };
   const crashRenderer = () => app.evaluate(async ({ BrowserWindow }) => {

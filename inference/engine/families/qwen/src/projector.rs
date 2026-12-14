@@ -1,10 +1,10 @@
 //! The Qwen3-VL projector (`qwen3vl_merger`).
 
 use crate::{Error, product};
-use magnitude_artifacts::gguf::{Directory, Element, Scalar, Value};
-use magnitude_family_common::{Tensors, projector_type};
+use magnitude_artifacts::gguf::Directory;
+use magnitude_family_common::{ProjectorMetadata, projector_type};
 use magnitude_family_contracts::{
-    ActivationDType, CellReduction, ImportTransform, MergerStage, PositionSampling, RowRange,
+    ActivationDType, CellReduction, MergerStage, PositionSampling,
     VisionActivation, VisionAttention, VisionAttentionScale, VisionAttentionSpan, VisionBlock,
     VisionDescription, VisionFeedForward, VisionLinear, VisionMerger, VisionNorm, VisionOperator,
     VisionPositions, VisionPreprocessing, VisionResampling, VisionResize, VisionStem, VisionUp,
@@ -15,109 +15,62 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::invalid(message)
 }
 
-fn positive(directory: &Directory, key: &str) -> Result<u64, Error> {
-    directory
-        .value(key)
-        .and_then(Value::unsigned)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| invalid(format!("{key} must be a positive integer")))
-}
-
-fn number(directory: &Directory, key: &str) -> Result<f64, Error> {
-    let value = match directory.value(key) {
-        Some(Value::Scalar(Scalar::Float(value))) => *value,
-        Some(Value::Scalar(Scalar::Unsigned(value))) => *value as f64,
-        Some(Value::Scalar(Scalar::Signed(value))) => *value as f64,
-        _ => return Err(invalid(format!("{key} must be numeric"))),
-    };
-    if !value.is_finite() {
-        return Err(invalid(format!("{key} must be finite")));
-    }
-    Ok(value)
-}
-
-fn triple(directory: &Directory, key: &str) -> Result<[f64; 3], Error> {
-    let Some(Value::Array(values)) = directory.value(key) else {
-        return Err(invalid(format!("{key} must contain three numbers")));
-    };
-    let values = values
-        .iter()
-        .map(|value| match value {
-            Element::Float(value) if value.is_finite() => Some(value),
-            Element::Unsigned(value) => Some(value as f64),
-            Element::Signed(value) => Some(value as f64),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| invalid(format!("{key} must contain three finite numbers")))?;
-    <[f64; 3]>::try_from(values).map_err(|_| invalid(format!("{key} must contain three numbers")))
-}
-
 /// Interpret a validated Qwen3-VL projector inventory for a target of
 /// `target_width` without importing it.
 pub fn describe_projector(
     directory: &Directory,
     target_width: u64,
-) -> Result<VisionDescription, Error> {
+) -> Result<Box<VisionDescription>, Error> {
     projector_type(directory, &[("qwen3vl_merger", ())], target_width)?;
-    let depth = positive(directory, "clip.vision.block_count")?;
-    let hidden = positive(directory, "clip.vision.embedding_length")?;
-    let intermediate = positive(directory, "clip.vision.feed_forward_length")?;
-    let heads = positive(directory, "clip.vision.attention.head_count")?;
-    let patch = positive(directory, "clip.vision.patch_size")?;
-    let merge = positive(directory, "clip.vision.spatial_merge_size")?;
-    let image_size = positive(directory, "clip.vision.image_size")?;
-    let output_hidden = positive(directory, "clip.vision.projection_dim")?;
-    let epsilon = number(directory, "clip.vision.attention.layer_norm_epsilon")?;
-    let mean = triple(directory, "clip.vision.image_mean")?;
-    let std = triple(directory, "clip.vision.image_std")?;
-    let pixel_bound = |key: &str, default: u64| -> Result<u64, Error> {
-        match directory.value(key) {
-            None => Ok(default),
-            Some(value) => value
-                .unsigned()
-                .filter(|bound| *bound > 0)
-                .ok_or_else(|| invalid(format!("{key} must be a positive integer"))),
-        }
-    };
-    let min_pixels = pixel_bound("clip.vision.image_min_pixels", 65_536)?;
-    let max_pixels = pixel_bound("clip.vision.image_max_pixels", 16_777_216)?;
-    if let Some(value) = directory.value("clip.use_gelu") {
-        if !matches!(value, Value::Scalar(Scalar::Bool(_))) {
-            return Err(invalid("clip.use_gelu must be boolean"));
+    let meta = ProjectorMetadata::open(directory);
+    let depth = meta.bounded_block_count("clip.vision.block_count")?;
+    let hidden = meta.integer("clip.vision.embedding_length")?;
+    let intermediate = meta.integer("clip.vision.feed_forward_length")?;
+    let heads = meta.integer("clip.vision.attention.head_count")?;
+    let patch = meta.integer("clip.vision.patch_size")?;
+    let merge = meta.integer("clip.vision.spatial_merge_size")?;
+    let image_size = meta.optional_integer("clip.vision.image_size")?;
+    let output_hidden = meta.integer("clip.vision.projection_dim")?;
+    let epsilon = meta.positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    let mean = meta.f64_array("clip.vision.image_mean")?;
+    let std = meta.f64_array("clip.vision.image_std")?;
+    let min_pixels = meta
+        .optional_integer("clip.vision.image_min_pixels")?
+        .unwrap_or(65_536);
+    let max_pixels = meta
+        .optional_integer("clip.vision.image_max_pixels")?
+        .unwrap_or(16_777_216);
+    meta.invariant_flag("clip.use_gelu", true, "true (GELU feed-forward)")?;
+    if meta
+        .optional_bool_array("clip.vision.is_deepstack_layers", depth)?
+        .is_some_and(|layers| layers.into_iter().any(|enabled| enabled))
+    {
+        return Err(invalid("deepstack projector layers are unsupported"));
+    }
+    let mut tensors = meta.tensors()?;
+    meta.finish()?;
+    let (table_rows, table_cols) = tensors.matrix_or_batched_shape("v.position_embd.weight")?;
+    if table_cols != hidden {
+        return Err(invalid("invalid projector position embedding shape"));
+    }
+    let table_side = (table_rows as f64).sqrt() as u64;
+    if table_side.checked_mul(table_side) != Some(table_rows) {
+        return Err(invalid("projector position table is not square"));
+    }
+    if let Some(image_size) = image_size {
+        if image_size.checked_rem(patch) != Some(0) || image_size / patch != table_side {
+            return Err(invalid(
+                "projector position table does not cover the nominal image",
+            ));
         }
     }
-    if let Some(deepstack) = directory.value("clip.vision.is_deepstack_layers") {
-        if !matches!(deepstack, Value::Array(values) if values.len() as u64 == depth && values.iter().all(|value| matches!(value, Element::Bool(false))))
-        {
-            return Err(invalid("deepstack projector layers are unsupported"));
-        }
-    }
-
-    let mut tensors = Tensors::new(directory);
+    let table = tensors.bind_matrix_or_batched("v.position_embd.weight", table_rows, hidden)?;
     let mut tensor = |name: &str, shape: &[u64]| tensors.bind(name, shape);
     let patch_frames = ["v.patch_embd.weight", "v.patch_embd.weight.1"]
         .into_iter()
         .map(|name| tensor(name, &[hidden, 3, patch, patch]))
         .collect::<Result<Vec<_>, _>>()?;
     let patch_bias = tensor("v.patch_embd.bias", &[hidden])?;
-    let position = directory
-        .tensor("v.position_embd.weight")
-        .ok_or_else(|| invalid("missing projector position embedding"))?;
-    if position.shape.len() != 2 || position.shape[1] != hidden {
-        return Err(invalid("invalid projector position embedding shape"));
-    }
-    let table_rows = position.shape[0];
-    let table_side = (table_rows as f64).sqrt() as u64;
-    if table_side.checked_mul(table_side) != Some(table_rows) {
-        return Err(invalid("projector position table is not square"));
-    }
-    if image_size.checked_rem(patch) != Some(0) || image_size / patch != table_side {
-        return Err(invalid(
-            "projector position table does not cover the nominal image",
-        ));
-    }
-    let table = tensor("v.position_embd.weight", &[table_rows, hidden])?;
     if heads == 0 || hidden % heads != 0 || (hidden / heads) % 4 != 0 {
         return Err(invalid(
             "projector heads do not split into 2-D rotary heads",
@@ -128,18 +81,11 @@ pub fn describe_projector(
         bias,
         epsilon,
     };
-    // One stored QKV projection, imported as three row ranges.
-    let rows = |weight: &WeightDescriptor, part: u64| WeightDescriptor {
-        name: weight.name.clone(),
-        shape: {
-            let mut shape = weight.shape.clone();
-            shape[0] = hidden;
-            shape
-        },
-        transforms: vec![ImportTransform::Rows(RowRange {
-            start: part * hidden,
-            rows: hidden,
-        })],
+    // One stored QKV projection, imported as three row ranges (preserving any companion scale).
+    let rows = |weight: &WeightDescriptor, part: u64| {
+        weight
+            .slice_rows(part * hidden, hidden)
+            .map_err(|error| Error::invalid(error.to_string()))
     };
     let qkv_rows = product(&[3, hidden])?;
     let mut blocks = Vec::with_capacity(depth as usize);
@@ -148,10 +94,12 @@ pub fn describe_projector(
         let mut weight = |name: &str, shape: &[u64]| tensor(&format!("{p}{name}"), shape);
         let qkv = weight("attn_qkv.weight", &[qkv_rows, hidden])?;
         let qkv_bias = weight("attn_qkv.bias", &[qkv_rows])?;
-        let split = |part| VisionLinear {
-            weight: rows(&qkv, part),
-            bias: Some(rows(&qkv_bias, part)),
-            clamp: None,
+        let split = |part| -> Result<VisionLinear, Error> {
+            Ok(VisionLinear {
+                weight: rows(&qkv, part)?,
+                bias: Some(rows(&qkv_bias, part)?),
+                clamp: None,
+            })
         };
         blocks.push(VisionBlock {
             operator_norm: layer_norm(
@@ -162,9 +110,9 @@ pub fn describe_projector(
                 heads,
                 kv_heads: heads,
                 width: hidden / heads,
-                query: split(0),
-                key: split(1),
-                value: split(2),
+                query: split(0)?,
+                key: split(1)?,
+                value: split(2)?,
                 query_norm: None,
                 key_norm: None,
                 value_norm: None,
@@ -196,6 +144,8 @@ pub fn describe_projector(
                 },
             },
             feedforward_post_norm: None,
+            ls1: None,
+            ls2: None,
         });
     }
     let merger_norm = layer_norm(
@@ -205,6 +155,7 @@ pub fn describe_projector(
     let merger_hidden = product(&[hidden, merge, merge])?;
     let stages = vec![
         MergerStage {
+            norm: None,
             linear: VisionLinear {
                 weight: tensor("mm.0.weight", &[merger_hidden, merger_hidden])?,
                 bias: Some(tensor("mm.0.bias", &[merger_hidden])?),
@@ -213,6 +164,7 @@ pub fn describe_projector(
             activation: Some(VisionActivation::GeluErf),
         },
         MergerStage {
+            norm: None,
             linear: VisionLinear {
                 weight: tensor("mm.2.weight", &[output_hidden, merger_hidden])?,
                 bias: Some(tensor("mm.2.bias", &[output_hidden])?),
@@ -222,7 +174,7 @@ pub fn describe_projector(
         },
     ];
     tensors.finish()?;
-    let description = VisionDescription {
+    let description = Box::new(VisionDescription {
         // f16 intermediates around an F32 residual stream: 1.9% relative
         // RMS from an F64 forward of the 4B projector, where bf16 puts the
         // features 12.7% away (see the vision kernel family).
@@ -250,6 +202,7 @@ pub fn describe_projector(
             }),
             norm: None,
             registers: None,
+            register_positions: None,
         },
         window: None,
         blocks,
@@ -259,9 +212,10 @@ pub fn describe_projector(
             standardize: None,
             projection_norm: None,
             stages,
+            feed_forward: None,
             output_norm: None,
         },
-    };
+    });
     description
         .validate()
         .map_err(|error| invalid(error.to_string()))?;

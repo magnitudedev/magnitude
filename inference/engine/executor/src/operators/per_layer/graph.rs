@@ -20,7 +20,7 @@ use magnitude_kernels::{
     conditioning_overlay, import_dense, per_layer_gate, per_layer_inputs, project_rows,
     repack_weight,
 };
-use seismic::{Argument, Dim, Element, NativeGraph, NativeGraphMetadata, NativePort, WorkflowTensor};
+use seismic::{Argument, Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
 /// The numbers of the per-layer rows: the residual's width, the layers and
 /// each layer's width.
@@ -100,7 +100,8 @@ impl<'a, G: GraphDraft + 'a> Clone for TableEntry<'a, G> {
 
 pub(crate) struct PerLayerEntryEntries<'a, G: GraphDraft + 'a> {
     pub round: G::Binding<'a, import_dense::Entry>,
-    pub project: G::Binding<'a, project_rows::Entry>,
+    /// The embedding's projection, by row range.
+    pub project: G::Ranged<'a, project_rows::Entry>,
     pub table: TableEntry<'a, G>,
     pub inputs: G::Binding<'a, per_layer_inputs::Entry>,
     pub copy: G::Binding<'a, conditioning_overlay::Entry>,
@@ -148,17 +149,19 @@ impl CheckedPerLayerEntryEntries {
         }
     }
 
-    pub(crate) fn entries(&self) -> PerLayerEntryEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> PerLayerEntryEntries<'_, G> {
         PerLayerEntryEntries {
-            round: &self.round,
-            project: &self.project,
+            round: G::bind(&self.round),
+            project: G::bind_ranged(&self.project),
             table: if self.dense_table {
-                TableEntry::Dense(&self.table[..])
+                TableEntry::Dense(G::bind(&self.table[..]))
             } else {
-                TableEntry::Repack(&self.table[..])
+                TableEntry::Repack(G::bind(&self.table[..]))
             },
-            inputs: &self.inputs,
-            copy: &self.copy,
+            inputs: G::bind(&self.inputs),
+            copy: G::bind(&self.copy),
         }
     }
 }
@@ -181,17 +184,6 @@ pub(crate) struct PerLayerEntryPorts {
     /// The projection's packing bound (`WeightPlan::bound`), where it has
     /// one.
     pub projection_bound: Option<NativePort>,
-}
-
-/// The class slice of the per-layer entry over each of `rows`: every row
-/// axis is the batch row class. The entry imports name their row axis `N`.
-pub(crate) fn per_layer_entry_class_slice(
-    rows: impl IntoIterator<Item = u64> + Clone,
-) -> seismic::NativeGraphClassSlice {
-    seismic::NativeGraphClassSlice::new()
-        .dimension("M", rows.clone())
-        .scoped("import_dense", "N", rows.clone())
-        .scoped("repack_weight", "N", rows)
 }
 
 /// The per-layer entry over `rows` batch rows, its `projection` and `norm`
@@ -220,17 +212,17 @@ pub(crate) fn per_layer_entry<'a, G: GraphDraft + 'a>(
     let none = || Dim::from(0);
     let (scale_extent, bound_extent) =
         (projection.scale.clone().unwrap_or_else(none), projection.bound.clone().unwrap_or_else(none));
-    let projection = graph.port(projection.resident, &projection.shape)?;
-    let norm = graph.port(norm.resident, &norm.shape)?;
+    let projection = graph.weight_port(projection.resident, &projection.shape)?;
+    let norm = graph.weight_port(norm.resident, &norm.shape)?;
     let absent = graph.port(Element::f32(), &[0])?;
-    let hidden = graph.port_with_class_extent(Element::f32(), &[rows.clone(), width.clone()], 0, "M")?;
+    let hidden = graph.port(Element::f32(), &[rows.clone(), width.clone()])?;
     let table_dimensions = [("B", Dim::from(1)), ("N", rows.clone()), ("K", channels.clone())];
     let gathered = match entries.table {
         TableEntry::Dense(kernel) => graph.input_for(kernel, "source", &table_dimensions)?,
         TableEntry::Repack(kernel) => graph.input_for(kernel, "source", &table_dimensions)?,
     };
     let mut destination =
-        graph.port_with_class_extent(Element::f32(), &[rows.clone(), channels.clone()], 0, "M")?;
+        graph.port(Element::f32(), &[rows.clone(), channels.clone()])?;
     let rounded = graph
         .enqueue(
             entries.round,
@@ -242,7 +234,7 @@ pub(crate) fn per_layer_entry<'a, G: GraphDraft + 'a>(
         .value;
     let projected = graph
         .enqueue(
-            entries.project,
+            G::pick(entries.project, rows),
             &[
                 ("M", rows.clone()),
                 ("G", Dim::from(1)),
@@ -315,8 +307,9 @@ pub(crate) fn per_layer_entry<'a, G: GraphDraft + 'a>(
     })
 }
 
+/// A per-layer input sublayer's entries; each projection's by row range.
 pub(crate) struct PerLayerEntries<'a, G: GraphDraft + 'a> {
-    pub gate: G::Binding<'a, per_layer_gate::Entry>,
+    pub gate: G::Ranged<'a, per_layer_gate::Entry>,
     pub output: PostNormEntries<'a, G>,
 }
 
@@ -350,9 +343,11 @@ impl CheckedPerLayerEntries {
         })
     }
 
-    pub(crate) fn entries(&self) -> PerLayerEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> PerLayerEntries<'_, G> {
         PerLayerEntries {
-            gate: &self.gate,
+            gate: G::bind_ranged(&self.gate),
             output: self.output.entries(),
         }
     }
@@ -385,7 +380,7 @@ pub(crate) fn per_layer<'a, G: GraphDraft + 'a>(
     let PerLayerNumbers { hidden, layers, width } = numbers;
     let gated = graph
         .enqueue(
-            entries.gate,
+            G::pick(entries.gate, rows),
             &[
                 ("M", rows.clone()),
                 ("D", hidden.clone()),
@@ -402,6 +397,9 @@ pub(crate) fn per_layer<'a, G: GraphDraft + 'a>(
                 gate_scale: (&weights.gate.scale.tensor).into(),
             },        )?
         .value;
+    let PostNorm::Scaled { epsilon, scale } = *tail else {
+        return Err("per-layer conditioning does not admit a gated post-norm tail".into());
+    };
     post_norm(
         graph,
         entries.output,
@@ -416,6 +414,7 @@ pub(crate) fn per_layer<'a, G: GraphDraft + 'a>(
             inputs: width.clone(),
             outputs: hidden.clone(),
         },
-        tail,
+        epsilon.f32(),
+        scale.f32(),
     )
 }

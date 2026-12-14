@@ -7,6 +7,7 @@ use utoipa::ToSchema;
 
 use crate::Serving;
 use crate::error::{ApiError, ErrorResponse, ServingError};
+use crate::source::ModelLookup;
 use magnitude_engine::chat::ModelProperties;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -148,7 +149,11 @@ pub async fn props(
     State(state): State<Serving>,
     Path(model_id): Path<String>,
 ) -> Result<Json<PropsResponse>, ApiError> {
-    let host = state.models.host(&model_id).await.map_err(ApiError::from)?;
+    let host = state
+        .models
+        .host(ModelLookup::Exact(&model_id))
+        .await
+        .map_err(ApiError::from)?;
     let properties = magnitude_service_utils::blocking::run(move || host.properties())
         .await
         .map_err(ApiError::from)?;

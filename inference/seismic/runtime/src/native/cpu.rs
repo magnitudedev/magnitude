@@ -5,7 +5,8 @@
 //! runtime values; weight operands reach kernels as components resolved for
 //! the device's tier and the operand's representation.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use seismic_compiler::errors::ExecutionError;
 use seismic_cpu::{NativeStep, NativeSteps};
@@ -13,26 +14,13 @@ use seismic_native_cpu::{Tier, WeightOperand};
 
 use super::trace::host_seconds;
 use super::timeline::{TimelineAction, TimelineKind};
-use super::{Dispatch, DispatchList, NativeRoute};
+use super::{Dispatch, DispatchList, LaunchGeometry, NativeRoute};
 use crate::backends::CpuOpened;
 use crate::driver::typed_buffer;
 
-/// One launch function: the invocation, the work item's group coordinate,
-/// and the item's private `shared_bytes` buffer.
-///
-/// # Safety
-/// The function's tier is present on the host: the runtime calls it only
-/// when it was selected for a tier at or below the device's detected tier.
-pub type CpuKernelFn = unsafe fn(&CpuInvocation<'_>, [u64; 3], &mut [u8]);
-
-/// One compiled form of a launch: its tier and the dense element binding
-/// (registry names, in [`CpuNativeKernels::elements`] order) it is
-/// monomorphized for.
-pub struct CpuVariant {
-    pub tier: Tier,
-    pub elements: &'static [&'static str],
-    pub function: CpuKernelFn,
-}
+pub use seismic_native_cpu::abi::{
+    CpuInvocation, CpuKernelFn, CpuLaunchVariants, CpuNativeKernels, CpuVariant,
+};
 
 /// A variant of every tier ([`Tier::EVERY`]) whose function never runs:
 /// the launches of a test kernel that is formed, never run.
@@ -53,105 +41,6 @@ pub(crate) static UNRUN_VARIANTS: [CpuVariant; Tier::EVERY.len()] = {
     variants
 };
 
-/// The compiled forms of one launch.
-pub struct CpuLaunchVariants {
-    pub kernel: &'static str,
-    pub variants: &'static [CpuVariant],
-}
-
-/// Every launch of one CPU native implementation, in declaration order.
-pub struct CpuNativeKernels {
-    /// Digest of the authored asset, the CPU library files of its source
-    /// root, and the Seismic CPU library version.
-    pub digest: &'static str,
-    /// The entry's dense element parameters, which variants are
-    /// monomorphized over.
-    pub elements: &'static [&'static str],
-    pub launches: &'static [CpuLaunchVariants],
-}
-
-impl CpuNativeKernels {
-    /// The function of launch `launch` for `tier` and the dense element
-    /// binding `elements`.
-    pub(crate) fn function(
-        &self,
-        launch: usize,
-        tier: Tier,
-        elements: &[&str],
-    ) -> Option<CpuKernelFn> {
-        self.launches
-            .get(launch)?
-            .variants
-            .iter()
-            .find(|variant| variant.tier == tier && variant.elements == elements)
-            .map(|variant| variant.function)
-    }
-}
-
-/// The ABI of one CPU native call, shared by all its work items. Buffers are
-/// in ABI order (tensor parameters, tensor results, scratch). Words have the
-/// same layout as the GPU argument words.
-pub struct CpuInvocation<'a> {
-    pub(crate) buffers: &'a [*mut u8],
-    /// Registry storage name of each buffer (`registry::storage_of`); scratch
-    /// is `"bytes"`.
-    pub(crate) representations: &'a [&'static str],
-    /// The components of each buffer's representation on the call's tier,
-    /// with its operand recipe, for buffers of a weight representation.
-    pub(crate) weights: &'a [Option<WeightOperand>],
-    pub(crate) words: &'a [u64],
-    /// Values of the declared tuning parameters, in declaration order.
-    pub(crate) params: &'a [u64],
-    pub(crate) scalar_results: *mut u64,
-    pub(crate) groups: [u64; 3],
-    pub(crate) threads: [u64; 3],
-}
-
-// Work items run concurrently and write disjoint regions through the raw
-// pointers; the pointed-to storage outlives the synchronous launch.
-unsafe impl Sync for CpuInvocation<'_> {}
-
-impl CpuInvocation<'_> {
-    /// Base address of buffer `index` (already offset to the tensor view).
-    pub fn buffer(&self, index: usize) -> *mut u8 {
-        self.buffers[index]
-    }
-    pub fn representation(&self, index: usize) -> &'static str {
-        self.representations[index]
-    }
-    /// The components of buffer `index`, a weight operand.
-    pub fn weights(&self, index: usize) -> WeightOperand {
-        self.weights[index].unwrap_or_else(|| {
-            panic!(
-                "buffer {index} (`{}`) is not bound to a weight representation",
-                self.representations[index]
-            )
-        })
-    }
-    pub fn word(&self, index: usize) -> u64 {
-        self.words[index]
-    }
-    /// Declared tuning parameter `index`.
-    pub fn param(&self, index: usize) -> u64 {
-        self.params[index]
-    }
-    /// Slot `index` of the scalar results. Only one work item may write a
-    /// given slot.
-    pub fn scalar_result(&self, index: usize) -> *mut u64 {
-        // SAFETY: the runtime sizes the scalar storage to every slot of the
-        // checked schema, and generated contexts index only those slots.
-        unsafe { self.scalar_results.add(index) }
-    }
-    /// Groups of the current launch on each axis.
-    pub fn groups(&self) -> [u64; 3] {
-        self.groups
-    }
-    /// Declared participants of one group on each axis.
-    pub fn threads(&self) -> [u64; 3] {
-        self.threads
-    }
-}
-
 /// The CPU route of one prepared implementation.
 #[derive(Clone)]
 pub(crate) struct CpuRoute {
@@ -161,6 +50,11 @@ pub(crate) struct CpuRoute {
     pub(crate) launches: Vec<CpuKernelFn>,
     /// Participants per launch; `0` is every participant.
     pub(crate) workers: Vec<usize>,
+    /// For each launch, the `dispatch.words` index of logical row count `M` if
+    /// the launch is a prepared packed-weight projection compute launch eligible
+    /// for SMT sibling scaling when `M == 1`; `None` for staging, auxiliary, or
+    /// non-projection launches.
+    pub(crate) smt_single_row_dim: Vec<Option<usize>>,
     /// Values of the declared tuning parameters.
     pub(crate) params: Vec<u64>,
 }
@@ -188,7 +82,7 @@ impl Step<'_> {
             // which the step only reads; the steps before it, which wrote
             // them, completed.
             Some(grid) => std::array::from_fn(|axis| u64::from(unsafe { grid.add(axis).read() })),
-            None => self.invocation.groups,
+            None => self.invocation.groups(),
         }
     }
 }
@@ -238,8 +132,8 @@ impl NativeSteps for Steps<'_> {
 /// timeline boundary where it has any, and at launch detail (`per_launch`)
 /// into a job per launch, so a launch's interval is the device time of that
 /// launch alone. Returns the outcome, the interval the run took and, at
-/// launch detail, each launch's interval in encode order (`None` for an
-/// inactive launch), on the [`host_seconds`] clock.
+/// launch detail, each launch's interval in encode order (`None` for a
+/// launch it does not run, [`launched`]), on the [`host_seconds`] clock.
 pub(super) fn run(
     opened: &Arc<CpuOpened>,
     list: &impl DispatchList,
@@ -247,18 +141,21 @@ pub(super) fn run(
     per_launch: bool,
 ) -> (Result<(), ExecutionError>, (f64, f64), Option<Vec<Option<(f64, f64)>>>) {
     let executor = opened.executor();
-    let mut pointers = Vec::new();
-    let mut storages = Vec::new();
-    let mut weights = Vec::new();
-    let calls = calls(list, &mut pointers, &mut storages, &mut weights);
+    let capacity = list.count().saturating_mul(8);
+    let mut pointers = Vec::with_capacity(capacity);
+    let mut storages = Vec::with_capacity(capacity);
+    let mut weights = Vec::with_capacity(capacity);
+    let mut encoded = Vec::with_capacity(list.count().saturating_mul(2));
+    let calls = calls(list, &mut pointers, &mut storages, &mut weights, &mut encoded);
     let tables = Tables {
         pointers: &pointers,
         storages: &storages,
         weights: &weights,
+        encoded: &encoded,
     };
     let now = host_seconds();
     if !per_launch && !list.has_timelines() {
-        let (outcome, interval) = match steps(&calls, tables, executor.workers()) {
+        let (outcome, interval) = match steps(&calls, tables, executor.workers(), executor.smt_workers()) {
             Ok(steps) if steps.is_empty() => (Ok(()), (now, now)),
             Ok(steps) => executor.run_native(&Steps { steps, repetitions }, host_seconds),
             Err(error) => (Err(error), (now, now)),
@@ -287,7 +184,7 @@ pub(super) fn run(
             }
             let run = &calls[first..boundary];
             first = boundary;
-            let steps = match steps(run, tables, executor.workers()) {
+            let steps = match steps(run, tables, executor.workers(), executor.smt_workers()) {
                 Ok(steps) => steps,
                 Err(error) => return (Err(error), (now, end), launches),
             };
@@ -302,7 +199,7 @@ pub(super) fn run(
                 }
                 Some(intervals) => {
                     let mut steps = steps.into_iter();
-                    for launch in run.iter().flat_map(|call| call.0.launches) {
+                    for launch in run.iter().flat_map(|call| launched(call, tables.encoded)) {
                         if launch.is_none() {
                             intervals.push(None);
                             continue;
@@ -332,8 +229,21 @@ pub(super) fn run(
 }
 
 /// One call of a submission: its dispatch, the range of its buffers in the
-/// [`Tables`], and its scalar-result storage.
-type Call<'l> = (Dispatch<'l>, std::ops::Range<usize>, *mut u64);
+/// [`Tables`], its scalar-result storage, and the range of its launch-encoded
+/// flags in [`Tables::encoded`] ([`DispatchList::encodes`]).
+type Call<'l> = (Dispatch<'l>, std::ops::Range<usize>, *mut u64, std::ops::Range<usize>);
+
+/// Each launch of `call` by ordinal where the submission runs it: active,
+/// and every launch condition it carries holding as the host holds its
+/// words now; else `None`.
+fn launched<'a>(call: &'a Call<'_>, encoded: &'a [bool]) -> impl Iterator<Item = Option<&'a LaunchGeometry>> {
+    let (dispatch, _, _, range) = call;
+    dispatch
+        .launches
+        .iter()
+        .zip(&encoded[range.clone()])
+        .map(|(launch, &encoded)| launch.as_ref().filter(|_| encoded))
+}
 
 /// The per-buffer tables of a submission's calls.
 #[derive(Clone, Copy)]
@@ -343,6 +253,53 @@ struct Tables<'a> {
     /// components and conversions read, the same for every operand recipe.
     storages: &'a [&'static str],
     weights: &'a [Option<WeightOperand>],
+    encoded: &'a [bool],
+}
+
+/// Precomputed `(storage_name, WeightOperand)` table for `tier`, built once
+/// from the static representation registry so `calls` never linearly scans the
+/// registry or re-resolves weight components on every submission.
+fn representation_table(
+    tier: Tier,
+) -> &'static HashMap<&'static str, (&'static str, Option<WeightOperand>)> {
+    static TABLES: OnceLock<Vec<(Tier, HashMap<&'static str, (&'static str, Option<WeightOperand>)>)>> =
+        OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        Tier::EVERY
+            .iter()
+            .copied()
+            .map(|tier| {
+                let map = seismic_lang::registry::representations()
+                    .iter()
+                    .map(|info| {
+                        let storage = seismic_lang::registry::representation_info(
+                            seismic_lang::registry::storage_of(info.id),
+                        )
+                        .name;
+                        let weight = WeightOperand::of(tier, info.id);
+                        (info.name, (storage, weight))
+                    })
+                    .collect();
+                (tier, map)
+            })
+            .collect()
+    });
+    &tables
+        .iter()
+        .find(|(candidate, _)| *candidate == tier)
+        .expect("every CPU tier is in Tier::EVERY")
+        .1
+}
+
+#[inline(always)]
+fn resolve_representation(
+    table: &HashMap<&'static str, (&'static str, Option<WeightOperand>)>,
+    name: &'static str,
+) -> (&'static str, Option<WeightOperand>) {
+    if name == "bytes" {
+        return ("bytes", None);
+    }
+    table.get(name).copied().unwrap_or((name, None))
 }
 
 /// Every call of `list`, appending the calls' buffer addresses to
@@ -353,10 +310,11 @@ fn calls<'l>(
     pointers: &mut Vec<*mut u8>,
     storages: &mut Vec<&'static str>,
     weights: &mut Vec<Option<WeightOperand>>,
+    encoded: &mut Vec<bool>,
 ) -> Vec<Call<'l>> {
     type Cpu = seismic_cpu::Cpu;
     type Executor = seismic_cpu::Executor;
-    let mut buffers = Vec::new();
+    let mut buffers = Vec::with_capacity(16);
     let mut calls = Vec::with_capacity(list.count());
     for index in 0..list.count() {
         buffers.clear();
@@ -371,43 +329,69 @@ fn calls<'l>(
             // allocations (checked when the views were formed).
             unsafe { base.add(*offset as usize) }
         }));
+        let table = representation_table(route.tier);
         for representation in dispatch.representations {
-            // Scratch (`"bytes"`) is no registered element.
-            let element = seismic_lang::registry::representation(representation);
-            let storage = element.map_or(*representation, |element| {
-                seismic_lang::registry::representation_info(
-                    seismic_lang::registry::storage_of(element),
-                )
-                .name
-            });
+            let (storage, weight) = resolve_representation(table, representation);
             storages.push(storage);
-            weights.push(element.and_then(|element| WeightOperand::of(route.tier, element)));
+            weights.push(weight);
         }
         // An entry without scalar results is passed no slots.
         let scalars = dispatch.kernel.scalar_slots().map_or(std::ptr::null_mut(), |slots| {
             typed_buffer::<Cpu, Executor>(slots).data_pointer().cast::<u64>()
         });
-        calls.push((dispatch, first..pointers.len(), scalars));
+        let encoded_first = encoded.len();
+        encoded.extend((0..dispatch.launches.len()).map(|ordinal| list.encodes(index, ordinal)));
+        calls.push((dispatch, first..pointers.len(), scalars, encoded_first..encoded.len()));
     }
     calls
 }
 
-/// The active launches of `calls` on a pool of `participants`.
+/// Resolves the worker count for one CPU native launch: uses `declared_workers`
+/// when explicitly pinned (`> 0`), scales to `smt_participants` only for a
+/// prepared packed-weight projection compute launch at logical `M == 1` with
+/// enough work items, and otherwise stays on `participants` physical cores.
+pub(super) fn smt_step_workers(
+    participants: usize,
+    smt_participants: usize,
+    declared_workers: usize,
+    smt_row_dim: Option<usize>,
+    words: &[u64],
+    items: u64,
+) -> usize {
+    if declared_workers > 0 {
+        return declared_workers;
+    }
+    if smt_participants > participants
+        && smt_row_dim.is_some_and(|dim| words.get(dim).copied() == Some(1))
+        && items >= smt_participants as u64
+    {
+        smt_participants
+    } else {
+        participants
+    }
+}
+
+/// The launches of `calls` the submission runs ([`launched`]) on a pool of
+/// `participants` physical cores (and up to `smt_participants` including SMT
+/// siblings for prepared single-row packed-weight projection compute launches).
 fn steps<'a>(
     calls: &'a [Call<'_>],
     tables: Tables<'a>,
     participants: usize,
+    smt_participants: usize,
 ) -> Result<Vec<Step<'a>>, ExecutionError> {
-    let mut steps = Vec::new();
-    for (dispatch, range, scalars) in calls {
+    let mut steps = Vec::with_capacity(calls.len().saturating_mul(2));
+    for call in calls {
+        let (dispatch, range, scalars, _) = call;
         let NativeRoute::Cpu(route) = &dispatch.kernel.route else {
             unreachable!("one device has one native route");
         };
-        for ((function, workers), launch) in route
+        for (((function, workers), smt_row_dim), launch) in route
             .launches
             .iter()
             .zip(&route.workers)
-            .zip(dispatch.launches)
+            .zip(&route.smt_single_row_dim)
+            .zip(launched(call, tables.encoded))
         {
             let Some(launch) = launch else { continue };
             let items = launch.groups[0]
@@ -416,30 +400,79 @@ fn steps<'a>(
                 .ok_or_else(|| {
                     ExecutionError::SubmissionFailed("native CPU grid overflows".into())
                 })?;
+            // SAFETY: every bound allocation and scalar-slot buffer outlives
+            // this synchronous launch, scalar_results is sized to the checked
+            // schema, and work items write disjoint regions.
+            let invocation = unsafe {
+                CpuInvocation::new(
+                    &tables.pointers[range.clone()],
+                    &tables.storages[range.clone()],
+                    &tables.weights[range.clone()],
+                    dispatch.words,
+                    &route.params,
+                    *scalars,
+                    launch.groups,
+                    launch.threads,
+                )
+            };
             steps.push(Step {
                 function: *function,
-                invocation: CpuInvocation {
-                    buffers: &tables.pointers[range.clone()],
-                    representations: &tables.storages[range.clone()],
-                    weights: &tables.weights[range.clone()],
-                    words: dispatch.words,
-                    params: &route.params,
-                    scalar_results: *scalars,
-                    groups: launch.groups,
-                    threads: launch.threads,
-                },
+                invocation,
                 items,
                 grid: launch.grid.map(|buffer| {
                     tables.pointers[range.start + dispatch.kernel.argument(buffer)].cast_const().cast()
                 }),
                 shared_bytes: launch.shared_bytes,
-                workers: if *workers == 0 {
-                    participants
-                } else {
-                    *workers
-                },
+                workers: smt_step_workers(
+                    participants,
+                    smt_participants,
+                    *workers,
+                    *smt_row_dim,
+                    dispatch.words,
+                    items,
+                ),
             });
         }
     }
     Ok(steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{representation_table, resolve_representation, smt_step_workers};
+    use seismic_native_cpu::{Tier, WeightOperand};
+
+    #[test]
+    fn resolve_representation_matches_registry_and_weight_operand() {
+        let tier = Tier::detected().unwrap_or(Tier::X86V2);
+        let table = representation_table(tier);
+        for name in ["bytes", "f32", "bf16", "q4k@rows8", "unregistered"] {
+            let expected_element = seismic_lang::registry::representation(name);
+            let expected_storage = expected_element.map_or(name, |element| {
+                seismic_lang::registry::representation_info(
+                    seismic_lang::registry::storage_of(element),
+                )
+                .name
+            });
+            let expected_weight = expected_element.and_then(|element| WeightOperand::of(tier, element));
+            let (storage, weight) = resolve_representation(table, name);
+            assert_eq!(storage, expected_storage, "storage mismatch for {name}");
+            assert_eq!(weight.is_some(), expected_weight.is_some(), "weight presence mismatch for {name}");
+        }
+    }
+
+    #[test]
+    fn smt_worker_selection_gates_on_prepared_single_row_projection() {
+        // Eligible prepared packed projection compute launch at M == 1.
+        assert_eq!(smt_step_workers(8, 16, 0, Some(0), &[1, 2560], 64), 16);
+        // Multi-row prefill/verify (M > 1) stays on physical cores.
+        assert_eq!(smt_step_workers(8, 16, 0, Some(0), &[2, 2560], 64), 8);
+        assert_eq!(smt_step_workers(8, 16, 0, Some(0), &[847, 2560], 96), 8);
+        // Ineligible staging / setup / auxiliary launch (`smt_row_dim == None`) stays physical.
+        assert_eq!(smt_step_workers(8, 16, 0, None, &[1, 2560], 64), 8);
+        // Explicitly pinned workers are respected unchanged.
+        assert_eq!(smt_step_workers(8, 16, 4, Some(0), &[1, 2560], 64), 4);
+        // Too few work items stays on physical cores.
+        assert_eq!(smt_step_workers(8, 16, 0, Some(0), &[1, 2560], 8), 8);
+    }
 }

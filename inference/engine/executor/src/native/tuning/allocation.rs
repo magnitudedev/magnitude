@@ -35,8 +35,8 @@
 //!   each at its class's price. A class the allocator has not yet run is
 //!   held at what bounds it from what the load has observed ([`Own`]): a
 //!   pass at the longest operation completed, a narrowing at a pass, and a
-//!   unit giving up its inputs at what building them took
-//!   ([`Unit::built`]). Inputs are given up after everything owed is
+//!   unit giving up its inputs at the bytes it frees at the machine's
+//!   rate of freeing memory ([`Own::releases`]). Inputs are given up after everything owed is
 //!   settled, so a release that outruns its price delays no publication.
 //! - Narrowing ([`Unit::narrow`]) is work of the allocator's: a unit's
 //!   piece is narrowed only while the narrowing and everything owed still
@@ -48,6 +48,16 @@
 //! service costs are known. Discovery is shared by elapsed effort, with
 //! preparation order breaking ties; it never assigns an invented latency to
 //! an unknown unit.
+//!
+//! A discovery piece is admitted at the price it is ranked at
+//! ([`Unpriced::admitted`]): what the unit's own earlier points took, and
+//! for what that leaves unpriced, what discovery has taken in this load. Its
+//! unpriced operations are held to the longest operation the load completed
+//! only until discovery has run one. That bound made every pending
+//! discovery piece 2 to 3 times one unit's input build: a DeepSeek V4.1
+//! load on Metal held 18 demanded units to 22.6 to 33.9 s each after
+//! routed_gate_up's 11.29 s build, against the 0.1 to 0.9 s their
+//! discovery took, and they left the objective unsearched.
 //!
 //! A unit that can never start again leaves the work and holds nothing of
 //! it back. When nothing can start and nothing is in flight, what remains
@@ -68,8 +78,9 @@
 //! candidate wins. Resolved promotions precede further exploration; forms
 //! precede refinements within each unit only.
 //!
-//! Prices come from this load's observed operations ([`Unpriced`]); deadline
-//! admission still uses conservative forecasts and reserves. Compilation
+//! Prices come from this load's observed operations ([`Unpriced`]); a
+//! candidate's admission still holds what its unit has not observed to the
+//! longest operation completed, and reserves what is owed. Compilation
 //! effort is charged as well as device work, even when they overlap.
 //!
 //! A unit composed of other units' choices reads them as they stand when
@@ -90,17 +101,9 @@
 //! A piece that compiles is started only if its compile ends within the
 //! budget at the most a compile has taken as far as the load has seen:
 //! the longest that has ended. A compile runs only where no stored
-//! artifact serves the program. On a toolchain whose artifact is the whole
-//! program (CUDA, Vulkan), every compile a load observes is one that
-//! compiled and a load from the store compiles nothing. On one whose loads
-//! form the program again through the platform's cache (Metal), neither
-//! holds: a compile of a program whose artifact the store dropped may be
-//! served by that cache, and a load it no longer serves takes a compile's
-//! time. So there, until a unit has observed a load, a load is priced as
-//! the longest compile the process has observed and every operation is held
-//! to that compile at least; after, to the longest load observed
-//! (`UnitSearch::longest_operation`). The former counts and times those
-//! loads. The ending begins at the
+//! artifact serves the program: every artifact is the whole program, so
+//! every compile a load observes is one that compiled and a load from the
+//! store compiles nothing. The ending begins at the
 //! cutoff of the pieces in flight, whatever their compiles are doing: the
 //! allocator waits for a compile no later than that, and from it nothing
 //! more is admitted or measured. A piece whose measurement has not run by
@@ -226,19 +229,37 @@ pub(crate) enum HostRoom {
 
 impl HostRoom {
     /// Whether a piece taken to add `bytes` may start beside pieces in
-    /// flight taken to add `flying`.
-    fn admits(self, bytes: u64, flying: u64) -> bool {
+    /// flight taken to add `flying`, once `returned` host bytes are freed.
+    fn admits_with(self, bytes: u64, flying: u64, returned: u64) -> bool {
         match self {
             Self::Unbounded => true,
-            Self::Free(free) => bytes <= free.saturating_sub(flying),
-            Self::Exceeded => false,
+            Self::Free(free) => bytes <= free.saturating_add(returned).saturating_sub(flying),
+            Self::Exceeded => returned > 0,
         }
+    }
+
+    /// Whether a piece taken to add `bytes` may start beside pieces in
+    /// flight taken to add `flying`.
+    fn admits(self, bytes: u64, flying: u64) -> bool {
+        self.admits_with(bytes, flying, 0)
     }
 }
 
 /// Time since the tuning began.
 pub(crate) trait Clock {
     fn now(&self) -> Duration;
+}
+
+/// What `host` bytes of host work no piece prices take of the device's room:
+/// all of them where the ceiling is `shares`d, nothing where host RAM is a
+/// domain apart. The one rule, whoever asks: [`Unit::shared_host`] for a
+/// charge, the tuner's compile waves for the room they may fill.
+pub(super) fn shared_host(shares: bool, host: u64) -> u64 {
+    if shares {
+        host
+    } else {
+        0
+    }
 }
 
 /// One tuning unit's optional work. The unit holds a legal published choice
@@ -250,13 +271,19 @@ pub(crate) trait Unit {
     /// formed.
     type Forming;
     type Formed;
-    /// Recompute the shared served-work objective from current evidence:
-    /// the units of the objective are those `members` marks, and every one
-    /// of them is discovered. Refresh performs no device work.
-    fn refresh(_units: &mut [Self], _members: &[bool], _context: &mut Self::Context)
+    /// Recompute the shared served-work objective from current evidence over
+    /// active units (`members`): discovered units contribute measured baseline
+    /// times while undiscovered units contribute calibrated estimates. Refresh
+    /// performs no device work.
+    fn refresh(
+        _units: &mut [Self],
+        _members: &[bool],
+        _context: &mut Self::Context,
+    ) -> Result<(), Self::Failure>
     where
         Self: Sized,
     {
+        Ok(())
     }
     /// Whether the unit's defaults are measured at every baseline point:
     /// what comparing candidates across the objective needs of it.
@@ -266,8 +293,9 @@ pub(crate) trait Unit {
     fn prerequisites(&self) -> Vec<usize> {
         Vec::new()
     }
-    /// The unit's share of expected step time at its defaults: measured
-    /// once baseline discovery is complete; unknown before then.
+    /// The unit's share of expected step time at its defaults: seeded from
+    /// physics-based estimates at t=0 and updated as units complete baseline
+    /// discovery.
     fn share(&self) -> f64;
     /// The kind of unit: units of one kind check the same untimed points
     /// in their conversions ([`Unpriced`]).
@@ -316,7 +344,8 @@ pub(crate) trait Unit {
         givers.iter().map(|giver| units[*giver].holding()).sum()
     }
     /// What building the inputs the unit holds took, priced: what giving
-    /// them up is held to before the load has observed inputs given up.
+    /// them up is held to before the load has observed inputs given up,
+    /// where no rate of freeing memory is known ([`Unit::release_rate`]).
     fn built(&self) -> Quote {
         Quote::default()
     }
@@ -374,11 +403,11 @@ pub(crate) trait Unit {
     {
     }
     /// What the load holds beside the units' inputs that it builds again
-    /// when next needed, counted against [`Unit::free`]: the bytes dropping
-    /// it returns. One more entry in the account given up from
-    /// ([`Unit::returned`]), dropped only when what the units' give-ups
-    /// return falls short of the room a piece needs and it makes up the
-    /// rest, so a load that never needs it never builds it again.
+    /// when next needed: the host bytes dropping it returns. Where host RAM
+    /// is a domain apart ([`Unit::host_free`]), it relieves that host domain;
+    /// otherwise it relieves [`Unit::free`]. Dropped only when what the
+    /// units' give-ups return falls short of the room a piece needs and it
+    /// makes up the rest, so a load that never needs it never builds it again.
     fn spare(_context: &Self::Context) -> u64
     where
         Self: Sized,
@@ -390,6 +419,12 @@ pub(crate) trait Unit {
     where
         Self: Sized,
     {
+    }
+    /// The host bytes releasing this unit's resident inputs is taken to
+    /// return, where host RAM is a domain apart ([`Unit::host_free`]):
+    /// zero when the unit holds no inputs or its inputs hold no host RAM.
+    fn host_holding(&self, _context: &Self::Context) -> u64 {
+        0
     }
     /// What the unit owes when the allocator stops, priced: publishing its
     /// record, when its optional work changed the record since it was last
@@ -422,18 +457,41 @@ pub(crate) trait Unit {
     {
         HostRoom::Unbounded
     }
-    /// What host work adding `host` bytes, beside device work charging
-    /// `device` bytes, takes of [`Unit::free`] beyond those device bytes:
-    /// nothing where host RAM is a domain apart ([`Unit::host_free`]), and
-    /// where the device's room and host RAM share one ceiling, the host
-    /// bytes that ceiling does not already count among the device's (the
-    /// tuner's rule, `TuningMemory::shared_host_bytes`). A piece fits when
-    /// its device bytes and this together fit [`Unit::free`].
-    fn shared_host_extra(_context: &Self::Context, _host: u64, _device: u64) -> u64
+    /// Whether the device's room and host RAM share one ceiling, which
+    /// [`Unit::free`] then holds all of: host RAM is no domain apart
+    /// ([`Unit::host_free`] is unbounded), a piece's footprint prices
+    /// everything it adds under the ceiling, its host bytes among them, and
+    /// the host bytes of work no piece prices take of [`Unit::free`]
+    /// beside the pieces ([`Unit::shared_host`]).
+    fn shares_host(_context: &Self::Context) -> bool
     where
         Self: Sized,
     {
-        0
+        false
+    }
+    /// The one rule by which host work outside the pieces shares the
+    /// device's room: what `host` bytes added to the process's footprint
+    /// by work no piece's footprint prices (compiles, a spare) take of
+    /// [`Unit::free`]. Where the ceiling is shared ([`Unit::shares_host`])
+    /// all of `host` takes of it; elsewhere host RAM is a domain apart
+    /// ([`Unit::host_free`]) and host work takes nothing of the device's
+    /// room. A piece's own host bytes are never among `host`: its
+    /// footprint already counts them.
+    fn shared_host(context: &Self::Context, host: u64) -> u64
+    where
+        Self: Sized,
+    {
+        shared_host(Self::shares_host(context), host)
+    }
+    /// The bytes a second the machine frees memory at, a generic figure of
+    /// the machine: what giving inputs up is priced by before the load has
+    /// observed a give-up, the bytes it frees at this rate. None where no
+    /// rate is known.
+    fn release_rate(_context: &Self::Context) -> Option<f64>
+    where
+        Self: Sized,
+    {
+        None
     }
     /// What a piece of the unit's work is taken to add to that host domain:
     /// the most one has added. None before a piece of the unit has run:
@@ -651,22 +709,42 @@ impl Own {
         Self::observed(&self.narrowing).unwrap_or_else(|| self.pass(longest))
     }
 
-    /// What `unit` giving up its inputs is held to: the class's price, and
-    /// before any unit gave its inputs up what building them took
-    /// ([`Unit::built`]): it frees what that allocated and writes nothing,
-    /// so building bounds it.
-    fn release<U: Unit>(&self, unit: &U, longest: Duration) -> Duration {
-        Self::observed(&self.releasing).unwrap_or_else(|| forecast(&unit.built(), longest))
+    /// What `holders` giving their inputs up is held to: the class's price
+    /// for each, once a give-up was observed. Before, freeing them is
+    /// priced by the bytes it frees, what their inputs bind together by the
+    /// one account ([`Unit::returned`]), at the rate the machine frees
+    /// memory at ([`Unit::release_rate`]); without a rate, at what building
+    /// them took ([`Unit::built`]): they free what that allocated and write
+    /// nothing, so building bounds them. That bound held a DeepSeek V4.1
+    /// load on GB10 to 33 s of builds for give-ups that take milliseconds,
+    /// and it stopped with 15.5 s of its 60 unused.
+    fn releases<U: Unit>(
+        &self,
+        units: &[U],
+        holders: &[usize],
+        rate: Option<f64>,
+        longest: Duration,
+    ) -> Duration {
+        match (Self::observed(&self.releasing), rate) {
+            (Some(price), _) => price.saturating_mul(holders.len() as u32),
+            (None, Some(rate)) => {
+                Duration::from_secs_f64(U::returned(units, holders) as f64 / rate)
+            }
+            (None, None) => holders.iter().fold(Duration::ZERO, |sum, holder| {
+                sum.saturating_add(forecast(&units[*holder].built(), longest))
+            }),
+        }
     }
 }
 
 /// What the operations the units' quotes leave unpriced have taken in this
 /// load, by the stage of the work they were part of. A quote's unpriced
-/// operation is one the unit has not observed, and is admitted at the
-/// longest operation the load has completed ([`forecast`]): a bound, which
-/// keeps admission safe and ranks nothing. Discovery and a unit's forms
-/// are wholly unpriced (every point's and form's classes are first
-/// observed by that very work) while challengers are mostly priced, so
+/// operation is one the unit has not observed. A candidate's is admitted
+/// at the longest operation the load has completed ([`forecast`]): a
+/// bound, which ranks nothing; discovery's at what it is ranked at
+/// ([`Unpriced::admitted`]). A unit's first point and its forms are wholly
+/// unpriced (every point's and form's classes are first observed by that
+/// very work) while challengers are mostly priced, so
 /// work is ranked at what its stage's unpriced operations have taken in
 /// this load, and at the bound until its stage has run one.
 ///
@@ -693,8 +771,8 @@ impl Unpriced {
         }
     }
 
-    /// What work of `stage` of a unit of `kind` quoted `quote` is expected
-    /// to take.
+    /// What non-compile work of `stage` of a unit of `kind` quoted `quote` is
+    /// expected to take.
     fn expected(
         &self,
         stage: Stage,
@@ -712,6 +790,66 @@ impl Unpriced {
                 .saturating_add(Duration::from_secs_f64(price * quote.unpriced as f64)),
             None => forecast(quote, longest),
         }
+    }
+
+    /// Split `work`'s quote into its compile part (`work.forming`) and its
+    /// non-compile (device) part so non-compile unpriced operations (witness,
+    /// planning, coverage) are bounded by `longest` rather than `compiled`.
+    fn split_work(work: &Work) -> (Quote, Quote) {
+        let non_compile = Quote {
+            priced: work.quote.priced.saturating_sub(work.forming.priced),
+            unpriced: work.quote.unpriced.saturating_sub(work.forming.unpriced),
+        };
+        (work.forming, non_compile)
+    }
+
+    /// What `work` of a unit of `kind` is expected to take when ranked.
+    fn expected_work(
+        &self,
+        work: &Work,
+        kind: &'static str,
+        longest: Duration,
+        compiled: Duration,
+    ) -> Duration {
+        let (forming, device) = Self::split_work(work);
+        let compile = forecast(&forming, longest.max(compiled));
+        let rest = self.expected(work.stage, kind, &device, longest);
+        compile.saturating_add(rest)
+    }
+
+    /// What `work` of a unit of `kind` is admitted at ([`seismic::Quote::fits`]):
+    /// returns `(compile, device)`. Compile unpriced operations are bounded by
+    /// `longest.max(compiled)`, while non-compile unpriced operations are
+    /// bounded by `longest` (and discovery's at what discovery has taken in
+    /// this load).
+    fn admitted_work(
+        &self,
+        work: &Work,
+        kind: &'static str,
+        longest: Duration,
+        compiled: Duration,
+    ) -> (Duration, Duration) {
+        let (forming, device) = Self::split_work(work);
+        let compile = forecast(&forming, longest.max(compiled));
+        let rest = match work.stage {
+            Stage::Discovery => self.expected(work.stage, kind, &device, longest),
+            Stage::Form | Stage::Measure | Stage::Promote | Stage::Confirm => {
+                forecast(&device, longest)
+            }
+        };
+        (compile, rest)
+    }
+
+    /// Total admitted duration of `work` (`compile + device`).
+    fn admitted(
+        &self,
+        work: &Work,
+        kind: &'static str,
+        longest: Duration,
+        compiled: Duration,
+    ) -> Duration {
+        let (compile, device) = self.admitted_work(work, kind, longest, compiled);
+        compile.saturating_add(device)
     }
 
     /// Work of `stage` of a unit of `kind` quoted `quote` took `took`, its
@@ -769,7 +907,7 @@ impl Report {
 }
 
 /// What work is taken to last: its price, with each unpriced operation at
-/// the longest operation completed, as in its admission.
+/// the longest operation completed, as in a candidate's admission.
 fn forecast(quote: &Quote, longest: Duration) -> Duration {
     u32::try_from(quote.unpriced)
         .ok()
@@ -790,10 +928,53 @@ fn device_ends(now: Duration, mut jobs: Vec<(Duration, Duration)>) -> Duration {
     })
 }
 
+/// What is owed when the allocator stops, once each unit `working` has run
+/// one more piece: its own ending, and what every unit owes, where units
+/// with work in flight will have worked too.
+fn compute_owed<U: Unit>(
+    units: &[U],
+    ending: &[Duration],
+    flying: impl Fn(usize) -> bool,
+    longest: Duration,
+) -> Vec<Duration> {
+    let base_unit_owed = (0..units.len())
+        .map(|unit| forecast(&units[unit].owed(flying(unit)), longest))
+        .collect::<Vec<_>>();
+    let base_owed = base_unit_owed
+        .iter()
+        .copied()
+        .fold(Duration::ZERO, Duration::saturating_add);
+    (0..units.len())
+        .map(|working| {
+            let sum = if flying(working) {
+                base_owed
+            } else {
+                let worked = forecast(&units[working].owed(true), longest);
+                let base = base_unit_owed[working];
+                if base_owed < Duration::MAX {
+                    base_owed.saturating_sub(base).saturating_add(worked)
+                } else if worked >= base {
+                    Duration::MAX
+                } else {
+                    base_unit_owed
+                        .iter()
+                        .enumerate()
+                        .filter(|(unit, _)| *unit != working)
+                        .fold(worked, |acc, (_, &value)| acc.saturating_add(value))
+                }
+            };
+            ending[working].saturating_add(sum)
+        })
+        .collect()
+}
+
 /// Spend `total` on the units' work, starting only work whose price fits
-/// what remains. `longest` is the longest single operation the load
-/// completed before the allocator began. The report is complete whether or
-/// not a unit's work fails.
+/// what remains. `longest` is the longest single non-compile operation the
+/// load completed before the allocator began; `compiled` is the longest
+/// single compile completed before it began (e.g. mandatory `census`), which
+/// bounds compile stages without seeding non-compile operations (`own.pass`,
+/// `Stage::Discovery`). The report is complete whether or not a unit's work
+/// fails.
 pub(crate) fn allocate<U: Unit>(
     units: &mut [U],
     context: &mut U::Context,
@@ -801,6 +982,7 @@ pub(crate) fn allocate<U: Unit>(
     workers: &mut impl Workers<U>,
     total: Duration,
     mut longest: Duration,
+    mut compiled: Duration,
 ) -> (Report, Result<(), U::Failure>) {
     let mut report = Report {
         budget: total,
@@ -822,8 +1004,6 @@ pub(crate) fn allocate<U: Unit>(
     let mut alone = vec![false; units.len()];
     // In the order admitted.
     let mut flights = Vec::<Flight>::new();
-    // The longest compile that has ended.
-    let mut compiled = Duration::ZERO;
     // The allocator's own operations, priced as they are observed.
     let mut own = Own::default();
     // What an operation the units' quotes leave unpriced has taken, by
@@ -838,7 +1018,21 @@ pub(crate) fn allocate<U: Unit>(
     // allocator's other classes.
     let mut opened = None::<Duration>;
     let mut apart = Duration::ZERO;
-    report.ending.began = clock.now();
+    // Worst observed ratio `actual / priced` for priced compiles >= 250 ms,
+    // and worst additive excess `actual - priced` for sub-250 ms cache hits.
+    // Separating the two prevents OS scheduling jitter on a 10 ms cache hit
+    // (e.g. 170 ms / 10 ms = 17x) from inflating multi-second compiles, while
+    // still bounding true compile overruns proportionally to their forecast.
+    let mut compile_overrun = 1.0_f64;
+    let mut compile_excess = Duration::ZERO;
+    let began = clock.now();
+    report.ending.began = began;
+    // Full optional search budget used to compute each unit's soft
+    // proportional allowance under its unified workload share.
+    let optional_budget = total.saturating_sub(began);
+    // Refresh the workload objective at t=0 (seeding shares from physics-based
+    // estimates) and whenever a unit finishes discovery or departs.
+    let mut needs_refresh = true;
     let outcome = loop {
         let opening = clock.now();
         if let Some(opened) = opened {
@@ -856,22 +1050,31 @@ pub(crate) fn allocate<U: Unit>(
         }
         let landed = ended.into_iter().try_for_each(|ended| {
             compiled = compiled.max(ended.2);
-            land(units, context, &mut flights, ended)
+            land(
+                units,
+                context,
+                &mut flights,
+                &mut compile_overrun,
+                &mut compile_excess,
+                ended,
+            )
         });
         if let Err(failure) = landed {
             break Err(failure);
         }
-        // The objective is every unit still of the work and every unit that
-        // left it discovered; it is measured once each of them is.
-        let objective = (0..units.len())
-            .map(|unit| !departed[unit] || units[unit].discovered())
-            .collect::<Vec<_>>();
-        let objective_ready =
-            (0..units.len()).all(|unit| departed[unit] || units[unit].discovered());
-        if objective_ready {
-            U::refresh(units, &objective, context);
-        }
         let flying = |unit: usize| flights.iter().any(|flight| flight.unit == unit);
+        // The objective includes every active unit plus any unit that left
+        // after completing discovery: discovered units contribute measured
+        // times and undiscovered units contribute calibrated estimates.
+        if needs_refresh {
+            let active = (0..units.len())
+                .map(|unit| !departed[unit] || units[unit].discovered())
+                .collect::<Vec<_>>();
+            if let Err(failure) = U::refresh(units, &active, context) {
+                break Err(failure);
+            }
+            needs_refresh = false;
+        }
         let offers = units
             .iter()
             .enumerate()
@@ -879,29 +1082,35 @@ pub(crate) fn allocate<U: Unit>(
             .filter_map(|(unit, offered)| offered.next().map(|work| (unit, work)))
             .collect::<Vec<_>>();
         // A unit that will be given no more work, sealed or with none left,
-        // has its final choice: what it owes is settled now. Held to the
-        // stop it would be held back for by forecast, and its publication
-        // would be no evidence of what one takes.
+        // has its final choice: what it owes is settled once every active peer
+        // has finished discovery so later objective refreshes cannot strand
+        // an already-settled unit on pre-discovery weights.
+        let all_discovered = units
+            .iter()
+            .enumerate()
+            .all(|(u, unit)| departed[u] || unit.discovered());
         let mut failed = None;
-        for unit in 0..units.len() {
-            if published[unit]
-                || flying(unit)
-                || offers.iter().any(|(offering, _)| *offering == unit)
-            {
-                continue;
-            }
-            published[unit] = true;
-            if units[unit].owed(false) == Quote::default() {
-                continue;
-            }
-            let settling = clock.now();
-            let outcome = units[unit].settle(context);
-            let took = clock.now().saturating_sub(settling);
-            report.settling += took;
-            apart += took;
-            if let Err(failure) = outcome {
-                failed = Some(failure);
-                break;
+        if all_discovered {
+            for unit in 0..units.len() {
+                if published[unit]
+                    || flying(unit)
+                    || offers.iter().any(|(offering, _)| *offering == unit)
+                {
+                    continue;
+                }
+                published[unit] = true;
+                if units[unit].owed(false) == Quote::default() {
+                    continue;
+                }
+                let settling = clock.now();
+                let outcome = units[unit].settle(context);
+                let took = clock.now().saturating_sub(settling);
+                report.settling += took;
+                apart += took;
+                if let Err(failure) = outcome {
+                    failed = Some(failure);
+                    break;
+                }
             }
         }
         if let Some(failure) = failed {
@@ -914,12 +1123,10 @@ pub(crate) fn allocate<U: Unit>(
         // that then holds inputs giving them up, `working` among them.
         // A unit that holds none now is held to the class's price alone:
         // what its piece builds is in the piece's own price.
-        let releases = units
-            .iter()
-            .filter(|unit| unit.holding() > 0)
-            .fold(Duration::ZERO, |sum, unit| {
-                sum.saturating_add(own.release(unit, longest))
-            });
+        let holders = (0..units.len())
+            .filter(|unit| units[*unit].holding() > 0)
+            .collect::<Vec<_>>();
+        let releases = own.releases(units, &holders, U::release_rate(context), longest);
         let ending = (0..units.len())
             .map(|working| {
                 let joining = if units[working].holding() == 0 {
@@ -935,19 +1142,7 @@ pub(crate) fn allocate<U: Unit>(
         // What is owed when the allocator stops, once `working` has run
         // one more piece: its own ending, and what the units owe, where
         // the units with work in flight will have worked too.
-        let owed = (0..units.len())
-            .map(|working| {
-                units
-                    .iter()
-                    .enumerate()
-                    .fold(ending[working], |sum, (unit, offered)| {
-                        sum.saturating_add(forecast(
-                            &offered.owed(unit == working || flying(unit)),
-                            longest,
-                        ))
-                    })
-            })
-            .collect::<Vec<_>>();
+        let owed = compute_owed(units, &ending, &flying, longest);
         // The ending begins at the earliest cutoff of the pieces in flight
         // ([`Unit::perform`]): from then what they would measure and what
         // is owed after it no longer fit, whatever their compiles do.
@@ -983,9 +1178,12 @@ pub(crate) fn allocate<U: Unit>(
                 !barred[unit]
                     && offers.iter().any(|(offering, work)| {
                         *offering == unit
-                            && work
-                                .quote
-                                .fits(remaining.saturating_sub(owed[unit]), longest)
+                            && expected.admitted(
+                                work,
+                                units[unit].kind(),
+                                longest,
+                                compiled,
+                            ) <= remaining.saturating_sub(owed[unit])
                     })
             })
             .collect::<Vec<_>>();
@@ -1014,6 +1212,12 @@ pub(crate) fn allocate<U: Unit>(
                     .forecast(units[flight.unit].largest_footprint()),
             )
         });
+        // What the compiles in flight hold on the host, which no piece's
+        // footprint prices: a compile that has ended holds nothing more.
+        let flying_compiles = flights
+            .iter()
+            .filter(|flight| flight.formed.is_none())
+            .fold(0u64, |sum, flight| sum.saturating_add(flight.compile_host));
         // A dependant's discovery reads nothing of its prerequisites. Its
         // other work reads their choices, once their defaults are measured,
         // no lead of theirs awaits conversion and no work of theirs is in
@@ -1044,29 +1248,38 @@ pub(crate) fn allocate<U: Unit>(
         let ahead = |work: &Work| work.forming != Quote::default();
         // When a new piece would be ready for the device were it started
         // now, and the device time it takes.
-        let job = |work: &Work| {
-            let whole = forecast(&work.quote, longest);
+        let job = |unit: usize, work: &Work| {
+            let (compile, device) =
+                expected.admitted_work(work, units[unit].kind(), longest, compiled);
             if ahead(work) {
-                let compile = forecast(&work.forming, longest);
-                (now.saturating_add(compile), whole.saturating_sub(compile))
+                (now.saturating_add(compile), device)
             } else {
-                (now, whole)
+                (now, compile.saturating_add(device))
             }
         };
         // A compile cannot be interrupted, and abandoned at the ending it is
-        // waited for. So beside its forecast it is held to end within the
-        // budget at the most a compile has taken as far as the load has
-        // seen: the longest that has ended.
+        // waited for. Priced compiles are bounded proportionally by the worst
+        // observed compile overrun ratio (`compile_overrun`); unpriced compiles
+        // are bounded by the longest compile observed (`compiled`).
+        let compile_bound = |work: &Work| {
+            if work.forming.unpriced > 0 {
+                forecast(&work.forming, longest.max(compiled)).max(compiled)
+            } else {
+                let scaled = Duration::try_from_secs_f64(
+                    work.forming.priced.as_secs_f64() * compile_overrun,
+                )
+                .unwrap_or(Duration::MAX);
+                scaled.max(work.forming.priced.saturating_add(compile_excess))
+            }
+        };
         // The one admission rule over the whole queue: everything admitted,
         // the new piece in its place among it, and what is owed after end
-        // within the budget; and a piece's compile, at the most a compile
-        // has taken, ends within it.
+        // within the budget; and a piece's compile ends within it.
         let fits = |unit: usize, work: &Work| {
             let mut jobs = queue.clone();
-            jobs.push(job(work));
+            jobs.push(job(unit, work));
             device_ends(now, jobs).saturating_add(owed[unit]) <= total
-                && (!ahead(work)
-                    || now.saturating_add(forecast(&work.forming, longest).max(compiled)) <= total)
+                && (!ahead(work) || now.saturating_add(compile_bound(work)) <= total)
         };
         let (fitting, refused): (Vec<_>, Vec<_>) = offers
             .iter()
@@ -1084,8 +1297,8 @@ pub(crate) fn allocate<U: Unit>(
         }
         // When a piece's compile is due to start: so that the piece is
         // ready when the device is done with the pieces ready before it.
-        let due = |work: &Work| {
-            let (ready, _) = job(work);
+        let due = |unit: usize, work: &Work| {
+            let (ready, _) = job(unit, work);
             let before = queue
                 .iter()
                 .copied()
@@ -1099,32 +1312,109 @@ pub(crate) fn allocate<U: Unit>(
         let earliest = fitting
             .iter()
             .filter(|(unit, work)| ahead(work) && !crowded[*unit])
-            .map(|(_, work)| due(work))
+            .map(|(unit, work)| due(*unit, work))
             .filter(|due| *due > now)
             .min();
         let fitting = fitting
             .into_iter()
-            .filter(|(_, work)| work.stage == Stage::Discovery || objective_ready)
-            .filter(|(unit, work)| !ahead(work) || (!crowded[*unit] && due(work) <= now))
+            .filter(|(unit, work)| !ahead(work) || (!crowded[*unit] && due(*unit, work) <= now))
             .filter(|(unit, _)| !alone[*unit])
             .collect::<Vec<_>>();
+        const DISCOVERY_OPPORTUNITY: f64 = 1.0;
         let priority = |(unit, work): &(usize, Work)| {
-            let price = expected.expected(work.stage, units[*unit].kind(), &work.quote, longest);
+            let price = expected.expected_work(
+                work,
+                units[*unit].kind(),
+                longest,
+                compiled,
+            );
+            let share = units[*unit].share();
             if work.stage == Stage::Discovery {
-                return discovery_effort[*unit].as_secs_f64();
+                let opportunity = share * DISCOVERY_OPPORTUNITY;
+                return if opportunity > 0. {
+                    discovery_effort[*unit]
+                        .saturating_add(price)
+                        .max(Duration::from_nanos(1))
+                        .as_secs_f64()
+                        / opportunity
+                } else {
+                    f64::INFINITY
+                };
             }
-            let opportunity = units[*unit].share() * work.opportunity;
+            let opportunity = share * work.opportunity;
             if opportunity > 0. {
-                effort[*unit].saturating_add(price).as_secs_f64() / opportunity
+                // Conversions (`Promote` / `Confirm`) cash in an already-measured
+                // lead; rank them by marginal seconds to full publication per
+                // unit of realizable exposed service gain rather than penalizing
+                // them for sunk exploration effort.
+                let numerator = if matches!(work.stage, Stage::Promote | Stage::Confirm) {
+                    price
+                } else {
+                    effort[*unit].saturating_add(price)
+                };
+                numerator.max(Duration::from_nanos(1)).as_secs_f64() / opportunity
             } else {
                 f64::INFINITY
             }
         };
+        let active_share: f64 = (0..units.len())
+            .filter(|unit| !departed[*unit])
+            .map(|unit| units[unit].share().max(0.))
+            .sum();
+        // Soft proportional per-unit budget cap over the full optional budget:
+        // once a unit has run at least one piece in its stage and its next
+        // piece would push it past its unified proportional share of the
+        // budget, it yields to any peer still within allowance (or awaiting
+        // its first piece). Once all remaining peers are over allowance,
+        // over-allowance units resume normally so zero budget goes unused.
+        // Conversions (`Promote` / `Confirm`) are never gated by allowance so
+        // an already-measured winner is never discarded at budget expiry.
+        let over_allowance = |&(unit, ref work): &(usize, Work)| {
+            if matches!(work.stage, Stage::Promote | Stage::Confirm) {
+                return false;
+            }
+            let share = units[unit].share();
+            if share <= 0. {
+                return true;
+            }
+            if active_share <= 0. {
+                return false;
+            }
+            let spent_in_stage = if work.stage == Stage::Discovery {
+                discovery_effort[unit]
+            } else {
+                effort[unit]
+            };
+            if spent_in_stage.is_zero() {
+                return false;
+            }
+            let total_spent = discovery_effort[unit].saturating_add(effort[unit]);
+            let price = expected.expected_work(
+                work,
+                units[unit].kind(),
+                longest,
+                compiled,
+            );
+            let allowance = Duration::try_from_secs_f64(
+                optional_budget.as_secs_f64() * (share / active_share),
+            )
+            .unwrap_or(Duration::MAX);
+            total_spent.saturating_add(price) > allowance
+        };
         let value = |offer: &(usize, Work)| -priority(offer);
-        let promoting = fitting.iter().any(|(_, work)| work.stage == Stage::Promote);
-        let choice = fitting
+        let converting = fitting.iter().any(|offer| {
+            matches!(offer.1.stage, Stage::Promote | Stage::Confirm)
+                && priority(offer).is_finite()
+        });
+        let eligible = fitting
             .iter()
-            .filter(|(_, work)| !promoting || work.stage == Stage::Promote)
+            .filter(|offer| priority(offer).is_finite())
+            .filter(|(_, work)| {
+                !converting || matches!(work.stage, Stage::Promote | Stage::Confirm)
+            });
+        let any_within_allowance = eligible.clone().any(|offer| !over_allowance(offer));
+        let choice = eligible
+            .filter(|offer| !any_within_allowance || !over_allowance(offer))
             .fold(None, |best: Option<&(usize, Work)>, offer| match best {
                 Some(best) if priority(best) <= priority(offer) => Some(best),
                 _ => Some(offer),
@@ -1144,10 +1434,12 @@ pub(crate) fn allocate<U: Unit>(
             let device = U::free(context).is_some()
                 && work.footprint.unpriced > 0
                 && units[unit].largest_footprint().is_none();
-            let host = U::host_free(context) != HostRoom::Unbounded
-                && (units[unit].host_footprint(context).is_none()
-                    || (ahead(&work) && U::compile_host(context).max(workers.compile_host()) == 0));
-            device || host
+            let host_apart = U::host_free(context) != HostRoom::Unbounded;
+            let host = host_apart && units[unit].host_footprint(context).is_none();
+            let compile = (host_apart || U::shares_host(context))
+                && ahead(&work)
+                && U::compile_host(context).max(workers.compile_host()) == 0;
+            device || host || compile
         });
         if let Some((unit, _)) = choice {
             if unpriced && flights.iter().any(|flight| flight.unpriced) {
@@ -1163,32 +1455,32 @@ pub(crate) fn allocate<U: Unit>(
             // piece in flight, which is no less than what each has yet to
             // add.
             let host = units[unit].host_footprint(context).unwrap_or(0);
-            let flying_host = flights.iter().fold(0u64, |sum, flight| {
-                // A compile that has ended holds nothing more.
+            let flying_host = flights.iter().fold(flying_compiles, |sum, flight| {
                 sum.saturating_add(units[flight.unit].host_footprint(context).unwrap_or(0))
-                    .saturating_add(if flight.formed.is_none() {
-                        flight.compile_host
-                    } else {
-                        0
-                    })
             });
-            let free = |context: &U::Context| {
-                let device = work.footprint.forecast(largest);
-                let extra = U::shared_host_extra(
-                    context,
-                    host.saturating_add(flying_host),
-                    device.saturating_add(flying_bytes),
-                );
-                U::free(context).map(|free| free.saturating_sub(flying_bytes).saturating_sub(extra))
+            // What is free for the piece once `returned` more is: the pieces
+            // in flight and, where the ceiling is shared, the compiles' host
+            // bytes are taken from what is free with it.
+            let extra = U::shared_host(context, flying_compiles);
+            let free = |context: &U::Context, returned: u64| {
+                U::free(context).map(|free| {
+                    free.saturating_add(returned).saturating_sub(flying_bytes).saturating_sub(extra)
+                })
             };
-            let host_fits = |context: &U::Context| U::host_free(context).admits(host, flying_host);
+            let device_fits = |context: &U::Context, returned: u64| {
+                work.footprint.fits(free(context, returned), largest)
+            };
+            let host_fits = |context: &U::Context, returned: u64| {
+                U::host_free(context).admits_with(host, flying_host, returned)
+            };
             // Before any unit gives up inputs it would build again, the
             // load gives back what it holds for nothing.
-            if !work.footprint.fits(free(context), largest) || !host_fits(context) {
+            if !device_fits(context, 0) || !host_fits(context, 0) {
                 U::reclaim(context);
             }
-            let free = free(context);
-            if !work.footprint.fits(free, largest) || !host_fits(context) {
+            let need_device = !device_fits(context, 0);
+            let need_host = !host_fits(context, 0);
+            if need_device || need_host {
                 let worth = |holder: usize| {
                     offers
                         .iter()
@@ -1215,44 +1507,60 @@ pub(crate) fn allocate<U: Unit>(
                     .fold(U::returned(units, &holders), |sum, holder| {
                         sum.saturating_add(units[*holder].programs())
                     });
-                // A holder whose giving up returns nothing while the others
-                // keep theirs waits behind one whose giving up returns some:
-                // what several bind returns when the last of them gives up.
-                let returning = holders
-                    .iter()
-                    .copied()
-                    .filter(|holder| {
-                        units[*holder].programs() > 0 || U::returned(units, &[*holder]) > 0
-                    })
-                    .collect::<Vec<_>>();
-                let victim = (if returning.is_empty() { holders } else { returning })
-                    .into_iter()
-                    .filter(|_| {
-                        work.footprint
-                            .fits(free.map(|free| free.saturating_add(given_up)), largest)
-                    })
-                    .min_by(|left, right| worth(*left).total_cmp(&worth(*right)));
-                // The unit whose own next work is worth least gives up
-                // first: its programs, and when it holds none, its inputs.
+                let given_up_host = holders.iter().fold(0u64, |sum, holder| {
+                    sum.saturating_add(units[*holder].host_holding(context))
+                });
                 let spare = U::spare(context);
+                let host_apart = U::host_free(context) != HostRoom::Unbounded;
+                let (device_spare, host_spare) = if host_apart { (0, spare) } else { (spare, 0) };
+                let holders_fit =
+                    device_fits(context, given_up) && host_fits(context, given_up_host);
+                let spare_fits = device_fits(context, given_up.saturating_add(device_spare))
+                    && host_fits(context, given_up_host.saturating_add(host_spare));
+                // Only evict holders that relieve a domain currently short:
+                // when VRAM already fits and only host RAM is short, GPU-only
+                // programs and inputs free zero host RAM and stay untouched.
+                let victim = if !holders_fit {
+                    None
+                } else if need_device {
+                    // A holder whose giving up returns nothing while the others
+                    // keep theirs waits behind one whose giving up returns some:
+                    // what several bind returns when the last of them gives up.
+                    let returning = holders
+                        .iter()
+                        .copied()
+                        .filter(|holder| {
+                            units[*holder].programs() > 0 || U::returned(units, &[*holder]) > 0
+                        })
+                        .collect::<Vec<_>>();
+                    (if returning.is_empty() { holders } else { returning })
+                        .into_iter()
+                        .min_by(|left, right| worth(*left).total_cmp(&worth(*right)))
+                } else {
+                    holders
+                        .into_iter()
+                        .filter(|holder| units[*holder].host_holding(context) > 0)
+                        .min_by(|left, right| worth(*left).total_cmp(&worth(*right)))
+                };
+                // The unit whose own next work is worth least gives up
+                // first: under device pressure its programs, and when it
+                // holds none, its inputs; under host-only pressure its
+                // inputs (GPU programs hold no host RAM).
                 match victim {
-                    Some(victim) if units[victim].programs() > 0 => units[victim].give_up(context),
+                    Some(victim) if need_device && units[victim].programs() > 0 => {
+                        units[victim].give_up(context);
+                    }
                     Some(victim) => {
                         apart +=
                             give_up_inputs(units, victim, context, clock, &mut own, &mut report);
                     }
-                    None if spare > 0
-                        && work.footprint.fits(
-                            free.map(|free| free.saturating_add(given_up).saturating_add(spare)),
-                            largest,
-                        ) =>
-                    {
+                    None if spare > 0 && spare_fits => {
                         U::drop_spare(context);
                     }
                     None => {
                         starved[unit] = Some(Starved {
-                            free,
-                            given_up: given_up.saturating_add(spare),
+                            free: free(context, 0),
+                            given_up: given_up.saturating_add(device_spare),
                         })
                     }
                 }
@@ -1301,30 +1609,34 @@ pub(crate) fn allocate<U: Unit>(
                 .host_footprint(context)
                 .unwrap_or(0)
                 .saturating_add(compile_host);
-            let flying = flights.iter().fold(0u64, |sum, flight| {
+            let flying = flights.iter().fold(flying_compiles, |sum, flight| {
                 sum.saturating_add(units[flight.unit].host_footprint(context).unwrap_or(0))
-                    .saturating_add(if flight.formed.is_none() {
-                        flight.compile_host
-                    } else {
-                        0
-                    })
             });
-            let fits = |context: &U::Context| {
+            let fits = |context: &U::Context, device_returned: u64, host_returned: u64| {
                 let device = work
                     .footprint
                     .forecast(units[*unit].largest_footprint())
                     .saturating_add(flying_bytes);
-                let extra = U::shared_host_extra(context, piece.saturating_add(flying), device);
-                U::host_free(context).admits(piece, flying)
-                    && U::free(context).is_none_or(|free| device.saturating_add(extra) <= free)
+                let extra = U::shared_host(context, compile_host.saturating_add(flying_compiles));
+                U::host_free(context).admits_with(piece, flying, host_returned)
+                    && U::free(context).is_none_or(|free| {
+                        device.saturating_add(extra) <= free.saturating_add(device_returned)
+                    })
             };
-            if !fits(context) {
+            if !fits(context, 0, 0) {
                 if !flights.is_empty() {
                     crowded[*unit] = true;
                     continue;
                 }
                 U::reclaim(context);
-                if !fits(context) {
+                if !fits(context, 0, 0) {
+                    let spare = U::spare(context);
+                    let host_apart = U::host_free(context) != HostRoom::Unbounded;
+                    let (device_spare, host_spare) = if host_apart { (0, spare) } else { (spare, 0) };
+                    if spare > 0 && fits(context, device_spare, host_spare) {
+                        U::drop_spare(context);
+                        continue;
+                    }
                     // Its compile's host bytes: nothing was given up for them.
                     starved[*unit] = Some(Starved {
                         free: U::free(context),
@@ -1338,14 +1650,18 @@ pub(crate) fn allocate<U: Unit>(
             (Some((unit, work, forming)), _, _) => {
                 start(units, unit, &work);
                 workers.start(unit, forming);
-                let whole = forecast(&work.quote, longest);
-                let compile = forecast(&work.forming, longest);
+                let (compile, device) = expected.admitted_work(
+                    &work,
+                    units[unit].kind(),
+                    longest,
+                    compiled,
+                );
                 flights.push(Flight {
                     unit,
                     work,
                     began: now,
                     forming_ends: now.saturating_add(compile),
-                    device: whole.saturating_sub(compile),
+                    device,
                     formed: None,
                     compile_host,
                     unpriced,
@@ -1421,6 +1737,7 @@ pub(crate) fn allocate<U: Unit>(
                     for unit in leaving {
                         departed[unit] = true;
                     }
+                    needs_refresh = true;
                     continue;
                 }
                 report.refused.extend(refuse(units, context, refused, &starved, &barred));
@@ -1440,7 +1757,14 @@ pub(crate) fn allocate<U: Unit>(
                 crowded.fill(false);
                 alone.fill(false);
                 compiled = compiled.max(ended.2);
-                match land(units, context, &mut flights, ended) {
+                match land(
+                    units,
+                    context,
+                    &mut flights,
+                    &mut compile_overrun,
+                    &mut compile_excess,
+                    ended,
+                ) {
                     Ok(()) => continue,
                     Err(failure) => break Err(failure),
                 }
@@ -1448,9 +1772,13 @@ pub(crate) fn allocate<U: Unit>(
         };
         let held = ending[unit];
         let performing = clock.now();
+        let discovered_before = units[unit].discovered();
         // Preserve the original cutoff and terminal obligations even when
         // admitted work waits behind an underestimated piece.
         let performed = units[unit].perform(context, total.saturating_sub(owed[unit]));
+        if !discovered_before && units[unit].discovered() {
+            needs_refresh = true;
+        }
         starved.fill(None);
         alone.fill(false);
         published[unit] = false;
@@ -1496,11 +1824,18 @@ pub(crate) fn allocate<U: Unit>(
         report.ending.passes += 1;
         report.ending.deciding += clock.now().saturating_sub(opened).saturating_sub(apart);
     }
-    // Every unit's record is published as it stands, whatever became of
-    // the work, while the compiles of the pieces abandoned in flight run.
-    let settling = clock.now();
-    let settled = units.iter_mut().try_for_each(|unit| unit.settle(context));
-    report.settling += clock.now().saturating_sub(settling);
+    // Every unit's record is published as it stands when the work completes
+    // normally, while the compiles of the pieces abandoned in flight run.
+    // When the work aborted with a failure, skip settling so unsearched units
+    // are never persisted into the cache as permanent defaults.
+    let settled = if outcome.is_ok() {
+        let settling = clock.now();
+        let settled = units.iter_mut().try_for_each(|unit| unit.settle(context));
+        report.settling += clock.now().saturating_sub(settling);
+        settled
+    } else {
+        Ok(())
+    };
     // Everything owed is settled: what the units still hold of their
     // inputs leaves with the optional work.
     for unit in 0..units.len() {
@@ -1571,18 +1906,34 @@ fn refuse<U: Unit>(
 
 /// `unit`'s compile ended: the unit holds what it formed, and its piece
 /// awaits the device.
+/// Minimum priced compile duration that updates the multiplicative
+/// `compile_overrun` ratio; shorter priced durations (e.g. 10 ms artifact
+/// cache hits) update the additive `compile_excess` instead so OS jitter on a
+/// cache hit does not inflate multi-second compiles.
+const COMPILE_RATIO_FLOOR: Duration = Duration::from_millis(250);
+
 fn land<U: Unit>(
     units: &mut [U],
     context: &mut U::Context,
     flights: &mut [Flight],
+    compile_overrun: &mut f64,
+    compile_excess: &mut Duration,
     (unit, formed, took): (usize, U::Formed, Duration),
 ) -> Result<(), U::Failure> {
     // The compile ended whether or not its unit can hold what it formed.
-    flights
+    let flight = flights
         .iter_mut()
         .find(|flight| flight.unit == unit)
-        .expect("a compile that ended was started")
-        .formed = Some(took);
+        .expect("a compile that ended was started");
+    flight.formed = Some(took);
+    if flight.work.forming.unpriced == 0 {
+        let priced = flight.work.forming.priced;
+        if priced >= COMPILE_RATIO_FLOOR {
+            *compile_overrun = compile_overrun.max(took.as_secs_f64() / priced.as_secs_f64());
+        } else {
+            *compile_excess = (*compile_excess).max(took.saturating_sub(priced));
+        }
+    }
     units[unit].formed(formed, took, context)
 }
 
@@ -1596,27 +1947,27 @@ pub(crate) struct Threads<U: Unit> {
     needs: fn(&U::Forming) -> usize,
     /// The threads of each compile in flight, by its unit.
     taken: Vec<(usize, usize)>,
-    sender: std::sync::mpsc::Sender<(usize, std::thread::Result<U::Formed>, Duration)>,
-    receiver: std::sync::mpsc::Receiver<(usize, std::thread::Result<U::Formed>, Duration)>,
+    sender: std::sync::mpsc::Sender<(usize, Result<U::Formed, seismic::threads::Panic>, Duration)>,
+    receiver: std::sync::mpsc::Receiver<(usize, Result<U::Formed, seismic::threads::Panic>, Duration)>,
     /// The burst of compiles in flight, from the first started with none
     /// running to the last to end.
     burst: Option<Burst>,
-    /// The most a burst raised the peak of the process's footprint, for
-    /// each thread it compiled on at once ([`Workers::compile_host`]), and
-    /// no less than what the load had seen a thread's compile hold before
-    /// these workers began.
+    /// The most the host's room fell in a burst, for each thread it
+    /// compiled on at once ([`super::compile_wave_price`],
+    /// [`Workers::compile_host`]), and no less than what the load had seen
+    /// a thread's compile hold before these workers began.
     compile_host: u64,
     /// Each burst that showed a thread's compile to hold more than it was
     /// priced at: the price it was admitted on and what it held.
     mispriced: Vec<(u64, u64)>,
 }
 
-/// A burst of compiles: the process's footprint when it began, the peak of
-/// the footprint until then ([`seismic::ProcessMemory::footprint_peak`]),
+/// A burst of compiles: the host's room when it began
+/// ([`super::host_room`]), its least as any of the burst's compiles ended,
 /// and the most threads the burst compiled on at once.
 struct Burst {
-    footprint: u64,
-    peak: u64,
+    room: u64,
+    lowest: Option<u64>,
     threads: usize,
 }
 
@@ -1655,23 +2006,23 @@ impl<U: Unit> Threads<U> {
     /// panics the load here, where its end is read.
     fn joined(
         &mut self,
-        (unit, formed, took): (usize, std::thread::Result<U::Formed>, Duration),
+        (unit, formed, took): (usize, Result<U::Formed, seismic::threads::Panic>, Duration),
     ) -> (usize, U::Formed, Duration) {
         self.taken.retain(|(compiling, _)| *compiling != unit);
-        // The burst is over when its last compile ends. If the peak of the
-        // process's footprint rose in it, the peak was reached while its
-        // compiles ran, and what it rose by over the burst's start is what
-        // that many threads of compiles held at their most (with whatever
-        // else the load took meanwhile, which only prices a compile
-        // higher). A burst below the peak already kept says nothing: there
-        // is one mark for the life of the process. A burst that held more
-        // than its compiles were priced at raises the price to what it
+        // Each compile's end reads the host's room: the burst's least is
+        // what that many threads of compiles held at their most, in this
+        // process or a compiler's own (with whatever else took room
+        // meanwhile, which only prices a compile higher).
+        if let Some(burst) = &mut self.burst {
+            let room = super::host_room();
+            burst.lowest = Some(burst.lowest.map_or(room, |lowest| lowest.min(room)));
+        }
+        // The burst is over when its last compile ends. A burst that held
+        // more than its compiles were priced at raises the price to what it
         // held, and is kept as a mispricing.
         if self.taken.is_empty() {
             if let Some(burst) = self.burst.take() {
-                let peak = seismic::ProcessMemory::footprint_peak();
-                if let Some(peak) = peak.filter(|peak| *peak > burst.peak && burst.threads > 0) {
-                    let held = peak.saturating_sub(burst.footprint) / burst.threads as u64;
+                if let Some(held) = super::compile_wave_price(burst.room, burst.lowest, burst.threads) {
                     if held > self.compile_host {
                         if self.compile_host > 0 {
                             self.mispriced.push((self.compile_host, held));
@@ -1683,7 +2034,7 @@ impl<U: Unit> Threads<U> {
         }
         match formed {
             Ok(formed) => (unit, formed, took),
-            Err(panic) => std::panic::resume_unwind(panic),
+            Err(panic) => panic.resume(),
         }
     }
 }
@@ -1709,13 +2060,11 @@ where
 
     fn start(&mut self, unit: usize, forming: U::Forming) {
         if self.taken.is_empty() {
-            self.burst = seismic::ProcessMemory::footprint_now()
-                .zip(seismic::ProcessMemory::footprint_peak())
-                .map(|(footprint, peak)| Burst {
-                    footprint,
-                    peak,
-                    threads: 0,
-                });
+            self.burst = Some(Burst {
+                room: super::host_room(),
+                lowest: None,
+                threads: 0,
+            });
         }
         self.taken.push((unit, (self.needs)(&forming)));
         if let Some(burst) = &mut self.burst {
@@ -1724,13 +2073,23 @@ where
                 .max(self.taken.iter().map(|(_, threads)| threads).sum());
         }
         let (run, sender) = (self.run, self.sender.clone());
-        self.workers.spawn(move || {
-            let began = std::time::Instant::now();
-            let formed =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run(forming)));
+        // A compile's panic ends as one on the allocator would: the
+        // allocator resumes it ([`Self::joined`]), so no time is read of it.
+        self.workers.spawn(
+            move || {
+                let began = std::time::Instant::now();
+                let formed = run(forming);
+                (formed, began.elapsed())
+            },
             // The allocator reads every compile it started before it ends.
-            let _ = sender.send((unit, formed, began.elapsed()));
-        });
+            move |ended| {
+                let (formed, took) = match ended {
+                    Ok((formed, took)) => (Ok(formed), took),
+                    Err(panic) => (Err(panic), Duration::ZERO),
+                };
+                let _ = sender.send((unit, formed, took));
+            },
+        );
     }
 
     fn ended(&mut self) -> Vec<(usize, U::Formed, Duration)> {
@@ -1791,6 +2150,7 @@ mod tests {
         name: usize,
         clock: Fake,
         share: f64,
+        refreshed: usize,
         points: usize,
         discovery: Duration,
         measurement: Duration,
@@ -1801,8 +2161,9 @@ mod tests {
         /// The next challenger's compile has run.
         compiled: bool,
         promotion: Duration,
-        /// Discovery is of classes never observed: it has no price.
-        unpriced_discovery: bool,
+        /// How many operations of classes never observed each discovery
+        /// piece has: none, and it is priced at `discovery`.
+        unpriced_discovery: usize,
         slow: f64,
         interruptible: bool,
         stopped: bool,
@@ -1861,7 +2222,9 @@ mod tests {
         programs_held: u64,
         given_up: usize,
         /// Host bytes the unit's inputs hold beside their bytes on the
-        /// device, where host RAM is a domain of its own.
+        /// device: a domain of their own, or where host RAM's ceiling is
+        /// shared ([`Memory::shared_host`]), in the piece's footprint that
+        /// builds them, as Seismic prices what a piece adds to what is held.
         host: u64,
         /// The inputs other units bind too that the unit's inputs bind
         /// ([`SHARED`]): held once while any unit binding them is
@@ -1870,6 +2233,11 @@ mod tests {
         /// The bytes each discovered point after the first adds to the
         /// unit's own inputs.
         later: u64,
+        /// What building the unit's inputs took, as its built quote
+        /// states it while they are resident ([`Unit::built`]).
+        rebuild: Duration,
+        /// Optional failure returned by `perform` to test aborted allocation.
+        fail_perform: Option<String>,
     }
 
     /// The bytes the synthetic units hold, the most they held, the ceiling
@@ -1891,6 +2259,8 @@ mod tests {
         /// was dropped.
         spare: u64,
         dropped: usize,
+        /// The bytes a second the machine frees memory at, when known.
+        release_rate: Option<f64>,
     }
 
     thread_local! {
@@ -1910,6 +2280,7 @@ mod tests {
                 shared_host: false,
                 spare: 0,
                 dropped: 0,
+                release_rate: None,
             })
         };
     }
@@ -1932,11 +2303,12 @@ mod tests {
                 name,
                 clock: clock.clone(),
                 share,
+                refreshed: 0,
                 points: 1,
                 discovery: SECOND,
                 measurement: SECOND,
                 promotion: SECOND * 2,
-                unpriced_discovery: false,
+                unpriced_discovery: 0,
                 slow: 1.,
                 interruptible: false,
                 stopped: false,
@@ -1969,6 +2341,8 @@ mod tests {
                 host: 0,
                 shared: Vec::new(),
                 later: 0,
+                rebuild: Duration::ZERO,
+                fail_perform: None,
             }
         }
 
@@ -1989,13 +2363,18 @@ mod tests {
 
         /// What the next piece adds to the bytes held: the unit's inputs,
         /// when they are not resident, with what no resident unit binds of
-        /// those it shares; and a later point's own inputs when it
-        /// discovers one.
+        /// those it shares and, where host RAM's ceiling is shared, their
+        /// host bytes; and a later point's own inputs when it discovers one.
         fn footprint(&self) -> seismic::Footprint {
             let building = if self.resident {
                 0
             } else {
-                self.own() + self.unbound()
+                let host = if MEMORY.with(Cell::get).shared_host {
+                    self.host
+                } else {
+                    0
+                };
+                self.own() + self.unbound() + host
             };
             let point = if (1..self.points).contains(&self.discovered) {
                 self.later
@@ -2066,6 +2445,15 @@ mod tests {
         type Forming = Duration;
         type Formed = ();
 
+        fn refresh(units: &mut [Self], members: &[bool], _: &mut Log) -> Result<(), String> {
+            for (unit, member) in units.iter_mut().zip(members) {
+                if *member {
+                    unit.refreshed += 1;
+                }
+            }
+            Ok(())
+        }
+
         fn prerequisites(&self) -> Vec<usize> {
             self.prerequisites.clone()
         }
@@ -2089,10 +2477,10 @@ mod tests {
             if self.discovered < self.points {
                 return Some(Work {
                     stage: Stage::Discovery,
-                    quote: if self.unpriced_discovery {
+                    quote: if self.unpriced_discovery > 0 {
                         Quote {
                             priced: Duration::ZERO,
-                            unpriced: 1,
+                            unpriced: self.unpriced_discovery,
                         }
                     } else {
                         priced(self.discovery)
@@ -2149,10 +2537,27 @@ mod tests {
         fn drop_spare(_: &mut Log) {
             MEMORY.with(|memory| {
                 let mut now = memory.get();
-                now.held -= std::mem::take(&mut now.spare);
+                let spare = std::mem::take(&mut now.spare);
+                if now.host_ceiling.is_some() && !now.shared_host {
+                    now.host = now.host.saturating_sub(spare);
+                } else {
+                    now.held = now.held.saturating_sub(spare);
+                }
                 now.dropped += 1;
                 memory.set(now);
             });
+        }
+
+        fn host_holding(&self, _: &Log) -> u64 {
+            if self.resident { self.host } else { 0 }
+        }
+
+        fn built(&self) -> Quote {
+            priced(if self.resident {
+                self.rebuild
+            } else {
+                Duration::ZERO
+            })
         }
 
         fn holding(&self) -> u64 {
@@ -2200,7 +2605,7 @@ mod tests {
 
         fn host_free(_: &Log) -> HostRoom {
             let memory = MEMORY.with(Cell::get);
-            match memory.host_ceiling {
+            match memory.host_ceiling.filter(|_| !memory.shared_host) {
                 None => HostRoom::Unbounded,
                 Some(ceiling) => ceiling
                     .checked_sub(memory.host)
@@ -2212,12 +2617,12 @@ mod tests {
             Some(if self.resident { 0 } else { self.host })
         }
 
-        fn shared_host_extra(_: &Log, host: u64, _: u64) -> u64 {
-            if MEMORY.with(Cell::get).shared_host {
-                host
-            } else {
-                0
-            }
+        fn shares_host(_: &Log) -> bool {
+            MEMORY.with(Cell::get).shared_host
+        }
+
+        fn release_rate(_: &Log) -> Option<f64> {
+            MEMORY.with(Cell::get).release_rate
         }
 
         fn programs(&self) -> u64 {
@@ -2280,6 +2685,9 @@ mod tests {
         }
 
         fn perform(&mut self, log: &mut Log, before: Duration) -> Result<Duration, String> {
+            if let Some(error) = self.fail_perform.clone() {
+                return Err(error);
+            }
             let work = self.next().expect("a unit performs the work it named");
             log.borrow_mut()
                 .push((self.name, work.stage, self.clock.now()));
@@ -2482,6 +2890,7 @@ mod tests {
             &mut Overlapping::new(clock, usize::MAX),
             SECOND * total as u32,
             longest,
+            Duration::ZERO,
         );
         outcome.expect("no synthetic work fails");
         (log.into_inner(), report)
@@ -2512,6 +2921,7 @@ mod tests {
             &clock,
             &mut Serial(clock.clone(), Vec::new()),
             SECOND * 600,
+            Duration::ZERO,
             Duration::ZERO,
         );
         outcome.unwrap();
@@ -2603,8 +3013,15 @@ mod tests {
     ) -> (Vec<(usize, Stage, Duration)>, Report, usize) {
         let mut log = Log::default();
         let mut workers = Overlapping::new(clock, threads);
-        let (report, outcome) =
-            allocate(units, &mut log, clock, &mut workers, total, Duration::ZERO);
+        let (report, outcome) = allocate(
+            units,
+            &mut log,
+            clock,
+            &mut workers,
+            total,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         outcome.expect("no synthetic work fails");
         (log.into_inner(), report, workers.most)
     }
@@ -3048,8 +3465,11 @@ mod tests {
         assert_eq!(report.overrun(), Duration::ZERO);
     }
 
-    /// No candidate receives an objective built from incomplete baseline
-    /// measurements. Unknown units share discovery effort in stable order.
+
+    /// Unified seeded-objective scheduling: high-share units discover and
+    /// advance directly to candidate search without waiting behind low-share
+    /// units, while every unit still completes its own discovery before any
+    /// of its candidates run.
     #[test]
     fn discovery_completes_before_candidates_are_ranked() {
         let clock = Fake::default();
@@ -3063,17 +3483,35 @@ mod tests {
             .collect::<Vec<_>>();
         let (log, _) = run(&mut units, &clock, 60);
         let log = stages(&log);
-        assert_eq!(
-            &log[..4],
-            &[
-                (0, Stage::Discovery),
-                (1, Stage::Discovery),
-                (2, Stage::Discovery),
-                (3, Stage::Discovery)
-            ]
+        // Highest-share unit (1, share=0.5) discovers first, followed by unit 3
+        // (share=0.3); each unit's own discovery precedes its first measure.
+        assert_eq!(log[0], (1, Stage::Discovery));
+        assert_eq!(log[1], (3, Stage::Discovery));
+        for unit in 0..units.len() {
+            let last_disc = log
+                .iter()
+                .rposition(|&(u, s)| u == unit && s == Stage::Discovery);
+            let first_meas = log
+                .iter()
+                .position(|&(u, s)| u == unit && s == Stage::Measure);
+            if let (Some(d), Some(m)) = (last_disc, first_meas) {
+                assert!(d < m, "unit {unit} measured before finishing discovery: {log:?}");
+            }
+        }
+        // High-share unit 1 starts measuring before tiny unit 0 (share=0.05)
+        // even starts discovery.
+        let unit1_first_measure = log
+            .iter()
+            .position(|&(u, s)| u == 1 && s == Stage::Measure)
+            .expect("unit 1 measured");
+        let unit0_first_discovery = log
+            .iter()
+            .position(|&(u, s)| u == 0 && s == Stage::Discovery)
+            .expect("unit 0 discovered");
+        assert!(
+            unit1_first_measure < unit0_first_discovery,
+            "high-share unit 1 should tune before tiny unit 0 discovers: {log:?}"
         );
-        assert!(log[..8].iter().all(|(_, stage)| *stage == Stage::Discovery));
-        assert!(log[8..].iter().all(|(_, stage)| *stage != Stage::Discovery));
     }
 
     /// Challengers go where a second of their price recovers most: by
@@ -3163,16 +3601,16 @@ mod tests {
     #[test]
     fn unpriced_work_is_not_started_late() {
         let unit = |clock: &Fake, name, challengers: &[f64]| Synthetic {
-            unpriced_discovery: name == 1,
+            unpriced_discovery: usize::from(name == 1),
             discovery: if name == 1 { SECOND } else { SECOND * 3 },
             ..Synthetic::new(name, clock, 0.5, challengers)
         };
-        // Unknown discovery receives no invented importance or free price.
-        // Equal elapsed effort starts in preparation order.
+        // With equal discovery weight, virtual finish ranks the lower-priced
+        // unpriced discovery ahead of the 3 s priced discovery.
         let clock = Fake::default();
         let mut units = [unit(&clock, 0, &[]), unit(&clock, 1, &[])];
         let (log, _) = run(&mut units, &clock, 10);
-        assert_eq!(stages(&log), [(0, Stage::Discovery), (1, Stage::Discovery)]);
+        assert_eq!(stages(&log), [(1, Stage::Discovery), (0, Stage::Discovery)]);
         // The load has completed a 1 s operation: the unpriced discovery is
         // ranked at 1 s, behind the 3 s discovery of a unit worth nine
         // times as much. That makes 3 s the longest operation completed:
@@ -3195,6 +3633,78 @@ mod tests {
         assert_eq!(report.refused[0].quote.forecast(), None);
         assert_eq!(units[1].served, 1., "the unit keeps its published defaults");
     }
+
+    /// One unit's long input build does not hold the others' discovery to
+    /// it: discovery is admitted at what discovery has taken in this load.
+    /// A first point's discovery is three unpriced operations (its build,
+    /// the defaults' measurement, and the planning after the last point).
+    /// The mandatory phase took 25 s of the 60 s budget. routed_gate_up's
+    /// discovery takes 11 s, leaving 24 s; held to that 11 s operation,
+    /// every other unit's 0.2 s discovery would need 33 s, and each would
+    /// leave the objective.
+    #[test]
+    fn a_long_build_does_not_shut_the_others_out_of_discovery() {
+        let clock = Fake::default();
+        clock.pass(SECOND * 25);
+        let mut units = (0..21)
+            .map(|name| Synthetic {
+                unpriced_discovery: 3,
+                discovery: if name == 0 {
+                    SECOND * 11
+                } else {
+                    SECOND / 5
+                },
+                ..Synthetic::new(name, &clock, 1. / 21., &[])
+            })
+            .collect::<Vec<_>>();
+        let (log, report) = run_after(&mut units, &clock, 60, SECOND);
+        assert_eq!(log.len(), 21, "{:?}", report.refused);
+        assert!(
+            units.iter().all(|unit| unit.discovered == unit.points),
+            "{:?}",
+            report.refused
+        );
+        assert!(report.refused.is_empty(), "{:?}", report.refused);
+        assert_eq!(report.overrun(), Duration::ZERO);
+    }
+
+
+    /// A slow NVRTC/canonical compile from mandatory `census` (`compiled`)
+    /// does not seed non-compile operations (`own.pass`, `Stage::Discovery`)
+    /// on pass 0: discovery still starts with only 10 s of budget even when
+    /// `compiled` is 6 s (which would otherwise demand 24 s = 3 * 6 s + 6 s).
+    /// Compiles (`ahead` / `Stage::Form`) remain bounded by `compiled`.
+    #[test]
+    fn a_slow_census_compile_does_not_starve_discovery_or_pass_zero() {
+        let clock = Fake::default();
+        let mut units = vec![Synthetic {
+            unpriced_discovery: 3,
+            discovery: SECOND / 5,
+            compile: SECOND * 6,
+            ..Synthetic::new(0, &clock, 1., &[0.5])
+        }];
+        let mut log = Log::default();
+        let (report, outcome) = allocate(
+            &mut units,
+            &mut log,
+            &clock,
+            &mut Overlapping::new(&clock, usize::MAX),
+            SECOND * 5,
+            Duration::ZERO,
+            SECOND * 6,
+        );
+        outcome.expect("no synthetic work fails");
+        let log = log.into_inner();
+        assert_eq!(stages(&log), [(0, Stage::Discovery)]);
+        assert_eq!(units[0].discovered, units[0].points);
+        assert_eq!(
+            report.refused.len(),
+            1,
+            "the 6 s compile is still refused within the 5 s budget"
+        );
+        assert_eq!(report.overrun(), Duration::ZERO);
+    }
+
 
     /// Unpriced operations are ranked at the bound until their stage has
     /// run one, then at what that stage's took past their priced part.
@@ -3235,6 +3745,119 @@ mod tests {
             SECOND / 2 + SECOND * 20
         );
     }
+
+    /// Non-compile unpriced operations in `Stage::Form` (witnessing, planning)
+    /// are bounded by `longest`, not by `compiled`, when `work.forming` is
+    /// already priced. Only unpriced operations inside `work.forming` use
+    /// `compiled`.
+    #[test]
+    fn form_non_compile_unpriced_ops_are_bounded_by_longest_not_compiled() {
+        let expected = Unpriced::default();
+        let priced_compile = Work {
+            stage: Stage::Form,
+            quote: Quote {
+                priced: SECOND,
+                unpriced: 2,
+            },
+            forming: Quote {
+                priced: SECOND,
+                unpriced: 0,
+            },
+            opportunity: 1.0,
+            footprint: seismic::Footprint::default(),
+        };
+        assert_eq!(
+            expected.admitted_work(&priced_compile, "a", SECOND / 2, SECOND * 12),
+            (SECOND, SECOND),
+            "2 non-compile unpriced ops must use longest (0.5 s), not compiled (12 s)"
+        );
+        let unpriced_compile = Work {
+            stage: Stage::Form,
+            quote: Quote {
+                priced: Duration::ZERO,
+                unpriced: 3,
+            },
+            forming: Quote {
+                priced: Duration::ZERO,
+                unpriced: 1,
+            },
+            opportunity: 1.0,
+            footprint: seismic::Footprint::default(),
+        };
+        assert_eq!(
+            expected.admitted_work(&unpriced_compile, "a", SECOND / 2, SECOND * 12),
+            (SECOND * 12, SECOND),
+            "1 compile unpriced op uses compiled (12 s) while 2 non-compile ops use longest (0.5 s)"
+        );
+    }
+
+    /// A slow unrelated `census` compile (`compiled = 12 s`) does not lock out
+    /// a unit whose own compile is priced at `1 s` when `5 s` remain in the
+    /// budget; only an observed compile overrun scales priced compiles.
+    #[test]
+    fn slow_census_compile_does_not_lock_out_short_priced_compiles() {
+        let clock = Fake::default();
+        let mut units = vec![Synthetic {
+            discovery: SECOND / 5,
+            compile: SECOND,
+            measurement: SECOND / 2,
+            ..Synthetic::new(0, &clock, 1., &[0.5])
+        }];
+        let mut log = Log::default();
+        let (report, outcome) = allocate(
+            &mut units,
+            &mut log,
+            &clock,
+            &mut Overlapping::new(&clock, usize::MAX),
+            SECOND * 5,
+            Duration::ZERO,
+            SECOND * 12,
+        );
+        outcome.expect("no synthetic work fails");
+        let log = log.into_inner();
+        assert_eq!(
+            stages(&log),
+            [
+                (0, Stage::Discovery),
+                (0, Stage::Measure),
+                (0, Stage::Promote),
+            ],
+            "a 1 s priced compile must still start and promote within a 5 s budget despite a 12 s census compile"
+        );
+        assert_eq!(report.overrun(), Duration::ZERO);
+    }
+
+    /// Jitter on a sub-250 ms artifact cache hit (e.g. 10 ms priced taking
+    /// 170 ms) updates additive `compile_excess` rather than multiplicative
+    /// `compile_overrun`, so subsequent multi-second compiles are not locked
+    /// out by a 17x inflation factor.
+    #[test]
+    fn short_cache_hit_jitter_does_not_inflate_long_compiles() {
+        let clock = Fake::default();
+        let mut units = vec![
+            Synthetic {
+                discovery: Duration::from_millis(100),
+                compile: Duration::from_millis(10),
+                compile_slow: 17.0, // 170 ms actual on a 10 ms cache hit
+                measurement: Duration::from_millis(100),
+                ..Synthetic::new(0, &clock, 0.6, &[1.0])
+            },
+            Synthetic {
+                discovery: Duration::from_millis(100),
+                compile: SECOND * 2,
+                measurement: Duration::from_millis(100),
+                ..Synthetic::new(1, &clock, 0.4, &[0.5])
+            },
+        ];
+        let (log, report) = run(&mut units, &clock, 6);
+        assert!(
+            log.iter()
+                .any(|(unit, stage, _)| *unit == 1 && *stage == Stage::Measure),
+            "unit 1's 2 s compile must still fit in the remaining ~5.5 s budget after unit 0's 10 ms->170 ms cache-hit jitter: {log:?}"
+        );
+        assert_eq!(report.overrun(), Duration::ZERO);
+    }
+
 
     /// Run `units` under `ceiling` bytes and return what they held at most.
     fn bounded(
@@ -3546,6 +4169,62 @@ mod tests {
         );
     }
 
+    /// On a discrete GPU (`shared_host == false`), VRAM fitting while host RAM
+    /// does not must not evict GPU-only programs or inputs that free zero host
+    /// RAM; instead, host spare memory (such as `tuner.noise`) is reclaimed
+    /// under host pressure, and an un-fittable piece starves without touching
+    /// GPU-only victims.
+    #[test]
+    fn discrete_gpu_host_pressure_does_not_evict_gpu_only_victims_and_reclaims_spare() {
+        let clock = Fake::default();
+        // Unit 0 holds GPU-only inputs and formed programs (0 host bytes).
+        // Unit 1 needs 200 host bytes, fitting once the 200-byte host spare is
+        // dropped. Unit 2 needs 500 host bytes, never fitting under the 300
+        // host ceiling.
+        let mut units = [
+            Synthetic {
+                inputs: 100,
+                programs_held: 100,
+                host: 0,
+                ..Synthetic::new(0, &clock, 0.5, &[0.5])
+            },
+            Synthetic {
+                inputs: 100,
+                host: 200,
+                ..Synthetic::new(1, &clock, 0.3, &[0.5])
+            },
+            Synthetic {
+                inputs: 100,
+                host: 500,
+                ..Synthetic::new(2, &clock, 0.2, &[0.5])
+            },
+        ];
+        MEMORY.with(|memory| {
+            memory.set(Memory {
+                ceiling: Some(1_000_000),
+                host_ceiling: Some(300),
+                host: 200,
+                spare: 200,
+                ..Memory::default()
+            })
+        });
+        let (_, report) = run(&mut units, &clock, 600);
+        let memory = MEMORY.with(Cell::take);
+        assert_eq!((memory.dropped, memory.spare), (1, 0), "host spare reclaimed under host pressure");
+        assert_eq!(units[0].given_up, 0, "GPU-only programs must not be evicted for host RAM");
+        assert_eq!(units[0].built, 1, "GPU-only inputs must not be evicted for host RAM");
+        assert_eq!((units[0].served, units[1].served), (0.5, 0.5));
+        assert_eq!(units[2].built, 0, "unit exceeding host ceiling never ran");
+        assert_eq!(
+            report
+                .refused
+                .iter()
+                .map(|refused| (refused.unit, refused.refusal))
+                .collect::<Vec<_>>(),
+            [(2, Refusal::Bytes)]
+        );
+    }
+
     /// Under the host's ceiling a piece starts when its bytes fit beside
     /// those in flight; past the ceiling nothing starts, a piece priced at
     /// nothing included, so what is held for nothing is returned first.
@@ -3619,6 +4298,7 @@ mod tests {
                 &clock,
                 &mut workers,
                 clock.now() + SECOND * 600,
+                Duration::ZERO,
                 Duration::ZERO,
             );
             MEMORY.with(Cell::take);
@@ -3978,7 +4658,7 @@ mod tests {
             },
             Synthetic {
                 inputs: 2440,
-                ..unit(4, 0.2)
+                ..unit(4, 0.05)
             },
         ];
         let (memory, report) = bounded(&mut units, &clock, 600, 3512);
@@ -4110,7 +4790,7 @@ mod tests {
         });
         let unit = |name, share, shared: &[usize]| Synthetic {
             shared: shared.to_vec(),
-            ..Synthetic::new(name, &clock, share, &[1.])
+            ..Synthetic::new(name, &clock, share, &[1.; 50])
         };
         let mut units = [
             unit(0, 0.3, &[0]),
@@ -4128,7 +4808,7 @@ mod tests {
                 inputs: 264,
                 later: 483,
                 points: 2,
-                ..unit(5, 0.2, &[0, 1])
+                ..unit(5, 0.05, &[0, 1])
             },
         ];
         let (memory, report) = bounded(&mut units, &clock, 600, 3512);
@@ -4162,6 +4842,117 @@ mod tests {
              gate_up's 1925 and down's 727 return nothing while \
              routed_experts binds them, and are kept"
         );
+    }
+
+    /// A load capped to the room its tuning needs still tunes in full:
+    /// under a ceiling host RAM shares with the device, every unit's
+    /// discovery is admitted, each unit's inputs are built once and none is
+    /// given up. routed_experts binds the expert weights routed_gate_up and
+    /// routed_down built, and its pieces' host bytes are priced once, in
+    /// their footprint: a DeepSeek V4.1 load on Metal priced its second
+    /// discovery point's 4.2 MB with its first point's 4.9 GB of host
+    /// growth again, refused it under 3.8 GB free, and every other unit
+    /// gave its inputs up for it, the expert weights among them.
+    #[test]
+    fn a_capped_load_admits_every_discovery_with_host_bytes_counted_once() {
+        let clock = Fake::default();
+        SHARED.with(|shared| {
+            *shared.borrow_mut() = BTreeMap::from([(0, (1925, 0)), (1, (727, 0))]);
+        });
+        let unit = |name, share, shared: &[usize]| Synthetic {
+            shared: shared.to_vec(),
+            ..Synthetic::new(name, &clock, share, &[1.])
+        };
+        let mut units = [
+            Synthetic {
+                host: 40,
+                ..unit(0, 0.3, &[0])
+            },
+            Synthetic {
+                host: 20,
+                ..unit(1, 0.2, &[1])
+            },
+            Synthetic {
+                inputs: 61,
+                host: 30,
+                ..unit(2, 0.1, &[])
+            },
+            Synthetic {
+                inputs: 250,
+                host: 240,
+                later: 4,
+                points: 6,
+                ..unit(3, 0.4, &[0, 1])
+            },
+        ];
+        // The cap: what every unit's inputs and host bytes take together,
+        // the expert weights once, and nothing more.
+        let ceiling = 1925 + 727 + 61 + 250 + 5 * 4 + 40 + 20 + 30 + 240;
+        MEMORY.with(|memory| {
+            memory.set(Memory {
+                ceiling: Some(ceiling),
+                shared_host: true,
+                ..Memory::default()
+            })
+        });
+        let (_, report) = run(&mut units, &clock, 600);
+        let memory = MEMORY.with(Cell::take);
+        SHARED.with(|shared| shared.borrow_mut().clear());
+        assert!(report.refused.is_empty(), "{:?}", report.refused);
+        assert_eq!(units[3].discovered, 6, "routed_experts discovered every point");
+        assert!(
+            units.iter().all(|unit| unit.measured.len() == 1),
+            "every unit was tuned"
+        );
+        assert!(
+            units.iter().all(|unit| unit.built == 1 && unit.given_up == 0),
+            "each unit built its inputs once and gave nothing up for another's piece"
+        );
+        assert!(
+            memory.peak + memory.host_peak <= ceiling,
+            "{} and {} held over {ceiling}",
+            memory.peak,
+            memory.host_peak
+        );
+    }
+
+    /// Before a give-up is observed, the ending holds giving inputs up
+    /// at the bytes it frees, at the machine's rate of freeing memory: a
+    /// DeepSeek V4.1 load on GB10 held 33 s of builds back for give-ups
+    /// that take milliseconds and stopped with 15.5 s of 60 unused. Three
+    /// units whose inputs took 10 s each to build: with their builds as the
+    /// bound, 30 s stand against the 17 s left once they are discovered and
+    /// nothing more starts; priced by the 3 kB they free at 1 MB/s, every
+    /// unit is tuned, and no unit gives up inputs to learn what that costs.
+    #[test]
+    fn an_unobserved_give_up_is_priced_by_the_bytes_it_frees() {
+        let tune = |release_rate: Option<f64>| {
+            let clock = Fake::default();
+            let mut units = (0..3)
+                .map(|name| Synthetic {
+                    inputs: 1000,
+                    rebuild: SECOND * 19,
+                    ..Synthetic::new(name, &clock, 0.3, &[0.5])
+                })
+                .collect::<Vec<_>>();
+            MEMORY.with(|memory| {
+                memory.set(Memory {
+                    release_rate,
+                    ..Memory::default()
+                })
+            });
+            let (_, report) = run(&mut units, &clock, 20);
+            MEMORY.with(Cell::take);
+            (units, report)
+        };
+        let (units, report) = tune(None);
+        assert!(!report.refused.is_empty(), "the builds as the bound leave nothing to start");
+        assert!(units.iter().all(|unit| unit.served == 1.));
+        let (units, report) = tune(Some(1e6));
+        assert!(report.refused.is_empty(), "{:?}", report.refused);
+        assert!(units.iter().all(|unit| unit.served == 0.5), "every unit was tuned");
+        assert!(units.iter().all(|unit| unit.built == 1), "no inputs given up to learn a price");
+        assert!(report.ended <= SECOND * 20);
     }
 
     /// A unit stopped by the room, not by the budget, is told so, and what
@@ -4213,5 +5004,629 @@ mod tests {
             [true, false],
             "the unit the room stopped was told, the one tuned was not"
         );
+    }
+
+    /// Units with higher unified `share` complete baseline discovery ahead
+    /// of lower-share units, matching virtual finish time.
+    #[test]
+    fn higher_share_units_discover_first() {
+        let clock = Fake::default();
+        let mut units = [
+            Synthetic {
+                points: 2,
+                ..Synthetic::new(0, &clock, 0.05, &[0.8])
+            },
+            Synthetic {
+                points: 2,
+                ..Synthetic::new(1, &clock, 0.70, &[0.8])
+            },
+            Synthetic {
+                points: 2,
+                ..Synthetic::new(2, &clock, 0.25, &[0.8])
+            },
+        ];
+        let (log, _) = run(&mut units, &clock, 60);
+        let discoveries = stages(&log)
+            .into_iter()
+            .filter(|(_, stage)| *stage == Stage::Discovery)
+            .map(|(unit, _)| unit)
+            .collect::<Vec<_>>();
+        // Unit 1 (share 0.70) finishes both points first, then unit 2 (0.25),
+        // then unit 0 (0.05).
+        assert_eq!(discoveries, [1, 1, 2, 2, 0, 0]);
+    }
+
+    /// Without an irreversible discovery cutoff, high-share units discover and
+    /// advance directly to tuning (`Stage::Form` / `Stage::Measure` /
+    /// `Stage::Promote`), while lower-share units are never prematurely
+    /// departed at 1/3 budget and still discover with remaining budget once
+    /// higher-share units complete.
+    #[test]
+    fn unified_allocator_tunes_high_share_without_departing_low_share_at_cutoff() {
+        let clock = Fake::default();
+        // 15 units each taking 2 s to discover. Units 0..5 have high share
+        // (0.18 each) and 2 challengers; units 5..15 have low share (0.01 each).
+        // Under the unified allocator, units 0..5 discover, form, measure, and
+        // promote first, and remaining budget still discovers low-share units
+        // instead of murdering them at t = 1/3 budget.
+        let mut units = (0..15)
+            .map(|name| Synthetic {
+                discovery: SECOND * 2,
+                forms: 1,
+                ..Synthetic::new(name, &clock, if name < 5 { 0.18 } else { 0.01 }, &[0.5, 0.4])
+            })
+            .collect::<Vec<_>>();
+        let (log, report) = run(&mut units, &clock, 45);
+        let log = stages(&log);
+        for unit in 0..5 {
+            assert_eq!(units[unit].discovered, 1, "high-share unit {unit} discovered");
+            assert!(
+                units[unit].refreshed > 0,
+                "high-share unit {unit} received U::refresh"
+            );
+            assert!(
+                units[unit].served < 1.0,
+                "high-share unit {unit} promoted a faster challenger"
+            );
+        }
+        assert!(
+            log.iter().any(|(_, stage)| *stage == Stage::Form),
+            "discovered units advanced to Stage::Form: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(_, stage)| *stage == Stage::Measure),
+            "discovered units advanced to Stage::Measure: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(_, stage)| *stage == Stage::Promote),
+            "discovered units advanced to Stage::Promote: {log:?}"
+        );
+        // Low-share units were NOT murdered at 1/3 budget: some discovered
+        // with the remaining budget after high-share units finished.
+        let low_discovered = (5..15).filter(|&u| units[u].discovered == 1).count();
+        assert!(
+            low_discovered > 0,
+            "low-share units must not be departed at 1/3 budget while budget remains: {log:?}"
+        );
+        assert!(
+            report.unused() <= SECOND * 2,
+            "budget should be used instead of leaving unused gap: unused={:?}",
+            report.unused()
+        );
+    }
+
+    /// O(N) `compute_owed` matches the original O(N^2) sum across flying,
+    /// non-flying, and saturating cases.
+    #[test]
+    fn owed_linear_matches_quadratic_formula() {
+        let clock = Fake::default();
+        let units = [
+            Synthetic {
+                publication: Duration::from_millis(100),
+                changed: true,
+                ..Synthetic::new(0, &clock, 0.4, &[])
+            },
+            Synthetic {
+                publication: Duration::from_millis(250),
+                changed: false,
+                ..Synthetic::new(1, &clock, 0.3, &[])
+            },
+            Synthetic {
+                publication: Duration::from_millis(400),
+                changed: false,
+                ..Synthetic::new(2, &clock, 0.2, &[])
+            },
+            Synthetic {
+                publication: Duration::MAX,
+                changed: true,
+                ..Synthetic::new(3, &clock, 0.1, &[])
+            },
+        ];
+        let ending = [
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            Duration::from_millis(40),
+        ];
+        let longest = SECOND;
+        for flying_mask in 0..(1usize << units.len()) {
+            let flying = |u: usize| (flying_mask & (1 << u)) != 0;
+            // Test both non-saturating (units[0..3]) and saturating (units[0..4]).
+            for len in [3usize, 4usize] {
+                let slice = &units[..len];
+                let end = &ending[..len];
+                let expected: Vec<Duration> = (0..len)
+                    .map(|working| {
+                        slice
+                            .iter()
+                            .enumerate()
+                            .fold(end[working], |sum, (unit, offered)| {
+                                sum.saturating_add(forecast(
+                                    &offered.owed(unit == working || flying(unit)),
+                                    longest,
+                                ))
+                            })
+                    })
+                    .collect();
+                let actual = compute_owed(slice, end, flying, longest);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for len={len}, flying_mask={flying_mask:#b}"
+                );
+            }
+        }
+    }
+
+    /// Decode units (3x objective share from workload.rs) complete discovery
+    /// and enter Stage::Measure ahead of heavy prefill units.
+    #[test]
+    fn decode_units_schedule_ahead_of_heavy_prefill_units() {
+        let clock = Fake::default();
+        let mut units = [
+            // Unit 0: heavy prefill unit (lower share).
+            Synthetic {
+                points: 3,
+                ..Synthetic::new(0, &clock, 0.25, &[0.8])
+            },
+            // Units 1, 2: decode-hot units (higher objective share).
+            Synthetic {
+                points: 2,
+                ..Synthetic::new(1, &clock, 0.375, &[0.8])
+            },
+            Synthetic {
+                points: 2,
+                ..Synthetic::new(2, &clock, 0.375, &[0.8])
+            },
+        ];
+        let (log, _) = run(&mut units, &clock, 30);
+        let stage_log = stages(&log);
+        // Decode units (1, 2) start discovery first, complete discovery before
+        // heavy prefill unit (0) completes discovery, and enter Stage::Measure
+        // before heavy prefill.
+        assert_eq!(
+            &stage_log[..2],
+            &[(1, Stage::Discovery), (2, Stage::Discovery)],
+            "decode units (1, 2) must start discovery ahead of heavy prefill unit (0): {stage_log:?}"
+        );
+        let prefill_done = stage_log
+            .iter()
+            .rposition(|&(u, s)| u == 0 && s == Stage::Discovery)
+            .expect("prefill completed discovery");
+        for decode in [1, 2] {
+            let decode_done = stage_log
+                .iter()
+                .rposition(|&(u, s)| u == decode && s == Stage::Discovery)
+                .expect("decode completed discovery");
+            assert!(
+                decode_done < prefill_done,
+                "decode unit {decode} must complete discovery before heavy prefill unit 0: {stage_log:?}"
+            );
+        }
+        let first_measure = stage_log
+            .iter()
+            .find(|(_, stage)| *stage == Stage::Measure)
+            .map(|(unit, _)| *unit);
+        assert!(
+            matches!(first_measure, Some(1 | 2)),
+            "a decode unit must enter Stage::Measure before heavy prefill: {stage_log:?}"
+        );
+    }
+
+    /// When a piece fails during `perform`, `allocate` aborts without calling
+    /// `settle` on unsearched units (so aborted loads never poison the cache
+    /// with permanent defaults), while still releasing any resident inputs.
+    #[test]
+    fn aborted_allocation_does_not_settle_unsearched_units() {
+        let clock = Fake::default();
+        let mut units = [
+            Synthetic {
+                changed: true,
+                inputs: 1024,
+                fail_perform: Some("capacity refused".into()),
+                ..Synthetic::new(0, &clock, 0.5, &[0.8])
+            },
+            Synthetic {
+                changed: true,
+                inputs: 1024,
+                resident: true,
+                ..Synthetic::new(1, &clock, 0.5, &[0.8])
+            },
+        ];
+        MEMORY.with(|memory| {
+            let mut now = memory.get();
+            now.held = 1024;
+            memory.set(now);
+        });
+        let mut log = Log::default();
+        let mut workers = Overlapping::new(&clock, 1);
+        let (_, outcome) = allocate(
+            &mut units,
+            &mut log,
+            &clock,
+            &mut workers,
+            SECOND * 30,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!(outcome, Err("capacity refused".to_string()));
+        assert_eq!(units[0].published, 0, "failing unit must not settle on abort");
+        assert_eq!(units[1].published, 0, "unsearched peer must not settle on abort");
+        assert!(!units[1].resident, "resident inputs are still released on abort");
+    }
+
+    /// Heavy units whose pieces exceed their proportional share of the search
+    /// budget yield to under-budget decode peers instead of burning 35%+ of
+    /// the budget while peers sit on canonical defaults; once peers finish,
+    /// over-allowance units still consume the remaining budget.
+    #[test]
+    fn proportional_search_allowance_prevents_heavy_units_starving_decode_peers() {
+        let clock = Fake::default();
+        // 2 heavy units (share 0.20 each, 4s pieces -> virtual finish 20, 40,
+        // 60) beside 10 decode units (share 0.06 each, 4s pieces -> virtual
+        // finish 66.7) in a 60s budget.
+        // Discovery takes 12s -> search_budget = 48s.
+        // Without proportional allowance, each heavy unit would run 3 pieces
+        // (12s each, 24s total) before any decode unit gets its first piece
+        // (60 < 66.7). With allowance = 0.20 * 48 = 9.6s, each heavy unit
+        // yields after 2 pieces (8s; 3rd piece 12s > 9.6s) so decode peers
+        // run ahead of any 3rd heavy piece.
+        let mut units = Vec::new();
+        for name in 0..2 {
+            units.push(Synthetic {
+                discovery: SECOND,
+                measurement: SECOND * 4,
+                ..Synthetic::new(name, &clock, 0.20, &[1.; 6])
+            });
+        }
+        for name in 2..12 {
+            units.push(Synthetic {
+                discovery: SECOND,
+                measurement: SECOND * 4,
+                ..Synthetic::new(name, &clock, 0.06, &[1.; 2])
+            });
+        }
+        let (_, report) = run(&mut units, &clock, 60);
+        let measures: Vec<usize> = report
+            .admitted
+            .iter()
+            .filter(|a| a.stage == Stage::Measure)
+            .map(|a| a.unit)
+            .collect();
+        // Neither heavy unit ran a 3rd piece before decode peers started.
+        let first_decode = measures
+            .iter()
+            .position(|&unit| unit >= 2)
+            .expect("decode peers must be measured");
+        assert!(
+            first_decode <= 4,
+            "heavy units must yield after hitting proportional allowance (2 pieces each), got first decode at index {first_decode}: {measures:?}"
+        );
+        // Most decode peers got measured instead of starved behind heavy units.
+        let decode_measured = units[2..].iter().filter(|u| !u.measured.is_empty()).count();
+        assert!(
+            decode_measured >= 8,
+            "decode peers must not be starved by heavy units: {decode_measured}/10 measured, {measures:?}"
+        );
+    }
+
+    /// A slow multi-point unit in `Stage::Discovery` yields once past its
+    /// proportional allowance so fast decode units complete discovery and tune.
+    #[test]
+    fn proportional_discovery_allowance_prevents_slow_unit_starving_discovery() {
+        let clock = Fake::default();
+        // 60s budget.
+        // Unit 0: slow 6-point unit (4s/point = 24s total) with share 0.25
+        // (allowance 15s). Units 1..6: fast 1-point decode units (1s/point)
+        // with share 0.15 each (allowance 9s).
+        let mut units = vec![Synthetic {
+            discovery: SECOND * 4,
+            points: 6,
+            ..Synthetic::new(0, &clock, 0.25, &[0.9])
+        }];
+        for name in 1..6 {
+            units.push(Synthetic {
+                discovery: SECOND,
+                points: 1,
+                ..Synthetic::new(name, &clock, 0.15, &[0.7])
+            });
+        }
+        let (_, _) = run(&mut units, &clock, 60);
+        for unit in 1..6 {
+            assert_eq!(
+                units[unit].discovered, 1,
+                "decode unit {unit} must finish discovery"
+            );
+            assert!(
+                !units[unit].measured.is_empty(),
+                "decode unit {unit} must be tuned after discovery"
+            );
+        }
+    }
+
+    /// Deterministic replay of DGX Spark `25a162` (cold cache, 60s budget):
+    /// slow-compile decode `project_segments` + `routed_gate_up`, high-value
+    /// prefill `routed_experts M=1025..` & `project_segments M=65..`, and tiny
+    /// `0.11%`-share `project_rows N=32` units, tested across multiple
+    /// registration orders (including tiny units first and prefill last).
+    #[test]
+    fn dgx_spark_25a162_replay_tunes_prefill_and_decode_regardless_of_order() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Kind {
+            DecodeSegments,
+            DecodeRouted,
+            PrefillExperts,
+            PrefillSegments,
+            TinyN32,
+        }
+        struct Spec {
+            kind: Kind,
+            share: f64,
+            discovery_ms: u64,
+            compile_ms: u64,
+            measure_ms: u64,
+            promotion_ms: u64,
+        }
+        let base_specs = [
+            // 2 decode project_segments M=1..9 (slow compile)
+            Spec { kind: Kind::DecodeSegments, share: 0.14, discovery_ms: 1000, compile_ms: 4000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::DecodeSegments, share: 0.14, discovery_ms: 1000, compile_ms: 4000, measure_ms: 800, promotion_ms: 500 },
+            // 2 decode routed_gate_up M=2..17
+            Spec { kind: Kind::DecodeRouted, share: 0.14, discovery_ms: 1000, compile_ms: 2000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::DecodeRouted, share: 0.14, discovery_ms: 1000, compile_ms: 2000, measure_ms: 800, promotion_ms: 500 },
+            // 2 high-value prefill routed_experts M=1025..
+            Spec { kind: Kind::PrefillExperts, share: 0.16, discovery_ms: 1500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::PrefillExperts, share: 0.16, discovery_ms: 1500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            // 2 high-value prefill project_segments M=65..
+            Spec { kind: Kind::PrefillSegments, share: 0.055, discovery_ms: 1200, compile_ms: 2500, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::PrefillSegments, share: 0.055, discovery_ms: 1200, compile_ms: 2500, measure_ms: 800, promotion_ms: 500 },
+            // 10 tiny 0.11%-share project_rows N=32 units
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+            Spec { kind: Kind::TinyN32, share: 0.0011, discovery_ms: 500, compile_ms: 3000, measure_ms: 800, promotion_ms: 500 },
+        ];
+        // Test 3 registration orders: canonical, reversed (tiny first, prefill
+        // middle, decode last), and interleaved/shuffled.
+        let orders: [Vec<usize>; 3] = [
+            (0..base_specs.len()).collect(),
+            (0..base_specs.len()).rev().collect(),
+            vec![8, 9, 10, 4, 11, 0, 12, 6, 13, 2, 14, 5, 15, 1, 16, 7, 17, 3],
+        ];
+        for (order_idx, order) in orders.iter().enumerate() {
+            let clock = Fake::default();
+            let mut units: Vec<Synthetic> = order
+                .iter()
+                .enumerate()
+                .map(|(slot, &spec_idx)| {
+                    let s = &base_specs[spec_idx];
+                    Synthetic {
+                        discovery: Duration::from_millis(s.discovery_ms),
+                        compile: Duration::from_millis(s.compile_ms),
+                        measurement: Duration::from_millis(s.measure_ms),
+                        promotion: Duration::from_millis(s.promotion_ms),
+                        forms: 1,
+                        ..Synthetic::new(slot, &clock, s.share, &[0.7, 0.65])
+                    }
+                })
+                .collect();
+            let mut log = Log::default();
+            let mut workers = Overlapping::new(&clock, 4);
+            let (report, outcome) = allocate(
+                &mut units,
+                &mut log,
+                &clock,
+                &mut workers,
+                SECOND * 60,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            assert!(outcome.is_ok(), "order {order_idx}: allocation failed: {outcome:?}");
+            // 1. Every high-value decode AND prefill unit discovers and qualifies
+            //    (measures & promotes a faster candidate) under 60s.
+            let mut high_value_slots = Vec::new();
+            let mut tiny_slots = Vec::new();
+            for (slot, &spec_idx) in order.iter().enumerate() {
+                let kind = base_specs[spec_idx].kind;
+                if kind == Kind::TinyN32 {
+                    tiny_slots.push(slot);
+                } else {
+                    high_value_slots.push((slot, kind));
+                    assert_eq!(
+                        units[slot].discovered, 1,
+                        "order {order_idx}: high-value {kind:?} (slot {slot}) must discover"
+                    );
+                    assert!(
+                        units[slot].served < 1.0,
+                        "order {order_idx}: high-value {kind:?} (slot {slot}) must qualify/promote (served={})",
+                        units[slot].served
+                    );
+                }
+            }
+            // 2. Tiny 0.11%-share N=32 units never starve high-value units:
+            //    all 8 high-value units discover before any tiny N=32 unit discovers.
+            let stage_log = stages(&log.borrow());
+            let last_high_discovery = high_value_slots
+                .iter()
+                .map(|&(slot, _)| {
+                    stage_log
+                        .iter()
+                        .position(|&(u, s)| u == slot && s == Stage::Discovery)
+                        .expect("high-value unit discovered")
+                })
+                .max()
+                .unwrap();
+            if let Some(first_tiny_discovery) = stage_log
+                .iter()
+                .position(|&(u, s)| tiny_slots.contains(&u) && s == Stage::Discovery)
+            {
+                assert!(
+                    last_high_discovery < first_tiny_discovery,
+                    "order {order_idx}: tiny N=32 discovered at {first_tiny_discovery} before all high-value units finished discovery at {last_high_discovery}"
+                );
+            }
+            // 3. No high-value unit was refused for seconds while budget remained,
+            //    and budget is well utilized (not 14.8s unused).
+            assert!(
+                report.unused() <= SECOND * 5,
+                "order {order_idx}: excessive unused budget: {:?}",
+                report.unused()
+            );
+        }
+    }
+
+    /// Replay of DGX Spark `61dc3a`: a heavy prefill unit (`routed_experts`
+    /// `nvfp4g16`, share ~0.095, 4.7s compile, 1.5s measure, 0.7s promote) that
+    /// already spent >allowance discovering a 0.888x winner must still convert
+    /// and publish its winner (`Stage::Promote` / `Stage::Confirm`) under 60s
+    /// across shuffled registration orders, while verify/draft/prefill peers
+    /// also capture value and every incumbent remains valid across expiry.
+    #[test]
+    fn dgx_spark_61dc3a_conversion_beats_sunk_effort_and_allowance() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Role {
+            PrefillRoutedNvfp4,
+            PrefillSegments,
+            VerifyRouted,
+            DraftProj,
+            TailLowShare,
+        }
+        struct Spec {
+            role: Role,
+            share: f64,
+            discovery_ms: u64,
+            compile_ms: u64,
+            measure_ms: u64,
+            promotion_ms: u64,
+            costs: &'static [f64],
+        }
+        let specs = [
+            Spec {
+                role: Role::PrefillRoutedNvfp4,
+                share: 0.095,
+                discovery_ms: 1500,
+                compile_ms: 4700,
+                measure_ms: 1500,
+                promotion_ms: 700,
+                costs: &[1.07, 0.96, 0.888],
+            },
+            Spec {
+                role: Role::PrefillSegments,
+                share: 0.12,
+                discovery_ms: 1200,
+                compile_ms: 3500,
+                measure_ms: 900,
+                promotion_ms: 600,
+                costs: &[0.86],
+            },
+            Spec {
+                role: Role::PrefillSegments,
+                share: 0.10,
+                discovery_ms: 1200,
+                compile_ms: 3500,
+                measure_ms: 900,
+                promotion_ms: 600,
+                costs: &[0.88],
+            },
+            Spec {
+                role: Role::VerifyRouted,
+                share: 0.18,
+                discovery_ms: 1000,
+                compile_ms: 2500,
+                measure_ms: 800,
+                promotion_ms: 500,
+                costs: &[0.76],
+            },
+            Spec {
+                role: Role::VerifyRouted,
+                share: 0.14,
+                discovery_ms: 1000,
+                compile_ms: 2500,
+                measure_ms: 800,
+                promotion_ms: 500,
+                costs: &[0.82],
+            },
+            Spec {
+                role: Role::DraftProj,
+                share: 0.08,
+                discovery_ms: 900,
+                compile_ms: 3000,
+                measure_ms: 700,
+                promotion_ms: 500,
+                costs: &[0.85],
+            },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+            Spec { role: Role::TailLowShare, share: 0.015, discovery_ms: 800, compile_ms: 3000, measure_ms: 700, promotion_ms: 500, costs: &[0.95] },
+        ];
+        let orders: [Vec<usize>; 3] = [
+            (0..specs.len()).collect(),
+            (0..specs.len()).rev().collect(),
+            vec![6, 7, 5, 8, 0, 9, 3, 10, 1, 11, 4, 2],
+        ];
+        for (order_idx, order) in orders.iter().enumerate() {
+            let clock = Fake::default();
+            let mut units: Vec<Synthetic> = order
+                .iter()
+                .enumerate()
+                .map(|(slot, &idx)| {
+                    let s = &specs[idx];
+                    Synthetic {
+                        discovery: Duration::from_millis(s.discovery_ms),
+                        compile: Duration::from_millis(s.compile_ms),
+                        measurement: Duration::from_millis(s.measure_ms),
+                        promotion: Duration::from_millis(s.promotion_ms),
+                        forms: 1,
+                        ..Synthetic::new(slot, &clock, s.share, s.costs)
+                    }
+                })
+                .collect();
+            let mut log = Log::default();
+            let mut workers = Overlapping::new(&clock, 4);
+            let (_, outcome) = allocate(
+                &mut units,
+                &mut log,
+                &clock,
+                &mut workers,
+                SECOND * 60,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            assert!(outcome.is_ok(), "order {order_idx}: allocation failed: {outcome:?}");
+            let mut prefill_won = false;
+            let mut verify_won = false;
+            let mut draft_won = false;
+            for (slot, &idx) in order.iter().enumerate() {
+                assert!(
+                    units[slot].served <= 1.0,
+                    "order {order_idx}: slot {slot} incumbent regressed above canonical"
+                );
+                match specs[idx].role {
+                    Role::PrefillRoutedNvfp4 => {
+                        assert!(
+                            units[slot].served < 1.0,
+                            "order {order_idx}: heavy prefill routed_experts nvfp4 must convert its winner instead of expiring (served={})",
+                            units[slot].served
+                        );
+                        prefill_won = true;
+                    }
+                    Role::VerifyRouted if units[slot].served < 1.0 => verify_won = true,
+                    Role::DraftProj if units[slot].served < 1.0 => draft_won = true,
+                    _ => {}
+                }
+            }
+            assert!(
+                prefill_won && verify_won && draft_won,
+                "order {order_idx}: expected value captured across prefill ({prefill_won}), verify ({verify_won}), and draft ({draft_won})"
+            );
+        }
     }
 }

@@ -15,9 +15,14 @@ export const withLocalService = <A, E>(origin: string, use: (client: MagnitudeCl
 
 export interface ServerReach {
   readonly endpoint: string
-  readonly network: Option.Option<Pick<NetworkAccessSettings, "enabled" | "bind" | "interfaces" | "port" | "pending" | "container">>
+  readonly network: Option.Option<
+    Pick<NetworkAccessSettings, "enabled" | "bind" | "interfaces" | "port" | "pending" | "container" | "remoteApp"> & {
+      readonly reachableAddresses?: ReadonlyArray<string>
+      readonly warning?: Option.Option<string>
+    }
+  >
   readonly configPath: string
-  /** Running as the system service: stopping it means removing the server, not Ctrl+C. */
+  /** Started by a service manager, which restarts it after Ctrl+C or a kill. */
   readonly service: boolean
   /** Running in a Kubernetes pod, where the container is reached and stopped through kubectl, not Docker. */
   readonly kubernetes: boolean
@@ -40,20 +45,43 @@ export const renderServerReach = (reach: ServerReach): readonly string[] => {
   const network = Option.getOrUndefined(reach.network)
   if (network?.container) return renderContainerReach(reach, network)
   const lines = [`On this computer:   ${reach.endpoint}`]
-  const addresses = network?.enabled ? network.interfaces.filter(entry => entry.kind !== "virtual") : []
-  if (network?.enabled && addresses.length > 0) {
-    lines.push("From other devices: open one of these in a browser; it asks for the network access key.")
-    for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
-    lines.push(`Apps and agents:    http://${host(addresses[0]!.address)}:${network.port}/inference/v1`)
+  const warning = network?.warning !== undefined ? Option.getOrUndefined(network.warning) : undefined
+  const fallbackToLoopback = network?.enabled === true
+    && network.reachableAddresses !== undefined
+    && network.reachableAddresses.length === 0
+    && warning !== undefined
+  const addresses = network?.enabled && !fallbackToLoopback
+    ? network.interfaces.filter(entry => entry.kind !== "virtual")
+    : []
+  if (fallbackToLoopback) {
+    lines.push(
+      `Warning: ${warning}`,
+      `Or reach it through an SSH tunnel: ${sshTunnel(reach.endpoint)}`,
+    )
+  } else if (network?.enabled && addresses.length > 0) {
+    lines.push("From other devices (inference API, send the network access key as a Bearer token):")
+    for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}/inference/v1${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
+    if (network.remoteApp) {
+      lines.push("Browser app from another device (sign in with the network access key):")
+      for (const entry of addresses) lines.push(`  http://${host(entry.address)}:${network.port}${entry.kind === "tailscale" ? "  (Tailscale)" : ""}`)
+    } else {
+      lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    }
   } else if (network?.enabled) {
-    lines.push(`From other devices: http://<this machine>:${network.port}; the browser app asks for the network access key.`)
+    lines.push(`From other devices: http://<this machine>:${network.port}/inference/v1 (send the network access key as a Bearer token).`)
+    if (network.remoteApp) {
+      lines.push(`Browser app from another device: http://<this machine>:${network.port} (sign in with the network access key).`)
+    } else {
+      lines.push(`Browser app from another device: ${sshTunnel(reach.endpoint)}`)
+    }
   } else {
     lines.push(
-      "Only this computer can reach it. To use it from other devices, turn on network access in",
-      `Settings → Network access, or set "network": { "enabled": true } in ${reach.configPath} and restart.`,
+      "Only this computer can reach it. To use it from other devices, turn on network access in the browser app",
+      `(${reach.endpoint}, Settings → Network), or set "network": { "enabled": true } in ${reach.configPath} and restart.`,
       `Or reach it through an SSH tunnel: ${sshTunnel(reach.endpoint)}`,
     )
   }
+  if (!fallbackToLoopback && warning !== undefined) lines.push(`Warning: ${warning}`)
   if (network?.pending) lines.push("A network access change applies when Magnitude restarts.")
   return lines
 }
@@ -91,10 +119,14 @@ export const readServerReach = (options: { readonly endpoint: string; readonly d
       endpoint: options.endpoint, network, configPath: join(options.dataDirectory, "config.json"), service: options.service, kubernetes: Option.isSome(kubernetes),
     })))
 
-/** How to stop the system service: systemd stops a Linux service in place; the macOS daemon is removed. */
+/**
+ * A service manager restarts a stopped `serve`, so it is stopped through its service. Windows tells a service only by
+ * its session, which a command run over SSH shares, so both are named.
+ */
 const stopService = (platform: NodeJS.Platform) => platform === "linux"
-  ? "Stop it with `sudo systemctl stop magnitude`; `magnitude server remove` removes the server."
-  : "Stop it with `magnitude server remove`."
+  ? "It runs as a systemd service; stop it with `systemctl stop` on its unit (for a user unit, `systemctl --user stop magnitude`)."
+  : platform === "darwin" ? "It runs as a launchd job; stop it with `launchctl bootout` on its job."
+  : "Started by its scheduled task, stop it with `Stop-ScheduledTask -TaskName \"Magnitude\"`; started over SSH, press Ctrl+C."
 
 /** Deleting a pod only makes its workload start another, so a pod is stopped by scaling the workload down. */
 const stopContainer = (reach: ServerReach) => reach.kubernetes

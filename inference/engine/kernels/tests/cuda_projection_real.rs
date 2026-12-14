@@ -1,11 +1,13 @@
 //! CUDA K1 projections over real Qwen3.5-4B GGUF weights, against an f64
 //! reference of the exact operands and a host emulation of each operand
-//! path. Every mapping must agree with its own emulation to within output
-//! roundings (a decode, scale or fragment-order defect shows up as a
-//! departure that dwarfs them); the report also gives each path's error
-//! against the exact product, relative to the output RMS. Run with
+//! path. Every output must lie within its derived bound
+//! (`cuda_common::expansion_bound`) of its operand path's exact expansion; the
+//! report also gives each path's error against the exact product, relative
+//! to the output RMS. Run with
 //! `MAGNITUDE_GGUF_4B` naming the pinned unsloth Q4_K_M file; returns early
 //! without it or without CUDA.
+
+mod declared;
 
 mod cuda_common;
 
@@ -151,7 +153,7 @@ fn real_weight(
         .repack_host(format.source(), &shape, external)
         .unwrap();
     let values = resident.decode_host(&shape, &bytes).unwrap();
-    let tensor = Tensor::from_host(device, resident, &shape, &bytes).unwrap();
+    let tensor = Tensor::from_host(&seismic::Charges::tally(device), resident, &shape, &bytes).unwrap();
     Weight {
         tensor,
         values,
@@ -204,12 +206,12 @@ fn relative(a: &[f64], b: &[f64], reference: &[f64]) -> Error {
 }
 
 fn mapping_label(mapping: Mapping, rows: usize) -> String {
-    let path = if mapping.quantizes(rows) {
+    let path = if mapping.quantizes() {
         "int8"
     } else {
         "16-bit"
     };
-    let kernel = if rows <= GEMV_ROWS {
+    let kernel = if rows <= bound::gemv_rows(seismic::BackendName::Cuda) {
         "gemv"
     } else if rows <= SMALL_GEMM_ROWS {
         "gemm_small"
@@ -226,6 +228,7 @@ fn real_4b_projections_match_their_operand_emulation() {
         return;
     };
     let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
     let gguf = Gguf::open(&path);
     let norm_values = gguf.f32s("blk.0.post_attention_norm.weight");
     let h = norm_values.len();
@@ -267,18 +270,24 @@ fn real_4b_projections_match_their_operand_emulation() {
         for outliers in [false, true] {
             for o in [1usize, 3, 12, 64, 128] {
                 let values = residual(&gguf, o, outliers);
-                let exact = normalized(&values, &norm_values, o, h);
+                let (exact, flips) = normalized(&values, &norm_values, o, h);
                 let residual_tensor = f32_tensor(&device, &[o as u64, h as u64], &values);
                 let norm = f32_tensor(&device, &[h as u64], &norm_values);
                 let out_rows = i32_tensor(&device, &[o as u64], &(0..o as i32).collect::<Vec<_>>());
-                let (g_exact, _) = project(&exact, &gate.values, o, f, h);
-                let (u_exact, _) = project(&exact, &up.values, o, f, h);
+                let reference_mapping = GEMV_MAPPINGS[0];
+                let (gate_element, up_element) = (gate.tensor.element(), up.tensor.element());
+                let (g_exact, _) =
+                    project(&exact, &gate.values, gate_element, o, f, h, reference_mapping);
+                let (u_exact, _) =
+                    project(&exact, &up.values, up_element, o, f, h, reference_mapping);
                 let reference: Vec<f64> =
                     (0..o * f).map(|i| silu(g_exact[i]) * u_exact[i]).collect();
-                for mapping in mappings(o, |mapping| expand.admits(&device, mapping)) {
-                    let (x, _) = operand_rows(&exact, h, mapping, Some(gate_format));
-                    let (g, _) = project(&x, &gate.values, o, f, h);
-                    let (u, _) = project(&x, &up.values, o, f, h);
+                for mapping in mappings("dense_expand", o, |mapping| expand.admits(&device, mapping)) {
+                    let (x, operand) = operand_rows(&exact, h, mapping, Some(gate_format));
+                    let (g, _) = project(&x, &gate.values, gate_element, o, f, h, mapping);
+                    let (u, _) = project(&x, &up.values, up_element, o, f, h, mapping);
+                    let (expected, tolerance) =
+                        expansion_bound(&x, &flips, &operand, &gate, &up, o, f, h, mapping);
                     // The operand path and the epilogue's bf16 roundings.
                     let round = |v: f64| f64::from(bf16_round(v as f32));
                     let emulated: Vec<f64> = (0..o * f)
@@ -287,7 +296,7 @@ fn real_4b_projections_match_their_operand_emulation() {
                     let kernel = expand.kernel(&device, mapping);
                     let actual: Vec<f64> = read_bf16(
                         &kernel
-                            .call(dense_expand::Args {
+                            .call(&charges, dense_expand::Args {
                                 residual: &residual_tensor,
                                 norm: &norm,
                                 gate_weight: &gate.tensor,
@@ -296,13 +305,13 @@ fn real_4b_projections_match_their_operand_emulation() {
                                 eps: EPSILON,
                                 activation: 0,
                                 glu_limit: &i32_tensor(&device, &[0, 0], &[]),
-                                gate_scale: &Tensor::from_host(&device, Element::f32(), &[0], &[])
+                                gate_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[])
                                     .unwrap(),
-                                up_scale: &Tensor::from_host(&device, Element::f32(), &[0], &[])
+                                up_scale: &Tensor::from_host(&charges, Element::f32(), &[0], &[])
                                     .unwrap(),
-                                gate_bound: &Tensor::from_host(&device, Element::f32(), &[0], &[])
+                                gate_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[])
                                     .unwrap(),
-                                up_bound: &Tensor::from_host(&device, Element::f32(), &[0], &[])
+                                up_bound: &Tensor::from_host(&charges, Element::f32(), &[0], &[])
                                     .unwrap(),
                             })
                             .unwrap()
@@ -325,19 +334,14 @@ fn real_4b_projections_match_their_operand_emulation() {
                         departure.rms,
                         departure.max
                     );
-                    // Accumulation order across bf16 rounding boundaries, the
-                    // rare activation-rounding tie that moves a q8_1 group, and
-                    // on the 16-bit GEMM the weights' dequantization to bf16
-                    // (2^-9 of each weight, not emulated; 1.9-5.0e-3 of the
-                    // output RMS on these rows).
-                    let limit = if o > GEMV_ROWS && !mapping.quantizes(o) {
-                        8e-3
-                    } else {
-                        1e-3
-                    };
-                    if departure.rms > limit {
+                    // Every output within its derived bound of the operand
+                    // path's exact expansion.
+                    let outside = (0..o * f)
+                        .filter(|&i| !((actual[i] - expected[i]).abs() <= tolerance[i]))
+                        .count();
+                    if outside > 0 {
                         failures.push(format!(
-                            "{gate_name} outliers={outliers} O={o} {}",
+                            "{gate_name} outliers={outliers} O={o} {}: {outside} outside",
                             mapping_label(mapping, o)
                         ));
                     }
@@ -347,7 +351,7 @@ fn real_4b_projections_match_their_operand_emulation() {
     }
     assert!(
         failures.is_empty(),
-        "paths departing from their emulation: {failures:?}"
+        "paths outside their bound: {failures:?}"
     );
 }
 
@@ -356,6 +360,7 @@ fn real_4b_projections_match_their_operand_emulation() {
 #[test]
 fn real_12b_physical_f16_projection_operands() {
     let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
     let Ok(path) = std::env::var("MAGNITUDE_GGUF_12B") else {
         return;
     };
@@ -369,7 +374,7 @@ fn real_12b_physical_f16_projection_operands() {
         let packed = resident
             .repack_host(format.source(), &shape, &bytes)
             .unwrap();
-        Tensor::from_host(&device, resident, &shape, &packed).unwrap()
+        Tensor::from_host(&charges, resident, &shape, &packed).unwrap()
     };
     let gate = load("blk.0.ffn_gate.weight");
     let up = load("blk.0.ffn_up.weight");
@@ -388,19 +393,22 @@ fn real_12b_physical_f16_projection_operands() {
     let absent = f32_tensor(&device, &[0], &[]);
     let no_limit = i32_tensor(&device, &[0, 0], &[]);
     let kernel = |operand| {
-        dense_expand::native_for_device_with(
+        declared::prepared(
             &device,
-            dense_expand::Elements {
+            &dense_expand::native_entry_with(dense_expand::Elements {
                 NW: Element::f32(),
                 GW: gate.element(),
                 UW: up.element(),
                 A: Element::bf16(),
-            },
+            }),
             &Mapping {
                 int8: 0,
+                k64: 0,
                 ksplit: 4,
                 rotate: 1,
                 residency: 1,
+                split: 2,
+                staging: 0,
             }
             .projection_params(
                 NativeSpecialization::new()
@@ -430,8 +438,8 @@ fn real_12b_physical_f16_projection_operands() {
     };
     let baseline = kernel(0);
     let physical = kernel(1);
-    let reference = read_bf16(&baseline.call(args()).unwrap().value);
-    let actual = read_bf16(&physical.call(args()).unwrap().value);
+    let reference = read_bf16(&baseline.call(&charges, args()).unwrap().value);
+    let actual = read_bf16(&physical.call(&charges, args()).unwrap().value);
     assert!(reference
         .iter()
         .chain(&actual)
@@ -485,16 +493,16 @@ fn real_12b_physical_f16_projection_operands() {
     let packed = resident
         .repack_host(format.source(), &shape, &bytes)
         .unwrap();
-    let down = Tensor::from_host(&device, resident, &shape, &packed).unwrap();
-    let product = baseline.call(args()).unwrap().value;
+    let down = Tensor::from_host(&charges, resident, &shape, &packed).unwrap();
+    let product = baseline.call(&charges, args()).unwrap().value;
     let down_kernel = |operand| {
-        project_rows::native_for_device_with(
+        declared::prepared(
             &device,
-            project_rows::Elements {
+            &project_rows::native_entry_with(project_rows::Elements {
                 A: Element::bf16(),
                 W: down.element(),
                 Y: Element::f32(),
-            },
+            }),
             &NativeSpecialization::new()
                 .with_static("G", 1)
                 .with_static("K", intermediate as u64)
@@ -502,8 +510,7 @@ fn real_12b_physical_f16_projection_operands() {
                 .with_static("WS", 0)
                 .with_param("INT8", 0)
                 .with_param("OPERAND", operand)
-                .with_launch_param(1, "KSPLIT", 4)
-                .with_launch_param(2, "KSPLIT", 4)
+                .with_param("KSPLIT", 4)
                 .with_launch_param(4, "ROTATE", 2),
         )
         .unwrap()
@@ -516,8 +523,8 @@ fn real_12b_physical_f16_projection_operands() {
     };
     let exact_down = down_kernel(0);
     let physical_down = down_kernel(1);
-    let expected = read_f32(&exact_down.call(down_args()).unwrap().value);
-    let got = read_f32(&physical_down.call(down_args()).unwrap().value);
+    let expected = read_f32(&exact_down.call(&charges, down_args()).unwrap().value);
+    let got = read_f32(&physical_down.call(&charges, down_args()).unwrap().value);
     assert!(expected.iter().chain(&got).all(|x| x.is_finite()));
     let rms_scale =
         (expected.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / expected.len() as f64).sqrt();
@@ -546,20 +553,20 @@ fn real_12b_physical_f16_projection_operands() {
             .flat_map(|&x| seismic_lang::registry::f16_bits(x).to_le_bytes())
             .collect::<Vec<_>>();
         let input = Tensor::from_host(
-            &device,
+            &charges,
             Element::f16(),
             &[count as u64, intermediate as u64],
             &bytes,
         )
         .unwrap();
         let form = |operand| {
-            project_rows::native_for_device_with(
+            declared::prepared(
                 &device,
-                project_rows::Elements {
+                &project_rows::native_entry_with(project_rows::Elements {
                     A: Element::f16(),
                     W: down.element(),
                     Y: Element::f32(),
-                },
+                }),
                 &NativeSpecialization::new()
                     .with_static("G", 1)
                     .with_static("K", intermediate as u64)
@@ -567,8 +574,7 @@ fn real_12b_physical_f16_projection_operands() {
                     .with_static("WS", 0)
                     .with_param("INT8", 0)
                     .with_param("OPERAND", operand)
-                    .with_launch_param(1, "KSPLIT", 4)
-                    .with_launch_param(2, "KSPLIT", 4)
+                    .with_param("KSPLIT", 4)
                     .with_launch_param(4, "ROTATE", 2),
             )
             .unwrap()
@@ -579,8 +585,8 @@ fn real_12b_physical_f16_projection_operands() {
             weight_scale: &absent,
             weight_bound: &absent,
         };
-        let left = read_f32(&form(0).call(args()).unwrap().value);
-        let right = read_f32(&form(1).call(args()).unwrap().value);
+        let left = read_f32(&form(0).call(&charges, args()).unwrap().value);
+        let right = read_f32(&form(1).call(&charges, args()).unwrap().value);
         if count == 1 {
             assert_eq!(left, right, "operand policy must preserve exact decode");
         } else {
@@ -608,6 +614,7 @@ fn real_12b_physical_f16_projection_operands() {
 #[test]
 fn real_26b_grouped_physical_f16_operands() {
     let Some(device) = cuda() else { return };
+    let charges = seismic::Charges::tally(&device);
     let Ok(path) = std::env::var("MAGNITUDE_GGUF_26B") else {
         return;
     };
@@ -628,7 +635,7 @@ fn real_26b_grouped_physical_f16_operands() {
         let bytes = resident
             .repack_host(format.source(), &shape, &external)
             .unwrap();
-        Tensor::from_host(&device, resident, &shape, &bytes).unwrap()
+        Tensor::from_host(&charges, resident, &shape, &bytes).unwrap()
     };
     let gate = load("blk.0.ffn_gate_up_exps.weight", h, f, 0, f * 2);
     let up = load("blk.0.ffn_gate_up_exps.weight", h, f, f, f * 2);
@@ -638,40 +645,43 @@ fn real_26b_grouped_physical_f16_operands() {
         .into_iter()
         .map(bf16_round)
         .collect::<Vec<_>>();
-    let input = normalized(&residual(&gguf, m, false), &norm, m, h);
+    let (input, _) = normalized(&residual(&gguf, m, false), &norm, m, h);
     let input = bf16_tensor(&device, &[m as u64, h as u64], &input);
     let order = (0..e * t).map(|i| (i % m) as i32).collect::<Vec<_>>();
     let order = i32_tensor(&device, &[e as u64, t as u64], &order);
     let blocks = i32_tensor(&device, &[e as u64], &(0..e as i32).collect::<Vec<_>>());
     let form = |operand| {
-        magnitude_kernels::routed_experts::native_for_device_with(
+        declared::prepared(
             &device,
-            magnitude_kernels::routed_experts::Elements {
+            &magnitude_kernels::routed_experts::native_entry_with(magnitude_kernels::routed_experts::Elements {
                 A: Element::bf16(),
                 EGW: gate.element(),
                 EUW: up.element(),
                 EDW: down.element(),
-            },
+            }),
             &NativeSpecialization::new()
                 .with_static("H", h as u64)
                 .with_static("F", f as u64)
                 .with_static("GS", 0)
                 .with_static("US", 0)
                 .with_static("LB", 0)
+                .with_static("CD", 1)
+                .with_param("INT8", 0)
                 .with_param("OPERAND", operand),
         )
         .unwrap()
     };
     // The GGUF's experts are unscaled: the scale ports are absent.
-    let unscaled = Tensor::zeros(&device, Element::f32(), &[0]).unwrap();
+    let unscaled = Tensor::zeros(&charges, Element::f32(), &[0]).unwrap();
     // Every block used, over every row; no map.
     let (rows, used) = (i32_tensor(&device, &[1], &[m as i32]), i32_tensor(&device, &[1], &[e as i32]));
     let (map, step) = (
-        Tensor::zeros(&device, Element::i32(), &[0, magnitude_kernels::constants::MAP_WORDS]).unwrap(),
-        Tensor::zeros(&device, Element::i32(), &[0]).unwrap(),
+        Tensor::zeros(&charges, Element::i32(), &[0, magnitude_kernels::constants::MAP_WORDS]).unwrap(),
+        Tensor::zeros(&charges, Element::i32(), &[0]).unwrap(),
     );
-    let first = Tensor::zeros(&device, Element::i32(), &[1]).unwrap();
-    let no_limit = Tensor::zeros(&device, Element::i32(), &[0, 0]).unwrap();
+    let first = Tensor::zeros(&charges, Element::i32(), &[1]).unwrap();
+    let no_limit = Tensor::zeros(&charges, Element::i32(), &[0, 0]).unwrap();
+    let chunk_div = Tensor::zeros(&charges, Element::i32(), &[0, 1]).unwrap();
     let args = || magnitude_kernels::routed_experts::Args {
         first: &first,
         rows: &rows,
@@ -689,13 +699,14 @@ fn real_26b_grouped_physical_f16_operands() {
         records_down: &down,
         activation: 1,
         glu_limit: &no_limit,
+        chunk_div: &chunk_div,
         gate_scale: &unscaled,
         up_scale: &unscaled,
     };
     let baseline = form(0);
     let physical = form(1);
-    let left = read_bf16(&baseline.call(args()).unwrap().value);
-    let right = read_bf16(&physical.call(args()).unwrap().value);
+    let left = read_bf16(&baseline.call(&charges, args()).unwrap().value);
+    let right = read_bf16(&physical.call(&charges, args()).unwrap().value);
     assert!(left.iter().chain(&right).all(|x| x.is_finite()));
     let scale = (left.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / left.len() as f64).sqrt();
     let rms = (left

@@ -8,6 +8,7 @@
 // overlaps the state traffic. Grid z = B zeroes the mixed rows no slot
 // covers. ROWS never changes bits, and `state_space_chunk` gives its short
 // slots the same bits.
+#define KERNEL_A SEISMIC_ELEMENT_A
 #define SSS_LANE_ROWS (SEISMIC_TUNE_ROWS / 4)
 // Rows whose inputs are staged at once: 8 KiB each of B and C.
 #define SSS_SPAN (2048 / SEISMIC_DIM_N)
@@ -26,10 +27,10 @@ kernel void state_space_step(
     device const int *previous_bank [[buffer(SEISMIC_BUFFER_PREVIOUS_BANK)]],
     device const int *previous_tape [[buffer(SEISMIC_BUFFER_PREVIOUS_TAPE)]],
     device const int *following_bank [[buffer(SEISMIC_BUFFER_FOLLOWING_BANK)]],
-    device const ulong *window [[buffer(SEISMIC_BUFFER_WINDOW)]],
-    device const ulong *state [[buffer(SEISMIC_BUFFER_STATE)]],
-    device const ulong *tape [[buffer(SEISMIC_BUFFER_TAPE)]],
-    device state_space::Storage *mixed [[buffer(SEISMIC_RESULT_0_BUFFER)]],
+    SEISMIC_OUT_WINDOW_PARAM(window),
+    SEISMIC_OUT_STATE_PARAM(state),
+    SEISMIC_OUT_TAPE_PARAM(tape),
+    SEISMIC_RESULT_0_PARAM(mixed),
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
@@ -42,7 +43,7 @@ kernel void state_space_step(
     threadgroup float delta_block[SSS_SPAN];
     threadgroup float decay_block[SSS_SPAN];
     const state_space::Operands in{projection, convolution, convolution_bias, rate, time_bias, skip, window, state,
-        tape, mixed, seismic_words};
+        tape, element::Out<activation::Act>(mixed), seismic_words};
     const versions::Slots slots{segments, stop, previous_bank, previous_tape, following_bank};
     const uint head = group.x;
     const ulong block_row0 = ulong(group.y) * SEISMIC_TUNE_ROWS;
@@ -52,6 +53,7 @@ kernel void state_space_step(
         return;
     }
     const versions::Slot slot = versions::slot_of(slots, group.z, seismic_words);
+    if (slot.lo == slot.hi) return;
     // The successor bank's window is no slot's source, so it is written first.
     if (group.y == 0)
         state_space::publish_window(in, slot, head, thread_index, threadgroup_shape.x);

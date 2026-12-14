@@ -1,23 +1,24 @@
-import { userInfo } from "node:os"
 import { Effect } from "effect"
-import { FileSystem } from "@effect/platform"
-import { BunFileSystem } from "@effect/platform-bun"
-import { MAC_SERVER_LABEL, MAC_SERVER_PLIST, SERVER_USER, isServerProfileActive } from "@magnitudedev/daemon-management/desktop-native"
 import type { UpdateOwner } from "@magnitudedev/release/hosted-update"
 
 /**
- * Who is running `serve`: the system service set up by `magnitude server setup`, or a person in a
- * terminal. On Linux the service is the `magnitude` user under the server profile; on macOS it is the
- * LaunchDaemon job (launchd names it in XPC_SERVICE_NAME), which runs as the person who set it up.
+ * Classifies `serve` for update checks and shutdown instructions: a service manager
+ * (systemd sets INVOCATION_ID and, since systemd 248, SYSTEMD_EXEC_PID for the process
+ * it launched; launchd is the parent of a job it starts; a Windows service or a task run
+ * before sign-in runs in session 0, `windowsServiceSession`), or a person in a terminal.
  */
-export const resolveServeOwner = Effect.gen(function* () {
-  const server = yield* isServerProfileActive(process.platform).pipe(Effect.provide(BunFileSystem.layer))
-  const service = process.platform === "linux" ? server && userInfo().username === SERVER_USER
-    : process.platform === "darwin" && process.env.XPC_SERVICE_NAME === MAC_SERVER_LABEL
-  return { server, owner: (service ? "service" : "headless") satisfies UpdateOwner as UpdateOwner }
+export const resolveServeOwner = (windowsServiceSession: Effect.Effect<boolean>) => Effect.gen(function* () {
+  if (process.platform === "win32") {
+    const owner: UpdateOwner = (yield* windowsServiceSession) ? "service" : "headless"
+    return owner
+  }
+  // Child processes inherit INVOCATION_ID from a parent systemd unit; systemd 248+
+  // sets SYSTEMD_EXEC_PID to the unit's main process PID so descendants are not
+  // misclassified as managed services.
+  const systemd = process.platform === "linux"
+    && process.env.INVOCATION_ID !== undefined
+    && (process.env.SYSTEMD_EXEC_PID === undefined || process.env.SYSTEMD_EXEC_PID === String(process.pid))
+  const launchd = process.platform === "darwin" && process.ppid === 1
+  const owner: UpdateOwner = systemd || launchd ? "service" : "headless"
+  return owner
 })
-
-/** Whether `magnitude server setup` has registered the service on this machine. */
-export const isServerSetUp = (process.platform === "darwin"
-  ? Effect.flatMap(FileSystem.FileSystem, fs => fs.exists(MAC_SERVER_PLIST)).pipe(Effect.orElseSucceed(() => false))
-  : isServerProfileActive(process.platform)).pipe(Effect.provide(BunFileSystem.layer))

@@ -1,22 +1,24 @@
-use super::records::reserved_record;
 use crate::error::PlanError;
 use crate::planning::weights::{Holding, WeightPlan, representation_bytes};
 use magnitude_family_contracts::{ImportTransform, ModelDefinition, Operator, WeightRole, WeightScope};
 use std::num::NonZeroU64;
 
 /// A stored table (`TableFill::Stored`, an n-gram table) whose slots the
-/// bank holds: `[records, record_rows, width]` in reserved storage, each
-/// record the least whole number of rows filling whole granules (the unit
-/// its storage commits, and Metal's chunk), committed from `floor` records
-/// up to every one (its plan's ceiling: the fewest records holding the
-/// slots a fixed table holds, at most the whole records its rows fill).
+/// bank holds: `[records, record_rows, width]`, each record one granule of
+/// the bank's pool holding the most whole rows it fits, committed from
+/// `floor` records up to every one (its plan's ceiling: the fewest records
+/// holding the slots a fixed table holds, at most the whole records its
+/// rows fill).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BankTable {
     pub role: WeightRole,
+    /// Additional weight roles that share this exact physical stored table
+    /// (deduplicated when backing, subrange, layout, and holding all match).
+    pub shared_roles: Vec<WeightRole>,
     /// Its ceiling: more than its floor.
     pub records: NonZeroU64,
     pub record_rows: NonZeroU64,
-    /// A record's resident bytes.
+    /// A record's resident bytes: at most a granule.
     pub record_bytes: NonZeroU64,
     /// The least records it holds: those of the most rows one step names.
     pub floor: u64,
@@ -27,18 +29,61 @@ pub struct BankTable {
 }
 
 impl BankTable {
+    /// Every weight role backed by this table: its primary role and any
+    /// deduplicated sibling roles.
+    pub fn roles(&self) -> impl Iterator<Item = WeightRole> + '_ {
+        std::iter::once(self.role).chain(self.shared_roles.iter().copied())
+    }
+
+    /// Whether `role` is backed by this table.
+    pub fn has_role(&self, role: WeightRole) -> bool {
+        self.role == role || self.shared_roles.contains(&role)
+    }
+
+    /// Whether `other` addresses the exact same physical stored table:
+    /// identical backing (`storage_identity`), subrange/descriptor, layout,
+    /// and holding/mutability.
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        self.fixed.storage_identity() == other.fixed.storage_identity()
+            && self.fixed.descriptor == other.fixed.descriptor
+            && self.fixed.source == other.fixed.source
+            && self.fixed.upload == other.fixed.upload
+            && self.fixed.shape == other.fixed.shape
+            && self.fixed.scale == other.fixed.scale
+            && self.fixed.bound == other.fixed.bound
+            && self.fixed.holding == other.fixed.holding
+            && self.records == other.records
+            && self.record_rows == other.record_rows
+            && self.record_bytes == other.record_bytes
+            && self.stored_row_bytes == other.stored_row_bytes
+    }
+
+    /// Merge a deduplicated sibling table sharing this physical stored table,
+    /// keeping the maximum floor and recording its role(s).
+    pub(super) fn merge_shared(&mut self, other: &Self) {
+        debug_assert!(self.shares_storage_with(other));
+        self.floor = self.floor.max(other.floor);
+        for role in other.roles() {
+            if !self.has_role(role) {
+                self.shared_roles.push(role);
+            }
+        }
+    }
+
     /// The table of `fixed`, the stored table of an n-gram input whose
-    /// steps name at most `step_rows` rows, held in records of `reservation`;
-    /// none where its host-filled slots cannot be reserved (the host does not
-    /// address reserved bytes) or its floor fills its ceiling.
-    pub fn of(fixed: &WeightPlan, step_rows: u64, reservation: seismic::Reservation) -> Result<Option<Self>, String> {
+    /// steps name at most `step_rows` rows, held in records of `granule`
+    /// bytes, the bank's pool's: none where a row exceeds a granule or its
+    /// floor fills its ceiling.
+    pub fn of(fixed: &WeightPlan, step_rows: u64, granule: u64) -> Result<Option<Self>, String> {
         let width = fixed.table_width();
         let row = representation_bytes(fixed.resident, &[1, width])?;
-        let granule = NonZeroU64::new(reservation.granule).ok_or("a reservation backs no granule")?;
-        // The least rows filling whole granules: the granule over what it
-        // shares with a row, at least one.
-        let record_rows = NonZeroU64::new(granule.get() / gcd(granule.get(), row))
-            .expect("a granule's quotient by one of its divisors is at least one");
+        if row == 0 {
+            return Err("a stored table's row has no bytes".to_owned());
+        }
+        // The most whole rows a granule holds.
+        let Some(record_rows) = NonZeroU64::new(granule / row) else {
+            return Ok(None);
+        };
         // No more slots than the table has rows: a record past them could
         // never hold one (`StoredTable::new` refuses it).
         let records = fixed
@@ -48,57 +93,51 @@ impl BankTable {
         let floor = step_rows.div_ceil(record_rows.get());
         // A table whose floor fills its ceiling is not banked: one banked
         // holds more records than its floor, so at least one.
-        let Some(records) = NonZeroU64::new(records).filter(|records| reservation.host_addressed && records.get() > floor)
-        else {
+        let Some(records) = NonZeroU64::new(records).filter(|records| records.get() > floor) else {
             return Ok(None);
         };
         Ok(Some(Self {
             role: fixed.role,
+            shared_roles: Vec::new(),
             records,
             record_rows,
-            record_bytes: reserved_record(
-                row.checked_mul(record_rows.get()).ok_or("a banked table's record bytes overflow")?,
-            )?,
+            record_bytes: NonZeroU64::new(row * record_rows.get()).expect("whole rows of a granule have bytes"),
             floor,
             stored_row_bytes: representation_bytes(fixed.upload, &[1, width])?,
             fixed: fixed.clone(),
         }))
     }
 
-    /// What `committed` of its records are charged in `reservation`, their
-    /// record table included (`Reservation::charge`).
-    pub fn charge(&self, reservation: seismic::Reservation, committed: u64) -> Result<u64, String> {
-        committed
-            .checked_mul(self.record_bytes.get())
-            .and_then(|bytes| reservation.charge(seismic::ReservedRecords::of(self.record_bytes), self.records.get(), bytes))
-            .ok_or_else(|| "banked table charge overflows".to_owned())
+    /// What `committed` of its records are charged in a pool of `granule`
+    /// bytes in `block`s: a granule each, in the whole blocks holding them
+    /// ([`seismic::BlockSize::charge`]). The pool's charge: what its blocks
+    /// cost, the granules no record holds with them.
+    pub fn charge(block: seismic::BlockSize, granule: u64, committed: u64) -> Result<u64, String> {
+        block.charge(granule, committed).ok_or_else(|| "banked table charge overflows".to_owned())
     }
 
-    /// The table's plan as the bank holds it, every record committed: its
-    /// records' backing, beside the table of them every stored table's
-    /// slots hold (`WeightPlan::record_table_entries`).
-    pub(super) fn plan(&self, reservation: seismic::Reservation) -> Result<WeightPlan, String> {
+    /// What `held` of its records hold in a pool of `granule` bytes: a
+    /// granule each. The table's own charge, its plan's and its slots'
+    /// (`StoredTable::charged_bytes`); the rest of the whole blocks holding
+    /// them ([`Self::charge`]) are the pool's spare granules, the bank's
+    /// (`ExpertBankPlan::storage_beyond_records`).
+    pub fn held_bytes(granule: u64, held: u64) -> Result<u64, String> {
+        granule.checked_mul(held).ok_or_else(|| "banked table records' bytes overflow".to_owned())
+    }
+
+    /// The table's plan as the bank holds it, every record held in a pool
+    /// of `granule` bytes ([`Self::held_bytes`]), beside the table of them
+    /// every stored table's slots hold (`WeightPlan::record_table_entries`).
+    pub(super) fn plan(&self, granule: u64) -> Result<WeightPlan, String> {
         let mut plan = self.fixed.clone();
         plan.shape = vec![self.records.get(), self.record_rows.get(), self.fixed.table_width()];
-        plan.resident_bytes = self
-            .records
-            .get()
-            .checked_mul(self.record_bytes.get())
-            .and_then(|bytes| reservation.of_records(seismic::ReservedRecords::of(self.record_bytes)).backing(bytes))
-            .ok_or("a banked table's backing overflows")?;
+        plan.resident_bytes = Self::held_bytes(granule, self.records.get())?;
         let slots = plan.table_slots();
         if let Holding::Streamed(streamed) = &mut plan.holding {
             streamed.directory = super::super::DirectoryForm::of(streamed.table_rows, slots);
         }
         Ok(plan)
     }
-}
-
-pub(super) fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
 }
 
 /// The table rows one position of the n-gram input whose stored table is
@@ -119,21 +158,37 @@ pub(super) fn stored_table_heads(definition: &ModelDefinition, role: WeightRole)
 
 /// The first row of each stored expert's matrix an expert stack takes: 0
 /// for a stack stored whole, the range's first for a range of each expert's
-/// rows (`ImportTransform::Rows`, Gemma's gate‖up halves); `None` for a
-/// stack whose host-prepared bytes are not one range of each stored expert.
-/// A second-level scale leaves the bytes as stored.
+/// rows (`ImportTransform::Rows`, Gemma's / Inkling 2's gate‖up halves);
+/// `None` for a stack whose host-prepared bytes are not one range of each
+/// stored expert. A second-level scale leaves the bytes as stored, as does
+/// a grid of block scales (`ScaleBlocks`: the source's own second part)
+/// whenever any row range aligns with the grid's row tile (`tile[0]`).
 pub(super) fn stored_rows(descriptor: &magnitude_family_contracts::WeightDescriptor) -> Option<u64> {
     let mut start = 0;
+    let mut rows = 0;
     let mut ranges = 0;
+    let mut grid_row_tile: Option<u64> = None;
     for transform in &descriptor.transforms {
         match transform {
             ImportTransform::ScaleByTensor { .. } => {}
+            ImportTransform::ScaleBlocks { tile, .. } => grid_row_tile = Some(tile[0]),
             ImportTransform::Rows(range) => {
                 start = range.start;
+                rows = range.rows;
                 ranges += 1;
             }
             _ => return None,
         }
     }
-    (ranges <= 1).then_some(start)
+    if ranges > 1 {
+        return None;
+    }
+    if ranges == 1 {
+        if let Some(tile_rows) = grid_row_tile {
+            if tile_rows == 0 || start % tile_rows != 0 || rows % tile_rows != 0 {
+                return None;
+            }
+        }
+    }
+    Some(start)
 }

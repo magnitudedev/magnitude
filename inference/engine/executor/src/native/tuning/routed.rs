@@ -3,7 +3,9 @@
 //! `routed_route_shared` and `routed_gate_up` where the backend declares the
 //! former, and `routed_output`) are tuned at the decode row points, the grouped
 //! entries (`routed_group`, `routed_experts`,
-//! `routed_combine`) at the grouped ones. Routing tables are synthetic:
+//! `routed_combine`) at the grouped ones; each projecting entry is tuned
+//! per row range of the rows it serves (`ranged::row_ranges` of
+//! [`DECODE_SERVED`] or [`GROUPED_SERVED`]). Routing tables are synthetic:
 //! every row selects distinct experts with the uneven expert loads of real
 //! routing (`routes`), and the grouped tables are formed from them exactly as
 //! `routed_group` forms them.
@@ -13,20 +15,23 @@
 
 use super::cases::scale_extent;
 use super::{
-    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points,
-    served_row_points,
+    CaseState, EntryTuning, ModelInputs, PointShape, RoutedWork, TuningInputs, TuningLimits,
+    UnitWork, experts_text, row_points, served_row_points, served_row_points_up_to,
 };
-use crate::operators::routed::fused_graph::{DECODE_ROWS, TILE_ROWS, grouped_blocks};
-use crate::planning::{BankBinding, HINT_LEADS, HintWeight};
+use std::collections::BTreeMap;
+use crate::operators::routed::fused_graph::{TILE_ROWS, grouped_blocks};
+use crate::planning::{BankBinding, RoutedBinding};
 use magnitude_family_contracts::{GluLimit, Operator, RouteNormalization, WeightKind, WeightScope};
 use magnitude_kernels::constants::{
-    DECODE_GRIDS, MAP_RECORD, MAP_WORDS, POLICY_PRICED, POLICY_WORDS, SOURCE_ROWS, STEP_LOW, STEP_WORDS,
+    MAP_RECORD, MAP_WORDS, POLICY_LINK_NS, POLICY_PRICED, POLICY_WORDS, SOURCE_ROWS, STEP_WORDS, VERIFY_ROWS,
 };
 use magnitude_kernels::{
-    routed_combine, routed_expand, routed_experts, routed_gate_up, routed_group, routed_output,
-    routed_output_project, routed_route, routed_route_shared, routed_route_streamed,
+    routed_combine, routed_expand, routed_experts, routed_gate_up, routed_gate_up_part, routed_group,
+    routed_output, routed_output_project, routed_output_streamed, routed_route,
+    routed_route_shared, routed_route_streamed,
 };
 use seismic::{BuildError, Element, Tensor};
+use std::ops::Range;
 
 /// The routed geometry every case of one binding shares.
 #[derive(Clone, Copy, Debug)]
@@ -38,26 +43,95 @@ pub(crate) struct RoutedShape {
     pub shared: u64,
 }
 
-/// The decode points: row counts the decode form serves.
-pub(crate) fn decode_points(limits: TuningLimits) -> Vec<PointShape> {
-    served_row_points(limits, |rows| rows <= DECODE_ROWS)
+impl RoutedShape {
+    /// The geometry of the fused form's `binding`.
+    pub(crate) fn of(binding: &RoutedBinding) -> Self {
+        Self {
+            hidden: binding.hidden,
+            experts: binding.experts,
+            selected: binding.selected,
+            features: binding.features,
+            shared: binding.shared,
+        }
+    }
+
+    /// The local expert-stack geometry of the fused form's `binding`
+    /// (`local_experts` equals `experts` when all experts live on one rank).
+    pub(crate) fn local_of(binding: &RoutedBinding) -> Self {
+        Self {
+            experts: binding.local_experts,
+            ..Self::of(binding)
+        }
+    }
+
+    pub(crate) fn routed_work(&self, experts: u64, projections: u64) -> RoutedWork {
+        RoutedWork {
+            experts,
+            selected: self.selected,
+            projections,
+            hidden: self.hidden,
+            features: self.features,
+        }
+    }
 }
 
-/// The grouped points: row counts past the decode form.
+/// The rows the decode form serves.
+pub(crate) const DECODE_SERVED: Range<u64> = 1..VERIFY_ROWS + 1;
+
+/// The rows the grouped form serves: every row past the decode form.
+pub(crate) const GROUPED_SERVED: Range<u64> = VERIFY_ROWS + 1..u64::MAX;
+
+/// The smallest row count of a merged-pass grouped expert invocation:
+/// above `1024` rows, merged prompt passes amortize per-expert setup across
+/// multiple blocks per expert and compete in a different form regime from
+/// small-grouped launches (`9..1025`).
+pub(crate) const MERGED_PASS_FROM: u64 = 1025;
+
+/// The decode points: row counts the decode form serves.
+pub(crate) fn decode_points(limits: TuningLimits) -> Vec<PointShape> {
+    served_row_points(limits, |rows| DECODE_SERVED.contains(&rows))
+}
+
+/// The grouped points: row counts past the decode form, up to `limits.max_rows`.
 pub(crate) fn grouped_points(limits: TuningLimits) -> Vec<PointShape> {
-    served_row_points(limits, |rows| rows > DECODE_ROWS)
+    served_row_points(limits, |rows| GROUPED_SERVED.contains(&rows))
+}
+
+/// The grouped points for entries that execute merged prompt passes
+/// (`routed_experts`, `routed_experts_up`): row counts past the decode form,
+/// up to `limits.max_pass_rows`.
+pub(crate) fn grouped_pass_points(limits: TuningLimits) -> Vec<PointShape> {
+    served_row_points_up_to(limits.max_pass_rows, |rows| GROUPED_SERVED.contains(&rows))
 }
 
 /// Distinct experts per row with the uneven expert loads of real routing: the
-/// expert of popularity rank r is (101 r) mod E (a permutation: 101 is prime
-/// and no expert count is a multiple of it) with popularity 1 / sqrt(r + 1),
-/// and each row draws its choices by popularity without replacement from a
-/// fixed-seed generator. A grouped point then holds blocks of every live-row
-/// count, from one row to full tiles, and experts with no rows.
+/// expert of popularity rank r is (p r) mod E, p the first of 101, 103 and 107
+/// that E is no multiple of (a permutation: p is prime; a bank's slot count
+/// may be a multiple of 101), and each row draws its choices by popularity
+/// without replacement from a fixed-seed generator.
+///
+/// Decode verify bursts (`rows <= VERIFY_ROWS`) use Zipf popularity
+/// `1 / (r + 1)^1.4` so an 8-row burst (`M=8, K=10, E=256..512`) shares
+/// ~45-55% of its picks (`U(8) ~ 38-42` unique experts out of 80).
+/// Grouped prefill passes (`rows > VERIFY_ROWS`) span diverse tokens across
+/// load-balanced experts and use `1 / (r + 1)^0.5`: `1.4` at `M=2048`
+/// starves 86% of experts to `<= 32` rows (median 6) while keeping the top
+/// experts L2-resident, inverting `BM=64, INT8=1` vs `BM=32, INT8=0`.
 pub(crate) fn routes(rows: u64, shape: RoutedShape) -> Vec<i32> {
+    assert!(
+        shape.experts >= shape.selected,
+        "invariant violated: tuning routes() needs at least {} distinct experts per row, got {}",
+        shape.selected,
+        shape.experts
+    );
     let experts = shape.experts as usize;
+    let stride = [101, 103, 107]
+        .into_iter()
+        .find(|prime| experts % prime != 0)
+        .expect("an expert count is a multiple of none of 101, 103 and 107");
+    let exponent = if rows <= VERIFY_ROWS { 1.4 } else { 0.5 };
     let popularity = (0..experts)
-        .map(|rank| 1.0 / ((rank + 1) as f64).sqrt())
+        .map(|rank| 1.0 / ((rank + 1) as f64).powf(exponent))
         .collect::<Vec<_>>();
     let total = popularity.iter().sum::<f64>();
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -81,7 +155,7 @@ pub(crate) fn routes(rows: u64, shape: RoutedShape) -> Vec<i32> {
             }
             taken[rank] = true;
             remaining -= popularity[rank];
-            routes.push(((rank * 101) % experts) as i32);
+            routes.push(((rank * stride) % experts) as i32);
         }
     }
     routes
@@ -167,6 +241,7 @@ impl RoutedRouteTuning {
         routed_route::Elements {
             NW: self.norm,
             RW: self.router,
+            SRW: Element::f32(),
             A: self.activation,
         }
     }
@@ -215,6 +290,23 @@ impl EntryTuning for RoutedRouteTuning {
         ])
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(RoutedWork {
+            experts: 1,
+            selected: 1,
+            projections: 1,
+            hidden: self.shape.hidden,
+            features: self.shape.experts,
+        })
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.routed_work().expect("RoutedRouteTuning defines routed work"),
+            weights: vec![self.router],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         if self.decode {
             row_points(limits)
@@ -245,7 +337,10 @@ impl EntryTuning for RoutedRouteTuning {
                     )?,
                     norm: inputs.input_norm(scope, WeightKind::InputNorm, self.norm, norm)?,
                     router: inputs.weight(scope, WeightKind::Router)?,
-                    shared_router: inputs.weight(scope, WeightKind::SharedRouter)?,
+                    shared_router: match inputs.weight(scope, WeightKind::SharedRouter) {
+                        Ok(t) => t,
+                        Err(_) => inputs.scratch(Element::f32(), &[shape.hidden])?,
+                    },
                     routes: inputs.state(routes, 0..rows)?,
                     scores: inputs.state(scores, 0..rows)?,
                     epsilon: self.epsilon,
@@ -328,6 +423,24 @@ impl EntryTuning for RoutedRouteSharedTuning {
         ])
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        let shape = self.route.shape;
+        Some(RoutedWork {
+            experts: 1,
+            selected: 1,
+            projections: 1,
+            hidden: shape.hidden,
+            features: shape.experts + 2 * shape.shared,
+        })
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.routed_work().expect("RoutedRouteSharedTuning defines routed work"),
+            weights: vec![self.route.router, self.shared_gate, self.shared_up],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -338,15 +451,27 @@ impl EntryTuning for RoutedRouteSharedTuning {
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, BuildError> {
         let scopes = TuningInputs::rotation_scopes(&self.route.scopes, point);
+        let shape = self.route.shape;
         self.route
             .rotation(inputs, point)?
             .into_iter()
             .zip(scopes)
             .map(|(route, scope)| {
+                let (shared_gate, shared_up) = if shape.shared == 0 {
+                    (
+                        inputs.scratch(self.shared_gate, &[0, shape.hidden])?,
+                        inputs.scratch(self.shared_up, &[0, shape.hidden])?,
+                    )
+                } else {
+                    (
+                        inputs.weight(scope, WeightKind::SharedGate)?,
+                        inputs.weight(scope, WeightKind::SharedUp)?,
+                    )
+                };
                 Ok(RoutedRouteSharedCase {
                     route,
-                    shared_gate: inputs.weight(scope, WeightKind::SharedGate)?,
-                    shared_up: inputs.weight(scope, WeightKind::SharedUp)?,
+                    shared_gate,
+                    shared_up,
                 })
             })
             .collect()
@@ -376,82 +501,18 @@ impl EntryTuning for RoutedRouteSharedTuning {
     generated_entry!(routed_route_shared, this => routed_route_shared::Elements {
         NW: this.route.norm,
         RW: this.route.router,
+        SRW: Element::f32(),
         SGW: this.shared_gate,
         SUW: this.shared_up,
         A: this.route.activation,
     });
 }
 
-/// The layer each lead of a streamed layer's route binds
-/// (`ExpertBankPlan::lead_layer`), each with what the route reads of it
-/// (`BankLayer::hinted`); none for the last streamed layer, which hints
-/// nothing.
-pub(crate) fn streamed_hint<'p>(
-    inputs: &ModelInputs<'p>,
-    scope: WeightScope,
-) -> Result<Vec<(WeightScope, &'p [HintWeight])>, String> {
-    let bank = inputs
-        .load
-        .expert_bank()
-        .ok_or("a streamed layer's load holds no bank")?;
-    let (index, _) = bank
-        .layer(scope)
-        .ok_or_else(|| format!("{scope:?} is not a streamed layer"))?;
-    // Each lead's layer (`ExpertBankPlan::lead_layer`); none where the
-    // layer predicts none and binds its own.
-    Ok((0..HINT_LEADS as usize)
-        .map(|lead| bank.lead_layer(index, lead))
-        .filter(|&layer| layer != index)
-        .map(|layer| (bank.layers()[layer].scope, bank.layers()[layer].hinted.as_slice()))
-        .collect())
-}
-
-/// The hint ports of kinds `kinds` at every lead a route binds: of each
-/// lead, the layer `hinted` (`streamed_hint`) names there; of every lead,
-/// its `own` where `hinted` names none.
-pub(crate) fn lead_ports<const N: usize>(
-    inputs: &mut TuningInputs<'_, '_>,
-    hinted: &[(WeightScope, &[HintWeight])],
-    kinds: [WeightKind; N],
-    own: [&Tensor; N],
-) -> Result<[[Tensor; N]; HINT_LEADS as usize], BuildError> {
-    let mut leads = Vec::with_capacity(HINT_LEADS as usize);
-    for lead in 0..HINT_LEADS as usize {
-        let mut ports = Vec::with_capacity(N);
-        for (&kind, own) in kinds.iter().zip(own) {
-            ports.push(hint_port(inputs, hinted.get(lead).copied(), kind, own)?);
-        }
-        leads.push(<[Tensor; N]>::try_from(ports).unwrap_or_else(|_| unreachable!("N ports")));
-    }
-    Ok(<[[Tensor; N]; HINT_LEADS as usize]>::try_from(leads).unwrap_or_else(|_| unreachable!("a port set per lead")))
-}
-
-/// A hint port of the layer `hinted` predicts, of `kind`: that layer's own
-/// weight where the route reads it (`HintWeight::element`), else `own`,
-/// the hinting layer's port, as serving binds them
-/// (`operators::routed::streamed::StreamedLayer::hints`).
-pub(crate) fn hint_port(
-    inputs: &mut TuningInputs<'_, '_>,
-    hinted: Option<(WeightScope, &[HintWeight])>,
-    kind: WeightKind,
-    own: &Tensor,
-) -> Result<Tensor, BuildError> {
-    let next = hinted.filter(|(_, hints)| {
-        hints
-            .iter()
-            .any(|hint| hint.kind == kind && hint.element.is_some())
-    });
-    match next {
-        Some((scope, _)) => inputs.weight(scope, kind),
-        None => Ok(own.clone()),
-    }
-}
-
 /// The bank operands of a streamed layer's route or selection
 /// (`routed_route_streamed`, `routed_select_streamed`) at one point of
 /// `rows` rows, in the storage the bank holds each in
-/// (`ExpertBankPlan::layout`: its words host-shared, its grids and the
-/// step's sources the device's): a group map of the layer's experts alone
+/// (`ExpertBankPlan::layout`: its words host-shared, the step's sources
+/// the device's): a group map of the layer's experts alone
 /// (`home` 0) that holds none of them, and where the bank has a host tier a
 /// tier map that holds none either, so every choice is requested and, across
 /// a link, assigned (the resolve's most work); policy words clear (no layer
@@ -470,26 +531,32 @@ pub(crate) struct BankOperands {
     /// The file table (`BankPart::FileTable`), whose step's slot the route
     /// requests.
     pub file: CaseState,
-    pub grids: CaseState,
     pub sources: CaseState,
-    pub next_policy: Tensor,
-    pub rings: CaseState,
     pub routing: CaseState,
+    /// The key records (`BankPart::Keys`), of its binding's experts.
+    pub keys: CaseState,
+    pub front: CaseState,
+    /// The landing launch's grid the route writes, of `land_groups`
+    /// threadgroups while it lands (`Placer::land_groups`).
+    pub land_grid: CaseState,
+    pub land_groups: i32,
 }
 
 impl BankOperands {
     pub fn new(
         inputs: &mut TuningInputs<'_, '_>,
         bank: BankBinding,
-        ahead: u64,
         rows: u64,
     ) -> Result<Self, BuildError> {
         let step = words(inputs, &[STEP_WORDS])?;
-        step.store_release(4 * STEP_LOW, 1)?;
-        // Priced, over zero lines: a sited route's assignment runs.
+        for (word, value) in magnitude_kernels::step_words(1, 0).into_iter().enumerate() {
+            step.store_release(4 * word as u64, u32::from_ne_bytes(value.to_ne_bytes()))?;
+        }
+        // Priced, with link > cpu: a sited route's assignment runs and offloads to CPU.
         let policy = words(inputs, &[POLICY_WORDS])?;
         policy.store_release(4 * POLICY_PRICED, 1)?;
-        let (ring, flight) = (bank.words.ring_words(), bank.words.flight);
+        policy.store_release(4 * POLICY_LINK_NS, 1)?;
+        let (flight, ring) = (bank.words.flight, bank.words.ring_words());
         Ok(Self {
             map: unmapped(inputs, &[bank.experts, MAP_WORDS], MAP_WORDS, MAP_RECORD)?,
             tier: unmapped(inputs, &[tier_experts(bank)], 1, 0)?,
@@ -497,21 +564,23 @@ impl BankOperands {
             sited: i32::from(bank.tier > 0),
             step,
             file: written(inputs, words(inputs, &bank.words.file().extents())?)?,
-            grids: written(inputs, inputs.scratch(Element::i32(), &[DECODE_GRIDS, 3])?)?,
             sources: written(inputs, inputs.scratch(Element::i32(), &[SOURCE_ROWS, rows, bank.selected])?)?,
-            next_policy: words(inputs, &[POLICY_WORDS])?,
-            rings: written(inputs, words(inputs, &[ahead, ring])?)?,
             routing: written(inputs, words(inputs, &[flight, bank.words.routing_words()])?)?,
+            keys: written(inputs, words(inputs, &[flight, magnitude_kernels::constants::VERIFY_ROWS, bank.experts])?)?,
+            front: written(inputs, words(inputs, &[ring])?)?,
+            land_grid: written(inputs, words(inputs, &[3])?)?,
+            land_groups: bank.placer.land_groups(),
         })
     }
 
-    pub fn states(&self) -> [(&'static str, &CaseState); 5] {
+    pub fn states(&self) -> [(&'static str, &CaseState); 6] {
         [
             ("file", &self.file),
-            ("grids", &self.grids),
             ("sources", &self.sources),
-            ("rings", &self.rings),
             ("routing", &self.routing),
+            ("keys", &self.keys),
+            ("front", &self.front),
+            ("land_grid", &self.land_grid),
         ]
     }
 }
@@ -526,8 +595,8 @@ pub(crate) fn tier_experts(bank: BankBinding) -> u64 {
 }
 
 /// Zeroed i32 words of `extents`, host-shared as the bank holds them.
-fn words(inputs: &TuningInputs<'_, '_>, extents: &[u64]) -> Result<Tensor, BuildError> {
-    Ok(Tensor::shared(inputs.device, Element::i32(), extents)?)
+pub(crate) fn words(inputs: &TuningInputs<'_, '_>, extents: &[u64]) -> Result<Tensor, BuildError> {
+    Ok(Tensor::shared(inputs.charges, Element::i32(), extents)?)
 }
 
 /// Words of `extents` whose record word (`record` of each row of `width`
@@ -542,15 +611,16 @@ fn unmapped(inputs: &TuningInputs<'_, '_>, extents: &[u64], width: u64, record: 
 }
 
 /// `tensor` as a state the entry may write whole.
-fn written(inputs: &TuningInputs<'_, '_>, tensor: Tensor) -> Result<CaseState, BuildError> {
+pub(crate) fn written(inputs: &TuningInputs<'_, '_>, tensor: Tensor) -> Result<CaseState, BuildError> {
     let rows = tensor.extents()[0];
     inputs.state(tensor, 0..rows)
 }
 
 /// `routed_route_streamed`: a streamed layer's decode route, its resident
 /// route's (`routed_route_shared`) launch and parameters with the resolve
-/// and, at `AHEAD` 1, the next layer's hints. It follows the resident
-/// route's unit (`Specializer::tuned_following`): LANES (Metal) or KSPLIT
+/// and, at `AHEAD` 1, the next layer's hints. Each row range of it follows
+/// the resident route's unit of that range
+/// (`Specializer::tuned_ranges_following`): LANES (Metal) or KSPLIT
 /// (CUDA), which set the shared expert's reduction order, are the resident
 /// choice's, so its bits are the resident's; SIMDGROUPS and ROWS or TPW,
 /// which change no bit, are searched for its own launch, which does more
@@ -565,14 +635,13 @@ pub(crate) struct RoutedRouteStreamedTuning {
     /// The streamed layers that launch it.
     pub layers: Vec<WeightScope>,
     pub bank: BankBinding,
-    pub ahead: u64,
 }
 
 pub(crate) struct RoutedRouteStreamedCase {
     route: RoutedRouteSharedCase,
-    /// Each lead's norm and router.
-    leads: [[Tensor; 2]; HINT_LEADS as usize],
     bank: BankOperands,
+    site: Tensor,
+    site_rows: Tensor,
 }
 
 impl RoutedRouteStreamedTuning {
@@ -581,6 +650,7 @@ impl RoutedRouteStreamedTuning {
         routed_route_streamed::Elements {
             NW: route.norm,
             RW: route.router,
+            SRW: Element::f32(),
             SGW: self.resident.shared_gate,
             SUW: self.resident.shared_up,
             A: route.activation,
@@ -602,8 +672,16 @@ impl EntryTuning for RoutedRouteStreamedTuning {
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         let mut statics = self.resident.statics(inputs)?;
-        statics.extend(bank_statics(self.bank, self.ahead));
+        statics.extend(bank_statics(self.bank));
         Ok(statics)
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -617,22 +695,17 @@ impl EntryTuning for RoutedRouteStreamedTuning {
     ) -> Result<Vec<Self::Case>, BuildError> {
         let mut over = self.resident.clone();
         over.route.scopes = self.layers.clone();
-        let scopes = TuningInputs::rotation_scopes(&self.layers, point);
         over.rotation(inputs, point)?
             .into_iter()
-            .zip(scopes)
-            .map(|(route, scope)| {
-                let hinted = streamed_hint(inputs, scope)?;
-                Ok(RoutedRouteStreamedCase {
-                    leads: lead_ports(
-                        inputs,
-                        &hinted,
-                        [WeightKind::InputNorm, WeightKind::Router],
-                        [&route.route.norm, &route.route.router],
-                    )?,
-                    bank: BankOperands::new(inputs, self.bank, self.ahead, point.rows)?,
-                    route,
-                })
+            .map(|route| {
+                let bank = BankOperands::new(inputs, self.bank, point.rows)?;
+                let site = Tensor::zeros(&inputs.charges, Element::i32(), &[0, 0])?;
+                let site_rows = Tensor::zeros(
+                    &inputs.charges,
+                    Element::f32(),
+                    &[0, magnitude_kernels::constants::VERIFY_ROWS, self.resident.route.shape.hidden],
+                )?;
+                Ok(RoutedRouteStreamedCase { bank, site, site_rows, route })
             })
             .collect()
     }
@@ -640,8 +713,9 @@ impl EntryTuning for RoutedRouteStreamedTuning {
     fn args<'a>(case: &'a mut Self::Case) -> routed_route_streamed::Args<'a> {
         let RoutedRouteStreamedCase {
             route: shared,
-            leads: [[next_norm, next_router], [after_norm, after_router]],
             bank,
+            site,
+            site_rows,
         } = case;
         let route = &mut shared.route;
         routed_route_streamed::Args {
@@ -662,15 +736,14 @@ impl EntryTuning for RoutedRouteStreamedTuning {
             sited: bank.sited,
             step: &bank.step,
             file: bank.file.tensor_mut(),
-            grids: bank.grids.tensor_mut(),
             sources: bank.sources.tensor_mut(),
-            next_norm,
-            next_router,
-            after_norm,
-            after_router,
-            next_policy: &bank.next_policy,
-            rings: bank.rings.tensor_mut(),
             routing: bank.routing.tensor_mut(),
+            keys: bank.keys.tensor_mut(),
+            front: bank.front.tensor_mut(),
+            land_grid: bank.land_grid.tensor_mut(),
+            land_groups: bank.land_groups,
+            site,
+            site_rows,
         }
     }
 
@@ -684,14 +757,9 @@ impl EntryTuning for RoutedRouteStreamedTuning {
 }
 
 /// The static values a streamed layer's route or selection adds to its
-/// resident entry's: its bank's words at `ahead` and its tier map's experts
-/// (`TM`, [`tier_experts`]).
-pub(crate) fn bank_statics(bank: BankBinding, ahead: u64) -> [(&'static str, u64); 3] {
-    [
-        ("AHEAD", ahead),
-        ("EN", bank.next_experts),
-        ("TM", tier_experts(bank)),
-    ]
+/// resident entry's: its tier map's experts (`TM`, [`tier_experts`]).
+pub(crate) fn bank_statics(bank: BankBinding) -> [(&'static str, u64); 1] {
+    [("TM", tier_experts(bank))]
 }
 
 /// `routed_group`: the grouped form's expert tiles, formed from the
@@ -728,6 +796,12 @@ impl EntryTuning for RoutedGroupTuning {
 
     fn statics(&self, _: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
         Ok(vec![("E", self.shape.experts), ("K", self.shape.selected)])
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Elementwise {
+            width: self.shape.experts.max(self.shape.selected),
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -870,6 +944,10 @@ pub(crate) struct RoutedExpandTuning {
     pub activation: Element,
     pub shape: RoutedShape,
     pub scopes: Vec<WeightScope>,
+    /// The experts its launches read their stacks at
+    /// ([`super::decode_experts`]): the bank's slots where the load serves
+    /// them.
+    pub experts: u64,
 }
 
 pub(crate) struct RoutedExpandCase {
@@ -905,12 +983,13 @@ impl EntryTuning for RoutedExpandTuning {
 
     fn bindings(&self) -> String {
         format!(
-            "EGW={},EUW={},SGW={},SUW={},A={}",
+            "EGW={},EUW={},SGW={},SUW={},A={}{}",
             self.expert_gate.name(),
             self.expert_up.name(),
             self.shared_gate.name(),
             self.shared_up.name(),
-            self.activation.name()
+            self.activation.name(),
+            experts_text(self.experts, self.shape.experts)
         )
     }
 
@@ -926,6 +1005,17 @@ impl EntryTuning for RoutedExpandTuning {
         Ok(statics)
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.experts, 2))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.experts, 2),
+            weights: vec![self.expert_gate, self.expert_up],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -936,6 +1026,7 @@ impl EntryTuning for RoutedExpandTuning {
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, BuildError> {
         let shape = self.shape;
+        let routing = RoutedShape { experts: self.experts, ..shape };
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
@@ -947,9 +1038,9 @@ impl EntryTuning for RoutedExpandTuning {
                         index as u64 + 1,
                     )?,
                     routes: inputs
-                        .i32s(&[point.rows, shape.selected], &routes(point.rows, shape))?,
-                    expert_gate: inputs.weight(scope, WeightKind::ExpertGate)?,
-                    expert_up: inputs.weight(scope, WeightKind::ExpertUp)?,
+                        .i32s(&[point.rows, shape.selected], &routes(point.rows, routing))?,
+                    expert_gate: inputs.decode_weight(scope, WeightKind::ExpertGate)?,
+                    expert_up: inputs.decode_weight(scope, WeightKind::ExpertUp)?,
                     shared_gate: inputs.weight(scope, WeightKind::SharedGate)?,
                     shared_up: inputs.weight(scope, WeightKind::SharedUp)?,
                     scales: ExpansionScales::at(inputs, scope, true)?,
@@ -995,6 +1086,9 @@ pub(crate) struct RoutedChoicesTuning {
     pub activation: Element,
     pub shape: RoutedShape,
     pub scopes: Vec<WeightScope>,
+    /// The experts its launches read their stacks at
+    /// ([`super::decode_experts`]).
+    pub experts: u64,
 }
 
 pub(crate) struct RoutedChoicesCase {
@@ -1022,10 +1116,11 @@ impl EntryTuning for RoutedChoicesTuning {
 
     fn bindings(&self) -> String {
         format!(
-            "EGW={},EUW={},A={}",
+            "EGW={},EUW={},A={}{}",
             self.expert_gate.name(),
             self.expert_up.name(),
-            self.activation.name()
+            self.activation.name(),
+            experts_text(self.experts, self.shape.experts)
         )
     }
 
@@ -1041,6 +1136,17 @@ impl EntryTuning for RoutedChoicesTuning {
         Ok(statics)
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.experts, 2))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.experts, 2),
+            weights: vec![self.expert_gate, self.expert_up],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -1051,12 +1157,13 @@ impl EntryTuning for RoutedChoicesTuning {
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, BuildError> {
         let shape = self.shape;
+        let routing = RoutedShape { experts: self.experts, ..shape };
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
             .map(|(index, scope)| {
-                let expert_gate = inputs.weight(scope, WeightKind::ExpertGate)?;
-                let expert_up = inputs.weight(scope, WeightKind::ExpertUp)?;
+                let expert_gate = inputs.decode_weight(scope, WeightKind::ExpertGate)?;
+                let expert_up = inputs.decode_weight(scope, WeightKind::ExpertUp)?;
                 Ok(RoutedChoicesCase {
                     normalized: inputs.activation(
                         self.activation,
@@ -1064,7 +1171,7 @@ impl EntryTuning for RoutedChoicesTuning {
                         index as u64 + 1,
                     )?,
                     routes: inputs
-                        .i32s(&[point.rows, shape.selected], &routes(point.rows, shape))?,
+                        .i32s(&[point.rows, shape.selected], &routes(point.rows, routing))?,
                     sources: no_sources(inputs, point.rows, shape.selected)?,
                     tier_gate: no_tier(&expert_gate)?,
                     tier_up: no_tier(&expert_up)?,
@@ -1094,11 +1201,25 @@ impl EntryTuning for RoutedChoicesTuning {
         }
     }
 
-    generated_entry!(routed_gate_up, this => routed_gate_up::Elements {
-        EGW: this.expert_gate,
-        EUW: this.expert_up,
-        A: this.activation,
-    });
+    generated_entry!(routed_gate_up, this => this.elements());
+}
+
+impl ResidentGateUp for RoutedChoicesTuning {
+    fn over(&self, layers: &[WeightScope]) -> Self {
+        Self { scopes: layers.to_vec(), ..self.clone() }
+    }
+
+    fn routing(&self) -> RoutedShape {
+        RoutedShape { experts: self.experts, ..self.shape }
+    }
+
+    fn elements(&self) -> routed_gate_up::Elements {
+        routed_gate_up::Elements {
+            EGW: self.expert_gate,
+            EUW: self.expert_up,
+            A: self.activation,
+        }
+    }
 }
 
 /// `routed_output`: the selected experts' down projections in slot
@@ -1107,9 +1228,14 @@ impl EntryTuning for RoutedChoicesTuning {
 pub(crate) struct RoutedOutputTuning {
     pub expert_down: Element,
     pub shared_down: Element,
+    /// The layer's norm's element, which its operand norm binds (`NW`).
+    pub norm: Element,
     pub activation: Element,
     pub shape: RoutedShape,
     pub scopes: Vec<WeightScope>,
+    /// The experts its launches read their stack at
+    /// ([`super::decode_experts`]).
+    pub experts: u64,
 }
 
 pub(crate) struct RoutedOutputCase {
@@ -1125,6 +1251,8 @@ pub(crate) struct RoutedOutputCase {
     expert_down: Tensor,
     tier_down: Tensor,
     shared_down: Tensor,
+    /// No operand norm: a tuned call forms no operand for another.
+    operand_norm: Tensor,
 }
 
 impl RoutedOutputTuning {
@@ -1133,6 +1261,7 @@ impl RoutedOutputTuning {
             EDW: self.expert_down,
             SDW: self.shared_down,
             A: self.activation,
+            NW: self.norm,
         }
     }
 }
@@ -1147,10 +1276,11 @@ impl EntryTuning for RoutedOutputTuning {
 
     fn bindings(&self) -> String {
         format!(
-            "EDW={},SDW={},A={}",
+            "EDW={},SDW={},A={}{}",
             self.expert_down.name(),
             self.shared_down.name(),
-            self.activation.name()
+            self.activation.name(),
+            experts_text(self.experts, self.shape.experts)
         )
     }
 
@@ -1167,6 +1297,17 @@ impl EntryTuning for RoutedOutputTuning {
         ])
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.experts, 1))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.experts, 1),
+            weights: vec![self.expert_down],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -1177,13 +1318,14 @@ impl EntryTuning for RoutedOutputTuning {
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, BuildError> {
         let (shape, rows) = (self.shape, point.rows);
+        let routing = RoutedShape { experts: self.experts, ..shape };
         let (streams, inject) = inputs.join(&self.scopes)?;
         TuningInputs::rotation_scopes(&self.scopes, point)
             .into_iter()
             .enumerate()
             .map(|(index, scope)| {
                 let seed = 8 * index as u64;
-                let expert_down = inputs.weight(scope, WeightKind::ExpertDown)?;
+                let expert_down = inputs.decode_weight(scope, WeightKind::ExpertDown)?;
                 Ok(RoutedOutputCase {
                     residual: inputs.activation(
                         Element::f32(),
@@ -1201,13 +1343,14 @@ impl EntryTuning for RoutedOutputTuning {
                         &[rows, shape.shared],
                         seed + 3,
                     )?,
-                    routes: inputs.i32s(&[rows, shape.selected], &routes(rows, shape))?,
+                    routes: inputs.i32s(&[rows, shape.selected], &routes(rows, routing))?,
                     sources: no_sources(inputs, rows, shape.selected)?,
                     scores: scores(inputs, rows, shape, seed + 4)?,
                     coefficient: inputs.activation(Element::f32(), &[rows], seed + 5)?,
                     tier_down: no_tier(&expert_down)?,
                     expert_down,
                     shared_down: inputs.weight(scope, WeightKind::SharedDown)?,
+                    operand_norm: inputs.activation(self.norm, &[0], seed + 7)?,
                 })
             })
             .collect()
@@ -1226,6 +1369,8 @@ impl EntryTuning for RoutedOutputTuning {
             expert_down: &case.expert_down,
             tier_down: &case.tier_down,
             shared_down: &case.shared_down,
+            operand_norm: &case.operand_norm,
+            operand_epsilon: 0.0,
         }
     }
 
@@ -1249,10 +1394,11 @@ pub(crate) fn bank_sources(
 /// `routed_output_project`: the device's projections of a streamed layer's
 /// fused combine, its resident output's (`routed_output`) launches and
 /// parameters publishing the projections for the sum `routed_output_sited`
-/// forms once the CPU site has answered. It follows the resident output's
-/// unit (`Specializer::tuned_following`), so it keeps that output's
-/// arithmetic choice and its bits, and is tuned in its launch shape over the
-/// streamed layers.
+/// forms once the CPU site has answered. Each row range of it follows the
+/// resident output's unit of that range
+/// (`Specializer::tuned_ranges_following`), so it keeps that output's
+/// arithmetic choice and its bits at every row, and is tuned in its launch
+/// shape over the streamed layers.
 #[derive(Clone)]
 pub(crate) struct RoutedOutputProjectTuning {
     /// The resident output it follows, over every layer of the binding.
@@ -1279,6 +1425,14 @@ impl EntryTuning for RoutedOutputProjectTuning {
         Ok(self.resident.statics(inputs)?.into_iter().filter(|(name, _)| !matches!(*name, "SN" | "IN")).collect())
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         decode_points(limits)
     }
@@ -1291,7 +1445,7 @@ impl EntryTuning for RoutedOutputProjectTuning {
         let mut over = self.resident.clone();
         over.scopes = self.layers.clone();
         let shape = self.resident.shape;
-        let table = routes(point.rows, shape);
+        let table = routes(point.rows, RoutedShape { experts: self.resident.experts, ..shape });
         over.rotation(inputs, point)?
             .into_iter()
             .map(|mut output| {
@@ -1320,6 +1474,253 @@ impl EntryTuning for RoutedOutputProjectTuning {
     });
 }
 
+/// Tuning case for `routed_output_streamed`: wraps `RoutedOutputCase` with
+/// empty site buffers (no choices CPU-sited during tuning so no wait occurs).
+pub(crate) struct RoutedOutputStreamedCase {
+    base: RoutedOutputCase,
+    step: Tensor,
+    site: CaseState,
+    site_output: Tensor,
+}
+
+/// Single-launch streamed fused decode output (`routed_output_streamed`):
+/// follows `resident`'s output arithmetic and launch tuning on backends that
+/// park in kernels (CUDA).
+#[derive(Clone)]
+pub(crate) struct RoutedOutputStreamedTuning {
+    /// The resident output it follows, over every layer of the binding.
+    pub resident: RoutedOutputTuning,
+    /// The streamed layers that launch it.
+    pub layers: Vec<WeightScope>,
+}
+
+impl EntryTuning for RoutedOutputStreamedTuning {
+    type Entry = magnitude_kernels::routed_output_streamed::Entry;
+    type Case = RoutedOutputStreamedCase;
+
+    fn launches(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn bindings(&self) -> String {
+        self.resident.bindings()
+    }
+
+    fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+        self.resident.statics(inputs)
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
+    }
+
+    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+        decode_points(limits)
+    }
+
+    fn rotation(
+        &self,
+        inputs: &mut TuningInputs<'_, '_>,
+        point: &PointShape,
+    ) -> Result<Vec<Self::Case>, BuildError> {
+        let mut over = self.resident.clone();
+        over.scopes = self.layers.clone();
+        let shape = self.resident.shape;
+        let table = routes(point.rows, RoutedShape { experts: self.resident.experts, ..shape });
+        let step_words = magnitude_kernels::constants::STEP_WORDS;
+        let sw = magnitude_kernels::constants::SLOT_PAYLOAD;
+        let verify_rows = magnitude_kernels::constants::VERIFY_ROWS;
+        over.rotation(inputs, point)?
+            .into_iter()
+            .map(|mut output| {
+                output.sources = bank_sources(inputs, point.rows, shape.selected, &table)?;
+                let step = Tensor::zeros(&inputs.charges, Element::i32(), &[step_words])?;
+                let site = written(inputs, Tensor::zeros(&inputs.charges, Element::i32(), &[1, sw])?)?;
+                let site_output = Tensor::zeros(
+                    &inputs.charges,
+                    Element::f32(),
+                    &[1, verify_rows, shape.hidden],
+                )?;
+                Ok(RoutedOutputStreamedCase { base: output, step, site, site_output })
+            })
+            .collect()
+    }
+
+    fn args<'a>(case: &'a mut Self::Case) -> magnitude_kernels::routed_output_streamed::Args<'a> {
+        magnitude_kernels::routed_output_streamed::Args {
+            residual: &case.base.residual,
+            inject: &case.base.inject,
+            expert_product: &case.base.expert_product,
+            shared_product: &case.base.shared_product,
+            routes: &case.base.routes,
+            sources: &case.base.sources,
+            scores: &case.base.scores,
+            coefficient: &case.base.coefficient,
+            expert_down: &case.base.expert_down,
+            tier_down: &case.base.tier_down,
+            shared_down: &case.base.shared_down,
+            step: &case.step,
+            site: case.site.tensor_mut(),
+            site_output: &case.site_output,
+        }
+    }
+
+    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
+        vec![("site", &case.site)]
+    }
+
+    generated_entry!(routed_output_streamed, this => routed_output_streamed::Elements {
+        EDW: this.resident.expert_down,
+        SDW: this.resident.shared_down,
+        A: this.resident.activation,
+    });
+}
+
+/// A resident decode gate/up (`routed_gate_up`) whose unit a streamed
+/// layer's gate/up passes follow ([`RoutedGateUpPartTuning`]): the fused
+/// form's choices ([`RoutedChoicesTuning`]) or a general gated layer's
+/// (`general_routed::RoutedGateUpTuning`).
+pub(crate) trait ResidentGateUp: EntryTuning<Entry = routed_gate_up::Entry> {
+    /// The same case over `layers` alone.
+    fn over(&self, layers: &[WeightScope]) -> Self;
+    /// Its routing geometry at the experts its launches read: the synthetic
+    /// tables' and the product's.
+    fn routing(&self) -> RoutedShape;
+    fn elements(&self) -> routed_gate_up::Elements;
+}
+
+/// `routed_gate_up_part`: a streamed gated layer's gate/up in two passes,
+/// its held choices before the tier wait and the choices the wait sourced
+/// after it, each its resident gate/up's launches over one product. It
+/// follows the resident gate/up's unit (`Specializer::tuned_following`):
+/// its arithmetic parameters (Metal's LANES, CUDA's KSPLIT)
+/// are the resident choice's, so each choice's product carries the
+/// resident's bits; its launch shape is searched over the streamed layers.
+/// Its cases are the resident's over those layers with every choice's
+/// source its expert's record (`bank_sources`), timed in the early pass,
+/// which computes every choice the route resolved: here all of them.
+#[derive(Clone)]
+pub(crate) struct RoutedGateUpPartTuning<R> {
+    /// The resident gate/up it follows, over every layer of the binding: its
+    /// static values are the passes'.
+    pub resident: R,
+    /// The streamed layers that launch it.
+    pub layers: Vec<WeightScope>,
+    pub bank: BankBinding,
+}
+
+pub(crate) struct RoutedGateUpPartCase<C> {
+    gate_up: C,
+    /// Every choice's source the record of its expert.
+    sources: Tensor,
+    /// The step's routing record (`BankPart::Routing`) and its step.
+    routing: Tensor,
+    step: Tensor,
+    product: CaseState,
+}
+
+impl<R: ResidentGateUp> EntryTuning for RoutedGateUpPartTuning<R> {
+    type Entry = routed_gate_up_part::Entry;
+    type Case = RoutedGateUpPartCase<R::Case>;
+
+    fn launches(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn bindings(&self) -> String {
+        self.resident.bindings()
+    }
+
+    fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+        self.resident.statics(inputs)
+    }
+
+    fn routed_work(&self) -> Option<RoutedWork> {
+        self.resident.routed_work()
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        self.resident.unit_work(statics)
+    }
+
+    fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+        decode_points(limits)
+    }
+
+    fn rotation(
+        &self,
+        inputs: &mut TuningInputs<'_, '_>,
+        point: &PointShape,
+    ) -> Result<Vec<Self::Case>, BuildError> {
+        let shape = self.resident.routing();
+        let rows = point.rows;
+        let table = routes(rows, shape);
+        let activation = self.resident.elements().A;
+        let region = self.bank.words;
+        self.resident
+            .over(&self.layers)
+            .rotation(inputs, point)?
+            .into_iter()
+            .map(|gate_up| {
+                Ok(RoutedGateUpPartCase {
+                    gate_up,
+                    sources: bank_sources(inputs, rows, shape.selected, &table)?,
+                    routing: words(inputs, &[region.flight, region.routing_words()])?,
+                    step: words(inputs, &[STEP_WORDS])?,
+                    product: written(inputs, inputs.scratch(activation, &[rows, shape.selected, shape.features])?)?,
+                })
+            })
+            .collect()
+    }
+
+    fn args<'a>(case: &'a mut Self::Case) -> routed_gate_up_part::Args<'a> {
+        let RoutedGateUpPartCase { gate_up, sources, routing, step, product } = case;
+        let routed_gate_up::Args {
+            normalized,
+            routes,
+            sources: _,
+            expert_gate,
+            expert_up,
+            tier_gate,
+            tier_up,
+            activation,
+            gate_scale,
+            up_scale,
+            glu_limit,
+        } = R::args(gate_up);
+        routed_gate_up_part::Args {
+            normalized,
+            routes,
+            sources,
+            expert_gate,
+            expert_up,
+            tier_gate,
+            tier_up,
+            activation,
+            gate_scale,
+            up_scale,
+            glu_limit,
+            routing,
+            step,
+            late: 0,
+            product: product.tensor_mut(),
+        }
+    }
+
+    fn state(case: &Self::Case) -> Vec<(&'static str, &CaseState)> {
+        vec![("product", &case.product)]
+    }
+
+    generated_entry!(routed_gate_up_part, this => {
+        let resident = this.resident.elements();
+        routed_gate_up_part::Elements { EGW: resident.EGW, EUW: resident.EUW, A: resident.A }
+    });
+}
+
 /// `routed_experts`: grouped expert tiles (grouped rows).
 #[derive(Clone)]
 pub(crate) struct RoutedExpertsTuning {
@@ -1329,6 +1730,7 @@ pub(crate) struct RoutedExpertsTuning {
     pub activation: Element,
     pub shape: RoutedShape,
     pub scopes: Vec<WeightScope>,
+    pub chunk_div: u64,
 }
 
 pub(crate) struct RoutedExpertsCase {
@@ -1345,6 +1747,8 @@ pub(crate) struct RoutedExpertsCase {
     scales: ExpansionScales,
     /// No clamp: the host port `[0, LB]` at LB = 0.
     glu_limit: Tensor,
+    /// Chunk divisor host port `[0, CD]`.
+    chunk_div: Tensor,
 }
 
 impl RoutedExpertsTuning {
@@ -1377,13 +1781,34 @@ impl EntryTuning for RoutedExpertsTuning {
     }
 
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
-        let mut statics = vec![("H", self.shape.hidden), ("F", self.shape.features), ("LB", GluLimit::word(None))];
+        let mut statics = vec![
+            ("H", self.shape.hidden),
+            ("F", self.shape.features),
+            ("T", TILE_ROWS),
+            ("LB", GluLimit::word(None)),
+            ("CD", self.chunk_div.max(1)),
+        ];
         statics.extend(ExpansionScales::statics(inputs, &self.scopes, true)?);
         Ok(statics)
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        Some(self.shape.routed_work(self.shape.experts, 3))
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.shape.routed_work(self.shape.experts, 3),
+            weights: vec![self.expert_gate, self.expert_up, self.expert_down],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
-        grouped_points(limits)
+        grouped_pass_points(limits)
+    }
+
+    fn row_regime_cuts(&self) -> &'static [u64] {
+        &[MERGED_PASS_FROM]
     }
 
     fn rotation(
@@ -1412,6 +1837,7 @@ impl EntryTuning for RoutedExpertsTuning {
                     expert_down: inputs.weight(scope, WeightKind::ExpertDown)?,
                     scales: ExpansionScales::at(inputs, scope, true)?,
                     glu_limit: inputs.i32s(&[0, GluLimit::word(None)], &[])?,
+                    chunk_div: inputs.i32s(&[0, self.chunk_div.max(1)], &[])?,
                 })
             })
             .collect()
@@ -1437,6 +1863,7 @@ impl EntryTuning for RoutedExpertsTuning {
             gate_scale: &case.scales.gate,
             up_scale: &case.scales.up,
             glu_limit: &case.glu_limit,
+            chunk_div: &case.chunk_div,
         }
     }
 
@@ -1509,6 +1936,38 @@ impl EntryTuning for RoutedCombineTuning {
         ])
     }
 
+    fn routed_work(&self) -> Option<RoutedWork> {
+        let shape = self.shape;
+        Some(if shape.shared > 0 {
+            RoutedWork {
+                experts: 1,
+                selected: 1,
+                projections: 3,
+                hidden: shape.hidden,
+                features: shape.shared,
+            }
+        } else {
+            RoutedWork {
+                experts: 1,
+                selected: shape.selected,
+                projections: 0,
+                hidden: shape.hidden,
+                features: 0,
+            }
+        })
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Routed {
+            work: self.routed_work().expect("RoutedCombineTuning defines routed work"),
+            weights: if self.shape.shared > 0 {
+                vec![self.shared_gate, self.shared_up, self.shared_down]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         grouped_points(limits)
     }
@@ -1571,4 +2030,39 @@ impl EntryTuning for RoutedCombineTuning {
     }
 
     generated_entry!(routed_combine, this => this.elements());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(experts: u64, selected: u64) -> RoutedShape {
+        RoutedShape {
+            hidden: 64,
+            features: 64,
+            shared: 0,
+            experts,
+            selected,
+        }
+    }
+
+    #[test]
+    fn routes_draws_distinct_experts_per_row_at_minimum_experts() {
+        let picked = routes(16, shape(8, 8));
+        assert_eq!(picked.len(), 16 * 8);
+        for row in picked.chunks_exact(8) {
+            let mut seen = [false; 8];
+            for &expert in row {
+                let idx = usize::try_from(expert).expect("non-negative expert");
+                assert!(idx < 8, "expert {idx} out of range");
+                assert!(!std::mem::replace(&mut seen[idx], true), "duplicate expert {idx} in row {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invariant violated")]
+    fn routes_panics_when_experts_below_selected() {
+        let _ = routes(4, shape(2, 8));
+    }
 }

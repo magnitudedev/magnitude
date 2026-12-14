@@ -3,19 +3,71 @@ use crate::{
     LayerRef,
 };
 use magnitude_family_contracts::{
-    ActivationDType, Attention, Block, Decoder, GatedDelta, HistoryReads, HistoryRows, Indexer,
-    IndexerKeys, NGramInput, Operator, Pool, PooledRows, ProjectedRows, ResidualForm,
-    RowProducer, RowRounding, Selection, ShortConv, StateSpace, TokenDomain, ValueSource,
+    ActivationDType, Attention, AttentionSinks, Block, CausalShortConv, Decoder, GatedDelta,
+    HistoryReads, HistoryRows, Indexer, IndexerKeys, NGramInput, Operator, Pool, PooledRows,
+    ProjectedRows, ResidualForm, RowProducer, RowRounding, Selection, ShortConv, StateSpace,
+    TokenDomain, ValueSource,
 };
-use seismic::DType;
+use seismic::{DType, Element, SlabLayout, SlabRegion, Tensor};
 
-pub const SLAB_BYTE_TARGET: u64 = 64 * 1024 * 1024;
 pub const SLAB_ROW_TILE: usize = 256;
 /// The most spans any history of a domain can present to one launch, so the
 /// largest span class a store seals is 64.
 pub const MAX_HISTORY_SPANS: usize = 63;
 
-/// How one stored history domain places rows (see [`history_geometry`]).
+/// How a stored history domain pages its rows, whatever its slabs (see
+/// [`history_pages`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryPages {
+    /// Rows of one page: the unit a history takes beyond its own tail page.
+    pub page_rows: usize,
+    /// The most spans a history of the domain presents to a launch.
+    pub span_limit: usize,
+}
+
+impl HistoryPages {
+    /// The rows a domain reserves for `rows` requested: whole pages, so every
+    /// page is complete and a history's page demand is exactly what its
+    /// claims take.
+    pub fn reserved_rows(&self, rows: usize) -> Option<usize> {
+        rows.checked_next_multiple_of(self.page_rows)
+    }
+
+    /// The bytes of one page of rows of `row_bytes`: the smallest slab the
+    /// domain's store takes. A page's rows are whole [`SLAB_ROW_TILE`]s of
+    /// whole-byte elements, so each plane of a slab of whole pages ends at
+    /// a multiple of every plane's alignment and a slab is exactly its rows'
+    /// bytes.
+    pub fn page_bytes(&self, row_bytes: u64) -> Option<u64> {
+        row_bytes.checked_mul(self.page_rows as u64)
+    }
+
+    /// The domain's slabs in a store of `granule`-byte granules, its rows
+    /// `row_bytes` each: as many whole pages as fit one granule. Refused
+    /// where a page exceeds the granule, which the store's granule rule
+    /// never gives.
+    pub fn in_granule(self, row_bytes: u64, granule: u64) -> Result<HistoryGeometry, String> {
+        if row_bytes == 0 {
+            return Err("history row must have storage".into());
+        }
+        let page_bytes = self.page_bytes(row_bytes).ok_or("history page bytes overflow")?;
+        let slab_pages = usize::try_from(granule / page_bytes)
+            .map_err(|_| "history slab row count exceeds host domain")?;
+        if slab_pages == 0 {
+            return Err(format!("a history page of {page_bytes} bytes exceeds the store's {granule}-byte granule"));
+        }
+        Ok(HistoryGeometry {
+            page_rows: self.page_rows,
+            slab_rows: slab_pages
+                .checked_mul(self.page_rows)
+                .ok_or("history slab row count exceeds host domain")?,
+            span_limit: self.span_limit,
+        })
+    }
+}
+
+/// How one stored history domain places rows in its store's granules (see
+/// [`history_geometry`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryGeometry {
     /// Rows of one page: the unit a history takes beyond its own tail page.
@@ -26,35 +78,18 @@ pub struct HistoryGeometry {
     pub span_limit: usize,
 }
 
-impl HistoryGeometry {
-    /// The rows a domain reserves for `rows` requested: whole pages, so every
-    /// page is complete and a history's page demand is exactly what its
-    /// claims take.
-    pub fn reserved_rows(&self, rows: usize) -> Option<usize> {
-        rows.checked_next_multiple_of(self.page_rows)
-    }
-}
-
-/// The placement geometry of a stored history domain whose histories hold at
-/// most `row_limit` rows. `appended_rows` is the most rows one advance
-/// appends that Shared readers of the domain see as history (0 without
-/// readers).
+/// The pages of a stored history domain whose histories hold at most
+/// `row_limit` rows. `appended_rows` is the most rows one advance appends
+/// that Shared readers of the domain see as history (0 without readers).
 ///
 /// A history takes rows only in place after its end within its last page, or
 /// as whole free pages, so every page it references is complete except its
 /// first and last. It therefore presents at most `ceil(row_limit / page) + 1`
-/// spans, plus `ceil(appended_rows / page) + 1` for rows a Shared or causal compressed target reader sees
-/// appended within an advance. Pages are the smallest multiple of
-/// [`SLAB_ROW_TILE`] keeping that at most [`MAX_HISTORY_SPANS`]; a slab holds
-/// as many whole pages as fit [`SLAB_BYTE_TARGET`], and at least one.
-pub fn history_geometry(
-    row_bytes: u64,
-    row_limit: usize,
-    appended_rows: usize,
-) -> Result<HistoryGeometry, String> {
-    if row_bytes == 0 {
-        return Err("history row must have storage".into());
-    }
+/// spans, plus `ceil(appended_rows / page) + 1` for rows a Shared or causal
+/// compressed target reader sees appended within an advance. Pages are the
+/// smallest multiple of [`SLAB_ROW_TILE`] keeping that at most
+/// [`MAX_HISTORY_SPANS`].
+pub fn history_pages(row_limit: usize, appended_rows: usize) -> HistoryPages {
     let span_limit = |page_rows: usize| {
         let appended = if appended_rows == 0 {
             0
@@ -65,31 +100,140 @@ pub fn history_geometry(
     };
     // No page below this many tiles meets the limit (each span holds at most
     // a page), so the search starts there and settles within a few tiles.
-    let mut tiles = ((row_limit + appended_rows) / (MAX_HISTORY_SPANS * SLAB_ROW_TILE)).max(1);
-    while span_limit(tiles * SLAB_ROW_TILE) > MAX_HISTORY_SPANS {
-        tiles += 1;
+    let max_tiles = usize::MAX / SLAB_ROW_TILE;
+    let total = row_limit as u128 + appended_rows as u128;
+    let mut lo = ((total / (MAX_HISTORY_SPANS as u128 * SLAB_ROW_TILE as u128)) as usize)
+        .clamp(1, max_tiles);
+    let mut hi = max_tiles;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if span_limit(mid * SLAB_ROW_TILE) > MAX_HISTORY_SPANS {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    let page_rows = tiles * SLAB_ROW_TILE;
-    let slab_pages = usize::try_from(SLAB_BYTE_TARGET / row_bytes / page_rows as u64)
-        .map_err(|_| "history slab row count exceeds host domain")?
-        .max(1);
-    Ok(HistoryGeometry {
-        page_rows,
-        slab_rows: slab_pages
-            .checked_mul(page_rows)
-            .ok_or("history slab row count exceeds host domain")?,
-        span_limit: span_limit(page_rows),
-    })
+    let page_rows = lo * SLAB_ROW_TILE;
+    HistoryPages { page_rows, span_limit: span_limit(page_rows) }
 }
 
-/// Banks in one recurrent slab. A bank larger than the byte target still
-/// occupies one slab by itself.
-pub fn banks_per_slab(bank_bytes: u64) -> Result<usize, String> {
-    if bank_bytes == 0 {
-        return Err("recurrent bank must have storage".into());
+/// The placement geometry of a stored history domain of `row_bytes` rows in
+/// a store of `granule`-byte granules: its pages ([`history_pages`]), a slab
+/// of as many whole pages as fit the granule ([`HistoryPages::in_granule`]).
+pub fn history_geometry(
+    row_bytes: u64,
+    row_limit: usize,
+    appended_rows: usize,
+    granule: u64,
+) -> Result<HistoryGeometry, String> {
+    history_pages(row_limit, appended_rows).in_granule(row_bytes, granule)
+}
+
+/// The free-page rows a history takes to append `count` rows when its last
+/// page holds `in_place` more in place: whatever the last page cannot hold,
+/// rounded up to whole pages of `page_rows`. The one rule of a history's
+/// page demand (`StateStore::page_demand`, [`crate::state_bytes`]).
+pub(crate) fn page_demand_rows(page_rows: usize, in_place: usize, count: usize) -> Option<usize> {
+    count
+        .saturating_sub(in_place)
+        .div_ceil(page_rows)
+        .checked_mul(page_rows)
+}
+
+/// The most pages a Window history occupies, its histories holding at most
+/// `row_limit` rows at once ([`crate::HistoryDomainKind::row_limit`]): it
+/// releases its rows before its window as it slides, so it holds its row
+/// limit's pages and the partial page at its front that the slide leaves,
+/// however long it grows. Plan, assessment and the ledger's claims size a
+/// window history by it.
+pub fn window_pages(page_rows: usize, row_limit: usize) -> usize {
+    row_limit.div_ceil(page_rows) + 1
+}
+
+/// The slab regions of a recurrent bank of `specs`: one per component, a
+/// bank a row of each. The layout a store's recurrent slabs take.
+pub fn bank_regions(specs: &[ComponentSpec]) -> Vec<SlabRegion> {
+    specs
+        .iter()
+        .map(|spec| SlabRegion {
+            element: Element::dense(spec.dtype),
+            row_shape: spec.shape.iter().map(|&size| size as u64).collect(),
+        })
+        .collect()
+}
+
+/// The bytes of a slab of `banks` banks of `regions` ([`bank_regions`]).
+pub fn bank_slab_bytes(regions: &[SlabRegion], banks: u64) -> Result<u64, String> {
+    SlabLayout::for_regions(banks, banks, regions)
+        .map(|layout| layout.slab_bytes)
+        .map_err(|error| format!("a recurrent slab: {error}"))
+}
+
+/// Banks of `regions` in one recurrent slab of a store of `granule`-byte
+/// granules: as many as fit one granule. Refused where one bank's slab
+/// exceeds the granule, which the store's granule rule never gives.
+pub fn banks_per_slab(regions: &[SlabRegion], granule: u64) -> Result<usize, String> {
+    let one = bank_slab_bytes(regions, 1)?;
+    if one > granule {
+        return Err(format!("a recurrent bank's {one}-byte slab exceeds the store's {granule}-byte granule"));
     }
-    usize::try_from((SLAB_BYTE_TARGET / bank_bytes).max(1))
-        .map_err(|_| "recurrent slab bank count exceeds host domain".into())
+    // A slab of `n` banks holds `n` banks' bytes and at most each plane's
+    // alignment padding, so the most that fit is at most this, and within a
+    // plane's padding of it.
+    let bank_bytes = regions.iter().try_fold(0u64, |total, region| {
+        let extents = std::iter::once(1).chain(region.row_shape.iter().copied()).collect::<Vec<_>>();
+        Tensor::canonical_layout(region.element, &extents)
+            .map_err(|error| format!("a recurrent slab: {error}"))
+            .and_then(|(bytes, _)| total.checked_add(bytes).ok_or_else(|| "recurrent bank bytes overflow".to_owned()))
+    })?;
+    let mut banks = granule / bank_bytes.max(1);
+    while banks > 1 && bank_slab_bytes(regions, banks)? > granule {
+        banks -= 1;
+    }
+    usize::try_from(banks).map_err(|_| "recurrent slab bank count exceeds host domain".into())
+}
+
+/// The smallest slab each stored history domain takes: one page at `context`
+/// and advances of at most `max_advance` rows.
+pub fn history_smallest_slabs(
+    domains: &[HistoryDomainLayout],
+    context: usize,
+    max_advance: usize,
+) -> Result<Vec<SlabLayout>, crate::Error> {
+    domains
+        .iter()
+        .filter(|domain| !domain.components().is_empty())
+        .map(|domain| {
+            let rows = domain.pages(domains, context, max_advance)?.page_rows as u64;
+            Ok(SlabLayout::for_regions(rows, rows, &crate::slab_regions(domain.components()))?)
+        })
+        .collect()
+}
+
+/// The smallest slab a store's recurrent banks take: one bank of `recurrent`'s
+/// components; `None` when `recurrent` is empty.
+pub fn recurrent_smallest_slab(recurrent: &[ComponentSpec]) -> Result<Option<SlabLayout>, crate::Error> {
+    if recurrent.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SlabLayout::for_regions(1, 1, &bank_regions(recurrent))?))
+}
+
+/// The smallest slab each of a store's slab stores takes, which its granule
+/// holds at least: one page of each stored history domain of `domains` at
+/// `context` and advances of at most `max_advance` rows, and one bank of
+/// `recurrent`'s components. None for a store of neither.
+pub fn smallest_slabs(
+    domains: &[HistoryDomainLayout],
+    recurrent: &[ComponentSpec],
+    context: usize,
+    max_advance: usize,
+) -> Result<Vec<SlabLayout>, crate::Error> {
+    let mut slabs = history_smallest_slabs(domains, context, max_advance)?;
+    if let Some(recurrent) = recurrent_smallest_slab(recurrent)? {
+        slabs.push(recurrent);
+    }
+    Ok(slabs)
 }
 
 /// Device-free state allocation plan derived from the family-neutral model
@@ -136,19 +280,23 @@ impl ModelStateLayout {
         let mut target_history = HistoryDomains::default();
         let mut target_banks = Vec::new();
         for (index, block) in decoder.blocks.iter().enumerate() {
-            for stateful in block_state(block)? {
+            for stateful in block_state(block, decoder.hidden)? {
                 match stateful {
                     Stateful::Attention(attention) => target_history.attention(
                         layer(index)?,
                         attention,
                         target_codec,
                         activation,
+                        Owner::Target,
                     )?,
                     Stateful::GatedDelta(delta) => {
                         target_banks.extend(delta_bank(delta, activation)?)
                     }
                     Stateful::ShortConv(convolution) => {
                         target_banks.push(short_convolution_bank(convolution)?)
+                    }
+                    Stateful::CausalShortConv { conv, channels } => {
+                        target_banks.push(causal_short_conv_bank(conv, channels)?)
                     }
                     Stateful::StateSpace(space) => {
                         target_banks.extend(state_space_bank(space, activation)?)
@@ -165,30 +313,28 @@ impl ModelStateLayout {
 
         let mut head_history = HistoryDomains::default();
         for (index, block) in drafter.iter().enumerate() {
-            match block_state(block)?.as_slice() {
+            match block_state(block, decoder.hidden)?.as_slice() {
                 // Drafter history stays dense whatever the target codec: the
-                // drafters' attention reads dense planes only.
-                [Stateful::Attention(attention)] => match attention.history.as_slice() {
-                    [source] => match &source.rows {
-                        HistoryRows::Own(RowProducer::Projected(rows)) => head_history.own(
-                            rows.domain,
-                            history_component(
-                                attention,
-                                LayerRef::Head(layer(index)?),
-                                KvCodec::Dense,
-                                activation,
-                            )?,
-                        )?,
-                        _ => {
-                            return Err("a drafter block must own its attention history".into());
-                        }
-                    },
-                    _ => return Err("a drafter attention over more than one source".into()),
-                },
+                // drafters' attention reads dense planes only. A drafter
+                // keeps every source's own state, its indexer's too.
+                [Stateful::Attention(attention)] => {
+                    if attention
+                        .history
+                        .iter()
+                        .any(|source| matches!(source.rows, HistoryRows::Shared { .. }))
+                    {
+                        return Err("a drafter block must own its attention history".into());
+                    }
+                    head_history.attention(
+                        layer(index)?,
+                        attention,
+                        KvCodec::Dense,
+                        activation,
+                        Owner::Head,
+                    )?
+                }
                 _ => {
-                    return Err(
-                        "a drafter block must hold exactly one owned attention history".into(),
-                    );
+                    return Err("a drafter block must hold exactly one owned attention history".into());
                 }
             }
         }
@@ -226,19 +372,20 @@ impl HistoryDomains {
     /// order. Part 0 is projected (validation keeps a pooled source out of
     /// the first place): its rows are `Target(block)`'s, under `codec`
     /// unless the model rounds them. A later part is pooled: its rows are
-    /// `Pooled { block, part }`'s. A Shared source's rows, and an indexer's
+    /// `Pooled { block, part }`'s (`HeadPooled` in a head's). A Shared source's rows, and an indexer's
     /// Shared keys, are their owner's. A source's own indexer keeping its
-    /// own keys keeps them as `IndexKeys { block, part }`.
+    /// own keys keeps them as `IndexKeys { block, part }` (`HeadIndexKeys`).
     fn attention(
         &mut self,
         block: u32,
         attention: &Attention,
         codec: KvCodec,
         activation: DType,
+        owner: Owner,
     ) -> Result<(), String> {
         for (part, source) in attention.history.iter().enumerate() {
             let part = u32::try_from(part).map_err(|_| "history source index".to_string())?;
-            let layer = source_layer(block, part);
+            let layer = owner.source(block, part);
             match &source.rows {
                 HistoryRows::Own(RowProducer::Projected(rows)) => {
                     self.own(rows.domain, history_component(attention, layer, codec, activation)?)?
@@ -252,14 +399,14 @@ impl HistoryDomains {
                 } => {
                     let source_part = u32::try_from(*source_part)
                         .map_err(|_| "history source index".to_string())?;
-                    self.share(source_layer(source.block, source_part), layer);
+                    self.share(owner.source(source.block, source_part), layer);
                 }
             }
             match &source.reads {
                 HistoryReads::Selected(Selection::Own(indexer))
                     if !matches!(indexer.keys, IndexerKeys::Shared { .. }) =>
                 {
-                    self.index(LayerRef::IndexKeys { block, part }, indexer, &source.rows)?
+                    self.index(owner.keys(block, part), indexer, &source.rows)?
                 }
                 HistoryReads::Visible | HistoryReads::Selected(_) => {}
             }
@@ -282,21 +429,7 @@ impl HistoryDomains {
     ) -> Result<(), String> {
         let rate = host(rows.rate, "pooled source rate")?;
         let width = host(width, "pooled source width")?;
-        let pending = match rows.pool {
-            Pool::Identity => None,
-            Pool::Mean => Some(width),
-            Pool::SoftmaxGated { .. } => Some(
-                width
-                    .checked_mul(2)
-                    .ok_or("pooled source width arithmetic overflow")?,
-            ),
-        };
-        let window = pending
-            .map(|pending| {
-                ComponentDescriptor::produced(layer, DType::F32, pending, true)
-                    .map_err(|error| error.to_string())
-            })
-            .transpose()?;
+        let window = pending(layer, &rows.pool, width)?;
         let dtype = match rows.rounding {
             RowRounding::None => activation,
             RowRounding::Block(_) => DType::BF16,
@@ -311,10 +444,11 @@ impl HistoryDomains {
     }
 
     /// The keys of an indexer selecting `rows`:
-    /// - pooled keys over a token source (Qwen4's): one key row of `width`
-    ///   F32 values per token with its coordinates in the rate's Window, and
-    ///   per group in the rate's Block (the indexer scores in F32, as the
-    ///   reference does);
+    /// - pooled keys over a token source (Qwen4's, GLM's): each pending
+    ///   token's F32 key row (gated, with its gate scores beside it) with
+    ///   its coordinates in the rate's Window, as a pooled source's
+    ///   ([`pending`]), and each group's key of `width` F32 values in the
+    ///   rate's Block (the indexer scores in F32, as the reference does);
     /// - keys of the layer's pooled source's rows: one row per source row,
     ///   in the source's Block, so its rows are the source's, in F32.
     fn index(
@@ -329,12 +463,10 @@ impl HistoryDomains {
                 .map_err(|error| error.to_string())
         };
         match (&indexer.keys, rows) {
-            // The raw keys are the projections a mean pools; a gate's
-            // scores or a rounding would be state no indexer form keeps.
+            // A rounding would be state no indexer form keeps.
             (
                 IndexerKeys::Pooled(
                     pooled @ PooledRows {
-                        pool: Pool::Mean,
                         rounding: RowRounding::None,
                         ..
                     },
@@ -345,10 +477,12 @@ impl HistoryDomains {
                 if rate < 2 {
                     return Err("a selection block holds at least two rows".into());
                 }
-                self.produce(rate, Some(component(DType::F32, true)?), component(DType::F32, false)?)
+                let window = pending(keys, &pooled.pool, width)?
+                    .ok_or("pooled indexer keys of a pool without pending tokens")?;
+                self.produce(rate, Some(window), component(DType::F32, false)?)
             }
             (IndexerKeys::Pooled(_), _) => {
-                Err("pooled indexer keys other than an unrounded mean have no state layout".into())
+                Err("rounded pooled indexer keys have no state layout".into())
             }
             // F32 holds a rounded key's values exactly, and the scoring
             // entry reads one key element (`indexer_score`).
@@ -444,45 +578,89 @@ enum Stateful<'a> {
     Attention(&'a Attention),
     GatedDelta(&'a GatedDelta),
     ShortConv(&'a ShortConv),
+    CausalShortConv {
+        conv: &'a CausalShortConv,
+        channels: u64,
+    },
     StateSpace(&'a StateSpace),
     NGram(&'a NGramInput),
 }
 
 /// The state a block keeps, in sublayer order: at most one mixer's (an
-/// attention history or a recurrent bank), and the n-gram input's bank.
-fn block_state(block: &Block) -> Result<Vec<Stateful<'_>>, String> {
+/// attention history or a recurrent bank), any causal short-convolution
+/// windows on keys/values/sublayer outputs, and the n-gram input's bank.
+fn block_state(block: &Block, hidden: u64) -> Result<Vec<Stateful<'_>>, String> {
     let mut state = Vec::new();
     let mut mixers = 0;
     for sublayer in &block.sublayers {
-        let stateful = match &sublayer.op {
-            Operator::Attention(attention) => Stateful::Attention(attention),
-            Operator::GatedDelta(delta) => Stateful::GatedDelta(delta),
-            Operator::ShortConv(convolution) => Stateful::ShortConv(convolution),
-            Operator::StateSpace(space) => Stateful::StateSpace(space),
+        match &sublayer.op {
+            Operator::Attention(attention) => {
+                mixers += 1;
+                if mixers > 1 {
+                    return Err("a block holds more than one stateful mixer".into());
+                }
+                state.push(Stateful::Attention(attention));
+                if let Some(rows) = projected_rows(attention) {
+                    let kv_channels = attention
+                        .kv_heads
+                        .checked_mul(attention.width)
+                        .ok_or("attention KV channels overflow")?;
+                    if let Some(conv) = &rows.key_conv {
+                        state.push(Stateful::CausalShortConv {
+                            conv,
+                            channels: kv_channels,
+                        });
+                    }
+                    if let Some(conv) = &rows.value_conv {
+                        state.push(Stateful::CausalShortConv {
+                            conv,
+                            channels: kv_channels,
+                        });
+                    }
+                }
+            }
+            Operator::GatedDelta(delta) => {
+                mixers += 1;
+                if mixers > 1 {
+                    return Err("a block holds more than one stateful mixer".into());
+                }
+                state.push(Stateful::GatedDelta(delta));
+            }
+            Operator::ShortConv(convolution) => {
+                mixers += 1;
+                if mixers > 1 {
+                    return Err("a block holds more than one stateful mixer".into());
+                }
+                state.push(Stateful::ShortConv(convolution));
+            }
+            Operator::StateSpace(space) => {
+                mixers += 1;
+                if mixers > 1 {
+                    return Err("a block holds more than one stateful mixer".into());
+                }
+                state.push(Stateful::StateSpace(space));
+            }
             Operator::NGramInput(input) => {
                 state.push(Stateful::NGram(input));
-                continue;
             }
-            Operator::DenseFfn(_) | Operator::RoutedFfn(_) | Operator::PerLayerInput(_) => continue,
+            Operator::DenseFfn(_) | Operator::RoutedFfn(_) | Operator::PerLayerInput(_) => {}
             Operator::Parallel(branches)
                 if branches.iter().all(|branch| {
                     matches!(
                         branch.op,
                         Operator::DenseFfn(_) | Operator::RoutedFfn(_) | Operator::PerLayerInput(_)
                     )
-                }) =>
-            {
-                continue;
-            }
-            op @ (Operator::LatentAttention(_) | Operator::Parallel(_)) => {
+                }) => {}
+            op @ Operator::Parallel(_) => {
                 return Err(format!("{} state has no layout yet", op.name()));
             }
-        };
-        mixers += 1;
-        if mixers > 1 {
-            return Err("a block holds more than one stateful mixer".into());
         }
-        state.push(stateful);
+        if let Some(conv) = &sublayer.post_conv {
+            state.push(Stateful::CausalShortConv {
+                conv,
+                channels: hidden,
+            });
+        }
     }
     Ok(state)
 }
@@ -514,8 +692,13 @@ fn history_component(
 /// refusal of a lossy codec ([`kv_codec_policy`]) all follow it.
 fn model_store(attention: &Attention) -> bool {
     attention.history.len() > 1
+        || attention.relative_bias.is_some()
+        || matches!(attention.sinks, AttentionSinks::Dynamic(_))
         || projected_rows(attention).is_some_and(|rows| {
-            rows.rounding != RowRounding::None || rows.value == ValueSource::StoredKey
+            rows.rounding != RowRounding::None
+                || rows.value == ValueSource::StoredKey
+                || rows.key_conv.is_some()
+                || rows.value_conv.is_some()
         })
 }
 
@@ -574,12 +757,48 @@ pub fn kv_codec_policy(decoder: &Decoder, requested: Option<KvCodec>) -> Result<
     }
 }
 
-/// The state layer of target block `block`'s history source `part`: its
-/// token rows (part 0) or its pooled rows.
-fn source_layer(block: u32, part: u32) -> LayerRef {
-    match part {
-        0 => LayerRef::Target(block),
-        part => LayerRef::Pooled { block, part },
+/// The Window component of `layer`'s pending tokens under `pool` over rows
+/// of `width` (`pool_rows`' `window_rows`): each token's F32 row, gated with
+/// its F32 gate scores beside it, and its coordinates; none at rate 1.
+fn pending(layer: LayerRef, pool: &Pool, width: usize) -> Result<Option<ComponentDescriptor>, String> {
+    let pending = match pool {
+        Pool::Identity => return Ok(None),
+        Pool::Mean => width,
+        Pool::SoftmaxGated { .. } => width
+            .checked_mul(2)
+            .ok_or("pooled source width arithmetic overflow")?,
+    };
+    ComponentDescriptor::produced(layer, DType::F32, pending, true)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// Whose store an attention block's state is kept in: a target block's, or
+/// a draft head block's (whose `block` is its index among the head's blocks).
+#[derive(Clone, Copy)]
+enum Owner {
+    Target,
+    Head,
+}
+
+impl Owner {
+    /// The state layer of the block's history source `part`: its token rows
+    /// (part 0) or its pooled rows.
+    fn source(self, block: u32, part: u32) -> LayerRef {
+        match (self, part) {
+            (Self::Target, 0) => LayerRef::Target(block),
+            (Self::Head, 0) => LayerRef::Head(block),
+            (Self::Target, part) => LayerRef::Pooled { block, part },
+            (Self::Head, part) => LayerRef::HeadPooled { block, part },
+        }
+    }
+
+    /// The state layer of the keys of the indexer selecting source `part`.
+    fn keys(self, block: u32, part: u32) -> LayerRef {
+        match self {
+            Self::Target => LayerRef::IndexKeys { block, part },
+            Self::Head => LayerRef::HeadIndexKeys { block, part },
+        }
     }
 }
 
@@ -625,6 +844,7 @@ fn delta_bank(recurrent: &GatedDelta, activation: DType) -> Result<[BankComponen
             value_heads,
             key_heads: host(recurrent.key_heads, "recurrent key heads")?,
             width,
+            decay_width: host(recurrent.decay_width(), "recurrent decay width")?,
         },
     ])
 }
@@ -687,6 +907,19 @@ fn short_convolution_bank(convolution: &ShortConv) -> Result<BankComponent, Stri
     })
 }
 
+/// A generalized causal short convolution's bank (`CausalShortConv`): its
+/// window of `kernel_size - 1` past frames plus tape rows in F32.
+fn causal_short_conv_bank(
+    convolution: &CausalShortConv,
+    channels: u64,
+) -> Result<BankComponent, String> {
+    Ok(BankComponent::ConvWindow {
+        width: host(convolution.kernel_size, "causal short convolution width")?,
+        channels: host(channels, "causal short convolution channels")?,
+        dtype: DType::F32,
+    })
+}
+
 /// A Mamba-2 layer's bank: the window of raw `xBC` projection rows in
 /// activation precision, the F32 state, and the tape of the additive rule.
 fn state_space_bank(space: &StateSpace, activation: DType) -> Result<[BankComponent; 3], String> {
@@ -728,11 +961,12 @@ fn layer(index: usize) -> Result<u32, String> {
 mod tests {
     use super::*;
     use crate::ComponentRole;
+    use crate::TEST_GRANULE;
     use magnitude_family_contracts::{
         AttentionGate, BlockElement, BlockRounding, BlockScale, EmbeddingScale, EntryForm,
-        ExitForm, ExitNorm, GateFunction, HeadNorm, HeadWeights, IndexerInput, IndexerQuery,
-        SublayerIndex, HistorySource, InputNorm, MediaRowAttention, OutputForm, OutputProjection, QueryProjection,
-        RecurrentHeadMapping, ResidualForm, RmsNorm, Rotary, Sublayer, ValueNorm, ValueSource,
+        ExitForm, ExitNorm, GateFunction, GateProjection, RecurrentDecay, RecurrentGate, HeadNorm, HeadWeights, IndexerInput, IndexerQuery,
+        SublayerIndex, HistorySource, InputNorm, MediaRowAttention, OutputForm, OutputProjection, QueryKeys, QueryProjection,
+        PoolNorm, RecurrentHeadMapping, ResidualForm, RmsNorm, Rotary, Sublayer, ValueNorm, ValueSource,
         WeightDescriptor,
     };
 
@@ -740,23 +974,27 @@ mod tests {
     fn history_geometry_is_the_smallest_page_within_the_span_limit() {
         // Qwen3.8-27B (16 K8/V4 layers x 4 heads) at 65,792 rows: the
         // incident geometry.
-        let qwen38 = history_geometry(28_672, 65_792, 0).unwrap();
+        let qwen38 = history_geometry(28_672, 65_792, 0, TEST_GRANULE).unwrap();
         assert_eq!(qwen38.page_rows, 1_280);
         assert_eq!(qwen38.span_limit, 53);
         assert_eq!(qwen38.slab_rows % qwen38.page_rows, 0);
-        assert!(qwen38.slab_rows as u64 * 28_672 <= SLAB_BYTE_TARGET);
+        assert!(qwen38.slab_rows as u64 * 28_672 <= TEST_GRANULE);
         // Qwen3.6-35B (10 layers x 2 heads).
-        let qwen36 = history_geometry(8_960, 65_792, 0).unwrap();
+        let qwen36 = history_geometry(8_960, 65_792, 0, TEST_GRANULE).unwrap();
         assert_eq!((qwen36.page_rows, qwen36.slab_rows), (1_280, 6_400));
-        // A short window keeps one-tile pages; a row above the byte target
-        // still gets a slab of one page.
-        let window = history_geometry(SLAB_BYTE_TARGET, 1_024 + 512, 0).unwrap();
+        // A slab holds as many whole pages as fit its granule: a granule of
+        // one page holds one, and a granule below a page is refused.
+        let page = history_pages(1_024 + 512, 0).page_bytes(TEST_GRANULE).unwrap();
+        let window = history_geometry(TEST_GRANULE, 1_024 + 512, 0, page).unwrap();
         assert_eq!((window.page_rows, window.slab_rows), (256, 256));
+        assert!(history_geometry(TEST_GRANULE, 1_024 + 512, 0, page - 256).is_err());
+        let larger = history_geometry(8_960, 65_792, 0, 2 * TEST_GRANULE).unwrap();
+        assert_eq!((larger.page_rows, larger.slab_rows), (1_280, 11 * 1_280));
         // Shared readers see an advance's appended rows too.
-        let shared = history_geometry(18_432, 262_144, 1_024).unwrap();
+        let shared = history_pages(262_144, 1_024);
         assert!(shared.span_limit <= MAX_HISTORY_SPANS);
         for (row_limit, appended) in [(1, 0), (65_792, 0), (262_144, 512), (1 << 20, 1_024)] {
-            let geometry = history_geometry(4_096, row_limit, appended).unwrap();
+            let geometry = history_pages(row_limit, appended);
             assert!(geometry.span_limit <= MAX_HISTORY_SPANS);
             if geometry.page_rows > SLAB_ROW_TILE {
                 let smaller = history_geometry_span_limit(
@@ -767,7 +1005,29 @@ mod tests {
                 assert!(smaller > MAX_HISTORY_SPANS, "{row_limit} {appended}");
             }
         }
-        assert_eq!(banks_per_slab(52 * 1024 * 1024).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_recurrent_slab_holds_the_most_banks_its_granule_fits() {
+        let regions = |shape: &[usize]| {
+            bank_regions(&[ComponentSpec { shape: shape.to_vec(), dtype: DType::F32 }])
+        };
+        // A 52 MiB bank: one a slab of a 64 MiB granule, refused by a
+        // smaller one.
+        let large = regions(&[13 * 1024 * 1024]);
+        assert_eq!(banks_per_slab(&large, TEST_GRANULE).unwrap(), 1);
+        assert!(banks_per_slab(&large, 52 * 1024 * 1024 - 256).is_err());
+        // Banks of planes whose rows are no multiple of the alignment: a
+        // slab of them pads each plane, and still fits its granule.
+        let padded = bank_regions(&[
+            ComponentSpec { shape: vec![3], dtype: DType::F32 },
+            ComponentSpec { shape: vec![5], dtype: DType::F32 },
+        ]);
+        for granule in [512, 4_096, 65_536] {
+            let banks = banks_per_slab(&padded, granule).unwrap() as u64;
+            assert!(bank_slab_bytes(&padded, banks).unwrap() <= granule);
+            assert!(bank_slab_bytes(&padded, banks + 1).unwrap() > granule);
+        }
     }
 
     fn history_geometry_span_limit(page_rows: usize, row_limit: usize, appended: usize) -> usize {
@@ -792,9 +1052,11 @@ mod tests {
 
     fn block(op: Operator) -> Block {
         Block {
+            transition: None,
             sublayers: vec![Sublayer {
                 input: InputNorm::Rms(norm(32)),
                 op,
+                post_conv: None,
                 output: OutputForm::Residual,
             }],
         }
@@ -818,6 +1080,8 @@ mod tests {
             value,
             key_norm: HeadNorm::None,
             value_norm: ValueNorm::None,
+            key_conv: None,
+            value_conv: None,
             domain,
             rounding: RowRounding::None,
         }))
@@ -837,6 +1101,7 @@ mod tests {
             kv_heads: 2,
             width: 32,
             query: QueryProjection::Full(weight(&[128, 32])),
+            query_keys: QueryKeys::Direct,
             gate: AttentionGate::None,
             query_norm: HeadNorm::None,
             history: vec![HistorySource::visible(owned(
@@ -849,9 +1114,11 @@ mod tests {
                 sections: vec![2, 1, 1],
                 axis_pattern: vec![0, 1, 2],
             },
+            relative_bias: None,
             scale: 1.0,
+            log_scale: None,
             media_rows: MediaRowAttention::Causal,
-            sinks: None,
+            sinks: magnitude_family_contracts::AttentionSinks::None,
             output: OutputProjection::Full(weight(&[32, 128])),
         }))
     }
@@ -873,6 +1140,7 @@ mod tests {
             exit: ExitForm {
                 norm: ExitNorm::Rms(norm(32)),
                 output: weight(&[64, 32]),
+                unpadded_vocabulary: None,
                 softcap: None,
             },
         }
@@ -887,14 +1155,19 @@ mod tests {
             width: 8,
             head_mapping: RecurrentHeadMapping::Grouped,
             query_key_value: weight(&[64, 32]),
-            gate: weight(&[32, 32]),
-            alpha: weight(&[4, 32]),
             beta: weight(&[4, 32]),
             convolution: weight(&[64, 4]),
-            decay: weight(&[4]),
-            time_bias: weight(&[4]),
+            decay: RecurrentDecay::PerHead {
+                alpha: weight(&[4, 32]),
+                time_bias: weight(&[4]),
+                decay: weight(&[4]),
+            },
+            key_norm_epsilon: 8e-6,
             norm: norm(8),
-            output_gate: GateFunction::Silu,
+            output_gate: RecurrentGate {
+                projection: GateProjection::Full(weight(&[32, 32])),
+                function: GateFunction::Silu,
+            },
             output: weight(&[32, 32]),
         };
         let decoder = decoder(
@@ -1038,15 +1311,18 @@ mod tests {
         let mut decoder = decoder(
             ActivationDType::BF16,
             vec![Block {
+                transition: None,
                 sublayers: vec![
                     Sublayer {
                         input: InputNorm::Rms(norm(32)),
                         op: Operator::ShortConv(Box::new(short)),
+                        post_conv: None,
                         output: OutputForm::Residual,
                     },
                     Sublayer {
                         input: InputNorm::None,
                         op: Operator::NGramInput(Box::new(ngram)),
+                        post_conv: None,
                         output: OutputForm::Residual,
                     },
                 ],
@@ -1243,6 +1519,8 @@ mod tests {
             value: ValueSource::StoredKey,
             key_norm: HeadNorm::Rms(norm(V41_WIDTH)),
             value_norm: ValueNorm::None,
+            key_conv: None,
+            value_conv: None,
             domain: TokenDomain::Window { tokens: 128 },
             rounding: block_rounding(BlockElement::E4M3, 32, BlockScale::Ue8m0, 1e-4),
         })))
@@ -1271,8 +1549,9 @@ mod tests {
                     projection: weight(&[V41_WIDTH, 32]),
                     pool: Pool::SoftmaxGated {
                         gate: weight(&[V41_WIDTH, 32]),
+                        position: None,
                     },
-                    norm: norm(V41_WIDTH),
+                    norm: PoolNorm::Pooled(norm(V41_WIDTH)),
                     rounding: block_rounding(BlockElement::E2M1, 16, BlockScale::E4M3, 6.0 * 2f64.powi(-9)),
                 })),
                 reads: HistoryReads::Selected(Selection::Own(Box::new(Indexer {
@@ -1401,12 +1680,9 @@ mod tests {
         assert_eq!(kv_codec_policy(&plain, None), Ok(KvCodec::AffineK8V4));
     }
 
-    /// Qwen4's selected read: raw F32 keys with coordinates in a Window of
-    /// the block less one, F32 block keys in a Block of the block, after
-    /// the attended domain: the layout before history sources, its keys now
-    /// named by part.
-    #[test]
-    fn a_pooled_key_indexer_keeps_its_raw_and_block_keys() {
+    /// An attention whose selected read's indexer pools its keys by `pool`
+    /// under `norm` at rate 4 over keys of 64.
+    fn selected_attention(pool: Pool, norm: PoolNorm) -> Operator {
         let Operator::Attention(mut attention) = attention() else {
             unreachable!("an attention operator")
         };
@@ -1416,14 +1692,14 @@ mod tests {
             query: IndexerQuery {
                 input: IndexerInput::Hidden,
                 projection: weight(&[128, 32]),
-                norm: HeadNorm::Rms(norm(64)),
+                norm: HeadNorm::Rms(self::norm(64)),
                 rounding: RowRounding::None,
             },
             keys: IndexerKeys::Pooled(PooledRows {
                 rate: 4,
                 projection: weight(&[64, 32]),
-                pool: Pool::Mean,
-                norm: norm(64),
+                pool,
+                norm,
                 rounding: RowRounding::None,
             }),
             head_weights: HeadWeights::Uniform,
@@ -1431,11 +1707,26 @@ mod tests {
             top: 8,
             candidates: magnitude_family_contracts::Candidates::All,
         })));
-        let decoder = decoder(ActivationDType::BF16, vec![block(Operator::Attention(attention))]);
+        Operator::Attention(attention)
+    }
+
+    /// GLM's token-normed keys gated by place.
+    fn gated_selected_attention() -> Operator {
+        selected_attention(
+            Pool::SoftmaxGated { gate: weight(&[64, 32]), position: Some(weight(&[4, 64])) },
+            PoolNorm::Token {
+                norm: magnitude_family_contracts::LayerNorm { weight: weight(&[64]), epsilon: 1e-6 },
+                bias: weight(&[64]),
+            },
+        )
+    }
+
+    /// The Window and Block components of a selected read whose indexer
+    /// pools its keys by `pool` under `norm` at rate 4 over keys of 64.
+    fn pooled_key_layout(pool: Pool, norm: PoolNorm) -> (Vec<ComponentDescriptor>, Vec<ComponentDescriptor>) {
+        let attention = selected_attention(pool, norm);
+        let decoder = decoder(ActivationDType::BF16, vec![block(attention)]);
         let layout = ModelStateLayout::derive(&decoder, &[], KvCodec::AffineK8V4, 0).unwrap();
-        let keys = LayerRef::IndexKeys { block: 0, part: 0 };
-        let produced =
-            |coordinates| ComponentDescriptor::produced(keys, DType::F32, 64, coordinates).unwrap();
         let [
             HistoryDomainLayout::Token { components: token },
             HistoryDomainLayout::Window { rows: 3, components: raw },
@@ -1445,6 +1736,110 @@ mod tests {
             panic!("token, raw and block domains: {:?}", layout.target_history);
         };
         assert_eq!(token[0].role, ComponentRole::History);
-        assert_eq!((raw.as_slice(), finished.as_slice()), (&[produced(true)][..], &[produced(false)][..]));
+        (raw.clone(), finished.clone())
+    }
+
+    fn index_keys(width: usize, coordinates: bool) -> ComponentDescriptor {
+        keys_of(LayerRef::IndexKeys { block: 0, part: 0 }, width, coordinates)
+    }
+
+    fn keys_of(layer: LayerRef, width: usize, coordinates: bool) -> ComponentDescriptor {
+        ComponentDescriptor::produced(layer, DType::F32, width, coordinates).unwrap()
+    }
+
+    /// Qwen4's selected read: raw F32 keys with coordinates in a Window of
+    /// the block less one, F32 block keys in a Block of the block, after
+    /// the attended domain: the layout before history sources, its keys now
+    /// named by part.
+    #[test]
+    fn a_pooled_key_indexer_keeps_its_raw_and_block_keys() {
+        let layout = pooled_key_layout(Pool::Mean, PoolNorm::Pooled(norm(64)));
+        assert_eq!(layout, (vec![index_keys(64, true)], vec![index_keys(64, false)]));
+    }
+
+    /// GLM's: each pending token's normed key and its gate scores beside
+    /// it (2W, as a gated pooled source's Window), the group keys in F32.
+    #[test]
+    fn a_gated_pooled_key_indexer_keeps_its_keys_and_gate_scores() {
+        let layout = pooled_key_layout(
+            Pool::SoftmaxGated { gate: weight(&[64, 32]), position: Some(weight(&[4, 64])) },
+            PoolNorm::Token {
+                norm: magnitude_family_contracts::LayerNorm { weight: weight(&[64]), epsilon: 1e-6 },
+                bias: weight(&[64]),
+            },
+        );
+        assert_eq!(layout, (vec![index_keys(128, true)], vec![index_keys(64, false)]));
+    }
+
+    /// A draft head's block selecting through its own indexer keeps the keys
+    /// beside its rows, named by the head's block: the pending tokens' Window
+    /// and the units' Block, after its Token domain.
+    #[test]
+    fn a_head_keeps_its_indexers_keys_beside_its_rows() {
+        let decoder = decoder(ActivationDType::BF16, vec![block(attention())]);
+        let head = [block(gated_selected_attention())];
+        let layout = ModelStateLayout::derive(&decoder, &head.iter().collect::<Vec<_>>(), KvCodec::AffineK8V4, 0).unwrap();
+        let [
+            HistoryDomainLayout::Token { components: rows },
+            HistoryDomainLayout::Window { rows: 3, components: pending },
+            HistoryDomainLayout::Block { rate: 4, components: units },
+        ] = &layout.head_history[..]
+        else {
+            panic!("token, pending and unit domains: {:?}", layout.head_history);
+        };
+        assert_eq!((rows[0].layer, rows[0].role), (LayerRef::Head(0), ComponentRole::History));
+        assert!(matches!(rows[0].codec.key, crate::Codec::Dense { .. }), "a head's rows stay dense");
+        let keys = LayerRef::HeadIndexKeys { block: 0, part: 0 };
+        assert_eq!(pending, &vec![keys_of(keys, 128, true)]);
+        assert_eq!(units, &vec![keys_of(keys, 64, false)]);
+        // The target keeps none of them.
+        assert_eq!(layout.target_history.len(), 1);
+    }
+
+    /// A drafting round's speculative rows complete units of the head's
+    /// indexer keys beside its rows; accepting only the entry rows leaves the
+    /// state a launch of them alone leaves, the unit and the pending keys the
+    /// rejected rows wrote released, so the next round reads exactly what a
+    /// run that stopped there would.
+    #[test]
+    fn a_rejected_draft_leaves_the_heads_pooled_rows_as_its_entry_rows_alone_do() {
+        use crate::{BankCapacity, HistoryDomainPlan, OwnedAdvanceResolution, OwnedStateAdvance};
+        let decoder = decoder(ActivationDType::BF16, vec![block(attention())]);
+        let head = [block(gated_selected_attention())];
+        let layout = ModelStateLayout::derive(&decoder, &head.iter().collect::<Vec<_>>(), KvCodec::AffineK8V4, 0).unwrap();
+        let (context, max_advance) = (64, 16);
+        let plans = layout
+            .head_history
+            .iter()
+            .map(|layout| HistoryDomainPlan { logical_rows: layout.kind().row_limit(context, max_advance).unwrap(), layout: layout.clone() })
+            .collect::<Vec<_>>();
+        let own = crate::OwnDevice::cpu();
+        let banks = BankCapacity { active: 4, in_flight: 4, retained: 4 };
+        let build = || own.store(context, max_advance, plans.clone(), vec![], banks).unwrap().1;
+        let store = build();
+        let (pending, units) = store.produced_domains(LayerRef::HeadIndexKeys { block: 0, part: 0 }).map(|(pending, units)| (pending.unwrap(), units)).unwrap();
+        let rows = |ranges: Vec<(usize, usize)>| ranges.into_iter().flat_map(|(start, count)| start..start + count).collect::<Vec<_>>();
+        // Two entry rows and four speculative ones: the chained row at
+        // position 3 completes the first unit.
+        let advance = OwnedStateAdvance::begin(store.create().unwrap(), 6).ok().unwrap();
+        assert_eq!(advance.bindings().destinations[units.0].len(), 1);
+        let OwnedAdvanceResolution::Committed(accepted) = advance.commit(2).ok().unwrap() else {
+            panic!("a prefix commits");
+        };
+        let reference = build();
+        let alone = OwnedStateAdvance::begin(reference.create().unwrap(), 2).ok().unwrap();
+        let OwnedAdvanceResolution::Committed(alone) = alone.commit_all().ok().unwrap() else {
+            panic!("an advance commits");
+        };
+        for domain in [pending, units] {
+            assert_eq!(rows(accepted.history_ranges(domain)).len(), rows(alone.history_ranges(domain)).len());
+            assert_eq!(accepted.history_start(domain), alone.history_start(domain));
+            assert_eq!(store.occupied_rows(domain), reference.occupied_rows(domain));
+        }
+        assert_eq!(accepted.position(), 2);
+        assert_eq!(store.occupied_rows(units), 0);
+        // The next round completes the unit again, from the entry rows alone.
+        let next = OwnedStateAdvance::begin(accepted, 2).ok().unwrap();
+        assert_eq!(next.bindings().destinations[units.0].len(), 1);
     }
 }

@@ -1,38 +1,39 @@
 import {
   CandidateInspectionSchema,
   CandidateVersionSchema,
-  CatalogLocalModelFields,
-  CustomLocalModelSchema,
-  CustomLocalModelServingStateSchema,
-  CustomModelAcquisitionStateSchema,
+  HuggingFaceFormModelIdSchema,
+  HuggingFaceRecommendedVersionSchema,
+  HuggingFaceSearchResultSchema,
   LocalInferenceAcceleratorSchema,
   LocalInferenceHardwareSchema,
   LocalInferenceMemoryDomainSchema,
   LocalModelAcquisitionStateSchema,
-  LocalModelCatalogDataSchema,
   LocalModelDoesNotFitAssessmentSchema,
   LocalModelFitsAssessmentSchema,
   LocalModelMemorySchema,
+  LocalModelSchema,
+  LocalModelServingStateSchema,
   LocalModelUnsupportedAssessmentSchema,
   ModelInstallationSchema,
   ModelInstanceAllocationSchema,
   ModelLoadDeviceSchema,
   ModelLoadPlanSchema,
+  ModelMeshPlacementSchema,
   ModelOptimizationProgressSchema,
   ModelResidencySchema,
   ModelStoppingAllocationSchema,
   ModelStreamingStatusSchema,
   StreamingHostStatusSchema,
   StreamingTierStatusSchema,
-  UnavailableCatalogServingStateSchema,
+  UnsupportedReasonSchema,
 } from "@magnitudedev/sdk"
 import { Schema, Struct } from "effect"
 
 /*
  * `--json` documents carry the product facts the text form shows,
  * never the service's internal identities: assessment and environment IDs, memory-domain,
- * accelerator and device identities, managed paths and file ownership, or raw ranking inputs.
- * Catalog documents also carry no acquisition or residency state. These schemas mirror the
+ * accelerator and device identities, or managed paths and file ownership.
+ * Recommendation documents also carry no acquisition or residency state. These schemas mirror the
  * protocol's without those fields; encoding a protocol value through them drops the fields, so
  * callers pass protocol values unchanged.
  */
@@ -41,9 +42,16 @@ const optional = <A, I>(schema: Schema.Schema<A, I, never>) => Schema.optionalWi
 
 const MemoryJsonSchema = Schema.Struct(Struct.pick(LocalModelMemorySchema.from.fields, "totalRequiredBytes", "requiredSystemMemoryBytes", "breakdown"))
 
+const MeshPlacementJsonSchema = Schema.Struct(Struct.omit(ModelMeshPlacementSchema.fields, "devices"))
+const PlacementJsonSchema = Schema.Struct({
+  ...LocalModelFitsAssessmentSchema.fields.placement.fields,
+  mesh: Schema.optional(MeshPlacementJsonSchema),
+})
+
 const FitsJsonSchema = Schema.Struct({
-  ...Struct.omit(LocalModelFitsAssessmentSchema.fields, "assessmentId", "environmentId"),
+  ...Struct.omit(LocalModelFitsAssessmentSchema.fields, "assessmentId", "environmentId", "placement"),
   memory: MemoryJsonSchema,
+  placement: PlacementJsonSchema,
 })
 const DoesNotFitJsonSchema = Schema.Struct(Struct.omit(
   LocalModelDoesNotFitAssessmentSchema.from.fields,
@@ -57,7 +65,11 @@ const UnsupportedJsonSchema = Schema.Struct(Struct.omit(LocalModelUnsupportedAss
 export const LocalModelAssessmentJsonSchema = Schema.Union(FitsJsonSchema, DoesNotFitJsonSchema, UnsupportedJsonSchema)
 
 const LoadDeviceJsonSchema = Schema.Struct(Struct.omit(ModelLoadDeviceSchema.fields, "deviceId"))
-const LoadPlanJsonSchema = Schema.Struct({ ...ModelLoadPlanSchema.fields, device: LoadDeviceJsonSchema })
+const LoadPlanJsonSchema = Schema.Struct({
+  ...ModelLoadPlanSchema.fields,
+  device: LoadDeviceJsonSchema,
+  devices: Schema.optional(Schema.Array(LoadDeviceJsonSchema)),
+})
 const StreamingJsonSchema = Schema.Struct({
   ...ModelStreamingStatusSchema.fields,
   tiers: Schema.Array(Schema.Struct(Struct.omit(StreamingTierStatusSchema.fields, "memoryDomainId"))),
@@ -81,7 +93,13 @@ const ResidencyJsonSchema = Schema.Union(
   stopped,
   requested,
   Schema.Struct({ ...loading.fields, plannedAllocation: optional(LoadPlanJsonSchema) }),
-  Schema.Struct({ ...ready.fields, allocation: AllocationJsonSchema, device: LoadDeviceJsonSchema }),
+  Schema.Struct({
+    ...ready.fields,
+    allocation: AllocationJsonSchema,
+    device: LoadDeviceJsonSchema,
+    devices: Schema.optional(Schema.Array(LoadDeviceJsonSchema)),
+    mesh: Schema.optional(MeshPlacementJsonSchema),
+  }),
   Schema.Struct({ ...stopping.fields, allocation: StoppingAllocationJsonSchema }),
   residencyFailed,
 )
@@ -105,8 +123,10 @@ const [
   optimizationPending,
   removing,
   removeFailed,
+  external,
+  unavailable,
 ] = LocalModelAcquisitionStateSchema.members
-const managedAcquisitionJsonMembers = [
+const AcquisitionStateJsonSchema = Schema.Union(
   notInstalled,
   installing,
   installFailed,
@@ -118,71 +138,36 @@ const managedAcquisitionJsonMembers = [
   Schema.Struct({ ...optimizationPending.fields, ...InstalledJsonFields }),
   Schema.Struct({ ...removing.fields, ...InstalledJsonFields }),
   Schema.Struct({ ...removeFailed.fields, ...InstalledJsonFields }),
-] as const
-const AcquisitionStateJsonSchema = Schema.Union(...managedAcquisitionJsonMembers)
-
-const external = CustomModelAcquisitionStateSchema.members[11]
-const unavailable = CustomModelAcquisitionStateSchema.members[12]
-const CustomAcquisitionStateJsonSchema = Schema.Union(
-  ...managedAcquisitionJsonMembers,
   Schema.Struct({ ...external.fields, ...InstalledJsonFields }),
   Schema.Struct({ ...unavailable.fields, installation: InstallationJsonSchema }),
 )
 
-// Ranking scores are internal to recommendations, so JSON shows every catalog model's state as an unranked one.
-const [catalogAssessing, catalogFailed, catalogAssessedFits, catalogAssessedDoesNotFit] = UnavailableCatalogServingStateSchema.members
-const CatalogServingStateJsonSchema = Schema.Union(
-  catalogAssessing,
-  catalogFailed,
-  Schema.Struct({ ...catalogAssessedFits.fields, assessment: FitsJsonSchema }),
-  Schema.Struct({ ...catalogAssessedDoesNotFit.fields, assessment: DoesNotFitJsonSchema }),
+const [servingAssessing, servingFailed, servingAssessed] = LocalModelServingStateSchema.members
+const ServingStateJsonSchema = Schema.Union(
+  servingAssessing,
+  servingFailed,
+  Schema.Struct({ ...servingAssessed.fields, assessment: LocalModelAssessmentJsonSchema }),
 )
 
-const [customAssessing, customFailed, customAssessed] = CustomLocalModelServingStateSchema.members
-const CustomServingStateJsonSchema = Schema.Union(
-  customAssessing,
-  customFailed,
-  Schema.Struct({ ...customAssessed.fields, assessment: LocalModelAssessmentJsonSchema }),
-)
-
-const [supportedCatalogData, disabledCatalogData, deprecatedCatalogData] = LocalModelCatalogDataSchema.members
-const CatalogDataJsonSchema = Schema.Union(
-  Schema.Struct(Struct.omit(supportedCatalogData.fields, "fidelityRank")),
-  Schema.Struct(Struct.omit(disabledCatalogData.fields, "fidelityRank")),
-  Schema.Struct(Struct.omit(deprecatedCatalogData.fields, "fidelityRank")),
-)
-
-/** A catalog model as catalog commands show it: curated and machine-specific evidence, nothing on disk. */
-export const CatalogModelJsonSchema = Schema.Struct({
-  _tag: Schema.tag("Catalog"),
-  ...Struct.omit(CatalogLocalModelFields, "acquisitionState"),
-  servingState: CatalogServingStateJsonSchema,
-  catalogData: CatalogDataJsonSchema,
+/** A recommended Explore model as recommendation commands show it: curated and machine-specific evidence, nothing on disk. */
+export const ExploreModelJsonSchema = Schema.Struct({
+  ...Struct.omit(LocalModelSchema.from.fields, "acquisitionState", "servingState"),
+  servingState: ServingStateJsonSchema,
 })
 
-export const CatalogLocalModelJsonSchema = Schema.Struct({
-  _tag: Schema.tag("Catalog"),
-  ...CatalogLocalModelFields,
-  servingState: CatalogServingStateJsonSchema,
-  catalogData: CatalogDataJsonSchema,
+export const LocalModelJsonSchema = Schema.Struct({
+  ...Struct.omit(LocalModelSchema.from.fields, "acquisitionState", "servingState"),
+  servingState: ServingStateJsonSchema,
   acquisitionState: AcquisitionStateJsonSchema,
 })
 
-export const CustomLocalModelJsonSchema = Schema.Struct({
-  ...CustomLocalModelSchema.from.fields,
-  servingState: CustomServingStateJsonSchema,
-  acquisitionState: CustomAcquisitionStateJsonSchema,
-})
-
-export const LocalModelJsonSchema = Schema.Union(CatalogLocalModelJsonSchema, CustomLocalModelJsonSchema)
-
 export const LocalInferenceHardwareJsonSchema = Schema.Struct({
-  ...Struct.omit(LocalInferenceHardwareSchema.from.fields, "activeDeviceId"),
+  ...Struct.omit(LocalInferenceHardwareSchema.from.fields, "activeDeviceId", "activeDeviceIds"),
   accelerators: Schema.Array(Schema.Struct({
     ...Struct.omit(LocalInferenceAcceleratorSchema.fields, "acceleratorId", "executors"),
     executors: Schema.Array(Schema.Struct(Struct.omit(LocalInferenceAcceleratorSchema.fields.executors.value.fields, "deviceId", "memoryDomainIds"))),
   })),
-  memoryDomains: Schema.Array(Schema.Struct(Struct.omit(LocalInferenceMemoryDomainSchema.fields, "memoryDomainId"))),
+  memoryDomains: Schema.Array(Schema.Struct(Struct.omit(LocalInferenceMemoryDomainSchema.fields, "memoryDomainId", "physicalDeviceId"))),
 })
 
 const CandidateVersionJsonSchema = Schema.Struct({
@@ -193,4 +178,18 @@ const CandidateVersionJsonSchema = Schema.Struct({
 export const CandidateInspectionJsonSchema = Schema.Struct({
   ...CandidateInspectionSchema.from.fields,
   versions: Schema.Array(CandidateVersionJsonSchema),
+})
+
+/** A page of search results, each with what its check found: a repository of drafters or projectors alone is left out. */
+export const HuggingFaceSearchResponseJsonSchema = Schema.Struct({
+  results: Schema.Array(Schema.Struct({
+    ...HuggingFaceSearchResultSchema.fields,
+    variantOf: optional(HuggingFaceFormModelIdSchema),
+    unsupported: optional(Schema.NonEmptyArray(UnsupportedReasonSchema)),
+    recommended: optional(Schema.Struct({
+      ...HuggingFaceRecommendedVersionSchema.fields,
+      assessment: LocalModelAssessmentJsonSchema,
+    })),
+  })),
+  nextCursor: optional(Schema.String),
 })

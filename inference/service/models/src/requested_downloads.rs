@@ -1,8 +1,7 @@
-use std::fs;
 use std::path::Path;
 
 use magnitude_service_contracts::models::{
-    CatalogComponent, CustomModelPart, ModelDownloadId, ModelId,
+    LocalModelPart, ModelDownloadId, ModelId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,41 +9,14 @@ use serde_json::Value;
 const FILE_NAME: &str = "requested-downloads.json";
 
 /// A download the user asked for, as intent only: a model and which part of it. It is admitted
-/// again by resolving that intent against what the service holds then (the catalog, the
-/// local-models configuration, the files here), never from a stored wire contract.
+/// again by resolving that intent against what the service holds then (the local-models
+/// configuration, the Explore feed, and the files here), never from a stored wire contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RequestedDownload {
     pub(crate) model: ModelId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) part: Option<RequestedPart>,
-}
-
-/// A catalog model's component, or a custom model's part (see [`CustomModelPart`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub(crate) enum RequestedPart {
-    Projector,
-    Drafter,
-    Update,
-}
-
-impl From<CatalogComponent> for RequestedPart {
-    fn from(component: CatalogComponent) -> Self {
-        match component {
-            CatalogComponent::Projector => Self::Projector,
-            CatalogComponent::Drafter => Self::Drafter,
-        }
-    }
-}
-
-impl From<CustomModelPart> for RequestedPart {
-    fn from(part: CustomModelPart) -> Self {
-        match part {
-            CustomModelPart::Drafter => Self::Drafter,
-            CustomModelPart::Update => Self::Update,
-        }
-    }
+    pub(crate) part: Option<LocalModelPart>,
 }
 
 impl RequestedDownload {
@@ -64,41 +36,77 @@ struct Stored<'a> {
     requests: Vec<&'a RequestedDownload>,
 }
 
+/// The most bytes the file is read as.
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What this process changed of the requests since its last persist, applied to what the file
+/// holds then ([`RequestedDownloads::persist`]): a request it added, or one it ended.
+#[derive(Debug, Default)]
+struct Pending {
+    added: Vec<RequestedDownload>,
+    ended: Vec<RequestedDownload>,
+}
+
 /// Every requested download that has not ended, persisted in the store so a restart resumes it.
 /// A request ends when its download completes, is cancelled, or has its failure dismissed, or when
 /// its model is removed. Requests loaded at startup have no download until they are admitted again.
+///
+/// Every service process over one store keeps its own requests in memory, and each persist
+/// applies only what this process changed to what the file holds, under the file's record lock
+/// (`seismic_io::Store::lock`), so no process drops another's requests.
 #[derive(Debug, Default)]
 pub(crate) struct RequestedDownloads {
     entries: Vec<Entry>,
+    pending: Pending,
+}
+
+/// The requests a file's `bytes` hold; a request that does not read is dropped, a file that does
+/// not is none.
+fn decode(bytes: &[u8]) -> Vec<RequestedDownload> {
+    let Ok(Value::Object(document)) = serde_json::from_slice::<Value>(bytes) else {
+        tracing::warn!("discarding malformed requested downloads");
+        return Vec::new();
+    };
+    let Some(Value::Array(requests)) = document.get("requests") else {
+        tracing::warn!("discarding requested downloads with an invalid shape");
+        return Vec::new();
+    };
+    requests
+        .iter()
+        .filter_map(|request| match serde_json::from_value(request.clone()) {
+            Ok(request) => Some(request),
+            Err(error) => {
+                tracing::warn!(%error, "discarding an unreadable requested download");
+                None
+            }
+        })
+        .collect()
 }
 
 impl RequestedDownloads {
     pub(crate) fn load(root: &Path) -> Self {
-        let Ok(bytes) = fs::read(root.join(FILE_NAME)) else {
-            return Self::default();
+        let requests = match crate::store_fs::model_store(root).and_then(|store| {
+            store.read(Path::new(FILE_NAME), MAX_FILE_BYTES).map_err(|error| {
+                magnitude_service_contracts::InventoryError::Io(error.to_string())
+            })
+        }) {
+            Ok(Some(bytes)) => decode(&bytes),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "discarding unreadable requested downloads");
+                Vec::new()
+            }
         };
-        let Ok(Value::Object(document)) = serde_json::from_slice::<Value>(&bytes) else {
-            tracing::warn!("discarding malformed requested downloads");
-            return Self::default();
-        };
-        let Some(Value::Array(requests)) = document.get("requests") else {
-            tracing::warn!("discarding requested downloads with an invalid shape");
-            return Self::default();
-        };
-        let entries = requests
-            .iter()
-            .filter_map(|request| match serde_json::from_value(request.clone()) {
-                Ok(request) => Some(Entry {
+        Self {
+            entries: requests
+                .into_iter()
+                .map(|request| Entry {
                     download: None,
                     request,
-                }),
-                Err(error) => {
-                    tracing::warn!(%error, "discarding an unreadable requested download");
-                    None
-                }
-            })
-            .collect();
-        Self { entries }
+                })
+                .collect(),
+            pending: Pending::default(),
+        }
     }
 
     /// Requests loaded at startup that have not been admitted again.
@@ -117,7 +125,13 @@ impl RequestedDownloads {
     }
 
     /// Records `download` as the current attempt at `request`; a retry replaces the earlier one.
+    /// The request joins the file at the next persist, whatever this process knew of it: another
+    /// process may have ended it there since this one loaded it.
     pub(crate) fn admitted(&mut self, request: RequestedDownload, download: ModelDownloadId) {
+        self.pending.ended.retain(|ended| *ended != request);
+        if !self.pending.added.contains(&request) {
+            self.pending.added.push(request.clone());
+        }
         match self
             .entries
             .iter_mut()
@@ -146,29 +160,52 @@ impl RequestedDownloads {
         self.retain(|entry| !entry.request.concerns(model))
     }
 
+    /// Keeps the entries `keep` keeps, the rest ended; whether one ended.
     fn retain(&mut self, keep: impl Fn(&Entry) -> bool) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(keep);
-        self.entries.len() != before
+        let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries).into_iter().partition(&keep);
+        self.entries = kept;
+        for Entry { request, .. } in &ended {
+            self.pending.added.retain(|added| added != request);
+            self.pending.ended.push(request.clone());
+        }
+        !ended.is_empty()
     }
 
-    pub(crate) fn persist(&self, root: &Path) -> std::io::Result<()> {
+    /// Apply what this process changed since its last persist to what the file holds, under the
+    /// file's record lock: the requests it ended leave it, and those it added join it. A failure
+    /// keeps the change for the next persist.
+    pub(crate) fn persist(&mut self, root: &Path) -> std::io::Result<()> {
+        if self.pending.added.is_empty() && self.pending.ended.is_empty() {
+            return Ok(());
+        }
+        let store = crate::store_fs::model_store(root).map_err(std::io::Error::other)?;
+        let record = store.lock(Path::new(FILE_NAME)).map_err(std::io::Error::other)?;
+        let mut requests = record.read(MAX_FILE_BYTES).map_err(std::io::Error::other)?.map(|bytes| decode(&bytes)).unwrap_or_default();
+        requests.retain(|request| !self.pending.ended.contains(request));
+        for added in &self.pending.added {
+            if !requests.contains(added) {
+                requests.push(added.clone());
+            }
+        }
         let bytes = serde_json::to_vec_pretty(&Stored {
-            requests: self.entries.iter().map(|entry| &entry.request).collect(),
+            requests: requests.iter().collect(),
         })
         .map_err(std::io::Error::other)?;
-        crate::store_fs::replace_file_sync(root, FILE_NAME, &bytes)
+        record.write(&bytes, seismic_io::Durability::Durable).map_err(std::io::Error::other)?;
+        self.pending = Pending::default();
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
-    fn catalog(model: &str) -> RequestedDownload {
+    fn projector(model: &str) -> RequestedDownload {
         RequestedDownload {
             model: model.parse().unwrap(),
-            part: Some(CatalogComponent::Projector.into()),
+            part: Some(LocalModelPart::Projector),
         }
     }
 
@@ -176,15 +213,16 @@ mod tests {
     fn requests_are_stored_as_a_model_and_a_part() {
         let root = tempfile::tempdir().unwrap();
         let mut requests = RequestedDownloads::default();
+        let qwen4 = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf";
         let added = "hf:unsloth/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf";
         for (index, request) in [
             RequestedDownload {
-                model: "qwen3.5-4b:gguf:q4".parse().unwrap(),
+                model: qwen4.parse().unwrap(),
                 part: None,
             },
             RequestedDownload {
                 model: added.parse().unwrap(),
-                part: Some(CustomModelPart::Drafter.into()),
+                part: Some(LocalModelPart::Drafter),
             },
         ]
         .into_iter()
@@ -198,7 +236,7 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&fs::read(root.path().join(FILE_NAME)).unwrap())
                 .unwrap(),
             serde_json::json!({ "requests": [
-                { "model": "qwen3.5-4b:gguf:q4" },
+                { "model": qwen4 },
                 { "model": added, "part": "Drafter" },
             ] })
         );
@@ -207,26 +245,28 @@ mod tests {
     #[test]
     fn requests_round_trip_through_the_store_and_await_admission() {
         let root = tempfile::tempdir().unwrap();
+        let qwen4 = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf";
         let mut requests = RequestedDownloads::default();
         requests.admitted(
-            catalog("qwen3.5-4b:gguf:q4"),
+            projector(qwen4),
             ModelDownloadId("model_download_a".to_owned()),
         );
         requests.persist(root.path()).unwrap();
 
         let loaded = RequestedDownloads::load(root.path());
-        assert_eq!(loaded.unresumed(), vec![catalog("qwen3.5-4b:gguf:q4")]);
+        assert_eq!(loaded.unresumed(), vec![projector(qwen4)]);
     }
 
     #[test]
     fn an_unreadable_request_is_dropped_without_losing_the_others() {
         let root = tempfile::tempdir().unwrap();
+        let qwen4 = "hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf";
         fs::write(
             root.path().join(FILE_NAME),
             serde_json::to_vec(&serde_json::json!({
                 "requests": [
-                    { "model": "qwen3.5-4b:gguf:q4", "part": "Unknown" },
-                    serde_json::to_value(catalog("qwen3.5-4b:gguf:q4")).unwrap(),
+                    { "model": qwen4, "part": "Unknown" },
+                    serde_json::to_value(projector(qwen4)).unwrap(),
                 ],
             }))
             .unwrap(),
@@ -235,7 +275,34 @@ mod tests {
 
         assert_eq!(
             RequestedDownloads::load(root.path()).unresumed(),
-            vec![catalog("qwen3.5-4b:gguf:q4")]
+            vec![projector(qwen4)]
         );
+    }
+
+    /// Two service processes over one store, each adding and ending requests of its own: the file
+    /// holds what both changed, neither dropping the other's.
+    #[test]
+    fn two_processes_keep_each_others_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let (kept, ended, theirs) = (
+            projector("hf:unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf"),
+            projector("hf:unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"),
+            projector("hf:unsloth/gemma-4-4B-GGUF/gemma-4-4b-UD-Q4_K_XL.gguf"),
+        );
+        let mut first = RequestedDownloads::default();
+        first.admitted(kept.clone(), ModelDownloadId("model_download_a".to_owned()));
+        first.admitted(ended.clone(), ModelDownloadId("model_download_b".to_owned()));
+        first.persist(root.path()).unwrap();
+        // Another process, started before the first persisted, knows none of its requests.
+        let mut second = RequestedDownloads::default();
+        second.admitted(theirs.clone(), ModelDownloadId("model_download_c".to_owned()));
+        second.persist(root.path()).unwrap();
+        assert!(first.forget_model(&ended.model));
+        first.persist(root.path()).unwrap();
+        assert_eq!(RequestedDownloads::load(root.path()).unresumed(), vec![kept.clone(), theirs.clone()]);
+        // A persist that changes nothing leaves the file as the others left it.
+        let mut idle = RequestedDownloads::default();
+        idle.persist(root.path()).unwrap();
+        assert_eq!(RequestedDownloads::load(root.path()).unresumed(), vec![kept, theirs]);
     }
 }

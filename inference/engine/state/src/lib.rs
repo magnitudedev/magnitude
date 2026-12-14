@@ -1,12 +1,14 @@
-//! Family-neutral accepted sequence state and transactional history ownership.
-//! Owned transactions can cross a submission boundary. Their callers reconcile
-//! only after physical completion has been observed.
+//! Family-neutral accepted sequence state and its history ownership. A row
+//! or bank is held exactly as long as a claim of it lives: the store's arenas
+//! and bank pool are the one record of what its state occupies. Owned
+//! advances can cross a submission boundary; their callers reconcile only
+//! after physical completion has been observed.
 mod advance;
 mod bank;
 mod codec;
 mod domain;
 mod layout;
-pub mod placement;
+mod mesh;
 
 pub use advance::{
     CodecConversionStep, OwnedAdvanceBindings, OwnedAdvanceResolution, OwnedChainAdvance,
@@ -16,7 +18,12 @@ pub use advance::{
 pub use bank::{BankComponent, recurrent_bank_bytes};
 pub use domain::{
     HistoryDomainId, HistoryDomainKind, HistoryDomainLayout, HistoryDomainPlan, HistoryReads,
-    HistorySource, produced_domain,
+    HistorySource, chained_window_state_bytes, produced_domain, slab_regions, state_bytes,
+};
+pub use mesh::{
+    MeshAdvanceResolution, MeshCheckpoint, MeshOwnedAdvance, MeshOwnedTailRelocation,
+    MeshPlacement, MeshScratchBank, MeshSequenceState, MeshStateStore, MeshTransaction,
+    RankPlacement,
 };
 
 pub use codec::{
@@ -25,12 +32,11 @@ pub use codec::{
     VectorKind,
 };
 pub use layout::{
-    HistoryGeometry, MAX_HISTORY_SPANS, ModelStateLayout, SLAB_BYTE_TARGET, SLAB_ROW_TILE,
-    banks_per_slab, history_codec, history_geometry, kv_codec_policy,
+    HistoryGeometry, HistoryPages, MAX_HISTORY_SPANS, ModelStateLayout, SLAB_ROW_TILE, bank_regions, bank_slab_bytes, banks_per_slab, history_codec,
+    history_geometry, history_pages, history_smallest_slabs, kv_codec_policy, recurrent_smallest_slab, smallest_slabs, window_pages,
 };
 
-use placement::{Generation, LogicalId, Placement, PlacementError};
-use seismic::{DType, Device, Element, SlabRegion, SlabTensor, Tensor, TensorStorageObserver};
+use seismic::{DType, Device, Pool, SlabFill, SlabTensor, Tensor};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -53,7 +59,6 @@ pub enum Error {
     /// A step's rows need a slab its provisioning did not back: the step
     /// fits once it provisions.
     Unbacked,
-    Placement(PlacementError),
     UnsupportedBankComponent(BankComponent),
     /// A caller whose launch format carries one history domain met a store
     /// with another number of them.
@@ -79,7 +84,6 @@ impl std::fmt::Display for Error {
                 write!(f, "all {capacity} recurrent banks have live claims")
             }
             Self::Unbacked => f.write_str("a step's rows need a slab its provisioning did not back"),
-            Self::Placement(error) => write!(f, "recurrent bank placement: {error:?}"),
             Self::UnsupportedBankComponent(component) => {
                 write!(f, "recurrent bank component {component:?} is not supported")
             }
@@ -100,7 +104,10 @@ impl Error {
     /// rows' slabs are not backed, or every recurrent bank is claimed. Any
     /// other error is a fault.
     pub fn until_provisioned(&self) -> bool {
-        matches!(self, Self::Unbacked | Self::BanksExhausted { .. })
+        matches!(
+            self,
+            Self::Unbacked | Self::BanksExhausted { .. } | Self::Capacity { .. }
+        )
     }
 }
 
@@ -125,12 +132,6 @@ impl From<seismic::TensorError> for Error {
 impl From<LayoutError> for Error {
     fn from(error: LayoutError) -> Self {
         Self::Layout(error)
-    }
-}
-
-impl From<PlacementError> for Error {
-    fn from(error: PlacementError) -> Self {
-        Self::Placement(error)
     }
 }
 
@@ -202,19 +203,26 @@ pub struct PlaneBuffer {
 /// A row is referenced once by every history ([`Claims`]) covering it, so a
 /// prefix is shared by any number of sequences and checkpoints at row
 /// granularity, and a row returns to the free holes only when its last
-/// history drops it. Every history is registered, so compaction can move
-/// referenced rows and rewrite every affected history.
-#[derive(Clone)]
+/// history drops it. Every history is registered, so placement sees every
+/// live history's end ([`Arena::tail_blocked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlabState {
+    Admitted,
+    Reserved,
+}
+
 struct Arena {
     slab_rows: usize,
     page_rows: usize,
-    backed: BTreeSet<usize>,
-    /// Backed slabs not yet admitted to placement.
-    reserve: BTreeSet<usize>,
+    /// Backed slabs and whether each is admitted to placement or held in reserve.
+    slabs: BTreeMap<usize, SlabState>,
     free: Vec<(usize, usize)>,
     runs: BTreeMap<usize, Run>,
     referenced: usize,
     entries: BTreeMap<u64, Entry>,
+    /// Reference counts of live entries ending at each row address, so
+    /// [`Self::tail_blocked`] runs in O(log N) without scanning every entry.
+    live_ends: BTreeMap<usize, usize>,
     next_entry: u64,
 }
 
@@ -227,19 +235,65 @@ struct Run {
 impl Arena {
     /// An arena whose first `rows` (whole pages) are backed.
     fn new(rows: usize, slab_rows: usize, page_rows: usize) -> Self {
-        assert!(page_rows > 0 && slab_rows % page_rows == 0 && rows % page_rows == 0);
+        assert!(page_rows > 0 && slab_rows.is_multiple_of(page_rows) && rows.is_multiple_of(page_rows));
         let mut free = Vec::new();
         append_ranges(&mut free, [(0, rows)], slab_rows);
         Self {
             slab_rows,
             page_rows,
-            backed: (0..rows.div_ceil(slab_rows)).collect(),
-            reserve: BTreeSet::new(),
+            slabs: (0..rows.div_ceil(slab_rows))
+                .map(|slab| (slab, SlabState::Admitted))
+                .collect(),
             free,
             runs: BTreeMap::new(),
             referenced: 0,
             entries: BTreeMap::new(),
+            live_ends: BTreeMap::new(),
             next_entry: 0,
+        }
+    }
+
+    fn is_backed(&self, slab: usize) -> bool {
+        self.slabs.contains_key(&slab)
+    }
+
+    fn is_admitted(&self, slab: usize) -> bool {
+        self.slabs.get(&slab) == Some(&SlabState::Admitted)
+    }
+
+    fn backed_slabs(&self) -> BTreeSet<usize> {
+        self.slabs.keys().copied().collect()
+    }
+
+    fn reserved_slabs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slabs
+            .iter()
+            .filter_map(|(&slab, &state)| (state == SlabState::Reserved).then_some(slab))
+    }
+
+    fn admit_all_reserved(&mut self, logical_rows: usize) {
+        let reserved: Vec<usize> = self.reserved_slabs().collect();
+        for slab in reserved {
+            self.admit_slab(slab, logical_rows);
+        }
+    }
+
+    fn add_live_end(&mut self, end: Option<usize>) {
+        if let Some(end) = end {
+            *self.live_ends.entry(end).or_insert(0) += 1;
+        }
+    }
+
+    fn remove_live_end(&mut self, end: Option<usize>) {
+        if let Some(end) = end {
+            let count = self
+                .live_ends
+                .get_mut(&end)
+                .expect("invariant violated: live history end missing from live_ends");
+            *count -= 1;
+            if *count == 0 {
+                self.live_ends.remove(&end);
+            }
         }
     }
 
@@ -248,14 +302,55 @@ impl Arena {
         self.next_entry += 1;
         let mut joined = Vec::with_capacity(ranges.len());
         append_ranges(&mut joined, ranges, self.slab_rows);
-        self.entries.insert(
-            id,
-            Entry {
-                ranges: joined,
-                live,
-            },
-        );
+        let entry = Entry {
+            ranges: joined,
+            live,
+        };
+        if live {
+            self.add_live_end(entry.end());
+        }
+        self.entries.insert(id, entry);
         id
+    }
+
+    fn set_entry_live(&mut self, id: u64, live: bool) {
+        let entry = self.entries.get_mut(&id).expect("registered history");
+        if entry.live == live {
+            return;
+        }
+        let end = entry.end();
+        entry.live = live;
+        if live {
+            self.add_live_end(end);
+        } else {
+            self.remove_live_end(end);
+        }
+    }
+
+    fn remove_entry(&mut self, id: u64) -> Option<Entry> {
+        let entry = self.entries.remove(&id)?;
+        if entry.live {
+            self.remove_live_end(entry.end());
+        }
+        Some(entry)
+    }
+
+    fn mutate_entry_ranges<T>(
+        &mut self,
+        id: u64,
+        mutate: impl FnOnce(&mut Vec<(usize, usize)>, usize) -> T,
+    ) -> T {
+        let slab_rows = self.slab_rows;
+        let entry = self.entries.get_mut(&id).expect("registered history");
+        let live = entry.live;
+        let old_end = entry.end();
+        let result = mutate(&mut entry.ranges, slab_rows);
+        let new_end = entry.end();
+        if live && old_end != new_end {
+            self.remove_live_end(old_end);
+            self.add_live_end(new_end);
+        }
+        result
     }
 
     /// One past the last row of the page holding `row`.
@@ -263,36 +358,62 @@ impl Arena {
         row / self.page_rows * self.page_rows + self.page_rows
     }
 
-    /// The start of every free page, in address order: pages without a
-    /// referenced row. A page lies within one slab, so within one hole.
-    fn free_pages(&self) -> Vec<usize> {
-        let mut pages = Vec::new();
-        for &(start, count) in &self.free {
-            let end = start + count;
-            let mut page = start.next_multiple_of(self.page_rows);
-            while page < end && self.page_end(page) <= end {
-                pages.push(page);
-                page += self.page_rows;
+    /// Number of free pages (pages without a referenced row). A page lies
+    /// within one slab, so within one hole.
+    fn free_page_count(&self) -> usize {
+        let mut count = 0;
+        for &(start, len) in &self.free {
+            let end = start + len;
+            let first = start.next_multiple_of(self.page_rows);
+            if first < end {
+                count += (end - first) / self.page_rows;
             }
         }
-        pages
+        count
+    }
+
+    /// Number of free pages lying in `slab`.
+    fn free_pages_in_slab(&self, slab: usize) -> usize {
+        let slab_start = slab * self.slab_rows;
+        let slab_end = slab_start + self.slab_rows;
+        let first_hole = self.free.partition_point(|&(start, _)| start < slab_start);
+        let mut count = 0;
+        for &(start, len) in &self.free[first_hole..] {
+            if start >= slab_end {
+                break;
+            }
+            let end = start + len;
+            let first = start.next_multiple_of(self.page_rows);
+            if first < end {
+                count += (end - first) / self.page_rows;
+            }
+        }
+        count
     }
 
     /// Rows a fresh history can take: the rows of every free page.
     fn available(&self) -> usize {
-        self.free_pages().len() * self.page_rows
+        self.free_page_count() * self.page_rows
+    }
+
+    /// `(hole, start, count)` of rows a history ending at `end` can take in
+    /// place within its last page, or `None` if it has no partial last page or
+    /// those rows are not free.
+    fn in_place_hole(&self, end: Option<usize>) -> Option<(usize, usize, usize)> {
+        let end = end.filter(|end| end % self.page_rows != 0)?;
+        let hole = self
+            .free
+            .binary_search_by_key(&end, |&(start, _)| start)
+            .ok()?;
+        let (start, count) = self.free[hole];
+        let rest = self.page_end(start) - start;
+        (count >= rest).then_some((hole, start, rest))
     }
 
     /// Rows a history ending at `end` can take in place: the free rows that
     /// begin at its end, up to the end of its last page.
     fn in_place(&self, end: Option<usize>) -> usize {
-        let Some(end) = end.filter(|end| end % self.page_rows != 0) else {
-            return 0;
-        };
-        self.free
-            .iter()
-            .find(|(start, _)| *start == end)
-            .map_or(0, |&(start, count)| count.min(self.page_end(start) - start))
+        self.in_place_hole(end).map_or(0, |(_, _, count)| count)
     }
 
     /// Whether a history ending at `end` has a partial last page whose next
@@ -311,13 +432,21 @@ impl Arena {
     /// take it first (sibling forks of one state, which a launch can grow
     /// together).
     fn tail_blocked(&self, tail: Tail) -> bool {
-        self.tail_taken(tail.end)
-            || tail.end.is_some_and(|end| {
-                end % self.page_rows != 0
-                    && self.entries.iter().any(|(&other, entry)| {
-                        Some(other) != tail.history && entry.live && entry.end() == Some(end)
-                    })
-            })
+        let Tail::Extending { end, history } = tail else {
+            return false;
+        };
+        if end % self.page_rows == 0 {
+            return false;
+        }
+        if self.tail_taken(Some(end)) {
+            return true;
+        }
+        let total = self.live_ends.get(&end).copied().unwrap_or(0);
+        let self_counts = self
+            .entries
+            .get(&history)
+            .is_some_and(|entry| entry.live && entry.end() == Some(end));
+        total > usize::from(self_counts)
     }
 
     /// Rows a history ending at `end` can take (see [`Arena::claim`]).
@@ -325,181 +454,40 @@ impl Arena {
         self.in_place(end) + self.available()
     }
 
-    /// The free page a history ending at `end` takes next, given the free
-    /// pages (see the placement rule above).
-    fn next_page(&self, end: Option<usize>, pages: &[usize]) -> usize {
-        if let Some(end) = end {
-            if pages.binary_search(&end).is_ok() {
-                return end;
+    /// The `(hole, start)` of the free page a history ending at `end` takes
+    /// next (see the placement rule above). Every maximal contiguous run of
+    /// free pages within one slab lies inside a single coalesced hole in
+    /// `self.free`.
+    fn next_page(&self, end: Option<usize>) -> (usize, usize) {
+        if let Some(end) = end.filter(|end| end % self.page_rows == 0) {
+            let idx = self.free.partition_point(|&(start, _)| start <= end);
+            if idx > 0 {
+                let hole = idx - 1;
+                let (start, count) = self.free[hole];
+                if end + self.page_rows <= start + count {
+                    return (hole, end);
+                }
             }
         }
-        let mut largest: Option<(usize, usize)> = None;
-        let mut first = 0;
-        while first < pages.len() {
-            let mut next = first + 1;
-            while next < pages.len()
-                && pages[next] == pages[next - 1] + self.page_rows
-                && pages[next] / self.slab_rows == pages[first] / self.slab_rows
-            {
-                next += 1;
-            }
-            if largest.is_none_or(|(_, count)| next - first > count) {
-                largest = Some((first, next - first));
-            }
-            first = next;
-        }
-        let (first, count) = largest.expect("claimed rows never exceed the available rows");
-        if pages[first] == 0 {
-            pages[first]
-        } else {
-            pages[first + (count - 1) / 2]
-        }
-    }
-
-    /// Plan every row move for one shrink against the published placement.
-    /// Destinations are free in that placement, even when several slabs are
-    /// emptied together, so all copies may finish before anything publishes.
-    fn compact_into_slabs(
-        &self,
-        rows: usize,
-        keep: &BTreeSet<usize>,
-    ) -> (Self, Vec<(usize, usize, usize)>) {
-        let mut planned = self.clone();
-        // Whole occupied pages move to free pages of kept slabs at the same
-        // offsets, so every history keeps its page structure (and its span
-        // limit), including the free rows after a history's end.
-        let mut destinations = self
-            .free_pages()
-            .into_iter()
-            .filter(|page| keep.contains(&(page / self.slab_rows)));
-        let mut moved_pages = BTreeMap::new();
-        let mut placed = BTreeMap::new();
-        for (&start, run) in &self.runs {
-            if keep.contains(&(start / self.slab_rows)) {
+        let mut largest: Option<(usize, usize, usize)> = None;
+        for (hole, &(start, len)) in self.free.iter().enumerate() {
+            let end = start + len;
+            let first = start.next_multiple_of(self.page_rows);
+            if first >= end {
                 continue;
             }
-            let (mut row, end) = (start, start + run.count);
-            while row < end {
-                let page = row / self.page_rows * self.page_rows;
-                let to = *moved_pages.entry(page).or_insert_with(|| {
-                    destinations
-                        .next()
-                        .expect("kept slabs have a free page for every moved page")
-                });
-                let piece = end.min(self.page_end(row)) - row;
-                placed.insert(row, (piece, to + row - page));
-                row += piece;
+            let pages = (end - first) / self.page_rows;
+            if pages > 0 && largest.is_none_or(|(_, _, count)| pages > count) {
+                largest = Some((hole, first, pages));
             }
         }
-        let moves = if placed.is_empty() {
-            Vec::new()
+        let (hole, first, count) = largest.expect("claimed rows never exceed the available rows");
+        let start = if first == 0 {
+            0
         } else {
-            planned.remap(rows, placed)
+            first + ((count - 1) / 2) * self.page_rows
         };
-        for slab in self.backed.difference(keep) {
-            planned.unback_empty_slab(*slab);
-        }
-        (planned, moves)
-    }
-
-    /// Rewrite every history through `placed` (old start -> (count, new
-    /// start)); rows outside it keep their address. Rebuilds the runs from
-    /// the rewritten histories and the free holes within `rows` committed
-    /// rows, and returns the placed moves joined where adjacent.
-    fn remap(
-        &mut self,
-        rows: usize,
-        placed: BTreeMap<usize, (usize, usize)>,
-    ) -> Vec<(usize, usize, usize)> {
-        let slab_rows = self.slab_rows;
-        let translate = |start: usize, count: usize| {
-            let mut out = Vec::new();
-            let (mut row, end) = (start, start + count);
-            while row < end {
-                match placed.range(..=row).next_back() {
-                    Some((&from, &(moved, to))) if from + moved > row => {
-                        let taken = (from + moved).min(end) - row;
-                        append_ranges(&mut out, [(to + row - from, taken)], slab_rows);
-                        row += taken;
-                    }
-                    _ => {
-                        let stop = placed.range(row..end).next().map_or(end, |(&from, _)| from);
-                        append_ranges(&mut out, [(row, stop - row)], slab_rows);
-                        row = stop;
-                    }
-                }
-            }
-            out
-        };
-        for entry in self.entries.values_mut() {
-            let mut ranges = Vec::with_capacity(entry.ranges.len());
-            for &(start, count) in &entry.ranges {
-                append_ranges(&mut ranges, translate(start, count), slab_rows);
-            }
-            entry.ranges = ranges;
-        }
-        // Reference counts follow the histories covering each row.
-        let mut events = self
-            .entries
-            .values()
-            .flat_map(|entry| entry.ranges.iter())
-            .flat_map(|&(start, count)| [(start, 1isize), (start + count, -1)])
-            .collect::<Vec<_>>();
-        events.sort_unstable();
-        self.runs.clear();
-        let (mut depth, mut from) = (0isize, 0);
-        let mut last: Option<usize> = None;
-        for (row, delta) in events {
-            if depth > 0 && row > from {
-                let references = depth as usize;
-                let extended = last.and_then(|start| {
-                    let run = self.runs.get_mut(&start)?;
-                    (start + run.count == from
-                        && start / slab_rows == from / slab_rows
-                        && run.references == references)
-                        .then(|| run.count += row - from)
-                });
-                if extended.is_none() {
-                    self.runs.insert(
-                        from,
-                        Run {
-                            count: row - from,
-                            references,
-                        },
-                    );
-                    last = Some(from);
-                }
-            }
-            depth += delta;
-            from = row;
-        }
-        debug_assert_eq!(
-            self.runs.values().map(|run| run.count).sum::<usize>(),
-            self.referenced
-        );
-        self.free.clear();
-        for &slab in self.backed.difference(&self.reserve) {
-            let start = slab * slab_rows;
-            let end = ((slab + 1) * slab_rows).min(rows);
-            let mut cursor = start;
-            for (&run_start, run) in self.runs.range(start..end) {
-                if run_start > cursor {
-                    append_ranges(&mut self.free, [(cursor, run_start - cursor)], slab_rows);
-                }
-                cursor = run_start + run.count;
-            }
-            if end > cursor {
-                append_ranges(&mut self.free, [(cursor, end - cursor)], slab_rows);
-            }
-        }
-        let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(placed.len());
-        for (from, (count, to)) in placed {
-            match moves.last_mut() {
-                Some((f, t, n)) if *f + *n == from && *t + *n == to => *n += count,
-                _ => moves.push((from, to, count)),
-            }
-        }
-        moves
+        (hole, start)
     }
 
     /// Claim `count` rows, in logical order, for a history whose end is row
@@ -512,17 +500,13 @@ impl Arena {
         let mut remaining = count;
         let mut end = after;
         while remaining > 0 {
-            let in_place = self.in_place(end);
-            let (start, taken) = if in_place > 0 {
-                (end.expect("in-place rows follow a history end"), in_place)
-            } else {
-                (self.next_page(end, &self.free_pages()), self.page_rows)
-            };
-            let hole = self
-                .free
-                .iter()
-                .position(|&(hole, size)| hole <= start && start < hole + size)
-                .expect("the rows taken are free");
+            let (hole, start, taken) = self.in_place_hole(end).unwrap_or_else(|| {
+                let (hole, start) = self.next_page(end);
+                (hole, start, self.page_rows)
+            });
+            debug_assert!(
+                self.free[hole].0 <= start && start < self.free[hole].0 + self.free[hole].1
+            );
             let piece = self.take(hole, start - self.free[hole].0, taken.min(remaining));
             claimed.push(piece);
             end = Some(piece.0 + piece.1);
@@ -531,10 +515,43 @@ impl Arena {
         claimed
     }
 
+    /// Insert a free hole lying within a single slab into `self.free`, merging
+    /// in place with adjacent holes in the same slab.
+    fn insert_free(&mut self, start: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let pos = self.free.partition_point(|&(hole, _)| hole < start);
+        let slab = start / self.slab_rows;
+        let merge_prev = pos > 0 && {
+            let (prev_start, prev_count) = self.free[pos - 1];
+            prev_start + prev_count == start && prev_start / self.slab_rows == slab
+        };
+        let merge_next = pos < self.free.len() && {
+            let (next_start, _) = self.free[pos];
+            start + count == next_start && next_start / self.slab_rows == slab
+        };
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_count = self.free.remove(pos).1;
+                self.free[pos - 1].1 += count + next_count;
+            }
+            (true, false) => {
+                self.free[pos - 1].1 += count;
+            }
+            (false, true) => {
+                let (_, next_count) = self.free[pos];
+                self.free[pos] = (start, count + next_count);
+            }
+            (false, false) => {
+                self.free.insert(pos, (start, count));
+            }
+        }
+    }
+
     /// Back `slab`, held in reserve until a demand admits it.
     fn back_slab(&mut self, slab: usize) {
-        assert!(self.backed.insert(slab));
-        assert!(self.reserve.insert(slab));
+        assert!(self.slabs.insert(slab, SlabState::Reserved).is_none());
     }
 
     /// Back `slab` and admit it at once, as a step provisioned alone does.
@@ -546,13 +563,12 @@ impl Arena {
     /// Admit a reserved slab to placement: its rows (within `logical_rows`)
     /// join the free rows.
     fn admit_slab(&mut self, slab: usize, logical_rows: usize) {
-        assert!(self.reserve.remove(&slab));
+        let state = self.slabs.get_mut(&slab).expect("admitted slab must be backed");
+        assert_eq!(*state, SlabState::Reserved);
+        *state = SlabState::Admitted;
         let start = slab * self.slab_rows;
         let end = (start + self.slab_rows).min(logical_rows);
-        let mut free = std::mem::take(&mut self.free);
-        free.push((start, end - start));
-        free.sort_unstable_by_key(|&(start, _)| start);
-        append_ranges(&mut self.free, free, self.slab_rows);
+        self.insert_free(start, end - start);
     }
 
     /// Return an admitted slab without referenced rows to reserve. A slab
@@ -564,7 +580,9 @@ impl Arena {
         let start = slab * self.slab_rows;
         let end = start + self.slab_rows;
         self.free.retain(|&(row, _)| row < start || row >= end);
-        assert!(self.reserve.insert(slab));
+        let state = self.slabs.get_mut(&slab).expect("withdrawn slab must be backed");
+        assert_eq!(*state, SlabState::Admitted);
+        *state = SlabState::Reserved;
     }
 
     fn empty_slab(&self, slab: usize) -> bool {
@@ -576,8 +594,7 @@ impl Arena {
         let start = slab * self.slab_rows;
         let end = start + self.slab_rows;
         assert!(self.empty_slab(slab));
-        assert!(self.backed.remove(&slab));
-        self.reserve.remove(&slab);
+        assert!(self.slabs.remove(&slab).is_some());
         self.free.retain(|&(row, _)| row < start || row >= end);
     }
 
@@ -651,7 +668,6 @@ impl Arena {
             .range(start..end)
             .map(|(&row, _)| row)
             .collect::<Vec<_>>();
-        let mut freed = false;
         for row in starts {
             let run = self.runs.get_mut(&row).expect("run listed above");
             run.references -= 1;
@@ -659,24 +675,8 @@ impl Arena {
                 let count = run.count;
                 self.runs.remove(&row);
                 self.referenced -= count;
-                self.free.push((row, count));
-                freed = true;
+                self.insert_free(row, count);
             }
-        }
-        if freed {
-            self.free.sort_unstable();
-            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.free.len());
-            for (start, count) in self.free.drain(..) {
-                match merged.last_mut() {
-                    Some((s, n))
-                        if *s + *n == start && *s / self.slab_rows == start / self.slab_rows =>
-                    {
-                        *n += count
-                    }
-                    _ => merged.push((start, count)),
-                }
-            }
-            self.free = merged;
         }
         self.coalesce(start, end);
     }
@@ -712,45 +712,12 @@ impl Arena {
         }
     }
 
-    /// Rows of `ranges` (with multiplicity) that no claim outside them
-    /// references: the rows released if exactly those claims were dropped.
-    fn exclusive_rows(&self, ranges: &[(usize, usize)]) -> usize {
-        let mut events = ranges
-            .iter()
-            .flat_map(|&(start, count)| [(start, 1isize), (start + count, -1)])
-            .collect::<Vec<_>>();
-        events.sort_unstable();
-        let mut exclusive = 0;
-        let mut depth = 0isize;
-        let mut from = 0;
-        for (row, delta) in events {
-            if depth > 0 && row > from {
-                exclusive += self.rows_with_references(from, row, depth as usize);
-            }
-            depth += delta;
-            from = row;
-        }
-        exclusive
-    }
-
-    fn rows_with_references(&self, start: usize, end: usize, references: usize) -> usize {
-        let first = self
-            .runs
-            .range(..=start)
-            .next_back()
-            .map_or(start, |(&row, _)| row);
-        self.runs
-            .range(first..end)
-            .filter(|(_, run)| run.references == references)
-            .map(|(&row, run)| (row + run.count).min(end).saturating_sub(row.max(start)))
-            .sum()
-    }
 }
 
 /// One registered history: address ranges in logical order (physically
 /// adjacent ranges joined). `live` marks the history of a sequence, which can
 /// still grow; checkpoints and tentative rows are frozen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Entry {
     ranges: Vec<(usize, usize)>,
     live: bool,
@@ -807,8 +774,8 @@ pub fn fresh_history_ranges(
     let pages = rows.div_ceil(geometry.page_rows);
     (0..histories)
         .map(|_| {
-            while arena.free_pages().len() < pages {
-                arena.back_admitted(arena.backed.len(), usize::MAX);
+            while arena.free_page_count() < pages {
+                arena.back_admitted(arena.slabs.len(), usize::MAX);
             }
             let mut ranges = Vec::new();
             append_ranges(&mut ranges, arena.claim(None, rows), geometry.slab_rows);
@@ -817,25 +784,28 @@ pub fn fresh_history_ranges(
         .collect()
 }
 
-/// Where rows grow in one domain: after row `end` (none for a new history's
-/// rows), extending live history `history`, which never contends with itself
-/// for its next row ([`Arena::tail_blocked`]).
+/// Where rows grow in one domain: either a new history with no predecessor
+/// row, or extending a live history after its last row `end` (which never
+/// contends with itself for its next row in [`Arena::tail_blocked`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Tail {
-    end: Option<usize>,
-    history: Option<u64>,
+enum Tail {
+    /// The rows of a new history (or an empty history with no rows yet).
+    New,
+    /// Growing after `end`, belonging to live history `history`.
+    Extending { end: usize, history: u64 },
 }
 
 impl Tail {
-    /// The rows of a new history.
-    const NEW: Self = Self {
-        end: None,
-        history: None,
-    };
+    fn end(self) -> Option<usize> {
+        match self {
+            Self::New => None,
+            Self::Extending { end, .. } => Some(end),
+        }
+    }
 }
 
 /// A history's claims: one reference on each row of its ranges, registered in
-/// the arena, so the arena knows every history and can relocate them all.
+/// the arena, so the arena knows every history's ranges and end.
 /// Cloning adds a reference to every row, dropping removes one; appending and
 /// splitting move references without touching the arena's counts.
 struct Claims {
@@ -861,10 +831,6 @@ impl Claims {
         self.entry(|entry| entry.ranges.clone())
     }
 
-    fn slab_rows(&self) -> usize {
-        self.arena.borrow().slab_rows
-    }
-
     fn rows(&self) -> usize {
         self.entry(Entry::rows)
     }
@@ -877,21 +843,19 @@ impl Claims {
         self.entry(Entry::end)
     }
 
-    /// Where this history grows: after its last row.
+    /// Where this history grows: after its last row, or as a new history if empty.
     fn tail(&self) -> Tail {
-        Tail {
-            end: self.end(),
-            history: Some(self.id),
+        match self.end() {
+            Some(end) => Tail::Extending {
+                end,
+                history: self.id,
+            },
+            None => Tail::New,
         }
     }
 
     fn set_live(&self, live: bool) {
-        self.arena
-            .borrow_mut()
-            .entries
-            .get_mut(&self.id)
-            .expect("registered history")
-            .live = live;
+        self.arena.borrow_mut().set_entry_live(self.id, live);
     }
 
     /// Unregister without releasing: the caller takes the references.
@@ -899,8 +863,7 @@ impl Claims {
         let entry = self
             .arena
             .borrow_mut()
-            .entries
-            .remove(&self.id)
+            .remove_entry(self.id)
             .expect("registered history");
         entry.ranges
     }
@@ -909,38 +872,42 @@ impl Claims {
     fn append(&mut self, next: Claims) {
         debug_assert!(Rc::ptr_eq(&self.arena, &next.arena));
         let ranges = next.into_ranges();
-        let mut arena = self.arena.borrow_mut();
-        let slab_rows = arena.slab_rows;
-        let entry = arena.entries.get_mut(&self.id).expect("registered history");
-        append_ranges(&mut entry.ranges, ranges, slab_rows);
+        self.arena
+            .borrow_mut()
+            .mutate_entry_ranges(self.id, |entry_ranges, slab_rows| {
+                append_ranges(entry_ranges, ranges, slab_rows);
+            });
     }
 
     /// Keep the first `keep` rows; return the remainder as a frozen history.
     fn split_off(&mut self, keep: usize) -> Claims {
-        let tail = {
-            let mut arena = self.arena.borrow_mut();
-            let entry = arena.entries.get_mut(&self.id).expect("registered history");
-            let (head, tail) = split_ranges(&entry.ranges, keep);
-            entry.ranges = head;
-            tail
-        };
+        let tail = self
+            .arena
+            .borrow_mut()
+            .mutate_entry_ranges(self.id, |entry_ranges, _| {
+                let (head, tail) = split_ranges(entry_ranges, keep);
+                *entry_ranges = head;
+                tail
+            });
         Claims::new(&self.arena, tail)
     }
 
     /// Release the first `rows` rows.
     fn drop_front(&mut self, rows: usize) {
-        let head = {
-            let mut arena = self.arena.borrow_mut();
-            let entry = arena.entries.get_mut(&self.id).expect("registered history");
-            let (head, tail) = split_ranges(&entry.ranges, rows);
-            entry.ranges = tail;
-            head
-        };
+        let head = self
+            .arena
+            .borrow_mut()
+            .mutate_entry_ranges(self.id, |entry_ranges, _| {
+                let (head, tail) = split_ranges(entry_ranges, rows);
+                *entry_ranges = tail;
+                head
+            });
         drop(Claims::new(&self.arena, head));
     }
 }
 
 /// The first `keep` rows of `ranges` and the remainder.
+#[allow(clippy::type_complexity)]
 fn split_ranges(
     ranges: &[(usize, usize)],
     keep: usize,
@@ -981,7 +948,7 @@ impl Clone for Claims {
 impl Drop for Claims {
     fn drop(&mut self) {
         let mut arena = self.arena.borrow_mut();
-        if let Some(entry) = arena.entries.remove(&self.id) {
+        if let Some(entry) = arena.remove_entry(self.id) {
             for (start, count) in entry.ranges {
                 arena.release(start, count);
             }
@@ -997,16 +964,33 @@ pub struct BankCapacity {
 }
 
 impl BankCapacity {
-    pub fn total(self) -> Result<usize, Error> {
+    /// This capacity, refused where it has no active or in-flight request.
+    pub fn validated(self) -> Result<Self, Error> {
         if self.active == 0 || self.in_flight == 0 {
             return Err(Error::Request(
                 "bank pool requires positive active and in-flight capacity".into(),
             ));
         }
-        self.active
-            .checked_add(self.in_flight)
-            .and_then(|value| value.checked_add(self.retained))
+        Ok(self)
+    }
+
+    pub fn total(self) -> Result<usize, Error> {
+        let this = self.validated()?;
+        this.active
+            .checked_add(this.in_flight)
+            .and_then(|value| value.checked_add(this.retained))
             .ok_or_else(|| Error::Request("bank pool capacity overflow".into()))
+    }
+
+    /// The banks a store commits at construction: the pristine seed a first
+    /// request starts from plus the successor banks one request holds in
+    /// flight (`in_flight` is the requests' successors in all), so its first
+    /// step of any kind grows no slab and the load's startup charge holds
+    /// everything its warm-up forward and first prefill allocate. Further
+    /// requests' banks grow the store by slabs the in-process guarantee covers.
+    pub fn startup_banks(self) -> Result<usize, Error> {
+        let this = self.validated()?;
+        Ok(1 + this.in_flight.div_ceil(this.active))
     }
 
     /// Writable banks plus one permanently pristine seed for new sequences.
@@ -1043,29 +1027,29 @@ pub struct HistoryDomainTrace {
 /// The permanently pristine bank every new sequence starts from. It is never
 /// on the free list, so no advance can name it as its successor.
 pub const ZERO_SEED_BANK: usize = 0;
-/// The zero seed's permanent logical claim. Compaction never moves it, since
-/// it occupies the lowest slot.
-const ZERO_SEED_CLAIM: LogicalId = LogicalId(0);
 
 struct BankPoolInner {
+    /// The writable banks the store holds at most.
     capacity: usize,
-    placement: RefCell<Placement>,
+    /// One past the highest committed slot.
+    committed: Cell<usize>,
+    /// The claimed slots, the zero seed's among them for the store's life.
+    claimed: RefCell<BTreeSet<usize>>,
+    /// Committed slots whose slab is released.
     unavailable: RefCell<BTreeSet<usize>>,
-    next_logical: Cell<u64>,
 }
 
-/// A stable logical claim on one row of every recurrent component. The
-/// published placement alone decides which physical row holds it.
+/// A claim on one row of every recurrent component: its slot, fixed for the
+/// claim's life, since no bank moves.
 struct BankClaim {
     pool: Rc<BankPoolInner>,
-    id: LogicalId,
+    slot: usize,
 }
 
 impl Drop for BankClaim {
     fn drop(&mut self) {
-        if self.id != ZERO_SEED_CLAIM {
-            self.pool.placement.borrow_mut().release(self.id)
-                .expect("bank release preserves placement generation");
+        if self.slot != ZERO_SEED_BANK {
+            assert!(self.pool.claimed.borrow_mut().remove(&self.slot), "a live bank's slot is claimed");
         }
     }
 }
@@ -1074,105 +1058,85 @@ impl Drop for BankClaim {
 struct BankHandle(Rc<BankClaim>);
 
 impl BankHandle {
-    fn id(&self) -> LogicalId {
-        self.0.id
-    }
-
     fn index(&self) -> usize {
-        self.0
-            .pool
-            .placement
-            .borrow()
-            .resolve(self.0.id)
-            .expect("live bank has a physical placement")
+        self.0.slot
     }
 }
 
-/// Logical bank ownership and its published physical placement. The zero
-/// seed is permanently claimed; writable rows are acquired lowest first.
+/// The store's bank slots and their claims. The zero seed is permanently
+/// claimed; writable slots are acquired lowest first.
 struct BankPool {
     inner: Rc<BankPoolInner>,
 }
 
 impl BankPool {
     fn new(capacity: BankCapacity, committed: usize) -> Result<(Self, BankHandle), Error> {
-        let placement = Placement::new(
-            Generation(0),
-            committed,
-            BTreeMap::from([(ZERO_SEED_CLAIM, ZERO_SEED_BANK)]),
-        )?;
+        assert!(committed > ZERO_SEED_BANK, "a store commits its zero seed's slot");
         let inner = Rc::new(BankPoolInner {
             capacity: capacity.total()?,
-            placement: RefCell::new(placement),
+            committed: Cell::new(committed),
+            claimed: RefCell::new(BTreeSet::from([ZERO_SEED_BANK])),
             unavailable: RefCell::new(BTreeSet::new()),
-            next_logical: Cell::new(1),
         });
         let seed = BankHandle(Rc::new(BankClaim {
             pool: inner.clone(),
-            id: ZERO_SEED_CLAIM,
+            slot: ZERO_SEED_BANK,
         }));
         Ok((Self { inner }, seed))
     }
 
     fn acquire(&self) -> Result<BankHandle, Error> {
-        let published = self.inner.placement.borrow().clone();
-        let occupied = published
-            .resources()
-            .values()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let unavailable = self.inner.unavailable.borrow();
-        let index = (1..self.committed())
-            .find(|index| !occupied.contains(index) && !unavailable.contains(index))
-            .ok_or(Error::BanksExhausted {
-                capacity: self.inner.capacity,
-            })?;
-        let id = LogicalId(self.inner.next_logical.get());
-        let mut resources = published.resources().clone();
-        resources.insert(id, index);
-        *self.inner.placement.borrow_mut() = published.with_resources(resources)?;
-        self.inner
-            .next_logical
-            .set(id.0.checked_add(1).expect("bank logical id exhausted"));
+        let slot = {
+            let claimed = self.inner.claimed.borrow();
+            let unavailable = self.inner.unavailable.borrow();
+            (1..self.committed())
+                .find(|slot| !claimed.contains(slot) && !unavailable.contains(slot))
+                .ok_or(Error::BanksExhausted {
+                    capacity: self.inner.capacity,
+                })?
+        };
+        self.inner.claimed.borrow_mut().insert(slot);
         Ok(BankHandle(Rc::new(BankClaim {
             pool: self.inner.clone(),
-            id,
+            slot,
         })))
     }
 
     fn committed(&self) -> usize {
-        self.inner.placement.borrow().capacity()
+        self.inner.committed.get()
+    }
+
+    /// The claimed slots, the zero seed's among them.
+    fn claimed(&self) -> BTreeSet<usize> {
+        self.inner.claimed.borrow().clone()
     }
 
     fn available(&self) -> usize {
-        self.committed()
-            - self.inner.placement.borrow().resources().len()
-            - self.inner.unavailable.borrow().len()
+        self.committed() - self.inner.claimed.borrow().len() - self.inner.unavailable.borrow().len()
     }
 
     fn resize(&self, from: usize, to: usize) {
         assert_eq!(self.committed(), from);
-        let published = self.inner.placement.borrow().clone();
-        *self.inner.placement.borrow_mut() = published
-            .with_capacity(to)
-            .expect("bank resize preserves every live placement");
+        assert!(
+            self.inner.claimed.borrow().iter().all(|&slot| slot < to),
+            "a resize keeps every claimed slot"
+        );
+        self.inner.committed.set(to);
         self.inner
             .unavailable
             .borrow_mut()
-            .retain(|&index| index < to);
+            .retain(|&slot| slot < to);
     }
 
     fn mark_slab_unavailable(&self, start: usize, end: usize) {
-        let placement = self.inner.placement.borrow().clone();
         assert!(
-            placement
-                .resources()
-                .values()
-                .all(|&slot| slot < start || slot >= end)
+            self.inner
+                .claimed
+                .borrow()
+                .iter()
+                .all(|&slot| slot < start || slot >= end),
+            "a released bank slab holds no claimed bank"
         );
-        *self.inner.placement.borrow_mut() = placement
-            .with_resources(placement.resources().clone())
-            .expect("bank slab release advances placement generation");
         self.inner.unavailable.borrow_mut().extend(start..end);
     }
 
@@ -1181,107 +1145,160 @@ impl BankPool {
         for slot in start..end {
             unavailable.remove(&slot);
         }
-        drop(unavailable);
-        let placement = self.inner.placement.borrow().clone();
-        *self.inner.placement.borrow_mut() = placement
-            .with_resources(placement.resources().clone())
-            .expect("bank slab addition advances placement generation");
-    }
-
-    fn generation(&self) -> Generation {
-        self.inner.placement.borrow().generation()
     }
 }
 
-/// Slab-backed history rows (one slab tensor per stored domain) and
-/// recurrent banks. Graphs are sealed over the logical shapes; only backed
-/// rows and banks are handed out.
-struct StoreSlabs {
-    history: Vec<HistorySlabs>,
-    recurrent: Option<SlabTensor>,
-    banks: usize,
-}
+mod backing {
+    use super::{Error, PlaneBuffer};
+    use seismic::{SlabTensor, Tensor};
+    use std::rc::Rc;
 
-/// One stored domain's history slab tensor and one past its highest backed
-/// row.
-struct HistorySlabs {
-    slabs: SlabTensor,
-    rows: usize,
-}
+    /// One stored domain's history slab tensor and one past its highest backed
+    /// row.
+    pub(super) struct HistorySlabs {
+        pub(super) slabs: SlabTensor,
+        pub(super) rows: usize,
+    }
 
-/// A registered history claim: its domain and its entry in that domain's
-/// arena.
-type HistoryKey = (usize, u64);
+    /// All stored history domains' slab tensors paired with their cached
+    /// logical plane views. Every slab mutation goes through [`Self::mutate_domain`],
+    /// invalidating cached views by construction.
+    pub(super) struct HistoryBacking {
+        slabs: Vec<HistorySlabs>,
+        views: Option<Vec<PlaneBuffer>>,
+    }
 
-/// The history and bank claims that transactions (advances, relocations,
-/// conversions) hold on this store's rows and banks: shared ownership, not a
-/// right to change slab bindings ([`StoreBindings`]).
-#[derive(Default)]
-struct TransactionClaims {
-    histories: BTreeMap<HistoryKey, usize>,
-    banks: BTreeMap<LogicalId, usize>,
-}
+    impl HistoryBacking {
+        pub(super) fn slabs(&self) -> &[HistorySlabs] {
+            &self.slabs
+        }
 
-#[derive(Clone)]
-struct Transactions(Rc<RefCell<TransactionClaims>>);
+        pub(super) fn mutate_domain<T>(
+            &mut self,
+            index: usize,
+            f: impl FnOnce(&mut HistorySlabs) -> T,
+        ) -> T {
+            self.views = None;
+            f(&mut self.slabs[index])
+        }
 
-struct Transaction {
-    claims: Rc<RefCell<TransactionClaims>>,
-    histories: Vec<HistoryKey>,
-    banks: Vec<LogicalId>,
-}
-
-impl Transactions {
-    fn begin(&self) -> Transaction {
-        Transaction {
-            claims: self.0.clone(),
-            histories: Vec::new(),
-            banks: Vec::new(),
+        pub(super) fn views_or_build(
+            &mut self,
+            build: impl FnOnce(&[HistorySlabs]) -> Result<Vec<PlaneBuffer>, Error>,
+        ) -> Result<Vec<PlaneBuffer>, Error> {
+            if let Some(views) = &self.views {
+                return Ok(views.clone());
+            }
+            if self.slabs.iter().all(|history| history.rows == 0) {
+                return Ok(Vec::new());
+            }
+            let views = build(&self.slabs)?;
+            self.views = Some(views.clone());
+            Ok(views)
         }
     }
-}
 
-impl Transaction {
-    /// Track one claim per stored domain, in domain order, and a bank.
-    fn track(&mut self, claims: &[Claims], bank: &BankHandle) {
-        for (domain, claims) in claims.iter().enumerate() {
-            self.track_history(HistoryDomainId(domain), claims);
-        }
-        self.track_bank(bank);
+    /// Recurrent bank slab tensor, its committed bank extent, and its cached
+    /// logical arena views. Exists only when the store has recurrent
+    /// components, so `banks` cannot exist without `slabs`, and every slab
+    /// mutation goes through [`Self::mutate_slabs`], invalidating cached views
+    /// by construction.
+    pub(super) struct RecurrentBacking {
+        slabs: SlabTensor,
+        banks: usize,
+        views: Option<Rc<[Tensor]>>,
     }
-    fn track_history(&mut self, domain: HistoryDomainId, claims: &Claims) {
-        let key = (domain.0, claims.id);
-        self.histories.push(key);
-        *self.claims.borrow_mut().histories.entry(key).or_default() += 1;
-    }
-    fn track_bank(&mut self, bank: &BankHandle) {
-        self.banks.push(bank.id());
-        *self.claims.borrow_mut().banks.entry(bank.id()).or_default() += 1;
-    }
-}
 
-impl Drop for Transaction {
-    fn drop(&mut self) {
-        let mut tracked = self.claims.borrow_mut();
-        for id in &self.histories {
-            let count = tracked
-                .histories
-                .get_mut(id)
-                .expect("tracked history claim");
-            *count -= 1;
-            if *count == 0 {
-                tracked.histories.remove(id);
+    impl RecurrentBacking {
+        pub(super) fn new(slabs: SlabTensor, banks: usize) -> Self {
+            Self {
+                slabs,
+                banks,
+                views: None,
             }
         }
-        for id in &self.banks {
-            let count = tracked.banks.get_mut(id).expect("tracked bank claim");
-            *count -= 1;
-            if *count == 0 {
-                tracked.banks.remove(id);
+
+        pub(super) fn slabs(&self) -> &SlabTensor {
+            &self.slabs
+        }
+
+        pub(super) fn banks(&self) -> usize {
+            self.banks
+        }
+
+        pub(super) fn mutate_slabs<T>(
+            &mut self,
+            f: impl FnOnce(&mut SlabTensor, &mut usize) -> T,
+        ) -> T {
+            self.views = None;
+            f(&mut self.slabs, &mut self.banks)
+        }
+
+        pub(super) fn views(&mut self, component_count: usize) -> Rc<[Tensor]> {
+            if let Some(views) = &self.views {
+                return views.clone();
             }
+            let views: Rc<[Tensor]> = (0..component_count)
+                .map(|index| self.slabs.logical_region(index).expect("backed recurrent slab"))
+                .collect();
+            self.views = Some(views.clone());
+            views
+        }
+    }
+
+    /// Slab-backed history rows (one slab tensor per stored domain) and
+    /// recurrent banks, unified with their cached logical views. Graphs are
+    /// sealed over the logical shapes; only backed rows and banks are handed
+    /// out.
+    pub(super) struct StoreBacking {
+        pub(super) history: HistoryBacking,
+        pub(super) recurrent: Option<RecurrentBacking>,
+    }
+
+    impl StoreBacking {
+        pub(super) fn new(
+            history: Vec<HistorySlabs>,
+            recurrent: Option<RecurrentBacking>,
+        ) -> Self {
+            Self {
+                history: HistoryBacking {
+                    slabs: history,
+                    views: None,
+                },
+                recurrent,
+            }
+        }
+
+        pub(super) fn all_slabs(&self) -> impl Iterator<Item = &SlabTensor> {
+            self.history
+                .slabs
+                .iter()
+                .map(|history| &history.slabs)
+                .chain(self.recurrent.iter().map(RecurrentBacking::slabs))
+        }
+
+        /// Drop cached views (which hold slab slots), count owned history and
+        /// recurrent slabs separately, and drop every slab tensor before
+        /// returning granules to their pools.
+        pub(super) fn drop_and_count_owned_slabs(
+            &mut self,
+            count_owned: impl Fn(&SlabTensor) -> u64,
+        ) -> (u64, u64) {
+            self.history.views = None;
+            if let Some(recurrent) = &mut self.recurrent {
+                recurrent.views = None;
+            }
+            let history = self.history.slabs.iter().map(|h| count_owned(&h.slabs)).sum();
+            let recurrent = self.recurrent.as_ref().map_or(0, |r| count_owned(r.slabs()));
+            self.history.slabs.clear();
+            self.recurrent = None;
+            (history, recurrent)
         }
     }
 }
+
+use backing::{HistorySlabs, RecurrentBacking, StoreBacking};
+
 /// One stored history domain of a store: its layout, placement geometry and
 /// the arena of its rows (free space and per-row references).
 struct HistoryDomain {
@@ -1290,6 +1307,7 @@ struct HistoryDomain {
     row_bytes: u64,
     slab_rows: usize,
     page_rows: usize,
+    window_reservation_rows: Option<usize>,
     /// Row addresses reserved for the domain and sealed into graphs.
     capacity: usize,
     span_limit: usize,
@@ -1308,7 +1326,7 @@ impl HistoryDomain {
         }
         let arena = self.arena.borrow();
         let pages = rows.div_ceil(self.page_rows);
-        let free = arena.free_pages().len();
+        let free = arena.free_page_count();
         let shortage = pages.saturating_sub(free);
         let mut slabs = Vec::new();
         let mut added_pages = 0;
@@ -1316,7 +1334,7 @@ impl HistoryDomain {
             if added_pages >= shortage {
                 break;
             }
-            if !arena.backed.contains(&slab) || arena.reserve.contains(&slab) {
+            if !arena.is_admitted(slab) {
                 let start = slab * self.slab_rows;
                 added_pages +=
                     ((start + self.slab_rows).min(self.capacity) - start) / self.page_rows;
@@ -1324,9 +1342,16 @@ impl HistoryDomain {
             }
         }
         if added_pages < shortage {
+            let required = (rows as u64)
+                .checked_mul(self.row_bytes)
+                .ok_or(LayoutError::ArithmeticOverflow("required history bytes"))?;
+            let available_bytes = (added_pages + free)
+                .checked_mul(self.page_rows)
+                .and_then(|rows| (rows as u64).checked_mul(self.row_bytes))
+                .ok_or(LayoutError::ArithmeticOverflow("available history bytes"))?;
             return Err(Error::Capacity {
-                required: rows as u64 * self.row_bytes,
-                available_bytes: ((added_pages + free) * self.page_rows) as u64 * self.row_bytes,
+                required,
+                available_bytes,
             });
         }
         Ok(slabs)
@@ -1338,101 +1363,61 @@ impl HistoryDomain {
         Ok(self
             .admission(rows)?
             .into_iter()
-            .filter(|slab| !arena.backed.contains(slab))
+            .filter(|&slab| !arena.is_backed(slab))
             .count())
     }
 
     /// One past the highest row of the backed slabs.
     fn backed_extent(&self, slabs: &SlabTensor) -> usize {
         slabs
-            .slabs()
-            .map(|(index, _)| ((index + 1) * self.slab_rows).min(self.capacity))
+            .backed()
+            .into_iter()
+            .map(|index| ((index + 1) * self.slab_rows).min(self.capacity))
             .max()
             .unwrap_or(0)
     }
 
     /// The first row a history at `position`, trimmed at `floor`,
     /// references, in the domain's rows: a position, or for Block the first
-    /// block with no trimmed position.
+    /// block with no trimmed position, clamped to the completed blocks
+    /// (`position / rate`).
     fn history_start(&self, position: usize, floor: usize) -> usize {
         match self.kind {
-            HistoryDomainKind::Block { rate } => floor.div_ceil(rate),
+            HistoryDomainKind::Block { rate } => floor.div_ceil(rate).min(position / rate),
             kind => kind.retained_from(position).max(floor),
         }
     }
 
-    /// Plan one shrink of this domain against its published arena: the
-    /// slabs kept (idle: every occupied slab and one spare; reclaim: the
-    /// most occupied slabs whose free whole pages hold every occupied page
-    /// of the others), the page moves out of the others, and the arena to
-    /// publish once they are copied.
-    /// Reclaim keeps `reserve` free pages beyond the compacted rows: one for
-    /// each of the live sequences' next steps (`StateStore::next_steps`).
-    /// A shrink runs with no step queued (its caller orphans the queue
-    /// first), so no reserved slab waits for a step's admission: each
-    /// returns to placement, its pages free, and is kept or released as
-    /// any other slab.
-    fn shrink_plan(&self, policy: ShrinkPolicy, rows: usize, reserve: usize) -> ShrinkPlan {
-        let mut arena = self.arena.borrow().clone();
-        for slab in arena.reserve.clone() {
-            arena.admit_slab(slab, self.capacity);
-        }
-        let occupied_pages = arena
-            .runs
-            .iter()
-            .flat_map(|(&start, run)| {
-                (start / self.page_rows..=(start + run.count - 1) / self.page_rows)
-                    .map(|page| page * self.page_rows)
-            })
+    /// The slabs a shrink keeping room for `rows` rows keeps, every
+    /// reserved slab first admitted (a shrink runs with no step queued, its
+    /// caller orphaning the queue, so none waits for a step's admission):
+    /// each slab with a referenced row and, while the free pages of those
+    /// fall short of the rows' pages, the lowest empty slabs, as
+    /// [`Self::admission`] would back them again.
+    fn retained_slabs(&self, rows: usize) -> BTreeSet<usize> {
+        let mut arena = self.arena.borrow_mut();
+        arena.admit_all_reserved(self.capacity);
+        let mut keep = arena
+            .slabs
+            .keys()
+            .copied()
+            .filter(|&slab| !arena.empty_slab(slab))
             .collect::<BTreeSet<_>>();
-        let free_pages = arena.free_pages();
-        // (slab, occupied pages, free whole pages)
-        let mut slabs = arena
-            .backed
+        let mut room = keep
             .iter()
-            .map(|&index| {
-                let in_slab = |page: &&usize| **page / self.slab_rows == index;
-                let free = free_pages.iter().filter(in_slab).count();
-                (index, occupied_pages.iter().filter(in_slab).count(), free)
-            })
-            .collect::<Vec<_>>();
-        slabs.sort_unstable_by_key(|&(index, occupied, _)| (std::cmp::Reverse(occupied), index));
-        let mut keep = BTreeSet::new();
-        match policy {
-            ShrinkPolicy::Idle => {
-                keep.extend(
-                    slabs
-                        .iter()
-                        .filter(|(_, occupied, _)| *occupied > 0)
-                        .map(|(index, _, _)| *index),
-                );
-                if let Some(&(index, _, _)) = slabs.iter().find(|(_, occupied, _)| *occupied == 0) {
-                    keep.insert(index);
-                }
+            .map(|&slab| arena.free_pages_in_slab(slab))
+            .sum::<usize>();
+        let pages = rows.div_ceil(self.page_rows);
+        for &slab in arena.slabs.keys() {
+            if room >= pages {
+                break;
             }
-            ShrinkPolicy::Reclaim => {
-                let mut moved = occupied_pages.len();
-                let mut room = 0;
-                for &(index, occupied, free) in &slabs {
-                    if room >= moved + reserve {
-                        break;
-                    }
-                    keep.insert(index);
-                    moved -= occupied;
-                    room += free;
-                }
+            if keep.insert(slab) {
+                room += arena.free_pages_in_slab(slab);
             }
         }
-        let (arena, moves) = arena.compact_into_slabs(rows, &keep);
-        ShrinkPlan { arena, moves, keep }
+        keep
     }
-}
-
-/// One domain's planned shrink (see [`HistoryDomain::shrink_plan`]).
-struct ShrinkPlan {
-    arena: Arena,
-    moves: Vec<(usize, usize, usize)>,
-    keep: BTreeSet<usize>,
 }
 
 /// Each stored history domain's rows are a shared arena; recurrent
@@ -1440,11 +1425,49 @@ struct ShrinkPlan {
 /// immutable bank. A checkpoint retains both without copying tensor
 /// contents.
 ///
+/// Granule pools backing a [`StateStore`]: one pool for KV history slabs and
+/// an optional dedicated pool for recurrent-state bank slabs (so large
+/// recurrent banks on hybrid models never inflate KV history slabs' granule).
+#[derive(Clone)]
+pub struct StatePools {
+    pub history: Pool,
+    pub recurrent: Option<Pool>,
+}
+
+impl From<Pool> for StatePools {
+    fn from(history: Pool) -> Self {
+        Self { history, recurrent: None }
+    }
+}
+
+/// Bytes freed from each state pool by [`StoreBindings::shrink_by_pool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShrinkRelease {
+    pub history: u64,
+    pub recurrent: u64,
+}
+
+impl ShrinkRelease {
+    pub fn total(self) -> u64 {
+        self.history + self.recurrent
+    }
+}
+
 /// Each domain's reserved rows and the bank capacity are reservations
 /// sealed into graphs. Backing slabs are added as demand grows and released
 /// when empty, only through the store's [`StoreBindings`].
 pub struct StateStore {
-    device: Rc<Device>,
+    device: Device,
+    /// The granule pool for history slabs: each backed history slab is one of
+    /// its granules.
+    pool: Pool,
+    /// The granule pool for recurrent bank slabs (when `component_specs` is
+    /// non-empty); may be distinct from `pool` so large recurrent banks do not
+    /// inflate history granules.
+    recurrent_pool: Option<Pool>,
+    /// Whether `recurrent_pool` is a distinct granule pool opened separately
+    /// from `pool` (corresponding to `PoolClass::RecurrentState`).
+    separate_recurrent_pool: bool,
     context_capacity: usize,
     domains: Vec<HistoryDomain>,
     /// Layers of Shared domains and the stored layers they read.
@@ -1455,38 +1478,9 @@ pub struct StateStore {
     recurrent_bank_bytes: u64,
     bank_slab_banks: usize,
     component_specs: Vec<ComponentSpec>,
-    backing: RefCell<StoreSlabs>,
-    history_views: RefCell<Option<Vec<PlaneBuffer>>>,
-    recurrent_views: RefCell<Option<Rc<[Tensor]>>>,
-    retired_storage: RefCell<Vec<TensorStorageObserver>>,
+    backing: RefCell<StoreBacking>,
     banks: BankPool,
     zero_seed: BankHandle,
-    /// Live sequences and checkpoints: the store is idle only without both.
-    owners: Cell<usize>,
-    /// Live sequences alone: each may reserve a successor bank, while a
-    /// checkpoint is frozen until a fork of it becomes a sequence.
-    sequences: Cell<usize>,
-    transactions: Transactions,
-    compactions: Cell<Compactions>,
-}
-
-/// How [`StoreBindings::shrink_with`] releases slab backing. Idle releases empty
-/// slabs beyond one spare per store. Reclaim also compacts occupied slabs and
-/// releases every slab it can empty, but for room for the live sequences'
-/// next steps, which is not surplus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShrinkPolicy {
-    Idle,
-    Reclaim,
-}
-
-/// Shrink compactions a store performed: relocations of referenced history
-/// rows and claimed recurrent banks into free slots of retained slabs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Compactions {
-    pub count: usize,
-    pub history_rows: usize,
-    pub banks: usize,
 }
 
 /// One store's demand for `rows` free rows in one stored history domain.
@@ -1499,7 +1493,7 @@ pub struct RowDemand {
 }
 
 /// What the admitted requests' next steps claim of a store
-/// ([`StoreBindings::shrink_keeping`]): each domain's page-rounded rows
+/// ([`StoreBindings::shrink`]): each domain's page-rounded rows
 /// (`SequenceState::demands`) and successor banks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NextSteps {
@@ -1507,10 +1501,10 @@ pub struct NextSteps {
     pub banks: usize,
 }
 
-/// The one right to change a store's slab bindings: adding slabs, moving
-/// rows and banks, and releasing slabs. [`StateStore::new`] hands out exactly
-/// one; it is never cloned. Row and bank claims (advances, relocations,
-/// checkpoints) need no binding right.
+/// The one right to change a store's slab bindings: adding and releasing
+/// slabs. [`StateStore::new`] hands out exactly one; it is never cloned.
+/// Row and bank claims (advances, relocations, checkpoints) need no binding
+/// right.
 pub struct StoreBindings {
     store: Rc<StateStore>,
 }
@@ -1547,71 +1541,81 @@ impl StoreBindings {
             .provision_with_growth(demands, queued, banks, choice)
     }
 
-    /// Release empty history and bank slabs, retaining one spare of each at
-    /// idle. Reclaim first moves referenced rows and claimed banks from
-    /// sparse slabs into free slots of the retained ones through `copy`.
-    /// Returns the physical bytes released, measured by the device ledger.
-    pub fn shrink_with<E, F>(&mut self, policy: ShrinkPolicy, copy: F) -> Result<u64, E>
-    where
-        E: From<Error>,
-        F: FnMut(&SlabTensor, StoreCopy) -> Result<(), E>,
-    {
-        self.shrink_keeping(policy, &NextSteps::default(), copy)
+    /// Release every slab beyond the room `next` claims: what the admitted
+    /// requests' next steps claim is not surplus, and nothing else is kept.
+    /// Moves no row or bank ([`StateStore::shrink`]). Returns the bytes of
+    /// the granules freed, which the caller returns to the OS through
+    /// [`Pool::return_freed`], the one mechanism that empties sparse blocks.
+    pub fn shrink(&mut self, next: &NextSteps) -> Result<u64, Error> {
+        self.store.shrink(next)
     }
 
-    /// [`Self::shrink_with`], Reclaim keeping room for `next`: what the
-    /// admitted requests' next steps claim is not surplus.
-    pub fn shrink_keeping<E, F>(&mut self, policy: ShrinkPolicy, next: &NextSteps, copy: F) -> Result<u64, E>
-    where
-        E: From<Error>,
-        F: FnMut(&SlabTensor, StoreCopy) -> Result<(), E>,
-    {
-        self.store.shrink_with(policy, next, copy)
+    /// Like [`Self::shrink`], returning history and recurrent bytes separately
+    /// so callers return each to its own pool.
+    pub fn shrink_by_pool(&mut self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
+        self.store.shrink_by_pool(next)
     }
 
-    /// Drop every slab once no sequence or checkpoint owns the store.
-    pub fn release_idle(&mut self) -> Result<usize, Error> {
-        self.store.release_idle()
-    }
-
-    #[cfg(test)]
-    fn shrink(&mut self, policy: ShrinkPolicy) -> Result<u64, Error> {
-        self.store.shrink_on_host(policy, &NextSteps::default())
-    }
-
-    #[cfg(test)]
-    fn shrink_for(&mut self, next: &NextSteps) -> Result<u64, Error> {
-        self.store.shrink_on_host(ShrinkPolicy::Reclaim, next)
+    /// Whether [`Self::shrink_by_pool`] would release at least one slab beyond
+    /// the room `next` claims, without mutating store bindings.
+    pub fn has_shrinkable(&self, next: &NextSteps) -> Result<bool, Error> {
+        self.store.has_shrinkable(next)
     }
 }
 
-/// Additional Seismic charge for fixed slab additions during state growth.
+/// The bytes of the slabs a state growth adds: each slab's bytes, which a
+/// granule of the store's pool holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StateGrowthClaim {
     pub minimum_bytes: u64,
     pub preferred_bytes: u64,
 }
 
-/// A physical census of one state store. Shared rows and recurrent banks are
-/// assigned to the strongest holder class, without charging aliases twice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StateHoldingCensus {
-    pub surplus: u64,
-    pub retained: u64,
-    pub live: u64,
-    pub in_flight: u64,
-    pub model_seed: u64,
+impl Drop for StateStore {
+    /// The store's slabs leave its pool(s) with it, and the bytes their
+    /// granules held return through each pool's one return path
+    /// ([`Pool::return_freed`]): dropping a store returns its memory as
+    /// releasing its slabs does, granules a flight still reads returning
+    /// as it completes. A view of a slab's rows still holds its granule.
+    ///
+    /// # Panics
+    /// Where the pool cannot return them: a device fault, which no caller
+    /// of a drop can take. Dropped while its thread already panics, the
+    /// fault is logged instead, the bytes stay owed to the OS in the pool,
+    /// and the panic under way is the report: a second would abort the
+    /// process before it reports.
+    fn drop(&mut self) {
+        // The cached logical views hold the slab stores' slots.
+        let (history_slabs, recurrent_slabs) = self
+            .backing
+            .get_mut()
+            .drop_and_count_owned_slabs(owned_slabs);
+        let return_pool = |pool: &Pool, slabs: u64| {
+            let freed = slabs * pool.granule();
+            if freed == 0 {
+                return;
+            }
+            if let Err(error) = pool.return_freed(freed) {
+                if std::thread::panicking() {
+                    tracing::error!(freed, %error, "a state store dropped while panicking could not return its bytes to the OS: they stay owed");
+                    return;
+                }
+                panic!("a dropped state store's {freed} bytes could not return to the OS: {error}");
+            }
+        };
+        return_pool(&self.pool, history_slabs);
+        if let Some(recurrent_pool) = &self.recurrent_pool {
+            return_pool(recurrent_pool, recurrent_slabs);
+        }
+    }
 }
 
-impl StateHoldingCensus {
-    pub fn total(self) -> u64 {
-        self.surplus + self.retained + self.live + self.in_flight + self.model_seed
-    }
-
-    /// Every byte a holder references: the total less committed surplus.
-    pub fn occupied(self) -> u64 {
-        self.retained + self.live + self.in_flight + self.model_seed
-    }
+/// The slabs of `slabs` that are granules of its pool: every backed slot
+/// past the lent ones, which view their owner's storage
+/// ([`SlabTensor::lent`]).
+fn owned_slabs(slabs: &SlabTensor) -> u64 {
+    let lent = slabs.lent();
+    slabs.backed().into_iter().filter(|slot| *slot >= lent).count() as u64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1620,20 +1624,35 @@ pub enum GrowthChoice {
     Preferred,
 }
 
+/// Snapshot of one rank's pre-provision history slab states and recurrent
+/// bank backing, used by [`MeshStateStore::provision`] to unwind ranks `0..p`
+/// atomically if rank `p` fails.
+struct ProvisionSnapshot {
+    history_slabs: Vec<BTreeMap<usize, SlabState>>,
+    recurrent: Option<(BTreeSet<usize>, usize)>,
+}
+
 impl StateStore {
     /// A store of the given history domains and recurrent bank components.
     /// Every domain's reserved rows cover its row limit: the context for
     /// Token, `n` plus one advance of at most `max_advance` rows for
-    /// Window(n). Each stored domain starts with one backed slab. The store's
-    /// one [`StoreBindings`] comes with it.
+    /// Window(n). Each stored domain starts with one backed slab. Every slab
+    /// is a granule of `pool`, the pool of the store on `device` the state
+    /// lies in, and holds as many whole pages or banks as fit one
+    /// ([`HistoryDomainLayout::geometry`], [`banks_per_slab`]): a granule
+    /// below a page or a bank is refused. The store's one
+    /// [`StoreBindings`] comes with it.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        device: Rc<Device>,
+        charges: &seismic::Charges,
+        pools: impl Into<StatePools>,
         context_capacity: usize,
         max_advance: usize,
         domains: Vec<HistoryDomainPlan>,
         component_specs: Vec<ComponentSpec>,
         bank_capacity: BankCapacity,
     ) -> Result<(Rc<Self>, StoreBindings), Error> {
+        let StatePools { history: pool, recurrent: recurrent_pool_opt } = pools.into();
         if context_capacity == 0 {
             return Err(Error::Request(
                 "history capacity must fit a positive sequence context".into(),
@@ -1642,57 +1661,58 @@ impl StateStore {
         let (stored, shared) = domain::validate_domains(domains, context_capacity, max_advance)?;
         let reads = HistoryReads::new(&stored, &shared);
         let recurrent_bank_bytes = recurrent_bank_bytes(&component_specs)?;
-        let bank_slab_banks = if component_specs.is_empty() {
-            0
-        } else {
-            banks_per_slab(recurrent_bank_bytes).map_err(Error::Request)?
+        let regions = bank_regions(&component_specs);
+        let separate_recurrent_pool = !component_specs.is_empty() && recurrent_pool_opt.is_some();
+        let recurrent_pool = (!component_specs.is_empty())
+            .then(|| recurrent_pool_opt.unwrap_or_else(|| pool.clone()));
+        let bank_slab_banks = match &recurrent_pool {
+            None => 0,
+            Some(rpool) => banks_per_slab(&regions, rpool.granule()).map_err(Error::Request)?,
         };
         let reserved_banks = bank_capacity.storage_total()?;
         // Banks of a store without recurrent components have no storage.
-        let committed_banks = if component_specs.is_empty() {
-            reserved_banks
+        // When `bank_slab_banks == 1`, slab 0 holds `ZERO_SEED_BANK` alone:
+        // kernels never write it, and an unbacked slab slot already maps to
+        // the pool's zeroed `absent` granule, so slab 0 stays unbacked.
+        let (committed_banks, startup_slabs, bank_start_slab) = if component_specs.is_empty() {
+            (reserved_banks, 0, 0)
+        } else if bank_slab_banks == 1 {
+            let writable = bank_capacity.startup_banks()?.saturating_sub(1);
+            ((1 + writable).min(reserved_banks), writable, 1)
         } else {
-            bank_slab_banks.min(reserved_banks)
+            let slabs = bank_capacity.startup_banks()?.div_ceil(bank_slab_banks);
+            ((slabs * bank_slab_banks).min(reserved_banks), slabs, 0)
         };
         let (banks, zero_seed) = BankPool::new(bank_capacity, committed_banks)?;
-        let mut recurrent = if component_specs.is_empty() {
-            None
-        } else {
-            Some(SlabTensor::new(
-                &device,
-                bank_slab_banks as u64,
-                reserved_banks as u64,
-                component_specs
-                    .iter()
-                    .map(|spec| SlabRegion {
-                        element: Element::dense(spec.dtype),
-                        row_shape: spec.shape.iter().map(|&size| size as u64).collect(),
-                    })
-                    .collect(),
-            )?)
+        let recurrent = match &recurrent_pool {
+            None => None,
+            Some(rpool) => {
+                let slabs = SlabTensor::in_pool(
+                    charges,
+                    rpool,
+                    bank_slab_banks as u64,
+                    reserved_banks as u64,
+                    &regions,
+                )?;
+                // Kernels read a bank before any writes it.
+                if startup_slabs > 0 {
+                    slabs.add_slabs_from(bank_start_slab, startup_slabs, SlabFill::Zeroed)?;
+                }
+                Some(RecurrentBacking::new(slabs, committed_banks))
+            }
         };
-        if let Some(recurrent) = &mut recurrent {
-            recurrent.add_slab()?;
-        }
         let mut history = Vec::with_capacity(stored.len());
         let mut domains = Vec::with_capacity(stored.len());
         for domain in stored {
-            let geometry = domain.geometry;
-            let mut slabs = SlabTensor::new(
-                &device,
+            let geometry = domain.pages.in_granule(domain.row_bytes, pool.granule()).map_err(Error::Request)?;
+            let slabs = SlabTensor::in_pool(
+                charges,
+                &pool,
                 geometry.slab_rows as u64,
                 domain.logical_rows as u64,
-                domain
-                    .components
-                    .iter()
-                    .flat_map(ComponentDescriptor::planes)
-                    .map(|plane| SlabRegion {
-                        element: Element::dense(plane.dtype),
-                        row_shape: plane.row_extents.iter().map(|&size| size as u64).collect(),
-                    })
-                    .collect(),
+                &slab_regions(&domain.components),
             )?;
-            slabs.add_slab()?;
+            slabs.add_slab(SlabFill::Zeroed)?;
             let rows = geometry.slab_rows.min(domain.logical_rows);
             history.push(HistorySlabs { slabs, rows });
             domains.push(HistoryDomain {
@@ -1701,6 +1721,9 @@ impl StateStore {
                 row_bytes: domain.row_bytes,
                 slab_rows: geometry.slab_rows,
                 page_rows: geometry.page_rows,
+                window_reservation_rows: domain::window_reservation_rows(
+                    domain.kind, geometry.page_rows, context_capacity, max_advance,
+                )?,
                 capacity: domain.logical_rows,
                 span_limit: geometry.span_limit,
                 arena: Rc::new(RefCell::new(Arena::new(
@@ -1711,7 +1734,10 @@ impl StateStore {
             });
         }
         let store = Rc::new(Self {
-            device,
+            device: charges.device(),
+            pool,
+            recurrent_pool,
+            separate_recurrent_pool,
             context_capacity,
             domains,
             shared,
@@ -1720,20 +1746,9 @@ impl StateStore {
             recurrent_bank_bytes,
             bank_slab_banks,
             component_specs,
-            backing: RefCell::new(StoreSlabs {
-                history,
-                recurrent,
-                banks: committed_banks,
-            }),
-            history_views: RefCell::new(None),
-            recurrent_views: RefCell::new(None),
-            retired_storage: RefCell::new(Vec::new()),
+            backing: RefCell::new(StoreBacking::new(history, recurrent)),
             banks,
             zero_seed,
-            owners: Cell::new(0),
-            sequences: Cell::new(0),
-            transactions: Transactions(Rc::new(RefCell::new(TransactionClaims::default()))),
-            compactions: Cell::new(Compactions::default()),
         });
         Ok((store.clone(), StoreBindings { store }))
     }
@@ -1743,27 +1758,55 @@ impl StateStore {
     pub fn has_recurrent_components(&self) -> bool {
         !self.component_specs.is_empty()
     }
+
+    /// True iff this store holds zero live sequence/checkpoint/bank claims, zero
+    /// reserved or extra slabs, and its exact startup empty allocation.
+    pub(crate) fn is_pristine(&self) -> bool {
+        if self.banks.claimed().len() != 1 {
+            return false;
+        }
+        let history_pristine = self.domains.iter().all(|domain| {
+            let arena = domain.arena.borrow();
+            arena.referenced == 0
+                && arena.entries.is_empty()
+                && arena.next_entry == 0
+                && arena.reserved_slabs().next().is_none()
+                && arena.slabs.len() == 1
+                && arena.is_admitted(0)
+        });
+        if !history_pristine {
+            return false;
+        }
+        if let Some(recurrent) = &self.backing.borrow().recurrent {
+            let Ok(reserved) = self.bank_capacity.storage_total() else {
+                return false;
+            };
+            let Ok(startup) = self.bank_capacity.startup_banks() else {
+                return false;
+            };
+            let expected_committed = if self.bank_slab_banks == 1 {
+                let writable = startup.saturating_sub(1);
+                (1 + writable).min(reserved)
+            } else {
+                let slabs = startup.div_ceil(self.bank_slab_banks);
+                (slabs * self.bank_slab_banks).min(reserved)
+            };
+            if recurrent.banks() != expected_committed {
+                return false;
+            }
+        }
+        true
+    }
     /// One arena per recurrent component, `[banks, ..component shape]`. A
     /// bank index selects the same row of every arena. Kernels read a
     /// sequence's accepted bank and write only an advance's successor bank;
     /// they never write an accepted bank or [`ZERO_SEED_BANK`].
     pub fn recurrent_arenas(&self) -> Rc<[Tensor]> {
-        if let Some(views) = self.recurrent_views.borrow().as_ref() {
-            return views.clone();
-        }
-        let views = self
-            .backing
-            .borrow()
+        self.backing
+            .borrow_mut()
             .recurrent
-            .as_ref()
-            .map(|slabs| {
-                (0..self.component_specs.len())
-                    .map(|index| slabs.logical_region(index).expect("backed recurrent slab"))
-                    .collect::<Rc<[Tensor]>>()
-            })
-            .unwrap_or_else(|| Rc::from([]));
-        *self.recurrent_views.borrow_mut() = Some(views.clone());
-        views
+            .as_mut()
+            .map_or_else(|| Rc::from([]), |recurrent| recurrent.views(self.component_specs.len()))
     }
     /// Banks reserved in each recurrent arena, including the zero seed.
     pub fn recurrent_bank_count(&self) -> Result<usize, Error> {
@@ -1773,226 +1816,147 @@ impl StateStore {
     /// unbacked rows after an interior slab is freed;
     /// [`StateStore::committed_bytes`] measures the actual backing.
     pub fn committed_rows(&self, domain: HistoryDomainId) -> usize {
-        self.backing.borrow().history[domain.0].rows
+        self.backing.borrow().history.slabs()[domain.0].rows
     }
     /// One past the highest backed recurrent bank.
     pub fn committed_banks(&self) -> usize {
-        self.backing.borrow().banks
+        self.backing
+            .borrow()
+            .recurrent
+            .as_ref()
+            .map_or_else(|| self.banks.committed(), RecurrentBacking::banks)
     }
-    /// Physical bytes of the committed backing.
+    /// The granule pool its history slabs are drawn from.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// The granule pool its recurrent bank slabs are drawn from, when the
+    /// store has recurrent components.
+    pub fn recurrent_pool(&self) -> Option<&Pool> {
+        self.recurrent_pool.as_ref()
+    }
+
+    /// Whether recurrent bank slabs live in a separate granule pool distinct
+    /// from [`Self::pool`].
+    pub fn has_separate_recurrent_pool(&self) -> bool {
+        self.separate_recurrent_pool
+    }
+
+    fn bank_start_slab(&self) -> usize {
+        usize::from(self.bank_slab_banks == 1)
+    }
+
+    /// Physical bytes of the committed backing: each slab store's address
+    /// table and its backed slabs' bytes. The slabs are granules of the
+    /// store's pool(s), which are charged for whole blocks of them.
     pub fn committed_bytes(&self) -> u64 {
         let backing = self.backing.borrow();
-        backing
-            .history
-            .iter()
-            .map(|history| history.slabs.storage_bytes())
-            .sum::<u64>()
-            + backing
-                .recurrent
-                .as_ref()
-                .map_or(0, SlabTensor::storage_bytes)
+        let tables = backing
+            .all_slabs()
+            .map(SlabTensor::address_table_bytes)
+            .sum::<u64>();
+        tables + self.backed_slab_bytes()
     }
 
-    /// Whether a released slab might still be charged through an outside view.
-    pub fn has_retired_storage(&self) -> bool {
-        !self.retired_storage.borrow().is_empty()
+    /// Bytes of the backed slabs alone, granules of the store's pool(s): the
+    /// committed backing less its address tables, which their own claim
+    /// commits.
+    pub fn backed_slab_bytes(&self) -> u64 {
+        let (history, recurrent) = self.backed_slab_bytes_by_pool();
+        history + recurrent
     }
 
-    /// Every allocation kept by this store or a view of a retired slab.
-    /// The caller deduplicates allocation identities across owners.
-    pub fn visit_storage(&self, visit: &mut dyn FnMut(&TensorStorageObserver)) {
+    /// Bytes of backed slabs partitioned by backing granule pool:
+    /// `(history_pool_bytes, separate_recurrent_pool_bytes)`. When recurrent
+    /// banks share the history pool (`!self.has_separate_recurrent_pool()`),
+    /// their slabs are counted in the first element and the second is `0`.
+    pub fn backed_slab_bytes_by_pool(&self) -> (u64, u64) {
         let backing = self.backing.borrow();
-        let history = backing
+        let history: u64 = backing
             .history
+            .slabs()
             .iter()
-            .flat_map(|history| history.slabs.slab_storage_observers());
-        let recurrent = backing
+            .map(|h| h.slabs.backed_count() as u64 * h.slabs.pool().granule())
+            .sum();
+        let recurrent: u64 = backing
             .recurrent
-            .iter()
-            .flat_map(SlabTensor::slab_storage_observers);
-        for storage in history.chain(recurrent) {
-            visit(&storage);
+            .as_ref()
+            .map_or(0, |r| r.slabs().backed_count() as u64 * r.slabs().pool().granule());
+        if self.separate_recurrent_pool {
+            (history, recurrent)
+        } else {
+            (history + recurrent, 0)
         }
-        self.retired_storage.borrow().iter().for_each(visit);
     }
 
-    /// The permanent seed's physical byte ranges; the rest of its slab
-    /// remains context capacity. This never assigns a slab by proportion.
-    pub fn seed_store_charges(&self) -> Result<Vec<(seismic::StoreId, u64)>, Error> {
-        let backing = self.backing.borrow();
-        let Some(slabs) = &backing.recurrent else {
-            return Ok(Vec::new());
-        };
-        let mut charges = Vec::new();
-        for region in 0..self.component_specs.len() {
-            let view = slabs.region_rows(region, 0, 1)?;
-            charges.extend(view.view_store_charges()?);
-        }
-        Ok(charges)
+    /// Bytes of the backed slabs that still hold at least one referenced
+    /// history row or claimed recurrent bank (including the zero seed slab
+    /// when backed, matching [`Self::shrink`]), in each pool's granule units.
+    /// Used by `StateSlabs::settle` so `backed`, `referenced`, and `written`
+    /// share the same slab-granule units.
+    pub fn referenced_slab_bytes(&self) -> u64 {
+        let (history, recurrent) = self.referenced_slab_bytes_by_pool();
+        history + recurrent
     }
 
-    /// Released slabs still charged because a caller holds a tensor view.
-    /// The weak observers neither pin the allocations nor invent a charge:
-    /// each live byte count comes from Seismic's physical allocation.
-    pub fn external_pinned_bytes(&self) -> Result<u64, Error> {
-        if !self.has_retired_storage() {
-            return Ok(0);
-        }
+    /// Bytes of referenced slabs partitioned by backing granule pool:
+    /// `(history_pool_bytes, separate_recurrent_pool_bytes)`, matching
+    /// [`Self::backed_slab_bytes_by_pool`].
+    pub fn referenced_slab_bytes_by_pool(&self) -> (u64, u64) {
         let backing = self.backing.borrow();
-        let current = backing
-            .history
+        let history_slabs: u64 = self
+            .domains
             .iter()
-            .flat_map(|history| history.slabs.slab_storage_observers())
-            .chain(
-                backing
-                    .recurrent
-                    .iter()
-                    .flat_map(SlabTensor::slab_storage_observers),
-            )
-            .map(|storage| storage.identity())
-            .collect::<BTreeSet<_>>();
-        let mut seen = BTreeSet::new();
-        let mut retired = self.retired_storage.borrow_mut();
-        retired.retain(|storage| storage.charged_bytes().is_some());
-        retired
-            .iter()
-            .filter(|storage| !current.contains(&storage.identity()))
-            .filter(|storage| seen.insert(storage.identity()))
-            .filter_map(TensorStorageObserver::charged_bytes)
-            .try_fold(0u64, |total, bytes| {
-                total
-                    .checked_add(bytes)
-                    .ok_or_else(|| Error::Request("external state pin charge overflows".into()))
+            .zip(backing.history.slabs())
+            .map(|(domain, history)| {
+                let arena = domain.arena.borrow();
+                history.slabs.backed().into_iter().filter(|&slab| !arena.empty_slab(slab)).count() as u64
             })
+            .sum();
+        let history_bytes = history_slabs * self.pool.granule();
+        let recurrent_bytes: u64 = backing.recurrent.as_ref().map_or(0, |recurrent| {
+            let occupied = self.banks.claimed();
+            let reserved = self.bank_capacity.storage_total().unwrap_or(usize::MAX);
+            let slabs = recurrent
+                .slabs()
+                .backed()
+                .into_iter()
+                .filter(|&slab| {
+                    let start = slab * self.bank_slab_banks;
+                    let end = (start + self.bank_slab_banks).min(reserved);
+                    (start..end).any(|bank| occupied.contains(&bank))
+                })
+                .count() as u64;
+            slabs * recurrent.slabs().pool().granule()
+        });
+        if self.separate_recurrent_pool {
+            (history_bytes, recurrent_bytes)
+        } else {
+            (history_bytes + recurrent_bytes, 0)
+        }
     }
 
-    fn record_retired_storage(&self, storage: TensorStorageObserver) {
-        let mut retired = self.retired_storage.borrow_mut();
-        retired.push(storage);
-        retired.retain(|allocation| allocation.charged_bytes().is_some());
+    /// The state its holders reference: every row some history claims and
+    /// every recurrent bank some holder claims (the model's seed bank
+    /// apart), at their bytes.
+    pub fn referenced_bytes(&self) -> u64 {
+        let history = self
+            .domains
+            .iter()
+            .map(|domain| domain.arena.borrow().referenced as u64 * domain.row_bytes)
+            .sum::<u64>();
+        let banks = self.banks.claimed().len() as u64 - 1;
+        history + banks * self.recurrent_bank_bytes
     }
-    /// Classify committed state backing from its actual row and bank claims.
-    /// Every registered holder must be supplied or owned by an outstanding
-    /// transaction. An untracked omission is an error rather than surplus.
-    pub fn holding_census(
-        self: &Rc<Self>,
-        live: &[Holder<'_>],
-        retained: &[Holder<'_>],
-        in_flight: &[Holder<'_>],
-    ) -> Result<StateHoldingCensus, Error> {
-        let holders = live
-            .iter()
-            .chain(retained)
-            .chain(in_flight)
-            .collect::<Vec<_>>();
-        let keys = |holder: &Holder<'_>| {
-            holder
-                .claims()
-                .iter()
-                .enumerate()
-                .map(|(domain, claims)| (domain, claims.id))
-                .collect::<Vec<HistoryKey>>()
-        };
-        let mut supplied = BTreeSet::new();
-        let mut banks = BTreeSet::new();
-        for holder in &holders {
-            if !Rc::ptr_eq(self, holder.store()) {
-                return Err(Error::Request(
-                    "state census holder belongs to another store".into(),
-                ));
-            }
-            for key in keys(holder) {
-                if !supplied.insert(key) {
-                    return Err(Error::Request(
-                        "state census holder appears more than once".into(),
-                    ));
-                }
-            }
-            banks.insert(holder.bank().id());
-        }
-        let tracked = self.transactions.0.borrow();
-        if live
-            .iter()
-            .chain(retained)
-            .flat_map(keys)
-            .any(|key| tracked.histories.contains_key(&key))
-        {
-            return Err(Error::Request(
-                "state census marks a submitted history as live or retained".into(),
-            ));
-        }
-        let mut occupied_history = 0u64;
-        for (index, domain) in self.domains.iter().enumerate() {
-            let arena = domain.arena.borrow();
-            if arena.entries.keys().any(|&id| {
-                !supplied.contains(&(index, id)) && !tracked.histories.contains_key(&(index, id))
-            }) {
-                return Err(Error::Request(
-                    "state census omits a registered history claim".into(),
-                ));
-            }
-            if self.backing.borrow().history[index].rows < arena.referenced {
-                return Err(Error::Request(
-                    "state census does not reconcile to committed backing".into(),
-                ));
-            }
-            occupied_history = u64::try_from(arena.referenced)
-                .ok()
-                .and_then(|rows| rows.checked_mul(domain.row_bytes))
-                .and_then(|bytes| occupied_history.checked_add(bytes))
-                .ok_or_else(|| Error::Request("state census byte count overflow".into()))?;
-        }
-        let placement = self.banks.inner.placement.borrow();
-        let claimed_banks = placement
-            .resources()
-            .keys()
-            .filter(|&&id| id != ZERO_SEED_CLAIM)
-            .collect::<Vec<_>>();
-        if claimed_banks
-            .iter()
-            .any(|id| !banks.contains(id) && !tracked.banks.contains_key(id))
-        {
-            return Err(Error::Request(
-                "state census omits a recurrent bank claim".into(),
-            ));
-        }
-        let used_banks = u64::try_from(claimed_banks.len())
-            .map_err(|_| Error::Request("occupied bank count exceeds u64".into()))?;
-        let occupied = used_banks
-            .checked_mul(self.recurrent_bank_bytes)
-            .and_then(|bank| occupied_history.checked_add(bank))
-            .ok_or_else(|| Error::Request("state census byte count overflow".into()))?;
-        let model_seed = self.recurrent_bank_bytes;
-        let committed = self.committed_bytes();
-        let surplus = committed
-            .checked_sub(occupied)
-            .and_then(|bytes| bytes.checked_sub(model_seed))
-            .ok_or_else(|| Error::Request("state census exceeds Seismic charged backing".into()))?;
-        drop(placement);
-        drop(tracked);
-        let retained_only = self.exclusive_bytes(retained)?;
-        let non_flight = live.iter().chain(retained).copied().collect::<Vec<_>>();
-        let in_flight_bytes = occupied
-            .checked_sub(self.exclusive_bytes(&non_flight)?)
-            .ok_or_else(|| Error::Request("state census flight exceeds occupied bytes".into()))?;
-        let live_bytes = occupied
-            .checked_sub(retained_only)
-            .and_then(|bytes| bytes.checked_sub(in_flight_bytes))
-            .ok_or_else(|| Error::Request("state census classes overlap".into()))?;
-        let census = StateHoldingCensus {
-            surplus,
-            retained: retained_only,
-            live: live_bytes,
-            in_flight: in_flight_bytes,
-            model_seed,
-        };
-        if census.total() != committed {
-            return Err(Error::Request(
-                "state census does not reconcile to committed backing".into(),
-            ));
-        }
-        Ok(census)
+
+    /// The state the store holds for its holders: what they reference and
+    /// the model's seed bank. The rest of [`Self::committed_bytes`] is
+    /// backing no claim uses.
+    pub fn occupied_bytes(&self) -> u64 {
+        self.referenced_bytes() + self.recurrent_bank_bytes
     }
+
     /// The store's stored history domains, in plan order.
     pub fn history_domains(&self) -> impl Iterator<Item = HistoryDomainId> {
         (0..self.domains.len()).map(HistoryDomainId)
@@ -2032,30 +1996,13 @@ impl StateStore {
                     .map(|(_, source)| *source)
             })
     }
-    /// The stored domains of target block `block`'s source `part`'s indexer
-    /// keys (`LayerRef::IndexKeys`): the Window of its pooled keys' raw
-    /// projections (none for keys of a pooled source's rows), and the Block
-    /// of its keys, each one history read of a launch row
-    /// (`history_reads`). `None` for a source without an own indexer.
-    pub fn index_key_domains(
-        &self,
-        block: u32,
-        part: u32,
-    ) -> Option<(Option<HistoryDomainId>, HistoryDomainId)> {
-        self.produced_domains(LayerRef::IndexKeys { block, part })
-    }
-    /// The stored domains of target block `block`'s pooled source `part`
-    /// (`LayerRef::Pooled`): the Window of its incomplete group (none at
-    /// rate 1), and the Block of its rows. `None` for a source the block
-    /// does not own.
-    pub fn pooled_domains(
-        &self,
-        block: u32,
-        part: u32,
-    ) -> Option<(Option<HistoryDomainId>, HistoryDomainId)> {
-        self.produced_domains(LayerRef::Pooled { block, part })
-    }
-    fn produced_domains(
+    /// The stored domains of the produced rows of `layer`
+    /// (`LayerRef::IndexKeys`, `Pooled` or their head forms): the Window of
+    /// its raw projections or incomplete group (none for keys of a pooled
+    /// source's rows, nor at rate 1), and the Block of its rows or keys, each
+    /// one history read of a launch row (`history_reads`). `None` for a layer
+    /// the store keeps none of.
+    pub fn produced_domains(
         &self,
         layer: LayerRef,
     ) -> Option<(Option<HistoryDomainId>, HistoryDomainId)> {
@@ -2149,8 +2096,49 @@ impl StateStore {
         self.backing
             .borrow()
             .history
+            .slabs()
             .iter()
             .any(|history| history.rows != 0)
+    }
+
+    /// Exact new pool blocks `provision_with_growth` will allocate from the
+    /// history pool and (when distinct) the recurrent pool for `demands`,
+    /// `queued`, and `banks` under `choice`, accounting for claimable free
+    /// granules already held in each pool (`Pool::free_granules`).
+    pub fn growth_pool_blocks(
+        &self,
+        demands: &[RowDemand],
+        queued: &[RowDemand],
+        banks: usize,
+        choice: GrowthChoice,
+    ) -> Result<(u64, u64), Error> {
+        let all = [demands, queued].concat();
+        let plans = self.history_growth_plans(&all, choice)?;
+        let history_slabs: usize = plans.iter().copied().sum();
+        let bank_slabs = self.bank_growth_slabs(banks)?;
+        let new_blocks = |pool: &Pool, slabs: usize| -> u64 {
+            let needed = slabs.saturating_sub(pool.free_granules());
+            if needed == 0 {
+                return 0;
+            }
+            let per_block = usize::try_from((pool.block_bytes() / pool.granule()).max(1))
+                .unwrap_or(usize::MAX);
+            needed.div_ceil(per_block) as u64
+        };
+        if self.separate_recurrent_pool {
+            let recurrent = self
+                .recurrent_pool()
+                .expect("separate_recurrent_pool implies recurrent_pool");
+            Ok((
+                new_blocks(&self.pool, history_slabs),
+                new_blocks(recurrent, bank_slabs),
+            ))
+        } else {
+            Ok((
+                new_blocks(&self.pool, history_slabs.saturating_add(bank_slabs)),
+                0,
+            ))
+        }
     }
 
     /// A read-only claim for the slabs a launch must add for its `demands`
@@ -2180,11 +2168,12 @@ impl StateStore {
         let bank_slabs = self.bank_growth_slabs(banks)?;
         let history_bytes = plans
             .iter()
-            .zip(&backing.history)
+            .zip(backing.history.slabs())
             .try_fold(0u64, |total, (&slabs, history)| {
                 history
                     .slabs
-                    .slab_bytes()
+                    .pool()
+                    .granule()
                     .checked_mul(slabs as u64)
                     .and_then(|bytes| total.checked_add(bytes))
             })
@@ -2192,7 +2181,7 @@ impl StateStore {
         let bank_bytes = backing
             .recurrent
             .as_ref()
-            .map_or(0, SlabTensor::slab_bytes)
+            .map_or(0, |recurrent| recurrent.slabs().pool().granule())
             .checked_mul(bank_slabs as u64)
             .ok_or_else(|| Error::Request("bank slab claim overflows".into()))?;
         history_bytes
@@ -2213,7 +2202,7 @@ impl StateStore {
         let before = self
             .domains
             .iter()
-            .map(|domain| domain.arena.borrow().backed.clone())
+            .map(|domain| domain.arena.borrow().backed_slabs())
             .collect::<Vec<_>>();
         for (index, &slabs) in plans.iter().enumerate() {
             if let Err(error) = self.add_history_slabs(HistoryDomainId(index), slabs) {
@@ -2236,25 +2225,141 @@ impl StateStore {
     /// of one aggregate growth fails. No advance has claimed the newly added
     /// rows.
     fn rollback_history_growth(&self, before: &[BTreeSet<usize>]) -> Result<(), Error> {
+        let mut freed = 0u64;
         for (index, (domain, before)) in self.domains.iter().zip(before).enumerate() {
             let added = domain
                 .arena
                 .borrow()
-                .backed
-                .difference(before)
+                .slabs
+                .keys()
                 .copied()
+                .filter(|slab| !before.contains(slab))
                 .collect::<Vec<_>>();
             if added.is_empty() {
                 continue;
             }
-            self.history_views.borrow_mut().take();
-            let mut backing = self.backing.borrow_mut();
-            let history = &mut backing.history[index];
-            for slab in added {
-                history.slabs.free_slab(slab)?;
-                domain.arena.borrow_mut().unback_empty_slab(slab);
+            self.backing.borrow_mut().history.mutate_domain(
+                index,
+                |history| -> Result<(), Error> {
+                    for slab in &added {
+                        history.slabs.free_slab(*slab)?;
+                        domain.arena.borrow_mut().unback_empty_slab(*slab);
+                    }
+                    history.rows = domain.backed_extent(&history.slabs);
+                    Ok(())
+                },
+            )?;
+            freed += added.len() as u64;
+        }
+        if freed > 0 {
+            self.pool.return_freed_sync(freed * self.pool.granule())?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot of backed/admitted slabs and recurrent bank backing taken
+    /// before a multi-rank provision so a later rank's failure can unwind
+    /// this rank to its exact pre-provision state.
+    fn provision_snapshot(&self) -> ProvisionSnapshot {
+        let history_slabs = self
+            .domains
+            .iter()
+            .map(|domain| domain.arena.borrow().slabs.clone())
+            .collect();
+        let recurrent = self.backing.borrow().recurrent.as_ref().map(|recurrent| {
+            (
+                recurrent.slabs().backed().into_iter().collect(),
+                recurrent.banks(),
+            )
+        });
+        ProvisionSnapshot {
+            history_slabs,
+            recurrent,
+        }
+    }
+
+    /// Restore this rank's history slabs, slab admissions, and recurrent bank
+    /// slabs to `snapshot` after a multi-rank provision fails on another rank.
+    /// No advance has claimed any newly added rows or banks.
+    fn rollback_provision(&self, snapshot: ProvisionSnapshot) -> Result<(), Error> {
+        let mut freed_history = 0u64;
+        for (index, (domain, before)) in self
+            .domains
+            .iter()
+            .zip(snapshot.history_slabs)
+            .enumerate()
+        {
+            // Withdraw any previously-reserved slab that was admitted during this provision.
+            {
+                let mut arena = domain.arena.borrow_mut();
+                for (&slab, &state) in &before {
+                    if state == SlabState::Reserved && arena.is_admitted(slab) {
+                        arena.withdraw_slab(slab);
+                    }
+                }
             }
-            history.rows = domain.backed_extent(&history.slabs);
+            let added = domain
+                .arena
+                .borrow()
+                .slabs
+                .keys()
+                .copied()
+                .filter(|slab| !before.contains_key(slab))
+                .collect::<Vec<_>>();
+            if added.is_empty() {
+                continue;
+            }
+            self.backing.borrow_mut().history.mutate_domain(
+                index,
+                |history| -> Result<(), Error> {
+                    for slab in &added {
+                        history.slabs.free_slab(*slab)?;
+                        domain.arena.borrow_mut().unback_empty_slab(*slab);
+                    }
+                    history.rows = domain.backed_extent(&history.slabs);
+                    Ok(())
+                },
+            )?;
+            freed_history += added.len() as u64;
+        }
+        if freed_history > 0 {
+            self.pool
+                .return_freed_sync(freed_history * self.pool.granule())?;
+        }
+
+        if let Some((before_bank_slabs, before_committed_banks)) = snapshot.recurrent {
+            let mut freed_banks = 0u64;
+            let mut backing = self.backing.borrow_mut();
+            if let Some(recurrent) = backing.recurrent.as_mut() {
+                let reserved = self.bank_capacity.storage_total()?;
+                let added = recurrent
+                    .slabs()
+                    .backed()
+                    .into_iter()
+                    .filter(|slab| !before_bank_slabs.contains(slab))
+                    .collect::<Vec<_>>();
+                if !added.is_empty() {
+                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
+                        for slab in &added {
+                            slabs.free_slab(*slab)?;
+                            let start = slab * self.bank_slab_banks;
+                            let end = (start + self.bank_slab_banks).min(reserved);
+                            self.banks.mark_slab_unavailable(start, end);
+                        }
+                        if before_committed_banks < *banks {
+                            self.banks.resize(*banks, before_committed_banks);
+                            *banks = before_committed_banks;
+                        }
+                        Ok(())
+                    })?;
+                    freed_banks = added.len() as u64;
+                }
+            }
+            drop(backing);
+            if freed_banks > 0 {
+                let rpool = self.recurrent_pool.as_ref().unwrap_or(&self.pool);
+                rpool.return_freed_sync(freed_banks * rpool.granule())?;
+            }
         }
         Ok(())
     }
@@ -2269,11 +2374,9 @@ impl StateStore {
         let slabs = backing
             .recurrent
             .as_ref()
-            .expect("recurrent layout has slabs");
-        let backed = slabs
-            .slabs()
-            .map(|(index, _)| index)
-            .collect::<BTreeSet<_>>();
+            .expect("recurrent layout has slabs")
+            .slabs();
+        let backed = slabs.backed().into_iter().collect::<BTreeSet<_>>();
         let mut additional = 0;
         let mut added_banks = 0;
         for index in 0..reserved.div_ceil(self.bank_slab_banks) {
@@ -2308,24 +2411,19 @@ impl StateStore {
 
     /// Each stored domain's total of `demands`.
     fn domain_demands(&self, demands: &[RowDemand]) -> Result<Vec<usize>, Error> {
-        if let Some(demand) = demands
-            .iter()
-            .find(|demand| demand.domain.0 >= self.domains.len())
-        {
-            return Err(Error::Request(format!(
-                "row demand names absent history domain {:?}",
-                demand.domain
-            )));
+        let mut totals = vec![0usize; self.domains.len()];
+        for demand in demands {
+            let Some(total) = totals.get_mut(demand.domain.0) else {
+                return Err(Error::Request(format!(
+                    "row demand names absent history domain {:?}",
+                    demand.domain
+                )));
+            };
+            *total = total
+                .checked_add(demand.rows)
+                .ok_or(LayoutError::ArithmeticOverflow("domain row demand"))?;
         }
-        Ok((0..self.domains.len())
-            .map(|index| {
-                demands
-                    .iter()
-                    .filter(|demand| demand.domain.0 == index)
-                    .map(|demand| demand.rows)
-                    .sum()
-            })
-            .collect())
+        Ok(totals)
     }
 
     /// Admit the slabs one step's `demands` need to placement
@@ -2341,7 +2439,7 @@ impl StateStore {
             .enumerate()
         {
             for slab in domain.admission(rows)? {
-                if !domain.arena.borrow().backed.contains(&slab) {
+                if !domain.arena.borrow().is_backed(slab) {
                     return Err(Error::Unbacked);
                 }
                 admitted.push((HistoryDomainId(index), slab));
@@ -2365,254 +2463,160 @@ impl StateStore {
         }
     }
 
-    /// Release empty history and bank slabs, retaining one spare of each at
-    /// idle. Reclaim also moves referenced rows and claimed banks from sparse
-    /// slabs into free slots of the retained slabs before releasing them.
-    /// Returns the physical bytes released, measured by the device ledger:
-    /// an earlier backing a caller still views stays charged.
-    fn shrink_with<E, F>(self: &Rc<Self>, policy: ShrinkPolicy, next: &NextSteps, mut copy: F) -> Result<u64, E>
-    where
-        E: From<Error>,
-        F: FnMut(&SlabTensor, StoreCopy) -> Result<(), E>,
-    {
-        let before = self.device.device_ledger().charged;
-        let backing = self.backing.borrow();
-        // Each stored domain plans against its own published arena.
-        let history_plans = self
-            .domains
-            .iter()
-            .zip(&backing.history)
-            .enumerate()
-            .map(|(index, (domain, history))| {
-                let id = HistoryDomainId(index);
-                let rows = next.rows.iter().filter(|demand| demand.domain == id).map(|demand| demand.rows).sum::<usize>();
-                domain.shrink_plan(policy, history.rows, rows.div_ceil(domain.page_rows))
-            })
-            .collect::<Vec<_>>();
+    /// Release every slab beyond the room `next` claims, moving no row or
+    /// bank: each domain keeps its slabs with a referenced row and, while
+    /// their free pages fall short of its rows in `next`, its lowest empty
+    /// slabs ([`HistoryDomain::retained_slabs`]); the banks keep their slabs
+    /// with a claimed bank (the zero seed's among them) and, while their
+    /// free banks fall short of `next.banks`, the lowest empty ones. Returns
+    /// the bytes of the granules the released slabs held, freed in the pool
+    /// for outside demand: the pool returns them ([`Pool::return_freed`]).
+    /// A released slab a caller still views keeps its granule until the view
+    /// drops.
+    fn shrink(&self, next: &NextSteps) -> Result<u64, Error> {
+        self.shrink_by_pool(next).map(ShrinkRelease::total)
+    }
 
-        let published_banks = self.banks.inner.placement.borrow().clone();
-        let reserved = self.bank_capacity.storage_total().map_err(E::from)?;
-        let mut bank_slabs = backing
-            .recurrent
-            .as_ref()
-            .map(|slabs| {
-                slabs
-                    .slabs()
-                    .map(|(index, _)| {
-                        let start = index * self.bank_slab_banks;
-                        let end = (start + self.bank_slab_banks).min(reserved);
-                        let occupied = published_banks
-                            .resources()
-                            .values()
-                            .filter(|&&slot| (start..end).contains(&slot))
-                            .count();
-                        (index, end - start, occupied)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        bank_slabs
-            .sort_unstable_by_key(|&(index, _, occupied)| (std::cmp::Reverse(occupied), index));
-        let mut bank_keep = BTreeSet::new();
-        match policy {
-            ShrinkPolicy::Idle => {
-                bank_keep.extend(
-                    bank_slabs
-                        .iter()
-                        .filter(|(_, _, occupied)| *occupied > 0)
-                        .map(|(index, _, _)| *index),
-                );
-                if let Some(&(index, _, _)) =
-                    bank_slabs.iter().find(|(_, _, occupied)| *occupied == 0)
-                {
-                    bank_keep.insert(index);
-                }
-            }
-            ShrinkPolicy::Reclaim => {
-                let mut capacity = 0;
-                if !bank_slabs.is_empty() {
-                    bank_keep.insert(0);
-                    capacity = self.bank_slab_banks.min(reserved);
-                }
-                for &(index, banks, _) in &bank_slabs {
-                    if capacity >= published_banks.resources().len() + next.banks {
-                        break;
-                    }
-                    if bank_keep.insert(index) {
-                        capacity += banks;
-                    }
-                }
-            }
+    fn shrink_victims(
+        &self,
+        backing: &StoreBacking,
+        next: &NextSteps,
+    ) -> Result<(Vec<Vec<usize>>, Vec<usize>), Error> {
+        let mut history_victims = Vec::with_capacity(self.domains.len());
+        for index in 0..self.domains.len() {
+            let domain = &self.domains[index];
+            let id = HistoryDomainId(index);
+            let rows = next
+                .rows
+                .iter()
+                .filter(|demand| demand.domain == id)
+                .try_fold(0usize, |total, demand| total.checked_add(demand.rows))
+                .ok_or(LayoutError::ArithmeticOverflow("shrink row demand"))?;
+            let keep = domain.retained_slabs(rows);
+            let victims = backing
+                .history
+                .slabs()[index]
+                .slabs
+                .backed()
+                .into_iter()
+                .filter(|slab| !keep.contains(slab))
+                .collect::<Vec<_>>();
+            history_victims.push(victims);
         }
-        let occupied = published_banks
-            .resources()
-            .values()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let mut free_banks = bank_keep
-            .iter()
-            .flat_map(|&slab| {
+        let recurrent_victims = if let Some(recurrent) = backing.recurrent.as_ref() {
+            let reserved = self.bank_capacity.storage_total()?;
+            let span = |slab: usize| {
                 let start = slab * self.bank_slab_banks;
                 start..(start + self.bank_slab_banks).min(reserved)
-            })
-            .filter(|index| !occupied.contains(index))
-            .collect::<Vec<_>>()
-            .into_iter();
-        let mut planned_resources = published_banks.resources().clone();
-        let mut bank_moves = Vec::new();
-        for (&resource, &from) in published_banks.resources() {
-            if bank_slabs.is_empty() {
-                break;
+            };
+            let occupied = self.banks.claimed();
+            let backed = recurrent.slabs().backed().into_iter().collect::<BTreeSet<_>>();
+            let mut keep = backed
+                .iter()
+                .copied()
+                .filter(|&slab| span(slab).any(|bank| occupied.contains(&bank)))
+                .collect::<BTreeSet<_>>();
+            let mut room = keep
+                .iter()
+                .map(|&slab| span(slab).filter(|bank| !occupied.contains(bank)).count())
+                .sum::<usize>();
+            for &slab in &backed {
+                if room >= next.banks {
+                    break;
+                }
+                if keep.insert(slab) {
+                    room += span(slab).len();
+                }
             }
-            if !bank_keep.contains(&(from / self.bank_slab_banks)) {
-                let to = free_banks
-                    .next()
-                    .expect("kept bank slabs hold every claimed bank");
-                planned_resources.insert(resource, to);
-                bank_moves.push((from, to));
-            }
-        }
-        let planned_banks = if bank_moves.is_empty() {
-            published_banks.clone()
+            backed.difference(&keep).copied().collect::<Vec<_>>()
         } else {
-            published_banks
-                .with_resources(planned_resources)
-                .map_err(Error::from)
-                .map_err(E::from)?
+            Vec::new()
         };
+        Ok((history_victims, recurrent_victims))
+    }
 
-        // Every plan reads the same published generation. Every destination
-        // is free there, so even a later failed copy leaves every domain and
-        // the banks readable and no physical slab has been released.
-        for (plan, history) in history_plans.iter().zip(&backing.history) {
-            if !plan.moves.is_empty() {
-                copy(
-                    &history.slabs,
-                    self.history_copy_plan(&history.slabs, &plan.moves)
-                        .map_err(E::from)?,
-                )?;
-            }
-        }
-        if !bank_moves.is_empty() {
-            let slabs = backing
-                .recurrent
-                .as_ref()
-                .expect("recurrent layout has slabs");
-            copy(
-                slabs,
-                self.bank_copy_plan(slabs, &bank_moves).map_err(E::from)?,
-            )?;
-        }
-        drop(backing);
+    pub fn has_shrinkable(&self, next: &NextSteps) -> Result<bool, Error> {
+        let backing = self.backing.borrow();
+        let (history_victims, recurrent_victims) = self.shrink_victims(&backing, next)?;
+        Ok(history_victims.iter().any(|victims| !victims.is_empty()) || !recurrent_victims.is_empty())
+    }
 
-        let history_rows = history_plans
-            .iter()
-            .flat_map(|plan| plan.moves.iter())
-            .map(|(_, _, count)| count)
-            .sum::<usize>();
-        *self.banks.inner.placement.borrow_mut() = planned_banks;
+    pub fn shrink_by_pool(&self, next: &NextSteps) -> Result<ShrinkRelease, Error> {
+        self.shrink_pools(next, true, true)
+    }
+
+    /// Release only history slabs beyond `next`'s row demands, leaving
+    /// recurrent bank slabs untouched.
+    pub fn shrink_history_by_pool(&self, next: &NextSteps) -> Result<u64, Error> {
+        Ok(self.shrink_pools(next, true, false)?.history)
+    }
+
+    /// Release only recurrent bank slabs beyond `next`'s bank demand, leaving
+    /// history slabs untouched.
+    pub fn shrink_recurrent_by_pool(&self, next: &NextSteps) -> Result<u64, Error> {
+        Ok(self.shrink_pools(next, false, true)?.recurrent)
+    }
+
+    fn shrink_pools(&self, next: &NextSteps, shrink_history: bool, shrink_recurrent: bool) -> Result<ShrinkRelease, Error> {
+        let mut history_released = 0u64;
+        let mut recurrent_released = 0u64;
         let mut backing = self.backing.borrow_mut();
-        for ((domain, plan), history) in self
-            .domains
-            .iter()
-            .zip(history_plans)
-            .zip(&mut backing.history)
-        {
-            *domain.arena.borrow_mut() = plan.arena;
-            self.history_views.borrow_mut().take();
-            let victims = history
-                .slabs
-                .slabs()
-                .map(|(index, _)| index)
-                .filter(|index| !plan.keep.contains(index))
-                .collect::<Vec<_>>();
-            for index in victims {
-                if let Some(observer) = history
-                    .slabs
-                    .free_slab(index)
-                    .map_err(Error::from)
-                    .map_err(E::from)?
-                {
-                    self.record_retired_storage(observer);
+        let (history_victims, recurrent_victims) = self.shrink_victims(&backing, next)?;
+        if shrink_history {
+            for (index, victims) in history_victims.into_iter().enumerate() {
+                if victims.is_empty() {
+                    continue;
                 }
-            }
-            history.rows = domain.backed_extent(&history.slabs);
-        }
-        if let Some(slabs) = backing.recurrent.as_mut() {
-            self.recurrent_views.borrow_mut().take();
-            let victims = slabs
-                .slabs()
-                .map(|(index, _)| index)
-                .filter(|index| !bank_keep.contains(index))
-                .collect::<Vec<_>>();
-            for index in victims {
-                if let Some(observer) = slabs
-                    .free_slab(index)
-                    .map_err(Error::from)
-                    .map_err(E::from)?
-                {
-                    let start = index * self.bank_slab_banks;
-                    let end = (start + self.bank_slab_banks).min(reserved);
-                    self.banks.mark_slab_unavailable(start, end);
-                    self.record_retired_storage(observer);
-                }
-            }
-            let extent = slabs
-                .slabs()
-                .map(|(index, _)| ((index + 1) * self.bank_slab_banks).min(reserved))
-                .max()
-                .expect("zero seed slab stays backed");
-            if extent < backing.banks {
-                self.banks.resize(backing.banks, extent);
-                backing.banks = extent;
+                let domain = &self.domains[index];
+                backing
+                    .history
+                    .mutate_domain(index, |history| -> Result<(), Error> {
+                        for slab in victims {
+                            assert!(history.slabs.free_slab(slab)?, "a backed history slab frees");
+                            domain.arena.borrow_mut().unback_empty_slab(slab);
+                            history_released += 1;
+                        }
+                        history.rows = domain.backed_extent(&history.slabs);
+                        Ok(())
+                    })?;
             }
         }
-        drop(backing);
-        if history_rows != 0 || !bank_moves.is_empty() {
-            let stats = self.compactions.get();
-            self.compactions.set(Compactions {
-                count: stats.count + 1,
-                history_rows: stats.history_rows + history_rows,
-                banks: stats.banks + bank_moves.len(),
-            });
-        }
-        let charged = self.device.device_ledger().charged;
-        Ok(before.saturating_sub(charged))
-    }
-
-    #[cfg(test)]
-    fn shrink_on_host(self: &Rc<Self>, policy: ShrinkPolicy, next: &NextSteps) -> Result<u64, Error> {
-        self.shrink_with(policy, next, |slabs, plan| {
-            for copy in plan.copies() {
-                for (&from, &to) in copy.from.iter().zip(&copy.to) {
-                    let source = slabs.region_rows(copy.plane_index, from as u64, 1)?;
-                    let mut destination = slabs.region_rows(copy.plane_index, to as u64, 1)?;
-                    let bytes = source
-                        .read_to_host()
-                        .map_err(|error| Error::Request(error.to_string()))?;
-                    destination
-                        .write_from_host(&bytes)
-                        .map_err(|error| Error::Request(error.to_string()))?;
+        let mut recurrent_granule = 0u64;
+        if shrink_recurrent {
+            if let Some(recurrent) = backing.recurrent.as_mut() {
+                recurrent_granule = recurrent.slabs().pool().granule();
+                let reserved = self.bank_capacity.storage_total()?;
+                let span = |slab: usize| {
+                    let start = slab * self.bank_slab_banks;
+                    start..(start + self.bank_slab_banks).min(reserved)
+                };
+                if !recurrent_victims.is_empty() {
+                    recurrent.mutate_slabs(|slabs, banks| -> Result<(), Error> {
+                        for slab in recurrent_victims {
+                            assert!(slabs.free_slab(slab)?, "a backed bank slab frees");
+                            recurrent_released += 1;
+                            let range = span(slab);
+                            self.banks.mark_slab_unavailable(range.start, range.end);
+                        }
+                        let extent = slabs
+                            .backed()
+                            .into_iter()
+                            .map(|slab| span(slab).end)
+                            .max()
+                            .unwrap_or(1);
+                        if extent < *banks {
+                            self.banks.resize(*banks, extent);
+                            *banks = extent;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
-            Ok(())
+        }
+        Ok(ShrinkRelease {
+            history: history_released * self.pool.granule(),
+            recurrent: recurrent_released * recurrent_granule,
         })
-    }
-
-    fn history_copy_plan(
-        self: &Rc<Self>,
-        slabs: &SlabTensor,
-        moves: &[(usize, usize, usize)],
-    ) -> Result<StoreCopy, Error> {
-        let from = moves
-            .iter()
-            .flat_map(|&(start, _, count)| start..start + count)
-            .collect();
-        let to = moves
-            .iter()
-            .flat_map(|&(_, start, count)| start..start + count)
-            .collect();
-        StoreCopy::new(self.clone(), slabs, from, to)
     }
 
     /// A copy of rows `from` to rows `to` in one history domain's slabs.
@@ -2623,197 +2627,134 @@ impl StateStore {
         to: Vec<usize>,
     ) -> Result<StoreCopy, Error> {
         let backing = self.backing.borrow();
-        StoreCopy::new(self.clone(), &backing.history[domain.0].slabs, from, to)
-    }
-
-    fn bank_copy_plan(
-        self: &Rc<Self>,
-        slabs: &SlabTensor,
-        moves: &[(usize, usize)],
-    ) -> Result<StoreCopy, Error> {
-        let from = moves.iter().map(|&(from, _)| from).collect();
-        let to = moves.iter().map(|&(_, to)| to).collect();
-        StoreCopy::new(self.clone(), slabs, from, to)
-    }
-
-    pub fn compactions(&self) -> Compactions {
-        self.compactions.get()
-    }
-
-    /// The published recurrent bank placement generation. It advances with
-    /// every acquisition, release, relocation and resize of the bank arena.
-    pub fn bank_placement_generation(&self) -> Generation {
-        self.banks.generation()
+        StoreCopy::new(
+            self.clone(),
+            &backing.history.slabs()[domain.0].slabs,
+            from,
+            to,
+        )
     }
 
     /// Add whole history slabs to a domain, into its lowest unbacked slots,
     /// held in reserve until a step's demand admits them.
     fn add_history_slabs(&self, domain: HistoryDomainId, count: usize) -> Result<(), Error> {
-        let mut backing = self.backing.borrow_mut();
         if count == 0 {
             return Ok(());
         }
-        let history = &mut backing.history[domain.0];
-        let slab = &mut history.slabs;
-        self.history_views.borrow_mut().take();
-        let mut added = Vec::new();
-        for _ in 0..count {
-            match slab.add_slab() {
-                Ok(index) => added.push(index),
-                Err(error) => {
-                    for index in added {
-                        slab.free_slab(index)?;
+        let mut backing = self.backing.borrow_mut();
+        backing
+            .history
+            .mutate_domain(domain.0, |history| -> Result<(), Error> {
+                let slab = &mut history.slabs;
+                let mut added = Vec::new();
+                for _ in 0..count {
+                    match slab.add_slab(SlabFill::Zeroed) {
+                        Ok(index) => added.push(index),
+                        Err(error) => {
+                            for index in &added {
+                                slab.free_slab(*index)?;
+                            }
+                            if !added.is_empty() {
+                                self.pool
+                                    .return_freed_sync(added.len() as u64 * self.pool.granule())?;
+                            }
+                            return Err(error.into());
+                        }
                     }
-                    return Err(error.into());
                 }
-            }
-        }
-        let domain = &self.domains[domain.0];
-        let mut arena = domain.arena.borrow_mut();
-        for index in added {
-            arena.back_slab(index);
-            history.rows = history
-                .rows
-                .max(((index + 1) * domain.slab_rows).min(domain.capacity));
-        }
-        Ok(())
+                let domain = &self.domains[domain.0];
+                let mut arena = domain.arena.borrow_mut();
+                for index in added {
+                    arena.back_slab(index);
+                    history.rows = history
+                        .rows
+                        .max(((index + 1) * domain.slab_rows).min(domain.capacity));
+                }
+                Ok(())
+            })
     }
 
-    /// Add whole bank slabs into the lowest unbacked slots.
+    /// Add whole bank slabs into the lowest unbacked writable slots.
     fn add_bank_slabs(&self, count: usize) -> Result<(), Error> {
-        let mut backing = self.backing.borrow_mut();
         if count == 0 {
             return Ok(());
         }
-        let slab = backing
+        let start_slab = self.bank_start_slab();
+        let mut backing = self.backing.borrow_mut();
+        let recurrent = backing
             .recurrent
             .as_mut()
             .expect("recurrent layout has slabs");
-        self.recurrent_views.borrow_mut().take();
-        let mut added = Vec::new();
-        for _ in 0..count {
-            match slab.add_slab() {
-                Ok(index) => added.push(index),
-                Err(error) => {
-                    for index in added {
-                        slab.free_slab(index)?;
+        let rpool = self.recurrent_pool.as_ref().unwrap_or(&self.pool);
+        recurrent.mutate_slabs(|slab, banks| -> Result<(), Error> {
+            let mut added = Vec::new();
+            for _ in 0..count {
+                match slab.add_slab_from(start_slab, SlabFill::Zeroed) {
+                    Ok(index) => added.push(index),
+                    Err(error) => {
+                        for index in &added {
+                            slab.free_slab(*index)?;
+                        }
+                        if !added.is_empty() {
+                            rpool
+                                .return_freed_sync(added.len() as u64 * rpool.granule())?;
+                        }
+                        return Err(error.into());
                     }
-                    return Err(error.into());
                 }
             }
-        }
-        let reserved = self.bank_capacity.storage_total()?;
-        for index in added {
-            let start = index * self.bank_slab_banks;
-            let end = (start + self.bank_slab_banks).min(reserved);
-            if end > backing.banks {
-                self.banks.resize(backing.banks, end);
-                backing.banks = end;
+            let reserved = self.bank_capacity.storage_total()?;
+            for index in added {
+                let start = index * self.bank_slab_banks;
+                let end = (start + self.bank_slab_banks).min(reserved);
+                if end > *banks {
+                    self.banks.resize(*banks, end);
+                    *banks = end;
+                }
+                self.banks.mark_slab_available(start, end);
             }
-            self.banks.mark_slab_available(start, end);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn history_planes(&self) -> Result<Vec<PlaneBuffer>, Error> {
-        if let Some(views) = self.history_views.borrow().as_ref() {
-            return Ok(views.clone());
-        }
-        let backing = self.backing.borrow();
-        if backing.history.iter().all(|history| history.rows == 0) {
-            return Ok(Vec::new());
-        }
-        let mut views = Vec::new();
-        for (index, (domain, history)) in self.domains.iter().zip(&backing.history).enumerate() {
-            let planes =
-                domain
-                    .components
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(component_index, component)| {
-                        component
-                            .planes()
-                            .iter()
-                            .map(move |plane| (component_index, component.layer, plane))
+        self.backing.borrow_mut().history.views_or_build(|slabs| {
+            let mut views = Vec::new();
+            for (index, (domain, history)) in self.domains.iter().zip(slabs).enumerate() {
+                let planes =
+                    domain
+                        .components
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(component_index, component)| {
+                            component
+                                .planes()
+                                .iter()
+                                .map(move |plane| (component_index, component.layer, plane))
+                        });
+                for (region, (component_index, layer, plane)) in planes.enumerate() {
+                    views.push(PlaneBuffer {
+                        plane_index: views.len(),
+                        domain: HistoryDomainId(index),
+                        component_index,
+                        layer,
+                        vector: plane.vector,
+                        name: plane.name,
+                        row_bytes: plane.row_bytes,
+                        slab_rows: u32::try_from(domain.slab_rows).expect("slab rows fit u32"),
+                        base_row: 0,
+                        buffer: history.slabs.logical_region(region)?,
                     });
-            for (region, (component_index, layer, plane)) in planes.enumerate() {
-                views.push(PlaneBuffer {
-                    plane_index: views.len(),
-                    domain: HistoryDomainId(index),
-                    component_index,
-                    layer,
-                    vector: plane.vector,
-                    name: plane.name,
-                    row_bytes: plane.row_bytes,
-                    slab_rows: u32::try_from(domain.slab_rows).expect("slab rows fit u32"),
-                    base_row: 0,
-                    buffer: history.slabs.logical_region(region)?,
-                });
+                }
             }
-        }
-        *self.history_views.borrow_mut() = Some(views.clone());
-        Ok(views)
+            Ok(views)
+        })
     }
     /// A domain's rows referenced by at least one claim; a shared row counts
     /// once.
     pub fn occupied_rows(&self, domain: HistoryDomainId) -> usize {
         self.domains[domain.0].arena.borrow().referenced
     }
-    /// Bytes released if exactly the given holders were dropped: history rows
-    /// and recurrent banks that no claim outside the set references. Shared
-    /// prefixes are priced once, as a set; checkpoints, descendants and
-    /// in-flight advances outside the set pin what they reference, and the
-    /// zero seed is never released. Repeated holders count once.
-    pub fn exclusive_bytes(self: &Rc<Self>, holders: &[Holder<'_>]) -> Result<u64, Error> {
-        let mut distinct: Vec<&Holder<'_>> = Vec::with_capacity(holders.len());
-        for holder in holders {
-            if !Rc::ptr_eq(self, holder.store()) {
-                return Err(Error::Request(
-                    "exclusive accounting requires holders from this store".into(),
-                ));
-            }
-            if !distinct.iter().any(|seen| seen.same(holder)) {
-                distinct.push(holder);
-            }
-        }
-        let mut history = 0u64;
-        for (index, domain) in self.domains.iter().enumerate() {
-            let ranges = distinct
-                .iter()
-                .flat_map(|holder| holder.claims()[index].ranges())
-                .collect::<Vec<_>>();
-            let rows = domain.arena.borrow().exclusive_rows(&ranges);
-            history = (rows as u64)
-                .checked_mul(domain.row_bytes)
-                .and_then(|bytes| history.checked_add(bytes))
-                .ok_or_else(|| Error::Request("exclusive state byte count overflow".into()))?;
-        }
-        let mut banks = 0u64;
-        let mut counted: Vec<*const BankClaim> = Vec::new();
-        for holder in &distinct {
-            let bank = holder.bank();
-            let claim = Rc::as_ptr(&bank.0);
-            if bank.index() == ZERO_SEED_BANK || counted.contains(&claim) {
-                continue;
-            }
-            counted.push(claim);
-            let selected = distinct
-                .iter()
-                .filter(|other| Rc::ptr_eq(&other.bank().0, &bank.0))
-                .count();
-            if selected == Rc::strong_count(&bank.0) {
-                banks += 1;
-            }
-        }
-        self.recurrent_bank_bytes
-            .checked_mul(banks)
-            .and_then(|recurrent| history.checked_add(recurrent))
-            .ok_or_else(|| Error::Request("exclusive state byte count overflow".into()))
-    }
-    pub fn idle(&self) -> bool {
-        self.owners.get() == 0
-    }
-
     pub fn available_banks(&self) -> usize {
         self.banks.available()
     }
@@ -2823,57 +2764,27 @@ impl StateStore {
     pub fn free_rows(&self, domain: HistoryDomainId) -> usize {
         self.domains[domain.0].arena.borrow().available()
     }
-    /// Drop the store's arena allocations when no sequence/checkpoint owns them.
-    /// External completion/buffer pins may still retain physical storage.
-    fn release_idle(&self) -> Result<usize, Error> {
-        if !self.idle() {
-            return Ok(0);
-        }
-        let before = self.device.device_ledger().charged;
-        let mut backing = self.backing.borrow_mut();
-        for (domain, history) in self.domains.iter().zip(&mut backing.history) {
-            self.history_views.borrow_mut().take();
-            let held = history
-                .slabs
-                .slabs()
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
-            for index in held {
-                if let Some(observer) = history.slabs.free_slab(index)? {
-                    domain.arena.borrow_mut().unback_empty_slab(index);
-                    self.record_retired_storage(observer);
-                }
-                history.rows = domain.backed_extent(&history.slabs);
-            }
-            *domain.arena.borrow_mut() = Arena::new(0, domain.slab_rows, domain.page_rows);
-        }
-        drop(backing);
-        let charged = self.device.device_ledger().charged;
-        usize::try_from(before.saturating_sub(charged))
-            .map_err(|_| Error::Request("reclaimable history bytes exceed host range".into()))
-    }
     pub fn create(self: &Rc<Self>) -> Result<SequenceState, Error> {
         let bank = self.zero_seed.clone();
-        let claims = self
+        let domains = self
             .domains
             .iter()
             .map(|domain| {
                 let claims = Claims::new(&domain.arena, vec![]);
                 claims.set_live(true);
-                claims
+                DomainHistory { start: 0, claims }
             })
-            .collect::<Vec<_>>();
-        self.owners.set(self.owners.get() + 1);
-        self.sequences.set(self.sequences.get() + 1);
+            .collect();
         Ok(SequenceState {
-            store: self.clone(),
-            position: 0,
+            snapshot: HistorySnapshot {
+                store: self.clone(),
+                position: 0,
+                history_start: 0,
+                domains,
+                bank,
+                tape: 0,
+            },
             expected_end: 0,
-            history_start: 0,
-            starts: vec![0; claims.len()],
-            claims,
-            bank,
-            tape: 0,
         })
     }
     /// Reserve the rows an advance of `count` rows from `position` adds to
@@ -2890,20 +2801,14 @@ impl StateStore {
         self.reserve_rows(tails, &counts)
     }
 
-    /// The demand of a history at `position`, growing at each domain's
-    /// `tails` tail, appending `rows`: in every stored domain, the page
-    /// demand of that domain's rows of the advance.
-    fn demands(&self, tails: &[Tail], position: usize, rows: usize) -> Vec<RowDemand> {
+    /// The demand of a history growing at each domain's `tails` tail by
+    /// `counts[domain]` rows: in every stored domain, the page demand of
+    /// those rows.
+    fn demands(&self, tails: &[Tail], counts: &[usize]) -> Vec<RowDemand> {
         self.history_domains()
             .map(|domain| RowDemand {
                 domain,
-                rows: self.page_demand(
-                    domain,
-                    tails[domain.0].end,
-                    self.domains[domain.0]
-                        .kind
-                        .advance_rows(position, rows),
-                ),
+                rows: self.page_demand(domain, tails[domain.0].end(), counts[domain.0]),
             })
             .collect()
     }
@@ -2913,20 +2818,20 @@ impl StateStore {
     /// rounded up to whole pages.
     fn page_demand(&self, domain: HistoryDomainId, end: Option<usize>, count: usize) -> usize {
         let domain = &self.domains[domain.0];
-        count
-            .saturating_sub(domain.arena.borrow().in_place(end))
-            .div_ceil(domain.page_rows)
-            * domain.page_rows
+        layout::page_demand_rows(domain.page_rows, domain.arena.borrow().in_place(end), count)
+            .unwrap_or(usize::MAX)
     }
 
     /// Reserve `counts[domain]` rows in every stored domain (see
-    /// [`StateStore::reserve`]).
+    /// [`StateStore::reserve`]). A domain taking no rows does not grow, so
+    /// its tail may be blocked.
     fn reserve_rows(&self, tails: &[Tail], counts: &[usize]) -> Result<Vec<Claims>, Error> {
         if self
             .domains
             .iter()
             .zip(tails)
-            .any(|(domain, &tail)| domain.arena.borrow().tail_blocked(tail))
+            .zip(counts)
+            .any(|((domain, &tail), &count)| count > 0 && domain.arena.borrow().tail_blocked(tail))
         {
             return Err(Error::Request(
                 "a history whose last page another history continued, or may continue first, must relocate it before it grows"
@@ -2934,13 +2839,24 @@ impl StateStore {
             ));
         }
         let mut reserved = Vec::with_capacity(self.domains.len());
-        for ((domain, &count), &Tail { end: after, .. }) in self.domains.iter().zip(counts).zip(tails) {
+        for ((domain, &count), &tail) in self.domains.iter().zip(counts).zip(tails) {
+            if count == 0 {
+                reserved.push(Claims::new(&domain.arena, Vec::new()));
+                continue;
+            }
+            let after = tail.end();
             let mut arena = domain.arena.borrow_mut();
             let claimable = arena.claimable(after);
             if claimable < count {
+                let required = (count as u64)
+                    .checked_mul(domain.row_bytes)
+                    .ok_or(LayoutError::ArithmeticOverflow("required history bytes"))?;
+                let available_bytes = (claimable as u64)
+                    .checked_mul(domain.row_bytes)
+                    .ok_or(LayoutError::ArithmeticOverflow("available history bytes"))?;
                 return Err(Error::Capacity {
-                    required: count as u64 * domain.row_bytes,
-                    available_bytes: claimable as u64 * domain.row_bytes,
+                    required,
+                    available_bytes,
                 });
             }
             let ranges = arena.claim(after, count);
@@ -2956,9 +2872,6 @@ impl StateStore {
         self.banks.acquire()
     }
 
-    fn begin_transaction(&self) -> Transaction {
-        self.transactions.begin()
-    }
 
     /// The first `rows` rows (at most a page) of a free page, as a fresh
     /// history takes them: the destination of a relocated last page. `None`
@@ -2973,78 +2886,72 @@ impl StateStore {
     }
 }
 
-/// A claim holder priced by [`StateStore::exclusive_bytes`].
-#[derive(Clone, Copy)]
-pub enum Holder<'a> {
-    State(&'a SequenceState),
-    Checkpoint(&'a StateCheckpoint),
-}
-
-impl Holder<'_> {
-    fn store(&self) -> &Rc<StateStore> {
-        match self {
-            Self::State(state) => &state.store,
-            Self::Checkpoint(checkpoint) => &checkpoint.store,
-        }
-    }
-    fn claims(&self) -> &[Claims] {
-        match self {
-            Self::State(state) => &state.claims,
-            Self::Checkpoint(checkpoint) => &checkpoint.claims,
-        }
-    }
-    fn bank(&self) -> &BankHandle {
-        match self {
-            Self::State(state) => &state.bank,
-            Self::Checkpoint(checkpoint) => &checkpoint.bank,
-        }
-    }
-    fn same(&self, other: &Holder<'_>) -> bool {
-        match (self, other) {
-            (Holder::State(left), Holder::State(right)) => std::ptr::eq(*left, *right),
-            (Holder::Checkpoint(left), Holder::Checkpoint(right)) => std::ptr::eq(*left, *right),
-            _ => false,
-        }
-    }
-}
-
 /// The rows of `ranges` (a history whose first row is at logical position
 /// `start`) at positions `from` and later.
 fn ranges_from(ranges: &[(usize, usize)], start: usize, from: usize) -> Vec<(usize, usize)> {
     split_ranges(ranges, from.saturating_sub(start)).1
 }
 
-pub struct SequenceState {
+/// One stored domain's logical start position paired with its row claims.
+#[derive(Clone)]
+struct DomainHistory {
+    /// The first position this domain's history references: the trim floor,
+    /// or for Window(n) at least `position - n`.
+    start: usize,
+    /// Claims on exactly the rows `[start, position)`, in logical order.
+    claims: Claims,
+}
+
+/// An accepted sequence position, its per-domain history claims, and its
+/// recurrent bank version — shared by both live [`SequenceState`] and frozen
+/// [`StateCheckpoint`].
+#[derive(Clone)]
+struct HistorySnapshot {
     store: Rc<StateStore>,
     position: usize,
-    expected_end: usize,
     /// The trim floor: no domain references rows before it.
     history_start: usize,
-    /// Per stored domain, the first position its history references: the
-    /// trim floor, or for Window(n) at least `position - n`.
-    starts: Vec<usize>,
-    /// Per stored domain, claims on exactly the rows `[start, position)`, in
-    /// logical order; a live history.
-    claims: Vec<Claims>,
+    /// Per stored domain, its logical start and row claims.
+    domains: Vec<DomainHistory>,
     bank: BankHandle,
     /// Rows of `bank`'s tape that complete the accepted recurrent state: the
     /// bank holds the state `tape` rows before `position`, and the next
     /// advance replays those tape rows before its own (see
-    /// [`OwnedStateAdvance::begin_speculative`]). 0 after a plain advance.
+    /// [`OwnedStateAdvance::begin_rows`]). 0 after a plain advance.
     tape: usize,
 }
-impl Drop for SequenceState {
-    fn drop(&mut self) {
-        self.store.owners.set(self.store.owners.get() - 1);
-        self.store.sequences.set(self.store.sequences.get() - 1);
+
+impl HistorySnapshot {
+    fn position(&self) -> usize {
+        self.position
     }
+    fn bank_index(&self) -> usize {
+        self.bank.index()
+    }
+    fn tape_rows(&self) -> usize {
+        self.tape
+    }
+    fn belongs_to(&self, store: &Rc<StateStore>) -> bool {
+        Rc::ptr_eq(&self.store, store)
+    }
+    fn history_ranges(&self, domain: HistoryDomainId) -> Vec<(usize, usize)> {
+        self.domains[domain.0].claims.ranges()
+    }
+    fn history_start(&self, domain: HistoryDomainId) -> usize {
+        self.domains[domain.0].start
+    }
+}
+
+pub struct SequenceState {
+    snapshot: HistorySnapshot,
+    expected_end: usize,
 }
 impl SequenceState {
     pub fn position(&self) -> usize {
-        self.position
+        self.snapshot.position()
     }
     pub fn belongs_to(&self, store: &Rc<StateStore>) -> bool {
-        Rc::ptr_eq(&self.store, store)
+        self.snapshot.belongs_to(store)
     }
 
     pub fn expected_end(&self) -> usize {
@@ -3053,15 +2960,15 @@ impl SequenceState {
     /// The accepted recurrent bank: the row of every recurrent arena that
     /// holds this sequence's state.
     pub fn bank_index(&self) -> usize {
-        self.bank.index()
+        self.snapshot.bank_index()
     }
     /// The tape rows of the accepted bank that complete this sequence's
     /// recurrent state; the next advance reads version (bank, tape).
     pub fn tape_rows(&self) -> usize {
-        self.tape
+        self.snapshot.tape_rows()
     }
     pub fn anticipate(&mut self, position: usize) -> Result<(), String> {
-        if position > self.store.context_capacity {
+        if position > self.snapshot.store.context_capacity {
             return Err("anticipated position exceeds context capacity".into());
         }
         self.expected_end = self.expected_end.max(position);
@@ -3072,60 +2979,99 @@ impl SequenceState {
     /// domain's rows of that advance, for provisioning a launch's backing
     /// before its advances begin.
     pub fn demands(&self, rows: usize) -> Vec<RowDemand> {
-        self.store.demands(&self.tails(), self.position, rows)
+        let counts = self
+            .snapshot
+            .store
+            .domains
+            .iter()
+            .map(|domain| domain.kind.advance_rows(self.snapshot.position, rows))
+            .collect::<Vec<_>>();
+        self.snapshot.store.demands(&self.tails(), &counts)
     }
     /// Where this history grows, per domain.
     fn tails(&self) -> Vec<Tail> {
-        self.claims.iter().map(Claims::tail).collect()
+        self.snapshot
+            .domains
+            .iter()
+            .map(|domain| domain.claims.tail())
+            .collect()
     }
     /// The demand of `queued` rows appended behind an advance of `rows`, as
     /// steps queued behind it: what appending both needs beyond
     /// [`Self::demands`] of `rows`.
     pub fn queued_demands(&self, rows: usize, queued: usize) -> Vec<RowDemand> {
-        self.demands(rows + queued)
+        self.demands(rows.saturating_add(queued))
             .into_iter()
             .zip(self.demands(rows))
             .map(|(both, step)| RowDemand {
                 domain: both.domain,
-                rows: both.rows - step.rows,
+                rows: both.rows.saturating_sub(step.rows),
             })
             .collect()
     }
+    /// Free rows to back or keep for a reservation. Unlike a launch queue,
+    /// a reservation can cover the entire prompt; a window prebacks only its
+    /// priced bound. Launch provisioning separately covers tentative rows.
+    pub fn reservation_demands(&self, rows: usize) -> Vec<RowDemand> {
+        let mut demands = self.demands(rows);
+        for demand in &mut demands {
+            if let Some(cap) = self.snapshot.store.domains[demand.domain.0].window_reservation_rows {
+                demand.rows = demand.rows.min(cap);
+            }
+        }
+        demands
+    }
+
     /// The rows this history references in one domain, in logical order:
     /// positions `[history_start(domain), position)` (for Block, blocks
     /// `[history_start(domain), position / rate)`).
     pub fn history_ranges(&self, domain: HistoryDomainId) -> Vec<(usize, usize)> {
-        self.claims[domain.0].ranges()
+        self.snapshot.history_ranges(domain)
     }
     /// Every domain's ranges, in domain order.
     pub fn domain_ranges(&self) -> Vec<Vec<(usize, usize)>> {
-        self.claims.iter().map(Claims::ranges).collect()
+        self.snapshot
+            .domains
+            .iter()
+            .map(|domain| domain.claims.ranges())
+            .collect()
     }
     /// The logical position of the first row this history references in a
     /// domain (for Block, the first block).
     pub fn history_start(&self, domain: HistoryDomainId) -> usize {
-        self.starts[domain.0]
+        self.snapshot.history_start(domain)
     }
     /// The referenced rows of a domain at positions `from` and later: the
     /// visible rows of a query whose window begins at `from`.
     pub fn visible_ranges(&self, domain: HistoryDomainId, from: usize) -> Vec<(usize, usize)> {
-        ranges_from(&self.history_ranges(domain), self.starts[domain.0], from)
+        ranges_from(
+            &self.history_ranges(domain),
+            self.snapshot.domains[domain.0].start,
+            from,
+        )
+    }
+    /// The spans of `domain`'s accepted history.
+    pub fn domain_span_count(&self, domain: HistoryDomainId) -> usize {
+        self.snapshot.domains[domain.0]
+            .claims
+            .entry(|entry| entry.ranges.len())
     }
     /// The most spans any domain's history has.
     pub fn span_count(&self) -> usize {
-        self.claims
+        self.snapshot
+            .domains
             .iter()
-            .map(|claims| claims.entry(|entry| entry.ranges.len()))
+            .map(|domain| domain.claims.entry(|entry| entry.ranges.len()))
             .max()
             .unwrap_or(0)
     }
     /// Stop seeing rows before logical position `before` in every domain.
     /// Exactly the trimmed rows lose this sequence's reference.
     pub fn trim_history(&mut self, before: usize) -> Result<(), String> {
-        if before < self.history_start || before > self.position {
+        if before < self.snapshot.history_start || before > self.snapshot.position {
             return Err("history trim must lie within accepted logical positions".into());
         }
-        self.history_start = before;
+        self.snapshot.history_start = before;
         self.trim();
         Ok(())
     }
@@ -3133,17 +3079,18 @@ impl SequenceState {
     /// Release each domain's references before its first retained position:
     /// the trim floor, and for Window(n) `position - n`.
     fn trim(&mut self) {
-        for ((domain, claims), start) in self
+        for (domain, history) in self
+            .snapshot
             .store
             .domains
             .iter()
-            .zip(&mut self.claims)
-            .zip(&mut self.starts)
+            .zip(&mut self.snapshot.domains)
         {
-            let retained = domain.history_start(self.position, self.history_start);
-            if retained > *start {
-                claims.drop_front(retained - *start);
-                *start = retained;
+            let retained =
+                domain.history_start(self.snapshot.position, self.snapshot.history_start);
+            if retained > history.start {
+                history.claims.drop_front(retained - history.start);
+                history.start = retained;
             }
         }
     }
@@ -3154,13 +3101,14 @@ impl SequenceState {
     /// ([`OwnedTailRelocation`]). Siblings relocate one at a time, so the
     /// last one left keeps growing in place.
     pub fn blocked_tails(&self) -> Vec<HistoryDomainId> {
-        self.store
+        self.snapshot
+            .store
             .history_domains()
             .filter(|&domain| {
-                self.store.domains[domain.0]
+                self.snapshot.store.domains[domain.0]
                     .arena
                     .borrow()
-                    .tail_blocked(self.claims[domain.0].tail())
+                    .tail_blocked(self.snapshot.domains[domain.0].claims.tail())
             })
             .collect()
     }
@@ -3172,7 +3120,7 @@ impl SequenceState {
             .into_iter()
             .map(|domain| RowDemand {
                 domain,
-                rows: self.store.history_page_rows(domain),
+                rows: self.snapshot.store.history_page_rows(domain),
             })
             .collect()
     }
@@ -3181,15 +3129,8 @@ impl SequenceState {
     /// Window(n), rows `[position - n, position)`), which forks and resumed
     /// requests share without copying.
     pub fn checkpoint(&self) -> StateCheckpoint {
-        self.store.owners.set(self.store.owners.get() + 1);
         StateCheckpoint {
-            store: self.store.clone(),
-            position: self.position,
-            history_start: self.history_start,
-            starts: self.starts.clone(),
-            claims: self.claims.clone(),
-            bank: self.bank.clone(),
-            tape: self.tape,
+            snapshot: self.snapshot.clone(),
         }
     }
 }
@@ -3201,8 +3142,9 @@ pub struct PlaneCopy {
     pub to: Vec<usize>,
 }
 
-/// Pinned slab views and row maps for one unpublished store compaction.
-/// The caller must finish every physical copy before returning success.
+/// Pinned slab views and row maps for one unpublished copy of a history's
+/// rows ([`OwnedTailRelocation::copy`]). The caller finishes every physical
+/// copy before it commits.
 pub struct StoreCopy {
     store: Rc<StateStore>,
     planes: Vec<Tensor>,
@@ -3275,82 +3217,102 @@ impl StoreCopy {
 }
 
 pub struct StateCheckpoint {
-    store: Rc<StateStore>,
-    position: usize,
-    history_start: usize,
-    starts: Vec<usize>,
-    claims: Vec<Claims>,
-    bank: BankHandle,
-    tape: usize,
+    snapshot: HistorySnapshot,
 }
 
-/// An accepted state temporarily owned by a submitted continuation rather
-/// than the domain's request map. Its history and bank remain in the
-/// in-flight census until the continuation reconciles or is dropped.
-pub struct InFlightState {
-    state: SequenceState,
-    _transaction: Transaction,
-}
-
-impl InFlightState {
-    pub fn new(state: SequenceState) -> Self {
-        let mut transaction = state.store.begin_transaction();
-        transaction.track(&state.claims, &state.bank);
-        Self {
-            state,
-            _transaction: transaction,
-        }
-    }
-
-    pub fn into_state(self) -> SequenceState {
-        self.state
-    }
-}
-impl Drop for StateCheckpoint {
-    fn drop(&mut self) {
-        self.store.owners.set(self.store.owners.get() - 1);
-    }
-}
 impl StateCheckpoint {
     pub fn position(&self) -> usize {
-        self.position
+        self.snapshot.position()
     }
     pub fn bank_index(&self) -> usize {
-        self.bank.index()
+        self.snapshot.bank_index()
     }
     pub fn tape_rows(&self) -> usize {
-        self.tape
+        self.snapshot.tape_rows()
     }
     pub fn belongs_to(&self, store: &Rc<StateStore>) -> bool {
-        Rc::ptr_eq(&self.store, store)
+        self.snapshot.belongs_to(store)
     }
     pub fn store(&self) -> &Rc<StateStore> {
-        &self.store
+        &self.snapshot.store
     }
     pub fn history_ranges(&self, domain: HistoryDomainId) -> Vec<(usize, usize)> {
-        self.claims[domain.0].ranges()
+        self.snapshot.history_ranges(domain)
     }
     pub fn history_start(&self, domain: HistoryDomainId) -> usize {
-        self.starts[domain.0]
+        self.snapshot.history_start(domain)
     }
     /// A live sequence sharing every row this checkpoint references.
     pub fn fork(&self) -> SequenceState {
-        let claims = self.claims.clone();
-        for claims in &claims {
-            claims.set_live(true);
+        let snapshot = self.snapshot.clone();
+        for domain in &snapshot.domains {
+            domain.claims.set_live(true);
         }
-        self.store.owners.set(self.store.owners.get() + 1);
-        self.store.sequences.set(self.store.sequences.get() + 1);
+        let expected_end = snapshot.position;
         SequenceState {
-            store: self.store.clone(),
-            position: self.position,
-            expected_end: self.position,
-            history_start: self.history_start,
-            starts: self.starts.clone(),
-            claims,
-            bank: self.bank.clone(),
-            tape: self.tape,
+            snapshot,
+            expected_end,
         }
+    }
+
+    /// Whether this checkpoint can be forked at an interior row `position`
+    /// (`0 < position < self.position()`): only pure causal KV / window states
+    /// with no recurrent banks or tape, where every stored domain still holds
+    /// every row a query at `position` reads.
+    pub fn can_fork_interior_at(&self, position: usize) -> bool {
+        if position == 0
+            || position >= self.snapshot.position
+            || self.snapshot.store.has_recurrent_components()
+            || self.snapshot.tape != 0
+        {
+            return false;
+        }
+        self.snapshot
+            .store
+            .domains
+            .iter()
+            .zip(&self.snapshot.domains)
+            .all(|(domain, history)| match domain.kind {
+                HistoryDomainKind::Token | HistoryDomainKind::Shared { .. } => history.start == 0,
+                HistoryDomainKind::Window { rows } => {
+                    history.start <= position.saturating_sub(rows)
+                }
+                HistoryDomainKind::Block { rate } => history.start == 0 && position.is_multiple_of(rate),
+            })
+    }
+
+    /// A live sequence sharing the first `position` rows of this checkpoint.
+    /// When `position == self.position()`, this is identical to [`Self::fork`].
+    /// Interior positions require [`Self::can_fork_interior_at`].
+    pub fn fork_at(&self, position: usize) -> Result<SequenceState, String> {
+        if position == self.snapshot.position {
+            return Ok(self.fork());
+        }
+        if !self.can_fork_interior_at(position) {
+            return Err(format!(
+                "checkpoint at position {} cannot fork at interior position {position}",
+                self.snapshot.position
+            ));
+        }
+        let mut snapshot = self.snapshot.clone();
+        for (domain, history) in snapshot.store.domains.iter().zip(snapshot.domains.iter_mut()) {
+            let keep = match domain.kind {
+                HistoryDomainKind::Block { rate } => (position - history.start) / rate,
+                HistoryDomainKind::Token
+                | HistoryDomainKind::Window { .. }
+                | HistoryDomainKind::Shared { .. } => position - history.start,
+            };
+            let current = history.claims.rows();
+            if keep < current {
+                drop(history.claims.split_off(keep));
+            }
+            history.claims.set_live(true);
+        }
+        snapshot.position = position;
+        Ok(SequenceState {
+            snapshot,
+            expected_end: position,
+        })
     }
 }
 /// Publish `count` rows, one per stored domain in `claims`, whose recurrent
@@ -3365,17 +3327,170 @@ fn install_commit(
 ) {
     // Appending moves references: what a checkpoint or fork sharing this
     // history's rows sees never changes.
-    for (history, claims) in state.claims.iter_mut().zip(claims) {
-        history.append(claims);
+    for (history, claims) in state.snapshot.domains.iter_mut().zip(claims) {
+        history.claims.append(claims);
     }
-    std::mem::swap(&mut state.bank, following);
-    state.tape = tape;
-    state.position += count;
+    std::mem::swap(&mut state.snapshot.bank, following);
+    state.snapshot.tape = tape;
+    state.snapshot.position += count;
     state.trim();
 }
 
 #[cfg(test)]
 mod domain_tests;
+
+/// The granule the tests' own pools open at, and the one their geometries
+/// are figured in: 64 MiB, which every slab of their banks and history
+/// pages fits, the widest a page of 256 rows of 256 KiB. No load's granule
+/// follows from it: a load's is its state's smallest slab
+/// (`planning::state_pool_granule`).
+#[cfg(test)]
+pub(crate) const TEST_GRANULE: u64 = 64 << 20;
+
+/// A test's own device, the tally of its device store, and that store's
+/// granule pool charged to the tally, as a load opens one: tests beside each
+/// other in one process read and bound only their own.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct OwnDevice {
+    pub(crate) device: Rc<Device>,
+    pub(crate) tally: seismic::memory::Tally,
+    pub(crate) pool: Pool,
+}
+
+#[cfg(test)]
+impl OwnDevice {
+    /// `backend`'s device of `catalog`, its pool of `granule`-byte granules,
+    /// one a block: each slab a test backs is a block of its own, charged to
+    /// the tally from when it is added until it is freed and the pool returns
+    /// its empty blocks.
+    pub(crate) fn open(
+        catalog: &seismic::Devices,
+        backend: seismic::BackendName,
+        granule: u64,
+    ) -> Result<Self, seismic::OpenError> {
+        Self::open_in_blocks(catalog, backend, granule, 1)
+    }
+
+    /// [`Self::open`], each of the pool's blocks `granules` granules: a
+    /// block can keep a live slab beside a free granule, which the pool
+    /// empties into another block's ([`Pool::return_freed`]).
+    pub(crate) fn open_in_blocks(
+        catalog: &seismic::Devices,
+        backend: seismic::BackendName,
+        granule: u64,
+        granules: u64,
+    ) -> Result<Self, seismic::OpenError> {
+        let (device, tally) =
+            seismic::testing::open_backend_tallied(catalog, backend, Default::default())?;
+        let entry: std::sync::Arc<dyn seismic::memory::Entry> = std::sync::Arc::new(tally.clone());
+        let charges = seismic::PoolCharges::one(&device.charges_in(seismic::Contract::DeviceOnly, entry));
+        let pool = Pool::open(&charges, seismic::Contract::DeviceOnly, granule, granules * granule)
+            .expect("a test's own device opens its pool");
+        Ok(Self {
+            device: Rc::new(device),
+            tally,
+            pool,
+        })
+    }
+
+    /// The CPU's, of `granule`-byte granules.
+    pub(crate) fn cpu_of(granule: u64) -> Self {
+        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
+        Self::open(&catalog, seismic::BackendName::Cpu, granule).expect("the CPU backend opens")
+    }
+
+    /// The CPU's, of [`TEST_GRANULE`]-byte granules.
+    pub(crate) fn cpu() -> Self {
+        Self::cpu_of(TEST_GRANULE)
+    }
+
+    /// What the device store holds with `store` the one slab store in the
+    /// pool, of a granule a block ([`Self::open`]): the pool a block for each
+    /// backed slab and its absent granule, each at what the backend charges
+    /// a block; beside the pool, the store's address tables, at what the
+    /// backend charges them. Both charges are measured, never derived: the
+    /// same allocations made again through the same path, in the same order,
+    /// charged to a scratch tally of the same store and dropped.
+    pub(crate) fn assert_holds(&self, store: &StateStore) {
+        assert_eq!(self.pool.block_bytes(), self.pool.granule(), "a fixture's pool of a granule a block");
+        let identity = seismic::memory::Store::identity(&self.tally).clone();
+        let scratch = || {
+            let tally = seismic::memory::Tally::unbounded(identity.clone());
+            let entry: std::sync::Arc<dyn seismic::memory::Entry> = std::sync::Arc::new(tally.clone());
+            (tally, entry)
+        };
+        // A block's charge: a pool opening holds its absent granule alone,
+        // one granule, a block's bytes.
+        let (tally, entry) = scratch();
+        let block = {
+            let charges = seismic::PoolCharges::one(&self.device.charges_in(seismic::Contract::DeviceOnly, entry));
+            let opened = Pool::open(&charges, seismic::Contract::DeviceOnly, self.pool.granule(), self.pool.block_bytes())
+                .expect("a scratch pool opens beside the fixture's");
+            let block = opened.held_bytes();
+            assert_eq!(tally.held(), block);
+            block
+        };
+        let backing = store.backing.borrow();
+        // In the order the store made them: its recurrent slabs, then each
+        // history domain's.
+        let stores = backing
+            .recurrent
+            .iter()
+            .map(RecurrentBacking::slabs)
+            .chain(backing.history.slabs().iter().map(|history| &history.slabs))
+            .collect::<Vec<_>>();
+        let slabs = stores.iter().map(|slabs| slabs.backed().len() as u64).sum::<u64>();
+        // The tables' charge: slab stores of the same slots and regions, in
+        // the same pool, so tables of the same bytes, whatever the regions'
+        // rows.
+        let (tally, entry) = scratch();
+        // The fixture's store charged to the scratch tally; any other store
+        // the device reaches to an unbounded tally of its own.
+        let charges = self.device.charges(|store| match *store == identity {
+            true => entry.clone(),
+            false => std::sync::Arc::new(seismic::memory::Tally::unbounded(store.clone())),
+        });
+        let tables = {
+            let made = stores
+                .iter()
+                .map(|slabs| {
+                    let region = seismic::SlabRegion { element: seismic::Element::dense(DType::F32), row_shape: vec![1] };
+                    SlabTensor::in_pool(&charges, &self.pool, slabs.rows_per_slab(), slabs.logical_rows(), &vec![region; slabs.region_count()])
+                        .expect("a scratch slab store opens in the fixture's pool")
+                })
+                .collect::<Vec<_>>();
+            assert!(made.iter().zip(&stores).all(|(made, slabs)| made.capacity() == slabs.capacity()));
+            let tables = tally.held();
+            drop(made);
+            tables
+        };
+        assert_eq!(tally.held(), 0, "the scratch tables return their charge as they drop");
+        let pooled = self.pool.held_bytes();
+        assert_eq!(pooled, (slabs + 1) * block, "a block for each of {slabs} backed slabs and the absent granule");
+        assert_eq!(self.tally.held() - pooled, tables, "the store's tables beside the pool");
+    }
+
+    /// A store of `domains` and `specs` on this device, in its pool.
+    pub(crate) fn store(
+        &self,
+        context_capacity: usize,
+        max_advance: usize,
+        domains: Vec<HistoryDomainPlan>,
+        specs: Vec<ComponentSpec>,
+        banks: BankCapacity,
+    ) -> Result<(Rc<StateStore>, StoreBindings), Error> {
+        StateStore::new(
+            &seismic::Charges::tally(&self.device),
+            self.pool.clone(),
+            context_capacity,
+            max_advance,
+            domains,
+            specs,
+            banks,
+        )
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3389,7 +3504,7 @@ mod tests {
     /// A store of one Token domain (none without components), as Qwen's
     /// target and head stores are.
     fn token_store(
-        device: Rc<Device>,
+        device: OwnDevice,
         context: usize,
         rows: usize,
         components: Vec<ComponentDescriptor>,
@@ -3404,7 +3519,8 @@ mod tests {
                 logical_rows: rows,
             }]
         };
-        StateStore::new(device, context, context, domains, specs, banks)
+        device
+            .store(context, context, domains, specs, banks)
             .map(|(_, bindings)| bindings)
     }
 
@@ -3417,17 +3533,32 @@ mod tests {
         /// provisioning does.
         fn add_admitted_history_slabs(&self, count: usize) -> Result<(), Error> {
             self.add_history_slabs(TOKEN, count)?;
-            let mut arena = self.arena().borrow_mut();
-            for slab in arena.reserve.clone() {
-                arena.admit_slab(slab, self.domains[TOKEN.0].capacity);
-            }
+            self.arena()
+                .borrow_mut()
+                .admit_all_reserved(self.domains[TOKEN.0].capacity);
             Ok(())
         }
 
         fn history_slabs(&self) -> Ref<'_, SlabTensor> {
             Ref::map(self.backing.borrow(), |backing| {
-                &backing.history[TOKEN.0].slabs
+                &backing.history.slabs()[TOKEN.0].slabs
             })
+        }
+    }
+
+    /// The pool's return of `returned` of the `charged` bytes the device
+    /// held, as `Pool::return_freed` documents it: a block it emptied stays
+    /// charged until the copies out of it complete, then is released from
+    /// their completion off this thread. `complete` reads back what moved,
+    /// the device work production completes by reading; the tally reaches
+    /// `charged - returned` within the pool's own test's deadline
+    /// (`a_vacate_enqueues_its_moves_beside_work_in_flight_and_releases_the_block_behind_them`).
+    fn returns_once_moved(device: &OwnDevice, charged: u64, returned: u64, complete: impl FnOnce()) {
+        complete();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while device.tally.held() != charged - returned {
+            assert!(std::time::Instant::now() < deadline, "the emptied block is released once the copies out of it complete");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -3443,9 +3574,9 @@ mod tests {
         )
     }
 
-    fn cpu_device() -> Rc<Device> {
-        let catalog = seismic::Devices::discover(&[]).expect("devices are discovered");
-        Rc::new(catalog.open_backend(BackendName::Cpu).expect("the CPU backend opens"))
+
+    fn cpu_device() -> OwnDevice {
+        OwnDevice::cpu()
     }
 
     fn bank_view(store: &StateStore, bank: usize) -> Tensor {
@@ -3469,6 +3600,62 @@ mod tests {
             1,
         )
         .unwrap()
+    }
+
+    /// A bank of more than a slab's target holds one bank per slab: the
+    /// store commits the seed's slab and the slab of the writable bank a
+    /// sequence's first step writes, so that step grows nothing.
+    #[test]
+    fn a_first_step_grows_no_bank_slab() {
+        let (store, _bindings) = OwnDevice::cpu_of(WIDE_BANK_BYTES)
+            .store(
+                64,
+                64,
+                vec![],
+                vec![ComponentSpec { shape: vec![20 * 1024 * 1024], dtype: DType::F32 }],
+                BankCapacity { active: 2, in_flight: 1, retained: 0 },
+            )
+            .unwrap();
+        assert_eq!(store.bank_slab_banks(), 1);
+        assert_eq!(store.available_banks(), BankCapacity { active: 2, in_flight: 1, retained: 0 }.startup_banks().unwrap() - 1);
+        assert_eq!(store.growth_claim(&[], &[], 1).unwrap().minimum_bytes, 0);
+    }
+
+    /// The bytes of a bank of 20 Mi F32 words, more than a slab's target:
+    /// one bank a slab, and a granule.
+    const WIDE_BANK_BYTES: u64 = 20 * 1024 * 1024 * 4;
+
+    /// A growth claims the bytes of each slab it adds, the slab layout's
+    /// own figure, never a sum of its own: a slab holds them of the one
+    /// granule of the store's pool it takes, and a pool with no free
+    /// granule grows by a block for it.
+    #[test]
+    fn a_slab_growth_claims_the_granules_of_its_slabs() {
+        let device = OwnDevice::cpu_of(WIDE_BANK_BYTES);
+        let (store, mut bindings) = device
+            .store(
+                64,
+                64,
+                vec![],
+                vec![ComponentSpec { shape: vec![20 * 1024 * 1024], dtype: DType::F32 }],
+                BankCapacity { active: 2, in_flight: 1, retained: 0 },
+            )
+            .unwrap();
+        let slab_bytes = store
+            .backing
+            .borrow()
+            .recurrent
+            .as_ref()
+            .expect("a store of components holds bank slabs")
+            .slabs()
+            .slab_bytes();
+        assert!(slab_bytes <= device.pool.granule());
+        // Two banks are wanted, one is committed past the seed: one slab,
+        // which holds a whole granule.
+        assert_eq!(store.growth_claim(&[], &[], 2).unwrap().minimum_bytes, device.pool.granule());
+        let held = device.tally.held();
+        bindings.provision(&[], 2).unwrap();
+        assert_eq!(device.tally.held(), held + device.pool.block_bytes());
     }
 
     #[test]
@@ -3571,8 +3758,11 @@ mod tests {
         assert_eq!(history, vec![(0, 8), (8, 8), (16, 8), (24, 6)]);
     }
 
+    /// A shrink keeping no room releases no slab that holds a referenced row
+    /// or a claimed bank, however sparse: no row or bank moves, and nothing
+    /// is freed.
     #[test]
-    fn idle_shrink_does_not_compact_occupied_history_or_bank_slabs() {
+    fn a_shrink_releases_no_occupied_history_or_bank_slab() {
         let device = cpu_device();
         let mut store = token_store(
             device.clone(),
@@ -3593,8 +3783,8 @@ mod tests {
         store.add_admitted_history_slabs(1).unwrap();
         store.add_bank_slabs(1).unwrap();
         let rows = store.history_slab_rows(TOKEN);
-        let _low = claim_rows(&store.arena(), 0, 1);
-        let high = claim_rows(&store.arena(), rows, 1);
+        let _low = claim_rows(store.arena(), 0, 1);
+        let high = claim_rows(store.arena(), rows, 1);
         let mut claims = (0..4)
             .map(|_| Some(store.banks.acquire().unwrap()))
             .collect::<Vec<_>>();
@@ -3602,36 +3792,28 @@ mod tests {
         drop(claims[1].take());
         let bank = claims[3].as_ref().unwrap();
         let before = (
-            device.device_ledger().charged,
+            device.tally.held(),
             committed_extent(&store),
             high.ranges(),
             bank.index(),
-            store.bank_placement_generation(),
-            store.compactions(),
         );
-        assert_eq!(
-            store
-                .shrink_with(ShrinkPolicy::Idle, |_, _| -> Result<(), Error> {
-                    panic!("idle shrink must not copy occupied slabs")
-                })
-                .unwrap(),
-            0
-        );
+        assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 0);
         assert_eq!(
             (
-                device.device_ledger().charged,
+                device.tally.held(),
                 committed_extent(&store),
                 high.ranges(),
                 bank.index(),
-                store.bank_placement_generation(),
-                store.compactions(),
             ),
             before
         );
     }
 
+    /// A shrink keeps the room the next steps claim and no spare beyond it:
+    /// the lowest empty slab while a next step's page needs it, none once
+    /// no step does.
     #[test]
-    fn idle_shrink_keeps_one_empty_history_slab() {
+    fn a_shrink_keeps_only_the_next_steps_room() {
         let device = cpu_device();
         let mut store = token_store(
             device.clone(),
@@ -3647,57 +3829,48 @@ mod tests {
         )
         .unwrap();
         store.add_admitted_history_slabs(2).unwrap();
-        let occupied = claim_rows(&store.arena(), 0, 1);
-        let before = device.device_ledger().charged;
-        assert!(
-            store
-                .shrink_with(ShrinkPolicy::Idle, |_, _| -> Result<(), Error> {
-                    panic!("idle shrink must not copy")
-                })
-                .unwrap()
-                > 0
-        );
-        assert_eq!(
-            store
-                .history_slabs()
-                .slabs()
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-        assert!(device.device_ledger().charged < before);
+        let granule = device.pool.granule();
+        let occupied = claim_rows(store.arena(), 0, 1);
+        let before = device.tally.held();
+        assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 2 * granule);
+        assert_eq!(store.history_slabs().backed(), vec![0]);
+        assert_eq!(device.pool.return_freed_sync(2 * granule).unwrap(), 2 * device.pool.block_bytes());
+        assert!(device.tally.held() < before);
         drop(occupied);
-        store.shrink(ShrinkPolicy::Idle).unwrap();
-        assert_eq!(
-            store
-                .history_slabs()
-                .slabs()
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>(),
-            vec![0]
-        );
-        assert_eq!(store.compactions(), Compactions::default());
+        let next = NextSteps {
+            rows: vec![RowDemand { domain: TOKEN, rows: 1 }],
+            banks: 0,
+        };
+        assert_eq!(store.shrink(&next).unwrap(), 0, "the next step's page is not surplus");
+        assert_eq!(store.history_slabs().backed(), vec![0]);
+        assert_eq!(store.shrink(&NextSteps::default()).unwrap(), granule);
+        assert!(store.history_slabs().backed().is_empty());
     }
 
     #[test]
-    fn cpu_reclaim_compacts_partial_final_history_and_bank_slabs() {
-        let device = cpu_device();
-        reclaim_compacts_partial_final_history_and_bank_slabs_on(device);
+    fn cpu_sparse_final_history_and_bank_slabs_stay_and_their_block_returns() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = OwnDevice::open_in_blocks(&catalog, BackendName::Cpu, TEST_GRANULE, 2).unwrap();
+        sparse_final_history_and_bank_slabs_stay_and_their_block_returns_on(device);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn metal_reclaim_compacts_partial_final_history_and_bank_slabs() {
-        let device = Rc::new(
-            seismic::Devices::discover(&[])
-                .unwrap()
-                .open_backend(BackendName::Metal)
-                .unwrap(),
-        );
-        reclaim_compacts_partial_final_history_and_bank_slabs_on(device);
+    fn metal_sparse_final_history_and_bank_slabs_stay_and_their_block_returns() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = OwnDevice::open_in_blocks(&catalog, BackendName::Metal, TEST_GRANULE, 2).unwrap();
+        sparse_final_history_and_bank_slabs_stay_and_their_block_returns_on(device);
     }
 
-    fn reclaim_compacts_partial_final_history_and_bank_slabs_on(device: Rc<Device>) {
+    /// A partial final history slab and a final bank slab, each holding
+    /// one referenced row or claimed bank, stay where they are: the shrink
+    /// releases only the empty slab between, moving nothing. The pool then
+    /// returns what it freed, a whole block, emptying the emptiest block
+    /// into free granules it already holds where no block is empty
+    /// (`Pool::return_freed`): with no new charge, every row and bank at
+    /// its address, and its bytes intact. Five slabs fill three blocks of
+    /// two granules; four live slabs leave one block to return.
+    fn sparse_final_history_and_bank_slabs_stay_and_their_block_returns_on(device: OwnDevice) {
         let mut store = token_store(
             device.clone(),
             5000,
@@ -3714,17 +3887,17 @@ mod tests {
             },
         )
         .unwrap();
-        store.add_admitted_history_slabs(1).unwrap();
+        store.add_admitted_history_slabs(2).unwrap();
         store.add_bank_slabs(1).unwrap();
         let rows = store.history_slab_rows(TOKEN);
-        assert!(rows < 5000);
+        assert!(2 * rows < 5000 && 3 * rows > 5000, "slab 2 is partial and final");
         assert_eq!(store.bank_slab_banks(), 4);
-        let _low = claim_rows(&store.arena(), 0, 2);
-        let high = claim_rows(&store.arena(), rows, 1);
+        let _low = claim_rows(store.arena(), 0, 2);
+        let high = claim_rows(store.arena(), 2 * rows, 1);
         let history_value = vec![29u8; 4096 * 4];
         store
             .history_slabs()
-            .region_rows(0, rows as u64, 1)
+            .region_rows(0, (2 * rows) as u64, 1)
             .unwrap()
             .write_from_host(&history_value)
             .unwrap();
@@ -3734,53 +3907,40 @@ mod tests {
         drop(claims[0].take());
         drop(claims[1].take());
         let bank = claims[3].as_ref().unwrap();
+        assert_eq!(bank.index(), 4, "the final bank slab's");
         let bank_value = vec![31u8; 16 * 1024 * 1024];
         write_bank(&store, bank.index(), &bank_value);
-        let before = device.device_ledger().charged;
-        assert!(store.shrink(ShrinkPolicy::Reclaim).unwrap() > 0);
-        assert_eq!(committed_extent(&store), (rows, 4));
-        assert!(high.ranges()[0].0 < rows);
-        assert!(bank.index() < 4);
+        let (extent, ranges, slot) = (committed_extent(&store), high.ranges(), bank.index());
+        let charged = device.tally.held();
+        device.tally.bound(charged);
+        let freed = store.shrink(&NextSteps::default()).unwrap();
+        assert_eq!(freed, device.pool.granule(), "the empty middle history slab");
+        assert_eq!(store.history_slabs().backed(), vec![0, 2]);
+        let returned = device.pool.return_freed_sync(freed).unwrap();
+        device.tally.bound(u64::MAX);
+        assert_eq!(returned, device.pool.block_bytes());
+        assert_eq!(device.tally.held(), charged - returned);
+        assert_eq!((committed_extent(&store), high.ranges(), bank.index()), (extent, ranges, slot));
         assert_eq!(
             store
                 .history_slabs()
-                .region_rows(0, high.ranges()[0].0 as u64, 1)
+                .region_rows(0, (2 * rows) as u64, 1)
                 .unwrap()
                 .read_to_host()
                 .unwrap(),
             history_value
         );
         assert_eq!(bank_bytes(&store, bank.index()), bank_value);
-        assert_eq!(store.compactions().history_rows, 1);
-        assert_eq!(store.compactions().banks, 1);
-        assert!(device.device_ledger().charged < before);
     }
 
-    /// Reclaim moves whole occupied pages to free pages of kept slabs at the
-    /// same offsets, so a history keeps its page structure.
+    /// A sparse history slab between full ones stays, its row at its
+    /// address; the empty slab the shrink releases frees a granule, and the
+    /// pool returns a whole block of what it holds without a new charge,
+    /// copying the sparse slab's granule where its block has no empty one.
     #[test]
-    fn reclaim_moves_whole_pages_at_their_offsets() {
-        let arena = Rc::new(RefCell::new(Arena::new(0, 4, 2)));
-        for index in 0..3 {
-            arena.borrow_mut().back_admitted(index, 12);
-        }
-        let _full = claim_rows(&arena, 0, 4);
-        // Row 5: the second row of page [4, 6).
-        let sparse = claim_rows(&arena, 5, 1);
-        let _high = claim_rows(&arena, 8, 2);
-        let (planned, moves) = arena
-            .borrow()
-            .compact_into_slabs(12, &BTreeSet::from([0, 2]));
-        // Page [4, 6) moves to the free page [10, 12) at the same offset.
-        assert_eq!(moves, vec![(5, 11, 1)]);
-        assert_eq!(planned.referenced, 7);
-        assert!(!planned.backed.contains(&1));
-        assert_eq!(planned.entries[&sparse.id].ranges, vec![(11, 1)]);
-    }
-
-    #[test]
-    fn reclaim_frees_the_sparsest_history_slab_without_new_charge() {
-        let device = cpu_device();
+    fn a_sparse_history_slab_returns_its_block_through_the_pool_without_new_charge() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = OwnDevice::open_in_blocks(&catalog, BackendName::Cpu, TEST_GRANULE, 2).unwrap();
         let mut store = token_store(
             device.clone(),
             8192,
@@ -3794,33 +3954,33 @@ mod tests {
             },
         )
         .unwrap();
-        store.add_admitted_history_slabs(2).unwrap();
+        store.add_admitted_history_slabs(3).unwrap();
         let rows = store.history_slab_rows(TOKEN);
-        let page = store.history_page_rows(TOKEN);
-        let _low = claim_rows(&store.arena(), 0, rows);
-        let sparse = claim_rows(&store.arena(), rows, 1);
-        // The high slab's last page is free: the sparse page moves there.
-        let _high = claim_rows(&store.arena(), 2 * rows, rows - page);
-        let moved = 3 * rows - page;
+        assert!(4 * rows <= 8192);
+        let _low = claim_rows(store.arena(), 0, rows);
+        let sparse = claim_rows(store.arena(), 2 * rows + 1, 1);
         let value = vec![43u8; 4096 * 4];
         store
             .history_slabs()
-            .region_rows(0, rows as u64, 1)
+            .region_rows(0, (2 * rows + 1) as u64, 1)
             .unwrap()
             .write_from_host(&value)
             .unwrap();
-        let slab_bytes = store.history_slabs().slab_bytes();
-        let charged = device.device_ledger().charged;
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(charged)).unwrap();
-        assert_eq!(store.shrink(ShrinkPolicy::Reclaim).unwrap(), slab_bytes);
-        device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
-        assert_eq!(store.compactions().history_rows, 1);
-        assert_eq!(sparse.ranges(), vec![(moved, 1)]);
-        assert!(store.history_slabs().slab(1).is_none());
+        let charged = device.tally.held();
+        device.tally.bound(charged);
+        // Two empty slabs free two granules: one block's worth.
+        let freed = store.shrink(&NextSteps::default()).unwrap();
+        assert_eq!(freed, 2 * device.pool.granule());
+        assert_eq!(store.history_slabs().backed(), vec![0, 2]);
+        let returned = device.pool.return_freed_sync(freed).unwrap();
+        device.tally.bound(u64::MAX);
+        assert_eq!(returned, device.pool.block_bytes());
+        assert_eq!(device.tally.held(), charged - returned);
+        assert_eq!(sparse.ranges(), vec![(2 * rows + 1, 1)]);
         assert_eq!(
             store
                 .history_slabs()
-                .region_rows(0, moved as u64, 1)
+                .region_rows(0, (2 * rows + 1) as u64, 1)
                 .unwrap()
                 .read_to_host()
                 .unwrap(),
@@ -3828,14 +3988,18 @@ mod tests {
         );
     }
 
+    /// A pool whose granule is no whole number of host pages holds each
+    /// block, and its absent granule, at the backend's rounding of it: the
+    /// store's charge is its blocks at what each is charged, and its tables
+    /// beside them.
     #[test]
-    fn failed_store_copy_preserves_published_history_and_charge() {
-        let device = cpu_device();
-        let mut store = token_store(
+    fn a_store_in_blocks_the_backend_rounds_holds_them_at_their_charge() {
+        let device = OwnDevice::cpu_of(TEST_GRANULE + 256);
+        let store = token_store(
             device.clone(),
-            8192,
-            8192,
-            vec![dense_component(4096)],
+            4096,
+            4096,
+            vec![dense_component(4)],
             vec![],
             BankCapacity {
                 active: 1,
@@ -3844,31 +4008,16 @@ mod tests {
             },
         )
         .unwrap();
-        store.add_admitted_history_slabs(2).unwrap();
-        let rows = store.history_slab_rows(TOKEN);
-        let page = store.history_page_rows(TOKEN);
-        let _low = claim_rows(&store.arena(), 0, rows);
-        let sparse = claim_rows(&store.arena(), rows, 1);
-        // One whole page of the high slab stays free for the sparse page.
-        let _high = claim_rows(&store.arena(), 2 * rows, rows - page);
-        let before_charge = device.device_ledger().charged;
-        let before_ranges = sparse.ranges();
-        let before_stats = store.compactions();
-        let failure = store.shrink_with(ShrinkPolicy::Reclaim, |_, plan| {
-            assert_eq!(plan.rows(), 1);
-            Err(Error::Request("injected copy failure".into()))
-        });
-        assert!(
-            matches!(failure, Err(Error::Request(message)) if message == "injected copy failure")
-        );
-        assert_eq!(sparse.ranges(), before_ranges);
-        assert_eq!(store.compactions(), before_stats);
-        assert_eq!(device.device_ledger().charged, before_charge);
-        assert!(store.history_slabs().slab(1).is_some());
+        assert!(device.pool.held_bytes() > 2 * device.pool.block_bytes(), "the backend rounds the blocks up");
+        device.assert_holds(&store);
     }
 
+    /// A launch's binding of a history plane reads through its slab store's
+    /// address table, which stays valid as slabs are released: it holds no
+    /// slab. A view of a slab's rows holds the slab's granule, and so its
+    /// block, until the view drops; the pool returns the block then.
     #[test]
-    fn released_history_slab_stays_charged_while_a_view_pins_it() {
+    fn released_history_slab_stays_charged_while_a_view_of_its_rows_holds_it() {
         let device = cpu_device();
         let mut store = token_store(
             device.clone(),
@@ -3883,33 +4032,25 @@ mod tests {
             },
         )
         .unwrap();
-        let slab_bytes = store.history_slabs().slab_bytes();
+        let block = device.pool.block_bytes();
         let binding = store.history_planes().unwrap()[0].buffer.clone();
-        let charged = device.device_ledger().charged;
-        assert!(store.shrink(ShrinkPolicy::Reclaim).is_err());
-        assert!(store.history_slabs().slab(0).is_some());
-        assert_eq!(device.device_ledger().charged, charged);
-        drop(binding);
         let pinned = store.history_slabs().region_rows(0, 0, 1).unwrap();
-        assert_eq!(store.shrink(ShrinkPolicy::Reclaim).unwrap(), 0);
+        device.assert_holds(&store);
+        let charged = device.tally.held();
+        // The slab is released, its granule freed once the view drops.
+        assert_eq!(store.shrink(&NextSteps::default()).unwrap(), device.pool.granule());
+        assert_eq!(device.pool.return_freed_sync(device.pool.granule()).unwrap(), 0);
         assert_eq!(committed_extent(&store).0, 0);
-        assert_eq!(device.device_ledger().charged, charged);
-        assert_eq!(store.external_pinned_bytes().unwrap(), slab_bytes);
-        assert_eq!(
-            store.holding_census(&[], &[], &[]).unwrap().total()
-                + store.external_pinned_bytes().unwrap(),
-            device.device_ledger().charged
-        );
+        assert!(store.history_slabs().backed().is_empty());
+        assert_eq!(device.tally.held(), charged);
+        // The pool holds the viewed slab's block beside its absent granule.
+        assert_eq!(device.pool.held_bytes(), 2 * block);
+        drop(binding);
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), 0);
         drop(pinned);
-        assert_eq!(store.external_pinned_bytes().unwrap(), 0);
-        assert_eq!(
-            device.device_ledger().charged,
-            charged - slab_bytes
-        );
-        assert_eq!(
-            store.holding_census(&[], &[], &[]).unwrap().total(),
-            device.device_ledger().charged
-        );
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), block, "the granule owed behind the view returns once it drops");
+        assert_eq!(device.tally.held(), charged - block);
+        device.assert_holds(&store);
     }
 
     #[test]
@@ -3935,15 +4076,6 @@ mod tests {
         let mut five = path.clone();
         drop(five.split_off(5));
         assert_eq!(arena.borrow().referenced, 12);
-        // Pricing is by set: the path alone owns rows 8..12; the path and
-        // the 8-row branch own 5..12; all three own everything.
-        assert_eq!(arena.borrow().exclusive_rows(&[(0, 12)]), 4);
-        assert_eq!(arena.borrow().exclusive_rows(&[(0, 12), (0, 8)]), 7);
-        assert_eq!(
-            arena.borrow().exclusive_rows(&[(0, 12), (0, 8), (0, 5)]),
-            12
-        );
-        assert_eq!(arena.borrow().exclusive_rows(&[(0, 5)]), 0);
         drop(path);
         assert_eq!(arena.borrow().referenced, 8);
         assert_eq!(arena.borrow().free, vec![(8, 24)]);
@@ -4256,7 +4388,7 @@ mod tests {
         assert_eq!(original, ZERO_SEED_BANK);
         let checkpoint = state.checkpoint();
 
-        let advance = OwnedStateAdvance::begin_speculative(state, 3, 1)
+        let advance = OwnedStateAdvance::begin_rows(state, 1, 2, 0)
             .ok()
             .unwrap();
         assert_eq!(advance.bindings().previous_bank, original);
@@ -4268,7 +4400,7 @@ mod tests {
         assert_eq!(state.bank_index(), original);
         assert_eq!(store.occupied_rows(TOKEN), 0);
 
-        let advance = OwnedStateAdvance::begin_speculative(state, 3, 1)
+        let advance = OwnedStateAdvance::begin_rows(state, 1, 2, 0)
             .ok()
             .unwrap();
         let successor = advance.bindings().following_bank;
@@ -4305,8 +4437,8 @@ mod tests {
     }
 
     /// Shared system prompt, two divergent requests and retained checkpoints
-    /// on one path: every holder sees the same physical prefix rows, the
-    /// store holds them once, and pricing a set charges them once.
+    /// on one path: every holder sees the same physical prefix rows, and the
+    /// store holds them once, until their last holder drops.
     #[test]
     fn shared_prefix_is_the_same_rows_and_is_charged_once() {
         let device = cpu_device();
@@ -4355,77 +4487,17 @@ mod tests {
             assert_eq!(branch.history_ranges(TOKEN).len(), 2);
         }
         assert_eq!(store.occupied_rows(TOKEN), page + 8 + 6 + 3);
-        let census = store
-            .holding_census(
-                &[Holder::State(&a), Holder::State(&b), Holder::State(&c)],
-                &[Holder::Checkpoint(&system), Holder::Checkpoint(&a_turn)],
-                &[],
-            )
-            .unwrap();
-        assert_eq!(census.retained, bank);
-        assert_eq!(census.live, (page as u64 + 8 + 6 + 3) * row + 3 * bank);
-        assert_eq!(census.total(), store.committed_bytes());
-        assert_eq!(census.total(), device.device_ledger().charged);
-        let submitted = store
-            .holding_census(
-                &[Holder::State(&b), Holder::State(&c)],
-                &[Holder::Checkpoint(&system), Holder::Checkpoint(&a_turn)],
-                &[Holder::State(&a)],
-            )
-            .unwrap();
-        assert_eq!(submitted.in_flight, (page as u64 + 8) * row + bank);
-        assert_eq!(submitted.live, (6 + 3) * row + 2 * bank);
-        assert_eq!(submitted.retained, bank);
-        assert_eq!(submitted.total(), store.committed_bytes());
-        assert!(
-            store
-                .holding_census(
-                    &[Holder::State(&a), Holder::State(&b)],
-                    &[Holder::Checkpoint(&system), Holder::Checkpoint(&a_turn)],
-                    &[],
-                )
-                .is_err()
-        );
-        // Alone, each live request owns only its private tail and its bank.
-        assert_eq!(
-            store.exclusive_bytes(&[Holder::State(&b)]).unwrap(),
-            6 * row + bank
-        );
-        // The retained set (system prompt + A's turn) owns the prefix only
-        // once every live request is gone, and A's tail and bank once A is.
-        let retained = [Holder::Checkpoint(&system), Holder::Checkpoint(&a_turn)];
-        assert_eq!(store.exclusive_bytes(&retained).unwrap(), bank);
+        // A, B and C each hold a bank of their own; the system prompt holds
+        // the prompt's, and A's turn shares A's.
+        assert_eq!(store.referenced_bytes(), (page as u64 + 8 + 6 + 3) * row + 4 * bank);
+        device.assert_holds(&store);
         drop(a);
-        let after_a = store
-            .holding_census(
-                &[Holder::State(&b), Holder::State(&c)],
-                &[Holder::Checkpoint(&system), Holder::Checkpoint(&a_turn)],
-                &[],
-            )
-            .unwrap();
-        assert_eq!(after_a.retained, 8 * row + 2 * bank);
-        assert_eq!(after_a.total(), store.committed_bytes());
-        assert_eq!(
-            store.exclusive_bytes(&retained).unwrap(),
-            8 * row + 2 * bank
-        );
+        assert_eq!(store.referenced_bytes(), (page as u64 + 8 + 6 + 3) * row + 4 * bank, "A's turn keeps A's rows and bank");
         drop((b, c));
-        assert_eq!(
-            store.exclusive_bytes(&retained).unwrap(),
-            (page as u64 + 8) * row + 2 * bank
-        );
-        // Repeated holders count once.
-        let repeated = [
-            Holder::Checkpoint(&system),
-            Holder::Checkpoint(&system),
-            Holder::Checkpoint(&a_turn),
-        ];
-        assert_eq!(
-            store.exclusive_bytes(&repeated).unwrap(),
-            (page as u64 + 8) * row + 2 * bank
-        );
+        assert_eq!(store.referenced_bytes(), (page as u64 + 8) * row + 2 * bank);
         drop((system, a_turn));
         assert_eq!(store.occupied_rows(TOKEN), 0);
+        assert_eq!(store.referenced_bytes(), 0);
     }
 
     /// A history that fills its page continues in the page at its end; a
@@ -4569,7 +4641,7 @@ mod tests {
             .unwrap();
         let left = OwnedStateAdvance::begin(left, 2).ok().unwrap();
         let right = OwnedStateAdvance::begin(right, 1).ok().unwrap();
-        let parent = OwnedStateAdvance::begin_speculative(parent, 3, 1)
+        let parent = OwnedStateAdvance::begin_rows(parent, 1, 2, 0)
             .ok()
             .unwrap();
         let successors = [&left, &right, &parent].map(|advance| advance.bindings().following_bank);
@@ -4660,7 +4732,7 @@ mod tests {
 
     /// A store of 1,024 rows (four 256-row pages) of one dense row for a
     /// 1,024-row context, every page backed.
-    fn paged_store(device: Rc<Device>) -> Rc<StateStore> {
+    fn paged_store(device: OwnDevice) -> Rc<StateStore> {
         let mut store = token_store(
             device,
             1024,
@@ -4741,7 +4813,7 @@ mod tests {
                     )
                     .unwrap();
                 // The chain backed every chunk's slab up front.
-                assert_eq!(store.arena().borrow().backed, BTreeSet::from([0, 1]));
+                assert_eq!(store.arena().borrow().backed_slabs(), BTreeSet::from([0, 1]));
                 let first = OwnedStateAdvance::begin(state, CHUNK).ok().unwrap();
                 // A successor dropped unattached never ran: the slab it
                 // admitted returns to reserve.
@@ -4936,7 +5008,7 @@ mod tests {
         let mut inner = arena.borrow_mut();
         while inner.claimable(end) < rows {
             let Some(slab) =
-                (0..capacity.div_ceil(inner.slab_rows)).find(|slab| !inner.backed.contains(slab))
+                (0..capacity.div_ceil(inner.slab_rows)).find(|&slab| !inner.is_backed(slab))
             else {
                 return;
             };
@@ -4952,7 +5024,7 @@ mod tests {
     /// spans before) stay within the limit too.
     #[test]
     fn long_prompts_stay_within_the_span_limit_at_the_incident_geometry() {
-        let geometry = history_geometry(28_672, 65_792, 0).unwrap();
+        let geometry = history_geometry(28_672, 65_792, 0, TEST_GRANULE).unwrap();
         assert!(geometry.span_limit <= MAX_HISTORY_SPANS);
         for concurrent in [1usize, 2, 4, 8] {
             let capacity = (65_792 * concurrent).next_multiple_of(geometry.page_rows);
@@ -5005,9 +5077,8 @@ mod tests {
     /// chunks of up to a sixteenth of the row limit, advance speculatively
     /// and roll back a random suffix, fork from checkpoints with both
     /// branches continuing (relocating a blocked last page), release a
-    /// window's front rows, finish, and are reclaimed (the sparsest slab
-    /// emptied into free pages of the others). After every operation every
-    /// history presents at most `ceil(rows / page) + 1` spans, within its
+    /// window's front rows, finish, and release their empty slabs. After
+    /// every operation every history presents at most `ceil(rows / page) + 1` spans, within its
     /// domain's span limit; and whenever the free pages hold a growth's page
     /// demand (the admission check), the claim succeeds without growth.
     #[test]
@@ -5027,7 +5098,11 @@ mod tests {
                 (262_144, 0),
                 (1_048_576, 1_024),
             ] {
-                let geometry = history_geometry(row_bytes, row_limit, appended).unwrap();
+                // The granule a store of this domain alone takes: its
+                // smallest slab, one page.
+                let pages = history_pages(row_limit, appended);
+                let granule = pages.page_bytes(row_bytes).unwrap();
+                let geometry = pages.in_granule(row_bytes, granule).unwrap();
                 assert!(geometry.span_limit <= MAX_HISTORY_SPANS);
                 let page = geometry.page_rows;
                 let slab = geometry.slab_rows;
@@ -5068,45 +5143,18 @@ mod tests {
                                 history.drop_front(random(rows));
                             }
                         }
-                        // Reclaim: empty the sparsest backed slab into free
-                        // pages of the others when they hold its pages.
+                        // Shrink: release every empty backed slab, as a
+                        // shrink keeping no room does; no row moves.
                         6 => {
-                            let planned = {
-                                let inner = arena.borrow();
-                                let occupied = |index: usize| {
-                                    inner
-                                        .runs
-                                        .iter()
-                                        .flat_map(|(&start, run)| {
-                                            start / page..=(start + run.count - 1) / page
-                                        })
-                                        .filter(|&page_index| page_index * page / slab == index)
-                                        .collect::<BTreeSet<_>>()
-                                        .len()
-                                };
-                                inner
-                                    .backed
-                                    .iter()
-                                    .copied()
-                                    .min_by_key(|&index| (occupied(index), index))
-                                    .and_then(|victim| {
-                                        let keep = inner
-                                            .backed
-                                            .iter()
-                                            .copied()
-                                            .filter(|&index| index != victim)
-                                            .collect::<BTreeSet<_>>();
-                                        let room = inner
-                                            .free_pages()
-                                            .into_iter()
-                                            .filter(|free| keep.contains(&(free / slab)))
-                                            .count();
-                                        (room >= occupied(victim))
-                                            .then(|| inner.compact_into_slabs(capacity, &keep).0)
-                                    })
-                            };
-                            if let Some(planned) = planned {
-                                *arena.borrow_mut() = planned;
+                            let mut inner = arena.borrow_mut();
+                            let empty = inner
+                                .slabs
+                                .keys()
+                                .copied()
+                                .filter(|&index| inner.empty_slab(index))
+                                .collect::<Vec<_>>();
+                            for index in empty {
+                                inner.unback_empty_slab(index);
                             }
                         }
                         // Grow, possibly speculatively with a rolled-back
@@ -5340,7 +5388,7 @@ mod tests {
                 }
             }
             // Worst case for thrash: the engine idles between every batch.
-            bindings.shrink(ShrinkPolicy::Idle).unwrap();
+            bindings.shrink(&NextSteps::default()).unwrap();
             let mut ranges = slots
                 .iter()
                 .flatten()
@@ -5364,7 +5412,7 @@ mod tests {
             verify(request);
         }
         drop(slots);
-        bindings.shrink(ShrinkPolicy::Idle).unwrap();
+        bindings.shrink(&NextSteps::default()).unwrap();
         Interleaved {
             segments: max_segments,
             span_limit: store.span_limit(TOKEN),
@@ -5377,8 +5425,10 @@ mod tests {
     }
 
     /// The backing commits rows and banks with demand, keeps every row's
-    /// contents across growth, and returns bytes to the device ledger when
-    /// a slab is unreferenced; a launch's captured binding pins placement.
+    /// contents across growth, and returns its blocks to the device when a
+    /// slab is unreferenced. A launch's captured binding reads through the
+    /// slab store's address table, which stays valid as slabs are added and
+    /// released: it pins no placement.
     #[test]
     fn backing_grows_and_shrinks_and_returns_device_memory() {
         let device = cpu_device();
@@ -5398,7 +5448,7 @@ mod tests {
             },
         )
         .unwrap();
-        let charged = || device.device_ledger().charged;
+        let charged = || device.tally.held();
         let base = charged();
         assert_eq!(
             committed_extent(&store),
@@ -5413,19 +5463,6 @@ mod tests {
             .unwrap();
         let rows = committed_extent(&store).0;
         assert_eq!(rows, store.history_slab_rows(TOKEN));
-        // A launch's captured binding pins slab placement: growth fails
-        // rather than doing nothing, and the backing is unchanged.
-        assert!(matches!(
-            store.provision(
-                &[RowDemand {
-                    domain: TOKEN,
-                    rows: 5000,
-                }],
-                8,
-            ),
-            Err(Error::Tensor(seismic::TensorError::SlabLayout(_)))
-        ));
-        assert_eq!(committed_extent(&store).0, rows);
         let written = (0..1000u32)
             .flat_map(|row| (row as f32).to_le_bytes().repeat(4096))
             .collect::<Vec<_>>();
@@ -5446,9 +5483,7 @@ mod tests {
         let claim = store.growth_claim(&demand, &[], 8).unwrap();
         assert!(claim.preferred_bytes >= claim.minimum_bytes);
         assert!(claim.minimum_bytes > 0);
-        let previous_limit = device.device_ledger().bound;
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(charged() + claim.minimum_bytes - 1),
-        ).unwrap();
+        device.tally.bound(charged() + claim.minimum_bytes - 1);
         assert!(matches!(
             store.provision_with_growth(&demand, &[], 8, GrowthChoice::Minimum),
             Err(Error::Tensor(seismic::TensorError::Execution(
@@ -5457,10 +5492,10 @@ mod tests {
         ));
         assert_eq!(committed_extent(&store).0, rows);
         assert_eq!(state.history_ranges(TOKEN), [(0, 1000)]);
-        device.bound(seismic::Ledger::Own(device.device_store()), previous_limit).unwrap();
+        device.tally.bound(u64::MAX);
         store.provision(&demand, 8).unwrap();
         let (rows, banks) = committed_extent(&store);
-        assert!(rows >= 11000 && rows <= 16384, "committed {rows} rows");
+        assert!((11000..=16384).contains(&rows), "committed {rows} rows");
         assert!(banks >= 9, "committed {banks} banks");
         assert!(charged() > grown);
         let plane = store.history_planes().unwrap()[0].buffer.clone();
@@ -5473,19 +5508,23 @@ mod tests {
             written
         );
         assert_eq!(state.history_ranges(TOKEN), [(0, 1000)]);
-        // A launch binding must be released before placement changes.
         drop(plane);
         let before = charged();
-        let released = store.shrink(ShrinkPolicy::Reclaim).unwrap();
-        assert_eq!(released, before.saturating_sub(charged()));
+        let released = store.shrink(&NextSteps::default()).unwrap();
+        assert!(released > 0);
+        // Each released slab's granule was its block's one: every block
+        // returns whole.
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
+        assert_eq!(released, before - charged());
         assert!(committed_extent(&store).0 < rows);
         assert!(committed_extent(&store).0 >= 1000);
-        assert_eq!(store.external_pinned_bytes().unwrap(), 0);
+        assert_eq!(device.pool.return_freed_sync(0).unwrap(), 0);
         drop(state);
-        // Idle hysteresis keeps a small backing; reclaim releases it all.
-        store.shrink(ShrinkPolicy::Reclaim).unwrap();
+        // With no sequence left, no slab is kept.
+        let released = store.shrink(&NextSteps::default()).unwrap();
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
         assert_eq!(committed_extent(&store).0, 0);
-        store.release_idle().unwrap();
+        assert_eq!(store.shrink(&NextSteps::default()).unwrap(), 0, "an idle store holds nothing more to release");
         assert!(charged() < base);
     }
 
@@ -5515,17 +5554,17 @@ mod tests {
             .unwrap()
             .write_from_host(&encoded)
             .unwrap();
-        let baseline = device.device_ledger().charged;
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(baseline)).unwrap();
+        let baseline = device.tally.held();
+        device.tally.bound(baseline);
         assert!(matches!(
             store.add_history_slabs(TOKEN, 1),
             Err(Error::Tensor(seismic::TensorError::Execution(
                 seismic::ExecutionError::AllocationCapacity { .. }
             )))
         ));
-        device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
+        device.tally.bound(u64::MAX);
         assert_eq!(committed_extent(&store).0, store.history_slab_rows(TOKEN));
-        assert_eq!(device.device_ledger().charged, baseline);
+        assert_eq!(device.tally.held(), baseline);
         assert_eq!(
             store
                 .history_slabs()
@@ -5560,7 +5599,7 @@ mod tests {
             domain: TOKEN,
             rows: store.history_slab_rows(TOKEN) + 1,
         }];
-        let baseline = device.device_ledger().charged;
+        let baseline = device.tally.held();
         let committed = committed_extent(&store);
         let history_bytes = store.history_slabs().slab_bytes();
         let bank_bytes = store
@@ -5569,43 +5608,45 @@ mod tests {
             .recurrent
             .as_ref()
             .unwrap()
+            .slabs()
             .slab_bytes();
         assert_eq!(
             store.growth_claim(&demand, &[], 4).unwrap().minimum_bytes,
             history_bytes + bank_bytes
         );
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(baseline + history_bytes + bank_bytes - 1),
-        ).unwrap();
+        // Each slab grows the pool by a block: the history slab's is
+        // admitted, the bank slab's refused.
+        let block = device.pool.block_bytes();
+        device.tally.bound(baseline + 2 * block - 1);
         assert!(matches!(
             store.provision_with_growth(&demand, &[], 4, GrowthChoice::Minimum),
             Err(Error::Tensor(seismic::TensorError::Execution(
                 seismic::ExecutionError::AllocationCapacity { .. }
             )))
         ));
-        device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
+        device.tally.bound(u64::MAX);
         assert_eq!(committed_extent(&store), committed);
-        assert_eq!(device.device_ledger().charged, baseline);
-        assert_eq!(store.arena().borrow().backed, BTreeSet::from([0]));
+        assert_eq!(device.tally.held(), baseline);
+        assert_eq!(store.arena().borrow().backed_slabs(), BTreeSet::from([0]));
 
         store
             .provision_with_growth(&demand, &[], 4, GrowthChoice::Minimum)
             .unwrap();
-        assert_eq!(store.arena().borrow().backed, BTreeSet::from([0, 1]));
+        assert_eq!(store.arena().borrow().backed_slabs(), BTreeSet::from([0, 1]));
         assert_eq!(
             committed_extent(&store).1,
             committed.1 + store.bank_slab_banks()
         );
-        assert_eq!(
-            device.device_ledger().charged,
-            baseline + history_bytes + bank_bytes
-        );
+        assert_eq!(device.tally.held(), baseline + 2 * block);
     }
 
     /// Regression (chost 15:36): shrinking after every step released the
     /// successor banks the next step regrew, reallocating and copying the
-    /// bank arenas every other decode step. With hysteresis a request that
+    /// bank arenas every other decode step. A shrink keeps the room the
+    /// next step claims, its row and successor bank, so a request that
     /// decodes 300 steps beside a retained prompt checkpoint changes the
-    /// backing only while it grows, even when the store idles between steps.
+    /// backing only while it grows, even when the store shrinks between
+    /// steps.
     #[test]
     fn decode_never_alternates_growing_and_shrinking_the_backing() {
         let device = cpu_device();
@@ -5633,7 +5674,11 @@ mod tests {
             else {
                 panic!("full prefix must commit");
             };
-            bindings.shrink(ShrinkPolicy::Idle).unwrap();
+            let next = NextSteps {
+                rows: state.demands(1),
+                banks: 1,
+            };
+            bindings.shrink(&next).unwrap();
             state
         };
         let mut state = step(store.create().unwrap(), 500);
@@ -5650,10 +5695,10 @@ mod tests {
         }
     }
 
-    /// Reclaim releases surplus but not a live sequence's next step: one
+    /// A shrink releases surplus but not a live sequence's next step: one
     /// whose last page is full still advances a row without growing.
     #[test]
-    fn reclaim_keeps_room_for_a_live_sequences_next_step() {
+    fn a_shrink_keeps_room_for_a_live_sequences_next_step() {
         let device = cpu_device();
         let mut bindings = token_store(
             device,
@@ -5685,9 +5730,9 @@ mod tests {
             rows: live.demands(2),
             banks: 0,
         };
-        assert!(bindings.shrink_for(&next).unwrap() > 0, "the freed rows are surplus");
+        assert!(bindings.shrink(&next).unwrap() > 0, "the freed rows are surplus");
         let claim = bindings.growth_claim(&live.demands(2), &[], 0).unwrap();
-        assert_eq!(claim.minimum_bytes, 0, "the next steps' rows open pages Reclaim kept");
+        assert_eq!(claim.minimum_bytes, 0, "the next steps' rows open pages the shrink kept");
     }
 
     /// One step's chunks chained behind two slots are admitted together, as
@@ -5726,23 +5771,29 @@ mod tests {
         bindings
             .provision_with_growth(&demands, &queued, 0, GrowthChoice::Minimum)
             .unwrap();
-        assert_eq!(store.arena().borrow().reserve, BTreeSet::from([1]));
+        assert_eq!(
+            store.arena().borrow().reserved_slabs().collect::<BTreeSet<_>>(),
+            BTreeSet::from([1])
+        );
         let [first, second] = states.map(|state| {
             TentativeAdvance::Accepted(OwnedStateAdvance::begin(state, 256).ok().unwrap())
         });
         let mut chunks = TentativeAdvance::chained([(&first, 512), (&second, 512)]).unwrap();
-        assert!(store.arena().borrow().reserve.is_empty());
+        assert!(store.arena().borrow().reserved_slabs().next().is_none());
         drop(chunks.pop());
-        assert!(store.arena().borrow().reserve.is_empty());
+        assert!(store.arena().borrow().reserved_slabs().next().is_none());
         drop(chunks);
-        assert_eq!(store.arena().borrow().reserve, BTreeSet::from([1]));
+        assert_eq!(
+            store.arena().borrow().reserved_slabs().collect::<BTreeSet<_>>(),
+            BTreeSet::from([1])
+        );
     }
 
     /// A slab left in reserve when its queue was orphaned returns to
-    /// placement at a shrink, its pages the room Reclaim keeps: no further
-    /// slab stays charged beside it.
+    /// placement at a shrink, its pages the room the shrink keeps: no
+    /// further slab stays charged beside it.
     #[test]
-    fn reclaim_counts_a_reserved_slab_as_the_room_it_returns() {
+    fn a_shrink_counts_a_reserved_slab_as_the_room_it_returns() {
         let device = cpu_device();
         let mut bindings = token_store(
             device,
@@ -5773,16 +5824,16 @@ mod tests {
             rows: live.demands(1),
             banks: 0,
         };
-        bindings.shrink_for(&next).unwrap();
+        bindings.shrink(&next).unwrap();
         let arena = store.arena().borrow();
-        assert_eq!(arena.backed, BTreeSet::from([0, 1]));
-        assert!(arena.reserve.is_empty());
+        assert_eq!(arena.backed_slabs(), BTreeSet::from([0, 1]));
+        assert!(arena.reserved_slabs().next().is_none());
     }
 
-    /// Reclaim frees an empty interior history slab without moving a shared
+    /// A shrink frees an empty interior history slab without moving a shared
     /// prefix, and growth reuses the lowest vacant slab index.
     #[test]
-    fn reclaim_frees_empty_interior_slab_and_reuses_lowest_index() {
+    fn a_shrink_frees_an_empty_interior_slab_and_growth_reuses_the_lowest_index() {
         let device = cpu_device();
         let mut bindings = token_store(
             device.clone(),
@@ -5847,22 +5898,19 @@ mod tests {
         drop(large);
         let before = (
             committed_extent(&store).0,
-            device.device_ledger().charged,
+            device.tally.held(),
         );
         let occupied = store.occupied_rows(TOKEN);
         assert_eq!(occupied, 256 + 50 + 20);
-        // Reclaim copies only into space held by the store and succeeds when
-        // the device refuses all new allocations.
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(before.1)).unwrap();
-        let released = bindings.shrink(ShrinkPolicy::Reclaim).unwrap();
-        device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
+        // The shrink and the pool's return allocate nothing: they succeed
+        // when the device refuses every new allocation.
+        device.tally.bound(before.1);
+        let released = bindings.shrink(&NextSteps::default()).unwrap();
         assert!(released > 0);
+        assert_eq!(device.pool.return_freed_sync(released).unwrap(), released);
+        device.tally.bound(u64::MAX);
         assert!(committed_extent(&store).0 <= before.0);
-        assert!(device.device_ledger().charged < before.1);
-        assert_eq!(store.compactions(), Compactions::default());
-        assert_eq!(read(long.history_ranges(TOKEN)), expected(306));
-        assert_eq!(store.compactions().count, 0);
-        assert!(device.device_ledger().charged < before.1);
+        assert_eq!(device.tally.held(), before.1 - released);
         assert_eq!(store.occupied_rows(TOKEN), occupied);
         assert_eq!(long.history_ranges(TOKEN), long_ranges);
         assert_eq!(system.history_ranges(TOKEN), system_ranges);
@@ -5879,11 +5927,16 @@ mod tests {
         assert_eq!(claim.minimum_bytes, slab_bytes);
         assert_eq!(claim.preferred_bytes, slab_bytes);
         bindings.provision(&demand, 0).unwrap();
-        assert!(store.history_slabs().slab(0).is_some());
+        assert!(store.history_slabs().backed().contains(&0));
     }
 
+    /// On every backend, a shrink of a sparse history store releases its
+    /// empty slab and moves no row; the pool returns a whole block of its
+    /// two-granule blocks, emptying the emptiest into a free granule it
+    /// holds where none is empty, without a new charge, the sparse row
+    /// readable at its address.
     #[test]
-    fn reclaim_compacts_across_a_sparse_history_store() {
+    fn a_sparse_history_store_returns_a_block_without_moving_a_row_on_every_backend() {
         let catalog = seismic::Devices::discover(&[]).unwrap();
         for backend in [
             BackendName::Cpu,
@@ -5891,10 +5944,9 @@ mod tests {
             BackendName::Cuda,
             BackendName::Vulkan,
         ] {
-            let Ok(device) = catalog.open_backend(backend) else {
+            let Ok(device) = OwnDevice::open_in_blocks(&catalog, backend, TEST_GRANULE, 2) else {
                 continue;
             };
-            let device = Rc::new(device);
             let mut store = token_store(
                 device.clone(),
                 8192,
@@ -5910,8 +5962,8 @@ mod tests {
             .unwrap();
             let slab_rows = store.history_slab_rows(TOKEN);
             store.add_admitted_history_slabs(2).unwrap();
-            let _low = claim_rows(&store.arena(), 0, 1);
-            let high = claim_rows(&store.arena(), 2 * slab_rows + 1, 1);
+            let _low = claim_rows(store.arena(), 0, 1);
+            let high = claim_rows(store.arena(), 2 * slab_rows + 1, 1);
             let value = (19f32).to_le_bytes().repeat(4096);
             store
                 .history_slabs()
@@ -5919,29 +5971,36 @@ mod tests {
                 .unwrap()
                 .write_from_host(&value)
                 .unwrap();
-            let slab_bytes = store.history_slabs().slab_bytes();
-            let charged = device.device_ledger().charged;
-            device.bound(seismic::Ledger::Own(device.device_store()), Some(charged)).unwrap();
-            assert_eq!(store.shrink(ShrinkPolicy::Reclaim).unwrap(), 2 * slab_bytes);
-            device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
-            assert_eq!(committed_extent(&store).0, slab_rows);
-            assert_eq!(store.compactions().history_rows, 1);
-            let moved = high.ranges()[0].0;
-            assert!(moved < slab_rows);
-            assert_eq!(
-                store
-                    .history_slabs()
-                    .region_rows(0, moved as u64, 1)
-                    .unwrap()
-                    .read_to_host()
-                    .unwrap(),
-                value
-            );
+            let extent = committed_extent(&store);
+            let charged = device.tally.held();
+            device.tally.bound(charged);
+            let freed = store.shrink(&NextSteps::default()).unwrap();
+            assert_eq!(freed, device.pool.granule());
+            let returned = device.pool.return_freed(freed).unwrap();
+            device.tally.bound(u64::MAX);
+            assert_eq!(returned, device.pool.block_bytes());
+            assert_eq!(committed_extent(&store), extent);
+            assert_eq!(high.ranges(), vec![(2 * slab_rows + 1, 1)]);
+            returns_once_moved(&device, charged, returned, || {
+                assert_eq!(
+                    store
+                        .history_slabs()
+                        .region_rows(0, (2 * slab_rows + 1) as u64, 1)
+                        .unwrap()
+                        .read_to_host()
+                        .unwrap(),
+                    value
+                );
+            });
         }
     }
 
+    /// On every backend, claimed banks keep their slots while a shrink
+    /// releases the empty bank slab between them; the pool returns a whole
+    /// block of its two-granule blocks without a new charge, and every
+    /// claimed bank reads back its bytes.
     #[test]
-    fn reclaim_compacts_claimed_banks_before_releasing_slabs() {
+    fn claimed_banks_keep_their_slots_while_their_empty_slab_returns_on_every_backend() {
         let catalog = seismic::Devices::discover(&[]).unwrap();
         for backend in [
             BackendName::Cpu,
@@ -5949,10 +6008,9 @@ mod tests {
             BackendName::Cuda,
             BackendName::Vulkan,
         ] {
-            let Ok(device) = catalog.open_backend(backend) else {
+            let Ok(device) = OwnDevice::open_in_blocks(&catalog, backend, TEST_GRANULE, 2) else {
                 continue;
             };
-            let device = Rc::new(device);
             let mut bindings = token_store(
                 device.clone(),
                 64,
@@ -5976,11 +6034,14 @@ mod tests {
             )
             .unwrap();
             let store = Rc::clone(&bindings);
+            assert_eq!(store.bank_slab_banks(), 4);
             store.add_bank_slabs(2).unwrap();
             let mut claims = (0..9)
                 .map(|_| Some(store.banks.acquire().unwrap()))
                 .collect::<Vec<_>>();
-            let kept = [2usize, 5, 9];
+            // Bank 2 in the first slab, bank 9 in the last; the middle slab
+            // empties.
+            let kept = [2usize, 9];
             for &index in &kept {
                 for (plane_index, plane) in store.recurrent_arenas().iter().enumerate() {
                     let bytes = vec![
@@ -6003,42 +6064,42 @@ mod tests {
                 }
             }
             let placed = || kept.map(|index| claims[index - 1].as_ref().unwrap().index());
-            let holds = |slots: [usize; 3]| {
-                for (old, slot) in kept.into_iter().zip(slots) {
+            let holds = || {
+                for index in kept {
                     for (plane_index, plane) in store.recurrent_arenas().iter().enumerate() {
                         let bytes = plane
-                            .slice_leading(slot as u64, slot as u64 + 1)
+                            .slice_leading(index as u64, index as u64 + 1)
                             .unwrap()
                             .read_to_host()
                             .unwrap();
-                        assert_eq!(bytes, vec![old as u8 + plane_index as u8; bytes.len()]);
+                        assert_eq!(bytes, vec![index as u8 + plane_index as u8; bytes.len()]);
                     }
                 }
             };
-            let charged = device.device_ledger().charged;
-            // Bank 9 lies beyond the four kept banks; lower banks are free.
-            let generation = store.bank_placement_generation();
-            // Compaction and release use only already held storage.
-            device.bound(seismic::Ledger::Own(device.device_store()), Some(charged)).unwrap();
-            let released = bindings.shrink(ShrinkPolicy::Reclaim).unwrap();
-            device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
-            assert!(released > 0);
-            assert_eq!(committed_extent(&store).1, 4);
-            let after = placed();
-            assert!(after.iter().all(|&slot| slot < 4));
-            assert!(store.bank_placement_generation() > generation);
-            assert_eq!(store.compactions().banks, 2);
-            holds(after);
-            assert_eq!(bindings.shrink(ShrinkPolicy::Reclaim).unwrap(), 0);
-            assert_eq!(store.compactions().count, 1);
-            assert_eq!(placed(), after);
-            holds(after);
-            assert!(device.device_ledger().charged < charged);
+            assert_eq!(placed(), kept);
+            let extent = committed_extent(&store);
+            let charged = device.tally.held();
+            let available = store.available_banks();
+            device.tally.bound(charged);
+            let freed = bindings.shrink(&NextSteps::default()).unwrap();
+            assert_eq!(freed, device.pool.granule());
+            let returned = device.pool.return_freed(freed).unwrap();
+            device.tally.bound(u64::MAX);
+            assert_eq!(returned, device.pool.block_bytes());
+            assert_eq!(committed_extent(&store), extent);
+            assert_eq!(store.available_banks(), available - 4, "the released slab's banks left the free slots");
+            assert_eq!(placed(), kept);
+            returns_once_moved(&device, charged, returned, holds);
+            assert_eq!(bindings.shrink(&NextSteps::default()).unwrap(), 0);
+            assert_eq!(placed(), kept);
+            holds();
         }
     }
 
+    /// A shrink frees an empty interior bank slab, moving no bank, and
+    /// growth reuses its index.
     #[test]
-    fn reclaim_frees_empty_interior_bank_slab_and_reuses_its_index() {
+    fn a_shrink_frees_an_empty_interior_bank_slab_and_growth_reuses_its_index() {
         let device = cpu_device();
         let mut store = token_store(
             device.clone(),
@@ -6077,11 +6138,14 @@ mod tests {
             .recurrent
             .as_ref()
             .unwrap()
+            .slabs()
             .slab_bytes();
-        let charged = device.device_ledger().charged;
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(charged)).unwrap();
-        assert_eq!(store.shrink(ShrinkPolicy::Reclaim).unwrap(), slab_bytes);
-        device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
+        let charged = device.tally.held();
+        device.tally.bound(charged);
+        let freed = store.shrink(&NextSteps::default()).unwrap();
+        assert_eq!(freed, device.pool.granule());
+        assert_eq!(device.pool.return_freed_sync(freed).unwrap(), device.pool.block_bytes());
+        device.tally.bound(u64::MAX);
         assert_eq!(high.index(), 8);
         assert_eq!(store.available_banks(), 3);
         assert_eq!(
@@ -6102,14 +6166,18 @@ mod tests {
                 .recurrent
                 .as_ref()
                 .unwrap()
-                .slab(1)
-                .is_some()
+                .slabs()
+                .backed()
+                .contains(&1)
         );
         assert_eq!(store.available_banks(), 7);
     }
 
+    /// A bank past an unbacked interior slab keeps its slot and bytes, and
+    /// the committed banks reach it; once it is released, the next shrink
+    /// releases its slab and the committed banks end at the seed's slab.
     #[test]
-    fn reclaim_compacts_banks_past_an_unbacked_interior_slab() {
+    fn a_bank_past_an_unbacked_interior_slab_stays_until_released() {
         let device = cpu_device();
         let mut store = token_store(
             device.clone(),
@@ -6127,6 +6195,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(store.bank_slab_banks(), 4);
         store.add_bank_slabs(2).unwrap();
         let mut claims = (0..8)
             .map(|_| Some(store.banks.acquire().unwrap()))
@@ -6135,26 +6204,22 @@ mod tests {
         for claim in claims {
             drop(claim);
         }
+        assert_eq!(high.index(), 8);
         let value = vec![37u8; 16 * 1024 * 1024];
         store.recurrent_arenas()[0]
             .slice_leading(high.index() as u64, high.index() as u64 + 1)
             .unwrap()
             .write_from_host(&value)
             .unwrap();
-        let slab_bytes = store
-            .backing
-            .borrow()
-            .recurrent
-            .as_ref()
-            .unwrap()
-            .slab_bytes();
-        let charged = device.device_ledger().charged;
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(charged)).unwrap();
-        assert_eq!(store.shrink(ShrinkPolicy::Reclaim).unwrap(), 2 * slab_bytes);
-        device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
-        assert_eq!(high.index(), 1);
-        assert_eq!(committed_extent(&store).1, 4);
-        assert_eq!(store.compactions().banks, 1);
+        let extent = committed_extent(&store).1;
+        let charged = device.tally.held();
+        device.tally.bound(charged);
+        let freed = store.shrink(&NextSteps::default()).unwrap();
+        assert_eq!(freed, device.pool.granule(), "the interior slab");
+        assert_eq!(device.pool.return_freed_sync(freed).unwrap(), device.pool.block_bytes());
+        device.tally.bound(u64::MAX);
+        assert_eq!(high.index(), 8);
+        assert_eq!(committed_extent(&store).1, extent);
         assert_eq!(
             store.recurrent_arenas()[0]
                 .slice_leading(high.index() as u64, high.index() as u64 + 1)
@@ -6163,11 +6228,19 @@ mod tests {
                 .unwrap(),
             value
         );
+        drop(high);
+        assert_eq!(store.shrink(&NextSteps::default()).unwrap(), device.pool.granule());
+        assert_eq!(committed_extent(&store).1, 4);
     }
 
+    /// A sparse bank slab stays, its bank at its slot; the empty slabs the
+    /// shrink releases free two granules, and the pool returns a whole block
+    /// of its two-granule blocks without a new charge, copying the sparse
+    /// slab's granule where its block has no empty one.
     #[test]
-    fn reclaim_frees_the_sparsest_bank_slab_without_new_charge() {
-        let device = cpu_device();
+    fn a_sparse_bank_slab_returns_its_block_through_the_pool_without_new_charge() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = OwnDevice::open_in_blocks(&catalog, BackendName::Cpu, TEST_GRANULE, 2).unwrap();
         let mut store = token_store(
             device.clone(),
             64,
@@ -6184,213 +6257,33 @@ mod tests {
             },
         )
         .unwrap();
-        store.add_bank_slabs(2).unwrap();
+        assert_eq!(store.bank_slab_banks(), 4);
+        // Slabs of banks 0..4, 4..8, 8..12 and 12..13.
+        store.add_bank_slabs(3).unwrap();
         let mut claims = (0..10)
             .map(|_| Some(store.banks.acquire().unwrap()))
             .collect::<Vec<_>>();
-        for index in 5..=7 {
+        for index in 5..=10 {
             drop(claims[index - 1].take());
         }
         let sparse = claims[3].as_ref().unwrap();
+        assert_eq!(sparse.index(), 4);
         let value = vec![47u8; 16 * 1024 * 1024];
-        store.recurrent_arenas()[0]
-            .slice_leading(sparse.index() as u64, sparse.index() as u64 + 1)
-            .unwrap()
-            .write_from_host(&value)
-            .unwrap();
-        let slab_bytes = store
-            .backing
-            .borrow()
-            .recurrent
-            .as_ref()
-            .unwrap()
-            .slab_bytes();
-        let charged = device.device_ledger().charged;
-        device.bound(seismic::Ledger::Own(device.device_store()), Some(charged)).unwrap();
-        assert_eq!(store.shrink(ShrinkPolicy::Reclaim).unwrap(), slab_bytes);
-        device.bound(seismic::Ledger::Own(device.device_store()), None).unwrap();
-        assert_eq!(sparse.index(), 11);
-        assert_eq!(store.compactions().banks, 1);
-        assert!(
-            store
-                .backing
-                .borrow()
-                .recurrent
-                .as_ref()
-                .unwrap()
-                .slab(1)
-                .is_none()
-        );
+        write_bank(&store, sparse.index(), &value);
+        let charged = device.tally.held();
+        device.tally.bound(charged);
+        let freed = store.shrink(&NextSteps::default()).unwrap();
+        assert_eq!(freed, 2 * device.pool.granule());
+        let returned = device.pool.return_freed_sync(freed).unwrap();
+        device.tally.bound(u64::MAX);
+        assert_eq!(returned, device.pool.block_bytes());
+        assert_eq!(device.tally.held(), charged - returned);
+        assert_eq!(sparse.index(), 4);
         assert_eq!(
-            store.recurrent_arenas()[0]
-                .slice_leading(sparse.index() as u64, sparse.index() as u64 + 1)
-                .unwrap()
-                .read_to_host()
-                .unwrap(),
-            value
+            store.backing.borrow().recurrent.as_ref().unwrap().slabs().backed(),
+            vec![0, 1]
         );
-    }
-
-    #[test]
-    fn failed_store_copy_preserves_published_bank_and_charge() {
-        let device = cpu_device();
-        let mut store = token_store(
-            device.clone(),
-            64,
-            64,
-            vec![],
-            vec![ComponentSpec {
-                shape: vec![4 * 1024 * 1024],
-                dtype: DType::F32,
-            }],
-            BankCapacity {
-                active: 11,
-                in_flight: 1,
-                retained: 0,
-            },
-        )
-        .unwrap();
-        store.add_bank_slabs(2).unwrap();
-        let mut claims = (0..10)
-            .map(|_| Some(store.banks.acquire().unwrap()))
-            .collect::<Vec<_>>();
-        for index in 5..=7 {
-            drop(claims[index - 1].take());
-        }
-        let sparse = claims[3].as_ref().unwrap();
-        let before_slot = sparse.index();
-        let before_generation = store.bank_placement_generation();
-        let before_charge = device.device_ledger().charged;
-        let before_stats = store.compactions();
-        let failure = store.shrink_with(ShrinkPolicy::Reclaim, |_, plan| {
-            assert_eq!(plan.rows(), 1);
-            Err(Error::Request("injected bank copy failure".into()))
-        });
-        assert!(
-            matches!(failure, Err(Error::Request(message)) if message == "injected bank copy failure")
-        );
-        assert_eq!(sparse.index(), before_slot);
-        assert_eq!(store.bank_placement_generation(), before_generation);
-        assert_eq!(store.compactions(), before_stats);
-        assert_eq!(device.device_ledger().charged, before_charge);
-        assert!(
-            store
-                .backing
-                .borrow()
-                .recurrent
-                .as_ref()
-                .unwrap()
-                .slab(1)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn later_copy_failure_preserves_both_placements_values_and_charge() {
-        let device = cpu_device();
-        let mut store = token_store(
-            device.clone(),
-            8192,
-            8192,
-            vec![dense_component(4096)],
-            vec![ComponentSpec {
-                shape: vec![4 * 1024 * 1024],
-                dtype: DType::F32,
-            }],
-            BankCapacity {
-                active: 11,
-                in_flight: 1,
-                retained: 0,
-            },
-        )
-        .unwrap();
-        store.add_admitted_history_slabs(2).unwrap();
-        store.add_bank_slabs(2).unwrap();
-        let rows = store.history_slab_rows(TOKEN);
-        let page = store.history_page_rows(TOKEN);
-        let _low = claim_rows(&store.arena(), 0, rows);
-        let sparse = claim_rows(&store.arena(), rows, 1);
-        let _high = claim_rows(&store.arena(), 2 * rows, rows - page);
-        let history_value = vec![41u8; 4096 * 4];
-        store
-            .history_slabs()
-            .region_rows(0, rows as u64, 1)
-            .unwrap()
-            .write_from_host(&history_value)
-            .unwrap();
-        let mut claims = (0..10)
-            .map(|_| Some(store.banks.acquire().unwrap()))
-            .collect::<Vec<_>>();
-        for index in 5..=7 {
-            drop(claims[index - 1].take());
-        }
-        let bank = claims[3].as_ref().unwrap();
-        let bank_value = vec![47u8; 16 * 1024 * 1024];
-        write_bank(&store, bank.index(), &bank_value);
-        let before_charge = device.device_ledger().charged;
-        let before_ranges = sparse.ranges();
-        let before_slot = bank.index();
-        let before_generation = store.bank_placement_generation();
-        let before_stats = store.compactions();
-        let before_history_slabs = store.history_slabs().slabs().count();
-        let before_bank_slabs = store
-            .backing
-            .borrow()
-            .recurrent
-            .as_ref()
-            .unwrap()
-            .slabs()
-            .count();
-        let mut copies = 0;
-        let failure = store.shrink_with(ShrinkPolicy::Reclaim, |slabs, plan| {
-            copies += 1;
-            if copies == 2 {
-                return Err(Error::Request("injected later copy failure".into()));
-            }
-            for part in plan.copies() {
-                for (&from, &to) in part.from.iter().zip(&part.to) {
-                    let source = slabs.region_rows(part.plane_index, from as u64, 1)?;
-                    let mut destination = slabs.region_rows(part.plane_index, to as u64, 1)?;
-                    destination.write_from_host(
-                        &source
-                            .read_to_host()
-                            .map_err(|error| Error::Request(error.to_string()))?,
-                    )?;
-                }
-            }
-            Ok(())
-        });
-        assert!(
-            matches!(failure, Err(Error::Request(message)) if message == "injected later copy failure")
-        );
-        assert_eq!(copies, 2);
-        assert_eq!(sparse.ranges(), before_ranges);
-        assert_eq!(bank.index(), before_slot);
-        assert_eq!(store.bank_placement_generation(), before_generation);
-        assert_eq!(store.compactions(), before_stats);
-        assert_eq!(store.history_slabs().slabs().count(), before_history_slabs);
-        assert_eq!(
-            store
-                .backing
-                .borrow()
-                .recurrent
-                .as_ref()
-                .unwrap()
-                .slabs()
-                .count(),
-            before_bank_slabs
-        );
-        assert_eq!(device.device_ledger().charged, before_charge);
-        assert_eq!(
-            store
-                .history_slabs()
-                .region_rows(0, rows as u64, 1)
-                .unwrap()
-                .read_to_host()
-                .unwrap(),
-            history_value
-        );
-        assert_eq!(bank_bytes(&store, before_slot), bank_value);
+        assert_eq!(bank_bytes(&store, sparse.index()), value);
     }
 
     struct Interleaved {
@@ -6443,5 +6336,145 @@ mod tests {
             );
             assert!(run.released_to <= reserved);
         }
+    }
+
+    #[test]
+    fn block_domain_trim_history_preserves_claim_count_across_partial_block() {
+        const BLOCKS: HistoryDomainId = HistoryDomainId(0);
+        let device = OwnDevice::cpu();
+        let component = ComponentDescriptor::produced(
+            LayerRef::IndexKeys { block: 0, part: 0 },
+            DType::F32,
+            4,
+            false,
+        )
+        .unwrap();
+        let (store, mut bindings) = device
+            .store(
+                128,
+                8,
+                vec![HistoryDomainPlan {
+                    layout: HistoryDomainLayout::Block {
+                        rate: 4,
+                        components: vec![component],
+                    },
+                    logical_rows: 512,
+                }],
+                vec![],
+                BankCapacity {
+                    active: 1,
+                    in_flight: 2,
+                    retained: 0,
+                },
+            )
+            .unwrap();
+        bindings
+            .provision_with_growth(
+                &[RowDemand { domain: BLOCKS, rows: 16 }],
+                &[RowDemand { domain: BLOCKS, rows: 256 }],
+                3,
+                GrowthChoice::Preferred,
+            )
+            .unwrap();
+        let state = store.create().unwrap();
+        let advance = OwnedStateAdvance::begin(state, 6).ok().unwrap();
+        let OwnedAdvanceResolution::Committed(mut state) = advance.commit_all().ok().unwrap() else {
+            panic!("advance to position 6 must commit");
+        };
+        assert_eq!(state.position(), 6);
+        assert_eq!(state.history_start(BLOCKS), 0);
+        assert_eq!(state.snapshot.domains[BLOCKS.0].claims.rows(), 6 / 4 - state.history_start(BLOCKS));
+
+        // Trimming at position 5 lies inside incomplete block 1 ([4, 8)):
+        // history_start must clamp to 6 / 4 = 1 rather than 5.div_ceil(4) = 2.
+        state.trim_history(5).unwrap();
+        assert_eq!(state.history_start(BLOCKS), 1);
+        assert_eq!(state.snapshot.domains[BLOCKS.0].claims.rows(), 0);
+        assert_eq!(state.snapshot.domains[BLOCKS.0].claims.rows(), 6 / 4 - state.history_start(BLOCKS));
+        assert!(state.history_ranges(BLOCKS).is_empty());
+
+        // Advancing by 2 completes block 1 (position 8), which contains
+        // trimmed position 4 < 5 and must be dropped so starts advances to 2
+        // and claims stays empty. Both following_history (via successor) and
+        // SequenceState::trim must agree.
+        let advance = OwnedStateAdvance::begin(state, 2).ok().unwrap();
+        let successor = advance.successor(4).unwrap();
+        assert_eq!(successor.history_start(BLOCKS), 2);
+        assert!(successor.history_ranges(BLOCKS).is_empty());
+
+        let OwnedAdvanceResolution::Committed(state) = advance.commit_all().ok().unwrap() else {
+            panic!("advance to position 8 must commit");
+        };
+        assert_eq!(state.position(), 8);
+        assert_eq!(state.history_start(BLOCKS), 2);
+        assert_eq!(state.snapshot.domains[BLOCKS.0].claims.rows(), 0);
+        assert_eq!(state.snapshot.domains[BLOCKS.0].claims.rows(), 8 / 4 - state.history_start(BLOCKS));
+
+        // Attaching the successor advances to position 12 (completing block 2,
+        // tokens 8..12, all >= 5), which is retained.
+        let second = successor.attach(state).ok().unwrap();
+        let OwnedAdvanceResolution::Committed(state) = second.commit_all().ok().unwrap() else {
+            panic!("advance to position 12 must commit");
+        };
+        assert_eq!(state.position(), 12);
+        assert_eq!(state.history_start(BLOCKS), 2);
+        assert_eq!(state.snapshot.domains[BLOCKS.0].claims.rows(), 1);
+        assert_eq!(state.snapshot.domains[BLOCKS.0].claims.rows(), 12 / 4 - state.history_start(BLOCKS));
+    }
+
+    #[test]
+    fn checked_arithmetic_rejects_overflow_without_panicking() {
+        let rate = 4usize;
+        let position = usize::MAX - 2;
+        let count = 10usize;
+        let expected = ((position as u128 + count as u128) / rate as u128
+            - position as u128 / rate as u128) as usize;
+        assert_eq!(
+            HistoryDomainKind::Block { rate }.advance_rows(position, count),
+            expected
+        );
+
+        let pages = history_pages(usize::MAX, usize::MAX);
+        assert!(pages.span_limit <= MAX_HISTORY_SPANS);
+        assert_eq!(layout::page_demand_rows(256, 0, usize::MAX), None);
+
+        let device = OwnDevice::cpu();
+        let store = token_store(
+            device,
+            8,
+            256,
+            vec![ComponentDescriptor::new(
+                LayerRef::Target(0),
+                CodecSpec::dense(DType::F32, 1, 1),
+                1,
+            )
+            .unwrap()],
+            vec![],
+            BankCapacity {
+                active: 1,
+                in_flight: 1,
+                retained: 0,
+            },
+        )
+        .unwrap();
+        let state = store.create().unwrap();
+        let (_, error) = OwnedStateAdvance::begin_rows(state, usize::MAX, 1, 0)
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::Layout(LayoutError::ArithmeticOverflow(_))));
+
+        assert!(matches!(
+            store.domain_demands(&[
+                RowDemand {
+                    domain: TOKEN,
+                    rows: usize::MAX,
+                },
+                RowDemand {
+                    domain: TOKEN,
+                    rows: 1,
+                },
+            ]),
+            Err(Error::Layout(LayoutError::ArithmeticOverflow(_)))
+        ));
     }
 }

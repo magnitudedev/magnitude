@@ -12,6 +12,7 @@ mod slicing;
 /// the same bound for output leases retained across a request's lifetime.
 pub const MAX_IMAGES_PER_REQUEST: usize = 16;
 const ASPECT_LIMIT: usize = 200;
+const MAX_IMAGE_DIMENSION: u32 = 32_768;
 
 /// How an image is resized before it is cut into patches. Sides are
 /// multiples of the cell side, `patch · merge` pixels.
@@ -39,6 +40,13 @@ pub enum ImageResize {
     PatchBounds {
         min_patches: usize,
         max_patches: usize,
+    },
+    /// The aspect-kept content scaled into a canvas of cell-multiple sides
+    /// within the pixel bounds, the rest of the canvas black before
+    /// normalization (GLM-5 `smart_resize`, whose canvas rounds sides up).
+    PaddedCanvas {
+        min_pixels: usize,
+        max_pixels: usize,
     },
 }
 
@@ -70,24 +78,44 @@ impl ImageProcessorConfig {
             .patch
             .checked_mul(self.merge)
             .ok_or("image processor factor overflows")?;
+        self.patch
+            .checked_mul(self.patch)
+            .ok_or("image processor patch area overflows")?;
+        let merge_area = self
+            .merge
+            .checked_mul(self.merge)
+            .ok_or("image processor merge area overflows")?;
+        let resize_invalid = match self.resize {
+            ImageResize::Slices {
+                resolution,
+                max_slices,
+            } => {
+                let min_resolution = 4usize
+                    .checked_mul(self.patch)
+                    .ok_or("image processor slice alignment overflows")?;
+                resolution
+                    .checked_mul(resolution)
+                    .ok_or("image processor slice resolution overflows")?;
+                resolution < min_resolution || max_slices == 0 || max_slices > 9
+            }
+            ImageResize::PixelBounds {
+                min_pixels,
+                max_pixels,
+            }
+            | ImageResize::PaddedCanvas {
+                min_pixels,
+                max_pixels,
+            } => min_pixels == 0 || min_pixels > max_pixels,
+            ImageResize::PatchBudget { max_patches } => max_patches < merge_area,
+            ImageResize::CellBudget { max_cells } => max_cells == 0,
+            ImageResize::PatchBounds {
+                min_patches,
+                max_patches,
+            } => min_patches == 0 || min_patches > max_patches || max_patches < merge_area,
+        };
         if factor == 0
             || self.frames == 0
-            || match self.resize {
-                ImageResize::Slices {
-                    resolution,
-                    max_slices,
-                } => resolution < 4 * self.patch || max_slices == 0 || max_slices > 9,
-                ImageResize::PixelBounds {
-                    min_pixels,
-                    max_pixels,
-                } => min_pixels == 0 || min_pixels > max_pixels,
-                ImageResize::PatchBudget { max_patches } => max_patches == 0,
-                ImageResize::CellBudget { max_cells } => max_cells == 0,
-                ImageResize::PatchBounds {
-                    min_patches,
-                    max_patches,
-                } => min_patches == 0 || min_patches > max_patches,
-            }
+            || resize_invalid
             || self.mean.iter().any(|value| !value.is_finite())
             || self
                 .std
@@ -118,6 +146,10 @@ impl ImageProcessorConfig {
                 min_patches,
                 max_patches,
             } => (b"patch-bounds:one-tile", [min_patches, max_patches]),
+            ImageResize::PaddedCanvas {
+                min_pixels,
+                max_pixels,
+            } => (b"padded-canvas:ceil-align:black", [min_pixels, max_pixels]),
         };
         let resampling: &[u8] = match self.resampling {
             Resampling::Bicubic => b"bicubic:a=-0.5:scale-aware-antialias:rgb8",
@@ -170,36 +202,42 @@ impl ImageProcessor {
 
     /// The `(height, width)` an image of the given size is resized to.
     pub fn resized_size(&self, height: usize, width: usize) -> Result<(usize, usize), String> {
-        if height == 0 || width == 0 {
-            return Err("image dimensions must be nonzero".into());
-        }
-        let short = height.min(width);
-        let long = height.max(width);
-        if long > short.saturating_mul(ASPECT_LIMIT) {
-            return Err("image aspect ratio exceeds processor limit".into());
-        }
+        Ok(self.target(height, width)?.canvas)
+    }
+
+    /// The canvas an image of the given size becomes, and the content size
+    /// its pixels are resampled to: the canvas itself unless the canvas is
+    /// padded.
+    fn target(&self, height: usize, width: usize) -> Result<Target, String> {
+        validate_dimensions(height, width)?;
         let cell = self.config.patch * self.config.merge;
+        let whole = |canvas| Target {
+            canvas,
+            content: canvas,
+        };
         match self.config.resize {
-            ImageResize::Slices { resolution, .. } => Ok(slicing::best_size(
+            ImageResize::Slices { resolution, .. } => slicing::best_size(
                 height as f64,
                 width as f64,
                 resolution,
                 self.config.patch,
                 true,
-            )),
+            )
+            .map(whole),
             ImageResize::PixelBounds {
                 min_pixels,
                 max_pixels,
-            } => pixel_bounds_size(height, width, cell, min_pixels, max_pixels),
+            } => pixel_bounds_size(height, width, cell, min_pixels, max_pixels).map(whole),
             ImageResize::PatchBudget { max_patches } => patch_budget_size(
                 height,
                 width,
                 self.config.patch,
                 self.config.merge,
                 max_patches,
-            ),
+            )
+            .map(whole),
             ImageResize::CellBudget { max_cells } => {
-                cell_budget_size(height, width, cell, max_cells)
+                cell_budget_size(height, width, cell, max_cells).map(whole)
             }
             ImageResize::PatchBounds {
                 min_patches,
@@ -211,7 +249,12 @@ impl ImageProcessor {
                 self.config.merge,
                 min_patches,
                 max_patches,
-            ),
+            )
+            .map(whole),
+            ImageResize::PaddedCanvas {
+                min_pixels,
+                max_pixels,
+            } => padded_canvas(height, width, cell, min_pixels, max_pixels),
         }
     }
 
@@ -229,20 +272,39 @@ impl ImageProcessor {
         let mut rows = 0usize;
         let mut slice_grids = Vec::new();
         let sliced = matches!(self.config.resize, ImageResize::Slices { .. });
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+        limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+        limits.max_alloc = Some(MAX_PREPARED_BYTES as u64);
         for encoded in encoded_images {
-            let reader = ImageReader::new(Cursor::new(encoded))
+            let mut reader = ImageReader::new(Cursor::new(encoded))
                 .with_guessed_format()
                 .map_err(|error| format!("image format detection failed: {error}"))?;
+            reader.limits(limits.clone());
             let mut decoder = reader
                 .into_decoder()
                 .map_err(|error| format!("image decode setup failed: {error}"))?;
+            let (decoded_width, decoded_height) = decoder.dimensions();
+            let decoded_width = usize::try_from(decoded_width)
+                .map_err(|_| "image width exceeds processor domain")?;
+            let decoded_height = usize::try_from(decoded_height)
+                .map_err(|_| "image height exceeds processor domain")?;
+            validate_dimensions(decoded_height, decoded_width)?;
+            let color = decoder.color_type();
+            let bytes_per_pixel =
+                usize::from(color.bytes_per_pixel()).max(if color.has_alpha() { 16 } else { 12 });
+            decoded_width
+                .checked_mul(decoded_height)
+                .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+                .filter(|bytes| *bytes <= MAX_PREPARED_BYTES)
+                .ok_or("decoded image exceeds capacity")?;
             let orientation = decoder
                 .orientation()
                 .map_err(|error| format!("image orientation failed: {error}"))?;
             let mut image = image::DynamicImage::from_decoder(decoder)
                 .map_err(|error| format!("image decode failed: {error}"))?;
             image.apply_orientation(orientation);
-            let source = image.to_rgb32f();
+            let source = opaque_rgb(&image);
             let crops = match self.config.resize {
                 ImageResize::Slices {
                     resolution,
@@ -255,10 +317,13 @@ impl ImageProcessor {
                     crops
                 }
                 _ => {
-                    let (h, w) =
-                        self.resized_size(image.height() as usize, image.width() as usize)?;
+                    let Target {
+                        canvas: (h, w),
+                        content: (content_h, content_w),
+                    } = self.target(image.height() as usize, image.width() as usize)?;
                     self.prepared_rows(rows, h, w)?;
-                    vec![resize(&source, w, h, self.config.resampling)?]
+                    let content = resize(&source, content_w, content_h, self.config.resampling)?;
+                    vec![pad(content, w, h)]
                 }
             };
             for crop in crops {
@@ -352,6 +417,121 @@ impl ImageProcessor {
     }
 }
 
+/// A resized image's canvas and the content size inside it (the content's
+/// top-left corner is the canvas's).
+#[derive(Clone, Copy, Debug)]
+struct Target {
+    canvas: (usize, usize),
+    content: (usize, usize),
+}
+
+/// `content` on a black canvas of `width` by `height`, at the top left.
+fn pad(content: image::Rgb32FImage, width: usize, height: usize) -> image::Rgb32FImage {
+    if content.width() as usize == width && content.height() as usize == height {
+        return content;
+    }
+    let mut canvas = image::Rgb32FImage::new(width as u32, height as u32);
+    image::imageops::replace(&mut canvas, &content, 0, 0);
+    canvas
+}
+
+fn validate_dimensions(height: usize, width: usize) -> Result<(), String> {
+    if height == 0 || width == 0 {
+        return Err("image dimensions must be nonzero".into());
+    }
+    let short = height.min(width);
+    let long = height.max(width);
+    if long > short.saturating_mul(ASPECT_LIMIT) {
+        return Err("image aspect ratio exceeds processor limit".into());
+    }
+    Ok(())
+}
+
+/// GLM-5's `smart_resize` and `resize` for one frame of an image (the
+/// released processor's two-frame budgets are these pixel bounds): the sides
+/// rounded up to cell multiples; scaled up to the minimum or, past the
+/// maximum, fitted by bisection on the content height; the content scaled by
+/// the canvas's tighter ratio, never up once the image holds the minimum.
+fn padded_canvas(
+    height: usize,
+    width: usize,
+    cell: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> Result<Target, String> {
+    let align = |value: usize| -> Result<usize, String> {
+        value
+            .div_ceil(cell)
+            .checked_mul(cell)
+            .ok_or_else(|| String::from("resized image extent overflows"))
+    };
+    let cell_pixels = cell.checked_mul(cell).ok_or("image cell area overflows")?;
+    if max_pixels < cell_pixels {
+        return Err("the pixel bound holds no cell".into());
+    }
+    let (mut canvas_height, mut canvas_width) = (align(height)?, align(width)?);
+    let canvas_pixels = canvas_height
+        .checked_mul(canvas_width)
+        .ok_or("resized image extent overflows")?;
+    if canvas_pixels < min_pixels {
+        let scale = (min_pixels as f64 / (height as f64 * width as f64)).sqrt();
+        canvas_height = align(((height as f64 * scale).ceil() as usize).max(1))?;
+        canvas_width = align(((width as f64 * scale).ceil() as usize).max(1))?;
+    }
+    let canvas_pixels = canvas_height
+        .checked_mul(canvas_width)
+        .ok_or("resized image extent overflows")?;
+    if canvas_pixels > max_pixels {
+        let (mut low, mut high) = (1usize, height);
+        (canvas_height, canvas_width) = (cell, cell);
+        while low <= high {
+            let content_height = low + (high - low) / 2;
+            let content_width = (width
+                .checked_mul(content_height)
+                .ok_or("resized image extent overflows")?
+                / height)
+                .max(1);
+            let candidate = (align(content_height)?, align(content_width)?);
+            let candidate_pixels = candidate
+                .0
+                .checked_mul(candidate.1)
+                .ok_or("resized image extent overflows")?;
+            if candidate_pixels <= max_pixels {
+                (canvas_height, canvas_width) = candidate;
+                low = content_height + 1;
+            } else {
+                high = content_height - 1;
+            }
+        }
+    }
+    let mut scale = (canvas_height as f64 / height as f64).min(canvas_width as f64 / width as f64);
+    let input_pixels = height
+        .checked_mul(width)
+        .ok_or("image pixel count overflows")?;
+    if input_pixels >= min_pixels {
+        scale = scale.min(1.0);
+    }
+    let content =
+        |side: usize, canvas: usize| ((side as f64 * scale).floor() as usize).clamp(1, canvas);
+    Ok(Target {
+        canvas: (canvas_height, canvas_width),
+        content: (content(height, canvas_height), content(width, canvas_width)),
+    })
+}
+
+/// The image as RGB, with any transparency composited over white as the reference processors'
+/// `convert_to_rgb` does; dropping alpha instead turns transparent pixels black.
+fn opaque_rgb(image: &image::DynamicImage) -> image::Rgb32FImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb32f();
+    }
+    let rgba = image.to_rgba32f();
+    image::Rgb32FImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        image::Rgb([r * a + 1.0 - a, g * a + 1.0 - a, b * a + 1.0 - a])
+    })
+}
+
 /// Qwen3-VL `smart_resize`: sides rounded half to even to multiples of
 /// `cell`, then scaled into `[min_pixels, max_pixels]`.
 fn pixel_bounds_size(
@@ -361,31 +541,40 @@ fn pixel_bounds_size(
     min_pixels: usize,
     max_pixels: usize,
 ) -> Result<(usize, usize), String> {
-    let round_even = |value: usize| -> usize {
+    let scale_cells = |cells: usize| -> Result<usize, String> {
+        cells
+            .max(1)
+            .checked_mul(cell)
+            .ok_or_else(|| String::from("resized image extent overflows"))
+    };
+    let round_even = |value: usize| -> Result<usize, String> {
         let quotient = value / cell;
         let remainder = value % cell;
-        let rounded = if remainder * 2 < cell {
+        let complement = cell - remainder;
+        let rounded = if remainder < complement {
             quotient
-        } else if remainder * 2 > cell || quotient % 2 == 1 {
-            quotient + 1
+        } else if remainder > complement || quotient % 2 == 1 {
+            quotient
+                .checked_add(1)
+                .ok_or_else(|| String::from("resized image extent overflows"))?
         } else {
             quotient
         };
-        rounded.max(1) * cell
+        scale_cells(rounded)
     };
-    let mut output_height = round_even(height);
-    let mut output_width = round_even(width);
+    let mut output_height = round_even(height)?;
+    let mut output_width = round_even(width)?;
     let pixels = output_height
         .checked_mul(output_width)
         .ok_or("resized image extent overflows")?;
     if pixels > max_pixels {
         let beta = ((height as f64 * width as f64) / max_pixels as f64).sqrt();
-        output_height = (((height as f64 / beta) / cell as f64).floor() as usize).max(1) * cell;
-        output_width = (((width as f64 / beta) / cell as f64).floor() as usize).max(1) * cell;
+        output_height = scale_cells(((height as f64 / beta) / cell as f64).floor() as usize)?;
+        output_width = scale_cells(((width as f64 / beta) / cell as f64).floor() as usize)?;
     } else if pixels < min_pixels {
         let beta = (min_pixels as f64 / (height as f64 * width as f64)).sqrt();
-        output_height = ((height as f64 * beta / cell as f64).ceil() as usize).max(1) * cell;
-        output_width = ((width as f64 * beta / cell as f64).ceil() as usize).max(1) * cell;
+        output_height = scale_cells((height as f64 * beta / cell as f64).ceil() as usize)?;
+        output_width = scale_cells((width as f64 * beta / cell as f64).ceil() as usize)?;
     }
     output_height
         .checked_mul(output_width)
@@ -404,25 +593,45 @@ fn patch_budget_size(
     merge: usize,
     max_patches: usize,
 ) -> Result<(usize, usize), String> {
+    let patch_area = patch.checked_mul(patch).ok_or("patch budget overflows")?;
     let target_pixels = max_patches
-        .checked_mul(patch * patch)
+        .checked_mul(patch_area)
         .ok_or("patch budget overflows")?;
     let factor = (target_pixels as f64 / (height as f64 * width as f64)).sqrt();
-    let side = merge * patch;
-    let mut output_height = (factor * height as f64 / side as f64).floor() as usize * side;
-    let mut output_width = (factor * width as f64 / side as f64).floor() as usize * side;
+    let side = merge
+        .checked_mul(patch)
+        .ok_or("resized image extent overflows")?;
+    let merge_area = merge.checked_mul(merge).ok_or("patch budget overflows")?;
+    let mut output_height = ((factor * height as f64 / side as f64).floor() as usize)
+        .checked_mul(side)
+        .ok_or("resized image extent overflows")?;
+    let mut output_width = ((factor * width as f64 / side as f64).floor() as usize)
+        .checked_mul(side)
+        .ok_or("resized image extent overflows")?;
     if output_height == 0 && output_width == 0 {
         return Err("image resizes to no patch".into());
     }
-    let longest = (max_patches / (merge * merge)) * side;
+    let max_cells = max_patches / merge_area;
     if output_height == 0 {
         output_height = side;
-        output_width = ((width as f64 / height as f64).floor() as usize * side).min(longest);
+        output_width = ((width as f64 / height as f64).floor() as usize)
+            .min(max_cells)
+            .checked_mul(side)
+            .ok_or("resized image extent overflows")?;
     } else if output_width == 0 {
         output_width = side;
-        output_height = ((height as f64 / width as f64).floor() as usize * side).min(longest);
+        output_height = ((height as f64 / width as f64).floor() as usize)
+            .min(max_cells)
+            .checked_mul(side)
+            .ok_or("resized image extent overflows")?;
     }
-    if output_height * output_width > target_pixels {
+    if output_height == 0 || output_width == 0 {
+        return Err("image resizes to no patch".into());
+    }
+    let output_pixels = output_height
+        .checked_mul(output_width)
+        .ok_or("resized image extent overflows")?;
+    if output_pixels > target_pixels {
         return Err("resized image exceeds the patch budget".into());
     }
     Ok((output_height, output_width))
@@ -452,7 +661,13 @@ fn cell_budget_size(
         .flat_map(|&row| columns.iter().map(move |&column| (row, column)));
     let mut candidates = python_set_order(product)
         .into_iter()
-        .filter(|&(row, column)| row >= 1 && column >= 1 && row * column <= max_cells as u64)
+        .filter(|&(row, column)| {
+            row >= 1
+                && column >= 1
+                && row
+                    .checked_mul(column)
+                    .is_some_and(|cells| cells <= max_cells as u64)
+        })
         .collect::<Vec<_>>();
     if candidates.is_empty() {
         candidates.push((
@@ -515,18 +730,16 @@ fn patch_bounds_size(
     };
     let remainder = rows % merge;
     if remainder != 0 {
-        rows = if fits(rows + merge - remainder, columns) {
-            rows + merge - remainder
-        } else {
-            merge.max(rows - remainder)
+        rows = match rows.checked_add(merge - remainder) {
+            Some(up) if fits(up, columns) => up,
+            _ => merge.max(rows - remainder),
         };
     }
     let remainder = columns % merge;
     if remainder != 0 {
-        columns = if fits(rows, columns + merge - remainder) {
-            columns + merge - remainder
-        } else {
-            merge.max(columns - remainder)
+        columns = match columns.checked_add(merge - remainder) {
+            Some(up) if fits(rows, up) => up,
+            _ => merge.max(columns - remainder),
         };
     }
     if rows == 0 || columns == 0 || !fits(rows, columns) {
@@ -735,4 +948,161 @@ fn resize(
         }
     }
     Ok(resized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn png_header(width: u32, height: u32, color_type: u8) -> Vec<u8> {
+        let mut out = Vec::from(*b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out.extend_from_slice(&png_crc32(b"IDAT").to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
+        out
+    }
+
+    fn test_processor() -> ImageProcessor {
+        ImageProcessor::new(ImageProcessorConfig {
+            resize: ImageResize::PixelBounds {
+                min_pixels: 28 * 28,
+                max_pixels: 256 * 256,
+            },
+            resampling: Resampling::Bicubic,
+            patch: 14,
+            merge: 2,
+            frames: 1,
+            mean: [0.5, 0.5, 0.5],
+            std: [0.5, 0.5, 0.5],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn prepare_rejects_oversized_image_headers_before_decoding() {
+        let processor = test_processor();
+
+        let over_dimension = png_header(MAX_IMAGE_DIMENSION + 1, 16, 2);
+        let err = processor.prepare(&[over_dimension]).unwrap_err();
+        assert!(
+            err.contains("image decode setup failed"),
+            "unexpected error for oversized dimension header: {err}"
+        );
+
+        let over_capacity = png_header(20_000, 20_000, 0);
+        let err = processor.prepare(&[over_capacity]).unwrap_err();
+        assert_eq!(err, "decoded image exceeds capacity");
+
+        let over_aspect = png_header(10_000, 10, 2);
+        let err = processor.prepare(&[over_aspect]).unwrap_err();
+        assert_eq!(err, "image aspect ratio exceeds processor limit");
+    }
+
+    #[test]
+    fn padded_canvas_rejects_overflowing_arithmetic() {
+        let half_bits = 1usize << (usize::BITS / 2);
+        assert!(padded_canvas(16, 16, usize::MAX, 16, 64).is_err());
+        assert!(padded_canvas(usize::MAX, 16, 16, 16, 64).is_err());
+        assert!(padded_canvas(half_bits, half_bits, 16, 16, 64).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_overflows_and_under_sized_patch_budgets() {
+        let half_bits = 1usize << (usize::BITS / 2);
+        let base = |resize, patch, merge| ImageProcessorConfig {
+            resize,
+            resampling: Resampling::Bicubic,
+            patch,
+            merge,
+            frames: 1,
+            mean: [0.5, 0.5, 0.5],
+            std: [0.5, 0.5, 0.5],
+        };
+        assert!(base(ImageResize::CellBudget { max_cells: 4 }, half_bits, 1).validate().is_err());
+        assert!(base(ImageResize::CellBudget { max_cells: 4 }, 1, half_bits).validate().is_err());
+        assert!(
+            base(
+                ImageResize::Slices {
+                    resolution: 448,
+                    max_slices: 4,
+                },
+                usize::MAX / 2,
+                1,
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            base(
+                ImageResize::Slices {
+                    resolution: half_bits,
+                    max_slices: 4,
+                },
+                14,
+                1,
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            base(ImageResize::PatchBudget { max_patches: 3 }, 14, 2)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            base(
+                ImageResize::PatchBounds {
+                    min_patches: 1,
+                    max_patches: 3,
+                },
+                14,
+                2,
+            )
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sizing_helpers_reject_zero_extents_and_overflowing_arithmetic() {
+        let half_bits = 1usize << (usize::BITS / 2);
+        // PatchBudget with max_patches < merge * merge would previously yield (side, 0).
+        assert!(patch_budget_size(10, 100, 14, 2, 2).is_err());
+        assert!(patch_budget_size(100, 10, 14, 2, 2).is_err());
+        assert!(patch_budget_size(16, 16, half_bits, 1, 4).is_err());
+        assert!(patch_budget_size(16, 16, 1, half_bits, 4).is_err());
+
+        assert!(pixel_bounds_size(usize::MAX, 16, 16, 16, 64).is_err());
+        assert!(pixel_bounds_size(usize::MAX - 2, 16, usize::MAX - 1, 16, 64).is_err());
+
+        assert!(cell_budget_size(usize::MAX, usize::MAX, half_bits, usize::MAX).is_err());
+        assert!(patch_bounds_size(usize::MAX, usize::MAX, 1, 2, 1, usize::MAX).is_err());
+        assert!(patch_bounds_size(usize::MAX, 1, 1, usize::MAX / 2, 1, usize::MAX).is_err());
+    }
 }

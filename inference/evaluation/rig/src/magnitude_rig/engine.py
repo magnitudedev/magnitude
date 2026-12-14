@@ -91,20 +91,20 @@ from pathlib import Path
 
 from . import sources, state, store, sync
 from .connection import (
-    AGENT, HostError, HostRun, HostUnavailable, Remote, _ssh, connect, host_status, run_state,
+    AGENT, CommandFailed, HostError, HostRun, HostUnavailable, Remote, _ssh, connect, host_status, run_state,
 )
-from .host.agent import ENDED, NOTE, SAME
+from .host.agent import ENDED, NOTE, SAME, short_reason
 from .host.gate import GateSettings
 from .host.provenance import WRAPPER
-from .hosts import Hosts
+from .hosts import HostConfig, Hosts
 from .sources import Source
 
 # In each run's results (`store.results()`): what the run's process printed, its exit code once it has one, its
 # latest report, and every wait on it.
 TRANSCRIPT, CODE, REPORT, WAITS = "mrig.out", "mrig.code", "report.txt", "waits.jsonl"
-HOST_PACKAGE = "evaluation/rig/src"
 CATALOG_TOOL = "{target}/release/magnitude-service-catalog-tool"
-COMPILER = "RUSTC_WORKSPACE_WRAPPER"  # cargo runs rustc for workspace crates through it
+COMPILER = "RUSTC_WORKSPACE_WRAPPER"  # cargo keys workspace units by this path
+OUTER_COMPILER = "RUSTC_WRAPPER"  # cargo also routes registry crates through the same shim for sccache
 GATE = GateSettings()
 MAKE = "import os, sys; [os.makedirs(p, exist_ok=True) for p in sys.argv[1:]]"
 WRITE = "import os, sys; p = sys.argv[1]; os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'w').write(sys.stdin.read())"
@@ -133,9 +133,9 @@ class Step:
 CATALOG_BUILD = Step("catalog tool", ("cargo", "build", "--release", "-p", "magnitude-service-catalog-tool"))
 # A header export's index, written last: the export is whole once it exists.
 EXPORTED = "{catalog}/headers/index.json"
-# What a header export is of (`magnitude_artifacts::catalog_headers`): the catalog's lock and the
+# What a header export is of (`magnitude_artifacts::catalog_headers`): the catalog's models, its lock and the
 # pinned artifacts beside it, the source files `{catalog}` is keyed by.
-CATALOG_INPUTS = ("catalog/models.lock.json", "engine/artifacts/src/catalog_headers.rs")
+CATALOG_INPUTS = ("catalog/models.json", "catalog/models.lock.json", "engine/artifacts/src/catalog_headers.rs")
 
 
 def catalog_key(source: Source) -> str:
@@ -191,6 +191,11 @@ class Work:
     files: tuple[Path, ...] = ()  # local files the jobs read, as `{inputs}/<name>`
 
 
+# Each side's build provenance in its run's results (`host/provenance.py`).
+PROVENANCE = "provenance-{side}.json"
+TESTS = "tests-{side}.json"  # a side's test executables, as its build's runner writes them
+
+
 class Refused(Exception):
     """Why a request's work cannot be planned for a host: a fact of it the plan reads is not
     recorded."""
@@ -218,6 +223,10 @@ class Outcome:
     codes: dict[str, int]  # job name -> exit code
     phases: list[dict] = field(default_factory=list)
     estimate: float | None = None  # the run's seconds as placed, when recorded
+
+
+class SourceChanged(Exception):
+    """A source changed while the run staged it: what was sent is not what its tree key names."""
 
 
 class RunFailed(Exception):
@@ -357,35 +366,56 @@ def build_seconds(status: dict, index: int, key: str, commit: str, others: list[
     return status["slowest"]
 
 
-def _candidates(request: Request, names: tuple) -> tuple[list[Candidate], list[str]]:
+# Each host this process has connected (`connect`: its platform probed, its host package
+# deployed), kept while it reads: one that fails a read is connected again. What it can run and
+# whether it is set up are read anew with its status (`host_status`).
+_connected: dict[HostConfig, Remote] = {}
+
+
+def _connection(config: HostConfig) -> Remote:
+    remote = _connected.get(config)
+    if remote is None:
+        remote = _connected[config] = connect(config)
+    return remote
+
+
+def _candidates(request: Request, names: tuple, run_id: str) -> tuple[list[Candidate], list[str], set[str]]:
     """The hosts of `names` (their configurations) the request's work can be planned for, each
     with its status and the wait for room its builds' needs give it, a need this host has not
-    measured taken from the others of its platform (`fallbacks`); and why each other one that runs the backend
-    was skipped."""
+    measured taken from the others of its platform (`fallbacks`); why each other one that runs the backend
+    was skipped; and those of them that could not be read, unlike those read and found unfit.
+    Each host is read as run `run_id` sees it (`host_status`: what is ahead of it)."""
 
     def probe(config):
         try:
-            remote = connect(config)
+            remote = _connection(config)
         except HostError as error:
-            return None, str(error)
-        if request.backend not in remote.backends:
-            return None, None
-        if not remote.ready:
-            return None, f"{config.alias}: not set up (`mrig setup {config.alias}`)"
+            return None, str(error), True
         try:
             work = request.work(config.alias)
         except Refused as refused:
-            return None, f"{config.alias}: {refused}"
+            return None, f"{config.alias}: {refused}", False
         try:
             sides = [(side.source.key, tree_key(side.source), build_key(work, side)) for side in work.sides]
-            return (remote, host_status(remote, sides), work), None
+            status = host_status(remote, sides, run_id)
         except HostError as error:
-            return None, f"{config.alias}: {error}"
+            _connected.pop(config, None)
+            return None, f"{config.alias}: {error}", True
+        if request.backend not in status["backends"]:
+            return None, None, False
+        if not status["ready"]:
+            return None, f"{config.alias}: not set up (`mrig setup {config.alias}`)", False
+        if not remote.builds and any(build_steps(work, side) for side in work.sides):
+            return None, f"{config.alias}: builds disabled (`builds: false` in hosts.json)", False
+        if status["short"]:  # its steps refuse to run (`agent.short_volumes`)
+            return None, f"{config.alias}: {short_reason(status['short'])}", False
+        return (remote, status, work), None, False
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         found = list(pool.map(probe, names))
-    probed = [c for c, _ in found if c is not None]
-    skipped = [reason for _, reason in found if reason]
+    probed = [c for c, _, _ in found if c is not None]
+    skipped = [reason for _, reason, _ in found if reason]
+    unreadable = {config.alias for config, (_, _, failed) in zip(names, found, strict=True) if failed}
     alike = lambda remote: [(found, work) for other, found, work in probed if platform(other) == platform(remote)]
     known = platform_fallbacks(probed)
 
@@ -399,7 +429,7 @@ def _candidates(request: Request, names: tuple) -> tuple[list[Candidate], list[s
                        for index, side in enumerate(work.sides))
         return Candidate(remote, status, work, own, room_wait(status["room"], need), builds)
 
-    return [candidate(*each) for each in probed], skipped
+    return [candidate(*each) for each in probed], skipped, unreadable
 
 
 def _start(candidate: Candidate) -> float:
@@ -414,26 +444,104 @@ def _start(candidate: Candidate) -> float:
     status, kind = candidate.status, candidate.work.device or "build"
     if candidate.room_wait is None or kind != "build" and status["device_lock_held_elsewhere"] is not None:
         return float("inf")
-    own = sum(candidate.builds)
+    shared_wait = max(
+        (b for b, c in zip(candidate.builds, status["checkouts"], strict=True) if c is not None and c["shared"]),
+        default=0.0,
+    )
+    own_unshared = sum(
+        b for b, c in zip(candidate.builds, status["checkouts"], strict=True) if not (c is not None and c["shared"])
+    )
     begins = max(candidate.room_wait, status["waits"]["build"])
-    built = begins + own + sum(min(owed, own) for owed in status["building"])
+    slots = status.get("max_builds", 1)
+    if own_unshared > 0 and slots <= 0:
+        return float("inf")
+    if own_unshared > 0 and status["building"]:
+        workers = [0.0] * max(1, slots)
+        for owed in status["building"]:
+            idx = workers.index(min(workers))
+            workers[idx] += owed
+        queue_wait = min(workers)
+    else:
+        queue_wait = 0.0
+    built = begins + max(shared_wait, queue_wait + own_unshared)
     return max(built, status["waits"][kind])
 
 
-def place(request: Request, hosts: Hosts, run_id: str) -> Candidate:
-    """The candidate where the run's jobs would start earliest (`_start`); among equals, the
-    one run `run_id` ranks first by a hash of the two, so runs placed at the same moment, before
-    any sees another on a host, still spread across equal hosts."""
+def _warmth_rank(candidate: Candidate) -> tuple[int, int]:
+    """How warm `candidate`'s checkouts are for `candidate.work`'s sides: `(worst_tier, distance)`,
+    smaller is warmer.
+    - Tier 0: already built this exact tree (or sharing a live build of it).
+    - Tier 1: already built this build at an ancestor commit, ordered by commits behind.
+    - Tier 2: already built this build at another commit (warm dependencies).
+    - Tier 3: cold (no free checkout has built this build)."""
+    worst, total_distance = 0, 0
+    for side, checkout in zip(candidate.work.sides, candidate.status["checkouts"], strict=True):
+        if checkout is None or not (checkout["shared"] or checkout["built"]):
+            tier, dist = 3, 0
+        elif checkout["shared"] or checkout.get("same_tree") or (
+            checkout["commit"] == side.source.identity.commit and side.source.identity.dirty_digest is None
+        ):
+            tier, dist = 0, 0
+        elif checkout["commit"] is not None and (behind := sources.distance(side.source.identity.commit, checkout["commit"])) is not None:
+            tier, dist = 1, behind
+        else:
+            tier, dist = 2, 0
+        worst = max(worst, tier)
+        total_distance += dist
+    return worst, total_distance
+
+
+def _ranked(request: Request, hosts: Hosts, run_id: str) -> tuple[list[Candidate], set[str]]:
+    """The candidates, preferring a capable idle host whose checkout already built the requested
+    source (exact tree, then closest ancestor commit, then any warm build of the same steps) over
+    a cold host; when no idle host is warm (or comparing hosts of equal warmth), earliest expected
+    job start (`_start`) governs, breaking ties by a hash of `run_id` and alias so simultaneous
+    runs spread across equal idle hosts; and the hosts that could not be read (`_candidates`)."""
     named = hosts.resolve(request.host) if request.host else tuple(hosts.host(a) for a in hosts.known())
-    candidates, skipped = _candidates(request, named)
+    candidates, skipped, unreadable = _candidates(request, named, run_id)
     if not candidates:
         where = request.host or "any host"
         detail = "; ".join(skipped) if skipped else f"none runs {request.backend}"
         raise HostError(f"no {request.backend} host among {where}: {detail}")
-    return min(
-        candidates,
-        key=lambda c: (_start(c), hashlib.sha256(f"{run_id} {c.remote.alias}".encode()).digest()),
-    )
+
+    def key(candidate: Candidate):
+        start = _start(candidate)
+        warmth = _warmth_rank(candidate)
+        idle_warm = _idle(candidate) and warmth[0] < 3
+        return (
+            not math.isfinite(start),
+            0 if idle_warm else 1,
+            warmth if idle_warm else (3, 0),
+            start,
+            warmth,
+            hashlib.sha256(f"{run_id} {candidate.remote.alias}".encode()).digest(),
+        )
+
+    ranked = sorted(candidates, key=key)
+    return ranked, unreadable
+
+
+def place(request: Request, hosts: Hosts, run_id: str) -> Candidate:
+    """The candidate where the run's jobs would start earliest (`_ranked`)."""
+    return _ranked(request, hosts, run_id)[0][0]
+
+
+# Seconds a queued run must gain by moving: its source staged again, its runner stopped and started.
+MOVE_MARGIN = 120.0
+
+
+def replaced(request: Request, hosts: Hosts, run_id: str, here: str) -> Candidate | None:
+    """Where run `run_id`, queued on host `here` for a hold, goes instead: the candidate where
+    its jobs would now start earliest, when that is earlier than they would start on `here` (as
+    the run sees it, `host_status`: behind what is ahead of it) by `MOVE_MARGIN`; else None. A
+    `here` that cannot be read keeps it; one read and no longer a candidate (its policy, or the
+    run's pins) never starts them."""
+    ranked, unreadable = _ranked(request, hosts, run_id)
+    if here in unreadable:
+        return None
+    best = ranked[0]
+    stays = next((_start(c) for c in ranked if c.remote.alias == here), float("inf"))
+    return best if best.remote.alias != here and _start(best) + MOVE_MARGIN < stays else None
 
 
 def placed_estimate(request: Request, candidate: Candidate) -> float:
@@ -455,14 +563,15 @@ def _idle(candidate: Candidate) -> bool:
             and candidate.room_wait == 0)
 
 
-def idle_elsewhere(request: Request, hosts: Hosts, candidate: Candidate) -> list[str]:
+def idle_elsewhere(request: Request, hosts: Hosts, candidate: Candidate, run_id: str) -> list[str]:
     """When `--host` placed the run on a host that is not idle, the hosts outside what it names
-    that could run the request and are idle (`_idle`): the run still goes where it is pinned."""
+    that could run the request and are idle (`_idle`): the run still goes where it is pinned, and
+    is placed again within what `--host` names only (`replaced`)."""
     if request.host is None or _idle(candidate):
         return []
     pinned = {config.alias for config in hosts.resolve(request.host)}
     others = tuple(hosts.host(alias) for alias in hosts.known() if alias not in pinned)
-    return [found.remote.alias for found in _candidates(request, others)[0] if _idle(found)]
+    return [found.remote.alias for found in _candidates(request, others, run_id)[0] if _idle(found)]
 
 
 def against_estimate(entry: dict) -> str:
@@ -494,7 +603,8 @@ def _room(status: dict) -> str:
     """The host's room as placement counted it: free, and the rig's own to reclaim (the unheld
     checkouts its builds would evict, `host/agent.py`)."""
     reclaimable = status["room"]["available"] - status["free_bytes"]
-    return f"room {status['free_bytes'] / 1e9:.1f} GB free + {reclaimable / 1e9:.1f} GB of the rig's own to reclaim"
+    return (f"room {status['free_bytes'] / 1e9:.1f} GB free beyond the volume's floor + {reclaimable / 1e9:.1f} GB "
+            "of the rig's own to reclaim")
 
 
 def launch_line(request: Request, candidate: Candidate, idle: list[str]) -> str:
@@ -586,20 +696,22 @@ class Plan:
     def environment(self, step: Step, tokens: dict[str, str]) -> dict[str, str]:
         """The step's environment: cargo's target and the recording wrapper only while the side
         holds its checkout (an output is never built in)."""
-        cargo = {"CARGO_TARGET_DIR": tokens["target"], COMPILER: f"{tokens['checkout']}/{WRAPPER}"} \
-            if "checkout" in tokens else {}
+        cargo = {
+            "CARGO_TARGET_DIR": tokens["target"],
+            COMPILER: f"{tokens['checkout']}/{WRAPPER}",
+            OUTER_COMPILER: f"{tokens['checkout']}/{WRAPPER}",
+            "CARGO_INCREMENTAL": "0",
+        } if "checkout" in tokens else {}
         return {
             **cargo,
             "UV_CACHE_DIR": f"{self.remote.root}/cache/uv",
             "UV_PROJECT_ENVIRONMENT": tokens["venv"],
             "PIP_CACHE_DIR": f"{self.remote.root}/cache/pip",
-            "HF_HUB_CACHE": f"{self.remote.root}/cache/huggingface/hub",
+            "HF_HUB_CACHE": f"{self.remote.models}/hub",
             **self.remote.env,
             **{name: _fill(value, tokens) for name, value in step.env},
         }
 
-    def host_module(self, side: Side, *arguments: str) -> tuple[list[str], dict[str, str]]:
-        return host_module(self.remote, self.base(side), *arguments)
 
     def add(self, op: str, **fields) -> None:
         self.ops.append({"op": op, **fields})
@@ -623,9 +735,14 @@ class Plan:
         }
 
 
-def host_module(remote: Remote, checkout: str, *arguments: str) -> tuple[list[str], dict[str, str]]:
-    env = {"PYTHONPATH": f"{checkout}/src/{HOST_PACKAGE}", "PYTHONDONTWRITEBYTECODE": "1"}
-    return [remote.python, "-m", "magnitude_rig.host", *arguments], env
+def host_module(remote: Remote, *arguments: str) -> tuple[list[str], dict[str, str]]:
+    """A host command (`magnitude_rig.host`) and its environment: always from this controller's
+    own host package, deployed to the host when it connected (`connection.py`), never from the
+    tree a run measures, so the controller and every host step speak one protocol whatever
+    tree is built. The package is on PYTHONPATH for what the command starts (a job's host
+    modules)."""
+    return remote.host("magnitude_rig.host", *arguments), {"PYTHONPATH": remote.package,
+                                                          "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def _fill(text: str, tokens: dict[str, str]) -> str:
@@ -677,16 +794,16 @@ def _prepare(plan: Plan, side: Side) -> None:
 
 def _build(plan: Plan, side: Side) -> None:
     plan.phase(f"build-{side.label}")
-    argv, env = plan.host_module(side, "compiler", "--root", plan.checkout(side))
+    argv, env = host_module(plan.remote, "compiler", "--root", plan.checkout(side))
     plan.step(side, argv, env)
     for step in build_steps(plan.work, side):
         tokens = plan.tokens(side, None)
         unless = {} if step.unless is None else {"unless": _fill(step.unless, tokens)}
         plan.step(side, _substitute(step.argv, tokens), plan.environment(step, tokens), **unless)
     tokens = plan.tokens(side, None)
-    output = plan.remote.path("runs", plan.run_id, f"provenance-{side.label}.json")
-    tests = plan.remote.path("runs", plan.run_id, f"tests-{side.label}.json")  # the runner writes it
-    argv, env = plan.host_module(side, "provenance", "--output", output, "--source", tokens["src"],
+    output = plan.remote.path("runs", plan.run_id, PROVENANCE.format(side=side.label))
+    tests = plan.remote.path("runs", plan.run_id, TESTS.format(side=side.label))  # the runner writes it
+    argv, env = host_module(plan.remote, "provenance", "--output", output, "--source", tokens["src"],
                                  "--target", tokens["target"], "--tests", tests, "--", *_texts(plan, side))
     plan.step(side, argv, env, tests=tests)
     keeps = plan.keeps(side)
@@ -707,8 +824,8 @@ def _acquire(plan: Plan, side: Side) -> None:
         plan.step(side, [tool, "headers", "--output", tokens["catalog"], "--model-store", models], env,
                   unless=_fill(EXPORTED, tokens))
         if acquires.model is not None:
-            argv, module_env = plan.host_module(
-                side, "header-artifacts", "--export", f"{tokens['catalog']}/headers", "--model", acquires.model,
+            argv, module_env = host_module(
+                plan.remote, "header-artifacts", "--export", f"{tokens['catalog']}/headers", "--model", acquires.model,
                 "--output", tokens["artifacts"],
             )
             plan.step(side, argv, module_env)
@@ -735,10 +852,10 @@ def _jobs(plan: Plan) -> None:
         side = work.sides[0]
         settings = [
             argument
-            for name, value in vars(replace(GATE, temperatures=run.remote.temperatures)).items()
+            for name, value in vars(replace(GATE, temperatures=plan.remote.temperatures)).items()
             for argument in (f"--{name.replace('_', '-')}", str(value))
         ]
-        argv, env = plan.host_module(side, "gate", "--log", plan.remote.path("runs", plan.run_id, "thermal-gate.jsonl"), *settings)
+        argv, env = host_module(plan.remote, "gate", "--log", plan.remote.path("runs", plan.run_id, "thermal-gate.jsonl"), *settings)
         plan.step(side, argv, env)
     for job in work.jobs:
         side = sides[job.side]
@@ -750,8 +867,8 @@ def _jobs(plan: Plan) -> None:
                   input=json.dumps(side.source.identity.to_json(), indent=2))
         if job.step.fresh:
             fresh = f"{tokens['run_dir']}/artifacts.json"
-            argv, _ = plan.host_module(
-                side, "fresh", "--artifacts", tokens["artifacts"], "--output", fresh,
+            argv, _ = host_module(
+                plan.remote, "fresh", "--artifacts", tokens["artifacts"], "--output", fresh,
                 "--clones", f"{tokens['runs']}/{sync.RUN_CLONES}/{job.name}", "--",
                 *_substitute(job.step.argv, {**tokens, "artifacts": fresh}),
             )
@@ -759,8 +876,8 @@ def _jobs(plan: Plan) -> None:
             argv = _substitute(job.step.argv, tokens)
         # The job inherits `record`'s environment, the host package on PYTHONPATH among it, so a
         # job running a host module names none of its own.
-        record, record_env = plan.host_module(
-            side, "record", "--run-dir", tokens["run_dir"], "--alias", plan.remote.alias, "--", *argv,
+        record, record_env = host_module(
+            plan.remote, "record", "--run-dir", tokens["run_dir"], "--alias", plan.remote.alias, "--", *argv,
         )
         plan.step(side, record, {**plan.environment(job.step, tokens), **record_env}, job=job.name)
 
@@ -837,19 +954,43 @@ class Run:
             },
         )
         self.host: HostRun | None = None
-        self.package: str | None = None  # the first side's stage, with the host package, once staged
         self.plan_sent = False  # whether a start of the run may have reached the host with its plan
         self.sequence = 0  # the last event followed
+        self.built = False  # whether it has entered its build, as its caller saw: from then on it is not placed again
+        # Where it goes once its runner ends stopped to move (`stopped_to_move`): the candidate
+        # the last stop it was sent to move was for.
+        self.destination: Candidate | None = None
+        self.carried = 0.0  # seconds it queued on the hosts it left
         self.stacks: list[str] = []  # each process asked for its stacks: where they go, and why
+        self._stop: threading.Event | None = None
+        self._host_lost = threading.Event()
+        self.host_lost_reason: str | None = None
 
     def enter(self, phase: str) -> None:
         now = time.monotonic()
         self.phases.append({"phase": self.phase, "seconds": round(now - self.phase_started, 3)})
         self.phase, self.phase_started = phase, now
+        self.built = self.built or phase.startswith("build-")
         self.state.update(phase=phase, phase_started=time.time(), waiting_behind=None)
 
     def note(self, message: str) -> None:
         self.logs.note(f"{self.phase}: {message}")
+
+    @property
+    def queued(self) -> bool:
+        """Whether the run waits for a hold before its build is granted, as its caller last saw
+        it: only what decides whether it is placed again (`_replace_when`); its runner judges a
+        stop to move against its own grant (`agent.Runner._stopping`)."""
+        return self.phase.startswith("queue-") and not self.built
+
+    def relocate(self, candidate: Candidate, request: Request) -> None:
+        """The run, its runner stopped while it queued, goes on to `candidate` as `request`
+        (placed there): nothing of the host it left is kept, its queued time is."""
+        self.carried = state.account(self.state.value, time.time())[0]
+        self.remote, self.checkouts, self.request = candidate.remote, candidate.status["checkouts"], request
+        self.host, self.plan_sent, self.sequence, self.destination = None, False, 0, None
+        self.state.update(host=self.remote.alias, estimate=request.estimate, waited=self.carried,
+                          waiting_since=None)
 
     def receive(self, event: dict) -> None:
         """Mirror one runner event here."""
@@ -876,14 +1017,16 @@ class Run:
         elif kind == "held":
             self.state.update(waiting_behind=None)
         elif kind == "queue":  # the host's account of its waits changed (`state.account`)
-            self.state.update(waited=event["waited"], waiting_since=time.time() if event["waiting"] else None)
+            self.state.update(waited=self.carried + event["waited"],
+                              waiting_since=time.time() if event["waiting"] else None)
 
     def stage(self, plan: Plan, stop: threading.Event) -> None:
         """Put everything the run reads from here into its directory on the host, before it
         starts: each side's source in its stage (sending only what the checkout it would claim
         at placement lacks) and the request's files in its inputs, sent from their copy in its
         results, which the record hashes (they are never fetched back); no more once `stop` is
-        set."""
+        set. A source that is no longer what it was read as once sent (`Source.current`) raises
+        `SourceChanged`: its stage may hold bytes its tree key does not name."""
         work, sides = plan.work, plan.work.sides
         inputs = plan.tokens(sides[0], None)["inputs"]
         made = [f"{plan.stage(side)}/src" for side in sides] + ([inputs] if work.files else [])
@@ -898,6 +1041,9 @@ class Run:
                 self.remote, list(side.source.paths), side.source.directory, f"{plan.stage(side)}/src",
                 alike=alike), stop)
             self.note(f"staged {len(side.source.paths)} files of {side.label} in {time.monotonic() - started:.1f} s")
+        changed = [side.label for side in sides if not side.source.current()]
+        if changed:
+            raise SourceChanged(f"its {', '.join(changed)} source changed while it was staged: run it again")
         if work.files:
             local = self.results / sync.RUN_INPUTS
             local.mkdir(exist_ok=True)
@@ -905,7 +1051,6 @@ class Run:
                 shutil.copyfile(path, local / path.name)
             _retrying(self, "stage", lambda: sync.push(self.remote, [path.name for path in work.files], local, inputs),
                       stop)
-        self.package = plan.stage(sides[0])
 
     # the report
 
@@ -941,9 +1086,7 @@ class Run:
         return "\n".join(lines)
 
     def device_facts(self) -> str:
-        if self.package is None:
-            return "not read yet: the host's probe arrives with the run's source, still staging"
-        argv, env = host_module(self.remote, self.package, "probe")
+        argv, env = host_module(self.remote, "probe")
         line = shlex.join(["env", *(f"{k}={v}" for k, v in env.items()), *argv])
         try:
             reading = json.loads(_ssh(self.remote, line, timeout=30))
@@ -979,18 +1122,80 @@ def _retrying(run: Run, what: str, action: Callable[[], object],
 
 
 def _stop_when(run: Run, stop: threading.Event, followed: threading.Event) -> None:
-    """Deliver the caller's stop to the runner, once asked, however long the host is away;
-    nothing once the run has been followed to its end."""
+    """Deliver the caller's stop to the runner, once asked; if the host cannot be reached,
+    resolve the run locally as `host_lost` rather than stranding it forever. Nothing once the
+    run has been followed to its end."""
     stop.wait()
-    if not followed.is_set():
-        run.state.update(stopping=time.time())  # `mrig stop` waits for this
-        _retrying(run, "stop", run.host.stop)
+    if followed.is_set():
+        return
+    try:
+        run.host.stop()
+    except HostUnavailable as error:
+        run.host_lost_reason = str(error)
+        run.note(f"stop failed ({error}); host unreachable, marking run {HOST_LOST}")
+        run._host_lost.set()
+        abort = getattr(run.host, "abort_follow", None)
+        if abort is not None:
+            abort()
+        return
+    except CommandFailed as error:
+        run.note(f"stop command failed ({error})")
+        return
+    run.state.update(stopping=time.time())  # `mrig stop` waits for this
+
+
+# Seconds between a queued run's placements again (`replaced`).
+REPLACE_SECONDS = 30.0
+
+
+def _replace_when(run: Run, request: Request, hosts: Hosts, followed: threading.Event) -> None:
+    """While the run queues for its build slot, place it again every `REPLACE_SECONDS`
+    (`replaced`, over `request` as asked): where it would start sooner, `run.destination`, its
+    runner is stopped to move (`HostRun.stop`: its runner ends only if its build is not granted),
+    through lost connections; whether it moves is its end's to say (`stopped_to_move`), never
+    a reply's. Nothing once it has been granted its build or been followed to its end, nor on a
+    Windows host, whose runner cannot record that it was stopped to move (`HostRun.stop`), nor
+    once its source has changed since it was staged (`Source.current`), which its stage would
+    find only after its runner had been stopped (`Run.stage`)."""
+    if run.remote.windows:
+        return
+    while not followed.wait(REPLACE_SECONDS):
+        if run.built:
+            return
+        if not run.queued:
+            continue
+        try:
+            better = replaced(request, hosts, run.run_id, run.remote.alias)
+        except HostError:
+            continue  # no host could be read or take it: it stays where it is
+        if better is None:
+            continue
+        if not all(side.source.current() for side in better.work.sides):
+            run.note("not moved: its worktree has changed since it was staged, and it builds what it was staged as")
+            return
+        run.destination = better  # before the stop, which may end the runner even if its reply is lost
+        try:
+            if _retrying(run, "stop", lambda: run.host.stop(queued=True), followed)["stopped"]:
+                return
+        except Stopped:
+            return  # followed to its end meanwhile, which says whether a stop sent moved it
+        except CommandFailed as error:  # its end still says whether it moved
+            run.note(f"stop to move it failed ({error}); placed again in {REPLACE_SECONDS:.0f} s")
+
+
+def stopped_to_move(ended: dict) -> bool:
+    """Whether the runner's end is a stop to move it (`stop --queued`)."""
+    return ended["failed"] is not None and ended["failed"].get("moved", False)
 
 
 def _follow(run: Run) -> dict:
-    """Follow the runner to its end, through lost connections; its `ended` event."""
+    """Follow the runner to its end, through lost connections; its `ended` event. When a stop was
+    requested and the host cannot be reached, returns a terminal `host_lost` end instead of
+    retrying forever."""
     backoff = BACKOFF_FIRST
     while True:
+        if run._host_lost.is_set():
+            return _host_lost(run.phase, run.remote.alias, run.host_lost_reason or "host unreachable")
         try:
             for event in run.host.follow(run.sequence):
                 backoff = BACKOFF_FIRST
@@ -1000,8 +1205,13 @@ def _follow(run: Run) -> dict:
                 if event["event"] == "ended":
                     return event
         except HostUnavailable as error:
+            if run._host_lost.is_set() or (run._stop is not None and run._stop.is_set()):
+                reason = run.host_lost_reason or str(error)
+                run.host_lost_reason = reason
+                return _host_lost(run.phase, run.remote.alias, reason)
             run.note(f"connection lost ({error}); following again in {backoff:.0f} s")
-            time.sleep(backoff)
+            if run._host_lost.wait(backoff):
+                return _host_lost(run.phase, run.remote.alias, run.host_lost_reason or str(error))
             backoff = min(2 * backoff, BACKOFF_LONGEST)
 
 
@@ -1059,43 +1269,73 @@ def _launch(run: Run, plan: Plan, stop: threading.Event) -> HostRun | None:
 
 def _execute(request: Request, run_id: str, results: Path, hosts: Hosts,
              announce: Callable[[str], None], current: list[Run], command: tuple[str, ...]) -> Outcome:
-    candidate = place(request, hosts, run_id)
-    request = dataclasses.replace(request, estimate=placed_estimate(request, candidate))
-    announce(launch_line(request, candidate, idle_elsewhere(request, hosts, candidate)))
+    asked = request
+    candidate = place(asked, hosts, run_id)
+    request = dataclasses.replace(asked, estimate=placed_estimate(asked, candidate))
+    announce(launch_line(request, candidate, idle_elsewhere(request, hosts, candidate, run_id)))
     run = Run(request, candidate, run_id, results, announce)
     current.append(run)
     stop = threading.Event()
+    run._stop = stop
     # Stopping the caller stops the run: the runner ends its command and releases its holds.
     previous = signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
     try:
-        plan = plan_for(request, candidate, run_id)
-        run.enter("stage")
-        # A connection lost while staging loses the host's hold on the directory: stage again
-        # under a new one; stopped meanwhile, before its plan was sent, nothing starts.
-        try:
-            run.host = _retrying(run, "start", lambda: _launch(run, plan, stop))
-        except Stopped:
-            run.host = None
-        # The caller's phases: every one entered here, the last closing at the runner's first.
-        caller = len(run.phases) + 1
-        if run.host is None:
-            ended = {"codes": {}, "phases": [], "failed": {
-                "phase": run.phase, "detail": "stopped by mrig stop before it started"}}
-        else:
+        while True:
+            plan = plan_for(run.request, candidate, run_id)
+            run.enter("stage")
+            # A connection lost while staging loses the host's hold on the directory: stage again
+            # under a new one; stopped meanwhile, before its plan was sent, nothing starts, nor
+            # when its source changed while it was staged (a moved run too: it fails).
+            unstarted = "stopped by mrig stop before it started"
+            try:
+                run.host = _retrying(run, "start", lambda: _launch(run, plan, stop))
+            except Stopped:
+                run.host = None
+            except SourceChanged as changed:
+                run.host, unstarted = None, str(changed)
+            # The caller's phases: every one entered here, the last closing at the runner's first.
+            caller = len(run.phases) + 1
+            if run.host is None:
+                ended = {"codes": {}, "phases": [], "failed": {"phase": run.phase, "detail": unstarted}}
+                break
             state.Launched(run_id, run.remote.alias, run.host.agent, results, command).write()
             followed = threading.Event()
             threading.Thread(target=_stop_when, args=(run, stop, followed), daemon=True).start()
+            replacing = threading.Thread(target=_replace_when, args=(run, asked, hosts, followed), daemon=True)
+            replacing.start()
             ended = _follow(run)
             followed.set()  # the runner has ended, its holds released: no stop goes to its pid after it
-            run.enter("fetch")
-            _retrying(run, "fetch", lambda: sync.fetch_answer(run.remote, run.remote.path("runs", run_id), results))
+            replacing.join()  # it sends no stop and sets no destination from here on
+            if is_host_lost(ended):
+                state.Launched.remove(run_id)
+                break
+            if not stopped_to_move(ended):
+                run.enter("fetch")
+                try:
+                    _retrying(run, "fetch", lambda: sync.fetch_answer(run.remote, run.remote.path("runs", run_id), results),
+                              stop)
+                except Stopped as error:
+                    ended = _host_lost("fetch", run.remote.alias, str(error))
+                    state.Launched.remove(run_id)
+                break
+            # Stopped while it queued, to go where it starts sooner: what it left is removed.
+            candidate, left = run.destination, run.host
+            assert candidate is not None, "a runner stopped to move that no stop to move was sent"
+            _retrying(run, "fetch", lambda: left.fetched(wait=True))  # its runner may not have exited yet
+            state.Launched.remove(run_id)  # only once nothing of it is left there
+            moved = dataclasses.replace(asked, estimate=placed_estimate(asked, candidate))
+            announce(f"mrig: {run.remote.alias} → {candidate.remote.alias}: its jobs start sooner there; "
+                     + launch_line(moved, candidate, []))
+            run.relocate(candidate, moved)
     finally:
         signal.signal(signal.SIGTERM, previous)
-    outcome = Outcome(run_id, run.remote.alias, results, ended["codes"], estimate=request.estimate)
+    outcome = Outcome(run_id, run.remote.alias, results, ended["codes"], estimate=run.request.estimate)
     failed = ended["failed"]
     last = {"phase": run.phase, "seconds": round(time.monotonic() - run.phase_started, 3)}  # fetch, or stage
     outcome.phases = [*run.phases[:caller], *ended["phases"], last]
-    record((request, candidate.work), run_id, run.remote.alias, outcome, failed)
+    record((run.request, candidate.work), run_id, run.remote.alias, outcome, failed)
+    if is_host_lost(ended):
+        state.RunState.remove(run_id)
     if failed is not None:
         raise RunFailed(failed["phase"], failed["detail"], outcome)
     return outcome
@@ -1194,6 +1434,51 @@ def _owed(launched: dict, step: Callable[[dict], bool | None]) -> bool:
         return False
 
 
+HOST_LOST = state.HOST_LOST
+
+
+def _host_lost(phase: str, host: str, reason: str) -> dict:
+    """The terminal end recorded for a run whose host could not be reached."""
+    return {
+        "codes": {},
+        "phases": [],
+        "failed": {
+            "phase": phase,
+            "state": HOST_LOST,
+            "detail": f"host {host} unreachable ({reason})",
+        },
+    }
+
+
+def is_host_lost(record_or_ended: dict | None) -> bool:
+    """Whether a run record (`rig.json`) or ended event is a terminal `host_lost` failure."""
+    if not isinstance(record_or_ended, dict):
+        return False
+    failed = record_or_ended.get("failed")
+    return isinstance(failed, dict) and failed.get("state") == HOST_LOST
+
+
+def mark_host_lost(run_id: str, host: str, results: Path, reason: str, *, phase: str = "stop") -> dict:
+    """Resolve a run locally to terminal `host_lost` when its host cannot be reached: write its
+    terminal `rig.json` (if not already written), record its failure transcript and exit code 1
+    (if not already coded), and remove its live (`RunState`) and launched (`Launched`) records so
+    it never appears as active or owed again."""
+    failed = _host_lost(phase, host, reason)["failed"]
+    results.mkdir(parents=True, exist_ok=True)
+    if not (results / "rig.json").exists():
+        outcome = Outcome(run_id, host, results, {})
+        record(None, run_id, host, outcome, failed)
+    if not (results / CODE).exists():
+        with open(results / TRANSCRIPT, "a") as transcript:
+            transcript.write(f"FAILED in {phase}: {failed['detail']}\n")
+        staged = (results / CODE).with_name(f".{CODE}.{os.getpid()}")
+        staged.write_text("1")
+        staged.replace(results / CODE)
+    state.RunState.remove(run_id)
+    state.Launched.remove(run_id)
+    return failed
+
+
 def _vanished(phase: str, host: str) -> dict:
     """The end recorded for a run whose runner is gone without recording its own."""
     return {"codes": {}, "phases": [], "failed": {
@@ -1226,9 +1511,13 @@ def _answer(hosts: Hosts, launched: dict, answer: Callable[[dict], None]) -> boo
 
 def _fetch_rest(hosts: Hosts, launched: dict) -> None:
     """Fetch the rest of one answered run's directory, have the host prune it and remove its
-    launched record."""
+    launched record. A run already resolved locally as `host_lost` has no reachable host to fetch
+    from and drops its launched record immediately."""
+    if state.host_lost_record(launched["results"]) is not None:
+        state.Launched.remove(launched["run"])
+        return
     remote = connect(hosts.host(launched["host"]))
     if run_state(remote, launched["run"]) != "absent":
         sync.fetch(remote, remote.path("runs", launched["run"]), Path(launched["results"]))
-        HostRun(remote, launched["run"], launched["agent"]).fetched()
+        HostRun(remote, launched["run"], launched["agent"]).fetched(wait=True)
     state.Launched.remove(launched["run"])

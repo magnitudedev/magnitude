@@ -8,12 +8,13 @@ import { describe, expect, it } from "vitest"
 import {
   AgentClientProvider,
   useLocalModelActions,
+  useLocalModelCommandStatuses,
   useLocalModelMutations,
   useLocalModelStopStatus,
   useLocalModelsSelector,
   type AgentClient,
 } from "../index"
-import { CatalogFormModelIdSchema, type Change, type LocalModelsState } from "@magnitudedev/sdk"
+import { HuggingFaceFormModelIdSchema, LocalModelMutationFailed, type Change, type LocalModelsState } from "@magnitudedev/sdk"
 import { Queue, Stream } from "effect"
 import { clientServicesLayer, type ClientServices } from "../state/client-services"
 import type { AcnClientRequirements } from "../state/agent-client"
@@ -24,6 +25,7 @@ const localModelsState: LocalModelsState = {
   preparation: {
     discovery: { complete: true, modelsFound: 0 },
     assessment: { complete: true, settledModels: 0, totalModels: 0 },
+    measurement: { _tag: "Measured" },
   },
   models: [],
   unsupported: [],
@@ -202,14 +204,14 @@ describe("shared local-model command hooks", () => {
           createElement(AgentClientProvider, { tag: client, children: [0, 1].map(id => createElement(Probe, { key: id, id })) })))
         await Effect.runPromise(Effect.sleep("20 millis"))
       })
-      const first = CatalogFormModelIdSchema.make("first:gguf:q4")
-      const second = CatalogFormModelIdSchema.make("second:gguf:q4")
+      const first = HuggingFaceFormModelIdSchema.make("hf:owner/first/first-q4.gguf")
+      const second = HuggingFaceFormModelIdSchema.make("hf:owner/second/second-q4.gguf")
       await act(async () => {
         actions.install(first)
         actions.install(second)
         await Effect.runPromise(Effect.sleep("20 millis"))
       })
-      expect(started).toEqual([{ modelId: first }, { modelId: second }])
+      expect(started).toEqual([{ modelId: first, context: Option.none() }, { modelId: second, context: Option.none() }])
       expect(completed).toBe(0)
       await act(async () => {
         await Effect.runPromise(Deferred.succeed(release, undefined))
@@ -221,6 +223,48 @@ describe("shared local-model command hooks", () => {
         await Effect.runPromise(Effect.sleep("20 millis"))
       })
       for (const id of [0, 1]) expect(statuses.get(id)).toEqual({ pending: false, failure: Option.some("The model may still be running. Try stopping it again.") })
+    } finally {
+      if (renderer) await act(async () => renderer.unmount())
+      registry.dispose()
+    }
+  })
+
+  it("reports a rejected LoadLocalModel command via useLocalModelCommandStatuses", async () => {
+    const rejection = new LocalModelMutationFailed({
+      code: "memory_shortage",
+      message: "requires 18 GB and 17 GB available",
+      retryable: true,
+    })
+    const { client } = makeFakeAgentClient(() => {}, {
+      command: (tag) => tag === "LoadLocalModel"
+        ? Effect.fail(rejection)
+        : Effect.dieMessage(`Unexpected command: ${tag}`),
+    })
+    const registry = Registry.make({ defaultIdleTTL: 5_000 })
+    let actions!: ReturnType<typeof useLocalModelMutations>
+    let observed: ReturnType<typeof useLocalModelCommandStatuses> = new Map()
+    const Probe = () => {
+      actions = useLocalModelMutations()
+      observed = useLocalModelCommandStatuses()
+      return null
+    }
+    let renderer!: ReactTestRenderer
+    try {
+      await act(async () => {
+        renderer = create(createElement(RegistryContext.Provider, { value: registry },
+          createElement(AgentClientProvider, { tag: client, children: createElement(Probe) })))
+        await Effect.runPromise(Effect.sleep("20 millis"))
+      })
+      const modelId = HuggingFaceFormModelIdSchema.make("hf:owner/qwen3.8/qwen3.8-q4.gguf")
+      await act(async () => {
+        actions.load(modelId)
+        await Effect.runPromise(Effect.sleep("20 millis"))
+      })
+      expect(observed.get(modelId)).toEqual({
+        pending: false,
+        pendingOperations: [],
+        failures: [{ operation: "load", rejection: Option.some(rejection) }],
+      })
     } finally {
       if (renderer) await act(async () => renderer.unmount())
       registry.dispose()

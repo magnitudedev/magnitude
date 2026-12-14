@@ -3,12 +3,13 @@
 // the [M, H + 2KV, WP] operand rows: H query heads, then KV key heads, then KV
 // value heads (W = 4P, WP = W rounded up to 16, the pad zero); the attend launch runs 64 query rows of one head per block over the
 // keys of their spans. Bodies in lib/vision/vision.cuh.
+#define KERNEL_A SEISMIC_ELEMENT_A
 #include "lib/vision/vision.cuh"
 
 using vision::u32;
 using vision::u64;
 using vision::u8;
-typedef element::Act A;
+typedef activation::Act A;
 
 constexpr u64 H = (u64)SEISMIC_DIM_KV * SEISMIC_DIM_G;
 constexpr u64 SLOTS = H + 2 * (u64)SEISMIC_DIM_KV;
@@ -44,8 +45,7 @@ extern "C" __global__ void vision_attention_prepare(SEISMIC_KERNEL_PARAMS) {
 extern "C" __global__ void vision_attention_attend(SEISMIC_KERNEL_PARAMS) {
     __shared__ vision::AttendShared<WP> shared;
     const float scale = (int)SEISMIC_PARAM_UNIT_SCALE != 0 ? 1.0f : rsqrtf(float(W));
-    const int *spans =
-        SEISMIC_DIM_WS == 1 ? reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_SPANS)) : nullptr;
-    vision::attend<A, W, WP>(shared, OPERANDS, SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER), (u32)SEISMIC_DIM_M, H,
+    const int *spans = reinterpret_cast<const int *>(SEISMIC_PTR(SEISMIC_BUFFER_SPANS));
+    vision::attend<A, W, WP>(shared, OPERANDS, SEISMIC_RESULT_0_OUT, (u32)SEISMIC_DIM_M, H,
                              SEISMIC_DIM_G, scale, spans);
 }

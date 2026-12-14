@@ -20,11 +20,11 @@ use magnitude_family_contracts::ModelDefinition;
 use magnitude_scheduler::{
     owner::Status,
     protocol::{AdmitRequest, RequestSnapshot, RoomAnswer, RoomGrant, WorkerCommand, WorkerReply},
-    publication::{Publication, PublicationReceiver},
+    publication::{Publication, PublicationReceiver, Retirement},
     worker::{Call, CallError, Client, DispatchError, Worker},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, Condvar, Mutex},
@@ -87,30 +87,27 @@ pub(crate) fn spawn_reader(
     mut receiver: impl MessageReceiver<HostMessage>,
     signal: Arc<Signal>,
 ) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("magnitude-worker-reader".into())
-        .spawn(move || loop {
-            match receiver.receive() {
-                Ok(Some(message)) => signal.push(Inbound::Message(message)),
-                Ok(None) => {
-                    signal.push(Inbound::Disconnected(None));
-                    return;
-                }
-                Err(error) => {
-                    signal.push(Inbound::Disconnected(Some(error)));
-                    return;
-                }
+    seismic::threads::spawn("magnitude-worker-reader", move || loop {
+        match receiver.receive() {
+            Ok(Some(message)) => signal.push(Inbound::Message(message)),
+            Ok(None) => {
+                signal.push(Inbound::Disconnected(None));
+                return;
             }
-        })
-        .expect("spawn the worker reader thread")
+            Err(error) => {
+                signal.push(Inbound::Disconnected(Some(error)));
+                return;
+            }
+        }
+    })
+    .expect("spawn the worker reader thread")
 }
 
-struct PendingAdmission {
-    id: HostRequestId,
-    call: Call<UnloadCause>,
-    output_capacity: usize,
-    stop: bool,
-    cancelled: bool,
+/// Host intent recorded while an admission call is still in flight.
+enum PendingDisposition {
+    Open,
+    Stop,
+    Cancelled,
 }
 
 /// The measurement room's claim: dispatched to the execution owner, then
@@ -120,38 +117,68 @@ enum RoomClaim {
     Claimed(RoomGrant),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamAnswer {
+    AwaitingBegin,
+    Admitted,
+}
+
 struct Stream {
     request: RequestId,
     receiver: PublicationReceiver,
     credit: u64,
-    /// Its host was answered: admitted once it began, or refused for what
-    /// it published before ([`Stream::answer`]).
-    answered: bool,
+    /// Whether the host has been answered admitted ([`Stream::answer`]).
+    answer: StreamAnswer,
 }
 
 impl Stream {
+    fn new(request: RequestId, receiver: PublicationReceiver, output_capacity: usize) -> Self {
+        Self {
+            request,
+            receiver,
+            credit: output_capacity as u64,
+            answer: StreamAnswer::AwaitingBegin,
+        }
+    }
+
     /// Its host's answer, once it can be given: admitted once the request
     /// began, or once it published anything else first (`read`: what it
     /// published, `None` once its stream ended; `None` before a
     /// publication is read); refused when it failed before it began.
     fn answer(&mut self, id: HostRequestId, read: Option<Option<&Publication>>) -> Option<WorkerMessage> {
-        if self.answered {
+        if self.answer == StreamAnswer::Admitted {
             return None;
         }
         // The request begins before anything it publishes, so this reads
         // whether it began before what was read.
-        let answer = match (self.receiver.began(), read) {
-            (true, _) => WorkerMessage::Admitted { request_id: id },
-            (false, None) => return None,
-            (false, Some(Some(Publication::Failed(error)))) => WorkerMessage::AdmissionRefused {
+        match (self.receiver.began(), read) {
+            (false, None) => None,
+            (false, Some(Some(Publication::Failed(error)))) => Some(WorkerMessage::AdmissionRefused {
                 request_id: id,
                 error: error.clone().into(),
-            },
-            (false, Some(_)) => WorkerMessage::Admitted { request_id: id },
-        };
-        self.answered = true;
-        Some(answer)
+            }),
+            (true, _) | (false, Some(_)) => {
+                self.answer = StreamAnswer::Admitted;
+                Some(WorkerMessage::Admitted { request_id: id })
+            }
+        }
     }
+}
+
+/// Lifecycle of one host request owned by the session.
+enum HostRequest {
+    Admitting {
+        call: Call<UnloadCause>,
+        output_capacity: usize,
+        disposition: PendingDisposition,
+    },
+    Streaming {
+        stream: Stream,
+        /// `Some` until `WorkerMessage::Retired` has been sent for this request.
+        /// Scheduler retirement is observed independently of host output credit.
+        retirement: Option<Retirement>,
+    },
+    Retiring(Retirement),
 }
 
 /// What readiness fixed about the loaded model that the session needs.
@@ -159,9 +186,8 @@ pub(crate) struct Loaded {
     pub execution: Worker<UnloadCause>,
     pub binding: GenerationBinding,
     pub definition: ModelDefinition,
-    /// The model's host-resident tables' bytes, which the census reports in
-    /// host RAM (`AllocationCensus::classify`).
-    pub host_table_bytes: u64,
+    /// The census as the owner counts it changing ([`WorkerMessage::Census`]).
+    pub census: Arc<super::execution::CensusWatch>,
 }
 
 pub(crate) struct Session {
@@ -170,10 +196,8 @@ pub(crate) struct Session {
     waker: Waker,
     loaded: Loaded,
     client: Client<UnloadCause>,
-    admissions: Vec<PendingAdmission>,
-    streams: BTreeMap<HostRequestId, Stream>,
-    /// Commands the host awaits no reply to (stops, the measurement room's
-    /// release, repricing): only a refusal is reported.
+    requests: BTreeMap<HostRequestId, HostRequest>,
+    /// Commands the host awaits no reply to (stops, process attachment, repricing).
     unanswered: Vec<Call<UnloadCause>>,
     /// The measurement room's claim, until its answer is sent.
     room: Option<(RoomClaimId, RoomClaim)>,
@@ -202,8 +226,7 @@ impl Session {
             waker,
             loaded,
             client,
-            admissions: Vec::new(),
-            streams: BTreeMap::new(),
+            requests: BTreeMap::new(),
             unanswered: Vec::new(),
             room: None,
             statuses: Vec::new(),
@@ -220,6 +243,11 @@ impl Session {
     /// load, stopped, its durable effects made, still holding the device.
     pub fn run(mut self) -> (WorkerExit, Loaded) {
         loop {
+            match self.progress() {
+                Ok(Flow::Continue) => {}
+                Ok(Flow::Exit(exit)) => return self.finish(exit),
+                Err(error) => return self.finish(WorkerExit::TransportFailed(error.to_string())),
+            }
             let inbound = self.signal.wait();
             for inbound in inbound {
                 let flow = match inbound {
@@ -234,11 +262,6 @@ impl Session {
                     Err(error) => return self.finish(WorkerExit::TransportFailed(error.to_string())),
                 }
             }
-            match self.progress() {
-                Ok(Flow::Continue) => {}
-                Ok(Flow::Exit(exit)) => return self.finish(exit),
-                Err(error) => return self.finish(WorkerExit::TransportFailed(error.to_string())),
-            }
         }
     }
 
@@ -247,8 +270,7 @@ impl Session {
     /// (`magnitude_executor::settle`). Only then is a shutdown answered, so
     /// its answer means nothing remains but releasing what the load holds.
     fn finish(mut self, exit: WorkerExit) -> (WorkerExit, Loaded) {
-        self.admissions.clear();
-        self.streams.clear();
+        self.requests.clear();
         self.unanswered.clear();
         self.room = None;
         self.statuses.clear();
@@ -286,39 +308,37 @@ impl Session {
                 request_id,
                 batches,
             } => {
-                if let Some(stream) = self.streams.get_mut(&request_id) {
+                if let Some(HostRequest::Streaming { stream, .. }) = self.requests.get_mut(&request_id) {
                     stream.credit = stream.credit.saturating_add(u64::from(batches));
                 }
             }
-            HostMessage::Stop { request_id } => {
-                if let Some(pending) = self
-                    .admissions
-                    .iter_mut()
-                    .find(|pending| pending.id == request_id)
-                {
-                    pending.stop = true;
-                } else if let Some(stream) = self.streams.get(&request_id) {
-                    match self.dispatch(WorkerCommand::Stop {
-                        request: stream.request,
-                    }) {
+            HostMessage::Stop { request_id } => match self.requests.get_mut(&request_id) {
+                Some(HostRequest::Admitting { disposition, .. }) => {
+                    if matches!(disposition, PendingDisposition::Open) {
+                        *disposition = PendingDisposition::Stop;
+                    }
+                }
+                Some(HostRequest::Streaming { stream, .. }) => {
+                    let request = stream.request;
+                    match self.dispatch(WorkerCommand::Stop { request }) {
                         Ok(call) => self.unanswered.push(call),
                         Err(error) => self.fail_stream(request_id, error)?,
                     }
                 }
-            }
-            HostMessage::Cancel { request_id } => {
-                if let Some(pending) = self
-                    .admissions
-                    .iter_mut()
-                    .find(|pending| pending.id == request_id)
-                {
-                    pending.cancelled = true;
+                Some(HostRequest::Retiring(_)) | None => {}
+            },
+            HostMessage::Cancel { request_id } => match self.requests.get_mut(&request_id) {
+                Some(HostRequest::Admitting { disposition, .. }) => {
+                    *disposition = PendingDisposition::Cancelled;
                 }
-                // Dropping the receiver wakes the owner to release the request.
-                self.streams.remove(&request_id);
-            }
-            HostMessage::Status { request_id } => match self.streams.get(&request_id) {
-                Some(stream) => match self.dispatch(WorkerCommand::Status {
+                Some(HostRequest::Streaming { .. }) => {
+                    // Dropping the receiver wakes the owner to release the request.
+                    self.retire_stream(request_id);
+                }
+                Some(HostRequest::Retiring(_)) | None => {}
+            },
+            HostMessage::Status { request_id } => match self.requests.get(&request_id) {
+                Some(HostRequest::Streaming { stream, .. }) => match self.dispatch(WorkerCommand::Status {
                     request: stream.request,
                 }) {
                     Ok(call) => self.statuses.push((request_id, call)),
@@ -327,16 +347,15 @@ impl Session {
                         progress: None,
                     })?,
                 },
-                None => self.send(WorkerMessage::Status {
+                _ => self.send(WorkerMessage::Status {
                     request_id,
                     progress: None,
                 })?,
             },
-            HostMessage::Observe => {
-                if let Ok(call) = self.dispatch(WorkerCommand::Observe) {
-                    self.observations.push(call);
-                }
-            }
+            HostMessage::Observe => match self.dispatch(WorkerCommand::Observe) {
+                Ok(call) => self.observations.push(call),
+                Err(error) => self.send(WorkerMessage::Observed { observation: Err(undispatched(error)) })?,
+            },
             HostMessage::ClaimMeasurementRoom { claim, bytes } => {
                 match self.dispatch(WorkerCommand::ClaimMeasurementRoom { bytes }) {
                     Ok(call) => self.room = Some((claim, RoomClaim::Dispatched(call))),
@@ -346,10 +365,11 @@ impl Session {
                     })?,
                 }
             }
+            HostMessage::AttachMeasurementProcess { process } => self.unanswer(WorkerCommand::AttachMeasurementProcess { process }),
             HostMessage::ReleaseMeasurementRoom => {
                 // A claim not yet answered is withdrawn with it.
                 self.room = None;
-                self.unanswer(WorkerCommand::ReleaseMeasurementRoom);
+                self.client.release_measurement_room();
             }
             HostMessage::Reprice => self.unanswer(WorkerCommand::Reprice),
             // Answered once the load has stopped (`Session::finish`).
@@ -374,22 +394,19 @@ impl Session {
         let id = admission.request_id;
         match self.bind(admission) {
             Ok((command, output_capacity)) => match self.dispatch(command) {
-                Ok(call) => self.admissions.push(PendingAdmission {
-                    id,
-                    call,
-                    output_capacity,
-                    stop: false,
-                    cancelled: false,
-                }),
-                Err(error) => self.send(WorkerMessage::AdmissionRefused {
-                    request_id: id,
-                    error: undispatched(error),
-                })?,
+                Ok(call) => {
+                    self.requests.insert(
+                        id,
+                        HostRequest::Admitting {
+                            call,
+                            output_capacity,
+                            disposition: PendingDisposition::Open,
+                        },
+                    );
+                }
+                Err(error) => self.refuse(id, undispatched(error))?,
             },
-            Err(error) => self.send(WorkerMessage::AdmissionRefused {
-                request_id: id,
-                error,
-            })?,
+            Err(error) => self.refuse(id, error)?,
         }
         Ok(())
     }
@@ -426,7 +443,13 @@ impl Session {
         let seed = self
             .loaded
             .binding
-            .seed(constraint.as_ref(), options, input.tokens(), input.layout())
+            .seed(
+                constraint.as_ref(),
+                options,
+                input.tokens(),
+                input.layout(),
+                input.prompt_coordinates(),
+            )
             .map_err(invalid)?;
         Ok((
             WorkerCommand::Admit(AdmitRequest {
@@ -439,15 +462,38 @@ impl Session {
         ))
     }
 
+    fn refuse(&self, id: HostRequestId, error: RequestError) -> Result<(), TransportError> {
+        self.send(WorkerMessage::AdmissionRefused { request_id: id, error })?;
+        self.send(WorkerMessage::Retired { request_id: id })
+    }
+
+    /// End a streaming request, retaining its retirement handle if the
+    /// scheduler has not retired it yet.
+    fn retire_stream(&mut self, id: HostRequestId) -> Option<Stream> {
+        if !matches!(self.requests.get(&id), Some(HostRequest::Streaming { .. })) {
+            return None;
+        }
+        let Some(HostRequest::Streaming { stream, retirement }) = self.requests.remove(&id) else {
+            unreachable!()
+        };
+        if let Some(retirement) = retirement {
+            self.requests.insert(id, HostRequest::Retiring(retirement));
+        }
+        Some(stream)
+    }
+
     fn fail_stream(
         &mut self,
         id: HostRequestId,
         error: DispatchError<UnloadCause>,
     ) -> Result<(), TransportError> {
-        if self.streams.remove(&id).is_some() {
-            self.send(WorkerMessage::Failed {
-                request_id: id,
-                error: undispatched(error),
+        if let Some(stream) = self.retire_stream(id) {
+            let error = undispatched(error);
+            self.send(match stream.answer {
+                StreamAnswer::Admitted => WorkerMessage::Failed { request_id: id, error },
+                StreamAnswer::AwaitingBegin => {
+                    WorkerMessage::AdmissionRefused { request_id: id, error }
+                }
             })?;
         }
         Ok(())
@@ -466,15 +512,24 @@ impl Session {
             self.unloading = self.client.poll_stopped(&self.waker);
         }
         let waker = self.waker.clone();
-        let mut index = 0;
-        while index < self.admissions.len() {
-            let Poll::Ready(reply) = Self::poll_call(&waker, &mut self.admissions[index].call)
+        let mut ready_admissions = Vec::new();
+        for (&id, request) in &mut self.requests {
+            if let HostRequest::Admitting { call, .. } = request {
+                if let Poll::Ready(reply) = Self::poll_call(&waker, call) {
+                    ready_admissions.push((id, reply));
+                }
+            }
+        }
+        for (id, reply) in ready_admissions {
+            let Some(HostRequest::Admitting {
+                output_capacity,
+                disposition,
+                ..
+            }) = self.requests.remove(&id)
             else {
-                index += 1;
-                continue;
+                unreachable!("ready admission must still be admitting");
             };
-            let pending = self.admissions.swap_remove(index);
-            self.admitted(pending, reply)?;
+            self.admitted(id, output_capacity, disposition, reply)?;
         }
         self.unanswered.retain_mut(|call| match Self::poll_call(&waker, call) {
             Poll::Pending => true,
@@ -541,32 +596,23 @@ impl Session {
             self.observations.swap_remove(index);
             match reply {
                 Ok(WorkerReply::Observed {
-                    reconciliation,
+                    stores: allocations,
                     readings,
                     serving,
-                }) => match AllocationCensus::classify(
-                    &reconciliation,
-                    self.loaded.host_table_bytes,
-                    serving,
-                ) {
-                    Ok(census) => {
-                        let stores = readings
-                            .iter()
-                            .map(|reading| StoreHeadroom {
-                                store: reading.identity.clone(),
-                                headroom_bytes: reading.headroom_bytes,
-                            })
-                            .collect();
-                        self.send(WorkerMessage::Observed {
-                            observation: Ok(MemoryObservation { census, stores }),
-                        })?
-                    }
-                    Err(reason) => {
-                        return Ok(Flow::Exit(WorkerExit::Unloaded(UnloadCause::Internal {
-                            reason,
-                        })))
-                    }
-                },
+                }) => {
+                    let census = AllocationCensus { stores: allocations, serving };
+                    let stores = readings
+                        .iter()
+                        .map(|reading| StoreHeadroom {
+                            store: reading.identity.clone(),
+                            headroom_bytes: reading.headroom_bytes,
+                            physical_free_bytes: Some(reading.physical_free_bytes),
+                        })
+                        .collect();
+                    self.send(WorkerMessage::Observed {
+                        observation: Ok(MemoryObservation { census, stores }),
+                    })?
+                }
                 Ok(_) => self.send(WorkerMessage::Observed {
                     observation: Err(RequestError::internal(
                         "execution owner returned an invalid observation reply",
@@ -580,9 +626,40 @@ impl Session {
                 })?,
             }
         }
+        if let Some(census) = self.loaded.census.take(&self.waker) {
+            self.send(WorkerMessage::Census { census })?;
+        }
         self.forward_streams()?;
+        let mut retired = Vec::new();
+        let unloading = self.unloading.is_some();
+        self.requests.retain(|&id, request| match request {
+            HostRequest::Admitting { .. } => true,
+            HostRequest::Streaming { retirement, .. } => {
+                if let Some(pending) = retirement {
+                    if unloading || pending.poll(&waker).is_ready() {
+                        *retirement = None;
+                        retired.push(id);
+                    }
+                }
+                true
+            }
+            HostRequest::Retiring(retirement) => {
+                if unloading || retirement.poll(&waker).is_ready() {
+                    retired.push(id);
+                    false
+                } else {
+                    true
+                }
+            }
+        });
+        if !retired.is_empty() {
+            let mut outbound = self.outbound.lock().unwrap();
+            for id in retired {
+                outbound.send(WorkerMessage::Retired { request_id: id })?;
+            }
+        }
         if let Some(cause) = &self.unloading {
-            if self.streams.is_empty() && self.admissions.is_empty() {
+            if self.requests.is_empty() {
                 let cause = cause.clone();
                 self.send(WorkerMessage::Unloaded {
                     cause: cause.clone(),
@@ -595,44 +672,56 @@ impl Session {
 
     fn admitted(
         &mut self,
-        pending: PendingAdmission,
+        id: HostRequestId,
+        output_capacity: usize,
+        disposition: PendingDisposition,
         reply: Result<WorkerReply, CallError<UnloadCause>>,
     ) -> Result<(), TransportError> {
-        let refused = |error| WorkerMessage::AdmissionRefused {
-            request_id: pending.id,
-            error,
-        };
         match reply {
             Ok(WorkerReply::Admitted { request, receiver }) => {
-                if pending.cancelled {
-                    // Dropping the receiver releases the request.
-                    return Ok(());
-                }
-                // Its host is answered once it begins.
-                self.streams.insert(
-                    pending.id,
-                    Stream {
-                        request,
-                        receiver,
-                        credit: pending.output_capacity as u64,
-                        answered: false,
-                    },
-                );
-                if pending.stop {
-                    match self.dispatch(WorkerCommand::Stop { request }) {
-                        Ok(call) => self.unanswered.push(call),
-                        Err(error) => self.fail_stream(pending.id, error)?,
+                let retirement = receiver.retirement();
+                match disposition {
+                    PendingDisposition::Cancelled => {
+                        self.requests.insert(id, HostRequest::Retiring(retirement));
                     }
+                    PendingDisposition::Open => {
+                        // Its host is answered once it begins.
+                        self.requests.insert(
+                            id,
+                            HostRequest::Streaming {
+                                stream: Stream::new(request, receiver, output_capacity),
+                                retirement: Some(retirement),
+                            },
+                        );
+                    }
+                    PendingDisposition::Stop => match self.dispatch(WorkerCommand::Stop { request })
+                    {
+                        Ok(call) => {
+                            self.unanswered.push(call);
+                            self.requests.insert(
+                                id,
+                                HostRequest::Streaming {
+                                    stream: Stream::new(request, receiver, output_capacity),
+                                    retirement: Some(retirement),
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            self.requests.insert(id, HostRequest::Retiring(retirement));
+                            self.send(WorkerMessage::AdmissionRefused {
+                                request_id: id,
+                                error: undispatched(error),
+                            })?;
+                        }
+                    },
                 }
                 Ok(())
             }
-            Ok(WorkerReply::AdmissionRefused(error)) => self.send(refused(error.into())),
-            Ok(_) => self.send(refused(RequestError::internal(
-                "execution owner returned an invalid admission reply",
-            ))),
-            Err(CallError::Refused(reason)) => self.send(refused(RequestError::internal(reason))),
+            Ok(WorkerReply::AdmissionRefused(error)) => self.refuse(id, error.into()),
+            Ok(_) => unreachable!("the owner returned an invalid admission reply"),
+            Err(CallError::Refused(reason)) => self.refuse(id, RequestError::internal(reason)),
             Err(CallError::Stopped(cause)) => {
-                self.send(refused(RequestError::ModelUnloaded { cause }))
+                self.refuse(id, RequestError::ModelUnloaded { cause })
             }
         }
     }
@@ -642,32 +731,39 @@ impl Session {
     /// admitted once it began (became resident), or once it published
     /// anything else first; one that failed before it began is refused, so
     /// a request is never answered admitted and then refused for what kept
-    /// it from beginning. The host drains its buffer before a request's
-    /// terminal outcome, so a terminal behind exhausted credit arrives with
-    /// the next credit.
+    /// it from beginning. Once execution stops it produces nothing more: move
+    /// the bounded remainder of each stream to the host in order, so a paused
+    /// reader cannot keep the stopped worker alive.
     fn forward_streams(&mut self) -> Result<(), TransportError> {
         let mut context = Context::from_waker(&self.waker);
-        let mut finished = BTreeSet::new();
+        let mut finished = Vec::new();
         let mut messages = Vec::new();
-        for (&id, stream) in &mut self.streams {
-            // Read before the publication below: the request begins before
-            // anything it publishes.
-            messages.extend(stream.answer(id, None));
-            while stream.credit > 0 {
+        for (&id, request) in &mut self.requests {
+            let HostRequest::Streaming { stream, .. } = request else {
+                continue;
+            };
+            while stream.credit > 0 || self.unloading.is_some() {
                 let publication = stream.receiver.poll_next(&mut context);
                 if let Poll::Ready(publication) = &publication {
                     let answer = stream.answer(id, Some(publication.as_ref()));
                     if let Some(refused @ WorkerMessage::AdmissionRefused { .. }) = answer {
                         messages.push(refused);
-                        finished.insert(id);
+                        finished.push(id);
                         break;
                     }
                     messages.extend(answer);
                 }
                 match publication {
-                    Poll::Pending => break,
+                    Poll::Pending => {
+                        // poll_next armed the wake before we check began. A
+                        // concurrent begin is visible here or wakes us again.
+                        messages.extend(stream.answer(id, None));
+                        break;
+                    }
                     Poll::Ready(Some(Publication::Output(tokens))) => {
-                        stream.credit -= 1;
+                        if self.unloading.is_none() {
+                            stream.credit -= 1;
+                        }
                         messages.push(WorkerMessage::Output {
                             request_id: id,
                             tokens,
@@ -689,7 +785,7 @@ impl Session {
                                 predicted_ns: timings.predicted_ns,
                             },
                         });
-                        finished.insert(id);
+                        finished.push(id);
                         break;
                     }
                     Poll::Ready(Some(Publication::Failed(error))) => {
@@ -697,7 +793,7 @@ impl Session {
                             request_id: id,
                             error: error.into(),
                         });
-                        finished.insert(id);
+                        finished.push(id);
                         break;
                     }
                     Poll::Ready(None) => {
@@ -707,18 +803,20 @@ impl Session {
                                 "publication stream ended without a terminal outcome",
                             ),
                         });
-                        finished.insert(id);
+                        finished.push(id);
                         break;
                     }
                 }
             }
         }
         for id in finished {
-            self.streams.remove(&id);
+            self.retire_stream(id);
         }
-        let mut outbound = self.outbound.lock().unwrap();
-        for message in messages {
-            outbound.send(message)?;
+        if !messages.is_empty() {
+            let mut outbound = self.outbound.lock().unwrap();
+            for message in messages {
+                outbound.send(message)?;
+            }
         }
         Ok(())
     }
@@ -740,13 +838,6 @@ fn progress(snapshot: RequestSnapshot) -> RequestProgress {
             Status::OutputBlocked => RequestState::OutputBlocked,
             Status::Preempted => RequestState::Preempted,
             Status::MemoryBlocked => RequestState::MemoryBlocked,
-            Status::CapacityBlocked {
-                required,
-                available,
-            } => RequestState::CapacityBlocked {
-                required,
-                available,
-            },
             Status::Terminal(finish) => RequestState::Finished(finish),
         },
         prompt_tokens: snapshot.prompt_tokens,
@@ -760,21 +851,22 @@ fn progress(snapshot: RequestSnapshot) -> RequestProgress {
 mod tests {
     use super::*;
     use crate::inputs::{BpeConfig, ByteBpeTokenizer, PieceKind, TokenId};
-    use crate::worker::execution::ExecutionOwner;
+    use crate::worker::execution::{CensusWatch, ExecutionOwner};
     use magnitude_chat::{Normalization, PieceEncoding};
     use magnitude_executor::fixtures::{bank_backends, banked, tiny_definition};
     use magnitude_generation::Plain;
     use magnitude_scheduler::{
         owner::Owner,
         publication::{PublicationQueue, RequestError as Scheduled},
-        worker::{Driven, Wakes},
+        worker::{Driven, Event, Reread, Wakes},
         ServiceLimits,
     };
+    use std::collections::BTreeSet;
     use std::time::{Duration, Instant};
 
     fn stream() -> (magnitude_scheduler::publication::PublicationSender, Stream) {
         let (sender, receiver) = PublicationQueue::bounded(1, |_| {}).unwrap();
-        (sender, Stream { request: RequestId(1), receiver, credit: 1, answered: false })
+        (sender, Stream::new(RequestId(1), receiver, 1))
     }
 
     /// A request is answered admitted once it began, and only once; one
@@ -789,13 +881,13 @@ mod tests {
         assert!(matches!(began.answer(id, None), Some(WorkerMessage::Admitted { request_id }) if request_id == id));
         assert!(began.answer(id, None).is_none(), "answered once");
         // Failed after it began: admitted already, the failure is its own.
-        let failed = Publication::Failed(Scheduled::MemoryReclaim);
+        let failed = Publication::Failed(Scheduled::WorkerClosed);
         assert!(began.answer(id, Some(Some(&failed))).is_none());
 
         let (_sender, mut refused) = stream();
         assert!(matches!(
             refused.answer(id, Some(Some(&failed))),
-            Some(WorkerMessage::AdmissionRefused { error: RequestError::MemoryReclaim, .. })
+            Some(WorkerMessage::AdmissionRefused { error: RequestError::WorkerLost { .. }, .. })
         ));
 
         let (_sender, mut ended) = stream();
@@ -842,12 +934,14 @@ mod tests {
     /// sends the host.
     fn session(backend: seismic::BackendName) -> (Session, Arc<Mutex<Vec<WorkerMessage>>>) {
         let limits = ServiceLimits {
-            prefill_tokens: 2,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(2),
             decode_tokens: 2,
             decode_share: 0.5,
             locality_seconds: 1.0,
             conversations: std::num::NonZeroUsize::MIN,
         };
+        let census = Arc::new(CensusWatch::default());
+        let owner_census = census.clone();
         let spawned = Worker::spawn(
             move |wakes| {
                 let (domain, bindings) = banked(backend, 4, 4);
@@ -855,20 +949,119 @@ mod tests {
                 // Priced by no kernel cache: every input unavailable.
                 let request = magnitude_executor::platform::DeviceRequest::Backend(backend);
                 let (pricing, _) = crate::execution::LoadPricing::fixture(request, true, None);
-                Ok(Box::new(ExecutionOwner::new(owner, Arc::new(Plain), pricing)) as Box<dyn Driven<Stopped = UnloadCause>>)
+                Ok(Box::new(ExecutionOwner::new(owner, Arc::new(Plain), pricing, owner_census)) as Box<dyn Driven<Stopped = UnloadCause>>)
             },
             usize::MAX,
         );
         let execution = spawned.unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+        recorded_session(execution, census)
+    }
+
+    fn recorded_session(execution: Worker<UnloadCause>, census: Arc<CensusWatch>) -> (Session, Arc<Mutex<Vec<WorkerMessage>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let outbound: Outbound = Arc::new(Mutex::new(Box::new(Recorded(sent.clone()))));
         let loaded = Loaded {
             execution,
             binding: binding(),
             definition: tiny_definition(),
-            host_table_bytes: 0,
+            census,
         };
         (Session::new(outbound, Arc::new(Signal::default()), loaded), sent)
+    }
+
+    fn control_session() -> (Session, Arc<Mutex<Vec<WorkerMessage>>>) {
+        struct Control { closing: bool }
+
+        impl Driven for Control {
+            type Stopped = UnloadCause;
+
+            fn command(&mut self, command: WorkerCommand, _: u64) -> Result<WorkerReply, String> {
+                assert!(matches!(command, WorkerCommand::Status { .. }));
+                Ok(WorkerReply::Status(None))
+            }
+
+            fn event(&mut self, event: Event, _: u64) {
+                assert!(matches!(event, Event::Close));
+                self.closing = true;
+            }
+
+            fn run(&mut self, _: u64) -> Result<Reread, UnloadCause> {
+                if self.closing { Err(UnloadCause::Shutdown) } else { Ok(Reread::Settled) }
+            }
+        }
+
+        let execution = Worker::spawn(|_| Ok(Box::new(Control { closing: false })), 1).unwrap();
+        recorded_session(execution, Arc::new(CensusWatch::default()))
+    }
+
+    #[test]
+    fn observation_is_answered_when_the_command_queue_is_full() {
+        let (mut session, sent) = control_session();
+        let _held = session.dispatch(WorkerCommand::Status { request: RequestId(1) }).unwrap();
+        session.handle(HostMessage::Observe).unwrap();
+        assert!(matches!(sent.lock().unwrap().as_slice(), [WorkerMessage::Observed {
+            observation: Err(RequestError::Overloaded)
+        }]));
+    }
+
+    #[test]
+    fn unloading_drains_accepted_output_before_retirement_without_credit() {
+        let (mut session, sent) = control_session();
+        let (mut sender, mut stream) = stream();
+        stream.credit = 0;
+        stream.answer = StreamAnswer::Admitted;
+        let id = HostRequestId(5);
+        let retirement = stream.receiver.retirement();
+        session.requests.insert(
+            id,
+            HostRequest::Streaming {
+                stream,
+                retirement: Some(retirement),
+            },
+        );
+        sender.try_output(vec![magnitude_generation::OutputToken { index: 0, token: TokenId(7) }]).unwrap();
+        sender.fail(Scheduled::WorkerClosed);
+        session.forward_streams().unwrap();
+        assert!(sent.lock().unwrap().is_empty());
+
+        session.loaded.execution.stop();
+        assert!(matches!(session.progress(), Ok(Flow::Exit(_))));
+        let sent = sent.lock().unwrap();
+        assert!(matches!(sent.as_slice(), [
+            WorkerMessage::Output { request_id: output, .. },
+            WorkerMessage::Failed { request_id: failed, .. },
+            WorkerMessage::Retired { request_id: retired },
+            WorkerMessage::Unloaded { .. }
+        ] if *output == id && *failed == id && *retired == id));
+    }
+
+    #[test]
+    fn run_exits_immediately_when_execution_stopped_before_session_started() {
+        struct AlreadyStopped;
+
+        impl Driven for AlreadyStopped {
+            type Stopped = UnloadCause;
+
+            fn command(&mut self, _: WorkerCommand, _: u64) -> Result<WorkerReply, String> {
+                unreachable!("no command is sent")
+            }
+
+            fn event(&mut self, _: Event, _: u64) {}
+
+            fn run(&mut self, _: u64) -> Result<Reread, UnloadCause> {
+                Err(UnloadCause::Shutdown)
+            }
+        }
+
+        let mut execution = Worker::spawn(|_| Ok(Box::new(AlreadyStopped)), 1).unwrap();
+        execution.stop();
+        let (session, sent) = recorded_session(execution, Arc::new(CensusWatch::default()));
+        let (exit, _) = session.run();
+        assert!(matches!(exit, WorkerExit::Unloaded(UnloadCause::Shutdown)));
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [WorkerMessage::Unloaded { cause: UnloadCause::Shutdown }]
+        ));
     }
 
     /// The room answers the session has sent the host, in order.

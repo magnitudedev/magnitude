@@ -31,11 +31,13 @@
 
 use crate::driver::{self, Edge, KernelNodeParams};
 use crate::executor::Device;
+use crate::CudaPtxPrograms;
 use seismic_compiler::errors::ExecutionError;
+use seismic_native_target::{ProgramEntry, ProgramSource};
 use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
-use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_int, c_void};
+use std::sync::{Mutex, OnceLock};
 
 /// The granules each measurement spans at least: each term is resolved to
 /// a granule in this many, what the free memory's granular readings allow.
@@ -48,9 +50,12 @@ const CHAIN: u64 = 1024;
 const MOST_UNITS: u64 = 1 << 16;
 
 /// The empty kernel a calibration node launches, taking one word, as PTX
-/// the driver loads (NUL-terminated), and its entry.
+/// (NUL-terminated, as the driver's loader reads it), and its entry.
+/// Targets `PtxTarget::BASELINE` (`sm_80` / PTX 7.1), matching the backend's
+/// admission floor (`ComputeCapability::SM80`) rather than deprecated Maxwell
+/// (`sm_50`) PTX targets.
 const KERNEL: (&str, &str) = (
-    ".version 7.0\n.target sm_50\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
+    ".version 7.1\n.target sm_80\n.address_size 64\n.visible .entry seismic_graph(.param .u64 seismic_word)\n{\n\tret;\n}\n\0",
     "seismic_graph",
 );
 
@@ -63,92 +68,352 @@ pub const UNMEASURED: GraphCost = GraphCost::Pooled { graph: 256 << 10, launch: 
 /// Each device's measured cost ([`graph_cost`]), by ordinal.
 static COSTS: Mutex<BTreeMap<u32, GraphCost>> = Mutex::new(BTreeMap::new());
 
+/// `CUDA_ERROR_NOT_SUPPORTED`.
+const CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
+
+/// Why a CUDA device's driver failed the minimal graph-support probe required
+/// for execution and graph-memory measurement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GraphSupportError {
+    /// A required CUDA graph driver entry point is absent from the loaded library.
+    MissingSymbol(&'static str),
+    /// The driver returned `CUDA_ERROR_NOT_SUPPORTED` (801) for a required
+    /// graph operation (for example ZLUDA shims that stub `cuGraphAddKernelNode`
+    /// or `cuGraphCreate`).
+    Unsupported(driver::DriverError),
+    /// Another driver or JIT error prevented the minimal graph lifecycle from
+    /// completing.
+    ProbeFailed(String),
+    /// The device is transiently busy; never cached across discovery refreshes.
+    Busy(String),
+}
+
+/// Process-wide cache of permanent CUDA graph-support probe outcomes per device
+/// ordinal. Transient `Busy` results are not cached so a later discovery retry
+/// can re-probe once the device becomes free.
+static GRAPH_SUPPORT: OnceLock<Mutex<HashMap<u32, Result<(), GraphSupportError>>>> =
+    OnceLock::new();
+
+/// Verify that `driver` exposes every CUDA graph entry point that execution
+/// and graph-memory measurement unconditionally call.
+fn required_graph_symbols(driver: &driver::Driver) -> Result<(), &'static str> {
+    let required: [(&'static str, bool); 9] = [
+        ("cuGraphCreate", driver.graph_create.is_some()),
+        ("cuGraphAddKernelNode_v2", driver.graph_add_kernel_node.is_some()),
+        ("cuGraphInstantiateWithFlags", driver.graph_instantiate.is_some()),
+        ("cuGraphDestroy", driver.graph_destroy.is_some()),
+        ("cuGraphExecDestroy", driver.graph_exec_destroy.is_some()),
+        (
+            "cuGraphExecKernelNodeSetParams_v2",
+            driver.graph_exec_kernel_node_set_params.is_some(),
+        ),
+        ("cuGraphNodeSetEnabled", driver.graph_node_set_enabled.is_some()),
+        ("cuGraphUpload", driver.graph_upload.is_some()),
+        ("cuGraphLaunch", driver.enqueue.has_graph_launch()),
+    ];
+    for (symbol, present) in required {
+        if !present {
+            return Err(symbol);
+        }
+    }
+    Ok(())
+}
+
+fn classify_driver_error(error: driver::DriverError) -> GraphSupportError {
+    if error.code == CUDA_ERROR_NOT_SUPPORTED {
+        GraphSupportError::Unsupported(error)
+    } else if error.is_busy() {
+        GraphSupportError::Busy(error.to_string())
+    } else {
+        GraphSupportError::ProbeFailed(error.to_string())
+    }
+}
+
+fn classify_jit_error(error: driver::JitError) -> GraphSupportError {
+    match error {
+        driver::JitError::Driver(err) => classify_driver_error(err),
+        driver::JitError::Toolchain { error: err, log } => match classify_driver_error(err) {
+            GraphSupportError::ProbeFailed(detail) => {
+                let log = log.trim();
+                if log.is_empty() {
+                    GraphSupportError::ProbeFailed(detail)
+                } else {
+                    GraphSupportError::ProbeFailed(format!("{detail}: {log}"))
+                }
+            }
+            other => other,
+        },
+        driver::JitError::MalformedImage(detail) => GraphSupportError::ProbeFailed(detail),
+    }
+}
+
+/// Exercise the minimal CUDA graph lifecycle on `ordinal` in a temporary
+/// primary context: module load of the empty calibration kernel, graph create,
+/// kernel node add, instantiate, kernel-node param update, node enable toggle,
+/// upload, launch, and synchronize. Releasing the temporary context tears down
+/// the probe's resources when no live context is held.
+fn probe_graph_support_live(ordinal: u32) -> Result<(), GraphSupportError> {
+    let driver = driver::Driver::load().map_err(GraphSupportError::ProbeFailed)?;
+    required_graph_symbols(&driver).map_err(GraphSupportError::MissingSymbol)?;
+    let ordinal_c = c_int::try_from(ordinal)
+        .map_err(|_| GraphSupportError::ProbeFailed(format!("ordinal {ordinal} exceeds the driver ABI")))?;
+    let context = driver::Context::retain(driver, ordinal_c).map_err(classify_driver_error)?;
+    let (source, entry) = KERNEL;
+    let (_module, functions) = driver::load_module(&context, source.as_bytes(), &[entry])
+        .map_err(classify_jit_error)?;
+    let mut word = [0u8; 8];
+    let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
+    let launch = node(functions[0], &mut parameters);
+    let mut graph = driver::Graph::new(&context).map_err(classify_driver_error)?;
+    graph
+        .push_kernel(&launch, Edge::Complete, &[])
+        .map_err(classify_driver_error)?;
+    let exec = graph.instantiate().map_err(classify_driver_error)?;
+    exec.set_kernel(graph.node(0), &launch)
+        .map_err(classify_driver_error)?;
+    exec.set_enabled(graph.node(0), false)
+        .map_err(classify_driver_error)?;
+    exec.set_enabled(graph.node(0), true)
+        .map_err(classify_driver_error)?;
+    let stream = driver::Stream::new(&context).map_err(classify_driver_error)?;
+    exec.upload(&stream).map_err(classify_driver_error)?;
+    exec.launch(&stream).map_err(classify_driver_error)?;
+    stream.synchronize_direct().map_err(classify_driver_error)?;
+    Ok(())
+}
+
+/// Probe and cache whether `ordinal`'s CUDA driver supports the graph
+/// operations required by Magnitude's CUDA backend. Runs at most once per
+/// process per ordinal for any permanent outcome (`Ok` or unsupported/failed),
+/// so discovery rejects incomplete CUDA shims (such as ZLUDA returning
+/// `CUDA_ERROR_NOT_SUPPORTED` 801) before automatic selection commits to CUDA.
+pub(crate) fn probe_graph_support(ordinal: u32) -> Result<(), GraphSupportError> {
+    probe_graph_support_cached(ordinal, probe_graph_support_live)
+}
+
+fn probe_graph_support_cached(
+    ordinal: u32,
+    probe: impl FnOnce(u32) -> Result<(), GraphSupportError>,
+) -> Result<(), GraphSupportError> {
+    let cache = GRAPH_SUPPORT.get_or_init(Mutex::default);
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.get(&ordinal) {
+            return cached.clone();
+        }
+    }
+    let outcome = probe(ordinal);
+    if !matches!(outcome, Err(GraphSupportError::Busy(_))) {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(ordinal, outcome.clone());
+    }
+    outcome
+}
+
 /// What graphs instantiated on `device` hold, measured on its first call
 /// in the process and kept for the device's ordinal after.
-pub fn graph_cost(device: &Device) -> Result<GraphCost, ExecutionError> {
-    let mut costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cost) = costs.get(&device.ordinal()) {
-        return Ok(*cost);
-    }
-    let cost = measure(device)?;
-    costs.insert(device.ordinal(), cost);
+/// Its kernel forms through `programs`, the device's.
+pub fn graph_cost(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
+    let cost = {
+        let mut costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cost) = costs.get(&device.ordinal()) {
+            *cost
+        } else {
+            let cost = measure(device, programs)?;
+            costs.insert(device.ordinal(), cost);
+            cost
+        }
+    };
+    device.set_graph_cost(cost);
     Ok(cost)
 }
 
-/// The driver memory graphs of `census` take on `device`, at its cost as
-/// measured in this process, else at [`UNMEASURED`]'s bound. Measures
-/// nothing.
-pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost::GraphCensus) -> u64 {
-    let costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cost = costs.get(&device.ordinal()).copied().unwrap_or(UNMEASURED);
+/// Pure graph-cost resolution used by [`census_bytes`] and [`GraphPool`]:
+/// prefers the opened device's resolved cost (`Some(cost)` supplied on opening
+/// or freshly measured), then the process-wide `COSTS` table for `ordinal`,
+/// and only falls back to [`UNMEASURED`] when neither is present.
+fn resolve_census_bytes(
+    device_cost: Option<GraphCost>,
+    ordinal: u32,
+    census: seismic_compiler::graph_cost::GraphCensus,
+) -> u64 {
+    let cost = device_cost.unwrap_or_else(|| {
+        let costs = COSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        costs.get(&ordinal).copied().unwrap_or(UNMEASURED)
+    });
     cost.bytes(census).map_or(u64::MAX, |bytes| bytes.device)
+}
+
+/// The driver memory graphs of `census` take on `device`, at its resolved cost
+/// (supplied on opening or measured in this process), else at [`UNMEASURED`]'s
+/// bound. Measures nothing.
+pub(crate) fn census_bytes(device: &Device, census: seismic_compiler::graph_cost::GraphCensus) -> u64 {
+    resolve_census_bytes(device.resolved_graph_cost(), device.ordinal(), census)
 }
 
 /// The driver memory a device's instantiated graphs hold: the graphs and
 /// launches of every live graph priced at the device's cost
 /// ([`census_bytes`]), rounded to the granule once over them all, as the
 /// driver takes it. Never read from the device's memory, which other work
-/// moves. Each graph instantiated or dropped moves it by the change in that
-/// price, which the device account holds as one charge.
+/// moves. Because CUDA retains destroyed graph memory for subsequent graphs
+/// until the context is released, the pool's ledger charge and driver memory
+/// track the context-lifetime high-water mark: instantiating a graph raises
+/// the charge on [`driver::Context`] only when the live price exceeds the
+/// prior peak, dropping a graph reduces only the live census so later graphs
+/// reuse the pool without double-charging, and the retained peak is released
+/// in [`driver::Context::drop`].
 pub(crate) struct GraphPool {
-    account: std::sync::Arc<dyn seismic_compiler::executable::MemoryAccount>,
+    ordinal: u32,
+    own: std::sync::Arc<dyn seismic_memory::entry::Entry>,
     context: std::sync::Arc<driver::Context>,
-    state: Mutex<Pooled>,
-    held: std::sync::atomic::AtomicU64,
+    state: Mutex<GraphPoolState>,
 }
 
-/// The live graphs' census and the charge that holds their price.
-struct Pooled {
-    census: GraphCensus,
-    charge: Option<Box<dyn seismic_compiler::executable::MemoryHold>>,
+/// Pure high-water-mark accounting for a device's graph pool: the device's
+/// graph cost, live graph census, and the monotonic context-lifetime peak
+/// bytes already charged.
+struct GraphPoolState {
+    cost: Option<GraphCost>,
+    live: GraphCensus,
+    peak_bytes: u64,
+}
+
+impl Default for GraphPoolState {
+    fn default() -> Self {
+        Self {
+            cost: None,
+            live: GraphCensus::default(),
+            peak_bytes: 0,
+        }
+    }
+}
+
+impl GraphPoolState {
+    fn new(cost: GraphCost) -> Self {
+        Self {
+            cost: Some(cost),
+            live: GraphCensus::default(),
+            peak_bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn price_of(&self, census: GraphCensus) -> u64 {
+        self.cost
+            .unwrap_or(UNMEASURED)
+            .bytes(census)
+            .map_or(u64::MAX, |bytes| bytes.device)
+    }
+
+    fn instantiated(
+        &mut self,
+        census: GraphCensus,
+        price_of: impl FnOnce(GraphCensus) -> u64,
+    ) -> Result<Option<u64>, ExecutionError> {
+        let live = self
+            .live
+            .plus(census)
+            .ok_or_else(|| failure("the live graphs' census overflows"))?;
+        let price = price_of(live);
+        if price == u64::MAX {
+            return Err(failure("the live graphs' census prices past the address range"));
+        }
+        self.live = live;
+        if price > self.peak_bytes {
+            self.peak_bytes = price;
+            Ok(Some(price))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn dropped(&mut self, census: GraphCensus) {
+        let left = |live: u64, dropped: u64| {
+            live.checked_sub(dropped)
+                .expect("a dropped graph was counted live")
+        };
+        self.live = GraphCensus {
+            graphs: left(self.live.graphs, census.graphs),
+            launches: left(self.live.launches, census.launches),
+            ..self.live
+        };
+    }
 }
 
 impl GraphPool {
     pub(crate) fn new(
-        account: std::sync::Arc<dyn seismic_compiler::executable::MemoryAccount>,
+        ordinal: u32,
+        own: std::sync::Arc<dyn seismic_memory::entry::Entry>,
         context: std::sync::Arc<driver::Context>,
     ) -> Self {
-        Self { account, context, state: Mutex::new(Pooled { census: GraphCensus::default(), charge: None }), held: 0.into() }
+        let cost = COSTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ordinal)
+            .copied();
+        let state = match cost {
+            Some(cost) => GraphPoolState::new(cost),
+            None => GraphPoolState::default(),
+        };
+        Self { ordinal, own, context, state: Mutex::new(state) }
     }
 
-    /// What the live graphs hold now.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    /// Install the device's resolved [`GraphCost`] (either freshly measured by
+    /// [`graph_cost`] or supplied from cached platform configuration at device
+    /// open) so every subsequent graph instantiation prices at the exact same
+    /// cost as planning and `Device::graph_cost()`.
+    pub(crate) fn set_cost(&self, cost: GraphCost) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cost = Some(cost);
     }
 
-    /// A graph of `census` instantiated on `device`.
-    pub(crate) fn instantiated(&self, device: &Device, census: GraphCensus) -> Result<(), ExecutionError> {
-        self.moved(device, |live| live.plus(census))
+    /// The resolved [`GraphCost`] recorded on this graph pool, if any.
+    pub(crate) fn resolved_cost(&self) -> Option<GraphCost> {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.cost
     }
 
-    /// A graph of `census` dropped on `device`.
-    pub(crate) fn dropped(&self, device: &Device, census: GraphCensus) {
-        self.moved(device, |live| {
-            let left = |live: u64, dropped: u64| live.checked_sub(dropped).expect("a dropped graph was counted live");
-            Some(GraphCensus { graphs: left(live.graphs, census.graphs), launches: left(live.launches, census.launches), ..live })
-        })
-        .expect("fewer live graphs price within what more did");
+    /// Context-lifetime high-water mark bytes currently charged to `self.own`
+    /// for instantiated graphs on this device.
+    pub(crate) fn peak_bytes(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.peak_bytes
     }
 
-    fn moved(&self, device: &Device, change: impl FnOnce(GraphCensus) -> Option<GraphCensus>) -> Result<(), ExecutionError> {
-        let mut pooled = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let census = change(pooled.census).ok_or_else(|| failure("the live graphs' census overflows"))?;
-        let price = census_bytes(device, census);
-        if price == u64::MAX {
-            return Err(failure("the live graphs' census prices past the address range"));
-        }
-        let was = self.held.swap(price, std::sync::atomic::Ordering::Relaxed);
-        pooled.census = census;
-        // The new charge before the old one ends, so the account never shows
-        // less than either.
-        let charge = self.account.record(price);
-        drop(pooled.charge.replace(charge));
-        if price > was {
-            self.context.driver_allocated(price - was);
-        } else {
-            self.context.driver_freed(was - price);
+    /// The entry the graphs' memory is charged to: a graph's instantiation
+    /// and its record are one change.
+    pub(crate) fn entry(&self) -> &std::sync::Arc<dyn seismic_memory::entry::Entry> {
+        &self.own
+    }
+
+    /// A graph of `census` instantiated on this device.
+    pub(crate) fn instantiated(
+        &self,
+        change: &seismic_memory::entry::Change,
+        census: GraphCensus,
+    ) -> Result<(), ExecutionError> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cost = state.cost;
+        let ordinal = self.ordinal;
+        if let Some(new_peak) =
+            state.instantiated(census, |live| resolve_census_bytes(cost, ordinal, live))?
+        {
+            self.context.grow_graph_charge(change, &self.own, new_peak);
         }
         Ok(())
+    }
+
+    /// A graph of `census` dropped on `device`: reduces the live census so
+    /// subsequent graphs reuse the retained pool up to the high-water mark,
+    /// without freeing the ledger charge or driver memory (CUDA retains the
+    /// backing memory until the context drops).
+    pub(crate) fn dropped(&self, census: GraphCensus) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.dropped(census);
     }
 }
 
@@ -190,17 +455,27 @@ fn chain(
 fn prepared(device: &Device, graph: driver::Graph) -> Result<driver::GraphExec, ExecutionError> {
     let exec = graph.instantiate().map_err(failure)?;
     exec.upload(device.stream()).map_err(failure)?;
+    device.stream().synchronize_direct().map_err(failure)?;
     Ok(exec)
 }
 
 /// What the device holds that a slope reads: this process's memory on it as
 /// NVML counts it, or, where NVML counts no process, everything it holds.
+/// Windows reads no NVML: under WDDM the device's reading is this process's
+/// own budget.
 enum Holdings {
+    #[cfg(not(target_os = "windows"))]
     Process(crate::nvml::NvmlDevice, u32),
     Device,
 }
 
 impl Holdings {
+    #[cfg(target_os = "windows")]
+    fn of(_device: &Device) -> Result<Self, ExecutionError> {
+        Ok(Self::Device)
+    }
+
+    #[cfg(not(target_os = "windows"))]
     fn of(device: &Device) -> Result<Self, ExecutionError> {
         let uuid = crate::profile::describe(device.ordinal()).map_err(failure)?.uuid;
         let pid = std::process::id();
@@ -212,17 +487,25 @@ impl Holdings {
 
     fn read(&self, device: &Device) -> Result<u64, ExecutionError> {
         match self {
+            #[cfg(not(target_os = "windows"))]
             Self::Process(nvml, pid) => nvml.process_bytes(*pid).map_err(failure),
             Self::Device => device.memory_info().map(|info| info.total_bytes - info.free_bytes),
         }
     }
 }
 
-fn measure(device: &Device) -> Result<GraphCost, ExecutionError> {
+fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, ExecutionError> {
     let context = device.context();
     let granule = driver::allocation_granularity(context).map_err(failure)?;
     let (source, entry) = KERNEL;
-    let (module, function) = driver::load_module(context, source.as_bytes(), entry).map_err(failure)?;
+    let entry = ProgramEntry::named(entry);
+    let source = ProgramSource {
+        text: source.strip_suffix('\0').expect("the kernel's PTX is NUL-terminated").to_owned(),
+        entries: vec![entry.clone()],
+    };
+    let formed = programs.form(std::slice::from_ref(&source)).map_err(failure)?;
+    let (module, position) = formed[0].program(&entry);
+    let function = module.function(position);
     let mut word = [0u8; 8];
     let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
     let launch = node(function, &mut parameters);
@@ -248,7 +531,7 @@ fn measure(device: &Device) -> Result<GraphCost, ExecutionError> {
     let first = (slope(1)?, slope(CHAIN)?);
     let second = (slope(1)?, slope(CHAIN)?);
     drop(kept);
-    drop(module);
+    drop(formed);
     let (single, chained) = agreed(first, second, granule)?;
     let (graph, launch) = terms(single, chained)?;
     Ok(GraphCost::Pooled { graph, launch, granule })
@@ -318,19 +601,21 @@ mod tests {
         let Some((_exclusive, opened)) = crate::test_device() else {
             return;
         };
+        let programs = crate::test_ptx_programs(&opened);
         let device = opened.service;
-        let first = measure(&device).unwrap();
+        let first = measure(&device, &programs).unwrap();
         let context = device.context();
         let (source, entry) = KERNEL;
-        let (_module, function) = driver::load_module(context, source.as_bytes(), entry).unwrap();
+        let (_module, functions) = driver::load_module(context, source.as_bytes(), &[entry]).unwrap();
+        let function = functions[0];
         let mut word = [0u8; 8];
         let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
         let launch = node(function, &mut parameters);
         let other = (0..256).map(|count| prepared(&device, chain(context, &launch, 1 + count % 64).unwrap()).unwrap()).collect::<Vec<_>>();
         drop(other);
-        let buffers = (0..8).map(|_| device.allocate_within(64 << 20, 256, None).unwrap()).collect::<Vec<_>>();
+        let buffers = (0..8).map(|_| device.allocate_device(64 << 20, 256, &crate::test_entry()).unwrap()).collect::<Vec<_>>();
         drop(buffers);
-        let (GraphCost::Pooled { graph, launch, granule }, Ok(GraphCost::Pooled { graph: again, launch: launched, .. })) = (first, measure(&device)) else {
+        let (GraphCost::Pooled { graph, launch, granule }, Ok(GraphCost::Pooled { graph: again, launch: launched, .. })) = (first, measure(&device, &programs)) else {
             eprintln!("the measurement after other work was refused");
             return;
         };
@@ -350,10 +635,12 @@ mod tests {
         let Some((_exclusive, opened)) = crate::test_device() else {
             return;
         };
+        let programs = crate::test_ptx_programs(&opened);
         let device = opened.service;
         let context = device.context();
         let (source, entry) = KERNEL;
-        let (_module, function) = driver::load_module(context, source.as_bytes(), entry).unwrap();
+        let (_module, functions) = driver::load_module(context, source.as_bytes(), &[entry]).unwrap();
+        let function = functions[0];
         let mut word = [0u8; 8];
         let mut parameters = [word.as_mut_ptr().cast::<c_void>()];
         let launch = node(function, &mut parameters);
@@ -378,7 +665,7 @@ mod tests {
         let before = holdings.read(&device).unwrap();
         let _instantiated = graphs.into_iter().map(|graph| prepared(&device, graph).unwrap()).collect::<Vec<_>>();
         let taken = holdings.read(&device).unwrap() - before;
-        let cost = measure(&device).unwrap();
+        let cost = measure(&device, &programs).unwrap();
         let GraphCost::Pooled { granule, .. } = cost else {
             panic!("CUDA prices graphs pooled: {cost:?}");
         };
@@ -403,10 +690,11 @@ mod tests {
         let context = device.context();
         let load = |parameters: u64| {
             let source = format!(
-                ".version 7.0\n.target sm_50\n.address_size 64\n\
+                ".version 7.1\n.target sm_80\n.address_size 64\n\
                  .visible .entry seismic_graph(.param .align 8 .b8 seismic_words[{parameters}])\n{{\n\tret;\n}}\n\0"
             );
-            driver::load_module(context, source.as_bytes(), "seismic_graph").unwrap()
+            let (module, functions) = driver::load_module(context, source.as_bytes(), &["seismic_graph"]).unwrap();
+            (module, functions[0])
         };
         let (_small_module, small) = load(8);
         let (_medium_module, medium) = load(1040);
@@ -474,7 +762,7 @@ mod tests {
         // `value`, from a module of its own; `spin` runs for `cycles`.
         let source = |name: &str, scale: u32| {
             format!(
-                ".version 7.0\n.target sm_50\n.address_size 64\n\
+                ".version 7.1\n.target sm_80\n.address_size 64\n\
                  .visible .entry {name}(.param .u64 out, .param .u32 value)\n{{\n\
                  \t.reg .u64 %a, %o;\n\t.reg .u32 %v, %t, %b, %d, %i;\n\
                  \tld.param.u64 %a, [out];\n\tld.param.u32 %v, [value];\n\tmul.lo.u32 %v, %v, {scale};\n\
@@ -483,15 +771,18 @@ mod tests {
                  \tst.global.u32 [%a], %v;\n\tret;\n}}\n\0"
             )
         };
-        let (_fill_module, fill) = driver::load_module(context, source("fill", 1).as_bytes(), "fill").unwrap();
-        let (_twice_module, twice) = driver::load_module(context, source("twice", 2).as_bytes(), "twice").unwrap();
-        let spin_source = ".version 7.0\n.target sm_50\n.address_size 64\n\
+        let (_fill_module, fill_fns) = driver::load_module(context, source("fill", 1).as_bytes(), &["fill"]).unwrap();
+        let fill = fill_fns[0];
+        let (_twice_module, twice_fns) = driver::load_module(context, source("twice", 2).as_bytes(), &["twice"]).unwrap();
+        let twice = twice_fns[0];
+        let spin_source = ".version 7.1\n.target sm_80\n.address_size 64\n\
              .visible .entry spin(.param .u64 cycles)\n{\n\t.reg .u64 %s, %n, %c;\n\t.reg .pred %p;\n\
              \tld.param.u64 %n, [cycles];\n\tmov.u64 %s, %clock64;\nLOOP:\n\tmov.u64 %c, %clock64;\n\
              \tsub.u64 %c, %c, %s;\n\tsetp.lt.u64 %p, %c, %n;\n\t@%p bra LOOP;\n\tret;\n}\n\0";
-        let (_spin_module, spin) = driver::load_module(context, spin_source.as_bytes(), "spin").unwrap();
+        let (_spin_module, spin_fns) = driver::load_module(context, spin_source.as_bytes(), &["spin"]).unwrap();
+        let spin = spin_fns[0];
         const ELEMENTS: usize = 1024;
-        let out = driver::HostMapped::new(context, &device.accounts().upload, ELEMENTS * 4).unwrap();
+        let out = driver::HostMapped::new(context, &device.stores().host.own(), ELEMENTS * 4).unwrap();
         out.write_at(0, &[0u8; ELEMENTS * 4]);
         let read = || {
             let mut bytes = vec![0u8; ELEMENTS * 4];
@@ -648,10 +939,11 @@ mod tests {
         let stream = device.stream();
         let params = (0..POINTERS).map(|index| format!(".param .u64 p{index}")).collect::<Vec<_>>().join(", ");
         let source = format!(
-            ".version 7.0\n.target sm_50\n.address_size 64\n\
+            ".version 7.1\n.target sm_80\n.address_size 64\n\
              .visible .entry decode_node({params}, .param .align 8 .b8 words[{WORDS}])\n{{\n\tret;\n}}\n\0"
         );
-        let (_module, function) = driver::load_module(context, source.as_bytes(), "decode_node").unwrap();
+        let (_module, functions) = driver::load_module(context, source.as_bytes(), &["decode_node"]).unwrap();
+        let function = functions[0];
         let bindings = [0x7000_0000_0000u64, 0x7100_0000_0000u64];
         let pointers = (0..2).map(|_| std::cell::RefCell::new(vec![0u64; POINTERS])).collect::<Vec<_>>();
         let words = std::cell::RefCell::new(vec![0u8; WORDS]);
@@ -718,5 +1010,220 @@ mod tests {
             unchanged.0, unchanged.1, updated.0, set / (LAUNCHES as u32 + 1), set / ((LAUNCHES as u32 + 1) * NODES as u32), updated.1,
             instances.0, instances.1
         );
+    }
+
+    /// CUDA retains destroyed graph memory for subsequent graphs until the
+    /// context is released: dropping a graph lowers only the live census so
+    /// later graphs reuse the retained pool without double-charging, while the
+    /// charged high-water mark never shrinks.
+    #[test]
+    fn graph_pool_high_water_mark_never_shrinks_on_drop() {
+        let cost = GraphCost::Pooled { graph: 128 << 10, launch: 8 << 10, granule: 2 << 20 };
+        let price_of = |census: GraphCensus| cost.bytes(census).unwrap().device;
+        let graph_with = |launches: u64| {
+            let mut acc = GraphCensus::default();
+            for _ in 0..launches {
+                acc = acc.plus(GraphCensus::launch(0)).unwrap();
+            }
+            GraphCensus::graph(acc).unwrap()
+        };
+
+        let mut pool = GraphPoolState::default();
+        let small = graph_with(10); // 128 KiB + 80 KiB -> 2 MiB granule
+        let medium = graph_with(300); // 128 KiB + 2.4 MiB -> 4 MiB granule
+
+        // First graph raises peak to 2 MiB.
+        assert_eq!(pool.instantiated(small, price_of).unwrap(), Some(2 << 20));
+        assert_eq!(pool.peak_bytes, 2 << 20);
+
+        // Second graph raises live total to ~2.7 MiB -> 4 MiB peak.
+        assert_eq!(pool.instantiated(medium, price_of).unwrap(), Some(4 << 20));
+        assert_eq!(pool.peak_bytes, 4 << 20);
+
+        // Dropping both lowers live census to 0, but peak stays at 4 MiB.
+        pool.dropped(medium);
+        pool.dropped(small);
+        assert_eq!(pool.live, GraphCensus::default());
+        assert_eq!(pool.peak_bytes, 4 << 20);
+
+        // Re-instantiating within the retained 4 MiB pool incurs no new charge.
+        assert_eq!(pool.instantiated(small, price_of).unwrap(), None);
+        assert_eq!(pool.instantiated(medium, price_of).unwrap(), None);
+        assert_eq!(pool.peak_bytes, 4 << 20);
+
+        // Exceeding 4 MiB grows peak only to the new granule (6 MiB).
+        assert_eq!(pool.instantiated(medium, price_of).unwrap(), Some(6 << 20));
+        assert_eq!(pool.peak_bytes, 6 << 20);
+    }
+
+    /// Installing a cached measured `GraphCost` on `GraphPoolState` prices
+    /// recorded graphs at that exact cost instead of falling back to the ~2.3x
+    /// `UNMEASURED` bound (regression for BUG-018 where worker processes opened
+    /// CUDA with a cached `options.graph_cost`, left `COSTS` empty, and
+    /// phantom-overcharged `record_decode()` by >160 MiB on 8 GB GPUs).
+    #[test]
+    fn graph_pool_seeded_measured_cost_avoids_unmeasured_overcharge() {
+        let measured = GraphCost::Pooled {
+            graph: 98_687,
+            launch: 8_352,
+            granule: 2 << 20,
+        };
+        let mut seeded = GraphPoolState::new(measured);
+        let unseeded = GraphPoolState::default();
+        // Gemma-4-12B decode flights census: 484 graphs, 6246 launches.
+        let census = GraphCensus {
+            graphs: 484,
+            launches: 6_246,
+            ..GraphCensus::default()
+        };
+        let measured_bytes = seeded.price_of(census);
+        let unmeasured_bytes = unseeded.price_of(census);
+        assert_eq!(measured_bytes, measured.bytes(census).unwrap().device);
+        assert_eq!(unmeasured_bytes, UNMEASURED.bytes(census).unwrap().device);
+        assert!(
+            unmeasured_bytes > measured_bytes * 2,
+            "UNMEASURED ({unmeasured_bytes}) should exceed 2x measured ({measured_bytes})"
+        );
+        let cost = seeded.cost.expect("seeded graph cost");
+        assert_eq!(
+            seeded
+                .instantiated(census, |live| cost.bytes(live).unwrap().device)
+                .unwrap(),
+            Some(measured_bytes)
+        );
+        assert_eq!(seeded.peak_bytes, measured_bytes);
+    }
+
+    /// Worker processes receive a cached measured `GraphCost` via
+    /// `OpenOptions::graph_cost` without calling `measure()` in-process (leaving
+    /// `COSTS` empty for that ordinal). `resolve_census_bytes` must charge using
+    /// the device's supplied measured cost rather than falling back to
+    /// `UNMEASURED` (~2x inflation).
+    #[test]
+    fn supplied_device_graph_cost_avoids_unmeasured_fallback() {
+        let measured = GraphCost::Pooled {
+            graph: 96_551,
+            launch: 10_487,
+            granule: 2 << 20,
+        };
+        let census = GraphCensus {
+            graphs: 1_000,
+            launches: 17_000,
+            ..GraphCensus::default()
+        };
+        // Use an unmeasured synthetic ordinal so `COSTS` has no entry for it.
+        let synthetic_ordinal = u32::MAX - 17;
+        let with_measured = resolve_census_bytes(Some(measured), synthetic_ordinal, census);
+        let with_fallback = resolve_census_bytes(None, synthetic_ordinal, census);
+        assert_eq!(with_measured, measured.bytes(census).unwrap().device);
+        assert_eq!(with_fallback, UNMEASURED.bytes(census).unwrap().device);
+        assert!(
+            with_measured * 3 < with_fallback * 2,
+            "measured cost ({with_measured}) must stay far below UNMEASURED fallback ({with_fallback})"
+        );
+    }
+
+    #[test]
+    fn graph_support_probe_classifies_not_supported_and_caches_permanent_outcomes() {
+        let not_supported = driver::DriverError {
+            operation: "kernel graph node",
+            code: CUDA_ERROR_NOT_SUPPORTED,
+            description: "operation not supported".into(),
+        };
+        assert_eq!(
+            classify_driver_error(not_supported.clone()),
+            GraphSupportError::Unsupported(not_supported.clone())
+        );
+
+        let busy_ordinal = u32::MAX - 101;
+        let mut calls = 0u32;
+        assert!(matches!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                Err(GraphSupportError::Busy("busy".into()))
+            }),
+            Err(GraphSupportError::Busy(_))
+        ));
+        // Transient Busy must NOT be cached so the next discovery retries.
+        assert_eq!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        // Permanent Ok IS cached so subsequent discovery refreshes do not re-probe.
+        assert_eq!(
+            probe_graph_support_cached(busy_ordinal, |_| {
+                calls += 1;
+                panic!("cached Ok outcome must not re-run probe")
+            }),
+            Ok(())
+        );
+        assert_eq!(calls, 2);
+
+        // Permanent Unsupported (e.g. ZLUDA error 801) IS cached.
+        let zluda_ordinal = u32::MAX - 102;
+        let mut zluda_calls = 0u32;
+        assert_eq!(
+            probe_graph_support_cached(zluda_ordinal, |_| {
+                zluda_calls += 1;
+                Err(GraphSupportError::Unsupported(not_supported.clone()))
+            }),
+            Err(GraphSupportError::Unsupported(not_supported.clone()))
+        );
+        assert_eq!(
+            probe_graph_support_cached(zluda_ordinal, |_| {
+                zluda_calls += 1;
+                panic!("cached Unsupported outcome must not re-run probe")
+            }),
+            Err(GraphSupportError::Unsupported(not_supported))
+        );
+        assert_eq!(zluda_calls, 1);
+    }
+
+    #[test]
+    fn graph_support_probe_targets_baseline_sm80_and_preserves_jit_log() {
+        assert!(
+            KERNEL.0.starts_with(&crate::PtxTarget::BASELINE.header()),
+            "graph probe kernel must target PtxTarget::BASELINE (sm_80), got:\n{}",
+            KERNEL.0
+        );
+        let jit_error = driver::JitError::Toolchain {
+            error: driver::DriverError {
+                operation: "native image loading",
+                code: 218,
+                description: "a PTX JIT compilation failed".into(),
+            },
+            log: "  ptxas fatal : Unsupported target  \n".into(),
+        };
+        assert_eq!(
+            classify_jit_error(jit_error),
+            GraphSupportError::ProbeFailed(
+                "CUDA native image loading: a PTX JIT compilation failed (218): ptxas fatal : Unsupported target".into()
+            )
+        );
+        let busy_jit = driver::JitError::Toolchain {
+            error: driver::DriverError {
+                operation: "native image loading",
+                code: 2,
+                description: "out of memory".into(),
+            },
+            log: "transient".into(),
+        };
+        assert!(matches!(classify_jit_error(busy_jit), GraphSupportError::Busy(_)));
+    }
+
+    /// On a live CUDA device, the graph-support probe completes cleanly end to
+    /// end (module load, graph create, kernel node, instantiate, set_kernel,
+    /// set_enabled, upload, launch, synchronize).
+    #[test]
+    fn live_cuda_device_passes_graph_support_probe() {
+        let Some((_exclusive, opened)) = crate::test_device() else {
+            return;
+        };
+        let ordinal = opened.service.ordinal();
+        probe_graph_support_live(ordinal).expect("healthy CUDA device must pass graph probe");
+        probe_graph_support(ordinal).expect("cached CUDA graph probe must succeed");
     }
 }

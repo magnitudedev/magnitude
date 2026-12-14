@@ -17,7 +17,7 @@ use magnitude_engine::{
     options::{ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection},
 };
 use magnitude_executor::{
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     ExecutionPath, FeatureReader, FeatureSpan, Outcome, RequestId, ReservedResources,
 };
 use magnitude_scheduler::ServiceLimits;
@@ -30,11 +30,11 @@ fn variable(name: &str) -> PathBuf {
 
 fn resolved() -> ResolvedEngineConfiguration {
     EngineConfiguration {
-        package: PackageOptions {
-            target: variable("MAGNITUDE_TEST_GGUF"),
-            projector: ProjectorSelection::Explicit(variable("MAGNITUDE_TEST_MMPROJ")),
-            draft: None,
-        },
+        package: PackageOptions::single(
+            variable("MAGNITUDE_TEST_GGUF"),
+            ProjectorSelection::Explicit(variable("MAGNITUDE_TEST_MMPROJ")),
+            None,
+        ),
         model: ModelPolicy {
             draft_policy: None,
             method: ModelMethod::Plain,
@@ -44,10 +44,11 @@ fn resolved() -> ResolvedEngineConfiguration {
             exported_logits_rows: 512,
             numerical_profile: None,
             weight_bound: None,
+            record_routes: false,
         },
         context_tokens: Some(4096),
         service: ServiceLimits {
-            prefill_tokens: 512,
+            prefill: magnitude_scheduler::PrefillAllowance::Explicit(512),
             decode_tokens: 32,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -58,7 +59,7 @@ fn resolved() -> ResolvedEngineConfiguration {
             .map(|device| device.parse().unwrap())
             .unwrap_or(DeviceRequest::Automatic),
         kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap()
@@ -113,17 +114,23 @@ fn image_features_match_the_reference_encoder() {
         .tokenizer()
         .encode(placeholder, SpecialTokens::Recognize)
         .unwrap();
-    let input = host.prepare_input(tokens, &[image]).unwrap();
+    let slot = 0..tokens.len();
+    let input = host.prepare_input(tokens, vec![slot], &[image]).unwrap();
     let [span] = input.layout().spans() else {
         panic!("one image span")
     };
     let cells = span.end - span.start;
 
-    let (mut domain, mut bindings, _) =
-        build_native_domain(&resolved.manifest, host.shared_package()).unwrap();
+    let (mut domain, mut bindings, _) = build_native_domain(
+        &resolved.manifest,
+        std::sync::Arc::new(
+            magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap(),
+        ),
+    )
+    .unwrap();
     let request = RequestId(1);
     domain.install_input(request, input).unwrap();
-    let encodes = domain.open_state(&mut bindings, request, None).unwrap();
+    let encodes = domain.open_served(&mut bindings, request, None).unwrap();
     let [operation] = encodes.as_slice() else {
         panic!("one encode")
     };

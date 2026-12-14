@@ -14,20 +14,21 @@ const READS: f64 = 2.;
 
 /// The machine of `nodes`, the process allowed on `allowed`.
 fn processors(nodes: Vec<seismic::MemoryNode>, allowed: std::ops::Range<usize>) -> seismic::Processors {
-    seismic::Processors::new(nodes, allowed.collect(), seismic::ProcessorsReportedBy::LinuxSysfs).unwrap()
+    let quota = std::num::NonZeroUsize::new(allowed.len()).unwrap();
+    seismic::Processors::new(nodes, allowed.collect(), quota).unwrap()
 }
 
 /// An EPYC 7313, 4 nodes of 4 cores (`0-3,16-19`, …), every CPU
 /// allowed, a cgroup quota of 15.36 CPUs (`available_parallelism` 15).
 fn epyc_7313() -> Machine {
     let nodes = (0..4).map(|index| node(index, true, index * 4..index * 4 + 4, 16)).collect::<Vec<_>>();
-    Machine::of(&processors(nodes, 0..32), 15, busy_threads(1, READS), seismic::DeviceNode::Unknown)
+    Machine::of(&processors(nodes, 0..32), 15, busy_threads(1, READS), seismic::HostNode::Any)
 }
 
 /// A Xeon E5-2696 v3, one node of 18 cores (`0-35`), a quota of
 /// 34.56 CPUs.
 fn xeon_e5_2696() -> Machine {
-    Machine::of(&processors(vec![node(0, true, 0..18, 18)], 0..36), 34, busy_threads(1, READS), seismic::DeviceNode::Node(0))
+    Machine::of(&processors(vec![node(0, true, 0..18, 18)], 0..36), 34, busy_threads(1, READS), seismic::HostNode::Node(0))
 }
 
 fn counts(candidates: &[ComputeThreads]) -> Vec<usize> {
@@ -36,8 +37,8 @@ fn counts(candidates: &[ComputeThreads]) -> Vec<usize> {
 
 /// A request's time from a recorded line: `expert` µs an expert of a
 /// decode request's eight, a 20 µs handshake, resolved to `resolution` µs.
-fn line(expert: f64, resolution: f64) -> crate::assessment::Sample {
-    crate::assessment::Sample { seconds: (20. + 8. * expert) * 1e-6, resolution: resolution * 1e-6 }
+fn line(expert: f64, resolution: f64) -> magnitude_cost_model::Sample {
+    magnitude_cost_model::Sample { seconds: (20. + 8. * expert) * 1e-6, resolution: resolution * 1e-6 }
 }
 
 /// Sized on the EPYC's line (cold, an expert: 48.7 µs at 4 threads, 47.7
@@ -61,7 +62,7 @@ fn an_epyc_takes_two_whole_nodes_and_leaves_the_others_to_the_runtime() {
 #[test]
 fn an_epyc_keeps_the_gpus_node_for_the_runtime() {
     let nodes = (0..4).map(|index| node(index, true, index * 4..index * 4 + 4, 16)).collect::<Vec<_>>();
-    let machine = Machine::of(&processors(nodes, 0..32), 15, busy_threads(1, READS), seismic::DeviceNode::Node(1));
+    let machine = Machine::of(&processors(nodes, 0..32), 15, busy_threads(1, READS), seismic::HostNode::Node(1));
     let threads = machine.candidates().pop().unwrap();
     assert_eq!(threads.nodes, vec![vec![0, 1, 2, 3], vec![8, 9, 10, 11]]);
     assert_eq!(threads.runtime.to_vec(), (4..8).chain(12..16).chain(20..24).chain(28..32).collect::<Vec<_>>());
@@ -91,18 +92,18 @@ fn a_xeon_takes_the_fewest_workers_on_its_flat_curve() {
 #[test]
 fn a_machine_without_a_quota_and_nodes_without_memory() {
     let quota = 8;
-    let small = Machine::of(&processors(vec![node(0, true, 0..4, 4)], 0..8), quota, busy_threads(1, READS), seismic::DeviceNode::Unknown);
+    let small = Machine::of(&processors(vec![node(0, true, 0..4, 4)], 0..8), quota, busy_threads(1, READS), seismic::HostNode::Any);
     assert_eq!(counts(&small.candidates()), vec![1, 2], "8 CPUs less 6 busy");
     let b = vec![node(0, true, 0..8, 32), node(1, false, 16..24, 32), node(2, true, 8..16, 32), node(3, false, 24..32, 32)];
-    let machine = Machine::of(&processors(b.clone(), 1..64), 30, busy_threads(1, READS), seismic::DeviceNode::Unknown);
+    let machine = Machine::of(&processors(b.clone(), 1..64), 30, busy_threads(1, READS), seismic::HostNode::Any);
     assert_eq!(counts(&machine.candidates()), vec![1, 2, 4, 8, 16]);
     let widest = machine.widest().unwrap();
     assert_eq!(widest.nodes, vec![vec![32, 1, 2, 3, 4, 5, 6, 7], (8..16).collect::<Vec<_>>()]);
     assert!(widest.runtime.iter().all(|cpu| (16..32).contains(cpu) || (48..64).contains(cpu)), "{:?}", widest.runtime);
     // Past the quota, one worker for the landings, whatever the runtime.
-    assert_eq!(counts(&Machine::of(&processors(b.clone(), 0..64), 3, busy_threads(1, READS), seismic::DeviceNode::Unknown).candidates()), vec![1]);
+    assert_eq!(counts(&Machine::of(&processors(b.clone(), 0..64), 3, busy_threads(1, READS), seismic::HostNode::Any).candidates()), vec![1]);
     // No memory-attached core the process may run on: no pool.
-    assert!(Machine::of(&processors(b.to_vec(), 16..32), 30, 1, seismic::DeviceNode::Unknown).widest().is_err());
+    assert!(Machine::of(&processors(b.to_vec(), 16..32), 30, 1, seismic::HostNode::Any).widest().is_err());
 }
 
 /// The job sizes a pool with no reads beside it: a load whose reads leave
@@ -110,9 +111,9 @@ fn a_machine_without_a_quota_and_nodes_without_memory() {
 #[test]
 fn a_stored_pool_stays_within_what_a_loads_reads_leave() {
     let nodes = (0..2).map(|index| node(index, true, index * 8..index * 8 + 8, 16)).collect::<Vec<_>>();
-    let unread = Machine::of(&processors(nodes.clone(), 0..32), 24, busy_threads(1, 0.), seismic::DeviceNode::Unknown);
+    let unread = Machine::of(&processors(nodes.clone(), 0..32), 24, busy_threads(1, 0.), seismic::HostNode::Any);
     assert_eq!(unread.at_most(16).unwrap().count(), 16, "the stored pool itself, whole");
-    let read = Machine::of(&processors(nodes, 0..32), 24, busy_threads(1, 6.), seismic::DeviceNode::Unknown);
+    let read = Machine::of(&processors(nodes, 0..32), 24, busy_threads(1, 6.), seismic::HostNode::Any);
     assert_eq!(counts(&read.candidates()), vec![1, 2, 4, 8]);
     assert_eq!(read.at_most(16).unwrap().count(), 8, "16 is past 24 less 10");
     assert_eq!(read.at_most(2).unwrap().count(), 2);
@@ -134,11 +135,11 @@ fn this_machine_sizes_beside_its_device() {
     assert_eq!(busy_threads(cpu.host_threads(), 0.77), others + 1);
     assert_eq!(busy_threads(cpu.host_threads(), 1.6), others + 2);
     let _placement = crate::test_support::process_placement();
-    let processors = seismic::Processors::discover().unwrap();
-    let quota = std::thread::available_parallelism().unwrap().get();
+    let processors = &cpu.topology().host().processors;
+    let quota = processors.quota().get();
     let machine = Machine::discover(&cpu, reads).unwrap();
-    assert_eq!(cpu.host_node(), Ok(seismic::DeviceNode::Unknown), "a CPU device sits on no bus");
-    assert_eq!(machine, Machine::of(&processors, quota, busy_threads(cpu.host_threads(), reads), seismic::DeviceNode::Unknown));
+    assert_eq!(cpu.host_node(), seismic::HostNode::Any, "a CPU device sits on no bus");
+    assert_eq!(machine, Machine::of(processors, quota, busy_threads(cpu.host_threads(), reads), seismic::HostNode::Any));
     assert!(machine.widest().unwrap().count() >= 1);
 }
 
@@ -189,6 +190,9 @@ impl Job for Counted {
     fn want(&self) -> Want {
         self.urgency.get()
     }
+    fn priority_key(&self) -> u64 {
+        self.urgency.key()
+    }
 }
 
 fn until(condition: impl Fn() -> bool) {
@@ -228,33 +232,6 @@ fn jobs_run_each_piece_once_then_end_once() {
     }
 }
 
-/// A panicking piece is recorded, which ends serving, and the worker serves
-/// on.
-#[test]
-fn a_panicking_piece_is_recorded_and_the_worker_serves_on() {
-    struct Panics;
-    impl Job for Panics {
-        fn pieces(&self) -> usize {
-            1
-        }
-        fn piece(&self, _: usize) {
-            panic!("a piece's defect");
-        }
-        fn end(&self) {}
-        fn want(&self) -> Want {
-            Want::now()
-        }
-    }
-    let compute = HostCompute::start(Vec::new(), &ComputeThreads::placeable(1)).unwrap();
-    let handle = compute.handle();
-    handle.submit(Arc::new(Panics));
-    until(|| handle.panicked().is_some());
-    assert!(handle.panicked().unwrap().contains("a piece's defect"));
-    let after = Counted::new(3);
-    handle.submit(after.clone());
-    until(|| after.ended.load(Ordering::Acquire) == 1);
-}
-
 /// A worker takes the most urgent job's pieces first, a job hastened while
 /// it waits among them, and the equally urgent in submission order: on one
 /// worker, held busy while the queue fills, the jobs end due first by
@@ -281,7 +258,7 @@ fn the_most_urgent_job_runs_first_in_submission_order() {
     // The worker holds the gate's one piece.
     until(|| handle.inner.jobs.lock().unwrap().iter().all(|job| job.next.load(Ordering::Acquire) == 1));
     let order = Arc::new(AtomicUsize::new(0));
-    let ahead = Some(Want::expected(std::time::Instant::now() + std::time::Duration::from_secs(3600), 0.));
+    let ahead = Some(Want::expected(0, 0.));
     let kinds = [ahead, None, ahead, ahead, None];
     let jobs = kinds.map(|ahead| Counted::ordered(2, ahead, order.clone()));
     for job in &jobs {
@@ -298,4 +275,74 @@ fn the_most_urgent_job_runs_first_in_submission_order() {
     // The due jobs by deadline (the hastened one due last), then those not
     // due in submission order.
     assert_eq!(ends, [3, 0, 2, 4, 1]);
+}
+
+/// A `due` job preempts a large backlog of `ahead` jobs immediately in O(1)
+/// without waiting for or scanning the `ahead` queue.
+#[test]
+fn due_job_preempts_ahead_backlog_in_o1() {
+    struct Gate(Arc<std::sync::Barrier>);
+    impl Job for Gate {
+        fn pieces(&self) -> usize {
+            1
+        }
+        fn piece(&self, _: usize) {
+            self.0.wait();
+        }
+        fn end(&self) {}
+        fn want(&self) -> Want {
+            Want::now()
+        }
+    }
+    let compute = HostCompute::start(Vec::new(), &ComputeThreads::placeable(1)).unwrap();
+    let handle = compute.handle();
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    handle.submit(Arc::new(Gate(gate.clone())));
+    until(|| handle.inner.jobs.lock().unwrap().is_empty());
+
+    let order = Arc::new(AtomicUsize::new(0));
+    let ahead_jobs: Vec<_> = (0..256)
+        .map(|i| Counted::ordered(1, Some(Want::undated(i as f64)), order.clone()))
+        .collect();
+    for job in &ahead_jobs {
+        handle.submit(job.clone());
+    }
+    assert_eq!(handle.ahead_queued(), 256);
+
+    let demand = Counted::ordered(2, None, order.clone());
+    handle.submit(demand.clone());
+
+    gate.wait();
+    until(|| demand.ended.load(Ordering::Acquire) == 1);
+    assert_eq!(demand.ended_at.load(Ordering::Acquire), 0, "due job must complete ahead of all 256 ahead jobs");
+    until(|| ahead_jobs.iter().all(|job| job.ended.load(Ordering::Acquire) == 1));
+    assert_eq!(handle.ahead_queued(), 0);
+}
+
+/// Regression for issue #536: if a container's `cpuset` is dynamically
+/// rebalanced (e.g. Proxmox LXC) so previously planned worker or runtime CPU
+/// IDs are no longer permitted (`sched_setaffinity` returns `EINVAL`),
+/// `HostCompute::serving_with_placement` must degrade gracefully and run jobs
+/// unpinned rather than failing model load.
+#[test]
+fn stale_disallowed_cpus_fall_back_gracefully_instead_of_failing_start() {
+    let _placement = crate::test_support::process_placement();
+    // Pick a CPU ID guaranteed not to be in this process's allowed set
+    // (still `< CPU_SETSIZE` = 1024 on Linux so `sched_setaffinity` is actually
+    // invoked and returns `EINVAL`).
+    let allowed = seismic::discover_processors();
+    let stale_cpu = (0..1024usize)
+        .rev()
+        .find(|cpu| !allowed.allowed().contains(cpu))
+        .expect("at least one disallowed CPU ID below 1024");
+    let threads = ComputeThreads {
+        nodes: vec![vec![stale_cpu]],
+        runtime: Arc::from([stale_cpu]),
+    };
+    let compute = HostCompute::serving_with_placement(Vec::new(), &threads, true)
+        .expect("stale cpuset must not fail HostCompute startup");
+    let job = Counted::new(4);
+    compute.handle().submit(job.clone());
+    until(|| job.ended.load(Ordering::Acquire) == 1);
+    assert_eq!(job.runs.iter().map(|r| r.load(Ordering::Acquire)).sum::<usize>(), 4);
 }

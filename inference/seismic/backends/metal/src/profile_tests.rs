@@ -6,7 +6,7 @@
 //! compile options against the language recipe. The executions are
 //! regression guards over a hard corpus and random operands; they are never a
 //! row's basis (sampling is not a basis, A5 §2.5).
-use crate::facts::MatrixCombination;
+use crate::device_info::MatrixCombination;
 use crate::profile::{compile_options, open_device};
 use crate::test_support::metal_device;
 use crate::MetalDevice;
@@ -14,8 +14,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLLibrary, MTLResourceOptions,
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLLibrary, MTLResourceOptions,
     MTLSize,
 };
 use seismic_ir::kernel::ops::SubgroupCombine;
@@ -132,7 +131,7 @@ fn stated_rows_equal_the_contract_table() {
             "the transcription states {key:?} twice"
         );
     }
-    let description = open_device(&metal_device()).expect("Metal device description");
+    let description = open_device(&metal_device(), crate::test_support::probes()).expect("Metal device description");
     let table = description.native_float();
     let mismatches: Vec<String> = every_key()
         .into_iter()
@@ -170,8 +169,8 @@ fn subgroup_width_is_the_pipeline_execution_width() {
 /// compiler accepts; the combinations include the two contract Fragment rows.
 #[test]
 fn fragment_formats_are_the_matrix_combinations() {
-    let description = open_device(&metal_device()).expect("Metal device description");
-    let combinations = &description.facts().matrix_combinations;
+    let description = open_device(&metal_device(), crate::test_support::probes()).expect("Metal device description");
+    let combinations = &description.device_info().matrix_combinations;
     for (left, accumulator) in [(DType::F16, DType::F32), (DType::F32, DType::F32)] {
         assert!(
             combinations.contains(&MatrixCombination { accumulator, left, right: left }),
@@ -211,7 +210,7 @@ const GROUP: usize = 256;
 impl NativeProbe {
     fn open() -> Self {
         let device = metal_device();
-        let description = open_device(&device).expect("Metal device description");
+        let description = open_device(&device, crate::test_support::probes()).expect("Metal device description");
         Self { device, description }
     }
 
@@ -278,8 +277,7 @@ impl NativeProbe {
         let pipeline = self.pipeline(source);
         let buffers: Vec<_> = inputs.iter().map(|bytes| self.buffer(bytes)).collect();
         let output = self.buffer(&vec![0u8; output_bytes]);
-        let queue = self.device.queue();
-        let command = queue.commandBuffer().expect("command buffer");
+        let command = self.device.command_buffer().expect("command buffer");
         let encoder = command.computeCommandEncoder().expect("compute encoder");
         encoder.setComputePipelineState(&pipeline);
         for (index, buffer) in buffers.iter().chain([&output]).enumerate() {
@@ -299,7 +297,8 @@ impl NativeProbe {
 
     fn pipeline(&self, source: &str) -> Retained<ProtocolObject<dyn MTLComputePipelineState>> {
         let raw = self.device.handle().raw();
-        let options = compile_options(self.description.facts().language);
+        let options = compile_options(self.description.device_info().language)
+            .expect("Metal compile options");
         let library = raw
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
             .unwrap_or_else(|e| panic!("probe does not compile: {e}\n{source}"));
@@ -609,7 +608,7 @@ fn deviating_rows_compile_and_run() {
 #[test]
 fn float_subgroup_folds_compile_and_run() {
     let probe = NativeProbe::open();
-    let collectives = &probe.description.facts().scalar_collective_dtypes;
+    let collectives = &probe.description.device_info().scalar_collective_dtypes;
     assert!(collectives.contains(&DType::F32) && collectives.contains(&DType::F16));
     for dtype in FLOATS.into_iter().filter(|dtype| collectives.contains(dtype)) {
         let bits_of = |value: u32| float_literal(dtype, f64::from(value)).bits();
@@ -710,4 +709,17 @@ fn integer_subgroup_folds_are_exact() {
             }
         }
     }
+}
+
+/// The GPU architecture's name is Metal's where it states one and the
+/// device's name where it states none (an Intel Mac's GPU): on either, a
+/// name the probe answers' key reads, never a panic on nil.
+#[test]
+fn the_architecture_is_its_stated_name_or_the_devices() {
+    let device = metal_device();
+    let raw = device.handle().raw();
+    // SAFETY: `architecture` is a property getter taking no arguments that returns an `MTLArchitecture` or nil.
+    let stated: Option<Retained<objc2_metal::MTLArchitecture>> = unsafe { objc2::msg_send![raw, architecture] };
+    let expected = stated.map_or_else(|| device.handle().name(), |architecture| architecture.name().to_string());
+    assert_eq!(crate::profile::architecture_name(raw), expected);
 }

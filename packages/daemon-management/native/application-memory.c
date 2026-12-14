@@ -4,7 +4,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <errno.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
@@ -95,6 +94,21 @@ static int read_memory(const process_identity *row, uint64_t *bytes) {
 }
 #define MEMORY_METRIC "PhysicalFootprint"
 #else
+/* Parse unsigned decimal integers without strtoul/strtoull/sscanf so glibc 2.38+ headers
+   do not redirect to __isoc23_*@GLIBC_2.38 symbols above our GLIBC_2.34 compatibility floor. */
+static int parse_u64(const char *text, const char **end, uint64_t *out) {
+  if (!text || *text < '0' || *text > '9') return 0;
+  uint64_t value = 0;
+  while (*text >= '0' && *text <= '9') {
+    uint64_t digit = (uint64_t)(*text - '0');
+    if (value > (UINT64_MAX - digit) / 10) return 0;
+    value = value * 10 + digit;
+    text++;
+  }
+  if (end) *end = text;
+  *out = value;
+  return 1;
+}
 static int identity(uint32_t pid, process_identity *result) {
   char path[64], buffer[4096];
   snprintf(path, sizeof(path), "/proc/%u/stat", pid);
@@ -108,8 +122,8 @@ static int identity(uint32_t pid, process_identity *result) {
   for (int field = 3; field <= 22; field++) {
     if (!value) return 0;
     if (field == 4 || field == 22) {
-      char *end; errno = 0; unsigned long long number = strtoull(value, &end, 10);
-      if (errno || *end || end == value) return 0;
+      const char *end = NULL; uint64_t number = 0;
+      if (!parse_u64(value, &end, &number) || *end) return 0;
       if (field == 4) parent = number; else started = number;
     }
     value = strtok_r(NULL, " ", &save);
@@ -121,8 +135,8 @@ static int process_list(process_identity *rows, unsigned *count) {
   DIR *directory = opendir("/proc"); if (!directory) return 0;
   struct dirent *entry;
   while ((entry = readdir(directory))) {
-    char *end; unsigned long pid = strtoul(entry->d_name, &end, 10);
-    if (*end || end == entry->d_name || !pid || pid > UINT32_MAX) continue;
+    const char *end = NULL; uint64_t pid = 0;
+    if (!parse_u64(entry->d_name, &end, &pid) || *end || !pid || pid > UINT32_MAX) continue;
     if (*count == MAX_PROCESSES) { closedir(directory); return 0; }
     if (identity((uint32_t)pid, &rows[*count])) (*count)++;
   }
@@ -134,9 +148,14 @@ static int read_memory(const process_identity *row, uint64_t *bytes) {
   FILE *file = fopen(path, "r"); if (!file) return 0;
   int found = 0; unsigned lines = 0;
   while (lines++ < 256 && fgets(line, sizeof(line), file)) {
-    unsigned long long kib;
-    if (sscanf(line, "Pss: %llu kB", &kib) == 1 && kib <= MAX_SAFE_BYTES / 1024) {
-      *bytes = (uint64_t)kib * 1024; found = 1; break;
+    if (strncmp(line, "Pss:", 4) != 0) continue;
+    const char *cursor = line + 4;
+    while (*cursor == ' ' || *cursor == '\t') cursor++;
+    const char *end = NULL; uint64_t kib = 0;
+    if (!parse_u64(cursor, &end, &kib) || kib > MAX_SAFE_BYTES / 1024) continue;
+    while (*end == ' ' || *end == '\t') end++;
+    if (strncmp(end, "kB", 2) == 0) {
+      *bytes = kib * 1024; found = 1; break;
     }
   }
   fclose(file); return found;

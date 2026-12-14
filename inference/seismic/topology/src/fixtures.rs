@@ -10,165 +10,78 @@
 //! heap (a report gives no global order), from which the placement rule
 //! decides.
 
-use crate::kind::{HostReads, KindMemory, KindReport, Obtained, Reach, Reserving};
+use crate::kind::{HostReads, KindMemory, KindReport, Reach};
 use crate::model::{
-    Availability, DeviceTopology, Executor, ExecutorKind, PhysicalDeviceId, PhysicalIdentity,
-    Reported, ReportedBy, Reservation, Revision, StoreId, StoreKind, VolumeId,
+    Availability, CacheSize, DeviceTopology, Executor, ExecutorKind, Grant, PhysicalDeviceId,
+    PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
+use crate::processors::{HostNode, Processors};
+pub use crate::reports::{AdapterReport, CudaMemory};
 use crate::reports::{
-    build, AdapterReport, CpuReport, CudaMemory, CudaReport, MetalReport, Reports, VolumeReport,
+    build, CpuReport, CudaReport, MetalReport, Reports, VolumeReport,
     VulkanHeap, VulkanMemory, VulkanReport,
 };
+use crate::system::SystemIdentity;
 use seismic_lang::registry::BackendName;
+use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-/// The kind identifier a recorded Vulkan report gives imported host pages,
-/// as the Vulkan backend reports them (its tests hold its kinds to these
-/// recordings); every memory type's is its index.
-pub const VULKAN_IMPORTED_KIND: u32 = u32::MAX;
-
 pub const GB: u64 = 1_000_000_000;
-
-/// The CPU backend's reservation in `granule`s, as it declares it
-/// (`seismic_cpu::topology`'s `RESERVATIONS_HOST_ADDRESSED` and `RESERVATION_CHUNKS`):
-/// host-addressed, in no chunks.
-fn cpu_reservation(granule: u64) -> Reservation {
-    Reservation {
-        granule,
-        host_addressed: true,
-        chunks: None,
-    }
-}
 
 /// The CPU backend's largest allocation on a 64-bit host
 /// (`seismic_cpu::MAX_ALLOCATION_BYTES`): `isize::MAX` down to its 4 KiB
 /// scratch alignment.
 const CPU_MAX_ALLOCATION: u64 = 0x7fff_ffff_ffff_f000;
 
-/// CUDA's reservation in `granule`s, as it declares it: in no chunks,
-/// host-addressed unless it is a discrete device's own memory, which only
-/// the device addresses (`seismic_cuda::topology`).
-fn cuda_reservation(granule: u64, host_addressed: bool) -> Reservation {
-    Reservation {
-        granule,
-        host_addressed,
-        chunks: None,
-    }
-}
-
-/// A Vulkan reservation as the backend reports it
-/// (`seismic_vulkan::ReservationForm`): chunks of `unit`, addressed through
-/// a record table in upload storage.
-fn vulkan_reservation(granule: u64, unit: u64, host_addressed: bool) -> Reservation {
-    Reservation {
-        granule,
-        host_addressed,
-        chunks: Some(crate::ReservationChunks {
-            unit,
-            table: crate::Contract::Upload,
-            whole: false,
-        }),
-    }
-}
-
 /// The host memory the CPU backend allocates, its one kind
 /// (`seismic_cpu::kind`).
-fn cpu_kind(granule: u64) -> KindReport {
+fn cpu_kind() -> KindReport {
     KindReport {
         id: 0,
         name: "host memory".into(),
         reach: Reach::Mapped {
             reads: HostReads::Cached,
         },
-        obtained: Obtained::Allocated,
         memory: KindMemory::HostRam,
-        reservation: Ok(Some(cpu_reservation(granule))),
     }
 }
 
-/// Metal's shared storage mode, its one kind (`seismic_metal::kind`),
-/// reserved as `reservation`.
-fn metal_kind(reservation: Reservation) -> KindReport {
+/// Metal's shared storage mode, its one kind on a unified device
+/// (`seismic_metal::topology::kinds`).
+fn metal_kind() -> KindReport {
     KindReport {
         id: 0,
         name: "shared storage".into(),
         reach: Reach::Mapped {
             reads: HostReads::Cached,
         },
-        obtained: Obtained::Allocated,
         memory: KindMemory::HostRam,
-        reservation: Ok(Some(reservation)),
     }
 }
 
-/// CUDA's kinds, as it declares them (`seismic_cuda::topology::kinds`) for
-/// a device whose memory is the host's (`in_host`) or its own: device memory
-/// and pinned host memory always; host-node memory on a device whose memory
-/// is the host's, and registered host pages on one whose memory is its own,
-/// where each is read to reserve. `created` is how memory CUDA creates
-/// reserves, `registered` how registered host pages do.
-fn cuda_kinds(in_host: bool, created: Reserving, registered: Reserving) -> Vec<KindReport> {
+/// CUDA's kinds, as it declares them (`seismic_cuda::topology::kinds`):
+/// device memory, which the host cannot map, and pinned host memory.
+fn cuda_kinds() -> Vec<KindReport> {
     let mapped = Reach::Mapped {
         reads: HostReads::Cached,
     };
-    let kind = |id, name: &str, reach, obtained, memory, reservation| KindReport {
+    let kind = |id, name: &str, reach, memory| KindReport {
         id,
         name: name.into(),
         reach,
-        obtained,
         memory,
-        reservation,
     };
-    let own = if in_host { Ok(None) } else { created.clone() };
-    let mut kinds = vec![
-        kind(
-            0,
-            "device memory",
-            Reach::Device,
-            Obtained::Allocated,
-            KindMemory::DeviceMemory,
-            own,
-        ),
-        kind(
-            1,
-            "pinned host memory",
-            mapped,
-            Obtained::Allocated,
-            KindMemory::HostRam,
-            Ok(None),
-        ),
-    ];
-    if in_host && created != Ok(None) {
-        kinds.push(kind(
-            2,
-            "host-node memory",
-            mapped,
-            Obtained::Allocated,
-            KindMemory::HostRam,
-            created,
-        ));
-    }
-    if !in_host && registered != Ok(None) {
-        kinds.push(kind(
-            3,
-            "registered host pages",
-            mapped,
-            Obtained::ImportedHostPages,
-            KindMemory::HostRam,
-            registered,
-        ));
-    }
-    kinds
+    vec![
+        kind(0, "device memory", Reach::Device, KindMemory::DeviceMemory),
+        kind(1, "pinned host memory", mapped, KindMemory::HostRam),
+    ]
 }
 
 /// `report` with the kinds CUDA declares for it ([`cuda_kinds`]).
-fn cuda(mut report: CudaReport, created: Reserving, registered: Reserving) -> CudaReport {
-    report.kinds = cuda_kinds(
-        matches!(report.memory, CudaMemory::Host),
-        created,
-        registered,
-    );
+fn cuda(mut report: CudaReport) -> CudaReport {
+    report.kinds = cuda_kinds();
     report
 }
 
@@ -176,30 +89,15 @@ fn cuda(mut report: CudaReport, created: Reserving, registered: Reserving) -> Cu
 /// `HV`, `HC`, `C`), heap by heap.
 pub type Layout<'a> = &'a [&'a [&'a str]];
 
-/// How a recorded Vulkan device reserves: the memory types that reserve
-/// (a device whose memory is its own, its device-local types' chunks; one
-/// whose memory is the host's, its mappable types' placed mappings), and
-/// imported host pages, reported only where they reserve or why not.
-pub struct VulkanReserving {
-    pub types: Reserving,
-    pub imported: Reserving,
-}
-
-/// The Vulkan kinds of `layout` on `heaps`, reserving as `reserving`
-/// records, as the backend reports them (`seismic_vulkan`'s topology holds
-/// itself to these): each memory type a kind on its heap, the host mapping
-/// a mappable type, through its caches where it is host-cached; and
-/// imported host pages, where they reserve or say why not.
-fn recorded_vulkan_kinds(
-    layout: Layout<'_>,
-    heaps: &[(u64, bool)],
-    memory_is_host: bool,
-    reserving: VulkanReserving,
-) -> Vec<KindReport> {
+/// The Vulkan kinds of `layout` on `heaps`, as the backend reports them
+/// (`seismic_vulkan`'s topology holds itself to these): each memory type a
+/// kind on its heap, the host mapping a mappable type, through its caches
+/// where it is host-cached.
+fn recorded_vulkan_kinds(layout: Layout<'_>, heaps: &[(u64, bool)]) -> Vec<KindReport> {
     let has = |flags: &str, flag: &str| flags.split('|').any(|each| each == flag);
     let mappable = |flags: &str| has(flags, "HV") && has(flags, "HC");
     let types = layout.iter().enumerate().flat_map(|(heap, types)| types.iter().map(move |flags| (heap, *flags)));
-    let mut kinds = (0..)
+    (0..)
         .zip(types)
         .map(|(id, (heap, flags))| {
             let (bytes, device_local) = heaps[heap];
@@ -211,43 +109,11 @@ fn recorded_vulkan_kinds(
                     (true, false) => Reach::Mapped { reads: HostReads::Uncached },
                     (false, _) => Reach::Device,
                 },
-                obtained: Obtained::Allocated,
                 memory: KindMemory::Heap { index: heap, device_local, bytes },
-                reservation: match if memory_is_host { mappable(flags) } else { has(flags, "DL") } {
-                    true => reserving.types.clone(),
-                    false => Ok(None),
-                },
             }
         })
-        .collect::<Vec<_>>();
-    if reserving.imported != Ok(None) {
-        kinds.push(KindReport {
-            id: VULKAN_IMPORTED_KIND,
-            name: "imported host pages".into(),
-            reach: Reach::Mapped { reads: HostReads::Cached },
-            obtained: Obtained::ImportedHostPages,
-            memory: KindMemory::HostRam,
-            reservation: reserving.imported,
-        });
-    }
-    kinds
+        .collect()
 }
-
-/// How a recorded Vulkan device whose report records no queue count or
-/// host import reserves: by neither, which decide it.
-pub fn unrecorded_reserving() -> VulkanReserving {
-    let unrecorded = || Err(crate::Unreservable::Unrecorded);
-    VulkanReserving {
-        types: unrecorded(),
-        imported: unrecorded(),
-    }
-}
-
-/// The registration granule of an x86-64 Linux host's 4 KiB pages
-/// (`seismic_reservation::registration_granule`): its 2 MiB large page, or with
-/// none, the span of one last-level page table (4096 · 4096 / 8 bytes),
-/// the same 2 MiB.
-const X86_REGISTRATION_GRANULE: u64 = X86_PAGE * (X86_PAGE / 8);
 
 /// The topology of each recorded machine, each built at a revision of its
 /// own.
@@ -262,9 +128,15 @@ pub mod recorded {
 
     /// The m4-pro report with `hasUnifiedMemory` false: the rule's input for
     /// a discrete Metal GPU (no host of ours has one), whose Metal executor
-    /// is unavailable.
+    /// places in the device's own memory.
     pub fn m4_pro_without_unified_memory() -> DeviceTopology {
         super::topology(&super::m4_pro_without_unified_memory())
+    }
+
+    /// The m4-pro report with its Metal device refused by the backend: the
+    /// rule's input for an unavailable executor, which places nothing.
+    pub fn m4_pro_with_metal_refused() -> DeviceTopology {
+        super::topology(&super::m4_pro_with_metal_refused())
     }
 
     /// rtx3090 (Linux, RTX 3090): CPU, and CUDA and Vulkan on the 3090.
@@ -287,9 +159,37 @@ pub mod recorded {
         super::topology(&super::strix_halo_windows())
     }
 
+    /// Windows 11 Radeon 780M iGPU with 12 GiB BIOS UMA carve-out and no ReBAR
+    /// (#458, Adrenalin 26.11.2): 12.64 GB unmapped `DL` heap 0, 6.32 GB
+    /// shared `HV|HC`/`HV|HC|C` heap 1, and 256 MiB `DL|HV|HC` BAR heap 2.
+    pub fn radeon_780m_windows() -> DeviceTopology {
+        super::topology(&super::radeon_780m_windows())
+    }
+
+    /// Windows 11 Ryzen 5 7530U integrated Radeon with 256 MiB BIOS UMA
+    /// carve-out and 16 GB system RAM (#539): 256 MiB unmapped `DL` heap 0,
+    /// 7.45 GiB (`8,000,634,880` B) shared `HV|HC`/`HV|HC|C` heap 1, and
+    /// 256 MiB `DL|HV|HC` BAR heap 2.
+    pub fn ryzen_7530u_windows() -> DeviceTopology {
+        super::topology(&super::ryzen_7530u_windows())
+    }
+
     /// Lunar Lake (#206, ANV heap of report 52450).
     pub fn lunar_lake() -> DeviceTopology {
         super::topology(&super::lunar_lake())
+    }
+
+    /// Lunar Lake on Windows 11 (#275, Arc 140V iGPU with 128 MiB DXGI
+    /// dedicated compatibility figure and shared unified Vulkan heap).
+    pub fn lunar_lake_windows() -> DeviceTopology {
+        super::topology(&super::lunar_lake_windows())
+    }
+
+    /// Intel Arrow Lake / Arc 140T on Linux with non-LLC Mesa ANV (#423):
+    /// unified heap with `DL`, `DL|HV|HC` (uncached coherent), and `DL|HV|C`
+    /// (non-coherent cached) — no `HV|HC|C` memory type.
+    pub fn arrow_lake_linux() -> DeviceTopology {
+        super::topology(&super::arrow_lake_linux())
     }
 
     /// A Ryzen iGPU (report 39430) and an RTX 4070 (report 51857).
@@ -324,40 +224,49 @@ pub const RTX3090_VULKAN_HEAP: u64 = 25_769_803_776;
 /// 2^40 alike in reports 52089 (RTX 3090) and 51857 (RTX 4070), of driver
 /// 615.71.09, and 52552 (GB10).
 pub const NVIDIA_VULKAN_MAX_ALLOCATION: u64 = 1_099_511_627_776;
+/// The device memory's granularity discovery reports on every recorded CUDA
+/// device: 2 MiB. Where the device supports virtual memory management, it is
+/// `cuMemGetAllocationGranularity` (recommended); where not (the A10-8Q vGPU
+/// slice, which refuses that query with `CUDA_ERROR_NOT_SUPPORTED`), it is
+/// `cuMemAlloc`'s page, the same 2 MiB.
+pub const CUDA_DEVICE_GRANULARITY: u64 = 2 << 20;
+/// `maxMemoryAllocationCount` of every recorded Vulkan device: 4096.
+pub const VULKAN_MEMORY_OBJECTS: u64 = 4096;
 
 /// The CPU executor of a host, as discovery reads it there.
 fn cpu() -> CpuReport {
     CpuReport {
         name: "Host CPU (x86_64)".into(),
         identity: "recorded x86_64 host".into(),
-        cache: None,
+        cache: CacheSize::UNREPORTED,
         availability: Availability::Available,
         max_allocation: CPU_MAX_ALLOCATION,
-        kind: cpu_kind(X86_PAGE),
+        kind: cpu_kind(),
+        properties: None,
     }
 }
 
-/// The host page of the recorded x86-64 hosts and of GB10's kernel (not a
-/// 64K-page build), and of macOS on Apple silicon: what the CPU backend
-/// backs a reservation in.
-const X86_PAGE: u64 = 4096;
-const GB10_PAGE: u64 = 4096;
-const APPLE_SILICON_PAGE: u64 = 16_384;
-/// The 2 MiB granule Metal (`seismic_metal::device::RESERVATION_GRANULE`)
-/// and the recorded CUDA drivers (`cuMemGetAllocationGranularity`, the
-/// reserved-tensor charge tests on a GB10) back a reservation in.
-const DEVICE_GRANULE: u64 = 2 << 20;
+fn flat_processors(count: usize) -> Processors {
+    Processors::flat(
+        (0..count).collect::<BTreeSet<_>>(),
+        NonZeroUsize::new(count).expect("fixture processor count is nonzero"),
+    )
+}
 
-/// The granule CUDA reserves host-NUMA memory in on GB10, where discovery
-/// reserves device storage (its memory is the host's), as its driver
-/// reports it (`cuMemGetAllocationGranularity`; held to the hardware by
-/// `the_gb10_fixtures_host_granule_is_the_drivers`).
-pub const GB10_HOST_GRANULE: u64 = 2 << 20;
-
-fn reports(host: Reported<u64>, os_build: &str, cpu: CpuReport) -> Reports {
+fn reports(
+    host: Reported<u64>,
+    cpu_model: &str,
+    os_build: &str,
+    page: u64,
+    cpu: CpuReport,
+) -> Reports {
     Reports {
         host,
+        cpu_model: cpu_model.into(),
         os_build: os_build.into(),
+        page,
+        processors: flat_processors(8),
+        system: SystemIdentity::default(),
         cpu,
         metal: Vec::new(),
         cuda: Vec::new(),
@@ -372,7 +281,9 @@ fn reports(host: Reported<u64>, os_build: &str, cpu: CpuReport) -> Reports {
 pub fn rtx3090_host() -> Reports {
     reports(
         Reported::new(RTX3090_HOST, ReportedBy::LinuxMemTotal),
+        "recorded x86_64 host",
         RTX3090_OS,
+        4096,
         cpu(),
     )
 }
@@ -397,6 +308,7 @@ pub fn uuid(hex: &str) -> [u8; 16] {
 /// (each one's size and whether it is device-local), its memory `layout`,
 /// and whose largest allocation is `max_allocation`: the report's
 /// `min(maxMemoryAllocationSize, maxBufferSize)`, as the backend reads it.
+#[allow(clippy::too_many_arguments)]
 pub fn vulkan(
     uuid: [u8; 16],
     name: &str,
@@ -406,7 +318,6 @@ pub fn vulkan(
     layout: Layout<'_>,
     max_allocation: u64,
     luid: Option<[u8; 8]>,
-    reserving: VulkanReserving,
 ) -> VulkanReport {
     VulkanReport {
         uuid,
@@ -420,6 +331,8 @@ pub fn vulkan(
         floor: Ok(()),
         driver: driver.into(),
         max_allocation,
+        least_object: Ok(heaps.iter().map(|&(bytes, _)| bytes).sum::<u64>().div_ceil(VULKAN_MEMORY_OBJECTS)),
+        host_node: HostNode::Any,
         memory: VulkanMemory {
             luid,
             heaps: heaps
@@ -429,8 +342,11 @@ pub fn vulkan(
                     device_local,
                 })
                 .collect(),
+            drm: None,
         },
-        kinds: recorded_vulkan_kinds(layout, heaps, memory_is_host, reserving),
+        kinds: recorded_vulkan_kinds(layout, heaps),
+        properties: None,
+        has_side_queue: true,
     }
 }
 
@@ -453,9 +369,22 @@ pub const STRIX_HALO_WINDOWS_LAYOUT: Layout<'static> = &[
         "DL", "DL|HV|HC", "DL", "DL|HV|HC", "DL", "DL|HV|HC", "DL", "DL|HV|HC",
     ],
 ];
+/// Windows 11 AMD Radeon 780M (Ryzen 7 8845HS, 32 GB RAM, 12 GiB BIOS carve-out,
+/// Adrenalin 26.11.2, #458): unmapped `DL` heap 0, host-visible shared heap 1,
+/// and 256 MiB BAR window heap 2.
+pub const RADEON_780M_WINDOWS_LAYOUT: Layout<'static> = &[
+    &["DL"],
+    &["HV|HC", "HV|HC|C"],
+    &["DL|HV|HC"],
+];
 /// Report 52450's layout (Lunar Lake): one heap.
 pub const LUNAR_LAKE_LAYOUT: Layout<'static> =
     &[&["DL", "DL|HV|HC", "DL|HV|HC|C", "DL|HV|HC", "DL|HV|HC|C"]];
+/// Intel Meteor Lake / Arrow Lake (`has_llc == false`) on Mesa ANV without
+/// cached-coherent PAT (#423): one unified heap splitting `DL|HV|HC`
+/// (uncached coherent) and `DL|HV|C` (non-coherent cached), with zero
+/// `HV|HC|C` types.
+pub const ARROW_LAKE_ANV_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC", "DL|HV|C"]];
 /// Report 51857's layout (RTX 4070).
 pub const RTX4070_LAYOUT: Layout<'static> = &[&["DL", "DL|HV|HC"], &["", "HV|HC", "HV|HC|C"]];
 /// The A10-8Q vGPU slice's one heap, as its record gives it.
@@ -478,25 +407,16 @@ fn rtx3090_vulkan_of(uuid: [u8; 16], heap: u64) -> VulkanReport {
         RTX3090_LAYOUT,
         NVIDIA_VULKAN_MAX_ALLOCATION,
         None,
-        // vulkaninfo on an RTX 3090, 2026-11-02: the compute-only family's
-        // 8 queues (device storage in fill-unit chunks), host import at
-        // 4 KiB within the host's 4 KiB page (host storage in host pages),
-        // and maxMemoryAllocationCount 2^32 − 1, which leaves both at the
-        // 2 MiB least chunk.
-        VulkanReserving {
-            types: Ok(Some(vulkan_reservation(DEVICE_GRANULE, 4, false))),
-            imported: Ok(Some(vulkan_reservation(DEVICE_GRANULE, X86_PAGE, true))),
-        },
     )
 }
 
 /// CUDA's view of the RTX 3090 machine's GPU.
-pub fn rtx3090_cuda(uuid: [u8; 16], peers: Vec<[u8; 16]>) -> CudaReport {
-    rtx3090_cuda_of(uuid, peers, RTX3090_CUDA_USABLE)
+pub fn rtx3090_cuda(uuid: [u8; 16]) -> CudaReport {
+    rtx3090_cuda_of(uuid, RTX3090_CUDA_USABLE)
 }
 
 /// CUDA's view of the RTX 3090 letting this process use `usable` bytes.
-fn rtx3090_cuda_of(uuid: [u8; 16], peers: Vec<[u8; 16]>, usable: u64) -> CudaReport {
+fn rtx3090_cuda_of(uuid: [u8; 16], usable: u64) -> CudaReport {
     cuda(
         CudaReport {
             uuid,
@@ -506,18 +426,18 @@ fn rtx3090_cuda_of(uuid: [u8; 16], peers: Vec<[u8; 16]>, usable: u64) -> CudaRep
             admission: Ok(()),
             total: RTX3090_CUDA_TOTAL,
             max_allocation: RTX3090_CUDA_TOTAL,
+            allocation_granularity: CUDA_DEVICE_GRANULARITY,
             integrated: false,
+            prefers_direct_prefill: false,
             l2: Some(RTX3090_CUDA_L2),
+            host_node: HostNode::Any,
             memory: CudaMemory::Own {
                 usable: Ok(usable),
             },
-            peers,
             kinds: Vec::new(),
+            properties: None,
+            peers: Vec::new(),
         },
-        Ok(Some(cuda_reservation(DEVICE_GRANULE, false))),
-        // Registered host pages (CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM
-        // on the RTX 3090), in the x86-64 host's registration granule.
-        Ok(Some(cuda_reservation(X86_REGISTRATION_GRANULE, true))),
     )
 }
 
@@ -531,7 +451,7 @@ pub fn rtx3090_uuid() -> [u8; 16] {
 pub fn rtx3090() -> Reports {
     let gpu = rtx3090_uuid();
     let mut reports = rtx3090_host();
-    reports.cuda.push(rtx3090_cuda(gpu, Vec::new()));
+    reports.cuda.push(rtx3090_cuda(gpu));
     reports.vulkan.push(rtx3090_vulkan(gpu));
     reports
 }
@@ -562,7 +482,7 @@ pub fn rtx3090_granting(backend: BackendName, grant: u64) -> Reports {
         BackendName::Vulkan => (RTX3090_CUDA_USABLE, grant),
         _ => (grant, RTX3090_VULKAN_HEAP),
     };
-    reports.cuda.push(rtx3090_cuda_of(gpu, Vec::new(), usable));
+    reports.cuda.push(rtx3090_cuda_of(gpu, usable));
     reports.vulkan.push(rtx3090_vulkan_of(gpu, heap));
     reports
 }
@@ -580,17 +500,20 @@ pub const M4_PRO_CPU_CACHE: u64 = 37_748_736;
 pub fn m4_pro() -> Reports {
     let mut reports = reports(
         Reported::new(M4_PRO_HOST, ReportedBy::MacOsMemsize),
+        "Apple M4 Pro",
         M4_PRO_OS,
+        16384,
         CpuReport {
             name: "Host CPU (aarch64)".into(),
             identity: "Apple M4 Pro".into(),
-            cache: Some(Reported::new(
-                M4_PRO_CPU_CACHE,
-                ReportedBy::MacOsSysctlCache,
-            )),
+            cache: CacheSize {
+                bytes: M4_PRO_CPU_CACHE,
+                is_last_level: false,
+            },
             availability: Availability::Available,
             max_allocation: CPU_MAX_ALLOCATION,
-            kind: cpu_kind(APPLE_SILICON_PAGE),
+            kind: cpu_kind(),
+            properties: None,
         },
     );
     reports.metal.push(MetalReport {
@@ -603,26 +526,31 @@ pub fn m4_pro() -> Reports {
         tensor_operations: false,
         working_set: M4_PRO_WORKING_SET,
         max_allocation: M4_PRO_MAX_BUFFER,
-        // Recorded: `seismic_metal::device::RESERVATIONS_HOST_ADDRESSED` and
-        // `RESERVATION_CHUNKS`, which exist only where Metal does.
-        kind: metal_kind(Reservation {
-            granule: DEVICE_GRANULE,
-            host_addressed: true,
-            chunks: Some(crate::ReservationChunks {
-                unit: APPLE_SILICON_PAGE,
-                table: crate::Contract::DeviceOnly,
-                whole: true,
-            }),
-        }),
+        kinds: vec![metal_kind()],
+        properties: None,
     });
     reports
 }
 
-/// The m4-pro report with `hasUnifiedMemory` false, the rule's input (no
-/// host of ours has a discrete Metal GPU).
+/// The m4-pro report with `hasUnifiedMemory` false, its kinds those Metal
+/// reports for a device whose memory is its own, private storage before
+/// shared (`seismic_metal::topology::kinds`): the rule's input (no host of
+/// ours has a discrete Metal GPU).
 pub fn m4_pro_without_unified_memory() -> Reports {
     let mut reports = m4_pro();
     reports.metal[0].unified = false;
+    reports.metal[0].kinds.insert(
+        0,
+        KindReport { id: 1, name: "private storage".into(), reach: Reach::Device, memory: KindMemory::DeviceMemory },
+    );
+    reports
+}
+
+/// The m4-pro report with the Metal backend's admission of its device
+/// refused, as for a Metal language below the backend's floor.
+pub fn m4_pro_with_metal_refused() -> Reports {
+    let mut reports = m4_pro();
+    reports.metal[0].admission = Err("its Metal language is below the backend's floor".into());
     reports
 }
 
@@ -645,14 +573,20 @@ pub const GB10_CUDA_L2: u64 = 25_165_824;
 pub fn gb10() -> Reports {
     let mut reports = reports(
         Reported::new(GB10_HOST, ReportedBy::LinuxMemTotal),
+        "NVIDIA GB10",
         GB10_OS,
+        4096,
         CpuReport {
             name: "Host CPU (aarch64)".into(),
             identity: "NVIDIA GB10".into(),
-            cache: Some(Reported::new(GB10_CPU_CACHE, ReportedBy::LinuxSysfsCache)),
+            cache: CacheSize {
+                bytes: GB10_CPU_CACHE,
+                is_last_level: true,
+            },
             availability: Availability::Available,
             max_allocation: CPU_MAX_ALLOCATION,
-            kind: cpu_kind(GB10_PAGE),
+            kind: cpu_kind(),
+            properties: None,
         },
     );
     reports.cuda.push(cuda(
@@ -664,15 +598,16 @@ pub fn gb10() -> Reports {
             admission: Ok(()),
             total: GB10_CUDA_TOTAL,
             max_allocation: GB10_CUDA_TOTAL,
+            allocation_granularity: CUDA_DEVICE_GRANULARITY,
             integrated: true,
+            prefers_direct_prefill: true,
             l2: Some(GB10_CUDA_L2),
+            host_node: HostNode::Any,
             memory: CudaMemory::Host,
-            peers: Vec::new(),
             kinds: Vec::new(),
+            properties: None,
+            peers: Vec::new(),
         },
-        // Reserved in host-node memory, which the host addresses.
-        Ok(Some(cuda_reservation(GB10_HOST_GRANULE, true))),
-        Ok(None),
     ));
     reports.vulkan.push(vulkan(
         GB10_UUID,
@@ -683,7 +618,6 @@ pub fn gb10() -> Reports {
         GB10_LAYOUT,
         NVIDIA_VULKAN_MAX_ALLOCATION,
         None,
-        unrecorded_reserving(),
     ));
     reports
 }
@@ -710,7 +644,6 @@ pub fn strix_halo_linux_vulkan() -> VulkanReport {
         RADV_LAYOUT,
         RADV_MAX_ALLOCATION,
         None,
-        unrecorded_reserving(),
     )
 }
 
@@ -741,7 +674,9 @@ pub const STRIX_HALO_WINDOWS_MAX_ALLOCATION: u64 = 2_147_483_648;
 pub fn windows_host(bytes: u64, os_build: &str) -> Reports {
     reports(
         Reported::new(bytes, ReportedBy::WindowsTotalPhys),
+        "recorded x86_64 host",
         os_build,
+        4096,
         cpu(),
     )
 }
@@ -752,6 +687,7 @@ pub fn strix_halo_windows() -> Reports {
     reports.adapters.push(AdapterReport {
         luid: STRIX_HALO_WINDOWS_LUID,
         dedicated: STRIX_HALO_WINDOWS_DEDICATED,
+        shared: STRIX_HALO_WINDOWS_HOST / 2,
     });
     reports.vulkan.push(vulkan(
         uuid(STRIX_HALO_WINDOWS_UUID),
@@ -762,8 +698,65 @@ pub fn strix_halo_windows() -> Reports {
         STRIX_HALO_WINDOWS_LAYOUT,
         STRIX_HALO_WINDOWS_MAX_ALLOCATION,
         Some(STRIX_HALO_WINDOWS_LUID),
-        unrecorded_reserving(),
     ));
+    reports
+}
+
+pub const RADEON_780M_WINDOWS_OS_RAM: u64 = 20 * GB;
+pub const RADEON_780M_WINDOWS_UUID: &str = "00000000780E00000000000000000000";
+pub const RADEON_780M_WINDOWS_LUID: [u8; 8] = [0x42, 0x10, 0x01, 0, 0, 0, 0, 0];
+pub const RADEON_780M_WINDOWS_HEAPS: [u64; 3] = [12_637_700_096, 6_318_850_048, 268_435_456];
+
+pub fn radeon_780m_windows() -> Reports {
+    let [local, shared, bar] = RADEON_780M_WINDOWS_HEAPS;
+    let mut reports = windows_host(RADEON_780M_WINDOWS_OS_RAM, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RADEON_780M_WINDOWS_LUID,
+        dedicated: local,
+        shared: RADEON_780M_WINDOWS_OS_RAM / 2,
+    });
+    let vk = vulkan(
+        uuid(RADEON_780M_WINDOWS_UUID),
+        "AMD Radeon(TM) 780M Graphics",
+        "AMD proprietary driver 26.11.2",
+        true,
+        &[(local, true), (shared, false), (bar, true)],
+        RADEON_780M_WINDOWS_LAYOUT,
+        STRIX_HALO_WINDOWS_MAX_ALLOCATION,
+        Some(RADEON_780M_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
+    reports
+}
+
+/// Windows 11 Ryzen 5 7530U integrated Radeon (16 GB RAM, 256 MiB BIOS
+/// carve-out, #539): exact 3-heap topology from `inference.log`:
+/// `heap[0]` = 256 MiB unmapped `DL`, `heap[1]` = 8,000,634,880 B shared
+/// `HV|HC`/`HV|HC|C`, `heap[2]` = 256 MiB `DL|HV|HC` BAR window.
+pub const RYZEN_7530U_WINDOWS_OS_RAM: u64 = 16_001_269_760;
+pub const RYZEN_7530U_WINDOWS_UUID: &str = "00000000753000000000000000000000";
+pub const RYZEN_7530U_WINDOWS_LUID: [u8; 8] = [0x30, 0x75, 0x01, 0, 0, 0, 0, 0];
+pub const RYZEN_7530U_WINDOWS_HEAPS: [u64; 3] = [268_435_456, 8_000_634_880, 268_435_456];
+
+pub fn ryzen_7530u_windows() -> Reports {
+    let [local, shared, bar] = RYZEN_7530U_WINDOWS_HEAPS;
+    let mut reports = windows_host(RYZEN_7530U_WINDOWS_OS_RAM, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: RYZEN_7530U_WINDOWS_LUID,
+        dedicated: local,
+        shared,
+    });
+    let vk = vulkan(
+        uuid(RYZEN_7530U_WINDOWS_UUID),
+        "AMD Radeon(TM) Graphics",
+        "AMD proprietary driver 26.11.2",
+        true,
+        &[(local, true), (shared, false), (bar, true)],
+        RADEON_780M_WINDOWS_LAYOUT,
+        STRIX_HALO_WINDOWS_MAX_ALLOCATION,
+        Some(RYZEN_7530U_WINDOWS_LUID),
+    );
+    reports.vulkan.push(vk);
     reports
 }
 
@@ -788,7 +781,56 @@ pub fn lunar_lake() -> Reports {
         LUNAR_LAKE_LAYOUT,
         LUNAR_LAKE_MAX_ALLOCATION,
         None,
-        unrecorded_reserving(),
+    ));
+    reports
+}
+
+// Lunar Lake on Windows 11 (#275): Intel Core Ultra 200V / Arc 140V iGPU.
+// DXGI reports a fixed 128 MiB compatibility `DedicatedVideoMemory`, while
+// Vulkan exposes a unified `DEVICE_LOCAL` heap backed by shared system RAM.
+pub const LUNAR_LAKE_WINDOWS_HOST: u64 = 32 * GB;
+pub const LUNAR_LAKE_WINDOWS_DEDICATED: u64 = 128 << 20;
+pub const LUNAR_LAKE_WINDOWS_LUID: [u8; 8] = [0x14, 0x0A, 0x01, 0, 0, 0, 0, 0];
+pub const LUNAR_LAKE_WINDOWS_HEAP: u64 = 19_284_472_012;
+
+pub fn lunar_lake_windows() -> Reports {
+    let mut reports = windows_host(LUNAR_LAKE_WINDOWS_HOST, STRIX_HALO_WINDOWS_OS);
+    reports.adapters.push(AdapterReport {
+        luid: LUNAR_LAKE_WINDOWS_LUID,
+        dedicated: LUNAR_LAKE_WINDOWS_DEDICATED,
+        shared: LUNAR_LAKE_WINDOWS_HOST / 2,
+    });
+    reports.vulkan.push(vulkan(
+        uuid(LUNAR_LAKE_UUID),
+        "Intel(R) Arc(TM) 140V GPU (16GB)",
+        "vulkan driver 5 version 101.6651.0",
+        true,
+        &[(LUNAR_LAKE_WINDOWS_HEAP, true)],
+        LUNAR_LAKE_LAYOUT,
+        LUNAR_LAKE_MAX_ALLOCATION,
+        Some(LUNAR_LAKE_WINDOWS_LUID),
+    ));
+    reports
+}
+
+// Intel Arrow Lake / Arc 140T on Ubuntu 24.04 Mesa ANV (#423): `has_llc == false`
+// splits host-visible memory into uncached coherent (`DL|HV|HC`) and cached
+// non-coherent (`DL|HV|C`) on one unified heap.
+pub const ARROW_LAKE_LINUX_HOST: u64 = 32 * GB;
+pub const ARROW_LAKE_LINUX_UUID: &str = "86807D51040000000002000000000000";
+pub const ARROW_LAKE_LINUX_HEAP: u64 = 24 * GB;
+
+pub fn arrow_lake_linux() -> Reports {
+    let mut reports = linux_host(ARROW_LAKE_LINUX_HOST);
+    reports.vulkan.push(vulkan(
+        uuid(ARROW_LAKE_LINUX_UUID),
+        "Intel(R) Graphics (ARL)",
+        "vulkan driver 6 version 25.0.7",
+        true,
+        &[(ARROW_LAKE_LINUX_HEAP, true)],
+        ARROW_LAKE_ANV_LAYOUT,
+        LUNAR_LAKE_MAX_ALLOCATION,
+        None,
     ));
     reports
 }
@@ -815,7 +857,6 @@ pub fn ryzen_igpu_and_rtx4070() -> Reports {
         RADV_LAYOUT,
         RADV_MAX_ALLOCATION,
         None,
-        unrecorded_reserving(),
     ));
     reports.vulkan.push(vulkan(
         uuid(RTX4070_UUID),
@@ -826,7 +867,6 @@ pub fn ryzen_igpu_and_rtx4070() -> Reports {
         RTX4070_LAYOUT,
         NVIDIA_VULKAN_MAX_ALLOCATION,
         None,
-        unrecorded_reserving(),
     ));
     reports
 }
@@ -838,7 +878,9 @@ pub fn ryzen_igpu_and_rtx4070() -> Reports {
 // gives no host, UUID, drivers, L2 or Vulkan limits, and the Vulkan
 // Hardware Database holds no A10-8Q report: the RTX 3090 machine's host,
 // the RTX 3090's UUID and drivers, and NVIDIA's Vulkan allocation limit stand in,
-// and the slice has no L2, which no record gives.
+// and the slice has no L2, which no record gives. The slice does not
+// support virtual memory management, so its device memory's granularity is
+// `cuMemAlloc`'s page (`CUDA_DEVICE_GRANULARITY`), never a query it refuses.
 pub const A10_8Q_CUDA_TOTAL: u64 = 8_589_475_840;
 pub const A10_8Q_CUDA_USABLE: u64 = 6_603_640_832;
 pub const A10_8Q_VULKAN_HEAP: u64 = 7_643_791_360;
@@ -855,17 +897,18 @@ pub fn a10_8q() -> Reports {
             admission: Ok(()),
             total: A10_8Q_CUDA_TOTAL,
             max_allocation: A10_8Q_CUDA_TOTAL,
+            allocation_granularity: CUDA_DEVICE_GRANULARITY,
             integrated: false,
+            prefers_direct_prefill: false,
             l2: None,
+            host_node: HostNode::Any,
             memory: CudaMemory::Own {
                 usable: Ok(A10_8Q_CUDA_USABLE),
             },
-            peers: Vec::new(),
             kinds: Vec::new(),
+            properties: None,
+            peers: Vec::new(),
         },
-        Ok(Some(cuda_reservation(DEVICE_GRANULE, false))),
-        // Registered pages' granule is not recorded.
-        Ok(None),
     ));
     reports.vulkan.push(vulkan(
         slice,
@@ -876,7 +919,6 @@ pub fn a10_8q() -> Reports {
         A10_8Q_LAYOUT,
         NVIDIA_VULKAN_MAX_ALLOCATION,
         None,
-        unrecorded_reserving(),
     ));
     reports
 }
@@ -909,9 +951,9 @@ pub fn placement(
     topology: &DeviceTopology,
     executor: &Executor,
     contract: crate::Contract,
-) -> Vec<(StoreKind, Option<Reported<u64>>)> {
+) -> Vec<(StoreKind, Option<Grant>)> {
     executor
-        .paths(crate::Placing::Fixed(contract))
+        .paths(contract)
         .iter()
         .map(|&id| {
             let path = topology.access_path(id).unwrap();
@@ -969,16 +1011,17 @@ pub fn describe(topology: &DeviceTopology) -> String {
         }
         for contract in crate::Contract::ALL {
             let places = executor
-                .paths(crate::Placing::Fixed(contract))
+                .paths(contract)
                 .iter()
                 .map(|&id| {
                     let path = topology.access_path(id).unwrap();
                     match path.grant() {
                         Some(grant) => format!(
-                            "{} under {} ({:?})",
+                            "{} under {} ({:?}, {:?})",
                             store(path.store()),
-                            gb(grant.value),
-                            grant.by
+                            gb(grant.bytes.value),
+                            grant.bytes.by,
+                            grant.kind,
                         ),
                         None => format!("{} ungranted", store(path.store())),
                     }
@@ -1017,8 +1060,9 @@ pub fn show(row: &str, topology: &DeviceTopology) {
     eprintln!("{row}\n{}", describe(topology));
 }
 
-/// Every path names nodes of its revision, and every placement names the
-/// executor's own access paths.
+/// Every path names nodes of its revision, every placement names the
+/// executor's own access paths, every available executor places every
+/// contract, and no unavailable executor places any contract.
 pub fn assert_consistent(topology: &DeviceTopology) {
     for path in topology.access_paths() {
         assert!(topology.executor(path.executor()).is_some());
@@ -1029,8 +1073,22 @@ pub fn assert_consistent(topology: &DeviceTopology) {
         assert!(topology.executor(path.by()).is_some());
     }
     for executor in topology.executors() {
-        for placing in crate::Placing::ALL {
-            for &id in executor.paths(placing) {
+        let available = *executor.availability() == Availability::Available;
+        for contract in crate::Contract::ALL {
+            if available {
+                assert!(
+                    !executor.paths(contract).is_empty(),
+                    "available executor {} must place {contract:?}",
+                    executor.selector()
+                );
+            } else {
+                assert!(
+                    executor.paths(contract).is_empty(),
+                    "unavailable executor {} must not place {contract:?}",
+                    executor.selector()
+                );
+            }
+            for &id in executor.paths(contract) {
                 assert_eq!(topology.access_path(id).unwrap().executor(), executor.id());
             }
         }

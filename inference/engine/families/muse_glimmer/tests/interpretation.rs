@@ -50,7 +50,7 @@ fn another_models_projector_is_a_mismatch() {
         .and_then(Value::unsigned)
         .unwrap();
     for (projector, width) in [
-        (headers::projector("gemma-4-e2b-it-qat:gguf:q4"), width),
+        (headers::projector("gemma-4-12b-it-qat:gguf:q4"), width),
         (own, width + 1),
     ] {
         let error =
@@ -79,7 +79,13 @@ fn every_catalog_variant_binds_to_the_released_geometry() {
             (decoder.hidden, decoder.vocabulary, decoder.context_limit),
             (6656, 202048, 131072)
         );
-        assert_eq!(decoder.entry.norm.map(|norm| norm.epsilon), Some(epsilon));
+        assert_eq!(
+            decoder.entry.norm.as_ref().map(|norm| match norm {
+                magnitude_family_contracts::EntryNorm::Unweighted(u) => u.epsilon,
+                magnitude_family_contracts::EntryNorm::Rms { norm, .. } => norm.epsilon,
+            }),
+            Some(epsilon)
+        );
         assert_eq!(decoder.exit.output.name, "output.weight");
         assert_eq!(decoder.exit.softcap, Some(20.0));
         let ExitNorm::Rms(norm) = &decoder.exit.norm else {
@@ -277,7 +283,7 @@ fn recognizes_only_the_target() {
     for other in [
         headers::draft(VARIANTS[0]),
         headers::projector(VARIANTS[0]),
-        headers::target("laguna-s-2.1:gguf:q4"),
+        headers::target("qwen3.5-4b:gguf:q4"),
     ] {
         assert!(!recognize(&other));
     }

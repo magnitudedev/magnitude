@@ -5,14 +5,19 @@
 //!
 //! Every launch reads its arguments from an argument block in upload
 //! storage: its buffer addresses, the scalar-result address, then its words.
-//! The launch's only push constant is the block's address.
+//! The launch's push constants are the block's address and the device's
+//! tables buffer's.
 
 use crate::device::{
-    barrier, call, Device, Handed, Recording, Retired, RetiredCommand, ARGUMENT_CHUNK_BYTES,
+    barrier, cmd_update_buffer, memory_call, Device, Handed, QuerySlice, Recording, Retired,
+    RetiredCommand, ARGUMENT_CHUNK_BYTES,
 };
 use crate::formation::DirectModule;
 use crate::memory::{Buffer, Range};
 use ash::vk::{self, Handle};
+use seismic_compiler::direct_launch::{
+    DirectLaunchContract, DirectLaunchRequest, LaunchGrid, ValidatedLaunch, WorkgroupContract,
+};
 use seismic_compiler::errors::ExecutionError;
 use seismic_native_target::{GateOpening, ParkAnswer};
 use seismic_compiler::graph_cost::GraphCensus;
@@ -53,33 +58,54 @@ impl DirectLaunch<'_> {
         }
     }
 
-    /// Whether the launch does no device work (an empty grid): it is
-    /// recorded as nothing.
+    /// Whether the launch does no device work (an empty direct grid): it is
+    /// recorded as nothing. An indirect launch's grid comes from its GPU
+    /// buffer, so it is never empty on the host.
     pub fn is_empty(&self) -> bool {
-        self.groups.contains(&0)
+        self.grid.is_none() && self.groups.contains(&0)
     }
 
     /// The launch's argument block: each buffer's address, the
-    /// scalar-result address, then the words.
+    /// scalar-result address, then the words, zero-padded to its 16-byte
+    /// aligned slot size ([`argument_block_bytes`]) so `vkCmdUpdateBuffer`
+    /// always receives a 4-byte-multiple size
+    /// (`VUID-vkCmdUpdateBuffer-dataSize-00034`).
     pub fn argument_block(&self) -> Vec<u8> {
-        let mut block = Vec::with_capacity((self.buffers.len() + 1) * 8 + self.words.len());
-        for (buffer, offset) in self.buffers {
-            block.extend_from_slice(&(buffer.address() + offset).to_le_bytes());
-        }
-        let scalar_results = self
-            .scalar_results
-            .map_or(0, |(buffer, offset)| buffer.address() + offset);
-        block.extend_from_slice(&scalar_results.to_le_bytes());
-        block.extend_from_slice(self.words);
-        block
+        pack_argument_block(
+            self.buffers
+                .iter()
+                .map(|(buffer, offset)| buffer.address() + offset),
+            self.scalar_results
+                .map_or(0, |(buffer, offset)| buffer.address() + offset),
+            self.words,
+        )
     }
 }
 
-/// Where a recorded launch's argument block lies in its graph's chunks, and
-/// the bytes it holds now.
+/// Pack a launch's buffer addresses, scalar-result address, and argument words
+/// into a zero-padded 16-byte-aligned argument block.
+fn pack_argument_block(
+    buffers: impl ExactSizeIterator<Item = u64>,
+    scalar_results: u64,
+    words: &[u8],
+) -> Vec<u8> {
+    let slot_bytes = argument_block_bytes(buffers.len() as u64, words.len() as u64) as usize;
+    let mut block = Vec::with_capacity(slot_bytes);
+    for address in buffers {
+        block.extend_from_slice(&address.to_le_bytes());
+    }
+    block.extend_from_slice(&scalar_results.to_le_bytes());
+    block.extend_from_slice(words);
+    block.resize(slot_bytes, 0);
+    block
+}
+
+/// Where a recorded launch's argument block lies in its graph's chunks, its
+/// reserved slot size, and the bytes it holds now.
 struct Block {
     chunk: usize,
     offset: u64,
+    slot_bytes: u64,
     bytes: Vec<u8>,
 }
 
@@ -105,35 +131,52 @@ impl Arguments {
         recording: &mut Recording,
         launch: &DirectLaunch<'_>,
     ) -> Result<u64, ExecutionError> {
-        self.write_block(device, recording, launch).map(|(address, _)| address)
+        write_block_into(&mut self.chunks, &mut self.used, device, recording, launch)
+            .map(|(address, _)| address)
     }
+}
 
-    /// Write the block of `launch`; its device address, and where it lies
-    /// with the bytes it holds.
-    fn write_block(
-        &mut self,
-        device: &Device,
-        recording: &mut Recording,
-        launch: &DirectLaunch<'_>,
-    ) -> Result<(u64, Block), ExecutionError> {
-        let block = launch.argument_block();
-        let bytes = argument_block_bytes(launch.buffers.len() as u64, launch.words.len() as u64);
-        if bytes > ARGUMENT_CHUNK_BYTES {
-            return Err(ExecutionError::SubmissionFailed(format!(
-                "a launch's argument block needs {bytes} bytes; a chunk holds {ARGUMENT_CHUNK_BYTES}"
-            )));
-        }
-        if self.used + bytes > ARGUMENT_CHUNK_BYTES {
-            self.chunks.push(device.argument_chunk(recording)?);
-            self.used = 0;
-        }
-        let start = self.used;
-        let chunk = self.chunks.last().expect("a chunk was taken above");
-        chunk.write_mapped(start, &block);
-        self.used = start + bytes;
-        let address = chunk.address() + start;
-        Ok((address, Block { chunk: self.chunks.len() - 1, offset: start, bytes: block }))
+/// Write the argument block of `launch` into `chunks` (with `used` bytes taken
+/// in the last chunk); returns its device address and its recorded slot.
+fn write_block_into(
+    chunks: &mut Vec<Range>,
+    used: &mut u64,
+    device: &Device,
+    recording: &mut Recording,
+    launch: &DirectLaunch<'_>,
+) -> Result<(u64, Block), ExecutionError> {
+    let block = launch.argument_block();
+    let bytes = block.len() as u64;
+    if bytes > ARGUMENT_CHUNK_BYTES {
+        return Err(ExecutionError::SubmissionFailed(format!(
+            "a launch's argument block needs {bytes} bytes; a chunk holds {ARGUMENT_CHUNK_BYTES}"
+        )));
     }
+    let (chunk_index, start, address) = match chunks.last() {
+        Some(chunk) if *used + bytes <= ARGUMENT_CHUNK_BYTES => {
+            let start = *used;
+            chunk.write_mapped(start, &block);
+            *used = start + bytes;
+            (chunks.len() - 1, start, chunk.address() + start)
+        }
+        _ => {
+            let chunk = device.argument_chunk(recording)?;
+            chunk.write_mapped(0, &block);
+            let address = chunk.address();
+            chunks.push(chunk);
+            *used = bytes;
+            (chunks.len() - 1, 0, address)
+        }
+    };
+    Ok((
+        address,
+        Block {
+            chunk: chunk_index,
+            offset: start,
+            slot_bytes: bytes,
+            bytes: block,
+        },
+    ))
 }
 
 /// The bytes `launch`'s argument block takes in its chunk, as Vulkan's
@@ -142,18 +185,33 @@ pub(crate) const fn argument_block_bytes(buffers: u64, words: u64) -> u64 {
     seismic_compiler::graph_cost::argument_bytes(seismic_lang::registry::BackendName::Vulkan, buffers, words)
 }
 
-/// Record one launch: its barrier after the previous launch's writes, the
-/// pipeline, the argument block address, the dispatch.
+/// A launch's push constants: its argument block's address, then the
+/// device's tables buffer's.
+fn push_constants(arguments: u64, tables: u64) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&arguments.to_le_bytes());
+    bytes[8..].copy_from_slice(&tables.to_le_bytes());
+    bytes
+}
+
+/// How a validated Vulkan direct launch dispatches.
+enum Dispatch<'a> {
+    Direct([u32; 3]),
+    Indirect(&'a Buffer, u64),
+}
+
+/// Record one launch: an optional barrier after prior launches' writes, the
+/// pipeline, the argument block and tables addresses, the dispatch.
 unsafe fn record_launch(
     device: &Device,
     command: vk::CommandBuffer,
     launch: &DirectLaunch<'_>,
     address: u64,
-    groups: [u32; 3],
-    first: bool,
+    dispatch: Dispatch<'_>,
+    barrier_before: bool,
 ) {
     let raw = &device.inner.device;
-    if !first {
+    if barrier_before {
         compute_barrier(raw, command);
     }
     raw.cmd_bind_pipeline(
@@ -166,14 +224,14 @@ unsafe fn record_launch(
         device.inner.layout,
         vk::ShaderStageFlags::COMPUTE,
         0,
-        &address.to_le_bytes(),
+        &push_constants(address, device.tables()),
     );
-    match launch.grid {
-        Some((buffer, offset)) => {
+    match dispatch {
+        Dispatch::Indirect(buffer, offset) => {
             let range = buffer.range();
             raw.cmd_dispatch_indirect(command, range.raw(), range.offset() + offset);
         }
-        None => raw.cmd_dispatch(command, groups[0], groups[1], groups[2]),
+        Dispatch::Direct(groups) => raw.cmd_dispatch(command, groups[0], groups[1], groups[2]),
     }
 }
 
@@ -190,23 +248,37 @@ unsafe fn compute_barrier(raw: &ash::Device, command: vk::CommandBuffer) {
     );
 }
 
-/// The group counts of a non-empty launch, checked against the device.
-fn groups(device: &Device, launch: &DirectLaunch<'_>) -> Result<Option<[u32; 3]>, ExecutionError> {
-    if launch.groups.contains(&0) {
-        return Ok(None);
+/// Validate a launch against the device's limits and return its dispatch mode
+/// (`None` when an empty direct launch should be skipped).
+fn validate_launch<'a>(
+    device: &Device,
+    launch: &DirectLaunch<'a>,
+) -> Result<Option<Dispatch<'a>>, ExecutionError> {
+    let contract = DirectLaunchContract {
+        max_buffer_slots: None,
+        max_grid: device.info().limits.max_group_count,
+        workgroup: WorkgroupContract::FixedInPipeline,
+        max_param_bytes: Some(ARGUMENT_CHUNK_BYTES),
+    };
+    let request = DirectLaunchRequest {
+        buffer_slots: 0,
+        grid: match launch.grid {
+            Some(_) => LaunchGrid::Indirect,
+            None => LaunchGrid::Direct(launch.groups),
+        },
+        group: None,
+        static_shared_bytes: 0,
+        dynamic_shared_bytes: 0,
+        param_bytes: argument_block_bytes(launch.buffers.len() as u64, launch.words.len() as u64),
+    };
+    match contract.validate(&request)? {
+        ValidatedLaunch::Empty => Ok(None),
+        ValidatedLaunch::Active { grid, .. } => Ok(Some(match (launch.grid, grid) {
+            (Some((buffer, offset)), None) => Dispatch::Indirect(buffer, offset),
+            (None, Some(groups)) => Dispatch::Direct(groups),
+            _ => unreachable!("DirectLaunchContract matches LaunchGrid variant"),
+        })),
     }
-    let limit = device.facts().limits.max_group_count;
-    let mut groups = [0u32; 3];
-    for axis in 0..3 {
-        if launch.groups[axis] > limit[axis] {
-            return Err(ExecutionError::SubmissionFailed(format!(
-                "native launch requests {} groups on axis {axis}; the device allows {}",
-                launch.groups[axis], limit[axis]
-            )));
-        }
-        groups[axis] = launch.groups[axis] as u32;
-    }
-    Ok(Some(groups))
 }
 
 fn begin(
@@ -219,10 +291,39 @@ fn begin(
     if let Some(inheritance) = inheritance {
         info = info.inheritance_info(inheritance);
     }
-    call(
+    memory_call(
         unsafe { device.inner.device.begin_command_buffer(command, &info) },
         "vkBeginCommandBuffer",
+        0,
+        &device.inner.memory,
+        ExecutionError::SubmissionFailed,
     )
+}
+
+/// Allocate and begin the secondary command buffer of one graph segment.
+fn open_segment(device: &Device) -> Result<vk::CommandBuffer, ExecutionError> {
+    let mut recording = device.recording()?;
+    let command = device.command(&mut recording, vk::CommandBufferLevel::SECONDARY)?;
+    let inheritance = vk::CommandBufferInheritanceInfo::default();
+    let begun = begin(
+        device,
+        command,
+        vk::CommandBufferUsageFlags::SIMULTANEOUS_USE,
+        Some(&inheritance),
+    );
+    // Released before an error retires the command buffer under this lock.
+    drop(recording);
+    if let Err(error) = begun {
+        device.retire(Retired {
+            value: 0,
+            command: Some(RetiredCommand::Secondary(command)),
+            queries: None,
+            arguments: Vec::new(),
+            _wait_owners: Vec::new(),
+        });
+        return Err(error);
+    }
+    Ok(command)
 }
 
 /// Forms a [`DirectGraph`]: the launches of one submission, in order, with
@@ -231,75 +332,54 @@ pub struct DirectGraphBuilder {
     device: Device,
     /// Heap usage and held memory when recording began.
     mark: (u64, u64),
-    /// Becomes the graph; dropping an abandoned builder retires it (and the
-    /// chunks it wrote) unsubmitted.
-    graph: Option<GraphInner>,
-    arguments: Arguments,
+    /// Becomes the graph; dropping an abandoned builder drops this directly,
+    /// retiring its command buffers and argument chunks unsubmitted.
+    graph: GraphInner,
+    /// The secondary command buffer currently open for recording (also the
+    /// last element of `graph.commands`), opened lazily on the first launch
+    /// recorded into the current segment so empty segments never allocate or
+    /// execute a zero-command secondary command buffer.
+    current: Option<vk::CommandBuffer>,
+    /// Bytes used in the last chunk of `graph.arguments`.
+    arguments_used: u64,
     /// Each launch's argument block, in launch order.
     blocks: Vec<Block>,
     launched: bool,
+    /// Compute barriers recorded between launches in this graph.
+    barriers: usize,
     /// The launches recorded so far ([`DirectGraph::census`]).
     launches: GraphCensus,
 }
 
 impl DirectGraphBuilder {
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
-        let mut builder = Self {
+        let mark = device.inner.unheld_mark();
+        Ok(Self {
             device: device.clone(),
-            mark: device.inner.unheld_mark(),
-            graph: Some(GraphInner {
+            mark,
+            graph: GraphInner {
                 device: device.clone(),
-                commands: Vec::new(),
+                commands: vec![None],
                 arguments: Vec::new(),
                 last_use: AtomicU64::new(0),
-            }),
-            arguments: Arguments::new(),
+            },
+            current: None,
+            arguments_used: ARGUMENT_CHUNK_BYTES,
             blocks: Vec::new(),
             launched: false,
+            barriers: 0,
             launches: GraphCensus::default(),
-        };
-        builder.begin_segment()?;
-        Ok(builder)
+        })
     }
 
-    fn graph(&mut self) -> &mut GraphInner {
-        self.graph.as_mut().expect("a live builder holds its graph")
-    }
-
-    fn command(&self) -> vk::CommandBuffer {
-        *self
-            .graph
-            .as_ref()
-            .expect("a live builder holds its graph")
-            .commands
-            .last()
-            .expect("a live builder has begun a segment")
-    }
-
-    /// Allocate and begin the secondary buffer of the next segment.
-    fn begin_segment(&mut self) -> Result<(), ExecutionError> {
-        let device = self.device.clone();
-        let mut recording = device.recording()?;
-        let command = device.command(&mut recording, vk::CommandBufferLevel::SECONDARY)?;
-        self.graph().commands.push(command);
-        let inheritance = vk::CommandBufferInheritanceInfo::default();
-        let begun = begin(
-            &device,
-            command,
-            vk::CommandBufferUsageFlags::SIMULTANEOUS_USE,
-            Some(&inheritance),
-        );
-        // Released before an error drops the builder, whose graph retires
-        // under this lock.
-        drop(recording);
-        begun
-    }
-
-    fn end_segment(&self) -> Result<(), ExecutionError> {
+    fn end_segment(&self, command: vk::CommandBuffer) -> Result<(), ExecutionError> {
         let recording = self.device.locked();
-        let ended = call(
-            unsafe { self.device.inner.device.end_command_buffer(self.command()) },
+        let ended = memory_call(
+            unsafe { self.device.inner.device.end_command_buffer(command) },
             "vkEndCommandBuffer",
+            0,
+            &self.device.inner.memory,
+            ExecutionError::SubmissionFailed,
         );
         drop(recording);
         ended
@@ -310,27 +390,64 @@ impl DirectGraphBuilder {
     /// submission. Segments share the graph's argument blocks, and a
     /// segment's first launch still follows the previous launch's writes.
     pub fn segment(&mut self) -> Result<(), ExecutionError> {
-        self.end_segment()?;
-        self.begin_segment()
+        if let Some(command) = self.current.take() {
+            self.end_segment(command)?;
+        }
+        self.graph.commands.push(None);
+        Ok(())
     }
 
-    /// Append a launch after every launch added before it; an empty grid
-    /// adds nothing.
+    /// Append a launch after a compute barrier (serialized after every launch
+    /// added before it); an empty direct grid adds nothing.
     pub fn launch(&mut self, launch: &DirectLaunch<'_>) -> Result<(), ExecutionError> {
-        let Some(groups) = groups(&self.device, launch)? else {
+        self.launch_with_barrier(launch, true)
+    }
+
+    /// Append a launch, emitting a compute barrier before it when
+    /// `barrier_before` is true and an earlier launch has been recorded;
+    /// an empty direct grid adds nothing.
+    pub fn launch_with_barrier(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        barrier_before: bool,
+    ) -> Result<(), ExecutionError> {
+        let Some(dispatch) = validate_launch(&self.device, launch)? else {
             return Ok(());
         };
+        let current = match self.current {
+            Some(command) => command,
+            None => {
+                let command = open_segment(&self.device)?;
+                *self
+                    .graph
+                    .commands
+                    .last_mut()
+                    .expect("a graph builder always has a current segment") = Some(command);
+                self.current = Some(command);
+                command
+            }
+        };
         let mut recording = self.device.recording()?;
-        let (address, block) = self.arguments.write_block(&self.device, &mut recording, launch)?;
+        let (address, block) = write_block_into(
+            &mut self.graph.arguments,
+            &mut self.arguments_used,
+            &self.device,
+            &mut recording,
+            launch,
+        )?;
         self.blocks.push(block);
+        let emit_barrier = self.launched && barrier_before;
+        if emit_barrier {
+            self.barriers += 1;
+        }
         unsafe {
             record_launch(
                 &self.device,
-                self.command(),
+                current,
                 launch,
                 address,
-                groups,
-                !self.launched,
+                dispatch,
+                emit_barrier,
             )
         };
         self.launched = true;
@@ -349,28 +466,22 @@ impl DirectGraphBuilder {
     /// stay held. Only the command memory is the driver's: the chunks are
     /// charged as the upload blocks they lie in.
     pub fn instantiate(mut self) -> Result<DirectGraph, ExecutionError> {
-        self.end_segment()?;
-        let mut graph = self.graph.take().expect("a live builder holds its graph");
-        graph.arguments = std::mem::take(&mut self.arguments.chunks);
+        if let Some(command) = self.current.take() {
+            self.end_segment(command)?;
+        }
+        let census = GraphCensus::graph(self.launches)
+            .ok_or_else(|| ExecutionError::SubmissionFailed("a graph's census overflows".into()))?;
         let inner = &self.device.inner;
         let command = inner.unheld_since(self.mark);
         inner.graphs.fetch_add(command, Ordering::Relaxed);
-        let arguments = graph.arguments.iter().map(Range::bytes).sum::<u64>();
+        let arguments = self.graph.arguments.iter().map(Range::bytes).sum::<u64>();
         Ok(DirectGraph {
-            inner: std::sync::Arc::new(graph),
-            blocks: std::mem::take(&mut self.blocks),
+            inner: std::sync::Arc::new(self.graph),
+            blocks: self.blocks,
+            barriers: self.barriers,
             device_bytes: command + arguments,
-            census: GraphCensus::graph(self.launches)
-                .ok_or_else(|| ExecutionError::SubmissionFailed("a graph's census overflows".into()))?,
+            census,
         })
-    }
-}
-
-impl Drop for DirectGraphBuilder {
-    fn drop(&mut self) {
-        if let Some(graph) = &mut self.graph {
-            graph.arguments.append(&mut self.arguments.chunks);
-        }
     }
 }
 
@@ -382,6 +493,8 @@ pub struct DirectGraph {
     /// Each launch's argument block as the device holds it once the work
     /// queued so far ran ([`DirectBatch::rebind`]).
     blocks: Vec<Block>,
+    /// Compute barriers recorded between launches in this graph.
+    barriers: usize,
     device_bytes: u64,
     /// What the graph is made of, as its memory follows it.
     census: GraphCensus,
@@ -395,6 +508,11 @@ impl DirectGraph {
     /// Its launches (each not [`DirectLaunch::is_empty`]).
     pub fn launches(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// Compute barriers recorded between launches in this graph.
+    pub fn barriers(&self) -> usize {
+        self.barriers
     }
 
     /// Forget what its argument blocks hold, after a rewrite queued in a
@@ -424,7 +542,7 @@ impl DirectGraph {
 /// argument blocks outlive every replay.
 struct GraphInner {
     device: Device,
-    commands: Vec<vk::CommandBuffer>,
+    commands: Vec<Option<vk::CommandBuffer>>,
     arguments: Vec<Range>,
     /// Timeline value of the latest submission that replays it.
     last_use: AtomicU64,
@@ -434,12 +552,22 @@ impl Drop for GraphInner {
     fn drop(&mut self) {
         let value = self.last_use.load(Ordering::Acquire);
         let mut arguments = std::mem::take(&mut self.arguments);
-        for command in self.commands.drain(..) {
+        for command in self.commands.drain(..).flatten() {
             self.device.retire(Retired {
                 value,
-                command: RetiredCommand::Secondary(command),
+                command: Some(RetiredCommand::Secondary(command)),
                 queries: None,
                 arguments: std::mem::take(&mut arguments),
+                _wait_owners: Vec::new(),
+            });
+        }
+        if !arguments.is_empty() {
+            self.device.retire(Retired {
+                value,
+                command: None,
+                queries: None,
+                arguments,
+                _wait_owners: Vec::new(),
             });
         }
     }
@@ -451,8 +579,8 @@ impl Drop for GraphInner {
 /// each launch follows the previous launch's writes; a trailing barrier
 /// makes results visible to the host. Whether it writes device timestamps is
 /// its type ([`Timing`]): a [`Measured`] batch resets its queries and
-/// stamps its start and end (and, timed, each launch), an [`Unmeasured`]
-/// one writes none.
+/// stamps its start and end, a [`Timed`] batch also stamps each launch and
+/// never replays graphs, and an [`Unmeasured`] one writes none.
 pub struct DirectBatch<T: Timing = Measured> {
     device: Device,
     command: vk::CommandBuffer,
@@ -465,8 +593,12 @@ pub struct DirectBatch<T: Timing = Measured> {
     /// records itself as their last use.
     replayed: Vec<std::sync::Arc<GraphInner>>,
     /// Host timelines the batch's queue submission waits on before it runs,
-    /// and the ones it signals once it completes, with their values.
+    /// device-signalled timeline semaphores it waits on (e.g. `TransferQueue`
+    /// on `side_family`) together with their retained owners, and the ones it
+    /// signals once it completes.
     waits: Vec<(vk::Semaphore, u64)>,
+    device_waits: Vec<(vk::Semaphore, u64)>,
+    device_wait_owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     signals: Vec<(vk::Semaphore, u64)>,
     /// Set by `commit`; an uncommitted batch returns its resources on drop.
     committed: bool,
@@ -481,13 +613,13 @@ pub trait Timing: sealed::Sealed + Sized {
     /// What its submission keeps of them.
     type Stamps;
 
-    /// Its queries, taken under the recording lock.
+    /// Its query slice, returned if the batch is dropped uncommitted.
     #[doc(hidden)]
-    fn open(device: &Device, recording: &mut Recording, launches: Option<usize>) -> Result<Self, ExecutionError>;
+    fn queries(&self) -> Option<QuerySlice>;
 
-    /// Its query pool, returned with the batch.
+    /// Its query slice, returned when the submission is dropped.
     #[doc(hidden)]
-    fn queries(&self) -> Option<(vk::QueryPool, u32)>;
+    fn stamps_queries(stamps: &Self::Stamps) -> Option<QuerySlice>;
 
     /// Reset its queries, before the leading barrier.
     #[doc(hidden)]
@@ -511,10 +643,24 @@ pub trait Timing: sealed::Sealed + Sized {
     /// For a timed batch, keep an empty launch's place.
     #[doc(hidden)]
     fn skip(&mut self);
+}
 
-    /// Whether the batch times each launch.
+/// A batch timing mode that can replay recorded graphs ([`Measured`] or
+/// [`Unmeasured`]): a [`Timed`] batch times each individual launch and never
+/// replays.
+pub trait Replayable: Timing {}
+
+/// A batch timing mode that writes start and end device timestamps
+/// ([`Measured`] or [`Timed`]).
+pub trait HasTimestamps: Timing {
     #[doc(hidden)]
-    fn timed(&self) -> bool;
+    fn pool(stamps: &Self::Stamps) -> vk::QueryPool;
+
+    #[doc(hidden)]
+    fn first_query(stamps: &Self::Stamps) -> u32;
+
+    #[doc(hidden)]
+    fn end_query(stamps: &Self::Stamps) -> u32;
 }
 
 /// Device timestamps at marks of work on the device's queue
@@ -533,26 +679,20 @@ impl Stamps {
     pub fn new(device: &Device, marks: usize) -> Result<Self, ExecutionError> {
         let marks = u32::try_from(marks).map_err(|_| ExecutionError::SubmissionFailed("too many timestamp marks".into()))?;
         let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(marks.max(1));
-        let pool = call(unsafe { device.inner.device.create_query_pool(&info, None) }, "vkCreateQueryPool")?;
+        let pool = device.inner.vk("vkCreateQueryPool", |raw| unsafe {
+            raw.create_query_pool(&info, None)
+        })?;
         Ok(Self { device: device.clone(), pool, marks })
     }
 
     /// The device seconds from mark `from` to mark `to`, once the queue has
-    /// passed both (waited for here).
+    /// passed both.
     pub fn seconds(&self, from: usize, to: usize) -> Result<f64, ExecutionError> {
-        let mut values = vec![0u64; self.marks as usize];
-        call(
-            unsafe {
-                self.device.inner.device.get_query_pool_results(
-                    self.pool,
-                    0,
-                    &mut values,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                )
-            },
-            "vkGetQueryPoolResults",
-        )?;
-        let limits = self.device.facts().limits;
+        let values = self
+            .device
+            .inner
+            .query_timestamps_after_completion(self.pool, 0, self.marks)?;
+        let limits = self.device.info().limits;
         let ticks = values[to].wrapping_sub(values[from]) & mask(limits.timestamp_valid_bits);
         Ok(ticks as f64 * limits.timestamp_period / 1e9)
     }
@@ -566,100 +706,218 @@ impl Drop for Stamps {
     }
 }
 
-/// A batch that writes its start and end timestamps, and, timed, one before
-/// each launch: its submission's device interval is known.
-pub struct Measured {
-    queries: (vk::QueryPool, u32),
-    /// Queries written so far (the first is the batch start).
+/// Query slice and write cursor shared by [`Measured`] and [`Timed`] batches.
+struct TimestampQueries {
+    slice: QuerySlice,
+    /// Queries written so far relative to `slice.first` (0 is the batch start).
     written: u32,
-    /// For a timed batch, per `launch` call, the query written just before
-    /// the launch (absent for an empty launch).
-    marks: Option<Vec<Option<u32>>>,
+}
+
+impl TimestampQueries {
+    fn open_measured(device: &Device, recording: &mut Recording) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            slice: device.measured_queries(recording)?,
+            written: 0,
+        })
+    }
+
+    fn open(device: &Device, recording: &mut Recording, count: u32) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            slice: device.queries(recording, count)?,
+            written: 0,
+        })
+    }
+
+    fn reset(&self, raw: &ash::Device, command: vk::CommandBuffer) {
+        unsafe { raw.cmd_reset_query_pool(command, self.slice.pool(), self.slice.first(), self.slice.count()) };
+    }
+
+    fn stamp(&mut self, raw: &ash::Device, command: vk::CommandBuffer) -> u32 {
+        let relative = self.written;
+        unsafe {
+            raw.cmd_write_timestamp2(
+                command,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                self.slice.pool(),
+                self.slice.first() + relative,
+            )
+        };
+        self.written += 1;
+        relative
+    }
+}
+
+/// A batch that writes its start and end timestamps: its submission's device
+/// interval is known.
+pub struct Measured {
+    queries: TimestampQueries,
+}
+
+/// A measurement batch that writes its start and end timestamps and one before
+/// each launch: each launch's device interval is known. Never replays graphs.
+pub struct Timed {
+    queries: TimestampQueries,
+    /// Per `launch` call, the query written just before the launch (absent for
+    /// an empty launch).
+    marks: Vec<Option<u32>>,
 }
 
 /// A batch that writes no timestamp and resets no query.
 pub struct Unmeasured;
 
-/// What a measured submission reads: its end query (the start is query 0),
-/// and a timed batch's marks.
+/// What a [`Measured`] submission reads: its query slice and end query
+/// relative to `slice.first` (the start is 0).
 pub struct MeasuredStamps {
+    slice: QuerySlice,
     end: u32,
-    marks: Option<Vec<Option<u32>>>,
+}
+
+/// What a [`Timed`] submission reads: its query slice, end query relative to
+/// `slice.first` (the start is 0), and per-launch marks.
+pub struct TimedStamps {
+    slice: QuerySlice,
+    end: u32,
+    marks: Vec<Option<u32>>,
 }
 
 impl sealed::Sealed for Measured {}
+impl sealed::Sealed for Timed {}
 impl sealed::Sealed for Unmeasured {}
 
+impl Replayable for Measured {}
+impl Replayable for Unmeasured {}
+
+impl HasTimestamps for Measured {
+    fn pool(stamps: &MeasuredStamps) -> vk::QueryPool {
+        stamps.slice.pool()
+    }
+
+    fn first_query(stamps: &MeasuredStamps) -> u32 {
+        stamps.slice.first()
+    }
+
+    fn end_query(stamps: &MeasuredStamps) -> u32 {
+        stamps.end
+    }
+}
+
+impl HasTimestamps for Timed {
+    fn pool(stamps: &TimedStamps) -> vk::QueryPool {
+        stamps.slice.pool()
+    }
+
+    fn first_query(stamps: &TimedStamps) -> u32 {
+        stamps.slice.first()
+    }
+
+    fn end_query(stamps: &TimedStamps) -> u32 {
+        stamps.end
+    }
+}
+
 impl Measured {
-    fn stamp(&mut self, raw: &ash::Device, command: vk::CommandBuffer) -> u32 {
-        let query = self.written;
-        unsafe { raw.cmd_write_timestamp2(command, vk::PipelineStageFlags2::ALL_COMMANDS, self.queries.0, query) };
-        self.written += 1;
-        query
+    fn open(device: &Device, recording: &mut Recording) -> Result<Self, ExecutionError> {
+        Ok(Self {
+            queries: TimestampQueries::open_measured(device, recording)?,
+        })
+    }
+}
+
+impl Timed {
+    fn open(device: &Device, recording: &mut Recording, launches: usize) -> Result<Self, ExecutionError> {
+        let queries = launches
+            .checked_add(2)
+            .and_then(|count| u32::try_from(count).ok())
+            .ok_or_else(|| ExecutionError::SubmissionFailed("too many timed launches".into()))?;
+        Ok(Self {
+            queries: TimestampQueries::open(device, recording, queries)?,
+            marks: Vec::with_capacity(launches),
+        })
     }
 }
 
 impl Timing for Measured {
     type Stamps = MeasuredStamps;
 
-    fn open(device: &Device, recording: &mut Recording, launches: Option<usize>) -> Result<Self, ExecutionError> {
-        let queries = u32::try_from(launches.unwrap_or(0) + 2)
-            .map_err(|_| ExecutionError::SubmissionFailed("too many timed launches".into()))?;
-        Ok(Self {
-            queries: device.queries(recording, queries)?,
-            written: 0,
-            marks: launches.map(Vec::with_capacity),
-        })
+    fn queries(&self) -> Option<QuerySlice> {
+        Some(self.queries.slice)
     }
 
-    fn queries(&self) -> Option<(vk::QueryPool, u32)> {
-        Some(self.queries)
+    fn stamps_queries(stamps: &MeasuredStamps) -> Option<QuerySlice> {
+        Some(stamps.slice)
     }
 
     fn reset(&self, raw: &ash::Device, command: vk::CommandBuffer) {
-        unsafe { raw.cmd_reset_query_pool(command, self.queries.0, 0, self.queries.1) };
+        self.queries.reset(raw, command);
     }
 
     fn start(&mut self, raw: &ash::Device, command: vk::CommandBuffer) {
-        self.stamp(raw, command);
+        self.queries.stamp(raw, command);
     }
 
     fn end(&mut self, raw: &ash::Device, command: vk::CommandBuffer) -> MeasuredStamps {
-        MeasuredStamps { end: self.stamp(raw, command), marks: self.marks.take() }
+        MeasuredStamps {
+            slice: self.queries.slice,
+            end: self.queries.stamp(raw, command),
+        }
+    }
+
+    fn mark(&mut self, _: &ash::Device, _: vk::CommandBuffer, _: bool) -> bool {
+        false
+    }
+
+    fn skip(&mut self) {}
+}
+
+impl Timing for Timed {
+    type Stamps = TimedStamps;
+
+    fn queries(&self) -> Option<QuerySlice> {
+        Some(self.queries.slice)
+    }
+
+    fn stamps_queries(stamps: &TimedStamps) -> Option<QuerySlice> {
+        Some(stamps.slice)
+    }
+
+    fn reset(&self, raw: &ash::Device, command: vk::CommandBuffer) {
+        self.queries.reset(raw, command);
+    }
+
+    fn start(&mut self, raw: &ash::Device, command: vk::CommandBuffer) {
+        self.queries.stamp(raw, command);
+    }
+
+    fn end(&mut self, raw: &ash::Device, command: vk::CommandBuffer) -> TimedStamps {
+        TimedStamps {
+            slice: self.queries.slice,
+            end: self.queries.stamp(raw, command),
+            marks: std::mem::take(&mut self.marks),
+        }
     }
 
     fn mark(&mut self, raw: &ash::Device, command: vk::CommandBuffer, launched: bool) -> bool {
-        if self.marks.is_none() {
-            return false;
-        }
         if launched {
             unsafe { compute_barrier(raw, command) };
         }
-        let mark = self.stamp(raw, command);
-        self.marks.as_mut().expect("a timed batch has marks").push(Some(mark));
+        let mark = self.queries.stamp(raw, command);
+        self.marks.push(Some(mark));
         true
     }
 
     fn skip(&mut self) {
-        if let Some(marks) = &mut self.marks {
-            marks.push(None);
-        }
-    }
-
-    fn timed(&self) -> bool {
-        self.marks.is_some()
+        self.marks.push(None);
     }
 }
 
 impl Timing for Unmeasured {
     type Stamps = ();
 
-    fn open(_: &Device, _: &mut Recording, launches: Option<usize>) -> Result<Self, ExecutionError> {
-        assert!(launches.is_none(), "an unmeasured batch times no launch");
-        Ok(Self)
+    fn queries(&self) -> Option<QuerySlice> {
+        None
     }
 
-    fn queries(&self) -> Option<(vk::QueryPool, u32)> {
+    fn stamps_queries(_: &()) -> Option<QuerySlice> {
         None
     }
 
@@ -674,10 +932,6 @@ impl Timing for Unmeasured {
     }
 
     fn skip(&mut self) {}
-
-    fn timed(&self) -> bool {
-        false
-    }
 }
 
 /// Which side raises a host timeline, so a batch can only wait on what the
@@ -713,15 +967,12 @@ impl<S: Side> HostTimeline<S> {
         let mut timeline = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
-        let semaphore = call(
-            unsafe {
-                device.inner.device.create_semaphore(
-                    &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
-                    None,
-                )
-            },
-            "vkCreateSemaphore",
-        )?;
+        let semaphore = device.inner.vk("vkCreateSemaphore", |raw| unsafe {
+            raw.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
+                None,
+            )
+        })?;
         Ok(Self {
             device: device.clone(),
             semaphore,
@@ -761,10 +1012,9 @@ impl<S: Side> HostTimeline<S> {
         let info = vk::SemaphoreSignalInfo::default()
             .semaphore(self.semaphore)
             .value(value);
-        call(
-            unsafe { self.device.inner.device.signal_semaphore(&info) },
-            "vkSignalSemaphore",
-        )?;
+        self.device.inner.vk("vkSignalSemaphore", |device| unsafe {
+            device.signal_semaphore(&info)
+        })?;
         // The submissions held on this gate go to the queue now
         // (`Device::submit_with`).
         self.device.release(opening);
@@ -773,31 +1023,17 @@ impl<S: Side> HostTimeline<S> {
 
     /// The value reached; the device's loss where it cannot say.
     pub fn value(&self) -> Result<u64, ExecutionError> {
-        call(
-            unsafe {
-                self.device
-                    .inner
-                    .device
-                    .get_semaphore_counter_value(self.semaphore)
-            },
-            "vkGetSemaphoreCounterValue",
-        )
+        self.device
+            .inner
+            .vk("vkGetSemaphoreCounterValue", |device| unsafe {
+                device.get_semaphore_counter_value(self.semaphore)
+            })
     }
 
     /// Wait at most `timeout` for the timeline to reach `value`; whether it
     /// did, or the device's loss where it cannot say.
     pub fn wait(&self, value: u64, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
-        let semaphores = [self.semaphore];
-        let values = [value];
-        let info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores)
-            .values(&values);
-        let nanoseconds = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        match unsafe { self.device.inner.device.wait_semaphores(&info, nanoseconds) } {
-            Ok(()) => Ok(true),
-            Err(vk::Result::TIMEOUT) => Ok(false),
-            Err(error) => call(Err(error), "vkWaitSemaphores"),
-        }
+        self.device.inner.wait_semaphore(self.semaphore, value, timeout)
     }
 }
 
@@ -826,33 +1062,69 @@ impl<S: Side> Drop for HostTimeline<S> {
 impl DirectBatch<Measured> {
     /// A batch that stamps its start and end.
     pub fn new(device: &Device) -> Result<Self, ExecutionError> {
-        Self::create(device, None)
+        Self::create(device, Measured::open)
     }
+}
 
+impl DirectBatch<Timed> {
     /// A measurement batch that writes a timestamp before every launch, so
     /// each launch's device interval is known; `launches` bounds the calls
     /// of `launch` and `skip`. A timed batch attributes time but does not
     /// measure production, and never replays.
     pub fn timed(device: &Device, launches: usize) -> Result<Self, ExecutionError> {
-        Self::create(device, Some(launches))
+        Self::create(device, |device, recording| Timed::open(device, recording, launches))
     }
 }
 
 impl DirectBatch<Unmeasured> {
     /// A batch that writes no timestamp.
     pub fn unmeasured(device: &Device) -> Result<Self, ExecutionError> {
-        Self::create(device, None)
+        Self::create(device, |_, _| Ok(Unmeasured))
+    }
+
+    /// A batch that writes no timestamp, returning `Ok(None)` immediately
+    /// without blocking on `wait_held_room` if a host-gated submission is
+    /// already parked on `device`. Paired with [`Self::commit_if_unheld`] for
+    /// atomic non-blocking submission (`Slots::adopt` copies).
+    pub fn unmeasured_if_unheld(device: &Device) -> Result<Option<Self>, ExecutionError> {
+        if device.has_parked_host_gate() {
+            return Ok(None);
+        }
+        Self::create_with_backpressure(device, false, |_, _| Ok(Unmeasured)).map(Some)
+    }
+
+    /// A batch that writes no timestamp and never blocks on `wait_held_room`:
+    /// used by `Slots::adopt` Phase 4 table-pointer updates while `AdoptFence`
+    /// is in `Pending`, so table repoints cannot stall behind a full host hold.
+    pub fn unmeasured_without_held_wait(device: &Device) -> Result<Self, ExecutionError> {
+        Self::create_with_backpressure(device, false, |_, _| Ok(Unmeasured))
     }
 }
 
 impl<T: Timing> DirectBatch<T> {
-    fn create(device: &Device, launches: Option<usize>) -> Result<Self, ExecutionError> {
+    fn create(
+        device: &Device,
+        open: impl FnOnce(&Device, &mut Recording) -> Result<T, ExecutionError>,
+    ) -> Result<Self, ExecutionError> {
+        Self::create_with_backpressure(device, true, open)
+    }
+
+    fn create_with_backpressure(
+        device: &Device,
+        wait_held_room: bool,
+        open: impl FnOnce(&Device, &mut Recording) -> Result<T, ExecutionError>,
+    ) -> Result<Self, ExecutionError> {
+        // Apply backpressure before allocating driver command buffers when the
+        // host hold behind a shut gate is full.
+        if wait_held_room {
+            device.wait_held_room()?;
+        }
         let mut recording = device.recording()?;
         let command = device.command(&mut recording, vk::CommandBufferLevel::PRIMARY)?;
-        let timing = match T::open(device, &mut recording, launches) {
+        let timing = match open(device, &mut recording) {
             Ok(timing) => timing,
             Err(error) => {
-                recording.free_command(command);
+                recording.free_command(&device.inner.device, command);
                 return Err(error);
             }
         };
@@ -864,6 +1136,8 @@ impl<T: Timing> DirectBatch<T> {
             launched: false,
             replayed: Vec::new(),
             waits: Vec::new(),
+            device_waits: Vec::new(),
+            device_wait_owners: Vec::new(),
             signals: Vec::new(),
             committed: false,
         };
@@ -876,15 +1150,18 @@ impl<T: Timing> DirectBatch<T> {
         if begun.is_ok() {
             let raw = &device.inner.device;
             batch.timing.reset(raw, command);
-            // After every earlier submission's writes (whose trailing
-            // barrier reaches only the host), for every read and write of
-            // this one, an indirect grid's included.
+            // After every earlier submission's and host's writes (whose
+            // trailing barrier reaches only the host; host writes to mapped
+            // `Contract::Shared` / `Upload` / `Words` pool ranges need explicit
+            // `HOST | HOST_WRITE` visibility so GPU L0/L1/L2 caches do not
+            // serve stale lines), for every read and write of this batch, an
+            // indirect grid's included.
             unsafe {
                 barrier(
                     raw,
                     command,
-                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                    vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                    vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER
                         | vk::PipelineStageFlags2::TRANSFER
                         | vk::PipelineStageFlags2::DRAW_INDIRECT,
@@ -912,6 +1189,44 @@ impl<T: Timing> DirectBatch<T> {
         self.waits.push((timeline.semaphore, value));
     }
 
+    /// Wait on a device-signalled timeline semaphore (such as `TransferQueue`'s
+    /// timeline on `side_family`) before this batch's compute shaders, indirect
+    /// dispatch reads, or transfers execute (`vkQueueSubmit2` wait at
+    /// `COMPUTE_SHADER | DRAW_INDIRECT | TRANSFER`). Because the producer's
+    /// signal is already submitted on the device, this wait does not trigger
+    /// the host-gate hold. Precondition: nothing is recorded in the batch yet.
+    pub fn wait_device_semaphore(&mut self, semaphore: vk::Semaphore, value: u64) {
+        assert!(
+            !self.launched,
+            "DirectBatch::wait_device_semaphore precondition: the batch records nothing yet"
+        );
+        if let Some((_, existing)) = self.device_waits.iter_mut().find(|(sem, _)| *sem == semaphore) {
+            *existing = (*existing).max(value);
+        } else {
+            self.device_waits.push((semaphore, value));
+        }
+    }
+
+    /// [`Self::wait_device_semaphore`], also retaining `owner` (e.g.
+    /// `Arc<TransferQueue>`) until this submission retires on the GPU so the
+    /// waited `vk::Semaphore` stays alive even if the caller drops its own
+    /// handle while the batch is parked behind a host gate or in flight.
+    pub fn wait_device_semaphore_owned(
+        &mut self,
+        semaphore: vk::Semaphore,
+        value: u64,
+        owner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        self.wait_device_semaphore(semaphore, value);
+        if !self
+            .device_wait_owners
+            .iter()
+            .any(|existing| std::sync::Arc::ptr_eq(existing, &owner))
+        {
+            self.device_wait_owners.push(owner);
+        }
+    }
+
     /// `timeline` reaches `value` once the batch's queue submission
     /// completes. Precondition: the batch records nothing after this.
     pub fn signal_timeline(&mut self, timeline: &HostTimeline<Reached>, value: u64) {
@@ -926,7 +1241,18 @@ impl<T: Timing> DirectBatch<T> {
     }
 
     pub fn launch(&mut self, launch: &DirectLaunch<'_>) -> Result<(), ExecutionError> {
-        let Some(groups) = groups(&self.device, launch)? else {
+        self.launch_with_barrier(launch, true)
+    }
+
+    /// Record a launch, emitting a compute barrier before it when
+    /// `barrier_before` is true and an earlier launch has been recorded. A
+    /// [`Timed`] batch always barriers and stamps before each launch.
+    pub fn launch_with_barrier(
+        &mut self,
+        launch: &DirectLaunch<'_>,
+        barrier_before: bool,
+    ) -> Result<(), ExecutionError> {
+        let Some(dispatch) = validate_launch(&self.device, launch)? else {
             self.skip();
             return Ok(());
         };
@@ -934,7 +1260,7 @@ impl<T: Timing> DirectBatch<T> {
         let mut recording = device.recording()?;
         let address = self.arguments.write(&device, &mut recording, launch)?;
         if self.timing.mark(&device.inner.device, self.command, self.launched) {
-            unsafe { record_launch(&device, self.command, launch, address, groups, true) };
+            unsafe { record_launch(&device, self.command, launch, address, dispatch, false) };
         } else {
             unsafe {
                 record_launch(
@@ -942,8 +1268,8 @@ impl<T: Timing> DirectBatch<T> {
                     self.command,
                     launch,
                     address,
-                    groups,
-                    !self.launched,
+                    dispatch,
+                    self.launched && barrier_before,
                 )
             };
         }
@@ -951,6 +1277,186 @@ impl<T: Timing> DirectBatch<T> {
         Ok(())
     }
 
+    /// Copy each of `copies` (`bytes` bytes of a source end into a
+    /// destination end, `vkCmdCopyBuffer`) and then set each of `words` (the
+    /// 8-byte word at an end, its value carried in the command buffer,
+    /// `vkCmdUpdateBuffer`), in queue order: after every earlier
+    /// submission's work (the batch's leading barrier) and this batch's
+    /// launches, before every later use, the host's included once the
+    /// submission completes. Nothing is written through a mapping, which
+    /// work in flight may still read. A copy or word outside its buffer, or
+    /// a word not 8-byte aligned, is refused before anything is recorded.
+    pub fn transfer(
+        &mut self,
+        copies: &[(crate::transfer::TransferEnd<'_>, crate::transfer::TransferEnd<'_>, u64)],
+        words: &[(crate::transfer::TransferEnd<'_>, u64)],
+    ) -> Result<(), ExecutionError> {
+        let copies = copies
+            .iter()
+            .filter(|(_, _, bytes)| *bytes > 0)
+            .map(|(source, destination, bytes)| {
+                let ((source, source_offset), (destination, destination_offset)) = (source.span(*bytes)?, destination.span(*bytes)?);
+                Ok((source, destination, vk::BufferCopy { src_offset: source_offset, dst_offset: destination_offset, size: *bytes }))
+            })
+            .collect::<Result<Vec<_>, ExecutionError>>()?;
+        let words = words
+            .iter()
+            .map(|(end, value)| {
+                let (buffer, offset) = end.span(8)?;
+                if offset % 8 != 0 {
+                    return Err(ExecutionError::SubmissionFailed("a transferred word is not 8-byte aligned".into()));
+                }
+                Ok((buffer, offset, value.to_le_bytes()))
+            })
+            .collect::<Result<Vec<_>, ExecutionError>>()?;
+        let _recording = self.device.locked();
+        let raw = &self.device.inner.device;
+        unsafe {
+            if self.launched {
+                barrier(
+                    raw,
+                    self.command,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::MEMORY_WRITE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                );
+            }
+            for (source, destination, region) in &copies {
+                raw.cmd_copy_buffer(self.command, *source, *destination, std::slice::from_ref(region));
+            }
+            for (buffer, offset, bytes) in &words {
+                cmd_update_buffer(raw, self.command, *buffer, *offset, bytes);
+            }
+            // The copies' and words' writes to what follows: this batch's
+            // launches (indirect dispatch grids included), and the host once
+            // the submission completes (a later submission's own leading
+            // barrier orders its reads).
+            barrier(
+                raw,
+                self.command,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::TRANSFER
+                    | vk::PipelineStageFlags2::DRAW_INDIRECT
+                    | vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::MEMORY_READ
+                    | vk::AccessFlags2::MEMORY_WRITE
+                    | vk::AccessFlags2::HOST_READ,
+            );
+        }
+        self.launched = true;
+        Ok(())
+    }
+
+    /// Stamp mark `mark` of `stamps` once the queue's preceding work
+    /// completes ([`Stamps`]).
+    pub fn stamp(&mut self, stamps: &Stamps, mark: usize) {
+        let _recording = self.device.locked();
+        let raw = &self.device.inner.device;
+        let query = u32::try_from(mark).expect("a mark of its stamps");
+        unsafe {
+            raw.cmd_reset_query_pool(self.command, stamps.pool, query, 1);
+            raw.cmd_write_timestamp2(self.command, vk::PipelineStageFlags2::ALL_COMMANDS, stamps.pool, query);
+        }
+    }
+
+    /// Submit without waiting.
+    pub fn commit(self) -> Result<DirectSubmission<T>, ExecutionError> {
+        self.commit_by(Device::submit_with)
+    }
+
+    /// Submit without waiting iff no host-gated submission is currently parked
+    /// in `queue.waiting` or holding entries in `queue.held`. When a host gate
+    /// is parked, returns `Ok(None)` and immediately recycles the primary
+    /// command buffer on drop without enqueueing anything behind the gate.
+    pub fn commit_if_unheld(mut self) -> Result<Option<DirectSubmission<T>>, ExecutionError> {
+        let stamps = self.end_command()?;
+        let handed = Handed::default();
+        let Some(value) = self.device.submit_with_if_unheld(
+            self.command,
+            &self.waits,
+            &self.device_waits,
+            &self.signals,
+            handed.clone(),
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some(self.finalize_committed(value, stamps, handed)))
+    }
+
+    /// [`Self::commit`] through `submit`, which hands the recorded batch to
+    /// the queue (`Device::submit_with`, or a probe's own).
+    fn commit_by(
+        mut self,
+        submit: impl FnOnce(
+            &Device,
+            vk::CommandBuffer,
+            &[(vk::Semaphore, u64)],
+            &[(vk::Semaphore, u64)],
+            &[(vk::Semaphore, u64)],
+            Handed,
+        ) -> Result<u64, ExecutionError>,
+    ) -> Result<DirectSubmission<T>, ExecutionError> {
+        let stamps = self.end_command()?;
+        let handed = Handed::default();
+        let value = submit(&self.device, self.command, &self.waits, &self.device_waits, &self.signals, handed.clone())?;
+        Ok(self.finalize_committed(value, stamps, handed))
+    }
+
+    fn end_command(&mut self) -> Result<T::Stamps, ExecutionError> {
+        let device = self.device.clone();
+        let recording = device.recording()?;
+        let raw = &device.inner.device;
+        // The batch's writes to the host. A later submission's reads follow
+        // them by its own leading barrier.
+        unsafe {
+            barrier(
+                raw,
+                self.command,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ,
+            );
+        }
+        let stamps = self.timing.end(raw, self.command);
+        let ended = device.inner.vk("vkEndCommandBuffer", |raw| unsafe {
+            raw.end_command_buffer(self.command)
+        });
+        drop(recording);
+        ended?;
+        Ok(stamps)
+    }
+
+    fn finalize_committed(&mut self, value: u64, stamps: T::Stamps, handed: Handed) -> DirectSubmission<T> {
+        for graph in &self.replayed {
+            graph.last_use.fetch_max(value, Ordering::AcqRel);
+        }
+        self.committed = true;
+        // Retire the primary command buffer and argument chunks immediately at
+        // `value` rather than waiting for `DirectSubmission::drop`: neither is
+        // read after submission, so completed work recycles its command buffer
+        // even while callers retain completion handles.
+        self.device.retire(Retired {
+            value,
+            command: Some(RetiredCommand::Primary(self.command)),
+            queries: None,
+            arguments: std::mem::take(&mut self.arguments.chunks),
+            _wait_owners: std::mem::take(&mut self.device_wait_owners),
+        });
+        DirectSubmission {
+            device: self.device.clone(),
+            value,
+            _graphs: std::mem::take(&mut self.replayed),
+            stamps,
+            handed,
+        }
+    }
+}
+
+impl<T: Replayable> DirectBatch<T> {
     /// Rewrite, in queue order, the argument blocks of `graph` whose bytes
     /// differ from `blocks` (each launch's [`DirectLaunch::argument_block`],
     /// in launch order), so the graph's launches replayed after this in the
@@ -962,11 +1468,21 @@ impl<T: Timing> DirectBatch<T> {
     /// carried in the command buffer (`vkCmdUpdateBuffer`): nothing is
     /// written through the mapping, which work in flight may still read.
     pub fn rebind(&mut self, graph: &mut DirectGraph, blocks: Vec<Vec<u8>>) -> Result<(), ExecutionError> {
-        assert!(
-            !self.timing.timed(),
-            "DirectBatch::rebind precondition: a timed batch times each launch"
-        );
         assert_eq!(blocks.len(), graph.blocks.len(), "a shape's launches are its graph's");
+        for (held, block) in graph.blocks.iter().zip(&blocks) {
+            assert!(
+                block.len() as u64 <= held.slot_bytes,
+                "DirectBatch::rebind precondition: argument block ({} bytes) exceeds its recorded slot ({} bytes)",
+                block.len(),
+                held.slot_bytes,
+            );
+            assert_eq!(
+                block.len() % 4,
+                0,
+                "DirectBatch::rebind precondition: argument block ({} bytes) must be a multiple of 4 bytes",
+                block.len(),
+            );
+        }
         if graph.blocks.iter().zip(&blocks).all(|(held, block)| held.bytes == *block) {
             return Ok(());
         }
@@ -986,7 +1502,7 @@ impl<T: Timing> DirectBatch<T> {
             for (held, block) in graph.blocks.iter_mut().zip(blocks) {
                 if held.bytes != block {
                     let chunk = &graph.inner.arguments[held.chunk];
-                    raw.cmd_update_buffer(self.command, chunk.raw(), chunk.offset() + held.offset, &block);
+                    cmd_update_buffer(raw, self.command, chunk.raw(), chunk.offset() + held.offset, &block);
                     held.bytes = block;
                 }
             }
@@ -1015,18 +1531,6 @@ impl<T: Timing> DirectBatch<T> {
         self.execute(graph, &graph.inner.commands)
     }
 
-    /// Stamp mark `mark` of `stamps` once the queue's preceding work
-    /// completes ([`Stamps`]).
-    pub fn stamp(&mut self, stamps: &Stamps, mark: usize) {
-        let _recording = self.device.locked();
-        let raw = &self.device.inner.device;
-        let query = u32::try_from(mark).expect("a mark of its stamps");
-        unsafe {
-            raw.cmd_reset_query_pool(self.command, stamps.pool, query, 1);
-            raw.cmd_write_timestamp2(self.command, vk::PipelineStageFlags2::ALL_COMMANDS, stamps.pool, query);
-        }
-    }
-
     /// Execute the launches of the segments `segments` of `graph`, in order.
     pub fn replay_segments(
         &mut self,
@@ -1039,19 +1543,19 @@ impl<T: Timing> DirectBatch<T> {
     fn execute(
         &mut self,
         graph: &DirectGraph,
-        commands: &[vk::CommandBuffer],
+        commands: &[Option<vk::CommandBuffer>],
     ) -> Result<(), ExecutionError> {
-        assert!(
-            !self.timing.timed(),
-            "DirectBatch::replay precondition: a timed batch times each launch"
-        );
+        let active: Vec<vk::CommandBuffer> = commands.iter().flatten().copied().collect();
+        if active.is_empty() {
+            return Ok(());
+        }
         let _recording = self.device.locked();
         let raw = &self.device.inner.device;
         unsafe {
             if self.launched {
                 compute_barrier(raw, self.command);
             }
-            raw.cmd_execute_commands(self.command, commands);
+            raw.cmd_execute_commands(self.command, &active);
         }
         self.launched = true;
         if !self
@@ -1063,60 +1567,6 @@ impl<T: Timing> DirectBatch<T> {
         }
         Ok(())
     }
-
-    /// Submit without waiting.
-    pub fn commit(self) -> Result<DirectSubmission<T>, ExecutionError> {
-        self.commit_by(Device::submit_with)
-    }
-
-    /// [`Self::commit`] through `submit`, which hands the recorded batch to
-    /// the queue (`Device::submit_with`, or a probe's own).
-    fn commit_by(
-        mut self,
-        submit: impl FnOnce(&Device, vk::CommandBuffer, &[(vk::Semaphore, u64)], &[(vk::Semaphore, u64)], Handed) -> Result<u64, ExecutionError>,
-    ) -> Result<DirectSubmission<T>, ExecutionError> {
-        let device = self.device.clone();
-        let recording = device.recording()?;
-        let raw = &device.inner.device;
-        // The batch's writes to the host. A later submission's reads follow
-        // them by its own leading barrier.
-        unsafe {
-            barrier(
-                raw,
-                self.command,
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_WRITE,
-                vk::PipelineStageFlags2::HOST,
-                vk::AccessFlags2::HOST_READ,
-            );
-        }
-        let stamps = self.timing.end(raw, self.command);
-        let ended = call(
-            unsafe { raw.end_command_buffer(self.command) },
-            "vkEndCommandBuffer",
-        );
-        drop(recording);
-        ended?;
-        let handed = Handed::default();
-        let value = submit(&self.device, self.command, &self.waits, &self.signals, handed.clone())?;
-        for graph in &self.replayed {
-            graph.last_use.fetch_max(value, Ordering::AcqRel);
-        }
-        self.committed = true;
-        Ok(DirectSubmission {
-            device: self.device.clone(),
-            value,
-            retired: Some(Retired {
-                value,
-                command: RetiredCommand::Primary(self.command),
-                queries: self.timing.queries(),
-                arguments: std::mem::take(&mut self.arguments.chunks),
-            }),
-            _graphs: std::mem::take(&mut self.replayed),
-            stamps,
-            handed,
-        })
-    }
 }
 
 impl<T: Timing> Drop for DirectBatch<T> {
@@ -1125,9 +1575,10 @@ impl<T: Timing> Drop for DirectBatch<T> {
             // Nothing was submitted: everything is reusable at once.
             self.device.retire(Retired {
                 value: 0,
-                command: RetiredCommand::Primary(self.command),
+                command: Some(RetiredCommand::Primary(self.command)),
                 queries: self.timing.queries(),
                 arguments: std::mem::take(&mut self.arguments.chunks),
+                _wait_owners: Vec::new(),
             });
         }
     }
@@ -1151,7 +1602,7 @@ pub struct TimelineAnchor {
 
 impl TimelineAnchor {
     pub fn record(device: &Device, host_clock: impl Fn() -> f64) -> Result<Self, ExecutionError> {
-        let limits = device.facts().limits;
+        let limits = device.info().limits;
         let (period, mask) = (limits.timestamp_period, mask(limits.timestamp_valid_bits));
         let mut anchor: Option<Self> = None;
         for _ in 0..ANCHOR_SAMPLES {
@@ -1191,12 +1642,10 @@ fn mask(bits: u32) -> u64 {
 }
 
 /// Submitted launches, observed through the device's timeline semaphore; a
-/// [`Measured`] one's timestamps read once it completes.
+/// [`Measured`] or [`Timed`] one's timestamps read once it completes.
 pub struct DirectSubmission<T: Timing = Measured> {
     device: Device,
     value: u64,
-    /// Returned to the device for reuse when this submission is dropped.
-    retired: Option<Retired>,
     /// The graphs it replays, alive until it is.
     _graphs: Vec<std::sync::Arc<GraphInner>>,
     stamps: T::Stamps,
@@ -1231,37 +1680,29 @@ impl<T: Timing> DirectSubmission<T> {
         self.device.wait(self.value)
     }
 
+    /// The `(semaphore, value)` timeline pair this submission signals on
+    /// completion, for cross-queue device waits (`TransferQueue::copy_after`).
+    pub fn timeline_wait(&self) -> (vk::Semaphore, u64) {
+        (self.device.timeline_semaphore(), self.value)
+    }
 }
 
-impl DirectSubmission<Measured> {
+impl<T: HasTimestamps> DirectSubmission<T> {
     /// The first `count` timestamps of the completed batch.
     fn timestamps(&self, count: u32) -> Result<Vec<u64>, ExecutionError> {
         self.finish()?;
-        let (pool, _) = self
-            .retired
-            .as_ref()
-            .and_then(|retired| retired.queries)
-            .expect("a live submission holds its queries");
-        let mut values = vec![0u64; count as usize];
-        call(
-            unsafe {
-                self.device.inner.device.get_query_pool_results(
-                    pool,
-                    0,
-                    &mut values,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                )
-            },
-            "vkGetQueryPoolResults",
-        )?;
-        Ok(values)
+        let pool = T::pool(&self.stamps);
+        let first = T::first_query(&self.stamps);
+        self.device
+            .inner
+            .query_timestamps_after_completion(pool, first, count)
     }
 
     /// Device execution time between the batch's start and end timestamps.
     pub fn device_seconds(&self) -> Result<f64, ExecutionError> {
-        let end = self.stamps.end;
+        let end = T::end_query(&self.stamps);
         let values = self.timestamps(end + 1)?;
-        let limits = self.device.facts().limits;
+        let limits = self.device.info().limits;
         let ticks =
             values[end as usize].wrapping_sub(values[0]) & mask(limits.timestamp_valid_bits);
         Ok(ticks as f64 * limits.timestamp_period / 1e9)
@@ -1269,22 +1710,21 @@ impl DirectSubmission<Measured> {
 
     /// The completed batch's device interval on the anchor's host clock.
     pub fn device_interval(&self, anchor: &TimelineAnchor) -> Result<(f64, f64), ExecutionError> {
-        let end = self.stamps.end;
+        let end = T::end_query(&self.stamps);
         let values = self.timestamps(end + 1)?;
         Ok((anchor.place(values[0]), anchor.place(values[end as usize])))
     }
+}
 
-    /// For a timed batch, each `launch` call's device interval on the
-    /// anchor's host clock, in launch order (`None` for an empty launch). A
-    /// launch ends where the next recorded launch (or the batch) ends.
-    /// `None` for a production batch.
+impl DirectSubmission<Timed> {
+    /// Each `launch` call's device interval on the anchor's host clock, in
+    /// launch order (`None` for an empty launch). A launch ends where the
+    /// next recorded launch (or the batch) ends.
     pub fn launch_intervals(
         &self,
         anchor: &TimelineAnchor,
-    ) -> Result<Option<Vec<Option<(f64, f64)>>>, ExecutionError> {
-        let Some(marks) = &self.stamps.marks else {
-            return Ok(None);
-        };
+    ) -> Result<Vec<Option<(f64, f64)>>, ExecutionError> {
+        let marks = &self.stamps.marks;
         let values = self.timestamps(self.stamps.end + 1)?;
         let mut intervals = Vec::with_capacity(marks.len());
         for (index, mark) in marks.iter().enumerate() {
@@ -1303,14 +1743,20 @@ impl DirectSubmission<Measured> {
                 anchor.place(values[end as usize]),
             )));
         }
-        Ok(Some(intervals))
+        Ok(intervals)
     }
 }
 
 impl<T: Timing> Drop for DirectSubmission<T> {
     fn drop(&mut self) {
-        if let Some(retired) = self.retired.take() {
-            self.device.retire(retired);
+        if let Some(queries) = T::stamps_queries(&self.stamps) {
+            self.device.retire(Retired {
+                value: self.value,
+                command: None,
+                queries: Some(queries),
+                arguments: Vec::new(),
+                _wait_owners: Vec::new(),
+            });
         }
     }
 }
@@ -1372,10 +1818,13 @@ mod park_tests {
         let held = held.commit().unwrap();
         assert!(arrived.wait(1, BOUND).unwrap(), "the device reaches the park");
 
-        let submissions = returns("queued behind the park", {
-            let (device, chain, chain_arrived) = (device.clone(), chain.clone(), chain_arrived.clone());
-            move || {
-                (0..DEPTH)
+        let queued = Arc::new(AtomicU64::new(0));
+        let (sub_tx, sub_rx) = mpsc::channel();
+        let submitter = {
+            let (device, chain, chain_arrived, queued) =
+                (device.clone(), chain.clone(), chain_arrived.clone(), Arc::clone(&queued));
+            std::thread::spawn(move || {
+                let submissions = (0..DEPTH)
                     .map(|index| {
                         let mut batch = DirectBatch::new(&device).unwrap();
                         if chained {
@@ -1386,19 +1835,31 @@ mod park_tests {
                             }
                             batch.signal_timeline(&chain_arrived, 2 * index + 1);
                         }
-                        batch.commit().unwrap()
+                        let submission = batch.commit().unwrap();
+                        queued.fetch_add(1, Ordering::Release);
+                        submission
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                let _ = sub_tx.send(submissions);
+            })
+        };
+        let fill_deadline = Instant::now() + BOUND;
+        let fill_target = (crate::device::MAX_HELD_SUBMISSIONS as u64).min(DEPTH);
+        while queued.load(Ordering::Acquire) < fill_target {
+            if Instant::now() >= fill_deadline {
+                eprintln!("queued behind the park: BLOCKED past {BOUND:?}");
+                std::process::abort();
             }
-        });
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if device.has_side_queue() {
             let (queue, source, destination) = (
                 TransferQueue::new(device).unwrap(),
-                device.allocate_upload(4096, 256, None).unwrap(),
-                device.allocate_upload(4096, 256, None).unwrap(),
+                device.allocate_upload(4096, 256, &device.own()).unwrap(),
+                device.allocate_upload(4096, 256, &device.own()).unwrap(),
             );
             assert!(returns("a copy on the second queue while parked", move || {
-                let run = TransferRun { source: TransferEnd::Buffer(&source, 0), destination: TransferEnd::Buffer(&destination, 0), bytes: 4096 };
+                let run = TransferRun { source: TransferEnd(&source, 0), destination: TransferEnd(&destination, 0), bytes: 4096 };
                 queue.copy(&[TransferItem::Run(run)], 1).unwrap();
                 queue.wait(1, BOUND).unwrap()
             }));
@@ -1419,6 +1880,14 @@ mod park_tests {
                 }
             });
         }
+        let submissions = match sub_rx.recv_timeout(BOUND) {
+            Ok(submissions) => submissions,
+            Err(_) => {
+                eprintln!("queued behind the park: BLOCKED past {BOUND:?}");
+                std::process::abort();
+            }
+        };
+        submitter.join().unwrap();
         returns("the work completes", move || {
             held.finish().unwrap();
             for submission in &submissions {
@@ -1449,7 +1918,7 @@ mod park_tests {
             text.split_whitespace().next().unwrap().parse::<f64>().unwrap() / 1e9
         };
         for description in devices.into_iter().filter(|description| description.floor.is_ok()) {
-            let device = Device::open(description.facts.uuid, crate::unbounded_accounts(&description.facts), &Default::default()).expect("a device meeting the floor opens");
+            let device = Device::open(description.info.uuid, crate::unbounded_stores(&description.info), &Default::default()).expect("a device meeting the floor opens");
             for work in [Duration::from_micros(50), Duration::from_micros(300), Duration::from_millis(2)] {
                 let gate = Arc::new(HostTimeline::new(&device).unwrap());
                 let reached = Arc::new(HostTimeline::new(&device).unwrap());
@@ -1487,7 +1956,7 @@ mod park_tests {
                 }
                 eprintln!(
                     "{}: device reaching the value {work:?} after the wait began: the wait ran {:.0}% of it and returned {:.1} µs after a polling thread saw it",
-                    description.facts.name,
+                    description.info.name,
                     100.0 * ran_share / WAITS as f64,
                     late / WAITS as f64 * 1e6
                 );
@@ -1510,7 +1979,7 @@ mod park_tests {
             return;
         };
         for description in devices.into_iter().filter(|description| description.floor.is_ok()) {
-            let device = Device::open(description.facts.uuid, crate::unbounded_accounts(&description.facts), &Default::default()).expect("a device meeting the floor opens");
+            let device = Device::open(description.info.uuid, crate::unbounded_stores(&description.info), &Default::default()).expect("a device meeting the floor opens");
             let run = |parked: bool| {
                 let (reached, gate) = (Arc::new(HostTimeline::new(&device).unwrap()), Arc::new(HostTimeline::new(&device).unwrap()));
                 let answerer = parked.then(|| {
@@ -1553,7 +2022,7 @@ mod park_tests {
             let (plain, parked) = (median(false), median(true));
             eprintln!(
                 "{}: {PARKS} submissions {:.1} µs each ungated, {:.1} µs each after a park: a park costs {:.1} µs",
-                description.facts.name,
+                description.info.name,
                 plain / PARKS as f64 * 1e6,
                 parked / PARKS as f64 * 1e6,
                 (parked - plain) / PARKS as f64 * 1e6
@@ -1564,10 +2033,153 @@ mod park_tests {
     #[test]
     fn a_park_holds_what_follows_it_on_the_host() {
         for description in crate::test_devices() {
-            eprintln!("{}:", description.facts.name);
-            let device = Device::open(description.facts.uuid, crate::unbounded_accounts(&description.facts), &Default::default()).expect("a device meeting the floor opens");
+            eprintln!("{}:", description.info.name);
+            let device = Device::open(description.info.uuid, crate::unbounded_stores(&description.info), &Default::default()).expect("a device meeting the floor opens");
             case(&device, false);
             case(&device, true);
+        }
+    }
+
+    /// Device loss observed anywhere on the logical device immediately wakes
+    /// waiters blocked on held or gated submissions and propagates to every
+    /// timeline and submission without deadlocking.
+    #[test]
+    fn device_loss_unblocks_waiters_held_behind_a_shut_park() {
+        for description in crate::test_devices() {
+            let device = Device::open_isolated(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Default::default(),
+            )
+            .expect("a device meeting the floor opens");
+            let reached = Arc::new(HostTimeline::<Reached>::new(&device).unwrap());
+            let park = Arc::new(HostTimeline::<Gate>::new(&device).unwrap());
+            let mut gated = DirectBatch::new(&device).unwrap();
+            gated.wait_timeline(&park, 2);
+            let gated = gated.commit().unwrap();
+            let mut held = DirectBatch::new(&device).unwrap();
+            held.signal_timeline(&reached, 1);
+            let held = held.commit().unwrap();
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            *device
+                .inner
+                .on_handover_wait
+                .lock()
+                .expect("handover hook lock is never poisoned") = Some(entered_tx);
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let result = held.finish();
+                let _ = done_tx.send(result);
+            });
+            entered_rx
+                .recv_timeout(BOUND)
+                .expect("waiter must enter the handover wait behind the shut park");
+            assert!(
+                done_rx.try_recv().is_err(),
+                "waiter must remain blocked behind the shut park before device loss"
+            );
+
+            // Simulate VK_ERROR_DEVICE_LOST reported by any queue/call on this device.
+            let lost = device
+                .inner
+                .lose(ExecutionError::DeviceLost("simulated device loss".into()));
+            assert!(matches!(lost, ExecutionError::DeviceLost(_)));
+
+            let held_result = done_rx
+                .recv_timeout(BOUND)
+                .expect("device loss must unblock waiters held behind a shut park");
+            assert!(
+                matches!(held_result, Err(ExecutionError::DeviceLost(_))),
+                "expected DeviceLost for held submission, got {held_result:?}"
+            );
+            waiter.join().unwrap();
+
+            let gated_result = returns("gated submission fails promptly on device loss", move || {
+                gated.finish()
+            });
+            assert!(
+                matches!(gated_result, Err(ExecutionError::DeviceLost(_))),
+                "expected DeviceLost for gated submission, got {gated_result:?}"
+            );
+            assert!(matches!(reached.value(), Err(ExecutionError::DeviceLost(_))));
+            assert!(matches!(reached.wait(1, BOUND), Err(ExecutionError::DeviceLost(_))));
+            assert!(matches!(park.signal(2), Err(ExecutionError::DeviceLost(_))));
+
+            // Unblock the real Vulkan semaphore before device teardown since
+            // this test simulated loss on a healthy driver.
+            let info = vk::SemaphoreSignalInfo::default()
+                .semaphore(park.semaphore)
+                .value(2);
+            unsafe { device.inner.device.signal_semaphore(&info) }
+                .expect("unblock simulated-loss test semaphore before teardown");
+        }
+    }
+}
+
+#[cfg(test)]
+mod argument_block_tests {
+    use super::*;
+
+    #[test]
+    fn argument_block_pads_with_zeros_to_16_byte_slot_size() {
+        // 0 buffers, 0 words: 8-byte scalar_results padded to 16 bytes.
+        let empty = pack_argument_block(std::iter::empty(), 0x1122_3344_5566_7788, &[]);
+        assert_eq!(empty.len() as u64, argument_block_bytes(0, 0));
+        assert_eq!(empty.len(), 16);
+        assert_eq!(&empty[..8], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&empty[8..], &[0u8; 8]);
+
+        // 1 buffer + 3 word bytes (not a multiple of 4): 19 bytes padded to 32 bytes.
+        let unaligned = pack_argument_block([0x1000u64].into_iter(), 0x2000, &[0xAA, 0xBB, 0xCC]);
+        assert_eq!(unaligned.len() as u64, argument_block_bytes(1, 3));
+        assert_eq!(unaligned.len(), 32);
+        assert_eq!(unaligned.len() % 16, 0);
+        assert_eq!(unaligned.len() % 4, 0);
+        assert_eq!(&unaligned[0..8], &0x1000u64.to_le_bytes());
+        assert_eq!(&unaligned[8..16], &0x2000u64.to_le_bytes());
+        assert_eq!(&unaligned[16..19], &[0xAA, 0xBB, 0xCC]);
+        assert!(unaligned[19..].iter().all(|&b| b == 0));
+
+        // 2 buffers + 8 word bytes: already 32 bytes (exact multiple of 16).
+        let words = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let aligned = pack_argument_block([0x10u64, 0x20u64].into_iter(), 0, &words);
+        assert_eq!(aligned.len() as u64, argument_block_bytes(2, 8));
+        assert_eq!(aligned.len(), 32);
+        assert_eq!(&aligned[0..8], &0x10u64.to_le_bytes());
+        assert_eq!(&aligned[8..16], &0x20u64.to_le_bytes());
+        assert_eq!(&aligned[16..24], &0u64.to_le_bytes());
+        assert_eq!(&aligned[24..32], &words);
+    }
+
+    #[test]
+    fn empty_graph_segments_allocate_and_execute_no_secondary_command_buffers() {
+        let Ok(devices) = crate::discover() else {
+            return;
+        };
+        for description in devices.into_iter().filter(|d| d.floor.is_ok()) {
+            let device = Device::open(
+                description.info.uuid,
+                crate::unbounded_stores(&description.info),
+                &Default::default(),
+            )
+            .expect("a device meeting the floor opens");
+            let mut builder = DirectGraphBuilder::new(&device).unwrap();
+            builder.segment().unwrap();
+            builder.segment().unwrap();
+            let graph = builder.instantiate().unwrap();
+            assert_eq!(graph.segments(), 3);
+            assert!(
+                graph.inner.commands.iter().all(Option::is_none),
+                "empty segments must not allocate secondary command buffers"
+            );
+            let mut batch = DirectBatch::new(&device).unwrap();
+            batch.replay(&graph).unwrap();
+            batch.replay_segments(&graph, 0..0).unwrap();
+            batch.replay_segments(&graph, 1..2).unwrap();
+            assert!(!batch.launched, "replaying empty segments must not execute commands");
+            batch.commit().unwrap().finish().unwrap();
         }
     }
 }

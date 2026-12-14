@@ -8,7 +8,8 @@
 // The closed input contract carries these generic values across the service
 // boundary; consumers need not depend on artifact preparation itself.
 pub use magnitude_artifacts::{
-    ArtifactIdentity, BoundaryRule, InputLayout, InputSpan, PackageIdentity, TokenId,
+    ArtifactIdentity, BoundaryRule, InputLayout, InputSpan, PackageIdentity, PromptCoordinates,
+    TokenId,
 };
 use serde::{Deserialize, Serialize};
 use std::{error, fmt};
@@ -20,32 +21,37 @@ mod images;
 mod inputs;
 mod vision;
 pub use decoder::{
-    ActivationFunction, Attention, AttentionGate, Block, Branch, BranchOutput, Decoder,
-    DeferredForm, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExpertSelection,
-    ExitSite, FeedForwardUp, GateFunction, GluLimit, GateGranularity, GatedDelta, HeadNorm, HistoryDomain,
-    BlockElement, BlockRounding, BlockScale, Candidates, HeadWeights, HistoryReads, HistoryRows,
-    HistorySource, HyperConnectionExit, HyperConnectionInput, HyperConnectionMixing,
-    HyperConnectionWeights, HyperConnections, LowRankGatedSite, Indexer, IndexerInput,
-    IndexerKeys, IndexerQuery, InputNorm, LatentAttention, Pool, PooledRows, ProjectedRows,
-    RowProducer, RowRounding, Selection, TokenDomain, LatentExperts, LayerNorm, MediaRowAttention,
-    NGramConvolution, NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputProjection, OutputRotary, PerLayerEntry,
-    PerLayerInput, QueryProjection, RecurrentHeadMapping, ResidualForm, RmsNorm, Rotary,
-    RotaryDivisors, RotaryLayout, RotaryPair, RotaryPairing, RotaryPlacement,
-    RouteNormalization, RoutedFfn, Router, RouterInput, ScoreFunction, SharedExpert,
-    SharedExpertGate, ShortConv, SinkhornSite, StateSpace, Sublayer, SublayerIndex,
-    UnweightedRms, ValueNorm,
+    ActivationFunction, Attention, AttentionGate, AttentionSinks, Block, BlockAttentionInput,
+    BlockAttentionNorm, BlockAttentionQueries, BlockElement, BlockRounding, BlockScale,
+    BlockTransition, Branch, BranchOutput, Candidates, CausalShortConv, CrossPassInput,
+    CrossPassMessage, DecayGate, Decoder, DeferredForm, DenseFfn, DynamicConvTap, EmbeddingScale,
+    EntryForm, EntryNorm, ExitForm, ExitNorm, ExitSite, ExpertSelection, FeedForwardUp,
+    GateFunction, GateGranularity, GateProjection, GatedDelta, GluCap, GluLimit, HeadNorm,
+    HeadWeights, HistoryDomain, HistoryReads, HistoryRows, HistorySource, HyperConnectionExit,
+    HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights, HyperConnections,
+    Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, LatentExperts, LayerNorm,
+    LogScale, LowRank, LowRankGatedSite, MediaRowAttention, MessageController, NGramConvolution,
+    NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputProjection,
+    OutputRotary, PerLayerEntry, PerLayerInput, Pool, PoolNorm, PooledRows, ProjectedRows,
+    QueryKeys, QueryProjection, RecurrentDecay, RecurrentGate, RecurrentHeadMapping, RelativeBias,
+    ResidualForm, RmsNorm, Rotary, RotaryDivisors, RotaryLayout, RotaryPair, RotaryPairing,
+    RotaryPlacement, RouteNormalization, RoutedFfn, RoutedInputBasis, Router, RouterInput,
+    RowProducer, RowRounding,
+    ScoreFunction, Selection, SharedExpert, SharedExpertGate, ShortConv, SinkhornInput,
+    SinkhornSite, StateSpace, Sublayer, SublayerIndex, TokenDomain, UnweightedRms, ValueNorm,
     ValueSource, grouped_output_columns,
 };
 pub use draft::{
     Affine, AffinePart, BlockAttention, BlockConvolutions, BlockLayout, CORRECTOR_FEATURES,
     CandidateCorrector, CandidateSelector, CenteredNorm, ConfidenceHead, CorrectorLayer,
-    CorrectorSite, CorrectorWeight, DraftDefinition, DraftEmbedding, DraftMethod, DraftVariant,
-    DynamicConvolution, LayerConvolutions, MarkovHead, TapPoint,
+    CorrectorSite, CorrectorWeight, DraftContextProjection, DraftDefinition, DraftEmbedding,
+    DraftFusion, DraftMask, DraftMethod, DraftVariant, DynamicConvolution, LayerConvolutions,
+    MarkovHead, RnnMarkovHead, SelectorSoftcapMode, TapPoint,
 };
 pub use family::{FamilyError, FamilyInputAdapter, MarkerTokens, ModelFamily};
 pub use images::{
-    ImageCrop, ImageMarkers, SequentialImageInput, SpatialControls, image_crop_identity,
-    image_crops,
+    ImageCrop, ImageMarkers, SequentialImageInput, SpatialControls, cell_raster_controls,
+    image_crop_identity, image_crops,
 };
 pub use inputs::{
     InputPreparationError, ModelInputAdapter, PreparedModelInput, PreparedVisionInput, TokenPlan,
@@ -106,6 +112,31 @@ impl WeightDescriptor {
         }
     }
 
+    /// Slice `rows` rows starting at `start` along the logical row axis,
+    /// preserving every prior import transform (companion scales, flatten,
+    /// etc.).
+    pub fn slice_rows(&self, start: u64, rows: u64) -> Result<Self, DefinitionError> {
+        let axis = row_axis(&self.shape).ok_or_else(|| {
+            DefinitionError::new(format!("{:?} has no row axis to slice", self.name))
+        })?;
+        let end = start.checked_add(rows);
+        if rows == 0 || end.is_none_or(|end| end > self.shape[axis]) {
+            return Err(DefinitionError::new(format!(
+                "row range of {:?} exceeds its rows",
+                self.name
+            )));
+        }
+        let mut shape = self.shape.clone();
+        shape[axis] = rows;
+        let mut transforms = self.transforms.clone();
+        transforms.push(ImportTransform::Rows(RowRange { start, rows }));
+        Ok(Self {
+            name: self.name.clone(),
+            shape,
+            transforms,
+        })
+    }
+
     /// The progressive plane and code depth the descriptor places: its
     /// sole transform's, if that is `ImportTransform::Progressive`.
     pub fn progressive(&self) -> Option<(ProgressivePlane, ProgressiveCodeDepth)> {
@@ -115,11 +146,33 @@ impl WeightDescriptor {
         }
     }
 
+    /// Whether the descriptor places a narrow coarse shortlist projection
+    /// (`ImportTransform::Shortlist`), either as its sole transform or
+    /// immediately following a single row slice (`[Rows(_), Shortlist]`).
+    pub fn is_shortlist(&self) -> bool {
+        matches!(
+            self.transforms[..],
+            [ImportTransform::Shortlist] | [ImportTransform::Rows(_), ImportTransform::Shortlist]
+        )
+    }
+
+    /// Whether the descriptor requantizes a draft-head weight to `gguf_q4_0`
+    /// on import (`ImportTransform::DraftQ4_0`), as its sole transform.
+    pub fn is_draft_q4_0(&self) -> bool {
+        matches!(self.transforms[..], [ImportTransform::DraftQ4_0])
+    }
+
+    /// Whether the descriptor requantizes a dense draft weight to `gguf_q8_0`
+    /// on import (`ImportTransform::DraftQ8_0`), as its sole transform.
+    pub fn is_draft_q8_0(&self) -> bool {
+        matches!(self.transforms[..], [ImportTransform::DraftQ8_0])
+    }
+
     /// The logical shape `transforms` make of a stored tensor of `stored`
     /// shape.
     pub fn transformed_shape(&self, stored: &[u64]) -> Result<Vec<u64>, DefinitionError> {
         let mut shape = stored.to_vec();
-        for transform in &self.transforms {
+        for (index, transform) in self.transforms.iter().enumerate() {
             let axis = row_axis(&shape).ok_or_else(|| {
                 DefinitionError::new(format!("{:?} has no row axis to transform", self.name))
             })?;
@@ -161,24 +214,46 @@ impl WeightDescriptor {
                 ImportTransform::Flatten => {
                     shape = vec![checked_product(&shape)?];
                 }
-                ImportTransform::DropUnitAxis => {
-                    if shape.len() < 2 || shape[0] != 1 {
+                ImportTransform::MergeLeadingAxes => {
+                    let Some((&columns, leading)) = shape.split_last().filter(|(_, leading)| !leading.is_empty())
+                    else {
                         return Err(DefinitionError::new(format!(
-                            "{:?} has no outer unit axis to drop",
+                            "{:?} {shape:?} is no matrix or stack of matrices",
                             self.name
                         )));
-                    }
-                    shape.remove(0);
+                    };
+                    shape = vec![checked_product(leading)?, columns];
                 }
-                ImportTransform::ScaleByTensor { tensor, .. } => {
+                ImportTransform::MergeTrailingAxes => {
+                    let Some((&rows, rest)) = shape.split_first().filter(|(_, rest)| rest.len() > 1)
+                    else {
+                        return Err(DefinitionError::new(format!(
+                            "{:?} {shape:?} has no trailing axes to merge",
+                            self.name
+                        )));
+                    };
+                    shape = vec![rows, checked_product(rest)?];
+                }
+                ImportTransform::ScaleByTensor { tensor, activations } => {
                     if tensor.is_empty() || *tensor == self.name {
                         return Err(DefinitionError::new(format!(
                             "scale tensor of {:?} must name another stored tensor",
                             self.name
                         )));
                     }
+                    if matches!(activations, ScaledActivations::Mxfp8) {
+                        return Err(DefinitionError::new(format!(
+                            "scale tensor of {:?} cannot take MXFP8 activations",
+                            self.name
+                        )));
+                    }
                 }
-                ImportTransform::ScaleBlocks { tensor, tile, .. } => {
+                ImportTransform::ScaleBlocks {
+                    tensor,
+                    tile,
+                    codes,
+                    activations,
+                } => {
                     if tensor.is_empty() || *tensor == self.name {
                         return Err(DefinitionError::new(format!(
                             "scale grid of {:?} must name another stored tensor",
@@ -191,6 +266,75 @@ impl WeightDescriptor {
                              power-of-two {tile:?} tiles",
                             self.name
                         )));
+                    }
+                    match activations {
+                        ScaledActivations::Rounded => {}
+                        ScaledActivations::Mxfp8
+                            if *codes == ScaleCodes::Ue8m0 && tile[1] == 32 => {}
+                        _ => {
+                            return Err(DefinitionError::new(format!(
+                                "scale grid of {:?} ({codes:?} {tile:?}) is incompatible with \
+                                 {activations:?} activations",
+                                self.name
+                            )));
+                        }
+                    }
+                }
+                ImportTransform::AppendRows { parts } => {
+                    let refused = |reason: &str| {
+                        DefinitionError::new(format!("rows appended to {:?}: {reason}", self.name))
+                    };
+                    // The parts are read as the tensor is: only its grid of
+                    // block scales, each part under its own, and its unit
+                    // axes' removal come before them.
+                    let mut named = std::collections::HashSet::from([self.name.as_str()]);
+                    let mut grid = None;
+                    for read in &self.transforms[..index] {
+                        match read {
+                            ImportTransform::ScaleBlocks { tensor, tile, .. } => {
+                                named.insert(tensor.as_str());
+                                grid = Some(*tile);
+                            }
+                            ImportTransform::MergeLeadingAxes => {}
+                            _ => {
+                                return Err(refused(
+                                    "they follow a transform other than a scale grid or a merge of leading axes",
+                                ));
+                            }
+                        }
+                    }
+                    if shape.len() > 2 {
+                        return Err(refused("a stack of matrices takes no appended rows"));
+                    }
+                    if parts.is_empty() {
+                        return Err(refused("no part is named"));
+                    }
+                    for part in parts {
+                        if part.tensor.is_empty() || !named.insert(part.tensor.as_str()) {
+                            return Err(refused(&format!(
+                                "part {:?} must name another stored tensor",
+                                part.tensor
+                            )));
+                        }
+                        let tiled = match (grid, &part.grid) {
+                            (None, None) => true,
+                            (Some(tile), Some(name)) => {
+                                !name.is_empty()
+                                    && named.insert(name.as_str())
+                                    && part.rows.is_multiple_of(tile[0])
+                            }
+                            _ => false,
+                        };
+                        if part.rows == 0 || !tiled {
+                            return Err(refused(&format!(
+                                "part {:?} is no whole rows read as the tensor is, under its \
+                                 own grid exactly when the tensor is under one",
+                                part.tensor
+                            )));
+                        }
+                        shape[axis] = shape[axis]
+                            .checked_add(part.rows)
+                            .ok_or_else(|| refused("the rows overflow"))?;
                     }
                 }
                 ImportTransform::Progressive { plane, depth } => {
@@ -208,6 +352,45 @@ impl WeightDescriptor {
                         return Err(whole());
                     }
                     shape = plane.shape(rows, columns, *depth);
+                }
+                ImportTransform::Shortlist => {
+                    if shape.len() != 2 || !shape[1].is_multiple_of(64) {
+                        return Err(DefinitionError::new(format!(
+                            "{:?} is not a matrix of whole 64-value groups",
+                            self.name
+                        )));
+                    }
+                }
+                ImportTransform::DraftQ4_0 | ImportTransform::DraftQ8_0 => {
+                    let cols = shape.last().copied().unwrap_or(0);
+                    if !(shape.len() == 2 || shape.len() == 3) || !cols.is_multiple_of(32) {
+                        return Err(DefinitionError::new(format!(
+                            "{:?} is not a 2D/3D weight of whole 32-value groups",
+                            self.name
+                        )));
+                    }
+                }
+                ImportTransform::SphericalResidualSkip => {
+                    if shape.len() != 1 {
+                        return Err(DefinitionError::new(format!(
+                            "spherical residual skip of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    }
+                }
+                ImportTransform::MultiplyBySigmoid { tensor } => {
+                    if shape.len() != 1 {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid gate of {:?} requires a 1D vector, not {shape:?}",
+                            self.name
+                        )));
+                    }
+                    if tensor.is_empty() || *tensor == self.name {
+                        return Err(DefinitionError::new(format!(
+                            "sigmoid gate tensor of {:?} must name another stored tensor",
+                            self.name
+                        )));
+                    }
                 }
             }
         }
@@ -238,9 +421,20 @@ pub enum ImportTransform {
     /// Read the stored tensor as one vector of all its elements in storage
     /// order (a parameter vector stored as `[1, n]` or `[groups, n/groups]`).
     Flatten,
-    /// Read the stored tensor without its outermost axis, of extent one (a
-    /// matrix stored with a trailing unit GGML dimension).
-    DropUnitAxis,
+    /// Read the stored stack of matrices `[.., rows, columns]` as the one
+    /// matrix `[stack·rows, columns]` of every matrix's rows in stack order:
+    /// a per-head weight stored as `[heads, rows, columns]`, or a matrix
+    /// stored with unit GGML dimensions, as a projector's table `[1, rows,
+    /// columns]` or a depthwise convolution `[1, channels, 1, taps]`.
+    /// Storage order is unchanged, so its bytes are too; a matrix reads as
+    /// itself, and a vector is refused.
+    MergeLeadingAxes,
+    /// Read the stored tensor `[rows, ..]` as the matrix of its rows'
+    /// elements `[rows, columns]`, `columns` the product of the other axes:
+    /// a convolution kernel `[out, in, height, width]` as the linear over
+    /// its flattened windows (`in`-major). Storage order is unchanged. Dense
+    /// storage only, and the weight's only transform.
+    MergeTrailingAxes,
     /// Multiply every matrix of a stack (the whole tensor when it is not a
     /// stack) by the matching element of the stored F32 tensor `tensor`,
     /// shaped `[1]` or `[stack]`. A container format's second-level scale
@@ -255,19 +449,54 @@ pub enum ImportTransform {
     /// blocks) under the stored grid `tensor` of block scales: one scale of
     /// `codes` per `tile` (`[rows, columns]`, [`Self::tiles`]) of each
     /// matrix, the grid shaped `[rows / tile[0], columns / tile[1]]` (with
-    /// the stack's leading extent). The importer places each tile's scale
-    /// beside each block of its rows' values, which replicates it exactly.
+    /// the stack's leading extent). The importer reads the two planar, as
+    /// the file stores them, each matrix's codes then its grid: the source
+    /// of the grid's scale and tile (`seismic::GgufScales::Grid`), which a
+    /// weight under an unregistered tile has none of.
     ScaleBlocks {
         tensor: String,
         tile: [u64; 2],
         codes: ScaleCodes,
+        #[serde(default)]
+        activations: ScaledActivations,
     },
+    /// Append the rows of further stored tensors, in order, after the
+    /// stored tensor's own: one weight stored in parts (a projection whose
+    /// q, k and v are kept apart). A vector's parts append elements. Each
+    /// part is stored as the tensor is, in its encoding and with its row
+    /// width, and is read as it is: only the tensor's grid of block scales
+    /// (`ScaleBlocks`), each part under its own `grid` of the same tile and
+    /// codes, and the merge of its leading axes (`MergeLeadingAxes`) come before, and
+    /// `rows` are the part's as they leave them.
+    AppendRows { parts: Vec<RowPart> },
     /// One plane of a symmetric 32-value code matrix (the last
     /// transform; `ProgressivePlane`).
     Progressive {
         plane: ProgressivePlane,
         depth: ProgressiveCodeDepth,
     },
+    /// A narrow 2-bit coarse copy of a vocabulary projection matrix for
+    /// draft-head shortlist candidate generation (exact refinement still
+    /// reads the target's full-precision `Output`).
+    Shortlist,
+    /// Requantize an oversized draft-head weight (e.g., `q8_0` routed experts
+    /// in an MTP head) to `gguf_q4_0` on import: verified proposals spend zero
+    /// target fidelity while reclaiming DRAM and speeding up draft passes.
+    DraftQ4_0,
+    /// Requantize a dense floating-point draft projection (e.g., `bf16`/`f16`
+    /// attention, FFN, or selector projection in a separate draft) to
+    /// `gguf_q8_0` on import: verified proposals spend zero target fidelity
+    /// while cutting draft DRAM traffic nearly in half.
+    DraftQ8_0,
+    /// Map each element `g` of a 1D dense vector to `sqrt(1 - sigmoid(g)^2)`
+    /// in F64, rounded to F32, so the spherical residual skip gate is derived
+    /// once at import time rather than per row in the kernel.
+    SphericalResidualSkip,
+    /// Multiply each element `w` of a 1D dense vector by `sigmoid(g)` from the
+    /// named 1D dense tensor `tensor` in the same container in F64, rounded to
+    /// F32, so the spherical branch gate is folded into the post-norm weight
+    /// once at import time.
+    MultiplyBySigmoid { tensor: String },
 }
 
 impl ImportTransform {
@@ -410,16 +639,52 @@ impl ProgressiveCodeDepth {
     }
 }
 
-/// The activations a second-level-scaled (NVFP4) weight's products take, as
-/// its producer calibrated them: NVIDIA's `W4A16_NVFP4` stores the weight
-/// and its scale, its `NVFP4` (W4A4) also the activation scale
-/// `<stem>.input_scale` (docs/precision.md, "NVFP4 operands").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The activations a quantized weight's products take, as its producer
+/// calibrated them (docs/precision.md, "NVFP4 operands"; `<arch>.operand_recipe.*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScaledActivations {
-    /// The activation as it is rounded (W4A16).
+    /// The activation as it is rounded (W4A16 / W8A16).
+    #[default]
     Rounded,
-    /// The activation's rows as NVFP4 operands (W4A4).
+    /// The activation's rows as NVFP4 operands with amax/6 block scales (W4A4).
     Nvfp4,
+    /// The activation's rows as NVFP4 operands choosing per 16-value block
+    /// between amax/6 and amax/4 by lower MAE (W4A4).
+    Nvfp4FourOverSixMae,
+    /// The activation's rows as OCP MXFP8 operands: E4M3 codes with per-32
+    /// UE8M0 power-of-two block scales, nearest-to-even (W8A8).
+    Mxfp8,
+}
+
+impl ScaledActivations {
+    /// Typed v1 `<arch>.operand_recipe.recipes` identifier for [`Self::Nvfp4`].
+    pub const V1_NVFP4_AMAX6: &'static str = "nvfp4_e2m1_b16_ue4m3_per_token_pow2_amax6";
+    /// Typed v1 `<arch>.operand_recipe.recipes` identifier for [`Self::Nvfp4FourOverSixMae`].
+    pub const V1_NVFP4_FOUROVERSIX_MAE: &'static str =
+        "nvfp4_e2m1_b16_ue4m3_per_token_fouroversix_mae";
+    /// Typed v1 `<arch>.operand_recipe.recipes` identifier for [`Self::Mxfp8`].
+    pub const V1_MXFP8_UE8M0: &'static str = "mxfp8_e4m3_b32_ue8m0_nearest";
+
+    /// Parses a version-1 `<arch>.operand_recipe.recipes` entry.
+    pub fn from_v1_recipe(id: &str) -> Option<Self> {
+        match id {
+            Self::V1_NVFP4_AMAX6 => Some(Self::Nvfp4),
+            Self::V1_NVFP4_FOUROVERSIX_MAE => Some(Self::Nvfp4FourOverSixMae),
+            Self::V1_MXFP8_UE8M0 => Some(Self::Mxfp8),
+            _ => None,
+        }
+    }
+
+    /// The version-1 `<arch>.operand_recipe.recipes` identifier, or `None` for
+    /// [`Self::Rounded`].
+    pub const fn v1_recipe(self) -> Option<&'static str> {
+        match self {
+            Self::Rounded => None,
+            Self::Nvfp4 => Some(Self::V1_NVFP4_AMAX6),
+            Self::Nvfp4FourOverSixMae => Some(Self::V1_NVFP4_FOUROVERSIX_MAE),
+            Self::Mxfp8 => Some(Self::V1_MXFP8_UE8M0),
+        }
+    }
 }
 
 /// The progressive placement of a matrix `[rows, columns]`: its
@@ -479,7 +744,7 @@ impl std::hash::Hash for ImportTransform {
             Self::Rows(range) => (range.start, range.rows).hash(state),
             Self::PermuteRows { order } => order.hash(state),
             Self::Scale { factor } => factor.to_bits().hash(state),
-            Self::Flatten | Self::DropUnitAxis => {}
+            Self::Flatten | Self::MergeLeadingAxes | Self::MergeTrailingAxes => {}
             Self::ScaleByTensor {
                 tensor,
                 activations,
@@ -491,15 +756,20 @@ impl std::hash::Hash for ImportTransform {
                 tensor,
                 tile,
                 codes,
+                activations,
             } => {
                 tensor.hash(state);
                 tile.hash(state);
                 codes.hash(state);
+                activations.hash(state);
             }
+            Self::AppendRows { parts } => parts.hash(state),
             Self::Progressive { plane, depth } => {
                 plane.hash(state);
                 depth.hash(state);
             }
+            Self::Shortlist | Self::DraftQ4_0 | Self::DraftQ8_0 | Self::SphericalResidualSkip => {}
+            Self::MultiplyBySigmoid { tensor } => tensor.hash(state),
         }
     }
 }
@@ -539,18 +809,44 @@ pub enum WeightScope {
     CorrectorLayer(u32),
 }
 
+/// Which input stream a block-attention residual query or cross-pass message
+/// controller serves within a sublayer (or `Shared` for a single-stream site
+/// or exit query).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BlockAttentionStream {
+    Shared,
+    Query,
+    Key,
+    Value,
+}
+
+/// Which projection of a [`MessageController`] a weight binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MessageControllerPart {
+    Down,
+    Gain,
+    Forget,
+}
+
 /// Closed semantic role within a structural weight scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WeightKind {
     Embedding,
+    /// Weighted entry normalization (`EntryNorm::Rms`, scope `Target`).
+    EntryNorm,
     PerLayerTable,
     PerLayerModelProjection,
     PerLayerProjectionNorm,
     /// A sublayer's or branch's input normalization.
     InputNorm,
+    /// Per-stream input normalization on split Q/K/V block-attention layers
+    /// (`BlockAttentionNorm::SplitQkv`, scope `TargetSublayer`).
+    BlockAttentionInputNorm(BlockAttentionStream),
     /// A sublayer's or branch's output normalization.
     PostNorm,
     LayerScale,
+    /// Per-channel spherical residual gate scale (`OutputForm::GatedPostNorm`).
+    ResidualScale,
     /// A hyper-connection site's weights: a sublayer's mix (sublayer
     /// scope) or the exit's (target scope).
     HyperConnectionNorm,
@@ -561,6 +857,16 @@ pub enum WeightKind {
     HyperConnectionFunction,
     HyperConnectionBase,
     HyperConnectionScale,
+    /// A block-attention residual query (sublayer scope, or `Shared` in
+    /// target scope for the exit query).
+    BlockAttentionQuery(BlockAttentionStream),
+    /// A cross-pass bank query (sublayer scope).
+    CrossPassQuery(BlockAttentionStream),
+    /// A low-rank cross-pass message controller weight (sublayer scope).
+    MessageController {
+        stream: BlockAttentionStream,
+        part: MessageControllerPart,
+    },
     /// The query heads' projection: a full query's, or a low-rank query's
     /// `up` (`QueryProjection`).
     Query,
@@ -568,11 +874,26 @@ pub enum WeightKind {
     /// A low-rank query's `down` projection and the norm of its `qr` row.
     QueryDown,
     QueryDownNorm,
+    /// An absorbed query's per-head key projections (`QueryKeys::Absorbed`).
+    QueryKeys,
     AttentionGate,
     Key,
     Value,
     QueryNorm,
     KeyNorm,
+    /// Relative-position attention query projection, its norm/L2-clip scale,
+    /// and its bias table projection (`RelativeBias`).
+    RelativeQuery,
+    RelativeQueryNorm,
+    RelativeBiasProjection,
+    /// Causal short convolution static taps and optional dynamic tap
+    /// projection on keys, values, and sublayer outputs.
+    KeyShortConv,
+    KeyShortConvDynamic,
+    ValueShortConv,
+    ValueShortConvDynamic,
+    PostShortConv,
+    PostShortConvDynamic,
     /// The projection to the hidden width: a full output's, or a grouped
     /// output's `b` (`OutputProjection`).
     AttentionOutput,
@@ -581,23 +902,36 @@ pub enum WeightKind {
     /// An attention's per-head sink logits (`Attention::sinks`).
     AttentionSinks,
     /// A pooled history source's per-token projection, gate and norm
-    /// (`PooledRows`).
+    /// (`PooledRows`), its gate's per-place term and a per-token norm's
+    /// bias.
     PooledProjection,
     PooledGate,
+    PooledGatePosition,
     PooledNorm,
+    PooledNormBias,
     IndexerQuery,
     /// An indexer's key projection: its pooled keys' projection, or its
     /// latent keys' (`IndexerKeys`).
     IndexerKey,
-    /// The gate of an indexer's softmax-gated pooled keys.
+    /// The gate of an indexer's softmax-gated pooled keys, and its
+    /// per-place term.
     IndexerKeyGate,
+    IndexerKeyGatePosition,
     IndexerQueryNorm,
     IndexerKeyNorm,
+    /// The bias of an indexer's per-token key norm (`PoolNorm::Token`).
+    IndexerKeyNormBias,
     /// An indexer's projected per-head score weights (`HeadWeights`).
     IndexerHeadWeights,
     RecurrentQueryKeyValue,
+    /// The output gate's projection, or the `down` of its low-rank one.
     RecurrentGate,
+    /// The `up` of a low-rank output gate projection.
+    RecurrentGateUp,
+    /// The per-head decay's projection, or the `down` of a per-channel one.
     RecurrentAlpha,
+    /// The `up` of a per-channel decay's projection.
+    RecurrentAlphaUp,
     RecurrentBeta,
     RecurrentConvolution,
     RecurrentConvolutionBias,
@@ -624,11 +958,15 @@ pub enum WeightKind {
     ExpertUp,
     ExpertDown,
     ExpertScale,
+    /// Per-expert output RMSNorm scale (`[experts, expert_hidden]`).
+    ExpertOutputNorm,
     LatentDown,
     LatentUp,
     SharedGate,
     SharedUp,
     SharedDown,
+    /// Shared-expert output RMSNorm scale (`[hidden]`).
+    SharedOutputNorm,
     PerLayerGate,
     PerLayerProjection,
     NGramTable,
@@ -648,6 +986,10 @@ pub enum WeightKind {
     /// A plane of the output projection's progressive placement
     /// (`ImportTransform::Progressive`), which then replaces `Output`.
     OutputPlane(ProgressivePlane),
+    /// A narrow coarse vocabulary projection derived from the target's
+    /// `Output` (`ImportTransform::Shortlist`) for draft-head shortlist
+    /// candidate generation.
+    DraftOutput,
     HeadEmbeddingNorm,
     HeadHiddenNorm,
     HeadCombine,
@@ -657,11 +999,24 @@ pub enum WeightKind {
     /// A draft head's projection of its normalized output into the hidden
     /// row its next chained step conditions on (`HeadChain::Projected`).
     HeadChainProjection,
-    /// A draft's projection of the concatenated target taps.
+    /// A draft's projection of the concatenated target taps (or softmax mix
+    /// weights for `DraftFusion::SoftmaxMix`).
     DraftFusion,
     DraftFusionNorm,
+    /// Learned per-slot mask embeddings (`DraftMask::Learned`).
+    DraftMaskEmbedding,
+    /// Separate per-layer context K/V projections and K-norm
+    /// (`DraftContextProjection`, scope `DraftSublayer`).
+    DraftContextKey,
+    DraftContextValue,
+    DraftContextKeyNorm,
     MarkovEmbedding,
     MarkovProjection,
+    /// Recurrent Markov head (`RnnMarkovHead`) projections and biases.
+    MarkovRnnWeight,
+    MarkovRnnBias,
+    MarkovHiddenOutWeight,
+    MarkovHiddenOutBias,
     ConfidenceWeight,
     ConfidenceBias,
     /// A convolved draft sublayer's convolution base `[2, kernel, hidden]`
@@ -850,15 +1205,23 @@ impl Head {
             .is_some_and(|block| matches!(block.chain, HeadChain::Residual))
     }
 
-    pub fn conditioning_width(&self, decoder: &Decoder) -> u64 {
+    fn checked_conditioning_width(&self, decoder: &Decoder) -> Result<u64, DefinitionError> {
         if self.residual_conditioning() {
             match &decoder.residual {
-                ResidualForm::Single => decoder.hidden,
-                ResidualForm::HyperConnections(form) => decoder.hidden * form.streams,
+                ResidualForm::Single | ResidualForm::BlockAttention { .. } => Ok(decoder.hidden),
+                ResidualForm::HyperConnections(form) => decoder
+                    .hidden
+                    .checked_mul(form.streams)
+                    .ok_or_else(|| DefinitionError::new("draft head conditioning width overflows")),
             }
         } else {
-            decoder.hidden
+            Ok(decoder.hidden)
         }
+    }
+
+    pub fn conditioning_width(&self, decoder: &Decoder) -> u64 {
+        self.checked_conditioning_width(decoder)
+            .expect("validated decoder hyper-connection width fits u64")
     }
     pub fn depth(&self) -> usize {
         self.blocks.len()
@@ -869,6 +1232,11 @@ impl Head {
             return Err(DefinitionError::new("draft head has no blocks"));
         }
         let combined_hidden = checked_product(&[2, decoder.hidden])?;
+        let conditioning_width = self.checked_conditioning_width(decoder)?;
+        let projected_input = decoder
+            .hidden
+            .checked_add(conditioning_width)
+            .ok_or_else(|| DefinitionError::new("draft head input width overflows"))?;
         for block in &self.blocks {
             if matches!(block.chain, HeadChain::Residual) != self.residual_conditioning() {
                 return Err(DefinitionError::new(
@@ -883,11 +1251,10 @@ impl Head {
                     combine,
                 } => {
                     decoder::validate_rms(embedding_norm, decoder.hidden, "draft head norm")?;
-                    decoder::validate_rms(
-                        hidden_norm,
-                        self.conditioning_width(decoder),
-                        "draft head norm",
-                    )?;
+                    decoder::validate_rms(hidden_norm, conditioning_width, "draft head norm")?;
+                    // `Combine` projects `[norm(e) ‖ norm(h_s)]` per stream, so
+                    // `combine` is always `[hidden, 2·hidden]` even when
+                    // `hidden_norm` spans multiple hyper-connection streams.
                     expect_shape(
                         combine,
                         &[decoder.hidden, combined_hidden],
@@ -900,7 +1267,7 @@ impl Head {
                     }
                     expect_shape(
                         pre,
-                        &[width, combined_hidden],
+                        &[width, projected_input],
                         "draft head input projection",
                     )?;
                 }
@@ -1000,6 +1367,16 @@ impl Head {
     }
 }
 
+/// A stored tensor whose `rows` (elements of a vector) a weight appends
+/// (`ImportTransform::AppendRows`), under its stored grid of block scales
+/// where the weight's rows are under one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RowPart {
+    pub tensor: String,
+    pub rows: u64,
+    pub grid: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowRange {
     pub start: u64,
@@ -1014,7 +1391,10 @@ pub struct ModelDefinition {
     pub inputs: InputSemantics,
     pub decoder: Decoder,
     pub head: Option<Head>,
-    pub vision: Option<VisionDescription>,
+    /// Boxed: three fifths of a definition's bytes, which every plan,
+    /// program and assessment holding a definition by value would carry
+    /// for a model without it too.
+    pub vision: Option<Box<VisionDescription>>,
     /// The package's separate draft component.
     pub draft: Option<DraftDefinition>,
 }
@@ -1097,24 +1477,35 @@ mod tests {
     use super::*;
     use magnitude_artifacts::ArtifactIdentity;
 
-    /// A `GluLimit` is positive and finite at F32, and a definition's limit
-    /// deserializes only as one; it serializes as the plain number, and its
-    /// kernels' LB is L's F32 bits, 0 for none.
+    /// A `GluCap` is positive and finite at F32, and a definition's limit
+    /// deserializes only as one; `GluLimit` carries either a hard clamp or a
+    /// SITU tanh softcap.
     #[test]
     fn a_glu_limit_is_positive_and_finite_at_f32() {
         for invalid in [0.0, -0.0, -10.0, 1e-50, 1e39, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             assert!(GluLimit::new(invalid).is_err(), "{invalid} admitted");
+            assert!(GluLimit::softcap(invalid, 25.0).is_err(), "{invalid} admitted");
+            assert!(GluLimit::softcap(4.0, invalid).is_err(), "{invalid} admitted");
         }
         for invalid in ["0.0", "-10.0", "1e-50", "1e39"] {
-            assert!(serde_json::from_str::<GluLimit>(invalid).is_err(), "{invalid} deserialized");
+            assert!(serde_json::from_str::<GluCap>(invalid).is_err(), "{invalid} deserialized");
         }
+        let cap = GluCap::new(10.0).unwrap();
+        assert_eq!(serde_json::to_string(&Some(cap)).unwrap(), "10.0");
+        assert_eq!(serde_json::to_string(&None::<GluCap>).unwrap(), "null");
+        assert_eq!(serde_json::from_str::<Option<GluCap>>("10.0").unwrap(), Some(cap));
         let limit = GluLimit::new(10.0).unwrap();
-        assert_eq!(serde_json::to_string(&Some(limit)).unwrap(), "10.0");
-        assert_eq!(serde_json::to_string(&None::<GluLimit>).unwrap(), "null");
-        assert_eq!(serde_json::from_str::<Option<GluLimit>>("10.0").unwrap(), Some(limit));
-        assert_eq!((f64::from(limit), GluLimit::word(Some(limit))), (10.0, u64::from(10.0f32.to_bits())));
-        // No limit's word is 0, the one word no limit takes.
+        assert_eq!((f64::from(cap), GluLimit::word(Some(limit))), (10.0, u64::from(10.0f32.to_bits())));
+        assert_eq!(GluLimit::softcap_words(Some(limit)), None);
+        // No limit's word is 0, the one word no clamp takes.
         assert_eq!(GluLimit::word(None), 0);
+
+        let situ = GluLimit::softcap(4.0, 25.0).unwrap();
+        assert_eq!(GluLimit::word(Some(situ)), 0);
+        assert_eq!(
+            GluLimit::softcap_words(Some(situ)),
+            Some((u64::from(4.0f32.to_bits()), u64::from(25.0f32.to_bits())))
+        );
     }
 
     #[test]
@@ -1158,6 +1549,7 @@ mod tests {
                 kv_heads: 1,
                 width: 2,
                 query: QueryProjection::Full(weight(&format!("{name}.q"), &[4, 4])),
+                query_keys: QueryKeys::Direct,
                 gate: AttentionGate::None,
                 query_norm: HeadNorm::None,
                 history,
@@ -1170,11 +1562,14 @@ mod tests {
                     divisors: None,
                     output: OutputRotary::None,
                 },
+                relative_bias: None,
+                log_scale: None,
                 scale: 0.5,
                 media_rows: MediaRowAttention::Causal,
-                sinks: None,
+                sinks: AttentionSinks::None,
                 output: OutputProjection::Full(weight(&format!("{name}.o"), &[4, 4])),
             })),
+            post_conv: None,
             output: OutputForm::Residual,
         }
     }
@@ -1183,6 +1578,8 @@ mod tests {
         ProjectedRows {
             key: weight(&format!("{name}.k"), &[2, 4]),
             value: ValueSource::Projected(weight(&format!("{name}.v"), &[2, 4])),
+            key_conv: None,
+            value_conv: None,
             key_norm: HeadNorm::None,
             value_norm: ValueNorm::None,
             domain,
@@ -1234,12 +1631,14 @@ mod tests {
                     .into_iter()
                     .map(|sublayer| Block {
                         sublayers: vec![sublayer],
+                        transition: None,
                     })
                     .collect(),
                 exit: ExitForm {
                     norm: ExitNorm::Rms(rms("output_norm", 4)),
                     output: weight("embedding", &[8, 4]),
                     softcap: None,
+                    unpadded_vocabulary: None,
                 },
             },
             head: None,
@@ -1292,7 +1691,7 @@ mod tests {
             placement: RotaryPlacement::Trailing,
         };
         *output = OutputRotary::Inverse;
-        attention.sinks = Some(weight("a.sinks", &[2]));
+        attention.sinks = AttentionSinks::Static(weight("a.sinks", &[2]));
         attention.output = OutputProjection::GroupedLowRank {
             groups: 2,
             rank: 3,
@@ -1355,6 +1754,149 @@ mod tests {
         );
     }
 
+    /// GLM-5.3-Flash's NoPE multi-head latent attention, absorbed: a
+    /// low-rank query of 64 heads 256 wide, each absorbed into the 512-wide
+    /// latent row its layer stores once as key and value, and the grouped
+    /// output whose blocks are the heads' value projections. Every other
+    /// combination its absorption admits none of is refused by name.
+    #[test]
+    fn absorbed_latent_attention_validates_at_glm_shapes() {
+        const HIDDEN: u64 = 4096;
+        const HEADS: u64 = 64;
+        const HEAD: u64 = 256;
+        const LATENT: u64 = 512;
+        let mut model = definition(vec![attention("a", Vec::new())]);
+        let decoder = &mut model.decoder;
+        decoder.hidden = HIDDEN;
+        decoder.entry.embedding = weight("embedding", &[8, HIDDEN]);
+        decoder.exit.norm = ExitNorm::Rms(rms("output_norm", HIDDEN));
+        decoder.exit.output = weight("embedding", &[8, HIDDEN]);
+        decoder.blocks[0].sublayers[0].input = InputNorm::Rms(rms("a.norm", HIDDEN));
+        let attention = attention_of(&mut model, 0);
+        *attention = Attention {
+            heads: HEADS,
+            kv_heads: 1,
+            width: LATENT,
+            query: QueryProjection::LowRank {
+                down: weight("a.q_a", &[1536, HIDDEN]),
+                norm: rms("a.q_a_norm", 1536),
+                up: weight("a.q_b", &[HEADS * HEAD, 1536]),
+            },
+            query_keys: QueryKeys::Absorbed {
+                weight: weight("a.k_b", &[HEADS * LATENT, HEAD]),
+                width: HEAD,
+            },
+            gate: AttentionGate::None,
+            query_norm: HeadNorm::None,
+            history: vec![HistorySource::visible(HistoryRows::Own(RowProducer::Projected(
+                ProjectedRows {
+                    key: weight("a.kv_a", &[LATENT, HIDDEN]),
+                    value: ValueSource::StoredKey,
+                    key_conv: None,
+                    value_conv: None,
+                    key_norm: HeadNorm::Rms(rms("a.kv_a_norm", LATENT)),
+                    value_norm: ValueNorm::None,
+                    domain: TokenDomain::Token,
+                    rounding: RowRounding::None,
+                },
+            )))],
+            rotary: Rotary::None,
+            relative_bias: None,
+            log_scale: None,
+            scale: (HEAD as f64).powf(-0.5),
+            media_rows: MediaRowAttention::Causal,
+            sinks: AttentionSinks::None,
+            output: OutputProjection::GroupedLowRank {
+                groups: HEADS,
+                rank: HEAD,
+                a: weight("a.v_b", &[HEADS * HEAD, LATENT]),
+                b: weight("a.o", &[HIDDEN, HEADS * HEAD]),
+            },
+        };
+        model.validate().unwrap();
+
+        let invalid = |change: &dyn Fn(&mut Attention), error: &str| {
+            let mut model = model.clone();
+            change(attention_of(&mut model, 0));
+            assert_eq!(model.validate().unwrap_err().to_string(), error);
+        };
+        fn rows(attention: &mut Attention) -> &mut ProjectedRows {
+            let HistoryRows::Own(RowProducer::Projected(rows)) = &mut attention.history[0].rows else {
+                unreachable!()
+            };
+            rows
+        }
+        // The query projection yields the heads at their own width, and
+        // each absorbs through a block as wide as the latent.
+        invalid(
+            &|attention| {
+                let QueryProjection::LowRank { up, .. } = &mut attention.query else {
+                    unreachable!()
+                };
+                *up = weight("a.q_b", &[HEADS * LATENT, 1536]);
+            },
+            "invalid attention query up shape for \"a.q_b\"",
+        );
+        invalid(
+            &|attention| {
+                let QueryKeys::Absorbed { weight: keys, .. } = &mut attention.query_keys else {
+                    unreachable!()
+                };
+                *keys = weight("a.k_b", &[HEADS * HEAD, HEAD]);
+            },
+            "invalid absorbed query keys shape for \"a.k_b\"",
+        );
+        invalid(
+            &|attention| {
+                attention.query_keys = QueryKeys::Absorbed {
+                    weight: weight("a.k_b", &[HEADS * LATENT, 0]),
+                    width: 0,
+                };
+            },
+            "invalid absorbed query width",
+        );
+        invalid(
+            &|attention| {
+                attention.rotary = Rotary::Table {
+                    pairs: vec![RotaryPair { frequency: 1.0, amplitude: 1.0 }],
+                    layout: RotaryLayout::HALF_SPLIT_LEADING,
+                    divisors: None,
+                    output: OutputRotary::None,
+                };
+            },
+            "absorbed query keys with a rotary",
+        );
+        invalid(
+            &|attention| rows(attention).value = ValueSource::RawKey,
+            "absorbed query keys over rows other than the layer's own stored keys",
+        );
+        invalid(
+            &|attention| {
+                rows(attention).value = ValueSource::Projected(weight("a.v", &[LATENT, HIDDEN]));
+            },
+            "absorbed query keys over rows other than the layer's own stored keys",
+        );
+        invalid(
+            &|attention| {
+                attention.query_norm = HeadNorm::Rms(rms("a.q_norm", LATENT));
+            },
+            "absorbed query keys with a query norm",
+        );
+        invalid(
+            &|attention| {
+                attention.kv_heads = 2;
+                rows(attention).key = weight("a.kv_a", &[2 * LATENT, HIDDEN]);
+            },
+            "absorbed query keys over more than one key head",
+        );
+        invalid(
+            &|attention| {
+                attention.gate = AttentionGate::Interleaved { function: GateFunction::Sigmoid };
+            },
+            "absorbed query keys with an interleaved gate",
+        );
+    }
+
     #[test]
     fn shared_history_must_name_an_earlier_owning_attention_layer() {
         let source = SublayerIndex {
@@ -1397,6 +1939,7 @@ mod tests {
                 },
                 blocks: vec![Block {
                     sublayers: vec![attention("h", sources)],
+                    transition: None,
                 }],
                 output_norm: ExitNorm::Rms(rms("head_norm", 4)),
                 readout: HeadReadout::full(VocabularyProjection::Own {
@@ -1441,6 +1984,8 @@ mod tests {
         ProjectedRows {
             key: weight(&format!("{name}.kv"), &[2, 4]),
             value: ValueSource::StoredKey,
+            key_conv: None,
+            value_conv: None,
             key_norm: HeadNorm::Rms(rms(&format!("{name}.kv_norm"), 2)),
             value_norm: ValueNorm::None,
             domain: TokenDomain::Window { tokens: 4 },
@@ -1487,8 +2032,9 @@ mod tests {
                 projection: weight(&format!("{name}.compressor.kv"), &[2, 4]),
                 pool: Pool::SoftmaxGated {
                     gate: weight(&format!("{name}.compressor.gate"), &[2, 4]),
+                    position: None,
                 },
-                norm: rms(&format!("{name}.compressor.norm"), 2),
+                norm: PoolNorm::Pooled(rms(&format!("{name}.compressor.norm"), 2)),
                 rounding: RowRounding::Block(BlockRounding {
                     element: BlockElement::E2M1,
                     block: 2,
@@ -1681,6 +2227,7 @@ mod tests {
     fn ngram() -> Sublayer {
         Sublayer {
             input: InputNorm::None,
+            post_conv: None,
             op: Operator::NGramInput(Box::new(NGramInput {
                 hash: NGramHash {
                     context: 2,
@@ -1753,7 +2300,7 @@ mod tests {
                 rate: 4,
                 projection: weight("a.indexer.k", &[2, 4]),
                 pool: Pool::Mean,
-                norm: rms("a.indexer.k_norm", 2),
+                norm: PoolNorm::Pooled(rms("a.indexer.k_norm", 2)),
                 rounding: RowRounding::None,
             }),
             head_weights: HeadWeights::Uniform,
@@ -1764,6 +2311,54 @@ mod tests {
         let model = hyper_connected(vec![ngram(), mixed(selected, "a")]);
         model.validate().unwrap();
         assert_eq!(model.deferred_forms(), []);
+    }
+
+    /// GLM-5.3-Flash's indexer keys: each token's key LayerNorm-ed with a
+    /// bias before pooling, pooled per 4 tokens by a softmax gate with a
+    /// per-place term. A bias, or a per-place term, of another shape is
+    /// refused.
+    #[test]
+    fn pooled_keys_normed_per_token_and_gated_by_place_validate() {
+        let model = |bias: &[u64], position: &[u64]| {
+            let mut selected = attention("a", owned("a", TokenDomain::Token));
+            let Operator::Attention(operator) = &mut selected.op else {
+                unreachable!()
+            };
+            operator.history[0].reads = HistoryReads::Selected(Selection::Own(Box::new(Indexer {
+                heads: 2,
+                width: 2,
+                query: IndexerQuery {
+                    input: IndexerInput::Hidden,
+                    projection: weight("a.indexer.q", &[4, 4]),
+                    norm: HeadNorm::None,
+                    rounding: RowRounding::None,
+                },
+                keys: IndexerKeys::Pooled(PooledRows {
+                    rate: 4,
+                    projection: weight("a.indexer.k", &[2, 4]),
+                    pool: Pool::SoftmaxGated {
+                        gate: weight("a.indexer.gate", &[2, 4]),
+                        position: Some(weight("a.indexer.ape", position)),
+                    },
+                    norm: PoolNorm::Token {
+                        norm: LayerNorm {
+                            weight: weight("a.indexer.k_norm", &[2]),
+                            epsilon: 1e-6,
+                        },
+                        bias: weight("a.indexer.k_norm_bias", bias),
+                    },
+                    rounding: RowRounding::None,
+                }),
+                head_weights: HeadWeights::Projected(weight("a.indexer.w", &[2, 4])),
+                scale: 0.5,
+                top: 2,
+                candidates: crate::Candidates::All,
+            })));
+            hyper_connected(vec![mixed(selected, "a")])
+        };
+        model(&[2], &[4, 2]).validate().unwrap();
+        assert!(model(&[4], &[4, 2]).validate().is_err());
+        assert!(model(&[2], &[2, 2]).validate().is_err());
     }
 
     #[test]
@@ -1787,9 +2382,15 @@ mod tests {
         assert_eq!(rejects(exit_injects), "decoder output norm injects into no stream");
     }
 
-    /// Two streams over hidden 4 under single-pass Sinkhorn mixing: each
-    /// sublayer's site forms (2 + 2)·2 = 8 mixes of the 8 stream values.
+    /// Two streams over hidden 4 under single-pass Sinkhorn mixing from the
+    /// previous site's pre, exiting by the last site's: each sublayer's site
+    /// forms (2 + 2)·2 = 8 mixes of the 8 stream values.
     fn sinkhorn(sublayers: Vec<Sublayer>) -> ModelDefinition {
+        sinkhorn_of(sublayers, SinkhornInput::PreviousSite, ExitSite::PreviousSite)
+    }
+
+    /// [`sinkhorn`] with each site mixing by `input`'s pre, exiting at `site`.
+    fn sinkhorn_of(sublayers: Vec<Sublayer>, input: SinkhornInput, site: ExitSite) -> ModelDefinition {
         let mut model = definition(sublayers);
         model.decoder.residual = ResidualForm::HyperConnections(HyperConnections {
             streams: 2,
@@ -1797,10 +2398,11 @@ mod tests {
                 iterations: 20,
                 epsilon: 1e-6,
                 norm_epsilon: 1e-20,
+                input,
             },
         });
         model.decoder.exit.norm = ExitNorm::HyperConnectionHead(HyperConnectionExit {
-            site: ExitSite::PreviousSite,
+            site,
             norm: Some(rms("output_norm", 4)),
         });
         model
@@ -1835,8 +2437,22 @@ mod tests {
         previous.decoder.exit.norm = model.decoder.exit.norm.clone();
         assert_eq!(
             rejects(previous),
-            "decoder output norm reads the previous site's coefficients without Sinkhorn mixing"
+            "decoder output norm reads the previous site's coefficients without Sinkhorn mixing that carries them"
         );
+        // Sites mixing by their own pre carry none to the exit, which
+        // takes the streams' mean; a mean exit is valid under any mixing.
+        let own = |site| sinkhorn_of(vec![sinkhorn_mixed(plain.clone(), "a")], SinkhornInput::OwnSite, site);
+        own(ExitSite::Mean).validate().unwrap();
+        assert_eq!(
+            rejects(own(ExitSite::PreviousSite)),
+            "decoder output norm reads the previous site's coefficients without Sinkhorn mixing that carries them"
+        );
+        sinkhorn_of(vec![sinkhorn_mixed(plain.clone(), "a")], SinkhornInput::PreviousSite, ExitSite::Mean)
+            .validate()
+            .unwrap();
+        let mut low_rank_mean = hyper_connected(vec![mixed(plain.clone(), "a")]);
+        low_rank_mean.decoder.exit.norm = own(ExitSite::Mean).decoder.exit.norm;
+        low_rank_mean.validate().unwrap();
         // A low-rank site under Sinkhorn mixing, and the reverse.
         assert_eq!(
             rejects(sinkhorn(vec![mixed(plain.clone(), "a")])),
@@ -2111,6 +2727,66 @@ mod tests {
         assert_eq!(scaled.transformed_shape(&[2, 4, 8]).unwrap(), [2, 4, 8]);
     }
 
+    /// Appended parts add their rows to the stored tensor's, read as it is:
+    /// first, or after its grid with a grid of their own of whole tile
+    /// rows; never twice the same tensor, nor after another transform.
+    #[test]
+    fn appended_rows_add_whole_parts_read_as_the_tensor_is() {
+        let part = |tensor: &str, rows, grid: Option<&str>| RowPart {
+            tensor: tensor.into(),
+            rows,
+            grid: grid.map(Into::into),
+        };
+        let append = |parts| ImportTransform::AppendRows { parts };
+        let descriptor = |transforms| WeightDescriptor {
+            name: "attn_q.weight".into(),
+            shape: vec![],
+            transforms,
+        };
+        let grid = || ImportTransform::ScaleBlocks {
+            tensor: "attn_q.scale".into(),
+            tile: [128, 128],
+            codes: ScaleCodes::F32,
+            activations: ScaledActivations::Rounded,
+        };
+        let qkv = descriptor(vec![
+            grid(),
+            append(vec![
+                part("attn_k.weight", 256, Some("attn_k.scale")),
+                part("attn_v.weight", 128, Some("attn_v.scale")),
+            ]),
+        ]);
+        assert_eq!(qkv.transformed_shape(&[256, 512]).unwrap(), [640, 512]);
+        // GLM's convolution planes, stored [1, channels, 1, taps].
+        let conv = descriptor(vec![
+            ImportTransform::MergeLeadingAxes,
+            append(vec![part("conv_k", 8192, None), part("conv_v", 8192, None)]),
+        ]);
+        assert_eq!(conv.transformed_shape(&[1, 8192, 1, 4]).unwrap(), [24_576, 4]);
+        let vector = descriptor(vec![append(vec![part("b", 3, None)])]);
+        assert_eq!(vector.transformed_shape(&[5]).unwrap(), [8]);
+        for refused in [
+            // A part without the grid the tensor is read under, or one with
+            // a grid the tensor has not.
+            descriptor(vec![grid(), append(vec![part("attn_k.weight", 256, None)])]),
+            descriptor(vec![append(vec![part("attn_k.weight", 256, Some("attn_k.scale"))])]),
+            // Rows not whole tiles; no rows; no parts.
+            descriptor(vec![grid(), append(vec![part("attn_k.weight", 64, Some("attn_k.scale"))])]),
+            descriptor(vec![append(vec![part("attn_k.weight", 0, None)])]),
+            descriptor(vec![append(vec![])]),
+            // The tensor itself, a part twice, a grid that is a part.
+            descriptor(vec![append(vec![part("attn_q.weight", 256, None)])]),
+            descriptor(vec![append(vec![part("k", 256, None), part("k", 256, None)])]),
+            descriptor(vec![grid(), append(vec![part("attn_k.weight", 256, Some("attn_q.scale"))])]),
+            // After another transform.
+            descriptor(vec![ImportTransform::Rows(RowRange { start: 0, rows: 128 }), append(vec![part("k", 128, None)])]),
+        ] {
+            assert!(refused.transformed_shape(&[256, 512]).is_err(), "{:?}", refused.transforms);
+        }
+        // A stack takes none.
+        assert!(descriptor(vec![append(vec![part("k", 2, None)])]).transformed_shape(&[2, 4, 8]).is_err());
+    }
+
     /// A grid gives a tile only when it divides the matrix into power-of-two
     /// tiles: a partial last tile (300 rows in tiles of 32, 10 grid rows)
     /// or a non-power-of-two inferred tile (192 rows in tiles of 128, 2 grid
@@ -2141,6 +2817,7 @@ mod tests {
                 tensor: "w.scale".into(),
                 tile,
                 codes: ScaleCodes::Ue8m0,
+                activations: ScaledActivations::Rounded,
             }],
         };
         assert_eq!(tiled([32, 32]).transformed_shape(&[64, 256]).unwrap(), [64, 256]);
@@ -2148,6 +2825,21 @@ mod tests {
         assert!(tiled([0, 32]).transformed_shape(&[64, 256]).is_err());
         assert_eq!(tiled([32, 32]).transformed_shape(&[3, 64, 256]).unwrap(), [3, 64, 256]);
         assert!(tiled([32, 32]).transformed_shape(&[2, 3, 64, 256]).is_err());
+    }
+
+    /// A stack of matrices reads as one matrix of all their rows, a matrix
+    /// as itself; a vector has no rows to merge.
+    #[test]
+    fn merged_leading_axes_read_a_stack_as_one_matrix() {
+        let merged = WeightDescriptor {
+            name: "attn_k_b.weight".into(),
+            shape: vec![],
+            transforms: vec![ImportTransform::MergeLeadingAxes],
+        };
+        assert_eq!(merged.transformed_shape(&[64, 512, 256]).unwrap(), [64 * 512, 256]);
+        assert_eq!(merged.transformed_shape(&[2, 3, 4, 5]).unwrap(), [24, 5]);
+        assert_eq!(merged.transformed_shape(&[4, 5]).unwrap(), [4, 5]);
+        assert!(merged.transformed_shape(&[8]).is_err());
     }
 
     /// An I8 grid holds UE8M0 bytes and an F32 grid F32 scales; a grid of
@@ -2163,5 +2855,509 @@ mod tests {
             };
             assert_eq!(ScaleCodes::of_stored(encoding), codes, "{encoding:?}");
         }
+    }
+
+    #[test]
+    fn head_validate_checks_conditioning_width_overflow_and_projected_input_width() {
+        let model = hyper_connected(vec![mixed(
+            attention("a", owned("a", TokenDomain::Token)),
+            "a",
+        )]);
+        let residual_head = |pre_columns| Head {
+            blocks: vec![HeadBlock {
+                residual: model.decoder.residual.clone(),
+                input: HeadInput::Projected {
+                    pre: weight("pre", &[4, pre_columns]),
+                    embedding_scale: EmbeddingScale::Unit,
+                },
+                blocks: vec![Block {
+                    sublayers: vec![mixed(
+                        attention("h", owned("h", TokenDomain::Token)),
+                        "h",
+                    )],
+                    transition: None,
+                }],
+                output_norm: exit(low_rank("head_out", false)),
+                readout: HeadReadout::full(VocabularyProjection::Target),
+                chain: HeadChain::Residual,
+            }],
+            history: HeadHistory::Own,
+            component: HeadComponent::Target,
+        };
+        // Under 2-stream hyper-connections (hidden = 4, conditioning_width = 8),
+        // `Projected::pre` must accept `hidden + conditioning_width = 12`, not `2 * hidden = 8`.
+        assert!(residual_head(8).validate(&model.decoder, 1).is_err());
+        assert!(residual_head(12).validate(&model.decoder, 1).is_ok());
+
+        // Overflow in `decoder.hidden * form.streams` is rejected cleanly instead of panicking.
+        let mut overflowing = model.decoder.clone();
+        overflowing.hidden = u64::MAX / 2;
+        overflowing.residual = ResidualForm::HyperConnections(HyperConnections {
+            streams: 4,
+            mixing: HyperConnectionMixing::LowRankGated { rank: 3 },
+        });
+        assert_eq!(
+            residual_head(12)
+                .validate(&overflowing, 1)
+                .unwrap_err()
+                .to_string(),
+            "draft head conditioning width overflows"
+        );
+    }
+
+    #[test]
+    fn parallel_attention_branches_validate_shared_sources_and_output_rotary() {
+        let parallel_branch = |sublayer: Sublayer| Branch {
+            input: sublayer.input,
+            op: sublayer.op,
+            output: BranchOutput::Plain,
+        };
+        let parallel = |branches: Vec<Branch>| Sublayer {
+            input: InputNorm::None,
+            op: Operator::Parallel(branches),
+            post_conv: None,
+            output: OutputForm::Residual,
+        };
+
+        // Valid: a parallel branch sharing an earlier top-level attention layer.
+        let earlier = SublayerIndex {
+            block: 0,
+            sublayer: 0,
+        };
+        let valid = definition(vec![
+            attention("a", owned("a", TokenDomain::Token)),
+            parallel(vec![
+                parallel_branch(attention("b0", shared(earlier))),
+                parallel_branch(attention("b1", owned("b1", TokenDomain::Token))),
+            ]),
+        ]);
+        assert!(valid.validate().is_ok());
+
+        // Invalid: a parallel branch with a backwards/non-existent shared source.
+        let bad_shared = definition(vec![parallel(vec![
+            parallel_branch(attention(
+                "b0",
+                shared(SublayerIndex {
+                    block: 1,
+                    sublayer: 0,
+                }),
+            )),
+            parallel_branch(attention("b1", owned("b1", TokenDomain::Token))),
+        ])]);
+        assert_eq!(
+            bad_shared.validate().unwrap_err().to_string(),
+            "shared attention history names no earlier attention sublayer"
+        );
+
+        // Invalid: a parallel branch using `OutputRotary::Inverse` over non-StoredKey values.
+        let mut inverse_branch = attention("b0", owned("b0", TokenDomain::Token));
+        if let Operator::Attention(layer) = &mut inverse_branch.op {
+            layer.rotary = Rotary::Table {
+                pairs: vec![RotaryPair {
+                    frequency: 1.0,
+                    amplitude: 1.0,
+                }],
+                layout: RotaryLayout::HALF_SPLIT_LEADING,
+                divisors: None,
+                output: OutputRotary::Inverse,
+            };
+        }
+        let bad_rotary = definition(vec![parallel(vec![
+            parallel_branch(inverse_branch),
+            parallel_branch(attention("b1", owned("b1", TokenDomain::Token))),
+        ])]);
+        assert_eq!(
+            bad_rotary.validate().unwrap_err().to_string(),
+            "an inverse output rotary over values other than the stored keys"
+        );
+    }
+
+    #[test]
+    fn block_attention_looped_inkling2_and_dspark_rnn_hidden_validate() {
+        const HIDDEN: u64 = 8;
+        const VOCAB: u64 = 16;
+        const UNPADDED: u64 = 14;
+        const HEADS: u64 = 2;
+        const KV_HEADS: u64 = 1;
+        const WIDTH: u64 = 4;
+        const D_REL: u64 = 2;
+        const EXTENT: u64 = 8;
+        const RANK: u64 = 4;
+
+        let cross_msg = |name: &str| {
+            Box::new(CrossPassMessage {
+                query: weight(&format!("{name}.q"), &[HIDDEN]),
+                controller: MessageController {
+                    rank: RANK,
+                    down: weight(&format!("{name}.down"), &[RANK, 2 * HIDDEN]),
+                    gain: weight(&format!("{name}.gain"), &[HIDDEN, RANK]),
+                    forget: weight(&format!("{name}.forget"), &[HIDDEN, RANK]),
+                },
+            })
+        };
+
+        let short_conv = |name: &str, channels: u64, dynamic: Option<u64>| CausalShortConv {
+            kernel_size: 4,
+            weight: weight(&format!("{name}.conv"), &[channels, 4]),
+            dynamic: dynamic.map(|heads| DynamicConvTap {
+                proj: weight(&format!("{name}.dyn"), &[heads * 4, HIDDEN]),
+                heads,
+            }),
+            residual_scale: if dynamic.is_some() {
+                1.0 / 3.0
+            } else {
+                1.0 / 5.0_f64.sqrt()
+            },
+        };
+
+        let make_attn = |name: &str,
+                         queries: BlockAttentionQueries,
+                         cross_pass: CrossPassInput,
+                         global: bool,
+                         commit: bool| Sublayer {
+            input: InputNorm::BlockAttention(BlockAttentionInput {
+                queries,
+                cross_pass,
+                norm: if global {
+                    BlockAttentionNorm::SplitQkv {
+                        query: rms(&format!("{name}.q_norm"), HIDDEN),
+                        key: rms(&format!("{name}.k_norm"), HIDDEN),
+                        value: rms(&format!("{name}.v_norm"), HIDDEN),
+                    }
+                } else {
+                    BlockAttentionNorm::Shared(rms(&format!("{name}.attn_norm"), HIDDEN))
+                },
+            }),
+            op: Operator::Attention(Box::new(Attention {
+                heads: HEADS,
+                kv_heads: KV_HEADS,
+                width: WIDTH,
+                query: QueryProjection::Full(weight(&format!("{name}.q"), &[HEADS * WIDTH, HIDDEN])),
+                query_keys: QueryKeys::Direct,
+                gate: AttentionGate::Separate {
+                    weight: weight(&format!("{name}.gate"), &[HEADS * WIDTH, HIDDEN]),
+                    function: GateFunction::Sigmoid,
+                    granularity: GateGranularity::Element,
+                },
+                query_norm: HeadNorm::L2Clip {
+                    threshold: 22.627417,
+                    epsilon: 1e-6,
+                    scale: Some(weight(&format!("{name}.q_clip"), &[HEADS, WIDTH])),
+                },
+                history: vec![HistorySource::visible(HistoryRows::Own(
+                    RowProducer::Projected(ProjectedRows {
+                        key: weight(&format!("{name}.k"), &[KV_HEADS * WIDTH, HIDDEN]),
+                        value: ValueSource::Projected(weight(
+                            &format!("{name}.v"),
+                            &[KV_HEADS * WIDTH, HIDDEN],
+                        )),
+                        key_conv: Some(short_conv(
+                            &format!("{name}.k_sconv"),
+                            KV_HEADS * WIDTH,
+                            global.then_some(KV_HEADS),
+                        )),
+                        value_conv: Some(short_conv(
+                            &format!("{name}.v_sconv"),
+                            KV_HEADS * WIDTH,
+                            global.then_some(KV_HEADS),
+                        )),
+                        key_norm: HeadNorm::L2Clip {
+                            threshold: 22.627417,
+                            epsilon: 1e-6,
+                            scale: None,
+                        },
+                        value_norm: ValueNorm::RmsUnweighted(UnweightedRms { epsilon: 1e-6 }),
+                        domain: if global {
+                            TokenDomain::Token
+                        } else {
+                            TokenDomain::Window { tokens: 8 }
+                        },
+                        rounding: RowRounding::None,
+                    }),
+                ))],
+                rotary: Rotary::None,
+                relative_bias: Some(RelativeBias {
+                    d_rel: D_REL,
+                    extent: EXTENT,
+                    query_proj: weight(&format!("{name}.r"), &[HEADS * D_REL, HIDDEN]),
+                    rel_clip: HeadNorm::L2Clip {
+                        threshold: 8.0,
+                        epsilon: 1e-6,
+                        scale: Some(weight(&format!("{name}.r_clip"), &[HEADS, D_REL])),
+                    },
+                    bias_proj: weight(&format!("{name}.rel_proj"), &[EXTENT, D_REL]),
+                }),
+                log_scale: global.then_some(LogScale {
+                    floor: 8192,
+                    alpha: 0.1,
+                }),
+                scale: 1.0 / (WIDTH as f64).sqrt(),
+                media_rows: MediaRowAttention::Causal,
+                sinks: AttentionSinks::Dynamic(weight(&format!("{name}.sink"), &[HEADS, HIDDEN])),
+                output: OutputProjection::Full(weight(
+                    &format!("{name}.o"),
+                    &[HIDDEN, HEADS * WIDTH],
+                )),
+            })),
+            post_conv: Some(short_conv(&format!("{name}.attn_sconv"), HIDDEN, None)),
+            output: if commit {
+                OutputForm::BlockCommit
+            } else {
+                OutputForm::Residual
+            },
+        };
+
+        let make_moe = |name: &str, cross_pass: CrossPassInput| Sublayer {
+            input: InputNorm::BlockAttention(BlockAttentionInput {
+                queries: BlockAttentionQueries::Single(weight(
+                    &format!("{name}.mlp_q"),
+                    &[HIDDEN],
+                )),
+                cross_pass,
+                norm: BlockAttentionNorm::Shared(rms(&format!("{name}.mlp_norm"), HIDDEN)),
+            }),
+            op: Operator::RoutedFfn(Box::new(RoutedFfn {
+                experts: 4,
+                selected: 2,
+                intermediate: 4,
+                router: Router {
+                    weight: weight(&format!("{name}.router"), &[4, HIDDEN]),
+                    input: RouterInput::Operator,
+                    score: ScoreFunction::Sigmoid,
+                    selection: ExpertSelection::TopK {
+                        bias: Some(weight(&format!("{name}.bias"), &[4])),
+                    },
+                    media_bias: None,
+                    normalization: RouteNormalization::SumPlusEpsilon(1e-20),
+                    scale: 8.0,
+                },
+                expert_up: FeedForwardUp::Gated {
+                    activation: ActivationFunction::Silu,
+                    limit: Some(GluLimit::softcap(4.0, 25.0).unwrap()),
+                    gate: weight(&format!("{name}.gate"), &[4, 4, HIDDEN]),
+                    up: weight(&format!("{name}.up"), &[4, 4, HIDDEN]),
+                },
+                expert_down: weight(&format!("{name}.down"), &[4, HIDDEN, 4]),
+                expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
+                latent: None,
+                shared: None,
+            })),
+            post_conv: Some(short_conv(&format!("{name}.mlp_sconv"), HIDDEN, None)),
+            output: OutputForm::Residual,
+        };
+
+        let mut model = ModelDefinition {
+            family: FamilyId("inkling2".into()),
+            artifact_identity: PackageIdentity {
+                target: ArtifactIdentity([0; 32]),
+                projector: None,
+            },
+            inputs: InputSemantics { coordinate_axes: 1 },
+            decoder: Decoder {
+                activation_dtype: ActivationDType::BF16,
+                hidden: HIDDEN,
+                vocabulary: VOCAB,
+                context_limit: 64,
+                residual: ResidualForm::BlockAttention {
+                    block_size: 2,
+                    normalize_values: true,
+                    norm_epsilon: 1e-6,
+                },
+                entry: EntryForm {
+                    embedding: weight("embed", &[VOCAB, HIDDEN]),
+                    scale: EmbeddingScale::Unit,
+                    norm: Some(EntryNorm::Rms {
+                        norm: rms("token_embd_norm", HIDDEN),
+                        text_only: true,
+                    }),
+                    per_layer: None,
+                },
+                blocks: vec![
+                    // Block 0: prelude local layer (Partial query, BlockCommit).
+                    Block {
+                        transition: None,
+                        sublayers: vec![
+                            make_attn("b0", BlockAttentionQueries::Partial, CrossPassInput::None, false, true),
+                            make_moe("b0", CrossPassInput::None),
+                        ],
+                    },
+                    // Block 1: core pass 0 (SnapshotPrelude, global SplitQkv).
+                    Block {
+                        transition: Some(BlockTransition::SnapshotPrelude),
+                        sublayers: vec![
+                            make_attn(
+                                "b1",
+                                BlockAttentionQueries::SplitQkv {
+                                    query: weight("b1.q_res", &[HIDDEN]),
+                                    key: weight("b1.k_res", &[HIDDEN]),
+                                    value: weight("b1.v_res", &[HIDDEN]),
+                                },
+                                CrossPassInput::None,
+                                true,
+                                false,
+                            ),
+                            make_moe("b1", CrossPassInput::None),
+                        ],
+                    },
+                    // Block 2: core pass 1 (ResetToPreludeAndBank, local Single + SplitQkv cross-pass).
+                    Block {
+                        transition: Some(BlockTransition::ResetToPreludeAndBank),
+                        sublayers: vec![
+                            make_attn(
+                                "b2",
+                                BlockAttentionQueries::Single(weight("b2.res", &[HIDDEN])),
+                                CrossPassInput::SplitQkv {
+                                    query: cross_msg("b2.xq"),
+                                    key: cross_msg("b2.xk"),
+                                    value: cross_msg("b2.xv"),
+                                },
+                                false,
+                                true,
+                            ),
+                            make_moe("b2", CrossPassInput::Single(cross_msg("b2.xmlp"))),
+                        ],
+                    },
+                ],
+                exit: ExitForm {
+                    norm: ExitNorm::BlockAttention {
+                        query: weight("out_q", &[HIDDEN]),
+                        norm: rms("out_norm", HIDDEN),
+                    },
+                    output: weight("lm_head", &[VOCAB, HIDDEN]),
+                    softcap: Some(30.0),
+                    unpadded_vocabulary: Some(UNPADDED),
+                },
+            },
+            head: None,
+            vision: None,
+            draft: None,
+        };
+        assert_eq!(model.decoder.active_vocabulary(), UNPADDED);
+        model.validate().unwrap();
+
+        // Attach an Inkling 2 DSpark (`rnn_hidden`) draft model.
+        let draft_attn = Sublayer {
+            input: InputNorm::Rms(rms("d0.attn_norm", HIDDEN)),
+            op: Operator::Attention(Box::new(Attention {
+                heads: HEADS,
+                kv_heads: KV_HEADS,
+                width: WIDTH,
+                query: QueryProjection::Full(weight("d0.q", &[HEADS * WIDTH, HIDDEN])),
+                query_keys: QueryKeys::Direct,
+                gate: AttentionGate::None,
+                query_norm: HeadNorm::Rms(rms("d0.qn", WIDTH)),
+                history: vec![HistorySource::visible(HistoryRows::Own(
+                    RowProducer::Projected(ProjectedRows {
+                        key: weight("d0.k", &[KV_HEADS * WIDTH, HIDDEN]),
+                        value: ValueSource::Projected(weight("d0.v", &[KV_HEADS * WIDTH, HIDDEN])),
+                        key_conv: None,
+                        value_conv: None,
+                        key_norm: HeadNorm::Rms(rms("d0.kn", WIDTH)),
+                        value_norm: ValueNorm::None,
+                        domain: TokenDomain::Token,
+                        rounding: RowRounding::None,
+                    }),
+                ))],
+                rotary: Rotary::None,
+                relative_bias: None,
+                log_scale: None,
+                scale: 1.0 / (WIDTH as f64).sqrt(),
+                media_rows: MediaRowAttention::Causal,
+                sinks: AttentionSinks::None,
+                output: OutputProjection::Full(weight("d0.o", &[HIDDEN, HEADS * WIDTH])),
+            })),
+            post_conv: None,
+            output: OutputForm::Residual,
+        };
+        model.draft = Some(DraftDefinition {
+            residual: ResidualForm::Single,
+            method: DraftMethod::DSpark {
+                markov: MarkovHead::RnnHidden(RnnMarkovHead {
+                    rank: RANK,
+                    embedding: weight("markov_w1", &[VOCAB, RANK]),
+                    rnn_proj: Affine {
+                        weight: weight("rnn_proj.w", &[3 * RANK, 2 * RANK + 2 * HIDDEN]),
+                        bias: weight("rnn_proj.b", &[3 * RANK]),
+                    },
+                    hidden_out: Affine {
+                        weight: weight("hidden_out.w", &[HIDDEN, RANK]),
+                        bias: weight("hidden_out.b", &[HIDDEN]),
+                    },
+                }),
+                confidence: None,
+            },
+            taps: vec![
+                TapPoint::Sublayer(SublayerIndex {
+                    block: 1,
+                    sublayer: 0,
+                }),
+                TapPoint::Exit,
+            ],
+            fusion: DraftFusion::SoftmaxMix {
+                weights: weight("fuse_weight", &[2, 2]), // 1 draft layer + 1 f_rnn, 2 taps
+                norms: vec![
+                    rms("d0.dflare_norm", HIDDEN),
+                    rms("rnn.dflare_norm", HIDDEN),
+                ],
+            },
+            embedding: DraftEmbedding::Target,
+            output: None,
+            embedding_scale: 1.0,
+            blocks: vec![Block {
+                sublayers: vec![draft_attn],
+                transition: None,
+            }],
+            block_attention: vec![BlockAttention::Bidirectional],
+            context_projections: Some(vec![DraftContextProjection {
+                key: weight("d0.k_ctx", &[KV_HEADS * WIDTH, HIDDEN]),
+                value: weight("d0.v_ctx", &[KV_HEADS * WIDTH, HIDDEN]),
+                key_norm: HeadNorm::Rms(rms("d0.k_norm_ctx", WIDTH)),
+            }]),
+            convolutions: None,
+            output_norm: rms("d.out_norm", HIDDEN),
+            logit_softcap: Some(30.0),
+            block_size: 4,
+            mask: DraftMask::Learned(weight("mask_embd", &[HIDDEN])),
+            layout: BlockLayout::AnchorFirst,
+        });
+        model.validate().unwrap();
+
+        // Reject ResetToPreludeAndBank before SnapshotPrelude.
+        let mut bad_transition = model.clone();
+        bad_transition.decoder.blocks[0].transition = Some(BlockTransition::ResetToPreludeAndBank);
+        assert_eq!(
+            bad_transition.validate().unwrap_err().to_string(),
+            "reset-to-prelude transition without an earlier prelude snapshot"
+        );
+
+        // Reject cross-pass input before bank is populated.
+        let mut bad_cross = model.clone();
+        bad_cross.decoder.blocks[2].transition = None;
+        assert_eq!(
+            bad_cross.validate().unwrap_err().to_string(),
+            "cross-pass message input without an earlier reset-to-prelude bank transition"
+        );
+
+        // Reject unpadded_vocabulary > vocabulary.
+        let mut bad_vocab = model.clone();
+        bad_vocab.decoder.exit.unpadded_vocabulary = Some(VOCAB + 1);
+        assert_eq!(
+            bad_vocab.validate().unwrap_err().to_string(),
+            "invalid unpadded vocabulary size"
+        );
+
+        // Reject SITU softcap with non-SiLU activation.
+        let mut bad_situ = model.clone();
+        if let Operator::RoutedFfn(routed) = &mut bad_situ.decoder.blocks[0].sublayers[1].op {
+            if let FeedForwardUp::Gated { activation, .. } = &mut routed.expert_up {
+                *activation = ActivationFunction::GeluTanh;
+            }
+        }
+        assert_eq!(
+            bad_situ.validate().unwrap_err().to_string(),
+            "softcapped gated expansion requires SiLU activation"
+        );
     }
 }

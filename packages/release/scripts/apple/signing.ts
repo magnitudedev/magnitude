@@ -52,16 +52,29 @@ export const verifyNotaryCredentials = Effect.gen(function* () {
   yield* appleCommand("/usr/bin/xcrun", "notarytool", "history", "--keychain-profile", "magnitude-release", "--keychain", keychain, "--output-format", "json")
 })
 
-export const signAppleCode = (file: string, identifier: string, profile: "native" | "bun" | "library" = "native") => Effect.gen(function* () {
+let codesignTail: Promise<void> = Promise.resolve()
+
+/** Serialize local `codesign` invocations so concurrent Apple build tracks never contend on Keychain / securityd. */
+export const withCodesignLock = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.scoped(Effect.gen(function* () {
+    let release!: () => void
+    const previous = codesignTail
+    codesignTail = new Promise<void>((resolve) => { release = resolve })
+    yield* Effect.addFinalizer(() => Effect.sync(release))
+    yield* Effect.promise(() => previous)
+    return yield* effect
+  }))
+
+export const signAppleCode = (file: string, identifier: string, profile: "native" | "bun" | "library" = "native") => withCodesignLock(Effect.gen(function* () {
   const signing = yield* appleSigning
   const keychain = yield* Config.string("APPLE_RELEASE_KEYCHAIN").pipe(Config.withDefault(""))
   yield* appleCommand("/usr/bin/codesign", "--force", "--sign", signing.identity, "--identifier", identifier,
     ...(keychain ? ["--keychain", keychain] : []),
     ...(signing.mode === "developer-id" ? ["--timestamp"] : ["--timestamp=none"]),
     ...(signing.mode === "developer-id" && profile !== "library" ? ["--options", "runtime"] : []),
-    ...(profile === "bun" ? ["--entitlements", resolve(import.meta.dir, "../../resources/macos/bun.entitlements.plist")] : []), file)
+    ...(profile === "bun" ? ["--entitlements", resolve(import.meta.dirname, "../../resources/macos/bun.entitlements.plist")] : []), file)
   yield* appleCommand("/usr/bin/codesign", "--verify", "--strict", file)
-})
+}))
 
 const submissionId = (text: string) => Option.fromNullable(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(text)?.[0])
 

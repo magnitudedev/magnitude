@@ -12,7 +12,7 @@ set -euo pipefail
 test "$#" -ge 1 && test "$#" -le 2 || { echo 'Usage: test-docker.sh IMAGE [VERSION]' >&2; exit 2; }
 image=$1
 version=${2:-}
-model=minicpm5-1b:gguf:q4
+model=lfm3-1.7b:gguf:q4-qat
 name="magnitude-smoke-$$"
 volume="$name-data"
 key="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -62,7 +62,7 @@ log "Healthy"
 status=$(docker exec "$name" magnitude status) || fail 'magnitude status failed'
 grep -Eq 'Runtime[[:space:]]+Ready' <<<"$status" || fail "status is not Ready: $status"
 test "$(docker exec "$name" id -u)" = 1000 || fail 'the service does not run as uid 1000'
-test "$(docker exec "$name" cat /usr/lib/magnitude-desktop/resources/update-package.json)" = '{"format":"docker"}' \
+test "$(docker exec "$name" cat /opt/magnitude/cli/current/update-package.json)" = '{"format":"docker"}' \
   || fail 'update-package.json is not the docker format'
 if test -n "$version"; then
   installed=$(docker exec "$name" magnitude --version | tr -d '[:space:]')
@@ -79,18 +79,21 @@ test "$(code -H 'Host: magnitude:10100' -H "Authorization: Bearer $key" "$origin
   || fail 'a service name with the key is not 200'
 log "Key and Host checks passed"
 
-docker exec "$name" magnitude catalog pull "$model" || fail "catalog pull $model failed"
+docker exec "$name" magnitude models pull "$model" || fail "models pull $model failed"
+canonical=''
 for ((i = 0; ; i++)); do
-  curl --silent --fail --max-time 30 -H "Authorization: Bearer $key" "$origin/inference/v1/models" | grep -q "\"$model\"" && break
+  canonical=$(curl --silent --fail --max-time 30 -H "Authorization: Bearer $key" "$origin/inference/v1/models" \
+    | grep -oE '"id":"hf:LiquidAI/LFM3-1\.7B-GGUF/[^"]+"' | head -n 1 | sed 's/^"id":"//;s/"$//' || true)
+  test -n "$canonical" && break
   test "$i" -lt 360 || fail "$model was not installed within 30 minutes"
-  if ((i % 12 == 0)); then docker exec "$name" magnitude models status "$model" 2>&1 | head -n 5 | sed 's/^/  /' || true; fi
+  if ((i % 12 == 0)); then docker exec "$name" magnitude models show "$model" 2>&1 | head -n 5 | sed 's/^/  /' || true; fi
   sleep 5
 done
-log "Downloaded $model"
+log "Downloaded $model ($canonical)"
 
 response=$(curl --silent --show-error --fail --max-time 900 \
   -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
-  -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word ready.\"}],\"max_tokens\":32,\"reasoning_effort\":\"none\"}" \
+  -d "{\"model\":\"$canonical\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word ready.\"}],\"max_tokens\":4,\"reasoning_effort\":\"none\"}" \
   "$origin/inference/v1/chat/completions") || fail 'chat completion failed'
 grep -Eq '"completion_tokens":[1-9]' <<<"$response" || fail "chat completion produced no tokens: $response"
 log "Chat completion answered"

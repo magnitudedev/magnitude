@@ -16,7 +16,7 @@ pub enum Target {
     },
     #[cfg(target_os = "macos")]
     Metal {
-        language: seismic_metal::facts::LanguageVersion,
+        language: seismic_metal::device_info::LanguageVersion,
     },
 }
 
@@ -96,11 +96,7 @@ fn formed(target: Target, program: &ProgramSource) -> Result<(), NativeCompilati
     match target {
         Target::Vulkan(facts) => {
             for entry in &program.entries {
-                seismic_vulkan::formation::compile(
-                    &program.text,
-                    &entry.symbol,
-                    facts.environment(),
-                )?;
+                seismic_vulkan::formation::form(&program.text, entry, facts.environment())?;
             }
             Ok(())
         }
@@ -123,11 +119,8 @@ fn asserted(error: &NativeCompilationError) -> bool {
     text.contains("static assertion failed") || text.contains("static_assert failed")
 }
 
+/// The first line of `error` as it reads, whole: what failed, whatever its
+/// wording.
 fn compilation_message(error: &NativeCompilationError) -> String {
-    let text = format!("{error:?}");
-    text.lines()
-        .filter(|line| line.contains("ERROR") || line.contains("error"))
-        .take(4)
-        .collect::<Vec<_>>()
-        .join(" | ")
+    error.to_string().lines().next().unwrap_or_default().to_owned()
 }

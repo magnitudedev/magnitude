@@ -4,7 +4,8 @@
 //! with its own components, placement geometry (pages, slabs and span limit),
 //! free space and per-row references.
 
-use crate::{ComponentDescriptor, Error, HistoryGeometry, LayerRef, LayoutError, history_geometry};
+use crate::{ComponentDescriptor, Error, HistoryGeometry, HistoryPages, LayerRef, LayoutError, history_pages};
+use seismic::{Element, SlabRegion};
 use std::collections::BTreeSet;
 
 /// A stored history domain of one store: its index among the store's stored
@@ -60,7 +61,19 @@ impl HistoryDomainKind {
     /// one per row, or for Block one per block it completes.
     pub fn advance_rows(self, position: usize, count: usize) -> usize {
         match self {
-            Self::Block { rate } => (position + count) / rate - position / rate,
+            Self::Block { rate } => {
+                count / rate + usize::from(position % rate >= rate - count % rate)
+            }
+            Self::Token | Self::Window { .. } | Self::Shared { .. } => count,
+        }
+    }
+
+    /// The most rows an advance of `count` rows adds to the domain from any
+    /// position ([`Self::advance_rows`] at its worst position): one per row,
+    /// or for Block every block the rows can complete, `ceil(count / rate)`.
+    pub fn most_advance_rows(self, count: usize) -> usize {
+        match self {
+            Self::Block { rate } => count.div_ceil(rate),
             Self::Token | Self::Window { .. } | Self::Shared { .. } => count,
         }
     }
@@ -138,23 +151,179 @@ impl HistoryDomainLayout {
         })
     }
 
+    /// The pages of this stored domain among a store's `domains` (see
+    /// [`history_pages`]): its histories hold at most its row limit, and
+    /// Shared layers reading it also see one advance's appended rows.
+    pub fn pages(
+        &self,
+        domains: &[HistoryDomainLayout],
+        context: usize,
+        max_advance: usize,
+    ) -> Result<HistoryPages, Error> {
+        Ok(history_pages(
+            self.kind().row_limit(context, max_advance)?,
+            prepared_appended_rows(self.kind(), self.components(), domains, max_advance),
+        ))
+    }
+
     /// The placement geometry of this stored domain among a store's
-    /// `domains` (see [`history_geometry`]): its histories hold at most its
-    /// row limit, and Shared layers reading it also see one advance's
-    /// appended rows.
+    /// `domains` in a store of `granule`-byte granules: its pages
+    /// ([`Self::pages`]) in slabs of as many as fit a granule
+    /// ([`HistoryPages::in_granule`]).
     pub fn geometry(
         &self,
         domains: &[HistoryDomainLayout],
         context: usize,
         max_advance: usize,
+        granule: u64,
     ) -> Result<HistoryGeometry, Error> {
-        history_geometry(
-            self.row_bytes()?,
-            self.kind().row_limit(context, max_advance)?,
-            prepared_appended_rows(self.kind(), self.components(), domains, max_advance),
-        )
-        .map_err(Error::Request)
+        self.pages(domains, context, max_advance)?
+            .in_granule(self.row_bytes()?, granule)
+            .map_err(Error::Request)
     }
+}
+
+/// The slab regions of a stored domain's `components`: one per plane, the
+/// layout the store's slabs of the domain take.
+pub fn slab_regions(components: &[ComponentDescriptor]) -> Vec<SlabRegion> {
+    components
+        .iter()
+        .flat_map(ComponentDescriptor::planes)
+        .map(|plane| SlabRegion {
+            element: Element::dense(plane.dtype),
+            row_shape: plane.row_extents.iter().map(|&size| size as u64).collect(),
+        })
+        .collect()
+}
+
+/// The state `sequences` histories of `depth` rows each take in a store of
+/// `domains` at `context` tokens and advances of at most `max_advance` rows,
+/// backed in `granule`-byte granules, a slab each: the page rule, the one
+/// place state bytes come from. The load, the assessment, the planner and
+/// the runtime ledger all size state here, a request's reservation
+/// included, so what is reserved is what the store backs.
+///
+/// One history takes, in each stored domain, the whole pages its rows take
+/// (`page_demand_rows` at the domain's pages, [`HistoryDomainLayout::pages`])
+/// at its row's bytes, summed. Counted
+/// from a page boundary, this is also the most a submission batch of
+/// `depth` rows newly takes: a batch straddling a page boundary at `offset`
+/// rows into its last page fills `page_rows - offset` rows in place first,
+/// so its new pages, `ceil((depth - (page_rows - offset)) / page_rows)`,
+/// are never more than at offset 0's `ceil(depth / page_rows)`. A Block
+/// domain's rows are at their most blocks
+/// ([`HistoryDomainKind::most_advance_rows`]) at a boundary too. A Window
+/// domain's pages are capped at what its history ever occupies
+/// ([`crate::layout::window_pages`] of its row limit), since it releases the
+/// rows before its window as it slides. Each stored domain grows in whole
+/// slabs of its own geometry ([`HistoryDomainLayout::geometry`]), so the
+/// domain's pages for every sequence are rounded to its slabs before the
+/// domains are summed. A store backs pages, not positions: a slab is added
+/// only for pages its backed slabs' free pages lack (`HistoryDomain::admission`),
+/// so a window sliding across a slab boundary takes no slab its pages do
+/// not. No recurrent state is counted: a sequence's bank is its own,
+/// whatever its rows (`recurrent_bank_bytes`).
+pub fn state_bytes(
+    domains: &[HistoryDomainLayout],
+    context: usize,
+    max_advance: usize,
+    granule: u64,
+    sequences: u64,
+    depth: u64,
+) -> Result<u64, Error> {
+    let overflow = || Error::from(LayoutError::ArithmeticOverflow("state bytes"));
+    let rows = usize::try_from(depth).map_err(|_| overflow())?;
+    domains
+        .iter()
+        .filter(|domain| !domain.components().is_empty())
+        .try_fold(0u64, |total, domain| {
+            let page_rows = domain.pages(domains, context, max_advance)?.page_rows;
+            let kind = domain.kind();
+            let taken = crate::layout::page_demand_rows(page_rows, 0, kind.most_advance_rows(rows))
+                .ok_or_else(overflow)?;
+            let taken = window_reservation_rows(kind, page_rows, context, max_advance)?
+                .map_or(taken, |cap| taken.min(cap));
+            let taken = u64::try_from(taken).ok().and_then(|taken| taken.checked_mul(sequences)).ok_or_else(overflow)?;
+            let slab_rows = domain.geometry(domains, context, max_advance, granule)?.slab_rows;
+            let slab_rows = u64::try_from(slab_rows).map_err(|_| overflow())?;
+            let bytes = taken.div_ceil(slab_rows).checked_mul(granule);
+            bytes.and_then(|bytes| total.checked_add(bytes)).ok_or_else(overflow)
+        })
+}
+
+/// The page-rounded bound used to price and back a window reservation.
+/// Launch provisioning still accounts for all simultaneously tentative rows.
+pub(crate) fn window_reservation_rows(
+    kind: HistoryDomainKind,
+    page_rows: usize,
+    context: usize,
+    max_advance: usize,
+) -> Result<Option<usize>, Error> {
+    if !matches!(kind, HistoryDomainKind::Window { .. }) {
+        return Ok(None);
+    }
+    let limit = kind.row_limit(context, max_advance)?;
+    let rows = crate::layout::window_pages(page_rows, limit)
+        .checked_mul(page_rows)
+        .ok_or(LayoutError::ArithmeticOverflow("window reservation rows"))?;
+    Ok(Some(rows))
+}
+
+/// Incremental slab bytes demanded by a single sequence running a prompt chain
+/// of `places` launches (each up to `max_advance` rows) in `Window` domains
+/// beyond what [`state_bytes`] already prices for a 1-launch advance
+/// (`window_reservation_rows`).
+///
+/// Chaining `places` launches in one `OwnedChainAdvance` holds up to
+/// `min(places * max_advance, context)` tentative rows simultaneously before
+/// the window slides at chain commit. For `places <= 1` or stores without
+/// `Window` domains, this is `0`.
+pub fn chained_window_state_bytes(
+    domains: &[HistoryDomainLayout],
+    context: usize,
+    max_advance: usize,
+    granule: u64,
+    places: usize,
+) -> Result<u64, Error> {
+    if places <= 1 {
+        return Ok(0);
+    }
+    let overflow = || Error::from(LayoutError::ArithmeticOverflow("chained window state bytes"));
+    let chain_rows = places
+        .checked_mul(max_advance)
+        .unwrap_or(context)
+        .min(context);
+    domains
+        .iter()
+        .filter(|domain| !domain.components().is_empty())
+        .try_fold(0u64, |total, domain| {
+            let kind = domain.kind();
+            let HistoryDomainKind::Window { rows: window } = kind else {
+                return Ok(total);
+            };
+            let page_rows = domain.pages(domains, context, max_advance)?.page_rows;
+            let base_rows =
+                window_reservation_rows(kind, page_rows, context, max_advance)?.unwrap_or(0);
+            let chained_limit = window
+                .checked_add(chain_rows)
+                .ok_or_else(overflow)?
+                .min(context);
+            let chained_rows = crate::layout::window_pages(page_rows, chained_limit)
+                .checked_mul(page_rows)
+                .ok_or_else(overflow)?;
+            let slab_rows = domain
+                .geometry(domains, context, max_advance, granule)?
+                .slab_rows;
+            let base_slabs =
+                u64::try_from(base_rows.div_ceil(slab_rows)).map_err(|_| overflow())?;
+            let chained_slabs =
+                u64::try_from(chained_rows.div_ceil(slab_rows)).map_err(|_| overflow())?;
+            let extra = chained_slabs
+                .saturating_sub(base_slabs)
+                .checked_mul(granule)
+                .ok_or_else(overflow)?;
+            total.checked_add(extra).ok_or_else(overflow)
+        })
 }
 
 /// Whether a domain of `kind` holding `components` holds produced rows:
@@ -190,7 +359,30 @@ fn prepared_appended_rows(
             .any(|component| component.layer == *source),
         _ => false,
     });
+    // Selected-read (indexed) domains read their launch's earlier rows as
+    // stored history (`cached_causal_domain`), because their indexer selects
+    // among stored rows and each row reads only itself fresh.
+    let indexed = components.iter().any(|component| {
+        let keys = match component.layer {
+            LayerRef::Target(block) => LayerRef::IndexKeys { block, part: 0 },
+            LayerRef::Head(block) => LayerRef::HeadIndexKeys { block, part: 0 },
+            _ => return false,
+        };
+        domains.iter().any(|domain| {
+            domain
+                .components()
+                .iter()
+                .any(|c| !c.attended() && c.layer == keys)
+        })
+    });
+    // A draft head's chained launches read all earlier rows of their advance
+    // as stored history (`SlotAppends::every_domain`).
+    let head = components
+        .iter()
+        .any(|component| matches!(component.layer, LayerRef::Head(_)));
     if read
+        || indexed
+        || head
         || components
             .iter()
             .any(ComponentDescriptor::causal_rows_use_cache)
@@ -215,7 +407,7 @@ pub(crate) struct StoredDomain {
     pub kind: HistoryDomainKind,
     pub components: Vec<ComponentDescriptor>,
     pub row_bytes: u64,
-    pub geometry: HistoryGeometry,
+    pub pages: HistoryPages,
     pub logical_rows: usize,
 }
 
@@ -311,6 +503,7 @@ impl HistoryReads {
 /// and reserve at least their row limit; every Shared layer is distinct and
 /// reads a stored layer. Returns the stored domains in plan order and the
 /// Shared layers with their sources.
+#[allow(clippy::type_complexity)]
 pub(crate) fn validate_domains(
     plans: Vec<HistoryDomainPlan>,
     context: usize,
@@ -325,7 +518,7 @@ pub(crate) fn validate_domains(
         .iter()
         .map(|plan| plan.layout.clone())
         .collect::<Vec<_>>();
-    for plan in plans {
+    for (plan, layout) in plans.into_iter().zip(&layouts) {
         let kind = plan.layout.kind();
         match plan.layout {
             HistoryDomainLayout::Shared {
@@ -362,7 +555,7 @@ pub(crate) fn validate_domains(
                     // A Block domain's attended rows are pooled sources'.
                     HistoryDomainKind::Block { .. } => attended
                         .clone()
-                        .any(|component| !matches!(component.layer, LayerRef::Pooled { .. })),
+                        .any(|component| !component.layer.is_pooled()),
                     _ => produced && attended.clone().next().is_some(),
                 };
                 if mixed
@@ -383,27 +576,15 @@ pub(crate) fn validate_domains(
                         plan.logical_rows
                     )));
                 }
-                let mut row_bytes = 0u64;
                 for component in &components {
                     if !layers.insert((component.layer, matches!(kind, HistoryDomainKind::Block { .. }))) {
                         return Err(LayoutError::DuplicateLayer(component.layer).into());
                     }
-                    for plane in component.planes() {
-                        let bytes = u64::try_from(plane.row_bytes)
-                            .map_err(|_| LayoutError::ArithmeticOverflow("plane row bytes"))?;
-                        row_bytes = row_bytes
-                            .checked_add(bytes)
-                            .ok_or(LayoutError::ArithmeticOverflow("history row bytes"))?;
-                    }
                 }
-                let geometry = history_geometry(
-                    row_bytes,
-                    row_limit,
-                    prepared_appended_rows(kind, &components, &layouts, max_advance),
-                )
-                .map_err(Error::Request)?;
+                let row_bytes = layout.row_bytes()?;
+                let pages = layout.pages(&layouts, context, max_advance)?;
                 // Every plane's capacity is at most the domain's total.
-                let logical_rows = geometry
+                let logical_rows = pages
                     .reserved_rows(plan.logical_rows)
                     .filter(|&rows| row_bytes.checked_mul(rows as u64).is_some())
                     .ok_or(LayoutError::ArithmeticOverflow("total history capacity"))?;
@@ -411,7 +592,7 @@ pub(crate) fn validate_domains(
                     kind,
                     components,
                     row_bytes,
-                    geometry,
+                    pages,
                     logical_rows,
                 });
             }
@@ -444,4 +625,32 @@ pub(crate) fn validate_domains(
         }
     }
     Ok((stored, bindings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HistoryDomainKind;
+
+    #[test]
+    fn block_advance_rows_does_not_overflow_near_usize_max() {
+        assert_eq!(HistoryDomainKind::Block { rate: 4 }.advance_rows(3, 1), 1);
+        assert_eq!(HistoryDomainKind::Block { rate: 4 }.advance_rows(2, 1), 0);
+        assert_eq!(HistoryDomainKind::Block { rate: 4 }.advance_rows(3, 5), 2);
+        assert_eq!(
+            HistoryDomainKind::Block { rate: 4 }.advance_rows(usize::MAX - 1, usize::MAX),
+            usize::MAX / 4 + 1
+        );
+        assert_eq!(
+            HistoryDomainKind::Block { rate: 1 }.advance_rows(usize::MAX, usize::MAX),
+            usize::MAX
+        );
+        assert_eq!(
+            HistoryDomainKind::Block { rate: usize::MAX }.advance_rows(usize::MAX - 1, 1),
+            1
+        );
+        assert_eq!(
+            HistoryDomainKind::Block { rate: usize::MAX }.advance_rows(usize::MAX - 1, usize::MAX),
+            1
+        );
+    }
 }

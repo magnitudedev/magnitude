@@ -1,21 +1,55 @@
 import { Option } from "effect"
 import type * as InferenceSchema from "@magnitudedev/icn-protocol/schemas"
-import type {
-  ModelInstanceAllocation,
-  ModelLoadDevice,
-  ModelLoadPlan,
-  ModelResidency,
-} from "@magnitudedev/acn-protocol"
 import {
   LocalInferenceDeviceIdSchema,
   LocalInferenceMemoryDomainIdSchema,
+  type GpuInterconnect,
+  type LocalModelPlacement,
+  type MemoryShortage,
+  type ModelInstanceAllocation,
+  type ModelLoadDevice,
+  type ModelLoadPlan,
+  type ModelMeshPlacement,
+  type ModelResidency,
   type ModelStreamingStatus,
   type StreamingResize,
 } from "./schemas/model-state"
 
+export const projectInferenceInterconnect = (
+  interconnect: InferenceSchema.HardwareInterconnect,
+): GpuInterconnect => interconnect === "nv_link" ? "nvlink" : interconnect
+
+export const projectInferenceMeshPlacement = (
+  mesh: InferenceSchema.ModelMeshPlacement,
+): ModelMeshPlacement => {
+  const interconnect = Option.map(mesh.interconnect ?? Option.none(), projectInferenceInterconnect)
+  const singleGpuReason = Option.flatMap(mesh.singleGpuReason ?? Option.none(), (value) => value.trim().length > 0 ? Option.some(value) : Option.none())
+  return {
+    gpuCount: Math.max(1, mesh.gpuCount),
+    devices: Option.getOrElse(mesh.devices ?? Option.none(), () => []).map((id) => LocalInferenceDeviceIdSchema.make(id)),
+    splitPercents: Option.getOrElse(mesh.splitPercents ?? Option.none(), () => []),
+    gpuSplitBytes: Option.getOrElse(mesh.gpuSplitBytes ?? Option.none(), () => []),
+    ...(Option.isSome(interconnect) ? { interconnect: interconnect.value } : {}),
+    ...(Option.isSome(singleGpuReason) ? { singleGpuReason: singleGpuReason.value } : {}),
+  }
+}
+
+export const projectInferencePlacement = (
+  placement: InferenceSchema.ModelPlacement,
+): LocalModelPlacement => {
+  const mesh = Option.map(placement.mesh ?? Option.none(), projectInferenceMeshPlacement)
+  return {
+    deviceBytes: placement.deviceBytes,
+    hostBytes: placement.hostBytes,
+    diskBytes: placement.diskBytes,
+    lookupDiskBytes: placement.lookupDiskBytes,
+    ...(Option.isSome(mesh) ? { mesh: mesh.value } : {}),
+  }
+}
+
 const projectInferenceResize = (resize: InferenceSchema.StreamingResize): StreamingResize =>
   resize._tag === "Shrank"
-    ? { _tag: "Shrank", cause: resize.cause, to: resize.to, by: resize.by, atUnixMs: resize.atUnixMs }
+    ? { _tag: "Shrank", to: resize.to, by: resize.by, atUnixMs: resize.atUnixMs }
     : { _tag: "Grew", from: resize.from, by: resize.by, atUnixMs: resize.atUnixMs }
 
 const projectInferenceStreaming = (
@@ -71,11 +105,25 @@ export const projectInferenceLoadDevice = (
 
 export const projectInferenceLoadPlan = (
   plan: InferenceSchema.ModelLoadPlan,
-): ModelLoadPlan => ({
-  contextWindowTokens: plan.contextWindowTokens,
-  requiredMemoryBytes: plan.requiredMemoryBytes,
-  device: projectInferenceLoadDevice(plan.device),
-})
+): ModelLoadPlan => {
+  const devices = Option.getOrElse(plan.devices ?? Option.none(), () => []).map(projectInferenceLoadDevice)
+  return {
+    contextWindowTokens: plan.contextWindowTokens,
+    requiredMemoryBytes: plan.requiredMemoryBytes,
+    device: projectInferenceLoadDevice(plan.device),
+    ...(devices.length > 0 ? { devices } : {}),
+  }
+}
+
+const projectMemoryShortage = (shortage: InferenceSchema.MemoryShortage): MemoryShortage => {
+  const domain = Option.getOrUndefined(shortage.domain ?? Option.none())
+  return {
+    _tag: "Blocked",
+    requiredBytes: shortage.requiredBytes,
+    availableBytes: shortage.availableBytes,
+    ...(domain !== undefined ? { domain } : {}),
+  }
+}
 
 export const projectInferenceResidency = (
   instance: InferenceSchema.ModelInstance,
@@ -87,10 +135,16 @@ export const projectInferenceResidency = (
       fraction: instance.lifecycle.fraction,
       plannedAllocation: Option.map(instance.lifecycle.plannedAllocation, projectInferenceLoadPlan),
     }
-    case "Ready": return {
-      _tag: "Ready",
-      allocation: projectInferenceAllocation(instance.lifecycle.allocation),
-      device: projectInferenceLoadDevice(instance.lifecycle.device),
+    case "Ready": {
+      const devices = Option.getOrElse(instance.lifecycle.devices ?? Option.none(), () => []).map(projectInferenceLoadDevice)
+      const mesh = Option.map(instance.lifecycle.mesh ?? Option.none(), projectInferenceMeshPlacement)
+      return {
+        _tag: "Ready",
+        allocation: projectInferenceAllocation(instance.lifecycle.allocation),
+        device: projectInferenceLoadDevice(instance.lifecycle.device),
+        ...(devices.length > 0 ? { devices } : {}),
+        ...(Option.isSome(mesh) ? { mesh: mesh.value } : {}),
+      }
     }
     case "Stopping": return {
       _tag: "Stopping",
@@ -103,7 +157,13 @@ export const projectInferenceResidency = (
     case "Failed": return {
       _tag: "Failed",
       failure: instance.lifecycle.failure._tag === "MemoryShortage"
-        ? { ...instance.lifecycle.failure, code: "memory_shortage" }
+        ? {
+            _tag: "MemoryShortage",
+            code: "memory_shortage",
+            message: instance.lifecycle.failure.message,
+            retryable: instance.lifecycle.failure.retryable,
+            shortage: projectMemoryShortage(instance.lifecycle.failure.shortage),
+          }
         : {
             code: instance.lifecycle.failure.code,
             message: instance.lifecycle.failure.message,

@@ -3,25 +3,25 @@ title: "Network access"
 description: "Connect to Magnitude over your network or an SSH tunnel."
 ---
 
-By default the API is available only on the computer running Magnitude. Network access makes it available to other devices for inference, and lets you open the Magnitude app in a browser on another device.
+By default the API is available only on the computer running Magnitude. Network access makes the inference API available to other devices on your network. By default the Magnitude web interface stays local to the computer running Magnitude (or reachable through an [SSH tunnel](#ssh-tunnel)); you can opt in to serving it remotely with **Remote web interface** (`network.remoteApp`), signed in with your network API key. In [Docker](/installation/docker), the container always serves the browser app with the container's network key.
 
-For a complete server setup, see [Remote server](/remote-server).
+To set up a dedicated machine that serves other computers, install the [CLI only](/installation/cli-only) on it.
 
 ## Enable network access
 
-### Desktop Settings
+### In the app
 
-1. Open **Settings → Network access** and turn it on.
+1. Open **Settings → Network** and turn on **Network access**.
 2. Choose an **Address**. **All interfaces** serves every network this computer is on. Choosing one address serves only that network.
 3. Copy the **API key**. Other devices send it with every request.
-4. Copy the **Reachable at** URL.
-5. Restart Magnitude when the **Restart required** notice appears.
+4. Restart Magnitude when the **Restart to apply your changes** notice appears.
+5. Copy the **Reachable at** URL, which appears once Magnitude serves the network.
 
 The first time the service listens on a network, macOS or Windows may ask whether to allow incoming connections. Allow them.
 
 ### Configuration file
 
-Without Desktop, add a `network` object to `~/.magnitude/config.json` (`%USERPROFILE%\.magnitude\config.json` on Windows) with a long, randomly generated key, then restart Magnitude:
+Or add a `network` object to `~/.magnitude/config.json` (`%USERPROFILE%\.magnitude\config.json` on Windows) with a long, randomly generated key, then restart Magnitude:
 
 ```json
 {
@@ -32,7 +32,7 @@ Without Desktop, add a `network` object to `~/.magnitude/config.json` (`%USERPRO
 }
 ```
 
-A server set up with `magnitude server setup` turns this on itself; see [Remote server](/remote-server). All fields are documented in [Configuration file](/reference/configuration-file).
+All fields are documented in [Configuration file](/reference/configuration-file).
 
 ## Choose an address
 
@@ -45,14 +45,22 @@ Select that address in Settings or use it as `network.bind`. Use `http://ADDRESS
 
 ## Open the app from another device
 
-With network access on, open `http://ADDRESS:10100` in a browser on the other device, using the same address as the base URL. Sign in with the **API key**. The app works as it does on the server: download and load models, watch usage, and change Settings. In a browser, **Connections** doesn't change any computer's agents itself: each agent has **Copy setup prompt**, which you paste into that agent, or any coding agent, on the computer you're using.
+By default on a computer running Magnitude directly, network access exposes only the inference endpoints (`/inference/v1` and `/inference/anthropic`), not the browser app or application control. You can either use an [SSH tunnel](#ssh-tunnel), or opt in to serving the web interface over the network:
 
-- A browser stays signed in until it goes 30 days unused. **Settings → This browser → Sign out** ends it sooner.
-- Browsers stay signed in when Magnitude restarts or updates. Changes to network settings apply when Magnitude restarts, so a regenerated key takes effect then and signs every browser out.
-- Turning network access off, regenerating the key, changing the address, or restarting from that browser asks first, because it disconnects the browser.
+1. In **Settings → Network** (with **Network access** on), turn on **Remote web interface** — or set `"remoteApp": true` under `network` in `config.json`.
+2. Bind **Address** to a private network interface such as your Tailscale IP (`100.x.y.z`) rather than **All interfaces**.
+3. Restart Magnitude, then open `http://ADDRESS:10100` (or your Tailscale MagicDNS name `http://HOST.ts.net:10100`) in a browser and sign in with your **API key**.
+
+In [Docker](/installation/docker), the browser app is always enabled on `:10100` with the container's **network key**.
+
+Anyone with the network API key can sign in to the remote web interface to download and load models, chat, watch usage, and copy agent setup prompts. Host-level controls (network access settings, automatic updates, launch at login, and GPU selection) remain restricted to the machine running Magnitude.
+
+- Remote web sign-in always requires `network.apiKey`, even if `network.requireApiKey` is `false` for inference.
+- A signed-in browser stays signed in until it goes 30 days unused. **Settings → About → Sign out** ends it sooner.
+- Browsers stay signed in when Magnitude restarts, and sign out if `network.apiKey` (or `MAGNITUDE_NETWORK_KEY`) changes.
 - After five wrong keys, each further attempt waits longer, up to one minute.
 
-The connection is plain HTTP. Use it on a network you trust or a private network such as Tailscale, or put an HTTPS reverse proxy in front of Magnitude and add its name to [`network.allowedHosts`](#custom-hostnames).
+The connection is plain HTTP. Use it on a network you trust or a private network such as Tailscale, or put an HTTPS reverse proxy (such as Tailscale Serve) in front of Magnitude and add its name to [`network.allowedHosts`](#custom-hostnames) if it is not a `.ts.net` name.
 
 ## SSH tunnel
 
@@ -80,7 +88,7 @@ See [Windows and WSL](/api/windows-wsl) for mirrored and NAT networking.
 
 Use the server URL as the base URL and its API key as the key. For an app that is not a supported agent, the settings are the same as in [Other agents](/integrations/other-agents) with the network address in place of `127.0.0.1`.
 
-**Connections** cannot configure a supported agent on another device, so write its configuration yourself. Each agent page shows the exact block under **Configuration**. Replace `ADDRESS` with the server address, `API_KEY` with the API key, and `MODEL_ID` with the model's exact ID; take the context window and output limit from the model's **Details**.
+To configure a supported agent on another device, use **Copy setup prompt** in **Connections** from a browser on that device, or write its configuration yourself. Each agent page shows the block under **Configuration**. Replace `ADDRESS` with the server address, `API_KEY` with the API key, and `MODEL_ID` with the model's exact ID; take the context window from `magnitude models show MODEL_ID`.
 
 - [Pi](/integrations/pi#configuration)
 - [OpenCode](/integrations/opencode#configuration)

@@ -1,5 +1,5 @@
-//! One-shot native weight import. The mapped or staged source and resident
-//! destination are already allocated from the admitted plan before submit.
+//! One-shot native weight import. The staged source and resident destination
+//! are already allocated from the admitted plan before submit.
 
 use super::{ImportProgram, ReadySubmission};
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
     ValidatedImportLaunch, WeightStorageIdentity, native::AttestedImport,
 };
 use magnitude_kernels::{import_dense, packing_bound, repack_weight};
-use seismic_io::{CachePolicy, Reader, Want};
+use seismic_io::Want;
 use seismic::{NativeKernel, NativeTensorBatch, Tensor};
 
 pub struct NativeImportProgram {
@@ -36,9 +36,7 @@ impl NativeImportProgram {
                     detail: "launch destination differs from the attested weight slot".into(),
                 }));
             }
-            if let Some(upload) = workspace.staged_mut() {
-                fill_staged_source(core.source().stored(), core.plan(), upload, CachePolicy::Cached)?;
-            }
+            fill_staged_source(core.source().stored(), core.plan(), workspace.upload_mut())?;
             let (resident, bound) = destination.parts_mut();
             enqueue_into(&self.handle, batch, workspace.source(), resident, bound)
         })();
@@ -54,6 +52,7 @@ impl ImportProgram for NativeImportProgram {
 
     fn submit(
         &mut self,
+        charges: &seismic::Charges,
         mut launch: ValidatedImportLaunch,
     ) -> Result<Self::Submission, (SubmitError, ValidatedImportLaunch)> {
         let result = (|| -> Result<(), SubmitError> {
@@ -64,11 +63,9 @@ impl ImportProgram for NativeImportProgram {
                     detail: "launch destination differs from the attested weight slot".into(),
                 }));
             }
-            if let Some(upload) = workspace.staged_mut() {
-                fill_staged_source(core.source().stored(), core.plan(), upload, CachePolicy::Cached)?;
-            }
+            fill_staged_source(core.source().stored(), core.plan(), workspace.upload_mut())?;
             let (resident, bound) = destination.parts_mut();
-            import_into(&self.handle, workspace.source(), resident, bound)
+            import_into(&self.handle, charges, workspace.source(), resident, bound)
         })();
         if let Err(error) = result {
             return Err((error, launch));
@@ -78,70 +75,119 @@ impl ImportProgram for NativeImportProgram {
     }
 }
 
+/// Stream `stored`'s range of its artifact, each chunk to `sink` with its
+/// offset in the range as it lands: one stream on its volume's link, around
+/// the file cache (`FileSource::stream`, a load's: no deadline).
+fn stream_stored(
+    stored: &Stored,
+    sink: &mut dyn FnMut(u64, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (source, offset, length) = stored.file_range();
+    source.stream(offset, length, Want::undated(0.), sink)
+}
+
 /// Write a staged upload from its stored source, the one way every import
-/// does: one stream of the stored range on its volume's link
-/// (`seismic_io::Reader::stream`, a load's: no deadline), each chunk written
-/// into the upload as it lands, or, where the host prepares the bytes, the
-/// range gathered whole and transformed. `policy` says how the stored range
-/// is read: through the file cache as a resident load imports, or around it
-/// as a streamed load reads its experts, so none of its pages stay cached.
+/// does: where the host addresses the upload in place (host memory, unified
+/// memory), the stored range read straight into it; otherwise each chunk of
+/// the range written into it as it lands ([`stream_stored`]); or, where the
+/// host prepares the bytes, the range gathered whole and transformed.
 pub(crate) fn fill_staged_source(
     stored: &Stored,
     plan: &crate::WeightPlan,
     upload: &mut Tensor,
-    policy: CachePolicy,
 ) -> Result<(), SubmitError> {
     let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
-    let (source, offset, length) = stored.file_range();
-    let uncached = match policy {
-        CachePolicy::Cached => None,
-        CachePolicy::Uncached => Some(Reader::of(&**source, CachePolicy::Uncached).map_err(|error| transfer(error.to_string()))?),
-    };
-    let stream = |sink: &mut dyn FnMut(u64, &[u8]) -> std::io::Result<()>| match &uncached {
-        None => source.stream(offset, length, Want::undated(0.), sink),
-        Some(reader) => reader.stream(offset, length, Want::undated(0.), sink),
-    };
+    if !plan.slice.is_full() {
+        let bytes = if plan.host_prepared() {
+            let raw = stored_source_bytes(stored)?;
+            let transformed =
+                crate::import_transforms::upload_bytes(plan, stored, raw).map_err(transfer)?;
+            slice_transformed_upload_bytes(plan, stored, &transformed).map_err(transfer)?
+        } else {
+            crate::mesh::slice_stored_upload_bytes(stored, &plan.slice).map_err(transfer)?
+        };
+        if upload.byte_len() != bytes.len() as u64 {
+            return Err(transfer("sliced source byte length differs from its tensor".into()));
+        }
+        return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
+    }
     if plan.host_prepared() {
-        let length = usize::try_from(length).map_err(|_| transfer("stored tensor exceeds the host address range".into()))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|error| transfer(format!("stored tensor of {length} bytes: {error}")))?;
-        stream(&mut |_, chunk| Ok(bytes.extend_from_slice(chunk))).map_err(|error| transfer(error.to_string()))?;
+        let bytes = stored_source_bytes(stored)?;
         let bytes = crate::import_transforms::upload_bytes(plan, stored, bytes).map_err(transfer)?;
         if upload.byte_len() != bytes.len() as u64 {
             return Err(transfer("transformed source byte length differs from its tensor".into()));
         }
         return upload.write_from_host(&bytes).map_err(|error| transfer(error.to_string()));
     }
+    let (source, offset, length) = stored.file_range();
     if upload.byte_len() != length {
         return Err(transfer("staged source byte length differs from its tensor".into()));
     }
-    upload.write_chunks(|write| stream(write)).map_err(|error| transfer(error.to_string()))
+    // The file's pieces land in the upload itself: no chunk passes through
+    // a host buffer between, so an import stages nothing on the heap (whose
+    // freed chunks the allocator keeps resident) and copies nothing twice.
+    if let Some(base) = upload.shared_address() {
+        let length = usize::try_from(length).map_err(|_| transfer("staged source exceeds the host address range".into()))?;
+        // SAFETY: the upload is this import's alone, bound to no device work
+        // until it is filled (`ResourceAllocator::import_workspace`), and its
+        // `length` bytes from its first byte are its own (its byte length).
+        let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), length) };
+        return source.read_into_for(offset, bytes, Want::undated(0.)).map_err(|error| transfer(error.to_string()));
+    }
+    upload.write_chunks(|write| stream_stored(stored, write)).map_err(|error| transfer(error.to_string()))
 }
 
-/// The artifact bytes of one stored source tensor.
-pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitError> {
-    match stored {
-        Stored::Dense(tensor) => tensor
-            .read()
-            .map_err(|error| SubmitError::Device(DeviceError::Transfer(error.to_string()))),
-        Stored::GgmlBlocks {
-            source,
-            offset,
-            nbytes,
-            ..
-        } => {
-            let length = usize::try_from(*nbytes).map_err(|_| {
-                SubmitError::Device(DeviceError::Transfer(
-                    "source weight exceeds host address range".into(),
-                ))
-            })?;
-            source
-                .read(*offset, length)
-                .map_err(|error| SubmitError::Device(DeviceError::Transfer(error.to_string())))
-        }
+/// Apply `plan.slice` to already host-transformed upload bytes (e.g. a fused
+/// tensor sliced via `ImportTransform::Rows` prior to rank sharding).
+fn slice_transformed_upload_bytes(
+    plan: &crate::WeightPlan,
+    stored: &Stored,
+    transformed: &[u8],
+) -> Result<Vec<u8>, String> {
+    let shape = &plan.descriptor.shape;
+    if plan.upload != plan.source {
+        return crate::mesh::slice_raw_bytes(
+            transformed,
+            shape,
+            magnitude_artifacts::gguf::Encoding::F32,
+            &plan.slice,
+        );
     }
+    match stored {
+        Stored::Dense { tensor, .. } => {
+            let encoding = match tensor.dtype {
+                seismic::DType::F32 => magnitude_artifacts::gguf::Encoding::F32,
+                seismic::DType::F16 => magnitude_artifacts::gguf::Encoding::F16,
+                seismic::DType::BF16 => magnitude_artifacts::gguf::Encoding::BF16,
+                other => return Err(format!("unsupported dense dtype {other:?} for axis slice")),
+            };
+            crate::mesh::slice_raw_bytes(transformed, shape, encoding, &plan.slice)
+        }
+        Stored::GgmlBlocks { encoding, grid, .. } => match grid {
+            None => crate::mesh::slice_raw_bytes(transformed, shape, *encoding, &plan.slice),
+            Some(stored_grid) => crate::mesh::slice_planar_upload_bytes(
+                transformed,
+                shape,
+                *encoding,
+                stored_grid.grid,
+                &plan.slice,
+            ),
+        },
+    }
+}
+
+/// The artifact bytes of one stored source tensor ([`stream_stored`]).
+pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitError> {
+    let transfer = |error: String| SubmitError::Device(DeviceError::Transfer(error));
+    let length = usize::try_from(stored.file_range().2)
+        .map_err(|_| transfer("stored tensor exceeds the host address range".into()))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|error| transfer(format!("stored tensor of {length} bytes: {error}")))?;
+    stream_stored(stored, &mut |_, chunk| Ok(bytes.extend_from_slice(chunk)))
+        .map_err(|error| transfer(error.to_string()))?;
+    Ok(bytes)
 }
 
 /// Run one import from an uploaded source tensor into its resident
@@ -153,6 +199,7 @@ pub(crate) fn stored_source_bytes(stored: &Stored) -> Result<Vec<u8>, SubmitErro
 /// packets.
 pub(crate) fn import_into(
     handle: &AttestedImport,
+    charges: &seismic::Charges,
     source: &Tensor,
     destination: &Tensor,
     bound: Option<&mut Tensor>,
@@ -163,6 +210,7 @@ pub(crate) fn import_into(
     match handle {
         AttestedImport::Dense(handle) => handle
             .call_into(
+                charges,
                 import_dense::Args { source: &source },
                 import_dense::OutputArgs {
                     value: &mut resident,
@@ -171,6 +219,7 @@ pub(crate) fn import_into(
             .map(|_| ()),
         AttestedImport::Repack { repack, .. } => repack
             .call_into(
+                charges,
                 repack_weight::Args { source: &source },
                 repack_weight::OutputArgs {
                     value: &mut resident,
@@ -178,15 +227,15 @@ pub(crate) fn import_into(
             )
             .map(|_| ()),
     }
-    .map_err(execution)?;
+    .map_err(SubmitError::from_call)?;
     match bound {
         Some(bound) => bound_entry(handle)?
-            .call(packing_bound::Args {
+            .call(charges, packing_bound::Args {
                 weight: destination,
                 bound,
             })
             .map(|_| ())
-            .map_err(execution),
+            .map_err(SubmitError::from_call),
         None => Ok(()),
     }
 }
@@ -219,7 +268,7 @@ pub(crate) fn enqueue_into(
             },
         ),
     }
-    .map_err(execution)?;
+    .map_err(SubmitError::from_call)?;
     match bound {
         Some(bound) => batch
             .push(
@@ -230,9 +279,215 @@ pub(crate) fn enqueue_into(
                 },
                 packing_bound::OutputArgs,
             )
-            .map_err(execution),
+            .map_err(SubmitError::from_call),
         None => Ok(()),
     }
+}
+
+/// Queue one import per leading matrix of `source` into its record's plain
+/// view (`record_at`), completed in one batch: for a backend whose import
+/// entries write ordinary storage rather than a record table
+/// (`!AttestedImport::writes_records`).
+pub(crate) fn import_records(
+    handle: &AttestedImport,
+    charges: &seismic::Charges,
+    source: &Tensor,
+    extents: &[u64],
+    record_at: &dyn Fn(u64) -> Result<Tensor, String>,
+) -> Result<(), SubmitError> {
+    let transfer = |detail: String| SubmitError::Device(DeviceError::Transfer(detail));
+    let view = import_view(extents)?;
+    let source = shaped(source, &view, "source")?;
+    let mut batch = NativeTensorBatch::new(charges);
+    for index in 0..view[0] {
+        let matrix = source
+            .slice_leading(index, index + 1)
+            .map_err(|error| transfer(error.to_string()))?;
+        let record = record_at(index).map_err(transfer)?;
+        enqueue_into(handle, &mut batch, &matrix, &record, None)?;
+    }
+    batch.submit().and_then(|done| done.wait()).map_err(SubmitError::from_call)
+}
+
+/// Import a whole banked expert stack (`[E, N, K]`) in bounded upload chunks
+/// (at most 16 MiB per temporary upload buffer, minimum 1 expert) so an elastic
+/// bank that grew whole after `release_upload()` never spikes temporary device
+/// memory by a full layer stack.
+pub(crate) fn import_whole_bounded(
+    handle: &AttestedImport,
+    charges: &seismic::Charges,
+    weight: &crate::WeightPlan,
+    stored: &Stored,
+    records: &Tensor,
+    record_at: &dyn Fn(u64) -> Result<Tensor, String>,
+) -> Result<(), String> {
+    let [experts, _, _] = import_view(&weight.shape).map_err(|error| error.to_string())?;
+    import_expert_ranges_bounded(handle, charges, weight, stored, records, &[(0, experts)], record_at)
+}
+
+/// Import specific contiguous expert index ranges `[start .. end)` of a banked
+/// expert stack (`[E, N, K]`) in bounded `<= 16 MiB` upload chunks directly
+/// into each expert's home record (`records[start..end]` / `record_at(e)`).
+pub(crate) fn import_expert_ranges_bounded(
+    handle: &AttestedImport,
+    charges: &seismic::Charges,
+    weight: &crate::WeightPlan,
+    stored: &Stored,
+    records: &Tensor,
+    ranges: &[(u64, u64)],
+    record_at: &dyn Fn(u64) -> Result<Tensor, String>,
+) -> Result<(), String> {
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let import_full = || -> Result<(), String> {
+        let source = crate::resources::filled_import(weight, stored, charges)
+            .map_err(|error| error.to_string())?;
+        if handle.writes_records() {
+            import_into(handle, charges, &source, records, None).map_err(|error| error.to_string())
+        } else {
+            import_records(handle, charges, &source, records.extents(), record_at)
+                .map_err(|error| error.to_string())
+        }
+    };
+    let [experts, n, k] = import_view(&weight.shape).map_err(|error| error.to_string())?;
+    if experts == 0 || !weight.slice.is_full() {
+        return import_full();
+    }
+    const CHUNK_TARGET_BYTES: u64 = 16 * 1024 * 1024;
+    if weight.host_prepared() || weight.source.is_planar() || !stored.parts().is_empty() {
+        let per_expert_transforms = weight.descriptor.transforms.iter().all(|t| {
+            matches!(
+                t,
+                magnitude_family_contracts::ImportTransform::ScaleBlocks { .. }
+                    | magnitude_family_contracts::ImportTransform::Rows(_)
+                    | magnitude_family_contracts::ImportTransform::AppendRows { .. }
+                    | magnitude_family_contracts::ImportTransform::PermuteRows { .. }
+                    | magnitude_family_contracts::ImportTransform::Scale { .. }
+                    | magnitude_family_contracts::ImportTransform::ScaleByTensor { .. }
+            )
+        });
+        if !per_expert_transforms || stored.slice_experts(0, 1).is_none() {
+            return import_full();
+        }
+        let total_stored_bytes = stored.source_bytes().saturating_add(
+            stored
+                .parts()
+                .iter()
+                .map(|p| p.nbytes.saturating_add(p.grid.as_ref().map_or(0, |g| g.nbytes)))
+                .sum::<u64>(),
+        );
+        let expert_bytes = (total_stored_bytes / experts).max(1);
+        let chunk_experts = (CHUNK_TARGET_BYTES / expert_bytes).clamp(1, experts);
+        if ranges == [(0, experts)] && chunk_experts == experts {
+            return import_full();
+        }
+        for &(range_start, range_end) in ranges {
+            let mut start = range_start;
+            while start < range_end {
+                let count = (range_end - start).min(chunk_experts);
+                let chunk_stored = stored
+                    .slice_experts(start, count)
+                    .ok_or_else(|| format!("expert slice [{start}..{}) exceeds stored tensor", start + count))?;
+                let mut chunk_weight = weight.clone();
+                chunk_weight.shape[0] = count;
+                chunk_weight.descriptor.shape[0] = count;
+                let source = crate::resources::filled_import(&chunk_weight, &chunk_stored, charges)
+                    .map_err(|error| error.to_string())?;
+                if handle.writes_records() {
+                    let dest = records
+                        .slice_leading(start, start + count)
+                        .map_err(|error| error.to_string())?;
+                    import_into(handle, charges, &source, &dest, None).map_err(|error| error.to_string())?;
+                } else {
+                    import_records(handle, charges, &source, &[count, n, k], &|i| record_at(start + i))
+                        .map_err(|error| error.to_string())?;
+                }
+                start += count;
+            }
+        }
+        return Ok(());
+    }
+    let (file_source, offset, length) = stored.file_range();
+    if length % experts != 0 {
+        return import_full();
+    }
+    let expert_bytes = length / experts;
+    let matrix_elems = n
+        .checked_mul(k)
+        .ok_or_else(|| "expert matrix element count overflows".to_owned())?;
+    let chunk_experts = (CHUNK_TARGET_BYTES / expert_bytes.max(1)).clamp(1, experts);
+    if ranges == [(0, experts)] && chunk_experts == experts {
+        return import_full();
+    }
+    let fill_chunk = |upload: &mut Tensor, chunk_offset: u64, chunk_len: u64| -> Result<(), String> {
+        if upload.byte_len() != chunk_len {
+            return Err(format!(
+                "chunked expert upload byte length {} differs from stored chunk {}",
+                upload.byte_len(),
+                chunk_len,
+            ));
+        }
+        if let Some(base) = upload.shared_address() {
+            let len = usize::try_from(chunk_len)
+                .map_err(|_| "chunked expert upload exceeds host address range".to_owned())?;
+            // SAFETY: `upload` is owned exclusively here and not bound to any device work yet.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), len) };
+            file_source
+                .read_into_for(chunk_offset, bytes, Want::undated(0.))
+                .map_err(|error| error.to_string())
+        } else {
+            upload
+                .write_chunks(|write| {
+                    file_source.stream(chunk_offset, chunk_len, Want::undated(0.), write)
+                })
+                .map_err(|error| error.to_string())
+        }
+    };
+    let mut full_upload: Option<Tensor> = None;
+    for &(range_start, range_end) in ranges {
+        let mut start = range_start;
+        while start < range_end {
+            let count = (range_end - start).min(chunk_experts);
+            let chunk_elems = count
+                .checked_mul(matrix_elems)
+                .ok_or_else(|| "chunked expert element count overflows".to_owned())?;
+            let chunk_offset = offset + start * expert_bytes;
+            let chunk_len = count * expert_bytes;
+            let mut tail_upload;
+            let upload = if count == chunk_experts {
+                if full_upload.is_none() {
+                    // SAFETY: filled immediately below before any kernel binds it.
+                    let tensor = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
+                        .map_err(|error| error.to_string())?;
+                    full_upload = Some(tensor);
+                }
+                full_upload.as_mut().expect("full_upload just initialized")
+            } else {
+                // Release the full-chunk buffer before allocating a smaller chunk
+                // so peak temporary memory never exceeds one chunk.
+                full_upload = None;
+                // SAFETY: filled immediately below before any kernel binds it.
+                tail_upload = unsafe { Tensor::uninitialized(charges, weight.upload, &[chunk_elems]) }
+                    .map_err(|error| error.to_string())?;
+                &mut tail_upload
+            };
+            fill_chunk(upload, chunk_offset, chunk_len)?;
+            if handle.writes_records() {
+                let dest = records
+                    .slice_leading(start, start + count)
+                    .map_err(|error| error.to_string())?;
+                import_into(handle, charges, upload, &dest, None).map_err(|error| error.to_string())?;
+            } else {
+                import_records(handle, charges, upload, &[count, n, k], &|i| {
+                    record_at(start + i)
+                })
+                .map_err(|error| error.to_string())?;
+            }
+            start += count;
+        }
+    }
+    Ok(())
 }
 
 /// The entry that makes the packing bound of a weight `handle` imports.
@@ -245,10 +500,6 @@ fn bound_entry(handle: &AttestedImport) -> Result<&NativeKernel<packing_bound::E
             "a weight with a packing bound is imported without its bound's entry".into(),
         )),
     }
-}
-
-fn execution(error: impl std::fmt::Display) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 
 fn invariant(detail: String) -> SubmitError {
@@ -289,8 +540,10 @@ mod tests {
 
         let catalog = seismic::Devices::discover(&[]).unwrap();
         let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        // Every byte below 0x80, so no F32 word of the pattern is a NaN: a
+        // read returns each NaN as the registry's one NaN, not its bits.
         let values = (0..(1024 * 1024 + 16))
-            .map(|index| (index as u8).wrapping_mul(17))
+            .map(|index| (index as u8).wrapping_mul(17) & 0x7f)
             .collect::<Vec<_>>();
         let path = std::env::temp_dir().join(format!(
             "magnitude-staged-import-{}-{}",
@@ -305,7 +558,7 @@ mod tests {
         fs::write(&path, file_bytes).unwrap();
         let file = Arc::new(FileSource::open(&path).unwrap());
         fs::remove_file(&path).unwrap();
-        let stored = Stored::Dense(crate::StoredTensor {
+        let stored = Stored::dense(crate::StoredTensor {
             source: file,
             offset: 37,
             nbytes: values.len() as u64,
@@ -336,18 +589,19 @@ mod tests {
             scale: None,
             bound: 0,
             holding: crate::Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
         };
         // SAFETY: fill_staged_source writes every physical upload byte.
         let mut upload =
-            unsafe { Tensor::uninitialized(&device, Element::f32(), &[rows]) }.unwrap();
-        fill_staged_source(&stored, &plan(Vec::new()), &mut upload, CachePolicy::Cached).unwrap();
+            unsafe { Tensor::uninitialized(&seismic::Charges::tally(&device), Element::f32(), &[rows]) }.unwrap();
+        fill_staged_source(&stored, &plan(Vec::new()), &mut upload).unwrap();
         assert_eq!(upload.read_to_host().unwrap(), values);
 
         // A transformed weight uploads the host's transformed bytes: swapping
         // adjacent elements swaps each pair of words.
         let swap =
             vec![magnitude_family_contracts::ImportTransform::PermuteRows { order: vec![1, 0] }];
-        fill_staged_source(&stored, &plan(swap), &mut upload, CachePolicy::Cached).unwrap();
+        fill_staged_source(&stored, &plan(swap), &mut upload).unwrap();
         let swapped = values
             .chunks(8)
             .flat_map(|pair| pair[4..].iter().chain(&pair[..4]).copied())
@@ -376,6 +630,7 @@ mod tests {
             return;
         }
         let device = crate::test_support::open_backend(&catalog, BackendName::Metal).expect("an available Metal executor opens");
+        let charges = seismic::Charges::tally(&device);
         let source_element = Element::named("gguf_q5_k").unwrap();
         for layout in [seismic::Layout::Rows16, seismic::Layout::Mma16] {
             let resident_element = Element::stored("q5k", layout).unwrap();
@@ -384,11 +639,11 @@ mod tests {
                 .map(|index: usize| (index as u8).wrapping_mul(29).wrapping_add(7))
                 .collect::<Vec<_>>();
             let source =
-                Tensor::from_host(&device, source_element, &[17 * 512], &source_bytes).unwrap();
+                Tensor::from_host(&charges, source_element, &[17 * 512], &source_bytes).unwrap();
             // SAFETY: this import is a pure result that must write every
             // physical byte, including packed padding.
             let resident =
-                unsafe { Tensor::uninitialized(&device, resident_element, &shape) }.unwrap();
+                unsafe { Tensor::uninitialized(&charges, resident_element, &shape) }.unwrap();
             let kernel = repack_weight::native_for_device_with(
                 &device,
                 repack_weight::Elements {
@@ -402,7 +657,7 @@ mod tests {
                 repack: kernel,
                 bound: None,
             };
-            import_into(&repack, &source, &resident, None).unwrap();
+            import_into(&repack, &charges, &source, &resident, None).unwrap();
             assert_eq!(resident.extents(), shape);
             assert_eq!(
                 resident.read_to_host().unwrap(),
@@ -415,81 +670,12 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn packed_import_reads_a_mapped_artifact_window() {
-        use magnitude_artifacts::FileSource;
-        use seismic::{HostRegion, ReadOnlyMappedRegion};
-        use std::{fs, sync::Arc};
-
-        let catalog = seismic::Devices::discover(&[]).unwrap();
-        // Only a host with Metal runs it.
-        if !crate::test_support::available(&catalog, BackendName::Metal) {
-            return;
-        }
-        let device = crate::test_support::open_backend(&catalog, BackendName::Metal).expect("an available Metal executor opens");
-        let source_element = Element::named("gguf_q5_k").unwrap();
-        let resident_element = Element::stored("q5k", seismic::Layout::Rows16).unwrap();
-        let shape = [17_u64, 512];
-        let bytes = (0..17 * 2 * 176)
-            .map(|index: usize| (index as u8).wrapping_mul(29).wrapping_add(7))
-            .collect::<Vec<_>>();
-        let path = std::env::temp_dir().join(format!(
-            "magnitude-mapped-import-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut artifact = vec![0; 32];
-        artifact.extend_from_slice(&bytes);
-        fs::write(&path, artifact).unwrap();
-        let file = Arc::new(FileSource::open(&path).unwrap());
-        fs::remove_file(&path).unwrap();
-        let window = file.map_window(32, bytes.len() as u64).unwrap();
-        let pointer = std::ptr::NonNull::new(window.as_ref().as_ref().as_ptr() as *mut u8).unwrap();
-        let host = unsafe { HostRegion::new(pointer, window.mapped_len(), window.clone()) };
-        let region = ReadOnlyMappedRegion::new(&device, host).unwrap();
-        let mut source = region
-            .tensor(source_element, &[17 * 512], window.data_offset() as u64)
-            .unwrap();
-        assert!(source.write_from_host(&bytes).is_err());
-        drop(region);
-        drop(window);
-        drop(file);
-        // SAFETY: the packed import writes every resident byte before readback.
-        let resident = unsafe { Tensor::uninitialized(&device, resident_element, &shape) }.unwrap();
-        let kernel = repack_weight::native_for_device_with(
-            &device,
-            repack_weight::Elements {
-                E: source_element,
-                U: resident_element,
-            },
-            &seismic::NativeSpecialization::new(),
-        )
-        .unwrap();
-        let repack = AttestedImport::Repack {
-            repack: kernel,
-            bound: None,
-        };
-        import_into(&repack, &source, &resident, None).unwrap();
-        assert_eq!(
-            resident.read_to_host().unwrap(),
-            resident_element
-                .repack_host(source_element, &shape, &bytes)
-                .unwrap()
-        );
-    }
-
     /// A GGUF whose `general.alignment` is 1 can place a tensor at an odd
     /// file offset, off its source packets' declared alignment: its import
-    /// uploads it rather than viewing the mapped pages, and converts it
-    /// exactly.
+    /// reads it around the file cache all the same and converts it exactly.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_source_off_its_alignment_in_the_file_is_uploaded() {
-        use crate::resources::{ImportSource, ImportWindow};
+    fn a_source_off_its_alignment_in_the_file_imports_exactly() {
         use magnitude_artifacts::gguf::{Encoding, GgufArtifact};
         use std::fs;
 
@@ -499,6 +685,7 @@ mod tests {
             return;
         }
         let device = crate::test_support::open_backend(&catalog, BackendName::Metal).expect("an available Metal executor opens");
+        let charges = seismic::Charges::tally(&device);
         let source_element = Element::named("gguf_q5_k").unwrap();
         let resident_element = Element::stored("q5k", seismic::Layout::Rows16).unwrap();
         let shape = [17_u64, 512];
@@ -572,13 +759,11 @@ mod tests {
             scale: None,
             bound: 0,
             holding: crate::Holding::Whole,
+            slice: crate::mesh::AxisSlice::Full,
         };
-        let window = ImportWindow::of(&device, &stored).unwrap();
-        let mut source = ImportSource::acquire(&weight, &stored, Some(&window), &device).unwrap();
-        let upload = source.staged_mut().expect("the source is uploaded");
-        fill_staged_source(&stored, &weight, upload, CachePolicy::Cached).unwrap();
+        let source = crate::resources::filled_import(&weight, &stored, &charges).unwrap();
         // SAFETY: the packed import writes every resident byte before readback.
-        let resident = unsafe { Tensor::uninitialized(&device, resident_element, &shape) }.unwrap();
+        let resident = unsafe { Tensor::uninitialized(&charges, resident_element, &shape) }.unwrap();
         let kernel = repack_weight::native_for_device_with(
             &device,
             repack_weight::Elements {
@@ -592,7 +777,7 @@ mod tests {
             repack: kernel,
             bound: None,
         };
-        import_into(&repack, source.tensor(), &resident, None).unwrap();
+        import_into(&repack, &charges, &source, &resident, None).unwrap();
         assert_eq!(
             resident.read_to_host().unwrap(),
             resident_element
@@ -603,17 +788,14 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn mapped_packed_and_dense_imports_share_one_native_batch() {
-        use magnitude_artifacts::FileSource;
-        use seismic::{HostRegion, ReadOnlyMappedRegion};
-        use std::{fs, sync::Arc};
-
+    fn packed_and_dense_imports_share_one_native_batch() {
         let catalog = seismic::Devices::discover(&[]).unwrap();
         // Only a host with Metal runs it.
         if !crate::test_support::available(&catalog, BackendName::Metal) {
             return;
         }
         let device = crate::test_support::open_backend(&catalog, BackendName::Metal).expect("an available Metal executor opens");
+        let charges = seismic::Charges::tally(&device);
         let packed_element = Element::named("gguf_q5_k").unwrap();
         let resident_element = Element::stored("q5k", seismic::Layout::Rows16).unwrap();
         let dense_element = Element::f32();
@@ -624,40 +806,12 @@ mod tests {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
-        let path = std::env::temp_dir().join(format!(
-            "magnitude-batched-import-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        let mut artifact = vec![0; 32];
-        artifact.extend_from_slice(&packed_bytes);
-        artifact.extend_from_slice(&dense_bytes);
-        fs::write(&path, artifact).unwrap();
-        let file = Arc::new(FileSource::open(&path).unwrap());
-        fs::remove_file(&path).unwrap();
-        let window = file
-            .map_window(32, (packed_bytes.len() + dense_bytes.len()) as u64)
-            .unwrap();
-        let pointer = std::ptr::NonNull::new(window.as_ref().as_ref().as_ptr() as *mut u8).unwrap();
-        let host = unsafe { HostRegion::new(pointer, window.mapped_len(), window.clone()) };
-        let region = ReadOnlyMappedRegion::new(&device, host).unwrap();
-        let packed = region
-            .tensor(packed_element, &[17 * 512], window.data_offset() as u64)
-            .unwrap();
-        let dense = region
-            .tensor(
-                dense_element,
-                &[4],
-                (window.data_offset() + packed_bytes.len()) as u64,
-            )
-            .unwrap();
+        let packed = Tensor::from_host(&charges, packed_element, &[17 * 512], &packed_bytes).unwrap();
+        let dense = Tensor::from_host(&charges, dense_element, &[4], &dense_bytes).unwrap();
         // SAFETY: both import entries write their complete physical results.
         let packed_result =
-            unsafe { Tensor::uninitialized(&device, resident_element, &[17, 512]) }.unwrap();
-        let dense_result = unsafe { Tensor::uninitialized(&device, dense_element, &[4]) }.unwrap();
+            unsafe { Tensor::uninitialized(&charges, resident_element, &[17, 512]) }.unwrap();
+        let dense_result = unsafe { Tensor::uninitialized(&charges, dense_element, &[4]) }.unwrap();
         let packed_kernel = repack_weight::native_for_device_with(
             &device,
             repack_weight::Elements {
@@ -676,7 +830,7 @@ mod tests {
             &seismic::NativeSpecialization::new(),
         )
         .unwrap();
-        let mut batch = NativeTensorBatch::new(&device);
+        let mut batch = NativeTensorBatch::new(&charges);
         enqueue_into(
             &AttestedImport::Repack {
                 repack: packed_kernel,
@@ -696,9 +850,6 @@ mod tests {
             None,
         )
         .unwrap();
-        drop(region);
-        drop(window);
-        drop(file);
         batch.submit().unwrap().wait().unwrap();
         assert_eq!(
             packed_result.read_to_host().unwrap(),
@@ -707,5 +858,200 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(dense_result.read_to_host().unwrap(), dense_bytes);
+    }
+
+    /// Regression test for BUG-059: 3D batched `GgufScales::Grid` (`MXFP8` /
+    /// `FP8-Grid`) weights uploaded natively (`plan.upload == plan.source`, as
+    /// on CUDA RTX 5090 for `Inkling-2-Mini-NVFP4` layers `ip >= mxfp8_start`)
+    /// are laid out per-matrix planar (`[m0_codes, m0_grid, m1_codes, m1_grid, ...]`).
+    /// Slicing along any axis (`Leading` for `ExpertOwned`, `Rows`/`Cols`/`MultiRows`
+    /// for `FeatureSplit`) must preserve per-matrix planar layout so UE8M0 `0x7F`
+    /// (`1.0`) scale bytes never bleed into `F8E4M3` codes (where `0x7F == NaN`)
+    /// and every decoded weight matches the full tensor slice bit-for-bit.
+    #[test]
+    fn slice_transformed_3d_mxfp8_preserves_per_matrix_planar_layout_and_never_injects_nan() {
+        use crate::mesh::AxisSlice;
+        use crate::planning::{ArtifactComponent, ArtifactComponentKind, WeightPlan};
+        use crate::residency::{Stored, StoredGrid};
+        use magnitude_artifacts::gguf::Encoding;
+        use magnitude_artifacts::ArtifactIdentity;
+        use magnitude_family_contracts::{
+            ImportTransform, ScaleCodes, ScaledActivations, WeightDescriptor, WeightKind,
+            WeightRole, WeightScope,
+        };
+        use seismic::{Element, GgufScales, Grid, GridScale};
+        use std::sync::Arc;
+
+        let (e, n, k) = (4u64, 64u64, 128u64);
+        let grid = Grid {
+            scale: GridScale::E8m0,
+            tile: [1, 32],
+        };
+        let source = Element::gguf_packet_source(Encoding::F8E4M3, GgufScales::Grid(grid))
+            .expect("registered MXFP8 source element");
+        let shape = vec![e, n, k];
+        let full_codes_len = (e * n * k) as usize;
+        let full_grid_len = (e * n * (k / 32)) as usize;
+
+        // Distinct finite F8E4M3 codes (mantissa/exp strictly away from 0x7F / 0xFF NaN).
+        let mut raw_codes = Vec::with_capacity(full_codes_len);
+        for ex in 0..e {
+            for r in 0..n {
+                for c in 0..k {
+                    // Valid finite positive/negative E4M3 codes in [0x20..0x5F] / [0xA0..0xDF].
+                    let mag = 0x20u8 + (((ex * 13 + r * 7 + c * 3) % 48) as u8);
+                    let sign = if (ex + r + c) & 1 == 0 { 0u8 } else { 0x80u8 };
+                    raw_codes.push(sign | mag);
+                }
+            }
+        }
+        // UE8M0 scales centered at 0x7F (= 2^0 = 1.0), which is literally NaN in F8E4M3!
+        let mut raw_grid = Vec::with_capacity(full_grid_len);
+        for ex in 0..e {
+            for r in 0..n {
+                for g in 0..(k / 32) {
+                    let scale = match (ex + r + g) % 3 {
+                        0 => 0x7Fu8, // 1.0 in UE8M0 == NaN in E4M3FN!
+                        1 => 0x7Eu8, // 0.5 in UE8M0
+                        _ => 0x80u8, // 2.0 in UE8M0
+                    };
+                    raw_grid.push(scale);
+                }
+            }
+        }
+
+        // Write a tiny backing file so `Stored::GgmlBlocks` and `StoredGrid` are real.
+        let path = std::env::temp_dir().join(format!(
+            "magnitude-bug059-mxfp8-planar-{}.bin",
+            std::process::id()
+        ));
+        let mut file_bytes = Vec::with_capacity(full_codes_len + full_grid_len);
+        file_bytes.extend_from_slice(&raw_codes);
+        file_bytes.extend_from_slice(&raw_grid);
+        std::fs::write(&path, &file_bytes).expect("write temp mxfp8 file");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let file_source = Arc::new(
+            magnitude_artifacts::FileSource::open(&path).expect("open FileSource"),
+        );
+
+        let stored = Stored::GgmlBlocks {
+            source: Arc::clone(&file_source),
+            offset: 0,
+            nbytes: full_codes_len as u64,
+            encoding: Encoding::F8E4M3,
+            shape: shape.clone(),
+            grid: Some(StoredGrid {
+                source: Arc::clone(&file_source),
+                offset: full_codes_len as u64,
+                nbytes: full_grid_len as u64,
+                grid,
+            }),
+            parts: Vec::new(),
+        };
+
+        let descriptor = WeightDescriptor {
+            name: "blk.4.ffn_down_exps.weight".into(),
+            shape: shape.clone(),
+            transforms: vec![ImportTransform::ScaleBlocks {
+                tensor: "blk.4.ffn_down_exps.weight_scale".into(),
+                tile: [1, 32],
+                codes: ScaleCodes::Ue8m0,
+                activations: ScaledActivations::Rounded,
+            }],
+        };
+
+        // Produce exact production host-transformed per-matrix planar bytes.
+        let transformed = crate::import_transforms::apply(
+            &descriptor,
+            &shape,
+            raw_codes.clone(),
+            Some(&raw_grid),
+            &[],
+        )
+        .expect("import_transforms::apply");
+
+        // Ground-truth full F32 decode of `[E, N, K]`.
+        let full_f32_bytes = crate::import_transforms::dequantize(source, &shape, &transformed)
+            .expect("dequantize full MXFP8");
+        let full_f32: Vec<f32> = full_f32_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert!(full_f32.iter().all(|v| v.is_finite()), "full decode must be finite");
+
+        let slices = [
+            AxisSlice::Leading { start: 0, len: 2 },
+            AxisSlice::Leading { start: 2, len: 2 },
+            AxisSlice::Rows { start: 0, len: 32 },
+            AxisSlice::Rows { start: 32, len: 32 },
+            AxisSlice::Cols { start: 0, len: 64 },
+            AxisSlice::Cols { start: 64, len: 64 },
+            AxisSlice::MultiRows(vec![(0, 16), (32, 16)]),
+        ];
+
+        for slice in &slices {
+            let sliced_shape = slice.sliced_shape(&shape).expect("sliced_shape");
+            let plan = WeightPlan {
+                role: WeightRole {
+                    scope: WeightScope::Target,
+                    kind: WeightKind::ExpertDown,
+                },
+                component: ArtifactComponent {
+                    kind: ArtifactComponentKind::Target,
+                    identity: ArtifactIdentity([9; 32]),
+                },
+                source,
+                upload: source, // Native CUDA MXFP8 path: upload == source!
+                resident: source,
+                shape: sliced_shape.clone(),
+                descriptor: descriptor.clone(),
+                source_bytes: 0,
+                resident_bytes: 0,
+                scale: None,
+                bound: 0,
+                holding: crate::Holding::Whole,
+                slice: slice.clone(),
+            };
+
+            let got_transformed = slice_transformed_upload_bytes(&plan, &stored, &transformed)
+                .unwrap_or_else(|e| panic!("slice_transformed_upload_bytes({slice:?}) failed: {e}"));
+            let got_f32_bytes =
+                crate::import_transforms::dequantize(source, &sliced_shape, &got_transformed)
+                    .unwrap_or_else(|e| panic!("dequantize({slice:?}) failed: {e}"));
+            let got_f32: Vec<f32> = got_f32_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            // Every single decoded value must be finite (no 0x7F UE8M0-as-E4M3 NaN!)
+            let nan_count = got_f32.iter().filter(|v| !v.is_finite()).count();
+            assert_eq!(
+                nan_count, 0,
+                "slice_transformed_upload_bytes({slice:?}) injected {nan_count} non-finite values"
+            );
+
+            // And must match the exact sliced F32 reference bit-for-bit!
+            let expected_f32_bytes =
+                crate::mesh::slice_raw_bytes(&full_f32_bytes, &shape, Encoding::F32, slice)
+                    .expect("slice full F32 reference");
+            assert_eq!(
+                got_f32_bytes, expected_f32_bytes,
+                "slice_transformed_upload_bytes({slice:?}) decoded F32 mismatch vs full reference"
+            );
+
+            // Also verify `slice_stored_upload_bytes` produces the exact same per-matrix planar bytes!
+            let got_stored = crate::mesh::slice_stored_upload_bytes(&stored, slice)
+                .unwrap_or_else(|e| panic!("slice_stored_upload_bytes({slice:?}) failed: {e}"));
+            assert_eq!(
+                got_stored, got_transformed,
+                "slice_stored_upload_bytes({slice:?}) must match slice_transformed_upload_bytes"
+            );
+        }
     }
 }

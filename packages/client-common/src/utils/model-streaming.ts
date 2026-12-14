@@ -11,9 +11,8 @@ import {
   type ModelResidency,
   type ModelStreamingStatus,
   type StreamingResize,
-  type StreamingShrinkCause,
 } from "@magnitudedev/sdk"
-import { formatMemorySize } from "./format-bytes"
+import { formatMemoryCapacity, formatMemorySize, formatStorageSize } from "./format-bytes"
 import { memoryDomainLabels } from "./hardware-memory"
 import { performanceRangeSpeedLabel } from "./local-model-radar"
 
@@ -35,10 +34,10 @@ export const localModelAllocation = (model: LocalModel): Option.Option<ModelInst
 
 const percent = (share: number): string => `${Math.round(share * 100)}%`
 
-const COLD_EXPERTS: Record<ColdExperts, string> = {
-  disk: "the rest read from disk",
-  host_ram: "the rest in system memory as it allows, else read from disk",
-}
+/** Where the experts a streamed fit's bank lacks are kept, with the system memory its tier caches. */
+const coldExpertsLabel = (cold: ColdExperts): string => cold._tag === "Disk"
+  ? "the rest read from disk"
+  : `the rest in system memory as it allows (${formatMemorySize(cold.cacheBytes)} cached), else read from disk`
 
 /**
  * A streamed fit's facts: the share of its experts this machine allows in memory and where the rest
@@ -51,7 +50,7 @@ export const fitResidencyFacts = (
   if (residency._tag === "Resident") return []
   const { bank } = residency
   return [
-    ["Experts this machine allows", `${percent(bank.slots / bank.experts)}, ${COLD_EXPERTS[bank.coldExperts]}`],
+    ["Experts this machine allows", `${percent(bank.slots / bank.experts)}, ${coldExpertsLabel(bank.coldExperts)}`],
     ["Expert floor", percent(bank.floorSlots / bank.experts)],
     ["Speed at the floor", performanceRangeSpeedLabel(residency.floorPerformance, contextLength)],
   ]
@@ -63,13 +62,6 @@ export const localModelFitFacts = (model: LocalModel): readonly ModelFact[] => {
   return serving?._tag === "Assessed" && serving.assessment._tag === "Fits"
     ? fitResidencyFacts(serving.assessment.residency, serving.assessment.served.contextLength)
     : []
-}
-
-const SHRINK_CAUSES: Record<StreamingShrinkCause, string> = {
-  reclaim: "under memory pressure",
-  live_claim: "to make room for a request",
-  rebalance: "for memory worth more to serving",
-  measurement: "to make room for measuring this machine",
 }
 
 /** A moment with its date, so a resize days ago never reads as today's. */
@@ -89,7 +81,7 @@ interface HoldingResize {
 
 /** A holding's resize as a sentence: the verb, its sizes before and after, and why. */
 const resizeSentence = ({ name, share, resize }: HoldingResize): string => resize._tag === "Shrank"
-  ? `${name} shrank from ${share(resize.to + resize.by)} to ${share(resize.to)} ${SHRINK_CAUSES[resize.cause]}`
+  ? `${name} shrank from ${share(resize.to + resize.by)} to ${share(resize.to)} as memory grew short`
   : `${name} grew from ${share(resize.from)} to ${share(resize.from + resize.by)} into free memory`
 
 /**
@@ -188,3 +180,58 @@ export const localModelExpertFacts = (
 
 /** Whether a model's expert facts name its memory, so its surface needs the hardware to state them. */
 export const localModelNamesMemory = (model: LocalModel): boolean => Option.isSome(localModelExpertBank(model))
+
+export interface StreamingResidencySummary {
+  /** Prominent current share, e.g. "44%" (unified) or "38% GPU" (discrete). */
+  readonly primary: string
+  /** Floor–ceiling range of the primary tier, e.g. "(2%–100%)" or "(2%–62%)". */
+  readonly range: string
+  /** Secondary RAM share on discrete 3-tier setups, e.g. "62% RAM", or null on unified memory. */
+  readonly secondary: string | null
+  /** Byte breakdown across memory tiers and disk, e.g. "15.5 GB in memory · 19 GB on disk". */
+  readonly breakdown: string
+}
+
+/**
+ * Compact plain-English summary of an active expert bank for the Status card: current residency
+ * share with its floor–ceiling range, and byte breakdown across memory tiers and disk.
+ */
+export const streamingResidencySummary = (status: ModelStreamingStatus): StreamingResidencySummary => {
+  const share = (slots: number) => percent(slots / status.experts)
+  const range = `(${share(status.floorSlots)}–${share(status.ceilingSlots)})`
+  return Option.match(status.host, {
+    onNone: () => {
+      const memoryBytes = status.tiers.reduce((sum, tier) => sum + tier.bytes, 0)
+      return {
+        primary: share(status.slots),
+        range,
+        secondary: null,
+        breakdown: [
+          `${formatMemoryCapacity(memoryBytes)} in memory`,
+          ...(status.diskBytes > 0 ? [`${formatStorageSize(status.diskBytes)} on disk`] : []),
+        ].join(" · "),
+      }
+    },
+    onSome: (host) => {
+      const gpuTiers = status.tiers.filter((tier) => tier.memoryDomainId !== host.memoryDomainId)
+      const gpuBytes = gpuTiers.reduce((sum, tier) => sum + tier.bytes, 0)
+      const hostTierBytes = status.tiers
+        .filter((tier) => tier.memoryDomainId === host.memoryDomainId)
+        .reduce((sum, tier) => sum + tier.bytes, 0)
+      const ramBytes = Math.max(hostTierBytes, host.bytes)
+      const gpuTierCount = gpuTiers.length
+      return {
+        primary: gpuTierCount > 1 ? `${share(status.slots)} across ${gpuTierCount} GPUs` : `${share(status.slots)} GPU`,
+        range,
+        secondary: `${share(host.slots)} RAM`,
+        breakdown: [
+          gpuTierCount > 1
+            ? `${formatMemoryCapacity(gpuBytes)} across ${gpuTierCount} GPUs`
+            : `${formatMemoryCapacity(gpuBytes)} GPU`,
+          `${formatMemoryCapacity(ramBytes)} RAM`,
+          ...(status.diskBytes > 0 ? [`${formatStorageSize(status.diskBytes)} on disk`] : []),
+        ].join(" · "),
+      }
+    },
+  })
+}

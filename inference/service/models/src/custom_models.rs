@@ -1,6 +1,6 @@
-//! Custom models: every non-catalog model found in the configured locations or added by ACN,
-//! with an identity each copy has on its own, an origin that decides who owns its files, and a
-//! serving configuration that includes its attached drafter.
+//! Local models: every model on this computer (added via Magnitude or found in an external
+//! location), with a canonical `hf:` or `local:` identity, an origin that decides who owns its
+//! files, and a serving configuration that includes its attached drafter.
 //!
 //! A copy's identity is `hf:<owner>/<repository>/<first shard>` when its location records its
 //! Hub origin, else `local:<label>:<hash>` (see `copy_model_id`). Copies with the same identity
@@ -15,28 +15,30 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use magnitude_service_contracts::models::{
-    AddedModel, AttachedDrafter, AttachedDrafterState, CatalogPackageRemover, CatalogPackageRole,
-    CustomModel, CustomModelCatalogAttribution, CustomModelFile, CustomModelOrigin,
-    CustomModelState, DrafterCandidate, DrafterChoice, DrafterPruning, DrafterReference,
-    DrafterVerdict, EffectiveModel, FoundSource, HuggingFaceArtifactSelector,
-    HuggingFaceRepositoryId,
-    InstalledCatalogAttribution, InstalledModelPackage, KnownUnsupportedReason, LocalModelRemoval,
-    LocalModels, LocalModelsConfiguration, LocalModelsResponse, ModelDomainInvalidation, ModelFailure,
-    ModelFileRole, ModelId, ModelInstallationOwnership, ModelPackage, ModelPackageId,
-    ModelPackageInstallationOrigin, ModelServingConfiguration, PackageValidation,
-    RecommendableModelCatalog, ResolvedModelInstallation, ServableModelBundle, ServingProfile,
-    SpeculativeDraftSource, SpeculativeMethod, UnsupportedLocalModel, UnsupportedReason,
+    AddedModel, AttachedDrafter, AttachedDrafterState, ContextChoice, DrafterCandidate,
+    DrafterChoice, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
+    EffectiveModel, FoundSource,
+    HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
+    KnownUnsupportedReason, LoadedPackages, LocalModel, LocalModelFile, LocalModelOrigin,
+    LocalModelRemoval, LocalModelState, LocalModels, LocalModelsConfiguration, LocalModelsResponse,
+    ModelAssessmentSubject, ModelDomainInvalidation, ModelFailure, ModelFileRole, ModelId,
+    ModelInstallationOwnership, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin,
+    ModelServingConfiguration, PackageRemover, PackageValidation, ResolvedModelInstallation,
+    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeMethod,
+    UnsupportedLocalModel, UnsupportedReason,
 };
 use magnitude_service_contracts::{
     ExternalOrigin, HubFile, InventoryError, ModelLocation, ModelSource,
 };
 
+use crate::ManagedModelDownloads;
 use crate::candidate_files::RecognizedArchitectures;
-use crate::catalog_models::catalog_id;
+use crate::catalog::{RecommendableModelCatalog, explore_model_id, legacy_catalog_id_str};
+use crate::developers::DeveloperEvidence;
 use crate::gguf::{GgufBaseModel, GgufRole};
 use crate::inventory::{
-    InstalledPackageRecord, InstalledPackageSnapshot, ManagedModelStore, UNSUPPORTED_FORMAT_CODE,
-    UnreadableDirectory, hf_repo_dir, origin_precedence,
+    InstalledPackageRecord, InstalledPackageSnapshot, InstalledPackagesObserver, ManagedModelStore,
+    UNSUPPORTED_FORMAT_CODE, UnreadableDirectory, catalog_target, origin_precedence,
 };
 use crate::local_watch::{RootWatcher, watch_targets};
 use crate::model_domains::{ModelDomainResolver, domain_changes};
@@ -45,11 +47,11 @@ use crate::package_service::PrimaryEvidence;
 
 const DEFAULT_EXTERNAL_CONTEXT: u32 = 100_000;
 
-/// What the projection knows about one custom model, for the enrichment that finds the catalog
-/// model it is a variant of and the drafter to recommend.
+/// What the projection knows about one local model, for the enrichment that finds its lineage
+/// and the drafter to recommend.
 pub struct CustomModelFacts<'a> {
     pub model_id: &'a ModelId,
-    pub origin: &'a CustomModelOrigin,
+    pub origin: &'a LocalModelOrigin,
     pub display_name: &'a str,
     pub target: &'a ModelPackage,
     pub hub: Option<&'a HubFile>,
@@ -57,22 +59,29 @@ pub struct CustomModelFacts<'a> {
     pub name: Option<&'a str>,
     pub architecture: Option<&'a str>,
     pub base_models: &'a [GgufBaseModel],
+    pub context_choice: ContextChoice,
 }
 
-/// A custom model's lineage hint, license, its automatic drafter candidates (every candidate the
-/// engine binds, in the order automatic choice takes them, the first being the recommended one),
-/// the catalog models it matches, whose drafters it may use, and the drafter file its
-/// configuration chooses by reference, with the engine's verdict on it.
+/// A local model's lineage hint, license, its automatic drafter candidates (every candidate the
+/// engine binds and admits, in the order automatic choice takes them, the first being the
+/// recommended one), any curated drafters it matches, why its recommended drafter was withheld on
+/// this machine (if withheld), and the drafter file its configuration chooses by reference.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CustomModelEnrichmentResult {
     pub variant_of: Option<ModelId>,
     pub drafters: Vec<DrafterCandidate>,
-    pub catalog_drafters: Vec<ModelId>,
+    pub curated_drafters: Vec<(DrafterReference, SpeculativeMethod)>,
     pub chosen: Option<DrafterCandidate>,
+    pub drafter_withheld_reason: Option<DrafterWithheldReason>,
     pub license: Option<String>,
 }
 
 impl CustomModelEnrichmentResult {
+    #[must_use]
+    pub fn drafter_withheld(&self) -> bool {
+        self.drafter_withheld_reason.is_some()
+    }
+
     #[must_use]
     pub fn recommended_drafter(&self) -> Option<&DrafterCandidate> {
         self.drafters.first()
@@ -88,7 +97,7 @@ impl CustomModelEnrichmentResult {
     }
 }
 
-/// Lineage and drafter recommendation for custom models. It is called while the local-models
+/// Lineage and drafter recommendation for local models. It is called while the local-models
 /// list is projected, so it answers from what it already knows and does no I/O; when its
 /// knowledge changes it calls [`ModelDomainResolver::custom_model_enrichment_changed`]. A model
 /// whose drafter choice is `Auto` uses the first of its automatic drafters that is on this
@@ -99,34 +108,50 @@ pub trait CustomModelEnrichment: Send + Sync + 'static {
     fn knows(&self, _model: &CustomModelFacts<'_>) -> bool {
         true
     }
+    /// Whether the local automatic-drafter fit for `(model_id, target_id, context_choice)` has
+    /// been evaluated (or failed evaluation) so assessment will not read a stale `Auto` drafter
+    /// decision from another context choice.
+    fn knows_local_drafter_fit(
+        &self,
+        _model_id: &ModelId,
+        _target_id: &str,
+        _context_choice: ContextChoice,
+    ) -> bool {
+        true
+    }
     /// The bytes a drafter reference names, when known, so a copy of them anywhere on this
     /// computer is used as that drafter.
     fn drafter_content(&self, _reference: &DrafterReference) -> Option<DrafterContent> {
         None
     }
-    /// How a catalog model serves without its catalog drafter. When this changes it calls
-    /// [`ModelDomainResolver::catalog_drafter_fit_changed`].
-    fn catalog_drafter_fit(&self, _model_id: &ModelId) -> CatalogDrafterFit {
-        CatalogDrafterFit::default()
+    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine at
+    /// `context_choice`, when withheld.
+    fn explore_drafter_withheld_reason(
+        &self,
+        _model_id: &ModelId,
+        _context_choice: ContextChoice,
+    ) -> Option<DrafterWithheldReason> {
+        None
     }
-    /// Whether `catalog_drafter_fit` answers for `model_id` from knowledge rather than from not
-    /// having worked it out yet. When this becomes true it calls
-    /// [`ModelDomainResolver::catalog_drafter_fit_changed`].
-    fn knows_catalog_drafter_fit(&self, _model_id: &ModelId) -> bool {
+    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine at
+    /// `context_choice`.
+    fn explore_drafter_withheld(
+        &self,
+        model_id: &ModelId,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.explore_drafter_withheld_reason(model_id, context_choice)
+            .is_some()
+    }
+    /// Whether `explore_drafter_withheld` answers from knowledge at `context_choice` rather than
+    /// before fit completed.
+    fn knows_explore_drafter_fit(
+        &self,
+        _model_id: &ModelId,
+        _context_choice: ContextChoice,
+    ) -> bool {
         true
     }
-}
-
-/// How a catalog model serves without its catalog drafter, which depends on the release material
-/// and this computer, never on the files here. `withheld`: the engine binds that drafter and the model
-/// doesn't fit with it, so it is served plain whether or not the drafter is here: it then loads
-/// when it fits plain, and is otherwise refused with its own shortfall. `built_in_heads`: its target
-/// has built-in heads the engine binds and that keep it fitting, which serve while the catalog
-/// drafter is not on this computer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CatalogDrafterFit {
-    pub withheld: bool,
-    pub built_in_heads: bool,
 }
 
 /// The bytes of a drafter's GGUF: the digest of its header and its size, and its Hub SHA-256 when
@@ -186,6 +211,23 @@ impl DrafterContent {
     }
 }
 
+impl ManagedModelStore {
+    /// The file on this computer, in any location, holding these drafter bytes, from the copy
+    /// that takes precedence; only a copy whose inspection found it valid.
+    #[must_use]
+    pub fn installed_drafter_path(&self, content: &DrafterContent) -> Option<PathBuf> {
+        let snapshot = self.installed_packages.read().ok()?;
+        snapshot
+            .records
+            .values()
+            .filter(|record| content.held_by(record))
+            .filter(|record| matches!(record.installed.validation, PackageValidation::Valid))
+            .filter_map(|record| occurrence(self.config.root.as_path(), record))
+            .min_by_key(|occurrence| occurrence.precedence)
+            .map(|occurrence| occurrence.primary)
+    }
+}
+
 struct NoEnrichment;
 
 impl CustomModelEnrichment for NoEnrichment {
@@ -201,18 +243,22 @@ pub(crate) struct LocalModelsContext {
     enrichment: RwLock<Arc<dyn CustomModelEnrichment>>,
     generation: AtomicU64,
     configuration_generation: AtomicU64,
-    changes: tokio::sync::broadcast::Sender<ModelDomainInvalidation>,
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl LocalModelsContext {
-    pub(crate) fn new() -> Self {
-        let (changes, _) = tokio::sync::broadcast::channel(32);
+    pub(crate) fn with_initial_generation(initial_generation: u64) -> Self {
+        let (changes, _) = tokio::sync::watch::channel(initial_generation);
         Self {
             enrichment: RwLock::new(Arc::new(NoEnrichment)),
-            generation: AtomicU64::new(0),
+            generation: AtomicU64::new(initial_generation),
             configuration_generation: AtomicU64::new(0),
             changes,
         }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -225,27 +271,204 @@ impl ModelDomainResolver {
         self.custom_model_enrichment_changed();
     }
 
-    /// How a catalog model serves without its catalog drafter.
-    pub(crate) fn catalog_drafter_fit(&self, model_id: &ModelId) -> CatalogDrafterFit {
+    /// Why a not-yet-installed Explore model's recommended drafter is withheld on this machine,
+    /// when withheld.
+    pub fn explore_drafter_withheld_reason(
+        &self,
+        model_id: &ModelId,
+    ) -> Option<DrafterWithheldReason> {
+        let context_choice = self.model_context_choice(model_id);
         self.local
             .enrichment
             .read()
-            .map(|enrichment| enrichment.catalog_drafter_fit(model_id))
-            .unwrap_or_default()
+            .ok()
+            .and_then(|enrichment| enrichment.explore_drafter_withheld_reason(model_id, context_choice))
     }
 
-    /// Whether how a catalog model serves without its catalog drafter is known yet.
-    pub(crate) fn knows_catalog_drafter_fit(&self, model_id: &ModelId) -> bool {
+    /// Whether a not-yet-installed Explore model's recommended drafter is withheld on this machine.
+    pub fn explore_drafter_withheld(&self, model_id: &ModelId) -> bool {
+        self.explore_drafter_withheld_reason(model_id).is_some()
+    }
+
+    /// Whether a not-yet-installed Explore model's drafter fit is known yet for its current
+    /// configured context choice.
+    pub fn knows_explore_drafter_fit(&self, model_id: &ModelId) -> bool {
+        let context_choice = self.model_context_choice(model_id);
         self.local
             .enrichment
             .read()
-            .map(|enrichment| enrichment.knows_catalog_drafter_fit(model_id))
+            .map(|enrichment| enrichment.knows_explore_drafter_fit(model_id, context_choice))
+            .unwrap_or(true)
+    }
+
+    /// Whether an installed model's local automatic-drafter fit is known for `(target_id, context_choice)`.
+    pub fn knows_local_drafter_fit(
+        &self,
+        model_id: &ModelId,
+        target_id: &str,
+        context_choice: ContextChoice,
+    ) -> bool {
+        self.local
+            .enrichment
+            .read()
+            .map(|enrichment| enrichment.knows_local_drafter_fit(model_id, target_id, context_choice))
             .unwrap_or(true)
     }
 
     /// Republishes the local-models list after the enrichment's knowledge changed.
     pub fn custom_model_enrichment_changed(&self) {
         self.local_models_changed();
+    }
+
+    /// Resolves a raw model identifier (canonical `hf:` / `local:` or legacy `<base>:<variant>`)
+    /// to its canonical [`ModelId`].
+    pub fn resolve_model_id(&self, raw: &str) -> Result<ModelId, InventoryError> {
+        if let Ok(id) = raw.parse::<ModelId>() {
+            return Ok(id);
+        }
+        if let Some(definition) = self
+            .catalog
+            .models
+            .iter()
+            .find(|definition| legacy_catalog_id_str(definition) == raw)
+        {
+            return Ok(explore_model_id(definition));
+        }
+        let retired = self.retired_legacy_aliases()?;
+        if let Some(id) = retired.get(raw) {
+            return Ok(id.clone());
+        }
+        Err(InventoryError::NotFound(raw.to_owned()))
+    }
+
+    /// Canonical [`ModelId`] for an existing `ModelId` (identity; retained for clarity).
+    pub fn canonical_model_id(&self, model_id: ModelId) -> Result<ModelId, InventoryError> {
+        Ok(model_id)
+    }
+
+    /// The serving configuration for any installed/local model.
+    pub fn serving_configuration(
+        &self,
+        model_id: &ModelId,
+    ) -> Result<ModelServingConfiguration, InventoryError> {
+        self.custom_serving_configuration(model_id)
+    }
+
+    /// The configured drafter choice for `model_id` (`DrafterChoice::Auto` when unconfigured).
+    pub fn drafter_choice(&self, model_id: &ModelId) -> Result<DrafterChoice, InventoryError> {
+        let configuration = self.inventory.local_models_configuration()?;
+        Ok(configuration
+            .drafters
+            .iter()
+            .find(|attachment| attachment.model_id == *model_id)
+            .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone()))
+    }
+
+    /// The configuration to assess for `subject`: the local model's serving configuration if
+    /// installed, else the Explore model's desired configuration (with its separate drafter
+    /// stripped if withheld).
+    pub fn assessment_configuration(
+        &self,
+        subject: &ModelAssessmentSubject,
+    ) -> Result<ModelServingConfiguration, InventoryError> {
+        let model_id = subject.model_id();
+        if let Ok(configuration) = self.custom_serving_configuration(model_id) {
+            return Ok(configuration);
+        }
+        if let Some(definition) = self
+            .catalog
+            .models
+            .iter()
+            .find(|definition| explore_model_id(definition) == *model_id)
+        {
+            let mut configuration = definition.configuration.clone();
+            if self.explore_drafter_withheld(model_id) {
+                let target = catalog_target(definition).clone();
+                configuration.bundle = ServableModelBundle::Standalone { package: target };
+            }
+            return Ok(configuration);
+        }
+        Err(InventoryError::NotFound(model_id.to_string()))
+    }
+
+    /// Whether assessing `subject` should wait for Explore drafter fit to finish first.
+    pub fn awaits_explore_drafter_fit(&self, subject: &ModelAssessmentSubject) -> bool {
+        let model_id = subject.model_id();
+        let installed = self.custom_serving_configuration(model_id).is_ok();
+        !installed
+            && self
+                .catalog
+                .models
+                .iter()
+                .any(|definition| {
+                    explore_model_id(definition) == *model_id
+                        && matches!(
+                            definition.configuration.bundle,
+                            ServableModelBundle::SpeculativeDecoding { .. }
+                        )
+                })
+            && !self.knows_explore_drafter_fit(model_id)
+    }
+
+    /// Whether assessing `subject` should wait for its automatic drafter fit at the current
+    /// context choice to finish first (both installed `DrafterChoice::Auto` models and
+    /// not-yet-installed Explore models with speculative drafters).
+    pub fn awaits_drafter_fit(&self, subject: &ModelAssessmentSubject) -> bool {
+        let model_id = subject.model_id();
+        if let Ok(configuration) = self.custom_serving_configuration(model_id) {
+            if self.drafter_choice(model_id).ok() != Some(DrafterChoice::Auto) {
+                return false;
+            }
+            let target_id = match &configuration.bundle {
+                ServableModelBundle::Standalone { package }
+                | ServableModelBundle::SpeculativeDecoding { target: package, .. } => &package.id.0,
+            };
+            let context_choice = self.model_context_choice(model_id);
+            return !self.knows_local_drafter_fit(model_id, target_id, context_choice);
+        }
+        self.awaits_explore_drafter_fit(subject)
+    }
+
+    /// Why `model_id` is currently withheld from using its recommended drafter, if withheld.
+    pub fn model_drafter_withheld_reason(
+        &self,
+        model_id: &ModelId,
+    ) -> Option<DrafterWithheldReason> {
+        if let Ok(projection) = self.local_projection()
+            && let Some(projected) = projection
+                .models
+                .iter()
+                .chain(&projection.hidden)
+                .find(|projected| projected.model.model_id == *model_id)
+        {
+            return projected.model.drafter_withheld_reason.or_else(|| {
+                projected
+                    .model
+                    .drafter_withheld
+                    .then_some(DrafterWithheldReason::DoesNotFit)
+            });
+        }
+        self.explore_drafter_withheld_reason(model_id)
+    }
+
+    /// Whether `model_id` is currently withheld from using its recommended drafter.
+    pub fn model_drafter_withheld(&self, model_id: &ModelId) -> bool {
+        self.model_drafter_withheld_reason(model_id).is_some()
+    }
+
+    /// The serving context choice configured for `model_id` (`Auto` when none is configured).
+    pub fn model_context_choice(&self, model_id: &ModelId) -> ContextChoice {
+        self.inventory
+            .local_models_configuration()
+            .ok()
+            .and_then(|configuration| {
+                configuration
+                    .contexts
+                    .iter()
+                    .find(|attachment| attachment.model_id == *model_id)
+                    .map(|attachment| attachment.context)
+            })
+            .unwrap_or(ContextChoice::Auto)
     }
 
     /// Republishes the local-models list after something it shows changed without the inventory.
@@ -256,10 +479,7 @@ impl ModelDomainResolver {
 
     fn publish_local_change(&self) {
         if let Ok(revision) = self.local_revision() {
-            let _ = self
-                .local
-                .changes
-                .send(ModelDomainInvalidation { revision });
+            self.local.changes.send_replace(revision);
         }
     }
 
@@ -278,7 +498,7 @@ impl ModelDomainResolver {
             + self.local.generation.load(Ordering::Acquire))
     }
 
-    fn local_projection(&self) -> Result<LocalProjection, InventoryError> {
+    pub(crate) fn local_projection(&self) -> Result<LocalProjection, InventoryError> {
         let installed = self.inventory.installed_packages_response()?;
         let configuration = self.inventory.local_models_configuration()?;
         let enrichment = self
@@ -291,14 +511,12 @@ impl ModelDomainResolver {
             self.inventory.installed_packages.read().map_err(|_| {
                 InventoryError::Internal("installed package lock poisoned".to_owned())
             })?;
-        let catalog_drafters = self.catalog_drafter_revisions();
         let mut projection = project(
             &records,
             &configuration,
             &self.catalog,
             enrichment.as_ref(),
             &self.inventory,
-            &catalog_drafters,
         );
         self.upstream.annotate(
             projection
@@ -313,30 +531,8 @@ impl ModelDomainResolver {
         Ok(projection)
     }
 
-    /// Every drafter package each catalog model has had: the packages recorded as its drafter
-    /// dependency, earlier revisions included, by catalog model.
-    fn catalog_drafter_revisions(&self) -> CatalogDrafterRevisions {
-        let mut revisions = CatalogDrafterRevisions::new();
-        if let Ok(affiliations) = self.inventory.catalog_affiliations.read() {
-            for affiliation in affiliations
-                .entries()
-                .filter(|affiliation| affiliation.role == CatalogPackageRole::Dependency)
-            {
-                revisions
-                    .entry(ModelId::catalog(
-                        &affiliation.model_id,
-                        &affiliation.variant_id,
-                    ))
-                    .or_default()
-                    .insert(affiliation.package_id.clone());
-            }
-        }
-        revisions
-    }
-
-    /// The separate drafter packages custom models use (the drafter each serves with, or downloads
-    /// with its target), and whether some model's automatic drafter isn't worked out yet, when it
-    /// may be about to use any catalog drafter.
+    /// The separate drafter packages models use (the drafter each serves with, or downloads with
+    /// its target), and whether some model's automatic drafter isn't worked out yet.
     pub(crate) fn custom_drafter_use(&self) -> Result<CustomDrafterUse, InventoryError> {
         let projection = self.local_projection()?;
         let projected = || projection.models.iter().chain(&projection.hidden);
@@ -351,29 +547,12 @@ impl ModelDomainResolver {
         })
     }
 
-    /// The Magnitude-owned drafter packages no model uses: not the drafter of an installed
-    /// catalog model, and not the drafter any custom model serves with.
+    /// The Magnitude-owned drafter packages no model uses.
     fn unused_drafter_packages(&self) -> Result<Vec<ModelPackageId>, InventoryError> {
         let custom = self.custom_drafter_use()?;
-        let installed = self.inventory.catalog_packages_response()?;
-        let present = installed
-            .packages
-            .iter()
-            .map(|entry| &entry.package.id)
-            .collect::<BTreeSet<_>>();
-        let mut used = self
-            .catalog
-            .models
-            .iter()
-            .filter(|definition| {
-                custom.pending || present.contains(&crate::lineage::catalog_target(definition).id)
-            })
-            .filter_map(|definition| separate_draft(&definition.configuration.bundle))
-            .collect::<BTreeSet<_>>();
-        used.extend(custom.used);
-        // A drafter stays while any model here would use it: as its recommended drafter or its
-        // catalog model's drafter (even with its drafter turned off), or as a drafter from its own
-        // repository.
+        let mut used = custom.used;
+        // A drafter stays while any model here would use it: as its recommended drafter, a
+        // curated drafter it matches (even with its drafter turned off), or from its own repo.
         let projection = self.local_projection()?;
         let projected = projection.models.iter().chain(&projection.hidden);
         used.extend(
@@ -381,6 +560,16 @@ impl ModelDomainResolver {
                 .clone()
                 .flat_map(|model| model.candidate_drafters.iter().cloned()),
         );
+        if custom.pending {
+            // While automatic drafter enrichment is pending for any model, preserve curated
+            // drafters until enrichment resolves.
+            used.extend(
+                self.catalog
+                    .models
+                    .iter()
+                    .filter_map(|definition| separate_draft(&definition.configuration.bundle)),
+            );
+        }
         let repositories = projected
             .filter_map(|model| model.lineage_repository.as_deref())
             .map(str::to_lowercase)
@@ -417,15 +606,14 @@ impl ModelDomainResolver {
     /// Why drafter pruning may not delete `package_id`, checked against the inventory right
     /// before the deletion and whatever the reference accounting decided. Pruning deletes only a
     /// package of Magnitude's that holds drafter files alone (never a target's weights, which a
-    /// model with built-in heads also is), that no installed catalog model's bundle and no custom
-    /// model uses, and that shares no file with another package. Whether a resident model has it
-    /// loaded is the residency's admission, at the removal itself.
+    /// model with built-in heads also is), that no model uses, and that shares no file with
+    /// another package. Whether a resident model has it loaded is the residency's admission, at
+    /// the removal itself.
     pub(crate) fn drafter_prune_refusal(
         &self,
         package_id: &ModelPackageId,
     ) -> Result<Option<&'static str>, InventoryError> {
         let projection = self.local_projection()?;
-        let installed = self.inventory.catalog_packages_response()?;
         let records =
             self.inventory.installed_packages.read().map_err(|_| {
                 InventoryError::Internal("installed package lock poisoned".to_owned())
@@ -461,30 +649,7 @@ impl ModelDomainResolver {
         let holds = |other: &ModelPackage| {
             &other.id == package_id || other.files.iter().any(|file| files.contains(&file.id))
         };
-        if self
-            .catalog
-            .models
-            .iter()
-            .any(|definition| holds(crate::lineage::catalog_target(definition)))
-        {
-            return Ok(Some("it holds a catalog model's target"));
-        }
-        let present = installed
-            .packages
-            .iter()
-            .map(|entry| &entry.package.id)
-            .collect::<BTreeSet<_>>();
-        if self
-            .catalog
-            .models
-            .iter()
-            .filter(|definition| present.contains(&crate::lineage::catalog_target(definition).id))
-            .flat_map(crate::inventory::catalog_packages)
-            .any(|(package, _)| holds(package))
-        {
-            return Ok(Some("an installed catalog model uses it"));
-        }
-        let custom_uses = projection
+        let used_by_model = projection
             .models
             .iter()
             .chain(&projection.hidden)
@@ -496,8 +661,8 @@ impl ModelDomainResolver {
                             .any(|package| holds(package))
                     })
             });
-        if custom_uses {
-            return Ok(Some("a custom model uses it"));
+        if used_by_model {
+            return Ok(Some("a model uses it"));
         }
         if records.shares_managed_files(package_id, &BTreeSet::new()) {
             return Ok(Some("another package is served from its files"));
@@ -538,6 +703,23 @@ impl ModelDomainResolver {
             .unwrap_or_default())
     }
 
+    /// The drafter a custom model's download of its drafter fetches: the one its choice serves
+    /// with (under `Auto`, the recommended one) when it is not on this computer or has an update.
+    /// It is what the projection attaches, so a drafter shown missing is always the one fetched.
+    pub fn custom_model_fetched_drafter(
+        &self,
+        model_id: &ModelId,
+    ) -> Result<Option<DrafterReference>, InventoryError> {
+        let projection = self.local_projection()?;
+        Ok(projection
+            .models
+            .into_iter()
+            .chain(projection.hidden)
+            .find(|projected| &projected.model.model_id == model_id)
+            .ok_or_else(|| InventoryError::NotFound(model_id.to_string()))?
+            .fetched_drafter)
+    }
+
     pub(crate) fn custom_serving_configuration(
         &self,
         model_id: &ModelId,
@@ -568,7 +750,7 @@ impl ModelDomainResolver {
 }
 
 #[derive(Default)]
-struct LocalProjection {
+pub(crate) struct LocalProjection {
     revision: u64,
     reconciliation_complete: bool,
     models: Vec<ProjectedModel>,
@@ -577,7 +759,7 @@ struct LocalProjection {
 }
 
 impl LocalProjection {
-    fn response(self) -> LocalModelsResponse {
+    pub(crate) fn response(self) -> LocalModelsResponse {
         LocalModelsResponse {
             revision: self.revision,
             reconciliation_complete: self.reconciliation_complete,
@@ -594,7 +776,7 @@ pub(crate) struct CustomDrafterUse {
 }
 
 struct ProjectedModel {
-    model: CustomModel,
+    model: LocalModel,
     locations: Vec<PathBuf>,
     lineage_repository: Option<String>,
     candidate_drafters: Vec<ModelPackageId>,
@@ -603,6 +785,7 @@ struct ProjectedModel {
     managed_packages: Vec<ModelPackageId>,
     drafter_pending: bool,
     awaited_drafter: Option<ModelPackageId>,
+    fetched_drafter: Option<DrafterReference>,
 }
 
 /// A model whose family is withheld from serving: the architecture its target declares, and the
@@ -683,26 +866,7 @@ impl Occurrence<'_> {
 }
 
 fn record_base(managed_root: &Path, record: &InstalledPackageRecord) -> Option<PathBuf> {
-    match (&record.model.location, &record.model.source) {
-        (
-            ModelLocation::MagnitudeCache { .. },
-            ModelSource::HuggingFace {
-                repository, commit, ..
-            },
-        ) => Some(
-            managed_root
-                .join("hub")
-                .join(hf_repo_dir(repository))
-                .join("snapshots")
-                .join(commit),
-        ),
-        (ModelLocation::HuggingFaceCache { cache_root, .. }, _) => Some(cache_root.clone()),
-        (ModelLocation::External { root, .. } | ModelLocation::Directory { root, .. }, _) => {
-            Some(root.clone())
-        }
-        (ModelLocation::File { path, .. }, _) => path.parent().map(Path::to_path_buf),
-        (ModelLocation::MagnitudeCache { .. }, ModelSource::Local { .. }) => None,
-    }
+    crate::service::location_base_path(managed_root, &record.model.location, &record.model.source)
 }
 
 fn hub_file(repository: &str, selector: &str) -> Option<HubFile> {
@@ -719,13 +883,7 @@ fn occurrence<'a>(
     record: &'a InstalledPackageRecord,
 ) -> Option<Occurrence<'a>> {
     let base = record_base(managed_root, record)?;
-    let primary_file = record
-        .installed
-        .package
-        .files
-        .iter()
-        .filter(|file| file.role == ModelFileRole::Weights)
-        .min_by(|left, right| left.path.cmp(&right.path))?;
+    let primary_file = record.installed.package.primary_weights()?;
     let selector = primary_file
         .path
         .components()
@@ -870,6 +1028,19 @@ impl<'a> CopyGroup<'a> {
             })
         })
     }
+
+    /// The Hugging Face repository and commit of any Magnitude-stored copy in `~/.magnitude/models/hub`
+    /// (covering both newly added models and v0.3.14 upgrades whose installs predate `config.added`).
+    fn managed_hub_target(&self) -> Option<(HuggingFaceRepositoryId, String)> {
+        self.occurrences.iter().find_map(|occurrence| {
+            if occurrence.origin() != ModelPackageInstallationOrigin::Magnitude {
+                return None;
+            }
+            let hub = occurrence.hub.as_ref()?;
+            let repository = HuggingFaceRepositoryId::new(hub.file.repository.clone()).ok()?;
+            Some((repository, hub.commit.clone()))
+        })
+    }
 }
 
 fn custom_profile(installed: &InstalledModelPackage) -> ServingProfile {
@@ -900,13 +1071,58 @@ fn file_stem(path: &Path) -> String {
         .to_owned()
 }
 
+/// Maps each canonical `ModelId` to its legacy `<base>:<variant>` alias strings (from current
+/// Explore entries and any one-time startup read of `catalog-affiliations.json`).
+fn model_legacy_aliases(
+    snapshot: &InstalledPackageSnapshot,
+    catalog: &RecommendableModelCatalog,
+    legacy_package_aliases: &BTreeMap<ModelPackageId, Vec<String>>,
+) -> BTreeMap<ModelId, Vec<String>> {
+    let mut by_model = BTreeMap::<ModelId, BTreeSet<String>>::new();
+    for definition in &catalog.models {
+        by_model
+            .entry(explore_model_id(definition))
+            .or_default()
+            .insert(legacy_catalog_id_str(definition));
+    }
+    if !legacy_package_aliases.is_empty() {
+        let mut by_legacy = BTreeMap::<String, BTreeSet<ModelId>>::new();
+        for record in snapshot.records.values() {
+            if record.installed.origin != ModelPackageInstallationOrigin::Magnitude {
+                continue;
+            }
+            let Some(aliases) = legacy_package_aliases.get(&record.installed.package.id) else {
+                continue;
+            };
+            let Some(model_id) = record.model_id() else {
+                continue;
+            };
+            for alias in aliases {
+                by_legacy
+                    .entry(alias.clone())
+                    .or_default()
+                    .insert(model_id.clone());
+            }
+        }
+        for (alias, ids) in by_legacy {
+            let mut iter = ids.into_iter();
+            if let (Some(id), None) = (iter.next(), iter.next()) {
+                by_model.entry(id).or_default().insert(alias);
+            }
+        }
+    }
+    by_model
+        .into_iter()
+        .map(|(id, aliases)| (id, aliases.into_iter().collect()))
+        .collect()
+}
+
 fn project(
     snapshot: &InstalledPackageSnapshot,
     configuration: &LocalModelsConfiguration,
     catalog: &RecommendableModelCatalog,
     enrichment: &dyn CustomModelEnrichment,
     inventory: &ManagedModelStore,
-    catalog_drafters: &CatalogDrafterRevisions,
 ) -> LocalProjection {
     let managed_root = inventory.config.root.as_path();
     let architectures = &inventory.config.architectures;
@@ -931,16 +1147,6 @@ fn project(
             present
         },
     );
-    let catalog_content = occurrences
-        .iter()
-        .filter(|occurrence| {
-            matches!(
-                occurrence.record.installed.catalog_attribution,
-                InstalledCatalogAttribution::Attributed { .. }
-            )
-        })
-        .filter_map(Occurrence::content_key)
-        .collect::<BTreeSet<_>>();
 
     let mut projection = LocalProjection::default();
     let mut unsupported_paths = BTreeSet::new();
@@ -948,9 +1154,7 @@ fn project(
     for occurrence in &occurrences {
         match (occurrence.evidence, &occurrence.id, occurrence.content_key()) {
             (Some(evidence), Some(id), Some((digest, size))) => {
-                if matches!(evidence.role(architectures), GgufRole::Model { .. })
-                    && !catalog_content.contains(&(digest.clone(), size))
-                {
+                if matches!(evidence.role(architectures), GgufRole::Model { .. }) {
                     groups
                         .entry((id.clone(), digest, size))
                         .or_default()
@@ -993,18 +1197,22 @@ fn project(
     }
 
     let hidden = configuration.hidden.iter().collect::<BTreeSet<_>>();
+    let legacy_aliases = model_legacy_aliases(
+        snapshot,
+        catalog,
+        inventory.legacy_package_aliases.as_ref(),
+    );
     let context = ModelContext {
         configuration,
         architectures,
         catalog,
-        catalog_drafters,
+        legacy_aliases: &legacy_aliases,
         enrichment,
         cache: inventory.derived_cache(),
         occurrences: &occurrences,
         present: &present,
     };
     for (model_id, (added, group)) in identified {
-        // Hidden by its ID, or as an external copy of a catalog model the configuration hides.
         let hidden_copy = group
             .occurrences
             .iter()
@@ -1044,7 +1252,7 @@ fn unsupported_model(
     occurrence: &Occurrence<'_>,
     seen: &mut BTreeSet<PathBuf>,
 ) -> Option<UnsupportedLocalModel> {
-    let origin = CustomModelOrigin::Found {
+    let origin = LocalModelOrigin::Found {
         source: occurrence.found_source()?,
     };
     if !seen.insert(occurrence.primary.clone()) {
@@ -1074,7 +1282,7 @@ fn unreadable_directory(directory: &UnreadableDirectory) -> UnsupportedLocalMode
         .unwrap_or(&directory.path);
     UnsupportedLocalModel {
         display_name: within.display().to_string(),
-        origin: CustomModelOrigin::Found {
+        origin: LocalModelOrigin::Found {
             source: directory.source.clone(),
         },
         path: directory.path.clone(),
@@ -1092,13 +1300,13 @@ fn unreadable_reason(occurrence: &Occurrence<'_>) -> KnownUnsupportedReason {
     }
 }
 
-/// What every model's projection consults: the configuration, the catalog, the enrichment, every
-/// occurrence (drafters resolve among them) and the installed packages by identity.
+/// What every model's projection consults: the configuration, curated Explore metadata, enrichment,
+/// every occurrence (drafters resolve among them) and the installed packages by identity.
 struct ModelContext<'a> {
     configuration: &'a LocalModelsConfiguration,
     architectures: &'a RecognizedArchitectures,
     catalog: &'a RecommendableModelCatalog,
-    catalog_drafters: &'a CatalogDrafterRevisions,
+    legacy_aliases: &'a BTreeMap<ModelId, Vec<String>>,
     enrichment: &'a dyn CustomModelEnrichment,
     cache: &'a crate::ModelCache,
     occurrences: &'a [Occurrence<'a>],
@@ -1113,33 +1321,38 @@ impl ModelContext<'_> {
         group: &CopyGroup<'_>,
     ) -> Option<ProjectedModel> {
         let ModelContext {
-            configuration: _,
             architectures,
             catalog,
-            catalog_drafters,
+            legacy_aliases,
             enrichment,
             cache,
             occurrences,
             present,
+            ..
         } = self;
         let representative = group.best();
         let origin = match added {
-            Some(added) => CustomModelOrigin::Added {
+            Some(added) => LocalModelOrigin::Added {
                 repository: added.repository.clone(),
                 commit: added.revision.clone(),
             },
-            // Material only in the managed store that no added model pins is no longer a model
-            // anyone added; it is not published.
-            None => CustomModelOrigin::Found {
-                source: group
-                    .occurrences
-                    .iter()
-                    .find_map(|occurrence| occurrence.found_source())?,
+            None => match group.managed_hub_target() {
+                Some((repository, commit)) => LocalModelOrigin::Added { repository, commit },
+                None => LocalModelOrigin::Found {
+                    source: group
+                        .occurrences
+                        .iter()
+                        .find_map(|occurrence| occurrence.found_source())?,
+                },
             },
         };
         let installed = &representative.record.installed;
         let evidence = representative.evidence?;
         let hub = group.named();
+        let explore_match = catalog
+            .models
+            .iter()
+            .find(|definition| explore_model_id(definition) == model_id);
         let (presented_name, variant_label) = crate::candidate_files::model_presentation(
             &hub.map_or_else(
                 || representative.primary.clone(),
@@ -1155,8 +1368,15 @@ impl ModelContext<'_> {
             (Some(name), None) => name.to_owned(),
             _ => presented_name,
         };
-        let display_name = inspected.as_ref().map_or(display_name, |known| known.display_name.clone());
-        let variant_label = inspected.as_ref().map_or(variant_label, |known| Some(known.variant_label.clone()));
+        let display_name = explore_match
+            .map(|definition| definition.display_name.clone())
+            .or_else(|| inspected.as_ref().map(|known| known.display_name.clone()))
+            .unwrap_or(display_name);
+        let variant_label = explore_match
+            .map(|definition| Some(definition.variant_label.clone()))
+            .or_else(|| inspected.as_ref().map(|known| Some(known.variant_label.clone())))
+            .unwrap_or(variant_label);
+        let context_choice = self.context_choice(&model_id);
         let facts = CustomModelFacts {
             model_id: &model_id,
             origin: &origin,
@@ -1170,6 +1390,7 @@ impl ModelContext<'_> {
             name: evidence.name.as_deref(),
             architecture: evidence.architecture.as_deref(),
             base_models: &evidence.base_models,
+            context_choice,
         };
         let enriched = enrichment.enrich(&facts);
         let enrichment_known = enrichment.knows(&facts);
@@ -1180,11 +1401,24 @@ impl ModelContext<'_> {
             })
         });
 
+        let explore_drafter = explore_match.and_then(|definition| match &definition.configuration.bundle {
+            ServableModelBundle::SpeculativeDecoding {
+                draft_source: SpeculativeDraftSource::Separate { draft },
+                method,
+                ..
+            } => crate::catalog::drafter_reference_for_package(draft)
+                .map(|reference| (reference, method.clone())),
+            ServableModelBundle::SpeculativeDecoding {
+                draft_source: SpeculativeDraftSource::Embedded,
+                method,
+                ..
+            } => Some((DrafterReference::Embedded, method.clone())),
+            ServableModelBundle::Standalone { .. } => None,
+        });
         let choice = self.choice(&model_id);
         let resolve = |reference: DrafterReference, method: SpeculativeMethod| {
             let content = enrichment.drafter_content(&reference);
-            locate_drafter(reference, content, catalog, catalog_drafters, occurrences)
-                .binding(Ok(method))
+            locate_drafter(reference, content, occurrences).binding(Ok(method))
         };
         let mut automatic = enriched.drafters.iter().filter_map(|candidate| {
             Some(resolve(
@@ -1192,10 +1426,6 @@ impl ModelContext<'_> {
                 candidate.method.clone()?,
             ))
         });
-        // The drafter packages this model would use whatever its choice, so a turned-off drafter
-        // stays referenced while the model is here: its recommended drafter, the drafter of every
-        // catalog model it matches, even when a drafter beside it is recommended instead, and the
-        // drafter it chose by reference.
         let separate = |resolved: ResolvedDrafter| match resolved.source? {
             SpeculativeDraftSource::Separate { draft } => Some(draft.id),
             SpeculativeDraftSource::Embedded => None,
@@ -1207,48 +1437,63 @@ impl ModelContext<'_> {
             })
             .into_iter()
             .collect::<Vec<_>>();
-        candidate_drafters.extend(enriched.catalog_drafters.iter().filter_map(|model_id| {
-            separate(resolve(
-                DrafterReference::Catalog {
-                    model_id: model_id.clone(),
-                },
-                catalog_drafter_method(catalog, model_id)?,
-            ))
-        }));
-        // A drafter chosen by reference binds with the method the engine works out for it and
-        // this model; until it has, the model has no drafter for now rather than none.
+        candidate_drafters.extend(enriched.curated_drafters.iter().filter_map(
+            |(reference, method)| separate(resolve(reference.clone(), method.clone())),
+        ));
+        if choice == DrafterChoice::Auto
+            && let Some((reference, method)) = &explore_drafter
+            && let Some(id) = separate(resolve(reference.clone(), method.clone()))
+        {
+            candidate_drafters.push(id);
+        }
         let mut chosen_pending = false;
-        let drafter = match &choice {
-            DrafterChoice::None => None,
-            // The first automatic candidate on this computer now, so a recommended drafter that
-            // went missing gives way to the next one that binds; with none here, the recommended
-            // one, missing, which clients offer to add.
-            DrafterChoice::Auto => automatic.next().map(|recommended| {
-                if recommended.source.is_some() {
-                    return recommended;
+        let explore_withheld_reason = (choice == DrafterChoice::Auto)
+            .then_some(enriched.drafter_withheld_reason)
+            .flatten();
+        let (drafter, fetched_drafter) = match &choice {
+            DrafterChoice::None => (None, None),
+            DrafterChoice::Auto => match automatic.next() {
+                None => match explore_drafter {
+                    Some((reference, method)) if explore_withheld_reason.is_none() => {
+                        let resolved = resolve(reference, method);
+                        let fetched = resolved.fetched();
+                        (Some(resolved), fetched)
+                    }
+                    _ => (None, None),
+                },
+                Some(recommended) => {
+                    let fetched = recommended.fetched();
+                    let attached = if recommended.source.is_some() {
+                        recommended
+                    } else {
+                        automatic
+                            .find(|next| next.source.is_some())
+                            .unwrap_or(recommended)
+                    };
+                    (Some(attached), fetched)
                 }
-                automatic
-                    .find(|next| next.source.is_some())
-                    .unwrap_or(recommended)
-            }),
+            },
             DrafterChoice::Reference { reference } => {
                 let located = locate_drafter(
                     reference.clone(),
                     enrichment.drafter_content(reference),
-                    catalog,
-                    catalog_drafters,
                     occurrences,
                 );
                 if let Some(SpeculativeDraftSource::Separate { draft }) = &located.source {
                     candidate_drafters.push(draft.id.clone());
                 }
-                let chosen = located.chosen(chosen_method(reference, catalog, &enriched));
+                let fetched = located.fetched();
+                let chosen = located.chosen(chosen_method(reference, &enriched));
                 chosen_pending = chosen.is_none();
-                chosen
+                (chosen, fetched)
             }
         };
+        let drafter_withheld_reason = explore_withheld_reason.filter(|_| drafter.is_none());
+        let drafter_withheld = drafter_withheld_reason.is_some();
 
-        let profile = custom_profile(installed);
+        let profile = explore_match
+            .map(|definition| definition.configuration.profile.clone())
+            .unwrap_or_else(|| custom_profile(installed));
         let speculative = drafter.as_ref().and_then(|drafter| {
             Some((drafter.source.clone()?, drafter.attached.method.clone()?))
         });
@@ -1267,8 +1512,7 @@ impl ModelContext<'_> {
             profile: profile.clone(),
         };
         let mut installation = resolved_installation(installed);
-        // An added model whose same bytes are also in another location is partly Magnitude's.
-        if matches!(origin, CustomModelOrigin::Added { .. })
+        if matches!(origin, LocalModelOrigin::Added { .. })
             && group
                 .occurrences
                 .iter()
@@ -1283,25 +1527,14 @@ impl ModelContext<'_> {
         }
         let (state, configuration) = match effective_configuration_model(&serving, present) {
             EffectiveModel::Ready { model } => (
-                CustomModelState::Ready {
+                LocalModelState::Ready {
                     installation,
                     model,
-                    catalog_attribution: match &installed.catalog_attribution {
-                        InstalledCatalogAttribution::Failed { failure } => {
-                            CustomModelCatalogAttribution::Failed {
-                                failure: failure.clone(),
-                            }
-                        }
-                        InstalledCatalogAttribution::NotCatalogTarget
-                        | InstalledCatalogAttribution::Attributed { .. } => {
-                            CustomModelCatalogAttribution::NotInCatalog
-                        }
-                    },
                 },
                 Ok(serving),
             ),
             EffectiveModel::Unavailable { failure } => (
-                CustomModelState::Unavailable {
+                LocalModelState::Unavailable {
                     installation,
                     failure: failure.clone(),
                 },
@@ -1315,7 +1548,7 @@ impl ModelContext<'_> {
                 .files
                 .iter()
                 .filter(move |file| file.role == role)
-                .map(|file| CustomModelFile {
+                .map(|file| LocalModelFile {
                     path: representative.base.join(&file.path),
                     size_bytes: file.size_bytes,
                 })
@@ -1326,22 +1559,40 @@ impl ModelContext<'_> {
             .iter()
             .chain(projector.iter())
             .map(|file| file.size_bytes)
-            .sum();
-        // Only a model that serves is enriched; one that can't serve has no drafter to await.
+            .fold(0_u64, u64::saturating_add);
         let drafter_pending = (matches!(choice, DrafterChoice::Auto) && !enrichment_known
             || chosen_pending)
             && configuration.is_ok()
             && withheld.is_none();
+        let variant_of = inspected
+            .as_ref()
+            .and_then(|known| known.variant_of.clone())
+            .or_else(|| enriched.variant_of.clone());
+        let lineage_repository = group.lineage_repository();
+        let base_repositories =
+            crate::candidate_files::base_model_repositories(&evidence.base_models)
+                .into_iter()
+                .collect::<Vec<_>>();
+        let developer = explore_match
+            .map(|definition| definition.developer.clone())
+            .or_else(|| {
+                crate::model_developers().resolve(DeveloperEvidence {
+                    repository: lineage_repository.as_deref(),
+                    base_repositories: &base_repositories,
+                    variant_of: variant_of.as_ref(),
+                })
+            });
         Some(ProjectedModel {
             locations: group
                 .occurrences
                 .iter()
                 .map(|occurrence| occurrence.primary.clone())
                 .collect(),
-            lineage_repository: group.lineage_repository(),
+            lineage_repository,
             candidate_drafters,
             drafter_pending,
             awaited_drafter: None,
+            fetched_drafter,
             managed_packages: group
                 .occurrences
                 .iter()
@@ -1350,24 +1601,32 @@ impl ModelContext<'_> {
                 })
                 .map(|occurrence| occurrence.record.installed.package.id.clone())
                 .collect(),
-            model: CustomModel {
+            model: LocalModel {
+                legacy_aliases: legacy_aliases
+                    .get(&model_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                context_choice: self.context_choice(&model_id),
                 model_id,
                 origin,
                 display_name,
                 variant_label,
-                variant_of: inspected.as_ref().and_then(|known| known.variant_of.clone())
-                    .or_else(|| enriched.variant_of.clone()),
+                variant_of,
+                developer,
                 files,
                 size_bytes,
                 projector,
                 drafter_pending: drafter_pending && drafter.is_none(),
+                drafter_withheld,
+                drafter_withheld_reason,
                 drafter: drafter.map(|drafter| drafter.attached),
-                // A model whose drafter is turned off is offered none.
                 recommended_drafter: enriched
                     .recommended_drafter()
                     .filter(|_| choice != DrafterChoice::None)
                     .cloned(),
-                license: enriched.license
+                license: explore_match
+                    .map(|definition| definition.license.clone())
+                    .or(enriched.license)
                     .or_else(|| inspected.as_ref().and_then(|known| known.license.clone()))
                     .or_else(|| evidence.license.clone()),
                 profile,
@@ -1390,35 +1649,43 @@ impl ModelContext<'_> {
             .map_or(DrafterChoice::Auto, |attachment| attachment.drafter.clone())
     }
 
+    /// The context choice the configuration makes for a model; none is automatic.
+    fn context_choice(&self, model_id: &ModelId) -> ContextChoice {
+        self.configuration
+            .contexts
+            .iter()
+            .find(|attachment| attachment.model_id == *model_id)
+            .map_or(ContextChoice::Auto, |attachment| attachment.context)
+    }
+
     /// An added model whose target is not in the store yet: its row exists from the configuration,
     /// so its download shows as installation progress, and it cannot be served until it lands.
     fn pending_added(&self, added: &AddedModel) -> Option<ProjectedModel> {
         let model_id = added.model_id();
+        let explore_match = self
+            .catalog
+            .models
+            .iter()
+            .find(|definition| explore_model_id(definition) == model_id);
         let choice = self.choice(&model_id);
         let located = match &choice {
             DrafterChoice::Reference { reference } => Some(locate_drafter(
                 reference.clone(),
                 self.enrichment.drafter_content(reference),
-                self.catalog,
-                self.catalog_drafters,
                 self.occurrences,
             )),
             DrafterChoice::Auto | DrafterChoice::None => None,
         };
-        // The drafter it downloads with its target is in use while the target is still arriving.
         let awaited_drafter = located
             .as_ref()
             .and_then(|located| match &located.source {
                 Some(SpeculativeDraftSource::Separate { draft }) => Some(draft.id.clone()),
                 _ => None,
             });
-        // Its own verdict on a chosen drafter file waits for its files; a catalog drafter's method
-        // and built-in heads' are known.
         let drafter = match &choice {
             DrafterChoice::Reference { reference } => located.and_then(|located| {
                 located.chosen(chosen_method(
                     reference,
-                    self.catalog,
                     &CustomModelEnrichmentResult::default(),
                 ))
             }),
@@ -1433,21 +1700,38 @@ impl ModelContext<'_> {
             None,
         );
         let inspected = self.cache.read_model_presentation(&model_id, &added.revision);
+        let variant_of = inspected.as_ref().and_then(|known| known.variant_of.clone());
+        let developer = explore_match
+            .map(|definition| definition.developer.clone())
+            .or_else(|| {
+                crate::model_developers().resolve(DeveloperEvidence {
+                    repository: Some(added.repository.as_str()),
+                    base_repositories: &[],
+                    variant_of: variant_of.as_ref(),
+                })
+            });
         Some(ProjectedModel {
             locations: Vec::new(),
             lineage_repository: Some(added.repository.as_str().to_owned()),
             candidate_drafters: Vec::new(),
-            model: CustomModel {
-                origin: CustomModelOrigin::Added {
+            model: LocalModel {
+                origin: LocalModelOrigin::Added {
                     repository: added.repository.clone(),
                     commit: added.revision.clone(),
                 },
-                display_name: inspected.as_ref().map_or(display_name, |known| known.display_name.clone()),
-                variant_label: inspected.as_ref().map_or(variant_label, |known| Some(known.variant_label.clone())),
-                variant_of: inspected.as_ref().and_then(|known| known.variant_of.clone()),
+                display_name: explore_match
+                    .map(|definition| definition.display_name.clone())
+                    .or_else(|| inspected.as_ref().map(|known| known.display_name.clone()))
+                    .unwrap_or(display_name),
+                variant_label: explore_match
+                    .map(|definition| Some(definition.variant_label.clone()))
+                    .or_else(|| inspected.as_ref().map(|known| Some(known.variant_label.clone())))
+                    .unwrap_or(variant_label),
+                variant_of,
+                developer,
                 files: crate::candidate_files::split_set(added.path.as_str())
                     .into_iter()
-                    .map(|path| CustomModelFile {
+                    .map(|path| LocalModelFile {
                         path: PathBuf::from(path),
                         size_bytes: 0,
                     })
@@ -1455,14 +1739,26 @@ impl ModelContext<'_> {
                 size_bytes: 0,
                 projector: None,
                 drafter_pending: drafter.is_none() && choice != DrafterChoice::None,
+                drafter_withheld: false,
+                drafter_withheld_reason: None,
                 drafter,
                 recommended_drafter: None,
-                license: inspected.and_then(|known| known.license),
-                profile: ServingProfile {
-                    context_length: DEFAULT_EXTERNAL_CONTEXT,
-                },
-                state: CustomModelState::NotInstalled,
+                license: explore_match
+                    .map(|definition| definition.license.clone())
+                    .or_else(|| inspected.and_then(|known| known.license)),
+                profile: explore_match
+                    .map(|definition| definition.configuration.profile.clone())
+                    .unwrap_or(ServingProfile {
+                        context_length: DEFAULT_EXTERNAL_CONTEXT,
+                    }),
+                context_choice: self.context_choice(&model_id),
+                state: LocalModelState::NotInstalled,
                 update_commit: None,
+                legacy_aliases: self
+                    .legacy_aliases
+                    .get(&model_id)
+                    .cloned()
+                    .unwrap_or_default(),
                 model_id: model_id.clone(),
             },
             configuration: Err(ModelFailure {
@@ -1474,6 +1770,7 @@ impl ModelContext<'_> {
             managed_packages: Vec::new(),
             drafter_pending: false,
             awaited_drafter,
+            fetched_drafter: None,
         })
     }
 }
@@ -1488,9 +1785,6 @@ pub(crate) fn separate_draft(bundle: &ServableModelBundle) -> Option<ModelPackag
         _ => None,
     }
 }
-
-/// The drafter packages each catalog model has had, earlier revisions included.
-type CatalogDrafterRevisions = BTreeMap<ModelId, BTreeSet<ModelPackageId>>;
 
 struct ResolvedDrafter {
     attached: AttachedDrafter,
@@ -1513,6 +1807,14 @@ impl ResolvedDrafter {
         self
     }
 
+    /// The reference a download fetches for this drafter: one whose bytes are not on this
+    /// computer, or that serves with an earlier revision while a newer one is available.
+    fn fetched(&self) -> Option<DrafterReference> {
+        (matches!(self.attached.state, AttachedDrafterState::NotInstalled)
+            || self.attached.update_available)
+            .then(|| self.attached.reference.clone())
+    }
+
     /// A chosen drafter as it binds when `binding` is known; one that can't be used for its own
     /// reasons is shown as it is meanwhile, and any other is not worked out yet.
     fn chosen(self, binding: Option<DrafterBinding>) -> Option<Self> {
@@ -1524,33 +1826,14 @@ impl ResolvedDrafter {
     }
 }
 
-/// The method a catalog model's drafter binds with.
-fn catalog_drafter_method(
-    catalog: &RecommendableModelCatalog,
-    model_id: &ModelId,
-) -> Option<SpeculativeMethod> {
-    catalog
-        .models
-        .iter()
-        .find(|definition| catalog_id(definition) == *model_id)
-        .and_then(|definition| match &definition.configuration.bundle {
-            ServableModelBundle::SpeculativeDecoding { method, .. } => Some(method.clone()),
-            ServableModelBundle::Standalone { .. } => None,
-        })
-}
-
-/// How a drafter chosen by reference binds with a model: built-in heads as MTP, a catalog drafter
-/// with its catalog method, and any other drafter file as the engine's verdict on it for this
-/// model says, once it is worked out. A catalog model without a drafter has none, and
-/// [`locate_drafter`] rejects it.
+/// How a drafter chosen by reference binds with a model: built-in heads as MTP, and any other
+/// drafter file as the engine's verdict on it for this model says, once it is worked out.
 fn chosen_method(
     reference: &DrafterReference,
-    catalog: &RecommendableModelCatalog,
     enriched: &CustomModelEnrichmentResult,
 ) -> Option<DrafterBinding> {
     match reference {
         DrafterReference::Embedded => Some(Ok(SpeculativeMethod::Mtp)),
-        DrafterReference::Catalog { model_id } => catalog_drafter_method(catalog, model_id).map(Ok),
         DrafterReference::HuggingFace { .. } | DrafterReference::Local { .. } => {
             match enriched.verdict(reference)? {
                 DrafterVerdict::Bound { method, .. } => Some(Ok(method.clone())),
@@ -1563,33 +1846,12 @@ fn chosen_method(
     }
 }
 
-fn rejected(reference: DrafterReference, detail: String) -> ResolvedDrafter {
-    ResolvedDrafter {
-        attached: AttachedDrafter {
-            reference,
-            method: None,
-            state: AttachedDrafterState::Rejected {
-                reasons: vec![UnsupportedReason::Known(
-                    KnownUnsupportedReason::TargetMismatch {
-                        detail: detail.clone(),
-                    },
-                )],
-                detail,
-            },
-            update_available: false,
-        },
-        source: None,
-    }
-}
-
 /// Locates a drafter reference among the files on this computer: the file it names, or any file
 /// holding its bytes (`content`), wherever it is. A drafter that is not here yet leaves the model
 /// serving without one until it is. How it binds is [`ResolvedDrafter::binding`].
 fn locate_drafter(
     reference: DrafterReference,
     content: Option<DrafterContent>,
-    catalog: &RecommendableModelCatalog,
-    catalog_drafters: &CatalogDrafterRevisions,
     occurrences: &[Occurrence<'_>],
 ) -> ResolvedDrafter {
     let holding = |content: Option<&DrafterContent>, named: &dyn Fn(&Occurrence<'_>) -> bool| {
@@ -1650,53 +1912,6 @@ fn locate_drafter(
     };
     match &reference {
         DrafterReference::Embedded => embedded(reference),
-        DrafterReference::Catalog { model_id } => {
-            let Some(definition) = catalog
-                .models
-                .iter()
-                .find(|definition| catalog_id(definition) == *model_id)
-            else {
-                return rejected(reference.clone(), format!("{model_id} is not in the catalog"));
-            };
-            match &definition.configuration.bundle {
-                ServableModelBundle::SpeculativeDecoding {
-                    draft_source: SpeculativeDraftSource::Separate { draft },
-                    ..
-                } => {
-                    let content = DrafterContent::of_package(draft)
-                        .map(|catalog_content| catalog_content.merge(content));
-                    let current = holding(content.as_ref(), &|occurrence| {
-                        occurrence.record.installed.package.id == draft.id
-                    });
-                    // A catalog drafter with a new revision keeps serving with the earlier
-                    // revision of that catalog model's drafter until it is updated.
-                    let earlier = || {
-                        let revisions = catalog_drafters.get(model_id)?;
-                        holding(None, &|occurrence| {
-                            revisions.contains(&occurrence.record.installed.package.id)
-                        })
-                    };
-                    match current {
-                        Some(current) => separate(reference, Some(current)),
-                        None => match earlier() {
-                            Some(earlier) => {
-                                let mut resolved = separate(reference, Some(earlier));
-                                resolved.attached.update_available = true;
-                                resolved
-                            }
-                            None => separate(reference, None),
-                        },
-                    }
-                }
-                ServableModelBundle::SpeculativeDecoding {
-                    draft_source: SpeculativeDraftSource::Embedded,
-                    ..
-                } => embedded(reference),
-                ServableModelBundle::Standalone { .. } => {
-                    rejected(reference.clone(), format!("{model_id} has no drafter"))
-                }
-            }
-        }
         DrafterReference::HuggingFace {
             repository,
             commit,
@@ -1704,12 +1919,33 @@ fn locate_drafter(
         } => {
             let found = holding(content.as_ref(), &|occurrence| {
                 occurrence.hub.as_ref().is_some_and(|identity| {
-                    identity.file.repository == repository.as_str()
+                    identity.file.repository.eq_ignore_ascii_case(repository.as_str())
                         && identity.file.selector == *path
                         && identity.commit == *commit
                 })
             });
-            separate(reference, found)
+            match found {
+                Some(current) => separate(reference, Some(current)),
+                None => {
+                    // An earlier revision of the same Hugging Face drafter file keeps serving
+                    // with `update_available: true` until it is updated.
+                    let earlier = holding(None, &|occurrence| {
+                        occurrence.hub.as_ref().is_some_and(|identity| {
+                            identity.file.repository.eq_ignore_ascii_case(repository.as_str())
+                                && identity.file.selector == *path
+                                && identity.commit != *commit
+                        })
+                    });
+                    match earlier {
+                        Some(earlier) => {
+                            let mut resolved = separate(reference, Some(earlier));
+                            resolved.attached.update_available = true;
+                            resolved
+                        }
+                        None => separate(reference, None),
+                    }
+                }
+            }
         }
         DrafterReference::Local { path } => {
             let found = holding(None, &|occurrence| same_file(&occurrence.primary, path));
@@ -1720,7 +1956,9 @@ fn locate_drafter(
 
 pub struct ManagedLocalModels {
     resolver: Arc<ModelDomainResolver>,
-    remover: Arc<dyn CatalogPackageRemover>,
+    downloads: Arc<ManagedModelDownloads>,
+    remover: Arc<dyn PackageRemover>,
+    inventory_observer: Mutex<Option<Arc<dyn InstalledPackagesObserver>>>,
     watcher: Mutex<Option<RootWatcher>>,
     unwatched: Mutex<BTreeSet<PathBuf>>,
     readable: Mutex<BTreeMap<PathBuf, bool>>,
@@ -1728,15 +1966,17 @@ pub struct ManagedLocalModels {
 }
 
 impl ManagedLocalModels {
-    /// `remover` deletes pruned drafters with the residency's admission, which refuses a package
-    /// a resident model has loaded.
+    /// `remover` deletes packages with the residency's admission.
     pub(crate) fn new(
         resolver: Arc<ModelDomainResolver>,
-        remover: Arc<dyn CatalogPackageRemover>,
+        downloads: Arc<ManagedModelDownloads>,
+        remover: Arc<dyn PackageRemover>,
     ) -> Arc<Self> {
         let models = Arc::new_cyclic(|this| Self {
             resolver,
+            downloads,
             remover,
+            inventory_observer: Mutex::new(None),
             watcher: Mutex::new(None),
             unwatched: Mutex::new(BTreeSet::new()),
             readable: Mutex::new(BTreeMap::new()),
@@ -1746,6 +1986,18 @@ impl ManagedLocalModels {
         models.observe_readable_roots();
         models.start_root_recheck();
         models
+    }
+
+    pub(crate) fn attach_inventory_observer(
+        &self,
+        observer: Arc<dyn InstalledPackagesObserver>,
+    ) -> Result<(), InventoryError> {
+        self.inventory()
+            .set_installed_packages_observer(Arc::downgrade(&observer))?;
+        if let Ok(mut guard) = self.inventory_observer.lock() {
+            *guard = Some(observer);
+        }
+        Ok(())
     }
 
     /// Records which enabled locations can be read now, the baseline `recheck_roots` compares to.
@@ -1806,7 +2058,7 @@ impl ManagedLocalModels {
             for path in enabled {
                 let now = std::fs::read_dir(&path).is_ok();
                 if readable.insert(path.clone(), now) == Some(false) && now {
-                    affected.insert(crate::inventory::canonical_or_self(&path));
+                    affected.insert(crate::identity::stable_path(&path));
                 }
             }
         }
@@ -1848,8 +2100,17 @@ impl ManagedLocalModels {
             .iter()
             .map(|target| target.interest.clone())
             .collect::<BTreeSet<_>>();
+        let prior_errors = watcher
+            .as_ref()
+            .map(|existing| existing.watch_errors().clone())
+            .unwrap_or_default();
+        let was_unstarted = watcher.is_none()
+            && self
+                .unwatched
+                .lock()
+                .is_ok_and(|unwatched| !unwatched.is_empty());
         let this = self.this.clone();
-        *watcher = RootWatcher::start(targets, move |affected| {
+        *watcher = RootWatcher::start(targets, &prior_errors, move |affected| {
             if let Some(models) = this.upgrade() {
                 magnitude_service_utils::owner::spawn("a custom model rescan", async move { models.rescan_after_change(affected).await });
             }
@@ -1857,9 +2118,11 @@ impl ManagedLocalModels {
         let unwatched = match watcher.as_ref() {
             Some(watcher) => watcher.unwatched().clone(),
             None => {
-                tracing::warn!(
-                    "model location watcher could not start; every location is rescanned periodically"
-                );
+                if !was_unstarted {
+                    tracing::warn!(
+                        "model location watcher could not start; every location is rescanned periodically"
+                    );
+                }
                 interests
             }
         };
@@ -1868,11 +2131,19 @@ impl ManagedLocalModels {
         }
     }
 
+    async fn rewatch_async(&self) {
+        if let Some(models) = self.this.upgrade() {
+            let _ = tokio::task::spawn_blocking(move || models.rewatch()).await;
+        } else {
+            self.rewatch();
+        }
+    }
+
     async fn rescan_after_change(self: Arc<Self>, affected: BTreeSet<PathBuf>) {
         if let Err(error) = self.inventory().rescan_model_roots(affected).await {
             tracing::warn!(%error, "model location rescan failed");
         }
-        self.rewatch();
+        self.rewatch_async().await;
     }
 
     fn snapshot(&self) -> Result<LocalModelsResponse, InventoryError> {
@@ -1914,7 +2185,7 @@ impl LocalModels for ManagedLocalModels {
                     .fetch_add(1, Ordering::AcqRel);
                 self.resolver.publish_local_change();
                 self.resolver.upstream.wake();
-                self.rewatch();
+                self.rewatch_async().await;
             }
             Ok(configuration)
         })
@@ -1927,20 +2198,22 @@ impl LocalModels for ManagedLocalModels {
     fn refresh_local(&self) -> BoxFuture<'_, Result<LocalModelsResponse, InventoryError>> {
         Box::pin(async move {
             self.inventory().rescan_model_inventory().await?;
-            self.rewatch();
+            self.rewatch_async().await;
             self.snapshot()
         })
     }
 
-    /// Deletes only the managed-store copy of an added model. Found models are hidden through the
-    /// configuration; their files are never Magnitude's.
+    /// Deletes Magnitude-owned files of a model (target, unshared projector, and unshared
+    /// drafters). Files in external locations are never touched.
     fn remove_local(
         &self,
         model_id: &ModelId,
     ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>> {
         let model_id = model_id.clone();
         Box::pin(async move {
-            use magnitude_service_contracts::models::InstalledModelPackages as _;
+            self.inventory().ensure_installed_model_inventory().await?;
+            let model_id = self.resolver.canonical_model_id(model_id)?;
+            self.downloads.forget_requests_for(&model_id);
             let projection = self.resolver.local_projection()?;
             let projected = projection
                 .models
@@ -1948,22 +2221,35 @@ impl LocalModels for ManagedLocalModels {
                 .chain(&projection.hidden)
                 .find(|projected| projected.model.model_id == model_id)
                 .ok_or_else(|| InventoryError::NotFound(model_id.to_string()))?;
-            if !matches!(projected.model.origin, CustomModelOrigin::Added { .. }) {
+            if !matches!(projected.model.origin, LocalModelOrigin::Added { .. }) {
                 return Err(InventoryError::Unsupported(format!(
                     "{model_id} is not an added model; its files belong to their location"
                 )));
             }
-            let mut removed = false;
-            let mut freed_bytes = 0_u64;
-            for package_id in &projected.managed_packages {
-                let removal = self.inventory().remove_installed(package_id).await?;
-                removed |= removal.removed;
-                freed_bytes = freed_bytes.saturating_add(removal.freed_bytes);
+            let packages = projected.managed_packages.clone();
+            let removed = !packages.is_empty();
+            let freed_bytes = match removed {
+                true => self.remover.remove_packages(packages, LoadedPackages::Stop).await?,
+                false => 0,
+            };
+            // Clean up any Magnitude-owned drafters no remaining model references.
+            let mut total_freed = freed_bytes;
+            if let Ok(unused_drafters) = self.resolver.unused_drafter_packages() {
+                for package_id in unused_drafters {
+                    if self.resolver.drafter_prune_refusal(&package_id).ok().flatten().is_none()
+                        && let Ok(freed) = self
+                            .remover
+                            .remove_packages(vec![package_id], LoadedPackages::Keep)
+                            .await
+                    {
+                        total_freed = total_freed.saturating_add(freed);
+                    }
+                }
             }
             Ok(LocalModelRemoval {
                 model_id,
                 removed,
-                freed_bytes,
+                freed_bytes: total_freed,
             })
         })
     }
@@ -1979,7 +2265,7 @@ impl LocalModels for ManagedLocalModels {
                     tracing::warn!(package_id = %package_id.0, reason, "drafter pruning kept a package it may not delete");
                     continue;
                 }
-                match self.remover.remove_catalog_packages(vec![package_id.clone()]).await {
+                match self.remover.remove_packages(vec![package_id.clone()], LoadedPackages::Keep).await {
                     Ok(freed) => {
                         freed_bytes = freed_bytes.saturating_add(freed);
                         removed.push(package_id);
@@ -1996,10 +2282,9 @@ impl LocalModels for ManagedLocalModels {
     }
 
     fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation> {
-        domain_changes(
-            self.resolver.local_revision().unwrap_or_default(),
-            self.resolver.local.changes.subscribe(),
-        )
+        let receiver = self.resolver.local.changes.subscribe();
+        let initial = self.resolver.local_revision().unwrap_or_default();
+        domain_changes(initial, receiver)
     }
 }
 
@@ -2008,16 +2293,21 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    use crate::{
+        CatalogBaseId, CatalogQuant, CatalogVariantId, RecommendableModel,
+        RecommendableModelCatalog,
+    };
     use magnitude_service_contracts::models::{
-        DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict, LocalModelLabel, ModelAssessmentSubject, ModelRoot, ModelRootKind, ParsedModelId,
-        RecommendableModel,
+        DrafterAttachment, DrafterCategory, DrafterLineage, DrafterVerdict, LocalModel,
+        LocalModelLabel, LocalModelOrigin, LocalModelState, ModelAssessmentSubject, ModelRoot,
+        ModelRootKind, ParsedModelId,
     };
     use magnitude_service_contracts::{ContentIdentity, ModelInventory as _};
     use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::download::blob_key;
-    use crate::inventory::InventoryConfig;
+    use crate::inventory::{InventoryConfig, hf_repo_dir};
     use crate::test_gguf::{
         Meta, gguf_bytes, write_dflash_drafter, write_model, write_mtp_model, write_projector,
     };
@@ -2065,8 +2355,14 @@ mod tests {
                     diagnostics: Vec::new(),
                 },
             );
+            let downloads = Arc::new(
+                crate::ManagedModelDownloads::open(resolver.inventory.clone())
+                    .await
+                    .unwrap(),
+            );
             let local = ManagedLocalModels::new(
                 resolver.clone(),
+                downloads,
                 Arc::new(StoreRemover(resolver.inventory.clone())),
             );
             Self {
@@ -2182,6 +2478,7 @@ mod tests {
                 memory_bytes: 1,
             },
             automatic: false,
+            withheld_reason: None,
             on_this_computer: true,
             method: Some(method),
         }
@@ -2218,11 +2515,19 @@ mod tests {
         })
     }
 
-    fn ids(models: &[CustomModel]) -> Vec<String> {
+    fn ids(models: &[LocalModel]) -> Vec<String> {
         models
             .iter()
             .map(|model| model.model_id.to_string())
             .collect()
+    }
+
+    fn explore_id(definition: &RecommendableModel) -> ModelId {
+        crate::catalog::explore_model_id(definition)
+    }
+
+    fn legacy_id(definition: &RecommendableModel) -> String {
+        crate::catalog::legacy_catalog_id_str(definition)
     }
 
     fn sha256(bytes: &[u8]) -> String {
@@ -2319,13 +2624,13 @@ mod tests {
         );
         assert_eq!(
             listed.models[0].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::HuggingFaceCache
             }
         );
         assert!(matches!(
             listed.models[0].state,
-            CustomModelState::Ready { .. }
+            LocalModelState::Ready { .. }
         ));
     }
 
@@ -2399,7 +2704,7 @@ mod tests {
             .iter()
             .find(|model| model.model_id.as_str() == "hf:owner/Shared-GGUF/Shared-Q4_K_M.gguf")
             .unwrap();
-        assert!(matches!(shared.state, CustomModelState::Ready { .. }));
+        assert!(matches!(shared.state, LocalModelState::Ready { .. }));
         assert_eq!(shared.files[0].path, snapshot.join("Shared-Q4_K_M.gguf"));
 
         let inventory = fixture.inventory();
@@ -2428,7 +2733,6 @@ mod tests {
             snapshot.join("Shared-Q4_K_M.gguf")
         );
         assert!(!inventory.plan_delete(&model.id).await.unwrap().supported);
-        assert!(inventory.delete(&model.id).await.is_err());
         assert!(snapshot.join("Shared-Q4_K_M.gguf").is_file());
     }
 
@@ -2473,7 +2777,7 @@ mod tests {
         );
         assert_eq!(
             vision.origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::LmStudio
             }
         );
@@ -2618,7 +2922,7 @@ mod tests {
                 .find(|model| model.model_id.as_str() == id)
                 .map(|model| model.origin.clone())
         };
-        let llama_cpp = Some(CustomModelOrigin::Found {
+        let llama_cpp = Some(LocalModelOrigin::Found {
             source: FoundSource::LlamaCpp,
         });
         assert_eq!(listed.models.len(), 4, "{:?}", ids(&listed.models));
@@ -2632,7 +2936,7 @@ mod tests {
         );
         assert_eq!(
             source("hf:owner/Shared-GGUF/Shared-Q4_K_M.gguf"),
-            Some(CustomModelOrigin::Found {
+            Some(LocalModelOrigin::Found {
                 source: FoundSource::HuggingFaceCache
             })
         );
@@ -2846,14 +3150,13 @@ mod tests {
             listed
                 .models
                 .iter()
-                .all(|model| matches!(model.state, CustomModelState::Ready { .. }))
+                .all(|model| matches!(model.state, LocalModelState::Ready { .. }))
         );
         let model = ollama_inventory_model(&fixture, "linked:latest").await;
         let inventory = fixture.inventory();
         let resolved = inventory.resolve_ready(&model.id).await.unwrap();
         assert_eq!(resolved.components[0].path, blob);
         assert!(!inventory.plan_delete(&model.id).await.unwrap().supported);
-        assert!(inventory.delete(&model.id).await.is_err());
         assert!(fs::symlink_metadata(&blob).unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&elsewhere).unwrap(), linked);
     }
@@ -2896,7 +3199,7 @@ mod tests {
         );
         assert!(matches!(
             listed.models[0].state,
-            CustomModelState::Ready { .. }
+            LocalModelState::Ready { .. }
         ));
         let model = ollama_inventory_model(&fixture, "qwen3.5:0.8b").await;
         fixture.inventory().resolve_ready(&model.id).await.unwrap();
@@ -3029,7 +3332,7 @@ mod tests {
         assert_eq!(unsupported.display_name, "qwen3.5:4b");
         assert_eq!(
             unsupported.origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::Ollama
             }
         );
@@ -3049,7 +3352,7 @@ mod tests {
     /// model stays not installed.
     #[tokio::test]
     async fn an_added_non_target_version_from_a_catalog_repository_is_an_installed_custom_model() {
-        use magnitude_service_contracts::models::{CatalogModelState, InstalledModelPackages as _};
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
         let quant = |description: &str| {
             gguf_bytes(
                 &[
@@ -3077,6 +3380,7 @@ mod tests {
             .clone();
         assert!(target.properties.intrinsic_quality_id.is_some());
         let catalog = vec![catalog_definition(target)];
+        let explore_target_id = explore_id(&catalog[0]);
 
         let fixture = Fixture::new().await;
         publish_managed(
@@ -3102,16 +3406,13 @@ mod tests {
                 .find(|model| model.model_id == id)
                 .unwrap_or_else(|| panic!("the added model is listed (restarted: {restarted}): {listed:#?}"));
             assert!(
-                matches!(model.state, CustomModelState::Ready { .. }),
+                matches!(model.state, LocalModelState::Ready { .. }),
                 "the added model is installed (restarted: {restarted}): {:?}",
                 model.state
             );
             assert!(
-                matches!(
-                    fixture.resolver.catalog_snapshot().unwrap().models[0].local_state,
-                    CatalogModelState::NotInstalled
-                ),
-                "the catalog model is not installed (restarted: {restarted})"
+                !listed.models.iter().any(|model| model.model_id == explore_target_id),
+                "the uninstalled Explore target is not listed as installed (restarted: {restarted})"
             );
         }
     }
@@ -3140,12 +3441,12 @@ mod tests {
                 .find(|model| model.model_id == id)
                 .unwrap();
             match &model.state {
-                CustomModelState::Ready { installation, .. }
-                | CustomModelState::Unavailable { installation, .. } => {
+                LocalModelState::Ready { installation, .. }
+                | LocalModelState::Unavailable { installation, .. } => {
                     let ResolvedModelInstallation::Resolved { ownership, .. } = installation;
                     *ownership
                 }
-                CustomModelState::NotInstalled => panic!("the added model is installed"),
+                LocalModelState::NotInstalled => panic!("the added model is installed"),
             }
         };
 
@@ -3320,7 +3621,7 @@ mod tests {
         assert!(library_model.model_id.as_str().starts_with("local:"));
         assert_eq!(
             library_model.origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::Ollama
             }
         );
@@ -3511,7 +3812,7 @@ mod tests {
         );
         assert_eq!(
             listed.models[0].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::Folder {
                     path: folder.clone()
                 }
@@ -3559,13 +3860,13 @@ mod tests {
         );
         assert_eq!(
             listed.models[0].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::HuggingFaceCache
             }
         );
         assert_eq!(
             listed.models[1].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::LmStudio
             },
             "LM Studio's copy takes precedence over the folder's"
@@ -3811,7 +4112,7 @@ mod tests {
         .expect("a 512 GiB file is identified from its header and a sample of its weights");
 
         assert_eq!(ids(&listed.models), [local_id(&path).to_string()]);
-        let CustomModelState::Ready { model, .. } = &listed.models[0].state else {
+        let LocalModelState::Ready { model, .. } = &listed.models[0].state else {
             panic!("ready model");
         };
         assert_eq!(model.metadata.storage_bytes, 512 * 1024 * 1024 * 1024);
@@ -3839,9 +4140,8 @@ mod tests {
 
     fn catalog_definition(target: ModelPackage) -> RecommendableModel {
         RecommendableModel {
-            model_id: magnitude_service_contracts::models::CatalogBaseId::new("model").unwrap(),
-            variant_id: magnitude_service_contracts::models::CatalogVariantId::new("gguf:q4")
-                .unwrap(),
+            model_id: CatalogBaseId::new("model").unwrap(),
+            variant_id: CatalogVariantId::new("gguf:q4").unwrap(),
             configuration: ModelServingConfiguration {
                 bundle: ServableModelBundle::Standalone { package: target },
                 profile: ServingProfile {
@@ -3857,23 +4157,26 @@ mod tests {
             parameterization: magnitude_service_contracts::models::ModelParameterization::Dense {
                 total_parameters: 1_000_000_000,
             },
-            support: magnitude_service_contracts::models::CatalogSupport::Supported {
-                intelligence: 0,
+            developer: magnitude_service_contracts::models::ModelDeveloper {
+                lab: magnitude_service_contracts::models::LabId("alibaba".to_owned()),
+                name: "Alibaba".to_owned(),
+                country: "CN".to_owned(),
             },
-            fidelity_rank: 0,
+            intelligence: 0,
+            quant: CatalogQuant {
+                repository: "publisher/model-GGUF".to_owned(),
+                name: "Q4_K_M".to_owned(),
+            },
             quantization_aware: false,
         }
     }
 
-    /// A catalog model whose only copy is exactly its target in a Hugging Face cache (as after
-    /// removing Magnitude's copy) is a found copy. Hiding it, by the `hf:` ID it has as a found
-    /// model or by the catalog ID, ends its attribution, even though the catalog remembers the
-    /// package: the catalog model is no longer installed, the copy is a hidden found model under
-    /// its own ID, and the catalog ID no longer resolves to it, across a restart, until it is
-    /// unhidden.
+    /// An external HF copy matching an Explore model is unified under its canonical `hf:` ID.
+    /// Hiding it moves it to `hidden` across a restart, and unhiding restores it to `models`,
+    /// while the legacy alias resolves to the canonical ID throughout.
     #[tokio::test]
     async fn hiding_a_catalog_models_external_copy_makes_it_a_hidden_found_model() {
-        use magnitude_service_contracts::models::{CatalogModelState, InstalledModelPackages as _};
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
 
         let fixture = Fixture::new().await;
         let cache = fixture.root.join("hf");
@@ -3893,144 +4196,50 @@ mod tests {
             &HuggingFaceArtifactSelector::new("Model-Q4_K_M.gguf").unwrap(),
         );
         let catalog = vec![catalog_definition(found)];
-        let catalog_model_id = catalog_id(&catalog[0]);
+        let canonical_id = explore_id(&catalog[0]);
+        let legacy_model_id = legacy_id(&catalog[0]);
+        assert_eq!(canonical_id, found_id);
 
-        let attributed = |fixture: &Fixture| {
-            let catalog = fixture.resolver.catalog_snapshot().unwrap();
-            assert_eq!(catalog.models[0].aliases, [found_id.clone()]);
-            matches!(
-                catalog.models[0].local_state,
-                CatalogModelState::Installed { .. }
-            )
-        };
-
-        // Shown, the copy is the catalog model's (and the catalog remembers its package).
+        // Shown, the copy is listed in local models with its legacy alias.
         let mut fixture = fixture.restart(catalog.clone()).await;
         let listed = fixture.apply(shown.clone()).await;
-        assert!(listed.models.is_empty() && listed.hidden.is_empty());
-        assert!(attributed(&fixture));
+        assert_eq!(ids(&listed.models), [found_id.to_string()]);
+        assert!(listed.hidden.is_empty());
+        assert_eq!(listed.models[0].legacy_aliases, [legacy_model_id.clone()]);
         assert_eq!(
-            fixture
-                .resolver
-                .canonical_model_id(found_id.clone())
-                .unwrap(),
-            catalog_model_id
+            fixture.resolver.resolve_model_id(found_id.as_str()).unwrap(),
+            canonical_id
+        );
+        assert_eq!(
+            fixture.resolver.resolve_model_id(&legacy_model_id).unwrap(),
+            canonical_id
         );
 
-        // Hidden by its own ID or by the catalog ID it is the exact target of.
-        for entry in [found_id.clone(), catalog_model_id.clone()] {
-            let hidden = LocalModelsConfiguration {
-                hidden: vec![entry.clone()],
-                ..shown.clone()
-            };
-            for restarted in [false, true] {
-                if restarted {
-                    fixture = fixture.restart(catalog.clone()).await;
-                }
-                let listed = fixture.apply(hidden.clone()).await;
-                assert!(listed.models.is_empty(), "{entry} (restarted: {restarted})");
-                assert_eq!(
-                    ids(&listed.hidden),
-                    [found_id.to_string()],
-                    "{entry} (restarted: {restarted})"
-                );
-                assert!(
-                    !attributed(&fixture),
-                    "the catalog model is not installed: {entry} (restarted: {restarted})"
-                );
-                assert_eq!(
-                    fixture
-                        .resolver
-                        .canonical_model_id(found_id.clone())
-                        .unwrap(),
-                    found_id
-                );
-                assert!(
-                    fixture
-                        .resolver
-                        .assessment_configuration(&ModelAssessmentSubject::Catalog {
-                            model_id: catalog_model_id.clone(),
-                            selection:
-                                magnitude_service_contracts::models::CatalogModelSelection::Effective,
-                        })
-                        .is_err(),
-                    "the catalog ID no longer resolves to the hidden copy: {entry} (restarted: {restarted})"
-                );
+        // Hidden by its canonical ID across a restart.
+        let hidden = LocalModelsConfiguration {
+            hidden: vec![found_id.clone()],
+            ..shown.clone()
+        };
+        for restarted in [false, true] {
+            if restarted {
+                fixture = fixture.restart(catalog.clone()).await;
             }
-
-            let listed = fixture.apply(shown.clone()).await;
-            assert!(listed.models.is_empty() && listed.hidden.is_empty());
-            assert!(
-                attributed(&fixture),
-                "unhidden, the copy is the catalog model's again: {entry}"
+            let listed = fixture.apply(hidden.clone()).await;
+            assert!(listed.models.is_empty(), "(restarted: {restarted})");
+            assert_eq!(
+                ids(&listed.hidden),
+                [found_id.to_string()],
+                "(restarted: {restarted})"
             );
             assert_eq!(
-                fixture
-                    .resolver
-                    .canonical_model_id(found_id.clone())
-                    .unwrap(),
-                catalog_model_id
+                fixture.resolver.resolve_model_id(&legacy_model_id).unwrap(),
+                found_id
             );
         }
-    }
 
-    /// QA (linux-debian, round 3c): importing a link to a file holding a catalog target's bytes
-    /// started a new model under an ID nothing listed, since those bytes are the catalog model's.
-    /// The store names the catalog model whose installed target, in any location, has a file's
-    /// bytes, so a candidate file with those bytes answers with that catalog model.
-    #[tokio::test]
-    async fn a_copy_of_an_installed_catalog_targets_bytes_is_that_catalog_model() {
-        use magnitude_service_contracts::models::InstalledModelPackages as _;
-
-        let fixture = Fixture::new().await;
-        let cache = fixture.root.join("hf");
-        let bytes = model_bytes("catalog target");
-        publish_hf_cache(
-            &cache,
-            "owner/Model-GGUF",
-            &"a".repeat(40),
-            &[("Model-Q4_K_M.gguf", bytes.clone())],
-        );
-        let shown = roots(vec![root(ModelRootKind::HuggingFaceCache, &cache)]);
-        fixture.apply(shown.clone()).await;
-        let found = fixture.inventory().list_installed().await.unwrap().packages[0]
-            .package
-            .clone();
-        let catalog = vec![catalog_definition(found)];
-        let fixture = fixture.restart(catalog.clone()).await;
-        fixture.apply(shown).await;
-
-        let copy = fixture.root.join("models/R/renamed-q8.gguf");
-        fs::create_dir_all(copy.parent().unwrap()).unwrap();
-        fs::write(&copy, &bytes).unwrap();
-        let link = fixture.root.join("stash/link-to-renamed.gguf");
-        fs::create_dir_all(link.parent().unwrap()).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&copy, &link).unwrap();
-        #[cfg(not(unix))]
-        fs::copy(&copy, &link).unwrap();
-        let digest = crate::gguf::local_model_digest_of(&[&link]).unwrap();
-        assert_eq!(
-            fixture
-                .inventory()
-                .catalog_model_with_content(&digest, bytes.len() as u64),
-            Some(catalog_id(&catalog[0]))
-        );
-        assert_eq!(
-            fixture
-                .inventory()
-                .catalog_model_with_content(&digest, bytes.len() as u64 + 1),
-            None
-        );
-        let other = fixture.root.join("models/other.gguf");
-        fs::write(&other, model_bytes("other")).unwrap();
-        assert_eq!(
-            fixture.inventory().catalog_model_with_content(
-                &crate::gguf::local_model_digest_of(&[&other]).unwrap(),
-                fs::metadata(&other).unwrap().len()
-            ),
-            None
-        );
+        let listed = fixture.apply(shown.clone()).await;
+        assert_eq!(ids(&listed.models), [found_id.to_string()]);
+        assert!(listed.hidden.is_empty());
     }
 
     /// A Hub serving one repository's metadata and file metadata at `commit`, recording every
@@ -4230,11 +4439,11 @@ mod tests {
 
     struct NoOptimizer;
 
-    impl magnitude_service_contracts::models::CatalogModelOptimizer for NoOptimizer {
-        fn optimize_catalog_model(
+    impl magnitude_service_contracts::models::ModelOptimizer for NoOptimizer {
+        fn optimize_model(
             &self,
             _model_id: ModelId,
-            _progress: Box<dyn Fn(magnitude_service_contracts::models::CatalogOptimizationProgress) + Send + Sync>,
+            _progress: Box<dyn Fn(magnitude_service_contracts::models::ModelOptimizationProgress) + Send + Sync>,
         ) -> futures_util::future::BoxFuture<'static, ()> {
             Box::pin(async {})
         }
@@ -4242,13 +4451,14 @@ mod tests {
 
     struct StoreRemover(Arc<ManagedModelStore>);
 
-    impl magnitude_service_contracts::models::CatalogPackageRemover for StoreRemover {
-        fn remove_catalog_packages(
+    impl magnitude_service_contracts::models::PackageRemover for StoreRemover {
+        fn remove_packages(
             &self,
             package_ids: Vec<ModelPackageId>,
+            _loaded: magnitude_service_contracts::models::LoadedPackages,
         ) -> futures_util::future::BoxFuture<'_, Result<u64, InventoryError>> {
             use magnitude_service_contracts::models::InstalledModelPackages as _;
-            Box::pin(async move { self.0.remove_installed_packages(&package_ids).await })
+            Box::pin(async move { self.0.remove_installed_packages(&package_ids, Box::pin(async { Ok(()) })).await })
         }
     }
 
@@ -4274,839 +4484,7 @@ mod tests {
         files
     }
 
-    /// Linux CUDA round 4: the catalog's exact target weights in a Hugging Face cache, and the
-    /// catalog drafter's exact file in a user folder (which gives it no Hub SHA-256). The drafter's
-    /// bytes are on this computer for the catalog model as they are for found models: it offers the
-    /// drafter with nothing to download, and fetching it makes Magnitude's own copy of the folder's
-    /// file, never a link to it, without a request to the Hub.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_catalog_drafter_found_in_a_folder_is_never_downloaded_for_its_catalog_model() {
-        use magnitude_service_contracts::models::{
-            CatalogComponent, CatalogMissingComponent, CatalogModelState,
-            InstalledModelPackages as _, SpeculativeDraftSource, SpeculativeMethod,
-        };
-
-        let fixture = Fixture::new().await;
-        let cache = fixture.root.join("hf");
-        let folder = fixture.root.join("models-own").join("pair");
-        let commit = "a".repeat(40);
-        let draft_commit = "b".repeat(40);
-        let weights = model_bytes("model");
-        let drafter = drafter_bytes("drafter");
-        publish_hf_cache(
-            &cache,
-            "owner/Model-GGUF",
-            &commit,
-            &[("Model-Q4_K_M.gguf", weights.clone())],
-        );
-        publish_hf_cache(
-            &cache,
-            "owner/Model-DFlash-GGUF",
-            &draft_commit,
-            &[("Model-DFlash-Q8_0.gguf", drafter.clone())],
-        );
-        let cache_root = root(ModelRootKind::HuggingFaceCache, &cache);
-        fixture.apply(roots(vec![cache_root.clone()])).await;
-        let packages = fixture.inventory().list_installed().await.unwrap().packages;
-        let package = |name: &str| {
-            packages
-                .iter()
-                .map(|installed| installed.package.clone())
-                .find(|package| package.files.iter().any(|file| file.path.ends_with(name)))
-                .unwrap()
-        };
-        let (target, draft) = (package("Model-Q4_K_M.gguf"), package("Model-DFlash-Q8_0.gguf"));
-        fs::remove_dir_all(cache.join(hf_repo_dir("owner/Model-DFlash-GGUF"))).unwrap();
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("Model-DFlash-Q8_0.gguf"), &drafter).unwrap();
-        fs::write(folder.join("Other-Q5_K_M.gguf"), model_bytes("other")).unwrap();
-        let header_digests = BTreeMap::from([(
-            sha256(&drafter),
-            header_digest(&folder.join("Model-DFlash-Q8_0.gguf")),
-        )]);
-
-        let mut definition = catalog_definition(target.clone());
-        definition.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target,
-            draft_source: SpeculativeDraftSource::Separate { draft },
-            method: SpeculativeMethod::DFlash,
-        };
-        let model_id = catalog_id(&definition);
-        let (endpoint, requests) = serve_files(vec![
-            (
-                "owner/Model-GGUF",
-                commit,
-                vec![("Model-Q4_K_M.gguf", weights)],
-            ),
-            (
-                "owner/Model-DFlash-GGUF",
-                draft_commit,
-                vec![("Model-DFlash-Q8_0.gguf", drafter.clone())],
-            ),
-        ]);
-        let fixture = fixture
-            .restart_with_catalog_headers(endpoint, vec![definition], header_digests)
-            .await;
-        fixture
-            .apply(roots(vec![
-                cache_root,
-                root(ModelRootKind::Folder, &fixture.root.join("models-own")),
-            ]))
-            .await;
-        let state = || fixture.resolver.catalog_snapshot().unwrap().models[0].local_state.clone();
-        let missing = || match state() {
-            CatalogModelState::Installed {
-                missing_components, ..
-            } => missing_components,
-            CatalogModelState::NotInstalled => panic!("the found target installs the catalog model"),
-        };
-        assert_eq!(
-            missing(),
-            vec![CatalogMissingComponent {
-                component: CatalogComponent::Drafter,
-                download_bytes: 0,
-            }],
-            "the drafter's bytes are already on this computer"
-        );
-
-        let downloads = crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-            .await
-            .unwrap();
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            Arc::new(downloads),
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(NoOptimizer),
-        );
-        installations
-            .install_component(&model_id, CatalogComponent::Drafter)
-            .await
-            .unwrap();
-        for _ in 0..200 {
-            if missing().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(missing().is_empty(), "{:?}", missing());
-        let fetched = requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|request| request.starts_with("GET ") && request.contains("/resolve/"))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(fetched.is_empty(), "nothing is downloaded: {fetched:?}");
-        let stored = stored_files(&fixture.store);
-        let (blob, _) = stored
-            .iter()
-            .find(|(_, size)| *size == drafter.len() as u64)
-            .expect("Magnitude stores its own copy of the drafter");
-        assert_eq!(fs::read(blob).unwrap(), drafter);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let found = fs::metadata(folder.join("Model-DFlash-Q8_0.gguf")).unwrap();
-            assert_eq!(found.nlink(), 1, "the folder's file is never hard linked");
-            assert_ne!(fs::metadata(blob).unwrap().ino(), found.ino());
-        }
-        assert_eq!(fs::read(folder.join("Model-DFlash-Q8_0.gguf")).unwrap(), drafter);
-    }
-
-    /// Linux CUDA round 4e: the catalog's exact target weights in a Hugging Face cache, the catalog
-    /// drafter's exact file in a user folder, and a found model there serving with that drafter.
-    /// `catalog pull --only drafter` stores Magnitude's own copy, and removing the catalog model
-    /// deletes it: the found model keeps serving with the folder's copy, so no model needs
-    /// Magnitude's, and the removal neither refuses as shared nor touches the found files.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn removing_a_found_catalog_target_deletes_its_drafter_copy_when_a_folder_holds_the_drafter()
-    {
-        use magnitude_service_contracts::models::{
-            CatalogComponent, CatalogInstallationRemoval, CatalogModelState,
-            InstalledModelPackages as _, SpeculativeDraftSource, SpeculativeMethod,
-        };
-
-        let fixture = Fixture::new().await;
-        let cache = fixture.root.join("hf");
-        let folder = fixture.root.join("models-own").join("pair");
-        let commit = "a".repeat(40);
-        let draft_commit = "b".repeat(40);
-        let weights = model_bytes("model");
-        let drafter = drafter_bytes("drafter");
-        let snapshot = publish_hf_cache(
-            &cache,
-            "owner/Model-GGUF",
-            &commit,
-            &[("Model-Q4_K_M.gguf", weights.clone())],
-        );
-        publish_hf_cache(
-            &cache,
-            "owner/Model-DFlash-GGUF",
-            &draft_commit,
-            &[("Model-DFlash-Q8_0.gguf", drafter.clone())],
-        );
-        let cache_root = root(ModelRootKind::HuggingFaceCache, &cache);
-        fixture.apply(roots(vec![cache_root.clone()])).await;
-        let packages = fixture.inventory().list_installed().await.unwrap().packages;
-        let package = |name: &str| {
-            packages
-                .iter()
-                .map(|installed| installed.package.clone())
-                .find(|package| package.files.iter().any(|file| file.path.ends_with(name)))
-                .unwrap()
-        };
-        let (target, draft) = (package("Model-Q4_K_M.gguf"), package("Model-DFlash-Q8_0.gguf"));
-        fs::remove_dir_all(cache.join(hf_repo_dir("owner/Model-DFlash-GGUF"))).unwrap();
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("Model-DFlash-Q8_0.gguf"), &drafter).unwrap();
-        fs::write(folder.join("Other-Q5_K_M.gguf"), model_bytes("other")).unwrap();
-        let header_digests = BTreeMap::from([(
-            sha256(&drafter),
-            header_digest(&folder.join("Model-DFlash-Q8_0.gguf")),
-        )]);
-
-        let mut definition = catalog_definition(target.clone());
-        definition.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target,
-            draft_source: SpeculativeDraftSource::Separate { draft },
-            method: SpeculativeMethod::DFlash,
-        };
-        let model_id = catalog_id(&definition);
-        let (endpoint, _) = serve_files(vec![
-            (
-                "owner/Model-GGUF",
-                commit.clone(),
-                vec![("Model-Q4_K_M.gguf", weights.clone())],
-            ),
-            (
-                "owner/Model-DFlash-GGUF",
-                draft_commit,
-                vec![("Model-DFlash-Q8_0.gguf", drafter.clone())],
-            ),
-        ]);
-        let fixture = fixture
-            .restart_with_catalog_headers(endpoint, vec![definition], header_digests)
-            .await;
-        // The server knows the catalog drafter's header, by which the folder's file is that drafter.
-        fixture
-            .resolver
-            .set_custom_model_enrichment(Arc::new(KnowsDrafter {
-                reference: DrafterReference::Catalog {
-                    model_id: model_id.clone(),
-                },
-                content: DrafterContent {
-                    header_digest: Some(header_digest(&folder.join("Model-DFlash-Q8_0.gguf"))),
-                    sha256: Some(sha256(&drafter)),
-                    size_bytes: drafter.len() as u64,
-                },
-            }));
-        let shown = roots(vec![
-            cache_root,
-            root(ModelRootKind::Folder, &fixture.root.join("models-own")),
-        ]);
-        fixture.apply(shown.clone()).await;
-        let listed = fixture.local.list_local().await.unwrap().models;
-        let other = listed
-            .iter()
-            .find(|model| model.files.iter().any(|file| file.path.ends_with("Other-Q5_K_M.gguf")))
-            .unwrap_or_else(|| panic!("the other folder file is a found model: {listed:?}"))
-            .model_id
-            .clone();
-        fixture
-            .apply(LocalModelsConfiguration {
-                drafters: vec![DrafterAttachment {
-                    model_id: other.clone(),
-                    drafter: DrafterChoice::Reference {
-                        reference: DrafterReference::Catalog {
-                            model_id: model_id.clone(),
-                        },
-                    },
-                }],
-                ..shown
-            })
-            .await;
-        let serves_with_drafter = || {
-            matches!(
-                fixture.resolver.serving_configuration(&other).map(|configuration| configuration.bundle),
-                Ok(ServableModelBundle::SpeculativeDecoding { .. })
-            )
-        };
-        assert!(serves_with_drafter(), "the found model serves with the folder's drafter");
-
-        let downloads = crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-            .await
-            .unwrap();
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            Arc::new(downloads),
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(NoOptimizer),
-        );
-        let stored_components = || match fixture.resolver.catalog_snapshot().unwrap().models[0]
-            .local_state
-            .clone()
-        {
-            CatalogModelState::Installed {
-                stored_components, ..
-            } => stored_components,
-            CatalogModelState::NotInstalled => panic!("the found target installs the catalog model"),
-        };
-        installations
-            .install_component(&model_id, CatalogComponent::Drafter)
-            .await
-            .unwrap();
-        for _ in 0..200 {
-            if stored_components() == vec![CatalogComponent::Drafter] {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert_eq!(stored_components(), vec![CatalogComponent::Drafter]);
-
-        let removed = installations.remove(&model_id).await.unwrap();
-        assert!(
-            removed == CatalogInstallationRemoval::Removed { reclaimed_bytes: drafter.len() as u64, kept_components: Vec::new() },
-            "no model needs Magnitude's copy of a drafter a folder also holds: {removed:?}"
-        );
-        fixture.inventory().ensure_installed_model_inventory().await.unwrap();
-        assert!(stored_files(&fixture.store).is_empty());
-        assert!(stored_components().is_empty());
-        assert_eq!(fs::read(folder.join("Model-DFlash-Q8_0.gguf")).unwrap(), drafter);
-        assert_eq!(fs::read(snapshot.join("Model-Q4_K_M.gguf")).unwrap(), weights);
-        assert!(serves_with_drafter(), "the found model still serves with the folder's drafter");
-    }
-
-    /// The Debian round 3b sequence on a file system without clones: the catalog's exact target
-    /// weights in a Hugging Face cache, its projector and drafter nowhere. Fetching the projector
-    /// stores only the projector (the found weights are never copied), and the catalog model serves
-    /// the found weights, the stored projector and, once fetched, the stored drafter as one bundle.
-    /// Removing it removes only Magnitude's projector and drafter. When the found weights
-    /// disappear, the model is not installed and its full download reuses the stored projector.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_found_catalog_target_stores_only_its_missing_components() {
-        use magnitude_service_contracts::models::{
-            CatalogComponent, CatalogInstallationRemoval, CatalogMissingComponent,
-            CatalogModelState, CatalogModelUpdate, InstalledModelPackages as _, ModelFileRole,
-            ModelPackageInstallationOrigin, SpeculativeDraftSource, SpeculativeMethod,
-        };
-
-        let fixture = Fixture::new().await;
-        let cache = fixture.root.join("hf");
-        let commit = "a".repeat(40);
-        let draft_commit = "b".repeat(40);
-        let weights = model_bytes("model");
-        let projector = gguf_bytes(
-            &[
-                ("general.architecture", Meta::Str("clip")),
-                ("general.name", Meta::Str("projector")),
-            ],
-            &["v.patch_embd.weight"],
-        );
-        let drafter = drafter_bytes("drafter");
-        let snapshot = publish_hf_cache(
-            &cache,
-            "owner/Model-GGUF",
-            &commit,
-            &[
-                ("Model-Q4_K_M.gguf", weights.clone()),
-                ("mmproj-F16.gguf", projector.clone()),
-            ],
-        );
-        publish_hf_cache(
-            &cache,
-            "owner/Model-DFlash-GGUF",
-            &draft_commit,
-            &[("Model-DFlash.gguf", drafter.clone())],
-        );
-        let shown = roots(vec![root(ModelRootKind::HuggingFaceCache, &cache)]);
-        fixture.apply(shown.clone()).await;
-        let packages = fixture.inventory().list_installed().await.unwrap().packages;
-        let target = packages
-            .iter()
-            .map(|installed| installed.package.clone())
-            .find(|package| package.files.iter().any(|file| file.role == ModelFileRole::Projector))
-            .expect("the catalog target pairs its projector");
-        let draft = packages
-            .iter()
-            .map(|installed| installed.package.clone())
-            .find(|package| package.files.iter().any(|file| file.path.ends_with("Model-DFlash.gguf")))
-            .expect("the drafter package");
-        // The cache then holds only the target's weights, as `hf download` of the one GGUF leaves it.
-        fs::remove_file(snapshot.join("mmproj-F16.gguf")).unwrap();
-        fs::remove_dir_all(cache.join(hf_repo_dir("owner/Model-DFlash-GGUF"))).unwrap();
-        let mut definition = catalog_definition(target.clone());
-        definition.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: target.clone(),
-            draft_source: SpeculativeDraftSource::Separate {
-                draft: draft.clone(),
-            },
-            method: SpeculativeMethod::DFlash,
-        };
-        // Another variant of the same repository shares the projector and the drafter but isn't
-        // installed, so it never keeps them from being removed with this model.
-        let mut other_target = target.clone();
-        let weights_id = other_target
-            .files
-            .iter()
-            .find(|file| file.role == ModelFileRole::Weights)
-            .map(|file| file.id.clone())
-            .unwrap();
-        let other_weights = magnitude_service_contracts::models::ModelFileId(format!("file_{}", "d".repeat(64)));
-        for file in &mut other_target.files {
-            if file.id == weights_id {
-                file.id = other_weights.clone();
-                file.sha256 = "d".repeat(64);
-                file.path = PathBuf::from("Model-Q6_K.gguf");
-            }
-        }
-        for relationship in &mut other_target.relationships {
-            if let magnitude_service_contracts::models::ModelFileRelationship::ProjectorFor {
-                weights_file_id,
-                ..
-            } = relationship
-            {
-                *weights_file_id = other_weights.clone();
-            }
-        }
-        other_target.files.sort_by(|left, right| left.path.cmp(&right.path));
-        other_target.id = crate::package_service::canonical_package_id(
-            &other_target.files,
-            &other_target.relationships,
-        );
-        let mut other = definition.clone();
-        other.variant_id =
-            magnitude_service_contracts::models::CatalogVariantId::new("gguf:q6").unwrap();
-        other.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: other_target,
-            draft_source: SpeculativeDraftSource::Separate {
-                draft: draft.clone(),
-            },
-            method: SpeculativeMethod::DFlash,
-        };
-        let catalog = vec![definition, other];
-        let model_id = catalog_id(&catalog[0]);
-        let (endpoint, requests) = serve_files(vec![
-            (
-                "owner/Model-GGUF",
-                commit.clone(),
-                vec![
-                    ("Model-Q4_K_M.gguf", weights.clone()),
-                    ("mmproj-F16.gguf", projector.clone()),
-                ],
-            ),
-            (
-                "owner/Model-DFlash-GGUF",
-                draft_commit,
-                vec![("Model-DFlash.gguf", drafter.clone())],
-            ),
-        ]);
-        let fixture = fixture.restart_with_hub(endpoint, catalog.clone()).await;
-        fixture.apply(shown.clone()).await;
-        let downloads = crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-            .await
-            .unwrap();
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            Arc::new(downloads),
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(NoOptimizer),
-        );
-        let state = || {
-            fixture
-                .resolver
-                .catalog_snapshot()
-                .unwrap()
-                .models
-                .into_iter()
-                .find(|model| model.id == model_id)
-                .unwrap()
-                .local_state
-        };
-        let missing = |state: &CatalogModelState| match state {
-            CatalogModelState::Installed {
-                update_state,
-                missing_components,
-                ..
-            } => {
-                assert_eq!(*update_state, CatalogModelUpdate::Current, "{state:?}");
-                missing_components.clone()
-            }
-            CatalogModelState::NotInstalled => panic!("the found target installs the catalog model"),
-        };
-        let settle = |expected: usize| async move {
-            for _ in 0..200 {
-                if missing(&state()).len() == expected {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            missing(&state())
-        };
-        let projector_component = CatalogMissingComponent {
-            component: CatalogComponent::Projector,
-            download_bytes: projector.len() as u64,
-        };
-        let drafter_component = CatalogMissingComponent {
-            component: CatalogComponent::Drafter,
-            download_bytes: drafter.len() as u64,
-        };
-        assert_eq!(missing(&state()), vec![projector_component, drafter_component.clone()]);
-
-        installations
-            .install_component(&model_id, CatalogComponent::Projector)
-            .await
-            .unwrap();
-        assert_eq!(settle(1).await, vec![drafter_component]);
-        let stored = stored_files(&fixture.store);
-        assert_eq!(
-            stored.iter().map(|(_, size)| size).sum::<u64>(),
-            projector.len() as u64,
-            "only the projector is stored, never a second copy of the target: {stored:?}"
-        );
-        assert!(stored.iter().all(|(path, _)| !path.ends_with("Model-Q4_K_M.gguf")));
-        let fetched = |requests: &Arc<Mutex<Vec<String>>>| {
-            requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|request| request.starts_with("GET ") && request.contains("/resolve/"))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert!(
-            fetched(&requests).iter().all(|request| request.contains("mmproj-F16.gguf")),
-            "{:?}",
-            fetched(&requests)
-        );
-
-        // The catalog's target is served composed of the found weights and the stored projector.
-        async fn serving(
-            fixture: &Fixture,
-            model_id: &ModelId,
-        ) -> (ServableModelBundle, magnitude_service_contracts::models::ResolvedServableModelBundle) {
-            let configuration = fixture.resolver.serving_configuration(model_id).unwrap();
-            let resolved = fixture
-                .inventory()
-                .resolve_bundle(installed_bundle_input(&configuration.bundle))
-                .await
-                .unwrap();
-            (configuration.bundle, resolved)
-        }
-        let (bundle, resolved) = serving(&fixture, &model_id).await;
-        assert_eq!(bundle, ServableModelBundle::Standalone { package: target.clone() });
-        let paths = resolved
-            .target_model
-            .components
-            .iter()
-            .map(|component| (component.role.clone(), component.path.clone()))
-            .collect::<Vec<_>>();
-        assert!(paths.contains(&(
-            magnitude_service_contracts::ComponentRole::Weights,
-            snapshot.join("Model-Q4_K_M.gguf")
-        )), "{paths:?}");
-        assert!(paths.iter().any(|(role, path)| {
-            *role == magnitude_service_contracts::ComponentRole::Projector && path.starts_with(&fixture.store)
-        }), "{paths:?}");
-
-        installations
-            .install_component(&model_id, CatalogComponent::Drafter)
-            .await
-            .unwrap();
-        assert!(settle(0).await.is_empty());
-        let (bundle, resolved) = serving(&fixture, &model_id).await;
-        assert_eq!(bundle, catalog[0].configuration.bundle, "found weights, stored projector and drafter");
-        assert!(resolved.draft_model.is_some());
-        assert_eq!(
-            stored_files(&fixture.store).iter().map(|(_, size)| size).sum::<u64>(),
-            (projector.len() + drafter.len()) as u64
-        );
-
-        let CatalogModelState::Installed {
-            installation,
-            stored_components,
-            ..
-        } = state()
-        else {
-            panic!("installed");
-        };
-        assert!(
-            matches!(
-                installation,
-                magnitude_service_contracts::models::ModelInstallation::Resolved {
-                    ownership: magnitude_service_contracts::models::ModelInstallationOwnership::External,
-                    ..
-                }
-            ),
-            "the model's weights are only in the Hugging Face cache"
-        );
-        assert_eq!(
-            stored_components,
-            vec![CatalogComponent::Projector, CatalogComponent::Drafter],
-            "Magnitude's own parts, which Remove deletes"
-        );
-
-        // Removal removes Magnitude's projector and drafter; the found weights stay and still serve.
-        let removed = installations.remove(&model_id).await.unwrap();
-        assert!(matches!(removed, CatalogInstallationRemoval::Removed { .. }), "{removed:?}");
-        fixture.inventory().ensure_installed_model_inventory().await.unwrap();
-        assert!(stored_files(&fixture.store).is_empty());
-        assert_eq!(fs::read(snapshot.join("Model-Q4_K_M.gguf")).unwrap(), weights);
-        assert_eq!(missing(&state()).len(), 2);
-        assert!(matches!(
-            state(),
-            CatalogModelState::Installed { stored_components, .. } if stored_components.is_empty()
-        ));
-        assert!(
-            matches!(
-                installations.remove(&model_id).await.unwrap(),
-                CatalogInstallationRemoval::Retained { .. }
-            ),
-            "with nothing of Magnitude's left, the found model is hidden instead"
-        );
-
-        // With the projector stored again, the found weights disappearing leave the model not
-        // installed, and its full download takes the stored projector instead of fetching it.
-        installations
-            .install_component(&model_id, CatalogComponent::Projector)
-            .await
-            .unwrap();
-        assert_eq!(settle(1).await.len(), 1);
-        fs::remove_dir_all(cache.join(hf_repo_dir("owner/Model-GGUF"))).unwrap();
-        fixture.local.refresh_local().await.unwrap();
-        assert_eq!(state(), CatalogModelState::NotInstalled);
-        requests.lock().unwrap().clear();
-        installations.install(&model_id).await.unwrap();
-        for _ in 0..200 {
-            if matches!(state(), CatalogModelState::Installed { missing_components, .. } if missing_components.is_empty()) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(matches!(
-            state(),
-            CatalogModelState::Installed { missing_components, .. } if missing_components.is_empty()
-        ));
-        assert!(
-            fetched(&requests).iter().all(|request| !request.contains("mmproj-F16.gguf")),
-            "the stored projector is reused: {:?}",
-            fetched(&requests)
-        );
-        let target_owner = fixture
-            .inventory()
-            .list_installed()
-            .await
-            .unwrap()
-            .packages
-            .into_iter()
-            .find(|installed| installed.package.id == target.id)
-            .map(|installed| installed.origin);
-        assert_eq!(target_owner, Some(ModelPackageInstallationOrigin::Magnitude));
-    }
-
-    /// Enrichment that hasn't worked out any model's drafters yet, as for a model whose enrichment
-    /// keeps failing or hasn't run.
-    struct NotWorkedOut;
-
-    impl CustomModelEnrichment for NotWorkedOut {
-        fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
-            CustomModelEnrichmentResult::default()
-        }
-
-        fn knows(&self, _model: &CustomModelFacts<'_>) -> bool {
-            false
-        }
-    }
-
-    /// The Fedora round 4 sequence: `hf download` puts the catalog's exact target weights in the
-    /// Hugging Face cache, beside another found model whose automatic drafter isn't worked out, and
-    /// `catalog pull --only drafter` stores the catalog drafter. Removing the catalog model removes
-    /// that drafter, the only part Magnitude stores for it, rather than keeping it in case the other
-    /// model may use it and reporting the model as another app's; the found weights stay and keep
-    /// serving the catalog model. A drafter another model does serve with is kept, and the removal
-    /// completes with the model in its normal state.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn removing_a_found_catalog_target_removes_its_stored_drafter() {
-        use magnitude_service_contracts::models::{
-            CatalogComponent, CatalogInstallationRemoval,
-            CatalogModelState, InstalledModelPackages as _, ModelFileRole, ModelInstallation,
-            ModelInstallationOwnership,
-        };
-
-        let fixture = Fixture::new().await;
-        let cache = fixture.root.join("hf");
-        let commit = "a".repeat(40);
-        let draft_commit = "b".repeat(40);
-        let weights = model_bytes("model");
-        let projector = gguf_bytes(
-            &[
-                ("general.architecture", Meta::Str("clip")),
-                ("general.name", Meta::Str("projector")),
-            ],
-            &["v.patch_embd.weight"],
-        );
-        let drafter = drafter_bytes("drafter");
-        let snapshot = publish_hf_cache(
-            &cache,
-            "owner/Model-GGUF",
-            &commit,
-            &[
-                ("Model-Q4_K_XL.gguf", weights.clone()),
-                ("mmproj-F16.gguf", projector.clone()),
-            ],
-        );
-        publish_hf_cache(
-            &cache,
-            "owner/Model-MTP-GGUF",
-            &draft_commit,
-            &[("Model-MTP.gguf", drafter.clone())],
-        );
-        publish_hf_cache(
-            &cache,
-            "someone/Other-GGUF",
-            &"c".repeat(40),
-            &[("Other-Q4_K_M.gguf", model_bytes("other"))],
-        );
-        let shown = roots(vec![root(ModelRootKind::HuggingFaceCache, &cache)]);
-        fixture.apply(shown.clone()).await;
-        let packages = fixture.inventory().list_installed().await.unwrap().packages;
-        let target = packages
-            .iter()
-            .map(|installed| installed.package.clone())
-            .find(|package| package.files.iter().any(|file| file.role == ModelFileRole::Projector))
-            .expect("the catalog target pairs its projector");
-        let draft = packages
-            .iter()
-            .map(|installed| installed.package.clone())
-            .find(|package| package.files.iter().any(|file| file.path.ends_with("Model-MTP.gguf")))
-            .expect("the drafter package");
-        // The cache then holds only the target's weights, as `hf download` of the one GGUF leaves it.
-        fs::remove_file(snapshot.join("mmproj-F16.gguf")).unwrap();
-        fs::remove_dir_all(cache.join(hf_repo_dir("owner/Model-MTP-GGUF"))).unwrap();
-        let mut definition = catalog_definition(target.clone());
-        definition.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: target.clone(),
-            draft_source: SpeculativeDraftSource::Separate {
-                draft: draft.clone(),
-            },
-            method: SpeculativeMethod::Mtp,
-        };
-        let model_id = catalog_id(&definition);
-        let (endpoint, _) = serve_files(vec![
-            (
-                "owner/Model-GGUF",
-                commit.clone(),
-                vec![
-                    ("Model-Q4_K_XL.gguf", weights.clone()),
-                    ("mmproj-F16.gguf", projector.clone()),
-                ],
-            ),
-            (
-                "owner/Model-MTP-GGUF",
-                draft_commit,
-                vec![("Model-MTP.gguf", drafter.clone())],
-            ),
-        ]);
-        let fixture = fixture.restart_with_hub(endpoint, vec![definition]).await;
-        fixture
-            .resolver
-            .set_custom_model_enrichment(Arc::new(NotWorkedOut));
-        fixture.apply(shown.clone()).await;
-        let other = fixture.local.list_local().await.unwrap().models;
-        let [other] = other.as_slice() else {
-            panic!("only the other file lists as a found model: {other:?}");
-        };
-        let other = other.model_id.clone();
-        let downloads = crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-            .await
-            .unwrap();
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            Arc::new(downloads),
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(NoOptimizer),
-        );
-        let installed = || match fixture.resolver.catalog_snapshot().unwrap().models[0]
-            .local_state
-            .clone()
-        {
-            CatalogModelState::Installed {
-                installation,
-                stored_components,
-                ..
-            } => (installation, stored_components),
-            CatalogModelState::NotInstalled => panic!("the found target installs the catalog model"),
-        };
-        let pull_drafter = || async {
-            installations
-                .install_component(&model_id, CatalogComponent::Drafter)
-                .await
-                .unwrap();
-            for _ in 0..200 {
-                if installed().1 == vec![CatalogComponent::Drafter] {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            assert_eq!(installed().1, vec![CatalogComponent::Drafter]);
-            assert_eq!(
-                stored_files(&fixture.store).iter().map(|(_, size)| size).sum::<u64>(),
-                drafter.len() as u64
-            );
-        };
-        assert!(installed().1.is_empty());
-
-        pull_drafter().await;
-        let removed = installations.remove(&model_id).await.unwrap();
-        assert!(
-            matches!(removed, CatalogInstallationRemoval::Removed { .. }),
-            "a model whose drafter isn't worked out never keeps a found target's drafter: {removed:?}"
-        );
-        fixture.inventory().ensure_installed_model_inventory().await.unwrap();
-        assert!(stored_files(&fixture.store).is_empty());
-        assert_eq!(fs::read(snapshot.join("Model-Q4_K_XL.gguf")).unwrap(), weights);
-        let (installation, stored_components) = installed();
-        assert!(stored_components.is_empty());
-        assert!(
-            matches!(
-                &installation,
-                ModelInstallation::Resolved {
-                    ownership: ModelInstallationOwnership::External,
-                    primary_path,
-                    ..
-                } if primary_path.starts_with(&cache)
-            ),
-            "the catalog model still runs from the found file: {installation:?}"
-        );
-
-        // Another model serving with the drafter keeps it, and the removal still completes: it is
-        // neither retained as shared nor as another app's files (Linux CUDA round 4e left it as
-        // "Removal failed").
-        pull_drafter().await;
-        fixture
-            .apply(LocalModelsConfiguration {
-                drafters: vec![DrafterAttachment {
-                    model_id: other,
-                    drafter: DrafterChoice::Reference {
-                        reference: DrafterReference::Catalog {
-                            model_id: model_id.clone(),
-                        },
-                    },
-                }],
-                ..shown.clone()
-            })
-            .await;
-        let removed = installations.remove(&model_id).await.unwrap();
-        assert_eq!(
-            removed,
-            CatalogInstallationRemoval::Removed {
-                reclaimed_bytes: 0,
-                kept_components: vec![CatalogComponent::Drafter],
-            }
-        );
-        assert_eq!(installed().1, vec![CatalogComponent::Drafter]);
-    }
-
-    /// A catalog model whose exact target weights are found in a Hugging Face cache, with its
+    /// An Explore model whose exact target weights are found in a Hugging Face cache, with its
     /// projector and drafter nowhere on this computer.
     struct FoundTarget {
         fixture: Fixture,
@@ -5172,7 +4550,7 @@ mod tests {
                 method: SpeculativeMethod::DFlash,
             };
             let catalog = vec![definition];
-            let model_id = catalog_id(&catalog[0]);
+            let model_id = explore_id(&catalog[0]);
             let fixture = fixture.restart(catalog.clone()).await;
             fixture.apply(shown.clone()).await;
             Self {
@@ -5186,31 +4564,20 @@ mod tests {
             }
         }
 
-        /// Downloads and catalog installations over the store, as the service composes them, with
-        /// every custom model's download resolving to the catalog drafter's package.
-        async fn services(&self) -> (Arc<crate::ManagedModelDownloads>, Arc<crate::ManagedCatalogInstallations>) {
+        async fn services(&self) -> Arc<crate::ManagedModelDownloads> {
             let downloads = Arc::new(
                 crate::ManagedModelDownloads::open(self.fixture.resolver.inventory.clone())
                     .await
                     .unwrap(),
             );
-            downloads.set_custom_model_acquisition(Arc::new(FixedAcquisition(
-                ServableModelBundle::Standalone {
-                    package: self.draft.clone(),
-                },
-            )));
-            let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-                self.fixture.resolver.clone(),
-                downloads.clone(),
-                Arc::new(StoreRemover(self.fixture.resolver.inventory.clone())),
-                Arc::new(NoOptimizer),
-            );
-            (downloads, installations)
+            downloads.set_model_acquisition(Arc::new(PartAcquisition {
+                target: self.target.clone(),
+                draft: self.draft.clone(),
+            }));
+            downloads
         }
 
-        /// The service stopped and started again over the same store, then resuming what was
-        /// requested before.
-        async fn restart(self) -> (Self, Arc<crate::ManagedModelDownloads>, Arc<crate::ManagedCatalogInstallations>) {
+        async fn restart(self) -> (Self, Arc<crate::ManagedModelDownloads>) {
             let Self {
                 fixture,
                 shown,
@@ -5231,38 +4598,39 @@ mod tests {
                 draft,
                 weights,
             };
-            let (downloads, installations) = restarted.services().await;
-            installations.resume_requested_downloads().await;
-            (restarted, downloads, installations)
+            let downloads = restarted.services().await;
+            downloads.resume_requested_downloads().await;
+            (restarted, downloads)
         }
 
-        /// Holds both repositories' locks, so admitted package work stays queued, as behind other
-        /// downloads on a slow link, and never reaches the network.
-        fn queue(&self) -> Vec<std::fs::File> {
+        fn queue(&self) -> Vec<seismic_io::OwnedRecord> {
+            let store = crate::store_fs::model_store(&self.fixture.store).unwrap();
             ["owner/Model-GGUF", "owner/Model-DFlash-GGUF"]
                 .into_iter()
-                .map(|repository| {
-                    crate::store_fs::acquire_exclusive_lock(&crate::inventory::repository_lock_path(
-                        &self.fixture.store,
-                        repository,
-                    ))
-                    .unwrap()
-                })
+                .map(|repository| store.lock_owned(&crate::store_fs::repository_record(repository)).unwrap())
                 .collect()
         }
     }
 
-    /// Resolves every custom model's download, whatever its part, to one bundle.
-    struct FixedAcquisition(ServableModelBundle);
+    struct PartAcquisition {
+        target: ModelPackage,
+        draft: ModelPackage,
+    }
 
-    impl crate::CustomModelAcquisition for FixedAcquisition {
+    impl crate::ModelAcquisition for PartAcquisition {
         fn bundle(
             &self,
             _model_id: ModelId,
-            _part: Option<magnitude_service_contracts::models::CustomModelPart>,
+            part: Option<magnitude_service_contracts::models::LocalModelPart>,
         ) -> futures_util::future::BoxFuture<'_, Result<Option<ServableModelBundle>, InventoryError>>
         {
-            Box::pin(async move { Ok(Some(self.0.clone())) })
+            let package = match part {
+                Some(magnitude_service_contracts::models::LocalModelPart::Projector) => {
+                    self.target.clone()
+                }
+                _ => self.draft.clone(),
+            };
+            Box::pin(async move { Ok(Some(ServableModelBundle::Standalone { package })) })
         }
     }
 
@@ -5271,24 +4639,20 @@ mod tests {
         matches!(state, ModelDownloadState::Pending { .. } | ModelDownloadState::Downloading { .. })
     }
 
-    /// QA mac-r4-14: a drafter fetched alone for a found model (`magnitude models drafter
-    /// local:… auto`) was queued when the service restarted, and afterwards nothing was
-    /// downloading and the drafter was simply not there. A requested download that has not ended
-    /// is admitted again when the service starts, resolved again from what it asked for.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_drafter_download_resumes_after_a_restart() {
         use magnitude_service_contracts::models::{
-            CustomModelPart, ModelDownloads as _, StartModelDownloadRequest,
+            LocalModelPart, ModelDownloads as _, StartModelDownloadRequest,
         };
 
         let found = FoundTarget::new().await;
         let _queue = found.queue();
         let model_id = local_id(&found.weights);
-        let (downloads, _) = found.services().await;
+        let downloads = found.services().await;
         let started = downloads
             .start(StartModelDownloadRequest {
                 model_id: model_id.clone(),
-                part: Some(CustomModelPart::Drafter),
+                part: Some(LocalModelPart::Drafter),
             })
             .await
             .unwrap()
@@ -5296,7 +4660,7 @@ mod tests {
         assert!(started.is_some_and(|download| queued(&download.state)));
         drop(downloads);
 
-        let (found, downloads, _) = found.restart().await;
+        let (found, downloads) = found.restart().await;
         let listed = downloads.list().await.unwrap().downloads;
         assert!(
             matches!(listed.as_slice(), [download]
@@ -5307,70 +4671,66 @@ mod tests {
         );
     }
 
-    /// QA mac-r4-14: `magnitude catalog pull … --only projector` was queued when the service
-    /// restarted, and afterwards the projector was "Not downloaded" with no download and no error.
-    /// The component installation is admitted again through the catalog when the service starts.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_projector_installation_resumes_after_a_restart() {
         use magnitude_service_contracts::models::{
-            CatalogComponent, CatalogInstallationOperationState, CatalogInstallations as _,
-            ModelDownloads as _,
+            LocalModelPart, ModelDownloads as _, StartModelDownloadRequest,
         };
 
         let found = FoundTarget::new().await;
         let _queue = found.queue();
-        let (_, installations) = found.services().await;
-        installations
-            .install_component(&found.model_id, CatalogComponent::Projector)
+        let downloads = found.services().await;
+        let started = downloads
+            .start(StartModelDownloadRequest {
+                model_id: found.model_id.clone(),
+                part: Some(LocalModelPart::Projector),
+            })
             .await
-            .unwrap();
-        drop(installations);
+            .unwrap()
+            .download;
+        assert!(started.is_some_and(|download| queued(&download.state)));
+        drop(downloads);
 
-        let (found, downloads, installations) = found.restart().await;
-        let operations = installations.list_catalog_installations().await.unwrap().operations;
-        assert!(
-            matches!(operations.as_slice(), [operation]
-                if operation.model_id == found.model_id
-                    && matches!(operation.state, CatalogInstallationOperationState::Pending { .. }
-                        | CatalogInstallationOperationState::Running { .. })),
-            "the projector is installing again: {operations:?}"
-        );
+        let (found, downloads) = found.restart().await;
         let listed = downloads.list().await.unwrap().downloads;
         assert!(
             matches!(listed.as_slice(), [download]
-                if download.bundle == ServableModelBundle::Standalone { package: found.target.clone() }),
+                if download.bundle == ServableModelBundle::Standalone { package: found.target.clone() }
+                    && download.for_model == found.model_id
+                    && queued(&download.state)),
             "only the projector's package is fetched, never the whole model: {listed:?}"
         );
     }
 
-    /// QA mac-r4-14: a queued pull that was cancelled came back queued after a restart. Cancelling
-    /// ends the request, so only the downloads still requested are admitted again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_queued_download_does_not_return_after_a_restart() {
         use magnitude_service_contracts::models::{
-            CatalogComponent, CustomModelPart, ModelDownloads as _, StartModelDownloadRequest,
+            LocalModelPart, ModelDownloads as _, StartModelDownloadRequest,
         };
 
         let found = FoundTarget::new().await;
         let _queue = found.queue();
-        let (downloads, installations) = found.services().await;
+        let downloads = found.services().await;
         let pulled = downloads
             .start(StartModelDownloadRequest {
                 model_id: local_id(&found.weights),
-                part: Some(CustomModelPart::Drafter),
+                part: Some(LocalModelPart::Drafter),
             })
             .await
             .unwrap()
             .download
             .unwrap();
-        installations
-            .install_component(&found.model_id, CatalogComponent::Projector)
+        downloads
+            .start(StartModelDownloadRequest {
+                model_id: found.model_id.clone(),
+                part: Some(LocalModelPart::Projector),
+            })
             .await
             .unwrap();
         downloads.cancel(&pulled.id).await.unwrap();
-        drop((downloads, installations));
+        drop(downloads);
 
-        let (found, downloads, _) = found.restart().await;
+        let (found, downloads) = found.restart().await;
         let listed = downloads.list().await.unwrap().downloads;
         assert!(
             matches!(listed.as_slice(), [download]
@@ -5379,362 +4739,36 @@ mod tests {
         );
     }
 
-    /// Remove of a found catalog target cancels the parts Magnitude is still fetching and then
-    /// removes the model, and neither the cancelled installation nor any other request for the
-    /// model comes back after a restart.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_removed_found_target_resumes_nothing_after_a_restart() {
         use magnitude_service_contracts::models::{
-            CatalogComponent, CatalogInstallationAdmission, CatalogInstallations as _,
-            ModelDownloads as _,
+            LocalModelPart, ModelDownloads as _, StartModelDownloadRequest,
         };
 
         let found = FoundTarget::new().await;
         let _queue = found.queue();
-        let (_, installations) = found.services().await;
-        let CatalogInstallationAdmission::Admitted { operation_id } = installations
-            .install_component(&found.model_id, CatalogComponent::Projector)
-            .await
-            .unwrap()
-        else {
-            panic!("the projector installation is admitted");
-        };
-        installations
-            .cancel_catalog_installation(&operation_id)
-            .await
-            .unwrap();
-        installations.remove(&found.model_id).await.unwrap();
-        drop(installations);
-
-        let (_found, downloads, installations) = found.restart().await;
-        assert!(downloads.list().await.unwrap().downloads.is_empty());
-        assert!(
-            installations
-                .list_catalog_installations()
-                .await
-                .unwrap()
-                .operations
-                .is_empty()
-        );
-    }
-
-    /// QA linux-arm64 / mac-m1: once the store was scanned again (a drafter change, a restart),
-    /// `catalog remove` of a stored target with its projector deleted the projector's own package
-    /// first, which unlinked the target's projector file, then failed with "model not found:
-    /// package_…" and left the weights. Remove deletes the whole target in one call.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn removing_a_stored_target_with_its_projector_after_a_rescan_removes_everything() {
-        use magnitude_service_contracts::models::{
-            CatalogInstallationRemoval, InstalledModelPackages as _,
-        };
-
-        let fixture = Fixture::new().await;
-        let projector = gguf_bytes(
-            &[
-                ("general.architecture", Meta::Str("clip")),
-                ("general.name", Meta::Str("projector")),
-            ],
-            &["v.patch_embd.weight"],
-        );
-        let (weights, projector) = (model_bytes("model"), projector);
-        let reclaimed_bytes = (weights.len() + projector.len()) as u64;
-        publish_managed(
-            &fixture.store,
-            "owner/Model-GGUF",
-            &"a".repeat(40),
-            &[("Model-Q4_K_M.gguf", weights), ("mmproj-F16.gguf", projector)],
-        );
-        fixture.apply(LocalModelsConfiguration::default()).await;
-        let target = fixture.inventory().list_installed().await.unwrap().packages[0]
-            .package
-            .clone();
-        let projector_package = crate::inventory::catalog_projector_package(&target).unwrap();
-        let catalog = vec![catalog_definition(target.clone())];
-        let model_id = catalog_id(&catalog[0]);
-        let fixture = fixture.restart(catalog).await;
-        fixture.apply(LocalModelsConfiguration::default()).await;
-        let listed = fixture
-            .inventory()
-            .list_installed()
-            .await
-            .unwrap()
-            .packages
-            .into_iter()
-            .map(|installed| installed.package.id)
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            listed,
-            BTreeSet::from([target.id.clone(), projector_package.id]),
-            "the scan lists the target and, from the same file, its projector package"
-        );
-
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            Arc::new(
-                crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-                    .await
-                    .unwrap(),
-            ),
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(NoOptimizer),
-        );
-        let removed = installations.remove(&model_id).await.unwrap();
-
-        assert_eq!(
-            removed,
-            CatalogInstallationRemoval::Removed {
-                reclaimed_bytes,
-                kept_components: Vec::new(),
-            }
-        );
-        fixture.inventory().ensure_installed_model_inventory().await.unwrap();
-        assert!(fixture.inventory().list_installed().await.unwrap().packages.is_empty());
-    }
-
-    /// QA linux-vulkan: removing one variant of a catalog model deleted the projector file the
-    /// other installed variant of the same snapshot is served with, so that variant silently lost
-    /// image input. Remove deletes only the removed variant's own weights.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn removing_a_variant_keeps_the_projector_its_installed_sibling_shares() {
-        use magnitude_service_contracts::models::{
-            CatalogInstallationRemoval, InstalledModelPackages as _,
-        };
-
-        let fixture = Fixture::new().await;
-        let projector = gguf_bytes(
-            &[
-                ("general.architecture", Meta::Str("clip")),
-                ("general.name", Meta::Str("projector")),
-            ],
-            &["v.patch_embd.weight"],
-        );
-        let removed_weights = model_bytes("q8");
-        let removed_bytes = removed_weights.len() as u64;
-        publish_managed(
-            &fixture.store,
-            "owner/Model-GGUF",
-            &"a".repeat(40),
-            &[
-                ("Model-Q4_K_M.gguf", model_bytes("q4")),
-                ("Model-Q8_0.gguf", removed_weights),
-                ("mmproj-F16.gguf", projector),
-            ],
-        );
-        fixture.apply(LocalModelsConfiguration::default()).await;
-        let targets = fixture
-            .inventory()
-            .list_installed()
-            .await
-            .unwrap()
-            .packages
-            .into_iter()
-            .map(|installed| installed.package)
-            .filter(|package| crate::inventory::catalog_projector_package(package).is_some())
-            .collect::<Vec<_>>();
-        let target = |name: &str| {
-            targets
-                .iter()
-                .find(|package| package.files.iter().any(|file| file.path.ends_with(name)))
-                .unwrap_or_else(|| panic!("a target for {name}"))
-                .clone()
-        };
-        let kept = catalog_definition(target("Model-Q4_K_M.gguf"));
-        let mut removed = catalog_definition(target("Model-Q8_0.gguf"));
-        removed.variant_id =
-            magnitude_service_contracts::models::CatalogVariantId::new("gguf:q8").unwrap();
-        let removed_id = catalog_id(&removed);
-        let kept_target = target("Model-Q4_K_M.gguf");
-        let fixture = fixture.restart(vec![kept, removed]).await;
-        fixture.apply(LocalModelsConfiguration::default()).await;
-
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            Arc::new(
-                crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-                    .await
-                    .unwrap(),
-            ),
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(NoOptimizer),
-        );
-        let removal = installations.remove(&removed_id).await.unwrap();
-
-        assert_eq!(
-            removal,
-            CatalogInstallationRemoval::Removed {
-                reclaimed_bytes: removed_bytes,
-                kept_components: Vec::new(),
-            }
-        );
-        fixture.inventory().ensure_installed_model_inventory().await.unwrap();
-        let installed = fixture.inventory().list_installed().await.unwrap().packages;
-        assert!(
-            installed.iter().any(|entry| entry.package.id == kept_target.id),
-            "the kept variant is still installed with its projector: {:?}",
-            installed.iter().map(|entry| &entry.package.id).collect::<Vec<_>>()
-        );
-        let snapshot = fixture
-            .store
-            .join("hub")
-            .join(crate::inventory::hf_repo_dir("owner/Model-GGUF"))
-            .join("snapshots")
-            .join("a".repeat(40));
-        assert!(snapshot.join("mmproj-F16.gguf").is_file(), "the shared projector file stays");
-        assert!(snapshot.join("Model-Q4_K_M.gguf").is_file());
-        assert!(snapshot.join("Model-Q8_0.gguf").symlink_metadata().is_err());
-    }
-
-    /// Hiding changes only what is shown: installing a catalog model whose target is exactly a
-    /// hidden found copy copies that copy's bytes into Magnitude's store instead of downloading
-    /// them, needs no further download, and leaves the copy's files where they are.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn installing_a_catalog_model_reuses_the_bytes_of_its_hidden_found_copy() {
-        use magnitude_service_contracts::models::{
-            CatalogModelState, InstalledModelPackages as _, ModelInstallationOwnership,
-        };
-        use crate::requested_downloads::RequestedDownload;
-
-        let fixture = Fixture::new().await;
-        let cache = fixture.root.join("hf");
-        let commit = "a".repeat(40);
-        let bytes = model_bytes("model");
-        let snapshot = publish_hf_cache(
-            &cache,
-            "owner/Model-GGUF",
-            &commit,
-            &[("Model-Q4_K_M.gguf", bytes.clone())],
-        );
-        let shown = roots(vec![root(ModelRootKind::HuggingFaceCache, &cache)]);
-        fixture.apply(shown.clone()).await;
-        let found = fixture.inventory().list_installed().await.unwrap().packages[0]
-            .package
-            .clone();
-        let found_id = ModelId::hugging_face(
-            &HuggingFaceRepositoryId::new("owner/Model-GGUF").unwrap(),
-            &HuggingFaceArtifactSelector::new("Model-Q4_K_M.gguf").unwrap(),
-        );
-        let catalog = vec![catalog_definition(found)];
-        let catalog_model_id = catalog_id(&catalog[0]);
-        let (endpoint, requests) = serve_metadata_only(
-            "owner/Model-GGUF",
-            commit,
-            vec![("Model-Q4_K_M.gguf", bytes.clone())],
-        );
-        let fixture = fixture.restart_with_hub(endpoint, catalog.clone()).await;
-        let hidden = LocalModelsConfiguration {
-            hidden: vec![found_id.clone()],
-            ..shown
-        };
-        fixture.apply(hidden.clone()).await;
-        assert!(matches!(
-            fixture.resolver.catalog_snapshot().unwrap().models[0].local_state,
-            CatalogModelState::NotInstalled
-        ));
-
-        let downloads = crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-            .await
-            .unwrap();
+        let downloads = found.services().await;
         let started = downloads
-            .start_requested(
-                catalog[0].configuration.bundle.clone(),
-                catalog_model_id.clone(),
-                RequestedDownload {
-                    model: catalog_model_id,
-                    part: None,
-                },
-            )
+            .start(StartModelDownloadRequest {
+                model_id: found.model_id.clone(),
+                part: Some(LocalModelPart::Projector),
+            })
             .await
-            .unwrap();
-        assert!(
-            started.download.is_some(),
-            "a hidden copy is not an installation of the catalog model"
-        );
-        let mut state = fixture.resolver.catalog_snapshot().unwrap().models[0]
-            .local_state
-            .clone();
-        for _ in 0..200 {
-            if matches!(state, CatalogModelState::Installed { .. }) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            state = fixture.resolver.catalog_snapshot().unwrap().models[0]
-                .local_state
-                .clone();
-        }
-        let CatalogModelState::Installed {
-            installation,
-            update_state,
-            ..
-        } = state
-        else {
-            panic!("the catalog model is installed from the hidden copy's bytes: {state:?}");
-        };
-        assert!(matches!(
-            installation,
-            magnitude_service_contracts::models::ModelInstallation::Resolved {
-                ownership: ModelInstallationOwnership::Magnitude,
-                ..
-            }
-        ));
-        assert_eq!(
-            update_state,
-            magnitude_service_contracts::models::CatalogModelUpdate::Current
-        );
-        let fetched = requests
-            .lock()
             .unwrap()
-            .iter()
-            .filter(|request| request.starts_with("GET ") && request.contains("/resolve/"))
-            .cloned()
-            .collect::<Vec<_>>();
-        assert!(
-            fetched.is_empty(),
-            "no file bytes are downloaded: {fetched:?}"
-        );
-        assert_eq!(fs::read(snapshot.join("Model-Q4_K_M.gguf")).unwrap(), bytes);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let identity = |path: PathBuf| {
-                let metadata = fs::metadata(path).unwrap();
-                (metadata.dev(), metadata.ino(), metadata.nlink())
-            };
-            let installed = fixture
-                .store
-                .join("hub")
-                .join("models--owner--Model-GGUF")
-                .join("snapshots")
-                .join("a".repeat(40))
-                .join("Model-Q4_K_M.gguf");
-            let (_, installed_inode, installed_links) = identity(installed);
-            let (_, found_inode, found_links) = identity(snapshot.join("Model-Q4_K_M.gguf"));
-            assert_ne!(
-                installed_inode, found_inode,
-                "Magnitude's blob is its own copy, never a link to the found file"
-            );
-            assert_eq!((installed_links, found_links), (1, 1));
-        }
-        // The copy holds the installed catalog model's content, so it is that model's and isn't
-        // listed apart; its ID stays hidden, so removing Magnitude's copy hides it again.
-        let listed = fixture.local.refresh_local().await.unwrap();
-        assert!(listed.models.is_empty() && listed.hidden.is_empty());
-        assert_eq!(
-            fixture
-                .inventory()
-                .local_models_configuration()
-                .unwrap()
-                .hidden,
-            [found_id]
-        );
+            .download
+            .unwrap();
+        downloads.cancel(&started.id).await.unwrap();
+        drop(downloads);
+
+        let (_found, downloads) = found.restart().await;
+        assert!(downloads.list().await.unwrap().downloads.is_empty());
     }
 
-    /// An optimizer whose job waits for the device and never gets it, as beside a resident model.
     struct WaitingOptimizer {
         waiting: Arc<std::sync::atomic::AtomicBool>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
     }
 
-    /// Sets its flag once dropped: the job's future was dropped, so the job stopped.
     struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
 
     impl Drop for SetOnDrop {
@@ -5743,33 +4777,28 @@ mod tests {
         }
     }
 
-    impl magnitude_service_contracts::models::CatalogModelOptimizer for WaitingOptimizer {
-        fn optimize_catalog_model(
+    impl magnitude_service_contracts::models::ModelOptimizer for WaitingOptimizer {
+        fn optimize_model(
             &self,
             _model_id: ModelId,
-            progress: Box<dyn Fn(magnitude_service_contracts::models::CatalogOptimizationProgress) + Send + Sync>,
+            progress: Box<dyn Fn(magnitude_service_contracts::models::ModelOptimizationProgress) + Send + Sync>,
         ) -> futures_util::future::BoxFuture<'static, ()> {
             let waiting = Arc::clone(&self.waiting);
             let stopped = SetOnDrop(Arc::clone(&self.stopped));
             Box::pin(async move {
                 let _stopped = stopped;
-                progress(magnitude_service_contracts::models::CatalogOptimizationProgress::waiting(None));
+                progress(magnitude_service_contracts::models::ModelOptimizationProgress::waiting(None));
                 waiting.store(true, Ordering::SeqCst);
                 std::future::pending::<()>().await;
             })
         }
     }
 
-    /// QA optimization-memory: an optimization deferred while another model is resident waits
-    /// for the device without gating the model. Meanwhile the installation reads as an
-    /// optimization waiting for the device, neither completed (its tuning has not run) nor stuck
-    /// preparing, and removing the model stops the waiting job.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_optimization_waiting_for_the_device_reads_waiting_and_ends_with_removal() {
         use magnitude_service_contracts::models::{
-            CatalogInstallationAdmission, CatalogInstallationOperationState,
-            CatalogOptimizationProgress,
-            CatalogInstallations as _, InstalledModelPackages as _,
+            InstalledModelPackages as _, ModelDownloadState, ModelDownloads as _,
+            ModelOptimizationProgress, StartModelDownloadRequest,
         };
 
         let fixture = Fixture::new().await;
@@ -5791,13 +4820,13 @@ mod tests {
             &HuggingFaceRepositoryId::new("owner/Model-GGUF").unwrap(),
             &HuggingFaceArtifactSelector::new("Model-Q4_K_M.gguf").unwrap(),
         );
-        let catalog = vec![catalog_definition(found)];
-        let model_id = catalog_id(&catalog[0]);
-        let (endpoint, _requests) = serve_metadata_only(
+        let catalog = vec![catalog_definition(found.clone())];
+        let model_id = explore_id(&catalog[0]);
+        let (endpoint, _requests) = serve_files(vec![(
             "owner/Model-GGUF",
             commit,
             vec![("Model-Q4_K_M.gguf", bytes)],
-        );
+        )]);
         let fixture = fixture.restart_with_hub(endpoint, catalog.clone()).await;
         fixture
             .apply(LocalModelsConfiguration {
@@ -5811,22 +4840,25 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        downloads.set_model_acquisition(Arc::new(PartAcquisition {
+            target: found.clone(),
+            draft: found,
+        }));
         let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            downloads,
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(WaitingOptimizer {
-                waiting: Arc::clone(&waiting),
-                stopped: Arc::clone(&stopped),
-            }),
-        );
-        let CatalogInstallationAdmission::Admitted { .. } =
-            installations.install(&model_id).await.unwrap()
-        else {
-            panic!("the installation is admitted");
-        };
+        downloads.set_optimizer(Arc::new(WaitingOptimizer {
+            waiting: Arc::clone(&waiting),
+            stopped: Arc::clone(&stopped),
+        }));
+        let started = downloads
+            .start(StartModelDownloadRequest {
+                model_id: model_id.clone(),
+                part: None,
+            })
+            .await
+            .unwrap()
+            .download
+            .expect("the download is admitted");
         for _ in 0..200 {
             if waiting.load(Ordering::SeqCst) {
                 break;
@@ -5834,22 +4866,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(waiting.load(Ordering::SeqCst), "the download completes and its optimization waits");
-        let operations = installations
-            .list_catalog_installations()
-            .await
-            .unwrap()
-            .operations;
+        let listed = downloads.list().await.unwrap().downloads;
         assert!(
-            matches!(operations.as_slice(), [operation]
-                if operation.state == CatalogInstallationOperationState::Optimizing {
-                    progress: CatalogOptimizationProgress::waiting(None),
+            matches!(listed.as_slice(), [download]
+                if download.state == ModelDownloadState::Optimizing {
+                    progress: ModelOptimizationProgress::waiting(None),
                 }),
-            "the optimization waits for the device: {operations:?}"
+            "the optimization waits for the device: {listed:?}"
         );
         assert!(!stopped.load(Ordering::SeqCst));
 
-        installations.remove(&model_id).await.unwrap();
-        assert!(stopped.load(Ordering::SeqCst), "removal stops the waiting optimization");
+        downloads.cancel(&started.id).await.unwrap();
+        for _ in 0..50 {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(stopped.load(Ordering::SeqCst), "cancelling stops the waiting optimization");
     }
 
     #[tokio::test]
@@ -5933,7 +4967,7 @@ mod tests {
         );
         assert_eq!(
             listed.unsupported[0].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::Folder {
                     path: folder.clone()
                 }
@@ -6048,7 +5082,7 @@ mod tests {
             );
             assert_eq!(
                 model.origin,
-                CustomModelOrigin::Found {
+                LocalModelOrigin::Found {
                     source: FoundSource::Folder {
                         path: folder.clone()
                     }
@@ -6119,7 +5153,7 @@ mod tests {
         assert_eq!(ids(&listed.models), [id.to_string()]);
         assert_eq!(
             listed.models[0].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::Folder {
                     path: elsewhere.clone()
                 }
@@ -6128,7 +5162,7 @@ mod tests {
         assert_eq!(listed.models[0].files[0].path, file);
         assert!(matches!(
             listed.models[0].state,
-            CustomModelState::Ready { .. }
+            LocalModelState::Ready { .. }
         ));
         assert!(matches!(
             fixture.local.remove_local(&id).await,
@@ -6224,7 +5258,7 @@ mod tests {
         );
         assert_eq!(
             listed.models[0].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::LmStudio
             }
         );
@@ -6239,7 +5273,7 @@ mod tests {
         );
         assert_eq!(
             after.models[0].origin,
-            CustomModelOrigin::Found {
+            LocalModelOrigin::Found {
                 source: FoundSource::Folder {
                     path: copy.parent().unwrap().to_path_buf()
                 }
@@ -6271,7 +5305,7 @@ mod tests {
         assert_eq!(ids(&listed.models), [id.to_string()]);
         assert!(matches!(
             listed.models[0].state,
-            CustomModelState::Ready { .. }
+            LocalModelState::Ready { .. }
         ));
         assert_eq!(listed.models[0].files[0].path, link);
         let inventory = fixture.inventory();
@@ -6292,6 +5326,68 @@ mod tests {
             .expect("the listed link is published");
         let resolved = inventory.resolve_ready(&model.id).await.unwrap();
         assert_eq!(resolved.components[0].path, link);
+    }
+
+    /// A remover as the residency's: it lets go of the resolutions it keeps of the packages (the
+    /// configurations the server cached, which outlive a load), then removes them.
+    struct CachingRemover {
+        store: Arc<ManagedModelStore>,
+        cached: std::sync::Mutex<Vec<magnitude_service_contracts::models::ResolvedServableModelBundle>>,
+    }
+
+    impl PackageRemover for CachingRemover {
+        fn remove_packages(
+            &self,
+            package_ids: Vec<ModelPackageId>,
+            _loaded: magnitude_service_contracts::models::LoadedPackages,
+        ) -> futures_util::future::BoxFuture<'_, Result<u64, InventoryError>> {
+            use magnitude_service_contracts::models::InstalledModelPackages as _;
+            Box::pin(async move {
+                self.cached.lock().unwrap().clear();
+                self.store.remove_installed_packages(&package_ids, Box::pin(async { Ok(()) })).await
+            })
+        }
+    }
+
+    /// Removing an added model's files goes through the residency's remover, which lets go of the
+    /// configuration it cached of the model before removing: the model's own resolution, kept
+    /// after its last load, never refuses its removal.
+    #[tokio::test]
+    async fn removing_an_added_model_lets_go_of_its_cached_resolution_first() {
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
+
+        let fixture = Fixture::new().await;
+        let (repository, commit) = ("owner/Added-GGUF", "c".repeat(40));
+        publish_managed(&fixture.store, repository, &commit, &[("Added-Q4_K_M.gguf", model_bytes("added"))]);
+        let id: ModelId = "hf:owner/Added-GGUF/Added-Q4_K_M.gguf".parse().unwrap();
+        let remover = Arc::new(CachingRemover {
+            store: fixture.resolver.inventory.clone(),
+            cached: std::sync::Mutex::new(Vec::new()),
+        });
+        let downloads = Arc::new(
+            crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
+                .await
+                .unwrap(),
+        );
+        let local = ManagedLocalModels::new(fixture.resolver.clone(), downloads, remover.clone());
+        local
+            .configure(LocalModelsConfiguration {
+                added: vec![added(repository, "Added-Q4_K_M.gguf", &commit)],
+                ..LocalModelsConfiguration::default()
+            })
+            .await
+            .unwrap();
+        local.refresh_local().await.unwrap();
+        let configuration = fixture.resolver.custom_serving_configuration(&id).unwrap();
+        let resolved = fixture
+            .inventory()
+            .resolve_bundle(installed_bundle_input(&configuration.bundle))
+            .await
+            .unwrap();
+        remover.cached.lock().unwrap().push(resolved);
+        let removal = local.remove_local(&id).await.unwrap();
+        assert!(removal.removed && removal.freed_bytes > 0, "{removal:?}");
+        assert!(remover.cached.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -6341,7 +5437,7 @@ mod tests {
         );
         assert_eq!(ids(&rescanned.models), [id.to_string()]);
         let added = &rescanned.models[0];
-        assert!(matches!(added.origin, CustomModelOrigin::Added { .. }));
+        assert!(matches!(added.origin, LocalModelOrigin::Added { .. }));
         assert_eq!(
             added
                 .projector
@@ -6362,7 +5458,7 @@ mod tests {
         let after = fixture.local.refresh_local().await.unwrap();
         assert_eq!(ids(&after.models), [id.to_string()]);
         assert!(
-            matches!(after.models[0].origin, CustomModelOrigin::Added { .. }),
+            matches!(after.models[0].origin, LocalModelOrigin::Added { .. }),
             "the configuration still adds it while ACN keeps it"
         );
         assert!(after.models[0].files[0].path.starts_with(&cache));
@@ -6405,7 +5501,7 @@ mod tests {
                 &magnitude_service_contracts::ModelPreviewSource {
                     repository: repository.to_owned(),
                     revision: commit.clone(),
-                    primary_gguf: PathBuf::from("Added-Q4_K_M.gguf"),
+                    shards: vec![PathBuf::from("Added-Q4_K_M.gguf")],
                     additional_components: Vec::new(),
                 },
                 &snapshot,
@@ -6507,7 +5603,7 @@ mod tests {
                 [added_id.to_string(), found_id.to_string()],
                 "{source:?}"
             );
-            assert!(matches!(listed.models[0].origin, CustomModelOrigin::Added { .. }));
+            assert!(matches!(listed.models[0].origin, LocalModelOrigin::Added { .. }));
 
             let removal = fixture.local.remove_local(&added_id).await.unwrap();
             assert!(removal.removed, "{source:?}");
@@ -6520,7 +5616,7 @@ mod tests {
             assert_eq!(ids(&listed.models), [found_id.to_string()], "{source:?}");
             assert_eq!(
                 listed.models[0].origin,
-                CustomModelOrigin::Found { source: source.clone() }
+                LocalModelOrigin::Found { source: source.clone() }
             );
             assert!(listed.hidden.is_empty(), "{source:?}");
         }
@@ -6536,7 +5632,7 @@ mod tests {
         let presentation = crate::CachedModelPresentation {
             display_name: "Qwen3.6 35B A3B Uncensored".to_owned(),
             variant_label: "Q4_K_P".to_owned(),
-            variant_of: Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()),
+            variant_of: Some("hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf".parse().unwrap()),
             license: Some("apache-2.0".to_owned()),
         };
         fixture.inventory().derived_cache().write_model_presentation(&id, &commit, &presentation);
@@ -6544,29 +5640,29 @@ mod tests {
             added: vec![added(repository, path, &commit)],
             ..LocalModelsConfiguration::default()
         };
-        let assert_presentation = |model: &CustomModel| {
+        let assert_presentation = |model: &LocalModel| {
             assert_eq!(model.display_name, presentation.display_name);
             assert_eq!(model.variant_label.as_deref(), Some(presentation.variant_label.as_str()));
             assert_eq!(model.variant_of, presentation.variant_of);
             assert_eq!(model.license, presentation.license);
-            assert_eq!(model.origin, CustomModelOrigin::Added {
+            assert_eq!(model.origin, LocalModelOrigin::Added {
                 repository: HuggingFaceRepositoryId::new(repository).unwrap(),
                 commit: commit.clone(),
             });
         };
         let pending = fixture.apply(configuration.clone()).await;
         assert_presentation(&pending.models[0]);
-        assert_eq!(pending.models[0].state, CustomModelState::NotInstalled);
+        assert_eq!(pending.models[0].state, LocalModelState::NotInstalled);
 
         let fixture = fixture.restart(Vec::new()).await;
         let pending = fixture.apply(configuration.clone()).await;
         assert_presentation(&pending.models[0]);
-        assert_eq!(pending.models[0].state, CustomModelState::NotInstalled);
+        assert_eq!(pending.models[0].state, LocalModelState::NotInstalled);
 
         publish_managed(&fixture.store, repository, &commit, &[(path, model_bytes("different GGUF header name"))]);
         let installed = fixture.local.refresh_local().await.unwrap();
         assert_presentation(&installed.models[0]);
-        assert!(matches!(installed.models[0].state, CustomModelState::Ready { .. }));
+        assert!(matches!(installed.models[0].state, LocalModelState::Ready { .. }));
 
         let different_commit = fixture.apply(LocalModelsConfiguration {
             added: vec![added(repository, path, &"d".repeat(40))],
@@ -6600,7 +5696,7 @@ mod tests {
         let pending = fixture.apply(configuration).await;
         assert_eq!(ids(&pending.models), [id.to_string()]);
         let model = &pending.models[0];
-        assert_eq!(model.state, CustomModelState::NotInstalled);
+        assert_eq!(model.state, LocalModelState::NotInstalled);
         assert_eq!(model.display_name, "Pending");
         assert_eq!(model.variant_label.as_deref(), Some("Q4_K_M"));
         assert_eq!(
@@ -6626,7 +5722,7 @@ mod tests {
         assert_eq!(ids(&landed.models), [id.to_string()]);
         assert!(matches!(
             landed.models[0].state,
-            CustomModelState::Ready { .. }
+            LocalModelState::Ready { .. }
         ));
     }
 
@@ -6638,14 +5734,14 @@ mod tests {
         fixture
             .apply(roots(vec![root(ModelRootKind::Folder, &folder)]))
             .await;
-        let before = fixture.local.resolver.revision().unwrap();
+        let before = fixture.local.resolver.local_revision().unwrap();
         fixture.local.refresh_local().await.unwrap();
         fixture.local.refresh_local().await.unwrap();
-        assert_eq!(fixture.local.resolver.revision().unwrap(), before);
+        assert_eq!(fixture.local.resolver.local_revision().unwrap(), before);
 
         write_model(&folder.join("other.gguf"), "other");
         fixture.local.refresh_local().await.unwrap();
-        assert!(fixture.local.resolver.revision().unwrap() > before);
+        assert!(fixture.local.resolver.local_revision().unwrap() > before);
     }
 
     #[tokio::test]
@@ -6675,10 +5771,6 @@ mod tests {
             ));
         }
         for entry in fixture.inventory().list().await.unwrap() {
-            assert!(matches!(
-                fixture.inventory().delete(&entry.id).await,
-                Err(InventoryError::Unsupported(_))
-            ));
             assert!(
                 !fixture
                     .inventory()
@@ -7078,6 +6170,7 @@ mod tests {
                             memory_bytes: 1,
                         },
                         automatic: true,
+                        withheld_reason: None,
                         on_this_computer: true,
                         method: Some(SpeculativeMethod::DFlash),
                     })
@@ -7213,313 +6306,80 @@ mod tests {
         );
     }
 
-    /// A catalog model whose weights are only in a Hugging Face cache, served with its catalog
-    /// drafter from Magnitude's store, is still a found copy: its installation is externally
-    /// owned, so Remove (which deletes only Magnitude's copy of the weights) has nothing to delete
-    /// and Hide is what applies. Hiding it by its found-model ID ends the attribution. Once
-    /// Magnitude holds its own copy of the weights too, the installation is mixed and Remove
-    /// deletes that copy.
     #[tokio::test]
-    async fn an_external_catalog_copy_with_the_catalog_drafter_in_the_store_is_external() {
-        use magnitude_service_contracts::models::{
-            CatalogModelState, InstalledModelPackages as _, ModelInstallation,
-            ModelInstallationOwnership,
-        };
-        let fixture = Fixture::new().await;
-        let cache = fixture.root.join("hf");
-        let target_bytes = model_bytes("catalog target");
-        publish_hf_cache(
-            &cache,
-            "owner/Model-GGUF",
-            &"a".repeat(40),
-            &[("Model-Q4_K_M.gguf", target_bytes.clone())],
-        );
-        publish_managed(
-            &fixture.store,
-            "owner/Model-MTP-GGUF",
-            &"b".repeat(40),
-            &[("Model-MTP.gguf", drafter_bytes("catalog drafter"))],
-        );
-        let shown = roots(vec![root(ModelRootKind::HuggingFaceCache, &cache)]);
-        fixture.apply(shown.clone()).await;
-        let packages = fixture.inventory().list_installed().await.unwrap().packages;
-        let package = |repository: &str| {
-            packages
-                .iter()
-                .map(|entry| entry.package.clone())
-                .find(|package| matches!(
-                    &package.source,
-                    magnitude_service_contracts::models::ModelPackageSource::HuggingFace { repository: source, .. }
-                        if source == repository
-                ))
-                .unwrap()
-        };
-        let (target, draft) = (package("owner/Model-GGUF"), package("owner/Model-MTP-GGUF"));
-        let mut definition = catalog_definition(target.clone());
-        definition.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: target.clone(),
-            draft_source: SpeculativeDraftSource::Separate { draft },
-            method: SpeculativeMethod::Mtp,
-        };
-        let catalog_model_id = catalog_id(&definition);
-        let catalog = vec![definition];
-        let fixture = fixture.restart(catalog.clone()).await;
-        fixture.apply(shown.clone()).await;
-        let ownership = |fixture: &Fixture| match &fixture.resolver.catalog_snapshot().unwrap().models[0]
-            .local_state
-        {
-            CatalogModelState::Installed {
-                installation: ModelInstallation::Resolved { ownership, .. },
-                ..
-            } => Some(*ownership),
-            CatalogModelState::Installed { .. } => panic!("the found target resolves"),
-            CatalogModelState::NotInstalled => None,
-        };
-
-        assert_eq!(ownership(&fixture), Some(ModelInstallationOwnership::External));
-        let plan = fixture
-            .resolver
-            .catalog_removal_plan(&catalog_model_id)
-            .unwrap();
-        assert!(plan.installed && plan.externally_owned, "Remove has no copy of the weights to delete");
-
-        let found_id = ModelId::hugging_face(
-            &HuggingFaceRepositoryId::new("owner/Model-GGUF").unwrap(),
-            &HuggingFaceArtifactSelector::new("Model-Q4_K_M.gguf").unwrap(),
-        );
-        let listed = fixture
-            .apply(LocalModelsConfiguration {
-                hidden: vec![found_id.clone()],
-                ..shown.clone()
-            })
-            .await;
-        assert_eq!(ids(&listed.hidden), [found_id.to_string()]);
-        assert_eq!(ownership(&fixture), None, "hidden, the copy is no longer the catalog model");
-
-        fixture.apply(shown.clone()).await;
-        publish_managed(
-            &fixture.store,
-            "owner/Model-GGUF",
-            &"a".repeat(40),
-            &[("Model-Q4_K_M.gguf", target_bytes)],
-        );
-        let fixture = fixture.restart(catalog).await;
-        fixture.apply(shown).await;
-        assert_eq!(ownership(&fixture), Some(ModelInstallationOwnership::Mixed));
-        let plan = fixture
-            .resolver
-            .catalog_removal_plan(&catalog_model_id)
-            .unwrap();
-        assert!(!plan.externally_owned);
-        assert!(plan.package_ids.contains(&target.id), "Remove deletes Magnitude's copy");
-    }
-
-    /// Removing a catalog model deletes its target and keeps its drafter while a found model uses
-    /// it; once nothing does, the removal takes the drafter too.
-    #[tokio::test]
-    async fn removing_a_catalog_model_keeps_a_drafter_another_model_uses() {
+    async fn a_drafter_named_as_its_target_is_never_the_catalog_model() {
         use magnitude_service_contracts::models::InstalledModelPackages as _;
         let fixture = Fixture::new().await;
+        let drafter = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("dflash")),
+                ("general.name", Meta::Str("Model")),
+                ("general.file_type", Meta::U32(7)),
+            ],
+            &["blk.0.attn_q.weight"],
+        );
         publish_managed(
             &fixture.store,
             "owner/Model-GGUF",
             &"a".repeat(40),
-            &[("Model-Q4_K_M.gguf", model_bytes("catalog target"))],
-        );
-        publish_managed(
-            &fixture.store,
-            "owner/Model-MTP-GGUF",
-            &"b".repeat(40),
-            &[("Model-MTP.gguf", drafter_bytes("catalog drafter"))],
+            &[("Model-DSpark.gguf", drafter)],
         );
         fixture.apply(LocalModelsConfiguration::default()).await;
         let packages = fixture.inventory().list_installed().await.unwrap().packages;
-        let package = |repository: &str| {
-            packages
-                .iter()
-                .map(|entry| entry.package.clone())
-                .find(|package| matches!(
-                    &package.source,
-                    magnitude_service_contracts::models::ModelPackageSource::HuggingFace { repository: source, .. }
-                        if source == repository
-                ))
-                .unwrap()
+        let [installed] = packages.as_slice() else {
+            panic!("the drafter alone is installed: {packages:?}");
         };
-        let (target, draft) = (package("owner/Model-GGUF"), package("owner/Model-MTP-GGUF"));
-        let mut definition = catalog_definition(target.clone());
-        definition.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: target.clone(),
-            draft_source: SpeculativeDraftSource::Separate {
-                draft: draft.clone(),
-            },
-            method: SpeculativeMethod::Mtp,
-        };
-        let catalog_model_id = catalog_id(&definition);
-        let fixture = fixture.restart(vec![definition]).await;
-        let folder = fixture.root.join("models");
-        write_model(&folder.join("found.gguf"), "found");
-        let using = LocalModelsConfiguration {
-            roots: vec![root(ModelRootKind::Folder, &folder)],
-            drafters: vec![DrafterAttachment {
-                model_id: local_id(&folder.join("found.gguf")),
-                drafter: DrafterChoice::Reference {
-                    reference: DrafterReference::Catalog {
-                        model_id: catalog_model_id.clone(),
-                    },
-                },
-            }],
-            ..LocalModelsConfiguration::default()
-        };
-        fixture.apply(using.clone()).await;
+        let draft = installed.package.clone();
+        assert_eq!(draft.properties.intrinsic_model_id.as_deref(), Some("Model"));
+        assert!(draft.properties.intrinsic_quality_id.is_some());
 
-        let plan = fixture
-            .resolver
-            .catalog_removal_plan(&catalog_model_id)
-            .unwrap();
-        assert_eq!(plan.package_ids, [target.id.clone()]);
-
-        fixture
-            .apply(LocalModelsConfiguration {
-                drafters: Vec::new(),
-                ..using
-            })
-            .await;
-        let plan = fixture
-            .resolver
-            .catalog_removal_plan(&catalog_model_id)
-            .unwrap();
-        assert_eq!(
-            plan.package_ids.iter().collect::<BTreeSet<_>>(),
-            BTreeSet::from([&target.id, &draft.id])
-        );
-    }
-
-    /// A catalog drafter with a new revision in the catalog keeps serving with the earlier
-    /// revision installed for that catalog model, and reports that an update is available.
-    #[tokio::test]
-    async fn a_catalog_drafter_with_a_new_revision_serves_the_earlier_one_with_an_update() {
-        use magnitude_service_contracts::models::InstalledModelPackages as _;
-        let fixture = Fixture::new().await;
-        publish_managed(
-            &fixture.store,
-            "owner/Model-GGUF",
-            &"a".repeat(40),
-            &[("Model-Q4_K_M.gguf", model_bytes("catalog target"))],
-        );
-        publish_managed(
-            &fixture.store,
-            "owner/Model-MTP-GGUF",
-            &"b".repeat(40),
-            &[("Model-MTP.gguf", drafter_bytes("catalog drafter"))],
-        );
-        fixture.apply(LocalModelsConfiguration::default()).await;
-        let packages = fixture.inventory().list_installed().await.unwrap().packages;
-        let package = |repository: &str| {
-            packages
-                .iter()
-                .map(|entry| entry.package.clone())
-                .find(|package| matches!(
-                    &package.source,
-                    magnitude_service_contracts::models::ModelPackageSource::HuggingFace { repository: source, .. }
-                        if source == repository
-                ))
-                .unwrap()
-        };
-        let (target, old_draft) = (package("owner/Model-GGUF"), package("owner/Model-MTP-GGUF"));
-        let with_draft = |draft: ModelPackage| {
+        let mut target = draft.clone();
+        target.id = ModelPackageId("package_model_target".to_owned());
+        target.properties.architecture = "deepseek41".to_owned();
+        for file in &mut target.files {
+            file.sha256 = "f".repeat(64);
+            file.id = magnitude_service_contracts::models::ModelFileId(format!("file_{}", file.sha256));
+            file.path = PathBuf::from("Model-MXFP4.gguf");
+        }
+        let speculative = {
             let mut definition = catalog_definition(target.clone());
             definition.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
                 target: target.clone(),
                 draft_source: SpeculativeDraftSource::Separate { draft },
-                method: SpeculativeMethod::Mtp,
+                method: SpeculativeMethod::DSpark,
             };
             definition
         };
-        let catalog_model_id = catalog_id(&with_draft(old_draft.clone()));
-        // The installed drafter is recorded as the catalog model's drafter while it is current, and
-        // a found model using the current drafter has no update.
-        let fixture = fixture.restart(vec![with_draft(old_draft.clone())]).await;
-        let folder = fixture.root.join("models");
-        write_model(&folder.join("found.gguf"), "found");
-        let found = local_id(&folder.join("found.gguf"));
-        let using = LocalModelsConfiguration {
-            roots: vec![root(ModelRootKind::Folder, &folder)],
-            drafters: vec![DrafterAttachment {
-                model_id: found.clone(),
-                drafter: DrafterChoice::Reference {
-                    reference: DrafterReference::Catalog {
-                        model_id: catalog_model_id.clone(),
-                    },
-                },
-            }],
-            ..LocalModelsConfiguration::default()
-        };
-        let current = fixture.apply(using.clone()).await;
-        let attached = current
-            .models
-            .iter()
-            .find(|model| model.model_id == found)
-            .and_then(|model| model.drafter.clone())
-            .expect("the attached drafter");
-        assert_eq!(attached.state, AttachedDrafterState::Ready);
-        assert!(
-            !attached.update_available,
-            "a current drafter has no update"
-        );
 
-        let mut new_draft = old_draft.clone();
-        new_draft.id = ModelPackageId("owner-model-mtp-next-revision".to_owned());
-        for file in &mut new_draft.files {
-            file.sha256 = "f".repeat(64);
+        let mut fixture = fixture;
+        for definition in [catalog_definition(target), speculative] {
+            fixture = fixture.restart(vec![definition]).await;
+            let listed = fixture.apply(LocalModelsConfiguration::default()).await;
+            assert!(
+                listed.models.is_empty(),
+                "a standalone drafter file must never surface as an installed model: {listed:#?}"
+            );
         }
-        if let magnitude_service_contracts::models::ModelPackageSource::HuggingFace {
-            revision,
-            ..
-        } = &mut new_draft.source
-        {
-            *revision = "c".repeat(40);
-        }
-        let fixture = fixture.restart(vec![with_draft(new_draft)]).await;
-        let listed = fixture.apply(using).await;
-
-        let drafter = listed
-            .models
-            .iter()
-            .find(|model| model.model_id == found)
-            .and_then(|model| model.drafter.clone())
-            .expect("the attached drafter");
-        assert_eq!(drafter.state, AttachedDrafterState::Ready);
-        assert!(drafter.update_available, "{drafter:?}");
-        assert!(matches!(
-            fixture.resolver.serving_configuration(&found).unwrap().bundle,
-            ServableModelBundle::SpeculativeDecoding {
-                draft_source: SpeculativeDraftSource::Separate { draft },
-                ..
-            } if draft.id == old_draft.id
-        ));
     }
 
-    /// Has not worked out how any catalog model serves without its catalog drafter.
     struct DrafterFitNotWorkedOut;
 
     impl CustomModelEnrichment for DrafterFitNotWorkedOut {
         fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
             CustomModelEnrichmentResult::default()
         }
-        fn knows_catalog_drafter_fit(&self, _model_id: &ModelId) -> bool {
+        fn knows_explore_drafter_fit(
+            &self,
+            _model_id: &ModelId,
+            _context_choice: ContextChoice,
+        ) -> bool {
             false
         }
     }
 
-    /// QA (RTX 4090, round 4): right after an update, `catalog pull` refused Nemotron 3.5
-    /// Lightning as 88.6 MB short while the catalog reported every model assessed; a minute later
-    /// it fit at 256K. A catalog model with a drafter was assessed with that drafter before it was
-    /// known whether it fits only without it, and that placeholder's verdict was published. Until
-    /// the fit is known, such a model's configuration waits rather than being assessed.
     #[tokio::test]
     async fn a_catalog_model_with_a_drafter_waits_for_its_drafter_fit_before_it_is_assessed() {
-        use magnitude_service_contracts::models::{CatalogModelSelection, ModelAssessmentSubject};
-        use magnitude_service_contracts::models::InstalledModelPackages as _;
+        use magnitude_service_contracts::models::{InstalledModelPackages as _, ModelAssessmentSubject};
         let fixture = Fixture::new().await;
         publish_managed(
             &fixture.store,
@@ -7527,8 +6387,14 @@ mod tests {
             &"c".repeat(40),
             &[("Model.gguf", drafter_bytes("model"))],
         );
+        publish_managed(
+            &fixture.store,
+            "owner/Drafted-GGUF",
+            &"d".repeat(40),
+            &[("Drafted.gguf", drafter_bytes("drafted"))],
+        );
         fixture.apply(LocalModelsConfiguration::default()).await;
-        let package = fixture
+        let packages = fixture
             .inventory()
             .list_installed()
             .await
@@ -7536,47 +6402,52 @@ mod tests {
             .packages
             .into_iter()
             .map(|entry| entry.package)
-            .next()
-            .expect("the published package");
-        let plain = catalog_definition(package.clone());
-        let mut drafted = catalog_definition(package.clone());
-        drafted.model_id =
-            magnitude_service_contracts::models::CatalogBaseId::new("drafted").unwrap();
+            .collect::<Vec<_>>();
+        let plain_package = packages
+            .iter()
+            .find(|package| package.files.iter().any(|file| file.path == Path::new("Model.gguf")))
+            .expect("the plain package")
+            .clone();
+        let drafted_package = packages
+            .iter()
+            .find(|package| package.files.iter().any(|file| file.path == Path::new("Drafted.gguf")))
+            .expect("the drafted package")
+            .clone();
+        let plain = catalog_definition(plain_package);
+        let mut drafted = catalog_definition(drafted_package.clone());
+        drafted.model_id = CatalogBaseId::new("drafted").unwrap();
         drafted.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: package.clone(),
-            draft_source: SpeculativeDraftSource::Separate { draft: package },
+            target: drafted_package.clone(),
+            draft_source: SpeculativeDraftSource::Separate { draft: drafted_package },
             method: SpeculativeMethod::Mtp,
         };
-        let (plain_id, drafted_id) = (catalog_id(&plain), catalog_id(&drafted));
+        let (plain_id, drafted_id) = (explore_id(&plain), explore_id(&drafted));
         let fixture = fixture.restart(vec![plain, drafted]).await;
-        let subject = |model_id: &ModelId, selection| ModelAssessmentSubject::Catalog {
+        let subject = |model_id: &ModelId| ModelAssessmentSubject {
             model_id: model_id.clone(),
-            selection,
         };
         fixture
             .resolver
             .set_custom_model_enrichment(Arc::new(DrafterFitNotWorkedOut));
-        for selection in [CatalogModelSelection::Desired, CatalogModelSelection::Effective] {
-            assert!(
-                fixture
-                    .resolver
-                    .awaits_catalog_drafter_fit(&subject(&drafted_id, selection)),
-                "{selection:?} waits for the drafter fit"
-            );
-            assert!(
-                !fixture
-                    .resolver
-                    .awaits_catalog_drafter_fit(&subject(&plain_id, selection)),
-                "a model without a drafter never waits"
-            );
-        }
+        assert!(
+            fixture
+                .resolver
+                .awaits_explore_drafter_fit(&subject(&drafted_id)),
+            "a drafted Explore model waits for the drafter fit"
+        );
+        assert!(
+            !fixture
+                .resolver
+                .awaits_explore_drafter_fit(&subject(&plain_id)),
+            "a model without a drafter never waits"
+        );
         fixture
             .resolver
             .set_custom_model_enrichment(Arc::new(NoEnrichment));
         assert!(
             !fixture
                 .resolver
-                .awaits_catalog_drafter_fit(&subject(&drafted_id, CatalogModelSelection::Desired)),
+                .awaits_explore_drafter_fit(&subject(&drafted_id)),
             "once the fit is known it is assessed"
         );
     }
@@ -7586,6 +6457,7 @@ mod tests {
     struct BesideAndCatalog {
         beside: DrafterReference,
         catalog: Option<ModelId>,
+        curated: Vec<(DrafterReference, SpeculativeMethod)>,
     }
 
     impl CustomModelEnrichment for BesideAndCatalog {
@@ -7604,10 +6476,11 @@ mod tests {
                         memory_bytes: 1,
                     },
                     automatic: true,
+                    withheld_reason: None,
                     on_this_computer: true,
                     method: Some(SpeculativeMethod::Mtp),
                 }],
-                catalog_drafters: self.catalog.iter().cloned().collect(),
+                curated_drafters: self.curated.clone(),
                 ..CustomModelEnrichmentResult::default()
             }
         }
@@ -7615,16 +6488,17 @@ mod tests {
 
     /// The arm64 QA case: removing an added model pruned the catalog drafter of a model still on
     /// this computer, because that model's recommended drafter was the one beside it. A model's
-    /// catalog drafter is kept while the model is here, whatever it recommends; with no model
-    /// matching that catalog model, the drafter goes.
+    /// curated drafter is kept while the model is here, whatever it recommends; with no model
+    /// matching it, the drafter goes.
     #[tokio::test]
     async fn pruning_keeps_the_catalog_drafter_of_a_model_here_that_recommends_another() {
         use magnitude_service_contracts::models::InstalledModelPackages as _;
         let fixture = Fixture::new().await;
+        let drafter_commit = "b".repeat(40);
         let drafter = publish_managed(
             &fixture.store,
             "owner/Model-MTP-GGUF",
-            &"b".repeat(40),
+            &drafter_commit,
             &[("Model-MTP.gguf", drafter_bytes("catalog drafter"))],
         )
         .join("Model-MTP.gguf");
@@ -7650,7 +6524,12 @@ mod tests {
             draft_source: SpeculativeDraftSource::Separate { draft },
             method: SpeculativeMethod::Mtp,
         };
-        let catalog_model = catalog_id(&definition);
+        let catalog_model = explore_id(&definition);
+        let curated_ref = DrafterReference::HuggingFace {
+            repository: HuggingFaceRepositoryId::new("owner/Model-MTP-GGUF").unwrap(),
+            commit: drafter_commit,
+            path: "Model-MTP.gguf".to_owned(),
+        };
         let fixture = fixture.restart(vec![definition]).await;
 
         let folder = fixture.root.join("models");
@@ -7660,9 +6539,15 @@ mod tests {
             path: folder.join("mtp.gguf"),
         };
         let enrichment = |catalog: Option<ModelId>| {
+            let curated = if catalog.is_some() {
+                vec![(curated_ref.clone(), SpeculativeMethod::Mtp)]
+            } else {
+                Vec::new()
+            };
             Arc::new(BesideAndCatalog {
                 beside: beside.clone(),
                 catalog,
+                curated,
             })
         };
         fixture
@@ -7714,7 +6599,7 @@ mod tests {
             ..LocalModelsConfiguration::default()
         };
         let pending = fixture.apply(configuration.clone()).await;
-        assert_eq!(pending.models[0].state, CustomModelState::NotInstalled);
+        assert_eq!(pending.models[0].state, LocalModelState::NotInstalled);
 
         let kept = fixture.local.prune_drafters().await.unwrap();
         assert!(
@@ -7761,7 +6646,6 @@ mod tests {
 
     struct CatalogSibling {
         fixture: Fixture,
-        installations: Arc<crate::catalog_installations::ManagedCatalogInstallations>,
         catalog_model: ModelId,
         target: ModelPackage,
         draft: ModelPackage,
@@ -7771,10 +6655,6 @@ mod tests {
 
     const SIBLING_REPOSITORY: &str = "unsloth/Qwen3.5-4B-MTP-GGUF";
 
-    /// The Arch round 3b setup: the catalog model installed (UD-Q6_K_XL with built-in heads and
-    /// mmproj-BF16, plus the catalog DFlash), then the non-target Q6_K added from the same snapshot
-    /// with mmproj-F16. With two projectors in the snapshot, the catalog weights are also found
-    /// on their own, as a second package of the same file.
     async fn catalog_with_an_added_sibling() -> CatalogSibling {
         use magnitude_service_contracts::models::{InstalledModelPackages as _, ModelFileRole};
         let commit = "8".repeat(40);
@@ -7824,7 +6704,7 @@ mod tests {
             },
             method: SpeculativeMethod::DFlash,
         };
-        let catalog_model = catalog_id(&definition);
+        let catalog_model = explore_id(&definition);
 
         let fixture = Fixture::new().await.restart(vec![definition]).await;
         let snapshot =
@@ -7849,19 +6729,8 @@ mod tests {
             projector: Some("mmproj-F16.gguf".to_owned()),
             ..added(SIBLING_REPOSITORY, "Qwen3.5-4B-Q6_K.gguf", &commit)
         };
-        let installations = crate::catalog_installations::ManagedCatalogInstallations::new(
-            fixture.resolver.clone(),
-            Arc::new(
-                crate::ManagedModelDownloads::open(fixture.resolver.inventory.clone())
-                    .await
-                    .unwrap(),
-            ),
-            Arc::new(StoreRemover(fixture.resolver.inventory.clone())),
-            Arc::new(NoOptimizer),
-        );
         CatalogSibling {
             fixture,
-            installations,
             catalog_model,
             target,
             draft,
@@ -7872,15 +6741,18 @@ mod tests {
 
     impl CatalogSibling {
         fn catalog_installed(&self) -> bool {
-            use magnitude_service_contracts::models::CatalogModelState;
-            matches!(
-                self.fixture.resolver.catalog_snapshot().unwrap().models[0].local_state,
-                CatalogModelState::Installed { .. }
-            )
+            self.fixture
+                .resolver
+                .local_models_snapshot()
+                .unwrap()
+                .models
+                .iter()
+                .any(|model| {
+                    model.model_id == self.catalog_model
+                        && matches!(model.state, LocalModelState::Ready { .. })
+                })
         }
 
-        /// The sibling added with `drafter`, then everything that removes packages afterwards:
-        /// catalog maintenance and drafter pruning.
         async fn choose_sibling_drafter(&self, drafter: DrafterChoice) {
             self.fixture
                 .apply(LocalModelsConfiguration {
@@ -7892,19 +6764,10 @@ mod tests {
                     ..LocalModelsConfiguration::default()
                 })
                 .await;
-            self.installations
-                .cleanup_model(&self.catalog_model)
-                .await
-                .unwrap();
             self.fixture.local.prune_drafters().await.unwrap();
         }
     }
 
-    /// The Arch round 3b BLOCKER: turning the added Q6_K's drafter off (or to its built-in heads)
-    /// deleted the catalog model's UD-Q6_K_XL. Catalog maintenance took the weights found on their
-    /// own (with two projectors in the snapshot they pair with neither) for a superseded revision
-    /// of the catalog model and deleted the file the catalog target serves from. The catalog
-    /// target's files are never deleted, whatever the sibling's drafter.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_added_siblings_drafter_change_never_deletes_the_catalog_target() {
         use magnitude_service_contracts::models::InstalledModelPackages as _;
@@ -7919,14 +6782,14 @@ mod tests {
             setup.choose_sibling_drafter(drafter.clone()).await;
             let packages = setup.fixture.inventory().list_installed().await.unwrap().packages;
             assert!(
-                packages.iter().any(|installed| installed.package.id != setup.target.id
+                !packages.iter().any(|installed| installed.package.id != setup.target.id
                     && installed
                         .package
                         .files
                         .iter()
                         .any(|file| setup.target.files.iter().any(|held| held.id == file.id
                             && file.role == ModelFileRole::Weights))),
-                "the catalog weights are also found on their own"
+                "catalog target pairs its declared projector instead of spawning a weights-only duplicate"
             );
             assert!(
                 setup.catalog_weights.exists(),
@@ -7938,12 +6801,46 @@ mod tests {
                 packages.iter().any(|installed| installed.package.id == setup.draft.id),
                 "the installed catalog model's drafter is kept"
             );
+
+            let alternate = AddedModel {
+                projector: Some("mmproj-F16.gguf".to_owned()),
+                ..added(
+                    SIBLING_REPOSITORY,
+                    "Qwen3.5-4B-UD-Q6_K_XL.gguf",
+                    &"8".repeat(40),
+                )
+            };
+            setup
+                .fixture
+                .apply(LocalModelsConfiguration {
+                    added: vec![setup.sibling.clone(), alternate],
+                    drafters: vec![DrafterAttachment {
+                        model_id: setup.sibling.model_id(),
+                        drafter: drafter.clone(),
+                    }],
+                    ..LocalModelsConfiguration::default()
+                })
+                .await;
+            let shared_packages = setup.fixture.inventory().list_installed().await.unwrap().packages;
+            assert!(
+                shared_packages.iter().any(|installed| installed.package.id != setup.target.id
+                    && installed
+                        .package
+                        .files
+                        .iter()
+                        .any(|file| setup.target.files.iter().any(|held| held.id == file.id
+                            && file.role == ModelFileRole::Weights))),
+                "explicit alternate-projector entry creates a second package sharing the weights"
+            );
+            setup.fixture.local.prune_drafters().await.unwrap();
+            assert!(
+                setup.catalog_weights.exists(),
+                "shared catalog weights stay after pruning ({drafter:?})"
+            );
+            assert!(setup.catalog_installed(), "{drafter:?}");
         }
     }
 
-    /// Drafter pruning's own check at the deletion, whatever the reference accounting says: it
-    /// refuses the catalog target, the catalog weights found on their own (a full model with
-    /// built-in heads, not a drafter), and the drafter of an installed catalog model.
     #[tokio::test(flavor = "multi_thread")]
     async fn drafter_pruning_refuses_target_weights_and_an_installed_catalog_bundle() {
         use magnitude_service_contracts::models::InstalledModelPackages as _;
@@ -7955,6 +6852,22 @@ mod tests {
                 ..LocalModelsConfiguration::default()
             })
             .await;
+        let refusal =
+            |package: &ModelPackage| setup.fixture.resolver.drafter_prune_refusal(&package.id).unwrap();
+        assert_eq!(refusal(&setup.target), Some("it is not a drafter-only package"));
+        assert!(refusal(&setup.draft).is_some());
+        let pruned = setup.fixture.local.prune_drafters().await.unwrap();
+        assert!(pruned.removed.is_empty(), "{pruned:?}");
+        assert!(setup.catalog_weights.exists());
+
+        let weights_only_commit = "7".repeat(40);
+        publish_managed(
+            &setup.fixture.store,
+            SIBLING_REPOSITORY,
+            &weights_only_commit,
+            &[("Qwen3.5-4B-UD-Q6_K_XL.gguf", qwen35_mtp_quant("UD-Q6_K_XL"))],
+        );
+        setup.fixture.local.refresh_local().await.unwrap();
         let weights_alone = setup
             .fixture
             .inventory()
@@ -7966,37 +6879,32 @@ mod tests {
             .map(|installed| installed.package)
             .find(|package| {
                 package.id != setup.target.id
-                    && package.files.iter().any(|file| {
-                        file.role == ModelFileRole::Weights
-                            && setup.target.files.iter().any(|held| held.id == file.id)
-                    })
+                    && package.files.len() == 1
+                    && package.files[0].role == ModelFileRole::Weights
+                    && package.files[0].path == Path::new("Qwen3.5-4B-UD-Q6_K_XL.gguf")
             })
             .expect("the catalog weights found on their own");
-        let refusal =
-            |package: &ModelPackage| setup.fixture.resolver.drafter_prune_refusal(&package.id).unwrap();
-        assert_eq!(refusal(&setup.target), Some("it is not a drafter-only package"));
-        assert_eq!(refusal(&weights_alone), Some("it is not a drafter-only package"));
-        assert_eq!(refusal(&setup.draft), Some("an installed catalog model uses it"));
+        assert_eq!(
+            refusal(&weights_alone),
+            Some("it is not a drafter-only package")
+        );
         let pruned = setup.fixture.local.prune_drafters().await.unwrap();
         assert!(pruned.removed.is_empty(), "{pruned:?}");
         assert!(setup.catalog_weights.exists());
     }
 
-    /// The residency refuses removing a package a resident model has loaded.
     struct LoadedRemover;
 
-    impl CatalogPackageRemover for LoadedRemover {
-        fn remove_catalog_packages(
+    impl PackageRemover for LoadedRemover {
+        fn remove_packages(
             &self,
             package_ids: Vec<ModelPackageId>,
+            _loaded: magnitude_service_contracts::models::LoadedPackages,
         ) -> futures_util::future::BoxFuture<'_, Result<u64, InventoryError>> {
             Box::pin(async move { Err(InventoryError::Loaded(package_ids[0].0.clone())) })
         }
     }
 
-    /// Removing an added model deletes its own files and the separate drafter it downloaded,
-    /// once nothing uses it, unless a resident model has that drafter loaded. The catalog model
-    /// beside it in the same snapshot keeps its target and its drafter.
     #[tokio::test(flavor = "multi_thread")]
     async fn removing_an_added_model_deletes_its_unused_drafter_and_nothing_of_the_catalog_models() {
         let setup = catalog_with_an_added_sibling().await;
@@ -8037,12 +6945,16 @@ mod tests {
             .await
             .unwrap();
         setup.fixture.apply(LocalModelsConfiguration::default()).await;
-        setup
-            .installations
-            .cleanup_model(&setup.catalog_model)
-            .await
-            .unwrap();
-        let loaded = ManagedLocalModels::new(setup.fixture.resolver.clone(), Arc::new(LoadedRemover));
+        let loaded_downloads = Arc::new(
+            crate::ManagedModelDownloads::open(setup.fixture.resolver.inventory.clone())
+                .await
+                .unwrap(),
+        );
+        let loaded = ManagedLocalModels::new(
+            setup.fixture.resolver.clone(),
+            loaded_downloads,
+            Arc::new(LoadedRemover),
+        );
         let refused = loaded.prune_drafters().await.unwrap();
         assert!(refused.removed.is_empty(), "a loaded drafter is kept: {refused:?}");
         assert!(drafter.exists());
@@ -8181,6 +7093,7 @@ mod tests {
                         memory_bytes: 1,
                     },
                     automatic: false,
+                    withheld_reason: None,
                     on_this_computer: true,
                     method: Some(self.method.clone()),
                 }],
@@ -8192,6 +7105,17 @@ mod tests {
     /// Right after a restart, before the lookup has an answer for it, a model whose drafter is
     /// automatic reports its drafter as not worked out yet rather than none, then the drafter the
     /// answer names. A model whose drafter is turned off is never pending.
+    struct NotWorkedOut;
+
+    impl CustomModelEnrichment for NotWorkedOut {
+        fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
+            CustomModelEnrichmentResult::default()
+        }
+        fn knows(&self, _model: &CustomModelFacts<'_>) -> bool {
+            false
+        }
+    }
+
     #[tokio::test]
     async fn an_automatic_drafter_is_pending_until_the_lookup_answers() {
         let fixture = Fixture::new().await;
@@ -8218,7 +7142,7 @@ mod tests {
             .resolver
             .set_custom_model_enrichment(Arc::new(Recommends {
                 drafter: folder.join("drafter.gguf"),
-                variant_of: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap(),
+                variant_of: "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf".parse().unwrap(),
                 method: SpeculativeMethod::DFlash,
             }));
         let listed = fixture.local.refresh_local().await.unwrap();
@@ -8263,7 +7187,7 @@ mod tests {
         write_model(&folder.join("target.gguf"), "target");
         write_dflash_drafter(&drafters.join("drafter.gguf"), "drafter");
         let target = local_id(&folder.join("target.gguf"));
-        let variant_of: ModelId = "qwen3.6-35b-a3b:gguf:q4".parse().unwrap();
+        let variant_of: ModelId = "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf".parse().unwrap();
         let mut changes = fixture.local.watch_local();
         futures_util::StreamExt::next(&mut changes).await;
 
@@ -8341,7 +7265,7 @@ mod tests {
         fixture.resolver.set_custom_model_enrichment(Arc::new(Judges {
             inner: Recommends {
                 drafter: drafters.join("drafter.gguf"),
-                variant_of: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap(),
+                variant_of: "hf:unsloth/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf".parse().unwrap(),
                 method: SpeculativeMethod::DFlash,
             },
             chosen: bound(absent.clone(), SpeculativeMethod::DFlash),
@@ -8557,6 +7481,7 @@ mod tests {
 
     /// A location that could not be read (a permission it lacked, say) is scanned as soon as it
     /// can be, without a restart.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_location_that_becomes_readable_is_scanned_without_a_restart() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -8592,7 +7517,7 @@ mod tests {
         // As when the platform refuses the watch: no watcher, the location recorded as unwatched.
         *fixture.local.watcher.lock().unwrap() = None;
         *fixture.local.unwatched.lock().unwrap() =
-            BTreeSet::from([crate::inventory::canonical_or_self(&folder)]);
+            BTreeSet::from([crate::identity::stable_path(&folder)]);
         write_model(&folder.join("model.gguf"), "model");
 
         Arc::clone(&fixture.local).recheck_roots(false).await;
@@ -8611,10 +7536,16 @@ mod tests {
                 recursive: true,
                 interest: missing.clone(),
             }],
+            &BTreeMap::new(),
             |_| {},
         )
         .expect("the watcher starts");
-        assert_eq!(watcher.unwatched(), &BTreeSet::from([missing]));
+        assert_eq!(watcher.unwatched(), &BTreeSet::from([missing.clone()]));
+        assert!(
+            watcher
+                .watch_errors()
+                .contains_key(&crate::identity::stable_path(&missing))
+        );
     }
 
     /// QA (Debian, round 3b): a model kept "Drafter None" with its drafter back in its folder,
@@ -8729,7 +7660,7 @@ mod tests {
                 .resolver
                 .set_custom_model_enrichment(Arc::new(Recommends {
                     drafter: drafter.clone(),
-                    variant_of: "lfm2.5-2.6b:gguf:q4".parse().unwrap(),
+                    variant_of: "hf:unsloth/Qwen3.5-4B-MTP-GGUF/Qwen3.5-4B-UD-Q4_K_XL.gguf".parse().unwrap(),
                     method: method.clone(),
                 }));
 
@@ -8780,7 +7711,7 @@ mod tests {
             );
             assert!(matches!(
                 gone.models[0].state,
-                CustomModelState::Ready { .. }
+                LocalModelState::Ready { .. }
             ));
 
             write_pair(&target, &drafter, shape);
@@ -8847,7 +7778,7 @@ mod tests {
         assert_eq!(served_drafter(&fixture, &id), None);
         assert!(matches!(
             gone.models[0].state,
-            CustomModelState::Ready { .. }
+            LocalModelState::Ready { .. }
         ));
     }
 
@@ -8868,6 +7799,7 @@ mod tests {
                     memory_bytes: 1,
                 },
                 automatic: true,
+                withheld_reason: None,
                 on_this_computer: true,
                 method: Some(method),
             };
@@ -8942,6 +7874,115 @@ mod tests {
         );
     }
 
+    /// Lists these automatic drafters, in order.
+    struct Automatic(Vec<DrafterReference>);
+
+    impl CustomModelEnrichment for Automatic {
+        fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
+            CustomModelEnrichmentResult {
+                drafters: self
+                    .0
+                    .iter()
+                    .map(|reference| DrafterCandidate {
+                        category: DrafterCategory::NextToModel,
+                        automatic: true,
+                        ..bound(reference.clone(), SpeculativeMethod::DFlash)
+                    })
+                    .collect(),
+                ..CustomModelEnrichmentResult::default()
+            }
+        }
+    }
+
+    /// An added model's drafter downloaded with it from its own repository is attached, and only
+    /// the drafter its choice serves with that is not on this computer is ever fetched: the
+    /// recommended one under `Auto`, even while one after it serves, and the chosen reference.
+    #[tokio::test]
+    async fn an_added_models_drafter_from_its_repository_is_attached_and_a_missing_one_is_fetched() {
+        let fixture = Fixture::new().await;
+        let repository = "owner/Model-GGUF";
+        let commit = "c".repeat(40);
+        publish_managed(
+            &fixture.store,
+            repository,
+            &commit,
+            &[
+                ("Model-Q4_K_M.gguf", model_bytes("target")),
+                ("mtp.gguf", drafter_bytes("in the repository")),
+            ],
+        );
+        let id: ModelId = "hf:owner/Model-GGUF/Model-Q4_K_M.gguf".parse().unwrap();
+        let in_repository = DrafterReference::HuggingFace {
+            repository: HuggingFaceRepositoryId::new(repository).unwrap(),
+            commit: commit.clone(),
+            path: "mtp.gguf".to_owned(),
+        };
+        let elsewhere = DrafterReference::HuggingFace {
+            repository: HuggingFaceRepositoryId::new("magnitudedev/Model-DFlash-GGUF").unwrap(),
+            commit: "e".repeat(40),
+            path: "Model-DFlash-Q8_0.gguf".to_owned(),
+        };
+        let configuration = LocalModelsConfiguration {
+            added: vec![added(repository, "Model-Q4_K_M.gguf", &commit)],
+            ..LocalModelsConfiguration::default()
+        };
+        let attached = |listed: &LocalModelsResponse| {
+            let model = listed.models.iter().find(|model| model.model_id == id).unwrap();
+            model.drafter.as_ref().map(|drafter| (drafter.reference.clone(), drafter.state.clone()))
+        };
+
+        for (automatic, served, fetched) in [
+            (
+                vec![in_repository.clone(), elsewhere.clone()],
+                (in_repository.clone(), AttachedDrafterState::Ready),
+                None,
+            ),
+            (
+                vec![elsewhere.clone(), in_repository.clone()],
+                (in_repository.clone(), AttachedDrafterState::Ready),
+                Some(elsewhere.clone()),
+            ),
+            (
+                vec![elsewhere.clone()],
+                (elsewhere.clone(), AttachedDrafterState::NotInstalled),
+                Some(elsewhere.clone()),
+            ),
+        ] {
+            fixture
+                .resolver
+                .set_custom_model_enrichment(Arc::new(Automatic(automatic.clone())));
+            let listed = fixture.apply(configuration.clone()).await;
+            assert_eq!(attached(&listed), Some(served), "{automatic:?}");
+            assert_eq!(
+                fixture.resolver.custom_model_fetched_drafter(&id).unwrap(),
+                fetched,
+                "{automatic:?}"
+            );
+        }
+
+        fixture
+            .resolver
+            .set_custom_model_enrichment(judges(elsewhere.clone(), SpeculativeMethod::DFlash));
+        let chosen = |drafter: DrafterChoice| LocalModelsConfiguration {
+            drafters: vec![DrafterAttachment {
+                model_id: id.clone(),
+                drafter,
+            }],
+            ..configuration.clone()
+        };
+        fixture
+            .apply(chosen(DrafterChoice::Reference {
+                reference: elsewhere.clone(),
+            }))
+            .await;
+        assert_eq!(
+            fixture.resolver.custom_model_fetched_drafter(&id).unwrap(),
+            Some(elsewhere.clone())
+        );
+        fixture.apply(chosen(DrafterChoice::None)).await;
+        assert_eq!(fixture.resolver.custom_model_fetched_drafter(&id).unwrap(), None);
+    }
+
     #[test]
     fn watch_targets_cover_enabled_roots_listed_files_and_attached_drafters() {
         let temporary = tempfile::tempdir().unwrap();
@@ -9011,7 +8052,8 @@ mod tests {
             let done = done.clone();
             std::thread::spawn(move || {
                 for _ in 0..20_000 {
-                    resolver.catalog_snapshot().unwrap();
+                    let _ = resolver.explore_snapshot();
+                    resolver.local_models_snapshot().unwrap();
                 }
                 let _ = done.send(());
             })
@@ -9029,9 +8071,232 @@ mod tests {
         for _ in 0..2 {
             finished
                 .recv_timeout(Duration::from_secs(20))
-                .expect("listing the catalog and publishing the inventory deadlocked");
+                .expect("listing local/explore and publishing the inventory deadlocked");
         }
         lister.join().unwrap();
         publisher.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retired_catalog_model_remains_listed_servable_and_removable() {
+        use magnitude_service_contracts::models::InstalledModelPackages as _;
+
+        let fixture = Fixture::new().await;
+        let repository = "openbmb/MiniCPM5-1B-GGUF";
+        let commit = "3".repeat(40);
+        let file = "MiniCPM5-1B-Q4_K_M.gguf";
+        let snapshot = publish_managed(
+            &fixture.store,
+            repository,
+            &commit,
+            &[(file, model_bytes("MiniCPM5-1B"))],
+        );
+        fixture.apply(LocalModelsConfiguration::default()).await;
+        let target = fixture.inventory().list_installed().await.unwrap().packages[0]
+            .package
+            .clone();
+        let custom_id: ModelId = format!("hf:{repository}/{file}").parse().unwrap();
+        let retired_catalog_id = "minicpm5-1b:gguf:q4";
+
+        // Seed a pre-upgrade `catalog-affiliations.json` (v0.3.14 format).
+        let affiliations_path = fixture.store.join("catalog-affiliations.json");
+        let affiliations_json = serde_json::json!({
+            "affiliations": [{
+                "packageId": target.id.0.clone(),
+                "role": "Target",
+                "modelId": "minicpm5-1b",
+                "variantId": "gguf:q4"
+            }]
+        });
+        let raw_affiliations = serde_json::to_string_pretty(&affiliations_json).unwrap();
+        fs::write(&affiliations_path, &raw_affiliations).unwrap();
+
+        let fixture = fixture.restart(Vec::new()).await;
+        let listed = fixture.apply(LocalModelsConfiguration::default()).await;
+        assert_eq!(ids(&listed.models), [custom_id.to_string()]);
+        let model = &listed.models[0];
+        assert_eq!(model.legacy_aliases, [retired_catalog_id]);
+        assert_eq!(
+            model.origin,
+            LocalModelOrigin::Added {
+                repository: HuggingFaceRepositoryId::new(repository).unwrap(),
+                commit: commit.clone(),
+            }
+        );
+        assert!(matches!(
+            &model.state,
+            LocalModelState::Ready {
+                installation: ResolvedModelInstallation::Resolved {
+                    ownership: ModelInstallationOwnership::Magnitude,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(
+            fixture.resolver.resolve_model_id(retired_catalog_id).unwrap(),
+            custom_id
+        );
+        assert!(fixture.resolver.serving_configuration(&custom_id).is_ok());
+
+        let removal = fixture.local.remove_local(&custom_id).await.unwrap();
+        assert!(removal.removed);
+        assert!(removal.freed_bytes > 0);
+        assert!(!snapshot.join(file).exists());
+        let after = fixture.local.refresh_local().await.unwrap();
+        assert!(after.models.is_empty());
+        assert_eq!(fs::read_to_string(&affiliations_path).unwrap(), raw_affiliations);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retired_catalog_model_with_unsupported_architecture_stays_visible_and_removable() {
+        let fixture = Fixture::new().await;
+        let repository = "owner/RetiredArch-GGUF";
+        let commit = "4".repeat(40);
+        let file = "RetiredArch-Q4_K_M.gguf";
+        let bytes = gguf_bytes(
+            &[
+                ("general.architecture", Meta::Str("retired_arch")),
+                ("general.name", Meta::Str("RetiredArch")),
+            ],
+            &["token_embd.weight", "blk.0.attn_q.weight"],
+        );
+        let snapshot = publish_managed(&fixture.store, repository, &commit, &[(file, bytes)]);
+        let custom_id: ModelId = format!("hf:{repository}/{file}").parse().unwrap();
+
+        let fixture = fixture.restart(Vec::new()).await;
+        let listed = fixture.apply(LocalModelsConfiguration::default()).await;
+        assert_eq!(ids(&listed.models), [custom_id.to_string()]);
+        assert_eq!(
+            listed.models[0].origin,
+            LocalModelOrigin::Added {
+                repository: HuggingFaceRepositoryId::new(repository).unwrap(),
+                commit,
+            }
+        );
+
+        let removal = fixture.local.remove_local(&custom_id).await.unwrap();
+        assert!(removal.removed && removal.freed_bytes > 0);
+        assert!(!snapshot.join(file).exists());
+        assert!(fixture.local.refresh_local().await.unwrap().models.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retired_catalog_model_also_in_hf_cache_has_mixed_ownership_and_keeps_external_copy_on_remove() {
+        let fixture = Fixture::new().await;
+        let repository = "openbmb/MiniCPM5-1B-GGUF";
+        let commit = "5".repeat(40);
+        let file = "MiniCPM5-1B-Q4_K_M.gguf";
+        let bytes = model_bytes("MiniCPM5-1B");
+        let managed = publish_managed(&fixture.store, repository, &commit, &[(file, bytes.clone())]);
+        let cache = fixture.root.join("hf");
+        let external = publish_hf_cache(&cache, repository, &commit, &[(file, bytes)]);
+        let custom_id: ModelId = format!("hf:{repository}/{file}").parse().unwrap();
+
+        let fixture = fixture.restart(Vec::new()).await;
+        let listed = fixture
+            .apply(roots(vec![root(ModelRootKind::HuggingFaceCache, &cache)]))
+            .await;
+        assert_eq!(ids(&listed.models), [custom_id.to_string()]);
+        assert!(matches!(
+            &listed.models[0].state,
+            LocalModelState::Ready {
+                installation: ResolvedModelInstallation::Resolved {
+                    ownership: ModelInstallationOwnership::Mixed,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let removal = fixture.local.remove_local(&custom_id).await.unwrap();
+        assert!(removal.removed && removal.freed_bytes > 0);
+        assert!(!managed.join(file).exists());
+        assert!(external.join(file).exists());
+        let after = fixture.local.refresh_local().await.unwrap();
+        assert_eq!(ids(&after.models), [custom_id.to_string()]);
+        assert_eq!(
+            after.models[0].origin,
+            LocalModelOrigin::Found {
+                source: FoundSource::HuggingFaceCache,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn withheld_drafter_reports_reason_and_preserves_manual_override() {
+        struct WithheldDoesNotFit(DrafterReference);
+
+        impl CustomModelEnrichment for WithheldDoesNotFit {
+            fn enrich(&self, _model: &CustomModelFacts<'_>) -> CustomModelEnrichmentResult {
+                CustomModelEnrichmentResult {
+                    drafter_withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
+                    chosen: Some(bound(self.0.clone(), SpeculativeMethod::DFlash2)),
+                    ..CustomModelEnrichmentResult::default()
+                }
+            }
+        }
+
+        let fixture = Fixture::new().await;
+        let folder = fixture.root.join("models");
+        let target_path = folder.join("target.gguf");
+        let drafter_path = folder.join("drafter.gguf");
+        write_model(&target_path, "target");
+        write_dflash_drafter(&drafter_path, "drafter");
+        let id = local_id(&target_path);
+        let reference = DrafterReference::Local {
+            path: drafter_path.clone(),
+        };
+        fixture
+            .resolver
+            .set_custom_model_enrichment(Arc::new(WithheldDoesNotFit(reference.clone())));
+
+        let listed = fixture
+            .apply(roots(vec![root(ModelRootKind::Folder, &folder)]))
+            .await;
+        let model = listed
+            .models
+            .iter()
+            .find(|model| model.model_id == id)
+            .expect("listed model");
+        assert!(model.drafter_withheld);
+        assert_eq!(
+            model.drafter_withheld_reason,
+            Some(DrafterWithheldReason::DoesNotFit)
+        );
+        assert!(model.drafter.is_none());
+        assert_eq!(
+            fixture.resolver.model_drafter_withheld_reason(&id),
+            Some(DrafterWithheldReason::DoesNotFit)
+        );
+        assert!(matches!(
+            fixture.resolver.serving_configuration(&id).unwrap().bundle,
+            ServableModelBundle::Standalone { .. }
+        ));
+
+        // Manual override still attaches the drafter and clears withheld state.
+        let mut config = fixture.local.configuration().await.unwrap();
+        config.drafters.push(DrafterAttachment {
+            model_id: id.clone(),
+            drafter: DrafterChoice::Reference {
+                reference: reference.clone(),
+            },
+        });
+        let overridden = fixture.apply(config).await;
+        let model = overridden
+            .models
+            .iter()
+            .find(|model| model.model_id == id)
+            .expect("overridden model");
+        assert!(!model.drafter_withheld);
+        assert_eq!(model.drafter_withheld_reason, None);
+        assert_eq!(
+            model.drafter.as_ref().map(|d| (&d.reference, &d.state)),
+            Some((&reference, &AttachedDrafterState::Ready))
+        );
+        assert!(matches!(
+            fixture.resolver.serving_configuration(&id).unwrap().bundle,
+            ServableModelBundle::SpeculativeDecoding { .. }
+        ));
     }
 }

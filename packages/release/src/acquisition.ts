@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { join as joinPath } from "node:path"
 import * as FileSystem from "@effect/platform/FileSystem"
 import * as HttpClient from "@effect/platform/HttpClient"
 import * as HttpClientRequest from "@effect/platform/HttpClientRequest"
@@ -9,15 +10,19 @@ import {
   defaultArtifactDownloadPolicy,
   downloadArtifact as downloadReleaseArtifact,
   partialDirectoryName,
+  type ArtifactDownloadPolicy,
 } from "./artifact-download"
 import type { ArtifactInstallationObserver } from "./installation-progress"
 import { ReleaseAcquisitionError } from "./errors"
+import { classifyNetworkError, type NetworkErrorCategory } from "./network-error"
 import {
   decodeReleaseManifest,
   releaseTag,
   type ReleaseArtifact,
   type ReleaseManifest,
 } from "./contracts"
+import { inferenceRequiredPaths } from "./inference-installation"
+import { hostById, type HostId } from "./targets"
 
 const MANIFEST_LIMIT = 16 * 1024 * 1024
 const MAXIMUM_DOWNLOAD_CHUNK_SIZE = 16 * 1024 * 1024
@@ -36,6 +41,7 @@ export interface ReleaseBundleSizes {
 
 export interface InstallArtifactOptions {
   readonly observer: Option.Option<ArtifactInstallationObserver>
+  readonly policy?: ArtifactDownloadPolicy
 }
 
 const NoArtifactInstallationObserver: InstallArtifactOptions = {
@@ -45,13 +51,55 @@ const NoArtifactInstallationObserver: InstallArtifactOptions = {
 const failure = (
   stage: ReleaseAcquisitionError["stage"],
   message: string,
-  transient = false
-) => new ReleaseAcquisitionError({ stage, message, transient })
+  transient = false,
+  category?: NetworkErrorCategory,
+) => new ReleaseAcquisitionError({
+  stage,
+  message,
+  transient,
+  ...(category !== undefined ? { category } : {}),
+})
 
 export const releaseBaseUrl = (): string => (
   process.env.MAGNITUDE_RELEASE_BASE_URL ??
   "https://github.com/magnitudedev/magnitude/releases/download"
 ).replace(/\/+$/, "")
+
+/** Single cache layout shared by startup resolution and background update pre-staging. */
+export const releaseManifestDirectory = (dataDir: string, version: string): string =>
+  joinPath(dataDir, "releases", "manifests", version)
+
+export const releaseArtifactRoot = (dataDir: string, version: string, host: HostId): string =>
+  joinPath(dataDir, "releases", "artifacts", version, host)
+
+export const releaseArtifactDestination = (
+  dataDir: string,
+  version: string,
+  host: HostId,
+  artifact: Pick<ReleaseArtifact, "id" | "sha256">,
+): string => joinPath(releaseArtifactRoot(dataDir, version, host), artifact.id, artifact.sha256)
+
+const isNonEmptyFile = (path: string): Effect.Effect<boolean, never, FileSystem.FileSystem> =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const info = yield* fs.stat(path).pipe(Effect.option)
+    return Option.isSome(info) && info.value.type === "File" && Number(info.value.size) > 0
+  })
+
+/** The inference artifact is one complete installation layout with every backend of its host. */
+export const isCompleteInferenceArtifact = (
+  directory: string,
+  host: HostId,
+): Effect.Effect<boolean, never, FileSystem.FileSystem | Path.Path> =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path
+    const files = yield* Effect.all(
+      inferenceRequiredPaths(hostById(host)).map((required) =>
+        isNonEmptyFile(path.join(directory, required))
+      )
+    )
+    return files.every((present) => present)
+  })
 
 export const releaseUrl = (
   baseUrl: string,
@@ -71,9 +119,10 @@ const collectBounded = <E>(
   maximumBytes: number
 ): Effect.Effect<Uint8Array, ReleaseAcquisitionError> =>
   stream.pipe(
-    Stream.mapError(() =>
-      failure("download", "release response stream failed", true)
-    ),
+    Stream.mapError((error) => {
+      const classified = classifyNetworkError(error)
+      return failure("download", `release response stream failed (${classified.detail})`, true, classified.category)
+    }),
     Stream.runFoldEffect(
       { chunks: [] as Uint8Array[], bytes: 0 },
       (state, chunk) => {
@@ -108,10 +157,19 @@ const getBounded = (
     const response = yield* client
       .execute(HttpClientRequest.get(url))
       .pipe(
-        Effect.mapError(() =>
-          failure("download", "release request failed", true)
-        )
+        Effect.mapError((error) => {
+          const classified = classifyNetworkError(error)
+          return failure("download", `release ${classified.detail}`, true, classified.category)
+        })
       )
+    if (response.status === 407) {
+      return yield* failure(
+        "download",
+        "proxy authentication required (HTTP 407)",
+        true,
+        "proxy-auth",
+      )
+    }
     if (response.status < 200 || response.status >= 300) {
       return yield* failure(
         "download",
@@ -130,10 +188,10 @@ const getBounded = (
   }).pipe(
     Effect.timeoutFail({
       duration: "30 seconds",
-      onTimeout: () => failure("download", "release response timed out", true),
+      onTimeout: () => failure("download", "release response timed out", true, "network"),
     }),
     Effect.retry({
-      while: (error) => error.transient,
+      while: (error) => error.transient && error.category !== "tls" && error.category !== "proxy-auth",
       schedule: Schedule.exponential("500 millis").pipe(
         Schedule.jittered,
         Schedule.intersect(Schedule.recurs(2))
@@ -354,7 +412,7 @@ export const installArtifact = (
           ),
           fallbackToSequential: true,
         },
-        policy: defaultArtifactDownloadPolicy,
+        policy: options.policy ?? defaultArtifactDownloadPolicy,
         onProgress: Option.map(
           options.observer,
           (observer) => (progress) =>
@@ -367,7 +425,7 @@ export const installArtifact = (
         ),
       }).pipe(
         Effect.mapError((error) =>
-          failure("download", error.message, error.transient)
+          failure("download", error.message, error.transient, error.category)
         )
       )
       const staging = yield* fs

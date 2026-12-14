@@ -7,7 +7,7 @@
 use super::*;
 use magnitude_kernels::SlotTable;
 use seismic::{BackendName, Devices, Element, Tensor};
-use crate::assessment::ReadLine;
+use magnitude_cost_model::ReadLine;
 use crate::watched::VolumeBound;
 use seismic_io::{EngineWork, Flight, Volume};
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ use std::sync::mpsc;
 
 fn slots(table: SlotTable) -> ExchangeTable {
     let device = crate::test_support::open_backend(&Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
-    ExchangeTable::new(Tensor::shared(&device, Element::i32(), &[table.words()]).unwrap(), table, &super::super::Pulse::new()).unwrap()
+    ExchangeTable::new(Tensor::shared(&seismic::Charges::tally(&device), Element::i32(), &[table.words()]).unwrap(), table, &super::super::Pulse::new()).unwrap()
 }
 
 /// The reads of a load that reads nothing, of an engine that works on
@@ -45,7 +45,7 @@ fn bounds(limit: Duration, volumes: VolumeBound) -> Bounds {
 /// reporting one witness.
 fn watch(tables: Vec<Watched>, parked: ParkedAt, ended: Ended, reads: Box<dyn Fn() -> Reads + Send>, began: Instant) -> Watch {
     let witnesses = vec![Witness { name: "owner", report: Arc::new(|| "the owner's state".into()) }];
-    Watch::new(tables, parked, ended, Arc::default(), reads, witnesses, began)
+    Watch::new(tables, parked, ended, Vec::new(), Arc::default(), reads, witnesses, began)
 }
 
 /// `watch`'s looks every tenth of `bounds`' lane bound from `began`, up to
@@ -105,6 +105,8 @@ fn the_watchdogs_thread_trips_with_its_report_and_stops_when_dropped() {
             vec![Watched { kind: Kind::File, layer: 3, slots }],
             Box::new(|| Park::Clear),
             ended,
+            Box::new(|| true),
+            Vec::new(),
             Arc::default(),
             Box::new(idle),
             Box::new(move || bounds(limit, volumes(1e-3))),
@@ -130,7 +132,7 @@ fn an_unanswered_lane_of_each_kind_trips_with_its_report() {
     for (kind, table, lane) in [
         (Kind::File, SlotTable::file(4, 2), 0),
         (Kind::Site, SlotTable::site(2, 4), 0),
-        (Kind::Scratch, SlotTable::scratch(4, 3), constants::SCRATCH_ROUND + 1),
+        (Kind::Scratch, SlotTable::scratch(4, 3), constants::ROUND_LANE(1)),
     ] {
         let slots = slots(table);
         // Step 6 requests the lane and is never answered; step 5's request
@@ -147,6 +149,22 @@ fn an_unanswered_lane_of_each_kind_trips_with_its_report() {
         assert!(report.contains("no host owner progressed"), "{kind:?}: {report}");
         assert!(report.contains("owner: the owner's state"), "{kind:?}: {report}");
     }
+}
+
+/// A kernel that found a state the protocol never reaches stores the step
+/// violated and stops: the watchdog reports it at once, whatever the lane's
+/// bound, instead of an unrelated unanswered wait.
+#[test]
+fn a_violation_stored_by_a_kernel_trips_at_once_with_its_message() {
+    let (limit, began) = (Duration::from_secs(10), Instant::now());
+    let bounds = bounds(limit, volumes(1e-3));
+    let slots = slots(SlotTable::file(4, 2));
+    slots.request(6, 0);
+    let mut watch = watch(vec![Watched { kind: Kind::File, layer: 3, slots }], Box::new(|| Park::Clear), Box::new(|_| false), Box::new(idle), began);
+    assert!(watch.look(began + limit / 10, &bounds).is_none(), "tripped with nothing wrong");
+    watch.tables[0].slots.violate(6, 0);
+    let report = watch.look(began + limit / 5, &bounds).expect("a violation never tripped");
+    assert!(report.contains("never reaches at step 6"), "{report}");
 }
 
 /// A lane whose read has pieces in flight is being answered and never trips
@@ -284,4 +302,100 @@ fn a_reached_unreleased_park_trips_whoever_writes_its_request() {
     assert!(report.contains("owner: the owner's state"), "{report}");
     let mut ended = watch(Vec::new(), parked(), Box::new(|step| step == 5), Box::new(idle), began);
     assert!(looks(&mut ended, began, &bounds, limit * 10).is_none(), "tripped on an ended step's park");
+}
+
+/// While no step is active (`active()` false) and no lane/park is open, the
+/// watchdog parks on the load's events without polling; once a step becomes
+/// active and raises an event, it wakes immediately and trips on an overdue
+/// lane.
+#[test]
+fn idle_watchdog_parks_until_active_without_polling() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let limit = Duration::from_millis(20);
+    let events = Arc::new(Events::default());
+    let is_active = Arc::new(AtomicBool::new(false));
+    let looks_count = Arc::new(AtomicUsize::new(0));
+    let slots = slots(SlotTable::file(4, 2));
+    let (tripped, report) = mpsc::channel();
+    let watchdog = Watchdog::start(
+        vec![Watched { kind: Kind::File, layer: 0, slots: slots.clone() }],
+        Box::new(|| Park::Clear),
+        Box::new(|_| false),
+        Box::new({
+            let is_active = is_active.clone();
+            move || is_active.load(Ordering::Acquire)
+        }),
+        Vec::new(),
+        events.clone(),
+        Box::new({
+            let looks_count = looks_count.clone();
+            move || {
+                looks_count.fetch_add(1, Ordering::Relaxed);
+                idle()
+            }
+        }),
+        Box::new(move || bounds(limit, volumes(1e-3))),
+        Vec::new(),
+        Box::new(move |report| tripped.send(report).unwrap()),
+    )
+    .unwrap();
+
+    // `Watch::new` calls `reads()` once during initialization; while idle, no
+    // polling looks should occur.
+    std::thread::sleep(Duration::from_millis(50));
+    let after_idle = looks_count.load(Ordering::Relaxed);
+    assert!(after_idle <= 1, "idle watchdog polled {after_idle} times while inactive");
+
+    // Activating and notifying wakes the watchdog immediately.
+    slots.request(1, 0);
+    is_active.store(true, Ordering::Release);
+    events.notify();
+    let report = report.recv_timeout(Duration::from_secs(5)).expect("active watchdog did not trip");
+    assert!(report.contains("past its bound"), "{report}");
+    drop(watchdog);
+}
+
+#[test]
+fn stalled_probe_trips_watchdog_and_advancing_token_resets_bound() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let limit = Duration::from_millis(50);
+    let bounds = bounds(limit, volumes(1e-3));
+    let began = Instant::now();
+    let token = Arc::new(AtomicU64::new(1));
+    let probe: Probe = Box::new({
+        let token = Arc::clone(&token);
+        move || {
+            let t = token.load(Ordering::Acquire);
+            (t > 0).then(|| Progress {
+                token: t,
+                summary: format!("resize ask (place) seq={t}"),
+            })
+        }
+    });
+    let witnesses = vec![Witness { name: "owner", report: Arc::new(|| "ok".into()) }];
+    let mut watch = Watch::new(
+        Vec::new(),
+        Box::new(|| Park::Clear),
+        Box::new(|_| false),
+        vec![probe],
+        Arc::default(),
+        Box::new(idle),
+        witnesses,
+        began,
+    );
+    // Advancing progress token on each look prevents tripping.
+    let period = limit / 10;
+    for step in 1..=20u64 {
+        token.store(step, Ordering::Release);
+        assert!(
+            watch.look(began + period * step as u32, &bounds).is_none(),
+            "watchdog tripped while probe token kept advancing"
+        );
+    }
+    // Freezing token trips once `limit` elapses without progress.
+    let freeze_at = began + period * 20;
+    let tripped = (1..=15u32)
+        .find_map(|i| watch.look(freeze_at + period * i, &bounds));
+    let report = tripped.expect("frozen probe did not trip watchdog");
+    assert!(report.contains("resize ask (place) seq=20"), "{report}");
 }

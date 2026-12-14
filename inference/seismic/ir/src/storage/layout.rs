@@ -1,44 +1,13 @@
 //! Concrete (u64) geometry of one representation's storage.
 use super::*;
 
-/// Minimum alignment of one element of `representation`.
-pub fn representation_alignment(representation: RepresentationId) -> u64 {
-    match &registry::representation_info(representation).kind {
-        RepresentationKind::Dense(dtype) => dtype.bytes() as u64,
-        RepresentationKind::Packed(layout) => u64::from(layout.packet_alignment),
-        RepresentationKind::PackedRows(_) => registry::ROW_ALIGNMENT,
-        RepresentationKind::External(layout) => u64::from(layout.packet_alignment),
-    }
-}
-
-/// Concrete per-axis storage units and the byte width of one unit.
-/// Packed/external final axes count packets rather than logical elements.
-/// Row layouts count rows: the final axis is one unit of the row stride, and
-/// `mma16` pads the row axis to whole 16-row tiles.
+/// Concrete per-axis storage units and the byte width of one unit
+/// (`registry::storage_units`), `None` for a unit of no bytes.
 pub fn concrete_storage_units(
     representation: RepresentationId,
     extents: &[u64],
 ) -> Option<(Vec<u64>, u64)> {
-    let mut units = extents.to_vec();
-    let width = match &registry::representation_info(representation).kind {
-        RepresentationKind::Dense(dtype) => u64::from(dtype.bytes()),
-        RepresentationKind::Packed(packet) => {
-            *units.last_mut()? = extents.last()?.div_ceil(u64::from(packet.group));
-            u64::from(packet.packet_size)
-        }
-        RepresentationKind::External(packet) => {
-            *units.last_mut()? = extents.last()?.div_ceil(u64::from(packet.logical_group));
-            u64::from(packet.packet_size)
-        }
-        RepresentationKind::PackedRows(layout) => {
-            units = layout.storage_units(extents)?;
-            layout.row_stride_bytes(*extents.last()?)?
-        }
-    };
-    if width == 0 {
-        return None;
-    }
-    Some((units, width))
+    registry::storage_units(representation, extents).filter(|(_, width)| *width != 0)
 }
 
 /// Exact byte span and unit width for one concrete affine tensor descriptor.

@@ -6,7 +6,7 @@ use super::steps::Owned;
 use crate::experts::{ExchangeTable, Words};
 use crate::experts::conveyor::Conveyor;
 use crate::experts::directory::{Directory, Point};
-use crate::experts::landing::{Landing, TierTensor};
+use crate::experts::landing::{Landing, LandingTensor, TierTensor};
 use crate::experts::host_records::Grant;
 use crate::experts::map::MapView;
 use crate::experts::source::{ExpertSource, Read, Records};
@@ -15,22 +15,67 @@ use magnitude_kernels::constants;
 use std::sync::Arc;
 
 /// One routed tensor of a streamed layer as the model file stores it:
-/// expert `e`'s record is `bytes` at `base + e · pitch` of file `file`
-/// (`planning::StoredStack`), read into staging pool `pool`.
-#[derive(Clone, Copy, Debug)]
+/// expert `e`'s record is its `parts`, each read into staging pool `pool`,
+/// one after another (`planning::StoredStack`).
+#[derive(Clone, Debug)]
 pub(in crate::experts) struct StoredTensor {
+    pub parts: Vec<StoredPart>,
+    pub pool: usize,
+}
+
+/// One part of a stored record: expert `e`'s `bytes` at `base + e · pitch`
+/// of file `file` (`planning::StoredPart`).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::experts) struct StoredPart {
     pub file: usize,
     pub base: u64,
     pub pitch: u64,
     pub bytes: u64,
-    pub pool: usize,
 }
 
-/// A streamed layer's words and records.
+impl StoredTensor {
+    /// One expert's record as stored: its parts' bytes.
+    pub fn bytes(&self) -> u64 {
+        self.parts.iter().map(|part| part.bytes).sum()
+    }
+
+    /// The reads that bring expert `expert`'s record into record `record`
+    /// of `records`: one a part, each where the parts before it end.
+    pub fn reads<'a>(&'a self, tensor: usize, expert: usize, records: &'a Records, record: u64) -> impl Iterator<Item = Read> + 'a {
+        let single_part = self.parts.len() == 1;
+        self.parts.iter().scan(0, move |within, part| {
+            let at = *within;
+            *within += part.bytes;
+            Some(
+                Read::new(part.file, part.base + expert as u64 * part.pitch, part.bytes, records, record, at)
+                    .for_tensor(tensor, single_part),
+            )
+        })
+    }
+}
+
+/// A streamed layer's words and records (one visit in decoder order).
 pub(in crate::experts) struct Layer {
     pub group: usize,
+    /// Physical expert stack (`0..num_stacks`) this visit reads.
+    pub stack: usize,
+    /// Subsequent visit layer in decoder order sharing the same `stack`, if any.
+    pub next_visit: Option<usize>,
+    /// Whether this streamed layer belongs to a separate draft model
+    /// (`WeightScope::DraftSublayer`): target decode steps write routing
+    /// records only for non-draft layers, and draft decode steps only for
+    /// draft layers.
+    pub draft: bool,
+    /// Whether this layer reads host-RAM misses directly via zero-copy
+    /// (`ExpertBankPlan::direct_tier_for_group`) instead of CE DMA.
+    pub direct_tier: bool,
     /// Its experts: its map's extent.
     pub experts: usize,
+    /// Its scratch window slots (`ExpertBankPlan::layer_window`).
+    pub layer_window: usize,
+    /// Its host-shared window table (`BankPart::WindowTable`), one `[experts]`
+    /// row per scratch window.
+    pub windows: Vec<Words>,
     /// Its map (`BankPart::SlotMap`) as the device reads it: its one
     /// writer is the bank's records beside a host tier
     /// (`experts::records`), the one store's host records where the host
@@ -40,17 +85,17 @@ pub(in crate::experts) struct Layer {
     /// (`BankPart::FileTable`, `ScratchTable`).
     pub file: ExchangeTable,
     pub scratch: ExchangeTable,
-    /// Its rings of the layers ahead's hints, a row a lead
-    /// (`RegionWords::ring_words` each), or none for the last streamed
-    /// layer.
-    pub rings: Words,
-    /// Per ring row, the layer it hints (`ExpertBankPlan::predicted`): a row
-    /// a lead its route has.
-    pub hints: Vec<usize>,
     /// Its routing records, one for each step in flight
     /// (`RegionWords::flight`), routing words each
     /// (`RegionWords::routing_words`).
     pub routing: Words,
+    /// Its key records, one `[VERIFY_ROWS, experts]` slot for each step in
+    /// flight beside its routing records (`BankPart::Keys`): every row's
+    /// selection key of every expert, which placement ranks by.
+    pub keys: Words,
+    /// Its front ring (`BankPart::Front`, `RegionWords::ring_words`): every
+    /// choice of its last step's front rows there, with its weight.
+    pub front: Words,
     /// Its policy words (`BankPart::Policy`): those a run's encoding reads
     /// written between flights (`Residency::publish_policy`), its line words
     /// at any turn (`Residency::publish_lines`).
@@ -65,13 +110,23 @@ pub(in crate::experts) struct Layer {
     /// reads may carry a stored expert, read into its base
     /// (`Conveyor::take`).
     pub slots: Option<Vec<Records>>,
+    /// Device scratch views for each routed tensor of this layer (leading
+    /// extent `layer_window`), used by async-DMA prefill (`PrefillFill` on
+    /// `Copies`) to copy `HostTier -> ScratchRing` and `ScratchRing -> Bank`.
+    pub scratch_tensors: Option<Vec<seismic::Tensor>>,
     /// Its scratch form of each routed tensor, in record order
     /// (`ExpertBankPlan::layer_scratch_forms`): layers of one form lay each
     /// slot in the same bytes.
     pub scratch_form: Vec<usize>,
-    /// Its barrier's convert's words, where the host places and so the
-    /// device may land its misses.
-    pub landing: Option<std::sync::Arc<crate::experts::landing::DeviceWords>>,
+    /// Its decode landing launch's landing list (`routed_land`), where the
+    /// bank places and so the device converts its misses
+    /// (`landing::DeviceLanding`).
+    pub landing: Option<std::sync::Arc<crate::experts::landing::LandingList>>,
+    /// Each scratch round's landing list (`routed_round`): the layer's own,
+    /// so a round's launch at the next layer, which a step reaches before
+    /// the host appends for it there, finds no entry of this layer's under
+    /// the step's head.
+    pub rounds: Vec<crate::experts::landing::LandingList>,
     /// The records its scratch lists name.
     pub lists: ListRecords,
     /// Its scratch request's tier list (the request's experts the host tier
@@ -88,20 +143,40 @@ pub(in crate::experts) struct Layer {
 }
 
 /// The records a layer's scratch lists name, its device readers' extents
-/// ([`crate::experts::ListBounds`]): its group's bank records (`BANK`), its
-/// group's host tier records (`TR`, none without a tier) and the
-/// conveyor's (`V`).
+/// ([`crate::experts::ListBounds`]): its group's bank records (`BANK`) and
+/// its group's host tier records (`TR`, none without a tier).
 #[derive(Clone, Copy, Debug)]
 pub(in crate::experts) struct ListRecords {
     pub bank: u64,
     pub tier: u64,
-    pub conveyor: u64,
 }
 
 impl Layer {
     /// The stored bytes of one of its experts.
     pub fn expert_bytes(&self) -> u64 {
-        self.stored.iter().map(|stored| stored.bytes).sum()
+        self.stored.iter().map(StoredTensor::bytes).sum()
+    }
+
+    /// Clear every scratch window row to `-1` (skipped) before a scratch-served
+    /// pass set fills the entries of the experts it routes.
+    pub fn clear_windows(&self) {
+        for window in &self.windows {
+            for expert in 0..self.experts {
+                window.store(expert, -1);
+            }
+        }
+    }
+
+    /// Restore the resident default (`windows[0] = -2`, `windows[1..] = -1`)
+    /// once the device is past a scratch-served layer, so a later resident
+    /// group resolves every expert from its map in window 0.
+    pub fn reset_windows(&self) {
+        for (index, window) in self.windows.iter().enumerate() {
+            let value = if index == 0 { -2 } else { -1 };
+            for expert in 0..self.experts {
+                window.store(expert, value);
+            }
+        }
     }
 }
 
@@ -110,8 +185,17 @@ impl Layer {
 pub(super) struct RoutingRecord {
     /// Each choice's expert and the source its route resolved it to.
     choices: Vec<(i32, i32)>,
-    /// Whether its route wrote it: a whole layer's writes none.
-    written: bool,
+    /// Its step's front rows' guess kinds (RING_GUESSES, STEP_GUESSES's
+    /// fields) where its route wrote it; none of a whole layer's, which
+    /// writes none.
+    guesses: Option<u32>,
+}
+
+/// Whether choice `index` of a routing record (`selected` choices a row, in
+/// row order as the route writes them) is a front row's (`front`,
+/// STEP_FRONT's bits).
+fn front_choice(front: u32, selected: usize, index: usize) -> bool {
+    front >> (index / selected) & 1 == 1
 }
 
 /// A routing record's words as they were while its step held its slot
@@ -121,6 +205,7 @@ pub(super) struct CopiedRecord {
     sequence: super::Step,
     written: i32,
     count: i32,
+    guesses: i32,
     /// Every choice's words the record has room for.
     choices: Vec<(i32, i32)>,
 }
@@ -138,7 +223,8 @@ impl RoutingRecord {
             sequence,
             written: word(constants::RING_SEQUENCE),
             count: word(constants::RING_COUNT),
-            choices: (0..shape.choices).map(|choice| (word(shape.routing_expert(choice)), word(shape.routing_source(choice)))).collect(),
+            guesses: word(constants::RING_GUESSES),
+            choices: (0..shape.choices).map(|choice| (word(constants::ROUTING_EXPERT(choice)), word(shape.routing_source(choice)))).collect(),
         }
     }
 
@@ -147,24 +233,43 @@ impl RoutingRecord {
     /// step, or of a count that is none of its choices, is the device's
     /// broken invariant.
     pub(super) fn read(copied: CopiedRecord, shape: RegionWords, layer: usize) -> Self {
-        let CopiedRecord { sequence, written, count, mut choices } = copied;
+        let CopiedRecord { sequence, written, count, guesses, mut choices } = copied;
         assert_eq!(written, low_word(sequence), "step {sequence}'s routing record at layer {layer} is another step's ({written})");
         let count = usize::try_from(count)
             .ok()
             .filter(|&count| count as u64 <= shape.choices)
             .unwrap_or_else(|| panic!("step {sequence}'s routing record at layer {layer} counts {count} of {} choices", shape.choices));
         choices.truncate(count);
-        Self { choices, written: true }
+        Self { choices, guesses: Some(guesses as u32) }
+    }
+
+    /// Non-panicking variant of [`Self::read`] for opportunistic live-route
+    /// inspection during inter-layer prefetch, returning `None` if the layer
+    /// has not yet published `copied.sequence`'s routing record.
+    pub(super) fn try_read(copied: CopiedRecord, shape: RegionWords) -> Option<Self> {
+        let CopiedRecord { sequence, written, count, guesses, mut choices } = copied;
+        if written != low_word(sequence) {
+            return None;
+        }
+        let count = usize::try_from(count).ok().filter(|&c| c as u64 <= shape.choices)?;
+        choices.truncate(count);
+        Some(Self { choices, guesses: Some(guesses as u32) })
     }
 
     /// A whole layer's: its route writes none, so it holds no choice.
     pub(super) fn unwritten() -> Self {
-        Self { choices: Vec::new(), written: false }
+        Self { choices: Vec::new(), guesses: None }
     }
 
     /// Whether its route wrote it ([`Self::unwritten`] is a whole layer's).
     pub(super) fn written(&self) -> bool {
-        self.written
+        self.guesses.is_some()
+    }
+
+    /// Its step's front rows' guess kinds (STEP_GUESSES's fields) as its
+    /// route wrote them; none of a whole layer's.
+    pub(super) fn guesses(&self) -> Option<u32> {
+        self.guesses
     }
 
     /// The choices it holds.
@@ -175,6 +280,39 @@ impl RoutingRecord {
     /// Each choice's expert and the source its route resolved it to.
     pub(super) fn choices(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
         self.choices.iter().copied()
+    }
+
+    /// `(row, expert)` pairs for every non-front choice (`front`, STEP_FRONT's
+    /// bits; `selected` choices per row, in row order). Used by `NameLedger`
+    /// to learn live per-token and bigram routing patterns (`Source::Token`).
+    pub(super) fn row_experts(&self, front: u32, selected: usize) -> Vec<(u8, u16)> {
+        if selected == 0 {
+            return Vec::new();
+        }
+        self.choices
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &(expert, _))| {
+                if front_choice(front, selected, index) {
+                    return None;
+                }
+                let row = u8::try_from(index / selected).ok()?;
+                let expert = u16::try_from(expert).ok()?;
+                Some((row, expert))
+            })
+            .collect()
+    }
+
+    /// Its choices of rows that are not front rows (`front`, STEP_FRONT's
+    /// bits; `selected` choices a row, in row order as the route writes
+    /// them).
+    pub(super) fn exact(mut self, front: u32, selected: usize) -> Self {
+        let mut index = 0;
+        self.choices.retain(|_| {
+            index += 1;
+            !front_choice(front, selected, index - 1)
+        });
+        self
     }
 }
 
@@ -188,9 +326,30 @@ pub(in crate::experts) struct Group {
     /// its host tier's across a link, the bank's own on unified memory (the
     /// one store).
     pub tier: Option<Vec<TierTensor>>,
+    /// Each routed tensor's bank records beside a host tier (`Placer::Tier`),
+    /// resolved on demand from the live slab store (`Records::pooled`) so idle
+    /// bank slabs hold no persistent view and the pool can vacate their blocks
+    /// on shrink or reclaim.
+    pub bank: Vec<Records>,
     /// The bank records the directory places into (none where landings
     /// land into the bank itself).
     pub records: usize,
+}
+
+impl Group {
+    /// Resolve the bank record view for routed tensor `tensor` at slot
+    /// `record` on demand for the duration of a promotion or write-back copy.
+    pub(super) fn bank_view(&self, tensor: usize, record: usize) -> seismic::Tensor {
+        self.bank
+            .get(tensor)
+            .unwrap_or_else(|| {
+                panic!(
+                    "invariant violated: a promotion copies into record {record} (tensor {tensor}), \
+                     which residency holds no bank records for"
+                )
+            })
+            .tensor(record as u64)
+    }
 }
 
 /// The placed parts' words (`BankPart::placed`) of the places the bank
@@ -213,48 +372,53 @@ pub(in crate::experts) struct PlacedLayerWords {
 pub(in crate::experts) struct LoadWords {
     /// Each chain place's scratch flags.
     pub flags: Vec<Words>,
-    /// Each scratch round's convert list.
-    pub lists: Vec<Words>,
 }
 
 /// The bank's extents the watcher serves by.
 #[derive(Clone, Copy)]
 pub(in crate::experts) struct Extents {
-    /// The widest streamed layer's experts, every layer's expert `e` in
-    /// conveyor record `e`.
+    /// The widest streamed layer's experts.
     pub widest: usize,
+    /// Scratch windows per pass set (`ExpertBankPlan::windows`).
+    pub windows: u64,
+    /// Convert rounds per window (`ExpertBankPlan::window_rounds`).
+    pub window_rounds: u64,
+    /// Maximum launches a single pass graph covers (`Passes::launches`).
+    pub pass_launches: usize,
     /// Records of a scratch round.
     pub round_records: usize,
     /// The request regions' layout.
     pub words: RegionWords,
     /// `K`: a decode row's choices, so choice `c` is row `c / K`'s.
     pub selected: usize,
+    /// Load's actual max decode batch (`ExpertBankPlan::decode_rows`: `1` when
+    /// non-speculative single-slot, up to `VERIFY_ROWS` when speculative verify
+    /// is active).
+    pub decode_rows: usize,
     /// The staging records reads ahead leave free for demand
     /// (`ExpertBankPlan::demand_records`).
     pub demand: usize,
-    /// The tier records each group keeps holding no expert mapped (ready,
-    /// graced, or taken by a read ahead's landing in flight,
-    /// `HostRecords::reserved`) for the reads ahead
-    /// (`ExpertBankPlan::tier_reserve`).
-    pub reserve: usize,
     /// Who places into the bank (`ExpertBankPlan::placer`): where the
     /// device does, landings are into tier records, answered as -2 - t;
     /// where the host does, into bank records, answered as themselves.
     pub placer: crate::planning::Placer,
+    /// Whether prefill uses host-side repack + `Copies` async DMA +
+    /// `ScratchRing` (`ExpertBankPlan::tier_copy_dma`: CUDA `Placer::Tier`),
+    /// eliminating GPU-spinning `routed_round` and `routed_copy`.
+    pub tier_copy_dma: bool,
+    /// Whether the load traces its routes (`ExpertBankPlan::recording`).
+    pub recording: bool,
 }
 
 /// The records a scratch round of the request at `until` listed: free once
-/// its converts have read them, which the device's arrival at the round
-/// after proves (its lane `after`, of the request's slot of the layer's
-/// scratch table: that round's wait binds the conveyor as the host's, so
-/// it follows the converts that read it), or, where no round follows the
-/// slot's last or the fill is followed (`ExpertBank::fill_followed`: the
-/// device never arrives at the round after, but at the sibling's round 0,
-/// which advances progress past `until`), once the device is past `until`.
+/// its converts have read them, which the device's arrival at a following
+/// round proves (`after`: each `(step, lane)` whose request on the layer's
+/// scratch table follows the round's converts), or once the device is past
+/// `until`.
 pub(super) struct Taken {
     pub(super) records: Vec<Listed>,
     pub(super) until: Point,
-    pub(super) after: Option<u64>,
+    pub(super) after: Vec<(super::Step, u64)>,
 }
 
 /// A record a scratch round listed: the conveyor record expert `expert` of
@@ -297,6 +461,14 @@ impl ReadTable {
         }
     }
 
+    /// Read alignment required for demand reads of `layer`: always
+    /// `AllowAlignedLead` — both host conversion (`Converting`) and device
+    /// landing (`routed_land`, via `LANDING_LEAD_*`) honor
+    /// `ticket.tensor_leads()` so direct `pread` lands zero-bounce.
+    pub(super) fn demand_alignment(&self, _layer: usize) -> crate::experts::source::ReadAlignment {
+        crate::experts::source::ReadAlignment::AllowAlignedLead
+    }
+
     /// The model's files, read through.
     pub(super) fn source(&self) -> &ExpertSource {
         &self.source
@@ -307,10 +479,26 @@ impl ReadTable {
         &self.staging[pool]
     }
 
+    /// The exclusive upper bound on staging record indices valid for every
+    /// pool `layer` reads into.
+    pub(super) fn staging_limit(&self, layer: usize) -> u32 {
+        self.stored[layer]
+            .iter()
+            .map(|stored| self.staging[stored.pool].count())
+            .min()
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0)
+    }
+
     /// The reads that bring expert `expert` of `layer` into staging record
     /// `record` of each of its pools.
     pub(super) fn reads(&self, layer: usize, expert: usize, record: u32) -> Vec<Read> {
         self.reads_into(layer, expert, |pool| (&self.staging[pool], u64::from(record)))
+    }
+
+    /// Number of routed tensors stored for `layer` (e.g. 3 for gate/up/down).
+    pub(super) fn tensor_count(&self, layer: usize) -> usize {
+        self.stored[layer].len()
     }
 
     /// The reads that bring expert `expert` of `layer` into record `into`
@@ -318,10 +506,10 @@ impl ReadTable {
     pub(super) fn reads_into<'a>(&self, layer: usize, expert: usize, into: impl Fn(usize) -> (&'a Records, u64)) -> Vec<Read> {
         self.stored[layer]
             .iter()
-            .map(|stored| {
+            .enumerate()
+            .flat_map(|(tensor, stored)| {
                 let (records, record) = into(stored.pool);
-                let offset = stored.base + expert as u64 * stored.pitch;
-                Read::new(stored.file, offset, stored.bytes, records, record)
+                stored.reads(tensor, expert, records, record)
             })
             .collect()
     }
@@ -335,7 +523,7 @@ impl ReadTable {
 /// group run whole is one piece, whose `g·L` runs before it (of a bank of
 /// `L` layers) are the steps' before it (sequences begin at 1, each step
 /// `L` runs).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::experts) struct At {
     pub(in crate::experts) point: Point,
     position: u64,
@@ -345,6 +533,13 @@ impl At {
     /// `point`, `position` runs into the device's order.
     pub(super) fn new(point: Point, position: u64) -> Self {
         Self { point, position }
+    }
+
+    /// A whole-step point at `(sequence, layer)` with position 0 (used by
+    /// host-side cross-burst naming before a step's device order is assigned,
+    /// and by unit tests).
+    pub(in crate::experts) const fn whole(sequence: super::Step, layer: usize) -> Self {
+        Self { point: Point::whole(sequence, layer, sequence), position: 0 }
     }
 
     /// The layer runs from `self` to `later`: what a read submitted at
@@ -364,6 +559,8 @@ pub(super) struct Core {
     pub(super) table: Arc<ReadTable>,
     pub(super) directory: Directory,
     pub(super) layers: Vec<Layer>,
+    /// For each physical stack `0..num_stacks`, its visit layer indices in decoder order.
+    pub(super) stack_visits: Vec<Vec<usize>>,
     pub(super) groups: Vec<Group>,
     pub(super) extents: Extents,
     /// The steps begun, under whose lock every map entry is written
@@ -374,40 +571,43 @@ pub(super) struct Core {
     /// which steps end beside serving (`Steps::frontier`).
     pub(super) retired: super::Step,
     pub(super) taken: Vec<Taken>,
+    /// Static EP expert ownership range `[start, end)` for non-draft layers on
+    /// `P >= 2` ranks (`None` when unsharded).
+    pub(super) owned_experts: Option<(usize, usize)>,
+    /// Pageable RAM overflow cache beside a discrete `Placer::Tier` host tier
+    /// (empty/disabled on unified memory or when pinned `HostTier` is uncapped).
+    pub(super) overflow: Arc<crate::experts::overflow::HostOverflow>,
 }
 
 impl Core {
-    /// Whether group `group`'s layers run their resident forms: whole and
-    /// at home (`Directory::group_whole`, `Directory::group_at_home`), and
-    /// its records every record its reservation holds
-    /// (`ExpertBankPlan::records`, the span its commits words cover), which
-    /// a resident form binds directly, so only while every granule is
-    /// backed. A shrink that cuts only records keeping no expert (the
-    /// tier's reserve above the homes, where the host places) leaves the
-    /// group whole and at home, but releases granules no step may bind.
-    pub(super) fn group_resident(&self, group: usize) -> bool {
-        let directory = &self.directory;
-        let records = match self.extents.placer {
-            crate::planning::Placer::Tier => directory.records()[group],
-            crate::planning::Placer::Bank => directory.host(group).records() as usize,
-        };
-        directory.group_whole(group) && directory.group_at_home(group) && records == self.groups[group].commits.len()
+    /// Whether this rank owns `expert` at streamed visit layer `layer`
+    /// (always `true` when unsharded or for draft layers).
+    #[inline]
+    pub(super) fn owns_layer_expert(&self, layer: usize, expert: usize) -> bool {
+        match self.owned_experts {
+            None => true,
+            Some((start, end)) => self.layers[layer].draft || (start..end).contains(&expert),
+        }
     }
 
-    /// Each group's records that hold the bank's experts: its own where the
-    /// device places into the bank from a tier, the landed records it keeps
-    /// where the bank is the one store (unified memory), less the reserve
-    /// it keeps ready for the reads ahead ([`Extents::reserve`]): none where
-    /// a group holds no more than its reserve, which then keeps nothing
-    /// (`HostRecords::refill_victims`; a plan's group holds its reserve
-    /// beside a request's records, `ExpertBankPlan::least_records`).
-    pub(super) fn bank_records(&self) -> Vec<usize> {
-        match self.extents.placer {
-            crate::planning::Placer::Tier => self.directory.records(),
-            crate::planning::Placer::Bank => (0..self.directory.records().len())
-                .map(|group| (self.directory.host(group).records() as usize).saturating_sub(self.extents.reserve))
-                .collect(),
-        }
+    /// Whether this rank owns `expert` at physical stack `stack`.
+    #[inline]
+    pub(super) fn owns_stack_expert(&self, stack: usize, expert: usize) -> bool {
+        self.owns_layer_expert(self.stack_rep(stack), expert)
+    }
+    /// Physical expert stack index for visit layer `visit`.
+    pub(super) fn stack(&self, visit: usize) -> usize {
+        self.layers[visit].stack
+    }
+
+    /// Representative (first) visit layer index for physical stack `stack`.
+    pub(super) fn stack_rep(&self, stack: usize) -> usize {
+        self.stack_visits[stack][0]
+    }
+
+    /// All visit layer indices sharing physical stack `stack`, in decoder order.
+    pub(super) fn visits_of(&self, stack: usize) -> &[usize] {
+        &self.stack_visits[stack]
     }
 
     /// The device is at `progress`: the records taken before it, now free.
@@ -419,13 +619,13 @@ impl Core {
         done.into_iter().flat_map(|taken| taken.records).collect()
     }
 
-    /// The records taken whose converts the device has run: it arrived at
-    /// the round after theirs.
+    /// The records taken whose converts the device has run: it arrived at a
+    /// round ordered after theirs.
     pub(super) fn take_converted(&mut self) -> Vec<Listed> {
         let layers = &self.layers;
         let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.taken).into_iter().partition(|taken| {
-            let Point { layer, sequence, .. } = taken.until;
-            taken.after.is_some_and(|lane| layers[layer].scratch.requested(sequence, lane))
+            let layer = taken.until.layer;
+            taken.after.iter().any(|&(sequence, lane)| layers[layer].scratch.requested(sequence, lane))
         });
         self.taken = kept;
         done.into_iter().flat_map(|taken| taken.records).collect()
@@ -450,43 +650,60 @@ impl Core {
     /// mapped in its tier map (`experts::landing`).
     /// Each group's tier tensors address its host tier's records by
     /// `views` from now (a resize's, each group's record tensors' records
-    /// committed after it), dropping the views they held.
-    pub(super) fn address_tier(&mut self, views: Vec<Vec<Records>>) {
+    /// committed after it), pushing the replaced views into `deferred` so they
+    /// drop outside `residency` and `NoBlockingAllocationGuard`.
+    pub(super) fn address_tier(&mut self, views: Vec<Vec<Records>>, deferred: &mut Vec<Records>) {
         for (group, views) in self.groups.iter_mut().zip(views) {
             let tensors = group.tier.as_mut().expect("a host tier resizes only beside its tensors");
             for (tensor, records) in tensors.iter_mut().zip(views) {
-                tensor.records = records;
+                deferred.push(std::mem::replace(&mut tensor.records, records));
             }
         }
     }
 
-    /// Each group's tier tensors' first `records[group]` records, as views
-    /// of their own (`Records::range`): what they address once a shrink
-    /// cuts them there, holding no record past the cut.
-    pub(super) fn tier_views(&self, records: &[u32]) -> Result<Vec<Vec<Records>>, String> {
+    /// Whether every group's host-writable tier tensors exist (`Group::tier`).
+    ///
+    /// False on unified banks whose `bank_stores` live in unmapped device-only
+    /// memory (`!mapped_bank`), where misses land via GPU `DeviceLanding`.
+    pub(super) fn has_tier(&self) -> bool {
+        self.groups.iter().all(|group| group.tier.is_some())
+    }
+
+    /// Each group's tier tensors' records with `evicted[group]` holes: what
+    /// they address once a shrink evicts those, holding no view of a record
+    /// whose storage the store releases.
+    pub(super) fn tier_views(&self, evicted: &[Vec<u32>]) -> Result<Vec<Vec<Records>>, String> {
         self.groups
             .iter()
-            .zip(records)
-            .map(|(group, &records)| {
+            .zip(evicted)
+            .map(|(group, evicted)| {
                 let tensors = group.tier.as_ref().expect("a host tier resizes only beside its tensors");
-                tensors.iter().map(|tensor| tensor.records.range(0, u64::from(records))).collect()
+                tensors
+                    .iter()
+                    .map(|tensor| evicted.iter().try_fold(tensor.records.clone(), |records, &record| records.with(u64::from(record), None)))
+                    .collect()
             })
             .collect()
     }
 
     /// The landing `grant` allows (its expert into its tier record) from
-    /// staging record `record` of each of its pools, mapped by the grant
-    /// (`experts::landing`).
-    pub(super) fn landing(&self, grant: Grant, record: u32) -> Landing {
-        self.landing_from(grant, |pool| (self.table.staging(pool), u64::from(record)))
+    /// staging record `record` of each of its pools with per-tensor `leads`
+    /// byte offsets (from `AlignedRange` zero-bounce direct staging), mapped
+    /// by the grant (`experts::landing`).
+    pub(super) fn landing_with_leads(&self, grant: Grant, record: u32, leads: &[usize]) -> Landing {
+        self.landing_from_leads(grant, |pool| (self.table.staging(pool), u64::from(record)), |tensor| leads.get(tensor).copied().unwrap_or(0))
     }
 
     /// The landing `grant` allows (its expert into its tier record) from
     /// the record `from` names of each of its pools (its records and index:
-    /// a staging record, or a prompt group's conveyor record), mapped by
-    /// the grant (`experts::landing`).
+    /// a staging record, or a prompt group's conveyor record) at lead 0, mapped
+    /// by the grant (`experts::landing`).
     pub(super) fn landing_from<'a>(&self, grant: Grant, from: impl Fn(usize) -> (&'a Records, u64)) -> Landing {
-        let watched = &self.layers[grant.staged().0];
+        self.landing_from_leads(grant, from, |_| 0)
+    }
+
+    fn landing_from_leads<'a>(&self, grant: Grant, from: impl Fn(usize) -> (&'a Records, u64), lead: impl Fn(usize) -> usize) -> Landing {
+        let watched = &self.layers[self.stack_rep(grant.staged().0)];
         let tensors = self.groups[watched.group].tier.as_ref().expect("a landing's group has a host tier");
         let landed = grant.record();
         Landing {
@@ -494,9 +711,16 @@ impl Core {
                 .stored
                 .iter()
                 .zip(tensors)
-                .map(|(stored, tensor)| {
+                .enumerate()
+                .map(|(index, (stored, tensor))| {
                     let (records, record) = from(stored.pool);
-                    (records.clone(), record, stored.bytes, tensor.landed(landed))
+                    LandingTensor {
+                        staging: records.clone(),
+                        staged: record,
+                        lead: lead(index),
+                        bytes: stored.bytes(),
+                        tier: tensor.landed(landed),
+                    }
                 })
                 .collect(),
             grant,
@@ -515,10 +739,8 @@ impl Core {
                     .stored
                     .iter()
                     .zip(slots)
-                    .map(|(stored, records)| {
-                        let offset = stored.base + expert as u64 * stored.pitch;
-                        Read::new(stored.file, offset, stored.bytes, records, u64::from(slot))
-                    })
+                    .enumerate()
+                    .flat_map(|(tensor, (stored, records))| stored.reads(tensor, expert, records, u64::from(slot)))
                     .collect()
             }
         }

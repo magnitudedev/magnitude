@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use magnitude_service_contracts::models::{
-    ModelFileRole, ModelId, ModelPackage, ModelPackageSource, RecommendableModel,
-    RecommendableModelCatalog, ServableModelBundle,
+    ModelFileRole, ModelId, ModelPackage, ModelPackageSource, ServableModelBundle,
 };
-use magnitude_service_contracts::{HuggingFaceRepositoryRequest, InventoryError};
+use magnitude_service_contracts::{
+    HuggingFaceBaseRelation, HuggingFaceModelBase, HuggingFaceRepositoryRequest, InventoryError,
+};
 use serde::Deserialize;
 
 use crate::cache::ModelIndexKind;
+use crate::catalog::{RecommendableModel, RecommendableModelCatalog, explore_model_id};
 use crate::inventory::ManagedModelStore;
 
 const LINEAGE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -154,14 +156,14 @@ impl CatalogLineage {
             .map(catalog_match)
     }
 
-    /// The catalog variant `model_id` names.
+    /// The curated Explore variant `model_id` names.
     #[must_use]
     pub fn variant(&self, model_id: &ModelId) -> Option<CatalogLineageMatch> {
         self.catalog
             .models
             .iter()
+            .find(|model| explore_model_id(model) == *model_id)
             .map(catalog_match)
-            .find(|candidate| &candidate.model_id == model_id)
     }
 
     /// Every catalog model whose target repository or upstream intersects `lineage` (lowercased
@@ -344,7 +346,7 @@ fn upstream(first_hop: Vec<String>, second_hop: Vec<Vec<String>>) -> BTreeSet<St
 
 fn catalog_match(model: &RecommendableModel) -> CatalogLineageMatch {
     CatalogLineageMatch {
-        model_id: ModelId::catalog(&model.model_id, &model.variant_id),
+        model_id: explore_model_id(model),
         model: model.clone(),
     }
 }
@@ -361,12 +363,7 @@ pub fn catalog_target(model: &RecommendableModel) -> &ModelPackage {
 /// A package's primary weights file: its only weights file, or a split file's first shard.
 #[must_use]
 pub fn primary_weights(package: &ModelPackage) -> Option<PathBuf> {
-    package
-        .files
-        .iter()
-        .filter(|file| file.role == ModelFileRole::Weights)
-        .map(|file| file.path.clone())
-        .min()
+    package.primary_weights().map(|file| file.path.clone())
 }
 
 fn bundle_packages(bundle: &ServableModelBundle) -> Vec<&ModelPackage> {
@@ -625,6 +622,34 @@ fn hub_base_model_ids(value: &serde_json::Value) -> Vec<String> {
     ids
 }
 
+/// The model a repository derives from, as a Hub `baseModels` value states it: the first model of
+/// its first entry that names one, with that entry's relation (`unknown` for one the Hub adds).
+#[must_use]
+pub(crate) fn hub_base_model(value: &serde_json::Value) -> Option<HuggingFaceModelBase> {
+    let entries = match value {
+        serde_json::Value::Array(entries) => entries.iter().collect::<Vec<_>>(),
+        entry => vec![entry],
+    };
+    entries.into_iter().find_map(|entry| {
+        let repository = entry
+            .get("models")
+            .and_then(serde_json::Value::as_array)?
+            .iter()
+            .find_map(|model| model.get("id").and_then(serde_json::Value::as_str))?;
+        let relation = match entry.get("relation").and_then(serde_json::Value::as_str) {
+            Some("quantized") => HuggingFaceBaseRelation::Quantized,
+            Some("finetune") => HuggingFaceBaseRelation::Finetune,
+            Some("merge") => HuggingFaceBaseRelation::Merge,
+            Some("adapter") => HuggingFaceBaseRelation::Adapter,
+            _ => HuggingFaceBaseRelation::Unknown,
+        };
+        Some(HuggingFaceModelBase {
+            repository: repository.to_owned(),
+            relation,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +670,35 @@ mod tests {
             ])),
             ["A/a", "B/b"]
         );
+    }
+
+    #[test]
+    fn a_hub_base_model_is_the_first_named_with_its_relation() {
+        assert_eq!(
+            hub_base_model(&serde_json::json!({
+                "relation": "quantized",
+                "models": [{"id": "Qwen/Qwen3.6-35B-A3B"}]
+            })),
+            Some(HuggingFaceModelBase {
+                repository: "Qwen/Qwen3.6-35B-A3B".to_owned(),
+                relation: HuggingFaceBaseRelation::Quantized,
+            })
+        );
+        assert_eq!(
+            hub_base_model(&serde_json::json!([
+                {"relation": "finetune", "models": []},
+                {"relation": "merge", "models": [{"id": "A/a"}, {"id": "B/b"}]}
+            ])),
+            Some(HuggingFaceModelBase {
+                repository: "A/a".to_owned(),
+                relation: HuggingFaceBaseRelation::Merge,
+            })
+        );
+        assert_eq!(
+            hub_base_model(&serde_json::json!({"relation": "distillation", "models": [{"id": "C/c"}]}))
+                .map(|base| base.relation),
+            Some(HuggingFaceBaseRelation::Unknown)
+        );
+        assert_eq!(hub_base_model(&serde_json::json!([])), None);
     }
 }

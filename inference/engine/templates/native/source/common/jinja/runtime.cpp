@@ -7,6 +7,7 @@
 #include <vector>
 #include <memory>
 #include <cmath>
+#include <limits>
 
 #define FILENAME "jinja-runtime"
 
@@ -19,14 +20,13 @@ void enable_debug(bool enable) {
 }
 
 static value_string exec_statements(const statements & stmts, context & ctx) {
-    auto result = mk_val<value_array>();
+    value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
     for (const auto & stmt : stmts) {
         JJ_DEBUG("Executing statement of type %s", stmt->type().c_str());
-        result->push_back(stmt->execute(ctx));
+        gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
     }
-    // convert to string parts
-    value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(result, str);
     return str;
 }
 
@@ -52,7 +52,19 @@ static void ensure_key_type_allowed(const value & val) {
 
 // execute with error handling
 value statement::execute(context & ctx) {
+    struct exec_depth_guard {
+        exec_state * state;
+        explicit exec_depth_guard(exec_state * s) : state(s) {
+            if (state->depth >= state->max_depth) {
+                throw std::runtime_error("maximum recursion depth exceeded (" + std::to_string(state->max_depth) + ")");
+            }
+            ++state->depth;
+        }
+        ~exec_depth_guard() { --state->depth; }
+    };
     try {
+        exec_depth_guard dg(ctx.state.get());
+        ctx.state->check_step();
         return execute_impl(ctx);
     } catch (const continue_statement::signal & /* ex */) {
         throw;
@@ -81,17 +93,18 @@ value statement::execute(context & ctx) {
 }
 
 value identifier::execute_impl(context & ctx) {
-    auto it = ctx.get_val(val);
-    const auto & builtins = global_builtins();
-    if (!it->is_undefined()) {
+    if (value * found = ctx.find_val(val)) {
         if (ctx.is_get_stats) {
-            value_t::stats_t::mark_used(it);
+            value_t::stats_t::mark_used(*found);
         }
-        JJ_DEBUG("Identifier '%s' found, type = %s", val.c_str(), it->type().c_str());
-        return it;
-    } else if (builtins.find(val) != builtins.end()) {
+        JJ_DEBUG("Identifier '%s' found, type = %s", val.c_str(), (*found)->type().c_str());
+        return *found;
+    }
+    const auto & builtins = global_builtins();
+    auto bit = builtins.find(val);
+    if (bit != builtins.end()) {
         JJ_DEBUG("Identifier '%s' found in builtins", val.c_str());
-        return mk_val<value_func>(val, builtins.at(val));
+        return mk_val<value_func>(val, bit->second);
     } else {
         JJ_DEBUG("Identifier '%s' not found, returning undefined", val.c_str());
         return mk_val<value_undefined>(val);
@@ -194,18 +207,30 @@ value binary_expression::execute_impl(context & ctx) {
             if (is_float) {
                 return mk_val<value_float>(res);
             } else {
+                if (!std::isfinite(res) || res < -9223372036854775808.0 || res >= 9223372036854775808.0) {
+                    throw std::overflow_error("integer overflow");
+                }
                 return mk_val<value_int>(static_cast<int64_t>(res));
             }
         } else if (op.value == "/") {
             JJ_DEBUG("Division operation: %f / %f", a, b);
+            if (b == 0.0) {
+                throw std::runtime_error("division by zero");
+            }
             return mk_val<value_float>(a / b);
         } else if (op.value == "%") {
+            if (b == 0.0) {
+                throw std::runtime_error("modulo by zero");
+            }
             double rem = std::fmod(a, b);
             JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
             bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
             if (is_float) {
                 return mk_val<value_float>(rem);
             } else {
+                if (!std::isfinite(rem) || rem < -9223372036854775808.0 || rem >= 9223372036854775808.0) {
+                    throw std::overflow_error("integer overflow");
+                }
                 return mk_val<value_int>(static_cast<int64_t>(rem));
             }
         } else if (op.value == "<") {
@@ -228,6 +253,10 @@ value binary_expression::execute_impl(context & ctx) {
         if (op.value == "+") {
             auto & left_arr = left_val->as_array();
             auto & right_arr = right_val->as_array();
+            const size_t max_coll = ctx.state->max_collection_size;
+            if (left_arr.size() > max_coll || right_arr.size() > max_coll - left_arr.size()) {
+                ctx.state->check_collection_size(max_coll + 1);
+            }
             auto result = mk_val<value_array>();
             for (const auto & item : left_arr) {
                 result->push_back(item);
@@ -251,7 +280,15 @@ value binary_expression::execute_impl(context & ctx) {
     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
             (op.value == "~" || op.value == "+")) {
         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
-        auto output = left_val->as_string().append(right_val->as_string());
+        const size_t max_bytes = ctx.state->max_output_bytes;
+        string left_str = left_val->as_string_depth(0, max_bytes);
+        string right_str = right_val->as_string_depth(0, max_bytes);
+        const size_t left_len = left_str.length();
+        const size_t right_len = right_str.length();
+        if (left_len > max_bytes || right_len > max_bytes - left_len) {
+            ctx.state->check_output_bytes(max_bytes + 1);
+        }
+        auto output = left_str.append(right_str);
         auto res = mk_val<value_string>();
         res->val_str = std::move(output);
         return res;
@@ -265,8 +302,13 @@ value binary_expression::execute_impl(context & ctx) {
         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
         auto res = mk_val<value_string>();
-        if (repeat <= 0) {
+        const size_t str_len = str.length();
+        if (repeat <= 0 || str_len == 0) {
             return res;
+        }
+        const size_t max_bytes = ctx.state->max_output_bytes;
+        if (static_cast<size_t>(repeat) > max_bytes / str_len) {
+            ctx.state->check_output_bytes(max_bytes + 1);
         }
         for (int64_t i = 0; i < repeat; ++i) {
             res->val_str.append(str);
@@ -299,11 +341,14 @@ value binary_expression::execute_impl(context & ctx) {
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
 }
 
-static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
+static value try_builtin_func_opt(context & ctx, const std::string & name, value & input) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
         value_t::stats_t::mark_used(input);
-        input->stats.ops.insert(name);
+        input->stats.record_op(name);
+    }
+    if (auto * obj = cast_val<value_object>(input); obj && !obj->has_builtins) {
+        return nullptr;
     }
     const auto & builtins = input->get_builtins();
     auto it = builtins.find(name);
@@ -311,83 +356,94 @@ static value try_builtin_func(context & ctx, const std::string & name, value & i
         JJ_DEBUG("Binding built-in '%s'", name.c_str());
         return mk_val<value_func>(name, it->second, input);
     }
+    return nullptr;
+}
+
+static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
+    if (value found = try_builtin_func_opt(ctx, name, input)) {
+        return found;
+    }
     if (undef_on_missing) {
         return mk_val<value_undefined>(name);
     }
     throw std::runtime_error("Unknown (built-in) filter '" + name + "' for type " + input->type());
 }
 
-value filter_expression::execute_impl(context & ctx) {
-    value input = operand ? operand->execute(ctx) : val;
+static value try_filter_func(context & ctx, const std::string & name, value & input) {
+    JJ_DEBUG("Trying built-in filter '%s' for type %s", name.c_str(), input->type().c_str());
+    if (ctx.is_get_stats) {
+        value_t::stats_t::mark_used(input);
+        input->stats.record_op(name);
+    }
+    const auto & filters = input->get_filters();
+    auto it = filters.find(name);
+    if (it != filters.end()) {
+        JJ_DEBUG("Binding built-in filter '%s'", name.c_str());
+        return mk_val<value_func>(name, it->second, input);
+    }
+    throw std::runtime_error("Unknown (built-in) filter '" + name + "' for type " + input->type());
+}
 
+static value apply_filter_node(context & ctx, value input, const statement_ptr & filter) {
     JJ_DEBUG("Applying filter to %s", input->type().c_str());
 
-    auto set_filter_alias = [](auto & filter_id) {
-        if (filter_id == "count") {
-            filter_id = "length";
-        } else if (filter_id == "d") {
-            filter_id = "default";
-        } else if (filter_id == "e") {
-            filter_id = "escape";
-        } else if (filter_id == "trim") {
-            filter_id = "strip";
-        }
-    };
-
+    std::string filter_id;
+    func_args args(ctx);
     if (is_stmt<identifier>(filter)) {
-        auto filter_id = cast_stmt<identifier>(filter)->val;
-
-        set_filter_alias(filter_id);
-        JJ_DEBUG("Applying filter '%s' to %s", filter_id.c_str(), input->type().c_str());
-        // TODO: Refactor filters so this coercion can be done automatically
-        if (!input->is_undefined() && !is_val<value_string>(input) && (
-            filter_id == "capitalize" ||
-            filter_id == "lower" ||
-            filter_id == "replace" ||
-            filter_id == "strip" ||
-            filter_id == "title" ||
-            filter_id == "upper" ||
-            filter_id == "wordcount"
-        )) {
-            JJ_DEBUG("Coercing %s to String for '%s' filter", input->type().c_str(), filter_id.c_str());
-            input = mk_val<value_string>(input->as_string());
-        }
-        return try_builtin_func(ctx, filter_id, input)->invoke(func_args(ctx));
-
+        filter_id = cast_stmt<identifier>(filter)->val;
     } else if (is_stmt<call_expression>(filter)) {
         auto call = cast_stmt<call_expression>(filter);
         if (!is_stmt<identifier>(call->callee)) {
             throw std::runtime_error("Filter callee must be an identifier");
         }
-        auto filter_id = cast_stmt<identifier>(call->callee)->val;
-
-        set_filter_alias(filter_id);
-        JJ_DEBUG("Applying filter '%s' with arguments to %s", filter_id.c_str(), input->type().c_str());
-        func_args args(ctx);
+        filter_id = cast_stmt<identifier>(call->callee)->val;
         for (const auto & arg_expr : call->args) {
             args.push_back(arg_expr->execute(ctx));
         }
-
-        return try_builtin_func(ctx, filter_id, input)->invoke(args);
-
     } else {
         throw std::runtime_error("Invalid filter expression");
     }
+
+    if (filter_id == "count") {
+        filter_id = "length";
+    } else if (filter_id == "d") {
+        filter_id = "default";
+    } else if (filter_id == "e") {
+        filter_id = "escape";
+    } else if (filter_id == "trim") {
+        filter_id = "strip";
+    }
+
+    JJ_DEBUG("Applying filter '%s' to %s", filter_id.c_str(), input->type().c_str());
+    if (!input->is_undefined() && !is_val<value_string>(input) && (
+        filter_id == "capitalize" ||
+        filter_id == "lower" ||
+        filter_id == "replace" ||
+        filter_id == "strip" ||
+        filter_id == "title" ||
+        filter_id == "upper" ||
+        filter_id == "wordcount"
+    )) {
+        JJ_DEBUG("Coercing %s to String for '%s' filter", input->type().c_str(), filter_id.c_str());
+        input = mk_val<value_string>(input->as_string());
+    }
+    return try_filter_func(ctx, filter_id, input)->invoke(args);
+}
+
+value filter_expression::execute_impl(context & ctx) {
+    value input = operand ? operand->execute(ctx) : val;
+    return apply_filter_node(ctx, std::move(input), filter);
 }
 
 value filter_statement::execute_impl(context & ctx) {
-    // eval body as string, then apply filter
+    // eval body as string, then apply filter without mutating the shared AST
     auto body_val = exec_statements(body, ctx);
     value_string parts = mk_val<value_string>();
-    gather_string_parts_recursive(body_val, parts);
+    size_t total_bytes = 0;
+    gather_string_parts_recursive(body_val, parts, total_bytes, ctx.state->max_output_bytes, 0);
 
     JJ_DEBUG("FilterStatement: applying filter to body string of length %zu", parts->val_str.length());
-    filter_expression filter_expr(std::move(parts), std::move(filter));
-    value out = filter_expr.execute(ctx);
-
-    // this node can be reused later, make sure filter is preserved
-    this->filter = std::move(filter_expr.filter);
-    return out;
+    return apply_filter_node(ctx, std::move(parts), filter);
 }
 
 value test_expression::execute_impl(context & ctx) {
@@ -427,7 +483,7 @@ value test_expression::execute_impl(context & ctx) {
 
     if (ctx.is_get_stats) {
         value_t::stats_t::mark_used(input);
-        input->stats.ops.insert(test_name);
+        input->stats.record_op(test_name);
     }
 
     auto res = it->second(args);
@@ -447,7 +503,11 @@ value unary_expression::execute_impl(context & ctx) {
         return mk_val<value_bool>(!operand_val->as_bool());
     } else if (op.value == "-") {
         if (is_val<value_int>(operand_val)) {
-            return mk_val<value_int>(-operand_val->as_int());
+            int64_t v = operand_val->as_int();
+            if (v == std::numeric_limits<int64_t>::min()) {
+                throw std::overflow_error("integer overflow");
+            }
+            return mk_val<value_int>(-v);
         } else if (is_val<value_float>(operand_val)) {
             return mk_val<value_float>(-operand_val->as_float());
         } else {
@@ -461,21 +521,20 @@ value unary_expression::execute_impl(context & ctx) {
 value if_statement::execute_impl(context & ctx) {
     value test_val = test->execute(ctx);
 
-    auto out = mk_val<value_array>();
+    value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
     if (test_val->as_bool()) {
         for (auto & stmt : body) {
             JJ_DEBUG("IF --> Executing THEN body, current block: %s", stmt->type().c_str());
-            out->push_back(stmt->execute(ctx));
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     } else {
         for (auto & stmt : alternate) {
             JJ_DEBUG("IF --> Executing ELSE body, current block: %s", stmt->type().c_str());
-            out->push_back(stmt->execute(ctx));
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     }
-    // convert to string parts
-    value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(out, str);
     return str;
 }
 
@@ -501,7 +560,7 @@ value for_statement::execute_impl(context & ctx) {
     // mark the variable being iterated as used for stats
     if (ctx.is_get_stats) {
         value_t::stats_t::mark_used(iterable_val);
-        iterable_val->stats.ops.insert("array_access");
+        iterable_val->stats.op_flags |= value_t::stats_t::OP_ARRAY_ACCESS;
     }
 
     if (iterable_val->is_undefined()) {
@@ -509,7 +568,7 @@ value for_statement::execute_impl(context & ctx) {
         iterable_val = mk_val<value_array>();
     }
 
-    if (!is_val<value_array>(iterable_val) && !is_val<value_object>(iterable_val)) {
+    if (!is_val<value_array>(iterable_val) && !is_val<value_object>(iterable_val) && !is_val<value_string>(iterable_val)) {
         throw std::runtime_error("Expected iterable or object type in for loop: got " + iterable_val->type());
     }
 
@@ -517,23 +576,40 @@ value for_statement::execute_impl(context & ctx) {
     if (is_val<value_object>(iterable_val)) {
         JJ_DEBUG("%s", "For loop over object keys");
         auto & obj = iterable_val->as_ordered_object();
+        ctx.state->check_collection_size(obj.size());
+        items.reserve(obj.size());
         for (auto & p : obj) {
             auto tuple = mk_val<value_tuple>(p);
             items.push_back(std::move(tuple));
         }
         if (ctx.is_get_stats) {
             value_t::stats_t::mark_used(iterable_val);
-            iterable_val->stats.ops.insert("object_access");
+        }
+    } else if (is_val<value_string>(iterable_val)) {
+        JJ_DEBUG("%s", "For loop over string characters");
+        const auto & jstr = iterable_val->as_string();
+        const std::string s = jstr.str();
+        ctx.state->check_collection_size(s.size());
+        items.reserve(s.size());
+        for (char ch : s) {
+            auto c = mk_val<value_string>(std::string(1, ch));
+            c->val_str.mark_input_based_on(jstr);
+            items.push_back(std::move(c));
+        }
+        if (ctx.is_get_stats) {
+            value_t::stats_t::mark_used(iterable_val);
         }
     } else {
         JJ_DEBUG("%s", "For loop over array items");
         auto & arr = iterable_val->as_array();
+        ctx.state->check_collection_size(arr.size());
+        items.reserve(arr.size());
         for (const auto & item : arr) {
             items.push_back(item);
         }
         if (ctx.is_get_stats) {
             value_t::stats_t::mark_used(iterable_val);
-            iterable_val->stats.ops.insert("array_access");
+            iterable_val->stats.op_flags |= value_t::stats_t::OP_ARRAY_ACCESS;
         }
     }
 
@@ -599,10 +675,14 @@ value for_statement::execute_impl(context & ctx) {
     }
     JJ_DEBUG("For loop: %zu items after filtering", filtered_items.size());
 
-    auto result = mk_val<value_array>();
+    value_string str = mk_val<value_string>();
+    size_t total_bytes = 0;
+    const size_t max_bytes = ctx.state->max_output_bytes;
 
+    std::vector<std::pair<std::string, value>> iteration_assignments;
     bool noIteration = true;
     for (size_t i = 0; i < filtered_items.size(); i++) {
+        ctx.state->check_step(8);
         JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
         value_object loop_obj = mk_val<value_object>();
         loop_obj->has_builtins = false; // loop object has no builtins
@@ -617,30 +697,31 @@ value for_statement::execute_impl(context & ctx) {
         loop_obj->insert("nextitem", i < filtered_items.size() - 1 ? filtered_items[i + 1] : mk_val<value_undefined>("nextitem"));
         scope.set_val("loop", loop_obj);
         scope_update_fns[i](scope);
+        scope.iteration_assignments = &iteration_assignments;
+        noIteration = false;
+        bool broken = false;
         try {
             for (auto & stmt : body) {
-                value val = stmt->execute(scope);
-                result->push_back(val);
+                gather_string_parts_recursive(stmt->execute(scope), str, total_bytes, max_bytes, 0);
             }
         } catch (const continue_statement::signal &) {
-            continue;
         } catch (const break_statement::signal &) {
+            broken = true;
+        }
+        scope.end_iteration();
+        scope.iteration_assignments = nullptr;
+        if (broken) {
             break;
         }
-        noIteration = false;
     }
 
     JJ_DEBUG("For loop complete, total iterations: %zu", filtered_items.size());
     if (noIteration) {
         for (auto & stmt : default_block) {
-            value val = stmt->execute(ctx);
-            result->push_back(val);
+            gather_string_parts_recursive(stmt->execute(ctx), str, total_bytes, max_bytes, 0);
         }
     }
 
-    // convert to string parts
-    value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(result, str);
     return str;
 }
 
@@ -852,8 +933,7 @@ value member_expression::execute_impl(context & ctx) {
         if (!is_stmt<identifier>(this->property)) {
             throw std::runtime_error("Static member property must be an identifier");
         }
-        property = mk_val<value_string>(cast_stmt<identifier>(this->property)->val);
-        std::string prop = property->as_string().str();
+        const std::string & prop = cast_stmt<identifier>(this->property)->val;
         JJ_DEBUG("Member expression, object type %s, static property '%s'", object->type().c_str(), prop.c_str());
 
         // behavior of jinja2: obj having prop as a built-in function AND 'prop', as an object key,
@@ -861,34 +941,55 @@ value member_expression::execute_impl(context & ctx) {
         // while obj['prop'] returns the property value.
         // example: {"obj": {"items": 123}} -> obj.items is the built-in function, obj['items'] is 123
 
-        value val = try_builtin_func(ctx, prop, object, true);
-        if (!is_val<value_undefined>(val)) {
-            return val;
+        if (value builtin = try_builtin_func_opt(ctx, prop, object)) {
+            return builtin;
         }
-        // else, fallthrough to normal property access below
+        if (auto * obj = cast_val<value_object>(object)) {
+            if (value * found = obj->find_key(prop)) {
+                if (ctx.is_get_stats) {
+                    value_t::stats_t::mark_used(*found);
+                    value_t::stats_t::mark_used(object);
+                }
+                return *found;
+            }
+            if (ctx.is_get_stats) {
+                value_t::stats_t::mark_used(object);
+            }
+            return mk_val<value_undefined>("object_property");
+        }
+        if (is_val<value_undefined>(object)) {
+            return mk_val<value_undefined>("object_property");
+        }
+        // Other types only have builtins (already checked above).
+        if (ctx.is_get_stats) {
+            value_t::stats_t::mark_used(object);
+        }
+        return mk_val<value_undefined>("object_property");
     }
 
     JJ_DEBUG("Member expression on object type %s, property type %s", object->type().c_str(), property->type().c_str());
-    value val = mk_val<value_undefined>("object_property");
 
     if (property->is_undefined()) {
         JJ_DEBUG("%s", "Member expression property is undefined, returning undefined");
-        return val;
+        return mk_val<value_undefined>("object_property");
     }
 
     ensure_key_type_allowed(property);
 
+    value val;
     if (is_val<value_undefined>(object)) {
         JJ_DEBUG("%s", "Accessing property on undefined object, returning undefined");
-        return val;
+        return mk_val<value_undefined>("object_property");
 
-    } else if (is_val<value_object>(object)) {
-        auto key = property->as_string().str();
-        val = object->at(property, val);
-        if (is_val<value_undefined>(val)) {
-            val = try_builtin_func(ctx, key, object, true);
+    } else if (auto * obj = cast_val<value_object>(object)) {
+        if (value * found = obj->find_key(property)) {
+            val = *found;
+        } else if (value builtin = try_builtin_func_opt(ctx, property->as_string().str(), object)) {
+            val = std::move(builtin);
+        } else {
+            val = mk_val<value_undefined>("object_property");
         }
-        JJ_DEBUG("Accessed property '%s' value, got type: %s", key.c_str(), val->type().c_str());
+        JJ_DEBUG("Accessed property value, got type: %s", val->type().c_str());
 
     } else if (is_val<value_array>(object) || is_val<value_string>(object)) {
         if (is_val<value_int>(property)) {
@@ -904,9 +1005,17 @@ value member_expression::execute_impl(context & ctx) {
                 }
             } else { // value_string
                 auto str = object->as_string().str();
-                if (index >= 0 && index < static_cast<int64_t>(str.size())) {
-                    val = mk_val<value_string>(std::string(1, str[index]));
+                if (index < 0) {
+                    index += static_cast<int64_t>(str.size());
                 }
+                if (index >= 0 && index < static_cast<int64_t>(str.size())) {
+                    auto ch = mk_val<value_string>(std::string(1, str[index]));
+                    ch->val_str.mark_input_based_on(object->as_string());
+                    val = std::move(ch);
+                }
+            }
+            if (!val) {
+                val = mk_val<value_undefined>("object_property");
             }
 
         } else if (is_val<value_string>(property)) {
@@ -930,9 +1039,7 @@ value member_expression::execute_impl(context & ctx) {
         value_t::stats_t::mark_used(object);
         value_t::stats_t::mark_used(property);
         if (is_val<value_int>(property)) {
-            object->stats.ops.insert("array_access");
-        } else if (is_val<value_string>(property)) {
-            object->stats.ops.insert("object_access");
+            object->stats.op_flags |= value_t::stats_t::OP_ARRAY_ACCESS;
         }
     }
 
@@ -943,6 +1050,29 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (is_stmt<spread_expression>(arg_stmt)) {
+            auto * spread = cast_stmt<spread_expression>(arg_stmt);
+            auto spread_val = spread->argument->execute(ctx);
+            if (spread->is_kwargs) {
+                if (!is_val<value_object>(spread_val)) {
+                    throw std::runtime_error("Cannot unpack non-object with **: got " + spread_val->type());
+                }
+                for (const auto & kv : spread_val->as_ordered_object()) {
+                    if (!is_val<value_string>(kv.first)) {
+                        throw std::runtime_error("Keyword argument keys unpacked with ** must be strings");
+                    }
+                    args.push_back(mk_val<value_kwarg>(kv.first->as_string().str(), kv.second));
+                }
+            } else {
+                if (!is_val<value_array>(spread_val)) {
+                    throw std::runtime_error("Cannot unpack non-array with *: got " + spread_val->type());
+                }
+                for (const auto & item : spread_val->as_array()) {
+                    args.push_back(item);
+                }
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);

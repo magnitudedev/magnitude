@@ -2,6 +2,7 @@ use super::engine::Engine;
 use super::{Ended, Panic, Want};
 use super::Range;
 use crate::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -54,15 +55,27 @@ impl std::ops::Deref for Handle {
 }
 
 impl Drop for Handle {
-    /// Cancel what no worker has taken; what one has reads on.
+    /// Cancel what no worker has taken; on Linux `io_uring`, also issue async
+    /// cancellation for pieces already in flight.
     fn drop(&mut self) {
-        let Some(queued) = self.engine.queue().cancel(self.id) else {
+        if self.ending.0.is_ended() {
             return;
-        };
-        let cancelled = Arc::new(Error::Cancelled);
-        let ranges = queued.pieces.iter().flat_map(|piece| piece.parts.iter().map(|part| part.range));
-        let failed = ranges.collect::<std::collections::BTreeSet<_>>().into_iter().map(|range| (range, cancelled.clone()));
-        self.ending.0.pieces_ended(queued.pieces.len(), failed, None);
+        }
+        let cancelled = self.engine.queue().cancel(self.id);
+        if let Some((queued, wake)) = cancelled {
+            if wake > 0 {
+                self.engine.wake(wake);
+            }
+            let cancelled = Arc::new(Error::Cancelled);
+            let ranges = queued.pieces.iter().flat_map(|piece| piece.parts.iter().map(|part| part.range));
+            let failed = ranges.collect::<std::collections::BTreeSet<_>>().into_iter().map(|range| (range, cancelled.clone()));
+            let count = queued.pieces.len();
+            drop(queued);
+            self.ending.0.pieces_ended(count, failed, None);
+        }
+        if !self.ending.0.is_ended() {
+            self.engine.cancel_inflight(self.id);
+        }
     }
 }
 
@@ -138,6 +151,10 @@ pub(crate) struct RequestState {
     /// Its ranges, which hold their destinations while any piece may write
     /// them.
     _ranges: Vec<Range>,
+    /// Lock-free flag set once [`Self::finish`] transitions the request to ended.
+    ended_flag: AtomicBool,
+    /// Its submitter, as whose a panic reading its pieces ends.
+    pub(crate) submitter: seismic_threads::Submitter,
 }
 
 pub(crate) struct Progress {
@@ -152,6 +169,8 @@ pub(crate) struct Progress {
 }
 
 impl RequestState {
+    /// A request submitted on the calling thread, for which its pieces are
+    /// read ([`Self::submitter`]).
     pub(crate) fn new(pieces: usize, failed: Vec<(usize, Arc<Error>)>, outstanding: Arc<std::sync::atomic::AtomicUsize>, ranges: Vec<Range>) -> Arc<Self> {
         Arc::new(Self {
             progress: Mutex::new(Progress {
@@ -165,7 +184,14 @@ impl RequestState {
             outstanding,
             started: Arc::default(),
             _ranges: ranges,
+            ended_flag: AtomicBool::new(false),
+            submitter: seismic_threads::Submitter::here(),
         })
+    }
+
+    /// Whether the request has already transitioned to ended.
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended_flag.load(Ordering::Acquire)
     }
 
     /// End the request now: it has no piece.
@@ -174,25 +200,35 @@ impl RequestState {
         self.finish(progress, ended);
     }
 
-    /// The request's end, one transition: its outcome is set first, under
-    /// its lock, then every observer is announced: its reader's count of
-    /// requests outstanding, its waiters, and its hook. The only way a
-    /// request ends and the only place a hook registered before the end
-    /// runs, so no observer is announced before the state it would read: a
-    /// hook's wake (an event another thread waits on) finds the request
-    /// ended, as does any `running` it calls.
+    /// The request's end, one transition: its outcome is set and its
+    /// reader's count of requests outstanding is decremented under its lock,
+    /// before releasing the lock and announcing its waiters and its hook.
+    /// The only way a request ends and the only place a hook registered
+    /// before the end runs, so no observer (via `wait`, `wait_until`, or
+    /// `on_end`) can observe the request ended while `outstanding` still
+    /// counts it.
     fn finish(&self, mut progress: std::sync::MutexGuard<'_, Progress>, ended: Ended) {
         if progress.ended.is_some() {
             return;
         }
         progress.ended = Some(ended.clone());
+        self.ended_flag.store(true, Ordering::Release);
+        self.outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         let hook = progress.hook.take();
         drop(progress);
-        self.outstanding.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.changed.notify_all();
         if let Some(hook) = hook {
             hook(&ended);
         }
+    }
+
+    /// `absorbed` queued pieces were coalesced into the piece now being taken,
+    /// so the request has `absorbed` fewer independent completions to wait for.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn absorb_pieces(&self, absorbed: usize) {
+        let mut progress = self.progress.lock().expect("request progress");
+        assert!(progress.left > absorbed, "absorbing {absorbed} pieces leaves none remaining (left={})", progress.left);
+        progress.left -= absorbed;
     }
 
     /// `count` of the request's pieces ended, failing `failed`, or by a
@@ -222,4 +258,67 @@ pub(crate) fn first_failures(mut failed: Vec<(usize, Arc<Error>)>) -> Vec<(usize
     failed.sort_by_key(|(index, _)| *index);
     failed.dedup_by_key(|(index, _)| *index);
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ending, RequestState};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    /// Once any observer (`wait`, `wait_until`, or `on_end` before or after
+    /// finish) observes a request as ended, `outstanding` has already been
+    /// decremented.
+    #[test]
+    fn finish_decrements_outstanding_before_observers_see_ended() {
+        // Hook registered before finish sees outstanding == 0.
+        let outstanding = Arc::new(AtomicUsize::new(1));
+        let state = RequestState::new(1, Vec::new(), outstanding.clone(), Vec::new());
+        let ending = Ending(state.clone());
+        let ran = Arc::new(AtomicBool::new(false));
+        let hook_outstanding = outstanding.clone();
+        let hook_ran = ran.clone();
+        ending.on_end(move |_| {
+            assert_eq!(hook_outstanding.load(Ordering::Acquire), 0);
+            hook_ran.store(true, Ordering::Release);
+        });
+        state.pieces_ended(1, [], None);
+        assert!(ran.load(Ordering::Acquire));
+
+        // Concurrent wait, wait_until, and post-finish on_end never see ended
+        // while outstanding still counts the finished request.
+        for _ in 0..2_000 {
+            let outstanding = Arc::new(AtomicUsize::new(1));
+            let state = RequestState::new(1, Vec::new(), outstanding.clone(), Vec::new());
+            let ending = Ending(state.clone());
+            let barrier = Arc::new(Barrier::new(3));
+
+            let b1 = barrier.clone();
+            let e1 = ending.clone();
+            let o1 = outstanding.clone();
+            let waiter = std::thread::spawn(move || {
+                b1.wait();
+                let _ = e1.wait();
+                assert_eq!(o1.load(Ordering::Acquire), 0, "wait observed ended before outstanding decremented");
+            });
+
+            let b2 = barrier.clone();
+            let e2 = ending.clone();
+            let o2 = outstanding.clone();
+            let timed = std::thread::spawn(move || {
+                b2.wait();
+                let _ = e2.wait_until(Instant::now() + Duration::from_secs(5));
+                assert_eq!(o2.load(Ordering::Acquire), 0, "wait_until observed ended before outstanding decremented");
+            });
+
+            barrier.wait();
+            state.pieces_ended(1, [], None);
+            ending.on_end(move |_| {
+                assert_eq!(outstanding.load(Ordering::Acquire), 0, "on_end observed ended before outstanding decremented");
+            });
+            waiter.join().unwrap();
+            timed.join().unwrap();
+        }
+    }
 }

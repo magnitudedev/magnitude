@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Subcommand;
 use magnitude_artifacts::gguf::{
-    Directory, TensorDescriptor, inspect_header, read_header, split_paths,
+    Directory, TensorDescriptor, inspect_header, read_header, resolve_shard_paths,
 };
 use magnitude_service_contracts::inventory::{
     HuggingFaceRepositoryRequest, HuggingFaceRepositorySnapshot,
@@ -99,14 +99,14 @@ pub struct Shard {
 /// metadata and every shard's tensors.
 pub struct Gguf {
     location: Location,
-    pub shards: Vec<Shard>,
+    shards: Vec<Shard>,
     tensors: HashMap<String, usize>,
 }
 
 impl Gguf {
     pub async fn open(source: &GgufSource) -> anyhow::Result<Self> {
-        let (location, first) = match source {
-            GgufSource::Local { path } => (Location::Local, path.clone()),
+        let (location, first, candidate_paths) = match source {
+            GgufSource::Local { path } => (Location::Local, path.clone(), vec![path.clone()]),
             GgufSource::Hub {
                 repository,
                 revision,
@@ -115,7 +115,11 @@ impl Gguf {
             } => {
                 let store = store.open().await?;
                 let snapshot = pinned_snapshot(&store, repository, revision).await?;
-                (Location::Hub { store, snapshot }, path.clone())
+                let shards = store
+                    .resolve_snapshot_shards(&snapshot, path)
+                    .await
+                    .with_context(|| format!("failed to resolve shards for {}", path.display()))?;
+                (Location::Hub { store, snapshot }, path.clone(), shards)
             }
         };
         let mut gguf = Self {
@@ -123,11 +127,39 @@ impl Gguf {
             shards: Vec::new(),
             tensors: HashMap::new(),
         };
-        let shard = gguf.read_shard(first.clone()).await?;
-        let paths = split_paths(&first, &shard.directory)?;
+        let shard = gguf.read_shard(first).await?;
+        let paths = resolve_shard_paths(&candidate_paths, &shard.directory)?;
         gguf.add(shard)?;
-        for path in paths.into_iter().flatten().skip(1) {
+        for path in paths.into_iter().skip(1) {
             let shard = gguf.read_shard(path).await?;
+            gguf.add(shard)?;
+        }
+        Ok(gguf)
+    }
+
+    /// Open a GGUF from an explicit ordered list of shard paths.
+    pub async fn open_shards(source: &GgufSource, shard_paths: &[PathBuf]) -> anyhow::Result<Self> {
+        anyhow::ensure!(!shard_paths.is_empty(), "a GGUF has at least one shard");
+        let location = match source {
+            GgufSource::Local { .. } => Location::Local,
+            GgufSource::Hub {
+                repository,
+                revision,
+                store,
+                ..
+            } => {
+                let store = store.open().await?;
+                let snapshot = pinned_snapshot(&store, repository, revision).await?;
+                Location::Hub { store, snapshot }
+            }
+        };
+        let mut gguf = Self {
+            location,
+            shards: Vec::new(),
+            tensors: HashMap::new(),
+        };
+        for path in shard_paths {
+            let shard = gguf.read_shard(path.clone()).await?;
             gguf.add(shard)?;
         }
         Ok(gguf)
@@ -146,7 +178,7 @@ impl Gguf {
             }
             Location::Hub { store, snapshot } => {
                 let header = hub_header(store, snapshot, &path).await?;
-                let directory = read_header(&header)
+                let directory = read_header(header.clone())
                     .with_context(|| format!("failed to read {}", path.display()))?;
                 (header, directory)
             }
@@ -169,6 +201,11 @@ impl Gguf {
         }
         self.shards.push(shard);
         Ok(())
+    }
+
+    /// Every shard in order, starting with the primary shard.
+    pub fn shards(&self) -> &[Shard] {
+        &self.shards
     }
 
     /// The first shard's directory, whose metadata is the GGUF's.

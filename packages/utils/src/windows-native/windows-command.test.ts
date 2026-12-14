@@ -43,6 +43,28 @@ describe("Windows service command encoding", () => {
     expect(result._tag).toBe("Left")
   })
 
+  it("collapses case-duplicate inherited and encoded Windows environment keys with last-entry-wins semantics", async () => {
+    const inherited = {
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      http_proxy: "http://127.0.0.1:7891",
+      NO_PROXY: "localhost",
+      no_proxy: "127.0.0.1,localhost",
+      Keep: "value",
+    }
+    const merged = mergeWindowsEnvironment(inherited, { KEEP: "updated" })
+    expect(merged).toEqual({
+      http_proxy: "http://127.0.0.1:7891",
+      no_proxy: "127.0.0.1,localhost",
+      KEEP: "updated",
+    })
+    const direct = await Effect.runPromise(encodeWindowsCommand({
+      executable,
+      arguments: [],
+      environment: { Path: "a", PATH: "b", NO_PROXY: "localhost", no_proxy: "127.0.0.1" },
+    }))
+    expect(direct.environment).toBe("PATH=b\0no_proxy=127.0.0.1\0\0")
+  })
+
   it("enforces the final encoded command and native environment buffer limits", async () => {
     for (const command of [
       { executable, arguments: ["\\".repeat(32700)], environment: {} },

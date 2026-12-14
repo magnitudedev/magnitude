@@ -9,8 +9,7 @@ use crate::api::kernel::{
 };
 use crate::api::tensor::TensorInner;
 use crate::api::CallError;
-use crate::memory::{DeviceLedgers, MemoryCharge, MemoryReservation, Placement};
-use seismic_reservation::Forming;
+use crate::memory::DeviceStores;
 use crate::native::NativeQueue;
 use crate::resources::{AdmissionDomain, AdmittedResources, PersistentTable};
 use crate::telemetry::{self, hex, key_bool, key_str, key_u64, Timed};
@@ -34,7 +33,7 @@ use seismic_compiler::{
     prepare_analytically, OptimizationCompletion, PlanningBudget, PreparationBudget,
 };
 use seismic_lang::checked::CheckedModule;
-use seismic_lang::entry::{CallSchema, ElementBindings, LogicalEntry, ParameterKind, TensorAccess};
+use seismic_lang::entry::{CallSchema, ElementBindings, LogicalEntry, ParameterKind};
 use seismic_lang::expr::compiled::InvocationValues;
 use seismic_lang::expr::SymbolValue;
 use seismic_lang::ids::{EntryId, ModuleHash, RepresentationId, StableEntryId};
@@ -68,6 +67,18 @@ fn admitted<T>(value: Result<T, seismic_lang::expr::EvalError>) -> T {
     value.unwrap_or_else(|error| panic!("PreparedKernel coverage invariant violated: admitted evaluator was not total: {error:?}"))
 }
 
+/// How a device's analytical context is opened, on its first use: with
+/// what the backend forms its probes through, where it forms any.
+pub(crate) type AnalyticalLoader<T, E> = Box<
+    dyn Fn(
+            &Service<T, E>,
+            &E,
+            Arc<DeviceDescription<T>>,
+        ) -> Result<AnalyticalEvaluationContext<T>, seismic_compiler::errors::TargetError>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct Opened<T, E>
 where
     T: TargetFamily,
@@ -78,19 +89,15 @@ where
     device: Arc<DeviceDescription<T>>,
     executor: E,
     compiler_registry: &'static CompilerRegistry<T>,
+    /// The analytical context, or why it could not be opened: opened once
+    /// for the open device ([`Opened::analytical`]).
     analytical: std::sync::OnceLock<
         Result<AnalyticalEvaluationContext<T>, seismic_compiler::errors::TargetError>,
     >,
-    analytical_loader:
-        fn(
-            &Service<T, E>,
-            &E,
-            Arc<DeviceDescription<T>>,
-        )
-            -> Result<AnalyticalEvaluationContext<T>, seismic_compiler::errors::TargetError>,
+    analytical_loader: AnalyticalLoader<T, E>,
     cache: Mutex<HashMap<PreparationKey, Weak<Prepared<T, E>>>>,
     /// Its ledgers.
-    memory: Arc<DeviceLedgers>,
+    memory: Arc<DeviceStores>,
     admission: AdmissionDomain,
 }
 
@@ -113,15 +120,15 @@ where
         executor: E,
         compiler_registry: &'static CompilerRegistry<T>,
         device: Arc<DeviceDescription<T>>,
-        analytical_loader: fn(
-            &Service<T, E>,
-            &E,
-            Arc<DeviceDescription<T>>,
-        ) -> Result<
-            AnalyticalEvaluationContext<T>,
-            seismic_compiler::errors::TargetError,
-        >,
-        memory: Arc<DeviceLedgers>,
+        analytical_loader: impl Fn(
+                &Service<T, E>,
+                &E,
+                Arc<DeviceDescription<T>>,
+            ) -> Result<AnalyticalEvaluationContext<T>, seismic_compiler::errors::TargetError>
+            + Send
+            + Sync
+            + 'static,
+        memory: Arc<DeviceStores>,
     ) -> Self {
         Self {
             identity: fresh_device_identity(),
@@ -130,12 +137,18 @@ where
             executor,
             compiler_registry,
             analytical: std::sync::OnceLock::new(),
-            analytical_loader,
+            analytical_loader: Box::new(analytical_loader),
             cache: Mutex::new(HashMap::new()),
             memory,
             admission: AdmissionDomain::new(),
         }
     }
+    /// The device's analytical context, opened by the first analytical
+    /// preparation that needs it, once for the open device: a profile whose
+    /// probes did not qualify is not measured again by every preparation.
+    /// An executor is open while a handle of it lives (`devices::catalog`),
+    /// and a load holds its devices until it ends, so the next load opens
+    /// the executor again and measures its profile again.
     fn analytical(
         &self,
     ) -> Result<&AnalyticalEvaluationContext<T>, seismic_compiler::errors::TargetError> {
@@ -175,94 +188,47 @@ where
             .lock()
             .expect("Opened preparation-cache lock poisoned while mutating private cache state")
     }
-    /// What the backend holds for fixed buffers of `contract` beyond their
-    /// allocations: for `DeviceOnly`, its blocks' free space and its driver
-    /// objects (such as instantiated CUDA graphs). These backends allocate
-    /// the host-mapped contracts whole, one native allocation per tensor,
-    /// holding nothing beyond their charges.
-    pub(crate) fn backend_held(&self, contract: seismic_topology::Contract) -> crate::devices::BackendHeld {
-        match contract {
-            seismic_topology::Contract::DeviceOnly => crate::devices::BackendHeld {
-                unallocated: self.service.unallocated(),
-                beyond: self.service.held_beyond_allocations(),
-            },
-            seismic_topology::Contract::Upload | seismic_topology::Contract::Shared | seismic_topology::Contract::Words => {
-                crate::devices::BackendHeld::default()
-            }
-        }
-    }
-
-    /// The ledgers its allocations are charged to.
-    pub(crate) fn memory(&self) -> &Arc<DeviceLedgers> {
-        &self.memory
-    }
-    pub(crate) fn allocate_storage(
+    /// Charge `bytes` as `charge` says and allocate them in the first of
+    /// its kinds, ordered by `access`'s hazard domain where given (a slab
+    /// its address table's, or a table that of the storage its slabs view),
+    /// otherwise by a domain of its own. These backends allocate in exactly
+    /// the kind asked (`DeviceService::allocate`), never moving on to
+    /// another.
+    pub(crate) fn allocate_contract(
         self: &Arc<Self>,
-        bytes: u64,
-        alignment: u64,
-    ) -> Result<Arc<Allocation>, ExecutionError> {
-        self.allocate_storage_in(bytes, alignment, None)
-    }
-
-    /// Charge and allocate device storage, ordered by `access`'s hazard
-    /// domain where given (a slab its address table's, or a table that of
-    /// the storage its slabs view), otherwise by a domain of its own.
-    pub(crate) fn allocate_storage_in(
-        self: &Arc<Self>,
+        charge: crate::memory::AllocationCharge<'_>,
         bytes: u64,
         alignment: u64,
         access: Option<Arc<AccessGroup>>,
     ) -> Result<Arc<Allocation>, ExecutionError> {
-        // The device memory this allocation may add: what the ledgers let
-        // the backend hold beyond what it holds now.
-        let room = Some(self.memory.device().physical().available());
-        let mut reservation = reserve(self.memory.device(), bytes)?;
-        allocate_reserved_in(self.allocation_limits(), bytes, alignment, &mut reservation, access, || {
-            Ok(buffer_storage::<T, E>(&self.service, self.service.allocate_within(bytes, alignment, room)?))
+        let crate::memory::AllocationCharge { entry, kinds } = charge;
+        let kind = kinds[0];
+        allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, access, || {
+            Ok((kind, buffer_storage::<T, E>(&self.service, self.service.allocate(kind, bytes, alignment, entry)?)))
         })
     }
 
-    /// Charge `bytes` of a host-visible `contract` and allocate it by
-    /// `make`.
-    pub(crate) fn allocate_visible_with(
-        self: &Arc<Self>,
-        contract: seismic_topology::Contract,
+    /// One block of a granule pool (`crate::pool`) of `bytes` of `kind`,
+    /// which `make` allocates with the backend's block allocator (one
+    /// native allocation, never sub-allocated, every page backed and
+    /// reading zero, charged exactly to its entry and returned to the OS or
+    /// driver when dropped), in `access`'s hazard domain.
+    pub(crate) fn allocate_block(
+        &self,
+        kind: u32,
         bytes: u64,
-        alignment: u64,
+        access: Arc<AccessGroup>,
         make: impl FnOnce(&Service<T, E>) -> Result<Writable<T, E>, ExecutionError>,
     ) -> Result<Arc<Allocation>, ExecutionError> {
-        let mut reservation = reserve(self.memory.placement(seismic_topology::Placing::Fixed(contract)), bytes)?;
-        self.allocate_reserved_with(bytes, alignment, &mut reservation, make)
-    }
-
-    /// Charge and allocate the storage of a reserved tensor, one row per
-    /// record of `reservation`: the backend reserved `reservation` and
-    /// backs its leading `committed` bytes (`make`, given chunked storage's
-    /// record table, a charged allocation of its own), and the returned
-    /// [`Resizer`] resizes it in place. Only the backed granules are charged,
-    /// to the placement of the reservation's contract, and only they are
-    /// allocated: the device's single-allocation limit bounds each native
-    /// allocation backing them (all of them, or one chunk of chunked
-    /// storage), never the address range.
-    pub(crate) fn allocate_reservation_with(
-        self: &Arc<Self>,
-        reservation: ReservedRange,
-        committed: u64,
-        alignment: u64,
-        make: impl FnOnce(
-            &Arc<Service<T, E>>,
-        ) -> Result<
-            (Box<dyn Storage>, crate::backends::ReservedResizer, Option<Writable<T, E>>),
-            ExecutionError,
-        >,
-    ) -> Result<Resizer, ExecutionError> {
-        allocate_reservation(self.allocation_limits(), &self.memory, reservation, committed, alignment, || {
-            let (storage, backend, table) = make(&self.service)?;
-            let table = table.map(|table| {
-                (self.service.buffer_len(table.borrow()), buffer_storage::<T, E>(&self.service, table))
-            });
-            Ok((storage, backend, table))
-        })
+        self.allocation_limits().admit_bytes(bytes)?;
+        let block = make(&self.service)?;
+        Ok(Allocation::new_in(
+            fresh_allocation_identity(),
+            bytes,
+            self.memory.path_of(kind),
+            buffer_storage::<T, E>(&self.service, block),
+            Some(access),
+        ))
     }
 
     fn allocation_limits(&self) -> AllocationLimits {
@@ -284,39 +250,15 @@ where
         alignment: u64,
         make: impl FnOnce(&Service<T, E>) -> Result<Buffer<T, E>, ExecutionError>,
     ) -> Result<Arc<Allocation>, ExecutionError> {
-        let mut reservation = reserve(self.memory.device(), bytes)?;
-        allocate_reserved(self.allocation_limits(), bytes, alignment, &mut reservation, || {
+        // The mapped memory is the host's, the backend's one kind.
+        let kind = self.memory.kinds(seismic_topology::Contract::DeviceOnly)[0];
+        allocate_in(self.allocation_limits(), &self.memory, bytes, alignment, None, || {
             let buffer = make(&self.service)?;
-            Ok(Box::new(ReadOnlyStorage::<T, E> {
+            let storage: Box<dyn Storage> = Box::new(ReadOnlyStorage::<T, E> {
                 service: self.service.clone(),
                 buffer,
-            }))
-        })
-    }
-
-    pub(crate) fn allocate_reserved(
-        self: &Arc<Self>,
-        bytes: u64,
-        alignment: u64,
-        reservation: &mut MemoryReservation,
-    ) -> Result<Arc<Allocation>, ExecutionError> {
-        // What the ledgers let the backend hold beyond what it holds now,
-        // the reservation's untaken bytes among it.
-        let room = Some(self.memory.device().physical().available());
-        self.allocate_reserved_with(bytes, alignment, reservation, |service| {
-            service.allocate_within(bytes, alignment, room)
-        })
-    }
-
-    fn allocate_reserved_with(
-        self: &Arc<Self>,
-        bytes: u64,
-        alignment: u64,
-        reservation: &mut MemoryReservation,
-        make: impl FnOnce(&Service<T, E>) -> Result<Writable<T, E>, ExecutionError>,
-    ) -> Result<Arc<Allocation>, ExecutionError> {
-        allocate_reserved(self.allocation_limits(), bytes, alignment, reservation, || {
-            Ok(buffer_storage::<T, E>(&self.service, make(&self.service)?))
+            });
+            Ok((kind, storage))
         })
     }
 }
@@ -343,7 +285,7 @@ impl AllocationLimits {
     }
 
     /// Refuse an allocation of `bytes` beyond the single-allocation limit.
-    fn admit_bytes(&self, bytes: u64) -> Result<(), ExecutionError> {
+    pub(crate) fn admit_bytes(&self, bytes: u64) -> Result<(), ExecutionError> {
         if bytes > self.max_allocation_bytes {
             return Err(ExecutionError::AllocationCapacity {
                 required: bytes.into(),
@@ -354,105 +296,22 @@ impl AllocationLimits {
     }
 }
 
-/// Reserve `bytes` in `memory` for an allocation.
-pub(crate) fn reserve(
-    memory: &Arc<Placement>,
-    bytes: u64,
-) -> Result<MemoryReservation, ExecutionError> {
-    memory
-        .reserve(bytes)
-        .map_err(|capacity| ExecutionError::AllocationCapacity {
-            required: capacity.required.into(),
-            available: capacity.available,
-        })
-}
-
-/// What a backend forms for a reserved tensor: its storage, its resizer,
-/// and on chunked storage its record table's bytes and storage.
-pub(crate) type ReservedParts = (
-    Box<dyn Storage>,
-    crate::backends::ReservedResizer,
-    Option<(u64, Box<dyn Storage>)>,
-);
-
-/// The backend-neutral core of a reserved tensor's allocation
-/// (`Opened::allocate_reservation_with`): its committed backing is admitted
-/// against `limits` (the largest native allocation backing it: all of it,
-/// or one chunk of chunked storage), as is its table. Each is charged to
-/// the placement of its own storage kind; a table in the backing's own
-/// placement shares the backing's grant, a table placed elsewhere gets one
-/// of its own. Every grant is taken before `make` forms storage, and the
-/// returned [`Resizer`] resizes it in place.
-pub(crate) fn allocate_reservation(
-    limits: AllocationLimits,
-    memory: &DeviceLedgers,
-    reservation: ReservedRange,
-    committed: u64,
-    alignment: u64,
-    make: impl FnOnce() -> Result<ReservedParts, ExecutionError>,
-) -> Result<Resizer, ExecutionError> {
-    let rows = reservation.rows();
-    let overflow = || ExecutionError::AllocationFailed(format!("the charge of a {rows}-record reservation overflows"));
-    let charges = reservation.span.charges(reservation.contract, reservation.records(), rows, committed)
-        .ok_or_else(overflow)?;
-    limits.admit(reservation.largest_allocation(charges.backing), alignment)?;
-    if let Some(table) = charges.table {
-        limits.admit(table.bytes(), seismic_lang::registry::RECORD_TABLE_ENTRY_BYTES)?;
-    }
-    let backing_memory = memory.placement(seismic_topology::Placing::Reserved(reservation.contract));
-    // A table charged with the backing takes the backing's grant; one
-    // placed elsewhere a grant of its own.
-    let (backing_request, mut table_grant) = match charges.table {
-        Some(seismic_topology::TableCharge::Separate { placement, bytes }) =>
-            (charges.backing, Some(reserve(memory.placement(seismic_topology::Placing::Fixed(placement)), bytes)?)),
-        Some(seismic_topology::TableCharge::WithBacking { .. }) | None =>
-            (charges.total().ok_or_else(overflow)?, None),
-    };
-    let mut backing_grant = reserve(backing_memory, backing_request)?;
-    let (storage, backend, table) = make()?;
-    // The table and the backing it addresses share one hazard domain.
-    let access = Arc::new(AccessGroup::default());
-    let table = table.map(|(bytes, storage)| {
-        let grant = table_grant.as_mut().unwrap_or(&mut backing_grant);
-        Allocation::new_in(fresh_allocation_identity(), bytes, grant.take(bytes), storage, Some(access.clone()))
-    });
-    let allocation = Allocation::new_in(fresh_allocation_identity(), committed,
-        backing_grant.take(charges.backing), storage, Some(access))
-        .reserving(reservation, table);
-    Ok(Resizer::new(allocation, backing_memory.clone(), limits, backend))
-}
-
 /// The backend-neutral allocation core: check `bytes` and `alignment`
-/// against `limits`, form the storage with `make`, and charge it to
-/// `reservation`.
-pub(crate) fn allocate_reserved(
+/// against `limits` and form the storage with `make`, which charges its
+/// entry exactly and names the kind it landed in; it lies along that
+/// kind's access path in `memory`, ordered by `access`'s hazard domain
+/// where given.
+pub(crate) fn allocate_in(
     limits: AllocationLimits,
+    memory: &DeviceStores,
     bytes: u64,
     alignment: u64,
-    reservation: &mut MemoryReservation,
-    make: impl FnOnce() -> Result<Box<dyn Storage>, ExecutionError>,
-) -> Result<Arc<Allocation>, ExecutionError> {
-    allocate_reserved_in(limits, bytes, alignment, reservation, None, make)
-}
-
-/// [`allocate_reserved`], ordered by `access`'s hazard domain where given.
-pub(crate) fn allocate_reserved_in(
-    limits: AllocationLimits,
-    bytes: u64,
-    alignment: u64,
-    reservation: &mut MemoryReservation,
     access: Option<Arc<AccessGroup>>,
-    make: impl FnOnce() -> Result<Box<dyn Storage>, ExecutionError>,
+    make: impl FnOnce() -> Result<(u32, Box<dyn Storage>), ExecutionError>,
 ) -> Result<Arc<Allocation>, ExecutionError> {
     limits.admit(bytes, alignment)?;
-    let storage = make()?;
-    Ok(Allocation::new_in(
-        fresh_allocation_identity(),
-        bytes,
-        reservation.take(bytes),
-        storage,
-        access,
-    ))
+    let (kind, storage) = make()?;
+    Ok(Allocation::new_in(fresh_allocation_identity(), bytes, memory.path_of(kind), storage, access))
 }
 
 pub(crate) fn capability_summaries<T: TargetFamily>(device: &DeviceDescription<T>) -> Vec<String> {
@@ -535,419 +394,26 @@ impl<T: TargetFamily, E: NativeExecutor<T>> Storage for ReadOnlyStorage<T, E> {
 /// One physical allocation. Views share it, so access exclusion is allocation-wide.
 pub(crate) struct Allocation {
     identity: u64,
-    /// Backed bytes. Only an installed resize of a reservation changes them,
-    /// under exclusive access.
-    bytes: AtomicU64,
-    /// The address range the backend reserved for an in-place recommit.
-    reservation: Option<ReservedRange>,
-    /// A chunked reservation's record table: one device address per record
-    /// of the range, written by its backing as chunks are formed, in this
-    /// allocation's access group.
-    records: Option<Arc<Allocation>>,
+    bytes: u64,
+    /// Weak self-handle initialized via `Arc::new_cyclic` so any live
+    /// `&Allocation` can yield a non-owning weak dependency or upgrade to a
+    /// strong lease without extra heap allocations or ownership cycles.
+    self_weak: Weak<Self>,
     /// The record tables of the views record ports bind
     /// ([`Allocation::view_table`]), one for each record size and phase,
     /// formed once and held with the storage they address.
     view_tables: Mutex<Vec<ViewTable>>,
-    /// The record tables graph workspaces and pinned views of reserved
-    /// storage formed over this allocation ([`Allocation::hold_table`]),
+    /// The record tables graph workspaces formed over this allocation
+    /// ([`Allocation::hold_table`]),
     /// each part of its storage while it lives: charged and observed with
     /// it.
     tables: Mutex<Vec<Weak<Allocation>>>,
-    /// What the backing is charged: its bytes, or a reservation's backed
-    /// granules.
-    charge: Mutex<MemoryCharge>,
-    /// The end of each live region of a reservation's backed bytes
-    /// ([`Allocation::pin`]): a recommit backs no fewer.
-    pins: Mutex<Vec<u64>>,
+    /// The access path its storage lies along: that of the kind it landed
+    /// in, whose store's ledger entry its backend charged its exact bytes
+    /// to.
+    path: seismic_topology::AccessPathId,
     storage: Box<dyn Storage>,
     access: Arc<AccessGroup>,
-}
-
-/// The right to resize one reserved tensor's committed rows in place
-/// (`Tensor::reserved` hands it out with the tensor). A resize consumes it;
-/// the resize's release, abandonment or refusal returns it, so the tensor's
-/// resizes follow one another. It and each step of a resize are `Send`: a
-/// resize is prepared and released off the thread that submits device work,
-/// which installs a shrink between submissions; a growth installs on any
-/// thread ([`PreparedRecommit::install`]). Once installed the tensor, every
-/// view of it, bound work and sealed graphs stay valid, at the same address
-/// on CUDA and the CPU backend (on Metal and Vulkan, through the record
-/// table its backing keeps as chunks change);
-/// kept rows keep their contents and rows past the old commitment read zero.
-pub struct Resizer {
-    allocation: Arc<Allocation>,
-    /// The device's ledger and single-allocation limit, which a growth is
-    /// admitted and charged against.
-    memory: Arc<Placement>,
-    limits: AllocationLimits,
-    backend: crate::backends::ReservedResizer,
-}
-
-/// A refused resize: why, and the resizer back.
-pub struct RecommitRefusal {
-    pub resizer: Resizer,
-    pub error: crate::api::TensorError,
-}
-
-impl std::fmt::Debug for RecommitRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecommitRefusal").field("error", &self.error).finish()
-    }
-}
-
-impl Resizer {
-    pub(crate) fn new(
-        allocation: Arc<Allocation>,
-        memory: Arc<Placement>,
-        limits: AllocationLimits,
-        backend: crate::backends::ReservedResizer,
-    ) -> Self {
-        Self {
-            allocation,
-            memory,
-            limits,
-            backend,
-        }
-    }
-
-    pub(crate) fn allocation(&self) -> &Arc<Allocation> {
-        &self.allocation
-    }
-
-    /// Prepare backing the tensor's leading `committed` rows in place,
-    /// beside device work that uses it: nothing any view, bound work or the
-    /// host sees changes until [`PreparedRecommit::install`]. A growth is
-    /// admitted and granted here and its memory backed (on Metal, its new
-    /// chunks' buffers formed). Committing no rows, more than the
-    /// reservation spans, beyond the device's single-allocation limit or
-    /// fewer than a live region pins is refused, the tensor as it was.
-    /// Where the backend binds a range whole (Metal), the view's form
-    /// changes as [`Self::admit`] chooses, within the grant.
-    pub fn prepare(self, committed: u64) -> Result<PreparedRecommit, RecommitRefusal> {
-        let Admitted { bytes, backing, grant, form, forming } = match self.admit(committed) {
-            Ok(admitted) => admitted,
-            Err(error) => return Err(RecommitRefusal { resizer: self, error }),
-        };
-        let Self {
-            allocation,
-            memory,
-            limits,
-            backend,
-        } = self;
-        match backend.prepare(bytes, form, forming) {
-            Ok(prepared) => {
-                // Work submitted from here on is committed with what the
-                // prepare formed in the queue's residency set; what was
-                // submitted before is read once no encoding holds a permit.
-                let before = (prepared.rebinding() == seismic_reservation::Rebinding::Beside).then(|| {
-                    let _encodings = allocation.acquire_exclusive();
-                    allocation.last_device_uses()
-                });
-                Ok(PreparedRecommit {
-                    next: Some(Next {
-                        resizer: Parts {
-                            allocation,
-                            memory,
-                            limits,
-                        },
-                        bytes,
-                        backing,
-                        grant,
-                        backend: prepared,
-                        before,
-                    }),
-                })
-            }
-            Err((backend, error)) => Err(RecommitRefusal {
-                resizer: Parts {
-                    allocation,
-                    memory,
-                    limits,
-                }
-                .with(backend),
-                error: error.into(),
-            }),
-        }
-    }
-
-    /// Back the tensor's leading `committed` rows in place at once:
-    /// [`Self::prepare`], its install, then its release.
-    pub fn recommit(self, committed: u64) -> Result<Self, RecommitRefusal> {
-        Ok(self.prepare(committed)?.install()?.release())
-    }
-
-    /// The bytes of `committed` rows, their backing, the grant a resize to
-    /// them needs and the view's form, admitted. The bytes are counted once
-    /// the rows are known to lie within the reservation, whose bytes were
-    /// counted. A growth is granted its new backing. A change between a
-    /// view's forms, where the backend binds a range whole, holds the next
-    /// form's buffers beside the view's from its prepare to its release,
-    /// which its device counts: the lesser form's backing more, granted for
-    /// that window. A growth to every granule takes the whole form only
-    /// where that is granted, and otherwise stays in chunks, which bind
-    /// nothing directly ([`crate::api::Tensor::bindable`]); a shrink from
-    /// the whole form, which needs no grant, forms its kept chunks beside
-    /// it where that is granted, and otherwise in its place at its install
-    /// ([`seismic_reservation::Forming::InPlace`]), which waits for all the
-    /// device work using the tensor ([`PreparedRecommit::install`]).
-    fn admit(&self, committed: u64) -> Result<Admitted, crate::api::TensorError> {
-        let reservation = self
-            .allocation
-            .reservation()
-            .expect("a resizer's allocation is a reservation");
-        let bytes = reservation.committed_bytes(committed)?;
-        let charge = self
-            .allocation
-            .charge
-            .lock()
-            .expect("allocation charge lock poisoned");
-        self.allocation.unpinned(bytes)?;
-        let backing = reservation.backing(bytes)?;
-        let installed = reservation.backing(self.allocation.bytes())?;
-        let growth = backing.saturating_sub(charge.bytes());
-        let beside = backing.min(installed);
-        let admitted = |grant, form, forming| Admitted { bytes, backing, grant, form, forming };
-        if self.backend.whole() {
-            if backing >= installed {
-                return Ok(admitted(None, ReservedForm::Whole, Forming::Beside));
-            }
-            // `reserve` refuses only for capacity.
-            return Ok(match reserve(&self.memory, beside) {
-                Ok(grant) => admitted(Some(grant), ReservedForm::Chunks, Forming::Beside),
-                Err(_) => admitted(None, ReservedForm::Chunks, Forming::InPlace),
-            });
-        }
-        if growth == 0 {
-            return Ok(admitted(None, ReservedForm::Chunks, Forming::Beside));
-        }
-        self.limits.admit_bytes(reservation.largest_allocation(backing))?;
-        if backing > installed && reservation.whole_at(backing)? {
-            if let Ok(grant) = reserve(&self.memory, growth + beside) {
-                return Ok(admitted(Some(grant), ReservedForm::Whole, Forming::Beside));
-            }
-        }
-        Ok(admitted(Some(reserve(&self.memory, growth)?), ReservedForm::Chunks, Forming::Beside))
-    }
-}
-
-/// What [`Resizer::admit`] admits.
-struct Admitted {
-    bytes: u64,
-    backing: u64,
-    /// The growth's grant, and a change of form's beside it for its window.
-    grant: Option<MemoryReservation>,
-    form: ReservedForm,
-    /// Where a change of form forms its next buffers: in place only for a
-    /// shrink from the whole form the grant cannot hold its chunks beside.
-    forming: Forming,
-}
-
-/// The form a reserved tensor's view takes where its backend binds a range
-/// whole (`seismic_metal::ViewForm`); every other backend's view is of one
-/// form, [`Self::Chunks`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReservedForm {
-    /// Its backed granules in their own buffers.
-    Chunks,
-    /// One buffer over every granule of the range.
-    Whole,
-}
-
-/// A resizer's parts but its backend's, which each step of a resize changes.
-struct Parts {
-    allocation: Arc<Allocation>,
-    memory: Arc<Placement>,
-    limits: AllocationLimits,
-}
-
-impl Parts {
-    fn with(self, backend: crate::backends::ReservedResizer) -> Resizer {
-        Resizer::new(self.allocation, self.memory, self.limits, backend)
-    }
-}
-
-/// A resize of a reserved tensor prepared beside device work that uses it
-/// ([`Resizer::prepare`]): its bytes, a growth's grant, and its backend's
-/// prepared commitment. Dropped, it is abandoned, its resizer with it.
-pub struct PreparedRecommit {
-    next: Option<Next>,
-}
-
-struct Next {
-    resizer: Parts,
-    bytes: u64,
-    /// The backing of `bytes`, as admitted.
-    backing: u64,
-    grant: Option<MemoryReservation>,
-    backend: crate::backends::ReservedPrepared,
-    /// Where the prepare formed what the install moves rows device work
-    /// already reaches to (`seismic_reservation::Rebinding::Beside`): the
-    /// device work submitted before, which the install waits for.
-    before: Option<DeviceUses>,
-}
-
-impl PreparedRecommit {
-    /// Publish the resize: device work encoded from now sees the new
-    /// commitment, while work submitted before keeps the old one, whose
-    /// bytes beyond the new stay backed until the returned release. It waits
-    /// for host access and encoding of the tensor, never for device work. A
-    /// growth's grant becomes its charge. A region pinned since the prepare
-    /// refuses a shrink below it, abandoning it. A shrink installs between
-    /// submissions (never between queuing a sequence that binds the tensor
-    /// and submitting it), and the caller guarantees that no device work
-    /// submitted afterwards touches rows it released. A growth installs on
-    /// any thread, beside submission: its prepare formed everything device
-    /// work reaches its new rows through (CUDA's mapped granules, the CPU
-    /// backend's pages, Metal's chunks wired into the queue's residency set,
-    /// Vulkan's chunks with their record table entries), and its install
-    /// only publishes the length (on Metal it also appends the formed chunks
-    /// to the view). Its new rows are the backing's for device work
-    /// submitted after the install: an encoding holds its permit until its
-    /// work is committed and recorded as a use, and the install waits for
-    /// every permit, so work submitted before it is among the uses its
-    /// release waits for. On Metal a command buffer takes the queue's residency sets
-    /// as they are when it commits, and whether a set's later commit reaches
-    /// one already committed Metal does not state. Every resize's release
-    /// returns once the device work submitted before its install completes,
-    /// so a holder that hands a growth's new rows to device work only after
-    /// its release (`magnitude_executor`'s growth joins) lets no earlier
-    /// work reach them, on any backend. A resize that moves rows device work
-    /// already reaches (Metal's change between its chunks and one buffer
-    /// over a whole range) first waits, before taking the tensor, for the
-    /// device work submitted before its prepare, which may not reach where
-    /// they move; one that forms them in place of the view's
-    /// ([`Forming::InPlace`]) waits, holding the tensor, for all the device
-    /// work using it. At a boundary between flights there is none; a resize
-    /// within a flight (a cut of a running chain) stalls there until the
-    /// running work ends, which is taken only because it happens only where
-    /// the grant refused the chunks beside the view.
-    pub fn install(mut self) -> Result<RecommitRelease, RecommitRefusal> {
-        let next = self.next.take().expect("a resize installs once");
-        if let Some(before) = &next.before {
-            before.retire();
-        }
-        let allocation = next.resizer.allocation.clone();
-        let exclusive = allocation.acquire_exclusive();
-        if next.backend.rebinding() == seismic_reservation::Rebinding::InPlace {
-            allocation.last_device_uses().retire();
-        }
-        let mut charge = allocation
-            .charge
-            .lock()
-            .expect("allocation charge lock poisoned");
-        if let Err(error) = allocation.unpinned(next.bytes) {
-            drop((charge, exclusive));
-            return Err(RecommitRefusal {
-                resizer: next.resizer.with(next.backend.abandon()),
-                error,
-            });
-        }
-        let backend = next.backend.install();
-        let backing = next.backing;
-        let mut beside = next.grant;
-        if let Some(grant) = beside.as_mut() {
-            let growth = backing.saturating_sub(charge.bytes());
-            grant.extend(&mut charge, growth);
-        }
-        allocation.bytes.store(next.bytes, Ordering::Release);
-        let submitted = allocation.last_device_uses();
-        drop((charge, exclusive));
-        Ok(RecommitRelease {
-            released: Some(Released {
-                resizer: next.resizer,
-                backing,
-                submitted,
-                backend,
-                beside,
-            }),
-        })
-    }
-
-    /// Abandon the resize: the backend releases what it backed and the grant
-    /// returns. It returns the resizer.
-    pub fn abandon(mut self) -> Resizer {
-        let next = self.next.take().expect("a resize is abandoned once");
-        next.resizer.with(next.backend.abandon())
-    }
-}
-
-impl Drop for PreparedRecommit {
-    fn drop(&mut self) {
-        if let Some(next) = self.next.take() {
-            drop(next.backend.abandon());
-        }
-    }
-}
-
-/// An installed resize's release ([`PreparedRecommit::install`]): what the
-/// reservation backs beyond its commitment. Dropped, it is released, its
-/// resizer with it.
-pub struct RecommitRelease {
-    released: Option<Released>,
-}
-
-struct Released {
-    resizer: Parts,
-    /// What the commitment's backing is charged.
-    backing: u64,
-    /// The last device work of each queue submitted before the install,
-    /// which may still use what the release frees.
-    submitted: DeviceUses,
-    backend: crate::backends::ReservedPending,
-    /// What a change of form's buffers held beside the view's are granted,
-    /// until the release drops the ones it retired.
-    beside: Option<MemoryReservation>,
-}
-
-impl RecommitRelease {
-    /// Once the device work submitted before the install completes, free
-    /// what the reservation backs beyond the tensor's rows; its charge
-    /// follows. It returns the resizer.
-    pub fn release(mut self) -> Resizer {
-        Self::unback(self.released.take().expect("a resize is released once"))
-    }
-
-    fn unback(released: Released) -> Resizer {
-        released.submitted.retire();
-        let backend = released.backend.release();
-        let mut charge = released
-            .resizer
-            .allocation
-            .charge
-            .lock()
-            .expect("allocation charge lock poisoned");
-        if charge.bytes() > released.backing {
-            charge.shrink(released.backing);
-        }
-        drop((charge, released.beside));
-        released.resizer.with(backend)
-    }
-}
-
-impl Drop for RecommitRelease {
-    fn drop(&mut self) {
-        if let Some(released) = self.released.take() {
-            drop(Self::unback(released));
-        }
-    }
-}
-
-/// A region's hold on its reservation's backed bytes up to `end`, released
-/// when the last view of the region drops.
-pub(crate) struct RegionPin {
-    allocation: Arc<Allocation>,
-    end: u64,
-}
-
-impl Drop for RegionPin {
-    fn drop(&mut self) {
-        let mut pins = self.allocation.pins();
-        let index = pins
-            .iter()
-            .position(|&end| end == self.end)
-            .expect("a live pin is listed");
-        pins.swap_remove(index);
-    }
 }
 
 /// The record table of an allocation's `records` `record`-byte records from
@@ -959,94 +425,335 @@ struct ViewTable {
     table: Arc<Allocation>,
 }
 
-/// An allocation's reserved address range: `bytes` of address space of
-/// `record`-byte records, backed over a leading prefix as its device
-/// reserves (`span`, of its records), in `kind` storage: device storage, or
-/// host storage the host addresses in place.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReservedRange {
-    pub(crate) bytes: u64,
-    pub(crate) record: std::num::NonZeroU64,
-    /// The largest view its records carry beside their own
-    /// (`seismic_topology::ReservedRecords`).
-    pub(crate) carries: Option<std::num::NonZeroU64>,
-    pub(crate) span: seismic_topology::Reservation,
-    pub(crate) contract: seismic_topology::ReservedContract,
-}
-
-impl ReservedRange {
-    /// The range of `rows` records of `records` under `contract`, reserved
-    /// as `span` says (its device's reservation, as discovery reports it),
-    /// on a device whose largest native allocation is `max_allocation`: a
-    /// range past it is never bound as one buffer
-    /// (`seismic_topology::Reservation::binds_whole`).
-    pub(crate) fn new(
-        contract: seismic_topology::ReservedContract,
-        span: seismic_topology::Reservation,
-        records: seismic_topology::ReservedRecords,
-        rows: u64,
-        max_allocation: u64,
-    ) -> Self {
-        let bytes = records.record.get() * rows;
-        let mut span = span.of_records(records);
-        let whole = span.binds_whole(bytes, max_allocation);
-        if let Some(chunks) = span.chunks.as_mut() {
-            chunks.whole = whole;
-        }
-        Self {
-            bytes,
-            record: records.record,
-            carries: records.carries,
-            span,
-            contract,
-        }
-    }
-
-    /// What its records are.
-    pub(crate) fn records(&self) -> seismic_topology::ReservedRecords {
-        seismic_topology::ReservedRecords { record: self.record, carries: self.carries }
-    }
-
-    /// The records the range spans.
-    fn rows(&self) -> u64 {
-        self.bytes / self.record
-    }
-
-    /// The bytes of `committed` leading records, admitted: a reserved
-    /// tensor commits at least one record and at most the range's.
-    pub(crate) fn committed_bytes(&self, committed: u64) -> Result<u64, crate::api::TensorError> {
-        let rows = self.rows();
-        if committed == 0 || committed > rows {
-            return Err(crate::api::TensorError::Uncommittable { committed, rows });
-        }
-        Ok(self.record.get() * committed)
-    }
-
-    /// What backing `bytes` of the range holds, and is charged; refused
-    /// past the bytes a `u64` counts.
-    fn backing(&self, bytes: u64) -> Result<u64, ExecutionError> {
-        self.span.backing(bytes).ok_or_else(|| {
-            ExecutionError::AllocationFailed(format!("the backing of {bytes} reserved bytes overflows"))
-        })
-    }
-
-    /// The largest single native allocation of the range's `backing`.
-    fn largest_allocation(&self, backing: u64) -> u64 {
-        self.span.largest_allocation(backing)
-    }
-
-    /// Whether `backing` may be one buffer over the range: its backend binds
-    /// the range whole (`ReservationChunks::whole`, within the device's
-    /// largest allocation) and it backs every granule.
-    fn whole_at(&self, backing: u64) -> Result<bool, ExecutionError> {
-        Ok(self.span.chunks.is_some_and(|chunks| chunks.whole) && backing == self.backing(self.bytes)?)
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct AccessGroup {
     state: Mutex<AllocationAccess>,
     changed: Condvar,
+}
+
+/// Per-`CompiledWholeStep` hazard tracker attached to every non-read-only
+/// allocation bound into that compiled step. Replaces O(N_allocs) per-step
+/// mutex/fence walks in `CompiledWholeStep::launch` with O(1) acquire/record
+/// while isolating `IssuedUnfenced` quarantine strictly to the affected
+/// compiled step's allocations (failing fast on both host access and cross-queue
+/// `Fill` ordering without hanging unrelated compiled steps).
+#[derive(Default)]
+pub(crate) struct WholeStepTracker {
+    state: Mutex<WholeStepHazardState>,
+    changed: Condvar,
+    fill_epoch: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct WholeStepHazardState {
+    encoding: u64,
+    host_readers: u64,
+    host_writers: u64,
+    fences: QueueFences,
+    /// Terminal fault recorded on `IssuedUnfenced`: refuses subsequent launches,
+    /// conflicting host access, and conflicting cross-queue `Fill` ordering
+    /// without leaving `encoding` permanently nonzero.
+    quarantined: Option<ExecutionError>,
+}
+
+pub(crate) struct WholeStepLaunchPermit {
+    tracker: Arc<WholeStepTracker>,
+    armed: bool,
+}
+
+/// Global monotonic counter bumped whenever any [`WholeStepTracker`] enters
+/// terminal unfenced quarantine, allowing steady-state `CompiledWholeStep`
+/// launches to skip scanning `access` for cross-tracker faults in O(1) while
+/// immediately detecting shared-binding faults across graphs.
+static GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+impl WholeStepLaunchPermit {
+    pub(crate) fn finish_ok(
+        mut self,
+        completion: Arc<dyn DeviceCompletion>,
+        has_writes: bool,
+    ) {
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .expect("whole-step hazard lock poisoned");
+        if has_writes {
+            state.fences.last_write = Some(completion.clone());
+        }
+        state.fences.last_use = Some(completion);
+        state.encoding = state
+            .encoding
+            .checked_sub(1)
+            .expect("whole-step encoding count underflowed");
+        if state.encoding == 0 {
+            self.tracker.changed.notify_all();
+        }
+        self.armed = false;
+    }
+
+    /// Permanently quarantine this whole-step tracker on `IssuedUnfenced` so
+    /// conflicting host access and cross-queue `Fill` ordering on affected
+    /// allocations fail fast with `error` instead of hanging or racing
+    /// unquiesced GPU work, while releasing `encoding` and waking waiters.
+    pub(crate) fn quarantine_unfenced(mut self, error: ExecutionError) {
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .expect("whole-step hazard lock poisoned");
+        if state.quarantined.is_none() {
+            state.quarantined = Some(error);
+            GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.fetch_add(1, Ordering::Release);
+        }
+        state.encoding = state
+            .encoding
+            .checked_sub(1)
+            .expect("whole-step encoding count underflowed");
+        self.tracker.changed.notify_all();
+        drop(state);
+        // Retain the tracker permanently so Weak<WholeStepTracker> entries on
+        // affected allocations always observe the terminal fault state.
+        std::mem::forget(Arc::clone(&self.tracker));
+        self.armed = false;
+    }
+}
+
+impl Drop for WholeStepLaunchPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .tracker
+                .state
+                .lock()
+                .expect("whole-step hazard lock poisoned");
+            state.encoding = state
+                .encoding
+                .checked_sub(1)
+                .expect("whole-step encoding count underflowed");
+            if state.encoding == 0 {
+                self.tracker.changed.notify_all();
+            }
+        }
+    }
+}
+
+struct WholeStepHostGuard {
+    tracker: Arc<WholeStepTracker>,
+    write: bool,
+}
+
+impl Drop for WholeStepHostGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .expect("whole-step hazard lock poisoned");
+        let count = if self.write {
+            &mut state.host_writers
+        } else {
+            &mut state.host_readers
+        };
+        *count = count
+            .checked_sub(1)
+            .expect("whole-step host permit count underflowed");
+        self.tracker.changed.notify_all();
+    }
+}
+
+impl WholeStepTracker {
+    pub(crate) fn global_quarantine_epoch() -> u64 {
+        GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.load(Ordering::Acquire)
+    }
+
+    /// Re-verify under submission order (`native.order`) that this tracker has
+    /// not entered terminal unfenced quarantine since the caller obtained its
+    /// launch permit.
+    pub(crate) fn check_not_quarantined(&self) -> Result<(), ExecutionError> {
+        let state = self.state.lock().expect("whole-step hazard lock poisoned");
+        if let Some(err) = &state.quarantined {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    fn check_quarantine(&self, write: bool, ws_written: bool) -> Result<(), ExecutionError> {
+        if write || ws_written {
+            let state = self.state.lock().expect("whole-step hazard lock poisoned");
+            if let Some(err) = &state.quarantined {
+                return Err(err.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bump_fill_epoch(&self) {
+        self.fill_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn fill_epoch(&self) -> u64 {
+        self.fill_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn acquire_for_launch(
+        self: &Arc<Self>,
+        has_writes: bool,
+    ) -> Result<WholeStepLaunchPermit, ExecutionError> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        loop {
+            if let Some(err) = &state.quarantined {
+                return Err(err.clone());
+            }
+            if state.host_writers == 0 && (!has_writes || state.host_readers == 0) {
+                break;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .expect("whole-step hazard lock poisoned while waiting");
+        }
+        state.encoding = state
+            .encoding
+            .checked_add(1)
+            .expect("whole-step encoding count overflowed");
+        Ok(WholeStepLaunchPermit {
+            tracker: Arc::clone(self),
+            armed: true,
+        })
+    }
+
+    fn acquire_host(
+        self: &Arc<Self>,
+        write: bool,
+        ws_written: bool,
+    ) -> Result<WholeStepHostGuard, ExecutionError> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        loop {
+            if write || ws_written {
+                if let Some(err) = &state.quarantined {
+                    return Err(err.clone());
+                }
+            }
+            if state.encoding != 0 {
+                state = self
+                    .changed
+                    .wait(state)
+                    .expect("whole-step hazard lock poisoned while waiting");
+                continue;
+            }
+            state.fences.prune();
+            let fence = if write {
+                state.fences.last_use.clone()
+            } else if ws_written {
+                state.fences.last_write.clone()
+            } else {
+                None
+            };
+            if let Some(fence) = fence {
+                drop(state);
+                match write {
+                    true => fence.retire(),
+                    false => fence.ended()?,
+                }
+                state = self.state.lock().expect("whole-step hazard lock poisoned");
+                continue;
+            }
+            let count = if write {
+                &mut state.host_writers
+            } else {
+                &mut state.host_readers
+            };
+            *count = count
+                .checked_add(1)
+                .expect("whole-step host permit count overflowed");
+            return Ok(WholeStepHostGuard {
+                tracker: Arc::clone(self),
+                write,
+            });
+        }
+    }
+
+    fn try_acquire_host(
+        self: &Arc<Self>,
+        write: bool,
+        ws_written: bool,
+    ) -> Option<WholeStepHostGuard> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        if (write || ws_written) && state.quarantined.is_some() {
+            return None;
+        }
+        if state.encoding != 0 {
+            return None;
+        }
+        state.fences.prune();
+        let conflict = if write {
+            state.fences.last_use.is_some()
+        } else if ws_written {
+            state.fences.last_write.is_some()
+        } else {
+            false
+        };
+        if conflict {
+            return None;
+        }
+        let count = if write {
+            &mut state.host_writers
+        } else {
+            &mut state.host_readers
+        };
+        *count = count
+            .checked_add(1)
+            .expect("whole-step host permit count overflowed");
+        Some(WholeStepHostGuard {
+            tracker: Arc::clone(self),
+            write,
+        })
+    }
+
+    fn queue_order_into(
+        &self,
+        write: bool,
+        ws_written: bool,
+        out: &mut Vec<Arc<dyn DeviceCompletion>>,
+    ) -> Result<(), ExecutionError> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        if write || ws_written {
+            if let Some(err) = &state.quarantined {
+                return Err(err.clone());
+            }
+        }
+        state.fences.prune();
+        let fence = if write {
+            state.fences.last_use.as_ref()
+        } else if ws_written {
+            state.fences.last_write.as_ref()
+        } else {
+            None
+        };
+        if let Some(fence) = fence {
+            let _ = fence.completed()?;
+            if !out.iter().any(|known| Arc::ptr_eq(known, fence)) {
+                out.push(Arc::clone(fence));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_quarantined(&self) -> bool {
+        self.state
+            .lock()
+            .expect("whole-step hazard lock poisoned")
+            .quarantined
+            .is_some()
+    }
+
+    fn last_use(&self) -> Option<Arc<dyn DeviceCompletion>> {
+        let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
+        state.fences.prune();
+        state.fences.last_use.clone()
+    }
 }
 
 /// A queue of one device on which work can use an allocation. Each runs
@@ -1058,19 +765,11 @@ pub(crate) struct AccessGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceQueue {
     Native(NativeQueue),
-    /// Host-to-device copies (`native::transfer`).
-    Transfer,
-}
-
-impl DeviceQueue {
-    const COUNT: usize = NativeQueue::ALL.len() + 1;
-
-    fn ordinal(self) -> usize {
-        match self {
-            Self::Native(queue) => queue as usize,
-            Self::Transfer => NativeQueue::ALL.len(),
-        }
-    }
+    /// Host-to-device copies (`native::transfer`), keyed by the producer
+    /// `TransferInner`'s unique queue ID so multiple independent transfer
+    /// streams (e.g. `Copies` and M7 decode demand DMA) never overwrite each
+    /// other's fences on a shared allocation.
+    Transfer(u64),
 }
 
 /// The newest submitted work of one queue that uses an allocation, until
@@ -1102,19 +801,24 @@ impl QueueFences {
 /// The newest work of each queue still using an allocation: every device
 /// use ends once these have.
 #[derive(Default)]
-pub(crate) struct DeviceUses([Option<Arc<dyn DeviceCompletion>>; DeviceQueue::COUNT]);
+pub(crate) struct DeviceUses(Vec<Arc<dyn DeviceCompletion>>);
 
 impl DeviceUses {
     /// Block until every use ends, to release what they use
     /// ([`DeviceCompletion::retire`]).
     pub(crate) fn retire(&self) {
-        for fence in self.0.iter().flatten() {
+        for fence in &self.0 {
             fence.retire();
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+        self.0.is_empty()
+    }
+
+    /// Whether every use has ended (completed or faulted). Never waits.
+    pub(crate) fn ended(&self) -> bool {
+        self.0.iter().all(|fence| !matches!(fence.completed(), Ok(false)))
     }
 }
 
@@ -1143,17 +847,25 @@ impl Holders {
 /// work; device encodings exclude conflicting host access but not each
 /// other, each queue ordering its own work, native queues ordering against
 /// each other by their fences and the caller ordering transfers
-/// ([`Allocation::acquire_for_device`]). A resize's
-/// install excludes every holder ([`Allocation::acquire_exclusive`]).
+/// ([`Allocation::acquire_for_device`]).
 #[derive(Default)]
 struct AllocationAccess {
     host: Holders,
     device: Holders,
-    /// Per [`DeviceQueue`], by its ordinal.
-    queues: [QueueFences; DeviceQueue::COUNT],
+    /// Per [`NativeQueue`], by its discriminant.
+    native: [QueueFences; NativeQueue::ALL.len()],
+    /// Per independent transfer producer queue ID (`DeviceQueue::Transfer(id)`),
+    /// pruned once both `last_use` and `last_write` complete.
+    transfers: Vec<(u64, QueueFences)>,
     /// Whether the protocol of the work that uses it orders its accesses
     /// across device queues ([`Allocation::order_by_protocol`]).
     protocol: bool,
+    /// Per-`CompiledWholeStep` hazard trackers attached when this allocation is
+    /// bound into compiled whole-steps, paired with whether that whole-step
+    /// writes this allocation. Kept sorted by `Weak::as_ptr` for deadlock-free
+    /// multi-tracker host acquisition and pruned automatically as compiled steps
+    /// and their submissions drop (quarantined trackers remain alive forever).
+    whole_steps: Vec<(Weak<WholeStepTracker>, bool)>,
 }
 
 impl AllocationAccess {
@@ -1165,51 +877,90 @@ impl AllocationAccess {
     }
 
     fn queue(&mut self, queue: DeviceQueue) -> &mut QueueFences {
-        &mut self.queues[queue.ordinal()]
+        match queue {
+            DeviceQueue::Native(native) => &mut self.native[native as usize],
+            DeviceQueue::Transfer(id) => {
+                if let Some(pos) = self.transfers.iter().position(|(qid, _)| *qid == id) {
+                    &mut self.transfers[pos].1
+                } else {
+                    self.transfers.push((id, QueueFences::default()));
+                    &mut self.transfers.last_mut().expect("just pushed").1
+                }
+            }
+        }
     }
 
     fn prune(&mut self) {
-        self.queues.iter_mut().for_each(QueueFences::prune);
+        self.native.iter_mut().for_each(QueueFences::prune);
+        self.transfers.retain_mut(|(_, fences)| {
+            fences.prune();
+            fences.last_use.is_some() || fences.last_write.is_some()
+        });
+        self.whole_steps.retain(|(w, _)| w.strong_count() > 0);
+    }
+
+    fn live_whole_steps(&mut self) -> Vec<(Arc<WholeStepTracker>, bool)> {
+        let mut live = Vec::with_capacity(self.whole_steps.len());
+        self.whole_steps.retain(|(w, written)| {
+            if let Some(tracker) = w.upgrade() {
+                live.push((tracker, *written));
+                true
+            } else {
+                false
+            }
+        });
+        live
     }
 
     /// A device fence host access of the given kind must wait for: a host
     /// write waits for every device use to end, a host read for device
-    /// writes to complete, of every queue.
+    /// writes to complete, of every queue (native and transfer).
     fn conflicting_device(&mut self, write: bool) -> Option<Arc<dyn DeviceCompletion>> {
         self.prune();
-        self.queues.iter().find_map(|fences| match write {
-            true => fences.last_use.clone(),
-            false => fences.last_write.clone(),
-        })
+        self.native
+            .iter()
+            .chain(self.transfers.iter().map(|(_, fences)| fences))
+            .find_map(|fences| match write {
+                true => fences.last_use.clone(),
+                false => fences.last_write.clone(),
+            })
     }
 
-    /// The newest use of each queue.
+    /// The newest use of each active queue (native and transfer).
     fn uses(&mut self) -> DeviceUses {
         self.prune();
-        DeviceUses(std::array::from_fn(|queue| self.queues[queue].last_use.clone()))
+        let mut uses: Vec<Arc<dyn DeviceCompletion>> = self
+            .native
+            .iter()
+            .chain(self.transfers.iter().map(|(_, fences)| fences))
+            .filter_map(|fences| fences.last_use.clone())
+            .collect();
+        if !self.whole_steps.is_empty() {
+            for (tracker, _) in self.live_whole_steps() {
+                if let Some(ws_use) = tracker.last_use() {
+                    if !uses.iter().any(|known| Arc::ptr_eq(known, &ws_use)) {
+                        uses.push(ws_use);
+                    }
+                }
+            }
+        }
+        DeviceUses(uses)
     }
 }
 
 impl Allocation {
-    /// The bytes the allocation's own storage, one of `memory`'s executor,
-    /// charges along each of its access paths, in the order its bytes lie
-    /// on them: what a view's byte range is attributed from.
-    pub(crate) fn storage_path_charges(
-        &self,
-        memory: &DeviceLedgers,
-    ) -> Vec<(seismic_topology::AccessPathId, u64)> {
-        memory.path_charges(&self.charge.lock().expect("allocation charge lock poisoned"))
+    /// The bytes the allocation's own storage lies in along its access
+    /// path: what a view's byte range is attributed from.
+    pub(crate) fn storage_path_charges(&self) -> Vec<(seismic_topology::AccessPathId, u64)> {
+        vec![(self.path, self.bytes)]
     }
 
-    /// The bytes the allocation charges along each of its access paths: its
+    /// The bytes the allocation holds along each of its access paths: its
     /// storage's ([`Self::storage_path_charges`]) and its record tables',
     /// part of its storage, held and released with it.
-    pub(crate) fn path_charges(
-        &self,
-        memory: &DeviceLedgers,
-    ) -> Vec<(seismic_topology::AccessPathId, u64)> {
-        let mut charges = self.storage_path_charges(memory);
-        for (path, bytes) in self.record_tables().iter().flat_map(|table| table.path_charges(memory)) {
+    pub(crate) fn path_charges(&self) -> Vec<(seismic_topology::AccessPathId, u64)> {
+        let mut charges = self.storage_path_charges();
+        for (path, bytes) in self.record_tables().iter().flat_map(|table| table.path_charges()) {
             match charges.iter_mut().find(|(charged, _)| *charged == path) {
                 Some((_, charged)) => {
                     *charged = charged
@@ -1222,115 +973,61 @@ impl Allocation {
         charges
     }
     #[cfg(test)]
-    fn new(
-        identity: u64,
-        bytes: u64,
-        charge: MemoryCharge,
-        storage: Box<dyn Storage>,
-    ) -> Arc<Self> {
-        Self::new_in(identity, bytes, charge, storage, None)
+    fn new(identity: u64, bytes: u64, storage: Box<dyn Storage>) -> Arc<Self> {
+        let path = seismic_topology::fixtures::recorded::rtx3090().access_paths()[0].id();
+        Self::new_in(identity, bytes, path, storage, None)
     }
 
     /// A fresh allocation in `access`'s hazard domain, or one of its own:
     /// the domain is fixed at construction, before anything can use it.
-    fn new_in(
+    pub(crate) fn new_in(
         identity: u64,
         bytes: u64,
-        charge: MemoryCharge,
+        path: seismic_topology::AccessPathId,
         storage: Box<dyn Storage>,
         access: Option<Arc<AccessGroup>>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
             identity,
-            bytes: AtomicU64::new(bytes),
-            reservation: None,
-            records: None,
+            bytes,
+            self_weak: self_weak.clone(),
             view_tables: Mutex::new(Vec::new()),
             tables: Mutex::new(Vec::new()),
-            charge: Mutex::new(charge),
+            path,
             storage,
             access: access.unwrap_or_default(),
-            pins: Mutex::new(Vec::new()),
         })
     }
 
-    /// This fresh allocation as the backed prefix of `reservation`, with its
-    /// record table where its storage is chunked.
-    fn reserving(
-        mut self: Arc<Self>,
-        reservation: ReservedRange,
-        records: Option<Arc<Allocation>>,
-    ) -> Arc<Self> {
-        debug_assert!(records.as_ref().is_none_or(|table| table.shares_access_with(&self)));
-        let fresh = Arc::get_mut(&mut self).expect("a fresh allocation is unshared");
-        fresh.reservation = Some(reservation);
-        fresh.records = records;
-        self
-    }
-
-    /// A chunked reservation's record table ([`Allocation::records`]).
-    pub(crate) fn record_table(&self) -> Option<&Arc<Allocation>> {
-        self.records.as_ref()
-    }
     pub(crate) fn identity(&self) -> u64 {
         self.identity
     }
-    /// Backed bytes; a reservation's change only under exclusive access.
     pub(crate) fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Acquire)
+        self.bytes
     }
-    /// Pin a reservation's backed bytes up to `end` while the pin lives;
-    /// `None` when `end` reaches past them. The charge lock orders it with
-    /// recommits.
-    pub(crate) fn pin(self: &Arc<Self>, end: u64) -> Option<RegionPin> {
-        let _charge = self.charge.lock().expect("allocation charge lock poisoned");
-        (end <= self.bytes()).then(|| {
-            self.pins().push(end);
-            RegionPin {
-                allocation: self.clone(),
-                end,
-            }
-        })
+    /// Non-owning weak reference to this allocation, used by cached graph
+    /// bindings to detect retirement without pinning storage.
+    pub(crate) fn weak(&self) -> Weak<Self> {
+        self.self_weak.clone()
     }
-    fn pins(&self) -> std::sync::MutexGuard<'_, Vec<u64>> {
-        self.pins.lock().expect("allocation pins lock poisoned")
+    /// Strong `Arc<Allocation>` handle for a live `&Allocation`, used to
+    /// acquire completion-owned replay leases before matching or issuing work.
+    pub(crate) fn strong_arc(&self) -> Arc<Self> {
+        self.self_weak
+            .upgrade()
+            .expect("a live &Allocation always has a strong owner")
     }
-    /// Refuse backing fewer than `bytes` than a live region pins. The caller
-    /// holds the charge lock, which orders it with pinning.
-    fn unpinned(&self, bytes: u64) -> Result<(), crate::api::TensorError> {
-        match self.pins().iter().max() {
-            Some(&pinned) if bytes < pinned => Err(crate::api::TensorError::Region(
-                crate::api::RegionError::Pinned { pinned, bytes },
-            )),
-            _ => Ok(()),
-        }
-    }
-    pub(crate) fn reservation(&self) -> Option<ReservedRange> {
-        self.reservation
-    }
-    /// Bytes a view of the allocation may span: a reservation's address
-    /// range, otherwise the backed bytes.
-    pub(crate) fn span(&self) -> u64 {
-        self.reservation
-            .map_or_else(|| self.bytes(), |reservation| reservation.bytes)
-    }
-    /// What the allocation is charged, its record tables included: part of
+    /// The bytes the allocation holds, its record tables included: part of
     /// its storage, held and released with it.
     pub(crate) fn charged_bytes(&self) -> u64 {
-        let storage = self
-            .charge
-            .lock()
-            .expect("allocation charge lock poisoned")
-            .bytes();
         self.record_tables()
             .iter()
-            .try_fold(storage, |charged, table| charged.checked_add(table.charged_bytes()))
+            .try_fold(self.bytes, |charged, table| charged.checked_add(table.charged_bytes()))
             .expect("an allocation's charges sum within u64")
     }
 
-    /// Hold `table`, a record table a graph workspace or a pinned view of
-    /// reserved storage formed over this allocation's records, as part of
-    /// its storage while the table lives.
+    /// Hold `table`, a record table a graph workspace formed over this
+    /// allocation's records, as part of its storage while the table lives.
     pub(crate) fn hold_table(&self, table: &Arc<Allocation>) {
         let mut tables = self.tables.lock().expect("allocation tables lock poisoned");
         tables.retain(|held| held.strong_count() > 0);
@@ -1343,11 +1040,12 @@ impl Allocation {
     /// records' addresses in turn. That is the table of records of their
     /// size and phase (`offset % record`), entry `i` record `i`'s; a single
     /// record is also found in any held table with an entry at its address.
-    /// Formed by `form` (given the phase and the records from it) where
-    /// none is held, then held with the storage. So the tables a storage
+    /// Formed through `charges`, those its binder names for it, by `form`
+    /// (given the phase, the records from it and those charges) where none
+    /// is held, then held with the storage. So the tables a storage
     /// holds are those of the record sizes and phases its views are bound
     /// at, and a storage whose first table is of its finest records (a
-    /// streamed table's slots, held from its first by `hold_records`) holds
+    /// streamed table's slots, formed with them: `Tensor::zeros_recorded`) holds
     /// no other for single records at their boundaries. A view formed per
     /// run (a landed read's rows) allocates nothing, and no table outlives
     /// its storage's use: a table a run's view alone held would be freed
@@ -1358,7 +1056,8 @@ impl Allocation {
         record: u64,
         offset: u64,
         count: u64,
-        form: impl FnOnce(u64, u64) -> Result<Arc<Allocation>, E>,
+        charges: &crate::memory::Charges,
+        form: impl FnOnce(u64, u64, &crate::memory::Charges) -> Result<Arc<Allocation>, E>,
     ) -> Result<(Arc<Allocation>, u64), E> {
         let entry = |held: &ViewTable| {
             seismic_lang::registry::record_table_entry((offset - held.phase) / held.record)
@@ -1384,23 +1083,21 @@ impl Allocation {
             record,
             phase,
             records,
-            table: form(phase, records)?,
+            table: form(phase, records, charges)?,
         };
         let found = (held.table.clone(), entry(&held));
         tables.push(held);
         Ok(found)
     }
 
-    /// The record tables over this allocation's records that live: a
-    /// chunked reservation's own, its views', and those graph workspaces
-    /// and pinned views of reserved storage formed.
+    /// The record tables over this allocation's records that live: its
+    /// views' and those graph workspaces formed.
     fn record_tables(&self) -> Vec<Arc<Allocation>> {
         let views = self.view_tables.lock().expect("allocation view tables lock poisoned");
         let tables = self.tables.lock().expect("allocation tables lock poisoned");
-        self.records
+        views
             .iter()
-            .cloned()
-            .chain(views.iter().map(|held| held.table.clone()))
+            .map(|held| held.table.clone())
             .chain(tables.iter().filter_map(Weak::upgrade))
             .collect()
     }
@@ -1419,18 +1116,75 @@ impl Allocation {
         Arc::ptr_eq(self.access_group(), other.access_group())
     }
 
+    /// Attach this allocation's access group to `tracker` once at
+    /// `compile_whole_step` time so steady-state `CompiledWholeStep::launch`
+    /// can track hazards in O(1) while isolating `IssuedUnfenced` quarantine
+    /// strictly to the affected compiled step. Waits for any active host
+    /// permits so no live host permit lacks a `WholeStepHostGuard`.
+    pub(crate) fn attach_whole_step(&self, tracker: &Arc<WholeStepTracker>, write: bool) {
+        let group = self.access_group();
+        let mut state = group
+            .state
+            .lock()
+            .expect("tensor allocation access lock poisoned");
+        while state.host.any() {
+            state = group
+                .changed
+                .wait(state)
+                .expect("tensor allocation access lock poisoned while waiting");
+        }
+        state.whole_steps.retain(|(w, _)| w.strong_count() > 0);
+        let target_ptr = Arc::as_ptr(tracker) as usize;
+        match state
+            .whole_steps
+            .binary_search_by_key(&target_ptr, |(w, _)| Weak::as_ptr(w) as usize)
+        {
+            Ok(idx) => {
+                state.whole_steps[idx].1 |= write;
+            }
+            Err(idx) => {
+                state.whole_steps.insert(idx, (Arc::downgrade(tracker), write));
+            }
+        }
+    }
+
     /// Host access: waits for conflicting host permits and for submitted
     /// device work that conflicts with the access (a host read waits for
     /// device writes; a host write waits for every device use). A read
     /// after a device write that faulted reports its fault.
     pub(crate) fn acquire(self: &Arc<Self>, write: bool) -> Result<AllocationPermit, ExecutionError> {
         let group = self.access_group();
+        let mut ws_guards: Vec<(Arc<WholeStepTracker>, WholeStepHostGuard, bool)> = Vec::new();
         let mut state = group
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
         loop {
+            let live_ws = if !state.whole_steps.is_empty() {
+                state.live_whole_steps()
+            } else {
+                Vec::new()
+            };
+            let ws_matches = ws_guards.len() == live_ws.len()
+                && ws_guards
+                    .iter()
+                    .zip(&live_ws)
+                    .all(|((g_t, _, g_w), (t, w))| Arc::ptr_eq(g_t, t) && *g_w == *w);
+            if !ws_matches {
+                drop(state);
+                ws_guards.clear();
+                for (tracker, ws_written) in live_ws {
+                    let guard = tracker.acquire_host(write, ws_written)?;
+                    ws_guards.push((tracker, guard, ws_written));
+                }
+                state = group
+                    .state
+                    .lock()
+                    .expect("tensor allocation access lock poisoned");
+                continue;
+            }
             if state.host.conflict(write) || state.device.conflict(write) {
+                ws_guards.clear();
                 state = group
                     .changed
                     .wait(state)
@@ -1441,6 +1195,7 @@ impl Allocation {
                 break;
             };
             drop(state);
+            ws_guards.clear();
             match write {
                 true => fence.retire(),
                 false => fence.ended()?,
@@ -1450,7 +1205,8 @@ impl Allocation {
                 .lock()
                 .expect("tensor allocation access lock poisoned");
         }
-        Ok(self.grant(state, Holder::Host, write))
+        let guards: Vec<WholeStepHostGuard> = ws_guards.into_iter().map(|(_, g, _)| g).collect();
+        Ok(self.grant(state, Holder::Host, write, guards))
     }
 
     /// Access by device work being encoded for one queue. It excludes host
@@ -1476,25 +1232,7 @@ impl Allocation {
                 .wait(state)
                 .expect("tensor allocation access lock poisoned while waiting");
         }
-        self.grant(state, Holder::Device, write)
-    }
-
-    /// Access that excludes every other: host access and the encoding of
-    /// device work, never waiting for device work (a resize's install,
-    /// between submissions).
-    pub(crate) fn acquire_exclusive(self: &Arc<Self>) -> AllocationPermit {
-        let group = self.access_group();
-        let mut state = group
-            .state
-            .lock()
-            .expect("tensor allocation access lock poisoned");
-        while state.host.any() || state.device.any() {
-            state = group
-                .changed
-                .wait(state)
-                .expect("tensor allocation access lock poisoned while waiting");
-        }
-        self.grant(state, Holder::Host, true)
+        self.grant(state, Holder::Device, write, Vec::new())
     }
 
     /// Record work submitted to `queue` so later host access, and the
@@ -1507,6 +1245,11 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
+        if queue == DeviceQueue::Native(NativeQueue::Fill) && !state.whole_steps.is_empty() {
+            for (tracker, _) in state.live_whole_steps() {
+                tracker.bump_fill_epoch();
+            }
+        }
         let fences = state.queue(queue);
         if write {
             fences.last_write = Some(completion.clone());
@@ -1529,27 +1272,105 @@ impl Allocation {
         queue: NativeQueue,
         write: bool,
     ) -> Result<Vec<Arc<dyn DeviceCompletion>>, ExecutionError> {
+        let mut out = Vec::new();
+        self.queue_order_into(queue, write, &mut out)?;
+        Ok(out)
+    }
+
+    /// Check whether any attached [`WholeStepTracker`] that conflicts with
+    /// `write` has entered terminal unfenced quarantine.
+    pub(crate) fn check_whole_step_quarantine(&self, write: bool) -> Result<(), ExecutionError> {
+        if WholeStepTracker::global_quarantine_epoch() == 0 {
+            return Ok(());
+        }
+        let live_ws = {
+            let mut state = self
+                .access_group()
+                .state
+                .lock()
+                .expect("tensor allocation access lock poisoned");
+            if state.whole_steps.is_empty() {
+                return Ok(());
+            }
+            state.live_whole_steps()
+        };
+        for (tracker, ws_written) in live_ws {
+            tracker.check_quarantine(write, ws_written)?;
+        }
+        Ok(())
+    }
+
+    /// Append cross-queue fences that `queue` must follow into `out` without
+    /// duplicating fences already present or allocating when no other queue
+    /// has active uses.
+    pub(crate) fn queue_order_into(
+        &self,
+        queue: NativeQueue,
+        write: bool,
+        out: &mut Vec<Arc<dyn DeviceCompletion>>,
+    ) -> Result<(), ExecutionError> {
         let mut state = self
             .access_group()
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
-        if state.protocol {
-            return Ok(Vec::new());
+        let is_protocol = state.protocol;
+        // Ordinary `Compute` and protocol-ordered allocations (`Fill` or `Compute`)
+        // only consult `live_whole_steps()` for terminal quarantine checks. When
+        // `GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH == 0`, no whole-step tracker has ever
+        // been quarantined, so skip collecting a `Vec` completely while preserving
+        // ordinary `Fill` cross-queue dependency fences.
+        let need_whole_step_fences = !is_protocol && queue != NativeQueue::Compute;
+        let live_ws = if !state.whole_steps.is_empty()
+            && (need_whole_step_fences || WholeStepTracker::global_quarantine_epoch() != 0)
+        {
+            Some(state.live_whole_steps())
+        } else {
+            None
+        };
+        if is_protocol {
+            drop(state);
+            // Protocol-ordered allocations skip cross-queue fences, but MUST
+            // never bypass terminal whole-step quarantine on affected storage.
+            if let Some(live_ws) = live_ws {
+                for (tracker, ws_written) in live_ws {
+                    tracker.check_quarantine(write, ws_written)?;
+                }
+            }
+            return Ok(());
         }
         state.prune();
-        NativeQueue::ALL
-            .into_iter()
-            .filter(|&other| other != queue)
-            .filter_map(|other| {
-                let fences = &state.queues[DeviceQueue::Native(other).ordinal()];
-                match write {
-                    true => fences.last_use.clone(),
-                    false => fences.last_write.clone(),
+        for other in NativeQueue::ALL {
+            if other == queue {
+                continue;
+            }
+            let fences = &state.native[other as usize];
+            let fence = match write {
+                true => fences.last_use.as_ref(),
+                false => fences.last_write.as_ref(),
+            };
+            if let Some(fence) = fence {
+                let _ = fence.completed()?;
+                if !out.iter().any(|known| Arc::ptr_eq(known, fence)) {
+                    out.push(Arc::clone(fence));
                 }
-            })
-            .map(|fence| fence.completed().map(|_| fence))
-            .collect()
+            }
+        }
+        drop(state);
+        if let Some(live_ws) = live_ws {
+            if queue == NativeQueue::Compute {
+                // Same-queue Compute skips redundant self-queue fences, but
+                // MUST reject terminal whole-step quarantine on shared bindings.
+                for (tracker, ws_written) in live_ws {
+                    tracker.check_quarantine(write, ws_written)?;
+                }
+            } else {
+                for (tracker, ws_written) in live_ws {
+                    tracker.queue_order_into(write, ws_written, out)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Order this fresh allocation's device accesses across queues by the
@@ -1576,12 +1397,17 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
-        state.uses().is_empty()
+        let has_quarantined_ws = !state.whole_steps.is_empty()
+            && state
+                .live_whole_steps()
+                .iter()
+                .any(|(tracker, _)| tracker.is_quarantined());
+        state.uses().is_empty() && !has_quarantined_ws
     }
 
     /// The newest submitted work of each queue that still uses this
     /// allocation: every use completes once these have.
-    fn last_device_uses(&self) -> DeviceUses {
+    pub(crate) fn last_device_uses(&self) -> DeviceUses {
         self.access_group()
             .state
             .lock()
@@ -1594,6 +1420,7 @@ impl Allocation {
         mut state: MutexGuard<'_, AllocationAccess>,
         holder: Holder,
         write: bool,
+        ws_guards: Vec<WholeStepHostGuard>,
     ) -> AllocationPermit {
         let holders = state.holders(holder);
         let count = if write { &mut holders.writers } else { &mut holders.readers };
@@ -1603,6 +1430,7 @@ impl Allocation {
             allocation: self.clone(),
             holder,
             write,
+            _ws_guards: ws_guards,
         }
     }
 
@@ -1616,16 +1444,27 @@ impl Allocation {
             .state
             .lock()
             .expect("tensor allocation access lock poisoned");
+        let ws_guards = if !state.whole_steps.is_empty() {
+            let live_ws = state.live_whole_steps();
+            let mut guards = Vec::with_capacity(live_ws.len());
+            for (tracker, ws_written) in live_ws {
+                guards.push(tracker.try_acquire_host(write, ws_written)?);
+            }
+            guards
+        } else {
+            Vec::new()
+        };
         if state.host.conflict(write) || state.device.conflict(write) || state.conflicting_device(write).is_some() {
             return None;
         }
-        Some(self.grant(state, Holder::Host, write))
+        Some(self.grant(state, Holder::Host, write, ws_guards))
     }
 }
 
 impl Drop for Allocation {
     /// Storage is released only after every submitted device use finishes.
     fn drop(&mut self) {
+        seismic_memory::assert_blocking_allocation_allowed("driver::Allocation::drop");
         let uses = self
             .access_group()
             .state
@@ -1647,6 +1486,7 @@ pub(crate) struct AllocationPermit {
     allocation: Arc<Allocation>,
     holder: Holder,
     write: bool,
+    _ws_guards: Vec<WholeStepHostGuard>,
 }
 
 impl AllocationPermit {
@@ -1712,13 +1552,14 @@ pub(crate) fn buffer_storage<T: TargetFamily, E: NativeExecutor<T>>(
     })
 }
 
-pub(crate) fn write_zeros(storage: &dyn Storage, byte_len: u64) -> Result<(), ExecutionError> {
+pub(crate) fn write_zeros(storage: &dyn Storage, start: u64, byte_len: u64) -> Result<(), ExecutionError> {
+    seismic_memory::assert_blocking_allocation_allowed("driver::write_zeros");
     const CHUNK: usize = 1 << 20;
     let zeros = vec![0u8; CHUNK.min(usize::try_from(byte_len).unwrap_or(CHUNK))];
     let mut offset = 0u64;
     while offset < byte_len {
         let length = usize::try_from((byte_len - offset).min(CHUNK as u64)).unwrap_or(CHUNK);
-        storage.write(offset, &zeros[..length])?;
+        storage.write(start + offset, &zeros[..length])?;
         offset += length as u64;
     }
     Ok(())
@@ -1738,7 +1579,7 @@ pub(crate) fn prepare<T, E, C>(
     native_context: &C::Context,
     logical: LogicalEntry,
     bindings: ElementBindings,
-    public_device: &Arc<crate::api::device::DeviceInner>,
+    charges: &crate::memory::Charges,
     options: PreparationOptions,
 ) -> Result<Arc<Prepared<T, E>>, PrepareError>
 where
@@ -1761,7 +1602,7 @@ where
             EvaluationMethod::Analytical => true,
             EvaluationMethod::Feedback(_) => {
                 use seismic_compiler::feedback::ControlledObserver;
-                let environment = feedback::Observer::new(opened.clone(), public_device.clone())
+                let environment = feedback::Observer::new(opened.clone(), charges.clone())
                     .environment()
                     .map_err(|error| {
                         PrepareError::Preparation(
@@ -1812,10 +1653,8 @@ where
             EvaluationMethod::Analytical => {
                 let analytical = opened.analytical().map_err(|error| {
                     PrepareError::Preparation(
-                        seismic_compiler::errors::PreparationError::NativeCompilation(
-                            seismic_native_target::NativeCompilationError::ToolchainFailure(
-                                error.to_string(),
-                            ),
+                        seismic_compiler::errors::PreparationError::ExecutionProfileUnavailable(
+                            error,
                         ),
                     )
                 })?;
@@ -1833,7 +1672,7 @@ where
                 (kernel, None)
             }
             EvaluationMethod::Feedback(feedback_options) => {
-                let observer = feedback::Observer::new(opened.clone(), public_device.clone());
+                let observer = feedback::Observer::new(opened.clone(), charges.clone());
                 let (campaign, kernel) = FeedbackPreparation::start(
                     logical,
                     opened.device_description(),
@@ -1930,10 +1769,11 @@ where
         module: &CheckedModule,
         entry: EntryId,
         bindings: ElementBindings,
-        public_device: &Arc<crate::api::device::DeviceInner>,
+        charges: &crate::memory::Charges,
         precision: PrecisionPolicy,
         options: seismic_compiler::feedback::FeedbackOptions,
     ) -> Result<(Self, Arc<PreparedHandle<T, E>>), PrepareError> {
+        let public_device = charges.device();
         let logical = module
             .entry(entry, &bindings)
             .map_err(PrepareError::Source)?;
@@ -1942,7 +1782,7 @@ where
             native_compile_wall_time: options.search_time,
             ..Default::default()
         };
-        let observer = feedback::Observer::new(opened.clone(), public_device.clone());
+        let observer = feedback::Observer::new(opened.clone(), charges.clone());
         let (campaign, kernel) = FeedbackPreparation::start(
             logical,
             opened.device_description(),
@@ -2016,7 +1856,7 @@ pub(crate) enum PhysicalBufferBinding {
 
 struct IssuedResources<'a, T: TargetFamily, E: NativeExecutor<T>> {
     owner: &'a mut AdmittedResources,
-    device: &'a Arc<Opened<T, E>>,
+    charges: &'a crate::memory::Charges,
     bindings: &'a [PhysicalBufferBinding],
     buffers: Vec<Option<RuntimeBuffer<Buffer<T, E>>>>,
 }
@@ -2080,9 +1920,7 @@ impl<T: TargetFamily, E: NativeExecutor<T>>
         self.buffers[index] = None;
         self.owner.retire_private(slot);
         self.owner.check_reached_capacity(bytes)?;
-        let backing = self
-            .device
-            .allocate_storage(bytes, alignment.max(planned_alignment))?;
+        let backing = self.charges.allocate(bytes, alignment.max(planned_alignment))?;
         let permit = backing
             .try_acquire(true)
             .expect("fresh private backing cannot have an access owner");
@@ -2194,7 +2032,7 @@ impl<T: TargetFamily, E: NativeExecutor<T>> AdmittedCommand<T, E> {
         submission: &mut E::Submission,
         device: &Service<T, E>,
         resources: &mut AdmittedResources,
-        opened: &Arc<Opened<T, E>>,
+        charges: &crate::memory::Charges,
     ) -> Result<(), ExecutionError> {
         let buffers = self
             .staged
@@ -2234,9 +2072,9 @@ impl<T: TargetFamily, E: NativeExecutor<T>> AdmittedCommand<T, E> {
                 }
             })
             .collect();
-        let mut resources = IssuedResources {
+        let mut resources: IssuedResources<'_, T, E> = IssuedResources {
             owner: resources,
-            device: opened,
+            charges,
             bindings: &self.staged.buffers,
             buffers,
         };
@@ -2261,13 +2099,13 @@ impl<T: TargetFamily, E: NativeExecutor<T>> Prepared<T, E> {
 }
 
 impl<T: TargetFamily, E: NativeExecutor<T>> PreparedHandle<T, E> {
-    pub(crate) fn call(self: &Arc<Self>, args: EncodedArgs) -> Result<DecodedResults, CallError>
+    pub(crate) fn call(self: &Arc<Self>, charges: &crate::memory::Charges, args: EncodedArgs) -> Result<DecodedResults, CallError>
     where
         T: 'static,
     {
         let attributes = self.prepared.attributes();
         let mut span = Timed::start("seismic.call", attributes.clone());
-        let (results, allocated_bytes) = workflow::native::call_one(self.clone(), args)?;
+        let (results, allocated_bytes) = workflow::native::call_one(self.clone(), charges, args)?;
         span.attribute(key_bool("seismic.ok", true));
         telemetry::record_call(span.elapsed_ms(), allocated_bytes, &attributes);
         Ok(results)
@@ -2284,7 +2122,7 @@ pub(crate) fn collect_native_access(
         let (ParameterKind::Tensor { access, .. }, Some(tensor)) = (&parameter.kind, tensor) else {
             continue;
         };
-        let write = matches!(access, TensorAccess::Owned | TensorAccess::Mutable);
+        let write = access.writer().is_some();
         for allocation in tensor.bound_allocations() {
             merged
                 .entry(allocation.access_identity())
@@ -2347,103 +2185,6 @@ mod physical_slot_tests {
         }
     }
 
-    fn split_memory() -> DeviceLedgers {
-        let placement = || Placement::on(crate::memory::StoreLedger::new());
-        DeviceLedgers::split(placement(), placement(), placement(), placement())
-    }
-
-    fn split_span(granule: u64) -> seismic_topology::Reservation {
-        seismic_topology::Reservation {
-            granule,
-            host_addressed: true,
-            chunks: Some(seismic_topology::ReservationChunks {
-                unit: granule,
-                table: seismic_topology::Contract::Upload,
-                whole: false,
-            }),
-        }
-    }
-
-    fn split_reservation() -> ReservedRange {
-        ReservedRange::new(seismic_topology::ReservedContract::Shared, split_span(4096),
-            seismic_topology::ReservedRecords::of(std::num::NonZeroU64::new(4096).unwrap()), 8, u64::MAX)
-    }
-
-    #[test]
-    fn reservation_placement_refuses_each_placement_and_cleans_up_before_make() {
-        let memory = split_memory();
-        let limits = AllocationLimits { max_allocation_bytes: 4096, max_allocation_alignment: 4096 };
-        for (host, upload) in [(4095, 64), (4096, 63)] {
-            memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().set_bound(Some(host));
-            memory.upload().ledger().set_bound(Some(upload));
-            assert!(allocate_reservation(limits, &memory, split_reservation(), 4096, 4096,
-                || panic!("refused before allocating native storage")).is_err());
-            assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 0);
-            assert_eq!(memory.upload().ledger().view().charged, 0);
-        }
-        memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().set_bound(Some(4096));
-        memory.upload().ledger().set_bound(Some(64));
-        assert!(allocate_reservation(limits, &memory, split_reservation(), 4096, 4096, || {
-            assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 4096);
-            assert_eq!(memory.upload().ledger().view().charged, 64);
-            Err(ExecutionError::AllocationFailed("native allocation refused".into()))
-        }).is_err());
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 0);
-        assert_eq!(memory.upload().ledger().view().charged, 0);
-        let mut large_table = split_reservation();
-        large_table.bytes = 4096 * 1024;
-        assert!(allocate_reservation(limits, &memory, large_table, 4096, 4096,
-            || panic!("table size refused before allocation")).is_err());
-    }
-
-    #[test]
-    fn reservation_placement_shared_source_admits_combined_charge() {
-        let memory = split_memory();
-        let limits = AllocationLimits { max_allocation_bytes: 4096, max_allocation_alignment: 4096 };
-        let mut reservation = split_reservation();
-        reservation.contract = seismic_topology::ReservedContract::DeviceOnly;
-        reservation.span.chunks.as_mut().unwrap().table = seismic_topology::Contract::DeviceOnly;
-        memory.device().ledger().set_bound(Some(4096 + 63));
-        assert!(allocate_reservation(limits, &memory, reservation, 4096, 4096,
-            || panic!("combined backing and table exceed their shared placement")).is_err());
-        assert_eq!(memory.device().ledger().view().charged, 0);
-        memory.device().ledger().set_bound(Some(4096 + 64));
-        assert!(allocate_reservation(limits, &memory, reservation, 4096, 4096, || {
-            assert_eq!(memory.device().ledger().view().charged, 4096 + 64);
-            Err(ExecutionError::AllocationFailed("native allocation refused".into()))
-        }).is_err());
-        assert_eq!(memory.device().ledger().view().charged, 0);
-    }
-
-    #[test]
-    fn reservation_placement_keeps_table_charge_when_backing_shrinks() {
-        let memory = split_memory();
-        let granule = seismic_reservation::host_page().unwrap();
-        let reservation = ReservedRange::new(seismic_topology::ReservedContract::Shared, split_span(granule),
-            seismic_topology::ReservedRecords::of(std::num::NonZeroU64::new(granule).unwrap()), 8, u64::MAX);
-        let limits = AllocationLimits { max_allocation_bytes: u64::MAX, max_allocation_alignment: granule };
-        let service = Arc::new(seismic_cpu::Device);
-        let resizer = allocate_reservation(limits, &memory, reservation, 2 * granule, granule, || {
-            let (buffer, resizer) = service.allocate_reserved(2 * granule, 8 * granule, granule)?;
-            Ok((buffer_storage::<seismic_cpu::Cpu, seismic_cpu::Executor>(&service, buffer),
-                crate::backends::ReservedResizer::Cpu(resizer), Some((64, Box::new(EmptyStorage)))))
-        }).unwrap();
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 2 * granule);
-        assert_eq!(memory.upload().ledger().view().charged, 64);
-        assert_eq!(memory.device().ledger().view().charged, 0);
-        let pending = resizer.prepare(1).unwrap().install().unwrap();
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 2 * granule);
-        let resizer = pending.release();
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, granule);
-        assert_eq!(memory.upload().ledger().view().charged, 64);
-        let resizer = resizer.recommit(2).unwrap();
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 2 * granule);
-        assert_eq!(memory.upload().ledger().view().charged, 64);
-        drop(resizer);
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 0);
-        assert_eq!(memory.upload().ledger().view().charged, 0);
-    }
-
     /// Transfer-queue work, pending until a waiter completes it.
     #[derive(Default)]
     struct TransferBatch {
@@ -2465,15 +2206,13 @@ mod physical_slot_tests {
     fn transfer_beside_finished_compute(allocation: &Allocation, write: bool) -> Arc<TransferBatch> {
         allocation.record_device_use(DeviceQueue::Native(NativeQueue::Compute), Arc::new(PendingUse(Arc::new(AtomicBool::new(true)))), true);
         let batch = Arc::new(TransferBatch::default());
-        allocation.record_device_use(DeviceQueue::Transfer, Arc::new(TransferFence(batch.clone())), write);
+        allocation.record_device_use(DeviceQueue::Transfer(0), Arc::new(TransferFence(batch.clone())), write);
         batch
     }
 
     #[test]
     fn dropping_an_allocation_waits_for_its_in_flight_transfer() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(8).unwrap();
-        let allocation = Allocation::new(1, 8, reservation.take(8), Box::new(EmptyStorage));
+        let allocation = Allocation::new(1, 8, Box::new(EmptyStorage));
         let batch = transfer_beside_finished_compute(&allocation, true);
         assert!(!allocation.device_idle(), "a transfer still uses it");
         drop(allocation);
@@ -2482,10 +2221,8 @@ mod physical_slot_tests {
 
     #[test]
     fn host_access_waits_for_an_in_flight_transfer() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(16).unwrap();
-        let source = Allocation::new(1, 8, reservation.take(8), Box::new(EmptyStorage));
-        let destination = Allocation::new(2, 8, reservation.take(8), Box::new(EmptyStorage));
+        let source = Allocation::new(1, 8, Box::new(EmptyStorage));
+        let destination = Allocation::new(2, 8, Box::new(EmptyStorage));
         let read = transfer_beside_finished_compute(&source, false);
         let written = transfer_beside_finished_compute(&destination, true);
         // A host read of the source does not wait for the copy reading it.
@@ -2510,9 +2247,7 @@ mod physical_slot_tests {
 
     #[test]
     fn a_faulted_write_ends_its_use_and_fails_what_reads_after_it() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(8).unwrap();
-        let allocation = Allocation::new(1, 8, reservation.take(8), Box::new(EmptyStorage));
+        let allocation = Allocation::new(1, 8, Box::new(EmptyStorage));
         allocation.record_device_use(DeviceQueue::Native(NativeQueue::Fill), Arc::new(FaultedUse), true);
         assert!(allocation.device_idle(), "a fault ends the use");
         assert!(allocation.acquire(false).is_err(), "a host read receives the fault");
@@ -2528,9 +2263,7 @@ mod physical_slot_tests {
     /// nothing.
     #[test]
     fn native_work_follows_the_other_native_queues_conflicting_fences() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(16).unwrap();
-        let allocation = Allocation::new(1, 8, reservation.take(8), Box::new(EmptyStorage));
+        let allocation = Allocation::new(1, 8, Box::new(EmptyStorage));
         let pending = || Arc::new(PendingUse(Arc::new(AtomicBool::new(false))));
         let order = |queue, write| allocation.queue_order(queue, write).unwrap().len();
         // Compute reads it; a fill read follows nothing, a fill write the read.
@@ -2544,13 +2277,13 @@ mod physical_slot_tests {
         assert_eq!(order(NativeQueue::Compute, false), 1, "a read follows the other queue's write");
         assert_eq!(order(NativeQueue::Compute, true), 1);
         // The transfer queue's work is its caller's to order.
-        allocation.record_device_use(DeviceQueue::Transfer, pending(), true);
+        allocation.record_device_use(DeviceQueue::Transfer(0), pending(), true);
         assert_eq!(order(NativeQueue::Compute, true), 1, "no transfer fence orders native work");
         // Completed work orders nothing.
         read.0.store(true, Ordering::SeqCst);
         assert_eq!(order(NativeQueue::Fill, true), 0, "the compute read completed");
         // Words whose users' protocol orders them order no queue.
-        let words = Allocation::new(2, 8, reservation.take(8), Box::new(EmptyStorage));
+        let words = Allocation::new(2, 8, Box::new(EmptyStorage));
         words.order_by_protocol();
         words.record_device_use(DeviceQueue::Native(NativeQueue::Fill), pending(), true);
         assert!(words.queue_order(NativeQueue::Compute, true).unwrap().is_empty());
@@ -2558,20 +2291,18 @@ mod physical_slot_tests {
         // Pending test fences are forgotten before the storage is released.
         for held in [&allocation, &words] {
             let mut state = held.access_group().state.lock().unwrap();
-            state.queues.iter_mut().for_each(|fences| *fences = QueueFences::default());
+            state.native.iter_mut().for_each(|fences| *fences = QueueFences::default());
+            state.transfers.clear();
         }
     }
 
     /// A transfer is encoded while compute work is being encoded into the
     /// same allocation (a step's submission, which can block in the driver
     /// behind a parked kernel the transfer answers): device encodings never
-    /// exclude each other. Host access still excludes both, and an install
-    /// excludes every holder.
+    /// exclude each other. Host access still excludes both.
     #[test]
     fn a_device_encoding_never_waits_for_another_queues_encoding() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(8).unwrap();
-        let allocation = Allocation::new(1, 8, reservation.take(8), Box::new(EmptyStorage));
+        let allocation = Allocation::new(1, 8, Box::new(EmptyStorage));
         let compute = allocation.acquire_for_device(true);
         let transfer = allocation.acquire_for_device(true);
         assert!(allocation.try_acquire(false).is_none(), "host access waits for an encoding");
@@ -2587,40 +2318,12 @@ mod physical_slot_tests {
         assert!(!waiting.is_finished(), "a device write waits for a host read");
         drop(host);
         waiting.join().unwrap();
-        let exclusive = allocation.acquire_exclusive();
-        assert!(allocation.try_acquire(false).is_none(), "an install excludes host access");
-        drop(exclusive);
-    }
-
-    #[test]
-    fn shrinking_a_reservation_waits_for_its_in_flight_transfer() {
-        let memory = split_memory();
-        let granule = seismic_reservation::host_page().unwrap();
-        let reservation = ReservedRange::new(seismic_topology::ReservedContract::Shared, split_span(granule),
-            seismic_topology::ReservedRecords::of(std::num::NonZeroU64::new(granule).unwrap()), 8, u64::MAX);
-        let limits = AllocationLimits { max_allocation_bytes: u64::MAX, max_allocation_alignment: granule };
-        let service = Arc::new(seismic_cpu::Device);
-        let resizer = allocate_reservation(limits, &memory, reservation, 2 * granule, granule, || {
-            let (buffer, resizer) = service.allocate_reserved(2 * granule, 8 * granule, granule)?;
-            Ok((buffer_storage::<seismic_cpu::Cpu, seismic_cpu::Executor>(&service, buffer),
-                crate::backends::ReservedResizer::Cpu(resizer), Some((64, Box::new(EmptyStorage)))))
-        }).unwrap();
-        let batch = transfer_beside_finished_compute(&resizer.allocation, true);
-        let pending = resizer.prepare(1).unwrap().install().unwrap();
-        assert!(!batch.waited.load(Ordering::SeqCst));
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, 2 * granule, "nothing is released before the copy completes");
-        let resizer = pending.release();
-        assert!(batch.waited.load(Ordering::SeqCst), "the shrink unbacks after the copy");
-        assert_eq!(memory.placement(seismic_topology::Placing::Fixed(seismic_topology::Contract::Shared)).ledger().view().charged, granule);
-        drop(resizer);
     }
 
     #[test]
     fn slab_and_table_share_one_hazard_group() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(16).unwrap();
-        let table = Allocation::new(1, 8, reservation.take(8), Box::new(EmptyStorage));
-        let slab = Allocation::new_in(2, 8, reservation.take(8), Box::new(EmptyStorage), Some(table.access_group().clone()));
+        let table = Allocation::new(1, 8, Box::new(EmptyStorage));
+        let slab = Allocation::new_in(2, 8, table.path, Box::new(EmptyStorage), Some(table.access_group().clone()));
         assert_eq!(table.access_identity(), slab.access_identity());
         let merged = crate::native::merge_access([(table.clone(), false), (slab.clone(), true)]);
         assert_eq!(merged.len(), 1);
@@ -2634,71 +2337,62 @@ mod physical_slot_tests {
         assert!(slab.try_acquire(true).is_some());
         drop(slab);
         drop(table);
-        assert_eq!(memory.ledger().view().charged, 0);
     }
 
     #[test]
     fn admitted_slot_owns_backing_charge_and_exclusive_access() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(16).unwrap();
-        let allocation = Allocation::new(1, 16, reservation.take(16), Box::new(EmptyStorage));
+        let allocation = Allocation::new(1, 16, Box::new(EmptyStorage));
         let weak = Arc::downgrade(&allocation);
         let permit = allocation.acquire(true).unwrap();
-        let resources = AdmittedResources::new(reservation, vec![permit]);
+        let resources = AdmittedResources::new(vec![permit]);
         drop(allocation);
-        assert_eq!(memory.ledger().view().charged, 16);
         assert!(resources.allocation(1).try_acquire(false).is_none());
         assert!(resources
             .access(resources.allocation(1))
             .owns(resources.allocation(1)));
         drop(resources);
         assert!(weak.upgrade().is_none());
-        assert_eq!(memory.ledger().view().charged, 0);
     }
 
     #[test]
-    fn native_allocation_owner_enforces_target_limits_without_leaking_reservation() {
+    fn native_allocation_owner_enforces_target_limits_without_charging() {
         let devices = crate::devices::Devices::discover(&[]).unwrap();
-        let device = devices.open_backend(registry::BackendName::Cpu).unwrap();
+        let id = devices.executor_of(registry::BackendName::Cpu).unwrap();
+        let tally = crate::memory::Tally::unbounded(seismic_topology::StoreIdentity::HostRam);
+        let device = devices.open_own(id, Default::default(), vec![Arc::new(tally.clone())]).unwrap();
         let crate::backends::OpenedKind::Cpu(opened) = &device.kind else {
             unreachable!()
         };
-        let baseline = opened.memory.device_ledger().view().charged;
+        let charges = crate::memory::Charges::tally(&device);
+        let baseline = tally.held();
         let maximum = opened.device_description().limits().max_allocation_bytes;
-        let host_ram = device.topology().host_ram().capacity().value;
-        // The CPU's largest allocation is its address space, beyond host
-        // RAM, so host RAM's ledger refuses the request before the target
-        // limit is reached: what it could take is within host RAM. (Its
-        // exact room moves with the other tests charging host RAM in this
-        // process.) Nothing is allocated or kept.
-        assert!(host_ram < maximum);
-        let error = opened
-            .allocate_storage(maximum.checked_add(1).unwrap(), 4)
+        // An allocation beyond the target's limit is refused before the
+        // backend allocates or charges anything.
+        let error = charges
+            .allocate(maximum.checked_add(1).unwrap(), 4)
             .err()
-            .expect("an allocation beyond every bound is refused before allocating");
+            .expect("an allocation beyond the target limit is refused before allocating");
         assert!(matches!(
             error,
             ExecutionError::AllocationCapacity { required, available }
-                if required == (maximum + 1).into() && available <= host_ram
+                if required == (maximum + 1).into() && available == maximum
         ));
-        assert_eq!(opened.memory.device_ledger().view().charged, baseline);
+        assert_eq!(tally.held(), baseline);
         assert!(matches!(
-            opened.allocate_storage(4, 0),
+            charges.allocate(4, 0),
             Err(ExecutionError::ConstructionContradiction(_))
         ));
-        assert_eq!(opened.memory.device_ledger().view().charged, baseline);
+        assert_eq!(tally.held(), baseline);
     }
 
     #[test]
     fn reached_slots_release_dead_capacity_and_preserve_live_permits_on_refusal() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut resources = AdmittedResources::new(memory.reserve(0).unwrap(), vec![]);
+        let mut resources = AdmittedResources::new(vec![]);
         resources.set_reached_budget(24);
         resources.declare_private(100);
         resources.declare_private(101);
         let make = |id, bytes| {
-            let mut reservation = memory.reserve(bytes).unwrap();
-            Allocation::new(id, bytes, reservation.take(bytes), Box::new(EmptyStorage))
+            Allocation::new(id, bytes, Box::new(EmptyStorage))
         };
         let first = make(1, 16);
         resources.check_reached_capacity(16).unwrap();
@@ -2717,29 +2411,23 @@ mod physical_slot_tests {
             .try_acquire(false)
             .is_none());
         resources.retire_private(100);
-        assert_eq!(memory.ledger().view().charged, 0);
         resources.check_reached_capacity(24).unwrap();
         let second = make(2, 24);
         resources.install_private(101, second.acquire(true).unwrap());
         drop(second);
-        assert_eq!(memory.ledger().view().charged, 24);
         assert_eq!(resources.reached_allocated(), 40);
         drop(resources);
-        assert_eq!(memory.ledger().view().charged, 0);
     }
 
     #[test]
     fn completed_dead_bank_releases_device_capacity_without_releasing_live_bank() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        memory.ledger().set_bound(Some(24));
-        let mut resources = AdmittedResources::new(memory.reserve(0).unwrap(), vec![]);
+        let mut resources = AdmittedResources::new(vec![]);
         resources.set_reached_budget(24);
         for slot in [100, 101, 102] {
             resources.declare_private(slot);
         }
         let make = |id, bytes| {
-            let mut reservation = memory.reserve(bytes).unwrap();
-            Allocation::new(id, bytes, reservation.take(bytes), Box::new(EmptyStorage))
+            Allocation::new(id, bytes, Box::new(EmptyStorage))
         };
         let dead = make(1, 16);
         let live = make(2, 8);
@@ -2748,44 +2436,218 @@ mod physical_slot_tests {
         let pending = dead.clone();
         drop(dead);
         drop(live);
-        assert!(memory.reserve(16).is_err());
         assert!(resources.check_reached_capacity(16).is_err());
-        assert_eq!(memory.ledger().view().charged, 24);
         // The compiler's successful prefix completion precedes this release;
         // backend references and the slot's permit must both be gone.
         drop(pending);
         resources.retire_private(100);
-        assert_eq!(memory.ledger().view().charged, 8);
         resources.check_reached_capacity(16).unwrap();
         let replacement = make(3, 16);
         resources.install_private(102, replacement.acquire(true).unwrap());
         drop(replacement);
-        assert_eq!(memory.ledger().view().charged, 24);
         assert!(resources
             .private_backing(101)
             .unwrap()
             .try_acquire(false)
             .is_none());
-        assert!(memory.reserve(1).is_err());
         drop(resources);
-        assert_eq!(memory.ledger().view().charged, 0);
     }
 
     #[test]
     fn published_backing_survives_slot_release_without_retaining_its_permit() {
-        let memory = Placement::on(crate::memory::StoreLedger::new());
-        let mut reservation = memory.reserve(16).unwrap();
-        let allocation = Allocation::new(1, 16, reservation.take(16), Box::new(EmptyStorage));
-        let resources = AdmittedResources::new(reservation, vec![allocation.acquire(true).unwrap()]);
+        let allocation = Allocation::new(1, 16, Box::new(EmptyStorage));
+        let resources = AdmittedResources::new(vec![allocation.acquire(true).unwrap()]);
         drop(allocation);
         let published = resources.allocation(1).clone();
         drop(resources);
-        assert_eq!(memory.ledger().view().charged, 16);
         let read = published
             .try_acquire(false)
             .expect("completed run released its exclusive access");
         drop(read);
         drop(published);
-        assert_eq!(memory.ledger().view().charged, 0);
+    }
+
+    #[test]
+    fn whole_step_quarantine_unfenced_fails_fill_and_host_without_hanging_unrelated() {
+        let affected_tracker = Arc::new(WholeStepTracker::default());
+        let unrelated_tracker = Arc::new(WholeStepTracker::default());
+
+        let affected_rw = Allocation::new(10, 64, Box::new(EmptyStorage));
+        let affected_ro = Allocation::new(11, 64, Box::new(EmptyStorage));
+        let unrelated = Allocation::new(12, 64, Box::new(EmptyStorage));
+
+        affected_rw.attach_whole_step(&affected_tracker, true);
+        affected_ro.attach_whole_step(&affected_tracker, false);
+        unrelated.attach_whole_step(&unrelated_tracker, true);
+
+        // Start a launch on the affected tracker, spawn a host reader that
+        // blocks while encoding != 0, then quarantine unfenced.
+        let permit = affected_tracker
+            .acquire_for_launch(true)
+            .expect("initial launch permit succeeds");
+        let affected_rw_for_thread = Arc::clone(&affected_rw);
+        let waiter = std::thread::spawn(move || affected_rw_for_thread.acquire(false));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        permit.quarantine_unfenced(ExecutionError::DeviceLost(
+            "simulated unfenced launch fault".into(),
+        ));
+
+        // 1. Blocked host reader wakes up and returns Err immediately (no hang).
+        let waiter_res = waiter.join().expect("waiter thread must not panic");
+        assert!(
+            matches!(waiter_res, Err(ExecutionError::DeviceLost(_))),
+            "blocked host read must fail with DeviceLost, got {:?}",
+            waiter_res.err()
+        );
+
+        // 2. Subsequent host access on affected storage fails immediately;
+        //    try_acquire returns None; device_idle is false; relaunch fails.
+        assert!(matches!(
+            affected_rw.acquire(true),
+            Err(ExecutionError::DeviceLost(_))
+        ));
+        assert!(matches!(
+            affected_rw.acquire(false),
+            Err(ExecutionError::DeviceLost(_))
+        ));
+        assert!(affected_rw.try_acquire(true).is_none());
+        assert!(affected_rw.try_acquire(false).is_none());
+        assert!(!affected_rw.device_idle());
+        assert!(matches!(
+            affected_tracker.acquire_for_launch(true),
+            Err(ExecutionError::DeviceLost(_))
+        ));
+
+        // 3. Corollary (mjympc): Fill (`queue_order_into`) on affected storage
+        //    is refused with an explicit error instead of proceeding past the
+        //    uncertain compute issue!
+        let mut fences = Vec::new();
+        assert!(
+            matches!(
+                affected_rw.queue_order_into(NativeQueue::Fill, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "Fill write on affected_rw must be refused after quarantine_unfenced"
+        );
+        assert!(
+            matches!(
+                affected_rw.queue_order_into(NativeQueue::Fill, false, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "Fill read on affected_rw must be refused after quarantine_unfenced"
+        );
+        assert!(
+            matches!(
+                affected_ro.queue_order_into(NativeQueue::Fill, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "Fill write on affected_ro must be refused after quarantine_unfenced"
+        );
+
+        // 4. Unrelated compiled step and its allocations terminate cleanly
+        //    without hanging on host access, Fill ordering, or launch!
+        let unrelated_host = unrelated
+            .acquire(true)
+            .expect("unrelated host write must succeed without hanging");
+        drop(unrelated_host);
+        unrelated
+            .queue_order_into(NativeQueue::Fill, true, &mut fences)
+            .expect("unrelated Fill ordering must succeed");
+        let unrelated_permit = unrelated_tracker
+            .acquire_for_launch(true)
+            .expect("unrelated compiled step launch must succeed");
+        drop(unrelated_permit);
+        assert!(unrelated.device_idle());
+    }
+
+    #[test]
+    fn whole_step_quarantine_recheck_blocks_concurrent_same_graph_overlapping_graph_and_protocol_fill() {
+        let shared_rw = Allocation::new(20, 64, Box::new(EmptyStorage));
+        let proto_rw = Allocation::new(21, 64, Box::new(EmptyStorage));
+        proto_rw.order_by_protocol();
+        let disjoint_proto = Allocation::new(22, 64, Box::new(EmptyStorage));
+        disjoint_proto.order_by_protocol();
+        let disjoint_rw = Allocation::new(23, 64, Box::new(EmptyStorage));
+
+        let tracker_a = Arc::new(WholeStepTracker::default());
+        let tracker_b = Arc::new(WholeStepTracker::default());
+        let tracker_c = Arc::new(WholeStepTracker::default());
+
+        shared_rw.attach_whole_step(&tracker_a, true);
+        proto_rw.attach_whole_step(&tracker_a, true);
+        shared_rw.attach_whole_step(&tracker_b, true);
+        disjoint_rw.attach_whole_step(&tracker_c, true);
+
+        let epoch_before = WholeStepTracker::global_quarantine_epoch();
+
+        // (a) Two concurrent permits on the same graph A: permit 1 enters
+        //     submission order and quarantines; permit 2 rechecks under
+        //     submission order and MUST be rejected before issuing.
+        let permit_a1 = tracker_a.acquire_for_launch(true).unwrap();
+        let permit_a2 = tracker_a.acquire_for_launch(true).unwrap();
+        permit_a1.quarantine_unfenced(ExecutionError::DeviceLost(
+            "simulated post-launch event failure on graph A".into(),
+        ));
+        assert!(WholeStepTracker::global_quarantine_epoch() > epoch_before);
+        assert!(
+            matches!(tracker_a.check_not_quarantined(), Err(ExecutionError::DeviceLost(_))),
+            "second concurrent permit on same graph A must fail recheck under submission order"
+        );
+        drop(permit_a2);
+
+        // (b) Overlapping graph B sharing `shared_rw` with quarantined graph A:
+        //     B's own tracker is not quarantined, but `check_whole_step_quarantine`
+        //     and `Compute` `queue_order_into` on `shared_rw` MUST fail fast,
+        //     while disjoint graph C continues making progress.
+        assert!(tracker_b.check_not_quarantined().is_ok());
+        assert!(
+            matches!(
+                shared_rw.check_whole_step_quarantine(true),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "overlapping graph B must see graph A quarantine on shared mutable binding"
+        );
+        let mut fences = Vec::new();
+        assert!(
+            matches!(
+                shared_rw.queue_order_into(NativeQueue::Compute, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "ordinary Compute on shared_rw must not bypass graph A quarantine"
+        );
+        assert!(
+            matches!(
+                shared_rw.queue_order_into(NativeQueue::Compute, false, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "ordinary Compute read on shared_rw written by quarantined graph A must fail"
+        );
+
+        // (c) Protocol-ordered Fill on affected `proto_rw` MUST fail fast,
+        //     while protocol-ordered Fill on `disjoint_proto` and graph C succeed.
+        assert!(
+            matches!(
+                proto_rw.queue_order_into(NativeQueue::Fill, true, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "protocol Fill write on affected storage must not bypass quarantine"
+        );
+        assert!(
+            matches!(
+                proto_rw.queue_order_into(NativeQueue::Fill, false, &mut fences),
+                Err(ExecutionError::DeviceLost(_))
+            ),
+            "protocol Fill read on affected storage written by quarantined graph must fail"
+        );
+        disjoint_proto
+            .queue_order_into(NativeQueue::Fill, true, &mut fences)
+            .expect("protocol Fill on disjoint storage must proceed");
+        disjoint_rw
+            .check_whole_step_quarantine(true)
+            .expect("disjoint graph C must proceed");
+        let permit_c = tracker_c.acquire_for_launch(true).unwrap();
+        tracker_c.check_not_quarantined().unwrap();
+        drop(permit_c);
     }
 }

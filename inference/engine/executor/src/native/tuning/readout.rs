@@ -9,9 +9,10 @@
 
 use super::cases::projection_shape;
 use super::{
-    CaseState, EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points,
-    served_row_points,
+    CaseState, EntryTuning, Launch, ModelInputs, PointShape, TuningInputs, TuningLimits,
+    UnitWork, row_points, served_row_points,
 };
+use std::collections::BTreeMap;
 use magnitude_batching::{HISTORY_WIDTH, SHAPING_WIDTH};
 use magnitude_family_contracts::{WeightKind, WeightScope};
 use magnitude_kernels::{
@@ -19,6 +20,30 @@ use magnitude_kernels::{
     shape_rows,
 };
 use seismic::{BuildError, Element, Tensor};
+
+/// Deterministic sparse constraint mask (~6.25% of vocabulary bits set per row,
+/// stride 16, offset by `row % 16`, with at least token 0 allowed for tiny
+/// vocabularies) so constrained rows exercise realistic grammar sparsity
+/// instead of a 100%-dense `u32::MAX` mask.
+fn sparse_constraint_mask(rows: u64, vocabulary: u64) -> Vec<u32> {
+    let words = vocabulary.div_ceil(32) as usize;
+    let mut mask = vec![0u32; rows as usize * words];
+    for row in 0..rows as usize {
+        let base = row * words;
+        let offset = row % 16;
+        let mut set = false;
+        let mut token = offset as u64;
+        while token < vocabulary {
+            mask[base + (token / 32) as usize] |= 1u32 << (token % 32);
+            set = true;
+            token += 16;
+        }
+        if !set && words > 0 {
+            mask[base] |= 1u32;
+        }
+    }
+    mask
+}
 
 /// Candidate tokens of a `readout_selected_rows` tuning point.
 const SELECTED_TOKENS: u64 = 256;
@@ -76,6 +101,16 @@ impl EntryTuning for DraftRowsTuning {
             return Err("the draft combine weight does not have two hidden inputs".into());
         }
         Ok(vec![("D", hidden)])
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let d = statics.get("D").copied().unwrap_or(1).max(1);
+        UnitWork::Dense {
+            rows: d,
+            cols: 2 * d,
+            groups: 1,
+            weights: vec![self.combine],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -201,6 +236,14 @@ impl HeadRowsTuning {
 impl EntryTuning for HeadRowsTuning {
     type Entry = readout_head_rows::Entry;
     type Case = HeadRowsCase;
+    fn row_dimension(&self) -> &'static str {
+        "O"
+    }
+    /// A readout's call projects the launch's projected rows, which its
+    /// kernel is bound by (`project_readout`).
+    fn launch_rows(&self, launch: &Launch) -> u64 {
+        launch.projected
+    }
 
     fn launches(&self) -> usize {
         1
@@ -232,6 +275,15 @@ impl EntryTuning for HeadRowsTuning {
                 inputs.scale_extent(self.projection_scope, WeightKind::Output)?,
             ),
         ])
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: statics.get("V").copied().unwrap_or(1).max(1),
+            cols: statics.get("D").copied().unwrap_or(1).max(1),
+            groups: 1,
+            weights: vec![self.weight],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -285,6 +337,8 @@ pub(crate) struct SelectedRowsTuning {
     pub weight: Element,
     pub activation: Element,
     pub epsilon: f32,
+    /// Optional declared output rows; `None` projects onto every row.
+    pub rows: Option<u64>,
 }
 
 pub(crate) struct SelectedRowsCase {
@@ -305,6 +359,14 @@ impl SelectedRowsTuning {
 impl EntryTuning for SelectedRowsTuning {
     type Entry = readout_selected_rows::Entry;
     type Case = SelectedRowsCase;
+    fn row_dimension(&self) -> &'static str {
+        "O"
+    }
+    /// A readout's call projects the launch's projected rows, which its
+    /// kernel is bound by (`project_readout`).
+    fn launch_rows(&self, launch: &Launch) -> u64 {
+        launch.projected
+    }
 
     fn launches(&self) -> usize {
         1
@@ -323,11 +385,23 @@ impl EntryTuning for SelectedRowsTuning {
         let (vocabulary, hidden) = vocabulary_shape(inputs)?;
         let (parts, norm) = inputs.readout_form(WeightScope::Target, hidden)?;
         Ok(vec![
-            ("V", vocabulary),
+            (
+                "V",
+                self.rows.map_or(vocabulary, |rows| rows.min(vocabulary)),
+            ),
             ("D", hidden),
             ("PT", parts),
             ("NM", norm),
         ])
+    }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: statics.get("V").copied().unwrap_or(1).max(1),
+            cols: statics.get("D").copied().unwrap_or(1).max(1),
+            groups: 1,
+            weights: vec![self.weight],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -346,15 +420,19 @@ impl EntryTuning for SelectedRowsTuning {
             weight: self.weight,
             activation: self.activation,
             epsilon: self.epsilon,
-            rows: None,
+            rows: self.rows,
         }
         .rotation(inputs, point)?;
         let (vocabulary, _) = vocabulary_shape(inputs)?;
+        let vocabulary = self.rows.map_or(vocabulary, |rows| rows.min(vocabulary));
         // Candidates spread over the whole vocabulary, as a constrained or
         // speculative candidate set is.
         let stride = vocabulary / SELECTED_TOKENS;
         let tokens = (0..SELECTED_TOKENS)
-            .map(|index| i32::try_from(index * stride).map_err(|_| "vocabulary exceeds i32"))
+            .map(|index| {
+                i32::try_from((index * stride).min(vocabulary.saturating_sub(1)))
+                    .map_err(|_| "vocabulary exceeds i32")
+            })
             .collect::<Result<Vec<_>, _>>()?;
         head.into_iter()
             .map(|head| {
@@ -389,6 +467,7 @@ pub(crate) struct PreparedProjectionTuning {
     pub kind: WeightKind,
     pub weight: Element,
     pub activation: Element,
+    pub rows: Option<u64>,
     pub columns: Option<u64>,
     pub indexed: bool,
     pub softcap: f32,
@@ -405,6 +484,14 @@ pub(crate) struct PreparedProjectionCase {
 impl EntryTuning for PreparedProjectionTuning {
     type Entry = readout_project_rows::Entry;
     type Case = PreparedProjectionCase;
+    fn row_dimension(&self) -> &'static str {
+        "O"
+    }
+    /// A readout's call projects the launch's projected rows, which its
+    /// kernel is bound by (`project_readout`).
+    fn launch_rows(&self, launch: &Launch) -> u64 {
+        launch.projected
+    }
     fn launches(&self) -> usize {
         6
     }
@@ -418,7 +505,11 @@ impl EntryTuning for PreparedProjectionTuning {
         )
     }
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
-        let (vocabulary, hidden) = projection_shape(inputs, &[self.scope], self.kind)?;
+        let (stored_vocabulary, hidden) = projection_shape(inputs, &[self.scope], self.kind)?;
+        let vocabulary = self.rows.unwrap_or(stored_vocabulary);
+        if vocabulary == 0 || vocabulary > stored_vocabulary {
+            return Err("prepared projection rows exceed its vocabulary".into());
+        }
         let columns = self.columns.unwrap_or(vocabulary);
         if columns == 0 || columns > vocabulary {
             return Err("prepared projection columns exceed its vocabulary".into());
@@ -431,6 +522,28 @@ impl EntryTuning for PreparedProjectionTuning {
             ("WS", inputs.scale_extent(self.scope, self.kind)?),
         ])
     }
+
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+        let vocabulary = self
+            .rows
+            .or_else(|| statics.get("V").copied())
+            .unwrap_or(1)
+            .max(1);
+        let rows = if self.indexed {
+            self.columns
+                .or_else(|| statics.get("S").copied())
+                .unwrap_or(vocabulary)
+                .max(1)
+        } else {
+            vocabulary
+        };
+        UnitWork::Dense {
+            rows,
+            cols: statics.get("D").copied().unwrap_or(1).max(1),
+            groups: 1,
+            weights: vec![self.weight],
+        }
+    }
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         projected_points(limits)
     }
@@ -440,8 +553,14 @@ impl EntryTuning for PreparedProjectionTuning {
         point: &PointShape,
     ) -> Result<Vec<Self::Case>, BuildError> {
         let weight = inputs.weight(self.scope, self.kind)?;
-        let [vocabulary, hidden] = weight.extents()[..] else {
+        let [stored_vocabulary, hidden] = weight.extents()[..] else {
             return Err("prepared projection weight is not a matrix".into());
+        };
+        let vocabulary = self.rows.unwrap_or(stored_vocabulary);
+        let weight = if vocabulary < stored_vocabulary {
+            weight.slice_leading(0, vocabulary)?
+        } else {
+            weight
         };
         let columns = self.columns.unwrap_or(vocabulary);
         let tokens = if self.indexed {
@@ -525,6 +644,12 @@ impl EntryTuning for ShapeRowsTuning {
         Ok(vec![("V", self.vocabulary), ("Hn", HISTORY_WIDTH as u64)])
     }
 
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Elementwise {
+            width: self.vocabulary,
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         projected_points(limits)
     }
@@ -550,7 +675,7 @@ impl EntryTuning for ShapeRowsTuning {
             logits: inputs.state(logits(inputs, rows, vocabulary, 1)?, 0..rows)?,
             // Every other row constrained: both the masked and the free
             // path are measured.
-            mask: inputs.u32s(&[rows, words], &vec![u32::MAX; (rows * words) as usize])?,
+            mask: inputs.u32s(&[rows, words], &sparse_constraint_mask(rows, vocabulary))?,
             constrained: inputs.i32s(
                 &[rows],
                 &(0..rows).map(|row| (row % 2) as i32).collect::<Vec<_>>(),
@@ -609,6 +734,12 @@ impl EntryTuning for SampleRowsTuning {
         Ok(vec![("V", self.vocabulary)])
     }
 
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Elementwise {
+            width: self.vocabulary,
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         projected_points(limits)
     }
@@ -626,7 +757,7 @@ impl EntryTuning for SampleRowsTuning {
         let result = inputs.scratch(Element::i32(), &[rows, 2])?;
         Ok(vec![SampleRowsCase {
             logits: logits(inputs, rows, self.vocabulary, 2)?,
-            mask: inputs.u32s(&[rows, words], &vec![u32::MAX; (rows * words) as usize])?,
+            mask: inputs.u32s(&[rows, words], &sparse_constraint_mask(rows, self.vocabulary))?,
             // Every other row constrained: both the masked and the free
             // path are measured.
             constrained: inputs.i32s(

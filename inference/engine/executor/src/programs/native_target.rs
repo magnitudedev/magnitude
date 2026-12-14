@@ -9,22 +9,25 @@
 use super::{
     Branded, Chain, DeviceSubmission, TargetProgram,
     graph::readout::{
-        BoundTargetReadoutGraphs, ReadoutClass, ReadoutKind, certifies, shapes, write_selection,
+        BoundTargetReadoutGraphs, PreparedFeatureInputs, ReadoutClass, ReadoutKind, certifies,
+        shapes, write_selection,
     },
     native_target_graph::{
-        BankRun, BoundTargetGraphs, EntryTokens, GroupBuffers, LaunchControl, LaunchControlLayout, TokenRow,
+        BankRun, BoundTargetGraphs, CarryPorts, EntryTokens, GroupBuffers, LaunchControl, LaunchControlLayout,
+        TokenRow, complete, packed_selection_scores,
     },
 };
 use crate::device_table::{SelectedRead, SubmittedRead};
 use crate::host_tables::HostTableError;
 use crate::stored_table::{NoticeStep, StepRows, StoredTable};
+use crate::operators::attention::graph::{AttentionReadControls, IndexerHistoryPorts};
 use crate::operators::attention::pooled::ListPorts;
 use crate::operators::block::{BankPorts, HistoryPorts};
 use crate::operators::streams::ResidualCarry;
-use crate::experts::StepRoute;
-use crate::operators::routed::split::{RunStage, SplitPorts, SplitValues};
+use crate::experts::{AheadOf, DecodeRow, StepRoute};
+use crate::operators::routed::split::{RunStage, SplitPorts};
 use crate::{
-    ConditioningRef, ConditioningSlice, DeviceError, GraphOutputTensor, InvariantError,
+    DeviceError, GraphOutputTensor, InvariantError,
     NativeGraphOutputLease, NativeGraphWorkspaceLease, SubmitError, TargetGraphOutputLease,
     TargetGraphWorkspaceLease, TargetLaunchCore, TargetLaunchWorkspace, TargetTokens,
     ValidatedTargetLaunch, completion::CompletionWaiter, native::AttestedState,
@@ -37,17 +40,13 @@ use seismic::{
     Device, Element, NativeGraphCompletion, NativeGraphOutputs, NativeGraphPlan,
     NativeGraphSequence, NativePort, NativeQueue, Tensor,
 };
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc, time::Instant};
+use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc, time::Instant};
 
 fn invalid(detail: impl Into<String>) -> SubmitError {
     SubmitError::Invariant(InvariantError {
         context: "native target program",
         detail: detail.into(),
     })
-}
-
-fn device(error: impl ToString) -> SubmitError {
-    SubmitError::Device(DeviceError::Execution(error.to_string()))
 }
 
 /// Host tokens as entry input rows: the `sample_rows` result layout
@@ -75,34 +74,6 @@ fn padded_spans(visible: &[u8], segments: u64, padded: u64) -> Vec<u8> {
         .collect()
 }
 
-/// Whether a selected read scores in a launch whose rows read the block-key
-/// history `blocks` over `segments` spans a row: whether some row has more
-/// than `selected` complete blocks, the block rows it sees and its own when
-/// it completes one (`indexer_select`). A launch where none does reads every
-/// row's whole history through the class that does not score.
-fn selection_scores(blocks: &HistoryControls, segments: u64, selected: u64) -> bool {
-    let word = |bytes: &[u8], at: usize| {
-        i64::from(i32::from_le_bytes([
-            bytes[at],
-            bytes[at + 1],
-            bytes[at + 2],
-            bytes[at + 3],
-        ]))
-    };
-    let row = (segments as usize * 8).max(1);
-    blocks
-        .visible
-        .chunks_exact(row)
-        .zip(blocks.destinations.chunks_exact(4))
-        .any(|(spans, destination)| {
-            let seen = spans
-                .chunks_exact(8)
-                .map(|span| word(span, 4) - word(span, 0))
-                .sum::<i64>();
-            let own = i64::from(word(destination, 0) >= 0);
-            seen + own > selected as i64
-        })
-}
 
 fn i32_bytes(values: &[i32]) -> Vec<u8> {
     values
@@ -111,57 +82,276 @@ fn i32_bytes(values: &[i32]) -> Vec<u8> {
         .collect()
 }
 
-/// Step `sequence`'s words (`routed_step`'s `sequence`): the u64 sequence
-/// as its pair, STEP_LOW and STEP_HIGH.
-fn step_bytes(step: u64) -> Vec<u8> {
-    use magnitude_kernels::constants::{STEP_HIGH, STEP_LOW, STEP_WORDS};
-    let mut words = [0u32; STEP_WORDS as usize];
-    words[STEP_LOW as usize] = step as u32;
-    words[STEP_HIGH as usize] = (step >> 32) as u32;
-    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+/// Step `sequence`'s words (`routed_step`'s `sequence`) as bytes.
+fn step_bytes(step: u64, front: u32, active_rows: u32) -> Vec<u8> {
+    magnitude_kernels::step_words_for(step, front, active_rows)
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect()
 }
 
 /// Observe every run, even after a failure, so none is still executing when
 /// the caller regains the storage the runs use. The first failure is reported.
 fn wait_all(completions: Vec<NativeGraphCompletion>) -> Result<(), SubmitError> {
     completions.into_iter().fold(Ok(()), |outcome, completion| {
-        outcome.and(completion.wait().map_err(device))
+        outcome.and(completion.wait().map_err(SubmitError::from_call))
     })
+}
+
+/// Doubling submission-chunk schedule (`4, 8, 16, 32, 32, …` runs per queue
+/// submission, capped at [`Self::MAX_LIMIT`]): the single owner used both by
+/// [`StepSubmitter`] at execution time and by
+/// [`crate::ExecutionPlan::command_buffer_capacity`] when sizing the command
+/// queue at load time. Starting at `4` keeps `Entry` (which ends on an
+/// `MTLSharedEvent` on Metal) and the leading blocks (`Block 0..`) in the same
+/// `DirectBatch`, eliminating the `Entry`-only micro-submission cut
+/// (`Sub 1 -> Sub 2`) that triggers intermittent +260–330 ms Metal queue
+/// stalls on macOS / Apple Silicon while preserving fast first-chunk launch.
+/// Capping decode at `32` leaves decode steps (4 + 8 + 16 + 32 = 60 runs)
+/// unchanged while bounding very deep models. Prefill runs process up to 512
+/// rows per dispatch (orders of magnitude heavier per run than decode), so
+/// prefill caps at `4` runs per submission to keep every single queue
+/// submission well below OS/driver/hypervisor GPU hang watchdogs (Windows WDDM
+/// 2s TDR, Linux `amdgpu` / SR-IOV `lockup_timeout`, macOS Metal watchdog)
+/// with negligible (< 0.1%) submission boundary overhead.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SubmissionChunks {
+    limit: usize,
+    max_limit: usize,
+}
+
+impl SubmissionChunks {
+    /// Maximum runs batched into a single decode queue submission.
+    const DECODE_MAX_LIMIT: usize = 32;
+    /// Maximum runs batched into a single prefill queue submission.
+    const PREFILL_MAX_LIMIT: usize = 4;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            limit: 4,
+            max_limit: Self::DECODE_MAX_LIMIT,
+        }
+    }
+
+    pub(crate) const fn prefill() -> Self {
+        Self {
+            limit: 4,
+            max_limit: Self::PREFILL_MAX_LIMIT,
+        }
+    }
+
+    /// Reset chunk limit after a synchronous mid-step GPU drain
+    /// (`wait_completion`), preserving this schedule's `max_limit`:
+    /// `2` coalesces `DecodeBack(L) + DecodeFront(L+1)` on consecutive split
+    /// layers into one submission while immediately flushing `DecodeBack(L) +
+    /// Whole(L+1)` so a drained GPU never sits idle while 8–32 gated `Whole`
+    /// layers are bound on the host.
+    pub(crate) const fn after_drain(self) -> Self {
+        Self {
+            limit: 2,
+            max_limit: self.max_limit,
+        }
+    }
+
+    const fn limit(self) -> usize {
+        self.limit
+    }
+
+    fn advance(&mut self) {
+        self.limit = self.limit.saturating_mul(2).min(self.max_limit);
+    }
+
+    /// Number of queue submissions required for `runs` queued runs under
+    /// `schedule`.
+    fn count_with(mut schedule: Self, mut runs: usize) -> usize {
+        let mut chunks = 0;
+        while runs > 0 {
+            chunks += 1;
+            runs = runs.saturating_sub(schedule.limit());
+            schedule.advance();
+        }
+        chunks
+    }
+
+    /// Number of queue submissions required for `runs` decode runs.
+    pub(crate) fn count(runs: usize) -> usize {
+        Self::count_with(Self::new(), runs)
+    }
+
+    /// Number of queue submissions required for `runs` prefill runs.
+    pub(crate) fn count_prefill(runs: usize) -> usize {
+        Self::count_with(Self::prefill(), runs)
+    }
 }
 
 /// Submits a step's runs in sequences of doubling length (1, 2, 4, … runs):
 /// the device starts on the first run as soon as it is queued, and each
 /// sequence is queued while the device executes the previous ones, so a step
-/// of N runs has about log2(N) submission boundaries instead of N. Every
-/// run replays one of the graphs its family's slots hold
+/// of N runs has about log2(N) submission boundaries instead of N. Every run
+/// replays one of the graphs its family's slots hold
 /// (`seismic::NativeGraphFamily::launch`), so a sequence of any length and
 /// mix of places and classes records nothing once each shape has run. A
 /// scratch-served chain's submissions are its release's boundaries
 /// ([`RunningRelease`]).
+/// One queued `OnceStage::Fill` awaiting producer-enqueued host-tier -> VRAM
+/// scratch DMA (`ExpertTransport::submit_prefill_dma`) before its consuming
+/// `Pass` runs on `NativeQueue::Compute`.
+struct PendingPrefillDma {
+    bank: Arc<crate::experts::ExpertBank>,
+    group: u64,
+    block: usize,
+    layer: usize,
+    place: usize,
+    sequence: u64,
+    window: u64,
+    front_epoch: std::num::NonZeroU64,
+}
+
+/// RAII guard for a generation-scoped prefill `Pass` reader reservation.
+///
+/// Guarantees by construction:
+/// - Early return before GPU submission (`backs.next()` empty, attach error, or
+///   subsequent place sync error) closes reader admission with 0 readers so the
+///   generation retires cleanly once the producer stops.
+/// - Normal GPU submission registers the completion and closes reader admission
+///   atomically via `ExpertBank::track_pass_completion`.
+/// - Failed submission or unwind after an accepted GPU submission quarantines
+///   the generation so uncertain GPU storage is never prematurely freed.
+struct TrackedPrefillPass {
+    bank: Arc<crate::experts::ExpertBank>,
+    key: crate::experts::transport::PassKey,
+    closes_generation: bool,
+    submitted: bool,
+    finalized: bool,
+}
+
+impl TrackedPrefillPass {
+    fn new(
+        bank: Arc<crate::experts::ExpertBank>,
+        key: crate::experts::transport::PassKey,
+        closes_generation: bool,
+    ) -> Self {
+        Self { bank, key, closes_generation, submitted: false, finalized: false }
+    }
+
+    fn close_empty(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            if self.closes_generation {
+                self.bank.transport().close_pass_readers(self.key);
+            }
+        }
+    }
+
+    fn quarantine(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            self.bank.transport().quarantine_pass(self.key);
+        }
+    }
+}
+
+impl Drop for TrackedPrefillPass {
+    fn drop(&mut self) {
+        if self.finalized {
+            return;
+        }
+        if self.submitted {
+            self.bank.transport().quarantine_pass(self.key);
+        } else {
+            self.bank.transport().close_pass_readers(self.key);
+        }
+    }
+}
+
+pub(crate) struct ReservedUnifiedFlight {
+    bank: Arc<crate::experts::ExpertBank>,
+    gen: u64,
+    committed: bool,
+}
+
+impl ReservedUnifiedFlight {
+    pub(crate) fn new(bank: Arc<crate::experts::ExpertBank>, gen: u64) -> Self {
+        Self {
+            bank,
+            gen,
+            committed: false,
+        }
+    }
+}
+
+impl Drop for ReservedUnifiedFlight {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.bank.cancel_unified_decode_flight(self.gen);
+        }
+    }
+}
+
 struct StepSubmitter<'p> {
     device: Device,
     release: Option<RunningRelease<'p>>,
     sequence: NativeGraphSequence,
     queued: usize,
-    limit: usize,
-    completions: Vec<NativeGraphCompletion>,
+    schedule: SubmissionChunks,
+    completions: Vec<(u64, NativeGraphCompletion)>,
+    /// Monotonic counter assigned to each non-empty `Compute` submission
+    /// flushed via `flush()`, so `enqueue_prefill_dma` can wait on the exact
+    /// `Front(L)` submission that wrote a set's `routed_scratch_request`
+    /// words instead of draining unrelated later compute (`Pass`/`Combine`).
+    flush_epoch: u64,
+    /// Highest `flush_epoch` already observed complete on the `Compute` queue.
+    waited_epoch: u64,
+    /// Set if an intermediate `flush_and_wait` failed after popping its
+    /// completion from `self.completions`, so `refuse()` never treats the
+    /// device as drained when a waited submission faulted.
+    wait_failed: bool,
+    /// Expert banks whose async `DecodeReactor` received committed unified
+    /// streamed decode layers during this submission, with the highest `gen`
+    /// committed per bank, drained through that generation after GPU completion
+    /// in `TargetOutput::complete` or fully in `StepSubmitter::abandon_unsubmitted`.
+    decode_reactor_banks: Vec<(Arc<crate::experts::ExpertBank>, u64)>,
+    /// Reserved host-gated unified decode flight queued as the terminal graph
+    /// in `self.sequence`: flushed immediately in `queue_as_with_unified`,
+    /// committed to `DecodeReactor` right before `sequence.submit()` (so even a
+    /// synchronous backend `stream.synchronize()` fallback sees it awake),
+    /// cancelled via `Drop` if submission never runs, or failed/unblocked via
+    /// `fail_unified_decode_flights()` on submission error or partial issue
+    /// failure.
+    pending_unified: Option<ReservedUnifiedFlight>,
+    /// Queued `OnceStage::Fill` launches whose host-tier -> scratch DMA will
+    /// be coalesced and submitted right before their consuming `Pass` without
+    /// draining `Compute` or calling `cuEventSynchronize`.
+    pending_prefill_dma: Vec<PendingPrefillDma>,
+    /// Exclusive host-visible per-layer prompt route buffers for grouped
+    /// prefill chains (`GroupBuffers::acquire_prompt_routes`), attached to the
+    /// last step of the chain so `TargetOutput::complete` emits
+    /// `Told::PromptRoutes` after all GPU completions finish.
+    prompt_routes: Option<PromptRoutesCapture>,
     /// The stored-table reads of the runs since the last submission, the
     /// first `queued_reads` of them the queued runs', then of the submitted
     /// runs.
     pending_reads: Vec<StoredRead>,
     queued_reads: usize,
     reads: Vec<StoredRead>,
+    /// Pre-queued stored-table steps whose gates/reads have not yet been bound
+    /// into a block run; abandoned on error so they never poison the table.
+    prequeued_reads: Vec<StoredRead>,
     /// The landed reads of the runs since the last submission, the first
     /// `queued_landed` of them the queued runs', then of the submitted
     /// runs.
     pending_landed: Vec<SelectedRead>,
     queued_landed: usize,
     landed: Vec<SubmittedRead>,
+    /// Most recent measured completion wait duration, used to scale the
+    /// non-blocking poll budget to a bounded fraction of layer duration.
+    last_wait: Option<std::time::Duration>,
+    retained: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 /// A scratch-served chain's release of its load's expert bank beside its
 /// running steps (`ExpertBank::release_running`), taken at each submission
-/// of its runs: the bank, the chain's first and last steps, what reads
+/// of its runs: the bank, the chain's prompt group, what reads
 /// memory, the last block every pass of which is queued and the last
 /// submitted, and the block a cut's install awaits the submission of. A
 /// chain's encoding is throttled by the device, so its submissions come at
@@ -171,7 +361,7 @@ struct StepSubmitter<'p> {
 /// the chain's end.
 struct RunningRelease<'p> {
     bank: Arc<crate::experts::ExpertBank>,
-    chain: (u64, u64),
+    chain: crate::experts::ScratchGroup,
     pressure: &'p dyn Fn() -> Option<crate::domain::RunningPressure>,
     queued: Option<usize>,
     submitted: Option<usize>,
@@ -193,25 +383,65 @@ impl StoredRead {
 }
 
 impl<'p> StepSubmitter<'p> {
-    fn new(device: &Device, release: Option<RunningRelease<'p>>) -> Self {
+    fn new(device: &Device, release: Option<RunningRelease<'p>>, prefill: bool) -> Self {
         Self {
             device: device.clone(),
             release,
             sequence: device.native_sequence(NativeQueue::Compute),
             queued: 0,
-            limit: 1,
+            schedule: if prefill {
+                SubmissionChunks::prefill()
+            } else {
+                SubmissionChunks::new()
+            },
             completions: Vec::new(),
+            flush_epoch: 0,
+            waited_epoch: 0,
+            wait_failed: false,
+            decode_reactor_banks: Vec::new(),
+            pending_unified: None,
+            pending_prefill_dma: Vec::new(),
+            prompt_routes: None,
             pending_reads: Vec::new(),
             queued_reads: 0,
             reads: Vec::new(),
+            prequeued_reads: Vec::new(),
             pending_landed: Vec::new(),
             queued_landed: 0,
             landed: Vec::new(),
+            last_wait: None,
+            retained: Vec::new(),
         }
+    }
+
+    /// Host-visible `[rows, K]` `i32` route chunked buffer override for block
+    /// `index` when capturing grouped-prefill per-row routes.
+    fn prompt_routes_buffer(&self, index: usize) -> Option<&super::native_target_graph::ChunkedRowBuffer> {
+        self.prompt_routes.as_ref().and_then(|capture| capture.lease.routes(index))
     }
 
     /// The next run queued reads a stored table at its step `value`.
     fn reads(&mut self, table: Arc<StoredTable>, value: u64) {
+        self.pending_reads.push(StoredRead { table, value });
+    }
+
+    /// Track a pre-queued stored-table step until its n-gram block binds it
+    /// into the graph (`activate_prequeued_read`), so an earlier error abandons
+    /// it instead of leaking or poisoning the table.
+    fn prequeue_read(&mut self, table: Arc<StoredTable>, value: u64) {
+        self.prequeued_reads.push(StoredRead { table, value });
+    }
+
+    /// Move a previously pre-queued stored-table step into `pending_reads` now
+    /// that its n-gram block is binding its gate and read signal into the run.
+    fn activate_prequeued_read(&mut self, table: Arc<StoredTable>, value: u64) {
+        if let Some(pos) = self
+            .prequeued_reads
+            .iter()
+            .position(|read| Arc::ptr_eq(&read.table, &table) && read.value == value)
+        {
+            self.prequeued_reads.remove(pos);
+        }
         self.pending_reads.push(StoredRead { table, value });
     }
 
@@ -220,13 +450,99 @@ impl<'p> StepSubmitter<'p> {
         self.pending_landed.push(read);
     }
 
-    /// After a failure, once the submitted runs completed: the stored-table
-    /// steps and the landed reads (dropped unsubmitted) of runs never
-    /// submitted read nothing.
-    fn abandon_unsubmitted(self) {
+    /// After a failure, once `wait_all` has observed already-submitted runs
+    /// (`drained == true` iff every submitted compute run is proven complete):
+    /// retire the stored-table reads of already-submitted runs so their failure
+    /// records are not leaked, settle decode DMA landings safely by their
+    /// `ComputeUse` state, and abandon the stored-table steps of runs never
+    /// submitted (whose landed reads drop unsubmitted).
+    fn abandon_unsubmitted(self, drained: bool, error: &SubmitError) {
+        for (bank, max_gen) in self.decode_reactor_banks {
+            let _ = bank.drain_decode_reactor_through(max_gen);
+        }
+        drop(self.pending_prefill_dma);
+        for read in self.reads {
+            if !drained {
+                read.table.abort(error.to_string());
+            }
+            read.table.retire(read.value);
+        }
         for read in self.pending_reads {
+            if drained {
+                let _ = read.table.abandon(read.value);
+            } else {
+                read.table.abort(error.to_string());
+            }
+        }
+        for read in self.prequeued_reads {
             let _ = read.table.abandon(read.value);
         }
+    }
+
+    /// The steps of a chain whose runs all queued (`queue_chain`): each
+    /// launch with its command sequences and expert step, the last taking
+    /// every read.
+    fn into_steps(self, runs: Chain<((ValidatedTargetLaunch, Banked), QueuedRuns)>) -> Chain<(ValidatedTargetLaunch, DeviceStep)> {
+        // Each launch takes its command sequences, from where the
+        // launch before it ended.
+        let mut completions = self.completions.into_iter().map(|(_, completion)| completion);
+        let mut taken = 0;
+        let mut steps = runs.map(|((launch, banked), runs)| {
+            let step = DeviceStep {
+                readout: runs.readout,
+                commits: runs.commits,
+                cold_prep: runs.cold_prep,
+                completions: completions.by_ref().take(runs.sequences - taken).collect(),
+                stored_reads: Vec::new(),
+                landed_reads: Vec::new(),
+                expert_step: banked.map(|(_, step)| step),
+                retained: Vec::new(),
+                decode_reactor_banks: Vec::new(),
+                prompt_routes: None,
+            };
+            taken = runs.sequences;
+            (launch, step)
+        });
+        // Every launch's reads are queued before the first ends, and
+        // a chain of several launches is one request that commits as
+        // one: its last step, which completes once every read's gate
+        // opened, takes them all.
+        let (_, last) = steps.last_mut();
+        last.stored_reads = self.reads;
+        last.landed_reads = self.landed;
+        last.retained = self.retained;
+        last.decode_reactor_banks = self.decode_reactor_banks;
+        last.prompt_routes = self.prompt_routes;
+        steps
+    }
+
+    /// The refusal of a chain whose runs failed to queue (`queue_chain`):
+    /// runs already submitted are observed, the rest abandoned, and each
+    /// expert step refused.
+    fn refuse(mut self, error: SubmitError, steps: Chain<(ValidatedTargetLaunch, Banked)>) -> super::ChainRefusal {
+        // The failure is reported; outcomes of runs submitted before
+        // it matter only for draining the device. Runs still queued
+        // are dropped unsubmitted, and their stored-table steps
+        // read nothing.
+        let remaining_drained = wait_all(
+            std::mem::take(&mut self.completions)
+                .into_iter()
+                .map(|(_, completion)| completion)
+                .collect(),
+        )
+        .is_ok();
+        let drained = !self.wait_failed && remaining_drained && !error.is_device_lost();
+        self.abandon_unsubmitted(drained, &error);
+        // The device is past the chain's runs: each step is refused,
+        // none fed, as no run of the chain's is known to have written
+        // its records. A watcher that panicked fails the load.
+        let (chain, expert_steps) = steps.unzip();
+        let watcher = expert_steps.into_iter().flatten().map(|(_, step)| step.refuse()).filter_map(Result::err).reduce(|first, _| first);
+        let error = match watcher {
+            Some(failure) => invalid(format!("{error}; {failure}")),
+            None => error,
+        };
+        super::ChainRefusal { error, chain }
     }
 
     /// Queue `ready`, `register` given its outputs before anything queued
@@ -248,16 +564,44 @@ impl<'p> StepSubmitter<'p> {
         sampled: bool,
         register: impl FnOnce(&NativeGraphOutputs),
     ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
+        self.queue_as_with_unified(ready, sampled, None, |outputs| {
+            register(outputs);
+            Ok(())
+        })
+    }
+
+    fn queue_as_with_unified(
+        &mut self,
+        ready: seismic::ReadyNativeGraphRun<'_>,
+        sampled: bool,
+        unified: Option<ReservedUnifiedFlight>,
+        register: impl FnOnce(&NativeGraphOutputs) -> Result<(), SubmitError>,
+    ) -> Result<(NativeGraphOutputs, Option<seismic::NativeSpans>), SubmitError> {
+        assert!(
+            self.pending_unified.is_none(),
+            "host-gated unified flight must flush immediately as the terminal graph of its sequence"
+        );
         let (outputs, spans) = match sampled {
-            true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(device)?,
-            false => (ready.queue(&mut self.sequence).map_err(device)?, None),
+            true => ready.queue_sampled(&mut self.sequence).map(|(outputs, spans)| (outputs, Some(spans))).map_err(SubmitError::from_call)?,
+            false => (ready.queue(&mut self.sequence).map_err(SubmitError::from_call)?, None),
         };
-        register(&outputs);
+        register(&outputs)?;
+        if let Some(flight) = unified {
+            self.pending_unified = Some(flight);
+        }
         (self.queued_reads, self.queued_landed) = (self.pending_reads.len(), self.pending_landed.len());
         self.queued += 1;
-        if self.queued == self.limit {
+        if self.pending_unified.is_some() {
+            // Host-gated unified decode flights park the GPU compute stream on
+            // `WAIT_VALUE_32(land_gate >= gen)` until `finish_flush()` commits
+            // `gen` to `DecodeReactor`. Submit immediately so no subsequent
+            // graph (unified or non-unified) can follow it in the same
+            // sequence and block `cuGraphExec*SetParams` before `finish_flush()`
+            // wakes the reactor.
             self.flush()?;
-            self.limit *= 2;
+        } else if self.queued == self.schedule.limit() {
+            self.flush()?;
+            self.schedule.advance();
         }
         Ok((outputs, spans))
     }
@@ -277,13 +621,217 @@ impl<'p> StepSubmitter<'p> {
         register: impl FnOnce(&NativeGraphOutputs),
     ) -> Result<(), SubmitError> {
         self.flush()?;
-        if !self.device.backend().fills_beside_compute() {
+        if self.device.backend() != seismic::BackendName::Cuda {
             return self.queue(ready, register).map(drop);
         }
         let mut sequence = self.device.native_sequence(NativeQueue::Fill);
-        let outputs = ready.queue(&mut sequence).map_err(device)?;
+        let outputs = ready.queue(&mut sequence).map_err(SubmitError::from_call)?;
         register(&outputs);
-        self.completions.push(sequence.submit().map_err(device)?);
+        self.completions.push((0, sequence.submit().map_err(SubmitError::from_call)?));
+        Ok(())
+    }
+
+    /// Compute submission epoch of the graph most recently queued into
+    /// `self.sequence`: `self.flush_epoch` if `queue()` just flushed it, or
+    /// `self.flush_epoch + 1` if it is still buffered for the next `flush()`.
+    fn last_queued_epoch(&self) -> std::num::NonZeroU64 {
+        let epoch = if self.queued == 0 {
+            self.flush_epoch
+        } else {
+            self.flush_epoch + 1
+        };
+        std::num::NonZeroU64::new(epoch)
+            .expect("last_queued_epoch called before any Compute graph was queued")
+    }
+
+    /// Wait until the `Compute` submission at `epoch` (and, by FIFO queue
+    /// order, every earlier `Compute` submission) has completed on the GPU,
+    /// without draining later submissions already in flight.
+    fn wait_through_epoch(&mut self, epoch: std::num::NonZeroU64) -> Result<(), SubmitError> {
+        let epoch = epoch.get();
+        if self.waited_epoch >= epoch {
+            return Ok(());
+        }
+        if self.flush_epoch < epoch {
+            self.flush()?;
+        }
+        let pos = self
+            .completions
+            .iter()
+            .position(|(e, _)| *e == epoch)
+            .expect("front compute submission epoch must be tracked in completions");
+        let (_, completion) = self.completions.remove(pos);
+        self.wait_completion(Some(completion))?;
+        self.waited_epoch = self.waited_epoch.max(epoch);
+        Ok(())
+    }
+
+    /// Wait on the host condvar for `Copies` async-DMA `PrefillFill` sync
+    /// handles covering `(block, set, window)` and attach a cross-stream
+    /// `cuStreamWaitEvent` (`follow_transfer`) before `Pass` runs on
+    /// `NativeQueue::Compute` — zero `routed_round`, zero `routed_copy`, zero
+    /// `cuEventSynchronize` drains.
+    ///
+    /// Returns `Some(TrackedPrefillPass)` carrying the atomically published
+    /// generation token so `Pass(L)` registers its GPU completion against that
+    /// exact generation (or closes reader admission cleanly on 0-reader abort).
+    fn enqueue_prefill_dma(
+        &mut self,
+        block: usize,
+        set: &std::ops::Range<usize>,
+        window: u64,
+        closes_generation: bool,
+        shared_set_generation: bool,
+    ) -> Result<Option<TrackedPrefillPass>, SubmitError> {
+        if self.pending_prefill_dma.is_empty() {
+            return Ok(None);
+        }
+        let (matching, remaining): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_prefill_dma)
+            .into_iter()
+            .partition(|p| p.block == block && set.contains(&p.place) && p.window == window);
+        self.pending_prefill_dma = remaining;
+        if matching.is_empty() {
+            return Ok(None);
+        }
+        // Flush any queued independent Compute work (`Front`/`Combine`) first
+        // so the GPU stays busy while awaiting the host-side `Copies` sync.
+        self.flush()?;
+        let bank = matching[0].bank.clone();
+        let group = matching[0].group;
+        let layer = matching[0].layer;
+        if bank.parks().kept() {
+            let max_sequence = matching
+                .iter()
+                .map(|p| p.sequence)
+                .max()
+                .expect("matching is non-empty");
+            if bank.parks().prefill_front_visible(layer) < max_sequence {
+                // On boundary-parked backends (Vulkan), `OnceStage::Fill` is
+                // skipped under `tier_copy_dma`, so no park boundary orders
+                // `Front`'s host-visible `routed_scratch_request` writes.
+                // Wait only on the `Front` submission epoch that wrote this
+                // set's requests — never draining unrelated later `Pass` /
+                // `Combine` / next-layer `Front` submissions already running
+                // on the GPU — before exposing `layer` through `max_sequence`
+                // to `Requests::serve`.
+                let need_epoch = matching
+                    .iter()
+                    .map(|p| p.front_epoch)
+                    .max()
+                    .expect("matching is non-empty");
+                self.wait_through_epoch(need_epoch)?;
+                bank.parks().mark_prefill_front_visible(layer, max_sequence);
+            }
+        }
+        let mut tracked: Option<TrackedPrefillPass> = None;
+        for pending in matching {
+            let ready = pending
+                .bank
+                .transport()
+                .take_prefill_sync(pending.layer, pending.sequence, pending.window)
+                .map_err(SubmitError::execution)?;
+            match &tracked {
+                Some(existing) => {
+                    debug_assert_eq!(
+                        existing.key.generation, ready.generation,
+                        "all places in pass set ({layer}, {:?}, {window}) share one ScratchGenId",
+                        set,
+                    );
+                }
+                None => {
+                    tracked = Some(TrackedPrefillPass::new(
+                        bank.clone(),
+                        crate::experts::transport::PassKey {
+                            generation: ready.generation,
+                            group,
+                            layer,
+                            set_start: if shared_set_generation { 0 } else { set.start },
+                            window,
+                        },
+                        closes_generation,
+                    ));
+                }
+            }
+            for sync in ready.syncs {
+                self.follow_transfer(sync)?;
+            }
+        }
+        Ok(tracked)
+    }
+
+    /// Commit any pending unified decode flight before `sequence.submit()` so
+    /// `DecodeReactor` is already awake to serve `WAIT_VALUE_32` if trailing
+    /// event recording fails and the backend falls back synchronously to
+    /// `stream.synchronize()`. Any submission failure or partial issue failure
+    /// immediately faults and unblocks `DecodeReactor` through `flight.gen` so
+    /// unissued GPU flights cannot wedge `drain_decode_reactor_through()`.
+    fn submit_sequence_with_unified(
+        &mut self,
+        sequence: NativeGraphSequence,
+        issue_failure_reason: &str,
+    ) -> Result<Option<NativeGraphCompletion>, SubmitError> {
+        if sequence.is_empty() {
+            return Ok(None);
+        }
+        let unified = self.pending_unified.take().map(|mut flight| {
+            let bank = flight.bank.clone();
+            let gen = flight.gen;
+            flight.committed = true;
+            bank.commit_unified_decode_flight(gen);
+            self.track_decode_reactor(bank.clone(), gen);
+            (bank, gen)
+        });
+        match sequence.submit() {
+            Ok(completion) if completion.has_issue_failure() => {
+                if let Some((bank, gen)) = unified {
+                    bank.fail_unified_decode_flights(gen, issue_failure_reason);
+                }
+                Ok(Some(completion))
+            }
+            Ok(completion) => Ok(Some(completion)),
+            Err(err) => {
+                if let Some((bank, gen)) = unified {
+                    bank.fail_unified_decode_flights(gen, "GPU compute sequence submission failed");
+                }
+                Err(SubmitError::from_call(err))
+            }
+        }
+    }
+
+    /// Submit the current compute sequence containing `Pass(L)` immediately
+    /// (BEFORE `Combine(L)` and `Front(L+1)`) and register its completion with
+    /// `ExpertTransport` against `tracked.key.generation` so `Requests::serve`
+    /// retires `Pass(L)`'s `ScratchRing` + `WindowTable` generation only after
+    /// the GPU pass finishes. On submission error or post-submit failure,
+    /// quarantines the generation rather than freeing uncertain GPU storage.
+    fn flush_tracked_pass(&mut self, mut tracked: TrackedPrefillPass) -> Result<(), SubmitError> {
+        self.queued = 0;
+        let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
+        match self.submit_sequence_with_unified(sequence, "tracked GPU pass issue failed partway") {
+            Ok(Some(completion)) if completion.has_issue_failure() => {
+                tracked.quarantine();
+                self.wait_completion(Some(completion))?;
+                unreachable!("a completion with an issue failure must return Err from wait()");
+            }
+            Ok(Some(completion)) => {
+                tracked.submitted = true;
+                if tracked.closes_generation {
+                    tracked.bank.track_pass_completion(tracked.key, completion);
+                } else {
+                    tracked.bank.register_pass_reader(tracked.key, completion);
+                }
+                tracked.finalized = true;
+                self.finish_flush();
+            }
+            Ok(None) => {
+                tracked.close_empty();
+                (self.queued_reads, self.queued_landed) = (0, 0);
+            }
+            Err(err) => {
+                tracked.quarantine();
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
@@ -291,19 +839,98 @@ impl<'p> StepSubmitter<'p> {
     /// run about to be queued stay pending. A submission is a boundary of
     /// the chain's release: every pass queued is submitted.
     fn flush(&mut self) -> Result<(), SubmitError> {
-        self.queued = 0;
         let sequence = std::mem::replace(&mut self.sequence, self.device.native_sequence(NativeQueue::Compute));
-        if !sequence.is_empty() {
-            self.completions.push(sequence.submit().map_err(device)?);
-            self.reads.extend(self.pending_reads.drain(..self.queued_reads));
-            self.landed
-                .extend(self.pending_landed.drain(..self.queued_landed).map(SelectedRead::submitted));
-            if let Some(release) = &mut self.release {
-                release.submitted = release.queued;
-                release.awaits = release.bank.release_running(release.chain, release.submitted, release.pressure);
+        self.queued = 0;
+        match self.submit_sequence_with_unified(sequence, "GPU compute sequence issue failed partway")? {
+            Some(completion) if completion.has_issue_failure() => {
+                self.wait_completion(Some(completion))?;
+                unreachable!("a completion with an issue failure must return Err from wait()");
+            }
+            Some(completion) => {
+                self.flush_epoch += 1;
+                self.completions.push((self.flush_epoch, completion));
+                self.finish_flush();
+            }
+            None => {
+                (self.queued_reads, self.queued_landed) = (0, 0);
             }
         }
+        Ok(())
+    }
+
+    fn finish_flush(&mut self) {
+        debug_assert!(
+            self.pending_unified.is_none(),
+            "pending_unified must be committed before finish_flush"
+        );
+        self.reads.extend(self.pending_reads.drain(..self.queued_reads));
+        self.landed
+            .extend(self.pending_landed.drain(..self.queued_landed).map(SelectedRead::submitted));
+        if let Some(release) = &mut self.release {
+            release.submitted = release.queued;
+            release.awaits = release.bank.release_running(release.chain, release.submitted, release.pressure);
+        }
         (self.queued_reads, self.queued_landed) = (0, 0);
+    }
+
+    fn track_decode_reactor(&mut self, bank: Arc<crate::experts::ExpertBank>, gen: u64) {
+        if let Some((_, max_gen)) = self
+            .decode_reactor_banks
+            .iter_mut()
+            .find(|(b, _)| Arc::ptr_eq(b, &bank))
+        {
+            *max_gen = (*max_gen).max(gen);
+        } else {
+            self.decode_reactor_banks.push((bank, gen));
+        }
+    }
+
+    /// Wait on a transfer batch's completion event (`cuStreamWaitEvent` on
+    /// CUDA, timeline semaphore wait on Vulkan) before running any work queued
+    /// in the current compute sequence.
+    fn follow_transfer(&mut self, sync: seismic::TransferSync) -> Result<(), SubmitError> {
+        self.sequence.follow_transfer(sync).map_err(SubmitError::from_call)
+    }
+
+    /// Adaptive non-blocking poll budget derived from the most recently
+    /// measured completion duration (`last_wait`):
+    /// - For fast decode layers (`last_wait <= 1 ms`), spins up to
+    ///   `last_wait / 2` (avoiding OS blocking-sync wakeup latency without
+    ///   over-spinning).
+    /// - For long prefill layers (`last_wait > 1 ms`), returns `Duration::ZERO`
+    ///   so the thread blocks immediately on the hardware completion event.
+    /// - Before any measurement, spins `Duration::ZERO` (pure hardware event
+    ///   wait until a fast layer is observed).
+    fn fast_poll_budget(last_wait: Option<std::time::Duration>) -> std::time::Duration {
+        match last_wait {
+            Some(dt) if dt <= std::time::Duration::from_millis(1) => dt / 2,
+            _ => std::time::Duration::ZERO,
+        }
+    }
+
+    /// Wait on a submission's completion event, polling non-blockingly for an
+    /// adaptive fraction of the measured layer duration before falling back to
+    /// blocking `wait()`.
+    /// Holds zero residency locks and uses zero `cuStreamWaitValue32`.
+    fn wait_completion(&mut self, completion: Option<NativeGraphCompletion>) -> Result<(), SubmitError> {
+        if let Some(completion) = completion {
+            let poll_budget = Self::fast_poll_budget(self.last_wait);
+            let started = std::time::Instant::now();
+            if !poll_budget.is_zero() {
+                while !completion.is_complete() {
+                    if started.elapsed() >= poll_budget {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            if let Err(err) = completion.wait() {
+                self.wait_failed = true;
+                return Err(SubmitError::from_call(err));
+            }
+            self.last_wait = Some(started.elapsed());
+            self.schedule = self.schedule.after_drain();
+        }
         Ok(())
     }
 
@@ -381,6 +1008,13 @@ pub struct TargetReadoutGraphResult {
     pub features: GraphOutputTensor,
     pub logits: Option<GraphOutputTensor>,
     pub selected: Option<GraphOutputTensor>,
+    /// The step's `[rows, 2]` (token, status) token rows in the readout's
+    /// window, of a selecting readout of a fronting load
+    /// (`TokenRowPorts`): the token row each selection was made on.
+    pub token_rows: Option<GraphOutputTensor>,
+    /// The batch row the readout's window starts at (`RowWindow`): batch
+    /// row `r` is row `r - window` of `token_rows`.
+    pub window: usize,
     /// Indices into the feature output rows, in projected logits order.
     pub projected_output_rows: Vec<usize>,
 }
@@ -406,6 +1040,112 @@ pub struct TargetOutput {
     pub stored_reads: Vec<StoredRead>,
     /// The step of a streamed load's expert bank, until it completes.
     pub(crate) expert_step: Option<crate::experts::ExpertStep>,
+    /// Device buffers/slots retained until the step's GPU completions finish.
+    #[allow(dead_code)]
+    pub(crate) retained: Vec<Box<dyn std::any::Any + Send>>,
+    pub(crate) decode_reactor_banks: Vec<(Arc<crate::experts::ExpertBank>, u64)>,
+    /// Host-visible per-layer prompt routes captured during a grouped prefill
+    /// chain, extracted and emitted to `NameLedger` in [`TargetOutput::complete`].
+    pub(crate) prompt_routes: Option<PromptRoutesCapture>,
+    /// True if submitting this step built or waited on a cold graph family
+    /// preparation (`BoundBarFamily`), so latency-sensitive callers can
+    /// distinguish cold-prep submissions from steady-state decode steps.
+    pub(crate) cold_prep: bool,
+}
+
+impl TargetOutput {
+    /// Whether this submission built or waited on a cold graph family build.
+    pub fn cold_prep(&self) -> bool {
+        self.cold_prep
+    }
+}
+
+/// Host-visible per-layer prompt routes captured during a grouped prefill
+/// chain (`GroupBuffers::acquire_prompt_routes`), extracted into
+/// [`crate::experts::PromptRoutes`] once all GPU completions of the chain
+/// finish in [`TargetOutput::complete`].
+pub(crate) struct PromptRoutesCapture {
+    lease: super::native_target_graph::PromptRoutesLease,
+    bank: Arc<crate::experts::ExpertBank>,
+    /// `(region_start, tokens, row_requests)` for each grouped launch in the
+    /// chain with host-supplied tokens.
+    spans: Vec<(u64, Box<[crate::operation::TokenId]>, Box<[Option<crate::operation::RequestId>]>)>,
+}
+
+impl PromptRoutesCapture {
+    /// Read captured per-row `[rows, K]` `i32` routes from the exclusively
+    /// owned host-visible slot into [`crate::experts::PromptRoutes`].
+    ///
+    /// Must only be called after every GPU completion of the chain has finished
+    /// (guaranteed by `DeviceSubmission::complete` calling `wait_all` before
+    /// `TargetOutput::complete`).
+    fn extract(self) -> Option<crate::experts::PromptRoutes> {
+        let total_rows: usize = self.spans.iter().map(|(_, tokens, _)| tokens.len()).sum();
+        if total_rows == 0 {
+            return None;
+        }
+        let selected = self
+            .lease
+            .iter_blocks()
+            .next()
+            .and_then(|(_, buf)| buf.tail_extents().first().copied())
+            .unwrap_or(0) as usize;
+        if selected == 0 {
+            return None;
+        }
+        let layers = self.bank.plan().layers().len();
+        let mut layer_routes: Vec<Vec<u16>> = vec![Vec::new(); layers];
+        let mut raw = Vec::<u8>::new();
+        for (block_idx, buf) in self.lease.iter_blocks() {
+            let Some(layer) = self.bank.plan().block_layer(block_idx) else {
+                continue;
+            };
+            if layer >= layers || buf.tail_extents().first().copied().unwrap_or(0) as usize != selected {
+                continue;
+            }
+            let region_rows = buf.region_rows().max(1);
+            let mut routes = Vec::with_capacity(total_rows.saturating_mul(selected));
+            let mut ok = true;
+            for (region_start, span_tokens, _) in &self.spans {
+                let count = span_tokens.len().saturating_mul(selected);
+                if count == 0 {
+                    continue;
+                }
+                let place = usize::try_from(region_start / region_rows).unwrap_or(usize::MAX);
+                let Ok(slice) = buf.place_rows(place, span_tokens.len() as u64) else {
+                    ok = false;
+                    break;
+                };
+                raw.resize(count.saturating_mul(4), 0);
+                // SAFETY: `TargetOutput::complete` runs only after all GPU
+                // completions for this chain have finished, and `self.lease`
+                // prevents any pipelined successor chain from reusing this slot.
+                if unsafe { slice.read_shared(0, &mut raw) }.is_err() {
+                    ok = false;
+                    break;
+                }
+                for chunk in raw.chunks_exact(4) {
+                    let expert = i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    routes.push(u16::try_from(expert).unwrap_or(u16::MAX));
+                }
+            }
+            if ok && routes.len() == total_rows.saturating_mul(selected) {
+                layer_routes[layer] = routes;
+            }
+        }
+        let mut tokens = Vec::with_capacity(total_rows);
+        let mut row_requests = Vec::with_capacity(total_rows);
+        for (_, span_tokens, span_requests) in self.spans {
+            tokens.extend_from_slice(&span_tokens);
+            row_requests.extend_from_slice(&span_requests);
+        }
+        Some(crate::experts::PromptRoutes {
+            tokens: tokens.into_boxed_slice(),
+            row_requests: row_requests.into_boxed_slice(),
+            layer_routes,
+            selected,
+        })
+    }
 }
 
 /// A target step's output once the step completed (or will never be used,
@@ -420,6 +1160,9 @@ pub(crate) struct CompletedTargetOutput {
     pub failures: Vec<Option<crate::WeightReadError>>,
     /// How the step's expert bank's step ended.
     pub(crate) experts: ExpertStepEnd,
+    /// The expert bank's step it ran in, of a streamed load: what the
+    /// interest ledger knows its passes by (`ElasticBank::decided`).
+    pub(crate) expert_step: Option<crate::experts::Step>,
 }
 
 /// How a step's expert bank's step ended.
@@ -447,18 +1190,41 @@ impl TargetOutput {
         mut self,
         batch: &magnitude_batching::ValidatedTargetBatch,
         recorded: Option<crate::experts::Recording>,
+        timing: crate::experts::StepTiming,
     ) -> Result<CompletedTargetOutput, crate::InvariantError> {
+        let mut reactor_error: Option<String> = None;
+        for (bank, target_gate) in self.decode_reactor_banks.drain(..) {
+            if let Err(err) = bank.drain_decode_reactor_through(target_gate) {
+                if reactor_error.is_none() {
+                    reactor_error = Some(err);
+                }
+            }
+        }
+        if let Some(detail) = reactor_error {
+            return Err(crate::InvariantError {
+                context: "decode dma reactor",
+                detail,
+            });
+        }
         let landing = std::mem::take(&mut self.landed_reads)
             .into_iter()
             .map(SubmittedRead::complete)
             .fold(None, |failure, outcome| {
                 failure.or(outcome.err().map(|detail| crate::WeightReadError { detail }))
             });
-        let step = self.expert_step.take().map(|step| match recorded {
-            Some(recording) => step.recorded(recording),
-            None => step,
+        let prompt_routes = self.prompt_routes.take().and_then(PromptRoutesCapture::extract);
+        let step = self.expert_step.take().map(|step| {
+            let step = match recorded {
+                Some(recording) => step.recorded(recording),
+                None => step,
+            };
+            match prompt_routes {
+                Some(routes) => step.with_prompt_routes(routes),
+                None => step,
+            }
         });
-        let (experts, unread) = match step.map(crate::experts::ExpertStep::complete) {
+        let expert_step = step.as_ref().map(crate::experts::ExpertStep::sequence);
+        let (experts, unread) = match step.map(|step| step.complete_with(timing)) {
             None | Some(Ok(())) => (ExpertStepEnd::Ran, None),
             Some(Err(
                 crate::experts::StepFailure::Read { rows, reason } | crate::experts::StepFailure::Site { rows, reason },
@@ -491,8 +1257,10 @@ impl TargetOutput {
         for read in &self.stored_reads {
             read.table.retire(read.value);
         }
-        let Self { boundary, readout, commits, .. } = self;
-        Ok(CompletedTargetOutput { boundary, readout, commits, failures, experts })
+        let boundary = self.boundary.take();
+        let readout = self.readout.take();
+        let commits = self.commits;
+        Ok(CompletedTargetOutput { boundary, readout, commits, failures, experts, expert_step })
     }
 }
 
@@ -500,19 +1268,27 @@ impl TargetOutput {
 struct DeviceStep {
     readout: Option<TargetReadoutGraphResult>,
     commits: CommitSpan,
+    cold_prep: bool,
     completions: Vec<NativeGraphCompletion>,
     landed_reads: Vec<SubmittedRead>,
     stored_reads: Vec<StoredRead>,
     expert_step: Option<crate::experts::ExpertStep>,
+    retained: Vec<Box<dyn std::any::Any + Send>>,
+    decode_reactor_banks: Vec<(Arc<crate::experts::ExpertBank>, u64)>,
+    prompt_routes: Option<PromptRoutesCapture>,
 }
 
 /// One launch of a chain once its readout is queued: its readout, its
 /// commit span, and where its command sequences end in the chain's
 /// (`StepSubmitter`). A launch's begin where the one before it ends.
+/// A launch's expert step and the bank serving it, of a streamed load.
+type Banked = Option<(Arc<crate::experts::ExpertBank>, crate::experts::ExpertStep)>;
+
 struct QueuedRuns {
     readout: Option<TargetReadoutGraphResult>,
     commits: CommitSpan,
     sequences: usize,
+    cold_prep: bool,
 }
 
 /// The rows of the launch-row buffers a launch of a chain owns: the draft
@@ -530,7 +1306,7 @@ struct ChainRegion {
     /// The region's first row.
     start: u64,
     /// The buffers of the launch's group.
-    group: Rc<GroupBuffers>,
+    group: Arc<GroupBuffers>,
 }
 
 /// A chain's output slots: each launch's, which its entry writes, and the
@@ -553,23 +1329,62 @@ impl<'l> OutputRotation<'l> {
         Self { slots, free }
     }
 
-    /// Activate the slot of the launch at `place` for its entry's `plan`.
-    fn entry(&mut self, place: usize, plan: &NativeGraphPlan) -> Result<(usize, NativeGraphOutputs), SubmitError> {
-        let outputs = self.slots[place].activate(plan).map_err(SubmitError::Invariant)?;
-        Ok((place, outputs))
+    /// Activate the slot of the launch at `place` for its entry's `plan`,
+    /// queue into it via `queue`, and park the active outputs in that slot.
+    fn entry(
+        &mut self,
+        place: usize,
+        plan: &NativeGraphPlan,
+        queue: impl FnOnce(NativeGraphOutputs) -> Result<NativeGraphOutputs, SubmitError>,
+    ) -> Result<usize, SubmitError> {
+        let active = self.slots[place]
+            .activate(plan)
+            .map_err(SubmitError::Invariant)?
+            .run_outputs(queue)?;
+        self.slots[place].hold(active);
+        Ok(place)
     }
 
-    /// Activate the free slot for `plan`.
-    fn activate(&mut self, plan: &NativeGraphPlan) -> Result<(usize, NativeGraphOutputs), SubmitError> {
-        let outputs = self.slots[self.free].activate(plan).map_err(SubmitError::Invariant)?;
-        Ok((self.free, outputs))
+    /// Activate the free slot for `plan`, queue into it via `queue`, and park
+    /// the active outputs in that slot.
+    fn run_free<T>(
+        &mut self,
+        plan: &NativeGraphPlan,
+        queue: impl FnOnce(NativeGraphOutputs) -> Result<(NativeGraphOutputs, T), SubmitError>,
+    ) -> Result<(usize, T), SubmitError> {
+        let at = self.free;
+        let (active, value) = self.slots[at]
+            .activate(plan)
+            .map_err(SubmitError::Invariant)?
+            .run(queue)?;
+        self.slots[at].hold(active);
+        Ok((at, value))
+    }
+
+    fn outputs(&self, at: usize) -> &NativeGraphOutputs {
+        self.slots[at]
+            .active_outputs()
+            .expect("output rotation slot is active")
     }
 
     /// Free slot `at`, whose outputs every reader queued has read.
-    fn recycle(&mut self, (at, outputs): (usize, NativeGraphOutputs)) -> Result<(), SubmitError> {
-        self.slots[at].recycle(outputs).map_err(SubmitError::Invariant)?;
+    fn recycle(&mut self, at: usize) -> Result<(), SubmitError> {
+        self.slots[at]
+            .recycle_active()
+            .map_err(SubmitError::Invariant)?;
         self.free = at;
         Ok(())
+    }
+}
+
+impl Drop for OutputRotation<'_> {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            if slot.is_active() {
+                slot.recycle_active()
+                    .expect("an active target output slot outlived its exported tensor views");
+            }
+        }
     }
 }
 
@@ -581,14 +1396,14 @@ impl ChainRegion {
         self.group.places() == 1
     }
 
-    /// The region's leading `rows` of `buffer`.
-    fn rows(&self, buffer: &Tensor, rows: u64) -> Result<Tensor, SubmitError> {
-        let end = self
-            .start
-            .checked_add(rows)
-            .filter(|&end| end <= buffer.extents()[0])
-            .ok_or_else(|| invalid("a chained launch's rows exceed its chain region"))?;
-        buffer.slice_leading(self.start, end).map_err(device)
+    /// The region's leading `rows` of `buffer`, guaranteed contiguous within a
+    /// single backing chunk of `buffer`.
+    fn rows(
+        &self,
+        buffer: &super::native_target_graph::ChunkedRowBuffer,
+        rows: u64,
+    ) -> Result<Tensor, SubmitError> {
+        buffer.place_rows(self.place, rows).map_err(invalid)
     }
 }
 
@@ -599,7 +1414,7 @@ struct RunLaunch<'l> {
     batch: TargetBatchUpload<'l>,
     state: RowState<'l>,
     graph_workspace: &'l mut TargetGraphWorkspaceLease,
-    readout: (&'l mut NativeGraphWorkspaceLease, &'l mut Option<NativeGraphOutputLease>),
+    readout: (&'l mut NativeGraphWorkspaceLease, &'l mut NativeGraphOutputLease),
 }
 
 /// The class of a block a run takes at its rows: its history segment class,
@@ -616,18 +1431,25 @@ struct BlockRun {
 /// `finish_run`).
 struct TargetRun<'l> {
     launch: RunLaunch<'l>,
-    /// The output slot of the chain's rotation the run's latest graph wrote
-    /// (`OutputRotation`), which holds `hidden`.
-    output: (usize, NativeGraphOutputs),
+    /// The output slot index in the chain's rotation (`OutputRotation`) the
+    /// run's latest graph wrote, which holds `hidden`.
+    output: usize,
     /// The block whose front the run queued last and its class, whose back
     /// its merge set queues next (`run_sets`).
     back: Option<(usize, BlockRun)>,
     /// The scratch-served streamed block whose front the run queued and
     /// whose fill is not yet queued (`run_sets`).
-    unfilled: Option<usize>,
+    unfilled: Option<(usize, u64)>,
+    /// Compute submission epoch of the most recent `Front` queued for a
+    /// `tier_copy_dma` streamed block (`StepSubmitter::last_queued_epoch`).
+    front_epoch: Option<std::num::NonZeroU64>,
     residual: Option<Tensor>,
     /// The carry the next block reads (`ResidualCarry`).
     hidden: ResidualCarry<Tensor>,
+    /// Which of its place's operand carries (`GroupBuffers::operands`) the
+    /// run's latest graph formed the next block's operand into, beside
+    /// `hidden`; none where it formed none.
+    carried: Option<usize>,
     per_layer_rows: Option<Tensor>,
     region: ChainRegion,
     controls: GraphControls,
@@ -649,26 +1471,26 @@ struct TargetRun<'l> {
     /// runs each tapped block's untapped graphs, as a load without the
     /// drafter runs the block.
     tapped: bool,
+    /// Pre-queued stored-table steps for host-token runs, started at
+    /// `begin_run` so the filler overlaps preceding blocks before the GPU
+    /// reaches the n-gram block's gate.
+    stored_steps: BTreeMap<usize, crate::stored_table::StoredStep>,
 }
 
 impl RowState<'_> {
-    fn slots(&self) -> usize {
-        self.0.advances().len()
-    }
     fn tokens(&self) -> &TargetTokens {
         self.0.tokens()
     }
-    fn preceding(&self) -> &[Vec<u64>] {
-        self.0.preceding()
+    fn host_guesses(&self) -> Vec<[i32; 2]> {
+        self.0.host_guesses()
     }
     /// The state store's recurrent arenas, one per component. Every slot's
     /// advance belongs to the same store; the batch's bank columns select
     /// the rows each slot reads and publishes.
     fn recurrent_arenas(&self) -> Result<&[Tensor], SubmitError> {
         self.0
-            .advances()
-            .first()
-            .map(|advance| advance.bindings().recurrent)
+            .slot(0)
+            .map(|slot| slot.advance.bindings().recurrent)
             .ok_or_else(|| invalid("recurrent batch has no state advance"))
     }
     /// `layer`'s history read (`HistoryReads::read`, the index of its
@@ -682,9 +1504,8 @@ impl RowState<'_> {
         let read = store.history_reads().read(layer).ok_or_else(missing)?;
         let planes = self
             .0
-            .advances()
-            .first()
-            .map(|advance| advance.bindings().history)
+            .slot(0)
+            .map(|slot| slot.advance.bindings().history)
             .ok_or_else(|| invalid("attention batch has no state advance"))?;
         Ok((
             read,
@@ -700,16 +1521,15 @@ impl RowState<'_> {
     fn indexer(&self, block: u32) -> Result<[(usize, Vec<&Tensor>); 2], SubmitError> {
         let store = self.0.store();
         let (Some(window), blocks) = store
-            .index_key_domains(block, 0)
+            .produced_domains(LayerRef::IndexKeys { block, part: 0 })
             .ok_or_else(|| invalid("a selected attention layer has no indexer history"))?
         else {
             return Err(invalid("a selected attention layer's indexer keeps no raw keys"));
         };
         let planes = self
             .0
-            .advances()
-            .first()
-            .map(|advance| advance.bindings().history)
+            .slot(0)
+            .map(|slot| slot.advance.bindings().history)
             .ok_or_else(|| invalid("attention batch has no state advance"))?;
         let layer = LayerRef::IndexKeys { block, part: 0 };
         let of = |domain: magnitude_state::HistoryDomainId| {
@@ -725,19 +1545,18 @@ impl RowState<'_> {
         Ok([of(window), of(blocks)])
     }
     /// Target block `block`'s pooled source `part`
-    /// (`StateStore::pooled_domains`): its Window read with its pending
+    /// (`StateStore::produced_domains`): its Window read with its pending
     /// rows and coordinates (none at rate 1), its Block read with its pooled
     /// rows, and the index keys an own indexer keeps beside them.
     fn pooled(&self, block: u32, part: u32) -> Result<PooledPlanes<'_>, SubmitError> {
         let store = self.0.store();
         let (window, blocks) = store
-            .pooled_domains(block, part)
+            .produced_domains(LayerRef::Pooled { block, part })
             .ok_or_else(|| invalid("an index-list source has no pooled history"))?;
         let planes = self
             .0
-            .advances()
-            .first()
-            .map(|advance| advance.bindings().history)
+            .slot(0)
+            .map(|slot| slot.advance.bindings().history)
             .ok_or_else(|| invalid("attention batch has no state advance"))?;
         let of = |domain: magnitude_state::HistoryDomainId, layer: LayerRef| {
             planes
@@ -763,19 +1582,22 @@ impl RowState<'_> {
         };
         Ok(PooledPlanes { window, block_read: blocks.0, rows, index_keys })
     }
-    fn conditioning(&self, slot: usize) -> Option<&ConditioningRef> {
-        self.0.conditioning().get(slot).and_then(Option::as_ref)
-    }
-    fn conditioning_slices(&self, slot: usize) -> &[ConditioningSlice] {
-        self.0
-            .conditioning_slices()
-            .get(slot)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
 }
 
 impl NativeTargetProgram {
+    /// What its per-step graph slots and outputs are formed through:
+    /// charges that allocate nothing, as none of those plans needs storage.
+    /// The overlay and boundary-copy plans refuse any slot storage or
+    /// upload when sealed (`overlay`, `boundary_copy`); the per-layer entry
+    /// graph refuses exports when sealed (`PreparedPerLayerEntryGraph`); a
+    /// block's fill and pass graphs (`OnceStage`) export nothing, as only a
+    /// `Stage::Run` graph exports (`SealedBlockGraph::prepare`), and run in
+    /// their launch's planned graph workspace. Every storage a step uses is
+    /// a planned claim's; a plan that asked for more fails its step.
+    fn unallocating(&self) -> seismic::Charges {
+        seismic::Charges::none(&self.device)
+    }
+
     /// What the graphs of the overlay plans sealed so far cost serving:
     /// plans of no graph family (`seismic::NativeGraphPlan::graph_replays`).
     pub(crate) fn overlay_graph_replays(&self) -> seismic::GraphReplays {
@@ -787,21 +1609,48 @@ impl NativeTargetProgram {
             .fold(seismic::GraphReplays::default(), |counts, overlay| counts.plus(overlay.plan.graph_replays()))
     }
 
-    /// Visit the graph constants the program binds.
-    pub(crate) fn visit_constants(&self, visit: &mut dyn FnMut(&seismic::Tensor)) {
-        self.graphs.visit_constants(visit);
-    }
-
     pub(crate) fn constant_bytes(&self) -> Result<u64, &'static str> {
         self.graphs.constant_bytes()
     }
 
-    pub(crate) fn group_bytes(&self, places: usize) -> Result<u64, String> {
-        self.graphs.group_bytes(places)
+    pub(crate) fn runtime_scratch_bytes(&self) -> Result<u64, String> {
+        self.graphs.runtime_scratch_bytes()
     }
 
-    pub(crate) fn hold_group(&self, places: usize) -> Result<(), crate::resources::AllocationError> {
-        self.graphs.hold_group(places)
+    pub(crate) fn group_demand(&self, places: usize) -> Result<crate::memory::ClaimDemand, String> {
+        self.graphs.group_demand(places)
+    }
+
+    pub(crate) fn group_demand_for(
+        &self,
+        places: usize,
+        max_rows: Option<u64>,
+    ) -> Result<crate::memory::ClaimDemand, String> {
+        self.graphs.group_demand_for(places, max_rows)
+    }
+
+    pub(crate) fn prefill_arena_bytes_for(&self, places: usize, max_rows: Option<u64>) -> u64 {
+        self.graphs.prefill_arena_bytes_for(places, max_rows)
+    }
+
+    pub(crate) fn hold_group(
+        &self,
+        charges: &seismic::Charges,
+        places: std::num::NonZeroUsize,
+        max_rows: Option<u64>,
+    ) -> Result<(), crate::resources::AllocationError> {
+        self.graphs.hold_group(charges, places, max_rows)
+    }
+
+    /// Detach a group's buffers and elastic prefill arena synchronously for
+    /// background release on the `Releases` worker ([`Self::hold_group`]).
+    pub(crate) fn take_group(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.graphs.take_group()
+    }
+
+    /// The floor's buffers alone held again ([`Self::hold_group`]).
+    pub(crate) fn release_group(&self) {
+        self.graphs.release_group()
     }
 
     pub(crate) fn new(
@@ -834,10 +1683,8 @@ impl NativeTargetProgram {
         submitter: &mut StepSubmitter,
     ) -> Result<Option<TargetReadoutGraphResult>, SubmitError> {
         let (workspace, output) = &mut run.launch.readout;
-        let mut output = output
-            .take()
-            .ok_or_else(|| invalid("readout output was not reserved before submit"))?;
         let workspace = &mut **workspace;
+        let output = &mut **output;
         let (batch, region, window, hidden, residual) = (
             &run.launch.batch,
             &run.region,
@@ -881,7 +1728,7 @@ impl NativeTargetProgram {
                 .ok_or_else(|| invalid("readout demand is absent or invalid"))?;
             let selected = projected_output_rows[..actual_selected].contains(&output_index);
             selection_reads_logits |= selected && demand.contains(Demand::LOGITS);
-            features |= demand.contains(Demand::FEATURES);
+            features |= demand.computes_features();
             if demand.computes_logits() && !selected {
                 projected_output_rows.push(output_index);
             } else if selected && !demand.computes_logits() {
@@ -929,21 +1776,30 @@ impl NativeTargetProgram {
             kind,
         };
         let (graph, bound) = self.readout_graphs.class(class, features).map_err(invalid)?;
-        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(device)?;
-        let tap_rows = graph
-            .taps
-            .as_ref()
-            .map(|_| self.tap_rows(region, class.rows))
-            .transpose()?;
+        let mut active = workspace.slot_mut().activate(&graph.plan).map_err(SubmitError::from)?;
         let mut bindings = bound.bindings();
-        if let Some(port) = &graph.residual {
-            bindings.set(port, residual.ok_or_else(|| invalid("residual conditioning was not exported"))?).map_err(device)?;
+        match &graph.feature_inputs {
+            PreparedFeatureInputs::Output(_) => {}
+            PreparedFeatureInputs::Residual(port) => {
+                bindings
+                    .set(
+                        &self.unallocating(),
+                        port,
+                        residual.ok_or_else(|| invalid("residual conditioning was not exported"))?,
+                    )
+                    .map_err(SubmitError::from)?;
+            }
+            PreparedFeatureInputs::Taps(ports) => {
+                let tap_rows = self.tap_rows(region, class.rows)?;
+                bindings
+                    .set(&self.unallocating(), &ports.taps, &tap_rows)
+                    .map_err(SubmitError::from)?;
+            }
         }
-        if let Some(rows) = &graph.final_rows {
-            bindings.set(&rows.hidden, hidden).map_err(device)?;
-        }
-        if let (Some(ports), Some(tap_rows)) = (&graph.taps, &tap_rows) {
-            bindings.set(&ports.taps, tap_rows).map_err(device)?;
+        if let Some(rows) = graph.final_rows() {
+            bindings
+                .set(&self.unallocating(), &rows.hidden, hidden)
+                .map_err(SubmitError::from)?;
         }
         let mut out_rows = vec![0_i32; output_class];
         for (index, &row) in batch.out_rows.iter().enumerate() {
@@ -951,8 +1807,8 @@ impl NativeTargetProgram {
         }
         active
             .write_input(&graph.out_rows, &i32_bytes(&out_rows))
-            .map_err(device)?;
-        if let Some(port) = &graph.logit_rows {
+            .map_err(SubmitError::from)?;
+        if let Some(projection) = &graph.projection {
             // The head gathers the hidden rows of the projected outputs.
             let mut rows = vec![0_i32; projected_class];
             for (index, &output_index) in projected_output_rows.iter().enumerate() {
@@ -964,47 +1820,82 @@ impl NativeTargetProgram {
                 )?;
             }
             active
-                .write_input(port, &i32_bytes(&rows))
-                .map_err(device)?;
+                .write_input(&projection.logit_rows, &i32_bytes(&rows))
+                .map_err(SubmitError::from)?;
+            if let Some(selection) = &projection.selection {
+                write_selection(
+                    batch,
+                    &mut active,
+                    &selection.ports,
+                    selected_class,
+                    batch.mask_words,
+                )?;
+                // The step's token rows in the readout's window: the kept host rows,
+                // or the selection the step read.
+                if let Some(ports) = &selection.token_rows {
+                    let rows = u64::try_from(batch.class.rows())
+                        .map_err(|_| invalid("row class exceeds u64"))?;
+                    let tokens = match run.launch.state.tokens() {
+                        TargetTokens::Host(..) => self.kept_token_rows(region, rows)?,
+                        TargetTokens::Selected { selected, .. } => selected.tensor().clone(),
+                    };
+                    bindings
+                        .set(&self.unallocating(), &ports.tokens, &window.slice(&tokens)?)
+                        .map_err(SubmitError::from)?;
+                }
+            }
         }
-        if let Some(ports) = &graph.selection {
-            write_selection(batch, &mut active, ports, selected_class, batch.mask_words)?;
-        }
-        let ready = active
-            .attach(
-                bindings,
-                output
-                    .activate(&graph.plan)
-                    .map_err(SubmitError::Invariant)?,
-            )
-            .map_err(device)?;
-        let outputs = submitter.queue(ready, |_| {})?;
-        let owner = output.publish(outputs);
+        let active_output = output
+            .activate(&graph.plan)
+            .map_err(SubmitError::Invariant)?;
+        let active_output = active_output.run_outputs(|outputs| {
+            let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
+            submitter.queue(ready, |_| {})
+        })?;
+        let owner = active_output.publish();
         let features = owner
             .tensor(&graph.features)
             .ok_or_else(|| invalid("readout features were not exported"))?;
-        let logits = graph
-            .logits
-            .as_ref()
-            .map(|edge| {
-                owner
-                    .tensor(edge)
-                    .ok_or_else(|| invalid("readout logits were not exported"))
-            })
-            .transpose()?;
-        let selected = graph
-            .selected
-            .as_ref()
-            .map(|edge| {
-                owner
-                    .tensor(edge)
-                    .ok_or_else(|| invalid("readout selection was not exported"))
-            })
-            .transpose()?;
+        let (logits, selected, token_rows) = match &graph.projection {
+            None => (None, None, None),
+            Some(projection) => {
+                let logits = projection
+                    .logits
+                    .as_ref()
+                    .map(|edge| {
+                        owner
+                            .tensor(edge)
+                            .ok_or_else(|| invalid("readout logits were not exported"))
+                    })
+                    .transpose()?;
+                let (selected, token_rows) = match &projection.selection {
+                    None => (None, None),
+                    Some(selection) => (
+                        Some(
+                            owner
+                                .tensor(&selection.selected)
+                                .ok_or_else(|| invalid("readout selection was not exported"))?,
+                        ),
+                        selection
+                            .token_rows
+                            .as_ref()
+                            .map(|ports| {
+                                owner
+                                    .tensor(&ports.rows)
+                                    .ok_or_else(|| invalid("readout token rows were not exported"))
+                            })
+                            .transpose()?,
+                    ),
+                };
+                (logits, selected, token_rows)
+            }
+        };
         Ok(Some(TargetReadoutGraphResult {
             features,
             logits,
             selected,
+            token_rows,
+            window: usize::try_from(window.first).map_err(|_| invalid("readout window exceeds usize"))?,
             projected_output_rows,
         }))
     }
@@ -1029,10 +1920,10 @@ impl NativeTargetProgram {
         let mut graph = self.device.native_graph();
         let source = graph
             .port(element, &[1, width])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let mut destination = graph
             .port(element, &[1, width])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         graph
             .enqueue(
                 &self.state.feature_copy,
@@ -1041,9 +1932,9 @@ impl NativeTargetProgram {
                     out: destination.tensor_mut().into(),
                 },
             )
-            .map_err(device)?;
-        let plan = graph.seal_launched().map_err(device)?;
-        if plan.workspace_bytes() != 0 || plan.output_bytes() != 0 || plan.upload_bytes() != 0 {
+            .map_err(SubmitError::from)?;
+        let plan = graph.seal_launched().map_err(SubmitError::from)?;
+        if plan.slot_storage_bytes() != 0 || plan.upload_bytes() != 0 {
             return Err(invalid(
                 "boundary capture unexpectedly requires graph storage",
             ));
@@ -1069,10 +1960,10 @@ impl NativeTargetProgram {
         let mut graph = self.device.native_graph();
         let source = graph
             .port(Element::f32(), &[rows, self.geometry.hidden])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         let mut destination = graph
             .port(Element::f32(), &[rows, self.geometry.hidden])
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         graph
             .enqueue(
                 kernel,
@@ -1081,9 +1972,9 @@ impl NativeTargetProgram {
                     out: destination.tensor_mut().into(),
                 },
             )
-            .map_err(device)?;
-        let plan = graph.seal_launched().map_err(device)?;
-        if plan.workspace_bytes() != 0 || plan.output_bytes() != 0 || plan.upload_bytes() != 0 {
+            .map_err(SubmitError::from)?;
+        let plan = graph.seal_launched().map_err(SubmitError::from)?;
+        if plan.slot_storage_bytes() != 0 || plan.upload_bytes() != 0 {
             return Err(invalid(
                 "conditioning overlay unexpectedly requires graph storage",
             ));
@@ -1112,7 +2003,7 @@ impl NativeTargetProgram {
             return Ok(None);
         };
         let (graph, bound, per_layer) = entry.map_err(invalid)?;
-        let TargetTokens::Host = run.launch.state.tokens() else {
+        let TargetTokens::Host(..) = run.launch.state.tokens() else {
             return Err(invalid(
                 "a per-layer entry gathers table rows by host tokens",
             ));
@@ -1153,14 +2044,14 @@ impl NativeTargetProgram {
         // its region is the floor's, from row 0, so its rows after the first
         // overwrite the slots of the last `rows - 1` rows but the last.
         if region.alone() {
-            let last = per_layer_rows.extents()[0] - 1;
+            let last = per_layer_rows.total_rows() - 1;
             per_layer
                 .token_rows
                 .overwrite((last + 1 - rows) as usize..last as usize);
             if let ([token], true) = (batch.tokens, media_rows.is_empty()) {
                 let slot = |slot: usize| {
                     let row = last - slot as u64;
-                    per_layer_rows.slice_leading(row, row + 1).map_err(device)
+                    per_layer_rows.slice_single_chunk(row, row + 1).map_err(SubmitError::from)
                 };
                 let token = u64::try_from(*token)
                     .map_err(|_| invalid(format!("token {token} has no per-layer row")))?;
@@ -1179,21 +2070,21 @@ impl NativeTargetProgram {
             .graph_workspace
             .slot_mut()
             .activate(&graph.plan)
-            .map_err(device)?;
+            .map_err(SubmitError::from)?;
         per_layer
             .table
             .gather(&table_rows, |gathered| {
                 active
                     .write_input(&graph.ports.gathered, gathered)
-                    .map_err(device)
+                    .map_err(SubmitError::from)
             })
             .map_err(|error: HostTableError| invalid(error.to_string()))??;
         let mut bindings = bound.bindings();
-        bindings.set(&graph.ports.hidden, hidden).map_err(device)?;
-        bindings.set(&graph.ports.rows, &inputs).map_err(device)?;
+        bindings.set(&self.unallocating(), &graph.ports.hidden, hidden).map_err(SubmitError::from)?;
+        bindings.set(&self.unallocating(), &graph.ports.rows, &inputs).map_err(SubmitError::from)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs().map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         submitter.queue(ready, |_| {})?;
         if let Some((token, slot)) = written {
             per_layer.token_rows.hold(token, slot);
@@ -1217,14 +2108,10 @@ impl NativeTargetProgram {
             .into_iter()
             .find_map(|(block, hash)| (block == index).then(|| hash.clone()))
             .ok_or_else(|| invalid("a stored table's block has no row rule"))?;
-        let preceding = state.preceding();
-        if preceding.len() != state.slots() {
-            return Err(invalid("the step's preceding tokens differ from its slots"));
-        }
         match state.tokens() {
-            TargetTokens::Host => {
+            TargetTokens::Host(host_slots) => {
                 let mut rows = Vec::new();
-                for (slot, preceding) in preceding.iter().enumerate() {
+                for (slot, host) in host_slots.iter().enumerate() {
                     let [start, end] = batch.segments[slot];
                     let tokens = usize::try_from(start)
                         .ok()
@@ -1235,26 +2122,33 @@ impl NativeTargetProgram {
                         .map(|token| u64::try_from(*token))
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|_| invalid("a host token is negative"))?;
-                    rows.push(hash.rows(preceding, &tokens));
+                    rows.push(hash.rows(&host.slot.preceding, &tokens));
                 }
                 Ok(StepRows::Known(rows))
             }
-            TargetTokens::Selected(_) => {
+            TargetTokens::Selected { slots, .. } => {
                 let notice = notice
                     .cloned()
                     .ok_or_else(|| invalid("selected tokens without their notice"))?;
-                let preceding = preceding.to_vec();
+                let preceding: Vec<Vec<u64>> = slots.iter().map(|slot| slot.preceding.clone()).collect();
+                let segments = batch.segments[..preceding.len()].to_vec();
                 Ok(StepRows::Selected(Box::new(move || {
-                    // A slot's one row is its selection row; a failed
-                    // selection's slot names none, as its step is never
-                    // used.
+                    // A slot's rows are its segment's selection rows (a
+                    // front pass's exact token and guesses); a slot a
+                    // selection of which failed names none, as its step is
+                    // never used.
                     let selected = notice.read()?;
                     Ok(preceding
                         .iter()
-                        .zip(selected)
-                        .map(|(preceding, [token, status])| match (u64::try_from(token), status) {
-                            (Ok(token), 0) => hash.rows(preceding, &[token]),
-                            _ => Vec::new(),
+                        .zip(&segments)
+                        .map(|(preceding, &[start, end])| {
+                            let rows = usize::try_from(start).ok().zip(usize::try_from(end).ok()).and_then(|(start, end)| selected.get(start..end));
+                            let tokens = rows.and_then(|rows| {
+                                rows.iter()
+                                    .map(|&[token, status]| u64::try_from(token).ok().filter(|_| status == 0))
+                                    .collect::<Option<Vec<_>>>()
+                            });
+                            tokens.map_or_else(Vec::new, |tokens| hash.rows(preceding, &tokens))
                         })
                         .collect())
                 })))
@@ -1276,6 +2170,19 @@ impl NativeTargetProgram {
         )
     }
 
+    /// The leading `rows` in `region` of the host's guesses a load that
+    /// fronts keeps (`GroupBuffers::kept_guesses`).
+    fn kept_guess_rows(&self, region: &ChainRegion, rows: u64) -> Result<Tensor, SubmitError> {
+        region.rows(
+            region
+                .group
+                .kept_guesses
+                .as_ref()
+                .ok_or_else(|| invalid("the load keeps no guesses"))?,
+            rows,
+        )
+    }
+
     /// Conditioning rows that replace embedding rows, as (source, first
     /// batch row, end batch row). Most steps have none.
     fn conditioning_sources(
@@ -1283,10 +2190,13 @@ impl NativeTargetProgram {
         state: &RowState<'_>,
         batch: &TargetBatchUpload<'_>,
     ) -> Result<Vec<(Tensor, usize, usize)>, SubmitError> {
+        let TargetTokens::Host(host_slots) = state.tokens() else {
+            return Ok(Vec::new());
+        };
         let mut sources = Vec::new();
-        for slot in 0..state.slots() {
-            let conditioning = state.conditioning(slot);
-            let slices = state.conditioning_slices(slot);
+        for (slot, host) in host_slots.iter().enumerate() {
+            let conditioning = host.conditioning.as_ref();
+            let slices = &host.conditioning_slices;
             if conditioning.is_none() && slices.is_empty() {
                 continue;
             }
@@ -1303,9 +2213,9 @@ impl NativeTargetProgram {
                     let source = conditioning
                         .allocation()
                         .tensor()
-                        .map_err(device)?
+                        .map_err(|error| SubmitError::execution(error.to_string()))?
                         .slice_leading(range.destination.start as u64, range.destination.end as u64)
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     sources.push((
                         source,
                         start + range.destination.start,
@@ -1333,9 +2243,9 @@ impl NativeTargetProgram {
                     .features
                     .allocation()
                     .tensor()
-                    .map_err(device)?
+                    .map_err(|error| SubmitError::execution(error.to_string()))?
                     .slice_leading(slice.source.start as u64, source_end as u64)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 sources.push((source, destination_start, destination_end));
             }
         }
@@ -1379,9 +2289,36 @@ impl NativeTargetProgram {
                     let upload = launch.batch().upload();
                     let step = match route(&launch) {
                         StepRoute::Decode => {
-                            step.decoding(upload.coordinates[..upload.actual_rows].iter().map(|row| row[0] as u64))
+                            let rows = upload.actual_rows;
+                            let (slots, front) = (&upload.row_slots[..rows], &upload.front[..rows]);
+                            let positions = upload.coordinates[..rows].iter().map(|row| row[0] as u64);
+                            let tokens = matches!(launch.tokens(), crate::lanes::TargetTokens::Host(_))
+                                .then(|| &upload.tokens[..rows]);
+                            step.decoding(
+                                decode_rows(positions, slots, front, upload.stop, tokens, |slot| {
+                                    launch.slot(slot).expect("a row's slot is in range").request
+                                })
+                                .into_iter(),
+                                upload.class.rows() - rows,
+                            )
                         }
-                        StepRoute::Grouped => step,
+                        // Its slots of more rows than they commit run
+                        // rows ahead (a verification wider than the decode
+                        // form), each awaiting its verdict.
+                        StepRoute::Grouped => {
+                            let rows = &upload.row_slots[..upload.actual_rows];
+                            let ahead = |slot: usize| rows.iter().filter(|&&of| of as usize == slot).count() > upload.stop[slot] as usize;
+                            step.guessing(
+                                launch
+                                    .slots()
+                                    .enumerate()
+                                    .filter(|&(slot, _)| ahead(slot))
+                                    .map(|(_, slot)| slot.request),
+                            )
+                        }
+                        StepRoute::DraftDecode => {
+                            unreachable!("target launches never use DraftDecode")
+                        }
                     };
                     (launch, Some((bank.clone(), step)))
                 });
@@ -1389,11 +2326,16 @@ impl NativeTargetProgram {
                 // sublayer's routed branch.
                 for (scope, size) in merges {
                     use magnitude_family_contracts::WeightScope;
-                    let (WeightScope::TargetSublayer(at) | WeightScope::TargetBranch { sublayer: at, .. }) = scope else {
-                        let error = invalid(format!("an expert bank layer of {scope:?} outside the target's blocks"));
-                        return Err(refused(error, steps.map(|(launch, _)| launch)));
-                    };
-                    sets[at.block as usize] = size;
+                    match scope {
+                        WeightScope::TargetSublayer(at) | WeightScope::TargetBranch { sublayer: at, .. } => {
+                            sets[at.block as usize] = size;
+                        }
+                        WeightScope::DraftSublayer(_) | WeightScope::HeadSublayer(_) => continue,
+                        _ => {
+                            let error = invalid(format!("an expert bank layer of {scope:?} outside the target's blocks"));
+                            return Err(refused(error, steps.map(|(launch, _)| launch)));
+                        }
+                    }
                 }
                 (steps, Some(serving))
             }
@@ -1402,63 +2344,28 @@ impl NativeTargetProgram {
         // A scratch-served chain is a prompt group's, whose steps run long
         // (a 16k prompt's 31 chunks one chain of 43 s): memory is read and
         // the bank released between its submissions.
-        let release = match (&self.graphs.bank, serving) {
+        let release = match (&self.graphs.bank, &serving) {
             (Some(bank), Some(serving)) if serving.scratch() => {
-                let sequences = steps.iter().filter_map(|(_, banked)| banked.as_ref().map(|(_, step)| step.sequence()));
-                let (first, last) = sequences.fold((u64::MAX, 0), |(first, last), sequence| (first.min(sequence), last.max(sequence)));
-                Some(RunningRelease { bank: bank.clone(), chain: (first, last), pressure, queued: None, submitted: None, awaits: None })
+                let chain = steps
+                    .iter()
+                    .find_map(|(_, banked)| banked.as_ref())
+                    .and_then(|(_, step)| step.scratch_group())
+                    .expect("a scratch-served chain's steps are a prompt group's");
+                Some(RunningRelease { bank: bank.clone(), chain, pressure, queued: None, submitted: None, awaits: None })
             }
             _ => None,
         };
-        let (mut submitter, queued) = steps.scoped(
-            StepSubmitter::new(&self.device, release),
-            |steps, submitter| self.queue_runs(steps, spare, &sets, serving, submitter),
+        let prefill = steps.iter().any(|(launch, _)| {
+            !crate::operators::routed::fused_graph::decodes(launch.batch().upload().class.rows() as u64)
+        });
+        let (submitter, queued) = steps.scoped(
+            StepSubmitter::new(&self.device, release, prefill),
+            |steps, submitter| self.queue_runs(steps, spare, &sets, serving.as_ref(), submitter),
         );
+        // Each outcome is taken in a frame of its own, beside the queuing's.
         match queued {
-            Ok(runs) => {
-                // Each launch takes its command sequences, from where the
-                // launch before it ended.
-                let mut completions = submitter.completions.into_iter();
-                let mut taken = 0;
-                let mut steps = runs.map(|((launch, banked), runs)| {
-                    let step = DeviceStep {
-                        readout: runs.readout,
-                        commits: runs.commits,
-                        completions: completions.by_ref().take(runs.sequences - taken).collect(),
-                        stored_reads: Vec::new(),
-                        landed_reads: Vec::new(),
-                        expert_step: banked.map(|(_, step)| step),
-                    };
-                    taken = runs.sequences;
-                    (launch, step)
-                });
-                // Every launch's reads are queued before the first ends, and
-                // a chain of several launches is one request that commits as
-                // one: its last step, which completes once every read's gate
-                // opened, takes them all.
-                let (_, last) = steps.last_mut();
-                last.stored_reads = submitter.reads;
-                last.landed_reads = submitter.landed;
-                Ok(steps)
-            }
-            Err((error, steps)) => {
-                // The failure is reported; outcomes of runs submitted before
-                // it matter only for draining the device. Runs still queued
-                // are dropped unsubmitted, and their stored-table steps
-                // read nothing.
-                let _ = wait_all(std::mem::take(&mut submitter.completions));
-                submitter.abandon_unsubmitted();
-                // The device is past the chain's runs: each step is refused,
-                // none fed, as no run of the chain's is known to have written
-                // its records. A watcher that panicked fails the load.
-                let (chain, expert_steps) = steps.unzip();
-                let watcher = expert_steps.into_iter().flatten().map(|(_, step)| step.refuse()).filter_map(Result::err).reduce(|first, _| first);
-                let error = match watcher {
-                    Some(failure) => invalid(format!("{error}; {failure}")),
-                    None => error,
-                };
-                Err(super::ChainRefusal { error, chain })
-            }
+            Ok(runs) => Ok(submitter.into_steps(runs)),
+            Err((error, steps)) => Err(submitter.refuse(error, steps)),
         }
     }
 
@@ -1471,15 +2378,55 @@ impl NativeTargetProgram {
     /// block it runs.
     fn queue_runs<'b>(
         &self,
-        steps: Branded<'b, &'b mut (ValidatedTargetLaunch, Option<(Arc<crate::experts::ExpertBank>, crate::experts::ExpertStep)>)>,
+        steps: Branded<'b, &'b mut (ValidatedTargetLaunch, Banked)>,
         spare: &mut TargetGraphOutputLease,
         sets: &[usize],
-        serving: Option<crate::experts::ChainServing>,
+        serving: Option<&crate::experts::ChainServing>,
         submitter: &mut StepSubmitter,
     ) -> Result<Branded<'b, QueuedRuns>, SubmitError> {
+        if let Some(bar) = &self.graphs.block_attn_res {
+            return self.queue_block_attn_res_runs(bar, steps, sets, serving, submitter);
+        }
         let scratch = serving.is_some_and(crate::experts::ChainServing::scratch);
-        let resident = serving.is_some_and(|serving| serving.resident);
         let group = self.graphs.group(steps.len()).map_err(invalid)?;
+        if let Some(bank) = &self.graphs.bank {
+            let mut spans = Vec::new();
+            for (place, (launch, _)) in steps.iter().enumerate() {
+                let upload = launch.batch().upload();
+                if crate::operators::routed::fused_graph::decodes(upload.class.rows() as u64) {
+                    continue;
+                }
+                if !matches!(launch.tokens(), TargetTokens::Host(_)) || upload.actual_rows == 0 {
+                    continue;
+                }
+                let tokens: Box<[crate::operation::TokenId]> = upload.tokens[..upload.actual_rows]
+                    .iter()
+                    .filter_map(|&id| u32::try_from(id).ok().map(crate::operation::TokenId))
+                    .collect();
+                if tokens.len() == upload.actual_rows {
+                    let row_requests: Box<[Option<crate::operation::RequestId>]> = upload.row_slots[..upload.actual_rows]
+                        .iter()
+                        .map(|&slot| usize::try_from(slot).ok().and_then(|idx| launch.slot(idx)).map(|s| s.request))
+                        .collect();
+                    spans.push((self.graphs.prepared.region_start(place), tokens, row_requests));
+                }
+            }
+            if !spans.is_empty() {
+                if let Some(lease) = group.acquire_prompt_routes() {
+                    submitter.prompt_routes = Some(PromptRoutesCapture {
+                        lease,
+                        bank: bank.clone(),
+                        spans,
+                    });
+                }
+            }
+        }
+        let executed_blocks = self.chain_executed_blocks(&steps);
+        if executed_blocks.iter().any(|&exec| exec < self.geometry.blocks.len()) {
+            if let Some((bank, step)) = steps.iter().next().and_then(|(_, banked)| banked.as_ref()) {
+                bank.set_group_first_places(step.sequence(), &executed_blocks);
+            }
+        }
         // Every step of the group holds its group's record.
         let reads = steps
             .iter()
@@ -1489,9 +2436,15 @@ impl NativeTargetProgram {
         let reads = reads.as_ref().map(|(bank, record)| (&**bank, *record));
         let (launches, outputs) = steps
             .map(|(launch, banked)| {
-                let bank = banked
-                    .as_ref()
-                    .map(|(bank, step)| BankRun { bank: bank.clone(), sequence: step.sequence(), sampled: step.samples(), resident });
+                let actual_rows = launch.batch().upload().actual_rows as u32;
+                let bank = banked.as_ref().map(|(bank, step)| BankRun {
+                    bank: bank.clone(),
+                    sequence: step.sequence(),
+                    front: step.front(),
+                    actual_rows,
+                    sampled: step.samples(),
+                    serving: serving.expect("a banked chain has its serving state").clone(),
+                });
                 let (core, graph_workspace, graph_output, workspace, output) = launch.submission_parts_mut();
                 ((core, graph_workspace, (workspace, output), bank), graph_output)
             })
@@ -1500,18 +2453,23 @@ impl NativeTargetProgram {
         let mut rotation =
             OutputRotation::new(std::iter::once(first).chain(rest).collect(), spare);
         let mut place = 0;
+        let mut chain_all_host = false;
         let mut runs = launches.try_map(
             |(core, graph_workspace, readout, bank)| {
                 // A later launch's entry runs before the chain's readouts,
                 // so it cannot read a selection the chain makes.
-                if place > 0 && matches!(core.tokens(), TargetTokens::Selected(_)) {
+                if place > 0 && matches!(core.tokens(), TargetTokens::Selected { .. }) {
                     return Err(invalid("a chained launch reads selected tokens"));
+                }
+                if place == 0 {
+                    chain_all_host = matches!(core.tokens(), TargetTokens::Host(..));
                 }
                 let region = ChainRegion {
                     place,
                     start: self.graphs.prepared.region_start(place),
                     group: group.clone(),
                 };
+                let executed = executed_blocks[place];
                 place += 1;
                 let launch = RunLaunch {
                     batch: core.batch().upload(),
@@ -1519,7 +2477,36 @@ impl NativeTargetProgram {
                     graph_workspace,
                     readout,
                 };
-                self.begin_run(launch, region, bank, &mut rotation, submitter)
+                let mut run = self.begin_run(launch, region, bank, &mut rotation, submitter)?;
+                run.executed = executed;
+                // Pre-queue only when place == 0 is Host (so every run in the
+                // chain is Host and queued in strict chain order, never jumping
+                // ahead of a Selected run at place 0).
+                if chain_all_host
+                    && !self.graphs.stored.is_empty()
+                    && matches!(run.launch.state.tokens(), TargetTokens::Host(..))
+                {
+                    let effective_executed = if run.launch.batch.out_rows.is_empty() {
+                        run.executed.min(self.graphs.prepared.stateless_tail())
+                    } else {
+                        run.executed
+                    };
+                    for (&block_index, table) in &self.graphs.stored {
+                        if block_index >= effective_executed {
+                            break;
+                        }
+                        let rows = self.stored_step_rows(
+                            block_index,
+                            &run.launch.batch,
+                            &run.launch.state,
+                            None,
+                        )?;
+                        let step = table.queue(rows).map_err(invalid)?;
+                        submitter.prequeue_read(table.clone(), step.value);
+                        run.stored_steps.insert(block_index, step);
+                    }
+                }
+                Ok(run)
             },
         )?;
         // A wavefront over merge sets: at each block, the backs of the block
@@ -1537,12 +2524,667 @@ impl NativeTargetProgram {
         runs.try_map(|run| {
             let (readout, commits) = self.finish_run(run, &mut rotation, submitter)?;
             submitter.flush()?;
-            Ok(QueuedRuns {
+            Ok::<_, SubmitError>(QueuedRuns {
                 readout,
                 commits,
                 sequences: submitter.completions.len(),
+                cold_prep: false,
             })
         })
+    }
+
+    /// Per-place executed block count for a chain of launches using the
+    /// model-derived `windowed_tail` causal receptive field.
+    ///
+    /// Strict liveness gate: a chunk stops early at block `b` only when it is
+    /// a single-request host-token prompt chunk with zero `out_rows` and at
+    /// least `R(b)` trailing tokens of the same request follow it before the
+    /// earliest requested output row (or chain end).
+    fn chain_executed_blocks(
+        &self,
+        steps: &Branded<'_, &mut (ValidatedTargetLaunch, Banked)>,
+    ) -> Vec<usize> {
+        let blocks = self.geometry.blocks.len();
+        let tail = self.graphs.prepared.windowed_tail();
+        let count = steps.len();
+        let mut executed = vec![blocks; count];
+        if count <= 1 || tail.iter().all(Option::is_none) {
+            return executed;
+        }
+        let info: Vec<Option<(crate::operation::RequestId, usize, Option<usize>)>> = steps
+            .iter()
+            .map(|(launch, _)| {
+                let upload = launch.batch().upload();
+                if crate::operators::routed::fused_graph::decodes(upload.class.rows() as u64)
+                    || !matches!(launch.tokens(), TargetTokens::Host(_))
+                    || upload.actual_rows == 0
+                {
+                    return None;
+                }
+                let mut req: Option<crate::operation::RequestId> = None;
+                for &slot in &upload.row_slots[..upload.actual_rows] {
+                    let idx = usize::try_from(slot).ok()?;
+                    let slot_req = launch.slot(idx)?.request;
+                    match req {
+                        None => req = Some(slot_req),
+                        Some(existing) if existing == slot_req => {}
+                        Some(_) => return None,
+                    }
+                }
+                let min_out = upload
+                    .out_rows
+                    .iter()
+                    .filter_map(|&row| usize::try_from(row).ok())
+                    .min();
+                Some((req?, upload.actual_rows, min_out))
+            })
+            .collect();
+        let mut suffix_req: Option<crate::operation::RequestId> = None;
+        let mut following: usize = 0;
+        for place in (0..count).rev() {
+            match info[place] {
+                Some((req, actual_rows, min_out)) => {
+                    if suffix_req == Some(req) && min_out.is_none() && following > 0 {
+                        if let Some(stop_at) =
+                            tail.iter().position(|rf| rf.is_some_and(|need| following >= need))
+                        {
+                            executed[place] = stop_at;
+                        }
+                    }
+                    if let Some(first_out) = min_out {
+                        // Earliest output row in this chunk bounds the causal
+                        // distance for all earlier chunks of the same request.
+                        suffix_req = Some(req);
+                        following = first_out + 1;
+                    } else if suffix_req == Some(req) {
+                        following = following.saturating_add(actual_rows);
+                    } else {
+                        suffix_req = Some(req);
+                        following = actual_rows;
+                    }
+                }
+                None => {
+                    suffix_req = None;
+                    following = 0;
+                }
+            }
+        }
+        executed
+    }
+
+    /// Execute a chain of `ResidualForm::BlockAttention` (Inkling 2) launches
+    /// through `BoundBlockAttnRes` in layer-by-layer wavefront order and feed
+    /// each launch's final `[M, hidden]` F32 hidden state directly into
+    /// `self.graph_readout`.
+    fn queue_block_attn_res_runs<'b>(
+        &self,
+        bar: &super::native_target_graph::block_attn_res::BoundBlockAttnRes,
+        steps: Branded<'b, &'b mut (ValidatedTargetLaunch, Option<(Arc<crate::experts::ExpertBank>, crate::experts::ExpertStep)>)>,
+        sets: &[usize],
+        serving: Option<&crate::experts::ChainServing>,
+        submitter: &mut StepSubmitter,
+    ) -> Result<Branded<'b, QueuedRuns>, SubmitError> {
+        use super::native_target_graph::block_attn_res::BlockAttnResLayerState;
+        use super::native_target_graph::block_attn_res_graph::{
+            BarChainStep, BarHistoryRead, queue_sealed_chain,
+        };
+        let group = self.graphs.group(steps.len()).map_err(invalid)?;
+
+        struct OwnedBarHistoryRead<'l> {
+            visible: Cow<'l, [i32]>,
+            fresh: &'l [i32],
+            destinations: &'l [i32],
+        }
+
+        struct StepSetup<'l> {
+            first_commit: Instant,
+            bank_run: Option<BankRun>,
+            batch: TargetBatchUpload<'l>,
+            state: RowState<'l>,
+            graph_workspace: &'l mut TargetGraphWorkspaceLease,
+            workspace: &'l mut NativeGraphWorkspaceLease,
+            output: &'l mut NativeGraphOutputLease,
+            rows: u64,
+            slots: usize,
+            spans: u64,
+            entry_hidden: Tensor,
+            overlay_bufs: Vec<(usize, usize, Vec<f32>)>,
+            layers: Vec<BlockAttnResLayerState>,
+            history_reads: Vec<OwnedBarHistoryRead<'l>>,
+            history_read_for_layer: Vec<usize>,
+            conv_segments: &'l [i32],
+            host_guesses: Vec<[i32; 2]>,
+            banked_info: Option<(Arc<crate::experts::ExpertBank>, u64, u32, Option<usize>)>,
+            region: ChainRegion,
+            raw_taps_tensor: Option<Tensor>,
+        }
+
+        let mut place = 0usize;
+        let mut setups = steps.try_map(|(launch, banked)| {
+            let first_commit = Instant::now();
+            let (core, graph_workspace, graph_output, workspace, output) =
+                launch.submission_parts_mut();
+            let batch = core.batch().upload();
+            let state = RowState(core);
+            let actual_rows = u32::try_from(batch.tokens.len())
+                .map_err(|_| invalid("actual rows exceed u32"))?;
+            let bank_run = banked.as_ref().map(|(bank, step)| BankRun {
+                bank: bank.clone(),
+                sequence: step.sequence(),
+                front: step.front(),
+                sampled: step.samples(),
+                actual_rows,
+                serving: serving.expect("a banked chain has its serving state").clone(),
+            });
+            let banked_info = banked.as_ref().map(|(bank, step)| {
+                (bank.clone(), step.sequence(), step.front(), step.group_reads())
+            });
+            let rows = u64::try_from(batch.class.rows())
+                .map_err(|_| invalid("row class exceeds u64"))?;
+            let slots = batch.segments.len().saturating_sub(1);
+            let region = ChainRegion {
+                place,
+                start: self.graphs.prepared.region_start(place),
+                group: group.clone(),
+            };
+            place += 1;
+
+            // Queue the shared `PreparedTargetEntryGraph` so resident/stored
+            // embedding tables (`directory`, `EntryNotice`, `LandedReadPorts`),
+            // `TargetTokens::Selected`, and `EntryNorm::Rms` all run through
+            // the single authoritative entry path.
+            let source = match state.tokens() {
+                TargetTokens::Host(..) => EntryTokens::Uploaded,
+                TargetTokens::Selected { .. } => EntryTokens::Selected,
+            };
+            let (entry, entry_bound) = self.graphs.entry(rows, source).map_err(invalid)?;
+            let entry_hidden = {
+                let mut active = graph_workspace
+                    .slot_mut()
+                    .activate(&entry.plan)
+                    .map_err(SubmitError::from)?;
+                let mut bindings = entry_bound.bindings();
+                match state.tokens() {
+                    TargetTokens::Host(..) => {
+                        let mapped = self
+                            .graphs
+                            .embedding
+                            .indices(batch.tokens)
+                            .map_err(invalid)?;
+                        active
+                            .write_input(&entry.tokens, &token_rows(&mapped))
+                            .map_err(SubmitError::from)?;
+                    }
+                    TargetTokens::Selected { selected, .. } => bindings
+                        .set(&self.unallocating(), &entry.tokens, selected.tensor())
+                        .map_err(SubmitError::from)?,
+                }
+                if let Some(kept) = &entry.kept_guesses {
+                    active
+                        .write_input(&kept.uploaded, &i32_bytes(state.host_guesses().as_flattened()))
+                        .map_err(SubmitError::from)?;
+                    bindings
+                        .set(
+                            &self.unallocating(),
+                            &kept.rows,
+                            &self.kept_guess_rows(&region, rows)?,
+                        )
+                        .map_err(SubmitError::from)?;
+                }
+                if let Some(ports) = &entry.notice {
+                    let step = self
+                        .graphs
+                        .notice
+                        .as_ref()
+                        .ok_or_else(|| invalid("an entry notice without a selection notice"))?
+                        .next(rows)
+                        .map_err(invalid)?;
+                    bindings
+                        .set(&self.unallocating(), &ports.tokens, &step.tokens)
+                        .map_err(SubmitError::from)?;
+                    bindings
+                        .set_timeline(ports.signal, &step.timeline, step.value)
+                        .map_err(SubmitError::from)?;
+                }
+                if let Some(ports) = &entry.landed {
+                    let read = ports
+                        .queue(&self.graphs.embedding, &self.unallocating(), &mut bindings)
+                        .map_err(invalid)?;
+                    submitter.lands(read);
+                }
+                let active_out = graph_output
+                    .activate(&entry.plan)
+                    .map_err(SubmitError::Invariant)?
+                    .run_outputs(|outputs| {
+                        let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
+                        submitter.queue(ready, |_| {})
+                    })?;
+                graph_output.hold(active_out);
+                graph_output
+                    .active_outputs()
+                    .and_then(|o| o.exported(&entry.hidden))
+                    .ok_or_else(|| invalid("BlockAttnRes entry hidden was not exported"))?
+            };
+
+            let cond_sources = self.conditioning_sources(&state, &batch)?;
+            for (source, start, end) in cond_sources {
+                let overlay = self.overlay((end - start) as u64)?;
+                let destination = entry_hidden
+                    .slice_leading(start as u64, end as u64)
+                    .map_err(SubmitError::from)?;
+                let mut bindings = overlay.plan.bindings();
+                bindings
+                    .set(&self.unallocating(), &overlay.source, &source)
+                    .map_err(SubmitError::from)?;
+                bindings
+                    .set(&self.unallocating(), &overlay.destination, &destination)
+                    .map_err(SubmitError::from)?;
+                let mut slot = overlay
+                    .plan
+                    .new_slot(&self.unallocating())
+                    .map_err(SubmitError::from)?;
+                let ready = slot
+                    .attach(
+                        bindings,
+                        overlay
+                            .plan
+                            .new_outputs(&self.unallocating())
+                            .map_err(SubmitError::from)?,
+                    )
+                    .map_err(SubmitError::from)?;
+                submitter.queue(ready, |_| {})?;
+            }
+            let overlay_bufs: Vec<(usize, usize, Vec<f32>)> = Vec::new();
+
+            let arenas = state.recurrent_arenas().unwrap_or(&[]);
+            let mut arena_cursor = 0usize;
+            let mut layers = Vec::with_capacity(self.geometry.blocks.len());
+            let mut domain_to_read: Vec<Option<usize>> = vec![None; batch.histories.len()];
+            let mut history_reads: Vec<OwnedBarHistoryRead<'_>> =
+                Vec::with_capacity(batch.histories.len());
+            let mut history_read_for_layer = Vec::with_capacity(self.geometry.blocks.len());
+            let mut spans: Option<u64> = None;
+
+            for (b_idx, block) in self.geometry.blocks.iter().enumerate() {
+                let layer_ref = LayerRef::Target(b_idx as u32);
+                let (read_idx, planes) = state.history(layer_ref)?;
+                if planes.len() < 2 {
+                    return Err(invalid("BlockAttnRes attention expects dense K and V planes"));
+                }
+                let history_key = planes[0].clone();
+                let history_value = planes[1].clone();
+                let domain = state
+                    .0
+                    .store()
+                    .history_source(layer_ref)
+                    .ok_or_else(|| invalid("BlockAttnRes layer has no history domain"))?
+                    .domain;
+                let slab_rows = state.0.store().history_slab_rows(domain) as u32;
+
+                let hist_read = batch
+                    .histories
+                    .get(read_idx)
+                    .ok_or_else(|| invalid("missing history read for BlockAttnRes layer"))?;
+                let dense_idx = match domain_to_read[read_idx] {
+                    Some(idx) => idx,
+                    None => {
+                        let vis_cow: Cow<'_, [i32]> = match hist_read.visible.as_slice() {
+                            [single] => Cow::Borrowed(single.as_flattened()),
+                            multi => Cow::Owned(
+                                multi
+                                    .iter()
+                                    .flat_map(|row| row.as_flattened().iter().copied())
+                                    .collect(),
+                            ),
+                        };
+                        let vis_len = vis_cow.len() as u64;
+                        let row_stride = (2 * rows).max(1);
+                        let layer_spans = (vis_len / row_stride).max(1);
+                        if vis_len != layer_spans * 2 * rows {
+                            return Err(invalid(
+                                "BlockAttnRes visible table length disagrees with [M, R, 2]",
+                            ));
+                        }
+                        match spans {
+                            None => spans = Some(layer_spans),
+                            Some(expected) if expected != layer_spans => {
+                                return Err(invalid(
+                                    "BlockAttnRes history domains disagree on visible span count",
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                        let idx = history_reads.len();
+                        history_reads.push(OwnedBarHistoryRead {
+                            visible: vis_cow,
+                            fresh: hist_read.fresh.as_flattened(),
+                            destinations: &hist_read.destinations,
+                        });
+                        domain_to_read[read_idx] = Some(idx);
+                        idx
+                    }
+                };
+                history_read_for_layer.push(dense_idx);
+
+                let mut take_conv = |present: bool| -> Result<Option<Tensor>, SubmitError> {
+                    if !present {
+                        return Ok(None);
+                    }
+                    let t = arenas
+                        .get(arena_cursor)
+                        .ok_or_else(|| invalid("missing ConvWindow arena for BlockAttnRes"))?
+                        .clone();
+                    arena_cursor += 1;
+                    Ok(Some(t))
+                };
+                let (has_kc, has_vc) = match block.sublayers.first().map(|s| &s.op) {
+                    Some(magnitude_family_contracts::Operator::Attention(a)) => {
+                        match &a.history[0].rows {
+                            magnitude_family_contracts::HistoryRows::Own(
+                                magnitude_family_contracts::RowProducer::Projected(p),
+                            ) => (p.key_conv.is_some(), p.value_conv.is_some()),
+                            _ => (false, false),
+                        }
+                    }
+                    _ => (false, false),
+                };
+                let has_attn_pc = block
+                    .sublayers
+                    .first()
+                    .is_some_and(|s| s.post_conv.is_some());
+                let has_ffn_pc = block
+                    .sublayers
+                    .get(1)
+                    .is_some_and(|s| s.post_conv.is_some());
+
+                let key_conv_window = take_conv(has_kc)?;
+                let value_conv_window = take_conv(has_vc)?;
+                let attn_post_conv_window = take_conv(has_attn_pc)?;
+                let ffn_post_conv_window = take_conv(has_ffn_pc)?;
+                let slab_banks = state.0.store().bank_slab_banks().max(1) as u32;
+
+                layers.push(BlockAttnResLayerState {
+                    history_key,
+                    history_value,
+                    key_conv_window,
+                    value_conv_window,
+                    attn_post_conv_window,
+                    ffn_post_conv_window,
+                    slab_rows,
+                    slab_banks,
+                });
+            }
+
+            let conv_segments = batch.segments[..=slots].as_flattened();
+            let host_guesses = match state.tokens() {
+                TargetTokens::Host(..) => state.host_guesses(),
+                TargetTokens::Selected { .. } => vec![[0; 2]; batch.class.rows()],
+            };
+
+            let raw_taps_tensor: Option<Tensor> = if !bar.prepared.tap_points.is_empty() {
+                region
+                    .group
+                    .taps
+                    .as_ref()
+                    .map(|tap_buf| region.rows(tap_buf, rows))
+                    .transpose()?
+            } else {
+                None
+            };
+
+            Ok(StepSetup {
+                first_commit,
+                bank_run,
+                batch,
+                state,
+                graph_workspace,
+                workspace,
+                output,
+                rows,
+                slots,
+                spans: spans.unwrap_or(1),
+                entry_hidden,
+                overlay_bufs,
+                layers,
+                history_reads,
+                history_read_for_layer,
+                conv_segments,
+                host_guesses,
+                banked_info,
+                region,
+                raw_taps_tensor,
+            })
+        })?;
+
+        // Run the entire chain in strict layer-by-layer wavefront order.
+        let (exit_hiddens, bar_retained, cold_prep) = {
+            let mut chain_steps: Vec<BarChainStep<'_>> = setups
+                .iter_mut()
+                .map(|s| {
+                    let selected_guesses = match s.state.tokens() {
+                        TargetTokens::Selected {
+                            guesses: Some(g), ..
+                        } => Some(g.tensor()),
+                        _ => None,
+                    };
+                    let bar_bank_run = s.banked_info.as_ref().map(|(bank, seq, front, gr)| {
+                        super::native_target_graph::block_attn_res::BlockAttnResBankRun {
+                            bank,
+                            sequence: *seq,
+                            front: *front,
+                            place: s.region.place,
+                            group_reads: *gr,
+                            guesses: selected_guesses,
+                            host_guesses: &s.host_guesses,
+                            serving: serving.expect("a banked chain has its serving state"),
+                        }
+                    });
+                    let routed_slot_id = s.graph_workspace.slot_id();
+                    let history_reads = s
+                        .history_reads
+                        .iter()
+                        .map(|r| BarHistoryRead {
+                            visible: r.visible.as_ref(),
+                            fresh: r.fresh,
+                            destinations: r.destinations,
+                        })
+                        .collect();
+                    BarChainStep {
+                        routed_slot: s.graph_workspace.slot_mut(),
+                        routed_slot_id,
+                        layers: std::mem::take(&mut s.layers),
+                        entry_hidden: s.entry_hidden.clone(),
+                        coordinates: s.batch.coordinates.as_flattened(),
+                        media_overlays: std::mem::take(&mut s.overlay_bufs),
+                        history_reads,
+                        history_read_for_layer: std::mem::take(&mut s.history_read_for_layer),
+                        spans: s.spans,
+                        conv_segments: s.conv_segments,
+                        conv_stop: &s.batch.stop[..s.slots],
+                        conv_prev_bank: &s.batch.bank[..s.slots],
+                        conv_prev_tape: &s.batch.previous_tape[..s.slots],
+                        conv_next_bank: &s.batch.following_bank[..s.slots],
+                        tap_buf: s.raw_taps_tensor.clone(),
+                        bank_run: bar_bank_run,
+                    }
+                })
+                .collect();
+            let mut active_dma_pass: Option<TrackedPrefillPass> = None;
+            queue_sealed_chain(
+                bar,
+                &self.geometry,
+                &mut chain_steps,
+                Some(self.graphs.passes()),
+                sets,
+                |action| {
+                    use super::native_target_graph::block_attn_res_graph::BarComputeAction;
+                    match action {
+                        BarComputeAction::Queue { ready, register } => {
+                            let mut reg_err: Option<String> = None;
+                            submitter
+                                .queue(ready, |outputs| {
+                                    if let Err(err) = register(outputs) {
+                                        reg_err = Some(err);
+                                    }
+                                })
+                                .map_err(|e| e.to_string())?;
+                            if let Some(err) = reg_err {
+                                return Err(err);
+                            }
+                            Ok(())
+                        }
+                        BarComputeAction::UnifiedDecode {
+                            flight,
+                            ready,
+                            register,
+                        } => submitter
+                            .queue_as_with_unified(ready, false, Some(flight), |outputs| {
+                                register(outputs).map_err(invalid)
+                            })
+                            .map(|_| ())
+                            .map_err(|e| e.to_string()),
+                        BarComputeAction::FlushFront {
+                            bank,
+                            layer,
+                            max_sequence,
+                        } => {
+                            submitter.flush().map_err(|e| e.to_string())?;
+                            if bank.tier_copy_dma()
+                                && bank.parks().kept()
+                                && bank.parks().prefill_front_visible(layer) < max_sequence
+                            {
+                                let epoch = std::num::NonZeroU64::new(submitter.flush_epoch).expect(
+                                    "FlushFront requires a flushed Compute submission before marking Front visible",
+                                );
+                                submitter
+                                    .wait_through_epoch(epoch)
+                                    .map_err(|e| e.to_string())?;
+                                bank.parks().mark_prefill_front_visible(layer, max_sequence);
+                            }
+                            Ok(())
+                        }
+                        BarComputeAction::BeginDmaPassSet {
+                            bank,
+                            group,
+                            layer,
+                            set_start,
+                            window,
+                            closes_generation,
+                            sequences,
+                        } => {
+                            debug_assert!(
+                                active_dma_pass.is_none(),
+                                "nested BeginDmaPassSet before EndDmaPassSet"
+                            );
+                            let mut tracked: Option<TrackedPrefillPass> = None;
+                            for sequence in sequences {
+                                let dma_ready = bank
+                                    .transport()
+                                    .take_prefill_sync(layer, sequence, window)
+                                    .map_err(|e| e.to_string())?;
+                                match &tracked {
+                                    Some(existing) => {
+                                        debug_assert_eq!(
+                                            existing.key.generation, dma_ready.generation,
+                                            "all steps in BlockAttnRes pass set ({layer}, {set_start}, {window}) share one ScratchGenId",
+                                        );
+                                    }
+                                    None => {
+                                        tracked = Some(TrackedPrefillPass::new(
+                                            bank.clone(),
+                                            crate::experts::transport::PassKey {
+                                                generation: dma_ready.generation,
+                                                group,
+                                                layer,
+                                                set_start,
+                                                window,
+                                            },
+                                            closes_generation,
+                                        ));
+                                    }
+                                }
+                                for sync in dma_ready.syncs {
+                                    submitter.follow_transfer(sync).map_err(|e| e.to_string())?;
+                                }
+                            }
+                            active_dma_pass = tracked;
+                            Ok(())
+                        }
+                        BarComputeAction::EndDmaPassSet => {
+                            if let Some(tracked) = active_dma_pass.take() {
+                                submitter
+                                    .flush_tracked_pass(tracked)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            Ok(())
+                        }
+                    }
+                },
+            )?
+        };
+        submitter.retained.push(bar_retained);
+
+        let mut exits = exit_hiddens.into_iter();
+        let queued = setups.try_map(|s| {
+            let exit_hidden = exits.next().expect("exit_hidden per step");
+            let mut run = TargetRun {
+                launch: RunLaunch {
+                    batch: s.batch,
+                    state: s.state,
+                    graph_workspace: s.graph_workspace,
+                    readout: (s.workspace, s.output),
+                },
+                output: 0,
+                back: None,
+                unfilled: None,
+                front_epoch: None,
+                residual: None,
+                hidden: ResidualCarry {
+                    rows: exit_hidden,
+                    pre: None,
+                },
+                carried: None,
+                per_layer_rows: None,
+                region: s.region,
+                controls: GraphControls {
+                    histories: Vec::new(),
+                    launch: Vec::new(),
+                },
+                window: RowWindow {
+                    first: 0,
+                    rows: s.rows,
+                },
+                segments: s.spans,
+                slots: s.slots as u64,
+                notice: None,
+                recurrent_component: 0,
+                executed: self.geometry.blocks.len(),
+                first_commit: s.first_commit,
+                bank: s.bank_run,
+                tapped: s.raw_taps_tensor.is_some(),
+                stored_steps: BTreeMap::new(),
+            };
+            let mut readout = self.graph_readout(&mut run, submitter)?;
+            if !self.readout_graphs.prepared.fuses {
+                if let (Some(r), Some(taps_t)) = (readout.as_mut(), s.raw_taps_tensor) {
+                    if r.features.tensor().extents().last().copied() != taps_t.extents().last().copied() {
+                        r.features = crate::GraphOutputTensor::standalone(taps_t);
+                    }
+                }
+            }
+            let commits = CommitSpan {
+                first: s.first_commit,
+                last: Instant::now(),
+            };
+            submitter.flush()?;
+            Ok::<_, SubmitError>(QueuedRuns {
+                readout,
+                commits,
+                sequences: submitter.completions.len(),
+                cold_prep,
+            })
+        })?;
+        Ok(queued)
     }
 
     /// Queue a step's entry: its embedding, conditioning overlays and
@@ -1567,21 +3209,21 @@ impl NativeTargetProgram {
             u64::try_from(batch.class.rows()).map_err(|_| invalid("row class exceeds u64"))?;
         let tokens = state.tokens();
         let source = match tokens {
-            TargetTokens::Host => EntryTokens::Uploaded,
-            TargetTokens::Selected(_) => EntryTokens::Selected,
+            TargetTokens::Host(..) => EntryTokens::Uploaded,
+            TargetTokens::Selected { .. } => EntryTokens::Selected,
         };
         let (entry, entry_bound) = self.graphs.entry(rows, source).map_err(invalid)?;
         // A step reading selected tokens in a model with a stored table
         // copies them for the host first (`EntryNotice`).
         let mut notice = None;
-        let entry_outputs = {
+        let entry_at = {
             let mut active = graph_workspace
                 .slot_mut()
                 .activate(&entry.plan)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let mut bindings = entry_bound.bindings();
             match tokens {
-                TargetTokens::Host => {
+                TargetTokens::Host(..) => {
                     let rows = self
                         .graphs
                         .embedding
@@ -1589,24 +3231,32 @@ impl NativeTargetProgram {
                         .map_err(invalid)?;
                     active
                         .write_input(&entry.tokens, &token_rows(&rows))
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                     // A model whose blocks read the step's token rows keeps
                     // the host's tokens in the bound token rows.
                     if let Some(kept) = &entry.kept_tokens {
                         active
                             .write_input(&kept.uploaded, &token_rows(batch.tokens))
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                         bindings
                             .set(
+                                &self.unallocating(),
                                 &kept.rows,
                                 &self.kept_token_rows(&region, batch.tokens.len() as u64)?,
                             )
-                            .map_err(device)?;
+                            .map_err(SubmitError::from)?;
                     }
                 }
-                TargetTokens::Selected(selected) => bindings
-                    .set(&entry.tokens, selected.tensor())
-                    .map_err(device)?,
+                TargetTokens::Selected { selected, .. } => bindings
+                    .set(&self.unallocating(), &entry.tokens, selected.tensor())
+                    .map_err(SubmitError::from)?,
+            }
+            // Of host tokens, the host's guesses are kept for the step words.
+            if let Some(kept) = &entry.kept_guesses {
+                active
+                    .write_input(&kept.uploaded, &i32_bytes(state.host_guesses().as_flattened()))
+                    .map_err(SubmitError::from)?;
+                bindings.set(&self.unallocating(), &kept.rows, &self.kept_guess_rows(&region, rows)?).map_err(SubmitError::from)?;
             }
             // Selected tokens are copied for the host, which learns from
             // them the stored tables' rows the step names.
@@ -1618,36 +3268,42 @@ impl NativeTargetProgram {
                     .ok_or_else(|| invalid("an entry notice without a selection notice"))?
                     .next(rows)
                     .map_err(invalid)?;
-                bindings.set(&ports.tokens, &step.tokens).map_err(device)?;
+                bindings.set(&self.unallocating(), &ports.tokens, &step.tokens).map_err(SubmitError::from)?;
                 bindings
                     .set_timeline(ports.signal, &step.timeline, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 notice = Some(Arc::new(step));
             }
             // Selected tokens of a table with landing slots: a landed read.
             if let Some(ports) = &entry.landed {
                 let read = ports
-                    .queue(&self.graphs.embedding, &mut bindings)
+                    .queue(&self.graphs.embedding, &self.unallocating(), &mut bindings)
                     .map_err(invalid)?;
                 submitter.lands(read);
             }
-            let (at, outputs) = rotation.entry(region.place, &entry.plan)?;
-            let ready = active.attach(bindings, outputs).map_err(device)?;
-            (at, submitter.queue(ready, |_| {})?)
+            rotation.entry(region.place, &entry.plan, |outputs| {
+                let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
+                submitter.queue(ready, |_| {})
+            })?
         };
         // The device embeds while the host prepares the remaining runs.
         let first_commit = Instant::now();
         let segments = u64::try_from(batch.class.segments())
             .map_err(|_| invalid("segment class exceeds u64"))?;
-        let slots = u64::try_from(batch.actual_slots)
+        let slots = batch
+            .segments
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| invalid("batch has no terminal segment row"))?;
+        let slots = u64::try_from(slots)
             .map_err(|_| invalid("request slot class exceeds u64"))?;
         let controls = GraphControls::new(
             batch,
             self.graphs.prepared.controls(),
             graph_workspace.slot_mut(),
         )?;
-        let hidden = entry_outputs
-            .1
+        let hidden = rotation
+            .outputs(entry_at)
             .exported(&entry.hidden)
             .ok_or_else(|| invalid("target embedding hidden was not exported"))?;
         let conditioning = self.conditioning_sources(state, batch)?;
@@ -1659,16 +3315,16 @@ impl NativeTargetProgram {
             let overlay = self.overlay((end - start) as u64)?;
             let destination = hidden
                 .slice_leading(start as u64, end as u64)
-                .map_err(device)?;
+                .map_err(SubmitError::from)?;
             let mut bindings = overlay.plan.bindings();
-            bindings.set(&overlay.source, &source).map_err(device)?;
+            bindings.set(&self.unallocating(), &overlay.source, &source).map_err(SubmitError::from)?;
             bindings
-                .set(&overlay.destination, &destination)
-                .map_err(device)?;
-            let mut slot = overlay.plan.new_slot().map_err(device)?;
+                .set(&self.unallocating(), &overlay.destination, &destination)
+                .map_err(SubmitError::from)?;
+            let mut slot = overlay.plan.new_slot(&self.unallocating()).map_err(SubmitError::from)?;
             let ready = slot
-                .attach(bindings, overlay.plan.new_outputs().map_err(device)?)
-                .map_err(device)?;
+                .attach(bindings, overlay.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})?;
         }
         if self.trace.batch {
@@ -1706,7 +3362,7 @@ impl NativeTargetProgram {
         let mut tapped = false;
         for &bits in batch.demand.iter() {
             let demand = Demand::from_bits(bits).ok_or_else(|| invalid("row demand is invalid"))?;
-            tapped |= demand.contains(Demand::FEATURES);
+            tapped |= demand.computes_features();
         }
         let mut run = TargetRun {
             launch: RunLaunch {
@@ -1715,11 +3371,13 @@ impl NativeTargetProgram {
                 graph_workspace,
                 readout,
             },
-            output: entry_outputs,
+            output: entry_at,
             back: None,
             unfilled: None,
+            front_epoch: None,
             residual: None,
             hidden: ResidualCarry::rows(hidden),
+            carried: None,
             per_layer_rows: None,
             region,
             controls,
@@ -1732,6 +3390,7 @@ impl NativeTargetProgram {
             first_commit,
             bank,
             tapped,
+            stored_steps: BTreeMap::new(),
         };
         run.per_layer_rows = self.queue_per_layer_entry(&mut run, &media_rows, submitter)?;
         Ok(run)
@@ -1769,6 +3428,10 @@ impl NativeTargetProgram {
                         bank.window(*sequence, index, run.window.first + tail.first).map_err(invalid)?;
                     }
                     run.hidden = run.hidden.as_ref().try_map(|carried| tail.slice(carried))?;
+                    // An operand is carried at one row: none survives a
+                    // narrower window (no block of the tail reads one,
+                    // `block_carries`).
+                    run.carried = None;
                     run.per_layer_rows = run
                         .per_layer_rows
                         .as_ref()
@@ -1818,7 +3481,12 @@ impl NativeTargetProgram {
                     .histories
                     .get(block_read)
                     .ok_or_else(|| invalid("the batch lacks an indexer's history read"))?;
-                selection_scores(blocks, segments, selection.blocks)
+                packed_selection_scores(
+                    &blocks.visible,
+                    &blocks.destinations,
+                    segments as usize,
+                    selection.indexer.top,
+                )
             }
         };
         let class = BlockRun {
@@ -1828,9 +3496,9 @@ impl NativeTargetProgram {
             scored,
         };
         let stages = self.graphs.prepared.stages(index, rows);
-        // A run of a chain its bank began resident takes a whole decode
-        // block's resident form.
-        let resident = run.bank.as_ref().is_some_and(|bank| bank.resident);
+        // A run whose block's streamed layer is whole takes the whole decode
+        // block's resident form (`RunStage::Resident`).
+        let resident = run.bank.as_ref().is_some_and(|bank| bank.block_decode_resident(index));
         let stage = self.graphs.prepared.run_stage(index, rows, stages[0], resident);
         self.run_stage(run, index, &class, stage, rotation, submitter)?;
         run.back = (stages.len() > 1).then_some((index, class));
@@ -1870,32 +3538,57 @@ impl NativeTargetProgram {
         let count = runs.len();
         let block = runs.iter_mut().find_map(|run| run.back.as_ref().map(|&(at, _)| at));
         let merged = block.map_or(1, |at| sets[at]);
-        let filled = |at: usize| scratch && self.graphs.prepared.streams(at);
-        let early = self.device.backend().fills_beside_compute();
-        // The runs of block `index`'s first merge set, whose fills follow
-        // no pass of their own layer: every run where the layer merges
-        // whole, else its first, a set of one.
-        let first = |place: usize| index < self.geometry.blocks.len() && (sets[index].clamp(1, count) == count || place == 0);
+        let bank_run = runs.iter().next().and_then(|run| run.bank.clone());
+        let block_whole = |at: usize| bank_run.as_ref().is_some_and(|bank| bank.block_whole(at));
+        let filled = |at: usize| scratch && self.graphs.prepared.streams(at) && !block_whole(at);
+        let tier_copy_dma = bank_run.as_ref().is_some_and(|bank| bank.bank.tier_copy_dma());
+        let early = fill_runs_beside_compute(
+            self.device.backend(),
+            self.device.has_side_queue(),
+            tier_copy_dma,
+        );
+        let max_chunk_places = runs
+            .iter()
+            .next()
+            .map_or(count.max(1), |run| run.region.group.split_chunk_places());
+        // The runs of block `index`'s first pass set, whose fills follow no
+        // pass of their own layer.
+        let first_set = self
+            .graphs
+            .passes()
+            .sets_within(count, sets.get(index).copied().unwrap_or(1), max_chunk_places)
+            .into_iter()
+            .next()
+            .unwrap_or(0..0);
+        let first = |place: usize| index < self.geometry.blocks.len() && first_set.contains(&place);
         // A pass covers at most the runs whose rows its graph holds
-        // (`group_pass_rows`): a longer merge set is several passes.
-        for set in self.graphs.passes().sets(count, merged) {
+        // (`group_pass_rows`) and stays within a single chunk of the split
+        // buffers (`max_chunk_places`): a longer merge set is several passes.
+        let block_windows = if block.is_some_and(filled) { self.graphs.prepared.windows() } else { 1 };
+        for set in self.graphs.passes().sets_within(count, merged, max_chunk_places) {
             if let Some(at) = block {
-                // Where fills share the compute queue, the set's fills run
-                // back to back, each but the last directly followed by a
-                // sibling's (`ExpertBank::fill_followed`).
-                let unfilled = |(place, run): &(usize, &mut TargetRun<'_>)| set.contains(place) && run.unfilled == Some(at);
-                let fills = runs.iter_mut().enumerate().filter(unfilled).count();
-                for (filled, (_, run)) in runs.iter_mut().enumerate().filter(unfilled).enumerate() {
-                    self.run_fill(run, at, !early && filled + 1 < fills, submitter)?;
+                for w in 0..block_windows {
+                    if filled(at) {
+                        // Where fills share the compute queue, the set's fills run
+                        // back to back, each but the last directly followed by a
+                        // sibling's (`ExpertBank::fill_followed`).
+                        let unfilled = |(place, run): &(usize, &mut TargetRun<'_>)| set.contains(place) && run.unfilled == Some((at, w));
+                        let fills = runs.iter_mut().enumerate().filter(unfilled).count();
+                        for (filled_idx, (_, run)) in runs.iter_mut().enumerate().filter(unfilled).enumerate() {
+                            self.run_fill(run, at, w, !early && filled_idx + 1 < fills, submitter)?;
+                        }
+                    }
+                    let shared_set_generation = block_windows == 1;
+                    let closes_generation = !shared_set_generation || set.end == count;
+                    self.run_pass(runs, at, set.clone(), w, closes_generation, shared_set_generation, reads, submitter)?;
                 }
-                self.run_pass(runs, at, set.clone(), reads, submitter)?;
             }
             // No pass of the block before follows in this call: its last
-            // has been queued.
+            // window's last has been queued.
             let passed = early && (block.is_none() || set.end == count);
             if passed {
-                for (_, run) in runs.iter_mut().enumerate().filter(|(place, run)| first(*place) && run.unfilled == Some(index)) {
-                    self.run_fill(run, index, false, submitter)?;
+                for (_, run) in runs.iter_mut().enumerate().filter(|(place, run)| first(*place) && run.unfilled == Some((index, 0))) {
+                    self.run_fill(run, index, 0, false, submitter)?;
                 }
             }
             for (place, run) in runs.iter_mut().enumerate().filter(|(place, _)| set.contains(place)) {
@@ -1905,9 +3598,10 @@ impl NativeTargetProgram {
                 if index < self.geometry.blocks.len() {
                     self.run_block(run, index, rotation, submitter)?;
                     if filled(index) && run.back.as_ref().is_some_and(|&(at, _)| at == index) {
-                        run.unfilled = Some(index);
+                        run.unfilled = Some((index, 0));
+                        run.front_epoch = Some(submitter.last_queued_epoch());
                         if passed && first(place) {
-                            self.run_fill(run, index, false, submitter)?;
+                            self.run_fill(run, index, 0, false, submitter)?;
                         }
                     }
                 }
@@ -1929,23 +3623,67 @@ impl NativeTargetProgram {
     /// which it touches, and so orders against, only where its graph places
     /// something there. `followed`: the next launch on its queue is a
     /// sibling's fill, which waits on nothing queued after this one.
-    fn run_fill(&self, run: &mut TargetRun<'_>, index: usize, followed: bool, submitter: &mut StepSubmitter) -> Result<(), SubmitError> {
-        run.unfilled = None;
-        let (graph, bound) = self.graphs.fill(index).map_err(invalid)?;
-        let mut bindings = bound.bindings();
+    fn run_fill(&self, run: &mut TargetRun<'_>, index: usize, window: u64, followed: bool, submitter: &mut StepSubmitter) -> Result<(), SubmitError> {
+        run.unfilled = if window + 1 < self.graphs.prepared.windows() {
+            Some((index, window + 1))
+        } else {
+            None
+        };
+        // On `tier_copy_dma` (CUDA `Placer::Tier`), host-side repack + `Copies`
+        // async DMA (`PrefillFill`) into `ScratchRing` completely replaces
+        // GPU-spinning `OnceStage::Fill` (`routed_round`, `routed_scratch_grids`,
+        // `routed_copy`, `routed_seed_commit`). Only record the pending sync
+        // handle so `run_pass` emits a single `cuStreamWaitEvent` gate before
+        // `Pass(L)`.
         if let Some(bank) = &run.bank {
-            bank.bind(graph, index, run.region.place, &mut bindings).map_err(invalid)?;
-            bank.fill_followed(index, followed).map_err(invalid)?;
+            if let Some(layer) = bank.tier_copy_dma_layer(index).map_err(invalid)? {
+                submitter.pending_prefill_dma.push(PendingPrefillDma {
+                    bank: bank.bank.clone(),
+                    group: bank.sequence.saturating_sub(run.region.place as u64),
+                    block: index,
+                    layer,
+                    place: run.region.place,
+                    sequence: bank.sequence,
+                    window,
+                    front_epoch: run
+                        .front_epoch
+                        .expect("tier_copy_dma fill requires a queued Front compute epoch"),
+                });
+                return Ok(());
+            }
         }
-        let mut active = run.launch.graph_workspace.slot_mut().activate(&graph.plan).map_err(device)?;
+        let (graph, bound) = self.graphs.fill(index).map_err(invalid)?;
+        let mut bindings = bound.bindings_for(&graph.plan);
+        if let Some(bank) = &run.bank {
+            bank.bind(graph, index, run.region.place, &self.unallocating(), &mut bindings).map_err(invalid)?;
+            bank.bind_window(graph, index, window, &self.unallocating(), &mut bindings).map_err(invalid)?;
+            bank.fill_followed(index, window, followed).map_err(invalid)?;
+        }
+        let mut active = self.activate_target(run.launch.graph_workspace.slot_mut(), &graph.plan)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs().map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         let mut registered = Ok(());
         submitter.fill(ready, |outputs| {
-            registered = run.bank.as_ref().map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs));
+            registered = run.bank.as_ref().map_or(Ok(()), |bank| bank.register_fill_parks(graph, index, window, outputs));
         })?;
         registered.map_err(invalid)
+    }
+
+    /// Activate `plan` on `slot`, routing prefill plans whose workspace exceeds
+    /// the slot's shared startup arena (`covered_workspace_bytes`) to the
+    /// unified elastic prefill arena held by `BoundTargetGraphs::prefill_arena`.
+    fn activate_target<'a>(
+        &self,
+        slot: &'a mut seismic::NativeGraphFamilySlot,
+        plan: &seismic::NativeGraphPlan,
+    ) -> Result<seismic::NativeGraphFamilyActive<'a>, SubmitError> {
+        if plan.workspace_bytes() > self.graphs.covered_workspace_bytes() {
+            if let Some(arena) = self.graphs.prefill_arena() {
+                return slot.activate_in(plan, &arena).map_err(SubmitError::from);
+            }
+        }
+        slot.activate(plan).map_err(SubmitError::from)
     }
 
     /// Queue block `index`'s pass over merge set `set` of the chain's runs,
@@ -1955,14 +3693,28 @@ impl NativeTargetProgram {
     /// and never read), into the merged buffers its runs' backs combine
     /// from, and its reads into its group's `reads` record. It runs in that
     /// last run's workspace.
+    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &self,
         runs: &mut Branded<'_, TargetRun<'_>>,
         index: usize,
         set: std::ops::Range<usize>,
+        window: u64,
+        closes_generation: bool,
+        shared_set_generation: bool,
         reads: Option<(&crate::experts::ExpertBank, usize)>,
         submitter: &mut StepSubmitter,
     ) -> Result<(), SubmitError> {
+        // Attach cross-stream `cuStreamWaitEvent` on the `Copies` `PrefillFill`
+        // completion signal for `(index, set, window)` before `Pass` runs on
+        // `NativeQueue::Compute` (zero `routed_round`, zero `cuEventSynchronize`).
+        let tracked_pass = submitter.enqueue_prefill_dma(
+            index,
+            &set,
+            window,
+            closes_generation,
+            shared_set_generation,
+        )?;
         let launches = runs.len();
         let mut backs = runs
             .iter_mut()
@@ -1972,58 +3724,79 @@ impl NativeTargetProgram {
                 Some((run.region.start, class.rows, run))
             });
         let Some(head) = backs.next() else {
+            if let Some(mut tracked) = tracked_pass {
+                tracked.close_empty();
+            }
             return Ok(());
         };
         let first = head.0;
         let (start, last_rows, run) = backs.last().unwrap_or(head);
         let rows = last_rows + start - first;
-        let (graph, bound, pass_rows) = self.graphs.pass(index, launches).map_err(invalid)?;
-        let into = &graph.ports.ports;
         let group = run.region.group.clone();
-        let SplitValues { crossing, merged } = group.split(index).map_err(invalid)?;
-        // The pass's graph holds `pass_rows` crossed rows: the group's rows
-        // from the set's first, or its last ones where fewer follow it, the
-        // set's rows from `first` of them.
-        let chain_rows = crossing.routes.extents()[0];
-        let view = first.min(chain_rows - pass_rows);
-        let first = first - view;
-        let rows_of = |buffer: &seismic::Tensor| buffer.slice_leading(view, view + pass_rows).map_err(device);
-        let mut bindings = bound.bindings();
-        for (port, buffer) in into.crossing.iter().zip(crossing.pass().iter()) {
-            bindings.set(port, &rows_of(buffer)?).map_err(device)?;
+        let super::native_target_graph::ChunkedSplitValues {
+            crossing,
+            experts,
+            inverse,
+            table,
+        } = group.split(index).map_err(invalid)?;
+        let (chunk_start_place, chunk_places, _) = crossing.routes.chunk_for_place(set.start).map_err(invalid)?;
+        let pass_launches = launches.min(chunk_places);
+        let (graph, bound, pass_rows) = self.graphs.pass(index, pass_launches).map_err(invalid)?;
+        let into = &graph.ports.ports;
+        // The pass's graph holds `pass_rows` crossed rows inside the single
+        // backing chunk containing `set`: the chunk's rows from the set's
+        // first, or its last ones where fewer follow it, the set's rows from
+        // `first` of them.
+        let chunk_base_row = (chunk_start_place as u64) * group.region_rows();
+        let chunk_rows = (chunk_places as u64) * group.region_rows();
+        let local_first = first
+            .checked_sub(chunk_base_row)
+            .ok_or_else(|| invalid("pass start precedes its split buffer chunk"))?;
+        let view = local_first.min(chunk_rows - pass_rows);
+        let first = local_first - view;
+        let rows_of = |buffer: &super::native_target_graph::ChunkedRowBuffer| {
+            buffer.chunk_slice(set.start, view, view + pass_rows).map_err(invalid)
+        };
+        let mut bindings = bound.bindings_for(&graph.plan);
+        let routes_override = submitter.prompt_routes_buffer(index);
+        for (idx, (port, buffer)) in into.crossing.iter().zip(crossing.pass().iter()).enumerate() {
+            let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
+            bindings.set(&self.unallocating(), port, &rows_of(buffer)?).map_err(SubmitError::from)?;
+        }
+        if let Some(bank) = &run.bank {
+            bank.bind_window(graph, index, window, &self.unallocating(), &mut bindings).map_err(invalid)?;
         }
         // A streamed layer's pass writes its set's reads into its group's
         // record at the set's first place (`BankPart::GroupReads`).
         if let Some((bank, record)) = reads {
             let at = bank.group_reads_at(record, set.start);
             for (port, words) in super::native_target_graph::placed_banks(bank, graph, index, at).map_err(invalid)? {
-                bindings.set(port, &words).map_err(device)?;
+                bindings.set(&self.unallocating(), port, &words).map_err(SubmitError::from)?;
             }
         }
         bindings
-            .set(&into.experts, &merged.experts.slice_leading(0, graph.ports.blocks).map_err(device)?)
-            .map_err(device)?;
-        bindings.set(&into.inverse, &rows_of(&merged.inverse)?).map_err(device)?;
+            .set(&self.unallocating(), &into.experts, &experts.slice_leading(0, graph.ports.blocks).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
+        bindings.set(&self.unallocating(), &into.inverse, &rows_of(inverse)?).map_err(SubmitError::from)?;
         for (port, entry) in [(&into.rows, rows), (&into.first, first)] {
             bindings
-                .set(port, &merged.table.slice_leading(entry, entry + 1).map_err(device)?)
-                .map_err(device)?;
+                .set(&self.unallocating(), port, &table.slice_leading(entry, entry + 1).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
         }
-        let mut active = run
-            .launch
-            .graph_workspace
-            .slot_mut()
-            .activate(&graph.plan)
-            .map_err(device)?;
+        let mut active = self.activate_target(run.launch.graph_workspace.slot_mut(), &graph.plan)?;
         let ready = active
-            .attach(bindings, graph.plan.new_outputs().map_err(device)?)
-            .map_err(device)?;
+            .attach(bindings, graph.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+            .map_err(SubmitError::from)?;
         submitter.queue(ready, |_| {})?;
+        if let Some(tracked) = tracked_pass {
+            submitter.flush_tracked_pass(tracked)?;
+        }
         Ok(())
     }
 
     /// Queue the graph of `stage` of block `index` of a step's run, of
     /// `class`, into the chain's free output slot, freeing the run's last.
+    #[allow(clippy::too_many_arguments)]
     fn run_stage(
         &self,
         run: &mut TargetRun<'_>,
@@ -2063,56 +3836,143 @@ impl NativeTargetProgram {
                     run.tapped,
                 )
                 .map_err(invalid)?;
-            let mut active = graph_workspace
-                .slot_mut()
-                .activate(&graph.plan)
-                .map_err(device)?;
+            let mut active = self.activate_target(graph_workspace.slot_mut(), &graph.plan)?;
             let tap_rows = graph
                 .taps
                 .as_ref()
                 .map(|_| self.tap_rows(&run.region, rows))
                 .transpose()?;
-            let mut bindings = bound.bindings();
-            let hidden = graph.hidden.as_ref().ok_or_else(|| invalid("a run's graph reads no rows"))?;
-            bindings.set(&hidden.rows, &run.hidden.rows).map_err(device)?;
-            match (&hidden.pre, &run.hidden.pre) {
-                (Some(port), Some(pre)) => bindings.set(port, pre).map_err(device)?,
-                (None, None) => {}
-                _ => return Err(invalid("a block graph's pre port disagrees with the carry it reads")),
+            let mut bindings = bound.bindings_for(&graph.plan);
+            if let Some(hidden) = graph.hidden.as_ref() {
+                bindings.set(&self.unallocating(), &hidden.rows, &run.hidden.rows).map_err(SubmitError::from)?;
+                match (&hidden.pre, &run.hidden.pre) {
+                    (Some(port), Some(pre)) => bindings.set(&self.unallocating(), port, pre).map_err(SubmitError::from)?,
+                    (None, None) => {}
+                    _ => return Err(invalid("a block graph's pre port disagrees with the carry it reads")),
+                }
+            } else {
+                return Err(invalid("a run's graph reads no rows"));
             }
+            // The operand the block before formed for this graph's
+            // projection, and the one this graph forms for the next
+            // block's: its place's two carries in turn.
+            let carried = match (&graph.operand_in, &graph.operand) {
+                (None, None) => None,
+                (operand_in, operand) => {
+                    let carries = run.region.group.operands(run.region.place).map_err(invalid)?;
+                    let mut bind = |ports: &CarryPorts, at: usize| {
+                        let [rows, quantized] = &carries[at];
+                        bindings.set(&self.unallocating(), &ports.carry.rows, rows).map_err(SubmitError::from)?;
+                        bindings.set(&self.unallocating(), &ports.carry.quantized, quantized).map_err(SubmitError::from)
+                    };
+                    let read = match (operand_in, run.carried) {
+                        (None, _) => None,
+                        (Some(ports), Some(at)) => {
+                            bind(ports, at)?;
+                            Some(at)
+                        }
+                        (Some(_), None) => {
+                            return Err(invalid("a block graph reads an operand the block before did not carry"));
+                        }
+                    };
+                    match operand {
+                        None => None,
+                        Some(ports) => {
+                            let at = read.map_or(0, |read| 1 - read);
+                            bind(ports, at)?;
+                            Some(at)
+                        }
+                    }
+                }
+            };
             // A split block binds its chain place's words of the bank's
             // placed parts and its rows of the crossing buffers; a back after
             // the group's pass the chain's experts' rows and its rows'
             // positions in them.
             if let Some(bank) = bank {
-                bank.bind(graph, index, run.region.place, &mut bindings).map_err(invalid)?;
+                bank.bind(graph, index, run.region.place, &self.unallocating(), &mut bindings).map_err(invalid)?;
+            }
+            let mut reserved_unified: Option<ReservedUnifiedFlight> = None;
+            if let Some(unified) = &graph.unified_decode {
+                let bank = bank.ok_or_else(|| invalid("unified streamed decode graph without an expert bank"))?;
+                let flight = bank
+                    .prepare_unified_decode_flight(index, rows, unified.mask_hits_back, unified.direct_tier)
+                    .map_err(invalid)?;
+                let guard = ReservedUnifiedFlight {
+                    bank: bank.bank.clone(),
+                    gen: flight.gen,
+                    committed: false,
+                };
+                unified
+                    .bind_flight(&self.unallocating(), &flight, &mut bindings)
+                    .map_err(SubmitError::from)?;
+                reserved_unified = Some(guard);
             }
             if let Some(ports) = &graph.ports {
-                let SplitValues { crossing, merged } = run.region.group.split(index).map_err(invalid)?;
                 match ports {
                     SplitPorts::Front(ports) => {
-                        for (port, buffer) in ports.iter().zip(crossing.iter()) {
-                            bindings.set(port, &run.region.rows(buffer, rows)?).map_err(device)?;
+                        let super::native_target_graph::ChunkedSplitValues { crossing, .. } =
+                            run.region.group.split(index).map_err(invalid)?;
+                        let routes_override = submitter.prompt_routes_buffer(index);
+                        for (idx, (port, buffer)) in ports.iter().zip(crossing.iter()).enumerate() {
+                            let buffer = if idx == 0 { routes_override.unwrap_or(buffer) } else { buffer };
+                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
                     }
                     SplitPorts::Back(ports) => {
+                        let super::native_target_graph::ChunkedSplitValues { crossing, experts, inverse, .. } =
+                            run.region.group.split(index).map_err(invalid)?;
                         for (port, buffer) in ports.crossing.iter().zip(crossing.back().iter()) {
-                            bindings.set(port, &run.region.rows(buffer, rows)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, &run.region.rows(buffer, rows)?).map_err(SubmitError::from)?;
                         }
-                        bindings.set(&ports.experts, &merged.experts).map_err(device)?;
+                        bindings.set(&self.unallocating(), &ports.experts, experts).map_err(SubmitError::from)?;
                         bindings
-                            .set(&ports.inverse, &run.region.rows(&merged.inverse, rows)?)
-                            .map_err(device)?;
+                            .set(&self.unallocating(), &ports.inverse, &run.region.rows(inverse, rows)?)
+                            .map_err(SubmitError::from)?;
                     }
                 }
             }
-            // A graph that sets the run's step words writes its sequence.
-            if let (Some(port), Some(bank)) = (&graph.sequence, bank) {
-                active.write_input(port, &step_bytes(bank.sequence)).map_err(device)?;
+            // A graph that sets the run's step words writes its sequence,
+            // and a decode graph's binds the guesses its front rows run on:
+            // the previous step's, or the host's kept rows.
+            if let (Some(inputs), Some(bank)) = (&graph.step_inputs, bank) {
+                // STEP_FRONT's bits are front rows, each run of them
+                // following its exact row (`decode_rows`): never row 0, each
+                // below VERIFY_ROWS (its STEP_GUESSES field fits) and the
+                // graph's rows, and none in a graph of no token rows (a
+                // prompt's front). `routed_step` reads them unchecked.
+                assert!(
+                    bank.front & 1 == 0
+                        && u64::from(bank.front)
+                            < 1 << magnitude_kernels::constants::VERIFY_ROWS.min(u64::from(bank.actual_rows).min(rows)),
+                    "step {}'s front rows {:#b} do not each follow an exact row below VERIFY_ROWS and its {} active / {rows} class rows",
+                    bank.sequence,
+                    bank.front,
+                    bank.actual_rows
+                );
+                active
+                    .write_input(&inputs.sequence, &step_bytes(bank.sequence, bank.front, bank.actual_rows))
+                    .map_err(SubmitError::from)?;
+                match &inputs.guesses {
+                    Some(port) => {
+                        let guesses = match state.tokens() {
+                            TargetTokens::Host(..) => &self.kept_guess_rows(&run.region, rows)?,
+                            TargetTokens::Selected { guesses: Some(guesses), .. } => guesses.tensor(),
+                            TargetTokens::Selected { guesses: None, .. } if bank.front == 0 => {
+                                &self.kept_guess_rows(&run.region, rows)?
+                            }
+                            TargetTokens::Selected { guesses: None, .. } => {
+                                return Err(invalid("a step of selected tokens on a load that fronts has no guesses"));
+                            }
+                        };
+                        bindings.set(&self.unallocating(), port, guesses).map_err(SubmitError::from)?;
+                    }
+                    None => assert_eq!(bank.front, 0, "step {}'s graph of no token rows runs front rows", bank.sequence),
+                }
             }
             match (&graph.per_layer, &run.per_layer_rows) {
                 (None, _) => {}
-                (Some(port), Some(inputs)) => bindings.set(port, inputs).map_err(device)?,
+                (Some(port), Some(inputs)) => bindings.set(&self.unallocating(), port, inputs).map_err(SubmitError::from)?,
                 (Some(_), None) => {
                     return Err(invalid("a per-layer block graph has no per-layer rows"));
                 }
@@ -2121,12 +3981,12 @@ impl NativeTargetProgram {
             // the entry kept them, or the previous step's selection.
             if let Some(ports) = &graph.ngram {
                 match state.tokens() {
-                    TargetTokens::Host => bindings
-                        .set(&ports.tokens, &self.kept_token_rows(&run.region, rows)?)
-                        .map_err(device)?,
-                    TargetTokens::Selected(selected) => bindings
-                        .set(&ports.tokens, selected.tensor())
-                        .map_err(device)?,
+                    TargetTokens::Host(..) => bindings
+                        .set(&self.unallocating(), &ports.tokens, &self.kept_token_rows(&run.region, rows)?)
+                        .map_err(SubmitError::from)?,
+                    TargetTokens::Selected { selected, .. } => bindings
+                        .set(&self.unallocating(), &ports.tokens, selected.tensor())
+                        .map_err(SubmitError::from)?,
                 }
                 // Its table's rows: written by the host before the step's
                 // gate opens, from the step's tokens and the ones before.
@@ -2135,19 +3995,28 @@ impl NativeTargetProgram {
                     .stored
                     .get(&index)
                     .ok_or_else(|| invalid("an n-gram block has no stored table"))?;
-                let rows = self.stored_step_rows(index, batch, state, run.notice.as_ref())?;
-                let step = table.queue(rows).map_err(invalid)?;
-                submitter.reads(table.clone(), step.value);
+                let step = match run.stored_steps.remove(&index) {
+                    Some(step) => {
+                        submitter.activate_prequeued_read(table.clone(), step.value);
+                        step
+                    }
+                    None => {
+                        let rows = self.stored_step_rows(index, batch, state, run.notice.as_ref())?;
+                        let step = table.queue(rows).map_err(invalid)?;
+                        submitter.reads(table.clone(), step.value);
+                        step
+                    }
+                };
                 bindings
                     .set_timeline(ports.table.gate, &step.gate, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
                 bindings
                     .set_timeline(ports.table.read, &step.read, step.value)
-                    .map_err(device)?;
+                    .map_err(SubmitError::from)?;
             }
             if let (Some(ports), Some(tap_rows)) = (&graph.taps, &tap_rows) {
                 let taps = self.graphs.prepared.block_taps(index);
-                bindings.set(&ports.taps, tap_rows).map_err(device)?;
+                bindings.set(&self.unallocating(), &ports.taps, tap_rows).map_err(SubmitError::from)?;
                 let [entry, middle, output] = stage.taps();
                 for (port, tap) in [
                     (&ports.entry, taps.entry.filter(|_| entry)),
@@ -2157,7 +4026,7 @@ impl NativeTargetProgram {
                     match (port, tap) {
                         (Some(port), Some(tap)) => active
                             .write_input(port, &i32_bytes(&[tap as i32]))
-                            .map_err(device)?,
+                            .map_err(SubmitError::from)?,
                         (None, None) => {}
                         _ => return Err(invalid("a block's tap ports differ from its taps")),
                     }
@@ -2167,12 +4036,9 @@ impl NativeTargetProgram {
             // controls.
             if let Some(HistoryPorts {
                 planes: ports,
-                indexer_planes,
                 coordinates,
-                visible,
-                fresh,
                 destinations,
-                history_tiles,
+                read: AttentionReadControls { visible, fresh, history_tiles },
                 indexer,
                 picked,
             }) = &graph.state.history
@@ -2195,23 +4061,64 @@ impl NativeTargetProgram {
                         .expect("a block whose graph binds an index-list source keeps its own pooled source");
                     let pooled = state.pooled(source.block, source.part)?;
                     let block_read = pooled.block_read;
-                    bindings.set(&picked.plane, pooled.rows).map_err(device)?;
-                    bindings
-                        .set(&picked.picks, controls.bound(LaunchControl::Picks { read: block_read })?)
-                        .map_err(device)?;
+                    let batch_rows = batch.class.rows() as u64;
+                    let (picks_buf, top) = run.region.group.picks(block_read).map_err(invalid)?;
+                    let region_picks = run.region.rows(picks_buf, batch_rows)?;
+                    let slot_top = region_picks.extents()[1];
+                    let picks_view = if top == slot_top {
+                        run.window.slice(&region_picks)?
+                    } else {
+                        let total = batch_rows * slot_top;
+                        let used = batch_rows * top;
+                        let packed = region_picks
+                            .reshape(&[total])
+                            .map_err(SubmitError::from)?
+                            .slice_leading(0, used)
+                            .map_err(SubmitError::from)?
+                            .reshape(&[batch_rows, top])
+                            .map_err(SubmitError::from)?;
+                        run.window.slice(&packed)?
+                    };
+                    bindings.set(&self.unallocating(), &picked.plane, pooled.rows).map_err(SubmitError::from)?;
+                    bindings.set(&self.unallocating(), &picked.picks, &picks_view).map_err(SubmitError::from)?;
                     if let Some(index) = &picked.index {
                         let index_keys = pooled
                             .index_keys
                             .ok_or_else(|| invalid("an indexed pooled source has no index keys"))?;
-                        bindings.set(&index.index_keys, index_keys).map_err(device)?;
-                        let pool = LaunchControl::Pool { read: block_read };
+                        bindings.set(&self.unallocating(), &index.index_keys, index_keys).map_err(SubmitError::from)?;
+                        let pool_view = || -> Result<Tensor, SubmitError> {
+                            let (pool_buf, pool_blocks) = run.region.group.pool(block_read).map_err(invalid)?;
+                            let region_pool = run.region.rows(pool_buf, batch_rows)?;
+                            let slot_spans = region_pool.extents()[1];
+                            let pool_spans = pool_blocks
+                                .checked_add(segments)
+                                .ok_or_else(|| invalid("candidate pool spans overflow"))?;
+                            if pool_spans == slot_spans {
+                                run.window.slice(&region_pool)
+                            } else {
+                                let total = batch_rows * slot_spans * 2;
+                                let used = batch_rows * pool_spans * 2;
+                                let packed = region_pool
+                                    .reshape(&[total])
+                                    .map_err(SubmitError::from)?
+                                    .slice_leading(0, used)
+                                    .map_err(SubmitError::from)?
+                                    .reshape(&[batch_rows, pool_spans, 2])
+                                    .map_err(SubmitError::from)?;
+                                run.window.slice(&packed)
+                            }
+                        };
                         let mut tables = vec![(&index.complete, LaunchControl::Complete { read: block_read })];
                         match &index.lists {
                             ListPorts::Visible { spans, pool: stored } => {
                                 tables.push((spans, LaunchControl::Visible { read: block_read }));
-                                tables.extend(stored.iter().map(|stored| (stored, pool)));
+                                if let Some(stored) = stored {
+                                    bindings.set(&self.unallocating(), stored, &pool_view()?).map_err(SubmitError::from)?;
+                                }
                             }
-                            ListPorts::Pool(listed) => tables.push((listed, pool)),
+                            ListPorts::Pool(listed) => {
+                                bindings.set(&self.unallocating(), listed, &pool_view()?).map_err(SubmitError::from)?;
+                            }
                         }
                         if let Some(own) = &index.own {
                             tables.push((
@@ -2220,10 +4127,10 @@ impl NativeTargetProgram {
                             ));
                             match (&own.window, pooled.window) {
                                 (Some(window), Some((window_read, [window_rows, window_coordinates]))) => {
-                                    bindings.set(&window.rows, window_rows).map_err(device)?;
+                                    bindings.set(&self.unallocating(), &window.rows, window_rows).map_err(SubmitError::from)?;
                                     bindings
-                                        .set(&window.coordinates, window_coordinates)
-                                        .map_err(device)?;
+                                        .set(&self.unallocating(), &window.coordinates, window_coordinates)
+                                        .map_err(SubmitError::from)?;
                                     tables.push((&window.visible, LaunchControl::Visible { read: window_read }));
                                     tables.push((
                                         &window.destinations,
@@ -2235,51 +4142,53 @@ impl NativeTargetProgram {
                             }
                         }
                         for (port, control) in tables {
-                            bindings.set(port, controls.bound(control)?).map_err(device)?;
+                            bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                         }
                     }
                 }
-                // A selected read's indexer: its planes, and its rows'
-                // spans and destinations in its two histories, written
-                // as the block's own read is.
-                match (indexer_planes, indexer) {
-                    (Some(planes), Some(tables)) => {
-                        let [(window_read, window), (block_read, blocks)] =
-                            state.indexer(index as u32)?;
-                        let [window_keys, window_coordinates] = window.as_slice() else {
-                            return Err(invalid("an indexer's raw-key planes are not two"));
-                        };
-                        let [block_keys] = blocks.as_slice() else {
-                            return Err(invalid("an indexer's block-key planes are not one"));
-                        };
-                        for (port, plane) in [
-                            (&planes.window_keys, window_keys),
-                            (&planes.window_coordinates, window_coordinates),
-                            (&planes.block_keys, block_keys),
-                        ] {
-                            bindings.set(port, plane).map_err(device)?;
-                        }
-                        for (read, visible, destinations) in [
-                            (
-                                window_read,
-                                &tables.window_visible,
-                                &tables.window_destinations,
-                            ),
-                            (block_read, &tables.block_visible, &tables.block_destinations),
-                        ] {
-                            bindings
-                                .set(visible, controls.bound(LaunchControl::Visible { read })?)
-                                .map_err(device)?;
-                            bindings
-                                .set(
-                                    destinations,
-                                    controls.bound(LaunchControl::Destinations { read })?,
-                                )
-                                .map_err(device)?;
-                        }
+                // A selected read's keys: their planes, its rows' spans and
+                // destinations in their Window read and destinations in
+                // their Block read, and where its class scores, its
+                // indexer's spans, complete units and unit lists there.
+                if let Some(IndexerHistoryPorts { planes, tables }) = indexer {
+                    let [(window_read, window), (block_read, blocks)] =
+                        state.indexer(index as u32)?;
+                    let [window_keys, window_coordinates] = window.as_slice() else {
+                        return Err(invalid("a selected read's pending-key planes are not two"));
+                    };
+                    let [block_keys] = blocks.as_slice() else {
+                        return Err(invalid("a selected read's unit-key planes are not one"));
+                    };
+                    for (port, plane) in [
+                        (&planes.window_keys, window_keys),
+                        (&planes.window_coordinates, window_coordinates),
+                        (&planes.block_keys, block_keys),
+                    ] {
+                        bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
                     }
-                    (None, None) => {}
-                    _ => return Err(invalid("an indexer's planes and tables disagree")),
+                    let read = |read| LaunchControl::Visible { read };
+                    let index_tables = tables.index.iter().flat_map(|index| {
+                        [
+                            Some((&index.block_visible, read(block_read))),
+                            Some((&index.complete, LaunchControl::Complete { read: block_read })),
+                            index
+                                .units
+                                .as_ref()
+                                .map(|units| (units, LaunchControl::Units { read: block_read })),
+                        ]
+                        .into_iter()
+                        .flatten()
+                    });
+                    for (port, control) in [
+                        (&tables.window_visible, read(window_read)),
+                        (&tables.window_destinations, LaunchControl::Destinations { read: window_read }),
+                        (&tables.block_destinations, LaunchControl::Destinations { read: block_read }),
+                    ]
+                    .into_iter()
+                    .chain(index_tables)
+                    {
+                        bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
+                    }
                 }
                 let (read, history) = state.history(LayerRef::Target(index as u32))?;
                 if history.len() != ports.len() {
@@ -2288,7 +4197,7 @@ impl NativeTargetProgram {
                     ));
                 }
                 for (port, plane) in ports.iter().zip(history) {
-                    bindings.set(port, plane).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, plane).map_err(SubmitError::from)?;
                 }
                 // A listing class sealed for more segments than the
                 // launch has reads its spans padded.
@@ -2302,11 +4211,11 @@ impl NativeTargetProgram {
                     (fresh, LaunchControl::Fresh { read }),
                     (destinations, LaunchControl::Destinations { read }),
                 ] {
-                    bindings.set(port, controls.bound(control)?).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                 }
                 match (history_tiles, &listed_tiles) {
                     (Some(tiles), Some((_, bytes))) => {
-                        active.write_input(&tiles.port, bytes).map_err(device)?
+                        active.write_input(&tiles.port, bytes).map_err(SubmitError::from)?
                     }
                     (None, None) => {}
                     _ => {
@@ -2321,12 +4230,13 @@ impl NativeTargetProgram {
                 for (offset, port) in components.iter().enumerate() {
                     bindings
                         .set(
+                            &self.unallocating(),
                             port,
                             arenas
                                 .get(run.recurrent_component + offset)
                                 .ok_or_else(|| invalid("recurrent bank arena is absent"))?,
                         )
-                        .map_err(device)?;
+                        .map_err(SubmitError::from)?;
                 }
                 for (port, control) in [
                     (&recurrent.segments, LaunchControl::Segments),
@@ -2335,30 +4245,42 @@ impl NativeTargetProgram {
                     (&recurrent.previous_tape, LaunchControl::PreviousTape),
                     (&recurrent.following_bank, LaunchControl::FollowingBank),
                 ] {
-                    bindings.set(port, controls.bound(control)?).map_err(device)?;
+                    bindings.set(&self.unallocating(), port, controls.bound(control)?).map_err(SubmitError::from)?;
                 }
             }
-            let (next, outputs) = rotation.activate(&graph.plan)?;
-            let ready = active.attach(bindings, outputs).map_err(device)?;
-            let mut registered = Ok(());
             // A sampled step times each block whose routed layer streams.
             let sampled = bank.is_some_and(|bank| bank.samples(graph));
-            let (outputs, spans) = submitter.queue_as(ready, sampled, |outputs| {
-                registered = bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs));
+            let mut reserved_unified = reserved_unified;
+            let (next, spans) = rotation.run_free(&graph.plan, |outputs| {
+                let ready = active.attach(bindings, outputs).map_err(SubmitError::from)?;
+                submitter.queue_as_with_unified(ready, sampled, reserved_unified.take(), |outputs| {
+                    bank.map_or(Ok(()), |bank| bank.register_parks(graph, index, outputs).map_err(invalid))
+                })
             })?;
-            registered.map_err(invalid)?;
             if let (Some(bank), Some(spans)) = (bank, spans) {
                 bank.block_sampled(graph, index, spans).map_err(invalid)?;
             }
             if let Some(bank) = &graph.state.bank {
                 run.recurrent_component += bank.components.len();
             }
-            run.residual = graph.residual.as_ref().map(|edge| outputs.exported(edge).ok_or_else(|| invalid("target residual was not exported"))).transpose()?;
-            run.hidden = graph
+            let outputs = rotation.outputs(next);
+            let residual = graph
+                .residual
+                .as_ref()
+                .map(|edge| outputs.exported(edge).ok_or_else(|| invalid("target residual was not exported")))
+                .transpose()?;
+            let hidden = graph
                 .output
                 .as_ref()
-                .try_map(|output| outputs.exported(output).ok_or_else(|| invalid("target block output was not exported")))?;
-            rotation.recycle(std::mem::replace(&mut run.output, (next, outputs)))?;
+                .try_map(|output| {
+                    outputs
+                        .exported(output)
+                        .ok_or_else(|| invalid("target block output was not exported"))
+                })?;
+            run.residual = residual;
+            run.hidden = hidden;
+            run.carried = carried;
+            rotation.recycle(std::mem::replace(&mut run.output, next))?;
             if let Some(started) = block_started {
                 let kind = graph.state.kind();
                 eprintln!(
@@ -2386,8 +4308,13 @@ impl NativeTargetProgram {
             residual,
             hidden,
             first_commit,
+            stored_steps,
             ..
         } = run;
+        debug_assert!(
+            stored_steps.is_empty(),
+            "pre-queued stored-table steps were not all consumed by run_stage"
+        );
         if let Some(boundary) = state.0.boundary() {
             let features = &result
                 .as_ref()
@@ -2397,18 +4324,21 @@ impl NativeTargetProgram {
             let source = features
                 .tensor()
                 .slice_leading(row as u64, row as u64 + 1)
-                .map_err(device)?;
-            let destination = boundary.allocation().tensor().map_err(device)?;
+                .map_err(SubmitError::from)?;
+            let destination = boundary
+                .allocation()
+                .tensor()
+                .map_err(|error| SubmitError::execution(error.to_string()))?;
             let copy = self.boundary_copy()?;
             let mut bindings = copy.plan.bindings();
-            bindings.set(&copy.source, &source).map_err(device)?;
+            bindings.set(&self.unallocating(), &copy.source, &source).map_err(SubmitError::from)?;
             bindings
-                .set(&copy.destination, destination)
-                .map_err(device)?;
-            let mut slot = copy.plan.new_slot().map_err(device)?;
+                .set(&self.unallocating(), &copy.destination, destination)
+                .map_err(SubmitError::from)?;
+            let mut slot = copy.plan.new_slot(&self.unallocating()).map_err(SubmitError::from)?;
             let ready = slot
-                .attach(bindings, copy.plan.new_outputs().map_err(device)?)
-                .map_err(device)?;
+                .attach(bindings, copy.plan.new_outputs(&self.unallocating()).map_err(SubmitError::from)?)
+                .map_err(SubmitError::from)?;
             submitter.queue(ready, |_| {})?;
         }
         let last_commit = Instant::now();
@@ -2469,7 +4399,7 @@ impl RowWindow {
     /// The window's rows of a tensor over the batch rows.
     fn slice(self, rows: &Tensor) -> Result<Tensor, SubmitError> {
         rows.slice_leading(self.first, self.first + self.rows)
-            .map_err(device)
+            .map_err(SubmitError::from)
     }
 
     /// Batch row `row` as a row of the window.
@@ -2582,8 +4512,8 @@ impl GraphControls {
             })
             .collect::<Vec<_>>();
         let pairs = |pairs: &[[i32; 2]]| i32_bytes(pairs.as_flattened());
-        let (rows, segments, slots) = (rows as u64, segments as u64, batch.actual_slots as u64);
-        let controls = layout.controls(rows, segments, slots);
+        let (rows, segments, class_slots) = (rows as u64, segments as u64, slots as u64);
+        let controls = layout.controls(rows, segments, class_slots);
         let read = |read: usize| {
             batch
                 .histories
@@ -2591,58 +4521,73 @@ impl GraphControls {
                 .zip(histories.get(read))
                 .ok_or_else(|| invalid("the batch lacks a history read its layout places"))
         };
-        let bytes = controls
-            .iter()
-            .map(|(control, extents)| {
-                Ok(match *control {
-                    LaunchControl::Coordinates => i32_bytes(batch.coordinates.as_flattened()),
-                    LaunchControl::Visible { read: at } => read(at)?.1.visible.clone(),
-                    LaunchControl::Padded { read: at } => {
-                        padded_spans(&read(at)?.1.visible, segments, extents[1])
-                    }
-                    LaunchControl::Fresh { read: at } => pairs(&read(at)?.0.fresh),
-                    LaunchControl::Destinations { read: at } => read(at)?.1.destinations.clone(),
-                    // The rows a row's visible spans list in a Block read are
-                    // its complete groups.
-                    LaunchControl::Complete { read: at } => i32_bytes(
-                        &read(at)?
-                            .0
-                            .visible
-                            .iter()
-                            .map(|spans| {
-                                spans
+        let uploaded = {
+            let mut completed: Vec<Option<Vec<i32>>> = vec![None; batch.histories.len()];
+            let bytes = controls
+                .iter()
+                .map(|(control, extents)| {
+                    let mut complete_at = |at: usize| -> Result<usize, SubmitError> {
+                        let history = batch.histories.get(at).ok_or_else(|| {
+                            invalid("the batch lacks a history read its layout places")
+                        })?;
+                        if completed[at].is_none() {
+                            completed[at] = Some(complete(&history.visible));
+                        }
+                        Ok(at)
+                    };
+                    Ok(match *control {
+                        LaunchControl::Coordinates => {
+                            Cow::Owned(i32_bytes(batch.coordinates.as_flattened()))
+                        }
+                        LaunchControl::Visible { read: at } => {
+                            Cow::Borrowed(read(at)?.1.visible.as_slice())
+                        }
+                        LaunchControl::Padded { read: at } => {
+                            Cow::Owned(padded_spans(&read(at)?.1.visible, segments, extents[1]))
+                        }
+                        LaunchControl::Fresh { read: at } => {
+                            Cow::Owned(pairs(&read(at)?.0.fresh))
+                        }
+                        LaunchControl::Destinations { read: at } => {
+                            Cow::Borrowed(read(at)?.1.destinations.as_slice())
+                        }
+                        // The rows a row's visible spans list in a Block read are
+                        // its complete groups, and its unit list `[0, c)`.
+                        LaunchControl::Complete { read: at } => {
+                            let at = complete_at(at)?;
+                            Cow::Owned(i32_bytes(completed[at].as_deref().unwrap()))
+                        }
+                        LaunchControl::Units { read: at } => {
+                            let at = complete_at(at)?;
+                            Cow::Owned(
+                                completed[at]
+                                    .as_deref()
+                                    .unwrap()
                                     .iter()
-                                    .map(|&[start, end]| {
-                                        assert!(end >= start, "a visible span [{start}, {end}) ends before it starts");
-                                        end - start
-                                    })
-                                    .sum::<i32>()
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    // The picks and the candidate pool the read's own layer
-                    // stores before any reader.
-                    LaunchControl::Picks { .. } | LaunchControl::Pool { .. } => {
-                        i32_bytes(&vec![-1; extents.iter().product::<u64>() as usize])
-                    }
-                    LaunchControl::Segments => pairs(&batch.segments[..=batch.actual_slots]),
-                    LaunchControl::Stop => i32_bytes(&batch.stop[..batch.actual_slots]),
-                    LaunchControl::PreviousBank => i32_bytes(&batch.bank[..batch.actual_slots]),
-                    LaunchControl::PreviousTape => {
-                        i32_bytes(&batch.previous_tape[..batch.actual_slots])
-                    }
-                    LaunchControl::FollowingBank => {
-                        i32_bytes(&batch.following_bank[..batch.actual_slots])
-                    }
+                                    .flat_map(|&complete| [0i32, complete])
+                                    .flat_map(i32::to_le_bytes)
+                                    .collect(),
+                            )
+                        }
+                        LaunchControl::Segments => Cow::Owned(pairs(&batch.segments[..=slots])),
+                        LaunchControl::Stop => Cow::Owned(i32_bytes(&batch.stop[..slots])),
+                        LaunchControl::PreviousBank => Cow::Owned(i32_bytes(&batch.bank[..slots])),
+                        LaunchControl::PreviousTape => {
+                            Cow::Owned(i32_bytes(&batch.previous_tape[..slots]))
+                        }
+                        LaunchControl::FollowingBank => {
+                            Cow::Owned(i32_bytes(&batch.following_bank[..slots]))
+                        }
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, SubmitError>>()?;
-        let tensors = controls
-            .iter()
-            .zip(&bytes)
-            .map(|((_, extents), bytes)| (Element::i32(), extents.as_slice(), bytes.as_slice()))
-            .collect::<Vec<_>>();
-        let uploaded = slot.upload(&tensors).map_err(device)?;
+                .collect::<Result<Vec<_>, SubmitError>>()?;
+            let tensors = controls
+                .iter()
+                .zip(&bytes)
+                .map(|((_, extents), bytes)| (Element::i32(), extents.as_slice(), bytes.as_ref()))
+                .collect::<Vec<_>>();
+            slot.upload(&tensors).map_err(SubmitError::from)?
+        };
         let launch = controls
             .into_iter()
             .map(|(control, _)| control)
@@ -2678,9 +4623,166 @@ impl TargetProgram for NativeTargetProgram {
                     landed_reads: queued.landed_reads,
                     stored_reads: queued.stored_reads,
                     expert_step: queued.expert_step,
+                    retained: queued.retained,
+                    decode_reactor_banks: queued.decode_reactor_banks,
+                    prompt_routes: queued.prompt_routes,
+                    cold_prep: queued.cold_prep,
                 },
             )
         }))
+    }
+}
+
+/// A decode launch's batch rows ([`ExpertStep::decoding`]), each at its
+/// position (`positions`) and of the request of its slot (`requests`, per
+/// slot), by the operation's counts. A slot's rows run in order: its
+/// committed rows (`stop`, per slot) are exact rows, then its acceptable
+/// rows, or else its front rows (`front`, per row), which trail them. A row
+/// past the committed ones is an ahead row: its index among the slot's ahead
+/// rows, and the slot's acceptable rows.
+fn decode_rows(
+    positions: impl Iterator<Item = u64>,
+    slots: &[i32],
+    front: &[bool],
+    stop: &[i32],
+    tokens: Option<&[i32]>,
+    request: impl Fn(usize) -> crate::operation::RequestId,
+) -> Vec<DecodeRow> {
+    positions
+        .enumerate()
+        .map(|(row, position)| {
+            let slot = usize::try_from(slots[row]).expect("a row's slot is nonnegative");
+            let exact = usize::try_from(stop[slot]).expect("a slot's committed rows are nonnegative");
+            let of_slot = || (0..slots.len()).filter(|&other| slots[other] == slots[row]);
+            let offset = of_slot().take_while(|&other| other < row).count();
+            let ahead = offset.checked_sub(exact).map(|index| {
+                let acceptable = of_slot().filter(|&other| !front[other]).count().saturating_sub(exact);
+                AheadOf::new(exact, acceptable, index)
+            });
+            let token = tokens
+                .and_then(|tokens| tokens.get(row).copied())
+                .and_then(|id| u32::try_from(id).ok())
+                .map(crate::operation::TokenId);
+            DecodeRow { position, request: request(slot), ahead, token }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod decode_rows_tests {
+    use super::{AheadOf, DecodeRow, decode_rows};
+    use crate::operation::RequestId;
+
+    fn rows(slots: &[i32], front: &[bool], stop: &[i32]) -> Vec<Option<AheadOf>> {
+        let requests = [RequestId(10), RequestId(11)];
+        let decoded = decode_rows((0..slots.len() as u64).map(|row| 100 + row), slots, front, stop, None, |slot| requests[slot]);
+        assert!(decoded.iter().enumerate().all(|(row, decoded)| decoded.position == 100 + row as u64 && decoded.request == requests[slots[row] as usize]));
+        decoded.into_iter().map(|DecodeRow { ahead, .. }| ahead).collect()
+    }
+
+    /// Plain decode and a prompt chunk have no ahead row.
+    #[test]
+    fn exact_rows_are_no_ahead_rows() {
+        assert_eq!(rows(&[0], &[false], &[1]), [None]);
+        assert_eq!(rows(&[0, 0, 0], &[false; 3], &[3]), [None; 3]);
+    }
+
+    /// An exact row beside a front row: the front row is the first guessed
+    /// row, exact one pass on.
+    #[test]
+    fn a_two_row_passs_front_row_is_its_first_guess() {
+        let front = AheadOf::new(1, 0, 0);
+        assert_eq!(rows(&[0, 0], &[false, true], &[1]), [None, Some(front)]);
+        assert!(front.front() && front.exact_in() == 1 && front.guessed().get() == 1);
+    }
+
+    /// An exact row before three front rows: front row `d` is the `d`-th
+    /// guessed row, exact `d` passes on.
+    #[test]
+    fn a_front_passs_rows_are_exact_their_depth_passes_on() {
+        let rows = rows(&[0, 0, 0, 0], &[false, true, true, true], &[1]);
+        assert_eq!(rows, [None, Some(AheadOf::new(1, 0, 0)), Some(AheadOf::new(1, 0, 1)), Some(AheadOf::new(1, 0, 2))]);
+        let ahead = rows.iter().flatten().map(|ahead| (ahead.front(), ahead.exact_in(), ahead.guessed().get())).collect::<Vec<_>>();
+        assert_eq!(ahead, [(true, 1, 1), (true, 2, 2), (true, 3, 3)]);
+    }
+
+    /// A verification of k drafts: acceptable rows, each guessed, exact in
+    /// their own pass.
+    #[test]
+    fn a_verifications_proposals_are_acceptable_guesses() {
+        let rows = rows(&[0, 0, 0], &[false; 3], &[1]);
+        assert_eq!(rows, [None, Some(AheadOf::new(1, 2, 0)), Some(AheadOf::new(1, 2, 1))]);
+        let ahead = rows.iter().flatten().map(|ahead| (ahead.row(), ahead.acceptable(), ahead.guessed().get())).collect::<Vec<_>>();
+        assert_eq!(ahead, [(0, 2, 1), (1, 2, 2)]);
+        assert!(rows.iter().flatten().all(|ahead| !ahead.front() && ahead.exact_in() == 0));
+    }
+
+    /// A hybrid verify pass with trailing front rows behind acceptable rows:
+    /// acceptable rows have `exact_in == 0`, trailing front rows have
+    /// `exact_in == 1` (exact on the next verify pass once all acceptable
+    /// rows + bonus stand).
+    #[test]
+    fn a_front_row_behind_acceptable_rows_is_exact_next_pass() {
+        let out = rows(&[0, 0, 0, 0], &[false, false, true, true], &[1]);
+        assert_eq!(
+            out,
+            [None, Some(AheadOf::new(1, 1, 0)), Some(AheadOf::new(1, 1, 1)), Some(AheadOf::new(1, 1, 2))]
+        );
+        let ahead = out.iter().flatten().map(|a| (a.front(), a.exact_in(), a.guessed().get())).collect::<Vec<_>>();
+        assert_eq!(ahead, [(false, 0, 1), (true, 1, 2), (true, 1, 3)]);
+    }
+
+    /// A front row with no exact row before it is no pass's (`Rows`).
+    #[test]
+    #[should_panic(expected = "follow at least one exact row")]
+    fn a_front_row_alone_is_no_pass() {
+        rows(&[0], &[true], &[0]);
+    }
+
+    /// Slots are counted apart, each with its own request and its own
+    /// committed rows.
+    #[test]
+    fn slots_are_counted_apart() {
+        let rows = rows(&[0, 1, 0, 1, 1], &[false, false, true, false, true], &[1, 2]);
+        assert_eq!(rows, [None, None, Some(AheadOf::new(1, 0, 0)), None, Some(AheadOf::new(2, 0, 0))]);
+    }
+}
+
+/// Whether a fill in [`NativeTargetGraph::run_sets`] actually executes on a
+/// queue beside compute:
+/// - `tier_copy_dma`: producer is `Copies` async DMA on the side/transfer queue
+///   (already gated on `tiered && backend.fills_beside_compute() && has_side_queue`).
+/// - `OnceStage::Fill` compute graph (`StepSubmitter::fill`): only CUDA has a
+///   second compute stream (`NativeQueue::Fill`); Vulkan's side queue runs DMA
+///   transfers only, so non-DMA `OnceStage::Fill` graphs share `NativeQueue::Compute`.
+fn fill_runs_beside_compute(
+    backend: seismic::BackendName,
+    has_side_queue: bool,
+    tier_copy_dma: bool,
+) -> bool {
+    tier_copy_dma || (backend == seismic::BackendName::Cuda && has_side_queue)
+}
+
+#[cfg(test)]
+mod fill_producer_tests {
+    use super::fill_runs_beside_compute;
+    use seismic::BackendName;
+
+    #[test]
+    fn early_fills_gate_on_actual_producer_not_just_side_queue() {
+        // Discrete Vulkan with tier_copy_dma -> Copies DMA runs on side_family.
+        assert!(fill_runs_beside_compute(BackendName::Vulkan, true, true));
+        // Non-DMA Vulkan with a side queue -> OnceStage::Fill runs on Compute,
+        // so early fills must NOT be enabled merely because has_side_queue is true.
+        assert!(!fill_runs_beside_compute(BackendName::Vulkan, true, false));
+        // Single-queue Vulkan -> always shares Compute.
+        assert!(!fill_runs_beside_compute(BackendName::Vulkan, false, false));
+        // CUDA -> both tier_copy_dma and OnceStage::Fill run on NativeStream::Fill.
+        assert!(fill_runs_beside_compute(BackendName::Cuda, true, true));
+        assert!(fill_runs_beside_compute(BackendName::Cuda, true, false));
+        // Metal / CPU -> always share Compute.
+        assert!(!fill_runs_beside_compute(BackendName::Metal, false, false));
+        assert!(!fill_runs_beside_compute(BackendName::Cpu, false, false));
     }
 }
 
@@ -2729,5 +4831,19 @@ mod row_window_tests {
         let table = (0..8u8).flat_map(|row| [row, row]).collect::<Vec<_>>();
         let window = RowWindow { first: 4, rows: 2 };
         assert_eq!(window.rows_of(&table, 8), vec![4, 4, 5, 5]);
+    }
+
+    #[test]
+    fn fast_poll_budget_scales_with_measured_layer_wait() {
+        assert_eq!(super::StepSubmitter::fast_poll_budget(None), std::time::Duration::ZERO);
+        assert_eq!(
+            super::StepSubmitter::fast_poll_budget(Some(std::time::Duration::from_micros(80))),
+            std::time::Duration::from_micros(40),
+        );
+        // Heavy prefill (> 1 ms) blocks immediately on hardware event with zero spin.
+        assert_eq!(
+            super::StepSubmitter::fast_poll_budget(Some(std::time::Duration::from_millis(5))),
+            std::time::Duration::ZERO,
+        );
     }
 }

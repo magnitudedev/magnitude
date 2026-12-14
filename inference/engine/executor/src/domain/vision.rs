@@ -24,12 +24,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         .map_err(|(_, error)| SubmitFailure::Failed(DomainError::Invariant(error)))?;
         let started = Instant::now();
         let epoch = self.launch_epoch();
-        // An encoder launch is no round's: the host turn before it ends.
+        // An encoder launch is no round's: the host turn before it ends,
+        // and the device runs it in a verify pass's turn.
         self.host_turn = None;
-        let submission = self
-            .family
-            .submit_vision(launch)
-            .map_err(|(error, _)| SubmitFailure::Failed(error.into()))?;
+        self.verify_turns.interrupt();
+        let submission = match self.family.submit_vision(launch) {
+            Ok(submission) => submission,
+            Err((crate::SubmitError::Capacity(capacity), _)) => {
+                return Err(SubmitFailure::Refused(DomainError::Capacity(capacity), bindings));
+            }
+            Err((error, _)) => return Err(SubmitFailure::Failed(error.into())),
+        };
         Ok(VisionFlight {
             request,
             image,
@@ -48,16 +53,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let Operation::Encode { request, image } = operation else {
             return Err("vision submission requires one Encode operation".into());
         };
-        let input = self
-            .input
-            .get(&request)
+        let entry = self
+            .requests
+            .get(request)
             .ok_or("vision request has no admitted input")?;
-        let slot = input
+        let (identity, _) = entry
             .images
-            .values()
-            .find(|slot| slot.image == *image)
+            .iter()
+            .find(|(_, candidate)| *candidate == image)
             .ok_or("image is not part of admitted input")?;
-        if slot.features.is_some() {
+        let resident = entry
+            .resident()
+            .ok_or("vision request is not resident")?;
+        if resident.image_features.contains_key(identity) {
             return Err("image is already encoded".into());
         }
         let prepared = image.prepared_input().map_err(|error| error.to_string())?;
@@ -112,15 +120,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.definition
                 .vision
                 .as_ref()
-                .ok_or_else(|| DomainError::invariant("vision definition is absent"))?
+                .expect("invariant violated: a vision flight on a load without vision")
                 .cell_rows(),
         )
-        .map_err(|_| DomainError::invariant("vision merge area exceeds host domain"))?;
-        if merge == 0 || !patch_rows.is_multiple_of(merge) {
-            return Err(DomainError::invariant(
-                "vision patch rows differ from merge geometry",
-            ));
-        }
+        .expect("invariant violated: a vision merge area exceeds the host's");
+        assert!(
+            merge != 0 && patch_rows.is_multiple_of(merge),
+            "invariant violated: a vision flight's patch rows differ from its merge geometry"
+        );
         let output_rows = patch_rows / merge;
         let view = output
             .slice_leading(0, output_rows as u64)
@@ -132,15 +139,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let pending = PendingOperationOutcome {
             request,
             outcome: Outcome::Encode { features },
-            advance: None,
-            primed: None,
+            payload: PendingPayload::Encode { image },
             rows: 0,
             committed_rows: 0,
             kind: WorkKind::Prefill,
             physical_duration: duration,
             timed,
-            image: Some(image),
         };
+        // The flight's workspace lease has returned to `VisionGraphPool`; turn
+        // its idle claim into evictable `CacheKind::GraphSlots` immediately.
+        self.idle_vision_slots();
         Ok((pending, bindings))
     }
 }

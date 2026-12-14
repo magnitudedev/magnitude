@@ -1,13 +1,13 @@
 use magnitude_executor::{
-    FeatureReader, FeatureRef, FeatureRows, FeatureSpan, LaunchDuration, Operation, Outcome, ResourceDomainId,
-    Selected,
+    FeatureReader, FeatureRef, FeatureRows, FeatureSpan, FrontGrant, LaunchDuration, Operation, Outcome,
+    ResourceDomainId, Selected,
 };
 use magnitude_generation::{
     BoundaryRule, Constraint, DFlash, Demand, EndOfGeneration, FinishReason, Generation,
     InputLayout, InputSpan, Method, MethodCheckpoint, MethodCheckpointError, MethodChoice,
-    MethodEffects, MethodRequirements, MethodState, Mtp, Options, Propose, ReasoningBudget,
-    RequestId, RoundForward, RoundStart, Sampling, SelectSpec, Shaping, StartedRound, TokenId,
-    Verification, WorkKind,
+    MethodEffects, MethodRequirements, MethodState, Mtp, Options, PrefixReuse, Propose,
+    ReasoningBudget, RequestId, RoundForward, RoundStart, Sampling, SelectSpec, Shaping,
+    StartedRound, TokenId, Verification, WorkKind,
 };
 use std::{
     cell::RefCell,
@@ -55,8 +55,10 @@ impl FeatureReader for Rows {
 }
 
 /// The (feature id, row) of every row, in order.
-fn row_ids(rows: &FeatureRows) -> Vec<(u8, u8)> {
-    rows.bytes()
+fn row_ids(rows: &magnitude_executor::HeadFeatures) -> Vec<(u8, u8)> {
+    rows.host()
+        .expect("expected host feature rows")
+        .bytes()
         .chunks_exact(4)
         .map(|row| (row[0], row[1]))
         .collect()
@@ -105,7 +107,7 @@ fn generation(constraint: Option<Box<dyn Constraint>>) -> Generation {
 /// started.
 fn start(generation: Generation, allowance: usize) -> StartedRound {
     let bound = generation.publication_bound(allowance).unwrap();
-    match generation.start_round(RequestId(1), allowance) {
+    match generation.start_round(RequestId(1), allowance, FrontGrant::UpTo(0)) {
         Ok(RoundStart::Target(round)) => {
             assert!(round.round_publication_bound() <= bound);
             round
@@ -117,7 +119,7 @@ fn start(generation: Generation, allowance: usize) -> StartedRound {
 
 /// Start a round that returns method (drafter) work.
 fn draft(generation: Generation, allowance: usize) -> (Generation, Vec<Operation>) {
-    match generation.start_round(RequestId(1), allowance) {
+    match generation.start_round(RequestId(1), allowance, FrontGrant::UpTo(0)) {
         Ok(RoundStart::Method(generation, operations)) => (generation, operations),
         Ok(RoundStart::Target(_)) => panic!("expected method work"),
         Err((_, error)) => panic!("{error}"),
@@ -138,7 +140,7 @@ fn resolve(
     });
     let samples = samples.iter().copied().map(TokenId).collect::<Vec<_>>();
     let transition = round
-        .prepare_round_transition(RequestId(1), &samples, features, &mut Rows)
+        .prepare_round_transition(RequestId(1), &samples, Vec::new(), features, &mut Rows)
         .unwrap();
     let (generation, effects) = round.commit(transition);
     (generation, effects.operations)
@@ -299,14 +301,14 @@ fn output_credit_and_stop_refuse_the_next_round() {
     }
     // Full output refuses a round, and the refusal returns the generation.
     assert!(generation.publication_bound(1).is_err());
-    let Err((mut generation, _)) = generation.start_round(RequestId(1), 1) else {
+    let Err((mut generation, _)) = generation.start_round(RequestId(1), 1, FrontGrant::UpTo(0)) else {
         panic!("full output refuses a round")
     };
     assert_eq!(generation.take(4).unwrap().len(), 4);
     let (generation, _) = resolve(start(generation, 1), &[99], None);
     assert_eq!(generation.finish_reason(), Some(FinishReason::Stop));
     assert!(generation.publication_bound(1).is_err());
-    assert!(generation.start_round(RequestId(1), 1).is_err());
+    assert!(generation.start_round(RequestId(1), 1, FrontGrant::UpTo(0)).is_err());
 }
 
 #[test]
@@ -319,14 +321,14 @@ fn prepared_transition_does_not_change_live_generation_until_commit() {
     let round = start(generation, 2);
     assert!(
         round
-            .prepare_round_transition(RequestId(1), &[TokenId(12)], None, &mut Rows)
+            .prepare_round_transition(RequestId(1), &[TokenId(12)], Vec::new(), None, &mut Rows)
             .is_err()
     );
     assert_eq!(round.generation().finish_reason(), None);
     assert_eq!(round.generation().resident_position(), 0);
 
     let prepared = round
-        .prepare_round_transition(RequestId(1), &[TokenId(10)], None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), None, &mut Rows)
         .unwrap();
     assert_eq!(prepared.decision().accepted_rows, 2);
     drop(prepared);
@@ -334,7 +336,7 @@ fn prepared_transition_does_not_change_live_generation_until_commit() {
     assert!(round.generation().generated().is_empty());
 
     let prepared = round
-        .prepare_round_transition(RequestId(1), &[TokenId(10)], None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), None, &mut Rows)
         .unwrap();
     let (generation, effects) = round.commit(prepared);
     assert!(effects.operations.is_empty());
@@ -349,7 +351,7 @@ fn a_started_round_commits_back_into_its_generation() {
     let round = start(generation(None), 2);
     assert_eq!(round.generation().resident_position(), 0);
     let prepared = round
-        .prepare_round_transition(RequestId(1), &[TokenId(10)], None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(10)], Vec::new(), None, &mut Rows)
         .unwrap();
     let (generation, effects) = round.commit(prepared);
     assert!(effects.operations.is_empty());
@@ -369,7 +371,7 @@ fn cancellation_reconciles_the_round_without_committing_or_publishing_it() {
     assert_eq!(generation.resident_position(), 0);
     assert!(generation.generated().is_empty());
     assert_eq!(generation.finish_reason(), Some(FinishReason::Cancelled));
-    assert!(generation.start_round(RequestId(1), 1).is_err());
+    assert!(generation.start_round(RequestId(1), 1, FrontGrant::UpTo(0)).is_err());
 }
 
 #[test]
@@ -386,7 +388,7 @@ fn eviction_discards_suspended_work_and_replays_through_rounds() {
     generation.take(4).unwrap();
     let generation = start(generation, 1).evicted().unwrap();
     assert!(!generation.is_resident());
-    let Err((mut generation, _)) = generation.start_round(RequestId(1), 1) else {
+    let Err((mut generation, _)) = generation.start_round(RequestId(1), 1, FrontGrant::UpTo(0)) else {
         panic!("a non-resident generation starts no round")
     };
     generation.resume_at(None).unwrap();
@@ -486,6 +488,40 @@ fn replay_from_a_prompt_prefix_stops_at_the_prompt_end() {
     assert_eq!(decode.round_forward().tokens, [TokenId(11)]);
 }
 
+#[test]
+fn eviction_mid_replay_preserves_reconciliation_target_and_clamps_cached_tokens() {
+    let mut generation = prefill(generation(None), 10);
+    let checkpoint = generation.method_checkpoint().unwrap();
+    let (mut generation, _) = resolve(start(generation, 1), &[11], None);
+    let (mut generation, _) = resolve(start(generation, 1), &[12], None);
+    assert_eq!(generation.resident_position(), 4);
+
+    // Evict, start replaying from zero, and evict again mid-replay.
+    generation.evicted().unwrap();
+    generation.resume_at(None).unwrap();
+    let replay = start(generation, 1);
+    assert_eq!(replay.round_forward().kind, WorkKind::Replay);
+    assert_eq!(replay.round_forward().tokens, [TokenId(1)]);
+    let (mut generation, _) = resolve(replay, &[], None);
+    assert_eq!(generation.resident_position(), 1);
+    generation.evicted().unwrap();
+
+    // Resuming at a generated position past the 2-token prompt must keep the
+    // original reconciliation target (4) and never report cached_tokens > prompt.len().
+    generation.resume_at(Some((3, &checkpoint))).unwrap();
+    assert_eq!(generation.resident_position(), 3);
+    assert!(generation.detailed_usage().cached_tokens <= 2);
+
+    let replay = start(generation, 4);
+    assert_eq!(replay.round_forward().kind, WorkKind::Replay);
+    assert_eq!(replay.round_forward().tokens, [TokenId(11)]);
+    let (generation, _) = resolve(replay, &[], None);
+    assert_eq!(generation.resident_position(), 4);
+    let decode = start(generation, 1);
+    assert_eq!(decode.round_forward().kind, WorkKind::Decode);
+    assert_eq!(decode.round_forward().tokens, [TokenId(12)]);
+}
+
 /// An admitted MTP generation that is not yet resident.
 fn mtp_fresh(prompt: &[u32], proposals: u8) -> Generation {
     let mut configured = options();
@@ -538,9 +574,12 @@ fn reconcile_confident_head(
     let outcome = Outcome::Head {
         proposals: proposals
             .iter()
-            .map(|&(token, status)| Selected {
-                token: TokenId(token),
-                status,
+            .map(|&(token, status)| match status {
+                0 => Selected::Token(TokenId(token)),
+                1 => Selected::Empty,
+                2 => Selected::NonFinite,
+                3 => Selected::Declined,
+                other => panic!("invalid test selection status {other}"),
             })
             .collect(),
         confidence,
@@ -742,6 +781,63 @@ fn proposals_stop_at_a_failed_selection_or_a_stop_token() {
 }
 
 #[test]
+fn nonfinite_draft_selection_fails_while_empty_and_declined_truncate() {
+    // Empty and Declined truncate proposals normally.
+    for terminator in [Selected::Empty, Selected::Declined] {
+        let (mut generation, first) = mtp_drafting(3);
+        let outcome = Outcome::Head {
+            proposals: vec![
+                Selected::Token(TokenId(11)),
+                terminator,
+                Selected::Token(TokenId(13)),
+            ],
+            confidence: None,
+        };
+        let transition = generation
+            .prepare_method_transition(&first, &outcome)
+            .expect("empty and declined terminate speculation cleanly");
+        generation.commit_method_transition(transition);
+        assert_eq!(
+            start(generation, 4).round_forward().tokens,
+            [TokenId(10), TokenId(11)]
+        );
+    }
+
+    // NonFinite at position 0 or after an earlier Empty/Declined slot returns Err.
+    for proposals in [
+        vec![
+            Selected::NonFinite,
+            Selected::Token(TokenId(12)),
+            Selected::Token(TokenId(13)),
+        ],
+        vec![
+            Selected::Token(TokenId(11)),
+            Selected::Declined,
+            Selected::NonFinite,
+        ],
+        vec![
+            Selected::Token(TokenId(11)),
+            Selected::Empty,
+            Selected::NonFinite,
+        ],
+    ] {
+        let (generation, first) = mtp_drafting(3);
+        let outcome = Outcome::Head {
+            proposals: proposals.clone(),
+            confidence: None,
+        };
+        assert!(
+            generation.prepare_method_transition(&first, &outcome).is_err(),
+            "nonfinite draft selection must fail: {proposals:?}"
+        );
+        assert!(
+            magnitude_generation::drafted_chain(&proposals).is_err(),
+            "drafted_chain must reject nonfinite selection: {proposals:?}"
+        );
+    }
+}
+
+#[test]
 fn checkpoints_carry_host_rows_and_restore_at_their_target_boundary() {
     let source = mtp_generation(&[1, 2], 2);
     let (mut source, effects) = resolve(start(source, 2), &[10], Some(feature(3)));
@@ -824,6 +920,9 @@ impl Method for PrimeMethod {
     fn identity(&self) -> &str {
         "mtp:prime-fixture:1"
     }
+    fn capability(&self) -> MethodChoice {
+        MethodChoice::Mtp { proposals: 1 }
+    }
     fn requires(&self) -> MethodRequirements {
         MethodRequirements {
             prefill_demand: Demand::FEATURES,
@@ -872,7 +971,7 @@ impl MethodState for PrimeState {
         Ok(MethodEffects::default())
     }
     fn propose(&mut self, _: RequestId, _: &[SelectSpec]) -> Propose {
-        Propose::Tokens(Vec::new())
+        Propose::empty()
     }
     fn observe(
         &mut self,
@@ -1017,7 +1116,7 @@ fn staged_causal_reconciliation_advances_after_finished_prefill() {
     generation.resume_at(None).unwrap();
     let round = start(generation, 64);
     let transition = round
-        .prepare_round_transition(RequestId(1), &[TokenId(70)], None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[TokenId(70)], Vec::new(), None, &mut Rows)
         .unwrap();
     assert_eq!(transition.decision().accepted_rows, 64);
     let (generation, _) = round.commit(transition);
@@ -1032,7 +1131,7 @@ fn staged_causal_reconciliation_advances_after_finished_prefill() {
     assert!(forward.selects.is_empty());
     assert_eq!(reconciliation.round_publication_bound(), 0);
     let transition = reconciliation
-        .prepare_round_transition(RequestId(1), &[], None, &mut Rows)
+        .prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut Rows)
         .unwrap();
     assert_eq!(transition.decision().accepted_rows, 1);
     let (generation, _) = reconciliation.commit(transition);
@@ -1068,6 +1167,46 @@ fn a_reply_that_reaches_the_context_end_owes_no_row_past_it() {
 }
 
 #[test]
+fn unbounded_max_tokens_reports_context_while_explicit_limit_reports_length() {
+    // With max_tokens set to the unbounded sentinel (i32::MAX), exhausting the
+    // served context finishes with FinishReason::Context.
+    let mut unbounded = options();
+    unbounded.context_limit = 4;
+    unbounded.max_tokens = i32::MAX as usize;
+    let generation = resident(
+        Generation::new(
+            vec![TokenId(1), TokenId(2)],
+            InputLayout::new(2, vec![]).unwrap(),
+            unbounded,
+            None,
+        )
+        .unwrap(),
+    );
+    let generation = prefill(generation, 10);
+    let (generation, _) = resolve(start(generation, 4), &[11], None);
+    let (generation, _) = resolve(start(generation, 4), &[12], None);
+    assert_eq!(generation.finish_reason(), Some(FinishReason::Context));
+
+    // With an explicit max_tokens reached before the context ends, it finishes
+    // with FinishReason::Length.
+    let mut bounded = options();
+    bounded.context_limit = 4;
+    bounded.max_tokens = 2;
+    let generation = resident(
+        Generation::new(
+            vec![TokenId(1), TokenId(2)],
+            InputLayout::new(2, vec![]).unwrap(),
+            bounded,
+            None,
+        )
+        .unwrap(),
+    );
+    let generation = prefill(generation, 10);
+    let (generation, _) = resolve(start(generation, 4), &[11], None);
+    assert_eq!(generation.finish_reason(), Some(FinishReason::Length));
+}
+
+#[test]
 fn ignored_end_of_generation_masks_stop_tokens_from_every_selection() {
     let mut configured = options();
     configured.end_of_generation = EndOfGeneration::Suppress;
@@ -1088,7 +1227,7 @@ fn ignored_end_of_generation_masks_stop_tokens_from_every_selection() {
     assert_ne!(mask[98 / 32] & (1 << (98 % 32)), 0);
     assert!(
         round
-            .prepare_round_transition(RequestId(1), &[TokenId(99)], None, &mut Rows)
+            .prepare_round_transition(RequestId(1), &[TokenId(99)], Vec::new(), None, &mut Rows)
             .is_err()
     );
 }
@@ -1410,9 +1549,11 @@ fn reusable_draft_prefixes_keep_each_intermediate_history_complete() {
 #[test]
 fn transient_draft_priming_preserves_its_final_prompt_horizon() {
     let mut generation = dflash_fresh(&(1..=16).collect::<Vec<_>>(), 2);
-    generation.set_prefix_reuse(false).unwrap();
+    generation.set_prefix_reuse(PrefixReuse::Transient).unwrap();
     generation.resume_at(None).unwrap();
-    assert!(generation.set_prefix_reuse(true).is_err());
+    assert!(generation
+        .set_prefix_reuse(PrefixReuse::Reusable { partition: None })
+        .is_err());
     assert!(generation.method_checkpoint().is_err());
     let first = start(generation, 4);
     assert_eq!(first.round_forward().prime.as_ref().unwrap().draft_from, 16);
@@ -1494,7 +1635,7 @@ fn continuing_mtp_chunks_never_read_features_on_the_host() {
         let features = feature(id);
         let boundary = FeatureRef::logical(features.domain().clone(), 1, 4).unwrap();
         numerical_owners.push(boundary.clone());
-        let transition = round.prepare_round_transition(RequestId(1), &[],
+        let transition = round.prepare_round_transition(RequestId(1), &[], Vec::new(),
             Some(features.with_boundary(boundary).unwrap()), &mut NoRead).unwrap();
         let (next, effects) = round.commit(transition);
         assert!(effects.operations.is_empty());
@@ -1730,9 +1871,9 @@ fn mtp_reading_target_checkpoints_retain_no_feature_rows() {
     assert_eq!((state.position(), state.target_rows()), (4, 4));
     assert_eq!(checkpoint.retained_bytes(), 0);
     // Only a drafting request of the same method resumes it.
-    assert!(checkpoint.resumes(MethodChoice::Mtp { proposals: 2 }));
-    assert!(!checkpoint.resumes(MethodChoice::Plain));
-    assert!(!checkpoint.resumes(MethodChoice::DFlash { proposals: 2 }));
+    assert!(checkpoint.resumes(MethodChoice::Mtp { proposals: 2 }, 4, None));
+    assert!(!checkpoint.resumes(MethodChoice::Plain, 4, None));
+    assert!(!checkpoint.resumes(MethodChoice::DFlash { proposals: 2 }, 4, None));
     let mut resumed = reading_fresh(&[1, 2, 3, 4, 7], InputLayout::new(5, vec![]).unwrap(), 2);
     resumed.resume_at(Some((4, &checkpoint))).unwrap();
     let closing = start(resumed, 1);
@@ -1945,6 +2086,65 @@ fn rounds_that_draft_nothing_defer_the_drafter_until_it_drafts_again() {
     }
 }
 
+#[test]
+fn shrinking_allowance_after_catch_up_drafts_within_the_new_allowance() {
+    let methods: [Arc<dyn Method>; 2] = [
+        Arc::new(Mtp::new("fixture", 3).unwrap()),
+        Arc::new(DFlash::new("fixture", 3).unwrap().adaptive()),
+    ];
+    for method in methods {
+        let mut configured = options();
+        configured.max_tokens = 16;
+        configured.context_limit = 32;
+        configured.method = match method.identity().starts_with("mtp") {
+            true => MethodChoice::Mtp { proposals: 3 },
+            false => MethodChoice::DFlash { proposals: 3 },
+        };
+        let generation = resident(
+            Generation::new_with_method(
+                vec![TokenId(1), TokenId(2)],
+                InputLayout::new(2, vec![]).unwrap(),
+                configured,
+                None,
+                method.clone(),
+            )
+            .unwrap(),
+        );
+        let (mut generation, effects) = resolve(start(generation, 2), &[10], Some(feature(1)));
+        assert!(effects.is_empty());
+        generation.take(4).unwrap();
+
+        // Accumulate enough pending pairs (> entry_bound = proposals + 1 = 4)
+        // that the next drafting attempt must first run a catch-up flush.
+        let mut anchor = TokenId(10);
+        for round in 0..4u32 {
+            let decode = start(generation, 1);
+            let sample = 11 + round;
+            let (next, effects) = resolve(decode, &[sample], Some(feature(2 + u64::from(round))));
+            assert!(effects.is_empty());
+            generation = next;
+            generation.take(4).unwrap();
+            anchor = TokenId(sample);
+        }
+
+        // First attempt with allowance 4 (selects.len() == 3) triggers catch-up.
+        let (mut generation, catch_up) = draft(generation, 4);
+        let [catch_up] = <[Operation; 1]>::try_from(catch_up).unwrap();
+        assert!(head_parts(&catch_up).3.is_empty());
+        reconcile_head(&mut generation, &catch_up, &[]);
+
+        // Allowance shrinks to 2 (selects.len() == 1) before the actual draft:
+        // must draft 1 proposal rather than getting stuck on a cached width of 3.
+        let (mut generation, drafted) = draft(generation, 2);
+        let [drafted] = <[Operation; 1]>::try_from(drafted).unwrap();
+        assert_eq!(head_parts(&drafted).3.len(), 1, "{}", method.identity());
+        reconcile_head(&mut generation, &drafted, &[(20, 0)]);
+
+        let verify = start(generation, 2);
+        assert_eq!(verify.round_forward().tokens, [anchor, TokenId(20)]);
+    }
+}
+
 /// A separate draft under the adaptive policy, with `max_tokens` to
 /// generate.
 fn adaptive_generation(max_tokens: usize) -> Generation {
@@ -1991,7 +2191,7 @@ fn adaptive_drafting_stops_where_no_draft_is_accepted() {
     let mut last = 21;
     for round in 0.. {
         assert!(round < 8, "drafting did not stop");
-        generation = match generation.start_round(RequestId(1), 4) {
+        generation = match generation.start_round(RequestId(1), 4, FrontGrant::UpTo(0)) {
             Ok(RoundStart::Target(round)) => {
                 assert_eq!(round.round_forward().tokens, [TokenId(last)]);
                 break;
@@ -2092,7 +2292,7 @@ fn every_draft_policy_commits_the_targets_own_tokens() {
         while generation.finish_reason().is_none() {
             rounds += 1;
             assert!(rounds < 4 * TOKENS, "{} did not finish", method.identity());
-            generation = match generation.start_round(RequestId(1), 4) {
+            generation = match generation.start_round(RequestId(1), 4, FrontGrant::UpTo(0)) {
                 Ok(RoundStart::Method(mut generation, operations)) => {
                     reconcile(&mut generation, &operations);
                     generation
@@ -2127,4 +2327,367 @@ fn every_draft_policy_commits_the_targets_own_tokens() {
     // The drafter's confidences keep its wrong proposals out of the target's
     // launches.
     assert!(launched_rows[4] < launched_rows[3], "{launched_rows:?}");
+}
+
+/// MTP on a load that fronts decodes in front passes and never proposes.
+/// The chunk closing its prompt enters the head right past its drafter
+/// entry, and every decode round is a pass entering the head from the
+/// position after it, one row a pass: as many front rows as its grant and
+/// its rows hold of the chain the head launch behind the pass before made,
+/// idle past the chain where granted exactly. Every pass emits its exact
+/// row's token alone, whether its guesses held or not, and demands the
+/// features its head entry reads, though none crosses to the host. Its
+/// checkpoint holds the successor its head entered, which only a path
+/// holding that token there resumes.
+#[test]
+fn mtp_on_a_fronting_load_decodes_in_front_passes_entering_the_head() {
+    use magnitude_executor::{ChainEntry, FrontKind, Guess, GuessKind};
+    let options = Options {
+        max_tokens: 16,
+        output_capacity: 16,
+        context_limit: 64,
+        method: MethodChoice::Mtp { proposals: 3 },
+        ..options()
+    };
+    let prompt = (1..=17).map(TokenId).collect::<Vec<_>>();
+    let layout = InputLayout::new(17, vec![]).unwrap();
+    let method = Arc::new(Mtp::new("fixture", 3).unwrap().fronting().unwrap());
+    assert!(method.decodes_two_rows());
+    let generation = resident(Generation::new_with_method(prompt, layout, options, None, method).unwrap());
+    let started = |generation: Generation, allowance: usize, grant: FrontGrant| match generation.start_round(RequestId(1), allowance, grant) {
+        Ok(RoundStart::Target(round)) => round,
+        _ => panic!("expected a target round"),
+    };
+    // Its rows' selections, the chain the head launch behind it made, and
+    // the guesses that stood.
+    let complete = |round: StartedRound, samples: &[u32], chain: Vec<Guess>, stood: usize| {
+        let samples = samples.iter().copied().map(TokenId).collect::<Vec<_>>();
+        let transition = round.prepare_round_transition(RequestId(1), &samples, chain, Some(feature(1)), &mut Rows).unwrap();
+        assert_eq!(transition.decision().ahead.stood(), stood);
+        let (generation, effects) = round.commit(transition);
+        assert!(effects.operations.is_empty(), "no feature crosses to the host");
+        generation
+    };
+    let guess = |token, kind| Guess { token: TokenId(token), kind };
+    let kinds = |forward: &RoundForward| forward.front.iter().map(|front| (front.select.position, front.kind)).collect::<Vec<_>>();
+    // The closing chunk primes the head across its boundary, then enters
+    // its selection right past that entry.
+    let closing = started(generation, 32, FrontGrant::UpTo(0));
+    let prime = forward(&closing).prime.expect("the head enters the prompt on the device");
+    assert!(prime.boundary && prime.position == 0 && prime.tokens.len() == 16);
+    assert_eq!(forward(&closing).chain, Some(ChainEntry { position: 16 }));
+    assert!(forward(&closing).demand.contains(Demand::SELECT | Demand::FEATURES));
+    let generation = complete(closing, &[10], vec![guess(11, GuessKind::Head)], 0);
+    assert_eq!((generation.generated(), generation.resident_position()), (&[TokenId(10)][..], 17));
+    assert!(generation.chains());
+    // A decode emits its exact row's token, and as many guesses as a
+    // verify pass its allowance holds verifies.
+    assert_eq!(generation.publication_bound(4).unwrap(), 4);
+    // Granted one front row, it runs the head's guess.
+    let round = started(generation, 4, FrontGrant::UpTo(1));
+    let paired = forward(&round);
+    assert_eq!((paired.tokens.clone(), paired.chain), (vec![TokenId(10), TokenId(11)], Some(ChainEntry { position: 17 })));
+    assert_eq!(paired.demand, Demand::SELECT | Demand::DEVICE_FEATURES);
+    assert!(!paired.demand.contains(Demand::FEATURES));
+    assert_eq!(kinds(&paired), [(2, FrontKind::Host(GuessKind::Head))]);
+    let operation = paired.into_operation(RequestId(1), 17, None).unwrap();
+    assert_eq!(
+        (operation.row_count(), operation.selected_rows(), operation.acceptable_rows(), operation.front_rows()),
+        (2, 2, 0, 1)
+    );
+    assert!(round.prepare_round_transition(RequestId(1), &[], Vec::new(), None, &mut Rows).is_err(), "its exact row's sample");
+    // The guess held; the next chain is two deep.
+    let generation = complete(round, &[11], vec![guess(12, GuessKind::Chained), guess(13, GuessKind::Head)], 1);
+    assert_eq!(generation.generated().last(), Some(&TokenId(11)));
+    // As deep as its rows hold, its exact row alone where none does.
+    let round = started(generation, 1, FrontGrant::UpTo(3));
+    assert_eq!((forward(&round).tokens, forward(&round).chain), (vec![TokenId(11)], Some(ChainEntry { position: 18 })));
+    let round = started(round.abandon(), 4, FrontGrant::UpTo(3));
+    assert_eq!(forward(&round).tokens, tokens(&[11, 12, 13]), "no deeper than its chain");
+    assert_eq!(kinds(&forward(&round)), [(3, FrontKind::Host(GuessKind::Chained)), (4, FrontKind::Host(GuessKind::Head))]);
+    // Claiming a pass queued three deep, idle past the chain.
+    let round = started(round.abandon(), 4, FrontGrant::Exactly(3));
+    assert_eq!(forward(&round).tokens, tokens(&[11, 12, 13, 11]));
+    assert_eq!(kinds(&forward(&round)).last(), Some(&(5, FrontKind::Idle)));
+    // Its guess fell: 5 is emitted all the same, and a chain of none
+    // leaves the next pass its exact row.
+    let generation = complete(round, &[5], Vec::new(), 0);
+    let round = started(generation, 4, FrontGrant::UpTo(2));
+    assert_eq!((forward(&round).tokens, forward(&round).chain), (vec![TokenId(5)], Some(ChainEntry { position: 19 })));
+    let generation = round.abandon();
+    // Its head entered the pending token past the target's rows.
+    let checkpoint = generation.method_checkpoint().unwrap();
+    let MethodCheckpoint::Mtp(state) = &checkpoint else { panic!("an MTP checkpoint") };
+    assert_eq!((state.position(), state.target_rows()), (19, 19));
+    assert!(checkpoint.resumes(MethodChoice::Mtp { proposals: 3 }, 19, Some(TokenId(5))));
+    assert!(!checkpoint.resumes(MethodChoice::Mtp { proposals: 3 }, 19, Some(TokenId(6))), "another successor");
+    assert!(!checkpoint.resumes(MethodChoice::Mtp { proposals: 3 }, 19, None), "a path ending there");
+}
+
+/// MTP on a load that fronts runs a pass granted verify rows on its chain
+/// as acceptable rows, entering nothing behind it: it emits its exact row's
+/// token and every guess that stood, and its accepted rows' pairs, their
+/// features read to the host, trail the head, which a checkpoint exports
+/// with the successor's pair open. The next round, whatever its grant, is
+/// the host head transaction entering them and drafting as deep as that
+/// grant holds, at most the head's width; its proposals are the next
+/// pass's chain, the head's guesses, and that pass enters the head on the
+/// device again, from the position past every pair.
+#[test]
+fn mtp_on_a_fronting_load_verifies_its_chain_and_drafts_the_next_on_the_host() {
+    use magnitude_executor::{ChainEntry, DraftForm, FrontKind, Guess, GuessKind, HeadPhase};
+    let options = Options {
+        max_tokens: 16,
+        output_capacity: 16,
+        context_limit: 64,
+        method: MethodChoice::Mtp { proposals: 3 },
+        ..options()
+    };
+    let prompt = (1..=17).map(TokenId).collect::<Vec<_>>();
+    let layout = InputLayout::new(17, vec![]).unwrap();
+    let method = Arc::new(Mtp::new("fixture", 3).unwrap().fronting().unwrap());
+    let generation = resident(Generation::new_with_method(prompt, layout, options, None, method).unwrap());
+    let started = |generation: Generation, allowance: usize, grant: FrontGrant| match generation.start_round(RequestId(1), allowance, grant) {
+        Ok(RoundStart::Target(round)) => round,
+        _ => panic!("expected a target round"),
+    };
+    let complete = |round: StartedRound, samples: &[u32], chain: Vec<Guess>| {
+        let samples = samples.iter().copied().map(TokenId).collect::<Vec<_>>();
+        let transition = round.prepare_round_transition(RequestId(1), &samples, chain, Some(feature(1)), &mut Rows).unwrap();
+        let (generation, effects) = round.commit(transition);
+        assert!(effects.operations.is_empty(), "a pass submits no head transaction behind it");
+        generation
+    };
+    let guess = |token, kind| Guess { token: TokenId(token), kind };
+    // The closing chunk enters its selection, 10, and a front pass the
+    // head's guess 11, which stood: the chain is 12, 13.
+    let generation = complete(started(generation, 32, FrontGrant::UpTo(0)), &[10], vec![guess(11, GuessKind::Head)]);
+    let generation = complete(
+        started(generation, 4, FrontGrant::UpTo(1)),
+        &[11],
+        vec![guess(12, GuessKind::Chained), guess(13, GuessKind::Head)],
+    );
+    assert_eq!((generation.resident_position(), generation.front_guess()), (18, Some(GuessKind::Chained)));
+    // Granted three verify rows, it verifies the chain's two, entering
+    // nothing behind it.
+    let round = started(generation, 4, FrontGrant::Verify(3));
+    let verify = forward(&round);
+    assert_eq!((verify.kind, verify.tokens.clone(), verify.chain), (WorkKind::Verify, tokens(&[11, 12, 13]), None));
+    assert!(verify.demand.contains(Demand::SELECT | Demand::FEATURES) && verify.front.is_empty());
+    assert_eq!((verify.committed, verify.selects.len(), round.round_publication_bound()), (1, 3, 3));
+    // Both guesses stood: it emits them and its successor.
+    let generation = complete(round, &[12, 13, 14], Vec::new());
+    assert_eq!((generation.generated(), generation.resident_position()), (&tokens(&[10, 11, 12, 13, 14])[..], 21));
+    // The head trails by the three pairs; a checkpoint holds the
+    // successor's open.
+    let checkpoint = generation.method_checkpoint().unwrap();
+    let MethodCheckpoint::Mtp(state) = &checkpoint else { panic!("an MTP checkpoint") };
+    assert_eq!((state.position(), state.target_rows()), (18, 21));
+    assert!(checkpoint.resumes(MethodChoice::Mtp { proposals: 3 }, 21, Some(TokenId(7))), "any successor");
+    assert_eq!(generation.front_guess(), Some(GuessKind::Head), "it drafts its chain first");
+    // Granted two front rows, it first enters the pairs and drafts two.
+    let (generation, operations) = match generation.start_round(RequestId(1), 4, FrontGrant::UpTo(2)) {
+        Ok(RoundStart::Method(generation, operations)) => (generation, operations),
+        _ => panic!("expected the head transaction"),
+    };
+    let [operation @ Operation::Head { phase: HeadPhase::Generation, tokens: entered, conditioning, position: 18, proposals, form: DraftForm::Chained, .. }] = operations.as_slice() else {
+        panic!("one head transaction from the head's position: {operations:?}");
+    };
+    assert_eq!((entered.clone(), row_ids(conditioning), proposals.len()), (tokens(&[12, 13, 14]), vec![(1, 0), (1, 1), (1, 2)], 2));
+    let selected = |token| Selected::Token(TokenId(token));
+    let outcome = Outcome::Head { proposals: vec![selected(15), selected(16)], confidence: None };
+    let transition = generation.prepare_method_transition(operation, &outcome).unwrap();
+    assert_eq!(transition.decision().accepted_rows, 3, "it commits the pairs it entered");
+    let mut generation = generation;
+    generation.commit_method_transition(transition);
+    // Its proposals are the pass's chain, and the pass enters the head
+    // past every pair.
+    let round = started(generation, 4, FrontGrant::UpTo(2));
+    let front = forward(&round);
+    assert_eq!((front.tokens.clone(), front.chain), (tokens(&[14, 15, 16]), Some(ChainEntry { position: 21 })));
+    assert_eq!(front.front.iter().map(|row| row.kind).collect::<Vec<_>>(), [FrontKind::Host(GuessKind::Head); 2]);
+    let generation = complete(round, &[15], vec![guess(16, GuessKind::Chained)]);
+    let MethodCheckpoint::Mtp(state) = generation.method_checkpoint().unwrap() else { panic!("an MTP checkpoint") };
+    assert_eq!((state.position(), state.target_rows()), (22, 22));
+}
+
+#[test]
+fn dflash_deferred_prefill_priming_accumulates_chunks_and_flushes_in_bounded_batches() {
+    let prompt: Vec<TokenId> = (1..=10).map(TokenId).collect();
+    let mut configured = options();
+    configured.max_tokens = 16;
+    configured.method = MethodChoice::DFlash { proposals: 3 };
+    let method = Arc::new(
+        DFlash::new("dspark-parked", 3)
+            .unwrap()
+            .with_deferred_prefill_priming(4),
+    );
+    let generation = resident(
+        Generation::new_with_method(
+            prompt.clone(),
+            InputLayout::new(prompt.len(), vec![]).unwrap(),
+            configured,
+            None,
+            method,
+        )
+        .unwrap(),
+    );
+    // Chunk 1 (tokens 0..4): no device priming, no Operation::Head emitted on commit.
+    let round = start(generation, 4);
+    assert!(forward(&round).prime.is_none(), "deferred priming must suppress device chunk priming");
+    let (generation, effects) = resolve(round, &[], Some(feature(1)));
+    assert!(
+        effects.is_empty(),
+        "non-closing chunk must not emit Operation::Head while drafter is parked"
+    );
+
+    // Chunk 2 (tokens 4..8): still non-closing, still no Operation::Head.
+    let round = start(generation, 4);
+    assert!(forward(&round).prime.is_none());
+    let (generation, effects) = resolve(round, &[], Some(feature(2)));
+    assert!(effects.is_empty());
+
+    // Chunk 3 (closing tokens 8..10): selects first token, emits first <=4-row Head flush.
+    let round = start(generation, 4);
+    assert!(forward(&round).prime.is_none());
+    let (mut generation, effects) = resolve(round, &[20], Some(feature(3)));
+    assert_eq!(effects.len(), 1);
+    let Operation::Head { tokens: entered, proposals, position, .. } = &effects[0] else {
+        panic!("expected bounded Operation::Head flush at closing chunk");
+    };
+    assert_eq!(*position, 0);
+    assert_eq!(entered.len(), 4, "first flush must respect max_entry_rows=4");
+    assert!(proposals.is_empty());
+
+    let tr = generation
+        .prepare_method_transition(&effects[0], &Outcome::Head { proposals: Vec::new(), confidence: None })
+        .unwrap();
+    generation.commit_method_transition(tr);
+
+    let mut flushed_batches = vec![entered.len()];
+    let mut drafted = false;
+    for _ in 0..8 {
+        let (mut gen, ops) = draft(generation, 4);
+        assert_eq!(ops.len(), 1);
+        let Operation::Head { tokens, proposals, .. } = &ops[0] else {
+            panic!("expected Head op");
+        };
+        if proposals.is_empty() {
+            assert!(tokens.len() <= 4);
+            flushed_batches.push(tokens.len());
+            let tr = gen
+                .prepare_method_transition(&ops[0], &Outcome::Head { proposals: Vec::new(), confidence: None })
+                .unwrap();
+            gen.commit_method_transition(tr);
+            generation = gen;
+        } else {
+            assert_eq!(tokens.len(), 2, "final draft enters remaining tail within entry_bound and anchors");
+            drafted = true;
+            break;
+        }
+    }
+    assert!(drafted, "must reach drafting after flushing all deferred priming rows");
+    assert_eq!(flushed_batches, vec![4, 4], "8 priming pairs flushed in 4+4 batches before final 2-row draft");
+}
+
+/// Regression test for Issue #497: `DrafterState::prime` with
+/// `with_max_entry_rows(512)` (without deferring prefill priming) must cap
+/// every emitted `Operation::Head` at `<= 512` rows even when a resumed prefix
+/// carries an existing pending pair + open feature + 512-row chunk (`513` pairs
+/// to flush after keeping 1 anchor).
+#[test]
+fn drafter_prime_splits_overflowing_prefix_resume_at_max_entry_rows_without_deferral() {
+    let make_checkpoint = |method: Arc<dyn Method>, choice: MethodChoice| {
+        let prompt = tokens(&[1, 2, 3, 4]);
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let mut configured = options();
+        configured.max_tokens = 16;
+        configured.output_capacity = 8;
+        configured.context_limit = 1024;
+        configured.method = choice;
+        let gen = resident(Generation::new_with_method(prompt, layout, configured, None, method).unwrap());
+        // Non-closing 2-token chunk with deferred prefill priming produces a real
+        // prefix-cache checkpoint holding `pending: Some(1)` + `open: Host(1)`.
+        let round = start(gen, 2);
+        let (gen, effects) = resolve(round, &[], Some(feature(2)));
+        assert!(effects.is_empty());
+        gen.method_checkpoint().unwrap()
+    };
+
+    let checkpoint_mtp = make_checkpoint(
+        Arc::new(Mtp::new("mtp-497", 3).unwrap().with_deferred_prefill_priming(512)),
+        MethodChoice::Mtp { proposals: 3 },
+    );
+    let checkpoint_dflash = make_checkpoint(
+        Arc::new(DFlash::new("dflash-497", 3).unwrap().with_deferred_prefill_priming(512)),
+        MethodChoice::DFlash { proposals: 3 },
+    );
+
+    let cases: Vec<(Arc<dyn Method>, MethodCheckpoint, MethodChoice)> = vec![
+        (
+            Arc::new(Mtp::new("mtp-497", 3).unwrap().with_max_entry_rows(512)),
+            checkpoint_mtp,
+            MethodChoice::Mtp { proposals: 3 },
+        ),
+        (
+            Arc::new(DFlash::new("dflash-497", 3).unwrap().with_max_entry_rows(512)),
+            checkpoint_dflash,
+            MethodChoice::DFlash { proposals: 3 },
+        ),
+    ];
+
+    for (method, checkpoint, choice) in cases {
+        let prompt: Vec<TokenId> = (0..514).map(|i| TokenId(((i % 16) + 1) as u32)).collect();
+        let layout = InputLayout::new(prompt.len(), Vec::new()).unwrap();
+        let mut configured = options();
+        configured.max_tokens = 16;
+        configured.output_capacity = 8;
+        configured.context_limit = 1024;
+        configured.method = choice;
+        let mut generation = Generation::new_with_method(prompt, layout, configured, None, method).unwrap();
+        // Resume at position 2 (1 pending + 1 open), leaving 512 prompt tokens
+        // for the closing chunk -> 1 + 1 + 511 + 1 = 514 pairs (keep 1 anchor
+        // -> 513 pairs to flush > 512!).
+        generation.resume_at(Some((2, &checkpoint))).unwrap();
+        let round = start(generation, 512);
+        let chunk_features = FeatureRef::logical(
+            ResourceDomainId::new("generation-7").unwrap(),
+            512,
+            4,
+        )
+        .unwrap();
+        let (mut generation, effects) = resolve(round, &[10], Some(chunk_features));
+        assert_eq!(effects.len(), 1);
+        let Operation::Head { tokens: entered, proposals, .. } = &effects[0] else {
+            panic!("expected bounded priming Head op");
+        };
+        assert_eq!(entered.len(), 512, "priming flush must cap at max_entry_rows=512");
+        assert!(proposals.is_empty());
+        assert!(effects[0].row_count() <= 512);
+
+        let tr = generation
+            .prepare_method_transition(
+                &effects[0],
+                &Outcome::Head {
+                    proposals: Vec::new(),
+                    confidence: None,
+                },
+            )
+            .unwrap();
+        generation.commit_method_transition(tr);
+
+        // Next round drafts with the remaining 2 pairs (1 overflow + 1 anchor <= entry_bound = 4).
+        let (_generation, ops) = draft(generation, 4);
+        assert_eq!(ops.len(), 1);
+        let Operation::Head { tokens, proposals, .. } = &ops[0] else {
+            panic!("expected drafting Head op");
+        };
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(proposals.len(), 3);
+        assert!(ops[0].row_count() <= 512);
+    }
+}
+
+fn tokens(tokens: &[u32]) -> Vec<TokenId> {
+    tokens.iter().copied().map(TokenId).collect()
 }

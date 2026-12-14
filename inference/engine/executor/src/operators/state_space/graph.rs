@@ -24,14 +24,15 @@ use magnitude_family_contracts::{StateSpace, WeightKind, WeightRole, WeightScope
 use magnitude_kernels::{
     attention_output, attention_project, state_space_chunk, state_space_gate, state_space_step,
 };
-use seismic::{Dim, Element, NativeGraph, NativeGraphMetadata, NativePort, WorkflowTensor};
+use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
+/// A state-space block's entries; each projection's by row range.
 pub(crate) struct StateSpaceGraphEntries<'a, G: GraphDraft + 'a> {
-    pub project: G::Binding<'a, attention_project::Entry>,
+    pub project: G::Ranged<'a, attention_project::Entry>,
     pub step: G::Binding<'a, state_space_step::Entry>,
     pub chunk: G::Binding<'a, state_space_chunk::Entry>,
     pub gate: G::Binding<'a, state_space_gate::Entry>,
-    pub output: G::Binding<'a, attention_output::Entry>,
+    pub output: G::Ranged<'a, attention_output::Entry>,
 }
 
 impl<'a> From<&'a StateSpaceKernels> for StateSpaceGraphEntries<'a, NativeGraph> {
@@ -50,7 +51,7 @@ impl<'a> From<&'a StateSpaceKernels> for StateSpaceGraphEntries<'a, NativeGraph>
 /// empty segments are views of the projection weight.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CheckedStateSpaceEntries {
-    project: [(&'static str, Element); 7],
+    project: [(&'static str, Element); 10],
     activation: [(&'static str, Element); 1],
     output: [(&'static str, Element); 2],
 }
@@ -64,21 +65,26 @@ impl CheckedStateSpaceEntries {
                 ("GW", binding.projection),
                 ("KW", binding.projection),
                 ("VW", binding.projection),
+                ("IQW", binding.projection),
+                ("IKW", binding.projection),
                 ("A", binding.activation),
                 ("Y", binding.activation),
+                ("IY", binding.activation),
             ],
             activation: [("A", binding.activation)],
             output: [("OW", binding.output), ("A", binding.activation)],
         }
     }
 
-    pub(crate) fn entries(&self) -> StateSpaceGraphEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> StateSpaceGraphEntries<'_, G> {
         StateSpaceGraphEntries {
-            project: &self.project,
-            step: &self.activation,
-            chunk: &self.activation,
-            gate: &self.activation,
-            output: &self.output,
+            project: G::bind_ranged(&self.project),
+            step: G::bind(&self.activation),
+            chunk: G::bind(&self.activation),
+            gate: G::bind(&self.activation),
+            output: G::bind_ranged(&self.output),
         }
     }
 }
@@ -202,7 +208,7 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
     let none = || Dim::from(0u64);
     let projection = graph
         .enqueue(
-            kernels.project,
+            G::pick(kernels.project, &block.rows),
             &[
                 shape.project_dimensions(&block.rows).as_slice(),
                 &[
@@ -225,6 +231,8 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                 gate_weight: (&empty).into(),
                 key_weight: (&empty).into(),
                 value_weight: (&empty).into(),
+                indexer_query_weight: (&empty).into(),
+                indexer_key_weight: (&empty).into(),
                 epsilon: topology.epsilon.f32(),
                 project_mode: 0.into(),
                 query_scale: (&projection_weight.scale.tensor).into(),
@@ -306,7 +314,7 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
     let inject = join.inject(graph, &block.rows, constants)?;
     let output = graph
         .enqueue(
-            kernels.output,
+            G::pick(kernels.output, &block.rows),
             &[
                 shape.output_dimensions(&block.rows).as_slice(),
                 &[
@@ -320,6 +328,7 @@ pub(crate) fn state_space<'a, G: GraphDraft + 'a>(
                 inject: (&inject).into(),
                 gated: (&gated).into(),
                 output_weight: (&output_weight.weight).into(),
+                unrounded: join.unrounded_arg(),
                 output_scale: (&output_weight.scale.tensor).into(),
                 output_bound: (&output_bound.tensor).into(),
             },
@@ -346,7 +355,7 @@ mod tests {
         EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExpertSelection, FamilyId, FeedForwardUp,
         HeadNorm, HistoryRows, HistorySource, ImportTransform, InputNorm, InputSemantics,
         LatentExperts, MediaRowAttention, ModelDefinition, Operator, OutputForm,
-        OutputProjection, ProjectedRows, QueryProjection, ResidualForm, RmsNorm, Rotary,
+        OutputProjection, ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
         RouteNormalization, RoutedFfn, Router, RouterInput, RowProducer, RowRounding,
         TokenDomain,
         ScaledActivations,
@@ -435,6 +444,7 @@ mod tests {
                     norm_group: inner / GROUPS,
                     output: tensor(name("ssm_out"), vec![HIDDEN, inner]),
                 })),
+                post_conv: None,
                 output: OutputForm::Residual,
             }
         };
@@ -471,6 +481,8 @@ mod tests {
                     expert_up: relu2(tensor(name("ffn_up_exps"), vec![experts, features, width])),
                     expert_down: tensor(name("ffn_down_exps"), vec![experts, width, features]),
                     expert_scale: None,
+                    expert_output_norm: None,
+                    input_basis: None,
                     latent: latent.map(|width| LatentExperts {
                         width,
                         down: tensor(name("ffn_latent_down"), vec![width, HIDDEN]),
@@ -481,8 +493,10 @@ mod tests {
                         up: relu2(tensor(name("ffn_up_shexp"), vec![shared, HIDDEN])),
                         down: tensor(name("ffn_down_shexp"), vec![HIDDEN, shared]),
                         gate: SharedExpertGate::None,
+                        output_norm: None,
                     }),
                 })),
+                post_conv: None,
                 output: OutputForm::Residual,
             }
         };
@@ -496,6 +510,7 @@ mod tests {
                     kv_heads: 2,
                     width: 128,
                     query: QueryProjection::Full(tensor(name("attn_q"), vec![512, HIDDEN])),
+                    query_keys: QueryKeys::Direct,
                     gate: AttentionGate::None,
                     query_norm: HeadNorm::None,
                     history: vec![HistorySource::visible(HistoryRows::Own(
@@ -507,16 +522,21 @@ mod tests {
                             )),
                             key_norm: HeadNorm::None,
                             value_norm: ValueNorm::None,
+                            key_conv: None,
+                            value_conv: None,
                             domain: TokenDomain::Token,
                             rounding: RowRounding::None,
                         }),
                     ))],
                     rotary: Rotary::None,
+                    relative_bias: None,
                     scale: 1.0 / 128f64.sqrt(),
+                    log_scale: None,
                     media_rows: MediaRowAttention::Causal,
-                    sinks: None,
+                    sinks: magnitude_family_contracts::AttentionSinks::None,
                     output: OutputProjection::Full(tensor(name("attn_output"), vec![HIDDEN, 512])),
                 })),
+                post_conv: None,
                 output: OutputForm::Residual,
             }
         };
@@ -524,12 +544,15 @@ mod tests {
         let [first_dense, second_dense] = feed_forwards;
         let blocks = vec![
             Block {
+                transition: None,
                 sublayers: vec![lone],
             },
             Block {
+                transition: None,
                 sublayers: vec![paired, first_dense],
             },
             Block {
+                transition: None,
                 sublayers: vec![attention, second_dense],
             },
         ];
@@ -560,6 +583,7 @@ mod tests {
                 exit: ExitForm {
                     norm: ExitNorm::Rms(rms(output_norm)),
                     output,
+                    unpadded_vocabulary: None,
                     softcap: None,
                 },
             },
@@ -591,6 +615,7 @@ mod tests {
         let (definition, manifest) = hybrid();
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 8,
             max_selected_rows: 64,
             max_drafting_slots: 8,
@@ -640,6 +665,7 @@ mod tests {
                 ResourceCapacity {
                     domain_bytes: 16 * 1024 * 1024 * 1024,
                     tensor_operations: crate::TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
                 },
             )
             .unwrap();
@@ -707,6 +733,7 @@ mod tests {
         let (unscaled, unscaled_manifest) = hybrid();
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 8,
             max_selected_rows: 64,
             max_drafting_slots: 8,
@@ -781,11 +808,13 @@ mod tests {
                 .iter()
                 .map(|weight| weight.storage_bytes().unwrap())
                 .sum::<u64>();
+            // Each weight's storage is its representation, its scale and,
+            // where Metal's token-packing GEMM reads it, its F32 packing bound.
             assert_eq!(
                 packed_bytes,
                 load.target()
                     .iter()
-                    .map(|weight| weight.resident_bytes)
+                    .map(|weight| weight.resident_bytes + 4 * weight.bound)
                     .sum::<u64>()
                     + scale_bytes
             );
@@ -843,6 +872,7 @@ mod tests {
                 ResourceCapacity {
                     domain_bytes: 16 * 1024 * 1024 * 1024,
                     tensor_operations: crate::TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
                 },
             )
             .unwrap();

@@ -7,17 +7,33 @@
 //! - [`element`]: the dense element types and their conversions;
 //! - [`tensor`]: typed views of the tensors a kernel receives;
 //! - [`reduce`], [`math`]: defined-order reductions and scalar functions;
-//! - [`weights`]: weight elements, their row geometry and the bodies of
-//!   their components;
-//! - [`components`]: the compiled component instances and their resolution;
+//! - [`Weights`]: a bound weight operand and its products, the readers a
+//!   kernel calls;
+//! - [`quant`]: the per-group activation rules (Q8 blocks, NVFP4 rows);
 //! - [`repack`]: exact conversions of external weights into resident rows.
+//!
+//! How a weight element is laid out and decoded is the library's own: the
+//! bodies of its components (`weights`) and their compiled instances
+//! (`components`) are crate-private, reached only through [`Weights`].
 //!
 //! Everything a kernel calls is `#[inline(always)]` and compiles with the
 //! features of the generated tier boundary it inlines into; only component
 //! calls cross a function boundary.
 
-pub mod components;
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"
+    )
+)]
+
+pub mod abi;
+pub mod amx;
+pub(crate) mod components;
+pub mod decode;
 pub mod element;
+pub mod gemm;
 pub mod isa;
 pub mod math;
 pub mod quant;
@@ -25,25 +41,169 @@ pub mod reduce;
 pub mod repack;
 pub mod slab;
 pub mod tensor;
-pub mod weights;
+pub(crate) mod weights;
 
-pub use components::WeightKernels;
-pub use element::{Bf16, Dense, Element, F16, F32, I32, U32, U64};
+pub use element::{Bf16, Dense, Element, F16, F32, I32, Slot, Store, Stored, U32, U64};
 pub use isa::{Isa, Tier};
 pub use repack::{External, Packed};
+pub use seismic_lang::registry::OperandRecipe;
 pub use tensor::{Scalars, Scratch, Tensor};
-pub use weights::RowGeometry;
+#[cfg(target_arch = "x86_64")]
+pub use weights::{quantized_dot, quantized_dot_wide};
+#[cfg(target_arch = "aarch64")]
+pub use weights::quantized_dot_neon;
+
+use components::WeightKernels;
+use weights::RowGeometry;
 
 use seismic_lang::ids::RepresentationId;
 use seismic_lang::registry;
 
-#[cfg(target_arch = "aarch64")]
-pub use isa::{Neon, NeonDot};
-#[cfg(target_arch = "x86_64")]
-pub use isa::{X86V4Vnni, X86V2, X86V3, X86V4};
+/// Re-exports the tier tokens of this architecture, one per tier of
+/// `seismic_cpu_tiers::tiers!`.
+macro_rules! token_exports {
+    ($($token:ident $name:ident $arch:tt [$($feature:tt),*];)*) => {
+        $(
+            #[cfg(target_arch = $arch)]
+            pub use isa::$token;
+        )*
+    };
+}
 
-/// The version of this library, part of every CPU implementation digest.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+cpu-library-6");
+seismic_cpu_tiers::tiers!(token_exports);
+
+/// The version of this library's kernel code, part of every CPU
+/// implementation digest; bumped in `seismic-cpu-tiers`.
+pub use seismic_cpu_tiers::VERSION;
+
+/// Measured per-element CPU dot time of `target` relative to `reference` on
+/// the host's detected ISA tier (`>= 0.25`, `1.0` when identical or
+/// unavailable).
+///
+/// Runs a small L2-resident interleaved micro-probe (`256 × 2048`) through the
+/// exact [`Weights::dot_q8_tiles`] / [`Weights::dot`] path once per unique
+/// `(target, reference)` pair and caches the median ratio in memory, so
+/// streaming cost estimators never blindly extrapolate one format's CPU speed
+/// onto a slower or unaccelerated quantization.
+pub fn relative_element_time(target: RepresentationId, reference: RepresentationId) -> f64 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    if target == reference {
+        return 1.0;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(RepresentationId, RepresentationId), f64>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&(target, reference)) {
+            return cached;
+        }
+    }
+
+    let ratio = measure_relative_element_time(target, reference).unwrap_or(1.0);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((target, reference), ratio);
+    }
+    ratio
+}
+
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64([u8; 64]);
+
+impl Aligned64 {
+    fn as_byte_ptr(buf: &[Self]) -> *const u8 {
+        buf.first().map_or(std::ptr::null(), |block| block.0.as_ptr())
+    }
+}
+
+fn measure_relative_element_time(target: RepresentationId, reference: RepresentationId) -> Option<f64> {
+    const ROWS: usize = 256;
+    const K: usize = 2048;
+    const ITERS: usize = 4;
+    const SAMPLES: usize = 7;
+
+    let tier = Tier::detected()?;
+    let target_op = WeightOperand::of(tier, target)?;
+    let ref_op = WeightOperand::of(tier, reference)?;
+
+    let alloc = |id: RepresentationId, op: WeightOperand| -> Option<(Vec<Aligned64>, usize)> {
+        let info = registry::representation_info(id);
+        match &info.kind {
+            registry::RepresentationKind::Dense(dtype) => {
+                let stride = K.checked_mul(dtype.bytes() as usize)?;
+                let bytes = ROWS.checked_mul(stride)?;
+                Some((vec![Aligned64([0x3c; 64]); bytes.div_ceil(64)], stride))
+            }
+            registry::RepresentationKind::PackedRows(layout) => {
+                if op.dense_bytes().is_some() {
+                    return None;
+                }
+                let bytes = usize::try_from(layout.bytes(&[ROWS as u64, K as u64])?).ok()?;
+                Some((vec![Aligned64([0x3c; 64]); bytes.div_ceil(64)], 0))
+            }
+            _ => None,
+        }
+    };
+
+    let (target_buf, target_stride) = alloc(target, target_op)?;
+    let (ref_buf, ref_stride) = alloc(reference, ref_op)?;
+
+    // SAFETY: both buffers are allocated for `ROWS × K` of their representations
+    // and live for the duration of this probe.
+    let target_w = unsafe {
+        Weights::from_raw(Aligned64::as_byte_ptr(&target_buf), ROWS, K, target_stride, target_op)
+    };
+    let ref_w = unsafe {
+        Weights::from_raw(Aligned64::as_byte_ptr(&ref_buf), ROWS, K, ref_stride, ref_op)
+    };
+
+    let x: Vec<f32> = (0..K).map(|i| ((i % 31) as f32 - 15.0) / 16.0).collect();
+    let mut xq = vec![quant::Q8Block::ZERO; quant::blocks(K)];
+    quant::quantize(&x, &mut xq);
+    let mut out = vec![0.0f32; ROWS];
+
+    let run = |w: &Weights<'_>, out: &mut [f32]| {
+        if w.quantized() {
+            w.dot_q8_tiles(0, &xq, out);
+        } else {
+            let block = w.dot_block(ROWS);
+            for first in (0..ROWS).step_by(block) {
+                w.dot(first, &x, &mut out[first..first + block]);
+            }
+        }
+        std::hint::black_box(out);
+    };
+
+    // Warm up caches and branch predictors.
+    for _ in 0..2 {
+        run(&target_w, &mut out);
+        run(&ref_w, &mut out);
+    }
+
+    let mut ratios = [1.0f64; SAMPLES];
+    for slot in &mut ratios {
+        let t0 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            run(&target_w, &mut out);
+        }
+        let target_s = t0.elapsed().as_secs_f64();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            run(&ref_w, &mut out);
+        }
+        let ref_s = t1.elapsed().as_secs_f64();
+
+        *slot = if ref_s > 0.0 && target_s.is_finite() {
+            (target_s / ref_s).clamp(0.25, 32.0)
+        } else {
+            1.0
+        };
+    }
+    ratios.sort_by(f64::total_cmp);
+    Some(ratios[SAMPLES / 2])
+}
 
 /// A weight buffer's element as a call reads it: its storage element, that
 /// element's resolved components (which read it in its own layout, a
@@ -56,7 +216,7 @@ pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+cpu-library-6");
 pub struct WeightOperand {
     kernels: &'static WeightKernels,
     storage: &'static registry::RepresentationInfo,
-    nvfp4_operands: bool,
+    operand_recipe: registry::OperandRecipe,
     quantized: bool,
 }
 
@@ -64,12 +224,12 @@ impl WeightOperand {
     /// The weight operand of element `element` on `tier`, or `None` when
     /// `element` is no weight element the components read.
     pub fn of(tier: Tier, element: RepresentationId) -> Option<Self> {
+        let info = registry::representation_info(element);
         let storage = registry::representation_info(registry::storage_of(element));
         Some(Self {
             kernels: components::resolve(tier, storage.id)?,
-            storage,
-            nvfp4_operands: registry::representation_info(element).operands
-                == registry::OperandRecipe::Nvfp4Rows,
+            storage: info,
+            operand_recipe: info.operands,
             quantized: seismic_lang::forms::cpu_int8_of(element),
         })
     }
@@ -82,10 +242,9 @@ impl WeightOperand {
         }
     }
 
-    /// Whether the operand multiplies NVFP4 operand rows (the weight's W4A4
-    /// recipe).
-    pub fn nvfp4_operands(&self) -> bool {
-        self.nvfp4_operands
+    /// The activation operand recipe products over this weight take.
+    pub fn operand_recipe(&self) -> registry::OperandRecipe {
+        self.operand_recipe
     }
 }
 
@@ -98,7 +257,7 @@ pub struct Weights<'a> {
     k: usize,
     geometry: RowGeometry,
     kernels: &'static WeightKernels,
-    nvfp4_operands: bool,
+    operand_recipe: registry::OperandRecipe,
     quantized: bool,
     /// The storage the components read.
     storage: &'static registry::RepresentationInfo,
@@ -107,6 +266,13 @@ pub struct Weights<'a> {
 
 unsafe impl Send for Weights<'_> {}
 unsafe impl Sync for Weights<'_> {}
+
+impl slab::RecordView for Weights<'_> {
+    #[inline(always)]
+    unsafe fn at(self, base: *const u8) -> Self {
+        Self { base, geometry: self.geometry.with_base(base, self.geometry.matrix_rows), ..self }
+    }
+}
 
 impl<'a> Weights<'a> {
     /// A weight operand of `rows` rows of `k` values at `base`;
@@ -129,7 +295,7 @@ impl<'a> Weights<'a> {
             geometry: RowGeometry::of(operand.storage, k, dense_stride)
                 .with_base(base, rows.max(1)),
             kernels: operand.kernels,
-            nvfp4_operands: operand.nvfp4_operands,
+            operand_recipe: operand.operand_recipe,
             quantized: operand.quantized,
             storage: operand.storage,
             life: std::marker::PhantomData,
@@ -207,13 +373,41 @@ impl<'a> Weights<'a> {
         } else {
             0
         };
-        let mut view = unsafe { Self::from_raw(base, rows.max(1), k, dense_stride, operand) };
+        let mut view = unsafe { Self::from_raw(base, rows, k, dense_stride, operand) };
         view.geometry.matrix_rows = if rank >= 2 {
-            extents[rank - 2] as usize
+            (extents[rank - 2] as usize).max(1)
         } else {
             1
         };
         view
+    }
+
+    /// Every `count` adjacent rows as one row of `count` times the values:
+    /// a tensor's trailing axes taken as one (a convolution kernel's `[H,
+    /// C, P, P]` as `[H, C * P * P]`).
+    ///
+    /// # Panics
+    /// Unless the rows are dense and contiguous and `count` divides them: a
+    /// packed row's storage groups end with it, so packed rows join only
+    /// where no other group would, and none is joined.
+    pub fn joined(&self, count: usize) -> Weights<'a> {
+        let registry::RepresentationKind::Dense(dtype) = &self.storage.kind else {
+            panic!("`{}` rows are joined only dense", self.storage.name);
+        };
+        assert!(
+            count > 0 && self.rows % count == 0 && self.geometry.stride == self.k * dtype.bytes() as usize,
+            "{count} contiguous rows of {} rows of {} values",
+            self.rows,
+            self.k
+        );
+        let operand = WeightOperand {
+            kernels: self.kernels,
+            storage: self.storage,
+            operand_recipe: self.operand_recipe,
+            quantized: self.quantized,
+        };
+        // SAFETY: the joined rows are the same bytes (`from_raw`).
+        unsafe { Self::from_raw(self.base, self.rows / count, self.k * count, self.geometry.stride * count, operand) }
     }
 
     pub fn rows(&self) -> usize {
@@ -225,10 +419,9 @@ impl<'a> Weights<'a> {
         self.k
     }
 
-    /// Whether a product over these weights takes its activation rows as
-    /// NVFP4 operands (`WeightOperand`).
-    pub fn nvfp4_operands(&self) -> bool {
-        self.nvfp4_operands
+    /// The activation operand recipe products over this weight take.
+    pub fn operand_recipe(&self) -> registry::OperandRecipe {
+        self.operand_recipe
     }
 
     /// Whether a product over these weights takes quantized activation rows
@@ -244,6 +437,27 @@ impl<'a> Weights<'a> {
         self.geometry.placement.row_block()
     }
 
+    /// The most rows of any block [`Weights::dot`] and [`Weights::dot_q8`]
+    /// take (`components::ROW_BLOCKS`): an `mma16` tile's.
+    pub const MAX_ROW_BLOCK: usize = components::ROW_BLOCKS[components::ROW_BLOCKS.len() - 1];
+
+    /// Rows of the largest block [`Weights::dot`] and [`Weights::dot_q8`]
+    /// take (`components::ROW_BLOCKS`) within `rows` rows and the
+    /// operand's [`Weights::row_block`].
+    ///
+    /// # Panics
+    /// Where `rows` is zero.
+    #[inline(always)]
+    pub fn dot_block(&self, rows: usize) -> usize {
+        let most = rows.min(self.row_block());
+        components::ROW_BLOCKS
+            .iter()
+            .rev()
+            .copied()
+            .find(|block| *block <= most)
+            .expect("a dot block of at least one row")
+    }
+
     /// The `k` values of row `row`.
     #[inline(always)]
     pub fn decode_row(&self, row: usize, out: &mut [f32]) {
@@ -255,6 +469,31 @@ impl<'a> Weights<'a> {
                 &self.geometry,
                 self.k,
                 out,
+            )
+        }
+    }
+
+    /// Decodes `cols` (`<= 16`) rows from `first` directly into an AMX-INT8 B-panel
+    /// (`b_panel`: `[k.div_ceil(64) * 16][16]` dwords = `[step][col 0..16][4 i8 codes]`)
+    /// and per-256-value-group `f32` scales (`b_scales`: `[k.div_ceil(256)][16]`).
+    #[inline(always)]
+    pub fn decode_b_panel_i8_256(
+        &self,
+        first: usize,
+        cols: usize,
+        b_panel: &mut [[u32; 16]],
+        b_scales: &mut [[f32; 16]],
+    ) {
+        assert!(cols <= 16 && first + cols <= self.rows, "rows {first}..{} of {}", first + cols, self.rows);
+        // SAFETY: the rows lie inside the operand (`from_raw`).
+        unsafe {
+            self.kernels.decode_b_panel_i8_256(
+                self.base.add(first * self.geometry.stride),
+                &self.geometry,
+                cols,
+                self.k,
+                b_panel,
+                b_scales,
             )
         }
     }
@@ -298,9 +537,13 @@ impl<'a> Weights<'a> {
         // SAFETY: the rows lie inside the operand (`from_raw`).
         let whole = unsafe { self.kernels.dot_q8_tiles(self.base.add(first * self.geometry.stride), &self.geometry, x, self.k, out) };
         if !whole {
-            let block = self.row_block();
-            for (index, out) in out.chunks_exact_mut(block).enumerate() {
-                self.dot_q8(first + block * index, x, out);
+            if self.spans() {
+                self.dot_q8(first, x, out);
+            } else {
+                let block = self.row_block();
+                for (index, out) in out.chunks_exact_mut(block).enumerate() {
+                    self.dot_q8(first + block * index, x, out);
+                }
             }
         }
     }
@@ -314,7 +557,9 @@ impl<'a> Weights<'a> {
     /// alone.
     #[inline(always)]
     pub fn dot_q8(&self, first: usize, x: &[quant::Q8Block], out: &mut [f32]) {
-        let activations = x.len() / quant::blocks(self.k);
+        let blocks = quant::blocks(self.k);
+        assert!(blocks > 0, "dot_q8 requires non-empty rows (k > 0)");
+        let activations = x.len() / blocks;
         assert!(
             activations > 0 && first + out.len() / activations <= self.rows,
             "rows from {first} of {} against {activations} activation rows",
@@ -329,6 +574,92 @@ impl<'a> Weights<'a> {
                 self.k,
                 out,
             )
+        }
+    }
+
+    /// Whether [`Weights::dot_q8`] takes any row count in one call, not
+    /// blocks of [`Weights::row_block`] rows a call.
+    pub fn spans(&self) -> bool {
+        self.kernels.spans(&self.geometry)
+    }
+
+    /// Whether products over these weights take the tile form
+    /// ([`Weights::tile_q8`]): packed integer codes.
+    pub fn tiled(&self) -> bool {
+        self.quantized && self.kernels.tiled()
+    }
+
+    /// `out[a n + r] = (row first + r) · activation a` for `n = out.len() /
+    /// m` rows from `first` and the `m` activation rows quantized into the
+    /// tiles `x` ([`quant::interleave`]): each weight block decoded once for
+    /// every activation row, each output the sums [`Weights::dot_q8`] gives
+    /// its row alone, bit for bit.
+    #[inline(always)]
+    pub fn tile_q8(&self, first: usize, x: &[quant::Q8Tile], m: usize, out: &mut [f32]) {
+        assert!(m > 0, "tile_q8 requires at least one activation row");
+        let n = out.len() / m;
+        assert!(n * m == out.len() && first + n <= self.rows, "rows {first}..{} of {} against {m} activation rows", first + n, self.rows);
+        // SAFETY: the rows lie inside the operand (`from_raw`).
+        unsafe {
+            self.kernels.tile_q8(self.base.add(first * self.geometry.stride), &self.geometry, n, x, m, self.k, out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_tensor_preserves_zero_rows() {
+        let operand = WeightOperand::of(
+            Tier::detected().expect("host tier"),
+            registry::dense(seismic_lang::types::DType::F32),
+        )
+        .expect("dense f32 weight operand");
+        let sentinel = [0.0f32; 4];
+        let weights = unsafe {
+            Weights::from_tensor(sentinel.as_ptr().cast::<u8>(), &[0, 4], &[4, 1], operand)
+        };
+        assert_eq!(weights.rows(), 0);
+        assert_eq!(weights.k(), 4);
+    }
+
+    #[test]
+    fn operand_recipe_weights_are_never_q8_tiled() {
+        let tier = Tier::detected().expect("host tier");
+        let sentinel = [0u8; 256];
+        let mut checked = 0usize;
+        for layout in [registry::Layout::Rows8, registry::Layout::Rows16] {
+            for name in ["nvfp4g16a4", "nvfp4g16a4f", "mxfp8g32a8"] {
+                let Some(element) = registry::storage(name, layout) else {
+                    continue;
+                };
+                let Some(operand) = WeightOperand::of(tier, element) else {
+                    continue;
+                };
+                let weights = unsafe {
+                    Weights::from_tensor(sentinel.as_ptr(), &[16, 64], &[64, 1], operand)
+                };
+                assert!(!weights.quantized(), "{name}@{layout:?} must not report Q8 quantized");
+                assert!(!weights.tiled(), "{name}@{layout:?} must not report Q8 tiled");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "expected at least one operand-recipe weight on host tier");
+    }
+
+    #[test]
+    fn relative_element_time_is_unity_for_same_and_positive_for_iq() {
+        let q4k = registry::storage("q4k", registry::Layout::Mma16).expect("q4k@mma16");
+        assert_eq!(relative_element_time(q4k, q4k), 1.0);
+        for name in ["iq4xs", "iq2s", "iq3xxs", "iq3s"] {
+            let repr = registry::storage(name, registry::Layout::Mma16).expect(name);
+            let ratio = relative_element_time(repr, q4k);
+            assert!(
+                ratio.is_finite() && (0.25..=32.0).contains(&ratio),
+                "{name}@mma16 relative_element_time={ratio}"
+            );
         }
     }
 }

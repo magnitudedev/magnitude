@@ -20,7 +20,10 @@ import pytest
 from conftest import link_down
 from waiting import until_exists
 from magnitude_rig import cli, engine, results, sources, state, store, sync
-from magnitude_rig.connection import CommandFailed, HostRun, HostUnavailable, connect, host_status
+from magnitude_rig.build import identify
+from magnitude_rig.connection import (
+    CommandFailed, HostRun, HostUnavailable, _json_line, connect, host_status, run_state,
+)
 from magnitude_rig.host import agent
 from magnitude_rig.instruments import Answer
 
@@ -108,6 +111,40 @@ def test_a_run_reads_what_its_caller_staged_and_never_waits_on_it(rig):
     assert not list(outcome.results.glob("stage-*"))
 
 
+def test_every_host_step_runs_the_controllers_host_package_whatever_tree_it_builds(rig):
+    """The host steps (build provenance, a job's `record`) run the host package this controller
+    deployed when it connected, never the one in the tree being built: a tree whose host package
+    speaks another protocol still runs, and its own package never runs."""
+    hosts, source, _ = rig
+    measured = source.directory / "evaluation" / "rig" / "src" / "magnitude_rig" / "host" / "__main__.py"
+    measured.write_text('raise SystemExit("the host package of the measured tree ran")\n')
+    run = request(source, jobs=[("job", engine.Step("job", (PY, "-c", "print('ran')")))], host="alpha")
+    work = run.work("alpha")
+    remote = connect(hosts.host("alpha"))
+    candidate = engine.Candidate(remote, {}, work, {engine.build_key(work, side): 0 for side in work.sides}, 0.0,
+                                 (60.0,))
+    steps = [op for op in engine.plan_for(run, candidate, "planned").ops
+             if op["op"] == "run" and "magnitude_rig.host" in op["argv"]]
+    assert steps and all(op["argv"][1] == remote.package for op in steps)
+    assert all(op["env"].get("PYTHONPATH", remote.package) == remote.package for op in steps)
+    outcome = engine.execute(run, engine.new_run_id("test"), hosts=hosts, announce=lambda line: None)
+    assert outcome.codes == {"job": 0} and "ran" in (outcome.results / "logs" / "job-job.log").read_text()
+
+
+def test_a_timed_run_gates_with_its_hosts_temperature_setting(rig):
+    """A timed run plans the thermal gate before its jobs, passing whether its host has
+    temperature sensors."""
+    hosts, source, _ = rig
+    run = request(source, jobs=[("job", engine.Step("job", (PY, "-c", "pass")))], device="timed", host="alpha")
+    work = run.work("alpha")
+    candidate = engine.Candidate(connect(hosts.host("alpha")), {}, work,
+                                 {engine.build_key(work, side): 0 for side in work.sides}, 0.0, (60.0,))
+    ops = engine.plan_for(run, candidate, "planned").ops
+    (gate,) = [op for op in ops if op["op"] == "run" and "gate" in op["argv"]]
+    argv = list(gate["argv"])
+    assert argv[argv.index("--temperatures") + 1] == str(candidate.remote.temperatures)
+
+
 def test_a_side_releases_its_checkout_as_its_build_ends_unless_a_job_of_it_reads_the_checkout(rig):
     """A released side's jobs run from its output, without cargo's target or the recording
     wrapper, and naming its checkout is a planning error; a job that reads the checkout keeps it."""
@@ -188,8 +225,8 @@ def test_runs_placed_together_spread_across_equal_hosts_and_a_pin_holds(rig):
             session.run_lock.close()
 
 
-def _candidate(alias: str, *, checkouts: list, building: list, builds=(1200.0,), room_wait=0.0):
-    status = {"checkouts": checkouts, "building": building,
+def _candidate(alias: str, *, checkouts: list, building: list, builds=(1200.0,), room_wait=0.0, max_builds: int = 1):
+    status = {"checkouts": checkouts, "building": building, "max_builds": max_builds,
               "waits": {"build": 0.0, "device": 0.0, "timed": 0.0},
               "device_lock_held_elsewhere": None, "entries": [],
               "free_bytes": 13e9, "room": {"available": 24e9, "owed": 0, "ending": []}}
@@ -197,18 +234,31 @@ def _candidate(alias: str, *, checkouts: list, building: list, builds=(1200.0,),
                             {}, room_wait, builds)
 
 
-def test_a_warm_checkout_on_a_busy_host_wins_only_while_it_outweighs_the_contention():
-    """A warm build shares the CPU with each owed build for as long as it lasts itself: beside
-    two cold builds it still ends before a cold build alone, until its own seconds times three
-    pass a cold build's."""
+def test_build_slots_and_shared_checkouts_price_start_without_double_counting():
+    """Builds queue across `max_builds` slots without double-penalizing CPU sharing, and a
+    shared live build is counted once rather than as both queue wait and own work."""
     warm = {"name": "slot-0", "source": "mine", "size": 0, "warmth": agent.SAME, "shared": False}
-    idle = _candidate("idle", checkouts=[None], building=[])
-    busy = _candidate("busy", checkouts=[warm], building=[1200.0, 1200.0], builds=(60.0,))
-    assert engine._start(busy) == 180 and engine._start(idle) == 1200
-    assert min([busy, idle], key=engine._start) is busy
-    slow = _candidate("busy", checkouts=[warm], building=[1200.0, 1200.0], builds=(500.0,))
-    assert engine._start(slow) == 1500
-    assert min([slow, idle], key=engine._start) is idle
+    shared = {"name": "slot-0", "source": "mine", "size": 0, "warmth": agent.SAME, "shared": True}
+    idle = _candidate("idle", checkouts=[None], building=[], max_builds=1)
+    assert engine._start(idle) == 1200
+
+    # Single build slot (`max_builds=1`): queues behind both active builds (2400 + 60).
+    serial = _candidate("serial", checkouts=[warm], building=[1200.0, 1200.0], builds=(60.0,), max_builds=1)
+    assert engine._start(serial) == 2460
+    assert min([serial, idle], key=engine._start) is idle
+
+    # Multi-slot builder (`max_builds=4`): 2 slots free -> starts immediately (60s), beats idle cold.
+    multi = _candidate("multi", checkouts=[warm], building=[1200.0, 1200.0], builds=(60.0,), max_builds=4)
+    assert engine._start(multi) == 60
+    assert min([multi, idle], key=engine._start) is multi
+
+    # All 2 slots full (`max_builds=2`): waits for earliest slot (500s) + own (60s) = 560s.
+    full = _candidate("full", checkouts=[warm], building=[1200.0, 500.0], builds=(60.0,), max_builds=2)
+    assert engine._start(full) == 560
+
+    # Shared live build: waits only for the shared build's remaining 300s, never double-counted.
+    sharing = _candidate("sharing", checkouts=[shared], building=[300.0], builds=(300.0,), max_builds=1)
+    assert engine._start(sharing) == 300
 
 
 def test_the_start_line_shows_the_queue_and_each_run_against_its_estimate():
@@ -237,11 +287,11 @@ def test_a_run_pinned_to_a_busy_host_finds_the_idle_hosts_it_passes_over(rig):
         pinned = request(source, host="alpha")
         placed = engine.place(pinned, hosts, "run")
         assert placed.remote.alias == "alpha"
-        assert sorted(engine.idle_elsewhere(pinned, hosts, placed)) == ["beta", "local"]
+        assert sorted(engine.idle_elsewhere(pinned, hosts, placed, "run")) == ["beta", "local"]
         free = request(source, host=None)
-        assert engine.idle_elsewhere(free, hosts, engine.place(free, hosts, "run")) == []
+        assert engine.idle_elsewhere(free, hosts, engine.place(free, hosts, "run"), "run") == []
         idle = request(source, host="beta")
-        assert engine.idle_elsewhere(idle, hosts, engine.place(idle, hosts, "run")) == []
+        assert engine.idle_elsewhere(idle, hosts, engine.place(idle, hosts, "run"), "run") == []
     finally:
         busy.stop()
 
@@ -279,7 +329,7 @@ def test_a_build_needs_its_measured_size_and_a_host_that_cannot_fit_it_ranks_las
     fits.status["waits"]["build"] = 7200.0  # however busy the host that fits
     assert min([never, fits], key=engine._start) is fits
     # The start line counts the rig's own checkouts as room: 13 GB free and 11 GB to reclaim.
-    assert engine._room(fits.status) == "room 13.0 GB free + 11.0 GB of the rig's own to reclaim"
+    assert engine._room(fits.status) == "room 13.0 GB free beyond the volume's floor + 11.0 GB of the rig's own to reclaim"
 
 
 def test_a_build_unmeasured_on_a_host_takes_its_size_from_hosts_of_its_platform_alone():
@@ -404,6 +454,365 @@ def test_placement_takes_the_member_that_frees_first(rig):
         assert outcome.host == "beta"
     finally:
         busy.stop()
+
+
+def _ended(holder: HostRun) -> None:
+    """Stop another run's runner and wait until it has ended, its holds released."""
+    holder.stop()
+    for _ in holder.follow(0):
+        pass
+
+
+def _session(hosts, alias: str, run: str) -> agent.Session:
+    """Run `run`'s session on `alias`, with no entry yet."""
+    return agent.Session(agent.Rig(hosts.host(alias).root), {
+        "who": "other", "run": run, "purpose": "p", "estimate": 600.0, "started": time.time(),
+        "protocol": agent.PROTOCOL,
+    })
+
+
+def _queued(hosts, alias: str, run: str) -> agent.Session:
+    """Run `run` queued on `alias` for a build slot: its request is entered, none held."""
+    session = _session(hosts, alias, run)
+    assert session.request("build") == []
+    return session
+
+
+def test_a_queued_run_sees_ahead_of_it_what_its_host_would_grant_first(rig):
+    """What is ahead of a queued run is what the host's grant rule puts before its request
+    (`Session.blocking`): whatever another run holds and every request entered before its own,
+    though that run entered after it; never a request entered after its own."""
+    hosts, _, _ = rig
+    sessions = [_session(hosts, "alpha", run) for run in ("mine", "holder", "requester", "behind")]
+    mine, holder, requester, behind = sessions
+    try:
+        assert mine.claim("s", "mine-tree", "b", 0, "c0", 60)[2] == []  # its first entry
+        assert holder.claim("s", "holder-tree", "b", 0, "c0", 60)[2] == []
+        assert holder.request("timed") == [] and holder.blocking("timed") == []
+        assert requester.request("build") == []
+        assert mine.request("build") == []
+        assert behind.request("timed") == []
+        seen = agent.report(hosts.host("alpha").root, [], "mine")
+        assert {e["run"] for e in seen["entries"]} == {"holder", "requester"}
+        # Of those, what conflicts with its build is what keeps its build from it.
+        assert ({(e["run"], e["kind"]) for e in mine.blocking("build")}
+                == {(e["run"], e["kind"]) for e in seen["entries"] if agent.conflicts(e["kind"], "build")}
+                == {("holder", "timed")})
+        assert seen["waits"]["build"] == pytest.approx(600, abs=30)  # the holder's timed
+        assert seen["waits"]["timed"] == pytest.approx(1200, abs=30)  # and the requester's build
+        assert len(seen["room"]["ending"]) == 1  # the holder's checkout
+        assert len(seen["building"]) == 1  # the holder's build of it
+    finally:
+        for session in sessions:
+            session.release_all()
+            session.run_lock.close()
+
+
+def test_a_run_waiting_for_room_and_its_install_sees_ahead_of_it_what_comes_before_its_install(rig):
+    """A run waiting for room (`make_room`) waits for its install hold beside it: that hold's
+    request decides what is ahead of it, as it decides what keeps the hold from it."""
+    hosts, _, _ = rig
+    sessions = [_session(hosts, "alpha", run) for run in ("mine", "earlier", "later")]
+    mine, earlier, later = sessions
+    try:
+        assert mine.request("room") == []
+        assert earlier.request("timed") == []
+        assert mine.request("install") == []
+        assert later.request("timed") == []
+        seen = agent.report(hosts.host("alpha").root, [], "mine")
+        assert ({(e["run"], e["kind"]) for e in seen["entries"]}
+                == {(e["run"], e["kind"]) for e in mine.blocking("install")} == {("earlier", "timed")})
+    finally:
+        for session in sessions:
+            session.release_all()
+            session.run_lock.close()
+
+
+def test_a_queued_run_moves_to_the_candidate_that_would_start_it_sooner_by_more_than_the_margin(rig, monkeypatch):
+    hosts, source, _ = rig
+    busy = {alias: _holding(connect(hosts.host(alias)), f"busy-{alias}", "timed") for alias in ("alpha", "beta")}
+    queued = _queued(hosts, "alpha", "mine")
+    try:
+        asked = request(source)
+        # Both hosts hold a timed run: nothing is earlier elsewhere (the run's own request on alpha is
+        # not counted against alpha).
+        assert engine.replaced(asked, hosts, "mine", "alpha") is None
+        _ended(busy.pop("beta"))
+        moved = engine.replaced(asked, hosts, "mine", "alpha")
+        assert moved is not None and moved.remote.alias == "beta"
+        # Gaining less than the margin leaves it queued where it is.
+        monkeypatch.setattr(engine, "MOVE_MARGIN", 7200.0)
+        assert engine.replaced(asked, hosts, "mine", "alpha") is None
+    finally:
+        queued.run_lock.close()
+        for holder in busy.values():
+            holder.stop()
+
+
+def test_policy_and_pins_still_decide_which_hosts_a_queued_run_may_move_to(rig):
+    hosts, source, _ = rig
+    busy = _holding(connect(hosts.host("alpha")), "busy-alpha", "timed")
+    queued = _queued(hosts, "alpha", "mine")
+    try:
+        job = engine.Step("job", (PY, "-c", "print('ok')"))
+        work = request(source, jobs=[("job", job)]).work("alpha")
+
+        def excluding_beta(alias: str) -> engine.Work:
+            if alias == "beta":
+                raise engine.Refused("beta is out of use")
+            return work
+
+        excluded = engine.Request("test", "p", 60.0, "cpu", excluding_beta, host="pool")
+        assert engine.replaced(excluded, hosts, "mine", "alpha") is None  # beta is idle but not a candidate
+        assert engine.replaced(request(source, host="alpha"), hosts, "mine", "alpha") is None  # pinned
+        assert engine.replaced(request(source, host="pool"), hosts, "mine", "alpha").remote.alias == "beta"
+    finally:
+        queued.run_lock.close()
+        busy.stop()
+
+
+def test_placement_connects_a_healthy_host_once_and_one_whose_read_failed_again(rig, monkeypatch):
+    """What a kept connection's host can run and whether it is set up are read with each status."""
+    hosts, source, _ = rig
+    monkeypatch.setattr(engine, "_connected", {})
+    connected, connecting = [], engine.connect
+
+    def counted(config):
+        connected.append(config.alias)
+        return connecting(config)
+
+    monkeypatch.setattr(engine, "connect", counted)
+    asked = request(source)
+    engine.place(asked, hosts, "run")
+    engine.place(asked, hosts, "run")
+    assert sorted(connected) == ["alpha", "beta"]
+    read, failing = engine.host_status, ["alpha"]
+
+    def alpha_fails_once(remote, *arguments):
+        if remote.alias in failing:
+            failing.remove(remote.alias)
+            raise CommandFailed("alpha: the agent replied no JSON: ''")
+        return read(remote, *arguments)
+
+    monkeypatch.setattr(engine, "host_status", alpha_fails_once)
+    connected.clear()
+    assert engine.place(asked, hosts, "run").remote.alias == "beta"  # alpha unreadable this round
+    engine.place(asked, hosts, "run")
+    assert connected == ["alpha"]
+    ready = Path(hosts.host("alpha").root) / "rig" / "ready.json"
+    ready.rename(ready.with_suffix(".away"))  # `mrig setup` found it no longer fit
+    connected.clear()
+    candidates, skipped, unreadable = engine._candidates(asked, (hosts.host("alpha"),), "run")
+    assert candidates == [] and unreadable == set() and "not set up" in skipped[0] and connected == []
+    ready.with_suffix(".away").rename(ready)
+    # A volume its runs write outside the rig root too full to run on (`agent.short_volumes`): its
+    # steps would refuse, so placement leaves it out, saying why.
+    short = [{"path": "/tmp", "free_bytes": 0}]
+    monkeypatch.setattr(engine, "host_status", lambda remote, *arguments: dict(read(remote, *arguments), short=short))
+    candidates, skipped, unreadable = engine._candidates(asked, (hosts.host("alpha"),), "run")
+    assert candidates == [] and unreadable == set() and skipped == [f"alpha: {agent.short_reason(short)}"]
+
+
+def test_a_reply_that_does_not_parse_is_the_agents_failure_and_never_ends_placing_again(monkeypatch):
+    for reply in ("", "Traceback (most recent call last):\n  KeyError: 'x'\n"):
+        with pytest.raises(CommandFailed):
+            _json_line(reply)
+    followed, rounds, notes = threading.Event(), [], []
+
+    def placing(*arguments):
+        rounds.append(arguments)
+        if len(rounds) == 1:  # every host's status failed so
+            raise CommandFailed("no cpu host among pool: alpha: the agent replied no JSON: ''")
+        if len(rounds) == 3:
+            followed.set()
+            return None
+        return types.SimpleNamespace(work=types.SimpleNamespace(sides=()))
+
+    def stop(queued=False):
+        raise CommandFailed("alpha: `stop` exited 1: the agent replied no JSON: ''")
+
+    monkeypatch.setattr(engine, "REPLACE_SECONDS", 0.0)
+    monkeypatch.setattr(engine, "replaced", placing)
+    queued = types.SimpleNamespace(remote=types.SimpleNamespace(windows=False, alias="alpha"), built=False,
+                                   queued=True, run_id="queued", host=types.SimpleNamespace(stop=stop),
+                                   note=notes.append, destination=None)
+    engine._replace_when(queued, None, None, followed)  # returns: neither failure ended it
+    assert len(rounds) == 3 and len(notes) == 1 and "stop to move it failed" in notes[0]
+
+
+def test_a_home_host_that_cannot_be_read_keeps_the_run_and_one_no_longer_fit_lets_it_go(rig, monkeypatch):
+    hosts, source, _ = rig
+    busy = _holding(connect(hosts.host("alpha")), "busy-alpha", "timed")
+    queued = _queued(hosts, "alpha", "mine")
+    try:
+        work = request(source).work("alpha")
+
+        def excluding_alpha(alias: str) -> engine.Work:
+            if alias == "alpha":
+                raise engine.Refused("alpha is out of use")
+            return work
+
+        refused = engine.Request("test", "p", 60.0, "cpu", excluding_alpha, host="pool")
+        assert engine.replaced(refused, hosts, "mine", "alpha").remote.alias == "beta"
+        read = engine.host_status
+
+        def alpha_unreadable(remote, *arguments):
+            if remote.alias == "alpha":
+                raise HostUnavailable("alpha: unreachable")
+            return read(remote, *arguments)
+
+        monkeypatch.setattr(engine, "host_status", alpha_unreadable)
+        assert engine.replaced(request(source), hosts, "mine", "alpha") is None
+    finally:
+        queued.run_lock.close()
+        busy.stop()
+
+
+def test_a_run_granted_its_build_or_on_windows_is_never_stopped_to_move(rig, monkeypatch):
+    hosts, source, _ = rig
+    remote = connect(hosts.host("alpha"))
+    built = _holding(remote, "built", "build", released=True)
+    holder = None
+    try:
+        deadline = time.monotonic() + 10
+        while any(e["run"] == "built" for e in host_status(remote)["entries"]):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        holder = _holding(remote, "holder", "build")
+        # One holds its build, the other holds nothing now: each was granted it, so its runner
+        # takes the stop to move as void and runs on.
+        assert holder.stop(queued=True)["stopped"] and built.stop(queued=True)["stopped"]
+        time.sleep(1.0)
+        assert run_state(remote, "holder") == run_state(remote, "built") == "running"
+        # A run the caller has seen granted its build, or on a Windows host, is not placed again at all.
+        monkeypatch.setattr(engine, "REPLACE_SECONDS", 0.0)
+        monkeypatch.setattr(engine, "replaced", lambda *args: pytest.fail("placed again"))
+        for windows, built_seen in ((False, True), (True, False)):
+            queued = types.SimpleNamespace(remote=types.SimpleNamespace(windows=windows, alias="alpha"),
+                                           built=built_seen, queued=True, run_id="queued")
+            engine._replace_when(queued, None, None, threading.Event())
+        building = engine.Run.__new__(engine.Run)
+        building.phase, building.built = "queue-build", False
+        assert building.queued
+        building.enter = engine.Run.enter.__get__(building)
+        building.phases, building.phase_started = [], time.monotonic()
+        building.state = types.SimpleNamespace(update=lambda **fields: None)
+        building.enter("build-source")
+        assert building.built and not building.queued
+    finally:
+        if holder is not None:
+            holder.stop()
+        built.stop()
+
+
+def _committed(source: sources.Source) -> sources.Source:
+    """`source` as the worktree: its directory committed, its identity read from it."""
+    for arguments in (("init", "-q"), ("add", "-A"), ("-c", "user.name=rig", "-c", "user.email=rig@example.invalid",
+                                                      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                                                      "commit", "-qm", "source")):
+        subprocess.run(["git", "-C", str(source.directory), *arguments], check=True, capture_output=True)
+    return dataclasses.replace(source, name=sources.WORKTREE, identity=identify(source.directory))
+
+
+def test_a_worktree_is_current_while_unedited_and_readable_and_a_fixed_source_always_is(rig):
+    _, source, tmp_path = rig
+    worktree = _committed(source)
+    assert worktree.current()
+    assert not dataclasses.replace(worktree, directory=tmp_path / "gone").current()  # cannot be read
+    (worktree.directory / "data.txt").write_text("edited\n")
+    assert not worktree.current()
+    assert source.current()  # fixed for the run, as a ref is
+
+
+@pytest.mark.parametrize("trouble", [None, "reply_lost", "fetch_fails", "edited", "edited_after_check"])
+def test_a_run_queued_behind_a_timed_run_goes_where_its_jobs_start_sooner(rig, monkeypatch, trouble):
+    """Whether it moved is its runner's end's to say: a stop whose reply is lost moves it too. A
+    run whose directory where it was could not be removed stays launched there, to be collected.
+    One whose worktree was edited while it queued stays: staged again, it would build the edit.
+    One whose worktree is edited once it was found unedited, as it is stopped to move, fails at
+    its stage there, which finds the edit."""
+    hosts, source, _ = rig
+    source = _committed(source)
+    monkeypatch.setattr(engine, "REPLACE_SECONDS", 0.3)
+    reply_lost = trouble == "reply_lost"
+    if trouble == "fetch_fails":
+        def fetched_refused(self, wait=False):
+            raise CommandFailed(f"{self.remote.alias}: `fetched` exited 1: run {self.run} is still running")
+
+        monkeypatch.setattr(HostRun, "fetched", fetched_refused)
+    if reply_lost:
+        stop, lost = HostRun.stop, []
+
+        def stop_reply_lost(self, queued=False):
+            reply = stop(self, queued)
+            if queued and not lost:
+                lost.append(reply)
+                raise HostUnavailable("the stop's reply was lost")
+            return reply
+
+        monkeypatch.setattr(HostRun, "stop", stop_reply_lost)
+    if trouble == "edited_after_check":
+        stop_to_move = HostRun.stop
+
+        def stop_then_edit(self, queued=False):
+            reply = stop_to_move(self, queued)
+            if queued:
+                (source.directory / "data.txt").write_text("edited after it was found unedited\n")
+            return reply
+
+        monkeypatch.setattr(HostRun, "stop", stop_then_edit)
+    busy = {alias: _holding(connect(hosts.host(alias)), f"busy-{alias}", "timed") for alias in ("alpha", "beta")}
+    lines = []
+    try:
+        job = engine.Step("job", (PY, "-c", "print('ok')"))
+        run_id = engine.new_run_id("test")
+
+        def free_the_other_host():  # once the run queues for a hold where it was placed
+            deadline = time.monotonic() + 60
+            while not any(r["run"] == run_id and r["phase"].startswith("queue-") for r in state.live_runs()):
+                assert time.monotonic() < deadline, "the run never queued"
+                time.sleep(0.1)
+            placed = next(alias for alias in busy if f"→ {alias} ·" in lines[0])
+            if trouble == "edited":
+                (source.directory / "data.txt").write_text("edited while it queued\n")
+            _ended(busy.pop("beta" if placed == "alpha" else "alpha"))
+            if trouble == "edited":
+                time.sleep(2.0)  # rounds of placing again, each finding the other host free
+                _ended(busy.pop(placed))
+
+        freeing = threading.Thread(target=free_the_other_host)
+        freeing.start()
+        if trouble == "fetch_fails":
+            with pytest.raises(CommandFailed):
+                engine.execute(request(source, jobs=[("job", job)]), run_id, hosts=hosts, announce=lines.append)
+            freeing.join()
+            placed = next(alias for alias in ("alpha", "beta") if f"→ {alias} ·" in lines[0])
+            assert state.Launched.read(run_id)["host"] == placed
+            return
+        if trouble == "edited_after_check":
+            with pytest.raises(engine.RunFailed) as failed:
+                engine.execute(request(source, jobs=[("job", job)]), run_id, hosts=hosts, announce=lines.append)
+            freeing.join()
+            placed = next(alias for alias in ("alpha", "beta") if f"→ {alias} ·" in lines[0])
+            assert failed.value.phase == "stage" and "source changed while it was staged" in failed.value.detail
+            assert failed.value.outcome.host != placed and failed.value.outcome.codes == {}
+            assert any("its jobs start sooner there" in line for line in lines)
+            return
+        outcome = engine.execute(request(source, jobs=[("job", job)]), run_id, hosts=hosts, announce=lines.append)
+        freeing.join()
+        placed = next(alias for alias in ("alpha", "beta") if f"→ {alias} ·" in lines[0])
+        if trouble == "edited":
+            assert outcome.host == placed and outcome.codes == {"job": 0}
+            assert not any("its jobs start sooner there" in line for line in lines)
+            assert "not moved: its worktree has changed" in (outcome.results / "logs" / "caller.log").read_text()
+            return
+        assert outcome.host != placed and outcome.codes == {"job": 0}
+        assert any("its jobs start sooner there" in line for line in lines)
+        assert not reply_lost or lost == [{"stopped": True}]
+        assert not (Path(hosts.host(placed).root) / "runs" / run_id).exists()  # nothing of it is left behind
+    finally:
+        for holder in busy.values():
+            holder.stop()
 
 
 def test_a_lost_connection_loses_nothing_of_the_run(rig, monkeypatch):
@@ -777,10 +1186,11 @@ def test_a_failed_answer_is_reported_and_the_run_stays_owed(rig, monkeypatch, ca
     assert not (tmp_path / "alpha" / "runs" / run_id).exists() and state.Launched.gone() == []
 
 
-def _holding(remote, run: str, kind: str) -> HostRun:
-    """Another run's runner holding `kind` until stopped."""
+def _holding(remote, run: str, kind: str, released: bool = False) -> HostRun:
+    """Another run's runner holding `kind` until stopped, or, `released`, holding it and then
+    releasing it."""
     plan = {"info": {"who": "other", "purpose": "p", "estimate": 3600},
-            "ops": [{"op": "hold", "kind": kind},
+            "ops": [{"op": "hold", "kind": kind}, *([{"op": "release", "kind": kind}] * released),
                     {"op": "run", "argv": [PY, "-c", "import time; time.sleep(3600)"], "cwd": remote.root, "env": {}}]}
     with HostRun.staging(remote, run) as start:
         host = start(plan)
@@ -803,7 +1213,7 @@ def test_a_step_is_skipped_where_its_path_exists(rig):
 
 def test_headers_are_exported_once_for_each_catalog_a_host_runs(rig):
     """A run acquiring headers builds the catalog tool and exports only where the host has no
-    export of its catalog, which its lock and pinned artifacts key; one acquiring weights always
+    export of its catalog, which its models, lock and pinned artifacts key; one acquiring weights always
     builds the tool."""
     hosts, source, _ = rig
     for path in engine.CATALOG_INPUTS:
@@ -823,8 +1233,11 @@ def test_headers_are_exported_once_for_each_catalog_a_host_runs(rig):
     assert build["unless"] == export["unless"] == exported
     (weights,) = [op for op in ops(engine.Weights("m:v")) if op["argv"][:2] == ["cargo", "build"]]
     assert "unless" not in weights
-    (source.directory / engine.CATALOG_INPUTS[0]).write_text("another catalog")
-    assert engine.catalog_key(source) != key
+    for path in engine.CATALOG_INPUTS:  # each file keys it: a model added without moving the lock exports its own headers
+        (source.directory / path).write_text("another catalog")
+        assert engine.catalog_key(source) != key
+        (source.directory / path).write_text("one catalog")
+        assert engine.catalog_key(source) == key
 
 
 def test_a_failed_build_names_its_phase_and_keeps_its_log(rig):
@@ -1029,3 +1442,256 @@ def test_a_stopped_caller_hung_past_its_stop_is_ended_and_its_runner_stopped(rig
     assert cli._stop(argparse.Namespace(run="bbbbbb")) == 0
     assert not state.alive(follower.pid)  # `alive` reaps it, so its own wait reads no signal
     assert stopped == ["20261105T000000Z-step-bbbbbb"]
+
+
+def test_stopping_a_run_on_an_unreachable_host_marks_it_host_lost_and_clears_active_runs(rig, monkeypatch):
+    """When a running job's host becomes unreachable and the caller is stopped (SIGTERM / mrig stop),
+    the caller does not retry forever: it aborts following, marks the run terminal `host_lost`,
+    writes rig.json, and removes both RunState and Launched so `mrig runs` drops it."""
+    hosts, source, tmp_path = rig
+    monkeypatch.setattr(engine, "BACKOFF_FIRST", 30.0)
+    run_id = engine.new_run_id("test")
+    down = link_down(tmp_path)
+    job = engine.Step("job", (PY, "-c", "import time; print('started', flush=True); time.sleep(60)"))
+
+    def trigger_dead_host_stop():
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            live = state.run_state(run_id)
+            if live is not None and live["phase"] == "job-job":
+                break
+            time.sleep(0.1)
+        else:
+            return
+        down.touch()
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    stopper = threading.Thread(target=trigger_dead_host_stop, daemon=True)
+    stopper.start()
+    started = time.monotonic()
+    with pytest.raises(engine.RunFailed) as failed:
+        engine.execute(request(source, jobs=[("job", job)], host="alpha"), run_id, hosts=hosts,
+                       announce=lambda line: None)
+    stopper.join(5)
+    assert time.monotonic() - started < 20, "stop on an unreachable host must not wait out backoff"
+    assert "unreachable" in failed.value.detail
+    rig_record = json.loads((store.results() / run_id / "rig.json").read_text())
+    assert engine.is_host_lost(rig_record)
+    assert rig_record["failed"]["state"] == engine.HOST_LOST
+    assert "unreachable" in rig_record["failed"]["detail"]
+    assert state.live_runs() == []
+    assert state.Launched.gone() == []
+
+
+def test_stop_on_unreachable_or_removed_host_marks_terminal_host_lost(rig, monkeypatch, capsys):
+    """`mrig stop` against an unreachable or config-removed host resolves the run locally to
+    terminal `host_lost`, removes it from `mrig runs` and `Launched`, and reports clearly.
+    A caller already stuck in `stopping` is killed and resolved rather than treated as done."""
+    hosts, _, tmp_path = rig
+    monkeypatch.setattr(cli.Hosts, "load", classmethod(lambda cls: hosts))
+    monkeypatch.setattr(cli, "STOP_SECONDS", 1.0)
+
+    # Case 1: Caller gone, host removed from config / unreachable (SSH 255).
+    run_a = "20261121T205825Z-test-af9e32"
+    results_a = store.results() / run_a
+    state.Launched(run_a, "rtx5090-bench", ["agent"], results_a, ("test",)).write()
+    link_down(tmp_path).touch()
+    assert cli._stop(argparse.Namespace(run=run_a)) == 0
+    out_a = capsys.readouterr().out
+    assert "unreachable" in out_a and engine.HOST_LOST in out_a
+    record_a = json.loads((results_a / "rig.json").read_text())
+    assert engine.is_host_lost(record_a)
+    assert (results_a / engine.CODE).read_text() == "1"
+    assert state.live_runs() == [] and state.Launched.gone() == []
+
+    # Case 2: Caller hung with a pre-existing `stopping` flag on an unreachable host.
+    follower = _follower(ignores_stop=True)
+    run_b = "20261121T205828Z-test-cdefb2"
+    results_b = store.results() / run_b
+    record_state = state.RunState(run_b, {"host": "rtx3090-bench", "results": str(results_b), "stopping": time.time()})
+    record_state.value["pid"] = follower.pid
+    record_state.write()
+    state.Launched(run_b, "rtx3090-bench", ["agent"], results_b, ("test",)).write()
+    assert cli._stop(argparse.Namespace(run=run_b)) == 0
+    assert not state.alive(follower.pid)
+    out_b = capsys.readouterr().out
+    assert "unreachable" in out_b and engine.HOST_LOST in out_b
+    assert engine.is_host_lost(json.loads((results_b / "rig.json").read_text()))
+    assert state.live_runs() == [] and state.Launched.gone() == []
+
+
+def test_host_lost_run_never_reappears_in_live_runs(rig):
+    """Once a run's rig.json records terminal `host_lost`, `state.live_runs()` never lists it
+    again even if a stale RunState file for a live PID remains."""
+    run_id = "20261121T205829Z-test-dead01"
+    results_dir = store.results() / run_id
+    state.RunState(run_id, {"host": "rtx5090-bench", "results": str(results_dir), "started": time.time(),
+                            "phase": "job-test", "estimate": 360.0})
+    assert [r["run"] for r in state.live_runs()] == [run_id]
+    engine.mark_host_lost(run_id, "rtx5090-bench", results_dir, "Connection refused")
+    # Even if a stale RunState is written back with a live PID, live_runs() drops it.
+    state.RunState(run_id, {"host": "rtx5090-bench", "results": str(results_dir), "started": time.time(),
+                            "phase": "job-test", "estimate": 360.0})
+    assert state.live_runs() == []
+    assert not (state.RUNS / f"{run_id}.json").exists()
+
+
+def test_stopping_a_run_on_a_reachable_host_stops_remotely(rig):
+    """Stopping a run on a reachable host still delivers the stop remotely and fetches its end
+    without marking it `host_lost`."""
+    hosts, source, _ = rig
+    run_id = engine.new_run_id("test")
+    job = engine.Step("job", (PY, "-c", "import time; print('running', flush=True); time.sleep(60)"))
+
+    def trigger_stop():
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            live = state.run_state(run_id)
+            if live is not None and live["phase"] == "job-job":
+                break
+            time.sleep(0.1)
+        else:
+            return
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    stopper = threading.Thread(target=trigger_stop, daemon=True)
+    stopper.start()
+    with pytest.raises(engine.RunFailed) as failed:
+        engine.execute(request(source, jobs=[("job", job)], host="alpha"), run_id, hosts=hosts,
+                       announce=lambda line: None)
+    stopper.join(5)
+    engine.complete(run_id, hosts)
+    rig_record = json.loads((store.results() / run_id / "rig.json").read_text())
+    assert not engine.is_host_lost(rig_record)
+    assert "stopped" in failed.value.detail.lower()
+    assert state.live_runs() == [] and state.Launched.gone() == []
+
+
+def test_served_asks_a_tool_conversation_whole(tmp_path):
+    """A tools session's calls keep their ids and its tools are offered, so the service accepts it,
+    at the history the harness sized it to, its answer held to its canonical answer's tokens."""
+    import json
+    from magnitude_fixtures import Source, TemplateFile
+    from magnitude_rig.host.served import prompts, request_body
+    tool = {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+    session = {"key": "tools", "tools": [tool], "messages": [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "q", "tools": [tool]},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c0", "content": "{}"},
+        {"role": "user", "content": "again"},
+        {"role": "assistant", "content": "x", "scored": True},
+    ], "generation": {"prefix": 5, "max_tokens": 9, "expected": {}}, "keep_head": 1}
+    template = tmp_path / "template.json"
+    template.write_bytes(TemplateFile(template="tools:1k", context=1024, source=Source(name="s", digest="0" * 64),
+                                      sessions=[session, session]).encode())
+    rendered = tmp_path / "rendered.jsonl"
+    rendered.write_text("".join(json.dumps({"lane": lane, "history": history, "scored_spans": [[90, 100]]}) + "\n"
+                                for lane, history in ((0, 1), (1, 0))))
+    prompts(template, rendered, tmp_path / "prompts.json")
+    whole, short = json.loads((tmp_path / "prompts.json").read_text())
+    body = request_body(whole)
+    messages = body["messages"]
+    assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "user"]
+    assert messages[3]["tool_call_id"] == "c0" and messages[2]["tool_calls"][0]["id"] == "c0"
+    assert all("tools" not in m and "scored" not in m for m in messages)
+    assert body["tools"] == [tool] and whole["answer_tokens"] == 10
+    # Sized without its history unit, the conversation keeps its head and its probe.
+    assert [m["content"] for m in request_body(short)["messages"]] == ["s", "again"] and short["lane"] == 1
+
+
+def test_placement_prefers_idle_warm_and_closest_ancestor_over_cold(monkeypatch):
+    """Placement prefers a capable idle host whose checkout already built the requested source
+    (exact tree > closest ancestor commit > any warm build) over a cold idle host even before
+    incremental build timings exist, and falls back to earliest `_start` when none is warm."""
+    from types import SimpleNamespace
+    from magnitude_rig import engine, sources
+    from magnitude_rig.connection import Remote
+
+    def make_candidate(alias: str, checkout: dict | None, slowest: float, busy: bool = False):
+        remote = Remote(alias, True, False, "Linux", "x86_64", "python3", "/r", "/m", "/p.zip", {}, ("cuda",), True)
+        status = {
+            "entries": [{"kind": "device"}] if busy else [],
+            "building": [],
+            "device_lock_held_elsewhere": None,
+            "waits": {"build": 0.0, "device": 300.0 if busy else 0.0},
+            "checkouts": [checkout],
+            "slowest": slowest,
+        }
+        side = SimpleNamespace(source=SimpleNamespace(identity=SimpleNamespace(commit="head", dirty_digest=None)))
+        work = SimpleNamespace(device="device", sides=(side,))
+        return engine.Candidate(remote, status, work, {}, 0.0, (slowest,))
+
+    monkeypatch.setattr(sources, "distance", lambda commit, anc: {"near": 1, "far": 50}.get(anc))
+
+    def rank(candidates):
+        monkeypatch.setattr(engine, "_candidates", lambda req, names, rid: (list(candidates), [], set()))
+        hosts = SimpleNamespace(known=lambda: tuple(c.remote.alias for c in candidates), host=lambda a: a)
+        req = SimpleNamespace(host=None, backend="cuda")
+        return [c.remote.alias for c in engine._ranked(req, hosts, "run-1")[0]]
+
+    cold_fast = make_candidate("cold-fast", None, slowest=60.0)
+    warm_other = make_candidate("warm-other", {"shared": False, "built": True, "same_tree": False, "commit": "other"}, slowest=600.0)
+    warm_far = make_candidate("warm-far", {"shared": False, "built": True, "same_tree": False, "commit": "far"}, slowest=600.0)
+    warm_near = make_candidate("warm-near", {"shared": False, "built": True, "same_tree": False, "commit": "near"}, slowest=600.0)
+    warm_exact = make_candidate("warm-exact", {"shared": False, "built": True, "same_tree": True, "commit": "head"}, slowest=600.0)
+    assert rank([cold_fast, warm_other, warm_far, warm_near, warm_exact]) == [
+        "warm-exact", "warm-near", "warm-far", "warm-other", "cold-fast",
+    ]
+
+    # When no capable idle host is warm, earliest expected `_start` governs (breaking exact
+    # `_start` ties by warmth).
+    cold_slow = make_candidate("cold-slow", None, slowest=300.0)
+    busy_warm = make_candidate("busy-warm", {"shared": False, "built": True, "same_tree": True, "commit": "head"}, slowest=10.0, busy=True)
+    assert rank([cold_slow, busy_warm, cold_fast]) == ["cold-fast", "busy-warm", "cold-slow"]
+
+
+def test_hf_hub_cache_uses_host_models_hub(rig):
+    """`mrig` unifies `HF_HUB_CACHE` with `<models>/hub` (`~/.magnitude/models/hub` by default)
+    instead of a separate cache under `<root>/cache/huggingface/hub`."""
+    hosts, source, _ = rig
+    remote = connect(hosts.host("alpha"))
+    assert (Path(remote.models) / "hub").is_dir()
+    plan = engine.Plan(request(source), engine.Work((engine.Side("source", source, ()),)), remote, "run-hub", {}, (0.0,))
+    env = plan.environment(engine.Step("s", ()), plan.tokens(plan.work.sides[0], None))
+    assert env["HF_HUB_CACHE"] == f"{remote.models}/hub"
+
+
+def test_caller_liveness_pipe_stops_child_on_eof_and_allows_detach(monkeypatch):
+    """Closing the liveness pipe without `_DETACH` signals SIGTERM to the child; calling
+    `results.detach(pid)` writes `_DETACH` so the child stays alive (for `mrig wait`/`stop`)."""
+    signalled = []
+    monkeypatch.setattr(results.os, "kill", lambda pid, sig: signalled.append((pid, sig)))
+
+    r1, w1 = os.pipe()
+    os.close(w1)  # unexpected caller death: EOF without _DETACH
+    results._watch_caller(r1)
+    assert signalled == [(os.getpid(), signal.SIGTERM)]
+
+    signalled.clear()
+    r2, w2 = os.pipe()
+    results._CALLER_WRITERS[999999] = w2
+    results.detach(999999)
+    results._watch_caller(r2)
+    assert signalled == []
+
+
+def test_runs_lists_orphans_and_stop_orphans_reaps_them(rig, monkeypatch, capsys):
+    """`mrig runs` surfaces launched runs whose local caller died, and `mrig stop --orphans`
+    stops their remote runners."""
+    hosts, _, _ = rig
+    run_id = "20261124T000000Z-bench-orphan"
+    state.Launched(run_id, "alpha", ["agent"], store.results() / run_id, ("bench",)).write()
+    assert cli._runs(argparse.Namespace()) == 0
+    out = capsys.readouterr().out
+    assert run_id in out and "orphaned" in out
+
+    stopped = []
+    monkeypatch.setattr(cli.Hosts, "load", classmethod(lambda cls: hosts))
+    monkeypatch.setattr(cli, "connect", lambda host: host)
+    monkeypatch.setattr(cli, "HostRun", lambda remote, run, agent: types.SimpleNamespace(
+        stop=lambda: stopped.append(run) or {"stopped": True}
+    ))
+    assert cli._stop(argparse.Namespace(run=None, orphans=True)) == 0
+    assert stopped == [run_id]
+    assert "stopping" in capsys.readouterr().out

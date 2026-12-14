@@ -3,8 +3,16 @@ import { createRequire } from "node:module"
 
 export const MacFileIdentity = Schema.String.pipe(Schema.pattern(/^\d{1,20}:\d{1,20}$/), Schema.brand("MacFileIdentity"))
 export type MacFileIdentity = typeof MacFileIdentity.Type
-export class MacUpdateFilesystemFailed extends Schema.TaggedError<MacUpdateFilesystemFailed>()("MacUpdateFilesystemFailed", {}) {
-  override get message() { return "Magnitude couldn't access its update files." }
+export const MAC_UPDATE_PERMISSION_DENIED_CODE = "MAC_UPDATE_PERMISSION_DENIED"
+export const MAC_UPDATE_PERMISSION_DENIED_MESSAGE =
+  "Permission to replace Magnitude.app was denied by macOS App Management. Open Magnitude Desktop to install the update, or grant your terminal App Management permission in System Settings → Privacy & Security → App Management."
+
+export class MacUpdateFilesystemFailed extends Schema.TaggedError<MacUpdateFilesystemFailed>()("MacUpdateFilesystemFailed", {
+  permissionDenied: Schema.optional(Schema.Boolean),
+}) {
+  override get message() {
+    return this.permissionDenied ? MAC_UPDATE_PERMISSION_DENIED_MESSAGE : "Magnitude couldn't access its update files."
+  }
 }
 const handle = Symbol("MacUpdateDirectory")
 export interface MacUpdateDirectory {
@@ -45,7 +53,12 @@ interface Bindings {
   readonly publishMacUpdateDirectory: (installed: object, installedName: string,
     staging: object, stagedName: string, replacement: string) => void
 }
-const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: () => new MacUpdateFilesystemFailed() })
+const isPermissionDeniedError = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && (error as { readonly code?: unknown }).code === MAC_UPDATE_PERMISSION_DENIED_CODE
+const attempt = <A>(run: () => A) => Effect.try({
+  try: run,
+  catch: error => isPermissionDeniedError(error) ? new MacUpdateFilesystemFailed({ permissionDenied: true }) : new MacUpdateFilesystemFailed(),
+})
 
 /** Installer-process primitives; callers retain exclusion and reconcile identities after any exchange error. */
 export const nativeMacUpdateFilesystem = (addonPath: string) => Layer.effect(MacUpdateFilesystem, Effect.gen(function* () {

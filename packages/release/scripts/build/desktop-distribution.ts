@@ -19,7 +19,7 @@ export const resolveDesktopDistribution = (host: HostId) => Effect.gen(function*
     ? yield* appleSigning.pipe(Effect.map((signing) =>
       signing.mode === "developer-id" ? Option.some(signing.team) : Option.none<AppleTeamId>()))
     : Option.none<AppleTeamId>()
-  const windowsPublisher = host === "windows-x64-msvc"
+  const windowsPublisher = host.startsWith("windows-")
     ? yield* windowsSigning.pipe(Effect.map((signing) =>
       signing.mode === "artifact-signing" ? Option.some(signing.publisher) : Option.none<WindowsPublisher>()))
     : Option.none<WindowsPublisher>()
@@ -33,5 +33,6 @@ export const desktopBuildEnvironment = (host: HostId) => resolveDesktopDistribut
   Effect.map((encoded): Readonly<Record<string, string | undefined>> => ({
     ...process.env,
     [DESKTOP_DISTRIBUTION_VARIABLE]: encoded,
+    MAGNITUDE_NATIVE_ARCH: host.includes("arm64") ? "arm64" : "x64",
   })),
 )

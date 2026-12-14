@@ -3,6 +3,8 @@
 //! engine's pairing, and text-only input. A family crate keeps only what
 //! varies between families: which keys and tensors mean what.
 
+pub mod binders;
+pub mod dialect;
 mod error;
 #[cfg(feature = "catalog-headers")]
 pub mod headers;
@@ -14,6 +16,7 @@ mod tensors;
 
 pub use error::{CompanionForm, HeaderError};
 pub use inputs::TextInput;
-pub use metadata::{Metadata, architecture_keys};
-pub use projector::{ProjectorIdentityError, projector_type};
-pub use tensors::Tensors;
+pub(crate) use metadata::OperandRecipes;
+pub use metadata::{Metadata, architecture_keys, array_elements};
+pub use projector::{ProjectorIdentityError, ProjectorMetadata, projector_type};
+pub use tensors::{Tensors, is_companion_scale};

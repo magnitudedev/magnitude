@@ -4,7 +4,7 @@ use crate::{Metal, MetalBuffer, MetalDevice, MetalLaunchMode, Pipeline};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLSize,
+    MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLSize,
 };
 use seismic_compiler::errors::ExecutionError;
 use seismic_compiler::executable::{
@@ -12,10 +12,9 @@ use seismic_compiler::executable::{
     ExecutableAllocationId, ExecutableCommand, ExecutableKernelId, ExecutionEnvironment,
     KernelAbiBindings, NativeExecution, NativeExecutor, NativeSubmission, RuntimeBuffer,
 };
-use seismic_ir::physical_target::KernelAbiAllocationRole;
+use seismic_ir::physical_target::{KernelAbiAllocationRole, KernelWordValues, LocalWordValues};
 use seismic_ir::schedule::{AnyScalarSlot, FillValue};
 use seismic_ir::storage::LaunchLocalKind;
-use seismic_lang::expr::SymbolValue;
 
 pub struct MetalExecutor {
     device: MetalDevice,
@@ -49,6 +48,7 @@ pub struct MetalSubmission {
 }
 
 pub struct MetalExecution {
+    device: MetalDevice,
     pending: Vec<PendingCommand>,
 }
 
@@ -157,22 +157,41 @@ impl NativeSubmission<Metal> for MetalSubmission {
         self.synchronize()
     }
 
-    fn submit(self) -> Self::Execution {
+    fn submit(mut self) -> Self::Execution {
         MetalExecution {
-            pending: self.pending,
+            device: self.device.clone(),
+            pending: std::mem::take(&mut self.pending),
         }
+    }
+}
+
+impl Drop for MetalSubmission {
+    /// Complete any committed commands still in flight if the submission drops
+    /// without being submitted (e.g. error return or unwind), so caller storage
+    /// is never freed while the GPU still reads it.
+    fn drop(&mut self) {
+        let _ = complete_pending(&self.device, &mut self.pending);
     }
 }
 
 impl NativeExecution for MetalExecution {
     fn complete(&mut self) -> Result<(), ExecutionError> {
-        complete_pending(&mut self.pending)
+        complete_pending(&self.device, &mut self.pending)
+    }
+}
+
+impl Drop for MetalExecution {
+    /// Complete any committed commands still in flight if the execution drops
+    /// before `complete()` runs, so caller storage is never freed while the
+    /// GPU still reads it.
+    fn drop(&mut self) {
+        let _ = complete_pending(&self.device, &mut self.pending);
     }
 }
 
 impl MetalSubmission {
     fn synchronize(&mut self) -> Result<(), ExecutionError> {
-        complete_pending(&mut self.pending)
+        complete_pending(&self.device, &mut self.pending)
     }
 
     fn write_words(
@@ -204,7 +223,7 @@ impl MetalSubmission {
             self.pending
                 .iter()
                 .filter(|pending| pending.words.overlaps(&words)),
-            |pending| complete_command(&pending.command),
+            |pending| complete_command(&self.device, &pending.command),
         );
         // Preserve every owner if a native wait panics, and preserve unrelated
         // issued work on an ordinary completion error.
@@ -212,7 +231,7 @@ impl MetalSubmission {
             .retain(|pending| !pending.words.overlaps(&words));
         completed?;
         // The schedule plans the word table as this submission's own input.
-        unsafe { words.buffer.write_device_bytes(words.bytes.start, &bytes) };
+        unsafe { words.buffer.write_device_bytes(words.bytes.start, &bytes) }?;
         Ok(words)
     }
 
@@ -255,46 +274,46 @@ impl MetalSubmission {
         if grid.contains(&0) || workgroup.contains(&0) {
             return Ok(());
         }
-        let mut words = vec![0u64; kernel.words.total as usize];
-        let mut resolved = Vec::with_capacity(bindings.len());
-        for (position, binding) in bindings.iter().enumerate() {
-            let view = env.resolve_view(binding)?;
-            let layout = kernel.words.bindings[position];
-            words[layout.first as usize..layout.first as usize + layout.rank as usize]
-                .copy_from_slice(&view.extents);
-            words[layout.first as usize + layout.rank as usize
-                ..layout.first as usize + 2 * layout.rank as usize]
-                .copy_from_slice(&view.strides);
-            resolved.push((view.buffer.clone(), view.byte_offset));
+        let mut resolved_views = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            resolved_views.push(env.resolve_view(binding)?);
         }
-        for (index, value) in nat_args.iter().enumerate() {
-            words[kernel.words.nat_first as usize + index] = env.nat(value);
-        }
-        for (index, symbol) in scalar_args.iter().copied().enumerate() {
-            words[kernel.words.scalar_first as usize + index] = encode_symbol(env.symbol(symbol))?;
-        }
+        let resolved = resolved_views
+            .iter()
+            .map(|view| (view.buffer.clone(), view.byte_offset))
+            .collect::<Vec<_>>();
         let total_values = [
             env.nat(&totals.workgroup_bytes),
             env.nat(&totals.participant_bytes),
             env.nat(&totals.register_bytes),
         ];
-        for (position, local) in locals.iter().enumerate() {
-            let layout = kernel.words.locals[position];
-            let offset = env.nat(&local.byte_offset);
-            words[layout.first as usize] = offset;
-            for (axis, value) in local.extents.iter().enumerate() {
-                words[layout.first as usize + 1 + axis] = env.nat(value);
-            }
-            for (axis, value) in local.strides.iter().enumerate() {
-                words[layout.first as usize + 1 + layout.rank as usize + axis] = env.nat(value);
-            }
-        }
-        words[kernel.words.grid_first as usize..kernel.words.grid_first as usize + 3]
-            .copy_from_slice(&grid);
-        words[kernel.words.workgroup_first as usize..kernel.words.workgroup_first as usize + 3]
-            .copy_from_slice(&workgroup);
-        words[kernel.words.local_total_first as usize..kernel.words.local_total_first as usize + 3]
-            .copy_from_slice(&total_values);
+        let env_ref = &*env;
+        let words = kernel
+            .words
+            .populate(KernelWordValues {
+                nat_args: nat_args.iter().map(|value| env_ref.nat(value)),
+                scalar_args: scalar_args
+                    .iter()
+                    .copied()
+                    .map(|symbol| env_ref.symbol(symbol)),
+                bindings: resolved_views
+                    .iter()
+                    .map(|view| (view.extents.as_slice(), view.strides.as_slice())),
+                locals: locals.iter().map(|local| LocalWordValues {
+                    byte_offset: env_ref.nat(&local.byte_offset),
+                    extents: local.extents.iter().map(move |value| env_ref.nat(value)),
+                    strides: local.strides.iter().map(move |value| env_ref.nat(value)),
+                }),
+                addressable_resources: std::iter::empty(),
+                grid,
+                workgroup,
+                local_totals: total_values,
+            })
+            .map_err(|error| {
+                ExecutionError::ConstructionContradiction(format!(
+                    "native scalar ABI quantity does not fit its planned word: {error:?}"
+                ))
+            })?;
         let word_table = self.write_words(
             abi_buffer(abi, KernelAbiAllocationRole::WordTable, env),
             &words,
@@ -304,15 +323,21 @@ impl MetalSubmission {
         let result_base_offset = results.base_offset;
         let participant = scratch_buffer(scratch.allocation(LaunchLocalKind::Participant), env);
         let registers = scratch_buffer(scratch.allocation(LaunchLocalKind::Register), env);
+        let threadgroup_bytes =
+            crate::checked_threadgroup_memory_bytes(total_values[0]).ok_or_else(|| {
+                ExecutionError::SubmissionFailed(
+                    "Metal threadgroup memory length overflowed".into(),
+                )
+            })?;
 
         let command = crate::pooled(|| {
-            let command = self.device.queue().commandBuffer().ok_or_else(|| {
+            let command = self.device.command_buffer().ok_or_else(|| {
                 ExecutionError::SubmissionFailed("Metal could not create a command buffer".into())
             })?;
-            let encoder = command.computeCommandEncoder().ok_or_else(|| {
+            let encoder = self.device.compute_encoder(&command, crate::device::EncoderKind::Serial).ok_or_else(|| {
                 ExecutionError::SubmissionFailed("Metal could not create a compute encoder".into())
             })?;
-            encoder.setComputePipelineState(&kernel.state);
+            encoder.setComputePipelineState(&kernel.pipeline().state);
             for (index, (buffer, offset)) in resolved.iter().enumerate() {
                 unsafe {
                     encoder.setBuffer_offset_atIndex(Some(&buffer.raw()), *offset as usize, index)
@@ -332,7 +357,7 @@ impl MetalSubmission {
                 );
                 set_optional_buffer(&encoder, participant, first_aux + 2);
                 set_optional_buffer(&encoder, registers, first_aux + 3);
-                encoder.setThreadgroupMemoryLength_atIndex(total_values[0] as usize, 0);
+                crate::set_threadgroup_memory_length(&encoder, threadgroup_bytes, 0);
             }
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 MTLSize {
@@ -378,8 +403,7 @@ impl MetalSubmission {
         self.device
             .read(source.buffer, source.byte_offset, &mut data)?;
         // The schedule plans the destination as written by this command.
-        unsafe { destination.buffer.write_device_bytes(destination.byte_offset, &data) };
-        Ok(())
+        unsafe { destination.buffer.write_device_bytes(destination.byte_offset, &data) }
     }
     fn fill(
         &self,
@@ -395,8 +419,7 @@ impl MetalSubmission {
             *byte = pattern[index % pattern.len()];
         }
         // The schedule plans the destination as written by this command.
-        unsafe { destination.buffer.write_device_bytes(destination.byte_offset, &data) };
-        Ok(())
+        unsafe { destination.buffer.write_device_bytes(destination.byte_offset, &data) }
     }
     fn scalar_read(
         &self,
@@ -421,21 +444,29 @@ impl MetalSubmission {
     }
 }
 
-fn complete_command(command: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), ExecutionError> {
+fn complete_command(
+    device: &MetalDevice,
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<(), ExecutionError> {
     crate::pooled(|| {
         command.waitUntilCompleted();
         if let Some(error) = command.error() {
-            Err(ExecutionError::SynchronizationFailed(
-                error.localizedDescription().to_string(),
-            ))
+            Err(device
+                .handle()
+                .command_buffer_error(&error, ExecutionError::SynchronizationFailed))
         } else {
             Ok(())
         }
     })
 }
 
-fn complete_pending(pending: &mut Vec<PendingCommand>) -> Result<(), ExecutionError> {
-    let completed = complete_all(pending.iter(), |pending| complete_command(&pending.command));
+fn complete_pending(
+    device: &MetalDevice,
+    pending: &mut Vec<PendingCommand>,
+) -> Result<(), ExecutionError> {
+    let completed = complete_all(pending.iter(), |pending| {
+        complete_command(device, &pending.command)
+    });
     // Keep every command-buffer owner in `pending` until every wait returns.
     // If a foreign call panics, the runtime leaks the still-populated
     // execution owner and therefore cannot release in-flight ownership.
@@ -499,8 +530,8 @@ mod completion_tests {
         words: [u64; 2],
     ) {
         let words = submission.write_words(table, &words).unwrap();
-        let command = submission.device.queue().commandBuffer().unwrap();
-        let encoder = command.computeCommandEncoder().unwrap();
+        let command = submission.device.command_buffer().unwrap();
+        let encoder = submission.device.compute_encoder(&command, crate::device::EncoderKind::Serial).unwrap();
         encoder.setComputePipelineState(pipeline);
         unsafe {
             encoder.setBuffer_offset_atIndex(
@@ -533,11 +564,11 @@ mod completion_tests {
     fn repeated_launches_preserve_each_word_table_version_until_its_native_read() {
         let device = metal_device();
         let pipeline = capture_pipeline(&device);
-        let output = device.allocate_bytes(64 * 8).unwrap();
+        let output = device.allocate_bytes(64 * 8, &crate::test_support::entry()).unwrap();
         device.write(&output, 0, &vec![0xff; 64 * 8]).unwrap();
         let table = RuntimeBuffer {
             tensor: None,
-            buffer: MetalBuffer::clone(&device.allocate_bytes(32).unwrap()),
+            buffer: MetalBuffer::clone(&device.allocate_bytes(32, &crate::test_support::entry()).unwrap()),
             base_offset: 8,
             accessible_bytes: 16,
         };
@@ -571,9 +602,9 @@ mod completion_tests {
     fn host_word_write_completes_overlapping_ranges_and_retains_independent_readers() {
         let device = metal_device();
         let pipeline = capture_pipeline(&device);
-        let output = device.allocate_bytes(3 * 8).unwrap();
-        let shared = device.allocate_bytes(32).unwrap();
-        let separate = device.allocate_bytes(16).unwrap();
+        let output = device.allocate_bytes(3 * 8, &crate::test_support::entry()).unwrap();
+        let shared = device.allocate_bytes(32, &crate::test_support::entry()).unwrap();
+        let separate = device.allocate_bytes(16, &crate::test_support::entry()).unwrap();
         let mut submission = MetalExecutor::new(device.clone())
             .begin_submission()
             .unwrap();
@@ -634,6 +665,40 @@ mod completion_tests {
         assert_eq!(completed, vec![0, 1, 2, 3]);
         assert_eq!(error, ExecutionError::SynchronizationFailed("first".into()));
     }
+
+    #[test]
+    fn dropping_submission_or_execution_completes_pending_commands() {
+        let device = metal_device();
+        let pipeline = capture_pipeline(&device);
+        let output = device.allocate_bytes(2 * 8, &crate::test_support::entry()).unwrap();
+        let table = RuntimeBuffer {
+            tensor: None,
+            buffer: MetalBuffer::clone(&device.allocate_bytes(32, &crate::test_support::entry()).unwrap()),
+            base_offset: 0,
+            accessible_bytes: 16,
+        };
+
+        // Dropping MetalSubmission without submit() waits for its pending work.
+        {
+            let mut submission = MetalExecutor::new(device.clone())
+                .begin_submission()
+                .unwrap();
+            capture_words(&mut submission, &pipeline, &table, &output, [0, 42]);
+            assert_eq!(submission.pending.len(), 1);
+        }
+        assert_eq!(captured_words(&device, &output)[0], 42);
+
+        // Dropping MetalExecution without complete() waits for its pending work.
+        {
+            let mut submission = MetalExecutor::new(device.clone())
+                .begin_submission()
+                .unwrap();
+            capture_words(&mut submission, &pipeline, &table, &output, [1, 99]);
+            let execution = submission.submit();
+            assert_eq!(execution.pending.len(), 1);
+        }
+        assert_eq!(captured_words(&device, &output)[1], 99);
+    }
 }
 
 unsafe fn set_optional_buffer(
@@ -662,11 +727,4 @@ fn abi_buffer<'a>(
     env: &'a ExecutionEnvironment<'_, Metal, Pipeline, MetalDevice>,
 ) -> &'a RuntimeBuffer<MetalBuffer> {
     env.buffer(abi.allocation(role))
-}
-fn encode_symbol(value: SymbolValue) -> Result<u64, ExecutionError> {
-    value.try_word64().map_err(|error| {
-        ExecutionError::ConstructionContradiction(format!(
-            "native scalar ABI quantity does not fit its planned word: {error:?}"
-        ))
-    })
 }

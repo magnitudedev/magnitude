@@ -6,20 +6,19 @@ import { Models } from "../operations"
 import {
   LocalModelMutationFailed,
   localModelManagedAcquisition,
-  type CatalogComponent,
   localModelResidency,
-  type CustomFormModelId,
-  type CustomLocalModel,
+  type ContextChoice,
   type DrafterChoice,
   type HuggingFaceRepositoryId,
   type LocalModel,
+  type LocalModelPart,
   type ModelId,
 } from "@magnitudedev/sdk"
 import { useAgentClient } from "../state/agent-client-context"
 import { ClientEffectQuery } from "../state/client-effect-query"
 import { localModelsFromCatalog } from "../model-catalog/projection"
 
-export type LocalModelCommand = "install" | "cancel" | "dismiss" | "remove" | "load" | "drafter" | "hide" | "unhide"
+export type LocalModelCommand = "install" | "cancel" | "dismiss" | "remove" | "load" | "drafter" | "context" | "hide" | "unhide"
 export interface LocalModelCommandFailure {
   readonly operation: LocalModelCommand
   readonly rejection: Option.Option<LocalModelMutationFailed>
@@ -53,7 +52,6 @@ export const localModelCommandStatus = (modelId: ModelId, commands: ReadonlyArra
     if (Option.isNone(model)) return false
     const acquisition = Option.getOrUndefined(localModelManagedAcquisition(model.value))
     const residency = Option.getOrUndefined(localModelResidency(model.value))
-    // Observed readiness fulfills a prior load request, regardless of who completed the load.
     if (feedback.operation === "load" && residency?._tag === "Ready") return true
     if (Option.isNone(feedback.rejection)) return false
     if (feedback.operation === "load" && residency?._tag === "Failed") return feedback.rejection.value.code === residency.failure.code
@@ -71,13 +69,14 @@ const makeLocalModels = Effect.gen(function* () {
   const registry = yield* Registry.AtomRegistry
   const query = effectQuery.Models.GetCatalog({})
   const install = effectQuery.Models.SyncLocalModel
-  const downloadComponent = effectQuery.Models.DownloadCatalogComponent
+  const downloadPart = effectQuery.Models.DownloadModelPart
   const cancelDownload = effectQuery.Models.CancelLocalModelSync
   const dismissDownloadFailure = effectQuery.Models.AcknowledgeLocalModelSyncFailure
   const remove = effectQuery.Models.RemoveLocalModel
   const load = effectQuery.Models.LoadLocalModel
   const stop = effectQuery.Models.StopActiveLocalModel
   const setDrafter = effectQuery.Models.SetModelDrafter
+  const setContext = effectQuery.Models.SetModelContext
   const hide = effectQuery.Models.HideModel
   const unhide = effectQuery.Models.UnhideModel
   const addFromHuggingFace = effectQuery.Models.AddHuggingFaceModel
@@ -90,16 +89,16 @@ const makeLocalModels = Effect.gen(function* () {
     get(state),
     (models) => ({
       ...models,
-      models: models.models.filter((model) => model._tag === "Catalog"),
+      models: models.models.filter((model) => Option.isSome(model.explore)),
     }),
   ))
   const custom = Atom.make((get) => Result.map(
     get(state),
-    (models) => models.models.filter((model): model is CustomLocalModel => model._tag === "Custom"),
+    (models) => models.models.filter((model) => Option.isNone(model.explore)),
   ))
   const unsupported = Atom.make((get) => Result.map(get(state), (models) => models.unsupported))
   const hidden = Atom.make((get) => Result.map(get(state), (models) => models.hidden))
-  const observeCommand = (mutation: typeof Models.LoadLocalModel | typeof Models.RemoveLocalModel | typeof Models.SyncLocalModel | typeof Models.DownloadCatalogComponent | typeof Models.CancelLocalModelSync | typeof Models.AcknowledgeLocalModelSyncFailure | typeof Models.SetModelDrafter | typeof Models.HideModel | typeof Models.UnhideModel, operation: LocalModelCommand) =>
+  const observeCommand = (mutation: typeof Models.LoadLocalModel | typeof Models.RemoveLocalModel | typeof Models.SyncLocalModel | typeof Models.DownloadModelPart | typeof Models.CancelLocalModelSync | typeof Models.AcknowledgeLocalModelSyncFailure | typeof Models.SetModelDrafter | typeof Models.SetModelContext | typeof Models.HideModel | typeof Models.UnhideModel, operation: LocalModelCommand) =>
     Mutation.state({ filters: { mutation }, select: ({ input, result }: {
       readonly input: { readonly modelId: ModelId }
       readonly result: Result.Result<unknown, unknown>
@@ -108,10 +107,11 @@ const makeLocalModels = Effect.gen(function* () {
       failure: Result.isFailure(result) && !result.waiting ? Option.some(localModelCommandFailure(operation, result.cause)) : Option.none(),
     }) })
   const commandObservations = yield* Effect.all([
-    observeCommand(Models.SyncLocalModel, "install"), observeCommand(Models.DownloadCatalogComponent, "install"),
+    observeCommand(Models.SyncLocalModel, "install"), observeCommand(Models.DownloadModelPart, "install"),
     observeCommand(Models.CancelLocalModelSync, "cancel"),
     observeCommand(Models.AcknowledgeLocalModelSyncFailure, "dismiss"), observeCommand(Models.RemoveLocalModel, "remove"),
     observeCommand(Models.LoadLocalModel, "load"), observeCommand(Models.SetModelDrafter, "drafter"),
+    observeCommand(Models.SetModelContext, "context"),
     observeCommand(Models.HideModel, "hide"), observeCommand(Models.UnhideModel, "unhide"),
   ])
   const commandStatus = Atom.family((modelId: ModelId) => Atom.make(get => {
@@ -119,6 +119,15 @@ const makeLocalModels = Effect.gen(function* () {
     const model = Result.isSuccess(observed) ? Option.fromNullable(observed.value.models.find(value => value.modelId === modelId)) : Option.none<LocalModel>()
     return localModelCommandStatus(modelId, commandObservations.map(observation => get(observation)), model)
   }))
+  const commandStatuses = Atom.make(get => {
+    const observed = get(state)
+    const histories = commandObservations.map(observation => get(observation))
+    const ids = new Set<ModelId>(histories.flatMap(history => history.map(entry => entry.modelId)))
+    const byId = Result.isSuccess(observed) ? new Map(observed.value.models.map(model => [model.modelId, model])) : new Map<ModelId, LocalModel>()
+    return new Map<ModelId, LocalModelCommandStatus>(
+      [...ids].map(modelId => [modelId, localModelCommandStatus(modelId, histories, Option.fromNullable(byId.get(modelId)))]),
+    )
+  })
   const provideRegistry = Effect.provideService(Registry.AtomRegistry, registry)
 
   return {
@@ -128,18 +137,22 @@ const makeLocalModels = Effect.gen(function* () {
     unsupported,
     hidden,
     commandStatus,
+    commandStatuses,
     stopStatus,
     load: (modelId: ModelId) => Mutation.execute(load, { modelId }).pipe(provideRegistry),
     stop: Mutation.execute(stop, {}).pipe(provideRegistry),
     retry: queryClient.invalidate(Models.GetCatalog.match()),
-    install: (modelId: ModelId) => Mutation.execute(install, { modelId }).pipe(provideRegistry),
-    downloadComponent: (modelId: ModelId, component: CatalogComponent) =>
-      Mutation.execute(downloadComponent, { modelId, component }).pipe(provideRegistry),
+    install: (modelId: ModelId, context: Option.Option<ContextChoice> = Option.none()) =>
+      Mutation.execute(install, { modelId, context }).pipe(provideRegistry),
+    downloadPart: (modelId: ModelId, part: LocalModelPart) =>
+      Mutation.execute(downloadPart, { modelId, part }).pipe(provideRegistry),
     cancelDownload: (modelId: ModelId) => Mutation.execute(cancelDownload, { modelId }).pipe(provideRegistry),
     dismissDownloadFailure: (modelId: ModelId) => Mutation.execute(dismissDownloadFailure, { modelId }).pipe(provideRegistry),
     remove: (modelId: ModelId) => Mutation.execute(remove, { modelId }).pipe(provideRegistry),
-    setDrafter: (modelId: CustomFormModelId, drafter: DrafterChoice) =>
+    setDrafter: (modelId: ModelId, drafter: DrafterChoice) =>
       Mutation.execute(setDrafter, { modelId, drafter }).pipe(provideRegistry),
+    setContext: (modelId: ModelId, context: ContextChoice) =>
+      Mutation.execute(setContext, { modelId, context }).pipe(provideRegistry),
     hide: (modelId: ModelId) => Mutation.execute(hide, { modelId }).pipe(provideRegistry),
     unhide: (modelId: ModelId) => Mutation.execute(unhide, { modelId }).pipe(provideRegistry),
     addFromHuggingFace: (input: {
@@ -147,8 +160,9 @@ const makeLocalModels = Effect.gen(function* () {
       readonly revision: Option.Option<string>
       readonly version: Option.Option<string>
       readonly drafter: DrafterChoice
+      readonly context?: Option.Option<ContextChoice>
       readonly force: boolean
-    }) => Mutation.execute(addFromHuggingFace, input).pipe(provideRegistry),
+    }) => Mutation.execute(addFromHuggingFace, { ...input, context: input.context ?? Option.none() }).pipe(provideRegistry),
   }
 })
 
@@ -163,25 +177,27 @@ export const LocalModelsLive = Layer.scoped(LocalModels, makeLocalModels)
 
 export function useLocalModelMutations() {
   const client = useAgentClient()
-  const install = useAtomSet(useMemo(() => client.runtime.fn((modelId: ModelId) => Effect.flatMap(LocalModels, models => models.install(modelId)), { concurrent: true }), [client]))
-  const downloadComponent = useAtomSet(useMemo(() => client.runtime.fn(({ modelId, component }: { readonly modelId: ModelId; readonly component: CatalogComponent }) => Effect.flatMap(LocalModels, models => models.downloadComponent(modelId, component)), { concurrent: true }), [client]))
+  const install = useAtomSet(useMemo(() => client.runtime.fn(({ modelId, context }: { readonly modelId: ModelId; readonly context: Option.Option<ContextChoice> }) => Effect.flatMap(LocalModels, models => models.install(modelId, context)), { concurrent: true }), [client]))
+  const downloadPart = useAtomSet(useMemo(() => client.runtime.fn(({ modelId, part }: { readonly modelId: ModelId; readonly part: LocalModelPart }) => Effect.flatMap(LocalModels, models => models.downloadPart(modelId, part)), { concurrent: true }), [client]))
   const cancel = useAtomSet(useMemo(() => client.runtime.fn((modelId: ModelId) => Effect.flatMap(LocalModels, models => models.cancelDownload(modelId)), { concurrent: true }), [client]))
   const dismissFailure = useAtomSet(useMemo(() => client.runtime.fn((modelId: ModelId) => Effect.flatMap(LocalModels, models => models.dismissDownloadFailure(modelId)), { concurrent: true }), [client]))
   const remove = useAtomSet(useMemo(() => client.runtime.fn((modelId: ModelId) => Effect.flatMap(LocalModels, models => models.remove(modelId)), { concurrent: true }), [client]))
   const load = useAtomSet(useMemo(() => client.runtime.fn((modelId: ModelId) => Effect.flatMap(LocalModels, models => models.load(modelId)), { concurrent: true }), [client]))
   const stop = useAtomSet(useMemo(() => client.runtime.fn(() => Effect.flatMap(LocalModels, models => models.stop), { concurrent: true }), [client]))
-  const setDrafter = useAtomSet(useMemo(() => client.runtime.fn(({ modelId, drafter }: { readonly modelId: CustomFormModelId; readonly drafter: DrafterChoice }) => Effect.flatMap(LocalModels, models => models.setDrafter(modelId, drafter)), { concurrent: true }), [client]))
+  const setDrafter = useAtomSet(useMemo(() => client.runtime.fn(({ modelId, drafter }: { readonly modelId: ModelId; readonly drafter: DrafterChoice }) => Effect.flatMap(LocalModels, models => models.setDrafter(modelId, drafter)), { concurrent: true }), [client]))
+  const setContext = useAtomSet(useMemo(() => client.runtime.fn(({ modelId, context }: { readonly modelId: ModelId; readonly context: ContextChoice }) => Effect.flatMap(LocalModels, models => models.setContext(modelId, context)), { concurrent: true }), [client]))
   const hide = useAtomSet(useMemo(() => client.runtime.fn((modelId: ModelId) => Effect.flatMap(LocalModels, models => models.hide(modelId)), { concurrent: true }), [client]))
   const unhide = useAtomSet(useMemo(() => client.runtime.fn((modelId: ModelId) => Effect.flatMap(LocalModels, models => models.unhide(modelId)), { concurrent: true }), [client]))
   return {
-    install: useCallback((modelId: ModelId) => install(modelId), [install]),
-    downloadComponent: useCallback((modelId: ModelId, component: CatalogComponent) => downloadComponent({ modelId, component }), [downloadComponent]),
+    install: useCallback((modelId: ModelId, context: Option.Option<ContextChoice> = Option.none()) => install({ modelId, context }), [install]),
+    downloadPart: useCallback((modelId: ModelId, part: LocalModelPart) => downloadPart({ modelId, part }), [downloadPart]),
     cancel: useCallback((modelId: ModelId) => cancel(modelId), [cancel]),
     dismissFailure: useCallback((modelId: ModelId) => dismissFailure(modelId), [dismissFailure]),
     remove: useCallback((modelId: ModelId) => remove(modelId), [remove]),
     load: useCallback((modelId: ModelId) => load(modelId), [load]),
     stop: useCallback(() => stop(), [stop]),
-    setDrafter: useCallback((modelId: CustomFormModelId, drafter: DrafterChoice) => setDrafter({ modelId, drafter }), [setDrafter]),
+    setDrafter: useCallback((modelId: ModelId, drafter: DrafterChoice) => setDrafter({ modelId, drafter }), [setDrafter]),
+    setContext: useCallback((modelId: ModelId, context: ContextChoice) => setContext({ modelId, context }), [setContext]),
     hide: useCallback((modelId: ModelId) => hide(modelId), [hide]),
     unhide: useCallback((modelId: ModelId) => unhide(modelId), [unhide]),
   }
@@ -195,10 +211,20 @@ export function useLocalModelStopStatus(): LocalModelStopStatus {
   return Result.isSuccess(result) ? result.value : { pending: false, failure: Option.none() }
 }
 
+const EMPTY_COMMAND_STATUSES: ReadonlyMap<ModelId, LocalModelCommandStatus> = new Map()
+
 export function useLocalModelCommandStatus(modelId: ModelId): LocalModelCommandStatus {
   const client = useAgentClient()
   const service = useMemo(() => client.runtime.atom(LocalModels), [client])
   const status = useMemo(() => Atom.make(get => Result.map(get(service), models => get(models.commandStatus(modelId)))), [service, modelId])
   const result = useAtomValue(status)
   return Result.isSuccess(result) ? result.value : { pending: false, pendingOperations: [], failures: [] }
+}
+
+export function useLocalModelCommandStatuses(): ReadonlyMap<ModelId, LocalModelCommandStatus> {
+  const client = useAgentClient()
+  const service = useMemo(() => client.runtime.atom(LocalModels), [client])
+  const statuses = useMemo(() => Atom.make(get => Result.map(get(service), models => get(models.commandStatuses))), [service])
+  const result = useAtomValue(statuses)
+  return Result.isSuccess(result) ? result.value : EMPTY_COMMAND_STATUSES
 }

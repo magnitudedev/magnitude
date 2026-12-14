@@ -1,5 +1,5 @@
 """`assess`: what do the planner, assessment and estimator decide for this model on this
-device? `magnitude-assess` on the model's acquired files, with the host's kernel cache
+device? `magnitude-assess` on the model's header files (no weights are fetched), with the host's kernel cache
 holding the machine's cost measurements (only points without a record are timed). Prints the
 assessment's own JSON per model: whether it fits, how it would run, the estimated decode speed.
 With `--breakdown`, the planned step at each depth by entry, from the plan: each entry's
@@ -16,28 +16,43 @@ import argparse
 import json
 import re
 from collections import defaultdict
+from dataclasses import replace
 
-from ..engine import Headers, Step, Weights
+from ..engine import Headers, Step
 from . import Answer, Instrument, JobResult, Plan
-from .binaries import ASSESS, ASSESS_BUILD
-
-RUNNER = (
-    "import json, os, sys; a = json.load(open(sys.argv[1])); "
-    "paths = a['target'] + (',,' + a['drafter']['path'] if a.get('drafter') else ''); "
-    "os.execv(sys.argv[2], [sys.argv[2], '--device', sys.argv[3], '--kernels', sys.argv[4], *sys.argv[5:], paths])"
-)
-
+from .held import CHECKPOINT
+from .binaries import ASSESS, SERVED_BUILD
 
 def measurement(backend: str) -> Step:
     """The product's measurement job, for its own time (the engine's `MEASUREMENT_SECONDS`), which
     a capped load prices its lines from: a fresh checkout's cost points take 7.5 s on Metal, 9.1 s
     on GB10 and 8.7 s on a 3090 (2026-10-28), later runs load what is stored, and whatever is still
     not measured is shown with the answer."""
-    return Step("measure", ("{python}", "-c", RUNNER, "{artifacts}", ASSESS, backend, "{engine_cache}/kernels"))
+    return Step("measure", (ASSESS, "--device", backend, "--kernels", "{engine_cache}/kernels",
+                            "--artifacts", "{artifacts}"))
+
+
+def preceded(jobs: tuple[tuple[str, Step], ...], streams: bool, backend: str) -> tuple[tuple[str, Step], ...]:
+    """`jobs` with what a streamed load has before it: the machine's measurement job, so the load's bank is
+    priced on the executor costs that job stores in the host's kernel cache, as a served load's is. `jobs` as
+    given where nothing streams. The one owner of the rule that a streamed job follows its machine's measurement.
+    The measurement reads the run's acquisition object, so it follows the job that writes one from a held set."""
+    if not streams:
+        return jobs
+    held = int(bool(jobs) and jobs[0][0] == CHECKPOINT)
+    return (*jobs[:held], ("measure", measurement(backend)), *jobs[held:])
+
+
+def priced(plan: Plan, streams: bool, backend: str) -> Plan:
+    """`plan` under that rule: its jobs preceded, and the assessment's binary built for the measurement job."""
+    if not streams:
+        return plan
+    builds = plan.builds if SERVED_BUILD in plan.builds else (*plan.builds, SERVED_BUILD)
+    return replace(plan, builds=builds, jobs=preceded(plan.jobs, True, backend))
 
 
 CATALOG = "{target}/release/examples/catalog_assessment"
-BUILDS = (ASSESS_BUILD,)
+BUILDS = (SERVED_BUILD,)
 CATALOG_BUILDS = BUILDS + (
     Step("catalog assessment", ("cargo", "build", "--release", "-p", "magnitude-service-server",
                                 "--example", "catalog_assessment")),
@@ -70,13 +85,14 @@ def plan(arguments, source, host) -> Plan:
     extra = (*(("--depths", arguments.depths) if arguments.depths else ()),
              *(("--breakdown",) if arguments.breakdown else ()))
     job = Step("assess", (
-        "{python}", "-c", RUNNER, "{artifacts}", ASSESS, arguments.backend, "{engine_cache}/kernels", *extra,
+        ASSESS, "--device", arguments.backend, "--kernels", "{engine_cache}/kernels",
+        *extra, "--artifacts", "{artifacts}",
     ))  # fmt: skip
     return Plan(
         builds=BUILDS,
         jobs=(("assess", job),),
         device="timed",  # it times the cost points the kernel cache has no record of
-        acquires=Weights(arguments.model),
+        acquires=Headers(arguments.model),
     )
 
 

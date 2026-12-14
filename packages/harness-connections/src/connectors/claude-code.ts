@@ -89,11 +89,21 @@ const contextWindowValue = (window: number) => String(window)
 const ownedContextWindows = (models: ReadonlyArray<HarnessModel>) =>
   models.map((model) => [CONTEXT_WINDOW_ENV, contextWindowValue(model.contextWindow)] as const)
 
+/**
+ * Minimum context window for a model to participate in Claude Code's unselected fallback floor:
+ * pinning one tight model below 32K (for Chat or quick queries) should not drag down every other
+ * model when Claude Code has no specific Magnitude model selected.
+ */
+const CLAUDE_CODE_FALLBACK_CONTEXT_FLOOR = 32_768
+
 const declaredContextWindow = (models: ReadonlyArray<HarnessModel>, selected: Option.Option<string>) =>
   Option.match(selected, {
-    onNone: () => models.length === 0
-      ? Option.none<number>()
-      : Option.some(Math.min(...models.map((model) => model.contextWindow))),
+    onNone: () => {
+      if (models.length === 0) return Option.none<number>()
+      const standard = models.filter((model) => model.contextWindow >= CLAUDE_CODE_FALLBACK_CONTEXT_FLOOR)
+      const pool = standard.length > 0 ? standard : models
+      return Option.some(Math.min(...pool.map((model) => model.contextWindow)))
+    },
     onSome: (id) => Option.map(
       Option.fromNullable(models.find((model) => model.id === id)),
       (model) => model.contextWindow,

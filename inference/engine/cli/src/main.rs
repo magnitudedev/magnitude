@@ -13,19 +13,20 @@ use axum::routing::{get, post};
 use futures_util::future::BoxFuture;
 use magnitude_engine::chat::SessionLimits;
 use magnitude_engine::composition::{EngineConfiguration, start_in_process};
-use magnitude_engine::invocation::{InvocationSource, SingleEngine};
+use magnitude_engine::invocation::SingleEngine;
 use magnitude_engine::options::{
     DraftPolicy, ExecutionManifest, ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection,
     standard_service_limits,
 };
 use magnitude_engine::telemetry::{DEFAULT_TRACES_ENDPOINT, Telemetry, log_to_stderr};
-use magnitude_engine::worker::transport::stdio_worker_transport;
+use magnitude_engine::worker::transport::worker_process_transport;
 use magnitude_engine::worker::{EngineClient, WorkerExit, serve_worker};
-use magnitude_executor::platform::{DeviceRequest, MemoryReserves};
+use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
 use magnitude_executor::{ExecutionPath, WeightBound, TuningSettings};
 use magnitude_serving::engine::{EngineHost, EngineInvocation};
 use magnitude_serving::{
-    HostChat, LoadProgress, ModelInvocation, ServedModels, Serving, ServingError,
+    BoundInvocation, HostChat, LoadProgress, ModelInvocation, ModelLookup, ModelUnavailable,
+    ServedModels, Serving, ServingError,
 };
 use magnitude_state::KvCodec;
 use serde_json::json;
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Options {
-    target: PathBuf,
+    target_shards: Vec<PathBuf>,
     projector: ProjectorSelection,
     draft: Option<PathBuf>,
     host: String,
@@ -42,7 +43,7 @@ struct Options {
     served_model: String,
     context_tokens: Option<usize>,
     output_capacity: usize,
-    prefill_tokens: usize,
+    prefill_tokens: Option<usize>,
     method: ModelMethod,
     mtp_proposals: Option<u8>,
     draft_policy: Option<DraftPolicy>,
@@ -101,7 +102,7 @@ where
 
 fn parse() -> Result<Options, String> {
     let defaults = ModelPolicy::default();
-    let mut target = None;
+    let mut target_shards = Vec::new();
     let mut projector = ProjectorSelection::Discover;
     let mut draft = None;
     let mut host = "127.0.0.1".to_owned();
@@ -109,7 +110,7 @@ fn parse() -> Result<Options, String> {
     let mut served_model = None;
     let mut context_tokens = None;
     let mut output_capacity = 256;
-    let mut prefill_tokens = standard_service_limits().prefill_tokens;
+    let mut prefill_tokens = None;
     let mut method = ModelMethod::Auto;
     let mut mtp_proposals = None;
     let mut draft_policy = None;
@@ -125,7 +126,7 @@ fn parse() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--model" => target = Some(PathBuf::from(value(&flag, &mut args)?)),
+            "--model" => target_shards.push(PathBuf::from(value(&flag, &mut args)?)),
             "--projector" => {
                 projector = ProjectorSelection::Explicit(PathBuf::from(value(&flag, &mut args)?))
             }
@@ -136,7 +137,7 @@ fn parse() -> Result<Options, String> {
             "--served-model" => served_model = Some(value(&flag, &mut args)?),
             "--context-tokens" => context_tokens = Some(number(&flag, &mut args)?),
             "--output-capacity" => output_capacity = number(&flag, &mut args)?,
-            "--prefill-tokens" => prefill_tokens = number(&flag, &mut args)?,
+            "--prefill-tokens" => prefill_tokens = Some(number(&flag, &mut args)?),
             "--method" => {
                 let name = value(&flag, &mut args)?;
                 method = ModelMethod::named(&name)
@@ -157,12 +158,7 @@ fn parse() -> Result<Options, String> {
             "--kv-codec" => kv_codec = Some(value(&flag, &mut args)?.parse()?),
             "--numerical-profile" => {
                 let path = value(&flag, &mut args)?;
-                let bytes = std::fs::read(&path)
-                    .map_err(|error| format!("numerical profile {path}: {error}"))?;
-                numerical_profile = Some(
-                    serde_json::from_slice(&bytes)
-                        .map_err(|error| format!("numerical profile {path}: {error}"))?,
-                );
+                numerical_profile = Some(magnitude_executor::NumericalProfile::read(path.as_ref())?);
             }
             "--lookahead" => lookahead = switch(&flag, &value(&flag, &mut args)?)?,
             "--weight-cap" => weight_bound = bound(weight_bound, WeightBound::Cap(number(&flag, &mut args)?))?,
@@ -190,19 +186,21 @@ fn parse() -> Result<Options, String> {
             other => return Err(format!("unknown flag: {other} (try --help)")),
         }
     }
-    let target = target.ok_or("--model is required")?;
+    if target_shards.is_empty() {
+        return Err("--model is required".into());
+    }
     let served_model = match served_model {
         Some(name) => name,
-        None => target
+        None => target_shards[0]
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or("--served-model is required when the model path has no file name")?,
     };
-    if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == 0 {
+    if context_tokens == Some(0) || output_capacity == 0 || prefill_tokens == Some(0) {
         return Err("context, output capacity, and prefill tokens must be positive".into());
     }
     Ok(Options {
-        target,
+        target_shards,
         projector,
         draft,
         host,
@@ -235,23 +233,58 @@ struct Standalone {
 impl ServedModels for Standalone {
     fn invoke(
         &self,
-        model: &str,
+        model: Option<&str>,
         _progress: Option<LoadProgress>,
-    ) -> BoxFuture<'_, Result<Box<dyn ModelInvocation>, ServingError>> {
-        let model = model.to_owned();
+    ) -> BoxFuture<'_, Result<BoundInvocation, ServingError>> {
+        let model = model.map(str::to_owned);
         Box::pin(async move {
-            let invocation = self.engine.resolve(&model).await?;
-            Ok(Box::new(EngineInvocation::new(invocation, self.limits))
-                as Box<dyn ModelInvocation>)
+            let invocation = self.engine.resolve_inference(model.as_deref()).map_err(|error| {
+                match error {
+                    magnitude_engine::invocation::InvocationError::UnknownModel { model } => {
+                        ServingError::Model(ModelUnavailable::NotFound(format!(
+                            "Model '{model}' is not served. Available model: '{}'.",
+                            self.engine.name()
+                        )))
+                    }
+                    other => ServingError::from(other),
+                }
+            })?;
+            Ok(BoundInvocation {
+                model: self.engine.name().to_owned(),
+                invocation: Box::new(EngineInvocation::new(invocation, self.limits))
+                    as Box<dyn ModelInvocation>,
+            })
         })
     }
 
-    fn host(&self, model: &str) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
-        let model = model.to_owned();
-        Box::pin(async move {
-            let invocation = self.engine.resolve(&model).await?;
-            Ok(Arc::new(EngineHost::new(invocation.host)) as Arc<dyn HostChat>)
-        })
+    fn host(
+        &self,
+        lookup: ModelLookup<'_>,
+    ) -> BoxFuture<'_, Result<Arc<dyn HostChat>, ServingError>> {
+        let result = match lookup {
+            ModelLookup::Inference(model) => self.engine.resolve_inference(model),
+            ModelLookup::Exact(model) => {
+                // SingleEngine::resolve is synchronous.
+                if model == self.engine.name() {
+                    self.engine.resolve_inference(Some(model))
+                } else {
+                    Err(magnitude_engine::invocation::InvocationError::UnknownModel {
+                        model: model.to_owned(),
+                    })
+                }
+            }
+        }
+        .map(|invocation| Arc::new(EngineHost::new(invocation.host)) as Arc<dyn HostChat>)
+        .map_err(|error| match error {
+            magnitude_engine::invocation::InvocationError::UnknownModel { model } => {
+                ServingError::Model(ModelUnavailable::NotFound(format!(
+                    "Model '{model}' is not served. Available model: '{}'.",
+                    self.engine.name()
+                )))
+            }
+            other => ServingError::from(other),
+        });
+        Box::pin(std::future::ready(result))
     }
 }
 
@@ -322,14 +355,23 @@ async fn memory(State(identity): State<Identity>) -> Response {
 const WORKER_ARGUMENT: &str = "--worker";
 
 fn main() {
-    magnitude_executor::diagnostics::install();
-    magnitude_executor::platform::relax_gpu_watchdog();
+    magnitude_executor::main("magnitude-main", start)
+}
+
+fn start() {
     if std::env::args().nth(1).as_deref() == Some(WORKER_ARGUMENT) {
         if let Err(error) = log_to_stderr() {
             eprintln!("magnitude-engine: {error}");
             std::process::exit(1);
         }
-        let served = serve_worker(stdio_worker_transport());
+        let transport = match worker_process_transport() {
+            Ok(transport) => transport,
+            Err(error) => {
+                eprintln!("magnitude-engine: failed to open worker transport: {error}");
+                std::process::exit(1);
+            }
+        };
+        let served = serve_worker(transport);
         let code = match &served.exit {
             WorkerExit::Prepared | WorkerExit::Shutdown => 0,
             exit => {
@@ -351,16 +393,18 @@ fn run() -> Result<(), String> {
     let _telemetry = Telemetry::open(&options.telemetry_endpoint);
     log_to_stderr()?;
     let mut service = standard_service_limits();
-    service.prefill_tokens = options.prefill_tokens;
+    if let Some(prefill_tokens) = options.prefill_tokens {
+        service.prefill = magnitude_executor::PrefillAllowance::Explicit(prefill_tokens);
+    }
     // The machine's figures live in the kernel cache, keyed by its host.
     let topology = match &options.kernel_cache {
         Some(_) => Some(seismic::Devices::discover(&[]).map_err(|error| error.to_string())?.topology()),
         None => None,
     };
-    let reserves = MemoryReserves::of_machine(options.kernel_cache.as_deref().zip(topology.as_deref()));
+    let release = ReleaseRate::of_machine(options.kernel_cache.as_deref().zip(topology.as_deref()));
     let mut resolved = EngineConfiguration {
         package: PackageOptions {
-            target: options.target,
+            target_shards: options.target_shards,
             projector: options.projector,
             draft: options.draft,
         },
@@ -373,13 +417,14 @@ fn run() -> Result<(), String> {
             exported_logits_rows: 0,
             numerical_profile: options.numerical_profile,
             weight_bound: options.weight_bound,
+            record_routes: false,
         },
         context_tokens: options.context_tokens,
         service,
         path: ExecutionPath::Native,
         device: options.device,
         kernel_cache: options.kernel_cache,
-        reserves,
+        release,
     }
     .resolve()
     .map_err(|error| error.to_string())?;
@@ -441,15 +486,14 @@ fn run() -> Result<(), String> {
                 .with_state(serving.clone()),
         )
         .merge(magnitude_serving::router(serving));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
+    let runtime = seismic_threads_tokio::runtime().map_err(|error| error.to_string())?;
     runtime.block_on(async move {
-        let address = format!("{}:{}", options.host, options.port);
-        let listener = tokio::net::TcpListener::bind(&address)
+        let listener = tokio::net::TcpListener::bind((options.host.as_str(), options.port))
             .await
-            .map_err(|error| format!("binding {address}: {error}"))?;
+            .map_err(|error| format!("binding {}:{}: {error}", options.host, options.port))?;
+        let address = listener
+            .local_addr()
+            .map_err(|error| format!("reading bound listener address: {error}"))?;
         eprintln!(
             "magnitude-engine: model={} path=native backend={} context={} vocabulary={}",
             options.served_model,

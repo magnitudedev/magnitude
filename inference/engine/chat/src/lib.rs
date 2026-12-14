@@ -28,18 +28,10 @@ pub use reasoning::{ReasoningIntent, ResolvedReasoning};
 pub use request::{ChatInput, GenerationControls, GenerationRequest};
 pub use stream::{ChatStream, StopText, TokenChatStream};
 pub use templates::{
-    ChatRequest, TemplateBundle, TemplateInspection, TemplateSelection, TemplateVariant,
-    ToolChoice, TEMPLATE_FINGERPRINT_VERSION,
+    ChatRequest, MediaMarker, TemplateBundle, TemplateInspection, TemplateSelection,
+    TemplateVariant, ToolChoice, TEMPLATE_FINGERPRINT_VERSION,
 };
 pub use tokenizer::{
     AddedTokenEnd, BpeConfig, ByteBpeTokenizer, EncodedSequence, Normalization, PieceEncoding,
     PieceKind, SpecialTokens, Split, SplitBehavior, TokenDecoder, TokenizerError,
 };
-
-/// Measured physical execution time attributed to a request. Durations are
-/// accumulated at completed program boundaries, in nanoseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ExecutionTimings {
-    pub prompt_ns: u64,
-    pub predicted_ns: u64,
-}

@@ -40,6 +40,7 @@ pub(crate) struct Repr {
     /// values per quantization group
     pub(crate) group: u32,
     pub(crate) coding: Coding,
+    pub(crate) operands: &'static [OperandRecipe],
 }
 
 /// How a representation stores its codes in its words plane.
@@ -196,6 +197,8 @@ pub enum FloatCodeFormat {
 }
 
 impl FloatCodeFormat {
+    pub const ALL: [Self; 4] = [Self::E2M1, Self::E4M3, Self::UE4M3, Self::E8M0];
+
     /// A value code's ggml codebook and the exponent its values are scaled
     /// by: E2M1 is ggml's `kvalues_mxfp4` (E2M1 doubled, −0 as +0) times
     /// `2^-1`. Scale codes have none.
@@ -210,6 +213,27 @@ impl FloatCodeFormat {
         match self {
             Self::E2M1 => 4,
             Self::E4M3 | Self::UE4M3 | Self::E8M0 => 8,
+        }
+    }
+
+    /// The bit fields a native decode reads; `decode` is their reference.
+    pub const fn fields(self) -> FloatCodeFields {
+        match self {
+            Self::E2M1 => FloatCodeFields::Minifloat(Minifloat {
+                signed: true,
+                exponent_bits: 2,
+                mantissa_bits: 1,
+                bias: 1,
+                nan: false,
+            }),
+            Self::E4M3 | Self::UE4M3 => FloatCodeFields::Minifloat(Minifloat {
+                signed: matches!(self, Self::E4M3),
+                exponent_bits: 4,
+                mantissa_bits: 3,
+                bias: 7,
+                nan: true,
+            }),
+            Self::E8M0 => FloatCodeFields::Exponent,
         }
     }
 
@@ -253,6 +277,63 @@ impl FloatCodeFormat {
         }
     }
 }
+
+/// The bit fields of a closed floating code (`FloatCodeFormat::fields`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatCodeFields {
+    /// Sign, exponent and mantissa fields (`Minifloat`).
+    Minifloat(Minifloat),
+    /// An F32 exponent byte (E8M0): `2^(raw - 127)`, raw 0 the F32 subnormal
+    /// `2^-127` (`EXPONENT_ZERO_BITS`), raw 255 NaN.
+    Exponent,
+}
+
+impl FloatCodeFields {
+    /// The F32 bits of an `Exponent` code of 0.
+    pub const EXPONENT_ZERO_BITS: u32 = 0x0040_0000;
+}
+
+/// A minifloat code, low to high: `mantissa_bits` of mantissa, then
+/// `exponent_bits` of exponent under bias `bias`, then the sign bit
+/// (ignored where not `signed`). A zero exponent is subnormal,
+/// `mantissa * 2^(1 - bias - mantissa_bits)`; otherwise the value is
+/// `(1 + mantissa / 2^mantissa_bits) * 2^(exponent - bias)`. Under `nan`,
+/// every exponent and mantissa bit set is NaN (E4M3: no infinity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Minifloat {
+    pub signed: bool,
+    pub exponent_bits: u32,
+    pub mantissa_bits: u32,
+    pub bias: u32,
+    pub nan: bool,
+}
+
+impl Minifloat {
+    /// The sign bit's position.
+    pub const fn sign_bit(self) -> u32 {
+        self.exponent_bits + self.mantissa_bits
+    }
+
+    pub const fn exponent_mask(self) -> u32 {
+        (1 << self.exponent_bits) - 1
+    }
+
+    pub const fn mantissa_mask(self) -> u32 {
+        (1 << self.mantissa_bits) - 1
+    }
+
+    /// What a normal code's exponent field adds to become the F32 one.
+    pub const fn f32_exponent_offset(self) -> u32 {
+        127 - self.bias
+    }
+
+    /// A subnormal code's value per unit of mantissa, `2^(1 - bias -
+    /// mantissa_bits)`: a normal F32.
+    pub const fn subnormal_scale(self) -> f32 {
+        f32::from_bits((self.f32_exponent_offset() + 1 - self.mantissa_bits) << 23)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plane {
     pub(crate) name: &'static str,
@@ -297,30 +378,47 @@ impl PlaneEncoding {
 
     /// The bit of an entry ([`Self::entry_bits`]) whose clearing leaves any
     /// entry a finite number, in a plane of floating-point numbers: its
-    /// exponent's highest. None for a plane whose every entry is finite.
+    /// exponent's highest. None for a plane whose every entry is finite, and
+    /// for one whose only entry that is not is a NaN pattern
+    /// ([`Self::nan_pattern`]).
     pub(crate) fn finite_bit(&self) -> Option<u32> {
         match *self {
             PlaneEncoding::Dense(DType::F16 | DType::BF16) => Some(14),
             PlaneEncoding::Dense(DType::F32) => Some(30),
-            PlaneEncoding::FloatCode { format: FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 } => Some(6),
             PlaneEncoding::FloatCode { format: FloatCodeFormat::E8M0 } => Some(7),
             PlaneEncoding::Dense(_)
-            | PlaneEncoding::FloatCode { format: FloatCodeFormat::E2M1 }
+            | PlaneEncoding::FloatCode { format: FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 | FloatCodeFormat::E2M1 }
             | PlaneEncoding::Packed { .. }
             | PlaneEncoding::SignedLocal { .. }
             | PlaneEncoding::Grid(_) => None,
         }
     }
+
+    /// For a plane of floating-point codes whose only non-finite entry is
+    /// one NaN pattern (E4M3 and UE4M3 have no infinity: every bit but the
+    /// sign set): the mask of the pattern's bits of an entry, and the bit
+    /// whose clearing leaves a finite entry, which changes that entry alone.
+    pub(crate) fn nan_pattern(&self) -> Option<(u32, u32)> {
+        match *self {
+            PlaneEncoding::FloatCode { format: FloatCodeFormat::E4M3 | FloatCodeFormat::UE4M3 } => Some((0x7f, 0)),
+            _ => None,
+        }
+    }
+    /// The scalar dtype of a plane entry: the dense dtype for a dense plane,
+    /// `DType::U32` for packed/grid/local/float-code planes.
+    pub const fn dtype(&self) -> DType {
+        match self {
+            PlaneEncoding::Dense(dtype) => *dtype,
+            PlaneEncoding::Packed { .. }
+            | PlaneEncoding::Grid(_)
+            | PlaneEncoding::SignedLocal { .. }
+            | PlaneEncoding::FloatCode { .. } => DType::U32,
+        }
+    }
 }
 impl Plane {
     pub(crate) fn dtype(&self) -> DType {
-        match self.encoding {
-            PlaneEncoding::Dense(dtype) => dtype,
-            PlaneEncoding::Packed { .. }
-            | PlaneEncoding::Grid(_)
-            | PlaneEncoding::SignedLocal { .. } => DType::U32,
-            PlaneEncoding::FloatCode { .. } => DType::U32,
-        }
+        self.encoding.dtype()
     }
     pub(crate) fn entry_bits(&self) -> u32 {
         self.encoding.entry_bits()
@@ -466,6 +564,23 @@ impl GridSigns {
     pub const fn lanes(self, signs: u32) -> u32 {
         match self {
             Self::ParityPlus7 => signs | ((signs.count_ones() & 1) << 7),
+            Self::Explicit8 => signs,
+            Self::None => 0,
+        }
+    }
+
+    /// [`GridSigns::lanes`] of four entries at once: byte `e` of `signs`
+    /// holds entry `e`'s sign bits, byte `e` of the result its lane signs.
+    pub const fn lanes4(self, signs: u32) -> u32 {
+        match self {
+            // A byte's parity folds into its bit 0 from its own bits alone
+            // (its bit 7 is clear).
+            Self::ParityPlus7 => {
+                let parity = signs ^ (signs >> 4);
+                let parity = parity ^ (parity >> 2);
+                let parity = parity ^ (parity >> 1);
+                signs | ((parity & 0x0101_0101) << 7)
+            }
             Self::Explicit8 => signs,
             Self::None => 0,
         }
@@ -687,6 +802,11 @@ impl PlaneSchema {
     pub fn bit_offset(&self, entry: u64) -> u64 {
         entry * u64::from(self.entry_bits)
     }
+
+    /// The scalar dtype of a plane entry (`self.encoding.dtype()`).
+    pub const fn dtype(&self) -> DType {
+        self.encoding.dtype()
+    }
 }
 
 /// A typed temporary of one sealed decode recipe. Handles are created only by
@@ -849,6 +969,113 @@ impl DecodeStep {
     }
 }
 
+/// What a decode recipe's steps mean in one domain: reference values, terms,
+/// IR nodes or native code. `DecodeRecipe::decode` walks a recipe and owns
+/// its bookkeeping (the temporaries, their ordinals and dtypes, the plane
+/// schemas, the step order); a domain states each step kind's meaning over
+/// the step's resolved operands, in operand order.
+pub trait DecodeDomain {
+    type Value;
+    type Error;
+
+    /// The dtype a value carries, for a domain whose values are typed: the
+    /// walker holds it to the dtype the recipe declares for the step's
+    /// temporary.
+    fn dtype(_value: &Self::Value) -> Option<DType> {
+        None
+    }
+
+    /// Field `field` of `plane`'s entry for the logical value being decoded,
+    /// in the plane's `storage_dtype` (`DecodeStep::ReadPlaneField`).
+    fn read_plane_field(
+        &mut self,
+        plane: &PlaneSchema,
+        field: u32,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// The logical value's lane in its entry of `plane`, a `u32`
+    /// (`DecodeStep::ReadPlaneLane`).
+    fn read_plane_lane(&mut self, plane: &PlaneSchema) -> Result<Self::Value, Self::Error>;
+
+    /// The low `bits` bits of `raw`, which holds `raw_bits` bits, read
+    /// through `interpretation` (`DecodeStep::InterpretCode`).
+    fn interpret_code(
+        &mut self,
+        raw: &Self::Value,
+        raw_bits: u32,
+        bits: u32,
+        interpretation: &CodeInterpretation,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// `code`, negated where bit `bit` of `raw` is set
+    /// (`DecodeStep::SignedCode`).
+    fn signed_code(
+        &mut self,
+        code: &Self::Value,
+        raw: &Self::Value,
+        bit: u32,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// `grid.code(raw, lane)` (`DecodeStep::InterpretGridCode`).
+    fn interpret_grid_code(
+        &mut self,
+        raw: &Self::Value,
+        lane: &Self::Value,
+        grid: &'static GridCodes,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// `raw`'s exact `f32` value as a `format` code
+    /// (`DecodeStep::DecodeFloatCode`).
+    fn decode_float_code(
+        &mut self,
+        raw: &Self::Value,
+        format: FloatCodeFormat,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// `from`, of dtype `from_dtype`, converted by value to `f32`
+    /// (`DecodeStep::ConvertToF32`).
+    fn convert_to_f32(
+        &mut self,
+        from: &Self::Value,
+        from_dtype: DType,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// The constant `value` (`DecodeStep::Constant`, and a component the
+    /// recipe states as a constant).
+    fn constant(
+        &mut self,
+        value: crate::reference_math::ReferenceScalar,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// `left * right` in `f32`, rounded once (`DecodeStep::Multiply`).
+    fn multiply(
+        &mut self,
+        left: &Self::Value,
+        right: &Self::Value,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// `-from` in `f32` (`DecodeStep::Negate`).
+    fn negate(&mut self, from: &Self::Value) -> Result<Self::Value, Self::Error>;
+
+    /// `factor * multiplicand + addend` in `f32`, rounded once
+    /// (`DecodeStep::MultiplyAdd`).
+    fn multiply_add(
+        &mut self,
+        factor: &Self::Value,
+        multiplicand: &Self::Value,
+        addend: &Self::Value,
+    ) -> Result<Self::Value, Self::Error>;
+
+    /// `from`, of dtype `from_dtype`, converted by value to `to` with the
+    /// registry cast rounding (`DecodeStep::Cast`).
+    fn cast(
+        &mut self,
+        from: &Self::Value,
+        from_dtype: DType,
+        to: DType,
+    ) -> Result<Self::Value, Self::Error>;
+}
+
 /// Semantic coefficient roles in the registry-owned affine decode. These do
 /// not name a physical plane or permit a caller to reinterpret storage bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -953,7 +1180,7 @@ pub struct DecodeRecipe {
 
 impl DecodeRecipe {
     /// Resolve a semantic role from the same recipe that decodes this value.
-    /// Floating-code formats intentionally have no integer-code role.
+    /// Floating codes without a codebook (E4M3) have no integer-code role.
     pub fn component(&self, role: QuantizedComponent) -> Option<DecodeComponent> {
         match role {
             QuantizedComponent::Code => self.integer_code.map(DecodeComponent::Temporary),
@@ -1080,6 +1307,96 @@ impl DecodeRecipe {
         })
     }
 
+    /// What a decode yields: the decoded value, or component `role` of it;
+    /// `None` for a role this representation has no component for.
+    pub fn target(&self, role: Option<QuantizedComponent>) -> Option<DecodeComponent> {
+        match role {
+            None => Some(DecodeComponent::Temporary(self.output)),
+            Some(role) => self.component(role),
+        }
+    }
+
+    /// `target` (`Self::target`) in `domain`. A constant is the domain's
+    /// constant, and no step is walked; a temporary walks every step in
+    /// order, each over the values of the temporaries it reads.
+    pub fn decode<D: DecodeDomain>(
+        &self,
+        domain: &mut D,
+        target: DecodeComponent,
+    ) -> Result<D::Value, D::Error> {
+        let mut values = Vec::with_capacity(self.steps.len());
+        self.decode_with_scratch(domain, target, &mut values)
+    }
+
+    /// As [`Self::decode`], reusing `values` as scratch across elements.
+    pub fn decode_with_scratch<D: DecodeDomain>(
+        &self,
+        domain: &mut D,
+        target: DecodeComponent,
+        values: &mut Vec<D::Value>,
+    ) -> Result<D::Value, D::Error> {
+        let target = match target {
+            DecodeComponent::Constant(value) => return domain.constant(value),
+            DecodeComponent::Temporary(temp) => self.ordinal(temp),
+        };
+        // Sealing proved every temporary is defined by the step at its
+        // ordinal and read only after it.
+        values.clear();
+        if values.capacity() < self.steps.len() {
+            values.reserve(self.steps.len() - values.len());
+        }
+        for step in &self.steps {
+            let get = |temp: DecodeTemp| &values[temp.ordinal as usize];
+            let value = match step {
+                DecodeStep::ReadPlaneField { plane, field, .. } => {
+                    domain.read_plane_field(&self.planes[*plane as usize], *field)
+                }
+                DecodeStep::ReadPlaneLane { plane, .. } => {
+                    domain.read_plane_lane(&self.planes[*plane as usize])
+                }
+                DecodeStep::InterpretCode {
+                    raw,
+                    bits,
+                    interpretation,
+                    ..
+                } => domain.interpret_code(get(*raw), self.read_bits(*raw), *bits, interpretation),
+                DecodeStep::SignedCode { code, raw, bit, .. } => {
+                    domain.signed_code(get(*code), get(*raw), *bit)
+                }
+                DecodeStep::InterpretGridCode {
+                    raw, lane, grid, ..
+                } => domain.interpret_grid_code(get(*raw), get(*lane), grid),
+                DecodeStep::DecodeFloatCode { raw, format, .. } => {
+                    domain.decode_float_code(get(*raw), *format)
+                }
+                DecodeStep::ConvertToF32 { from, .. } => {
+                    domain.convert_to_f32(get(*from), from.dtype)
+                }
+                DecodeStep::Constant { value, .. } => domain.constant(*value),
+                DecodeStep::Multiply { left, right, .. } => {
+                    domain.multiply(get(*left), get(*right))
+                }
+                DecodeStep::Negate { from, .. } => domain.negate(get(*from)),
+                DecodeStep::MultiplyAdd {
+                    factor,
+                    multiplicand,
+                    addend,
+                    ..
+                } => domain.multiply_add(get(*factor), get(*multiplicand), get(*addend)),
+                DecodeStep::Cast { from, to, .. } => domain.cast(get(*from), from.dtype, *to),
+            }?;
+            if let Some(dtype) = D::dtype(&value) {
+                assert_eq!(
+                    dtype,
+                    step.defines().dtype,
+                    "a decode domain's value differs from its step's dtype"
+                );
+            }
+            values.push(value);
+        }
+        Ok(values.swap_remove(target))
+    }
+
     pub fn planes(&self) -> &[PlaneSchema] {
         &self.planes
     }
@@ -1096,10 +1413,9 @@ impl DecodeRecipe {
     /// all 32. An `InterpretCode` of fewer bits reads the low ones.
     pub fn read_bits(&self, raw: DecodeTemp) -> u32 {
         self.assert_owns(raw);
-        match self.steps.iter().find(|step| step.defines() == raw) {
-            Some(DecodeStep::ReadPlaneField { plane, .. }) => {
-                self.planes[*plane as usize].entry_bits
-            }
+        // Sealing put each temporary's definition at its ordinal.
+        match &self.steps[raw.ordinal as usize] {
+            DecodeStep::ReadPlaneField { plane, .. } => self.planes[*plane as usize].entry_bits,
             _ => u32::BITS,
         }
     }
@@ -1322,6 +1638,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 64,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF Q4_1: unsigned 4-bit codes, one f16 scale and one f16 minimum
     // per 32: ggml's `d q + m` exactly, 20 bytes per 32 values as in GGUF.
@@ -1340,6 +1657,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     Repr {
         name: "q4k",
@@ -1359,6 +1677,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: Some(MinimumSign::Subtract),
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     Repr {
         name: "q5k",
@@ -1378,6 +1697,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: Some(MinimumSign::Subtract),
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     Repr {
         name: "q6k",
@@ -1397,6 +1717,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     Repr {
         name: "q8g32s",
@@ -1413,6 +1734,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     Repr {
         name: "q8g32",
@@ -1429,6 +1751,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     Repr {
         name: "nvfp4_e2m1_block16",
@@ -1441,6 +1764,11 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 16,
             },
         },
+        operands: &[
+            OperandRecipe::Rounded,
+            OperandRecipe::Nvfp4Rows,
+            OperandRecipe::Nvfp4FourOverSixMae,
+        ],
     },
     // GGUF Q4_0: codes offset by 8, one f16 scale per 32.
     Repr {
@@ -1458,6 +1786,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ4_NL: the IQ4 codebook, one f16 scale per 32: ggml's `d v`
     // exactly, 18 bytes per 32 values as in GGUF.
@@ -1476,6 +1805,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF MXFP4 (OCP MX): E2M1 codes, one E8M0 power-of-two scale per 32.
     Repr {
@@ -1489,6 +1819,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // OCP MXFP8: E4M3 codes, one E8M0 power-of-two scale per 32. A GGUF
     // F8_E4M3 weight imports as it under its companion grid of E8M0 block
@@ -1504,6 +1835,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded, OperandRecipe::Mxfp8Rows],
     },
     // E4M3 codes under one stored F32 scale per 128: a GGUF F8_E4M3
     // weight imports as it under its companion grid of F32 tile scales (an
@@ -1522,6 +1854,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 128,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF NVFP4: E2M1 codes, one UE4M3 scale per 16, packets of 64 values
     // (the GGUF block).
@@ -1536,6 +1869,11 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 64,
             },
         },
+        operands: &[
+            OperandRecipe::Rounded,
+            OperandRecipe::Nvfp4Rows,
+            OperandRecipe::Nvfp4FourOverSixMae,
+        ],
     },
     // GGUF Q5_0: 5-bit codes offset by 16, one f16 scale per 32.
     Repr {
@@ -1553,6 +1891,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF Q5_1: unsigned 5-bit codes, one f16 scale and one f16 min per 32.
     Repr {
@@ -1570,6 +1909,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 32,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ2_XS: vector codes of eight values (a 9-bit grid index and 7
     // sign bits, ggml's `qs` word), an odd 4-bit scale `2 s + 1` per 16 and
@@ -1589,6 +1929,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ3_XXS: vector codes of eight values (two 8-bit grid indices of
     // four values and 7 sign bits, in a 24-bit entry), an odd 4-bit scale `2 s + 1` per 32 and
@@ -1608,6 +1949,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ2_XXS: vector codes of eight values (an 8-bit grid index and 7
     // sign bits, in a 16-bit entry), an odd 4-bit scale `2 s + 1` per 32 and
@@ -1629,6 +1971,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 signed_bias: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF Q2_K: unsigned 2-bit codes, a 4-bit scale and a 4-bit minimum
     // per 16 values under one f16 factor `d` and one f16 minimum factor
@@ -1652,6 +1995,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: Some(MinimumSign::Subtract),
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF TQ2_0: ternary codes stored as 2-bit codes offset by 1, one f16
     // scale per 256: ggml's `(q - 1) d` exactly, 66 bytes per 256 values as
@@ -1671,6 +2015,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 256,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF Q2_0: 2-bit codes offset by 1 (-1, 0, +1 or +2), one f16 scale
     // per 64: ggml's `(q - 1) d` exactly, 18 bytes per 64 values as in GGUF.
@@ -1689,6 +2034,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 64,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF Q1_0: one-bit codes `2 c - 1`, -1 or +1, one f16 scale per 128:
     // ggml's `±d` exactly, 18 bytes per 128 values as in GGUF.
@@ -1707,6 +2053,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 packet_group: 128,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ2_S: vector codes of eight values (a 10-bit index of the
     // 1024-point iq2s grid and 8 explicit sign bits, an 18-bit entry), an
@@ -1728,6 +2075,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ1_S: vector codes of eight signed values -1, 0 or 1 (an 11-bit
     // index of the iq1s grid), per 32 an odd 3-bit scale `2 s + 1` whose
@@ -1750,6 +2098,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 signed_bias: Some(-3),
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ1_M: vector codes of eight values (an 11-bit index of the iq1s
     // grid and a delta bit) coding `8 g ± 1`, an odd 3-bit scale `2 s + 1`
@@ -1771,6 +2120,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF Q3_K: 3-bit codes offset by 4 (a 2-bit low part and a 1-bit high
     // part), a 6-bit scale code offset by 32 per 16 values and one f16
@@ -1794,6 +2144,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ4_XS: the IQ4 codebook, a 6-bit scale code offset by 32 per 32
     // values and one f16 factor `d` per 256: ggml's `d (s - 32) v` exactly,
@@ -1816,6 +2167,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
     // GGUF IQ3_S: vector codes of eight values (two 9-bit indices of the
     // 512-point iq3s grid of four values and 8 explicit sign bits, a 26-bit
@@ -1837,6 +2189,7 @@ pub(crate) const REPRS: &[Repr] = &[
                 minimum: None,
             },
         },
+        operands: &[OperandRecipe::Rounded],
     },
 ];
 
@@ -1932,30 +2285,64 @@ pub enum OperandRecipe {
     /// The activation element as it is rounded to `A`.
     Rounded,
     /// Each row in 16-value blocks of E2M1 codes with UE4M3 block scales
-    /// under the row's power-of-two global scale.
+    /// under the row's power-of-two global scale (amax / 6).
     Nvfp4Rows,
+    /// Each row in 16-value blocks of E2M1 codes with UE4M3 block scales
+    /// under the row's power-of-two global scale, choosing per 16-value block
+    /// between amax / 6 and amax / 4 by lower MAE.
+    Nvfp4FourOverSixMae,
+    /// Each row in 32-value blocks of E4M3 codes with UE8M0 power-of-two
+    /// block scales (`2^ceil(log2(amax / 448))`), nearest-to-even.
+    Mxfp8Rows,
 }
 
 impl OperandRecipe {
     /// Every recipe, in order of its code.
-    pub const ALL: [Self; 2] = [Self::Rounded, Self::Nvfp4Rows];
+    pub const ALL: [Self; 4] = [
+        Self::Rounded,
+        Self::Nvfp4Rows,
+        Self::Nvfp4FourOverSixMae,
+        Self::Mxfp8Rows,
+    ];
 
-    /// The recipe as native declarations and sources read it
-    /// (`operands(W)`): 0 rounded, 1 NVFP4 rows.
+    /// The recipe as native declarations and sources read it (`operands(W)`):
+    /// 0 rounded, 1 NVFP4 rows (amax6), 2 NVFP4 four-over-six MAE, 3 MXFP8 rows.
     pub const fn code(self) -> u64 {
         match self {
             Self::Rounded => 0,
             Self::Nvfp4Rows => 1,
+            Self::Nvfp4FourOverSixMae => 2,
+            Self::Mxfp8Rows => 3,
+        }
+    }
+
+    /// The recipe for `code` ([`Self::code`]), or `None` if unrecognized.
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Rounded),
+            1 => Some(Self::Nvfp4Rows),
+            2 => Some(Self::Nvfp4FourOverSixMae),
+            3 => Some(Self::Mxfp8Rows),
+            _ => None,
         }
     }
 
     /// What names an element of this recipe after its storage: nothing for
-    /// the rounded activation, `a4` for NVFP4 rows (`nvfp4g16a4`).
+    /// the rounded activation, `a4` for NVFP4 amax6 (`nvfp4g16a4`), `a4f`
+    /// for NVFP4 four-over-six MAE (`nvfp4g16a4f`), `a8` for MXFP8 rows
+    /// (`mxfp8g32a8`).
     pub const fn suffix(self) -> &'static str {
         match self {
             Self::Rounded => "",
             Self::Nvfp4Rows => "a4",
+            Self::Nvfp4FourOverSixMae => "a4f",
+            Self::Mxfp8Rows => "a8",
         }
+    }
+
+    /// Whether this recipe transforms activation rows (i.e. is not `Rounded`).
+    pub const fn transforms_rows(self) -> bool {
+        !matches!(self, Self::Rounded)
     }
 }
 
@@ -1964,8 +2351,11 @@ impl OperandRecipe {
 /// bits (a grid code's entry is its whole bytes, `low`, and the rest,
 /// `high`), their values scaled by
 /// `2^code_exponent` (a floating value code is its codebook,
-/// `FloatCodeFormat::codebook`), and the `coding`: the codes with the
-/// coefficients that scale them.
+/// `FloatCodeFormat::codebook`, or an E4M3 code its exact value, under
+/// exponent 0), and the `coding`: the codes with the coefficients that
+/// scale them. A decoder folds `2^code_exponent` into its scales (and a
+/// factor's), which every scale's values take exactly
+/// (`ScaleEncoding::scales_exactly`, which `decode_axes` asserts).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeAxes {
     pub low: u32,
@@ -1976,8 +2366,9 @@ pub struct DecodeAxes {
 
 /// What a decoder's code planes hold: fields read through an
 /// interpretation, grid entries each coding `GRID_VALUES` values, or E4M3
-/// bytes, each code `2^9` times its value (an integer for every finite
-/// code, under `code_exponent` -9) and a NaN code NaN, which a decoder keeps.
+/// bytes, each code its exact value (`2^E4M3_EXPONENT` times an integer for
+/// every finite code, the profile's) and both NaN codes the registry's one
+/// NaN (`f32::NAN`, the canonical NaN its arithmetic gives).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValueCodes {
     Fields(CodeInterpretation),
@@ -1986,13 +2377,17 @@ pub enum ValueCodes {
 }
 
 impl ValueCodes {
+    /// The exponent of E4M3 values' integers: each finite value is
+    /// `2^E4M3_EXPONENT` times an integer (its least subnormal is 2^-9).
+    pub const E4M3_EXPONENT: i32 = -9;
+
     /// The integer of every finite E4M3 code (`ValueCodes::E4m3`),
-    /// ascending: its value times `2^9`.
+    /// ascending: its value times `2^-E4M3_EXPONENT`.
     fn e4m3_integers() -> Vec<i32> {
         let mut codes = (0..=u8::MAX)
             .map(|raw| FloatCodeFormat::E4M3.decode(u32::from(raw)))
             .filter(|value| !value.is_nan())
-            .map(|value| (value * 512.0) as i32)
+            .map(|value| (value * 2f32.powi(-Self::E4M3_EXPONENT)) as i32)
             .collect::<Vec<_>>();
         codes.sort_unstable();
         codes.dedup();
@@ -2050,14 +2445,21 @@ impl DecodeAxes {
             }
         };
         let values = self.coding.codes();
-        let codes = match &values {
-            ValueCodes::Fields(interpretation) => interpretation.codes(self.low + self.high),
-            ValueCodes::Grid(grid) => grid.codes(),
-            ValueCodes::E4m3 => ValueCodes::e4m3_integers(),
+        // The integer codes and the power of two scaling them: E4M3's
+        // exact values are integers under their own exponent.
+        let (codes, code_exponent) = match &values {
+            ValueCodes::Fields(interpretation) => {
+                (interpretation.codes(self.low + self.high), self.code_exponent)
+            }
+            ValueCodes::Grid(grid) => (grid.codes(), self.code_exponent),
+            ValueCodes::E4m3 => (
+                ValueCodes::e4m3_integers(),
+                self.code_exponent + ValueCodes::E4M3_EXPONENT,
+            ),
         };
         Profile {
             codes: Domain::of(&codes),
-            code_exponent: self.code_exponent,
+            code_exponent,
             map: match &values {
                 ValueCodes::Grid(_) => ValueMap::Grid,
                 ValueCodes::Fields(CodeInterpretation::Table(_)) => ValueMap::Table,
@@ -2327,6 +2729,21 @@ impl ScaleEncoding {
         }
     }
 
+    /// Whether `2^exponent` times each of the encoding's finite values is
+    /// exact in F32: its least bit (`2^-24` for F16, `2^-133` for BF16,
+    /// `2^-149` for F32, `2^-127` for E8M0, `2^-9` for UE4M3) stays at or
+    /// above F32's, `2^-149`, and its greatest value below `2^128`.
+    const fn scales_exactly(self, exponent: i32) -> bool {
+        let (least, greatest) = match self {
+            Self::F16 => (-24, 15),
+            Self::BF16 => (-133, 127),
+            Self::F32 => (-149, 127),
+            Self::E8M0 => (-127, 127),
+            Self::UE4M3 => (-9, 8),
+        };
+        least + exponent >= -149 && greatest + exponent <= 127
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::F16 => "F16",
@@ -2358,9 +2775,9 @@ impl Repr {
                         exponent,
                         planes,
                     ),
-                    // An E4M3 value is 2^-9 times an integer (its smallest
-                    // subnormal is 2^-9).
-                    (FloatCodeFormat::E4M3, None) => (ValueCodes::E4m3, -9, planes),
+                    // An E4M3 code is its exact value, so a scale times it
+                    // is one product under every scale.
+                    (FloatCodeFormat::E4M3, None) => (ValueCodes::E4m3, 0, planes),
                     (_, None) => panic!("{format:?} codes are scale codes, not value codes"),
                 }
             }
@@ -2409,6 +2826,22 @@ impl Repr {
                 },
             },
         };
+        // A decoder folds the code exponent into the scales (a factor's with
+        // its own exponent, and a minimum factor's own exponent alone), each
+        // of whose values every fold must scale exactly.
+        let folds = match &coding {
+            CodingAxes::Direct { scale, .. } => vec![(*scale, code_exponent)],
+            CodingAxes::Hierarchical {
+                factor, exponent, ..
+            } => vec![(*factor, exponent + code_exponent), (*factor, *exponent)],
+        };
+        for (folded, fold) in folds {
+            assert!(
+                folded.scales_exactly(fold),
+                "2^{fold} does not scale every {} value exactly",
+                folded.name()
+            );
+        }
         DecodeAxes {
             low,
             high,
@@ -2417,24 +2850,23 @@ impl Repr {
         }
     }
 
-    /// The operand recipes of this representation's elements: every
-    /// representation multiplies the rounded activation, and NVFP4 (E2M1
-    /// codes in 16-value groups under UE4M3 scales) also has its W4A4
-    /// element, whose activation side is the same format.
+    /// The operand recipes of this representation's elements, named on its
+    /// [`REPRS`] entry.
     pub(crate) fn operand_recipes(&self) -> &'static [OperandRecipe] {
-        match (&self.coding, self.group) {
+        self.operands
+    }
+
+    /// The power of two the decoding scales the values of plane `field` by:
+    /// a hierarchical representation's factors' `factor_exponent`, else none.
+    pub(crate) fn plane_exponent(&self, field: PlaneField) -> i32 {
+        match (&self.coding, field) {
             (
-                Coding::Direct {
-                    codes: CodeStorage::Float(FloatCodeFormat::E2M1),
-                    scales:
-                        Scales::BlockFloat {
-                            format: FloatCodeFormat::UE4M3,
-                            ..
-                        },
+                Coding::Hierarchical {
+                    factor_exponent, ..
                 },
-                16,
-            ) => &[OperandRecipe::Rounded, OperandRecipe::Nvfp4Rows],
-            _ => &[OperandRecipe::Rounded],
+                PlaneField::ScaleFactor | PlaneField::BiasFactor,
+            ) => *factor_exponent,
+            _ => 0,
         }
     }
 
@@ -2608,7 +3040,16 @@ impl Repr {
         };
         let raw = recipe.read(PlaneField::Words, 0);
         let (code_value, integer_code) = match self.coding.codes() {
-            CodeStorage::Float(format) => (recipe.float_code(raw, format), None),
+            // A codebook's floating codes are its integers under the
+            // codebook's exponent (`FloatCodeFormat::codebook`, as the
+            // decode axes read them); E4M3's have no integer code. The
+            // value is the raw code's last reader, its decode.
+            CodeStorage::Float(format) => {
+                let code = format.codebook().map(|(codebook, _)| {
+                    recipe.interpret(raw, format.bits(), CodeInterpretation::Table(codebook))
+                });
+                (recipe.float_code(raw, format), code)
+            }
             CodeStorage::Fields {
                 bits,
                 interpretation,
@@ -2849,77 +3290,180 @@ impl Repr {
 mod tests {
     use super::*;
 
+    /// A grid whose points Metal scales within their bytes, by its delta's
+    /// exponent or by the power its signed bias takes off (`packets::Grid::
+    /// scaled_bytes`), holds points that stay signed bytes once scaled.
+    #[test]
+    fn scaled_grid_points_fit_their_bytes() {
+        for repr in REPRS {
+            let CodeStorage::Grid(codes) = repr.coding.codes() else {
+                continue;
+            };
+            let biased = match &repr.coding {
+                Coding::Hierarchical { locals: LocalCodes::Carried { signed_bias: Some(bias), .. }, .. } => -bias,
+                _ => 0,
+            };
+            let shift = biased.max(codes.delta.map_or(0, |exponent| exponent as i32));
+            for point in 0..codes.points().len() {
+                for lane in 0..codes.lanes() {
+                    let scaled = codes.point_value(point, lane) << shift;
+                    assert!((-128..=127).contains(&scaled), "{} point {point} lane {lane}", repr.name);
+                }
+            }
+        }
+    }
+
     /// A tiny reference evaluator of a decode recipe over temporaries held
     /// as `f64`, with plane contents supplied per (ordinal, entry): a packed
     /// entry is its raw code, a dense entry its value.
     fn evaluate(recipe: &DecodeRecipe, value: u64, plane_entry: &dyn Fn(u32, u64) -> f64) -> f64 {
-        let mut temporaries: Vec<f64> = Vec::with_capacity(recipe.temporary_count());
-        let get = |temporaries: &[f64], temp: DecodeTemp| temporaries[recipe.ordinal(temp)];
-        for step in recipe.steps() {
-            let result = match step {
-                DecodeStep::ReadPlaneField { plane, field, .. } => {
-                    let schema = &recipe.planes()[*plane as usize];
-                    plane_entry(*plane, schema.entry(value, *field))
-                }
-                DecodeStep::InterpretCode {
-                    raw,
-                    bits,
-                    interpretation,
-                    ..
-                } => f64::from(interpretation.decode(get(&temporaries, *raw) as u32, *bits)),
-                DecodeStep::SignedCode { code, raw, bit, .. } => {
-                    let code = get(&temporaries, *code);
-                    if (get(&temporaries, *raw) as u32 >> bit) & 1 == 1 {
-                        -code
-                    } else {
-                        code
-                    }
-                }
-                DecodeStep::ReadPlaneLane { plane, .. } => {
-                    f64::from(recipe.planes()[*plane as usize].lane(value))
-                }
-                DecodeStep::InterpretGridCode {
-                    raw, lane, grid, ..
-                } => f64::from(grid.code(
-                    get(&temporaries, *raw) as u32,
-                    get(&temporaries, *lane) as u32,
-                )),
-                DecodeStep::DecodeFloatCode { raw, format, .. } => {
-                    f64::from(format.decode(get(&temporaries, *raw) as u32))
-                }
-                DecodeStep::ConvertToF32 { from, .. } => get(&temporaries, *from) as f32 as f64,
-                DecodeStep::Constant { value, .. } => match value {
-                    crate::reference_math::ReferenceScalar::F32(bits) => {
-                        f64::from(f32::from_bits(*bits))
-                    }
-                    other => panic!("the test evaluator has no {other:?} constant"),
-                },
-                DecodeStep::Multiply { left, right, .. } => {
-                    (get(&temporaries, *left) * get(&temporaries, *right)) as f32 as f64
-                }
-                DecodeStep::Negate { from, .. } => -get(&temporaries, *from),
-                DecodeStep::MultiplyAdd {
-                    factor,
-                    multiplicand,
-                    addend,
-                    ..
-                } => {
-                    (get(&temporaries, *factor) * get(&temporaries, *multiplicand)
-                        + get(&temporaries, *addend)) as f32 as f64
-                }
-                DecodeStep::Cast { from, to, .. } => {
-                    assert_eq!(*to, DType::F32, "the test evaluator casts to f32 only");
-                    get(&temporaries, *from) as f32 as f64
-                }
-            };
-            let into = step.defines();
-            assert!(
-                recipe.ordinal(into) == temporaries.len(),
-                "sealed recipe definition order changed"
-            );
-            temporaries.push(result);
+        let Ok(decoded) = recipe.decode(
+            &mut Synthetic { value, plane_entry },
+            DecodeComponent::Temporary(recipe.output()),
+        );
+        decoded
+    }
+
+    /// Logical value `value` of planes whose entries `plane_entry` gives.
+    struct Synthetic<'a> {
+        value: u64,
+        plane_entry: &'a dyn Fn(u32, u64) -> f64,
+    }
+
+    impl DecodeDomain for Synthetic<'_> {
+        type Value = f64;
+        type Error = std::convert::Infallible;
+
+        fn read_plane_field(
+            &mut self,
+            plane: &PlaneSchema,
+            field: u32,
+        ) -> Result<f64, Self::Error> {
+            Ok((self.plane_entry)(
+                plane.ordinal,
+                plane.entry(self.value, field),
+            ))
         }
-        get(&temporaries, recipe.output())
+
+        fn read_plane_lane(&mut self, plane: &PlaneSchema) -> Result<f64, Self::Error> {
+            Ok(f64::from(plane.lane(self.value)))
+        }
+
+        fn interpret_code(
+            &mut self,
+            raw: &f64,
+            _: u32,
+            bits: u32,
+            interpretation: &CodeInterpretation,
+        ) -> Result<f64, Self::Error> {
+            Ok(f64::from(interpretation.decode(*raw as u32, bits)))
+        }
+
+        fn signed_code(&mut self, code: &f64, raw: &f64, bit: u32) -> Result<f64, Self::Error> {
+            Ok(if (*raw as u32 >> bit) & 1 == 1 {
+                -code
+            } else {
+                *code
+            })
+        }
+
+        fn interpret_grid_code(
+            &mut self,
+            raw: &f64,
+            lane: &f64,
+            grid: &'static GridCodes,
+        ) -> Result<f64, Self::Error> {
+            Ok(f64::from(grid.code(*raw as u32, *lane as u32)))
+        }
+
+        fn decode_float_code(
+            &mut self,
+            raw: &f64,
+            format: FloatCodeFormat,
+        ) -> Result<f64, Self::Error> {
+            Ok(f64::from(format.decode(*raw as u32)))
+        }
+
+        fn convert_to_f32(&mut self, from: &f64, _: DType) -> Result<f64, Self::Error> {
+            Ok(*from as f32 as f64)
+        }
+
+        fn constant(
+            &mut self,
+            value: crate::reference_math::ReferenceScalar,
+        ) -> Result<f64, Self::Error> {
+            Ok(match value {
+                crate::reference_math::ReferenceScalar::F32(bits) => {
+                    f64::from(f32::from_bits(bits))
+                }
+                other => panic!("the test evaluator has no {other:?} constant"),
+            })
+        }
+
+        fn multiply(&mut self, left: &f64, right: &f64) -> Result<f64, Self::Error> {
+            Ok((left * right) as f32 as f64)
+        }
+
+        fn negate(&mut self, from: &f64) -> Result<f64, Self::Error> {
+            Ok(-from)
+        }
+
+        fn multiply_add(
+            &mut self,
+            factor: &f64,
+            multiplicand: &f64,
+            addend: &f64,
+        ) -> Result<f64, Self::Error> {
+            Ok((factor * multiplicand + addend) as f32 as f64)
+        }
+
+        fn cast(&mut self, from: &f64, _: DType, to: DType) -> Result<f64, Self::Error> {
+            assert_eq!(to, DType::F32, "the test evaluator casts to f32 only");
+            Ok(*from as f32 as f64)
+        }
+    }
+
+    /// Each floating code's fields, decoded as the native decodes read them,
+    /// give the reference value of every code.
+    #[test]
+    fn float_code_fields_decode_as_the_reference() {
+        for format in FloatCodeFormat::ALL {
+            for raw in 0..1u32 << format.bits() {
+                let bits = match format.fields() {
+                    FloatCodeFields::Exponent => match raw {
+                        0 => FloatCodeFields::EXPONENT_ZERO_BITS,
+                        255 => f32::NAN.to_bits(),
+                        exponent => exponent << 23,
+                    },
+                    FloatCodeFields::Minifloat(fields) => {
+                        let exponent = (raw >> fields.mantissa_bits) & fields.exponent_mask();
+                        let mantissa = raw & fields.mantissa_mask();
+                        let magnitude = if fields.nan
+                            && exponent == fields.exponent_mask()
+                            && mantissa == fields.mantissa_mask()
+                        {
+                            f32::NAN.to_bits()
+                        } else if exponent == 0 {
+                            (mantissa as f32 * fields.subnormal_scale()).to_bits()
+                        } else {
+                            (mantissa << (23 - fields.mantissa_bits))
+                                | ((exponent + fields.f32_exponent_offset()) << 23)
+                        };
+                        let sign = if fields.signed {
+                            (raw >> fields.sign_bit()) << 31
+                        } else {
+                            0
+                        };
+                        magnitude ^ sign
+                    }
+                };
+                let (decoded, reference) = (f32::from_bits(bits), format.decode(raw));
+                assert!(
+                    bits == reference.to_bits() || (decoded.is_nan() && reference.is_nan()),
+                    "{format:?} code {raw:#x}: fields give {decoded}, the reference {reference}"
+                );
+            }
+        }
     }
 
     /// Deterministic plane contents for a representation: packed entries
@@ -3160,6 +3704,19 @@ mod tests {
                         .count(),
                     usize::from(output != DType::F32)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn four_entries_take_each_entrys_lane_signs() {
+        for signs in GridSigns::ALL {
+            let mask = (1u32 << signs.bits()) - 1;
+            for first in 0..=mask {
+                // Each byte position sees every code, beside the others.
+                let packed = (0..4).fold(0, |packed, e| packed | (((first + 37 * e) & mask) << (8 * e)));
+                let each = (0..4).fold(0, |lanes, e| lanes | (signs.lanes((packed >> (8 * e)) & 0xff) << (8 * e)));
+                assert_eq!(signs.lanes4(packed), each, "{signs:?} {packed:#x}");
             }
         }
     }

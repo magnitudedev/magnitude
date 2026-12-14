@@ -4,6 +4,14 @@
 //! router-independent and reach models only through [`ServedModels`]; the
 //! service and the standalone engine each mount [`router`] with their own
 //! source.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"
+    )
+)]
+
 pub mod anthropic;
 pub mod chat;
 pub mod engine;
@@ -13,6 +21,7 @@ pub mod properties;
 pub mod responses;
 mod sampling;
 pub mod source;
+mod wire;
 #[cfg(test)]
 mod tests;
 
@@ -29,15 +38,16 @@ use axum::routing::{get, post};
 pub use error::{ApiError, ApiErrorBody, ErrorResponse, ModelUnavailable, ServingError};
 pub use media::MAX_HTTP_BODY_BYTES;
 pub use source::{
-    GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation, ModelLoadProgress,
-    ModelLoadStage, ServedModels,
+    BoundInvocation, GenerationEvent, GenerationStream, HostChat, LoadProgress, ModelInvocation,
+    ModelLoadProgress, ModelLoadStage, ModelLookup, ServedModels,
 };
 
-/// Protocol handler state: the model source and response identities.
+/// Protocol handler state: the model source, response identities, and shutdown signal.
 #[derive(Clone)]
 pub struct Serving {
     models: Arc<dyn ServedModels>,
     next_id: Arc<AtomicU64>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Serving {
@@ -45,11 +55,73 @@ impl Serving {
         Self {
             models,
             next_id: Arc::new(AtomicU64::new(1)),
+            shutdown: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 
     pub(crate) fn next_id(&self, prefix: &str) -> String {
         format!("{prefix}{}", self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn shutdown(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.shutdown.clone()
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        is_shutdown(&self.shutdown)
+    }
+}
+
+pub(crate) fn is_shutdown(shutdown: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    shutdown.as_ref().is_some_and(|receiver| *receiver.borrow())
+}
+
+pub(crate) async fn shutdown_triggered(
+    shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    match shutdown {
+        Some(receiver) => {
+            let _ = receiver.wait_for(|shutdown| *shutdown).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) fn until_shutdown<S: futures_util::Stream + Send + 'static>(
+    stream: S,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> impl futures_util::Stream<Item = S::Item> + Send + 'static {
+    futures_util::stream::unfold(
+        (Box::pin(stream), shutdown),
+        |(mut stream, mut shutdown)| async move {
+            tokio::select! {
+                biased;
+                () = shutdown_triggered(&mut shutdown) => None,
+                item = futures_util::StreamExt::next(&mut stream) => {
+                    item.map(|item| (item, (stream, shutdown)))
+                }
+            }
+        },
+    )
+}
+
+pub(crate) async fn or_shutdown<F, T>(
+    mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    future: F,
+) -> Result<T, ApiError>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        () = shutdown_triggered(&mut shutdown) => Err(ApiError::shutting_down()),
+        output = future => Ok(output),
     }
 }
 

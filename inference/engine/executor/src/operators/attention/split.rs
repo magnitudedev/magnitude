@@ -11,9 +11,8 @@
 //!
 //! An optional part is an `Option` on each side: its reals in the topology,
 //! its numbers in the block. [`split`] is their only constructor (the part
-//! fields are private to the attention operator) and every map keeps an
-//! `Option`'s shape, so the two agree; a builder takes them together
-//! ([`both`]), and a disagreement is an invariant violation.
+//! fields are private to this module) and every map keeps an `Option`'s shape,
+//! so the two agree; builders view them paired once through [`AttentionPair`].
 
 use super::graph::{rotary_amplitudes, rotary_components, rotary_frequencies};
 use super::pooled::{PickedBlock, PickedPlane};
@@ -23,7 +22,7 @@ use crate::planning::{AttentionForm, AttentionWidths, RoundingWords};
 use crate::programs::graph::facts::Numbers;
 use crate::programs::graph::{GraphError, draft::ControlSource};
 use crate::{AttentionShape, CandidatePool, CandidatesBinding};
-use magnitude_family_contracts::{Attention, HeadNorm, HeadWeights, IndexerKeys, WeightKind};
+use magnitude_family_contracts::{Attention, HeadNorm, HeadWeights, IndexerKeys, Pool, PoolNorm, WeightKind};
 use seismic::{Argument, Dim, Element, Table};
 use std::sync::Arc;
 
@@ -59,13 +58,13 @@ pub(crate) struct AttentionSite<'a> {
 }
 
 /// A selected read's indexer at one graph class: its static axes and its
-/// raw keys' (Window) and block keys' (Block) history rows and slab rows.
+/// pending keys' (Window) and unit keys' (Block) history rows and slab rows.
 #[derive(Clone, Copy)]
 pub(crate) struct SelectionSite {
     pub shape: crate::SelectionShape,
     /// Whether the class scores: some row of its launch has more than
-    /// `blocks` complete blocks. A class without scoring appends the
-    /// indexer's keys alone and reads every visible row.
+    /// `top` complete units. A class without scoring appends the indexer's
+    /// keys alone and reads every visible row.
     pub scored: bool,
     pub window_rows: u64,
     pub window_slab_rows: u32,
@@ -102,10 +101,10 @@ pub(crate) struct AttentionTopology<R = Argument<f64>, T = Table> {
     /// The optional parts' reals, each present exactly where
     /// [`AttentionBlock`] holds the part.
     /// Source 0's key rounding's floor (`KR`).
-    pub(in crate::operators::attention) key_rounding: Option<R>,
-    pub(in crate::operators::attention) low_rank_query: Option<LowRankReals<R>>,
-    pub(in crate::operators::attention) selection: Option<SelectionReals<R>>,
-    pub(in crate::operators::attention) picked: Option<PickedReals<R>>,
+    key_rounding: Option<R>,
+    low_rank_query: Option<LowRankReals<R>>,
+    selection: Option<SelectionReals<R>>,
+    picked: Option<PickedReals<R>>,
 }
 
 /// The rotary table's three columns: per rotated pair, its coordinate axis
@@ -119,49 +118,51 @@ pub(crate) struct RotaryTables<T> {
 
 /// A low-rank query's `qr` norm's epsilon.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LowRankReals<R> {
-    pub epsilon: R,
+struct LowRankReals<R> {
+    epsilon: R,
 }
 
-/// A selected read's query norm's epsilon.
+/// A selected read's reals: its keys' norm's epsilon (`pool_rows`) and its
+/// indexer's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SelectionReals<R> {
-    pub epsilon: R,
+struct SelectionReals<R> {
+    key_epsilon: R,
+    indexer: IndexedReals<R>,
 }
 
 /// An index-list source's reals: none for a reused one's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PickedReals<R> {
+enum PickedReals<R> {
     Reused,
     Indexed(IndexedReals<R>),
 }
 
 /// An indexing source's reals.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct IndexedReals<R> {
+struct IndexedReals<R> {
     /// Its query heads' own norm's epsilon, if they have one
     /// (`IndexerQuery::norm`).
-    pub query_norm: Option<R>,
+    query_norm: Option<R>,
     /// The epsilon of the norm of the keys it writes
     /// (`IndexerKeys::Latent`); none for keys it shares with their owner.
-    pub key_norm: Option<R>,
+    key_norm: Option<R>,
     /// Its score scale.
-    pub scale: R,
+    scale: R,
     /// Its query's and written keys' roundings' floors, each present
     /// exactly where [`IndexedSource`] holds the rounding.
-    pub(in crate::operators::attention) query_rounding: Option<R>,
-    pub(in crate::operators::attention) key_rounding: Option<R>,
+    query_rounding: Option<R>,
+    key_rounding: Option<R>,
     /// An own source's rows' reals, present exactly where
     /// [`IndexedSource::own`] is.
-    pub(in crate::operators::attention) own: Option<OwnReals<R>>,
+    own: Option<OwnReals<R>>,
 }
 
 /// An own source's rows' norm's epsilon and its rounding's floor, present
 /// exactly where [`OwnRows::rounding`] is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct OwnReals<R> {
-    pub epsilon: R,
-    pub(in crate::operators::attention) rounding: Option<R>,
+struct OwnReals<R> {
+    epsilon: R,
+    rounding: Option<R>,
 }
 
 impl<R, T> Numbers<R> for AttentionTopology<R, T> {
@@ -182,20 +183,30 @@ impl<R, T> Numbers<R> for AttentionTopology<R, T> {
             rotary: self.rotary,
             key_rounding: self.key_rounding.map(&mut *f),
             low_rank_query: self.low_rank_query.map(|part| LowRankReals { epsilon: f(part.epsilon) }),
-            selection: self.selection.map(|part| SelectionReals { epsilon: f(part.epsilon) }),
+            selection: self.selection.map(|part| SelectionReals {
+                key_epsilon: f(part.key_epsilon),
+                indexer: part.indexer.map(&mut *f),
+            }),
             picked: self.picked.map(|picked| match picked {
                 PickedReals::Reused => PickedReals::Reused,
-                PickedReals::Indexed(reals) => PickedReals::Indexed(IndexedReals {
-                    query_norm: reals.query_norm.map(&mut *f),
-                    key_norm: reals.key_norm.map(&mut *f),
-                    scale: f(reals.scale),
-                    query_rounding: reals.query_rounding.map(&mut *f),
-                    key_rounding: reals.key_rounding.map(&mut *f),
-                    own: reals.own.map(|own| OwnReals {
-                        epsilon: f(own.epsilon),
-                        rounding: own.rounding.map(&mut *f),
-                    }),
-                }),
+                PickedReals::Indexed(reals) => PickedReals::Indexed(reals.map(&mut *f)),
+            }),
+        }
+    }
+}
+
+impl<R> Numbers<R> for IndexedReals<R> {
+    type Of<E> = IndexedReals<E>;
+    fn map<E>(self, f: &mut impl FnMut(R) -> E) -> IndexedReals<E> {
+        IndexedReals {
+            query_norm: self.query_norm.map(&mut *f),
+            key_norm: self.key_norm.map(&mut *f),
+            scale: f(self.scale),
+            query_rounding: self.query_rounding.map(&mut *f),
+            key_rounding: self.key_rounding.map(&mut *f),
+            own: self.own.map(|own| OwnReals {
+                epsilon: f(own.epsilon),
+                rounding: own.rounding.map(&mut *f),
             }),
         }
     }
@@ -232,14 +243,107 @@ impl<R, T> AttentionTopology<R, T> {
     }
 }
 
-/// An optional part's two sides together: its numbers and its reals, which
-/// [`split`] makes present together.
-///
-/// # Panics
-///
-/// Where one side holds the part and the other does not: no split makes
-/// such a pair.
-pub(in crate::operators::attention) fn both<'n, 'r, N, R>(
+/// A rounding specification's two sides together: its word axes (`D`) and
+/// its amax floor (`R`).
+pub(in crate::operators::attention) type RoundingPart<'a, D = Dim, R = Argument<f64>> =
+    (&'a RoundingWords<D>, &'a R);
+
+/// An attention block's optional parts paired once at the module boundary so
+/// every optional part's numbers and reals travel together.
+#[derive(Debug)]
+pub(in crate::operators::attention) struct AttentionPair<'a, D = Dim, R = Argument<f64>> {
+    pub key_rounding: Option<RoundingPart<'a, D, R>>,
+    pub low_rank_query: Option<LowRankPart<'a, D, R>>,
+    pub selection: Option<SelectionPart<'a, D, R>>,
+    pub picked: Option<PickedPart<'a, D, R>>,
+}
+
+impl<D, R> Clone for AttentionPair<'_, D, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D, R> Copy for AttentionPair<'_, D, R> {}
+
+/// A low-rank query's rank and `qr` norm epsilon together.
+#[derive(Debug)]
+pub(in crate::operators::attention) struct LowRankPart<'a, D = Dim, R = Argument<f64>> {
+    pub rank: &'a D,
+    pub epsilon: &'a R,
+}
+
+impl<D, R> Clone for LowRankPart<'_, D, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D, R> Copy for LowRankPart<'_, D, R> {}
+
+/// A selected read's numbers, key-norm epsilon and paired indexer together.
+#[derive(Debug)]
+pub(in crate::operators::attention) struct SelectionPart<'a, D = Dim, R = Argument<f64>> {
+    pub read: &'a SelectedRead<D>,
+    pub key_epsilon: &'a R,
+    pub indexer: IndexedPart<'a, D, R>,
+}
+
+impl<D, R> Clone for SelectionPart<'_, D, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D, R> Copy for SelectionPart<'_, D, R> {}
+
+/// An index-list source's two sides together.
+#[derive(Debug)]
+pub(in crate::operators::attention) enum PickedPart<'a, D = Dim, R = Argument<f64>> {
+    Reused { plane: &'a Plane<D> },
+    Indexed(IndexedPart<'a, D, R>),
+}
+
+impl<D, R> Clone for PickedPart<'_, D, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D, R> Copy for PickedPart<'_, D, R> {}
+
+/// An indexing source's numbers and reals paired together, including its
+/// roundings and optional own rows.
+#[derive(Debug)]
+pub(in crate::operators::attention) struct IndexedPart<'a, D = Dim, R = Argument<f64>> {
+    pub source: &'a IndexedSource<D>,
+    pub query_norm: Option<&'a R>,
+    pub key_norm: Option<&'a R>,
+    pub scale: &'a R,
+    pub query_rounding: Option<RoundingPart<'a, D, R>>,
+    pub key_rounding: Option<RoundingPart<'a, D, R>>,
+    pub own: Option<OwnPart<'a, D, R>>,
+}
+
+impl<D, R> Clone for IndexedPart<'_, D, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D, R> Copy for IndexedPart<'_, D, R> {}
+
+/// An own source's rows, norm epsilon and optional rounding paired together.
+#[derive(Debug)]
+pub(in crate::operators::attention) struct OwnPart<'a, D = Dim, R = Argument<f64>> {
+    pub rows: &'a OwnRows<D>,
+    pub epsilon: &'a R,
+    pub rounding: Option<RoundingPart<'a, D, R>>,
+}
+
+impl<D, R> Clone for OwnPart<'_, D, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<D, R> Copy for OwnPart<'_, D, R> {}
+
+fn both<'n, 'r, N, R>(
     numbers: &'n Option<N>,
     reals: &'r Option<R>,
     part: &str,
@@ -251,27 +355,68 @@ pub(in crate::operators::attention) fn both<'n, 'r, N, R>(
     }
 }
 
-/// An index-list source's two sides together ([`both`]).
-pub(in crate::operators::attention) enum PickedPart<'n, D, R> {
-    Reused { plane: &'n Plane<D> },
-    Indexed { source: &'n IndexedSource<D>, reals: &'n IndexedReals<R> },
+fn own_part<'a, D, R>(rows: &'a OwnRows<D>, reals: &'a OwnReals<R>) -> OwnPart<'a, D, R> {
+    OwnPart {
+        rows,
+        epsilon: &reals.epsilon,
+        rounding: both(&rows.rounding, &reals.rounding, "own rows' rounding"),
+    }
 }
 
-/// A block's index-list source with its reals, if it has one.
-///
-/// # Panics
-///
-/// Where the two sides disagree: no split makes such a pair.
-pub(in crate::operators::attention) fn picked<'n, D, R, T>(
-    topology: &'n AttentionTopology<R, T>,
-    numbers: &'n AttentionBlock<D>,
-) -> Option<PickedPart<'n, D, R>> {
-    match both(&numbers.picked, &topology.picked, "index-list source")? {
-        (PickedSource::Reused { plane }, PickedReals::Reused) => Some(PickedPart::Reused { plane }),
-        (PickedSource::Indexed(source), PickedReals::Indexed(reals)) => {
-            Some(PickedPart::Indexed { source, reals })
+fn indexed_part<'a, D, R>(
+    source: &'a IndexedSource<D>,
+    reals: &'a IndexedReals<R>,
+) -> IndexedPart<'a, D, R> {
+    IndexedPart {
+        source,
+        query_norm: reals.query_norm.as_ref(),
+        key_norm: reals.key_norm.as_ref(),
+        scale: &reals.scale,
+        query_rounding: both(&source.query_rounding, &reals.query_rounding, "indexer query rounding"),
+        key_rounding: both(&source.key_rounding, &reals.key_rounding, "indexer key rounding"),
+        own: both(&source.own, &reals.own, "own rows").map(|(rows, reals)| own_part(rows, reals)),
+    }
+}
+
+impl<'a, D, R> AttentionPair<'a, D, R> {
+    /// Pair `topology` and `numbers` once, joining every optional part.
+    ///
+    /// # Panics
+    ///
+    /// Where the two sides disagree on any optional part: no [`split`] makes
+    /// such a pair.
+    pub(in crate::operators::attention) fn of<T>(
+        topology: &'a AttentionTopology<R, T>,
+        numbers: &'a AttentionBlock<D>,
+    ) -> Self {
+        let key_rounding = both(&numbers.key_rounding, &topology.key_rounding, "key rounding");
+        let low_rank_query = both(&numbers.low_rank_query, &topology.low_rank_query, "low-rank query")
+            .map(|(numbers, reals)| LowRankPart {
+                rank: &numbers.rank,
+                epsilon: &reals.epsilon,
+            });
+        let selection = both(&numbers.selection, &topology.selection, "selected read").map(
+            |(read, reals)| SelectionPart {
+                read,
+                key_epsilon: &reals.key_epsilon,
+                indexer: indexed_part(&read.source, &reals.indexer),
+            },
+        );
+        let picked = both(&numbers.picked, &topology.picked, "index-list source").map(
+            |pair| match pair {
+                (PickedSource::Reused { plane }, PickedReals::Reused) => PickedPart::Reused { plane },
+                (PickedSource::Indexed(source), PickedReals::Indexed(reals)) => {
+                    PickedPart::Indexed(indexed_part(source, reals))
+                }
+                _ => panic!("an attention block's index-list source numbers and reals disagree"),
+            },
+        );
+        Self {
+            key_rounding,
+            low_rank_query,
+            selection,
+            picked,
         }
-        _ => panic!("an attention block's index-list source numbers and reals disagree"),
     }
 }
 
@@ -293,11 +438,12 @@ pub(crate) struct AttentionBlock<D = Dim> {
     /// The entries' `gate_function` code.
     pub gate_function: D,
     /// Source 0's key rounding's scalars (`KR`).
-    pub(in crate::operators::attention) key_rounding: Option<RoundingWords<D>>,
-    pub(in crate::operators::attention) low_rank_query: Option<LowRankQuery<D>>,
+    key_rounding: Option<RoundingWords<D>>,
+    low_rank_query: Option<LowRankQuery<D>>,
     pub(in crate::operators::attention) grouped: Option<GroupedOutput<D>>,
-    pub(in crate::operators::attention) selection: Option<SelectedRead<D>>,
-    pub(in crate::operators::attention) picked: Option<PickedSource<D>>,
+    pub(in crate::operators::attention) absorbed: Option<AbsorbedQuery<D>>,
+    selection: Option<SelectedRead<D>>,
+    picked: Option<PickedSource<D>>,
 }
 
 impl<D: Clone> AttentionBlock<D> {
@@ -316,13 +462,36 @@ impl<D: Clone> AttentionBlock<D> {
         if let Some(PickedSource::Indexed(source)) = &mut self.picked {
             source.spans = segments.clone();
         }
+        if let Some(read) = &mut self.selection {
+            read.source.spans = segments.clone();
+        }
+    }
+}
+
+impl AttentionBlock {
+    /// `Q`: the rows the query projection (a low-rank query's up) yields:
+    /// the attended query rows, or an absorbed query's heads at their own
+    /// width.
+    pub(crate) fn query_projection_rows(&self, form: &AttentionForm) -> Dim {
+        match &self.absorbed {
+            None => self.widths.query_rows(form),
+            Some(absorbed) => &absorbed.heads * &absorbed.width,
+        }
     }
 }
 
 /// A low-rank query's rank.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LowRankQuery<D = Dim> {
-    pub rank: D,
+struct LowRankQuery<D = Dim> {
+    rank: D,
+}
+
+/// An absorbed query's `project_rows` axes (`AbsorbedQueryShape`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AbsorbedQuery<D = Dim> {
+    pub heads: D,
+    pub width: D,
+    pub keys: D,
 }
 
 /// A grouped output's `project_rows` axes.
@@ -333,18 +502,31 @@ pub(crate) struct GroupedOutput<D = Dim> {
     pub rank: D,
 }
 
-/// A selected read at one class: whether the class scores, its axes and
-/// its history domains' planes.
+/// A selected read over token rows at one class: whether the class scores,
+/// its units of `block` keys and its bitmap's `words`, its keys' pooling
+/// into the Window `window` and the Block plane its indexer `source` scores
+/// (`source.plane`: its list is the Block read's visible spans, `source.scores`
+/// its units; its picks are unit ordinals, `graph::select`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SelectedRead<D = Dim> {
     pub scored: bool,
-    pub heads: D,
-    pub width: D,
+    /// Whether its indexer's query projects the low-rank query's `qr` rows
+    /// (`IndexerInput::QueryRank`), not `x`.
+    pub query_rank: bool,
     pub block: D,
-    pub blocks: D,
     pub words: D,
     pub window: Plane<D>,
-    pub blocks_plane: Plane<D>,
+    pub keys: SelectedKeys,
+    pub source: IndexedSource<D>,
+}
+
+/// A selected read's key pooling (`pool_rows`' `GT`, `PR`, `TN`): softmax
+/// gated, with a per-place gate term, normed per token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SelectedKeys {
+    pub gated: bool,
+    pub place: bool,
+    pub token_norm: bool,
 }
 
 /// A history plane's rows and slab rows.
@@ -357,7 +539,7 @@ pub(crate) struct Plane<D = Dim> {
 /// An index-list source: another layer's picks over a plane, or its own
 /// indexer's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum PickedSource<D = Dim> {
+enum PickedSource<D = Dim> {
     Reused { plane: Plane<D> },
     Indexed(IndexedSource<D>),
 }
@@ -378,10 +560,10 @@ pub(crate) struct IndexedSource<D = Dim> {
     /// Whether its head weights are projected (`HeadWeights::Projected`).
     pub head_weights: bool,
     /// Its query's and written keys' roundings' scalars.
-    pub(in crate::operators::attention) query_rounding: Option<RoundingWords<D>>,
-    pub(in crate::operators::attention) key_rounding: Option<RoundingWords<D>>,
+    query_rounding: Option<RoundingWords<D>>,
+    key_rounding: Option<RoundingWords<D>>,
     /// An own source's rows; none for a Reindex source.
-    pub(in crate::operators::attention) own: Option<OwnRows<D>>,
+    own: Option<OwnRows<D>>,
 }
 
 /// The candidates an indexer scores: every complete unit, every unit while
@@ -398,7 +580,7 @@ pub(crate) enum Candidates<D = Dim> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct OwnRows<D = Dim> {
     pub gated: bool,
-    pub(in crate::operators::attention) rounding: Option<RoundingWords<D>>,
+    rounding: Option<RoundingWords<D>>,
     pub rate: D,
     pub window: Option<Plane<D>>,
 }
@@ -456,15 +638,19 @@ impl<D> Numbers<D> for AttentionBlock<D> {
                 inputs: f(grouped.inputs),
                 rank: f(grouped.rank),
             }),
+            absorbed: self.absorbed.map(|absorbed| AbsorbedQuery {
+                heads: f(absorbed.heads),
+                width: f(absorbed.width),
+                keys: f(absorbed.keys),
+            }),
             selection: self.selection.map(|read| SelectedRead {
                 scored: read.scored,
-                heads: f(read.heads),
-                width: f(read.width),
+                query_rank: read.query_rank,
                 block: f(read.block),
-                blocks: f(read.blocks),
                 words: f(read.words),
                 window: read.window.map(&mut *f),
-                blocks_plane: read.blocks_plane.map(&mut *f),
+                keys: read.keys,
+                source: read.source.map(&mut *f),
             }),
             picked: self.picked.map(|picked| match picked {
                 PickedSource::Reused { plane } => PickedSource::Reused { plane: plane.map(&mut *f) },
@@ -483,7 +669,7 @@ pub(crate) fn split(
     let attention = site.operator;
     let selected = match (site.selection, operator::admitted_selection(attention)) {
         (None, _) => None,
-        (Some(selection), Some(read)) => Some((selection, read)),
+        (Some(selection), Some(read)) => Some(split_selected(selection, read, site.segments)),
         (Some(_), None) => {
             return Err("a selected attention block's operator reads every visible row".into());
         }
@@ -510,7 +696,7 @@ pub(crate) fn split(
         },
         key_rounding: key_rounding.1,
         low_rank_query: low_rank_query.map(|(_, epsilon)| LowRankReals { epsilon }),
-        selection: selected.map(|(_, read)| SelectionReals { epsilon: read.query_norm.epsilon }),
+        selection: selected.as_ref().map(|(_, reals)| reals.clone()),
         picked: picked.as_ref().map(|(_, reals)| reals.clone()),
     };
     let numbers = AttentionBlock {
@@ -528,22 +714,12 @@ pub(crate) fn split(
             inputs: grouped.inputs,
             rank: grouped.rank,
         }),
-        selection: selected.map(|(selection, _)| SelectedRead {
-            scored: selection.scored,
-            heads: selection.shape.heads,
-            width: selection.shape.width,
-            block: selection.shape.block,
-            blocks: selection.shape.blocks,
-            words: selection.shape.words,
-            window: Plane {
-                rows: selection.window_rows,
-                slab_rows: u64::from(selection.window_slab_rows),
-            },
-            blocks_plane: Plane {
-                rows: selection.block_rows,
-                slab_rows: u64::from(selection.block_slab_rows),
-            },
+        absorbed: operator::absorbed_query(attention).map(|absorbed| AbsorbedQuery {
+            heads: absorbed.heads,
+            width: absorbed.width,
+            keys: absorbed.keys,
         }),
+        selection: selected.map(|(numbers, _)| numbers),
         picked: picked.map(|(numbers, _)| numbers),
     };
     Ok((topology, numbers))
@@ -556,6 +732,66 @@ fn bytes<V, const N: usize>(values: Vec<V>, of: fn(V) -> [u8; N]) -> Arc<[u8]> {
 
 fn plane(plane: PickedPlane) -> Plane<u64> {
     Plane { rows: plane.rows, slab_rows: u64::from(plane.slab_rows) }
+}
+
+/// [`split`] of a selected read over token rows at a class of `segments`
+/// visible spans: its numbers and its reals. Its indexer's list is the
+/// Block read's spans and its scores every unit the bitmap covers.
+fn split_selected(
+    site: SelectionSite,
+    read: operator::SelectedRead<'_>,
+    segments: u64,
+) -> (SelectedRead<u64>, SelectionReals<f64>) {
+    let indexer = read.indexer;
+    let (query_rounding, key_rounding) = operator::indexer_roundings(indexer);
+    let (query_rounding, query_floor) = query_rounding.part().unzip();
+    let (key_rounding, key_floor) = key_rounding.part().unzip();
+    let block = Plane { rows: site.block_rows, slab_rows: u64::from(site.block_slab_rows) };
+    let numbers = SelectedRead {
+        scored: site.scored,
+        query_rank: matches!(indexer.query.input, magnitude_family_contracts::IndexerInput::QueryRank),
+        block: site.shape.block,
+        words: site.shape.words,
+        window: Plane { rows: site.window_rows, slab_rows: u64::from(site.window_slab_rows) },
+        keys: SelectedKeys {
+            gated: matches!(read.keys.pool, Pool::SoftmaxGated { .. }),
+            place: matches!(read.keys.pool, Pool::SoftmaxGated { position: Some(_), .. }),
+            token_norm: matches!(read.keys.norm, PoolNorm::Token { .. }),
+        },
+        source: IndexedSource {
+            plane: block,
+            heads: indexer.heads,
+            width: indexer.width,
+            top: indexer.top,
+            spans: segments,
+            scores: site.shape.units(),
+            candidates: Candidates::All,
+            head_weights: matches!(indexer.head_weights, HeadWeights::Projected(_)),
+            query_rounding,
+            key_rounding,
+            own: None,
+        },
+    };
+    let reals = SelectionReals {
+        key_epsilon: match &read.keys.norm {
+            PoolNorm::Pooled(norm) => norm.epsilon,
+            PoolNorm::Token { norm, .. } => norm.epsilon,
+        },
+        indexer: IndexedReals {
+            query_norm: match &indexer.query.norm {
+                HeadNorm::Rms(norm) => Some(norm.epsilon),
+                HeadNorm::L2Clip { epsilon, .. } => Some(*epsilon),
+                HeadNorm::None => None,
+            },
+            // `pool_rows` writes the keys; the indexer writes none.
+            key_norm: None,
+            scale: indexer.scale,
+            query_rounding: query_floor,
+            key_rounding: key_floor,
+            own: None,
+        },
+    };
+    (numbers, reals)
 }
 
 /// [`split`] of an index-list source: its numbers and its reals.
@@ -598,6 +834,7 @@ fn split_picked(picked: PickedBlock<'_>) -> (PickedSource<u64>, PickedReals<f64>
     let reals = IndexedReals {
         query_norm: match &indexer.query.norm {
             HeadNorm::Rms(norm) => Some(norm.epsilon),
+            HeadNorm::L2Clip { epsilon, .. } => Some(*epsilon),
             HeadNorm::None => None,
         },
         key_norm: match &indexer.keys {
@@ -610,7 +847,7 @@ fn split_picked(picked: PickedBlock<'_>) -> (PickedSource<u64>, PickedReals<f64>
         scale: indexer.scale,
         query_rounding: query_floor,
         key_rounding: key_floor,
-        own: own.zip(own_rounding).map(|(own, (_, rounding))| OwnReals { epsilon: own.rows.norm.epsilon, rounding }),
+        own: own.zip(own_rounding).map(|(own, (_, rounding))| OwnReals { epsilon: super::admitted_pooled_norm(own.rows).epsilon, rounding }),
     };
     (PickedSource::Indexed(numbers), PickedReals::Indexed(reals))
 }

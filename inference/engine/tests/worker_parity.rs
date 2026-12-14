@@ -16,16 +16,14 @@ use magnitude_engine::{
         standard_service_limits, ModelPolicy, PackageOptions, ProjectorSelection, ResolvedMethod,
     },
     worker::{
-        connect_worker,
-        protocol::{HostMessage, WorkerMessage},
-        serve_worker,
-        transport::{stdio_worker_transport, FramedTransport},
-        RequestEvent, RequestOptions,
+        connect_worker, serve_worker, start_worker_process,
+        transport::worker_process_transport,
+        RequestEvent, RequestOptions, WorkerEnd, WorkerProcess, WorkerReport,
     },
     LoadAttempt,
 };
 use magnitude_executor::{
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     ExecutionPath, UnpreparedUnits,
 };
 use magnitude_generation::{
@@ -36,7 +34,7 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::pin,
-    process::{Command, Stdio},
+    process::Command,
     sync::Arc,
     task::{Context, Poll, Wake, Waker},
     time::Instant,
@@ -79,18 +77,18 @@ fn arguments() -> Result<Option<Arguments>, String> {
 
 fn configuration(arguments: &Arguments) -> EngineConfiguration {
     EngineConfiguration {
-        package: PackageOptions {
-            target: arguments.model.clone(),
-            projector: ProjectorSelection::Disabled,
-            draft: None,
-        },
+        package: PackageOptions::single(
+            arguments.model.clone(),
+            ProjectorSelection::Disabled,
+            None,
+        ),
         model: ModelPolicy::default(),
         context_tokens: Some(4096),
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: arguments.device,
         kernel_cache: arguments.cache_dir.clone(),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
 }
 
@@ -120,7 +118,7 @@ fn generate(engine: &ReadyEngine, tokens: usize) -> Result<(Vec<TokenId>, Finish
         .tokenizer()
         .encode(PROMPT, magnitude_engine::inputs::SpecialTokens::Recognize)?;
     let input = host
-        .prepare_input(prompt, &[])
+        .prepare_input(prompt, Vec::new(), &[])
         .map_err(|error| error.to_string())?;
     let method = match engine.ready_info().model.method {
         ResolvedMethod::Plain => MethodChoice::Plain,
@@ -223,17 +221,10 @@ fn worker_process(arguments: &Arguments) -> Result<(Vec<TokenId>, FinishReason),
         .map_err(|error| error.to_string())?;
     eprintln!("worker process: preview {preview:?}");
     let started = Instant::now();
-    let mut child = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
-        .arg("--worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let transport = FramedTransport::<_, _, WorkerMessage, HostMessage>::new(
-        child.stdout.take().ok_or("worker stdout")?,
-        child.stdin.take().ok_or("worker stdin")?,
-    );
+    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command.arg("--worker");
+    let WorkerProcess { transport, retire } =
+        start_worker_process(&mut command).map_err(|error| error.to_string())?;
     // The gate compares serving, not preparation: both workers serve what
     // the kernel cache holds, and canonical defaults for the rest.
     let LoadAttempt::Loaded(connection) = connect_worker(
@@ -245,8 +236,7 @@ fn worker_process(arguments: &Arguments) -> Result<(Vec<TokenId>, FinishReason),
     else {
         return Err("a load serving canonical defaults stopped unprepared".into());
     };
-    let engine =
-        ReadyEngine::new(Arc::new(resolved.host), connection).map_err(|error| error.to_string())?;
+    let engine = ReadyEngine::new(resolved.host, *connection).map_err(|error| error.to_string())?;
     eprintln!(
         "worker process: ready in {:.2} s",
         started.elapsed().as_secs_f64()
@@ -262,16 +252,22 @@ fn worker_process(arguments: &Arguments) -> Result<(Vec<TokenId>, FinishReason),
         .client()
         .shutdown()
         .map_err(|error| error.to_string())?;
-    let status = child.wait().map_err(|error| error.to_string())?;
-    if !status.success() {
-        return Err(format!("worker process exited with {status}"));
+    let ended = retire(WorkerReport::Reported)?;
+    match ended {
+        WorkerEnd::Exited(status) if status.success() => {}
+        other => return Err(format!("worker process exited abnormally: {other}")),
     }
     result
 }
 
 fn main() {
+    magnitude_executor::main("magnitude-main", start)
+}
+
+fn start() {
     if std::env::args().nth(1).as_deref() == Some("--worker") {
-        let served = serve_worker(stdio_worker_transport());
+        let transport = worker_process_transport().expect("open worker process transport");
+        let served = serve_worker(transport);
         eprintln!("worker process: exited: {:?}", served.exit);
         let code = match served.exit {
             magnitude_engine::worker::WorkerExit::Shutdown => 0,

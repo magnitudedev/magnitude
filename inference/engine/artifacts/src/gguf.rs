@@ -3,19 +3,26 @@
 //! Tensor bytes are not decoded or uploaded here. `TensorSlice` describes the
 //! validated stored range; residency code chooses its numerical interpretation.
 
-use crate::{ArtifactIdentity, Error, FileSource};
+use crate::{ArtifactIdentity, Error, FileSource, SplitError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    fmt,
     io::{Read, Seek, SeekFrom},
+    ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
 };
 
 mod walk;
 
 pub use walk::{
-    Entry, EntryHead, HEADER_LIMIT, Header, HeaderBytes, Preamble, Prefix, TensorInfo, Walk, walk,
+    walk, Absence, Entry, EntryHead, Header, HeaderBytes, Preamble, Prefix, SharedHeader, Skeleton,
+    TensorInfo, Walk, HEADER_LIMIT,
 };
 
 /// The `general.architecture` a multimodal projector declares.
@@ -38,18 +45,76 @@ pub enum Scalar {
     Float(f64),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
+#[cfg_attr(any(test, feature = "equality"), derive(PartialEq))]
 pub enum Value {
     Scalar(Scalar),
     Array(Array),
 }
 
-/// One GGUF metadata array. A GGUF array has a single element type, so its elements are held
-/// unboxed in one buffer of that type rather than as a [`Scalar`] (and, for text, an allocation)
-/// apiece: a tokenizer's hundreds of thousands of pieces, merges, scores and kinds then take about
-/// the bytes they occupy in the file, where boxed scalars took several times that.
+/// One GGUF metadata array: how many elements it holds, what kind ([`Self::kind`]), and the
+/// elements ([`Self::elements`]).
+///
+/// An array read from a header holds its payload as the bytes it occupies there: a span of the
+/// header's bytes shared by every array read from them, or, for an array read from a header
+/// skeleton ([`read_skeleton`]), the content-addressed file the skeleton names for it, read and
+/// checked against its sha256 when its elements are first needed. It decodes and checks the
+/// payload the first time its elements are read, and its clones share that result. An array
+/// built in code, or detached from its header ([`Directory::detach`]), holds its elements alone,
+/// shared by its clones.
+#[derive(Clone)]
+pub struct Array(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Decoded(Arc<Elements>),
+    Stored(Arc<Stored>),
+}
+
+/// An array read from a header: `count` elements stored as `stored` in `order`.
+struct Stored {
+    /// The entry's key, which a payload that can't be read is reported by.
+    key: String,
+    stored: ValueType,
+    order: ByteOrder,
+    count: usize,
+    payload: Payload,
+    decoded: OnceLock<Elements>,
+    /// Whether a payload apart from its skeleton failed to read ([`Array::lost_payload`]).
+    lost: AtomicBool,
+}
+
+/// Where a read array's payload is.
+enum Payload {
+    /// A range of the header's bytes, shared with every other array read from them.
+    Held {
+        bytes: Arc<walk::HeaderBacking>,
+        range: Range<usize>,
+    },
+    /// Apart from the skeleton the array was read from ([`Absence`]), read when first needed
+    /// ([`verified`]).
+    Apart {
+        absence: Absence,
+        read: OnceLock<Arc<Vec<u8>>>,
+    },
+}
+
+/// What the elements of an array are, known whether or not its payload has been read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    String,
+    Bool,
+    Unsigned,
+    Signed,
+    Float,
+}
+
+/// The elements of a GGUF metadata array. A GGUF array has a single element type, so its elements
+/// are held unboxed in one buffer of that type rather than as a [`Scalar`] (and, for text, an
+/// allocation) apiece: a tokenizer's hundreds of thousands of pieces, merges, scores and kinds then
+/// take about the bytes they occupy in the file, where boxed scalars took several times that.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Array {
+pub enum Elements {
     String(Strings),
     Bool(Vec<bool>),
     Unsigned(Vec<u64>),
@@ -64,7 +129,7 @@ pub struct Strings {
     ends: Vec<u32>,
 }
 
-/// One element of an [`Array`].
+/// One element of an [`Elements`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Element<'a> {
     String(&'a str),
@@ -75,6 +140,14 @@ pub enum Element<'a> {
 }
 
 impl Strings {
+    /// Room for `count` strings of `text` bytes in all.
+    fn with_capacity(count: usize, text: usize) -> Self {
+        Self {
+            text: String::with_capacity(text),
+            ends: Vec::with_capacity(count),
+        }
+    }
+
     fn push(&mut self, value: &str) -> Result<(), Error> {
         self.text.push_str(value);
         self.ends.push(
@@ -117,7 +190,17 @@ impl<S: AsRef<str>> FromIterator<S> for Strings {
     }
 }
 
-impl Array {
+impl Elements {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::String(_) => Kind::String,
+            Self::Bool(_) => Kind::Bool,
+            Self::Unsigned(_) => Kind::Unsigned,
+            Self::Signed(_) => Kind::Signed,
+            Self::Float(_) => Kind::Float,
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::String(values) => values.len(),
@@ -145,13 +228,262 @@ impl Array {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Element<'_>> + '_ {
         (0..self.len()).map(|index| self.get(index).expect("an index below the length"))
     }
+}
+
+impl Stored {
+    /// The payload's bytes: the header's, or the verified bytes a skeleton names for it
+    /// ([`verified`]), fetched once.
+    fn payload(&self) -> Result<&[u8], Error> {
+        match &self.payload {
+            Payload::Held { bytes, range } => Ok(&bytes[range.clone()]),
+            Payload::Apart { absence, read } => {
+                if let Some(bytes) = read.get() {
+                    return Ok(bytes);
+                }
+                let bytes = verified(&self.key, absence)
+                    .inspect_err(|_| self.lost.store(true, Ordering::Relaxed))?;
+                Ok(read.get_or_init(|| bytes))
+            }
+        }
+    }
+}
+
+/// The bytes `absence` names for the array of `key`: its file's (no more of it read than one byte
+/// past its length), checked to be its length and to have its sha256, and so the bytes the header
+/// cache wrote ([`Error::PayloadRead`] when they can't be read, [`Error::DamagedPayload`] when
+/// they aren't those). Verified bytes are
+/// shared by their digest while any array holds them, so another header with the same payload
+/// (a tokenizer many models share) reads and hashes nothing; once no array holds them they are
+/// freed, and the next reader verifies them again. Nothing is remembered as verified apart from
+/// the bytes themselves.
+fn verified(key: &str, absence: &Absence) -> Result<Arc<Vec<u8>>, Error> {
+    static VERIFIED: OnceLock<Mutex<HashMap<[u8; 32], Weak<Vec<u8>>>>> = OnceLock::new();
+    let shared = VERIFIED.get_or_init(Mutex::default);
+    let held = |shared: &HashMap<[u8; 32], Weak<Vec<u8>>>| {
+        shared
+            .get(&absence.digest)
+            .and_then(Weak::upgrade)
+            .filter(|bytes| bytes.len() == absence.length)
+    };
+    let lock = || {
+        shared
+            .lock()
+            .expect("no reader panics holding the verified payloads")
+    };
+    if let Some(bytes) = held(&*lock()) {
+        return Ok(bytes);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&absence.file)
+        .and_then(|file| file.take(absence.length as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|error| Error::PayloadRead {
+            key: key.to_owned(),
+            error,
+        })?;
+    if bytes.len() != absence.length || sha256(&bytes) != absence.digest {
+        return Err(Error::DamagedPayload {
+            key: key.to_owned(),
+        });
+    }
+    let bytes = Arc::new(bytes);
+    let mut verified = lock();
+    if let Some(bytes) = held(&*verified) {
+        return Ok(bytes);
+    }
+    verified.retain(|_, bytes| bytes.strong_count() > 0);
+    verified.insert(absence.digest, Arc::downgrade(&bytes));
+    Ok(bytes)
+}
+
+impl Array {
+    /// The array of `key`, `count` elements stored as `stored` in `order`, whose payload is
+    /// `bytes[range]`, which the walk hopped as that many such elements.
+    fn held(
+        key: &str,
+        stored: ValueType,
+        order: ByteOrder,
+        count: usize,
+        bytes: Arc<walk::HeaderBacking>,
+        range: Range<usize>,
+    ) -> Self {
+        Self::stored(key, stored, order, count, Payload::Held { bytes, range })
+    }
+
+    /// The array of `key`, read from a skeleton whose `absence` its payload is, which the walk
+    /// passed as `count` elements stored as `stored` in `order`.
+    fn apart(
+        key: &str,
+        stored: ValueType,
+        order: ByteOrder,
+        count: usize,
+        absence: Absence,
+    ) -> Self {
+        let read = OnceLock::new();
+        Self::stored(key, stored, order, count, Payload::Apart { absence, read })
+    }
+
+    fn stored(
+        key: &str,
+        stored: ValueType,
+        order: ByteOrder,
+        count: usize,
+        payload: Payload,
+    ) -> Self {
+        Self(Repr::Stored(Arc::new(Stored {
+            key: key.to_owned(),
+            stored,
+            order,
+            count,
+            payload,
+            decoded: OnceLock::new(),
+            lost: AtomicBool::new(false),
+        })))
+    }
+
+    /// How many elements the array holds, known whether or not its payload has been read.
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Repr::Decoded(elements) => elements.len(),
+            Repr::Stored(stored) => stored.count,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// What the array's elements are, known whether or not its payload has been read.
+    pub fn kind(&self) -> Kind {
+        match &self.0 {
+            Repr::Decoded(elements) => elements.kind(),
+            Repr::Stored(stored) => stored.stored.kind(),
+        }
+    }
+
+    /// The array's elements, decoded from its payload (and checked: text must be UTF-8 and
+    /// booleans 0 or 1) the first time any clone of it reads them. A payload apart from its
+    /// skeleton that can't be read is [`Error::PayloadRead`], one that isn't its bytes
+    /// [`Error::DamagedPayload`].
+    pub fn elements(&self) -> Result<&Elements, Error> {
+        match &self.0 {
+            Repr::Decoded(elements) => Ok(elements.as_ref()),
+            Repr::Stored(stored) => {
+                if let Some(elements) = stored.decoded.get() {
+                    return Ok(elements);
+                }
+                let elements =
+                    walk::decode(stored.stored, stored.order, stored.count, stored.payload()?)?;
+                Ok(stored.decoded.get_or_init(|| elements))
+            }
+        }
+    }
+
+    /// The element at `index`, checked as [`Self::elements`] checks it: from the decoded elements
+    /// when they are, else decoded alone from the payload, the elements before it passed by their
+    /// lengths. `None` past the end.
+    pub fn element(&self, index: usize) -> Result<Option<Element<'_>>, Error> {
+        match &self.0 {
+            Repr::Decoded(elements) => Ok(elements.get(index)),
+            Repr::Stored(stored) => match stored.decoded.get() {
+                Some(elements) => Ok(elements.get(index)),
+                None if index < stored.count => {
+                    walk::element(stored.stored, stored.order, stored.payload()?, index).map(Some)
+                }
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The elements at `indices`, in the same order (`None` past the end), checked as
+    /// [`Self::elements`] checks them. When stored and not yet decoded, a string array's payload
+    /// is walked once up to the largest in-bounds index rather than restarting for each lookup.
+    pub fn elements_at(&self, indices: &[usize]) -> Result<Vec<Option<Element<'_>>>, Error> {
+        match &self.0 {
+            Repr::Decoded(elements) => {
+                Ok(indices.iter().map(|&index| elements.get(index)).collect())
+            }
+            Repr::Stored(stored) => match stored.decoded.get() {
+                Some(elements) => Ok(indices.iter().map(|&index| elements.get(index)).collect()),
+                None if indices.iter().any(|&index| index < stored.count) => walk::elements_at(
+                    stored.stored,
+                    stored.order,
+                    stored.count,
+                    stored.payload()?,
+                    indices,
+                ),
+                None => Ok(vec![None; indices.len()]),
+            },
+        }
+    }
+
+    /// Whether this array was read from a header skeleton and its payload apart from it failed to
+    /// read (it was gone or not the bytes its digest names): whatever was concluded from the
+    /// header since rests on a read that failed.
+    pub fn lost_payload(&self) -> bool {
+        matches!(&self.0, Repr::Stored(stored) if stored.lost.load(Ordering::Relaxed))
+    }
+
+    /// Makes this array hold its elements alone ([`Directory::detach`]): elements already
+    /// decoded are moved out of the payload's holder when no clone shares it, and copied only
+    /// when one does.
+    fn detach(&mut self) -> Result<(), Error> {
+        let Repr::Stored(stored) = &mut self.0 else {
+            return Ok(());
+        };
+        let elements = match Arc::get_mut(stored) {
+            Some(owned) => match owned.decoded.take() {
+                Some(elements) => elements,
+                None => walk::decode(owned.stored, owned.order, owned.count, owned.payload()?)?,
+            },
+            None => Self(Repr::Stored(Arc::clone(stored))).elements()?.clone(),
+        };
+        self.0 = Repr::Decoded(Arc::new(elements));
+        Ok(())
+    }
+
+    /// The sha256 of a text array's payload stored little-endian, so one list of strings has one
+    /// digest however it was read or built: a little-endian header's payload is hashed as it is
+    /// (and a skeleton's absent one is named by the digest it carries, so nothing is read), any
+    /// other is encoded first. A non-text array is [`Error::DigestOfNonText`]: its stored width
+    /// is part of its payload, so equal elements could digest differently.
+    pub fn digest(&self) -> Result<[u8; 32], Error> {
+        if self.kind() != Kind::String {
+            return Err(Error::DigestOfNonText);
+        }
+        if let Repr::Stored(stored) = &self.0 {
+            if stored.order == ByteOrder::Little {
+                return Ok(match &stored.payload {
+                    Payload::Held { bytes, range } => sha256(&bytes[range.clone()]),
+                    Payload::Apart { absence, .. } => absence.digest,
+                });
+            }
+        }
+        let mut payload = Vec::new();
+        self.encode(ValueType::String, &mut payload)?;
+        Ok(sha256(&payload))
+    }
+
+    /// The array's payload stored as `stored` (little-endian): a payload read from a header of
+    /// that type and byte order as it is, else its elements encoded.
+    fn encode(&self, stored: ValueType, out: &mut Vec<u8>) -> Result<(), Error> {
+        if let Repr::Stored(read) = &self.0 {
+            if read.stored == stored && read.order == ByteOrder::Little {
+                out.extend_from_slice(read.payload()?);
+                return Ok(());
+            }
+        }
+        for element in self.elements()?.iter() {
+            stored.encode(element, out)?;
+        }
+        Ok(())
+    }
 
     /// The array of `values`, which must share one element type.
     pub fn of(values: impl IntoIterator<Item = Scalar>) -> Result<Self, Error> {
         let mut values = values.into_iter().peekable();
         let mismatch = || invalid("GGUF array elements must share one type");
-        Ok(match values.peek() {
-            None | Some(Scalar::Unsigned(_)) => Self::Unsigned(
+        Ok(Self::from(match values.peek() {
+            None | Some(Scalar::Unsigned(_)) => Elements::Unsigned(
                 values
                     .map(|value| match value {
                         Scalar::Unsigned(value) => Ok(value),
@@ -159,7 +491,7 @@ impl Array {
                     })
                     .collect::<Result<_, _>>()?,
             ),
-            Some(Scalar::Signed(_)) => Self::Signed(
+            Some(Scalar::Signed(_)) => Elements::Signed(
                 values
                     .map(|value| match value {
                         Scalar::Signed(value) => Ok(value),
@@ -167,7 +499,7 @@ impl Array {
                     })
                     .collect::<Result<_, _>>()?,
             ),
-            Some(Scalar::Float(_)) => Self::Float(
+            Some(Scalar::Float(_)) => Elements::Float(
                 values
                     .map(|value| match value {
                         Scalar::Float(value) => Ok(value),
@@ -175,7 +507,7 @@ impl Array {
                     })
                     .collect::<Result<_, _>>()?,
             ),
-            Some(Scalar::Bool(_)) => Self::Bool(
+            Some(Scalar::Bool(_)) => Elements::Bool(
                 values
                     .map(|value| match value {
                         Scalar::Bool(value) => Ok(value),
@@ -191,39 +523,85 @@ impl Array {
                         _ => return Err(mismatch()),
                     }
                 }
-                Self::String(strings)
+                Elements::String(strings)
             }
-        })
+        }))
+    }
+}
+
+/// Arrays are equal when their elements are; one whose payload can't be read or decoded equals
+/// none. Comparing decodes both (and may read a skeleton's payload apart from it), so it is for
+/// tests only (feature `equality`).
+#[cfg(any(test, feature = "equality"))]
+impl PartialEq for Array {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self.elements(), other.elements()),
+            (Ok(left), Ok(right)) if left == right
+        )
+    }
+}
+
+impl fmt::Debug for Array {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Repr::Decoded(elements) => fmt::Debug::fmt(elements, f),
+            Repr::Stored(stored) => {
+                let mut debug = f.debug_struct("Array");
+                debug
+                    .field("key", &stored.key)
+                    .field("stored", &stored.stored)
+                    .field("count", &stored.count);
+                match &stored.payload {
+                    Payload::Held { range, .. } => debug.field("payload", range),
+                    Payload::Apart { absence, .. } => debug.field("apart", &absence.file),
+                };
+                debug.finish()
+            }
+        }
+    }
+}
+
+/// The sha256 of `bytes`: what a header, and a payload kept apart from its skeleton, is named by.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut digest = [0; 32];
+    digest.copy_from_slice(&Sha256::digest(bytes));
+    digest
+}
+
+impl From<Elements> for Array {
+    fn from(elements: Elements) -> Self {
+        Self(Repr::Decoded(Arc::new(elements)))
     }
 }
 
 impl From<Vec<bool>> for Array {
     fn from(values: Vec<bool>) -> Self {
-        Self::Bool(values)
+        Self::from(Elements::Bool(values))
     }
 }
 
 impl From<Vec<u64>> for Array {
     fn from(values: Vec<u64>) -> Self {
-        Self::Unsigned(values)
+        Self::from(Elements::Unsigned(values))
     }
 }
 
 impl From<Vec<i64>> for Array {
     fn from(values: Vec<i64>) -> Self {
-        Self::Signed(values)
+        Self::from(Elements::Signed(values))
     }
 }
 
 impl From<Vec<f64>> for Array {
     fn from(values: Vec<f64>) -> Self {
-        Self::Float(values)
+        Self::from(Elements::Float(values))
     }
 }
 
 impl From<Strings> for Array {
     fn from(values: Strings) -> Self {
-        Self::String(values)
+        Self::from(Elements::String(values))
     }
 }
 
@@ -264,7 +642,8 @@ impl Value {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
+#[cfg_attr(any(test, feature = "equality"), derive(PartialEq))]
 pub struct Metadata {
     pub name: String,
     pub value: Value,
@@ -306,6 +685,17 @@ impl ValueType {
             12 => Self::F64,
             _ => return Err(invalid(format!("unsupported GGUF metadata type {id}"))),
         })
+    }
+
+    /// What elements of this type are.
+    fn kind(self) -> Kind {
+        match self {
+            Self::String => Kind::String,
+            Self::Bool => Kind::Bool,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 => Kind::Unsigned,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 => Kind::Signed,
+            Self::F32 | Self::F64 => Kind::Float,
+        }
     }
 
     /// The bytes one value of this type takes; for a string, the least (its length).
@@ -384,7 +774,8 @@ pub enum StoredType {
 }
 
 /// One metadata entry of a [`StoredHeader`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
+#[cfg_attr(any(test, feature = "equality"), derive(PartialEq))]
 pub struct StoredMetadata {
     pub metadata: Metadata,
     pub stored: StoredType,
@@ -393,7 +784,8 @@ pub struct StoredMetadata {
 /// One little-endian GGUF file's header as it is stored: its version, its metadata with each
 /// value's stored type, and its tensor directory in stored order, so it encodes back to the bytes
 /// it was read from ([`StoredHeader::encode`]) and an edited copy keeps every value's type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
+#[cfg_attr(any(test, feature = "equality"), derive(PartialEq))]
 pub struct StoredHeader {
     pub version: u32,
     pub metadata: Vec<StoredMetadata>,
@@ -471,7 +863,8 @@ impl StoredHeader {
 
     /// `general.alignment`, or GGUF's default of 32.
     pub fn alignment(&self) -> Result<u64, Error> {
-        self.value("general.alignment").map_or(Ok(32), alignment)
+        self.value("general.alignment")
+            .map_or(Ok(32), |value| alignment(value.unsigned()))
     }
 
     /// Every byte of the header through its aligned tensor-data offset.
@@ -492,9 +885,7 @@ impl StoredHeader {
                     out.extend(9u32.to_le_bytes());
                     out.extend(stored.id().to_le_bytes());
                     out.extend(count(array.len()).to_le_bytes());
-                    for element in array.iter() {
-                        stored.encode(element, &mut out)?;
-                    }
+                    array.encode(stored, &mut out)?;
                 }
                 _ => {
                     return Err(invalid(format!(
@@ -528,9 +919,8 @@ impl StoredHeader {
 
 /// The tensor-data alignment a `general.alignment` value declares: a power of two, stored as an
 /// integer of any width.
-fn alignment(value: &Value) -> Result<u64, Error> {
+fn alignment(value: Option<u64>) -> Result<u64, Error> {
     value
-        .unsigned()
         .filter(|alignment| alignment.is_power_of_two())
         .ok_or_else(|| invalid("alignment must be a positive power of two"))
 }
@@ -592,7 +982,8 @@ pub struct TensorDescriptor {
 /// the shards' data sections in shard order (each starting at the next
 /// alignment boundary after the previous shard's last tensor), so
 /// `data_offset` is 0 and tensor offsets address that concatenation.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
+#[cfg_attr(any(test, feature = "equality"), derive(PartialEq))]
 pub struct Directory {
     pub version: u32,
     pub byte_order: ByteOrder,
@@ -603,6 +994,19 @@ pub struct Directory {
 }
 
 impl Directory {
+    /// Decodes every metadata array into one that holds its elements alone, so the directory keeps
+    /// no header bytes alive: for a directory held as long as its model is loaded, whose arrays
+    /// (a tokenizer's above all) would otherwise keep the whole header in memory beside what was
+    /// decoded from it.
+    pub fn detach(&mut self) -> Result<(), Error> {
+        for entry in &mut self.metadata {
+            if let Value::Array(array) = &mut entry.value {
+                array.detach()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&TensorDescriptor> {
         self.tensors.iter().find(|tensor| tensor.name == name)
     }
@@ -634,29 +1038,77 @@ pub fn read_directory<R: Read + Seek>(source: &mut R) -> Result<Directory, Error
 }
 
 /// Read a GGUF header held in memory (every byte through the aligned data
-/// offset); tensor payloads need not follow it.
-pub fn read_header(bytes: &[u8]) -> Result<Directory, Error> {
-    let Walk::Complete(header) = walk(bytes)? else {
-        return Err(Error::Truncated {
-            offset: bytes.len() as u64,
-        });
-    };
-    header.directory()
+/// offset); tensor payloads need not follow it. Its metadata arrays hold their
+/// payloads as spans of `bytes`, decoded when read.
+pub fn read_header(bytes: impl Into<Arc<Vec<u8>>>) -> Result<Directory, Error> {
+    SharedHeader::walk(bytes.into(), Vec::new())?.directory()
 }
 
-impl Header<'_> {
-    /// The directory of this header ([`read_header`]), from its walk.
+/// The metadata of a GGUF header's prefix `bytes`: its complete entries, as a header of their own
+/// without tensors (its data offset where the last of them ends, aligned), and the head of the
+/// entry the bytes end inside, if any. `None` before the preamble and one entry are in hand. Its
+/// arrays hold their payloads as spans of `bytes`, decoded when read.
+pub fn read_prefix(
+    bytes: &Arc<Vec<u8>>,
+) -> Result<Option<(Directory, Option<EntryHead<'_>>)>, Error> {
+    let (preamble, entries, alignment, open) = match walk(bytes)? {
+        Walk::Complete(header) => (header.preamble, header.entries, header.alignment, None),
+        Walk::Incomplete(prefix) => match prefix.preamble {
+            Some(preamble) => (preamble, prefix.entries, prefix.alignment, prefix.open),
+            None => return Ok(None),
+        },
+    };
+    let Some(last) = entries.last() else {
+        return Ok(None);
+    };
+    let backing = Arc::new(walk::HeaderBacking::Owned(Arc::clone(bytes)));
+    Ok(Some((
+        Directory {
+            version: preamble.version,
+            byte_order: preamble.byte_order,
+            alignment,
+            data_offset: (last.end as u64).next_multiple_of(alignment),
+            metadata: entries.iter().map(|entry| entry.metadata(&backing)).collect(),
+            tensors: Vec::new(),
+        },
+        open,
+    )))
+}
+
+/// Read a GGUF header skeleton: the header's directory, each of its arrays
+/// whose payload the skeleton lacks holding where that payload is apart, its
+/// count, length and digest known without reading it.
+pub fn read_skeleton(skeleton: Skeleton) -> Result<Directory, Error> {
+    SharedHeader::walk(Arc::new(skeleton.bytes), skeleton.absent)?.directory()
+}
+
+impl SharedHeader {
+    /// The directory of this header ([`read_header`]).
     pub fn directory(&self) -> Result<Directory, Error> {
         stored_directory(self, None).map(|(directory, _)| directory)
     }
+}
+
+fn open_header_file(path: &Path) -> Result<(std::fs::File, u64), Error> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::Invalid(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok((file, metadata.len()))
 }
 
 /// Inspect one downloaded GGUF file header before weight payloads exist.
 /// Header bounds, tensor geometry, offsets, and non-overlap are validated;
 /// only the physical presence of declared tensor bytes is deferred.
 pub fn inspect_header(path: impl AsRef<Path>) -> Result<Directory, Error> {
-    let source = FileSource::open(path)?;
-    read_file_directory(&source, false)
+    let (mut file, size) = open_header_file(path.as_ref())?;
+    let (directory, _) = read_stored_directory_from_file(&mut file, size, None)?;
+    directory.require_execution_byte_order()?;
+    Ok(directory)
 }
 
 /// One GGUF file's validated header directory and logical size.
@@ -670,8 +1122,15 @@ pub struct FileHeader {
 /// ([`FileHeaders`]), or a host that already holds them, so assessing one
 /// file several ways never rereads it. A header is the file's bytes through
 /// its aligned tensor-data offset, parsed by [`read_header`].
-pub trait HeaderSource {
+pub trait HeaderSource: Sync {
     fn header(&self, path: &Path) -> Result<FileHeader, Error>;
+
+    /// Whether `left` and `right` name the same underlying file in this source.
+    /// Disk-backed sources compare filesystem identity; in-memory sources
+    /// override this without touching the filesystem.
+    fn same_file(&self, left: &Path, right: &Path) -> Result<bool, Error> {
+        crate::package::same_disk_file(left, right)
+    }
 }
 
 /// Headers read from the files they describe.
@@ -679,41 +1138,47 @@ pub struct FileHeaders;
 
 impl HeaderSource for FileHeaders {
     fn header(&self, path: &Path) -> Result<FileHeader, Error> {
-        let source = FileSource::open(path)?;
-        Ok(FileHeader {
-            directory: read_file_directory(&source, false)?,
-            size: source.size(),
-        })
+        let (mut file, size) = open_header_file(path)?;
+        let (directory, _) = read_stored_directory_from_file(&mut file, size, None)?;
+        directory.require_execution_byte_order()?;
+        Ok(FileHeader { directory, size })
     }
+}
+
+/// Inspect the headers of one GGUF component whose files are `paths` (in shard
+/// order). A single path is either an unsplit GGUF or the first shard of a
+/// split GGUF (its sibling shards resolved by [`resolve_shard_paths`]).
+/// Multiple paths are validated and merged as the explicit shards of a split
+/// GGUF without requiring standard shard filenames or a shared directory.
+/// Tensor payloads need not exist. Returns the component directory and its
+/// files (absolute, in shard order) with their sizes.
+pub fn inspect_component_headers(
+    paths: &[PathBuf],
+    headers: &dyn HeaderSource,
+) -> Result<(Directory, Vec<(PathBuf, u64)>), Error> {
+    let read = |path: &Path| -> Result<(Directory, (PathBuf, u64)), Error> {
+        let header = headers.header(path)?;
+        header.directory.require_execution_byte_order()?;
+        Ok((header.directory, (std::path::absolute(path)?, header.size)))
+    };
+    let (directory, shards) = resolve_and_merge_shards(
+        paths,
+        read,
+        |batch| seismic_threads::pool::par_for_results(batch, |shard| read(shard)),
+    )?;
+    Ok((directory, shards.into_iter().map(|(file, _, _)| file).collect()))
 }
 
 /// Inspect the headers of the GGUF component `path` names: the file itself,
 /// or every shard when it is the first shard of a split GGUF (see
-/// [`split_paths`]). Tensor payloads need not exist. Returns the component
-/// directory and its files (absolute, in shard order) with their sizes.
-pub(crate) fn inspect_component_header(
+/// [`resolve_shard_paths`]). Tensor payloads need not exist. Returns the
+/// component directory and its files (absolute, in shard order) with their
+/// sizes.
+pub fn inspect_component_header(
     path: &Path,
     headers: &dyn HeaderSource,
 ) -> Result<(Directory, Vec<(PathBuf, u64)>), Error> {
-    let read = |path: &Path| -> Result<(FileHeader, PathBuf), Error> {
-        let header = headers.header(path)?;
-        header.directory.require_execution_byte_order()?;
-        Ok((header, std::path::absolute(path)?))
-    };
-    let (first, first_path) = read(path)?;
-    match split_paths(path, &first.directory)? {
-        None => Ok((first.directory, vec![(first_path, first.size)])),
-        Some(paths) => {
-            let mut files = vec![(first_path, first.size)];
-            let mut shards = vec![first.directory];
-            for shard in &paths[1..] {
-                let (header, path) = read(shard)?;
-                files.push((path, header.size));
-                shards.push(header.directory);
-            }
-            Ok((merge_shards(shards)?.0, files))
-        }
-    }
+    inspect_component_headers(&[path.to_path_buf()], headers)
 }
 
 fn read_file_directory(source: &FileSource, require_payload: bool) -> Result<Directory, Error> {
@@ -727,23 +1192,37 @@ const SPLIT_INDEX: &str = "split.no";
 const SPLIT_COUNT: &str = "split.count";
 const SPLIT_TENSORS: &str = "split.tensors.count";
 
+/// Maximum shards admitted in a single split GGUF. Prevents a crafted
+/// `split.count` from triggering an unbounded `Vec<PathBuf>` allocation in
+/// [`split_paths`].
+const MAX_SPLIT_SHARDS: u64 = 4096;
+
 /// This file's `(index, count)` within a split GGUF, or `None` when it is
 /// not split (no split metadata, or a count of one).
-fn split_position(directory: &Directory) -> Result<Option<(u64, u64)>, Error> {
+fn split_position(directory: &Directory) -> Result<Option<(u64, u64)>, SplitError> {
     let number = |key: &str| {
         directory
             .value(key)
             .map(|value| {
-                value
-                    .unsigned()
-                    .ok_or_else(|| invalid(format!("{key} is not an unsigned integer")))
+                value.unsigned().ok_or_else(|| {
+                    SplitError::InconsistentMetadata(format!("{key} is not an unsigned integer"))
+                })
             })
             .transpose()
     };
     match (number(SPLIT_INDEX)?, number(SPLIT_COUNT)?) {
         (None, None) | (Some(0), Some(1)) => Ok(None),
-        (Some(index), Some(count)) if index < count => Ok(Some((index, count))),
-        _ => Err(invalid("inconsistent GGUF split metadata")),
+        (Some(index), Some(count)) if index < count => {
+            if count > MAX_SPLIT_SHARDS {
+                return Err(SplitError::InconsistentMetadata(format!(
+                    "{SPLIT_COUNT} ({count}) exceeds maximum supported shards ({MAX_SPLIT_SHARDS})"
+                )));
+            }
+            Ok(Some((index, count)))
+        }
+        _ => Err(SplitError::InconsistentMetadata(
+            "inconsistent GGUF split metadata".into(),
+        )),
     }
 }
 
@@ -751,29 +1230,31 @@ fn split_position(directory: &Directory) -> Result<Option<(u64, u64)>, Error> {
 /// order, by the split naming convention `<prefix>-NNNNN-of-MMMMM.gguf`;
 /// `None` when the file is not split. Only a first shard names a split
 /// component.
-pub fn split_paths(first: &Path, directory: &Directory) -> Result<Option<Vec<PathBuf>>, Error> {
+fn split_paths(first: &Path, directory: &Directory) -> Result<Option<Vec<PathBuf>>, SplitError> {
     let Some((index, count)) = split_position(directory)? else {
         return Ok(None);
     };
     if index != 0 {
-        return Err(invalid(format!(
-            "{} is shard {} of a split GGUF; open its first shard",
-            first.display(),
-            index + 1
-        )));
+        return Err(SplitError::NotFirstShard {
+            path: first.to_path_buf(),
+            index,
+            count,
+        });
     }
     let name = first
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| invalid("split GGUF shard name is not UTF-8"))?;
+        .ok_or_else(|| SplitError::MisnamedFirstShard {
+            path: first.to_path_buf(),
+            count,
+        })?;
     let suffix = split_file_suffix(1, count);
     let prefix = name
         .strip_suffix(&suffix)
         .filter(|prefix| !prefix.is_empty())
-        .ok_or_else(|| {
-            invalid(format!(
-                "first shard {name:?} of a {count}-file split GGUF is not named <prefix>{suffix}"
-            ))
+        .ok_or_else(|| SplitError::MisnamedFirstShard {
+            path: first.to_path_buf(),
+            count,
         })?;
     Ok(Some(
         (1..=count)
@@ -788,20 +1269,78 @@ fn split_file_suffix(number: u64, count: u64) -> String {
     format!("-{number:05}-of-{count:05}.gguf")
 }
 
+/// Resolve a component reference (`paths`) into its ordered shard paths.
+///
+/// A single path is resolved using its parsed header's `split.no`/`split.count`
+/// and the `<prefix>-NNNNN-of-MMMMM.gguf` naming convention (matching
+/// llama.cpp). An explicit multi-shard list is taken as given (validated later
+/// by shard split metadata when merged).
+pub fn resolve_shard_paths(
+    paths: &[PathBuf],
+    first_directory: &Directory,
+) -> Result<Vec<PathBuf>, SplitError> {
+    match paths {
+        [] => Err(SplitError::Empty),
+        [first] => Ok(split_paths(first, first_directory)?.unwrap_or_else(|| vec![first.clone()])),
+        explicit => Ok(explicit.to_vec()),
+    }
+}
+
+/// Single owner for resolving a component reference into its ordered shard
+/// list, opening each shard once, and validating/merging split metadata.
+fn resolve_and_merge_shards<T>(
+    paths: &[PathBuf],
+    open_one: impl Fn(&Path) -> Result<(Directory, T), Error>,
+    open_many: impl Fn(&[PathBuf]) -> Result<Vec<(Directory, T)>, Error>,
+) -> Result<(Directory, Vec<(T, u64, u64)>), Error> {
+    let loaded = match paths {
+        [] => return Err(SplitError::Empty.into()),
+        [single] => {
+            let (first_dir, first_item) = open_one(single)?;
+            let resolved = resolve_shard_paths(paths, &first_dir)?;
+            if resolved.len() == 1 {
+                let data_offset = first_dir.data_offset;
+                return Ok((first_dir, vec![(first_item, data_offset, 0)]));
+            }
+            let mut all = Vec::with_capacity(resolved.len());
+            all.push((first_dir, first_item));
+            all.extend(open_many(&resolved[1..])?);
+            all
+        }
+        explicit => open_many(explicit)?,
+    };
+    let mut directories = Vec::with_capacity(loaded.len());
+    let mut items = Vec::with_capacity(loaded.len());
+    let mut data_offsets = Vec::with_capacity(loaded.len());
+    for (dir, item) in loaded {
+        data_offsets.push(dir.data_offset);
+        directories.push(dir);
+        items.push(item);
+    }
+    let (merged, bases) = merge_shards(directories)?;
+    let shards = items
+        .into_iter()
+        .zip(data_offsets)
+        .zip(bases)
+        .map(|((item, data_offset), base)| (item, data_offset, base))
+        .collect();
+    Ok((merged, shards))
+}
+
 /// Merge the shard directories of one split GGUF, in shard order, with
 /// where each shard's data section starts in the merged data section.
 fn merge_shards(shards: Vec<Directory>) -> Result<(Directory, Vec<u64>), Error> {
-    let count = u64::try_from(shards.len()).map_err(|_| invalid("split shard count overflows"))?;
-    let first = shards
-        .first()
-        .ok_or_else(|| invalid("split GGUF has no shards"))?;
+    let count = u64::try_from(shards.len()).map_err(|_| SplitError::OffsetOverflow)?;
+    let first = shards.first().ok_or(SplitError::Empty)?;
     let (version, byte_order, alignment) = (first.version, first.byte_order, first.alignment);
     let declared_tensors = first
         .value(SPLIT_TENSORS)
         .map(|value| {
-            value
-                .unsigned()
-                .ok_or_else(|| invalid(format!("{SPLIT_TENSORS} is not an unsigned integer")))
+            value.unsigned().ok_or_else(|| {
+                SplitError::InconsistentMetadata(format!(
+                    "{SPLIT_TENSORS} is not an unsigned integer"
+                ))
+            })
         })
         .transpose()?;
     let mut bases = Vec::with_capacity(shards.len());
@@ -810,37 +1349,32 @@ fn merge_shards(shards: Vec<Directory>) -> Result<(Directory, Vec<u64>), Error> 
     let mut metadata = None;
     let mut base = 0u64;
     for (index, shard) in shards.into_iter().enumerate() {
-        let index = u64::try_from(index).map_err(|_| invalid("split shard index overflows"))?;
+        let index = u64::try_from(index).map_err(|_| SplitError::OffsetOverflow)?;
         if split_position(&shard)? != Some((index, count)) {
-            return Err(invalid(format!(
-                "shard {} does not declare itself shard {} of {count}",
-                index + 1,
-                index + 1
-            )));
+            return Err(SplitError::ShardPositionMismatch {
+                expected: index + 1,
+                count,
+            }
+            .into());
         }
         if (shard.version, shard.byte_order, shard.alignment) != (version, byte_order, alignment) {
-            return Err(invalid(
-                "split GGUF shards differ in version, byte order or alignment",
-            ));
+            return Err(SplitError::HeaderMismatch.into());
         }
         let mut end = 0u64;
         for tensor in shard.tensors {
             if !names.insert(tensor.name.clone()) {
-                return Err(invalid(format!(
-                    "tensor {:?} appears in more than one split shard",
-                    tensor.name
-                )));
+                return Err(SplitError::DuplicateTensor { name: tensor.name }.into());
             }
             end = end.max(
                 tensor
                     .offset
                     .checked_add(tensor.nbytes)
-                    .ok_or_else(|| invalid("GGUF tensor end overflows"))?,
+                    .ok_or(SplitError::OffsetOverflow)?,
             );
             tensors.push(TensorDescriptor {
                 offset: base
                     .checked_add(tensor.offset)
-                    .ok_or_else(|| invalid("split GGUF data offset overflows"))?,
+                    .ok_or(SplitError::OffsetOverflow)?,
                 ..tensor
             });
         }
@@ -849,17 +1383,18 @@ fn merge_shards(shards: Vec<Directory>) -> Result<(Directory, Vec<u64>), Error> 
             .checked_add(end)
             .and_then(|end| end.checked_add(alignment - 1))
             .map(|end| end & !(alignment - 1))
-            .ok_or_else(|| invalid("split GGUF data offset overflows"))?;
+            .ok_or(SplitError::OffsetOverflow)?;
         if metadata.is_none() {
             metadata = Some(shard.metadata);
         }
     }
     if let Some(declared) = declared_tensors {
         if u64::try_from(tensors.len()).ok() != Some(declared) {
-            return Err(invalid(format!(
-                "split GGUF declares {declared} tensors but its shards hold {}",
-                tensors.len()
-            )));
+            return Err(SplitError::TensorCountMismatch {
+                declared,
+                actual: tensors.len(),
+            }
+            .into());
         }
     }
     Ok((
@@ -868,7 +1403,7 @@ fn merge_shards(shards: Vec<Directory>) -> Result<(Directory, Vec<u64>), Error> 
             byte_order,
             alignment,
             data_offset: 0,
-            metadata: metadata.ok_or_else(|| invalid("split GGUF has no shards"))?,
+            metadata: metadata.ok_or(SplitError::Empty)?,
             tensors,
         },
         bases,
@@ -880,27 +1415,56 @@ fn read_stored_directory<R: Read + Seek>(
     source: &mut R,
     require_payload: bool,
 ) -> Result<(Directory, Vec<StoredType>), Error> {
-    let size = source.seek(SeekFrom::End(0))?;
-    source.seek(SeekFrom::Start(0))?;
+    let require_size = if require_payload {
+        let size = source.seek(SeekFrom::End(0))?;
+        source.seek(SeekFrom::Start(0))?;
+        Some(size)
+    } else {
+        None
+    };
+    read_stored_directory_from_reader(source, require_size)
+}
+
+fn read_stored_directory_from_file(
+    file: &mut std::fs::File,
+    #[cfg_attr(not(unix), allow(unused_variables))] file_size: u64,
+    require_size: Option<u64>,
+) -> Result<(Directory, Vec<StoredType>), Error> {
+    #[cfg(unix)]
+    if let Some(shared) = SharedHeader::read_mapped(file, file_size)? {
+        return stored_directory(&shared, require_size);
+    }
+    read_stored_directory_from_reader(file, require_size)
+}
+
+fn read_stored_directory_from_reader<R: Read>(
+    source: &mut R,
+    require_size: Option<u64>,
+) -> Result<(Directory, Vec<StoredType>), Error> {
     let mut bytes = HeaderBytes::new();
-    stored_directory(&bytes.read(source)?, require_payload.then_some(size))
+    bytes.read(source)?;
+    let length = bytes.bytes().len();
+    stored_directory(&bytes.into_shared(length)?, require_size)
 }
 
 /// The directory of a walked GGUF header, with the stored type of each of its metadata values.
 /// With the `size` of its file, every tensor's bytes must lie within the file.
 fn stored_directory(
-    header: &Header<'_>,
+    shared: &SharedHeader,
     size: Option<u64>,
 ) -> Result<(Directory, Vec<StoredType>), Error> {
+    let header = shared.header();
     let (metadata, types) = header
         .entries
         .iter()
-        .map(|entry| (entry.metadata(), entry.head().stored))
+        .map(|entry| (entry.metadata(shared.backing()), entry.head().stored))
         .unzip();
     let alignment = header.alignment;
-    let mut tensors = Vec::new();
+    let mut tensors = Vec::with_capacity(header.tensors.len());
     let mut unknown = std::collections::BTreeMap::<u32, u32>::new();
-    let mut names = HashSet::new();
+    let mut names = HashSet::with_capacity(header.tensors.len());
+    let mut offsets_sorted = true;
+    let mut prev_offset = 0u64;
     for tensor in &header.tensors {
         let name = tensor.name;
         if name.is_empty() || !names.insert(name) {
@@ -925,6 +1489,10 @@ fn stored_directory(
         }
         let nbytes = stored_bytes(name, &shape, encoding)?;
         shape.reverse();
+        if tensor.offset < prev_offset {
+            offsets_sorted = false;
+        }
+        prev_offset = tensor.offset;
         tensors.push(TensorDescriptor {
             name: name.to_owned(),
             shape,
@@ -935,23 +1503,33 @@ fn stored_directory(
     }
 
     let data_offset = header.data_offset as u64;
-    let mut stored = tensors.iter().collect::<Vec<_>>();
-    stored.sort_by_key(|tensor| tensor.offset);
-    let mut end = data_offset;
-    for tensor in stored {
+    let validate_span = |end: &mut u64, tensor: &TensorDescriptor| -> Result<(), Error> {
         let start = data_offset
             .checked_add(tensor.offset)
             .ok_or_else(|| invalid("GGUF tensor offset overflows"))?;
         let next = start
             .checked_add(tensor.nbytes)
             .ok_or_else(|| invalid("GGUF tensor end overflows"))?;
-        if start < end || size.is_some_and(|size| next > size) {
+        if start < *end || size.is_some_and(|size| next > size) {
             return Err(invalid(format!(
                 "overlapping or truncated tensor {:?}",
                 tensor.name
             )));
         }
-        end = next;
+        *end = next;
+        Ok(())
+    };
+    let mut end = data_offset;
+    if offsets_sorted {
+        for tensor in &tensors {
+            validate_span(&mut end, tensor)?;
+        }
+    } else {
+        let mut stored = tensors.iter().collect::<Vec<_>>();
+        stored.sort_by_key(|tensor| tensor.offset);
+        for tensor in stored {
+            validate_span(&mut end, tensor)?;
+        }
     }
 
     let directory = Directory {
@@ -1012,49 +1590,37 @@ pub struct GgufArtifact {
 
 impl GgufArtifact {
     /// Open the GGUF component `path` names: the file, or every shard when
-    /// it is the first shard of a split GGUF (see [`split_paths`]).
+    /// it is the first shard of a split GGUF (see [`resolve_shard_paths`]).
+    /// The artifact lives as long as its model is loaded, so its directory is
+    /// detached from the header bytes ([`Directory::detach`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let path = path.as_ref();
-        let first = Arc::new(FileSource::open(path)?);
-        let directory = read_file_directory(&first, true)?;
-        let (directory, shards) = match split_paths(path, &directory)? {
-            None => {
-                let data_offset = directory.data_offset;
-                (
-                    directory,
-                    vec![Shard {
-                        source: first,
-                        data_offset,
-                        base: 0,
-                    }],
-                )
-            }
-            Some(paths) => {
-                let mut sources = vec![first];
-                let mut directories = vec![directory];
-                for shard in &paths[1..] {
-                    let source = Arc::new(FileSource::open(shard)?);
-                    directories.push(read_file_directory(&source, true)?);
-                    sources.push(source);
-                }
-                let offsets = directories
-                    .iter()
-                    .map(|directory| directory.data_offset)
-                    .collect::<Vec<_>>();
-                let (directory, bases) = merge_shards(directories)?;
-                let shards = sources
-                    .into_iter()
-                    .zip(offsets)
-                    .zip(bases)
-                    .map(|((source, data_offset), base)| Shard {
-                        source,
-                        data_offset,
-                        base,
-                    })
-                    .collect();
-                (directory, shards)
-            }
+        Self::open_shards(&[path.as_ref().to_path_buf()])
+    }
+
+    /// Open a GGUF component from its ordered shard paths (see
+    /// [`resolve_shard_paths`]). The artifact lives as long as its model is
+    /// loaded, so its directory is detached from the header bytes
+    /// ([`Directory::detach`]).
+    pub fn open_shards(paths: &[PathBuf]) -> Result<Self, Error> {
+        let open = |path: &Path| -> Result<(Directory, Arc<FileSource>), Error> {
+            let source = Arc::new(FileSource::open(path)?);
+            let directory = read_file_directory(&source, true)?;
+            Ok((directory, source))
         };
+        let (mut directory, resolved) = resolve_and_merge_shards(
+            paths,
+            open,
+            |batch| batch.iter().map(|shard| open(shard)).collect(),
+        )?;
+        let shards = resolved
+            .into_iter()
+            .map(|(source, data_offset, base)| Shard {
+                source,
+                data_offset,
+                base,
+            })
+            .collect();
+        directory.detach()?;
         Ok(Self {
             directory,
             shards,
@@ -1069,6 +1635,24 @@ impl GgufArtifact {
     /// The component's open files in shard order; one for an unsplit GGUF.
     pub fn sources(&self) -> impl ExactSizeIterator<Item = &Arc<FileSource>> {
         self.shards.iter().map(|shard| &shard.source)
+    }
+
+    /// One representative file per storage volume the component's shards lie
+    /// on: the largest shard on each volume, in first-seen volume order.
+    /// Volume probes and adoption use this so a small metadata shard is never
+    /// chosen over the weight shards on the same volume, and each volume is
+    /// handled once.
+    pub fn volume_sources(&self) -> Vec<Arc<FileSource>> {
+        let mut by_volume: Vec<(seismic_io::Volume, Arc<FileSource>)> = Vec::new();
+        for shard in &self.shards {
+            let volume = shard.source.volume();
+            match by_volume.iter_mut().find(|(known, _)| *known == volume) {
+                Some((_, best)) if shard.source.size() > best.size() => *best = shard.source.clone(),
+                Some(_) => {}
+                None => by_volume.push((volume, shard.source.clone())),
+            }
+        }
+        by_volume.into_iter().map(|(_, source)| source).collect()
     }
 
     pub fn identity(&self) -> ArtifactIdentity {
@@ -1105,5 +1689,312 @@ impl GgufArtifact {
             shape: tensor.shape.clone(),
             encoding: tensor.encoding,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    fn temporary_directory(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "magnitude-gguf-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_shard(
+        path: &Path,
+        split_no: u64,
+        split_count: u64,
+        split_tensors: Option<u64>,
+        name: Option<&str>,
+        tensors: &[(&str, Vec<u64>, Encoding)],
+        fill: u8,
+    ) -> PathBuf {
+        let mut metadata = vec![
+            StoredMetadata {
+                metadata: Metadata {
+                    name: SPLIT_INDEX.into(),
+                    value: Value::Scalar(Scalar::Unsigned(split_no)),
+                },
+                stored: StoredType::Scalar(ValueType::U16),
+            },
+            StoredMetadata {
+                metadata: Metadata {
+                    name: SPLIT_COUNT.into(),
+                    value: Value::Scalar(Scalar::Unsigned(split_count)),
+                },
+                stored: StoredType::Scalar(ValueType::U16),
+            },
+        ];
+        if let Some(count) = split_tensors {
+            metadata.push(StoredMetadata {
+                metadata: Metadata {
+                    name: SPLIT_TENSORS.into(),
+                    value: Value::Scalar(Scalar::Unsigned(count)),
+                },
+                stored: StoredType::Scalar(ValueType::U32),
+            });
+        }
+        if let Some(name) = name {
+            metadata.push(StoredMetadata {
+                metadata: Metadata {
+                    name: "general.name".into(),
+                    value: Value::Scalar(Scalar::String(name.into())),
+                },
+                stored: StoredType::Scalar(ValueType::String),
+            });
+        }
+        let header = StoredHeader::new(
+            3,
+            metadata,
+            tensors
+                .iter()
+                .map(|(name, shape, encoding)| ((*name).to_owned(), shape.clone(), *encoding)),
+        )
+        .unwrap();
+        let mut bytes = header.encode().unwrap();
+        let alignment = header.alignment().unwrap();
+        let data_offset = bytes.len() as u64;
+        for tensor in &header.tensors {
+            let start = (data_offset + tensor.offset) as usize;
+            if bytes.len() < start {
+                bytes.resize(start, 0);
+            }
+            bytes.resize(start + tensor.nbytes as usize, fill);
+        }
+        let end = aligned(bytes.len() as u64, alignment).unwrap() as usize;
+        bytes.resize(end, 0);
+        std::fs::write(path, bytes).unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn open_shards_and_inspect_headers_accept_arbitrary_cross_directory_shards() {
+        let root = temporary_directory("explicit-shards");
+        let sub = root.join("quant-subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let shard0 = write_shard(
+            &sub.join("meta-only.gguf"),
+            0,
+            3,
+            Some(2),
+            Some("arbitrary-split"),
+            &[],
+            0,
+        );
+        let shard1 = write_shard(
+            &sub.join("weights-a.gguf"),
+            1,
+            3,
+            None,
+            None,
+            &[("first", vec![2, 256], Encoding::Q4K)],
+            0x11,
+        );
+        let shard2 = write_shard(
+            &root.join("shared-embedding-shard.gguf"),
+            2,
+            3,
+            None,
+            None,
+            &[("second", vec![3, 32], Encoding::Q8_0)],
+            0x22,
+        );
+        let paths = vec![shard0, shard1, shard2];
+
+        let artifact = GgufArtifact::open_shards(&paths).unwrap();
+        assert_eq!(artifact.sources().len(), 3);
+        assert_eq!(
+            artifact.directory().value("general.name"),
+            Some(&Value::Scalar(Scalar::String("arbitrary-split".into())))
+        );
+        assert_eq!(
+            artifact
+                .directory()
+                .tensors
+                .iter()
+                .map(|tensor| tensor.name.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(artifact.tensor("first").unwrap().read().unwrap(), vec![0x11; 288]);
+        assert_eq!(artifact.tensor("second").unwrap().read().unwrap(), vec![0x22; 102]);
+
+        let (inspected, files) = inspect_component_headers(&paths, &FileHeaders).unwrap();
+        assert_eq!(inspected.tensors, artifact.directory().tensors);
+        assert_eq!(inspected.metadata, artifact.directory().metadata);
+        assert_eq!(files.len(), 3);
+        for ((file_path, _), expected) in files.iter().zip(&paths) {
+            assert_eq!(file_path, &std::path::absolute(expected).unwrap());
+        }
+
+        assert!(matches!(
+            GgufArtifact::open_shards(&[]),
+            Err(Error::Split(SplitError::Empty))
+        ));
+        assert!(matches!(
+            inspect_component_headers(&[], &FileHeaders),
+            Err(Error::Split(SplitError::Empty))
+        ));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn open_shards_and_inspect_headers_reject_mismatched_split_metadata() {
+        let root = temporary_directory("explicit-shards-invalid");
+        let shard0 = write_shard(
+            &root.join("a.gguf"),
+            0,
+            3,
+            Some(2),
+            Some("bad-order"),
+            &[],
+            0,
+        );
+        let shard1 = write_shard(
+            &root.join("b.gguf"),
+            1,
+            3,
+            None,
+            None,
+            &[("first", vec![2, 256], Encoding::Q4K)],
+            0x11,
+        );
+        let shard2 = write_shard(
+            &root.join("c.gguf"),
+            2,
+            3,
+            None,
+            None,
+            &[("second", vec![3, 32], Encoding::Q8_0)],
+            0x22,
+        );
+
+        let swapped = vec![shard0.clone(), shard2.clone(), shard1.clone()];
+        assert!(matches!(
+            GgufArtifact::open_shards(&swapped),
+            Err(Error::Split(SplitError::ShardPositionMismatch { expected: 2, count: 3 }))
+        ));
+        assert!(matches!(
+            inspect_component_headers(&swapped, &FileHeaders),
+            Err(Error::Split(SplitError::ShardPositionMismatch { expected: 2, count: 3 }))
+        ));
+
+        let bad_count = write_shard(
+            &root.join("bad-count.gguf"),
+            0,
+            3,
+            Some(5),
+            Some("bad-count"),
+            &[],
+            0,
+        );
+        let mismatched_tensors = vec![bad_count, shard1, shard2];
+        assert!(matches!(
+            GgufArtifact::open_shards(&mismatched_tensors),
+            Err(Error::Split(SplitError::TensorCountMismatch { declared: 5, actual: 2 }))
+        ));
+        assert!(matches!(
+            inspect_component_headers(&mismatched_tensors, &FileHeaders),
+            Err(Error::Split(SplitError::TensorCountMismatch { declared: 5, actual: 2 }))
+        ));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_position_and_resolve_shard_paths_reject_excessive_split_count() {
+        let directory_with_split = |index: u64, count: u64| Directory {
+            version: 3,
+            byte_order: ByteOrder::Little,
+            alignment: 32,
+            data_offset: 0,
+            metadata: vec![
+                Metadata {
+                    name: SPLIT_INDEX.into(),
+                    value: Value::Scalar(Scalar::Unsigned(index)),
+                },
+                Metadata {
+                    name: SPLIT_COUNT.into(),
+                    value: Value::Scalar(Scalar::Unsigned(count)),
+                },
+            ],
+            tensors: Vec::new(),
+        };
+
+        let at_limit = directory_with_split(0, MAX_SPLIT_SHARDS);
+        assert_eq!(split_position(&at_limit), Ok(Some((0, MAX_SPLIT_SHARDS))));
+
+        for excessive in [MAX_SPLIT_SHARDS + 1, 10_000_000_000] {
+            let crafted = directory_with_split(0, excessive);
+            assert!(matches!(
+                split_position(&crafted),
+                Err(SplitError::InconsistentMetadata(_))
+            ));
+            let path = PathBuf::from(format!("model-00001-of-{excessive:05}.gguf"));
+            assert!(matches!(
+                resolve_shard_paths(&[path], &crafted),
+                Err(SplitError::InconsistentMetadata(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn volume_sources_selects_largest_shard_per_volume() {
+        let root = temporary_directory("volume-sources-largest-shard");
+        let shard0 = write_shard(
+            &root.join("model-00001-of-00003.gguf"),
+            0,
+            3,
+            Some(2),
+            Some("small-first-shard"),
+            &[],
+            0,
+        );
+        let shard1 = write_shard(
+            &root.join("model-00002-of-00003.gguf"),
+            1,
+            3,
+            None,
+            None,
+            &[("weights.large", vec![512, 256], Encoding::Q8_0)],
+            0x11,
+        );
+        let shard2 = write_shard(
+            &root.join("model-00003-of-00003.gguf"),
+            2,
+            3,
+            None,
+            None,
+            &[("weights.tail", vec![16, 32], Encoding::Q8_0)],
+            0x22,
+        );
+        let artifact = GgufArtifact::open_shards(&[shard0.clone(), shard1.clone(), shard2.clone()]).unwrap();
+        assert_eq!(artifact.sources().len(), 3);
+        let first_size = artifact.sources().next().unwrap().size();
+        let selected = artifact.volume_sources();
+        assert_eq!(selected.len(), 1, "all shards on one volume collapse to one representative");
+        assert_eq!(selected[0].path(), std::path::absolute(&shard1).unwrap());
+        assert!(selected[0].size() > first_size, "largest weight shard chosen over small metadata shard 1");
+
+        // Probing the representative shard succeeds for a record larger than shard 1.
+        let part = (first_size + 4096).min(selected[0].size() / 2);
+        let urgent = seismic_io::Urgent { parts: vec![part; 3], records: 2 };
+        assert!(urgent.parts.iter().sum::<u64>() > first_size);
+        let curve = seismic_io::probe_volume(&*selected[0], Some(&urgent)).unwrap();
+        assert!(!curve.points.is_empty());
+        assert!(!curve.lone.is_empty());
+        assert!(!curve.ranges.is_empty());
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

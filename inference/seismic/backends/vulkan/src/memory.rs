@@ -11,81 +11,207 @@
 //! A block is freed once it holds no allocation, so released storage returns
 //! to the device's memory budget: the engine reads the budget less usage as
 //! its headroom, and a block kept empty would hide released storage from it.
-//! A block's unallocated space counts against that budget too, so a new
-//! block of a pool the caller's room bounds never exceeds that room beyond
-//! the free space such blocks already hold, and when a doubled block does
-//! not fit that room the block holds only its allocation: an allocation
-//! that fits its grant never grows the device's usage past it. That free
-//! space is memory this process holds beyond its charges
-//! ([`Memory::room_bounded_slack`], and per pool [`Memory::free_bytes`]).
+//! Every block is charged whole to its store's own ledger entry before its
+//! memory is allocated, and each allocation's range is carved from it for
+//! the entry the allocation names, so a block's free space is the device's
+//! own bytes ([`seismic_compiler::blocks::charge_block`]); a pool block of
+//! a passable type is no larger than its heap's budget leaves.
 //! Host-visible blocks are persistently mapped.
+//! Every block holds at least the heaps' bytes over
+//! `maxMemoryAllocationCount`, so the device's memory objects stay within
+//! the count by construction, whatever allocates them.
 
-use crate::device::{call, Inner};
+use crate::device::Inner;
 use crate::instance::Instance;
 use ash::vk;
 use seismic_compiler::blocks::{
-    block_bytes, first_fit, largest_shared, takes_own_block, FreeRanges, PackedBlock,
-    BLOCK_CAP_BYTES,
+    charge_block, charge_block_for, first_fit_where, largest_shared_where, takes_own_block,
+    FreeRanges, PackedBlock, BLOCK_CAP_BYTES, FIRST_BLOCK_BYTES,
 };
-use seismic_compiler::errors::ExecutionError;
+use seismic_compiler::errors::{ExecutionError, RefusalReading};
+use seismic_memory::entry::{CarvableCharge, Carved, Change, Charge, Entry, Store, Wiring};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 /// Every allocation starts at least this aligned.
 const MINIMUM_ALIGNMENT: u64 = 16;
+/// Practical simultaneous `VkDeviceMemory` object budget used to floor
+/// `least_object` when a driver advertises a huge `maxMemoryAllocationCount`
+/// (such as `u32::MAX` on AMDVLK, RADV, and Mesa ANV). Matches Vulkan's
+/// guaranteed `maxMemoryAllocationCount` floor (4096) so granule pools pack
+/// slabs into multi-granule blocks instead of creating tens of thousands of
+/// individual `VkDeviceMemory` + `vkMapMemory` + BDA objects that exhaust
+/// WDDM/driver per-process handle limits or Linux `vm.max_map_count`.
+const TARGET_MEMORY_OBJECTS: u64 = 4096;
 
-/// The accounts a device's memory is charged to, which it is opened with:
-/// each kind's blocks to its kind's, staging to host RAM's, and the
-/// driver's memory beyond every block to `driver`.
-pub struct MemoryAccounts {
-    pub host: Arc<dyn seismic_compiler::executable::MemoryAccount>,
-    pub kinds: Vec<AllocationAccount>,
-    pub driver: Arc<dyn seismic_compiler::executable::MemoryAccount>,
+/// The stores of the embedder's ledger a device's memory lies in, which it
+/// is opened with: each memory type's (kind's), and host RAM's, which
+/// staging is charged to whatever heap it is on.
+#[derive(Clone)]
+pub struct MemoryStores {
+    pub kinds: Vec<(u32, Arc<dyn Store>)>,
+    pub host: Arc<dyn Store>,
 }
 
-impl MemoryAccounts {
-    /// The account blocks of `kind` are charged to. The opener names an
-    /// account for every kind its placements allocate in, the only kinds a
-    /// pool or reservation of the device allocates in.
-    fn kind(&self, kind: u32) -> &Arc<dyn seismic_compiler::executable::MemoryAccount> {
+impl MemoryStores {
+    /// The store of `kind`. The opener names a store for every kind its
+    /// placements allocate in, the only kinds a pool of the device
+    /// allocates in.
+    fn kind(&self, kind: u32) -> &Arc<dyn Store> {
         &self
             .kinds
             .iter()
-            .find(|account| account.kind == kind)
-            .unwrap_or_else(|| panic!("the device was opened with no account for kind {kind}, which it allocates in"))
-            .account
+            .find(|(each, _)| *each == kind)
+            .unwrap_or_else(|| panic!("the device was opened with no store for kind {kind}, which it allocates in"))
+            .1
     }
 
-    /// The account a new block of `pool` on `candidate` is charged to.
-    fn pool(&self, pool: &Pool, candidate: &PoolType) -> &Arc<dyn seismic_compiler::executable::MemoryAccount> {
+    /// The store a new block of `pool` on `candidate` lies in.
+    fn pool(&self, pool: &Pool, candidate: &PoolType) -> &Arc<dyn Store> {
         match pool.charged {
             Charged::Staging => &self.host,
-            Charged::Kind => self.kind(candidate.memory_type),
+            Charged::Kind => self.kind(candidate.kind),
         }
     }
-}
 
-/// The account new blocks of `kind` are charged to.
-pub struct AllocationAccount {
-    /// The kind (`crate::topology`) whose blocks it is charged.
-    pub kind: u32,
-    /// The account itself.
-    pub account: Arc<dyn seismic_compiler::executable::MemoryAccount>,
+    /// The own entry of the store of the device's own storage: what the
+    /// driver's memory for the device ([`DriverMemory`]) is charged to, on
+    /// whose heaps it lies, and what the backend's own probes allocate
+    /// with.
+    pub(crate) fn own(&self, memory: &Memory) -> Arc<dyn Entry> {
+        self.kind(memory.device_kind()).own()
+    }
 }
 
 pub(crate) struct Block {
+    /// The topology kind this block serves (the store/path identity).
+    kind: u32,
+    /// The Vulkan memory type index backing this block (may differ from
+    /// `kind` when `kind` cannot back a buffer and resolved to a compatible
+    /// memory type on the same heap).
+    memory_type: u32,
     heap: u32,
     memory: vk::DeviceMemory,
     buffer: vk::Buffer,
-    address: u64,
+    /// Device address for shader-addressable blocks; `None` for staging
+    /// blocks, which are only copied by `vkCmdCopyBuffer` and do not request
+    /// `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS`.
+    address: Option<u64>,
     /// Usable buffer extent, distinct from the allocation's required padding.
     bytes: u64,
     allocated_bytes: u64,
     /// Base of the persistent mapping; null for unmapped memory.
     mapped: *mut u8,
+    /// The ledger entry whose allocations share this block (`None` for
+    /// unowned/own-charged pool blocks): ranges from different entries never
+    /// share a block so releasing an ephemeral entry always empties and frees
+    /// its blocks immediately.
+    owner: Option<Weak<dyn Entry>>,
     dedicated: bool,
     free: Mutex<FreeRanges>,
-    /// The block's charge to its pool's account, released with the block.
-    _charge: Box<dyn seismic_compiler::executable::MemoryHold>,
+    held: Held,
+}
+
+impl Block {
+    fn belongs_to(&self, entry: Option<&Arc<dyn Entry>>) -> bool {
+        match (&self.owner, entry) {
+            (Some(owner), Some(entry)) => owner.upgrade().is_some_and(|o| Arc::ptr_eq(&o, entry)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// What a block's memory is held as.
+enum Held {
+    /// Its exact bytes, charged before it was allocated: to its store's own
+    /// entry for a pool's block, whose ranges are carved from it; to its
+    /// allocation's entry for a block of its own ([`Memory::block`]). Freed
+    /// as the block is ([`Memory::free`]), in the change that destroys it.
+    Charged(CarvableCharge),
+    /// The logical device's own ([`Memory::driver_block`]): uncounted among
+    /// the blocks, so each reconciliation charges it as the driver's memory
+    /// ([`DriverMemory`]) to every live open's own entry, like the logical
+    /// device itself.
+    Driver,
+}
+
+/// What a new block's memory is to be held as ([`create_block`]): charged
+/// exactly in `Change`, admitted before its memory is allocated, or the
+/// driver's, of these bytes, admitted by none.
+enum Holding<'c> {
+    Charged(&'c Change, Charge),
+    /// A pool block whose first allocation's `bytes` are charged directly to
+    /// the caller's entry (`first`, drawing on its already-committed claim)
+    /// and whose uncarved remainder is charged to the store's `own` entry.
+    ChargedWithFirst(&'c Change, Charge, Charge),
+    Driver(u64),
+}
+
+impl Holding<'_> {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Charged(_, charge) => charge.bytes(),
+            Self::ChargedWithFirst(_, remainder, first) => {
+                remainder
+                    .bytes()
+                    .checked_add(first.bytes())
+                    .expect("carvable block bytes overflow")
+            }
+            Self::Driver(bytes) => *bytes,
+        }
+    }
+
+    /// Take `bytes` more.
+    fn grow(&mut self, bytes: u64) -> Result<(), ExecutionError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::ChargedWithFirst(change, remainder, _) => {
+                remainder.grow(*change, bytes).map_err(ExecutionError::from)
+            }
+            Self::Driver(held) => {
+                *held += bytes;
+                Ok(())
+            }
+        }
+    }
+
+    /// Charge mandatory driver alignment padding (`VkMemoryRequirements::size`
+    /// beyond usable buffer bytes). When the first allocation is already
+    /// admitted (`ChargedWithFirst`), fall back to recording the padding on
+    /// the block's `own` entry rather than refusing the admitted allocation
+    /// (matching CUDA's `charge_block_for` granularity rounding).
+    fn grow_padding(&mut self, bytes: u64) -> Result<(), ExecutionError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Charged(change, charge) => charge.grow(*change, bytes).map_err(ExecutionError::from),
+            Self::ChargedWithFirst(change, remainder, _) => {
+                if remainder.grow(*change, bytes).is_err() {
+                    remainder.took_more(*change, bytes);
+                }
+                Ok(())
+            }
+            Self::Driver(held) => {
+                *held += bytes;
+                Ok(())
+            }
+        }
+    }
+
+    fn held(self) -> (Held, Option<Carved>) {
+        match self {
+            Self::Charged(_, charge) => (Held::Charged(charge.into_carvable()), None),
+            Self::ChargedWithFirst(_, remainder, first) => {
+                let (carvable, carved) = remainder.into_carvable_with_first(first);
+                (Held::Charged(carvable), Some(carved))
+            }
+            Self::Driver(_) => (Held::Driver, None),
+        }
+    }
 }
 
 // The mapping is plain host memory; ranges are handed out exclusively.
@@ -105,6 +231,16 @@ impl PackedBlock for Block {
 }
 
 impl Block {
+    /// What the block adds to the blocks counted on `heaps`: what it takes
+    /// of them ([`Self::heap_bytes`]) where it is charged; none where the
+    /// driver's memory holds it ([`Held::Driver`]).
+    fn counted_bytes(&self, heaps: &[u32]) -> u64 {
+        match self.held {
+            Held::Charged(_) => self.heap_bytes(heaps),
+            Held::Driver => 0,
+        }
+    }
+
     /// What the block takes of `heaps`: its whole allocation, padding
     /// included, where it lies on one of them.
     fn heap_bytes(&self, heaps: &[u32]) -> u64 {
@@ -125,41 +261,59 @@ impl Block {
             .lock()
             .expect("block free list lock is never poisoned")
     }
+
+    /// Carve `bytes` for `entry` from this pool block's charge, which its
+    /// store's own entry holds.
+    fn carve(&self, entry: &Arc<dyn Entry>, bytes: u64) -> Carved {
+        let Held::Charged(charge) = &self.held else {
+            panic!("a range carved from a block the driver holds: only a pool's ranges are carved");
+        };
+        charge.carve(entry, bytes)
+    }
 }
 
 /// The blocks of one ordered list of kinds.
 pub(crate) struct Pool {
     /// The kinds it was asked for, which identify it.
     kinds: Vec<u32>,
-    /// What its blocks are charged to.
+    /// Which store its blocks lie in.
     charged: Charged,
     /// The memory types new blocks are allocated from, in order: each of
     /// these is passed over when its heap cannot hold the block, and `last`
     /// is left to the driver.
     passable: Vec<PoolType>,
     last: PoolType,
-    /// Whether the caller's room bounds the pool's blocks: its first type is
-    /// device-local. Staging's never is.
-    room_bounded: bool,
     blocks: Mutex<Vec<Arc<Block>>>,
-    /// Bytes of the device's own ranges in the pool's blocks (argument
-    /// chunks, staging), which live until the device is destroyed: held,
-    /// charged to no allocation.
-    internal: AtomicU64,
 }
 
-/// What a pool's blocks are charged to.
+/// Which store a pool's blocks lie in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Charged {
-    /// Each block's kind's account.
+    /// Each block's kind's.
     Kind,
-    /// The host account: staging is host RAM's whatever heap it is on.
+    /// Host RAM's: staging is host RAM's whatever heap it is on.
     Staging,
 }
 
+impl Charged {
+    /// Whether blocks of this pool need a shader device address. Staging
+    /// blocks are only copied via `vkCmdCopyBuffer` and never addressed by
+    /// shaders, so omitting BDA stops drivers such as RADV from pinning all
+    /// staging BOs into their global BO list.
+    fn shader_addressable(self) -> bool {
+        match self {
+            Self::Kind => true,
+            Self::Staging => false,
+        }
+    }
+}
+
 /// One memory type a pool allocates blocks from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PoolType {
+    /// The topology kind this entry serves (used for store/path accounting).
+    kind: u32,
+    /// The Vulkan memory type index used for `vkAllocateMemory`.
     memory_type: u32,
     heap: u32,
     /// Host-visible and coherent: its blocks are persistently mapped.
@@ -167,6 +321,11 @@ struct PoolType {
 }
 
 impl Pool {
+    /// The memory types it allocates in, in order.
+    pub(crate) fn kinds(&self) -> &[u32] {
+        &self.kinds
+    }
+
     /// Return `range` to its block. A block left without an allocation
     /// leaves the pool and is returned for the caller to free. The pool
     /// lock is held across the return, so no allocation can take a range of
@@ -182,20 +341,13 @@ impl Pool {
             .expect("a live range's block belongs to its pool");
         Some(blocks.remove(index))
     }
-
-    /// The free space of the pool's blocks.
-    fn free_bytes(&self) -> u64 {
-        self.blocks
-            .lock()
-            .expect("pool lock is never poisoned")
-            .iter()
-            .map(|block| block.ranges().free_bytes())
-            .sum()
-    }
 }
 
-pub(crate) struct Memory {
-    /// The pools asked of it so far, one per ordered list of kinds.
+/// The block pools of one [`crate::Device`] open, isolated to its own
+/// [`MemoryStores`] so opens sharing a logical device never share blocks or
+/// charge one open's blocks to another's store.
+pub(crate) struct DevicePools {
+    /// The pools asked of this open so far, one per ordered list of kinds.
     pools: Mutex<Vec<Arc<Pool>>>,
     /// Host-visible staging for transfers of unmapped device storage.
     staging: Arc<Pool>,
@@ -203,24 +355,111 @@ pub(crate) struct Memory {
     /// places them.
     device: Arc<Pool>,
     upload: Arc<Pool>,
+}
+
+impl DevicePools {
+    pub(crate) fn new(memory: &Memory) -> Result<Self, String> {
+        let device = Arc::new(new_pool(&memory.layout, &memory.device_kinds, Charged::Kind, memory.storage_memory_type_bits)?);
+        let upload = Arc::new(new_pool(&memory.layout, &memory.upload_kinds, Charged::Kind, memory.storage_memory_type_bits)?);
+        let staging = Arc::new(new_pool(&memory.layout, &[memory.staging_kind], Charged::Staging, memory.staging_memory_type_bits)?);
+        Ok(Self {
+            pools: Mutex::new(vec![device.clone(), upload.clone()]),
+            staging,
+            device,
+            upload,
+        })
+    }
+
+    /// The pool of the ordered list of memory type `kinds` for this open.
+    pub(crate) fn pool(&self, memory: &Memory, kinds: &[u32]) -> Result<Arc<Pool>, ExecutionError> {
+        let mut pools = self.pools.lock().expect("pools lock is never poisoned");
+        if let Some(pool) = pools.iter().find(|pool| pool.kinds == kinds) {
+            return Ok(pool.clone());
+        }
+        let pool = Arc::new(
+            new_pool(&memory.layout, kinds, Charged::Kind, memory.storage_memory_type_bits)
+                .map_err(ExecutionError::AllocationFailed)?,
+        );
+        pools.push(pool.clone());
+        Ok(pool)
+    }
+
+    pub(crate) fn upload(&self) -> &Arc<Pool> {
+        &self.upload
+    }
+
+    pub(crate) fn device(&self) -> &Arc<Pool> {
+        &self.device
+    }
+
+    pub(crate) fn staging(&self) -> &Arc<Pool> {
+        &self.staging
+    }
+}
+
+pub(crate) struct Memory {
+    /// The kinds the placement rule gives the backend's own device, upload
+    /// and staging storage, from which each open forms its [`DevicePools`].
+    device_kinds: Vec<u32>,
+    upload_kinds: Vec<u32>,
+    staging_kind: u32,
     /// The memory types pools are made of.
     layout: crate::MemoryLayout,
-    /// The types host pages are imported as (`Allocation::host`).
-    imports: Vec<u32>,
+    /// `VkMemoryRequirements::memoryTypeBits` for shader-addressable storage
+    /// buffers and for host staging buffers, queried once at device open via
+    /// `vkGetDeviceBufferMemoryRequirements` (Vulkan 1.3 `maintenance4`).
+    storage_memory_type_bits: u32,
+    staging_memory_type_bits: u32,
     /// The queue families that reach each buffer: the work queue's, and the
     /// second queue's where that is a family of its own.
     families: Vec<u32>,
     /// The heaps of the device's own memory, whose usage its memory budget
     /// reads.
     device_heaps: Vec<u32>,
+    /// The non-device-local heap that discrete `Contract::Shared` host-tier
+    /// pool blocks allocate from, when distinct from `device_heaps`.
+    host_tier_heap: Option<u32>,
+    /// Whether this physical device runs under Windows WDDM (`DeviceInfo::luid`
+    /// is present on a non-CPU device).
+    is_wddm: bool,
     block_cap: u64,
     max_allocation: u64,
+    /// Whether `VK_EXT_memory_priority` is enabled on the logical device.
+    memory_priority: bool,
     /// Where heap budgets are read.
     instance: Arc<Instance>,
     physical: vk::PhysicalDevice,
     /// Bytes of every block on the heaps device storage is allocated from,
-    /// pooled and chunks alike, counted within each block's transition.
+    /// pooled and blocks of their own alike, counted within each block's transition.
     device_blocks: AtomicU64,
+    /// Live `allocated_bytes` of every block on each Vulkan heap, indexed by
+    /// heap number. Provides lag-free accounting alongside `VK_EXT_memory_budget`
+    /// (for example when unwritten GTT blocks are not yet reflected in kernel
+    /// `heapUsage`).
+    heap_blocks: Vec<AtomicU64>,
+    /// The device memory objects that exist: every block, on every heap,
+    /// pooled and of its own alike, counted as its memory is allocated and
+    /// uncounted as it is freed. Every `vkAllocateMemory` and
+    /// `vkFreeMemory` of the device is a block's ([`create_block`],
+    /// [`destroy_block`]), so this is exactly the memory objects Seismic
+    /// holds against `maxMemoryAllocationCount`.
+    objects: AtomicU64,
+    /// `maxMemoryAllocationCount`: "the maximum number of device memory
+    /// allocations, as created by `vkAllocateMemory`, which can
+    /// simultaneously exist" (`VkPhysicalDeviceLimits`). Only the
+    /// application's allocations count: the driver's internal memory is
+    /// outside it by definition.
+    object_limit: u64,
+    /// The hardware/API minimum bytes of every memory object: `heaps / object_limit`,
+    /// rounded up. Enforced unconditionally in [`create_block`] so
+    /// `maxMemoryAllocationCount` is respected by construction.
+    hard_least_object: u64,
+    /// The preferred minimum bytes of every memory object (`hard_least_object`
+    /// raised to the soft `TARGET_MEMORY_OBJECTS` packing target when drivers
+    /// advertise `u32::MAX`). Enforced best-effort above `hard_least_object`
+    /// so tight committed stores never refuse an already-admitted allocation
+    /// solely for soft packing slack.
+    least_object: u64,
     /// Block transitions begun and ended: a block's creation from before
     /// its allocation until it is counted, its freeing from its uncount
     /// until after its memory is freed ([`Transition`]). A reading with as
@@ -238,49 +477,133 @@ pub(crate) struct Memory {
 
 /// Device memory the driver holds for the device outside every block: the
 /// logical device itself, pipelines, command and query memory, shader
-/// scratch, staging and second-queue objects.
+/// scratch, staging and second-queue objects, and the blocks it holds
+/// itself (`Memory::driver_block`: the tables buffer).
 ///
-/// I9 for driver memory: **it is never under-charged at an admission
-/// decision against the device's store.** Every such decision is made by
-/// the runtime's store ledger (`seismic_runtime` memory, `StoreLedger`),
-/// which runs this device's reconciliation ([`Memory::reconcile_for_admission`],
-/// through `Device::admission`) under its decision lock, then decides, so
-/// the reading and the decision are one step: no other admission against
-/// the store, from this executor, another executor on the store or a CPU
-/// executor on unified memory, decides between them. That covers each
-/// logical charge (an allocation's, a reservation's and its growth's) and
-/// each native block's charge, which also sizes the block and picks its
-/// memory type within that decision, by the reconciliation's own budgets
-/// ([`Memory::budgets`], their one source), before its memory joins the
-/// heap. Every device charging the store registers its reconciliation, and
-/// all of them run. Readings of what the device holds beyond its
-/// allocations reconcile too.
+/// It is one charge on the own entry of the device's store
+/// ([`MemoryStores::own`]), settled to what the driver holds at each
+/// reconciliation ([`Memory::reconcile`]), which the embedder's ledger runs
+/// before each of its readings (`Device::reconcile_driver_memory`): the
+/// reading counts the driver's memory as it is then, its growth and what
+/// it returned alike.
 ///
 /// A reconciliation reads the heaps' usage less every block on them less
-/// the usage before the device existed, with no block in transition (a
+/// the process's usage outside the device, with no block in transition (a
 /// block counts within one transition from before its memory joins the
-/// heap, and frees within one), so it is exactly what the driver holds at
-/// that reading. The charge is the high-water of the readings, never
-/// returned, as the driver keeps what it took for reuse. Not covered:
-/// growth the driver takes between the reading and the decision (a queue
-/// submission on another thread within that step), and a store admission
-/// made while no ledger hook is set (before the device's backend is
-/// opened). The one assumption is that `VK_EXT_memory_budget` reports
-/// usage current when read: a stale reading under-charges by its lag.
+/// heap, and frees within one), so it is what the driver holds at that
+/// reading ([`settle`]). Not covered: what the driver takes or returns
+/// between the reconciliation and the ledger's reading (a queue submission
+/// on another thread within that step).
+///
+/// A driver may show our own changes late (`VK_EXT_memory_budget` usage is
+/// the driver's count, which may lag): a free shown late keeps the freed
+/// bytes in the usage, so they stay charged as the driver's until it shows
+/// them; an allocation shown late leaves the usage below the blocks we
+/// hold, and the reading is deferred until it shows them: the charge stays
+/// as last settled, and the grant is read against the usage our own count
+/// says it will show. Either way our own change never moves what the
+/// ledger reads as others'.
 struct DriverMemory {
-    /// The process's usage of the heaps before the device was created.
+    /// The process's usage of the heaps when the device was created, before
+    /// any block of it (another device's, another API's): what of the usage
+    /// beyond the blocks is outside the device. Fixed; each reading takes
+    /// the least of it and what lies beyond the blocks then, so that memory
+    /// leaving and coming back never reads as the driver's ([`settle`]).
     baseline: u64,
-    /// The charge: the most the reconciled readings found.
-    charged: AtomicU64,
-    /// The heaps' budgets as the latest reconciliation read them: what a
-    /// block's admission sizes it by, read within the same decision.
-    budgets: Mutex<Vec<crate::HeapBudget>>,
-    holds: Mutex<Vec<Box<dyn seismic_compiler::executable::MemoryHold>>>,
+    /// The usage beyond the blocks at the last reading that showed every
+    /// block: what a deferred reading takes as it ([`settle`]).
+    beyond: AtomicU64,
+    /// Peak reconciled driver overhead (`settled.driver`) observed when
+    /// `usage >= held`, so silent TTM eviction (`usage < held`) never zeroes
+    /// the driver submission reserve.
+    peak_driver: AtomicU64,
+    /// Coherent residency state for discrete `DEVICE_LOCAL` eviction detection,
+    /// updated only inside transition-quiet epochs (`unheld_snapshot`) and
+    /// decremented inside `Memory::free`'s transition.
+    residency: Mutex<ResidencyState>,
+}
+
+/// Coherent per-epoch residency tracker used to distinguish true `DEVICE_LOCAL`
+/// eviction/demotion (WDDM Local->NonLocal spill or amdgpu TTM VRAM->GTT
+/// eviction) from normal post-allocation `VK_EXT_memory_budget` counter lag.
+#[derive(Clone, Copy, Debug, Default)]
+struct ResidencyState {
+    /// Highest `device_usage` confirmed resident on `device_heaps` up to live
+    /// `device_held`, decremented in lockstep whenever `Memory::free` releases
+    /// a `device_heaps` block.
+    confirmed_resident: u64,
+    /// Peak non-device-local driver/outside usage (`non_local_usage - non_local_held`)
+    /// observed while every `device_heaps` block was locally resident
+    /// (`device_usage >= device_held`), absorbing normal command-buffer and
+    /// descriptor-pool overhead on the shared/GTT heap.
+    non_local_beyond: u64,
+    /// Edge-trigger state for eviction warning / recovery info logging.
+    eviction_active: bool,
+}
+
+/// Minimum confirmed residency loss on `device_heaps` (`confirmed_resident -
+/// device_usage`) treated as active VRAM eviction rather than page-granularity
+/// counter jitter (16 MiB).
+const LOCAL_EVICTION_THRESHOLD: u64 = 16 << 20;
+
+/// Minimum cross-heap spill (`min(device_held - device_usage, non_local_spill)`)
+/// treated as active VRAM eviction when newly allocated `DEVICE_LOCAL` blocks
+/// are placed directly into shared/GTT memory before ever being observed in
+/// `confirmed_resident` (64 MiB).
+const CROSS_HEAP_EVICTION_THRESHOLD: u64 = 64 << 20;
+
+/// Detected `DEVICE_LOCAL` eviction on one coherent `unheld_snapshot` epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LocalEviction {
+    /// Confirmed evicted bytes (`max(cross_heap_spill, lost_residency)`).
+    bytes: u64,
+    /// True when eviction exceeds `LOCAL_EVICTION_THRESHOLD` (for previously
+    /// resident VRAM) or `CROSS_HEAP_EVICTION_THRESHOLD` (for cross-heap spill),
+    /// meaning local VRAM is actively overcommitted and free room is 0.
+    active: bool,
+}
+
+/// One reading of the device heaps, settled ([`settle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Settled {
+    /// The usage beyond the blocks the reading stands for.
+    beyond: u64,
+    /// What of it is the driver's: beyond the process's usage outside the
+    /// device.
+    pub(crate) driver: u64,
+    /// Bytes of our blocks the usage does not show yet (a driver showing an
+    /// allocation late): the reading is deferred by them.
+    unshown: u64,
+}
+
+/// Settle a reading of the device heaps' `usage` with `held` bytes of
+/// blocks on them, against the process's usage outside the device at its
+/// creation (`baseline`) and the usage beyond the blocks the last reading
+/// that showed every block found (`last_beyond`).
+///
+/// - A usage that shows every block (`usage >= held`) stands: what lies
+///   beyond the blocks is the outside usage, up to the baseline, and the
+///   driver's past it. Outside usage that fell below the baseline is read
+///   again at the next reading, so it can rise back to it without reading
+///   as the driver's; past the baseline it reads as the driver's: charged
+///   as ours, never as others'.
+/// - A usage below the blocks is a driver that has not shown an allocation
+///   of ours yet: the reading is deferred, standing for the last one that
+///   showed every block, with the bytes it does not show yet.
+fn settle(usage: u64, held: u64, baseline: u64, last_beyond: u64) -> Settled {
+    match usage.checked_sub(held) {
+        Some(beyond) => Settled { beyond, driver: beyond - baseline.min(beyond), unshown: 0 },
+        None => Settled {
+            beyond: last_beyond,
+            driver: last_beyond - baseline.min(last_beyond),
+            unshown: held + last_beyond - usage,
+        },
+    }
 }
 
 thread_local! {
     /// The block transitions this thread has open: none may be while it
-    /// reconciles for an admission, which would wait on its own.
+    /// reconciles, which would wait on its own.
     static OPEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -297,51 +620,154 @@ impl Drop for Transition<'_> {
     }
 }
 
+/// The bytes of `layout`'s heaps together.
+fn heap_bytes(layout: &crate::MemoryLayout) -> Result<u64, String> {
+    layout.heaps.iter().try_fold(0u64, |sum, heap| sum.checked_add(heap.bytes)).ok_or_else(|| "the device's heaps' bytes overflow".to_owned())
+}
+
+/// The least bytes of each memory object of the device `info` describes:
+/// at least its heaps over `maxMemoryAllocationCount` (so the hardware/API
+/// limit is respected by construction) and at least its heaps over
+/// [`TARGET_MEMORY_OBJECTS`] capped by [`FIRST_BLOCK_BYTES`] and the device's
+/// block cap (so drivers advertising `u32::MAX` such as AMDVLK, RADV, and ANV
+/// still pack granule pools into multi-granule blocks rather than creating
+/// tens of thousands of individual `VkDeviceMemory` objects). What discovery
+/// reports (`seismic_topology::VulkanReport::least_object`) and the device's
+/// blocks are at least.
+pub(crate) fn least_object(info: &crate::DeviceInfo) -> Result<u64, String> {
+    let object_limit = info.limits.max_memory_allocations;
+    if object_limit == 0 {
+        return Err("the device allows no memory object".to_owned());
+    }
+    let heaps = heap_bytes(&info.memory)?;
+    let block_cap = info.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES);
+    Ok(least_object_bytes(heaps, object_limit, block_cap))
+}
+
+/// Pure calculation for [`least_object`]: respects both the device's declared
+/// `object_limit` (`heaps / object_limit`) and the practical
+/// [`TARGET_MEMORY_OBJECTS`] budget (`(heaps / 4096).min(64 MiB).min(block_cap)`).
+fn least_object_bytes(heaps: u64, object_limit: u64, block_cap: u64) -> u64 {
+    let hard_least = heaps.div_ceil(object_limit);
+    let target_least = heaps
+        .div_ceil(TARGET_MEMORY_OBJECTS)
+        .min(FIRST_BLOCK_BYTES)
+        .min(block_cap);
+    hard_least.max(target_least)
+}
+
 impl Memory {
+    /// The first kind of the backend's own device storage: the kind of the
+    /// store whose own entry the device's own memory is charged to.
+    pub(crate) fn device_kind(&self) -> u32 {
+        self.device_kinds[0]
+    }
+
     /// The backend's own device and upload storage, on the kinds the
-    /// placement rule gives them, and staging on `facts.allocation`'s type.
+    /// placement rule gives them, and staging on `info.allocation`'s type.
     pub(crate) fn new(
-        facts: &crate::Facts,
+        info: &crate::DeviceInfo,
+        device: &ash::Device,
         instance: Arc<Instance>,
         physical: vk::PhysicalDevice,
         baseline: u64,
     ) -> Result<Self, String> {
-        let layout = &facts.memory;
-        let staging = facts
-            .allocation
-            .staging
-            .ok_or("no host staging memory type")?;
-        let kinds = crate::topology::kinds(facts);
+        let layout = &info.memory;
+        let families: Vec<u32> = std::iter::once(info.queue_family)
+            .chain(info.side_family.filter(|&family| family != info.queue_family))
+            .collect();
+        let storage_memory_type_bits = buffer_memory_type_bits(device, &families, true);
+        let staging_memory_type_bits = buffer_memory_type_bits(device, &families, false);
+        let staging_kind = select_staging_kind(&info.allocation.host, staging_memory_type_bits)
+            .ok_or("no host staging memory type can back a staging buffer")?;
+        let kinds = crate::topology::kinds(info);
         let placed = |contract| {
-            let kinds = seismic_topology::place(&kinds, facts.device_type.memory_is_host(), seismic_topology::Placing::Fixed(contract));
-            new_pool(layout, &kinds, Charged::Kind).map(Arc::new)
+            let kinds = seismic_topology::place(&kinds, info.device_type.memory_is_host(), contract);
+            let _ = new_pool(layout, &kinds, Charged::Kind, storage_memory_type_bits)?;
+            Ok::<Vec<u32>, String>(kinds)
         };
-        let (device, upload) = (placed(seismic_topology::Contract::DeviceOnly)?, placed(seismic_topology::Contract::Upload)?);
-        Ok(Self {
-            pools: Mutex::new(vec![device.clone(), upload.clone()]),
-            staging: Arc::new(new_pool(layout, &[staging], Charged::Staging)?),
-            device,
-            upload,
+        let (device_kinds, upload_kinds) = (
+            placed(seismic_topology::Contract::DeviceOnly)?,
+            placed(seismic_topology::Contract::Upload)?,
+        );
+        let host_tier_heap = seismic_topology::place(
+            &kinds,
+            info.device_type.memory_is_host(),
+            seismic_topology::Contract::Shared,
+        )
+        .first()
+        .map(|&kind| layout.types[kind as usize].heap)
+        .filter(|heap| {
+            !info.allocation.device_heaps.contains(heap)
+                && !layout.heaps[*heap as usize].device_local
+        });
+        let _ = new_pool(layout, &[staging_kind], Charged::Staging, staging_memory_type_bits)?;
+        let (heaps, object_limit) = (heap_bytes(layout)?, info.limits.max_memory_allocations);
+        let hard_least_object = heaps.div_ceil(object_limit);
+        let least_object = least_object(info)?;
+        let block_cap = info.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES);
+        if least_object > block_cap {
+            return Err(format!(
+                "the device's {heaps} heap bytes over its {object_limit} memory objects need objects of {least_object} bytes, beyond its {block_cap}-byte blocks"
+            ));
+        }
+        let heap_blocks = (0..layout.heaps.len()).map(|_| AtomicU64::new(0)).collect();
+        let initial_budgets = crate::device::heap_budgets(&instance, physical);
+        let initial_non_local_beyond: u64 = layout
+            .heaps
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| !h.device_local)
+            .map(|(i, _)| initial_budgets[i].usage)
+            .sum();
+        let memory = Self {
+            device_kinds,
+            upload_kinds,
+            staging_kind,
             layout: layout.clone(),
-            imports: facts.allocation.host.clone(),
-            families: std::iter::once(facts.queue_family).chain(facts.side_family.filter(|&family| family != facts.queue_family)).collect(),
-            device_heaps: facts.allocation.device_heaps.clone(),
-            block_cap: facts.limits.max_allocation_bytes.min(BLOCK_CAP_BYTES),
-            max_allocation: facts.limits.max_allocation_bytes,
+            storage_memory_type_bits,
+            staging_memory_type_bits,
+            families,
+            device_heaps: info.allocation.device_heaps.clone(),
+            host_tier_heap,
+            is_wddm: info.device_type != crate::DeviceType::Cpu && info.luid.is_some(),
+            block_cap,
+            max_allocation: info.limits.max_allocation_bytes,
+            memory_priority: info.memory_priority,
             instance,
             physical,
             device_blocks: AtomicU64::new(0),
+            heap_blocks,
+            objects: AtomicU64::new(0),
+            object_limit,
+            hard_least_object,
+            least_object,
             transitions_begun: AtomicU64::new(0),
             transitions_ended: AtomicU64::new(0),
             quiet: Mutex::new(()),
             ended: std::sync::Condvar::new(),
             driver: DriverMemory {
                 baseline,
-                charged: AtomicU64::new(0),
-                budgets: Mutex::new(Vec::new()),
-                holds: Mutex::new(Vec::new()),
+                beyond: AtomicU64::new(baseline),
+                peak_driver: AtomicU64::new(0),
+                residency: Mutex::new(ResidencyState {
+                    confirmed_resident: 0,
+                    non_local_beyond: initial_non_local_beyond,
+                    eviction_active: false,
+                }),
             },
-        })
+        };
+        tracing::info!(
+            device = %info.name,
+            memory_is_host = info.device_type.memory_is_host(),
+            max_memory_allocations = object_limit,
+            least_object,
+            block_cap,
+            max_allocation = info.limits.max_allocation_bytes,
+            heaps = %memory.format_heaps(&initial_budgets),
+            "opened Vulkan memory allocator",
+        );
+        Ok(memory)
     }
 
     /// Begin a block's transition: until it drops, no reconciliation reads.
@@ -351,48 +777,168 @@ impl Memory {
         Transition(self, std::marker::PhantomData)
     }
 
-    /// Count `block` on the device heaps, within its creation's transition.
+    /// Count `block`, its memory allocated: one memory object, and its
+    /// bytes on the device heaps within its creation's transition.
     fn count(&self, block: &Block) {
-        self.device_blocks.fetch_add(block.heap_bytes(&self.device_heaps), Ordering::SeqCst);
+        self.objects.fetch_add(1, Ordering::SeqCst);
+        self.device_blocks.fetch_add(block.counted_bytes(&self.device_heaps), Ordering::SeqCst);
+        self.heap_blocks[block.heap as usize].fetch_add(block.allocated_bytes, Ordering::SeqCst);
     }
 
     /// Free `block` (no allocation is in it) and uncount it, within one
     /// transition.
     pub(crate) fn free(&self, device: &ash::Device, block: &Block) {
+        // The memory's destruction and the free of its bytes are one change.
+        let charged = match &block.held {
+            Held::Charged(charge) => Some((charge.entry().change(), charge)),
+            Held::Driver => None,
+        };
         let _transition = self.transition();
-        self.device_blocks.fetch_sub(block.heap_bytes(&self.device_heaps), Ordering::SeqCst);
+        let freed_device = block.counted_bytes(&self.device_heaps);
+        self.device_blocks.fetch_sub(freed_device, Ordering::SeqCst);
+        if freed_device > 0 {
+            let mut residency = self
+                .driver
+                .residency
+                .lock()
+                .expect("residency lock poisoned");
+            residency.confirmed_resident = residency.confirmed_resident.saturating_sub(freed_device);
+        }
+        self.heap_blocks[block.heap as usize].fetch_sub(block.allocated_bytes, Ordering::SeqCst);
         destroy_block(device, block);
-    }
-
-    /// Reconcile the driver's memory ([`DriverMemory`]): read the blocks and
-    /// the heaps' budgets with no block in transition ([`Self::unheld`]),
-    /// keep the budgets ([`Self::budgets`]), and charge where the usage less
-    /// the blocks and the baseline exceeds the charge. Takes no lock a
-    /// block's creation or freeing holds, so it runs from anywhere but
-    /// inside a transition. What it newly finds is charged to `account`,
-    /// the driver account of the open that reconciles.
-    pub(crate) fn reconcile(&self, account: &dyn seismic_compiler::executable::MemoryAccount) {
-        let (budgets, unheld) = self.unheld();
-        *self.driver.budgets.lock().expect("driver budgets lock poisoned") = budgets;
-        let mut holds = self.driver.holds.lock().expect("driver holds lock poisoned");
-        let charged = self.driver.charged.load(Ordering::SeqCst);
-        if unheld > charged {
-            self.driver.charged.store(unheld, Ordering::SeqCst);
-            holds.push(account.record(unheld - charged));
+        self.objects.fetch_sub(1, Ordering::SeqCst);
+        if let Some((change, charge)) = charged {
+            charge.release(&change);
         }
     }
 
-    /// The heaps' budgets as the latest reconciliation read them: within an
-    /// admission's decision, that decision's own reading.
-    fn budgets(&self) -> Vec<crate::HeapBudget> {
-        self.driver.budgets.lock().expect("driver budgets lock poisoned").clone()
+    /// The device memory objects Seismic holds now: every block.
+    pub(crate) fn objects(&self) -> u64 {
+        self.objects.load(Ordering::SeqCst)
     }
 
-    /// The heaps' budgets, and what of the device heaps' usage is the
-    /// driver's: the usage less the blocks and the baseline, read with no
-    /// block in transition. A transition in flight, or one begun across the
-    /// reading, parks it until transitions end and it reads again.
-    pub(crate) fn unheld(&self) -> (Vec<crate::HeapBudget>, u64) {
+    /// The device's limit on simultaneous memory allocations.
+    pub(crate) fn object_limit(&self) -> u64 {
+        self.object_limit
+    }
+
+    /// Reconcile the driver's memory ([`DriverMemory`]): read the blocks and
+    /// the heaps' usage with no block in transition ([`Self::unheld`]), and
+    /// settle its charge on `driver` to the driver's part of the usage
+    /// ([`settle`]), never refused (the driver already took it). The new
+    /// charge is taken before the old one is freed, so the entry never
+    /// shows less than the driver holds. The grant is the heaps' budget less
+    /// their usage, less what of our blocks the usage does not show yet.
+    /// Takes no lock a block's creation or freeing holds, so it runs from
+    /// anywhere but inside a transition.
+    pub(crate) fn reconcile(&self, driver: &Arc<dyn Entry>, driver_charge: &Mutex<Option<Charge>>) -> u64 {
+        assert_eq!(OPEN.with(std::cell::Cell::get), 0, "a reconciliation inside a block transition");
+        let snap = self.unheld_snapshot();
+        let mut charge = driver_charge.lock().expect("driver charge lock poisoned");
+        if charge.as_ref().map_or(0, Charge::bytes) != snap.settled.driver {
+            // Memory the driver took that no call of ours made: a change of
+            // its own, with no effect of ours beside it, ended before the
+            // sample is stamped.
+            let change = driver.change();
+            *charge = (snap.settled.driver > 0).then(|| Charge::took(&change, driver, snap.settled.driver, Wiring::Pageable));
+        }
+        let submit_reserve = self.non_device_local_submit_reserve();
+        let room = self
+            .device_heaps
+            .iter()
+            .map(|&heap| {
+                let idx = heap as usize;
+                reconcile_heap_room(
+                    self.layout.heaps[idx].bytes,
+                    self.layout.heaps[idx].device_local,
+                    snap.budgets[idx],
+                    snap.heap_held[idx],
+                    submit_reserve,
+                )
+            })
+            .sum::<u64>();
+        let usage = self.device_heaps.iter().map(|&heap| snap.budgets[heap as usize].usage).sum::<u64>();
+        // `device_local_heap_room` already floors `usage` at `tracked_usage`
+        // (`snap.device_held`), so only the non-block portion (`snap.settled.beyond`)
+        // of `snap.settled.unshown` remains to deduct when `usage < snap.device_held`.
+        // Reading `snap.heap_held` and `snap.device_held` from the same
+        // transition-quiet epoch as `snap.budgets`/`snap.settled` prevents a
+        // concurrent block release from double-subtracting freed bytes.
+        let unshown_beyond = unshown_beyond_bytes(snap.settled, snap.device_held, usage);
+        let room = room
+            .saturating_sub(unshown_beyond)
+            .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver));
+        apply_local_eviction(room, snap.local_eviction)
+    }
+
+    /// Additional reconciled driver headroom (`peak_driver - live_driver`) kept
+    /// free on discrete `DEVICE_LOCAL` heaps so elastic caches do not expand
+    /// into transient driver-overhead dips and trigger silent TTM eviction.
+    /// Live driver usage is already accounted for in `max(heap_usage, tracked)`
+    /// (or `unshown_beyond`), and host staging/upload lives on the separate
+    /// non-device-local heap (`non_device_local_block_room`), so neither is
+    /// double-counted here.
+    fn device_local_additional_driver_reserve(&self, live_driver: u64) -> u64 {
+        if self.host_tier_heap.is_none() {
+            return 0;
+        }
+        self.driver
+            .peak_driver
+            .load(Ordering::SeqCst)
+            .saturating_sub(live_driver)
+    }
+
+    /// Admissible headroom on `candidate`'s heap for a new block of `pool`,
+    /// derived from one coherent transition-quiet [`ReconcileSnapshot`] so
+    /// physical hard admission never mixes `heap_budgets` with mismatched live
+    /// per-heap or aggregate counters. Mandatory submission staging
+    /// (`Charged::Staging`) may draw from the heap's submission reserve;
+    /// storage pools (`Charged::Kind`) respect the physical heap reserve on
+    /// both `passable` and `last` candidates.
+    fn candidate_block_room(
+        &self,
+        pool: &Pool,
+        candidate: &PoolType,
+        snap: &ReconcileSnapshot,
+    ) -> u64 {
+        let heap_index = candidate.heap as usize;
+        let heap = snap.budgets[heap_index];
+        if matches!(pool.charged, Charged::Staging) {
+            return heap.budget.saturating_sub(heap.usage);
+        }
+        self.non_device_local_block_room_in(candidate.heap, snap)
+            .unwrap_or_else(|| {
+                let device_usage = self
+                    .device_heaps
+                    .iter()
+                    .map(|&h| snap.budgets[h as usize].usage)
+                    .sum::<u64>();
+                let base_room = device_local_heap_room(
+                    self.layout.heaps[heap_index].bytes,
+                    heap.budget,
+                    heap.usage,
+                    snap.heap_held[heap_index],
+                );
+                let unshown_beyond = unshown_beyond_bytes(snap.settled, snap.device_held, device_usage);
+                let room = base_room
+                    .saturating_sub(unshown_beyond)
+                    .saturating_sub(self.device_local_additional_driver_reserve(snap.settled.driver));
+                apply_local_eviction(room, snap.local_eviction)
+            })
+    }
+
+    /// The heaps' budgets, and the reading of the device heaps' usage
+    /// settled against the blocks ([`settle`]), read with no block in
+    /// transition. A transition in flight, or one begun across the reading,
+    /// parks it until transitions end and it reads again.
+    pub(crate) fn unheld(&self) -> (Vec<crate::HeapBudget>, Settled) {
+        let snap = self.unheld_snapshot();
+        (snap.budgets, snap.settled)
+    }
+
+    /// Coherent transition-quiet snapshot of `heap_budgets`, `device_blocks`,
+    /// per-heap `heap_blocks`, and `Settled` from one `transitions_begun` epoch.
+    fn unheld_snapshot(&self) -> ReconcileSnapshot {
         loop {
             {
                 let mut quiet = self.quiet.lock().expect("transitions lock is never poisoned");
@@ -404,27 +950,99 @@ impl Memory {
             if begun != self.transitions_ended.load(Ordering::SeqCst) {
                 continue;
             }
-            let held = self.device_blocks.load(Ordering::SeqCst);
+            let device_held = self.device_blocks.load(Ordering::SeqCst);
+            let heap_held: Vec<u64> = self
+                .heap_blocks
+                .iter()
+                .map(|b| b.load(Ordering::SeqCst))
+                .collect();
             let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+            let mut residency = self
+                .driver
+                .residency
+                .lock()
+                .expect("residency lock poisoned");
             if self.transitions_begun.load(Ordering::SeqCst) == begun {
                 let usage = self.device_heaps.iter().map(|&heap| budgets[heap as usize].usage).sum::<u64>();
-                return (budgets, usage.saturating_sub(held).saturating_sub(self.driver.baseline));
+                let settled = settle(usage, device_held, self.driver.baseline, self.driver.beyond.load(Ordering::SeqCst));
+                if settled.unshown == 0 {
+                    self.driver.beyond.store(settled.beyond, Ordering::SeqCst);
+                    self.driver.peak_driver.fetch_max(settled.driver, Ordering::SeqCst);
+                }
+                let has_non_local = self.host_tier_heap.is_some();
+                let (non_local_held, non_local_usage) = if has_non_local {
+                    self.layout
+                        .heaps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, h)| !h.device_local)
+                        .fold((0u64, 0u64), |(held_acc, usage_acc), (i, _)| {
+                            (
+                                held_acc.saturating_add(heap_held[i]),
+                                usage_acc.saturating_add(budgets[i].usage),
+                            )
+                        })
+                } else {
+                    (0, 0)
+                };
+                residency.confirmed_resident = residency
+                    .confirmed_resident
+                    .min(device_held)
+                    .max(usage.min(device_held));
+                if usage >= device_held {
+                    residency.non_local_beyond = residency
+                        .non_local_beyond
+                        .max(non_local_usage.saturating_sub(non_local_held));
+                }
+                let local_eviction = detect_local_eviction(
+                    has_non_local,
+                    device_held,
+                    usage,
+                    residency.confirmed_resident,
+                    non_local_held,
+                    non_local_usage,
+                    residency.non_local_beyond,
+                );
+                let prev_active = residency.eviction_active;
+                residency.eviction_active = local_eviction.active;
+                let confirmed_resident = residency.confirmed_resident;
+                let non_local_beyond = residency.non_local_beyond;
+                drop(residency);
+                if local_eviction.active && !prev_active {
+                    let device_budget: u64 = self
+                        .device_heaps
+                        .iter()
+                        .map(|&heap| budgets[heap as usize].budget)
+                        .sum();
+                    tracing::warn!(
+                        device_held,
+                        device_usage = usage,
+                        device_budget,
+                        confirmed_resident,
+                        non_local_held,
+                        non_local_usage,
+                        non_local_beyond,
+                        evicted = local_eviction.bytes,
+                        "Vulkan DEVICE_LOCAL eviction detected; reporting 0 free VRAM to trigger bank shrink"
+                    );
+                } else if !local_eviction.active && prev_active {
+                    tracing::info!(
+                        device_held,
+                        device_usage = usage,
+                        non_local_held,
+                        non_local_usage,
+                        "Vulkan DEVICE_LOCAL residency recovered after eviction"
+                    );
+                }
+                return ReconcileSnapshot {
+                    budgets,
+                    settled,
+                    device_held,
+                    heap_held,
+                    local_eviction,
+                };
             }
         }
-    }
-
-    /// Reconcile for an admission against the device's store, which the
-    /// runtime's store ledger runs under its decision lock before each
-    /// (`Device::admission`). A block's own admission charges before its
-    /// transition opens (`create_block`), so no transition is open here.
-    pub(crate) fn reconcile_for_admission(&self, account: &dyn seismic_compiler::executable::MemoryAccount) {
-        assert_eq!(OPEN.with(std::cell::Cell::get), 0, "an admission reconciles inside a block transition");
-        self.reconcile(account);
-    }
-
-    /// The driver's memory as last reconciled.
-    pub(crate) fn driver_bytes(&self) -> u64 {
-        self.driver.charged.load(Ordering::SeqCst)
     }
 
     /// `VK_EXT_memory_budget` of the heaps device storage is allocated from.
@@ -432,74 +1050,48 @@ impl Memory {
         crate::device::memory_budget(&self.instance, self.physical, &self.device_heaps)
     }
 
-    /// The pool of the ordered list of memory type `kinds`, where one has
-    /// been asked for.
-    pub(crate) fn pooled(&self, kinds: &[u32]) -> Option<Arc<Pool>> {
-        self.pools.lock().expect("pools lock is never poisoned").iter().find(|pool| pool.kinds == kinds).cloned()
-    }
-
-    /// The pool of the ordered list of memory type `kinds`.
-    pub(crate) fn pool(&self, kinds: &[u32]) -> Result<Arc<Pool>, ExecutionError> {
-        let mut pools = self.pools.lock().expect("pools lock is never poisoned");
-        if let Some(pool) = pools.iter().find(|pool| pool.kinds == kinds) {
-            return Ok(pool.clone());
-        }
-        let pool = Arc::new(new_pool(&self.layout, kinds, Charged::Kind).map_err(ExecutionError::AllocationFailed)?);
-        pools.push(pool.clone());
-        Ok(pool)
-    }
-
-    /// The pool of the backend's own upload storage.
-    pub(crate) fn upload(&self) -> &Arc<Pool> {
-        &self.upload
-    }
-
-    /// The pool of the backend's own device storage.
-    pub(crate) fn device(&self) -> &Arc<Pool> {
-        &self.device
-    }
-
-    /// The pool of staging.
-    pub(crate) fn staging(&self) -> &Arc<Pool> {
-        &self.staging
-    }
-
-    /// Free space held by room-bounded blocks: device usage that no
-    /// allocation charges.
-    pub(crate) fn room_bounded_slack(&self) -> u64 {
-        self.pools
-            .lock()
-            .expect("pools lock is never poisoned")
-            .iter()
-            .filter(|pool| pool.room_bounded)
-            .map(|pool| pool.free_bytes())
-            .sum()
-    }
-
-    /// The free space of `pool`'s blocks.
-    pub(crate) fn free_bytes(&self, pool: &Pool) -> u64 {
-        pool.free_bytes()
-    }
-
-    /// Bytes of the device's own ranges in `pool`'s blocks.
-    pub(crate) fn internal_bytes(&self, pool: &Pool) -> u64 {
-        pool.internal.load(Ordering::Relaxed)
-    }
-
-    /// A range of `bytes`. `room`, when given, is the device usage the
-    /// caller may add: a new block of a room-bounded pool is sized within it
-    /// less the free space room-bounded blocks already hold, and an
-    /// allocation that needs a block larger than that is refused as a
-    /// capacity shortfall.
+    /// A range of `bytes` of `pool`, on a block of its own where it takes
+    /// one (`takes_own_block`), kept on its store's own entry (argument
+    /// chunks, staging) until the device is destroyed.
     pub(crate) fn allocate(
         &self,
         device: &ash::Device,
         pool: &Arc<Pool>,
         bytes: u64,
         alignment: u64,
-        room: Option<u64>,
-        accounts: &MemoryAccounts,
+        stores: &MemoryStores,
     ) -> Result<Range, ExecutionError> {
+        let (range, carved) = self.allocate_inner(device, pool, bytes, alignment, stores, None)?;
+        debug_assert!(carved.is_none());
+        Ok(range)
+    }
+
+    /// A range of `bytes` of `pool` charged to `entry`: carved from an
+    /// existing shared block when one fits, or charged directly to `entry`
+    /// (`charge_block_for`) when opening a new block so an already-committed
+    /// claim is never double-charged against the store's own entry.
+    pub(crate) fn allocate_for(
+        &self,
+        device: &ash::Device,
+        pool: &Arc<Pool>,
+        bytes: u64,
+        alignment: u64,
+        stores: &MemoryStores,
+        entry: &Arc<dyn Entry>,
+    ) -> Result<(Range, Carved), ExecutionError> {
+        let (range, carved) = self.allocate_inner(device, pool, bytes, alignment, stores, Some(entry))?;
+        Ok((range, carved.expect("an entry-backed allocation always returns a carved charge")))
+    }
+
+    fn allocate_inner(
+        &self,
+        device: &ash::Device,
+        pool: &Arc<Pool>,
+        bytes: u64,
+        alignment: u64,
+        stores: &MemoryStores,
+        entry: Option<&Arc<dyn Entry>>,
+    ) -> Result<(Range, Option<Carved>), ExecutionError> {
         if bytes > self.max_allocation {
             return Err(ExecutionError::AllocationCapacity {
                 required: bytes.into(),
@@ -508,185 +1100,622 @@ impl Memory {
         }
         let bytes = bytes.max(1);
         let alignment = alignment.max(MINIMUM_ALIGNMENT);
-        // Read before taking this pool's lock: the slack spans every pool.
-        let room = room
-            .filter(|_| pool.room_bounded)
-            .map(|room| room.saturating_sub(self.room_bounded_slack()));
         let mut blocks = pool.blocks.lock().expect("pool lock is never poisoned");
-        let found = first_fit(&blocks, bytes, alignment)
+        let found = first_fit_where(&blocks, bytes, alignment, |block| block.belongs_to(entry))
             .map(|(index, offset)| (blocks[index].clone(), offset));
-        let (block, offset) = match found {
-            Some(found) => found,
+        let (block, offset, carved) = match found {
+            Some((block, offset)) => {
+                let carved = entry.map(|entry| block.carve(entry, bytes));
+                (block, offset, carved)
+            }
             None => {
-                // A new block, decided under the pool's lock: its charge is
-                // the store's decision (`DriverMemory`), made before its
-                // transition opens.
-                let largest = largest_shared(&blocks);
-                let dedicated = takes_own_block(bytes, self.block_cap);
-                let block = self.create(device, pool, room, dedicated, Mapping::Pool, accounts, |within| {
-                    block_bytes(largest, self.block_cap, bytes, within, 1)
-                })?;
+                let largest = largest_shared_where(&blocks, |block| block.belongs_to(entry));
+                let (block, carved) =
+                    self.create(device, pool, largest, bytes, stores, entry)?;
                 let offset = block
                     .take(bytes, alignment)
                     .expect("a new block holds its first allocation");
                 blocks.push(block.clone());
-                (block, offset)
+                (block, offset, carved)
             }
         };
-        Ok(Range {
-            pool: Some(pool.clone()),
-            block,
-            offset,
-            bytes,
-        })
+        Ok((
+            Range {
+                pool: Some(pool.clone()),
+                block,
+                offset,
+                bytes,
+            },
+            carved,
+        ))
     }
 
-    /// A new block of `pool`, of the size `size` gives within what
-    /// the block may take (none bounds it when `None`). A type whose heap's
-    /// budget cannot hold the block, or whose heap refuses it, is passed
-    /// over for the next; the last type, with none after it, is left to the
-    /// driver.
+    /// A new block of `pool` for an allocation of `bytes`, sized by its heaps'
+    /// budgets as the driver reports them now. When `entry` is `Some`, the
+    /// first allocation's `bytes` are charged directly to `entry`
+    /// ([`seismic_compiler::blocks::charge_block_for`]) and only the uncarved
+    /// remainder is charged to the store's own entry; otherwise the whole block
+    /// is charged to the store's own entry
+    /// ([`seismic_compiler::blocks::charge_block`]). A passable type is passed
+    /// over when its heap's budget cannot hold the allocation or its heap
+    /// refuses the block, and a non-dedicated block holds only the allocation
+    /// where its heap's budget cannot hold the grown slab (including on
+    /// `pool.last`).
     fn create(
         &self,
         device: &ash::Device,
         pool: &Pool,
-        room: Option<u64>,
-        dedicated: bool,
-        mapping: Mapping<'_>,
-        accounts: &MemoryAccounts,
-        size: impl Fn(Option<u64>) -> Result<u64, ExecutionError>,
-    ) -> Result<Arc<Block>, ExecutionError> {
-        // What a block of `candidate` may take, decided within its
-        // admission: the caller's room, what its account has available and,
-        // for a passable type, what its heap's budget leaves by the
-        // decision's own reading; none bounds it when none is given.
-        let within = |candidate: &PoolType, passable: bool, available: u64| {
-            let heap_room = passable.then(|| {
-                let heap = self.budgets()[candidate.heap as usize];
-                heap.budget.saturating_sub(heap.usage)
-            });
-            [heap_room, Some(available), room].into_iter().flatten().min()
+        largest: Option<u64>,
+        bytes: u64,
+        stores: &MemoryStores,
+        entry: Option<&Arc<dyn Entry>>,
+    ) -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
+        // Take the coherent transition-quiet snapshot BEFORE acquiring `change`
+        // so `unheld_snapshot()` never blocks while holding a ledger `Change`.
+        let snap = self.unheld_snapshot();
+        // Each charge, the memory its block takes and the record of it are
+        // one change.
+        let change = stores.pool(pool, &pool.last).own().change();
+        let dedicated = takes_own_block(bytes, self.block_cap);
+        let shader_addressable = pool.charged.shader_addressable();
+        // The hard minimum a new block of the allocation must hold.
+        let least = bytes.max(self.hard_least_object);
+        let charge = |candidate: &PoolType, room: u64| -> Result<Holding<'_>, ExecutionError> {
+            let own = stores.pool(pool, candidate).own();
+            match entry {
+                Some(entry) => {
+                    let (mut remainder, first) = charge_block_for(
+                        &change,
+                        &own,
+                        entry,
+                        largest,
+                        self.block_cap,
+                        bytes,
+                        1,
+                    )?;
+                    let total = remainder.bytes() + first.bytes();
+                    let trim = trim_for_room(total, least, room, dedicated);
+                    if trim > 0 {
+                        remainder.shrink(&change, trim);
+                    }
+                    Ok(Holding::ChargedWithFirst(&change, remainder, first))
+                }
+                None => {
+                    let mut charged = charge_block(&change, &own, largest, self.block_cap, bytes, 1)?;
+                    let trim = trim_for_room(charged.bytes(), least, room, dedicated);
+                    if trim > 0 {
+                        charged.shrink(&change, trim);
+                    }
+                    Ok(Holding::Charged(&change, charged))
+                }
+            }
         };
+        let mandatory_submission = matches!(pool.charged, Charged::Staging);
         for candidate in &pool.passable {
-            match create_block(self, device, *candidate, dedicated, accounts.pool(pool, candidate), mapping, |available| {
-                size(within(candidate, true, available))
-            }) {
-                Ok(block) => return Ok(block),
+            let room = self.candidate_block_room(pool, candidate, &snap);
+            if least > room {
+                continue;
+            }
+            let holding = match charge(candidate, room) {
+                Ok(holding) => holding,
+                Err(error) if error.capacity_refusal().is_some() => continue,
+                Err(error) => return Err(error),
+            };
+            match create_block(
+                self,
+                device,
+                *candidate,
+                dedicated,
+                shader_addressable,
+                entry.map(Arc::downgrade),
+                holding,
+            ) {
+                Ok(created) => return Ok(created),
                 Err(error) if error.capacity_refusal().is_some() => {}
                 Err(error) => return Err(error),
             }
         }
-        create_block(self, device, pool.last, dedicated, accounts.pool(pool, &pool.last), mapping, |available| {
-            size(within(&pool.last, false, available))
-        })
-    }
-
-    /// A block of `pool` of exactly `bytes` for one chunk of a reservation
-    /// (`crate::reservation`), its own memory object, charged to its kind's
-    /// account like every block and freed when it drops ([`Chunk`]).
-    /// Mapped as `mapping` says: as its pool's type, or whole at a placed
-    /// host address (`Mapping::Placed`).
-    pub(crate) fn chunk(
-        &self,
-        device: &ash::Device,
-        pool: &Pool,
-        bytes: u64,
-        mapping: Mapping<'_>,
-        accounts: &MemoryAccounts,
-    ) -> Result<Arc<Block>, ExecutionError> {
-        self.create(device, pool, None, true, mapping, accounts, |within| match within {
-            Some(within) if within < bytes => Err(ExecutionError::AllocationCapacity {
-                required: bytes.into(),
-                available: within,
-            }),
-            _ => Ok(bytes),
-        })
-    }
-
-    /// A block over the `bytes` of host memory at `pointer`, imported
-    /// (`VK_EXT_external_memory_host`): as the first of the import types
-    /// that `importable` (the pointer's memory type bits) admits, charged to
-    /// imported pages' account and freed when it drops. The caller keeps the
-    /// host memory mapped while the block lives.
-    pub(crate) fn import(
-        &self,
-        device: &ash::Device,
-        pointer: std::ptr::NonNull<u8>,
-        bytes: u64,
-        importable: u32,
-        accounts: &MemoryAccounts,
-    ) -> Result<Arc<Block>, ExecutionError> {
-        let memory_type = self
-            .imports
-            .iter()
-            .copied()
-            .find(|memory_type| importable & (1 << memory_type) != 0)
-            .ok_or_else(|| {
-                ExecutionError::AllocationFailed(format!(
-                    "no memory type imports host memory (importable types {importable:#x})"
-                ))
-            })?;
-        let account = accounts.kind(crate::topology::IMPORTED_KIND);
-        create_block(self, device, pool_type(&self.layout, memory_type), true, account, Mapping::Imported(pointer), |_| Ok(bytes))
-    }
-
-    /// A range for the device's own use (argument chunks, staging), kept
-    /// until the device is destroyed and counted as held by its pool.
-    pub(crate) fn allocate_internal(
-        &self,
-        device: &ash::Device,
-        pool: &Arc<Pool>,
-        bytes: u64,
-        alignment: u64,
-        accounts: &MemoryAccounts,
-    ) -> Result<Range, ExecutionError> {
-        let range = self.allocate(device, pool, bytes, alignment, None, accounts)?;
-        pool.internal.fetch_add(range.bytes, Ordering::Relaxed);
-        Ok(range)
-    }
-
-    /// Return `range` to its block, and free the block once it holds no
-    /// allocation.
-    pub(crate) fn release(&self, device: &ash::Device, range: &Range) {
-        let pool = range.pool.as_ref().expect("only a pool's ranges are released");
-        if let Some(block) = pool.give(range) {
-            self.free(device, &block);
+        let room = self.candidate_block_room(pool, &pool.last, &snap);
+        let non_local = if mandatory_submission || self.layout.heaps[pool.last.heap as usize].device_local {
+            None
+        } else {
+            let idx = pool.last.heap as usize;
+            self.non_device_local_room_at(idx, snap.budgets[idx], snap.heap_held[idx])
+                .map(|non_local| (pool.last.heap, non_local))
+        };
+        if let Err(error) = admit_last_pool_candidate(least, room, non_local, mandatory_submission) {
+            self.log_terminal_refusal("pool_block", pool.last, least, &snap.budgets, &error);
+            return Err(error);
         }
-    }
-
-    /// Destroy every block. The device is idle and no allocation lives.
-    pub(crate) fn destroy(&self, device: &ash::Device) {
-        let pools = self.pools.lock().expect("pools lock is never poisoned");
-        for pool in pools.iter().chain([&self.staging]) {
-            let blocks = std::mem::take(&mut *pool.blocks.lock().expect("pool lock is never poisoned"));
-            for block in blocks {
-                self.free(device, &block);
+        let holding = match charge(&pool.last, room) {
+            Ok(holding) => holding,
+            Err(error) => {
+                let error = self.tag_heap_refusal(pool.last.heap, error);
+                if error.capacity_refusal().is_some() {
+                    self.log_terminal_refusal("pool_block", pool.last, least, &snap.budgets, &error);
+                }
+                return Err(error);
+            }
+        };
+        match create_block(
+            self,
+            device,
+            pool.last,
+            dedicated,
+            shader_addressable,
+            entry.map(Arc::downgrade),
+            holding,
+        ) {
+            Ok(created) => Ok(created),
+            Err(error) => {
+                let error = self.tag_heap_refusal(pool.last.heap, error);
+                if error.capacity_refusal().is_some() {
+                    let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                    self.log_terminal_refusal("pool_block", pool.last, least, &fresh, &error);
+                }
+                Err(error)
             }
         }
     }
-}
 
-/// The memory type `memory_type` of `layout`, as a pool allocates from it.
-fn pool_type(layout: &crate::MemoryLayout, memory_type: u32) -> PoolType {
-    let reported = layout.types[memory_type as usize];
-    PoolType {
-        memory_type,
-        heap: reported.heap,
-        mapped: reported.mappable(),
+    /// Format per-heap size, budget, usage, and tracked block bytes for
+    /// open and terminal-refusal diagnostics.
+    fn format_heaps(&self, budgets: &[crate::HeapBudget]) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (index, heap) in self.layout.heaps.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            let reported = budgets.get(index).copied().unwrap_or(crate::HeapBudget { budget: 0, usage: 0 });
+            let tracked = self.heap_blocks[index].load(Ordering::SeqCst);
+            let _ = write!(
+                out,
+                "heap[{index}](dl={}, size={}, budget={}, usage={}, tracked={})",
+                heap.device_local, heap.bytes, reported.budget, reported.usage, tracked
+            );
+        }
+        out
+    }
+
+    fn log_terminal_refusal(
+        &self,
+        purpose: &str,
+        pool: PoolType,
+        required: u64,
+        budgets: &[crate::HeapBudget],
+        error: &ExecutionError,
+    ) {
+        tracing::warn!(
+            purpose,
+            kind = pool.kind,
+            memory_type = pool.memory_type,
+            heap = pool.heap,
+            device_local = self.layout.heaps[pool.heap as usize].device_local,
+            required,
+            objects = self.objects(),
+            object_limit = self.object_limit,
+            least_object = self.least_object,
+            heaps = %self.format_heaps(budgets),
+            reason = %error,
+            "Vulkan allocation refused",
+        );
+    }
+
+    /// Available bytes on `heap` when evaluating a passable candidate (a heap
+    /// with a fallback kind behind it): uses the submission-headroom guard for
+    /// non-device-local heaps and lag-free `budget - max(usage, tracked)` for
+    /// device-local heaps so spill skips a full carve-out heap without
+    /// hammering `vkAllocateMemory`.
+    fn passable_heap_room(&self, heap: u32, budgets: &[crate::HeapBudget]) -> u64 {
+        if let Some(room) = self.non_device_local_room(heap, budgets) {
+            return room.available;
+        }
+        let heap_index = heap as usize;
+        let reported = budgets[heap_index];
+        let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+        passable_device_local_block_room(
+            self.layout.heaps[heap_index].bytes,
+            reported.budget,
+            reported.usage,
+            tracked,
+        )
+    }
+
+    /// Live headroom details for additional dedicated pool blocks on any
+    /// non-device-local (GTT / Windows shared) heap — on both discrete and
+    /// integrated devices — keeping unallocated command-submission headroom
+    /// free so pool slabs never exhaust the shared heap required by
+    /// `vkQueueSubmit2` (#322). `None` for device-local heaps.
+    fn non_device_local_room(&self, heap: u32, budgets: &[crate::HeapBudget]) -> Option<NonDeviceLocalRoom> {
+        let heap_index = heap as usize;
+        if self.layout.heaps[heap_index].device_local {
+            return None;
+        }
+        let reported = budgets[heap_index];
+        let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+        self.non_device_local_room_at(heap_index, reported, tracked)
+    }
+
+    fn non_device_local_block_room_in(&self, heap: u32, snap: &ReconcileSnapshot) -> Option<u64> {
+        let heap_index = heap as usize;
+        if self.layout.heaps[heap_index].device_local {
+            return None;
+        }
+        self.non_device_local_room_at(heap_index, snap.budgets[heap_index], snap.heap_held[heap_index])
+            .map(|room| room.available)
+    }
+
+    fn device_local_bytes(&self) -> u64 {
+        self.layout
+            .heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .map(|h| h.bytes)
+            .sum()
+    }
+
+    fn non_device_local_submit_reserve(&self) -> u64 {
+        seismic_topology::vulkan_non_device_local_submit_reserve(
+            self.device_local_bytes(),
+            self.least_object,
+        )
+    }
+
+    fn non_device_local_room_at(
+        &self,
+        heap_index: usize,
+        reported: crate::HeapBudget,
+        tracked: u64,
+    ) -> Option<NonDeviceLocalRoom> {
+        // Reserve only *unallocated future* submission headroom: double-buffered
+        // H2D/D2H staging, one upload/argument slab, and bounded command-buffer
+        // / descriptor-pool margin. Do NOT include reconciled `driver.beyond -
+        // driver.baseline`: on UMA that driver usage is already inside
+        // `reported.usage` (subtracting it again double-counts), and on
+        // discrete GPUs `driver.beyond` measures VRAM, not GTT.
+        let submit_reserve = self.non_device_local_submit_reserve();
+        Some(non_device_local_room(
+            self.layout.heaps[heap_index].bytes,
+            reported.budget,
+            reported.usage,
+            tracked,
+            submit_reserve,
+        ))
+    }
+
+    /// Live headroom `(available, excess)` for host-tier pool blocks on a
+    /// discrete device's non-device-local (GTT / WDDM shared) heap, or `None`
+    /// when the device has no separate non-device-local host-tier heap.
+    ///
+    /// Uses the single-owner [`seismic_topology::discrete_host_aperture_reserve`]
+    /// so Windows WDDM Vulkan reserves the exact same WDDM non-local headroom
+    /// as WDDM CUDA and `MemoryBudget`, while Linux discrete Vulkan reserves
+    /// `vulkan_non_device_local_submit_reserve`.
+    pub(crate) fn host_tier_room(&self) -> Option<(u64, u64)> {
+        let heap = self.host_tier_heap?;
+        let heap_index = heap as usize;
+        if self.layout.heaps[heap_index].device_local {
+            return None;
+        }
+        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+        let reported = budgets[heap_index];
+        let heap_size = self.layout.heaps[heap_index].bytes;
+        let effective_budget = if reported.budget > 0 {
+            reported.budget.min(heap_size)
+        } else {
+            heap_size
+        };
+        let tracked = self.heap_blocks[heap_index].load(Ordering::SeqCst);
+        let reserve = seismic_topology::discrete_host_aperture_reserve(
+            self.is_wddm,
+            effective_budget,
+            self.device_local_bytes(),
+            Some(self.least_object),
+        );
+        let room = non_device_local_room(
+            heap_size,
+            reported.budget,
+            reported.usage,
+            tracked,
+            reserve,
+        );
+        Some((room.available, room.excess))
+    }
+
+    /// Whether `heap` is a non-device-local heap distinct from `device_heaps`
+    /// (i.e. a discrete GPU's host/shared heap, not VRAM or a unified GPU's
+    /// shared device heap).
+    pub(crate) fn is_host_only_heap(&self, heap: u32) -> bool {
+        !self.device_heaps.contains(&heap)
+            && !self.layout.heaps[heap as usize].device_local
+    }
+
+    /// Reading for a `VK_ERROR_OUT_OF_DEVICE_MEMORY` refusal targeting `heap`:
+    /// reports `RefusalReading::HeapReserve` for non-device-local heaps (never
+    /// misreporting `device_heaps` VRAM) and `RefusalReading::HeapBudget` over
+    /// `device_heaps` for `DEVICE_LOCAL` heaps.
+    pub(crate) fn heap_refusal_reading(&self, heap: u32) -> RefusalReading {
+        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+        if let Some(room) = self.non_device_local_room(heap, &budgets) {
+            RefusalReading::HeapReserve {
+                heap,
+                budget: room.effective_budget,
+                usage: room.effective_usage,
+                reserve: room.submit_reserve,
+            }
+        } else {
+            let budget = self.memory_budget();
+            RefusalReading::HeapBudget {
+                budget: budget.heap_budget_bytes,
+                usage: budget.heap_usage_bytes,
+            }
+        }
+    }
+
+    /// Preserve store identity for a bare `AllocationCapacity` refusal on a
+    /// discrete GPU's host-only heap so executor callers attribute it to
+    /// `ResourceKind::HostStaging` rather than `ResourceKind::DeviceMemory`.
+    fn tag_heap_refusal(&self, heap: u32, error: ExecutionError) -> ExecutionError {
+        if !self.is_host_only_heap(heap) {
+            return error;
+        }
+        match error {
+            ExecutionError::AllocationCapacity { required, .. } => ExecutionError::DeviceRefused {
+                required: u64::try_from(&required).unwrap_or(u64::MAX),
+                reading: RefusalReading::Host,
+            },
+            other => other,
+        }
+    }
+
+    /// A block of its own of `bytes` on the first kind of `kinds` that admits
+    /// it, charged exactly to `entry` before its memory is allocated, and
+    /// freed when its range drops (`Device::allocate_block_kinds`, which
+    /// zeroes it). Passable kinds whose heap lacks headroom are skipped
+    /// directly without hammering `vkAllocateMemory`; terminal refusals are
+    /// logged with per-heap and object-count diagnostics.
+    pub(crate) fn block_kinds(
+        &self,
+        device: &ash::Device,
+        kinds: &[u32],
+        bytes: u64,
+        entry: &Arc<dyn Entry>,
+    ) -> Result<Range, ExecutionError> {
+        let (&last, passable) = kinds.split_last().ok_or_else(|| {
+            ExecutionError::AllocationFailed("Vulkan allocates no block with no kinds".to_owned())
+        })?;
+        let bytes = self.own_block_bytes(bytes)?;
+        let required = bytes.max(self.hard_least_object);
+        let budgets = crate::device::heap_budgets(&self.instance, self.physical);
+
+        for &kind in passable {
+            let pool = self.resolve_block_kind(kind)?;
+            let room = self.passable_heap_room(pool.heap, &budgets);
+            if required > room {
+                continue;
+            }
+            let change = entry.change();
+            let charge = match Charge::take(&change, entry, bytes, Wiring::Pageable) {
+                Ok(charge) => charge,
+                Err(_) => continue,
+            };
+            match create_block(
+                self,
+                device,
+                pool,
+                true,
+                true,
+                Some(Arc::downgrade(entry)),
+                Holding::Charged(&change, charge),
+            ) {
+                Ok((block, carved)) => {
+                    debug_assert!(carved.is_none());
+                    return Ok(Range { pool: None, block, offset: 0, bytes });
+                }
+                Err(error) if error.capacity_refusal().is_some() => continue,
+                Err(error) => return Err(error),
+            }
+        }
+
+        let pool = self.resolve_block_kind(last)?;
+        if let Some(room) = self.non_device_local_room(pool.heap, &budgets) {
+            if required > room.available {
+                let error = ExecutionError::DeviceRefused {
+                    required,
+                    reading: RefusalReading::HeapReserve {
+                        heap: pool.heap,
+                        budget: room.effective_budget,
+                        usage: room.effective_usage,
+                        reserve: room.submit_reserve,
+                    },
+                };
+                self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
+                return Err(error);
+            }
+        }
+        // The charge, the memory and the record of it are one change.
+        let change = entry.change();
+        let charge = match Charge::take(&change, entry, bytes, Wiring::Pageable) {
+            Ok(charge) => charge,
+            Err(refused) => {
+                let error = self.tag_heap_refusal(pool.heap, ExecutionError::from(refused));
+                self.log_terminal_refusal("granule_block", pool, required, &budgets, &error);
+                return Err(error);
+            }
+        };
+        let (block, carved) = match create_block(
+            self,
+            device,
+            pool,
+            true,
+            true,
+            Some(Arc::downgrade(entry)),
+            Holding::Charged(&change, charge),
+        ) {
+            Ok(created) => created,
+            Err(error) => {
+                let error = self.tag_heap_refusal(pool.heap, error);
+                if error.capacity_refusal().is_some() {
+                    let fresh = crate::device::heap_budgets(&self.instance, self.physical);
+                    self.log_terminal_refusal("granule_block", pool, required, &fresh, &error);
+                }
+                return Err(error);
+            }
+        };
+        debug_assert!(carved.is_none());
+        Ok(Range { pool: None, block, offset: 0, bytes })
+    }
+
+    /// A block of its own of `bytes` of memory type `kind` that the logical
+    /// device itself holds, as it holds its pipelines: charged to no entry
+    /// and admitted by no ledger, its memory counted as the driver's
+    /// ([`Held::Driver`]), freed when its range is released.
+    pub(crate) fn driver_block(&self, device: &ash::Device, kind: u32, bytes: u64) -> Result<Range, ExecutionError> {
+        let bytes = self.own_block_bytes(bytes)?;
+        let pool = self.resolve_block_kind(kind)?;
+        let (block, carved) = create_block(self, device, pool, true, true, None, Holding::Driver(bytes))?;
+        debug_assert!(carved.is_none());
+        Ok(Range { pool: None, block, offset: 0, bytes })
+    }
+
+    /// The bytes, as whole words (which a fill zeroes, `vkCmdFillBuffer`),
+    /// checked against `max_allocation`.
+    fn own_block_bytes(&self, bytes: u64) -> Result<u64, ExecutionError> {
+        let bytes = bytes.max(1).next_multiple_of(4);
+        if bytes > self.max_allocation {
+            return Err(ExecutionError::AllocationCapacity {
+                required: bytes.into(),
+                available: self.max_allocation,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Resolve a block's topology `kind` to its `PoolType`.
+    fn resolve_block_kind(&self, kind: u32) -> Result<PoolType, ExecutionError> {
+        if kind as usize >= self.layout.types.len() {
+            return Err(ExecutionError::AllocationFailed(format!("Vulkan allocates no block of kind {kind}")));
+        }
+        pool_type(&self.layout, kind, self.storage_memory_type_bits)
+            .map_err(ExecutionError::AllocationFailed)
+    }
+
+    /// Return `range` to its block, and free the block once it holds no
+    /// allocation: at once for a block of its own.
+    pub(crate) fn release(&self, device: &ash::Device, range: &Range) {
+        match &range.pool {
+            Some(pool) => {
+                if let Some(block) = pool.give(range) {
+                    self.free(device, &block);
+                }
+            }
+            None => self.free(device, &range.block),
+        }
+    }
+
+    /// Assert that every block was released before the logical device is destroyed.
+    pub(crate) fn destroy(&self, _device: &ash::Device) {
+        debug_assert_eq!(self.objects(), 0, "every Vulkan block is freed before the logical device");
     }
 }
 
+fn memory_type_allowed(allowed_bits: u32, memory_type: u32) -> bool {
+    1u32.checked_shl(memory_type)
+        .is_some_and(|bit| allowed_bits & bit != 0)
+}
+
+/// First host memory type in `candidates` allowed by `staging_memory_type_bits`.
+fn select_staging_kind(candidates: &[u32], staging_memory_type_bits: u32) -> Option<u32> {
+    candidates
+        .iter()
+        .copied()
+        .find(|&kind| memory_type_allowed(staging_memory_type_bits, kind))
+}
+
+/// Resolve topology `kind` to a Vulkan `memoryTypeIndex` allowed by
+/// `allowed_bits` on the same heap.
+///
+/// Some drivers (e.g. Mesa ANV on Intel Battlemage / Arc Pro B70) expose a
+/// compressed `DEVICE_LOCAL` memory type at index 0 whose `VkMemoryPropertyFlags`
+/// match uncompressed `DEVICE_LOCAL` memory on the same heap, but whose bit is
+/// clear in `VkMemoryRequirements::memoryTypeBits` for storage buffers. Keeping
+/// `kind` as the topology/ledger identity while resolving `memory_type` on the
+/// same heap preserves exact store/budget accounting and avoids failing open.
+fn resolve_memory_type(
+    layout: &crate::MemoryLayout,
+    kind: u32,
+    allowed_bits: u32,
+) -> Result<u32, String> {
+    let Some(requested) = layout.types.get(kind as usize).copied() else {
+        return Err(format!("memory type {kind} is outside the device's {} types", layout.types.len()));
+    };
+    if memory_type_allowed(allowed_bits, kind) {
+        return Ok(kind);
+    }
+    // Exact property match on the same heap (e.g. uncompressed sibling of a
+    // compressed DEVICE_LOCAL type).
+    if let Some(index) = layout.types.iter().enumerate().find_map(|(i, ty)| {
+        let mt = i as u32;
+        (memory_type_allowed(allowed_bits, mt)
+            && ty.heap == requested.heap
+            && ty.device_local == requested.device_local
+            && ty.mappable() == requested.mappable()
+            && ty.host_cached == requested.host_cached)
+            .then_some(mt)
+    }) {
+        return Ok(index);
+    }
+    // Compatible superset on the same heap: preserve locality and never
+    // downgrade mappability or cached host reads.
+    if let Some(index) = layout.types.iter().enumerate().find_map(|(i, ty)| {
+        let mt = i as u32;
+        let reach_ok = !requested.mappable()
+            || (ty.mappable() && (!requested.host_cached || ty.host_cached));
+        (memory_type_allowed(allowed_bits, mt)
+            && ty.heap == requested.heap
+            && ty.device_local == requested.device_local
+            && reach_ok)
+            .then_some(mt)
+    }) {
+        return Ok(index);
+    }
+    Err(format!(
+        "memory type {kind} on heap {} cannot back a buffer (allowed bits {allowed_bits:#x})",
+        requested.heap
+    ))
+}
+
+/// The memory type `kind` of `layout`, resolved against `allowed_bits`, as a
+/// pool allocates from it.
+fn pool_type(layout: &crate::MemoryLayout, kind: u32, allowed_bits: u32) -> Result<PoolType, String> {
+    let memory_type = resolve_memory_type(layout, kind, allowed_bits)?;
+    let reported = layout.types[memory_type as usize];
+    Ok(PoolType {
+        kind,
+        memory_type,
+        heap: reported.heap,
+        mapped: reported.mappable(),
+    })
+}
+
 /// An empty pool of memory types `kinds`, in order, charged as `charged`.
-fn new_pool(layout: &crate::MemoryLayout, kinds: &[u32], charged: Charged) -> Result<Pool, String> {
+fn new_pool(
+    layout: &crate::MemoryLayout,
+    kinds: &[u32],
+    charged: Charged,
+    allowed_bits: u32,
+) -> Result<Pool, String> {
     let (&last, passable) = kinds.split_last().ok_or("no memory type for the storage")?;
     Ok(Pool {
         kinds: kinds.to_vec(),
         charged,
-        passable: passable.iter().map(|&memory_type| pool_type(layout, memory_type)).collect(),
-        last: pool_type(layout, last),
-        room_bounded: charged == Charged::Kind && layout.types[kinds[0] as usize].device_local,
+        passable: passable
+            .iter()
+            .map(|&kind| pool_type(layout, kind, allowed_bits))
+            .collect::<Result<Vec<_>, _>>()?,
+        last: pool_type(layout, last, allowed_bits)?,
         blocks: Mutex::new(Vec::new()),
-        internal: AtomicU64::new(0),
     })
 }
 
@@ -697,165 +1726,405 @@ fn destroy_block(device: &ash::Device, block: &Block) {
     }
 }
 
-/// Native allocation extent, bounded by the actual host region for imports.
-fn allocation_extent(required: u64, imported: Option<u64>) -> Result<u64, ExecutionError> {
-    match imported {
-        Some(owned) if required > owned => Err(ExecutionError::AllocationFailed(format!(
-            "Vulkan buffer requires {required} allocation bytes but its host import owns {owned} bytes"
-        ))),
-        Some(owned) => Ok(owned),
-        None => Ok(required),
+/// Snapshot of a non-device-local heap's headroom under its submission reserve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NonDeviceLocalRoom {
+    effective_budget: u64,
+    effective_usage: u64,
+    submit_reserve: u64,
+    available: u64,
+    excess: u64,
+}
+
+/// Compute the non-device-local headroom reserved for unallocated future
+/// submission objects: double-buffered staging, upload slab, and bounded
+/// command-buffer / descriptor-pool margin (never double-counting already
+/// allocated driver memory that is already inside `heapUsage` or on VRAM).
+#[cfg(test)]
+fn submit_reserve_bytes(staging_bytes: u64, upload_bytes: u64, command_bytes: u64) -> u64 {
+    staging_bytes
+        .saturating_add(upload_bytes)
+        .saturating_add(command_bytes)
+}
+
+/// Gate opening a new block on `pool.last`: non-staging storage pools enforce
+/// `least <= room` consistently with `pool.passable` (so a single-type pool
+/// never bypasses the physical heap reserve), while mandatory submission
+/// staging (`mandatory_submission == true`) may proceed to the driver.
+/// Non-device-local refusals emit [`RefusalReading::HeapReserve`] (matching
+/// [`Memory::block_kinds`]) so callers preserve heap/store identity and never
+/// misattribute shared-heap exhaustion to `DEVICE_LOCAL` VRAM.
+fn admit_last_pool_candidate(
+    least: u64,
+    room: u64,
+    non_local: Option<(u32, NonDeviceLocalRoom)>,
+    mandatory_submission: bool,
+) -> Result<(), ExecutionError> {
+    if !mandatory_submission && least > room {
+        return Err(match non_local {
+            Some((heap, non_local)) => ExecutionError::DeviceRefused {
+                required: least,
+                reading: RefusalReading::HeapReserve {
+                    heap,
+                    budget: non_local.effective_budget,
+                    usage: non_local.effective_usage,
+                    reserve: non_local.submit_reserve,
+                },
+            },
+            None => ExecutionError::AllocationCapacity {
+                required: least.into(),
+                available: room,
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Non-block portion of `settled.unshown` remaining after flooring reported
+/// usage at tracked blocks (`device_held`): when `device_usage < device_held`
+/// (e.g. silent TTM eviction), `settled.unshown = (device_held - device_usage)
+/// + settled.beyond`, so subtracting `device_held - device_usage` leaves
+/// `settled.beyond` without double-counting the unshown block bytes.
+fn unshown_beyond_bytes(settled: Settled, device_held: u64, device_usage: u64) -> u64 {
+    settled
+        .unshown
+        .saturating_sub(device_held.saturating_sub(device_usage))
+}
+
+struct ReconcileSnapshot {
+    budgets: Vec<crate::HeapBudget>,
+    settled: Settled,
+    device_held: u64,
+    heap_held: Vec<u64>,
+    local_eviction: LocalEviction,
+}
+
+/// Detect confirmed `DEVICE_LOCAL` eviction/demotion (Windows WDDM VidMm
+/// Local->NonLocal spill or Linux amdgpu TTM VRAM->GTT eviction) while
+/// avoiding false positives from post-allocation `VK_EXT_memory_budget`
+/// counter lag:
+/// - `cross_heap`: `device_held - device_usage` matched by excess usage on
+///   non-device-local (shared/GTT) heaps above tracked non-local blocks and
+///   normal non-local driver overhead (`non_local_beyond`). Catches both
+///   runtime demotion and brand-new blocks placed directly into shared memory.
+/// - `lost_residency`: bytes previously confirmed resident on `device_heaps`
+///   (`confirmed_resident`, decremented on `Memory::free`) that have since
+///   disappeared from `device_usage`.
+///
+/// Unified GPUs without a separate non-device-local heap (`has_non_local ==
+/// false`) always report `LocalEviction::default()`.
+fn detect_local_eviction(
+    has_non_local: bool,
+    device_held: u64,
+    device_usage: u64,
+    confirmed_resident: u64,
+    non_local_held: u64,
+    non_local_usage: u64,
+    non_local_beyond: u64,
+) -> LocalEviction {
+    if !has_non_local {
+        return LocalEviction::default();
+    }
+    let local_shortfall = device_held.saturating_sub(device_usage);
+    if local_shortfall == 0 {
+        return LocalEviction::default();
+    }
+    let non_local_spill = non_local_usage
+        .saturating_sub(non_local_held.saturating_add(non_local_beyond));
+    let cross_heap = local_shortfall.min(non_local_spill);
+    let lost_residency = confirmed_resident
+        .min(device_held)
+        .saturating_sub(device_usage);
+    let bytes = cross_heap.max(lost_residency);
+    let active = lost_residency >= LOCAL_EVICTION_THRESHOLD
+        || cross_heap >= CROSS_HEAP_EVICTION_THRESHOLD;
+    LocalEviction { bytes, active }
+}
+
+/// Apply detected `DEVICE_LOCAL` eviction to computed local heap room: when
+/// active eviction is present, local VRAM has 0 free headroom so the ledger
+/// shrinks elastic banks and blocks new `DEVICE_LOCAL` allocations until
+/// residency recovers; below threshold, deducts conservatively.
+fn apply_local_eviction(room: u64, eviction: LocalEviction) -> u64 {
+    if eviction.active {
+        0
+    } else {
+        room.saturating_sub(eviction.bytes)
     }
 }
 
-/// How a block is mapped for the host ([`create_block`]).
-#[derive(Clone, Copy)]
-pub(crate) enum Mapping<'a> {
-    /// As its pool's type: persistently, where the type is mappable.
-    Pool,
-    /// Host memory imported (`VK_EXT_external_memory_host`), which is its
-    /// mapping.
-    Imported(std::ptr::NonNull<u8>),
-    /// Whole at a placed host address, which `map` maps it at
-    /// (`Inner::map_placed`).
-    Placed(std::ptr::NonNull<u8>, &'a dyn Fn(vk::DeviceMemory) -> Result<(), ExecutionError>),
+/// Admissible `DEVICE_LOCAL` headroom computed from a single coherent
+/// `VK_EXT_memory_budget` sample: derives live driver usage (`settle`),
+/// `unshown_beyond`, and heap room from the same `budgets` snapshot so neither
+/// a transient driver-memory dip nor `usage < held` (silent TTM eviction)
+/// inflates admissible room relative to `reconcile`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn coherent_device_local_block_room(
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    tracked_usage: u64,
+    device_usage: u64,
+    device_held: u64,
+    driver_baseline: u64,
+    driver_last_beyond: u64,
+    peak_driver: u64,
+) -> u64 {
+    let settled = settle(device_usage, device_held, driver_baseline, driver_last_beyond);
+    let unshown_beyond = unshown_beyond_bytes(settled, device_held, device_usage);
+    let additional_driver = peak_driver.saturating_sub(settled.driver);
+    device_local_heap_room(heap_size, heap_budget, heap_usage, tracked_usage)
+        .saturating_sub(unshown_beyond)
+        .saturating_sub(additional_driver)
 }
 
-/// A block of `bytes` on `pool`'s type, charged to `account`: memory the
-/// driver allocates, or the host memory it imports, mapped as `mapping`
-/// says.
+/// Admissible headroom on one heap in `device_heaps` during [`Memory::reconcile`]:
+/// - `DEVICE_LOCAL` heaps use `device_local_heap_room` (no `submit_reserve` deduction).
+/// - Non-device-local heaps included in `device_heaps` on unified 2-heap APUs
+///   (e.g. Windows AMD Radeon 780M / Strix Halo shared Windows RAM heap) deduct
+///   `submit_reserve` via `non_device_local_room`, matching `candidate_block_room`
+///   and `block_kinds` by construction so the ledger never admits bytes that
+///   physical pool allocation refuses (#393).
+fn reconcile_heap_room(
+    heap_bytes: u64,
+    device_local: bool,
+    reported: crate::HeapBudget,
+    tracked: u64,
+    submit_reserve: u64,
+) -> u64 {
+    if device_local {
+        device_local_heap_room(heap_bytes, reported.budget, reported.usage, tracked)
+    } else {
+        non_device_local_room(heap_bytes, reported.budget, reported.usage, tracked, submit_reserve)
+            .available
+    }
+}
+
+/// Available bytes on a `DEVICE_LOCAL` heap: respects the live `heap_budget`
+/// (recovering immediately when a competing process exits) and floors usage at
+/// our tracked blocks so silent GTT eviction never reads back as free VRAM.
+fn device_local_heap_room(
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    tracked_usage: u64,
+) -> u64 {
+    let effective_budget = if heap_budget > 0 {
+        heap_budget.min(heap_size)
+    } else {
+        heap_size
+    };
+    let effective_usage = heap_usage.max(tracked_usage);
+    effective_budget.saturating_sub(effective_usage)
+}
+
+/// Available bytes for a new dedicated pool block on a non-device-local
+/// (GTT / Windows shared) heap, keeping `submit_reserve` free and guarding
+/// against lagging `VK_EXT_memory_budget` usage counters via `tracked_usage`.
+fn non_device_local_room(
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    tracked_usage: u64,
+    submit_reserve: u64,
+) -> NonDeviceLocalRoom {
+    let effective_budget = if heap_budget > 0 {
+        heap_budget.min(heap_size)
+    } else {
+        heap_size
+    };
+    let effective_usage = heap_usage.max(tracked_usage);
+    let limit = effective_budget.saturating_sub(submit_reserve);
+    let available = limit.saturating_sub(effective_usage);
+    let excess = effective_usage.saturating_sub(limit);
+    NonDeviceLocalRoom {
+        effective_budget,
+        effective_usage,
+        submit_reserve,
+        available,
+        excess,
+    }
+}
+
+/// Available bytes on a passable device-local heap (e.g. a UMA BIOS carve-out
+/// heap with a shared heap behind it), guarding against lagging
+/// `VK_EXT_memory_budget` `heapUsage` via `tracked_usage`.
+fn passable_device_local_block_room(
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    tracked_usage: u64,
+) -> u64 {
+    heap_budget
+        .min(heap_size)
+        .saturating_sub(heap_usage.max(tracked_usage))
+}
+
+/// Excess bytes to trim from a non-dedicated pool block charge when its heap's
+/// current headroom (`room`) cannot hold the grown slab. Dedicated blocks
+/// already match their allocation, and no block shrinks below `least`.
+fn trim_for_room(charged_bytes: u64, least: u64, room: u64, dedicated: bool) -> u64 {
+    if !dedicated && charged_bytes > room {
+        charged_bytes.saturating_sub(least)
+    } else {
+        0
+    }
+}
+
+/// Buffer usage flags for a block. Staging blocks omit
+/// `SHADER_DEVICE_ADDRESS` because they are only used by `vkCmdCopyBuffer`.
+fn block_buffer_usage(shader_addressable: bool) -> vk::BufferUsageFlags {
+    // Any buffer may hold a grid a launch wrote (`DirectLaunch::grid`).
+    let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST
+        | vk::BufferUsageFlags::INDIRECT_BUFFER;
+    if shader_addressable {
+        usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    }
+    usage
+}
+
+fn block_buffer_create_info<'a>(
+    bytes: u64,
+    shader_addressable: bool,
+    families: &'a [u32],
+) -> vk::BufferCreateInfo<'a> {
+    vk::BufferCreateInfo::default()
+        .size(bytes)
+        .usage(block_buffer_usage(shader_addressable))
+        .sharing_mode(if families.len() > 1 {
+            vk::SharingMode::CONCURRENT
+        } else {
+            vk::SharingMode::EXCLUSIVE
+        })
+        .queue_family_indices(if families.len() > 1 { families } else { &[] })
+}
+
+/// Query `VkMemoryRequirements::memoryTypeBits` for a block buffer using
+/// Vulkan 1.3 `maintenance4` (`vkGetDeviceBufferMemoryRequirements`), without
+/// creating a `VkBuffer`.
+fn buffer_memory_type_bits(device: &ash::Device, families: &[u32], shader_addressable: bool) -> u32 {
+    let info = block_buffer_create_info(4, shader_addressable, families);
+    let query = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
+    let mut requirements = vk::MemoryRequirements2::default();
+    unsafe { device.get_device_buffer_memory_requirements(&query, &mut requirements) };
+    requirements.memory_requirements.memory_type_bits
+}
+
+/// A block of `charge`'s bytes on `pool`'s type, mapped persistently where
+/// the type is mappable. The memory the buffer requires beyond them (its
+/// allocation's rounding) is charged to the same entry before the memory is
+/// allocated, so the charge is the memory's exact bytes.
 fn create_block(
     memory_owner: &Memory,
     device: &ash::Device,
     pool: PoolType,
     dedicated: bool,
-    account: &Arc<dyn seismic_compiler::executable::MemoryAccount>,
-    mapping: Mapping<'_>,
-    size: impl FnOnce(u64) -> Result<u64, ExecutionError>,
-) -> Result<Arc<Block>, ExecutionError> {
-    let import = match mapping {
-        Mapping::Imported(pointer) => Some(pointer),
-        Mapping::Pool | Mapping::Placed(..) => None,
+    shader_addressable: bool,
+    owner: Option<Weak<dyn Entry>>,
+    mut holding: Holding<'_>,
+) -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
+    // Every memory object holds at least the hardware/API minimum
+    // (`Memory::hard_least_object`) so `maxMemoryAllocationCount` is respected
+    // by construction. Growing further to the soft packing target
+    // (`Memory::least_object`) is best-effort: when the store's uncommitted
+    // room is tight, never refuse an already-admitted allocation solely for
+    // soft slack (matching `device_block_packing(Vulkan)`'s 1-byte granularity).
+    if let Some(hard_short) = memory_owner
+        .hard_least_object
+        .checked_sub(holding.bytes())
+        .filter(|&short| short > 0)
+    {
+        holding.grow(hard_short)?;
+    }
+    if let Some(soft_short) = memory_owner
+        .least_object
+        .checked_sub(holding.bytes())
+        .filter(|&short| short > 0)
+    {
+        let _ = holding.grow(soft_short);
+    }
+    let bytes = holding.bytes();
+    let info = block_buffer_create_info(bytes, shader_addressable, memory_owner.families.as_slice());
+    let buffer = crate::device::memory_call_on_heap(
+        unsafe { device.create_buffer(&info, None) },
+        "vkCreateBuffer",
+        bytes,
+        pool.heap,
+        memory_owner,
+        ExecutionError::AllocationFailed,
+    )?;
+    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let refuse = |error: ExecutionError| -> Result<(Arc<Block>, Option<Carved>), ExecutionError> {
+        unsafe { device.destroy_buffer(buffer, None) };
+        Err(error)
     };
-    let allocation = |error: ExecutionError| match error {
-        ExecutionError::SubmissionFailed(message) => ExecutionError::AllocationFailed(message),
-        other => other,
-    };
-    // The block's buffer of the size `size` decides from what the account
-    // has available, and the bytes its memory takes.
-    let mut size = Some(size);
-    let mut form = |available: u64| -> Result<(vk::Buffer, u64, u64), ExecutionError> {
-        let bytes = (size.take().expect("a block is sized once"))(available)?;
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-        let families = memory_owner.families.as_slice();
-        let mut info = vk::BufferCreateInfo::default()
-            .size(bytes)
-            .usage(
-                // Any buffer may hold a grid a launch wrote (`DirectLaunch::grid`).
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::INDIRECT_BUFFER,
-            )
-            .sharing_mode(if families.len() > 1 { vk::SharingMode::CONCURRENT } else { vk::SharingMode::EXCLUSIVE })
-            .queue_family_indices(if families.len() > 1 { families } else { &[] });
-        if import.is_some() {
-            info = info.push_next(&mut external);
-        }
-        let buffer = call(unsafe { device.create_buffer(&info, None) }, "vkCreateBuffer").map_err(allocation)?;
-        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let refuse = |error: ExecutionError| -> Result<(vk::Buffer, u64, u64), ExecutionError> {
-            unsafe { device.destroy_buffer(buffer, None) };
-            Err(error)
-        };
-        let allocated_bytes = match allocation_extent(requirements.size, import.map(|_| bytes)) {
-            Ok(bytes) => bytes,
-            Err(error) => return refuse(error),
-        };
-        if requirements.memory_type_bits & (1 << pool.memory_type) == 0 {
-            return refuse(ExecutionError::AllocationFailed(format!(
-                "memory type {} cannot back a storage buffer",
-                pool.memory_type
-            )));
-        }
-        Ok((buffer, bytes, allocated_bytes))
-    };
-    // Sized and charged in one decision of the account's stores, by that
-    // decision's reading (`DriverMemory`).
-    let mut formed = None;
-    let decided = account.reserve_decided(&mut |available| {
-        let (buffer, bytes, allocated) = form(available)?;
-        formed = Some((buffer, bytes));
-        Ok(allocated)
-    });
-    let (buffer, bytes, allocated_bytes, charge) = match decided {
-        Ok((charge, allocated)) => {
-            let (buffer, bytes) = formed.expect("a decided charge formed its block's buffer");
-            (buffer, bytes, allocated, charge)
-        }
-        Err(error) => {
-            if let Some((buffer, _)) = formed {
-                unsafe { device.destroy_buffer(buffer, None) };
-            }
-            return Err(error);
-        }
-    };
-    // The charge decided, the block's memory joins the heap within one
+    if requirements.memory_type_bits & (1 << pool.memory_type) == 0 {
+        return refuse(ExecutionError::AllocationFailed(format!(
+            "memory type {} cannot back a storage buffer",
+            pool.memory_type
+        )));
+    }
+    let allocated_bytes = requirements.size.max(bytes);
+    if let Err(refused) = holding.grow_padding(allocated_bytes - bytes) {
+        return refuse(refused);
+    }
+    // The charge taken, the block's memory joins the heap within one
     // transition, until it is counted.
     let _transition = memory_owner.transition();
     let mut flags =
         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let mut imported = vk::ImportMemoryHostPointerInfoEXT::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
-        .host_pointer(import.map_or(std::ptr::null_mut(), |pointer| pointer.as_ptr().cast()));
+    let mut priority_info = vk::MemoryPriorityAllocateInfoEXT::default();
     let mut allocate = vk::MemoryAllocateInfo::default()
         .allocation_size(allocated_bytes)
-        .memory_type_index(pool.memory_type)
-        .push_next(&mut flags);
-    if import.is_some() {
-        allocate = allocate.push_next(&mut imported);
+        .memory_type_index(pool.memory_type);
+    if shader_addressable {
+        allocate = allocate.push_next(&mut flags);
     }
-    let memory = match unsafe { device.allocate_memory(&allocate, None) } {
+    if memory_owner.memory_priority {
+        let priority = owner
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or(0.5, |entry| entry.residency_priority())
+            .clamp(0.0, 1.0);
+        priority_info = priority_info.priority(priority);
+        allocate = allocate.push_next(&mut priority_info);
+    }
+    let memory = match crate::device::memory_call_on_heap(
+        unsafe { device.allocate_memory(&allocate, None) },
+        "vkAllocateMemory",
+        bytes,
+        pool.heap,
+        memory_owner,
+        ExecutionError::AllocationFailed,
+    ) {
         Ok(memory) => memory,
-        Err(result) => {
+        Err(error) => {
             unsafe { device.destroy_buffer(buffer, None) };
-            return Err(match result {
-                // The driver's own refusal, with its budget read now.
-                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
-                    let budget = memory_owner.memory_budget();
-                    ExecutionError::DeviceRefused {
-                        required: bytes,
-                        reading: seismic_compiler::errors::RefusalReading::HeapBudget {
-                            budget: budget.heap_budget_bytes,
-                            usage: budget.heap_usage_bytes,
-                        },
-                    }
-                }
-                vk::Result::ERROR_OUT_OF_HOST_MEMORY => ExecutionError::DeviceRefused {
-                    required: bytes,
-                    reading: seismic_compiler::errors::RefusalReading::Host,
-                },
-                other => {
-                    ExecutionError::AllocationFailed(format!("vkAllocateMemory failed: {other}"))
-                }
-            });
+            return Err(error);
         }
     };
-    let bound = call(
+    let bound = crate::device::memory_call_on_heap(
         unsafe { device.bind_buffer_memory(buffer, memory, 0) },
         "vkBindBufferMemory",
+        bytes,
+        pool.heap,
+        memory_owner,
+        ExecutionError::AllocationFailed,
     );
-    let mapped = bound.and_then(|()| match mapping {
-        Mapping::Imported(pointer) => Ok(pointer.as_ptr()),
-        Mapping::Placed(at, map) => map(memory).map(|()| at.as_ptr()),
-        Mapping::Pool if pool.mapped => call(
+    let mapped = bound.and_then(|()| match pool.mapped {
+        true => crate::device::memory_call_on_heap(
             unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) },
             "vkMapMemory",
+            bytes,
+            pool.heap,
+            memory_owner,
+            ExecutionError::AllocationFailed,
         )
         .map(|pointer| pointer.cast::<u8>()),
-        Mapping::Pool => Ok(std::ptr::null_mut()),
+        false => Ok(std::ptr::null_mut()),
     });
     let mapped = match mapped {
         Ok(mapped) => mapped,
@@ -864,13 +2133,16 @@ fn create_block(
                 device.destroy_buffer(buffer, None);
                 device.free_memory(memory, None);
             }
-            return Err(allocation(error));
+            return Err(error);
         }
     };
-    let address = unsafe {
+    let address = shader_addressable.then(|| unsafe {
         device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
-    };
+    });
+    let (held, carved) = holding.held();
     let block = Arc::new(Block {
+        kind: pool.kind,
+        memory_type: pool.memory_type,
         heap: pool.heap,
         memory,
         buffer,
@@ -878,18 +2150,20 @@ fn create_block(
         bytes,
         allocated_bytes,
         mapped,
+        owner,
         dedicated,
         free: Mutex::new(FreeRanges::new(bytes)),
-        _charge: charge,
+        held,
     });
     memory_owner.count(&block);
-    Ok(block)
+    Ok((block, carved))
 }
 
 /// A range of a block. [`Buffer`] releases it on drop; the device's own
 /// ranges (argument chunks, staging) live until the device is destroyed.
 pub(crate) struct Range {
-    /// The pool it returns to; none for a chunk, whose block is its own.
+    /// The pool it returns to; none for a block of its own
+    /// ([`Memory::block`]).
     pool: Option<Arc<Pool>>,
     block: Arc<Block>,
     offset: u64,
@@ -898,7 +2172,10 @@ pub(crate) struct Range {
 
 impl Range {
     pub(crate) fn address(&self) -> u64 {
-        self.block.address + self.offset
+        self.block
+            .address
+            .expect("device address requested for a block without shader device address")
+            + self.offset
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -920,15 +2197,22 @@ impl Range {
             .then(|| unsafe { self.block.mapped.add(self.offset as usize) })
     }
 
+    /// Verify that `[offset, offset + bytes)` lies within this range without
+    /// overflowing `u64`.
+    pub(crate) fn check_span(&self, offset: u64, bytes: u64) {
+        assert!(
+            offset.checked_add(bytes).is_some_and(|end| end <= self.bytes),
+            "range access [{offset}..+{bytes}) exceeds range length {}",
+            self.bytes,
+        );
+    }
+
     /// Host write of mapped storage: a plain memory write.
     pub(crate) fn write_mapped(&self, offset: u64, bytes: &[u8]) {
         let base = self
             .mapped()
             .expect("write_mapped precondition: the storage is mapped");
-        assert!(
-            offset + bytes.len() as u64 <= self.bytes,
-            "mapped write exceeds its range"
-        );
+        self.check_span(offset, bytes.len() as u64);
         // SAFETY: the bytes lie inside this range of the mapping.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset as usize), bytes.len())
@@ -939,10 +2223,7 @@ impl Range {
         let base = self
             .mapped()
             .expect("read_mapped precondition: the storage is mapped");
-        assert!(
-            offset + into.len() as u64 <= self.bytes,
-            "mapped read exceeds its range"
-        );
+        self.check_span(offset, into.len() as u64);
         // SAFETY: the bytes lie inside this range of the mapping.
         unsafe {
             std::ptr::copy_nonoverlapping(base.add(offset as usize), into.as_mut_ptr(), into.len())
@@ -950,58 +2231,22 @@ impl Range {
     }
 }
 
-/// One chunk of a reservation (`crate::reservation`): a block of its own,
-/// whole, freed when it drops; its holder drops it only after the device
-/// work using it.
-pub(crate) struct Chunk {
-    device: Arc<Inner>,
-    range: Range,
-    /// Whether its memory is mapped at a placed host address, which it
-    /// unmaps back to its reserved range before it is freed.
-    placed: bool,
-}
-
-impl Chunk {
-    /// The chunk over `block`, a block no pool holds ([`Memory::chunk`],
-    /// [`Memory::import`]).
-    pub(crate) fn new(device: Arc<Inner>, block: Arc<Block>, placed: bool) -> Self {
-        let bytes = block.bytes;
-        Self {
-            device,
-            range: Range {
-                pool: None,
-                block,
-                offset: 0,
-                bytes,
-            },
-            placed,
-        }
-    }
-
-    pub(crate) fn range(&self) -> &Range {
-        &self.range
-    }
-}
-
-impl Drop for Chunk {
-    fn drop(&mut self) {
-        if self.placed {
-            self.device.unmap_placed(self.range.block.memory);
-        }
-        self.device.memory.free(&self.device.device, &self.range.block);
-    }
-}
-
 /// One allocation of the opened device. Its storage returns to its block
-/// when it drops; the runtime drops it only after the device work using it.
+/// when it drops, and its bytes leave its entry; the runtime drops it only
+/// after the device work using it.
 pub struct Buffer {
     device: Arc<Inner>,
+    /// A pool range's bytes, carved from its block for the allocation's
+    /// entry; none for a block of its own, whose charge is the entry's
+    /// already. Returned to the block's entry first as the buffer drops,
+    /// before the release that frees a block it empties with its charge.
+    carved: Option<Carved>,
     range: Range,
 }
 
 impl Buffer {
-    pub(crate) fn new(device: Arc<Inner>, range: Range) -> Self {
-        Self { device, range }
+    pub(crate) fn new(device: Arc<Inner>, range: Range, carved: Option<Carved>) -> Self {
+        Self { device, carved, range }
     }
 
     /// Device address of the allocation's first byte.
@@ -1011,6 +2256,13 @@ impl Buffer {
 
     pub fn bytes(&self) -> u64 {
         self.range.bytes()
+    }
+
+    /// The kind the allocation lies in: the topology kind it was asked for
+    /// (preserving store/path accounting even when resolved to a sibling
+    /// Vulkan memory type on the same heap).
+    pub fn kind(&self) -> u32 {
+        self.range.block.kind
     }
 
     /// The host address of the allocation's first byte through its
@@ -1025,7 +2277,12 @@ impl Buffer {
 }
 
 impl Drop for Buffer {
+    /// The carved bytes return to the block's charge, then the range to its
+    /// pool: a drop body runs before the fields drop, so a block the release
+    /// frees would otherwise free its whole charge while the range's bytes
+    /// still lay outside it, and the carve's return would free them twice.
     fn drop(&mut self) {
+        drop(self.carved.take());
         self.device.memory.release(&self.device.device, &self.range);
     }
 }
@@ -1034,12 +2291,38 @@ impl Drop for Buffer {
 mod tests {
     use super::*;
 
+    /// A usage showing every block stands: beyond the blocks, the outside
+    /// usage up to the baseline and the driver's past it.
     #[test]
-    fn imported_extent_must_contain_queried_requirement() {
-        assert_eq!(allocation_extent(8192, Some(4096)), Err(ExecutionError::AllocationFailed(
-            "Vulkan buffer requires 8192 allocation bytes but its host import owns 4096 bytes".into())));
-        assert_eq!(allocation_extent(4096, Some(8192)), Ok(8192));
-        assert_eq!(allocation_extent(8192, None), Ok(8192));
+    fn a_usage_showing_every_block_settles_the_driver_past_the_baseline() {
+        assert_eq!(settle(1000, 600, 100, 0), Settled { beyond: 400, driver: 300, unshown: 0 });
+        assert_eq!(settle(600, 600, 100, 400), Settled { beyond: 0, driver: 0, unshown: 0 });
+    }
+
+    /// A driver that shows an allocation of ours late leaves the usage
+    /// below the blocks: the reading is deferred, standing for the last
+    /// one that showed every block, with the bytes not shown yet, which the
+    /// grant is read against. It never panics and never moves the driver's
+    /// charge.
+    #[test]
+    fn a_usage_below_the_blocks_defers_the_reading() {
+        let shown = settle(1000, 600, 100, 0);
+        // A 500-byte block allocated, the usage not showing it yet.
+        let lagging = settle(1000, 1100, 100, shown.beyond);
+        assert_eq!(lagging, Settled { beyond: 400, driver: 300, unshown: 500 });
+        // Shown at last: the same driver figure, nothing deferred.
+        assert_eq!(settle(1500, 1100, 100, lagging.beyond), Settled { beyond: 400, driver: 300, unshown: 0 });
+    }
+
+    /// The outside usage is read again at each reading: falling below the
+    /// baseline and rising back to it, it never reads as the driver's.
+    #[test]
+    fn outside_usage_falling_and_rising_back_is_never_the_drivers() {
+        let baseline = 300;
+        assert_eq!(settle(600 + 300, 600, baseline, 300).driver, 0);
+        assert_eq!(settle(600 + 50, 600, baseline, 300).driver, 0, "the outside usage fell");
+        assert_eq!(settle(600 + 300, 600, baseline, 50).driver, 0, "and rose back: still not the driver's");
+        assert_eq!(settle(600 + 380, 600, baseline, 300).driver, 80, "past the baseline, the driver's");
     }
 
     #[test]
@@ -1054,17 +2337,27 @@ mod tests {
 
     fn block(bytes: u64) -> Arc<Block> {
         Arc::new(Block {
+            kind: 0,
+            memory_type: 0,
             heap: 0,
             memory: vk::DeviceMemory::null(),
             buffer: vk::Buffer::null(),
-            address: 0,
+            address: Some(0),
             bytes,
             allocated_bytes: bytes,
             mapped: std::ptr::null_mut(),
+            owner: None,
             dedicated: false,
             free: Mutex::new(FreeRanges::new(bytes)),
-            _charge: Box::new(()),
+            held: Held::Charged({
+                let entry = tally();
+                Charge::took(&entry.change(), &entry, bytes, Wiring::Pageable).into_carvable()
+            }),
         })
+    }
+
+    fn tally() -> Arc<dyn Entry> {
+        Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam))
     }
 
     fn range(block: &Arc<Block>, bytes: u64) -> Range {
@@ -1102,13 +2395,12 @@ mod tests {
             charged: Charged::Kind,
             passable: Vec::new(),
             last: PoolType {
+                kind: 0,
                 memory_type: 0,
                 heap: 0,
                 mapped: false,
             },
-            room_bounded: true,
             blocks: Mutex::new(Vec::new()),
-            internal: AtomicU64::new(0),
         };
         let blocks = (0..4).map(|_| block(16 * SLAB)).collect::<Vec<_>>();
         pool.blocks.lock().unwrap().extend(blocks.iter().cloned());
@@ -1146,5 +2438,729 @@ mod tests {
         assert!(pool.give(&reused).is_none());
         assert!(pool.give(&model).is_some());
         assert_eq!(usage(&pool), 0);
+    }
+
+    #[test]
+    fn range_check_span_accepts_in_bounds_spans() {
+        let blk = block(256);
+        let sub = range(&blk, 64);
+        sub.check_span(0, 0);
+        sub.check_span(0, 64);
+        sub.check_span(64, 0);
+        sub.check_span(32, 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds range length")]
+    fn range_check_span_rejects_past_end() {
+        let blk = block(256);
+        let sub = range(&blk, 64);
+        sub.check_span(32, 33);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds range length")]
+    fn range_check_span_rejects_offset_past_end() {
+        let blk = block(256);
+        let sub = range(&blk, 64);
+        sub.check_span(65, 0);
+    }
+
+    #[test]
+    fn device_local_heap_room_tracks_live_budget_recovery_and_tracked_usage_floor() {
+        const GIB: u64 = 1 << 30;
+        let heap_size = 13 * GIB;
+        // When a competing process exits and live `heap_budget` rises back to
+        // `heap_size`, room recovers immediately without a permanent opening
+        // budget freeze.
+        assert_eq!(
+            device_local_heap_room(heap_size, heap_size, 11 * GIB, 11 * GIB),
+            2 * GIB,
+        );
+        // When silent TTM eviction drops reported `heap_usage` below our
+        // tracked `DEVICE_LOCAL` blocks, `tracked_usage` floors usage so
+        // evicted blocks never read back as free VRAM.
+        assert_eq!(
+            device_local_heap_room(heap_size, heap_size, 5 * GIB, 12 * GIB),
+            GIB,
+        );
+        // A falling live `heap_budget` tightens room immediately.
+        assert_eq!(
+            device_local_heap_room(heap_size, 12 * GIB, 11 * GIB, 11 * GIB),
+            GIB,
+        );
+    }
+
+    #[test]
+    fn single_type_pool_last_candidate_enforces_admissible_room_over_raw_headroom() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let heap_size = 13 * GIB;
+        let tracked = 12 * GIB + 800 * MIB;
+        let evicted_usage = 5 * GIB;
+        let least = 256 * MIB;
+        // Raw `heap_budget - evicted_usage` looks like 8 GiB (>= 256 MiB least),
+        // because silent TTM eviction dropped reported `heap_usage`.
+        let raw_room = heap_size.saturating_sub(evicted_usage);
+        assert!(raw_room >= least);
+        // Admissible room floors usage at `tracked`, leaving only 224 MiB (< least).
+        let admissible_room =
+            device_local_heap_room(heap_size, heap_size, evicted_usage, tracked);
+        assert_eq!(admissible_room, 224 * MIB);
+        assert!(admissible_room < least);
+        // A one-type storage pool (`passable` empty, hits `pool.last` directly)
+        // must refuse rather than bypass the tracked-usage floor.
+        let err = admit_last_pool_candidate(least, admissible_room, None, false)
+            .expect_err("non-staging single-type pool must refuse when admissible room < least");
+        assert!(matches!(
+            err,
+            ExecutionError::AllocationCapacity { available, .. } if available == admissible_room
+        ));
+        // Mandatory submission staging is permitted to draw from the reserve.
+        assert!(admit_last_pool_candidate(least, admissible_room, None, true).is_ok());
+
+        // Non-device-local (shared/GTT) heap refusal must emit `HeapReserve`
+        // carrying the exact heap index and room so discrete-GPU callers route
+        // relief to `HostStaging` rather than `DeviceMemory`.
+        let non_local = non_device_local_room(16 * GIB, 16 * GIB, 0, 16 * GIB - 512 * MIB, 512 * MIB);
+        assert_eq!(non_local.available, 0);
+        assert_eq!(non_local.excess, 0);
+        let shared_err = admit_last_pool_candidate(least, non_local.available, Some((1, non_local)), false)
+            .expect_err("exhausted non-device-local heap must refuse");
+        assert_eq!(shared_err.capacity_refusal(), Some((least, 0)));
+        assert!(matches!(
+            shared_err,
+            ExecutionError::DeviceRefused {
+                required,
+                reading: RefusalReading::HeapReserve { heap: 1, budget, usage, reserve },
+            } if required == least
+                && budget == non_local.effective_budget
+                && usage == non_local.effective_usage
+                && reserve == non_local.submit_reserve
+        ));
+        // When external budget tightens below tracked usage + reserve, `excess`
+        // reports the exact overage so elastic host banks can shrink.
+        let tightened = non_device_local_room(16 * GIB, 12 * GIB, 13 * GIB, 13 * GIB, 512 * MIB);
+        assert_eq!(tightened.available, 0);
+        assert_eq!(tightened.excess, GIB + 512 * MIB);
+    }
+
+    #[test]
+    fn peak_to_dip_coherent_sample_holds_driver_reserve_on_final_candidate() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let heap_size = 13 * GIB;
+        let held = 12 * GIB + 750 * MIB;
+        let baseline = 0;
+        let peak_driver = 100 * MIB;
+        // Cached `driver.beyond` is still at the 100 MiB peak from the last
+        // reconciliation, while the live `budgets` sample dipped to 20 MiB
+        // driver usage (`usage = held + 20 MiB`), making raw free rise by
+        // +80 MiB.
+        let cached_beyond = peak_driver;
+        let dipped_usage = held + 20 * MIB;
+        let least = 200 * MIB;
+        // Without coherent live-driver settlement, `device_local_heap_room`
+        // alone sees +80 MiB of transient dip (254 MiB >= 200 MiB least).
+        let unreserved_dip_room =
+            device_local_heap_room(heap_size, heap_size, dipped_usage, held);
+        assert!(unreserved_dip_room >= least);
+        // Deriving `live_driver` (20 MiB) from the same `budgets` sample
+        // deducts `peak_driver - live_driver` (80 MiB), holding admissible
+        // room at the true 174 MiB (< 200 MiB least) so `pool.last` refuses.
+        let coherent_room = coherent_device_local_block_room(
+            heap_size,
+            heap_size,
+            dipped_usage,
+            held,
+            dipped_usage,
+            held,
+            baseline,
+            cached_beyond,
+            peak_driver,
+        );
+        assert_eq!(coherent_room, unreserved_dip_room - 80 * MIB);
+        assert!(coherent_room < least);
+        let err = admit_last_pool_candidate(least, coherent_room, None, false)
+            .expect_err("peak-to-dip transient free bytes must not admit final storage candidate");
+        assert!(matches!(
+            err,
+            ExecutionError::AllocationCapacity { available, .. } if available == coherent_room
+        ));
+    }
+
+    #[test]
+    fn usage_below_held_deducts_unshown_beyond_on_final_candidate() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let heap_size = 13 * GIB;
+        let held = 12 * GIB + 750 * MIB;
+        let baseline = 0;
+        let prior_beyond = 100 * MIB;
+        let peak_driver = 100 * MIB;
+        // `usage = held - 1 MiB`: `settle` carries `last_beyond = 100 MiB`
+        // (`settled.driver == peak_driver`, so `additional_driver == 0`), and
+        // `device_local_heap_room` alone floors usage to `held` (274 MiB),
+        // omitting `unshown_beyond = 100 MiB`.
+        let usage = held - MIB;
+        let least = 200 * MIB;
+        let floor_only_room =
+            device_local_heap_room(heap_size, heap_size, usage, held);
+        assert!(floor_only_room >= least);
+        // Sharing `unshown_beyond_bytes` with `reconcile` deducts the carried
+        // 100 MiB `beyond`, leaving 174 MiB (< 200 MiB least) so `pool.last`
+        // refuses consistently with `reconcile`.
+        let coherent_room = coherent_device_local_block_room(
+            heap_size,
+            heap_size,
+            usage,
+            held,
+            usage,
+            held,
+            baseline,
+            prior_beyond,
+            peak_driver,
+        );
+        assert_eq!(coherent_room, floor_only_room - prior_beyond);
+        assert!(coherent_room < least);
+        let err = admit_last_pool_candidate(least, coherent_room, None, false)
+            .expect_err("usage < held must deduct carried unshown_beyond before admitting pool.last");
+        assert!(matches!(
+            err,
+            ExecutionError::AllocationCapacity { available, .. } if available == coherent_room
+        ));
+    }
+
+    #[test]
+    fn coherent_snapshot_prevents_double_subtract_when_blocks_free_after_epoch() {
+        // Epoch snapshot had `usage = 6`, `held = 10`, `beyond = 0`:
+        // `settled.unshown = 4` (entirely unshown blocks, `settled.beyond = 0`).
+        // With coherent `device_held = 10` from the same epoch, `unshown_beyond`
+        // is `0` (already floored by `heap_held = 10`), whereas re-reading a
+        // post-release `device_held = 6` would falsely treat all 4 as unshown
+        // beyond and double-subtract them.
+        let settled = settle(6, 10, 0, 0);
+        assert_eq!(settled.unshown, 4);
+        assert_eq!(unshown_beyond_bytes(settled, 10, 6), 0);
+        assert_eq!(
+            coherent_device_local_block_room(16, 16, 6, 10, 6, 10, 0, 0, 0),
+            6,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds range length")]
+    fn range_check_span_rejects_u64_overflow() {
+        let blk = block(256);
+        let sub = range(&blk, 64);
+        sub.check_span(u64::MAX - 8, 16);
+    }
+
+    #[test]
+    fn staging_omits_shader_device_address_while_kind_keeps_it() {
+        assert!(!Charged::Staging.shader_addressable());
+        assert!(Charged::Kind.shader_addressable());
+
+        let staging_usage = block_buffer_usage(Charged::Staging.shader_addressable());
+        assert!(!staging_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
+        assert!(staging_usage.contains(vk::BufferUsageFlags::TRANSFER_SRC));
+        assert!(staging_usage.contains(vk::BufferUsageFlags::TRANSFER_DST));
+
+        let kind_usage = block_buffer_usage(Charged::Kind.shader_addressable());
+        assert!(kind_usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS));
+    }
+
+    #[test]
+    #[should_panic(expected = "without shader device address")]
+    fn range_address_panics_on_non_addressable_block() {
+        let mut blk = block(256);
+        Arc::get_mut(&mut blk).unwrap().address = None;
+        let sub = range(&blk, 64);
+        let _ = sub.address();
+    }
+
+    #[test]
+    fn trim_for_room_caps_non_dedicated_slab_growth_when_headroom_is_tight() {
+        const MIB: u64 = 1 << 20;
+        // Ample headroom: keep the grown 512 MiB slab.
+        assert_eq!(trim_for_room(512 * MIB, 4 * MIB, 1024 * MIB, false), 0);
+        // Tight headroom: shrink a 512 MiB slab back to `least` (4 MiB).
+        assert_eq!(trim_for_room(512 * MIB, 4 * MIB, 128 * MIB, false), 508 * MIB);
+        // Zero headroom: still never shrinks below `least`.
+        assert_eq!(trim_for_room(512 * MIB, 4 * MIB, 0, false), 508 * MIB);
+        // Dedicated block: never trimmed.
+        assert_eq!(trim_for_room(512 * MIB, 512 * MIB, 128 * MIB, true), 0);
+    }
+
+    #[test]
+    fn non_device_local_block_room_reserves_submit_headroom_and_respects_tracked_usage() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Derived reserve: 32 MiB double-buffered staging + 16 MiB upload + 16 MiB command margin = 64 MiB.
+        let reserve = submit_reserve_bytes(32 * MIB, 16 * MIB, 16 * MIB);
+        assert_eq!(reserve, 64 * MIB);
+        // 32 GiB GTT heap reserves only the derived unallocated submission headroom (not double-counting driver usage).
+        let room = non_device_local_room(32 * GIB, 32 * GIB, GIB, 0, reserve);
+        assert_eq!(room.available, 31 * GIB - 64 * MIB);
+        assert_eq!(room.effective_budget, 32 * GIB);
+        assert_eq!(room.effective_usage, GIB);
+        // Lagging kernel heapUsage (0) is overridden by exact tracked_usage.
+        assert_eq!(
+            non_device_local_room(32 * GIB, 32 * GIB, 0, 31 * GIB, reserve).available,
+            GIB - 64 * MIB
+        );
+        // Once tracked_usage reaches budget - reserve, no more blocks are admitted.
+        let exhausted = non_device_local_room(32 * GIB, 32 * GIB, 0, 32 * GIB - 64 * MIB, reserve);
+        assert_eq!(exhausted.available, 0);
+        // HeapReserve reading preserves the exact headroom reported by non_device_local_room.
+        let reading = RefusalReading::HeapReserve {
+            heap: 0,
+            budget: exhausted.effective_budget,
+            usage: exhausted.effective_usage,
+            reserve: exhausted.submit_reserve,
+        };
+        assert_eq!(reading.room(), exhausted.available);
+        // Driver budget below raw heap size caps effective budget.
+        assert_eq!(
+            non_device_local_room(32 * GIB, 24 * GIB, 2 * GIB, 2 * GIB, reserve).available,
+            22 * GIB - 64 * MIB
+        );
+        // Zero reported budget falls back to heap size.
+        let larger_reserve = submit_reserve_bytes(32 * MIB, 32 * MIB, 64 * MIB);
+        assert_eq!(
+            non_device_local_room(8 * GIB, 0, GIB, 0, larger_reserve).available,
+            7 * GIB - 128 * MIB
+        );
+    }
+
+    #[test]
+    fn least_object_bounds_object_count_even_when_driver_reports_u32_max() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const GB: u64 = 1_000_000_000;
+
+        // Issue #347: Radeon 780M (8 GB carve-out + 44 GB shared = 52 GB heaps)
+        // on AMDVLK advertising maxMemoryAllocationCount = u32::MAX.
+        // Previously collapsed to 13 bytes -> 24,576 individual VkDeviceMemory objects.
+        let radeon_780m_heaps = 52 * GB;
+        let least = least_object_bytes(radeon_780m_heaps, u64::from(u32::MAX), BLOCK_CAP_BYTES);
+        assert_eq!(least, radeon_780m_heaps.div_ceil(TARGET_MEMORY_OBJECTS));
+        assert!(least > 12 * MIB && least < 14 * MIB, "least={least}");
+
+        // Pairing with seismic_memory::pool::block_bytes for Qwen3.8 Flash Next
+        // (1,413,120-byte expert slab, 48 * 512 = 24,576 experts) packs into
+        // multi-granule blocks well under 4096 objects, with `absent >= least`.
+        let slab = 1_413_120u64;
+        let block = seismic_memory::pool::block_bytes(seismic_memory::pool::BlockSizing {
+            granule: slab,
+            allocations: seismic_topology::NativeAllocations { least, granularity: 1, max_allocation: u64::MAX },
+        })
+        .unwrap();
+        assert_eq!(block.granules(slab), 9);
+        assert_eq!(block.absent, least);
+        let blocks_for_whole_bank = (48u64 * 512).div_ceil(block.granules(slab));
+        assert!(
+            blocks_for_whole_bank < TARGET_MEMORY_OBJECTS,
+            "whole bank should take < 4096 blocks, got {blocks_for_whole_bank}"
+        );
+
+        // NVIDIA (maxMemoryAllocationCount = 4096) keeps exact heaps / 4096,
+        // including on >256 GiB hosts where hard_least > FIRST_BLOCK_BYTES.
+        assert_eq!(
+            least_object_bytes(118 * GIB, 4096, BLOCK_CAP_BYTES),
+            (118 * GIB).div_ceil(4096)
+        );
+        assert_eq!(
+            least_object_bytes(512 * GIB, 4096, BLOCK_CAP_BYTES),
+            128 * MIB
+        );
+
+        // Huge host (1 TiB heaps) with u32::MAX caps target_least at FIRST_BLOCK_BYTES (64 MiB)
+        // so device open never fails `least_object > block_cap` or bloats absent/tables.
+        assert_eq!(
+            least_object_bytes(1024 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES),
+            FIRST_BLOCK_BYTES
+        );
+
+        // Small max_allocation_bytes caps target_least at block_cap.
+        assert_eq!(
+            least_object_bytes(512 * GIB, u64::from(u32::MAX), 32 * MIB),
+            32 * MIB
+        );
+
+        // Small GPU (8 GiB heaps, u32::MAX) scales cleanly to 2 MiB.
+        assert_eq!(
+            least_object_bytes(8 * GIB, u64::from(u32::MAX), BLOCK_CAP_BYTES),
+            2 * MIB
+        );
+
+        // Genuinely tiny hardware object_limit still exceeds block_cap so Memory::new rejects it.
+        assert!(least_object_bytes(256 * GIB, 100, BLOCK_CAP_BYTES) > BLOCK_CAP_BYTES);
+    }
+
+    #[test]
+    fn passable_device_local_block_room_respects_budget_size_and_tracked_usage() {
+        const GIB: u64 = 1 << 30;
+        // Dual-heap UMA carve-out (8 GiB size, 7.5 GiB WDDM budget):
+        let budget = 7 * GIB + 512 * (1 << 20);
+        // Empty carve-out admits up to WDDM budget.
+        assert_eq!(passable_device_local_block_room(8 * GIB, budget, 0, 0), budget);
+        // Lagging heapUsage (1 GiB) is overridden by exact tracked_usage (7 GiB).
+        assert_eq!(
+            passable_device_local_block_room(8 * GIB, budget, GIB, 7 * GIB),
+            512 * (1 << 20)
+        );
+        // Full carve-out returns 0 so passable spill skips directly to shared heap.
+        assert_eq!(passable_device_local_block_room(8 * GIB, budget, 0, budget), 0);
+        // Budget above heap size is clamped to heap size.
+        assert_eq!(passable_device_local_block_room(8 * GIB, 10 * GIB, 2 * GIB, 0), 6 * GIB);
+        // Zero budget (e.g. another process owns VRAM) yields 0 -> immediate spill.
+        assert_eq!(passable_device_local_block_room(8 * GIB, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn resolve_memory_type_skips_non_storage_type_on_same_heap_and_preserves_kind() {
+        use crate::device_info::{MemoryHeap, MemoryLayout, MemoryType};
+        const GIB: u64 = 1 << 30;
+        // Intel Arc Pro B70 (Mesa ANV BMG): type 0 is compressed DEVICE_LOCAL
+        // on heap 0 (bit 0 clear in storage memoryTypeBits), type 1 is
+        // uncompressed DEVICE_LOCAL on heap 0 (bit 1 set).
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 32 * GIB, device_local: true },
+                MemoryHeap { bytes: 64 * GIB, device_local: false },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+            ],
+        };
+
+        // ANV BMG: kind 0 resolves to memory_type 1 while keeping kind == 0 for store/path accounting.
+        let resolved = pool_type(&layout, 0, 0b11110).unwrap();
+        assert_eq!(resolved, PoolType { kind: 0, memory_type: 1, heap: 0, mapped: false });
+
+        // Identity fast path when requested bit is set.
+        let identity = pool_type(&layout, 1, 0b11110).unwrap();
+        assert_eq!(identity, PoolType { kind: 1, memory_type: 1, heap: 0, mapped: false });
+
+        // Superset fallback on same heap: unmappable DL falls back to mappable DL (type 2).
+        let rebar = pool_type(&layout, 0, 0b11100).unwrap();
+        assert_eq!(rebar, PoolType { kind: 0, memory_type: 2, heap: 0, mapped: true });
+
+        // Upload (uncached mappable) falls back to cached mappable on same heap.
+        let upload = pool_type(&layout, 3, 0b10000).unwrap();
+        assert_eq!(upload, PoolType { kind: 3, memory_type: 4, heap: 1, mapped: true });
+
+        // Cached mappable refuses to downgrade to uncached mappable.
+        assert!(pool_type(&layout, 4, 0b01000).is_err());
+
+        // Never crosses heaps when heap 0 has no allowed memory types.
+        assert!(pool_type(&layout, 0, 0b11000).is_err());
+
+        // Staging selection skips incompatible host[0] and picks next compatible host type.
+        assert_eq!(select_staging_kind(&[3, 4], 0b10000), Some(4));
+        assert_eq!(select_staging_kind(&[3, 4], 0b00111), None);
+
+        // Out-of-range kind or zero mask returns Err cleanly.
+        assert!(pool_type(&layout, 99, u32::MAX).is_err());
+        assert!(pool_type(&layout, 0, 0).is_err());
+    }
+
+    #[test]
+    fn resolve_memory_type_on_arrow_lake_anv_never_uses_non_coherent_cached_for_mapped() {
+        use crate::device_info::{MemoryHeap, MemoryLayout, MemoryType};
+        const GIB: u64 = 1 << 30;
+        // Intel Arrow Lake / Meteor Lake non-LLC Mesa ANV (#423):
+        // type 0 = DL, type 1 = DL|HV|HC (uncached coherent), type 2 = DL|HV|C (non-coherent).
+        let layout = MemoryLayout {
+            heaps: vec![MemoryHeap { bytes: 24 * GIB, device_local: true }],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 0, device_local: true, host_visible: true, host_coherent: false, host_cached: true },
+            ],
+        };
+
+        let shared = pool_type(&layout, 1, 0b111).unwrap();
+        assert_eq!(shared, PoolType { kind: 1, memory_type: 1, heap: 0, mapped: true });
+
+        // Even if type 1's bit is clear, must never fall back to non-coherent type 2.
+        assert!(pool_type(&layout, 1, 0b101).is_err());
+    }
+
+    #[test]
+    fn charged_with_first_avoids_double_charging_own_and_tolerates_padding() {
+        const MIB: u64 = 1 << 20;
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        // Mirrors a tight 16 GB Vulkan store after bank growth: `own` has less
+        // free room than the 300 MiB dedicated allocation, while `entry`
+        // (`constants_claim`) already covers the full 300 MiB.
+        let own_tally = seismic_memory::entry::Tally::limited(identity.clone(), 0);
+        let entry_tally = seismic_memory::entry::Tally::limited(identity, 300 * MIB);
+        let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+        let entry: Arc<dyn Entry> = Arc::new(entry_tally.clone());
+        let change = own.change();
+
+        let (remainder, first) = charge_block_for(
+            &change,
+            &own,
+            &entry,
+            None,
+            BLOCK_CAP_BYTES,
+            300 * MIB,
+            1,
+        )
+        .expect("dedicated block draws directly from entry even with 0 own room");
+        assert_eq!(first.bytes(), 300 * MIB);
+        assert_eq!(remainder.bytes(), 0);
+
+        let mut holding = Holding::ChargedWithFirst(&change, remainder, first);
+        assert_eq!(holding.bytes(), 300 * MIB);
+        // Mandatory VkMemoryRequirements::size rounding (e.g. 64 KiB) is
+        // recorded on `own` without refusing the already-admitted allocation.
+        holding.grow_padding(65_536).unwrap();
+        assert_eq!(holding.bytes(), 300 * MIB + 65_536);
+
+        let (Held::Charged(carvable), Some(carved)) = holding.held() else {
+            panic!("ChargedWithFirst must yield Held::Charged and Carved");
+        };
+        assert_eq!(carvable.bytes(), 300 * MIB + 65_536);
+        assert_eq!(carvable.uncarved_bytes(), 65_536);
+        assert_eq!(carved.bytes(), 300 * MIB);
+        assert_eq!(entry_tally.held(), 300 * MIB);
+        assert_eq!(own_tally.held(), 65_536);
+
+        // Buffer::drop drops `carved` first, then Block::free releases `carvable`.
+        drop(carved);
+        assert_eq!(entry_tally.held(), 0);
+        assert_eq!(own_tally.held(), 300 * MIB + 65_536);
+        carvable.release(&change);
+        assert_eq!(own_tally.held(), 0);
+        assert_eq!(entry_tally.held(), 0);
+    }
+
+    #[test]
+    fn charged_with_first_trim_for_room_only_shrinks_uncarved_remainder() {
+        const MIB: u64 = 1 << 20;
+        let identity = seismic_topology::StoreIdentity::HostRam;
+        let own_tally = seismic_memory::entry::Tally::unbounded(identity.clone());
+        let entry_tally = seismic_memory::entry::Tally::unbounded(identity);
+        let own: Arc<dyn Entry> = Arc::new(own_tally.clone());
+        let entry: Arc<dyn Entry> = Arc::new(entry_tally.clone());
+        let change = own.change();
+
+        let (mut remainder, first) = charge_block_for(
+            &change,
+            &own,
+            &entry,
+            Some(64 * MIB),
+            BLOCK_CAP_BYTES,
+            4 * MIB,
+            1,
+        )
+        .unwrap();
+        assert_eq!(first.bytes(), 4 * MIB);
+        assert_eq!(remainder.bytes(), 124 * MIB);
+
+        let total = remainder.bytes() + first.bytes();
+        let trim = trim_for_room(total, 4 * MIB, 32 * MIB, false);
+        assert_eq!(trim, 124 * MIB);
+        remainder.shrink(&change, trim);
+        assert_eq!(remainder.bytes(), 0);
+        assert_eq!(first.bytes(), 4 * MIB);
+        assert_eq!(own_tally.held(), 0);
+        assert_eq!(entry_tally.held(), 4 * MIB);
+
+        drop(remainder);
+        drop(first);
+        assert_eq!(own_tally.held(), 0);
+        assert_eq!(entry_tally.held(), 0);
+    }
+
+    /// BUG-045 regression test: Windows WDDM Local->NonLocal demotion (or Linux
+    /// amdgpu TTM VRAM->GTT eviction) must NOT be hidden as free VRAM when
+    /// `heap_budget > device_held`, while normal post-allocation counter lag,
+    /// small driver non-local jitter, normal frees, and unified GPUs must never
+    /// false-trigger eviction.
+    #[test]
+    fn detect_local_eviction_catches_wddm_demotion_without_lag_false_positives() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let heap_size = 24 * GIB;
+        let heap_budget = 21 * GIB + 600 * MIB;
+        let device_held = 20 * GIB + 500 * MIB;
+        let non_local_beyond = 100 * MIB;
+
+        // 1. Steady state (`device_usage >= device_held`): zero eviction.
+        let steady = detect_local_eviction(
+            true,
+            device_held,
+            device_held + 128 * MIB,
+            device_held,
+            0,
+            non_local_beyond,
+            non_local_beyond,
+        );
+        assert_eq!(steady, LocalEviction { bytes: 0, active: false });
+        let steady_room = device_local_heap_room(heap_size, heap_budget, device_held + 128 * MIB, device_held);
+        assert_eq!(apply_local_eviction(steady_room, steady), steady_room);
+
+        // 2. WDDM demotes 4.4 GiB of previously-resident `DEVICE_LOCAL` blocks
+        //    into Shared GPU memory (`non_local_usage` jumps +4.4 GiB) while
+        //    `heap_budget` still sits 1.1 GiB above `device_held`.
+        let demoted = 4 * GIB + 400 * MIB;
+        let demoted_usage = device_held - demoted;
+        let raw_room = device_local_heap_room(heap_size, heap_budget, demoted_usage, device_held);
+        assert_eq!(raw_room, GIB + 100 * MIB, "floor alone hides eviction as 1.1 GiB free");
+        let wddm_evict = detect_local_eviction(
+            true,
+            device_held,
+            demoted_usage,
+            device_held,
+            0,
+            non_local_beyond + demoted,
+            non_local_beyond,
+        );
+        assert_eq!(wddm_evict, LocalEviction { bytes: demoted, active: true });
+        assert_eq!(
+            apply_local_eviction(raw_room, wddm_evict),
+            0,
+            "active WDDM demotion must report 0 free VRAM to force bank shrink"
+        );
+
+        // 3. Even if non-local usage did not rise (e.g. paged out / counter
+        //    difference), confirmed residency loss alone detects eviction.
+        let lost_only = detect_local_eviction(
+            true,
+            device_held,
+            demoted_usage,
+            device_held,
+            0,
+            non_local_beyond,
+            non_local_beyond,
+        );
+        assert_eq!(lost_only, LocalEviction { bytes: demoted, active: true });
+        assert_eq!(apply_local_eviction(raw_room, lost_only), 0);
+
+        // 4. Brand-new `DEVICE_LOCAL` block placed directly into Shared GPU
+        //    memory (`confirmed_resident` never saw it, `non_local_spill = 256 MiB >= 64 MiB`):
+        //    caught immediately by cross-heap spill proof.
+        let new_block = 256 * MIB;
+        let direct_spill = detect_local_eviction(
+            true,
+            device_held + new_block,
+            device_held,
+            device_held,
+            0,
+            non_local_beyond + new_block,
+            non_local_beyond,
+        );
+        assert_eq!(direct_spill, LocalEviction { bytes: new_block, active: true });
+        assert_eq!(apply_local_eviction(raw_room, direct_spill), 0);
+
+        // 5. Post-allocation counter lag (`device_held` grew by +1 GiB, driver
+        //    has not reflected it yet in `device_usage`, `confirmed_resident`
+        //    still equals prior `device_held`, zero non-local spill): NO eviction!
+        let lag_only = detect_local_eviction(
+            true,
+            device_held + GIB,
+            device_held,
+            device_held,
+            0,
+            non_local_beyond,
+            non_local_beyond,
+        );
+        assert_eq!(lag_only, LocalEviction { bytes: 0, active: false });
+        assert_eq!(apply_local_eviction(raw_room, lag_only), raw_room);
+
+        // 6. Post-allocation counter lag with minor 20 MiB non-local command-buffer
+        //    jitter (`< 64 MiB` threshold): deducts 20 MiB conservatively without
+        //    false-zeroing room.
+        let minor_jitter = detect_local_eviction(
+            true,
+            device_held + GIB,
+            device_held,
+            device_held,
+            0,
+            non_local_beyond + 20 * MIB,
+            non_local_beyond,
+        );
+        assert_eq!(minor_jitter, LocalEviction { bytes: 20 * MIB, active: false });
+        assert_eq!(apply_local_eviction(raw_room, minor_jitter), raw_room - 20 * MIB);
+
+        // 7. Unified GPU (`has_non_local == false`): always zero eviction by construction.
+        let unified = detect_local_eviction(
+            false,
+            device_held,
+            demoted_usage,
+            device_held,
+            0,
+            non_local_beyond + demoted,
+            non_local_beyond,
+        );
+        assert_eq!(unified, LocalEviction { bytes: 0, active: false });
+
+        // 8. After bank shrinks by 4.4 GiB (`device_held` and `confirmed_resident`
+        //    both drop by 4.4 GiB) and remaining blocks are resident: instant recovery.
+        let shrunk_held = device_held - demoted;
+        let recovered = detect_local_eviction(
+            true,
+            shrunk_held,
+            shrunk_held,
+            shrunk_held,
+            0,
+            non_local_beyond,
+            non_local_beyond,
+        );
+        assert_eq!(recovered, LocalEviction { bytes: 0, active: false });
+        let recovered_room = device_local_heap_room(heap_size, heap_budget, shrunk_held, shrunk_held);
+        assert_eq!(apply_local_eviction(recovered_room, recovered), recovered_room);
+    }
+
+    /// Regression for #393: on a 2-heap Windows AMD APU (Heap 0 non-device-local
+    /// shared Windows RAM + Heap 1 `DEVICE_LOCAL` BIOS carve-out, both in
+    /// `device_heaps`), `reconcile_heap_room` MUST deduct `submit_reserve` on the
+    /// non-device-local shared heap so `reconcile()` agrees with `block_kinds()`
+    /// and never admits bank slots that fail `Contract::Upload` pool allocation,
+    /// while leaving `DEVICE_LOCAL` heaps on discrete GPUs untouched.
+    #[test]
+    fn reconcile_heap_room_deducts_submit_reserve_only_on_non_device_local_unified_heaps() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let submit_reserve = 384 * MIB;
+
+        // 16 GiB Radeon 780M Windows layout: 4 GiB DEVICE_LOCAL carve-out + 6 GiB shared budget.
+        let local_budget = crate::HeapBudget { budget: 3800 * MIB, usage: 500 * MIB };
+        let shared_budget = crate::HeapBudget { budget: 6 * GIB, usage: 500 * MIB };
+
+        let local_room = reconcile_heap_room(4 * GIB, true, local_budget, 500 * MIB, submit_reserve);
+        assert_eq!(
+            local_room,
+            device_local_heap_room(4 * GIB, local_budget.budget, local_budget.usage, 500 * MIB),
+            "DEVICE_LOCAL heaps must not deduct submit_reserve (discrete Vulkan unchanged)"
+        );
+
+        let shared_room = reconcile_heap_room(8 * GIB, false, shared_budget, 500 * MIB, submit_reserve);
+        let expected_shared = non_device_local_room(
+            8 * GIB,
+            shared_budget.budget,
+            shared_budget.usage,
+            500 * MIB,
+            submit_reserve,
+        )
+        .available;
+        assert_eq!(
+            shared_room, expected_shared,
+            "non-device-local shared heap in device_heaps must match non_device_local_room"
+        );
+        assert_eq!(
+            shared_room,
+            (6 * GIB - 500 * MIB) - submit_reserve,
+            "shared heap room must preserve full submit_reserve so block_kinds never refuses"
+        );
     }
 }

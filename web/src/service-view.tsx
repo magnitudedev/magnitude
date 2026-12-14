@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, type ReactNode } from "react"
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import { Atom, Result, useAtomValue } from "@effect-atom/atom-react"
 import { Duration, Effect, Option, Schedule, Stream, SubscriptionRef } from "effect"
 import type { MagnitudeConnection } from "@magnitudedev/sdk"
@@ -6,13 +6,35 @@ import type { TrayRegistration } from "@magnitudedev/sdk/desktop-host"
 import { useSession } from "./session"
 import { useSignInRecheck } from "./remote-access"
 
+export interface StartupRetry {
+  readonly message: string
+  readonly retryAtMillis: number
+}
+
+export const formatStartupRetryDescription = (retry: StartupRetry, nowMillis: number = Date.now()): string => {
+  const seconds = Math.max(0, Math.ceil((retry.retryAtMillis - nowMillis) / 1000))
+  const timing = seconds === 0 ? "Retrying now…" : `Retrying in ${seconds} s.`
+  return `${retry.message} ${timing}`
+}
+
+export const useRetryNowMillis = (active: boolean): number => {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000)
+    return () => window.clearInterval(timer)
+  }, [active])
+  return now
+}
+
 /**
  * The service as this window can know it. A desktop window asks its owner, which still knows the
  * service when ACN is down; a browser only knows whether it can reach ACN.
  */
 export type ServiceView =
   | { readonly _tag: "Ready" }
-  | { readonly _tag: "Starting" }
+  | { readonly _tag: "Starting"; readonly retry?: StartupRetry }
   | { readonly _tag: "Failed"; readonly message: string }
   | { readonly _tag: "CleanupFailed"; readonly message: string }
   | { readonly _tag: "Reconnecting" }
@@ -40,7 +62,7 @@ export const useServiceConnection = (): MagnitudeConnection => {
 type Reachability = "Connected" | "Reconnecting" | "Unreachable"
 
 /** Moments worth trying again at once: the device is back online, or someone is looking at the page. */
-const wakeUps = Stream.merge(
+const wakeUps = () => Stream.merge(
   Stream.merge(Stream.fromEventListener(window, "online"), Stream.fromEventListener(window, "focus")),
   Stream.fromEventListener(document, "visibilitychange").pipe(Stream.filter(() => document.visibilityState === "visible")),
 )
@@ -55,7 +77,7 @@ const wakeUps = Stream.merge(
 const browserReachability = (connection: MagnitudeConnection, attempt: Effect.Effect<void, unknown>) => Stream.unwrapScoped(Effect.gen(function* () {
   const reachability = yield* SubscriptionRef.make<Reachability>("Connected")
   const keepTrying = (delay: Duration.Duration): Effect.Effect<void> => attempt.pipe(Effect.catchAll(() =>
-    Effect.raceFirst(Effect.sleep(delay), Stream.runHead(wakeUps)).pipe(
+    Effect.raceFirst(Effect.sleep(delay), Stream.runHead(wakeUps())).pipe(
       Effect.zipRight(Effect.suspend(() => keepTrying(Duration.min(Duration.times(delay, 2), Duration.minutes(1))))),
     )))
   yield* connection.changes.pipe(Stream.runForEach(state => Effect.gen(function* () {
@@ -98,6 +120,12 @@ export const useServiceObservation = (): ServiceObservation => {
           case "Ready": return { _tag: "Ready" as const }
           case "Failed": return { _tag: "Failed" as const, message: service.message }
           case "CleanupFailed": return { _tag: "CleanupFailed" as const, message: service.message }
+          case "Starting": {
+            const retry = Option.getOrUndefined(
+              Option.flatMap(service.health, health => health.state._tag === "Starting" ? health.state.retry : Option.none()),
+            )
+            return retry ? { _tag: "Starting" as const, retry } : { _tag: "Starting" as const }
+          }
           default: return { _tag: "Starting" as const }
         }
       }),
@@ -107,7 +135,11 @@ export const useServiceObservation = (): ServiceObservation => {
   }
   return {
     service: Result.isSuccess(reachability) && reachability.value !== "Connected" ? Result.success<ServiceView>({ _tag: reachability.value })
-      : Result.map(state, value => value._tag === "Ready" ? { _tag: "Ready" as const } : { _tag: "Starting" as const }),
+      : Result.map(state, value => {
+          if (value._tag === "Ready") return { _tag: "Ready" as const }
+          const retry = value._tag === "Connecting" && Option.isSome(value.activity) ? value.activity.value.retry : undefined
+          return retry ? { _tag: "Starting" as const, retry } : { _tag: "Starting" as const }
+        }),
     tray: Option.none(),
     canRetry: false,
   }

@@ -1,11 +1,17 @@
 import { Command, CommandExecutor, FileSystem } from "@effect/platform"
 import { BunContext } from "@effect/platform-bun"
-import { Effect, Option, Scope, Stream } from "effect"
+import { Effect, Layer, Option, Scope, Stream } from "effect"
+import { existsSync } from "node:fs"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
-import { MacUpdateAdmission, nativeMacUpdateAdmission } from "./mac-update-lease"
+import {
+  acquireMacApplicationInstallationLease,
+  MacUpdateAdmission,
+  MacUpdateAdmissionFailed,
+  nativeMacUpdateAdmission,
+} from "./mac-update-lease"
 
 const addon = fileURLToPath(new URL(`../../dist/native/darwin-${process.arch}/desktop-host.node`, import.meta.url))
 const run = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | CommandExecutor.CommandExecutor | MacUpdateAdmission | Scope.Scope>) =>
@@ -154,7 +160,11 @@ describe.skipIf(process.platform !== "darwin")("macOS installation admission", (
     }
     yield* Effect.sync(() => {
       const native = createRequire(import.meta.url)(addon)
-      const retained = native.acquireMacUpdateLease(bundle, false)
+      const acquired = native.acquireMacUpdateLease(bundle, false)
+      expect(acquired).not.toBeNull()
+      expect(acquired.writable).toBe(true)
+      expect(acquired.reason).toBeNull()
+      const retained = acquired.lease
       expect(() => native.releaseMacUpdateLease({})).toThrow()
       expect(() => native.releaseMacUpdateLease(Object.create(retained))).toThrow()
       native.releaseMacUpdateLease(retained)
@@ -162,4 +172,113 @@ describe.skipIf(process.platform !== "darwin")("macOS installation admission", (
       expect(() => native.validateMacUpdateLease(retained)).toThrow()
     })
   })))
+
+  it("degrades cleanly to read-only for shared launch of an unowned bundle without a lock, while refusing exclusive locks", () => run(Effect.gen(function* () {
+    const { admission, bundle } = yield* fixture
+    expect(yield* acquireMacApplicationInstallationLease(bundle)).toEqual({ _tag: "Writable" })
+
+    const unownedBundle = "/System/Applications/Calculator.app"
+    if (process.getuid?.() !== 0 && existsSync(unownedBundle)) {
+      const shared = yield* admission.shared(unownedBundle)
+      expect(Option.isSome(shared)).toBe(true)
+      expect(Option.getOrThrow(shared).status).toEqual({ _tag: "ReadOnly", reason: "NotOwner" })
+      yield* Option.getOrThrow(shared).validate
+      expect(yield* acquireMacApplicationInstallationLease(unownedBundle)).toEqual({ _tag: "ReadOnly", reason: "NotOwner" })
+      expect(yield* admission.exclusive(unownedBundle).pipe(Effect.isFailure)).toBe(true)
+    }
+  })))
+
+  it("admits shared launch as ReadOnly (NotWritable) for a user-owned bundle in a non-writable parent without a lock, while refusing exclusive locks", () => run(Effect.gen(function* () {
+    if (process.getuid?.() === 0) return
+    const { fs, admission, root } = yield* fixture
+    const parent = join(root, "readonly-parent")
+    const bundle = join(parent, "Magnitude.app")
+    yield* fs.makeDirectory(bundle, { recursive: true })
+    yield* fs.chmod(parent, 0o555)
+    yield* Effect.addFinalizer(() => fs.chmod(parent, 0o755).pipe(Effect.ignore))
+
+    const shared = yield* admission.shared(bundle)
+    expect(Option.isSome(shared)).toBe(true)
+    expect(Option.getOrThrow(shared).status).toEqual({ _tag: "ReadOnly", reason: "NotWritable" })
+    yield* Option.getOrThrow(shared).validate
+    expect(yield* acquireMacApplicationInstallationLease(bundle)).toEqual({ _tag: "ReadOnly", reason: "NotWritable" })
+    expect(yield* admission.exclusive(bundle).pipe(Effect.isFailure)).toBe(true)
+  })))
+
+  it("retains the shared flock and reports ReadOnly (NotWritable) when a lock exists in a non-writable parent", () => run(Effect.gen(function* () {
+    if (process.getuid?.() === 0) return
+    const { fs, admission, root } = yield* fixture
+    const parent = join(root, "locked-readonly-parent")
+    const bundle = join(parent, "Magnitude.app")
+    yield* fs.makeDirectory(bundle, { recursive: true })
+    yield* Effect.scoped(admission.shared(bundle))
+    yield* fs.chmod(parent, 0o555)
+    yield* Effect.addFinalizer(() => fs.chmod(parent, 0o755).pipe(Effect.ignore))
+
+    yield* Effect.scoped(Effect.gen(function* () {
+      const shared = Option.getOrThrow(yield* admission.shared(bundle))
+      expect(shared.status).toEqual({ _tag: "ReadOnly", reason: "NotWritable" })
+      yield* shared.validate
+      // The shared flock must remain held so a concurrent exclusive updater is blocked as Busy.
+      expect(Option.isNone(yield* admission.exclusive(bundle))).toBe(true)
+      yield* fs.chmod(parent, 0o755)
+      expect(Option.isNone(yield* admission.exclusive(bundle))).toBe(true)
+      yield* fs.chmod(parent, 0o555)
+    }))
+    // Once the shared lease closes, an exclusive updater can acquire the lock.
+    yield* fs.chmod(parent, 0o755)
+    expect(Option.isSome(yield* admission.exclusive(bundle))).toBe(true)
+  })))
+
+  it("degrades shared launch to ReadOnly (UnsafeLocation) in a world-writable parent, while refusing exclusive locks", () => run(Effect.gen(function* () {
+    const { fs, admission, root } = yield* fixture
+    const parent = join(root, "world-writable-parent")
+    const bundle = join(parent, "Magnitude.app")
+    yield* fs.makeDirectory(bundle, { recursive: true })
+    yield* fs.chmod(parent, 0o777)
+    yield* Effect.addFinalizer(() => fs.chmod(parent, 0o755).pipe(Effect.ignore))
+
+    const shared = yield* admission.shared(bundle)
+    expect(Option.isSome(shared)).toBe(true)
+    expect(Option.getOrThrow(shared).status).toEqual({ _tag: "ReadOnly", reason: "UnsafeLocation" })
+    yield* Option.getOrThrow(shared).validate
+    expect(yield* acquireMacApplicationInstallationLease(bundle)).toEqual({ _tag: "ReadOnly", reason: "UnsafeLocation" })
+    expect(yield* admission.exclusive(bundle).pipe(Effect.isFailure)).toBe(true)
+  })))
+
+  it("keeps exclusive locks blocking shared startup admission with MacUpdateInstallationBusy", () => run(Effect.gen(function* () {
+    const { admission, bundle } = yield* fixture
+    yield* Effect.scoped(Effect.gen(function* () {
+      expect(Option.isSome(yield* admission.exclusive(bundle))).toBe(true)
+      expect(Option.isNone(yield* admission.shared(bundle))).toBe(true)
+      const failure = yield* acquireMacApplicationInstallationLease(bundle).pipe(Effect.flip)
+      expect(failure._tag).toBe("MacUpdateInstallationBusy")
+    }))
+  })))
+})
+
+describe("acquireMacApplicationInstallationLease", () => {
+  it("returns Writable or ReadOnly status, degrades non-busy admission failures, and fails with Busy when locked exclusively", async () => {
+    const withShared = (shared: MacUpdateAdmission["shared"]) =>
+      Effect.runPromise(acquireMacApplicationInstallationLease("/Applications/Magnitude.app").pipe(
+        Effect.scoped,
+        Effect.provide(Layer.succeed(MacUpdateAdmission, {
+          shared,
+          exclusive: () => Effect.die("unused"),
+          adopt: () => Effect.die("unused"),
+        })),
+        Effect.either,
+      ))
+    expect(await withShared(() => Effect.succeed(Option.some({ status: { _tag: "Writable" }, validate: Effect.void }))))
+      .toMatchObject({ _tag: "Right", right: { _tag: "Writable" } })
+    expect(await withShared(() => Effect.succeed(Option.some({ status: { _tag: "ReadOnly", reason: "NotWritable" }, validate: Effect.void }))))
+      .toMatchObject({ _tag: "Right", right: { _tag: "ReadOnly", reason: "NotWritable" } })
+    expect(await withShared(() => Effect.fail(new MacUpdateAdmissionFailed())))
+      .toMatchObject({ _tag: "Right", right: { _tag: "ReadOnly", reason: "AdmissionUnavailable" } })
+    expect(await withShared(() => Effect.succeed(Option.some({ status: { _tag: "Writable" }, validate: Effect.fail(new MacUpdateAdmissionFailed()) }))))
+      .toMatchObject({ _tag: "Right", right: { _tag: "ReadOnly", reason: "AdmissionUnavailable" } })
+    const busy = await withShared(() => Effect.succeed(Option.none()))
+    expect(busy._tag).toBe("Left")
+    if (busy._tag === "Left") expect(busy.left._tag).toBe("MacUpdateInstallationBusy")
+  })
 })

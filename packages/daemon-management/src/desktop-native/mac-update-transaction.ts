@@ -1,7 +1,7 @@
 import { Effect, Option, Schema } from "effect"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
-import { MacUpdateFilesystem, type MacUpdateDirectory } from "./mac-update-filesystem"
+import { MAC_UPDATE_PERMISSION_DENIED_MESSAGE, MacUpdateFilesystem, type MacUpdateDirectory } from "./mac-update-filesystem"
 import { MacBundleVerifier, type MacBundleExpectation } from "./mac-update-validation"
 import { ExchangeIntent, MacUpdateJournal, MacUpdateRepairRequired, recoverMacUpdateTransaction, type MacUpdateRecoveryResult } from "./mac-update-recovery"
 
@@ -11,8 +11,14 @@ export const MacUpdateVersions = Schema.Struct({
   architecture: Schema.Literal("arm64", "x64"),
 })
 export type MacUpdateVersions = typeof MacUpdateVersions.Type
-export class MacUpdatePreparationFailed extends Schema.TaggedError<MacUpdatePreparationFailed>()("MacUpdatePreparationFailed", {}) {
-  override get message() { return "The application update could not be prepared for installation." }
+export class MacUpdatePreparationFailed extends Schema.TaggedError<MacUpdatePreparationFailed>()("MacUpdatePreparationFailed", {
+  permissionDenied: Schema.optional(Schema.Boolean),
+}) {
+  override get message() {
+    return this.permissionDenied
+      ? MAC_UPDATE_PERMISSION_DENIED_MESSAGE
+      : "The application update could not be prepared for installation."
+  }
 }
 
 /** First installation has no displaced bundle; atomic publication leaves either absence or the complete bundle. */
@@ -30,16 +36,21 @@ export const publishMacInstallation = (installed: MacUpdateDirectory, installedN
     yield* fs.syncTree(staging, "Magnitude.app", candidate.value)
     return candidate.value
   }).pipe(Effect.mapError(() => new MacUpdatePreparationFailed())))
+  let permissionDenied = false
   yield* fs.publish(installed, installedName, staging, "Magnitude.app", replacement).pipe(
-    Effect.catchTag("MacUpdateFilesystemFailed", () => Effect.void))
+    Effect.catchTag("MacUpdateFilesystemFailed", error => Effect.sync(() => {
+      if (error.permissionDenied) permissionDenied = true
+    })))
   // A reported sync error can follow successful rename. Reconcile without repeating publication.
   if (!Option.contains(yield* fs.inspect(installed, installedName), replacement) ||
-      Option.isSome(yield* fs.inspect(staging, "Magnitude.app"))) return yield* new MacUpdatePreparationFailed()
+      Option.isSome(yield* fs.inspect(staging, "Magnitude.app"))) {
+    return yield* new MacUpdatePreparationFailed(permissionDenied ? { permissionDenied: true } : {})
+  }
   yield* verifier.verify(join(installed.path, installedName), expected)
   yield* fs.sync(installed)
   yield* fs.sync(staging)
   return { _tag: "Installed", version: expected.version } as const
-})).pipe(Effect.mapError(() => new MacUpdatePreparationFailed()))
+})).pipe(Effect.mapError(error => error._tag === "MacUpdatePreparationFailed" ? error : new MacUpdatePreparationFailed()))
 
 /** The finite installer owns exclusion and has authenticated/extracted the retained archive. */
 export const exchangeMacUpdate = (installed: MacUpdateDirectory, installedName: string, staging: MacUpdateDirectory,
@@ -74,7 +85,15 @@ export const exchangeMacUpdate = (installed: MacUpdateDirectory, installedName: 
     // Once publication starts, finish reconciliation before honoring cooperative cancellation.
     const text = yield* Schema.encode(Schema.parseJson(MacUpdateJournal))(record).pipe(Effect.mapError(() => new MacUpdatePreparationFailed()))
     yield* fs.writeRecord(staging, Buffer.from(text)).pipe(Effect.mapError(() => new MacUpdatePreparationFailed()))
+    let permissionDenied = false
     yield* fs.exchange(installed, installedName, record.transaction.previous.identity,
-      staging, "Magnitude.app", record.transaction.replacement.identity).pipe(Effect.catchTag("MacUpdateFilesystemFailed", () => Effect.void))
-    return yield* recoverMacUpdateTransaction(installed, installedName, staging)
+      staging, "Magnitude.app", record.transaction.replacement.identity).pipe(
+        Effect.catchTag("MacUpdateFilesystemFailed", error => Effect.sync(() => {
+          if (error.permissionDenied) permissionDenied = true
+        })))
+    const recovered = yield* recoverMacUpdateTransaction(installed, installedName, staging)
+    if (permissionDenied && recovered._tag === "Preserved" && recovered.reason === "Interrupted") {
+      return { ...recovered, reason: "PermissionDenied" as const }
+    }
+    return recovered
   }))

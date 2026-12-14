@@ -36,9 +36,23 @@ pub enum HeaderError {
     /// A rotary table over an odd, empty or oversized dimension range, or a
     /// base that does not decay.
     Rotary { rotated: u64, width: u64, base: f64 },
+    /// A rotary scaling type the family does not execute.
+    RopeScaling(String),
     /// YaRN parameters outside their admitted ranges.
     Yarn,
     Definition(DefinitionError),
+    /// A metadata array whose payload doesn't read or decode
+    /// ([`crate::array_elements`]).
+    Payload {
+        key: String,
+        detail: String,
+    },
+    /// An invalid, duplicate, unbound, conflicting, or incompatible
+    /// `<arch>.operand_recipe.*` declaration.
+    OperandRecipe {
+        tensor: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for HeaderError {
@@ -80,8 +94,13 @@ impl fmt::Display for HeaderError {
                 formatter,
                 "invalid rotary: {rotated} of {width} dimensions at base {base}"
             ),
+            Self::RopeScaling(kind) => write!(formatter, "unsupported rope scaling {kind:?}"),
             Self::Yarn => formatter.write_str("invalid YaRN scaling"),
             Self::Definition(error) => error.fmt(formatter),
+            Self::Payload { key, detail } => write!(formatter, "metadata {key}: {detail}"),
+            Self::OperandRecipe { tensor, detail } => {
+                write!(formatter, "operand recipe for {tensor:?}: {detail}")
+            }
         }
     }
 }
@@ -111,9 +130,13 @@ impl HeaderError {
                 .collect(),
             Self::WeightShape { name, .. }
             | Self::NotMatrix { name, .. }
-            | Self::CompanionScale { name, .. } => {
+            | Self::CompanionScale { name, .. }
+            | Self::OperandRecipe { tensor: name, .. } => {
                 vec![UnsupportedReason::UnrecognizedTensor { name: name.clone() }]
             }
+            Self::RopeScaling(kind) => vec![UnsupportedReason::RopeScaling {
+                kind: kind.clone(),
+            }],
             Self::Yarn => vec![UnsupportedReason::RopeScaling {
                 kind: "yarn".into(),
             }],
@@ -123,7 +146,10 @@ impl HeaderError {
             Self::MissingWeight(name) if name == OUTPUT_HEAD => {
                 vec![UnsupportedReason::TiedOutputHead]
             }
-            Self::MissingWeight(_) | Self::Rotary { .. } | Self::Definition(_) => {
+            Self::MissingWeight(_)
+            | Self::Rotary { .. }
+            | Self::Definition(_)
+            | Self::Payload { .. } => {
                 vec![UnsupportedReason::Unreadable]
             }
         }

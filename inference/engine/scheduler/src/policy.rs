@@ -1,4 +1,4 @@
-pub use magnitude_executor::RequestId;
+pub use magnitude_executor::{PrefillAllowance, RequestId};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,7 +8,7 @@ pub enum Phase {
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ServiceLimits {
-    pub prefill_tokens: usize,
+    pub prefill: PrefillAllowance,
     pub decode_tokens: usize,
     pub decode_share: f64,
     pub locality_seconds: f64,
@@ -19,16 +19,29 @@ pub struct ServiceLimits {
     pub conversations: std::num::NonZeroUsize,
 }
 impl ServiceLimits {
+    /// The most tokens one prefill step may schedule.
+    pub const fn prefill_tokens(&self) -> usize {
+        self.prefill.tokens()
+    }
+
     /// The most rows one launch selects a token for, and the most requests
     /// one drafter launch drafts for: the decode allowance. A decode round
     /// never exceeds it; the owner admits no prefill round beyond it.
     pub fn selection_bound(&self) -> usize {
-        self.decode_tokens
+        self.steps().selection_bound()
+    }
+
+    /// The step token allowances the load's launch bounds follow from.
+    pub fn steps(&self) -> magnitude_executor::StepAllowances {
+        magnitude_executor::StepAllowances {
+            prefill_tokens: self.prefill.tokens(),
+            decode_tokens: self.decode_tokens,
+        }
     }
 
     /// The most rows one launch carries: the larger step token allowance.
     pub fn launch_rows(&self) -> usize {
-        self.prefill_tokens.max(self.decode_tokens)
+        self.steps().launch_rows()
     }
 
     /// The decode time owed each unit of time prefill runs while decode
@@ -38,7 +51,7 @@ impl ServiceLimits {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.prefill_tokens == 0
+        if self.prefill.tokens() == 0
             || self.decode_tokens == 0
             || self.decode_tokens > 256
             || !self.decode_share.is_finite()
@@ -83,12 +96,14 @@ impl Selection {
     pub fn contended(&self) -> bool {
         self.contended
     }
-    /// Capacity preparation may drop trailing members without changing phase.
-    pub fn truncate(&mut self, count: usize) -> Result<(), String> {
-        if count == 0 || count > self.requests.len() {
-            return Err("invalid prepared batch size".into());
+    /// Preparation keeps `kept`, members in selection order, without
+    /// changing phase: those it drops wait uncharged.
+    pub fn retain(&mut self, kept: &[RequestId]) -> Result<(), String> {
+        let mut members = self.requests.iter();
+        if kept.is_empty() || !kept.iter().all(|id| members.any(|member| member == id)) {
+            return Err("invalid prepared batch".into());
         }
-        self.requests.truncate(count);
+        self.requests = kept.to_vec();
         Ok(())
     }
 }
@@ -194,35 +209,8 @@ impl Scheduler {
     }
 }
 
-/// Candidate eligibility (live, resident, unsubmitted, unprotected, unselected)
-/// belongs to the service. Byte prices come from the model for actual ownership.
-pub struct Victim {
-    pub identity: RequestId,
-    pub output_blocked: bool,
-    pub preemption_debt: u32,
-    pub exclusive_bytes: u64,
-    pub replay_tokens: u64,
-    pub service_ns: u64,
-}
-/// Ordered candidates only. The service must price growing *sets* again because
-/// shared allocations may become reclaimable only after several owners close.
-pub fn order_victims(victims: &mut [Victim]) {
-    victims.sort_by(|a, b| {
-        b.output_blocked
-            .cmp(&a.output_blocked)
-            .then_with(|| a.preemption_debt.cmp(&b.preemption_debt))
-            .then_with(|| {
-                let left = u128::from(a.exclusive_bytes) * u128::from(b.replay_tokens.max(1));
-                let right = u128::from(b.exclusive_bytes) * u128::from(a.replay_tokens.max(1));
-                right.cmp(&left)
-            })
-            .then_with(|| a.service_ns.cmp(&b.service_ns))
-            .then_with(|| a.identity.cmp(&b.identity))
-    });
-}
-
-/// Counts the events that free capacity. A request short of capacity retries
-/// only after it moves.
+/// Counts the events that free memory. A request waiting on memory (a blind
+/// reading) retries only after it moves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AvailabilityEpoch(u64);
 impl AvailabilityEpoch {

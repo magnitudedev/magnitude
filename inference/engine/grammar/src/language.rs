@@ -4,6 +4,7 @@
 //! about a superset of the languages it names.
 use crate::terminal::{has_byte, Bytes, Term, TermId, Terms};
 use llguidance::derivre::{raw::RelevanceCache, ExprRef, RegexAst, RegexBuilder};
+use std::collections::HashMap;
 
 /// Derivative work allowed for one emptiness question. A whole tool call's
 /// arguments can be one lexeme, and with parallel calls a question about it
@@ -24,7 +25,12 @@ const COUNTED: u32 = 16;
 /// derivre expressions for terminals and batched emptiness questions.
 pub(crate) struct Regexes {
     builder: RegexBuilder,
+    /// Representative `Expr::Or` node used to identify `Or` tags when flattening
+    /// branches before `derivre::ExprSet::mk_or`.
+    or_sample: ExprRef,
     exprs: Vec<Option<ExprRef>>,
+    /// Memoized emptiness results keyed by hash-consed `ExprRef`.
+    answers: HashMap<ExprRef, bool>,
     fuel: u64,
     /// Questions asked, and those the budget left unanswered.
     pub questions: usize,
@@ -33,13 +39,34 @@ pub(crate) struct Regexes {
 
 impl Regexes {
     pub(crate) fn new() -> Self {
+        Self::with_fuel(TOTAL_FUEL)
+    }
+    pub(crate) fn with_fuel(fuel: u64) -> Self {
+        let mut builder = RegexBuilder::new();
+        let or_sample = builder
+            .mk(&RegexAst::Or(vec![
+                RegexAst::Literal("ab".into()),
+                RegexAst::Literal("cd".into()),
+            ]))
+            .expect("representative Or node");
+        debug_assert_eq!(builder.exprset().get_args(or_sample).len(), 2);
         Self {
-            builder: RegexBuilder::new(),
+            builder,
+            or_sample,
             exprs: Vec::new(),
-            fuel: TOTAL_FUEL,
+            answers: HashMap::new(),
+            fuel,
             questions: 0,
             exhausted: 0,
         }
+    }
+    /// Whether the per-compilation derivative budget is exhausted.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.fuel == 0
+    }
+    #[cfg(test)]
+    pub(crate) fn exprset_cost(&self) -> u64 {
+        self.builder.exprset().cost()
     }
     fn byte_set(bytes: &Bytes) -> RegexAst {
         let mut words = vec![0u32; 8];
@@ -80,10 +107,20 @@ impl Regexes {
                 }
                 Term::Literal(text) => RegexAst::Literal(text.clone()),
                 Term::Seq(parts) => {
-                    RegexAst::Concat(parts.iter().map(|&p| child(p, &self.exprs)).collect())
+                    let mut seq: Vec<RegexAst> =
+                        parts.iter().map(|&p| child(p, &self.exprs)).collect();
+                    // Trailing EmptyString forces derivre::mk_concat_vec to flatten
+                    // the final operand too, preventing unmerged ByteConcat chains
+                    // that trigger derivre 0.3.12's trie_rec unwrap panic.
+                    seq.push(RegexAst::EmptyString);
+                    RegexAst::Concat(seq)
                 }
                 Term::Alt(parts) => {
-                    RegexAst::Or(parts.iter().map(|&p| child(p, &self.exprs)).collect())
+                    let refs = parts
+                        .iter()
+                        .map(|&p| self.exprs[p as usize].expect("operands precede their terminal"))
+                        .collect();
+                    self.or_ast(refs)
                 }
                 Term::Repeat(part, min, max) => RegexAst::Repeat(
                     Box::new(child(*part, &self.exprs)),
@@ -102,67 +139,162 @@ impl Regexes {
         }
         self.exprs[id as usize].unwrap()
     }
-    fn union(&mut self, terms: &Terms, parts: &[TermId]) -> RegexAst {
-        RegexAst::Or(
-            parts
-                .iter()
-                .map(|&part| RegexAst::ExprRef(self.expr(terms, part)))
-                .collect(),
-        )
+    /// Flatten nested `Or` nodes and deduplicate branches with identical
+    /// byte-concatenation streams so `derivre`'s prefix-trie optimizer never
+    /// sees duplicate streams (which panics in `derivre 0.3.12`).
+    fn or_ast(&self, mut pending: Vec<ExprRef>) -> RegexAst {
+        let exprset = self.builder.exprset();
+        let or_tag = exprset.get_tag(self.or_sample);
+        let mut flat = Vec::with_capacity(pending.len());
+        while let Some(expr) = pending.pop() {
+            if exprset.get_tag(expr) == or_tag {
+                pending.extend_from_slice(exprset.get_args(expr));
+            } else {
+                flat.push(expr);
+            }
+        }
+        flat.sort_unstable_by(|&a, &b| {
+            exprset
+                .iter_concat_bytes(a)
+                .cmp(exprset.iter_concat_bytes(b))
+        });
+        flat.dedup_by(|a, b| {
+            exprset
+                .iter_concat_bytes(*a)
+                .eq(exprset.iter_concat_bytes(*b))
+        });
+        if flat.len() == 1 {
+            RegexAst::ExprRef(flat[0])
+        } else {
+            RegexAst::Or(flat.into_iter().map(RegexAst::ExprRef).collect())
+        }
     }
-    /// Some text of `a` is also text of one of `others`.
-    pub(crate) fn shared(&mut self, terms: &Terms, a: TermId, others: &[TermId]) -> ExprRef {
+    fn union(&mut self, terms: &Terms, parts: &[TermId]) -> RegexAst {
+        let refs = parts.iter().map(|&part| self.expr(terms, part)).collect();
+        self.or_ast(refs)
+    }
+    /// Some text of `a` is also text of one of `others`, or `None` once the
+    /// budget is exhausted so no further expressions are interned.
+    pub(crate) fn shared(
+        &mut self,
+        terms: &Terms,
+        a: TermId,
+        others: &[TermId],
+    ) -> Option<ExprRef> {
+        if self.fuel == 0 {
+            return None;
+        }
         let ast = RegexAst::And(vec![
             RegexAst::ExprRef(self.expr(terms, a)),
             self.union(terms, others),
         ]);
-        self.builder.mk(&ast).expect("intersection of terminals")
+        Some(self.builder.mk(&ast).expect("intersection of terminals"))
     }
     /// Some text of `ended`, then a byte of `follow`, begins text of one of
-    /// `continued`.
+    /// `continued`, or `None` once the budget is exhausted so no further
+    /// expressions are interned.
     pub(crate) fn overrun(
         &mut self,
         terms: &Terms,
         ended: TermId,
         follow: &Bytes,
         continued: &[TermId],
-    ) -> ExprRef {
+    ) -> Option<ExprRef> {
+        if self.fuel == 0 {
+            return None;
+        }
         let ast = RegexAst::And(vec![
             self.union(terms, continued),
             RegexAst::Concat(vec![
                 RegexAst::ExprRef(self.expr(terms, ended)),
                 Self::byte_set(follow),
                 Self::any_bytes(0),
+                RegexAst::EmptyString,
             ]),
         ]);
-        self.builder.mk(&ast).expect("overrun of terminals")
+        Some(self.builder.mk(&ast).expect("overrun of terminals"))
     }
     /// Non-emptiness of each expression; unanswerable questions count as
-    /// non-empty.
-    pub(crate) fn nonempty(&mut self, questions: &[ExprRef]) -> Vec<bool> {
+    /// non-empty. Never clones the underlying `ExprSet` when fuel is zero or
+    /// every question is already cached.
+    pub(crate) fn nonempty(&mut self, questions: &[Option<ExprRef>]) -> Vec<bool> {
         if questions.is_empty() {
             return Vec::new();
         }
         self.questions += questions.len();
+        let needs_eval = self.fuel > 0
+            && questions
+                .iter()
+                .any(|question| matches!(question, Some(expr) if !self.answers.contains_key(expr)));
+        if !needs_eval {
+            return questions
+                .iter()
+                .map(|question| match question {
+                    Some(expr) => match self.answers.get(expr) {
+                        Some(&answer) => answer,
+                        None => {
+                            self.exhausted += 1;
+                            true
+                        }
+                    },
+                    None => {
+                        self.exhausted += 1;
+                        true
+                    }
+                })
+                .collect();
+        }
         let mut exprs = self.builder.exprset().clone();
         let mut relevance = RelevanceCache::new();
         questions
             .iter()
-            .map(|&question| {
-                let answer = if self.fuel == 0 {
-                    None
-                } else {
-                    let before = exprs.cost();
-                    let answer = relevance
-                        .is_non_empty_limited(&mut exprs, question, FUEL.min(self.fuel))
-                        .ok();
-                    self.fuel = self.fuel.saturating_sub(exprs.cost() - before);
-                    answer
-                };
-                if answer.is_none() {
+            .map(|question| {
+                let Some(expr) = *question else {
                     self.exhausted += 1;
+                    return true;
+                };
+                if let Some(&answer) = self.answers.get(&expr) {
+                    return answer;
                 }
-                answer.unwrap_or(true)
+                if self.fuel == 0 {
+                    self.exhausted += 1;
+                    return true;
+                }
+                let limit = FUEL.min(self.fuel);
+                let before = exprs.cost();
+                // derivre 0.3.12's `simplify::trie_rec` can panic on `None.unwrap()`
+                // when derivative simplification produces two `Or` branches with
+                // identical byte-concatenation streams. Catching that upstream panic
+                // resets the scratch caches and treats the question as unanswered
+                // (soundly non-empty), allowing union questions to refine pairwise.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    relevance.is_non_empty_limited(&mut exprs, expr, limit)
+                }));
+                let answer = match outcome {
+                    Ok(result) => {
+                        self.fuel = self.fuel.saturating_sub(exprs.cost() - before);
+                        result.ok()
+                    }
+                    Err(_) => {
+                        exprs = self.builder.exprset().clone();
+                        relevance = RelevanceCache::new();
+                        self.answers.insert(expr, true);
+                        None
+                    }
+                };
+                match answer {
+                    Some(nonempty) => {
+                        self.answers.insert(expr, nonempty);
+                        nonempty
+                    }
+                    None => {
+                        self.exhausted += 1;
+                        if limit == FUEL {
+                            self.answers.insert(expr, true);
+                        }
+                        true
+                    }
+                }
             })
             .collect()
     }

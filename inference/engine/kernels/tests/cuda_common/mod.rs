@@ -1,23 +1,32 @@
 //! Shared host models and fixtures of the CUDA K1 entry tests: random GGUF
 //! blocks repacked into mma16 by the registry's host conversion, tensors,
-//! RMS/projection host models, mappings and tolerance checks.
+//! RMS/projection host models and their bounds (`common::bound`), and
+//! mappings.
 #![allow(dead_code)]
 
 use magnitude_kernels::dense_expand;
-use seismic::{BackendName, Device, Element, Layout, NativeSpecialization, OperandRecipe, Tensor};
+use seismic::{BackendName, Device, Element, Layout, NativeSpecialization, Tensor};
 use seismic_lang::registry::bf16_round;
 
-/// The CUDA device, opened with the test binary's one store of compiled
-/// programs ([`seismic_native_tests::devices`]): a form a test prepares again,
-/// for another row count, mode or mapping, compiles once in the process.
+/// The CUDA device, opened as every native test opens its devices
+/// ([`seismic_native_tests::devices`]): it forms through the user store, so a
+/// form a test prepares again, for another row count, mode or mapping, or
+/// that an earlier run formed, is loaded, not compiled.
 pub fn cuda() -> Option<Device> {
     seismic_native_tests::devices(&[BackendName::Cuda]).into_iter().next()
 }
 
 #[path = "../gguf_formats/mod.rs"]
 mod gguf_formats;
+#[path = "../int8_rule/mod.rs"]
+pub mod int8_rule;
 #[path = "../mapped/mod.rs"]
 mod mapped;
+#[path = "../common/bound.rs"]
+pub mod bound;
+// Not every suite reads every item.
+#[allow(unused_imports)]
+pub use bound::{Float, Form, Library, Products, assert_within, silu_product_from_exact};
 pub use gguf_formats::{Format, Rng};
 pub use mapped::Mapped;
 // The suites with a module of tests a format generate them.
@@ -42,17 +51,14 @@ pub struct Weight {
 }
 
 pub fn weight(device: &Device, format: Format, rows: usize, k: usize, rng: &mut Rng) -> Weight {
-    let mut external = Vec::new();
-    for _ in 0..rows * k / format.block_values() {
-        external.extend(format.block(rng, WEIGHT_SCALE));
-    }
     let shape = [rows as u64, k as u64];
+    let external = format.external(rng, &shape, WEIGHT_SCALE);
     let resident = format.resident();
     let bytes = resident
         .repack_host(format.source(), &shape, &external)
         .expect("registered GGUF -> mma16 conversion");
     let values = resident.decode_host(&shape, &bytes).unwrap();
-    let tensor = Tensor::from_host(device, resident, &shape, &bytes).unwrap();
+    let tensor = Tensor::from_host(&seismic::Charges::tally(device), resident, &shape, &bytes).unwrap();
     Weight {
         tensor,
         values,
@@ -80,28 +86,28 @@ pub fn f32_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::f32(), shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::f32(), shape, &bytes).unwrap()
 }
 pub fn bf16_tensor(device: &Device, shape: &[u64], values: &[f32]) -> Tensor {
     let bytes = values
         .iter()
         .flat_map(|v| ((bf16_round(*v).to_bits() >> 16) as u16).to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::bf16(), shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::bf16(), shape, &bytes).unwrap()
 }
 pub fn i32_tensor(device: &Device, shape: &[u64], values: &[i32]) -> Tensor {
     let bytes = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::i32(), shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), shape, &bytes).unwrap()
 }
 pub fn u32_tensor(device: &Device, shape: &[u64], values: &[u32]) -> Tensor {
     let bytes = values
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::u32(), shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::u32(), shape, &bytes).unwrap()
 }
 pub fn read_f32(tensor: &Tensor) -> Vec<f32> {
     tensor
@@ -130,62 +136,157 @@ pub fn read_i32(tensor: &Tensor) -> Vec<i32> {
 
 pub const EPSILON: f32 = 1e-6;
 
-/// RMS rows rounded to bf16, as the prologue forms them.
-pub fn normalized(residual: &[f32], norm: &[f32], m: usize, k: usize) -> Vec<f32> {
+/// RMS rows rounded to bf16, as the prologue forms them, with each value's
+/// rounding flip: CUDA's prologue and this F32 host each land within
+/// [`Library::rms`] of the exact normalized value (zero away from a rounding
+/// boundary).
+pub fn normalized(residual: &[f32], norm: &[f32], m: usize, k: usize) -> (Vec<f32>, Vec<f64>) {
+    let native = Library::of(BackendName::Cuda).rms(k);
+    let host = Library::of(BackendName::Cpu).rms(k);
+    let window = (native + host) / (1.0 - host);
     let mut out = vec![0.0; m * k];
+    let mut slack = vec![0.0; m * k];
     for row in 0..m {
         let line = &residual[row * k..(row + 1) * k];
         let squares: f32 = line.iter().map(|v| v * v).sum();
         let inverse = 1.0 / (squares / k as f32 + EPSILON).sqrt();
         for c in 0..k {
-            out[row * k + c] = bf16_round(line[c] * inverse * norm[c]);
+            let value = line[c] * inverse * norm[c];
+            out[row * k + c] = bf16_round(value);
+            slack[row * k + c] = Float::Bf16.flip(f64::from(value), window);
         }
     }
-    out
+    (out, slack)
 }
 
-/// sum_k x[m, k] * w[n, k] and sum_k |x[m, k] * w[n, k]| in f64.
-pub fn project(x: &[f32], w: &[f64], m: usize, n: usize, k: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut out = vec![0.0; m * n];
-    let mut magnitude = vec![0.0; m * n];
-    for row in 0..m {
-        for col in 0..n {
-            let mut sum = 0.0;
-            let mut abs = 0.0;
-            for c in 0..k {
-                let p = f64::from(x[row * k + c]) * w[col * k + c];
-                sum += p;
-                abs += p.abs();
-            }
-            out[row * n + col] = sum;
-            magnitude[row * n + col] = abs;
-        }
+/// `Σ_k x[m, k] w[n, k]` in F64 for weight values `w` [n, k] of resident
+/// `element`, and how far CUDA's F32 sum of each on `mapping` may be from it
+/// ([`form`], [`Form::exact`]).
+pub fn project(
+    x: &[f32],
+    w: &[f64],
+    element: Element,
+    m: usize,
+    n: usize,
+    k: usize,
+    mapping: Mapping,
+) -> (Vec<f64>, Vec<f64>) {
+    let form = form(element, m, mapping);
+    (0..m * n)
+        .map(|i| {
+            let (x, w) = (&x[i / n * k..][..k], &w[i % n * k..][..k]);
+            let sum = x.iter().zip(w).map(|(a, b)| f64::from(*a) * b).sum::<f64>();
+            (sum, form.exact(&Products::of(x, w)))
+        })
+        .unzip()
+}
+
+/// [`project`] of operand rows `x` [m, k] through `weight` [n, k], each
+/// value's tolerance widened by its input `slack` through the weight
+/// ([`slack_bound`]).
+pub fn project_with_slack(
+    x: &[f32],
+    slack: &[f64],
+    weight: &Weight,
+    m: usize,
+    n: usize,
+    k: usize,
+    mapping: Mapping,
+) -> (Vec<f64>, Vec<f64>) {
+    let (values, sums) = project(x, &weight.values, weight.tensor.element(), m, n, k, mapping);
+    let carried = slack_bound(slack, &weight.values, m, n, k);
+    (values, sum_slack(&sums, &carried))
+}
+
+/// The arithmetic of CUDA's projection of `rows` rows over a weight resident
+/// as `element` on `mapping`: the INT8 path's where it quantizes
+/// ([`Mapping::quantizes`], [`Form::cuda_int8`]), else the 16-bit path's
+/// ([`Form::projection`]).
+pub fn form(element: Element, rows: usize, mapping: Mapping) -> Form {
+    if mapping.quantizes() {
+        Form::cuda_int8()
+    } else {
+        Form::projection(BackendName::Cuda, rows, Float::Bf16, element)
     }
-    (out, magnitude)
 }
 
 pub fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
 
-/// The largest row count the CUDA K1 GEMV serves (`projection::GEMV_ROWS`);
-/// larger counts run the GEMM.
-pub const GEMV_ROWS: usize = 16;
+/// Each value's slack from two independent sources, summed.
+pub fn sum_slack(first: &[f64], second: &[f64]) -> Vec<f64> {
+    first.iter().zip(second).map(|(a, b)| a + b).collect()
+}
+
+/// How far a published residual output `residual + round_A(ŝ)` (F32) may be
+/// from the exact `residual + sum`, the native sum `ŝ` within `sums` of
+/// `sum`.
+pub fn residual_bound(residual: f64, sum: f64, sums: f64) -> f64 {
+    Float::F32.rounded_from_exact(Float::Bf16.rounded_from_exact(sums, sum), residual + sum)
+}
+
+/// How far an A-published projection may be from the exact `sum`, its native
+/// sum within `sums` of it.
+pub fn published_bound(sum: f64, sums: f64) -> f64 {
+    Float::Bf16.rounded_from_exact(sums, sum)
+}
+
+/// The largest slope of SiLU, `sup x σ(x)' + σ(x)` ≈ 1.0998 (at x ≈ 2.4).
+/// `SiLU(gate) · up` of operand rows `x` [o, h] through `gate` and `up`
+/// [f, h] in F64, and each output's tolerance on `mapping`: each sum within
+/// its form's bound plus the rows' prologue `flips` and `operand` slack
+/// through its weight; through SiLU's slope and the other factor; and the
+/// epilogue's own model, its three bf16 roundings and SiLU's evaluation
+/// (`4 / 256` of the result, 1e-6 absolute).
+pub fn expansion_bound(
+    x: &[f32],
+    flips: &[f64],
+    operand: &[f64],
+    gate: &Weight,
+    up: &Weight,
+    o: usize,
+    f: usize,
+    h: usize,
+    mapping: Mapping,
+) -> (Vec<f64>, Vec<f64>) {
+    let (g, g_sums) = project(x, &gate.values, gate.tensor.element(), o, f, h, mapping);
+    let (u, u_sums) = project(x, &up.values, up.tensor.element(), o, f, h, mapping);
+    let slack = sum_slack(flips, operand);
+    let g_slack = slack_bound(&slack, &gate.values, o, f, h);
+    let u_slack = slack_bound(&slack, &up.values, o, f, h);
+    (0..o * f)
+        .map(|i| {
+            let expected = silu(g[i]) * u[i];
+            let (dg, du) = (g_sums[i] + g_slack[i], u_sums[i] + u_slack[i]);
+            (expected, silu_product_from_exact(Float::Bf16, &Library::of(BackendName::Cuda), (g[i], dg), (u[i], du)))
+        })
+        .unzip()
+}
 
 /// The largest row count the small-band GEMM serves
 /// (`projection::SMALL_GEMM_ROWS`); larger counts run the large-band GEMM.
 pub const SMALL_GEMM_ROWS: usize = 64;
 
-/// A native mapping: the GEMV K split, the small-band GEMM's INT8 operand
-/// path (the large-band GEMM is the 16-bit path), the large-band GEMM's
-/// loader rotation and the dense pair's GEMV residency (blocks of streaming
-/// weights per SM).
+/// The launch ordinal of the dense pair's (`dense_up`, `dense_output`)
+/// 128-row GEMM, whose scope holds ROTATE and BLOCKS.
+pub const DENSE_PAIR_GEMM: usize = 4;
+
+/// A native mapping: the GEMV K split, the INT8 operand path (every band that
+/// reads INT8), the large-band GEMM's
+/// loader rotation, the dense pair's GEMV residency (blocks of streaming
+/// weights per SM) and a single-weight entry's split of K over parts for
+/// 17..128 rows (`split`: 1 sums whole sums, as the entries that never split).
 #[derive(Clone, Copy, Debug)]
 pub struct Mapping {
     pub ksplit: u64,
     pub int8: u64,
+    pub k64: u64,
     pub rotate: u64,
     pub residency: u64,
+    pub split: u64,
+    /// The single-weight GEMV's coefficient staging (STAGING).
+    pub staging: u64,
 }
 
 impl Mapping {
@@ -193,98 +294,149 @@ impl Mapping {
     pub fn params(self, spec: seismic::NativeSpecialization) -> seismic::NativeSpecialization {
         spec.with_param("KSPLIT", self.ksplit)
             .with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
     }
     /// Shared producer/GEMV/small-GEMM/large-GEMM schedule: arithmetic
-    /// representation is independent of the row tile chosen by the schedule.
+    /// representation is independent of the row tile chosen by the schedule,
+    /// and both GEMV launches read the one entry-wide KSPLIT.
     pub fn projection_params(
         self,
         spec: seismic::NativeSpecialization,
     ) -> seismic::NativeSpecialization {
         spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
             .with_param("OPERAND", 0)
-            .with_launch_param(1, "KSPLIT", self.ksplit)
-            .with_launch_param(2, "KSPLIT", self.ksplit)
+            .with_param("KSPLIT", self.ksplit)
+            .with_param("STAGING", 0)
             .with_launch_param(4, "ROTATE", self.rotate)
     }
-    /// [`Mapping::projection_params`] of the dense pair (`dense_up`,
+    /// [`Mapping::projection_params`] of a single-weight entry, whose split GEMM
+    /// shares the K columns over `split` parts for 17..128 rows, whose GEMV
+    /// stages its weight's coefficients where `staging` is 1 and takes the
+    /// residency the segmented entries have no parameter for (a mapping that
+    /// names a parameter an entry lacks is not admitted, so no case runs).
+    pub fn single_params(
+        self,
+        spec: seismic::NativeSpecialization,
+    ) -> seismic::NativeSpecialization {
+        self.projection_params(spec)
+            .with_param("SPLIT", self.split)
+            .with_param("STAGING", self.staging)
+            .with_launch_param(1, "RESIDENCY", self.residency)
+    }
+    /// [`Mapping::single_params`] of the dense pair (`dense_up`,
     /// `dense_output`), whose GEMV launches share one entry-wide KSPLIT.
     pub fn dense_pair_params(
         self,
         spec: seismic::NativeSpecialization,
     ) -> seismic::NativeSpecialization {
         spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
             .with_param("OPERAND", 0)
             .with_param("KSPLIT", self.ksplit)
+            .with_param("SPLIT", self.split)
+            .with_param("STAGING", self.staging)
+            .with_launch_param(1, "RESIDENCY", self.residency)
+            .with_launch_param(DENSE_PAIR_GEMM, "ROTATE", self.rotate)
+    }
+    /// Readout head GEMVs read the entry-wide KSPLIT, its GEMM owns ROTATE.
+    pub fn head_params(self, spec: seismic::NativeSpecialization) -> seismic::NativeSpecialization {
+        spec.with_param("INT8", self.int8)
+            .with_param("K64", self.k64)
+            .with_param("OPERAND", 0)
+            .with_param("KSPLIT", self.ksplit)
+            .with_param("SPLIT", self.split)
+            .with_param("STAGING", self.staging)
             .with_launch_param(1, "RESIDENCY", self.residency)
             .with_launch_param(4, "ROTATE", self.rotate)
     }
-    /// Readout head GEMVs own KSPLIT on launches 1 and 2, its GEMM ROTATE.
-    pub fn head_params(self, spec: seismic::NativeSpecialization) -> seismic::NativeSpecialization {
-        spec.with_param("OPERAND", 0)
-            .with_launch_param(1, "KSPLIT", self.ksplit)
-            .with_launch_param(2, "KSPLIT", self.ksplit)
-            .with_launch_param(4, "ROTATE", self.rotate)
-    }
-    /// Whether `rows` rows use quantized activation operands in a matrix band.
-    pub fn quantizes(self, rows: usize) -> bool {
-        self.int8 == 1 && rows > GEMV_ROWS
+    /// Whether activation operands are quantized: INT8 1, which the GEMV
+    /// band takes as the GEMM bands do.
+    pub fn quantizes(self) -> bool {
+        self.int8 == 1
     }
 }
 
-/// GEMV mappings. INT8 1 is included to show the GEMV ignores it.
-pub const GEMV_MAPPINGS: [Mapping; 4] = [
+/// GEMV mappings: the 16-bit decode path (INT8 applies only to the GEMM band,
+/// M > 16, matching `routed.seismic`), at two K splits. `split` is 1 so small-K
+/// single-weight entries (`K < 512`, which refuse `SPLIT = 2`) admit them.
+pub const GEMV_MAPPINGS: [Mapping; 2] = [
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 2,
         residency: 1,
+        split: 1,
+        staging: 0,
     },
     Mapping {
         ksplit: 2,
         int8: 0,
+        k64: 0,
         rotate: 2,
         residency: 2,
-    },
-    Mapping {
-        ksplit: 8,
-        int8: 1,
-        rotate: 2,
-        residency: 2,
-    },
-    Mapping {
-        ksplit: 4,
-        int8: 1,
-        rotate: 2,
-        residency: 1,
+        split: 1,
+        staging: 1,
     },
 ];
-/// GEMM mappings: both operand paths (the large band ignores INT8) and every
-/// loader rotation of the large band (which ignores INT8 and keeps the
-/// arithmetic).
-pub const GEMM_MAPPINGS: [Mapping; 4] = [
+/// GEMM mappings: both operand paths (32-wide and 64-wide INT8) and every
+/// loader rotation of the large band.
+pub const GEMM_MAPPINGS: [Mapping; 6] = [
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 2,
         residency: 1,
+        split: 2,
+        staging: 0,
     },
     Mapping {
         ksplit: 4,
         int8: 1,
+        k64: 0,
         rotate: 2,
         residency: 1,
+        split: 2,
+        staging: 1,
+    },
+    Mapping {
+        ksplit: 4,
+        int8: 1,
+        k64: 1,
+        rotate: 2,
+        residency: 1,
+        split: 2,
+        staging: 1,
     },
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 1,
         residency: 1,
+        split: 2,
+        staging: 0,
     },
     Mapping {
         ksplit: 4,
         int8: 0,
+        k64: 0,
         rotate: 4,
         residency: 1,
+        split: 2,
+        staging: 0,
+    },
+    // Single-weight entries without a split: whole sums, as readout and the gate sum them.
+    Mapping {
+        ksplit: 4,
+        int8: 0,
+        k64: 0,
+        rotate: 2,
+        residency: 1,
+        split: 1,
+        staging: 0,
     },
 ];
 
@@ -307,6 +459,8 @@ pub fn expansion(
             mapping.projection_params(
                 NativeSpecialization::new()
                     .with_static("H", h as u64)
+                    .with_static("PT", 1)
+                    .with_static("NM", h as u64)
                     .with_static("F", f as u64)
                     .with_static("GS", 0)
                     .with_static("US", 0)
@@ -316,96 +470,63 @@ pub fn expansion(
     )
 }
 
-/// The mappings of `m` rows that `admits` holds for ([`admitted`]).
-pub fn mappings(m: usize, admits: impl Fn(Mapping) -> bool) -> Vec<Mapping> {
-    admitted(
-        if m <= GEMV_ROWS {
-            &GEMV_MAPPINGS
-        } else {
-            &GEMM_MAPPINGS
-        },
-        admits,
-    )
+/// The mappings a test offers an entry at `m` rows: the GEMV's up to
+/// [`bound::gemv_rows`], else the GEMM's.
+pub fn candidates(m: usize) -> &'static [Mapping] {
+    if m <= bound::gemv_rows(BackendName::Cuda) {
+        &GEMV_MAPPINGS
+    } else {
+        &GEMM_MAPPINGS
+    }
+}
+
+/// The `candidates` of `m` rows that `admits` holds for ([`admitted`]).
+pub fn mappings(entry: &str, m: usize, admits: impl Fn(Mapping) -> bool) -> Vec<Mapping> {
+    admitted(entry, candidates(m), admits)
 }
 
 /// The `mappings` that `admits` holds for: those every entry a test
-/// prepares under each admits ([`Mapped::admits`]).
-pub fn admitted(mappings: &[Mapping], admits: impl Fn(Mapping) -> bool) -> Vec<Mapping> {
-    mappings
-        .iter()
-        .copied()
-        .filter(|mapping| admits(*mapping))
-        .collect()
+/// prepares under each admits ([`Mapped::admits`]); none fails the test.
+pub fn admitted(entry: &str, mappings: &[Mapping], admits: impl Fn(Mapping) -> bool) -> Vec<Mapping> {
+    mapped::admitted(entry, mappings.iter().copied(), |mapping| admits(*mapping))
 }
 
-/// q8_1 quantization of rows of `k` as the INT8 path forms them: per 32
-/// values d = max|x| / 127 and x ~= d * rint(x / d). Returns the dequantized
-/// rows and each value's half quantization step (d / 2).
-pub fn quantize(x: &[f32], k: usize) -> (Vec<f32>, Vec<f32>) {
+/// INT8 quantization of rows of `k` as the INT8 path forms them, per `group_size`
+/// (32 for `K64 = 0`, 64 for `K64 = 1`) values by the rule every backend shares
+/// (`seismic_native_cpu::quant::quantize_group`). Returns the dequantized rows
+/// and each value's half quantization step (d / 2).
+pub fn quantize_with_group(x: &[f32], k: usize, group_size: usize) -> (Vec<f32>, Vec<f64>) {
     let mut values = vec![0.0; x.len()];
     let mut half_steps = vec![0.0; x.len()];
-    for group in (0..x.len()).step_by(32) {
-        debug_assert_eq!(group % k % 32, 0);
-        let maximum = x[group..group + 32]
-            .iter()
-            .fold(0.0f32, |acc, v| acc.max(v.abs()));
-        let d = maximum / 127.0;
-        for i in group..group + 32 {
-            values[i] = if d == 0.0 {
-                0.0
-            } else {
-                d * (x[i] / d).round_ties_even()
-            };
-            half_steps[i] = d / 2.0;
+    let mut codes = vec![0i8; group_size];
+    for group in (0..x.len()).step_by(group_size) {
+        debug_assert_eq!(group % k % group_size, 0);
+        let d = seismic_native_cpu::quant::quantize_group::<seismic_native_cpu::quant::F32Grid>(
+            &x[group..group + group_size],
+            &mut codes,
+        );
+        for (i, code) in codes.iter().enumerate() {
+            values[group + i] = d * f32::from(*code);
+            half_steps[group + i] = f64::from(d) / 2.0;
         }
     }
     (values, half_steps)
 }
 
+/// INT8 quantization of rows of `k` per 32 values (`K64 = 0`).
+pub fn quantize(x: &[f32], k: usize) -> (Vec<f32>, Vec<f64>) {
+    quantize_with_group(x, k, int8_rule::GROUP)
+}
+
 /// sum_k |w[n, k]| * slack[m, k]: the bound of a projection whose inputs may
 /// each differ by `slack`.
-pub fn slack_bound(slack: &[f32], w: &[f64], m: usize, n: usize, k: usize) -> Vec<f64> {
+pub fn slack_bound(slack: &[f64], w: &[f64], m: usize, n: usize, k: usize) -> Vec<f64> {
     let mut out = vec![0.0; m * n];
     for row in 0..m {
         for col in 0..n {
             out[row * n + col] = (0..k)
-                .map(|c| f64::from(slack[row * k + c]) * w[col * k + c].abs())
+                .map(|c| slack[row * k + c] * w[col * k + c].abs())
                 .sum::<f64>();
-        }
-    }
-    out
-}
-
-/// The bound of the 16-bit GEMM's weight dequantization (rows > GEMV_ROWS,
-/// not on the INT8 path): each weight becomes round_A(code * round_A(scale)
-/// - round_A(bias)), off by at most 2^-9 (|code * scale| + |bias| + |value|)
-/// <= 2^-7 max_row |w| in bf16; zero on every other path.
-pub fn dequant_bound(
-    x: &[f32],
-    w: &[f64],
-    m: usize,
-    n: usize,
-    k: usize,
-    mapping: Mapping,
-) -> Vec<f64> {
-    if m <= GEMV_ROWS || mapping.quantizes(m) {
-        return vec![0.0; m * n];
-    }
-    let maximum: Vec<f64> = (0..n)
-        .map(|col| {
-            w[col * k..(col + 1) * k]
-                .iter()
-                .fold(0.0f64, |a, v| a.max(v.abs()))
-        })
-        .collect();
-    let mut out = vec![0.0; m * n];
-    for row in 0..m {
-        let magnitude: f64 = x[row * k..(row + 1) * k]
-            .iter()
-            .map(|v| f64::from(v.abs()))
-            .sum();
-        for col in 0..n {
-            out[row * n + col] = magnitude * maximum[col] / 128.0;
         }
     }
     out
@@ -413,20 +534,25 @@ pub fn dequant_bound(
 
 /// The activation rows (x holds rows of `k`) a mapping's operand path
 /// multiplies over weights of `format` (`None`: dense), and the slack of
-/// each: the recipe's rows of NVFP4 weights (`nvfp4_rows`), exact, which
+/// each: the recipe's rows for weights with a non-`Rounded` operand recipe
+/// (`Nvfp4Rows`, `Nvfp4FourOverSixMae`, `Mxfp8Rows`), exact, which
 /// activation quantization never re-forms; half a quantization step on the
-/// INT8 path, where a tie resolved differently before quantization moves a
-/// value by up to one step; else the rows as they are, exact.
+/// INT8 path (32-wide for `K64 = 0`, 64-wide for `K64 = 1`), where a tie
+/// resolved differently before quantization moves a value by up to one step;
+/// else the rows as they are, exact.
 pub fn operand_rows(
     x: &[f32],
     k: usize,
     mapping: Mapping,
     format: Option<Format>,
-) -> (Vec<f32>, Vec<f32>) {
-    if format.is_some_and(|format| format.operands == OperandRecipe::Nvfp4Rows) {
-        (nvfp4_rows(x, k), vec![0.0; x.len()])
-    } else if mapping.quantizes(x.len() / k) {
-        quantize(x, k)
+) -> (Vec<f32>, Vec<f64>) {
+    if let Some(recipe) = format
+        .map(|format| format.operands)
+        .filter(|recipe| recipe.transforms_rows())
+    {
+        (operands::recipe_rows(x, k, recipe), vec![0.0; x.len()])
+    } else if mapping.quantizes() {
+        quantize_with_group(x, k, if mapping.k64 == 1 { 64 } else { int8_rule::GROUP })
     } else {
         (x.to_vec(), vec![0.0; x.len()])
     }
@@ -434,30 +560,4 @@ pub fn operand_rows(
 
 #[path = "../operands/mod.rs"]
 mod operands;
-pub use operands::nvfp4_rows;
 
-pub fn check(label: &str, actual: &[f32], expected: &[f64], tolerance: &[f64]) {
-    assert_eq!(actual.len(), expected.len(), "{label}: length");
-    let mut worst = (0.0f64, 0usize);
-    for i in 0..actual.len() {
-        let ratio = (f64::from(actual[i]) - expected[i]).abs() / tolerance[i];
-        assert!(
-            ratio.is_finite(),
-            "{label}[{i}]: {} vs {}",
-            actual[i],
-            expected[i]
-        );
-        if ratio > worst.0 {
-            worst = (ratio, i);
-        }
-    }
-    assert!(
-        worst.0 <= 1.0,
-        "{label}[{}]: {} vs {} (tolerance {}, ratio {:.3})",
-        worst.1,
-        actual[worst.1],
-        expected[worst.1],
-        tolerance[worst.1],
-        worst.0
-    );
-}

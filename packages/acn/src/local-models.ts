@@ -1,71 +1,67 @@
-import { Array, Context, Effect, Layer, Option, Schema, Stream } from "effect"
+import { Context, Effect, Layer, Option, Schema, Stream } from "effect"
 import { dataEquivalence } from "@magnitudedev/utils/data-equivalence"
 import {
+  ExploreDrafterSchema,
+  ExploreGroupIdSchema,
+  ExploreProjectorSchema,
+  ExploreQuantSchema,
   LocalModelAssessmentSchema,
-  LocalModelDoesNotFitAssessmentSchema,
-  CatalogLocalModelSchema,
-  CatalogFormModelIdSchema,
-  CustomLocalModelSchema,
-  CustomFormModelIdSchema,
-  CustomModelOriginSchema,
+  LocalModelDeveloperSchema,
+  LocalModelOriginSchema,
+  LocalModelSchema,
   DrafterVerdictSchema,
+  HuggingFaceFormModelIdSchema,
   ModelReleaseDateSchema,
   ModelVariantLabelSchema,
   ModelCapabilitiesSchema,
   UnsupportedLocalModelSchema,
-  customModelSourceLabel,
+  localModelSourceLabel,
   parseModelId,
-  sameModelId,
+  projectInferencePlacement,
+  projectInferenceResidency,
   type AttachedDrafter,
-  type CatalogLocalModel,
-  type CustomLocalModel,
-  type CustomLocalModelServingState,
-  type CustomModelAcquisitionState,
-  type CustomModelOrigin,
+  type ContextChoice,
   type DrafterChoice,
-  type DrafterReference,
   type DrafterVerdict,
-  type LocalModelAcquisitionState,
-  type AvailableCatalogServingState,
-  type UnavailableCatalogServingState,
-  type LocalModelAssessment,
-  type MachineMeasurement,
+  type ExploreModelData,
   type LocalModel,
-  type LocalModelsState,
+  type LocalModelAcquisitionState,
+  type LocalModelAssessment,
+  type LocalModelOrigin,
   type LocalModelPreparation,
+  type LocalModelServingState,
+  type LocalModelsState,
+  type MachineMeasurement,
   type ModelCapabilities,
-  type ModelId,
   type ModelFailure,
+  type ModelId,
   type ModelResidency,
   type ResolvedModelInstallation,
   type UnsupportedLocalModel,
 } from "@magnitudedev/acn-protocol"
-import { IcnCatalogInstallations, IcnDownloads, IcnInstances, IcnModelAssessments } from "@magnitudedev/icn"
-import { projectInferenceLoadDevice, projectInferenceResidency } from "@magnitudedev/acn-protocol"
+import { IcnDownloads, IcnInstances, IcnModelAssessments } from "@magnitudedev/icn"
 import type {
-  CatalogInstallationOperation,
-  CatalogModel,
-  CatalogModelUpdate,
-  ModelDownload,
   DrafterVerdict as NativeDrafterVerdict,
+  MeasurementState,
   ModelAssessment,
   ModelAssessmentDomainSnapshot,
   ModelAssessmentsSnapshot,
-  MeasurementState,
+  ModelDownload,
   ModelInstance,
   ModelPerformance,
   ModelResidency as NativeModelResidency,
   ReadyModel,
+  ResolvedModelInstallation as NativeResolvedModelInstallation,
   UnsupportedLocalModel as NativeUnsupportedLocalModel,
 } from "@magnitudedev/icn-protocol/schemas"
 import type { CustomModelsConfig } from "@magnitudedev/storage"
 import {
   LocalModelSources,
-  type CatalogModelSource,
-  type CustomModelSource,
+  type ExploreModelSource,
+  type LocalModelSource,
   type LocalModelSourcesState,
 } from "./local-model-sources"
-import { configuredDrafterChoice, CustomModels } from "./custom-models"
+import { configuredContextChoice, configuredDrafterChoice, CustomModels } from "./custom-models"
 import {
   drafterReferenceKey,
   drafterReferenceNaming,
@@ -76,32 +72,38 @@ import { productUnsupportedReasons } from "./unsupported-reasons"
 import {
   acquisitionFailure,
   currentDownload,
-  customModelDownloads,
   downloadIsActive,
+  modelDownloadsFor,
+  optimizationStatus,
   transferProgress,
   type RelatedDownload,
 } from "./custom-model-downloads"
 import { materializeProjection } from "./materialized-projection"
-import { modelRankingScores, type LocalModelRankingCandidate } from "./local-model-ranking-policy"
-import { LocalModelRemovals, type LocalModelRemovalState } from "./local-model-removals"
 
-// Compiled once: `Schema.validateSync(schema)` rebuilds its parser on every call, which costs
-// seconds of event-loop time when the whole list is projected on each inference change.
 const decodeLocalModelAssessment = Schema.decodeUnknownSync(LocalModelAssessmentSchema)
 const decodeDrafterVerdict = Schema.decodeUnknownOption(DrafterVerdictSchema)
 const validateModelCapabilities = Schema.validateOption(ModelCapabilitiesSchema)
-const validateDoesNotFitAssessment = Schema.validateSync(LocalModelDoesNotFitAssessmentSchema)
-const validateCatalogLocalModel = Schema.validateSync(CatalogLocalModelSchema)
-const validateCustomLocalModel = Schema.validateSync(CustomLocalModelSchema)
+const validateLocalModel = Schema.validateSync(LocalModelSchema)
 const validateUnsupportedLocalModel = Schema.validateOption(UnsupportedLocalModelSchema)
 const decodeUnsupportedLocalModel = Schema.decodeUnknownOption(UnsupportedLocalModelSchema)
 const decodeVariantLabel = Schema.decodeUnknownSync(ModelVariantLabelSchema)
 const decodeReleaseDate = Schema.decodeUnknownSync(ModelReleaseDateSchema)
-const decodeCustomFormModelId = Schema.decodeUnknownOption(CustomFormModelIdSchema)
-const decodeCatalogFormModelId = Schema.decodeUnknownOption(CatalogFormModelIdSchema)
-const decodeCustomModelOrigin = Schema.decodeUnknownSync(CustomModelOriginSchema)
+const decodeDeveloper = Schema.decodeUnknownSync(LocalModelDeveloperSchema)
+const decodeOptionalDeveloper = Schema.decodeUnknownOption(LocalModelDeveloperSchema)
+const decodeExploreGroupId = Schema.decodeUnknownSync(ExploreGroupIdSchema)
+const decodeExploreQuant = Schema.decodeUnknownSync(ExploreQuantSchema)
+const decodeExploreProjector = Schema.decodeUnknownSync(ExploreProjectorSchema)
+const decodeExploreDrafter = Schema.decodeUnknownSync(ExploreDrafterSchema)
+const decodeHuggingFaceFormModelId = Schema.decodeUnknownOption(HuggingFaceFormModelIdSchema)
+const decodeLocalModelOrigin = Schema.decodeUnknownSync(LocalModelOriginSchema)
 
 const failure = (code: string, message: string, retryable = false): ModelFailure => ({ code, message, retryable })
+
+const unavailableAssessment = failure(
+  "model_assessment_failed",
+  "Magnitude could not assess this model on this computer.",
+  true,
+)
 
 const assessmentDomainProgress = (
   domain: ModelAssessmentDomainSnapshot,
@@ -124,19 +126,14 @@ export const projectLocalModelPreparation = (
   source: LocalModelSourcesState,
   assessments: ModelAssessmentsSnapshot,
 ): LocalModelPreparation => {
-  const discovery = {
-    complete: source.reconciliationComplete,
-    modelsFound: source.customModels.length,
-  }
-  const catalog = assessmentDomainProgress(assessments.catalog)
-  const custom = assessmentDomainProgress(assessments.custom)
+  const models = assessmentDomainProgress(assessments.models)
   return {
-    discovery,
-    assessment: {
-      complete: catalog.complete && custom.complete,
-      settledModels: catalog.settledModels + custom.settledModels,
-      totalModels: catalog.totalModels + custom.totalModels,
+    discovery: {
+      complete: source.reconciliationComplete,
+      modelsFound: source.localModels.length,
     },
+    assessment: models,
+    measurement: projectMeasurement(assessments.measurement),
   }
 }
 
@@ -147,31 +144,47 @@ type CoordinatedLocalModelAssessment =
       readonly assessment: LocalModelAssessment
       readonly capabilities: ModelCapabilities
       readonly drafter: DrafterVerdict | undefined
+      readonly drafterWithheld: boolean
+      readonly drafterWithheldReason?: "DoesNotFit" | undefined
     }
   | { readonly _tag: "Dropped" }
 
 type VisibleCoordinatedLocalModelAssessment = Exclude<CoordinatedLocalModelAssessment, { readonly _tag: "Dropped" }>
 
-export const assessmentTargetVisible = (
-  assessment: CoordinatedLocalModelAssessment | undefined,
-): assessment is VisibleCoordinatedLocalModelAssessment | undefined => assessment?._tag !== "Dropped"
+const projectMeasurement = (measurement: MeasurementState): MachineMeasurement => {
+  switch (measurement._tag) {
+    case "Failed":
+      return { _tag: "Failed", retryAt: measurement.retryAt }
+    case "Measuring":
+      return {
+        _tag: "Measuring",
+        progress: Option.filter(measurement.progress, ({ completed, total }) => total > 0 && completed <= total),
+      }
+    case "Unmeasured":
+      return { _tag: "Unmeasured" }
+    case "Measured":
+      return { _tag: "Measured" }
+  }
+}
 
-const projectMeasurement = (measurement: MeasurementState): MachineMeasurement =>
-  measurement._tag === "Failed"
-    ? { _tag: "Failed", retryAt: measurement.retryAt }
-    : { _tag: measurement._tag }
+const encodeMeasurement = (measurement: MeasurementState) => {
+  const projected = projectMeasurement(measurement)
+  if (projected._tag !== "Measuring") return projected
+  return Option.match(projected.progress, {
+    onNone: () => ({ _tag: "Measuring" as const }),
+    onSome: (progress) => ({ _tag: "Measuring" as const, progress }),
+  })
+}
 
-/** A pending speed carries the machine's measurement progress, which is what it waits on. */
 const projectPerformance = <Performance extends ModelPerformance>(
   performance: Performance,
   measurement: MeasurementState,
 ) =>
   performance._tag === "Pending"
-    ? { _tag: "Pending" as const, measurement: projectMeasurement(measurement) }
+    ? { _tag: "Pending" as const, measurement: encodeMeasurement(measurement) }
     : performance as Exclude<Performance, { readonly _tag: "Pending" }>
 
-/** Every speed a fit carries waits on the same machine measurements. */
-const projectFitResidency = (residency: NativeModelResidency, measurement: MeasurementState) =>
+export const projectFitResidency = (residency: NativeModelResidency, measurement: MeasurementState) =>
   residency._tag === "Streamed"
     ? {
         _tag: "Streamed" as const,
@@ -198,6 +211,7 @@ export const projectAssessment = (
         domains: assessment.memory, totalRequiredBytes, requiredSystemMemoryBytes,
         breakdown: assessment.memoryBreakdown,
       },
+      placement: projectInferencePlacement(assessment.placement),
       residency: projectFitResidency(assessment.residency, snapshot.measurement),
     })
   }
@@ -209,6 +223,18 @@ export const projectAssessment = (
       memoryDomains: assessment.memory,
       totalRequiredBytes: assessment.memory.reduce((total, item) => total + item.requiredBytes, 0),
       deficitBytes: assessment.deficitBytes, limitingResource: assessment.limitingResource,
+      ...Option.match(assessment.tightFitContext, {
+        onNone: () => ({}),
+        onSome: (tightFit) => ({
+          tightFitContext: {
+            tokens: tightFit.tokens,
+            ...Option.match(tightFit.estimatedTokensPerSecond, {
+              onNone: () => ({}),
+              onSome: (estimatedTokensPerSecond) => ({ estimatedTokensPerSecond }),
+            }),
+          },
+        }),
+      }),
     })
   }
   return decodeLocalModelAssessment({
@@ -218,18 +244,21 @@ export const projectAssessment = (
   })
 }
 
+export const productDrafterVerdict = (verdict: NativeDrafterVerdict): DrafterVerdict | undefined =>
+  Option.getOrUndefined(decodeDrafterVerdict(
+    verdict._tag === "Rejected" ? { ...verdict, reasons: productUnsupportedReasons(verdict.reasons, verdict.detail) } : verdict,
+  ))
+
 export const coordinatedAssessment = (
   snapshot: ModelAssessmentsSnapshot,
-  source: "catalog" | "custom",
   modelId: ModelId,
 ): CoordinatedLocalModelAssessment | undefined => {
-  const domain: ModelAssessmentDomainSnapshot = snapshot[source]
+  const domain = snapshot.models
   if (domain._tag === "Pending") return undefined
   const entry = domain.entries.find(({ subject }) => subject.modelId === modelId)
   if (entry === undefined || entry.state._tag === "Assessing") return undefined
   if (entry.state._tag === "Dropped") return { _tag: "Dropped" }
   const assessment = entry.state.profiles[0]
-  // Capabilities that violate the product contract fail this one assessment, never the whole list.
   const capabilities = validateModelCapabilities(entry.state.capabilities)
   return assessment === undefined || Option.isNone(capabilities)
     ? { _tag: "Dropped" }
@@ -238,246 +267,52 @@ export const coordinatedAssessment = (
         assessment: projectAssessment(snapshot, assessment),
         capabilities: capabilities.value,
         drafter: assessment._tag === "Unsupported" ? undefined : productDrafterVerdict(assessment.drafter),
+        drafterWithheld: Option.getOrElse(entry.state.drafterWithheld, () => false),
+        drafterWithheldReason: entry.state.drafterWithheldReason !== undefined
+          ? Option.getOrUndefined(entry.state.drafterWithheldReason)
+          : undefined,
       }
 }
-
-export const productDrafterVerdict = (verdict: NativeDrafterVerdict): DrafterVerdict | undefined =>
-  Option.getOrUndefined(decodeDrafterVerdict(
-    verdict._tag === "Rejected" ? { ...verdict, reasons: productUnsupportedReasons(verdict.reasons, verdict.detail) } : verdict,
-  ))
 
 const residencyFor = (modelId: string, instances: readonly ModelInstance[]): ModelResidency => {
   const instance = instances.findLast((candidate) => candidate.modelId === modelId)
   return instance === undefined ? { _tag: "Unloaded" } : projectInferenceResidency(instance)
 }
 
-const progress = (operation: CatalogInstallationOperation) => {
-  if (operation.state._tag !== "Pending" && operation.state._tag !== "Running") return undefined
-  return {
-    stage: operation.state.progress.stage,
-    completedBytes: operation.state.progress.completedBytes,
-    totalBytes: operation.state.progress.totalBytes,
-    bytesPerSecond: operation.state.progress.bytesPerSecond,
-  }
-}
+export const productInstallation = (installation: NativeResolvedModelInstallation): ResolvedModelInstallation => ({
+  _tag: "Resolved",
+  installedBytes: installation.installedBytes,
+  primaryPath: installation.primaryPath,
+  ownership: installation.ownership,
+})
 
-type NativeInstallation = Extract<CatalogModel["localState"], { readonly _tag: "Installed" }>["installation"]
-
-export const productInstallation = (installation: NativeInstallation) => installation._tag === "Resolved"
-  ? { _tag: "Resolved" as const, installedBytes: installation.installedBytes, primaryPath: installation.primaryPath,
-      ownership: installation.ownership }
-  : { _tag: "Unresolved" as const, installedBytes: installation.installedBytes, ownership: installation.ownership }
-
-export const catalogAcquisition = (
-  model: Omit<CatalogModel, "id">,
-  operation: CatalogInstallationOperation | undefined,
-  residencyState: ModelResidency,
-): LocalModelAcquisitionState => {
-  const installed = model.localState._tag === "Installed"
-    ? { installation: productInstallation(model.localState.installation), residencyState }
-    : undefined
-  if (operation?.state._tag === "Pending" || operation?.state._tag === "Running") {
-    const transfer = progress(operation)!
-    return installed === undefined
-      ? { _tag: "Installing", progress: transfer }
-      : { _tag: "Updating", ...installed, progress: transfer }
-  }
-  if (operation?.state._tag === "Optimizing") {
-    const { stage, completed, total, device } = operation.state.progress
-    // The download is published; until the catalog observes the installation it reads as finishing.
-    const storageBytes = model.desired.metadata.storageBytes
-    return installed === undefined
-      ? { _tag: "Installing", progress: {
-          stage: "publishing", completedBytes: storageBytes, totalBytes: storageBytes, bytesPerSecond: Option.none(),
-        } }
-      : stage === "waiting"
-        ? { _tag: "OptimizationPending", ...installed }
-        : {
-            _tag: "Optimizing",
-            ...installed,
-            progress: { stage, completed, total, device: Option.map(device, projectInferenceLoadDevice) },
-          }
-  }
-  if (operation?.state._tag === "Failed" && !operation.state.acknowledged
-    && !(model.localState._tag === "Installed" && model.localState.updateState._tag === "Current")) {
-    return installed === undefined
-      ? { _tag: "InstallFailed", failure: operation.state.failure }
-      : { _tag: "UpdateFailed", ...installed, failure: operation.state.failure }
-  }
-  if (installed === undefined) return { _tag: "NotInstalled" }
-  const updateState = model.localState.updateState as CatalogModelUpdate
-  // ICN reports an update only with something to fetch, so its parts are never empty.
-  const parts = updateState._tag === "Available" ? updateState.parts.map(part => part === "Projector" ? "ImageInput" as const : part) : []
-  return Array.isNonEmptyReadonlyArray(parts)
-    ? { _tag: "UpdateAvailable", ...installed, parts }
-    : { _tag: "Installed", ...installed }
-}
-
-type CatalogFitsAssessment = Extract<LocalModelAssessment, { readonly _tag: "Fits" }>
-
-/** A catalog model's serving state; `fits` completes the state of a model that fits. */
-const catalogServingState = <Fitting>(
-  ready: ReadyModel | undefined,
-  assessment: VisibleCoordinatedLocalModelAssessment | undefined,
-  unavailableFailure: ModelFailure | undefined,
-  fits: (assessment: CatalogFitsAssessment) => Fitting,
-) => {
-  if (ready === undefined) return { _tag: "Failed" as const, profile: Option.none(), failure: unavailableFailure ?? failure(
-    "model_unavailable", "This model is not currently runnable.", true,
-  ) }
-  if (assessment === undefined || assessment._tag === "Assessing") return {
-    _tag: "Assessing" as const, profile: ready.profile,
-  }
-  const assessed = {
-    _tag: "Assessed" as const,
-    metadata: ready.metadata,
-    capabilities: assessment.capabilities,
-    speculativeMethod: ready.speculativeMethod,
-  }
-  return assessment.assessment._tag === "Fits"
-    ? { ...assessed, assessment: assessment.assessment, ...fits(assessment.assessment) }
-    // The service never reports a catalog model as Unsupported; validation rejects that contract violation.
-    : { ...assessed, assessment: validateDoesNotFitAssessment(assessment.assessment) }
-}
-
-/** A supported catalog model's serving state: a fitting one is ranked by its scores. */
-export const availableCatalogModelServingState = (
-  ready: ReadyModel | undefined,
-  assessment: VisibleCoordinatedLocalModelAssessment | undefined,
-  catalogScores: Pick<LocalModelRankingCandidate, "intelligenceScore" | "fidelityRank">,
-  unavailableFailure?: ModelFailure,
-): AvailableCatalogServingState => catalogServingState(ready, assessment, unavailableFailure, (fits) => ({
-  rankingScores: modelRankingScores({
-    ...catalogScores,
-    profile: fits.served,
-    performance: fits.residency.performance,
+const projectExploreData = (entry: ExploreModelSource): ExploreModelData => ({
+  groupId: decodeExploreGroupId(entry.source.groupId),
+  description: entry.source.description,
+  releaseDate: decodeReleaseDate(entry.source.releaseDate),
+  parameterization: entry.source.parameterization,
+  developer: decodeDeveloper(entry.source.developer),
+  quant: decodeExploreQuant({
+    repository: entry.source.quant.repository,
+    revision: entry.source.quant.revision,
+    path: entry.source.quant.path,
+    name: entry.source.quant.name,
+    downloadBytes: entry.source.quant.downloadBytes,
   }),
-}))
-
-/** A disabled or deprecated catalog model's serving state: it is never ranked. */
-export const unavailableCatalogModelServingState = (
-  ready: ReadyModel | undefined,
-  assessment: VisibleCoordinatedLocalModelAssessment | undefined,
-  unavailableFailure?: ModelFailure,
-): UnavailableCatalogServingState => catalogServingState(ready, assessment, unavailableFailure, () => ({}))
-
-export const catalogRemovalAcquisition = (
-  acquisition: LocalModelAcquisitionState,
-  removal: LocalModelRemovalState | undefined,
-): LocalModelAcquisitionState => removal !== undefined
-  && acquisition._tag !== "NotInstalled"
-  && acquisition._tag !== "Installing"
-  && acquisition._tag !== "InstallFailed"
-  && acquisition._tag !== "Updating"
-  ? removal._tag === "Removing"
-    ? { _tag: "Removing", installation: acquisition.installation, residencyState: acquisition.residencyState }
-    : { _tag: "RemoveFailed", installation: acquisition.installation,
-        residencyState: acquisition.residencyState, failure: removal.failure }
-  : acquisition
-
-const catalogModel = (
-  entry: CatalogModelSource,
-  operation: CatalogInstallationOperation | undefined,
-  removal: LocalModelRemovalState | undefined,
-  assessment: VisibleCoordinatedLocalModelAssessment | undefined,
-  instances: readonly ModelInstance[],
-  hidden: readonly string[],
-): Extract<LocalModel, { readonly _tag: "Catalog" }> => {
-  const source = entry.source
-  const residency = residencyFor(entry.id, instances)
-  const acquisition = catalogAcquisition(source, operation, residency)
-  const acquisitionState = catalogRemovalAcquisition(acquisition, removal)
-  const ready = source.localState._tag === "NotInstalled"
-    ? source.desired
-    : source.localState.effective._tag === "Ready"
-      ? source.localState.effective.model
-      : undefined
-  const unavailableFailure = source.localState._tag === "Installed"
-    && source.localState.effective._tag === "Unavailable"
-    ? source.localState.effective.failure
-    : undefined
-  const model = {
-    _tag: "Catalog" as const,
-    modelId: entry.id,
-    storageBytes: source.desired.metadata.storageBytes,
-    presentation: {
-      displayName: source.displayName,
-      variantLabel: decodeVariantLabel(source.variantLabel),
-      description: source.description,
-      license: Option.some(source.license),
-      sourceUrls: source.sourceUrls,
-    },
-    acquisitionState,
-    missingComponents: source.localState._tag === "Installed" ? source.localState.missingComponents : [],
-    storedComponents: source.localState._tag === "Installed" ? source.localState.storedComponents : [],
-    drafterWithheld: source.drafterWithheld,
-  }
-  const catalogData = {
-    releaseDate: decodeReleaseDate(source.releaseDate),
-    parameterization: source.parameterization,
-    fidelityRank: source.fidelityRank,
-    quantizationAware: source.quantizationAware,
-    aliases: Option.getOrElse(source.aliases, () => [])
-      .filter((alias) => !hidden.some((hiddenId) => sameModelId(hiddenId, alias))).flatMap((alias) =>
-      Option.toArray(decodeCustomFormModelId(alias))),
-  }
-  // Only a supported model is ranked.
-  const standing = () => {
-    const support = source.support
-    switch (support.level) {
-      case "supported": return {
-        catalogData: { ...catalogData, support: { _tag: "Supported" as const }, intelligence: support.intelligence },
-        servingState: availableCatalogModelServingState(
-          ready,
-          assessment,
-          { intelligenceScore: support.intelligence, fidelityRank: source.fidelityRank },
-          unavailableFailure,
-        ),
-      }
-      case "disabled": return {
-        catalogData: {
-          ...catalogData,
-          support: { _tag: "Disabled" as const, reason: support.reason },
-          intelligence: support.intelligence,
-        },
-        servingState: unavailableCatalogModelServingState(ready, assessment, unavailableFailure),
-      }
-      case "deprecated": return {
-        catalogData: {
-          ...catalogData,
-          support: { _tag: "Deprecated" as const, since: support.since, replacement: support.replacement, reason: support.reason },
-          intelligence: support.intelligence,
-        },
-        servingState: unavailableCatalogModelServingState(ready, assessment, unavailableFailure),
-      }
-    }
-  }
-  return validateCatalogLocalModel({ ...model, ...standing() })
-}
-
-const unavailableAssessment = failure(
-  "model_assessment_failed",
-  "Magnitude could not assess this model on this computer.",
-  true,
-)
-
-export const customModelServingState = (
-  source: CustomModelSource["source"],
-  assessment: VisibleCoordinatedLocalModelAssessment | undefined,
-): CustomLocalModelServingState => {
-  const state = source.state
-  if (state._tag === "Unavailable") return { _tag: "Failed", profile: source.profile, failure: state.failure }
-  if (state._tag === "NotInstalled" || assessment === undefined || assessment._tag === "Assessing") {
-    return { _tag: "Assessing", profile: state._tag === "Ready" ? state.model.profile : source.profile }
-  }
-  return {
-    _tag: "Assessed",
-    metadata: state.model.metadata,
-    capabilities: assessment.capabilities,
-    speculativeMethod: state.model.speculativeMethod,
-    assessment: assessment.assessment,
-  }
-}
+  projector: Option.map(entry.source.quant.projector, decodeExploreProjector),
+  drafter: Option.flatMap(entry.source.drafter, (drafter) =>
+    drafter.reference._tag === "HuggingFace"
+      ? Option.some(decodeExploreDrafter({
+          method: drafter.method,
+          repository: drafter.repository,
+          commit: drafter.reference.commit,
+          path: drafter.reference.path,
+          sizeBytes: drafter.sizeBytes,
+        }))
+      : Option.none()),
+  quantizationAware: entry.source.quantizationAware,
+  intelligence: entry.source.intelligence,
+})
 
 const sourceUrls = (modelId: ModelId): readonly string[] => {
   const parsed = parseModelId(modelId)
@@ -486,30 +321,51 @@ const sourceUrls = (modelId: ModelId): readonly string[] => {
 
 const fileStem = (path: string) => (path.split(/[\\/]/).at(-1) ?? path).replace(/\.gguf$/i, "")
 
-export interface CustomModelInputs {
-  readonly entry: CustomModelSource
+const exploreStorageBytes = (entry: ExploreModelSource, drafterWithheld: boolean): number =>
+  drafterWithheld ? entry.source.quant.downloadBytes : entry.source.desired.metadata.storageBytes
+
+const localModelServingState = (
+  profile: ReadyModel["profile"],
+  ready: ReadyModel | undefined,
+  unavailable: ModelFailure | undefined,
+  assessment: VisibleCoordinatedLocalModelAssessment | undefined,
+  drafterWithheld: boolean,
+): LocalModelServingState => {
+  if (unavailable !== undefined) return { _tag: "Failed", profile: Option.some(profile), failure: unavailable }
+  if (ready === undefined || assessment === undefined || assessment._tag === "Assessing") {
+    return { _tag: "Assessing", profile: ready?.profile ?? profile }
+  }
+  return {
+    _tag: "Assessed",
+    metadata: ready.metadata,
+    capabilities: assessment.capabilities,
+    speculativeMethod: !drafterWithheld && assessment.drafter?._tag === "Bound"
+      ? Option.some(assessment.drafter.method)
+      : Option.none(),
+    assessment: assessment.assessment,
+  }
+}
+
+export interface LocalModelInputs {
+  readonly entry: LocalModelSource
+  readonly explore: Option.Option<ExploreModelSource>
+  readonly allExplore: readonly ExploreModelSource[]
   readonly assessment: CoordinatedLocalModelAssessment | undefined
   readonly instances: readonly ModelInstance[]
   readonly related: readonly RelatedDownload[]
-  readonly catalog: readonly CatalogModelSource[]
   readonly drafterChoice: DrafterChoice
+  readonly contextChoice?: ContextChoice
 }
 
-/**
- * The drafter attached to a custom model. A found or imported model whose automatic drafter is not
- * on this computer has no drafter yet: its recommended drafter is offered instead. A verdict always
- * belongs to the attached reference: the assessment's only when it names the attached method, else
- * ICN's verdict for the matching recommended candidate.
- */
-export const attachedDrafter = (inputs: CustomModelInputs): Option.Option<AttachedDrafter> => {
-  const { entry, assessment, related, catalog, drafterChoice } = inputs
+export const attachedDrafter = (inputs: LocalModelInputs): Option.Option<AttachedDrafter> => {
+  const { entry, assessment, related, allExplore, drafterChoice } = inputs
   const added = entry.source.origin._tag === "Added"
   return Option.flatMap(entry.source.drafter, (native) => Option.flatMap(productDrafterReference(native.reference), (reference) => {
     const drafterDownload = currentDownload(related, "Drafter")
     const targetDownload = currentDownload(related, "Target")
     const notDownloaded = native.state._tag === "NotInstalled" && Option.isNone(drafterDownload)
     if (notDownloaded && !added && drafterChoice._tag === "Auto") return Option.none()
-    const recommended = Option.flatMap(entry.source.recommendedDrafter, (candidate) => productDrafterCandidate(candidate, catalog))
+    const recommended = Option.flatMap(entry.source.recommendedDrafter, (candidate) => productDrafterCandidate(candidate, allExplore))
       .pipe(Option.filter((candidate) => drafterReferenceKey(candidate.reference) === drafterReferenceKey(reference)))
     const assessedVerdict = Option.fromNullable(assessment?._tag === "Assessed" && native.state._tag === "Ready"
       ? assessment.drafter
@@ -525,12 +381,14 @@ export const attachedDrafter = (inputs: CustomModelInputs): Option.Option<Attach
           }),
         )
     const availability: AttachedDrafter["availability"] = Option.match(drafterDownload, {
-      onSome: (download) => downloadIsActive(download)
-        ? { _tag: "Downloading", progress: Option.getOrThrow(transferProgress(download)) }
-        : { _tag: "DownloadFailed", failure: Option.getOrThrow(acquisitionFailure(download)) },
+      onSome: (download) => {
+        const progress = transferProgress(download)
+        if (Option.isSome(progress)) return { _tag: "Downloading", progress: progress.value }
+        if (download.state._tag === "Optimizing") return { _tag: "Present" }
+        return { _tag: "DownloadFailed", failure: Option.getOrThrow(acquisitionFailure(download)) }
+      },
       onNone: () => {
         if (native.state._tag !== "NotInstalled") return { _tag: "Present" }
-        // An added model fetches its drafter with its target; a chosen drafter that is missing needs Sync.
         return Option.match(Option.flatMap(targetDownload, transferProgress), {
           onSome: (progress) => ({ _tag: "Downloading", progress }),
           onNone: () => ({ _tag: "DownloadFailed", failure: Option.getOrElse(
@@ -541,7 +399,7 @@ export const attachedDrafter = (inputs: CustomModelInputs): Option.Option<Attach
       },
     })
     const { name, label } = Option.match(recommended, {
-      onNone: () => drafterReferenceNaming(reference, catalog, native.method),
+      onNone: () => drafterReferenceNaming(reference, allExplore, native.method),
       onSome: (candidate) => candidate,
     })
     return Option.some({
@@ -556,101 +414,236 @@ export const attachedDrafter = (inputs: CustomModelInputs): Option.Option<Attach
   }))
 }
 
-export const customAcquisition = (
-  origin: CustomModelOrigin,
-  source: CustomModelSource["source"],
+export const projectLocalAcquisition = (
+  origin: LocalModelOrigin,
+  source: LocalModelSource["source"],
   related: readonly RelatedDownload[],
   residencyState: ModelResidency,
-): Option.Option<CustomModelAcquisitionState> => {
+): Option.Option<LocalModelAcquisitionState> => {
   const state = source.state
   const installation: ResolvedModelInstallation | undefined = state._tag === "NotInstalled"
     ? undefined
-    : productInstallation(state.installation) as ResolvedModelInstallation
+    : productInstallation(state.installation)
   if (origin._tag !== "Added") {
     if (installation === undefined) return Option.none()
+    const projectorDownload = currentDownload(related, "Projector")
+    if (Option.isSome(projectorDownload)) {
+      const progress = transferProgress(projectorDownload.value)
+      if (Option.isSome(progress)) {
+        return Option.some({ _tag: "Updating", installation, residencyState, progress: progress.value })
+      }
+      const failed = acquisitionFailure(projectorDownload.value)
+      if (Option.isSome(failed)) {
+        return Option.some({ _tag: "UpdateFailed", installation, residencyState, failure: failed.value })
+      }
+    }
     return Option.some(state._tag === "Unavailable"
       ? { _tag: "Unavailable", installation, failure: state.failure }
       : { _tag: "External", installation, residencyState })
   }
   const installed = installation === undefined ? undefined : { installation, residencyState }
-  // ICN reports a newer repository commit only when the added model's target has other content there.
   return Option.some(Option.match(currentDownload(related, "Target"), {
-    onNone: (): CustomModelAcquisitionState => {
+    onNone: (): LocalModelAcquisitionState => {
       if (installed === undefined) return { _tag: "NotInstalled" }
       return Option.isSome(source.updateCommit)
         ? { _tag: "UpdateAvailable", ...installed, parts: ["Model"] }
         : { _tag: "Installed", ...installed }
     },
-    onSome: (download): CustomModelAcquisitionState => Option.match(transferProgress(download), {
-      onSome: (progress): CustomModelAcquisitionState => installed === undefined
-        ? { _tag: "Installing", progress }
-        : { _tag: "Updating", ...installed, progress },
-      onNone: (): CustomModelAcquisitionState => {
-        const failed = Option.getOrThrow(acquisitionFailure(download))
-        return installed === undefined
-          ? { _tag: "InstallFailed", failure: failed }
-          : { _tag: "UpdateFailed", ...installed, failure: failed }
-      },
-    }),
+    onSome: (download): LocalModelAcquisitionState => {
+      const opt = optimizationStatus(download)
+      if (Option.isSome(opt)) {
+        if (installed === undefined) {
+          return {
+            _tag: "Installing",
+            progress: {
+              stage: "publishing",
+              completedBytes: source.sizeBytes,
+              totalBytes: source.sizeBytes,
+              bytesPerSecond: Option.none(),
+            },
+          }
+        }
+        return opt.value._tag === "Waiting"
+          ? { _tag: "OptimizationPending", ...installed }
+          : { _tag: "Optimizing", ...installed, progress: opt.value.progress }
+      }
+      return Option.match(transferProgress(download), {
+        onSome: (progress): LocalModelAcquisitionState => installed === undefined
+          ? { _tag: "Installing", progress }
+          : { _tag: "Updating", ...installed, progress },
+        onNone: (): LocalModelAcquisitionState => {
+          const failed = Option.getOrThrow(acquisitionFailure(download))
+          return installed === undefined
+            ? { _tag: "InstallFailed", failure: failed }
+            : { _tag: "UpdateFailed", ...installed, failure: failed }
+        },
+      })
+    },
   }))
 }
 
-/** The engine's verdict that an external model cannot run; added models keep their row so they stay removable. */
-const externalUnsupportedAssessment = (inputs: CustomModelInputs, origin: CustomModelOrigin) => {
+const externalUnsupportedAssessment = (inputs: LocalModelInputs, origin: LocalModelOrigin) => {
   const { assessment } = inputs
   return origin._tag !== "Added" && assessment?._tag === "Assessed" && assessment.assessment._tag === "Unsupported"
     ? Option.some(assessment.assessment)
     : Option.none()
 }
 
-/** One custom row, or none when it has nothing to show: absent external files, a failed assessment, or no support. */
-export const customModel = (inputs: CustomModelInputs): Option.Option<CustomLocalModel> => {
-  const { entry, assessment, instances, related, catalog } = inputs
-  const origin = decodeCustomModelOrigin(entry.source.origin)
+/** One present/added local model row (possibly enriched with Explore metadata). */
+export const projectPresentLocalModel = (inputs: LocalModelInputs): Option.Option<LocalModel> => {
+  const { entry, explore, allExplore, assessment, instances, related } = inputs
+  const origin = decodeLocalModelOrigin(entry.source.origin)
   if (assessment?._tag === "Dropped" && origin._tag !== "Added") return Option.none()
   if (Option.isSome(externalUnsupportedAssessment(inputs, origin))) return Option.none()
   const visible = assessment?._tag === "Dropped" ? undefined : assessment
-  const acquisitionState = customAcquisition(origin, entry.source, related, residencyFor(entry.id, instances))
+  const acquisitionState = projectLocalAcquisition(origin, entry.source, related, residencyFor(entry.id, instances))
   if (Option.isNone(acquisitionState)) return Option.none()
   const ready = entry.source.state._tag === "Ready" ? entry.source.state.model : undefined
+  const unavailable = entry.source.state._tag === "Unavailable" ? entry.source.state.failure : undefined
   const drafter = attachedDrafter(inputs)
-  const servingState: CustomLocalModelServingState = assessment?._tag === "Dropped"
-    ? { _tag: "Failed", profile: entry.source.profile, failure: unavailableAssessment }
-    : customModelServingState(entry.source, visible)
-  return Option.some(validateCustomLocalModel({
-    _tag: "Custom",
+  const drafterWithheld = Option.isNone(drafter)
+    && (Option.getOrElse(entry.source.drafterWithheld, () => false)
+      || (visible?._tag === "Assessed" && visible.drafterWithheld))
+  const drafterWithheldReason = drafterWithheld
+    ? ((entry.source.drafterWithheldReason !== undefined
+        ? Option.getOrUndefined(entry.source.drafterWithheldReason)
+        : undefined)
+      ?? (visible?._tag === "Assessed" ? visible.drafterWithheldReason : undefined))
+    : undefined
+  const servingState: LocalModelServingState = assessment?._tag === "Dropped"
+    ? { _tag: "Failed", profile: Option.some(entry.source.profile), failure: unavailableAssessment }
+    : localModelServingState(entry.source.profile, ready, unavailable, visible, drafterWithheld)
+  const exploreData = Option.map(explore, projectExploreData)
+  const legacyAliases = [...new Set([
+    ...Option.getOrElse(entry.source.legacyAliases, () => []),
+    ...Option.match(explore, { onNone: () => [], onSome: (e) => Option.getOrElse(e.source.legacyAliases, () => []) }),
+  ])]
+  const missingProjectorBytes = Option.isNone(entry.source.projector)
+    ? Option.flatMap(exploreData, (e) => Option.map(e.projector, (p) => p.sizeBytes))
+    : Option.none<number>()
+  const exploreUrls = Option.match(explore, { onNone: () => [], onSome: (e) => e.source.sourceUrls })
+  return Option.some(validateLocalModel({
     modelId: entry.id,
-    origin,
+    legacyAliases,
+    origin: Option.some(origin),
+    explore: exploreData,
     presentation: {
-      displayName: entry.source.displayName.trim().length > 0
-        ? entry.source.displayName
-        : fileStem(entry.source.files[0]?.path ?? entry.id),
-      variantLabel: decodeVariantLabel(Option.getOrElse(
-        Option.filter(entry.source.variantLabel, (label) => label.length > 0),
-        () => ready !== undefined && ready.metadata.quantizationName.length > 0 ? ready.metadata.quantizationName : "GGUF",
-      )),
-      sourceLabel: customModelSourceLabel(origin),
-      variantOf: Option.flatMap(entry.source.variantOf, decodeCatalogFormModelId),
-      license: Option.filter(Option.map(entry.source.license, (license) => license.trim()), (license) => license.length > 0),
-      sourceUrls: sourceUrls(entry.id),
+      displayName: Option.match(explore, {
+        onSome: (e) => e.source.displayName,
+        onNone: () => entry.source.displayName.trim().length > 0
+          ? entry.source.displayName
+          : fileStem(entry.source.files[0]?.path ?? entry.id),
+      }),
+      variantLabel: decodeVariantLabel(Option.match(explore, {
+        onSome: (e) => e.source.variantLabel,
+        onNone: () => Option.getOrElse(
+          Option.filter(entry.source.variantLabel, (label) => label.length > 0),
+          () => ready !== undefined && ready.metadata.quantizationName.length > 0 ? ready.metadata.quantizationName : "GGUF",
+        ),
+      })),
+      description: Option.match(explore, { onNone: () => "", onSome: (e) => e.source.description }),
+      sourceLabel: Option.some(localModelSourceLabel(origin)),
+      variantOf: Option.flatMap(entry.source.variantOf, decodeHuggingFaceFormModelId),
+      developer: Option.orElse(
+        Option.map(exploreData, (e) => e.developer),
+        () => Option.flatMap(entry.source.developer, decodeOptionalDeveloper),
+      ),
+      license: Option.orElse(
+        Option.map(explore, (e) => e.source.license),
+        () => Option.filter(Option.map(entry.source.license, (license) => license.trim()), (license) => license.length > 0),
+      ),
+      sourceUrls: exploreUrls.length > 0 ? exploreUrls : sourceUrls(entry.id),
     },
     drafter,
     drafterPending: entry.source.drafterPending,
+    drafterWithheld,
+    ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
     drafterChoice: inputs.drafterChoice,
-    recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) => Option.flatMap(
-      productDrafterReference(candidate.reference),
-      (reference) => productDrafterCandidate(candidate, catalog),
-    )),
+    contextChoice: inputs.contextChoice ?? { _tag: "Auto" },
+    recommendedDrafter: Option.flatMap(entry.source.recommendedDrafter, (candidate) =>
+      productDrafterCandidate(candidate, allExplore)),
+    missingProjectorBytes,
     acquisitionState: acquisitionState.value,
     servingState,
-    storageBytes: entry.source.sizeBytes,
+    storageBytes: entry.source.sizeBytes > 0
+      ? entry.source.sizeBytes
+      : Option.match(explore, { onNone: () => 0, onSome: (e) => exploreStorageBytes(e, drafterWithheld) }),
   }))
 }
 
-/** A found model whose assessment is `Unsupported`, listed with every engine reason. */
-export const unsupportedCustomModel = (inputs: CustomModelInputs): Option.Option<UnsupportedLocalModel> => {
+/** One uninstalled Explore recommendation row. */
+const projectUninstalledExploreModel = (
+  entry: ExploreModelSource,
+  assessment: CoordinatedLocalModelAssessment | undefined,
+  related: readonly RelatedDownload[],
+  drafterChoice: DrafterChoice,
+  contextChoice: ContextChoice,
+): Option.Option<LocalModel> => {
+  if (assessment?._tag === "Dropped") return Option.none()
+  const exploreData = projectExploreData(entry)
+  const drafterWithheld = assessment?._tag === "Assessed" ? assessment.drafterWithheld : false
+  const drafterWithheldReason = drafterWithheld && assessment?._tag === "Assessed"
+    ? assessment.drafterWithheldReason
+    : undefined
+  const storageBytes = exploreStorageBytes(entry, drafterWithheld)
+  const desired = drafterWithheld
+    ? { ...entry.source.desired, metadata: { ...entry.source.desired.metadata, storageBytes } }
+    : entry.source.desired
+  const targetDownload = currentDownload(related, "Target")
+  const acquisitionState: LocalModelAcquisitionState = Option.match(targetDownload, {
+    onNone: (): LocalModelAcquisitionState => ({ _tag: "NotInstalled" }),
+    onSome: (download): LocalModelAcquisitionState => {
+      const progress = transferProgress(download)
+      if (Option.isSome(progress)) return { _tag: "Installing", progress: progress.value }
+      const opt = optimizationStatus(download)
+      if (Option.isSome(opt)) {
+        return {
+          _tag: "Installing",
+          progress: { stage: "publishing", completedBytes: storageBytes, totalBytes: storageBytes, bytesPerSecond: Option.none() },
+        }
+      }
+      return { _tag: "InstallFailed", failure: Option.getOrThrow(acquisitionFailure(download)) }
+    },
+  })
+  const servingState = localModelServingState(
+    desired.profile,
+    desired,
+    undefined,
+    assessment,
+    drafterWithheld,
+  )
+  return Option.some(validateLocalModel({
+    modelId: entry.id,
+    legacyAliases: Option.getOrElse(entry.source.legacyAliases, () => []),
+    origin: Option.none(),
+    explore: Option.some(exploreData),
+    presentation: {
+      displayName: entry.source.displayName,
+      variantLabel: decodeVariantLabel(entry.source.variantLabel),
+      description: entry.source.description,
+      sourceLabel: Option.none(),
+      variantOf: Option.none(),
+      developer: Option.some(exploreData.developer),
+      license: Option.some(entry.source.license),
+      sourceUrls: entry.source.sourceUrls,
+    },
+    drafter: Option.none(),
+    drafterPending: false,
+    drafterWithheld,
+    ...(drafterWithheldReason !== undefined ? { drafterWithheldReason } : {}),
+    drafterChoice,
+    contextChoice,
+    recommendedDrafter: Option.none(),
+    missingProjectorBytes: Option.none(),
+    acquisitionState,
+    servingState,
+    storageBytes,
+  }))
+}
+
+export const unsupportedCustomModel = (inputs: LocalModelInputs): Option.Option<UnsupportedLocalModel> => {
   const { entry } = inputs
-  const origin = decodeCustomModelOrigin(entry.source.origin)
+  const origin = decodeLocalModelOrigin(entry.source.origin)
   return Option.flatMap(externalUnsupportedAssessment(inputs, origin), (unsupported) => {
     const path = entry.source.files[0]?.path ?? entry.id
     return validateUnsupportedLocalModel({
@@ -670,10 +663,10 @@ export const unsupportedLocalModel = (model: NativeUnsupportedLocalModel): Optio
     displayName: model.displayName.trim().length > 0 ? model.displayName : fileStem(model.path),
     reasons: productUnsupportedReasons(model.reasons, model.detail),
   })
+
 export interface LocalModelsApi {
   readonly state: Effect.Effect<LocalModelsState>
   readonly changes: Stream.Stream<void>
-  /** The current state, then every change, with no change lost between the two. */
   readonly states: Stream.Stream<LocalModelsState>
   readonly refresh: Effect.Effect<void>
 }
@@ -682,38 +675,29 @@ export class LocalModels extends Context.Tag("LocalModels")<LocalModels, LocalMo
 export const LocalModelsLive: Layer.Layer<
   LocalModels,
   never,
-  | LocalModelSources
-  | IcnModelAssessments
-  | IcnCatalogInstallations
-  | IcnInstances
-  | IcnDownloads
-  | LocalModelRemovals
-  | CustomModels
+  LocalModelSources | IcnModelAssessments | IcnInstances | IcnDownloads | CustomModels
 > = Layer.scoped(LocalModels, Effect.gen(function* () {
   const sources = yield* LocalModelSources
   const assessments = yield* IcnModelAssessments
-  const installations = yield* IcnCatalogInstallations
   const instances = yield* IcnInstances
   const downloads = yield* IcnDownloads
-  const removalService = yield* LocalModelRemovals
   const customModels = yield* CustomModels
   const project = Effect.gen(function* () {
     const source = yield* sources.state
     const assessment = (yield* assessments.get).state
-    const operations = (yield* installations.get).state.operations
     const runtime = (yield* instances.get).instances
-    const removals = yield* removalService.state
     const config = yield* customModels.get
     const nativeDownloads = (yield* downloads.get).state.downloads
-    return projectLocalModels({ source, assessment, operations, runtime, removals, config, downloads: nativeDownloads })
+    return projectLocalModels({ source, assessment, runtime, config, downloads: nativeDownloads })
   })
   const projection = yield* materializeProjection({
     project,
     invalidations: Stream.mergeAll([
-      sources.changes.pipe(Stream.map(() => undefined)), assessments.changes.pipe(Stream.map(() => undefined)),
-      installations.changes.pipe(Stream.map(() => undefined)), instances.changes.pipe(Stream.map(() => undefined)),
-      downloads.changes.pipe(Stream.map(() => undefined)), customModels.changes.pipe(Stream.map(() => undefined)),
-      removalService.changes,
+      sources.changes.pipe(Stream.map(() => undefined)),
+      assessments.changes.pipe(Stream.map(() => undefined)),
+      instances.changes.pipe(Stream.map(() => undefined)),
+      downloads.changes.pipe(Stream.map(() => undefined)),
+      customModels.changes.pipe(Stream.map(() => undefined)),
     ], { concurrency: "unbounded" }),
     equivalent: dataEquivalence(),
   })
@@ -728,51 +712,67 @@ export const LocalModelsLive: Layer.Layer<
 export interface LocalModelsInputs {
   readonly source: LocalModelSourcesState
   readonly assessment: ModelAssessmentsSnapshot
-  readonly operations: readonly CatalogInstallationOperation[]
   readonly runtime: readonly ModelInstance[]
-  readonly removals: ReadonlyMap<string, LocalModelRemovalState>
   readonly config: CustomModelsConfig
   readonly downloads: readonly ModelDownload[]
 }
 
-/**
- * Catalog models stay ranked; custom models are never ranked. ICN lists hidden models apart and never
- * assesses them; a hidden external copy of a catalog model is one of them, under the ID its files have as
- * a found model. A found model the engine cannot run joins the unsupported list.
- */
 export const projectLocalModels = (inputs: LocalModelsInputs): LocalModelsState => {
-  const { source, assessment, operations, runtime, removals, config, downloads } = inputs
-  const latestOperation = new Map(operations.map((operation) => [operation.modelId, operation]))
-  const customInputs = (entry: CustomModelSource, assessed: CoordinatedLocalModelAssessment | undefined): CustomModelInputs => ({
+  const { source, assessment, runtime, config, downloads } = inputs
+  const exploreById = new Map(source.exploreModels.map((entry) => [entry.id as string, entry] as const))
+  const localById = new Map(source.localModels.map((entry) => [entry.id as string, entry] as const))
+  const hiddenIds = new Set<string>(source.hiddenModels.map((entry) => entry.id))
+
+  const buildInputs = (
+    entry: LocalModelSource,
+    assessed: CoordinatedLocalModelAssessment | undefined,
+  ): LocalModelInputs => ({
     entry,
+    explore: Option.fromNullable(exploreById.get(entry.id)),
+    allExplore: source.exploreModels,
     assessment: assessed,
     instances: runtime,
-    related: customModelDownloads(entry.id, config, downloads),
-    catalog: source.catalogModels,
+    related: modelDownloadsFor(entry.id, downloads),
     drafterChoice: configuredDrafterChoice(config, entry.id),
+    contextChoice: configuredContextChoice(config, entry.id),
   })
-  const custom = source.customModels.map((entry) => customInputs(
-    entry,
-    coordinatedAssessment(assessment, "custom", entry.id),
-  ))
-  const catalog = source.catalogModels.flatMap((entry) => {
-    const coordinated = coordinatedAssessment(assessment, "catalog", entry.id)
-    return assessmentTargetVisible(coordinated)
-      ? [catalogModel(entry, latestOperation.get(entry.id), removals.get(entry.id), coordinated, runtime, config.hidden)]
-      : []
-  })
+
+  const exploreRows: LocalModel[] = []
+  for (const exploreEntry of source.exploreModels) {
+    if (hiddenIds.has(exploreEntry.id)) continue
+    const localEntry = localById.get(exploreEntry.id)
+    if (localEntry !== undefined) {
+      const row = projectPresentLocalModel(buildInputs(localEntry, coordinatedAssessment(assessment, localEntry.id)))
+      if (Option.isSome(row)) exploreRows.push(row.value)
+    } else {
+      const row = projectUninstalledExploreModel(
+        exploreEntry,
+        coordinatedAssessment(assessment, exploreEntry.id),
+        modelDownloadsFor(exploreEntry.id, downloads),
+        configuredDrafterChoice(config, exploreEntry.id),
+        configuredContextChoice(config, exploreEntry.id),
+      )
+      if (Option.isSome(row)) exploreRows.push(row.value)
+    }
+  }
+
+  const nonExploreInputs = source.localModels
+    .filter((entry) => !exploreById.has(entry.id))
+    .map((entry) => buildInputs(entry, coordinatedAssessment(assessment, entry.id)))
+
+  const allLocalInputs = source.localModels.map((entry) =>
+    buildInputs(entry, coordinatedAssessment(assessment, entry.id)))
+
   return {
     preparation: projectLocalModelPreparation(source, assessment),
     models: [
-      ...catalog,
-      ...custom.flatMap((inputs) => Option.toArray(customModel(inputs))),
+      ...exploreRows,
+      ...nonExploreInputs.flatMap((modelInputs) => Option.toArray(projectPresentLocalModel(modelInputs))),
     ],
     unsupported: [
       ...source.unsupported.flatMap((model) => Option.toArray(unsupportedLocalModel(model))),
-      ...custom.flatMap((inputs) => Option.toArray(unsupportedCustomModel(inputs))),
+      ...allLocalInputs.flatMap((modelInputs) => Option.toArray(unsupportedCustomModel(modelInputs))),
     ],
-    hidden: [
-      ...source.hiddenModels.flatMap((entry) => Option.toArray(customModel(customInputs(entry, undefined)))),
-    ],
+    hidden: source.hiddenModels.flatMap((entry) => Option.toArray(projectPresentLocalModel(buildInputs(entry, undefined)))),
   }
 }

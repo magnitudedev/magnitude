@@ -10,7 +10,7 @@ fn validate_failure<T: TargetFamily, E: NativeExecutor<T>>(
     reference: &LogicalEntry,
     failed: bool,
 ) {
-    let mut observer = Observer::new(prepared.device.clone(), device);
+    let mut observer = Observer::new(prepared.device.clone(), crate::memory::Charges::tally(&device));
     let mut values = seismic_lang::expr::compiled::InvocationValues::new();
     let seismic_lang::entry::ParameterKind::Scalar { symbol, .. } =
         &prepared.kernel.schema().parameters()[1].kind
@@ -116,7 +116,7 @@ fn native_failure(backend: registry::BackendName) {
             &module,
             id,
             ElementBindings::default(),
-            &device,
+            &crate::memory::Charges::tally(&device),
             PreparationOptions::feedback(
                 PrecisionPolicy::Exact,
                 FeedbackOptions {
@@ -151,7 +151,10 @@ fn metal_observer_retains_failed_source_prefix() {
 
 fn reached_private_allocation_preserves_prefix(source: &str) {
     let devices = crate::devices::Devices::discover(&[]).unwrap();
-    let device = devices.open_backend(registry::BackendName::Cpu).unwrap();
+    // Its own ledgers: the test bounds them alone.
+    let cpu = devices.executor_of(registry::BackendName::Cpu).unwrap();
+    let tally = crate::memory::Tally::unbounded(seismic_topology::StoreIdentity::HostRam);
+    let device = devices.open_own(cpu, Default::default(), vec![Arc::new(tally.clone())]).unwrap();
     let module = check_source(SourceSet::new(vec![SourceFile {
         path: "reached-private.seismic".into(),
         text: source.into(),
@@ -161,7 +164,7 @@ fn reached_private_allocation_preserves_prefix(source: &str) {
         &module,
         module.entry_named("main").unwrap(),
         ElementBindings::default(),
-        &device,
+        &crate::memory::Charges::tally(&device),
         PreparationOptions::feedback(
             PrecisionPolicy::Exact,
             FeedbackOptions {
@@ -173,19 +176,19 @@ fn reached_private_allocation_preserves_prefix(source: &str) {
     .unwrap();
     let output = Arc::new(
         TensorInner::from_host(
-            &device,
+            &crate::memory::Charges::tally(&device),
             registry::dense(DType::I32),
             &[1],
             &0i32.to_le_bytes(),
         )
         .unwrap(),
     );
-    let baseline = device.device_ledger().charged;
-    device.bound(crate::devices::Ledger::Own(device.device_store()), Some(baseline + 4096)).unwrap();
+    let baseline = tally.held();
+    tally.bound(baseline + 4096);
     let mut args = EncodedArgs::new();
     args.push_tensor(output.clone());
     args.push_scalar(crate::api::kernel::EncodedScalar::I32(0));
-    let error = crate::api::kernel::call(&Arc::new(kernel), args)
+    let error = crate::api::kernel::call(&Arc::new(kernel), &crate::memory::Charges::tally(&device), args)
         .err()
         .expect("division fails after the first allocation");
     assert!(
@@ -197,7 +200,7 @@ fn reached_private_allocation_preserves_prefix(source: &str) {
     );
     assert_eq!(output.read_to_host().unwrap(), 7i32.to_le_bytes());
     assert_eq!(
-        device.device_ledger().charged,
+        tally.held(),
         baseline,
         "failed run released its private backing"
     );
@@ -221,7 +224,10 @@ fn cpu_reached_private_allocation_skips_backing_after_source_failure() {
 // reservation envelopes are a different physical placement's contract.
 fn reached_geometry_outcome(source: &str, with_inputs: bool, expected: &[i32]) {
     let devices = crate::devices::Devices::discover(&[]).unwrap();
-    let device = devices.open_backend(registry::BackendName::Cpu).unwrap();
+    // Its own ledgers: the test bounds them alone.
+    let cpu = devices.executor_of(registry::BackendName::Cpu).unwrap();
+    let tally = crate::memory::Tally::unbounded(seismic_topology::StoreIdentity::HostRam);
+    let device = devices.open_own(cpu, Default::default(), vec![Arc::new(tally.clone())]).unwrap();
     let module = check_source(SourceSet::new(vec![SourceFile {
         path: "reached-geometry.seismic".into(),
         text: source.into(),
@@ -232,7 +238,7 @@ fn reached_geometry_outcome(source: &str, with_inputs: bool, expected: &[i32]) {
             &module,
             module.entry_named("probe").unwrap(),
             ElementBindings::default(),
-            &device,
+            &crate::memory::Charges::tally(&device),
             PreparationOptions::feedback(
                 PrecisionPolicy::Exact,
                 FeedbackOptions {
@@ -246,7 +252,7 @@ fn reached_geometry_outcome(source: &str, with_inputs: bool, expected: &[i32]) {
     let tensor = |shape: &[u64], data: &[i32]| {
         Arc::new(
             TensorInner::from_host(
-                &device,
+                &crate::memory::Charges::tally(&device),
                 registry::dense(DType::I32),
                 shape,
                 &data
@@ -260,15 +266,15 @@ fn reached_geometry_outcome(source: &str, with_inputs: bool, expected: &[i32]) {
     let output = tensor(&[4], &[0; 4]);
     let input = tensor(&[8, 2], &[0; 16]);
     let visible = tensor(&[4, 2], &[0, 0, 1, 4, 0, 8, 4, 5]);
-    let baseline = device.device_ledger().charged;
-    device.bound(crate::devices::Ledger::Own(device.device_store()), Some(baseline + 4096)).unwrap();
+    let baseline = tally.held();
+    tally.bound(baseline + 4096);
     let mut args = EncodedArgs::new();
     if with_inputs {
         args.push_tensor(input.clone());
         args.push_tensor(visible.clone());
     }
     args.push_tensor(output.clone());
-    crate::api::kernel::call(&kernel, args).unwrap();
+    crate::api::kernel::call(&kernel, &crate::memory::Charges::tally(&device), args).unwrap();
     let bytes = output.read_to_host().unwrap();
     let actual = bytes
         .chunks_exact(4)
@@ -276,7 +282,7 @@ fn reached_geometry_outcome(source: &str, with_inputs: bool, expected: &[i32]) {
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
     assert_eq!(
-        device.device_ledger().charged,
+        tally.held(),
         baseline,
         "completed region releases private instances"
     );

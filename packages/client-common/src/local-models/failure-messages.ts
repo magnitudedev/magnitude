@@ -13,6 +13,8 @@ export const modelDownloadFailureMessage = (failure: ModelAcquisitionFailure): s
     case "HuggingFaceAccessRequired": return huggingFaceAccessMessage(failure.access)
     case "NetworkUnavailable":
       return "Couldn’t reach the model source. Check your connection and try again."
+    case "ProxyAuthenticationRequired":
+      return "Proxy authentication required. Check your system proxy credentials or HTTP_PROXY / HTTPS_PROXY settings, then try again."
     case "CorruptDownload": return "The downloaded file couldn’t be verified. Try the download again."
     case "LocalStorageFailure":
       return "Magnitude couldn’t write the model to disk. Check disk access and try again."
@@ -36,7 +38,7 @@ export const unsupportedReasonMessage = (reason: UnsupportedReason): string => {
     case "DraftArchitecture": return `Drafting with a separate ${reason.architecture} file isn't supported yet`
     case "TargetMismatch": return "Its drafter wasn't built for this model"
     case "KernelDomain":
-    case "Backend": return `Its layer sizes aren't supported on this ${backendDevice(reason.backend)}`
+    case "Backend": return `Its format or layer sizes aren't supported on this ${backendDevice(reason.backend)}`
     case "Unreadable": return "Magnitude can't read this file"
     case "UnsupportedFormat": return "Stored in a format Magnitude can't read yet"
     case "Unknown": return reason.detail.trim() === "" ? "Magnitude can't run this model" : `Magnitude can't run this model (${reason.detail.trim()})`

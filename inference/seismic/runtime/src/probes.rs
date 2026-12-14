@@ -10,8 +10,9 @@
 //! artifact store, keyed by the executor's identity (its device's UUID, its
 //! backend, and its driver as the backend reports it, the version among
 //! it), the backend's probe revision and its declared probes: a driver
-//! update, or a changed probe, runs the probes again. Until then every probe
-//! takes its safe value (`seismic_lang::device`): a load before the job has
+//! update, or a changed probe, runs the probes again, as do kept results
+//! that do not decode, a miss like none kept ([`stored`]). Until then every
+//! probe takes its safe value (`seismic_lang::device`): a load before the job has
 //! run claims no capability a probe has not shown, so it may be slower, and
 //! where a probe decides a numeric mode (fp32 round-to-nearest-even
 //! division) it computes in the device's default mode until the probe holds.
@@ -24,9 +25,70 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// The artifact namespace of stored probe results: measurement-job output,
-/// which a store keeps whatever its use time.
-pub const NAMESPACE: &str = "probes";
+/// The artifact namespace of stored probe results ([`seismic_native_target::PROBES`]).
+pub use seismic_native_target::PROBES as NAMESPACE;
+
+/// The measurement job's probes this process has started, each in a probe
+/// process of its own ([`run`]).
+static JOB_PROBES_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many device probes this process has run: each of the measurement
+/// job's probes it started in a probe process ([`run`]), and each Metal
+/// capability probe set run where the store lacked its answers
+/// (`seismic_metal::profile::probe_runs`). A process that finds every
+/// answer stored, and runs no measurement job, runs none.
+pub fn probe_runs() -> u64 {
+    let runs = JOB_PROBES_RUN.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    let runs = runs + seismic_metal::profile::probe_runs();
+    runs
+}
+
+/// Stored probe results this process found damaged ([`stored`]).
+static PROBE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many stored probe results this process found damaged, each a miss
+/// probed again: the measurement job's ([`stored`]) and Metal's capability
+/// answers (`seismic_metal::profile::probe_misses`).
+pub fn probe_misses() -> u64 {
+    let misses = PROBE_MISSES.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    let misses = misses + seismic_metal::profile::probe_misses();
+    misses
+}
+
+/// Carry each probe result kept in `directory`, one file per key as a
+/// store keeps them, that the user's store lacks into it, synced: how many
+/// were carried, once every one is on disk; why not, where the user's store
+/// is held in memory (its directory did not open) or a write failed. What
+/// is not carried stays in `directory`.
+pub fn carry(directory: &Path) -> Result<usize, String> {
+    let Some(user) = crate::artifacts::user_on_disk() else {
+        return Err("the user's program store is held in memory".into());
+    };
+    let listing = match std::fs::read_dir(directory) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("{} does not list: {error}", directory.display())),
+    };
+    let mut carried = 0;
+    for item in listing {
+        let item = item.map_err(|error| format!("{} does not list: {error}", directory.display()))?;
+        // A temporary file names no key.
+        let Some(key) = item.file_name().to_str().and_then(ArtifactKey::parse) else {
+            continue;
+        };
+        if ArtifactStore::contains(user, NAMESPACE, &key) {
+            continue;
+        }
+        let bytes = std::fs::read(item.path()).map_err(|error| format!("{} does not read: {error}", item.path().display()))?;
+        if !user.put_synced(NAMESPACE, &key, &bytes) {
+            return Err(format!("{} is not written to the user's program store", key.as_str()));
+        }
+        carried += 1;
+    }
+    Ok(carried)
+}
 
 /// The first argument that starts the running executable as a probe
 /// process ([`serve_probe_if_asked`]).
@@ -50,24 +112,29 @@ fn key<P: Probes>(identity: &Identity, revision: u32) -> ArtifactKey {
     ArtifactKey::of(&[NAMESPACE.as_bytes(), &revision.to_le_bytes(), layout.as_bytes(), &identity])
 }
 
-/// What `store` holds of the probes of the executor of `identity`; every
-/// probe not run, or without a store, takes its safe value. Bytes the store
-/// returns were written here under a key that covers their layout: bytes
-/// that do not decode break the store's invariant, an error naming the key.
-pub(crate) fn stored<P: Probes>(store: Option<&dyn ArtifactStore>, identity: &Identity, revision: u32) -> Result<P, String> {
-    let Some(store) = store else {
-        return Ok(P::default());
-    };
+/// What `store` holds of the probes of the executor of `identity`: each
+/// probe it keeps no result of is unrun, and takes its safe value. Bytes the
+/// store returns were written here under a key that covers their layout,
+/// and synced: bytes that do not decode were damaged, which is reported and
+/// is a miss, the same as none kept. Every probe is then unrun, so the
+/// measurement job, which reads them here ([`run`]), runs each again,
+/// counted as any run, and stores the results over the damaged bytes.
+pub(crate) fn stored<P: Probes>(store: &dyn ArtifactStore, identity: &Identity, revision: u32) -> P {
     let key = key::<P>(identity, revision);
     let Some(bytes) = store.get(NAMESPACE, &key) else {
-        return Ok(P::default());
+        return P::default();
     };
-    postcard::from_bytes(&bytes).map_err(|error| {
-        format!(
-            "artifact store invariant broken: the probe results {NAMESPACE}/{} do not decode: {error}",
-            key.as_str()
-        )
-    })
+    match postcard::from_bytes(&bytes) {
+        Ok(probed) => probed,
+        Err(error) => {
+            PROBE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                "artifact store: the probe results {NAMESPACE}/{} do not decode ({error}): a miss, so the measurement job runs every probe again",
+                key.as_str()
+            );
+            P::default()
+        }
+    }
 }
 
 /// One probe's run that kept nothing, which the next job runs again.
@@ -78,8 +145,8 @@ pub enum ProbeFailure {
     /// or panicked, or ended before it began probing), or its process wrote
     /// no result.
     Failed { probe: &'static str, reason: String },
-    /// The probe had not ended within its limit ([`PROBE_LIMIT`], or the
-    /// job's deadline where that came first) and was stopped.
+    /// The probe had not ended within its limit ([`PROBE_LIMIT`]) and was
+    /// stopped.
     Stopped { probe: &'static str, after: Duration },
     /// The job's deadline had passed before the probe was started.
     Unstarted { probe: &'static str },
@@ -123,8 +190,8 @@ pub struct ProbeRun {
 /// nothing of the device, and a kill (the system's, out of memory, or ours at
 /// the probe's limit) or termination says nothing of the probe. Each runs at
 /// most [`PROBE_LIMIT`]; none is started at or past `deadline`, and one
-/// running at it is stopped.
-/// `Err` is a store whose bytes do not decode ([`stored`]).
+/// started runs to its end: how busy its host was decides whether a probe
+/// runs in this job, never what it keeps.
 pub(crate) fn run<P: Probes>(
     store: &dyn ArtifactStore,
     identity: &Identity,
@@ -132,15 +199,16 @@ pub(crate) fn run<P: Probes>(
     program: &Path,
     device: &[&str],
     deadline: Instant,
-) -> Result<ProbeRun, String> {
-    let mut probed: P = stored(Some(store), identity, revision)?;
+) -> ProbeRun {
+    let mut probed: P = stored(store, identity, revision);
     let mut run = ProbeRun::default();
     for probe in probed.unrun() {
         if Instant::now() >= deadline {
             run.failures.push(ProbeFailure::Unstarted { probe });
             continue;
         }
-        let (result, report) = match process(program, device, probe, deadline) {
+        JOB_PROBES_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (result, report) = match process(program, device, probe) {
             Ok(kept) => kept,
             Err(failure) => {
                 run.failures.push(failure);
@@ -154,7 +222,7 @@ pub(crate) fn run<P: Probes>(
         store.put(NAMESPACE, &key::<P>(identity, revision), &postcard::to_allocvec(&probed).expect("probe results serialize"));
         run.kept.push(KeptProbe { probe, result, report });
     }
-    Ok(run)
+    run
 }
 
 /// One probe's process: its result, or how it kept nothing.
@@ -162,7 +230,6 @@ fn process(
     program: &Path,
     device: &[&str],
     probe: &'static str,
-    deadline: Instant,
 ) -> Result<(ProbeResult<u64>, String), ProbeFailure> {
     let failed = |reason: String| ProbeFailure::Failed { probe, reason };
     let mut child = Command::new(program)
@@ -177,15 +244,31 @@ fn process(
     let output = drain(child.stdout.take().expect("stdout is piped"));
     let report = drain(child.stderr.take().expect("stderr is piped"));
     let started = Instant::now();
-    let limit = deadline.min(started + PROBE_LIMIT);
+    let limit = started + PROBE_LIMIT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= limit => {
-                // A child not yet waited for can always be killed: one that
-                // has ended meanwhile is killed as a no-op.
-                child.kill().expect("a probe process not yet waited for is killed");
-                return match child.wait() {
+                // If the child exited between `try_wait` and `kill`, Unix
+                // reports `InvalidInput` and Windows may report `PermissionDenied`.
+                match child.kill() {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied
+                        ) => {}
+                    Err(error) => {
+                        let _ = child.wait();
+                        let _ = output.join();
+                        let _ = report.join();
+                        return Err(failed(format!("stopping its hung process: {error}")));
+                    }
+                }
+                let waited = child.wait();
+                let _ = output.join();
+                let _ = report.join();
+                return match waited {
                     Ok(_) => Err(ProbeFailure::Stopped { probe, after: started.elapsed() }),
                     Err(error) => Err(failed(format!("waiting for its stopped process: {error}"))),
                 };
@@ -202,8 +285,7 @@ fn process(
     };
     let (output, report) = (joined(output, "output")?, joined(report, "error")?);
     // A crash's report can hold a whole compiler log: its end is kept.
-    let report = report.trim();
-    let report = report.get(report.len().saturating_sub(4096)..).unwrap_or(report).to_owned();
+    let report = truncate_report_tail(report.trim(), MAX_REPORT_BYTES).to_owned();
     let mut lines = output.lines();
     let began = lines.next() == Some(PROBING);
     match status.code() {
@@ -220,6 +302,23 @@ fn process(
             None => Err(failed(format!("its process ended with {status}, which is no crash: {report}"))),
         },
     }
+}
+
+/// Maximum bytes retained from the tail of a probe process's stderr report.
+const MAX_REPORT_BYTES: usize = 4096;
+
+/// Retain at most `max_bytes` from the end of `text`, advancing past any
+/// split multi-byte UTF-8 sequence so the result always begins on a character
+/// boundary and never falls back to returning an untruncated log.
+fn truncate_report_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 
 /// The crash that ended a process of `status`, which a probe keeps as its
@@ -259,23 +358,33 @@ fn crash(status: ExitStatus) -> Option<&'static str> {
 /// Read all of `source` on a thread of its own, so neither of a process's
 /// pipes fills while the other is read.
 fn drain(mut source: impl Read + Send + 'static) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>> {
-    std::thread::spawn(move || {
+    seismic_threads::spawn("probe-drain", move || {
         let mut bytes = Vec::new();
         source.read_to_end(&mut bytes).map(|_| bytes)
     })
+    .expect("invariant violated: the host starts a thread")
+}
+
+/// Whether this process was started as a probe process (its first argument
+/// is [`PROBE_COMMAND`]).
+pub fn is_probe_invocation() -> bool {
+    std::env::args_os().nth(1).is_some_and(|first| first == PROBE_COMMAND)
 }
 
 /// Serve one probe and exit, where this process was started as a probe
 /// process (its first argument is [`PROBE_COMMAND`]); return at once
 /// otherwise. Every executable that runs the measurement job calls it first
-/// thing in `main`. An executable that does not starts again as itself,
+/// thing in its program (the engine's process entry does, for every engine
+/// binary). An executable that does not starts again as itself,
 /// never writes [`PROBING`], and so keeps nothing ([`run`]).
 pub fn serve_probe_if_asked() {
-    let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().is_none_or(|first| first != PROBE_COMMAND) {
+    if !is_probe_invocation() {
         return;
     }
-    let arguments = arguments.map(|argument| argument.into_string()).collect::<Result<Vec<_>, _>>();
+    let arguments = std::env::args_os()
+        .skip(2)
+        .map(|argument| argument.into_string())
+        .collect::<Result<Vec<_>, _>>();
     std::process::exit(match arguments {
         Ok(arguments) => serve(&arguments),
         Err(argument) => {
@@ -291,12 +400,9 @@ pub fn serve_probe_if_asked() {
 /// its reason on standard error. A probe that crashes the driver ends the
 /// process otherwise, which its spawner keeps as the probe's finding.
 fn serve(arguments: &[String]) -> i32 {
-    // A panic is this program's failure, not the device's: it keeps nothing.
-    std::panic::set_hook(Box::new(|info| {
-        eprintln!("{info}");
-        std::process::exit(1);
-    }));
-    let outcome = (|| -> Result<ProbeResult<u64>, String> {
+    // A panic is this program's failure, not the device's: it keeps
+    // nothing, so it ends as the probe's failure.
+    let outcome = seismic_threads::recoverable(|| -> Result<ProbeResult<u64>, String> {
         let [backend, device, probe] = arguments else {
             return Err(format!("usage: EXECUTABLE {PROBE_COMMAND} BACKEND DEVICE PROBE"));
         };
@@ -314,7 +420,8 @@ fn serve(arguments: &[String]) -> i32 {
                 Err(format!("this build has no probes of backend `{other}`"))
             }
         }
-    })();
+    })
+    .unwrap_or_else(|panic| Err(format!("the probe panicked: {panic}")));
     match outcome {
         Ok(result) => {
             println!("{}", result.line());
@@ -330,7 +437,7 @@ fn serve(arguments: &[String]) -> i32 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::artifacts::MemoryStore;
+    use seismic_native_target::MemoryStore;
     use seismic_lang::device::vulkan::Probed;
 
     /// A process's answer is kept, and its crash after it began probing is
@@ -338,7 +445,7 @@ mod tests {
     /// a kill keeps nothing, so the next run asks it again, and only it; a program
     /// that cannot start runs nothing; what is kept is keyed by the
     /// identity, so another driver keeps nothing of it; and stored bytes that
-    /// do not decode are an error.
+    /// do not decode are a miss.
     #[test]
     fn probe_processes_keep_answers_and_crashes_and_retry_failures() {
         let directory = std::env::temp_dir().join(format!("seismic-probes-{}", std::process::id()));
@@ -346,7 +453,7 @@ mod tests {
         let program = directory.join("probe");
         std::fs::write(
             &program,
-            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -359,28 +466,66 @@ mod tests {
         let store = MemoryStore::default();
         let later = Instant::now() + std::time::Duration::from_secs(30);
         let device = ["vulkan", "device"];
-        let first = run::<Probed>(&store, &identity, 1, &program, &device, later).unwrap();
+        let first = run::<Probed>(&store, &identity, 1, &program, &device, later);
         let kept = first.kept.iter().map(|kept| (kept.probe, kept.result.clone())).collect::<Vec<_>>();
         assert_eq!(kept[0], ("rte_32_division", ProbeResult::Answer(1)));
-        assert!(matches!(&kept[1], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
-        assert_eq!(kept[2], ("register_file", ProbeResult::Answer(65536)));
-        assert_eq!(first.kept[2].report, "registers: measured");
+        assert_eq!(kept[1], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
+        assert!(matches!(&kept[2], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
+        assert_eq!(kept[3], ("register_file", ProbeResult::Answer(65536)));
+        assert_eq!(first.kept[3].report, "registers: measured");
         assert!(matches!(&first.failures[..], [ProbeFailure::Failed { probe: "thread_registers", reason }] if reason.contains("before it began probing")));
-        let probed: Probed = stored(Some(&store), &identity, 1).unwrap();
+        let probed: Probed = stored(&store, &identity, 1);
         assert_eq!(probed.unrun(), ["thread_registers"]);
-        let again = run::<Probed>(&store, &identity, 1, &program, &device, later).unwrap();
+        let again = run::<Probed>(&store, &identity, 1, &program, &device, later);
         assert!(
             again.kept.is_empty() && matches!(&again.failures[..], [ProbeFailure::Failed { probe: "thread_registers", reason }] if reason.contains("no crash")),
             "only the failed probe runs again, and its kill keeps nothing: {:?}",
             again.failures
         );
+        let total = <Probed as Probes>::PROBES.len();
         let updated = Identity { driver: "vulkan driver 4 version 2".into(), ..identity.clone() };
-        assert_eq!(stored::<Probed>(Some(&store), &updated, 1).unwrap().unrun().len(), 4);
-        assert_eq!(stored::<Probed>(Some(&store), &identity, 2).unwrap().unrun().len(), 4);
-        let absent = run::<Probed>(&store, &updated, 1, &directory.join("absent"), &device, later).unwrap();
-        assert!(absent.kept.is_empty() && absent.failures.len() == 4);
+        assert_eq!(stored::<Probed>(&store, &updated, 1).unrun().len(), total);
+        assert_eq!(stored::<Probed>(&store, &identity, 2).unrun().len(), total);
+        let absent = run::<Probed>(&store, &updated, 1, &directory.join("absent"), &device, later);
+        assert!(absent.kept.is_empty() && absent.failures.len() == total);
         store.put(NAMESPACE, &key::<Probed>(&identity, 1), &[0xff; 3]);
-        assert!(stored::<Probed>(Some(&store), &identity, 1).is_err_and(|error| error.contains("do not decode")));
+        assert_eq!(stored::<Probed>(&store, &identity, 1).unrun().len(), total, "damaged results are a miss");
+        let runs = JOB_PROBES_RUN.load(std::sync::atomic::Ordering::Relaxed);
+        let reprobed = run::<Probed>(&store, &identity, 1, &program, &device, later);
+        assert!(JOB_PROBES_RUN.load(std::sync::atomic::Ordering::Relaxed) - runs >= total as u64, "every probe of damaged results runs again, counted");
+        assert_eq!(reprobed.kept.len(), total - 1, "and what they keep is stored over the damage");
+        assert_eq!(stored::<Probed>(&store, &identity, 1).unrun(), ["thread_registers"]);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod report_truncation_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_report_tail_handles_utf8_boundaries() {
+        assert_eq!(truncate_report_tail("short", 4096), "short");
+        assert_eq!(truncate_report_tail("abcdef", 4), "cdef");
+
+        // 4-byte UTF-8 characters ('🦀' = 4 bytes) with a 1-byte ASCII suffix so
+        // `len - MAX_REPORT_BYTES` lands inside a multi-byte character.
+        let mut log = String::new();
+        while log.len() <= MAX_REPORT_BYTES + 20 {
+            log.push('🦀');
+        }
+        log.push('y');
+        assert!(!log.is_char_boundary(log.len() - MAX_REPORT_BYTES));
+
+        let truncated = truncate_report_tail(&log, MAX_REPORT_BYTES);
+        assert!(truncated.len() <= MAX_REPORT_BYTES);
+        assert!(truncated.len() > MAX_REPORT_BYTES - 4);
+        assert!(log.ends_with(truncated));
+        assert!(truncated.ends_with('y'));
+        assert!(truncated[..truncated.len() - 1].chars().all(|c| c == '🦀'));
+
+        // Edge case: max_bytes smaller than the final character.
+        assert_eq!(truncate_report_tail("🦀", 2), "");
+        assert_eq!(truncate_report_tail("🦀", 0), "");
     }
 }

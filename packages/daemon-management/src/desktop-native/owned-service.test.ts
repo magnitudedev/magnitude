@@ -88,10 +88,83 @@ describe("desktop-owned service supervision", () => {
     yield* Queue.offer(f.events, { _tag: "Health", health })
     expect((yield* f.service.awaitReady).id).toBe(health.id)
     expect((yield* Ref.get(f.commands)).map(c => c._tag)).toEqual(["Start"])
-    yield* Effect.all([f.service.shutdown, f.service.shutdown], { concurrency: "unbounded" })
+    const shuttingDown = yield* Effect.all([f.service.shutdown, f.service.shutdown], { concurrency: "unbounded" }).pipe(Effect.forkScoped)
+    yield* TestClock.adjust("1 millis")
+    yield* Deferred.succeed(f.exit, 0)
+    yield* Fiber.join(shuttingDown)
     expect((yield* f.service.state)._tag).toBe("Stopped")
     expect(yield* Ref.get(f.stops)).toBe(1)
     expect((yield* Ref.get(f.commands)).map(c => c._tag)).toEqual(["Start", "Shutdown"])
+  })))
+
+  it("lets an admitted child acknowledge Stopping and drain cooperatively before retiring it", async () => run(Effect.gen(function* () {
+    const f = yield* setup
+    yield* Queue.offer(f.events, { _tag: "Booted", pid: 42 })
+    yield* Queue.offer(f.events, { _tag: "Health", health })
+    yield* f.service.awaitReady
+
+    const shuttingDown = yield* f.service.shutdown.pipe(Effect.forkScoped)
+    yield* TestClock.adjust("1 millis")
+    expect((yield* Ref.get(f.commands)).map(c => c._tag)).toEqual(["Start", "Shutdown"])
+    expect(yield* Ref.get(f.stops)).toBe(0)
+
+    // Child acknowledges cooperative shutdown and enters its drain phase.
+    const stoppingHealth = Schema.decodeUnknownSync(MagnitudeHealthResponseSchema)({
+      ...health,
+      state: { _tag: "Stopping", reason: "administrative" },
+    })
+    yield* Queue.offer(f.events, { _tag: "Health", health: stoppingHealth })
+    yield* TestClock.adjust("10 seconds")
+
+    // Supervisor sent StoppingObserved and MUST NOT have forced `child.stop` while draining!
+    expect((yield* Ref.get(f.commands)).map(c => c._tag)).toEqual(["Start", "Shutdown", "StoppingObserved"])
+    expect(yield* Ref.get(f.stops)).toBe(0)
+    expect(Option.isNone(yield* Fiber.poll(shuttingDown))).toBe(true)
+
+    // Child finishes draining and exits cleanly.
+    yield* Deferred.succeed(f.exit, 0)
+    yield* Fiber.join(shuttingDown)
+    expect((yield* f.service.state)._tag).toBe("Stopped")
+    expect(yield* Ref.get(f.stops)).toBe(1)
+    expect(yield* Ref.get(f.launches)).toBe(1)
+  })))
+
+  it("forces retirement when an admitted child ignores Shutdown past ackTimeout", async () => run(Effect.gen(function* () {
+    const f = yield* setup
+    yield* Queue.offer(f.events, { _tag: "Booted", pid: 42 })
+    yield* Queue.offer(f.events, { _tag: "Health", health })
+    yield* f.service.awaitReady
+
+    const shuttingDown = yield* f.service.shutdown.pipe(Effect.forkScoped)
+    yield* TestClock.adjust("1 second")
+    expect(yield* Ref.get(f.stops)).toBe(0)
+    yield* TestClock.adjust("2 seconds")
+    yield* Fiber.join(shuttingDown)
+    expect((yield* f.service.state)._tag).toBe("Stopped")
+    expect(yield* Ref.get(f.stops)).toBe(1)
+  })))
+
+  it("forces retirement when a draining child exceeds drainTimeout without exiting", async () => run(Effect.gen(function* () {
+    const f = yield* setup
+    yield* Queue.offer(f.events, { _tag: "Booted", pid: 42 })
+    yield* Queue.offer(f.events, { _tag: "Health", health })
+    yield* f.service.awaitReady
+
+    const shuttingDown = yield* f.service.shutdown.pipe(Effect.forkScoped)
+    yield* TestClock.adjust("1 millis")
+    yield* Queue.offer(f.events, {
+      _tag: "Health",
+      health: Schema.decodeUnknownSync(MagnitudeHealthResponseSchema)({
+        ...health,
+        state: { _tag: "Stopping", reason: "administrative" },
+      }),
+    })
+    yield* TestClock.adjust("39 seconds")
+    expect(yield* Ref.get(f.stops)).toBe(0)
+    yield* TestClock.adjust("2 seconds")
+    yield* Fiber.join(shuttingDown)
+    expect((yield* f.service.state)._tag).toBe("Stopped")
+    expect(yield* Ref.get(f.stops)).toBe(1)
   })))
 
   it("removes Ready immediately on child loss and Quit prevents recovery", async () => run(Effect.gen(function* () {

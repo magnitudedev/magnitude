@@ -34,6 +34,10 @@ pub struct PreparedInput {
     /// [`PreparedChat::next_turn_boundary`]). Host-only sizing
     /// ([`InputBound::Declared`]) retains nothing and has none.
     pub cache_points: Vec<usize>,
+    /// The input row opening the latest user turn, when distinct or present
+    /// inside the prompt, so multi-step tool loops keep that pre-loop
+    /// fallback checkpoint spared.
+    pub user_branch: Option<usize>,
 }
 
 fn now() -> i64 {
@@ -66,30 +70,54 @@ pub fn prepare(
         crate::telemetry::span_relaxations(relaxations);
     }
     let tokens = chat.input().tokens.clone();
-    let (input, cache_points) = match bound {
+    let media_slots = chat.input().media_slots.clone();
+    let (input, cache_points, user_branch) = match bound {
         InputBound::Served => {
-            let input = host.prepare_input(tokens, &images).map_err(input_error)?;
-            let mut cache_points = [
-                chat.last_message_boundary(host.templates(), &request, &selection),
-                chat.next_turn_boundary(host.templates(), &request, &selection),
-            ]
-            .into_iter()
-            .flatten()
-            .map(|boundary| input.prompt_position_row(boundary))
-            .collect::<Vec<_>>();
+            let input = host
+                .prepare_input(tokens, media_slots, &images)
+                .map_err(input_error)?;
+            let map_boundary = |boundary: usize| -> Result<usize, ChatError> {
+                input.prompt_position_row(boundary).ok_or_else(|| {
+                    ChatError::Internal(format!(
+                        "message boundary {boundary} exceeds prepared source boundaries"
+                    ))
+                })
+            };
+            let last_is_user = request
+                .messages
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                == Some("user");
+            let last_boundary = chat.last_message_boundary(host.templates(), &request, &selection);
+            let user_boundary = if last_is_user {
+                last_boundary
+            } else {
+                chat.last_user_turn_boundary(host.templates(), &request, &selection)
+            };
+            let next_boundary = chat.next_turn_boundary(host.templates(), &request, &selection);
+            let user_branch = user_boundary.map(map_boundary).transpose()?;
+            let mut cache_points = [last_boundary, user_boundary, next_boundary]
+                .into_iter()
+                .flatten()
+                .map(map_boundary)
+                .collect::<Result<Vec<_>, _>>()?;
             cache_points.sort_unstable();
             cache_points.dedup();
-            (input, cache_points)
+            (input, cache_points, user_branch)
         }
         InputBound::Declared => (
-            host.prepare_count_input(tokens, &images).map_err(input_error)?,
+            host.prepare_count_input(tokens, media_slots, &images)
+                .map_err(input_error)?,
             Vec::new(),
+            None,
         ),
     };
     Ok(PreparedInput {
         chat,
         input,
         cache_points,
+        user_branch,
     })
 }
 
@@ -119,7 +147,7 @@ pub fn apply_template(host: &HostArtifacts, input: &ChatInput) -> Result<Applied
     let fingerprint = host.template_inspection().fingerprint.clone();
     let nonempty = |value: &str| (!value.is_empty()).then(|| value.to_owned());
     Ok(AppliedTemplate {
-        prompt: description.prompt.clone(),
+        prompt: prepared.chat.prompt().to_owned(),
         generation_prompt: description.generation_prefix.clone(),
         grammar: prepared
             .chat
@@ -164,25 +192,11 @@ pub struct ModelProperties {
 
 pub fn model_properties(host: &HostArtifacts) -> Result<ModelProperties, ChatError> {
     let inspection = host.template_inspection().clone();
-    let target = host.package().target();
-    let directory = target.directory();
-    let text = |key: &str| {
-        directory
-            .value(key)
-            .and_then(|value| value.string())
-            .map(str::to_owned)
-    };
-    let mut sources = target.sources();
-    let model_path = sources
-        .next()
-        .expect("a GGUF artifact has at least one shard")
-        .path()
-        .to_owned();
     Ok(ModelProperties {
-        model_path,
-        model_size_bytes: target.sources().map(|source| source.size()).sum(),
-        name: text("general.name"),
-        architecture: text("general.architecture"),
+        model_path: host.model_path().to_path_buf(),
+        model_size_bytes: host.model_size_bytes(),
+        name: host.model_name().map(str::to_owned),
+        architecture: host.model_architecture().map(str::to_owned),
         context_tokens: host.definition().decoder.context_limit,
         training_context_tokens: host.declared_context_limit(),
         vision: host.media_placeholder().is_some(),

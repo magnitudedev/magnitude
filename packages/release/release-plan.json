@@ -1,19 +1,19 @@
 {
   "format": 2,
   "baseline": {
-    "tag": "@magnitudedev/cli@0.2.16",
-    "sourceCommit": "647902ae6a577600abb1b0947ce938a452270946",
-    "cliVersion": "0.2.16",
+    "tag": "@magnitudedev/cli@0.3.29",
+    "sourceCommit": "c35c9379845cf78a8e6803353f0b670d116206e4",
+    "cliVersion": "0.3.29",
     "rpc": {
-      "version": 14,
-      "fingerprint": "f8c75582e420a524b5bf45edf5a16a351ac233cc4e48cd65865629f202824150"
+      "version": 27,
+      "fingerprint": "0e8dd0e721fdb089bac228dba51a2abe8bbf4502b8206c0d7f317a91766be3f0"
     }
   },
-  "cliVersion": "0.2.17",
-  "revision": 67,
+  "cliVersion": "0.3.30",
+  "revision": 101,
   "rpc": {
-    "version": 15,
-    "fingerprint": "f7ff4a61764aa3dce807609edd2ef4f2168f83fced8389e74777d7c227a352e0"
+    "version": 28,
+    "fingerprint": "2e4db301dd381282507ab29d8e310e2246f93fbc2ff85a980b2ed3fe9b5e2679"
   },
   "semanticBreaks": [],
   "plugins": []

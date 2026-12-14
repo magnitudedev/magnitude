@@ -54,10 +54,13 @@ export const makeUsageObservation = (options: {
       input = responses.value.input_tokens; cached = responses.value.input_tokens_details.cached_tokens; output = responses.value.output_tokens
       complete = true
     } else if (Option.isSome(anthropic)) {
-      // ICN's Messages input count includes cache reads. Its streaming start event
-      // does not yet report cache evidence; zero there is not a measured cache miss.
-      input = anthropic.value.input_tokens
-      if (!options.streaming) { cached = anthropic.value.cache_read_input_tokens; output = anthropic.value.output_tokens; complete = true }
+      // ICN's Messages usage reports the prompt as disjoint parts, so input_tokens leaves out
+      // cache reads and the prompt is the parts' sum. Its streaming start event does not yet
+      // report cache evidence; zero there is not a measured cache miss.
+      const parts = anthropic.value
+      input = parts.input_tokens + parts.cache_creation_input_tokens + parts.cache_read_input_tokens
+      if (eventType !== "message_start") cached = parts.cache_read_input_tokens
+      if (!options.streaming) { output = parts.output_tokens; complete = true }
     }
     if (eventType === "message_delta") {
       const tokens = count(object(frame.usage).output_tokens)

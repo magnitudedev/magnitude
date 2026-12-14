@@ -5,20 +5,46 @@ use super::{
     TemplateVariant, TokenId, TokenizerError,
 };
 use magnitude_artifacts::{
-    gguf::{Array, Element, Scalar, Value as GgufValue},
+    gguf::{Array, Element, Elements, Kind, Scalar, Strings, Value as GgufValue},
     TemplatePayload, TokenizerPayload, UnsupportedReason,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn strings(payload: &TokenizerPayload, key: &str) -> Result<Vec<String>, String> {
+/// The text array `key`, decoded from the container's payload.
+fn text<'a>(payload: &'a TokenizerPayload, key: &str) -> Result<&'a Strings, String> {
     match payload.value(key) {
-        Some(GgufValue::Array(Array::String(values))) => {
-            Ok(values.iter().map(str::to_owned).collect())
+        Some(GgufValue::Array(values)) => {
+            match values.elements().map_err(|error| error.to_string())? {
+                Elements::String(values) => Ok(values),
+                _ => Err(format!("{key} requires strings")),
+            }
         }
-        Some(GgufValue::Array(_)) => Err(format!("{key} requires strings")),
         _ => Err(format!("missing string array {key}")),
     }
 }
+
+/// The elements of an array, decoded from the container's payload.
+fn elements(value: &Array) -> Result<&Elements, TokenizerError> {
+    value
+        .elements()
+        .map_err(|error| TokenizerError::Invalid(error.to_string()))
+}
+
+fn strings(payload: &TokenizerPayload, key: &str) -> Result<Vec<String>, String> {
+    Ok(text(payload, key)?.iter().map(str::to_owned).collect())
+}
+
+/// GGUF special-token ID keys and the template special-token names they map to.
+/// GGUF spells the separator key `seperator_token_id`.
+const SPECIAL_TOKEN_KEYS: &[(&str, &str)] = &[
+    ("tokenizer.ggml.bos_token_id", "bos_token"),
+    ("tokenizer.ggml.eos_token_id", "eos_token"),
+    ("tokenizer.ggml.unknown_token_id", "unk_token"),
+    ("tokenizer.ggml.padding_token_id", "pad_token"),
+    ("tokenizer.ggml.seperator_token_id", "sep_token"),
+    ("tokenizer.ggml.cls_token_id", "cls_token"),
+    ("tokenizer.ggml.mask_token_id", "mask_token"),
+];
 
 /// Adapt literal package template sources and tokenizer special-token metadata
 /// into the generic rendering bundle.
@@ -37,31 +63,33 @@ pub fn gguf_templates(
             },
         );
     }
-    let pieces = match tokenizer.value("tokenizer.ggml.tokens") {
-        Some(GgufValue::Array(Array::String(pieces))) => pieces,
-        Some(GgufValue::Array(_)) => return Err("tokenizer.ggml.tokens requires strings".into()),
-        _ => return Err("missing string array tokenizer.ggml.tokens".into()),
+    // Only the pieces the special-token IDs name are read, in one pass.
+    let key = "tokenizer.ggml.tokens";
+    let pieces = match tokenizer.value(key) {
+        Some(GgufValue::Array(pieces)) if pieces.kind() == Kind::String => pieces,
+        Some(GgufValue::Array(_)) => return Err(format!("{key} requires strings")),
+        _ => return Err(format!("missing string array {key}")),
     };
-    let mut tokens = BTreeMap::new();
-    for (native, name) in [
-        ("bos", "bos_token"),
-        ("eos", "eos_token"),
-        ("unknown", "unk_token"),
-        ("padding", "pad_token"),
-        ("separator", "sep_token"),
-        ("cls", "cls_token"),
-        ("mask", "mask_token"),
-    ] {
-        if let Some(value) = tokenizer.value(&format!("tokenizer.ggml.{native}_token_id")) {
+    let mut requested = Vec::new();
+    for &(key, name) in SPECIAL_TOKEN_KEYS {
+        if let Some(value) = tokenizer.value(key) {
             let id = value
                 .unsigned()
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or("invalid special-token ID")?;
-            let piece = pieces
-                .get(id)
-                .ok_or("special-token ID outside vocabulary")?;
-            tokens.insert(name.into(), piece.to_owned());
+            requested.push((name, id));
         }
+    }
+    let ids: Vec<usize> = requested.iter().map(|&(_, id)| id).collect();
+    let resolved = pieces
+        .elements_at(&ids)
+        .map_err(|error| error.to_string())?;
+    let mut tokens = BTreeMap::new();
+    for ((name, _), element) in requested.into_iter().zip(resolved) {
+        let Element::String(piece) = element.ok_or("special-token ID outside vocabulary")? else {
+            unreachable!("a text array's elements are text")
+        };
+        tokens.insert(name.into(), piece.to_owned());
     }
     TemplateBundle::new(variants.into_values().collect(), "default".into(), tokens)
 }
@@ -106,20 +134,26 @@ impl Profile {
             sequence_start: SequenceStart::Declared { default: add_bos },
         };
         Ok(match (model, pre) {
-            ("gpt2", Some("qwen35")) => Self {
+            // Qwen 3.5 and Qwen 4 share the same pre-tokenizer regex and NFC
+            // normalization; Qwen 4 is tiktoken-encoded (`ignore_merges = true`).
+            ("gpt2", Some("qwen35" | "qwen4")) => Self {
                 normalization: Normalization::Nfc,
                 ..byte_level(
                     &[(
                         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                         Isolated,
                     )],
-                    false,
+                    pre == Some("qwen4"),
                     false,
                 )
             },
             // llama.cpp's Llama 3 pre-tokenizer: its pieces, merges ignored for
             // a piece in the vocabulary, the BOS by default.
             ("gpt2", Some("lfm2" | "llama-bpe")) => byte_level(&[(LLAMA3, Isolated)], true, true),
+            // GLM-4 and GLM-5 read Llama 3's pieces with merges ignored for a
+            // piece in the vocabulary and no BOS by default (cd959bae,
+            // `llama-vocab.cpp:414-417`, `:2609-2614`).
+            ("gpt2", Some("glm4" | "glm5")) => byte_level(&[(LLAMA3, Isolated)], true, false),
             // Digit groups of one to three first, then Llama 3 pieces over
             // whole digit runs.
             ("gpt2", Some("minicpm5")) => byte_level(
@@ -151,8 +185,8 @@ impl Profile {
                 false,
                 false,
             ),
-            // GPT-4o pieces: case-split letter runs with trailing contractions.
-            ("gpt2", Some("llama4")) => byte_level(
+            // GPT-4o / Inkling 2 pieces: case-split letter runs with trailing contractions.
+            ("gpt2", Some("llama4" | "inkling2" | "gpt-4o")) => byte_level(
                 &[(
                     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
                     Isolated,
@@ -181,6 +215,16 @@ impl Profile {
                 ignore_merges: false,
                 sequence_start: SequenceStart::Always,
             },
+            // Ergo SentencePiece-style BPE: spaces become U+2581, byte fallback,
+            // merges run over the whole normalized text, and BOS follows
+            // tokenizer.ggml.add_bos_token (false by default).
+            ("ergo", None) => Self {
+                normalization: Normalization::Metaspace,
+                splits: &[],
+                encoding: PieceEncoding::MetaspaceByteFallback,
+                ignore_merges: false,
+                sequence_start: SequenceStart::Declared { default: false },
+            },
             _ => {
                 return Err(UnsupportedReason::Tokenizer {
                     model: model.into(),
@@ -191,8 +235,9 @@ impl Profile {
     }
 }
 
-/// Tokenizer metadata the adaptation interprets. Any other key could change
-/// encoding semantics, so it is rejected.
+/// Tokenizer metadata the adaptation interprets (in addition to
+/// [`SPECIAL_TOKEN_KEYS`]). Any other key could change encoding semantics, so
+/// it is rejected.
 const INTERPRETED_KEYS: &[&str] = &[
     "tokenizer.ggml.model",
     "tokenizer.ggml.pre",
@@ -201,16 +246,9 @@ const INTERPRETED_KEYS: &[&str] = &[
     "tokenizer.ggml.merges",
     // Piece scores rank SentencePiece unigram merges; BPE ranks by merges.
     "tokenizer.ggml.scores",
-    "tokenizer.ggml.bos_token_id",
-    "tokenizer.ggml.eos_token_id",
     "tokenizer.ggml.eos_token_ids",
     "tokenizer.ggml.eot_token_id",
     "tokenizer.ggml.eom_token_id",
-    "tokenizer.ggml.unknown_token_id",
-    "tokenizer.ggml.padding_token_id",
-    "tokenizer.ggml.seperator_token_id",
-    "tokenizer.ggml.cls_token_id",
-    "tokenizer.ggml.mask_token_id",
     "tokenizer.ggml.add_bos_token",
     "tokenizer.ggml.add_eos_token",
     // Separators join sequence pairs for ranking; generation encodes one
@@ -221,7 +259,15 @@ const INTERPRETED_KEYS: &[&str] = &[
     // spaces before punctuation.
     "tokenizer.ggml.clean_spaces",
     "tokenizer.ggml.suppress_tokens",
+    // Whether text is NFC-normalized: it must agree with the profile's
+    // normalization, which the profile alone decides.
+    "tokenizer.ggml.normalizer.nfc",
 ];
+
+fn is_interpreted_key(key: &str) -> bool {
+    INTERPRETED_KEYS.contains(&key)
+        || SPECIAL_TOKEN_KEYS.iter().any(|&(special, _)| special == key)
+}
 
 /// Pieces that end a turn by the GGUF convention (llama.cpp 18443257a30c,
 /// `llama-vocab.cpp` end-of-generation detection), besides the declared EOS,
@@ -310,7 +356,7 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     let mut unsupported = payload
         .metadata
         .iter()
-        .filter(|entry| !INTERPRETED_KEYS.contains(&entry.name.as_str()))
+        .filter(|entry| !is_interpreted_key(entry.name.as_str()))
         .map(|entry| UnsupportedReason::UnrecognizedMetadata {
             key: entry.name.clone(),
         })
@@ -333,6 +379,14 @@ fn tokenizer_header(payload: &TokenizerPayload) -> Result<(Profile, usize), Toke
     ] {
         if flag(payload, key)? == Some(true) {
             unsupported.push(UnsupportedReason::UnrecognizedMetadata { key: key.into() });
+        }
+    }
+    let declared_nfc = flag(payload, "tokenizer.ggml.normalizer.nfc")?;
+    if let (Ok(profile), Some(nfc)) = (&profile, declared_nfc) {
+        if nfc != (profile.normalization == Normalization::Nfc) {
+            unsupported.push(UnsupportedReason::UnrecognizedMetadata {
+                key: "tokenizer.ggml.normalizer.nfc".into(),
+            });
         }
     }
     let profile = match profile {
@@ -371,7 +425,7 @@ fn additional_eos(payload: &TokenizerPayload, vocabulary: usize) -> Result<Vec<T
     let key = "tokenizer.ggml.eos_token_ids";
     match payload.value(key) {
         None => Ok(Vec::new()),
-        Some(GgufValue::Array(values)) => values.iter().map(|value| {
+        Some(GgufValue::Array(values)) => elements(values)?.iter().map(|value| {
             match value {
                 Element::Unsigned(n) => u32::try_from(n).ok(),
                 Element::Signed(n) => u32::try_from(n).ok(),
@@ -392,7 +446,7 @@ pub fn gguf_byte_bpe(
     let (profile, _) = tokenizer_header(payload)?;
     let pieces = strings(payload, "tokenizer.ggml.tokens")?;
     let kinds = match payload.value("tokenizer.ggml.token_type") {
-        Some(GgufValue::Array(values)) => values
+        Some(GgufValue::Array(values)) => elements(values)?
             .iter()
             .map(|v| {
                 let kind = match v {
@@ -461,7 +515,7 @@ pub fn gguf_byte_bpe(
     };
     let suppressed_tokens = match payload.value("tokenizer.ggml.suppress_tokens") {
         None => BTreeSet::new(),
-        Some(GgufValue::Array(values)) => values
+        Some(GgufValue::Array(values)) => elements(values)?
             .iter()
             .map(|value| {
                 match value {
@@ -512,8 +566,177 @@ mod eos_tests {
         for values in [Array::from(vec![1_u64, 3]), Array::from(vec![1_i64, 3])] {
             assert_eq!(additional_eos(&payload(GgufValue::Array(values)), 4).unwrap(), vec![TokenId(1), TokenId(3)]);
         }
-        for values in [Array::from(vec![-1_i64]), Array::from(vec![4_u64]), Array::String(["1"].into_iter().collect())] {
+        for values in [
+            Array::from(vec![-1_i64]),
+            Array::from(vec![4_u64]),
+            Array::from(["1"].into_iter().collect::<Strings>()),
+        ] {
             assert!(additional_eos(&payload(GgufValue::Array(values)), 4).is_err());
         }
+    }
+
+    #[test]
+    fn tokens_read_from_a_header_decode_from_its_span_to_the_strings_written() {
+        use magnitude_artifacts::gguf::{
+            read_header, StoredHeader, StoredMetadata, StoredType, ValueType,
+        };
+        let pieces = ["<s>", "", "héllo", " world", "\u{1F600}"];
+        let built = Array::from(pieces.into_iter().collect::<Strings>());
+        let header = StoredHeader::new(
+            3,
+            vec![StoredMetadata {
+                metadata: Metadata {
+                    name: "tokenizer.ggml.tokens".into(),
+                    value: GgufValue::Array(built.clone()),
+                },
+                stored: StoredType::Array(ValueType::String),
+            }],
+            [],
+        )
+        .unwrap();
+        let read =
+            TokenizerPayload::from_directory(&read_header(header.encode().unwrap()).unwrap());
+        let built = TokenizerPayload {
+            metadata: vec![Metadata {
+                name: "tokenizer.ggml.tokens".into(),
+                value: GgufValue::Array(built),
+            }],
+        };
+        let decoded = strings(&read, "tokenizer.ggml.tokens").unwrap();
+        assert_eq!(decoded, pieces);
+        assert_eq!(decoded, strings(&built, "tokenizer.ggml.tokens").unwrap());
+        assert_eq!(read, built);
+    }
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::*;
+    use magnitude_artifacts::gguf::Metadata;
+
+    /// A one-piece BPE tokenizer with pre-tokenizer `pre`, and the NFC
+    /// declaration `nfc` when it has one.
+    fn payload(pre: &str, nfc: Option<bool>) -> TokenizerPayload {
+        let text = |value: &str| GgufValue::Scalar(Scalar::String(value.into()));
+        let strings = |values: &[&str]| GgufValue::Array(Array::from(values.iter().copied().collect::<Strings>()));
+        let mut metadata = vec![
+            Metadata { name: "tokenizer.ggml.model".into(), value: text("gpt2") },
+            Metadata { name: "tokenizer.ggml.pre".into(), value: text(pre) },
+            Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&["a"]) },
+            Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(vec![1_u64])) },
+            Metadata { name: "tokenizer.ggml.merges".into(), value: strings(&[]) },
+            Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(0)) },
+        ];
+        if let Some(nfc) = nfc {
+            metadata.push(Metadata { name: "tokenizer.ggml.normalizer.nfc".into(), value: GgufValue::Scalar(Scalar::Bool(nfc)) });
+        }
+        TokenizerPayload { metadata }
+    }
+
+    /// The NFC declaration is read when it agrees with the profile's
+    /// normalization, and refused, naming it, when it does not.
+    #[test]
+    fn an_nfc_declaration_must_agree_with_the_profile() {
+        for (pre, nfc) in [
+            ("qwen35", None),
+            ("qwen35", Some(true)),
+            ("qwen4", None),
+            ("qwen4", Some(true)),
+            ("llama-bpe", Some(false)),
+        ] {
+            assert_eq!(gguf_tokenizer_vocabulary(&payload(pre, nfc)).unwrap(), 1, "{pre} {nfc:?}");
+        }
+        for (pre, nfc) in [("qwen35", false), ("qwen4", false), ("llama-bpe", true)] {
+            match gguf_tokenizer_vocabulary(&payload(pre, Some(nfc))) {
+                Err(TokenizerError::Unsupported(reasons)) => assert_eq!(
+                    reasons,
+                    [UnsupportedReason::UnrecognizedMetadata { key: "tokenizer.ggml.normalizer.nfc".into() }],
+                    "{pre} {nfc}"
+                ),
+                other => panic!("{pre} {nfc}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_profile_ignores_merges_and_uses_nfc() {
+        let qwen35 = gguf_byte_bpe(&payload("qwen35", None), "qwen35".into()).unwrap();
+        let qwen4 = gguf_byte_bpe(&payload("qwen4", None), "qwen4".into()).unwrap();
+        assert!(!qwen35.ignore_merges);
+        assert!(qwen4.ignore_merges);
+        assert_eq!(qwen4.normalization, Normalization::Nfc);
+        assert_eq!(qwen4.splits, qwen35.splits);
+    }
+
+    #[test]
+    fn gguf_seperator_token_id_resolves_to_sep_token() {
+        use crate::{ChatRequest, TemplateSelection};
+        use magnitude_artifacts::TemplateSource;
+
+        let text = |value: &str| GgufValue::Scalar(Scalar::String(value.into()));
+        let strings = |values: &[&str]| {
+            GgufValue::Array(Array::from(values.iter().copied().collect::<Strings>()))
+        };
+        let tokenizer = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("gpt2") },
+                Metadata { name: "tokenizer.ggml.pre".into(), value: text("llama-bpe") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&["<eos>", "<sep>"]) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(vec![3_u64, 3])) },
+                Metadata { name: "tokenizer.ggml.merges".into(), value: strings(&[]) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(0)) },
+                Metadata { name: "tokenizer.ggml.seperator_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(1)) },
+            ],
+        };
+        assert_eq!(gguf_tokenizer_vocabulary(&tokenizer).unwrap(), 2);
+
+        let templates = TemplatePayload {
+            sources: vec![TemplateSource {
+                name: "default".into(),
+                source: "{{ sep_token }}".into(),
+                provenance: "test".into(),
+            }],
+        };
+        let bundle = gguf_templates(&templates, &tokenizer).unwrap();
+        assert_eq!(bundle.special_token("sep_token"), Some("<sep>"));
+    }
+
+    #[test]
+    fn ergo_profile_uses_metaspace_byte_fallback_and_declared_bos_default_false() {
+        let text = |value: &str| GgufValue::Scalar(Scalar::String(value.into()));
+        let strings = |values: &[&str]| {
+            GgufValue::Array(Array::from(values.iter().copied().collect::<Strings>()))
+        };
+        let mut tokens: Vec<String> = vec![
+            "<pad>".into(),
+            "<eos>".into(),
+            "<bos>".into(),
+            "<ctrl100>".into(),
+            "\u{2581}hello".into(),
+        ];
+        let mut types: Vec<u64> = vec![3, 3, 3, 3, 1];
+        for byte in 0u8..=255 {
+            tokens.push(format!("<0x{byte:02X}>"));
+            types.push(6);
+        }
+        let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let payload = TokenizerPayload {
+            metadata: vec![
+                Metadata { name: "tokenizer.ggml.model".into(), value: text("ergo") },
+                Metadata { name: "tokenizer.ggml.tokens".into(), value: strings(&token_refs) },
+                Metadata { name: "tokenizer.ggml.token_type".into(), value: GgufValue::Array(Array::from(types)) },
+                Metadata { name: "tokenizer.ggml.merges".into(), value: strings(&[]) },
+                Metadata { name: "tokenizer.ggml.bos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(2)) },
+                Metadata { name: "tokenizer.ggml.eos_token_id".into(), value: GgufValue::Scalar(Scalar::Unsigned(3)) },
+            ],
+        };
+        let config = gguf_byte_bpe(&payload, "ergo-test".into()).unwrap();
+        assert_eq!(config.normalization, Normalization::Metaspace);
+        assert_eq!(config.encoding, PieceEncoding::MetaspaceByteFallback);
+        assert!(config.splits.is_empty());
+        assert!(!config.ignore_merges);
+        assert_eq!(config.implicit_bos, None);
+        assert!(config.stop_tokens.contains(&TokenId(1))); // <eos>
+        assert!(config.stop_tokens.contains(&TokenId(3))); // <ctrl100>
     }
 }

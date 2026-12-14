@@ -10,6 +10,13 @@ describe("model references", () => {
     expect(parse("unsloth/Qwen3.6-GGUF")).toEqual(Either.right({
       _tag: "HuggingFace", repository: "unsloth/Qwen3.6-GGUF", revision: "main", file: Option.none(), quant: Option.none(),
     }))
+    expect(parse("unsloth/Qwen3.6-GGUF@abc123")).toEqual(Either.right({
+      _tag: "HuggingFace", repository: "unsloth/Qwen3.6-GGUF", revision: "abc123", file: Option.none(), quant: Option.none(),
+    }))
+    expect(parse("unsloth/Qwen3.6-GGUF@abc123:Q4_K_M")).toEqual(Either.right({
+      _tag: "HuggingFace", repository: "unsloth/Qwen3.6-GGUF", revision: "abc123", file: Option.none(), quant: Option.some("Q4_K_M"),
+    }))
+    expect(Either.isLeft(parse("unsloth/Qwen3.6-GGUF@"))).toBe(true)
     expect(parse("unsloth/Qwen3.6-GGUF:Q4_K_M")).toMatchObject(Either.right({ quant: Option.some("Q4_K_M") }))
     expect(parse("z-lab/drafters/sub/dflash.gguf")).toMatchObject(Either.right({ file: Option.some("sub/dflash.gguf") }))
   })
@@ -51,5 +58,9 @@ describe("model references", () => {
     expect(repositoryDisplayName("HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive"))
       .toBe("Qwen3.6 35B A3B Uncensored HauhauCS Aggressive")
     expect(repositoryDisplayName("unsloth/Qwen3.6-35B-A3B-MTP-GGUF")).toBe("Qwen3.6 35B A3B MTP")
+    expect(repositoryDisplayName("mradermacher/Qwen3.5-4B-Heretic-i1-GGUF")).toBe("Qwen3.5 4B Heretic")
+    expect(repositoryDisplayName("bartowski/Qwen_Qwen3.6-35B-A3B-GGUF", "Qwen/Qwen3.6-35B-A3B")).toBe("Qwen3.6 35B A3B")
+    expect(repositoryDisplayName("bartowski/allura-org_Qwen3.6-35B-A3B-Anko-GGUF", "allura-org/Qwen3.6-35B-A3B-Anko")).toBe("Qwen3.6 35B A3B Anko")
+    expect(repositoryDisplayName("bartowski/Qwen_Qwen3.6-35B-A3B-GGUF")).toBe("Qwen Qwen3.6 35B A3B")
   })
 })

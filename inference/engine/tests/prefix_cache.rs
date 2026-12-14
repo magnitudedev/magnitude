@@ -17,7 +17,7 @@ use magnitude_engine::{
     options::{ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection},
 };
 use magnitude_executor::{
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     Demand, ExecutionPath, ExecutorDomain, Operation, Outcome, PhysicalDecision, RequestId,
     ReservedResources, StateBindings, TokenId, WorkKind,
 };
@@ -30,7 +30,7 @@ use magnitude_scheduler::{
     prefix_cache::{PrefixCacheCapacity, PrefixRetention, MIN_PREFIX_HIT},
     ServiceLimits,
 };
-use magnitude_state::{KvCodec, ShrinkPolicy};
+use magnitude_state::KvCodec;
 use owner_host::Host;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -45,15 +45,15 @@ fn resolved(projector: bool) -> ResolvedEngineConfiguration {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")))
     };
     EngineConfiguration {
-        package: PackageOptions {
-            target: variable("MAGNITUDE_TEST_GGUF"),
-            projector: if projector {
+        package: PackageOptions::single(
+            variable("MAGNITUDE_TEST_GGUF"),
+            if projector {
                 ProjectorSelection::Explicit(variable("MAGNITUDE_TEST_MMPROJ"))
             } else {
                 ProjectorSelection::Disabled
             },
-            draft: None,
-        },
+            None,
+        ),
         model: ModelPolicy {
             draft_policy: None,
             method: ModelMethod::Plain,
@@ -63,13 +63,14 @@ fn resolved(projector: bool) -> ResolvedEngineConfiguration {
             exported_logits_rows: 512,
             numerical_profile: None,
             weight_bound: None,
+            record_routes: false,
         },
         context_tokens: Some(CONTEXT),
         service: limits(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
         kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap()
@@ -77,7 +78,7 @@ fn resolved(projector: bool) -> ResolvedEngineConfiguration {
 
 fn limits() -> ServiceLimits {
     ServiceLimits {
-        prefill_tokens: 512,
+        prefill: magnitude_scheduler::PrefillAllowance::Explicit(512),
         decode_tokens: 32,
         decode_share: 0.5,
         locality_seconds: 1.0,
@@ -92,7 +93,7 @@ fn owner() -> (Host, usize, std::sync::Arc<ByteBpeTokenizer>) {
     let vocabulary = resolved.manifest.definition.decoder.vocabulary as usize;
     let tokenizer = resolved.host.shared_tokenizer();
     let (domain, bindings, _) =
-        build_native_domain(&resolved.manifest, resolved.host.shared_package()).unwrap();
+        build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())).unwrap();
     let host = Host::new(|wakes| {
         Owner::with_prefix_cache_capacity(
             domain,
@@ -197,19 +198,38 @@ fn run_with_cache_points(
     requests: &[(Vec<TokenId>, Vec<usize>)],
     max_tokens: usize,
 ) -> Vec<Turn> {
+    let requests = requests
+        .iter()
+        .map(|(prompt, cache_points)| {
+            let retention = PrefixRetention::Retain {
+                cache_points: cache_points.clone(),
+                user_branch: None,
+                partition: None,
+            };
+            (prompt.clone(), retention)
+        })
+        .collect::<Vec<_>>();
+    run_retained(host, vocabulary, &requests, max_tokens)
+}
+
+/// [`run`] with each prompt's own prefix retention.
+fn run_retained(
+    host: &mut Host,
+    vocabulary: usize,
+    requests: &[(Vec<TokenId>, PrefixRetention)],
+    max_tokens: usize,
+) -> Vec<Turn> {
     let prompts = requests
         .iter()
         .map(|(prompt, _)| prompt.clone())
         .collect::<Vec<_>>();
     let mut streams = requests
         .iter()
-        .map(|(prompt, cache_points)| {
+        .map(|(prompt, retention)| {
             host.admit(
                 greedy(prompt, vocabulary, max_tokens),
                 text_input(prompt),
-                PrefixRetention::Retain {
-                    cache_points: cache_points.clone(),
-                },
+                retention.clone(),
                 max_tokens,
             )
             .unwrap()
@@ -241,11 +261,58 @@ fn path(turn: &Turn) -> Vec<TokenId> {
     turn.prompt.iter().chain(&turn.output).copied().collect()
 }
 
+/// A request the host abandons keeps what it computed: the same prompt sent
+/// again resumes at least where the abandoned one stopped (a prompt group's
+/// chain under way runs on, so it keeps that group whole), and a stopped
+/// reply resumes where it stopped.
+#[test]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
+fn an_abandoned_request_resumes_where_it_stopped() {
+    let (mut host, vocabulary, tokenizer) = owner();
+    let prompt = (7..10).flat_map(|seed| text(&tokenizer, seed * 10, 600)).collect::<Vec<_>>();
+    let mut stream = host
+        .admit(greedy(&prompt, vocabulary, 12), text_input(&prompt), PrefixRetention::Retain { cache_points: Vec::new(), user_branch: None, partition: None }, 12)
+        .unwrap();
+    let id = stream.id;
+    host.step_until(&mut [&mut stream], Duration::from_secs(300), |host, _| {
+        host.snapshot(id).is_some_and(|snapshot| snapshot.resident_position >= 512)
+    });
+    let stopped = host.snapshot(id).unwrap().resident_position;
+    assert!(stopped < prompt.len() - 1, "stopped mid-prompt");
+    host.owner_mut().cancel(id);
+    host.release(stream, Duration::from_secs(300));
+    let [resumed] = run(&mut host, vocabulary, &[prompt.clone()], 12).try_into().ok().unwrap();
+    eprintln!("stopped at {stopped} of {}; resumed with {} cached", prompt.len(), resumed.cached);
+    assert!(
+        (stopped..prompt.len()).contains(&resumed.cached),
+        "the prompt resumes where the abandoned request stopped or beyond"
+    );
+
+    let longer = text(&tokenizer, 8, 400);
+    let mut stream = host
+        .admit(greedy(&longer, vocabulary, 200), text_input(&longer), PrefixRetention::Retain { cache_points: Vec::new(), user_branch: None, partition: None }, 200)
+        .unwrap();
+    let id = stream.id;
+    host.step_until(&mut [&mut stream], Duration::from_secs(300), |_, streams| streams[0].output.len() >= 40);
+    let reached = host.snapshot(id).unwrap().resident_position;
+    host.owner_mut().cancel(id);
+    let mut seen = stream.output.clone();
+    host.release(stream, Duration::from_secs(300));
+    assert!(longer.len() + seen.len() >= reached, "the reply up to its state was seen");
+    seen.truncate(reached - longer.len());
+    let mut again = longer.clone();
+    again.extend(&seen);
+    again.extend(text(&tokenizer, 9, 20));
+    let [continued] = run(&mut host, vocabulary, &[again], 4).try_into().ok().unwrap();
+    eprintln!("stopped mid-reply at {reached}; the next request resumed with {} cached", continued.cached);
+    assert_eq!(continued.cached, reached, "the reply seen so far stays cached");
+}
+
 /// Every turn of a conversation extends the previous prompt and reply, as a
 /// chat template that re-renders prior replies exactly produces. Each turn
 /// resumes at the end of the previous reply.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn conversation_turns_resume_at_the_previous_reply() {
     let (mut host, vocabulary, tokenizer) = owner();
     let mut prompt = text(&tokenizer, 1, 200);
@@ -265,7 +332,6 @@ fn conversation_turns_resume_at_the_previous_reply() {
         prompt = path(&done);
         prompt.extend(text(&tokenizer, 100 + turn, 40));
     }
-    assert_eq!(host.owner().reconcile_memory_charge().unwrap().unattributed, 0);
 }
 
 /// The prefixes a growing conversation leaves cached never take the state
@@ -274,13 +340,13 @@ fn conversation_turns_resume_at_the_previous_reply() {
 /// the previous reply. A recurrent model pins one bank per cached prefix, so
 /// without the bound each turn would hold two more.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn a_growing_conversation_stays_within_the_charged_workload_state() {
     let resolved = resolved(false);
     let vocabulary = resolved.manifest.definition.decoder.vocabulary as usize;
     let tokenizer = resolved.host.shared_tokenizer();
     let (domain, bindings, plan) =
-        build_native_domain(&resolved.manifest, resolved.host.shared_package()).unwrap();
+        build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())).unwrap();
     let workload = plan.capacity().workload_state_bytes;
     let mut host = Host::new(|wakes| Owner::with_resource_plan(domain, bindings, limits(), &plan, wakes));
     let mut prompt = text(&tokenizer, 1, 300);
@@ -293,9 +359,7 @@ fn a_growing_conversation_stays_within_the_charged_workload_state() {
         if let Some(end) = previous {
             assert_eq!(done.cached, end, "turn {turn} resumes at the last reply");
         }
-        let charge = host.owner().reconcile_memory_charge().unwrap();
-        let occupied = charge.target_state.occupied()
-            + charge.head_state.map_or(0, |head| head.occupied());
+        let occupied = host.owner().state_bytes().occupied();
         eprintln!(
             "turn {turn}: prompt={} cached={} prefixes={} occupied={occupied} workload={workload}",
             done.prompt.len(),
@@ -303,7 +367,6 @@ fn a_growing_conversation_stays_within_the_charged_workload_state() {
             host.owner().cached_prefixes(),
         );
         assert!(occupied <= workload, "turn {turn} occupies {occupied} of {workload}");
-        assert_eq!(charge.unattributed, 0);
         previous = Some(done.prompt.len() + done.output.len());
         prompt = path(&done);
         prompt.extend(text(&tokenizer, 100 + turn, 300));
@@ -319,22 +382,20 @@ fn a_growing_conversation_stays_within_the_charged_workload_state() {
 /// retained prefixes stood stay committed after its own caching releases
 /// them.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn distinct_conversations_commit_no_state_beyond_the_charged_workload() {
     let resolved = resolved(false);
     let vocabulary = resolved.manifest.definition.decoder.vocabulary as usize;
     let tokenizer = resolved.host.shared_tokenizer();
     let (domain, bindings, plan) =
-        build_native_domain(&resolved.manifest, resolved.host.shared_package()).unwrap();
+        build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())).unwrap();
     let workload = plan.capacity().workload_state_bytes;
     let mut host = Host::new(|wakes| Owner::with_resource_plan(domain, bindings, limits(), &plan, wakes));
     let mut released = false;
     for conversation in 0..24 {
         let prompt = text(&tokenizer, 200 + conversation, 600);
         run(&mut host, vocabulary, &[prompt], 12);
-        let charge = host.owner().reconcile_memory_charge().unwrap();
-        let committed =
-            charge.target_state.total() + charge.head_state.map_or(0, |head| head.total());
+        let committed = host.owner().state_bytes().committed();
         let prefixes = host.owner().cached_prefixes();
         released |= prefixes < 2 * (conversation as usize + 1);
         eprintln!("conversation {conversation}: prefixes={prefixes} committed={committed} workload={workload}");
@@ -342,7 +403,6 @@ fn distinct_conversations_commit_no_state_beyond_the_charged_workload() {
             committed <= workload,
             "conversation {conversation} commits {committed} of {workload}"
         );
-        assert_eq!(charge.unattributed, 0);
     }
     assert!(released, "the conversations filled the workload state");
 }
@@ -351,7 +411,7 @@ fn distinct_conversations_commit_no_state_beyond_the_charged_workload() {
 /// diverges inside it; the next turn resumes one row before the previous
 /// prompt's end.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn a_rewritten_reply_resumes_at_the_previous_prompt() {
     let (mut host, vocabulary, tokenizer) = owner();
     let first = text(&tokenizer, 2, 200);
@@ -376,7 +436,7 @@ fn a_rewritten_reply_resumes_at_the_previous_prompt() {
 /// shorter than the minimum branch gain, yet each resumes where the previous
 /// turn left its prompt, rather than all at the first turn's last message.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn short_rewritten_turns_resume_where_the_previous_turn_left_its_prompt() {
     let (mut host, vocabulary, tokenizer) = owner();
     let suffix = tokenizer
@@ -412,7 +472,6 @@ fn short_rewritten_turns_resume_where_the_previous_turn_left_its_prompt() {
         assert_ne!(reply[0], suffix[0]);
         history.extend(reply);
     }
-    assert_eq!(host.owner().reconcile_memory_charge().unwrap().unattributed, 0);
 }
 
 /// A long system prompt, then a last message that changes on every request,
@@ -421,7 +480,7 @@ fn short_rewritten_turns_resume_where_the_previous_turn_left_its_prompt() {
 /// resumes at that start, however its message begins: the second message
 /// shares a leading phrase with the first, the third starts differently.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn a_changed_last_message_resumes_at_its_declared_start() {
     let (mut host, vocabulary, tokenizer) = owner();
     let system = text(&tokenizer, 20, 1000);
@@ -454,14 +513,13 @@ fn a_changed_last_message_resumes_at_its_declared_start() {
         cached.push(done.cached);
     }
     assert_eq!(cached, [0, system.len(), system.len()]);
-    assert_eq!(host.owner().reconcile_memory_charge().unwrap().unattributed, 0);
 }
 
 /// Without a declared cache point, a changed last message diverges below
 /// every retained state: the request recomputes its prompt and retains a
 /// state at the divergence, where the next request diverging there resumes.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn an_undeclared_divergence_is_retained_by_the_request_that_finds_it() {
     let (mut host, vocabulary, tokenizer) = owner();
     let system = text(&tokenizer, 30, 1000);
@@ -480,6 +538,75 @@ fn an_undeclared_divergence_is_retained_by_the_request_that_finds_it() {
     });
     assert_eq!(turns[..2], [0, 0]);
     assert!(turns[2] >= system.len());
+}
+
+/// Different partitions (`cache_salt`) never resume from each other's cached
+/// prompts, in turn or at once; within a partition, both still resume, and
+/// unpartitioned requests still share. That a request never waits on another
+/// partition's prefill is the owner's `AwaitingPrefix` test's to show.
+#[test]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
+fn partitions_never_resume_from_each_other() {
+    let (mut host, vocabulary, tokenizer) = owner();
+    let in_partition = |partition: Option<&str>| PrefixRetention::Retain {
+        cache_points: Vec::new(),
+        user_branch: None,
+        partition: partition.map(str::to_owned),
+    };
+    let cached = |host: &mut Host, requests: &[(&Vec<TokenId>, Option<&str>)]| {
+        let requests = requests
+            .iter()
+            .map(|(prompt, partition)| ((*prompt).clone(), in_partition(*partition)))
+            .collect::<Vec<_>>();
+        run_retained(host, vocabulary, &requests, 8)
+            .into_iter()
+            .map(|turn| turn.cached)
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (Some("salt-a"), Some("salt-b"));
+
+    // Cached: the same prompt in turn.
+    let prompt = text(&tokenizer, 50, 1000);
+    assert_eq!(cached(&mut host, &[(&prompt, a)]), [0]);
+    assert_eq!(
+        cached(&mut host, &[(&prompt, b)]),
+        [0],
+        "b resumes from none of a's"
+    );
+    assert_eq!(
+        cached(&mut host, &[(&prompt, None)]),
+        [0],
+        "nor does an unpartitioned request"
+    );
+    let again = cached(&mut host, &[(&prompt, a)]);
+    assert!(
+        again[0] >= MIN_PREFIX_HIT,
+        "a resumes from its own: {again:?}"
+    );
+    let again = cached(&mut host, &[(&prompt, None)]);
+    assert!(
+        again[0] >= MIN_PREFIX_HIT,
+        "unpartitioned requests share: {again:?}"
+    );
+
+    // Concurrent: a branch point must be strictly inside both prompts.
+    let branch_at = 1000;
+    let branching_prompts = |seed| {
+        let prefix = text(&tokenizer, seed, branch_at);
+        [TokenId(1), TokenId(2)].map(|tail| {
+            let mut prompt = prefix.clone();
+            prompt.push(tail);
+            prompt
+        })
+    };
+    let [left, right] = branching_prompts(70);
+    let isolated = cached(&mut host, &[(&left, a), (&right, b)]);
+    eprintln!("concurrent across partitions: {isolated:?}");
+    assert_eq!(isolated, [0, 0]);
+    let [left, right] = branching_prompts(80);
+    let shared = cached(&mut host, &[(&left, a), (&right, a)]);
+    eprintln!("concurrent within a partition: {shared:?}");
+    assert_eq!(shared, [0, branch_at], "the second waits on the first");
 }
 
 /// A tiny deterministic generator, so a failing sequence reproduces.
@@ -501,7 +628,7 @@ impl Lcg {
 /// an earlier finished request, or one row before an earlier prompt's end,
 /// whichever ends deepest within its prompt.
 #[test]
-#[ignore = "requires a Metal or CUDA device and MAGNITUDE_TEST_GGUF"]
+#[ignore = "requires a device and MAGNITUDE_TEST_GGUF"]
 fn arbitrary_request_sequences_resume_from_their_deepest_cached_prefix() {
     let (mut host, vocabulary, tokenizer) = owner();
     let seed = std::env::var("PREFIX_CACHE_SEED")
@@ -556,7 +683,6 @@ fn arbitrary_request_sequences_resume_from_their_deepest_cached_prefix() {
             assert!(turn.cached < turn.prompt.len());
         }
         finished.extend(turns);
-        assert_eq!(host.owner().reconcile_memory_charge().unwrap().unattributed, 0);
     }
 }
 
@@ -581,7 +707,7 @@ fn encode(
         let (pending, next) = domain.finish_vision(flight).unwrap();
         bindings = next;
         domain
-            .reconcile(pending, PhysicalDecision { accepted_rows: 0 })
+            .reconcile(pending, PhysicalDecision::rows(0))
             .unwrap();
     }
     bindings
@@ -606,6 +732,8 @@ fn forward(
         select: Vec::new(),
         committed: rows,
         prime: None,
+        front: Vec::new(),
+        chain: None,
     };
     let operations = [operation];
     let ReservedResources::Target(reservation) = domain
@@ -621,14 +749,14 @@ fn forward(
     let (pending, bindings) = domain.finish_target(flight).unwrap();
     let mut logits = Vec::new();
     for pending in pending {
-        let Outcome::Forward { rows: results } = pending.outcome().clone() else {
+        let Outcome::Forward { rows: results, .. } = pending.outcome().clone() else {
             panic!("a forward returns forward rows")
         };
         for row in results.iter().filter_map(|row| row.logits.as_ref()) {
             logits = row.read_to_host().unwrap();
         }
         domain
-            .reconcile(pending, PhysicalDecision { accepted_rows: rows })
+            .reconcile(pending, PhysicalDecision::rows(rows))
             .unwrap();
     }
     assert!(!logits.is_empty());
@@ -656,14 +784,13 @@ fn image_prompt(host: &HostArtifacts) -> PreparedModelInput {
         .unwrap()
         .into(),
     };
-    let tokens = host
+    let prompt = format!("Look at this picture:{placeholder}Now describe what you see in it, carefully.");
+    let (encoded, media_slots) = host
         .tokenizer()
-        .encode(
-            &format!("Look at this picture:{placeholder}Now describe what you see in it, carefully."),
-            SpecialTokens::Recognize,
-        )
+        .encode_sequence_with_media(&prompt, placeholder, placeholder)
         .unwrap();
-    host.prepare_input(tokens, &[image]).unwrap()
+    host.prepare_input(encoded.tokens, media_slots, &[image])
+        .unwrap()
 }
 
 /// Vision holds no activation or output until an image arrives: an image
@@ -675,15 +802,15 @@ fn vision_claims_its_slots_on_an_image_and_releases_them_at_idle() {
     let resolved = resolved(true);
     let input = image_prompt(&resolved.host);
     let (mut domain, mut bindings, _) =
-        build_native_domain(&resolved.manifest, resolved.host.shared_package()).unwrap();
+        build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())).unwrap();
     let charged = |domain: &ExecutorDomain| {
         let device = domain.resources().device();
-        device.device_ledger().charged
+        device.allocated()
     };
     let mut cycles = Vec::new();
     for request in [RequestId(1), RequestId(2)] {
         domain.install_input(request, input.clone()).unwrap();
-        let encodes = domain.open_state(&mut bindings, request, None).unwrap();
+        let encodes = domain.open_served(&mut bindings, request, None).unwrap();
         assert_eq!(encodes.len(), 1);
         let opened = charged(&domain);
         bindings = encode(&mut domain, bindings, encodes);
@@ -693,12 +820,10 @@ fn vision_claims_its_slots_on_an_image_and_releases_them_at_idle() {
         // Vision's free slots release on the load's release thread: the
         // charge falls by what it released once the boundary that finds it
         // ended records it.
-        let released = magnitude_executor::fixtures::shrink_settled(&mut domain, &mut bindings, ShrinkPolicy::Idle);
+        let released = magnitude_executor::fixtures::shrink_settled(&mut domain, &mut bindings);
         let idle = charged(&domain);
         assert_eq!(encoded - idle, released);
         assert!(released > 0, "idle released no vision storage");
-        let accounted = domain.reconcile_memory_charge(&[]).unwrap();
-        assert_eq!(accounted.unattributed, 0, "{accounted:?}");
         eprintln!(
             "vision cycle: opened={opened} encoded={encoded} idle={idle} released={released}"
         );
@@ -734,17 +859,20 @@ fn image_conditioning_survives_eviction_and_cached_resumption() {
     let split = span.end + 2;
     let end = input.tokens().len();
     assert!(split < end && split <= 512, "image span {}..{} of {end}", span.start, span.end);
-    let (mut domain, mut bindings, _) =
-        build_native_domain(&resolved.manifest, host.shared_package()).unwrap();
+    let (mut domain, mut bindings, _) = build_native_domain(
+        &resolved.manifest,
+        std::sync::Arc::new(
+            magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap(),
+        ),
+    )
+    .unwrap();
 
     // Uninterrupted: encode, the image chunk, then the rest.
     let reference = RequestId(1);
     domain.install_input(reference, input.clone()).unwrap();
-    let encodes = domain.open_state(&mut bindings, reference, None).unwrap();
+    let encodes = domain.open_served(&mut bindings, reference, None).unwrap();
     assert_eq!(encodes.len(), 1);
     bindings = encode(&mut domain, bindings, encodes);
-    let encoded = domain.reconcile_memory_charge(&[]).unwrap();
-    assert_eq!(encoded.unattributed, 0, "{encoded:?}");
     bindings = forward(&mut domain, bindings, reference, &input, 0..split).1;
     let after_image = domain.resume_state(reference).unwrap();
     let (expected, next) = forward(&mut domain, bindings, reference, &input, split..end);
@@ -755,11 +883,11 @@ fn image_conditioning_survives_eviction_and_cached_resumption() {
     // Becoming resident again re-encodes the image for the replay.
     let evicted = RequestId(2);
     domain.install_input(evicted, input.clone()).unwrap();
-    let encodes = domain.open_state(&mut bindings, evicted, None).unwrap();
+    let encodes = domain.open_served(&mut bindings, evicted, None).unwrap();
     bindings = encode(&mut domain, bindings, encodes);
     bindings = forward(&mut domain, bindings, evicted, &input, 0..split).1;
     domain.release_state(&[evicted]).unwrap();
-    let encodes = domain.open_state(&mut bindings, evicted, None).unwrap();
+    let encodes = domain.open_served(&mut bindings, evicted, None).unwrap();
     assert_eq!(encodes.len(), 1, "replay re-encodes the released image");
     bindings = encode(&mut domain, bindings, encodes);
     bindings = forward(&mut domain, bindings, evicted, &input, 0..split).1;
@@ -772,16 +900,253 @@ fn image_conditioning_survives_eviction_and_cached_resumption() {
     let resumed = RequestId(3);
     domain.install_input(resumed, input.clone()).unwrap();
     let encodes = domain
-        .open_state(&mut bindings, resumed, Some(&after_image))
+        .open_served(&mut bindings, resumed, Some(&after_image))
         .unwrap();
     assert!(encodes.is_empty(), "an image before the resume position is not re-encoded");
     let (continued, _) = forward(&mut domain, bindings, resumed, &input, split..end);
     assert_eq!(bits(&continued), bits(&expected));
     domain.close(resumed).unwrap();
 
-    let held = domain.reconcile_memory_charge(&[&after_image]).unwrap();
-    assert_eq!(held.unattributed, 0, "{held:?}");
     drop(after_image);
-    let released = domain.reconcile_memory_charge(&[]).unwrap();
-    assert_eq!(released.unattributed, 0, "{released:?}");
+}
+
+mod mesh_checkpoint_prefix_cache {
+    use magnitude_family_contracts::{InputLayout, PromptCoordinates, TokenId};
+    use magnitude_generation::{MethodCheckpoint, MethodChoice};
+    use magnitude_scheduler::prefix_cache::{
+        CachePoint, PrefixCache, PrefixCacheCapacity, PrefixPath, PrefixState,
+    };
+    use magnitude_state::{
+        BankCapacity, CodecSpec, ComponentDescriptor, ComponentSpec, HistoryDomainLayout,
+        HistoryDomainPlan, LayerRef, MeshAdvanceResolution, MeshCheckpoint, MeshSequenceState,
+        MeshStateStore, StateStore,
+    };
+
+    const fn capacity(max_entries: usize) -> PrefixCacheCapacity {
+        PrefixCacheCapacity {
+            max_entries,
+            workload_state_bytes: u64::MAX,
+        }
+    }
+
+    struct Owned {
+        prompt: Vec<TokenId>,
+        generated: Vec<TokenId>,
+        layout: InputLayout,
+        coordinates: PromptCoordinates,
+    }
+
+    impl Owned {
+        fn path(&self) -> PrefixPath<'_> {
+            PrefixPath::new(
+                None,
+                &self.prompt,
+                &self.generated,
+                &self.layout,
+                &self.coordinates,
+                MethodChoice::Plain,
+            )
+        }
+    }
+
+    fn chat(system: u32, question: u32, length: u32) -> Owned {
+        let tokens: Vec<TokenId> = (0..system)
+            .chain((system..length).map(|token| token + 1000 * question))
+            .map(TokenId)
+            .collect();
+        let count = tokens.len();
+        Owned {
+            prompt: tokens,
+            generated: Vec::new(),
+            layout: InputLayout::new(count, vec![]).unwrap(),
+            coordinates: PromptCoordinates::linear(count).unwrap(),
+        }
+    }
+
+    fn make_two_rank_mesh_store(
+        context_capacity: usize,
+        with_recurrent: bool,
+    ) -> (MeshStateStore, Vec<std::rc::Rc<seismic::Device>>) {
+        use seismic::DType;
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let granule = 1u64 << 20;
+        let mut devices = Vec::with_capacity(2);
+        let mut bindings = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (device, tally) = seismic::testing::open_backend_tallied(
+                &catalog,
+                seismic::BackendName::Cpu,
+                Default::default(),
+            )
+            .expect("open CPU backend");
+            let entry: std::sync::Arc<dyn seismic::memory::Entry> = std::sync::Arc::new(tally);
+            let charges =
+                seismic::PoolCharges::one(&device.charges_in(seismic::Contract::DeviceOnly, entry));
+            let pool =
+                seismic::Pool::open(&charges, seismic::Contract::DeviceOnly, granule, granule)
+                    .expect("open pool");
+            let domains = vec![HistoryDomainPlan {
+                layout: HistoryDomainLayout::Token {
+                    components: vec![ComponentDescriptor::new(
+                        LayerRef::Target(0),
+                        CodecSpec::dense(DType::F16, 64, 64),
+                        2,
+                    )
+                    .unwrap()],
+                },
+                logical_rows: context_capacity,
+            }];
+            let components = if with_recurrent {
+                vec![ComponentSpec {
+                    shape: vec![2, 16],
+                    dtype: DType::F32,
+                }]
+            } else {
+                Vec::new()
+            };
+            let banks = BankCapacity {
+                active: 4,
+                in_flight: 4,
+                retained: 8,
+            };
+            let (_store, rank_bindings) = StateStore::new(
+                &seismic::Charges::tally(&device),
+                pool,
+                context_capacity,
+                context_capacity,
+                domains,
+                components,
+                banks,
+            )
+            .expect("create rank store");
+            devices.push(std::rc::Rc::new(device));
+            bindings.push(rank_bindings);
+        }
+        (MeshStateStore::new(bindings).expect("create 2-rank mesh store"), devices)
+    }
+
+    fn advance_mesh_seq(
+        mesh: &mut MeshStateStore,
+        seq: MeshSequenceState,
+        rows: usize,
+    ) -> MeshSequenceState {
+        let required_banks = usize::from(mesh.has_recurrent_components());
+        mesh.provision(&seq.demands(rows), required_banks).unwrap();
+        let adv = mesh.prepare_advance(seq, rows).ok().unwrap();
+        let MeshAdvanceResolution::Committed(next) = mesh.commit_all(adv).ok().unwrap() else {
+            panic!("commit_all must commit");
+        };
+        next
+    }
+
+    #[test]
+    fn mesh_checkpoint_prefix_cache_endpoint_interior_fork_eviction_and_drop_safety() {
+        let (mut mesh, _devices) = make_two_rank_mesh_store(512, false);
+        let mut cache: PrefixCache<MeshCheckpoint> = PrefixCache::new(capacity(4));
+
+        // 1. Endpoint fork: retain a 128-token prefix across 2 ranks, then look up
+        //    a longer prompt sharing all 128 tokens.
+        let seq = mesh.create().unwrap();
+        let seq = advance_mesh_seq(&mut mesh, seq, 128);
+        let ckpt = seq.checkpoint();
+        assert_eq!(ckpt.rank_count(), 2);
+        assert_eq!(ckpt.position(), 128);
+        assert_eq!(ckpt.forkable_at(128), Some(128));
+        assert_eq!(ckpt.forkable_at(200), Some(128));
+        assert_eq!(ckpt.forkable_at(0), None);
+        assert_eq!(ckpt.forkable_at(80), Some(80));
+
+        let turn1 = chat(128, 1, 128);
+        assert!(cache
+            .retain(
+                turn1.path(),
+                128,
+                CachePoint::Terminal,
+                ckpt,
+                MethodCheckpoint::Plain,
+            )
+            .unwrap()
+            .inserted());
+        mesh.close(seq);
+
+        let turn2 = chat(128, 2, 160);
+        let hit = cache
+            .lookup(turn2.path(), turn2.prompt.len())
+            .unwrap()
+            .expect("endpoint hit");
+        assert_eq!(hit.position(), 128);
+        let forked = cache.entry(hit).unwrap().state().fork();
+        assert_eq!(forked.position(), 128);
+        assert_eq!(forked.rank_count(), 2);
+        mesh.close(forked);
+
+        // 2. Interior fork: a request diverging at token 96 (< 128) forks the
+        //    128-token pure-attention MeshCheckpoint at interior position 96.
+        let diverging = chat(96, 3, 140);
+        let interior_hit = cache
+            .lookup(diverging.path(), diverging.prompt.len())
+            .unwrap()
+            .expect("interior hit");
+        assert_eq!(interior_hit.position(), 96);
+        let entry = cache.entry(interior_hit).unwrap();
+        let interior_forked = entry.state().fork_at(interior_hit.position()).unwrap();
+        assert_eq!(interior_forked.position(), 96);
+        assert_eq!(interior_forked.rank_count(), 2);
+        mesh.close(interior_forked);
+
+        // 3. Eviction & drop safety: evicting all entries releases all referenced
+        //    mesh rows cleanly before `mesh` drops.
+        assert!(mesh.referenced_bytes() > 0);
+        cache.evict_all();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(mesh.referenced_bytes(), 0);
+        drop(cache);
+        drop(mesh);
+    }
+
+    #[test]
+    fn mesh_checkpoint_with_recurrent_state_is_endpoint_only() {
+        let (mut mesh, _devices) = make_two_rank_mesh_store(512, true);
+        let mut cache: PrefixCache<MeshCheckpoint> = PrefixCache::new(capacity(4));
+
+        let seq = mesh.create().unwrap();
+        let seq = advance_mesh_seq(&mut mesh, seq, 128);
+        let ckpt = seq.checkpoint();
+        assert_eq!(ckpt.forkable_at(128), Some(128));
+        assert_eq!(
+            ckpt.forkable_at(96),
+            None,
+            "recurrent mesh checkpoint must not interior-fork"
+        );
+
+        let turn1 = chat(128, 1, 128);
+        cache
+            .retain(
+                turn1.path(),
+                128,
+                CachePoint::Terminal,
+                ckpt,
+                MethodCheckpoint::Plain,
+            )
+            .unwrap();
+        mesh.close(seq);
+
+        // Diverging at 96 cannot interior-fork a recurrent MeshCheckpoint.
+        let diverging = chat(96, 2, 140);
+        assert!(cache
+            .lookup(diverging.path(), diverging.prompt.len())
+            .unwrap()
+            .is_none());
+
+        // Exact endpoint match at 128 still hits.
+        let extending = chat(128, 2, 160);
+        let hit = cache
+            .lookup(extending.path(), extending.prompt.len())
+            .unwrap()
+            .expect("endpoint hit");
+        assert_eq!(hit.position(), 128);
+
+        cache.evict_all();
+        assert_eq!(mesh.referenced_bytes(), 0);
+    }
 }

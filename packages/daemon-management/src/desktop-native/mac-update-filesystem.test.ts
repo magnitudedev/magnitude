@@ -200,4 +200,25 @@ describe.skipIf(process.platform !== "darwin")("native macOS transaction filesys
     expect(Option.isNone(yield* native.readRecord(stage))).toBe(true)
   })))
 
+  it("surfaces EPERM on exchange as a permissionDenied MacUpdateFilesystemFailed", () => run(Effect.gen(function* () {
+    const { fs, native, root, stagePath, parent, stage } = yield* fixture
+    const appDir = join(root, "Magnitude.app")
+    yield* fs.makeDirectory(appDir)
+    yield* fs.makeDirectory(join(stagePath, "Magnitude.app"))
+    const previous = Option.getOrThrow(yield* native.inspect(parent, "Magnitude.app"))
+    const replacement = Option.getOrThrow(yield* native.inspect(stage, "Magnitude.app"))
+    expect(yield* Command.make("/usr/bin/chflags", "uchg", appDir).pipe(Command.exitCode)).toBe(0)
+    const outcome = yield* native.exchange(parent, "Magnitude.app", previous, stage, "Magnitude.app", replacement).pipe(
+      Effect.either,
+      Effect.ensuring(Command.make("/usr/bin/chflags", "nouchg", appDir).pipe(Command.exitCode, Effect.ignore)),
+    )
+    expect(outcome._tag).toBe("Left")
+    if (outcome._tag === "Left") {
+      expect(outcome.left.permissionDenied).toBe(true)
+      expect(outcome.left.message).toContain("App Management")
+    }
+    expect(Option.getOrThrow(yield* native.inspect(parent, "Magnitude.app"))).toBe(previous)
+    expect(Option.getOrThrow(yield* native.inspect(stage, "Magnitude.app"))).toBe(replacement)
+  })))
+
 })

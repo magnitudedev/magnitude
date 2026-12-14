@@ -1,3 +1,17 @@
+# Chunked-form geometry, one owner for the kernels and the tests that derive
+# their bounds from it. A slot of at most SEQUENTIAL_ROWS rows advances
+# row-sequentially with the step's bits in every recurrent and state-space
+# entry (an MTP verify slot gets the bits of one-row decode); a longer slot
+# advances in the WY form over pieces of at most METAL_CHUNK_PIECE rows (Metal,
+# both before and after its stop row, writing tape innovations directly from U)
+# or CUDA_CHUNK_PIECE rows (CUDA, before its stop row). Vulkan has
+# no WY piece: its chunk advances every row sequentially, staging its inputs
+# in spans of rows.
+const SEQUENTIAL_ROWS = 8
+const METAL_CHUNK_PIECE = 16
+const CUDA_CHUNK_PIECE = 16
+const VULKAN_CHUNK_PIECE = 16
+
 # Recurrent (gated delta net) block execution: a normed projection, and the
 # state advance publishing the gated output rows. The output projection is a
 # plain residual projection (`attention_output` over [M, NV, W]).
@@ -35,7 +49,9 @@
 # SiLU, or sigmoid, by `gate_function`; rounded to A); the product is
 # rounded to A. The raw output is internal to the entry: each native keeps it
 # in its `mixed` scratch, in A on the GPUs (sized for elements of up to four
-# bytes) and as F32 values rounded to A on the CPU.
+# bytes) and as F32 values rounded to A on the CPU. Only the slots' rows are
+# stored there: every native's gating reads a row outside every slot as zero
+# raw outputs, so no launch or workgroup zeroes them.
 
 fn gated_delta_project[M, H, PT, NM, NK, NV, W, QB, ZB](hidden: &tensor[M, PT * H] f32,
     input_norm: &tensor[NM] NW, qkv_weight: &tensor[(2 * NK + NV) * W, H] QW,
@@ -82,181 +98,49 @@ fn gated_delta_project[M, H, PT, NM, NK, NV, W, QB, ZB](hidden: &tensor[M, PT * 
 # Both backends: one segmented K1 projection qkv | z | alpha | beta (see
 # `dense.seismic` for the projection library's launches on each backend;
 # segments enumerate their tile groups or block columns in segment order).
-# Metal: GEMV below BATCH_FROM rows, batched GEMV to 16, each normalizing
-# in-threadgroup; larger classes stage the normalized rows, then the GEMM
-# (17..64 rows at the fixed small-row geometry `_gemm_small`, 32 x 64 tiles;
-# beyond over tuned TILE_M x TILE_N tiles, or under TALL the tall GEMM over
-# rows staged in its order).
+# Metal: the `dense` projection (`dense.seismic`), segmented, over the
+# normalized rows: the GEMVs and the batched rows normalize while staging;
+# `stage` normalizes once for the matrix GEMV and past 16 rows, and
+# `stage_tall` in the tall GEMM's order.
 # (CUDA: GEMV to 16 rows, no batched class, GEMM row bands; see below.)
-# PACK selects the token-packing form of `dense_rows.seismic` past 64 rows for
-# the qkv and z segments, over the staged normalized rows: one operand for
-# both segments (coded under the tighter of the two weights' packing limits),
-# each weight's own factor tables (the z weights' after the qkv weights' in
-# every table), and the packed tiles in segment order (four a threadgroup). A
-# segment whose weights the operand does not serve, and the alpha and beta
-# segments, run the staged 64 x 64 tiles in the `unpacked` launch, with their
-# results. PACK is admitted where the qkv or z weights are (`form(W, PACK)`),
-# and RESIDUE 2 where a bounded one's codes take the residue
-# (`form(W, PACK_RESIDUE)`). The scratch is transient, per call, with
-# `dense_output`'s sizes per padded row and per qkv and z weight row.
 native gated_delta_project for metal from "metal/gated_delta_project.metal":
     static (H, PT, NM, NK, NV, W, QB, ZB)
-    params (arithmetic BATCH_FROM in [5, 3, 9] default 5, form TALL in [1, 0] default 1, arithmetic form PACK in [0, 1] default 0,
-        arithmetic form RESIDUE in [1, 2] default 1)
-    where (TALL == 0 or H % 128 == 0) and (PACK == 0 or (TALL == 1 and H % 256 == 0 and H < 1048576 and (2 * NK + NV) * W % 32 == 0 and NV * W % 32 == 0 and (form(QW, PACK) == 1 or form(GW, PACK) == 1))) and (PACK == 1 or (PACK_TOKENS == 4 and WEIGHTS_AHEAD == 0)) and (PACK == 0 or (TILE_M == 64 and TILE_N == 64)) and (PACK == 0 or (TALL_M == 128 and TALL_K == 64 and STAGERS == 2)) and (RESIDUE == 1 or (PACK == 1 and ((QB > 0 and form(QW, PACK_RESIDUE) == 1) or (ZB > 0 and form(GW, PACK_RESIDUE) == 1))))
-    scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * H * 2) when M > 16
-    scratch packed bytes (ceil_div(M, 128) * 128 * H * 2 + 1024) when M > 64 and PACK == 1
-    scratch token_factors bytes (ceil_div(M, 128) * 128 * (H / 32) * 4 * RESIDUE) when M > 64 and PACK == 1
-    scratch weight_factors bytes ((2 * NK + 2 * NV) * W * (H / 32) * 4) when M > 64 and PACK == 1
-    scratch token_scales bytes (ceil_div(M, 128) * 128 * 4) when M > 64 and PACK == 1
-    scratch weight_scales bytes ((2 * NK + 2 * NV) * W * 4) when M > 64 and PACK == 1
-    launch gated_delta_project_stage when M > 16 and (M <= 64 or TALL == 0 or PACK == 1):
+    project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight)
+    scratch normalized bytes ((M + TALL * (ceil_div(M, 64) * 64 - M)) * H * 2) when M > 16 or M >= MATRIX_FROM
+    launch gated_delta_project_stage before batch when (M > 16 or M >= MATRIX_FROM) and (M <= 64 or TALL == 0 or INT8 == 1 or PACK == 1):
+        staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch gated_delta_project_gemv when M < BATCH_FROM:
-        params (SIMDGROUPS in [16, 8, 4, 2, 32] default 16, ROWS in [1, 2, 4] default 1, arithmetic LANES in [16, 32] default 16)
-        threadgroups (ceil_div((2 * NK + NV) * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + ceil_div(NV * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + 2 * ceil_div(NV, SIMDGROUPS * ROWS * 32 / LANES), 1, 1)
-        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (min(ceil_div(H, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448) * 64)
-    launch gated_delta_project_batch when M >= BATCH_FROM and M <= 16:
-        params (BATCH_SIMDGROUPS in [8, 4, 16, 32] default 8, BATCH_ROWS in [2, 1, 4] default 2)
-        threadgroups (ceil_div((2 * NK + NV) * W, BATCH_SIMDGROUPS * BATCH_ROWS * 8)
-            + ceil_div(NV * W, BATCH_SIMDGROUPS * BATCH_ROWS * 8) + 2 * ceil_div(NV, BATCH_SIMDGROUPS * BATCH_ROWS * 8), 1, 1)
-        threads_per_threadgroup (BATCH_SIMDGROUPS * 32, 1, 1)
-        shared_bytes (16640)
-    launch gated_delta_project_gemm_small when M > 16 and M <= 64:
-        threadgroups (ceil_div((2 * NK + NV) * W, 64)
-            + ceil_div(NV * W, 64) + 2 * ceil_div(NV, 64), ceil_div(M, 32), 1)
-        threads_per_threadgroup (128, 1, 1)
-    launch gated_delta_project_gemm when M > 64 and TALL == 0:
-        params (TILE_M in [64, 128, 32] default 64, TILE_N in [64, 128] default 64)
-        threadgroups (ceil_div((2 * NK + NV) * W, TILE_N)
-            + ceil_div(NV * W, TILE_N) + 2 * ceil_div(NV, TILE_N), ceil_div(M, TILE_M), 1)
-        threads_per_threadgroup (max(TILE_M, 64) * TILE_N / 32, 1, 1)
-    launch gated_delta_project_stage_tall when M > 64 and TALL == 1 and PACK == 0:
+    launch gated_delta_project_stage_tall before tall when M > 64 and TALL == 1 and INT8 == 0 and PACK == 0:
+        staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch gated_delta_project_tall when M > 64 and TALL == 1 and PACK == 0:
-        params (TALL_M in [128, 256, 512] default 128, TALL_K in [64, 128] default 64, STAGERS in [2, 1] default 2)
-        threadgroups (ceil_div((2 * NK + NV) * W, 32)
-            + ceil_div(NV * W, 32) + 2 * ceil_div(NV, 32), ceil_div(M, TALL_M), 1)
-        threads_per_threadgroup ((TALL_M / 32 + STAGERS) * 32, 1, 1)
-    launch gated_delta_project_pack when M > 64 and PACK == 1:
-        reads (RESIDUE)
-        threadgroups (ceil_div(M, 128) * 32, 1, 1)
-        threads_per_threadgroup (256, 1, 1)
-    launch gated_delta_project_pack_coefficients when M > 64 and PACK == 1:
-        threadgroups ((2 * NK + 2 * NV) * W, 1, 1)
-        threads_per_threadgroup (32, 1, 1)
-    launch gated_delta_project_packed when M > 64 and PACK == 1:
-        params (PACK_TOKENS in [4, 2] default 4, WEIGHTS_AHEAD in [0, 1] default 0)
-        reads (RESIDUE)
-        threadgroups (ceil_div(M, 128) * ((2 * NK + NV) * W / 32) + ceil_div(M, 128) * (NV * W / 32), 1, 1)
-        threads_per_threadgroup (128, 1, 1)
-    launch gated_delta_project_unpacked when M > 64 and PACK == 1:
-        threadgroups (ceil_div((2 * NK + NV) * W, 64) + ceil_div(NV * W, 64) + 2 * ceil_div(NV, 64),
-            ceil_div(M, 64), 1)
-        threads_per_threadgroup (128, 1, 1)
 
 # CUDA: GEMV to 16 rows (`gemv` to 8, `gemv16` beyond; at M = 1 the block
 # forms its A row in shared memory), GEMM beyond in the K1 row bands
 # (`gemm_small` to 64 rows, `gemm` beyond; either supports selected operands; see
-# `cuda_dense.seismic`); one shared stage forms semantic rows or selected S8/F16 matrix operands. (Metal: batched GEMV class, no INT8 path.)
+# `dense.seismic`); one shared stage forms semantic rows or selected S8/F16 matrix operands. (Metal: batched GEMV class, no INT8 path.)
 native gated_delta_project for cuda from "cuda/gated_delta_project.cu":
     static (H, PT, NM, NK, NV, W)
-    params (arithmetic INT8 in [0, 1] default 0, arithmetic OPERAND in [0, 1] default 0)
-    where H % 64 == 0 and (OPERAND == 0 or INT8 == 0) and (INT8 == 0 or (form(QW, INT8) == 1 and form(GW, INT8) == 1 and form(AW, INT8) == 1 and form(BW, INT8) == 1))
-    scratch staged bytes (M * H * 2) when M > 1
-    scratch groups bytes (M * H / 4) when INT8 == 1 and M > 16
-    launch gated_delta_project_stage when M > 1:
-        reads (INT8, OPERAND)
-        threadgroups (M, 1, 1)
-        threads_per_threadgroup (256, 1, 1)
-    launch gated_delta_project_gemv when M <= 8:
-        params (arithmetic KSPLIT in [4, 2, 8] default 4)
-        threadgroups (ceil_div(ceil_div((2 * NK + NV) * W, 16), 8 / KSPLIT)
-            + ceil_div(ceil_div(NV * W, 16), 8 / KSPLIT) + 2 * ceil_div(ceil_div(NV, 16), 8 / KSPLIT), 1, 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes ((1 - min(1, M - 1)) * H * 2)
-    launch gated_delta_project_gemv16 when M > 8 and M <= 16:
-        params (arithmetic KSPLIT in [4, 2, 8] default 4)
-        threadgroups (ceil_div(ceil_div((2 * NK + NV) * W, 16), 8 / KSPLIT)
-            + ceil_div(ceil_div(NV * W, 16), 8 / KSPLIT) + 2 * ceil_div(ceil_div(NV, 16), 8 / KSPLIT), 1, 1)
-        threads_per_threadgroup (256, 1, 1)
-    launch gated_delta_project_gemm_small when M > 16 and M <= 64:
-        reads (INT8, OPERAND)
-        threadgroups (ceil_div(ceil_div((2 * NK + NV) * W, 16), 8)
-            + ceil_div(ceil_div(NV * W, 16), 8) + 2 * ceil_div(ceil_div(NV, 16), 8), 1, 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes (3 * (64 * 144 + 10240) + 2048)
-    launch gated_delta_project_gemm when M > 64:
-        params (ROTATE in [2, 1, 4] default 2)
-        reads (INT8, OPERAND)
-        threadgroups (ceil_div(ceil_div((2 * NK + NV) * W, 16), 8)
-            + ceil_div(ceil_div(NV * W, 16), 8) + 2 * ceil_div(ceil_div(NV, 16), 8), ceil_div(M, 128), 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes (2 * (128 * 144 + 10240) + 2048)
+    project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight) rows rms
 
-# Vulkan: the K1 projection library (`vulkan/common/projection.glsl`). Rows
-# M <= 8 run the GEMV (SIMDGROUPS x ROWS lane groups of LANES lanes per
-# workgroup, each owning weight rows; LANES sets the reduction order, so it
-# is arithmetic) with the norm prologue in-workgroup, one launch per
-# activation-row bound (see `dense_expand`); larger classes a
-# stage launch writing the normalized rows to scratch, then the GEMM over
-# TILE_M x TILE_N tiles (cooperative-matrix f16 multiplies under
-# SEISMIC_HAS_MATRIX, F32 FMAs otherwise).
+# Vulkan: the `dense` projection (segmented) over the normalized rows.
 native gated_delta_project for vulkan from "vulkan/gated_delta_project.comp":
     static (H, PT, NM, NK, NV, W)
-    params (SIMDGROUPS in [16, 8, 4, 2, 32] default 16, ROWS in [1, 2, 4] default 1, arithmetic LANES in [16, 32] default 16,
-            TILE_M in [128, 64, 32] default 64, TILE_N in [128, 64] default 128, SUB_M in [32, 64] default 32, SUB_N in [32, 64] default 32)
-    let GEMV_GROUPS = ceil_div((2 * NK + NV) * W, SIMDGROUPS * ROWS * 32 / LANES) + ceil_div(NV * W, SIMDGROUPS * ROWS * 32 / LANES) + 2 * ceil_div(NV, SIMDGROUPS * ROWS * 32 / LANES)
-    let GEMV_THREADS = SIMDGROUPS * 32
-    let GEMV_SHARED = 256 + 32 * operands(QW) + min(8 * ceil_div(H, 32), 288) * 72
-    where SUB_M <= TILE_M and SUB_N <= TILE_N
-    scratch normalized bytes (M * H * 2) when M > 8
-    launch gated_delta_project_stage when M > 8:
-        threadgroups (M, 1, 1)
-        threads_per_threadgroup (256, 1, 1)
-        shared_bytes (128)
-    launch gated_delta_project_gemv1 when M <= 1:
-        threadgroups (GEMV_GROUPS, 1, 1)
-        threads_per_threadgroup (GEMV_THREADS, 1, 1)
-        shared_bytes (GEMV_SHARED)
-    launch gated_delta_project_gemv2 when M == 2:
-        threadgroups (GEMV_GROUPS, 1, 1)
-        threads_per_threadgroup (GEMV_THREADS, 1, 1)
-        shared_bytes (GEMV_SHARED)
-    launch gated_delta_project_gemv4 when M >= 3 and M <= 4:
-        threadgroups (GEMV_GROUPS, 1, 1)
-        threads_per_threadgroup (GEMV_THREADS, 1, 1)
-        shared_bytes (GEMV_SHARED)
-    launch gated_delta_project_gemv8 when M >= 5 and M <= 8:
-        threadgroups (GEMV_GROUPS, 1, 1)
-        threads_per_threadgroup (GEMV_THREADS, 1, 1)
-        shared_bytes (GEMV_SHARED)
-    launch gated_delta_project_gemm when M > 8:
-        threadgroups (ceil_div((2 * NK + NV) * W, TILE_N) + ceil_div(NV * W, TILE_N) + 2 * ceil_div(NV, TILE_N),
-            ceil_div(M, TILE_M), 1)
-        threads_per_threadgroup (TILE_M * TILE_N * 32 / (SUB_M * SUB_N), 1, 1)
-        shared_bytes ((TILE_M + TILE_N) * 80)
+    project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight) rows rms
 
-# CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). A
-# normalize launch writes each normalized row as F32 to scratch; the row
-# launch enumerates the segments qkv | z | alpha | beta, ROWS weight rows per
-# work item, projected against every normalized row.
+# CPU: the CPU projection library (`cpu/lib/projection/projection.rs`). The
+# hidden rows under the input norm are the projection's operand: the
+# operator's `form` launch forms each normalized row as F32 (NVFP4 operands
+# where the weights take them) and its Q8 blocks, left out where the hidden
+# rows' producer emits them under the same norm (`routed_output`'s
+# `operand_norm`). The row launch enumerates the segments qkv | z | alpha |
+# beta, ROWS weight rows per work item, projected against every operand row;
+# only qkv and z read the Q8 blocks.
 native gated_delta_project for cpu from "cpu/gated_delta_project.rs":
-    params (ROWS in [8, 4, 2, 1] default 8, arithmetic form INT8 in [0, 1] default 0)
-    where (INT8 == 0 or form(QW, INT8) == 1 or form(GW, INT8) == 1)
-    scratch quantized bytes (M * ceil_div(H, Q8_VALUES) * Q8_BYTES)
-    scratch normalized bytes (M * H * 4)
-    launch gated_delta_project_normalize:
-        threadgroups (M, 1, 1)
-        threads_per_threadgroup (1, 1, 1)
-        shared_bytes (H * 4)
+    project quantized tiled (QW, GW) over (M, H) operand (hidden normed (input_norm, epsilon))
     launch gated_delta_project_rows:
-        threadgroups (ceil_div((2 * NK + NV) * W, ROWS) + ceil_div(NV * W, ROWS) + 2 * ceil_div(NV, ROWS), 1, 1)
+        threadgroups (ceil_div(NV * W, min(128, ROWS + (ROWS / 2) * BF16_TILES)) + ceil_div(NK * W, min(128, ROWS + (ROWS / 2) * BF16_TILES)) + 2 * ceil_div(NV, min(128, ROWS + (ROWS / 2) * BF16_TILES)), 1, 1)
         threads_per_threadgroup (1, 1, 1)
 
 
@@ -296,32 +180,36 @@ fn gated_delta_convolve[M, B, S, P, CH, C, T](projection: &tensor[M, P] A,
                             previous = f32(projection[lo + local + tap - (C - 1), channel])
                         sum = fma(convolution[channel, tap], previous, sum)
                     convolved[row, channel] = sum / (1.0 + exp(-sum))
-        for tap in 0..C - 1 + T:
-            if tap < C - 1 or publish + tap - (C - 1) < hi:
-                for channel in 0..CH:
-                    if stop[slot] + tap < C - 1:
-                        window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
-                    else:
-                        window[target, tap, channel] = projection[publish + tap - (C - 1), channel]
+        if lo < hi:
+            for tap in 0..C - 1 + T:
+                if tap < C - 1 or publish + tap - (C - 1) < hi:
+                    for channel in 0..CH:
+                        if stop[slot] + tap < C - 1:
+                            window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
+                        else:
+                            window[target, tap, channel] = projection[publish + tap - (C - 1), channel]
     return convolved
 
-# `gated_delta_advance`: per slot, rows advance in order from their convolved
-# channels: L2-normalized q (scaled by W^-1/2) and k, beta = sigmoid(b),
-# decay = exp(rate * softplus(alpha + time_bias)), then the delta rule
-# S <- decay S + beta (v - decay S k) k^T and output S q. The slot starts from
-# its version's state (the bank's state advanced by its first `previous_tape`
-# tape rows); the rows after `stop` (up to T) are recorded in the successor's
-# tape. Each row's raw outputs are then gated: per value head, RMS-normalized,
-# scaled by the recurrent norm and multiplied by the output gate of z.
-fn gated_delta_advance[M, B, S, NK, NV, W, T](
-    projection: &tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A,
-    convolved: &tensor[M, (2 * NK + NV) * W] f32,
-    rate: &tensor[NV] f32, time_bias: &tensor[NV] f32, recurrent_norm: &tensor[W] RN,
+# `delta_advance`: the delta rule both recurrent forms share. Per slot, rows
+# advance in order from their convolved channels: L2-normalized q (scaled by
+# W^-1/2) and k, then S <- S diag(d), S <- S + beta (v - S k) k^T and output
+# S q, with the row's `beta` and decay factors d: `factors[row, head, c % DW]`
+# for state column c, one per value head (DW = 1, broadcast across W) or one
+# per key channel (DW = W). The slot starts from its version's state (the
+# bank's state advanced by its first `previous_tape` tape rows); the rows
+# after `stop` (up to T) are recorded in the successor's tape, a row being
+# (u [NV, W], k [NK, W], d [NV, DW]). Each row's raw outputs are then gated:
+# per value head, RMS-normalized, scaled by the recurrent norm and multiplied
+# by the output gate of its `gate` input z.
+fn delta_advance[M, B, S, NK, NV, W, T, DW](
+    factors: &tensor[M, NV, DW] f32, beta: &tensor[M, NV] f32, gate: &tensor[M, NV * W] A,
+    convolved: &tensor[M, (2 * NK + NV) * W] f32, recurrent_norm: &tensor[W] RN,
     segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
     delta: &mut tensor[S, NV, W, W] f32,
-    tape: &mut tensor[S, T, NV * W + NK * W + NV] f32,
-    norm_epsilon: f32, epsilon: f32, grouped: bool, gate_function: i32) -> tensor[M, NV, W] A where T >= 0:
+    tape: &mut tensor[S, T, NV * W + NK * W + NV * DW] f32,
+    norm_epsilon: f32, epsilon: f32, grouped: bool, gate_function: i32) -> tensor[M, NV, W] A
+    where T >= 0 and DW >= 1:
     let mut mixed = tensor[M, NV, W] A
     for row in 0..M:
         for head in 0..NV:
@@ -345,14 +233,14 @@ fn gated_delta_advance[M, B, S, NK, NV, W, T](
                     let mut key_head = head % NK
                     if grouped:
                         key_head = head * NK / NV
-                    let factor = tape[source, entry, NV * W + NK * W + head]
                     for state_row in 0..W:
                         let innovation = tape[source, entry, head * W + state_row]
                         for column in 0..W:
+                            let factor = tape[source, entry, NV * W + NK * W + head * DW + column % DW]
                             state[head, state_row, column] = fma(innovation,
                                 tape[source, entry, NV * W + key_head * W + column],
                                 state[head, state_row, column] * factor)
-        if publish == lo:
+        if lo < hi and publish == lo:
             for head in 0..NV:
                 for state_row in 0..W:
                     for column in 0..W:
@@ -377,27 +265,23 @@ fn gated_delta_advance[M, B, S, NK, NV, W, T](
                     let mut key_head = value_head % NK
                     if grouped:
                         key_head = value_head * NK / NV
-                    let alpha = f32(projection[row, (2 * NK + NV) * W + NV * W + value_head])
-                    let beta_input = f32(projection[row, (2 * NK + NV) * W + NV * W + NV + value_head])
-                    let beta = 1.0 / (1.0 + exp(-beta_input))
-                    let shifted = alpha + time_bias[value_head]
-                    let softplus = max(shifted, 0.0) + log(1.0 + exp(-abs(shifted)))
-                    let factor = exp(rate[value_head] * softplus)
                     if row >= publish and row - publish < T:
-                        tape[target, row - publish, NV * W + NK * W + value_head] = factor
+                        for channel in 0..DW:
+                            let at = NV * W + NK * W + value_head * DW + channel
+                            tape[target, row - publish, at] = factors[row, value_head, channel]
                     for state_row in 0..W:
                         let mut remembered = f32(0.0)
                         for column in 0..W:
-                            remembered = fma(state[value_head, state_row, column] * factor,
+                            remembered = fma(state[value_head, state_row, column] * factors[row, value_head, column % DW],
                                 prepared[NK + key_head, column], remembered)
-                        let residual = (prepared[2 * NK + value_head, state_row] - remembered) * beta
+                        let residual = (prepared[2 * NK + value_head, state_row] - remembered) * beta[row, value_head]
                         if row >= publish and row - publish < T:
                             tape[target, row - publish, value_head * W + state_row] = residual
                         let mut output = f32(0.0)
                         for column in 0..W:
                             state[value_head, state_row, column] = fma(residual,
                                 prepared[NK + key_head, column],
-                                state[value_head, state_row, column] * factor)
+                                state[value_head, state_row, column] * factors[row, value_head, column % DW])
                             output = fma(state[value_head, state_row, column],
                                 prepared[key_head, column], output)
                         mixed[row, value_head, state_row] = output
@@ -426,11 +310,39 @@ fn gated_delta_advance[M, B, S, NK, NV, W, T](
                 squares = fma(f32(mixed[row, value_head, column]), f32(mixed[row, value_head, column]), squares)
             let inverse = rsqrt(squares / f32(W) + epsilon)
             for column in 0..W:
-                let gate = f32(projection[row, (2 * NK + NV) * W + value_head * W + column])
+                let z = f32(gate[row, value_head * W + column])
                 normalized[row, value_head, column] = f32(mixed[row, value_head, column]) * inverse * f32(recurrent_norm[column])
-                activated[row, value_head, column] = output_gate(gate, gate_function)
+                activated[row, value_head, column] = output_gate(z, gate_function)
                 gated[row, value_head, column] = f32(normalized[row, value_head, column]) * f32(activated[row, value_head, column])
     return gated
+
+# `gated_delta_advance`: `delta_advance` with one decay per value head,
+# decay = exp(rate * softplus(alpha + time_bias)), and beta = sigmoid(b),
+# each read from the row's projection with the output gate's input z.
+fn gated_delta_advance[M, B, S, NK, NV, W, T](
+    projection: &tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A,
+    convolved: &tensor[M, (2 * NK + NV) * W] f32,
+    rate: &tensor[NV] f32, time_bias: &tensor[NV] f32, recurrent_norm: &tensor[W] RN,
+    segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
+    previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
+    delta: &mut tensor[S, NV, W, W] f32,
+    tape: &mut tensor[S, T, NV * W + NK * W + NV] f32,
+    norm_epsilon: f32, epsilon: f32, grouped: bool, gate_function: i32) -> tensor[M, NV, W] A where T >= 0:
+    let mut factors = tensor[M, NV, 1] f32
+    let mut beta = tensor[M, NV] f32
+    let mut gate = tensor[M, NV * W] A
+    for row in 0..M:
+        for value_head in 0..NV:
+            let alpha = f32(projection[row, (2 * NK + NV) * W + NV * W + value_head])
+            let beta_input = f32(projection[row, (2 * NK + NV) * W + NV * W + NV + value_head])
+            beta[row, value_head] = 1.0 / (1.0 + exp(-beta_input))
+            let shifted = alpha + time_bias[value_head]
+            let softplus = max(shifted, 0.0) + log(1.0 + exp(-abs(shifted)))
+            factors[row, value_head, 0] = exp(rate[value_head] * softplus)
+            for column in 0..W:
+                gate[row, value_head * W + column] = projection[row, (2 * NK + NV) * W + value_head * W + column]
+    return delta_advance(factors, beta, gate, convolved, recurrent_norm, segments, stop, previous_bank,
+        previous_tape, following_bank, delta, tape, norm_epsilon, epsilon, grouped, gate_function)
 
 # The whole oracle: the convolution, then the advance.
 fn gated_delta_rows[M, B, S, NK, NV, W, C, T](
@@ -485,55 +397,57 @@ native gated_delta_step for metal from "metal/gated_delta_step.metal":
         threadgroups (NV, W / ROWS, B)
         threads_per_threadgroup (128, 1, 1)
 
-# CUDA: warp per state row, each warp owning ROWS state rows (W / 32 float
-# columns per lane) for the whole slot; grid z adds one layer that zeroes the
-# raw rows no slot covers. The last block of a value head to arrive
-# (`arrivals`, one counter per head) gates the head's rows (one warp per row:
-# lanes stride the head's columns, then a warp sum). (Metal: lanes advance
-# four rows in flight; the uncovered rows are zeroed by the slot layer.)
+# CUDA: each warp owns ROWS state rows (W / 32 float columns per lane) for
+# the whole slot. Per span of 8 rows the block stages every row's prologue in
+# one pass (q and k L2-normalized once per block, the block's v channels, the
+# gates), then the warps advance through the span. The last block of a value
+# head to arrive (`arrivals`, one counter per head) gates the head's rows
+# (one warp per row: lanes stride the head's columns, then a warp sum).
+# Every block repeats the key head's q and k prologue, so the default takes
+# the largest block (32 state rows) over more, smaller ones. (Metal: lanes
+# advance four rows in flight.)
 native gated_delta_step for cuda from "cuda/gated_delta_step.cu":
     static (NK, NV, W, C)
     where W % 32 == 0 and NV % 4 == 0
     scratch mixed bytes (M * NV * W * 4)
     scratch arrivals bytes (NV * 4) sync
     launch gated_delta_step:
-        params (ROWS in [2, 4] default 2, WARPS in [4, 8] default 4)
-        threadgroups (NV, W / (ROWS * WARPS), B + 1)
+        params (ROWS in [2, 4] default 4, WARPS in [4, 8] default 8)
+        threadgroups (NV, W / (ROWS * WARPS), B)
         threads_per_threadgroup (WARPS * 32, 1, 1)
 
-# Vulkan: the CUDA step. Workgroup (value head, state-row block, slot), grid
-# z = B zeroes the raw rows no slot covers; each subgroup holds ROWS state
-# rows in registers for the whole slot. ROWS and WARPS never change result
-# bits. Shared: a span's prepared q | k | v channels and gates. `gate` forms
-# each (head, row): to 8 rows W / 8 lanes each sum eight columns' squares in
-# order, then a butterfly; beyond, lanes stride the columns, then a subgroup
-# sum.
+# Vulkan: the CUDA step. Workgroup (value head, state-row block, slot); each
+# subgroup holds ROWS state rows in registers for the whole slot. ROWS and
+# WARPS never change result bits. Shared: a span's prepared q | k | v
+# channels and gates. `gate` forms each (head, row), a workgroup two rows'
+# subgroups: to 8 rows W / 8 lanes each sum eight columns' squares in order,
+# then a butterfly; beyond, lanes stride the columns, then a subgroup sum.
 native gated_delta_step for vulkan from "vulkan/gated_delta_step.comp":
     static (NK, NV, W, C)
     params (ROWS in [2, 4] default 2, WARPS in [4, 8] default 4)
-    where W % 32 == 0 and W <= 256 and W % (ROWS * WARPS) == 0 and C <= 8
+    where W % 32 == 0 and W <= 256 and W % (ROWS * WARPS) == 0 and C <= 8 and (8 * (2 * W + ROWS * WARPS) + 16) * 4 <= device.shared_bytes_per_group
     scratch mixed bytes (M * NV * W * 4)
     launch gated_delta_step:
-        threadgroups (NV, W / (ROWS * WARPS), B + 1)
+        threadgroups (NV, W / (ROWS * WARPS), B)
         threads_per_threadgroup (WARPS * 32, 1, 1)
         shared_bytes ((8 * (2 * W + ROWS * WARPS) + 16) * 4)
     launch gated_delta_step_gate:
-        threadgroups (NV, M, 1)
-        threads_per_threadgroup (32, 1, 1)
-        shared_bytes (128)
+        threadgroups (NV, ceil_div(M, 2), 1)
+        threads_per_threadgroup (64, 1, 1)
 
 # CPU: a work item per (value head, ROWS state rows, slot) holds its state
-# rows privately for the whole slot and computes each row's prologue itself;
-# grid z = B zeroes the raw rows no slot covers. ROWS never changes result
-# bits. Private bytes: the state rows, the key head's q and k, the rows' v.
-# `gate` then forms each row (one work item per row).
+# rows privately for the whole slot and computes each row's prologue itself.
+# ROWS never changes result bits. Private bytes: the state rows, the key
+# head's q and k, the rows' v and the head's decay. `gate` then forms each
+# row (one work item per row).
 native gated_delta_step for cpu from "cpu/gated_delta_step.rs":
     params (ROWS in [32, 16, 64, 128] default 32)
     scratch mixed bytes (M * NV * W * 4)
+    project quantized emits (result 0 over (M, NV * W))
     launch gated_delta_step:
-        threadgroups (NV, ceil_div(W, ROWS), B + 1)
+        threadgroups (NV, ceil_div(W, ROWS), B)
         threads_per_threadgroup (1, 1, 1)
-        shared_bytes ((min(ROWS, W) * W + 2 * W + min(ROWS, W)) * 4)
+        shared_bytes ((min(ROWS, W) * W + 2 * W + min(ROWS, W) + 1) * 4)
     launch gated_delta_step_gate:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
@@ -559,7 +473,7 @@ fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T](hidden: &t
     previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
     window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A, epsilon: f32, slab_banks: u32)
     -> (tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A, tensor[M, (2 * NK + NV) * W] f32)
-    where T >= 0 and NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)):
+    where M <= 16 and T >= 0 and NM >= 0 and ((NM == H and PT == 1) or (NM == 0 and PT >= 1)) and operands(QW) == operands(GW) and operands(QW) == operands(AW) and operands(QW) == operands(BW):
     # Decode classes: no packed form, so no packing bounds.
     let qkv_bound = tensor[0] f32
     let gate_bound = tensor[0] f32
@@ -569,53 +483,27 @@ fn gated_delta_project_convolved[M, B, S, H, PT, NM, NK, NV, W, C, T](hidden: &t
         previous_tape, following_bank, window)
     return (projection, convolved)
 
-# Metal: GEMV for one row, `gemv_pair` for two and `gemv_rows` up to
-# BATCH_FROM (see `dense_rows.seismic`). Batched rows stage the normalized
-# operand with the same small-row RMS reduction, then use compressed-code
-# matrix products for supported weights and batched GEMV for other formats.
-# The qkv segment's epilogue receives every row's sum of its
-# channel (a GEMV lane group holds them all; the batched class gathers them
-# from the matrix fragment's lanes). For each row it publishes, it convolves
-# the channel over the slot's earlier rows (rounded to A, as published) and
-# the source window's rows with `gated_delta_step`'s F32 tap chain and SiLU,
-# and writes the row's raw value to the successor window when the window keeps
-# it; the owner of a slot's first row also copies the source window rows the
-# successor keeps.
+# Metal: the `dense` projection (`dense.seismic`), segmented, in its
+# launches of up to 16 rows (the contract's row bound): the GEMVs and the
+# batched rows normalize while staging, and `normalize` stages the rows once
+# for the matrix GEMV. The qkv segment's epilogue receives every row's sum
+# of its channel (a GEMV threadgroup reads back the values it published; the
+# batched launch gathers them from the matrix fragment's lanes). For each row
+# it publishes, it convolves the channel over the slot's earlier rows
+# (rounded to A, as published) and the source window's rows with
+# `gated_delta_step`'s F32 tap chain and SiLU, and writes the row's raw value
+# to the successor window when the window keeps it; the owner of a slot's
+# first row also copies the source window rows the successor keeps.
 native gated_delta_project_convolved for metal from "metal/gated_delta_project_convolved.metal":
     static (H, PT, NM, NK, NV, W, C)
-    params (arithmetic BATCH_FROM in [5, 3, 9] default 5)
-    where MATRIX == 0 or (H % 256 == 0 and (form(QW, MATRIX) == 1 or form(GW, MATRIX) == 1 or form(AW, MATRIX) == 1 or form(BW, MATRIX) == 1))
-    scratch normalized bytes (M * H * 2) when M >= BATCH_FROM and M <= 16
-    launch gated_delta_project_convolved_normalize when M >= BATCH_FROM and M <= 16:
+    project dense segmented (qkv_weight, gate_weight, alpha_weight, beta_weight)
+    restate gemv_rows ROWS in [2, 1, 4] default 2
+    restate gemv_pair ROWS in [2, 1, 4] default 2
+    scratch normalized bytes (M * H * 2) when M >= MATRIX_FROM
+    launch gated_delta_project_convolved_normalize before batch when M >= MATRIX_FROM:
+        staging
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
-    launch gated_delta_project_convolved_gemv when M < 2:
-        params (SIMDGROUPS in [16, 8, 4, 2, 32] default 16, ROWS in [1, 2, 4] default 1, arithmetic LANES in [16, 32, 8] default 16)
-        threadgroups (ceil_div((2 * NK + NV) * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + ceil_div(NV * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + 2 * ceil_div(NV, SIMDGROUPS * ROWS * 32 / LANES), 1, 1)
-        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (min(ceil_div(H, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448) * 64)
-    launch gated_delta_project_convolved_batch when M >= BATCH_FROM and M <= 16:
-        params (BATCH_SIMDGROUPS in [8, 4, 16, 32] default 8, BATCH_ROWS in [2, 1, 4] default 1, arithmetic BATCH_PARTS in [2, 4, 1] default 2, arithmetic form MATRIX in [1, 0] default 1)
-        threadgroups (ceil_div(ceil_div((2 * NK + NV) * W, 8) * BATCH_PARTS, BATCH_SIMDGROUPS)
-            + ceil_div(ceil_div(NV * W, 8) * BATCH_PARTS, BATCH_SIMDGROUPS) + 2 * ceil_div(ceil_div(NV, 8) * BATCH_PARTS, BATCH_SIMDGROUPS), 1, 1)
-        threads_per_threadgroup (BATCH_SIMDGROUPS * 32, 1, 1)
-        shared_bytes (max(16640, min((BATCH_SIMDGROUPS * 256 + ceil_div(H, 32) * 32) * ceil_div(M, 8), 28672)))
-    launch gated_delta_project_convolved_gemv_rows when M >= 3 and M < BATCH_FROM:
-        params (SIMDGROUPS in [8, 16, 4, 2, 32] default 8, ROWS in [2, 1, 4] default 2, arithmetic LANES in [8, 16, 32] default 8)
-        threadgroups (ceil_div((2 * NK + NV) * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + ceil_div(NV * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + 2 * ceil_div(NV, SIMDGROUPS * ROWS * 32 / LANES), 1, 1)
-        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (min(ceil_div(H, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448) * 64)
-    launch gated_delta_project_convolved_gemv_pair when M == 2 and M < BATCH_FROM:
-        params (SIMDGROUPS in [8, 16, 4, 2, 32] default 8, ROWS in [2, 1, 4] default 2, arithmetic LANES in [8, 16, 32] default 8)
-        threadgroups (ceil_div((2 * NK + NV) * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + ceil_div(NV * W, SIMDGROUPS * ROWS * 32 / LANES)
-            + 2 * ceil_div(NV, SIMDGROUPS * ROWS * 32 / LANES), 1, 1)
-        threads_per_threadgroup (SIMDGROUPS * 32, 1, 1)
-        shared_bytes (min(ceil_div(H, 32) * (min(M, 2) + 2 * min(M / 3, 1) + 4 * min(M / 5, 1)), 448) * 64)
 
 fn gated_delta_step_convolved[M, B, S, NK, NV, W, T](
     projection: &tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A,
@@ -631,23 +519,38 @@ fn gated_delta_step_convolved[M, B, S, NK, NV, W, T](
         previous_bank, previous_tape, following_bank, delta, tape, norm_epsilon, epsilon, grouped,
         gate_function)
 
-# Metal: `gated_delta_step`'s launch and arithmetic, whose prologue loads the
-# convolved channels: a simdgroup L2-normalizes a q or k row with one
-# simd_sum, and the value channels are loaded as they are.
+# Metal: for M < 3, `gated_delta_step`'s launch and arithmetic, whose prologue
+# loads the convolved channels (a simdgroup L2-normalizes a q or k row with one
+# simd_sum, and the value channels are loaded as they are). For M >= 3, a
+# staging launch (`prepare`) L2-normalizes q and k once per (row, key_head) and
+# computes beta and decay once per (row, value_head) into L2-resident scratch,
+# so `prepared` drops the 16 KiB q/k threadgroup blocks and redundant prologues
+# while keeping bit-identical arithmetic (`alike`).
 native gated_delta_step_convolved for metal from "metal/gated_delta_step_convolved.metal":
     static (NK, NV, W)
     params (ROWS in [32, 16, 64] default 32)
     where W % 32 == 0 and W <= 256 and ROWS <= W and W % ROWS == 0
     scratch mixed bytes (M * NV * W * 4)
     scratch arrivals bytes (NV * 4) sync
-    launch gated_delta_step_convolved:
+    scratch qk_norm bytes (M * 2 * NK * W * 4) when M >= 3
+    scratch gates bytes (M * NV * 2 * 4) when M >= 3
+    launch gated_delta_step_convolved when M < 3:
+        threadgroups (NV, W / ROWS, B)
+        threads_per_threadgroup (128, 1, 1)
+    launch gated_delta_step_convolved_prepare when M >= 3:
+        staging
+        threadgroups (M, ceil_div(2 * NK, 4), 1)
+        threads_per_threadgroup (128, 1, 1)
+    launch gated_delta_step_convolved_prepared when M >= 3:
+        alike (gated_delta_step_convolved)
         threadgroups (NV, W / ROWS, B)
         threads_per_threadgroup (128, 1, 1)
 
 
 # Chunked state advance for large row classes: the same contract as
-# `gated_delta_step`, computed in the WY form over pieces of at most 8 rows
-# (a piece boundary at the stop row). The inputs launch convolves each row of
+# `gated_delta_step`, computed in the WY form over pieces of at most
+# METAL_CHUNK_PIECE rows on Metal and CUDA_CHUNK_PIECE on CUDA (a piece
+# boundary at the stop row). The inputs launch convolves each row of
 # every slot once into the `inputs` scratch (L2-normalized q and k, v, log
 # decay and beta). In the scan launch a threadgroup owns (`ROWS` state rows,
 # value head, slot), each simdgroup 16 state rows in registers; per piece it
@@ -655,10 +558,11 @@ native gated_delta_step_convolved for metal from "metal/gated_delta_step_convolv
 # cumulative decay, X = K S^T and Y = Q S^T, U = (I + A)^-1 diag(beta) (V - diag(gamma) X)
 # with A_ij = beta_i (gamma_i / gamma_j) k_i . k_j (j < i), outputs
 # diag(gamma) Y + (QK^T o D) U, S <- gamma_last S + U^T diag(gamma_last / gamma) K.
-# Slots of at most 16 rows (MTP verify) are not chunked: the scan advances them
-# row-sequentially with `gated_delta_step`'s bits; in a longer slot only
-# the rows before `stop` are chunked and the rows after it (whose innovations
-# feed the tape) advance row-sequentially from the published state. `ROWS`
+# Slots of at most SEQUENTIAL_ROWS rows (MTP verify) are not chunked: the scan
+# advances them row-sequentially with `gated_delta_step`'s bits; in a longer
+# slot only the rows before `stop` are chunked and the rows after it (whose
+# innovations feed the tape) advance row-sequentially from the published
+# state. `ROWS`
 # never changes result bits.
 fn gated_delta_chunk[M, B, S, NK, NV, W, C, T](
     projection: &tensor[M, (2 * NK + NV) * W + NV * W + 2 * NV] A,
@@ -675,20 +579,23 @@ fn gated_delta_chunk[M, B, S, NK, NV, W, C, T](
         previous_bank, previous_tape, following_bank, window, delta, tape, norm_epsilon, epsilon, grouped,
         gate_function)
 
-# Metal: `inputs` convolves every row once into scratch, and the scan builds
-# each piece's system in threadgroup memory and stores the raw outputs to
-# `mixed`; `gate` forms each (row, head), one simdgroup whose lanes stride the
-# head's columns, then a simd sum. (CUDA: `prepare` convolves and forms the
-# systems on tensor cores, then the scan.)
+# Metal: pieces of METAL_CHUNK_PIECE rows. `prepare` (per piece and key head)
+# convolves the piece's q, k and v rows once and forms, per value head, the
+# decayed K K^T system's inverse and Q K^T; the scan (per ROWS state rows,
+# value head, slot) keeps the state in `simdgroup_float8x8` registers, widens
+# split-F16 piece operands into F32 threadgroup buffers during staging (for
+# W <= 128; half staging fallback for W > 128), and stores the raw outputs to
+# `mixed`; `gate` forms each (row, head), one simdgroup whose lanes stride
+# the head's columns, then a simd sum.
 native gated_delta_chunk for metal from "metal/gated_delta_chunk.metal":
     static (NK, NV, W, C)
-    params (ROWS in [128, 64, 32] default 128)
-    where W % 32 == 0 and W <= 256 and W % ROWS == 0
-    scratch inputs bytes (M * ((2 * NK + NV) * W + 2 * NV) * 4)
+    params (ROWS in [32, 64, 128] default greatest where W % ROWS == 0 and ROWS <= 64 and (W > 128 or 2 * 16 * (W + 8) * 4 + 16 * (ROWS + 8) * 4 + 2048 + 144 <= device.shared_bytes_per_group) and (W <= 128 or 3 * 16 * (W + 8) * 2 + 16 * (ROWS + 8) * 2 + 1024 + 144 <= device.shared_bytes_per_group))
+    where W % 32 == 0 and W <= 256 and W % ROWS == 0 and NV % NK == 0 and NV / NK <= 8 and (W > 128 or 2 * 16 * (W + 8) * 4 + 16 * (ROWS + 8) * 4 + 2048 + 144 <= device.shared_bytes_per_group) and (W <= 128 or 3 * 16 * (W + 8) * 2 + 16 * (ROWS + 8) * 2 + 1024 + 144 <= device.shared_bytes_per_group)
+    scratch pieces bytes ((ceil_div(M, METAL_CHUNK_PIECE) + B) * (NK * 96 * W + NV * (32 * W + 1168)))
     scratch mixed bytes (M * NV * W * 4)
-    launch gated_delta_chunk_inputs:
-        threadgroups (M, ceil_div(2 * NK + NV, 4), 1)
-        threads_per_threadgroup (128, 1, 1)
+    launch gated_delta_chunk_prepare:
+        threadgroups (ceil_div(M, METAL_CHUNK_PIECE) + B, NK, 1)
+        threads_per_threadgroup (256, 1, 1)
     launch gated_delta_chunk_scan:
         threadgroups (W / ROWS, NV, B)
         threads_per_threadgroup (2 * ROWS, 1, 1)
@@ -696,78 +603,330 @@ native gated_delta_chunk for metal from "metal/gated_delta_chunk.metal":
         threadgroups (M * NV, 1, 1)
         threads_per_threadgroup (32, 1, 1)
 
-# CUDA: pieces of 16 rows. `prepare` (per piece and key head) convolves the
-# piece's q, k and v rows once and forms, per value head, the decayed K K^T
-# system's inverse and Q K^T; the scan (per ROWS state rows, value head, slot)
-# keeps the state in tensor-core accumulators and applies the slot's pieces in
-# order on f16 m16n8k16 operands (state and key as high + low pairs). Slots of
-# at most 16 rows have no pieces, and the rows after a stop row none either:
-# they advance row-sequentially in the scan with the step's bits. The scan
+# CUDA: pieces of CUDA_CHUNK_PIECE rows. `prepare` (per piece and key head)
+# convolves the piece's q, k and v rows once and forms, per value head, the
+# decayed K K^T system's inverse and Q K^T; the scan (per ROWS state rows,
+# value head, slot) keeps the state in tensor-core accumulators and applies
+# the slot's pieces in order on f16 m16n8k16 operands (state and key as high
+# + low pairs). Slots of at most SEQUENTIAL_ROWS rows have no pieces, and the
+# rows after a stop row none either: they advance row-sequentially in the
+# scan with the step's bits. The scan
 # stores the raw outputs to `mixed`, and `gate` forms each row as the step's
 # does. The scan's ROWS divides W. (Metal: an `inputs` convolution launch; the
 # systems are built in its scan.)
 native gated_delta_chunk for cuda from "cuda/gated_delta_chunk.cu":
     static (NK, NV, W, C)
-    where W % 32 == 0 and W <= 256 and W % ROWS == 0 and NV % NK == 0 and NV / NK <= 8 and NV % 4 == 0
-    scratch pieces bytes ((ceil_div(M, 16) + B) * (NK * 96 * W + NV * (32 * W + 1168)))
+    where W % 32 == 0 and W <= 256 and W % ROWS == 0 and NV % NK == 0 and NV / NK <= 8 and NV % 4 == 0 and 3 * (96 * W + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group
+    scratch pieces bytes ((ceil_div(M, CUDA_CHUNK_PIECE) + B) * (NK * 96 * W + NV * (32 * W + 1168)))
     scratch mixed bytes (M * NV * W * 4)
     launch gated_delta_chunk_prepare:
-        threadgroups (ceil_div(M, 16) + B, NK, 1)
+        threadgroups (ceil_div(M, CUDA_CHUNK_PIECE) + B, NK, 1)
         threads_per_threadgroup (256, 1, 1)
     launch gated_delta_chunk_scan:
-        params (ROWS in [128, 64, 32] default 128)
-        threadgroups (W / ROWS, NV, B + 1)
+        params (ROWS in [32, 64, 128] default greatest where W % ROWS == 0 and 3 * (96 * W + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group and (NV * (W / ROWS) >= device.units or ROWS == 32))
+        threadgroups (W / ROWS, NV, B)
         threads_per_threadgroup (2 * ROWS, 1, 1)
         shared_bytes (3 * (96 * W + 32 * ROWS + 1680) + ROWS / 16 * 16 * 17 * 4)
     launch gated_delta_chunk_gate:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (256, 1, 1)
 
-# Vulkan: `inputs` convolves and normalizes every chunked row once into
-# scratch with the step's arithmetic; the scan keeps the step's workgroup
-# geometry with each state row on 32 / ROWS lanes, so a row's dot products are
-# short per-lane chains and a group butterfly. Slots of at most 16 rows (MTP
-# verify) and zero-stop slots get the step's bits; the rows after a stop row
-# advance row-sequentially from the published state. The scan stores the raw
-# outputs to `mixed`, and `gate` forms each (head, row) as the step's does
-# beyond 8 rows.
+# Vulkan: cooperative-matrix WY form over pieces of VULKAN_CHUNK_PIECE rows
+# when the device supports f16 16x16x16 cooperative matrices with wide
+# accumulators and 32-lane subgroups (matching CUDA's split-f16 WY form), and
+# the row-sequential staged-span form otherwise. Slots of at most
+# SEQUENTIAL_ROWS rows (MTP verify) and zero-stop slots get the step's bits;
+# rows after a stop row advance row-sequentially from the published state.
+# The scan stores raw outputs to `mixed`, and `gate` forms each (head, row).
 native gated_delta_chunk for vulkan from "vulkan/gated_delta_chunk.comp":
     static (NK, NV, W, C)
-    params (ROWS in [4, 2] default 4, WARPS in [8, 4] default 8)
-    where W % 32 == 0 and W <= 256 and W % (ROWS * WARPS) == 0 and C <= 8
-    scratch inputs bytes (M * ((2 * NK + NV) * W + 2 * NV) * 4)
+    params (WY in [1, 0] default greatest where WY == 0 or (device.matrix == 1 and device.wide_accumulators == 1 and device.subgroup_width == 32 and device.max_group_threads >= 256 and NV % NK == 0 and NV / NK <= 8 and (32 * W + 128 + (NV / NK) * 304) * 4 <= device.shared_bytes_per_group and 96 * W + 160 * 32 + 1680 <= device.shared_bytes_per_group),
+            ROWS in [32, 64, 128, 4, 2] default greatest where (WY == 1 and ROWS >= 32 and W % ROWS == 0 and 2 * ROWS <= device.max_group_threads and 96 * W + 160 * ROWS + 1680 <= device.shared_bytes_per_group and (NV * (W / ROWS) >= device.units or ROWS == 32)) or (WY == 0 and ROWS <= 4),
+            WARPS in [4, 8] default 4)
+    where W % 32 == 0 and W <= 256 and C <= 8 and ((WY == 1 and WARPS == 4 and ROWS >= 32 and device.matrix == 1 and device.wide_accumulators == 1 and device.subgroup_width == 32 and device.max_group_threads >= 256 and NV % NK == 0 and NV / NK <= 8 and W % ROWS == 0 and 2 * ROWS <= device.max_group_threads and (32 * W + 128 + (NV / NK) * 304) * 4 <= device.shared_bytes_per_group and 96 * W + 160 * ROWS + 1680 <= device.shared_bytes_per_group) or (WY == 0 and ROWS <= 4 and W % (ROWS * WARPS) == 0 and WARPS * 32 <= device.max_group_threads and (8 * (2 * W + ROWS * WARPS) + 16) * 4 <= device.shared_bytes_per_group and (device.matrix == 0 or device.wide_accumulators == 0 or device.subgroup_width != 32 or device.max_group_threads < 256 or NV % NK != 0 or NV / NK > 8 or (32 * W + 128 + (NV / NK) * 304) * 4 > device.shared_bytes_per_group or 96 * W + 160 * 32 + 1680 > device.shared_bytes_per_group)))
+    scratch pieces bytes ((ceil_div(M, VULKAN_CHUNK_PIECE) + B) * (NK * 96 * W + NV * (32 * W + 1168))) when WY == 1
+    scratch inputs bytes (M * ((2 * NK + NV) * W + 2 * NV) * 4) when WY == 0
     scratch mixed bytes (M * NV * W * 4)
-    launch gated_delta_chunk_inputs:
+    launch gated_delta_chunk_prepare when WY == 1:
+        threadgroups (ceil_div(M, VULKAN_CHUNK_PIECE) + B, NK, 1)
+        threads_per_threadgroup (256, 1, 1)
+        shared_bytes ((32 * W + 128 + (NV / NK) * 304) * 4)
+    launch gated_delta_chunk_scan_wy when WY == 1:
+        threadgroups (W / ROWS, NV, B)
+        threads_per_threadgroup (2 * ROWS, 1, 1)
+        shared_bytes (96 * W + 160 * ROWS + 1680)
+    launch gated_delta_chunk_inputs when WY == 0:
         threadgroups (M, ceil_div(2 * NK + NV, 4), 1)
         threads_per_threadgroup (128, 1, 1)
-    launch gated_delta_chunk_scan:
-        threadgroups (NV, W / (ROWS * WARPS), B + 1)
+    launch gated_delta_chunk_scan when WY == 0:
+        threadgroups (NV, W / (ROWS * WARPS), B)
         threads_per_threadgroup (WARPS * 32, 1, 1)
         shared_bytes ((8 * (2 * W + ROWS * WARPS) + 16) * 4)
     launch gated_delta_chunk_gate:
-        threadgroups (NV, M, 1)
-        threads_per_threadgroup (32, 1, 1)
-        shared_bytes (128)
+        threadgroups (NV, ceil_div(M, 2), 1)
+        threads_per_threadgroup (64, 1, 1)
 
 # CPU: `inputs` convolves and normalizes each slot row once into scratch (one
-# work item per row), with the step's arithmetic; the scan advances every
-# slot row-sequentially from the staged rows, a work item per (value head,
-# ROWS state rows, slot) with private state rows, so every slot gets the
-# step's bits (no WY form: on the CPU the sequential rule is the cheaper
-# schedule). Grid z = B zeroes the raw rows no slot covers, and `gate` forms
-# each row as the step's does.
+# work item per row), with the step's arithmetic; `scan` advances short slots
+# (`<= 16` published rows) and post-stop rows row-sequentially with the step's
+# exact bits, and longer prefill prefixes in 32-token SIMD-vectorized WY chunks
+# using per-worker private scratch (16-row padded state `nr_pad * W` plus the
+# WY chunk workspace: `96 * (W + nr_pad)` f32s for `q/k/w_k` and `v/u/o` plus
+# `10240` f32-words for the 32x32 f64/f32 chunk matrices). `gate` forms each
+# row as the step's does.
 native gated_delta_chunk for cpu from "cpu/gated_delta_chunk.rs":
-    params (ROWS in [64, 32, 128] default 64)
+    static (NV)
+    params (ROWS in [128, 64, 32] default greatest where ROWS == 64 or (ROWS == 128 and NV >= device.units))
     scratch inputs bytes (M * ((2 * NK + NV) * W + 2 * NV) * 4)
     scratch mixed bytes (M * NV * W * 4)
     launch gated_delta_chunk_inputs:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
     launch gated_delta_chunk_scan:
-        threadgroups (NV, ceil_div(W, ROWS), B + 1)
+        threadgroups (NV, ceil_div(W, ROWS), B)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes ((ceil_div(min(ROWS, W), 16) * 16 * (W + 96) + 96 * W + 10240) * 4)
+    launch gated_delta_chunk_gate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (W * 8)
+
+
+# ---------------------------------------------------------------------------
+# Kimi Delta Attention (KDA): the gated delta rule with one decay per key
+# channel of each value head. Its state, window, tape and output contracts
+# are the ones above, with these differences:
+# - inputs: the convolved channels' raw row `projection[M, CH]` (q heads,
+#   k heads, v heads) and beta's input `beta[M, NV]`, the output gate's input
+#   `gate[M, NV * W]` (z) and the decay's input `decay[M, NV * W]`, each its
+#   own tensor (a general projection makes the down products of KDA's
+#   low-rank gate and decay, and `project_rows` their up products);
+# - decay: per key channel c of value head h, with input a and its own time
+#   bias, `log d = decay_lower * sigmoid(-rate[h] * (a + time_bias[h * W + c]))`
+#   (`decay_lower` < 0), and d = exp(log d) scales state column c;
+# - tape row i is (u [NV, W], k [NK, W], d [NV, W]): the decay factors of
+#   every channel, so S <- S diag(d) + u k^T replays it.
+# ---------------------------------------------------------------------------
+
+# `kimi_delta_advance`: `delta_advance` with one decay factor per key
+# channel, `log d = decay_lower * sigmoid(-rate[h] * (a + time_bias[h * W + c]))`,
+# and beta = sigmoid(b), each from its own input.
+fn kimi_delta_advance[M, B, S, NK, NV, W, T](
+    beta: &tensor[M, NV] A, gate: &tensor[M, NV * W] A, decay: &tensor[M, NV * W] A,
+    convolved: &tensor[M, (2 * NK + NV) * W] f32,
+    rate: &tensor[NV] f32, time_bias: &tensor[NV * W] f32, recurrent_norm: &tensor[W] RN,
+    segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
+    previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
+    delta: &mut tensor[S, NV, W, W] f32,
+    tape: &mut tensor[S, T, 2 * NV * W + NK * W] f32,
+    norm_epsilon: f32, epsilon: f32, decay_lower: f32, grouped: bool, gate_function: i32)
+    -> tensor[M, NV, W] A where T >= 0:
+    let mut factors = tensor[M, NV, W] f32
+    let mut row_beta = tensor[M, NV] f32
+    for row in 0..M:
+        for value_head in 0..NV:
+            row_beta[row, value_head] = 1.0 / (1.0 + exp(-f32(beta[row, value_head])))
+            for column in 0..W:
+                let channel = value_head * W + column
+                let shifted = f32(decay[row, channel]) + time_bias[channel]
+                factors[row, value_head, column] = exp(decay_lower / (1.0 + exp(rate[value_head] * shifted)))
+    return delta_advance(factors, row_beta, gate, convolved, recurrent_norm, segments, stop, previous_bank,
+        previous_tape, following_bank, delta, tape, norm_epsilon, epsilon, grouped, gate_function)
+
+# The whole oracle: the convolution, then the advance.
+fn kimi_delta_rows[M, B, S, NK, NV, W, C, T](
+    projection: &tensor[M, (2 * NK + NV) * W] A, beta: &tensor[M, NV] A,
+    gate: &tensor[M, NV * W] A, decay: &tensor[M, NV * W] A,
+    convolution: &tensor[(2 * NK + NV) * W, C] f32,
+    rate: &tensor[NV] f32, time_bias: &tensor[NV * W] f32, recurrent_norm: &tensor[W] RN,
+    segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
+    previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
+    window: &mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
+    delta: &mut tensor[S, NV, W, W] f32,
+    tape: &mut tensor[S, T, 2 * NV * W + NK * W] f32,
+    norm_epsilon: f32, epsilon: f32, decay_lower: f32, grouped: bool, gate_function: i32)
+    -> tensor[M, NV, W] A where T >= 0:
+    let convolved = gated_delta_convolve(projection, convolution, segments, stop, previous_bank,
+        previous_tape, following_bank, window)
+    return kimi_delta_advance(beta, gate, decay, convolved, rate, time_bias, recurrent_norm, segments,
+        stop, previous_bank, previous_tape, following_bank, delta, tape, norm_epsilon, epsilon,
+        decay_lower, grouped, gate_function)
+
+# Row-sequential state advance for small row classes: `gated_delta_step`'s
+# decomposition, each row staging its W decay factors per value head.
+fn kimi_delta_step[M, B, S, NK, NV, W, C, T](
+    projection: &tensor[M, (2 * NK + NV) * W] A, beta: &tensor[M, NV] A,
+    gate: &tensor[M, NV * W] A, decay: &tensor[M, NV * W] A,
+    convolution: &tensor[(2 * NK + NV) * W, C] f32,
+    rate: &tensor[NV] f32, time_bias: &tensor[NV * W] f32, recurrent_norm: &tensor[W] RN,
+    segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
+    previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
+    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
+    delta: &slab mut tensor[S, NV, W, W] f32,
+    tape: &slab mut tensor[S, T, 2 * NV * W + NK * W] f32,
+    norm_epsilon: f32, epsilon: f32, decay_lower: f32, grouped: bool, gate_function: i32,
+    slab_banks: u32) -> tensor[M, NV, W] A where T >= 0:
+    return kimi_delta_rows(projection, beta, gate, decay, convolution, rate, time_bias,
+        recurrent_norm, segments, stop, previous_bank, previous_tape, following_bank, window, delta,
+        tape, norm_epsilon, epsilon, decay_lower, grouped, gate_function)
+
+# Metal: `gated_delta_step`'s launch. A span of 2048 / W rows stages q and k
+# (W floats each), the value channels of the ROWS state rows, beta and W
+# decay factors in threadgroup memory beside the arrival flag; that must fit
+# the 32768 bytes, which refuses ROWS == W up to W = 64.
+native kimi_delta_step for metal from "metal/kimi_delta_step.metal":
+    static (NK, NV, W, C)
+    params (ROWS in [32, 16, 64] default 32)
+    where W % 32 == 0 and W <= 256 and ROWS <= W and W % ROWS == 0 and (2048 / W) * (3 * W + ROWS + 1) * 4 + 4 <= device.shared_bytes_per_group
+    scratch mixed bytes (M * NV * W * 4)
+    scratch arrivals bytes (NV * 4) sync
+    launch kimi_delta_step:
+        threadgroups (NV, W / ROWS, B)
+        threads_per_threadgroup (128, 1, 1)
+
+# CUDA: `gated_delta_step`'s launch and default, staging W decay factors
+# per row.
+native kimi_delta_step for cuda from "cuda/kimi_delta_step.cu":
+    static (NK, NV, W, C)
+    where W % 32 == 0 and NV % 4 == 0
+    scratch mixed bytes (M * NV * W * 4)
+    scratch arrivals bytes (NV * 4) sync
+    launch kimi_delta_step:
+        params (ROWS in [2, 4] default 4, WARPS in [4, 8] default 8)
+        threadgroups (NV, W / (ROWS * WARPS), B)
+        threads_per_threadgroup (WARPS * 32, 1, 1)
+
+# Vulkan: `gated_delta_step`'s launches; shared: a span's prepared q | k | v
+# channels, beta and the W decay factors of each row.
+native kimi_delta_step for vulkan from "vulkan/kimi_delta_step.comp":
+    static (NK, NV, W, C)
+    params (ROWS in [2, 4] default 2, WARPS in [4, 8] default 4)
+    where W % 32 == 0 and W <= 256 and W % (ROWS * WARPS) == 0 and C <= 8 and 8 * (3 * W + ROWS * WARPS + 1) * 4 <= device.shared_bytes_per_group
+    scratch mixed bytes (M * NV * W * 4)
+    launch kimi_delta_step:
+        threadgroups (NV, W / (ROWS * WARPS), B)
+        threads_per_threadgroup (WARPS * 32, 1, 1)
+        shared_bytes (8 * (3 * W + ROWS * WARPS + 1) * 4)
+    launch kimi_delta_step_gate:
+        threadgroups (NV, ceil_div(M, 2), 1)
+        threads_per_threadgroup (64, 1, 1)
+
+# CPU: `gated_delta_step`'s work items; private bytes: the state rows, the
+# key head's q and k, the rows' v and the head's W decay factors.
+native kimi_delta_step for cpu from "cpu/kimi_delta_step.rs":
+    params (ROWS in [32, 16, 64, 128] default 32)
+    scratch mixed bytes (M * NV * W * 4)
+    project quantized emits (result 0 over (M, NV * W))
+    launch kimi_delta_step:
+        threadgroups (NV, ceil_div(W, ROWS), B)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes ((min(ROWS, W) * W + 3 * W + min(ROWS, W)) * 4)
+    launch kimi_delta_step_gate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+        shared_bytes (W * 8)
+
+# Chunked state advance for large row classes: `gated_delta_chunk`'s
+# contract and pieces (METAL_CHUNK_PIECE rows on Metal, CUDA_CHUNK_PIECE on
+# CUDA), with G_i the vector of the channels' cumulative log decays from the
+# piece's start and the decay inside the products:
+#        A_ij = beta_i sum_c k_ic k_jc exp(G_ic - G_jc)   (j < i),
+#        D_ij = sum_c q_ic k_jc exp(G_ic - G_jc)          (j <= i),
+#        X = (K o exp G) S^T,  Y = (Q o exp G) S^T,  U = T diag(beta) (V - X),
+#        out = Y + D U,  S^T <- diag(exp G_last) S^T + (K o exp(G_last - G))^T U.
+# Slots of at most SEQUENTIAL_ROWS rows and the rows after a stop row advance
+# row-sequentially with `kimi_delta_step`'s bits. `ROWS` never changes result
+# bits.
+fn kimi_delta_chunk[M, B, S, NK, NV, W, C, T](
+    projection: &tensor[M, (2 * NK + NV) * W] A, beta: &tensor[M, NV] A,
+    gate: &tensor[M, NV * W] A, decay: &tensor[M, NV * W] A,
+    convolution: &tensor[(2 * NK + NV) * W, C] f32,
+    rate: &tensor[NV] f32, time_bias: &tensor[NV * W] f32, recurrent_norm: &tensor[W] RN,
+    segments: &tensor[B + 1, 2] i32, stop: &tensor[B] i32,
+    previous_bank: &tensor[B] i32, previous_tape: &tensor[B] i32, following_bank: &tensor[B] i32,
+    window: &slab mut tensor[S, C - 1 + T, (2 * NK + NV) * W] A,
+    delta: &slab mut tensor[S, NV, W, W] f32,
+    tape: &slab mut tensor[S, T, 2 * NV * W + NK * W] f32,
+    norm_epsilon: f32, epsilon: f32, decay_lower: f32, grouped: bool, gate_function: i32,
+    slab_banks: u32) -> tensor[M, NV, W] A where T >= 0:
+    return kimi_delta_rows(projection, beta, gate, decay, convolution, rate, time_bias,
+        recurrent_norm, segments, stop, previous_bank, previous_tape, following_bank, window, delta,
+        tape, norm_epsilon, epsilon, decay_lower, grouped, gate_function)
+
+# Metal: `gated_delta_chunk`'s pieces of METAL_CHUNK_PIECE rows, where
+# `prepare` forms, per value head, the decayed operand rows Q o exp G,
+# K o exp G and K o exp(G_last - G) and the channels' exp(G_last), and the
+# scan stages those.
+native kimi_delta_chunk for metal from "metal/kimi_delta_chunk.metal":
+    static (NK, NV, W, C)
+    params (ROWS in [32, 64, 128] default greatest where W % ROWS == 0 and ROWS <= 64 and 2 * 16 * (W + 8) * 4 + 16 * (ROWS + 8) * 4 + 2048 + W * 4 <= device.shared_bytes_per_group)
+    where W % 32 == 0 and W <= 128 and W % ROWS == 0 and NV % NK == 0 and NV / NK <= 8 and 2 * 16 * (W + 8) * 4 + 16 * (ROWS + 8) * 4 + 2048 + W * 4 <= device.shared_bytes_per_group
+    scratch pieces bytes ((ceil_div(M, METAL_CHUNK_PIECE) + B) * NV * (196 * W + 1024))
+    scratch mixed bytes (M * NV * W * 4)
+    launch kimi_delta_chunk_prepare:
+        threadgroups (ceil_div(M, METAL_CHUNK_PIECE) + B, NK, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch kimi_delta_chunk_scan:
+        threadgroups (W / ROWS, NV, B)
+        threads_per_threadgroup (2 * ROWS, 1, 1)
+    launch kimi_delta_chunk_gate:
+        threadgroups (M * NV, 1, 1)
+        threads_per_threadgroup (32, 1, 1)
+
+# CUDA: `gated_delta_chunk`'s pieces of CUDA_CHUNK_PIECE rows, where
+# `prepare` forms, per value head, the decayed operand rows Q o exp G,
+# K o exp G and K o exp(G_last - G) and the channels' exp(G_last), and the
+# scan stages those.
+native kimi_delta_chunk for cuda from "cuda/kimi_delta_chunk.cu":
+    static (NK, NV, W, C)
+    where W % 32 == 0 and W <= 128 and W % ROWS == 0 and NV % NK == 0 and NV / NK <= 8 and NV % 4 == 0 and 3 * (164 * W + 32 * ROWS + 1536) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group
+    scratch pieces bytes ((ceil_div(M, CUDA_CHUNK_PIECE) + B) * NV * (196 * W + 1024))
+    scratch mixed bytes (M * NV * W * 4)
+    launch kimi_delta_chunk_prepare:
+        threadgroups (ceil_div(M, CUDA_CHUNK_PIECE) + B, NK, 1)
+        threads_per_threadgroup (256, 1, 1)
+    launch kimi_delta_chunk_scan:
+        params (ROWS in [32, 64, 128] default greatest where W % ROWS == 0 and 3 * (164 * W + 32 * ROWS + 1536) + ROWS / 16 * 16 * 17 * 4 <= device.shared_bytes_per_group and (2 * NV * (W / ROWS) >= device.units or ROWS == 32))
+        threadgroups (W / ROWS, NV, B)
+        threads_per_threadgroup (2 * ROWS, 1, 1)
+        shared_bytes (3 * (164 * W + 32 * ROWS + 1536) + ROWS / 16 * 16 * 17 * 4)
+    launch kimi_delta_chunk_gate:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (256, 1, 1)
+
+# Vulkan: `gated_delta_chunk`'s launches, staging W decay factors per value
+# head and row.
+native kimi_delta_chunk for vulkan from "vulkan/kimi_delta_chunk.comp":
+    static (NK, NV, W, C)
+    params (ROWS in [4, 2] default 4, WARPS in [8, 4] default 8)
+    where W % 32 == 0 and W <= 256 and W % (ROWS * WARPS) == 0 and C <= 8 and 8 * (3 * W + ROWS * WARPS + 1) * 4 <= device.shared_bytes_per_group
+    scratch inputs bytes (M * ((2 * NK + NV) * W + NV + NV * W) * 4)
+    scratch mixed bytes (M * NV * W * 4)
+    launch kimi_delta_chunk_inputs:
+        threadgroups (M, ceil_div(2 * NK + NV, 4), 1)
+        threads_per_threadgroup (128, 1, 1)
+    launch kimi_delta_chunk_scan:
+        threadgroups (NV, W / (ROWS * WARPS), B)
+        threads_per_threadgroup (WARPS * 32, 1, 1)
+        shared_bytes (8 * (3 * W + ROWS * WARPS + 1) * 4)
+    launch kimi_delta_chunk_gate:
+        threadgroups (NV, ceil_div(M, 2), 1)
+        threads_per_threadgroup (64, 1, 1)
+
+# CPU: `gated_delta_chunk`'s launches, staging W decay factors per value head
+# and row.
+native kimi_delta_chunk for cpu from "cpu/kimi_delta_chunk.rs":
+    params (ROWS in [64, 32, 128] default 64)
+    scratch inputs bytes (M * ((2 * NK + NV) * W + NV + NV * W) * 4)
+    scratch mixed bytes (M * NV * W * 4)
+    launch kimi_delta_chunk_inputs:
+        threadgroups (M, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+    launch kimi_delta_chunk_scan:
+        threadgroups (NV, ceil_div(W, ROWS), B)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (min(ROWS, W) * W * 4)
-    launch gated_delta_chunk_gate:
+    launch kimi_delta_chunk_gate:
         threadgroups (M, 1, 1)
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (W * 8)

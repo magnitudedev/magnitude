@@ -6,7 +6,7 @@ import type { MagnitudeHealthResponse } from "@magnitudedev/acn-protocol"
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpServer, HttpServerRequest, HttpServerResponse } from "@effect/platform"
 import * as HttpLayerRouter from "@effect/platform/HttpLayerRouter"
 import { Rpc, RpcClient, RpcGroup, RpcSerialization, RpcServer } from "@effect/rpc"
-import { Cause, Context, Effect, Exit, Layer, Option, Queue, Schema, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Layer, Option, Queue, Schema, Scope, Stream } from "effect"
 import { networkInterfaces } from "node:os"
 import { LOOPBACK_ONLY, type NetworkAccess } from "@magnitudedev/storage"
 import { IcnBinaryNotFound } from "@magnitudedev/icn"
@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest"
 import { ACN_INSTANCE_ID } from "./identity"
 import { makeAcnServiceLifecycle } from "./service-lifecycle"
 import { makeRemoteAccess } from "./remote-access"
-import { ACN_PUBLIC_PORT, acnRpcServerOptions, acnStartupFailureDetail, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
+import { ACN_PUBLIC_PORT, AcnServerBindError, acnRpcServerOptions, acnStartupFailureDetail, bindHttpServer, installAcnHealthRoutes, installAcnPublicRoutes, launchAcnServer, readNetworkAccess } from "./server"
 
 describe("ACN startup failure presentation", () => {
   it("finishes a delayed stopping report after application acquisition fails", async () => {
@@ -121,7 +121,7 @@ describe("ACN public HTTP listener", () => {
         Effect.provideService(RpcServer.Protocol, protocol),
         Effect.forkScoped,
       )
-      yield* lifecycle.becomeReady(rpcRouter.asHttpEffect().pipe(Effect.orDie), Option.none())
+      yield* lifecycle.becomeReady({ local: rpcRouter.asHttpEffect().pipe(Effect.orDie), remote: Option.none() }, Option.none())
 
       expect((yield* http.get(`${origin}/health`)).status).toBe(200)
       expect((yield* rpc(origin, undefined)).status).toBe(409)
@@ -152,7 +152,7 @@ describe("ACN public HTTP listener", () => {
 
 describe("ACN network access", () => {
   const network: NetworkAccess = {
-    enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-test-key"), requireApiKey: true, allowedHosts: ["my-mac.local"], warning: Option.none(),
+    enabled: true, bind: "0.0.0.0", apiKey: Option.some("mag-test-key"), requireApiKey: true, remoteApp: false, allowedHosts: ["my-mac.local"], warning: Option.none(),
   }
   it("keeps loopback callers unchanged and gates remote callers by key, host, and route", async () => {
     const external = externalAddress()
@@ -169,22 +169,33 @@ describe("ACN network access", () => {
       yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL(icnOrigin), clientOptions: { headers: {} } }, remoteAccess)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
       const rpcRouter = yield* HttpLayerRouter.make
-      yield* lifecycle.becomeReady(rpcRouter.asHttpEffect().pipe(Effect.orDie), Option.none())
+      yield* rpcRouter.add("POST", "/rpc", Effect.succeed(HttpServerResponse.text("local-dispatched")))
+      yield* lifecycle.becomeReady({ local: rpcRouter.asHttpEffect().pipe(Effect.orDie), remote: Option.none() }, Option.none())
       const local = loopbackOrigin(port)
       const remote = `http://${external}:${port}`
       const get = (url: string, headers: Record<string, string> = {}) => http.execute(HttpClientRequest.get(url, { headers }))
-      const rpc = (base: string) => http.execute(HttpClientRequest.post(`${base}/rpc`, { headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID }, body: HttpBody.text("{}\n", "application/ndjson") }))
+      const rpc = (base: string, headers: Record<string, string> = {}) => http.execute(HttpClientRequest.post(`${base}/rpc`, { headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID, ...headers }, body: HttpBody.text("{}\n", "application/ndjson") }))
 
       const localHealth = yield* get(`${local}/health`)
       expect(localHealth.status).toBe(200)
       expect(yield* localHealth.text).toContain('"id"')
       expect((yield* get(`${local}/inference/v1/models`)).status).toBe(200)
-      expect((yield* rpc(local)).status).not.toBe(403)
+      expect((yield* rpc(local)).status).toBe(200)
 
+      // Native network access exposes inference and minimal readiness only; web UI, /auth, and /rpc are 403 remotely.
       const remoteHealth = yield* get(`${remote}/health`)
       expect(remoteHealth.status).toBe(200)
       expect(yield* remoteHealth.text).not.toContain('"id"')
-      expect((yield* rpc(remote)).status).toBe(401)
+      expect((yield* get(`${remote}/`)).status).toBe(403)
+      expect((yield* get(`${remote}/models`)).status).toBe(403)
+      expect((yield* get(`${remote}/auth/session`)).status).toBe(403)
+      expect((yield* http.execute(HttpClientRequest.post(`${remote}/auth/session`, {
+        headers: { origin: remote },
+        body: HttpBody.text(JSON.stringify({ key: "mag-test-key" }), "application/json"),
+      }))).status).toBe(403)
+      expect((yield* http.execute(HttpClientRequest.post(`${remote}/auth/session/end`, { headers: { origin: remote } }))).status).toBe(403)
+      expect((yield* rpc(remote)).status).toBe(403)
+      expect((yield* rpc(remote, { authorization: "Bearer mag-test-key", origin: remote })).status).toBe(403)
       const unauthenticated = yield* get(`${remote}/inference/v1/models`)
       expect(unauthenticated.status).toBe(401)
       expect(unauthenticated.headers["www-authenticate"]).toContain("Bearer")
@@ -197,7 +208,12 @@ describe("ACN network access", () => {
         expect((yield* get(`${remote}${path}`)).status).toBe(401)
       }
       expect((yield* get(`${remote}/INFERENCE/v1/models`, { authorization: "Bearer mag-test-key" })).status).toBe(200)
-      expect((yield* http.execute(HttpClientRequest.post(`${remote}/%72pc`, { headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID }, body: HttpBody.text("{}\n", "application/ndjson") }))).status).toBe(401)
+      for (const rpcPath of ["/%72pc", "/RPC", "//rpc"]) {
+        expect((yield* http.execute(HttpClientRequest.post(`${remote}${rpcPath}`, { headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID }, body: HttpBody.text("{}\n", "application/ndjson") }))).status).toBe(403)
+      }
+      for (const authPath of ["/%61uth/session", "/AUTH/session"]) {
+        expect((yield* get(`${remote}${authPath}`)).status).toBe(403)
+      }
 
       const preflight = yield* http.execute(HttpClientRequest.options(`${remote}/inference/v1/models`, { headers: { origin: "http://localhost:3000" } }))
       expect(preflight.status).toBe(204)
@@ -209,25 +225,64 @@ describe("ACN network access", () => {
       expect((yield* get(`${remote}/health`, { host: "mac.tail1234.ts.net" })).status).toBe(200)
     })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
   })
-  it("admits a browser on another device that signed in with the key, only from its own pages", async () => {
+  it("in container mode, admits a signed-in browser only from its own pages and enforces the remote RPC allowlist", async () => {
     const external = externalAddress()
     if (external === undefined) return
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const http = yield* HttpClient.HttpClient
       const lifecycle = yield* makeAcnServiceLifecycle()
       const publicRouter = yield* HttpLayerRouter.make
-      const remoteAccess = yield* makeRemoteAccess(network)
-      yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess)
+      const remoteAccess = yield* makeRemoteAccess({ ...network, remoteApp: true })
+      yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess, true)
       yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL("http://127.0.0.1:1"), clientOptions: { headers: {} } }, remoteAccess)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
-      const rpcRouter = yield* HttpLayerRouter.make
-      yield* rpcRouter.add("POST", "/rpc", Effect.succeed(HttpServerResponse.text("dispatched")))
-      yield* lifecycle.becomeReady(rpcRouter.asHttpEffect().pipe(Effect.orDie), Option.none())
+      const AllowedRpc = Rpc.make("Allowed", { success: Schema.String })
+      const LocalOnlyRpc = Rpc.make("LocalOnly", { success: Schema.String })
+      const LocalGroup = RpcGroup.make(AllowedRpc, LocalOnlyRpc)
+      const RemoteGroup = RpcGroup.make(AllowedRpc)
+      let localOnlyCalls = 0
+      const handlers = LocalGroup.toLayer({
+        Allowed: () => Effect.succeed("allowed-ok"),
+        LocalOnly: () => Effect.sync(() => { localOnlyCalls += 1; return "local-only-ok" }),
+      })
+      const localRpcRouter = yield* HttpLayerRouter.make
+      const localProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
+        Effect.provideService(HttpLayerRouter.HttpRouter, localRpcRouter),
+        Effect.provide(RpcSerialization.layerNdjson),
+      )
+      yield* RpcServer.make(LocalGroup, acnRpcServerOptions).pipe(
+        Effect.provide(handlers),
+        Effect.provideService(RpcServer.Protocol, localProtocol),
+        Effect.forkScoped,
+      )
+      const remoteRpcRouter = yield* HttpLayerRouter.make
+      const remoteProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
+        Effect.provideService(HttpLayerRouter.HttpRouter, remoteRpcRouter),
+        Effect.provide(RpcSerialization.layerNdjson),
+      )
+      yield* RpcServer.make(RemoteGroup, acnRpcServerOptions).pipe(
+        Effect.provide(handlers),
+        Effect.provideService(RpcServer.Protocol, remoteProtocol),
+        Effect.forkScoped,
+      )
+      yield* lifecycle.becomeReady(
+        {
+          local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
+          remote: Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie)),
+        },
+        Option.none(),
+      )
       const local = loopbackOrigin(port)
       const remote = `http://${external}:${port}`
       const send = (method: "GET" | "POST", url: string, headers: Record<string, string> = {}, body?: string) => http.execute(
         (method === "GET" ? HttpClientRequest.get(url, { headers }) : HttpClientRequest.post(url, { headers, body: HttpBody.text(body ?? "{}", "application/json") })))
-      const rpc = (headers: Record<string, string>) => send("POST", `${remote}/rpc`, { "x-magnitude-acn-id": ACN_INSTANCE_ID, ...headers })
+      const rpcCall = (base: string, tag: string, headers: Record<string, string> = {}) => http.execute(
+        HttpClientRequest.post(`${base}/rpc`, {
+          headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID, ...headers },
+          body: HttpBody.text(`${JSON.stringify({ _tag: "Request", id: "1", tag, payload: {}, headers: [] })}\n`, "application/ndjson"),
+        }),
+      )
+      const rpc = (headers: Record<string, string>, tag = "Allowed") => rpcCall(remote, tag, headers)
       const status = (url: string, headers: Record<string, string> = {}) => send("GET", `${url}/auth/session`, headers).pipe(Effect.flatMap(response => response.json))
 
       expect(yield* status(local)).toEqual({ _tag: "Local" })
@@ -251,7 +306,18 @@ describe("ACN network access", () => {
 
       expect(yield* status(remote, { cookie })).toEqual({ _tag: "SignedIn" })
       expect(yield* (yield* send("GET", `${remote}/health`, { cookie })).text).toContain('"id"')
-      expect((yield* rpc({ cookie, origin: remote })).status).toBe(200)
+      const allowedRemote = yield* rpc({ cookie, origin: remote }, "Allowed")
+      expect(allowedRemote.status).toBe(200)
+      expect(yield* allowedRemote.text).toContain("allowed-ok")
+      // Local-only RPCs are never dispatched through the remote RPC server, while loopback still runs them.
+      const blockedRemote = yield* rpc({ cookie, origin: remote }, "LocalOnly")
+      expect(yield* blockedRemote.text).not.toContain("local-only-ok")
+      expect(localOnlyCalls).toBe(0)
+      const allowedLocal = yield* rpcCall(local, "LocalOnly")
+      expect(allowedLocal.status).toBe(200)
+      expect(yield* allowedLocal.text).toContain("local-only-ok")
+      expect(localOnlyCalls).toBe(1)
+
       expect((yield* rpc({ cookie })).status).toBe(403)
       expect((yield* rpc({ cookie, origin: "http://evil.com" })).status).toBe(403)
       expect((yield* rpc({ cookie: "magnitude_session=forged", origin: remote })).status).toBe(401)
@@ -263,6 +329,101 @@ describe("ACN network access", () => {
       expect(ended.headers["set-cookie"]).toContain("Max-Age=0")
       expect((yield* rpc({ cookie, origin: remote })).status).toBe(401)
       expect(yield* (yield* send("GET", `${remote}/health`, { cookie })).text).not.toContain('"id"')
+    })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
+  })
+  it("in native mode with remoteApp: true (even when requireApiKey: false), serves web app, requires key sign-in, enforces remote RPC allowlist, and keeps native Host rules", async () => {
+    const external = externalAddress()
+    if (external === undefined) return
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const http = yield* HttpClient.HttpClient
+      const lifecycle = yield* makeAcnServiceLifecycle()
+      const icn = yield* HttpLayerRouter.make
+      yield* icn.add("GET", "/v1/models", Effect.succeed(HttpServerResponse.text("inference models")))
+      const icnOrigin = loopbackOrigin(yield* listen(icn, 0))
+      const publicRouter = yield* HttpLayerRouter.make
+      const nativeRemoteNetwork: NetworkAccess = {
+        ...network,
+        requireApiKey: false,
+        remoteApp: true,
+      }
+      const remoteAccess = yield* makeRemoteAccess(nativeRemoteNetwork)
+      // container = false: native installation with opt-in remoteApp
+      yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess, false)
+      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL(icnOrigin), clientOptions: { headers: {} } }, remoteAccess)
+      const port = yield* listen(publicRouter, 0, "0.0.0.0")
+
+      const AllowedRpc = Rpc.make("GetNetworkAccess", { success: Schema.String })
+      const LocalOnlyRpc = Rpc.make("SetNetworkAccess", { success: Schema.String })
+      const LocalGroup = RpcGroup.make(AllowedRpc, LocalOnlyRpc)
+      const RemoteGroup = RpcGroup.make(AllowedRpc)
+      let setNetworkCalls = 0
+      const handlers = LocalGroup.toLayer({
+        GetNetworkAccess: () => Effect.succeed("read-ok"),
+        SetNetworkAccess: () => Effect.sync(() => { setNetworkCalls += 1; return "write-ok" }),
+      })
+      const localRpcRouter = yield* HttpLayerRouter.make
+      const localProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
+        Effect.provideService(HttpLayerRouter.HttpRouter, localRpcRouter),
+        Effect.provide(RpcSerialization.layerNdjson),
+      )
+      yield* RpcServer.make(LocalGroup, acnRpcServerOptions).pipe(
+        Effect.provide(handlers),
+        Effect.provideService(RpcServer.Protocol, localProtocol),
+        Effect.forkScoped,
+      )
+      const remoteRpcRouter = yield* HttpLayerRouter.make
+      const remoteProtocol = yield* RpcServer.makeProtocolHttpRouter({ path: "/rpc" }).pipe(
+        Effect.provideService(HttpLayerRouter.HttpRouter, remoteRpcRouter),
+        Effect.provide(RpcSerialization.layerNdjson),
+      )
+      yield* RpcServer.make(RemoteGroup, acnRpcServerOptions).pipe(
+        Effect.provide(handlers),
+        Effect.provideService(RpcServer.Protocol, remoteProtocol),
+        Effect.forkScoped,
+      )
+      yield* lifecycle.becomeReady(
+        {
+          local: localRpcRouter.asHttpEffect().pipe(Effect.orDie),
+          remote: Option.some(remoteRpcRouter.asHttpEffect().pipe(Effect.orDie)),
+        },
+        Option.none(),
+      )
+
+      const remote = `http://${external}:${port}`
+      const send = (method: "GET" | "POST", url: string, headers: Record<string, string> = {}, body?: string) => http.execute(
+        method === "GET"
+          ? HttpClientRequest.get(url, { headers })
+          : HttpClientRequest.post(url, { headers, body: HttpBody.text(body ?? "{}", "application/json") }),
+      )
+      const rpcCall = (tag: string, headers: Record<string, string> = {}) => http.execute(
+        HttpClientRequest.post(`${remote}/rpc`, {
+          headers: { "x-magnitude-acn-id": ACN_INSTANCE_ID, ...headers },
+          body: HttpBody.text(`${JSON.stringify({ _tag: "Request", id: "1", tag, payload: {}, headers: [] })}\n`, "application/ndjson"),
+        }),
+      )
+
+      // Web app is not 403 remotely (even if built assets aren't present in test env, it serves web app route rather than 403).
+      expect((yield* send("GET", `${remote}/`)).status).not.toBe(403)
+      // Tailscale MagicDNS host is accepted, while Docker-only arbitrary-host-with-key relaxation stays OFF.
+      expect((yield* send("GET", `${remote}/health`, { host: "box.tail1234.ts.net" })).status).toBe(200)
+      expect((yield* send("GET", `${remote}/health`, { host: "magnitude:10100", authorization: "Bearer mag-test-key" })).status).toBe(421)
+      // Inference allows keyless when requireApiKey: false, while remote web UI still requires sign-in.
+      expect((yield* send("GET", `${remote}/inference/v1/models`)).status).toBe(200)
+      expect(yield* (yield* send("GET", `${remote}/auth/session`)).json).toEqual({ _tag: "SignInRequired", keyConfigured: true })
+      expect((yield* rpcCall("GetNetworkAccess", { origin: remote })).status).toBe(401)
+      expect((yield* send("POST", `${remote}/auth/session`, { origin: remote }, JSON.stringify({ key: "wrong" }))).status).toBe(401)
+
+      const signedIn = yield* send("POST", `${remote}/auth/session`, { origin: remote }, JSON.stringify({ key: "mag-test-key" }))
+      expect(signedIn.status).toBe(204)
+      const cookie = (signedIn.headers["set-cookie"] ?? "").split(";")[0]!
+
+      expect(yield* (yield* send("GET", `${remote}/health`, { cookie })).text).toContain('"id"')
+      const allowed = yield* rpcCall("GetNetworkAccess", { cookie, origin: remote })
+      expect(allowed.status).toBe(200)
+      expect(yield* allowed.text).toContain("read-ok")
+      const blocked = yield* rpcCall("SetNetworkAccess", { cookie, origin: remote })
+      expect(yield* blocked.text).not.toContain("write-ok")
+      expect(setNetworkCalls).toBe(0)
     })).pipe(Effect.provide(Layer.merge(FetchHttpClient.layer, BunContext.layer))))
   })
   it("refuses non-local hosts and never gates while loopback only", async () => {
@@ -309,6 +470,7 @@ describe("network access read at startup", () => {
     withDataDir({ network: { enabled: true }, unknownSetting: 1 }, async dataDir => {
       const network = await read(dataDir)
       expect(network.enabled).toBe(true)
+      expect(network.remoteApp).toBe(false)
       expect(Option.getOrThrow(network.apiKey)).toMatch(/^mag-/)
       const config = await saved(dataDir)
       expect(config.network.apiKey).toBe(Option.getOrThrow(network.apiKey))
@@ -316,12 +478,32 @@ describe("network access read at startup", () => {
       expect(config.unknownSetting).toBe(1)
       expect((await read(dataDir)).apiKey).toEqual(network.apiKey)
     }))
+  it("makes and saves a key when remoteApp is enabled even if requireApiKey is false", () =>
+    withDataDir({ network: { enabled: true, requireApiKey: false, remoteApp: true } }, async dataDir => {
+      const network = await read(dataDir)
+      expect(network.enabled).toBe(true)
+      expect(network.requireApiKey).toBe(false)
+      expect(network.remoteApp).toBe(true)
+      expect(Option.getOrThrow(network.apiKey)).toMatch(/^mag-/)
+      const config = await saved(dataDir)
+      expect(config.network.apiKey).toBe(Option.getOrThrow(network.apiKey))
+      expect(config.network.remoteApp).toBe(true)
+    }))
+  it("does not generate a key when requireApiKey and remoteApp are both false", () =>
+    withDataDir({ network: { enabled: true, requireApiKey: false } }, async dataDir => {
+      const network = await read(dataDir)
+      expect(network.enabled).toBe(true)
+      expect(network.requireApiKey).toBe(false)
+      expect(network.remoteApp).toBe(false)
+      expect(network.apiKey).toEqual(Option.none())
+      expect((await saved(dataDir)).network.apiKey).toBeUndefined()
+    }))
   const container = (key?: string) => Option.some({ networkKey: Option.fromNullable(key), allowedHosts: [] })
   const readIn = (dataDir: string, key?: string) => Effect.runPromise(readNetworkAccess(dataDir, container(key)).pipe(Effect.provide(BunContext.layer)))
   it("turns network access on in a container without a network block, and saves only the key it makes", () =>
     withDataDir({ unknownSetting: 1 }, async dataDir => {
       const network = await readIn(dataDir)
-      expect([network.enabled, network.bind, network.requireApiKey]).toEqual([true, "0.0.0.0", true])
+      expect([network.enabled, network.bind, network.requireApiKey, network.remoteApp]).toEqual([true, "0.0.0.0", true, true])
       const config = await saved(dataDir)
       expect(config.network).toEqual({ enabled: false, requireApiKey: true, allowedHosts: [], apiKey: Option.getOrThrow(network.apiKey) })
       expect(config.unknownSetting).toBe(1)
@@ -365,6 +547,105 @@ describe("network access read at startup", () => {
       expect(await read(dataDir)).toEqual(LOOPBACK_ONLY)
       expect((await saved(dataDir)).network.apiKey).toBeUndefined()
     }))
+})
+
+describe("HTTP bind error classification and stale bind fallback", () => {
+  it("reports EADDRNOTAVAIL for an address not on any local interface instead of port-in-use", async () => {
+    const exit = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const scope = yield* Scope.Scope
+      return yield* bindHttpServer("192.0.2.1", 0, scope)
+    })).pipe(Effect.exit))
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) {
+      const failure = Cause.failureOption(exit.cause)
+      expect(Option.isSome(failure)).toBe(true)
+      if (Option.isSome(failure)) {
+        expect(failure.value).toBeInstanceOf(AcnServerBindError)
+        expect(failure.value.code).toEqual(Option.some("EADDRNOTAVAIL"))
+        expect(failure.value.message).toContain("192.0.2.1")
+        expect(failure.value.message).toContain("not available on any local network interface")
+        expect(failure.value.message).not.toContain("in use")
+      }
+    }
+  })
+
+  it("reports EADDRINUSE when the port on a local address is already occupied", async () => {
+    const holder = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") })
+    const occupiedPort = holder.port
+    expect(occupiedPort).toBeDefined()
+    try {
+      const exit = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const scope = yield* Scope.Scope
+        return yield* bindHttpServer("127.0.0.1", occupiedPort!, scope)
+      })).pipe(Effect.exit))
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        const failure = Cause.failureOption(exit.cause)
+        expect(Option.isSome(failure)).toBe(true)
+        if (Option.isSome(failure)) {
+          expect(failure.value).toBeInstanceOf(AcnServerBindError)
+          expect(failure.value.code).toEqual(Option.some("EADDRINUSE"))
+          expect(failure.value.message).toContain(`port ${occupiedPort} is already in use`)
+        }
+      }
+    } finally {
+      holder.stop(true)
+    }
+  })
+
+  it("falls back to loopback when configured network.bind is unavailable instead of crash-looping", async () => {
+    const root = await mkdtemp(join(tmpdir(), "magnitude-stale-bind-"))
+    const delivered: MagnitudeHealthResponse[] = []
+    vi.stubEnv("MAGNITUDE_ICN_PATH", join(root, "absent-installation.json"))
+    try {
+      await Bun.write(join(root, "config.json"), JSON.stringify({
+        network: {
+          enabled: true,
+          bind: "192.0.2.1",
+          requireApiKey: true,
+          apiKey: "mag-stale-bind-test",
+          allowedHosts: [],
+        },
+      }))
+      const shutdown = Effect.runSync(Deferred.make<void>())
+      // Allocate a free ephemeral port so we can probe /health while startup runs.
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() })
+      const port = probe.port!
+      probe.stop(true)
+
+      let sawHealth = false
+      const result = await Effect.runPromise(launchAcnServer({ dataDir: root, port }, {
+        awaitStart: Effect.void,
+        awaitShutdown: Deferred.await(shutdown),
+        ownerState: Stream.never,
+        request: () => Effect.never,
+        reportHealth: health => Effect.gen(function* () {
+          delivered.push(health)
+          if (health.state._tag === "Starting" && !sawHealth) {
+            const response = yield* Effect.tryPromise(() => fetch(`http://127.0.0.1:${port}/health`)).pipe(Effect.option)
+            if (Option.isSome(response) && response.value.status === 503) {
+              const body = yield* Effect.tryPromise(() => response.value.json() as Promise<{ service?: string }>).pipe(Effect.option)
+              if (Option.isSome(body) && body.value.service === "magnitude-acn") sawHealth = true
+            }
+          }
+        }),
+      }).pipe(Effect.exit, Effect.provide([BunContext.layer, FetchHttpClient.layer])))
+
+      // The server bound 127.0.0.1, served /health, and only stopped later when the missing test ICN failed to resolve.
+      expect(sawHealth).toBe(true)
+      expect(delivered.some(item => item.state._tag === "Starting")).toBe(true)
+      expect(Exit.isFailure(result)).toBe(true)
+      const terminal = delivered.at(-1)?.state
+      expect(terminal?._tag).toBe("Stopping")
+      if (terminal?._tag === "Stopping") {
+        expect(terminal.reason).toBe("startup-failed")
+        expect(Option.getOrElse(terminal.safeDetail, () => "")).not.toContain("in use")
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
 
 const DefectRpcs = RpcGroup.make(

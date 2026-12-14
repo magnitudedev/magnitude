@@ -1,10 +1,10 @@
 import { Cause, FiberId, Option } from "effect"
-import { CatalogFormModelIdSchema, LocalInferenceDeviceIdSchema, LocalModelMutationFailed } from "@magnitudedev/sdk"
+import { HuggingFaceFormModelIdSchema, LocalInferenceDeviceIdSchema, LocalModelMutationFailed } from "@magnitudedev/sdk"
 import { describe, expect, it } from "vitest"
 import { localModelCommandStatus, localModelCommandFailure, type LocalModelCommand } from "./service"
 import { makeSetupModel } from "../application/fixtures/model"
-const first = CatalogFormModelIdSchema.make("first:gguf:q4")
-const second = CatalogFormModelIdSchema.make("second:gguf:q4")
+const first = HuggingFaceFormModelIdSchema.make("hf:owner/first/first-q4.gguf")
+const second = HuggingFaceFormModelIdSchema.make("hf:owner/second/second-q4.gguf")
 const failure = (operation: LocalModelCommand, code = "memory_shortage") => localModelCommandFailure(operation, Cause.fail(new LocalModelMutationFailed({ code, message: "private diagnostics", retryable: true })))
 const observation = (operation: LocalModelCommand, pending = false, modelId = first) => ({ modelId, operation, pending, failure: pending ? Option.none() : Option.some(failure(operation)) })
 const empty = { pending: false, pendingOperations: [], failures: [] }

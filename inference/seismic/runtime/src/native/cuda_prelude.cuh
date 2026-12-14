@@ -122,6 +122,11 @@ __device__ __forceinline__ uint4 seismic_ld_nc_v4(const void* global) {
         : "l"(global));
     return value;
 }
+__device__ __forceinline__ unsigned seismic_ld_nc_na_u32(const void* global) {
+    unsigned value;
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(value) : "l"(global));
+    return value;
+}
 __device__ __forceinline__ uint2 seismic_ld_nc_na_v2(const void* global) {
     uint2 value;
     asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(value.x), "=r"(value.y) : "l"(global));
@@ -366,6 +371,19 @@ __device__ __forceinline__ void seismic_mma_m16n8k16_f16(float (&acc)[4], const 
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
+#if __CUDA_ARCH__ >= 800
+// m16n8k16 F16 MMA with F16 accumulator: acc[0] = packed f16x2 {row g, cols 2t..2t+1},
+// acc[1] = packed f16x2 {row g+8, cols 2t..2t+1}.
+__device__ __forceinline__ void seismic_mma_m16n8k16_f16_acc16(unsigned (&acc)[2],
+                                                               const unsigned (&a)[4],
+                                                               const unsigned (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0, %1}, {%2, %3, %4, %5}, "
+        "{%6, %7}, {%0, %1};"
+        : "+r"(acc[0]), "+r"(acc[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+#endif
 __device__ __forceinline__ void seismic_mma_m16n8k16_bf16(float (&acc)[4], const unsigned (&a)[4],
                                                           const unsigned (&b)[2]) {
     asm volatile(
@@ -381,4 +399,12 @@ __device__ __forceinline__ void seismic_mma_m16n8k32_s8(int (&acc)[4], const uns
         "{%8, %9}, {%0, %1, %2, %3};"
         : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+// m16n8k16, signed 8-bit elements: one k16 half of the m16n8k32 operands
+// above, a = {a[0], a[1]} (or {a[2], a[3]}) and b = b[0] (or b[1]).
+__device__ __forceinline__ void seismic_mma_m16n8k16_s8(int (&acc)[4], unsigned a0, unsigned a1, unsigned b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
+        : "r"(a0), "r"(a1), "r"(b));
 }

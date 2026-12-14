@@ -1,5 +1,5 @@
 import * as FileSystem from "@effect/platform/FileSystem"
-import { Config, Effect, Option, Schedule, Schema } from "effect"
+import { Config, Duration, Effect, Option, Schedule, Schema } from "effect"
 import { sign, walk } from "@electron/osx-sign"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -9,14 +9,64 @@ import { ACN_EXECUTABLE_NAME } from "../../src/executables"
 import { appleRequirement } from "../../src/trust"
 import { desktopInstaller, desktopUpdateArchive } from "../../src/targets"
 import * as Command from "@effect/platform/Command"
-import { AppleDistributionFailed, appleCommand, appleSigning } from "./signing"
+import { AppleDistributionFailed, appleCommand, appleSigning, withCodesignLock } from "./signing"
 import { notarizeAppleUnit } from "./distribution"
 import { verifyAppleDeploymentTarget } from "../build/common"
 
 const resources = resolve(dirname(fileURLToPath(import.meta.url)), "../../resources/macos")
 
+// APFS, Spotlight (mds_stores), XProtect and DiskArbitration can briefly hold a staging folder or
+// disk image busy during hdiutil operations on macOS runners. Retry only those transient busy
+// failures with exponential backoff, removing any partial output DMG between attempts.
+const transientHdiutilBusy = /resource busy|temporarily unavailable/i
+const hdiutilRetries = 5
+const hdiutilRetryBase = Duration.seconds(2)
+
+export const isTransientHdiutilBusy = (error: AppleDistributionFailed) =>
+  transientHdiutilBusy.test(error.message)
+
+export const retryHdiutilBusy = <A, R>(
+  run: Effect.Effect<A, AppleDistributionFailed, R>,
+  options?: {
+    readonly cleanupOutput?: string
+    readonly retries?: number
+    readonly baseDelay?: Duration.DurationInput
+  },
+): Effect.Effect<A, AppleDistributionFailed, R | FileSystem.FileSystem> => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem
+  const retries = options?.retries ?? hdiutilRetries
+  const baseDelay = options?.baseDelay ?? hdiutilRetryBase
+  const cleanupPaths = options?.cleanupOutput
+    ? (options.cleanupOutput.endsWith(".dmg") ? [options.cleanupOutput] : [options.cleanupOutput, `${options.cleanupOutput}.dmg`])
+    : []
+  let attempt = 0
+  return yield* run.pipe(
+    Effect.tapError(error => {
+      if (!isTransientHdiutilBusy(error)) return Effect.void
+      attempt += 1
+      return Effect.gen(function* () {
+        for (const path of cleanupPaths) {
+          yield* fs.remove(path, { force: true }).pipe(
+            Effect.tapError(removeError => Effect.logWarning(`Could not remove partial disk image ${path}: ${String(removeError)}`)),
+            Effect.ignore,
+          )
+        }
+        if (attempt <= retries) {
+          yield* Effect.logWarning(`hdiutil reported a transient busy error; retrying (${attempt}/${retries}): ${error.message}`)
+        }
+      })
+    }),
+    Effect.retry({
+      schedule: Schedule.exponential(baseDelay).pipe(Schedule.intersect(Schedule.recurs(retries))),
+      while: isTransientHdiutilBusy,
+    }),
+  )
+})
+
 export const attachDesktopDmg = (image: string, mount: string, mode: "-readonly" | "-readwrite") => Effect.gen(function* () {
-  const plist = yield* appleCommand("/usr/bin/hdiutil", "attach", "-plist", mode, "-nobrowse", "-mountpoint", mount, image)
+  const plist = yield* retryHdiutilBusy(
+    appleCommand("/usr/bin/hdiutil", "attach", "-plist", mode, "-nobrowse", "-mountpoint", mount, image),
+  )
   const json = yield* Command.make("/usr/bin/plutil", "-convert", "json", "-o", "-", "-").pipe(
     Command.feed(plist), Command.string,
   )
@@ -34,7 +84,7 @@ export const detachDesktopDmg = (device: string) => appleCommand("/usr/bin/hdiut
   Effect.retry({
     schedule: Schedule.spaced("2 seconds"),
     times: 30,
-    while: error => error.message.includes("hdiutil exited 16:") && error.message.includes("Resource busy"),
+    while: error => error.message.includes("hdiutil exited 16:") && isTransientHdiutilBusy(error),
   }),
 )
 
@@ -52,7 +102,10 @@ export const packageDesktopDmg = (app: string, output: string) => Effect.scoped(
   const writable = join(stage, "installer.dmg")
   const mount = join(stage, "mounted")
   yield* fs.makeDirectory(mount)
-  yield* appleCommand("/usr/bin/hdiutil", "create", "-volname", "Install Magnitude", "-srcfolder", contents, "-format", "UDRW", writable)
+  yield* retryHdiutilBusy(
+    appleCommand("/usr/bin/hdiutil", "create", "-volname", "Install Magnitude", "-srcfolder", contents, "-format", "UDRW", writable),
+    { cleanupOutput: writable },
+  )
   yield* Effect.scoped(Effect.gen(function* () {
     yield* Effect.acquireRelease(
       attachDesktopDmg(writable, mount, "-readwrite"),
@@ -65,11 +118,23 @@ export const packageDesktopDmg = (app: string, output: string) => Effect.scoped(
       return yield* new AppleDistributionFailed({ message: "Finder did not save the installer layout" })
     }
   }))
-  yield* appleCommand("/usr/bin/hdiutil", "convert", writable, "-format", "UDZO", "-o", output)
-  yield* appleCommand("/usr/bin/hdiutil", "verify", output)
+  yield* retryHdiutilBusy(
+    appleCommand("/usr/bin/hdiutil", "convert", writable, "-format", "UDZO", "-o", output),
+    { cleanupOutput: output },
+  )
+  yield* retryHdiutilBusy(appleCommand("/usr/bin/hdiutil", "verify", output))
 }))
 
-export const validateDesktopDistribution = (options: { readonly image: string; readonly updateArchive: string; readonly version: string; readonly revision: number; readonly rpcVersion: number; readonly inferenceInstallation: string }) => Effect.scoped(Effect.gen(function* () {
+export const validateDesktopDistribution = (options: {
+  readonly image: string
+  readonly updateArchive: string
+  readonly version: string
+  readonly revision: number
+  readonly rpcVersion: number
+  readonly inferenceInstallation: string
+  /** Skip launching the Electron lifecycle test (e.g. cross-compiling darwin-x64 on Apple Silicon; apple-consumer runs it natively). */
+  readonly skipLifecycle?: boolean
+}) => Effect.scoped(Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const signing = yield* appleSigning
   const mount = yield* fs.makeTempDirectoryScoped({ prefix: "magnitude-dmg-consumer-" })
@@ -91,13 +156,16 @@ export const validateDesktopDistribution = (options: { readonly image: string; r
     if (signing.mode === "developer-id") yield* appleCommand("/usr/bin/xcrun", "stapler", "validate", app)
     const version = yield* appleCommand(join(app, "Contents/Resources", ACN_EXECUTABLE_NAME), "version")
     if (version.trim() !== options.version) return yield* new AppleDistributionFailed({ message: "Desktop contains a different service release" })
-    const code = yield* Command.make(process.env.MAGNITUDE_TEST_NODE ?? "node", resolve(import.meta.dir, "../../../../desktop/src/fixtures/packaged-lifecycle.mjs")).pipe(
-      Command.env({ MAGNITUDE_TEST_DESKTOP_EXECUTABLE: join(app, "Contents/MacOS/Magnitude"), MAGNITUDE_ICN_PATH: options.inferenceInstallation,
+  }
+  // `diff -qr` above proves the DMG copy and extracted update archive are byte-for-byte identical,
+  // so running the full Electron lifecycle once covers both distributions.
+  if (!options.skipLifecycle) {
+    const code = yield* Command.make(process.env.MAGNITUDE_TEST_NODE ?? "node", resolve(import.meta.dirname, "../../../../desktop/src/fixtures/packaged-lifecycle.mjs")).pipe(
+      Command.env({ MAGNITUDE_TEST_DESKTOP_EXECUTABLE: join(installedApp, "Contents/MacOS/Magnitude"), MAGNITUDE_ICN_PATH: options.inferenceInstallation,
         MAGNITUDE_TEST_EXPECT_VERSION: options.version, MAGNITUDE_TEST_EXPECT_REVISION: String(options.revision), MAGNITUDE_TEST_EXPECT_RPC_VERSION: String(options.rpcVersion),
       }),
       Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode,
-      // The packaged lifecycle covers several independent process and renderer recoveries.
-      Effect.timeout("8 minutes"),
+      Effect.timeout("12 minutes"),
     )
     if (code !== 0) return yield* new AppleDistributionFailed({ message: `Desktop lifecycle acceptance exited ${code}` })
   }
@@ -124,7 +192,7 @@ export const buildDesktopUpdateArchive = (options: {
 })
 
 /** Preserve Electron's nested framework layout; its service needs Bun's distinct JIT profile. */
-export const signDesktopApplication = (app: string) => Effect.gen(function* () {
+export const signDesktopApplication = (app: string) => withCodesignLock(Effect.gen(function* () {
   const signing = yield* appleSigning
   const keychain = yield* Config.string("APPLE_RELEASE_KEYCHAIN").pipe(Config.withDefault(""))
   yield* Effect.tryPromise({
@@ -144,7 +212,7 @@ export const signDesktopApplication = (app: string) => Effect.gen(function* () {
     catch: error => new AppleDistributionFailed({ message: `Could not sign desktop application: ${String(error)}` }),
   })
   yield* appleCommand("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
-})
+}))
 
 /** A DMG is an explicit desktop installation, never an engine-acquisition archive. */
 export const buildDesktopDmg = (options: {

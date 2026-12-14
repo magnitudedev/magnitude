@@ -65,22 +65,20 @@ use magnitude_artifacts::{
     PackageIdentity, UnsupportedReason,
 };
 use magnitude_family_common::{
+    binders,
     rotary::{self, Yarn, YarnAmplitude},
-    HeaderError, Metadata, Tensors,
+    Metadata, Tensors,
 };
 use magnitude_family_contracts::{
-    checked_product, grouped_output_columns, ActivationDType, ActivationFunction, Attention, AttentionGate, Block,
+    checked_product, ActivationDType, Attention, Block,
     BlockElement, BlockRounding, BlockScale, Candidates, Decoder, EmbeddingScale, HeadWeights, HistoryReads,
-    Indexer, IndexerInput, IndexerKeys, IndexerQuery, Pool, PooledRows, Selection, SublayerIndex, EntryForm, ExitForm, ExitNorm, ExitSite, ExpertSelection,
-    FamilyError, FamilyId, FeedForwardUp, GluLimit, HeadNorm, HistoryRows, HistorySource,
-    HyperConnectionExit, HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights,
-    HyperConnections, ImportTransform, InputNorm, InputSemantics, MediaRowAttention,
-    ProjectedRows, RowProducer, RowRounding, TokenDomain,
-    ModelDefinition, NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputProjection, OutputRotary, QueryProjection, ResidualForm, RmsNorm,
-    Rotary, RotaryLayout, RotaryPairing, RotaryPlacement, RouteNormalization, RoutedFfn, Router,
-    RouterInput, RowRange, ScoreFunction, SharedExpert, SharedExpertGate, SinkhornSite, Sublayer,
-    ValueNorm,
-    ValueSource, WeightDescriptor,
+    Indexer, IndexerInput, IndexerKeys, IndexerQuery, Pool, PoolNorm, PooledRows, Selection, SublayerIndex, EntryForm, ExitForm, ExitNorm, ExitSite, FamilyError, FamilyId, GluLimit, HeadNorm, HistoryRows, HistorySource,
+    HyperConnectionExit, HyperConnectionMixing, SinkhornInput,
+    HyperConnections, ImportTransform, InputNorm, InputSemantics,
+    RowProducer, RowRounding,
+    ModelDefinition, NGramGate, NGramHash, NGramInput, NGramMedia, Operator, OutputForm, OutputRotary, ResidualForm, RmsNorm,
+    Rotary, RotaryLayout, RouteNormalization, RoutedFfn, ScoreFunction, Sublayer,
+    WeightDescriptor,
 };
 
 pub const FAMILY_ID: &str = "deepseek41";
@@ -89,15 +87,6 @@ pub const FAMILY_ID: &str = "deepseek41";
 /// (`kernel.py`'s `act_quant` and `fp4_act_quant`; the reference's
 /// `WINDOW`, `COMPRESSED` and `INDEX`), each with the model's own amax
 /// floor.
-/// - A window row, after norm and rotary (each held in BF16, as
-///   `Attention._window_kv` holds them): E4M3 per 32 values, a power-of-two
-///   scale, floor `1e-4`.
-const WINDOW_ROUNDING: RowRounding = RowRounding::Block(BlockRounding {
-    element: BlockElement::E4M3,
-    block: 32,
-    scale: BlockScale::Ue8m0,
-    amax_floor: 1e-4,
-});
 /// - A compressed row: E2M1 per 16 values, an E4M3 scale, floor `6·2⁻⁹`.
 const COMPRESSED_ROUNDING: RowRounding = RowRounding::Block(BlockRounding {
     element: BlockElement::E2M1,
@@ -115,85 +104,9 @@ const INDEX_ROUNDING: RowRounding = RowRounding::Block(BlockRounding {
     amax_floor: 6.0 * f32::MIN_POSITIVE as f64,
 });
 
-/// The keys every V4.1 file states. The YaRN, compressed-theta and indexer
-/// keys describe compressed layers, which a file without them still states.
-const KEYS: &[&str] = &[
-    "block_count",
-    "context_length",
-    "embedding_length",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-    "attention.layer_norm_rms_epsilon",
-    "attention.q_lora_rank",
-    "attention.sliding_window",
-    "attention.output_group_count",
-    "attention.output_lora_rank",
-    "attention.compress_ratios",
-    "attention.compress_rope_freq_base",
-    "attention.indexer.head_count",
-    "attention.indexer.key_length",
-    "attention.indexer.top_k",
-    "rope.dimension_count",
-    "rope.freq_base",
-    "rope.scaling.type",
-    "rope.scaling.factor",
-    "rope.scaling.original_context_length",
-    "rope.scaling.yarn_beta_fast",
-    "rope.scaling.yarn_beta_slow",
-    "expert_count",
-    "expert_used_count",
-    "expert_gating_func",
-    "expert_feed_forward_length",
-    "expert_shared_count",
-    "expert_weights_scale",
-    "expert_weights_norm",
-    "swiglu_clamp_exp",
-    "swiglu_clamp_shexp",
-    "hyper_connection.count",
-    "hyper_connection.sinkhorn_iterations",
-    "hyper_connection.epsilon",
-    "hash_layer_count",
-];
-
-/// The keys only compressed layers read: their kv and index sources and
-/// the candidate blocks. The converter omits each list no layer names.
-const COMPRESSED_KEYS: &[&str] = &[
-    "attention.kv_source_layers",
-    "attention.indexer.source_layers",
-    "attention.indexer.candidate_source_layer",
-    "attention.indexer.candidate_top_k_blocks",
-    "attention.indexer.candidate_block_size",
-];
-
-/// The keys only Engram layers read.
-const ENGRAM_KEYS: &[&str] = &[
-    "ple.layers",
-    "ple.ngram_size",
-    "ple.heads_per_ngram",
-    "ple.layer_multipliers",
-    "ple.head_offsets",
-    "ple.head_vocab_sizes",
-    "embedding_length_per_layer_input",
-    "engram.pad_token_id",
-    "engram.token_map",
-];
-
-/// llama.cpp's `expert_gating_func` for sqrt-softplus scores
-/// (`LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS`), the one V4.1 routes by.
-const SQRT_SOFTPLUS: u64 = 4;
-
-/// The combine weights' normalizer, `sum + 1e-20`: the released router's
-/// own constant, as trained, not the model's RMS epsilon.
-const ROUTE_EPSILON: f64 = 1e-20;
-
 /// Where V4.1's rotary pairs sit: adjacent pairs `(2p, 2p + 1)` over a
 /// head's trailing dimensions, from `head_dim - rope_dim` on.
-pub const ROTARY_LAYOUT: RotaryLayout = RotaryLayout {
-    pairs: RotaryPairing::Adjacent,
-    placement: RotaryPlacement::Trailing,
-};
+pub const ROTARY_LAYOUT: RotaryLayout = binders::DEEPSEEK41_ROTARY_LAYOUT;
 
 pub fn recognize(directory: &Directory) -> Result<(), FamilyError> {
     match directory
@@ -223,20 +136,23 @@ pub fn rotary(m: &Metadata, ratio: u64, width: u64) -> Result<Rotary, FamilyErro
         ),
     };
     match scaling {
-        None => Ok(rotary::laid_out(
+        None | Some("none") => Ok(rotary::laid_out(
             rotated,
             width,
             base,
             ROTARY_LAYOUT,
             output,
         )?),
-        Some("yarn") => Ok(Yarn::read(m, YarnAmplitude::Unit)?.table(
-            rotated,
-            width,
-            base,
-            ROTARY_LAYOUT,
-            output,
-        )?),
+        Some("yarn") => {
+            m.optional_positive_number("rope.scaling.yarn_attn_factor")?;
+            Ok(Yarn::read(m, YarnAmplitude::Unit)?.table(
+                rotated,
+                width,
+                base,
+                ROTARY_LAYOUT,
+                output,
+            )?)
+        }
         Some(kind) => Err(FamilyError::unsupported(
             vec![UnsupportedReason::RopeScaling { kind: kind.into() }],
             format!("{FAMILY_ID} rope scaling {kind:?}"),
@@ -394,6 +310,9 @@ impl Engram {
         if m.value("ple.layers").is_none() {
             return Ok(None);
         }
+        // Converter provenance keys for the Engram token-map compression.
+        m.ignore("engram.vocab_size");
+        m.ignore("engram.compressed_vocab_size");
         let layers = m.counts("ple.layers")?;
         let ngram = m.integer("ple.ngram_size")?;
         let context = ngram.checked_sub(1).filter(|context| *context > 0).ok_or_else(|| {
@@ -507,45 +426,40 @@ impl Geometry {
     fn read(m: &Metadata, layers: u64) -> Result<Self, FamilyError> {
         let heads = m.integer("attention.head_count")?;
         let width = m.integer("attention.key_length")?;
-        let equal = |key: &str, expected: u64| -> Result<(), FamilyError> {
-            match m.integer(key)? {
-                value if value == expected => Ok(()),
-                value => Err(FamilyError::metadata(
-                    m.key(key),
-                    format!("{} is {value}, V4.1 states {expected}", m.key(key)),
-                )),
-            }
-        };
         // One key head, which is also the value head.
-        equal("attention.head_count_kv", 1)?;
-        equal("attention.value_length", width)?;
-        equal("expert_gating_func", SQRT_SOFTPLUS)?;
-        if m.count("hash_layer_count")? != 0 {
-            let key = m.key("hash_layer_count");
-            return Err(FamilyError::metadata(
-                &key,
-                format!("{key}: V4.1 hashes no layer"),
-            ));
-        }
+        m.invariant_count("attention.head_count_kv", 1, "1 (one key/value head)")?;
+        m.invariant_count("attention.value_length", width, "equal to attention.key_length")?;
+        m.invariant_count("expert_gating_func", binders::SQRT_SOFTPLUS, "4 (sqrt-softplus)")?;
+        m.invariant_count("hash_layer_count", 0, "0 (V4.1 hashes no layer)")?;
         let clamp = |key: &str| -> Result<Vec<Option<GluLimit>>, FamilyError> {
-            m.layer_numbers(key, layers)?
+            m.uniform_or_layer_numbers(key, layers)?
                 .into_iter()
                 // A limit of 0 is no clamp, as the released definition reads it.
                 .map(|limit| match limit == 0.0 {
                     true => Ok(None),
-                    false => GluLimit::new(limit)
-                        .map(Some)
-                        .map_err(|error| FamilyError::metadata(m.key(key), error.to_string())),
+                    false => binders::glu_limit(&m, key, limit).map(Some),
                 })
                 .collect()
         };
-        let shared = match m.count("expert_shared_count")? {
+        let shared = match m.default_count("expert_shared_count", 0)? {
             0 => None,
             count => Some(product(&[count, m.integer("expert_feed_forward_length")?])?),
         };
         let selected = m.integer("expert_used_count")?;
+        let hidden = m.integer("embedding_length")?;
+        let streams = m.integer("hyper_connection.count")?;
+        if let Some(out) = m.optional_integer("embedding_length_out")? {
+            let expected = product(&[hidden, streams])?;
+            if out != expected {
+                let key = m.key("embedding_length_out");
+                return Err(FamilyError::metadata(
+                    &key,
+                    format!("{key} is {out}, {FAMILY_ID} states {expected}"),
+                ));
+            }
+        }
         Ok(Self {
-            hidden: m.integer("embedding_length")?,
+            hidden,
             heads,
             width,
             query_rank: m.integer("attention.q_lora_rank")?,
@@ -563,11 +477,11 @@ impl Geometry {
             // A lone selected expert keeps its raw score: the released router
             // normalizes only a selection of more than one.
             normalization: match m.flag("expert_weights_norm")? && selected > 1 {
-                true => RouteNormalization::SumPlusEpsilon(ROUTE_EPSILON),
+                true => RouteNormalization::SumPlusEpsilon(binders::ROUTE_EPSILON),
                 false => RouteNormalization::None,
             },
             scale: m.positive_number("expert_weights_scale")?,
-            streams: m.integer("hyper_connection.count")?,
+            streams,
             clamps: clamp("swiglu_clamp_exp")?
                 .into_iter()
                 .zip(clamp("swiglu_clamp_shexp")?)
@@ -591,20 +505,7 @@ impl Geometry {
         norm: &str,
         op: Operator,
     ) -> Result<Sublayer, FamilyError> {
-        let mixes = product(&[2 + self.streams, self.streams])?;
-        let wide = product(&[self.streams, self.hidden])?;
-        Ok(Sublayer {
-            input: InputNorm::HyperConnectionMix(HyperConnectionInput {
-                site: HyperConnectionWeights::Sinkhorn(SinkhornSite {
-                    function: weight(&format!("hc_{site}_fn.weight"), &[mixes, wide])?,
-                    base: weight(&format!("hc_{site}_base.weight"), &[mixes])?,
-                    scale: weight(&format!("hc_{site}_scale.weight"), &[3])?,
-                }),
-                norm: Some(self.rms(weight(&format!("{norm}.weight"), &[self.hidden])?)),
-            }),
-            op,
-            output: OutputForm::Scatter,
-        })
+        binders::sinkhorn_sited(weight, self.streams, self.hidden, self.epsilon, site, norm, op)
     }
 
     /// A compressed layer's second history source (part 1): its own pooled
@@ -643,13 +544,14 @@ impl Geometry {
                     1 => Pool::Identity,
                     _ => Pool::SoftmaxGated {
                         gate: weight("attn_compressor_gate.weight", &[width, hidden])?,
+                        position: None,
                     },
                 };
                 let rows = PooledRows {
                     rate: ratio,
                     projection: weight("attn_compressor_kv.weight", &[width, hidden])?,
                     pool,
-                    norm: self.rms(weight("attn_compressor_norm.weight", &[width])?),
+                    norm: PoolNorm::Pooled(self.rms(weight("attn_compressor_norm.weight", &[width])?)),
                     rounding: COMPRESSED_ROUNDING,
                 };
                 let candidates = match candidate_pool {
@@ -711,102 +613,42 @@ impl Geometry {
         rotary: Rotary,
         compression: Compression,
     ) -> Result<Attention, FamilyError> {
-        let (heads, width, hidden) = (self.heads, self.width, self.hidden);
-        let rows = product(&[heads, width])?;
-        let columns = grouped_output_columns(rows, self.groups)
-            .map_err(|error| FamilyError::invalid(format!("{FAMILY_ID}: {error}")))?;
-        let ranks = product(&[self.groups, self.output_rank])?;
-        Ok(Attention {
-            heads,
-            kv_heads: 1,
-            width,
-            query: QueryProjection::LowRank {
-                down: weight("attn_q_a.weight", &[self.query_rank, hidden])?,
-                norm: self.rms(weight("attn_q_a_norm.weight", &[self.query_rank])?),
-                up: weight("attn_q_b.weight", &[rows, self.query_rank])?,
-            },
-            gate: AttentionGate::None,
-            query_norm: HeadNorm::None,
-            history: vec![HistorySource::visible(HistoryRows::Own(RowProducer::Projected(
-                ProjectedRows {
-                    key: weight("attn_kv.weight", &[width, hidden])?,
-                    value: ValueSource::StoredKey,
-                    key_norm: HeadNorm::Rms(
-                        self.rms(weight("attn_kv_a_norm.weight", &[width])?),
-                    ),
-                    value_norm: ValueNorm::None,
-                    domain: TokenDomain::Window {
-                        tokens: self.window,
-                    },
-                    rounding: WINDOW_ROUNDING,
-                },
-            )))]
-            .into_iter()
-            .chain(self.compressed(weight, compression)?)
-            .collect(),
-            rotary,
-            // The softmax scale is `head_dim ** -0.5`.
-            scale: (width as f64).powf(-0.5),
-            media_rows: MediaRowAttention::Causal,
-            sinks: Some(weight("attn_sinks.weight", &[heads])?),
-            output: OutputProjection::GroupedLowRank {
+        let compressed = self.compressed(weight, compression)?;
+        binders::mla_window_attention(
+            weight,
+            &binders::MlaWindowForm {
+                hidden: self.hidden,
+                heads: self.heads,
+                width: self.width,
+                query_rank: self.query_rank,
+                window: self.window,
                 groups: self.groups,
-                rank: self.output_rank,
-                a: weight("attn_output_a.weight", &[ranks, columns])?,
-                b: weight("attn_output_b.weight", &[hidden, ranks])?,
+                output_rank: self.output_rank,
+                epsilon: self.epsilon,
             },
-        })
+            rotary,
+            compressed,
+        )
     }
 
     fn routed(&self, weight: &mut Weight, layer: u64) -> Result<RoutedFfn, FamilyError> {
-        let (experts, intermediate, hidden) = (self.experts, self.intermediate, self.hidden);
         let (routed_limit, shared_limit) = self.clamps[layer as usize];
-        let silu = |limit, gate, up| FeedForwardUp::Gated {
-            activation: ActivationFunction::Silu,
-            limit,
-            gate,
-            up,
-        };
-        let stacked = [experts, intermediate, hidden];
-        Ok(RoutedFfn {
-            experts,
-            selected: self.selected,
-            intermediate,
-            router: Router {
-                weight: weight("ffn_gate_inp.weight", &[experts, hidden])?,
-                input: RouterInput::Operator,
+        binders::routed(
+            weight,
+            binders::RoutedForm {
+                experts: self.experts,
+                selected: self.selected,
+                intermediate: self.intermediate,
+                hidden: self.hidden,
+                shared: self.shared,
                 score: ScoreFunction::SqrtSoftplus,
-                selection: ExpertSelection::TopK {
-                    bias: Some(weight("exp_probs_b.bias", &[experts])?),
-                },
-                media_bias: Some(weight("exp_probs_b_vl.bias", &[experts])?),
+                media_bias: true,
                 normalization: self.normalization,
                 scale: self.scale,
-            },
-            expert_up: silu(
                 routed_limit,
-                weight("ffn_gate_exps.weight", &stacked)?,
-                weight("ffn_up_exps.weight", &stacked)?,
-            ),
-            expert_down: weight("ffn_down_exps.weight", &[experts, hidden, intermediate])?,
-            expert_scale: None,
-            latent: None,
-            shared: self
-                .shared
-                .map(|shared| -> Result<SharedExpert, FamilyError> {
-                    Ok(SharedExpert {
-                        intermediate: shared,
-                        up: silu(
-                            shared_limit,
-                            weight("ffn_gate_shexp.weight", &[shared, hidden])?,
-                            weight("ffn_up_shexp.weight", &[shared, hidden])?,
-                        ),
-                        down: weight("ffn_down_shexp.weight", &[hidden, shared])?,
-                        gate: SharedExpertGate::None,
-                    })
-                })
-                .transpose()?,
-        })
+                shared_limit,
+            },
+        )
     }
 }
 
@@ -834,20 +676,13 @@ impl Geometry {
             product(&[self.streams + 1, self.hidden])?,
             product(&[heads, width])?,
         ];
-        let scale = tensors.companion_scale(&fused, 1)?;
-        let mut rows = |start, rows| {
-            tensors.bind_transformed(
-                &fused,
-                &stored,
-                scale
-                    .iter()
-                    .cloned()
-                    .chain([ImportTransform::Rows(RowRange { start, rows })])
-                    .collect(),
-            )
-        };
-        let key = rows(0, wide)?;
-        let value = rows(wide, self.hidden)?;
+        let fused = tensors.bind(&fused, &stored)?;
+        let key = fused
+            .slice_rows(0, wide)
+            .map_err(|error| FamilyError::invalid(error.to_string()))?;
+        let value = fused
+            .slice_rows(wide, self.hidden)
+            .map_err(|error| FamilyError::invalid(error.to_string()))?;
         let gate = tensors.bind_transformed(
             &format!("{p}engram_gate.weight"),
             &[self.streams, self.hidden],
@@ -865,6 +700,7 @@ impl Geometry {
                 epsilon: self.epsilon,
                 mixing: None,
             })),
+            post_conv: None,
             output: OutputForm::Residual,
         })
     }
@@ -899,48 +735,42 @@ pub fn inspect_components(
             "{FAMILY_ID}'s vision projector is not interpreted yet"
         )));
     }
-    // Every layer kind's keys, to refuse the unbound forms by name.
-    let every = Metadata::new(
-        directory,
-        FAMILY_ID,
-        &[KEYS, COMPRESSED_KEYS, ENGRAM_KEYS].concat(),
-    )?;
-    let layers = every.integer("block_count")?;
-    // Each layer requires distinct stored weights. Reject impossible counts
-    // before allocating per-layer vectors from untrusted metadata.
-    if layers > directory.tensors.len() as u64 {
-        return Err(FamilyError::invalid(format!(
-            "{FAMILY_ID} layer count exceeds available weight roles"
-        )));
+    let m = Metadata::new(directory, FAMILY_ID);
+    // Uninterpreted sibling DSpark drafter metadata carried on target GGUFs;
+    // any stray drafter tensors are still rejected by `Tensors::finish`.
+    m.ignore_prefix("dspark.");
+    let layers = m.bounded_block_count("block_count")?;
+    let compressions = compressions(&m, layers)?;
+    let engram = Engram::read(&m, layers)?;
+    if compressions.iter().all(|layer| *layer == Compression::None) {
+        // The converter writes compressed-layer rotary and indexer keys even
+        // when no kept layer compresses its history.
+        for key in [
+            "attention.compress_rope_freq_base",
+            "attention.kv_source_layers",
+            "attention.indexer.source_layers",
+            "attention.indexer.candidate_source_layer",
+            "attention.indexer.candidate_top_k_blocks",
+            "attention.indexer.candidate_block_size",
+            "rope.scaling.type",
+            "rope.scaling.factor",
+            "rope.scaling.original_context_length",
+            "rope.scaling.yarn_beta_fast",
+            "rope.scaling.yarn_beta_slow",
+            "rope.scaling.yarn_attn_factor",
+        ] {
+            m.ignore(key);
+        }
     }
-    let compressions = compressions(&every, layers)?;
-    let engram = Engram::read(&every, layers)?;
-    let compressed = compressions.iter().any(|layer| *layer != Compression::None);
-    let keys = [
-        KEYS,
-        if compressed { COMPRESSED_KEYS } else { &[] },
-        if engram.is_some() { ENGRAM_KEYS } else { &[] },
-    ]
-    .concat();
-    let m = Metadata::new(directory, FAMILY_ID, &keys)?;
     let geometry = Geometry::read(&m, layers)?;
     let hidden = geometry.hidden;
     let streams = geometry.streams;
     let window_rotary = rotary(&m, 0, geometry.width)?;
-    let mut tensors = Tensors::new(directory);
-    let vocabulary = match tensors.shape("token_embd.weight")? {
-        [vocabulary, _] => *vocabulary,
-        shape => {
-            return Err(HeaderError::NotMatrix {
-                name: "token_embd.weight".into(),
-                shape: shape.to_vec(),
-            }
-            .into());
-        }
-    };
+    let mut tensors = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     // An FP8 projection binds with its UE8M0 grid.
     let mut tensor = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, FamilyError> {
-        Ok(tensors.bind_scaled(name, shape)?)
+        Ok(tensors.bind(name, shape)?)
     };
     let embedding = tensor("token_embd.weight", &[vocabulary, hidden])?;
     let output = tensor("output.weight", &[vocabulary, hidden])?;
@@ -976,6 +806,7 @@ pub fn inspect_components(
                         Operator::RoutedFfn(Box::new(routed)),
                     )?,
                 ],
+                transition: None,
             })
         })
         .collect::<Result<Vec<_>, FamilyError>>()?;
@@ -984,7 +815,7 @@ pub fn inspect_components(
     // table, its rows at its own offsets.
     if let Some(engram) = engram {
         let name = "per_layer_token_embd.weight";
-        let table = tensors.bind_scaled(name, &[tensors.rows(name)?, engram.width])?;
+        let table = tensors.bind(name, &[tensors.rows(name)?, engram.width])?;
         for (layer, hash) in engram.layers {
             let sublayer = geometry.engram(&mut tensors, layer, hash, engram.width, &table)?;
             layer
@@ -1014,6 +845,7 @@ pub fn inspect_components(
                     iterations: m.integer("hyper_connection.sinkhorn_iterations")?,
                     epsilon: m.positive_number("hyper_connection.epsilon")?,
                     norm_epsilon: geometry.epsilon,
+                    input: SinkhornInput::PreviousSite,
                 },
             }),
             entry: EntryForm {
@@ -1030,12 +862,14 @@ pub fn inspect_components(
                 }),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head: None,
         vision: None,
         draft: None,
     };
+    m.finish()?;
     tensors.finish()?;
     definition
         .validate()

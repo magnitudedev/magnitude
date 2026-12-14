@@ -19,7 +19,7 @@ use magnitude_engine::{
     options::{standard_service_limits, ModelMethod, ModelPolicy, PROFILE_SEQUENCES},
 };
 use magnitude_executor::assessment::ExecutionFit;
-use magnitude_executor::platform::{DeviceRequest, MemoryReserves};
+use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
 use seismic::BackendName;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -298,12 +298,7 @@ impl Drop for Scratch {
 }
 
 fn package(target: PathBuf) -> ModelPackagePaths {
-    ModelPackagePaths {
-        target,
-        projector: None,
-        draft: None,
-        method: ModelMethod::Auto,
-    }
+    ModelPackagePaths::single(target, None, None, ModelMethod::Auto)
 }
 
 /// The header-only inventory a CPU load of `package` would prepare, or why
@@ -518,7 +513,7 @@ fn independent_checks_report_every_reason_together() {
 #[test]
 fn a_header_refuses_what_admission_does_without_its_weight_types() {
     let directory =
-        |gguf: &Gguf| magnitude_artifacts::gguf::read_header(&gguf.bytes()).expect("header");
+        |gguf: &Gguf| magnitude_artifacts::gguf::read_header(gguf.bytes()).expect("header");
     let reasons = |gguf: &Gguf, extent| {
         header_refusal(&directory(gguf), extent).map(|refusal| refusal.reasons)
     };
@@ -648,8 +643,9 @@ fn the_fingerprint_reads_the_header_shape_and_the_token_table() {
     let with_heads = with_heads.write(&scratch.file("with-heads.gguf"));
     assert_eq!(ModelFingerprint::from_path(&with_heads).unwrap(), fingerprint);
 
-    // The digest is pinned: sha256 over the length-prefixed version tag and
-    // tokens.
+    // The digest is pinned (v2): sha256 over the length-prefixed version tag
+    // then the sha256 of the tokens as GGUF stores them, each length-prefixed
+    // (u64 little-endian).
     let mut small = llama();
     small.set(
         "tokenizer.ggml.tokens",
@@ -660,7 +656,7 @@ fn the_fingerprint_reads_the_header_shape_and_the_token_table() {
         ModelFingerprint::from_path(&small)
             .unwrap()
             .tokenizer_digest,
-        "eebfe72455238a43be77d699ab93425a2fc9ac6debeeabd32a4ac7ab96b7ceb7"
+        "072618fc0137f33ae5c873995892a5b2dbe6f44c34752b91bc8f39cf89c4e524"
     );
 
     // Absent key-value heads and key length are derived; per-layer counts
@@ -687,7 +683,7 @@ fn cpu_structure() -> AssessmentStructure {
         &catalog,
         DeviceRequest::Backend(BackendName::Cpu),
         None,
-        MemoryReserves::of_machine(None),
+        ReleaseRate::of_machine(None),
         ModelPolicy::default(),
         standard_service_limits(),
     )
@@ -698,7 +694,9 @@ fn cpu_structure() -> AssessmentStructure {
 fn cpu_setup() -> AssessmentSetup {
     AssessmentSetup {
         structure: Arc::new(cpu_structure()),
-        measurements: Measurements::Pending,
+        measurements: Measurements::Pending(magnitude_executor::assessment::PendingPrices::standing(
+            magnitude_executor::assessment::PointRequest::Costs(magnitude_executor::assessment::CostWalk::Required),
+        )),
     }
 }
 
@@ -869,7 +867,7 @@ fn cpu_refusal(package: &ModelPackagePaths, policy: ModelPolicy) -> UnsupportedM
         &catalog,
         DeviceRequest::Backend(BackendName::Cpu),
         None,
-        MemoryReserves::of_machine(None),
+        ReleaseRate::of_machine(None),
         policy,
         standard_service_limits(),
     )
@@ -923,6 +921,7 @@ fn a_kernel_call_outside_its_domain_names_the_kernel_and_its_statics() {
     let [UnsupportedReason::KernelDomain {
         backend,
         entry,
+        elements,
         statics,
     }] = refusal.reasons.as_slice()
     else {
@@ -930,6 +929,7 @@ fn a_kernel_call_outside_its_domain_names_the_kernel_and_its_statics() {
     };
     assert_eq!(backend, "cpu");
     assert!(!entry.is_empty());
+    assert!(!elements.is_empty());
     assert!(!statics.is_empty());
 }
 

@@ -69,6 +69,19 @@ export type LocalInferenceDeviceId = typeof LocalInferenceDeviceIdSchema.Type
 export const LocalInferenceBackendSchema = Schema.Literal("cpu", "metal", "cuda", "vulkan")
 export type LocalInferenceBackend = typeof LocalInferenceBackendSchema.Type
 
+export const GpuInterconnectSchema = Schema.Literal("nvlink", "pcie_p2p", "pcie")
+export type GpuInterconnect = typeof GpuInterconnectSchema.Type
+
+export const ModelMeshPlacementSchema = Schema.Struct({
+  gpuCount: PositiveSafeInteger,
+  devices: Schema.optionalWith(Schema.Array(LocalInferenceDeviceIdSchema), { default: () => [] }),
+  splitPercents: Schema.optionalWith(Schema.Array(Schema.Number.pipe(Schema.int(), Schema.between(0, 100))), { default: () => [] }),
+  gpuSplitBytes: Schema.optionalWith(Schema.Array(NonNegativeSafeInteger), { default: () => [] }),
+  interconnect: Schema.optional(GpuInterconnectSchema),
+  singleGpuReason: Schema.optional(NonEmptyString),
+})
+export type ModelMeshPlacement = typeof ModelMeshPlacementSchema.Type
+
 export const PercentageSchema = Schema.Number.pipe(Schema.int(), Schema.between(0, 100))
 export type Percentage = typeof PercentageSchema.Type
 
@@ -79,15 +92,18 @@ export const ModelFailureSchema = Schema.Struct({
 })
 export type ModelFailure = typeof ModelFailureSchema.Type
 
+/** Which memory domain could not admit a model load. */
+export const MemoryShortageDomainSchema = Schema.Literal("gpu_memory", "system_memory", "storage")
+export type MemoryShortageDomain = typeof MemoryShortageDomainSchema.Type
+
 /** Why a model that fits the machine could not be given its memory. */
 export const MemoryShortageSchema = Schema.Union(
   /** Memory that cannot be moved is in the way. `availableBytes` is what a load may claim. */
   Schema.TaggedStruct("Blocked", {
     requiredBytes: NonNegativeSafeInteger,
     availableBytes: NonNegativeSafeInteger,
+    domain: Schema.optional(MemoryShortageDomainSchema),
   }),
-  /** The machine was displacing other programs' memory; no byte count describes it. */
-  Schema.TaggedStruct("UnderPressure", {}),
 )
 export type MemoryShortage = typeof MemoryShortageSchema.Type
 
@@ -132,6 +148,7 @@ export const ModelLoadPlanSchema = Schema.Struct({
   /** Startup peak claim in the selected device's allocation domain; excludes context growth. */
   requiredMemoryBytes: NonNegativeSafeInteger,
   device: ModelLoadDeviceSchema,
+  devices: Schema.optional(Schema.Array(ModelLoadDeviceSchema)),
 })
 export type ModelLoadPlan = typeof ModelLoadPlanSchema.Type
 
@@ -143,20 +160,12 @@ export const StreamingTierStatusSchema = Schema.Struct({
 export type StreamingTierStatus = typeof StreamingTierStatusSchema.Type
 
 /**
- * Why the engine shrank an expert bank's holding: memory pressure, a live claim, something worth
- * more to serving, or room for measuring this machine while the model was idle.
- */
-export const StreamingShrinkCauseSchema = Schema.Literal("reclaim", "live_claim", "rebalance", "measurement")
-export type StreamingShrinkCause = typeof StreamingShrinkCauseSchema.Type
-
-/**
  * A holding's finished resize, in its units (slots, records or host slots), at `atUnixMs` (Unix
- * epoch milliseconds): shrunk by `by` to `to` for its cause, or grown by `by` from `from` into free
- * memory. The service's contract owns its shape: each changes its size by at least one.
+ * epoch milliseconds): shrunk by `by` to `to` as memory grew short, or grown by `by` from `from`
+ * into free memory. The service's contract owns its shape: each changes its size by at least one.
  */
 export const StreamingResizeSchema = Schema.Union(
   Schema.TaggedStruct("Shrank", {
-    cause: StreamingShrinkCauseSchema,
     to: NonNegativeSafeInteger,
     by: PositiveSafeInteger,
     atUnixMs: NonNegativeSafeInteger,
@@ -249,7 +258,8 @@ export const ModelStoppingAllocationSchema = Schema.Union(
 )
 export type ModelStoppingAllocation = typeof ModelStoppingAllocationSchema.Type
 
-export const CatalogBaseIdSchema = NonEmptyString.pipe(
+/** Curated model family/ladder grouping ID in Explore (e.g. `qwen3.6-35b-a3b`). */
+export const ExploreGroupIdSchema = NonEmptyString.pipe(
   Schema.filter((value) => value !== "hf"
     && !value.includes(":")
     && !value.includes("/")
@@ -258,26 +268,11 @@ export const CatalogBaseIdSchema = NonEmptyString.pipe(
     && value !== "."
     && value !== ".."
     && value.normalize("NFC") === value, {
-    message: () => "catalog model ID must contain one identity component",
+    message: () => "explore group ID must contain one identity component",
   }),
-  Schema.brand("CatalogBaseId"),
+  Schema.brand("ExploreGroupId"),
 )
-export type CatalogBaseId = typeof CatalogBaseIdSchema.Type
-
-export const CatalogVariantIdSchema = NonEmptyString.pipe(
-  Schema.filter((value) => {
-    const components = value.split(":")
-    return components.length === 2 && components.every((component) => component.length > 0
-      && component !== "."
-      && component !== ".."
-      && !component.includes("/")
-      && !component.includes("\\")
-      && !containsControlCharacter(component)
-      && component.normalize("NFC") === component)
-  }, { message: () => "catalog variant ID must be format:quality" }),
-  Schema.brand("CatalogVariantId"),
-)
-export type CatalogVariantId = typeof CatalogVariantIdSchema.Type
+export type ExploreGroupId = typeof ExploreGroupIdSchema.Type
 
 export const HuggingFaceRepositoryIdSchema = NonEmptyString.pipe(
   Schema.filter((value) => {
@@ -332,7 +327,7 @@ const localParts = (value: string): { readonly label: string; readonly hash: str
   return split < 0 ? undefined : { label: rest.slice(0, split), hash: rest.slice(split + 1) }
 }
 
-type ModelIdForm = "Catalog" | "HuggingFace" | "Local"
+type ModelIdForm = "HuggingFace" | "Local"
 
 const modelIdForm = (value: string): ModelIdForm | undefined => {
   if (value.startsWith("hf:")) {
@@ -349,24 +344,18 @@ const modelIdForm = (value: string): ModelIdForm | undefined => {
       ? "Local"
       : undefined
   }
-  const components = value.split(":")
-  return components.length === 3
-    && Schema.is(CatalogBaseIdSchema)(components[0])
-    && Schema.is(CatalogVariantIdSchema)(components.slice(1).join(":"))
-    ? "Catalog"
-    : undefined
+  return undefined
 }
 
 export const ModelIdSchema = ProviderModelIdSchema.pipe(
   Schema.filter((value) => modelIdForm(value) !== undefined, {
-    message: () => "model ID must be a canonical catalog, Hugging Face, or local model ID",
+    message: () => "model ID must be a canonical Hugging Face (hf:) or local (local:) model ID",
   }),
   Schema.brand("ModelId"),
 )
 export type ModelId = typeof ModelIdSchema.Type
 
 export type ParsedModelId =
-  | { readonly _tag: "Catalog"; readonly baseId: CatalogBaseId; readonly variantId: CatalogVariantId }
   | {
       readonly _tag: "HuggingFace"
       readonly repositoryId: HuggingFaceRepositoryId
@@ -383,19 +372,11 @@ export const parseModelId = (modelId: ModelId): ParsedModelId => {
       artifactSelector: Schema.decodeUnknownSync(HuggingFaceArtifactSelectorSchema)(components.slice(2).join("/")),
     }
   }
-  const local = localParts(modelId)
-  if (local !== undefined) {
-    return {
-      _tag: "Local",
-      label: Schema.decodeUnknownSync(LocalModelLabelSchema)(local.label),
-      hash: Schema.decodeUnknownSync(LocalModelHashSchema)(local.hash),
-    }
-  }
-  const [baseId, format, quality] = modelId.split(":")
+  const local = localParts(modelId)!
   return {
-    _tag: "Catalog",
-    baseId: Schema.decodeUnknownSync(CatalogBaseIdSchema)(baseId),
-    variantId: Schema.decodeUnknownSync(CatalogVariantIdSchema)(`${format}:${quality}`),
+    _tag: "Local",
+    label: Schema.decodeUnknownSync(LocalModelLabelSchema)(local.label),
+    hash: Schema.decodeUnknownSync(LocalModelHashSchema)(local.hash),
   }
 }
 
@@ -410,12 +391,6 @@ export const modelIdentity = (modelId: string): string => {
 
 export const sameModelId = (left: string, right: string): boolean => modelIdentity(left) === modelIdentity(right)
 
-export const CatalogFormModelIdSchema = ModelIdSchema.pipe(Schema.filter(
-  (modelId) => modelIdForm(modelId) === "Catalog",
-  { message: () => "catalog model row requires a catalog-form model ID" },
-), Schema.brand("CatalogFormModelId"))
-export type CatalogFormModelId = typeof CatalogFormModelIdSchema.Type
-
 export const HuggingFaceFormModelIdSchema = ModelIdSchema.pipe(Schema.filter(
   (modelId) => modelIdForm(modelId) === "HuggingFace",
   { message: () => "model ID must be a Hugging Face model ID" },
@@ -427,13 +402,6 @@ export const LocalFormModelIdSchema = ModelIdSchema.pipe(Schema.filter(
   { message: () => "model ID must be a local:<label>:<hash> model ID" },
 ), Schema.brand("LocalFormModelId"))
 export type LocalFormModelId = typeof LocalFormModelIdSchema.Type
-
-/** Any non-catalog model: `hf:` when it has a Hugging Face identity, `local:` otherwise. */
-export const CustomFormModelIdSchema = ModelIdSchema.pipe(Schema.filter(
-  (modelId) => modelIdForm(modelId) !== "Catalog",
-  { message: () => "custom model row requires a Hugging Face or local model ID" },
-), Schema.brand("CustomFormModelId"))
-export type CustomFormModelId = typeof CustomFormModelIdSchema.Type
 
 export const ModelAssessmentIdSchema =
   NonEmptyString.pipe(Schema.brand("ModelAssessmentId"))
@@ -517,14 +485,13 @@ export const HttpsUrlSchema = Schema.String.pipe(
   Schema.brand("HttpsUrl"),
 )
 
-/** A model's intelligence as a whole percentage of the top Artificial Analysis Intelligence Index score. */
+/** A model's expected score on current benchmarks as a whole percentage of the frontier model's, from Epoch AI's Capabilities Index. */
 export const IntelligenceScoreSchema = Schema.Int.pipe(Schema.between(0, 100))
 
 export const MemoryAssessmentSchema = Schema.Struct({
   memoryDomainId: LocalInferenceMemoryDomainIdSchema,
   capacityBytes: NonNegativeSafeInteger,
   requiredBytes: NonNegativeSafeInteger,
-  compatibilityReserveBytes: NonNegativeSafeInteger,
   remainingBytes: Schema.Number.pipe(Schema.int()),
 })
 export type MemoryAssessment = typeof MemoryAssessmentSchema.Type
@@ -546,12 +513,34 @@ export const GenerationPerformanceSamplesSchema = Schema.Array(
 { message: () => "performance samples must be nonempty and ordered by unique context" }))
 export type GenerationPerformanceSamples = typeof GenerationPerformanceSamplesSchema.Type
 
+/** Phase of the one-time hardware benchmark job, advancing monotonically. */
+export const MachineMeasurementPhaseSchema = Schema.Literal(
+  "Baseline",
+  "MemoryAndStorage",
+  "TokenGeneration",
+  "PromptProcessing",
+  "LongContextAttention",
+)
+export type MachineMeasurementPhase = typeof MachineMeasurementPhaseSchema.Type
+
+/** Standing progress reported while the hardware benchmark job runs. */
+export const MachineMeasurementProgressSchema = Schema.Struct({
+  completed: NonNegativeSafeInteger,
+  total: PositiveSafeInteger,
+  phase: MachineMeasurementPhaseSchema,
+}).pipe(Schema.filter(({ completed, total }) => completed <= total, {
+  message: () => "completed measurement points cannot exceed total measurement points",
+}))
+export type MachineMeasurementProgress = typeof MachineMeasurementProgressSchema.Type
+
 /** Progress of the measurements this machine's speed estimates are computed from. */
 export const MachineMeasurementSchema = Schema.Union(
   /** No measurement job has run yet: it waits for the accelerators to be free of models. */
   Schema.TaggedStruct("Unmeasured", {}),
   /** A job is measuring this machine. */
-  Schema.TaggedStruct("Measuring", {}),
+  Schema.TaggedStruct("Measuring", {
+    progress: Schema.optionalWith(MachineMeasurementProgressSchema, { as: "Option", exact: true }),
+  }),
   /** Every measurement an estimate reads is stored, or recorded unobtainable. */
   Schema.TaggedStruct("Measured", {}),
   /** The last job did not store every measurement; the next starts at `retryAt` (Unix epoch ms). */
@@ -575,6 +564,24 @@ export const localModelPerformanceContexts = (contextLength: number): readonly n
   ...[25_000, 50_000, 75_000].filter((value) => value <= contextLength),
   contextLength,
 ])].sort((left, right) => left - right)
+
+/** The context depth models are compared at: a long agent conversation, capped at the served context. */
+export const COMPARISON_CONTEXT_TOKENS = 50_000
+
+/**
+ * A fit's estimated decode speed at the comparison depth: the estimate whose depth is nearest
+ * min(50K, served context); none until speed is estimated.
+ */
+export const comparisonTokensPerSecond = (
+  performance: LocalModelPerformance,
+  servedContextLength: number,
+): Option.Option<number> => {
+  if (performance._tag !== "Estimated") return Option.none()
+  const depth = Math.min(COMPARISON_CONTEXT_TOKENS, servedContextLength)
+  return Option.some(performance.samples.reduce((closest, candidate) =>
+    Math.abs(candidate.contextTokens - depth) < Math.abs(closest.contextTokens - depth) ? candidate : closest,
+  ).estimatedTokensPerSecond)
+}
 
 export const ResolvedModelInstallationSchema = Schema.TaggedStruct("Resolved", {
   installedBytes: NonNegativeSafeInteger,
@@ -607,7 +614,9 @@ export type ModelReleaseReason = typeof ModelReleaseReasonSchema.Type
 export const ModelLoadStageSchema = Schema.Literal(
   "queued",
   "preparing",
+  "compiling",
   "optimizing",
+  "initializing",
   "loading_weights",
   "finalizing",
 )
@@ -626,8 +635,10 @@ export const ModelResidencySchema = Schema.Union(
   }),
   Schema.TaggedStruct("Ready", {
     allocation: ModelInstanceAllocationSchema,
-    /** The device the worker opened: the one this instance runs on. */
+    /** The primary device the worker opened (rank 0 for multi-GPU). */
     device: ModelLoadDeviceSchema,
+    devices: Schema.optional(Schema.Array(ModelLoadDeviceSchema)),
+    mesh: Schema.optional(ModelMeshPlacementSchema),
   }),
   Schema.TaggedStruct("Stopping", {
     reason: ModelReleaseReasonSchema,
@@ -646,9 +657,9 @@ export const ModelTransferProgressSchema = Schema.Struct({
   { message: () => "model transfer progress cannot exceed its declared total" }))
 export type ModelTransferProgress = typeof ModelTransferProgressSchema.Type
 
-/** Kernel tuning after a download, in tuning work units; `preparing` counts them (0 of 0). */
+/** Kernel compilation and tuning after a download; `preparing` counts units (0 of 0). */
 export const ModelOptimizationProgressSchema = Schema.Struct({
-  stage: Schema.Literal("preparing", "tuning"),
+  stage: Schema.Literal("preparing", "compiling", "tuning"),
   completed: NonNegativeSafeInteger,
   total: NonNegativeSafeInteger,
   device: Schema.optionalWith(ModelLoadDeviceSchema, { as: "Option", exact: true }),
@@ -665,6 +676,7 @@ export const ModelAcquisitionFailureSchema = Schema.Union(
   Schema.TaggedStruct("SourceUnavailable", {}),
   Schema.TaggedStruct("HuggingFaceAccessRequired", { access: HuggingFaceAccessSchema }),
   Schema.TaggedStruct("NetworkUnavailable", {}),
+  Schema.TaggedStruct("ProxyAuthenticationRequired", {}),
   Schema.TaggedStruct("LocalStorageFailure", {}),
   Schema.TaggedStruct("CorruptDownload", {}),
   Schema.TaggedStruct("Internal", { message: NonEmptyString }),
@@ -680,11 +692,18 @@ const InstalledModelFields = {
 export const ModelUpdatePartSchema = Schema.Literal("Model", "ImageInput", "Drafter")
 export type ModelUpdatePart = typeof ModelUpdatePartSchema.Type
 
+export const ExternalModelAcquisitionStateSchema = Schema.TaggedStruct("External", {
+  installation: ResolvedModelInstallationSchema,
+  residencyState: ModelResidencySchema,
+})
+export const UnavailableModelAcquisitionStateSchema = Schema.TaggedStruct("Unavailable", {
+  installation: ResolvedModelInstallationSchema,
+  failure: ModelFailureSchema,
+})
+
 /**
- * The single per-model materialization lifecycle: what exists on disk, the one
- * transfer that may be running for it, and — once bits exist — the model's
- * runtime residency. Every variant is a reachable product state; progress and
- * failure payloads exist only under the states they belong to.
+ * The single per-model materialization lifecycle across all local models (managed, external, or
+ * not yet downloaded from Explore).
  */
 export const LocalModelAcquisitionStateSchema = Schema.Union(
   Schema.TaggedStruct("NotInstalled", {}),
@@ -714,6 +733,8 @@ export const LocalModelAcquisitionStateSchema = Schema.Union(
     ...InstalledModelFields,
     failure: ModelFailureSchema,
   }),
+  ExternalModelAcquisitionStateSchema,
+  UnavailableModelAcquisitionStateSchema,
 )
 export type LocalModelAcquisitionState = typeof LocalModelAcquisitionStateSchema.Type
 
@@ -722,7 +743,7 @@ export type InstalledLocalModelAcquisitionState = Extract<
   { readonly installation: unknown }
 >
 
-/** The installed-family payload when any version of the model is on disk. */
+/** The installed-family payload when any version of the model is on disk (managed or external). */
 export const installedAcquisition = (
   state: LocalModelAcquisitionState,
 ): InstalledLocalModelAcquisitionState | undefined => state._tag === "Installed"
@@ -733,6 +754,8 @@ export const installedAcquisition = (
   || state._tag === "OptimizationPending"
   || state._tag === "Removing"
   || state._tag === "RemoveFailed"
+  || state._tag === "External"
+  || state._tag === "Unavailable"
   ? state
   : undefined
 
@@ -757,8 +780,6 @@ export const ProviderModelDisabledReasonSchema = Schema.Literal(
   "installation_unavailable",
   "unsupported_model",
   "invalid_configuration",
-  "catalog_disabled",
-  "deprecated",
 )
 export type ProviderModelDisabledReason = typeof ProviderModelDisabledReasonSchema.Type
 
@@ -786,80 +807,81 @@ export const ProviderModelCatalogEntrySchema = Schema.Struct({
   { message: () => "supported model slots must be unique" }))
 export type ProviderModelCatalogEntry = typeof ProviderModelCatalogEntrySchema.Type
 
-const CatalogDeprecationDateSchema = Schema.String.pipe(
-  Schema.filter(isRealIsoCalendarDate, {
-    message: () => "catalog deprecation date must be a real YYYY-MM-DD calendar date",
-  }),
-  Schema.brand("CatalogDeprecationDate"),
+export const SpeculativeMethodSchema = Schema.Union(
+  Schema.TaggedStruct("Mtp", {}),
+  Schema.TaggedStruct("DFlash", {}),
+  Schema.TaggedStruct("DFlash2", {}),
+  Schema.TaggedStruct("DSpark", {}),
+  Schema.TaggedStruct("LiLiCorr", {}),
 )
+export type SpeculativeMethod = typeof SpeculativeMethodSchema.Type
 
-const SupportedCatalogSupportSchema = Schema.TaggedStruct("Supported", {})
-const DisabledCatalogSupportSchema = Schema.TaggedStruct("Disabled", { reason: NonEmptyString })
-const DeprecatedCatalogSupportSchema = Schema.TaggedStruct("Deprecated", {
-  since: CatalogDeprecationDateSchema,
-  replacement: CatalogFormModelIdSchema,
-  reason: NonEmptyString,
+export const LabIdSchema = NonEmptyString.pipe(Schema.brand("LabId"))
+export type LabId = typeof LabIdSchema.Type
+
+/** An ISO 3166-1 alpha-2 country code. */
+export const CountryCodeSchema = Schema.String.pipe(
+  Schema.pattern(/^[A-Z]{2}$/, { message: () => "country must be an ISO 3166-1 alpha-2 code" }),
+  Schema.brand("CountryCode"),
+)
+export type CountryCode = typeof CountryCodeSchema.Type
+
+/** The lab that develops a model, from the release catalog's lab table. */
+export const LocalModelDeveloperSchema = Schema.Struct({
+  lab: LabIdSchema,
+  name: NonEmptyString,
+  country: CountryCodeSchema,
 })
+export type LocalModelDeveloper = typeof LocalModelDeveloperSchema.Type
+
+/** A quant's file quant name in its repository (for example `UD-Q4_K_XL`), which states its bit width. */
+export const QuantNameSchema = NonEmptyString.pipe(Schema.brand("QuantName"))
+export type QuantName = typeof QuantNameSchema.Type
+
+/** The quant a recommended Explore model points to on Hugging Face. */
+export const ExploreQuantSchema = Schema.Struct({
+  repository: HuggingFaceRepositoryIdSchema,
+  revision: NonEmptyString,
+  path: HuggingFaceArtifactSelectorSchema,
+  name: QuantNameSchema,
+  downloadBytes: NonNegativeSafeInteger,
+})
+export type ExploreQuant = typeof ExploreQuantSchema.Type
+
+/** A vision projector bundled alongside an Explore model. */
+export const ExploreProjectorSchema = Schema.Struct({
+  path: NonEmptyString,
+  sizeBytes: NonNegativeSafeInteger,
+})
+export type ExploreProjector = typeof ExploreProjectorSchema.Type
+
+/** A recommended model's separately packaged curated drafter, with its direct HF reference. */
+export const ExploreDrafterSchema = Schema.Struct({
+  method: SpeculativeMethodSchema,
+  repository: HuggingFaceRepositoryIdSchema,
+  commit: NonEmptyString,
+  path: HuggingFaceArtifactSelectorSchema,
+  sizeBytes: NonNegativeSafeInteger,
+})
+export type ExploreDrafter = typeof ExploreDrafterSchema.Type
 
 /**
- * What the release promises for a catalog model, independent of this device's assessment. A disabled or deprecated
- * model is never recommended, ranked, installed, or loaded.
+ * Curated Explore metadata overlay for a recommended model. `groupId` groups quant variants of the
+ * same model into one recommendation ladder.
  */
-export const CatalogSupportSchema = Schema.Union(
-  SupportedCatalogSupportSchema,
-  DisabledCatalogSupportSchema,
-  DeprecatedCatalogSupportSchema,
-)
-export type CatalogSupport = typeof CatalogSupportSchema.Type
-
-const LocalModelCatalogDataFields = {
+export const ExploreModelDataSchema = Schema.Struct({
+  groupId: ExploreGroupIdSchema,
+  description: Schema.String,
   releaseDate: ModelReleaseDateSchema,
   parameterization: ModelParameterizationSchema,
-  fidelityRank: NonNegativeSafeInteger,
+  developer: LocalModelDeveloperSchema,
+  quant: ExploreQuantSchema,
+  projector: Schema.optionalWith(ExploreProjectorSchema, { as: "Option", exact: true }),
+  drafter: Schema.optionalWith(ExploreDrafterSchema, { as: "Option", exact: true }),
   quantizationAware: Schema.Boolean,
-  aliases: Schema.Array(CustomFormModelIdSchema),
-} as const
-
-const AvailableCatalogDataSchema = Schema.Struct({
-  ...LocalModelCatalogDataFields,
-  support: SupportedCatalogSupportSchema,
   intelligence: IntelligenceScoreSchema,
 })
-const DisabledCatalogDataSchema = Schema.Struct({
-  ...LocalModelCatalogDataFields,
-  support: DisabledCatalogSupportSchema,
-  intelligence: Schema.optionalWith(IntelligenceScoreSchema, { as: "Option", exact: true }),
-})
-const DeprecatedCatalogDataSchema = Schema.Struct({
-  ...LocalModelCatalogDataFields,
-  support: DeprecatedCatalogSupportSchema,
-  intelligence: IntelligenceScoreSchema,
-})
-const UnavailableCatalogDataSchema = Schema.Union(DisabledCatalogDataSchema, DeprecatedCatalogDataSchema)
-/**
- * A catalog model's catalog facts. `aliases` are the IDs its files would have as found models (the
- * catalog's exact target found in another app's location); a request naming one means this model. A
- * hidden external copy keeps its own ID and is not an alias here. Only a disabled model may be unrated.
- */
-export const LocalModelCatalogDataSchema = Schema.Union(
-  AvailableCatalogDataSchema,
-  DisabledCatalogDataSchema,
-  DeprecatedCatalogDataSchema,
-)
-export type LocalModelCatalogData = typeof LocalModelCatalogDataSchema.Type
-
-const NormalizedRankingScoreSchema = Schema.Number.pipe(
-  Schema.finite(),
-  Schema.between(0, 1),
-)
-
-/** A fitting catalog model's normalized ranking terms; speed is absent until it is estimated. */
-export const LocalModelRankingScoresSchema = Schema.Struct({
-  intelligence: NormalizedRankingScoreSchema,
-  speed: Schema.optionalWith(NormalizedRankingScoreSchema, { as: "Option", exact: true }),
-  fidelity: NormalizedRankingScoreSchema,
-})
-export type LocalModelRankingScores = typeof LocalModelRankingScoresSchema.Type
+export type ExploreModelData = typeof ExploreModelDataSchema.Type
 
 /** What a fitting model's required memory holds: its weights, the conversation at the served context, and the rest. */
 export const MemoryBreakdownSchema = Schema.Struct({
@@ -890,11 +912,31 @@ export const LocalModelMemorySchema = Schema.Struct({
 export type LocalModelMemory = typeof LocalModelMemorySchema.Type
 
 /**
+ * Where a fitting model's weights are held as it runs, as its files store them, so the four sum to its weights:
+ * `deviceBytes` in the serving device's memory (GPU memory, or unified memory on Apple silicon), `hostBytes` in host RAM
+ * beside a discrete device, `diskBytes` the routed experts neither holds, streamed from the model file as steps miss
+ * them, and `lookupDiskBytes` the rows of tables read by row (an embedding) that host RAM has no room to cache beside
+ * the model, which each token looks up a few rows of on disk.
+ */
+export const LocalModelPlacementSchema = Schema.Struct({
+  deviceBytes: NonNegativeSafeInteger,
+  hostBytes: NonNegativeSafeInteger,
+  diskBytes: NonNegativeSafeInteger,
+  lookupDiskBytes: NonNegativeSafeInteger,
+  mesh: Schema.optional(ModelMeshPlacementSchema),
+})
+export type LocalModelPlacement = typeof LocalModelPlacementSchema.Type
+
+/**
  * Where a streamed fit keeps the experts its bank lacks: read from the model file (unified
  * memory), or in a host-RAM tier as host memory lets it grow, the rest read from the file (a
- * discrete device).
+ * discrete device). `cacheBytes` is what that tier holds past its floor: cache the load grows into
+ * free host RAM, which no memory domain's required bytes count.
  */
-export const ColdExpertsSchema = Schema.Literal("disk", "host_ram")
+export const ColdExpertsSchema = Schema.Union(
+  Schema.TaggedStruct("Disk", {}),
+  Schema.TaggedStruct("HostRam", { cacheBytes: NonNegativeSafeInteger }),
+)
 export type ColdExperts = typeof ColdExpertsSchema.Type
 
 /**
@@ -927,7 +969,8 @@ export type LocalModelFitResidency = typeof LocalModelFitResidencySchema.Type
 
 /**
  * A fitting model served at `served`, the largest context tier within its own `profile` that fits
- * this computer, how it holds its weights, and its decode speed held that way up to it.
+ * this computer, where it is placed by tier, how it holds its weights, and its decode speed held
+ * that way up to it.
  */
 export const LocalModelFitsAssessmentSchema = Schema.TaggedStruct("Fits", {
   assessmentId: ModelAssessmentIdSchema,
@@ -935,9 +978,20 @@ export const LocalModelFitsAssessmentSchema = Schema.TaggedStruct("Fits", {
   profile: ServingProfileSchema,
   served: ServingProfileSchema,
   memory: LocalModelMemorySchema,
+  placement: LocalModelPlacementSchema,
   residency: LocalModelFitResidencySchema,
 })
 export type LocalModelFitsAssessment = typeof LocalModelFitsAssessmentSchema.Type
+
+/** The highest context rung below 32K at which an otherwise DoesNotFit model still fits. */
+export const TightFitContextSchema = Schema.Struct({
+  tokens: PositiveSafeInteger,
+  estimatedTokensPerSecond: Schema.optionalWith(Schema.Number.pipe(Schema.finite(), Schema.positive()), {
+    as: "Option",
+    exact: true,
+  }),
+})
+export type TightFitContext = typeof TightFitContextSchema.Type
 
 /** A model that fits at no context tier: `deficitBytes` is its shortfall at the smallest, `shortfall`. */
 export const LocalModelDoesNotFitAssessmentSchema = Schema.TaggedStruct("DoesNotFit", {
@@ -949,6 +1003,7 @@ export const LocalModelDoesNotFitAssessmentSchema = Schema.TaggedStruct("DoesNot
   totalRequiredBytes: NonNegativeSafeInteger,
   deficitBytes: NonNegativeSafeInteger,
   limitingResource: NonEmptyString,
+  tightFitContext: Schema.optionalWith(TightFitContextSchema, { as: "Option", exact: true }),
 }).pipe(Schema.filter((assessment) => assessment.totalRequiredBytes === assessment.memoryDomains
   .reduce((total, domain) => total + domain.requiredBytes, 0),
 { message: () => "non-fitting assessment memory total must match its domain evidence" }))
@@ -1040,21 +1095,15 @@ export type LocalModelAssessment = typeof LocalModelAssessmentSchema.Type
 export const LocalModelPresentationSchema = Schema.Struct({
   displayName: NonEmptyString,
   variantLabel: ModelVariantLabelSchema,
-  description: Schema.String,
+  description: Schema.optionalWith(Schema.String, { default: () => "" }),
+  sourceLabel: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
+  variantOf: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
+  developer: Schema.optionalWith(LocalModelDeveloperSchema, { as: "Option", exact: true }),
   license: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
   sourceUrls: Schema.Array(HttpsUrlSchema),
 }).pipe(Schema.filter((presentation) => new Set(presentation.sourceUrls).size === presentation.sourceUrls.length,
   { message: () => "local model source URLs must be unique" }))
 export type LocalModelPresentation = typeof LocalModelPresentationSchema.Type
-
-export const SpeculativeMethodSchema = Schema.Union(
-  Schema.TaggedStruct("Mtp", {}),
-  Schema.TaggedStruct("DFlash", {}),
-  Schema.TaggedStruct("DFlash2", {}),
-  Schema.TaggedStruct("DSpark", {}),
-  Schema.TaggedStruct("LiLiCorr", {}),
-)
-export type SpeculativeMethod = typeof SpeculativeMethodSchema.Type
 
 const LocalModelAssessingServingStateSchema = Schema.TaggedStruct("Assessing", {
   profile: ServingProfileSchema,
@@ -1066,64 +1115,22 @@ const LocalModelFailedServingStateSchema = Schema.TaggedStruct("Failed", {
   }),
   failure: ModelFailureSchema,
 })
-const CustomModelFailedServingStateSchema = Schema.TaggedStruct("Failed", {
-  profile: ServingProfileSchema,
-  failure: ModelFailureSchema,
-})
-const LocalModelAssessedFields = {
+const LocalModelAssessedServingStateSchema = Schema.TaggedStruct("Assessed", {
   metadata: ModelMetadataSchema,
   capabilities: ModelCapabilitiesSchema,
   speculativeMethod: Schema.optionalWith(SpeculativeMethodSchema, { as: "Option", exact: true }),
-} as const
-const CatalogModelAssessedFitsFields = {
-  ...LocalModelAssessedFields,
-  assessment: LocalModelFitsAssessmentSchema,
-} as const
-const CatalogModelAssessedDoesNotFitServingStateSchema = Schema.TaggedStruct("Assessed", {
-  ...LocalModelAssessedFields,
-  assessment: LocalModelDoesNotFitAssessmentSchema,
-})
-const CustomModelAssessedServingStateSchema = Schema.TaggedStruct("Assessed", {
-  ...LocalModelAssessedFields,
   assessment: LocalModelAssessmentSchema,
 })
-/** An available catalog model's serving state: when it fits, it carries the scores it is ranked by. */
-export const AvailableCatalogServingStateSchema = Schema.Union(
-  LocalModelAssessingServingStateSchema,
-  LocalModelFailedServingStateSchema,
-  Schema.TaggedStruct("Assessed", { ...CatalogModelAssessedFitsFields, rankingScores: LocalModelRankingScoresSchema }),
-  CatalogModelAssessedDoesNotFitServingStateSchema,
-)
-export type AvailableCatalogServingState = typeof AvailableCatalogServingStateSchema.Type
-
-/** An unavailable catalog model's serving state: it is never ranked, so it has no ranking scores. */
-export const UnavailableCatalogServingStateSchema = Schema.Union(
-  LocalModelAssessingServingStateSchema,
-  LocalModelFailedServingStateSchema,
-  Schema.TaggedStruct("Assessed", CatalogModelAssessedFitsFields),
-  CatalogModelAssessedDoesNotFitServingStateSchema,
-)
-export type UnavailableCatalogServingState = typeof UnavailableCatalogServingStateSchema.Type
-
-export type CatalogLocalModelServingState = AvailableCatalogServingState | UnavailableCatalogServingState
-
-/** Custom models are never ranked; `Unsupported` stays only on added models, whose files remain removable. */
-export const CustomLocalModelServingStateSchema = Schema.Union(
-  LocalModelAssessingServingStateSchema,
-  CustomModelFailedServingStateSchema,
-  CustomModelAssessedServingStateSchema,
-)
-export type CustomLocalModelServingState = typeof CustomLocalModelServingStateSchema.Type
 
 export const LocalModelServingStateSchema = Schema.Union(
-  AvailableCatalogServingStateSchema,
-  UnavailableCatalogServingStateSchema,
-  CustomLocalModelServingStateSchema,
+  LocalModelAssessingServingStateSchema,
+  LocalModelFailedServingStateSchema,
+  LocalModelAssessedServingStateSchema,
 )
 export type LocalModelServingState = typeof LocalModelServingStateSchema.Type
 
 // =============================================================================
-// Custom models: origin, drafters, and candidates
+// Local models: origin, drafters, and candidates
 // =============================================================================
 
 export const FoundModelSourceSchema = Schema.Union(
@@ -1135,12 +1142,12 @@ export const FoundModelSourceSchema = Schema.Union(
 )
 export type FoundModelSource = typeof FoundModelSourceSchema.Type
 
-/** Where a custom model's files came from, and therefore who owns them. */
-export const CustomModelOriginSchema = Schema.Union(
+/** Where a local model's files came from, and therefore who owns them. */
+export const LocalModelOriginSchema = Schema.Union(
   Schema.TaggedStruct("Added", { repository: HuggingFaceRepositoryIdSchema, commit: NonEmptyString }),
   Schema.TaggedStruct("Found", { source: FoundModelSourceSchema }),
 )
-export type CustomModelOrigin = typeof CustomModelOriginSchema.Type
+export type LocalModelOrigin = typeof LocalModelOriginSchema.Type
 
 export const ModelLocationKindSchema = Schema.Literal("HuggingFaceCache", "LmStudio", "LlamaCpp", "Ollama", "Folder")
 export type ModelLocationKind = typeof ModelLocationKindSchema.Type
@@ -1196,9 +1203,8 @@ export const DrafterVerdictSchema = Schema.Union(
 )
 export type DrafterVerdict = typeof DrafterVerdictSchema.Type
 
-/** Which drafter: a catalog model's own drafter, MTP heads inside the target, or a GGUF elsewhere. */
+/** Which drafter: MTP heads inside the target, a GGUF on Hugging Face, or a local GGUF path. */
 export const DrafterReferenceSchema = Schema.Union(
-  Schema.TaggedStruct("Catalog", { modelId: CatalogFormModelIdSchema }),
   Schema.TaggedStruct("Embedded", {}),
   Schema.TaggedStruct("HuggingFace", {
     repository: HuggingFaceRepositoryIdSchema,
@@ -1211,12 +1217,12 @@ export type DrafterReference = typeof DrafterReferenceSchema.Type
 
 /**
  * Where a drafter candidate comes from, in automatic-choice order: a separate drafter in the model's
- * own repository or folder, the matched catalog model's drafter, MTP heads built into the model, then
- * a drafter the user entered, which is never chosen automatically.
+ * own repository or folder, a curated drafter, MTP heads built into the model, then a drafter the
+ * user entered, which is never chosen automatically.
  */
 export const DrafterCandidateCategorySchema = Schema.Literal(
   "NextToModel",
-  "CatalogDrafter",
+  "CuratedDrafter",
   "BuiltIn",
   "Other",
 )
@@ -1255,6 +1261,42 @@ export const DrafterChoiceSchema = Schema.Union(
 )
 export type DrafterChoice = typeof DrafterChoiceSchema.Type
 
+/** A requested context window: automatic (largest fitting rung >= 32K) or a pinned rung in tokens. */
+export const ContextChoiceSchema = Schema.Union(
+  Schema.TaggedStruct("Auto", {}),
+  Schema.TaggedStruct("Fixed", { tokens: PositiveSafeInteger }),
+)
+export type ContextChoice = typeof ContextChoiceSchema.Type
+
+/** How choosing a context rung changes the model's automatic drafter eligibility. */
+export const ContextDrafterEffectSchema = Schema.Union(
+  Schema.TaggedStruct("Unlocks", { method: SpeculativeMethodSchema }),
+  Schema.TaggedStruct("Withholds", { method: SpeculativeMethodSchema }),
+)
+export type ContextDrafterEffect = typeof ContextDrafterEffectSchema.Type
+
+/** Engine assessment preview of one selectable context rung on this machine. */
+export const ContextRungPreviewSchema = Schema.Struct({
+  tokens: PositiveSafeInteger,
+  isNative: Schema.Boolean,
+  fits: Schema.Boolean,
+  shortfallBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  memoryBytes: NonNegativeSafeInteger,
+  placement: Schema.optionalWith(LocalModelPlacementSchema, { as: "Option", exact: true }),
+  residency: Schema.optionalWith(LocalModelFitResidencySchema, { as: "Option", exact: true }),
+  drafterEffect: Schema.optionalWith(ContextDrafterEffectSchema, { as: "Option", exact: true }),
+})
+export type ContextRungPreview = typeof ContextRungPreviewSchema.Type
+
+/** All assessed context rungs for a model or candidate on this machine. */
+export const ContextCandidatesResponseSchema = Schema.Struct({
+  nativeLimit: PositiveSafeInteger,
+  autoRung: Schema.optionalWith(PositiveSafeInteger, { as: "Option", exact: true }),
+  autoShortfallBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  rungs: Schema.Array(ContextRungPreviewSchema),
+})
+export type ContextCandidatesResponse = typeof ContextCandidatesResponseSchema.Type
+
 /** Whether an attached drafter's files are here; a drafter-only download reports its own progress. */
 export const AttachedDrafterAvailabilitySchema = Schema.Union(
   Schema.TaggedStruct("Present", {}),
@@ -1275,130 +1317,54 @@ export const AttachedDrafterSchema = Schema.Struct({
 })
 export type AttachedDrafter = typeof AttachedDrafterSchema.Type
 
-export const CustomModelPresentationSchema = Schema.Struct({
-  displayName: NonEmptyString,
-  variantLabel: ModelVariantLabelSchema,
-  sourceLabel: NonEmptyString,
-  variantOf: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
-  license: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
-  sourceUrls: Schema.Array(HttpsUrlSchema),
-}).pipe(Schema.filter((presentation) => new Set(presentation.sourceUrls).size === presentation.sourceUrls.length,
-  { message: () => "custom model source URLs must be unique" }))
-export type CustomModelPresentation = typeof CustomModelPresentationSchema.Type
+/** Which part of a model a targeted download fetches. */
+export const LocalModelPartSchema = Schema.Literal("Projector", "Drafter", "Update")
+export type LocalModelPart = typeof LocalModelPartSchema.Type
 
-const ExternalModelAcquisitionStateSchema = Schema.TaggedStruct("External", {
-  installation: ResolvedModelInstallationSchema,
-  residencyState: ModelResidencySchema,
-})
-const UnavailableModelAcquisitionStateSchema = Schema.TaggedStruct("Unavailable", {
-  installation: ResolvedModelInstallationSchema,
-  failure: ModelFailureSchema,
-})
+export const DrafterWithheldReasonSchema = Schema.Literal("DoesNotFit")
+export type DrafterWithheldReason = typeof DrafterWithheldReasonSchema.Type
 
 /**
- * An added model's managed lifecycle, or for found models, files Magnitude references
- * but never owns: `External` when readable, `Unavailable` when not.
+ * The single unified local model entity across Explore recommendations, added Hugging Face models,
+ * and discovered external models (HF cache, Ollama, LM Studio, llama.cpp, folders).
+ *
+ * - `explore`: present when the model is a curated Explore recommendation (read-only overlay).
+ * - `origin`: `Some(Added | Found)` when present or declared locally; `None` when not yet installed.
+ * - `legacyAliases`: historical `<base>:<variant>` IDs that resolve to this model at ingress.
+ * - `drafterWithheld`: true when the model's automatic drafter was omitted on this machine.
+ * - `drafterWithheldReason`: explicit reason why the automatic drafter was omitted.
+ * - `missingProjectorBytes`: present when an external VLM copy lacks its curated vision projector.
  */
-export const CustomModelAcquisitionStateSchema = Schema.Union(
-  ...LocalModelAcquisitionStateSchema.members,
-  ExternalModelAcquisitionStateSchema,
-  UnavailableModelAcquisitionStateSchema,
-)
-export type CustomModelAcquisitionState = typeof CustomModelAcquisitionStateSchema.Type
-
-const isManagedAcquisitionState = (state: CustomModelAcquisitionState): state is LocalModelAcquisitionState =>
-  state._tag !== "External" && state._tag !== "Unavailable"
-
-const LocalModelFields = {
+export const LocalModelSchema = Schema.Struct({
+  modelId: ModelIdSchema,
+  legacyAliases: Schema.optionalWith(Schema.Array(Schema.String), { default: () => [] }),
+  origin: Schema.optionalWith(LocalModelOriginSchema, { as: "Option", exact: true }),
+  explore: Schema.optionalWith(ExploreModelDataSchema, { as: "Option", exact: true }),
   presentation: LocalModelPresentationSchema,
-} as const
-
-/** A part of a catalog model fetched on its own: the projector that adds image input, or the catalog drafter. */
-export const CatalogComponentSchema = Schema.Literal("Projector", "Drafter")
-export type CatalogComponent = typeof CatalogComponentSchema.Type
-
-/**
- * A component a catalog model lacks because its exact target was found on this computer without it. The model
- * serves without it, with every catalog component that is here, until it is fetched; it is never an update.
- */
-export const CatalogMissingComponentSchema = Schema.Struct({
-  component: CatalogComponentSchema,
-  downloadBytes: NonNegativeSafeInteger,
-})
-export type CatalogMissingComponent = typeof CatalogMissingComponentSchema.Type
-
-/**
- * A catalog model on this computer. `drafterWithheld`: it runs and is assessed without its catalog drafter, because
- * it doesn't fit this computer with it: it loads when it fits without it, and otherwise is refused with its own
- * shortfall. `storedComponents`: the parts Magnitude stores
- * for a model whose weights are only in another app's location (its projector and drafter); Remove deletes these
- * and the model keeps running from the found file, and with none of them Remove is Hide.
- */
-export const CatalogLocalModelFields = {
-  ...LocalModelFields,
-  modelId: CatalogFormModelIdSchema,
-  storageBytes: NonNegativeSafeInteger,
-  acquisitionState: LocalModelAcquisitionStateSchema,
-  missingComponents: Schema.Array(CatalogMissingComponentSchema),
-  storedComponents: Schema.Array(CatalogComponentSchema),
-  drafterWithheld: Schema.Boolean,
-} as const
-
-/** A supported catalog model: rated, and ranked when it fits. */
-export const AvailableCatalogLocalModelSchema = Schema.TaggedStruct("Catalog", {
-  ...CatalogLocalModelFields,
-  catalogData: AvailableCatalogDataSchema,
-  servingState: AvailableCatalogServingStateSchema,
-})
-export type AvailableCatalogLocalModel = typeof AvailableCatalogLocalModelSchema.Type
-
-/** A disabled or deprecated catalog model: shown with its reason, never ranked. */
-export const UnavailableCatalogLocalModelSchema = Schema.TaggedStruct("Catalog", {
-  ...CatalogLocalModelFields,
-  catalogData: UnavailableCatalogDataSchema,
-  servingState: UnavailableCatalogServingStateSchema,
-})
-export type UnavailableCatalogLocalModel = typeof UnavailableCatalogLocalModelSchema.Type
-
-export const CatalogLocalModelSchema = Schema.Union(AvailableCatalogLocalModelSchema, UnavailableCatalogLocalModelSchema)
-export type CatalogLocalModel = typeof CatalogLocalModelSchema.Type
-
-/**
- * A model on this computer that is not a catalog model. `drafterPending`: its drafter choice is automatic and its
- * automatic drafter isn't worked out yet, so it has no drafter for now rather than none.
- */
-export const CustomLocalModelSchema = Schema.TaggedStruct("Custom", {
-  modelId: CustomFormModelIdSchema,
-  origin: CustomModelOriginSchema,
-  presentation: CustomModelPresentationSchema,
   drafter: Schema.optionalWith(AttachedDrafterSchema, { as: "Option", exact: true }),
   drafterPending: Schema.Boolean,
+  drafterWithheld: Schema.Boolean,
+  drafterWithheldReason: Schema.optional(DrafterWithheldReasonSchema),
   drafterChoice: DrafterChoiceSchema,
+  contextChoice: Schema.optionalWith(ContextChoiceSchema, { default: () => ({ _tag: "Auto" as const }) }),
   recommendedDrafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
-  acquisitionState: CustomModelAcquisitionStateSchema,
-  servingState: CustomLocalModelServingStateSchema,
+  missingProjectorBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  acquisitionState: LocalModelAcquisitionStateSchema,
+  servingState: LocalModelServingStateSchema,
   storageBytes: NonNegativeSafeInteger,
 }).pipe(Schema.filter((model) => {
-  const form = modelIdForm(model.modelId)
-  if (model.origin._tag === "Added") {
-    return form === "HuggingFace" && isManagedAcquisitionState(model.acquisitionState)
+  if (model.drafterWithheldReason !== undefined && !model.drafterWithheld) {
+    return "drafterWithheldReason requires drafterWithheld to be true"
   }
-  if (isManagedAcquisitionState(model.acquisitionState)) return false
-  switch (model.origin.source._tag) {
-    case "HuggingFaceCache": return form === "HuggingFace"
-    // llama.cpp's hub-layout cache records a file's Hub origin; its other files don't.
-    case "LlamaCpp": return true
-    case "LmStudio":
-    case "Ollama":
-    case "Folder": return form === "Local"
+  if (!model.drafterWithheld) return true
+  if (Option.isSome(model.drafter)) {
+    return "a model with a withheld drafter cannot also have an attached drafter"
   }
-}, {
-  message: () => "added models carry a Hugging Face ID and managed acquisition; found models are external, "
-    + "with a Hugging Face ID only where their location records their Hub origin",
+  if (model.servingState._tag === "Assessed" && Option.isSome(model.servingState.speculativeMethod)) {
+    return "a model with a withheld drafter cannot report a speculative method"
+  }
+  return true
 }))
-export type CustomLocalModel = typeof CustomLocalModelSchema.Type
-
-export const LocalModelSchema = Schema.Union(CatalogLocalModelSchema, CustomLocalModelSchema)
 export type LocalModel = typeof LocalModelSchema.Type
 
 /**
@@ -1409,7 +1375,7 @@ export type LocalModel = typeof LocalModelSchema.Type
 export const UnsupportedLocalModelSchema = Schema.Struct({
   modelId: Schema.optionalWith(ModelIdSchema, { as: "Option", exact: true }),
   displayName: NonEmptyString,
-  origin: CustomModelOriginSchema,
+  origin: LocalModelOriginSchema,
   path: NonEmptyString,
   reasons: Schema.NonEmptyArray(UnsupportedReasonSchema),
   detail: Schema.String,
@@ -1428,6 +1394,7 @@ export const LocalModelPreparationSchema = Schema.Struct({
   }).pipe(Schema.filter(({ settledModels, totalModels }) => settledModels <= totalModels, {
     message: () => "settled model assessments cannot exceed total model assessments",
   })),
+  measurement: MachineMeasurementSchema,
 }).pipe(Schema.filter(({ assessment }) => !assessment.complete
   || assessment.settledModels === assessment.totalModels, {
   message: () => "complete model assessment progress must have every target settled",
@@ -1449,22 +1416,77 @@ export const LocalModelsStateSchema = Schema.Struct({
 }, { message: () => "local models must have unique canonical model IDs" }))
 export type LocalModelsState = typeof LocalModelsStateSchema.Type
 
+/** How a repository derives from its base model; `Unknown` when only its GGUF names the base. */
+export const HuggingFaceBaseRelationSchema = Schema.Literal("Quantized", "Finetune", "Merge", "Adapter", "Unknown")
+export type HuggingFaceBaseRelation = typeof HuggingFaceBaseRelationSchema.Type
+
+export const HuggingFaceModelBaseSchema = Schema.Struct({
+  repository: HuggingFaceRepositoryIdSchema,
+  relation: HuggingFaceBaseRelationSchema,
+})
+export type HuggingFaceModelBase = typeof HuggingFaceModelBaseSchema.Type
+
+/** A repository's recommended version, chosen and assessed exactly as its inspection chooses and assesses it. */
+export const HuggingFaceRecommendedVersionSchema = Schema.Struct({
+  label: NonEmptyString,
+  modelId: ModelIdSchema,
+  sizeBytes: NonNegativeSafeInteger,
+  downloadBytes: NonNegativeSafeInteger,
+  assessment: LocalModelAssessmentSchema,
+})
+export type HuggingFaceRecommendedVersion = typeof HuggingFaceRecommendedVersionSchema.Type
+
+/**
+ * One repository as Hugging Face lists it, before any of its files is read: `architecture` is the Hub's, and
+ * `developer` is told by its name. What it holds on this machine is its check (`HuggingFaceRepositoryCheckSchema`).
+ */
 export const HuggingFaceSearchResultSchema = Schema.Struct({
   repository: HuggingFaceRepositoryIdSchema,
+  commit: NonEmptyString,
   displayName: NonEmptyString,
   uploader: NonEmptyString,
-  variantOf: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
+  developer: Schema.optionalWith(LocalModelDeveloperSchema, { as: "Option", exact: true }),
   downloads: NonNegativeSafeInteger,
   architecture: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
-  unsupported: Schema.optionalWith(Schema.NonEmptyArray(UnsupportedReasonSchema), { as: "Option", exact: true }),
   gated: Schema.Boolean,
+  private: Schema.Boolean,
   versionCount: Schema.optionalWith(PositiveSafeInteger, { as: "Option", exact: true }),
+  base: Schema.optionalWith(HuggingFaceModelBaseSchema, { as: "Option", exact: true }),
 })
 export type HuggingFaceSearchResult = typeof HuggingFaceSearchResultSchema.Type
 
-/** Repositories of every architecture, unsupported ones last. */
+/** The longest search query Hugging Face accepts, in UTF-8 bytes. */
+export const HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES = 200
+
+/** A Hugging Face search query: within the length Hugging Face accepts. */
+export const HuggingFaceSearchQuerySchema = Schema.String.pipe(Schema.filter(
+  (query) => new TextEncoder().encode(query).length <= HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES,
+  { message: () => `A Hugging Face search query is at most ${HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES} bytes` },
+))
+
+/**
+ * What a listed repository holds on this machine. `NotAModel` is a repository of drafters or projectors alone. For a
+ * `Model`: `unsupported` when Magnitude can't run it; `architecture` from its model file's header; `variantOf` the
+ * catalog model whose shape it has; `developer` and `base` as its model file tells them; `recommended` the version its
+ * inspection would recommend, absent when its versions couldn't be assessed in time.
+ */
+export const HuggingFaceRepositoryCheckSchema = Schema.Union(
+  Schema.TaggedStruct("NotAModel", {}),
+  Schema.TaggedStruct("Model", {
+    architecture: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
+    variantOf: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
+    developer: Schema.optionalWith(LocalModelDeveloperSchema, { as: "Option", exact: true }),
+    base: Schema.optionalWith(HuggingFaceModelBaseSchema, { as: "Option", exact: true }),
+    unsupported: Schema.optionalWith(Schema.NonEmptyArray(UnsupportedReasonSchema), { as: "Option", exact: true }),
+    recommended: Schema.optionalWith(HuggingFaceRecommendedVersionSchema, { as: "Option", exact: true }),
+  }),
+)
+export type HuggingFaceRepositoryCheck = typeof HuggingFaceRepositoryCheckSchema.Type
+
+/** One page of Hugging Face's repositories, most downloaded first; `nextCursor` requests the next page. */
 export const HuggingFaceSearchResponseSchema = Schema.Struct({
   results: Schema.Array(HuggingFaceSearchResultSchema),
+  nextCursor: Schema.optionalWith(Schema.String.pipe(Schema.minLength(1)), { as: "Option", exact: true }),
 })
 export type HuggingFaceSearchResponse = typeof HuggingFaceSearchResponseSchema.Type
 
@@ -1482,34 +1504,27 @@ export type CandidateFile = typeof CandidateFileSchema.Type
 
 export const CandidateVersionSchema = Schema.Struct({
   label: NonEmptyString,
-  modelId: CustomFormModelIdSchema,
+  modelId: ModelIdSchema,
   files: Schema.NonEmptyArray(NonEmptyString),
   sizeBytes: NonNegativeSafeInteger,
   downloadBytes: NonNegativeSafeInteger,
   assessment: Schema.optionalWith(LocalModelAssessmentSchema, { as: "Option", exact: true }),
   recommended: Schema.Boolean,
-  catalogModel: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
   onThisComputer: Schema.optionalWith(ModelIdSchema, { as: "Option", exact: true }),
+  drafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
 })
 export type CandidateVersion = typeof CandidateVersionSchema.Type
 
 const AddOutcomeSchema = Schema.Literal("Started", "AlreadyOnThisComputer")
 
-/** What adding a version did: declared a custom model, or, for a version that is exactly a catalog model, installed that model. */
-export const AddedModelSchema = Schema.Union(
-  Schema.TaggedStruct("Custom", {
-    modelId: CustomFormModelIdSchema,
-    version: NonEmptyString,
-    drafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
-    outcome: AddOutcomeSchema,
-    drafterDownloadStarted: Schema.Boolean,
-  }),
-  Schema.TaggedStruct("Catalog", {
-    modelId: CatalogFormModelIdSchema,
-    version: NonEmptyString,
-    outcome: AddOutcomeSchema,
-  }),
-)
+/** What adding a Hugging Face version did. */
+export const AddedModelSchema = Schema.Struct({
+  modelId: HuggingFaceFormModelIdSchema,
+  version: NonEmptyString,
+  drafter: Schema.optionalWith(DrafterCandidateSchema, { as: "Option", exact: true }),
+  outcome: AddOutcomeSchema,
+  drafterDownloadStarted: Schema.Boolean,
+})
 export type AddedModel = typeof AddedModelSchema.Type
 
 /** The repository step: every version with the engine's verdict, before anything downloads. */
@@ -1517,7 +1532,8 @@ export const CandidateInspectionSchema = Schema.Struct({
   source: CandidateSourceSchema,
   displayName: NonEmptyString,
   license: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
-  variantOf: Schema.optionalWith(CatalogFormModelIdSchema, { as: "Option", exact: true }),
+  variantOf: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
+  developer: Schema.optionalWith(LocalModelDeveloperSchema, { as: "Option", exact: true }),
   versions: Schema.Array(CandidateVersionSchema),
   selectedVersion: Schema.optionalWith(NonEmptyString, { as: "Option", exact: true }),
   projector: Schema.optionalWith(CandidateFileSchema, { as: "Option", exact: true }),
@@ -1571,6 +1587,10 @@ export const DrafterTargetSchema = Schema.Union(
   }),
 )
 export type DrafterTarget = typeof DrafterTargetSchema.Type
+
+/** What a context-rung list is for: an existing model, or a candidate's chosen files. */
+export const ContextTargetSchema = DrafterTargetSchema
+export type ContextTarget = DrafterTarget
 
 export const LocalProviderOfferingSchema = Schema.Struct({
   providerModelId: ModelIdSchema,
@@ -1859,24 +1879,77 @@ export const LocalInferenceAcceleratorSchema = Schema.Struct({
     memoryDomainIds: Schema.Array(LocalInferenceMemoryDomainIdSchema),
   })),
 })
+export const LocalInferenceStoreMemoryLimitSchema = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInteger),
+  reserveBytes: Schema.optional(NonNegativeSafeInteger),
+})
+export type LocalInferenceStoreMemoryLimit = typeof LocalInferenceStoreMemoryLimitSchema.Type
+
 export const LocalInferenceMemoryDomainSchema = Schema.Struct({
   memoryDomainId: LocalInferenceMemoryDomainIdSchema,
   kind: Schema.Literal("System", "PhysicalDevice", "UnifiedMemory"),
   totalBytes: NonNegativeSafeInteger,
   availableBytes: Schema.optionalWith(NonNegativeSafeInteger, { as: "Option", exact: true }),
+  /** Effective allocation ceiling for Magnitude in this domain (after OS/driver and user limits). */
+  allocationCapacityBytes: Schema.optional(NonNegativeSafeInteger),
+  /** True when the OS, cgroup, or container bounds this store below its physical capacity. */
+  osLimited: Schema.optional(Schema.Boolean),
+  /** User-configured limit active on this domain, when set. */
+  configuredLimit: Schema.optional(LocalInferenceStoreMemoryLimitSchema),
+  /** Physical GPU identity owning this store, for discrete `PhysicalDevice` domains. */
+  physicalDeviceId: Schema.optional(LocalInferenceAcceleratorIdSchema),
 })
+/** The volume holding the model store: the bytes downloads may still write there, above its reserve. */
+export const LocalInferenceModelStorageSchema = Schema.Struct({
+  freeBytes: NonNegativeSafeInteger,
+})
+export type LocalInferenceModelStorage = typeof LocalInferenceModelStorageSchema.Type
+
+/** The machine's enclosure, which supplements, but never determines, inference capabilities. */
+export const MachineFormFactor = Schema.Literal("Portable", "Desktop", "AllInOne", "MiniPc", "Server", "Unknown")
+export type MachineFormFactor = typeof MachineFormFactor.Type
+const FirmwareLabel = Schema.Trimmed.pipe(Schema.minLength(1), Schema.maxLength(255))
+export const MachineIdentity = Schema.Struct({
+  manufacturer: FirmwareLabel,
+  model: FirmwareLabel,
+  family: Schema.optionalWith(FirmwareLabel, { as: "Option", exact: true }),
+  version: Schema.optionalWith(FirmwareLabel, { as: "Option", exact: true }),
+  formFactor: MachineFormFactor,
+})
+/** The machine as its firmware names it: its maker and model where the firmware names both, and its enclosure. */
+export const MachineIdentityObservation = Schema.Union(
+  Schema.TaggedStruct("Identified", MachineIdentity.fields),
+  Schema.TaggedStruct("Unavailable", { formFactor: MachineFormFactor }),
+)
+export type MachineIdentityObservation = typeof MachineIdentityObservation.Type
+
 export const LocalInferenceHardwareSchema = Schema.Struct({
   platform: Schema.Literal("MacOS", "Linux", "Windows"),
   architecture: Schema.Literal("Arm64", "X64"),
   productName: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+  identity: MachineIdentityObservation,
   processor: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
-  physicalCores: Schema.optionalWith(PositiveSafeInteger, { as: "Option", exact: true }),
-  logicalCores: PositiveSafeInteger,
+  /** The chip's cores of every kind, as its processor topology reports them, which identify its variant: a VM's virtual cores. Never what inference runs on (`cpuPoolCores`). */
+  chipCores: PositiveSafeInteger,
+  /** The host's logical CPUs (hardware threads): a VM's vCPUs. */
+  logicalCpus: PositiveSafeInteger,
+  /** The cores the engine's CPU pool runs on: the performance cores the service may run on, under its CPU quota. */
+  cpuPoolCores: PositiveSafeInteger,
   totalSystemMemoryBytes: NonNegativeSafeInteger,
+  /** Stable GPU-addressable memory aperture of the active integrated GPU, when available. */
+  unifiedGpuCapacityBytes: Schema.optional(NonNegativeSafeInteger),
   accelerators: Schema.Array(LocalInferenceAcceleratorSchema),
-  /** The active device: the one a resident model runs on, and otherwise the service's serving device. */
+  /** The primary active device: the one a resident model runs on, and otherwise the service's serving device. */
   activeDeviceId: LocalInferenceDeviceIdSchema,
+  /** All active serving devices in rank order (plural when pooling multiple GPUs). */
+  activeDeviceIds: Schema.optional(Schema.Array(LocalInferenceDeviceIdSchema)),
+  /** Whether the service automatically pools compatible GPUs or uses a custom subset. */
+  deviceSelectionMode: Schema.optional(Schema.Literal("automatic", "custom")),
+  /** Strongest GPU-to-GPU interconnect across active GPUs when multiple GPUs are selected. */
+  interconnect: Schema.optional(GpuInterconnectSchema),
   memoryDomains: Schema.Array(LocalInferenceMemoryDomainSchema),
+  modelStorage: Schema.optionalWith(LocalInferenceModelStorageSchema, { as: "Option", exact: true }),
+  gpuUnusedReason: Schema.optional(NonEmptyString),
 }).pipe(Schema.filter((hardware) => {
   const memoryDomainIds = hardware.memoryDomains.map(({ memoryDomainId }) => memoryDomainId)
   const acceleratorIds = hardware.accelerators.map(({ acceleratorId }) => acceleratorId)
@@ -1887,3 +1960,67 @@ export const LocalInferenceHardwareSchema = Schema.Struct({
       memoryDomainIds.every(id => domains.has(id))))
 }, { message: () => "hardware identities must be unique and accelerator memory-domain references must resolve" }))
 export type LocalInferenceHardware = typeof LocalInferenceHardwareSchema.Type
+
+// =============================================================================
+// Recommendations
+// =============================================================================
+
+export const LocalModelFamilyStatusSchema = Schema.Literal("Supported", "ComingSoon")
+export type LocalModelFamilyStatus = typeof LocalModelFamilyStatusSchema.Type
+
+/** A family of models Magnitude runs, by the GGUF architectures its models declare; their fine-tunes run too. */
+export const LocalModelFamilySchema = Schema.Struct({
+  name: NonEmptyString,
+  developer: LocalModelDeveloperSchema,
+  architectures: Schema.NonEmptyArray(NonEmptyString),
+  status: LocalModelFamilyStatusSchema,
+})
+export type LocalModelFamily = typeof LocalModelFamilySchema.Type
+
+/** The decode speed a chosen rung should reach: a long agent conversation stays responsive. */
+export const TARGET_TOKENS_PER_SECOND = 10
+
+/**
+ * A tested model recommended for this machine. `rungs` is its ladder of quants, smallest to largest; `chosen` is
+ * the rung chosen for this machine, none when no rung fits or its family is coming soon. `meetsTarget`: the chosen
+ * rung reaches the target decode speed.
+ */
+export const RecommendedModelSchema = Schema.Struct({
+  base: ExploreGroupIdSchema,
+  name: NonEmptyString,
+  developer: LocalModelDeveloperSchema,
+  intelligence: Schema.optionalWith(IntelligenceScoreSchema, { as: "Option", exact: true }),
+  chosen: Schema.optionalWith(HuggingFaceFormModelIdSchema, { as: "Option", exact: true }),
+  rungs: Schema.NonEmptyArray(HuggingFaceFormModelIdSchema),
+  meetsTarget: Schema.Boolean,
+}).pipe(Schema.filter((model) => Option.match(model.chosen, {
+  onNone: () => !model.meetsTarget,
+  onSome: (chosen) => model.rungs.includes(chosen),
+}), { message: () => "a recommendation's chosen rung is one of its rungs, and only a chosen rung meets a speed" }))
+export type RecommendedModel = typeof RecommendedModelSchema.Type
+
+/** A rung that would lead the recommendations if the disk had room for it, and the bytes it lacks. */
+export const RoomShortfallSchema = Schema.Struct({
+  base: ExploreGroupIdSchema,
+  name: NonEmptyString,
+  rung: HuggingFaceFormModelIdSchema,
+  missingBytes: Schema.Positive,
+})
+export type RoomShortfall = typeof RoomShortfallSchema.Type
+
+/**
+ * The tested models in recommendation order, and the families Magnitude runs. The order and chosen rungs are final
+ * only once `complete`: every rung of a listed model has been measured on this machine (`measured` of `rungs`), so
+ * none is still counted as not fitting. Catalog entries no recommendation lists never hold it back. A rung is chosen
+ * only with room to download it; `roomShortfall` names the first model that reaches the onboarding floor that would
+ * lead instead, given more free disk.
+ */
+export const RecommendationsSchema = Schema.Struct({
+  complete: Schema.Boolean,
+  measured: Schema.NonNegativeInt,
+  rungs: Schema.NonNegativeInt,
+  models: Schema.Array(RecommendedModelSchema),
+  roomShortfall: Schema.optionalWith(RoomShortfallSchema, { as: "Option", exact: true }),
+  families: Schema.Array(LocalModelFamilySchema),
+})
+export type Recommendations = typeof RecommendationsSchema.Type

@@ -20,10 +20,10 @@ use magnitude_engine::{
     options::{
         standard_service_limits, ModelPolicy, PackageOptions, ProjectorSelection, ResolvedMethod,
     },
-    worker::{serve_worker, transport::stdio_worker_transport, RequestEvent, RequestOptions},
+    worker::{serve_worker, transport::worker_process_transport, RequestEvent, RequestOptions},
 };
 use magnitude_executor::{
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     ExecutionPath,
 };
 use magnitude_generation::{
@@ -102,13 +102,19 @@ fn generate(
     images: &[ImageInput],
 ) -> Result<(Vec<TokenId>, DetailedUsage), String> {
     let host = engine.host();
-    let encode = |text: &str| {
-        host.tokenizer()
-            .encode(text, magnitude_engine::inputs::SpecialTokens::Recognize)
+    let preamble = host.tokenizer().encode_sequence(PREAMBLE)?.tokens.len();
+    let prompt = format!("{PREAMBLE}{rest}");
+    let (tokens, media_slots) = if images.is_empty() {
+        (host.tokenizer().encode_sequence(&prompt)?.tokens, Vec::new())
+    } else {
+        let placeholder = host.media_placeholder().expect("vision");
+        let (encoded, slots) = host
+            .tokenizer()
+            .encode_sequence_with_media(&prompt, placeholder, placeholder)?;
+        (encoded.tokens, slots)
     };
-    let preamble = encode(PREAMBLE)?.len();
     let input = host
-        .prepare_input(encode(&format!("{PREAMBLE}{rest}"))?, images)
+        .prepare_input(tokens, media_slots, images)
         .map_err(|error| error.to_string())?;
     let method = match engine.ready_info().model.method {
         ResolvedMethod::Mtp {
@@ -149,6 +155,8 @@ fn generate(
                 constraint: None,
                 retention: PrefixRetention::Retain {
                     cache_points: vec![preamble],
+                    user_branch: None,
+                    partition: None,
                 },
                 output_capacity: 16,
             })
@@ -170,18 +178,18 @@ fn generate(
 
 fn run(arguments: &Arguments) -> Result<(), String> {
     let resolved = EngineConfiguration {
-        package: PackageOptions {
-            target: arguments.target.clone(),
-            projector: ProjectorSelection::Explicit(arguments.projector.clone()),
-            draft: arguments.draft.clone(),
-        },
+        package: PackageOptions::single(
+            arguments.target.clone(),
+            ProjectorSelection::Explicit(arguments.projector.clone()),
+            arguments.draft.clone(),
+        ),
         model: ModelPolicy::default(),
         context_tokens: Some(8192),
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: arguments.device,
         kernel_cache: arguments.cache_dir.clone(),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .map_err(|error| error.to_string())?;
@@ -251,8 +259,13 @@ fn check(holds: bool, claim: &str) -> Result<(), String> {
 }
 
 fn main() {
+    magnitude_executor::main("magnitude-main", start)
+}
+
+fn start() {
     if std::env::args().nth(1).as_deref() == Some("--worker") {
-        let served = serve_worker(stdio_worker_transport());
+        let transport = worker_process_transport().expect("open worker process transport");
+        let served = serve_worker(transport);
         let code = match served.exit {
             magnitude_engine::worker::WorkerExit::Shutdown => 0,
             _ => 1,

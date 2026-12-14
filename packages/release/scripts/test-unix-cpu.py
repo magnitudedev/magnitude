@@ -53,14 +53,15 @@ architecture = subprocess.check_output(['/usr/bin/lipo', '-archs', str(binary)],
 assert architecture == platform.machine(), architecture
 record('native-architecture', {'host': host, 'architecture': architecture})
 
-model = args.model
-catalog_path = '/api/v1/catalog/models/' + urllib.parse.quote(model, safe='')
+model_arg = args.model
+model = model_arg
 
 token = uuid.uuid4().hex
 origin = 'http://127.0.0.1:18843'
-def request(path, body=None, raw=False):
+def request(path, body=None, raw=False, method=None):
     req = urllib.request.Request(origin + path, data=json.dumps(body).encode() if body is not None else None,
-        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+        method=method)
     with urllib.request.urlopen(req, timeout=1800) as response:
         value = response.read().decode()
     return value if raw else (json.loads(value) if value else None)
@@ -97,47 +98,67 @@ with (root / 'server.log').open('w') as log:
         assert any(executor['backend'] == 'cpu' and executor['availability']['type'] == 'available'
                    for executor in executors), hardware
         record('hardware-identity', hardware)
-        catalog_model = request(catalog_path)
-        assert catalog_model['id'] == model
-        assert catalog_model['localState']['_tag'] == 'NotInstalled'
-        # A catalog serving profile's context is the target's supported maximum (Qwen3.5: 256K).
-        assert catalog_model['desired']['profile']['contextLength'] == 262144, catalog_model
-        record('catalog-model', catalog_model)
-        admission = request(catalog_path + '/install', {})
-        assert admission['_tag'] == 'Admitted', admission
-        record('catalog-install-admission', admission)
-        operation_path = '/api/v1/catalog/installations/' + admission['operationId']
+        explore = request('/api/v1/explore')
+        legacy_aliases = explore.get('legacyAliases') or {}
+        model = legacy_aliases.get(model_arg, model_arg)
+        explore_model = next((entry for entry in explore['models'] if entry['id'] == model), None)
+        assert explore_model is not None, f'Explore model not found for {model_arg} ({model})'
+        # An Explore serving profile's context is the target's supported maximum (Qwen3.5: 256K).
+        assert explore_model['desired']['profile']['contextLength'] == 262144, explore_model
+        record('explore-model', explore_model)
+        before_local = request('/api/v1/local-models')
+        assert not any(item['modelId'] == model and item['state']['_tag'] == 'Ready' for item in before_local['models']), before_local
+        quant = explore_model['quant']
+        added_entry = {
+            'repository': quant['repository'],
+            'revision': quant['revision'],
+            'path': quant['path'],
+        }
+        if quant.get('projector'):
+            added_entry['projector'] = quant['projector']['path']
+        config = request('/api/v1/local-models/configuration')
+        config['added'] = [item for item in config.get('added', []) if not (
+            item.get('repository') == added_entry['repository'] and item.get('path') == added_entry['path']
+        )] + [added_entry]
+        request('/api/v1/local-models/configuration', config, method='PUT')
+        admission = request('/api/v1/downloads', {'modelId': model})
+        download = admission.get('download')
+        assert download is not None and download['forModel'] == model, admission
+        record('download-admission', admission)
+        download_id = download['id']
         for _ in range(1200):
-            operation = request(operation_path)
-            assert operation['modelId'] == model
-            state = operation['state']['_tag']
+            downloads = request('/api/v1/downloads')['downloads']
+            current = next((item for item in downloads if item['id'] == download_id), None)
+            assert current is not None, downloads
+            state = current['state']['_tag']
             if state == 'Completed':
                 break
             if state in ('Failed', 'Cancelled'):
-                record('catalog-install-failure', operation)
-                raise AssertionError(operation)
+                record('download-failure', current)
+                raise AssertionError(current)
             time.sleep(1)
         else:
-            raise AssertionError('Catalog installation did not complete')
-        record('catalog-install-completed', operation)
-        installed = request(catalog_path)
-        assert installed['localState']['_tag'] == 'Installed'
-        assert installed['localState']['effective']['_tag'] == 'Ready', installed
-        assert installed['localState']['installation']['ownership'] == 'Magnitude'
-        assert installed['localState']['updateState']['_tag'] == 'Current'
-        record('catalog-installed', installed)
+            raise AssertionError('Model download did not complete')
+        record('download-completed', current)
+        local_models = request('/api/v1/local-models')
+        installed = next((item for item in local_models['models'] if item['modelId'] == model), None)
+        assert installed is not None, local_models
+        assert installed['state']['_tag'] == 'Ready', installed
+        assert installed['origin']['_tag'] == 'Added', installed
+        record('local-model-ready', installed)
         # Independently check the content-addressed bytes fetched by the product downloader.
         blobs = sorted(blob for blob in (root / 'models' / 'hub').glob('models--*/blobs/lfs-sha256-*') if blob.suffix != '.integrity')
-        assert len(blobs) >= 2, 'Catalog target and its required drafter or projector must all be installed'
+        assert len(blobs) >= 2, 'Explore target and its required drafter or projector must all be installed'
         integrity = []
         for blob in blobs:
             assert not blob.name.endswith('.incomplete'), blob
             actual = digest(blob)
             assert actual == blob.name.removeprefix('lfs-sha256-'), blob
             integrity.append({'file': str(blob.relative_to(root)), 'bytes': blob.stat().st_size, 'sha256': actual})
-        record('catalog-material-integrity', integrity)
-        assert request(catalog_path + '/install', {})['_tag'] == 'Current'
-        record('catalog-install-idempotent', {'model': model})
+        record('material-integrity', integrity)
+        idempotent = request('/api/v1/downloads', {'modelId': model})
+        assert idempotent.get('download') is None, idempotent
+        record('download-idempotent', {'model': model})
         for _ in range(120):
             models = request('/v1/models')
             if model in [item['id'] for item in models['data']]:
@@ -153,7 +174,7 @@ with (root / 'server.log').open('w') as log:
         assert len(ready) == 1
         assert sum(domain['modelBytes'] for domain in ready[0]['lifecycle']['allocation']['memoryDomains']) > 0
         record('resident-allocation', instances)
-        if model.startswith('qwen3.5-4b:'):
+        if model_arg.startswith('qwen3.5-4b:'):
             # Deterministic lossless RGB fixture: image understanding must use the shipped projector.
             def png_chunk(kind, data):
                 return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))

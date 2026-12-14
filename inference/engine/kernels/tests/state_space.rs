@@ -10,6 +10,7 @@
 // their exact bytes.
 
 mod common;
+mod declared;
 mod versions_common;
 
 use magnitude_kernels::{state_space_chunk, state_space_gate, state_space_step};
@@ -308,7 +309,6 @@ impl Case {
     /// activations).
     fn oracle(&self) -> Outcome {
         use seismic_lang::{
-            checked::{SourceFile},
             entry::ElementBindings,
             failure::SourceTermination,
             interp::{Arg, Interpreter, OutcomeValue, TensorData},
@@ -317,12 +317,7 @@ impl Case {
             types::DType,
         };
         assert!(!self.bf16);
-        let mut sources = seismic_std::sources();
-        sources.push(SourceFile {
-            path: "state_space.seismic".into(),
-            text: include_str!("../kernels/state_space.seismic").into(),
-        });
-        let module = crate::common::check(sources);
+        let module = crate::common::kernels();
         let elements = ElementBindings::new().bind("A", registry::dense(DType::F32));
         let logical = module
             .entry(module.entry_named("state_space_step").unwrap(), &elements)
@@ -406,27 +401,28 @@ impl Case {
     /// threadgroup; `reuse` places the banks with an interior slab freed and
     /// reused.
     fn native(&self, device: &Device, chunk: bool, rows: u64, reuse: bool) -> Outcome {
+        let charges = seismic::Charges::tally(device);
         let mut bound = self.bind(device, reuse);
         let specialization = self.specialization(device, rows);
         let activation = self.activation();
         let mixed: Tensor = if chunk {
-            state_space_chunk::native_for_device_with(
+            declared::prepared(
                 device,
-                state_space_chunk::Elements { A: activation },
+                &state_space_chunk::native_entry_with(state_space_chunk::Elements { A: activation }),
                 &specialization,
             )
             .unwrap()
-            .call(bound.chunk_args(self.slab_banks))
+            .call(&charges, bound.chunk_args(self.slab_banks))
             .unwrap()
             .value
         } else {
-            state_space_step::native_for_device_with(
+            declared::prepared(
                 device,
-                state_space_step::Elements { A: activation },
+                &state_space_step::native_entry_with(state_space_step::Elements { A: activation }),
                 &specialization,
             )
             .unwrap()
-            .call(bound.step_args(self.slab_banks))
+            .call(&charges, bound.step_args(self.slab_banks))
             .unwrap()
             .value
         };
@@ -923,19 +919,13 @@ impl GateCase {
     /// activations).
     fn oracle(&self) -> Vec<f32> {
         use seismic_lang::{
-            checked::{SourceFile},
             entry::ElementBindings,
             interp::{Arg, Interpreter, OutcomeValue, TensorData},
             reference_math::ReferenceScalar,
             registry,
             types::DType,
         };
-        let mut sources = seismic_std::sources();
-        sources.push(SourceFile {
-            path: "state_space.seismic".into(),
-            text: include_str!("../kernels/state_space.seismic").into(),
-        });
-        let module = crate::common::check(sources);
+        let module = crate::common::kernels();
         let elements = ElementBindings::new().bind("A", registry::dense(DType::BF16));
         let logical = module
             .entry(module.entry_named("state_space_gate").unwrap(), &elements)
@@ -965,17 +955,18 @@ impl GateCase {
     }
 
     fn native(&self, device: &Device) -> Vec<f32> {
+        let charges = seismic::Charges::tally(device);
         let heads = (self.groups * self.heads) as u64;
         let mixed = tensor(device, Element::bf16(), &[self.rows as u64, heads, self.width as u64], &self.mixed);
         let projection = tensor(device, Element::bf16(), &[self.rows as u64, self.columns as u64], &self.projection);
         let norm = tensor(device, Element::f32(), &[self.groups as u64, self.heads as u64, self.width as u64], &self.norm);
-        let out = state_space_gate::native_for_device_with(
+        let out = declared::prepared(
             device,
-            state_space_gate::Elements { A: Element::bf16() },
+            &state_space_gate::native_entry_with(state_space_gate::Elements { A: Element::bf16() }),
             &NativeSpecialization::new(),
         )
         .unwrap()
-        .call(state_space_gate::Args {
+        .call(&charges, state_space_gate::Args {
             mixed: &mixed,
             projection: &projection,
             state_norm: &norm,
@@ -1002,6 +993,70 @@ fn gate_matches_the_portable_body_and_host_model() {
                 let case = GateCase::new(8, heads, 64, rows, 62);
                 check_mixed(&format!("{backend} gate {name} {rows} rows"), true, &case.native(&device), &case.host(), (1e-6, 3e-3));
             }
+        }
+    }
+}
+
+/// Trailing power-of-two padded empty slots (`segments = [actual_rows, actual_rows]`,
+/// `previous = -1`, `following = -1`) leave outputs and all banks bit-identical
+/// to an unpadded launch for both `state_space_step` and `state_space_chunk`.
+#[test]
+fn padded_empty_slots_match_unpadded_for_step_and_chunk() {
+    let geometry = Geometry {
+        banks: 8,
+        tape: 4,
+        ..SMALL
+    };
+    let slots = vec![slot(3, 3, 0, 1), slot(2, 1, 2, 3), slot(1, 1, 4, 5)];
+    let case = Case::new(geometry, 8, slots, 88);
+    let active_elems = 6 * geometry.heads * geometry.head_width;
+    for device in devices() {
+        let backend = device.backend().as_str();
+        for chunk in [false, true] {
+            let expected = case.native(&device, chunk, 16, false);
+            let charges = seismic::Charges::tally(&device);
+            let mut bound = case.bind(&device, false);
+            bound.slots = SlotTensors::padded(&device, &case.slots, case.rows, 4);
+            let specialization = case.specialization(&device, 16);
+            let activation = case.activation();
+            let mixed: Tensor = if chunk {
+                declared::prepared(
+                    &device,
+                    &state_space_chunk::native_entry_with(state_space_chunk::Elements { A: activation }),
+                    &specialization,
+                )
+                .unwrap()
+                .call(&charges, bound.chunk_args(case.slab_banks))
+                .unwrap()
+                .value
+            } else {
+                declared::prepared(
+                    &device,
+                    &state_space_step::native_entry_with(state_space_step::Elements { A: activation }),
+                    &specialization,
+                )
+                .unwrap()
+                .call(&charges, bound.step_args(case.slab_banks))
+                .unwrap()
+                .value
+            };
+            let actual = Outcome {
+                mixed: read(&mixed),
+                window: read(&bound.window),
+                state: read(&bound.state),
+                tape: read(&bound.tape),
+            };
+            let mode = if chunk { "chunk" } else { "step" };
+            assert!(
+                same_bits(&actual.mixed[..active_elems], &expected.mixed[..active_elems]),
+                "{backend} {mode}: padded-slot mixed output differs"
+            );
+            assert!(
+                same_bits(&actual.window, &expected.window)
+                    && same_bits(&actual.state, &expected.state)
+                    && same_bits(&actual.tape, &expected.tape),
+                "{backend} {mode}: padded-slot bank arenas differ"
+            );
         }
     }
 }

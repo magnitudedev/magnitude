@@ -1,6 +1,7 @@
 {
   "name": "magnitude",
   "private": true,
+  "license": "Apache-2.0",
   "packageManager": "bun@1.4.2",
   "workspaces": [
     "cli",
@@ -11,7 +12,7 @@
     "packages/*"
   ],
   "scripts": {
-    "bootstrap": "bun scripts/bootstrap.ts",
+    "bootstrap": "bun install --frozen-lockfile",
     "dev": "bun run scripts/dev.ts",
     "devl": "bun run dev:version && bun run dev:client:local",
     "dev:version": "bun run packages/version/scripts/generate-version.ts --dev",

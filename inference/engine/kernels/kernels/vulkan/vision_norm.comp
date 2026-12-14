@@ -4,47 +4,35 @@
 // stride G. Body in lib/vision/vision.glsl.
 #include "lib/vision/vision.glsl"
 
-#if defined(SEISMIC_ELEMENT_Y_REPRESENTATION_BF16)
-#define Y_KIND ELEMENT_BF16
-#elif defined(SEISMIC_ELEMENT_Y_REPRESENTATION_F16)
-#define Y_KIND ELEMENT_F16
-#elif defined(SEISMIC_ELEMENT_Y_REPRESENTATION_F32)
-#define Y_KIND ELEMENT_F32
-#else
-#error "unsupported vision_norm Y representation"
-#endif
 
-#if defined(SEISMIC_WEIGHT_REPRESENTATION_BF16)
-#define WEIGHT_KIND ELEMENT_BF16
-#elif defined(SEISMIC_WEIGHT_REPRESENTATION_F16)
-#define WEIGHT_KIND ELEMENT_F16
-#elif defined(SEISMIC_WEIGHT_REPRESENTATION_F32)
-#define WEIGHT_KIND ELEMENT_F32
-#else
-#error "unsupported vision_norm weight representation"
-#endif
+#define WEIGHT_KIND ELEMENT_OF(SEISMIC_WEIGHT)
 
-#if defined(SEISMIC_BIAS_REPRESENTATION_BF16)
-#define BIAS_KIND ELEMENT_BF16
-#elif defined(SEISMIC_BIAS_REPRESENTATION_F16)
-#define BIAS_KIND ELEMENT_F16
-#elif defined(SEISMIC_BIAS_REPRESENTATION_F32)
-#define BIAS_KIND ELEMENT_F32
-#else
-#error "unsupported vision_norm bias representation"
-#endif
+#define BIAS_KIND ELEMENT_OF(SEISMIC_BIAS)
 
 void vision_norm() {
     const uint g = uint(SEISMIC_DIM_G), h = uint(SEISMIC_DIM_H);
-    const uint row = gl_WorkGroupID.x;
-    const uint from = SEISMIC_DIM_NO == 1 ? uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ORDER) + uint64_t(row) * 4ul))
-                                          : row;
-    const uint cell = row / g, member = row % g;
+    const uint cell = gl_WorkGroupID.y, member = gl_WorkGroupID.x;
+    const uint64_t row = uint64_t(cell) * g + member;
+    const uint64_t from = SEISMIC_DIM_NO == 1
+        ? uint64_t(uint(element_i32_at(SEISMIC_PTR(SEISMIC_BUFFER_ORDER) + row * 4ul)))
+        : row;
     const bool interleave = int(SEISMIC_PARAM_INTERLEAVE) != 0;
     const uint64_t first = uint64_t(cell) * SEISMIC_RESULT_0_STRIDE_0 + (interleave ? member : uint64_t(member) * h);
-    vision_row_norm(Y_KIND, SEISMIC_PTR(SEISMIC_BUFFER_SOURCE) + uint64_t(from) * h * 4ul,
-        SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER) + first * ELEMENT_BYTES(Y_KIND), interleave ? uint64_t(g) : 1ul,
+    const int centered_code = int(SEISMIC_PARAM_CENTERED);
+    const int activation = int(SEISMIC_PARAM_ACTIVATION);
+    if (centered_code < 0) {
+        Out out_ = out_offset(SEISMIC_RESULT_0_OUT, first);
+        const uint64_t stride = interleave ? uint64_t(g) : 1ul;
+        const uint64_t src = SEISMIC_PTR(SEISMIC_BUFFER_SOURCE) + from * h * 4ul;
+        for (uint i = SEISMIC_THREAD; i < h; i += gl_WorkGroupSize.x) {
+            const float v = element_f32_at(src + uint64_t(i) * 4ul);
+            out_put(out_, uint64_t(i) * stride, activation != 0 ? vision_activate(activation, v) : v);
+        }
+        return;
+    }
+    vision_row_norm(SEISMIC_PTR(SEISMIC_BUFFER_SOURCE) + from * h * 4ul,
+        out_offset(SEISMIC_RESULT_0_OUT, first), interleave ? uint64_t(g) : 1ul,
         SEISMIC_DIM_NW == 1, SEISMIC_PTR(SEISMIC_BUFFER_WEIGHT), WEIGHT_KIND, SEISMIC_DIM_NB == 1,
-        SEISMIC_PTR(SEISMIC_BUFFER_BIAS), BIAS_KIND, h, int(SEISMIC_PARAM_CENTERED) != 0,
-        element_word_f32(SEISMIC_PARAM_EPSILON));
+        SEISMIC_PTR(SEISMIC_BUFFER_BIAS), BIAS_KIND, h, centered_code != 0,
+        element_word_f32(SEISMIC_PARAM_EPSILON), activation);
 }

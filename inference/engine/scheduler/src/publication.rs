@@ -44,16 +44,16 @@ pub enum RequestError {
     Input(String),
     State(magnitude_state::Error),
     Capacity(ServiceCapacityError),
+    /// The request's state needs `required` bytes of memory where nothing
+    /// else the load holds can be freed for it: alone, it exceeds what the
+    /// loaded model can ever give it, `available`.
+    ContextExceedsMemory { required: u64, available: u64 },
     Device(DeviceError),
     Invariant(InvariantError),
     /// The request's weights (table rows or experts) could not be read from
     /// the model's artifact; other requests continue.
     WeightRead(WeightReadError),
     WorkerClosed,
-    /// The request waited, never resident, while memory stayed at or below
-    /// its planning reserve, until only the model's unload could make room
-    /// for it. Retryable.
-    MemoryReclaim,
     ModelUnloaded { cause: ModelUnloadCause },
 }
 
@@ -62,18 +62,35 @@ impl std::fmt::Display for RequestError {
         match self {
             Self::Input(reason) => write!(formatter, "invalid input: {reason}"),
             Self::State(error) => write!(formatter, "state failure: {error}"),
-            Self::Capacity(capacity) => write!(
+            Self::Capacity(capacity) => match capacity.resource {
+                CapacityResource::Execution(kind) if capacity.required == 0 => {
+                    write!(formatter, "{kind:?} capacity exhausted under memory pressure")
+                }
+                CapacityResource::Execution(kind) => {
+                    let unit = kind.measure().label(capacity.required);
+                    write!(
+                        formatter,
+                        "{kind:?} capacity exhausted: {} {unit} required, {} available",
+                        capacity.required, capacity.available
+                    )
+                }
+                ref other if capacity.required == 0 => {
+                    write!(formatter, "{other:?} capacity exhausted under memory pressure")
+                }
+                ref other => write!(
+                    formatter,
+                    "{other:?} capacity exhausted: {} required, {} available",
+                    capacity.required, capacity.available
+                ),
+            },
+            Self::ContextExceedsMemory { required, available } => write!(
                 formatter,
-                "{:?} capacity exhausted: {} required, {} available",
-                capacity.resource, capacity.required, capacity.available
+                "the request's context needs {required} bytes of memory, past the {available} the loaded model can give it"
             ),
             Self::Device(error) => error.fmt(formatter),
             Self::Invariant(error) => error.fmt(formatter),
             Self::WeightRead(error) => error.fmt(formatter),
             Self::WorkerClosed => formatter.write_str("the execution worker closed"),
-            Self::MemoryReclaim => formatter.write_str(
-                "memory headroom stayed at or below the planning reserve with nothing left to release",
-            ),
             Self::ModelUnloaded {
                 cause: ModelUnloadCause::MemoryPressure,
             } => formatter.write_str("model unloaded due to memory pressure"),
@@ -83,12 +100,11 @@ impl std::fmt::Display for RequestError {
 
 impl std::error::Error for RequestError {}
 
-/// Elapsed native work measured per request from submission through completion.
-/// A request in a packed batch receives that batch's wall duration.
-/// Deferred work retains its originating prompt/generation phase; work solely
-/// for post-terminal prefix retention is excluded from these throughput fields.
+/// A completed request's wall-clock timing, as llama.cpp's server reports a
+/// slot's: `prompt_ns` from its first service to its first accepted output
+/// token, `predicted_ns` from there to its last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PhysicalTimings {
+pub struct RequestTimings {
     pub prompt_ns: u64,
     pub predicted_ns: u64,
 }
@@ -100,7 +116,7 @@ pub enum Publication {
         finish: FinishReason,
         usage: DetailedUsage,
         method: String,
-        timings: PhysicalTimings,
+        timings: RequestTimings,
     },
     Failed(RequestError),
 }
@@ -111,39 +127,85 @@ pub enum PublicationWakeKind {
     Cancelled,
 }
 
+enum WakePayload {
+    OutputCredit { epoch: u64 },
+    Cancelled,
+}
+
 /// An opaque reserved wake. The host passes it through an independent,
 /// nonblocking worker wake path; only the matching worker sender consumes it.
 pub struct PublicationWake {
-    kind: PublicationWakeKind,
     queue_id: u64,
-    credit_epoch: u64,
+    payload: WakePayload,
 }
 
 impl PublicationWake {
     pub fn kind(&self) -> PublicationWakeKind {
-        self.kind
+        match self.payload {
+            WakePayload::OutputCredit { .. } => PublicationWakeKind::OutputCredit,
+            WakePayload::Cancelled => PublicationWakeKind::Cancelled,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishError {
     Full,
+    ExceedsCapacity,
     ReceiverClosed,
+}
+
+#[derive(Default)]
+struct OpenChannel {
+    receiver_waker: Option<Waker>,
+    reservation_waiting: bool,
+    credit: Option<u64>,
+    next_credit_epoch: u64,
+}
+
+impl OpenChannel {
+    fn try_issue_credit(&mut self) -> Option<u64> {
+        if self.credit.is_none() {
+            self.reservation_waiting = false;
+            let epoch = self
+                .next_credit_epoch
+                .checked_add(1)
+                .expect("publication credit epoch exhausted");
+            self.next_credit_epoch = epoch;
+            self.credit = Some(epoch);
+            Some(epoch)
+        } else {
+            None
+        }
+    }
+}
+
+enum ChannelState {
+    Open(OpenChannel),
+    SenderClosed(Publication),
+    ReceiverClosed,
+}
+
+enum RetirementState {
+    Active(Option<Waker>),
+    Retired,
 }
 
 struct State {
     data: VecDeque<Vec<OutputToken>>,
-    terminal: Option<Publication>,
     capacity: usize,
     reserved: usize,
-    reservation_waiting: bool,
-    credit: Option<u64>,
-    next_credit_epoch: u64,
-    receiver_open: bool,
-    sender_open: bool,
-    receiver_waker: Option<Waker>,
+    channel: ChannelState,
+    retirement: RetirementState,
     /// The request became resident: it began, before anything it publishes.
     began: bool,
+}
+
+impl State {
+    fn has_capacity(&self) -> bool {
+        matches!(self.channel, ChannelState::Open(_))
+            && self.data.len().saturating_add(self.reserved) < self.capacity
+    }
 }
 
 struct Shared {
@@ -173,15 +235,10 @@ impl PublicationQueue {
             id,
             state: Mutex::new(State {
                 data: VecDeque::with_capacity(capacity),
-                terminal: None,
                 capacity,
                 reserved: 0,
-                reservation_waiting: false,
-                credit: None,
-                next_credit_epoch: 0,
-                receiver_open: true,
-                sender_open: true,
-                receiver_waker: None,
+                channel: ChannelState::Open(OpenChannel::default()),
+                retirement: RetirementState::Active(None),
                 began: false,
             }),
             wake_worker: Box::new(wake_worker),
@@ -189,11 +246,10 @@ impl PublicationQueue {
         Ok((
             PublicationSender {
                 shared: Arc::clone(&shared),
-                terminal_recorded: false,
             },
             PublicationReceiver {
                 shared,
-                terminal_seen: false,
+                lifecycle: ReceiverLifecycle::Open,
             },
         ))
     }
@@ -201,7 +257,6 @@ impl PublicationQueue {
 
 pub struct PublicationSender {
     shared: Arc<Shared>,
-    terminal_recorded: bool,
 }
 
 /// One non-cloneable claim on a request's bounded output ring. Dropping an
@@ -209,42 +264,39 @@ pub struct PublicationSender {
 /// with respect to queue capacity.
 pub struct PublicationPermit {
     shared: Arc<Shared>,
-    active: bool,
+    armed: bool,
+}
+
+impl PublicationPermit {
+    /// Disarm and drop the permit after its reserved slot has been consumed
+    /// under the queue lock. Consuming `self` ensures a disarmed permit cannot
+    /// be observed alive.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for PublicationPermit {
     fn drop(&mut self) {
-        if self.active {
-            let wake = {
-                let mut state = self.shared.state.lock().unwrap();
-                state.reserved = state
-                    .reserved
-                    .checked_sub(1)
-                    .expect("publication permit underflow");
-                if state.reservation_waiting
-                    && state.sender_open
-                    && state.receiver_open
-                    && state.credit.is_none()
-                {
-                    state.reservation_waiting = false;
-                    let epoch = state
-                        .next_credit_epoch
-                        .checked_add(1)
-                        .expect("publication credit epoch exhausted");
-                    state.next_credit_epoch = epoch;
-                    state.credit = Some(epoch);
-                    Some(epoch)
-                } else {
-                    None
-                }
-            };
-            if let Some(credit_epoch) = wake {
-                (self.shared.wake_worker)(PublicationWake {
-                    kind: PublicationWakeKind::OutputCredit,
-                    queue_id: self.shared.id,
-                    credit_epoch,
-                });
+        if !self.armed {
+            return;
+        }
+        let wake = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.reserved = state
+                .reserved
+                .checked_sub(1)
+                .expect("publication permit underflow");
+            match &mut state.channel {
+                ChannelState::Open(open) if open.reservation_waiting => open.try_issue_credit(),
+                _ => None,
             }
+        };
+        if let Some(epoch) = wake {
+            (self.shared.wake_worker)(PublicationWake {
+                queue_id: self.shared.id,
+                payload: WakePayload::OutputCredit { epoch },
+            });
         }
     }
 }
@@ -256,9 +308,12 @@ impl PublicationSender {
     pub fn began(&self) {
         let receiver_waker = {
             let mut state = self.shared.state.lock().unwrap();
-            match std::mem::replace(&mut state.began, true) {
-                true => None,
-                false => state.receiver_waker.take(),
+            if std::mem::replace(&mut state.began, true) {
+                None
+            } else if let ChannelState::Open(open) = &mut state.channel {
+                open.receiver_waker.take()
+            } else {
+                None
             }
         };
         if let Some(waker) = receiver_waker {
@@ -266,27 +321,35 @@ impl PublicationSender {
         }
     }
 
+    pub fn capacity(&self) -> usize {
+        self.shared.state.lock().unwrap().capacity
+    }
+
     pub fn reserve_outputs(&self, count: usize) -> Result<Vec<PublicationPermit>, PublishError> {
         if count == 0 {
             return Ok(Vec::new());
         }
         let mut state = self.shared.state.lock().unwrap();
-        if !state.receiver_open || state.terminal.is_some() {
+        let state = &mut *state;
+        let ChannelState::Open(open) = &mut state.channel else {
             return Err(PublishError::ReceiverClosed);
+        };
+        if count > state.capacity {
+            return Err(PublishError::ExceedsCapacity);
         }
         let available = state
             .capacity
             .saturating_sub(state.data.len().saturating_add(state.reserved));
         if available < count {
-            state.reservation_waiting = true;
+            open.reservation_waiting = true;
             return Err(PublishError::Full);
         }
-        state.reservation_waiting = false;
+        open.reservation_waiting = false;
         state.reserved += count;
         Ok((0..count)
             .map(|_| PublicationPermit {
                 shared: Arc::clone(&self.shared),
-                active: true,
+                armed: true,
             })
             .collect())
     }
@@ -294,7 +357,7 @@ impl PublicationSender {
     pub fn output_with_permit(
         &mut self,
         tokens: Vec<OutputToken>,
-        mut permit: PublicationPermit,
+        permit: PublicationPermit,
     ) -> Result<(), (PublishError, Vec<OutputToken>)> {
         assert!(
             Arc::ptr_eq(&self.shared, &permit.shared),
@@ -302,24 +365,21 @@ impl PublicationSender {
         );
         let receiver_waker = {
             let mut state = self.shared.state.lock().unwrap();
-            if !state.receiver_open {
+            let state = &mut *state;
+            let ChannelState::Open(open) = &mut state.channel else {
                 return Err((PublishError::ReceiverClosed, tokens));
-            }
-            assert!(
-                state.terminal.is_none(),
-                "output after terminal publication"
-            );
+            };
             state.reserved = state
                 .reserved
                 .checked_sub(1)
                 .expect("publication permit underflow");
-            permit.active = false;
+            permit.disarm();
             assert!(
                 state.data.len() < state.capacity,
                 "reserved publication slot is unavailable"
             );
             state.data.push_back(tokens);
-            state.receiver_waker.take()
+            open.receiver_waker.take()
         };
         if let Some(waker) = receiver_waker {
             waker.wake();
@@ -334,18 +394,15 @@ impl PublicationSender {
     ) -> Result<(), (PublishError, Vec<OutputToken>)> {
         let receiver_waker = {
             let mut state = self.shared.state.lock().unwrap();
-            assert!(
-                state.terminal.is_none(),
-                "output after terminal publication"
-            );
-            if !state.receiver_open {
+            let state = &mut *state;
+            let ChannelState::Open(open) = &mut state.channel else {
                 return Err((PublishError::ReceiverClosed, tokens));
-            }
+            };
             if state.data.len().saturating_add(state.reserved) == state.capacity {
                 return Err((PublishError::Full, tokens));
             }
             state.data.push_back(tokens);
-            state.receiver_waker.take()
+            open.receiver_waker.take()
         };
         if let Some(waker) = receiver_waker {
             waker.wake();
@@ -354,11 +411,11 @@ impl PublicationSender {
     }
 
     pub fn complete(
-        mut self,
+        self,
         finish: FinishReason,
         usage: DetailedUsage,
         method: String,
-        timings: PhysicalTimings,
+        timings: RequestTimings,
     ) {
         self.record_terminal(Publication::Completed {
             finish,
@@ -368,21 +425,22 @@ impl PublicationSender {
         });
     }
 
-    pub fn fail(mut self, error: RequestError) {
+    pub fn fail(self, error: RequestError) {
         self.record_terminal(Publication::Failed(error));
     }
 
-    fn record_terminal(&mut self, publication: Publication) {
+    fn record_terminal(&self, publication: Publication) {
         let receiver_waker = {
             let mut state = self.shared.state.lock().unwrap();
-            assert!(state.terminal.is_none(), "duplicate terminal publication");
-            if state.receiver_open {
-                state.terminal = Some(publication);
+            match &mut state.channel {
+                ChannelState::Open(open) => {
+                    let waker = open.receiver_waker.take();
+                    state.channel = ChannelState::SenderClosed(publication);
+                    waker
+                }
+                ChannelState::SenderClosed(_) | ChannelState::ReceiverClosed => None,
             }
-            state.sender_open = false;
-            state.receiver_waker.take()
         };
-        self.terminal_recorded = true;
         if let Some(waker) = receiver_waker {
             waker.wake();
         }
@@ -394,57 +452,98 @@ impl PublicationSender {
     /// Clearing the flag while full lets the next full-to-non-full drain send
     /// a fresh wake. An older wake cannot clear that later credit.
     pub fn process_output_credit(&mut self, wake: PublicationWake) -> bool {
-        if wake.kind != PublicationWakeKind::OutputCredit || self.shared.id != wake.queue_id {
+        let WakePayload::OutputCredit { epoch } = wake.payload else {
+            return false;
+        };
+        if self.shared.id != wake.queue_id {
             return false;
         }
         let mut state = self.shared.state.lock().unwrap();
-        if state.credit == Some(wake.credit_epoch) {
-            state.credit = None;
-            state.receiver_open
-                && state.terminal.is_none()
-                && state.data.len().saturating_add(state.reserved) < state.capacity
-        } else {
-            false
-        }
+        let cleared = match &mut state.channel {
+            ChannelState::Open(open) if open.credit == Some(epoch) => {
+                open.credit = None;
+                true
+            }
+            _ => false,
+        };
+        cleared && state.has_capacity()
     }
 
     /// Check a reserved cancellation wake against the owning queue. A wake
     /// from another request cannot cancel this sender.
     pub fn process_cancelled(&self, wake: PublicationWake) -> bool {
-        wake.kind == PublicationWakeKind::Cancelled
+        matches!(wake.payload, WakePayload::Cancelled)
             && self.shared.id == wake.queue_id
-            && !self.shared.state.lock().unwrap().receiver_open
+            && !self.receiver_open()
     }
 
     pub fn receiver_open(&self) -> bool {
-        self.shared.state.lock().unwrap().receiver_open
+        !matches!(
+            self.shared.state.lock().unwrap().channel,
+            ChannelState::ReceiverClosed
+        )
     }
 
     /// The sole producer may schedule more output only while a receiver and
     /// data slot are available. Receiver drains can only increase this credit.
     pub fn has_capacity(&self) -> bool {
-        let state = self.shared.state.lock().unwrap();
-        state.receiver_open
-            && state.terminal.is_none()
-            && state.data.len().saturating_add(state.reserved) < state.capacity
+        self.shared.state.lock().unwrap().has_capacity()
     }
 }
 
 impl Drop for PublicationSender {
     fn drop(&mut self) {
-        if self.terminal_recorded {
-            return;
-        }
         self.record_terminal(Publication::Failed(RequestError::WorkerClosed));
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverLifecycle {
+    Open,
+    Terminated,
+}
+
 pub struct PublicationReceiver {
     shared: Arc<Shared>,
-    terminal_seen: bool,
+    lifecycle: ReceiverLifecycle,
+}
+
+/// Physical retirement is independent of a request publishing its terminal
+/// outcome or losing its receiver. The scheduler signals it after closing
+/// the domain request, and the session may wait after dropping the receiver.
+pub struct Retirement(Arc<Shared>);
+
+impl Retirement {
+    pub fn retire(self) {
+        let wake = {
+            let mut state = self.0.state.lock().unwrap();
+            match std::mem::replace(&mut state.retirement, RetirementState::Retired) {
+                RetirementState::Active(waker) => waker,
+                RetirementState::Retired => panic!("request retired twice"),
+            }
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+
+    pub fn poll(&self, waker: &Waker) -> Poll<()> {
+        let mut state = self.0.state.lock().unwrap();
+        match &mut state.retirement {
+            RetirementState::Retired => Poll::Ready(()),
+            RetirementState::Active(slot) => {
+                *slot = Some(waker.clone());
+                Poll::Pending
+            }
+        }
+    }
 }
 
 impl PublicationReceiver {
+    pub fn retirement(&self) -> Retirement {
+        Retirement(Arc::clone(&self.shared))
+    }
+
     /// Whether the request has begun ([`PublicationSender::began`]): set
     /// before anything it publishes, so a publication read while this is
     /// false came of a request that never became resident. A receiver
@@ -454,46 +553,42 @@ impl PublicationReceiver {
     }
 
     pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Publication>> {
-        if self.terminal_seen {
+        if self.lifecycle == ReceiverLifecycle::Terminated {
             return Poll::Ready(None);
         }
         let (publication, wake_credit) = {
             let mut state = self.shared.state.lock().unwrap();
             let was_full = state.data.len().saturating_add(state.reserved) == state.capacity;
             if let Some(tokens) = state.data.pop_front() {
-                if (was_full || state.reservation_waiting)
-                    && state.sender_open
-                    && state.credit.is_none()
-                {
-                    state.reservation_waiting = false;
-                    state.next_credit_epoch = state
-                        .next_credit_epoch
-                        .checked_add(1)
-                        .expect("publication credit epoch exhausted");
-                    let epoch = state.next_credit_epoch;
-                    state.credit = Some(epoch);
-                    (Some(Publication::Output(tokens)), Some(epoch))
-                } else {
-                    (Some(Publication::Output(tokens)), None)
-                }
-            } else if let Some(terminal) = state.terminal.take() {
-                self.terminal_seen = true;
-                state.receiver_open = false;
-                (Some(terminal), None)
-            } else if !state.sender_open {
-                self.terminal_seen = true;
-                state.receiver_open = false;
-                (None, None)
+                let wake_credit = match &mut state.channel {
+                    ChannelState::Open(open) if was_full || open.reservation_waiting => {
+                        open.try_issue_credit()
+                    }
+                    _ => None,
+                };
+                (Some(Publication::Output(tokens)), wake_credit)
             } else {
-                state.receiver_waker = Some(cx.waker().clone());
-                return Poll::Pending;
+                match std::mem::replace(&mut state.channel, ChannelState::ReceiverClosed) {
+                    ChannelState::Open(mut open) => {
+                        open.receiver_waker = Some(cx.waker().clone());
+                        state.channel = ChannelState::Open(open);
+                        return Poll::Pending;
+                    }
+                    ChannelState::SenderClosed(terminal) => {
+                        self.lifecycle = ReceiverLifecycle::Terminated;
+                        (Some(terminal), None)
+                    }
+                    ChannelState::ReceiverClosed => {
+                        self.lifecycle = ReceiverLifecycle::Terminated;
+                        (None, None)
+                    }
+                }
             }
         };
-        if let Some(credit_epoch) = wake_credit {
+        if let Some(epoch) = wake_credit {
             (self.shared.wake_worker)(PublicationWake {
-                kind: PublicationWakeKind::OutputCredit,
                 queue_id: self.shared.id,
-                credit_epoch,
+                payload: WakePayload::OutputCredit { epoch },
             });
         }
         Poll::Ready(publication)
@@ -502,22 +597,23 @@ impl PublicationReceiver {
 
 impl Drop for PublicationReceiver {
     fn drop(&mut self) {
+        if self.lifecycle == ReceiverLifecycle::Terminated {
+            return;
+        }
         let wake_cancel = {
             let mut state = self.shared.state.lock().unwrap();
-            if !state.receiver_open {
-                false
-            } else {
-                state.receiver_open = false;
-                state.data.clear();
-                state.terminal.take();
-                true
+            match std::mem::replace(&mut state.channel, ChannelState::ReceiverClosed) {
+                ChannelState::ReceiverClosed => false,
+                ChannelState::Open(_) | ChannelState::SenderClosed(_) => {
+                    state.data.clear();
+                    true
+                }
             }
         };
         if wake_cancel {
             (self.shared.wake_worker)(PublicationWake {
-                kind: PublicationWakeKind::Cancelled,
                 queue_id: self.shared.id,
-                credit_epoch: 0,
+                payload: WakePayload::Cancelled,
             });
         }
     }
@@ -540,6 +636,19 @@ mod tests {
             Poll::Ready(event) => event,
             Poll::Pending => panic!("expected a ready publication"),
         }
+    }
+
+    #[test]
+    fn retirement_survives_the_terminal_and_the_receiver() {
+        let (sender, mut receiver) = PublicationQueue::bounded(1, |_| {}).unwrap();
+        let owner = receiver.retirement();
+        let session = receiver.retirement();
+        sender.fail(RequestError::WorkerClosed);
+        assert!(matches!(next(&mut receiver), Some(Publication::Failed(_))));
+        drop(receiver);
+        assert!(session.poll(Waker::noop()).is_pending());
+        owner.retire();
+        assert!(session.poll(Waker::noop()).is_ready());
     }
 
     #[test]
@@ -576,7 +685,7 @@ mod tests {
                 draft_n_accepted: 0,
             },
             "plain".into(),
-            PhysicalTimings::default(),
+            RequestTimings::default(),
         );
         assert_eq!(
             next(&mut receiver),
@@ -613,8 +722,8 @@ mod tests {
         assert!(receiver.began(), "a later residency changes nothing");
 
         let (sender, mut receiver) = PublicationQueue::bounded(1, |_| {}).unwrap();
-        sender.fail(RequestError::MemoryReclaim);
-        assert_eq!(next(&mut receiver), Some(Publication::Failed(RequestError::MemoryReclaim)));
+        sender.fail(RequestError::WorkerClosed);
+        assert_eq!(next(&mut receiver), Some(Publication::Failed(RequestError::WorkerClosed)));
         assert!(!receiver.began(), "refused before it began");
     }
 
@@ -745,6 +854,27 @@ mod tests {
         let wake = wakes.lock().unwrap().pop().unwrap();
         assert!(!sender.process_cancelled(wake));
         assert!(!other_sender.receiver_open());
+    }
+
+    #[test]
+    fn reserve_outputs_above_capacity_fails_without_setting_wait() {
+        let wakes = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&wakes);
+        let (sender, _receiver) = PublicationQueue::bounded(2, move |wake| {
+            observed.lock().unwrap().push(wake);
+        })
+        .unwrap();
+        assert_eq!(sender.capacity(), 2);
+        assert!(matches!(
+            sender.reserve_outputs(3),
+            Err(PublishError::ExceedsCapacity)
+        ));
+        let permit = sender.reserve_outputs(1).unwrap().pop().unwrap();
+        drop(permit);
+        assert!(
+            wakes.lock().unwrap().is_empty(),
+            "rejected over-capacity reservation must not arm a credit wake"
+        );
     }
 
     #[test]

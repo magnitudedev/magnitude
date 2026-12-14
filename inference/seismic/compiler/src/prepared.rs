@@ -261,7 +261,10 @@ pub struct TensorDescriptor {
     pub representation: RepresentationId,
     pub extents: Vec<u64>,
     pub strides: Vec<u64>,
-    /// Allocation identity and byte range, for alias checks.
+    /// The identity of the storage the view lies in, and its byte range
+    /// there: what identifies the tensor's storage to its holders (a host
+    /// binding's validity gate keys on it). Binding is checked by the
+    /// bytes the runtime binds, not by this.
     pub allocation: u64,
     pub byte_offset: u64,
     pub byte_len: u64,
@@ -308,7 +311,8 @@ pub struct InvocationContract {
 
 #[derive(Debug)]
 enum ParameterContract {
-    Tensor { axes: Vec<CompiledNat> },
+    /// Its extents are checked by the contract's dimension inference.
+    Tensor,
     Scalar,
     Index { bound: CompiledNat },
     Range { bound: CompiledNat },
@@ -338,9 +342,7 @@ impl InvocationContract {
             .parameters()
             .iter()
             .map(|parameter| match &parameter.kind {
-                ParameterKind::Tensor { axes, .. } => ParameterContract::Tensor {
-                    axes: axes.iter().map(|axis| arena.compile_nat(*axis)).collect(),
-                },
+                ParameterKind::Tensor { .. } => ParameterContract::Tensor,
                 ParameterKind::Scalar { .. } => ParameterContract::Scalar,
                 ParameterKind::Index { bound, .. } => ParameterContract::Index {
                     bound: arena.compile_nat(*bound),
@@ -375,12 +377,7 @@ impl InvocationContract {
             .parameters()
             .iter()
             .map(|parameter| match &parameter.kind {
-                ParameterKind::Tensor { axes, .. } => ParameterContract::Tensor {
-                    axes: axes
-                        .iter()
-                        .map(|axis| arena.compile_nat_with(*axis, fixed))
-                        .collect(),
-                },
+                ParameterKind::Tensor { .. } => ParameterContract::Tensor,
                 ParameterKind::Scalar { .. } => ParameterContract::Scalar,
                 ParameterKind::Index { bound, .. } => ParameterContract::Index {
                     bound: arena.compile_nat_with(*bound, fixed),
@@ -439,8 +436,9 @@ mod internals {
         let mut values = InvocationValues::new();
 
         // Observe every input tensor axis in the schema's canonical order,
-        // then execute the sealed construction-time elimination plan. There
-        // is no runtime search and no caller-supplied shape metadata.
+        // then execute the sealed construction-time elimination plan, which
+        // checks every axis against its extent. There is no runtime search
+        // and no caller-supplied shape metadata.
         let mut observations = Vec::new();
         for (parameter, argument) in schema.parameters().iter().zip(arguments) {
             match (&parameter.kind, argument) {
@@ -510,15 +508,9 @@ mod internals {
         {
             match (&parameter.kind, argument, expected) {
                 (
-                    ParameterKind::Tensor {
-                        representation,
-                        axes,
-                        ..
-                    },
+                    ParameterKind::Tensor { representation, .. },
                     ArgumentValue::Tensor(tensor),
-                    ParameterContract::Tensor {
-                        axes: expected_axes,
-                    },
+                    ParameterContract::Tensor,
                 ) => {
                     if tensor.device != device {
                         return Err(InvocationError::WrongDevice {
@@ -530,29 +522,10 @@ mod internals {
                             parameter: parameter_label(parameter),
                         });
                     }
-                    if expected_axes.len() != axes.len() {
-                        panic!("compiled tensor-axis contract disagrees with its call schema");
-                    }
                     if !valid_tensor_descriptor(tensor) {
                         return Err(InvocationError::InvalidTensorDescriptor {
                             parameter: parameter_label(parameter),
                         });
-                    }
-                    for (axis, (actual, expected)) in
-                        tensor.extents.iter().zip(expected_axes).enumerate()
-                    {
-                        let expected = expected.evaluate(&values).map_err(|_| {
-                            InvocationError::ShapeMismatch {
-                                parameter: parameter_label(parameter),
-                                axis: u32::try_from(axis).unwrap_or(u32::MAX),
-                            }
-                        })?;
-                        if seismic_lang::expr::BigUint::from(*actual) != expected {
-                            return Err(InvocationError::ShapeMismatch {
-                                parameter: parameter_label(parameter),
-                                axis: u32::try_from(axis).unwrap_or(u32::MAX),
-                            });
-                        }
                     }
                 }
                 (ParameterKind::Scalar { .. }, _, ParameterContract::Scalar) => {}
@@ -585,21 +558,6 @@ mod internals {
                     }
                 }
                 _ => panic!("compiled invocation contract disagrees with its call schema"),
-            }
-        }
-
-        for alias in schema.aliases() {
-            let (first, second) = match *alias {
-                seismic_lang::entry::AliasRule::Disjoint(first, second) => (first, second),
-                seismic_lang::entry::AliasRule::MayOverlap(_, _) => continue,
-            };
-            let first_tensor = tensor_argument(schema, arguments, first);
-            let second_tensor = tensor_argument(schema, arguments, second);
-            if byte_ranges_overlap(first_tensor, second_tensor) {
-                return Err(InvocationError::IllegalAliasing {
-                    first: parameter_label(schema.parameter(first)),
-                    second: parameter_label(schema.parameter(second)),
-                });
             }
         }
 
@@ -675,37 +633,6 @@ mod internals {
             }
             _ => None,
         }
-    }
-
-    fn tensor_argument<'a>(
-        schema: &CallSchema,
-        arguments: &'a [ArgumentValue],
-        parameter: seismic_lang::ids::ParameterId,
-    ) -> &'a TensorDescriptor {
-        let position = schema
-            .parameters()
-            .iter()
-            .position(|candidate| candidate.id == parameter)
-            .unwrap_or_else(|| panic!("alias rule names a parameter outside its schema"));
-        let ArgumentValue::Tensor(tensor) = &arguments[position] else {
-            panic!("alias rule names a non-tensor parameter");
-        };
-        tensor
-    }
-
-    fn byte_ranges_overlap(first: &TensorDescriptor, second: &TensorDescriptor) -> bool {
-        if first.allocation != second.allocation || first.byte_len == 0 || second.byte_len == 0 {
-            return false;
-        }
-        let first_end = first
-            .byte_offset
-            .checked_add(first.byte_len)
-            .unwrap_or(u64::MAX);
-        let second_end = second
-            .byte_offset
-            .checked_add(second.byte_len)
-            .unwrap_or(u64::MAX);
-        first.byte_offset < second_end && second.byte_offset < first_end
     }
 }
 

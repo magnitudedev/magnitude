@@ -4,7 +4,10 @@
 //! `short_conv_rows` declares no parameters.
 
 use super::cases::{packing_statics, projection_shape, scale_extent, scale_statics};
-use super::{EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, row_points};
+use super::{
+    EntryTuning, ModelInputs, PointShape, TuningInputs, TuningLimits, UnitWork, row_points,
+};
+use std::collections::BTreeMap;
 use crate::ShortConvBinding;
 use magnitude_family_contracts::{WeightKind, WeightScope};
 use magnitude_kernels::{attention_output, short_conv_project};
@@ -88,6 +91,19 @@ impl EntryTuning for ShortConvProjectTuning {
             &[("BS", Some(b)), ("CS", Some(c)), ("XS", Some(x))],
         )?);
         Ok(statics)
+    }
+
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = self.binding.shape;
+        UnitWork::Segments {
+            k: shape.hidden,
+            g: 1,
+            segments: vec![
+                (shape.channels, self.binding.input_gate),
+                (shape.channels, self.binding.output_gate),
+                (shape.channels, self.binding.value),
+            ],
+        }
     }
 
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
@@ -199,6 +215,16 @@ impl EntryTuning for ShortConvOutputTuning {
         Ok(statics)
     }
 
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        let shape = self.binding.shape;
+        UnitWork::Dense {
+            rows: shape.hidden,
+            cols: shape.channels,
+            groups: 1,
+            weights: vec![self.binding.output],
+        }
+    }
+
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
     }
@@ -241,6 +267,7 @@ impl EntryTuning for ShortConvOutputTuning {
             inject: &case.inject,
             gated: &case.gated,
             output_weight: &case.output,
+            unrounded: 0,
             output_scale: &case.scale,
             output_bound: &case.bound,
         }

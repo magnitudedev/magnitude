@@ -22,10 +22,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import ab, dashboard, engine, gate, selectors, sources, state, store
-from .connection import HostError, HostRun, connect, host_status, read, setup
+from . import ab, dashboard, engine, gate, ledger, selectors, sources, state, store, waterfall
+from .connection import HostError, HostRun, HostUnavailable, connect, host_status, read, setup
 from .hosts import Hosts
 from .instruments import KINDS, REGISTRY, Instrument
+from .instruments import cargo as instruments_cargo
 from .results import CHILD, answer_fetched, follow, perform, record_answer
 
 
@@ -39,9 +40,10 @@ def _epilog() -> str:
     rows.append(f"  {'ab':<11}Is B better or worse than A, by any instrument that measures? "
                 "(mrig ab INSTRUMENT --base A --candidate B ...)")
     tools = [
-        "  inspect    Who holds and waits on each host; or run a read-only command on one (no hold)",
+        "  inspect    Who holds and waits on each host; a run's floor waterfall (inspect RUN); or a read-only command on one",
         "  dashboard  A live local web page of every host: holds, queue, utilization, memory, thermals",
         "  runs       This machine's runs in flight: phase, host, time against estimate",
+        "  stale      The tests a source's changes reach: never passed, or changed since, per backend and hardware",
         "  logs RUN   Where a run's logs are, and the end of its current phase's",
         "  wait RUN   Follow a run past its estimate, with a new --estimate and its --justification",
         "  stop RUN   Stop a run (its host work is killed and its holds released)",
@@ -89,13 +91,32 @@ def _run(instrument: Instrument, arguments, source: sources.Source) -> int:
 
 
 def _inspect(arguments) -> int:
-    hosts = Hosts.load()
-    command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
-    if command:
+    raw = list(arguments.command)
+    if raw[:1] == ["--"]:
+        command = raw[1:]
         if not arguments.host:
             raise SystemExit("inspect -- COMMAND needs --host")
+        hosts = Hosts.load()
         remote = connect(hosts.host(arguments.host))
         code, stdout, stderr = read(remote, remote.command(command, cwd=remote.root)[-1])
+        print(stdout, end="")
+        print(stderr, end="", file=sys.stderr)
+        return code
+    if not arguments.host and (raw or arguments.waterfall):
+        tokens = [tok for tok in raw if tok != "--waterfall"]
+        if len(tokens) != 1:
+            raise SystemExit("inspect RUN [--waterfall] takes one run id or results directory")
+        target = Path(tokens[0])
+        run_dir = target if target.is_dir() else _results(tokens[0])
+        output = waterfall.render_run(run_dir)
+        if not output:
+            raise SystemExit(f"inspect: no step or draft results found in {run_dir}")
+        print(output)
+        return 0
+    hosts = Hosts.load()
+    if raw:
+        remote = connect(hosts.host(arguments.host))
+        code, stdout, stderr = read(remote, remote.command(raw, cwd=remote.root)[-1])
         print(stdout, end="")
         print(stderr, end="", file=sys.stderr)
         return code
@@ -115,7 +136,7 @@ def _inspect(arguments) -> int:
                 continue
             ready = "ready" if remote.ready else "not set up"
             free = status["free_bytes"] / 1e9
-            print(f"{remote.alias} ({'/'.join(remote.backends)}, {ready}, {free:.0f} GB free)")
+            print(f"{remote.alias} ({'/'.join(remote.backends)}, {ready}, {free:.0f} GB free beyond its floor)")
             legacy = status["device_lock_held_elsewhere"]
             if legacy is not None:
                 print(f"  device held outside mrig by {legacy.get('who', '?')} (run {legacy.get('run', '?')})")
@@ -129,7 +150,8 @@ def _inspect(arguments) -> int:
 
 def _runs(arguments) -> int:
     live = state.live_runs()
-    if not live:
+    orphans = [entry for entry in state.Launched.gone() if not (Path(entry["results"]) / engine.CODE).exists()]
+    if not live and not orphans:
         print("no runs in flight on this machine")
     for run in live:
         queued, held = state.account(run, time.time())
@@ -138,6 +160,34 @@ def _runs(arguments) -> int:
             f"{run['run']}  {run['host']}  {run['phase']}{waiting}  queued {engine.duration(queued)}, "
             f"{engine.duration(held)} of {engine.duration(run['estimate'])}  \"{run['purpose']}\""
         )
+    for orphan in orphans:
+        print(f"{orphan['run']}  {orphan['host']}  orphaned (local caller gone; run `mrig stop --orphans` or `mrig stop {orphan['run']}`)")
+    return 0
+
+
+def _stale(arguments) -> int:
+    """Each backend's stale tests at the source, by hardware class, in the configuration the
+    cargo arguments build (`ledger.py`)."""
+    from .instruments.test import stale_selection
+
+    own = arguments.cargo[1:] if arguments.cargo[:1] == ["--"] else arguments.cargo
+    with sources.opened(arguments.build) as source:
+        found = ledger.Ledger()
+        print(f"stale at {source.described()} as {instruments_cargo.configuration(own)}:")
+        for backend in arguments.backend or selectors.BACKENDS:
+            classes = found.classes(backend)
+            print(f"{backend}:")
+            for hardware, hosts in [*classes.items()] or [(None, [])]:
+                stale = stale_selection(found, own, source, backend, hardware)
+                where = f"{hardware} ({', '.join(hosts)})" if hardware else "no run recorded its hardware"
+                print(f"  {where}: {ledger.summary(stale)}")
+                never = [item for item in stale if item.why == "never run"]
+                for item in stale:
+                    if item.why != "never run" or arguments.all:
+                        tests = "" if item.tests is None else ": " + ", ".join(item.tests[:None if arguments.all else 8])
+                        print(f"    {item.binary.key}  {item.why}{tests}")
+                if never and not arguments.all:
+                    print(f"    {len(never)} executables never run (--all lists them)")
     return 0
 
 
@@ -179,27 +229,67 @@ def _wait(arguments) -> int:
     return follow(results.name, results, run["pid"] if run else None, arguments.estimate)
 
 
+def _stop_launched(launched: dict, hosts: Hosts) -> None:
+    try:
+        remote = connect(hosts.host(launched["host"]))
+        stopped = HostRun(remote, launched["run"], launched["agent"]).stop()
+    except HostUnavailable as error:
+        failed = engine.mark_host_lost(launched["run"], launched["host"], Path(launched["results"]), str(error))
+        print(f"{launched['run']}: {failed['detail']}; marked terminal locally ({engine.HOST_LOST})")
+        return
+    print(f"stopping {launched['run']} on {launched['host']}: {stopped}")
+
+
 def _stop(arguments) -> int:
     """Stop the run through the process following it, which delivers the stop and fetches the
-    run; with none, stop its runner directly (the next command fetches it). A follower that has
-    neither begun delivering its stop nor ended `STOP_SECONDS` after it is hung: it is ended,
-    and its runner is stopped as a run whose caller is gone is."""
-    run = state.run_state(arguments.run)
-    if run is not None:
-        os.kill(run["pid"], signal.SIGTERM)
-        print(f"stopping {run['run']} on {run['host']}")
-        if _takes_stop(run, STOP_SECONDS):
+    run; with none, stop its runner directly (the next command fetches it). With `--orphans`,
+    stop every launched run whose local caller is gone. A follower that has neither begun
+    delivering its stop nor ended `STOP_SECONDS` after it is hung: it is ended, and its runner
+    is stopped as a run whose caller is gone is. When the host cannot be reached, the run is
+    resolved locally to terminal `host_lost` and removed from active runs."""
+    if getattr(arguments, "orphans", False):
+        if arguments.run is not None:
+            raise SystemExit("stop: pass either RUN or --orphans, not both")
+        orphans = [entry for entry in state.Launched.gone() if not (Path(entry["results"]) / engine.CODE).exists()]
+        if not orphans:
+            print("no orphaned runs on this machine")
             return 0
-        os.kill(run["pid"], signal.SIGKILL)
-        if not _takes_stop(run, STOP_SECONDS):
-            raise SystemExit(f"{run['run']}: its caller {run['pid']} did not end when killed")
-        print(f"{run['run']}: its caller did not take the stop in {STOP_SECONDS:.0f} s; ended it")
+        hosts = Hosts.load()
+        for launched in orphans:
+            _stop_launched(launched, hosts)
+        return 0
+    if arguments.run is None:
+        raise SystemExit("stop: specify RUN or --orphans")
+    run = state.run_state(arguments.run)
+    killed_caller = False
+    if run is not None:
+        already_stopping = "stopping" in run
+        try:
+            os.kill(run["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            state.RunState.remove(run["run"])
+        else:
+            print(f"stopping {run['run']} on {run['host']}")
+            if _takes_stop(run, STOP_SECONDS, allow_stopping=not already_stopping):
+                lost = state.host_lost_record(run.get("results"))
+                if lost is not None:
+                    print(f"{run['run']}: {lost['detail']}; marked terminal locally ({state.HOST_LOST})")
+                return 0
+            try:
+                os.kill(run["pid"], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if not _takes_stop(run, STOP_SECONDS, allow_stopping=False):
+                raise SystemExit(f"{run['run']}: its caller {run['pid']} did not end when killed")
+            state.RunState.remove(run["run"])
+            killed_caller = True
+            print(f"{run['run']}: its caller did not take the stop in {STOP_SECONDS:.0f} s; ended it")
     launched = next((value for value in state.Launched.gone() if value["run"].endswith(arguments.run)), None)
     if launched is None:
+        if killed_caller:
+            return 0
         raise SystemExit(f"no run {arguments.run} in flight on this machine")
-    remote = connect(Hosts.load().host(launched["host"]))
-    stopped = HostRun(remote, launched["run"], launched["agent"]).stop()
-    print(f"stopping {launched['run']} on {launched['host']}: {stopped}")
+    _stop_launched(launched, Hosts.load())
     return 0
 
 
@@ -207,12 +297,13 @@ def _stop(arguments) -> int:
 STOP_SECONDS = 30.0
 
 
-def _takes_stop(run: dict, seconds: float) -> bool:
-    """Whether run `run`'s caller, within `seconds`, has ended or begun delivering its stop."""
+def _takes_stop(run: dict, seconds: float, *, allow_stopping: bool = True) -> bool:
+    """Whether run `run`'s caller, within `seconds`, has ended or (when `allow_stopping`)
+    begun delivering its stop."""
     deadline = time.monotonic() + seconds
     while True:
         current = state.run_state(run["run"])
-        if current is None or current["pid"] != run["pid"] or "stopping" in current:
+        if current is None or current["pid"] != run["pid"] or (allow_stopping and "stopping" in current):
             return True
         if time.monotonic() >= deadline:
             return False
@@ -240,8 +331,15 @@ def _collect(out, *, rest: bool) -> int:
             code = 1
         else:
             arguments.argv, arguments.answering = launched["command"], launched["run"]
-            with contextlib.redirect_stdout(printed):
-                code = arguments.handler(arguments)
+            try:
+                with contextlib.redirect_stdout(printed):
+                    code = arguments.handler(arguments)
+            except Exception as error:
+                printed.write(
+                    f"mrig: answering {launched['run']} failed ({type(error).__name__}: {error}); "
+                    f"results in {launched['results']}\n"
+                )
+                code = 1
         record_answer(Path(launched["results"]), printed.getvalue(), code)
         print(f"mrig: {launched['run']} ended without its caller; fetched, and its answer:", file=out)
         print(printed.getvalue().rstrip(), file=out, flush=True)
@@ -295,12 +393,22 @@ def parser() -> argparse.ArgumentParser:
     ab.configure(commands.add_parser("ab", help="compare two builds by any measuring instrument"))
     gate.configure(commands.add_parser("gate", help=gate.QUESTION))
 
-    command = commands.add_parser("inspect", help="host holds and queues, or a read-only command")
+    command = commands.add_parser("inspect", help="host holds and queues, a run's floor waterfall, or a read-only command")
     command.add_argument("--host")
+    command.add_argument("--waterfall", action="store_true", help="print the 100%-additive floor waterfall for a run")
     command.add_argument("command", nargs=argparse.REMAINDER)
     command.set_defaults(handler=_inspect)
     dashboard.configure(commands.add_parser("dashboard", help="live web page of hosts and their queues"))
     commands.add_parser("runs", help="this machine's runs in flight").set_defaults(handler=_runs)
+    command = commands.add_parser("stale", help="the tests a source's changes reach, by backend and hardware",
+                                  description=ledger.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    selectors.add(command, ("build",))
+    command.add_argument("--backend", choices=selectors.BACKENDS, action="append", help="(repeatable; default all)")
+    command.add_argument("--all", action="store_true", help="list every stale executable and test")
+    command.add_argument("cargo", nargs=argparse.REMAINDER,
+                         help="cargo test's arguments after --, as `mrig test --stale` takes them: the packages "
+                              "(-p) and the configuration (--release, features) to judge, e.g. -- -p seismic --release")
+    command.set_defaults(handler=_stale)
     command = commands.add_parser("logs", help="a run's logs")
     command.add_argument("run")
     command.add_argument("--lines", type=int, default=30)
@@ -312,8 +420,10 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--justification", required=True,
                          help="why the run needs this long, and why the first estimate was wrong")
     command.set_defaults(handler=_wait)
-    command = commands.add_parser("stop", help="stop a run")
-    command.add_argument("run")
+    command = commands.add_parser("stop", help="stop a run, or all orphaned runs (--orphans)")
+    command.add_argument("run", nargs="?")
+    command.add_argument("--orphans", action="store_true",
+                         help="stop every launched run whose local caller is gone")
     command.set_defaults(handler=_stop)
     commands.add_parser("fetch", help="answer the ended runs whose caller is gone and fetch them whole").set_defaults(handler=_fetch)
     command = commands.add_parser("setup", help="prepare and verify hosts")

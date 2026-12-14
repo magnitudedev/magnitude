@@ -11,23 +11,23 @@ use magnitude_engine::load_native_domain;
 use magnitude_engine::options::{
     ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection, ResolvedMethod,
 };
-use magnitude_executor::platform::{DeviceRequest, MemoryReserves};
+use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
 use magnitude_executor::{
-    Demand, DomainError, ExecutionPath, ExecutorDomain, NumericalProfile, Operation, Outcome,
-    PhysicalDecision, ProgramFamily, RequestId, ReservedResources, ResumeState, Sampling, SelectSpec,
-    Shaping, StateBindings, TokenId, TuningSettings, WorkKind,
+    ChainEntry, Demand, DomainError, DraftForm, ExecutionPath, ExecutorDomain, FeatureReader, FeatureRows, FeatureSpan, FrontGrant,
+    FrontPass, HeadPhase, NumericalProfile, Operation, Outcome, PhysicalDecision, Priming, ProgramFamily, RequestId,
+    ReservedResources, ResumeState, Sampling, SelectSpec, Selected, Shaping, StateBindings, TokenId, TuningSettings, WorkKind,
 };
 use magnitude_family_contracts::PreparedModelInput;
-use magnitude_scheduler::owner::{BetweenFlights, MemoryHost, between_flights};
+use magnitude_generation::{RoundState, drafted_chain};
+use magnitude_scheduler::owner::{BetweenFlights, MemoryHost, between_flights, relieve};
 use magnitude_scheduler::ServiceLimits;
 use magnitude_state::KvCodec;
 use seismic::{SubmissionTrace, TracedSubmission, host_seconds};
 use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// Rows of one prefill forward, as the service bounds them.
-pub const PREFILL_ROWS: usize = 512;
+pub const PREFILL_ROWS: usize = magnitude_executor::EVALUATION_PREFILL_ROWS;
 
 /// How every load of one run is made.
 pub struct EngineOptions {
@@ -62,8 +62,8 @@ impl EngineOptions {
 
 /// What one load serves.
 pub struct Load {
-    /// Load the catalog drafter (its own method) rather than the target alone.
-    pub drafter: bool,
+    /// How the load generates: `Plain` the target alone, else the engine's own selection of a drafter.
+    pub method: ModelMethod,
     pub proposals: Option<u8>,
     pub context_tokens: usize,
     /// Sequences the load holds at once, each up to `context_tokens`: the
@@ -74,6 +74,9 @@ pub struct Load {
     /// Rows one launch exports full logits for; zero loads as served.
     pub exported_logits_rows: usize,
     pub lookahead: bool,
+    /// The load records its routes (`ModelPolicy::record_routes`): a
+    /// streamed load, whose decode cells write them (`time --record-routes`).
+    pub record_routes: bool,
 }
 
 /// Resolve the catalog model for `load`, as the engine's host would.
@@ -82,47 +85,44 @@ pub fn configuration(
     options: &EngineOptions,
     load: &Load,
 ) -> Result<ResolvedEngineConfiguration, String> {
-    let draft = if load.drafter {
-        Some(
-            artifacts
-                .drafter
-                .as_ref()
-                .ok_or_else(|| format!("{} declares no drafter", artifacts.model))?
-                .path
-                .clone(),
-        )
-    } else {
-        None
+    let separate = |named: bool| match (artifacts.separate_drafter(), named) {
+        (Some(path), _) => Ok(Some(path.to_path_buf())),
+        (None, false) => Ok(None),
+        (None, true) => Err(format!("{} declares no separate drafter", artifacts.model)),
+    };
+    // A separate draft is loaded where the method takes one: `Auto` takes the catalog's when it has one (else its
+    // draft head), a method naming a separate draft's variant requires it, and the others take none.
+    let draft = match (load.method, load.method.draft_variant()) {
+        (ModelMethod::Auto, _) => separate(false)?,
+        (_, Some(_)) => separate(true)?,
+        (_, None) => None,
     };
     // The machine's figures live in the kernel cache, keyed by its host.
     let topology = match &options.cache_dir {
         Some(_) => Some(seismic::Devices::discover(&[]).map_err(|error| error.to_string())?.topology()),
         None => None,
     };
-    let reserves = MemoryReserves::of_machine(options.cache_dir.as_deref().zip(topology.as_deref()));
+    let release = ReleaseRate::of_machine(options.cache_dir.as_deref().zip(topology.as_deref()));
     let mut resolved = EngineConfiguration {
         package: PackageOptions {
-            target: artifacts.target.clone(),
+            target_shards: artifacts.target_shards(),
             projector: ProjectorSelection::Disabled,
             draft,
         },
         model: ModelPolicy {
             draft_policy: None,
-            method: if load.drafter {
-                ModelMethod::Auto
-            } else {
-                ModelMethod::Plain
-            },
+            method: load.method,
             mtp_proposals: load.proposals,
             kv_codec: options.kv_codec,
             lookahead: load.lookahead,
             exported_logits_rows: load.exported_logits_rows,
             numerical_profile: options.numerical_profile.clone(),
             weight_bound: options.weight_bound,
+            record_routes: load.record_routes,
         },
         context_tokens: Some(load.context_tokens),
         service: ServiceLimits {
-            prefill_tokens: PREFILL_ROWS,
+            prefill: magnitude_scheduler::PrefillAllowance::Auto,
             decode_tokens: load.decode_rows,
             decode_share: 0.5,
             locality_seconds: 1.0,
@@ -131,7 +131,7 @@ pub fn configuration(
         path: ExecutionPath::Native,
         device: options.device,
         kernel_cache: options.cache_dir.clone(),
-        reserves,
+        release,
     }
     .resolve()
     .map_err(|error| error.to_string())?;
@@ -175,7 +175,7 @@ fn selected_machine(
     let manifest = &resolved.manifest;
     let paths = served_paths(artifacts)?;
     let catalog = seismic::Devices::discover(&paths).map_err(|error| error.to_string())?;
-    let selected = magnitude_executor::platform::select_recorded(&catalog, manifest.path, manifest.device, &manifest.reserves, Some(root))
+    let selected = magnitude_executor::platform::select_recorded(&catalog, manifest.path, manifest.device, &manifest.release, Some(root))
         .map_err(|error| error.to_string())?;
     Ok((paths, catalog, selected))
 }
@@ -184,14 +184,14 @@ fn selected_machine(
 /// (`worker::measure::probe_machine`), each in a probe process of this
 /// executable, so the device's probed properties are measured before a
 /// check reads them; reports each result and each probe that kept none.
-/// Needs a kernel cache, where the results are kept.
+/// Needs a kernel cache, whose records select the device; the results are
+/// kept in the process's program store (`seismic::ProgramStore::user`).
 pub fn probe(artifacts: &Artifacts, options: &EngineOptions, load: &Load) -> Result<(), String> {
     let resolved = configuration(artifacts, options, load)?;
     let root = resolved.manifest.kernel_cache.as_ref().ok_or("probing needs a kernel cache (--cache-dir)")?;
     let (paths, _, selected) = selected_machine(artifacts, &resolved, root)?;
     let run = magnitude_engine::worker::measure::probe_machine(
         &paths,
-        root,
         selected.info.selector(),
         std::time::Duration::from_secs_f64(magnitude_executor::assessment::MEASUREMENT_SECONDS),
     )?;
@@ -220,42 +220,8 @@ pub fn prepare(artifacts: &Artifacts, options: &EngineOptions, load: &Load) -> R
     }
 }
 
-/// Run the measurement job, by its own code (`worker::measure`), until the
-/// executor's costs and then the points a load of `resolved` waits on are
-/// recorded: no job runs beside the harness, and a cell times what a served
-/// load is once its job has run. The load's points come of its plan, which
-/// prices its holdings on the standing figures, so those settle first, as
-/// every load in its own process settles them (`composition::settle_prices`).
-/// The rest stops early only where the jobs' time gives no next job before
-/// one measures (`worker::measure::JobTime`), reporting why, and the load
-/// then serves what is pending as any load does. Nothing to do without a
-/// kernel cache.
-fn settle_measurements(artifacts: &Artifacts, resolved: &magnitude_engine::composition::ResolvedEngineConfiguration) -> Result<(), String> {
-    use magnitude_engine::worker::measure::{InProcessJobs, JobsStopped};
-    let manifest = &resolved.manifest;
-    let Some(root) = &manifest.kernel_cache else {
-        return Ok(());
-    };
-    magnitude_engine::composition::settle_prices(manifest).map_err(|error| error.to_string())?;
-    let (paths, catalog, _) = selected_machine(artifacts, resolved, root)?;
-    magnitude_engine::request_load_points(&catalog, manifest, resolved.host.package()).map_err(|error| error.to_string())?;
-    let mut jobs = InProcessJobs::of_load(&catalog, paths, manifest)?.expect("a load with a kernel cache has jobs");
-    let mut left = jobs.outstanding()?;
-    while !left.is_empty() {
-        match jobs.run() {
-            Ok(run) => left = run.outstanding,
-            Err(stopped @ JobsStopped::Stalled { .. }) => {
-                eprintln!("magnitude-harness: not measured: {stopped}");
-                break;
-            }
-            Err(stopped) => return Err(stopped.to_string()),
-        }
-    }
-    Ok(())
-}
-
 pub struct Engine {
-    pub(crate) domain: ExecutorDomain,
+    pub(crate) domain: Box<ExecutorDomain>,
     /// The domain's state bindings while no flight carries them.
     pub(crate) bindings: Option<StateBindings>,
     device: seismic::Device,
@@ -309,36 +275,31 @@ impl<F: ProgramFamily> MemoryHost for Unrequested<'_, F> {
 
     fn advance_epoch(&mut self) {}
 
-    fn held_prefixes(&self) -> BTreeSet<u64> {
-        BTreeSet::new()
-    }
-
-    fn evict_prefix(&mut self, _: &BTreeSet<u64>) -> bool {
-        false
-    }
-
-    fn prefix_steps(&self, _: &magnitude_scheduler::workload::WorkloadRates) -> Vec<magnitude_scheduler::prefix_cache::PrefixStep> {
-        Vec::new()
-    }
-
-    fn evict_cached_prefix(&mut self, _: u64) -> bool {
-        false
-    }
-
-    fn evict_victims(&mut self, _: &[RequestId], _: bool) -> Result<bool, DomainError> {
-        Ok(false)
-    }
-
-    fn refuse_memory_waiters(&mut self) {}
-
     fn unload(&mut self) {}
+
+    fn evict_owed_prefixes(&mut self) -> bool {
+        false
+    }
+
+    fn prefix_value(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// The run's sequences are its own: none is evicted, so no relief
+    /// names one.
+    fn evictable(&self) -> std::collections::BTreeSet<RequestId> {
+        std::collections::BTreeSet::new()
+    }
+
+    fn preempt(&mut self, sequences: &[RequestId]) -> Result<(), magnitude_scheduler::publication::RequestError> {
+        panic!("invariant violated: a relief names the harness's sequences {sequences:?}, none of which is evictable")
+    }
 }
 
 /// The boundary after a step, as the scheduler's owner runs it after
 /// reconciling a flight: its one memory step at `now` on the service clock
-/// (memory observed, the expert bank's resize advanced, shrinks and
-/// releases while memory is short, a growth step where owed), on the
-/// bindings the step returned.
+/// (memory read, the expert bank's resize advanced and its derived target
+/// followed), on the bindings the step returned.
 fn between_steps<F: ProgramFamily>(
     domain: &mut magnitude_executor::ExecutorDomain<F>,
     memory: &mut BetweenFlights,
@@ -347,9 +308,61 @@ fn between_steps<F: ProgramFamily>(
 ) -> Result<(), String> {
     let mut host = Unrequested { domain, memory, now };
     match between_flights(&mut host, Some(bindings)).map_err(|error| error.to_string())? {
-        true => Err("memory stayed below the reclaim reserve: the model would unload".into()),
+        true => Err("the memory guarantee could not be kept: the model would unload".into()),
         false => Ok(()),
     }
+}
+
+/// Run a memory-claiming operation on `domain` through the scheduler's one
+/// relief path ([`relieve`]), taking cache alone (the run's sequences are
+/// never preempted), and advancing pending background releases at a step
+/// boundary until the claim succeeds or fails without relief.
+fn with_relief<F: ProgramFamily, T>(
+    domain: &mut magnitude_executor::ExecutorDomain<F>,
+    memory: &mut BetweenFlights,
+    bindings: &mut StateBindings,
+    now: impl Fn() -> Result<u64, String>,
+    mut attempt: impl FnMut(&mut magnitude_executor::ExecutorDomain<F>, &mut StateBindings) -> Result<T, DomainError>,
+) -> Result<T, String> {
+    loop {
+        let first = attempt(domain, bindings);
+        let at = now()?;
+        let mut host = Unrequested { domain, memory, now: at };
+        let relieved = relieve(&mut host, bindings, first, false, |host, bindings| {
+            Ok(attempt(host.domain(), bindings))
+        })
+        .map_err(|error| error.to_string())?;
+        match relieved.current {
+            Ok(value) => return Ok(value),
+            Err(DomainError::Capacity(_)) if relieved.pending => {
+                between_steps(domain, memory, bindings, at)?;
+                std::thread::yield_now();
+            }
+            Err(error) => return Err(text(error)),
+        }
+    }
+}
+
+/// Open `request`'s state (fresh, or resumed from `from`) through
+/// [`with_relief`], as the service's owner does (`Service::make_resident`):
+/// when valued cache such as the expert bank holds room above its floor,
+/// cache relief shrinks it to cover the opening reservation instead of
+/// failing with `DomainError::Capacity`.
+fn open_request_state<F: ProgramFamily>(
+    domain: &mut magnitude_executor::ExecutorDomain<F>,
+    memory: &mut BetweenFlights,
+    bindings: &mut StateBindings,
+    request: RequestId,
+    from: Option<&ResumeState>,
+    rows: u64,
+    now: impl Fn() -> Result<u64, String>,
+) -> Result<(), String> {
+    with_relief(domain, memory, bindings, now, |domain, bindings| {
+        let unchained = domain
+            .unchained(bindings)
+            .expect("no chain is under way between the harness's steps");
+        domain.open_state(unchained, request, from, rows).map(|_| ())
+    })
 }
 
 /// One open request and its accepted position.
@@ -358,6 +371,61 @@ pub struct Sequence {
     pub position: usize,
     /// The token the last step selected.
     pub selected: Option<TokenId>,
+    /// Its front-row decode: the chain its last step's outcome guessed, the
+    /// next pass's front tokens ([`Engine::two_row_step`]).
+    pub two_row: magnitude_executor::TwoRowDecode,
+    /// The form and guessed rows of its next pass: its pricing's grant, as
+    /// [`Engine::two_row_step`] takes it.
+    pub grant: FrontGrant,
+    /// Whether its steps enter the MTP head, which makes its chain: behind
+    /// a front pass on the device (`magnitude_executor::ChainEntry`), or
+    /// after a verify pass in a host head transaction ([`Trailing`]). A
+    /// two-row sequence of a load that fronts, which opens with its whole
+    /// prompt, closing it selecting ([`Engine::open_two_row_sequence`]).
+    /// That closing chunk enters its selection in the head right past the
+    /// prompt's, so the head's position is its own from then on; no other
+    /// prefill follows.
+    chains: bool,
+    /// Target rows whose pairs the head never entered (depth-0 plain passes).
+    head_skipped: usize,
+    /// The pairs its head lacks, after a verify pass: none where the head
+    /// entered every pair up to its selection.
+    trailing: Option<Trailing>,
+    /// The two-row pass of the step under way, whose round accepts its
+    /// rows ([`Engine::two_row_step`]): none of any other step.
+    pass: Option<RoundState>,
+}
+
+/// A verify pass's accepted rows as pairs the head enters: each committed
+/// row's successor token with that row's feature, read to the host. The
+/// sequence's next pass enters them first, in one head transaction drafting
+/// that pass's chain from the last, as generation's does.
+#[derive(Clone)]
+struct Trailing {
+    tokens: Vec<TokenId>,
+    features: FeatureRows,
+}
+
+impl Sequence {
+    /// Its next pass from its selection, in the form and as deep as its
+    /// grant holds it, the round generation runs (`RoundState::pass`),
+    /// which also accepts its rows; every row selects greedily. A chaining
+    /// sequence's demands its rows' features: a front pass enters the head
+    /// behind it from its position, and a verify pass's accepted pairs
+    /// enter it after.
+    pub fn two_row_round(&self) -> Result<RoundState, String> {
+        let pending = self.selected.ok_or("a two-row decode follows a selection")?;
+        let rows = self.two_row.pass(self.grant);
+        let (demand, chain) = match (self.chains, self.grant) {
+            (true, FrontGrant::Plain) => (Demand::NONE, None),
+            (true, FrontGrant::Verify(_) | FrontGrant::Mixed { .. }) => (Demand::FEATURES, None),
+            (true, FrontGrant::UpTo(_) | FrontGrant::Exactly(_)) => {
+                (Demand::DEVICE_FEATURES, Some(ChainEntry { position: self.position - self.head_skipped }))
+            }
+            (false, _) => (Demand::NONE, None),
+        };
+        RoundState::pass(pending, rows, self.position, &[], None, Sampling::Greedy, Shaping::default(), 0, demand, chain)
+    }
 }
 
 /// A sequence's accepted state and selection, which sequences open from
@@ -366,6 +434,10 @@ pub struct Sequence {
 pub struct Checkpoint {
     state: ResumeState,
     selected: Option<TokenId>,
+    two_row: magnitude_executor::TwoRowDecode,
+    chains: bool,
+    head_skipped: usize,
+    trailing: Option<Trailing>,
 }
 
 /// Host and device times of one step. All times are `seismic::host_seconds`.
@@ -379,41 +451,8 @@ pub struct Step {
     pub submissions: Vec<TracedSubmission>,
 }
 
-/// A domain error as the harness reports it. A claim refused in the Reclaim
-/// band is also written as a memory record (`admission refused`) with the
-/// reading it was judged on, which `mrig` reports as the cell's outcome.
+/// A domain error as the harness reports it.
 pub fn text(error: DomainError) -> String {
-    if let DomainError::Reclaim(reading) = &error {
-        eprintln!(
-            "magnitude-harness: memory {}",
-            serde_json::json!({
-                "moment": "admission refused",
-                "store": reading.identity.to_string(),
-                "constraint": reading.constraint.to_string(),
-                "headroom_bytes": reading.headroom_bytes,
-                "planning_bytes": reading.thresholds.planning_bytes,
-                "distress": reading.distress.map(|distress| distress.to_string()),
-                "wired_bytes": reading.held.map(|held| held.wired_bytes),
-                "compressed_bytes": reading.held.map(|held| held.compressed_bytes),
-                // Most recent first, each window's pages.
-                "windows": reading.displacement.as_ref().map(|displacement| {
-                    displacement
-                        .windows
-                        .iter()
-                        .map(|window| {
-                            serde_json::json!({
-                                "ms": window.duration.as_secs_f64() * 1e3,
-                                "compressed_pages": window.compressed_pages,
-                                "decompressed_pages": window.decompressed_pages,
-                                "swapped_out_pages": window.swapped_out_pages,
-                                "swapped_in_pages": window.swapped_in_pages,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            })
-        );
-    }
     error.to_string()
 }
 
@@ -430,16 +469,19 @@ impl Engine {
         load: &Load,
     ) -> Result<Self, String> {
         let resolved = configuration(artifacts, options, load)?;
-        settle_measurements(artifacts, &resolved)?;
-        let vocabulary = usize::try_from(resolved.manifest.definition.decoder.vocabulary)
+        let vocabulary = usize::try_from(resolved.manifest.definition.decoder.active_vocabulary())
             .map_err(|_| "vocabulary exceeds the host domain")?;
         let method = resolved.manifest.model.method;
+        let package = std::sync::Arc::new(
+            magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
+                .map_err(|error| error.to_string())?,
+        );
         let (domain, bindings, _) = load_in_process(
             &resolved.manifest,
             |unprepared| {
                 load_native_domain(
                     &resolved.manifest,
-                    resolved.host.shared_package(),
+                    std::sync::Arc::clone(&package),
                     unprepared,
                 )
             },
@@ -448,7 +490,7 @@ impl Engine {
         )
         .map_err(|error| error.to_string())?;
         let device = domain.resources().device().clone();
-        let expert_ranges = expert_ranges(domain.expert_bank_plan(), resolved.host.package().target())?;
+        let expert_ranges = expert_ranges(domain.expert_bank_plan(), &package)?;
         Ok(Self {
             domain,
             bindings: Some(bindings),
@@ -474,6 +516,12 @@ impl Engine {
         &self.device
     }
 
+    /// Rows of one prefill forward for this loaded domain (may be promoted
+    /// above [`PREFILL_ROWS`] when VRAM headroom permits).
+    pub fn prefill_rows(&self) -> usize {
+        self.domain.execution_limits().max_prefill_rows
+    }
+
     /// [`between_steps`] after a step, on the clock from the load's open.
     pub(crate) fn between_steps(&mut self) -> Result<(), String> {
         let now = u64::try_from(self.opened.elapsed().as_nanos()).map_err(|_| "the run outlasts the clock")?;
@@ -488,7 +536,28 @@ impl Engine {
     }
 
     pub fn open_sequence(&mut self) -> Result<Sequence, String> {
-        Ok(Sequence { request: self.open_request(None)?, position: 0, selected: None })
+        Ok(Sequence {
+            request: self.open_request(None)?,
+            position: 0,
+            selected: None,
+            two_row: Default::default(),
+            grant: FrontGrant::UpTo(0),
+            chains: false,
+            head_skipped: 0,
+            trailing: None,
+            pass: None,
+        })
+    }
+
+    /// A sequence of `prompt` that decodes in front passes
+    /// ([`Self::two_row_step`]), chaining through the MTP head where the
+    /// load fronts (`ExecutorDomain::fronts`): its prompt primes the head,
+    /// its closing chunk selecting, and every pass enters it, as a
+    /// generation of the MTP method does there.
+    pub fn open_two_row_sequence(&mut self, prompt: &[TokenId]) -> Result<Sequence, String> {
+        let mut sequence = Sequence { chains: self.domain.fronts(), ..self.open_sequence()? };
+        self.run_prompt(&mut sequence, prompt, true)?;
+        Ok(sequence)
     }
 
     /// A request opened with fresh state, or `from`'s.
@@ -497,11 +566,29 @@ impl Engine {
         self.next_request += 1;
         self.domain
             .install_input(request, PreparedModelInput::continuation_only())?;
+        let opened = self.opened;
         let bindings = self
             .bindings
             .as_mut()
             .expect("no flight holds the state bindings");
-        self.domain.open_state(bindings, request, from).map_err(text)?;
+        // The harness runs no chain between its steps. A sequence opens
+        // holding the rows it resumes and a launch's rows ahead, as the
+        // service's requests do; its steps reserve ahead as they go
+        // ([`Self::provision`]). Short of memory, opening relieves cache
+        // through the scheduler's one relief path ([`open_request_state`]).
+        let rows = from.map_or(0, ResumeState::position) as u64;
+        if let Err(error) = open_request_state(
+            &mut self.domain,
+            &mut self.memory,
+            bindings,
+            request,
+            from,
+            rows,
+            || u64::try_from(opened.elapsed().as_nanos()).map_err(|_| "the run outlasts the clock".into()),
+        ) {
+            let _ = self.domain.close(request);
+            return Err(error);
+        }
         Ok(request)
     }
 
@@ -516,18 +603,32 @@ impl Engine {
         Ok(())
     }
 
-    /// The sequence's accepted state and selection ([`Checkpoint`]).
+    /// The sequence's accepted state, its head's among it, its selection
+    /// and its chain ([`Checkpoint`]).
     pub fn checkpoint(&self, sequence: &Sequence) -> Result<Checkpoint, String> {
-        Ok(Checkpoint { state: self.domain.resume_state(sequence.request)?, selected: sequence.selected })
+        Ok(Checkpoint {
+            state: self.domain.resume_state(sequence.request)?,
+            selected: sequence.selected,
+            two_row: sequence.two_row.clone(),
+            chains: sequence.chains,
+            head_skipped: sequence.head_skipped,
+            trailing: sequence.trailing.clone(),
+        })
     }
 
-    /// A sequence opened from `checkpoint`: its state, position and
-    /// selection as the checkpoint's sequence stood.
+    /// A sequence opened from `checkpoint`: its state, position, selection
+    /// and chain as the checkpoint's sequence stood.
     pub fn open_from(&mut self, checkpoint: &Checkpoint) -> Result<Sequence, String> {
         Ok(Sequence {
             request: self.open_request(Some(&checkpoint.state))?,
             position: checkpoint.state.position(),
             selected: checkpoint.selected,
+            two_row: checkpoint.two_row.clone(),
+            grant: FrontGrant::UpTo(0),
+            chains: checkpoint.chains,
+            head_skipped: checkpoint.head_skipped,
+            trailing: checkpoint.trailing.clone(),
+            pass: None,
         })
     }
 
@@ -583,7 +684,40 @@ impl Engine {
             select,
             committed,
             prime: None,
+            front: Vec::new(),
+            chain: None,
         }
+    }
+
+    /// A prompt chunk of `tokens` at `position`, the chunk closing the
+    /// prompt (`closing`) selecting greedily from its last row. A chaining
+    /// sequence's ([`Sequence::chains`]) primes the head across its
+    /// boundary, and the closing chunk enters its selection right past that
+    /// entry, as generation's chunks do.
+    fn prompt_chunk(sequence: &Sequence, position: usize, tokens: Vec<TokenId>, closing: bool) -> Operation {
+        let demand = match closing {
+            true => Demand::SELECT,
+            false => Demand::NONE,
+        };
+        let mut operation = Self::forward_at(sequence, position, WorkKind::Prefill, tokens, demand);
+        if sequence.chains {
+            let Operation::Forward { tokens, demand, prime, chain, .. } = &mut operation else {
+                unreachable!("a prompt chunk is a forward");
+            };
+            let entry = Priming {
+                boundary: true,
+                tokens: match position {
+                    0 => tokens[1..].to_vec(),
+                    _ => tokens.clone(),
+                },
+                position: position.saturating_sub(1),
+                draft_from: position + tokens.len(),
+            };
+            *chain = closing.then(|| ChainEntry { position: entry.position + entry.tokens.len() });
+            *demand |= Demand::FEATURES;
+            *prime = Some(entry);
+        }
+        operation
     }
 
     /// Plan the prompt chunks after the sequence's next one as the owner
@@ -602,19 +736,15 @@ impl Engine {
         if self.domain.chain_holder().is_some() {
             return Ok(());
         }
+        let prefill_rows = self.prefill_rows();
         self.domain.plan_prompt(None, true, true, |chunks| {
             let grouped = InputLayout::new(rest.len(), Vec::new())?
-                .group_chunks(PREFILL_ROWS.min(rest.len()), PREFILL_ROWS, None, chunks)?;
+                .group_chunks(prefill_rows.min(rest.len()), prefill_rows, None, chunks)?;
             Ok(grouped
                 .into_iter()
                 .map(|chunk| {
-                    let demand = match select && chunk.end == rest.len() {
-                        true => Demand::SELECT,
-                        false => Demand::NONE,
-                    };
-                    let position = sequence.position + chunk.start;
-                    let tokens = rest[chunk].to_vec();
-                    Self::forward_at(sequence, position, WorkKind::Prefill, tokens, demand)
+                    let closing = select && chunk.end == rest.len();
+                    Self::prompt_chunk(sequence, sequence.position + chunk.start, rest[chunk].to_vec(), closing)
                 })
                 .collect())
         })
@@ -638,6 +768,22 @@ impl Engine {
         }
     }
 
+    /// Provision `operations` as the service's owner does, so the step's
+    /// reservation takes nothing more: a growth of a sequence's reservation
+    /// short of memory is relieved through the scheduler's one relief path,
+    /// taking cache alone (the run's sequences are never preempted), and
+    /// waits at the next boundary for a shrink that relief owes it.
+    pub(crate) fn provision(&mut self, bindings: &mut StateBindings, operations: &[Operation]) -> Result<(), String> {
+        let opened = self.opened;
+        with_relief(
+            &mut self.domain,
+            &mut self.memory,
+            bindings,
+            || u64::try_from(opened.elapsed().as_nanos()).map_err(|_| "the run outlasts the clock".into()),
+            |domain, bindings| domain.provision(bindings, operations, None),
+        )
+    }
+
     /// One submission of `step`'s forwards: none where the flight was
     /// interrupted, its outcomes aborted.
     fn attempt(
@@ -648,6 +794,7 @@ impl Engine {
     ) -> Result<Option<(Step, Vec<Outcome>)>, String> {
         let mut bindings = self.bindings();
         let start = host_seconds();
+        self.provision(&mut bindings, &operations)?;
         let ReservedResources::Target(reservation) = self
             .domain
             .reserve(&mut bindings, &operations)
@@ -667,38 +814,73 @@ impl Engine {
         if pending.len() != sequences.len() {
             return Err("step outcomes differ from its sequences".into());
         }
-        // A flight is interrupted whole, and a forward step's state stays
-        // resident: only a prefill chain's chunk releases it.
+        // A flight is interrupted whole, and its states stay resident.
         if pending.iter().any(|pending| matches!(pending.outcome(), Outcome::Interrupted { .. })) {
             for pending in pending {
-                if !matches!(pending.outcome(), Outcome::Interrupted { resident: true, .. }) {
-                    return Err("a step's flight was interrupted in part, or released its state".into());
+                if !matches!(pending.outcome(), Outcome::Interrupted { .. }) {
+                    return Err("a step's flight was interrupted in part".into());
                 }
                 self.domain.abort(pending).map_err(text)?;
             }
             return Ok(None);
         }
         let mut outcomes = Vec::with_capacity(pending.len());
-        for (pending, sequence) in pending.into_iter().zip(sequences.iter_mut()) {
+        for ((pending, sequence), operation) in pending.into_iter().zip(sequences.iter_mut()).zip(&operations) {
             if pending.request() != sequence.request {
                 return Err("step outcome order differs from its sequences".into());
             }
-            if let Outcome::Forward { rows } = pending.outcome() {
-                sequence.selected = rows
-                    .last()
-                    .and_then(|row| row.selected)
-                    .map(|row| row.token);
-            }
+            // A two-row pass accepts as its round does
+            // (`Sequence::two_row_round`), its decision carrying the verdict
+            // to the expert bank, and a chaining sequence's verify pass
+            // leaves its accepted pairs trailing the head; any other forward
+            // commits every row, selecting its last. The chain a forward's
+            // outcome guessed advances the sequence's front-row decode.
+            let decision = match (operation, sequence.pass.clone()) {
+                (Operation::Forward { .. }, Some(round)) => {
+                    let Outcome::Forward { rows, guesses } = pending.outcome() else {
+                        return Err(format!("a two-row pass completed as {:?}", pending.outcome()));
+                    };
+                    let samples = round.forward().samples(rows)?;
+                    let verifies = sequence.chains && round.forward().chain.is_none();
+                    let acceptance = round.reconcile(&samples, &Default::default())?;
+                    let next = *acceptance.emitted.last().expect("a pass emits its exact row's token");
+                    if verifies {
+                        // Each committed row's feature selected the token
+                        // after it: the next accepted input, or the pass's
+                        // successor after the last.
+                        let committed = acceptance.committed_rows;
+                        let features = rows
+                            .iter()
+                            .find_map(|row| row.features.clone())
+                            .ok_or("a verify pass publishes its rows' features")?;
+                        let features = self
+                            .domain
+                            .read(&FeatureSpan::new(features, 0, committed).map_err(|error| error.to_string())?)?;
+                        let mut tokens = acceptance.inputs[1..committed].to_vec();
+                        tokens.push(next);
+                        sequence.trailing = Some(Trailing { tokens, features });
+                    }
+                    acceptance.advance(Some(&mut sequence.two_row), guesses.clone());
+                    sequence.selected = Some(next);
+                    acceptance.decision()
+                }
+                _ => {
+                    if let Outcome::Forward { rows, guesses } = pending.outcome() {
+                        sequence.selected = rows
+                            .last()
+                            .and_then(|row| row.selected)
+                            .and_then(|selected| match selected {
+                                Selected::Token(token) => Some(token),
+                                _ => None,
+                            });
+                        sequence.two_row.guessed(guesses.clone());
+                    }
+                    PhysicalDecision::rows(pending.rows())
+                }
+            };
             outcomes.push(pending.outcome().clone());
-            let rows = pending.rows();
-            self.domain
-                .reconcile(
-                    pending,
-                    PhysicalDecision {
-                        accepted_rows: rows,
-                    },
-                )
-                .map_err(text)?;
+            let rows = decision.accepted_rows;
+            self.domain.reconcile(pending, decision).map_err(text)?;
             sequence.position += rows;
         }
         let reconciled = host_seconds();
@@ -721,23 +903,117 @@ impl Engine {
         )))
     }
 
+    /// Decode `sequence` from its selection on in one pass
+    /// (`magnitude_executor::TwoRowDecode`) in the form and at the depth its
+    /// pricing grants (`ExecutorDomain::front_pass`, of one sequence: the
+    /// queued pass's where one is queued, else the regime's; none before
+    /// the regime is measured, or of a load whose bank is whole), every row
+    /// selecting greedily. A front pass emits its exact row's token, and
+    /// the pass after it is queued on the device before this one finishes,
+    /// its tokens this pass's selections
+    /// (`ExecutorDomain::queue_successor`), and the next call claims it, as
+    /// plain decode's successor is. A verify pass emits its exact row's
+    /// token and those of the guesses that stood, and is never queued
+    /// behind: the next call first enters its accepted pairs in a head
+    /// transaction drafting that pass's chain, as generation's next round
+    /// does.
+    pub fn two_row_step(&mut self, sequence: &mut Sequence, trace: Option<&SubmissionTrace>) -> Result<Step, String> {
+        let request = [sequence.request];
+        sequence.grant = match self.domain.front_pass(&request, &request).map_err(|error| error.to_string())? {
+            // A claim's requests are exactly the launch's.
+            FrontPass::Claim(claim) => {
+                if claim.values().all(|&d| d == 0) {
+                    FrontGrant::Plain
+                } else {
+                    FrontGrant::Exactly(claim[&sequence.request])
+                }
+            }
+            FrontPass::Built { form, depths } => form.grant(depths.get(&sequence.request).copied().unwrap_or(0)),
+        };
+        if let Some(Trailing { tokens, features }) = sequence.trailing.take() {
+            if sequence.grant == FrontGrant::Plain {
+                sequence.head_skipped += tokens.len();
+            } else {
+                // The head entered every pair before the pass's; its
+                // proposals, at most its width, are the pass's chain.
+                let entered = tokens.len();
+                let drafts = sequence.grant.depth().min(self.method.proposals());
+                let operation = Operation::Head {
+                    request: sequence.request,
+                    phase: HeadPhase::Generation,
+                    tokens,
+                    conditioning: magnitude_executor::HeadFeatures::Host(features),
+                    position: sequence.position - sequence.head_skipped - entered,
+                    proposals: (0..drafts).map(|proposal| Self::greedy(sequence.position + proposal)).collect(),
+                    form: DraftForm::Chained,
+                };
+                let Outcome::Head { proposals, .. } = self.head(operation, entered)? else {
+                    return Err("a head transaction returns proposals".into());
+                };
+                sequence.two_row.guessed(drafted_chain(&proposals)?);
+            }
+        }
+        let round = sequence.two_row_round()?;
+        let operation = round.forward().clone().into_operation(sequence.request, sequence.position, None)?;
+        sequence.pass = Some(round);
+        let step = self.step(vec![operation], &mut [&mut *sequence], trace);
+        sequence.pass = None;
+        if step.is_ok() && sequence.chains && sequence.grant == FrontGrant::Plain {
+            sequence.head_skipped += 1;
+        }
+        step.map(|(step, _)| step)
+    }
+
+    /// Submit one head operation and reconcile `accepted` of its entry
+    /// rows, as the scheduler reconciles a head transaction; its outcome.
+    pub(crate) fn head(&mut self, operation: Operation, accepted: usize) -> Result<Outcome, String> {
+        let operations = [operation];
+        let mut bindings = self.bindings();
+        self.provision(&mut bindings, &operations)?;
+        let ReservedResources::Head(workspace, output, advances) = self
+            .domain
+            .reserve(&mut bindings, &operations)
+            .map_err(text)?
+            .into_resources()
+        else {
+            return Err("a head operation runs on the head lane".into());
+        };
+        let flight = self
+            .domain
+            .submit_head(bindings, &operations, workspace, output, advances)
+            .map_err(|failure| failure.error().to_string())?;
+        let (pending, bindings) = self.domain.finish_head(flight).map_err(text)?;
+        self.bindings = Some(bindings);
+        let mut outcome = None;
+        for pending in pending {
+            outcome = Some(pending.outcome().clone());
+            self.domain.reconcile(pending, PhysicalDecision::rows(accepted)).map_err(text)?;
+        }
+        self.between_steps()?;
+        outcome.ok_or_else(|| "a head operation returned no outcome".into())
+    }
+
     /// Accept `tokens` from the sequence's position in prefill chunks, as the
-    /// service runs a prompt. The last chunk selects when `select`.
+    /// service runs a prompt. The last chunk selects when `select`. A
+    /// chaining sequence's prompt is its opening's alone.
     pub fn prefill(
         &mut self,
         sequence: &mut Sequence,
         tokens: &[TokenId],
         select: bool,
     ) -> Result<(), String> {
-        let chunks = tokens.chunks(PREFILL_ROWS).collect::<Vec<_>>();
+        assert!(!sequence.chains, "invariant violated: a chaining sequence prefills only the prompt it opens with");
+        self.run_prompt(sequence, tokens, select)
+    }
+
+    /// [`Self::prefill`], of any sequence.
+    fn run_prompt(&mut self, sequence: &mut Sequence, tokens: &[TokenId], select: bool) -> Result<(), String> {
+        let prefill_rows = self.prefill_rows();
+        let chunks = tokens.chunks(prefill_rows).collect::<Vec<_>>();
         for (index, chunk) in chunks.iter().enumerate() {
-            let demand = if select && index + 1 == chunks.len() {
-                Demand::SELECT
-            } else {
-                Demand::NONE
-            };
-            self.plan_prompt(sequence, &tokens[index * PREFILL_ROWS..], select)?;
-            let operation = Self::forward(sequence, WorkKind::Prefill, chunk.to_vec(), demand);
+            let closing = select && index + 1 == chunks.len();
+            self.plan_prompt(sequence, &tokens[index * prefill_rows..], select)?;
+            let operation = Self::prompt_chunk(sequence, sequence.position, chunk.to_vec(), closing);
             self.step(vec![operation], &mut [&mut *sequence], None)?;
         }
         Ok(())
@@ -752,13 +1028,17 @@ pub type FileRange = (PathBuf, u64, u64);
 /// in order: two stacks of row ranges of one stored tensor lie in one.
 pub fn expert_ranges(
     bank: Option<&magnitude_executor::ExpertBankPlan>,
-    artifact: &magnitude_artifacts::gguf::GgufArtifact,
+    package: &magnitude_artifacts::Package,
 ) -> Result<Vec<FileRange>, String> {
     let mut ranges = std::collections::BTreeSet::new();
-    for layer in bank.map(|bank| bank.stored_stacks(artifact)).transpose()?.into_iter().flatten() {
+    for layer in bank
+        .map(|bank| bank.stored_stacks(package.target(), package.draft()))
+        .transpose()?
+        .into_iter()
+        .flatten()
+    {
         for stack in layer {
-            let bytes = stack.bytes();
-            ranges.insert((stack.path, stack.offset, bytes));
+            ranges.extend(stack.file_ranges());
         }
     }
     Ok(ranges.into_iter().collect())
@@ -784,10 +1064,12 @@ mod tests {
 
     /// A capped load on a discrete-shaped device, its bank whole on the
     /// device and a host tier beside it, grows that tier across the
-    /// harness's step boundaries as the owner's do: once memory has stayed
-    /// free, one step to every expert (the tier is the inclusive copy every
-    /// miss reaches, priced by no record), and no further. On every backend
-    /// discovery reports available.
+    /// harness's step boundaries as the owner's do: the ledger derives the
+    /// tier's target from the reading and the first boundary takes one step
+    /// to every expert (the tier is the inclusive copy every miss reaches,
+    /// priced by no record), and no further. No timer holds the growth back:
+    /// room the reading shows is room it takes. On every backend discovery
+    /// reports available.
     #[test]
     fn a_capped_load_grows_its_host_tier_across_step_boundaries() {
         for backend in bank_backends() {
@@ -801,18 +1083,82 @@ mod tests {
             };
             let mut memory = BetweenFlights::new();
             // A boundary every 200 ms of the service clock, past the memory
-            // observation interval, for 12 s: past the 5 s memory must stay
-            // free before the bank grows.
-            let slots = (0..60u64)
-                .map(|boundary| {
+            // observation interval, for 12 s.
+            let slots = std::iter::once(host_slots(&domain))
+                .chain((0..60u64).map(|boundary| {
                     between_steps(&mut domain, &mut memory, &mut bindings, boundary * 200_000_000).unwrap();
                     host_slots(&domain)
-                })
+                }))
                 .collect::<Vec<_>>();
-            assert_eq!(slots[0], 0, "nothing grows before memory has stayed free");
+            assert_eq!(slots[1], 4, "the first boundary grows to every expert: {slots:?}");
             assert_eq!(slots.last(), Some(&4), "grown to every expert: {slots:?}");
             let grown = slots.windows(2).filter(|pair| pair[1] != pair[0]).count();
             assert_eq!(grown, 1, "one step: {slots:?}");
+        }
+    }
+
+    /// Opening a sequence when device free room is exhausted but the expert
+    /// bank holds slots above its floor must relieve bank cache through the
+    /// scheduler's relief path instead of failing with `DomainError::Capacity`
+    /// (as happened between `logits` batches after bank growth).
+    #[test]
+    fn opening_a_sequence_relieves_bank_cache_when_device_room_is_tight() {
+        use magnitude_executor::fixtures::take_non_bank_room;
+        for backend in bank_backends() {
+            let (mut domain, mut bindings) = banked(backend, 4, 4);
+            // Open a first sequence so the pre-reserved request slot is held
+            // and the second sequence must draw from free room or cache.
+            let first = RequestId(1);
+            domain.install_input(first, PreparedModelInput::continuation_only()).unwrap();
+            let mut memory = BetweenFlights::new();
+            open_request_state(&mut domain, &mut memory, &mut bindings, first, None, 0, || Ok(0)).unwrap();
+
+            // Claim all non-bank room so only the 3 reclaimable bank slots
+            // above the 1-slot floor remain.
+            let _held = take_non_bank_room(&domain);
+            assert_eq!(domain.expert_bank_slots(), Some(4), "{backend:?}: bank still at 4 slots before open");
+
+            // A direct `open_state` fails with `Capacity` because `Ledger::reserve`
+            // does not reclaim valued `CacheKind::Bank` cache.
+            let second = RequestId(2);
+            domain.install_input(second, PreparedModelInput::continuation_only()).unwrap();
+            let unchained = domain.unchained(&mut bindings).unwrap();
+            assert!(
+                matches!(domain.open_state(unchained, second, None, 0), Err(DomainError::Capacity(_))),
+                "{backend:?}: direct open_state fails with Capacity when only bank cache can cover it"
+            );
+
+            // Opening through `open_request_state` relieves the bank and succeeds.
+            open_request_state(&mut domain, &mut memory, &mut bindings, second, None, 0, || Ok(0)).unwrap();
+            assert!(
+                domain.expert_bank_slots().unwrap() < 4,
+                "{backend:?}: bank shrank to relieve the opening reservation"
+            );
+            domain.close(second).unwrap();
+            domain.close(first).unwrap();
+        }
+    }
+
+    /// When no reclaimable cache can cover an opening reservation (the bank is
+    /// already at its floor and all free room is held), `open_request_state`
+    /// terminates immediately and propagates the capacity error.
+    #[test]
+    fn opening_a_sequence_propagates_capacity_when_no_relief_covers_it() {
+        for backend in bank_backends() {
+            let (mut domain, mut bindings) = banked(backend, 1, 1);
+            let first = RequestId(1);
+            domain.install_input(first, PreparedModelInput::continuation_only()).unwrap();
+            let mut memory = BetweenFlights::new();
+            open_request_state(&mut domain, &mut memory, &mut bindings, first, None, 0, || Ok(0)).unwrap();
+
+            let _taken = magnitude_executor::fixtures::take_all_cache(&domain);
+            let second = RequestId(2);
+            domain.install_input(second, PreparedModelInput::continuation_only()).unwrap();
+            let error = open_request_state(&mut domain, &mut memory, &mut bindings, second, None, 0, || Ok(0))
+                .expect_err("a capacity shortfall with no reclaimable cache fails cleanly");
+            assert!(error.contains("requires"), "{backend:?}: unexpected error: {error}");
+            domain.close(second).unwrap();
+            domain.close(first).unwrap();
         }
     }
 }

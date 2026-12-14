@@ -1,10 +1,11 @@
 // One warp computes the 16x8 tile, loading each operand fragment element by
 // element in the layout the prelude documents for the MMA helpers.
+#include <seismic/element.cuh>
 
 extern "C" __global__ void ptx_mma_m16n8k16(SEISMIC_KERNEL_PARAMS) {
     const unsigned short *a = reinterpret_cast<const unsigned short *>(SEISMIC_PTR(SEISMIC_BUFFER_A));
     const unsigned short *b = reinterpret_cast<const unsigned short *>(SEISMIC_PTR(SEISMIC_BUFFER_B));
-    float *result = reinterpret_cast<float *>(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
+    const auto result = SEISMIC_RESULT_0_OUT;
     const unsigned g = threadIdx.x / 4;
     const unsigned t = threadIdx.x % 4;
     // The pair (k, k + 1) of `row`, lower k in the low half.
@@ -21,17 +22,17 @@ extern "C" __global__ void ptx_mma_m16n8k16(SEISMIC_KERNEL_PARAMS) {
         const unsigned fa[4] = {a_pair(g, k0 + 2 * t), a_pair(g + 8, k0 + 2 * t),
                                 a_pair(g, k0 + 2 * t + 8), a_pair(g + 8, k0 + 2 * t + 8)};
         const unsigned fb[2] = {b_pair(g, k0 + 2 * t), b_pair(g, k0 + 2 * t + 8)};
-#if defined(SEISMIC_ELEMENT_E_REPRESENTATION_BF16)
+#if ELEMENT_KIND(SEISMIC_ELEMENT_E) == ELEMENT_BF16
         seismic_mma_m16n8k16_bf16(acc, fa, fb);
-#elif defined(SEISMIC_ELEMENT_E_REPRESENTATION_F16)
+#elif ELEMENT_KIND(SEISMIC_ELEMENT_E) == ELEMENT_F16
         seismic_mma_m16n8k16_f16(acc, fa, fb);
 #else
 #error "ptx_mma_m16n8k16 binds E to f16 or bf16"
 #endif
     }
     const unsigned long long r0 = SEISMIC_RESULT_0_STRIDE_0, r1 = SEISMIC_RESULT_0_STRIDE_1;
-    result[g * r0 + (2 * t) * r1] = acc[0];
-    result[g * r0 + (2 * t + 1) * r1] = acc[1];
-    result[(g + 8) * r0 + (2 * t) * r1] = acc[2];
-    result[(g + 8) * r0 + (2 * t + 1) * r1] = acc[3];
+    result.put(g * r0 + (2 * t) * r1, acc[0]);
+    result.put(g * r0 + (2 * t + 1) * r1, acc[1]);
+    result.put((g + 8) * r0 + (2 * t) * r1, acc[2]);
+    result.put((g + 8) * r0 + (2 * t + 1) * r1, acc[3]);
 }

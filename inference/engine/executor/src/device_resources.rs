@@ -26,14 +26,35 @@ pub struct ConditioningRange {
 /// non-pooled callers.
 #[derive(Clone)]
 enum TensorBacking {
-    Owned(Tensor),
+    Owned(Rc<OwnedTensor>),
     Graph(GraphOutputTensor),
+}
+
+/// A tensor the domain owns, with the claims its allocation was made under
+/// (`memory::ledger::Held`): freed with them as one change as its last view
+/// drops (`memory::ledger::free`).
+struct OwnedTensor {
+    tensor: Option<Tensor>,
+    claims: Vec<crate::memory::ledger::Claim>,
+}
+
+impl OwnedTensor {
+    fn new(tensor: Tensor, claims: Vec<crate::memory::ledger::Claim>) -> TensorBacking {
+        TensorBacking::Owned(Rc::new(Self { tensor: Some(tensor), claims }))
+    }
+}
+
+impl Drop for OwnedTensor {
+    fn drop(&mut self) {
+        let tensor = self.tensor.take();
+        crate::memory::ledger::free(std::mem::take(&mut self.claims), || drop(tensor));
+    }
 }
 
 impl TensorBacking {
     fn tensor(&self) -> &Tensor {
         match self {
-            Self::Owned(tensor) => tensor,
+            Self::Owned(owned) => owned.tensor.as_ref().expect("an owned tensor is held until it drops"),
             Self::Graph(tensor) => tensor.tensor(),
         }
     }
@@ -49,12 +70,28 @@ impl fmt::Debug for TensorBacking {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct FeatureAllocation {
     tensor: Option<TensorBacking>,
+    /// Class-padded leading view of the same graph output arena (`>= row_class(rows)`),
+    /// allowing single-slot device-conditioned `Operation::Head` to bind directly
+    /// without D2H/H2D copy even when `rows` is not a power of two (e.g. `M = 3, 5`).
+    padded: Option<GraphOutputTensor>,
     boundary: Option<FeatureRef>,
     rows: usize,
     width: usize,
+}
+
+impl fmt::Debug for FeatureAllocation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FeatureAllocation")
+            .field("tensor", &self.tensor)
+            .field("padded", &self.padded.as_ref().map(|t| t.tensor().extents()))
+            .field("boundary", &self.boundary)
+            .field("rows", &self.rows)
+            .field("width", &self.width)
+            .finish()
+    }
 }
 
 impl FeatureAllocation {
@@ -62,6 +99,26 @@ impl FeatureAllocation {
     /// pool; standalone feature tensors own their charge directly.
     pub(crate) fn is_graph_backed(&self) -> bool {
         matches!(self.tensor.as_ref(), Some(TensorBacking::Graph(_)))
+    }
+
+    /// Return a zero-copy `GraphOutputTensor` with at least `entry_rows` leading
+    /// rows for device-conditioned `HeadConditioning::Features`, if this
+    /// allocation is graph-backed with sufficient leading extent.
+    pub(crate) fn graph_conditioning(&self, entry_rows: usize) -> Option<GraphOutputTensor> {
+        let needed = entry_rows as u64;
+        if let Some(padded) = &self.padded {
+            if padded.tensor().extents().first().is_some_and(|&rows| rows >= needed) {
+                return Some(padded.clone());
+            }
+        }
+        match self.tensor.as_ref() {
+            Some(TensorBacking::Graph(tensor))
+                if tensor.tensor().extents().first().is_some_and(|&rows| rows >= needed) =>
+            {
+                Some(tensor.clone())
+            }
+            _ => None,
+        }
     }
 
     pub fn tensor(&self) -> Result<&Tensor, ResourceError> {
@@ -227,32 +284,6 @@ impl FeatureRef {
         }
     }
 
-    pub(crate) fn reclaimable_bytes(features: &[&Self]) -> Result<u64, ResourceError> {
-        let mut allocations = Vec::<&Rc<FeatureAllocation>>::new();
-        for feature in features {
-            if allocations
-                .iter()
-                .any(|other| Rc::ptr_eq(other, &feature.allocation))
-            {
-                continue;
-            }
-            let selected = features
-                .iter()
-                .filter(|other| feature.same_allocation(other))
-                .count();
-            if Rc::strong_count(&feature.allocation) == selected {
-                allocations.push(&feature.allocation);
-            }
-        }
-        let tensors = allocations
-            .iter()
-            .filter_map(|allocation| match &allocation.tensor {
-                Some(TensorBacking::Owned(tensor)) => Some(tensor),
-                _ => None,
-            });
-        Tensor::reclaimable_bytes(tensors).map_err(|error| ResourceError::Tensor(error.to_string()))
-    }
-
     /// Tensor-free RAII lease for contract tests and non-device executors.
     pub fn logical(
         domain: ResourceDomainId,
@@ -266,6 +297,7 @@ impl FeatureRef {
             domain,
             allocation: Rc::new(FeatureAllocation {
                 tensor: None,
+                padded: None,
                 boundary: None,
                 rows,
                 width,
@@ -294,6 +326,7 @@ impl FeatureRef {
             domain: self.domain,
             allocation: Rc::new(FeatureAllocation {
                 tensor: self.allocation.tensor.clone(),
+                padded: self.allocation.padded.clone(),
                 rows: self.allocation.rows,
                 width: self.allocation.width,
                 boundary: Some(boundary),
@@ -315,8 +348,31 @@ impl FeatureRef {
             .collect())
     }
 
+    /// Whether this lease is backed by an on-device graph output tensor that
+    /// can condition a single-slot `Operation::Head` directly on the device
+    /// without D2H/H2D copying.
+    pub fn is_device_backed(&self) -> bool {
+        self.allocation.is_graph_backed()
+    }
+
+    /// Read leading `0..count` rows as raw activation [`crate::FeatureRows`].
+    pub fn read_rows_to_host(&self, count: usize) -> Result<crate::FeatureRows, ResourceError> {
+        let bytes = self
+            .allocation
+            .slice(0..count)?
+            .read_to_host()
+            .map_err(|error| ResourceError::Tensor(error.to_string()))?;
+        crate::FeatureRows::new(bytes.into(), count)
+            .map_err(|_| ResourceError::InvalidFeatureShape)
+    }
+
     pub fn rows(&self) -> usize {
         self.allocation.rows()
+    }
+
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) fn raw_tensor(&self) -> Option<Tensor> {
+        self.allocation.tensor().ok().cloned()
     }
 }
 
@@ -519,17 +575,11 @@ impl ResourceDomain {
         })
     }
 
-    /// Visit the storage of every feature tensor the domain owns.
-    pub(crate) fn visit_owned_feature_storage(
-        &self,
-        visit: &mut dyn FnMut(&seismic::TensorStorageObserver),
-    ) {
-        self.owned_features.borrow().iter().for_each(visit);
-    }
-
-    pub fn publish_features(&self, tensor: Tensor) -> Result<FeatureRef, ResourceError> {
+    /// Publish `tensor` as features the domain owns, kept with `claims`,
+    /// those its allocation was made under, until its last view drops.
+    pub fn publish_features(&self, tensor: Tensor, claims: Vec<crate::memory::ledger::Claim>) -> Result<FeatureRef, ResourceError> {
         let observation = tensor.observe_storage();
-        let feature = self.publish_feature_backing(TensorBacking::Owned(tensor))?;
+        let feature = self.publish_feature_backing(OwnedTensor::new(tensor, claims), None)?;
         let mut census = self.owned_features.borrow_mut();
         census.retain(|tensor| tensor.charged_bytes().is_some());
         census.push(observation);
@@ -539,9 +589,20 @@ impl ResourceDomain {
         &self,
         tensor: GraphOutputTensor,
     ) -> Result<FeatureRef, ResourceError> {
-        self.publish_feature_backing(TensorBacking::Graph(tensor))
+        self.publish_feature_backing(TensorBacking::Graph(tensor), None)
     }
-    fn publish_feature_backing(&self, tensor: TensorBacking) -> Result<FeatureRef, ResourceError> {
+    pub fn publish_graph_features_padded(
+        &self,
+        tensor: GraphOutputTensor,
+        padded: Option<GraphOutputTensor>,
+    ) -> Result<FeatureRef, ResourceError> {
+        self.publish_feature_backing(TensorBacking::Graph(tensor), padded)
+    }
+    fn publish_feature_backing(
+        &self,
+        tensor: TensorBacking,
+        padded: Option<GraphOutputTensor>,
+    ) -> Result<FeatureRef, ResourceError> {
         self.validate(tensor.tensor())?;
         let [rows, width] = tensor.tensor().extents() else {
             return Err(ResourceError::InvalidFeatureShape);
@@ -557,6 +618,7 @@ impl ResourceDomain {
             domain: self.id.clone(),
             allocation: Rc::new(FeatureAllocation {
                 tensor: Some(tensor),
+                padded,
                 boundary: None,
                 rows,
                 width,
@@ -568,7 +630,7 @@ impl ResourceDomain {
         tensor: Tensor,
         ranges: Vec<ConditioningRange>,
     ) -> Result<ConditioningRef, ResourceError> {
-        self.publish_conditioning_backing(TensorBacking::Owned(tensor), ranges)
+        self.publish_conditioning_backing(OwnedTensor::new(tensor, Vec::new()), ranges)
     }
     fn publish_conditioning_backing(
         &self,
@@ -598,7 +660,7 @@ impl ResourceDomain {
         })
     }
     pub fn publish_logits(&self, tensor: Tensor) -> Result<LogitsRef, ResourceError> {
-        self.publish_logits_backing(TensorBacking::Owned(tensor))
+        self.publish_logits_backing(OwnedTensor::new(tensor, Vec::new()))
     }
     pub fn publish_graph_logits(
         &self,
@@ -703,17 +765,13 @@ mod tests {
         let domain = ResourceDomain::new(ResourceDomainId::new("census").unwrap(), Rc::new(device));
         let feature = domain
             .publish_features(
-                Tensor::zeros(domain.device(), seismic::Element::bf16(), &[1, 32]).unwrap(),
+                Tensor::zeros(&seismic::Charges::tally(domain.device()), seismic::Element::bf16(), &[1, 32]).unwrap(),
+                Vec::new(),
             )
             .unwrap();
         let bytes = feature.allocation().tensor().unwrap().storage_bytes();
         let weak = feature.downgrade();
         let fork = feature.clone();
-        assert_eq!(FeatureRef::reclaimable_bytes(&[&feature]).unwrap(), 0);
-        assert_eq!(
-            FeatureRef::reclaimable_bytes(&[&feature, &fork]).unwrap(),
-            bytes
-        );
         assert_eq!(domain.owned_feature_bytes().unwrap(), bytes);
         drop(feature);
         assert_eq!(domain.clone().owned_feature_bytes().unwrap(), bytes);

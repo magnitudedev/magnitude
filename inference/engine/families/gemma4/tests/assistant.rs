@@ -1,11 +1,14 @@
 //! Interpretation of Google's Gemma 4 QAT assistant drafters against their
-//! catalog targets (`headers::target`). Each
+//! catalog targets (`headers::target`; E2B's, which the catalog does not list,
+//! at its pinned artifact). Each
 //! assistant directory carries the metadata and tensor directory published in
 //! `mtp-gemma-4-<size>-it.gguf` beside its target, without tokenizer keys.
 
 use magnitude_artifacts::{
     ArtifactIdentity, PackageIdentity,
-    gguf::{Array, ByteOrder, Directory, Encoding, Metadata, Scalar, TensorDescriptor, Value},
+    gguf::{
+        Array, ByteOrder, Directory, Elements, Encoding, Metadata, Scalar, TensorDescriptor, Value,
+    },
 };
 use magnitude_family_common::headers;
 use magnitude_family_contracts::{
@@ -84,8 +87,12 @@ fn published(model: &str) -> &'static Published {
 }
 
 fn target(model: &str) -> ModelDefinition {
+    let directory = match model {
+        "12b" => headers::target("gemma-4-12b-it-qat:gguf:q4"),
+        _ => headers::artifact(&format!("gemma-4-{model}-it-qat-q4")),
+    };
     inspect_components(
-        &headers::target(&format!("gemma-4-{model}-it-qat:gguf:q4")),
+        &directory,
         None,
         PackageIdentity {
             target: ArtifactIdentity([7; 32]),
@@ -240,10 +247,15 @@ fn trained_cluster_readout_preserves_canonical_tokens_and_rejects_invalid_orderi
         .iter_mut()
         .find(|value| value.name == key("output.cluster_token_order"))
         .unwrap();
-    let Value::Array(Array::Unsigned(values)) = &mut ordering.value else {
+    let Value::Array(array) = &mut ordering.value else {
         unreachable!()
     };
+    let Ok(Elements::Unsigned(values)) = array.elements() else {
+        unreachable!()
+    };
+    let mut values = values.clone();
     values[1] = values[0];
+    *array = Array::from(values);
     assert!(
         inspect_assistant(&directory, &target)
             .unwrap_err()

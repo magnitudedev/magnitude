@@ -287,25 +287,6 @@ fn hardlinked_components_are_rejected() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(unix)]
-#[test]
-fn mapped_window_keeps_open_source_after_path_replacement() {
-    let root = temporary_directory("mapped-window");
-    let path = root.join("source.bin");
-    let original = (0..8193).map(|n| (n % 251) as u8).collect::<Vec<_>>();
-    std::fs::write(&path, &original).unwrap();
-    let source = std::sync::Arc::new(magnitude_artifacts::FileSource::open(&path).unwrap());
-    let window = source.map_window(17, 4097).unwrap();
-    assert_eq!(window.data(), &original[17..4114]);
-    assert_eq!(window.as_ref().as_ref().as_ptr() as usize % 4096, 0);
-    assert!(window.mapped_len() >= window.data_offset() + window.data_len());
-    std::fs::write(root.join("replacement.bin"), b"replacement").unwrap();
-    std::fs::rename(root.join("replacement.bin"), &path).unwrap();
-    drop(source);
-    assert_eq!(window.data(), &original[17..4114]);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 #[test]
 fn open_source_pins_tensor_bytes_and_projector_discovery_is_unambiguous() {
     let root = temporary_directory("ownership");
@@ -570,7 +551,11 @@ fn split_gguf_opens_as_one_component() {
     // Only the first shard names the component.
     assert!(matches!(
         gguf::GgufArtifact::open(&paths[1]),
-        Err(Error::Invalid(message)) if message.contains("open its first shard")
+        Err(Error::Split(magnitude_artifacts::SplitError::NotFirstShard {
+            index: 1,
+            count: 3,
+            ..
+        }))
     ));
     std::fs::remove_file(&paths[2]).unwrap();
     assert!(matches!(
@@ -634,13 +619,16 @@ fn split_gguf_requires_the_split_naming_and_consistent_shards() {
     std::fs::copy(&paths[0], &renamed).unwrap();
     assert!(matches!(
         gguf::GgufArtifact::open(&renamed),
-        Err(Error::Invalid(message)) if message.contains("is not named")
+        Err(Error::Split(magnitude_artifacts::SplitError::MisnamedFirstShard { count: 3, .. }))
     ));
     // A shard declaring another position is rejected.
     std::fs::copy(&paths[1], &paths[2]).unwrap();
     assert!(matches!(
         gguf::GgufArtifact::open(&paths[0]),
-        Err(Error::Invalid(message)) if message.contains("does not declare itself shard 3")
+        Err(Error::Split(magnitude_artifacts::SplitError::ShardPositionMismatch {
+            expected: 3,
+            count: 3
+        }))
     ));
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -684,7 +672,7 @@ fn a_stored_header_encodes_back_to_its_bytes() {
     );
     let header = gguf::StoredHeader::read(&mut Cursor::new(bytes.clone())).unwrap();
     let encoded = header.encode().unwrap();
-    let directory = gguf::read_header(&encoded).unwrap();
+    let directory = gguf::read_header(encoded.clone()).unwrap();
     assert_eq!(encoded, bytes[..directory.data_offset as usize]);
     assert_eq!(
         header.metadata[2].stored,

@@ -4,7 +4,7 @@
 //! updated to the storage each run binds. Run on every available device.
 
 use seismic::{
-    BackendName, Element, GraphReplays, NativeGraphClassSlice, NativeGraphFamily, NativeGraphMetadata,
+    BackendName, Element, GraphReplays, NativeGraphFamily, NativeGraphMetadata,
     NativeSpecialization, Tensor,
 };
 use seismic_native_tests::{gated_sum, scale_rows};
@@ -35,6 +35,7 @@ fn a_chains_places_replay_their_shapes_graphs_bit_for_bit() {
     const PLACES: usize = 7;
     let (m, n) = (2u64, 8u64);
     for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
         let backend = device.backend();
         let kernel =
             scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1))
@@ -56,7 +57,7 @@ fn a_chains_places_replay_their_shapes_graphs_bit_for_bit() {
         let family = NativeGraphFamily::new(&[plan.clone()], 1).unwrap();
         let created = device.graph_replays();
         let mut slots = (0..PLACES)
-            .map(|_| family.new_slot(&[family.upload_bytes()]).unwrap())
+            .map(|_| family.new_slot(&charges, &[family.upload_bytes()]).unwrap())
             .collect::<Vec<_>>();
         let created = device.graph_replays().since(created);
         // Each place's input rows, and the rows of one tensor it lands in.
@@ -65,20 +66,20 @@ fn a_chains_places_replay_their_shapes_graphs_bit_for_bit() {
             .collect::<Vec<_>>();
         let sources = inputs
             .iter()
-            .map(|values| Tensor::from_host(&device, Element::f32(), &[m, n], &f32_bytes(values)).unwrap())
+            .map(|values| Tensor::from_host(&charges, Element::f32(), &[m, n], &f32_bytes(values)).unwrap())
             .collect::<Vec<_>>();
         let rows = PLACES as u64 * m;
-        let landed = Tensor::from_host(&device, Element::f32(), &[rows, n], &f32_bytes(&vec![-1.0; (rows * n) as usize]))
+        let landed = Tensor::from_host(&charges, Element::f32(), &[rows, n], &f32_bytes(&vec![-1.0; (rows * n) as usize]))
             .unwrap();
         let chain = |slots: &mut [seismic::NativeGraphFamilySlot]| {
             let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
             let mut exported = Vec::new();
             for (place, slot) in slots.iter_mut().enumerate() {
-                let outputs = family.new_output_slot().unwrap().activate(&plan).unwrap();
+                let outputs = family.new_output_slot(&charges).unwrap().activate(&plan).unwrap();
                 let mut bindings = plan.bindings();
-                bindings.set(&input, &sources[place]).unwrap();
+                bindings.set(&charges, &input, &sources[place]).unwrap();
                 let at = place as u64 * m;
-                bindings.set(&landing, &landed.slice_leading(at, at + m).unwrap()).unwrap();
+                bindings.set(&charges, &landing, &landed.slice_leading(at, at + m).unwrap()).unwrap();
                 let mut active = slot.activate(&plan).unwrap();
                 let outputs = active.attach(bindings, outputs).unwrap().queue(&mut sequence).unwrap();
                 exported.push(outputs.exported(&after).unwrap());
@@ -154,6 +155,7 @@ fn a_launched_plans_slots_are_made_and_run_while_earlier_steps_are_in_flight() {
     const BUSY_NODES: usize = 16;
     let (busy_rows, n) = (4096u64, 256u64);
     for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
         let backend = device.backend();
         let kernel =
             scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1)).unwrap();
@@ -167,13 +169,13 @@ fn a_launched_plans_slots_are_made_and_run_while_earlier_steps_are_in_flight() {
         let busy = graph.seal().unwrap();
         let family = NativeGraphFamily::new(&[busy.clone()], 1).unwrap();
         // Made before any flight, as a load makes its slots.
-        let mut busy_slot = family.new_slot(&[family.upload_bytes()]).unwrap();
-        let mut busy_outputs = Some(family.new_output_slot().unwrap());
-        let busy_x = Tensor::zeros(&device, Element::f32(), &[busy_rows, n]).unwrap();
+        let mut busy_slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let mut busy_outputs = Some(family.new_output_slot(&charges).unwrap());
+        let busy_x = Tensor::zeros(&charges, Element::f32(), &[busy_rows, n]).unwrap();
         let mut busy_run = |sequence: &mut seismic::NativeGraphSequence| {
             let outputs = busy_outputs.take().unwrap().activate(&busy).unwrap();
             let mut bindings = busy.bindings();
-            bindings.set(&busy_input, &busy_x).unwrap();
+            bindings.set(&charges, &busy_input, &busy_x).unwrap();
             let outputs = busy_slot.activate(&busy).unwrap().attach(bindings, outputs).unwrap().queue(sequence).unwrap();
             busy_outputs = Some(outputs.recycle().unwrap());
         };
@@ -197,16 +199,16 @@ fn a_launched_plans_slots_are_made_and_run_while_earlier_steps_are_in_flight() {
             graph.store(&scaled, &destination).unwrap();
             let plan = graph.seal_launched().unwrap();
             let values = (0..rows * n).map(|value| (step as u64 * 100_000 + value) as f32).collect::<Vec<_>>();
-            let bound = Tensor::from_host(&device, Element::f32(), &[rows, n], &f32_bytes(&values)).unwrap();
-            let landed = Tensor::zeros(&device, Element::f32(), &[rows, n]).unwrap();
+            let bound = Tensor::from_host(&charges, Element::f32(), &[rows, n], &f32_bytes(&values)).unwrap();
+            let landed = Tensor::zeros(&charges, Element::f32(), &[rows, n]).unwrap();
             let mut bindings = plan.bindings();
-            bindings.set(&source, &bound).unwrap();
-            bindings.set(&destination, &landed).unwrap();
+            bindings.set(&charges, &source, &bound).unwrap();
+            bindings.set(&charges, &destination, &landed).unwrap();
             // Made with the steps before this one in flight.
-            let mut slot = plan.new_slot().unwrap();
+            let mut slot = plan.new_slot(&charges).unwrap();
             let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
             busy_run(&mut sequence);
-            slot.attach(bindings, plan.new_outputs().unwrap()).unwrap().queue(&mut sequence).unwrap();
+            slot.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap().queue(&mut sequence).unwrap();
             busy_run(&mut sequence);
             completions.push(sequence.submit().unwrap());
             steps.push((values, landed));
@@ -226,20 +228,20 @@ fn interleaved_classes_slots_and_places_record_each_shape_once() {
     let n = 8u64;
     let classes = [1u64, 2, 4];
     for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
         let backend = device.backend();
-        let mut template = NativeGraphMetadata::new_template(backend);
-        let input = template.port_with_class_extent(Element::f32(), &[4, n], 0, "M").unwrap();
-        let landing = template.port_with_class_extent(Element::f32(), &[4, n], 0, "M").unwrap();
-        let scaled = template
-            .enqueue::<scale_rows::Entry>(&[], &[("M", 4), ("N", n)], scale_rows::WorkflowArgs { x: input.tensor().into(), factor: seismic::Argument::from(2.0) })
-            .unwrap()
-            .value;
-        template.store(&scaled, &landing).unwrap();
-        let layout = template
-            .seal_template()
-            .unwrap()
-            .certify(&[NativeGraphClassSlice::new().dimension("M", classes)])
-            .unwrap();
+        let layout = NativeGraphMetadata::certify_group(classes.into_iter().map(|m| {
+            let mut draft = device.native_graph_metadata();
+            let input = draft.port(Element::f32(), &[m, n]).unwrap();
+            let landing = draft.port(Element::f32(), &[m, n]).unwrap();
+            let scaled = draft
+                .enqueue::<scale_rows::Entry>(&[], &[("M", m), ("N", n)], scale_rows::WorkflowArgs { x: input.tensor().into(), factor: seismic::Argument::from(2.0) })
+                .unwrap()
+                .value;
+            draft.store(&scaled, &landing).unwrap();
+            draft
+        }))
+        .unwrap();
         let kernel =
             scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1)).unwrap();
         let sealed = classes
@@ -258,7 +260,7 @@ fn interleaved_classes_slots_and_places_record_each_shape_once() {
             .collect::<Vec<_>>();
         let plans = sealed.iter().map(|(plan, ..)| plan.clone()).collect::<Vec<_>>();
         let family = NativeGraphFamily::new(&plans, 1).unwrap();
-        let mut slots = (0..PLACES).map(|_| family.new_slot(&[family.upload_bytes()]).unwrap()).collect::<Vec<_>>();
+        let mut slots = (0..PLACES).map(|_| family.new_slot(&charges, &[family.upload_bytes()]).unwrap()).collect::<Vec<_>>();
         // A run of class `class` on slot `slot`, its rows the input's
         // doubled into the returned tensor.
         let mut runs = Vec::new();
@@ -266,12 +268,12 @@ fn interleaved_classes_slots_and_places_record_each_shape_once() {
             let (plan, input, landing) = &sealed[class];
             let m = classes[class];
             let values = (0..m * n).map(|value| (seed * 100 + value) as f32).collect::<Vec<_>>();
-            let source = Tensor::from_host(&device, Element::f32(), &[m, n], &f32_bytes(&values)).unwrap();
-            let landed = Tensor::zeros(&device, Element::f32(), &[m, n]).unwrap();
+            let source = Tensor::from_host(&charges, Element::f32(), &[m, n], &f32_bytes(&values)).unwrap();
+            let landed = Tensor::zeros(&charges, Element::f32(), &[m, n]).unwrap();
             let mut bindings = plan.bindings();
-            bindings.set(input, &source).unwrap();
-            bindings.set(landing, &landed).unwrap();
-            let outputs = family.new_output_slot().unwrap().activate(plan).unwrap();
+            bindings.set(&charges, input, &source).unwrap();
+            bindings.set(&charges, landing, &landed).unwrap();
+            let outputs = family.new_output_slot(&charges).unwrap().activate(plan).unwrap();
             let mut active = slots[slot].activate(plan).unwrap();
             active.attach(bindings, outputs).unwrap().queue(sequence).unwrap();
             runs.push((values, landed));
@@ -325,19 +327,19 @@ fn a_layouts_classes_making_different_launches_replay_one_graph() {
     const SLOTS: usize = 3;
     let classes = [32u64, 128];
     for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
         let backend = device.backend();
-        let mut template = NativeGraphMetadata::new_template(backend);
-        let input = template.port_with_class_extent(Element::f32(), &[128], 0, "N").unwrap();
-        let sum = template
-            .enqueue::<gated_sum::Entry>(&[], &[("N", 128)], gated_sum::WorkflowArgs { x: input.tensor().into() })
-            .unwrap()
-            .value;
-        template.export(&sum).unwrap();
-        let layout = template
-            .seal_template()
-            .unwrap()
-            .certify(&[NativeGraphClassSlice::new().dimension("N", classes)])
-            .unwrap();
+        let layout = NativeGraphMetadata::certify_group(classes.into_iter().map(|n| {
+            let mut draft = device.native_graph_metadata();
+            let input = draft.port(Element::f32(), &[n]).unwrap();
+            let sum = draft
+                .enqueue::<gated_sum::Entry>(&[], &[("N", n)], gated_sum::WorkflowArgs { x: input.tensor().into() })
+                .unwrap()
+                .value;
+            draft.export(&sum).unwrap();
+            draft
+        }))
+        .unwrap();
         let kernel = gated_sum::native_for_device(&device, &NativeSpecialization::new().with_param("SMALL", 64)).unwrap();
         let sealed = classes
             .iter()
@@ -352,7 +354,7 @@ fn a_layouts_classes_making_different_launches_replay_one_graph() {
         let plans = sealed.iter().map(|(plan, ..)| plan.clone()).collect::<Vec<_>>();
         let family = NativeGraphFamily::new(&plans, 1).unwrap();
         let created = device.graph_replays();
-        let mut slots = (0..SLOTS).map(|_| family.new_slot(&[family.upload_bytes()]).unwrap()).collect::<Vec<_>>();
+        let mut slots = (0..SLOTS).map(|_| family.new_slot(&charges, &[family.upload_bytes()]).unwrap()).collect::<Vec<_>>();
         let created = device.graph_replays().since(created);
         let served = device.graph_replays();
         for round in 0..4u64 {
@@ -360,10 +362,10 @@ fn a_layouts_classes_making_different_launches_replay_one_graph() {
                 let class = (round as usize + at) % classes.len();
                 let (plan, input, sum) = &sealed[class];
                 let values = (0..classes[class]).map(|value| (round * 7 + at as u64 + value) as f32).collect::<Vec<_>>();
-                let source = Tensor::from_host(&device, Element::f32(), &[classes[class]], &f32_bytes(&values)).unwrap();
+                let source = Tensor::from_host(&charges, Element::f32(), &[classes[class]], &f32_bytes(&values)).unwrap();
                 let mut bindings = plan.bindings();
-                bindings.set(input, &source).unwrap();
-                let outputs = family.new_output_slot().unwrap().activate(plan).unwrap();
+                bindings.set(&charges, input, &source).unwrap();
+                let outputs = family.new_output_slot(&charges).unwrap().activate(plan).unwrap();
                 let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
                 let outputs = slot.activate(plan).unwrap().attach(bindings, outputs).unwrap().queue(&mut sequence).unwrap();
                 sequence.submit().unwrap().wait().unwrap();
@@ -383,6 +385,162 @@ fn a_layouts_classes_making_different_launches_replay_one_graph() {
     }
 }
 
+/// A single `NativeGraphFamily` holding both a direct (`seal_launched`) and a
+/// graphed (`seal`) plan of the exact same layout: a `direct -> graphed ->
+/// direct` chain in one sequence, repeated after slot reuse with distinct
+/// payloads and bindings, produces exact results with zero stale bindings,
+/// zero recorded exec/pin cost for the direct runs, and a family census equal
+/// to the actual recorded work.
+#[test]
+fn mixed_same_layout_direct_graphed_direct_chain_reuses_cleanly() {
+    let (m, n) = (4u64, 8u64);
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let backend = device.backend();
+        let layout = NativeGraphMetadata::certify_group([0u8].into_iter().map(|_| {
+            let mut draft = device.native_graph_metadata();
+            let input = draft.port(Element::f32(), &[m, n]).unwrap();
+            let landing = draft.port(Element::f32(), &[m, n]).unwrap();
+            let scaled = draft
+                .enqueue::<scale_rows::Entry>(
+                    &[],
+                    &[("M", m), ("N", n)],
+                    scale_rows::WorkflowArgs {
+                        x: input.tensor().into(),
+                        factor: seismic::Argument::from(2.0),
+                    },
+                )
+                .unwrap()
+                .value;
+            draft.store(&scaled, &landing).unwrap();
+            draft
+        }))
+        .unwrap();
+        let kernel =
+            scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1)).unwrap();
+
+        let make_plan = |factor: f32, launched: bool| {
+            let mut graph = device.native_graph_with_layout(&layout);
+            let input = graph.port(Element::f32(), &[m, n]).unwrap();
+            let landing = graph.port(Element::f32(), &[m, n]).unwrap();
+            let scaled = graph
+                .enqueue(
+                    &kernel,
+                    scale_rows::WorkflowArgs {
+                        x: input.tensor().into(),
+                        factor: seismic::Argument::from(factor),
+                    },
+                )
+                .unwrap()
+                .value;
+            graph.store(&scaled, &landing).unwrap();
+            let plan = if launched {
+                graph.seal_launched().unwrap()
+            } else {
+                graph.seal().unwrap()
+            };
+            (plan, input, landing)
+        };
+
+        let (direct_plan, direct_in, direct_out) = make_plan(2.0, true);
+        let (graphed_plan, graphed_in, graphed_out) = make_plan(3.0, false);
+
+        let family = NativeGraphFamily::with_launches(
+            &[direct_plan.clone(), graphed_plan.clone()],
+            &[
+                vec![graphed_plan.clone()],
+                vec![direct_plan.clone(), graphed_plan.clone(), direct_plan.clone()],
+            ],
+            1,
+            &[vec![(direct_plan.clone(), 2), (graphed_plan.clone(), 1)]],
+        )
+        .unwrap();
+
+        if backend == BackendName::Cuda {
+            let census = family.census();
+            assert_eq!(census.layouts, 1, "{backend:?}: only the graphed layout counts");
+            assert_eq!(census.launches[0].graphs, 1, "{backend:?}: decode launch has 1 graphed run");
+            assert_eq!(
+                census.launches[1].graphs, 1,
+                "{backend:?}: direct -> graphed -> direct launch charges only the 1 graphed run"
+            );
+            assert_eq!(family.graphs().pinned.graphs, 1, "{backend:?}: only the graphed run pins an exec");
+            assert_eq!(family.graphs().held(1).unwrap().graphs, 1, "{backend:?}: direct runs add zero exec cost");
+        }
+
+        let mut slot_a = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let mut slot_b = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let mut slot_c = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let mut out_a = Some(family.new_output_slot(&charges).unwrap());
+        let mut out_b = Some(family.new_output_slot(&charges).unwrap());
+        let mut out_c = Some(family.new_output_slot(&charges).unwrap());
+        family.cap_decode_flights(1).unwrap();
+
+        let before = device.graph_replays();
+        family.record_decode().unwrap();
+        let after_decode = device.graph_replays().since(before);
+
+        let served_before = device.graph_replays();
+        for round in 0..3u64 {
+            let values = (0..m * n)
+                .map(|i| ((round + 1) * 100 + i) as f32)
+                .collect::<Vec<_>>();
+            let src = Tensor::from_host(&charges, Element::f32(), &[m, n], &f32_bytes(&values)).unwrap();
+            let mid1 = Tensor::zeros(&charges, Element::f32(), &[m, n]).unwrap();
+            let mid2 = Tensor::zeros(&charges, Element::f32(), &[m, n]).unwrap();
+            let dst = Tensor::zeros(&charges, Element::f32(), &[m, n]).unwrap();
+
+            let mut b1 = direct_plan.bindings();
+            b1.set(&charges, &direct_in, &src).unwrap();
+            b1.set(&charges, &direct_out, &mid1).unwrap();
+
+            let mut b2 = graphed_plan.bindings();
+            b2.set(&charges, &graphed_in, &mid1).unwrap();
+            b2.set(&charges, &graphed_out, &mid2).unwrap();
+
+            let mut b3 = direct_plan.bindings();
+            b3.set(&charges, &direct_in, &mid2).unwrap();
+            b3.set(&charges, &direct_out, &dst).unwrap();
+
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let oa = slot_a
+                .activate(&direct_plan)
+                .unwrap()
+                .attach(b1, out_a.take().unwrap().activate(&direct_plan).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            let ob = slot_b
+                .activate(&graphed_plan)
+                .unwrap()
+                .attach(b2, out_b.take().unwrap().activate(&graphed_plan).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            let oc = slot_c
+                .activate(&direct_plan)
+                .unwrap()
+                .attach(b3, out_c.take().unwrap().activate(&direct_plan).unwrap())
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            sequence.submit().unwrap().wait().unwrap();
+
+            out_a = Some(oa.recycle().unwrap());
+            out_b = Some(ob.recycle().unwrap());
+            out_c = Some(oc.recycle().unwrap());
+
+            let expected = values.iter().map(|v| 12.0 * v).collect::<Vec<_>>();
+            assert_eq!(read_f32(&dst), expected, "{backend:?}: round {round} direct -> graphed -> direct");
+        }
+        let served = device.graph_replays().since(served_before);
+        if backend == BackendName::Cuda {
+            assert_eq!(after_decode.recorded, 1, "{backend:?}: record_decode recorded exactly the 1 graphed layout");
+            assert_eq!(served.recorded, 0, "{backend:?}: direct runs recorded 0 graphs during replay");
+        }
+    }
+}
+
 /// What a device states its recorded graphs hold
 /// (`seismic::Device::graph_cost`), printed for the recorded machines'
 /// fixtures: pooled driver memory on CUDA, command memory and argument
@@ -396,6 +554,127 @@ fn the_device_states_its_graph_cost() {
             BackendName::Cuda => assert!(matches!(cost, seismic::GraphCost::Pooled { .. }), "{cost:?}"),
             BackendName::Vulkan => assert!(matches!(cost, seismic::GraphCost::Chunked { .. }), "{cost:?}"),
             BackendName::Metal | BackendName::Cpu => assert_eq!(cost, seismic::GraphCost::None),
+        }
+    }
+}
+
+/// Mixing a graphed decode plan (`seal`) and a direct prefill plan
+/// (`seal_launched`) of one layout inside a `NativeGraphFamily` keeps
+/// decode graphed and isolates prefill from the graphed layout's launches
+/// on CUDA, while producing exact results for every run.
+#[test]
+fn family_mixes_graphed_decode_and_launched_prefill_on_one_layout() {
+    let classes = [1u64, 512];
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let backend = device.backend();
+        let layout = NativeGraphMetadata::certify_group(classes.into_iter().map(|n| {
+            let mut draft = device.native_graph_metadata();
+            let input = draft.port(Element::f32(), &[n]).unwrap();
+            let sum = draft
+                .enqueue::<gated_sum::Entry>(&[], &[("N", n)], gated_sum::WorkflowArgs { x: input.tensor().into() })
+                .unwrap()
+                .value;
+            draft.export(&sum).unwrap();
+            draft
+        }))
+        .unwrap();
+        let kernel = gated_sum::native_for_device(&device, &NativeSpecialization::new().with_param("SMALL", 64)).unwrap();
+        let seal_one = |n: u64, direct: bool| {
+            let mut graph = device.native_graph_with_layout(&layout);
+            let input = graph.port(Element::f32(), &[n]).unwrap();
+            let sum = graph.enqueue(&kernel, gated_sum::WorkflowArgs { x: input.tensor().into() }).unwrap().value;
+            graph.export(&sum).unwrap();
+            let plan = if direct { graph.seal_launched().unwrap() } else { graph.seal().unwrap() };
+            (plan, input, sum)
+        };
+        let decode = seal_one(classes[0], false);
+        let prefill = seal_one(classes[1], true);
+        let plans = vec![decode.0.clone(), prefill.0.clone()];
+        let family = NativeGraphFamily::with_launches(
+            &plans,
+            &[vec![decode.0.clone()], vec![prefill.0.clone()]],
+            1,
+            &[],
+        )
+        .unwrap();
+        let mut slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        let before = device.graph_replays();
+        for (entry, n) in [(&prefill, classes[1]), (&decode, classes[0]), (&prefill, classes[1]), (&decode, classes[0])] {
+            let (plan, input, sum) = entry;
+            let values = (0..n).map(|i| (i % 13) as f32).collect::<Vec<_>>();
+            let source = Tensor::from_host(&charges, Element::f32(), &[n], &f32_bytes(&values)).unwrap();
+            let mut bindings = plan.bindings();
+            bindings.set(&charges, input, &source).unwrap();
+            let outputs = family.new_output_slot(&charges).unwrap().activate(plan).unwrap();
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let outputs = slot.activate(plan).unwrap().attach(bindings, outputs).unwrap().queue(&mut sequence).unwrap();
+            sequence.submit().unwrap().wait().unwrap();
+            let expected = values.iter().sum::<f32>();
+            assert_eq!(read_f32(&outputs.exported(sum).unwrap()), [expected], "{backend:?}: N={n}");
+        }
+        let served = device.graph_replays().since(before);
+        if backend == BackendName::Cuda {
+            assert_eq!(family.graphs().pinned.graphs, 1, "decode graph remains pinned");
+            assert_eq!(family.graphs().pinned.launches, 1, "graphed layout is not bloated by direct prefill launch");
+            assert_eq!(family.graphs().union, family.graphs().pinned, "direct prefill adds zero graph budget");
+            assert_eq!(served.recorded, 1, "only decode records one CUDA graph across alternating runs");
+        }
+    }
+}
+
+/// A graph with a Seismic-owned upload input (`input_for` -> `Region::Upload`)
+/// mirrors pinned host storage into VRAM on discrete CUDA via a leading
+/// `cuGraphAddMemcpyNode` (`DirectGraphBuilder::upload`). Both the family's
+/// graph census (`family.graphs()`) and the recorded `DirectGraph` census must
+/// account for that node so `GraphReplays::fit_with` never panics over budget,
+/// and replays must observe updated host payloads bit for bit.
+#[test]
+fn mirrored_upload_graph_census_fits_family_budget_and_replays_exact_bytes() {
+    let (m, n) = (2u64, 8u64);
+    for device in seismic_native_tests::every_device() {
+        let charges = seismic::Charges::tally(&device);
+        let backend = device.backend();
+        let kernel =
+            scale_rows::native_for_device(&device, &NativeSpecialization::new().with_param("ROWS", 1))
+                .unwrap();
+        let mut graph = device.native_graph();
+        let input = graph.input_for(&kernel, "x", &[("M", m), ("N", n)]).unwrap();
+        let out = graph
+            .enqueue(
+                &kernel,
+                scale_rows::WorkflowArgs {
+                    x: input.tensor().into(),
+                    factor: seismic::Argument::from(2.0),
+                },
+            )
+            .unwrap()
+            .value;
+        graph.export(&out).unwrap();
+        let plan = graph.seal().unwrap();
+        let family = NativeGraphFamily::new(&[plan.clone()], 1).unwrap();
+        if backend == BackendName::Cuda {
+            let expected_launches = 1 + u64::from(family.mirrors_upload());
+            assert_eq!(family.graphs().pinned.graphs, 1);
+            assert_eq!(family.graphs().pinned.launches, expected_launches);
+        }
+        let mut slot = family.new_slot(&charges, &[family.upload_bytes()]).unwrap();
+        for round in 0..3u64 {
+            let values = (0..m * n)
+                .map(|idx| (round * 100 + idx) as f32)
+                .collect::<Vec<_>>();
+            let mut active = slot.activate(&plan).unwrap();
+            active.write_input(&input, &f32_bytes(&values)).unwrap();
+            let mut sequence = device.native_sequence(seismic::NativeQueue::Compute);
+            let outputs = family.new_output_slot(&charges).unwrap().activate(&plan).unwrap();
+            let outputs = active
+                .attach(plan.bindings(), outputs)
+                .unwrap()
+                .queue(&mut sequence)
+                .unwrap();
+            sequence.submit().unwrap().wait().unwrap();
+            let expected = values.iter().map(|v| 2.0 * v).collect::<Vec<_>>();
+            assert_eq!(read_f32(&outputs.exported(&out).unwrap()), expected, "{backend:?}: round {round}");
         }
     }
 }

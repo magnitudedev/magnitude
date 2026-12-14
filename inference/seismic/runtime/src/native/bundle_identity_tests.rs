@@ -12,7 +12,7 @@
 //! scan rendered them, in one pass.
 
 use super::abi::{
-    constant_macros, native_macro, render_source, vulkan::VulkanFeatures, CudaFeatures, Dialect,
+    constant_function_macro, constant_macros, native_macro, render_source, vulkan::VulkanFeatures, CudaFeatures, Dialect,
     MetalFeatures,
 };
 use seismic_lang::bundle::{decode_checked_bundle, encode_checked_bundle};
@@ -25,15 +25,20 @@ use seismic_lang::registry::{self, BackendName, Layout};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const VULKAN: VulkanFeatures = VulkanFeatures {
-    subgroup_lanes: 32,
-    float16: true,
-    matrix: true,
-    wide_accumulators: true,
-    mixed_dot: true,
-    f32_atomic_add: true,
-    shared_int64_atomics: false,
-};
+fn vulkan_features() -> VulkanFeatures {
+    VulkanFeatures {
+        subgroup_lanes: 32,
+        float16: true,
+        matrix: true,
+        matrix_hardware: true,
+        wide_accumulators: true,
+        mixed_dot: true,
+        f32_atomic_add: true,
+        shared_int64_atomics: false,
+        maximal_reconvergence: false,
+        device: seismic_lang::device::UniversalGpuProperties::floor(BackendName::Vulkan),
+    }
+}
 
 /// At most this many element bindings per entry.
 const BINDINGS_PER_ENTRY: usize = 24;
@@ -87,15 +92,26 @@ fn bindings(
     }
 }
 
+/// The declaration's default specialization at `statics`, or its first
+/// admissible configuration when a parameter's default reads the device.
+fn base_specialization(
+    native: &NativeImplementation,
+    statics: &NativeSpecialization,
+) -> Result<NativeSpecialization, seismic_lang::checked::NativeSpecializationError> {
+    native
+        .at_device(&seismic_lang::device::BackendFloor(native.backend))
+        .default_specialization(statics)
+}
+
 /// A deterministic admissible specialization of `native`.
 fn specialization(native: &NativeImplementation) -> NativeSpecialization {
-    native
-        .device_independent()
-        .unwrap()
-        .default_specialization(&statics(native).unwrap_or_else(|| {
+    base_specialization(
+        native,
+        &statics(native).unwrap_or_else(|| {
             panic!("no admissible specialization of `{}` found", native.source_path)
-        }))
-        .expect("the statics admit the default")
+        }),
+    )
+    .expect("the statics admit the specialization")
 }
 
 /// Deterministic static values at which `native` has an admissible default,
@@ -131,7 +147,7 @@ fn statics(native: &NativeImplementation) -> Option<NativeSpecialization> {
                 .wrapping_add(1442695040888963407);
             statics = statics.with_static(name.as_str(), admitted[(state >> 33) as usize % admitted.len()]);
         }
-        if native.device_independent().unwrap().default_specialization(&statics).is_ok() {
+        if base_specialization(native, &statics).is_ok() {
             return Some(statics);
         }
     }
@@ -150,7 +166,7 @@ const VALUES: [u64; 15] = [
 #[ignore]
 fn decoded_kernel_bundle_forms_identical_native_sources() {
     let kernels = super::engine_kernels();
-    let checked = seismic_lang::source::load(&[kernels], seismic_std::sources())
+    let checked = seismic_native_library::load(&[kernels], seismic_std::sources())
         .expect("the engine kernel library checks")
         .module;
     // Held for the process, as a build embeds a bundle.
@@ -160,10 +176,10 @@ fn decoded_kernel_bundle_forms_identical_native_sources() {
     let dialects = [
         (
             BackendName::Metal,
-            Dialect::Metal(MetalFeatures { tensor_ops: true }),
+            Dialect::Metal(MetalFeatures::unopened(true)),
         ),
-        (BackendName::Cuda, Dialect::Cuda(CudaFeatures::UNOPENED)),
-        (BackendName::Vulkan, Dialect::Vulkan(VULKAN)),
+        (BackendName::Cuda, Dialect::Cuda(CudaFeatures::unopened())),
+        (BackendName::Vulkan, Dialect::Vulkan(vulkan_features())),
     ];
     let mut compared = 0;
     let mut native_entries = 0;
@@ -264,13 +280,20 @@ fn decoded_kernel_bundle_forms_identical_native_sources() {
 }
 
 /// The constant block as rendered before it was rendered in one pass: each
-/// module constant the asset names as a whole identifier, found by a scan of
-/// the asset for each constant. The oracle [`constant_macros`] must equal.
+/// module constant, then constant function, the asset names as a whole
+/// identifier, found by a scan of the asset for each. The oracle
+/// [`constant_macros`] must equal.
 fn reference_constant_macros(prefix: &mut String, asset: NativeAsset<'_>) {
     for (name, value) in asset.constants {
         let symbol = format!("SEISMIC_CONST_{}", native_macro(name));
         if reference_names_symbol(asset.text, &symbol) {
             prefix.push_str(&format!("#define {symbol} {value}\n"));
+        }
+    }
+    for function in asset.functions {
+        let symbol = format!("SEISMIC_CONST_{}", native_macro(function.name()));
+        if reference_names_symbol(asset.text, &symbol) {
+            prefix.push_str(&constant_function_macro(&symbol, function));
         }
     }
 }
@@ -302,16 +325,16 @@ const RENDERED_ENTRIES: usize = 4;
 #[ignore]
 fn kernel_sources_render_their_named_constants_in_one_pass() {
     let kernels = super::engine_kernels();
-    let checked = seismic_lang::source::load(&[kernels], seismic_std::sources())
+    let checked = seismic_native_library::load(&[kernels], seismic_std::sources())
         .expect("the engine kernel library checks")
         .module;
     let dialects = [
         (
             BackendName::Metal,
-            Dialect::Metal(MetalFeatures { tensor_ops: true }),
+            Dialect::Metal(MetalFeatures::unopened(true)),
         ),
-        (BackendName::Cuda, Dialect::Cuda(CudaFeatures::UNOPENED)),
-        (BackendName::Vulkan, Dialect::Vulkan(VULKAN)),
+        (BackendName::Cuda, Dialect::Cuda(CudaFeatures::unopened())),
+        (BackendName::Vulkan, Dialect::Vulkan(vulkan_features())),
     ];
     // The constant block of every asset, either way, and what each took.
     let mut blocks = BTreeMap::new();
@@ -387,6 +410,7 @@ fn kernel_sources_render_their_named_constants_in_one_pass() {
             };
             let mut configurations = Vec::new();
             native
+                .at_device(&seismic_lang::device::BackendFloor(*backend))
                 .walk_admissible(&statics, |specialization| {
                     if let Ok(prepared) = native.prepared(specialization.clone()) {
                         configurations.push(prepared);

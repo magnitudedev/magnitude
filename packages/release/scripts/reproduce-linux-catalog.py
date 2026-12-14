@@ -74,21 +74,22 @@ def main():
                 response = docker("exec", name, "curl", "-fsS", "http://127.0.0.1:8080/api/v1/model-assessments", check=False)
                 if response.returncode == 0:
                     snapshot = json.loads(response.stdout)
-                    state = snapshot["state"]
-                    summary = {"revision": snapshot["revision"], "phase": state["_tag"]}
-                    if state["_tag"] == "Failed":
-                        summary["failure"] = state["failure"]
+                    measurement = snapshot["measurement"]
+                    models = snapshot["models"]
+                    summary = {
+                        "revision": snapshot["revision"],
+                        "measurement": measurement["_tag"],
+                        "models": {"phase": models["_tag"], "count": len(models.get("entries", []))},
+                    }
+                    if measurement["_tag"] == "Failed":
+                        summary["failure"] = measurement["failure"]
                         outcome = "failed"
-                    elif state["_tag"] == "Ready":
-                        for domain in ("catalog", "discovered"):
-                            value = state[domain]
-                            summary[domain] = {"phase": value["_tag"], "count": len(value.get("entries", []))}
-                            if value["_tag"] == "Failed":
-                                summary[domain]["failure"] = value["failure"]
-                                outcome = "failed"
-                        if all(state[domain]["_tag"] == "Available" and all(
-                            entry["state"]["_tag"] != "Assessing" for entry in state[domain]["entries"]
-                        ) for domain in ("catalog", "discovered")) and state["catalog"]["entries"]:
+                    elif models["_tag"] == "Failed":
+                        summary["models"]["failure"] = models["failure"]
+                        outcome = "failed"
+                    elif models["_tag"] == "Available":
+                        entries = models.get("entries", [])
+                        if entries and all(entry["state"]["_tag"] != "Assessing" for entry in entries):
                             outcome = "complete"
                     if summary != last:
                         timeline.write(json.dumps({"observedAt": time.time(), **summary}) + "\n")

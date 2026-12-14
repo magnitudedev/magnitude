@@ -172,16 +172,14 @@ impl TuningTrace {
             TracedWork::Search => Writer::Calling(sink),
             TracedWork::Load => {
                 let (lines, taken) = std::sync::mpsc::channel();
-                let thread = std::thread::Builder::new()
-                    .name("tuning-trace".into())
-                    .spawn(move || {
-                        let mut sink = sink;
-                        for line in taken {
-                            sink.take(line);
-                        }
-                        sink
-                    })
-                    .map_err(|error| format!("tuning trace {}: {error}", path.display()))?;
+                let thread = seismic::threads::spawn("tuning-trace", move || {
+                    let mut sink = sink;
+                    for line in taken {
+                        sink.take(line);
+                    }
+                    sink
+                })
+                .map_err(|error| format!("tuning trace {}: {error}", path.display()))?;
                 Writer::Own(lines, thread)
             }
         };
@@ -201,8 +199,8 @@ impl TuningTrace {
             },
             "budget_seconds": settings.budget.as_secs_f64(),
             "fresh": settings.fresh,
-            "alpha": profile.alpha(),
-            "admission": "rounding_steps",
+            "margin_bits": profile.margin_bits(),
+            "admission": "fidelity_margin",
             "governing_step": seismic::GOVERNING_STEP,
             "comparison_version": seismic::COMPARISON_VERSION,
             // A probed property not yet measured is null.
@@ -220,7 +218,7 @@ impl TuningTrace {
                 "total_ms": total,
             }),
             // Ephemeral UI activity; completed pieces remain the trace's evidence.
-            TuningEvent::WorkStarted { .. } => return,
+            TuningEvent::Compiling { .. } | TuningEvent::WorkStarted { .. } => return,
             // A survey's progress; its record is the survey's evidence.
             TuningEvent::Surveyed { .. } => return,
             TuningEvent::Started {
@@ -351,9 +349,10 @@ impl TuningTrace {
                     "host_margin_bytes": budget.memory.host_margin_bytes,
                     "host_admission": host_admission(&budget.memory),
                     "compile_host_bytes": budget.memory.compile_host_bytes,
-                    "host_added_by_unit": budget.memory.host_added_by_unit.iter().map(|(unit, bytes)| json!({
-                        "unit": unit,
-                        "bytes": bytes,
+                    "host_added_by_unit": budget.memory.host_added_by_unit.iter().map(|added| json!({
+                        "unit": added.unit,
+                        "resident": added.resident,
+                        "bytes": added.bytes,
                     })).collect::<Vec<_>>(),
                     "began_bytes": budget.memory.began_bytes,
                     "mandatory_bytes": budget.memory.mandatory_bytes,
@@ -828,6 +827,10 @@ mod tests {
         impl seismic::device::cpu::Queries for Cores {
             fn worker_cores(&self) -> Option<u64> {
                 Some(8)
+            }
+
+            fn bf16_tiles(&self) -> Option<bool> {
+                Some(false)
             }
         }
         let device = seismic::device::DeviceProperties::Cpu(seismic::device::cpu::describe(&Cores, &Default::default()).unwrap());

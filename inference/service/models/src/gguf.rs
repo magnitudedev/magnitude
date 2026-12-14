@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 const MAGIC: [u8; 4] = *b"GGUF";
 const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u32> = 2..=3;
@@ -18,7 +19,46 @@ const SUPPORTED_VERSIONS: std::ops::RangeInclusive<u32> = 2..=3;
 /// The version of the rules that derive an inspection's facts and labels from a header. Every
 /// cache of something they derive carries it in its key, so changing it re-derives all of them;
 /// bump it with any change to what an inspection reports.
-pub const RULES: &str = "gguf-rules-v1";
+pub const RULES: &str = "gguf-rules-v4";
+
+/// Body-matrix byte counts (`blk.<n>.*` with rank > 1) and declared `general.file_type`
+/// from one GGUF header, so single-file and multi-shard models evaluate quantization through
+/// one rule ([`quantization_for_shards`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BodyWeights {
+    /// Raw `general.file_type` value when declared and recognized.
+    #[serde(default)]
+    pub declared_file_type: Option<u64>,
+    /// Total stored bytes of decoder body matrices, keyed by `ggml_type` id.
+    #[serde(default)]
+    pub bytes_by_type: std::collections::BTreeMap<u32, u64>,
+    /// Unknown `ggml_type` ids seen in this file's tensor directory.
+    #[serde(default)]
+    pub unknown_types: Vec<u32>,
+}
+
+impl BodyWeights {
+    fn of(directory: &Directory, unknown_types: &[u32], declared_file_type: Option<u64>) -> Self {
+        // Weights are matrices inside decoder blocks (`blk.<n>.*`); norms and biases are 1D
+        // vectors kept in full precision, and top-level lookup tables (`token_embd.weight`,
+        // `output.weight`, `per_layer_token_embd.weight`, ...) are stored apart from the body,
+        // often at a higher precision, and can outweigh a model's decoder body.
+        let mut bytes_by_type = std::collections::BTreeMap::<u32, u64>::new();
+        for tensor in directory
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.shape.len() > 1 && block_index(&tensor.name).is_some())
+        {
+            let entry = bytes_by_type.entry(tensor.encoding as u32).or_insert(0);
+            *entry = entry.saturating_add(tensor.nbytes);
+        }
+        Self {
+            declared_file_type,
+            bytes_by_type,
+            unknown_types: unknown_types.to_vec(),
+        }
+    }
+}
 
 /// Header facts of one GGUF file. `header_digest` is the lowercase hex SHA-256 of the first
 /// `header_bytes` bytes, which identifies the file's content without reading tensor data.
@@ -50,6 +90,8 @@ pub struct GgufInspection {
     pub license: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub body_weights: BodyWeights,
 }
 
 /// What a GGUF file is, read from its header rather than its name. Which architectures are
@@ -98,6 +140,15 @@ impl GgufTensors {
                 .and_then(|architecture| directory.value(&format!("{architecture}.{key}")))
                 .and_then(Value::unsigned)
         };
+        let split = directory
+            .value("split.count")
+            .and_then(Value::unsigned)
+            .is_some_and(|count| count > 1);
+        if split && directory.tensors.is_empty() {
+            return Self::Model {
+                embedded_mtp: unsigned("nextn_predict_layers").is_some_and(|layers| layers > 0),
+            };
+        }
         if let (Some(blocks), Some(layers @ 1..)) =
             (unsigned("block_count"), unsigned("nextn_predict_layers"))
         {
@@ -160,11 +211,11 @@ impl GgufInspection {
     }
 }
 
-/// A header's `general.tags`.
-#[must_use]
-pub fn header_tags(directory: &Directory) -> Vec<String> {
-    match directory.value("general.tags") {
+/// A header's `general.tags`; an error when the array's payload can't be read or decoded.
+pub fn header_tags(directory: &Directory) -> Result<Vec<String>, magnitude_artifacts::Error> {
+    Ok(match directory.value("general.tags") {
         Some(Value::Array(values)) => values
+            .elements()?
             .iter()
             .filter_map(|value| match value {
                 Element::String(tag) => Some(tag.to_owned()),
@@ -172,7 +223,7 @@ pub fn header_tags(directory: &Directory) -> Vec<String> {
             })
             .collect(),
         _ => Vec::new(),
-    }
+    })
 }
 
 /// One `general.base_model.N.*` lineage entry.
@@ -234,7 +285,8 @@ impl LocalGguf {
 /// directory they hold.
 pub struct LocalGgufRead {
     pub gguf: LocalGguf,
-    pub header: Vec<u8>,
+    /// Shared with the metadata arrays of `directory`.
+    pub header: Arc<Vec<u8>>,
     pub directory: Directory,
 }
 
@@ -253,10 +305,8 @@ pub fn read_local(path: &Path) -> Result<LocalGgufRead, GgufError> {
 fn read_counted(file: &mut Counted) -> Result<LocalGgufRead, GgufError> {
     let length = file.file.metadata()?.len();
     let mut header = magnitude_artifacts::gguf::HeaderBytes::new();
-    let read = header
-        .read(file)
-        .map(|walked| (walked.data_offset, walked.directory()));
-    let (data_offset, parsed) = match read {
+    let read = header.read(file).map(|walked| walked.data_offset);
+    let data_offset = match read {
         Ok(read) => read,
         Err(magnitude_artifacts::Error::Truncated { .. }) => {
             return Err(GgufError::Io(io::Error::new(
@@ -289,7 +339,18 @@ fn read_counted(file: &mut Counted) -> Result<LocalGgufRead, GgufError> {
             )));
         }
     }
-    let (directory, unknown_types) = known_tensors_and_unknown_types(parsed)
+    // Sampled before the bytes read past the header are dropped, so no byte is read twice.
+    let content_sample = content_sample_digest(
+        &mut Prefixed {
+            prefix: header.bytes(),
+            file,
+            position: 0,
+        },
+        header_bytes,
+        length,
+    )?;
+    let header = header.into_shared(header_end).map_err(GgufError::Header)?;
+    let (directory, unknown_types) = known_tensors_and_unknown_types(header.directory())
         .and_then(|(directory, unknown)| {
             directory.require_execution_byte_order().map(|()| (directory, unknown))
         })
@@ -300,25 +361,15 @@ fn read_counted(file: &mut Counted) -> Result<LocalGgufRead, GgufError> {
             "GGUF file is truncated: it has {length} bytes of the {declared} its header declares"
         )
     });
-    let header_digest = format!("{:x}", Sha256::digest(&header.bytes()[..header_end]));
+    let header_digest = format!("{:x}", Sha256::digest(header.bytes().as_slice()));
     let mut inspection = interpret(&directory, &unknown_types, header_digest, header_bytes)?;
-    inspection.content_sample = Some(content_sample_digest(
-        &mut Prefixed {
-            prefix: header.bytes(),
-            file,
-            position: 0,
-        },
-        header_bytes,
-        length,
-    )?);
-    let mut bytes = header.into_bytes();
-    bytes.truncate(header_end);
+    inspection.content_sample = Some(content_sample);
     Ok(LocalGgufRead {
         gguf: LocalGguf {
             inspection,
             truncated,
         },
-        header: bytes,
+        header: Arc::clone(header.bytes()),
         directory,
     })
 }
@@ -625,6 +676,30 @@ fn is_nextn_tensor(name: &str) -> bool {
         })
 }
 
+const MAX_BASE_MODELS: u64 = 64;
+
+/// The `general.base_model.N.*` lineage a header declares: each entry naming a model or its
+/// repository.
+#[must_use]
+pub fn base_models(directory: &Directory) -> Vec<GgufBaseModel> {
+    let base_model_count = u64_value(directory, "general.base_model.count")
+        .unwrap_or(0)
+        .min(MAX_BASE_MODELS);
+    (0..base_model_count)
+        .map(|index| {
+            let field = |field: &str| {
+                string_value(directory, &format!("general.base_model.{index}.{field}"))
+            };
+            GgufBaseModel {
+                name: field("name"),
+                organization: field("organization"),
+                repo_url: field("repo_url"),
+            }
+        })
+        .filter(|base| base.name.is_some() || base.repo_url.is_some())
+        .collect()
+}
+
 /// `unknown_types` are the type ids of the header's tensors that `directory` leaves out (see
 /// [`known_tensors_and_unknown_types`]).
 pub(crate) fn interpret(
@@ -643,27 +718,20 @@ pub(crate) fn interpret(
     // shared experts, and output tensors remain active. Publish no active count unless GGUF grows
     // an authoritative aggregate field.
     let active_parameter_count = u64_value(directory, "general.active_parameter_count");
-    let base_model_count = u32_value(directory, "general.base_model.count").unwrap_or(0);
-    let base_models = (0..base_model_count)
-        .map(|index| {
-            let field = |field: &str| {
-                string_value(directory, &format!("general.base_model.{index}.{field}"))
-            };
-            GgufBaseModel {
-                name: field("name"),
-                organization: field("organization"),
-                repo_url: field("repo_url"),
-            }
-        })
-        .filter(|base| base.name.is_some() || base.repo_url.is_some())
-        .collect();
+    let base_models = base_models(directory);
     // `general.*` describes the file and never decides: a file type this service doesn't know
     // (a quantization newer than it) is no declared quantization, and the label comes from the name.
-    let declared = directory
+    let declared_raw = directory
         .value("general.file_type")
         .and_then(Value::unsigned)
-        .and_then(|raw| FileType::from_raw(raw).ok());
-    let quantization = Quantization::of(directory, unknown_types, declared);
+        .filter(|&raw| FileType::from_raw(raw).is_ok());
+    let declared = declared_raw.and_then(|raw| FileType::from_raw(raw).ok());
+    let body_weights = BodyWeights::of(directory, unknown_types, declared_raw);
+    let quantization = Quantization::from_body(
+        declared,
+        &body_weights.unknown_types,
+        &body_weights.bytes_by_type,
+    );
     let tensor_storage_bytes = directory.tensors.iter().try_fold(0_u64, |total, tensor| {
         total.checked_add(tensor.nbytes).ok_or_else(|| {
             GgufError::Header(magnitude_artifacts::Error::Invalid(
@@ -735,7 +803,8 @@ pub(crate) fn interpret(
         content_sample: None,
         fingerprint_material,
         tensors,
-        tags: header_tags(directory),
+        tags: header_tags(directory).map_err(GgufError::Header)?,
+        body_weights,
     })
 }
 
@@ -789,11 +858,12 @@ enum FileTypeKind {
     MostlyF8E4M3,
 }
 
-/// What a file's weights are stored as: its declared `general.file_type`, unless its tensors
-/// contradict it, as a file declaring a type none of its tensors is stored in does (a writer's
-/// slip: an MXFP4 file declaring `Q2_0`); then the type most of its weight bytes are stored in. A
-/// split set's shard holds only part of the set and a guessed type declares nothing, so those
-/// stand as declared.
+/// What a file's weights are stored as: its declared `general.file_type`, unless its body
+/// matrices contradict it, as a file declaring a type none of its tensors is stored in does (a
+/// writer's slip: an MXFP4 file declaring `Q2_0`) or a dynamic quantization declaring one type
+/// across every file; then the type most of its body weight bytes are stored in. A guessed type
+/// declares nothing, and a shard without body matrices has none to weigh, so those stand as
+/// declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quantization {
     Declared(FileType),
@@ -801,41 +871,36 @@ enum Quantization {
 }
 
 impl Quantization {
-    fn of(directory: &Directory, unknown_types: &[u32], declared: Option<FileType>) -> Option<Self> {
-        let split = directory
-            .value("split.count")
-            .and_then(Value::unsigned)
-            .is_some_and(|count| count > 1);
-        let Some(file_type) = declared.filter(|file_type| !file_type.guessed && !split) else {
+    fn from_body(
+        declared: Option<FileType>,
+        unknown_types: &[u32],
+        bytes_by_type: &std::collections::BTreeMap<u32, u64>,
+    ) -> Option<Self> {
+        let Some(file_type) = declared.filter(|file_type| !file_type.guessed) else {
             return declared.map(Self::Declared);
         };
         let declared_type = file_type.kind.weight_type();
-        if unknown_types.contains(&declared_type)
-            || directory
-                .tensors
-                .iter()
-                .any(|tensor| tensor.encoding as u32 == declared_type)
-        {
+        if unknown_types.contains(&declared_type) {
             return Some(Self::Declared(file_type));
         }
-        // Weights are matrices; norms and biases are vectors kept in full precision. The token
-        // embedding and output head are stored apart from the body, often at a higher precision,
-        // and with a large vocabulary can outweigh it.
-        let body = |name: &str| !matches!(name, "token_embd.weight" | "output.weight");
-        let mut bytes = std::collections::BTreeMap::<u32, (Encoding, u64)>::new();
-        for tensor in directory
-            .tensors
-            .iter()
-            .filter(|tensor| tensor.shape.len() > 1 && body(&tensor.name))
-        {
-            let entry = bytes
-                .entry(tensor.encoding as u32)
-                .or_insert((tensor.encoding, 0));
-            entry.1 = entry.1.saturating_add(tensor.nbytes);
+        // The declared type names the file while it holds a good share of the body: llama.cpp's
+        // mixes keep some layers a step higher (a Q3_K_M's in Q4_K), but writers of other mixed
+        // quantizations (Unsloth's dynamic ones) declare one type for every file, which a few of
+        // its tensors use whatever the file mostly is. Otherwise the body's main type names it.
+        let total = bytes_by_type
+            .values()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+        let declared_bytes = bytes_by_type.get(&declared_type).copied().unwrap_or(0);
+        if declared_bytes.saturating_mul(3) >= total {
+            return Some(Self::Declared(file_type));
         }
         Some(
-            bytes
-                .into_values()
+            bytes_by_type
+                .iter()
+                .filter_map(|(&type_id, &bytes)| {
+                    Encoding::from_id(type_id).map(|encoding| (encoding, bytes))
+                })
                 .max_by_key(|(_, bytes)| *bytes)
                 .map_or(Self::Declared(file_type), |(encoding, _)| {
                     Self::Weights(encoding)
@@ -1078,6 +1143,38 @@ impl FileTypeKind {
             }
         }
     }
+}
+
+/// Evaluates a single-file or multi-shard GGUF's `(quantization, quantization_name)` across the
+/// summed decoder-body weight bytes of every weight shard, using the first declared
+/// `general.file_type` (normally shard 1's).
+#[must_use]
+pub fn quantization_for_shards<'a>(
+    shards: impl IntoIterator<Item = &'a GgufInspection>,
+) -> (Option<String>, Option<String>) {
+    let mut declared_raw = None;
+    let mut bytes_by_type = std::collections::BTreeMap::<u32, u64>::new();
+    let mut unknown_types = Vec::new();
+    for shard in shards {
+        if declared_raw.is_none() {
+            declared_raw = shard.body_weights.declared_file_type;
+        }
+        for (&type_id, &bytes) in &shard.body_weights.bytes_by_type {
+            let entry = bytes_by_type.entry(type_id).or_insert(0);
+            *entry = entry.saturating_add(bytes);
+        }
+        for &unknown in &shard.body_weights.unknown_types {
+            if !unknown_types.contains(&unknown) {
+                unknown_types.push(unknown);
+            }
+        }
+    }
+    let declared = declared_raw.and_then(|raw| FileType::from_raw(raw).ok());
+    let quantization = Quantization::from_body(declared, &unknown_types, &bytes_by_type);
+    (
+        quantization.map(Quantization::name),
+        quantization.map(|quantization| quantization.bit_width().to_owned()),
+    )
 }
 
 /// The conventional short label of a header's quantization (`general.file_type` as
@@ -1580,9 +1677,53 @@ mod tests {
             quantization_of(41, false, &[("blk.0.ffn_up.weight", &[256, 64], 42, 4096)]),
             pair("Q2_0", "2-bit")
         );
-        // A split set's shard holds part of the set: its declared type stands.
+        // A split set's shard holding no body matrices keeps its declared type.
         assert_eq!(
             quantization_of(15, true, &[("output.weight", &[256, 256], 14, 256 * 210)]),
+            pair("Q4_K - Medium", "4-bit")
+        );
+        // A metadata-only split shard (0 tensors) also keeps its declared type.
+        let metadata_only = header_with_tensors(
+            |entries| {
+                push_string_entry(entries, "general.architecture", "glm5-next");
+                push_u32_entry(entries, "general.file_type", 7);
+                push_u32_entry(entries, "split.count", 4);
+                3
+            },
+            &[],
+        );
+        let metadata_only = inspect_bytes(&metadata_only).unwrap();
+        assert_eq!(
+            (metadata_only.quantization, metadata_only.quantization_name),
+            pair("Q8_0", "8-bit")
+        );
+        // A multi-shard Unsloth dynamic quant (UD-IQ3_XXS) declaring Q8_0 (file_type = 7) whose
+        // first shard holds body weights mostly in IQ3_XXS (type 18) reports IQ3_XXS / 3-bit.
+        let ud_iq3_xxs_split = quantization_of(
+            7,
+            true,
+            &[
+                ("token_embd.weight", &[256, 4096], 8, 256 * 4096 / 32 * 34),
+                ("blk.0.attn_q.weight", &[256, 64], 8, 256 * 64 / 32 * 34),
+                ("blk.3.ffn_gate_exps.weight", &[256, 4096], 18, 4096 * 98),
+                ("blk.3.ffn_down_exps.weight", &[256, 4096], 18, 4096 * 98),
+            ],
+        );
+        assert_eq!(ud_iq3_xxs_split, pair("IQ3_XXS", "3-bit"));
+        assert_eq!(
+            quantization_label(ud_iq3_xxs_split.0.as_deref().unwrap()),
+            Some("IQ3_XXS")
+        );
+        // A multi-shard standard quant whose shard 1 body matches its declared type keeps it.
+        assert_eq!(
+            quantization_of(
+                15,
+                true,
+                &[
+                    ("blk.0.ffn_up.weight", &[256, 64], 12, 64 * 144),
+                    ("blk.0.attn_v.weight", &[256, 64], 14, 64 * 210),
+                ],
+            ),
             pair("Q4_K - Medium", "4-bit")
         );
     }
@@ -1619,6 +1760,89 @@ mod tests {
                 ],
             ),
             (Some("MXFP4".to_owned()), Some("4-bit".to_owned()))
+        );
+    }
+
+    #[test]
+    fn per_layer_token_embd_is_excluded_from_body_quantization() {
+        // SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF shard 1 declares
+        // file_type = 26 (IQ3_S), stores ~60% of shard 1 in IQ4_NL per_layer_token_embd.weight,
+        // and stores decoder blocks in IQ3_S (ggml type 21). The PLE table must not outweigh
+        // the decoder body and flip the label to IQ4_NL.
+        let iq3_s = quantization_of(
+            26,
+            true,
+            &[
+                ("token_embd.weight", &[256, 4096], 20, 256 * 4096 / 32 * 18),
+                (
+                    "per_layer_token_embd.weight",
+                    &[256, 65_536],
+                    20,
+                    256 * 65_536 / 32 * 18,
+                ),
+                ("blk.0.ffn_gate_exps.weight", &[256, 4096], 21, 4096 * 110),
+                ("blk.0.ffn_down_exps.weight", &[256, 4096], 21, 4096 * 110),
+            ],
+        );
+        assert_eq!(
+            iq3_s,
+            (Some("IQ3_S - 3.4375 bpw".to_owned()), Some("3-bit".to_owned()))
+        );
+        assert_eq!(quantization_label(iq3_s.0.as_deref().unwrap()), Some("IQ3_S"));
+    }
+
+    #[test]
+    fn metadata_only_split_first_shard_with_nextn_predict_layers_is_model_not_drafter() {
+        let mut split_shard_1 = Vec::new();
+        split_shard_1.extend_from_slice(b"GGUF");
+        split_shard_1.extend_from_slice(&3_u32.to_le_bytes());
+        split_shard_1.extend_from_slice(&0_u64.to_le_bytes()); // 0 tensors
+        split_shard_1.extend_from_slice(&5_u64.to_le_bytes()); // 5 kv
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let write_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            write_str(buf, k);
+            buf.extend_from_slice(&8_u32.to_le_bytes());
+            write_str(buf, v);
+        };
+        let write_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            write_str(buf, k);
+            buf.extend_from_slice(&4_u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        write_kv_str(&mut split_shard_1, "general.architecture", "glm5-next");
+        write_kv_u32(&mut split_shard_1, "glm5-next.block_count", 46);
+        write_kv_u32(&mut split_shard_1, "glm5-next.nextn_predict_layers", 1);
+        write_kv_u32(&mut split_shard_1, "split.no", 0);
+        write_kv_u32(&mut split_shard_1, "split.count", 4);
+        let directory = magnitude_artifacts::gguf::read_header(split_shard_1).unwrap();
+        assert_eq!(
+            GgufTensors::of(&directory, Some("glm5-next")),
+            GgufTensors::Model { embedded_mtp: true }
+        );
+    }
+
+    #[test]
+    fn base_models_bounds_unbounded_header_count() {
+        let bytes = crate::test_gguf::gguf_bytes(
+            &[
+                ("general.architecture", crate::test_gguf::Meta::Str("llama")),
+                ("general.base_model.count", crate::test_gguf::Meta::U32(u32::MAX)),
+                (
+                    "general.base_model.0.repo_url",
+                    crate::test_gguf::Meta::Str("https://huggingface.co/meta-llama/Llama-3.1-8B"),
+                ),
+            ],
+            &[],
+        );
+        let directory = magnitude_artifacts::gguf::read_header(bytes).unwrap();
+        let bases = base_models(&directory);
+        assert_eq!(bases.len(), 1);
+        assert_eq!(
+            bases[0].repo_url.as_deref(),
+            Some("https://huggingface.co/meta-llama/Llama-3.1-8B")
         );
     }
 }

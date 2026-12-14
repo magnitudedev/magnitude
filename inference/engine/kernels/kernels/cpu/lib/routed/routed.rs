@@ -1,12 +1,13 @@
 // Shared pieces of the routed (mixture-of-experts) CPU entries, built on the
-// projection library: expert row offsets in expert-stacked weights, the
+// projection library: the record an expert's weights are read from, the
 // paired gate/up expansion with the routed SiLU . mul epilogue, the live-row
 // count of a grouped block and the router's top-K selection (`ranked`). The
 // counterpart of `metal/lib/routed/routed.h`, `cuda/lib/routed/routed.cuh`
 // and `vulkan/lib/routed/routed.glsl`.
 //
-// Expert-stacked weights: an [E, N, K] tensor is a `Weights` operand of E * N
-// rows, so expert e's row n is row e * N + n.
+// Expert-stacked weights: an [E, N, K] tensor is a record port, bound as its
+// records' address table (`Records`), and an expert's weights are the N rows
+// of its record, wherever that record lies.
 //
 // Numerics (routed.seismic): the expansion accumulates gate and up in F32 and
 // publishes their `glu` (functions.seismic); down projections are published
@@ -16,13 +17,16 @@ use super::super::core::{activation, functions, reduce};
 use super::super::projection::projection;
 use super::ranked;
 use seismic::cpu::quant::Q8Block;
-use seismic::cpu::{Dense, Scratch, Weights};
+use seismic::cpu::slab::Records;
+use seismic::cpu::{Dense, Scratch, Store, Weights};
 
-/// First row of expert `expert` in an [E, N, K] tensor of `rows` = N rows per
-/// expert.
+/// An expert-stacked weight's records, each an expert's weights.
+pub type Stack<'w> = Records<Weights<'w>>;
+
+/// The weights of record `record` of `stack`.
 #[inline(always)]
-pub fn expert_row(expert: i32, rows: usize) -> usize {
-    usize::try_from(expert).expect("a routed expert index is non-negative") * rows
+pub fn record<'w>(stack: &Stack<'w>, record: i32) -> Weights<'w> {
+    stack.record(usize::try_from(record).expect("a routed record index is non-negative"))
 }
 
 /// The expansion of weight rows `first..first + out.len()` (at most
@@ -45,7 +49,7 @@ pub fn expand<A: Dense>(
     scales: (f32, f32),
     out: &mut [f32],
 ) {
-    let mut up_sums = [0.0f32; projection::MAX_BLOCK];
+    let mut up_sums = [0.0f32; projection::MAX_ROWS];
     let up_sums = &mut up_sums[..out.len()];
     projection::project_arithmetic(gate, first, x, q8, out);
     projection::project_arithmetic(up, first, x, q8, up_sums);
@@ -67,7 +71,7 @@ pub fn expand_into<A: Dense>(
     function: i32,
     limit: Option<f32>,
     scales: (f32, f32),
-    out: &mut [A::Storage],
+    out: Store<'_, A>,
 ) {
     let mut values = [0.0f32; projection::MAX_ROWS];
     let values = &mut values[..out.len()];
@@ -97,13 +101,13 @@ pub fn activated_into<A: Dense>(
     q8: Option<&[Q8Block]>,
     function: i32,
     scale: f32,
-    out: &mut [A::Storage],
+    mut out: Store<'_, A>,
 ) {
     let mut ups = [0.0f32; projection::MAX_ROWS];
     let ups = &mut ups[..out.len()];
     projection::project_arithmetic(up, first, x, q8, ups);
     for (target, up) in out.iter_mut().zip(ups.iter()) {
-        *target = functions::activated::<A>(function, scale * *up);
+        target.set(functions::activated_value::<A>(function, scale * *up));
     }
 }
 
@@ -114,40 +118,42 @@ pub fn block_rows(order: &[i32]) -> usize {
     order.partition_point(|row| *row >= 0)
 }
 
-/// The record a map row holds for the step (`held`, routed.seismic): `map(w)`
+/// The entry a map row holds for the step (`held`, routed.seismic): `map(w)`
 /// its word w (MAP_RECORD, the MAP_FROM and MAP_UNTIL pairs, each low word
-/// first), `step(w)` the step pair's word w; -1 unless it names a record
-/// and MAP_FROM <= q < MAP_UNTIL.
+/// first), `step(w)` the step pair's word w; -1 unless MAP_FROM <= q <
+/// MAP_UNTIL.
 #[inline(always)]
 pub fn held(map: impl Fn(usize) -> i32, step: impl Fn(usize) -> i32) -> i32 {
     let pair = |word: &dyn Fn(usize) -> i32, at: usize| u64::from(word(at) as u32) | (u64::from(word(at + 1) as u32) << 32);
     let q = pair(&step, crate::constants::STEP_LOW as usize);
     let record = map(crate::constants::MAP_RECORD as usize);
-    let held = record >= 0
-        && pair(&map, crate::constants::MAP_FROM as usize) <= q
+    let held = pair(&map, crate::constants::MAP_FROM as usize) <= q
         && q < pair(&map, crate::constants::MAP_UNTIL as usize);
     if held { record } else { -1 }
 }
 
-/// The weights holding expert `expert`, and its index in them: the record
-/// `held(expert)` of `records` while the layer's map (of `mapped` rows)
-/// holds one for the step (>= 0), else its place in `experts` (the stack,
-/// or the scratch tier), which is every expert's without a map.
+/// The resolved source of expert `expert`: `held(expert)` through the layer's
+/// map (`mapped` > 0), or -2 - `expert` without a map (`mapped` == 0).
 #[inline(always)]
-pub fn expert_weights<'a, 'w>(
-    experts: &'a Weights<'w>,
-    records: &'a Weights<'w>,
-    mapped: u64,
-    held: impl Fn(usize) -> i32,
-    expert: i32,
-) -> (&'a Weights<'w>, i32) {
-    let slot = match mapped {
-        0 => -1,
+pub fn expert_slot(mapped: u64, held: impl Fn(usize) -> i32, expert: i32) -> i32 {
+    match mapped {
+        0 => -2 - expert,
         _ => held(usize::try_from(expert).expect("a routed expert index is non-negative")),
-    };
+    }
+}
+
+/// The weights at resolved `slot`: `None` when skipped (-1), record `slot` of
+/// `records` (`slot` >= 0), or record -2 - `slot` of `experts` (`slot` <= -2).
+#[inline(always)]
+pub fn expert_weights<'w>(
+    experts: &Stack<'w>,
+    records: &Stack<'w>,
+    slot: i32,
+) -> Option<Weights<'w>> {
     match slot {
-        0.. => (records, slot),
-        _ => (experts, expert),
+        -1 => None,
+        0.. => Some(record(records, slot)),
+        _ => Some(record(experts, -2 - slot)),
     }
 }
 
@@ -160,12 +166,12 @@ pub enum Place {
 }
 
 impl Place {
-    /// The stack of `bank` and `tier` this place reads, and its record.
+    /// The weights this place reads: its record of `bank` or of `tier`.
     #[inline(always)]
-    pub fn of<'a, T>(self, bank: &'a T, tier: &'a T) -> (&'a T, i32) {
+    pub fn of<'w>(self, bank: &Stack<'w>, tier: &Stack<'w>) -> Weights<'w> {
         match self {
-            Place::Bank(record) => (bank, record),
-            Place::Tier(record) => (tier, record),
+            Place::Bank(index) => record(bank, index),
+            Place::Tier(index) => record(tier, index),
         }
     }
 }
@@ -179,7 +185,7 @@ impl Place {
 #[inline(always)]
 pub fn decode_source(rows: u64, source: impl Fn() -> i32, expert: i32) -> Option<Place> {
     match rows {
-        0 => Some(Place::Bank(expert)),
+        0 => (expert >= 0).then_some(Place::Bank(expert)),
         _ => match source() {
             -1 => None,
             record @ 0.. => Some(Place::Bank(record)),
@@ -188,25 +194,57 @@ pub fn decode_source(rows: u64, source: impl Fn() -> i32, expert: i32) -> Option
     }
 }
 
-/// Writes the grids of an expert pass over `rows` grouped rows and `used`
-/// blocks of `tile_rows` rows (`routed_experts`) into `grids`, in launch
-/// order (stage, expand, quantize, down): a stage item per row,
-/// `expand_items` items of each used block, a quantize item per block row,
-/// `down_items` items of each used block. The one work item of its launch
-/// writes them.
+/// Writes the grids of an expert pass over `used` blocks of `tile_rows`
+/// rows (`routed_experts`) into `grids`, in launch order (expand, down):
+/// `expand_items` items of each used block, `down_items` items of each used
+/// block; and clears the used rows' arrival counters (`arrivals`, a word a
+/// product row), which the expand launch's epilogue counts its stored
+/// features on (`projection::emit`). The one work item of its launch writes
+/// them.
+#[inline(always)]
 pub fn expert_grids(
-    grids: [Scratch<'_>; 4],
-    rows: i32,
+    grids: [Scratch<'_>; 2],
+    arrivals: Scratch<'_>,
     used: i32,
     tile_rows: usize,
     expand_items: usize,
     down_items: usize,
 ) {
-    let values =
-        [[rows, 1, 1], [expand_items as i32, used, 1], [used * tile_rows as i32, 1, 1], [down_items as i32, used, 1]];
+    let values = [[expand_items as i32, used, 1], [down_items as i32, used, 1]];
     for (grid, value) in grids.iter().zip(values) {
         // SAFETY: each grid is a 12-byte scratch buffer the caller alone writes.
         unsafe { grid.slice_mut::<i32>(0, 3) }.copy_from_slice(&value);
+    }
+    let rows = usize::try_from(used).expect("a used block count is not negative") * tile_rows;
+    // SAFETY: a word a product row of the used blocks, this item's alone.
+    unsafe { arrivals.slice_mut::<u32>(0, rows) }.fill(0);
+}
+
+/// The arrival of `arrived` features an expand work item stored into
+/// product row `row` (of `width` values, in `rows`): the row's last arrival
+/// forms the down projection's operand of it in place, its Q8 blocks into
+/// `quantized` where the INT8 form reads them and `recipe` in place, as
+/// `projection::emit` forms an operand; a row that needs neither arrives
+/// nowhere, nor does an item that stored none of it (a counter it would
+/// read at its completed value).
+///
+/// # Safety
+/// As `projection::emit`: the buffers are the entry's product rows, their
+/// Q8 blocks and their cleared counters, and each feature of the row
+/// arrives once, after its store.
+#[inline(always)]
+pub unsafe fn product_arrival(
+    rows: Scratch<'_>,
+    quantized: Option<Scratch<'_>>,
+    recipe: seismic::OperandRecipe,
+    arrivals: Scratch<'_>,
+    width: usize,
+    row: usize,
+    arrived: usize,
+) {
+    if (quantized.is_some() || recipe.transforms_rows()) && arrived > 0 {
+        // SAFETY: the caller's.
+        unsafe { projection::emit(rows, quantized, recipe, arrivals, width, row, arrived, |_| {}) };
     }
 }
 

@@ -32,8 +32,8 @@ const settings = {
 // Each runtime event with the exact JSON it encodes to.
 const cases: ReadonlyArray<readonly [SessionEvent, unknown]> = [
   [
-    { _tag: "message_sent", time, messageId, text: "Hello" },
-    { type: "message_sent", time: epoch, messageId, text: "Hello" },
+    { _tag: "message_sent", time, messageId, text: "Hello", attachments: [] },
+    { type: "message_sent", time: epoch, messageId, text: "Hello", attachments: [] },
   ],
   [
     {
@@ -163,16 +163,28 @@ describe("SessionEvent", () => {
   })
 
 
-  it.each(cases)("stores $0._tag at version 1 under its type's stored schema", (event, stored) => {
+  it.each(cases)("stores $0._tag at its current version under its type's stored schema", (event, stored) => {
     const schema = storedSchemaOf(event._tag)
+    const expectedVersion = event._tag === "message_sent" ? 2 : 1
     const encoded = Schema.encodeSync(schema)(event)
-    expect(JSON.parse(JSON.stringify(encoded))).toStrictEqual({ version: 1, value: stored })
-    expect(Schema.decodeUnknownSync(schema)({ version: 1, value: stored })).toStrictEqual(event)
+    expect(JSON.parse(JSON.stringify(encoded))).toStrictEqual({ version: expectedVersion, value: stored })
+    expect(Schema.decodeUnknownSync(schema)({ version: expectedVersion, value: stored })).toStrictEqual(event)
+  })
+
+  it("decodes legacy version 1 message_sent events with empty attachments", () => {
+    const legacy = { type: "message_sent", time: epoch, messageId, text: "Legacy hello" }
+    expect(Schema.decodeUnknownSync(StoredMessageSent)({ version: 1, value: legacy })).toStrictEqual({
+      _tag: "message_sent",
+      time,
+      messageId,
+      text: "Legacy hello",
+      attachments: [],
+    })
   })
 
   it("rejects a version its type does not list", () => {
     const [event, stored] = cases[0]!
-    expect(Schema.decodeUnknownEither(storedSchemaOf(event._tag))({ version: 2, value: stored })._tag).toBe("Left")
+    expect(Schema.decodeUnknownEither(storedSchemaOf(event._tag))({ version: 99, value: stored })._tag).toBe("Left")
   })
 })
 

@@ -30,19 +30,31 @@ export const NetworkInterfaceAddress = Schema.Struct({
 })
 export type NetworkInterfaceAddress = typeof NetworkInterfaceAddress.Type
 
-/** `container`: a container runs the service, and its environment and config.json set network access, not Settings. */
+/**
+ * The saved network access settings beside what the running service serves. `reachableAddresses` are the
+ * addresses other devices can use now; `pending` means the saved settings apply only after a restart.
+ * `container`: a container runs the service, and its environment and config.json set network access, not Settings.
+ */
 export const NetworkAccessSettings = Schema.Struct({
   enabled: Schema.Boolean,
   bind: optional(Schema.String),
   requireApiKey: Schema.Boolean,
+  remoteApp: Schema.Boolean,
   apiKey: optional(Schema.String),
   interfaces: Schema.Array(NetworkInterfaceAddress),
   port: Schema.Int,
+  reachableAddresses: Schema.Array(Schema.String),
   pending: Schema.Boolean,
   warning: optional(Schema.String),
   container: Schema.Boolean,
 })
 export type NetworkAccessSettings = typeof NetworkAccessSettings.Type
+
+/** Whether first-run onboarding has been finished; absent from configuration means `Pending`. */
+export const Onboarding = Schema.Literal("Pending", "Completed")
+export type Onboarding = typeof Onboarding.Type
+export const OnboardingSettings = Schema.Struct({ onboarding: Onboarding })
+export type OnboardingSettings = typeof OnboardingSettings.Type
 
 /** All interfaces, or one IP address of the machine running Magnitude. */
 export const NetworkBind = Schema.Union(
@@ -54,32 +66,70 @@ export const NetworkAccessChange = Schema.Struct({
   enabled: optional(Schema.Boolean),
   bind: optional(NetworkBind),
   requireApiKey: optional(Schema.Boolean),
+  remoteApp: optional(Schema.Boolean),
 })
 export type NetworkAccessChange = typeof NetworkAccessChange.Type
 
-/** Host enclosure identity supplements, but never determines, inference capabilities. */
-export const MachineFormFactor = Schema.Literal("Portable", "Desktop", "AllInOne", "MiniPc", "Server", "Unknown")
-export type MachineFormFactor = typeof MachineFormFactor.Type
-const FirmwareLabel = Schema.Trimmed.pipe(Schema.minLength(1), Schema.maxLength(255))
-export const MachineIdentity = Schema.Struct({
-  manufacturer: Schema.Trimmed.pipe(Schema.minLength(1), Schema.maxLength(255)),
-  model: Schema.Trimmed.pipe(Schema.minLength(1), Schema.maxLength(255)),
-  family: optional(FirmwareLabel),
-  version: optional(FirmwareLabel),
-  formFactor: MachineFormFactor,
-})
-export const MachineIdentityObservation = Schema.Union(
-  Schema.TaggedStruct("Identified", MachineIdentity.fields),
-  Schema.TaggedStruct("Unavailable", { formFactor: MachineFormFactor }),
-)
-export type MachineIdentityObservation = typeof MachineIdentityObservation.Type
-
-/** The machine running Magnitude: its OS for commands run there, and its enclosure. */
+/** The machine running Magnitude: its OS, for commands run there. */
 export const ServerMachine = Schema.Struct({
   platform: Schema.String,
-  identity: MachineIdentityObservation,
 })
 export type ServerMachine = typeof ServerMachine.Type
+
+/** Active GPU selection mode on the inference host. */
+export const GpuDeviceMode = Schema.Literal("automatic", "custom")
+export type GpuDeviceMode = typeof GpuDeviceMode.Type
+
+/** Active GPU device selection on the inference host. */
+export const GpuDevicesSettings = Schema.Struct({
+  mode: GpuDeviceMode,
+  deviceIds: Schema.Array(Schema.String),
+})
+export type GpuDevicesSettings = typeof GpuDevicesSettings.Type
+
+export const GpuDevicesChange = Schema.Struct({
+  mode: GpuDeviceMode,
+  deviceIds: Schema.optionalWith(Schema.Array(Schema.String), { default: () => [] }),
+})
+export type GpuDevicesChange = typeof GpuDevicesChange.Type
+
+/** Minutes a loaded model stays loaded without requests, or `null` to never unload automatically. */
+export const ModelIdleTimeoutMinutes = Schema.NullOr(Schema.Int.pipe(Schema.between(1, 65_535)))
+export type ModelIdleTimeoutMinutes = typeof ModelIdleTimeoutMinutes.Type
+
+export const ModelIdleTimeoutSettings = Schema.Struct({
+  minutes: ModelIdleTimeoutMinutes,
+})
+export type ModelIdleTimeoutSettings = typeof ModelIdleTimeoutSettings.Type
+
+export const ModelIdleTimeoutChange = Schema.Struct({
+  minutes: ModelIdleTimeoutMinutes,
+})
+export type ModelIdleTimeoutChange = typeof ModelIdleTimeoutChange.Type
+
+const NonNegativeSafeInt = Schema.Number.pipe(
+  Schema.int(),
+  Schema.nonNegative(),
+  Schema.lessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+)
+
+/** Per-store memory ceiling and optional OS reserve. Absent fields mean automatic. */
+export const StoreMemoryLimit = Schema.Struct({
+  maxBytes: Schema.optional(NonNegativeSafeInt),
+  reserveBytes: Schema.optional(NonNegativeSafeInt),
+})
+export type StoreMemoryLimit = typeof StoreMemoryLimit.Type
+
+/** Active configured memory limits on the inference host. Empty object means automatic. */
+export const MemoryLimitsSettings = Schema.Struct({
+  host: Schema.optional(StoreMemoryLimit),
+  vram: Schema.optional(StoreMemoryLimit),
+  devices: Schema.optional(Schema.Record({ key: Schema.String, value: StoreMemoryLimit })),
+})
+export type MemoryLimitsSettings = typeof MemoryLimitsSettings.Type
+
+export const MemoryLimitsChange = MemoryLimitsSettings
+export type MemoryLimitsChange = typeof MemoryLimitsChange.Type
 
 export class ServerSettingsFailed extends Schema.TaggedError<ServerSettingsFailed>()("ServerSettingsFailed", {
   message: Schema.String,

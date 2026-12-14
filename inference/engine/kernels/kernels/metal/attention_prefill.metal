@@ -1,3 +1,5 @@
+#define KERNEL_A SEISMIC_ELEMENT_A
+#define KERNEL_SELECTED SEISMIC_SELECTED
 #define ATTENTION_QUERY_GROUP SEISMIC_DIM_G
 #define ATTENTION_I SEISMIC_DIM_I
 #define ATTENTION_U SEISMIC_DIM_U
@@ -19,15 +21,11 @@
 // The worklist scratch: the query tiles' (span, first) lists, their counts,
 // then the rows' span ordinals.
 #define PREFILL_LIST_TILES uint((SEISMIC_DIM_M + SEISMIC_TUNE_QT - 1) / SEISMIC_TUNE_QT)
-// The attend grid's key partitions (its z extent, attention.seismic). An
-// index-list source's state (KS > 0) is the partition after them: the
-// partials and statistics scratch hold one more partition's records there.
+// The attend grid's key partitions (its z extent, attention.seismic).
 #define PREFILL_PARTS_DIVISOR                                                                              \
     (PREFILL_LIST_TILES * uint(SEISMIC_DIM_KV) * ((ATTENTION_QUERY_GROUP + SEISMIC_TUNE_HEADS - 1) / SEISMIC_TUNE_HEADS))
 #define PREFILL_PARTS                                                                                      \
     metal::max(1u, uint((uint(SEISMIC_TUNE_SPLIT_GROUPS) + PREFILL_PARTS_DIVISOR - 1) / PREFILL_PARTS_DIVISOR))
-#define PREFILL_PICKED(records, width)                                                                     \
-    ((records) + ulong(PREFILL_PARTS) * SEISMIC_DIM_M * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP * (width))
 #define PREFILL_WORKLIST(selection, worklist)                                                              \
     attention::prefill_selection{selection,                                                                \
         (worklist) + ulong(PREFILL_LIST_TILES) * PREFILL_LIST_CAPACITY * 2 + PREFILL_LIST_TILES,          \
@@ -36,11 +34,13 @@
         uint(SEISMIC_DIM_B), int(SEISMIC_DIM_BR), PREFILL_LIST_CAPACITY}
 
 
-#if defined(SEISMIC_ELEMENT_A_REPRESENTATION_F32)
+#if ELEMENT_KIND(KERNEL_A) == ELEMENT_F32
 #error "prefill attention stages 2-byte activations in threadgroup memory"
 #endif
 
-// The three launches over dense history (bodies in lib/attention/attention.h).
+// The launches over dense history (bodies in lib/attention/attention.h). A
+// layer with picks (KS > 0) runs prepare, which only appends the rows, then
+// the shared-tile launch; the others prepare, attend, merge and rotate.
 
 kernel void attention_prefill_prepare(
     device const attention::Scalar *query [[buffer(SEISMIC_BUFFER_QUERY)]],
@@ -54,8 +54,8 @@ kernel void attention_prefill_prepare(
     device const float *rotary_amplitudes [[buffer(SEISMIC_BUFFER_ROTARY_AMPLITUDES)]],
     device const int *coordinates [[buffer(SEISMIC_BUFFER_COORDINATES)]],
     device const int *destinations [[buffer(SEISMIC_BUFFER_DESTINATIONS)]],
-    device const ulong *history_key [[buffer(SEISMIC_BUFFER_HISTORY_KEY)]],
-    device const ulong *history_value [[buffer(SEISMIC_BUFFER_HISTORY_VALUE)]],
+    SEISMIC_OUT_HISTORY_KEY_PARAM(history_key),
+    SEISMIC_OUT_HISTORY_VALUE_PARAM(history_value),
     device attention::Scalar *queries [[buffer(SEISMIC_BUFFER_SCRATCH_QUERIES)]],
     device attention::Scalar *keys [[buffer(SEISMIC_BUFFER_SCRATCH_KEYS)]],
     device attention::Scalar *values [[buffer(SEISMIC_BUFFER_SCRATCH_VALUES)]],
@@ -63,11 +63,12 @@ kernel void attention_prefill_prepare(
     uint group [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    attention::prefill_prepare<SEISMIC_TUNE_QT>(attention::dense_history{history_key,
+    attention::prefill_prepare<SEISMIC_TUNE_QT>(attention::dense_planes{history_key,
         attention::values_plane(history_key, history_value), ulong(SEISMIC_PARAM_SLAB_ROWS)},
         query, key, value, query_norm, key_norm, value_norm, rotary_components, rotary_frequencies,
         rotary_amplitudes, coordinates, destinations, queries, keys, values, SEISMIC_DIM_M,
-        as_type<float>(uint(SEISMIC_PARAM_EPSILON)), int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1,
+        as_type<float>(uint(SEISMIC_PARAM_EPSILON)),
+        int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1 || SEISMIC_DIM_KS != 0,
         group, simd, lane, attention::key_rounding(SEISMIC_DIM_KR != 0, uint(SEISMIC_PARAM_KEY_BLOCK), uint(SEISMIC_PARAM_KEY_ELEMENT),
         uint(SEISMIC_PARAM_KEY_SCALE), uint(SEISMIC_PARAM_KEY_AMAX_FLOOR)));
 }
@@ -78,9 +79,9 @@ kernel void attention_prefill_attend(
     device const float *sinks [[buffer(SEISMIC_BUFFER_SINKS)]],
     device const int *visible [[buffer(SEISMIC_BUFFER_VISIBLE)]],
     device const int *fresh [[buffer(SEISMIC_BUFFER_FRESH)]],
-    device const ulong *history_key [[buffer(SEISMIC_BUFFER_HISTORY_KEY)]],
-    device const ulong *history_value [[buffer(SEISMIC_BUFFER_HISTORY_VALUE)]],
-    device attention::Scalar *result [[buffer(SEISMIC_RESULT_0_BUFFER)]],
+    SEISMIC_OUT_HISTORY_KEY_PARAM(history_key),
+    SEISMIC_OUT_HISTORY_VALUE_PARAM(history_value),
+    SEISMIC_RESULT_0_PARAM(result_cells),
     device const attention::Scalar *queries [[buffer(SEISMIC_BUFFER_SCRATCH_QUERIES)]],
     device const attention::Scalar *keys [[buffer(SEISMIC_BUFFER_SCRATCH_KEYS)]],
     device const attention::Scalar *values [[buffer(SEISMIC_BUFFER_SCRATCH_VALUES)]],
@@ -99,19 +100,19 @@ kernel void attention_prefill_attend(
     if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
         return;
     PREFILL_EXCHANGE(exchange, SEISMIC_TUNE_QT);
-    attention::prefill_attend<SEISMIC_TUNE_QT>(attention::dense_history{history_key,
-        attention::values_plane(history_key, history_value), ulong(SEISMIC_PARAM_SLAB_ROWS)},
-        query, gate, visible, fresh, result, queries, keys, values, partials, statistics, counts,
-        SEISMIC_DIM_M, SEISMIC_DIM_R, as_type<float>(uint(SEISMIC_PARAM_SCALE)) * ATTENTION_LOG2E,
+    attention::prefill_attend<SEISMIC_TUNE_QT>(attention::dense_planes{history_key,
+        attention::values_plane(history_key, history_value), ulong(SEISMIC_PARAM_SLAB_ROWS)}.reads(),
+        query, gate, visible, fresh, element::Out<activation::Act>(result_cells), queries, keys, values, partials,
+        statistics, counts, SEISMIC_DIM_M, SEISMIC_DIM_R, as_type<float>(uint(SEISMIC_PARAM_SCALE)) * ATTENTION_LOG2E,
         SEISMIC_PARAM_GATE_FUNCTION != 0, shared, exchange, group, groups, thread_index, simd, lane,
-        PREFILL_WORKLIST(selection, worklist), sinks, SEISMIC_DIM_KS != 0);
+        PREFILL_WORKLIST(selection, worklist), sinks);
 }
 
 kernel void attention_prefill_merge(
     device const attention::Scalar *query [[buffer(SEISMIC_BUFFER_QUERY)]],
     device const attention::Scalar *gate [[buffer(SEISMIC_BUFFER_GATE)]],
     device const float *sinks [[buffer(SEISMIC_BUFFER_SINKS)]],
-    device attention::Scalar *result [[buffer(SEISMIC_RESULT_0_BUFFER)]],
+    SEISMIC_RESULT_0_PARAM(result_cells),
     device const float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],
     device const float *statistics [[buffer(SEISMIC_BUFFER_SCRATCH_STATISTICS)]],
     device const uint *counts [[buffer(SEISMIC_BUFFER_SCRATCH_COUNTS)]],
@@ -120,28 +121,66 @@ kernel void attention_prefill_merge(
     uint column [[thread_index_in_threadgroup]]) {
     if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
         return;
-    attention::prefill_merge<SEISMIC_TUNE_QT>(query, gate, result, partials, statistics, counts,
-        SEISMIC_DIM_M, group.x, group.y, column, SEISMIC_PARAM_GATE_FUNCTION != 0, sinks,
-        SEISMIC_DIM_KS != 0, PREFILL_PICKED(partials, ATTENTION_W), PREFILL_PICKED(statistics, 2));
+    threadgroup float weights[attention::PREFILL_MERGE_MAX_PARTS];
+    threadgroup float shared_inv_divisor;
+    attention::prefill_merge<SEISMIC_TUNE_QT>(query, gate, element::Out<activation::Act>(result_cells), partials,
+        statistics, counts, weights, shared_inv_divisor, SEISMIC_DIM_M, group.x, group.y, column,
+        SEISMIC_PARAM_GATE_FUNCTION != 0, sinks);
 }
 
-// The index-list source (KS > 0, `attention::prefill_picked`): threadgroup
-// (row, query head), one simdgroup, after L1 prepared the queries; its state
-// is the partition after the key partitions' (`PREFILL_PICKED`).
-kernel void attention_prefill_picks(
+// A layer with picks (KS > 0): threadgroup (kv head, row), the shared-tile
+// form of `attention_decode` (`attention::decode_shared`) over the row's
+// whole key sequence (its visible keys, its fresh keys prepared in place,
+// then its KS picks gathered into KEYS-key tiles), all G query heads of the
+// kv head as the rows of its products, publishing the finished row itself:
+// the output rotary (RO = 1) and the gate, after prepare appended every row.
+kernel void attention_prefill_shared(
+    device const attention::Scalar *query [[buffer(SEISMIC_BUFFER_QUERY)]],
+    device const attention::Scalar *gate [[buffer(SEISMIC_BUFFER_GATE)]],
+    device const attention::Scalar *key [[buffer(SEISMIC_BUFFER_KEY)]],
+    device const attention::Scalar *value [[buffer(SEISMIC_BUFFER_VALUE)]],
+    device const float *query_norm [[buffer(SEISMIC_BUFFER_QUERY_NORM)]],
+    device const float *key_norm [[buffer(SEISMIC_BUFFER_KEY_NORM)]],
+    device const float *value_norm [[buffer(SEISMIC_BUFFER_VALUE_NORM)]],
+    device const float *sinks [[buffer(SEISMIC_BUFFER_SINKS)]],
+    device const int *rotary_components [[buffer(SEISMIC_BUFFER_ROTARY_COMPONENTS)]],
+    device const float *rotary_frequencies [[buffer(SEISMIC_BUFFER_ROTARY_FREQUENCIES)]],
+    device const float *rotary_amplitudes [[buffer(SEISMIC_BUFFER_ROTARY_AMPLITUDES)]],
+    device const int *coordinates [[buffer(SEISMIC_BUFFER_COORDINATES)]],
+    device const int *visible [[buffer(SEISMIC_BUFFER_VISIBLE)]],
+    device const int *fresh [[buffer(SEISMIC_BUFFER_FRESH)]],
+    SEISMIC_OUT_HISTORY_KEY_PARAM(history_key),
+    SEISMIC_OUT_HISTORY_VALUE_PARAM(history_value),
     device const int *selected_rows [[buffer(SEISMIC_BUFFER_SELECTED_ROWS)]],
     device const ulong *selected [[buffer(SEISMIC_BUFFER_SELECTED)]],
-    device const attention::Scalar *queries [[buffer(SEISMIC_BUFFER_SCRATCH_QUERIES)]],
-    device float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],
-    device float *statistics [[buffer(SEISMIC_BUFFER_SCRATCH_STATISTICS)]],
+    SEISMIC_RESULT_0_PARAM(result_cells),
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
+    threadgroup uchar *shared [[threadgroup(0)]],
     uint3 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+#if SEISMIC_STATIC_KS != 0
     if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
         return;
-    attention::prefill_picked(queries, selected_rows, selected, ulong(SEISMIC_PARAM_SELECTED_SLAB_ROWS),
-        PREFILL_PICKED(partials, ATTENTION_W), PREFILL_PICKED(statistics, 2), SEISMIC_DIM_KS,
-        as_type<float>(uint(SEISMIC_PARAM_SCALE)) * ATTENTION_LOG2E, group.x, group.y, lane);
+    constexpr uint GROUP_HEADS = SEISMIC_TUNE_HEADS < SEISMIC_DIM_G ? SEISMIC_TUNE_HEADS : SEISMIC_DIM_G;
+    constexpr uint HEAD_GROUPS = (SEISMIC_DIM_G + GROUP_HEADS - 1) / GROUP_HEADS;
+    const uint kv_head = group.x / HEAD_GROUPS;
+    const uint head_base = (group.x % HEAD_GROUPS) * GROUP_HEADS;
+    attention::decode_shared<SEISMIC_TUNE_KEYS, SEISMIC_DIM_KS, 1, true, SEISMIC_DIM_RO != 0, GROUP_HEADS>(
+        attention::dense_planes{history_key, attention::values_plane(history_key, history_value),
+            ulong(SEISMIC_PARAM_SLAB_ROWS)}.reads(),
+        query, key, value, query_norm, key_norm, value_norm, rotary_components, rotary_frequencies,
+        rotary_amplitudes, coordinates, visible, fresh, nullptr, nullptr, shared, SEISMIC_DIM_R,
+        as_type<float>(uint(SEISMIC_PARAM_EPSILON)), as_type<float>(uint(SEISMIC_PARAM_SCALE)) * ATTENTION_LOG2E,
+        kv_head, 0, 1u, group.y, thread_index, simd, lane,
+        attention::decode_picks{selected_rows, selected, ulong(SEISMIC_PARAM_SELECTED_SLAB_ROWS)},
+        attention::key_rounding(SEISMIC_DIM_KR != 0, uint(SEISMIC_PARAM_KEY_BLOCK), uint(SEISMIC_PARAM_KEY_ELEMENT),
+            uint(SEISMIC_PARAM_KEY_SCALE), uint(SEISMIC_PARAM_KEY_AMAX_FLOOR)),
+        attention::shared_result{query, gate, sinks, element::Out<activation::Act>(result_cells),
+            SEISMIC_PARAM_GATE_FUNCTION != 0},
+        head_base);
+#endif
 }
 
 // The WorkList's list launch (B > 0): each query tile's read key tiles
@@ -173,12 +212,12 @@ kernel void attention_prefill_rotate(
     device const float *rotary_frequencies [[buffer(SEISMIC_BUFFER_ROTARY_FREQUENCIES)]],
     device const float *rotary_amplitudes [[buffer(SEISMIC_BUFFER_ROTARY_AMPLITUDES)]],
     device const int *coordinates [[buffer(SEISMIC_BUFFER_COORDINATES)]],
-    device attention::Scalar *result [[buffer(SEISMIC_RESULT_0_BUFFER)]],
+    SEISMIC_RESULT_0_PARAM(result_cells),
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
     uint3 group [[threadgroup_position_in_grid]],
     uint pair [[thread_index_in_threadgroup]]) {
     if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
         return;
-    attention::output_rotary(result, coordinates, rotary_components, rotary_frequencies, rotary_amplitudes,
-        group.x, group.y, pair);
+    attention::output_rotary(element::Out<activation::Act>(result_cells), coordinates, rotary_components,
+        rotary_frequencies, rotary_amplitudes, group.x, group.y, pair);
 }

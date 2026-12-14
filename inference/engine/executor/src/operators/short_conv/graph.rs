@@ -10,7 +10,7 @@ use crate::operators::gated_delta::graph::{RecurrentControlPorts, bank_ports, sl
 use crate::operators::{Join, RecurrentBank, split_bank};
 use crate::programs::graph::facts::Numbers;
 use seismic::Argument;
-use crate::operators::output::{CheckedPostNormEntries, PostNorm, PostNormShape, TailEntries, post_norm};
+use crate::operators::output::{CheckedTailEntries, PostNorm, PostNormShape, TailEntries, gated_post_norm, post_norm};
 use crate::programs::graph::{
     GraphError,
     draft::{ControlSource, GraphDraft},
@@ -20,14 +20,15 @@ use crate::programs::native_target_graph::{
     PlannedWeights, WeightPort, packed_weight, scaled_weight, weight,
 };
 use crate::{
-    ShortConvBinding, ShortConvShape, StateResourcePlan, SublayerTail, native::ShortConvKernels,
+    ShortConvBinding, ShortConvShape, StateResourcePlan, native::ShortConvKernels,
 };
 use magnitude_family_contracts::{ShortConv, WeightKind, WeightScope};
 use magnitude_kernels::{attention_output, short_conv_project, short_conv_rows};
-use seismic::{Dim, Element, NativeGraph, NativeGraphMetadata, NativePort, WorkflowTensor};
+use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
+/// A short-convolution block's entries; each projection's by row range.
 pub(crate) struct ShortConvGraphEntries<'a, G: GraphDraft + 'a> {
-    pub project: G::Binding<'a, short_conv_project::Entry>,
+    pub project: G::Ranged<'a, short_conv_project::Entry>,
     pub rows: G::Binding<'a, short_conv_rows::Entry>,
     pub output: TailEntries<'a, G, attention_output::Entry>,
 }
@@ -48,7 +49,7 @@ pub(crate) struct CheckedShortConvEntries {
     project: [(&'static str, Element); 5],
     rows: [(&'static str, Element); 1],
     output: [(&'static str, Element); 2],
-    post_norm: Option<CheckedPostNormEntries>,
+    tail: Option<CheckedTailEntries>,
 }
 
 impl CheckedShortConvEntries {
@@ -63,25 +64,17 @@ impl CheckedShortConvEntries {
             ],
             rows: [("A", binding.activation)],
             output: [("OW", binding.output), ("A", binding.activation)],
-            post_norm: match binding.tail {
-                SublayerTail::Residual => None,
-                SublayerTail::PostNorm { norm, .. } => Some(CheckedPostNormEntries::new(
-                    binding.output,
-                    binding.activation,
-                    norm,
-                )),
-            },
+            tail: CheckedTailEntries::from_tail(binding.tail, binding.output, binding.activation),
         }
     }
 
-    pub(crate) fn entries(&self) -> ShortConvGraphEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> ShortConvGraphEntries<'_, G> {
         ShortConvGraphEntries {
-            project: &self.project,
-            rows: &self.rows,
-            output: match &self.post_norm {
-                None => TailEntries::Residual(&self.output[..]),
-                Some(post_norm) => TailEntries::PostNorm(post_norm.entries()),
-            },
+            project: G::bind_ranged(&self.project),
+            rows: G::bind(&self.rows),
+            output: CheckedTailEntries::tail_entries(&self.tail, &self.output[..]),
         }
     }
 }
@@ -206,7 +199,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
 
     let projection = graph
         .enqueue(
-            kernels.project,
+            G::pick(kernels.project, &block.rows),
             &[
                 shape.project_dimensions(&block.rows).as_slice(),
                 &[
@@ -265,7 +258,7 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
             let inject = join.inject(graph, &block.rows, constants)?;
             graph
                 .enqueue(
-                    entry,
+                    G::pick(entry, &block.rows),
                     &[
                         shape.output_dimensions(&block.rows).as_slice(),
                         &[
@@ -279,13 +272,14 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                         inject: (&inject).into(),
                         gated: (&gated).into(),
                         output_weight: (&output.weight).into(),
+                        unrounded: join.unrounded_arg(),
                         output_scale: (&output.operands.scale.tensor).into(),
                         output_bound: (&output.operands.bound.tensor).into(),
                     },
                 )?
                 .value
         }
-        (TailEntries::PostNorm(entries), Some(tail)) => {
+        (TailEntries::PostNorm(entries), Some(PostNorm::Scaled { epsilon, scale })) => {
             let norm = weight(graph, WeightKind::PostNorm)?;
             let out_rows = GraphConstant::row_identity(graph, &block.rows, Some("M"))?;
             let mixed = post_norm(
@@ -302,7 +296,32 @@ pub(crate) fn short_conv<'a, G: GraphDraft + 'a>(
                     inputs: shape.channels.clone(),
                     outputs: shape.hidden.clone(),
                 },
-                tail,
+                epsilon.f32(),
+                scale.f32(),
+            )?;
+            constants.push(out_rows);
+            mixed
+        }
+        (TailEntries::GatedPostNorm(entries), Some(PostNorm::Gated { epsilon })) => {
+            let norm = weight(graph, WeightKind::PostNorm)?;
+            let gate = weight(graph, WeightKind::ResidualScale)?;
+            let out_rows = GraphConstant::row_identity(graph, &block.rows, Some("M"))?;
+            let mixed = gated_post_norm(
+                graph,
+                entries,
+                hidden,
+                (&gated).into(),
+                &output,
+                &norm,
+                &gate,
+                out_rows.port().tensor(),
+                PostNormShape {
+                    rows: block.rows.clone(),
+                    out: block.rows.clone(),
+                    inputs: shape.channels.clone(),
+                    outputs: shape.hidden.clone(),
+                },
+                epsilon.f32(),
             )?;
             constants.push(out_rows);
             mixed
@@ -329,7 +348,7 @@ mod tests {
         EmbeddingScale, EntryForm, ExitForm, ExitNorm, ExpertSelection, FamilyId, FeedForwardUp,
         HeadNorm, HistoryRows, HistorySource, ImportTransform, InputNorm, InputSemantics,
         MediaRowAttention, ModelDefinition, Operator, OutputForm, OutputProjection,
-        OutputRotary, ProjectedRows, QueryProjection, ResidualForm, RmsNorm, Rotary,
+        OutputRotary, ProjectedRows, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary,
         RotaryLayout, RotaryPair, RouteNormalization, RoutedFfn, Router, RouterInput,
         RowProducer, RowRange, RowRounding, TokenDomain,
         ScoreFunction, ShortConv, Sublayer, ValueNorm, ValueSource, WeightDescriptor,
@@ -394,6 +413,7 @@ mod tests {
                     convolution: tensor(name("shortconv.conv"), vec![HIDDEN, 3]),
                     output: tensor(name("shortconv.out_proj"), vec![HIDDEN, HIDDEN]),
                 })),
+                post_conv: None,
                 output: if post_norm {
                     OutputForm::PostNorm(rms(tensor(name("post_attention_norm"), vec![HIDDEN])))
                 } else {
@@ -411,6 +431,7 @@ mod tests {
                     kv_heads: 2,
                     width: 64,
                     query: QueryProjection::Full(tensor(name("attn_q"), vec![HIDDEN, HIDDEN])),
+                    query_keys: QueryKeys::Direct,
                     gate: AttentionGate::None,
                     query_norm: HeadNorm::Rms(rms(tensor(name("attn_q_norm"), vec![64]))),
                     history: vec![HistorySource::visible(HistoryRows::Own(
@@ -422,6 +443,8 @@ mod tests {
                             )),
                             key_norm: HeadNorm::Rms(rms(tensor(name("attn_k_norm"), vec![64]))),
                             value_norm: ValueNorm::None,
+                            key_conv: None,
+                            value_conv: None,
                             domain: TokenDomain::Token,
                             rounding: RowRounding::None,
                         }),
@@ -437,14 +460,17 @@ mod tests {
                         divisors: None,
                         output: OutputRotary::None,
                     },
+                    relative_bias: None,
                     scale: 1.0 / 8.0,
+                    log_scale: None,
                     media_rows: MediaRowAttention::Causal,
-                    sinks: None,
+                    sinks: magnitude_family_contracts::AttentionSinks::None,
                     output: OutputProjection::Full(tensor(
                         name("attn_output"),
                         vec![HIDDEN, HIDDEN],
                     )),
                 })),
+                post_conv: None,
                 output: OutputForm::Residual,
             }
         };
@@ -462,6 +488,7 @@ mod tests {
                     },
                     down: tensor(name("ffn_down"), vec![HIDDEN, 512]),
                 })),
+                post_conv: None,
                 output: OutputForm::Residual,
             }
         };
@@ -493,21 +520,27 @@ mod tests {
                     },
                     expert_down: tensor(name("ffn_down_exps"), vec![experts, HIDDEN, features]),
                     expert_scale: None,
+                    expert_output_norm: None,
+                    input_basis: None,
                     latent: None,
                     shared: None,
                 })),
+                post_conv: None,
                 output: OutputForm::Residual,
             }
         };
         let [first_conv, last_conv] = conv;
         let blocks = vec![
             Block {
+                transition: None,
                 sublayers: vec![first_conv, dense],
             },
             Block {
+                transition: None,
                 sublayers: vec![attention, routed(1)],
             },
             Block {
+                transition: None,
                 sublayers: vec![last_conv, routed(2)],
             },
         ];
@@ -537,6 +570,7 @@ mod tests {
                 exit: ExitForm {
                     norm: ExitNorm::Rms(rms(output_norm)),
                     output: embedding,
+                    unpadded_vocabulary: None,
                     softcap: None,
                 },
             },
@@ -576,6 +610,7 @@ mod tests {
         definition.validate().unwrap();
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 8,
             max_selected_rows: 64,
             max_drafting_slots: 8,
@@ -630,6 +665,7 @@ mod tests {
                 ResourceCapacity {
                     domain_bytes: 16 * 1024 * 1024 * 1024,
                     tensor_operations: crate::TensorOperations::Absent,
+                    allocations: seismic::NativeAllocations::EXACT,
                 },
             )
             .unwrap();

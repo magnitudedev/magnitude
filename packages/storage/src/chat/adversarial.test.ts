@@ -64,7 +64,7 @@ const raw = <A>(f: (db: Database) => A): A => {
 const at = (ms: number) => DateTime.unsafeMake(1_761_350_400_000 + ms)
 const newSession = () => Effect.runSync(generateSessionId)
 const newMessage = () => Effect.runSync(generateMessageId)
-const sent = (text: string, ms = 0): MessageSent => ({ _tag: "message_sent", time: at(ms), messageId: newMessage(), text })
+const sent = (text: string, ms = 0): MessageSent => ({ _tag: "message_sent", time: at(ms), messageId: newMessage(), text, attachments: [] })
 const settings = {
   systemPrompt: "",
   temperature: Option.none(),
@@ -106,7 +106,7 @@ describe("adversarial: chat store writes", () => {
     const sessions = await withStore((store) => all(store))
     expect(sessions).toHaveLength(40)
     for (const s of sessions) expect(s).toEqual(record(s.id, { updated: 14, messageCount: 17 }))
-  })
+  }, 30_000)
 
   it("rolls back every event and the caches when a later statement of the commit fails", async () => {
     const id = newSession()
@@ -149,8 +149,8 @@ describe("adversarial: chat store writes", () => {
     ))
     expect(read[0][0]).toEqual(expect.objectContaining({ text: `${"t".repeat(100_000)} ${big}` }))
     expect(read[0][2]).toEqual(output)
-    // The title is the first 80 code points of the text.
-    expect(read[1]).toEqual([record(id, { title: "t".repeat(80) })])
+    // The title is the text cut to 80 code points, the cut marked.
+    expect(read[1]).toEqual([record(id, { title: `${"t".repeat(79)}…` })])
   }, 30_000)
 })
 

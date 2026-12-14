@@ -18,15 +18,22 @@
 // last row, so every attention tile reads whole contiguous rows.
 //
 // This file is independent of any entry ABI.
+
+// The projections' GEMM shape (`projection.glsl`): 64 x 64 tiles of 32 x 32
+// sub-tiles, 128 invocations.
+#define VISION_TILE_M 64u
+#define VISION_TILE_N 64u
+#define PROJECTION_GEMM_TM 64
+#define PROJECTION_GEMM_TN 64
+#define PROJECTION_GEMM_WM 32
+#define PROJECTION_GEMM_WN 32
 #include "../projection/projection.glsl"
+#include "../projection/gemm.glsl"
 #include "../core/rotary.glsl"
+#include "../core/norm.glsl"
 #include "../attention/flash.glsl"
 #include "../core/precise.glsl"
 
-#define VISION_TILE_M 64u
-#define VISION_TILE_N 64u
-// 32 x 32 per subgroup: 128 invocations.
-#define VISION_SUB 32u
 // Output columns per attention pass (`lib/attention/flash.glsl`).
 #define VISION_WINDOW FLASH_WINDOW
 // Shared bytes of a vision GEMM launch: (TM + TN) * 80.
@@ -68,8 +75,8 @@ float vision_gelu_quick(float value) {
 // output (m, n).
 //   Linear  the projection is acc, plus bias[n] when `biased`, clamped to
 //           [minimum, maximum] when `clamped`; with `activation` nonzero
-//           y = Y(act(round_A(projection))); with a gate (A rows, 0: none)
-//           y = Y(round_A(projection) · gate[m, n]); otherwise
+//           y = Y(act(projection)); with a gate (A rows, 0: none)
+//           y = Y(projection · gate[m, n]), rounded once; otherwise
 //           y = Y(projection), plus residual[m, n] (F32) when bound
 //   Stem    y = ((partial[m, n] when bound) + acc [+ bias[n]]) + blended,
 //           F32, with blended the four table corners times their
@@ -81,16 +88,17 @@ float vision_gelu_quick(float value) {
 struct vision_epilogue {
     int kind;
     int act;                // Linear: ELEMENT_* of A
-    int y_kind;             // ELEMENT_* of y
     int activation;         // Linear: 0, 1 tanh GELU, 2 erf GELU, 3 quick GELU, 4 squared ReLU
-    uint64_t y;
+    Out y;
     uint64_t y0;            // row stride of y, in elements
     bool biased;
     uint64_t bias;
     int bias_kind;
-    uint64_t residual;      // Linear: F32 rows or 0; Stem: the F32 partial or 0
+    bool has_residual;
+    uint64_t residual;      // Linear: F32 rows; Stem: the F32 partial
     uint64_t residual0;     // their row stride, in elements
-    uint64_t gate;          // Linear: A rows or 0
+    bool has_gate;          // Linear
+    uint64_t gate;          // Linear: A rows
     uint64_t gate0;         // their row stride, in elements
     bool clamped;           // Linear
     float minimum;
@@ -101,18 +109,18 @@ struct vision_epilogue {
     uint64_t coefficients;  // Stem: [M, 4] F32
 };
 
-vision_epilogue vision_linear_epilogue(const int act, const int y_kind, int activation, uint64_t y, uint64_t y0,
-    bool biased, uint64_t bias, const int bias_kind, uint64_t residual, uint64_t residual0, uint64_t gate,
-    uint64_t gate0, bool clamped, float minimum, float maximum) {
-    return vision_epilogue(VISION_LINEAR, act, y_kind, activation, y, y0, biased, bias, bias_kind, residual,
-        residual0, gate, gate0, clamped, minimum, maximum, 0ul, ELEMENT_F32, 0ul, 0ul);
+vision_epilogue vision_linear_epilogue(const int act, int activation, Out y, uint64_t y0,
+    bool biased, uint64_t bias, const int bias_kind, bool has_residual, uint64_t residual, uint64_t residual0,
+    bool has_gate, uint64_t gate, uint64_t gate0, bool clamped, float minimum, float maximum) {
+    return vision_epilogue(VISION_LINEAR, act, activation, y, y0, biased, bias, bias_kind, has_residual, residual,
+        residual0, has_gate, gate, gate0, clamped, minimum, maximum, 0ul, ELEMENT_F32, 0ul, 0ul);
 }
 
-vision_epilogue vision_stem(uint64_t y, uint64_t y0, bool biased, uint64_t bias, const int bias_kind,
+vision_epilogue vision_stem(Out y, uint64_t y0, bool biased, uint64_t bias, const int bias_kind,
     uint64_t partial, uint64_t columns, uint64_t table, const int table_kind, uint64_t indices,
     uint64_t coefficients) {
-    return vision_epilogue(VISION_STEM, ELEMENT_F32, ELEMENT_F32, 0, y, y0, biased, bias, bias_kind, partial,
-        columns, 0ul, 0ul, false, 0.0, 0.0, table, table_kind, indices, coefficients);
+    return vision_epilogue(VISION_STEM, ELEMENT_F32, 0, y, y0, biased, bias, bias_kind, partial != 0ul, partial,
+        columns, false, 0ul, 0ul, false, 0.0, 0.0, table, table_kind, indices, coefficients);
 }
 
 float vision_relu_squared(float value) {
@@ -132,6 +140,49 @@ float vision_activate(int code, float value) {
                      : vision_silu(value);
 }
 
+vec2 vision_load2(const int kind, uint64_t base, uint64_t index) {
+    if (kind == ELEMENT_F32) {
+        const uint64_t address = base + index * 4ul;
+        if ((address & 7ul) == 0ul)
+            return uintBitsToFloat(element_uvec2_at(address));
+    } else {
+        const uint64_t address = base + index * 2ul;
+        if ((address & 3ul) == 0ul)
+            return element_unpack2(kind, element_u32_at(address));
+    }
+    return vec2(element_at(kind, base, index), element_at(kind, base, index + 1ul));
+}
+
+vec4 vision_load4(const int kind, uint64_t base, uint64_t index) {
+    if (kind == ELEMENT_F32) {
+        const uint64_t address = base + index * 4ul;
+        if ((address & 15ul) == 0ul)
+            return element_vec4_at(address);
+    } else {
+        const uint64_t address = base + index * 2ul;
+        if ((address & 7ul) == 0ul) {
+            const uvec2 raw = element_uvec2_at(address);
+            return vec4(element_unpack2(kind, raw.x), element_unpack2(kind, raw.y));
+        }
+    }
+    return vec4(element_at(kind, base, index), element_at(kind, base, index + 1ul),
+        element_at(kind, base, index + 2ul), element_at(kind, base, index + 3ul));
+}
+
+ivec4 vision_load_ivec4(uint64_t address) {
+    if ((address & 15ul) == 0ul)
+        return ivec4(element_uvec4_at(address));
+    return ivec4(element_i32_at(address), element_i32_at(address + 4ul),
+        element_i32_at(address + 8ul), element_i32_at(address + 12ul));
+}
+
+vec4 vision_load_vec4(uint64_t address) {
+    if ((address & 15ul) == 0ul)
+        return element_vec4_at(address);
+    return vec4(element_f32_at(address), element_f32_at(address + 4ul),
+        element_f32_at(address + 8ul), element_f32_at(address + 12ul));
+}
+
 void vision_put(vision_epilogue out_, uint m, uint n, float value) {
     const uint64_t at = uint64_t(m) * out_.y0 + n;
     if (out_.kind == VISION_LINEAR) {
@@ -142,28 +193,65 @@ void vision_put(vision_epilogue out_, uint m, uint n, float value) {
             projected = min(max(projected, out_.minimum), out_.maximum);
         float published = projected;
         if (out_.activation != 0)
-            published = vision_activate(out_.activation, element_round(out_.act, projected));
-        else if (out_.gate != 0ul)
-            published = element_round(out_.act, projected)
+            published = vision_activate(out_.activation, projected);
+        else if (out_.has_gate)
+            published = projected
                 * element_at(out_.act, out_.gate, uint64_t(m) * out_.gate0 + n);
-        else if (out_.residual != 0ul)
+        else if (out_.has_residual)
             published = element_f32_at(out_.residual + (uint64_t(m) * out_.residual0 + n) * 4ul) + projected;
-        element_put(out_.y_kind, out_.y, at, published);
+        out_put(out_.y, at, published);
     } else {
         float projected = value;
-        if (out_.residual != 0ul)
+        if (out_.has_residual)
             projected = element_f32_at(out_.residual + (uint64_t(m) * out_.residual0 + n) * 4ul) + value;
         if (out_.biased)
             projected = projected + element_at(out_.bias_kind, out_.bias, n);
         float blended = 0.0;
         if (out_.table != 0ul) {
+            const ivec4 idx = vision_load_ivec4(out_.indices + uint64_t(m) * 16ul);
+            const vec4 coef = vision_load_vec4(out_.coefficients + uint64_t(m) * 16ul);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                blended += element_at(out_.table_kind, out_.table, uint64_t(idx[i]) * out_.residual0 + n) * coef[i];
+        }
+        out_put(out_.y, at, projected + blended);
+    }
+}
+
+void vision_put2(vision_epilogue out_, uint m, uint n, float first, float second) {
+    const uint64_t at = uint64_t(m) * out_.y0 + n;
+    if (out_.kind == VISION_LINEAR) {
+        vec2 projected = vec2(first, second);
+        if (out_.biased)
+            projected = projected + vision_load2(out_.bias_kind, out_.bias, uint64_t(n));
+        if (out_.clamped)
+            projected = min(max(projected, vec2(out_.minimum)), vec2(out_.maximum));
+        vec2 published = projected;
+        if (out_.activation != 0) {
+            published.x = vision_activate(out_.activation, projected.x);
+            published.y = vision_activate(out_.activation, projected.y);
+        } else if (out_.has_gate) {
+            published = projected * vision_load2(out_.act, out_.gate, uint64_t(m) * out_.gate0 + n);
+        } else if (out_.has_residual) {
+            published = vision_load2(ELEMENT_F32, out_.residual, uint64_t(m) * out_.residual0 + n) + projected;
+        }
+        out_put2(out_.y, at, published.x, published.y);
+    } else {
+        vec2 projected = vec2(first, second);
+        if (out_.has_residual)
+            projected = vision_load2(ELEMENT_F32, out_.residual, uint64_t(m) * out_.residual0 + n) + projected;
+        if (out_.biased)
+            projected = projected + vision_load2(out_.bias_kind, out_.bias, uint64_t(n));
+        vec2 blended = vec2(0.0);
+        if (out_.table != 0ul) {
+            const ivec4 idx = vision_load_ivec4(out_.indices + uint64_t(m) * 16ul);
+            const vec4 coef = vision_load_vec4(out_.coefficients + uint64_t(m) * 16ul);
             [[unroll]] for (uint i = 0u; i < 4u; ++i) {
-                const int index = element_i32_at(out_.indices + (uint64_t(m) * 4ul + i) * 4ul);
-                blended += element_at(out_.table_kind, out_.table, uint64_t(index) * out_.residual0 + n)
-                    * element_f32_at(out_.coefficients + (uint64_t(m) * 4ul + i) * 4ul);
+                const vec2 t = vision_load2(out_.table_kind, out_.table, uint64_t(idx[i]) * out_.residual0 + n);
+                blended.x += t.x * coef[i];
+                blended.y += t.y * coef[i];
             }
         }
-        element_f32_put(out_.y + at * 4ul, projected + blended);
+        out_put2(out_.y, at, projected.x + blended.x, projected.y + blended.y);
     }
 }
 
@@ -172,18 +260,16 @@ void vision_put(vision_epilogue out_, uint m, uint n, float value) {
 void vision_gemm(const int wk, projection_prologue in_, vision_epilogue out_, projection_weights w, uint m_rows,
     uint rows, uint k, uint tm_index, uint tn_index) {
     const uint first = tn_index * VISION_TILE_N;
-    projection_gemm_acc acc;
-    projection_gemm_accumulate(wk, wk, false, VISION_TILE_M, VISION_TILE_N, VISION_SUB, VISION_SUB, in_, w, w, first,
-        rows, tm_index * VISION_TILE_M, m_rows, k, 0u, (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, m_rows, acc);
-    [[unroll]] for (uint q = 0u; q < projection_gemm_pairs(VISION_SUB, VISION_SUB); ++q) {
-        const vec2 c = projection_gemm_pair(acc, VISION_SUB, q);
-        const uint m = tm_index * VISION_TILE_M + projection_gemm_pair_row(VISION_TILE_N, VISION_SUB, VISION_SUB, q);
-        const uint n = first + projection_gemm_pair_column(VISION_TILE_N, VISION_SUB, q);
-        if (m < m_rows && n < rows)
-            vision_put(out_, m, n, c.x);
+    projection_gemm_accumulate(wk, wk, false, in_, w, w, first, rows, tm_index * VISION_TILE_M, m_rows, k, 0u,
+        (k + PROJECTION_GEMM_K - 1u) / PROJECTION_GEMM_K, m_rows);
+    PROJECTION_GEMM_EACH_PAIR(c, pr, pc, {
+        const uint m = tm_index * VISION_TILE_M + pr;
+        const uint n = first + pc;
         if (m < m_rows && n + 1u < rows)
-            vision_put(out_, m, n + 1u, c.y);
-    }
+            vision_put2(out_, m, n, c.x, c.y);
+        else if (m < m_rows && n < rows)
+            vision_put(out_, m, n, c.x);
+    });
 }
 
 // Dense weight rows of a row-major matrix of `rows` (its slot's,
@@ -192,41 +278,158 @@ projection_weights vision_weights(uint64_t base, packets_rows16 rows, uint k) {
     return projection_weights(base, rows, k, 0ul, 1ul, 0u);
 }
 
+void vision_norm_publish4(Out out_, uint64_t stride, const bool weighted, uint64_t weight, const int weight_kind,
+    const bool biased, uint64_t bias, const int bias_kind, uint i, vec4 xv, float mean, float inverse,
+    int activation) {
+    const vec4 wv = weighted ? vision_load4(weight_kind, weight, uint64_t(i)) : vec4(0.0);
+    const vec4 bv = biased ? vision_load4(bias_kind, bias, uint64_t(i)) : vec4(0.0);
+    vec4 yv;
+    yv.x = norm_apply(xv.x - mean, inverse, weighted, wv.x, biased, bv.x);
+    yv.y = norm_apply(xv.y - mean, inverse, weighted, wv.y, biased, bv.y);
+    yv.z = norm_apply(xv.z - mean, inverse, weighted, wv.z, biased, bv.z);
+    yv.w = norm_apply(xv.w - mean, inverse, weighted, wv.w, biased, bv.w);
+    if (activation != 0) {
+        yv.x = vision_activate(activation, yv.x);
+        yv.y = vision_activate(activation, yv.y);
+        yv.z = vision_activate(activation, yv.z);
+        yv.w = vision_activate(activation, yv.w);
+    }
+    if (stride == 1ul) {
+        out_put2(out_, uint64_t(i), yv.x, yv.y);
+        out_put2(out_, uint64_t(i + 2u), yv.z, yv.w);
+    } else {
+        out_put(out_, uint64_t(i) * stride, yv.x);
+        out_put(out_, uint64_t(i + 1u) * stride, yv.y);
+        out_put(out_, uint64_t(i + 2u) * stride, yv.z);
+        out_put(out_, uint64_t(i + 3u) * stride, yv.w);
+    }
+}
+
+void vision_norm_publish1(Out out_, uint64_t stride, const bool weighted, uint64_t weight, const int weight_kind,
+    const bool biased, uint64_t bias, const int bias_kind, uint i, float xv, float mean, float inverse,
+    int activation) {
+    const float w = weighted ? element_at(weight_kind, weight, i) : 0.0;
+    const float b = biased ? element_at(bias_kind, bias, i) : 0.0;
+    const float normalized = norm_apply(xv - mean, inverse, weighted, w, biased, b);
+    out_put(out_, uint64_t(i) * stride, activation != 0 ? vision_activate(activation, normalized) : normalized);
+}
+
 // ---------------------------------------------------------------------------
-// Norm of one F32 row of `width` values by the whole workgroup: two-pass F32
-// statistics, centered (a layer norm) or not (the mean taken as 0, a
+// Norm of one F32 row of `width` values by the whole workgroup: `norm_*`'s
+// two-pass statistics, centered (a layer norm) or not (the mean taken as 0, a
 // root-mean-square norm), out[i * stride] = Y(centered * inverse [* weight]
-// [+ bias]). Shared: one float per subgroup at float 0.
-void vision_row_norm(const int y_kind, uint64_t x, uint64_t out_, uint64_t stride, const bool weighted, uint64_t weight,
+// [+ bias]), the statistics spread by `SEISMIC_THREAD`, as their group sums
+// need. Shared: one float per subgroup at float 0.
+void vision_row_norm(uint64_t x, Out out_, uint64_t stride, const bool weighted, uint64_t weight,
     const int weight_kind, const bool biased, uint64_t bias, const int bias_kind, uint width, bool centered,
-    float epsilon) {
+    float epsilon, int activation) {
+    const uint tid = SEISMIC_THREAD;
+    if ((x & 15ul) == 0ul && (width & 3u) == 0u) {
+        const uint vecs = width / 4u;
+        vec4 cached[2];
+        float mean = 0.0;
+        float squares = 0.0;
+        if (centered) {
+            float sum = 0.0;
+            [[unroll]] for (uint slot = 0u; slot < 2u; ++slot) {
+                const uint v = tid + slot * gl_WorkGroupSize.x;
+                if (v < vecs) {
+                    const vec4 xv = element_vec4_at(x + uint64_t(v) * 16ul);
+                    cached[slot] = xv;
+                    sum += (xv.x + xv.y) + (xv.z + xv.w);
+                }
+            }
+            seismic_strided_from(uint, v, 2u * gl_WorkGroupSize.x, tid, vecs, gl_WorkGroupSize.x) {
+                const vec4 xv = element_vec4_at(x + uint64_t(v) * 16ul);
+                sum += (xv.x + xv.y) + (xv.z + xv.w);
+            }
+            mean = norm_mean(reduce_group_sum(sum, 0u), width);
+            [[unroll]] for (uint slot = 0u; slot < 2u; ++slot) {
+                const uint v = tid + slot * gl_WorkGroupSize.x;
+                if (v < vecs) {
+                    const vec4 cv = cached[slot] - mean;
+                    squares = norm_square(cv.x, squares);
+                    squares = norm_square(cv.y, squares);
+                    squares = norm_square(cv.z, squares);
+                    squares = norm_square(cv.w, squares);
+                }
+            }
+        } else {
+            [[unroll]] for (uint slot = 0u; slot < 2u; ++slot) {
+                const uint v = tid + slot * gl_WorkGroupSize.x;
+                if (v < vecs) {
+                    const vec4 xv = element_vec4_at(x + uint64_t(v) * 16ul);
+                    cached[slot] = xv;
+                    squares = norm_square(xv.x, squares);
+                    squares = norm_square(xv.y, squares);
+                    squares = norm_square(xv.z, squares);
+                    squares = norm_square(xv.w, squares);
+                }
+            }
+        }
+        seismic_strided_from(uint, v, 2u * gl_WorkGroupSize.x, tid, vecs, gl_WorkGroupSize.x) {
+            const vec4 cv = element_vec4_at(x + uint64_t(v) * 16ul) - mean;
+            squares = norm_square(cv.x, squares);
+            squares = norm_square(cv.y, squares);
+            squares = norm_square(cv.z, squares);
+            squares = norm_square(cv.w, squares);
+        }
+        const float inverse = norm_inverse(reduce_group_sum(squares, 0u), width, epsilon);
+        [[unroll]] for (uint slot = 0u; slot < 2u; ++slot) {
+            const uint v = tid + slot * gl_WorkGroupSize.x;
+            if (v < vecs)
+                vision_norm_publish4(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
+                    v * 4u, cached[slot], mean, inverse, activation);
+        }
+        for (uint v = tid + 2u * gl_WorkGroupSize.x; v < vecs; v += gl_WorkGroupSize.x)
+            vision_norm_publish4(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
+                v * 4u, element_vec4_at(x + uint64_t(v) * 16ul), mean, inverse, activation);
+        return;
+    }
+
+    float cached[8];
     float mean = 0.0;
+    float squares = 0.0;
     if (centered) {
         float sum = 0.0;
-        for (uint i = gl_LocalInvocationIndex; i < width; i += gl_WorkGroupSize.x)
+        [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
+            const uint i = tid + slot * gl_WorkGroupSize.x;
+            if (i < width) {
+                const float xv = element_f32_at(x + uint64_t(i) * 4ul);
+                cached[slot] = xv;
+                sum += xv;
+            }
+        }
+        seismic_strided_from(uint, i, 8u * gl_WorkGroupSize.x, tid, width, gl_WorkGroupSize.x)
             sum += element_f32_at(x + uint64_t(i) * 4ul);
-        mean = seismic_div_rn(reduce_group_sum(sum, 0u), float(width));
+        mean = norm_mean(reduce_group_sum(sum, 0u), width);
+        [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
+            const uint i = tid + slot * gl_WorkGroupSize.x;
+            if (i < width)
+                squares = norm_square(cached[slot] - mean, squares);
+        }
+    } else {
+        [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
+            const uint i = tid + slot * gl_WorkGroupSize.x;
+            if (i < width) {
+                const float xv = element_f32_at(x + uint64_t(i) * 4ul);
+                cached[slot] = xv;
+                squares = norm_square(xv, squares);
+            }
+        }
     }
-    float squares = 0.0;
-    for (uint i = gl_LocalInvocationIndex; i < width; i += gl_WorkGroupSize.x) {
-        const float value = element_f32_at(x + uint64_t(i) * 4ul) - mean;
-        squares = seismic_fma_rn(value, value, squares);
+    seismic_strided_from(uint, i, 8u * gl_WorkGroupSize.x, tid, width, gl_WorkGroupSize.x)
+        squares = norm_square(element_f32_at(x + uint64_t(i) * 4ul) - mean, squares);
+    const float inverse = norm_inverse(reduce_group_sum(squares, 0u), width, epsilon);
+    [[unroll]] for (uint slot = 0u; slot < 8u; ++slot) {
+        const uint i = tid + slot * gl_WorkGroupSize.x;
+        if (i < width)
+            vision_norm_publish1(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
+                i, cached[slot], mean, inverse, activation);
     }
-    const float inverse = inversesqrt(seismic_div_rn(reduce_group_sum(squares, 0u), float(width)) + epsilon);
-    // One expression per form, as the layer norm has always been written.
-    for (uint i = gl_LocalInvocationIndex; i < width; i += gl_WorkGroupSize.x) {
-        const float centered = element_f32_at(x + uint64_t(i) * 4ul) - mean;
-        float value;
-        if (weighted && biased)
-            value = centered * inverse * element_at(weight_kind, weight, i) + element_at(bias_kind, bias, i);
-        else if (weighted)
-            value = centered * inverse * element_at(weight_kind, weight, i);
-        else if (biased)
-            value = centered * inverse + element_at(bias_kind, bias, i);
-        else
-            value = centered * inverse;
-        element_put(y_kind, out_, uint64_t(i) * stride, value);
-    }
+    for (uint i = tid + 8u * gl_WorkGroupSize.x; i < width; i += gl_WorkGroupSize.x)
+        vision_norm_publish1(out_, stride, weighted, weight, weight_kind, biased, bias, bias_kind,
+            i, element_f32_at(x + uint64_t(i) * 4ul), mean, inverse, activation);
 }
 
 // ---------------------------------------------------------------------------
@@ -242,19 +445,27 @@ float vision_head_value(const int act, uint64_t source, bool normed, uint64_t no
     return normed ? (norm != 0ul ? x * inverse * element_f32_at(norm + uint64_t(i) * 4ul) : x * inverse) : x;
 }
 
-void vision_prepare_head(const int act, uint64_t source, uint64_t target, bool normed, uint64_t norm, float epsilon,
-    bool rotated, uint64_t coordinates, float log_base, const uint w, const uint wp) {
+void vision_prepare_head(const int act, uint64_t source, uint64_t target, bool live, bool normed, uint64_t norm,
+    float epsilon, bool rotated, uint64_t coordinates, float log_base, const uint w, const uint wp) {
     const uint lane = SEISMIC_LANE;
     const uint p = w / 4u;
     float inverse = 1.0;
-    if (normed) {
+    // The norm's sum is taken wherever a hardware subgroup holds a normed
+    // row (its two logical subgroups on 64 lanes may hold rows of different
+    // planes); a row without one keeps 1.
+    bool summing;
+    if (seismic_steer(summing, normed)) {
         float squares = 0.0;
-        for (uint i = lane; i < w; i += 32u) {
+        seismic_strided(uint, i, lane, w, 32u) {
             const float x = element_at(act, source, i);
             squares += x * x;
         }
-        inverse = inversesqrt(seismic_div_rn(seismic_subgroup_sum_f32(squares), float(w)) + epsilon);
+        const float total = seismic_subgroup_sum_f32(squares);
+        if (summing)
+            inverse = inversesqrt(seismic_div_rn(total, float(w)) + epsilon);
     }
+    if (!live)
+        return;
     for (uint i = lane; i < w; i += 32u) {
         float x = vision_head_value(act, source, normed, norm, inverse, i);
         if (rotated) {
@@ -285,8 +496,9 @@ void vision_prepare_head(const int act, uint64_t source, uint64_t target, bool n
 // row; with them row r attends to rows [spans[2r], spans[2r + 1]), the
 // workgroup walking the union of its rows' spans. Shared: the K/V tile
 // (FLASH_KEYS x (wp + 8) f16), then FLASH_SCRATCH_FLOATS floats per subgroup.
-void vision_attend(const int act, uint64_t operands, uint64_t out_, uint rows, uint padded, uint heads,
-    const uint group, const uint w, const uint wp, float score_scale, uint64_t spans, uint tile, uint head) {
+void vision_attend(const int act, uint64_t operands, Out out_, uint rows, uint padded, uint heads,
+    const uint group, const uint w, const uint wp, float score_scale, bool has_spans, uint64_t spans, uint tile,
+    uint head) {
     const uint lane = SEISMIC_LANE;
     const uint64_t head_bytes = uint64_t(padded) * wp * 2ul;   // bytes of one head's rows
     const uint64_t head_rows = uint64_t(head) * head_bytes;
@@ -297,17 +509,34 @@ void vision_attend(const int act, uint64_t operands, uint64_t out_, uint rows, u
     const uint scratch = (FLASH_KEYS * flash_pitch(wp)) / 2u + SEISMIC_SUBGROUP * FLASH_SCRATCH_FLOATS;
     const float scale = score_scale * 1.4426950408889634;
 
-    // The keys of this lane's row, and the keys the workgroup walks.
+    // The keys of this lane's row, and the keys the workgroup walks. Every
+    // row in [tile * VISION_ATTEND_ROWS, min(tile * VISION_ATTEND_ROWS +
+    // VISION_ATTEND_ROWS, rows)) is held by at least one lane, so reducing
+    // the lanes' own bounds yields the tile's union with zero extra loads.
     uint row_first = 0u, row_end = rows, walk_first = 0u, walk_end = rows;
-    if (spans != 0ul) {
+    if (has_spans) {
         const uint span_row = min(block_row + lane % 16u, rows - 1u);
-        row_first = uint(element_i32_at(spans + uint64_t(span_row) * 8ul));
-        row_end = uint(element_i32_at(spans + uint64_t(span_row) * 8ul + 4ul));
-        walk_first = rows;
-        walk_end = 0u;
-        for (uint r = tile * VISION_ATTEND_ROWS; r < min(tile * VISION_ATTEND_ROWS + VISION_ATTEND_ROWS, rows); ++r) {
-            walk_first = min(walk_first, uint(element_i32_at(spans + uint64_t(r) * 8ul)));
-            walk_end = max(walk_end, uint(element_i32_at(spans + uint64_t(r) * 8ul + 4ul)));
+        const uint64_t span_addr = spans + uint64_t(span_row) * 8ul;
+        if ((span_addr & 7ul) == 0ul) {
+            const uvec2 span = element_uvec2_at(span_addr);
+            row_first = span.x;
+            row_end = span.y;
+        } else {
+            row_first = uint(element_i32_at(span_addr));
+            row_end = uint(element_i32_at(span_addr + 4ul));
+        }
+        const uint sg_first = seismic_redux_min_u32(row_first);
+        const uint sg_end = seismic_redux_max_u32(row_end);
+        if (lane == 0u) {
+            seismic_shared_u32[SEISMIC_SUBGROUP] = sg_first;
+            seismic_shared_u32[SEISMIC_SUBGROUPS + SEISMIC_SUBGROUP] = sg_end;
+        }
+        barrier();
+        walk_first = seismic_shared_u32[0u];
+        walk_end = seismic_shared_u32[SEISMIC_SUBGROUPS];
+        for (uint s = 1u; s < SEISMIC_SUBGROUPS; ++s) {
+            walk_first = min(walk_first, seismic_shared_u32[s]);
+            walk_end = max(walk_end, seismic_shared_u32[SEISMIC_SUBGROUPS + s]);
         }
     }
 
@@ -317,7 +546,8 @@ void vision_attend(const int act, uint64_t operands, uint64_t out_, uint rows, u
     const uint windows = (wp + VISION_WINDOW - 1u) / VISION_WINDOW;
     for (uint pass = 0u; pass < windows; ++pass) {
         const uint column0 = pass * VISION_WINDOW;
-        flash_output_clear(wp, VISION_WINDOW, o);
+        const uint pass_w = min(VISION_WINDOW, wp - column0);
+        flash_output_clear(pass_w, VISION_WINDOW, o);
         flash_softmax softmax = flash_softmax_start();
         for (uint first = walk_first; first < walk_end; first += FLASH_KEYS) {
             barrier();
@@ -334,26 +564,26 @@ void vision_attend(const int act, uint64_t operands, uint64_t out_, uint rows, u
             }
             const float alpha = flash_online(softmax, s);
             const uint p_half = flash_publish_probabilities(scratch, s);
-            flash_rescale(scratch, alpha, wp, VISION_WINDOW, o);
+            flash_rescale(scratch, alpha, pass_w, VISION_WINDOW, o);
             barrier();
             flash_stage(ELEMENT_F16, values, uint64_t(wp), 0ul, int(first), int(rows), wp, 0u);
             barrier();
-            flash_accumulate(p_half, 0u, wp, VISION_WINDOW, column0, o);
+            flash_accumulate(p_half, 0u, wp, pass_w, column0, o);
         }
         const float denominator = flash_denominator(softmax);
 
         barrier();
         // Unrolled, so every fragment index is a constant.
         [[unroll]] for (uint q = 0u; q < VISION_WINDOW / 2u; ++q) {
-            if (q >= flash_window(wp, VISION_WINDOW) / 2u)
+            if (q >= flash_window(pass_w, VISION_WINDOW) / 2u)
                 break;
             const float value = flash_output_value(o, scratch, q);
             const uint r = flash_output_row(q);
             const float row_denominator = seismic_shuffle(denominator, r);
             const uint row = block_row + r;
-            const uint column = flash_output_column(wp, VISION_WINDOW, column0, q);
+            const uint column = flash_output_column(pass_w, VISION_WINDOW, column0, q);
             if (row < rows && column < w)
-                element_put(act, out_, uint64_t(row) * width + uint64_t(head) * w + column,
+                out_put(out_, uint64_t(row) * width + uint64_t(head) * w + column,
                     seismic_div_rn(value, row_denominator));
         }
     }

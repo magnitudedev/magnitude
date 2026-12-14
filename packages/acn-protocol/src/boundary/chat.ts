@@ -2,9 +2,12 @@ import { Rpc } from "@effect/rpc"
 import { Schema } from "effect"
 import { replaySafe } from "../transport/recovery"
 import { ServableModelsUnavailable } from "../errors"
+import { RawMessageUploads } from "../schemas/attachments"
 import { optional } from "../schemas/codec"
-import { MessageId, SessionId } from "../schemas/identifier"
+import { AttachmentId, MessageId, SessionId } from "../schemas/identifier"
 import {
+  ChatAttachmentContent,
+  ChatAttachmentRejected,
   ChatBusy,
   ChatModelDefaultsFailed,
   ChatNotFound,
@@ -44,6 +47,7 @@ export type RequestedResponseSettings = typeof RequestedResponseSettings.Type
 // IDs are any non-empty string when stored; what may be requested is bounded.
 const chatId = SessionId.pipe(Schema.maxLength(128))
 const messageId = MessageId.pipe(Schema.maxLength(128))
+const attachmentId = AttachmentId.pipe(Schema.maxLength(128))
 
 const model = ServingModelId.pipe(Schema.maxLength(1024))
 const reasoningEffort = optional(ResponseReasoningEffort.pipe(Schema.maxLength(32)))
@@ -77,12 +81,13 @@ const distinct = (ids: ReadonlyArray<MessageId>) => new Set(ids).size === ids.le
 export const ChatMessagePayload = Schema.Struct({
   chatId,
   messageId,
-  text: Schema.String.pipe(
-    Schema.maxLength(1_048_576),
-    Schema.filter((text) => text.trim().length > 0 || "Enter a message first.")
-  ),
+  text: Schema.String.pipe(Schema.maxLength(1_048_576)),
+  uploads: Schema.optionalWith(RawMessageUploads, { default: () => [] }),
   ...response,
-}).pipe(Schema.filter((payload) => distinct([payload.messageId, payload.responseId])))
+}).pipe(
+  Schema.filter((payload) => payload.text.trim().length > 0 || payload.uploads.length > 0 || "Enter a message first."),
+  Schema.filter((payload) => distinct([payload.messageId, payload.responseId])),
+)
 export type ChatMessagePayload = typeof ChatMessagePayload.Type
 
 export const ChatRetryPayload = Schema.Struct({
@@ -116,6 +121,12 @@ export const ChatListPayload = Schema.Struct({
 })
 export type ChatListPayload = typeof ChatListPayload.Type
 
+export const ChatAttachmentReadPayload = Schema.Struct({
+  chatId,
+  attachmentId,
+})
+export type ChatAttachmentReadPayload = typeof ChatAttachmentReadPayload.Type
+
 const chat = Schema.Struct({ chatId })
 
 export const Chat = {
@@ -128,12 +139,12 @@ export const Chat = {
   start: Rpc.make("StartChat", {
     payload: ChatMessagePayload,
     success: Schema.Void,
-    error: Schema.Union(InvalidChatRequest, ServableModelsUnavailable, ChatStorageFailed),
+    error: Schema.Union(InvalidChatRequest, ChatAttachmentRejected, ServableModelsUnavailable, ChatStorageFailed),
   }).pipe(replaySafe),
   send: Rpc.make("SendChatMessage", {
     payload: ChatMessagePayload,
     success: Schema.Void,
-    error: Schema.Union(ChatNotFound, ChatBusy, InvalidChatRequest, ServableModelsUnavailable, ChatStorageFailed),
+    error: Schema.Union(ChatNotFound, ChatBusy, InvalidChatRequest, ChatAttachmentRejected, ServableModelsUnavailable, ChatStorageFailed),
   }).pipe(replaySafe),
   retry: Rpc.make("RetryChatResponse", {
     payload: ChatRetryPayload,
@@ -174,6 +185,12 @@ export const Chat = {
     payload: Schema.Struct({ model }),
     success: Schema.Void,
     error: ChatModelDefaultsFailed,
+  }).pipe(replaySafe),
+  /** Reads a stored attachment's bytes (images) or extracted text (documents/text files). */
+  readAttachment: Rpc.make("ReadChatAttachment", {
+    payload: ChatAttachmentReadPayload,
+    success: ChatAttachmentContent,
+    error: Schema.Union(ChatNotFound, InvalidChatRequest, ChatStorageFailed),
   }).pipe(replaySafe),
   /** The chat as it is, then each settlement's changes to it and its running response, until it is removed. */
   watch: Rpc.make("WatchChat", {

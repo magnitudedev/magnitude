@@ -19,7 +19,9 @@
 //! W1 owns the internals behind `internals::Module`.
 
 use crate::device::DeviceValues;
+pub use crate::entry::TensorAccess;
 use crate::entry::{ElementBindings, LogicalEntry, ResultClass};
+pub use crate::expr::CmpOp;
 use crate::ids::{EntryContent, EntryId, ModuleHash, RepresentationId, StableEntryId};
 use crate::registry::{self, BackendName, RepresentationAccess, RepresentationKind};
 use crate::span::Span;
@@ -119,6 +121,9 @@ pub enum DiagnosticRule {
     Placement,
     Atomic,
     Recursion,
+    /// A body nested deeper than a checked program may be, which bounds the
+    /// stack its decode needs.
+    Nesting,
     NativeDeclaration,
 }
 
@@ -137,6 +142,7 @@ impl DiagnosticRule {
             Self::Placement => "Placement",
             Self::Atomic => "Atomic",
             Self::Recursion => "Recursion",
+            Self::Nesting => "Nesting",
             Self::NativeDeclaration => "NativeDeclaration",
         }
     }
@@ -358,6 +364,22 @@ pub fn check_source(sources: SourceSet) -> Result<CheckedModule, SourceError> {
 /// generated code is derived from the source read, and every declared
 /// parameter must be read by it or by the declaration. The only
 /// source-side constructor of a [`CheckedModule`].
+/// Like [`check_source_with`], but skips reading and source-deriving GPU
+/// native implementations (checking only `.seismic` declarations and CPU
+/// native assets). Used by `source::NativeAssets::CpuOnly`.
+pub(crate) fn check_source_cpu_only<E>(
+    sources: SourceSet,
+    read: &mut NativeReader<'_, E>,
+) -> Result<CheckedModule, CheckFailure<E>> {
+    let sources = sources
+        .canonicalized()
+        .map_err(|diagnostics| CheckFailure::Source(SourceError::new(diagnostics)))?;
+    let (module, assets) = internals::check_cpu_only(sources, read)?;
+    let mut checked = CheckedModule::decoded(module);
+    checked.assets = assets;
+    Ok(checked)
+}
+
 pub fn check_source_with<E>(
     sources: SourceSet,
     read: &mut NativeReader<'_, E>,
@@ -371,13 +393,14 @@ pub fn check_source_with<E>(
     Ok(checked)
 }
 
-/// A native implementation's source, includes expanded, and the constants of
-/// its module: a rendered source defines `SEISMIC_CONST_NAME` for each it
-/// names.
+/// A native implementation's source, includes expanded, and the constants and
+/// constant functions of its module: a rendered source defines
+/// `SEISMIC_CONST_NAME` for each it names.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeAsset<'a> {
     pub text: &'a str,
     pub constants: &'a [(String, u64)],
+    pub functions: &'a [ConstantFunction],
 }
 
 /// An opaque checked semantic object: source semantics, types, effects,
@@ -392,21 +415,54 @@ pub struct CheckedModule {
     /// heap: they are most of a bundle, and a process reads one backend's.
     pub(crate) assets: std::collections::BTreeMap<(EntryId, BackendName), Cow<'static, str>>,
     /// Each native implementation's declarations at element bindings, one
-    /// per combination of the values of the element reads it makes, formed
-    /// when first asked for (`native_implementation_at`).
+    /// per vector of the values of the element reads it makes at bindings
+    /// asked for, formed when first asked for (`native_implementation_at`).
     bound: Arc<[std::sync::OnceLock<BoundImplementation>]>,
 }
 
 /// A native implementation's declarations at element bindings: one per
-/// combination of the values of its element reads (`operands(W)`,
-/// `form(W, NAME)`). Digit i of a slot's index, in base
-/// `values[i].len()`, is the position of `reads[i]`'s value in `values[i]`,
-/// every value it takes over the registry's representations.
+/// vector of the values its element reads (`operands(W)`, `form(W, NAME)`,
+/// ..) take at the bindings asked for, so what it holds grows with the
+/// formations asked for, never with every combination the registry's
+/// representations could give.
 #[derive(Debug)]
 struct BoundImplementation {
+    /// The reads, each once: element i of a key is read i's value.
     reads: Vec<(String, ElementQuery)>,
-    values: Vec<Vec<u64>>,
-    slots: Vec<std::sync::OnceLock<NativeImplementation>>,
+    formed: Formed,
+}
+
+/// Formed implementations by key, append-only: a key's position is taken
+/// once under the lock, and its implementation lives in a chunk that never
+/// moves (chunk k holds positions 2^k - 1 .. 2^(k+1) - 1), so a reference to
+/// it lives as long as the module.
+#[derive(Debug)]
+struct Formed {
+    positions: std::sync::Mutex<std::collections::HashMap<Vec<u64>, usize>>,
+    chunks: [std::sync::OnceLock<Box<[std::sync::OnceLock<NativeImplementation>]>>; usize::BITS as usize],
+}
+
+impl Formed {
+    fn new() -> Self {
+        Self {
+            positions: Default::default(),
+            chunks: std::array::from_fn(|_| std::sync::OnceLock::new()),
+        }
+    }
+
+    /// The implementation at `key`, formed by `form` when first asked for.
+    fn get_or_form(&self, key: Vec<u64>, form: impl FnOnce() -> NativeImplementation) -> &NativeImplementation {
+        let position = {
+            let mut positions = self.positions.lock().expect("no thread panics holding the positions");
+            let next = positions.len();
+            *positions.entry(key).or_insert(next)
+        };
+        let chunk = (position + 1).ilog2() as usize;
+        let chunk_start = (1usize << chunk) - 1;
+        self.chunks[chunk]
+            .get_or_init(|| (0..1usize << chunk).map(|_| std::sync::OnceLock::new()).collect())[position - chunk_start]
+            .get_or_init(form)
+    }
 }
 
 impl CheckedModule {
@@ -420,6 +476,14 @@ impl CheckedModule {
     /// exports them.
     pub fn constants(&self) -> &[(String, u64)] {
         &self.inner.constants
+    }
+
+    /// The module constant functions (`const NAME(P, ..) = EXPR`), in
+    /// source order: any expression of the module calls each, every native
+    /// reads each as `SEISMIC_CONST_NAME(ARG, ..)`, and the generated Rust
+    /// API exports them.
+    pub fn constant_functions(&self) -> &[ConstantFunction] {
+        &self.inner.constant_functions
     }
 
     /// Every exported entry, in declaration order.
@@ -450,7 +514,7 @@ impl CheckedModule {
 
     /// The native implementation of an entry for a backend at element
     /// bindings `bindings`, every element read substituted: formed once per
-    /// combination of the values it reads, and shared by every caller
+    /// vector of the values it reads there, and shared by every caller
     /// after. `None` when the backend has none, or it does not form at
     /// `bindings` ([`NativeImplementation::at_elements`]).
     pub fn native_implementation_at(
@@ -465,35 +529,23 @@ impl CheckedModule {
             .iter()
             .position(|native| native.entry == entry && native.backend == backend)?;
         let native = &self.inner.native_implementations[index];
-        let bound = self.bound[index].get_or_init(|| {
-            let reads = native.element_reads();
-            let values = reads
-                .iter()
-                .map(|(_, query)| query.values())
-                .collect::<Vec<_>>();
-            let slots = (0..values.iter().map(Vec::len).product::<usize>())
-                .map(|_| std::sync::OnceLock::new())
-                .collect();
-            BoundImplementation {
-                reads,
-                values,
-                slots,
-            }
-        });
+        let bound = self.bound[index]
+            .get_or_init(|| BoundImplementation { reads: native.element_reads(), formed: Formed::new() });
         if bound.reads.is_empty() {
             return Some(native);
         }
-        let mut slot = 0usize;
-        for ((element, query), values) in bound.reads.iter().zip(&bound.values) {
-            let representation = bindings
-                .get(element)
-                .unwrap_or_else(|| panic!("element parameter `{element}` is bound"));
-            let digit = values
-                .binary_search(&query.of(representation)?)
-                .expect("a query's values hold each value it has");
-            slot = slot * values.len() + digit;
-        }
-        Some(bound.slots[slot].get_or_init(|| {
+        let key = bound
+            .reads
+            .iter()
+            .map(|(element, query)| {
+                query.of(
+                    bindings
+                        .get(element)
+                        .unwrap_or_else(|| panic!("element parameter `{element}` is bound")),
+                )
+            })
+            .collect::<Option<Vec<u64>>>()?;
+        Some(bound.formed.get_or_form(key, || {
             native
                 .at_elements(bindings)
                 .expect("every element read has a value at these bindings")
@@ -538,6 +590,7 @@ impl CheckedModule {
         self.assets.get(&(entry, backend)).map(|source| NativeAsset {
             text: source,
             constants: self.constants(),
+            functions: self.constant_functions(),
         })
     }
 
@@ -591,6 +644,10 @@ pub struct EntryInfo {
     pub results: Vec<ResultSummary>,
     /// The admissible bindings of the element parameters.
     pub element_domain: ElementDomain,
+    /// Element parameters binding contraction/matrix weights (rank >= 2,
+    /// read-only), resolved structurally from typed contraction and projection
+    /// roles on the entry's contract and native declarations.
+    pub matrix_weights: Vec<String>,
 }
 
 /// The admissible bindings of an entry's element parameters, computed by the
@@ -600,6 +657,21 @@ pub struct ElementDomain {
     parameters: Vec<ElementParameter>,
     conversions: Vec<ElementConversion>,
     predicates: Vec<ElementPredicate>,
+}
+
+/// How a CPU form binds an element parameter, decided by the entry's uses of
+/// it ([`ElementDomain::cpu_binding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuBinding {
+    /// A typed buffer of one dense element type: the entry stores it or
+    /// copies part of its packing axis.
+    Dense,
+    /// A weight operand: read through its decoded rows or components.
+    Weights,
+    /// An external source an entry only converts.
+    External,
+    /// A packed result a conversion writes.
+    Packed,
 }
 
 /// One element parameter and every use the entry makes of it.
@@ -617,9 +689,15 @@ pub struct ElementUses {
     pub component_read: bool,
     /// The component additionally requires an interpreted integer code.
     pub integer_code_read: bool,
+    /// A same-element sub-record store, `tensor[...]` allocation, or writable
+    /// intrinsic operand requiring `ReadWrite` dense storage (any dense dtype,
+    /// including integer and bool).
     pub stored: bool,
-    /// A `&mut` parameter, or a store of whole trailing matrices
-    /// (`registry::record_writable`).
+    /// A scalar/elementwise float store requiring `ReadWrite` dense float
+    /// storage (`f32`, `f16`, `bf16`).
+    pub float_stored: bool,
+    /// A `&mut` parameter, a result tensor leaf, or a store of whole trailing
+    /// matrices (`registry::record_writable`).
     pub record_stored: bool,
     pub conversion_source: bool,
     /// `to_owned` of a view selecting part of the packing axis.
@@ -753,6 +831,7 @@ impl ElementUses {
             component_read,
             integer_code_read,
             stored,
+            float_stored,
             record_stored,
             conversion_source,
             partial_copy,
@@ -761,6 +840,7 @@ impl ElementUses {
         self.component_read |= component_read;
         self.integer_code_read |= integer_code_read;
         self.stored |= stored;
+        self.float_stored |= float_stored;
         self.record_stored |= record_stored;
         self.conversion_source |= conversion_source;
         self.partial_copy |= partial_copy;
@@ -769,6 +849,7 @@ impl ElementUses {
     /// Whether an element parameter with these uses may be bound to `representation`.
     pub fn admits(self, representation: RepresentationId) -> bool {
         let info = registry::representation_info(representation);
+        let dense = matches!(info.kind, RepresentationKind::Dense(_));
         let dense_float = matches!(
             info.kind,
             RepresentationKind::Dense(DType::F32 | DType::F16 | DType::BF16)
@@ -778,23 +859,28 @@ impl ElementUses {
                 info.kind,
                 RepresentationKind::Packed(_) | RepresentationKind::PackedRows(_)
             ) && registry::decode_recipe(representation, DType::F32).is_some());
-        info.decoded.is_float()
-            && (!self.stored || (info.access == RepresentationAccess::ReadWrite && dense_float))
+        (!self.stored || (info.access == RepresentationAccess::ReadWrite && dense))
+            && (!self.float_stored
+                || (info.access == RepresentationAccess::ReadWrite && dense_float))
             && (!self.record_stored || registry::record_writable(representation))
             && (!self.decoded_read
-                || (matches!(
-                    info.access,
-                    RepresentationAccess::ReadWrite | RepresentationAccess::ReadOnly
-                ) && decodable))
+                || (info.decoded.is_float()
+                    && matches!(
+                        info.access,
+                        RepresentationAccess::ReadWrite | RepresentationAccess::ReadOnly
+                    )
+                    && decodable))
             && (!self.component_read
-                || registry::decode_recipe(representation, DType::F32).is_some())
+                || (info.decoded.is_float()
+                    && registry::decode_recipe(representation, DType::F32).is_some()))
             && (!self.integer_code_read
-                || registry::decode_recipe(representation, DType::F32).is_some_and(|recipe| {
-                    recipe
-                        .component(registry::QuantizedComponent::Code)
-                        .is_some()
-                }))
-            && (!self.partial_copy || matches!(info.kind, RepresentationKind::Dense(_)))
+                || (info.decoded.is_float()
+                    && registry::decode_recipe(representation, DType::F32).is_some_and(|recipe| {
+                        recipe
+                            .component(registry::QuantizedComponent::Code)
+                            .is_some()
+                    })))
+            && (!self.partial_copy || (info.decoded.is_float() && dense))
     }
 }
 
@@ -823,23 +909,37 @@ impl ElementDomain {
         &self.predicates
     }
 
-    /// Whether element parameter `name` is a weight the entry only reads:
-    /// neither stored nor copied, not a conversion's target, and not only a
-    /// conversion's source (a CPU form's weight operand).
-    pub fn read_as_weight(&self, name: &str) -> bool {
-        let converted = self
+    /// How a CPU form binds element parameter `name`, derived from how the
+    /// entry uses it; `None` when it uses it in no way a binding serves
+    /// (never reads, stores or converts it), which the CPU native
+    /// declaration rejects.
+    ///
+    /// Weights is the binding of every read: it decodes any readable
+    /// representation, dense included, so a read needs no other. Dense is
+    /// the binding of a store or a copy of part of the packing axis, which
+    /// only a typed buffer of a dense element type accepts.
+    pub fn cpu_binding(&self, name: &str) -> Option<CpuBinding> {
+        if self
             .conversions
             .iter()
-            .any(|conversion| conversion.target == ElementTarget::Parameter(name.to_owned()));
-        self.parameters
+            .any(|conversion| conversion.target == ElementTarget::Parameter(name.to_owned()))
+        {
+            return Some(CpuBinding::Packed);
+        }
+        let uses = self
+            .parameters
             .iter()
-            .find(|parameter| parameter.name == name)
-            .is_some_and(|parameter| {
-                let uses = parameter.uses;
-                !converted
-                    && !(uses.stored || uses.partial_copy)
-                    && !(uses.conversion_source && !uses.decoded_read)
-            })
+            .find(|parameter| parameter.name == name)?
+            .uses;
+        if uses.stored || uses.float_stored || uses.partial_copy {
+            Some(CpuBinding::Dense)
+        } else if uses.decoded_read || uses.component_read {
+            Some(CpuBinding::Weights)
+        } else if uses.conversion_source {
+            Some(CpuBinding::External)
+        } else {
+            None
+        }
     }
 
     /// Whether parameter names are unique and every conversion and predicate
@@ -957,6 +1057,10 @@ pub enum SignatureType {
     Range,
 }
 
+/// The most segments a `segmented` projection has
+/// ([`NativeImplementation::segments`]).
+pub const PROJECTION_SEGMENTS: usize = 8;
+
 /// One direct top-level native implementation attached to a checked entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeImplementation {
@@ -983,7 +1087,7 @@ pub struct NativeImplementation {
     pub launch_records: Vec<(usize, Vec<RecordPort>)>,
     /// The `where` condition restricting admissible parameter
     /// configurations. It reads only static dimensions, parameters and the
-    /// elements (`operands(W)`, `form(W, NAME)`, `packed(W)`, `unit_columns(W)`), whose reads make the
+    /// elements (`operands(W)`, `form(W, NAME)`, `packed(W)`, `dense_bytes(W)`, `unit_columns(W)`, `axis(W, NAME)`, `row_bytes(W, PART, VALUES)`), whose reads make the
     /// configurations the implementation's at its bindings
     /// ([`Self::at_elements`]).
     pub constraint: Option<NativeCondition>,
@@ -993,6 +1097,66 @@ pub struct NativeImplementation {
     pub launches: Vec<NativeLaunch>,
     /// The launches a call dispatches more than once.
     pub repeat: Option<NativeRepeat>,
+    /// The CPU operator's formation of the operands its `project` line
+    /// names: a launch whose body the build generates.
+    pub formation: Option<NativeFormation>,
+    /// A `segmented` projection's grouping of its weights: the weights each
+    /// segment serves (one, or a pair), segment by segment. Its kernel never
+    /// states it: the ABI prefix renders it (`SEISMIC_PROJECTION_SEGMENTS`,
+    /// `SEISMIC_SEGMENT_WEIGHTS_<s>`), and the projection library reads it
+    /// from there alone.
+    pub segments: Option<Vec<usize>>,
+    /// For a `segmented` projection, whether each segment's weights accumulate
+    /// in the reference order (`SEISMIC_SEGMENT_ORDERED_<s>`), parallel to
+    /// `segments`; empty otherwise.
+    pub ordered_segments: Vec<bool>,
+}
+
+/// The CPU operator's formation launch (`<entry>_form`, ordinal `launch`)
+/// and the operands it forms, in order. Its grid is the operator's: one
+/// work item a part of a row of every operand's rows in turn, a row's parts
+/// whole Q8 blocks (`ceil_div(width, Q8_VALUES * rows)` a row, `rows`
+/// every operand's together), a row taken as NVFP4 operands formed whole
+/// by its first part.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeFormation {
+    pub launch: u32,
+    pub operands: Vec<NativeFormedOperand>,
+}
+
+/// One operand a formation forms: `rows` rows of `width` values from
+/// `values`, in `groups` runs of `width` columns of each row (group-major).
+/// The formed rows go to scratch buffer `staged` and, where `formed` holds,
+/// their Q8 blocks to `quantized` (both by ordinal), as
+/// tiles where the condition `tiles` holds and every one of `weights` (its
+/// products' weight parameters, by ordinal) takes them; the rows are NVFP4
+/// operands where every weight takes them, and where only some do, the
+/// buffer holds the NVFP4 copy after the rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeFormedOperand {
+    pub values: NativeFormedValues,
+    pub rows: NativeNatExpr,
+    pub width: NativeNatExpr,
+    pub groups: NativeNatExpr,
+    pub staged: u32,
+    pub quantized: u32,
+    pub formed: NativeCondition,
+    pub weights: Vec<u32>,
+    pub tiles: NativeCondition,
+}
+
+/// The values a formation forms an operand from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeFormedValues {
+    /// The rows of the tensor parameter the buffer `staged`'s operand names
+    /// (`NativeOperand::Formed`, with its norm), each the row `at` (a
+    /// `tensor[ROWS] i32` parameter, by ordinal) names where it names one,
+    /// only rows `first[0]` to `first[0] + count[0]` where `within` names
+    /// the `[first, count]` (`tensor[1] i32` parameters, by ordinal).
+    Parameter { at: Option<u32>, within: Option<[u32; 2]> },
+    /// The rows the entry's function computes, one whole row a call
+    /// (`fn FUNCTION(cx, row, out, shared)`).
+    Function(String),
 }
 
 /// Consecutive launches a call dispatches in order `count` times, each round
@@ -1031,18 +1195,13 @@ impl<I: std::borrow::Borrow<NativeImplementation>> std::ops::Deref for DeviceBou
 impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
     /// Each parameter's default at the static dimensions `dimension`
     /// supplies, in declaration order: the implementation's own, then each
-    /// launch's.
+    /// launch's. Later defaults may read earlier parameters in scope.
     pub fn parameter_defaults(
         &self,
         dimension: &impl Fn(&str) -> Option<u64>,
     ) -> Result<Vec<u64>, NativeSpecializationError> {
-        let implementation = self.implementation();
-        implementation
-            .params
-            .iter()
-            .chain(implementation.launches.iter().flat_map(|launch| &launch.params))
-            .map(|parameter| parameter.default.value(&parameter.name, &parameter.values, dimension))
-            .collect()
+        self.implementation()
+            .resolve_choices(dimension, |parameter| &parameter.default)
     }
 
     /// The bound implementation.
@@ -1073,6 +1232,28 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
         &self,
         statics: &NativeSpecialization,
     ) -> Result<NativeSpecialization, NativeSpecializationError> {
+        self.preferred_specialization(statics, |parameter| &parameter.default)
+    }
+
+    /// The numerical-validation reference configuration at the given static
+    /// values: every parameter at its declared `reference` (falling back to
+    /// `default` when `reference` is `None`) when that configuration is
+    /// admissible; otherwise the first admissible configuration trying each
+    /// parameter's reference value first.
+    pub fn reference_specialization(
+        &self,
+        statics: &NativeSpecialization,
+    ) -> Result<NativeSpecialization, NativeSpecializationError> {
+        self.preferred_specialization(statics, |parameter| {
+            parameter.reference.as_ref().unwrap_or(&parameter.default)
+        })
+    }
+
+    fn preferred_specialization(
+        &self,
+        statics: &NativeSpecialization,
+        pick: impl Fn(&NativeParameter) -> &NativeDefault,
+    ) -> Result<NativeSpecialization, NativeSpecializationError> {
         let implementation = self.implementation();
         if let Some(name) = implementation
             .statics
@@ -1081,7 +1262,7 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
         {
             return Err(NativeSpecializationError::MissingStatic(name.clone()));
         }
-        let ordered = implementation.defaults_first(statics)?;
+        let ordered = implementation.ordered_first(statics, pick)?;
         let mut first = None;
         ordered.as_ref().walk_admissible(statics, |configuration| {
             first = Some(configuration.clone());
@@ -1089,27 +1270,157 @@ impl<I: std::borrow::Borrow<NativeImplementation>> DeviceBound<I> {
         })?;
         first.ok_or(NativeSpecializationError::Inadmissible)
     }
+
+    /// Check a complete specialization against the device-bound declaration.
+    pub fn validate(
+        &self,
+        specialization: &NativeSpecialization,
+    ) -> Result<(), NativeSpecializationError> {
+        self.implementation().validate(specialization)
+    }
+
+    /// Whether `launch` is reachable under `specialization` on this device.
+    pub fn reachable(&self, specialization: &NativeSpecialization, launch: usize) -> bool {
+        self.implementation().reachable(specialization, launch)
+    }
+
+    /// Whether some configuration satisfies the declaration's `where` at `statics`.
+    pub fn admits(&self, statics: &NativeSpecialization) -> Result<(), NativeSpecializationError> {
+        self.implementation().admits(statics)
+    }
+
+    /// Each scratch buffer's largest charge at `dimension` across admitted configurations.
+    pub fn scratch_bound(
+        &self,
+        dimension: &impl Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<u64>, NativeScratchBoundError> {
+        self.implementation().scratch_bound(dimension)
+    }
+
+    /// Admitted configurations distinct on scratch-reading parameters at `statics`.
+    pub fn scratch_configurations(
+        &self,
+        statics: &NativeSpecialization,
+    ) -> Result<Vec<NativeSpecialization>, NativeSpecializationError> {
+        self.implementation().scratch_configurations(statics)
+    }
+
+    /// Each scratch buffer's largest charge at `dimension` over `configurations`.
+    pub fn scratch_bound_over(
+        &self,
+        configurations: &[NativeSpecialization],
+        dimension: &impl Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<u64>, NativeScratchBoundError> {
+        self.implementation().scratch_bound_over(configurations, dimension)
+    }
+
+    /// Admitted configurations distinct on launch-guard and repeat-count parameters at `statics`.
+    pub fn launch_configurations(
+        &self,
+        statics: &NativeSpecialization,
+    ) -> Result<Vec<NativeSpecialization>, NativeSpecializationError> {
+        self.implementation().launch_configurations(statics)
+    }
+
+    /// Active-launch bitmasks per configuration in `configurations` at `dimension`.
+    pub fn launch_masks_over(
+        &self,
+        configurations: &[NativeSpecialization],
+        dimension: &impl Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<u64>, NativeScratchBoundError> {
+        self.implementation().launch_masks_over(configurations, dimension)
+    }
+
+    /// Repeat-expanded active launch counts (`before + body * rounds + after`)
+    /// per configuration in `configurations` at `dimension`.
+    pub fn launch_counts_over(
+        &self,
+        configurations: &[NativeSpecialization],
+        dimension: &impl Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<u64>, NativeScratchBoundError> {
+        self.implementation().launch_counts_over(configurations, dimension)
+    }
+
+    /// Visit the admissible specializations at `statics` until `visit` returns false.
+    pub fn walk_admissible(
+        &self,
+        statics: &NativeSpecialization,
+        visit: impl FnMut(&NativeSpecialization) -> bool,
+    ) -> Result<(), NativeSpecializationError> {
+        self.implementation().walk_admissible(statics, visit)
+    }
+
+    /// Like [`Self::walk_admissible`], checking `keep_going` on rejected prefixes too.
+    pub fn walk_admissible_while(
+        &self,
+        statics: &NativeSpecialization,
+        keep_going: impl FnMut() -> bool,
+        visit: impl FnMut(&NativeSpecialization) -> bool,
+    ) -> Result<(), NativeSpecializationError> {
+        self.implementation().walk_admissible_while(statics, keep_going, visit)
+    }
+
+    /// Visit the first admissible configuration for each `leading` assignment satisfying `within`.
+    pub fn walk_admitted_within(
+        &self,
+        statics: &NativeSpecialization,
+        leading: &[(Option<usize>, &str)],
+        within: impl FnMut(&NativeSpecialization) -> bool,
+        visit: impl FnMut(&NativeSpecialization) -> bool,
+    ) -> Result<(), NativeSpecializationError> {
+        self.implementation().walk_admitted_within(statics, leading, within, visit)
+    }
+
+    /// Visit the first admissible configuration for each admitted assignment of `leading`.
+    pub fn walk_admitted_of(
+        &self,
+        statics: &NativeSpecialization,
+        leading: &[String],
+        visit: impl FnMut(&NativeSpecialization) -> bool,
+    ) -> Result<(), NativeSpecializationError> {
+        self.implementation().walk_admitted_of(statics, leading, visit)
+    }
+
+    /// Visit admissible specializations changing exactly `moved` parameters from `base`.
+    pub fn walk_admissible_moving(
+        &self,
+        base: &NativeSpecialization,
+        moved: &[(Option<usize>, &str)],
+        after: Option<&[u64]>,
+        keep_going: impl FnMut() -> bool,
+        visit: impl FnMut(&NativeSpecialization) -> bool,
+    ) -> Result<(), NativeSpecializationError> {
+        self.implementation().walk_admissible_moving(base, moved, after, keep_going, visit)
+    }
 }
 
 impl OnDevice {
-    /// The implementation with every parameter's default resolved at
-    /// `statics` and stated as its value: a change to the parameters'
-    /// listed values ([`Self::adjusted`]) then keeps each default where
-    /// its declaration put it, whatever `least` or `greatest` would pick
-    /// over the new values.
+    /// The implementation with every parameter's default (and validation
+    /// reference, when distinct) resolved at `statics` and stated as its
+    /// value: a change to the parameters' listed values ([`Self::adjusted`])
+    /// then keeps each default and reference where its declaration put it,
+    /// whatever `least` or `greatest` would pick over the new values.
     pub fn with_defaults_at(
         mut self,
         statics: &NativeSpecialization,
     ) -> Result<Self, NativeSpecializationError> {
         let dimension = |name: &str| statics.static_value(name);
+        let defaults = self.0.resolve_choices(&dimension, |parameter| &parameter.default)?;
+        let references = self.0.resolve_choices(&dimension, |parameter| {
+            parameter.reference.as_ref().unwrap_or(&parameter.default)
+        })?;
         let implementation = &mut self.0;
-        for parameter in implementation
+        for ((parameter, default_value), reference_value) in implementation
             .params
             .iter_mut()
             .chain(implementation.launches.iter_mut().flat_map(|launch| &mut launch.params))
+            .zip(defaults)
+            .zip(references)
         {
-            let value = parameter.default.value(&parameter.name, &parameter.values, &dimension)?;
-            parameter.default = NativeDefault::Value(NativeNatExpr::Constant(value));
+            parameter.default = NativeDefault::Value(NativeNatExpr::Constant(default_value));
+            if parameter.reference.is_some() || reference_value != default_value {
+                parameter.reference = Some(NativeDefault::Value(NativeNatExpr::Constant(reference_value)));
+            }
         }
         Ok(self)
     }
@@ -1137,7 +1448,7 @@ impl OnDevice {
 
 impl NativeImplementation {
     /// The implementation as formed at `bindings`: every element read
-    /// (`operands(W)`, `form(W, NAME)`, `packed(W)`, `unit_columns(W)`) is its value for the representation
+    /// (`operands(W)`, `form(W, NAME)`, `packed(W)`, `dense_bytes(W)`, `unit_columns(W)`, `axis(W, NAME)`, `row_bytes(W, PART, VALUES)`) is its value for the representation
     /// `W` is bound to. The checker admits element reads only over the
     /// entry's element parameters, and a formation binds every one of them.
     /// `None` when a read has no value at its binding (`unit_columns(U)`
@@ -1173,11 +1484,111 @@ impl NativeImplementation {
     }
 
     /// The implementation as every device offers it, when it reads no
-    /// `device.NAME`: its defaults are then the same on every device.
-    /// `None` when it reads one; it is then bound only on a device
-    /// ([`Self::at_device`]).
+    /// `device.NAME` anywhere, its launches' geometry included: bound as it
+    /// is. `None` when it reads one; it is then bound only on a device
+    /// ([`Self::at_device`]). Its default needs less, and is had only by
+    /// [`Self::default_specialization_without_device`].
     pub fn device_independent(&self) -> Option<DeviceBound<&Self>> {
         (!self.reads_device()).then_some(DeviceBound(self))
+    }
+
+    /// The default configuration at the given static values on no device:
+    /// the one device-free default, had when neither the parameters'
+    /// defaults nor the domain's constraints read a device property
+    /// (`device.NAME`), whatever its launches' geometry reads; `None` when
+    /// either does, so a default is only computed where it does not depend
+    /// on a device.
+    pub fn default_specialization_without_device(
+        &self,
+        statics: &NativeSpecialization,
+    ) -> Option<Result<NativeSpecialization, NativeSpecializationError>> {
+        (!self.specialization_reads_device())
+            .then(|| DeviceBound(self).default_specialization(statics))
+    }
+
+    pub fn reference_specialization_without_device(
+        &self,
+        statics: &NativeSpecialization,
+    ) -> Option<Result<NativeSpecialization, NativeSpecializationError>> {
+        (!self.specialization_reads_device())
+            .then(|| DeviceBound(self).reference_specialization(statics))
+    }
+
+    /// Whether any parameter default, reference, or domain constraint reads `device.NAME`.
+    fn specialization_reads_device(&self) -> bool {
+        let mut reads = Vec::new();
+        for parameter in self
+            .params
+            .iter()
+            .chain(self.launches.iter().flat_map(|launch| &launch.params))
+        {
+            for choice in std::iter::once(&parameter.default).chain(parameter.reference.iter()) {
+                match choice {
+                    NativeDefault::Value(value) => value.device_reads(&mut reads),
+                    NativeDefault::Least(bound) | NativeDefault::Greatest(bound) => {
+                        bound.device_reads(&mut reads);
+                    }
+                }
+            }
+        }
+        if let Some(constraint) = &self.constraint {
+            constraint.device_reads(&mut reads);
+        }
+        !reads.is_empty()
+    }
+
+    /// How this CPU native binds element parameter `name`: [`CpuBinding::Dense`]
+    /// where the declaration forms operands (for `A` and the formed source
+    /// parameter), [`CpuBinding::Weights`] where an operand is formed or
+    /// emitted under a norm of `name`, and otherwise the entry's binding
+    /// ([`ElementDomain::cpu_binding`]).
+    pub fn cpu_binding(&self, entry: &EntryInfo, name: &str) -> Option<CpuBinding> {
+        Self::cpu_binding_with_scratch(entry, &self.scratch, name)
+    }
+
+    pub(crate) fn cpu_binding_with_scratch(
+        entry: &EntryInfo,
+        scratch: &[NativeScratch],
+        name: &str,
+    ) -> Option<CpuBinding> {
+        let declared = entry
+            .element_domain
+            .parameters()
+            .iter()
+            .find(|parameter| parameter.name == name)?;
+        let parameter_has = |ordinal: u32| {
+            entry.parameters.get(ordinal as usize).is_some_and(|parameter| {
+                matches!(
+                    &parameter.kind,
+                    ParameterSummaryKind::Tensor {
+                        element: ElementSummary::Parameter(element),
+                        ..
+                    } if element == name
+                )
+            })
+        };
+        let operand_dense = scratch.iter().any(|scratch| match &scratch.operand {
+            Some(NativeOperand::Formed { parameter, .. }) => name == "A" || parameter_has(*parameter),
+            _ => false,
+        });
+        let operand_norm = scratch.iter().any(|scratch| match &scratch.operand {
+            Some(NativeOperand::Formed { norm: Some(norm), .. })
+            | Some(NativeOperand::Emitted { norm: Some(norm), .. }) => parameter_has(norm.weight),
+            _ => false,
+        });
+        let base = entry.element_domain.cpu_binding(name);
+        if operand_dense && operand_norm {
+            None
+        } else if operand_dense {
+            let dense_ok = matches!(base, None | Some(CpuBinding::Dense | CpuBinding::Weights))
+                && !declared.uses.component_read
+                && !declared.uses.integer_code_read;
+            dense_ok.then_some(CpuBinding::Dense)
+        } else if operand_norm {
+            matches!(base, None | Some(CpuBinding::Weights)).then_some(CpuBinding::Weights)
+        } else {
+            base
+        }
     }
 
     /// Whether any expression or condition of the implementation reads
@@ -1204,9 +1615,11 @@ impl NativeImplementation {
             expression: &mut dyn FnMut(&NativeNatExpr),
             condition: &mut dyn FnMut(&NativeCondition),
         ) {
-            match &parameter.default {
-                NativeDefault::Value(value) => expression(value),
-                NativeDefault::Least(bound) | NativeDefault::Greatest(bound) => condition(bound),
+            for choice in std::iter::once(&parameter.default).chain(parameter.reference.iter()) {
+                match choice {
+                    NativeDefault::Value(value) => expression(value),
+                    NativeDefault::Least(bound) | NativeDefault::Greatest(bound) => condition(bound),
+                }
             }
         }
         for declared in &self.params {
@@ -1216,6 +1629,11 @@ impl NativeImplementation {
         for scratch in &self.scratch {
             expression(&scratch.bytes);
             scratch.when.iter().for_each(&mut *condition);
+            if let Some(NativeOperand::Formed { pairs, formed, recipe, .. }) = &scratch.operand {
+                condition(pairs);
+                condition(formed);
+                expression(recipe);
+            }
         }
         for launch in &self.launches {
             for declared in &launch.params {
@@ -1229,6 +1647,11 @@ impl NativeImplementation {
         if let Some(repeat) = &self.repeat {
             expression(&repeat.count);
         }
+        for operand in self.formation.iter().flat_map(|formation| &formation.operands) {
+            expression(&operand.rows);
+            expression(&operand.width);
+            expression(&operand.groups);
+        }
     }
 
     /// The implementation with every expression and condition it holds,
@@ -1240,6 +1663,7 @@ impl NativeImplementation {
     ) -> Self {
         let parameter = |parameter: &NativeParameter| NativeParameter {
             default: parameter.default.mapped(expression, condition),
+            reference: parameter.reference.as_ref().map(|r| r.mapped(expression, condition)),
             ..parameter.clone()
         };
         Self {
@@ -1251,6 +1675,22 @@ impl NativeImplementation {
                 .map(|scratch| NativeScratch {
                     bytes: expression(&scratch.bytes),
                     when: scratch.when.as_ref().map(condition),
+                    operand: scratch.operand.as_ref().map(|operand| match operand {
+                        NativeOperand::Formed { parameter, formation, pairs, rows, norm, formed, recipe } => {
+                            NativeOperand::Formed {
+                                parameter: *parameter,
+                                formation: *formation,
+                                pairs: condition(pairs),
+                                rows: *rows,
+                                norm: *norm,
+                                formed: condition(formed),
+                                recipe: expression(recipe),
+                            }
+                        }
+                        NativeOperand::Emitted { result, rows, norm } => {
+                            NativeOperand::Emitted { result: *result, rows: *rows, norm: *norm }
+                        }
+                    }),
                     ..scratch.clone()
                 })
                 .collect(),
@@ -1269,6 +1709,19 @@ impl NativeImplementation {
             repeat: self.repeat.as_ref().map(|repeat| NativeRepeat {
                 count: expression(&repeat.count),
                 ..repeat.clone()
+            }),
+            formation: self.formation.as_ref().map(|formation| NativeFormation {
+                operands: formation
+                    .operands
+                    .iter()
+                    .map(|operand| NativeFormedOperand {
+                        rows: expression(&operand.rows),
+                        width: expression(&operand.width),
+                        groups: expression(&operand.groups),
+                        ..operand.clone()
+                    })
+                    .collect(),
+                ..formation.clone()
             }),
             ..self.clone()
         }
@@ -1316,6 +1769,22 @@ impl NativeImplementation {
             .chain((0..rounds).flat_map(move |_| first..end))
             .chain(end..self.launches.len())
     }
+
+    /// Total launches dispatched by one call when its repeat block runs
+    /// `rounds` times and `is_active(i)` identifies which static launch
+    /// ordinals are active (`dispatch_order(rounds).filter(is_active).count()`).
+    pub fn dispatch_count(&self, rounds: u64, is_active: impl Fn(usize) -> bool) -> u64 {
+        let (first, end) = self.repeat.as_ref().map_or((0, 0), |repeat| {
+            (repeat.first, repeat.first + repeat.launches)
+        });
+        let before = (0..first).filter(|&i| is_active(i)).count() as u64;
+        let body = (first..end).filter(|&i| is_active(i)).count() as u64;
+        let after = (end..self.launches.len()).filter(|&i| is_active(i)).count() as u64;
+        before
+            .checked_add(body.checked_mul(rounds).expect("repeat launch count fits u64"))
+            .and_then(|n| n.checked_add(after))
+            .expect("dispatch launch count fits u64")
+    }
 }
 
 /// A native tensor port bound through a table of its records' device
@@ -1359,7 +1828,24 @@ pub struct NativeParameter {
     pub form: bool,
     pub values: Vec<u64>,
     pub default: NativeDefault,
+    /// Optional numerical-validation oracle value. Declarations only permit
+    /// `reference` on `arithmetic` parameters, and [`OnDevice::with_defaults_at`]
+    /// also materializes it on dependent parameters whose resolved reference
+    /// differs from their resolved default. When `None`, `default` is also the
+    /// validation reference.
+    pub reference: Option<NativeDefault>,
     pub role: NativeParameterRole,
+}
+
+impl NativeParameter {
+    /// Narrow this parameter's domain to the single value `value`, updating
+    /// both its default and its optional validation reference so neither can
+    /// stay outside its listed values.
+    pub fn fix(&mut self, value: u64) {
+        self.values = vec![value];
+        self.default = NativeDefault::Value(NativeNatExpr::Constant(value));
+        self.reference = None;
+    }
 }
 
 /// How a parameter's default is chosen, over the static dimensions (the
@@ -1377,14 +1863,16 @@ pub enum NativeDefault {
 
 impl NativeDefault {
     /// The default of parameter `name` over `values` at the static
-    /// dimensions `dimension` supplies.
+    /// dimensions `dimension` supplies and the already-chosen earlier
+    /// parameters `prior` supplies.
     pub(crate) fn value(
         &self,
         name: &str,
         values: &[u64],
         dimension: &impl Fn(&str) -> Option<u64>,
+        prior: &impl Fn(&str) -> Option<u64>,
     ) -> Result<u64, NativeSpecializationError> {
-        self.chosen(name, values, dimension).map_err(|reason| NativeSpecializationError::Default {
+        self.chosen(name, values, dimension, prior).map_err(|reason| NativeSpecializationError::Default {
             parameter: name.to_owned(),
             reason,
         })
@@ -1396,11 +1884,12 @@ impl NativeDefault {
         name: &str,
         values: &[u64],
         dimension: &impl Fn(&str) -> Option<u64>,
+        prior: &impl Fn(&str) -> Option<u64>,
     ) -> Result<u64, String> {
         match self {
             Self::Value(expression) => {
                 let value =
-                    expression.evaluate(dimension, &|_| None).map_err(|error| error.to_string())?;
+                    expression.evaluate(dimension, prior).map_err(|error| error.to_string())?;
                 if values.contains(&value) {
                     Ok(value)
                 } else {
@@ -1409,7 +1898,13 @@ impl NativeDefault {
             }
             Self::Least(condition) | Self::Greatest(condition) => {
                 for value in self.order(values) {
-                    let parameter = |read: &str| (read == name).then_some(value);
+                    let parameter = |read: &str| {
+                        if read == name {
+                            Some(value)
+                        } else {
+                            prior(read)
+                        }
+                    };
                     if condition.holds(dimension, &parameter).map_err(|error| error.to_string())? {
                         return Ok(value);
                     }
@@ -1441,18 +1936,46 @@ impl NativeDefault {
     /// satisfies its condition on every device and each value before it
     /// evaluates on every device. Both are sufficient, not necessary: a
     /// refused default is stated so that its bounds show its value, such as
-    /// a `least where` with a listed value that always holds.
+    /// a `least where` with a listed value that always holds. Any earlier
+    /// parameters the default reads (`prior`) are checked at every value of
+    /// their declared domains.
     pub(crate) fn on_every_device(
         &self,
         name: &str,
         values: &[u64],
         backend: BackendName,
+        prior: &[(&str, &[u64])],
     ) -> Result<(), NativeSpecializationError> {
         use crate::device::{provided, PropertyKind};
         let mut reads = Vec::new();
+        let mut read_params = Vec::new();
         match self {
-            Self::Value(expression) => expression.device_reads(&mut reads),
-            Self::Least(condition) | Self::Greatest(condition) => condition.device_reads(&mut reads),
+            Self::Value(expression) => {
+                expression.device_reads(&mut reads);
+                expression.parameters(&mut read_params);
+            }
+            Self::Least(condition) | Self::Greatest(condition) => {
+                condition.device_reads(&mut reads);
+                condition.parameters(&mut read_params);
+            }
+        }
+        read_params.retain(|param| param != name);
+        read_params.sort();
+        read_params.dedup();
+        let mut combinations: Vec<Vec<(&str, u64)>> = vec![Vec::new()];
+        for &(pname, pvals) in prior {
+            if !read_params.iter().any(|read| read == pname) {
+                continue;
+            }
+            let mut next = Vec::with_capacity(combinations.len() * pvals.len());
+            for combo in &combinations {
+                for &v in pvals {
+                    let mut extended = combo.clone();
+                    extended.push((pname, v));
+                    next.push(extended);
+                }
+            }
+            combinations = next;
         }
         let (supports, counts): (Vec<String>, Vec<String>) = reads.into_iter().partition(|read| {
             match provided(backend, read) {
@@ -1464,65 +1987,77 @@ impl NativeDefault {
         // A `Count` stands as a dimension of its own name, ranging over
         // every whole number: the default reads no other dimension.
         let every = |read: &str| counts.iter().any(|count| count == read).then_some((0, u64::MAX));
-        let parameter = |value: u64| move |read: &str| (read == name).then_some((value, value));
-        for assignment in 0u64..1 << supports.len() {
-            let support = |read: &str| {
-                supports.iter().position(|support| support == read).map(|bit| assignment >> bit & 1)
-            };
-            let read = |read: &str| {
-                support(read).map_or_else(|| NativeNatExpr::Dimension(read.to_owned()), NativeNatExpr::Constant)
-            };
-            let default = self.mapped(&|expression| expression.with_device(&read), &|condition| {
-                condition.with_device(&read)
-            });
-            let failed = |reason: String| NativeSpecializationError::Default {
-                parameter: name.to_owned(),
-                reason: if supports.is_empty() {
-                    reason
-                } else {
-                    let device = supports
-                        .iter()
-                        .map(|read| format!("device.{read} = {}", support(read).unwrap()))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("on a device where {device}: {reason}")
-                },
-            };
-            if counts.is_empty() {
-                default.chosen(name, values, &|_| None).map_err(failed)?;
-                continue;
-            }
-            match &default {
-                Self::Value(expression) => {
-                    let (low, high) = expression
-                        .bounds(&every, &|_| None)
-                        .ok_or_else(|| failed("it may fail to evaluate on some device".to_owned()))?;
-                    if let Some(unlisted) = (low..=high).find(|value| !values.contains(value)) {
-                        return Err(failed(format!(
-                            "on some device it may be {unlisted}, which is not a listed value"
-                        )));
+        for combo in &combinations {
+            let prior_value = |read: &str| combo.iter().find(|(p, _)| *p == read).map(|(_, v)| *v);
+            let prior_bounds = |read: &str| prior_value(read).map(|v| (v, v));
+            let parameter = |value: u64| {
+                move |read: &str| {
+                    if read == name {
+                        Some((value, value))
+                    } else {
+                        prior_bounds(read)
                     }
                 }
-                Self::Least(condition) | Self::Greatest(condition) => {
-                    let mut satisfied = false;
-                    for value in self.order(values) {
-                        match condition.bounded(&every, &parameter(value)) {
-                            NativeBounded::Always(true) => {
-                                satisfied = true;
-                                break;
-                            }
-                            NativeBounded::Fallible => {
-                                return Err(failed(format!(
-                                    "its condition may fail to evaluate on some device at {value}"
-                                )));
-                            }
-                            NativeBounded::Always(false) | NativeBounded::Infallible => {}
+            };
+            for assignment in 0u64..1 << supports.len() {
+                let support = |read: &str| {
+                    supports.iter().position(|support| support == read).map(|bit| assignment >> bit & 1)
+                };
+                let read = |read: &str| {
+                    support(read).map_or_else(|| NativeNatExpr::Dimension(read.to_owned()), NativeNatExpr::Constant)
+                };
+                let default = self.mapped(&|expression| expression.with_device(&read), &|condition| {
+                    condition.with_device(&read)
+                });
+                let failed = |reason: String| NativeSpecializationError::Default {
+                    parameter: name.to_owned(),
+                    reason: if supports.is_empty() {
+                        reason
+                    } else {
+                        let device = supports
+                            .iter()
+                            .map(|read| format!("device.{read} = {}", support(read).unwrap()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("on a device where {device}: {reason}")
+                    },
+                };
+                if counts.is_empty() {
+                    default.chosen(name, values, &|_| None, &prior_value).map_err(failed)?;
+                    continue;
+                }
+                match &default {
+                    Self::Value(expression) => {
+                        let (low, high) = expression
+                            .bounds(&every, &prior_bounds)
+                            .ok_or_else(|| failed("it may fail to evaluate on some device".to_owned()))?;
+                        if let Some(unlisted) = (low..=high).find(|value| !values.contains(value)) {
+                            return Err(failed(format!(
+                                "on some device it may be {unlisted}, which is not a listed value"
+                            )));
                         }
                     }
-                    if !satisfied {
-                        return Err(failed(
-                            "no listed value satisfies its condition on every device".to_owned(),
-                        ));
+                    Self::Least(condition) | Self::Greatest(condition) => {
+                        let mut satisfied = false;
+                        for value in self.order(values) {
+                            match condition.bounded(&every, &parameter(value)) {
+                                NativeBounded::Always(true) => {
+                                    satisfied = true;
+                                    break;
+                                }
+                                NativeBounded::Fallible => {
+                                    return Err(failed(format!(
+                                        "its condition may fail to evaluate on some device at {value}"
+                                    )));
+                                }
+                                NativeBounded::Always(false) | NativeBounded::Infallible => {}
+                            }
+                        }
+                        if !satisfied {
+                            return Err(failed(
+                                "no listed value satisfies its condition on every device".to_owned(),
+                            ));
+                        }
                     }
                 }
             }
@@ -1555,27 +2090,21 @@ pub enum NativeParameterRole {
     Workers { launch: u32 },
     /// Seismic-owned, on CPU devices: the instruction-set tier the
     /// implementation runs at. `0` is the device's detected tier; `t` is the
-    /// tier of [`NativeParameterRole::TIERS`] ordinal `t - 1`.
+    /// tier of stable id `t` (`seismic_cpu_tiers::Tier::id`).
     Tier,
-}
-
-impl NativeParameterRole {
-    /// The tiers a `Tier` parameter value names, by ordinal from 1.
-    pub const TIERS: [&'static str; 6] =
-        ["x86v2", "x86v3", "x86v4", "x86v4vnni", "neon", "neondot"];
 }
 
 impl NativeParameter {
     /// The Seismic-owned parameters a CPU device adds to an implementation
     /// with `launches` launches: one participant count per launch (every
     /// participant, then each power of two below `participants`), then the
-    /// tier (the detected one, then each tier in `lower`, by
-    /// [`NativeParameterRole::TIERS`] name). Their names contain `.`, which no
+    /// tier (the detected one, then each tier in `lower`, by its stable id).
+    /// Their names contain `.`, which no
     /// declared parameter name can.
     pub fn cpu_parameters(
         launches: usize,
         participants: usize,
-        lower: &[&str],
+        lower: &[seismic_cpu_tiers::Tier],
     ) -> Vec<NativeParameter> {
         let counts = std::iter::once(0)
             .chain(
@@ -1585,14 +2114,7 @@ impl NativeParameter {
             )
             .collect::<Vec<_>>();
         let tiers = std::iter::once(0)
-            .chain(lower.iter().map(|tier| {
-                NativeParameterRole::TIERS
-                    .iter()
-                    .position(|known| known == tier)
-                    .expect("a CPU tier is one of NativeParameterRole::TIERS")
-                    as u64
-                    + 1
-            }))
+            .chain(lower.iter().map(|tier| tier.id()))
             .collect();
         (0..launches)
             .map(|launch| NativeParameter {
@@ -1602,6 +2124,7 @@ impl NativeParameter {
                 form: false,
                 values: counts.clone(),
                 default: NativeDefault::Value(NativeNatExpr::Constant(0)),
+                reference: None,
                 role: NativeParameterRole::Workers {
                     launch: launch as u32,
                 },
@@ -1613,20 +2136,11 @@ impl NativeParameter {
                 form: false,
                 values: tiers,
                 default: NativeDefault::Value(NativeNatExpr::Constant(0)),
+                reference: None,
                 role: NativeParameterRole::Tier,
             }))
             .collect()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NativeComparison {
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-    Ne,
 }
 
 /// A boolean formula over native natural-number expressions: a native
@@ -1634,7 +2148,7 @@ pub enum NativeComparison {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeCondition {
     Compare {
-        comparison: NativeComparison,
+        comparison: CmpOp,
         left: NativeNatExpr,
         right: NativeNatExpr,
     },
@@ -1658,6 +2172,68 @@ pub struct NativeScratch {
     /// keeps its ABI slot at the minimum charge and `bytes` is not
     /// evaluated. `None` is always active.
     pub when: Option<NativeCondition>,
+    /// The buffer holds one form of an operand of the call
+    /// (`NativeOperand`): the Q8 blocks of activation rows a CPU projection
+    /// multiplies, or their formed F32 rows, which the producer of those
+    /// rows may write in its epilogue. `None` for every other buffer.
+    pub operand: Option<NativeOperand>,
+    /// The result whose emitted operand the buffer serves (a producer's
+    /// `for emits` buffers: its `Emitted` forms and their arrival counters
+    /// alike). A call that emits no operand of it, which no graph pairs,
+    /// reads only its word and leaves these buffers unread. `None` for every
+    /// other buffer.
+    pub emission: Option<u32>,
+}
+
+/// An operand buffer (`projection quantized for cpu`'s `operand` buffers, a
+/// consumer's `operand rows`): one form of the activation operand of a
+/// tensor, formed once: its Q8 blocks, or (`rows`) its formed F32 rows, which
+/// exact products and NVFP4-free weights read. A graph places a consumer's
+/// buffer where the producer of its tensor emits that form, so the
+/// producer's epilogue writes it and the consumer reads it; the consumer
+/// forms it itself in a standalone call, where its tensor has no producer
+/// that emits it, and where `pairs` does not hold.
+///
+/// A consumer's operand is every form its formation writes: the Q8 blocks
+/// where `formed` holds (`INT8 == 1`), and its rows, always, which take the
+/// operand recipe `recipe` (`OperandRecipe::code`). A producer writes the
+/// forms a graph pairs it with, each as the consumer's formation would: the
+/// rows (`form_input` under the norm, else the stored values staged), the Q8
+/// blocks quantized from them, then the operand recipe applied to the rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeOperand {
+    /// The operand of tensor parameter `parameter` (its ordinal in the
+    /// entry's parameters), which launch `formation` (its ordinal) forms,
+    /// with the rows of every other buffer it reads, under `norm` where its
+    /// rows are normalized. The launch is left out where the graph pairs
+    /// every operand form it writes with an emitting producer under the same
+    /// norm and `pairs` holds of each: the call then reads only the operands,
+    /// in the producer's layout. The launch writes this form only where
+    /// `formed` holds; a rows form's rows are transformed under `recipe`
+    /// (`OperandRecipe::code`, 0 for a Q8 form).
+    Formed {
+        parameter: u32,
+        formation: u32,
+        pairs: NativeCondition,
+        rows: bool,
+        norm: Option<NativeOperandNorm>,
+        formed: NativeCondition,
+        recipe: NativeNatExpr,
+    },
+    /// The operand of result `result` (the buffer's `emission`), which the
+    /// call's launches write: its Q8 blocks, or its rows, formed under `norm`
+    /// where it has one, else the result's stored values.
+    Emitted { result: u32, rows: bool, norm: Option<NativeOperandNorm> },
+}
+
+/// The norm an operand's rows are formed under: the entry's norm weight
+/// port (`weight`) and epsilon scalar (`epsilon`), by parameter ordinal. A
+/// producer's operand stands for a consumer's only where both are bound to
+/// the same weight and epsilon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeOperandNorm {
+    pub weight: u32,
+    pub epsilon: u32,
 }
 
 /// One ordered dispatch of a native call.
@@ -1669,6 +2245,15 @@ pub struct NativeLaunch {
     pub params: Vec<NativeParameter>,
     /// Entry parameters used by this kernel beyond its launch expressions.
     pub reads: Vec<String>,
+    /// The launch of this native that computes each of this launch's rows
+    /// alone (`alike`), by ordinal: the launch's rows do not depend on how
+    /// many rows its call carries. `None` for every other launch, the
+    /// one-row launch included.
+    pub alike: Option<usize>,
+    /// The launch is a staging pass (`staging`): it forms operands another
+    /// launch reads and computes no row's result, so no row count's choice of
+    /// it makes it a row class.
+    pub staging: bool,
     /// The launch runs only when this holds; an inactive launch is not
     /// encoded, not limit-checked, and its geometry is not evaluated. It
     /// keeps its ordinal. `None` is always active.
@@ -1758,6 +2343,130 @@ impl Encoded {
     }
 }
 
+/// A module constant function (`const NAME(P, ..) = EXPR`): its body reads
+/// its parameters and nothing else but literals, so it has a value wherever
+/// its arguments do. A call of it in any expression of the module is its
+/// body at the call's arguments, and a native reads it as a preprocessor
+/// macro of every dialect (`SEISMIC_CONST_NAME(..)`), which substitutes each
+/// argument where its parameter is read and leaves each operation to the
+/// native's own arithmetic. So it is made only by [`Self::new`] (the
+/// checker's and the bundle decode's), which admits a body only where that
+/// substitution means what the declarations and the host compute: each
+/// parameter read at most once (an argument is evaluated once), and only the
+/// operations every dialect spells and types alike ([`ConstantBody`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ConstantFunctionParts")]
+pub struct ConstantFunction {
+    name: String,
+    parameters: Vec<String>,
+    body: ConstantBody,
+}
+
+/// A constant function's body: integers, its parameters' reads and the
+/// operations every dialect's arithmetic has one meaning of over any
+/// integer types. `ceil_div` (whose divisor its expansion reads twice),
+/// `min` and `max` (which a Metal integer call needs both arguments of one
+/// type for) have no representation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConstantBody {
+    Constant(u64),
+    Parameter(String),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Mul(Box<Self>, Box<Self>),
+    Div(Box<Self>, Box<Self>),
+    Rem(Box<Self>, Box<Self>),
+}
+
+impl ConstantBody {
+    /// The body in the native integer language, each parameter read a
+    /// [`NativeNatExpr::Dimension`], as a host evaluates and renders it.
+    pub fn nat(&self) -> NativeNatExpr {
+        let binary = |left: &Self, right: &Self, make: fn(Box<NativeNatExpr>, Box<NativeNatExpr>) -> NativeNatExpr| {
+            make(Box::new(left.nat()), Box::new(right.nat()))
+        };
+        match self {
+            Self::Constant(value) => NativeNatExpr::Constant(*value),
+            Self::Parameter(name) => NativeNatExpr::Dimension(name.clone()),
+            Self::Add(left, right) => binary(left, right, NativeNatExpr::Add),
+            Self::Sub(left, right) => binary(left, right, NativeNatExpr::Sub),
+            Self::Mul(left, right) => binary(left, right, NativeNatExpr::Mul),
+            Self::Div(left, right) => binary(left, right, NativeNatExpr::Div),
+            Self::Rem(left, right) => binary(left, right, NativeNatExpr::Rem),
+        }
+    }
+
+    /// Each parameter read, in order, as often as it is read.
+    fn reads<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Constant(_) => {}
+            Self::Parameter(name) => out.push(name),
+            Self::Add(left, right)
+            | Self::Sub(left, right)
+            | Self::Mul(left, right)
+            | Self::Div(left, right)
+            | Self::Rem(left, right) => {
+                left.reads(out);
+                right.reads(out);
+            }
+        }
+    }
+}
+
+/// [`ConstantFunction`] as a bundle stores it, admitted by
+/// [`ConstantFunction::new`].
+#[derive(Deserialize)]
+struct ConstantFunctionParts {
+    name: String,
+    parameters: Vec<String>,
+    body: ConstantBody,
+}
+
+impl TryFrom<ConstantFunctionParts> for ConstantFunction {
+    type Error = String;
+
+    fn try_from(parts: ConstantFunctionParts) -> Result<Self, String> {
+        Self::new(parts.name, parts.parameters, parts.body)
+    }
+}
+
+impl ConstantFunction {
+    /// Function `name` of `parameters` (each named once) and `body`, which
+    /// reads only those parameters, each at most once.
+    pub fn new(name: String, parameters: Vec<String>, body: ConstantBody) -> Result<Self, String> {
+        for (at, parameter) in parameters.iter().enumerate() {
+            if parameters[..at].contains(parameter) {
+                return Err(format!("`{parameter}` is a parameter of `{name}` twice"));
+            }
+        }
+        let mut reads = Vec::new();
+        body.reads(&mut reads);
+        for (at, read) in reads.iter().enumerate() {
+            if !parameters.iter().any(|parameter| parameter == read) {
+                return Err(format!("`{name}` reads `{read}`, which is none of its parameters"));
+            }
+            if reads[..at].contains(read) {
+                return Err(format!(
+                    "`{name}` reads its parameter `{read}` twice: a native's macro would evaluate its argument twice"
+                ));
+            }
+        }
+        Ok(Self { name, parameters, body })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn parameters(&self) -> &[String] {
+        &self.parameters
+    }
+
+    pub fn body(&self) -> &ConstantBody {
+        &self.body
+    }
+}
+
 /// Closed integer language used by native declarations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NativeNatExpr {
@@ -1765,7 +2474,7 @@ pub enum NativeNatExpr {
     Dimension(String),
     Parameter(String),
     /// `query` of the representation element parameter `W` is bound to
-    /// (`operands(W)`, `form(W, NAME)`, `packed(W)`, `unit_columns(W)`). It has a value only in an
+    /// (`operands(W)`, `form(W, NAME)`, `packed(W)`, `dense_bytes(W)`, `unit_columns(W)`, `axis(W, NAME)`, `row_bytes(W, PART, VALUES)`). It has a value only in an
     /// implementation instantiated at its bindings
     /// ([`NativeImplementation::at_elements`]).
     Element(String, ElementQuery),
@@ -1805,6 +2514,36 @@ pub enum ElementQuery {
     /// `packed(W)`: 1 where `W` is a packed representation (a packet or row
     /// layout), else 0 (dense or external).
     Packed,
+    /// `dense_bytes(W)`: the bytes of one element where `W` is a dense
+    /// dtype, else 0 (packed or external).
+    DenseBytes,
+    /// `axis(W, NAME)`: the value of decode axis NAME of `W`'s packed rows,
+    /// as the native ABI renders it (`SEISMIC_AXIS_<NAME>`,
+    /// [`crate::producers::Weight::value`]), 0 for other storage.
+    Axis(#[serde(with = "axis_name")] crate::producers::Axis),
+    /// `row_bytes(W, PART, VALUES)`: per row, the bytes of `VALUES` values
+    /// in `W`'s code-bearing or coefficient-bearing planes
+    /// ([`crate::registry::PackedRowLayout::row_bytes`]), 0 for other
+    /// storage.
+    RowBytes(crate::registry::RowPart, u64),
+    /// `dense_kind(W)`: a stable integer identifying `W`'s dense
+    /// [`crate::types::DType`] (`F16 = 1`, `BF16 = 2`, `F32 = 3`, `I32 = 4`,
+    /// `U32 = 5`, `Bool = 6`, `U64 = 7`), else 0 (packed or external).
+    DenseKind,
+}
+
+/// An axis as a bundle records it: by its ABI name.
+mod axis_name {
+    use crate::producers::Axis;
+
+    pub fn serialize<S: serde::Serializer>(axis: &Axis, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(axis.name())
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Axis, D::Error> {
+        let name = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Axis::named(&name).ok_or_else(|| serde::de::Error::custom(format!("no decode axis `{name}`")))
+    }
 }
 
 impl ElementQuery {
@@ -1815,35 +2554,39 @@ impl ElementQuery {
         match self {
             Self::Operands => Some(info.operands.code()),
             Self::Form(form) => Some(u64::from(form.of(representation))),
-            Self::UnitColumns => registry::ConversionLayout::of(&info.kind)
-                .map(|layout| u64::from(crate::repack::conversion_unit_columns(layout))),
+            Self::UnitColumns => registry::representation_conversions()
+                .iter()
+                .find(|conversion| conversion.destination == representation)
+                .map(|conversion| {
+                    u64::from(crate::repack::conversion_unit_columns(conversion.destination_layout))
+                }),
             Self::Packed => Some(u64::from(matches!(
                 info.kind,
                 registry::RepresentationKind::Packed(_) | registry::RepresentationKind::PackedRows(_)
             ))),
-        }
-    }
-
-    /// Every value the query takes over the registry's representations, in
-    /// increasing order.
-    fn values(self) -> Vec<u64> {
-        match self {
-            Self::Operands => registry::OperandRecipe::ALL.map(registry::OperandRecipe::code).to_vec(),
-            Self::Form(form) => form.values().into_iter().map(u64::from).collect(),
-            Self::UnitColumns => {
-                let mut columns: Vec<u64> = registry::representation_conversions()
-                    .iter()
-                    .map(|conversion| {
-                        u64::from(crate::repack::conversion_unit_columns(
-                            conversion.destination_layout,
-                        ))
-                    })
-                    .collect();
-                columns.sort_unstable();
-                columns.dedup();
-                columns
-            }
-            Self::Packed => vec![0, 1],
+            Self::DenseBytes => Some(match info.kind {
+                registry::RepresentationKind::Dense(dtype) => u64::from(dtype.bytes()),
+                _ => 0,
+            }),
+            Self::DenseKind => Some(match info.kind {
+                registry::RepresentationKind::Dense(dtype) => match dtype {
+                    crate::types::DType::F16 => 1,
+                    crate::types::DType::BF16 => 2,
+                    crate::types::DType::F32 => 3,
+                    crate::types::DType::I32 => 4,
+                    crate::types::DType::U32 => 5,
+                    crate::types::DType::Bool => 6,
+                    crate::types::DType::U64 => 7,
+                },
+                _ => 0,
+            }),
+            Self::Axis(axis) => Some(crate::producers::Weight::of(info).map_or(0, |weight| {
+                u64::try_from(weight.value(axis).number()).expect("a decode axis is a natural number")
+            })),
+            Self::RowBytes(part, values) => Some(match &info.kind {
+                registry::RepresentationKind::PackedRows(rows) => rows.row_bytes(part, values),
+                _ => 0,
+            }),
         }
     }
 
@@ -1854,6 +2597,10 @@ impl ElementQuery {
             Self::Form(form) => format!("form({element}, {})", form.name()),
             Self::UnitColumns => format!("unit_columns({element})"),
             Self::Packed => format!("packed({element})"),
+            Self::DenseBytes => format!("dense_bytes({element})"),
+            Self::DenseKind => format!("dense_kind({element})"),
+            Self::Axis(axis) => format!("axis({element}, {})", axis.name()),
+            Self::RowBytes(part, values) => format!("row_bytes({element}, {}, {values})", part.name()),
         }
     }
 }
@@ -2164,12 +2911,12 @@ impl NativeCondition {
                 let left = left.evaluate(dimension, parameter)?;
                 let right = right.evaluate(dimension, parameter)?;
                 Ok(match comparison {
-                    NativeComparison::Lt => left < right,
-                    NativeComparison::Le => left <= right,
-                    NativeComparison::Gt => left > right,
-                    NativeComparison::Ge => left >= right,
-                    NativeComparison::Eq => left == right,
-                    NativeComparison::Ne => left != right,
+                    CmpOp::Lt => left < right,
+                    CmpOp::Le => left <= right,
+                    CmpOp::Gt => left > right,
+                    CmpOp::Ge => left >= right,
+                    CmpOp::Eq => left == right,
+                    CmpOp::Ne => left != right,
                 })
             }
             Self::And(left, right) => {
@@ -2249,14 +2996,14 @@ impl NativeCondition {
                     return NativeBounded::Fallible;
                 };
                 let decided = match comparison {
-                    NativeComparison::Lt => (b < c).then_some(true).or((a >= d).then_some(false)),
-                    NativeComparison::Le => (b <= c).then_some(true).or((a > d).then_some(false)),
-                    NativeComparison::Gt => (a > d).then_some(true).or((b <= c).then_some(false)),
-                    NativeComparison::Ge => (a >= d).then_some(true).or((b < c).then_some(false)),
-                    NativeComparison::Eq => (a == b && b == c && c == d)
+                    CmpOp::Lt => (b < c).then_some(true).or((a >= d).then_some(false)),
+                    CmpOp::Le => (b <= c).then_some(true).or((a > d).then_some(false)),
+                    CmpOp::Gt => (a > d).then_some(true).or((b <= c).then_some(false)),
+                    CmpOp::Ge => (a >= d).then_some(true).or((b < c).then_some(false)),
+                    CmpOp::Eq => (a == b && b == c && c == d)
                         .then_some(true)
                         .or((b < c || d < a).then_some(false)),
-                    NativeComparison::Ne => (b < c || d < a)
+                    CmpOp::Ne => (b < c || d < a)
                         .then_some(true)
                         .or((a == b && b == c && c == d).then_some(false)),
                 };
@@ -2459,7 +3206,7 @@ impl NativeImplementation {
                 } else {
                     let default = parameter
                         .default
-                        .value(&parameter.name, &parameter.values, &|_| None)
+                        .value(&parameter.name, &parameter.values, &|_| None, &|_| None)
                         .expect("a Seismic-owned parameter's default is a listed constant");
                     specialization.with_param(parameter.name.clone(), default)
                 }
@@ -2563,8 +3310,19 @@ impl NativeLaunch {
     /// Every tuning parameter the launch's declaration reads: its `when`
     /// condition, groups, group extent and shared bytes.
     pub fn parameters(&self) -> Vec<String> {
+        self.collect_parameters(true)
+    }
+
+    /// Every tuning parameter the launch's dispatch reads: [`Self::parameters`]
+    /// without its `when` condition, which selects the launch and is not read
+    /// by what the launch computes.
+    pub fn dispatch_parameters(&self) -> Vec<String> {
+        self.collect_parameters(false)
+    }
+
+    fn collect_parameters(&self, with_condition: bool) -> Vec<String> {
         let mut out = self.reads.clone();
-        if let Some(when) = &self.when {
+        if let Some(when) = self.when.as_ref().filter(|_| with_condition) {
             when.parameters(&mut out);
         }
         for expression in self.groups.iter().chain(&self.group_extent) {
@@ -2771,7 +3529,7 @@ impl std::error::Error for NativeScratchBoundError {}
 
 impl NativeImplementation {
     /// Check a complete specialization against the declaration.
-    pub fn validate(
+    fn validate(
         &self,
         specialization: &NativeSpecialization,
     ) -> Result<(), NativeSpecializationError> {
@@ -2861,6 +3619,20 @@ impl NativeImplementation {
                 name: name.clone(),
             });
         }
+        match self.where_holds(specialization)? {
+            true => Ok(()),
+            false => Err(NativeSpecializationError::Inadmissible),
+        }
+    }
+
+    /// Whether the `where` condition holds of `specialization`, whose
+    /// statics and parameters are known to be the declaration's: a
+    /// parameter's name reads the entry parameter of that name, else the
+    /// one launch parameter of it.
+    fn where_holds(&self, specialization: &NativeSpecialization) -> Result<bool, NativeSpecializationError> {
+        let Some(constraint) = &self.constraint else {
+            return Ok(true);
+        };
         let dimension = |name: &str| specialization.static_value(name);
         let parameter = |name: &str| {
             specialization.param(name).or_else(|| {
@@ -2883,22 +3655,16 @@ impl NativeImplementation {
                     .flatten()
             })
         };
-        if let Some(constraint) = &self.constraint {
-            if !constraint
-                .holds(&dimension, &parameter)
-                .map_err(NativeSpecializationError::Evaluation)?
-            {
-                return Err(NativeSpecializationError::Inadmissible);
-            }
-        }
-        Ok(())
+        constraint
+            .holds(&dimension, &parameter)
+            .map_err(NativeSpecializationError::Evaluation)
     }
 
     /// Whether some call `specialization` admits activates launch `launch`:
     /// false only when its `when` condition is false at every value of the
     /// call-time dimensions within the specialization's ranges (a dimension
     /// without one ranges over every value).
-    pub fn reachable(&self, specialization: &NativeSpecialization, launch: usize) -> bool {
+    fn reachable(&self, specialization: &NativeSpecialization, launch: usize) -> bool {
         let Some(when) = &self.launches[launch].when else {
             return true;
         };
@@ -2944,26 +3710,11 @@ impl NativeImplementation {
         Some(size)
     }
 
-    /// Every admissible specialization for the given static values: the
-    /// cartesian product of the parameter domains in declaration order,
-    /// filtered by the `where` condition.
-    pub fn admissible(
-        &self,
-        statics: &NativeSpecialization,
-    ) -> Result<Vec<NativeSpecialization>, NativeSpecializationError> {
-        let mut admissible = Vec::new();
-        self.walk_admissible(statics, |configuration| {
-            admissible.push(configuration.clone());
-            true
-        })?;
-        Ok(admissible)
-    }
-
     /// Whether the statics lie inside the implementation's domain: some
     /// configuration is admissible at them (`Inadmissible` when none is).
     /// Unlike [`OnDevice::default_specialization`] it reads no default, so
     /// it needs no device.
-    pub fn admits(&self, statics: &NativeSpecialization) -> Result<(), NativeSpecializationError> {
+    fn admits(&self, statics: &NativeSpecialization) -> Result<(), NativeSpecializationError> {
         let mut admitted = false;
         self.walk_admissible(statics, |_| {
             admitted = true;
@@ -2988,7 +3739,7 @@ impl NativeImplementation {
     /// parameters the buffers read ([`Self::walk_admitted_of`]), not the
     /// product of every domain: the configurations it skips charge what the
     /// one it visits does.
-    pub fn scratch_bound(
+    fn scratch_bound(
         &self,
         dimension: &impl Fn(&str) -> Option<u64>,
     ) -> Result<Vec<u64>, NativeScratchBoundError> {
@@ -3006,7 +3757,7 @@ impl NativeImplementation {
     /// parameters the scratch buffers read, in the walk's order. A function
     /// of the statics alone, so a caller may keep it for every call at them;
     /// `Inadmissible` where none is admitted.
-    pub fn scratch_configurations(
+    fn scratch_configurations(
         &self,
         statics: &NativeSpecialization,
     ) -> Result<Vec<NativeSpecialization>, NativeSpecializationError> {
@@ -3030,7 +3781,7 @@ impl NativeImplementation {
     /// `dimension` holds): the bound [`Self::scratch_bound`] walks to, as
     /// arithmetic. The first configuration in order whose charge cannot be
     /// evaluated is an error naming it.
-    pub fn scratch_bound_over(
+    fn scratch_bound_over(
         &self,
         configurations: &[NativeSpecialization],
         dimension: &impl Fn(&str) -> Option<u64>,
@@ -3051,45 +3802,275 @@ impl NativeImplementation {
         Ok(bound)
     }
 
-    /// The declaration with each parameter's values reordered so its
-    /// default at `statics` comes first, the others keeping their declared
-    /// order: the declaration itself where every default is its first value.
-    fn defaults_first(
+    /// Every dimension name referenced in any launch's `when` guard or in the
+    /// implementation's `repeat` count.
+    pub fn launch_dimensions(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for launch in &self.launches {
+            if let Some(when) = &launch.when {
+                when.dimensions(&mut names);
+            }
+        }
+        if let Some(repeat) = &self.repeat {
+            repeat.count.dimensions(&mut names);
+        }
+        names
+    }
+
+    /// The configurations [`Self::launch_masks_over`] and
+    /// [`Self::launch_counts_over`] evaluate at `statics`: one admitted
+    /// configuration for each admitted assignment of the parameters any
+    /// launch's `when` guard or the implementation's `repeat` count reads
+    /// (entry-wide or launch-scoped), in the walk's order. A function of the
+    /// statics alone, so a caller may keep it for every call at them;
+    /// `Inadmissible` where none is admitted.
+    fn launch_configurations(
         &self,
         statics: &NativeSpecialization,
+    ) -> Result<Vec<NativeSpecialization>, NativeSpecializationError> {
+        let mut entry_read = Vec::new();
+        let mut launch_read: Vec<(usize, String)> = Vec::new();
+        for (ordinal, launch) in self.launches.iter().enumerate() {
+            if let Some(when) = &launch.when {
+                let mut names = Vec::new();
+                when.parameters(&mut names);
+                for name in names {
+                    if launch.params.iter().any(|p| p.name == name) {
+                        if !launch_read.iter().any(|(o, n)| *o == ordinal && n == &name) {
+                            launch_read.push((ordinal, name));
+                        }
+                    } else if !entry_read.contains(&name) {
+                        entry_read.push(name);
+                    }
+                }
+            }
+        }
+        if let Some(repeat) = &self.repeat {
+            let mut names = Vec::new();
+            repeat.count.parameters(&mut names);
+            for name in names {
+                if !entry_read.contains(&name) {
+                    entry_read.push(name);
+                }
+            }
+        }
+        let launch_read = launch_read.as_slice();
+        let first = self
+            .params
+            .iter()
+            .filter(|parameter| entry_read.contains(&parameter.name))
+            .map(|parameter| (None, parameter.name.as_str()))
+            .chain(
+                self.launches
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ordinal, launch)| {
+                        launch
+                            .params
+                            .iter()
+                            .filter(move |parameter| {
+                                launch_read
+                                    .iter()
+                                    .any(|(o, n)| *o == ordinal && n == &parameter.name)
+                            })
+                            .map(move |parameter| (Some(ordinal), parameter.name.as_str()))
+                    }),
+            )
+            .collect::<Vec<_>>();
+        let mut configurations = Vec::new();
+        self.walk(
+            statics,
+            &first,
+            true,
+            &entry_held(statics),
+            None,
+            None,
+            || true,
+            |configuration| {
+                configurations.push(configuration.clone());
+                true
+            },
+        )?;
+        if configurations.is_empty() {
+            return Err(NativeSpecializationError::Inadmissible);
+        }
+        Ok(configurations)
+    }
+
+    /// For each configuration in `configurations`
+    /// ([`Self::launch_configurations`] at the statics `dimension` holds), the
+    /// active-launch bitmask at `dimension`: bit `i` is set iff launch `i` has
+    /// no `when` guard or its guard holds at `(dimension, configuration)`.
+    fn launch_masks_over(
+        &self,
+        configurations: &[NativeSpecialization],
+        dimension: &impl Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<u64>, NativeScratchBoundError> {
+        assert!(
+            self.launches.len() <= 64,
+            "a call declares at most 64 launches"
+        );
+        let mut masks = Vec::with_capacity(configurations.len());
+        for configuration in configurations {
+            let mut mask = 0u64;
+            for (ordinal, launch) in self.launches.iter().enumerate() {
+                let active = match &launch.when {
+                    None => true,
+                    Some(when) => when
+                        .holds(dimension, &|name| {
+                            configuration
+                                .launch_param(ordinal, name)
+                                .or_else(|| configuration.param(name))
+                        })
+                        .map_err(|error| NativeScratchBoundError::Charge {
+                            scratch: launch.kernel.clone(),
+                            params: configuration.params().clone(),
+                            error,
+                        })?,
+                };
+                if active {
+                    mask |= 1u64 << ordinal;
+                }
+            }
+            masks.push(mask);
+        }
+        Ok(masks)
+    }
+
+    /// For each configuration in `configurations`
+    /// ([`Self::launch_configurations`] at the statics `dimension` holds), the
+    /// repeat-expanded active launch count at `dimension`:
+    /// `before + body * rounds + after` ([`Self::dispatch_count`]).
+    fn launch_counts_over(
+        &self,
+        configurations: &[NativeSpecialization],
+        dimension: &impl Fn(&str) -> Option<u64>,
+    ) -> Result<Vec<u64>, NativeScratchBoundError> {
+        let mut counts = Vec::with_capacity(configurations.len());
+        let mut active = Vec::with_capacity(self.launches.len());
+        for configuration in configurations {
+            let rounds = match &self.repeat {
+                Some(repeat) => repeat
+                    .count
+                    .evaluate(dimension, &|name| configuration.param(name))
+                    .map_err(|error| NativeScratchBoundError::Charge {
+                        scratch: "repeat".to_owned(),
+                        params: configuration.params().clone(),
+                        error,
+                    })?,
+                None => 1,
+            };
+            active.clear();
+            for (ordinal, launch) in self.launches.iter().enumerate() {
+                let is_active = match &launch.when {
+                    None => true,
+                    Some(when) => when
+                        .holds(dimension, &|name| {
+                            configuration
+                                .launch_param(ordinal, name)
+                                .or_else(|| configuration.param(name))
+                        })
+                        .map_err(|error| NativeScratchBoundError::Charge {
+                            scratch: launch.kernel.clone(),
+                            params: configuration.params().clone(),
+                            error,
+                        })?,
+                };
+                active.push(is_active);
+            }
+            counts.push(self.dispatch_count(rounds, |i| active[i]));
+        }
+        Ok(counts)
+    }
+
+    /// Evaluate each parameter's chosen default or reference sequentially in
+    /// declaration order (entry parameters first, then each launch's
+    /// parameters), so later expressions may read earlier already-chosen
+    /// parameters in scope.
+    fn resolve_choices(
+        &self,
+        dimension: &impl Fn(&str) -> Option<u64>,
+        pick: impl Fn(&NativeParameter) -> &NativeDefault,
+    ) -> Result<Vec<u64>, NativeSpecializationError> {
+        let total = self.params.len()
+            + self.launches.iter().map(|launch| launch.params.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(total);
+        let mut entry_chosen: Vec<(&str, u64)> = Vec::with_capacity(self.params.len());
+        for parameter in &self.params {
+            let prior = |read: &str| {
+                entry_chosen.iter().find(|(name, _)| *name == read).map(|(_, value)| *value)
+            };
+            let value =
+                pick(parameter).value(&parameter.name, &parameter.values, dimension, &prior)?;
+            entry_chosen.push((&parameter.name, value));
+            out.push(value);
+        }
+        for launch in &self.launches {
+            let mut launch_chosen: Vec<(&str, u64)> = Vec::with_capacity(launch.params.len());
+            for parameter in &launch.params {
+                let prior = |read: &str| {
+                    launch_chosen
+                        .iter()
+                        .find(|(name, _)| *name == read)
+                        .or_else(|| entry_chosen.iter().find(|(name, _)| *name == read))
+                        .map(|(_, value)| *value)
+                };
+                let value = pick(parameter).value(
+                    &parameter.name,
+                    &parameter.values,
+                    dimension,
+                    &prior,
+                )?;
+                launch_chosen.push((&parameter.name, value));
+                out.push(value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The declaration with each parameter's values reordered so its
+    /// chosen value (`pick`) at `statics` comes first, the others keeping
+    /// their declared order: the declaration itself where every chosen value
+    /// is its first value.
+    fn ordered_first(
+        &self,
+        statics: &NativeSpecialization,
+        pick: impl Fn(&NativeParameter) -> &NativeDefault,
     ) -> Result<Cow<'_, Self>, NativeSpecializationError> {
         let dimension = |name: &str| statics.static_value(name);
-        let default = |parameter: &NativeParameter| {
-            parameter
-                .default
-                .value(&parameter.name, &parameter.values, &dimension)
-        };
-        let parameters = || {
-            self.params
-                .iter()
-                .chain(self.launches.iter().flat_map(|launch| &launch.params))
-        };
-        let mut first = true;
-        for parameter in parameters() {
-            first &= parameter.values.first() == Some(&default(parameter)?);
-        }
+        let chosen = self.resolve_choices(&dimension, pick)?;
+        let parameters = self
+            .params
+            .iter()
+            .chain(self.launches.iter().flat_map(|launch| &launch.params));
+        let first = parameters
+            .zip(&chosen)
+            .all(|(parameter, &value)| parameter.values.first() == Some(&value));
         if first {
             return Ok(Cow::Borrowed(self));
         }
-        let ordered = |parameter: &NativeParameter| -> Result<NativeParameter, NativeSpecializationError> {
-            let default = default(parameter)?;
-            let values = std::iter::once(default)
-                .chain(parameter.values.iter().copied().filter(|value| *value != default))
+        let ordered = |parameter: &NativeParameter, value: u64| -> NativeParameter {
+            let values = std::iter::once(value)
+                .chain(parameter.values.iter().copied().filter(|other| *other != value))
                 .collect();
-            Ok(NativeParameter {
+            NativeParameter {
                 values,
                 ..parameter.clone()
-            })
+            }
         };
+        let mut cursor = chosen.into_iter();
         let mut declaration = self.clone();
-        declaration.params = self.params.iter().map(ordered).collect::<Result<_, _>>()?;
+        declaration.params = self
+            .params
+            .iter()
+            .map(|parameter| ordered(parameter, cursor.next().expect("resolved choice")))
+            .collect();
         for (launch, original) in declaration.launches.iter_mut().zip(&self.launches) {
-            launch.params = original.params.iter().map(ordered).collect::<Result<_, _>>()?;
+            launch.params = original
+                .params
+                .iter()
+                .map(|parameter| ordered(parameter, cursor.next().expect("resolved choice")))
+                .collect();
         }
         Ok(Cow::Owned(declaration))
     }
@@ -3476,12 +4457,13 @@ impl NativeImplementation {
         None
     }
 
-    /// Visit the admissible specializations at `statics` in declaration
-    /// order until `visit` returns false. A caller that needs a few of them
-    /// (the nearest to one, the distinct values of a field) takes them here:
-    /// their number is the product of the parameter domains, which
-    /// [`Self::admissible`] holds all at once.
-    pub fn walk_admissible(
+    /// Visit the admissible specializations at `statics` (the cartesian
+    /// product of the parameter domains in declaration order, filtered by
+    /// the `where` condition) in that order until `visit` returns false.
+    /// Their number is the product of the parameter domains, so a caller
+    /// takes what it needs of them here (the nearest to one, the distinct
+    /// values of a field), never all at once.
+    fn walk_admissible(
         &self,
         statics: &NativeSpecialization,
         visit: impl FnMut(&NativeSpecialization) -> bool,
@@ -3491,13 +4473,36 @@ impl NativeImplementation {
 
     /// Cancellation is checked for rejected prefixes too, so a sparse legal
     /// domain cannot strand its caller between admissible configurations.
-    pub fn walk_admissible_while(
+    fn walk_admissible_while(
         &self,
         statics: &NativeSpecialization,
         keep_going: impl FnMut() -> bool,
         visit: impl FnMut(&NativeSpecialization) -> bool,
     ) -> Result<(), NativeSpecializationError> {
-        self.walk(statics, None, keep_going, visit)
+        self.walk(statics, &[], false, &entry_held(statics), None, None, keep_going, visit)
+    }
+
+    /// Visit, until `visit` returns false, the first admissible
+    /// configuration at `statics` every prefix of which `within` holds of,
+    /// for each assignment of the `leading` parameters (each an entry
+    /// parameter, `None`, or a launch's, `Some(ordinal)`, with its name)
+    /// that one such configuration takes. A prefix is the statics with the
+    /// parameters walked so far, those of one value known throughout, so
+    /// the last is the whole configuration; one `within` refuses is not
+    /// extended. The assignments come in the order of the walk of
+    /// [`Self::walk_admissible`] with the `leading` parameters moved first,
+    /// in the order given. What a caller that tells configurations apart by
+    /// the leading parameters alone needs, its condition false at every
+    /// configuration extending a prefix it is false at: the walk follows
+    /// the leading assignments, never the product of the other domains.
+    fn walk_admitted_within(
+        &self,
+        statics: &NativeSpecialization,
+        leading: &[(Option<usize>, &str)],
+        mut within: impl FnMut(&NativeSpecialization) -> bool,
+        visit: impl FnMut(&NativeSpecialization) -> bool,
+    ) -> Result<(), NativeSpecializationError> {
+        self.walk(statics, leading, true, &entry_held(statics), None, Some(&mut within), || true, visit)
     }
 
     /// Visit, until `visit` returns false, the first admissible
@@ -3508,25 +4513,85 @@ impl NativeImplementation {
     /// their completions is admitted. The assignments come in the order of
     /// the walk of [`Self::walk_admissible`] with those parameters moved
     /// first, keeping their declared order.
-    pub fn walk_admitted_of(
+    fn walk_admitted_of(
         &self,
         statics: &NativeSpecialization,
         leading: &[String],
         visit: impl FnMut(&NativeSpecialization) -> bool,
     ) -> Result<(), NativeSpecializationError> {
-        self.walk(statics, Some(leading), || true, visit)
+        let first = self
+            .params
+            .iter()
+            .filter(|parameter| leading.contains(&parameter.name))
+            .map(|parameter| (None, parameter.name.as_str()))
+            .collect::<Vec<_>>();
+        self.walk(statics, &first, true, &entry_held(statics), None, None, || true, visit)
     }
 
-    /// The walk of [`Self::walk_admissible_while`], or, with `leading`,
-    /// that of [`Self::walk_admitted_of`]: the named entry-wide parameters
-    /// walked first, and each admitted configuration ending the walk over
-    /// the parameters after them.
+    /// Visit, until `visit` returns false, the admissible specializations
+    /// that change from `base` exactly the `moved` parameters (each an
+    /// entry parameter, `None`, or a launch's, `Some(ordinal)`, with its
+    /// name): every other parameter as `base` values it, each moved one
+    /// walking its declared values other than `base`'s. What a caller
+    /// moving a few parameters of a configuration needs, with no walk over
+    /// the product of the others, nor over the assignments that keep some
+    /// moved parameter where it was. The moved parameters walk first in the
+    /// order given, each over its values in declaration order, the last
+    /// varying fastest.
+    ///
+    /// With `after` (the values of the moved parameters, in that order, of
+    /// an assignment the walk yields), the walk resumes strictly after it:
+    /// what sorts at or before it is passed over a depth at a time, never
+    /// visited, so a walk taken up in batches costs, per batch, the
+    /// prefixes it reads for the batch and no more. `keep_going` is asked
+    /// at every prefix the walk reads.
+    fn walk_admissible_moving(
+        &self,
+        base: &NativeSpecialization,
+        moved: &[(Option<usize>, &str)],
+        after: Option<&[u64]>,
+        keep_going: impl FnMut() -> bool,
+        visit: impl FnMut(&NativeSpecialization) -> bool,
+    ) -> Result<(), NativeSpecializationError> {
+        if let Some(after) = after {
+            assert_eq!(after.len(), moved.len(), "a walk resumes after an assignment of its moved parameters");
+        }
+        let walked = |launch: Option<usize>, parameter: &NativeParameter| {
+            let at = match launch {
+                None => base.param(&parameter.name),
+                Some(launch) => base.launch_param(launch, &parameter.name),
+            };
+            if moved.contains(&(launch, parameter.name.as_str())) {
+                return Ok(parameter.values.iter().copied().filter(|value| Some(*value) != at).collect());
+            }
+            held_at(parameter, at)
+        };
+        self.walk(base, moved, false, &walked, after, None, keep_going, visit)
+    }
+
+    /// The walk of [`Self::walk_admissible_while`], or, with `first` the
+    /// entry-wide parameters of [`Self::walk_admitted_of`] and `led`, or,
+    /// with `walked` and `after`, that of [`Self::walk_admissible_moving`]:
+    /// each parameter is walked over the values `walked` gives it, none
+    /// leaving nothing to walk; the `first` parameters walk first, in that
+    /// order, and with `led` each admitted configuration ends the walk over
+    /// the parameters after them; with `after`, an assignment of the first
+    /// parameters, what sorts at or before it is passed over; with
+    /// `within`, that of [`Self::walk_admitted_within`]. A prefix
+    /// is not extended once the `where` condition, read with the parameters
+    /// not yet walked unknown, is false ([`NativeCondition::decided`]), or
+    /// `within` refuses it: the work follows what the conditions leave
+    /// open, not the product of the domains.
     fn walk(
         &self,
         statics: &NativeSpecialization,
-        leading: Option<&[String]>,
-        mut keep_going: impl FnMut() -> bool,
-        mut visit: impl FnMut(&NativeSpecialization) -> bool,
+        first: &[(Option<usize>, &str)],
+        led: bool,
+        walked: &dyn Fn(Option<usize>, &NativeParameter) -> Result<Vec<u64>, NativeSpecializationError>,
+        after: Option<&[u64]>,
+        within: Option<&mut dyn FnMut(&NativeSpecialization) -> bool>,
+        keep_going: impl FnMut() -> bool,
+        visit: impl FnMut(&NativeSpecialization) -> bool,
     ) -> Result<(), NativeSpecializationError> {
         self.enumerable()?;
         let mut base = NativeSpecialization::new();
@@ -3543,60 +4608,70 @@ impl NativeImplementation {
         {
             return Err(NativeSpecializationError::UnknownStatic(name.clone()));
         }
-        // The entry-wide parameters `leading` names first, in declared order.
-        let led = |parameter: &&NativeParameter| {
-            leading.is_some_and(|leading| leading.contains(&parameter.name))
-        };
-        let lead = leading.map(|_| self.params.iter().filter(led).count());
-        let domains = self
+        let declared = self
             .params
             .iter()
-            .filter(led)
-            .chain(self.params.iter().filter(|parameter| !led(parameter)))
             .map(|parameter| (None, parameter))
-            .chain(
-                self.launches
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(launch, declaration)| {
-                        declaration
-                            .params
-                            .iter()
-                            .map(move |parameter| (Some(launch), parameter))
-                    }),
-            )
+            .chain(self.launches.iter().enumerate().flat_map(|(launch, declaration)| {
+                declaration.params.iter().map(move |parameter| (Some(launch), parameter))
+            }))
             .collect::<Vec<_>>();
-        // The values each parameter is walked over: an entry-wide parameter
-        // `statics` values is walked at that value alone.
+        let leading = first
+            .iter()
+            .filter_map(|(launch, name)| {
+                declared.iter().find(|(at, parameter)| at == launch && parameter.name == *name)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        let lead = led.then_some(leading.len());
+        let domains = leading
+            .iter()
+            .copied()
+            .chain(declared.iter().copied().filter(|(launch, parameter)| {
+                !first.iter().any(|(at, name)| at == launch && *name == parameter.name)
+            }))
+            .collect::<Vec<_>>();
+        // The values each parameter is walked over.
         let values = domains
             .iter()
-            .map(|(launch, parameter)| {
-                match launch.is_none().then(|| statics.param(&parameter.name)).flatten() {
-                    Some(value) if parameter.values.contains(&value) => Ok(vec![value]),
-                    Some(value) => Err(NativeSpecializationError::OutsideDomain {
-                        parameter: parameter.name.clone(),
-                        value,
-                    }),
-                    None => Ok(parameter.values.clone()),
-                }
-            })
+            .map(|(launch, parameter)| walked(*launch, parameter))
             .collect::<Result<Vec<_>, _>>()?;
-        // Walk the product of the parameter domains in place (the last
-        // parameter varies fastest), keeping each admissible configuration.
-        let mut configuration = base;
-        for ((launch, parameter), values) in domains.iter().zip(&values) {
-            configuration = match launch {
-                None => configuration.with_param(parameter.name.clone(), values[0]),
-                Some(launch) => {
-                    configuration.with_launch_param(*launch, parameter.name.clone(), values[0])
-                }
-            };
+        if values.iter().any(Vec::is_empty) {
+            return Ok(());
         }
-        // The `where` condition's top-level conjuncts, each with the last
-        // parameter of the walk it reads: a conjunct that fails rejects every
-        // configuration with the same values up to that parameter, so the
-        // walk steps over them at once rather than visiting the product of
-        // the parameters after it.
+        // Where `after` takes each of the first parameters it assigns.
+        let after = after.map(|after| {
+            after
+                .iter()
+                .zip(&values)
+                .map(|(value, candidates)| {
+                    candidates
+                        .iter()
+                        .position(|candidate| candidate == value)
+                        .expect("a walk resumes after an assignment it yields")
+                })
+                .collect::<Vec<_>>()
+        });
+        let valued = |specialization: NativeSpecialization, (launch, parameter): &(Option<usize>, &NativeParameter), value| match launch {
+            None => specialization.with_param(parameter.name.clone(), value),
+            Some(launch) => specialization.with_launch_param(*launch, parameter.name.clone(), value),
+        };
+        // The prefix `within` reads holds the parameters of one value from
+        // the start, and each other one while the walk assigns it.
+        let within = within.map(|condition| Within {
+            prefix: domains
+                .iter()
+                .zip(&values)
+                .filter(|(_, values)| values.len() == 1)
+                .fold(base.clone(), |prefix, (parameter, values)| valued(prefix, parameter, values[0])),
+            condition,
+        });
+        let configuration = domains
+            .iter()
+            .zip(&values)
+            .fold(base, |configuration, (parameter, values)| valued(configuration, parameter, values[0]));
+        // The position a name in `where` is walked at; none when two
+        // parameters share it, which the condition then reads as unknown.
         let mut owners = std::collections::BTreeMap::<&str, Option<usize>>::new();
         for (position, (_, parameter)) in domains.iter().enumerate() {
             owners
@@ -3604,131 +4679,215 @@ impl NativeImplementation {
                 .and_modify(|owner| *owner = None)
                 .or_insert(Some(position));
         }
-        let owner = |name: &str| owners.get(name).copied().flatten();
-        let mut conjuncts = Vec::new();
-        if let Some(constraint) = &self.constraint {
-            constraint.conjuncts(&mut conjuncts);
-        }
-        // A conjunct that reads no parameter is decided by the statics alone.
-        let mut fixed = 0;
-        for conjunct in &conjuncts {
-            let mut names = Vec::new();
-            conjunct.parameters(&mut names);
-            if !names.is_empty() {
-                continue;
-            }
-            match conjunct.holds(&|name| configuration.static_value(name), &|_| None) {
-                Ok(true) => fixed += 1,
-                Ok(false) => return Ok(()),
-                Err(_) => {}
-            }
-        }
-        let total = conjuncts.len() - fixed;
-        let prefixes = conjuncts
-            .into_iter()
-            .filter_map(|conjunct| {
-                let mut names = Vec::new();
-                conjunct.parameters(&mut names);
-                let positions = names
-                    .iter()
-                    .map(|name| owner(name))
-                    .collect::<Option<Vec<_>>>()?;
-                Some((positions.into_iter().max()?, conjunct))
-            })
-            .collect::<Vec<_>>();
-        // The walk values every declared parameter from its domain, so a
-        // configuration no conjunct rejects is admissible once every
-        // conjunct is one of these; otherwise the whole condition decides.
-        let decided = prefixes.len() == total;
         let launch_keys = domains
             .iter()
             .map(|(launch, parameter)| launch.map(|launch| (launch, parameter.name.clone())))
             .collect::<Vec<_>>();
-        let mut steps = vec![0usize; domains.len()];
-        // The first parameter the last step changed: a conjunct that reads
-        // only parameters before it held on the configuration before, and
-        // still does.
-        let mut changed = 0;
-        loop {
-            if !keep_going() {
-                return Ok(());
-            }
-            let dimension = |name: &str| configuration.static_value(name);
-            let parameter = |name: &str| {
-                let (launch, _) = domains[owner(name)?];
-                match launch {
-                    None => configuration.param(name),
-                    Some(launch) => configuration.launch_param(launch, name),
-                }
-            };
-            // The shortest prefix the walk is done with: one a conjunct
-            // rejects, or the leading parameters of an admitted configuration.
-            let mut rejected: Option<usize> = None;
-            let mut failed = false;
-            for (last, conjunct) in &prefixes {
-                if *last < changed {
-                    continue;
-                }
-                match conjunct.holds(&dimension, &parameter) {
-                    Ok(true) => {}
-                    Ok(false) => rejected = Some(rejected.map_or(*last, |least| least.min(*last))),
-                    Err(_) => failed = true,
-                }
-            }
-            if rejected.is_none() {
-                let admitted = if decided && !failed {
-                    Ok(())
-                } else {
-                    self.validate_enumerable(&configuration)
-                };
-                match admitted {
-                    Ok(()) => {
-                        if !visit(&configuration) {
-                            return Ok(());
-                        }
-                        if let Some(lead) = lead {
-                            if lead == 0 {
-                                return Ok(());
-                            }
-                            rejected = Some(lead - 1);
-                        }
-                    }
-                    Err(NativeSpecializationError::Inadmissible) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            let Some(position) = (0..rejected.map_or(domains.len(), |last| last + 1))
-                .rev()
-                .find(|&position| steps[position] + 1 < values[position].len())
-            else {
-                return Ok(());
-            };
-            let next = steps[position] + 1;
-            let mut set = |position: usize, step: usize| {
-                steps[position] = step;
-                let (launch, parameter) = domains[position];
-                let value = values[position][step];
-                match launch {
-                    None => {
-                        *configuration
-                            .params
-                            .get_mut(&parameter.name)
-                            .expect("every parameter was valued") = value;
-                    }
-                    Some(_) => {
-                        *configuration
-                            .launch_params
-                            .get_mut(launch_keys[position].as_ref().expect("a launch parameter"))
-                            .expect("every launch parameter was valued") = value;
-                    }
-                }
-            };
-            for reset in position + 1..domains.len() {
-                set(reset, 0);
-            }
-            set(position, next);
-            changed = position;
+        let resuming = after.is_some();
+        let mut walk = Walk {
+            implementation: self,
+            configuration,
+            domains,
+            values,
+            owners,
+            launch_keys,
+            lead,
+            after: after.unwrap_or_default(),
+            within,
+            keep_going,
+            visit,
+        };
+        let verdict = walk.verdict(0);
+        if verdict == Some(false) || !walk.within() {
+            return Ok(());
         }
+        walk.descend(0, verdict, resuming).map(|_| ())
+    }
+}
+
+/// The values a walk takes `parameter` over: `held` alone when given, which
+/// must be one it declares, else every declared value.
+fn held_at(
+    parameter: &NativeParameter,
+    held: Option<u64>,
+) -> Result<Vec<u64>, NativeSpecializationError> {
+    match held {
+        Some(value) if parameter.values.contains(&value) => Ok(vec![value]),
+        Some(value) => Err(NativeSpecializationError::OutsideDomain {
+            parameter: parameter.name.clone(),
+            value,
+        }),
+        None => Ok(parameter.values.clone()),
+    }
+}
+
+/// The entry-wide parameters `statics` values, held at those values by a
+/// walk; launch parameters are not.
+fn entry_held(
+    statics: &NativeSpecialization,
+) -> impl Fn(Option<usize>, &NativeParameter) -> Result<Vec<u64>, NativeSpecializationError> + '_ {
+    |launch, parameter| {
+        held_at(parameter, launch.is_none().then(|| statics.param(&parameter.name)).flatten())
+    }
+}
+
+/// How a walk's frame ends: its caller goes on, the whole walk is over, or
+/// the frames below position `0` are over and that frame takes its next
+/// value.
+enum Flow {
+    Continue,
+    Stop,
+    Resume(usize),
+}
+
+/// One walk of an implementation's admissible configurations: the
+/// parameters in `domains` order, each over its `values`, the last varying
+/// fastest, in `configuration`.
+struct Walk<'w, K, V> {
+    implementation: &'w NativeImplementation,
+    configuration: NativeSpecialization,
+    domains: Vec<(Option<usize>, &'w NativeParameter)>,
+    values: Vec<Vec<u64>>,
+    owners: std::collections::BTreeMap<&'w str, Option<usize>>,
+    launch_keys: Vec<Option<(usize, String)>>,
+    lead: Option<usize>,
+    /// The position in `values` of each of the first parameters of the
+    /// assignment the walk resumes after; empty when it does not.
+    after: Vec<usize>,
+    within: Option<Within<'w>>,
+    keep_going: K,
+    visit: V,
+}
+
+/// The condition of [`NativeImplementation::walk_admitted_within`] and the
+/// prefix it reads: the statics and the parameters assigned so far.
+struct Within<'w> {
+    condition: &'w mut dyn FnMut(&NativeSpecialization) -> bool,
+    prefix: NativeSpecialization,
+}
+
+impl<K: FnMut() -> bool, V: FnMut(&NativeSpecialization) -> bool> Walk<'_, K, V> {
+    /// Whether the `where` condition holds, does not, or is not yet decided,
+    /// with the parameters before position `assigned` walked and the rest
+    /// unknown, those of one value known throughout.
+    fn verdict(&self, assigned: usize) -> Option<bool> {
+        let Some(constraint) = &self.implementation.constraint else {
+            return Some(true);
+        };
+        let parameter = |name: &str| {
+            let position = self.owners.get(name).copied().flatten()?;
+            if position >= assigned && self.values[position].len() > 1 {
+                return None;
+            }
+            match self.domains[position].0 {
+                None => self.configuration.param(name),
+                Some(launch) => self.configuration.launch_param(launch, name),
+            }
+        };
+        constraint.decided(&|name| self.configuration.static_value(name), &parameter)
+    }
+
+    /// Whether the walk's `within` condition, if any, holds of its prefix.
+    fn within(&mut self) -> bool {
+        self.within.as_mut().is_none_or(|within| (within.condition)(&within.prefix))
+    }
+
+    /// Walk the parameters from `depth` on, `verdict` being the condition's
+    /// at the prefix before it: a condition decided true stays so. On the
+    /// `edge` the prefix is that of the assignment the walk resumes after:
+    /// this depth's values before that assignment's are passed over, and
+    /// once the whole assignment is the prefix, all that extends it.
+    fn descend(
+        &mut self,
+        depth: usize,
+        verdict: Option<bool>,
+        edge: bool,
+    ) -> Result<Flow, NativeSpecializationError> {
+        if edge && depth == self.after.len() {
+            return Ok(Flow::Continue);
+        }
+        if depth == self.domains.len() {
+            // The walk holds the declared statics and values every
+            // parameter from its declaration, so the `where` condition
+            // alone admits: read whole, as validation reads it, never taken
+            // from a prefix's verdict.
+            if !self.implementation.where_holds(&self.configuration)? {
+                return Ok(Flow::Continue);
+            }
+            if !(self.visit)(&self.configuration) {
+                return Ok(Flow::Stop);
+            }
+            return Ok(match self.lead {
+                Some(0) => Flow::Stop,
+                Some(lead) => Flow::Resume(lead - 1),
+                None => Flow::Continue,
+            });
+        }
+        let flow = self.extend(depth, verdict, edge);
+        // A parameter of one value stays in the prefix throughout.
+        if let Some(within) = self.within.as_mut().filter(|_| self.values[depth].len() > 1) {
+            match &self.launch_keys[depth] {
+                None => within.prefix.params.remove(&self.domains[depth].1.name),
+                Some(key) => within.prefix.launch_params.remove(key),
+            };
+        }
+        flow
+    }
+
+    /// Walk the parameter at `depth` over its values, and from each the
+    /// parameters after it ([`Self::descend`]).
+    fn extend(
+        &mut self,
+        depth: usize,
+        verdict: Option<bool>,
+        edge: bool,
+    ) -> Result<Flow, NativeSpecializationError> {
+        let first = if edge { self.after[depth] } else { 0 };
+        for step in first..self.values[depth].len() {
+            if !(self.keep_going)() {
+                return Ok(Flow::Stop);
+            }
+            let value = self.values[depth][step];
+            match &self.launch_keys[depth] {
+                None => {
+                    let name = &self.domains[depth].1.name;
+                    *self.configuration.params.get_mut(name).expect("every parameter was valued") = value;
+                    if let Some(within) = &mut self.within {
+                        match within.prefix.params.get_mut(name) {
+                            Some(held) => *held = value,
+                            None => {
+                                within.prefix.params.insert(name.clone(), value);
+                            }
+                        }
+                    }
+                }
+                Some(key) => {
+                    *self
+                        .configuration
+                        .launch_params
+                        .get_mut(key)
+                        .expect("every launch parameter was valued") = value;
+                    if let Some(within) = &mut self.within {
+                        match within.prefix.launch_params.get_mut(key) {
+                            Some(held) => *held = value,
+                            None => {
+                                within.prefix.launch_params.insert(key.clone(), value);
+                            }
+                        }
+                    }
+                }
+            }
+            let verdict = if verdict == Some(true) { verdict } else { self.verdict(depth + 1) };
+            if verdict == Some(false) || !self.within() {
+                continue;
+            }
+            match self.descend(depth + 1, verdict, edge && step == first)? {
+                Flow::Continue => {}
+                Flow::Resume(at) if at == depth => {}
+                flow => return Ok(flow),
+            }
+        }
+        Ok(Flow::Continue)
     }
 }
 
@@ -3765,17 +4924,6 @@ pub enum ParameterSummaryKind {
     Scalar(DType),
     Index,
     Range,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TensorAccess {
-    Owned,
-    Shared,
-    Mutable,
-    /// A host port (`&host tensor`, `&host mut tensor`): the host reads it,
-    /// or rewrites it (`write`), once it sees the launch; the kernel never
-    /// accesses it.
-    Host { write: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3839,6 +4987,9 @@ pub(crate) mod internals {
         pub(crate) families: Vec<crate::check::ir::Family>,
         /// The module constants (`const NAME = INTEGER`), in source order.
         pub(crate) constants: Vec<(String, u64)>,
+        /// The module constant functions (`const NAME(P, ..) = EXPR`), in
+        /// source order.
+        pub(crate) constant_functions: Vec<super::ConstantFunction>,
     }
 
     pub(crate) fn check<E>(
@@ -3846,7 +4997,15 @@ pub(crate) mod internals {
         read: &mut super::NativeReader<'_, E>,
     ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
         let id = ModuleId::fresh();
-        crate::check::check_closed(sources, id, ProgramId::fresh(), read)
+        crate::check::check_closed(sources, id, ProgramId::fresh(), read, false)
+    }
+
+    pub(crate) fn check_cpu_only<E>(
+        sources: SourceSet,
+        read: &mut super::NativeReader<'_, E>,
+    ) -> Result<(Module, super::NativeSources), super::CheckFailure<E>> {
+        let id = ModuleId::fresh();
+        crate::check::check_closed(sources, id, ProgramId::fresh(), read, true)
     }
 
     impl Module {
@@ -3883,8 +5042,21 @@ pub(crate) mod internals {
 mod native_tests {
     use super::*;
 
+    /// The configurations a test's domain admits at `statics`, in walk order.
+    fn walked(
+        native: &NativeImplementation,
+        statics: &NativeSpecialization,
+    ) -> Result<Vec<NativeSpecialization>, NativeSpecializationError> {
+        let mut walked = Vec::new();
+        native.walk_admissible(statics, |configuration| {
+            walked.push(configuration.clone());
+            true
+        })?;
+        Ok(walked)
+    }
+
     #[test]
-    fn a_repeat_block_dispatches_in_order_and_only_on_metal() {
+    fn a_repeat_block_dispatches_in_order_on_metal_and_vulkan() {
         let check = |target: &str| {
             let launch = |name: &str, indent: &str| {
                 format!(
@@ -3902,15 +5074,17 @@ mod native_tests {
                 ),
             }]))
         };
-        let module = check("metal").unwrap();
-        let native = module
-            .native_implementation(module.entries()[0].id, BackendName::Metal)
-            .unwrap();
-        assert_eq!(
-            native.dispatch_order(2).collect::<Vec<_>>(),
-            [0, 1, 2, 1, 2, 3]
-        );
-        assert_eq!(native.dispatch_order(0).collect::<Vec<_>>(), [0, 3]);
+        for (target, backend) in [("metal", BackendName::Metal), ("vulkan", BackendName::Vulkan)] {
+            let module = check(target).unwrap();
+            let native = module
+                .native_implementation(module.entries()[0].id, backend)
+                .unwrap();
+            assert_eq!(
+                native.dispatch_order(2).collect::<Vec<_>>(),
+                [0, 1, 2, 1, 2, 3]
+            );
+            assert_eq!(native.dispatch_order(0).collect::<Vec<_>>(), [0, 3]);
+        }
         let refused = format!("{:?}", check("cuda").err().unwrap());
         assert!(
             refused.contains("`repeat` is not implemented for cuda"),
@@ -3980,16 +5154,18 @@ mod native_tests {
             sync: false,
             when: Some(NativeCondition::And(
                 Box::new(NativeCondition::Compare {
-                    comparison: NativeComparison::Gt,
+                    comparison: CmpOp::Gt,
                     left: rows(),
                     right: NativeNatExpr::Constant(16),
                 }),
                 Box::new(NativeCondition::Compare {
-                    comparison: NativeComparison::Le,
+                    comparison: CmpOp::Le,
                     left: rows(),
                     right: NativeNatExpr::Constant(64),
                 }),
             )),
+            operand: None,
+            emission: None,
         };
         let at = |value: u64| {
             scratch
@@ -4006,6 +5182,8 @@ mod native_tests {
             ),
             sync: false,
             when: None,
+            operand: None,
+            emission: None,
         };
         assert_eq!(
             overflow.charge(&|_| Some(2), &|_| None),
@@ -4129,10 +5307,10 @@ mod native_tests {
         let native = module
             .native_implementation(module.entries()[0].id, BackendName::Metal)
             .unwrap();
-        let configurations = native.admissible(&NativeSpecialization::new()).unwrap();
+        let configurations = walked(native, &NativeSpecialization::new()).unwrap();
         assert_eq!(configurations.len(), 8);
         let default = native
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         assert_eq!(default.launch_param(0, "ROWS"), Some(1));
         assert_eq!(default.launch_param(1, "ROWS"), Some(4));
@@ -4140,6 +5318,103 @@ mod native_tests {
             native.validate(&default.clone().with_launch_param(1, "ROWS", 2)),
             Err(NativeSpecializationError::OutsideLaunchDomain { launch: 1, .. })
         ));
+    }
+
+    /// A launch `alike` another computes each row as that launch computes it
+    /// alone: neither declares a reduction order (`arithmetic` parameter) of
+    /// its own, and both read the same ones, the native's. A `when` that
+    /// reads one only selects the launch.
+    #[test]
+    fn alike_launches_share_their_reduction_orders() {
+        // The one-row launch's clauses and extent; the `alike` launch's
+        // `when` condition, clauses before its `alike` line, and extent.
+        let declaration = |params: &str, one: (&str, &str), several: (&str, &str, &str)| {
+            source(&format!(
+                concat!(
+                    "native scale for metal from \"scale.metal\":\n{params}",
+                    "    launch one when N < 2:\n",
+                    "{one_clauses}",
+                    "        threadgroups (ceil_div(N, {one_extent}), 1, 1)\n",
+                    "        threads_per_threadgroup (32, 1, 1)\n",
+                    "    launch several when {when}:\n",
+                    "{several_clauses}",
+                    "        alike (one)\n",
+                    "        threadgroups (ceil_div(N, {several_extent}), 1, 1)\n",
+                    "        threads_per_threadgroup (32, 1, 1)\n",
+                ),
+                params = params,
+                one_clauses = one.0,
+                one_extent = one.1,
+                when = several.0,
+                several_clauses = several.1,
+                several_extent = several.2,
+            ))
+        };
+        let both = "    params (arithmetic LANES in [16, 8] default 16, arithmetic SPLIT in [1, 2] default 1)\n";
+        let reads_split = "        reads (SPLIT)\n";
+        // The `alike` launch's `when` reads a setting neither launch reads
+        // otherwise: it selects, and no order is read.
+        let module = crate::native_source::check_fixture(
+            declaration(both, ("", "LANES"), ("N >= 2 and N >= SPLIT", "", "LANES")),
+            &[],
+        )
+        .expect("launches reading the same orders check");
+        let native = module
+            .native_implementation(module.entries()[0].id, BackendName::Metal)
+            .unwrap();
+        assert_eq!(native.launches[0].alike, None);
+        assert_eq!(native.launches[1].alike, Some(0));
+        let refused = [
+            (
+                "an order one reads and the other does not",
+                declaration(both, (reads_split, "LANES"), ("N >= 2", "", "LANES")),
+                "must read the same reduction orders",
+            ),
+            (
+                "an order of its own",
+                declaration(
+                    "    params (arithmetic SPLIT in [1, 2] default 1)\n",
+                    ("", "SPLIT"),
+                    ("N >= 2", "        params (arithmetic LANES in [8, 16] default 8)\n", "LANES * SPLIT"),
+                ),
+                "of its own",
+            ),
+        ];
+        for (what, declaration, expected) in refused {
+            let error = crate::native_source::check_fixture(declaration, &[]).expect_err(what);
+            assert!(error.to_string().contains(expected), "{what}: {error}");
+        }
+    }
+
+    /// A `staging` launch is recorded on the checked launch, and a launch
+    /// cannot be both `staging` and `alike`.
+    #[test]
+    fn a_staging_launch_is_declared_and_is_not_alike() {
+        let declaration = |several_clauses: &str| {
+            source(&format!(
+                concat!(
+                    "native scale for metal from \"scale.metal\":\n",
+                    "    launch one when N < 2:\n",
+                    "        threadgroups (N, 1, 1)\n",
+                    "        threads_per_threadgroup (32, 1, 1)\n",
+                    "    launch several when N >= 2:\n",
+                    "{several_clauses}",
+                    "        threadgroups (N, 1, 1)\n",
+                    "        threads_per_threadgroup (32, 1, 1)\n",
+                ),
+                several_clauses = several_clauses,
+            ))
+        };
+        let module = crate::native_source::check_fixture(declaration("        staging\n"), &[])
+            .expect("a staging launch checks");
+        let native = module
+            .native_implementation(module.entries()[0].id, BackendName::Metal)
+            .unwrap();
+        assert!(!native.launches[0].staging);
+        assert!(native.launches[1].staging);
+        let error = crate::native_source::check_fixture(declaration("        alike (one)\n        staging\n"), &[])
+            .expect_err("a launch is not both");
+        assert!(error.to_string().contains("not both"), "{error}");
     }
 
     /// A range on a call-time dimension leaves unreachable exactly the
@@ -4267,7 +5542,7 @@ mod native_tests {
         let native = module
             .native_implementation(module.entries()[0].id, BackendName::Metal)
             .unwrap();
-        let configurations = native.admissible(&NativeSpecialization::new()).unwrap();
+        let configurations = walked(native, &NativeSpecialization::new()).unwrap();
         assert_eq!(configurations.len(), 2);
         let error =
             crate::native_source::check_fixture(source(&source_text("ROWS < TILE")), &[]).expect_err("cross-launch conjunct");
@@ -4284,7 +5559,7 @@ mod native_tests {
         let native = module
             .native_implementation(module.entries()[0].id, BackendName::Metal)
             .unwrap();
-        let configurations = native.admissible(&NativeSpecialization::new()).unwrap();
+        let configurations = walked(native, &NativeSpecialization::new()).unwrap();
         let values = configurations
             .iter()
             .map(|configuration| {
@@ -4302,6 +5577,119 @@ mod native_tests {
         for configuration in &configurations {
             native.validate(configuration).unwrap();
         }
+    }
+
+    /// A walk led by some parameters within a condition visits, for each
+    /// leading assignment some configuration the condition holds of takes,
+    /// the first such configuration, in the walk's order, and extends no
+    /// prefix the condition refuses nor any once that one is visited.
+    #[test]
+    fn a_led_walk_within_a_condition_visits_one_configuration_per_leading_assignment() {
+        let text = "native scale for metal from \"scale.metal\":\n    params (form WIDE in [0, 1] default 0)\n    where (WIDE == 1 or TILE == 4) and (WIDE == 0 or ROWS == 1)\n    launch small when WIDE == 0:\n        params (ROWS in [1, 2, 4] default 1)\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n    launch large when WIDE == 1:\n        params (TILE in [4, 8] default 4)\n        threadgroups (ceil_div(N, TILE), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n";
+        let module = crate::native_source::check_fixture(source(text), &[]).unwrap();
+        let native = module
+            .native_implementation(module.entries()[0].id, BackendName::Metal)
+            .unwrap();
+        let values = |configuration: &NativeSpecialization| {
+            (
+                configuration.param("WIDE"),
+                configuration.launch_param(0, "ROWS"),
+                configuration.launch_param(1, "TILE"),
+            )
+        };
+        let (mut visited, mut prefixes) = (Vec::new(), Vec::new());
+        native
+            .walk_admitted_within(
+                &NativeSpecialization::new(),
+                &[(None, "WIDE"), (Some(0), "ROWS")],
+                |prefix| {
+                    prefixes.push(values(prefix));
+                    prefix.launch_param(0, "ROWS").is_none_or(|rows| rows < 4)
+                },
+                |configuration| {
+                    visited.push(values(configuration));
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            visited,
+            [(Some(0), Some(1), Some(4)), (Some(0), Some(2), Some(4)), (Some(1), Some(1), Some(4))]
+        );
+        assert!(
+            !prefixes.iter().any(|prefix| matches!(prefix, (_, Some(4), Some(_)) | (Some(1), Some(1), Some(8)))),
+            "a refused or visited leading assignment is not extended: {prefixes:?}"
+        );
+    }
+
+    /// A walk moving some parameters changes exactly those, in the order
+    /// given, each over its other declared values; taken up in batches,
+    /// each resuming after the last one's final assignment, it visits what
+    /// the whole walk does, in its order.
+    #[test]
+    fn a_moving_walk_resumes_where_its_last_batch_ended() {
+        let text = concat!(
+            "native scale for metal from \"scale.metal\":\n",
+            "    params (A in [1, 2, 3, 4, 5, 6] default 1, B in [5, 6, 7, 8] default 5, C in [1, 2, 3] default 2)\n",
+            "    where (A + B + C) % 2 == 0\n",
+            "    launch small:\n",
+            "        params (ROWS in [1, 2] default 1)\n",
+            "        threadgroups (ceil_div(N, A * B * C * ROWS), 1, 1)\n",
+            "        threads_per_threadgroup (32, 1, 1)\n",
+        );
+        let module = crate::native_source::check_fixture(source(text), &[]).unwrap();
+        let native = module
+            .native_implementation(module.entries()[0].id, BackendName::Metal)
+            .unwrap();
+        let base = walked(native, &NativeSpecialization::new()).unwrap()[0].clone();
+        assert_eq!(
+            (base.param("A"), base.param("B"), base.param("C"), base.launch_param(0, "ROWS")),
+            (Some(1), Some(5), Some(2), Some(1))
+        );
+        let moved = [(None, "B"), (None, "A"), (Some(0), "ROWS")];
+        let walk = |after: Option<&[u64]>, limit: usize| {
+            let mut visited = Vec::new();
+            native
+                .walk_admissible_moving(&base, &moved, after, || true, |configuration| {
+                    assert_eq!(configuration.param("C"), Some(2), "what is not moved stays");
+                    visited.push(vec![
+                        configuration.param("B").unwrap(),
+                        configuration.param("A").unwrap(),
+                        configuration.launch_param(0, "ROWS").unwrap(),
+                    ]);
+                    visited.len() < limit
+                })
+                .unwrap();
+            visited
+        };
+        let whole = walk(None, usize::MAX);
+        assert_eq!(
+            whole,
+            [
+                [6, 2, 2],
+                [6, 4, 2],
+                [6, 6, 2],
+                [7, 3, 2],
+                [7, 5, 2],
+                [8, 2, 2],
+                [8, 4, 2],
+                [8, 6, 2],
+            ]
+        );
+        for size in [1, 3] {
+            let mut batched = Vec::new();
+            loop {
+                let batch = walk(batched.last().map(Vec::as_slice), size);
+                let ended = batch.len() < size;
+                batched.extend(batch);
+                if ended {
+                    break;
+                }
+            }
+            assert_eq!(batched, whole, "batches of {size}");
+        }
+        // After the last assignment, nothing is left.
+        assert!(walk(Some(&[8, 6, 2][..]), usize::MAX).is_empty());
     }
 
     /// A form only some statics admit is found by the search that takes its
@@ -4382,7 +5770,7 @@ mod native_tests {
             )
         };
         let at_most = |left: NativeNatExpr, right: NativeNatExpr| NativeCondition::Compare {
-            comparison: NativeComparison::Le,
+            comparison: CmpOp::Le,
             left,
             right,
         };
@@ -4525,6 +5913,100 @@ mod native_tests {
         );
     }
 
+    #[test]
+    fn launch_masks_over_tracks_conditional_launches() {
+        let mut sources = SourceSet::default();
+        sources.push(SourceFile {
+            path: "ops.seismic".to_owned(),
+            text: "fn scale[M, N](x: &tensor[M, N] f32, factor: f32, output: &mut tensor[M, N] f32):\n\
+                   \x20\x20\x20\x20parallel for i in 0..M:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20parallel for j in 0..N:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20output[i, j] = x[i, j] * factor\n\n\
+                   native scale for cuda from \"scale.cu\":\n\
+                   \x20\x20\x20\x20static (N)\n\
+                   \x20\x20\x20\x20params (arithmetic MODE in [0, 1] default 0, arithmetic UNUSED in [1, 2] default 1)\n\
+                   \x20\x20\x20\x20where N >= 16\n\
+                   \x20\x20\x20\x20launch always_on:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threadgroups (1, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threads_per_threadgroup (32, 1, 1)\n\
+                   \x20\x20\x20\x20launch mode_one when MODE == 1:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threadgroups (1, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threads_per_threadgroup (32, 1, 1)\n\
+                   \x20\x20\x20\x20launch multi_row when M > 1:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threadgroups (1, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threads_per_threadgroup (32, 1, 1)\n"
+                .to_owned(),
+        });
+        let module = check_source(sources).expect("conditional launches check");
+        let native = module
+            .native_implementation(module.entries()[0].id, BackendName::Cuda)
+            .unwrap();
+        assert_eq!(native.launch_dimensions(), vec!["M".to_owned()]);
+        let statics = NativeSpecialization::new().with_static("N", 32);
+        // Only MODE is read by `launch.when`, so UNUSED is not cross-producted.
+        let configs = native.launch_configurations(&statics).unwrap();
+        assert_eq!(configs.len(), 2);
+        let at = |m: u64| move |name: &str| match name {
+            "N" => Some(32),
+            "M" => Some(m),
+            _ => None,
+        };
+        // At M = 1: bit 0 always set, bit 1 set for MODE == 1, bit 2 clear.
+        assert_eq!(native.launch_masks_over(&configs, &at(1)), Ok(vec![0b001, 0b011]));
+        // At M = 4: bit 2 also set.
+        assert_eq!(native.launch_masks_over(&configs, &at(4)), Ok(vec![0b101, 0b111]));
+    }
+
+    #[test]
+    fn launch_counts_over_expands_repeat_rounds_and_walks_repeat_params() {
+        let mut sources = SourceSet::default();
+        sources.push(SourceFile {
+            path: "ops.seismic".to_owned(),
+            text: "fn prefill[M, T, N](x: &tensor[M, N] f32, output: &mut tensor[M, N] f32):\n\
+                   \x20\x20\x20\x20parallel for i in 0..M:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20parallel for j in 0..N:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20output[i, j] = x[i, j]\n\n\
+                   native prefill for vulkan from \"prefill.comp\":\n\
+                   \x20\x20\x20\x20static (N)\n\
+                   \x20\x20\x20\x20params (arithmetic STEP in [1, 2] default 1, arithmetic UNUSED in [1, 2] default 1)\n\
+                   \x20\x20\x20\x20let ROUNDS = max(1, ceil_div(T, STEP * 16))\n\
+                   \x20\x20\x20\x20where N >= 16\n\
+                   \x20\x20\x20\x20launch prepare:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threadgroups (1, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threads_per_threadgroup (32, 1, 1)\n\
+                   \x20\x20\x20\x20repeat (ROUNDS):\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20launch attend:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20threadgroups (1, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20threads_per_threadgroup (32, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20launch advance when ROUNDS > 1:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20threadgroups (1, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20threads_per_threadgroup (32, 1, 1)\n\
+                   \x20\x20\x20\x20launch merge:\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threadgroups (1, 1, 1)\n\
+                   \x20\x20\x20\x20\x20\x20\x20\x20threads_per_threadgroup (32, 1, 1)\n"
+                .to_owned(),
+        });
+        let module = check_source(sources).expect("repeat launches check");
+        let native = module
+            .native_implementation(module.entries()[0].id, BackendName::Vulkan)
+            .unwrap();
+        assert!(native.launch_dimensions().contains(&"T".to_owned()));
+        let statics = NativeSpecialization::new().with_static("N", 32);
+        // STEP is read by `repeat (ROUNDS)` and `when ROUNDS > 1`, UNUSED is not.
+        let configs = native.launch_configurations(&statics).unwrap();
+        assert_eq!(configs.len(), 2);
+        let at = |t: u64| move |name: &str| match name {
+            "N" => Some(32),
+            "M" => Some(16),
+            "T" => Some(t),
+            _ => None,
+        };
+        // At T = 16: ROUNDS = 1 for both STEP=1 and STEP=2 -> before(1) + body(1)*1 + after(1) = 3.
+        assert_eq!(native.launch_counts_over(&configs, &at(16)), Ok(vec![3, 3]));
+        // At T = 1600: STEP=1 -> ROUNDS=100 (1 + 2*100 + 1 = 202), STEP=2 -> ROUNDS=50 (1 + 2*50 + 1 = 102).
+        assert_eq!(native.launch_counts_over(&configs, &at(1600)), Ok(vec![202, 102]));
+    }
+
     /// Each buffer's largest charge over every configuration of the full
     /// product of the domains that [`NativeImplementation::validate`]
     /// admits, `None` where it admits none: the bound by definition.
@@ -4621,7 +6103,7 @@ mod native_tests {
             .native_implementation(module.entries()[0].id, BackendName::Cuda)
             .unwrap();
         let statics = NativeSpecialization::new().with_static("N", 256);
-        let admissible = native.admissible(&statics).expect("statics are complete");
+        let admissible = walked(native, &statics).expect("statics are complete");
         // PARTS * WIDTH <= 256 admits (1,64) (1,128) (2,64) (2,128) (4,64).
         assert_eq!(admissible.len(), 5);
         assert!(
@@ -4629,21 +6111,21 @@ mod native_tests {
                 .iter()
                 .all(|configuration| configuration.static_value("N") == Some(256))
         );
-        let default = native.device_independent().unwrap().default_specialization(&statics).unwrap();
+        let default = native.default_specialization_without_device(&statics).unwrap().unwrap();
         assert_eq!(default.param("PARTS"), Some(1));
         assert_eq!(default.param("WIDTH"), Some(64));
         let small = NativeSpecialization::new().with_static("N", 32);
         assert!(matches!(
-            native.device_independent().unwrap().default_specialization(&small),
+            native.default_specialization_without_device(&small).unwrap(),
             Err(NativeSpecializationError::Inadmissible)
         ));
-        assert!(native.admissible(&small).unwrap().is_empty());
+        assert!(matches!(native.admits(&small), Err(NativeSpecializationError::Inadmissible)));
         assert!(matches!(
             native.validate(&default.clone().with_param("WIDTH", 96)),
             Err(NativeSpecializationError::OutsideDomain { .. })
         ));
         assert!(matches!(
-            native.admissible(&NativeSpecialization::new()),
+            native.admits(&NativeSpecialization::new()),
             Err(NativeSpecializationError::MissingStatic(_))
         ));
     }
@@ -4661,24 +6143,65 @@ mod native_tests {
             .native_implementation(module.entries()[0].id, BackendName::Metal)
             .unwrap();
         let at = |n| NativeSpecialization::new().with_static("N", n);
-        let small = native.device_independent().unwrap().default_specialization(&at(300)).unwrap();
+        let small = native.default_specialization_without_device(&at(300)).unwrap().unwrap();
         assert_eq!(
             (small.param("WIDTH"), small.param("ROWS"), small.launch_param(0, "LANES")),
             (Some(128), Some(2), Some(16))
         );
         // No width reaches N: the default has no value.
         assert!(matches!(
-            native.device_independent().unwrap().default_specialization(&at(4096)),
+            native.default_specialization_without_device(&at(4096)).unwrap(),
             Err(NativeSpecializationError::Default { .. })
         ));
         // The launch's `where` is one of the declaration's conjuncts.
-        assert!(native
-            .admissible(&at(300))
+        assert!(walked(native, &at(300))
             .unwrap()
             .iter()
             .all(|configuration| configuration.param("ROWS").unwrap()
                 * configuration.launch_param(0, "LANES").unwrap()
                 <= 32));
+    }
+
+    /// Later parameter defaults may read earlier already-defaulted parameters
+    /// in declaration order (entry parameters, then each launch's parameters).
+    #[test]
+    fn parameter_defaults_evaluate_sequentially() {
+        let module = crate::native_source::check_fixture(
+            source(
+                "native scale for metal from \"scale.metal\":\n    static (N)\n    params (WARPS in [4, 8] default greatest where WARPS * 64 <= N or WARPS == 4, SLICES in [1, 2, 4, 8] default greatest where WARPS % SLICES == 0 and SLICES <= 8)\n    launch scale:\n        params (SUB in [1, 2, 4] default greatest where SLICES % SUB == 0 and SUB <= 2, DOUBLE in [2, 4, 8] default SUB * 2)\n        threadgroups (ceil_div(N, WARPS * 32), 1, 1)\n        threads_per_threadgroup (WARPS * 32, 1, 1)\n",
+            ),
+            &[],
+        )
+        .expect("sequential defaults check");
+        let native = module
+            .native_implementation(module.entries()[0].id, BackendName::Metal)
+            .unwrap();
+        let at = |n| NativeSpecialization::new().with_static("N", n);
+        let small = native.default_specialization_without_device(&at(256)).unwrap().unwrap();
+        assert_eq!(
+            (
+                small.param("WARPS"),
+                small.param("SLICES"),
+                small.launch_param(0, "SUB"),
+                small.launch_param(0, "DOUBLE"),
+            ),
+            (Some(4), Some(4), Some(2), Some(4))
+        );
+        let wide = native.default_specialization_without_device(&at(512)).unwrap().unwrap();
+        assert_eq!(
+            (
+                wide.param("WARPS"),
+                wide.param("SLICES"),
+                wide.launch_param(0, "SUB"),
+                wide.launch_param(0, "DOUBLE"),
+            ),
+            (Some(8), Some(8), Some(2), Some(4))
+        );
+        // Reading a later (not yet defaulted) parameter is rejected.
+        let forward_ref = check_source(source(
+            "native scale for metal from \"scale.metal\":\n    static (N)\n    params (A in [1, 2] default B, B in [1, 2] default 1)\n    launch scale:\n        threadgroups (N, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+        ));
+        assert!(forward_ref.is_err(), "a default cannot read a parameter declared after it");
     }
 
     #[test]
@@ -4749,6 +6272,85 @@ mod native_tests {
         }
     }
 
+    #[test]
+    fn reference_specialization_separates_oracle_from_default() {
+        let ok = check_source(source(
+            "native scale for cpu from \"cpu/scale.rs\":\n    params (arithmetic form INT8 in [0, 1] default 1 reference 0, ROWS in [8, 4] default 8)\n    launch scale:\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
+        ))
+        .expect("arithmetic parameter with reference checks");
+        let entry = ok.entry_named("scale").unwrap();
+        let native = ok.native_implementation(entry, BackendName::Cpu).unwrap();
+        let statics = NativeSpecialization::new();
+        let default = native.default_specialization_without_device(&statics).unwrap().unwrap();
+        let reference = native.reference_specialization_without_device(&statics).unwrap().unwrap();
+        assert_eq!(default.param("INT8"), Some(1));
+        assert_eq!(default.param("ROWS"), Some(8));
+        assert_eq!(reference.param("INT8"), Some(0));
+        assert_eq!(reference.param("ROWS"), Some(8));
+
+        // Non-arithmetic parameter with `reference` is rejected.
+        let err = check_source(source(
+            "native scale for cpu from \"cpu/scale.rs\":\n    params (ROWS in [8, 4] default 8 reference 4)\n    launch scale:\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n",
+        ))
+        .expect_err("non-arithmetic reference must be rejected")
+        .to_string();
+        assert!(err.contains("only permitted on `arithmetic` parameters"), "{err}");
+    }
+
+    #[test]
+    fn fixing_an_arithmetic_parameter_keeps_reference_specialization_valid() {
+        let ok = check_source(source(
+            "native scale for vulkan from \"vulkan/scale.comp\":\n    static (N)\n    params (arithmetic LANES in [8, 16, 32] default least where LANES == 32 or N / (32 * LANES) <= 4 reference 32, ROWS in [2, 1, 4] default 2)\n    launch scale:\n        threadgroups (ceil_div(N, ROWS), 1, 1)\n        threads_per_threadgroup (64, 1, 1)\n",
+        ))
+        .expect("arithmetic parameter with reference checks");
+        let entry = ok.entry_named("scale").unwrap();
+        let native = ok.native_implementation(entry, BackendName::Vulkan).unwrap();
+        let statics = NativeSpecialization::new().with_static("N", 512).with_param("LANES", 8);
+        let fixed = DeviceBound(native.clone())
+            .with_defaults_at(&statics)
+            .unwrap()
+            .adjusted::<std::convert::Infallible>(|implementation| {
+                implementation
+                    .params
+                    .iter_mut()
+                    .find(|parameter| parameter.name == "LANES")
+                    .unwrap()
+                    .fix(8);
+                Ok(())
+            })
+            .unwrap();
+        let default = fixed.default_specialization(&statics).unwrap();
+        let reference = fixed.reference_specialization(&statics).unwrap();
+        assert_eq!(default.param("LANES"), Some(8));
+        assert_eq!(reference.param("LANES"), Some(8));
+    }
+
+    #[test]
+    fn with_defaults_at_preserves_dependent_launch_param_reference() {
+        let ok = crate::native_source::check_fixture(
+            source(
+                "native scale for metal from \"scale.metal\":\n    static (N)\n    params (arithmetic PACK in [0, 1] default 1 reference 0)\n    launch scale:\n        params (TALL_K in [64, 128] default greatest where TALL_K == 64 or (TALL_K == 128 and PACK == 0))\n        threadgroups (ceil_div(N, TALL_K), 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n",
+            ),
+            &[],
+        )
+        .expect("dependent launch parameter checks");
+        let entry = ok.entry_named("scale").unwrap();
+        let native = ok.native_implementation(entry, BackendName::Metal).unwrap();
+        let statics = NativeSpecialization::new().with_static("N", 512);
+        let before = DeviceBound(native.clone());
+        let after = before.clone().with_defaults_at(&statics).unwrap();
+        let default_before = before.default_specialization(&statics).unwrap();
+        let default_after = after.default_specialization(&statics).unwrap();
+        let reference_before = before.reference_specialization(&statics).unwrap();
+        let reference_after = after.reference_specialization(&statics).unwrap();
+        assert_eq!(default_before.param("PACK"), Some(1));
+        assert_eq!(default_before.launch_param(0, "TALL_K"), Some(64));
+        assert_eq!(default_after, default_before);
+        assert_eq!(reference_before.param("PACK"), Some(0));
+        assert_eq!(reference_before.launch_param(0, "TALL_K"), Some(128));
+        assert_eq!(reference_after, reference_before);
+    }
+
     /// The declared defaults are only the first candidate: at statics where
     /// they violate `where` but another configuration satisfies it, the
     /// default is the first admissible configuration of the walk in which
@@ -4763,21 +6365,21 @@ mod native_tests {
             .native_implementation(module.entries()[0].id, BackendName::Metal)
             .unwrap();
         let at = |n| NativeSpecialization::new().with_static("N", n);
-        let narrow = native.device_independent().unwrap().default_specialization(&at(512)).unwrap();
+        let narrow = native.default_specialization_without_device(&at(512)).unwrap().unwrap();
         assert_eq!(
             (narrow.param("ROWS"), narrow.param("LANES")),
             (Some(2), Some(16))
         );
         // At N = 4096, ROWS = 2 with LANES = 16 needs 16 packets; ROWS = 2
         // with LANES = 32 needs 8.
-        let wide = native.device_independent().unwrap().default_specialization(&at(4096)).unwrap();
+        let wide = native.default_specialization_without_device(&at(4096)).unwrap().unwrap();
         assert_eq!(
             (wide.param("ROWS"), wide.param("LANES")),
             (Some(2), Some(32))
         );
-        assert_eq!(Some(&wide), native.admissible(&at(4096)).unwrap().first());
+        assert_eq!(Some(&wide), walked(native, &at(4096)).unwrap().first());
         assert!(matches!(
-            native.device_independent().unwrap().default_specialization(&at(65_536)),
+            native.default_specialization_without_device(&at(65_536)).unwrap(),
             Err(NativeSpecializationError::Inadmissible)
         ));
     }
@@ -4792,7 +6394,7 @@ mod native_tests {
             .native_implementation(module.entries()[0].id, BackendName::Cuda)
             .unwrap();
         // `where` gained `or`: PARTS 4 is outside it.
-        let admissible = native.admissible(&NativeSpecialization::new()).unwrap();
+        let admissible = walked(native, &NativeSpecialization::new()).unwrap();
         assert_eq!(
             admissible
                 .iter()
@@ -4822,12 +6424,12 @@ mod native_tests {
         assert_eq!(read, ["N"]);
         // `and` and `or` evaluate their right side only when needed.
         let unbound = NativeCondition::Compare {
-            comparison: NativeComparison::Eq,
+            comparison: CmpOp::Eq,
             left: NativeNatExpr::Dimension("Z".into()),
             right: NativeNatExpr::Constant(0),
         };
         let never = NativeCondition::Compare {
-            comparison: NativeComparison::Lt,
+            comparison: CmpOp::Lt,
             left: NativeNatExpr::Constant(1),
             right: NativeNatExpr::Constant(0),
         };
@@ -4917,8 +6519,9 @@ mod native_tests {
 
     /// `unit_columns(U)` has a value only where `U` is a conversion's packed
     /// destination: at a dense destination, the element cast `repack` forms
-    /// between dense floats, an implementation reading it does not form,
-    /// and says so rather than panicking.
+    /// between dense floats, or a packed representation no conversion packs
+    /// into, an implementation reading it does not form, and says so rather
+    /// than panicking.
     #[test]
     fn an_implementation_reading_unit_columns_forms_only_at_packed_destinations() {
         let mut sources = SourceSet::default();
@@ -4943,6 +6546,67 @@ mod native_tests {
         assert_eq!(
             at(registry::dense(DType::F16), registry::dense(DType::F32)),
             (false, false)
+        );
+        // A packed representation no conversion packs into has no unit (its
+        // 16-column groups have no unit of whole words).
+        let unconverted = registry::storage("nvfp4_e2m1_block16", registry::Layout::Packet).unwrap();
+        assert_eq!(at(registry::representation("gguf_q4_k").unwrap(), unconverted), (false, false));
+    }
+
+    /// A native over several weights, each read as a segmented projection
+    /// reads its weights, holds one formation per vector of read values
+    /// asked for: never one per combination the registry's representations
+    /// give, which is the weights' read tuples to the power of their number.
+    #[test]
+    fn an_implementation_holds_only_the_formations_asked_for() {
+        let mut sources = SourceSet::default();
+        let reads = ["QW", "GW", "KW", "VW"]
+            .map(|w| format!("row_bytes({w}, codes, 64) + row_bytes({w}, coefficients, 256) + axis({w}, COEFF_GROUP) + form({w}, INT8) + dense_bytes({w})"))
+            .join(" + ");
+        sources.push(SourceFile {
+            path: "project.seismic".to_owned(),
+            text: format!(
+                "fn project[N](src: &tensor[N] A, dst: &mut tensor[N] A, q: &tensor[N] QW, g: &tensor[N] GW, k: &tensor[N] KW, v: &tensor[N] VW):\n    dst[0:N] = src[0:N]\n\nnative project for cuda from \"project.cu\":\n    launch project:\n        threadgroups ({reads}, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n"
+            ),
+        });
+        let module = check_source(sources).expect("the projection checks");
+        let entry = module.entry_named("project").unwrap();
+        let native = module.native_implementation(entry, BackendName::Cuda).unwrap();
+        let combinations: usize = ["QW", "GW", "KW", "VW"]
+            .iter()
+            .map(|weight| {
+                let reads: Vec<_> =
+                    native.element_reads().into_iter().filter(|(element, _)| element == weight).collect();
+                registry::representations()
+                    .iter()
+                    .filter_map(|info| reads.iter().map(|(_, query)| query.of(info.id)).collect::<Option<Vec<_>>>())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            })
+            .product();
+        assert!(combinations > 10_000, "{combinations}");
+        let formed = || module.bound[0].get().map_or(0, |bound| bound.formed.positions.lock().unwrap().len());
+        let at = |q: RepresentationId, rest: RepresentationId| {
+            let bindings = ElementBindings::new()
+                .bind("A", registry::dense(DType::F32))
+                .bind("QW", q)
+                .bind("GW", rest)
+                .bind("KW", rest)
+                .bind("VW", rest);
+            let bound = module.native_implementation_at(entry, BackendName::Cuda, &bindings).unwrap();
+            assert_eq!(Some(bound), native.at_elements(&bindings).as_ref());
+            std::ptr::from_ref(bound)
+        };
+        let q4k = registry::storage("q4k", registry::Layout::Mma16).unwrap();
+        assert_eq!(formed(), 0);
+        let packed = at(q4k, q4k);
+        assert_eq!((formed(), at(q4k, q4k)), (1, packed), "asked again, it is the one formed");
+        let bf16 = at(q4k, registry::dense(DType::BF16));
+        assert_ne!(bf16, packed);
+        assert_eq!(
+            (formed(), at(q4k, registry::dense(DType::F16))),
+            (2, bf16),
+            "a representation of the same reads shares its formation"
         );
     }
 
@@ -4973,7 +6637,7 @@ mod native_tests {
         let native = module.native_implementation(entry, BackendName::Cuda).unwrap();
         let statics = NativeSpecialization::new();
         assert_eq!(
-            native.device_independent().unwrap().default_specialization(&statics),
+            native.default_specialization_without_device(&statics).unwrap(),
             Err(NativeSpecializationError::Unbound("form(W, INT8)".to_owned()))
         );
         assert!(matches!(
@@ -4989,8 +6653,7 @@ mod native_tests {
                 .native_implementation_at(entry, BackendName::Cuda, &bindings)
                 .unwrap();
             assert_eq!(Some(bound), native.at_elements(&bindings).as_ref(), "{storage}");
-            bound
-                .admissible(&statics)
+            walked(bound, &statics)
                 .unwrap()
                 .iter()
                 .map(|configuration| configuration.param("INT8").unwrap())
@@ -5021,7 +6684,7 @@ mod native_tests {
             sources.push(SourceFile {
                 path: "ops.seismic".to_owned(),
                 text: format!(
-                    "fn copy[N](src: &tensor[N] A, dst: &mut tensor[N] A, w: &tensor[N] W):\n    dst[0:N] = src[0:N]\n\nfn widen[N](w: &tensor[N] W) -> tensor[N] U:\n    return repack[U = U](w)\n\n{native}"
+                    "fn copy[N](src: &tensor[N] A, dst: &mut tensor[N] A, w: &tensor[N] W):\n    let weight = f32(w[0])\n    dst[0:N] = src[0:N]\n\nfn widen[N](w: &tensor[N] W) -> tensor[N] U:\n    return repack[U = U](w)\n\n{native}"
                 ),
             });
             check_source(sources)
@@ -5091,6 +6754,92 @@ mod native_tests {
         }
     }
 
+    /// A CPU form binds each element parameter by how the entry uses it: a
+    /// store is dense, a read is a weight, a conversion's source is external
+    /// and its target packed; a parameter the entry never uses has none, and
+    /// its CPU native declaration is rejected.
+    #[test]
+    fn cpu_element_binding_follows_the_entry_uses() {
+        use super::CpuBinding;
+        let check = |entry: &str, native: &str| {
+            let mut sources = SourceSet::default();
+            sources.push(SourceFile {
+                path: "ops.seismic".to_owned(),
+                text: format!("{entry}\n\n{native}"),
+            });
+            check_source(sources)
+        };
+        let launch = "    launch run:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n";
+        let binding = |entry: &str, name: &str| {
+            let module = check(
+                entry,
+                &format!("native run for cpu from \"run.rs\":\n{launch}"),
+            )
+            .expect("every element parameter has a CPU binding");
+            module
+                .entries()
+                .iter()
+                .find(|entry| entry.name == "run")
+                .expect("the entry")
+                .element_domain
+                .cpu_binding(name)
+        };
+        let stored_and_read = "fn run[N](src: &tensor[N] W, dst: &mut tensor[N] A):\n    dst[0] = f32(src[0])";
+        assert_eq!(binding(stored_and_read, "A"), Some(CpuBinding::Dense));
+        assert_eq!(binding(stored_and_read, "W"), Some(CpuBinding::Weights));
+        let converted = "fn run[N](w: &tensor[N] W) -> tensor[N] U:\n    return repack[U = U](w)";
+        assert_eq!(binding(converted, "W"), Some(CpuBinding::External));
+        assert_eq!(binding(converted, "U"), Some(CpuBinding::Packed));
+        // A weight also read as a plain value keeps the binding every read
+        // has: a weight view decodes any readable representation.
+        let mixed = "fn run[N](w: &tensor[N] W, out: &mut tensor[N] f32):\n    let mut sum = f32(0.0)\n    for i in 0..N:\n        sum = sum + f32(w[i])\n    out[0] = sum + f32(w[0])";
+        assert_eq!(binding(mixed, "W"), Some(CpuBinding::Weights));
+        let unused = "fn run[N](a: &tensor[N] A, w: &tensor[N] W, out: &mut tensor[N] f32):\n    out[0] = f32(a[0])";
+        let error = check(
+            unused,
+            &format!("native run for cpu from \"run.rs\":\n{launch}"),
+        )
+        .expect_err("an unused element parameter has no CPU binding")
+        .to_string();
+        assert!(error.contains("`W` has no CPU binding in `run`"), "{error}");
+        check(
+            unused,
+            &format!("native run for metal from \"run.metal\":\n{launch}"),
+        )
+        .expect("other backends bind each representation when prepared");
+        let emitted_norm = "fn run[N](a: &tensor[N] f32, w: &tensor[N] W, eps: f32) -> tensor[N] f32:\n    let mut out = tensor[N] f32\n    for i in 0..N:\n        out[i] = a[i]\n    return out";
+        let operator = "projection quantized for cpu:\n    scratch quantized bytes (N * 4) operand for emits\n    scratch rows bytes (N * 4) operand rows for emits\n";
+        let module = check(
+            emitted_norm,
+            &format!("{operator}\nnative run for cpu from \"run.rs\":\n    project quantized emits (result 0 over (1, N) normed (w, eps))\n{launch}"),
+        )
+        .expect("an emitted operand norm binds its weight element on CPU");
+        let info = module.entries().iter().find(|entry| entry.name == "run").expect("the entry");
+        let cpu_impl = module.native_implementation(info.id, crate::registry::BackendName::Cpu).expect("CPU native");
+        assert_eq!(info.element_domain.cpu_binding("W"), None);
+        assert_eq!(cpu_impl.cpu_binding(info, "W"), Some(CpuBinding::Weights));
+        let stored_norm = "fn run[N](w: &mut tensor[N] W, eps: f32) -> tensor[N] f32:\n    w[0] = 0.0\n    let mut out = tensor[N] f32\n    for i in 0..N:\n        out[i] = 0.0\n    return out";
+        let error = check(
+            stored_norm,
+            &format!("{operator}\nnative run for cpu from \"run.rs\":\n    project quantized emits (result 0 over (1, N) normed (w, eps))\n{launch}"),
+        )
+        .expect_err("a stored tensor is not a CPU weight norm")
+        .to_string();
+        assert!(error.contains("`w` is not read as a weight in `run`"), "{error}");
+        let read_only_activation = "fn run[N](x: &tensor[N] A, w: &tensor[N] W) -> tensor[N] f32:\n    let mut out = tensor[N] f32\n    for i in 0..N:\n        out[i] = f32(x[i]) + f32(w[i])\n    return out";
+        let consumer = "projection quantized for cpu:\n    scratch quantized bytes (M * K * 4) operand for rows\n    scratch rows bytes (M * K * 4) operand rows for rows\n    launch form for rows:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n";
+        let module = check(
+            read_only_activation,
+            &format!("{consumer}\nnative run for cpu from \"run.rs\":\n    project quantized rows (W) over (1, N) operand (x)\n{launch}"),
+        )
+        .expect("a formed operand binds A and its source parameter as dense on CPU");
+        let info = module.entries().iter().find(|entry| entry.name == "run").expect("the entry");
+        let cpu_impl = module.native_implementation(info.id, crate::registry::BackendName::Cpu).expect("CPU native");
+        assert_eq!(info.element_domain.cpu_binding("A"), Some(CpuBinding::Weights));
+        assert_eq!(cpu_impl.cpu_binding(info, "A"), Some(CpuBinding::Dense));
+        assert_eq!(cpu_impl.cpu_binding(info, "W"), Some(CpuBinding::Weights));
+    }
+
     #[test]
     fn native_implementation_rejects_unknown_contract_facts() {
         let launch = "    launch scale:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n";
@@ -5154,6 +6903,14 @@ mod native_tests {
             (
                 format!("native scale for metal from \"scale.metal\":\n    scratch partials bytes (N * 4) when Q >= 2\n{launch}"),
                 "references `Q`, which is neither a dimension, a native parameter nor a constant",
+            ),
+            (
+                format!("native scale for metal from \"scale.metal\":\n    scratch partials bytes (device.units * 4)\n{launch}"),
+                "scratch buffer `partials` reads `device.units`, which has no value before a device is opened",
+            ),
+            (
+                format!("native scale for metal from \"scale.metal\":\n    scratch partials bytes (N * 4) when device.units > 1\n{launch}"),
+                "scratch buffer `partials` reads `device.units`, which has no value before a device is opened",
             ),
             (
                 "native scale for metal from \"scale.metal\":\n    static (N)\n".to_owned(),
@@ -5287,10 +7044,10 @@ mod native_tests {
     }
 
     /// A record port is a device tensor parameter or tensor result with a
-    /// leading record axis, named once, on a backend that binds record tables
-    /// (`BackendName::binds_record_tables`): anything else is refused.
+    /// leading record axis, named once, on every backend: anything else is
+    /// refused.
     #[test]
-    fn a_record_port_is_a_device_tensor_named_once_where_record_tables_bind() {
+    fn a_record_port_is_a_device_tensor_named_once() {
         let declaration = |records: &str, backend: &str| {
             format!(
                 "fn scale[M, N](x: &tensor[M, N] f32, served: &host tensor[4] i32, factor: f32) -> tensor[M, N] f32:\n    let mut result = zeros_like(x)\n    parallel for row in 0..M:\n        parallel for column in 0..N:\n            result[row, column] = x[row, column] * factor\n    return result\n\nnative scale for {backend} from \"scale.src\":\n    records ({records})\n    launch scale:\n        threadgroups (M, 1, 1)\n        threads_per_threadgroup (1, 1, 1)\n"
@@ -5310,10 +7067,10 @@ mod native_tests {
             native.records,
             vec![RecordPort::Parameter("x".to_owned()), RecordPort::Result(0)]
         );
-        check(declaration("x, result 0", "vulkan")).expect("Vulkan binds record tables");
+        for backend in ["vulkan", "cuda", "cpu"] {
+            check(declaration("x, result 0", backend)).expect("every backend binds record tables");
+        }
         for (records, backend, expected) in [
-            ("x", "cuda", "cuda binds no record tables"),
-            ("x", "cpu", "cpu binds no record tables"),
             ("served", "metal", "record port `served` must be a device tensor"),
             ("factor", "metal", "record port `factor` must be a device tensor"),
             ("y", "metal", "record port `y` is not an entry parameter"),
@@ -5660,6 +7417,14 @@ mod diagnostic_tests {
             stored: true,
             ..ElementUses::default()
         };
+        let float_stored = ElementUses {
+            float_stored: true,
+            ..ElementUses::default()
+        };
+        let record_stored = ElementUses {
+            record_stored: true,
+            ..ElementUses::default()
+        };
         let read = ElementUses {
             decoded_read: true,
             ..ElementUses::default()
@@ -5678,13 +7443,29 @@ mod diagnostic_tests {
         assert!(!component.admits(dense(DType::F32)));
         assert!(!component.admits(external));
         assert!(stored.admits(dense(DType::BF16)));
+        assert!(stored.admits(dense(DType::I32)));
+        assert!(stored.admits(dense(DType::U32)));
+        assert!(stored.admits(dense(DType::Bool)));
         assert!(!stored.admits(q4g64));
-        assert!(!stored.admits(dense(DType::I32)));
+        assert!(!stored.admits(external));
+        assert!(float_stored.admits(dense(DType::BF16)));
+        assert!(float_stored.admits(dense(DType::F32)));
+        assert!(!float_stored.admits(dense(DType::I32)));
+        assert!(!float_stored.admits(dense(DType::U32)));
+        assert!(!float_stored.admits(dense(DType::Bool)));
+        assert!(!float_stored.admits(q4g64));
+        assert!(!float_stored.admits(external));
+        assert!(record_stored.admits(dense(DType::BF16)));
+        assert!(record_stored.admits(dense(DType::Bool)));
+        assert!(record_stored.admits(q4g64));
+        assert!(!record_stored.admits(external));
         assert!(read.admits(q4g64));
         assert!(!read.admits(external));
+        assert!(!read.admits(dense(DType::I32)));
         assert!(!copied.admits(q4g64));
+        assert!(!copied.admits(dense(DType::I32)));
         assert!(ElementUses::default().admits(external));
-        assert!(!ElementUses::default().admits(dense(DType::Bool)));
+        assert!(ElementUses::default().admits(dense(DType::Bool)));
     }
 
     #[test]

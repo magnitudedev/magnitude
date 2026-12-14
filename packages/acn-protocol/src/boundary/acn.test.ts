@@ -4,17 +4,17 @@ import { RpcSchema, Rpc as RpcDefinition } from "@effect/rpc"
 import { rpcGroup, type TreeRpcs } from "../rpc-tree"
 import type * as Rpc from "@effect/rpc/Rpc"
 import { AcnRpcRecoveryPolicyTag } from "../transport/recovery"
-import { AcnRpcGroup, MagnitudeRpcs } from "./acn"
+import { AcnRpcGroup, MagnitudeRpcs, RemoteAcnRpcGroup } from "./acn"
 import { Connection } from "./connection"
-import { Projects } from "./projects"
+import { Configuration } from "./configuration"
 
 describe("ACN boundary lifecycle policy", () => {
   const healthTag: Extract<TreeRpcs<typeof MagnitudeRpcs>["_tag"], "Health"> = "Health"
   void healthTag
   type HealthRpc = Extract<TreeRpcs<typeof Connection>, { readonly _tag: "Health" }>
-  type ProjectQueryRpc = Extract<TreeRpcs<typeof Projects>, { readonly _tag: "ListProjects" }>
+  type StorageQueryRpc = Extract<TreeRpcs<typeof Configuration>, { readonly _tag: "GetModelStorage" }>
   expectTypeOf<Rpc.Middleware<HealthRpc>>().toEqualTypeOf<never>()
-  expectTypeOf<Rpc.Middleware<ProjectQueryRpc>>().toEqualTypeOf<never>()
+  expectTypeOf<Rpc.Middleware<StorageQueryRpc>>().toEqualTypeOf<never>()
   it("derives finite recovery policy without lifecycle middleware", () => {
     for (const operation of AcnRpcGroup.requests.values()) {
       const recovery = Context.getOption(operation.annotations, AcnRpcRecoveryPolicyTag)
@@ -37,10 +37,42 @@ describe("ACN boundary lifecycle policy", () => {
       "StreamModelCandidateInspection",
       "WatchApplicationOwner",
       "WatchChat",
-      "WatchFile",
       "WatchHarnessConnections",
-      "WatchProjectFiles",
     ])
+  })
+
+  it("keeps RemoteAcnRpcGroup a strict subset of AcnRpcGroup excluding loopback-only operations", () => {
+    const localTags = new Set(AcnRpcGroup.requests.keys())
+    const remoteTags = new Set(RemoteAcnRpcGroup.requests.keys())
+    for (const tag of remoteTags) {
+      expect(localTags.has(tag)).toBe(true)
+    }
+    for (const loopbackOnly of [
+      "SetNetworkAccess",
+      "RegenerateNetworkApiKey",
+      "GetGpuDevices",
+      "SetGpuDevices",
+      "GetMemoryLimits",
+      "SetMemoryLimits",
+      "WatchHarnessConnections",
+      "ConnectHarness",
+      "SyncHarnessConnections",
+      "DisconnectHarness",
+      "StartHuggingFaceSignIn",
+      "GetServiceActivity",
+      "DownloadApplicationUpdate",
+      "DiscardApplicationUpdate",
+      "InstallApplicationUpdate",
+      "InstallApplicationVersion",
+      "SetApplicationAutoDownload",
+      "SetApplicationUpdatePin",
+      "RefreshApplicationUpdateState",
+      "SetLaunchAtLogin",
+      "QuitApplication",
+    ]) {
+      expect(localTags.has(loopbackOnly)).toBe(true)
+      expect(remoteTags.has(loopbackOnly)).toBe(false)
+    }
   })
 
   it("rejects duplicate tags and malformed namespaces", () => {

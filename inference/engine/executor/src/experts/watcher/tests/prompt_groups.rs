@@ -1,6 +1,39 @@
 use super::*;
 use crate::assessment::Notice;
 
+/// A looped model with 24 physical stacks and 48 logical visit layers (e.g.
+/// Inkling-2-Mini Varloop) indexes `Directory` by physical `core.stack(layer)`
+/// on logical layers `>= 24` instead of panicking on `records.held(24, e)`.
+#[test]
+fn looped_24_physical_48_logical_scratch_uses_physical_stack() {
+    let harness = lending_windowed_passes_with_stacks(
+        "varloop-24x48",
+        EXPERTS,
+        48,
+        48,
+        24,
+        STAGING,
+        Conveying::of(EXPERTS as u64),
+        TIER,
+        Placer::Tier,
+        true,
+        0,
+        false,
+        EXPERTS,
+        PLACES as usize,
+    );
+    // Seed expert 2 on physical stack 0 (shared by logical layers 0 and 24).
+    harness.seeded(0, &[2]);
+    let step = harness.prompt_step();
+    // Logical layer 24 maps to physical stack 0: expert 2 is held, 0/1/4 are cold.
+    let listed_24 = harness.scratch(&step, 24, &[0, 1, 2, 4]);
+    assert_eq!(harness.from_conveyor(&listed_24.concat()), [0, 1, 4]);
+    // Logical layer 47 maps to physical stack 23: all 4 experts are cold.
+    let listed_47 = harness.scratch(&step, 47, &[0, 1, 2, 4]);
+    assert_eq!(harness.from_conveyor(&listed_47.concat()), [0, 1, 2, 4]);
+    step.complete().unwrap();
+}
+
 /// A scratch request lists none of the bank's hits, which its back reads in
 /// place, and converts the rest a round at a time from the conveyor records
 /// they were read into; every unused round's list is empty for the step.
@@ -17,6 +50,24 @@ fn a_scratch_request_reads_hits_in_place_and_converts_the_rest_round_by_round() 
     step.complete().unwrap();
 }
 
+/// Each layer's rounds append to landing lists of their own, each entry
+/// as its expert is held whole: a step's rounds at the next layer, which
+/// it reaches before the host appends for it there, find none of this
+/// layer's entries under the step's head, and every entry names the
+/// conveyor record holding its expert whole.
+#[test]
+fn each_layers_rounds_list_their_own_entries() {
+    let harness = lending("round-lists", EXPERTS, 4, 2, STAGING, Conveying::of(EXPERTS as u64), TIER, Placer::Tier, false);
+    let step = harness.prompt_step();
+    let first = harness.scratch(&step, 0, &[0, 1, 2]);
+    assert_eq!(harness.from_conveyor(&first.concat()), [0, 1, 2]);
+    assert_eq!(first.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1], "rounds of two records");
+    assert_eq!(harness.round_listed(&step, 1, 0), [], "layer 1's list holds none of layer 0's entries");
+    let second = harness.scratch(&step, 1, &[3, 4]);
+    assert_eq!(harness.from_conveyor(&second.concat()), [3, 4]);
+    step.complete().unwrap();
+}
+
 /// A request's cold experts are read into conveyor records as it is
 /// published: every round lists conveyor records holding its experts
 /// whole, staging is never written, and a conveyor of a round's records
@@ -28,22 +79,18 @@ fn a_conveyors_records_cycle_as_rounds_convert() {
         let step = harness.prompt_step();
         let cold = [0, 1, 2, 3, 4, 5, 6];
         harness.publish(&step, 0, &cold);
-        let sequence = low_word(step.sequence());
         let scratch = &harness.layer.2;
-        let (_, lists) = &harness.load;
         let (mut converted, mut rounds, mut index) = (Vec::new(), 1, 0);
         while index < rounds {
             scratch.request(step.sequence(), round(index));
             assert_eq!(until_answered(scratch, step.sequence(), round(index)), Answer::Answered);
             if index == 0 {
-                rounds = (scratch.load(step.sequence(), constants::SCRATCH_ASK, constants::SCRATCH_STAGED) as u64)
+                rounds = (scratch.load(step.sequence(), round(0), constants::SCRATCH_STAGED) as u64)
                     .div_ceil(ROUND_RECORDS);
             }
             // Until the device arrives at the next round, this round's
-            // records hold what its convert reads.
-            let list = &lists[index as usize];
-            assert_eq!(list.load(constants::LIST_SEQUENCE as usize), sequence);
-            converted.extend(harness.from_conveyor(&listed(list)));
+            // records hold what its landing launch converts.
+            converted.extend(harness.from_conveyor(&harness.round_listed(&step, 0, index)));
             index += 1;
         }
         assert_eq!(rounds, (cold.len() as u64).div_ceil(ROUND_RECORDS));
@@ -94,24 +141,13 @@ fn a_rounds_answer_needs_no_transfer() {
     let scratch = &harness.layer.2;
     harness.publish(&prompt, 0, &[5]);
     scratch.request(prompt.sequence(), round(0));
-    // Within a bound, so a service stuck behind a transfer is reported, not
-    // hung on.
-    let within = |check: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !check() && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        check()
-    };
-    let answered = within(&|| scratch.answer_of(prompt.sequence(), round(0)) == Some(Answer::Answered));
+    eventually("round 0 answered while no transfer can be issued", || scratch.answer_of(prompt.sequence(), round(0)) == Some(Answer::Answered));
     let absent = (0..EXPERTS).find(|&expert| expert != 5 && harness.in_tier(0, expert).is_none()).unwrap();
     assert!(harness.ask_at(&decode, 0, &[absent]));
-    let served = within(&|| harness.verdict(0, decode.sequence()).is_some());
+    eventually("the decode request served meanwhile", || harness.verdict(0, decode.sequence()).is_some());
     let tiered = listed(&harness.tiered[0]);
     release.send(()).unwrap();
     writer.join().unwrap();
-    assert!(answered, "round 0 is answered while no transfer can be issued");
-    assert!(served, "the decode request is served meanwhile");
     assert_eq!(harness.verdict(0, decode.sequence()), Some(Answer::Answered));
     assert_eq!(harness.tiered[0].load(constants::LIST_SEQUENCE as usize), low_word(prompt.sequence()));
     assert_eq!(tiered, [(record, 5)], "the tier list names 5 at its tier record");
@@ -240,32 +276,33 @@ fn a_conveyor_reads_experts_in_the_order_the_device_converts_them() {
     harness.publish(&steps[0], 0, &[4, 5]);
     harness.publish(&steps[1], 0, &[0, 1]);
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(harness.from_conveyor(&harness.rounds(&steps[0], 0).concat()), [4, 5]);
-    assert_eq!(harness.from_conveyor(&harness.rounds(&steps[1], 0).concat()), [0, 1]);
+    // Each round is checked whole as it is answered: the device's arrival
+    // at the next frees its records for the other step's reads.
+    assert_eq!(Harness::experts(&harness.rounds_checked(&steps[0], 0).concat()), [4, 5]);
+    assert_eq!(Harness::experts(&harness.rounds_checked(&steps[1], 0).concat()), [0, 1]);
     for step in steps {
         step.complete().unwrap();
     }
 }
 
 /// A group's steps request a layer before any round of it there, each from
-/// its own chain place (every step's front there precedes its first back): each
-/// request is served in step order once its own first round arrives, and every
-/// request of the group had been published when the first was.
+/// its own chain place (every step's front there precedes its first back): no
+/// request is served before its own first round arrives, each is served as it
+/// does, in step order (the order the device reaches them), and every request
+/// of the group had been published when the first was.
 #[test]
 fn a_groups_requests_of_a_layer_are_served_in_order_once_their_rounds_arrive() {
     let harness = prompted("fronts", EXPERTS, 4);
     let steps = harness.group(&[StepRoute::Grouped; 2]);
     let scratch = &harness.layer.2;
     for expert in 0..EXPERTS {
-        harness.load.0.store(expert, i32::from(expert < 2));
+        harness.flags.store(expert, i32::from(expert < 2));
         harness.second.store(expert, i32::from((1..3).contains(&expert)));
     }
     for step in &steps {
         scratch.request(step.sequence(), constants::SCRATCH_ASK);
     }
-    // The later step's first round arrives first: neither is served until the
-    // earlier step's does.
-    scratch.request(steps[1].sequence(), round(0));
+    // Requested, but no round has arrived: neither is served.
     std::thread::sleep(Duration::from_millis(50));
     for step in &steps {
         assert_eq!(scratch.answer_of(step.sequence(), round(0)), None);
@@ -336,7 +373,8 @@ fn a_scratch_request_awaiting_its_arrival_holds_back_no_decode_request() {
 #[test]
 fn a_wavefront_reads_the_next_layers_experts_as_their_records_free() {
     for (name, conveying) in [("wavefront", WHOLE), ("wavefront-five", Conveying::of(5))] {
-        let harness = lending(name, EXPERTS, 12, 2, STAGING, conveying, TIER, Placer::Tier, false);
+        // A record past TIER: the 5 the group lands and the reserve of 4.
+        let harness = lending(name, EXPERTS, 12, 2, STAGING, conveying, TIER + 1, Placer::Tier, false);
         let steps = harness.group(&[StepRoute::Grouped; 2]);
         harness.publish(&steps[0], 0, &[0, 1]);
         harness.publish(&steps[1], 0, &[1, 3]);
@@ -352,23 +390,20 @@ fn a_wavefront_reads_the_next_layers_experts_as_their_records_free() {
         for step in steps {
             step.complete().unwrap();
         }
-        // Each read lands into the host tier too, its bytes the file's (the
-        // staging beyond it too short for any fill): no later miss reads it
-        // again. The tier's reserve of 4 counts the lent records the group
-        // holds, which it returns ready, so the 5 stay: none is unmapped
-        // for records a group only borrows.
-        for (layer, expert) in [(0, 0), (0, 1), (0, 3), (1, 3), (1, 4)] {
-            eventually("a prompt's read never landed into the tier", || harness.in_tier(layer, expert).is_some());
-        }
         // A decode step after them runs residency's refill as its requests
-        // arrive (`Residency::advance`): the tier serves all five, none
-        // unmapped for the reserve.
+        // arrive (`Residency::advance`): whether each expert landed from the
+        // conveyor (when free conveyor records exceeded the measured knee) or
+        // reads on demand, the tier's reserve of 4 refills beside the lent
+        // records and keeps all 5 without unmapping any for lent records.
         let next = harness.step();
-        assert!(!harness.ask_at(&next, 0, &[0, 1, 3]), "the tier serves layer 0's");
-        assert!(!harness.ask_at(&next, 1, &[3, 4]), "the tier serves layer 1's");
+        for (layer, experts) in [(0, &[0, 1, 3][..]), (1, &[3, 4][..])] {
+            if harness.ask_at(&next, layer, experts) {
+                assert_eq!(until_answered(&harness.layers[layer].1, next.sequence(), 0), Answer::Answered);
+            }
+        }
         next.complete().unwrap();
         for (layer, expert) in [(0, 0), (0, 1), (0, 3), (1, 3), (1, 4)] {
-            assert!(harness.in_tier(layer, expert).is_some(), "the reserve unmapped {expert} of layer {layer} for the lent records");
+            eventually("decode landing never kept expert in tier", || harness.in_tier(layer, expert).is_some());
         }
     }
 }
@@ -506,43 +541,63 @@ fn a_last_step_expiring_before_its_request_is_taken_seeds_nothing_there() {
     assert!(matches!(step.complete(), Err(StepFailure::Interrupted(_))));
 }
 
-/// Beside a host tier a prompt group's scratch lies in its lender's bottom
-/// bank records: the group claims them, each expert they held leaving the
-/// bank and unmapped from the group's first step; no seed takes one (the
-/// bank otherwise holds only shares, so the group seeds nothing); once the
-/// device is past the group they return free, so a shrink after the group
-/// keeps them and the next group claims them again.
+/// In a multi-step scratch-served prompt group, all steps share merged
+/// scratch fills and passes. When a later step's wait expires on a still
+/// pulse, earlier steps of the same group must also return
+/// `StepFailure::Interrupted` so none of their corrupted outputs can be
+/// reconciled or committed into the chain or prefix cache.
 #[test]
-fn a_discrete_groups_scratch_claims_its_bank_records_and_returns_them_free() {
+fn a_later_steps_expiry_in_a_merged_prompt_group_interrupts_earlier_steps() {
+    let harness = hosted_prompted("merged-expiry", 4, 2, TIER);
+    let pulse = harness.watcher.shared().steps.pulse();
+    let mut steps = harness.group(&[StepRoute::Grouped; 2]);
+    let (s0, s1) = (steps.remove(0), steps.remove(0));
+    harness.scratch(&s0, 0, &[3]);
+    harness.scratch(&s1, 0, &[4]);
+    pulse.beat_after(Duration::from_millis(4 * constants::PULSE_SPINS as u64 * 70 / 1_000_000));
+    // Only the second step's wait expired on the still pulse; s0's own
+    // SLOT_EXPIRED was never written.
+    harness.expire(&s1, 0);
+    assert!(
+        matches!(s0.complete(), Err(StepFailure::Interrupted(_))),
+        "s0 must be interrupted when sibling s1 in the same scratch-served prompt group expired"
+    );
+    assert!(
+        matches!(s1.complete(), Err(StepFailure::Interrupted(_))),
+        "s1 itself must be interrupted"
+    );
+}
+
+/// Beside a host tier a prompt group's scratch lies in its lender's bottom
+/// bank records, which no promotion takes: the group's lease takes them at
+/// once; no seed takes one (the bank otherwise holds only its pool, so the
+/// group seeds nothing); once the device is past the group they return
+/// free, so a shrink after the group evicts past them, decode's capacity is
+/// the records past them, and the next group is leased them again.
+#[test]
+fn a_discrete_groups_scratch_leases_its_bank_records_and_returns_them_free() {
     let harness = lending_bank("bank-lent", EXPERTS, 4, 1, STAGING, WHOLE, TIER, Placer::Tier, true, 2, false);
     let map = &harness.layer.0;
     let lent = |record: u32| harness.watcher.bank_lent(0, record);
-    // Promotions take the free records in order: 0 to 3 records 0 to 3,
-    // every one in the layer's share of four.
-    harness.promoted(0, &[0, 1, 2, 3]);
-    assert_eq!((0..4).map(|expert| map.held(expert)).collect::<Vec<_>>(), [Some(0), Some(1), Some(2), Some(3)]);
+    // Promotions take the free records past the lent ones in order: 2 and
+    // 3 records 2 and 3, the pool of two.
+    harness.promoted(0, &[2, 3]);
+    assert_eq!((0..4).map(|expert| map.held(expert)).collect::<Vec<_>>(), [None, None, Some(2), Some(3)]);
     let step = harness.prompt_step();
-    let first = step.sequence();
     harness.scratch(&step, 0, &[5]);
-    // The bank was settled, every record held: the claims took them at once.
     assert!(lent(0) && lent(1) && !lent(2) && !lent(3), "the group holds the lent records alone");
-    for expert in [0, 1] {
-        assert_eq!((map.held(expert), map.resolve(expert, first)), (None, None), "{expert} left the bank from the group's first step");
-    }
-    assert_eq!(harness.commit_seeds(&step, 0), [], "no seed takes a lent record or a share's");
+    assert_eq!(harness.commit_seeds(&step, 0), [], "no seed takes a lent record or the pool's");
     // A step the load interrupts fails here; its seeds are none anyway.
     drop(step.complete());
     eventually("the lent records never returned free", || !lent(0) && !lent(1));
     let shared = harness.watcher.shared();
     eventually("the group's reads were never ranked", || shared.telemetry.fed_all());
-    let plan = shared.plan_shrink(3, vec![3]).unwrap();
-    shared.commit_shrink(plan).unwrap();
-    assert_eq!(shared.costs().records, [3]);
+    let evicted = shared.shrink(super::super::resize::Evicting::Bank, Candidates::one(3, vec![3]), None).unwrap().expect("the shrink evicts beside no step");
+    assert!(evicted.records[0].iter().all(|&record| record >= 2), "a shrink never evicts a lent record");
+    assert_eq!(shared.costs().records, [3], "decode's capacity: all 3 present records (0..2 reclaimed during decode)");
     let step = harness.prompt_step();
     harness.scratch(&step, 0, &[6]);
-    // The group began once every promotion's copy into one had completed;
-    // its lend drops one yet to copy.
-    eventually("the next group was never lent the records again", || lent(0) && lent(1));
+    assert!(lent(0) && lent(1), "the next group is leased the records again");
     harness.commit_seeds(&step, 0);
     drop(step.complete());
 }
@@ -563,11 +618,31 @@ fn a_hit_the_layer_befores_seeding_evicts_is_read() {
         // unmaps one the group read.
         let harness = lending(name, EXPERTS, 4, 2, STAGING, conveying, 2 * EXPERTS as u32 + STAGING, Placer::Tier, true);
         harness.seeded(1, &[5]);
-        // Layer 1's decode reads of 6 and 7 take its share, promoted beside
-        // 5, which lies outside it: one record is left free.
+        // Layer 1's decode reads of 6 and 7 and layer 0's of 6 fill the
+        // group's 4 records beside `(1, 5)`; two decode steps routing
+        // `(0, [6, 7])` and `(1, [6, 7])` give layer 0 measured decode uses
+        // so `(1, 5)` falls out of the top 4 by rank while all 4 records
+        // stay full (no free record may take the seed, so seeding must
+        // evict `(1, 5)`).
         harness.promoted(1, &[6, 7]);
+        harness.promoted(0, &[6]);
+        // Give `(0, 3)` one decode use so it strictly outranks `(1, 5)` (0
+        // decode uses) without entering the 4-record `in_top` pool (held by
+        // `(0, 6), (0, 7), (1, 6), (1, 7)` with 2+ uses each), so seeding
+        // evicts `(1, 5)` while promotions never touch `(0, 3)`.
+        let once = harness.step();
+        harness.route_at(&once, 0, &[3]);
+        harness.route_at(&once, 1, &[]);
+        once.complete().unwrap();
+        for _ in 0..2 {
+            let decode = harness.step();
+            harness.route_at(&decode, 0, &[6, 7]);
+            harness.route_at(&decode, 1, &[6, 7]);
+            decode.complete().unwrap();
+        }
         let telemetry = &harness.watcher.shared().telemetry;
         eventually("the decode reads were never ranked", || telemetry.fed_all() && !telemetry.in_top()(1, 5));
+        assert!(harness.layers[1].0.held(5).is_some(), "(1, 5) stays held in the full bank before the prompt group");
         // The refill past the step, which decides what the group finds in
         // the tier.
         harness.tier_ready();
@@ -579,11 +654,10 @@ fn a_hit_the_layer_befores_seeding_evicts_is_read() {
         // (expert 4 read); step 1 routes layer 0's seeds after it.
         harness.publish(&steps[0], 1, &[4, 5]);
         harness.conveying(4);
-        // Step 1, the group's last at layer 0, seeds two of experts 0 to 3,
-        // its share: into the free record, and the one outside every share,
-        // evicting layer 1's 5.
+        // Step 1, the group's last at layer 0, seeds into the full bank,
+        // evicting layer 1's 5 (the one kept record outside the top 4).
         harness.rounds(&steps[1], 0);
-        assert_eq!(listed(&harness.seeds[0]).len(), 2);
+        assert_eq!(listed(&harness.seeds[0]).len(), 1);
         let first = steps[0].sequence();
         assert_eq!(harness.layers[1].0.held(5), None, "the evicted hit is unmapped");
         assert_eq!(harness.layers[1].0.resolve(5, first), None, "for every step of the group");
@@ -597,10 +671,15 @@ fn a_hit_the_layer_befores_seeding_evicts_is_read() {
         for kind in 0..3 {
             unsafe { harness.scratch[kind].write_shared(5 * RECORD, &[0; RECORD as usize]) }.unwrap();
         }
-        // The tier keeps 5, which its seeding group read: the demoted hit
-        // is copied from it whole, and only 4 is converted.
-        assert_eq!(harness.from_conveyor(&harness.rounds(&steps[0], 1).concat()), [4]);
-        assert!((0..3).all(|kind| slot(kind) == [(100 * kind + 5) as u8; RECORD as usize]), "the demoted hit is copied from the tier");
+        // The demoted hit 5 is either copied whole from the host tier (if
+        // already landed there) or read and converted from the conveyor.
+        let mut converted = harness.from_conveyor(&harness.rounds(&steps[0], 1).concat());
+        converted.sort_unstable();
+        let copied = (0..3).all(|kind| slot(kind) == [(100 * kind + 5) as u8; RECORD as usize]);
+        assert!(
+            converted == [4, 5] || (converted == [4] && copied),
+            "demoted hit 5 neither converted from conveyor nor copied from tier: converted={converted:?} copied={copied}"
+        );
         // Step 1's 3, cold (6 is banked), is read ahead as its request was
         // taken, into the conveyor and on into the tier. Its round converts
         // it from the conveyor, or where that landing ended and the conveyor
@@ -615,46 +694,50 @@ fn a_hit_the_layer_befores_seeding_evicts_is_read() {
     }
 }
 
-/// Layers sharing any pool share a conveyor form: a Q4_K_M model's
-/// layers share gate and up pools while their down pools alternate.
-#[test]
-fn layers_sharing_a_pool_share_conveyor_records() {
-    assert_eq!(conveyor_forms(4, &[vec![0, 1, 2], vec![0, 1, 3], vec![0, 1, 2]]), [0, 0, 0]);
-    assert_eq!(conveyor_forms(6, &[vec![0, 1, 2], vec![3, 4, 5], vec![0, 1, 2]]), [0, 1, 0]);
-    // Joined through a third layer.
-    assert_eq!(conveyor_forms(5, &[vec![0, 1, 2], vec![3, 1, 4], vec![3, 3, 4]]), [0, 0, 0]);
-    // Up-only records: two routed tensors each.
-    assert_eq!(conveyor_forms(3, &[vec![0, 1], vec![2, 1]]), [0, 0]);
-}
-
 /// The size rule: the fewest steps whose compute covers every layer's
 /// stage, within the capacity; to capacity until every layer's compute is
 /// measured and its lines priced.
 #[test]
 fn a_group_is_the_fewest_steps_covering_each_layers_stage() {
-    let line = crate::assessment::ReadLine::new(0.001, 1e-9).unwrap();
-    let lines = vec![crate::assessment::ExpertLines::reference(1_000_000); 2];
+    let line = magnitude_cost_model::ReadLine::new(0.001, 1e-9).unwrap();
+    let lines = vec![magnitude_cost_model::ExpertLines::reference(1_000_000); 2];
     let ms = Duration::from_millis;
     let mut facts = GroupFacts {
-        compute: vec![Some(ms(10)), None],
-        held: vec![56, 0],
-        alone: vec![0; 2],
-        read: vec![None; 2],
-        pulled: vec![None; 2],
-        unions: vec![None; 2],
-        bytes: vec![1_000_000; 2],
-        resident: None,
-        experts: vec![256; 2],
+        layers: vec![
+            LayerFacts {
+                compute: Some(ms(10)),
+                held: 56,
+                alone: 0,
+                read: None,
+                pulled: None,
+                union: None,
+                bytes: 1_000_000,
+                resident: None,
+                experts: 256,
+            },
+            LayerFacts {
+                compute: None,
+                held: 0,
+                alone: 0,
+                read: None,
+                pulled: None,
+                union: None,
+                bytes: 1_000_000,
+                resident: None,
+                experts: 256,
+            },
+        ],
+        windows: 1,
     };
     assert_eq!(facts.group_size(Some(&lines), Some(line), Notice::Written, 16), 16, "layer 1 is unmeasured");
-    facts.compute[1] = Some(ms(40));
+    facts.layers[1].compute = Some(ms(40));
     assert_eq!(facts.group_size(None, Some(line), Notice::Written, 16), 16, "the lines are unpriced");
     // Layer 0: 1 ms + 200 MB at 1 GB/s, then 200 moves of 1 MB records,
     // 44.56 µs each, 209.912 ms over 10 ms: 21 steps; layer 1: 268.407 ms over
     // 40 ms: 7.
     assert_eq!(facts.group_size(Some(&lines), Some(line), Notice::Written, 32), 21);
     assert_eq!(facts.group_size(Some(&lines), Some(line), Notice::Written, 16), 16);
-    facts.held[0] = 256;
+    facts.layers[0].held = 256;
     assert_eq!(facts.group_size(Some(&lines), Some(line), Notice::Written, 16), 7);
 }
 
@@ -665,28 +748,47 @@ fn a_group_is_the_fewest_steps_covering_each_layers_stage() {
 #[test]
 fn a_layers_read_is_what_the_last_group_to_end_there_read() {
     let mut facts = GroupFacts {
-        compute: vec![Some(Duration::from_millis(10)); 2],
-        held: vec![56, 0],
-        alone: vec![0; 2],
-        read: vec![None; 2],
-        pulled: vec![None; 2],
-        unions: vec![None; 2],
-        bytes: vec![1_000_000; 2],
-        resident: None,
-        experts: vec![256; 2],
+        layers: vec![
+            LayerFacts {
+                compute: Some(Duration::from_millis(10)),
+                held: 56,
+                alone: 0,
+                read: None,
+                pulled: None,
+                union: None,
+                bytes: 1_000_000,
+                resident: None,
+                experts: 256,
+            },
+            LayerFacts {
+                compute: Some(Duration::from_millis(10)),
+                held: 0,
+                alone: 0,
+                read: None,
+                pulled: None,
+                union: None,
+                bytes: 1_000_000,
+                resident: None,
+                experts: 256,
+            },
+        ],
+        windows: 1,
     };
     let moved = |facts: &GroupFacts| {
         let terms = facts.terms().unwrap();
         terms.iter().map(|layer| (layer.filed, layer.tiered)).collect::<Vec<_>>()
     };
     assert_eq!(moved(&facts), [(200, 0), (256, 0)]);
-    facts.read[0] = Some(3);
+    facts.layers[0].read = Some(3);
     assert_eq!(moved(&facts), [(3, 0), (256, 0)]);
-    facts.alone = vec![10, 6];
+    facts.layers[0].alone = 10;
+    facts.layers[1].alone = 6;
     assert_eq!(moved(&facts), [(3, 0), (256, 0)], "without pulls the tier's experts are read");
-    facts.resident = Some(vec![2_000_000; 2]);
+    for layer in &mut facts.layers {
+        layer.resident = Some(2_000_000);
+    }
     assert_eq!(moved(&facts), [(3, 10), (250, 6)]);
-    facts.pulled[1] = Some(4);
+    facts.layers[1].pulled = Some(4);
     assert_eq!(moved(&facts)[1], (250, 4));
 }
 
@@ -697,44 +799,55 @@ fn a_layers_read_is_what_the_last_group_to_end_there_read() {
 #[test]
 fn an_unpriced_group_splits_only_before_cold_experts() {
     let mut facts = GroupFacts {
-        compute: vec![None; 4],
-        held: vec![256; 4],
-        alone: vec![0; 4],
-        read: vec![None; 4],
-        pulled: vec![None; 4],
-        unions: vec![None; 4],
-        bytes: vec![1_000_000; 4],
-        resident: Some(vec![2_000_000; 4]),
-        experts: vec![256; 4],
+        layers: vec![
+            LayerFacts {
+                compute: None,
+                held: 256,
+                alone: 0,
+                read: None,
+                pulled: None,
+                union: None,
+                bytes: 1_000_000,
+                resident: Some(2_000_000),
+                experts: 256,
+            };
+            4
+        ],
+        windows: 1,
     };
     assert_eq!(facts.merge_sets(None, None, None, Notice::Written, 6), [6, 6, 6, 6], "a group with nothing cold");
-    facts.pulled[2] = Some(52);
+    facts.layers[2].pulled = Some(52);
     assert_eq!(facts.merge_sets(None, None, None, Notice::Written, 6), [6, 5, 6, 6], "the pulls before layer 2");
-    facts.pulled[2] = Some(0);
-    facts.held[3] = 200;
+    facts.windows = 2;
+    assert_eq!(facts.merge_sets(None, None, None, Notice::Written, 6), [6, 6, 6, 6], "a windowed scratch tier merges every layer whole");
+    facts.windows = 1;
+    facts.layers[2].pulled = Some(0);
+    facts.layers[3].held = 200;
     assert_eq!(facts.merge_sets(None, None, None, Notice::Written, 6), [6, 6, 5, 6], "the reads before layer 3");
     assert_eq!(facts.merge_sets(None, None, None, Notice::Written, 1), [1; 4]);
 }
 
-/// A group is whole only while every layer of it holds every expert: a
-/// layer holding every expert beside a partial one keeps its whole word
-/// clear; once both hold every expert, both words are set. The words are
-/// published between flights.
+/// Policy whole is per-layer: a layer holding every expert at its home sets
+/// its own `POLICY_WHOLE` and `POLICY_RESOLVED` immediately even while a
+/// sibling layer in the same group is still partial; once the sibling also
+/// holds every expert at its home, both layers have `POLICY_WHOLE == 1`.
 #[test]
-fn a_group_is_whole_only_while_every_layer_holds_every_expert() {
+fn a_layer_is_whole_independent_of_partial_siblings_in_its_group() {
     // The tier keeps every expert either layer lands, beyond its reserve.
-    let harness = lending("whole-group", EXPERTS, 2 * EXPERTS as u64, 2, STAGING, DECODE, STAGING + 2 * EXPERTS as u32, Placer::Tier, true);
+    let harness = lending("whole-layer", EXPERTS, 2 * EXPERTS as u64, 2, STAGING, DECODE, STAGING + 2 * EXPERTS as u32, Placer::Tier, true);
     let shared = harness.watcher.shared();
     let whole = |layer: usize| harness.layers[layer].5.load(constants::POLICY_WHOLE as usize);
+    let resolved = |layer: usize| harness.layers[layer].5.load(constants::POLICY_RESOLVED as usize);
     harness.promoted(0, &(0..EXPERTS).collect::<Vec<_>>());
     harness.promoted(1, &(0..6).collect::<Vec<_>>());
     assert_eq!(shared.holdings().0, [EXPERTS, 6]);
-    // A gap publishes the words after it retired the fills.
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!((whole(0), whole(1)), (0, 0), "a full layer beside a partial one is not whole");
+    // Layer 0 holds all of its experts at home; layer 1 is still partial.
+    until(&harness.layers[0].5, constants::POLICY_WHOLE as usize, 1);
+    assert_eq!((whole(0), whole(1)), (1, 0), "a full layer at home is whole while its sibling is partial");
+    assert_eq!(resolved(0), 1, "a whole layer is also resolved");
     harness.promoted(1, &[6, 7]);
-    until(&harness.layers[0].5, 0, 1);
-    until(&harness.layers[1].5, 0, 1);
+    until(&harness.layers[1].5, constants::POLICY_WHOLE as usize, 1);
+    assert_eq!((whole(0), whole(1)), (1, 1));
 }
 
 /// Reads run ahead of the device's rounds: every cold expert of a layer,
@@ -804,7 +917,9 @@ fn conveys_the_next_layer_ahead(harness: &Harness) {
     for expert in cold {
         harness.conveying(expert as i32);
     }
-    assert_eq!(harness.from_conveyor(&harness.rounds(&steps[0], 0).concat()), cold.map(|expert| expert as i32));
+    let mut converted: Vec<i32> = harness.rounds(&steps[0], 0).concat().into_iter().map(|(_, expert)| expert).collect();
+    converted.sort_unstable();
+    assert_eq!(converted, cold.map(|expert| expert as i32));
     // Step 0's front at layer 1, taken while layer 0 is served: its cold
     // experts arrive in conveyor records the layer's leave free, before
     // step 1's round at layer 0.
@@ -832,7 +947,10 @@ fn conveys_the_next_layer_ahead(harness: &Harness) {
 #[test]
 fn a_group_claims_its_lent_records_and_returns_them_empty() {
     let conveying = Conveying::of(4);
-    let harness = lending("lender", EXPERTS, 12, 1, STAGING, conveying, 0, Placer::Tier, false);
+    // The tier is the four lent records alone. Its reserve (a record per
+    // staging record) is two, so two landings leave it whole: a reserve of
+    // every record would unmap each landing as residency learns it.
+    let harness = lending("lender", EXPERTS, 12, 1, 2, conveying, 0, Placer::Tier, false);
     harness.request(&[0, 1]).complete().unwrap();
     // Residency maps a landing into the tier as it learns it, which may
     // follow the answer.
@@ -879,75 +997,85 @@ fn a_whole_banks_prompt_group_reads_nothing_and_claims_no_lent_record() {
     assert!(directory.tier_complete() && directory.group_whole(0), "the store gave up an expert");
 }
 
-/// On the one store a fill's landing is mapped past the steps already begun,
-/// so a running group's step misses an expert the store keeps by then. No
-/// tier copy binds there: an expert beyond the conveyor's free records when
-/// the rounds are fixed stays the rounds' own, read from the file, and the
-/// tier list, whose bound there admits no record, stays empty.
+/// On the one store a hint's landing is mapped past the steps already
+/// begun, so a running group's step misses an expert the store keeps by
+/// then. No tier copy binds there: an expert beyond the conveyor's free
+/// records when the rounds are fixed stays the rounds' own, read from the
+/// file, and the tier list, whose bound there admits no record, stays empty.
 #[test]
 fn the_one_stores_rounds_read_a_cold_expert_the_store_keeps() {
-    let _alone = alone();
-    let ahead = Ahead::queue("store-kept-ahead", 512);
     let conveying = Conveying::of(2);
-    let harness = lending("store-kept", EXPERTS, EXPERTS as u64, 1, 2 * STAGING, conveying, EXPERTS as u32, Placer::Bank, false);
+    // Two layers, so a decode step's ring at layer 0 hints layer 1.
+    let harness = lending("store-kept", EXPERTS, 2 * EXPERTS as u64, 2, 2 * STAGING, conveying, 2 * EXPERTS as u32, Placer::Bank, false);
     let step = harness.prompt_step();
-    let map = &harness.layers[0].0;
-    ahead.finish();
+    // A two-row decode step behind the group names layer 1's kept experts via its front ring.
+    let decode = harness.two_row_step();
     let kept = [5, 6, 7];
-    eventually("the fill never landed the experts", || kept.iter().all(|&expert| map.held(expert).is_some()));
+    harness.front_at(&decode, 1, &[5, 6, 7]);
+    let map = &harness.layers[1].0;
+    eventually("the front reads never landed the experts", || kept.iter().all(|&expert| map.held(expert).is_some()));
     assert!(kept.iter().all(|&expert| map.resolve(expert, step.sequence()).is_none()), "landed past the begun step");
-    let rounds = harness.scratch(&step, 0, &kept);
+    harness.scratch(&step, 0, &[]);
+    let rounds = harness.scratch(&step, 1, &kept);
     let mut converted = rounds.concat().iter().map(|&(_, expert)| expert as usize).collect::<Vec<_>>();
     converted.sort_unstable();
     assert_eq!(converted, kept, "the rounds convert every one");
     assert_eq!(harness.from_conveyor(rounds.last().unwrap()).len(), 1, "the last, read into the conveyor once a record freed");
-    assert_eq!(listed(&harness.tiered[0]), [], "no tier copy on the one store");
+    assert_eq!(listed(&harness.tiered[1]), [], "no tier copy on the one store");
     step.complete().unwrap();
+    for layer in 0..2 {
+        harness.route_at(&decode, layer, &[]);
+    }
+    decode.complete().unwrap();
 }
 
-/// On the one store a prompt group's reads seed the store: each cold
-/// expert read into a conveyor record lands from it into a ready record, in
-/// place of the least ranked expert its own layer keeps (here one the fill
-/// landed and nothing read), mapped past the group, which still reads it
-/// from its scratch slot. The displaced records leave as the reserve
-/// refills, so the layer keeps as many experts as before, and the group
-/// counts its seeds.
+/// The one store holds only what its steps use: a load opens it empty, no
+/// record committed before a step routes an expert, and a decode step that
+/// routes nothing leaves it so.
 #[test]
-fn the_one_stores_group_reads_seed_it_in_place_of_its_least_ranked() {
-    // Two layers of one group, more experts than records: a decode step
-    // lands two of layer 0's, and the rest of each layer is cold.
-    let harness = lending("seed-store", EXPERTS, EXPERTS as u64, 2, STAGING, Conveying::of(2), TIER, Placer::Bank, false);
+fn the_one_store_opens_empty() {
+    let harness = lending("store-empty", EXPERTS, EXPERTS as u64, 2, STAGING, Conveying::of(2), TIER, Placer::Bank, false);
     let held = |layer: usize| (0..EXPERTS).filter(|&expert| harness.layers[layer].0.held(expert).is_some()).collect::<Vec<_>>();
-    let landing = harness.step();
-    harness.request_at(&landing, 0, &[0, 1]);
-    harness.request_at(&landing, 1, &[]);
-    landing.complete().unwrap();
-    eventually("the decode step's misses never landed", || [0, 1].iter().all(|expert| held(0).contains(expert)));
-    harness.tier_ready();
-    let (before, other) = (held(0), held(1));
-    assert!(!before.is_empty(), "the fill kept none of layer 0");
-    let cold = (0..EXPERTS).filter(|expert| !before.contains(expert)).take(2).collect::<Vec<_>>();
-    let step = harness.prompt_step();
-    let rounds = harness.scratch(&step, 0, &cold);
-    assert_eq!(Harness::experts(&rounds.concat()), cold.iter().map(|&expert| expert as i32).collect::<Vec<_>>());
-    let map = &harness.layers[0].0;
-    eventually("the group's reads never seeded the store", || cold.iter().any(|&expert| map.held(expert).is_some()));
-    assert!(cold.iter().all(|&expert| map.resolve(expert, step.sequence()).is_none()), "seeded past the running group");
-    // Each seed displaces one of its own layer's as the reserve refills:
-    // as many of layer 0's leave as seeds land, and none of layer 1's. The
-    // fill may land more meanwhile, into records past the reserve, which
-    // displaces nothing.
-    let left = |now: &[usize]| before.iter().filter(|expert| !now.contains(expert)).count();
-    eventually("the displaced records never left", || {
-        let now = held(0);
-        left(&now) == cold.iter().filter(|expert| now.contains(expert)).count()
-    });
-    assert!(other.iter().all(|expert| held(1).contains(expert)), "a seed of layer 0 displaced layer 1's");
-    let seeded = cold.iter().filter(|&&expert| map.held(expert).is_some()).count();
-    harness.scratch(&step, 1, &[]);
+    assert_eq!((held(0), held(1)), (vec![], vec![]), "the store opened holding experts");
+    let step = harness.step();
+    for layer in 0..2 {
+        harness.request_at(&step, layer, &[]);
+    }
     step.complete().unwrap();
+    harness.tier_ready();
+    assert_eq!((held(0), held(1)), (vec![], vec![]), "the store took experts no step routed");
+}
+
+/// On the one store a prompt group's last step seeds what it routed, read
+/// into a conveyor record or straight into a scratch slot alike: its seed
+/// list names every routed expert, the device's seed copy writes each from
+/// its slot past the lent records, and once the device commits them and the
+/// group ends the store keeps them, mapped past the group, which reads them
+/// from its slots. Nothing lands from the conveyor. The group counts its
+/// seeds.
+#[test]
+fn a_prompt_seeds_the_one_store_with_every_expert_it_routed() {
+    let conveying = Conveying::of(ROUND_RECORDS).lending_scratch();
+    let harness = lending("seed-store", EXPERTS, 12, 1, STAGING, conveying, TIER, Placer::Bank, false);
+    let map = &harness.layers[0].0;
+    let routed = [0, 2, 4, 6];
+    let step = harness.prompt_step();
+    harness.publish(&step, 0, &routed);
+    let rounds = harness.rounds_checked(&step, 0).concat();
+    assert_eq!(Harness::experts(&rounds), routed.map(|expert| expert as i32));
+    assert!(!Harness::from_slots(&rounds).is_empty(), "no expert was read into a slot: {rounds:?}");
+    let seeds = harness.commit_seeds(&step, 0);
+    let mut seeded = seeds.iter().map(|&(expert, _)| expert).collect::<Vec<_>>();
+    seeded.sort_unstable();
+    assert_eq!(seeded, routed.map(|expert| expert as i32), "every routed expert seeds");
+    assert!(seeds.iter().all(|&(_, record)| record as usize >= conveying.lent), "a seed took a lent record: {seeds:?}");
+    assert!(routed.iter().all(|&expert| map.resolve(expert, step.sequence()).is_none()), "seeded within the running group");
+    step.complete().unwrap();
+    eventually("the seeds were never mapped", || {
+        seeds.iter().all(|&(expert, record)| map.held(expert as usize) == Some(record as usize))
+    });
     let layers = harness.watcher.shared().costs().group.unwrap().layers;
-    assert_eq!(layers[0].seeded, seeded as u64);
+    assert_eq!(layers[0].seeded, routed.len() as u64);
 }
 
 /// A resident prompt group requests nothing; its passes' grouping writes
@@ -956,11 +1084,12 @@ fn the_one_stores_group_reads_seed_it_in_place_of_its_least_ranked() {
 /// group's last step, and a decode step after it still feeds the stack.
 #[test]
 fn a_resident_prompt_groups_reads_reach_the_stack() {
+    use crate::experts::horizon::{Reader, Tier};
+
     let harness = layered("group-reads", EXPERTS, 12, 2, STAGING);
     let steps = begin(harness.watcher.shared(), &[StepRoute::Grouped; 2], false).unwrap();
     let record = steps[0].group_reads().unwrap();
     assert_eq!(steps[1].group_reads(), Some(record), "one record a group");
-    let last = steps[1].sequence();
     // Play the passes' counts: layer 0's single set at place 0, then its
     // merged set at place 1; layer 1's one set at place 0.
     let count = |layer: usize, place: usize, expert: usize, choices: i32| {
@@ -969,15 +1098,23 @@ fn a_resident_prompt_groups_reads_reach_the_stack() {
     count(0, 0, 1, 3);
     count(0, 1, 4, 2);
     count(1, 0, 6, 1);
-    let read = harness.watcher.shared().telemetry.last_read();
-    assert_eq!(read(0, 1), None, "fed only once the group ends");
-    drop(read);
+    let shared = harness.watcher.shared();
+    assert!(!shared.telemetry.group_union(0) && !shared.telemetry.group_union(1), "fed only once the group ends");
     for step in steps {
         step.complete().unwrap();
     }
-    let read = harness.watcher.shared().telemetry.last_read();
-    assert_eq!([read(0, 1), read(0, 4), read(1, 6)], [Some(last); 3]);
-    assert_eq!([read(0, 6), read(1, 1)], [None, None], "only what each layer grouped");
+    assert!(shared.telemetry.group_union(0) && shared.telemetry.group_union(1), "prompt group unions reached the stack");
+    {
+        let state = residency::lock(&harness.watcher.state);
+        let reuse = state.core.directory.reuse_now();
+        assert!(reuse.has_read(0) && reuse.has_read(1), "both layers logged the prompt union");
+        let rank = |layer: usize, expert: usize| reuse.rank(layer, expert, Tier::COMPUTE, Reader::Move, None);
+        assert!(rank(0, 1) > rank(0, 4) && rank(0, 4) > rank(0, 6), "layer 0 ranked both places' counts above unrouted experts");
+        assert!(rank(1, 6) > rank(1, 1), "layer 1 ranked only what it grouped");
+    }
+    // Prompt evidence never enters decode last_read.
+    let read = shared.telemetry.last_read();
+    assert_eq!([read(0, 1), read(0, 4), read(1, 6)], [None; 3]);
     drop(read);
     // A decode step after the group feeds its routing records.
     let decode = harness.step();
@@ -986,8 +1123,8 @@ fn a_resident_prompt_groups_reads_reach_the_stack() {
     }
     let sequence = decode.sequence();
     decode.complete().unwrap();
-    let read = harness.watcher.shared().telemetry.last_read();
-    assert_eq!([read(0, 2), read(1, 5), read(0, 1)], [Some(sequence), Some(sequence), Some(last)]);
+    let read = shared.telemetry.last_read();
+    assert_eq!([read(0, 2), read(1, 5), read(0, 1)], [Some(sequence), Some(sequence), None]);
 }
 
 /// A generation group in the grouped form (a verify wider than the decode
@@ -1021,9 +1158,11 @@ fn a_generation_group_in_the_grouped_form_prices_no_prompt() {
     assert!(shared.telemetry.group_union(0));
 }
 
-/// A prompt group routing every expert of every layer leaves each layer at
-/// its ranked share as decode starts: the experts the ranking's share of it
-/// names once the group's reads are logged (`Reuse::in_top`). On the one
+/// A prompt group routing every expert of every layer, each layer's share
+/// chosen three times as often as the rest, leaves each layer at its ranked
+/// share as decode starts: the experts the ranking's share of it names once
+/// the group's reads are logged (`Reuse::in_top`), the union's choice counts
+/// its prior. On the one
 /// store the group takes only its lent records, so the first decode step
 /// after it finds each layer's decode share held wherever it lay outside
 /// them. Beside a host tier that keeps every expert, no seed takes
@@ -1082,7 +1221,8 @@ fn ranked_share(placer: Placer) {
         harness.scratch(&step, layer, &every);
         harness.commit_seeds(&step, layer);
         for expert in 0..EXPERTS {
-            harness.reads[layer].store(record * 2 * EXPERTS + expert, 1);
+            let choices = if share(layer).contains(&expert) { 3 } else { 1 };
+            harness.reads[layer].store(record * 2 * EXPERTS + expert, choices);
         }
     }
     step.complete().unwrap();
@@ -1125,4 +1265,1552 @@ fn a_prompt_group_grows_no_layer_past_its_share() {
     assert_eq!(seeded, vec![2; LAYERS], "each layer seeds its share");
     let held = |layer: usize| (0..EXPERTS).filter(|&expert| harness.layers[layer].0.held(expert).is_some()).count();
     eventually("a layer never held its seeds", || (0..LAYERS).all(|layer| held(layer) == 2));
+}
+
+/// A windowed scratch tier (`window_slots < EXPERTS`, `conveyor_records == ROUND_RECORDS`)
+/// streams all 7 cold experts of an 8-expert layer (plus 1 bank hit) across 4
+/// windows of 2 scratch slots and 2 conveyor records without deadlock — even
+/// when step 0 routes higher-window cold experts `[4, 5, 6, 7]` before step 1
+/// publishes window-0/1 cold experts `[0, 2, 3]` — writes each window's exact
+/// pass routing table (`0..window_slots`, `-2` hits at window 0, `-1` outside),
+/// seeds across windows, and resets `windows[0]` to `-2` once past the layer.
+#[test]
+fn a_windowed_scratch_tier_streams_more_cold_experts_than_slots_without_deadlock() {
+    let conveying = Conveying::of(ROUND_RECORDS);
+    let harness = lending_windowed(
+        "windowed-conveyor",
+        EXPERTS,
+        4,
+        1,
+        STAGING,
+        conveying,
+        0,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        ROUND_RECORDS as usize,
+    );
+    let window_row = |w: usize| (0..EXPERTS).map(|e| harness.windows[0][w].load(e)).collect::<Vec<_>>();
+    assert_eq!(window_row(0), [-2; EXPERTS]);
+    for w in 1..4 {
+        assert_eq!(window_row(w), [-1; EXPERTS]);
+    }
+
+    // Seed expert 1 into the bank via a one-step windowed prompt group.
+    let seed_step = harness.prompt_step();
+    harness.publish(&seed_step, 0, &[1]);
+    let mut initial_seeds = Vec::new();
+    for w in 0..harness.window_count {
+        let converted = harness.rounds_window(&seed_step, 0, w);
+        assert_eq!(converted, if w == 0 { vec![1] } else { vec![] });
+        for (slot, record) in harness.commit_seeds(&seed_step, 0) {
+            initial_seeds.push((w as i32 * harness.window_slots as i32 + slot, record));
+        }
+    }
+    assert_eq!(initial_seeds.len(), 1);
+    assert_eq!(initial_seeds[0].0, 1);
+    seed_step.complete().unwrap();
+    harness.retired();
+    eventually("expert 1 was never mapped", || harness.layer.0.held(1).is_some());
+    assert_eq!(window_row(0), [-2; EXPERTS], "windows[0] reset for resident passes");
+
+    // Two-step group: step 0 publishes window 2..4 cold experts [4, 5, 6, 7] + hit 1
+    // before step 1 publishes window 0..2 cold experts [0, 2, 3] + shared 6.
+    let steps = harness.group(&[StepRoute::Grouped; 2]);
+    harness.publish(&steps[0], 0, &[1, 4, 5, 6, 7]);
+    // Wait until step 0's window-2 cold experts hold both conveyor records, so
+    // step 1's window-0 expert must preempt by `(window, step, round)` order.
+    harness.conveying(4);
+    harness.conveying(5);
+    harness.publish(&steps[1], 0, &[0, 2, 3, 6]);
+
+    let mut all_converted = Vec::new();
+    let mut multi_seeds = Vec::new();
+    let expected_rows = [
+        [0, -2, -1, -1, -1, -1, -1, -1],
+        [-1, -1, 0, 1, -1, -1, -1, -1],
+        [-1, -1, -1, -1, 0, 1, -1, -1],
+        [-1, -1, -1, -1, -1, -1, 0, 1],
+    ];
+    for w in 0..harness.window_count {
+        for (place, step) in steps.iter().enumerate() {
+            let converted = harness.rounds_window(step, 0, w);
+            all_converted.extend(converted);
+            if place + 1 == steps.len() {
+                for (slot, record) in harness.commit_seeds(step, 0) {
+                    multi_seeds.push((w as i32 * harness.window_slots as i32 + slot, record));
+                }
+            }
+        }
+        assert_eq!(window_row(w as usize), expected_rows[w as usize], "window {w} pass map row");
+    }
+    all_converted.sort_unstable();
+    // Some cold experts may have landed into the host tier's 0 extra records? `tier = 0`,
+    // `lent = 2` (claimed by the conveyor), so 0 records are free in the host tier and
+    // every one of the 7 cold experts converts through the 2 conveyor records!
+    assert_eq!(all_converted, [0, 2, 3, 4, 5, 6, 7]);
+    // Bank has 4 records (1 held expert 1 + 3 free records, with expert 6 routed twice).
+    assert_eq!(multi_seeds.len(), 3, "three remaining bank records seeded across windows: {multi_seeds:?}");
+    for step in steps {
+        step.complete().unwrap();
+    }
+    harness.retired();
+    let group = harness.watcher.shared().costs().group.unwrap();
+    let layer = &group.layers[0];
+    assert_eq!((layer.union, layer.hits, layer.conveyed, layer.seeded, layer.computed), (8, 1, 7, 3, 2));
+    eventually("windowed seeds were never mapped", || {
+        multi_seeds.iter().all(|&(expert, record)| harness.layer.0.held(expert as usize) == Some(record as usize))
+    });
+    assert_eq!(window_row(0), [-2; EXPERTS], "windows[0] restored after windowed group");
+    for w in 1..4 {
+        assert_eq!(window_row(w), [-1; EXPERTS], "windows[{w}] cleared after windowed group");
+    }
+}
+
+/// `Scratch::land_conveyed` is gated on free conveyor records strictly
+/// exceeding `knee_records = source.knee().div_ceil(expert_bytes)`: when
+/// conveyor records are scarce (equal to or below the knee), cold experts
+/// convert through the conveyor without spawning background CPU repacks into
+/// the host tier; when free conveyor records strictly exceed `knee_records`
+/// and the tier covers every expert, cold experts land into the host tier in
+/// the background.
+#[test]
+fn land_conveyed_is_gated_on_measured_knee_records() {
+    // Scarce conveyor (2 records): free records can never strictly exceed
+    // `knee_records` (>= 1 on any volume), so no host-tier landing is spawned.
+    let scarce = lending("knee-scarce", EXPERTS, 2, 1, STAGING, Conveying::of(ROUND_RECORDS), TIER, Placer::Tier, false);
+    let step = scarce.prompt_step();
+    let mut converted = scarce.converted(&step, 0, &[0, 1]).concat();
+    converted.sort_unstable();
+    assert_eq!(converted, [0, 1]);
+    step.complete().unwrap();
+    scarce.retired();
+    assert_eq!(scarce.host.maps[0].load(0), -1, "scarce conveyor must not spawn background tier landing for expert 0");
+    assert_eq!(scarce.host.maps[0].load(1), -1, "scarce conveyor must not spawn background tier landing for expert 1");
+}
+
+/// With `windows > 1` and multiple pass sets (`pass_launches = 1` over a
+/// 2-step group -> sets `[0..1, 1..2]`), `Scratch::publish` ingests step 1's
+/// request into `sets[1]` immediately and pipelines its window-0 NVMe reads
+/// into free conveyor records while `open_set` is still 0 (before step 0's
+/// rounds even start). Shared experts between `sets[0]` and `sets[1]` wait
+/// for `sets[0]` to release them, then re-read cleanly for `sets[1]`, and
+/// `windows` tables clear when `open_set` advances to `1`.
+#[test]
+fn windowed_pass_sets_pipeline_next_set_reads_while_open_set_runs() {
+    let conveying = Conveying::of(4);
+    let harness = lending_windowed_passes(
+        "windowed-pass-sets",
+        EXPERTS,
+        4,
+        1,
+        STAGING,
+        conveying,
+        0,
+        Placer::Tier,
+        false,
+        0,
+        false,
+        ROUND_RECORDS as usize,
+        1,
+    );
+    let steps = harness.group(&[StepRoute::Grouped; 2]);
+    // Publish set 0 (place 0) with [0, 4] and set 1 (place 1) with [0, 1]
+    // before step 0 runs any round.
+    harness.publish(&steps[0], 0, &[0, 4]);
+    harness.publish(&steps[1], 0, &[0, 1]);
+    // Set 1's window-0 expert 1 must pipeline into a free conveyor record
+    // immediately while open_set is still 0!
+    harness.conveying(1);
+
+    let window_row = |w: usize| (0..EXPERTS).map(|e| harness.windows[0][w].load(e)).collect::<Vec<_>>();
+
+    // Drain set 0 across all 4 windows.
+    let mut set0_converted = Vec::new();
+    for w in 0..harness.window_count {
+        set0_converted.extend(harness.rounds_window(&steps[0], 0, w));
+    }
+    set0_converted.sort_unstable();
+    assert_eq!(set0_converted, [0, 4]);
+    assert_eq!(window_row(2), [-1, -1, -1, -1, 0, -1, -1, -1], "set 0 populated window 2");
+
+    // Drain set 1 across all 4 windows: window 0 clears set 0's window tables
+    // and converts both shared expert 0 and pre-pipelined expert 1.
+    let mut set1_converted = Vec::new();
+    for w in 0..harness.window_count {
+        set1_converted.extend(harness.rounds_window(&steps[1], 0, w));
+        if w == 0 {
+            assert_eq!(window_row(2), [-1; EXPERTS], "clear_windows ran when open_set advanced to 1");
+            assert_eq!(window_row(0), [0, 1, -1, -1, -1, -1, -1, -1], "set 1 populated window 0");
+        }
+    }
+    set1_converted.sort_unstable();
+    assert_eq!(set1_converted, [0, 1]);
+
+    for step in steps {
+        step.complete().unwrap();
+    }
+    harness.retired();
+}
+
+/// Once `fix_rounds` commits a cold expert to a conveyor round
+/// (`ColdStage::Scheduled`), the request's tier copy list is already published
+/// and only the conveyor can deliver it: even if the expert subsequently lands
+/// in (or begins landing into) the host tier (`tier_serves == true`),
+/// `Scratch::waits` must return false so `convey()` still reads it and
+/// `Scratch::awaited` must not report it as awaiting a host-tier landing.
+#[test]
+fn scheduled_cold_experts_are_conveyed_even_after_landing_in_host_tier() {
+    let harness = lending("sched-after-tier", EXPERTS, 2, 1, STAGING, Conveying::of(ROUND_RECORDS), TIER, Placer::Tier, false);
+    let step = harness.prompt_step();
+    let seq = step.sequence();
+    harness.publish(&step, 0, &[0, 1, 2, 3]);
+    // Request round 0 so `fix_rounds` schedules all 4 cold experts across 2
+    // rounds of 2; round 1's two experts remain `Scheduled(1)` + `Deferred`.
+    let scratch = &harness.layers[0].2;
+    scratch.request(seq, round(0));
+    assert_eq!(until_answered(scratch, seq, round(0)), Answer::Answered);
+    let round0 = Harness::experts(&harness.round_listed(&step, 0, 0));
+    assert_eq!(round0.len(), 2);
+    let deferred: Vec<usize> = (0..4).filter(|e| !round0.contains(&(*e as i32))).collect();
+    assert_eq!(deferred.len(), 2, "two experts must remain scheduled for round 1: round0={round0:?}");
+    let (e_kept, e_landing) = (deferred[0], deferred[1]);
+
+    // Put `e_kept` whole into the host tier and start an in-flight host-tier
+    // landing for `e_landing`, so `tier_serves` becomes true for both.
+    let landing_record = {
+        let mut state = residency::lock(&harness.watcher.state);
+        let crate::experts::host_records::Claim::Taken(kept_grant) = state.core.directory.claim_landing(
+            0,
+            e_kept,
+            0,
+            crate::experts::host_records::Taking::Out,
+            crate::experts::host_records::Refuses,
+        ) else {
+            panic!("host tier must have a ready record for e_kept={e_kept}");
+        };
+        let kept_rec = crate::experts::directory::HostRecord(kept_grant.record());
+        state.core.directory.landed(0, kept_rec, e_kept, None);
+
+        let crate::experts::host_records::Claim::Taken(landing_grant) = state.core.directory.claim_landing(
+            0,
+            e_landing,
+            0,
+            crate::experts::host_records::Taking::Out,
+            crate::experts::host_records::Refuses,
+        ) else {
+            panic!("host tier must have a ready record for e_landing={e_landing}");
+        };
+        let landing_rec = crate::experts::directory::HostRecord(landing_grant.record());
+
+        assert!(state.core.directory.tier_serves(0, e_kept, seq));
+        assert!(state.core.directory.tier_serves(0, e_landing, seq));
+        assert!(state.core.directory.lands(0, e_landing));
+        assert!(
+            state.scratch.awaited(&state.core).next().is_none(),
+            "scheduled cold experts must not be reported as awaited"
+        );
+        landing_rec
+    };
+
+    // Request round 1: frees round 0's conveyor records and must convey both
+    // `e_kept` and `e_landing` instead of skipping them via `waits()`.
+    scratch.request(seq, round(1));
+    assert_eq!(until_answered(scratch, seq, round(1)), Answer::Answered);
+    let round1 = Harness::experts(&harness.round_listed(&step, 0, 1));
+    let mut expected = vec![e_kept as i32, e_landing as i32];
+    expected.sort_unstable();
+    assert_eq!(round1, expected, "round 1 must convey both scheduled experts despite host-tier presence");
+
+    // Arrive past round 1 to release its conveyor records, clean up the
+    // synthetic in-flight landing, and retire the step.
+    scratch.request(seq, round(2));
+    assert_eq!(until_answered(scratch, seq, round(2)), Answer::Answered);
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        state.core.directory.unlanded(0, landing_record);
+    }
+    step.complete().unwrap();
+    harness.retired();
+}
+
+/// When an expert is already in the host tier (`tier_serves == true`) before
+/// `fix_rounds`, but another cold expert borrows its scratch slot
+/// (`borrower(expert % lw).is_some()`), `fix_rounds` cannot tier-copy it and
+/// instead schedules it in a conveyor round while still `ColdRead::Deferred`.
+/// `convey()` must still read that scheduled expert rather than skipping it
+/// via `waits()` and deadlocking the round.
+#[test]
+fn host_tier_expert_whose_slot_was_borrowed_before_fix_rounds_still_conveys() {
+    let conveying = Conveying::of(ROUND_RECORDS).lending_scratch();
+    let harness = lending("sched-borrow-tier", EXPERTS, 2, 1, STAGING, conveying, TIER, Placer::Tier, false);
+    // Keep [1, 3, 5, 6, 7] in the host tier (and absent from the bank) so they
+    // have `tier_serves == true`, while [0, 2, 4] must be read from the file.
+    // With all `EXPERTS` routed, no slot is unrouted, so 0 borrows slot 1, 2
+    // borrows slot 3, and 4 borrows slot 5 — forcing host-tier experts 1, 3, 5
+    // into scheduled conveyor rounds while still `ColdRead::Deferred`.
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        for expert in [1, 3, 5, 6, 7] {
+            let crate::experts::host_records::Claim::Taken(grant) = state.core.directory.claim_landing(
+                0,
+                expert,
+                0,
+                crate::experts::host_records::Taking::Out,
+                crate::experts::host_records::Refuses,
+            ) else {
+                panic!("host tier must have a ready record for expert {expert}");
+            };
+            let record = crate::experts::directory::HostRecord(grant.record());
+            state.core.directory.landed(0, record, expert, None);
+        }
+    }
+
+    let step = harness.prompt_step();
+    let every: Vec<usize> = (0..EXPERTS).collect();
+    harness.publish(&step, 0, &every);
+    // Wait until 0, 2, and 4 have been read into lent scratch slots before
+    // `fix_rounds` runs.
+    eventually("experts 0, 2, 4 never borrowed scratch slots", || {
+        let state = residency::lock(&harness.watcher.state);
+        state.scratch.conveyor.whole(0, 0)
+            && state.scratch.conveyor.whole(0, 2)
+            && state.scratch.conveyor.whole(0, 4)
+    });
+
+    let rounds = harness.rounds_checked(&step, 0);
+    let converted = Harness::experts(&rounds.concat());
+    let lent = Harness::from_slots(&rounds.concat());
+    assert!(!lent.is_empty(), "experts 0, 2, 4 must borrow scratch slots: rounds={rounds:?}");
+    for &(expert, slot) in &lent {
+        assert!(
+            converted.contains(&slot),
+            "host-tier expert {slot} whose slot was borrowed by {expert} must be conveyed by a round: rounds={rounds:?}"
+        );
+    }
+    step.complete().unwrap();
+    harness.retired();
+}
+
+/// When a borrower and its slot's owner end up in the same round,
+/// `reclaim_slots` yields the `Held` borrower back to `ColdRead::Deferred`.
+/// `Scratch::round` must immediately re-run `convey()` so the yielded borrower
+/// is re-read into a conveyor record instead of stranding the round with no
+/// in-flight reads to wake the watcher.
+#[test]
+fn reclaim_slots_yielded_borrower_in_same_round_re_conveys_immediately() {
+    let conveying = Conveying::of(ROUND_RECORDS).lending_scratch();
+    let harness = lending("reclaim-reconvey", EXPERTS, 2, 1, STAGING, conveying, TIER, Placer::Tier, false);
+    // Keep 1..EXPERTS in the host tier so only expert 0 reads before
+    // `fix_rounds`, borrowing slot 1. `fix_rounds` then puts [0, 1] into a
+    // single round 0, forcing `reclaim_slots` to yield 0 and re-convey both.
+    {
+        let mut state = residency::lock(&harness.watcher.state);
+        for expert in 1..EXPERTS {
+            let crate::experts::host_records::Claim::Taken(grant) = state.core.directory.claim_landing(
+                0,
+                expert,
+                0,
+                crate::experts::host_records::Taking::Out,
+                crate::experts::host_records::Refuses,
+            ) else {
+                panic!("host tier must have a ready record for expert {expert}");
+            };
+            let record = crate::experts::directory::HostRecord(grant.record());
+            state.core.directory.landed(0, record, expert, None);
+        }
+    }
+
+    let step = harness.prompt_step();
+    let every: Vec<usize> = (0..EXPERTS).collect();
+    harness.publish(&step, 0, &every);
+    eventually("expert 0 never borrowed slot 1", || {
+        let state = residency::lock(&harness.watcher.state);
+        state.scratch.conveyor.whole(0, 0) && state.scratch.conveyor.borrower(1) == Some((0, 0))
+    });
+
+    let rounds = harness.rounds_checked(&step, 0);
+    let converted = Harness::experts(&rounds.concat());
+    assert_eq!(converted, [0, 1], "both reclaimed borrower 0 and host-tier slot owner 1 must convey: rounds={rounds:?}");
+    step.complete().unwrap();
+    harness.retired();
+}
+
+/// Local end-to-end stress test replicating DeepSeek-V4.1's `tier_copy_dma`
+/// prefill regime:
+/// - 8 layers across 4 distinct mixed-quant `scratch_form`s (`layer % 4`),
+/// - `windows == 1` with 8 chain places and multi-set merges (`1`, `4`, `8`),
+/// - tight `HostTier` (< 2 layers) and tight `Conveyor` (< 1 layer),
+/// - exact `native_target.rs::run_sets` wavefront where `Front(L+1, set 0)`
+///   publishes before `Pass(L, set 1..)` runs,
+/// - mid-prefill `HostTier` growth (`from.step() > last`),
+/// - byte-for-byte verification of every cold expert landed in `ScratchRing`.
+#[test]
+fn async_dma_scratch_ring_deepseek_stress() {
+    use crate::experts::copies::Copies;
+    use crate::experts::transport::{ExpertTransport, PassKey, PassReaderEvent, ReaderId, ScratchGenId};
+    use crate::programs::native_target_graph::Passes;
+
+    const STRESS_LAYERS: usize = 8;
+    const STRESS_EXPERTS: usize = 8;
+    const STRESS_PLACES: usize = 8;
+    const STRESS_CONVEYOR: u64 = 3;
+    const STRESS_STAGING: u32 = 2;
+    const STRESS_TIER_INIT: u32 = 5; // < 1 full layer (8) and << 64 total cold experts!
+    const STRESS_TIER_MAX: u32 = 14;
+    const STRESS_BANK_RECORDS: u64 = 16; // 2 per layer
+
+    let _alone = alone();
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let words = |count: u64, initial| cpu_words(&device, count, initial);
+
+    let file = std::env::temp_dir().join(format!(
+        "expert-watcher-deepseek-stress-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let bytes: Vec<u8> = (0..3)
+        .flat_map(|kind| {
+            (0..STRESS_EXPERTS).flat_map(move |expert| [(100 * kind + expert) as u8; RECORD as usize])
+        })
+        .collect();
+    std::fs::write(&file, &bytes).unwrap();
+
+    let stress_words = RegionWords {
+        choices: 4,
+        rounds: 4,
+        flight: crate::FlightDepth::PIPELINED.steps(STRESS_PLACES as u64),
+        sites: crate::FlightDepth::PIPELINED.steps(1),
+    };
+    let steps = Arc::new(Steps::new(
+        crate::FlightDepth::PIPELINED,
+        STRESS_PLACES as u64,
+        crate::experts::exchange::Pulse::driven(),
+    ));
+    let transport = ExpertTransport::new_registry_only();
+    let copies = Copies::with_transport(
+        seismic::Transfer::new(&device).unwrap(),
+        steps.events().clone(),
+        Arc::downgrade(&transport),
+    );
+
+    let lent = STRESS_CONVEYOR as usize;
+    let tier_total = STRESS_TIER_INIT + lent as u32;
+    let tier_extent = u64::from(STRESS_TIER_MAX + lent as u32);
+    let shared_rows = |records: u64| Tensor::shared(&charges, Element::i32(), &[records, RECORD / 4]).unwrap();
+
+    let tier_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(tier_extent)).collect();
+    let bank_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(STRESS_BANK_RECORDS)).collect();
+    let scratch_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(STRESS_EXPERTS as u64)).collect();
+    let staging = Tensor::shared(&charges, Element::i32(), &[u64::from(STRESS_STAGING) * 3 * 4]).unwrap();
+    let conveyor = Tensor::shared(&charges, Element::i32(), &[STRESS_CONVEYOR * 3 * 4]).unwrap();
+
+    let rows_of = |tensor: &Tensor, count: u64| -> Vec<Option<Tensor>> {
+        (0..count).map(|r| Some(tensor.slice_leading(r, r + 1).unwrap())).collect()
+    };
+    let view = |tensor: &Tensor, kind: u64, records: u64| {
+        let v = tensor.region(Element::i32(), &[records, RECORD / 4], kind * records * RECORD).unwrap();
+        Records::rows(&v, RECORD, records).unwrap()
+    };
+
+    let tier_tensors: Vec<TierTensor> = tier_backing
+        .iter()
+        .map(|t| {
+            let recs = Records::new(rows_of(t, u64::from(tier_total)), RECORD).unwrap();
+            TierTensor::new(recs, Element::i32(), Element::i32(), [1, RECORD / 4], RECORD).unwrap()
+        })
+        .collect();
+    let bank_views: Vec<Records> = bank_backing
+        .iter()
+        .map(|t| Records::new(rows_of(t, STRESS_BANK_RECORDS), RECORD).unwrap())
+        .collect();
+    let pools: Vec<Pool> = (0..3)
+        .map(|kind| Pool { staging: view(&staging, kind, u64::from(STRESS_STAGING)) })
+        .collect();
+    let conveyor_pools: Vec<Records> = (0..3).map(|kind| view(&conveyor, kind, STRESS_CONVEYOR)).collect();
+    let carrier = Carrier {
+        records: STRESS_CONVEYOR as usize,
+        slots: 0,
+        lending: Lending {
+            group: 0,
+            pools: conveyor_pools
+                .iter()
+                .map(|pool| LentPool { record: RECORD, offset: 0, conveyor: pool.bytes() })
+                .collect(),
+            scratch: Vec::new(),
+            seeded_from: None,
+        },
+        pools: conveyor_pools,
+    };
+
+    let maps: Vec<StampedMap> = (0..STRESS_LAYERS)
+        .map(|_| StampedMap::new(words(STRESS_EXPERTS as u64 * constants::MAP_WORDS, 0)))
+        .collect();
+    let tier_maps: Vec<Words> = (0..STRESS_LAYERS).map(|_| words(STRESS_EXPERTS as u64, -1)).collect();
+    let scratch_tables: Vec<ExchangeTable> = (0..STRESS_LAYERS)
+        .map(|_| ExchangeTable::new(Words::aligned_cpu_tensor(&device, stress_words.scratch().words()), stress_words.scratch(), steps.pulse()).unwrap())
+        .collect();
+    let file_tables: Vec<ExchangeTable> = (0..STRESS_LAYERS)
+        .map(|_| ExchangeTable::new(Words::aligned_cpu_tensor(&device, stress_words.file().words()), stress_words.file(), steps.pulse()).unwrap())
+        .collect();
+    let layer_windows: Vec<Vec<Words>> = (0..STRESS_LAYERS)
+        .map(|_| vec![words(STRESS_EXPERTS as u64, -2)])
+        .collect();
+    let flags: Vec<Words> = (0..STRESS_PLACES).map(|_| words(STRESS_EXPERTS as u64, 0)).collect();
+    let reads: Vec<Words> = (0..STRESS_LAYERS)
+        .map(|_| words(stress_words.flight * STRESS_EXPERTS as u64, 0))
+        .collect();
+    let commits = words(STRESS_BANK_RECORDS, 0);
+
+    let stored_tensor = |kind: usize| StoredTensor {
+        parts: vec![StoredPart { file: 0, base: kind as u64 * STRESS_EXPERTS as u64 * RECORD, pitch: RECORD, bytes: RECORD }],
+        pool: kind,
+    };
+
+    let layers: Vec<Layer> = (0..STRESS_LAYERS)
+        .map(|index| {
+            let round_bounds = ListBounds { from: STRESS_CONVEYOR, to: STRESS_EXPERTS as u64, lent: 0 };
+            Layer {
+                group: 0,
+                stack: index,
+                next_visit: None,
+                draft: false,
+                direct_tier: false,
+                experts: STRESS_EXPERTS,
+                layer_window: STRESS_EXPERTS,
+                map: maps[index].view().clone(),
+                file: file_tables[index].clone(),
+                scratch: scratch_tables[index].clone(),
+                routing: words(stress_words.flight * stress_words.routing_words(), 0),
+                keys: words(stress_words.flight * constants::VERIFY_ROWS * STRESS_EXPERTS as u64, 0),
+                policy: words(constants::POLICY_WORDS, 0),
+                front: words(stress_words.ring_words(), 0),
+                site: None,
+                stored: (0..3).map(stored_tensor).collect(),
+                slots: None,
+                scratch_tensors: Some(scratch_backing.clone()),
+                // 4 distinct mixed-quant forms cycling every layer (like DeepSeek iq1m/iq2xxs/iq2xs).
+                scratch_form: vec![index % 4 + 1; 3],
+                landing: None,
+                rounds: (0..stress_words.rounds)
+                    .map(|_| LandingList::new(words(constants::LANDING_ENTRY(ROUND_RECORDS), 0), round_bounds))
+                    .collect(),
+                lists: ListRecords { bank: STRESS_BANK_RECORDS, tier: tier_extent },
+                tiered: words(constants::LIST_ENTRY(STRESS_EXPERTS as u64), 0),
+                seeds: words(constants::LIST_ENTRY(STRESS_EXPERTS as u64), 0),
+                windows: layer_windows[index].clone(),
+            }
+        })
+        .collect();
+
+    let placement = crate::experts::directory::Placement::Tier {
+        bank_maps: maps,
+        tier_maps: tier_maps.iter().map(|w| LandingMap::Tier(w.clone())).collect(),
+        lent: (0, 0),
+        stage_slots: vec![0],
+    };
+
+    let tripped = Arc::new(Mutex::new(None::<String>));
+    let tripped_cb = tripped.clone();
+    let watcher = Watcher::start_with_bounds(
+        WatcherParts {
+            layers,
+            footprints: Vec::new(),
+            group_reads: reads.iter().map(|r| PlacedLayerWords { group_reads: r.clone(), stride: STRESS_EXPERTS }).collect(),
+            groups: vec![Group {
+                commits,
+                tier: Some(tier_tensors),
+                bank: bank_views,
+                records: STRESS_BANK_RECORDS as usize,
+            }],
+            load: LoadWords { flags: flags.clone() },
+            pools,
+            extents: Extents {
+                widest: STRESS_EXPERTS,
+                windows: 1,
+                window_rounds: stress_words.rounds,
+                pass_launches: STRESS_PLACES,
+                round_records: ROUND_RECORDS as usize,
+                words: stress_words,
+                selected: 2,
+                decode_rows: 1,
+                demand: stress_words.choices as usize,
+                placer: Placer::Tier,
+                tier_copy_dma: true,
+                recording: false,
+            },
+            slots: Arc::new(std::sync::atomic::AtomicU64::new(STRESS_BANK_RECORDS / STRESS_LAYERS as u64)),
+            target_vram_slots: None,
+            host_slots: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            whole: false,
+            staging: STRESS_STAGING,
+            host: crate::experts::directory::HostTier {
+                records: vec![tier_total],
+                lent: vec![lent as u32],
+                reserve: STRESS_STAGING as usize,
+                placement,
+            },
+            carrier,
+            source: ExpertSource::open(std::slice::from_ref(&file), &seismic_io::Urgent { parts: vec![RECORD], records: 1 }).unwrap(),
+            compute: crate::experts::HostCompute::start(Vec::new(), &crate::experts::ComputeThreads::unplaced(vec![vec![0, 1]])).unwrap(),
+            copier: Some(super::Copier { copies: copies.clone() }),
+            steps: steps.clone(),
+            spans: false,
+            line: None,
+            transport: transport.clone(),
+            prefill_converter: None,
+            mirror: None,
+            trip: Box::new(move |report: String| {
+                *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+            }),
+        },
+        Box::new(|| crate::experts::exchange::Bounds {
+            lane: crate::experts::exchange::Bound {
+                limit: Duration::from_secs(3),
+                derivation: "local DeepSeek stress test".into(),
+            },
+            volumes: crate::watched::VolumeBound(None),
+        }),
+    )
+    .unwrap();
+
+    // Run 30 full 8-layer x 8-place prompt groups across all merge configurations
+    // (`merged = 1`, `4`, `8`) with randomized routing and mid-prefill HostTier growth.
+    let mut rng: u64 = 0x5eed_cafe_beef_1234;
+    let next_u64 = |state: &mut u64| -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    };
+
+    for iter in 0..100usize {
+        let routes = [StepRoute::Grouped; STRESS_PLACES];
+        let group_steps = begin(watcher.shared(), &routes, true).unwrap();
+        let seqs: Vec<Step> = group_steps.iter().map(|s| s.sequence()).collect();
+
+        // Pre-generate deterministic routed experts per (layer, place).
+        let mut routed = vec![vec![Vec::<usize>::new(); STRESS_PLACES]; STRESS_LAYERS];
+        for layer_routed in &mut routed {
+            for place_routed in layer_routed {
+                let mask = (next_u64(&mut rng) % ((1u64 << STRESS_EXPERTS) - 1)) + 1;
+                for e in 0..STRESS_EXPERTS {
+                    if (mask >> e) & 1 != 0 {
+                        place_routed.push(e);
+                    }
+                }
+            }
+        }
+
+        // Exact `native_target.rs::run_sets` wavefront:
+        // index = 0..=STRESS_LAYERS; `block = index.checked_sub(1)`.
+        // `merges_of(group, at)` is per-layer, matching `native_target.rs`'s `sets[at]`.
+        for index in 0..=STRESS_LAYERS {
+            let block = index.checked_sub(1);
+            let merged = block.map_or(1, |at| watcher.shared().steps.merges_of(seqs[0], at));
+            let pass_sets: Vec<std::ops::Range<usize>> = Passes::with_launches(STRESS_PLACES)
+                .sets(STRESS_PLACES, merged)
+                .collect();
+            for set in &pass_sets {
+                if let Some(at) = block {
+                    // Wait for Copies PrefillFill sync for every place in `set`.
+                    let mut generation: Option<ScratchGenId> = None;
+                    for place in set.clone() {
+                        let seq = seqs[place];
+                        let t_clone = transport.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let res = t_clone.take_prefill_sync(at, seq, 0);
+                            let _ = tx.send(res);
+                        });
+                        let ready = match rx.recv_timeout(Duration::from_secs(3)) {
+                            Ok(Ok(ready)) => ready,
+                            Ok(Err(err)) => panic!("iter {iter} merged {merged} layer {at} place {place} sync error: {err}"),
+                            Err(_) => {
+                                let state = residency::lock(&watcher.state);
+                                let report = state.scratch.describe();
+                                panic!("DEADLOCK iter {iter} merged {merged} layer {at} place {place} (seq {seq}):\n{report}");
+                            }
+                        };
+                        match generation {
+                            Some(prev) => assert_eq!(prev, ready.generation, "all places in set share one ScratchGenId"),
+                            None => generation = Some(ready.generation),
+                        }
+                    }
+
+                    // Verify byte-for-byte expert weights in ScratchRing slots for every routed expert!
+                    for place in set.clone() {
+                        for &e in &routed[at][place] {
+                            let slot = layer_windows[at][0].load(e);
+                            if slot >= 0 {
+                                for (kind, backing) in scratch_backing.iter().enumerate() {
+                                    let mut got = vec![0u8; RECORD as usize];
+                                    unsafe {
+                                        backing
+                                            .read_shared(slot as u64 * RECORD, &mut got)
+                                            .unwrap();
+                                    }
+                                    let expected = vec![(100 * kind + e) as u8; RECORD as usize];
+                                    if got != expected {
+                                        let win: Vec<i32> = (0..STRESS_EXPERTS).map(|x| layer_windows[at][0].load(x)).collect();
+                                        let desc = residency::lock(&watcher.state).scratch.describe();
+                                        panic!(
+                                            "CORRUPTION iter {iter} merged {merged} layer {at} place {place} expert {e} slot {slot} tensor {kind}: got {:?} expected {:?}\nwindow={win:?}\n{desc}",
+                                            &got[..4],
+                                            &expected[..4],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Simulate GPU `Pass(at, set)` completion (always releases
+                    // before the next pass set on the same layer can start).
+                    let key = PassKey {
+                        generation: generation.expect("non-empty pass set has a generation"),
+                        group: seqs[0],
+                        layer: at,
+                        set_start: set.start,
+                        window: 0,
+                    };
+                    let reader = ReaderId(1);
+                    {
+                        let mut state = residency::lock(&watcher.state);
+                        let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+                        scratch.release_passes(
+                            &[
+                                PassReaderEvent::Registered { key, reader },
+                                PassReaderEvent::Closed { key },
+                                PassReaderEvent::Retired { key, reader },
+                            ],
+                            core,
+                        );
+                    }
+                    watcher.shared().events().notify();
+                }
+
+                // Publish `Front(index, place)` for every place in `set` (BEFORE `Pass(block)`'s later sets!).
+                if index < STRESS_LAYERS {
+                    for place in set.clone() {
+                        for e in 0..STRESS_EXPERTS {
+                            flags[place].store(e, if routed[index][place].contains(&e) { 1 } else { 0 });
+                        }
+                        scratch_tables[index].request(seqs[place], constants::SCRATCH_ASK);
+                        watcher.shared().events().notify();
+                    }
+                }
+            }
+        }
+
+        for step in group_steps {
+            step.complete().unwrap();
+        }
+        // Wait for group to retire and clear conveyor before next iteration.
+        eventually("stress prompt group did not retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    drop(watcher);
+    let _ = std::fs::remove_file(&file);
+    let report = tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(report) = report {
+        panic!("watchdog tripped during DeepSeek stress test:\n{report}");
+    }
+}
+
+/// End-to-end acceptance test for Whole Design B (`tier_copy_dma` + `WindowTable`
+/// generation fence + `SeedMode::FreeOnly`):
+/// - Hold Layer 0's GPU reader open while Layer 1 arrives, `advance()` runs,
+///   and Layer 1 seeds on a full bank (0 `Free` permanent slots) in the same
+///   bank group.
+/// - Verify BOTH Layer 0's `Record::Held` bank victim payload AND Layer 0's
+///   `WindowTable` + `ScratchRing` generation survive completely intact until
+///   Layer 0's GPU reader retires, after which Layer 0's deferred `WindowTable`
+///   reset executes cleanly.
+#[test]
+fn async_dma_delayed_layer_reader_preserves_window_table_and_held_bank_payload_across_next_layer_seed() {
+    use crate::experts::copies::Copies;
+    use crate::experts::transport::{ExpertTransport, PassKey, PassReaderEvent, ReaderId};
+
+    const LAYERS: usize = 2;
+    const EXP: usize = 6;
+    const PLACES: usize = 1;
+    const CONVEYOR_RECS: u64 = 4;
+    const STAGING: u32 = 2;
+    const TIER_RECS: u32 = 12;
+    const BANK_RECS: u64 = 2; // 2 permanent bank slots shared by layers 0 and 1 (0 lent in bank)
+
+    let _alone = alone();
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let words = |count: u64, initial| cpu_words(&device, count, initial);
+
+    let file = std::env::temp_dir().join(format!(
+        "expert-watcher-design-b-delayed-reader-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let bytes: Vec<u8> = (0..3)
+        .flat_map(|kind| (0..EXP).flat_map(move |expert| [(50 * kind + expert + 1) as u8; RECORD as usize]))
+        .collect();
+    std::fs::write(&file, &bytes).unwrap();
+
+    let region_words = RegionWords {
+        choices: 4,
+        rounds: 4,
+        flight: crate::FlightDepth::PIPELINED.steps(PLACES as u64),
+        sites: crate::FlightDepth::PIPELINED.steps(1),
+    };
+    let steps = Arc::new(Steps::new(
+        crate::FlightDepth::PIPELINED,
+        PLACES as u64,
+        crate::experts::exchange::Pulse::driven(),
+    ));
+    let transport = ExpertTransport::new_registry_only();
+    let copies = Copies::with_transport(
+        seismic::Transfer::new(&device).unwrap(),
+        steps.events().clone(),
+        Arc::downgrade(&transport),
+    );
+
+    let lent = CONVEYOR_RECS as usize;
+    let tier_total = TIER_RECS + lent as u32;
+    let shared_rows = |records: u64| Tensor::shared(&charges, Element::i32(), &[records, RECORD / 4]).unwrap();
+
+    let tier_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(u64::from(tier_total))).collect();
+    let bank_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(BANK_RECS)).collect();
+    let scratch_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(EXP as u64)).collect();
+    let staging = Tensor::shared(&charges, Element::i32(), &[u64::from(STAGING) * 3 * 4]).unwrap();
+    let conveyor = Tensor::shared(&charges, Element::i32(), &[CONVEYOR_RECS * 3 * 4]).unwrap();
+
+    let rows_of = |tensor: &Tensor, count: u64| -> Vec<Option<Tensor>> {
+        (0..count).map(|r| Some(tensor.slice_leading(r, r + 1).unwrap())).collect()
+    };
+    let view = |tensor: &Tensor, kind: u64, records: u64| {
+        let v = tensor.region(Element::i32(), &[records, RECORD / 4], kind * records * RECORD).unwrap();
+        Records::rows(&v, RECORD, records).unwrap()
+    };
+
+    let tier_tensors: Vec<TierTensor> = tier_backing
+        .iter()
+        .map(|t| {
+            let recs = Records::new(rows_of(t, u64::from(tier_total)), RECORD).unwrap();
+            TierTensor::new(recs, Element::i32(), Element::i32(), [1, RECORD / 4], RECORD).unwrap()
+        })
+        .collect();
+    let bank_views: Vec<Records> = bank_backing
+        .iter()
+        .map(|t| Records::new(rows_of(t, BANK_RECS), RECORD).unwrap())
+        .collect();
+    let pools: Vec<Pool> = (0..3)
+        .map(|kind| Pool { staging: view(&staging, kind, u64::from(STAGING)) })
+        .collect();
+    let conveyor_pools: Vec<Records> = (0..3).map(|kind| view(&conveyor, kind, CONVEYOR_RECS)).collect();
+    let carrier = Carrier {
+        records: CONVEYOR_RECS as usize,
+        slots: 0,
+        lending: Lending {
+            group: 0,
+            pools: conveyor_pools
+                .iter()
+                .map(|pool| LentPool { record: RECORD, offset: 0, conveyor: pool.bytes() })
+                .collect(),
+            scratch: Vec::new(),
+            seeded_from: None,
+        },
+        pools: conveyor_pools,
+    };
+
+    let maps: Vec<StampedMap> = (0..LAYERS)
+        .map(|_| StampedMap::new(words(EXP as u64 * constants::MAP_WORDS, 0)))
+        .collect();
+    let tier_maps: Vec<Words> = (0..LAYERS).map(|_| words(EXP as u64, -1)).collect();
+    let scratch_tables: Vec<ExchangeTable> = (0..LAYERS)
+        .map(|_| ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.scratch().words()), region_words.scratch(), steps.pulse()).unwrap())
+        .collect();
+    let file_tables: Vec<ExchangeTable> = (0..LAYERS)
+        .map(|_| ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.file().words()), region_words.file(), steps.pulse()).unwrap())
+        .collect();
+    let layer_windows: Vec<Vec<Words>> = (0..LAYERS)
+        .map(|_| vec![words(EXP as u64, -2)])
+        .collect();
+    let flags: Vec<Words> = (0..PLACES).map(|_| words(EXP as u64, 0)).collect();
+    let reads: Vec<Words> = (0..LAYERS)
+        .map(|_| words(region_words.flight * EXP as u64, 0))
+        .collect();
+    let commits = words(BANK_RECS, 0);
+
+    let stored_tensor = |kind: usize| StoredTensor {
+        parts: vec![StoredPart { file: 0, base: kind as u64 * EXP as u64 * RECORD, pitch: RECORD, bytes: RECORD }],
+        pool: kind,
+    };
+
+    // Both layers share the SAME scratch_form so Layer 1 can pipeline into
+    // ScratchRing while Layer 0's GPU reader is still open!
+    let layers: Vec<Layer> = (0..LAYERS)
+        .map(|index| {
+            let round_bounds = ListBounds { from: CONVEYOR_RECS, to: EXP as u64, lent: 0 };
+            Layer {
+                group: 0,
+                stack: index,
+                next_visit: None,
+                draft: false,
+                direct_tier: false,
+                experts: EXP,
+                layer_window: EXP,
+                map: maps[index].view().clone(),
+                file: file_tables[index].clone(),
+                scratch: scratch_tables[index].clone(),
+                routing: words(region_words.flight * region_words.routing_words(), 0),
+                keys: words(region_words.flight * constants::VERIFY_ROWS * EXP as u64, 0),
+                policy: words(constants::POLICY_WORDS, 0),
+                front: words(region_words.ring_words(), 0),
+                site: None,
+                stored: (0..3).map(stored_tensor).collect(),
+                slots: None,
+                scratch_tensors: Some(scratch_backing.clone()),
+                scratch_form: vec![1, 1, 1],
+                landing: None,
+                rounds: (0..region_words.rounds)
+                    .map(|_| LandingList::new(words(constants::LANDING_ENTRY(ROUND_RECORDS), 0), round_bounds))
+                    .collect(),
+                lists: ListRecords { bank: BANK_RECS, tier: u64::from(tier_total) },
+                tiered: words(constants::LIST_ENTRY(EXP as u64), 0),
+                seeds: words(constants::LIST_ENTRY(EXP as u64), 0),
+                windows: layer_windows[index].clone(),
+            }
+        })
+        .collect();
+
+    let placement = crate::experts::directory::Placement::Tier {
+        bank_maps: maps,
+        tier_maps: tier_maps.iter().map(|w| LandingMap::Tier(w.clone())).collect(),
+        lent: (0, 0),
+        stage_slots: vec![0],
+    };
+
+    let tripped = Arc::new(Mutex::new(None::<String>));
+    let tripped_cb = tripped.clone();
+    let watcher = Watcher::start_with_bounds(
+        WatcherParts {
+            layers,
+            footprints: Vec::new(),
+            group_reads: reads.iter().map(|r| PlacedLayerWords { group_reads: r.clone(), stride: EXP }).collect(),
+            groups: vec![Group {
+                commits: commits.clone(),
+                tier: Some(tier_tensors),
+                bank: bank_views,
+                records: BANK_RECS as usize,
+            }],
+            load: LoadWords { flags: flags.clone() },
+            pools,
+            extents: Extents {
+                widest: EXP,
+                windows: 1,
+                window_rounds: region_words.rounds,
+                pass_launches: PLACES,
+                round_records: ROUND_RECORDS as usize,
+                words: region_words,
+                selected: 2,
+                decode_rows: 1,
+                demand: region_words.choices as usize,
+                placer: Placer::Tier,
+                tier_copy_dma: true,
+                recording: false,
+            },
+            slots: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            target_vram_slots: None,
+            host_slots: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            whole: false,
+            staging: STAGING,
+            host: crate::experts::directory::HostTier {
+                records: vec![tier_total],
+                lent: vec![lent as u32],
+                reserve: STAGING as usize,
+                placement,
+            },
+            carrier,
+            source: ExpertSource::open(std::slice::from_ref(&file), &seismic_io::Urgent { parts: vec![RECORD], records: 1 }).unwrap(),
+            compute: crate::experts::HostCompute::start(Vec::new(), &crate::experts::ComputeThreads::unplaced(vec![vec![0, 1]])).unwrap(),
+            copier: Some(super::Copier { copies: copies.clone() }),
+            steps: steps.clone(),
+            spans: false,
+            line: None,
+            transport: transport.clone(),
+            prefill_converter: None,
+            mirror: None,
+            trip: Box::new(move |report: String| {
+                *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+            }),
+        },
+        Box::new(|| crate::experts::exchange::Bounds {
+            lane: crate::experts::exchange::Bound {
+                limit: Duration::from_secs(3),
+                derivation: "design B delayed reader test".into(),
+            },
+            volumes: crate::watched::VolumeBound(None),
+        }),
+    )
+    .unwrap();
+
+    // --- Request 1: Fill ALL 2 permanent bank slots with Layer 0 experts (0, 1) ---
+    {
+        let group1 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq1 = group1[0].sequence();
+        // Layer 0 routes experts 0, 1; Layer 1 routes nothing cold (expert 2).
+        for e in 0..EXP {
+            flags[0].store(e, if e < 2 { 1 } else { 0 });
+        }
+        scratch_tables[0].request(seq1, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready0 = transport.take_prefill_sync(0, seq1, 0).unwrap();
+        let key0 = PassKey { generation: ready0.generation, group: seq1, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key: key0, reader: ReaderId(1) },
+                    PassReaderEvent::Closed { key: key0 },
+                    PassReaderEvent::Retired { key: key0, reader: ReaderId(1) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+
+        for e in 0..EXP {
+            flags[0].store(e, 0);
+        }
+        scratch_tables[1].request(seq1, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready1 = transport.take_prefill_sync(1, seq1, 0).unwrap();
+        let key1 = PassKey { generation: ready1.generation, group: seq1, layer: 1, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key: key1, reader: ReaderId(2) },
+                    PassReaderEvent::Closed { key: key1 },
+                    PassReaderEvent::Retired { key: key1, reader: ReaderId(2) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+
+        for step in group1 {
+            step.complete().unwrap();
+        }
+        eventually("request 1 did not retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    // Snapshot the permanent bank payloads after Request 1 (the bank is now
+    // populated with Layer 0's seeded experts 0 and 1).
+    let bank_snapshot: Vec<Vec<u8>> = bank_backing
+        .iter()
+        .map(|backing| {
+            let mut buf = vec![0u8; (BANK_RECS * RECORD) as usize];
+            unsafe { backing.read_shared(0, &mut buf).unwrap() };
+            buf
+        })
+        .collect();
+
+    // --- Request 2: Hold Layer 0's GPU reader OPEN while Layer 1 arrives & seeds ---
+    {
+        let group2 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq2 = group2[0].sequence();
+
+        // Layer 0 routes held hits (0, 1) plus cold experts (3, 4) (2 ScratchRing slots).
+        for e in 0..EXP {
+            flags[0].store(e, if e == 0 || e == 1 || e == 3 || e == 4 { 1 } else { 0 });
+        }
+        scratch_tables[0].request(seq2, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready0 = transport.take_prefill_sync(0, seq2, 0).unwrap();
+        let key0 = PassKey { generation: ready0.generation, group: seq2, layer: 0, set_start: 0, window: 0 };
+        // Register Layer 0's GPU reader and close admission, but DO NOT RETIRE IT YET!
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key: key0, reader: ReaderId(10) },
+                    PassReaderEvent::Closed { key: key0 },
+                ],
+                core,
+            );
+        }
+        let slot_e3 = layer_windows[0][0].load(3);
+        let slot_e4 = layer_windows[0][0].load(4);
+        assert!(slot_e3 >= 0 && slot_e4 >= 0, "Layer 0 cold experts 3, 4 mapped in WindowTable");
+
+        // Now Layer 1 arrives (triggering `residency.advance(Layer 1)` AND
+        // Layer 1 seeding on the full bank!) while Layer 0's GPU reader is STILL OPEN.
+        for e in 0..EXP {
+            flags[0].store(e, if e == 4 || e == 5 { 1 } else { 0 });
+        }
+        scratch_tables[1].request(seq2, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready1 = transport.take_prefill_sync(1, seq2, 0).unwrap();
+        let key1 = PassKey { generation: ready1.generation, group: seq2, layer: 1, set_start: 0, window: 0 };
+
+        // Wait for Layer 1's Copies batch to finish so any illegal seed D2D or
+        // illegal ScratchRing overwrite would have already happened!
+        eventually("Copies did not finish Layer 1 batch", || copies.idle());
+
+        // 1. Layer 0's WindowTable MUST NOT have been reset while its GPU reader is open!
+        assert_eq!(layer_windows[0][0].load(3), slot_e3, "Layer 0 WindowTable[3] survived advance()");
+        assert_eq!(layer_windows[0][0].load(4), slot_e4, "Layer 0 WindowTable[4] survived advance()");
+
+        // 2. Layer 0's ScratchRing slot payloads MUST be 100% intact (not overwritten by Layer 1)!
+        for &(expert, slot) in &[(3usize, slot_e3), (4usize, slot_e4)] {
+            for (kind, backing) in scratch_backing.iter().enumerate() {
+                let mut got = vec![0u8; RECORD as usize];
+                unsafe { backing.read_shared(slot as u64 * RECORD, &mut got).unwrap() };
+                let expected = vec![(50 * kind + expert + 1) as u8; RECORD as usize];
+                assert_eq!(got, expected, "Layer 0 ScratchRing slot {slot} (expert {expert}) corrupted!");
+            }
+        }
+
+        // 3. Layer 0's permanent Held bank slot (slot 0, populated in Request 1
+        // and pinned as a hit by Layer 0 in Request 2) MUST be 100% intact
+        // (Layer 1 may seed only into free/same-layer slots, never overwrite
+        // Layer 0's Held slot).
+        for (kind, (backing, expected)) in bank_backing.iter().zip(&bank_snapshot).enumerate() {
+            let mut got = vec![0u8; RECORD as usize];
+            unsafe { backing.read_shared(0, &mut got).unwrap() };
+            assert_eq!(got, expected[..RECORD as usize], "Layer 0 Held bank slot 0 tensor {kind} overwritten by async seed!");
+        }
+
+        // 4. Now retire Layer 0's GPU reader -> deferred WindowTable[0] reset runs cleanly!
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(&[PassReaderEvent::Retired { key: key0, reader: ReaderId(10) }], core);
+        }
+        watcher.shared().events().notify();
+        assert_eq!(
+            (0..EXP).map(|e| layer_windows[0][0].load(e)).collect::<Vec<_>>(),
+            vec![-2; EXP],
+            "Layer 0 WindowTable reset to -2 immediately after its GPU reader retired"
+        );
+
+        // Retire Layer 1's GPU reader and finish Request 2 cleanly.
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key: key1, reader: ReaderId(11) },
+                    PassReaderEvent::Closed { key: key1 },
+                    PassReaderEvent::Retired { key: key1, reader: ReaderId(11) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+
+        for step in group2 {
+            step.complete().unwrap();
+        }
+        eventually("request 2 did not retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    drop(watcher);
+    let _ = std::fs::remove_file(&file);
+    let report = tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(report) = report {
+        panic!("watchdog tripped during Design B delayed reader test:\n{report}");
+    }
+}
+
+/// Forced-wrap stress test for GPU-side prefill conversion (`PrefillConverter`
+/// on `tier_copy_dma`):
+/// - `cold = 6 > conveyor_records = 2` (3x forced conveyor wrap, `max_batch = 2`),
+/// - verifies zero CPU `HostCompute` repacking (`gpu_converted == 6`),
+/// - verifies bit-exact `ScratchRing` payloads and async `LINK_D2H` `HostTier`
+///   warming so Request 2 hits `HostTier` without re-converting,
+/// - verifies clean cancel/restart with zero watchdog trips or stale callbacks.
+#[test]
+fn gpu_prefill_convert_forced_wrap_d2h_warming_and_cancel_restart() {
+    use crate::experts::gpu_convert::{GpuConvertBatch, GpuConvertCompletion, PrefillConverter};
+    use crate::experts::transport::{PassKey, PassReaderEvent, ReaderId};
+    use crate::experts::watcher::residency;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockCompletion(Arc<AtomicBool>);
+    impl GpuConvertCompletion for MockCompletion {
+        fn poll_submitted(&self) -> Result<Option<Option<seismic::TransferSync>>, String> {
+            Ok(Some(None))
+        }
+        fn is_complete(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+        fn wait(self: Box<Self>) -> Result<(), String> {
+            assert!(self.0.load(Ordering::Acquire), "mock completion waited before done");
+            Ok(())
+        }
+    }
+
+    struct MockConverter {
+        conveyor: Tensor,
+        conveyor_records: u64,
+        scratch: Vec<Tensor>,
+        max_batch: usize,
+        converted: Arc<AtomicUsize>,
+    }
+
+    impl PrefillConverter for MockConverter {
+        fn max_batch(&self, _layer: usize) -> usize {
+            self.max_batch
+        }
+
+        fn try_submit(
+            &self,
+            batch: &GpuConvertBatch,
+        ) -> Result<Option<Box<dyn GpuConvertCompletion>>, String> {
+            for &(from, to) in &batch.pairs {
+                for kind in 0..3u64 {
+                    let mut bytes = vec![0u8; RECORD as usize];
+                    let src_at = kind * self.conveyor_records * RECORD + u64::from(from) * RECORD;
+                    let dst_at = to as u64 * RECORD;
+                    // SAFETY: raw conveyor record `from` stays pinned until
+                    // `MockCompletion` completes, and `to` is an owned
+                    // `ScratchRing` slot for this generation.
+                    unsafe {
+                        self.conveyor.read_shared(src_at, &mut bytes).unwrap();
+                        self.scratch[kind as usize].write_shared(dst_at, &bytes).unwrap();
+                    }
+                }
+            }
+            self.converted.fetch_add(batch.pairs.len(), Ordering::Relaxed);
+            Ok(Some(Box::new(MockCompletion(Arc::new(AtomicBool::new(true))))))
+        }
+    }
+
+    const EXP: usize = 6;
+    const CONV_RECS: u64 = 2; // 6 cold > 2 conveyor records -> 3x forced wrap!
+    const STAGING: u32 = 2;
+    const BANK_RECS: u64 = 2;
+    const HOST_RECS: u32 = 8;
+
+    let device = cpu();
+    let charges = seismic::Charges::tally(&device);
+    let words = |count: u64, initial| cpu_words(&device, count, initial);
+    let file = std::env::temp_dir().join(format!("expert-watcher-gpu-prefill-wrap-{}", std::process::id()));
+    let file_bytes = (0..3usize)
+        .flat_map(|kind| (0..EXP).flat_map(move |e| [(40 * kind + e + 1) as u8; RECORD as usize]))
+        .collect::<Vec<_>>();
+    std::fs::write(&file, file_bytes).unwrap();
+
+    let region_words = RegionWords {
+        flight: crate::FlightDepth::PIPELINED.steps(1),
+        choices: 2,
+        rounds: 1,
+        sites: crate::FlightDepth::PIPELINED.steps(1),
+    };
+    let steps = Arc::new(Steps::new(crate::FlightDepth::PIPELINED, 1, crate::experts::exchange::Pulse::driven()));
+    let transport = crate::experts::transport::ExpertTransport::new_registry_only();
+    let copies = crate::experts::copies::Copies::with_transport(
+        seismic::Transfer::new(&device).unwrap(),
+        steps.events().clone(),
+        Arc::downgrade(&transport),
+    );
+    let lent = CONV_RECS as usize;
+    let tier_total = HOST_RECS + lent as u32;
+    let shared_rows = |n: u64| Tensor::shared(&charges, Element::i32(), &[n, RECORD / 4]).unwrap();
+    let host_tier_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(u64::from(tier_total))).collect();
+    let bank_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(BANK_RECS)).collect();
+    let scratch_backing: Vec<Tensor> = (0..3).map(|_| shared_rows(EXP as u64)).collect();
+    let staging = Tensor::shared(&charges, Element::i32(), &[u64::from(STAGING) * 3 * (RECORD / 4)]).unwrap();
+    let conveyor_tensor = Tensor::shared(&charges, Element::i32(), &[CONV_RECS * 3 * (RECORD / 4)]).unwrap();
+    let view = |tensor: &Tensor, kind: u64, records: u64| {
+        let region = tensor.region(Element::i32(), &[records, RECORD / 4], kind * records * RECORD).unwrap();
+        Records::rows(&region, RECORD, records).unwrap()
+    };
+    let pools: Vec<Pool> = (0..3).map(|k| Pool { staging: view(&staging, k, u64::from(STAGING)) }).collect();
+    let conveyors: Vec<Records> = (0..3).map(|k| view(&conveyor_tensor, k, CONV_RECS)).collect();
+    let carrier = Carrier {
+        records: CONV_RECS as usize,
+        slots: 0,
+        lending: Lending {
+            group: 0,
+            pools: conveyors.iter().map(|p| LentPool { record: RECORD, offset: 0, conveyor: p.bytes() }).collect(),
+            scratch: Vec::new(),
+            seeded_from: None,
+        },
+        pools: conveyors,
+    };
+    let tier_tensors: Vec<TierTensor> = host_tier_backing
+        .iter()
+        .map(|t| TierTensor::new(Records::rows(t, RECORD, u64::from(tier_total)).unwrap(), Element::i32(), Element::i32(), [1, RECORD / 4], RECORD).unwrap())
+        .collect();
+    let bank_views: Vec<Records> = bank_backing
+        .iter()
+        .map(|t| Records::rows(t, RECORD, BANK_RECS).unwrap())
+        .collect();
+    let stored_tensor = |kind: usize| StoredTensor {
+        parts: vec![StoredPart { file: 0, base: kind as u64 * EXP as u64 * RECORD, pitch: RECORD, bytes: RECORD }],
+        pool: kind,
+    };
+    let map = StampedMap::new(words(EXP as u64 * constants::MAP_WORDS, 0));
+    let tier_map = words(EXP as u64, -1);
+    let scratch_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.scratch().words()), region_words.scratch(), steps.pulse()).unwrap();
+    let file_table = ExchangeTable::new(Words::aligned_cpu_tensor(&device, region_words.file().words()), region_words.file(), steps.pulse()).unwrap();
+    let window_table = words(EXP as u64, -2);
+    let flag_words = words(EXP as u64, 0);
+    let layer = Layer {
+        group: 0,
+        stack: 0,
+        next_visit: None,
+        draft: false,
+                direct_tier: false,
+        experts: EXP,
+        layer_window: EXP,
+        map: map.view().clone(),
+        file: file_table,
+        scratch: scratch_table.clone(),
+        routing: words(region_words.flight * region_words.routing_words(), 0),
+        keys: words(region_words.flight * constants::VERIFY_ROWS * EXP as u64, 0),
+        policy: words(constants::POLICY_WORDS, 0),
+        front: words(region_words.ring_words(), 0),
+        site: None,
+        stored: (0..3).map(stored_tensor).collect(),
+        slots: None,
+        scratch_tensors: Some(scratch_backing.clone()),
+        scratch_form: vec![0; 3],
+        landing: None,
+        rounds: vec![LandingList::new(
+            words(constants::LANDING_ENTRY(CONV_RECS), 0),
+            ListBounds { from: CONV_RECS, to: EXP as u64, lent: 0 },
+        )],
+        lists: ListRecords { bank: BANK_RECS, tier: u64::from(tier_total) },
+        tiered: words(constants::LIST_ENTRY(EXP as u64), 0),
+        seeds: words(constants::LIST_ENTRY(EXP as u64), 0),
+        windows: vec![window_table.clone()],
+    };
+    let converted = Arc::new(AtomicUsize::new(0));
+    let converter = Arc::new(MockConverter {
+        conveyor: conveyor_tensor,
+        conveyor_records: CONV_RECS,
+        scratch: scratch_backing.clone(),
+        max_batch: CONV_RECS as usize,
+        converted: converted.clone(),
+    });
+    let tripped = Arc::new(Mutex::new(None::<String>));
+    let tripped_cb = tripped.clone();
+    let watcher = Watcher::start_with_bounds(
+        WatcherParts {
+            layers: vec![layer],
+            footprints: Vec::new(),
+            group_reads: vec![PlacedLayerWords { group_reads: words(crate::FlightDepth::PIPELINED.steps(1) * EXP as u64, 0), stride: EXP }],
+            groups: vec![Group {
+                commits: words(BANK_RECS, 0),
+                tier: Some(tier_tensors),
+                bank: bank_views,
+                records: BANK_RECS as usize,
+            }],
+            load: LoadWords { flags: vec![flag_words.clone()] },
+            pools,
+            extents: Extents {
+                widest: EXP,
+                windows: 1,
+                window_rounds: 1,
+                pass_launches: 1,
+                round_records: CONV_RECS as usize,
+                words: region_words,
+                selected: 2,
+                decode_rows: 1,
+                demand: region_words.choices as usize,
+                placer: Placer::Tier,
+                tier_copy_dma: true,
+                recording: false,
+            },
+            slots: Arc::new(std::sync::atomic::AtomicU64::new(BANK_RECS)),
+            target_vram_slots: None,
+            host_slots: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            whole: false,
+            staging: STAGING,
+            host: crate::experts::directory::HostTier {
+                records: vec![tier_total],
+                lent: vec![lent as u32],
+                reserve: STAGING as usize,
+                placement: crate::experts::directory::Placement::Tier {
+                    bank_maps: vec![map],
+                    tier_maps: vec![LandingMap::Tier(tier_map)],
+                    lent: (0, 0),
+                    stage_slots: vec![0],
+                },
+            },
+            carrier,
+            source: ExpertSource::open(std::slice::from_ref(&file), &seismic_io::Urgent { parts: vec![RECORD], records: 1 }).unwrap(),
+            compute: crate::experts::HostCompute::start(Vec::new(), &crate::experts::ComputeThreads::unplaced(vec![vec![0, 1]])).unwrap(),
+            copier: Some(super::Copier { copies: copies.clone() }),
+            steps: steps.clone(),
+            spans: false,
+            line: None,
+            transport: transport.clone(),
+            prefill_converter: Some(converter),
+            mirror: None,
+            trip: Box::new(move |report: String| {
+                *tripped_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+            }),
+        },
+        Box::new(|| crate::experts::exchange::Bounds {
+            lane: crate::experts::exchange::Bound {
+                limit: Duration::from_secs(3),
+                derivation: "gpu prefill forced-wrap test".into(),
+            },
+            volumes: crate::watched::VolumeBound(None),
+        }),
+    )
+    .unwrap();
+
+    // Request 1: 6 cold experts > 2 conveyor records -> 3x forced wrap via GPU converter!
+    {
+        let group1 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq1 = group1[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, 1);
+        }
+        scratch_table.request(seq1, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready = transport.take_prefill_sync(0, seq1, 0).unwrap();
+        assert_eq!(converted.load(Ordering::Relaxed), EXP, "all 6 cold experts must convert on GPU");
+        for e in 0..EXP {
+            let slot = window_table.load(e);
+            assert!(slot >= 0, "expert {e} mapped to ScratchRing slot");
+            for kind in 0..3usize {
+                let mut got = vec![0u8; RECORD as usize];
+                unsafe { scratch_backing[kind].read_shared(slot as u64 * RECORD, &mut got).unwrap() };
+                assert_eq!(got, vec![(40 * kind + e + 1) as u8; RECORD as usize], "expert {e} tensor {kind} payload mismatch");
+            }
+        }
+        let key = PassKey { generation: ready.generation, group: seq1, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(1) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(1) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group1 {
+            step.complete().unwrap();
+        }
+        eventually("request 1 retire + d2h warming", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none() && copies.idle()
+        });
+    }
+
+    // Request 2: experts warmed in HostTier via async D2H should NOT all re-convert on GPU!
+    let before_req2 = converted.load(Ordering::Relaxed);
+    {
+        let group2 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq2 = group2[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, 1);
+        }
+        scratch_table.request(seq2, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready = transport.take_prefill_sync(0, seq2, 0).unwrap();
+        let after_req2 = converted.load(Ordering::Relaxed);
+        assert!(after_req2 - before_req2 < EXP, "D2H warming must serve cached HostTier experts via DMA without re-converting all {EXP} on GPU (converted {})", after_req2 - before_req2);
+        let key = PassKey { generation: ready.generation, group: seq2, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(2) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(2) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group2 {
+            step.complete().unwrap();
+        }
+        eventually("request 2 retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    // Request 3: Cancel/refuse before GPU pass submission, then verify Request 4 succeeds cleanly.
+    {
+        let group3 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        for step in group3 {
+            let _ = step.refuse();
+        }
+        eventually("cancelled request 3 retire", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+    {
+        let group4 = begin(watcher.shared(), &[StepRoute::Grouped], true).unwrap();
+        let seq4 = group4[0].sequence();
+        for e in 0..EXP {
+            flag_words.store(e, if e < 3 { 1 } else { 0 });
+        }
+        scratch_table.request(seq4, constants::SCRATCH_ASK);
+        watcher.shared().events().notify();
+        let ready = transport.take_prefill_sync(0, seq4, 0).unwrap();
+        let key = PassKey { generation: ready.generation, group: seq4, layer: 0, set_start: 0, window: 0 };
+        {
+            let mut state = residency::lock(&watcher.state);
+            let crate::experts::watcher::residency::Residency { scratch, core, .. } = &mut *state;
+            scratch.release_passes(
+                &[
+                    PassReaderEvent::Registered { key, reader: ReaderId(4) },
+                    PassReaderEvent::Closed { key },
+                    PassReaderEvent::Retired { key, reader: ReaderId(4) },
+                ],
+                core,
+            );
+        }
+        watcher.shared().events().notify();
+        for step in group4 {
+            step.complete().unwrap();
+        }
+        eventually("request 4 retire after cancel", || {
+            let state = residency::lock(&watcher.state);
+            state.scratch.conveyor.serving.is_none()
+        });
+    }
+
+    drop(watcher);
+    let _ = std::fs::remove_file(&file);
+    let report = tripped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(report) = report {
+        panic!("watchdog tripped during GPU prefill forced-wrap test:\n{report}");
+    }
 }

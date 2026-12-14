@@ -6,7 +6,9 @@
 //! tensor, and the call driver) which the public `seismic` crate composes.
 //! Everything else is private:
 //!
-//! - `memory`: process-wide store ledgers, shared path grants and placement reservations.
+//! - [`memory`]: the embedder's ledger handles a device charges every byte it
+//!   takes to, and which store each contract and kind lies in.
+//! - [`pool`]: a device's granule pools and the slab stores over them.
 //! - `driver`: the backend-generic opened device, preparation cache, and the
 //!   narrow primitive that issues one already-admitted node.
 //! - `native`: the explicitly selected authored-native route: formation,
@@ -29,12 +31,52 @@
 //! limits, chooses an alternative after a failure, compiles on call, or
 //! interprets the portable body.
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests start threads of their own; the code they test starts its threads through seismic-threads"
+    )
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::large_stack_frames,
+        reason = "libtest's generated main holds a description of each of the crate's tests in its one frame"
+    )
+)]
+
 pub mod api;
 pub use backends::unmeasured_graph_cost;
+pub use seismic_cuda::{BatchOpKind, DirectExternalOp};
+
+/// Live headroom reading of a discrete device's non-device-local host-tier
+/// heap (Vulkan GTT / WDDM shared heap, or Windows WDDM CUDA DXGI non-local
+/// segment), keeping submission headroom free:
+/// - `available`: additional bytes admissible before reaching `budget - reserve`.
+/// - `excess`: bytes by which live usage exceeds `budget - reserve` (`0` when
+///   within budget; nonzero when external budget tightened below live usage).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostTierHeadroom {
+    pub available: u64,
+    pub excess: u64,
+}
+
+/// Live local VRAM budget and remaining headroom for a discrete device store
+/// (Windows WDDM CUDA `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` bounded by
+/// `cuMemGetInfo`, or Windows WDDM Vulkan `VK_EXT_memory_budget` over
+/// `DEVICE_LOCAL` heaps):
+/// - `budget`: the process's live local VRAM budget in bytes.
+/// - `left`: remaining unallocated headroom below `budget` in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceLocalHeadroom {
+    pub budget: u64,
+    pub left: u64,
+}
 /// What the process's large-page host backing came to (the host pages of
-/// reservations whose granules are whole large pages, backed in them or not),
-/// and the time its reservations' backing took by phase.
-pub use seismic_reservation::{backing_times, large_page_backing, BackingTimes, LargePageBacking};
+/// host ranges whose granules are whole large pages, backed in them or not),
+/// and the time their backing took by phase.
+pub use seismic_memory::{large_page_backing, LargePageBacking};
 pub mod artifacts;
 pub mod devices;
 
@@ -44,8 +86,9 @@ mod driver;
 mod execution;
 pub mod formation;
 mod layout;
-mod memory;
+pub mod memory;
 pub mod native;
+pub mod pool;
 pub mod probes;
 mod resources;
 mod telemetry;

@@ -326,7 +326,7 @@ where
     ) -> Result<seismic_estimator::OperationCost, seismic_estimator::ModelLimitation> {
         self.definition
             .operation_cost(
-                self.device.facts(),
+                self.device.device_info(),
                 self.device.intrinsics(),
                 arena,
                 kernel,
@@ -393,26 +393,18 @@ impl<T: seismic_native_target::TargetFamily> AnalyticalEvaluationContext<T> {
             .iter()
             .copied()
             .map(|service| {
-                let state = definition.service_state(device.facts(), device.intrinsics(), service);
+                let state = definition.service_state(device.device_info(), device.intrinsics(), service);
                 (service, state)
             })
             .collect();
         let mut required: std::collections::BTreeSet<_> =
             <seismic_estimator::CoreService as seismic_estimator::AnalyticalService>::ALL
                 .iter()
-                .copied()
-                .map(|service| {
-                    seismic_estimator::ServiceClassId::new(
-                        seismic_estimator::AnalyticalService::stable_name(service),
-                    )
-                })
+                .map(|service| seismic_estimator::AnalyticalService::class(*service))
                 .collect();
         required.extend(services.iter().filter_map(|(service, state)| {
-            matches!(state, seismic_estimator::AnalyticalServiceState::Available).then(|| {
-                seismic_estimator::ServiceClassId::new(
-                    seismic_estimator::AnalyticalService::stable_name(*service),
-                )
-            })
+            matches!(state, seismic_estimator::AnalyticalServiceState::Available)
+                .then(|| seismic_estimator::AnalyticalService::class(*service))
         }));
         let profile = Arc::new(ExecutionProfile::assemble(required, parts)?);
         let model = Arc::new(BoundAnalyticalModel {

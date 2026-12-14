@@ -33,7 +33,12 @@ export const Application = {
   downloadApplicationUpdate: command("DownloadApplicationUpdate", {}),
   discardApplicationUpdate: command("DiscardApplicationUpdate", {}),
   installApplicationUpdate: command("InstallApplicationUpdate", {}),
+  installApplicationVersion: command("InstallApplicationVersion", { version: Schema.String }),
   setApplicationAutoDownload: command("SetApplicationAutoDownload", { enabled: Schema.Boolean }),
+  setApplicationUpdatePin: command("SetApplicationUpdatePin", {
+    version: Schema.optionalWith(Schema.String, { as: "Option", exact: true }),
+  }),
+  refreshApplicationUpdateState: command("RefreshApplicationUpdateState", {}),
   setLaunchAtLogin: command("SetLaunchAtLogin", { enabled: Schema.Boolean }),
   restartApplication: command("RestartApplication", {}),
   quitApplication: command("QuitApplication", {}),

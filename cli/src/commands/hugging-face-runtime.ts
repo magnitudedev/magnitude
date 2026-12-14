@@ -1,8 +1,11 @@
 import {
   candidateDownloadBytes,
-  catalogComponentName,
+  deriveHardwareRoles,
+  formatQuantLabel,
+  quantBitWidth,
   catalogVariantOfName,
   formatStorageSize,
+  modelPartName,
   modelVersionNotRunnableMessage,
   noRunnableVersionReason,
   GATED_SEARCH_RESULT_LABEL,
@@ -12,47 +15,54 @@ import {
   unsupportedReasonGroups,
   type UnsupportedReasonGroup,
   unsupportedReasonMessages,
+  type ServingMemory,
+  QUICK_SEARCH_CHECKS,
 } from "@magnitudedev/client-common"
 import {
-  CatalogComponentSchema,
-  CatalogFormModelIdSchema,
-  CustomFormModelIdSchema,
   DrafterCandidateSchema,
+  HuggingFaceFormModelIdSchema,
   HuggingFaceRepositoryIdSchema,
-  HuggingFaceSearchResponseSchema,
+  LocalModelPartSchema,
   LocalModelSyncOutcomeSchema,
+  ModelIdSchema,
   Models,
+  ModelSourceUnavailable,
   ModelVersionNotRunnable,
   type CandidateInspection,
   type CandidateVersion,
-  type CatalogComponent,
-  type CatalogFormModelId,
+  type ContextChoice,
   type DrafterCandidate,
   type DrafterChoice,
   type DrafterTarget,
-  type HuggingFaceSearchResponse,
+  type HuggingFaceFormModelId,
+  type HuggingFaceRecommendedVersion,
+  type HuggingFaceSearchResult,
   type LocalModel,
+  type LocalModelPart,
   type LocalModelSyncOutcome,
+  type ModelId,
   type UnsupportedReason,
+  HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES,
 } from "@magnitudedev/sdk"
-import { Effect, Option, Schema } from "effect"
+import { Effect, Option, Schema, Stream } from "effect"
 import { renderDrafterChoices } from "./drafter-output"
-import { catalogProducts, readCatalog, withClient, type CliModelsClient } from "./inference-client"
-import { CandidateInspectionJsonSchema } from "./json-schemas"
+import { catalogProducts, knowsModel, readCatalog, readHardware, resolveExploreGroupModelId, resolveModelId, withClient, type CliModelsClient } from "./inference-client"
+import { CandidateInspectionJsonSchema, HuggingFaceSearchResponseJsonSchema } from "./json-schemas"
+import { formatContext } from "./inference-format"
 import {
   absolutePath,
-  isLocalPathReference,
+  huggingFaceFileOfModelId,
   ModelCommandError,
+  parseContextArgument,
   parseDrafterArgument,
+  parseHuggingFaceReference,
   parsePullReference,
   type DrafterArgument,
   type HuggingFaceReference,
   type PullReference,
 } from "./model-references"
+import { assessmentContext, assessmentPlacement, assessmentSpeed, fitDetailSections } from "./model-format"
 import { ensureTrailingNewline, jsonDocument, renderTable, commandEffect, asJson, type JsonOption } from "./output"
-
-const plural = (count: number, singular: string, pluralForm = `${singular}s`) =>
-  `${count} ${count === 1 ? singular : pluralForm}`
 
 const quoted = (value: string) => JSON.stringify(value)
 
@@ -63,56 +73,98 @@ export const formatDownloads = (count: number): string => {
   return compact(count / 1_000_000, "M")
 }
 
-const variantOfLabel = (models: readonly LocalModel[], variantOf: Option.Option<CatalogFormModelId>): string =>
-  Option.getOrElse(catalogVariantOfName(models, variantOf), () => Option.getOrElse(variantOf, () => "—"))
+const baseLabel = (result: HuggingFaceSearchResult): string => Option.match(result.base, {
+  onNone: () => "—",
+  onSome: ({ repository, relation }) => {
+    switch (relation) {
+      case "Quantized": return `Quant of ${repository}`
+      case "Finetune": return `Finetune of ${repository}`
+      case "Merge": return `Merge of ${repository}`
+      case "Adapter": return `Adapter for ${repository}`
+      case "Unknown": return `Based on ${repository}`
+    }
+  },
+})
+
+/**
+ * A listed repository with what its check found: the catalog model it is a variant of, why it can't run, and the
+ * version it would recommend; its header's architecture and base stand in for what Hugging Face left out. All three are
+ * absent when the check couldn't be made.
+ */
+export interface CheckedSearchResult extends HuggingFaceSearchResult {
+  readonly variantOf: Option.Option<HuggingFaceFormModelId>
+  readonly unsupported: Option.Option<readonly [UnsupportedReason, ...UnsupportedReason[]]>
+  readonly recommended: Option.Option<HuggingFaceRecommendedVersion>
+}
 
 export interface SearchView {
   readonly query: string
-  readonly response: HuggingFaceSearchResponse
-  readonly models: readonly LocalModel[]
+  readonly response: { readonly results: readonly CheckedSearchResult[]; readonly nextCursor: Option.Option<string> }
+  readonly memory: ServingMemory
 }
 
 const reasonsLine = (reasons: readonly UnsupportedReason[]) => unsupportedReasonMessages(reasons).join(". ")
 
-export const renderSearch = ({ query, response, models }: SearchView): string => {
-  const supported = response.results.filter(({ unsupported }) => Option.isNone(unsupported))
+export const renderSearch = ({ query, response, memory }: SearchView): string => {
+  const supported = response.results.flatMap((result) => Option.isSome(result.unsupported) ? [] : Option.match(result.recommended, {
+    onNone: () => [],
+    onSome: (recommended) => [{ result, recommended }],
+  }))
+  const unchecked = response.results.filter((result) => Option.isNone(result.unsupported) && Option.isNone(result.recommended))
   const unsupported = response.results.flatMap((result) => Option.match(result.unsupported, {
     onNone: () => [],
     onSome: (reasons) => [{ result, reasons }],
   }))
   const supportedSection = supported.length === 0
-    ? [`No Hugging Face models that run in Magnitude match ${quoted(query)}.`]
+    ? [unchecked.length === 0 ? `No Hugging Face models that run in Magnitude match ${quoted(query)}.` : `Hugging Face models matching ${quoted(query)}`]
     : [
         `Hugging Face models matching ${quoted(query)}`,
         "",
         renderTable(supported, [
-          { heading: "MODEL", value: ({ displayName, gated }) => gated ? `${displayName} · ${GATED_SEARCH_RESULT_LABEL}` : displayName },
-          { heading: "UPLOADER", value: ({ uploader }) => uploader },
-          { heading: "VARIANT OF", value: ({ variantOf }) => variantOfLabel(models, variantOf) },
-          { heading: "DOWNLOADS", value: ({ downloads }) => formatDownloads(downloads) },
-          { heading: "REPOSITORY", value: ({ repository }) => repository },
+          { heading: "MODEL", value: ({ result: { displayName, gated } }) => gated ? `${displayName} · ${GATED_SEARCH_RESULT_LABEL}` : displayName },
+          { heading: "BASE MODEL", value: ({ result }) => baseLabel(result) },
+          { heading: "QUANT", value: ({ result, recommended }) => formatQuantLabel(recommended.label, Option.some(result.repository)) },
+          { heading: "SIZE", value: ({ recommended }) => formatStorageSize(recommended.sizeBytes) },
+          { heading: "SPEED", value: ({ recommended }) => assessmentSpeed(Option.some(recommended.assessment)) },
+          { heading: "PLACEMENT", value: ({ recommended }) => assessmentPlacement(Option.some(recommended.assessment), memory) },
+          { heading: "DOWNLOADS", value: ({ result }) => formatDownloads(result.downloads) },
+          { heading: "REPOSITORY", value: ({ result }) => result.repository },
         ]).trimEnd(),
       ]
+  const uncheckedSection = unchecked.length === 0 ? [] : [
+    "",
+    "Not checked in time",
+    "",
+    renderTable(unchecked, [
+      { heading: "MODEL", value: ({ displayName }) => displayName },
+      { heading: "BASE MODEL", value: baseLabel },
+      { heading: "DOWNLOADS", value: ({ downloads }) => formatDownloads(downloads) },
+      { heading: "REPOSITORY", value: ({ repository }) => repository },
+    ]).trimEnd(),
+  ]
   const unsupportedSection = unsupported.length === 0 ? [] : [
     "",
     "Can't run in Magnitude",
     "",
     renderTable(unsupported, [
       { heading: "MODEL", value: ({ result }) => result.displayName },
+      { heading: "ARCHITECTURE", value: ({ result }) => Option.getOrElse(result.architecture, () => "—") },
       { heading: "REASON", value: ({ reasons }) => searchResultUnsupportedMessage(reasons) },
       { heading: "REPOSITORY", value: ({ result }) => result.repository },
     ]).trimEnd(),
   ]
   return ensureTrailingNewline([
     ...supportedSection,
+    ...uncheckedSection,
     ...unsupportedSection,
-    ...(supported.length > 0 ? ["", "Inspect one: magnitude catalog inspect <repository>"] : []),
+    ...(supported.length + unchecked.length > 0 ? ["", "See every quant: magnitude models show <repository>"] : []),
+    ...Option.toArray(Option.map(response.nextCursor, (cursor) => `More results: magnitude models search ${quoted(query)} --more '${cursor}'`)),
   ].join("\n"))
 }
 
-export const searchJson = jsonDocument(HuggingFaceSearchResponseSchema, ({ response }: SearchView) => response)
+export const searchJson = jsonDocument(HuggingFaceSearchResponseJsonSchema, ({ response }: SearchView) => response)
 
-export const SEARCH_LIMIT_MAXIMUM = 100
+export const SEARCH_LIMIT_MAXIMUM = 50
 
 const parseSearchLimit = (input: string | undefined) => {
   if (input === undefined) return Effect.succeed(Option.none<number>())
@@ -122,24 +174,64 @@ const parseSearchLimit = (input: string | undefined) => {
     : Effect.fail(new ModelCommandError({ message: `Limit must be an integer from 1 to ${SEARCH_LIMIT_MAXIMUM}` }))
 }
 
+/** `result` as its check found it; unchecked when the check failed, and nothing for a repository that holds no model. */
+const checkedResult = (client: CliModelsClient, result: HuggingFaceSearchResult) =>
+  client.models.checkHuggingFaceRepository({ repository: result.repository, commit: result.commit, architecture: result.architecture, restricted: result.gated || result.private }).pipe(
+    Effect.map((check): readonly CheckedSearchResult[] => check._tag === "NotAModel" ? [] : [{
+      ...result,
+      architecture: Option.orElse(check.architecture, () => result.architecture),
+      developer: Option.orElse(check.developer, () => result.developer),
+      base: Option.orElse(result.base, () => check.base),
+      variantOf: check.variantOf,
+      unsupported: check.unsupported,
+      recommended: check.recommended,
+    }]),
+    Effect.orElseSucceed((): readonly CheckedSearchResult[] => [{
+      ...result, variantOf: Option.none(), unsupported: Option.none(), recommended: Option.none(),
+    }]),
+  )
+
+const HUGGING_FACE_SEARCH_FAILED_MESSAGE = "Hugging Face search failed. Check your connection and try again."
+
+/** A page of search results, each checked, `QUICK_SEARCH_CHECKS` at a time: the page prints when every check is done. */
 export const readSearch = (
   client: CliModelsClient,
   query: string,
   limit: Option.Option<number>,
+  cursor: Option.Option<string>,
 ) => Effect.all({
-  response: client.models.searchHuggingFaceModels({ query, limit }),
-  catalog: readCatalog(client),
-}).pipe(Effect.map(({ response, catalog }): SearchView => ({ query, response, models: catalogProducts(catalog) })))
+  page: client.models.searchHuggingFaceModels({ query, limit, cursor }).pipe(
+    Effect.catchIf(
+      (error): error is ModelSourceUnavailable => error instanceof ModelSourceUnavailable && error.reason !== "ServiceUnreachable",
+      (error) => Effect.fail(new ModelSourceUnavailable({
+        reason: error.reason,
+        message: HUGGING_FACE_SEARCH_FAILED_MESSAGE,
+        retryable: error.retryable,
+      })),
+    ),
+  ),
+  hardware: readHardware(client),
+}).pipe(Effect.flatMap(({ page, hardware }) => Effect.forEach(page.results, (result) => checkedResult(client, result), { concurrency: QUICK_SEARCH_CHECKS }).pipe(
+  Effect.map((checked): SearchView => ({
+    query,
+    response: { results: checked.flat(), nextCursor: page.nextCursor },
+    memory: deriveHardwareRoles(hardware).servingMemory,
+  })),
+)))
 
 export const searchHuggingFace = (
   query: string,
-  options: JsonOption & { readonly limit?: string } = {},
+  options: JsonOption & { readonly limit?: string; readonly more?: string } = {},
 ) => commandEffect({
   effect: Effect.gen(function* () {
     const trimmed = query.trim()
     if (trimmed.length === 0) return yield* new ModelCommandError({ message: "Search query must not be empty" })
+    if (new TextEncoder().encode(trimmed).length > HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES) {
+      return yield* new ModelCommandError({ message: `Search query must be at most ${HUGGING_FACE_SEARCH_QUERY_MAXIMUM_BYTES} bytes` })
+    }
     const limit = yield* parseSearchLimit(options.limit)
-    return yield* withClient((client) => readSearch(client, trimmed, limit))
+    const cursor = Option.fromNullable(options.more).pipe(Option.filter((value) => value.length > 0))
+    return yield* withClient((client) => readSearch(client, trimmed, limit, cursor))
   }),
   render: renderSearch,
   json: asJson(options, searchJson),
@@ -171,7 +263,10 @@ export const versionVerdict = (version: CandidateVersion, selected: boolean): st
     onSome: (assessment) => {
       switch (assessment._tag) {
         case "Fits": return "Fits"
-        case "DoesNotFit": return "Too large"
+        case "DoesNotFit": return Option.match(assessment.tightFitContext, {
+          onNone: () => "Too large",
+          onSome: ({ tokens }) => `Fits at ${formatContext(tokens)}`,
+        })
         case "Unsupported": return `Unsupported: ${[...new Set(unsupportedReasonGroups(assessment.reasons).map(shortUnsupportedReason))].join(", ")}`
       }
     },
@@ -190,32 +285,41 @@ export interface InspectionView {
   readonly inspection: CandidateInspection
   readonly drafters: readonly DrafterCandidate[]
   readonly models: readonly LocalModel[]
+  readonly memory: ServingMemory
 }
+
+const variantOfLabel = (models: readonly LocalModel[], variantOf: HuggingFaceFormModelId): string =>
+  Option.getOrElse(catalogVariantOfName(models, Option.some(variantOf)), () => variantOf)
 
 const inspectionHeader = (inspection: CandidateInspection, models: readonly LocalModel[]): string[] => {
   const details = [
+    ...Option.match(inspection.developer, {
+      onNone: () => [],
+      onSome: ({ name, country }) => [`${name} (${country})`],
+    }),
     ...Option.match(inspection.variantOf, {
       onNone: () => [],
-      onSome: () => [`Variant of ${variantOfLabel(models, inspection.variantOf)}`],
+      onSome: (variantOf) => [`Variant of ${variantOfLabel(models, variantOf)}`],
     }),
     ...Option.toArray(inspection.license),
     ...(inspection.source._tag === "HuggingFace" ? [`pinned to ${inspection.source.commit.slice(0, 7)}`] : []),
   ]
-  return [inspection.displayName, ...(details.length > 0 ? [details.join(" · ")] : [])]
+  return [
+    inspection.displayName,
+    ...(details.length > 0 ? [details.join(" · ")] : []),
+    ...(inspection.source._tag === "HuggingFace" ? [`https://huggingface.co/${inspection.source.repository}`] : []),
+  ]
 }
 
 const acquireCommand = (repository: string, version: CandidateVersion, force = false): string =>
-  `magnitude catalog pull ${repository}:${version.label}${force ? " --force" : ""}`
+  `magnitude models pull ${repository}:${version.label}${force ? " --force" : ""}`
 
 /** The repository a Hugging Face inspection pinned; the CLI inspects nothing else. */
 const inspectedRepository = (inspection: CandidateInspection): string =>
   inspection.source._tag === "HuggingFace" ? inspection.source.repository : inspection.displayName
 
 const acquireLine = (inspection: CandidateInspection, version: CandidateVersion): string =>
-  Option.match(version.catalogModel, {
-    onNone: () => `Download: ${acquireCommand(inspectedRepository(inspection), version)}`,
-    onSome: (catalogModel) => `This is the catalog model ${catalogModel}, which comes with its drafter. Download: magnitude catalog pull ${catalogModel}`,
-  })
+  `Download: ${acquireCommand(inspectedRepository(inspection), version)}`
 
 /** Why the version a reference named doesn't run here: its own verdict, never a statement about the whole repository. */
 const selectedVersionVerdict = (inspection: CandidateInspection, version: CandidateVersion): string =>
@@ -225,8 +329,18 @@ const selectedVersionVerdict = (inspection: CandidateInspection, version: Candid
       switch (assessment._tag) {
         case "Fits": return ""
         case "DoesNotFit": {
-          const refusal = modelVersionNotRunnableMessage({ version: version.label, verdict: { _tag: "DoesNotFit", deficitBytes: assessment.deficitBytes } })
-          return `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`
+          const refusal = modelVersionNotRunnableMessage({
+            version: version.label,
+            verdict: {
+              _tag: "DoesNotFit",
+              deficitBytes: assessment.deficitBytes,
+              tightFitContextTokens: Option.map(assessment.tightFitContext, ({ tokens }) => tokens),
+            },
+          })
+          return Option.match(assessment.tightFitContext, {
+            onNone: () => `${refusal} Download it anyway with: ${acquireCommand(inspectedRepository(inspection), version, true)}`,
+            onSome: ({ tokens }) => `${refusal} Fits at ${formatContext(tokens)} context: magnitude models pull ${inspectedRepository(inspection)}:${version.label} --context ${formatContext(tokens).toLowerCase()}`,
+          })
         }
         case "Unsupported":
           return modelVersionNotRunnableMessage({ version: version.label, verdict: { _tag: "Unsupported", reasons: assessment.reasons } })
@@ -250,7 +364,7 @@ export const acquisitionHint = (inspection: CandidateInspection): string => {
     ].join("\n")
   }
   if (inspection.versions.some(isRunnable)) {
-    return `Choose a version from the table: magnitude catalog pull ${inspectedRepository(inspection)}:<VERSION>`
+    return `Choose a version from the table: magnitude models pull ${inspectedRepository(inspection)}:<VERSION>`
   }
   return ["No version of this model runs on this computer.", ...Option.toArray(noRunnableVersionReason(inspection.versions))].join(" ")
 }
@@ -275,7 +389,7 @@ export const downloadSizeLine = (
     : `${total} (${present.map(([part, bytes]) => `${part} ${formatStorageSize(bytes)}`).join(" + ")})`
 }
 
-export const renderInspection = ({ inspection, drafters, models }: InspectionView): string => {
+export const renderInspection = ({ inspection, drafters, models, memory }: InspectionView): string => {
   const header = inspectionHeader(inspection, models)
   if (Option.isSome(inspection.unsupportedArchitecture)) return ensureTrailingNewline([
     ...header,
@@ -289,9 +403,13 @@ export const renderInspection = ({ inspection, drafters, models }: InspectionVie
   ].join("\n"))
   const chosen = Option.getOrUndefined(chosenVersion(inspection))
   const selectedLabel = Option.getOrUndefined(inspection.selectedVersion)
-  const versions = renderTable(inspection.versions, [
+  const versions = renderTable([...inspection.versions].sort((left, right) => left.sizeBytes - right.sizeBytes), [
     { heading: "VERSION", value: ({ label }) => label },
+    { heading: "BITS", value: ({ label }) => Option.match(quantBitWidth(label), { onNone: () => "—", onSome: (bits) => `${bits}-bit` }) },
     { heading: "SIZE", value: ({ sizeBytes }) => formatStorageSize(sizeBytes) },
+    { heading: "SPEED", value: ({ assessment }) => assessmentSpeed(assessment) },
+    { heading: "CONTEXT", value: ({ assessment }) => assessmentContext(assessment) },
+    { heading: "PLACEMENT", value: ({ assessment }) => assessmentPlacement(assessment, memory) },
     { heading: "ON THIS COMPUTER", value: (version) => versionVerdict(version, version.label === selectedLabel) },
   ]).trimEnd()
   const runnable = chosen !== undefined && isRunnable(chosen)
@@ -299,10 +417,15 @@ export const renderInspection = ({ inspection, drafters, models }: InspectionVie
     "",
     renderDrafterChoices(drafters, Option.map(preselectedDrafterCandidate(drafters), ({ reference }) => reference)),
   ]
+  const chosenFit = chosen === undefined ? [] : fitDetailSections(chosen.assessment, memory)
+  const chosenSections = chosen === undefined || chosenFit.length === 0
+    ? []
+    : ["", `How ${chosen.label} runs on this computer`, ...chosenFit]
   return ensureTrailingNewline([
     ...header,
     "",
     versions,
+    ...chosenSections,
     ...drafterSection,
     "",
     ...(runnable ? [downloadSizeLine(inspection, chosen, drafters)] : []),
@@ -335,25 +458,30 @@ const listCandidateDrafters = (client: CliModelsClient, inspection: CandidateIns
     }).pipe(Effect.map(({ candidates }) => candidates)),
   })
 
+/** The candidate inspection's result: the subscription stays open after it, so its first `Inspected` update ends the read. */
+const inspectCandidateReference = (client: CliModelsClient, reference: string) =>
+  client.models.streamModelCandidateInspection({ reference }).pipe(
+    Stream.filterMap((update) => update._tag === "Inspected" ? Option.some(update.inspection) : Option.none()),
+    Stream.runHead,
+    Effect.flatMap(Option.match({
+      onNone: () => Effect.fail(new ModelCommandError({ message: `The inspection of ${reference} ended without a result.` })),
+      onSome: Effect.succeed,
+    })),
+  )
+
 export const readInspection = (client: CliModelsClient, reference: string) => Effect.gen(function* () {
-  const [inspection, catalog] = yield* Effect.all([
-    client.models.inspectModelCandidate({ reference }),
+  const [inspection, catalog, hardware] = yield* Effect.all([
+    inspectCandidateReference(client, reference),
     readCatalog(client),
+    readHardware(client),
   ])
   const drafters = yield* listCandidateDrafters(client, inspection)
-  return { inspection, drafters, models: catalogProducts(catalog) } satisfies InspectionView
-})
-
-export const inspectCandidate = (input: string, options: JsonOption = {}) => commandEffect({
-  effect: Effect.gen(function* () {
-    const reference = input.trim()
-    if (reference.length === 0 || isLocalPathReference(reference)) {
-      return yield* new ModelCommandError({ message: "Expected a Hugging Face link or owner/repo[:QUANT]" })
-    }
-    return yield* withClient((client) => readInspection(client, reference))
-  }),
-  render: renderInspection,
-  json: asJson(options, inspectionJson),
+  return {
+    inspection,
+    drafters,
+    models: catalogProducts(catalog),
+    memory: deriveHardwareRoles(hardware).servingMemory,
+  } satisfies InspectionView
 })
 
 /** The drafter choice an argument names without asking the service. */
@@ -365,8 +493,8 @@ export const drafterChoice = (argument: Exclude<DrafterArgument, { readonly _tag
   }
 }
 
-const HUB_URL = /^https?:\/\/(?:www\.)?huggingface\.co\/([^/]+\/[^/]+)\/(?:blob|resolve)\/[^/]+\/(.+)$/
-const HUB_REFERENCE = /^([^/@:\s]+\/[^/@:\s]+)(?:@[^:]+)?:(.+)$/
+const HUB_URL = /^https?:\/\/(?:www\.)?(?:huggingface\.co|hf\.co)\/([^/]+\/[^/]+)\/(?:blob|resolve)\/[^/]+\/(.+)$/i
+const HUB_REFERENCE = /^(?:hf:)?([^/@:\s]+\/[^/@:\s]+)(?:@[^:]+)?:(.+)$/i
 const HUB_FILE = /^(?:hf:)?([^/@:\s]+\/[^/@:\s]+)\/([^:]+)$/i
 
 /** Whether a typed drafter reference names an already listed candidate: the same Hub file or the same local path. */
@@ -381,7 +509,6 @@ export const drafterReferenceMatches = (input: string, reference: DrafterCandida
     }
     case "Local":
       return absolutePath(typed) === reference.path
-    case "Catalog":
     case "Embedded":
       return false
   }
@@ -422,17 +549,13 @@ export const resolveDrafterChoice = (
 const AddedModelSchema = Models.addHuggingFaceModel.successSchema
 
 export const PullResultSchema = Schema.Union(
-  Schema.TaggedStruct("Catalog", {
-    modelId: CatalogFormModelIdSchema,
+  Schema.TaggedStruct("Model", {
+    modelId: ModelIdSchema,
     outcome: LocalModelSyncOutcomeSchema,
   }),
-  Schema.TaggedStruct("Custom", {
-    modelId: CustomFormModelIdSchema,
-    outcome: LocalModelSyncOutcomeSchema,
-  }),
-  Schema.TaggedStruct("Component", {
-    modelId: CatalogFormModelIdSchema,
-    component: CatalogComponentSchema,
+  Schema.TaggedStruct("Part", {
+    modelId: ModelIdSchema,
+    part: LocalModelPartSchema,
     started: Schema.Boolean,
   }),
   Schema.TaggedStruct("HuggingFace", {
@@ -449,38 +572,24 @@ const syncStarted = (modelId: string, outcome: Exclude<LocalModelSyncOutcome, "A
     Updating: `Updating ${modelId}.`,
     DownloadingDrafter: `Downloading the drafter for ${modelId}.`,
   }[outcome]
-  return `${started}\nCheck progress: magnitude models status ${modelId}\n`
+  return `${started}\nCheck progress: magnitude models show ${modelId}\n`
 }
 
 export const renderPull = (result: PullResult): string => {
-  if (result._tag === "Catalog") return result.outcome === "AlreadyCurrent"
+  if (result._tag === "Model") return result.outcome === "AlreadyCurrent"
     ? `${result.modelId} is already installed and up to date.\n`
     : syncStarted(result.modelId, result.outcome)
-  if (result._tag === "Custom") return result.outcome === "AlreadyCurrent"
-    ? `${result.modelId} is up to date.\n`
-    : syncStarted(result.modelId, result.outcome)
-  if (result._tag === "Component") {
-    const name = catalogComponentName(result.component).toLowerCase()
+  if (result._tag === "Part") {
+    const name = modelPartName(result.part).toLowerCase()
     return result.started
-      ? `Downloading only the ${name} for ${result.modelId}.\nCheck progress: magnitude models status ${result.modelId}\n`
+      ? `Downloading only the ${name} for ${result.modelId}.\nCheck progress: magnitude models show ${result.modelId}\n`
       : `${result.modelId} already has its ${name}. Nothing to download.\n`
   }
   const { added } = result
   const name = `${result.repository}:${added.version}`
   const choice = result.versionRequested ? "" : " (the recommended version)"
-  if (added._tag === "Catalog") return ensureTrailingNewline(added.outcome === "Started"
-    ? [
-        `${name}${choice} is the catalog model ${added.modelId}, so Magnitude installs that model with its drafter.`,
-        `Model ID: ${added.modelId}`,
-        `Check progress: magnitude models status ${added.modelId}`,
-      ].join("\n")
-    : [
-        `${name}${choice} is the catalog model ${added.modelId}, which is already on this computer. Nothing to download.`,
-        `Model ID: ${added.modelId}`,
-        `Load it: magnitude models load ${added.modelId}`,
-      ].join("\n"))
   const drafter = `Drafter: ${Option.match(added.drafter, { onNone: () => "none", onSome: ({ name }) => name })}`
-  const progress = `Check progress: magnitude models status ${added.modelId}`
+  const progress = `Check progress: magnitude models show ${added.modelId}`
   if (added.outcome === "Started") return ensureTrailingNewline([
     `Downloading ${name}${choice}.`,
     drafter,
@@ -497,10 +606,13 @@ export const renderPull = (result: PullResult): string => {
 
 export const pullJson = jsonDocument(PullResultSchema, (result: PullResult) => result)
 
-/** A refused version in the CLI's words; one that only lacks memory can be forced. */
+/** A refused version in the CLI's words; one that fits at a smaller context suggests `--context`, otherwise `--force`. */
 const versionRefusal = (error: ModelVersionNotRunnable): ModelCommandError => new ModelCommandError({
   message: error.verdict._tag === "DoesNotFit"
-    ? `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude catalog pull ${error.reference} --force`
+    ? Option.match(error.verdict.tightFitContextTokens, {
+        onNone: () => `${modelVersionNotRunnableMessage(error)} Download it anyway with: magnitude models pull ${error.reference} --force`,
+        onSome: (tokens) => `${modelVersionNotRunnableMessage(error)} Fits at ${formatContext(tokens)} context: magnitude models pull ${error.reference} --context ${formatContext(tokens).toLowerCase()}`,
+      })
     : modelVersionNotRunnableMessage(error),
 })
 
@@ -509,6 +621,7 @@ const addHuggingFaceModel = (
   input: string,
   reference: HuggingFaceReference,
   drafter: DrafterArgument,
+  context: Option.Option<ContextChoice>,
   force: boolean,
 ): Effect.Effect<PullResult, unknown> => Effect.gen(function* () {
   const versionRequested = Option.isSome(reference.version) || Option.isSome(reference.file)
@@ -518,17 +631,18 @@ const addHuggingFaceModel = (
       revision: reference.revision,
       version: reference.version,
       drafter: drafterChoice(drafter),
+      context,
       force,
     })
     return { _tag: "HuggingFace" as const, repository: reference.repository, versionRequested, added }
   }
-  const inspection = yield* client.models.inspectModelCandidate({ reference: input })
+  const inspection = yield* inspectCandidateReference(client, input)
   if (inspection.source._tag !== "HuggingFace") {
     return yield* new ModelCommandError({ message: `${input} is not a Hugging Face repository.` })
   }
   const version = yield* Option.match(chosenVersion(inspection), {
     onNone: () => Effect.fail(new ModelCommandError({
-      message: `No version of ${reference.repository} runs on this computer. See: magnitude catalog inspect ${reference.repository}`,
+      message: `No version of ${reference.repository} runs on this computer. See: magnitude models show ${reference.repository}`,
     })),
     onSome: Effect.succeed,
   })
@@ -537,6 +651,7 @@ const addHuggingFaceModel = (
     revision: Option.some(inspection.source.commit),
     version: Option.some(version.label),
     drafter: yield* resolveDrafterChoice(client, candidateDrafterTarget(inspection, version), drafter),
+    context,
     force,
   })
   return { _tag: "HuggingFace" as const, repository: inspection.source.repository, versionRequested, added }
@@ -551,18 +666,43 @@ export const pull = (
   reference: PullReference,
   drafter: DrafterArgument,
   force = false,
+  context: Option.Option<ContextChoice> = Option.none(),
 ): Effect.Effect<PullResult, unknown> => {
   switch (reference._tag) {
-    case "Catalog": return client.models.syncLocalModel({ modelId: reference.modelId }).pipe(
-      Effect.map(({ outcome }) => ({ _tag: "Catalog" as const, modelId: reference.modelId, outcome })))
-    case "Custom": return client.models.syncLocalModel({ modelId: reference.modelId }).pipe(
-      Effect.map(({ outcome }) => ({ _tag: "Custom" as const, modelId: reference.modelId, outcome })))
-    case "HuggingFace": return addHuggingFaceModel(client, input, reference.reference, drafter, force)
+    case "Legacy":
+      return resolveModelId(client, reference.alias).pipe(
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context)),
+      )
+    case "ExploreGroup":
+      return resolveExploreGroupModelId(client, reference.groupId).pipe(
+        Effect.flatMap((modelId) => pull(client, input, { _tag: "Model", modelId }, drafter, force, context)),
+      )
+    case "Model": {
+      const { modelId } = reference
+      return Effect.gen(function* () {
+        // A Hugging Face model's ID names its file, so one not known locally or in Explore is added from that file.
+        const hubFile = huggingFaceFileOfModelId(modelId)
+        if (Option.isSome(hubFile) && !(yield* knowsModel(client, modelId))) {
+          const [owner, repository, ...path] = hubFile.value.split("/")
+          return yield* Option.match(parseHuggingFaceReference(`${owner}/${repository}`), {
+            onNone: () => Effect.fail(new ModelCommandError({ message: `Expected a model ID, a Hugging Face link, or owner/repo[:QUANT]: ${input}` })),
+            onSome: (hub) => addHuggingFaceModel(client, hubFile.value, { ...hub, file: Option.some(path.join("/")) }, drafter, context, force),
+          })
+        }
+        const { outcome } = yield* client.models.syncLocalModel({ modelId, context }).pipe(Effect.catchIf(
+          (error): error is ModelVersionNotRunnable =>
+            error instanceof ModelVersionNotRunnable && error.verdict._tag === "DoesNotFit" && Option.isSome(error.verdict.tightFitContextTokens),
+          (error) => Effect.fail(versionRefusal(error)),
+        ))
+        return { _tag: "Model" as const, modelId, outcome }
+      })
+    }
+    case "HuggingFace": return addHuggingFaceModel(client, input, reference.reference, drafter, context, force)
   }
 }
 
-/** `--only projector|drafter`: the one catalog component to download. */
-export const parseCatalogComponent = (value: string): Effect.Effect<CatalogComponent, ModelCommandError> => {
+/** `--only projector|drafter`: the one part to download. */
+export const parseModelPart = (value: string): Effect.Effect<LocalModelPart, ModelCommandError> => {
   switch (value.trim().toLowerCase()) {
     case "projector": return Effect.succeed("Projector")
     case "drafter": return Effect.succeed("Drafter")
@@ -570,42 +710,49 @@ export const parseCatalogComponent = (value: string): Effect.Effect<CatalogCompo
   }
 }
 
-/** Downloads only one component a catalog model lacks, such as the projector its found target came without. */
-export const pullComponent = (
+/** Downloads only one part a model lacks, such as the projector its found target came without. */
+export const pullPart = (
   client: CliModelsClient,
-  modelId: CatalogFormModelId,
-  component: CatalogComponent,
-): Effect.Effect<PullResult, unknown> => client.models.downloadCatalogComponent({ modelId, component }).pipe(
-  Effect.map(({ started }) => ({ _tag: "Component" as const, modelId, component, started })))
+  modelId: ModelId,
+  part: LocalModelPart,
+): Effect.Effect<PullResult, unknown> => client.models.downloadModelPart({ modelId, part }).pipe(
+  Effect.map(({ started }) => ({ _tag: "Part" as const, modelId, part, started })))
 
 export const pullModel = (
   modelInput: string,
-  options: JsonOption & { readonly drafter?: string; readonly force?: boolean; readonly only?: string } = {},
+  options: JsonOption & { readonly drafter?: string; readonly context?: string; readonly force?: boolean; readonly only?: string } = {},
 ) => commandEffect({
   effect: Effect.gen(function* () {
     const reference = yield* parsePullReference(modelInput.trim())
     if (options.only !== undefined) {
-      const component = yield* parseCatalogComponent(options.only)
-      if (reference._tag !== "Catalog" || options.drafter !== undefined || options.force === true) {
-        return yield* new ModelCommandError({ message: "--only applies only to a catalog model, without --drafter or --force." })
+      const part = yield* parseModelPart(options.only)
+      if (reference._tag === "HuggingFace" || options.drafter !== undefined || options.context !== undefined || options.force === true) {
+        return yield* new ModelCommandError({ message: "--only applies only to a model ID, without --drafter, --context, or --force." })
       }
-      return yield* withClient((client) => pullComponent(client, reference.modelId, component))
+      return yield* withClient((client) => (
+        reference._tag === "ExploreGroup"
+          ? resolveExploreGroupModelId(client, reference.groupId)
+          : resolveModelId(client, modelInput)
+      ).pipe(Effect.flatMap((modelId) => pullPart(client, modelId, part))))
     }
-    if (reference._tag === "Catalog" && options.drafter !== undefined) {
+    if (reference._tag !== "HuggingFace" && options.drafter !== undefined) {
+      const id = reference._tag === "Model"
+        ? reference.modelId
+        : reference._tag === "Legacy"
+          ? reference.alias
+          : reference.groupId
       return yield* new ModelCommandError({
-        message: "Catalog models come with their drafter; --drafter applies only to models from Hugging Face.",
-      })
-    }
-    if (reference._tag === "Custom" && options.drafter !== undefined) {
-      return yield* new ModelCommandError({
-        message: `Change this model's drafter with: magnitude models drafter ${reference.modelId} <auto | none | drafter>`,
+        message: `Change this model's drafter with: magnitude models drafter ${id} <auto | none | drafter>`,
       })
     }
     const drafter = yield* parseDrafterArgument(options.drafter ?? "auto")
+    const context = options.context === undefined
+      ? Option.none<ContextChoice>()
+      : Option.some(yield* parseContextArgument(options.context))
     if (reference._tag !== "HuggingFace" && options.force === true) {
       return yield* new ModelCommandError({ message: "--force applies only to models from Hugging Face." })
     }
-    return yield* withClient((client) => pull(client, modelInput.trim(), reference, drafter, options.force === true))
+    return yield* withClient((client) => pull(client, modelInput.trim(), reference, drafter, options.force === true, context))
   }),
   render: renderPull,
   json: asJson(options, pullJson),

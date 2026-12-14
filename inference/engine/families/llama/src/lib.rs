@@ -19,50 +19,20 @@ use magnitude_artifacts::{
     gguf::{Directory, Value},
     PackageIdentity, UnsupportedReason,
 };
-use magnitude_family_common::{architecture_keys, rotary, HeaderError, Metadata, Tensors};
+use magnitude_family_common::{rotary, HeaderError, Metadata, Tensors};
 use magnitude_family_contracts::{
-    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, Block, Decoder,
+    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
+    Block, Decoder,
     DefinitionError, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm, FamilyId,
     FeedForwardUp, HeadNorm, HistoryRows, HistorySource, InputNorm, InputSemantics,
     MediaRowAttention, ProjectedRows, RowProducer, RowRounding, TokenDomain, ModelDefinition, Operator, OutputForm, OutputProjection,
-    QueryProjection, ResidualForm, RmsNorm, Sublayer,
+    QueryKeys, QueryProjection, ResidualForm, RmsNorm, Sublayer,
     ValueNorm, ValueSource, WeightDescriptor, FamilyError,
 };
 use std::{error, fmt};
 
 /// The family identity every definition this crate builds carries.
 pub const FAMILY_ID: &str = "llama";
-
-/// Every `llama.*` key of the admitted feature set. Each is required and
-/// scalar; any other key names a feature this family does not admit.
-const ADMITTED_KEYS: [&str; 12] = [
-    "block_count",
-    "context_length",
-    "embedding_length",
-    "feed_forward_length",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-    "attention.layer_norm_rms_epsilon",
-    "rope.dimension_count",
-    "rope.freq_base",
-    "vocab_size",
-];
-
-const GLOBAL_ROLES: [&str; 3] = ["token_embd.weight", "output_norm.weight", "output.weight"];
-
-const BLOCK_ROLES: [&str; 9] = [
-    "attn_norm.weight",
-    "attn_q.weight",
-    "attn_k.weight",
-    "attn_v.weight",
-    "attn_output.weight",
-    "ffn_norm.weight",
-    "ffn_gate.weight",
-    "ffn_up.weight",
-    "ffn_down.weight",
-];
 
 /// A feature of a `llama` artifact outside the admitted set: an unknown
 /// key, an admitted key given per layer, rope scaling, a tensor no admitted
@@ -112,6 +82,8 @@ pub enum Error {
         expected: &'static str,
     },
     Geometry(String),
+    /// A metadata array whose payload doesn't read or decode.
+    Payload(String),
     Projector,
     MissingWeight(String),
     WeightShape {
@@ -153,6 +125,7 @@ impl Error {
             }],
             Self::Architecture(None)
             | Self::Geometry(_)
+            | Self::Payload(_)
             | Self::MissingWeight(_)
             | Self::Definition(_) => vec![UnsupportedReason::Unreadable],
         }
@@ -186,6 +159,7 @@ impl fmt::Display for Error {
                 write!(formatter, "llama metadata {key:?} must be {expected}")
             }
             Self::Geometry(message) => write!(formatter, "llama geometry: {message}"),
+            Self::Payload(message) => formatter.write_str(message),
             Self::Projector => formatter.write_str("llama has no vision projector"),
             Self::MissingWeight(name) => write!(formatter, "missing llama weight {name:?}"),
             Self::WeightShape {
@@ -238,70 +212,14 @@ impl From<HeaderError> for Error {
             },
             HeaderError::UnboundWeights(names) => Self::UnboundWeights(names),
             HeaderError::Definition(error) => Self::Definition(error),
+            HeaderError::RopeScaling(kind) => Self::Unadmitted(vec![Feature::RopeScaling(kind)]),
             error @ (HeaderError::NotMatrix { .. }
             | HeaderError::CompanionScale { .. }
+            | HeaderError::OperandRecipe { .. }
             | HeaderError::Rotary { .. }
             | HeaderError::Yarn) => Self::Geometry(error.to_string()),
+            error @ HeaderError::Payload { .. } => Self::Payload(error.to_string()),
         }
-    }
-}
-
-/// Whether `name` is a tensor role of the admitted feature set.
-fn admitted_role(name: &str) -> bool {
-    if GLOBAL_ROLES.contains(&name) {
-        return true;
-    }
-    name.strip_prefix("blk.")
-        .and_then(|rest| rest.split_once('.'))
-        .is_some_and(|(index, role)| {
-            !index.is_empty()
-                && index.bytes().all(|byte| byte.is_ascii_digit())
-                && BLOCK_ROLES.contains(&role)
-        })
-}
-
-/// Admit the `llama` feature set from metadata keys and tensor role names,
-/// without interpreting geometry, naming every feature outside it.
-pub fn admit(directory: &Directory) -> Result<(), Error> {
-    match directory
-        .value("general.architecture")
-        .and_then(Value::string)
-    {
-        Some(FAMILY_ID) => {}
-        architecture => return Err(Error::Architecture(architecture.map(str::to_owned))),
-    }
-    let mut features = Vec::new();
-    let mut scaled = false;
-    for (key, metadata) in architecture_keys(directory, FAMILY_ID) {
-        if key.starts_with("rope.scaling.") {
-            scaled = true;
-        } else if !ADMITTED_KEYS.contains(&key) {
-            features.push(Feature::UnknownMetadata(metadata.name.clone()));
-        } else if matches!(metadata.value, Value::Array(_)) {
-            features.push(Feature::PerLayerMetadata(metadata.name.clone()));
-        }
-    }
-    if scaled {
-        let kind = directory
-            .value("llama.rope.scaling.type")
-            .and_then(Value::string)
-            .unwrap_or("unspecified");
-        features.push(Feature::RopeScaling(kind.to_owned()));
-    }
-    features.extend(
-        directory
-            .tensors
-            .iter()
-            .filter(|tensor| !admitted_role(&tensor.name))
-            .map(|tensor| Feature::Tensor(tensor.name.clone())),
-    );
-    if directory.tensor("output.weight").is_none() {
-        features.push(Feature::TiedOutput);
-    }
-    if features.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::Unadmitted(features))
     }
 }
 
@@ -316,17 +234,24 @@ pub fn inspect_components(
     projector: Option<&Directory>,
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, Error> {
-    admit(directory)?;
+    match directory
+        .value("general.architecture")
+        .and_then(Value::string)
+    {
+        Some(FAMILY_ID) => {}
+        architecture => return Err(Error::Architecture(architecture.map(str::to_owned))),
+    }
     if projector.is_some() {
         return Err(Error::Projector);
     }
-    let m = Metadata::new(directory, FAMILY_ID, &ADMITTED_KEYS)?;
-    let block_count = m.integer("block_count")?;
+    let m = Metadata::new(directory, FAMILY_ID);
+    m.reject_rope_scaling()?;
+    let block_count = m.bounded_block_count("block_count")?;
     let context_limit = m.integer("context_length")?;
     let hidden = m.integer("embedding_length")?;
     let intermediate = m.integer("feed_forward_length")?;
     let heads = m.integer("attention.head_count")?;
-    let kv_heads = m.integer("attention.head_count_kv")?;
+    let kv_heads = m.optional_integer("attention.head_count_kv")?.unwrap_or(heads);
     // As llama.cpp reads them, absent head widths are the embedding width per head and an absent
     // rotary dimension is the whole head.
     if !hidden.is_multiple_of(heads) {
@@ -339,7 +264,6 @@ pub fn inspect_components(
         .unwrap_or(hidden / heads);
     let epsilon = m.positive_number("attention.layer_norm_rms_epsilon")?;
     let base = m.positive_number("rope.freq_base")?;
-    let vocabulary = m.integer("vocab_size")?;
     if m.optional_integer("attention.value_length")?.unwrap_or(width) != width {
         return Err(Error::Geometry(
             "value head width differs from key head width".into(),
@@ -352,13 +276,6 @@ pub fn inspect_components(
             "rotary must cover the whole even head width".into(),
         ));
     }
-    // Each block binds distinct stored weights; reject impossible counts
-    // before allocating from untrusted metadata.
-    if block_count > directory.tensors.len() as u64 {
-        return Err(Error::Geometry(
-            "block count exceeds the stored weight roles".into(),
-        ));
-    }
     let query_rows = product(&[heads, width])?;
     let key_rows = product(&[kv_heads, width])?;
     let rms = |weight: WeightDescriptor| RmsNorm { weight, epsilon };
@@ -367,7 +284,11 @@ pub fn inspect_components(
     // GGUF stores the query and key rows of each head in adjacent pairs.
     let half_split = rotary::half_split_rows(width, width);
 
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
+    if !tensors.contains("output.weight") {
+        return Err(Error::Unadmitted(vec![Feature::TiedOutput]));
+    }
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     let output_norm = tensors.bind("output_norm.weight", &[hidden])?;
     let output = tensors.bind("output.weight", &[vocabulary, hidden])?;
@@ -386,6 +307,7 @@ pub fn inspect_components(
                 kv_heads,
                 width,
                 query: QueryProjection::Full(query),
+                query_keys: QueryKeys::Direct,
                 gate: AttentionGate::None,
                 query_norm: HeadNorm::None,
                 history: vec![HistorySource::visible(HistoryRows::Own(
@@ -394,6 +316,8 @@ pub fn inspect_components(
                         value: ValueSource::Projected(
                             weight("attn_v.weight", &[key_rows, hidden])?,
                         ),
+                        key_conv: None,
+                        value_conv: None,
                         key_norm: HeadNorm::None,
                         value_norm: ValueNorm::None,
                         domain: TokenDomain::Token,
@@ -401,9 +325,11 @@ pub fn inspect_components(
                     }),
                 ))],
                 rotary: rotary.clone(),
+                relative_bias: None,
+                log_scale: None,
                 scale: 1.0 / (width as f64).sqrt(),
                 media_rows: MediaRowAttention::Causal,
-                sinks: None,
+                sinks: AttentionSinks::None,
                 output: OutputProjection::Full(weight(
                     "attn_output.weight",
                     &[hidden, query_rows],
@@ -424,17 +350,21 @@ pub fn inspect_components(
                     Sublayer {
                         input: InputNorm::Rms(rms(attention_norm)),
                         op: Operator::Attention(Box::new(attention)),
+                        post_conv: None,
                         output: OutputForm::Residual,
                     },
                     Sublayer {
                         input: InputNorm::Rms(rms(weight("ffn_norm.weight", &[hidden])?)),
                         op: Operator::DenseFfn(Box::new(feed_forward)),
+                        post_conv: None,
                         output: OutputForm::Residual,
                     },
                 ],
+                transition: None,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    m.finish()?;
     tensors.finish()?;
 
     let definition = ModelDefinition {
@@ -460,6 +390,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(rms(output_norm)),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head: None,

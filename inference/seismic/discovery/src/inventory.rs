@@ -2,22 +2,24 @@
 //! on request, and its status samples.
 
 use crate::gather::{self, DiscoveryError, Gathered, Natives};
-use crate::host::{self, HostSampler, HostStatus, ObservationError};
 use crate::status::{self, Sample};
-use seismic_topology::{DeviceTopology, ExecutorId, Identity, Revision};
+use seismic_native_target::ArtifactStore;
+use seismic_topology::{DeviceTopology, ExecutorId, Identity, MemoryLimits, Revision};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The machine as discovery last found it: the current topology revision,
-/// the native handles its status samples read, and the host's samples
-/// ([`HostSampler`]). Shared by everything in the process that reads the
-/// machine.
+/// and the native handles its status samples read. Shared by everything in
+/// the process that reads the machine.
 pub struct Inventory {
     /// The paths the inventory serves, whose volumes each revision holds.
     paths: Vec<PathBuf>,
-    state: Mutex<State>,
-    /// Started by the first host reading, stopped with the inventory.
-    sampler: Mutex<Option<HostSampler>>,
+    /// The program store discovery's probe answers are kept in.
+    store: Arc<dyn ArtifactStore>,
+    state: Mutex<Arc<State>>,
+    /// Configured RAM/VRAM limits overlaid onto status samples without mutating
+    /// physical [`DeviceTopology`] capacities or [`Revision`].
+    memory_limits: Arc<MemoryLimits>,
 }
 
 struct State {
@@ -29,24 +31,71 @@ impl Inventory {
     /// The machine as its backends and OS report it, with the volumes of
     /// `paths` (the model store, the kernel cache): what the backend crates
     /// report of each device, the OS's memory, CPU, adapter and filesystem
-    /// interfaces, and nothing timed.
-    pub fn discover(paths: &[PathBuf]) -> Result<Self, DiscoveryError> {
-        seismic_lang::registry::test_device_reached("discovers devices");
-        Ok(Self::from_gathered(paths.to_vec(), gather::gather(paths)?))
+    /// interfaces, and nothing timed. What a backend probes to report a
+    /// device (Metal's capability probes) is read from and kept in `store`,
+    /// the process's program store.
+    pub fn discover(paths: &[PathBuf], store: Arc<dyn ArtifactStore>) -> Result<Self, DiscoveryError> {
+        Self::discover_with_limits(paths, store, MemoryLimits::default())
     }
 
-    pub(crate) fn from_gathered(paths: Vec<PathBuf>, gathered: Gathered) -> Self {
+    /// [`Self::discover`] with configured [`MemoryLimits`] overlaid onto all
+    /// samples without altering physical [`DeviceTopology`] capacities.
+    pub fn discover_with_limits(
+        paths: &[PathBuf],
+        store: Arc<dyn ArtifactStore>,
+        limits: MemoryLimits,
+    ) -> Result<Self, DiscoveryError> {
+        seismic_lang::registry::test_device_reached("discovers devices");
+        let gathered = gather::gather(paths, &*store)?;
+        Ok(Self::from_gathered_with_limits(paths.to_vec(), store, gathered, limits))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_gathered(
+        paths: Vec<PathBuf>,
+        store: Arc<dyn ArtifactStore>,
+        gathered: Gathered,
+    ) -> Self {
+        Self::from_gathered_with_limits(paths, store, gathered, MemoryLimits::default())
+    }
+
+    pub(crate) fn from_gathered_with_limits(
+        paths: Vec<PathBuf>,
+        store: Arc<dyn ArtifactStore>,
+        gathered: Gathered,
+        limits: MemoryLimits,
+    ) -> Self {
         Self {
             paths,
-            state: Mutex::new(State {
+            store,
+            state: Mutex::new(Arc::new(State {
                 topology: Arc::new(seismic_topology::build(Revision::next(), &gathered.reports)),
                 natives: gathered.natives,
-            }),
-            sampler: Mutex::new(None),
+            })),
+            memory_limits: Arc::new(limits.normalized()),
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    /// Return a new [`Inventory`] sharing the exact same physical
+    /// [`DeviceTopology`], [`Revision`], and native handles, with `limits`
+    /// overlaid. Preserving [`Revision`] guarantees zero kernel re-measurement
+    /// when limits change and clean rollback if a runtime swap fails.
+    pub fn with_limits(&self, limits: MemoryLimits) -> Self {
+        let snapshot = self.state().clone();
+        Self {
+            paths: self.paths.clone(),
+            store: Arc::clone(&self.store),
+            state: Mutex::new(snapshot),
+            memory_limits: Arc::new(limits.normalized()),
+        }
+    }
+
+    /// Configured memory limits active on this inventory.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        &self.memory_limits
+    }
+
+    fn state(&self) -> MutexGuard<'_, Arc<State>> {
         self.state.lock().expect("inventory lock poisoned")
     }
 
@@ -59,41 +108,30 @@ impl Inventory {
     /// identifiers; one that reads differently is a new revision, whose
     /// identifiers are all its own.
     pub fn refresh(&self) -> Result<Arc<DeviceTopology>, DiscoveryError> {
-        let gathered = gather::gather(&self.paths)?;
+        let gathered = gather::gather(&self.paths, &*self.store)?;
         Ok(self.advance(gathered))
     }
 
     pub(crate) fn advance(&self, gathered: Gathered) -> Arc<DeviceTopology> {
         let mut state = self.state();
-        state.natives = gathered.natives;
         let unchanged = seismic_topology::build(state.topology.revision(), &gathered.reports);
-        if unchanged != *state.topology {
-            state.topology = Arc::new(seismic_topology::build(Revision::next(), &gathered.reports));
-        }
-        state.topology.clone()
+        let topology = if unchanged != *state.topology {
+            Arc::new(seismic_topology::build(Revision::next(), &gathered.reports))
+        } else {
+            state.topology.clone()
+        };
+        *state = Arc::new(State {
+            topology: topology.clone(),
+            natives: gathered.natives,
+        });
+        topology
     }
 
-    /// One reading of host RAM alone, taken now: the OS's availability
-    /// within this process's limits, with the displacement windows this
-    /// inventory's sampler has formed. A [`Sample`] reads host RAM the same
-    /// way, so its headroom ([`crate::Status::headroom`]) and this agree.
-    pub fn host_status(&self) -> Result<HostStatus, ObservationError> {
-        let mut sampler = self
-            .sampler
-            .lock()
-            .expect("inventory sampler lock poisoned");
-        if sampler.is_none() {
-            *sampler = Some(HostSampler::start()?);
-        }
-        host::status(sampler.as_ref().expect("started above"))
-    }
-
-    /// One reading of the status of `topology`'s stores and of the grants
-    /// of `executors`, host RAM read now: what a claim and every
-    /// observation between claims is judged against.
+    /// One reading of host RAM ([`crate::HostSample`]), of `topology`'s
+    /// volumes and of the grants of `executors`, taken now.
     pub fn sample(&self, topology: &DeviceTopology, executors: &[ExecutorId]) -> Sample {
-        let host_ram = self.host_status();
-        status::sample(topology, executors, &self.state().natives, host_ram)
+        let snapshot = self.state().clone();
+        status::sample(topology, executors, &snapshot.natives, &self.memory_limits)
     }
 
     /// The persistent identity of an executor of the current revision, what

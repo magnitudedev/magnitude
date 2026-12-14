@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use magnitude_service_contracts::{ContentId, ContentIdentity, InventoryEntryId, ModelComponent};
 use sha2::{Digest, Sha256};
 
-/// Canonicalize the deepest existing ancestor and append the rest, so a location has the same
-/// identity before and after it is created (for example, a snapshot that is published only
-/// after its entry id is assigned).
-fn stable_location(location: &Path) -> PathBuf {
-    let mut existing = location;
+/// The one resolved form of a path, which the crate identifies and compares paths in: its deepest
+/// existing ancestor canonicalized (verbatim on Windows, `\\?\C:\…`, as every canonical path
+/// there), with the rest appended. A location so has the same form before and after it is created
+/// (a snapshot published only after its entry id is assigned, a configured location not made
+/// yet), and as watch events name it.
+pub(crate) fn stable_path(path: &Path) -> PathBuf {
+    let mut existing = path;
     let mut missing = Vec::new();
     loop {
         if let Ok(canonical) = existing.canonicalize() {
@@ -21,7 +23,7 @@ fn stable_location(location: &Path) -> PathBuf {
                 missing.push(name);
                 existing = parent;
             }
-            _ => return location.to_path_buf(),
+            _ => return path.to_path_buf(),
         }
     }
 }
@@ -31,7 +33,7 @@ pub fn inventory_entry_id(
     source_location: &Path,
     content_id: &ContentId,
 ) -> InventoryEntryId {
-    let canonical = stable_location(source_location);
+    let canonical = stable_path(source_location);
     let mut digest = Sha256::new();
     digest.update(b"magnitude-model-id-v1\0");
     digest.update(source_kind.as_bytes());
@@ -42,13 +44,28 @@ pub fn inventory_entry_id(
     InventoryEntryId(format!("mdl_{:x}", digest.finalize()))
 }
 
+/// Normalizes a relative path into canonical POSIX `/`-joined UTF-8 form so Windows and Unix
+/// produce identical component paths and content identities.
+pub(crate) fn normalize_relative_posix(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            std::path::Component::CurDir => None,
+            other => Some(other.as_os_str().to_string_lossy().replace('\\', "/")),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub fn content_id(components: &[ModelComponent]) -> ContentId {
-    let mut ordered = components.iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| left.path.cmp(&right.path));
+    let mut ordered = components
+        .iter()
+        .map(|component| (normalize_relative_posix(&component.path), component))
+        .collect::<Vec<_>>();
+    ordered.sort_by(|(left, _), (right, _)| left.cmp(right));
     let mut digest = Sha256::new();
     digest.update(b"magnitude-content-id-v1\0");
-    for component in ordered {
-        digest.update(component.path.to_string_lossy().as_bytes());
+    for (normalized_path, component) in ordered {
+        digest.update(normalized_path.as_bytes());
         digest.update(b"\0");
         digest.update(format!("{:?}", component.role).as_bytes());
         digest.update(b"\0");
@@ -117,6 +134,14 @@ mod tests {
             content_id(&[a, b]),
             content_id(&[component("a.gguf", "different")])
         );
+    }
+
+    #[test]
+    fn content_identity_normalizes_windows_and_posix_separators() {
+        let posix = component("q4/model.gguf", "a");
+        let windows = component(r"q4\model.gguf", "a");
+        assert_eq!(normalize_relative_posix(&windows.path), "q4/model.gguf");
+        assert_eq!(content_id(&[posix]), content_id(&[windows]));
     }
 
     #[test]

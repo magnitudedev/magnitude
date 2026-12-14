@@ -8,7 +8,7 @@ export const ImageMediaType = Schema.Literal(
 )
 export type ImageMediaType = Schema.Schema.Type<typeof ImageMediaType>
 
-export const MAX_IMAGE_FILE_UPLOAD_BYTES = 10 * 1024 * 1024
+export const MAX_IMAGE_FILE_UPLOAD_BYTES = 8 * 1024 * 1024
 const MAX_IMAGE_FILE_UPLOAD_BASE64_LENGTH = Math.ceil(MAX_IMAGE_FILE_UPLOAD_BYTES / 3) * 4
 
 export const RawClipboardImageAttachment = Schema.Struct({
@@ -49,9 +49,23 @@ export const RawTextFileUpload = Schema.Struct({
 })
 export type RawTextFileUpload = Schema.Schema.Type<typeof RawTextFileUpload>
 
+export const MAX_FILE_UPLOAD_BYTES = 25 * 1024 * 1024
+
+/** A non-image binary document upload (such as a PDF). */
+export const RawFileUpload = Schema.Struct({
+  type: Schema.Literal("raw_file"),
+  data: Schema.String.pipe(
+    Schema.maxLength(Math.ceil(MAX_FILE_UPLOAD_BYTES / 3) * 4),
+  ),
+  filename: Schema.String,
+  mediaType: Schema.String,
+})
+export type RawFileUpload = Schema.Schema.Type<typeof RawFileUpload>
+
 export const RawMessageUpload = Schema.Union(
   RawImageAttachment,
   RawTextFileUpload,
+  RawFileUpload,
 )
 export type RawMessageUpload = Schema.Schema.Type<typeof RawMessageUpload>
 

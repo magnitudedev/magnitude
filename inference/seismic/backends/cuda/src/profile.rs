@@ -1,19 +1,16 @@
-//! CUDA opened-device acquisition. Device-wide legality and numerical facts
+//! CUDA opened-device acquisition. Device-wide legality and numerical specs
 //! form `DeviceDescription<Cuda>`; fixed service probes on the production
 //! context/stream form its separately identity-bound `ExecutionProfile`.
 //! Concrete function resources are reflected only during native reconciliation.
 //!
-//! Facts are exact device/driver reports except where a field's
+//! Specs are exact device/driver reports except where a field's
 //! documentation names it a backend rule.
 
 use crate::capability;
-use crate::driver::{
-    compile_image, load_module, module_function, Allocation, Context, Driver, DriverError, Event,
-    Stream,
-};
+use crate::driver::{Allocation, Context, Driver, DriverError, Event, Stream};
 use crate::nvrtc;
 use crate::{
-    Cuda, SERVICE_ATOMIC, SERVICE_BARRIER, SERVICE_GLOBAL_READ, SERVICE_GLOBAL_WRITE,
+    Cuda, CudaPtxPrograms, SERVICE_ATOMIC, SERVICE_BARRIER, SERVICE_GLOBAL_READ, SERVICE_GLOBAL_WRITE,
     SERVICE_INSTRUCTION, SERVICE_MATRIX, SERVICE_REPACK, SERVICE_SHARED_READ, SERVICE_SHARED_WRITE,
     SERVICE_SUBGROUP,
 };
@@ -22,7 +19,7 @@ use seismic_compiler::target::{
     assemble_device_description, DiscoveredTarget, ExecutionProfileParts,
 };
 use seismic_estimator::{
-    CompositionQualificationCase, CompositionQualificationParts, DurationInterval, FactProvenance,
+    AnalyticalService, CoreService, CompositionQualificationCase, CompositionQualificationParts, DurationInterval, FactProvenance,
     MeasurementBatch, MeasurementSeries, ProfileAcquisitionMetrics, ResourceTopology,
     ServiceAccuracyClass, ServiceClassId, ServiceCorrelationId, ServiceCurve, ServiceCurveRegime,
     ServiceDefinition, ServiceQualificationDomain,
@@ -31,8 +28,8 @@ const SERVICE_SUBMISSION: ServiceClassId = ServiceClassId::new("core.submission"
 const SERVICE_COPY: ServiceClassId = ServiceClassId::new("core.copy");
 const SERVICE_FILL: ServiceClassId = ServiceClassId::new("core.fill");
 const SERVICE_SCALAR_READ: ServiceClassId = ServiceClassId::new("core.scalar-read");
-const SERVICE_SCALAR_MOVE: ServiceClassId = ServiceClassId::new("core.scalar-move");
-const SERVICE_DATA_CHECK: ServiceClassId = ServiceClassId::new("core.data-check");
+const SERVICE_ALLOCATION_INSTANCE: ServiceClassId = ServiceClassId::new("core.allocation-instance");
+const SERVICE_TENSOR_PUBLICATION: ServiceClassId = ServiceClassId::new("core.tensor-publication");
 use seismic_ir::kernel::Kernel;
 use seismic_ir::physical_target::{
     DataTypeSupport, KernelAbiAllocation, KernelAbiAllocationRole, KernelAbiFootprint,
@@ -116,6 +113,53 @@ impl KernelAbiModel<Cuda> for CudaKernelAbi {
 const KERNEL_PARAMETER_BYTES_LARGE: u64 = 32_764;
 const KERNEL_PARAMETER_BYTES_CLASSIC: u64 = 4_096;
 
+pub(crate) const fn kernel_parameter_bytes(driver_api: DriverApiVersion) -> u64 {
+    if driver_api.0 >= DriverApiVersion::LARGE_PARAMETERS_MINIMUM.0 {
+        KERNEL_PARAMETER_BYTES_LARGE
+    } else {
+        KERNEL_PARAMETER_BYTES_CLASSIC
+    }
+}
+
+/// Per-device CUDA launch limits queried once from driver attributes, shared
+/// by target discovery and direct launch validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceLaunchLimits {
+    pub(crate) max_grid: [u64; 3],
+    pub(crate) max_block: [u64; 3],
+    pub(crate) max_shared_bytes: u64,
+    pub(crate) max_param_bytes: u64,
+}
+
+impl DeviceLaunchLimits {
+    pub(crate) fn query(driver: &Driver, ordinal: c_int) -> Result<Self, TargetError> {
+        let unsigned = |key: i32| -> Result<u64, TargetError> {
+            let value = driver.attribute(key, ordinal).map_err(unavailable)?;
+            u32::try_from(value).map(u64::from).map_err(|_| {
+                TargetError::UnsupportedDevice(format!("device attribute {key} reports {value}"))
+            })
+        };
+        let version = driver.version().map_err(unavailable)?;
+        let driver_api = DriverApiVersion(u32::try_from(version).map_err(|_| {
+            TargetError::UnsupportedDriver(format!("driver API version {version}"))
+        })?);
+        Ok(Self {
+            max_grid: [
+                unsigned(attr::MAX_GRID_DIM_X)?,
+                unsigned(attr::MAX_GRID_DIM_Y)?,
+                unsigned(attr::MAX_GRID_DIM_Z)?,
+            ],
+            max_block: [
+                unsigned(attr::MAX_BLOCK_DIM_X)?,
+                unsigned(attr::MAX_BLOCK_DIM_Y)?,
+                unsigned(attr::MAX_BLOCK_DIM_Z)?,
+            ],
+            max_shared_bytes: unsigned(attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?,
+            max_param_bytes: kernel_parameter_bytes(driver_api),
+        })
+    }
+}
+
 /// Documented per-thread local memory limit of every supported compute
 /// capability (CUDA programming guide, compute capability 2.x and later).
 const LOCAL_BYTES_PER_THREAD: u64 = 512 * 1024;
@@ -149,6 +193,35 @@ impl ComputeCapability {
         major: 10,
         minor: 0,
     };
+
+    /// Unified-memory Blackwell (`sm_121`, e.g. NVIDIA GB10, RTX Spark N1X).
+    pub const SM121: Self = Self {
+        major: 12,
+        minor: 1,
+    };
+
+    /// Numeric SM spelling (`major * 10 + minor`, e.g. `110` for `11.0`).
+    pub const fn architecture(self) -> u32 {
+        self.major as u32 * 10 + self.minor as u32
+    }
+}
+
+/// Whether a CUDA device prefers direct stream-ordered launches over CUDA
+/// graph replay for large compute-heavy prefill runs, while keeping small
+/// decode/verify and short-prompt runs graphed.
+///
+/// On unified-memory Blackwell (`sm_121`, GB10), `cuGraphLaunch` replay of
+/// large prefill graphs serializes/throttles execution compared to direct
+/// stream launches (+42% slowdown measured on Inkling 2 Mini 4K prefill),
+/// whereas discrete Blackwell (`sm_120`, RTX 5090) and earlier GPUs keep
+/// prefill graphed.
+pub const fn prefers_direct_prefill(
+    compute_capability: ComputeCapability,
+    memory_is_host: bool,
+) -> bool {
+    compute_capability.major == ComputeCapability::SM121.major
+        && compute_capability.minor == ComputeCapability::SM121.minor
+        && memory_is_host
 }
 
 impl fmt::Display for ComputeCapability {
@@ -164,8 +237,8 @@ pub struct DriverApiVersion(pub u32);
 impl DriverApiVersion {
     /// The oldest driver guaranteed to load the bundled NVRTC's CUBIN: the
     /// first driver of the bundled CUDA major (minor-version compatibility;
-    /// R525 for CUDA 12). It also covers the PTX 7.1 of generated kernels
-    /// (CUDA 11.1).
+    /// R525 for CUDA 12 on Linux and Windows x64, R580 for CUDA 13 on Windows
+    /// ARM64). It also covers the PTX 7.1 of generated kernels (CUDA 11.1).
     pub const MINIMUM: Self = Self(nvrtc::BUNDLED_MAJOR * 1000);
     /// The 32 KiB kernel parameter space arrived with CUDA 12.1.
     pub const LARGE_PARAMETERS_MINIMUM: Self = Self(12_010);
@@ -181,19 +254,89 @@ impl DriverApiVersion {
     }
 }
 
-/// What the backend's kernels require of a device: the `sm_80` emission
-/// floor and the driver floor.
+/// What the backend's kernels require of a device:
+/// 1. the `sm_80` emission floor,
+/// 2. the CUDA driver floor for direct CUBINs (`DriverApiVersion::MINIMUM`),
+/// 3. an installed NVRTC toolchain able to target the device's architecture
+///    (either directly to CUBIN or via forward-compatible baseline PTX),
+/// 4. when using forward-compatible PTX, a driver at least as new as NVRTC's
+///    own release so the driver JIT accepts the emitted PTX ISA, and
+/// 5. driver support for the CUDA graph lifecycle required by execution and
+///    graph-memory measurement (rejecting incomplete CUDA shims such as ZLUDA
+///    that stub `cuGraphAddKernelNode` / `cuGraphCreate` with
+///    `CUDA_ERROR_NOT_SUPPORTED` 801).
+///
+/// Checking NVRTC readiness and CUDA graph support here ensures discovery
+/// rejects an unusable CUDA device with a typed reason so automatic selection
+/// can fall back cleanly to Vulkan instead of admitting CUDA and failing
+/// during model load.
 fn admit_device(
+    ordinal: u32,
     name: &str,
     compute_capability: ComputeCapability,
     driver_api: DriverApiVersion,
+) -> Result<(), TargetError> {
+    let architecture = compute_capability.architecture();
+    admit_device_with(
+        name,
+        compute_capability,
+        driver_api,
+        || nvrtc::formation(architecture),
+        || crate::graph_cost::probe_graph_support(ordinal),
+    )
+}
+
+fn admit_device_with(
+    name: &str,
+    compute_capability: ComputeCapability,
+    driver_api: DriverApiVersion,
+    formation: impl FnOnce() -> Result<nvrtc::Formation, nvrtc::NvrtcError>,
+    graph_support: impl FnOnce() -> Result<(), crate::graph_cost::GraphSupportError>,
 ) -> Result<(), TargetError> {
     if compute_capability < ComputeCapability::SM80 {
         return Err(TargetError::UnsupportedDevice(format!(
             "{name}: compute capability {compute_capability} is below the sm_80 emission floor"
         )));
     }
-    admit_driver(driver_api)
+    admit_driver(driver_api)?;
+    let formation = formation().map_err(|error| match error {
+        nvrtc::NvrtcError::Unavailable(reason) => {
+            TargetError::DeviceUnavailable(format!("NVRTC is unavailable: {reason}"))
+        }
+        nvrtc::NvrtcError::UnsupportedArchitecture { .. } => {
+            TargetError::UnsupportedDevice(format!("{name}: {error}"))
+        }
+        other => TargetError::DeviceUnavailable(other.to_string()),
+    })?;
+    let required_driver = formation.minimum_driver_api();
+    if driver_api < required_driver {
+        return Err(TargetError::UnsupportedDriver(format!(
+            "{name}: driver API {driver_api} is below {required_driver}: \
+             forward-compatible PTX from NVRTC {}.{} for sm_{} requires a CUDA {required_driver} driver",
+            formation.release.0,
+            formation.release.1,
+            compute_capability.architecture(),
+        )));
+    }
+    graph_support().map_err(|error| match error {
+        crate::graph_cost::GraphSupportError::MissingSymbol(symbol) => {
+            TargetError::UnsupportedDriver(format!(
+                "{name}: CUDA driver lacks required graph entry point `{symbol}`"
+            ))
+        }
+        crate::graph_cost::GraphSupportError::Unsupported(driver_error) => {
+            TargetError::UnsupportedDriver(format!(
+                "{name}: CUDA driver does not support required CUDA graph operations ({driver_error})"
+            ))
+        }
+        crate::graph_cost::GraphSupportError::ProbeFailed(detail) => {
+            TargetError::UnsupportedDriver(format!(
+                "{name}: CUDA graph support probe failed: {detail}"
+            ))
+        }
+        crate::graph_cost::GraphSupportError::Busy(detail) => TargetError::DeviceBusy(detail),
+    })?;
+    Ok(())
 }
 
 /// The driver floor of the backend: below it, the bundled NVRTC's CUBIN is
@@ -278,7 +421,7 @@ impl PtxTarget {
 }
 
 /// Native tensor-memory availability of the exact opened target. The
-/// dimensions and allocation unit are architectural facts of the
+/// dimensions and allocation unit are architectural properties of the
 /// `sm_100f` family, not byte-storage estimates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TensorMemory {
@@ -293,7 +436,7 @@ pub enum TensorMemory {
 
 /// Everything CUDA knows about one opened device before planning.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CudaFacts {
+pub struct CudaDeviceInfo {
     /// Driver device ordinal; the primary context of this ordinal is what
     /// native compilation and execution retain.
     pub device_ordinal: u32,
@@ -304,7 +447,7 @@ pub struct CudaFacts {
     /// The device's properties (`seismic_lang::device::cuda`): its
     /// multiprocessors, warp, block, register and shared-memory limits, L2
     /// and cooperative launch. No reliable pre-JIT register pressure model
-    /// exists for PTX, so its register limits are facts, not constraints.
+    /// exists for PTX, so its register limits are reported specs, not constraints.
     pub properties: Properties,
     /// Fixed physical-register ceiling emitted on every entry.
     pub codegen_registers_per_thread: u32,
@@ -324,8 +467,13 @@ struct Attributes {
     max_threads_per_block: u64,
     max_threads_per_multiprocessor: u64,
     max_shared_memory_per_block_optin: u64,
+    max_shared_memory_per_multiprocessor: u64,
+    max_grid_dim_x: u64,
+    max_grid_dim_y: u64,
+    max_grid_dim_z: u64,
     l2_cache_size: u64,
     cooperative_launch: bool,
+    fp4_mma: bool,
     max_registers_per_block: u64,
 }
 
@@ -345,11 +493,26 @@ impl seismic_lang::device::cuda::Queries for Attributes {
     fn max_shared_memory_per_block_optin(&self) -> Option<u64> {
         Some(self.max_shared_memory_per_block_optin)
     }
+    fn max_shared_memory_per_multiprocessor(&self) -> Option<u64> {
+        Some(self.max_shared_memory_per_multiprocessor)
+    }
+    fn max_grid_dim_x(&self) -> Option<u64> {
+        Some(self.max_grid_dim_x)
+    }
+    fn max_grid_dim_y(&self) -> Option<u64> {
+        Some(self.max_grid_dim_y)
+    }
+    fn max_grid_dim_z(&self) -> Option<u64> {
+        Some(self.max_grid_dim_z)
+    }
     fn l2_cache_size(&self) -> Option<u64> {
         Some(self.l2_cache_size)
     }
     fn cooperative_launch(&self) -> Option<bool> {
         Some(self.cooperative_launch)
+    }
+    fn fp4_mma(&self) -> Option<bool> {
+        Some(self.fp4_mma)
     }
     fn max_registers_per_thread(&self) -> Option<u64> {
         Some(MAX_REGISTERS_PER_THREAD)
@@ -378,6 +541,7 @@ mod attr {
     pub const MAX_THREADS_PER_MULTIPROCESSOR: i32 = 39;
     pub const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
     pub const COMPUTE_CAPABILITY_MINOR: i32 = 76;
+    pub const MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: i32 = 81;
     pub const MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97;
     pub const COOPERATIVE_LAUNCH: i32 = 99;
     pub const INTEGRATED: i32 = 18;
@@ -387,7 +551,10 @@ mod attr {
 }
 
 fn unavailable(error: DriverError) -> TargetError {
-    TargetError::DeviceUnavailable(error.to_string())
+    match error.is_busy() {
+        true => TargetError::DeviceBusy(error.to_string()),
+        false => TargetError::DeviceUnavailable(error.to_string()),
+    }
 }
 
 /// The single-allocation limit of a CUDA device: one `cuMemAlloc` can at
@@ -410,6 +577,9 @@ pub struct DeviceDescriptor {
     pub name: String,
     /// `cuDeviceTotalMem`: memory of the exposed device or partition.
     pub total_memory_bytes: u64,
+    /// `cuMemGetAllocationGranularity` (recommended) of its device memory:
+    /// what one allocation's size is rounded up to.
+    pub allocation_granularity: u64,
     /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: the device shares host memory.
     pub integrated: bool,
     /// `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`: zero for a device without one.
@@ -429,13 +599,21 @@ pub struct DeviceDescriptor {
     /// `CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID`, `_PCI_BUS_ID`, `_PCI_DEVICE_ID`:
     /// where the device sits on its bus (domain, bus, device).
     pub pci: [u32; 3],
+    /// The device's hardware properties (`seismic_lang::device::cuda`),
+    /// read from CUDA device attributes without creating a context.
+    pub properties: Properties,
 }
 
 impl DeviceDescriptor {
     /// Whether the backend's kernels can run on the device: the reason when
     /// they cannot.
     pub fn admission(&self) -> Result<(), TargetError> {
-        admit_device(&self.name, self.compute_capability, self.driver_api)
+        admit_device(
+            self.ordinal,
+            &self.name,
+            self.compute_capability,
+            self.driver_api,
+        )
     }
 
     /// Whether the device's memory is the host's: an integrated device's,
@@ -443,27 +621,12 @@ impl DeviceDescriptor {
     pub fn memory_is_host(&self) -> bool {
         self.integrated || self.numa_node
     }
-}
 
-/// Whether device `ordinal` can read and write device `peer`'s memory
-/// directly (`cuDeviceCanAccessPeer`), without a context.
-pub fn can_access_peer(ordinal: u32, peer: u32) -> Result<bool, TargetError> {
-    let driver = Driver::load().map_err(TargetError::DeviceUnavailable)?;
-    let device = |ordinal: u32| {
-        c_int::try_from(ordinal).map_err(|_| {
-            TargetError::DeviceUnavailable(format!("ordinal {ordinal} exceeds the driver ABI"))
-        })
-    };
-    let mut access = 0;
-    unsafe {
-        driver
-            .check(
-                (driver.device_can_access_peer)(&mut access, device(ordinal)?, device(peer)?),
-                "peer access",
-            )
-            .map_err(unavailable)?;
+    /// Whether this device prefers direct stream launches over CUDA graph
+    /// replay for large prefill runs ([`prefers_direct_prefill`]).
+    pub fn prefers_direct_prefill(&self) -> bool {
+        prefers_direct_prefill(self.compute_capability, self.memory_is_host())
     }
-    Ok(access != 0)
 }
 
 fn read_compute_capability(
@@ -496,9 +659,21 @@ pub fn device_count() -> Result<u32, TargetError> {
         .map_err(|_| TargetError::DeviceUnavailable(format!("driver reports {count} devices")))
 }
 
+/// Decode a fixed-size C buffer filled by `cuDeviceGetName`, forcing a
+/// trailing NUL byte before calling `CStr::from_ptr`.
+fn decode_device_name(buffer: &mut [std::ffi::c_char]) -> String {
+    let Some(last) = buffer.last_mut() else {
+        return String::new();
+    };
+    *last = 0;
+    unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
     let driver = Driver::load().map_err(TargetError::DeviceUnavailable)?;
-    let device = c_int::try_from(ordinal).map_err(|_| {
+    let ordinal_c = c_int::try_from(ordinal).map_err(|_| {
         TargetError::DeviceUnavailable(format!("ordinal {ordinal} exceeds the driver ABI"))
     })?;
     let device_uuid_v2 = driver.device_uuid_v2.ok_or_else(|| {
@@ -514,57 +689,94 @@ pub fn describe(ordinal: u32) -> Result<DeviceDescriptor, TargetError> {
     let mut version = 0;
     unsafe {
         driver
-            .check((driver.device_get)(&mut handle, device), "device selection")
+            .check((driver.device_get)(&mut handle, ordinal_c), "device selection")
             .map_err(unavailable)?;
         driver
             .check((driver.driver_version)(&mut version), "driver version")
             .map_err(unavailable)?;
         driver
             .check(
-                (driver.device_name)(name.as_mut_ptr(), name.len() as c_int, device),
+                (driver.device_name)(name.as_mut_ptr(), name.len() as c_int, handle),
                 "device name",
             )
             .map_err(unavailable)?;
         driver
             .check(
-                (driver.device_total_memory)(&mut memory, device),
+                (driver.device_total_memory)(&mut memory, handle),
                 "total device memory",
             )
             .map_err(unavailable)?;
         driver
-            .check(device_uuid_v2(&mut uuid, device), "device UUID")
+            .check(device_uuid_v2(&mut uuid, handle), "device UUID")
             .map_err(unavailable)?;
     }
     let integrated = driver
-        .attribute(attr::INTEGRATED, device)
+        .attribute(attr::INTEGRATED, handle)
         .map_err(unavailable)?
         != 0;
     let pci = |key: c_int| {
-        let value = driver.attribute(key, device).map_err(unavailable)?;
+        let value = driver.attribute(key, handle).map_err(unavailable)?;
         u32::try_from(value).map_err(|_| TargetError::DeviceUnavailable(format!("PCI attribute {key} of {value}")))
     };
     Ok(DeviceDescriptor {
         ordinal,
         uuid,
-        name: unsafe { CStr::from_ptr(name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned(),
+        name: decode_device_name(&mut name),
         total_memory_bytes: memory as u64,
+        allocation_granularity: crate::driver::device_granularity(&driver, handle).map_err(unavailable)?,
         integrated,
         l2_cache_bytes: u64::try_from(
             driver
-                .attribute(attr::L2_CACHE_SIZE, device)
+                .attribute(attr::L2_CACHE_SIZE, handle)
                 .map_err(unavailable)?,
         )
         .map_err(|_| TargetError::DeviceUnavailable("negative L2 cache size".into()))?,
         driver_api: DriverApiVersion(u32::try_from(version).map_err(|_| {
             TargetError::UnsupportedDriver(format!("driver API version {version}"))
         })?),
-        compute_capability: read_compute_capability(&driver, device)?,
-        numa_node: numa_node(&driver, device)?,
-        luid: luid(&driver, device)?,
+        compute_capability: read_compute_capability(&driver, handle)?,
+        numa_node: numa_node(&driver, handle)?,
+        luid: luid(&driver, handle)?,
         pci: [pci(attr::PCI_DOMAIN_ID)?, pci(attr::PCI_BUS_ID)?, pci(attr::PCI_DEVICE_ID)?],
+        properties: read_properties(&driver, handle)?,
     })
+}
+
+fn read_properties(driver: &Driver, handle: c_int) -> Result<Properties, TargetError> {
+    let compute_capability = read_compute_capability(driver, handle)?;
+    let unsigned = |key: c_int| -> Result<u32, TargetError> {
+        let value = driver.attribute(key, handle).map_err(unavailable)?;
+        u32::try_from(value).map_err(|_| {
+            TargetError::UnsupportedDevice(format!("device attribute {key} reports {value}"))
+        })
+    };
+    Ok(seismic_lang::device::cuda::describe(
+        &Attributes {
+            multiprocessor_count: u64::from(unsigned(attr::MULTIPROCESSOR_COUNT)?),
+            warp_size: u64::from(unsigned(attr::WARP_SIZE)?),
+            max_threads_per_block: u64::from(unsigned(attr::MAX_THREADS_PER_BLOCK)?),
+            max_threads_per_multiprocessor: u64::from(unsigned(
+                attr::MAX_THREADS_PER_MULTIPROCESSOR,
+            )?),
+            max_shared_memory_per_block_optin: u64::from(unsigned(
+                attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+            )?),
+            max_shared_memory_per_multiprocessor: u64::from(unsigned(
+                attr::MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
+            )?),
+            max_grid_dim_x: u64::from(unsigned(attr::MAX_GRID_DIM_X)?),
+            max_grid_dim_y: u64::from(unsigned(attr::MAX_GRID_DIM_Y)?),
+            max_grid_dim_z: u64::from(unsigned(attr::MAX_GRID_DIM_Z)?),
+            l2_cache_size: u64::from(unsigned(attr::L2_CACHE_SIZE)?),
+            cooperative_launch: unsigned(attr::COOPERATIVE_LAUNCH)? == 1,
+            fp4_mma: compute_capability.major == 12
+                && nvrtc::formation(compute_capability.architecture())
+                    .is_ok_and(|formation| formation.supports_fp4_mma()),
+            max_registers_per_block: u64::from(unsigned(attr::MAX_REGISTERS_PER_BLOCK)?),
+        },
+        &Default::default(),
+    )
+    .expect("every CUDA property's source is an attribute the driver reports"))
 }
 
 /// `CUDA_ERROR_INVALID_VALUE`.
@@ -579,11 +791,17 @@ const NOT_SUPPORTED: i32 = 801;
 fn numa_node(driver: &Driver, device: c_int) -> Result<bool, TargetError> {
     /// `CU_DEVICE_NUMA_CONFIG_NUMA_NODE`.
     const NUMA_NODE: i32 = 1;
-    match driver.attribute(attr::NUMA_CONFIG, device) {
-        Ok(config) => Ok(config == NUMA_NODE),
-        Err(error) if error.code == INVALID_VALUE => Ok(false),
-        Err(error) => Err(unavailable(error)),
-    }
+    let config = match driver.attribute(attr::NUMA_CONFIG, device) {
+        Ok(config) => Some(config == NUMA_NODE),
+        Err(error) if error.code == INVALID_VALUE => None,
+        Err(error) => return Err(unavailable(error)),
+    };
+    Ok(seismic_topology::resolve(
+        &[("CU_DEVICE_ATTRIBUTE_NUMA_CONFIG", &|| config)],
+        "default",
+        || false,
+    )
+    .0)
 }
 
 /// `cuDeviceGetLuid`, which only a driver under WDDM supports: elsewhere the
@@ -607,17 +825,17 @@ fn luid(driver: &Driver, device: c_int) -> Result<Option<[u8; 8]>, TargetError> 
 /// Gathers the complete profile parts of one device ordinal.
 pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetError> {
     let driver = Driver::load().map_err(TargetError::DeviceUnavailable)?;
-    let device = c_int::try_from(ordinal).map_err(|_| {
+    let ordinal_c = c_int::try_from(ordinal).map_err(|_| {
         TargetError::DeviceUnavailable(format!("ordinal {ordinal} exceeds the driver ABI"))
     })?;
+    let mut handle = 0;
     unsafe {
-        let mut handle = 0;
         driver
-            .check((driver.device_get)(&mut handle, device), "device selection")
+            .check((driver.device_get)(&mut handle, ordinal_c), "device selection")
             .map_err(unavailable)?;
     }
     let unsigned = |key: i32| -> Result<u32, TargetError> {
-        let value = driver.attribute(key, device).map_err(unavailable)?;
+        let value = driver.attribute(key, handle).map_err(unavailable)?;
         u32::try_from(value).map_err(|_| {
             TargetError::UnsupportedDevice(format!("device attribute {key} reports {value}"))
         })
@@ -628,7 +846,7 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
     unsafe {
         driver
             .check(
-                (driver.device_name)(name.as_mut_ptr(), name.len() as c_int, device),
+                (driver.device_name)(name.as_mut_ptr(), name.len() as c_int, handle),
                 "device name",
             )
             .map_err(unavailable)?;
@@ -637,20 +855,18 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
             .map_err(unavailable)?;
         driver
             .check(
-                (driver.device_total_memory)(&mut memory, device),
+                (driver.device_total_memory)(&mut memory, handle),
                 "total device memory",
             )
             .map_err(unavailable)?;
     }
-    let hardware = unsafe { CStr::from_ptr(name.as_ptr()) }
-        .to_string_lossy()
-        .into_owned();
-    let compute_capability = read_compute_capability(&driver, device)?;
+    let hardware = decode_device_name(&mut name);
+    let compute_capability = read_compute_capability(&driver, handle)?;
     let driver_api =
         DriverApiVersion(u32::try_from(version).map_err(|_| {
             TargetError::UnsupportedDriver(format!("driver API version {version}"))
         })?);
-    admit_device(&hardware, compute_capability, driver_api)?;
+    admit_device(ordinal, &hardware, compute_capability, driver_api)?;
     let blackwell_100_family = in_blackwell_100_family(compute_capability, driver_api);
     let ptx = if blackwell_100_family {
         PtxTarget::BLACKWELL_100_FAMILY
@@ -670,24 +886,10 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
     } else {
         TensorMemory::Unavailable
     };
-    let properties = seismic_lang::device::cuda::describe(&Attributes {
-        multiprocessor_count: u64::from(unsigned(attr::MULTIPROCESSOR_COUNT)?),
-        warp_size: u64::from(unsigned(attr::WARP_SIZE)?),
-        max_threads_per_block: u64::from(unsigned(attr::MAX_THREADS_PER_BLOCK)?),
-        max_threads_per_multiprocessor: u64::from(unsigned(attr::MAX_THREADS_PER_MULTIPROCESSOR)?),
-        max_shared_memory_per_block_optin: u64::from(unsigned(attr::MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?),
-        l2_cache_size: u64::from(unsigned(attr::L2_CACHE_SIZE)?),
-        cooperative_launch: unsigned(attr::COOPERATIVE_LAUNCH)? == 1,
-        max_registers_per_block: u64::from(unsigned(attr::MAX_REGISTERS_PER_BLOCK)?),
-    }, &Default::default())
-    .expect("every CUDA property's source is an attribute the driver reports");
-    let kernel_parameter_bytes = if driver_api >= DriverApiVersion::LARGE_PARAMETERS_MINIMUM {
-        KERNEL_PARAMETER_BYTES_LARGE
-    } else {
-        KERNEL_PARAMETER_BYTES_CLASSIC
-    };
+    let properties = read_properties(&driver, handle)?;
+    let kernel_parameter_bytes = kernel_parameter_bytes(driver_api);
     let global_memory_bytes = memory as u64;
-    let facts = CudaFacts {
+    let specs = CudaDeviceInfo {
         device_ordinal: ordinal,
         compute_capability,
         driver_api,
@@ -771,15 +973,15 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
         driver: driver_api.to_string(),
         toolchain: format!(
             "driver-jit ptx{}.{} sm_{}{}",
-            facts.ptx.isa_major,
-            facts.ptx.isa_minor,
-            facts.ptx.architecture,
-            match facts.ptx.feature_set {
+            specs.ptx.isa_major,
+            specs.ptx.isa_minor,
+            specs.ptx.architecture,
+            match specs.ptx.feature_set {
                 PtxFeatureSet::Baseline => "",
                 PtxFeatureSet::Family => "f",
             }
         ),
-        fingerprint: fingerprint(&facts, &limits, &dtypes, &numerics),
+        fingerprint: fingerprint(&specs, &limits, &dtypes, &numerics),
     };
     Ok(DiscoveredTarget {
         identity,
@@ -787,7 +989,7 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
         dtypes,
         vectors: VectorSupport::default(),
         numerics,
-        facts,
+        device_info: specs,
         kernel_abi: CudaKernelAbi,
         local_realization: LocalRealizationPolicy {
             workgroup: LocalRealization::NativeDynamic,
@@ -798,14 +1000,15 @@ pub(crate) fn discover(ordinal: u32) -> Result<DiscoveredTarget<Cuda>, TargetErr
 }
 
 /// Acquires and assembles the complete profile on the exact context and
-/// production stream retained by the opened device service.
+/// production stream retained by the opened device service, its probe
+/// kernels formed through `programs`, the device's.
 pub(crate) fn profile_for_opened(
-    ordinal: u32,
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
+    service: &crate::Device,
     device: Arc<seismic_native_target::DeviceDescription<Cuda>>,
+    programs: &CudaPtxPrograms,
 ) -> Result<seismic_compiler::evaluation::AnalyticalEvaluationContext<Cuda>, TargetError> {
     let total_started = Instant::now();
+    let (ordinal, context, stream) = (service.ordinal(), service.context(), service.stream());
     if context.ordinal()
         != c_int::try_from(ordinal).map_err(|_| {
             TargetError::DeviceUnavailable(format!("ordinal {ordinal} exceeds the driver ABI"))
@@ -815,7 +1018,7 @@ pub(crate) fn profile_for_opened(
         panic!("CUDA profile acquisition received a context/stream for another opened device")
     }
     let (services, composition_qualification, probe_build_ns, probe_execution_ns) =
-        acquire_services(context, stream, device.facts())?;
+        acquire_services(service, device.device_info(), programs)?;
     let execution_parts = ExecutionProfileParts::new(
         device,
         "seismic-cuda-probes-v5-classified-host-confidence95",
@@ -850,7 +1053,6 @@ pub(crate) fn device_for_opened(
 const GPU_PROBE_REPETITIONS: usize = 64;
 const HOST_DETERMINISTIC_REPETITIONS: usize = 9;
 const HOST_STOCHASTIC_REPETITIONS: usize = 64;
-const HOST_COMPUTE_AMPLIFICATION_UNITS: u64 = 268_435_456;
 const GPU_CONFIDENCE_Z_95: f64 = 1.96;
 /// NVIDIA's CUDA Driver API documents `cuEventElapsedTime` with approximately
 /// 0.5 microsecond resolution. This is clock quantization, not the latency of
@@ -860,9 +1062,9 @@ const MAX_GPU_ACQUISITION_ROUNDS: usize = 3;
 const MAX_HOST_ACQUISITION_ROUNDS: usize = 8;
 
 fn acquire_services(
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
-    facts: &CudaFacts,
+    service: &crate::Device,
+    specs: &CudaDeviceInfo,
+    programs: &CudaPtxPrograms,
 ) -> Result<
     (
         Vec<ServiceDefinition>,
@@ -872,14 +1074,20 @@ fn acquire_services(
     ),
     TargetError,
 > {
+    let (context, stream) = (service.context(), service.stream());
     let build_started = Instant::now();
-    let source = probe_source(facts.ptx);
-    let image = compile_image(context, &source).map_err(|error| {
-        TargetError::DeviceUnavailable(format!("CUDA probe compilation: {error:?}"))
+    let source = seismic_native_target::ProgramSource {
+        text: probe_source(specs.ptx),
+        entries: PROBE_ENTRIES.into_iter().map(seismic_native_target::ProgramEntry::named).collect(),
+    };
+    let formed = programs.form(std::slice::from_ref(&source)).map_err(|error| {
+        TargetError::DeviceUnavailable(format!("CUDA probe formation: {error:?}"))
     })?;
-    let (module, empty) = load_module(context, &image, "probe_empty").map_err(|error| {
-        TargetError::DeviceUnavailable(format!("CUDA probe loading: {error:?}"))
-    })?;
+    let probe = |entry: &str| {
+        let (module, position) = formed[0].program(&seismic_native_target::ProgramEntry::named(entry));
+        module.function(position)
+    };
+    let empty = probe("probe_empty");
     let probe_build_ns = u64::try_from(build_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let execution_started = Instant::now();
     let allocation = Allocation::new(context, 4096).map_err(unavailable)?;
@@ -904,15 +1112,13 @@ fn acquire_services(
                           participants_per_unit: u64,
                           topology: ResourceTopology|
      -> Result<(), TargetError> {
-        let function = module_function(&module, entry).map_err(|error| {
-            TargetError::DeviceUnavailable(format!("CUDA probe `{entry}` lookup: {error:?}"))
-        })?;
+        let function = probe(entry);
         let latency_units = u64::from(latency_block[0])
             * u64::from(latency_block[1])
             * u64::from(latency_block[2])
             * operations_per_thread
             / participants_per_unit;
-        let capacity_grid = [u32::try_from(facts.properties.units.get()).expect("a device's multiprocessors fit u32").max(1), 1, 1];
+        let capacity_grid = [u32::try_from(specs.properties.units.get()).expect("a device's multiprocessors fit u32").max(1), 1, 1];
         let capacity_units = u64::from(capacity_grid[0])
             * u64::from(capacity_block[0])
             * u64::from(capacity_block[1])
@@ -986,8 +1192,8 @@ fn acquire_services(
         ));
         Ok(())
     };
-    let sms = u32::try_from(facts.properties.units.get()).expect("a device's multiprocessors fit u32").max(1);
-    let lanes = u32::try_from(facts.properties.threads_per_unit.get()).expect("a multiprocessor's threads fit u32").max(1);
+    let sms = u32::try_from(specs.properties.units.get()).expect("a device's multiprocessors fit u32").max(1);
+    let lanes = u32::try_from(specs.properties.threads_per_unit.get()).expect("a multiprocessor's threads fit u32").max(1);
     let compute_topology = ResourceTopology {
         resources: sms,
         max_concurrency: lanes,
@@ -1089,21 +1295,15 @@ fn acquire_services(
     )?;
 
     definitions.extend(acquire_core_services(
-        context,
-        stream,
-        empty,
+        service,
         &allocation,
-        facts,
         timer_resolution,
         &baseline,
     )?);
     let required: BTreeSet<_> =
         <seismic_estimator::CoreService as seismic_estimator::AnalyticalService>::ALL
             .iter()
-            .copied()
-            .map(|service| {
-                ServiceClassId::new(seismic_estimator::AnalyticalService::stable_name(service))
-            })
+            .map(|service| seismic_estimator::AnalyticalService::class(*service))
             .collect();
     debug_assert!(required
         .iter()
@@ -1150,6 +1350,21 @@ fn acquire_services(
     ))
 }
 
+/// The entries of [`probe_source`], in its order.
+const PROBE_ENTRIES: [&str; 11] = [
+    "probe_empty",
+    "probe_instruction",
+    "probe_global_read",
+    "probe_global_write",
+    "probe_shared_read",
+    "probe_shared_write",
+    "probe_atomic",
+    "probe_barrier",
+    "probe_subgroup",
+    "probe_matrix",
+    "probe_repack",
+];
+
 fn probe_source(target: PtxTarget) -> String {
     format!(
         "{}\
@@ -1181,6 +1396,18 @@ struct ProbeObservation {
 struct AcquiredBatch {
     observations: Vec<ProbeObservation>,
     acquisition_duration_ns: u64,
+    /// How its observations were timed, which decides how they bound an
+    /// interval.
+    timing: BatchTiming,
+}
+
+/// How a batch's observations were timed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchTiming {
+    /// By CUDA events on the device's stream: a confidence interval.
+    Device,
+    /// By the host's monotonic clock, its observations bounded by `spread`.
+    Host(HostSpread),
 }
 
 fn interval_qualified(interval: DurationInterval, percent: u128) -> bool {
@@ -1277,6 +1504,7 @@ fn measure_kernel(
         observations,
         acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
             .unwrap_or(u64::MAX),
+        timing: BatchTiming::Device,
     })
 }
 
@@ -1289,7 +1517,7 @@ fn enqueue_kernel(
     params: &mut [*mut std::ffi::c_void; 1],
 ) -> Result<(), TargetError> {
     let status = unsafe {
-        context.issuing().map_err(unavailable)?.launch(false, function, grid, block, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut())
+        context.enqueue().launch(false, function, grid, block, 0, stream.raw(), params.as_mut_ptr(), std::ptr::null_mut())
     };
     context.driver.check(status, "profile probe launch").map_err(unavailable)?;
     Ok(())
@@ -1391,6 +1619,7 @@ fn measure_kernel_sequence_difference_round(
         observations,
         acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
             .unwrap_or(u64::MAX),
+        timing: BatchTiming::Device,
     })
 }
 
@@ -1403,10 +1632,9 @@ fn measured_definition(
     latency: &AcquiredBatch,
     saturated: &AcquiredBatch,
 ) -> ServiceDefinition {
-    let host_fact = probe.starts_with("probe_scalar_") || probe == "probe_data_check";
-    let stochastic_host_fact = probe == "probe_scalar_read";
+    let extrema = latency.timing == BatchTiming::Host(HostSpread::Extrema);
     let latency_interval = widen_interval(
-        if host_fact && !stochastic_host_fact {
+        if extrema {
             normalized_observation_interval(&latency.observations)
         } else {
             normalized_confidence_interval(&latency.observations)
@@ -1418,7 +1646,7 @@ fn measured_definition(
             normalized_confidence_interval(&saturated.observations),
             timer_resolution_ns,
         )
-    } else if host_fact && !stochastic_host_fact {
+    } else if extrema {
         widen_interval(
             differential_wave_interval(&saturated.observations, &baseline.observations, topology),
             timer_resolution_ns,
@@ -1433,12 +1661,10 @@ fn measured_definition(
             timer_resolution_ns,
         )
     };
-    let method = if stochastic_host_fact {
-        "bounded-whole-batch-v5/host-monotonic-confidence95-differential"
-    } else if host_fact {
-        "bounded-whole-batch-v5/host-monotonic-extrema-differential"
-    } else {
-        "bounded-whole-batch-v5/cuda-event-500ns-confidence95-differential"
+    let method = match latency.timing {
+        BatchTiming::Host(HostSpread::Confidence) => "calibrated-whole-batch-v6/host-monotonic-confidence95-differential",
+        BatchTiming::Host(HostSpread::Extrema) => "calibrated-whole-batch-v6/host-monotonic-extrema-differential",
+        BatchTiming::Device => "bounded-whole-batch-v5/cuda-event-500ns-confidence95-differential",
     };
     let saturated_units = saturated
         .observations
@@ -1526,6 +1752,8 @@ fn service_accuracy(class: seismic_estimator::ServiceClassId) -> ServiceAccuracy
             | SERVICE_FILL
             | SERVICE_SCALAR_READ
             | SERVICE_SUBMISSION
+            | SERVICE_ALLOCATION_INSTANCE
+            | SERVICE_TENSOR_PUBLICATION
     ) {
         ServiceAccuracyClass::MemoryOrTransfer
     } else {
@@ -1774,122 +2002,35 @@ fn differential_wave_confidence_interval(
     )
 }
 
+/// Every core service's definition, each measured on what this backend does
+/// for it.
 fn acquire_core_services(
-    context: &Arc<Context>,
-    stream: &Arc<Stream>,
-    _empty: crate::driver::Handle,
+    service: &crate::Device,
     allocation: &Allocation,
-    _facts: &CudaFacts,
     event_resolution: DurationInterval,
     launch_baseline: &AcquiredBatch,
 ) -> Result<Vec<ServiceDefinition>, TargetError> {
+    let (context, stream) = (service.context(), service.stream());
     let topology = ResourceTopology {
         resources: 1,
         max_concurrency: 1,
     };
-    let mut services = vec![measured_definition(
-        SERVICE_SUBMISSION,
-        topology,
-        "probe_empty",
-        event_resolution,
-        launch_baseline,
-        launch_baseline,
-        launch_baseline,
-    )];
     let bytes = 64 * 1024 * 1024;
     let transfer_source = Allocation::new(context, bytes).map_err(unavailable)?;
     let transfer_destination = Allocation::new(context, bytes).map_err(unavailable)?;
-    let copy = measure_stream_operation(
-        context,
-        stream,
-        bytes as u64,
-        event_resolution,
-        2,
-        "probe_device_copy",
-        || unsafe {
-            context.driver.check(
-                context.issuing()?.memcpy_device_async(
-                    transfer_destination.pointer,
-                    transfer_source.pointer,
-                    bytes,
-                    stream.raw(),
-                ),
-                "profile device copy",
-            )
-        },
-    )?;
-    let fill = measure_stream_operation(
-        context,
-        stream,
-        bytes as u64,
-        event_resolution,
-        2,
-        "probe_device_fill",
-        || unsafe {
-            context.driver.check(
-                context.issuing()?.memset_d8_async(transfer_source.pointer, 0, bytes, stream.raw()),
-                "profile device fill",
-            )
-        },
-    )?;
-    services.push(measured_definition(
-        SERVICE_COPY,
-        topology,
-        "probe_device_copy",
-        event_resolution,
-        launch_baseline,
-        &copy,
-        &copy,
-    ));
-    services.push(measured_definition(
-        SERVICE_FILL,
-        topology,
-        "probe_device_fill",
-        event_resolution,
-        launch_baseline,
-        &fill,
-        &fill,
-    ));
-
     let host_resolution = host_timer_resolution()?;
     let host_baseline = measure_host(
-        HOST_COMPUTE_AMPLIFICATION_UNITS,
         host_resolution,
         1,
+        HostSpread::Extrema,
         "probe_host_baseline",
-        || std::hint::black_box(()),
-    )?;
-    let scalar_read = measure_host_result(32_768, host_resolution, 2, "probe_scalar_read", || {
-        let mut bytes = [0u8; 4];
-        allocation.download_at(0, &mut bytes).map_err(unavailable)
-    })?;
-    let scalar_move = measure_host(
-        HOST_COMPUTE_AMPLIFICATION_UNITS,
-        host_resolution,
-        1,
-        "probe_scalar_move",
         || {
-            let source = std::hint::black_box(0x1234_5678_u64);
-            std::hint::black_box(source);
+            std::hint::black_box(());
+            Ok(())
         },
     )?;
-    let data_check = measure_host(
-        HOST_COMPUTE_AMPLIFICATION_UNITS,
-        host_resolution,
-        1,
-        "probe_data_check",
-        || {
-            let left = std::hint::black_box(0x1234_5678_u64);
-            let right = std::hint::black_box(0x1234_5678_u64);
-            std::hint::black_box(left == right);
-        },
-    )?;
-    for (class, probe, observations) in [
-        (SERVICE_SCALAR_READ, "probe_scalar_read", scalar_read),
-        (SERVICE_SCALAR_MOVE, "probe_scalar_move", scalar_move),
-        (SERVICE_DATA_CHECK, "probe_data_check", data_check),
-    ] {
-        services.push(measured_definition(
+    let host = |class, probe, observations: AcquiredBatch| {
+        measured_definition(
             class,
             topology,
             probe,
@@ -1897,9 +2038,177 @@ fn acquire_core_services(
             &host_baseline,
             &observations,
             &observations,
-        ));
-    }
-    Ok(services)
+        )
+    };
+    <CoreService as AnalyticalService>::ALL
+        .iter()
+        .map(|core| -> Result<ServiceDefinition, TargetError> {
+            let class = core.class();
+            Ok(match core {
+                CoreService::Submission => measured_definition(
+                    class,
+                    topology,
+                    "probe_empty",
+                    event_resolution,
+                    launch_baseline,
+                    launch_baseline,
+                    launch_baseline,
+                ),
+                CoreService::Copy => {
+                    let copy = measure_stream_operation(
+                        context,
+                        stream,
+                        bytes as u64,
+                        event_resolution,
+                        2,
+                        "probe_device_copy",
+                        || unsafe {
+                            context.driver.check(
+                                context.enqueue().memcpy_device_async(
+                                    transfer_destination.pointer,
+                                    transfer_source.pointer,
+                                    bytes,
+                                    stream.raw(),
+                                ),
+                                "profile device copy",
+                            )
+                        },
+                    )?;
+                    measured_definition(
+                        class,
+                        topology,
+                        "probe_device_copy",
+                        event_resolution,
+                        launch_baseline,
+                        &copy,
+                        &copy,
+                    )
+                }
+                CoreService::Fill => {
+                    let fill = measure_stream_operation(
+                        context,
+                        stream,
+                        bytes as u64,
+                        event_resolution,
+                        2,
+                        "probe_device_fill",
+                        || unsafe {
+                            context.driver.check(
+                                context.enqueue().memset_d8_async(
+                                    transfer_source.pointer,
+                                    0,
+                                    bytes,
+                                    stream.raw(),
+                                ),
+                                "profile device fill",
+                            )
+                        },
+                    )?;
+                    measured_definition(
+                        class,
+                        topology,
+                        "probe_device_fill",
+                        event_resolution,
+                        launch_baseline,
+                        &fill,
+                        &fill,
+                    )
+                }
+                CoreService::ScalarRead => host(
+                    class,
+                    "probe_scalar_read",
+                    measure_host(
+                        host_resolution,
+                        2,
+                        HostSpread::Confidence,
+                        "probe_scalar_read",
+                        || {
+                            let mut bytes = [0u8; 4];
+                            allocation.download_at(0, &mut bytes).map_err(unavailable)
+                        },
+                    )?,
+                ),
+                CoreService::ScalarMove => host(
+                    class,
+                    "probe_scalar_move",
+                    measure_host(
+                        host_resolution,
+                        1,
+                        HostSpread::Extrema,
+                        "probe_scalar_move",
+                        || {
+                            let source = std::hint::black_box(0x1234_5678_u64);
+                            std::hint::black_box(source);
+                            Ok(())
+                        },
+                    )?,
+                ),
+                // A reached instance's backing, as the executor acquires one:
+                // the device's allocation of a block range, charged to the
+                // device store's own entry, released after.
+                CoreService::AllocationInstance => {
+                    let entry = service.stores().device.own();
+                    host(
+                        class,
+                        "probe_allocation_instance",
+                        measure_host(
+                            host_resolution,
+                            2,
+                            HostSpread::Confidence,
+                            "probe_allocation_instance",
+                            || {
+                                let instance =
+                                    <crate::Device as seismic_compiler::executable::DeviceService<Cuda>>::allocate(
+                                        service,
+                                        crate::topology::DEVICE_KIND,
+                                        seismic_estimator::ALLOCATION_INSTANCE_BYTES,
+                                        256,
+                                        &entry,
+                                    )
+                                    .map_err(|error| TargetError::DeviceUnavailable(error.to_string()))?;
+                                drop(std::hint::black_box(instance));
+                                Ok(())
+                            },
+                        )?,
+                    )
+                }
+                // A publication as the schedule's execution records it.
+                CoreService::TensorPublication => {
+                    let mut probe = seismic_compiler::executable::TensorPublicationProbe::new();
+                    host(
+                        class,
+                        "probe_tensor_publication",
+                        measure_host(
+                            host_resolution,
+                            2,
+                            HostSpread::Confidence,
+                            "probe_tensor_publication",
+                            || {
+                                probe.publish();
+                                Ok(())
+                            },
+                        )?,
+                    )
+                }
+                CoreService::DataCheck => host(
+                    class,
+                    "probe_data_check",
+                    measure_host(
+                        host_resolution,
+                        1,
+                        HostSpread::Extrema,
+                        "probe_data_check",
+                        || {
+                            let left = std::hint::black_box(0x1234_5678_u64);
+                            let right = std::hint::black_box(0x1234_5678_u64);
+                            std::hint::black_box(left == right);
+                            Ok(())
+                        },
+                    )?,
+                ),
+            })
+        })
+        .collect()
 }
 
 fn measure_stream_operation(
@@ -1944,6 +2253,7 @@ fn measure_stream_operation(
                 observations,
                 acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
                     .unwrap_or(u64::MAX),
+                timing: BatchTiming::Device,
             });
         }
         last = Some(interval);
@@ -1956,96 +2266,86 @@ fn measure_stream_operation(
     ))
 }
 
-fn measure_host(
-    mut units: u64,
-    timer_resolution: DurationInterval,
-    percent: u128,
-    probe: &str,
-    mut operation: impl FnMut(),
-) -> Result<AcquiredBatch, TargetError> {
-    units = units.max(1);
-    let mut last = None;
-    for _ in 0..MAX_HOST_ACQUISITION_ROUNDS {
-        let acquisition_started = Instant::now();
-        for _ in 0..units {
-            operation();
-        }
-        let observations = (0..HOST_DETERMINISTIC_REPETITIONS)
-            .map(|_| {
-                let start = Instant::now();
-                for _ in 0..units {
-                    operation();
-                }
-                ProbeObservation {
-                    nanoseconds: start.elapsed().as_nanos() as f64,
-                    units,
-                }
-            })
-            .collect::<Vec<_>>();
-        let interval = widen_interval(
-            normalized_observation_interval(&observations),
-            timer_resolution,
-        );
-        if interval_qualified(interval, percent) {
-            return Ok(AcquiredBatch {
-                observations,
-                acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
-                    .unwrap_or(u64::MAX),
-            });
-        }
-        last = Some(interval);
-    }
-    Err(acquisition_failure(
-        probe,
-        percent,
-        last.unwrap_or_else(|| DurationInterval::new(0, u64::MAX, 1)),
-        MAX_HOST_ACQUISITION_ROUNDS,
-    ))
+/// How a host probe's observations bound its interval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostSpread {
+    /// A deterministic operation: the extrema of a few observations.
+    Extrema,
+    /// A stochastic operation: the 95% confidence interval of the mean.
+    Confidence,
 }
 
-fn measure_host_result(
-    mut units: u64,
+impl HostSpread {
+    fn repetitions(self) -> usize {
+        match self {
+            Self::Extrema => HOST_DETERMINISTIC_REPETITIONS,
+            Self::Confidence => HOST_STOCHASTIC_REPETITIONS,
+        }
+    }
+
+    fn interval(self, observations: &[ProbeObservation]) -> DurationInterval {
+        match self {
+            Self::Extrema => normalized_observation_interval(observations),
+            Self::Confidence => normalized_confidence_interval(observations),
+        }
+    }
+}
+
+/// Measures a host operation in observations of a unit count calibrated to
+/// the duration the band needs at the host timer's resolution; a round that
+/// does not qualify grows the count for the next by how far it missed,
+/// within the round budget (`seismic_estimator::escalate_observation_units`).
+fn measure_host(
     timer_resolution: DurationInterval,
-    percent: u128,
+    percent: u64,
+    spread: HostSpread,
     probe: &str,
     mut operation: impl FnMut() -> Result<(), TargetError>,
 ) -> Result<AcquiredBatch, TargetError> {
-    units = units.max(1);
-    let mut last = None;
-    for _ in 0..MAX_HOST_ACQUISITION_ROUNDS {
-        let acquisition_started = Instant::now();
+    let mut observe = |units: u64| -> Result<u64, TargetError> {
+        let start = Instant::now();
         for _ in 0..units {
             operation()?;
         }
-        let mut observations = Vec::with_capacity(HOST_STOCHASTIC_REPETITIONS);
-        for _ in 0..HOST_STOCHASTIC_REPETITIONS {
-            let start = Instant::now();
-            for _ in 0..units {
-                operation()?;
-            }
+        Ok(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX))
+    };
+    let mut units = seismic_estimator::calibrate_observation_units(
+        seismic_estimator::required_observation_ns(timer_resolution.upper_numerator, percent),
+        &mut observe,
+    )?;
+    let mut last = None;
+    let mut rounds = 0;
+    while rounds < MAX_HOST_ACQUISITION_ROUNDS {
+        rounds += 1;
+        let acquisition_started = Instant::now();
+        observe(units)?;
+        let mut observations = Vec::with_capacity(spread.repetitions());
+        for _ in 0..spread.repetitions() {
             observations.push(ProbeObservation {
-                nanoseconds: start.elapsed().as_nanos() as f64,
+                nanoseconds: observe(units)? as f64,
                 units,
             });
         }
-        let interval = widen_interval(
-            normalized_confidence_interval(&observations),
-            timer_resolution,
-        );
-        if interval_qualified(interval, percent) {
+        let interval = widen_interval(spread.interval(&observations), timer_resolution);
+        if interval_qualified(interval, u128::from(percent)) {
             return Ok(AcquiredBatch {
                 observations,
                 acquisition_duration_ns: u64::try_from(acquisition_started.elapsed().as_nanos())
                     .unwrap_or(u64::MAX),
+                timing: BatchTiming::Host(spread),
             });
         }
         last = Some(interval);
+        match seismic_estimator::escalate_observation_units(units, acquisition_started.elapsed(), Some(interval), percent) {
+            Some(next) => units = next,
+            None => break,
+        }
     }
     Err(acquisition_failure(
         probe,
-        percent,
+        u128::from(percent),
         last.unwrap_or_else(|| DurationInterval::new(0, u64::MAX, 1)),
-        MAX_HOST_ACQUISITION_ROUNDS,
+        rounds,
     ))
 }
 
@@ -2067,7 +2367,7 @@ fn host_timer_resolution() -> Result<DurationInterval, TargetError> {
 }
 
 fn fingerprint(
-    facts: &CudaFacts,
+    specs: &CudaDeviceInfo,
     limits: &TargetLimits,
     dtypes: &DataTypeSupport,
     numerics: &NumericalEnvironment,
@@ -2075,18 +2375,18 @@ fn fingerprint(
     let mut digest = Sha256::new();
     put_str(&mut digest, registry::REGISTRY_REVISION);
     put_str(&mut digest, BACKEND_REVISION);
-    digest.update(facts.device_ordinal.to_le_bytes());
-    digest.update(facts.compute_capability.major.to_le_bytes());
-    digest.update(facts.compute_capability.minor.to_le_bytes());
-    digest.update(facts.driver_api.0.to_le_bytes());
-    digest.update(facts.ptx.isa_major.to_le_bytes());
-    digest.update(facts.ptx.isa_minor.to_le_bytes());
-    digest.update(facts.ptx.architecture.to_le_bytes());
-    digest.update([match facts.ptx.feature_set {
+    digest.update(specs.device_ordinal.to_le_bytes());
+    digest.update(specs.compute_capability.major.to_le_bytes());
+    digest.update(specs.compute_capability.minor.to_le_bytes());
+    digest.update(specs.driver_api.0.to_le_bytes());
+    digest.update(specs.ptx.isa_major.to_le_bytes());
+    digest.update(specs.ptx.isa_minor.to_le_bytes());
+    digest.update(specs.ptx.architecture.to_le_bytes());
+    digest.update([match specs.ptx.feature_set {
         PtxFeatureSet::Baseline => 0,
         PtxFeatureSet::Family => 1,
     }]);
-    match facts.tensor_memory {
+    match specs.tensor_memory {
         TensorMemory::Unavailable => digest.update([0]),
         TensorMemory::Tcgen05 {
             columns,
@@ -2101,9 +2401,9 @@ fn fingerprint(
             digest.update(allocation_granularity_columns.to_le_bytes());
         }
     }
-    digest.update(facts.properties.identity().as_bytes());
-    digest.update(facts.codegen_registers_per_thread.to_le_bytes());
-    for value in [facts.global_memory_bytes, facts.kernel_parameter_bytes] {
+    digest.update(specs.properties.identity().as_bytes());
+    digest.update(specs.codegen_registers_per_thread.to_le_bytes());
+    for value in [specs.global_memory_bytes, specs.kernel_parameter_bytes] {
         digest.update(value.to_le_bytes());
     }
     for value in limits.max_workgroup_size {
@@ -2164,9 +2464,9 @@ fn put_option_u32(digest: &mut Sha256, value: Option<u32>) {
 }
 
 #[allow(dead_code)]
-fn _facts_are_send_sync() {
+fn _specs_are_send_sync() {
     fn assert<T: Send + Sync>() {}
-    assert::<CudaFacts>();
+    assert::<CudaDeviceInfo>();
     let _: BTreeSet<DType> = BTreeSet::new();
 }
 
@@ -2243,13 +2543,9 @@ mod acquisition_tests {
     }
 
     #[test]
-    fn host_noop_baseline_uses_the_fixed_compute_amplification_domain() {
-        assert_eq!(HOST_COMPUTE_AMPLIFICATION_UNITS, 268_435_456);
+    fn host_noop_baseline_is_normalized_by_its_own_units() {
         let observed = [observation(65_536.0, 32_768)];
-        let baseline = [observation(
-            HOST_COMPUTE_AMPLIFICATION_UNITS as f64,
-            HOST_COMPUTE_AMPLIFICATION_UNITS,
-        )];
+        let baseline = [observation(268_435_456.0, 268_435_456)];
         assert_eq!(
             differential_interval(&observed, &baseline),
             DurationInterval::new(65_535, 65_535, 32_768),
@@ -2258,21 +2554,23 @@ mod acquisition_tests {
 
     #[test]
     fn host_probe_classification_separates_stochastic_downloads_from_compute() {
-        let batch = |values: Vec<f64>, units| AcquiredBatch {
+        let batch = |values: Vec<f64>, units, spread| AcquiredBatch {
             observations: values
                 .into_iter()
                 .map(|nanoseconds| observation(nanoseconds, units))
                 .collect(),
             acquisition_duration_ns: 1,
+            timing: BatchTiming::Host(spread),
         };
         let baseline = batch(
-            vec![HOST_COMPUTE_AMPLIFICATION_UNITS as f64; HOST_DETERMINISTIC_REPETITIONS],
-            HOST_COMPUTE_AMPLIFICATION_UNITS,
+            vec![268_435_456.0; HOST_DETERMINISTIC_REPETITIONS],
+            268_435_456,
+            HostSpread::Extrema,
         );
         let stochastic_values = (0..HOST_STOCHASTIC_REPETITIONS)
             .map(|index| if index % 2 == 0 { 90.0 } else { 110.0 })
             .collect::<Vec<_>>();
-        let stochastic = batch(stochastic_values.clone(), 1);
+        let stochastic = batch(stochastic_values.clone(), 1, HostSpread::Confidence);
         let scalar_read = measured_definition(
             SERVICE_SCALAR_READ,
             ResourceTopology {
@@ -2294,9 +2592,9 @@ mod acquisition_tests {
         };
         assert!(batches[1].method.contains("host-monotonic-confidence95"));
 
-        let deterministic = batch(stochastic_values, 1);
+        let deterministic = batch(stochastic_values, 1, HostSpread::Extrema);
         let scalar_move = measured_definition(
-            SERVICE_SCALAR_MOVE,
+            CoreService::ScalarMove.class(),
             ResourceTopology {
                 resources: 1,
                 max_concurrency: 1,
@@ -2374,6 +2672,7 @@ mod acquisition_tests {
                 .map(|_| observation(nanoseconds, 1))
                 .collect(),
             acquisition_duration_ns,
+            timing: BatchTiming::Device,
         };
         let baseline = batch(10.0, 11);
         let latency = batch(100.0, 22);
@@ -2415,15 +2714,18 @@ mod floor_tests {
 
     #[test]
     fn the_driver_floor_is_the_bundled_nvrtc_major() {
-        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(12_000));
-        for rejected in [11_010, 11_080, 11_090] {
+        let major = nvrtc::BUNDLED_MAJOR;
+        let floor = major * 1000;
+        let expected_version = format!("{major}.0");
+        assert_eq!(DriverApiVersion::MINIMUM, DriverApiVersion(floor));
+        for rejected in [floor - 990, floor - 920, floor - 910] {
             let error = admit_driver(DriverApiVersion(rejected)).unwrap_err();
             assert!(
-                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains("12.0")),
+                matches!(&error, TargetError::UnsupportedDriver(reason) if reason.contains(&expected_version)),
                 "{error:?}"
             );
         }
-        for admitted in [12_000, 12_020, 12_090, 13_000] {
+        for admitted in [floor, floor + 20, floor + 90, floor + 1000] {
             admit_driver(DriverApiVersion(admitted)).unwrap();
         }
     }
@@ -2446,5 +2748,221 @@ mod floor_tests {
             },
             driver
         ));
+    }
+
+    #[test]
+    fn decode_device_name_forces_nul_termination_and_handles_empty() {
+        let mut normal = [0 as std::ffi::c_char; 16];
+        for (slot, byte) in normal.iter_mut().zip(b"RTX 4090") {
+            *slot = *byte as std::ffi::c_char;
+        }
+        assert_eq!(decode_device_name(&mut normal), "RTX 4090");
+
+        // Completely filled buffer with no NUL byte must be NUL-terminated at
+        // the last byte before reading.
+        let mut unterminated = [b'A' as std::ffi::c_char; 8];
+        assert_eq!(decode_device_name(&mut unterminated), "AAAAAAA");
+        assert_eq!(unterminated[7], 0);
+
+        let mut empty: [std::ffi::c_char; 0] = [];
+        assert_eq!(decode_device_name(&mut empty), "");
+    }
+
+    #[test]
+    fn prefers_direct_prefill_matches_unified_sm121_only() {
+        let sm120 = ComputeCapability { major: 12, minor: 0 };
+        assert!(prefers_direct_prefill(ComputeCapability::SM121, true));
+        assert!(!prefers_direct_prefill(ComputeCapability::SM121, false));
+        assert!(!prefers_direct_prefill(sm120, false));
+        assert!(!prefers_direct_prefill(sm120, true));
+        assert!(!prefers_direct_prefill(ComputeCapability::SM100, true));
+        assert!(!prefers_direct_prefill(ComputeCapability::SM80, false));
+    }
+
+    #[test]
+    fn admission_checks_nvrtc_availability_architecture_and_ptx_driver_floor() {
+        let nvrtc_12_9 = [
+            50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 101, 103, 120, 121,
+        ];
+        let formation_for = |arch: u32, release: (u32, u32), supported: &[u32]| {
+            nvrtc::select_target(arch, supported)
+                .map(|target| nvrtc::Formation {
+                    release,
+                    target,
+                    options: nvrtc::COMPILE_OPTIONS,
+                })
+                .ok_or_else(|| nvrtc::NvrtcError::UnsupportedArchitecture {
+                    architecture: arch,
+                    supported: supported.to_vec(),
+                })
+        };
+
+        // Pre-sm_80 and pre-CUDA-12 drivers are rejected before NVRTC or the
+        // CUDA graph probe is consulted.
+        let turing = ComputeCapability { major: 7, minor: 5 };
+        assert!(matches!(
+            admit_device_with(
+                "RTX 2080",
+                turing,
+                DriverApiVersion(12_090),
+                || panic!("pre-sm_80 must not consult NVRTC"),
+                || panic!("pre-sm_80 must not run graph probe"),
+            ),
+            Err(TargetError::UnsupportedDevice(_))
+        ));
+        assert!(matches!(
+            admit_device_with(
+                "RTX 4090",
+                ComputeCapability { major: 8, minor: 9 },
+                DriverApiVersion(11_080),
+                || panic!("pre-12.0 driver must not consult NVRTC"),
+                || panic!("pre-12.0 driver must not run graph probe"),
+            ),
+            Err(TargetError::UnsupportedDriver(_))
+        ));
+
+        // Direct CUBIN architecture (sm_89) is admitted on any driver meeting
+        // DriverApiVersion::MINIMUM once graph support is verified.
+        let major = nvrtc::BUNDLED_MAJOR;
+        admit_device_with(
+            "RTX 4090",
+            ComputeCapability { major: 8, minor: 9 },
+            DriverApiVersion::MINIMUM,
+            || formation_for(89, (major, 9), &nvrtc_12_9),
+            || Ok(()),
+        )
+        .expect("direct CUBIN sm_89 passes on DriverApiVersion::MINIMUM");
+
+        // Jetson AGX Thor (sm_110) with NVRTC M.9 + driver (M+1).0:
+        // resolves to forward-compatible compute_100 PTX and passes admission.
+        let thor = ComputeCapability { major: 11, minor: 0 };
+        admit_device_with(
+            "NVIDIA Jetson AGX Thor",
+            thor,
+            DriverApiVersion((major + 1) * 1000),
+            || formation_for(110, (major, 9), &nvrtc_12_9),
+            || Ok(()),
+        )
+        .expect("sm_110 passes admission via forward-compatible PTX on newer driver");
+
+        // Same sm_110 PTX formation on an older M.6 driver (above MINIMUM M.0
+        // but below the PTX M.9 floor) is rejected at discovery time before
+        // running the graph probe.
+        let old_driver_err = admit_device_with(
+            "NVIDIA Jetson AGX Thor",
+            thor,
+            DriverApiVersion(major * 1000 + 60),
+            || formation_for(110, (major, 9), &nvrtc_12_9),
+            || panic!("driver below PTX floor must not run graph probe"),
+        )
+        .unwrap_err();
+        let expected_floor = format!("{major}.9");
+        assert!(
+            matches!(&old_driver_err, TargetError::UnsupportedDriver(reason) if reason.contains(&expected_floor) && reason.contains("sm_110")),
+            "unexpected error: {old_driver_err:?}"
+        );
+
+        // Missing NVRTC is rejected at discovery time before running the graph probe.
+        let missing_err = admit_device_with(
+            "NVIDIA Jetson AGX Thor",
+            thor,
+            DriverApiVersion(13_000),
+            || {
+                Err(nvrtc::NvrtcError::Unavailable(
+                    seismic_native_target::ToolchainUnavailable::Missing {
+                        library: "libnvrtc.so.12".into(),
+                        directory: std::path::PathBuf::from("/opt/magnitude/runtime"),
+                    },
+                ))
+            },
+            || panic!("missing NVRTC must not run graph probe"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&missing_err, TargetError::DeviceUnavailable(reason) if reason.contains("NVRTC is unavailable")),
+            "unexpected error: {missing_err:?}"
+        );
+
+        // Unsupported architecture (no baseline >= sm_80 in NVRTC) is rejected at
+        // discovery time before running the graph probe.
+        let unsupported_err = admit_device_with(
+            "Future GPU",
+            ComputeCapability { major: 11, minor: 0 },
+            DriverApiVersion(13_000),
+            || formation_for(110, (12, 9), &[50, 60, 70, 75]),
+            || panic!("unsupported architecture must not run graph probe"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&unsupported_err, TargetError::UnsupportedDevice(reason) if reason.contains("sm_110")),
+            "unexpected error: {unsupported_err:?}"
+        );
+
+        // Incomplete CUDA shim (e.g. ZLUDA returning CUDA_ERROR_NOT_SUPPORTED
+        // 801 on cuGraphAddKernelNode_v2) is rejected at discovery time with a
+        // typed UnsupportedDriver reason so automatic selection falls back to
+        // Vulkan instead of failing every model load (#458).
+        let zluda_err = admit_device_with(
+            "AMD Radeon 780M Graphics [ZLUDA]",
+            ComputeCapability { major: 8, minor: 8 },
+            DriverApiVersion(13_000),
+            || formation_for(88, (12, 9), &nvrtc_12_9),
+            || {
+                Err(crate::graph_cost::GraphSupportError::Unsupported(
+                    DriverError {
+                        operation: "kernel graph node",
+                        code: NOT_SUPPORTED,
+                        description: "operation not supported".into(),
+                    },
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &zluda_err,
+                TargetError::UnsupportedDriver(reason)
+                    if reason.contains("AMD Radeon 780M Graphics [ZLUDA]")
+                        && reason.contains("CUDA graph operations")
+                        && reason.contains("801")
+            ),
+            "unexpected ZLUDA admission error: {zluda_err:?}"
+        );
+
+        // Missing graph entry point symbol is rejected as UnsupportedDriver.
+        let missing_symbol_err = admit_device_with(
+            "Incomplete CUDA Shim",
+            ComputeCapability { major: 8, minor: 9 },
+            DriverApiVersion(12_060),
+            || formation_for(89, (12, 9), &nvrtc_12_9),
+            || {
+                Err(crate::graph_cost::GraphSupportError::MissingSymbol(
+                    "cuGraphAddKernelNode_v2",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &missing_symbol_err,
+                TargetError::UnsupportedDriver(reason)
+                    if reason.contains("cuGraphAddKernelNode_v2")
+            ),
+            "unexpected missing-symbol error: {missing_symbol_err:?}"
+        );
+
+        // Transiently busy device maps to DeviceBusy rather than UnsupportedDriver.
+        let busy_err = admit_device_with(
+            "RTX 4090",
+            ComputeCapability { major: 8, minor: 9 },
+            DriverApiVersion(12_060),
+            || formation_for(89, (12, 9), &nvrtc_12_9),
+            || Err(crate::graph_cost::GraphSupportError::Busy("device busy".into())),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&busy_err, TargetError::DeviceBusy(reason) if reason.contains("device busy")),
+            "unexpected busy error: {busy_err:?}"
+        );
     }
 }

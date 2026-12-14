@@ -3,6 +3,7 @@ estimates other runs see (its sessions in this process); and its runners, as rea
 processes: a run's plan carried out to its end whatever happens to the connections that follow
 it, stopped only when asked, and kept until fetched."""
 
+import argparse
 import errno
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -27,11 +29,15 @@ AGENT = Path(agent.__file__)
 # Sessions: holds, judged in this process ---------------------------------------------------
 
 
-def session(root: Path, run: str, *, estimate=60.0) -> agent.Session:
-    return agent.Session(agent.Rig(str(root)), {
-        "who": "tester", "run": run, "purpose": f"purpose of {run}", "estimate": estimate,
-        "started": time.time(), "protocol": agent.PROTOCOL,
-    })
+def session(root: Path, run: str, *, estimate=60.0, max_builds_limit: int | None = None,
+            cpu_cores_physical: int | None = None) -> agent.Session:
+    return agent.Session(
+        agent.Rig(str(root), max_builds_limit=max_builds_limit, cpu_cores_physical=cpu_cores_physical),
+        {
+            "who": "tester", "run": run, "purpose": f"purpose of {run}", "estimate": estimate,
+            "started": time.time(), "protocol": agent.PROTOCOL,
+        },
+    )
 
 
 def hold(current: agent.Session, kind: str) -> None:
@@ -60,17 +66,50 @@ def status(root: Path, *sources: str) -> dict:
     return json.loads(subprocess.run(argv, capture_output=True, text=True, check=True).stdout)
 
 
-def test_builds_share_the_host_and_devices_take_turns(tmp_path):
-    first, second = session(tmp_path, "first"), session(tmp_path, "second")
+def test_builds_share_the_host_up_to_max_builds_and_devices_take_turns(tmp_path):
+    first = session(tmp_path, "first", max_builds_limit=2)
+    second = session(tmp_path, "second", max_builds_limit=2)
+    third = session(tmp_path, "third", max_builds_limit=2)
     hold(first, "build")
     hold(second, "build")
-    for current in (first, second):
-        current.release("build")
+    assert sorted(blocked(third, "build")) == ["first", "second"]
+    first.release("build")
+    assert third.blocking("build") == []
+    second.release("build")
+    third.release("build")
     hold(first, "device")
     assert blocked(second, "device") == ["first"]
     end(first)
     assert second.blocking("device") == []
     end(second)
+    end(third)
+
+
+def test_hardware_derived_max_builds_and_cargo_build_jobs():
+    GiB = agent.GiB
+    # m6-mini: builds=False -> 0
+    assert agent.max_builds(16 * GiB, 12, builds=False) == 0
+    # 5090-64g: 62 GiB RAM, 16 physical cores -> 1 build, 16 jobs
+    assert agent.max_builds(62 * GiB, 16) == 1
+    assert agent.cargo_build_jobs(16, 1) == 16
+    # rtx3090-b: 189 GiB RAM, 64 physical cores -> 4 builds, 16 jobs each
+    assert agent.max_builds(189 * GiB, 64) == 4
+    assert agent.cargo_build_jobs(64, 4) == 16
+
+
+def test_blocking_enforces_build_concurrency_cap_of_zero_and_one(tmp_path):
+    disabled = session(tmp_path, "disabled", max_builds_limit=0)
+    disabled.request("build")
+    assert len(disabled.blocking("build")) == 1
+    end(disabled)
+
+    one_a = session(tmp_path, "one-a", max_builds_limit=1)
+    one_b = session(tmp_path, "one-b", max_builds_limit=1)
+    hold(one_a, "build")
+    assert blocked(one_b, "build") == ["one-a"]
+    end(one_a)
+    assert one_b.blocking("build") == []
+    end(one_b)
 
 
 def test_a_measurement_waits_for_builds_and_new_builds_wait_behind_it(tmp_path):
@@ -220,16 +259,51 @@ def test_a_build_keeps_the_units_its_kept_builds_reference_and_trims_the_rest(tm
     os.utime(target / "debug" / "incremental" / "old-1", (1000, 1000))
     (checkout / agent.REFERENCES).write_text("{}")  # it has recorded builds: none it keeps
     units = agent.units_of(str(target), [str(target / f"release/deps/libfoo-{keep}.rlib"),
-                                         str(target / f"release/build/foo-{keep}/out"), str(target / "release" / "x")])
+                                         str(target / f"release/build/foo-{keep}/out"),
+                                         str(target / "release" / "magnitude-inference")])
     assert units == {f"release/deps/{keep}", f"release/build/{keep}"}
     built = current.built("slot-0", 1.0, units)
     left = sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file())
-    assert left == sorted(["debug/incremental/new-1/s", "debug/incremental/old-1/s",
-                           "release/.fingerprint/foo-%s/x" % stale, f"release/build/foo-{keep}/out/x",
+    assert left == sorted(["release/.fingerprint/foo-%s/x" % stale, f"release/build/foo-{keep}/out/x",
                            f"release/deps/foo-{keep}.d", f"release/deps/foo-{keep}.provenance.json",
                            f"release/deps/libfoo-{keep}.rlib", "release/magnitude-inference"])
-    assert built["trimmed"] == {"bytes": 30, "entries": 3}
+    assert built["trimmed"] == {"bytes": 50, "entries": 4}
     assert BUILD in json.loads((checkout / agent.REFERENCES).read_text())
+    end(current)
+
+
+def test_a_build_keeps_the_units_of_the_executables_cargo_uplifted(tmp_path):
+    """Cargo reports a built example or binary only at its unhashed uplifted path, a hard link
+    or (on macOS) a copy of its unit's hashed entry, which a binary names by its crate name;
+    the build keeps that unit (and the debug bundle macOS writes beside it) as it keeps any
+    other it references, and trims an older build of it."""
+    checkout = tmp_path / "checkouts" / "slot-0"
+    current = session(tmp_path, "run")
+    assert claim(current, "a") == "slot-0"
+    target = checkout / "target"
+    example, binary, stale = "dbb1e08491d91a20", "0123456789abcdef", "fedcba9876543210"
+    examples, deps = target / "release" / "examples", target / "release" / "deps"
+    for directory, name, unit in ((examples, "kernel_h2h", example), (examples, "kernel_h2h", stale),
+                                  (deps, "magnitude_harness", binary)):
+        (directory / f"{name}-{unit}.dSYM" / "Contents").mkdir(parents=True)
+        (directory / f"{name}-{unit}.dSYM" / "Contents" / "Info.plist").write_bytes(b"\0" * 10)
+        (directory / f"{name}-{unit}").write_bytes(unit.encode())
+        (directory / f"{name}-{unit}.d").write_bytes(b"\0" * 10)
+    uplifted = [(examples / "kernel_h2h", examples / f"kernel_h2h-{example}"),
+                (target / "release" / "magnitude-harness", deps / f"magnitude_harness-{binary}")]
+    os.link(*reversed(uplifted[0]))  # as cargo uplifts: the file hard-linked or copied, its bundle symlinked
+    shutil.copyfile(*reversed(uplifted[1]))
+    for link, entry in uplifted:
+        os.symlink(entry.name + ".dSYM", str(link) + ".dSYM")
+    (checkout / agent.REFERENCES).write_text("{}")
+    reported = [str(path) for link, _ in uplifted for path in (link, str(link) + ".dSYM")]
+    units = agent.units_of(str(target), reported)
+    assert units == {f"release/examples/{example}", f"release/deps/{binary}"}
+    assert current.built("slot-0", 1.0, units)["trimmed"]["entries"] == 3
+    assert sorted(p.name for p in examples.iterdir()) == sorted([
+        "kernel_h2h", "kernel_h2h.dSYM", f"kernel_h2h-{example}", f"kernel_h2h-{example}.d",
+        f"kernel_h2h-{example}.dSYM"])
+    assert all(entry.exists() for _, entry in uplifted)
     end(current)
 
 
@@ -244,7 +318,8 @@ def test_a_checkout_that_recorded_no_build_keeps_what_it_held_as_one_more_build(
         (checkout / "target" / "release" / "deps" / name).write_text("x")
     (checkout / "target" / "debug" / "incremental" / "held-1").mkdir(parents=True)
     os.utime(checkout / "target" / "debug" / "incremental" / "held-1", (1000, 1000))
-    assert current.built("slot-0", 1.0, {f"release/deps/{mine}"})["trimmed"]["bytes"] == 0  # incremental kept too
+    assert current.built("slot-0", 1.0, {f"release/deps/{mine}"})["trimmed"] == {"bytes": 0, "entries": 1}
+    assert not (checkout / "target" / "debug" / "incremental").exists()
     kept = json.loads((checkout / agent.REFERENCES).read_text())
     assert kept[agent.UNRECORDED]["units"] == [f"release/deps/{held}"] and kept[BUILD]["units"] == [f"release/deps/{mine}"]
     end(current)
@@ -497,12 +572,14 @@ def test_eviction_counts_what_every_building_checkout_may_still_add(tmp_path):
 
 
 def _volume(monkeypatch, root: Path, others: int) -> None:
-    """The rig root's volume as a test sets it: `others` bytes free beside the rig, less what the
-    root's checkouts hold by their recorded sizes, so an eviction frees its checkout's size."""
+    """The rig root's volume as a test sets it: `others` bytes free beside the rig beyond the
+    volume's floor (`agent.room_free`), less what the root's checkouts hold by their recorded
+    sizes, so an eviction frees its checkout's size."""
     def usage(path):
         held = sum(int((checkout / "size").read_text()) for checkout in (root / "checkouts").iterdir()
                    if (checkout / "size").exists())
-        return shutil._ntuple_diskusage(10**13, 10**13 - others + held, others - held)
+        free = others - held + agent.SYSTEM_FLOOR
+        return shutil._ntuple_diskusage(10**13, 10**13 - free, free)
 
     monkeypatch.setattr(agent.shutil, "disk_usage", usage)
 
@@ -526,13 +603,27 @@ def test_after_a_build_the_rig_keeps_its_checkouts_within_its_share_of_the_volum
     (tmp_path / "runs" / "gone").mkdir(parents=True)
     total = int(11 * gb / agent.SHARE)  # a share of 11 GB; the other users leave nothing free
     monkeypatch.setattr(agent.shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(total, total, 0))
-    holding, building = session(tmp_path, "holding"), session(tmp_path, "building")
+    holding = session(tmp_path, "holding", max_builds_limit=2)
+    building = session(tmp_path, "building", max_builds_limit=2)
     hold(holding, "checkout:held")
     assert building.reclaim() == {"removed": ["checkouts/oldest"], "freed_bytes": 6 * gb}  # 10 GB left
     assert building.reclaim() == {"removed": [], "freed_bytes": 0}
     assert sorted(p.name for p in (tmp_path / "checkouts").iterdir()) == ["held", "older", "recent"]
     assert (tmp_path / "runs" / "gone").is_dir()
     end(holding)
+    end(building)
+
+
+def test_reclaim_caps_checkouts_to_max_builds_plus_one(tmp_path, monkeypatch):
+    gb = 10**9
+    for idx, name in enumerate(("c0", "c1", "c2", "c3")):
+        _stale(tmp_path, name, 1 * gb, 1000 + idx)
+    # Huge volume so SHARE budget is never exceeded; only max_builds + 1 cap triggers.
+    monkeypatch.setattr(agent.shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(10**14, 0, 10**14))
+    building = session(tmp_path, "building", max_builds_limit=1)
+    reclaimed = building.reclaim()
+    assert reclaimed["removed"] == ["checkouts/c0", "checkouts/c1"]
+    assert sorted(p.name for p in (tmp_path / "checkouts").iterdir()) == ["c2", "c3"]
     end(building)
 
 
@@ -558,6 +649,20 @@ def test_room_is_made_from_the_rigs_own_stale_checkouts_least_recently_used_firs
     assert sorted(path.name for path in (tmp_path / "checkouts").iterdir()) == ["held", "mine", "recent"]
     end(holding)
     end(building)
+
+
+def test_the_room_a_run_is_placed_by_is_what_its_eviction_can_free(tmp_path, monkeypatch):
+    """The room a host reports for a new run counts the unheld checkouts that run may evict,
+    never the one it would claim: its eviction keeps that one, so placement never ranks a host
+    by room the run cannot free."""
+    gb = 10**9
+    _stale(tmp_path, "warm", 24 * gb, 1000)
+    (tmp_path / "checkouts" / "warm" / agent.SOURCE).write_text("source")  # the run's warm checkout
+    _stale(tmp_path, "cold", 5 * gb, 1001)
+    _volume(monkeypatch, tmp_path, others=42 * gb)  # 13 GB free beside the rig's 29 GB
+    found = agent.report(str(tmp_path), [("source", "source-tree", BUILD)])
+    assert found["checkouts"][0]["name"] == "warm"
+    assert found["room"]["available"] == 13 * gb + 5 * gb
 
 
 def test_a_build_is_refused_only_when_what_the_rig_does_not_own_leaves_no_room(tmp_path, monkeypatch):
@@ -1062,6 +1167,58 @@ def test_a_stopped_run_kills_its_work_releases_its_holds_and_records_it(tmp_path
     assert status(tmp_path)["entries"] == []
 
 
+def test_a_plain_stop_overrides_a_stop_to_move_and_a_granted_build_voids_one():
+    def stops(*asked: bool, granted: bool = False):
+        runner = agent.Runner.__new__(agent.Runner)
+        runner.stopped = runner.move_asked = False
+        runner.granted = granted
+        for moving in asked:
+            runner.stop(moving)
+        try:
+            runner._check_stop()
+        except agent.Moved:
+            return "moved"
+        except agent.Failed:
+            return "stopped"
+        return None
+
+    assert stops(True) == stops(True, True) == "moved"
+    assert stops(False) == stops(True, False) == stops(False, True) == "stopped"  # either order
+    # A stop to move asked while the runner waited for its build, which it was then granted: void.
+    assert stops(True, granted=True) is None
+    assert stops(True, False, granted=True) == "stopped"
+
+
+def test_fetched_waits_only_when_asked_and_only_for_a_runner_that_has_recorded_its_end(tmp_path, monkeypatch, capsys):
+    """`fetched --wait` waits for a runner that has recorded its end but still holds its run, as
+    one just followed to its end does, until it exits or `EXIT_SECONDS` pass; a runner with no
+    end, or any without `--wait`, is refused at once."""
+    rig = agent.Rig(str(tmp_path))
+    directory = Path(rig.run("run"))
+    directory.mkdir(parents=True)
+    runner = agent.FileLock(str(directory / agent.RUN_LOCK))
+    assert runner.try_acquire()
+    fetched = lambda wait: agent.fetched(argparse.Namespace(root=str(tmp_path), run="run", wait=wait))
+
+    def timed(wait: bool) -> tuple[int, float]:
+        began = time.monotonic()
+        return fetched(wait), time.monotonic() - began
+
+    monkeypatch.setattr(agent, "EXIT_SECONDS", 0.6)
+    code, seconds = timed(True)
+    assert code == 1 and seconds < 0.3  # no end recorded: still running
+    (directory / agent.ENDED).write_text("{}")
+    code, seconds = timed(False)
+    assert code == 1 and seconds < 0.3
+    code, seconds = timed(True)
+    assert code == 1 and 0.6 <= seconds < 3 and directory.exists()  # it never exited
+    monkeypatch.setattr(agent, "EXIT_SECONDS", 30.0)
+    threading.Timer(0.5, runner.close).start()  # it exits
+    code, seconds = timed(True)
+    assert code == 0 and 0.4 <= seconds < 5 and not directory.exists()
+    capsys.readouterr()
+
+
 def test_a_runner_that_dies_holds_nothing_and_its_followers_learn_it(tmp_path):
     standing = lambda run: json.loads(command(tmp_path, "state", run, check=True).stdout)["state"]
     started = start(tmp_path, "dead", [{"op": "hold", "kind": "device"}, until_exists(tmp_path / "never")])
@@ -1244,18 +1401,19 @@ def _crate(directory: Path, version: str) -> Path:
     return directory
 
 
-def _build_plan(stage: Path, tree: str, *after: dict) -> list:
-    """Claim, install `stage`, build the crate's tests and record the build, then run them from
-    the output: a run of tree `tree`."""
+def _build_plan(stage: Path, tree: str, *after: dict, kept: tuple = ()) -> list:
+    """Claim, install `stage`, build the crate's tests and record the build, its provenance keeping
+    the executables `kept`, then run the tests from the output: a run of tree `tree`."""
     src, env = "{checkout:s}/src", {"CARGO_TARGET_DIR": "{checkout:s}/target"}
-    tests = run_op([sys.executable, "-m", "magnitude_rig.host", "tests", "--list", "{output:s}/tests.json"],
+    tests = run_op([sys.executable, "-m", "magnitude_rig.host", "tests", "--list", "{output:s}/tests.json",
+                    "--ran", "{output:s}/ran.json"],
                    stage, job="tests")
     tests["env"] = {"PYTHONPATH": str(AGENT.parents[2])}
     return [*_claim_and_install(stage, tree),
             {"op": "phase", "phase": "build-s"},
             {"op": "run", "argv": ["cargo", "test", "--message-format=short", "--no-run", "--release", "--offline",
                                    "-p", "my-lib"], "cwd": src, "env": env},
-            *_built(stage), tests, *after]
+            *_built(stage, kept), tests, *after]
 
 
 def _claim_and_install(stage: Path, tree: str) -> list:
@@ -1268,12 +1426,12 @@ def _claim_and_install(stage: Path, tree: str) -> list:
             {"op": "release", "kind": "install"}]
 
 
-def _built(stage: Path) -> list:
-    """Side `s`'s build provenance (a record that keeps no profile executable: the crate has
-    none) and the end of its build."""
+def _built(stage: Path, kept: tuple = ()) -> list:
+    """Side `s`'s build provenance (a record that keeps the profile executables `kept`, the
+    crate has none of its own) and the end of its build."""
     proven = str(stage.parent / "provenance.json")
-    write = "import json, sys; json.dump({'kept': []}, open(sys.argv[1], 'w'))"
-    return [run_op([sys.executable, "-c", write, proven], stage),
+    write = "import json, sys; json.dump({'kept': sys.argv[2:]}, open(sys.argv[1], 'w'))"
+    return [run_op([sys.executable, "-c", write, proven, *map(str, kept)], stage),
             {"op": "built", "side": "s", "release": True, "provenance": proven}]
 
 
@@ -1311,6 +1469,7 @@ def test_a_build_runs_from_its_output_releases_its_checkout_and_trims_what_no_ke
     output = tmp_path / "outputs" / "t2-b"
     listed = json.loads((output / agent.TESTS).read_text())  # its library's unit tests and its `here`
     assert len(listed) == 2 and {test["directory"] for test in listed} == {str(output / "src" / "lib")}
+    assert {test["binary"] for test in listed} == {"lib:lib:my_lib", "lib:test:here"}
     assert all(test["executable"].startswith(str(output / "target" / "release" / "deps")) for test in listed)
     held = {e["kind"] for e in status(tmp_path)["entries"] if e["run"] == "second"}
     assert "output:t2-b" in held and not any(kind.startswith("checkout:") for kind in held)  # released at its build's end
@@ -1323,6 +1482,77 @@ def test_a_build_runs_from_its_output_releases_its_checkout_and_trims_what_no_ke
     (tmp_path / "go").write_text("")
     assert ended(tmp_path, "second")["failed"] is None
     assert not output.exists()
+
+
+@needs_cargo
+def test_an_executable_the_build_trims_is_linked_into_its_output_first(tmp_path):
+    """Provenance keeps an executable no kept build references, left in the target (another
+    build's); the output is completed before the trim removes it, so the build never fails on
+    what the trim removed (b9e76b: another build's executable)."""
+    target = tmp_path / "checkouts" / "slot-0" / "target"
+    stage = _crate(tmp_path / "v1", "0.1.0")
+    start(tmp_path, "first", _build_plan(stage, "t1"))
+    assert ended(tmp_path, "first")["failed"] is None
+    stale = target / "release" / "deps" / "dropped-0123456789abcdef"
+    stale.write_text("#!/bin/sh\n")
+    stale.chmod(0o755)
+    start(tmp_path, "second", _build_plan(stage, "t1", kept=(stale,)))
+    result = ended(tmp_path, "second")
+    assert result["failed"] is None and result["codes"] == {"tests": 0}, result
+    assert not stale.exists()  # trimmed after its output was completed
+
+
+@needs_cargo
+def test_a_build_of_an_example_completes_its_output_with_what_its_provenance_kept(tmp_path):
+    """An example's build in a checkout that records its builds (as macOS lays one out with
+    debug info: a dSYM bundle beside each executable) links into its output every executable
+    its provenance record kept, the hashed one included, and the checkout keeps the example's
+    unit for the next build."""
+    stage = _crate(tmp_path / "v1", "0.1.0")
+    (stage / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["lib"]\nresolver = "2"\n\n[profile.release]\ndebug = true\nsplit-debuginfo = "packed"\n')
+    (stage / "lib" / "examples").mkdir()
+    (stage / "lib" / "examples" / "h2h.rs").write_text("fn main() { println!(\"{}\", my_lib::who()); }\n")
+    proven = str(tmp_path / "provenance.json")
+    keep = ("import json, os, sys; d = os.path.join(sys.argv[1], 'release', 'examples'); json.dump({'kept': "
+            "[os.path.join(d, n) for n in os.listdir(d) if '.' not in n] if os.path.isdir(d) else []}, "
+            "open(sys.argv[2], 'w'))")
+
+    def build(tree: str, *selected: str, after=()) -> list:
+        return [*_claim_and_install(stage, tree), {"op": "phase", "phase": "build-s"},
+                {"op": "run", "argv": ["cargo", "build", "--release", "--offline", "-p", "my-lib", *selected],
+                 "cwd": "{checkout:s}/src", "env": {"CARGO_TARGET_DIR": "{checkout:s}/target"}},
+                run_op([sys.executable, "-c", keep, "{checkout:s}/target", proven], tmp_path),
+                {"op": "built", "side": "s", "release": True, "provenance": proven}, *after]
+
+    start(tmp_path, "first", build("t1", "--lib"))  # from here on the checkout records its builds
+    assert ended(tmp_path, "first")["failed"] is None
+    start(tmp_path, "second", build("t2", "--example", "h2h", after=[until_exists(tmp_path / "go")]))
+    while not any("released checkout" in e.get("text", "") for e in events(tmp_path, "second")):
+        assert "ended" not in {e["event"] for e in events(tmp_path, "second")}, ended(tmp_path, "second")
+        time.sleep(0.1)
+    kept = json.loads(Path(proven).read_text())["kept"]
+    assert len(kept) == 2  # the example and its hashed unit entry
+    output = tmp_path / "outputs" / "t2-b" / "target" / "release" / "examples"
+    assert sorted(p.name for p in output.iterdir()) == sorted(os.path.basename(path) for path in kept)
+    assert all(os.path.exists(path) for path in kept)  # the checkout keeps the example's unit
+    (tmp_path / "go").write_text("")
+    assert ended(tmp_path, "second")["failed"] is None
+
+
+def test_an_unexpected_fault_fails_the_run_with_what_raised_it_and_where(tmp_path):
+    """A fault of the agent's own (here, a provenance record that was never written) ends the
+    run as a failure that names the exception, the path it names, and the code that raised it."""
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    missing = tmp_path / "provenance.json"
+    start(tmp_path, "run", [*_claim_and_install(stage, "t"), {"op": "phase", "phase": "build-s"},
+                            {"op": "built", "side": "s", "release": True, "provenance": str(missing)}])
+    failed = ended(tmp_path, "run")["failed"]
+    assert failed["phase"] == "build-s"
+    assert re.fullmatch(r"agent: FileNotFoundError: \[Errno 2\] No such file or directory: '%s' "
+                        r"at agent\.py:\d+ carry_out > agent\.py:\d+ operate > agent\.py:\d+ materialize" % re.escape(str(missing)),
+                        failed["detail"]), failed["detail"]
 
 
 def test_a_run_sharing_a_checkout_neither_trims_nor_records_it_nor_makes_room(tmp_path):
@@ -1353,22 +1583,57 @@ def test_a_run_sharing_a_checkout_neither_trims_nor_records_it_nor_makes_room(tm
     assert ended(tmp_path, "holder")["failed"] is None
 
 
-def test_a_suite_run_from_its_output_fails_with_its_first_failure(tmp_path):
+LIBTEST = """#!{python}
+import os, sys
+if sys.argv[1:2] == ["--list"]:
+    print(*(["c: test"] if "--ignored" in sys.argv else ["a: test", "b: test", "c: test"]), sep="\\n")
+    raise SystemExit(0)
+with open(os.environ["SEISMIC_TEST_RECORD"], "a") as record:
+    record.write("ask metal a\\nopen metal a\\nrun metal a\\nask metal b\\nnone metal b\\nopen metal \\n")
+print(os.getcwd() == os.environ["CARGO_MANIFEST_DIR"], sys.argv[1:])
+print("running 3 tests", "test a ... ok", "test b ... ok", "test c ... ignored",
+      "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out", sep="\\n")
+"""
+
+
+def test_a_suite_run_from_its_output_records_what_each_executable_ran(tmp_path):
     """`tests` runs each listed executable from its directory with CARGO_MANIFEST_DIR naming it,
-    and exits with the first failure."""
+    exits with the first failure, and records what each ran: libtest's outcomes and listing, and
+    from each test's record the backends it asked for, opened, worked on and selected none of, device use
+    on a thread no test names under that thread's name (here unnamed). An executable
+    without the libtest harness is one test, on its main thread; a selection runs only the
+    executables it keys, each on the tests it names."""
     host = lambda *argv: subprocess.run([sys.executable, "-m", "magnitude_rig.host", *argv], capture_output=True,
                                         text=True, env=dict(os.environ, PYTHONPATH=str(AGENT.parents[2])))
     (tmp_path / "pkg").mkdir()
     listed = []
-    for name, code in (("passes", 0), ("fails", 7)):
+    scripts = {"libtest": LIBTEST.format(python=sys.executable),
+               "bare": f"#!{sys.executable}\nimport os\nopen(os.environ['SEISMIC_TEST_RECORD'], 'a')"
+                       ".write('open cpu main\\nrun cpu main\\n')\nraise SystemExit(7)\n",
+               "unselected": f"#!{sys.executable}\nraise SystemExit(9)\n"}
+    for name, text in scripts.items():
         script = tmp_path / name
-        script.write_text(f"#!{sys.executable}\nimport os, sys\nprint(os.getcwd() == os.environ['CARGO_MANIFEST_DIR'], "
-                          f"sys.argv[1:])\nraise SystemExit({code})\n")
+        script.write_text(text)
         script.chmod(0o755)
-        listed.append({"executable": str(script), "directory": str(tmp_path / "pkg")})
+        listed.append({"executable": str(script), "directory": str(tmp_path / "pkg"), "binary": f"pkg:test:{name}"})
     (tmp_path / "tests.json").write_text(json.dumps(listed))
-    ran = host("tests", "--list", str(tmp_path / "tests.json"), "--", "filter")
-    assert ran.returncode == 7 and ran.stdout.count("True ['filter']") == 2
+    ran = host("tests", "--list", str(tmp_path / "tests.json"), "--ran", str(tmp_path / "ran.json"), "--", "filter")
+    assert ran.returncode == 7 and ran.stdout.count("True ['filter']") == 1
+    libtest, bare, _ = json.loads((tmp_path / "ran.json").read_text())
+    assert libtest == {"binary": "pkg:test:libtest", "executable": "libtest", "code": 0,
+                       "outcomes": {"a": "ok", "b": "ok", "c": "ignored"}, "counts": [2, 0, 1],
+                       "listed": ["a", "b", "c"], "ignored": ["c"],
+                       "executions": {"a": {"asked": ["metal"], "opened": ["metal"], "ran": ["metal"], "none": []},
+                                      "b": {"asked": ["metal"], "opened": [], "ran": [], "none": ["metal"]},
+                                      "": {"asked": [], "opened": ["metal"], "ran": [], "none": []}}}
+    assert bare["outcomes"] == {"": "FAILED"} and bare["listed"] == [""] and bare["counts"] is None
+    assert bare["executions"] == {"": {"asked": [], "opened": ["cpu"], "ran": ["cpu"], "none": []}}
+    (tmp_path / "selection.json").write_text(json.dumps({"pkg:test:libtest": ["a"], "pkg:test:bare": None}))
+    ran = host("tests", "--list", str(tmp_path / "tests.json"), "--ran", str(tmp_path / "ran.json"),
+               "--selection", str(tmp_path / "selection.json"), "--", "--include-ignored")
+    assert ran.returncode == 7 and "True ['--exact', 'a', '--include-ignored']" in ran.stdout
+    assert [record["binary"] for record in json.loads((tmp_path / "ran.json").read_text())] == \
+        ["pkg:test:libtest", "pkg:test:bare"]
 
 
 def test_the_disk_owner_removes_every_build_output_no_live_run_holds(tmp_path):
@@ -1394,3 +1659,102 @@ def test_an_output_a_dead_run_left_incomplete_is_discarded_and_a_complete_one_re
     assert partial.is_dir() and not (partial / "src").exists()  # held anew, empty
     assert (complete / "src").is_dir()
     end(holding)
+
+
+def test_a_step_refuses_a_volume_it_writes_outside_the_rig_root_too_full_to_run_on(tmp_path, monkeypatch):
+    """The step environment's TMPDIR (and on macOS the user's cache directory and crash reports)
+    on a volume of its own under `SYSTEM_FLOOR` is what the host's status reports and what a
+    step refuses on, naming it; the rig root's own volume, whose room `room` counts, never."""
+    root, scratch = tmp_path / "root", tmp_path / "scratch"
+    root.mkdir()
+    free = {str(root): (1, 1 << 30), str(scratch): (2, 1 << 30)}
+    monkeypatch.setattr(agent, "volume", lambda path: free.get(path, (1, 1 << 30)))
+    monkeypatch.setattr(agent.sys, "platform", "linux")
+    assert agent.short_volumes(str(root), {"TMPDIR": str(root)}) == []  # the rig root's: room's
+    short = agent.short_volumes(str(root), {"TMPDIR": str(scratch)})
+    assert short == [{"path": str(scratch), "free_bytes": 1 << 30}]
+    assert agent.short_reason(short).startswith(f"{scratch} has 1.1 GB free, under the 5.4 GB a run needs there")
+    free[str(scratch)] = (2, agent.SYSTEM_FLOOR)
+    assert agent.short_volumes(str(root), {"TMPDIR": str(scratch)}) == []
+    assert agent.report(str(root), [], env={"TMPDIR": str(scratch)})["short"] == []
+    free[str(scratch)] = (2, 0)
+    assert agent.report(str(root), [], env={"TMPDIR": str(scratch)})["short"][0]["free_bytes"] == 0
+    # A real volume with no room: the device filesystem, of its own and never free.
+    full = "/dev/rig-scratch" if os.uname().sysname == "Darwin" else "/proc/rig-scratch"
+    start(root, "full", [run_op([sys.executable, "-c", "print('ran')"], tmp_path, job="j", env={"TMPDIR": full})])
+    refused = ended(root, "full")
+    assert refused["codes"] == {} and refused["failed"]["detail"].startswith(f"{full} has 0.0 GB free")
+
+
+def test_the_rig_roots_volume_keeps_the_floor_out_of_its_room(tmp_path, monkeypatch):
+    """The rig root's volume, where a Mac's runs write their caches too, keeps `SYSTEM_FLOOR` free:
+    its room, which placement and eviction both count, is what lies beyond it, so a build that
+    fits only by eating the floor evicts first."""
+    gb = 10**9
+    _stale(tmp_path, "oldest", 6 * gb, 1000)
+    (tmp_path / "checkouts" / "mine").mkdir()
+    (tmp_path / "checkouts" / "mine" / agent.SOURCE).write_text("source")
+    _volume(monkeypatch, tmp_path, others=10 * gb)  # 4 GB beyond the floor beside the rig's 6 GB
+    assert agent.room_free(str(tmp_path)) == 4 * gb
+    assert agent.report(str(tmp_path), [("source", "tree", BUILD)])["room"]["available"] == 10 * gb
+    measured(tmp_path, size=5 * gb)  # fits in what is free only by eating the floor
+    building = session(tmp_path, "building")
+    assert claim(building, "source") == "mine"
+    evicted = building.evict("mine")
+    assert evicted["removed"] == ["checkouts/oldest"] and evicted["free_bytes"] == 10 * gb
+    end(building)
+
+
+def test_a_volume_is_found_for_any_path_a_step_environment_names(tmp_path, monkeypatch):
+    """A relative TMPDIR that does not exist is the volume of where it would be made, from the
+    working directory; a cache directory the system does not name is none."""
+    monkeypatch.chdir(tmp_path)
+    assert agent.volume("not/made/yet") == agent.volume(str(tmp_path))
+    monkeypatch.setattr(agent.sys, "platform", "darwin")
+    monkeypatch.setattr(agent.os, "confstr", lambda name: None)
+    assert agent.short_volumes(str(tmp_path), {"TMPDIR": "relative"}) == []
+
+
+def test_uv_sync_frozen_tries_offline_first_and_falls_back_online_on_cache_miss(tmp_path):
+    """`Runner.execute` fast-paths `uv sync --frozen` with `--offline`, skipping any network call
+    when cached, and falls back to online `uv sync --frozen` only when offline exits non-zero."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "uv-calls.txt"
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"with open({str(calls_log)!r}, 'a') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "if os.environ.get('FAIL_OFFLINE') == '1' and '--offline' in sys.argv:\n"
+        "    sys.exit(2)\n"
+        "sys.exit(0)\n"
+    )
+    fake_uv.chmod(0o755)
+    env_base = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+
+    # Case 1: offline succeeds -> only one uv call, with --offline.
+    start(tmp_path, "uv-hit", [
+        {"op": "phase", "phase": "build"},
+        run_op(["uv", "sync", "--frozen", "--no-editable", "--project", str(tmp_path)], tmp_path, env=env_base),
+    ])
+    hit = ended(tmp_path, "uv-hit")
+    assert hit["failed"] is None
+    assert calls_log.read_text().splitlines() == [
+        f"sync --offline --frozen --no-editable --project {tmp_path}",
+    ]
+
+    # Case 2: offline misses cache -> falls back to online without --offline.
+    calls_log.unlink()
+    start(tmp_path, "uv-miss", [
+        {"op": "phase", "phase": "build"},
+        run_op(["uv", "sync", "--frozen", "--no-editable", "--project", str(tmp_path)], tmp_path,
+               env={**env_base, "FAIL_OFFLINE": "1"}),
+    ])
+    miss = ended(tmp_path, "uv-miss")
+    assert miss["failed"] is None
+    assert calls_log.read_text().splitlines() == [
+        f"sync --offline --frozen --no-editable --project {tmp_path}",
+        f"sync --frozen --no-editable --project {tmp_path}",
+    ]

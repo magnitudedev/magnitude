@@ -26,10 +26,11 @@
 // Every dense operand is bound canonically (row-major, unit innermost stride),
 // so rows are addressed from their logical offsets. Activations are addressed
 // as the element's MSL scalar. Preparation is rounded explicitly by
-// element::Act before conversion to the history's physical operand type.
+// activation::Act before conversion to the history's physical operand type.
 
 #include "../core/activation.h"
 #include "../core/head.h"
+#include "../core/reduce.h"
 #include "../core/rotary.h"
 #include "../core/rounding.h"
 #include <seismic/slab.h>
@@ -72,28 +73,53 @@ inline rounding::Rounding key_rounding(bool kr, uint block, uint element, uint s
 }
 
 // The activation element's MSL scalar.
-typedef element::Act::native Scalar;
+typedef activation::Act::native Scalar;
 
 // The entry's head rows and their rotary pairs (`rotary::layout`).
 typedef rotary::layout<ATTENTION_W, SEISMIC_DIM_P, ATTENTION_ROTARY_FIRST, ATTENTION_ROTARY_ADJACENT> head_layout;
 typedef head_layout::table rotary_table;
 
 // Appends lane `lane`'s columns of one kv head row at history row
-// `destination` (the caller skips rows without a destination). The element
-// owns publication rounding and its storage payload; native casts do not
-// define a second semantic preparation recipe.
-inline void append(device Scalar *history, int destination, uint kv_head, uint lane,
+// `destination` (the caller skips rows without a destination). The history's
+// owner handle owns publication rounding and its storage payload.
+inline void append(element::Out<activation::Act> history, int destination, uint kv_head, uint lane,
     thread const float (&x)[ATTENTION_E]) {
     const ulong target = (ulong(destination) * SEISMIC_DIM_KV + kv_head) * ATTENTION_W + lane * ATTENTION_E;
-    ATTENTION_UNROLL
-    for (uint i = 0; i < ATTENTION_E; ++i)
-        reinterpret_cast<device element::Act::storage *>(history)[target + i] = element::Act::store(float(x[i]));
+    if constexpr (ATTENTION_E % 4 == 0) {
+        constexpr uint COUNT = ATTENTION_E % 4 == 0 ? ATTENTION_E : 0;
+        ATTENTION_UNROLL
+        for (uint i = 0; i < COUNT; i += 4)
+            history.put4(target + i, float4(x[i], x[i + 1], x[i + 2], x[i + 3]));
+    } else if constexpr (ATTENTION_E % 2 == 0) {
+        constexpr uint COUNT = ATTENTION_E % 2 == 0 ? ATTENTION_E : 0;
+        ATTENTION_UNROLL
+        for (uint i = 0; i < COUNT; i += 2)
+            history.put2(target + i, x[i], x[i + 1]);
+    } else {
+        ATTENTION_UNROLL
+        for (uint i = 0; i < ATTENTION_E; ++i)
+            history.put(target + i, x[i]);
+    }
 }
+
+// A dense plane as its owner's slab table, typed by the activation element: only the write path
+// (`dense_planes`) holds it; reads take its plain address table (`slab::reads`).
+typedef slab::Table<activation::Act> history_plane;
 
 // Keys per decode partition for a row seeing `total` keys: at least `span`,
 // and few enough that `parts` partitions cover the row. Never zero.
 inline uint partition_span(uint total, uint span, uint parts) {
     return metal::max(span, (total + parts - 1) / parts);
+}
+
+// The decode key rule (`attention.seismic`): a decode row's `units` (keys,
+// or the matrix form's key tiles: its visible ones, then its picks') give
+// partition p the contiguous run [p run, (p + 1) run) of them, run =
+// partition_span(units, floor, parts); the first decode_active partitions hold
+// any. The walks and the merge both take them from here.
+inline uint decode_active(uint units, uint floor, uint parts) {
+    const uint run = partition_span(units, floor, parts);
+    return (units + run - 1) / run;
 }
 
 constexpr uint sums_pow2(uint n) { return n <= 1 ? 1 : 2 * sums_pow2((n + 1) / 2); }
@@ -207,22 +233,17 @@ inline float divisor(device const float *sinks, ulong head, float maximum, float
 // The fixed-order merge of `count` partial attention states for one column
 // of query head `head`: state p is slot first + p * stride, with its
 // unnormalized output at partials[slot * W + column] (relative to its
-// maximum) and (maximum, denominator) at statistics[slot * 2]; with
-// `picked`, then one more state, an index-list source's (`prefill_picked`),
-// at slot `first` of `picked_partials` and `picked_statistics`. Empty states
+// maximum) and (maximum, denominator) at statistics[slot * 2]. Empty states
 // (denominator 0) are skipped; a column with no state attends to zero. The
 // merged state is normalized by `divisor` (with the head's sink, if any).
 inline float merge(device const float *partials, device const float *statistics,
-    ulong first, ulong stride, uint count, uint column, device const float *sinks, ulong head,
-    bool picked, device const float *picked_partials, device const float *picked_statistics) {
+    ulong first, ulong stride, uint count, uint column, device const float *sinks, ulong head) {
     float maximum = -INFINITY;
     for (uint p = 0; p < count; ++p) {
         const ulong slot = first + p * stride;
         if (statistics[slot * 2 + 1] > 0.0f)
             maximum = metal::max(maximum, statistics[slot * 2]);
     }
-    if (picked && picked_statistics[first * 2 + 1] > 0.0f)
-        maximum = metal::max(maximum, picked_statistics[first * 2]);
     float denominator = 0.0f;
     float accumulated = 0.0f;
     for (uint p = 0; p < count; ++p) {
@@ -233,11 +254,6 @@ inline float merge(device const float *partials, device const float *statistics,
             denominator = metal::fma(d, weight, denominator);
             accumulated = metal::fma(partials[slot * ATTENTION_W + column], weight, accumulated);
         }
-    }
-    if (picked && picked_statistics[first * 2 + 1] > 0.0f) {
-        const float weight = metal::fast::exp2(picked_statistics[first * 2] - maximum);
-        denominator = metal::fma(picked_statistics[first * 2 + 1], weight, denominator);
-        accumulated = metal::fma(picked_partials[first * ATTENTION_W + column], weight, accumulated);
     }
     return accumulated / divisor(sinks, head, maximum, denominator);
 }
@@ -274,9 +290,9 @@ template <bool NORM>
 inline void rounded_head_rotary(device const Scalar *raw, device const float *norm, thread const rotary_table &table,
     float epsilon, rounding::Rounding key_rounding, uint lane, thread float (&x)[ATTENTION_E]) {
     head_norm<NORM>(raw, norm, epsilon, lane, x);
-    rounding::hold_lanes<element::Act>(x, key_rounding);
+    rounding::hold_lanes<activation::Act>(x, key_rounding);
     head_layout::rotate(table, lane, x);
-    rounding::hold_lanes<element::Act>(x, key_rounding);
+    rounding::hold_lanes<activation::Act>(x, key_rounding);
     rounding::round_lanes<ATTENTION_E>(x, key_rounding);
 }
 
@@ -284,8 +300,9 @@ inline void rounded_head_rotary(device const Scalar *raw, device const float *no
 // its own launch after the entry has stored every query head's ungated
 // output: threadgroup (row, query head), thread p turns pair p back by the
 // row's negated angles (`output_rotary`), in F32, and publishes it again.
-inline void output_rotary(device Scalar *result, device const int *coordinates, device const int *components,
-    device const float *frequencies, device const float *amplitudes, ulong row, ulong head, uint pair) {
+inline void output_rotary(element::Out<activation::Act> result, device const int *coordinates,
+    device const int *components, device const float *frequencies, device const float *amplitudes, ulong row,
+    ulong head, uint pair) {
     if (pair >= SEISMIC_DIM_P)
         return;
     const uint lo = head_layout::lead(pair);
@@ -293,10 +310,11 @@ inline void output_rotary(device Scalar *result, device const int *coordinates, 
     float c;
     const float s = -rotary::sincos(float(coordinates[row * 4 + components[pair]]) * frequencies[pair], c);
     const float cosine = c * amplitudes[pair], sine = s * amplitudes[pair];
-    device Scalar *out = result + (row * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP + head) * ATTENTION_W;
-    const float low = float(out[lo]), high = float(out[hi]);
-    out[lo] = Scalar(low * cosine - high * sine);
-    out[hi] = Scalar(high * cosine + low * sine);
+    const element::Out<activation::Act> out =
+        result.offset((row * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP + head) * ATTENTION_W);
+    const float low = out.at(lo), high = out.at(hi);
+    out.put(lo, low * cosine - high * sine);
+    out.put(hi, high * cosine + low * sine);
 }
 
 // One head row normalized and rotated by its own table.
@@ -318,6 +336,33 @@ inline void rounded_head_rotary(device const Scalar *raw, device const float *no
     rounded_head_rotary<NORM>(raw, norm, table, epsilon, key_rounding, lane, x);
 }
 
+// The lane's E columns of batch row `token`'s prepared key (KEY) or value for
+// kv head `kv_head`, before history holds them (`held`): the one preparation
+// of a fresh row, for its append and every read of it. A key takes the
+// entry's trained rounding (`rounded_head_rotary`; none for an entry without
+// KR); a stored-key value is the prepared key. `table` is the row's rotary
+// table, which a value does not read. The whole simdgroup calls it.
+template <bool KEY>
+inline void fresh_row(device const Scalar *key, device const Scalar *value, device const float *key_norm,
+    device const float *value_norm, thread const rotary_table &table, ulong token, uint kv_head, float epsilon,
+    rounding::Rounding key_rounding, uint lane, thread float (&x)[ATTENTION_E]) {
+    const ulong at = (token * SEISMIC_DIM_KV + kv_head) * ATTENTION_W;
+    if (KEY || ATTENTION_STORED_KEY)
+        rounded_head_rotary<ATTENTION_NORM>(key + at, key_norm, table, epsilon, key_rounding, lane, x);
+    else
+        head_norm<ATTENTION_VALUE_NORM>(value + at, value_norm, epsilon, lane, x);
+}
+
+// `fresh_row` with the row's own table.
+template <bool KEY>
+inline void fresh_row(device const Scalar *key, device const Scalar *value, device const float *key_norm,
+    device const float *value_norm, device const int *coordinates, device const int *components,
+    device const float *frequencies, device const float *amplitudes, ulong token, uint kv_head, float epsilon,
+    rounding::Rounding key_rounding, uint lane, thread float (&x)[ATTENTION_E]) {
+    const rotary_table table(coordinates + token * 4, components, frequencies, amplitudes, lane);
+    fresh_row<KEY>(key, value, key_norm, value_norm, table, token, kv_head, epsilon, key_rounding, lane, x);
+}
+
 // Publishes one decode partition when the G query heads of a kv head split
 // into SLICES slices of H heads: simdgroup s holds the heads of slice
 // s % SLICES over key group s / SLICES (one of SIMDS / SLICES contiguous
@@ -335,7 +380,32 @@ inline void publish_slices(thread const float (&maximum)[H], thread const float 
     constexpr uint W = ATTENTION_W;
     constexpr uint E = ATTENTION_E;
     constexpr uint GROUPS = SIMDS / SLICES;
-    const uint slice = simd % SLICES;
+    if constexpr (GROUPS == 1) {
+        ATTENTION_UNROLL
+        for (uint h = 0; h < H; ++h) {
+            const ulong slot = first + (simd * H + h) * PARTS;
+            device float *dst = partials + slot * W + lane * E;
+            if constexpr (E % 4 == 0) {
+                constexpr uint COUNT = E % 4 == 0 ? E : 0;
+                ATTENTION_UNROLL
+                for (uint i = 0; i < COUNT; i += 4)
+                    *reinterpret_cast<device float4 *>(dst + i) =
+                        float4(output[h][i], output[h][i + 1], output[h][i + 2], output[h][i + 3]);
+            } else if constexpr (E % 2 == 0) {
+                constexpr uint COUNT = E % 2 == 0 ? E : 0;
+                ATTENTION_UNROLL
+                for (uint i = 0; i < COUNT; i += 2)
+                    *reinterpret_cast<device float2 *>(dst + i) = float2(output[h][i], output[h][i + 1]);
+            } else {
+                ATTENTION_UNROLL
+                for (uint i = 0; i < E; ++i)
+                    dst[i] = output[h][i];
+            }
+            if (lane == 0)
+                *reinterpret_cast<device float2 *>(statistics + slot * 2) = float2(maximum[h], denominator[h]);
+        }
+        return;
+    }
     if (lane == 0) {
         ATTENTION_UNROLL
         for (uint h = 0; h < H; ++h) {
@@ -344,93 +414,83 @@ inline void publish_slices(thread const float (&maximum)[H], thread const float 
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint STAT_STRIDE = SLICES * H * 2;
+    constexpr uint W4 = W / 4;
     ATTENTION_UNROLL
     for (uint h = 0; h < H; ++h) {
-        float partition_maximum = -INFINITY;
-        for (uint group = 0; group < GROUPS; ++group) {
-            const uint s = group * SLICES + slice;
-            if (states[(s * H + h) * 2 + 1] > 0.0f)
-                partition_maximum = metal::max(partition_maximum, states[(s * H + h) * 2]);
-        }
-        const float weight = denominator[h] > 0.0f
-            ? metal::fast::exp2(maximum[h] - partition_maximum) : 0.0f;
         ATTENTION_UNROLL
         for (uint i = 0; i < E; ++i)
-            columns[simd * W + lane * E + i] = output[h][i] * weight;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint item = thread_index; item < SLICES * W; item += SIMDS * 32) {
-            const uint item_slice = item / W;
-            const uint column = item % W;
-            float sum = 0.0f;
-            for (uint group = 0; group < GROUPS; ++group)
-                sum += columns[(group * SLICES + item_slice) * W + column];
-            partials[(first + (item_slice * H + h) * PARTS) * W + column] = sum;
-        }
+            columns[simd * W + lane * E + i] = output[h][i];
         if (thread_index < SLICES) {
             const uint item_slice = thread_index;
+            threadgroup float *slice_states = states + (item_slice * H + h) * 2;
+            float group_max[GROUPS];
+            float group_denom[GROUPS];
             float slice_maximum = -INFINITY;
+            ATTENTION_UNROLL
             for (uint group = 0; group < GROUPS; ++group) {
-                const uint s = group * SLICES + item_slice;
-                if (states[(s * H + h) * 2 + 1] > 0.0f)
-                    slice_maximum = metal::max(slice_maximum, states[(s * H + h) * 2]);
+                const float m = slice_states[group * STAT_STRIDE];
+                const float d = slice_states[group * STAT_STRIDE + 1];
+                group_max[group] = m;
+                group_denom[group] = d;
+                if (d > 0.0f)
+                    slice_maximum = metal::max(slice_maximum, m);
             }
             float total_denominator = 0.0f;
+            ATTENTION_UNROLL
             for (uint group = 0; group < GROUPS; ++group) {
-                const uint s = group * SLICES + item_slice;
-                const float d = states[(s * H + h) * 2 + 1];
-                if (d > 0.0f)
-                    total_denominator = metal::fma(d,
-                        metal::fast::exp2(states[(s * H + h) * 2] - slice_maximum), total_denominator);
+                const float d = group_denom[group];
+                float weight = 0.0f;
+                if (d > 0.0f) {
+                    weight = metal::fast::exp2(group_max[group] - slice_maximum);
+                    total_denominator = metal::fma(d, weight, total_denominator);
+                }
+                slice_states[group * STAT_STRIDE] = weight;
             }
             const ulong slot = first + (item_slice * H + h) * PARTS;
-            statistics[slot * 2] = slice_maximum;
-            statistics[slot * 2 + 1] = total_denominator;
+            *reinterpret_cast<device float2 *>(statistics + slot * 2) = float2(slice_maximum, total_denominator);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint item = thread_index; item < SLICES * W4; item += SIMDS * 32) {
+            const uint item_slice = SLICES == 1 ? 0u : item / W4;
+            const uint col4 = SLICES == 1 ? item : item % W4;
+            const uint col = col4 * 4;
+            threadgroup const float *slice_weights = states + (item_slice * H + h) * 2;
+            threadgroup const float *col_base = columns + item_slice * W + col;
+            float4 sum = float4(0.0f);
+            ATTENTION_UNROLL
+            for (uint group = 0; group < GROUPS; ++group) {
+                const float weight = slice_weights[group * STAT_STRIDE];
+                if (weight > 0.0f) {
+                    threadgroup const float *src = col_base + group * SLICES * W;
+                    sum = metal::fma(float4(src[0], src[1], src[2], src[3]), float4(weight), sum);
+                }
+            }
+            const ulong slot = first + (item_slice * H + h) * PARTS;
+            *reinterpret_cast<device float4 *>(partials + slot * W + col) = sum;
+        }
+        if (h + 1u < H)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// Span `span` of `row`'s keys: visible history spans 0..R-1, then the fresh
-// span R, which is empty for a layer without fresh rows.
-inline void form_span(device const int *visible, device const int *fresh, ulong row, ulong spans, ulong span,
-    thread int &lo, thread int &hi) {
-    if (span < spans) {
-        lo = visible[(row * spans + span) * 2];
-        hi = visible[(row * spans + span) * 2 + 1];
-    } else if (ATTENTION_FRESH) {
-        lo = fresh[row * 2];
-        hi = fresh[row * 2 + 1];
-    } else {
-        lo = 0;
-        hi = 0;
-    }
-}
-
-// Span `span` of the decode rows [row0, row0 + tokens) below `rows` (a decode
-// row tile): the union [lo, hi) of the rows' non-empty intervals and their
-// intersection [common_lo, common_hi). One row's is its own interval.
-struct tile_interval {
+// The rows [lo, hi) of one span of a row's keys.
+struct key_span {
     int lo;
     int hi;
-    int common_lo;
-    int common_hi;
 };
-inline tile_interval tile_span(device const int *visible, device const int *fresh, ulong row0, uint tokens,
-    ulong rows, ulong spans, ulong span) {
-    tile_interval interval{0x7fffffff, int(0x80000000), int(0x80000000), 0x7fffffff};
-    for (ulong row = row0; row < metal::min(row0 + tokens, rows); ++row) {
-        int lo, hi;
-        form_span(visible, fresh, row, spans, span, lo, hi);
-        interval.common_lo = metal::max(interval.common_lo, lo);
-        interval.common_hi = metal::min(interval.common_hi, hi);
-        if (hi > lo) {
-            interval.lo = metal::min(interval.lo, lo);
-            interval.hi = metal::max(interval.hi, hi);
-        }
-    }
-    if (interval.hi <= interval.lo)
-        interval.lo = interval.hi = 0;
-    return interval;
+
+// Span `span` of `row`'s keys: visible history spans 0..R-1, then the fresh
+// span R, which is empty for a layer without fresh rows. Returned by value:
+// a member function's caller stores it in its own fields, which Metal 4.1
+// reaches through `this` in no stated address space and so cannot bind to
+// a `thread` reference.
+inline key_span form_span(device const int *visible, device const int *fresh, ulong row, ulong spans, ulong span) {
+    if (span < spans)
+        return key_span{visible[(row * spans + span) * 2], visible[(row * spans + span) * 2 + 1]};
+    if (ATTENTION_FRESH)
+        return key_span{fresh[row * 2], fresh[row * 2 + 1]};
+    return key_span{0, 0};
 }
 
 // The span table is walked cooperatively: every lane of a simdgroup calls
@@ -438,74 +498,111 @@ inline tile_interval tile_span(device const int *visible, device const int *fres
 // R spans (a selected read's decode rows see hundreds of runs) costs R / 32
 // loads a lane rather than a serial walk.
 
-// The keys a decode row tile sees: its spans' unions.
-inline uint tile_total(device const int *visible, device const int *fresh, ulong row0, uint tokens, ulong rows,
-    ulong spans, uint lane) {
-    uint total = 0;
-    for (ulong index = lane; index <= spans; index += 32) {
-        const tile_interval interval = tile_span(visible, fresh, row0, tokens, rows, spans, index);
-        total += uint(interval.hi - interval.lo);
-    }
-    return simd_sum(total);
-}
-
-// Where key `key` of a decode row tile's key sequence lies: the first span
-// whose keys reach past it and the keys before that span. Past the last key,
-// span spans + 1 and the tile's key count.
-struct span_start {
-    ulong span;
-    uint offset;
-};
-inline span_start tile_locate(device const int *visible, device const int *fresh, ulong row0, uint tokens,
-    ulong rows, ulong spans, uint key, uint lane) {
-    uint offset = 0;
-    for (ulong base = 0; base <= spans; base += 32) {
-        const ulong index = base + lane;
-        uint length = 0;
-        if (index <= spans) {
-            const tile_interval interval = tile_span(visible, fresh, row0, tokens, rows, spans, index);
-            length = uint(interval.hi - interval.lo);
-        }
-        const uint before = offset + simd_prefix_exclusive_sum(length);
-        const uint hits = uint(uint64_t(simd_ballot(index <= spans && key < before + length)));
-        if (hits != 0) {
-            const uint at = metal::ctz(hits);
-            return span_start{base + at, simd_shuffle(before, ushort(at))};
-        }
-        offset += simd_sum(length);
-    }
-    return span_start{spans + 1, offset};
-}
-
-// The KEYS-key tiles of a decode row tile's keys [first, last) (its spans'
-// unions, in `form_span` order): each span's part of the range is tiled
-// separately.
-inline uint form_tiles(device const int *visible, device const int *fresh, ulong row0, uint tokens, ulong rows,
-    ulong spans, uint first, uint last, uint keys, uint lane) {
-    uint tiles = 0;
-    const span_start start = tile_locate(visible, fresh, row0, tokens, rows, spans, first, lane);
-    uint offset = start.offset;
-    for (ulong index = start.span; index <= spans && offset < last; ++index) {
-        const tile_interval interval = tile_span(visible, fresh, row0, tokens, rows, spans, index);
-        const uint length = uint(metal::max(interval.hi - interval.lo, 0));
-        const uint begin = metal::max(first, offset);
-        const uint end = metal::min(last, offset + length);
-        if (begin < end)
-            tiles += (end - begin + keys - 1) / keys;
-        offset += length;
-    }
-    return tiles;
-}
-
-// The total number of keys a row sees under `form_span`.
+// The total number of keys a row sees under `form_span` (`reduce::span_total`).
 inline uint form_total(device const int *visible, device const int *fresh, ulong row, ulong spans, uint lane) {
-    return tile_total(visible, fresh, row, 1, row + 1, spans, lane);
+    return reduce::span_total(spans + 1, [&](ulong index) {
+        const key_span keys = form_span(visible, fresh, row, spans, index);
+        return uint(metal::max(keys.hi - keys.lo, 0));
+    }, lane);
 }
 
-// Where key `key` of a row's keys under `form_span` lies (`tile_locate`).
+// Where key `key` of a row's keys under `form_span` lies (`reduce::span_locate`):
+// the first span whose keys reach past it and the keys before that span. Past
+// the last key, span spans + 1 and the row's key count.
+typedef reduce::Located span_start;
 inline span_start form_locate(device const int *visible, device const int *fresh, ulong row, ulong spans, uint key,
     uint lane) {
-    return tile_locate(visible, fresh, row, 1, row + 1, spans, key, lane);
+    return reduce::span_locate(spans + 1, key, [&](ulong index) {
+        const key_span keys = form_span(visible, fresh, row, spans, index);
+        return uint(metal::max(keys.hi - keys.lo, 0));
+    }, lane);
+}
+
+// Whether row `row`'s key sequence is a prefix of row `lead`'s: the same keys
+// at the same positions as far as it reaches (rows of one sequence, as a
+// verify block's are). Every span before the row's last non-empty one is the
+// lead's, and that one starts where the lead's does and ends no later.
+inline bool form_prefix(device const int *visible, device const int *fresh, ulong row, ulong lead, ulong spans,
+    uint lane) {
+    int last = -1;
+    for (ulong index = lane; index <= spans; index += 32) {
+        const key_span keys = form_span(visible, fresh, row, spans, index);
+        if (keys.hi > keys.lo)
+            last = metal::max(last, int(index));
+    }
+    last = simd_max(last);
+    bool prefix = true;
+    for (ulong index = lane; index <= spans && int(index) <= last; index += 32) {
+        const key_span keys = form_span(visible, fresh, row, spans, index);
+        const key_span lead_keys = form_span(visible, fresh, lead, spans, index);
+        const bool empty = keys.hi <= keys.lo, lead_empty = lead_keys.hi <= lead_keys.lo;
+        if (int(index) < last)
+            prefix = prefix && (empty ? lead_empty : (keys.lo == lead_keys.lo && keys.hi == lead_keys.hi));
+        else
+            prefix = prefix && keys.lo == lead_keys.lo && keys.hi <= lead_keys.hi;
+    }
+    return simd_all(prefix);
+}
+
+// A key group's cursor over a decode row's keys in `form_span` order
+// (history spans 0..R-1, then the fresh span R): on span `span`, `length`
+// keys from row `lo` at key offset `offset`, holding the slab `slab` of the
+// last history row it reached, rows [slab_lo, slab_hi) (none before one).
+// Dense decode reads a key group's keys through it in position order, so it
+// takes them in batches at fixed positions of the row's sequence, whichever
+// of its keys are still fresh and wherever its spans and slabs fall.
+struct key_cursor {
+    device const int *visible;
+    device const int *fresh;
+    ulong row;
+    ulong spans;
+    uint slab_rows;
+    uint span;
+    uint offset;
+    uint length;
+    int lo;
+    uint slab;
+    uint slab_lo;
+    uint slab_hi;
+
+    // Moves the cursor to key `position` (at or past its own) and returns
+    // the key's row: a history row while `historical`, whose slab the cursor
+    // then holds (`moved` when that changed it), else a row of the batch.
+    // Rows, slabs and spans are 32-bit (history rows are below 2^31: `lo` is
+    // an int): dense decode keeps the cursor live across its key loop.
+    inline ulong seek(uint position, thread bool &moved) {
+        while (position >= offset + length) {
+            offset += length;
+            ++span;
+            const key_span keys = form_span(visible, fresh, row, spans, span);
+            lo = keys.lo;
+            length = uint(metal::max(keys.hi - keys.lo, 0));
+        }
+        const uint token = uint(lo) + (position - offset);
+        moved = historical() && (token < slab_lo || token >= slab_hi);
+        if (moved) {
+            slab = token / slab_rows;
+            slab_lo = slab * slab_rows;
+            slab_hi = slab_lo + slab_rows;
+        }
+        return ulong(token);
+    }
+
+    inline bool historical() const { return span < spans; }
+};
+
+// A key group's cursor on key `first` of `row`'s keys (`form_locate`). The
+// whole simdgroup calls it.
+inline key_cursor form_cursor(device const int *visible, device const int *fresh, ulong row, ulong spans,
+    ulong slab_rows, uint first, uint lane) {
+    const span_start start = form_locate(visible, fresh, row, spans, first, lane);
+    key_cursor cursor{visible, fresh, row, spans, uint(slab_rows), uint(start.span), start.offset, 0, 0, 0, 1, 0};
+    if (cursor.span <= spans) {
+        const key_span keys = form_span(visible, fresh, row, spans, cursor.span);
+        cursor.lo = keys.lo;
+        cursor.length = uint(metal::max(keys.hi - keys.lo, 0));
+    }
+    return cursor;
 }
 
 // The gate of one attended column of query head `head` of `row`: value
@@ -522,88 +619,110 @@ inline float gate_logit(device const Scalar *query, device const Scalar *gate, u
 }
 
 // An attended column times its gate `g` (`gate_logit`): sigmoid, or softplus
-// when `softplus`. Rounded to the activation.
-inline Scalar gated(float attended, float g, bool softplus) {
+// when `softplus`. The result's owner rounds it to the activation as it publishes it.
+inline float gated(float attended, float g, bool softplus) {
     if (ATTENTION_I == 0 && ATTENTION_U == 0)
-        return Scalar(attended);
-    return Scalar(softplus ? attended * (metal::max(g, 0.0f) + metal::log(1.0f + metal::exp(-metal::abs(g))))
-                           : attended / (1.0f + metal::exp(-g)));
+        return attended;
+    return softplus ? attended * (metal::max(g, 0.0f) + metal::log(1.0f + metal::exp(-metal::abs(g))))
+                    : attended / (1.0f + metal::exp(-g));
 }
 
 // One attended column of query head `head` of `row` times its gate.
-inline Scalar gate_output(device const Scalar *query, device const Scalar *gate, ulong row, ulong head,
+inline float gate_output(device const Scalar *query, device const Scalar *gate, ulong row, ulong head,
     uint column, float attended, bool softplus) {
     return gated(attended, gate_logit(query, gate, row, head, column), softplus);
 }
 
-// The decode merge of one (query head, row) over 32 of its columns, one
-// simdgroup per threadgroup and one lane per column: the row's non-empty
-// partitions in partition order, then the gate. The partition weights
-// exp2(maximum_p - maximum) are formed once per threadgroup in `weights`
-// (2 * PARTS floats: weight, denominator); every lane then carries `merge`'s
-// ordered chains for its column, so the result is `merge`'s (with the head's
-// sink, if any, against the merged maximum). A row that sees no key attends
-// to zero. The partitions split the row's key sequence: its visible keys,
-// then its PICKS index-list picks (`decode_matrix`).
-//
-// Few threads cover a whole launch, so a load at a time would leave every
-// partition a memory round trip: once the row's partitions are known, the
-// gate, the statistics and the first BATCH partitions' partials issue
-// together, and each later batch issues all its loads before its chains
-// consume them.
-template <uint SPAN, uint PARTS, uint TOKENS, uint PICKS = 0>
+// Column `column` of a finished output row (`attended`, beside its rotary
+// partner's `other`) turned back by the row's negated angles, in F32: the
+// output rotary (RO = 1) of a row whose columns are all at hand
+// (`decode_output`, `decode_shared`'s direct publication; `output_rotary`
+// turns a published row).
+inline float turned_back(float attended, float other, uint column, ulong row, device const int *coordinates,
+    device const int *components, device const float *frequencies, device const float *amplitudes) {
+    const uint pair = head_layout::pair(column);
+    float c;
+    const float s = -rotary::sincos(float(coordinates[row * 4 + components[pair]]) * frequencies[pair], c);
+    const float cosine = c * amplitudes[pair], sine = s * amplitudes[pair];
+    return head_layout::leads(column) ? attended * cosine - other * sine : attended * cosine + other * sine;
+}
+
+// The decode merge of one (query head, row): one threadgroup of W threads
+// (W / 32 simdgroups, one thread per column), whose first simdgroup computes
+// the active partition count, partition weights exp2(maximum_p - maximum) in
+// `weights` (PARTS floats, 0 for empty partitions), and inverse divisor once
+// per head row; every thread then accumulates its column's partials in
+// partition order, normalizes by `shared_inv_divisor`, and applies the output
+// rotary (with ROTATED, in F32 via `row_values`, W floats of threadgroup
+// memory) and the gate. A row that sees no key attends to zero. The partitions
+// split the row's key sequence: its visible keys, then its PICKS index-list
+// picks (`decode_matrix`, `decode_shared`).
+template <uint SPAN, uint PARTS, uint GRID_KEYS, uint PICKS = 0, bool ROTATED = false>
 inline void decode_output(device const Scalar *query, device const Scalar *gate, device const int *visible,
-    device const int *fresh, device Scalar *result, device const float *partials,
-    device const float *statistics, threadgroup float *weights, ulong spans, ulong rows, ulong head, ulong row,
-    uint column, uint lane, bool softplus, device const float *sinks = nullptr) {
+    device const int *fresh, element::Out<activation::Act> result, device const float *partials,
+    device const float *statistics, threadgroup float *weights, threadgroup uint &shared_active,
+    threadgroup float &shared_inv_divisor, ulong spans, ulong head, ulong row, uint column, uint lane,
+    bool softplus, device const float *sinks = nullptr, threadgroup float *row_values = nullptr,
+    device const int *coordinates = nullptr, device const int *components = nullptr,
+    device const float *frequencies = nullptr, device const float *amplitudes = nullptr,
+    uint eff_parts = PARTS) {
     constexpr uint W = ATTENTION_W;
     constexpr uint KV = SEISMIC_DIM_KV;
     constexpr uint G = ATTENTION_QUERY_GROUP;
-    // The partitions of the row's tile (TOKENS of the launch's `rows` in the
-    // matrix form; one row otherwise).
-    const ulong row0 = row / TOKENS * TOKENS;
-    const uint total = tile_total(visible, fresh, row0, TOKENS, rows, spans, lane) + PICKS;
-    const uint span_keys = partition_span(total, SPAN, PARTS);
-    const uint active = (total + span_keys - 1) / span_keys;
-    const ulong first = (row * KV * G + head) * PARTS;
-    constexpr uint BATCH = PARTS < 64 ? PARTS : 64;
+    const ulong first = (row * KV * G + head) * eff_parts;
     const float g = gate_logit(query, gate, row, head, column);
-    float values[BATCH];
-    ATTENTION_UNROLL
-    for (uint i = 0; i < BATCH; ++i)
-        values[i] = i < active ? partials[(first + i) * W + column] : 0.0f;
-    float maximum = -INFINITY;
-    for (uint p = lane; p < active; p += 32) {
-        if (statistics[(first + p) * 2 + 1] > 0.0f)
-            maximum = metal::max(maximum, statistics[(first + p) * 2]);
-    }
-    maximum = simd_max(maximum);
-    for (uint p = lane; p < active; p += 32) {
-        const float d = statistics[(first + p) * 2 + 1];
-        weights[2 * p] = d > 0.0f ? metal::fast::exp2(statistics[(first + p) * 2] - maximum) : 0.0f;
-        weights[2 * p + 1] = d;
+    if (column < 32) {
+        // The row's partitions that hold its keys (`decode_active`): the matrix
+        // form's (GRID_KEYS the tile's keys, else 0) runs of its tiles, its
+        // visible tiles then its picks' (each GRID_KEYS picks a tile), at least
+        // SPAN keys a partition; the other forms' runs of its keys.
+        const uint total = form_total(visible, fresh, row, spans, lane);
+        uint active;
+        if constexpr (GRID_KEYS > 0) {
+            static_assert(SPAN % GRID_KEYS == 0, "a partition's floor is whole key tiles");
+            const uint tiles = (total + GRID_KEYS - 1) / GRID_KEYS + (PICKS + GRID_KEYS - 1) / GRID_KEYS;
+            active = decode_active(tiles, SPAN / GRID_KEYS, eff_parts);
+        } else {
+            active = decode_active(total + PICKS, SPAN, eff_parts);
+        }
+        float maximum = -INFINITY;
+        for (uint p = lane; p < active; p += 32) {
+            if (statistics[(first + p) * 2 + 1] > 0.0f)
+                maximum = metal::max(maximum, statistics[(first + p) * 2]);
+        }
+        maximum = simd_max(maximum);
+        float denominator = 0.0f;
+        for (uint p = lane; p < active; p += 32) {
+            const float d = statistics[(first + p) * 2 + 1];
+            const float w = d > 0.0f ? metal::fast::exp2(statistics[(first + p) * 2] - maximum) : 0.0f;
+            weights[p] = w;
+            denominator = metal::fma(d, w, denominator);
+        }
+        denominator = simd_sum(denominator);
+        if (lane == 0) {
+            shared_active = active;
+            shared_inv_divisor = 1.0f / divisor(sinks, head, maximum, denominator);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float denominator = 0.0f;
+    const uint active = shared_active;
     float accumulated = 0.0f;
-    for (uint p0 = 0; p0 < active; p0 += BATCH) {
-        if (p0 > 0) {
-            ATTENTION_UNROLL
-            for (uint i = 0; i < BATCH; ++i)
-                values[i] = p0 + i < active ? partials[(first + p0 + i) * W + column] : 0.0f;
-        }
-        ATTENTION_UNROLL
-        for (uint i = 0; i < BATCH; ++i) {
-            const uint p = p0 + i;
-            if (p < active && weights[2 * p + 1] > 0.0f) {
-                const float weight = weights[2 * p];
-                denominator = metal::fma(weights[2 * p + 1], weight, denominator);
-                accumulated = metal::fma(values[i], weight, accumulated);
-            }
-        }
+    for (uint p = 0; p < active; ++p) {
+        const float w = weights[p];
+        if (w > 0.0f)
+            accumulated = metal::fma(partials[(first + p) * W + column], w, accumulated);
     }
-    const float attended = accumulated / divisor(sinks, head, maximum, denominator);
-    result[(row * KV * G + head) * W + column] = gated(attended, g, softplus);
+    float attended = accumulated * shared_inv_divisor;
+    if (ROTATED) {
+        // The merged row's pair of this column, turned back by the row's
+        // negated angles (`output_rotary`).
+        row_values[column] = attended;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (head_layout::rotated(column))
+            attended = turned_back(attended, row_values[head_layout::partner(column)], column, row, coordinates,
+                components, frequencies, amplitudes);
+    }
+    result.put((row * KV * G + head) * W + column, gated(attended, g, softplus));
 }
 
 #include "history.h"
@@ -735,11 +854,13 @@ struct decode_slab_tile {
     uint first_offset;
     uint rows;
 
-    inline decode_slab_tile(device const ulong *table, ulong rows_per_slab, int first)
-        : table(table), rows(uint(rows_per_slab)) {
-        slab_index = uint(first) / rows;
-        first_offset = uint(first) - slab_index * rows;
-        base = slab::region<T>(table, slab_index);
+    inline decode_slab_tile(device const ulong *table, ulong rows_per_slab, int first, bool live = true)
+        : table(table), base(nullptr), slab_index(0), first_offset(0), rows(uint(rows_per_slab)) {
+        if (live) {
+            slab_index = uint(first) / rows;
+            first_offset = uint(first) - slab_index * rows;
+            base = slab::region<T>(table, slab_index);
+        }
     }
 
     inline device const T *row(uint k, ulong elements) const {
@@ -820,11 +941,12 @@ struct prefill_run {
 
 // The plane a dense entry reads history values from: its value plane, or
 // the key plane for stored-key values (whose value plane has no rows).
-inline device const ulong *values_plane(device const ulong *history_key, device const ulong *history_value) {
+inline device const history_plane *values_plane(device const history_plane *history_key,
+    device const history_plane *history_value) {
     return ATTENTION_STORED_KEY ? history_key : history_value;
 }
 
-// Dense history: [T, KV, W] activation planes, whose products take
+// Dense history read: [T, KV, W] activation planes, whose products take
 // activation-dtype operands; `value` is `values_plane`'s.
 struct dense_history {
     enum : bool { AFFINE = false };
@@ -833,13 +955,13 @@ struct dense_history {
     device const ulong *value;
     ulong rows_per_slab;
 
-    inline void append(int destination, uint kv_head, uint lane, thread const float (&k)[ATTENTION_E],
-        thread const float (&v)[ATTENTION_E]) const {
-        attention::append(slab::row<Scalar>(key, ulong(destination), rows_per_slab,
-            SEISMIC_DIM_KV * ATTENTION_W), 0, kv_head, lane, k);
-        if (!ATTENTION_STORED_KEY)
-            attention::append(slab::row<Scalar>(value, ulong(destination), rows_per_slab,
-                SEISMIC_DIM_KV * ATTENTION_W), 0, kv_head, lane, v);
+    // A fresh key (KEY) or value as history holds it: rounded to the
+    // activation dtype.
+    template <bool KEY>
+    static inline void held(thread float (&x)[ATTENTION_E], uint lane) {
+        ATTENTION_UNROLL
+        for (uint i = 0; i < ATTENTION_E; ++i)
+            x[i] = activation::Act::round(x[i]);
     }
 
     template <uint THREADS, uint KEYS = PREFILL_KEYS>
@@ -867,8 +989,8 @@ struct dense_history {
     // History read in place is attended in one launch.
     inline prefill_held held() const { return prefill_held{true, true, true, 0, INT_MAX}; }
 
-    // The matrix decode's key operand: the history dtype. Its values enter the
-    // P.V product as F16, exact for activation values within F16's range.
+    // The matrix decode's operand: the history dtype, for keys, values and
+    // probabilities alike.
     typedef Scalar KeyOperand;
 
     // One simdgroup's KEYS history rows (`tile_rows`) of columns
@@ -885,11 +1007,23 @@ struct dense_history {
         uint4 value[COUNT];
 
         inline void store_key_direct(threadgroup Scalar *staged, uint lane) const {
-            store_key(staged, lane);
+            ATTENTION_UNROLL
+            for (uint n = 0; n < COUNT; ++n) {
+                const uint item = lane + n * 32;
+                if (item < KEYS * PIECES)
+                    *reinterpret_cast<threadgroup uint4 *>(staged + (item / PIECES) * WC + (item % PIECES) * 8) =
+                        key[n];
+            }
         }
 
-        inline void store_value_direct(threadgroup half *staged, uint lane) const {
-            store_value(staged, lane);
+        inline void store_value_direct(threadgroup KeyOperand *staged, uint lane) const {
+            ATTENTION_UNROLL
+            for (uint n = 0; n < COUNT; ++n) {
+                const uint item = lane + n * 32;
+                if (item < KEYS * PIECES)
+                    *reinterpret_cast<threadgroup uint4 *>(staged + (item / PIECES) * WC + (item % PIECES) * 8) =
+                        value[n];
+            }
         }
 
         inline void store_key(threadgroup Scalar *staged, uint lane) const {
@@ -902,18 +1036,13 @@ struct dense_history {
             }
         }
 
-        inline void store_value(threadgroup half *staged, uint lane) const {
+        inline void store_value(threadgroup KeyOperand *staged, uint lane) const {
             ATTENTION_UNROLL
             for (uint n = 0; n < COUNT; ++n) {
                 const uint item = lane + n * 32;
-                if (item >= KEYS * PIECES)
-                    continue;
-                uint converted[4];
-                ATTENTION_UNROLL
-                for (uint i = 0; i < 4; ++i)
-                    converted[i] = as_type<uint>(half2(float2(as_type<vec<Scalar, 2>>(value[n][i]))));
-                *reinterpret_cast<threadgroup uint4 *>(staged + (item / PIECES) * (WC + 8) + (item % PIECES) * 8) =
-                    uint4(converted[0], converted[1], converted[2], converted[3]);
+                if (item < KEYS * PIECES)
+                    *reinterpret_cast<threadgroup uint4 *>(staged + (item / PIECES) * (WC + 8) + (item % PIECES) * 8) =
+                        value[n];
             }
         }
     };
@@ -921,10 +1050,19 @@ struct dense_history {
     template <uint KEYS, uint WC>
     inline void load_tile(thread decode_tile<KEYS, WC> &tile, tile_rows rows, uint kv_head, uint col0,
         uint lane) const {
+        if (rows.count == 0) {
+            ATTENTION_UNROLL
+            for (uint n = 0; n < decode_tile<KEYS, WC>::COUNT; ++n) {
+                tile.key[n] = uint4(0);
+                tile.value[n] = uint4(0);
+            }
+            return;
+        }
         constexpr uint PIECES = decode_tile<KEYS, WC>::PIECES;
         constexpr ulong ELEMENTS = SEISMIC_DIM_KV * ATTENTION_W;
-        const decode_slab_tile<Scalar> keys(key, rows_per_slab, rows.first);
-        const decode_slab_tile<Scalar> values(value, rows_per_slab, rows.first);
+        const bool contiguous = !rows.gathered;
+        const decode_slab_tile<Scalar> keys(key, rows_per_slab, rows.first, contiguous);
+        const decode_slab_tile<Scalar> values(value, rows_per_slab, rows.first, contiguous);
         ATTENTION_UNROLL
         for (uint n = 0; n < decode_tile<KEYS, WC>::COUNT; ++n) {
             const uint item = lane + n * 32;
@@ -943,12 +1081,38 @@ struct dense_history {
     }
 };
 
+// Dense history's planes as their owner's tables: the write path (`hold`)
+// and its read view (`reads`).
+struct dense_planes {
+    typedef dense_history History;
+    device const history_plane *key;
+    device const history_plane *value;
+    ulong rows_per_slab;
+
+    inline dense_history reads() const { return dense_history{slab::reads(key), slab::reads(value), rows_per_slab}; }
+
+    // A fresh row's key and value made what history holds (`held`), and
+    // appended at `destination` unless it is negative.
+    inline void hold(int destination, uint kv_head, uint lane, thread float (&k)[ATTENTION_E],
+        thread float (&v)[ATTENTION_E]) const {
+        dense_history::held<true>(k, lane);
+        dense_history::held<false>(v, lane);
+        if (destination < 0)
+            return;
+        attention::append(slab::out_row(key, ulong(destination), rows_per_slab,
+            SEISMIC_DIM_KV * ATTENTION_W), 0, kv_head, lane, k);
+        if (!ATTENTION_STORED_KEY)
+            attention::append(slab::out_row(value, ulong(destination), rows_per_slab,
+                SEISMIC_DIM_KV * ATTENTION_W), 0, kv_head, lane, v);
+    }
+};
+
 // Affine K8/V4 history: code rows plus group (scale, zero) pairs per (row, kv
 // head). Its products take F16 operands, the codec's coefficient element: a
-// staged tile holds the decoded values code * scale + zero rounded to F16 (a
-// BF16 rounding would cost the 8-bit keys up to a code step), and queries,
-// fresh keys and values (activation-dtype values, exact in F16 within the
-// codec's range) and probabilities enter as F16.
+// staged tile, history or fresh, holds the decoded values code * scale + zero
+// rounded to F16 (`decode_pair`; a BF16 rounding would cost the 8-bit keys up
+// to a code step), and queries (activation-dtype values, exact in F16 within
+// the codec's range) and probabilities enter as F16.
 #ifdef ATTENTION_AFFINE_HISTORY
 struct affine_history {
     enum : bool { AFFINE = true };
@@ -959,50 +1123,12 @@ struct affine_history {
     device const ulong *value_coefficients;
     ulong rows_per_slab;
 
-    inline void append(int destination, uint kv_head, uint lane, thread const float (&k)[ATTENTION_E],
-        thread const float (&v)[ATTENTION_E]) const {
-        typedef lane_codes<ATTENTION_KEY_BITS> key_lane;
-        typedef lane_codes<ATTENTION_VALUE_BITS> value_lane;
-        const ulong vector = kv_head;
-        float x[ATTENTION_E];
-        ATTENTION_UNROLL
-        for (uint i = 0; i < ATTENTION_E; ++i)
-            x[i] = element::Act::round(k[i]);
-        encode<ATTENTION_KEY_BITS>(x,
-            slab::row<uint>(key_codes, ulong(destination), rows_per_slab,
-                SEISMIC_DIM_KV * key_lane::row_words) + vector * key_lane::row_words,
-            slab::row<half>(key_coefficients, ulong(destination), rows_per_slab,
-                SEISMIC_DIM_KV * key_lane::pairs * 2) + vector * key_lane::pairs * 2, lane);
-        ATTENTION_UNROLL
-        for (uint i = 0; i < ATTENTION_E; ++i)
-            x[i] = element::Act::round(v[i]);
-        encode<ATTENTION_VALUE_BITS>(x,
-            slab::row<uint>(value_codes, ulong(destination), rows_per_slab,
-                SEISMIC_DIM_KV * value_lane::row_words) + vector * value_lane::row_words,
-            slab::row<half>(value_coefficients, ulong(destination), rows_per_slab,
-                SEISMIC_DIM_KV * value_lane::pairs * 2) + vector * value_lane::pairs * 2, lane);
-    }
-
-    // Code piece c (16 bytes: 128 / B codes, within one group) of one
-    // vector's code row decoded to F16, element pairs with the low element in
-    // the low half.
-    template <uint B>
-    static inline void decode_piece(device const uint *codes, device const half *coefficients, uint c,
-        thread uint (&packed)[64 / B]) {
-        constexpr uint PER = 128 / B;
-        constexpr uint MASK = (1u << B) - 1u;
-        static_assert(ATTENTION_GROUP % PER == 0, "a code piece lies in one group");
-        const uint4 words = *reinterpret_cast<device const uint4 *>(codes + c * 4);
-        const float2 pair = float2(*reinterpret_cast<device const half2 *>(
-            coefficients + (c * PER / ATTENTION_GROUP) * 2));
-        ATTENTION_UNROLL
-        for (uint i = 0; i < PER; i += 2) {
-            const uint word = words[i * B / 32];
-            const uint shift = (i * B) % 32;
-            const half lo = half(metal::fma(float((word >> shift) & MASK), pair.x, pair.y));
-            const half hi = half(metal::fma(float((word >> (shift + B)) & MASK), pair.x, pair.y));
-            packed[i / 2] = uint(as_type<ushort>(lo)) | (uint(as_type<ushort>(hi)) << 16);
-        }
+    // A fresh key (KEY) or value as history holds it: its encoding
+    // (`held_encoding`) decoded to F16 (`decode_pair`), exactly as a staged
+    // history tile. The whole simdgroup calls it.
+    template <bool KEY>
+    static inline void held(thread float (&x)[ATTENTION_E], uint lane) {
+        decode(held_encoding<KEY>(x), x);
     }
 
     // Rows [first, first + KEYS) of one kv head decoded into `staged`, one
@@ -1028,7 +1154,7 @@ struct affine_history {
                 device const half *coefficients = slab::row<half>(coefficient_table, ulong(t), rows_per_slab,
                     SEISMIC_DIM_KV * PAIRS * 2);
                 uint packed[PER / 2];
-                decode_piece<B>(codes + ulong(kv_head) * ROW_WORDS, coefficients + ulong(kv_head) * PAIRS * 2, c,
+                read_piece<B>(codes + ulong(kv_head) * ROW_WORDS, coefficients + ulong(kv_head) * PAIRS * 2, c,
                     packed);
                 ATTENTION_UNROLL
                 for (uint j = 0; j < PER / 2; j += 4)
@@ -1066,7 +1192,7 @@ struct affine_history {
             const uint c = item % PIECES;
             uint packed[PER / 2];
             if (decode) {
-                decode_piece<B>(codes + kv_head * ROW_WORDS, coefficients + kv_head * PAIRS * 2, c, packed);
+                read_piece<B>(codes + kv_head * ROW_WORDS, coefficients + kv_head * PAIRS * 2, c, packed);
             } else {
                 ATTENTION_UNROLL
                 for (uint j = 0; j < PER / 2; ++j)
@@ -1111,10 +1237,19 @@ struct affine_history {
 
         inline void load(device const ulong *code_table, device const ulong *coefficient_table,
             ulong rows_per_slab, tile_rows rows, uint kv_head, uint col0, uint lane) {
+            if (rows.count == 0) {
+                ATTENTION_UNROLL
+                for (uint n = 0; n < COUNT; ++n) {
+                    words[n] = uint4(0);
+                    pair[n] = half2(0.0h);
+                }
+                return;
+            }
             constexpr uint ROW_WORDS = lane_codes<B>::row_words;
             constexpr uint PAIRS = lane_codes<B>::pairs;
-            const decode_slab_tile<uint> codes(code_table, rows_per_slab, rows.first);
-            const decode_slab_tile<half> coefficients(coefficient_table, rows_per_slab, rows.first);
+            const bool contiguous = !rows.gathered;
+            const decode_slab_tile<uint> codes(code_table, rows_per_slab, rows.first, contiguous);
+            const decode_slab_tile<half> coefficients(coefficient_table, rows_per_slab, rows.first, contiguous);
             ATTENTION_UNROLL
             for (uint n = 0; n < COUNT; ++n) {
                 const uint item = lane + n * 32;
@@ -1134,30 +1269,17 @@ struct affine_history {
             }
         }
 
-        // Decodes each element pair in F16: the two codes enter the mantissas
-        // of 1024 (0x6400, whose F16 ulp is 1), so subtracting 1024 leaves
-        // them exact, and one fused F16 multiply-add applies the group's
-        // (scale, zero) with a single rounding of code * scale + zero.
+        // Decodes each piece in F16 (`decode_piece`).
         template <uint PITCH = WC + 8>
         inline void store(threadgroup half *staged, uint lane) const {
-            constexpr uint MASK = (1u << B) - 1u;
             ATTENTION_UNROLL
             for (uint n = 0; n < COUNT; ++n) {
                 const uint item = lane + n * 32;
                 if (item >= KEYS * PIECES)
                     continue;
                 threadgroup half *to = staged + (item / PIECES) * PITCH + (item % PIECES) * PER;
-                const half2 scale = half2(pair[n].x);
-                const half2 zero = half2(pair[n].y);
                 uint packed[PER / 2];
-                ATTENTION_UNROLL
-                for (uint i = 0; i < PER; i += 2) {
-                    const uint word = words[n][i * B / 32];
-                    const uint shift = (i * B) % 32;
-                    const uint codes = ((word >> shift) & MASK) | (((word >> (shift + B)) & MASK) << 16);
-                    const half2 exact = as_type<half2>(codes | 0x64006400u) - half2(1024.0h);
-                    packed[i / 2] = as_type<uint>(metal::fma(exact, scale, zero));
-                }
+                decode_piece<B>(words[n], pair[n], packed);
                 ATTENTION_UNROLL
                 for (uint j = 0; j < PER / 2; j += 4)
                     *reinterpret_cast<threadgroup uint4 *>(to + 2 * j) =
@@ -1200,7 +1322,46 @@ struct affine_history {
     }
 };
 
+// Affine history's planes as their owner's tables (codes are integers, held as plain addresses): the
+// write path (`hold`) and its read view (`reads`).
+struct affine_planes {
+    typedef affine_history History;
+    device const ulong *key_codes;
+    device const coefficient_plane *key_coefficients;
+    device const ulong *value_codes;
+    device const coefficient_plane *value_coefficients;
+    ulong rows_per_slab;
 
+    inline affine_history reads() const {
+        return affine_history{key_codes, slab::reads(key_coefficients), value_codes, slab::reads(value_coefficients),
+            rows_per_slab};
+    }
+
+    // A fresh row's key and value made what history holds (`held`) from one
+    // encoding each, which is stored at `destination` unless it is negative.
+    inline void hold(int destination, uint kv_head, uint lane, thread float (&k)[ATTENTION_E],
+        thread float (&v)[ATTENTION_E]) const {
+        typedef lane_codes<ATTENTION_KEY_BITS> key_lane;
+        typedef lane_codes<ATTENTION_VALUE_BITS> value_lane;
+        const lane_encoding<ATTENTION_KEY_BITS> key_encoding = held_encoding<true>(k);
+        const lane_encoding<ATTENTION_VALUE_BITS> value_encoding = held_encoding<false>(v);
+        decode(key_encoding, k);
+        decode(value_encoding, v);
+        if (destination < 0)
+            return;
+        const ulong vector = kv_head;
+        store<ATTENTION_KEY_BITS>(key_encoding,
+            slab::row<uint>(key_codes, ulong(destination), rows_per_slab,
+                SEISMIC_DIM_KV * key_lane::row_words) + vector * key_lane::row_words,
+            slab::out_row(key_coefficients, ulong(destination), rows_per_slab,
+                SEISMIC_DIM_KV * key_lane::pairs * 2).offset(vector * key_lane::pairs * 2), lane);
+        store<ATTENTION_VALUE_BITS>(value_encoding,
+            slab::row<uint>(value_codes, ulong(destination), rows_per_slab,
+                SEISMIC_DIM_KV * value_lane::row_words) + vector * value_lane::row_words,
+            slab::out_row(value_coefficients, ulong(destination), rows_per_slab,
+                SEISMIC_DIM_KV * value_lane::pairs * 2).offset(vector * value_lane::pairs * 2), lane);
+    }
+};
 #endif
 // The history row tiles a call's rows see (the entry's `history_tiles`):
 // `count` listed tiles of PREFILL_HISTORY_TILE rows, distinct and ascending.
@@ -1441,19 +1602,20 @@ inline void prefill_decode(affine_history history, history_window window, decode
 // scratch exactly as rounded, as the history policy's operands (L2 applies
 // the softmax scale to the F32 scores); padding rows' queries are zero. The
 // value (normalized under ATTENTION_VALUE_NORM) is copied beside the key so
-// L2 reads every fresh operand from aligned scratch, and the key and value
-// are appended at the row's destination through the history policy. A layer
-// without fresh rows prepares only queries.
-template <uint QT, class History>
-inline void prefill_prepare(History history, device const Scalar *query,
+// L2 reads every fresh operand from aligned scratch. The key and value go to
+// scratch as history holds them, from the one encoding the history policy
+// appends at the row's destination (`hold`). A layer without fresh rows
+// prepares only queries.
+template <uint QT, class Planes>
+inline void prefill_prepare(Planes planes, device const Scalar *query,
     device const Scalar *key, device const Scalar *value, device const float *query_norm,
     device const float *key_norm, device const float *value_norm, device const int *rotary_components,
     device const float *rotary_frequencies, device const float *rotary_amplitudes,
     device const int *coordinates, device const int *destinations,
-    device typename History::Operand *queries, device typename History::Operand *keys,
-    device typename History::Operand *values, ulong M, float epsilon, bool inject_only,
+    device typename Planes::History::Operand *queries, device typename Planes::History::Operand *keys,
+    device typename Planes::History::Operand *values, ulong M, float epsilon, bool inject_only,
     uint group, uint simd, uint lane, rounding::Rounding key_rounding) {
-    typedef typename History::Operand Operand;
+    typedef typename Planes::History::Operand Operand;
     constexpr uint W = ATTENTION_W;
     constexpr uint E = ATTENTION_E;
     constexpr uint KV = SEISMIC_DIM_KV;
@@ -1486,35 +1648,27 @@ inline void prefill_prepare(History history, device const Scalar *query,
             const ulong head = row * KV * G + kv_head * G + g;
             head_rotary<ATTENTION_QUERY_NORM>(query + head * ATTENTION_QUERY_STRIDE, query_norm, table, epsilon, lane, x);
             for (uint i = 0; i < E; ++i)
-                queries[head * W + lane * E + i] = Operand(element::Act::round(x[i]));
+                queries[head * W + lane * E + i] = Operand(activation::Act::round(x[i]));
         }
     }
     if (!ATTENTION_FRESH)
         return;
     const ulong source = (row * KV + kv_head) * W;
-    // The trained rounding of the prepared key (KR = 1; block 0 rounds
-    // nothing) from its values held in A, in F32 before it is published
-    // (every rounded value is exact in BF16).
-    rounded_head_rotary<ATTENTION_NORM>(key + source, key_norm, table, epsilon, key_rounding, lane, x);
-    // A stored-key value is the prepared key.
+    fresh_row<true>(key, value, key_norm, value_norm, table, row, uint(kv_head), epsilon, key_rounding, lane, x);
+    // A stored-key value is the prepared key: copied, not prepared again.
     float y[E];
     if (ATTENTION_STORED_KEY)
         for (uint i = 0; i < E; ++i)
             y[i] = x[i];
     else
-        head_norm<ATTENTION_VALUE_NORM>(value + source, value_norm, epsilon, lane, y);
-    float v[E];
-    for (uint i = 0; i < E; ++i) {
-        if (!inject_only)
-            keys[source + lane * E + i] = Operand(element::Act::round(x[i]));
-        v[i] = element::Act::round(y[i]);
-        if (!inject_only)
-            values[source + lane * E + i] = Operand(v[i]);
-    }
-    const int destination = destinations[row];
-    if (destination < 0)
+        fresh_row<false>(key, value, key_norm, value_norm, table, row, uint(kv_head), epsilon, key_rounding, lane, y);
+    planes.hold(destinations[row], uint(kv_head), lane, x, y);
+    if (inject_only)
         return;
-    history.append(destination, uint(kv_head), lane, x, v);
+    for (uint i = 0; i < E; ++i) {
+        keys[source + lane * E + i] = Operand(x[i]);
+        values[source + lane * E + i] = Operand(y[i]);
+    }
 }
 
 // The per-simdgroup arithmetic of one L2 output window: 8 query rows of one
@@ -1522,7 +1676,7 @@ inline void prefill_prepare(History history, device const Scalar *query,
 // and the F32 output from activation-dtype probabilities. `scores` forms a
 // key tile's probabilities and rescales the output (K staged); `accumulate`
 // adds their product with the staged V; `store` publishes the window.
-// A launch's WorkList selection (`indexer_select`'s per-row block bitmap,
+// A launch's WorkList selection (`unit_reads`' per-row block bitmap,
 // `words` words a row, `block_rows` keys a block; none when `words` is 0),
 // with what its list launch (`prefill_list`) leaves: each row's key ordinal
 // at the start of each of its spans (`bases`, [M][R + 1]) and each query
@@ -1698,9 +1852,10 @@ struct prefill_fragments {
     // A split tile stores (partial output, maximum, denominator) per row and
     // partition; an unsplit one its gated output (with the head's sink, if
     // any).
-    static inline void store(device const Scalar *query, device const Scalar *gate, device Scalar *result,
-        device float *partials, device float *statistics, ulong first_token, ulong M, uint head, uint partition,
-        uint active, uint window_first, bool softplus, device const float *sinks, thread prefill_fragments &self) {
+    static inline void store(device const Scalar *query, device const Scalar *gate,
+        element::Out<activation::Act> result, device float *partials, device float *statistics, ulong first_token,
+        ulong M, uint head, uint partition, uint active, uint window_first, bool softplus, device const float *sinks,
+        thread prefill_fragments &self) {
         constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
         const ulong token = first_token + self.fm;
         if (token >= M)
@@ -1724,8 +1879,8 @@ struct prefill_fragments {
             ATTENTION_UNROLL
             for (uint e = 0; e < 2; ++e) {
                 const uint column = window_first + d * 8 + self.fn + e;
-                result[(token * H + head) * W + column] = gate_output(query, gate, token, head, column,
-                    self.output[d].thread_elements()[e] * inverse, softplus);
+                result.put((token * H + head) * W + column, gate_output(query, gate, token, head, column,
+                    self.output[d].thread_elements()[e] * inverse, softplus));
             }
         }
     }
@@ -1745,7 +1900,21 @@ struct prefill_fragments {
 // row floats. The form applies when 16 <= QT and every S fits over the tile
 // (QT G F32 rows within a tile row's bytes).
 constexpr bool prefill_tensors_fit(uint QT) {
-    return QT >= 16 && QT * PREFILL_HEADS * 4 <= PREFILL_PITCH * 2;
+    return QT >= 16
+        && QT * PREFILL_HEADS * 4 <= PREFILL_PITCH * 2
+        && PREFILL_KEYS * PREFILL_PITCH * 2
+            + 65 * 16
+            + (QT * PREFILL_HEADS / 16) * (16 * PREFILL_KEYS / 2 + 16) * 4 <= 32768;
+}
+
+// When values are stored keys (VK = 1), keeping S in each computing
+// simdgroup's exchange slot leaves `staged` intact so stage_value is skipped
+// completely, whenever staged + intervals + exchange fits in 32 KiB.
+constexpr bool prefill_tensors_keep_staged(uint QT) {
+    return ATTENTION_STORED_KEY != 0
+        && PREFILL_KEYS * PREFILL_PITCH * 2
+            + (QT * PREFILL_HEADS / 16) * (16 * PREFILL_KEYS) * 4
+            + 65 * 16 <= 32768;
 }
 
 template <uint QT, class History>
@@ -1755,13 +1924,16 @@ struct prefill_tensors {
     static constant constexpr uint KEYS = PREFILL_KEYS;
     static constant constexpr uint W = ATTENTION_W;
     static constant constexpr uint WINDOW = W < PREFILL_WINDOW ? W : PREFILL_WINDOW;
+    static constant constexpr uint WINDOWS = W / WINDOW;
     static constant constexpr int32_t PITCH = PREFILL_PITCH;
     static constant constexpr uint LANES = 32 / ROWS;
     static constant constexpr uint COLUMNS = KEYS / LANES;
     static constant constexpr uint THREADS = QT * PREFILL_HEADS * 4;
-    // Floats of one simdgroup's exchange slot: P, then one value per row.
+    static constant constexpr bool KEEP_STAGED = prefill_tensors_keep_staged(QT);
+    // Floats of one simdgroup's exchange slot: P, then one value per row
+    // (or ROWS * KEYS floats when S lives in exchange to keep staged K intact).
     static constant constexpr uint PUBLISHED = ROWS * KEYS * sizeof(Operand) / 4;
-    static constant constexpr uint EXCHANGE = PUBLISHED + ROWS;
+    static constant constexpr uint EXCHANGE = KEEP_STAGED ? ROWS * KEYS : PUBLISHED + ROWS;
     typedef metal::extents<int32_t, W, ROWS> q_extents;
     typedef metal::extents<int32_t, W, KEYS> k_extents;
     typedef metal::extents<int32_t, WINDOW, KEYS> v_extents;
@@ -1799,163 +1971,261 @@ struct prefill_tensors {
         return rows;
     }
 
-    static inline void windows(History history, device const Scalar *query, device const Scalar *gate,
-        device const int *visible, device const int *fresh, device Scalar *result, device const Operand *keys,
-        device const Operand *values, device float *partials, device float *statistics, ulong M, ulong R,
-        float scale, bool softplus, threadgroup Operand *staged, threadgroup const prefill_interval *intervals,
-        threadgroup float *exchange, uint kv_head, uint partition, uint active, uint tiles_lo, uint tiles_hi,
-        device const Operand *query_rows, uint head, ulong first_token, bool computes, uint owner,
-        uint thread_index, uint lane, device const float *sinks) {
+    template <bool PAIR>
+    static inline void run_pass(History history, device const Scalar *query, device const Scalar *gate,
+        device const int *visible, device const int *fresh, element::Out<activation::Act> result,
+        device const Operand *keys, device const Operand *values, device float *partials, device float *statistics,
+        ulong M, ulong R, float scale, bool softplus, threadgroup Operand *staged,
+        threadgroup const prefill_interval *intervals, threadgroup float *exchange, uint kv_head, uint partition,
+        uint active, uint tiles_lo, uint tiles_hi, device const Operand *query_rows, uint head, ulong first_token,
+        bool computes, uint owner, uint thread_index, uint lane, prefill_selection selection, uint tile,
+        device const float *sinks, uint window_first, bool write_stats) {
         constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
         q_tensor q(const_cast<device Operand *>(query_rows), q_extents(),
             metal::array<int32_t, 2>{1, int32_t(H * W)});
         k_tensor k(staged, k_extents(), metal::array<int32_t, 2>{1, PITCH});
-        threadgroup float *slot = reinterpret_cast<threadgroup float *>(staged) + owner * ROWS * KEYS;
+        threadgroup float *slot = KEEP_STAGED
+            ? exchange
+            : reinterpret_cast<threadgroup float *>(staged) + owner * ROWS * KEYS;
         s_tensor s(slot, s_extents(), metal::array<int32_t, 2>{1, int32_t(KEYS)});
         threadgroup Operand *probabilities = reinterpret_cast<threadgroup Operand *>(exchange);
         p_tensor p(probabilities, s_extents(), metal::array<int32_t, 2>{1, int32_t(KEYS)});
+        v_tensor v0(staged + window_first, v_extents(), metal::array<int32_t, 2>{1, PITCH});
+        v_tensor v1(staged + (PAIR ? window_first + WINDOW : window_first), v_extents(),
+            metal::array<int32_t, 2>{1, PITCH});
         score_op score;
         output_op product;
         auto scores = score.template get_destination_cooperative_tensor<q_tensor, k_tensor, float>();
-        auto output = product.template get_destination_cooperative_tensor<p_tensor, v_tensor, float>();
+        auto output0 = product.template get_destination_cooperative_tensor<p_tensor, v_tensor, float>();
+        auto output1 = product.template get_destination_cooperative_tensor<p_tensor, v_tensor, float>();
         const uint row = lane / LANES;
         const uint column0 = (lane % LANES) * COLUMNS;
         const ulong token = first_token + row;
-        for (uint window = 0; window < W / WINDOW; ++window) {
-            const uint window_first = window * WINDOW;
-            v_tensor v(staged + window_first, v_extents(), metal::array<int32_t, 2>{1, PITCH});
+        ATTENTION_UNROLL
+        for (uint16_t i = 0; i < output0.get_capacity(); ++i)
+            if (output0.is_valid_element(i))
+                output0[i] = 0.0f;
+        if constexpr (PAIR) {
             ATTENTION_UNROLL
-            for (uint16_t i = 0; i < output.get_capacity(); ++i)
-                if (output.is_valid_element(i))
-                    output[i] = 0.0f;
-            float maximum = -INFINITY;
-            float denominator = 0.0f;
+            for (uint16_t i = 0; i < output1.get_capacity(); ++i)
+                if (output1.is_valid_element(i))
+                    output1[i] = 0.0f;
+        }
+        float maximum = -INFINITY;
+        float denominator = 0.0f;
 
-            uint tiles_before = 0;
-            for (ulong index = 0; index <= R; ++index) {
-                const prefill_interval interval = intervals[index];
-                if (interval.hi <= interval.lo)
-                    continue;
-                const uint span_tiles = uint(interval.hi - interval.lo + int(KEYS) - 1) / KEYS;
-                const uint span_first = tiles_before;
-                tiles_before += span_tiles;
-                if (span_first + span_tiles <= tiles_lo || span_first >= tiles_hi)
-                    continue;
-                const uint own_lo = metal::max(tiles_lo, span_first) - span_first;
-                const uint own_hi = metal::min(tiles_hi, span_first + span_tiles) - span_first;
-                const bool historical = index < R;
-                const prefill_rows rows{visible, fresh, R, index, historical};
-                for (uint own = own_lo; own < own_hi; ++own) {
-                    const int first = interval.lo + int(own * KEYS);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (historical)
-                        history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index);
-                    else
-                        prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (computes)
-                        score.run(q, k, scores);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (computes) {
-                        scores.store(s);
-                        simdgroup_barrier(mem_flags::mem_threadgroup);
-                        const bool common = first >= interval.common_lo
-                            && first + int(KEYS) <= interval.common_hi;
-                        // Rows' bounds are read only for a tile outside the
-                        // common interval.
-                        int row_lo = 0;
-                        int row_hi = 0;
-                        if (!common && token < M) {
-                            const int2 bounds = rows.at(token);
-                            row_lo = bounds.x;
-                            row_hi = bounds.y;
-                        }
-                        float x[COLUMNS];
-                        float tile_maximum = -INFINITY;
-                        ATTENTION_UNROLL
-                        for (uint j = 0; j < COLUMNS; ++j) {
-                            float value = slot[row * KEYS + column0 + j] * scale;
-                            if (!common) {
-                                const int t = first + int(column0 + j);
-                                if (!(t >= row_lo && t < row_hi))
-                                    value = -INFINITY;
-                            }
-                            x[j] = value;
-                            tile_maximum = metal::max(tile_maximum, value);
-                        }
-                        ATTENTION_UNROLL
-                        for (ushort offset = 1; offset < LANES; offset <<= 1)
-                            tile_maximum = metal::max(tile_maximum, simd_shuffle_xor(tile_maximum, offset));
-                        const float next = metal::max(maximum, tile_maximum);
-                        const bool seen = next > -INFINITY;
-                        const float carry = seen ? metal::fast::exp2(maximum - next) : 1.0f;
-                        // Probabilities enter the PV product as operands; the
-                        // denominator sums them in F32.
-                        float tile_sum = 0.0f;
-                        ATTENTION_UNROLL
-                        for (uint j = 0; j < COLUMNS; ++j) {
-                            const float probability = seen ? metal::fast::exp2(x[j] - next) : 0.0f;
-                            probabilities[row * KEYS + column0 + j] = Operand(probability);
-                            tile_sum += probability;
-                        }
-                        ATTENTION_UNROLL
-                        for (ushort offset = 1; offset < LANES; offset <<= 1)
-                            tile_sum += simd_shuffle_xor(tile_sum, offset);
-                        denominator = metal::fma(denominator, carry, tile_sum);
-                        maximum = next;
-                        // A tile that raises no row's maximum leaves the
-                        // output as is.
-                        if (!simd_all(carry == 1.0f)) {
-                            output_rows carries = load_rows(exchange, lane, carry);
-                            ATTENTION_UNROLL
-                            for (uint16_t i = 0; i < output.get_capacity(); ++i)
-                                if (output.is_valid_element(i))
-                                    output[i] *= *carries.map_iterator(output.get_iterator(i));
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (historical)
-                        history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index);
-                    else
-                        prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (computes)
-                        product.run(p, v, output);
+        const auto step = [&](int first, prefill_interval interval, bool historical, bool common, prefill_rows rows) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (historical)
+                history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+            else
+                prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (computes)
+                score.run(q, k, scores);
+            if constexpr (!KEEP_STAGED)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (computes) {
+                scores.store(s);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                // Rows' bounds are read only for a tile outside the common interval.
+                int row_lo = 0;
+                int row_hi = 0;
+                if (!common && token < M) {
+                    const int2 bounds = rows.at(token);
+                    row_lo = bounds.x;
+                    row_hi = bounds.y;
                 }
-            }
-            if (!computes)
-                continue;
-            // A split tile stores (partial output, maximum, denominator) per
-            // row and partition; an unsplit one its gated output.
-            if (active > 1) {
-                if (lane % LANES == 0 && token < M) {
-                    const ulong slot_index = (ulong(partition) * M + token) * H + head;
-                    statistics[slot_index * 2] = maximum;
-                    statistics[slot_index * 2 + 1] = denominator;
+                float x[COLUMNS];
+                float tile_maximum = -INFINITY;
+                ATTENTION_UNROLL
+                for (uint j = 0; j < COLUMNS; ++j) {
+                    float value = slot[row * KEYS + column0 + j] * scale;
+                    if (!common) {
+                        const int t = first + int(column0 + j);
+                        if (!(t >= row_lo && t < row_hi) || !rows.reads(token, t))
+                            value = -INFINITY;
+                    }
+                    x[j] = value;
+                    tile_maximum = metal::max(tile_maximum, value);
                 }
                 ATTENTION_UNROLL
-                for (uint16_t i = 0; i < output.get_capacity(); ++i) {
-                    if (!output.is_valid_element(i))
+                for (ushort offset = 1; offset < LANES; offset <<= 1)
+                    tile_maximum = metal::max(tile_maximum, simd_shuffle_xor(tile_maximum, offset));
+                const float next = metal::max(maximum, tile_maximum);
+                const bool seen = next > -INFINITY;
+                const float carry = seen ? metal::fast::exp2(maximum - next) : 1.0f;
+                // When S lives in exchange, ensure all lanes finished reading
+                // S before writing probabilities into the front of exchange.
+                if constexpr (KEEP_STAGED)
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                // Probabilities enter the PV product as operands; the
+                // denominator sums them in F32.
+                float tile_sum = 0.0f;
+                ATTENTION_UNROLL
+                for (uint j = 0; j < COLUMNS; ++j) {
+                    const float probability = seen ? metal::fast::exp2(x[j] - next) : 0.0f;
+                    probabilities[row * KEYS + column0 + j] = Operand(probability);
+                    tile_sum += probability;
+                }
+                ATTENTION_UNROLL
+                for (ushort offset = 1; offset < LANES; offset <<= 1)
+                    tile_sum += simd_shuffle_xor(tile_sum, offset);
+                denominator = metal::fma(denominator, carry, tile_sum);
+                maximum = next;
+                // A tile that raises no row's maximum leaves the output as is.
+                if (!simd_all(carry == 1.0f)) {
+                    output_rows carries = load_rows(exchange, lane, carry);
+                    ATTENTION_UNROLL
+                    for (uint16_t i = 0; i < output0.get_capacity(); ++i)
+                        if (output0.is_valid_element(i))
+                            output0[i] *= *carries.map_iterator(output0.get_iterator(i));
+                    if constexpr (PAIR) {
+                        ATTENTION_UNROLL
+                        for (uint16_t i = 0; i < output1.get_capacity(); ++i)
+                            if (output1.is_valid_element(i))
+                                output1[i] *= *carries.map_iterator(output1.get_iterator(i));
+                    }
+                } else if constexpr (KEEP_STAGED) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            if constexpr (!KEEP_STAGED) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (historical)
+                    history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                else
+                    prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (computes) {
+                product.run(p, v0, output0);
+                if constexpr (PAIR)
+                    product.run(p, v1, output1);
+            }
+        };
+
+        // A WorkList walks its query tile's listed key tiles, every key masked per row.
+        for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
+            const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
+            const ulong index = ulong(entry.x);
+            const int first = entry.y;
+            const prefill_interval interval = intervals[index];
+            const bool historical = index < R;
+            const prefill_rows rows{visible, fresh, R, index, historical, 0, 0, selection};
+            step(first, interval, historical, false, rows);
+        }
+
+        uint tiles_before = 0;
+        for (ulong index = 0; index <= R && selection.words == 0; ++index) {
+            const prefill_interval interval = intervals[index];
+            if (interval.hi <= interval.lo)
+                continue;
+            const uint span_tiles = uint(interval.hi - interval.lo + int(KEYS) - 1) / KEYS;
+            const uint span_first = tiles_before;
+            tiles_before += span_tiles;
+            if (span_first + span_tiles <= tiles_lo || span_first >= tiles_hi)
+                continue;
+            const uint own_lo = metal::max(tiles_lo, span_first) - span_first;
+            const uint own_hi = metal::min(tiles_hi, span_first + span_tiles) - span_first;
+            const bool historical = index < R;
+            const prefill_rows rows{visible, fresh, R, index, historical};
+            for (uint own = own_lo; own < own_hi; ++own) {
+                const int first = interval.lo + int(own * KEYS);
+                const bool common = first >= interval.common_lo
+                    && first + int(KEYS) <= interval.common_hi;
+                step(first, interval, historical, common, rows);
+            }
+        }
+        if (!computes)
+            return;
+        // A split tile stores (partial output, maximum, denominator) per
+        // row and partition; an unsplit one its gated output.
+        if (active > 1) {
+            if (write_stats && lane % LANES == 0 && token < M) {
+                const ulong slot_index = (ulong(partition) * M + token) * H + head;
+                statistics[slot_index * 2] = maximum;
+                statistics[slot_index * 2 + 1] = denominator;
+            }
+            ATTENTION_UNROLL
+            for (uint16_t i = 0; i < output0.get_capacity(); ++i) {
+                if (!output0.is_valid_element(i))
+                    continue;
+                const auto index = output0.get_multidimensional_index(i);
+                const ulong row_token = first_token + index[1];
+                if (row_token < M)
+                    partials[((ulong(partition) * M + row_token) * H + head) * W + window_first + index[0]]
+                        = output0[i];
+            }
+            if constexpr (PAIR) {
+                ATTENTION_UNROLL
+                for (uint16_t i = 0; i < output1.get_capacity(); ++i) {
+                    if (!output1.is_valid_element(i))
                         continue;
-                    const auto index = output.get_multidimensional_index(i);
+                    const auto index = output1.get_multidimensional_index(i);
                     const ulong row_token = first_token + index[1];
                     if (row_token < M)
-                        partials[((ulong(partition) * M + row_token) * H + head) * W + window_first + index[0]]
-                            = output[i];
+                        partials[((ulong(partition) * M + row_token) * H + head) * W + window_first + WINDOW + index[0]]
+                            = output1[i];
                 }
-                continue;
             }
-            output_rows inverse = load_rows(exchange, lane, 1.0f / divisor(sinks, head, maximum, denominator));
+            return;
+        }
+        output_rows inverse = load_rows(exchange, lane, 1.0f / divisor(sinks, head, maximum, denominator));
+        ATTENTION_UNROLL
+        for (uint16_t i = 0; i < output0.get_capacity(); ++i) {
+            if (!output0.is_valid_element(i))
+                continue;
+            const auto index = output0.get_multidimensional_index(i);
+            const ulong row_token = first_token + index[1];
+            const uint column = window_first + index[0];
+            if (row_token < M)
+                result.put((row_token * H + head) * W + column, gate_output(query, gate, row_token, head, column,
+                    output0[i] * *inverse.map_iterator(output0.get_iterator(i)), softplus));
+        }
+        if constexpr (PAIR) {
             ATTENTION_UNROLL
-            for (uint16_t i = 0; i < output.get_capacity(); ++i) {
-                if (!output.is_valid_element(i))
+            for (uint16_t i = 0; i < output1.get_capacity(); ++i) {
+                if (!output1.is_valid_element(i))
                     continue;
-                const auto index = output.get_multidimensional_index(i);
+                const auto index = output1.get_multidimensional_index(i);
                 const ulong row_token = first_token + index[1];
-                const uint column = window_first + index[0];
+                const uint column = window_first + WINDOW + index[0];
                 if (row_token < M)
-                    result[(row_token * H + head) * W + column] = gate_output(query, gate, row_token, head, column,
-                        output[i] * *inverse.map_iterator(output.get_iterator(i)), softplus);
+                    result.put((row_token * H + head) * W + column, gate_output(query, gate, row_token, head, column,
+                        output1[i] * *inverse.map_iterator(output1.get_iterator(i)), softplus));
+            }
+        }
+    }
+
+    static inline void windows(History history, device const Scalar *query, device const Scalar *gate,
+        device const int *visible, device const int *fresh, element::Out<activation::Act> result,
+        device const Operand *keys, device const Operand *values, device float *partials, device float *statistics,
+        ulong M, ulong R, float scale, bool softplus, threadgroup Operand *staged,
+        threadgroup const prefill_interval *intervals,
+        threadgroup float *exchange, uint kv_head, uint partition, uint active, uint tiles_lo, uint tiles_hi,
+        device const Operand *query_rows, uint head, ulong first_token, bool computes, uint owner,
+        uint thread_index, uint lane, prefill_selection selection, uint tile, device const float *sinks) {
+        if constexpr (WINDOWS == 1) {
+            run_pass<false>(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M, R,
+                scale, softplus, staged, intervals, exchange, kv_head, partition, active, tiles_lo, tiles_hi,
+                query_rows, head, first_token, computes, owner, thread_index, lane, selection, tile, sinks, 0u, true);
+        } else if constexpr (WINDOWS == 2) {
+            run_pass<true>(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M, R,
+                scale, softplus, staged, intervals, exchange, kv_head, partition, active, tiles_lo, tiles_hi,
+                query_rows, head, first_token, computes, owner, thread_index, lane, selection, tile, sinks, 0u, true);
+        } else {
+            for (uint pass = 0; pass < WINDOWS; pass += 2) {
+                if (pass + 1 < WINDOWS)
+                    run_pass<true>(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M,
+                        R, scale, softplus, staged, intervals, exchange, kv_head, partition, active, tiles_lo, tiles_hi,
+                        query_rows, head, first_token, computes, owner, thread_index, lane, selection, tile, sinks,
+                        pass * WINDOW, pass == 0);
+                else
+                    run_pass<false>(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M,
+                        R, scale, softplus, staged, intervals, exchange, kv_head, partition, active, tiles_lo, tiles_hi,
+                        query_rows, head, first_token, computes, owner, thread_index, lane, selection, tile, sinks,
+                        pass * WINDOW, pass == 0);
             }
         }
     }
@@ -2068,11 +2338,12 @@ struct prefill_direct {
     }
 
     static inline void windows(History history, device const Scalar *query, device const Scalar *gate,
-        device const int *visible, device const int *fresh, device Scalar *result, device const Operand *keys,
-        device const Operand *values, device float *partials, device float *statistics, ulong M, ulong R,
-        float scale, bool softplus, threadgroup const prefill_interval *intervals,
+        device const int *visible, device const int *fresh, element::Out<activation::Act> result,
+        device const Operand *keys, device const Operand *values, device float *partials, device float *statistics,
+        ulong M, ulong R, float scale, bool softplus, threadgroup const prefill_interval *intervals,
         threadgroup const prefill_run *runs, uint kv_head, uint partition, device const Operand *query_rows,
-        uint head, ulong first_token, device const float *sinks) {
+        uint head, ulong first_token, uint tiles_lo, uint tiles_hi, prefill_selection selection, uint tile,
+        device const float *sinks) {
         constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
         constexpr uint KV = SEISMIC_DIM_KV;
         score_op score;
@@ -2151,9 +2422,50 @@ struct prefill_direct {
                 product.run(p, v, output);
             };
 
+            // A WorkList (B > 0) walks its query tile's listed key tiles, every
+            // key masked per row against both its span bounds and the selection
+            // bitmap, clamped to the current decoded-history round's interval.
+            for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
+                const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
+                const ulong span = ulong(entry.x);
+                const int tile_first = entry.y;
+                const prefill_interval interval = intervals[span];
+                const int lo = metal::max(tile_first, interval.lo);
+                const int hi = metal::min(tile_first + int(TILE), interval.hi);
+                if (lo >= hi)
+                    continue;
+                const bool historical = span < R;
+                const prefill_rows rows{visible, fresh, R, span, historical, 0, 0, selection};
+                const auto rows_at = [&](int at) {
+                    return historical ? history.direct(at, kv_head)
+                        : direct_rows<Operand>{keys + kv_head * W, values + kv_head * W, 0, int(M) + int(KEYS)};
+                };
+                for (int first = lo; first < hi;) {
+                    const direct_rows<Operand> operands = rows_at(first);
+                    const int start = operands.start(first, KEYS);
+                    const int next = metal::min(metal::min(first + int(KEYS), operands.limit()), hi);
+                    k_tensor k(const_cast<device Operand *>(operands.keys + operands.offset(start)), k_extents(),
+                        metal::array<int32_t, 2>{1, int32_t(KV * W)});
+                    score.run(q, k, scores);
+                    float x[ELEMENTS];
+                    ATTENTION_UNROLL
+                    for (uint16_t i = 0; i < ELEMENTS; ++i) {
+                        const auto at = scores.get_multidimensional_index(i);
+                        const uint token = uint(first_token) + uint(at[1]);
+                        const int2 bounds = token < rows_total ? rows.at(token) : int2(0);
+                        const int rlo = metal::max(first, bounds.x);
+                        const int rhi = metal::min(next, bounds.y);
+                        const int t = start + int(at[0]);
+                        x[i] = t >= rlo && t < rhi && rows.reads(token, t) ? scores[i] * scale : -INFINITY;
+                    }
+                    absorb(x, operands.values + operands.offset(start));
+                    first = next;
+                }
+            }
+
             // The threadgroup's runs (`schedule`), so the loop over a run's
             // steps keeps nothing of the span walk in registers.
-            const uint count = uint(runs[0].first);
+            const uint count = selection.words == 0 ? uint(runs[0].first) : 0u;
             for (uint entry = 1; entry <= count; ++entry) {
                 const prefill_run run = runs[entry];
                 const bool historical = run.span < uint(R);
@@ -2245,17 +2557,19 @@ struct prefill_direct {
                 const uint column = window_first + index[0];
                 const float inverse = 1.0f / divisor(sinks, head, maximum[slot(i)], denominator[slot(i)]);
                 if (row_token < M)
-                    result[(row_token * H + head) * W + column] = gate_output(query, gate, row_token, head, column,
-                        output[i] * inverse, softplus);
+                    result.put((row_token * H + head) * W + column, gate_output(query, gate, row_token, head, column,
+                        output[i] * inverse, softplus));
             }
         }
     }
 };
 
 // The L2 kernel's exchange memory: the tensor form's slot per computing
-// simdgroup (every element type is two bytes), when the form fits.
+// simdgroup (every element type is two bytes), when the non-direct tensor
+// form fits within the 32 KiB threadgroup budget beside dynamic staged +
+// intervals.
 #define PREFILL_EXCHANGE(name, QT) \
-    threadgroup float name[attention::prefill_tensors_fit(QT) ? (QT) * PREFILL_HEADS / 16 * (16 * PREFILL_KEYS / 2 + 16) : 1]
+    threadgroup float name[(PREFILL_DIRECT == 0 && PREFILL_COISSUE == 0 && attention::prefill_tensors_fit(QT)) ? (QT) * PREFILL_HEADS / 16 * (attention::prefill_tensors_keep_staged(QT) ? 16 * PREFILL_KEYS : 16 * PREFILL_KEYS / 2 + 16) : 1]
 #else
 #define PREFILL_EXCHANGE(name, QT) threadgroup float *name = nullptr
 #endif
@@ -2267,7 +2581,7 @@ struct prefill_direct {
 // scheduled apart).
 template <uint QT, class History>
 inline void prefill_windows(History history, device const Scalar *query, device const Scalar *gate,
-    device const int *visible, device const int *fresh, device Scalar *result,
+    device const int *visible, device const int *fresh, element::Out<activation::Act> result,
     device const typename History::Operand *keys, device const typename History::Operand *values,
     device float *partials, device float *statistics, ulong M, ulong R, float scale, bool softplus,
     threadgroup typename History::Operand *staged, threadgroup const prefill_interval *intervals,
@@ -2290,23 +2604,26 @@ inline void prefill_windows(History history, device const Scalar *query, device 
         for (uint listed = tiles_lo; selection.words > 0 && listed < tiles_hi; ++listed) {
             const int2 entry = selection.lists[ulong(tile) * selection.capacity + listed];
             const ulong index = ulong(entry.x);
-            const int first = entry.y;
             const prefill_interval interval = intervals[index];
+            const int first = metal::max(entry.y, interval.lo);
+            const int hi = metal::min(entry.y + int(KEYS), interval.hi);
+            if (first >= hi)
+                continue;
             const bool historical = index < R;
             const prefill_rows rows{visible, fresh, R, index, historical, 0, 0, selection};
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_key<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                history.template stage_key<THREADS>(staged, first, hi, kv_head, thread_index);
             else
-                prefill_stage<THREADS>(staged, keys, first, interval.hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, keys, first, hi, kv_head, thread_index);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::scores(query_rows, staged, Form::PITCH, first, false, rows, first_token, M, scale, state);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (historical)
-                history.template stage_value<THREADS>(staged, first, interval.hi, kv_head, thread_index);
+                history.template stage_value<THREADS>(staged, first, hi, kv_head, thread_index);
             else
-                prefill_stage<THREADS>(staged, values, first, interval.hi, kv_head, thread_index);
+                prefill_stage<THREADS>(staged, values, first, hi, kv_head, thread_index);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (computes)
                 Form::accumulate(staged, Form::PITCH, window_first, state);
@@ -2380,7 +2697,8 @@ struct prefill_owner {
 // L2's arguments shared by both forms' entries.
 #define PREFILL_OWNED_PARAMETERS                                                                          \
     History history, device const Scalar *query, device const Scalar *gate, device const int *visible,     \
-    device const int *fresh, device Scalar *result, device const typename History::Operand *queries,       \
+    device const int *fresh, element::Out<activation::Act> result,                                         \
+    device const typename History::Operand *queries,                                                       \
     device const typename History::Operand *keys, device const typename History::Operand *values,          \
     device float *partials, device float *statistics, ulong M, ulong R, float scale, bool softplus,        \
     threadgroup typename History::Operand *staged, threadgroup const prefill_interval *intervals,          \
@@ -2412,7 +2730,7 @@ inline void prefill_owned_tensors(PREFILL_OWNED_PARAMETERS) {
     Form::windows(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M, R, scale,
         softplus, staged, intervals, exchange + own.owner * Form::EXCHANGE, kv_head, partition, active, tiles_lo,
         tiles_hi, queries + (own.first_token * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP + own.head) * ATTENTION_W, own.head,
-        own.first_token, own.computes, own.owner, thread_index, lane, sinks);
+        own.first_token, own.computes, own.owner, thread_index, lane, selection, tile, sinks);
 }
 
 // The direct form's simdgroups past the owners have nothing to do.
@@ -2425,7 +2743,7 @@ inline void prefill_owned_direct(PREFILL_OWNED_PARAMETERS) {
     Form::windows(history, query, gate, visible, fresh, result, keys, values, partials, statistics, M, R, scale,
         softplus, intervals, reinterpret_cast<threadgroup const prefill_run *>(intervals + R + 1), kv_head,
         partition, queries + (own.first_token * SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP + own.head) * ATTENTION_W, own.head,
-        own.first_token, sinks);
+        own.first_token, tiles_lo, tiles_hi, selection, tile, sinks);
 }
 #endif
 
@@ -2950,9 +3268,10 @@ struct prefill_coissue {
 
     // After both roles: the product lanes store the rows they own, in their
     // window's columns.
-    static inline void store(device const Scalar *query, device const Scalar *gate, device Scalar *result,
-        device float *partials, ulong M, bool softplus, threadgroup const prefill_run *runs,
-        threadgroup const pair *mine, uint partition, uint window, uint head, ulong first_token, uint lane) {
+    static inline void store(device const Scalar *query, device const Scalar *gate,
+        element::Out<activation::Act> result, device float *partials, ulong M, bool softplus,
+        threadgroup const prefill_run *runs, threadgroup const pair *mine, uint partition, uint window, uint head,
+        ulong first_token, uint lane) {
         constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
         const uint kg = lane / CG;
         const uint cg = lane % CG;
@@ -2972,19 +3291,20 @@ struct prefill_coissue {
                     if (runs[0].end > 1)
                         partials[((ulong(partition) * M + token) * H + head) * W + column] = output[c];
                     else
-                        result[(token * H + head) * W + column] = gate_output(query, gate, token, head, column,
-                            output[c] * mine->inverse[row], softplus);
+                        result.put((token * H + head) * W + column, gate_output(query, gate, token, head, column,
+                            output[c] * mine->inverse[row], softplus));
                 }
             }
         }
     }
 
     static inline void attend(History history, device const Scalar *query, device const Scalar *gate,
-        device const int *visible, device const int *fresh, device Scalar *result, device const half *queries,
-        device const half *keys, device const half *values, device float *partials, device float *statistics,
-        ulong M, ulong R, float scale, bool softplus, threadgroup const prefill_interval *intervals,
-        threadgroup const prefill_run *runs, threadgroup uchar *exchange, uint tile, uint kv_head,
-        uint head_group, uint partition, uint simd, uint lane, device const float *sinks) {
+        device const int *visible, device const int *fresh, element::Out<activation::Act> result,
+        device const half *queries, device const half *keys, device const half *values, device float *partials,
+        device float *statistics, ulong M, ulong R, float scale, bool softplus,
+        threadgroup const prefill_interval *intervals, threadgroup const prefill_run *runs,
+        threadgroup uchar *exchange, uint tile, uint kv_head, uint head_group, uint partition, uint simd, uint lane,
+        device const float *sinks) {
         const bool product = simd >= PAIRS;
         // The pair, its rows and its window; the rows' other pair is the
         // pair itself in a head of one window.
@@ -3027,11 +3347,11 @@ struct prefill_coissue {
     // as a masked step of the roles does. A pair of a head of two windows
     // forms the whole head's scores and its window's output.
     static inline void recompute(History history, device const Scalar *query, device const Scalar *gate,
-        device const int *visible, device const int *fresh, device Scalar *result, device const half *keys,
-        device const half *values, device float *partials, device float *statistics, ulong M, ulong R, float scale,
-        bool softplus, threadgroup const prefill_interval *intervals, threadgroup const prefill_run *runs,
-        uint kv_head, uint partition, uint window, device const half *query_rows, uint head, ulong first_token,
-        uint lane, device const float *sinks) {
+        device const int *visible, device const int *fresh, element::Out<activation::Act> result,
+        device const half *keys, device const half *values, device float *partials, device float *statistics,
+        ulong M, ulong R, float scale, bool softplus, threadgroup const prefill_interval *intervals,
+        threadgroup const prefill_run *runs, uint kv_head, uint partition, uint window,
+        device const half *query_rows, uint head, ulong first_token, uint lane, device const float *sinks) {
         typedef prefill_fragments<QT, History> Form;
         constexpr ulong STRIDE = SEISMIC_DIM_KV * W;
         static_assert(Form::WINDOW == C && Form::KEYS <= PREFILL_PAD, "one output window over padded operand rows");
@@ -3088,10 +3408,8 @@ inline void prefill_list(device const int *visible, device const int *fresh, dev
         const bool row_valid = lane < QT && tile_row < M;
         int base = 0;
         for (ulong index = 0; index <= R; ++index) {
-            int lo = 0;
-            int hi = 0;
-            if (row_valid)
-                form_span(visible, fresh, tile_row, R, index, lo, hi);
+            const key_span keys = row_valid ? form_span(visible, fresh, tile_row, R, index) : key_span{0, 0};
+            const int lo = keys.lo, hi = keys.hi;
             if (row_valid) {
                 bases[tile_row * (R + 1) + index] = base;
                 base += metal::max(hi - lo, 0);
@@ -3137,9 +3455,8 @@ inline void prefill_list(device const int *visible, device const int *fresh, dev
                 const ulong row = ulong(tile) * QT + t;
                 if (row >= M)
                     break;
-                int lo = 0;
-                int hi = 0;
-                form_span(visible, fresh, row, R, index, lo, hi);
+                const key_span keys = form_span(visible, fresh, row, R, index);
+                const int lo = keys.lo, hi = keys.hi;
                 const int first_key = metal::max(entry.y, lo);
                 const int last_key = metal::min(end, hi);
                 if (first_key >= last_key)
@@ -3199,12 +3516,12 @@ inline void prefill_list(device const int *visible, device const int *fresh, dev
 // does (the split records stay unnormalized; the merge adds the sink).
 template <uint QT, class History>
 inline void prefill_attend(History history, device const Scalar *query, device const Scalar *gate,
-    device const int *visible, device const int *fresh, device Scalar *result,
+    device const int *visible, device const int *fresh, element::Out<activation::Act> result,
     device const typename History::Operand *queries, device const typename History::Operand *keys,
     device const typename History::Operand *values, device float *partials,
     device float *statistics, device uint *counts, ulong M, ulong R, float scale, bool softplus,
     threadgroup uchar *shared, threadgroup float *exchange, uint3 group, uint3 groups, uint thread_index,
-    uint simd, uint lane, prefill_selection selection, device const float *sinks = nullptr, bool picks = false) {
+    uint simd, uint lane, prefill_selection selection, device const float *sinks = nullptr) {
     typedef typename History::Operand Operand;
     constexpr uint W = ATTENTION_W;
     constexpr uint KV = SEISMIC_DIM_KV;
@@ -3238,10 +3555,9 @@ inline void prefill_attend(History history, device const Scalar *query, device c
         const ulong tile_row = ulong(tile) * QT + lane;
         const bool row_valid = lane < QT && tile_row < M;
         for (ulong index = 0; index <= R; ++index) {
-            int lo = 0;
-            int hi = 0;
-            if (row_valid)
-                form_span(visible, fresh, tile_row, R, index, lo, hi);
+            const key_span keys = row_valid ? form_span(visible, fresh, tile_row, R, index) : key_span{0, 0};
+            int lo = keys.lo;
+            int hi = keys.hi;
             if (index < R) {
                 lo = metal::max(lo, held.lo);
                 hi = metal::min(hi, held.hi);
@@ -3280,9 +3596,7 @@ inline void prefill_attend(History history, device const Scalar *query, device c
     const uint tiles_hi = metal::min(tiles_lo + per, total_tiles);
     // A call of several launches stores the split record in each, which
     // the fold launch takes.
-    // An index-list source (`picks`) adds one state the merge takes: every
-    // tile stores split records.
-    const uint stored = held.first && held.last && !picks ? active : metal::max(active, 2u);
+    const uint stored = held.first && held.last ? active : metal::max(active, 2u);
 
     // On tensor operations the direct form when the entry takes it, else the
     // tensor form where its rows fit; otherwise the fragment form. A DIRECT
@@ -3307,13 +3621,18 @@ inline void prefill_attend(History history, device const Scalar *query, device c
     } else {
 #if SEISMIC_HAS_TENSOR_OPS
         if constexpr (PREFILL_DIRECT != 0) {
-            if (thread_index == 0)
-                prefill_direct<QT, History>::schedule(history, intervals,
-                    reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1), M, R, kv_head, stored, tiles_lo,
-                    tiles_hi);
+            if (thread_index == 0) {
+                if (selection.words == 0) {
+                    prefill_direct<QT, History>::schedule(history, intervals,
+                        reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1), M, R, kv_head, stored, tiles_lo,
+                        tiles_hi);
+                } else {
+                    reinterpret_cast<threadgroup prefill_run *>(intervals + R + 1)[0] = prefill_run{0, int(stored), 0u, 0u};
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             prefill_owned_direct<QT, History>(PREFILL_OWNED_ARGUMENTS);
-        } else if constexpr (prefill_tensors_fit(QT) && !PREFILL_SELECTED) {
+        } else if constexpr (prefill_tensors_fit(QT)) {
             prefill_owned_tensors<QT, History>(PREFILL_OWNED_ARGUMENTS);
         } else {
             prefill_owned_fragments<QT, History>(PREFILL_OWNED_ARGUMENTS);
@@ -3338,13 +3657,17 @@ inline void prefill_attend(History history, device const Scalar *query, device c
 // round (one per key partition the round's keys took) fold into the state
 // the window keeps of the rounds before it, by the merge launch's rule
 // (`merge`): a row's state is its rounds' partitions merged in round then
-// partition order. The last round stores the gated output, and the merge
-// launch leaves such a call alone.
+// partition order. Simdgroup 0 computes each row's maximum, prior weight,
+// 32-partition weight chunks in `weights`, and denominator/divisor once per
+// row so all W column threads accumulate partials in ascending partition
+// order. The last round stores the gated output, and the merge launch leaves
+// such a call alone.
 template <uint QT>
 inline void prefill_fold(history_window window, prefill_held held, uint round, device const Scalar *query,
-    device const Scalar *gate, device Scalar *result, device const float *partials, device const float *statistics,
-    device const uint *counts, ulong M, uint tile, ulong head, uint column, bool softplus,
-    device const float *sinks = nullptr) {
+    device const Scalar *gate, element::Out<activation::Act> result, device const float *partials,
+    device const float *statistics, device const uint *counts, threadgroup float *weights,
+    threadgroup float &shared_kept_weight, threadgroup float &shared_divisor, ulong M, uint tile, ulong head,
+    uint column, bool softplus, device const float *sinks = nullptr) {
     constexpr uint W = ATTENTION_W;
     constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
     // A call of one round stored its results in the attend launch.
@@ -3353,118 +3676,168 @@ inline void prefill_fold(history_window window, prefill_held held, uint round, d
     const uint count = counts[tile];
     device const float *before = window.kept_statistics + (round % 2) * M * H * 2;
     device float *after = window.kept_statistics + ((round + 1) % 2) * M * H * 2;
-    for (ulong row = ulong(tile) * QT; row < metal::min(ulong(tile + 1) * QT, M); ++row) {
+    const ulong start = ulong(tile) * QT;
+    const ulong stop = metal::min(ulong(tile + 1) * QT, M);
+    for (ulong row = start; row < stop; ++row) {
+        if (row > start)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         const ulong state = row * H + head;
-        const float kept = held.first ? 0.0f : before[state * 2 + 1];
-        float maximum = kept > 0.0f ? before[state * 2] : -INFINITY;
-        for (uint partition = 0; partition < count; ++partition) {
-            const ulong slot = ulong(partition) * M * H + state;
-            if (statistics[slot * 2 + 1] > 0.0f)
-                maximum = metal::max(maximum, statistics[slot * 2]);
-        }
+        float maximum = -INFINITY;
         float denominator = 0.0f;
-        float accumulated = 0.0f;
-        if (kept > 0.0f) {
-            const float weight = metal::fast::exp2(before[state * 2] - maximum);
-            denominator = kept * weight;
-            accumulated = window.kept[state * W + column] * weight;
+        if (column < 32) {
+            const float kept = (column == 0 && !held.first) ? before[state * 2 + 1] : 0.0f;
+            const float kept_max = kept > 0.0f ? before[state * 2] : -INFINITY;
+            maximum = kept_max;
+            for (uint partition = column; partition < count; partition += 32) {
+                const ulong slot = ulong(partition) * M * H + state;
+                if (statistics[slot * 2 + 1] > 0.0f)
+                    maximum = metal::max(maximum, statistics[slot * 2]);
+            }
+            maximum = simd_max(maximum);
+            if (column == 0) {
+                float kept_weight = 0.0f;
+                if (kept > 0.0f) {
+                    kept_weight = metal::fast::exp2(kept_max - maximum);
+                    denominator = kept * kept_weight;
+                }
+                shared_kept_weight = kept_weight;
+                if (count == 0) {
+                    if (held.last)
+                        shared_divisor = divisor(sinks, head, maximum, denominator);
+                    else {
+                        after[state * 2] = maximum;
+                        after[state * 2 + 1] = denominator;
+                    }
+                }
+            }
         }
-        for (uint partition = 0; partition < count; ++partition) {
-            const ulong slot = ulong(partition) * M * H + state;
-            const float d = statistics[slot * 2 + 1];
-            if (d > 0.0f) {
-                const float weight = metal::fast::exp2(statistics[slot * 2] - maximum);
-                denominator = metal::fma(d, weight, denominator);
-                accumulated = metal::fma(partials[slot * W + column], weight, accumulated);
+        float accumulated = 0.0f;
+        if (count == 0) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float kept_weight = shared_kept_weight;
+            if (kept_weight > 0.0f)
+                accumulated = window.kept[state * W + column] * kept_weight;
+        }
+        for (uint base = 0; base < count; base += 32) {
+            if (base > 0)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (column < 32) {
+                const uint p = base + column;
+                float contrib = 0.0f;
+                if (p < count) {
+                    const ulong slot = ulong(p) * M * H + state;
+                    const float d = statistics[slot * 2 + 1];
+                    const float w = d > 0.0f ? metal::fast::exp2(statistics[slot * 2] - maximum) : 0.0f;
+                    weights[column] = w;
+                    contrib = d > 0.0f ? d * w : 0.0f;
+                }
+                const float chunk_denom = simd_sum(contrib);
+                if (column == 0) {
+                    denominator += chunk_denom;
+                    if (count - base <= 32) {
+                        if (held.last)
+                            shared_divisor = divisor(sinks, head, maximum, denominator);
+                        else {
+                            after[state * 2] = maximum;
+                            after[state * 2 + 1] = denominator;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (base == 0) {
+                const float kept_weight = shared_kept_weight;
+                if (kept_weight > 0.0f)
+                    accumulated = window.kept[state * W + column] * kept_weight;
+            }
+            const uint chunk = metal::min(count - base, 32u);
+            for (uint i = 0; i < chunk; ++i) {
+                const float w = weights[i];
+                if (w > 0.0f)
+                    accumulated = metal::fma(partials[(ulong(base + i) * M * H + state) * W + column], w, accumulated);
             }
         }
         if (held.last) {
-            result[state * W + column] = gate_output(query, gate, row, head, column,
-                accumulated / divisor(sinks, head, maximum, denominator), softplus);
+            result.put(state * W + column, gate_output(query, gate, row, head, column,
+                accumulated / shared_divisor, softplus));
             continue;
         }
         window.kept[state * W + column] = accumulated;
-        if (column == 0) {
-            after[state * 2] = maximum;
-            after[state * 2 + 1] = denominator;
-        }
     }
 }
+
+constant constexpr uint PREFILL_MERGE_MAX_PARTS = 256;
 
 // L3: threadgroup (QT-row tile, query head), one thread per column. A tile
 // that took several key partitions merges each of its rows' partitions in
 // partition order and applies the gate; other tiles were stored by L2.
 template <uint QT>
-inline void prefill_merge(device const Scalar *query, device const Scalar *gate, device Scalar *result,
+inline void prefill_merge(device const Scalar *query, device const Scalar *gate, element::Out<activation::Act> result,
     device const float *partials, device const float *statistics, device const uint *counts,
-    ulong M, uint tile, ulong head, uint column, bool softplus, device const float *sinks = nullptr,
-    bool picks = false, device const float *picked_partials = nullptr,
-    device const float *picked_statistics = nullptr) {
+    threadgroup float *weights, threadgroup float &shared_inv_divisor,
+    ulong M, uint tile, ulong head, uint column, bool softplus, device const float *sinks = nullptr) {
     constexpr uint W = ATTENTION_W;
     constexpr uint H = SEISMIC_DIM_KV * ATTENTION_QUERY_GROUP;
     const uint count = counts[tile];
-    if (count <= 1 && !picks)
+    if (count <= 1)
         return;
-    for (ulong row = ulong(tile) * QT; row < metal::min(ulong(tile + 1) * QT, M); ++row) {
-        const ulong state = row * H + head;
-        const float attended = merge(partials, statistics, state, M * H, count, column, sinks, head,
-            picks, picked_partials, picked_statistics);
-        result[state * W + column] = gate_output(query, gate, row, head, column, attended, softplus);
-    }
-}
-
-// The index-list source of `attention_prefill` (KS > 0): one
-// simdgroup per (row, query head), lane l holding columns [l E, (l + 1) E).
-// Each of the row's picks (`selected_rows`, -1 none) is a row of the
-// source's one plane `selected`, read as key and value: its score against
-// the row's prepared query (L1's scratch, the operand the key partitions
-// read) at the exp2-domain `scale`, the online softmax in F32, and the
-// unnormalized output. The state is stored beside the key partitions'
-// (`picked_partials` [M][H][W], `picked_statistics` [M][H][2]), and the
-// merge folds it in after them.
-inline void prefill_picked(device const Scalar *queries, device const int *selected_rows,
-    device const ulong *selected, ulong rows_per_slab, device float *picked_partials,
-    device float *picked_statistics, ulong KS, float scale, uint row, uint head, uint lane) {
-    constexpr uint W = ATTENTION_W;
-    constexpr uint E = ATTENTION_E;
-    constexpr uint KV = SEISMIC_DIM_KV;
-    constexpr uint G = ATTENTION_QUERY_GROUP;
-    const uint kv_head = head / G;
-    const ulong state = ulong(row) * KV * G + head;
-    float q[E];
-    float accumulated[E];
-    for (uint i = 0; i < E; ++i) {
-        q[i] = float(queries[state * W + lane * E + i]);
-        accumulated[i] = 0.0f;
-    }
-    float maximum = -INFINITY;
-    float denominator = 0.0f;
-    for (ulong pick = 0; pick < KS; ++pick) {
-        const int picked = selected_rows[ulong(row) * KS + pick];
-        if (picked < 0)
-            continue;
-        device const Scalar *key = slab::row<Scalar>(selected, ulong(picked), rows_per_slab, KV * W)
-            + kv_head * W + lane * E;
-        float x[E];
-        float dot = 0.0f;
-        for (uint i = 0; i < E; ++i) {
-            x[i] = float(key[i]);
-            dot = metal::fma(q[i], x[i], dot);
+    const ulong start = ulong(tile) * QT;
+    const ulong stop = metal::min(ulong(tile + 1) * QT, M);
+    const ulong stride = M * H;
+    if (count <= PREFILL_MERGE_MAX_PARTS) {
+        const ulong pitch = stride * W;
+        for (ulong row = start; row < stop; ++row) {
+            if (row > start)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            const ulong state = row * H + head;
+            if (column < 32) {
+                constexpr uint MAX_PER_LANE = PREFILL_MERGE_MAX_PARTS / 32;
+                float2 stat[MAX_PER_LANE];
+                float maximum = -INFINITY;
+                ATTENTION_UNROLL
+                for (uint i = 0; i < MAX_PER_LANE; ++i) {
+                    const uint p = column + i * 32;
+                    if (p < count) {
+                        const ulong slot = state + ulong(p) * stride;
+                        const float2 s = float2(statistics[slot * 2], statistics[slot * 2 + 1]);
+                        stat[i] = s;
+                        if (s.y > 0.0f)
+                            maximum = metal::max(maximum, s.x);
+                    }
+                }
+                maximum = simd_max(maximum);
+                float denominator = 0.0f;
+                ATTENTION_UNROLL
+                for (uint i = 0; i < MAX_PER_LANE; ++i) {
+                    const uint p = column + i * 32;
+                    if (p < count) {
+                        const float d = stat[i].y;
+                        const float w = d > 0.0f ? metal::fast::exp2(stat[i].x - maximum) : 0.0f;
+                        weights[p] = w;
+                        denominator = metal::fma(d, w, denominator);
+                    }
+                }
+                denominator = simd_sum(denominator);
+                if (column == 0)
+                    shared_inv_divisor = 1.0f / divisor(sinks, head, maximum, denominator);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float accumulated = 0.0f;
+            device const float *values = partials + state * W + column;
+            for (uint p = 0; p < count; ++p) {
+                const float weight = weights[p];
+                if (weight > 0.0f)
+                    accumulated = metal::fma(values[ulong(p) * pitch], weight, accumulated);
+            }
+            const float attended = accumulated * shared_inv_divisor;
+            result.put(state * W + column, gate_output(query, gate, row, head, column, attended, softplus));
         }
-        const float score = metal::simd_sum(dot) * scale;
-        const float next = metal::max(maximum, score);
-        const float carry = metal::fast::exp2(maximum - next);
-        const float weight = metal::fast::exp2(score - next);
-        denominator = metal::fma(denominator, carry, weight);
-        for (uint i = 0; i < E; ++i)
-            accumulated[i] = metal::fma(accumulated[i], carry, weight * x[i]);
-        maximum = next;
+        return;
     }
-    for (uint i = 0; i < E; ++i)
-        picked_partials[state * W + lane * E + i] = accumulated[i];
-    if (lane == 0) {
-        picked_statistics[state * 2] = maximum;
-        picked_statistics[state * 2 + 1] = denominator;
+    for (ulong row = start; row < stop; ++row) {
+        const ulong state = row * H + head;
+        const float attended = merge(partials, statistics, state, stride, count, column, sinks, head);
+        result.put(state * W + column, gate_output(query, gate, row, head, column, attended, softplus));
     }
 }
 
@@ -3477,28 +3850,31 @@ inline void prefill_picked(device const Scalar *queries, device const int *selec
 // head groups of GROUP = min(HEADS, G) heads from `head_base`, each its own
 // threadgroup, so the matrix rows and their threadgroup memory follow the
 // group, not G. Threadgroup (kv head and head group, partition, row tile)
-// and the partition bounds are `attention_decode`'s.
+// and the partitions' grid are `decode_output`'s.
 //
 // A row's key sequence is its visible keys (spans in order, then its fresh
 // span), then with PICKS > 0 (one row a tile) its PICKS index-list picks:
 // row indices into the source's one plane (`decode_picks`), each read as key
-// and value, -1 none. The partitions, and a partition's teams, split the
-// whole sequence; a team's picks take KEYS-pick windows, each window's picks
-// that name a row gathered in order into one tile (`tile_rows`).
+// and value, -1 none. It is cut into KEYS-key tiles at multiples of KEYS
+// (the picks' tiles after the visible keys', each KEYS picks, the picks that
+// name a row gathered in order into one tile, `tile_rows`), and the tiles
+// into chunks of SPAN keys: partition p holds the chunks p mod PARTS, and a
+// partition's teams split each chunk's tiles. One rule serves a tile of
+// every width, so a row's reduction order is its own.
 //
 // A simdgroup's output covers every row block over one slice of WC = W /
 // COLS columns, COLS the fewest slices keeping that to at most 128 columns
 // (the register budget measured on M4). Simdgroups form TEAMS = SIMDS / COLS
-// teams, one simdgroup per slice; a team scans a contiguous whole-tile
-// sub-range of the partition. Each member stages its slice of every K/V tile
+// teams, one simdgroup per slice; a team scans a contiguous run of whole
+// tiles of each chunk. Each member stages its slice of every K/V tile
 // into its own region (historical tiles through the history policy, fresh
 // tiles prepared in place) and forms partial scores over its slice; with
 // several slices the team (then the whole threadgroup) sums the partial
 // scores in slice order through threadgroup memory, so every member holds the
 // same scores and softmax state, and accumulates P.V into its own columns.
-// Scores, the softmax state and the outputs are F32; queries and keys enter
-// the score product as History::KeyOperand, probabilities and values the
-// output product as F16. The teams' states merge in team order into the
+// Scores, the softmax state and the outputs are F32; queries, keys,
+// probabilities and values enter their products as History::KeyOperand.
+// The teams' states merge in team order into the
 // partition's partials and statistics, the layout `decode_output` merges.
 // ---------------------------------------------------------------------------
 
@@ -3510,6 +3886,18 @@ struct decode_picks {
     device const ulong *selected;
     ulong rows_per_slab;
 };
+
+// The picked rows as a dense history plane (key and value alike): rows of
+// `selected`, read as the activation element.
+template <uint PICKS>
+inline dense_history picks_plane(decode_picks picks) {
+    // The `PICKS == 0 ||` term makes the assert depend on PICKS, so an entry
+    // without picks, which binds no `selected` (`KERNEL_SELECTED`, defined by
+    // the entries with picks), never evaluates it.
+    static_assert(PICKS == 0 || ELEMENT_KIND(KERNEL_SELECTED) == ELEMENT_KIND(KERNEL_A),
+        "the picked rows read as the activation element");
+    return dense_history{picks.selected, picks.selected, picks.rows_per_slab};
+}
 
 // The position of set bit `n` (from 0) of `mask` when it holds more than n;
 // otherwise some position below 32.
@@ -3527,30 +3915,165 @@ inline uint set_bit_position(uint mask, uint n) {
     return position;
 }
 
+// A single decode row's visible keys [first, last) in tiles of `keys`
+// consecutive keys of its key sequence (its visible spans in order, then its
+// fresh span), cut at first + i * keys whatever the keys' sources: a key's
+// tile, and so the row's reduction order, depends on its position alone,
+// never on which keys are still fresh (how many rows share the launch) or
+// where its spans and slabs fall. A tile holds its history keys first, key
+// k's row held by lane k (`tile_rows`; one run's as contiguous rows), then
+// its fresh keys, which follow every history key. So a selected read's runs
+// of a few keys (QSA's 4-key blocks) fill whole tiles too. A tile lies in
+// the row's own intervals: nothing in it is masked. The walk holds only its
+// place; each call names the row's span tables, which its caller holds.
+// Every lane of a simdgroup calls it together.
+struct gather_walk {
+    uint last;
+    uint keys;
+    // Span `span` (`interval`, `length` keys at key offset `offset`), its
+    // part [position, end) of the range still to tile.
+    ulong span;
+    uint offset;
+    uint length;
+    int lo;
+    uint position;
+    uint end;
+    uint first;
+    bool opened;
+
+    static inline gather_walk at(device const int *visible, device const int *fresh, ulong row, ulong spans,
+        uint first, uint last, uint keys, uint lane) {
+        const span_start start = form_locate(visible, fresh, row, spans, first, lane);
+        return gather_walk{last, keys, start.span, start.offset, 0, 0, 0, 0, first, false};
+    }
+
+    // The next tile of the range: its key count (0 past the range), its
+    // history keys' rows (`held`, the tile's first held.count keys) and its
+    // fresh keys [fresh_token, fresh_token + fresh_count), the rest.
+    inline uint next(device const int *visible, device const int *fresh, ulong row, ulong spans,
+        thread tile_rows &held, thread int &fresh_token, thread uint &fresh_count, uint lane) {
+        uint filled = 0;
+        int held_row = 0;
+        // The tile's first history key's row and its runs: a tile of one
+        // run loads as contiguous rows.
+        int start = 0;
+        uint runs = 0;
+        fresh_token = 0;
+        fresh_count = 0;
+        for (;;) {
+            while (position >= end && span <= spans && (!opened || offset + length < last)) {
+                if (opened) {
+                    offset += length;
+                    ++span;
+                    if (span > spans)
+                        break;
+                }
+                opened = true;
+                const key_span keys = form_span(visible, fresh, row, spans, span);
+                lo = keys.lo;
+                length = uint(metal::max(keys.hi - keys.lo, 0));
+                position = metal::max(first, offset);
+                end = metal::min(last, offset + length);
+            }
+            if (position >= end)
+                break;
+            const int at = lo + int(position - offset);
+            const uint taken = metal::min(keys - filled, end - position);
+            filled += taken;
+            position += taken;
+            if (span == spans) {
+                // The fresh span is the sequence's last: the tile ends here.
+                fresh_token = at;
+                fresh_count = taken;
+                break;
+            }
+            if (lane >= filled - taken && lane < filled)
+                held_row = at + int(lane - (filled - taken));
+            if (runs == 0)
+                start = at;
+            ++runs;
+            if (filled == keys)
+                break;
+        }
+        const uint history = filled - fresh_count;
+        held = runs <= 1 ? tile_rows::contiguous(start, history) : tile_rows{0, held_row, history, true};
+        return filled;
+    }
+};
+
+// One 8-row block's online softmax over a tile of KB 8-key score fragments
+// (this lane's row `fm`'s two columns `fn`, `fn + 1` of each): scores scaled
+// by `scale`, key columns past `count` and keys outside the row's own
+// interval [own_lo, own_hi) (key j of the tile at position token + j)
+// masked; the row's running maximum and denominator updated and its
+// probabilities formed (entering the P.V product as ProbOperand, summed in F32).
+// Returns the factor the row's outputs are rescaled by before this tile's
+// P.V.
+template <uint KB, class ProbOperand>
+inline float tile_softmax(thread simdgroup_matrix<float, 8, 8> (&scores)[KB],
+    thread simdgroup_matrix<ProbOperand, 8, 8> (&probabilities)[KB], thread float &maximum, thread float &denominator,
+    float scale, int token, uint count, int own_lo, int own_hi, uint fn) {
+    float tile_maximum = -INFINITY;
+    ATTENTION_UNROLL
+    for (uint j = 0; j < KB; ++j) {
+        ATTENTION_UNROLL
+        for (uint e = 0; e < 2; ++e) {
+            float s = scores[j].thread_elements()[e] * scale;
+            const int position = token + int(j * 8 + fn + e);
+            if (j * 8 + fn + e >= count || position < own_lo || position >= own_hi)
+                s = -INFINITY;
+            scores[j].thread_elements()[e] = s;
+            tile_maximum = metal::max(tile_maximum, s);
+        }
+    }
+    tile_maximum = metal::max(tile_maximum, simd_shuffle_xor(tile_maximum, ushort(1)));
+    tile_maximum = metal::max(tile_maximum, simd_shuffle_xor(tile_maximum, ushort(8)));
+    // A tile that raises no maximum carries the state by exactly 1, an empty
+    // state by 0, and a masked key's probability is exactly 0: selected, not left to
+    // fast::exp2's values at 0 and -inf, so a tile holding none of a row's
+    // keys leaves its state as it is.
+    const float next = metal::max(maximum, tile_maximum);
+    const float carry = tile_maximum <= maximum ? 1.0f
+        : maximum > -INFINITY                   ? metal::fast::exp2(maximum - next)
+                                                : 0.0f;
+    float tile_sum = 0.0f;
+    ATTENTION_UNROLL
+    for (uint j = 0; j < KB; ++j) {
+        ATTENTION_UNROLL
+        for (uint e = 0; e < 2; ++e) {
+            const float s = scores[j].thread_elements()[e];
+            const float p = s > -INFINITY ? metal::fast::exp2(s - next) : 0.0f;
+            probabilities[j].thread_elements()[e] = ProbOperand(p);
+            tile_sum += p;
+        }
+    }
+    tile_sum += simd_shuffle_xor(tile_sum, ushort(1));
+    tile_sum += simd_shuffle_xor(tile_sum, ushort(8));
+    denominator = metal::fma(denominator, carry, tile_sum);
+    maximum = next;
+    return carry;
+}
+
 // Fresh rows [first, first + count) of the launch (keys when KEY, else
-// values), columns [col0, col0 + WC), prepared into rows [0, count) of a
-// simdgroup's tile region of pitch PITCH, the rest of its KEYS rows zero. A
-// key is rounded by `key_rounding` (`rounded_head_rotary`), as it is
-// appended. The whole simdgroup calls it.
-template <bool KEY, uint KEYS, uint WC, uint PITCH, class Operand>
+// values), columns [col0, col0 + WC), prepared into rows [skip, skip +
+// count) of a simdgroup's tile region of pitch PITCH, its rows from skip +
+// count to KEYS zero; rows below `skip` (a tile's history keys) are not
+// written. Each is prepared (`fresh_row`) and made what history holds of it
+// (`History::held`), as it is appended. The whole simdgroup calls it.
+template <bool KEY, uint KEYS, uint WC, uint PITCH, class History, class Operand>
 inline void decode_matrix_fresh(threadgroup Operand *region, device const Scalar *key,
     device const Scalar *value, device const float *key_norm, device const float *value_norm,
     device const int *coordinates, device const int *rotary_components, device const float *rotary_frequencies,
     device const float *rotary_amplitudes, int first, uint count, uint kv_head, uint col0, float epsilon,
-    rounding::Rounding key_rounding, uint lane) {
-    constexpr uint W = ATTENTION_W;
+    rounding::Rounding key_rounding, uint lane, uint skip = 0) {
     constexpr uint E = ATTENTION_E;
-    for (uint k = 0; k < KEYS; ++k) {
+    for (uint k = skip; k < KEYS; ++k) {
         float x[E];
-        if (k < count) {
-            const ulong token = ulong(first) + k;
-            const ulong at = (token * SEISMIC_DIM_KV + kv_head) * W;
-            // A stored-key value is the prepared key.
-            if (KEY || ATTENTION_STORED_KEY)
-                rounded_head_rotary<ATTENTION_NORM>(key + at, key_norm, coordinates + token * 4, rotary_components,
-                    rotary_frequencies, rotary_amplitudes, epsilon, key_rounding, lane, x);
-            else
-                head_norm<ATTENTION_VALUE_NORM>(value + at, value_norm, epsilon, lane, x);
+        if (k - skip < count) {
+            const ulong token = ulong(first) + (k - skip);
+            fresh_row<KEY>(key, value, key_norm, value_norm, coordinates, rotary_components, rotary_frequencies,
+                rotary_amplitudes, token, kv_head, epsilon, key_rounding, lane, x);
+            History::template held<KEY || ATTENTION_STORED_KEY>(x, lane);
         } else {
             ATTENTION_UNROLL
             for (uint i = 0; i < E; ++i)
@@ -3560,9 +4083,19 @@ inline void decode_matrix_fresh(threadgroup Operand *region, device const Scalar
         for (uint i = 0; i < E; ++i) {
             const uint column = lane * E + i;
             if (column >= col0 && column < col0 + WC)
-                region[k * PITCH + column - col0] = Operand(element::Act::round(x[i]));
+                region[k * PITCH + column - col0] = Operand(x[i]);
         }
     }
+}
+
+// Shared-memory bytes of the multi-row packed/banded decode form
+// (`attention_decode_partial_multi` and `attention_decode_k8v4_partial_multi`),
+// matching `MULTI_SHARED` / `max(4 * 8 * W * 2, KEYS * W * 4) + 64` in
+// `attention.seismic`.
+constexpr uint decode_multi_shared(uint keys, bool banded) {
+    const uint query_bytes = 4u * 8u * ATTENTION_W * 2u;
+    const uint work_bytes = keys * ATTENTION_W * 4u + (banded ? 2u * 8u * 8u * keys * 4u : 0u);
+    return (query_bytes > work_bytes ? query_bytes : work_bytes) + 64u;
 }
 
 // Threadgroup memory: the prepared queries [ROWS][W] (key operands); then the
@@ -3571,14 +4104,14 @@ inline void decode_matrix_fresh(threadgroup Operand *region, device const Scalar
 // (F32), which the merged output [ROWS][W] (F32) aliases after the key loop;
 // then the team states [TEAMS][ROWS][2] (F32). The contract's shared bytes
 // are this sum. Fresh keys are rounded by `key_rounding`.
-template <uint SIMDS, uint KEYS, uint PARTS, uint TOKENS, uint HEAD_BAND = 0, uint HEADS = ATTENTION_QUERY_GROUP,
-    uint PICKS = 0, class History>
+template <uint SIMDS, uint KEYS, uint SPAN, uint PARTS, uint TOKENS, uint HEAD_BAND = 0,
+    uint HEADS = ATTENTION_QUERY_GROUP, uint PICKS = 0, class History>
 inline void decode_matrix(History history, device const Scalar *query, device const Scalar *key,
     device const Scalar *value, device const float *query_norm, device const float *key_norm,
     device const float *value_norm, device const int *rotary_components, device const float *rotary_frequencies,
     device const float *rotary_amplitudes, device const int *coordinates, device const int *visible,
     device const int *fresh, device float *partials, device float *statistics, threadgroup uchar *shared,
-    ulong R, ulong rows, float epsilon, float scale, uint span_min, uint kv_head, uint partition, ulong tile,
+    ulong R, ulong rows, float epsilon, float scale, uint kv_head, uint partition, ulong tile,
     uint thread_index, uint simd, uint lane, uint head_base = 0, decode_picks picks = decode_picks{},
     rounding::Rounding key_rounding = rounding::none()) {
     typedef typename History::KeyOperand KeyOperand;
@@ -3590,8 +4123,7 @@ inline void decode_matrix(History history, device const Scalar *query, device co
     // `head_base` (a whole number of groups make up G).
     constexpr uint GROUP = HEADS < G ? HEADS : G;
     static_assert(G % GROUP == 0, "head groups are equal and cover the query group");
-    static_assert(PICKS == 0 || (TOKENS == 1 && !History::AFFINE),
-        "an index-list source is a dense entry's, one row a tile");
+    static_assert(PICKS == 0 || !History::AFFINE, "an index-list source is a dense entry's");
     // Head bands own at most eight global heads and two token rows. Two
     // column slices per token reduce register-resident Q/O fragments; the
     // score exchange lives after both K/V regions, never over their bytes.
@@ -3599,15 +4131,20 @@ inline void decode_matrix(History history, device const Scalar *query, device co
     // eight matrix rows over the whole head width, with no score exchange;
     // the four tokens share each
     // tile's K and V, decoded once into separate regions.
-    constexpr uint PACKED_QUERY_BYTES = TOKENS * 8 * W * 2;
+    constexpr uint STAGE_TOKENS = TOKENS > 4 ? 4 : TOKENS;
+    constexpr uint PACKED_QUERY_BYTES = STAGE_TOKENS * 8 * W * 2;
     constexpr uint PACKED_TILE_BYTES = KEYS * W * 4;
     constexpr uint PACKED_SHARED_BYTES =
         (PACKED_QUERY_BYTES > PACKED_TILE_BYTES ? PACKED_QUERY_BYTES : PACKED_TILE_BYTES) + 8 * 8;
-    constexpr bool BANDED = History::AFFINE && HEAD_BAND == 8;
-    constexpr bool PACKED = BANDED || (History::AFFINE && TOKENS == 4 && G <= 8 && (W == 128 || W == 256)
-        && SIMDS == TOKENS && PACKED_SHARED_BYTES <= 32768);
-    static_assert(HEAD_BAND == 0 || (HEAD_BAND == 8 && TOKENS == 2 && SIMDS == 4),
-        "head bands own two tokens and two column slices per token");
+    constexpr bool BANDED = History::AFFINE && HEAD_BAND == 8
+        && ((TOKENS == 2 && SIMDS == 4) || (TOKENS == 4 && SIMDS == 8));
+    constexpr bool PACKED_BAND = (History::AFFINE || HEAD_BAND == 8) && (TOKENS == 4 || TOKENS == 8) && SIMDS == TOKENS
+        && (HEAD_BAND == 8 || G <= 8) && (W == 64 || W == 128 || W == 256)
+        && (KEYS % SIMDS == 0) && PACKED_SHARED_BYTES <= uint(SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP);
+    constexpr bool PACKED = BANDED || PACKED_BAND;
+    static_assert(PICKS == 0 || !PACKED, "an index-list source uses the unpacked matrix form");
+    static_assert(HEAD_BAND == 0 || BANDED || PACKED_BAND,
+        "head bands own two tokens with two column slices or four/eight packed tokens");
     static_assert(GROUP == G || !PACKED, "packed tokens hold their kv head's whole group");
     // Unpacked matrix rows are the tile's TOKENS x GROUP (token-major,
     // head-minor), padded to whole 8-row blocks; a block's columns split into
@@ -3617,7 +4154,7 @@ inline void decode_matrix(History history, device const Scalar *query, device co
     constexpr uint RB = ROWS / 8;
     constexpr uint COLS = BANDED ? 2 : PACKED ? 1 : (RB * W > 128 ? RB * W / 128 : 1);
     constexpr uint TEAMS = PACKED ? 1 : SIMDS / COLS;
-    constexpr bool DIRECT = History::AFFINE && TEAMS == 1;
+    constexpr bool DIRECT = (History::AFFINE || PACKED) && TEAMS == 1;
     constexpr uint WC = W / COLS;
     constexpr uint PITCH = PACKED ? W : (DIRECT ? WC : WC + 8);
     constexpr uint DB = WC / 8;
@@ -3629,25 +4166,35 @@ inline void decode_matrix(History history, device const Scalar *query, device co
         "head-band columns are whole 32-column codec groups");
     constexpr uint BAND_WORK_BYTES = KEYS * W * 4 + EXCHANGE_BYTES;
     static_assert(!BANDED || ((PACKED_QUERY_BYTES > BAND_WORK_BYTES
-        ? PACKED_QUERY_BYTES : BAND_WORK_BYTES) + 64 <= 32768),
+        ? PACKED_QUERY_BYTES : BAND_WORK_BYTES) + 64 <= uint(SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP)),
         "head-band query staging and nonaliasing exchange fit shared memory");
     static_assert(sizeof(KeyOperand) == 2, "tile regions hold 2-byte operands");
     static_assert(KEYS % 8 == 0, "a key tile is whole 8-key fragments");
     static_assert(W % COLS == 0 && WC % 32 == 0, "column slices are whole code groups");
     static_assert(SIMDS % COLS == 0, "teams are whole sets of column slices");
 
-    // The tile's rows [row0, row0 + TOKENS) below the launch's `rows`; its key
-    // sequence is its spans' unions (`total` keys, a row's keys outside its
-    // own interval masked), then its picks.
+    // The tile's rows [row0, row0 + TOKENS) below the launch's `rows`, and the
+    // keys each sees.
     const ulong row0 = tile * TOKENS;
-    const uint total = tile_total(visible, fresh, row0, TOKENS, rows, R, lane);
-    const uint span_keys = partition_span(total + PICKS, span_min, PARTS);
-    const uint partition_lo = partition * span_keys;
-    if (partition_lo >= total + PICKS)
+    uint totals[TOKENS];
+    for (uint t = 0; t < TOKENS; ++t)
+        totals[t] = row0 + t < rows ? form_total(visible, fresh, row0 + t, R, lane) : 0;
+    // A row tile's partitions follow a grid of key positions: each row's
+    // visible keys then its picks, in tiles of KEYS at multiples of KEYS;
+    // partition p holds the contiguous run [p run, (p + 1) run) of a row's
+    // tiles, run = partition_span(tiles, SPAN / KEYS, PARTS) (`decode_active`,
+    // the walk below), so a row's keys are reduced in the same order whatever
+    // its tile holds. A partition no row's run reaches publishes nothing.
+    static_assert(SPAN % KEYS == 0, "a partition's floor is whole key tiles");
+    constexpr uint FLOOR = SPAN / KEYS;
+    constexpr uint PICK_TILES = (PICKS + KEYS - 1) / KEYS;
+    auto tiles_of = [&](uint keys) { return (keys + KEYS - 1) / KEYS + PICK_TILES; };
+    uint reached = 0;
+    for (uint t = 0; t < TOKENS; ++t)
+        if (row0 + t < rows)
+            reached = metal::max(reached, decode_active(tiles_of(totals[t]), FLOOR, PARTS));
+    if (partition >= reached)
         return;
-    const uint partition_hi = metal::min(partition_lo + span_keys, total + PICKS);
-    // The partition's visible keys end here; its picks follow.
-    const uint visible_hi = metal::min(partition_hi, total);
     const uint team = simd / COLS;
     const uint scan_team = PACKED ? 0 : team;
     const uint slice = simd % COLS;
@@ -3657,7 +4204,7 @@ inline void decode_matrix(History history, device const Scalar *query, device co
     threadgroup uchar *middle = shared + (PACKED ? 0 : QUERY_ROWS * W * sizeof(KeyOperand));
     threadgroup KeyOperand *key_region = reinterpret_cast<threadgroup KeyOperand *>(middle)
         + (PACKED ? 0 : simd) * KEYS * PITCH;
-    threadgroup half *value_region = reinterpret_cast<threadgroup half *>(key_region) + (PACKED ? KEYS * PITCH : 0);
+    threadgroup KeyOperand *value_region = key_region + (PACKED ? KEYS * PITCH : 0);
     threadgroup float *exchange = reinterpret_cast<threadgroup float *>(BANDED ? middle + KEYS * W * 4 : DIRECT ? middle : middle + TILE_BYTES);
     threadgroup float *merged = reinterpret_cast<threadgroup float *>(middle);
     constexpr uint WORK_BYTES = BANDED ? KEYS * W * 4 + EXCHANGE_BYTES : DIRECT
@@ -3665,38 +4212,64 @@ inline void decode_matrix(History history, device const Scalar *query, device co
         : (TILE_BYTES + EXCHANGE_BYTES > MERGED_BYTES ? TILE_BYTES + EXCHANGE_BYTES : MERGED_BYTES);
     threadgroup float *states = reinterpret_cast<threadgroup float *>(middle + WORK_BYTES);
 
-    // Packed tokens pad their query heads to eight matrix rows; other forms
+    // Packed tokens pad their query heads to eight matrix rows and keep their
+    // query fragments in registers (staged in batches of at most STAGE_TOKENS
+    // so shared memory stays bounded for TOKENS = 8) so the shared query tile
+    // can be reused by the decoded K/V tile and score exchange. Other forms
     // use matrix row i for row row0 + i / GROUP, head head_base + i % GROUP.
     // Queries are rotary-prepared and rounded to the activation dtype (as the
     // contract publishes them); padding rows are zero.
-    for (uint g = PACKED ? 0 : simd; g < ROWS; g += PACKED ? 1 : SIMDS) {
-        float x[E];
-        const uint global_g = PACKED ? team * ROWS + g : g;
-        const ulong row = row0 + (PACKED ? team : global_g / GROUP);
-        const uint head = head_base + (PACKED ? g : global_g % GROUP);
-        if (head < G && (PACKED || global_g < TOKENS * GROUP) && row < rows) {
-            head_rotary<ATTENTION_QUERY_NORM>(query + (row * KV * G + kv_head * G + head) * ATTENTION_QUERY_STRIDE,
-                query_norm, coordinates + row * 4, rotary_components, rotary_frequencies, rotary_amplitudes, epsilon,
-                lane, x);
-        } else {
+    simdgroup_matrix<KeyOperand, 8, 8> prepared_query[DB];
+    if constexpr (PACKED) {
+        for (uint batch = 0; batch < TOKENS; batch += STAGE_TOKENS) {
+            if (team >= batch && team < batch + STAGE_TOKENS) {
+                for (uint g = 0; g < ROWS; ++g) {
+                    float x[E];
+                    const ulong row = row0 + team;
+                    const uint head = head_base + g;
+                    if (head < G && row < rows) {
+                        head_rotary<ATTENTION_QUERY_NORM>(
+                            query + (row * KV * G + kv_head * G + head) * ATTENTION_QUERY_STRIDE, query_norm,
+                            coordinates + row * 4, rotary_components, rotary_frequencies, rotary_amplitudes, epsilon,
+                            lane, x);
+                    } else {
+                        ATTENTION_UNROLL
+                        for (uint i = 0; i < E; ++i)
+                            x[i] = 0.0f;
+                    }
+                    ATTENTION_UNROLL
+                    for (uint i = 0; i < E; ++i)
+                        if (slice == 0)
+                            queries[((team - batch) * ROWS + g) * W + lane * E + i] =
+                                KeyOperand(activation::Act::round(x[i]));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (team >= batch && team < batch + STAGE_TOKENS) {
+                ATTENTION_UNROLL
+                for (uint d = 0; d < DB; ++d)
+                    simdgroup_load(prepared_query[d], queries + (team - batch) * ROWS * W + col0 + d * 8, W);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (uint g = simd; g < ROWS; g += SIMDS) {
+            float x[E];
+            const ulong row = row0 + g / GROUP;
+            const uint head = head_base + g % GROUP;
+            if (head < G && g < TOKENS * GROUP && row < rows) {
+                head_rotary<ATTENTION_QUERY_NORM>(query + (row * KV * G + kv_head * G + head) * ATTENTION_QUERY_STRIDE,
+                    query_norm, coordinates + row * 4, rotary_components, rotary_frequencies, rotary_amplitudes,
+                    epsilon, lane, x);
+            } else {
+                ATTENTION_UNROLL
+                for (uint i = 0; i < E; ++i)
+                    x[i] = 0.0f;
+            }
             ATTENTION_UNROLL
             for (uint i = 0; i < E; ++i)
-                x[i] = 0.0f;
+                queries[g * W + lane * E + i] = KeyOperand(activation::Act::round(x[i]));
         }
-        ATTENTION_UNROLL
-        for (uint i = 0; i < E; ++i)
-            if (!PACKED || slice == 0)
-                queries[global_g * W + lane * E + i] = KeyOperand(element::Act::round(x[i]));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Packed tokens keep their query fragments in registers so the shared
-    // query tile can be reused by the decoded K/V tile and score exchange.
-    simdgroup_matrix<KeyOperand, 8, 8> prepared_query[DB];
-    if (PACKED) {
-        ATTENTION_UNROLL
-        for (uint d = 0; d < DB; ++d)
-            simdgroup_load(prepared_query[d], queries + team * ROWS * W + col0 + d * 8, W);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -3717,50 +4290,66 @@ inline void decode_matrix(History history, device const Scalar *query, device co
     const uint fm = (quad & 4) + ((lane / 2) % 4);
     const uint fn = (quad & 2) * 2 + (lane % 2) * 2;
 
-    // Whole-tile team sub-ranges of the partition, so only a sub-range's and
-    // a span's last tiles are partial; a team's members walk the same tiles.
-    // The team's visible keys are [first, last).
-    const uint sub = (((partition_hi - partition_lo + TEAMS - 1) / TEAMS) + KEYS - 1) / KEYS * KEYS;
-    const uint first = metal::min(partition_lo + scan_team * sub, visible_hi);
-    const uint last = metal::min(first + sub, visible_hi);
+    // A row tile's walk (below): the key count of this lane's row in each of
+    // its row blocks, the positions a masked tile keeps of it (none for a
+    // padding row, or a row the walk does not attend). `pick_own` holds KEYS
+    // for rows attended by the current walk (0 otherwise) so pick tiles still
+    // attend even when a row's visible count is zero.
+    int own[RB];
+    int pick_own[RB];
+
     uint parity = 0;
 
-    // One KEYS-key tile of `count` keys from `token` (rows `history_rows` of
-    // `source`, or fresh rows) of span `span`: scores, their exchange between
-    // a team's slices, the online softmax and O += P V. Unless the tile lies
-    // in every row's interval (`inside`), each row's keys outside its own
-    // interval are masked. A tile that is not `live` (an exhausted team's
-    // round) only takes the exchange barrier.
+    // One KEYS-key tile of `count` keys at key position `position`: history
+    // (rows `history_rows` of `source`, then `fresh_count` fresh keys from
+    // `fresh_token`) or wholly fresh (from `token`): scores, their exchange
+    // between a team's slices, the online softmax and O += P V. In a row
+    // tile's walk (`masked`), each row's positions at or past its total, and
+    // every position of a row the walk does not attend, are masked. A tile
+    // that is not `live` (an exhausted team's round) only takes the exchange
+    // barrier.
+    //
     // Stage a packed tile: each simdgroup decodes its stripe of the tile's
-    // keys and values.
-    auto stage_packed = [&](bool historical, int token, uint count) {
+    // keys and values. A tile's history keys are its first `held.count`
+    // (none when not `historical`), its fresh keys the rest, from
+    // `fresh_token` (`token` for a wholly fresh tile).
+    auto stage_packed = [&](bool historical, int token, uint count, tile_rows held, int fresh_token) {
         constexpr uint STRIPE = PACKED ? KEYS / SIMDS : 1;
         typename History::template decode_tile<STRIPE, PACKED ? W : WC> stripe;
         const uint offset = simd * STRIPE;
         const uint available = count > offset ? metal::min(uint(STRIPE), count - offset) : 0;
-        const int first = token + int(offset);
+        const uint history_keys = historical ? held.count : 0;
+        const uint stripe_history = history_keys > offset ? metal::min(available, history_keys - offset) : 0;
+        const uint stripe_fresh = available - stripe_history;
+        const int fresh_first = (historical ? fresh_token : token) + int(offset + stripe_history - history_keys);
         threadgroup KeyOperand *stripe_key = key_region + offset * PITCH;
-        threadgroup half *stripe_value = value_region + offset * PITCH;
-        if (historical) {
-            history.load_tile(stripe, tile_rows::contiguous(first, available), kv_head, 0, lane);
-            stripe.store_key_direct(stripe_key, lane);
-            stripe.store_value_direct(stripe_value, lane);
-        } else {
-            decode_matrix_fresh<true, STRIPE, W, PITCH>(stripe_key, key, value, key_norm, value_norm, coordinates,
-                rotary_components, rotary_frequencies, rotary_amplitudes, first, available, kv_head, 0, epsilon,
-                key_rounding, lane);
-            decode_matrix_fresh<false, STRIPE, W, PITCH>(stripe_value, key, value, key_norm, value_norm,
-                coordinates, rotary_components, rotary_frequencies, rotary_amplitudes, first, available, kv_head,
-                0, epsilon, key_rounding, lane);
+        threadgroup KeyOperand *stripe_value = value_region + offset * PITCH;
+        // The stripe's history rows: key k of the stripe is the tile's key
+        // offset + k (a gathered tile's rows are held by their lanes).
+        const int shifted = simd_shuffle(held.row, ushort((offset + lane) % 32));
+        const tile_rows rows = held.gathered ? tile_rows{0, shifted, stripe_history, true}
+                                             : tile_rows::contiguous(held.first + int(offset), stripe_history);
+        history.load_tile(stripe, rows, kv_head, 0, lane);
+        stripe.store_key_direct(stripe_key, lane);
+        stripe.store_value_direct(stripe_value, lane);
+        if (stripe_fresh > 0) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            decode_matrix_fresh<true, STRIPE, W, PITCH, History>(stripe_key, key, value, key_norm, value_norm,
+                coordinates, rotary_components, rotary_frequencies, rotary_amplitudes, fresh_first, stripe_fresh,
+                kv_head, 0, epsilon, key_rounding, lane, stripe_history);
+            decode_matrix_fresh<false, STRIPE, W, PITCH, History>(stripe_value, key, value, key_norm, value_norm,
+                coordinates, rotary_components, rotary_frequencies, rotary_amplitudes, fresh_first, stripe_fresh,
+                kv_head, 0, epsilon, key_rounding, lane, stripe_history);
         }
     };
 
     // Absorb a tile whose keys and values are in `keys` and `values` (a
     // packed tile was staged by `stage_packed`; other tiles are staged
     // here).
-    auto absorb_tile = [&](bool live, bool historical, ulong span, bool inside, int token, uint count,
+    auto absorb_tile = [&](bool live, bool historical, int position, bool masked, int token, uint count,
                            History source, tile_rows history_rows, threadgroup KeyOperand *keys,
-                           threadgroup half *values) {
+                           threadgroup KeyOperand *values, int fresh_token, uint fresh_count,
+                           bool is_picks = false) {
         typename History::template decode_tile<KEYS, WC> tile;
         simdgroup_matrix<float, 8, 8> scores[RB][KB];
         if (live) {
@@ -3771,10 +4360,17 @@ inline void decode_matrix(History history, device const Scalar *query, device co
                         tile.store_key_direct(key_region, lane);
                     else
                         tile.store_key(key_region, lane);
+                    // A gathered tile's fresh keys follow its history keys.
+                    if (fresh_count > 0) {
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        decode_matrix_fresh<true, KEYS, WC, PITCH, History>(key_region, key, value, key_norm,
+                            value_norm, coordinates, rotary_components, rotary_frequencies, rotary_amplitudes,
+                            fresh_token, fresh_count, kv_head, col0, epsilon, key_rounding, lane, history_rows.count);
+                    }
                 } else {
-                    decode_matrix_fresh<true, KEYS, WC, PITCH>(key_region, key, value, key_norm, value_norm, coordinates,
-                        rotary_components, rotary_frequencies, rotary_amplitudes, token, count, kv_head, col0,
-                        epsilon, key_rounding, lane);
+                    decode_matrix_fresh<true, KEYS, WC, PITCH, History>(key_region, key, value, key_norm, value_norm,
+                        coordinates, rotary_components, rotary_frequencies, rotary_amplitudes, token, count, kv_head,
+                        col0, epsilon, key_rounding, lane);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -3840,51 +4436,17 @@ inline void decode_matrix(History history, device const Scalar *query, device co
         if (live) {
             // Online softmax per row block; key columns past `count`, and a
             // row's keys outside its own interval, are masked. Probabilities
-            // enter the P.V product as F16; the denominator sums them in F32.
-            simdgroup_matrix<half, 8, 8> probabilities[RB][KB];
+            // enter the P.V product as KeyOperand; the denominator sums them in F32.
+            simdgroup_matrix<KeyOperand, 8, 8> probabilities[RB][KB];
             ATTENTION_UNROLL
             for (uint b = 0; b < RB; ++b) {
-                // This lane's row of the block: its own interval of the span.
-                int own_lo = int(0x80000000), own_hi = 0x7fffffff;
-                if (!inside) {
-                    const uint r = (PACKED ? team * GROUP + head_base : 0) + b * 8 + fm;
-                    const ulong row = row0 + (PACKED ? team : r / GROUP);
-                    own_lo = own_hi = 0;
-                    if ((!PACKED || head_base + b * 8 + fm < G) && r < TOKENS * GROUP && row < rows)
-                        form_span(visible, fresh, row, R, span, own_lo, own_hi);
-                }
-                float tile_maximum = -INFINITY;
-                ATTENTION_UNROLL
-                for (uint j = 0; j < KB; ++j) {
-                    ATTENTION_UNROLL
-                    for (uint e = 0; e < 2; ++e) {
-                        float s = scores[b][j].thread_elements()[e] * scale;
-                        const int position = token + int(j * 8 + fn + e);
-                        if (j * 8 + fn + e >= count || position < own_lo || position >= own_hi)
-                            s = -INFINITY;
-                        scores[b][j].thread_elements()[e] = s;
-                        tile_maximum = metal::max(tile_maximum, s);
-                    }
-                }
-                tile_maximum = metal::max(tile_maximum, simd_shuffle_xor(tile_maximum, ushort(1)));
-                tile_maximum = metal::max(tile_maximum, simd_shuffle_xor(tile_maximum, ushort(8)));
-                const float next = metal::max(maximum[b], tile_maximum);
-                const bool seen = next > -INFINITY;
-                const float carry = seen ? metal::fast::exp2(maximum[b] - next) : 1.0f;
-                float tile_sum = 0.0f;
-                ATTENTION_UNROLL
-                for (uint j = 0; j < KB; ++j) {
-                    ATTENTION_UNROLL
-                    for (uint e = 0; e < 2; ++e) {
-                        const float p = seen ? metal::fast::exp2(scores[b][j].thread_elements()[e] - next) : 0.0f;
-                        probabilities[b][j].thread_elements()[e] = half(p);
-                        tile_sum += p;
-                    }
-                }
-                tile_sum += simd_shuffle_xor(tile_sum, ushort(1));
-                tile_sum += simd_shuffle_xor(tile_sum, ushort(8));
-                denominator[b] = metal::fma(denominator[b], carry, tile_sum);
-                maximum[b] = next;
+                // This lane's row of the block: in a row tile, its own key
+                // positions (those below its total, in the rows the walk
+                // attends).
+                const int own_lo = masked ? 0 : int(0x80000000);
+                const int own_hi = masked ? (is_picks ? pick_own[b] : own[b]) : 0x7fffffff;
+                const float carry = tile_softmax<KB, KeyOperand>(scores[b], probabilities[b], maximum[b],
+                    denominator[b], scale, position, count, own_lo, own_hi, fn);
                 ATTENTION_UNROLL
                 for (uint d = 0; d < DB; ++d) {
                     output[b][d].thread_elements()[0] *= carry;
@@ -3903,17 +4465,23 @@ inline void decode_matrix(History history, device const Scalar *query, device co
                         tile.store_value_direct(value_region, lane);
                     else
                         tile.store_value(value_region, lane);
+                    if (fresh_count > 0) {
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        decode_matrix_fresh<false, KEYS, WC, PITCH, History>(value_region, key, value, key_norm,
+                            value_norm, coordinates, rotary_components, rotary_frequencies, rotary_amplitudes,
+                            fresh_token, fresh_count, kv_head, col0, epsilon, key_rounding, lane, history_rows.count);
+                    }
                 } else
-                    decode_matrix_fresh<false, KEYS, WC, PITCH>(value_region, key, value, key_norm, value_norm, coordinates,
-                        rotary_components, rotary_frequencies, rotary_amplitudes, token, count, kv_head, col0,
-                        epsilon, key_rounding, lane);
+                    decode_matrix_fresh<false, KEYS, WC, PITCH, History>(value_region, key, value, key_norm, value_norm,
+                        coordinates, rotary_components, rotary_frequencies, rotary_amplitudes, token, count, kv_head,
+                        col0, epsilon, key_rounding, lane);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
             ATTENTION_UNROLL
             for (uint d = 0; d < DB; ++d) {
                 ATTENTION_UNROLL
                 for (uint j = 0; j < KB; ++j) {
-                    simdgroup_matrix<half, 8, 8> v;
+                    simdgroup_matrix<KeyOperand, 8, 8> v;
                     simdgroup_load(v, values + j * 8 * PITCH + (PACKED ? col0 : 0) + d * 8, PITCH);
                     ATTENTION_UNROLL
                     for (uint b = 0; b < RB; ++b)
@@ -3927,214 +4495,131 @@ inline void decode_matrix(History history, device const Scalar *query, device co
 
     // A packed tile is staged by the whole threadgroup, then absorbed; the
     // barrier after P.V frees the regions for the next tile.
-    auto visit = [&](bool historical, ulong span, bool inside, int token, uint count, tile_rows history_rows) {
+    auto visit = [&](bool historical, int position, bool masked, int token, uint count, tile_rows history_rows,
+                     int fresh_token, uint fresh_count) {
         if (PACKED) {
-            stage_packed(historical, token, count);
+            stage_packed(historical, token, count, history_rows, fresh_token);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        absorb_tile(true, historical, span, inside, token, count, history, history_rows, key_region, value_region);
+        absorb_tile(true, historical, position, masked, token, count, history, history_rows, key_region,
+            value_region, fresh_token, fresh_count);
         if (PACKED)
             threadgroup_barrier(mem_flags::mem_threadgroup);
     };
 
-    // A single row's tiles gather keys across its visible spans. A selected
-    // read's spans are runs of a few keys (QSA's 4-key blocks), which tiled
-    // span by span would leave most of each KEYS-key tile empty: a tile here
-    // takes the range's history keys in order, KEYS at a time, key k's row
-    // held by lane k (`tile_rows`), so a range of n history keys takes
-    // ceil(n / KEYS) tiles however its spans fall. A tile within one run
-    // loads its rows as contiguous ones, as a span's tiles always did. The
-    // fresh span is tiled alone. A tile lies in the row's own intervals: nothing in it is masked.
-    // Spans that average a tile or more waste at most one partial tile each
-    // span by span, and take the span walk: only a table of runs shorter than
-    // a tile (R * KEYS > total keys) gathers.
-    constexpr bool GATHER = TOKENS == 1 && !PACKED;
-    if (GATHER && R * KEYS > total) {
-        // The walk: span `span` (`interval`, `length` keys at key offset
-        // `offset`), its part [position, end) of the team's range still to
-        // tile.
-        const span_start start = tile_locate(visible, fresh, row0, TOKENS, rows, R, first, lane);
-        ulong span = start.span;
-        uint offset = start.offset;
-        uint length = 0;
-        tile_interval interval{0, 0, 0, 0};
-        uint position = 0;
-        uint end = 0;
-        bool opened = false;
-        // The next tile of the range: its key count (0 past the range), and
-        // whether it is history, its first fresh key, and its rows.
-        auto next = [&](thread bool &historical, thread int &token, thread tile_rows &held) {
-            uint filled = 0;
-            int row = 0;
-            // The tile's first key's row and its runs: a tile of one run
-            // loads as contiguous rows.
-            int start = 0;
-            uint runs = 0;
-            for (;;) {
-                while (position >= end && span <= R && (!opened || offset + length < last)) {
-                    if (opened) {
-                        offset += length;
-                        ++span;
-                        if (span > R)
-                            break;
-                    }
-                    opened = true;
-                    interval = tile_span(visible, fresh, row0, TOKENS, rows, R, span);
-                    length = uint(interval.hi - interval.lo);
-                    position = metal::max(first, offset);
-                    end = metal::min(last, offset + length);
-                }
-                if (position >= end || (span == R && filled > 0))
-                    break;
-                const int at = interval.lo + int(position - offset);
-                if (span == R) {
-                    const uint count = metal::min(uint(KEYS), end - position);
-                    position += count;
-                    historical = false;
-                    token = at;
-                    held = tile_rows::contiguous(at, count);
-                    return count;
-                }
-                const uint taken = metal::min(uint(KEYS) - filled, end - position);
-                if (lane >= filled && lane < filled + taken)
-                    row = at + int(lane - filled);
-                if (runs == 0)
-                    start = at;
-                ++runs;
-                filled += taken;
-                position += taken;
-                if (filled == KEYS)
-                    break;
-            }
-            historical = true;
-            token = start;
-            held = runs == 1 ? tile_rows::contiguous(start, filled) : tile_rows{0, row, filled, true};
-            return filled;
-        };
-        bool historical = true;
-        int token = 0;
-        tile_rows held = tile_rows::contiguous(0, 0);
-        if (COLS == 1 || TEAMS == 1) {
-            for (uint count = next(historical, token, held); count > 0; count = next(historical, token, held))
-                visit(historical, R, true, token, count, held);
-        } else {
-            // Every team takes the most tiles of any team (`form_tiles`'s
-            // rounds): its history keys in tiles, then its fresh keys.
-            int fresh_lo, fresh_hi;
-            form_span(visible, fresh, row0, R, R, fresh_lo, fresh_hi);
-            const uint history_keys = total - uint(metal::max(fresh_hi - fresh_lo, 0));
-            uint rounds = 0;
-            for (uint t = 0; t < TEAMS; ++t) {
-                const uint team_first = metal::min(partition_lo + t * sub, visible_hi);
-                const uint team_last = metal::min(team_first + sub, visible_hi);
-                const uint split = metal::clamp(history_keys, team_first, team_last);
-                rounds = metal::max(rounds,
-                    (split - team_first + KEYS - 1) / KEYS + (team_last - split + KEYS - 1) / KEYS);
-            }
-            for (uint round = 0; round < rounds; ++round) {
-                const uint count = next(historical, token, held);
-                absorb_tile(count > 0, historical, R, true, token, count, history, held, key_region, value_region);
-            }
-        }
-    } else if (COLS == 1 || TEAMS == 1) {
-        const span_start start = tile_locate(visible, fresh, row0, TOKENS, rows, R, first, lane);
-        uint offset = start.offset;
-        for (ulong span = start.span; span <= R && offset < last; ++span) {
-            const tile_interval interval = tile_span(visible, fresh, row0, TOKENS, rows, R, span);
-            const uint length = uint(interval.hi - interval.lo);
-            const uint begin = metal::max(first, offset);
-            const uint end = metal::min(last, offset + length);
-            for (uint position = begin; position < end; position += KEYS) {
-                const int token = interval.lo + int(position - offset);
-                const uint count = metal::min(uint(KEYS), end - position);
-                visit(span < R, span, token >= interval.common_lo && token + int(count) <= interval.common_hi,
-                    token, count, tile_rows::contiguous(token, count));
-            }
-            offset += length;
-        }
-    } else {
-        // Several teams exchange across slices at threadgroup barriers: every
-        // team takes the same number of rounds (the most tiles of any team),
-        // an exhausted team only taking the rounds' barriers, so they pair
-        // up.
-        uint rounds = 0;
-        for (uint t = 0; t < TEAMS; ++t) {
-            const uint team_first = metal::min(partition_lo + t * sub, visible_hi);
-            rounds = metal::max(rounds, form_tiles(visible, fresh, row0, TOKENS, rows, R, team_first,
-                metal::min(team_first + sub, visible_hi), KEYS, lane));
-        }
-        // The walk: span `span` (the tile's union `interval`, `length` keys
-        // at key offset `offset`), its part [position, end) of the team's
-        // range still to tile.
-        const span_start start = tile_locate(visible, fresh, row0, TOKENS, rows, R, first, lane);
-        ulong span = start.span;
-        uint offset = start.offset;
-        uint length = 0;
-        tile_interval interval{0, 0, 0, 0};
-        uint position = 0;
-        uint end = 0;
-        bool opened = false;
-        for (uint round = 0; round < rounds; ++round) {
-            while (position >= end && span <= R && (!opened || offset + length < last)) {
-                if (opened) {
-                    offset += length;
-                    ++span;
-                    if (span > R)
-                        break;
-                }
-                opened = true;
-                interval = tile_span(visible, fresh, row0, TOKENS, rows, R, span);
-                length = uint(interval.hi - interval.lo);
-                position = metal::max(first, offset);
-                end = metal::min(last, offset + length);
-            }
-            const bool live = position < end;
-            const int token = interval.lo + int(position - offset);
-            const uint count = live ? metal::min(uint(KEYS), end - position) : 0;
-            absorb_tile(live, span < R, span,
-                token >= interval.common_lo && token + int(count) <= interval.common_hi, token, count, history,
-                tile_rows::contiguous(token, count), key_region, value_region);
-            if (live)
-                position += KEYS;
-        }
+    // The walk of the grid of key positions: the partition's run of a row's
+    // tiles in order, KEYS-key tiles at multiples of KEYS, team t taking the
+    // run's tiles [t share, (t + 1) share), share = ceil(run / TEAMS), so a
+    // team's tiles are contiguous, those inside the row's first visible span addressed
+    // directly and the walk of the others located once. After the row's visible
+    // tiles come its picks', KEYS picks a tile (one row a tile): the tile's
+    // picks that name a row gathered in order into one tile of the source's
+    // plane, a tile naming none skipped. Rows whose key sequences are
+    // prefixes of the longest's (a verify block's) share each tile, one load
+    // for all, each row's positions past its total masked; otherwise the rows
+    // walk the grid in turn, the others masked. Which keys a row reduces, in
+    // which tile, team and partition and in what order, is thus set by their
+    // positions alone, whatever rows share its tile: a tile holding none of a
+    // row's positions leaves its state as it is (a carry of exactly 1, no
+    // probability). A shared tile below every row's total masks nothing, and
+    // is absorbed unmasked. Teams that exchange scores take the same rounds,
+    // an exhausted team's round only its barrier.
+    uint lead = 0;
+    uint least = totals[0];
+    for (uint t = 1; t < TOKENS; ++t) {
+        if (totals[t] > totals[lead])
+            lead = t;
+        if (row0 + t < rows)
+            least = metal::min(least, totals[t]);
     }
-
-    // The team's picks: KEYS-pick windows of its part of the partition past
-    // the visible keys, each window's picks that name a row gathered in order
-    // into one tile of the source's plane; a window naming none is skipped.
-    // Teams that exchange scores take the same rounds (the most windows of
-    // any team), an exhausted team's or empty window's round only its
-    // barrier.
-    if constexpr (PICKS > 0) {
-        const History plane{picks.selected, picks.selected, picks.rows_per_slab};
-        device const int *row_picks = picks.rows + row0 * PICKS;
-        constexpr bool EXCHANGED = COLS > 1 && TEAMS > 1;
-        // Team t's picks [lo, hi), by pick index.
-        auto team_picks = [&](uint t, thread uint &lo, thread uint &hi) {
-            const uint team_lo = metal::min(partition_lo + t * sub, partition_hi);
-            const uint team_hi = metal::min(team_lo + sub, partition_hi);
-            lo = metal::max(team_lo, total) - total;
-            hi = metal::max(team_hi, total) - total;
-        };
-        uint pick_lo, pick_hi;
-        team_picks(team, pick_lo, pick_hi);
-        uint rounds = (pick_hi - pick_lo + KEYS - 1) / KEYS;
-        if (EXCHANGED) {
-            for (uint t = 0; t < TEAMS; ++t) {
-                uint lo, hi;
-                team_picks(t, lo, hi);
-                rounds = metal::max(rounds, (hi - lo + KEYS - 1) / KEYS);
-            }
+    // Rows share the lead's tiles only where their runs are its run and there
+    // are no per-row picks (or only one token in the tile).
+    auto run_of = [&](uint t) { return partition_span(tiles_of(totals[t]), FLOOR, PARTS); };
+    bool whole = (PICKS == 0 || TOKENS == 1);
+    for (uint t = 0; t < TOKENS; ++t)
+        if (t != lead && row0 + t < rows)
+            whole = whole && run_of(t) == run_of(lead) && form_prefix(visible, fresh, row0 + t, row0 + lead, R, lane);
+    const uint walked_end = whole ? lead + 1 : uint(metal::min(ulong(TOKENS), rows - row0));
+    for (uint walked = whole ? lead : 0; walked < walked_end; ++walked) {
+        ATTENTION_UNROLL
+        for (uint b = 0; b < RB; ++b) {
+            const uint r = (PACKED ? team * GROUP + head_base : 0) + b * 8 + fm;
+            const uint t = PACKED ? team : r / GROUP;
+            const bool active = (!PACKED || head_base + b * 8 + fm < G) && r < TOKENS * GROUP && row0 + t < rows
+                && (whole || t == walked);
+            own[b] = active ? int(totals[t]) : 0;
+            pick_own[b] = active ? int(KEYS) : 0;
         }
-        for (uint round = 0; round < rounds; ++round) {
-            const uint index = pick_lo + round * KEYS + lane;
-            const int picked = lane < KEYS && index < pick_hi ? row_picks[index] : -1;
-            const uint named = uint(uint64_t(simd_ballot(picked >= 0)));
-            const uint count = metal::popcount(named);
-            const int held = simd_shuffle(picked, ushort(set_bit_position(named, lane)));
-            if (count > 0 || EXCHANGED)
-                absorb_tile(count > 0, true, R, true, 0, count, plane, tile_rows{0, held, count, true},
-                    key_region, value_region);
+        const ulong walked_row = row0 + walked;
+        const uint walked_keys = totals[walked];
+        const uint own_tiles = (walked_keys + KEYS - 1) / KEYS;
+        const uint run = run_of(walked);
+        const uint run_hi = metal::min(partition * run + run, own_tiles + PICK_TILES);
+        const uint share = (run + TEAMS - 1) / TEAMS;
+        const uint team_lo = partition * run + scan_team * share;
+        // The tiles every team finds whole inside the row's first visible
+        // span are history rows at a known offset: they take a loop whose
+        // tile addresses are plain arithmetic (the same for every team, as
+        // teams that exchange scores take the same rounds); the rest follow
+        // one walk of the span tables, located at the first of them
+        // (`gather_walk`).
+        const key_span first_keys = R > 0 ? form_span(visible, fresh, walked_row, R, 0) : key_span{0, 0};
+        const int first_lo = first_keys.lo;
+        const uint first_len = uint(metal::max(first_keys.hi - first_keys.lo, 0));
+        const uint direct_end = metal::min(first_len / KEYS, metal::min(run_hi, own_tiles));
+        const uint last_team_lo = partition * run + (TEAMS - 1) * share;
+        const uint direct_k = direct_end > last_team_lo ? metal::min(share, direct_end - last_team_lo) : 0;
+        for (uint k = 0; k < direct_k; ++k) {
+            const uint at = (team_lo + k) * KEYS;
+            const tile_rows held = tile_rows::contiguous(first_lo + int(at), KEYS);
+            const bool masked = !whole || at + KEYS > least;
+            if (PACKED)
+                visit(true, int(at), masked, 0, KEYS, held, 0, 0);
+            else
+                absorb_tile(true, true, int(at), masked, 0, KEYS, history, held, key_region, value_region, 0, 0);
+        }
+        gather_walk walk = gather_walk::at(visible, fresh, walked_row, R,
+            metal::min((team_lo + direct_k) * KEYS, walked_keys), walked_keys, KEYS, lane);
+        for (uint k = direct_k; k < share; ++k) {
+            const uint tile_at = team_lo + k;
+            const uint at = tile_at * KEYS;
+            if constexpr (PICKS > 0) {
+                if (tile_at >= own_tiles) {
+                    const History plane = picks_plane<PICKS>(picks);
+                    const uint index = (tile_at - own_tiles) * KEYS + lane;
+                    const bool window = tile_at < run_hi && walked_row < rows;
+                    const int picked = window && lane < KEYS && index < PICKS
+                        ? (picks.rows + walked_row * PICKS)[index] : -1;
+                    const uint named = uint(uint64_t(simd_ballot(picked >= 0)));
+                    const uint count = metal::popcount(named);
+                    const int held = simd_shuffle(picked, ushort(set_bit_position(named, lane)));
+                    absorb_tile(count > 0, true, 0, TOKENS > 1, 0, count, plane, tile_rows{0, held, count, true},
+                        key_region, value_region, 0, 0, true);
+                    continue;
+                }
+            }
+            const bool live = tile_at < run_hi && tile_at < own_tiles;
+            bool historical = true;
+            int token = 0;
+            tile_rows held = tile_rows::contiguous(0, 0);
+            int fresh_token = 0;
+            uint fresh_count = 0;
+            uint count = 0;
+            if (live) {
+                count = walk.next(visible, fresh, walked_row, R, held, fresh_token, fresh_count, lane);
+                historical = held.count > 0;
+                token = fresh_token;
+                if (!historical)
+                    fresh_count = 0;
+            }
+            const bool masked = !whole || at + KEYS > least;
+            if (PACKED) {
+                if (live)
+                    visit(historical, int(at), masked, token, count, held, fresh_token, fresh_count);
+            } else {
+                absorb_tile(live, historical, int(at), masked, token, count, history, held, key_region,
+                    value_region, fresh_token, fresh_count);
+            }
         }
     }
 
@@ -4239,6 +4724,404 @@ inline void decode_matrix(History history, device const Scalar *query, device co
         }
         statistics[slot * 2] = partition_maximum;
         statistics[slot * 2 + 1] = total_denominator;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared-tile matrix decode (`attention_decode` with MATRIX = 2): one
+// threadgroup per (kv head, partition, row) holds all G query heads of its
+// kv head, so each K/V tile is read from history once per partition, not
+// once per head group. Its simdgroups are RB = ceil(G / 8) row blocks by
+// COLS column slices (COLS as the matrix form's for one block: the fewest
+// keeping a slice to at most 128 columns, the register budget measured on
+// M4). Simdgroup (block, slice) holds its block's 8 query rows over its
+// slice's WC = W / COLS columns in registers (prepared once, through
+// threadgroup memory in rounds of whole blocks) and accumulates their
+// outputs over the same columns. Limit: RB * COLS simdgroups, at most 32
+// (1024 threads), so G * W <= 32768 for W >= 128.
+//
+// The whole threadgroup stages each tile once into one key tile and one
+// value tile of all W columns, which every simdgroup reads: keys as the
+// history's key operand, values as F16, both from the one loaded copy of a
+// stored-key (VK = 1) or picked row. A tile's history loads are issued
+// before the previous tile's products and held in registers until those
+// products are done. Each simdgroup forms its block's partial scores over
+// its slice; with COLS > 1 the block's slices sum them in slice order
+// through threadgroup memory, so all hold the same scores and softmax state.
+//
+// The key sequence (the row's visible keys, gathered by `gather_walk`, then
+// its PICKS picks in KEYS-pick windows, each window's picks that name a row
+// gathered into one tile), the partitions and the partials and statistics
+// published are the matrix form's at one row a tile, so `decode_output`
+// merges either. With DIRECT (one partition: `attention_prefill`'s rows of
+// a layer with picks, KS > 0, each its own threadgroup) the row publishes
+// its finished output itself (`shared_result`), with no partials or merge.
+// Threadgroup memory: the key tile [KEYS][W + 8] (key
+// operands), the value tile [KEYS][W + 8] (F16), then with COLS > 1 the
+// score exchange [COLS][RB][KEYS / 8][64] (F32); the prepared queries alias
+// them. The contract's shared bytes are this sum. Fresh keys are rounded by
+// `key_rounding`.
+// The shared-tile form's simdgroups: ceil(G / 8) row blocks by its column
+// slices (`decode_shared`).
+constexpr uint shared_columns() {
+    return ATTENTION_W > 128 ? ATTENTION_W / 128 : 1;
+}
+template <uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
+constexpr uint shared_simdgroups() {
+    return (GROUP_HEADS + 7) / 8 * shared_columns();
+}
+
+// Where a single-partition shared-tile row publishes its finished output
+// (`decode_shared` with DIRECT): the row's gates (`gate_logit` over `query`
+// and `gate`), the heads' sinks and the result rows.
+struct shared_result {
+    device const Scalar *query;
+    device const Scalar *gate;
+    device const float *sinks;
+    element::Out<activation::Act> result;
+    bool softplus;
+};
+
+// A partitioned shared-tile row publishes partials, not results: it has no
+// `shared_result`.
+struct no_shared_result {};
+
+template <uint KEYS, uint PICKS, uint SPAN, bool DIRECT = false, bool ROTATED = false,
+    uint GROUP_HEADS = ATTENTION_QUERY_GROUP>
+inline void decode_shared(dense_history history, device const Scalar *query, device const Scalar *key,
+    device const Scalar *value, device const float *query_norm, device const float *key_norm,
+    device const float *value_norm, device const int *rotary_components, device const float *rotary_frequencies,
+    device const float *rotary_amplitudes, device const int *coordinates, device const int *visible,
+    device const int *fresh, device float *partials, device float *statistics, threadgroup uchar *shared,
+    ulong R, float epsilon, float scale, uint kv_head, uint partition, uint eff_parts, ulong row,
+    uint thread_index, uint simd, uint lane, decode_picks picks, rounding::Rounding key_rounding,
+    typename metal::conditional<DIRECT, shared_result, no_shared_result>::type direct = {},
+    uint head_base = 0u) {
+    typedef dense_history::KeyOperand KeyOperand;
+    constexpr uint W = ATTENTION_W;
+    constexpr uint E = ATTENTION_E;
+    constexpr uint KV = SEISMIC_DIM_KV;
+    constexpr uint G = ATTENTION_QUERY_GROUP;
+    constexpr uint RB = (GROUP_HEADS + 7) / 8;
+    constexpr uint ROWS = RB * 8;
+    constexpr uint COLS = shared_columns();
+    constexpr uint WC = W / COLS;
+    constexpr uint DB = WC / 8;
+    constexpr uint KB = KEYS / 8;
+    constexpr uint SIMDGROUPS = shared_simdgroups<GROUP_HEADS>();
+    constexpr uint THREADS = SIMDGROUPS * 32;
+    constexpr uint PITCH = W + 8;
+    // A tile row's 16-byte pieces, and each thread's share of a tile's.
+    constexpr uint PIECES = W / 8;
+    constexpr uint LOADS = (KEYS * PIECES + THREADS - 1) / THREADS;
+    constexpr uint KV_TILES = ATTENTION_STORED_KEY ? 1 : 2;
+    constexpr uint TILE_BYTES = KEYS * PITCH * 2;
+    constexpr uint EXCHANGE_BYTES = COLS > 1 ? COLS * ROWS * KEYS * 4 : 0;
+    // Query heads prepared per round: whole row blocks within the tiles and
+    // the exchange (at least one block: TILE_BYTES >= 8 W * 2).
+    constexpr uint CHUNK = (KV_TILES * TILE_BYTES + EXCHANGE_BYTES) / (W * 2) / 8 * 8;
+    static_assert(sizeof(KeyOperand) == 2, "tiles hold 2-byte operands");
+    static_assert(KEYS % 8 == 0 && KEYS <= 32, "a key tile is whole 8-key fragments, a row a lane");
+    static_assert(W % COLS == 0 && WC % 32 == 0, "column slices are whole code groups");
+    static_assert(THREADS <= 1024, "a threadgroup holds every row block's column slices");
+    static_assert(CHUNK >= 8, "a staging round holds a row block");
+
+    const uint block = simd / COLS;
+    const uint slice = simd % COLS;
+    const uint col0 = slice * WC;
+    const uint head_limit = metal::min(head_base + GROUP_HEADS, G);
+
+    // The row's key sequence: its visible keys, then its picks.
+    const uint total = form_total(visible, fresh, row, R, lane);
+    const uint span_keys = partition_span(total + PICKS, SPAN, eff_parts);
+    const uint partition_lo = partition * span_keys;
+    // An empty partition publishes nothing (`decode_output` skips it); a
+    // direct row that sees no key still publishes its zero output.
+    if (!DIRECT && partition_lo >= total + PICKS)
+        return;
+    const uint partition_hi = metal::min(partition_lo + span_keys, total + PICKS);
+    const uint visible_hi = metal::min(partition_hi, total);
+
+    threadgroup KeyOperand *keys = reinterpret_cast<threadgroup KeyOperand *>(shared);
+    threadgroup KeyOperand *values = ATTENTION_STORED_KEY
+        ? keys : reinterpret_cast<threadgroup KeyOperand *>(shared + TILE_BYTES);
+    threadgroup float *exchange = reinterpret_cast<threadgroup float *>(shared + KV_TILES * TILE_BYTES);
+
+    // Queries are rotary-prepared and rounded to the activation dtype (as the
+    // contract publishes them), CHUNK heads a round staged in threadgroup
+    // memory, from which each block's simdgroups take their fragments;
+    // padding rows are zero. One rotary table serves every head of the row.
+    simdgroup_matrix<KeyOperand, 8, 8> prepared[DB];
+    {
+        const rotary_table table(coordinates + row * 4, rotary_components, rotary_frequencies, rotary_amplitudes,
+            lane);
+        threadgroup KeyOperand *staged = keys;
+        for (uint chunk = 0; chunk < ROWS; chunk += CHUNK) {
+            for (uint g = simd; g < CHUNK && chunk + g < ROWS; g += SIMDGROUPS) {
+                const uint head = head_base + chunk + g;
+                float x[E];
+                if (head < head_limit) {
+                    head_rotary<ATTENTION_QUERY_NORM>(
+                        query + (row * KV * G + kv_head * G + head) * ATTENTION_QUERY_STRIDE, query_norm, table,
+                        epsilon, lane, x);
+                } else {
+                    ATTENTION_UNROLL
+                    for (uint i = 0; i < E; ++i)
+                        x[i] = 0.0f;
+                }
+                ATTENTION_UNROLL
+                for (uint i = 0; i < E; ++i)
+                    staged[g * W + lane * E + i] = KeyOperand(activation::Act::round(x[i]));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (block * 8 >= chunk && block * 8 < chunk + CHUNK) {
+                ATTENTION_UNROLL
+                for (uint d = 0; d < DB; ++d)
+                    simdgroup_load(prepared[d], staged + (block * 8 - chunk) * W + col0 + d * 8, W);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_matrix<float, 8, 8> output[DB];
+    ATTENTION_UNROLL
+    for (uint d = 0; d < DB; ++d)
+        output[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float maximum = -INFINITY;
+    float denominator = 0.0f;
+    // Fragment coordinates: this lane holds row `fm`, columns `fn`, `fn + 1`.
+    const uint quad = lane / 4;
+    const uint fm = (quad & 4) + ((lane / 2) % 4);
+    const uint fn = (quad & 2) * 2 + (lane % 2) * 2;
+
+    // The partition's tiles in order: its visible keys at fixed positions
+    // (`gather_walk`), then its picks' windows, a window naming no row
+    // skipped. A tile is its loaded rows (history or picked, the first
+    // rows.count), then its fresh keys. Every simdgroup walks them alike, so
+    // every one sees the same tiles.
+    gather_walk walk = gather_walk::at(visible, fresh, row, R, metal::min(partition_lo, visible_hi), visible_hi,
+        KEYS, lane);
+    device const int *row_picks = picks.rows + row * PICKS;
+    uint window = metal::max(partition_lo, total) - total;
+    const uint pick_hi = metal::max(partition_hi, total) - total;
+    struct tile {
+        uint count;
+        bool picked;
+        tile_rows rows;
+        int fresh_token;
+        uint fresh_count;
+    };
+    auto next = [&]() {
+        tile t{0, false, tile_rows::contiguous(0, 0), 0, 0};
+        t.count = walk.next(visible, fresh, row, R, t.rows, t.fresh_token, t.fresh_count, lane);
+        if (t.count > 0)
+            return t;
+        if constexpr (PICKS > 0) {
+            while (window < pick_hi) {
+                const uint index = window + lane;
+                const int picked = lane < KEYS && index < pick_hi ? row_picks[index] : -1;
+                window += KEYS;
+                const uint named = uint(uint64_t(simd_ballot(picked >= 0)));
+                const uint named_count = metal::popcount(named);
+                if (named_count > 0) {
+                    t.count = named_count;
+                    t.picked = true;
+                    t.rows = tile_rows{0, simd_shuffle(picked, ushort(set_bit_position(named, lane))), named_count,
+                        true};
+                    return t;
+                }
+            }
+        }
+        return t;
+    };
+
+    // A tile's loaded rows, this thread's pieces of them (zero past the
+    // rows), into registers: a stored-key or picked row's value is its key.
+    uint4 key_piece[LOADS];
+    uint4 value_piece[ATTENTION_STORED_KEY ? 1 : LOADS];
+    auto load = [&](tile t) {
+        if (t.rows.count == 0) {
+            ATTENTION_UNROLL
+            for (uint n = 0; n < LOADS; ++n) {
+                key_piece[n] = uint4(0);
+                if constexpr (!ATTENTION_STORED_KEY)
+                    value_piece[n] = uint4(0);
+            }
+            return;
+        }
+        const dense_history plane = t.picked ? picks_plane<PICKS>(picks) : history;
+        device const ulong *key_table = plane.key;
+        device const ulong *value_table = plane.value;
+        const ulong rows_per_slab = plane.rows_per_slab;
+        const bool contiguous = !t.rows.gathered;
+        const decode_slab_tile<Scalar> key_slab(key_table, rows_per_slab, t.rows.first, contiguous);
+        const decode_slab_tile<Scalar> value_slab(value_table, rows_per_slab, t.rows.first,
+            contiguous && !ATTENTION_STORED_KEY && !t.picked);
+        ATTENTION_UNROLL
+        for (uint n = 0; n < LOADS; ++n) {
+            const uint item = thread_index + n * THREADS;
+            const uint k = item / PIECES;
+            const int r = t.rows.at(k);
+            key_piece[n] = uint4(0);
+            if constexpr (!ATTENTION_STORED_KEY)
+                value_piece[n] = uint4(0);
+            if (item < KEYS * PIECES && k < t.rows.count) {
+                const ulong column = ulong(kv_head) * W + (item % PIECES) * 8;
+                key_piece[n] = *reinterpret_cast<device const uint4 *>(
+                    t.rows.of(key_slab, key_table, rows_per_slab, k, r, KV * W) + column);
+                if constexpr (!ATTENTION_STORED_KEY)
+                    value_piece[n] = t.picked ? key_piece[n]
+                        : *reinterpret_cast<device const uint4 *>(
+                            t.rows.of(value_slab, value_table, rows_per_slab, k, r, KV * W) + column);
+            }
+        }
+    };
+    // A tile into the key and value tiles (in KeyOperand): the loaded
+    // pieces into its rows below `loaded` (every row when it has no fresh
+    // keys), then its fresh keys prepared in place from row rows.count,
+    // simdgroup s preparing rows s, s + SIMDGROUPS, ..., rows past them
+    // zero. The two parts write disjoint rows.
+    auto stage = [&](tile t) {
+        const uint loaded = t.fresh_count > 0 ? t.rows.count : KEYS;
+        ATTENTION_UNROLL
+        for (uint n = 0; n < LOADS; ++n) {
+            const uint item = thread_index + n * THREADS;
+            if (item >= loaded * PIECES)
+                continue;
+            const uint at = (item / PIECES) * PITCH + (item % PIECES) * 8;
+            *reinterpret_cast<threadgroup uint4 *>(keys + at) = key_piece[n];
+            if constexpr (!ATTENTION_STORED_KEY)
+                *reinterpret_cast<threadgroup uint4 *>(values + at) = value_piece[n];
+        }
+        if (t.fresh_count == 0)
+            return;
+        for (uint k = loaded + simd; k < KEYS; k += SIMDGROUPS) {
+            const uint held = k - loaded < t.fresh_count ? 1 : 0;
+            const int token = t.fresh_token + int(k - loaded);
+            decode_matrix_fresh<true, 1, W, PITCH, dense_history>(keys + k * PITCH, key, value, key_norm, value_norm,
+                coordinates, rotary_components, rotary_frequencies, rotary_amplitudes, token, held, kv_head, 0, epsilon,
+                key_rounding, lane);
+            if constexpr (!ATTENTION_STORED_KEY)
+                decode_matrix_fresh<false, 1, W, PITCH, dense_history>(values + k * PITCH, key, value, key_norm, value_norm,
+                    coordinates, rotary_components, rotary_frequencies, rotary_amplitudes, token, held, kv_head, 0, epsilon,
+                    key_rounding, lane);
+        }
+    };
+
+    tile current = next();
+    if (current.rows.count > 0)
+        load(current);
+    while (current.count > 0) {
+        stage(current);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The next tile's loads fly during this tile's products.
+        const tile following = next();
+        if (following.rows.count > 0)
+            load(following);
+        simdgroup_matrix<float, 8, 8> scores[KB];
+        ATTENTION_UNROLL
+        for (uint j = 0; j < KB; ++j)
+            scores[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        ATTENTION_UNROLL
+        for (uint d = 0; d < DB; ++d) {
+            ATTENTION_UNROLL
+            for (uint j = 0; j < KB; ++j) {
+                simdgroup_matrix<KeyOperand, 8, 8> k;
+                simdgroup_load(k, keys + j * 8 * PITCH + col0 + d * 8, PITCH, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(scores[j], prepared[d], k, scores[j]);
+            }
+        }
+        if (COLS > 1) {
+            // Every slice publishes its block's partial scores, then sums all
+            // slices' in slice order.
+            ATTENTION_UNROLL
+            for (uint j = 0; j < KB; ++j)
+                simdgroup_store(scores[j], exchange + ((slice * RB + block) * KB + j) * 64, 8);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ATTENTION_UNROLL
+            for (uint j = 0; j < KB; ++j) {
+                simdgroup_load(scores[j], exchange + (block * KB + j) * 64, 8);
+                for (uint other = 1; other < COLS; ++other) {
+                    simdgroup_matrix<float, 8, 8> part;
+                    simdgroup_load(part, exchange + ((other * RB + block) * KB + j) * 64, 8);
+                    scores[j].thread_elements()[0] += part.thread_elements()[0];
+                    scores[j].thread_elements()[1] += part.thread_elements()[1];
+                }
+            }
+        }
+        simdgroup_matrix<KeyOperand, 8, 8> probabilities[KB];
+        const float carry = tile_softmax<KB, KeyOperand>(scores, probabilities, maximum, denominator, scale, 0,
+            current.count, INT_MIN, INT_MAX, fn);
+        ATTENTION_UNROLL
+        for (uint d = 0; d < DB; ++d) {
+            output[d].thread_elements()[0] *= carry;
+            output[d].thread_elements()[1] *= carry;
+        }
+        ATTENTION_UNROLL
+        for (uint d = 0; d < DB; ++d) {
+            ATTENTION_UNROLL
+            for (uint j = 0; j < KB; ++j) {
+                simdgroup_matrix<KeyOperand, 8, 8> v;
+                simdgroup_load(v, values + j * 8 * PITCH + col0 + d * 8, PITCH);
+                simdgroup_multiply_accumulate(output[d], probabilities[j], v, output[d]);
+            }
+        }
+        // The tiles and the exchange are free for the next tile.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        current = following;
+    }
+
+    const uint head = head_base + block * 8 + fm;
+    if constexpr (DIRECT) {
+        // The row's one partition is its whole key sequence: each row block
+        // in turn stores its finished rows (divided by `divisor`, with the
+        // head's sink) in the free tiles, then every thread publishes their
+        // columns, turned back by the output rotary (RO = 1) in F32 and
+        // gated, as `decode_output` publishes a merged row.
+        threadgroup float *finished = reinterpret_cast<threadgroup float *>(shared);
+        for (uint b = 0; b < RB; ++b) {
+            if (block == b && head < head_limit) {
+                const float d = divisor(direct.sinks, kv_head * G + head, maximum, denominator);
+                ATTENTION_UNROLL
+                for (uint o = 0; o < DB; ++o) {
+                    const uint column = col0 + o * 8 + fn;
+                    finished[fm * W + column] = output[o].thread_elements()[0] / d;
+                    finished[fm * W + column + 1] = output[o].thread_elements()[1] / d;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = thread_index; e < 8 * W; e += THREADS) {
+                const uint h = head_base + b * 8 + e / W;
+                const uint column = e % W;
+                if (h >= head_limit)
+                    continue;
+                float attended = finished[e];
+                if (ROTATED && head_layout::rotated(column))
+                    attended = turned_back(attended, finished[e - column + head_layout::partner(column)], column, row,
+                        coordinates, rotary_components, rotary_frequencies, rotary_amplitudes);
+                const ulong at = row * KV * G + kv_head * G + h;
+                direct.result.put(at * W + column,
+                    gated(attended, gate_logit(direct.query, direct.gate, row, kv_head * G + h, column),
+                        direct.softplus));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+    // The block's rows below head_limit publish their partition result: each lane its
+    // two columns of each fragment, the first slice the statistics.
+    if (head < head_limit) {
+        const ulong slot = (row * KV + kv_head) * G * eff_parts + head * eff_parts + partition;
+        ATTENTION_UNROLL
+        for (uint d = 0; d < DB; ++d) {
+            const uint column = col0 + d * 8 + fn;
+            partials[slot * W + column] = output[d].thread_elements()[0];
+            partials[slot * W + column + 1] = output[d].thread_elements()[1];
+        }
+        if (slice == 0 && fn == 0) {
+            statistics[slot * 2] = maximum;
+            statistics[slot * 2 + 1] = denominator;
+        }
     }
 }
 

@@ -1226,6 +1226,30 @@ fn repacked(dst: &mut tensor[2, 4, 8] U, src: &tensor[4, 8] E):
             OutcomeValue::Scalar(ReferenceScalar::I32(0))
         ));
     }
+
+    /// A dimension a disjunction names zero (`V == 0` in one branch) admits
+    /// the zero shape, as `V >= 0` does; the domain still refuses what no
+    /// branch admits.
+    #[test]
+    fn a_dimension_named_zero_in_a_disjunction_admits_the_zero_shape() {
+        let module = module(
+            "fn probe[V, S](x: &tensor[V] i32, y: &tensor[S] i32) -> i32 where (V > 0 and S > 0) or (V == 0 and S == 0):\n    return i32(V) + i32(S)\n",
+        );
+        let entry = module
+            .entry(module.entry_named("probe").unwrap(), &ElementBindings::default())
+            .unwrap();
+        let run = |v: usize, s: usize| {
+            let mut interpreter = Interpreter::new(&entry);
+            let x = interpreter.add_tensor(TensorData::dense(DType::I32, vec![v], vec![0.0; v]));
+            let y = interpreter.add_tensor(TensorData::dense(DType::I32, vec![s], vec![0.0; s]));
+            interpreter
+                .run(&[Arg::Tensor(x), Arg::Tensor(y)])
+                .map(|outcome| matches!(outcome.results().next().unwrap().value(), OutcomeValue::Scalar(ReferenceScalar::I32(sum)) if sum == (v + s) as i32))
+        };
+        assert_eq!(run(0, 0).ok(), Some(true), "the zero shape is admitted");
+        assert_eq!(run(2, 3).ok(), Some(true));
+        assert!(run(0, 3).is_err(), "a shape no branch admits is refused");
+    }
 }
 
 use super::{dimensions, ir, xfer};
@@ -1413,31 +1437,13 @@ fn build_dimension_inference_plan(
         .map(|(dimension, observation, operations)| {
             let operations = operations
                 .into_iter()
-                .map(|operation| match operation {
-                    super::dimensions::InferenceOp::Add(known) => {
-                        DimensionInferenceOp::Add(final_known(known))
-                    }
-                    super::dimensions::InferenceOp::Subtract(known) => {
-                        DimensionInferenceOp::Subtract(final_known(known))
-                    }
-                    super::dimensions::InferenceOp::DivideExact(known) => {
-                        DimensionInferenceOp::DivideExact(final_known(known))
-                    }
-                    super::dimensions::InferenceOp::ReverseSubtract(known) => {
-                        DimensionInferenceOp::ReverseSubtract(final_known(known))
-                    }
-                })
+                .map(|operation| operation.map(final_known))
                 .collect();
-            (
-                dimension,
-                observation,
-                observations[observation],
-                operations,
-            )
+            (dimension, observation, operations)
         })
         .collect();
 
-    Ok(DimensionInferencePlan::new(observations.len(), steps))
+    Ok(DimensionInferencePlan::new(observations, steps))
 }
 
 fn final_known(known: super::dimensions::InferenceKnown) -> DimensionInferenceKnown {
@@ -1752,10 +1758,7 @@ fn build_schema_parameters(
         let kind = match ty {
             SemanticType::Tensor(tensor) => ParameterKind::Tensor {
                 access: match semantic.access {
-                    ParameterAccess::Owned => TensorAccess::Owned,
-                    ParameterAccess::Shared => TensorAccess::Shared,
-                    ParameterAccess::Mutable => TensorAccess::Mutable,
-                    ParameterAccess::Host { write } => TensorAccess::Host { write },
+                    ParameterAccess::Tensor(access) => access,
                     ParameterAccess::Scalar => {
                         panic!("checked tensor parameter has scalar access")
                     }
@@ -1823,27 +1826,23 @@ fn build_schema_parameters(
             binding: semantic.binding,
         });
     }
-    // Tensor pairs are disjoint whenever either side is mutable/owned.
-    // Shared/shared pairs may overlap.
+    // Tensor pairs are disjoint whenever either side is written
+    // (`TensorAccess::writer`); pairs neither writes may overlap.
     let mut aliases = Vec::new();
     for left in 0..parameters.len() {
         for right in left + 1..parameters.len() {
-            let tensor =
-                |parameter: &Parameter| matches!(parameter.kind, ParameterKind::Tensor { .. });
-            let shared = |parameter: &Parameter| {
-                matches!(
-                    parameter.kind,
-                    ParameterKind::Tensor {
-                        access: TensorAccess::Shared,
-                        ..
-                    }
-                )
+            // Each tensor parameter's: whether it is written.
+            let written = |parameter: &Parameter| match &parameter.kind {
+                ParameterKind::Tensor { access, .. } => Some(access.writer().is_some()),
+                _ => None,
             };
-            if tensor(&parameters[left]) && tensor(&parameters[right]) {
-                aliases.push(if shared(&parameters[left]) && shared(&parameters[right]) {
-                    AliasRule::MayOverlap(parameters[left].id, parameters[right].id)
-                } else {
+            if let (Some(left_written), Some(right_written)) =
+                (written(&parameters[left]), written(&parameters[right]))
+            {
+                aliases.push(if left_written || right_written {
                     AliasRule::Disjoint(parameters[left].id, parameters[right].id)
+                } else {
+                    AliasRule::MayOverlap(parameters[left].id, parameters[right].id)
                 });
             }
         }
@@ -2264,16 +2263,21 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
             return Ok(self.emit(root, NodeKind::TuplePack, inputs, vec![ty], span)[0]);
         }
         let leaf_access = match ownership {
-            ir::Ownership::Owned => ParameterAccess::Owned,
-            ir::Ownership::Shared => ParameterAccess::Shared,
-            ir::Ownership::Exclusive => ParameterAccess::Mutable,
-            ir::Ownership::Host { write } => ParameterAccess::Host { write: *write },
+            ir::Ownership::Owned => ParameterAccess::Tensor(TensorAccess::Owned),
+            ir::Ownership::Shared => ParameterAccess::Tensor(TensorAccess::Shared),
+            ir::Ownership::Exclusive => ParameterAccess::Tensor(TensorAccess::Mutable),
+            ir::Ownership::Host { write } => {
+                ParameterAccess::Tensor(TensorAccess::Host { write: *write })
+            }
             ir::Ownership::Value => ParameterAccess::Scalar,
             ir::Ownership::Tuple(_) => panic!("non-tuple parameter has tuple ownership"),
         };
         let mut ty = ty;
         if let SemanticType::Tensor(tensor) = &mut ty {
-            if leaf_access == ParameterAccess::Mutable
+            let ParameterAccess::Tensor(access) = leaf_access else {
+                panic!("checked tensor parameter has scalar access");
+            };
+            if access == TensorAccess::Mutable
                 && !crate::registry::record_writable(tensor.representation)
             {
                 return Err(SourceDiagnostic::new(
@@ -2286,7 +2290,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                     ),
                 ));
             }
-            tensor.storage = TensorStorage::Parameter(leaf_access);
+            tensor.storage = TensorStorage::Parameter(access);
         }
         let value = self.value(ty, ValueOrigin::Parameter, span);
         let mut leaf_name = name.to_owned();
@@ -2578,9 +2582,11 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                     .filter_map(|(parameter, input)| {
                         matches!(
                             parameter.access,
-                            ParameterAccess::Shared
-                                | ParameterAccess::Owned
-                                | ParameterAccess::Mutable
+                            ParameterAccess::Tensor(
+                                TensorAccess::Shared
+                                    | TensorAccess::Owned
+                                    | TensorAccess::Mutable
+                            )
                         )
                         .then_some(*input)
                     })
@@ -2590,7 +2596,8 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                     .iter()
                     .zip(inputs)
                     .filter_map(|(parameter, input)| {
-                        (parameter.access == ParameterAccess::Mutable).then_some(*input)
+                        (parameter.access == ParameterAccess::Tensor(TensorAccess::Mutable))
+                            .then_some(*input)
                     })
                     .collect::<Vec<_>>();
                 Self::push_access_specs(self, &mut specs, reads, writes);
@@ -4020,6 +4027,9 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         );
     }
 
+    /// The semantic value of one expression. The functions on its recursion
+    /// hold only the recursion's own locals, so a level's frame stays within
+    /// what MAX_NESTING levels are budgeted (`seismic_threads::PROGRAM_BYTES`).
     fn lower_expr(
         &mut self,
         region: RegionId,
@@ -4078,174 +4088,9 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                 indices,
                 value,
                 authority,
-            } => {
-                let ir::Place::Element {
-                    root: expected_root,
-                    indices: expected_indices,
-                } = authority.region()
-                else {
-                    panic!("checked atomic authority is not bound to an element region")
-                };
-                assert_eq!(
-                    expected_indices, indices,
-                    "checked atomic authority names a different element"
-                );
-                let actual = self.local_place(region, place, expression.span);
-                let expected = self.local_place(region, expected_root, expression.span);
-                if self.region_storage_origin(region, actual, &mut BTreeSet::new())
-                    != self.region_storage_origin(region, expected, &mut BTreeSet::new())
-                    && actual != expected
-                {
-                    panic!("checked atomic authority is bound to different storage")
-                }
-                let checked_participants = authority
-                    .participants()
-                    .iter()
-                    .map(|participant| {
-                        *self
-                            .participant_bindings
-                            .get(participant)
-                            .unwrap_or_else(|| {
-                                panic!("checked atomic authority names an inactive participant")
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                assert!(
-                    checked_participants
-                        .iter()
-                        .all(|participant| self.parallel_participants.contains(participant))
-                );
-                assert!(matches!(authority.order(), ir::CheckedAtomicOrder::Relaxed));
-                match authority.scope() {
-                    ir::CheckedAtomicScope::Participant => {
-                        assert!(checked_participants.is_empty())
-                    }
-                    ir::CheckedAtomicScope::Participants(participants) => {
-                        let scope = participants
-                            .iter()
-                            .map(|participant| {
-                                *self
-                                    .participant_bindings
-                                    .get(participant)
-                                    .unwrap_or_else(|| {
-                                        panic!("checked atomic scope names an inactive participant")
-                                    })
-                            })
-                            .collect::<Vec<_>>();
-                        assert_eq!(scope, checked_participants);
-                    }
-                }
-                assert!(matches!(
-                    authority.publication(),
-                    ir::CheckedAtomicPublication::CommandCompletion
-                ));
-                let representation = match &self.values[actual.index()].ty {
-                    SemanticType::Tensor(tensor) => tensor.representation,
-                    _ => panic!("checked atomic place is not a tensor"),
-                };
-                let dtype = crate::registry::representation_info(representation).decoded;
-                let semantic_outcome = match authority.outcome() {
-                    ir::CheckedAssociationOutcome::Exact => AssociationOutcome::Exact,
-                    ir::CheckedAssociationOutcome::Reassociated { accumulator } => {
-                        assert_eq!(accumulator, dtype);
-                        AssociationOutcome::Reassociated { accumulator }
-                    }
-                };
-                let expected_outcome = match op {
-                    crate::intrinsics::AtomicOp::Add if dtype.is_float() => {
-                        AssociationOutcome::Reassociated { accumulator: dtype }
-                    }
-                    crate::intrinsics::AtomicOp::Add
-                    | crate::intrinsics::AtomicOp::Max
-                    | crate::intrinsics::AtomicOp::Min => AssociationOutcome::Exact,
-                };
-                assert_eq!(semantic_outcome, expected_outcome);
-                let participants = if checked_participants.is_empty() {
-                    ParticipantDomain::Single
-                } else {
-                    ParticipantDomain::Parallel(checked_participants.into_boxed_slice())
-                };
-                let mut inputs = vec![actual];
-                let mut semantic_indices = Vec::with_capacity(indices.len());
-                for (axis, index) in indices.iter().enumerate() {
-                    let ir::Index::Point {
-                        value: point,
-                        runtime_check,
-                    } = index
-                    else {
-                        panic!("checked atomic place selects a range")
-                    };
-                    let point = self.lower_expr(region, point)?;
-                    if *runtime_check {
-                        self.emit_point_check(region, actual, axis, point, expression.span);
-                    }
-                    semantic_indices.push(point);
-                    inputs.push(point);
-                }
-                let capability = AtomicCapability::checked(
-                    actual,
-                    semantic_indices,
-                    participants,
-                    semantic_outcome,
-                );
-                inputs.push(self.lower_expr(region, value)?);
-                let ty = self.semantic_type(&expression.ty);
-                Ok(self.emit(
-                    region,
-                    NodeKind::Atomic {
-                        op: *op,
-                        capability,
-                    },
-                    inputs,
-                    vec![ty],
-                    expression.span,
-                )[0])
-            }
+            } => self.lower_atomic(region, op, place, indices, value, authority, expression),
             ir::ExprKind::Intrinsic { overload, args } => {
-                let mut inputs = Vec::new();
-                for argument in args {
-                    inputs.push(self.lower_expr(region, argument)?);
-                }
-                let id = self.resolve_intrinsic(overload, &inputs);
-                let signature = crate::registry::intrinsic_signature(id);
-                match signature.execution {
-                    crate::registry::IntrinsicExecution::WithinEnclosingParallel
-                        if self.parallel_depth == 0 =>
-                    {
-                        return Err(SourceDiagnostic::new(
-                            &self.module.sources.files()[self.definition.file],
-                            expression.span,
-                            crate::checked::DiagnosticRule::Type,
-                            format!(
-                                "intrinsic `{}` requires an enclosing parallel loop",
-                                signature.name
-                            ),
-                        ));
-                    }
-                    crate::registry::IntrinsicExecution::WholeTensor { .. }
-                        if self.parallel_depth != 0 =>
-                    {
-                        return Err(SourceDiagnostic::new(
-                            &self.module.sources.files()[self.definition.file],
-                            expression.span,
-                            crate::checked::DiagnosticRule::Type,
-                            format!(
-                                "whole-tensor intrinsic `{}` cannot be nested in a parallel loop",
-                                signature.name
-                            ),
-                        ));
-                    }
-                    crate::registry::IntrinsicExecution::WithinEnclosingParallel
-                    | crate::registry::IntrinsicExecution::WholeTensor { .. } => {}
-                }
-                let ty = self.semantic_type(&expression.ty);
-                Ok(self.emit(
-                    region,
-                    NodeKind::Intrinsic(id),
-                    inputs,
-                    vec![ty],
-                    expression.span,
-                )[0])
+                self.lower_intrinsic(region, overload, args, expression)
             }
             ir::ExprKind::Call { call, args } => self.lower_call(region, call, args, expression),
             ir::ExprKind::IndexPosition(word) => {
@@ -4258,6 +4103,206 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         // its exact meaning is represented or simplified by the checker.
         self.bind_source_product(region, &expression.value, value, expression.span);
         Ok(value)
+    }
+
+    /// An atomic read-modify-write of one checked element.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_atomic(
+        &mut self,
+        region: RegionId,
+        op: &crate::intrinsics::AtomicOp,
+        place: &super::ownership::LocalPlace,
+        indices: &[ir::Index],
+        value: &ir::Expr,
+        authority: &ir::AtomicCapability,
+        expression: &ir::Expr,
+    ) -> Result<SemanticValueId, SourceDiagnostic> {
+        let ir::Place::Element {
+            root: expected_root,
+            indices: expected_indices,
+        } = authority.region()
+        else {
+            panic!("checked atomic authority is not bound to an element region")
+        };
+        assert_eq!(
+            expected_indices, indices,
+            "checked atomic authority names a different element"
+        );
+        let actual = self.local_place(region, place, expression.span);
+        let expected = self.local_place(region, expected_root, expression.span);
+        if self.region_storage_origin(region, actual, &mut BTreeSet::new())
+            != self.region_storage_origin(region, expected, &mut BTreeSet::new())
+            && actual != expected
+        {
+            panic!("checked atomic authority is bound to different storage")
+        }
+        let checked_participants = authority
+            .participants()
+            .iter()
+            .map(|participant| {
+                *self
+                    .participant_bindings
+                    .get(participant)
+                    .unwrap_or_else(|| {
+                        panic!("checked atomic authority names an inactive participant")
+                    })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            checked_participants
+                .iter()
+                .all(|participant| self.parallel_participants.contains(participant))
+        );
+        assert!(matches!(authority.order(), ir::CheckedAtomicOrder::Relaxed));
+        match authority.scope() {
+            ir::CheckedAtomicScope::Participant => {
+                assert!(checked_participants.is_empty())
+            }
+            ir::CheckedAtomicScope::Participants(participants) => {
+                let scope = participants
+                    .iter()
+                    .map(|participant| {
+                        *self
+                            .participant_bindings
+                            .get(participant)
+                            .unwrap_or_else(|| {
+                                panic!("checked atomic scope names an inactive participant")
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(scope, checked_participants);
+            }
+        }
+        assert!(matches!(
+            authority.publication(),
+            ir::CheckedAtomicPublication::CommandCompletion
+        ));
+        let representation = match &self.values[actual.index()].ty {
+            SemanticType::Tensor(tensor) => tensor.representation,
+            _ => panic!("checked atomic place is not a tensor"),
+        };
+        let dtype = crate::registry::representation_info(representation).decoded;
+        let semantic_outcome = match authority.outcome() {
+            ir::CheckedAssociationOutcome::Exact => AssociationOutcome::Exact,
+            ir::CheckedAssociationOutcome::Reassociated { accumulator } => {
+                assert_eq!(accumulator, dtype);
+                AssociationOutcome::Reassociated { accumulator }
+            }
+        };
+        let expected_outcome = match op {
+            crate::intrinsics::AtomicOp::Add if dtype.is_float() => {
+                AssociationOutcome::Reassociated { accumulator: dtype }
+            }
+            crate::intrinsics::AtomicOp::Add
+            | crate::intrinsics::AtomicOp::Max
+            | crate::intrinsics::AtomicOp::Min => AssociationOutcome::Exact,
+        };
+        assert_eq!(semantic_outcome, expected_outcome);
+        let participants = if checked_participants.is_empty() {
+            ParticipantDomain::Single
+        } else {
+            ParticipantDomain::Parallel(checked_participants.into_boxed_slice())
+        };
+        let mut inputs = vec![actual];
+        let mut semantic_indices = Vec::with_capacity(indices.len());
+        for (axis, index) in indices.iter().enumerate() {
+            let ir::Index::Point {
+                value: point,
+                runtime_check,
+            } = index
+            else {
+                panic!("checked atomic place selects a range")
+            };
+            let point = self.lower_expr(region, point)?;
+            if *runtime_check {
+                self.emit_point_check(region, actual, axis, point, expression.span);
+            }
+            semantic_indices.push(point);
+            inputs.push(point);
+        }
+        let capability = AtomicCapability::checked(
+            actual,
+            semantic_indices,
+            participants,
+            semantic_outcome,
+        );
+        inputs.push(self.lower_expr(region, value)?);
+        let ty = self.semantic_type(&expression.ty);
+        Ok(self.emit(
+            region,
+            NodeKind::Atomic {
+                op: *op,
+                capability,
+            },
+            inputs,
+            vec![ty],
+            expression.span,
+        )[0])
+    }
+
+    /// An intrinsic call: its arguments are lowered, then its node is built.
+    fn lower_intrinsic(
+        &mut self,
+        region: RegionId,
+        overload: &ir::IntrinsicOverload,
+        args: &[ir::Expr],
+        expression: &ir::Expr,
+    ) -> Result<SemanticValueId, SourceDiagnostic> {
+        let mut inputs = Vec::new();
+        for argument in args {
+            inputs.push(self.lower_expr(region, argument)?);
+        }
+        self.intrinsic_node(region, overload, inputs, expression)
+    }
+
+    /// The node of an intrinsic whose arguments are lowered.
+    fn intrinsic_node(
+        &mut self,
+        region: RegionId,
+        overload: &ir::IntrinsicOverload,
+        inputs: Vec<SemanticValueId>,
+        expression: &ir::Expr,
+    ) -> Result<SemanticValueId, SourceDiagnostic> {
+        let id = self.resolve_intrinsic(overload, &inputs);
+        let signature = crate::registry::intrinsic_signature(id);
+        match signature.execution {
+            crate::registry::IntrinsicExecution::WithinEnclosingParallel
+                if self.parallel_depth == 0 =>
+            {
+                return Err(SourceDiagnostic::new(
+                    &self.module.sources.files()[self.definition.file],
+                    expression.span,
+                    crate::checked::DiagnosticRule::Type,
+                    format!(
+                        "intrinsic `{}` requires an enclosing parallel loop",
+                        signature.name
+                    ),
+                ));
+            }
+            crate::registry::IntrinsicExecution::WholeTensor { .. }
+                if self.parallel_depth != 0 =>
+            {
+                return Err(SourceDiagnostic::new(
+                    &self.module.sources.files()[self.definition.file],
+                    expression.span,
+                    crate::checked::DiagnosticRule::Type,
+                    format!(
+                        "whole-tensor intrinsic `{}` cannot be nested in a parallel loop",
+                        signature.name
+                    ),
+                ));
+            }
+            crate::registry::IntrinsicExecution::WithinEnclosingParallel
+            | crate::registry::IntrinsicExecution::WholeTensor { .. } => {}
+        }
+        let ty = self.semantic_type(&expression.ty);
+        Ok(self.emit(
+            region,
+            NodeKind::Intrinsic(id),
+            inputs,
+            vec![ty],
+            expression.span,
+        )[0])
     }
 
     /// The one row of a checked intrinsic overload whose operand categories
@@ -4321,6 +4366,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         row
     }
 
+    /// A primitive: its operands are lowered, then its node is built.
     fn lower_primitive(
         &mut self,
         region: RegionId,
@@ -4332,6 +4378,17 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         for operand in operands {
             inputs.push(self.lower_expr(region, operand)?);
         }
+        self.primitive_node(region, primitive, inputs, expression)
+    }
+
+    /// The node of a primitive whose operands are lowered.
+    fn primitive_node(
+        &mut self,
+        region: RegionId,
+        primitive: &PrimitiveId,
+        inputs: Vec<SemanticValueId>,
+        expression: &ir::Expr,
+    ) -> Result<SemanticValueId, SourceDiagnostic> {
         // Exact quantity min/max evaluates its actual operands before creating
         // the symbolic value. No source call, check, or dynamic symbol binding
         // is erased by the quantity representation.
@@ -4867,6 +4924,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         Ok(value)
     }
 
+    /// A call: its seeds and arguments are evaluated, then its node is built.
     fn lower_call(
         &mut self,
         region: RegionId,
@@ -4898,6 +4956,19 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
         for argument in args {
             evaluated.push(self.lower_expr(region, argument)?);
         }
+        self.call_node(region, call, args, expression, seeds, evaluated)
+    }
+
+    /// The call node of a call whose seeds and arguments are evaluated.
+    fn call_node(
+        &mut self,
+        region: RegionId,
+        call: &ir::Call,
+        args: &[ir::Expr],
+        expression: &ir::Expr,
+        seeds: HashMap<u32, SemanticValueId>,
+        evaluated: Vec<SemanticValueId>,
+    ) -> Result<SemanticValueId, SourceDiagnostic> {
         let order = &call.arg_order;
         let source_family = &self.module.families[call.family.index()];
         let contract = &self.module.definitions[source_family.contract.index()];
@@ -4937,11 +5008,7 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
             }
             let mut value = self.runtime_int(observed_value);
             for operation in &step.operations {
-                let (dimensions::InverseOp::Add(known)
-                | dimensions::InverseOp::Subtract(known)
-                | dimensions::InverseOp::ReverseSubtract(known)
-                | dimensions::InverseOp::DivideExact(known)) = operation;
-                let known = match known {
+                let known = match operation.operand() {
                     dimensions::Known::Observation(axis) => {
                         let observed = self.observe_axis(region, &evaluated, order, axis, span);
                         self.runtime_int(observed)
@@ -4974,14 +5041,10 @@ impl<'a, 'm> FunctionLowering<'a, 'm> {
                     }
                 };
                 value = match operation {
-                    dimensions::InverseOp::Add(_) => self.builder.arena.int_add(value, known),
-                    dimensions::InverseOp::Subtract(_) => self.builder.arena.int_sub(value, known),
-                    dimensions::InverseOp::ReverseSubtract(_) => {
-                        self.builder.arena.int_sub(known, value)
-                    }
-                    dimensions::InverseOp::DivideExact(_) => {
-                        self.builder.arena.int_div(value, known)
-                    }
+                    InferenceOp::Add(_) => self.builder.arena.int_add(value, known),
+                    InferenceOp::Subtract(_) => self.builder.arena.int_sub(value, known),
+                    InferenceOp::ReverseSubtract(_) => self.builder.arena.int_sub(known, value),
+                    InferenceOp::DivideExact(_) => self.builder.arena.int_div(value, known),
                 };
             }
             captured_shapes[ordinal] = Some(

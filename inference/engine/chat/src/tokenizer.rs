@@ -3,7 +3,11 @@ use magnitude_generation::TokenId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokenizers::{
+    decoders::DecoderWrapper,
     models::bpe::BPE,
     normalizers::{replace::Replace, unicode::NFC, NormalizerWrapper},
     pre_tokenizers::{
@@ -12,8 +16,55 @@ use tokenizers::{
         split::{Split as SplitStage, SplitPattern},
         PreTokenizerWrapper,
     },
-    AddedToken, Encoding, SplitDelimiterBehavior, Tokenizer,
+    processors::PostProcessorWrapper,
+    AddedToken, Encoding, Model, SplitDelimiterBehavior, Token, TokenizerImpl,
 };
+
+/// Shared handle to a single [`BPE`] model so the recognize-special and
+/// literal-special encoders share one vocabulary and merge table instead of
+/// cloning the full BPE maps.
+#[derive(Clone)]
+struct SharedBpe(Arc<BPE>);
+
+impl Model for SharedBpe {
+    type Trainer = <BPE as Model>::Trainer;
+
+    fn tokenize(&self, sequence: &str) -> tokenizers::Result<Vec<Token>> {
+        self.0.tokenize(sequence)
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.0.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.0.id_to_token(id)
+    }
+
+    fn get_vocab(&self) -> HashMap<String, u32> {
+        self.0.get_vocab()
+    }
+
+    fn get_vocab_size(&self) -> usize {
+        self.0.get_vocab_size()
+    }
+
+    fn save(&self, folder: &Path, prefix: Option<&str>) -> tokenizers::Result<Vec<PathBuf>> {
+        self.0.save(folder, prefix)
+    }
+
+    fn get_trainer(&self) -> Self::Trainer {
+        self.0.get_trainer()
+    }
+}
+
+type BpeEncoder = TokenizerImpl<
+    SharedBpe,
+    NormalizerWrapper,
+    Sequence,
+    PostProcessorWrapper,
+    DecoderWrapper,
+>;
 
 /// A model input sequence's tokens, and where its added tokens end.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +206,7 @@ pub struct BpeConfig {
 }
 
 pub struct ByteBpeTokenizer {
-    encoders: [Tokenizer; 2],
+    encoders: [BpeEncoder; 2],
     pieces: Vec<Vec<u8>>,
     kinds: Vec<PieceKind>,
     implicit_bos: Option<TokenId>,
@@ -195,21 +246,12 @@ fn fallback_byte(piece: &str) -> Option<u8> {
 impl ByteBpeTokenizer {
     pub fn new(config: BpeConfig) -> Result<Self, TokenizerError> {
         let pieces = config.checked_pieces()?;
-        let model = BPE::builder()
-            .vocab_and_merges(
-                config
-                    .pieces
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.clone(), i as u32))
-                    .collect::<tokenizers::models::bpe::Vocab>(),
-                config.merges.clone(),
-            )
-            .fuse_unk(false)
-            .byte_fallback(config.encoding == PieceEncoding::MetaspaceByteFallback)
-            .ignore_merges(config.ignore_merges)
-            .build()
-            .map_err(|e| TokenizerError::Invalid(e.to_string()))?;
+        let identity = Sha256::digest(
+            serde_json::to_vec(&config).map_err(|e| TokenizerError::Invalid(e.to_string()))?,
+        )
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
         let normalizer: Option<NormalizerWrapper> = match config.normalization {
             Normalization::None => None,
             Normalization::Nfc => Some(NFC.into()),
@@ -223,33 +265,53 @@ impl ByteBpeTokenizer {
         if config.encoding == PieceEncoding::ByteLevel {
             stages.push(ByteLevel::new(false, false, false).into());
         }
-        let make = |recognize| -> Result<Tokenizer, TokenizerError> {
-            let mut encoder = Tokenizer::new(model.clone());
+        let model = Arc::new(
+            BPE::builder()
+                .vocab_and_merges(
+                    config
+                        .pieces
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (s.clone(), i as u32))
+                        .collect::<tokenizers::models::bpe::Vocab>(),
+                    config.merges,
+                )
+                .fuse_unk(false)
+                .byte_fallback(config.encoding == PieceEncoding::MetaspaceByteFallback)
+                .ignore_merges(config.ignore_merges)
+                .build()
+                .map_err(|e| TokenizerError::Invalid(e.to_string()))?,
+        );
+        let make = |recognize, model: Arc<BPE>| -> Result<BpeEncoder, TokenizerError> {
+            let mut encoder = BpeEncoder::new(SharedBpe(model));
             encoder.with_normalizer(normalizer.clone());
             if !stages.is_empty() {
                 encoder.with_pre_tokenizer(Some(Sequence::new(stages.clone())));
             }
+            let mut added_tokens = Vec::new();
+            let mut expected_ids = Vec::new();
             for (i, (piece, kind)) in config.pieces.iter().zip(&config.kinds).enumerate() {
                 if *kind == PieceKind::UserDefined || (recognize && *kind == PieceKind::Control) {
-                    encoder.add_tokens(&[AddedToken::from(
-                        piece.clone(),
-                        *kind == PieceKind::Control,
-                    )
-                    .normalized(false)]);
-                    if encoder.token_to_id(piece) != Some(i as u32) {
+                    let normalized = *kind == PieceKind::UserDefined
+                        && config.encoding == PieceEncoding::MetaspaceByteFallback;
+                    added_tokens.push(
+                        AddedToken::from(piece.clone(), *kind == PieceKind::Control)
+                            .normalized(normalized),
+                    );
+                    expected_ids.push((piece.as_str(), i as u32));
+                }
+            }
+            if !added_tokens.is_empty() {
+                encoder.add_tokens(&added_tokens);
+                for (piece, id) in expected_ids {
+                    if encoder.token_to_id(piece) != Some(id) {
                         return Err("tokenizer construction changed a token ID".into());
                     }
                 }
             }
             Ok(encoder)
         };
-        let encoders = [make(true)?, make(false)?];
-        let identity = Sha256::digest(
-            serde_json::to_vec(&config).map_err(|e| TokenizerError::Invalid(e.to_string()))?,
-        )
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+        let encoders = [make(true, Arc::clone(&model))?, make(false, model)?];
         Ok(Self {
             encoders,
             pieces,
@@ -343,13 +405,14 @@ impl BpeConfig {
                             .ok_or("normal BPE piece is outside the byte alphabet")
                     })
                     .collect(),
-                (PieceKind::Normal, PieceEncoding::MetaspaceByteFallback) => {
+                (PieceKind::Normal | PieceKind::UserDefined, PieceEncoding::MetaspaceByteFallback) => {
                     Ok(piece.replace('\u{2581}', " ").into_bytes())
                 }
                 (PieceKind::Byte, PieceEncoding::MetaspaceByteFallback) => fallback_byte(piece)
                     .map(|byte| vec![byte])
                     .ok_or("byte-fallback piece is not <0xXX>"),
-                (PieceKind::Control | PieceKind::UserDefined | PieceKind::Unused, _) => {
+                (PieceKind::Control | PieceKind::Unused, _)
+                | (PieceKind::UserDefined, PieceEncoding::ByteLevel) => {
                     Ok(piece.as_bytes().to_vec())
                 }
                 (PieceKind::Byte, PieceEncoding::ByteLevel) => {
@@ -454,6 +517,106 @@ impl ByteBpeTokenizer {
             added_token_ends,
         })
     }
+
+    /// Encode a model input sequence containing out-of-band media `sentinel`
+    /// markers, replacing each `sentinel` occurrence with the tokenized
+    /// `placeholder` and recording its exact token range in `media_slots`.
+    ///
+    /// Byte offsets in `added_token_ends` remain relative to `text` (with
+    /// sentinel bytes intact) so prefix-boundary probes against raw rendered
+    /// prompts align exactly.
+    pub fn encode_sequence_with_media(
+        &self,
+        text: &str,
+        sentinel: &str,
+        placeholder: &str,
+    ) -> Result<(EncodedSequence, Vec<Range<usize>>), String> {
+        if sentinel.is_empty() || placeholder.is_empty() {
+            return Err("media sentinel and placeholder must be nonempty".into());
+        }
+        let placeholder_encoding = self.encoding(placeholder, SpecialTokens::Recognize)?;
+        let placeholder_ids = placeholder_encoding.get_ids();
+        if placeholder_ids.is_empty() {
+            return Err("media placeholder produced no tokens".into());
+        }
+
+        let mut tokens = Vec::new();
+        let mut added_token_ends = Vec::new();
+        let mut media_slots = Vec::new();
+
+        let mut cursor = 0usize;
+        while cursor <= text.len() {
+            let rest = &text[cursor..];
+            let next = rest.find(sentinel);
+            let seg_end = next.map_or(text.len(), |offset| cursor + offset);
+            let segment = &text[cursor..seg_end];
+            if !segment.is_empty() {
+                let base_token = tokens.len();
+                let encoding = self.encoding(segment, SpecialTokens::Recognize)?;
+                for (index, (&id, &(_, end))) in encoding
+                    .get_ids()
+                    .iter()
+                    .zip(encoding.get_offsets())
+                    .enumerate()
+                {
+                    if matches!(
+                        self.kinds[id as usize],
+                        PieceKind::Control | PieceKind::UserDefined
+                    ) {
+                        added_token_ends.push(AddedTokenEnd {
+                            offset: cursor + end,
+                            position: base_token + index + 1,
+                        });
+                    }
+                    tokens.push(TokenId(id));
+                }
+            }
+            let Some(_) = next else {
+                break;
+            };
+            let sentinel_end = seg_end + sentinel.len();
+            let slot_start = tokens.len();
+            for (index, &id) in placeholder_ids.iter().enumerate() {
+                if matches!(
+                    self.kinds[id as usize],
+                    PieceKind::Control | PieceKind::UserDefined
+                ) {
+                    added_token_ends.push(AddedTokenEnd {
+                        offset: sentinel_end,
+                        position: slot_start + index + 1,
+                    });
+                }
+                tokens.push(TokenId(id));
+            }
+            let slot_end = tokens.len();
+            media_slots.push(slot_start..slot_end);
+            cursor = sentinel_end;
+        }
+
+        let inserted = match self.implicit_bos {
+            Some(bos) if tokens.first() != Some(&bos) => {
+                tokens.insert(0, bos);
+                1
+            }
+            _ => 0,
+        };
+        if inserted > 0 {
+            for end in &mut added_token_ends {
+                end.position += inserted;
+            }
+            for slot in &mut media_slots {
+                slot.start += inserted;
+                slot.end += inserted;
+            }
+        }
+        Ok((
+            EncodedSequence {
+                tokens,
+                added_token_ends,
+            },
+            media_slots,
+        ))
+    }
     pub fn piece(&self, token: TokenId, skip_control: bool) -> Result<&[u8], String> {
         let id = token.0 as usize;
         let piece = self
@@ -480,12 +643,16 @@ impl magnitude_grammar::TokenTable for ByteBpeTokenizer {
     fn len(&self) -> usize {
         self.vocabulary()
     }
-    /// Unused pieces, and byte-fallback pieces outside UTF-8, never spell
-    /// grammar text.
+    /// Unused pieces, and pieces containing bytes that can never appear in
+    /// valid UTF-8, never spell grammar text.
     fn bytes(&self, token: TokenId) -> Option<&[u8]> {
         let id = token.0 as usize;
         let piece = self.pieces.get(id)?;
-        (self.kinds[id] != PieceKind::Unused && !piece.starts_with(&[0xff])).then_some(piece)
+        (self.kinds[id] != PieceKind::Unused
+            && !piece
+                .iter()
+                .any(|&byte| matches!(byte, 0xc0 | 0xc1 | 0xf5..=0xff)))
+        .then_some(piece)
     }
     fn stop_tokens(&self) -> &BTreeSet<TokenId> {
         &self.stop_tokens
@@ -531,7 +698,7 @@ impl TokenDecoder<'_> {
                 }
             }
         }
-        self.pending = self.pending[offset..].to_vec();
+        self.pending.drain(..offset);
         Ok(output)
     }
     pub fn finish(&mut self) -> Result<String, String> {
@@ -540,5 +707,72 @@ impl TokenDecoder<'_> {
         }
         self.finished = true;
         Ok(String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn byte_fallback_tokenizer() -> ByteBpeTokenizer {
+        let mut pieces: Vec<String> = (0..=255u8).map(|b| format!("<0x{b:02X}>")).collect();
+        pieces.push("<eos>".into());
+        let mut kinds = vec![PieceKind::Byte; 256];
+        kinds.push(PieceKind::Control);
+        ByteBpeTokenizer::new(BpeConfig {
+            artifact_identity: "test".into(),
+            pieces,
+            kinds,
+            merges: vec![],
+            normalization: Normalization::None,
+            splits: vec![],
+            encoding: PieceEncoding::MetaspaceByteFallback,
+            ignore_merges: false,
+            implicit_bos: None,
+            stop_tokens: BTreeSet::from([TokenId(256)]),
+            suppressed_tokens: BTreeSet::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn token_decoder_drains_pending_across_split_utf8_and_invalid_bytes() {
+        let tokenizer = byte_fallback_tokenizer();
+        let mut decoder = tokenizer.decoder(false);
+
+        // Split 4-byte UTF-8 emoji U+1F600 (F0 9F 98 80) across pushes.
+        assert_eq!(decoder.push(TokenId(0xF0)).unwrap(), "");
+        assert_eq!(decoder.pending.len(), 1);
+        assert_eq!(decoder.push(TokenId(0x9F)).unwrap(), "");
+        assert_eq!(decoder.push(TokenId(0x98)).unwrap(), "");
+        assert_eq!(decoder.push(TokenId(0x80)).unwrap(), "\u{1F600}");
+        assert!(decoder.pending.is_empty());
+
+        // Invalid byte followed by valid ASCII drains both cleanly.
+        assert_eq!(decoder.push(TokenId(0xFF)).unwrap(), "\u{FFFD}");
+        assert!(decoder.pending.is_empty());
+        assert_eq!(decoder.push(TokenId(b'A' as u32)).unwrap(), "A");
+        assert!(decoder.pending.is_empty());
+
+        // Incomplete trailing UTF-8 sequence is held until finish().
+        assert_eq!(decoder.push(TokenId(0xE2)).unwrap(), "");
+        assert_eq!(decoder.pending.len(), 1);
+        assert_eq!(decoder.finish().unwrap(), "\u{FFFD}");
+        assert!(decoder.pending.is_empty());
+    }
+
+    #[test]
+    fn token_table_excludes_all_invalid_utf8_bytes() {
+        use magnitude_grammar::TokenTable;
+
+        let tokenizer = byte_fallback_tokenizer();
+        for byte in 0u8..=255 {
+            let expected = (!matches!(byte, 0xc0 | 0xc1 | 0xf5..=0xff)).then_some([byte]);
+            assert_eq!(
+                tokenizer.bytes(TokenId(u32::from(byte))),
+                expected.as_ref().map(|slice| slice.as_slice()),
+                "unexpected TokenTable::bytes result for 0x{byte:02X}",
+            );
+        }
     }
 }

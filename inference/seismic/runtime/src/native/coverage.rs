@@ -78,9 +78,9 @@ pub enum Configuration {
 impl Configuration {
     fn dialect(self) -> Dialect {
         match self {
-            Self::Vulkan(facts) => Dialect::Vulkan(abi::vulkan::VulkanFeatures::of(&facts)),
-            Self::Cuda { .. } => Dialect::Cuda(abi::CudaFeatures::UNOPENED),
-            Self::Metal { tensor_ops } => Dialect::Metal(abi::MetalFeatures { tensor_ops }),
+            Self::Vulkan(facts) => Dialect::Vulkan(abi::vulkan::VulkanFeatures::of_target(&facts)),
+            Self::Cuda { .. } => Dialect::Cuda(abi::CudaFeatures::unopened()),
+            Self::Metal { tensor_ops } => Dialect::Metal(abi::MetalFeatures::unopened(tensor_ops)),
         }
     }
 }
@@ -219,8 +219,8 @@ pub enum CoverageError {
     /// A skeleton could not be preprocessed: the coverage machinery, not a
     /// kernel, is at fault.
     Skeleton(String),
-    /// Entry `0`'s declaration reads a device property, so it has no
-    /// defaults offline: coverage forms on no device.
+    /// Entry `0`'s declaration reads a device property, so it cannot be
+    /// formed offline: coverage forms on no device.
     DeviceDependent(String),
 }
 
@@ -275,25 +275,28 @@ enum Former {
     },
     #[cfg(target_os = "macos")]
     Metal {
-        language: seismic_metal::facts::LanguageVersion,
+        language: seismic_metal::device_info::LanguageVersion,
         tensor_ops: bool,
         operating_system: String,
         preprocessor: String,
     },
 }
 
-/// The preparation baseline of the Vulkan floor: a 32-lane fp16 device
-/// without cooperative matrix, declaring every seal mode.
-const VULKAN_BASE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
-    subgroup_lanes: seismic_vulkan::SUBGROUP_WIDTH,
-    float16: true,
-    matrix: false,
-    wide_accumulators: true,
-    mixed_dot: true,
-    f32_atomic_add: false,
-    shared_int64_atomics: false,
-    rounding_rte_32: true,
-    denorm_preserve_32: true,
+/// The Vulkan floor's cooperative-matrix target: the baseline with the
+/// matrix path formed, whose sources no baseline formation compiles.
+const VULKAN_MATRIX: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+    matrix: true,
+    matrix_hardware: true,
+    ..seismic_vulkan::FormationTarget::FLOOR
+};
+
+/// The Vulkan floor's 64-lane target (AMD GCN): the baseline with two
+/// logical subgroups in each hardware subgroup, where a logical subgroup's
+/// identity derives from the hardware lane, so the execution model is
+/// checked on its sources too.
+const VULKAN_WIDE: seismic_vulkan::FormationTarget = seismic_vulkan::FormationTarget {
+    subgroup_lanes: 2 * seismic_vulkan::SUBGROUP_WIDTH,
+    ..seismic_vulkan::FormationTarget::FLOOR
 };
 
 impl Former {
@@ -319,14 +322,18 @@ impl Former {
             BackendName::Metal => {
                 let device = seismic_metal::DeviceHandle::system_default()
                     .map_err(|error| CoverageError::ToolchainUnavailable(format!("{error:?}")))?;
-                let language =
-                    seismic_metal::profile::probe_language_version(&device).ok_or_else(|| {
-                        CoverageError::ToolchainUnavailable(
-                            "no supported Metal language version".into(),
-                        )
-                    })?;
-                let tensor_ops =
-                    seismic_metal::toolchain::forms_tensor_operations(&device, language);
+                // The device's probe answers, as its discovery and open
+                // read them: from the process's one store.
+                let answers = seismic_metal::profile::probe_answers(
+                    &device,
+                    &*crate::artifacts::ProgramStore::user(),
+                );
+                let language = answers.language().map_err(|error| {
+                    CoverageError::ToolchainUnavailable(format!(
+                        "no supported Metal language version: {error}"
+                    ))
+                })?;
+                let tensor_ops = answers.forms_tensor_headers();
                 Ok(Self::Metal {
                     language,
                     tensor_ops,
@@ -344,14 +351,33 @@ impl Former {
         }
     }
 
+    /// The configuration a search starts from: the first of [`Self::bases`].
     fn base(&self) -> Configuration {
+        self.bases()[0]
+    }
+
+    /// The configurations every entry's base forms in ([`form_bases`]):
+    /// each source path a configuration selects, so a check that forms only
+    /// the bases still compiles every path. On Vulkan the floor baseline,
+    /// its cooperative-matrix target and its 64-lane target, each without
+    /// maximal reconvergence and with it: the strided loops form as rounds
+    /// in the one and as plain loops in the other, and the uniformity check
+    /// holds each form to its own rule.
+    fn bases(&self) -> Vec<Configuration> {
         match self {
-            Self::Vulkan => Configuration::Vulkan(VULKAN_BASE),
-            Self::Cuda { architectures, .. } => Configuration::Cuda {
+            Self::Vulkan => [seismic_vulkan::FormationTarget::FLOOR, VULKAN_MATRIX, VULKAN_WIDE]
+                .into_iter()
+                .flat_map(|target| {
+                    [false, true].map(|maximal_reconvergence| {
+                        Configuration::Vulkan(seismic_vulkan::FormationTarget { maximal_reconvergence, ..target })
+                    })
+                })
+                .collect(),
+            Self::Cuda { architectures, .. } => vec![Configuration::Cuda {
                 architecture: architectures[0],
-            },
+            }],
             #[cfg(target_os = "macos")]
-            Self::Metal { .. } => Configuration::Metal { tensor_ops: false },
+            Self::Metal { .. } => vec![Configuration::Metal { tensor_ops: false }],
         }
     }
 
@@ -445,11 +471,10 @@ impl Former {
             ),
             (Self::Cuda { release, .. }, Configuration::Cuda { architecture }) => (
                 "cuda",
-                seismic_cuda::toolchain::material(&seismic_cuda::nvrtc::Formation {
-                    release: *release,
+                seismic_cuda::toolchain::material(&seismic_cuda::nvrtc::Formation::cubin(
+                    *release,
                     architecture,
-                    options: seismic_cuda::nvrtc::COMPILE_OPTIONS,
-                }),
+                )),
             ),
             #[cfg(target_os = "macos")]
             (
@@ -838,10 +863,17 @@ fn representations() -> Vec<RepresentationId> {
     found.into_iter().map(|info| info.id).collect()
 }
 
-/// Why a subject's implementations bind as every device offers them:
-/// [`Subject::new`] admits only declarations that read no device property,
-/// and substituting element reads reads none.
-const INDEPENDENT: &str = "a subject's declaration reads no device property (Subject::new)";
+/// The declaration's default specialization at `statics`, or its first
+/// admissible specialization when a parameter's default reads the device
+/// (coverage forms programs offline, on no device).
+fn base_specialization(
+    implementation: &NativeImplementation,
+    statics: &NativeSpecialization,
+) -> Result<NativeSpecialization, seismic_lang::checked::NativeSpecializationError> {
+    implementation
+        .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
+        .default_specialization(statics)
+}
 
 /// The checked inputs of one entry's implementation on one backend.
 ///
@@ -882,11 +914,9 @@ impl<'m> Subject<'m> {
         let Some(declaration) = module.native_implementation(info.id, backend) else {
             return Ok(None);
         };
-        // Coverage forms offline, on no device: a declaration whose
-        // defaults read the device has none here.
-        if declaration.device_independent().is_none() {
-            return Err(CoverageError::DeviceDependent(info.name.clone()));
-        }
+        // Coverage forms whole programs offline against the backend's
+        // conservative floor (`BackendFloor`), so declarations whose
+        // constraints or defaults read device properties evaluate against it.
         let asset = module
             .native_asset(info.id, backend)
             .expect("a checked module captures every native asset");
@@ -973,10 +1003,7 @@ impl<'m> Subject<'m> {
         let implementation = self.implementation(&bindings);
         let statics = self.statics(implementation, &[])?;
         Some(Row {
-            specialization: implementation
-                .device_independent()
-                .expect(INDEPENDENT)
-                .default_specialization(&statics)
+            specialization: base_specialization(implementation, &statics)
                 .expect("searched statics admit a configuration"),
             bindings,
             configuration,
@@ -988,14 +1015,13 @@ impl<'m> Subject<'m> {
     /// bindings admit no configuration at its statics.
     fn rebound(&self, row: &Row, bindings: ElementBindings) -> Option<Row> {
         let implementation = self.implementation(&bindings);
-        let specialization = match implementation.validate(&row.specialization) {
+        let specialization = match implementation
+            .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
+            .validate(&row.specialization)
+        {
             Ok(()) => row.specialization.clone(),
             Err(seismic_lang::checked::NativeSpecializationError::Inadmissible) => {
-                match implementation
-                    .device_independent()
-                    .expect(INDEPENDENT)
-                    .default_specialization(&statics_of(&row.specialization))
-                {
+                match base_specialization(implementation, &statics_of(&row.specialization)) {
                     Ok(specialization) => specialization,
                     Err(seismic_lang::checked::NativeSpecializationError::Inadmissible) => {
                         return None;
@@ -1090,30 +1116,35 @@ impl<'m> Subject<'m> {
 
     /// The programs preparation forms for `row`, every code variant of a
     /// launch-scoped implementation among their entries: none of a launch no
-    /// admissible configuration reaches.
-    fn programs(&self, row: &Row) -> Vec<ProgramSource> {
+    /// admissible configuration reaches. A Vulkan program's entries are its
+    /// formed launches, each with the workgroup size and constants its
+    /// pipeline takes on any device (`vulkan_entries`), or preparation's
+    /// refusal of the row's geometry.
+    fn programs(&self, row: &Row) -> Result<Vec<ProgramSource>, String> {
         let logical = self
             .module
             .entry(self.info.id, &row.bindings)
             .expect("a row's bindings are admitted");
         let dialect = row.configuration.dialect();
         let implementation = self.implementation(&row.bindings);
-        match dialect {
-            Dialect::Vulkan(_) => vec![ProgramSource {
-                text: render_source(
-                    dialect,
-                    &logical,
-                    &row.bindings,
-                    implementation,
-                    &row.specialization,
-                    self.asset,
-                ),
-                entries: implementation
-                    .launches
-                    .iter()
-                    .map(|launch| ProgramEntry::named(launch.kernel.as_str()))
-                    .collect(),
-            }],
+        Ok(match dialect {
+            Dialect::Vulkan(_) => {
+                let bound = implementation
+                    .at_device(&seismic_lang::device::BackendFloor(implementation.backend));
+                let formed = super::formed_launches(&bound, &row.specialization);
+                let entries = super::vulkan_entries(&self.info.name, &bound, &row.specialization, &formed)?;
+                vec![ProgramSource {
+                    text: render_source(
+                        dialect,
+                        &logical,
+                        &row.bindings,
+                        &bound,
+                        &row.specialization,
+                        self.asset,
+                    ),
+                    entries: entries.into_iter().flatten().map(|(entry, _)| entry).collect(),
+                }]
+            }
             Dialect::Cuda(_) | Dialect::Metal(_) => super::implementation_programs(
                 dialect,
                 &logical,
@@ -1126,7 +1157,7 @@ impl<'m> Subject<'m> {
             .into_iter()
             .filter(|program| !program.entries.is_empty())
             .collect(),
-        }
+        })
     }
 
     /// How many programs [`Self::programs`] renders for a row: one per
@@ -1150,7 +1181,10 @@ impl<'m> Subject<'m> {
             Configuration::Vulkan(_) | Configuration::Metal { .. } => String::new(),
         };
         let dialect = row.configuration.dialect();
+        // A row whose geometry preparation refuses forms nothing, so reaches
+        // nothing: its refusal is its formation's (`form_row`).
         self.programs(row)
+            .unwrap_or_default()
             .iter()
             .map(|program| skeleton(&program.text, self.asset.text, &self.label, dialect, &preamble))
             .collect()
@@ -1269,10 +1303,7 @@ impl<'m> Admissible<'m> {
         variant_programs: bool,
     ) -> Self {
         let mut admissible = Self::new(implementation, statics);
-        admissible.first = implementation
-            .device_independent()
-            .expect(INDEPENDENT)
-            .default_specialization(statics)
+        admissible.first = base_specialization(implementation, statics)
             .expect("a row's statics admit its specialization");
         if variant_programs {
             admissible.variants = (0..implementation.launches.len())
@@ -1298,13 +1329,15 @@ impl<'m> Admissible<'m> {
             }
         ];
         let mut first = None;
-        implementation
+        let bound = implementation
+            .at_device(&seismic_lang::device::BackendFloor(implementation.backend));
+        bound
             .walk_admissible(statics, |candidate| {
                 if first.is_none() {
                     first = Some(candidate.clone());
                 }
                 for (ordinal, variants) in admissible.variants.iter_mut().enumerate() {
-                    if !implementation.reachable(candidate, ordinal) {
+                    if !bound.reachable(candidate, ordinal) {
                         continue;
                     }
                     let variant = variant_of(implementation, candidate, ordinal);
@@ -1352,6 +1385,7 @@ impl<'m> Admissible<'m> {
         let within = within.narrowed(&self.statics)?;
         let mut first = None;
         within
+            .at_device(&seismic_lang::device::BackendFloor(within.backend))
             .walk_admissible(&self.statics, |configuration| {
                 first = Some(configuration.clone());
                 false
@@ -1400,7 +1434,11 @@ impl<'m> Admissible<'m> {
                 .collect::<Vec<_>>();
             if let Some(first) = self
                 .first_within(&values)
-                .filter(|first| self.implementation.reachable(first, launch))
+                .filter(|first| {
+                    self.implementation
+                        .at_device(&seismic_lang::device::BackendFloor(self.implementation.backend))
+                        .reachable(first, launch)
+                })
             {
                 firsts.push((
                     self.codes_of(&first),
@@ -1460,6 +1498,7 @@ impl<'m> Admissible<'m> {
             .collect::<Vec<Vec<Option<(usize, NativeSpecialization)>>>>();
         let mut nearest = vec![empty; helds.len()];
         self.implementation
+            .at_device(&seismic_lang::device::BackendFloor(self.implementation.backend))
             .walk_admissible(&self.statics, |candidate| {
                 let codes = self.codes_of(candidate);
                 debug_assert_eq!(
@@ -1815,7 +1854,10 @@ fn form_row(subject: &Subject<'_>, forms: Forms<'_>, row: &Row) -> RowOutcome {
     if !forms.former.formable(row.configuration) {
         return RowOutcome::Unformable;
     }
-    let programs = subject.programs(row);
+    let programs = match subject.programs(row) {
+        Ok(programs) => programs,
+        Err(refusal) => return RowOutcome::Failed(refusal),
+    };
     gated(|| {
         for program in &programs {
             match forms.form(row.configuration, program) {
@@ -1869,13 +1911,18 @@ impl Search {
     }
 }
 
-fn search(subject: &Subject<'_>, forms: Forms<'_>) -> Result<Option<Search>, CoverageError> {
-    let mut search = Search::default();
-    // The base: the first binding in candidate order that is admitted,
-    // implemented and not rejected by the toolchain.
-    let base = base_row(
+/// The base of `subject`'s search in `configuration`, formed and recorded in
+/// `search`: the first binding in candidate order that is admitted,
+/// implemented and not rejected by the toolchain.
+fn search_base(
+    subject: &Subject<'_>,
+    forms: Forms<'_>,
+    configuration: Configuration,
+    search: &mut Search,
+) -> Result<Option<Row>, CoverageError> {
+    base_row(
         subject,
-        forms.former.base(),
+        configuration,
         |row, mut evaluated| {
             search
                 .universe
@@ -1891,7 +1938,12 @@ fn search(subject: &Subject<'_>, forms: Forms<'_>) -> Result<Option<Search>, Cov
                 _ => false,
             }
         },
-    )?;
+    )
+}
+
+fn search(subject: &Subject<'_>, forms: Forms<'_>) -> Result<Option<Search>, CoverageError> {
+    let mut search = Search::default();
+    let base = search_base(subject, forms, forms.former.base(), &mut search)?;
     let Some(base) = base else {
         return Ok(None);
     };
@@ -2129,7 +2181,11 @@ fn form_values(
             .chain(rows.iter().map(|(_, row)| row))
             .map(|row| &row.specialization)
             .find(|specialization| {
-                holds(specialization, *form) && implementation.validate(specialization).is_ok()
+                holds(specialization, *form)
+                    && implementation
+                        .at_device(&seismic_lang::device::BackendFloor(implementation.backend))
+                        .validate(specialization)
+                        .is_ok()
             })
             .cloned()
             .or_else(|| {
@@ -2335,6 +2391,47 @@ pub fn cover(
     Ok(coverage)
 }
 
+/// Form the base of every native implementation of `module` in each of the
+/// backend's base configurations ([`Former::bases`]) with `toolchain`,
+/// through `forming`, in parallel across entries: each entry's first binding
+/// in candidate order that is admitted and implemented, without [`cover`]'s
+/// search of the others. What a caller that must run on every change bounds
+/// by entry, one formation of each per base configuration. `progress`
+/// counts the entries formed.
+pub fn form_bases(
+    module: &CheckedModule,
+    toolchain: &Toolchain,
+    forming: &dyn Forming,
+    progress: &Progress,
+) -> Result<Coverage, CoverageError> {
+    let forms = Forms {
+        former: &toolchain.former,
+        forming,
+    };
+    let subjects = subjects(module, toolchain.backend())?;
+    progress.begin(subjects.len());
+    let configurations = toolchain.former.bases();
+    let bases = in_parallel(&subjects, |subject| {
+        let mut search = Search::default();
+        let mut implemented = true;
+        for configuration in &configurations {
+            implemented &= search_base(subject, forms, *configuration, &mut search)?.is_some();
+        }
+        progress.advance();
+        Ok::<_, CoverageError>((implemented, search))
+    });
+    let mut coverage = Coverage::default();
+    for (subject, base) in subjects.iter().zip(bases) {
+        let (implemented, search) = base?;
+        if !implemented {
+            coverage.unimplemented.push(subject.info.name.clone());
+        }
+        coverage.formed += search.formed;
+        coverage.failures.extend(search.failures);
+    }
+    Ok(coverage)
+}
+
 /// Every entry of `module` with a native implementation on `backend`, each
 /// element parameter's candidates every registry representation.
 fn subjects(
@@ -2359,12 +2456,11 @@ fn subjects(
 fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = std::sync::Mutex::new(Vec::with_capacity(items.len()));
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(items.len());
+    let workers = seismic_threads::quota().get().min(items.len());
     std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            scope.spawn(|| {
+            handles.push(seismic_threads::spawn_scoped(scope, "coverage", || {
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(item) = items.get(index) else {
@@ -2376,7 +2472,12 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> 
                         .expect("no worker panics holding the lock")
                         .push((index, result));
                 }
-            });
+            }).expect("invariant violated: the host starts a thread"));
+        }
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
     });
     let mut results = results.into_inner().expect("the lock is not poisoned");
@@ -2391,7 +2492,7 @@ fn gated<R>(work: impl FnOnce() -> R) -> R {
         std::sync::OnceLock::new();
     let (free, released) = PERMITS.get_or_init(|| {
         (
-            std::sync::Mutex::new(std::thread::available_parallelism().map_or(1, usize::from)),
+            std::sync::Mutex::new(seismic_threads::quota().get()),
             std::sync::Condvar::new(),
         )
     });
@@ -2459,13 +2560,53 @@ pub fn form_requests(
     requests: &[Request],
     progress: &Progress,
 ) -> Vec<Result<(), RequestFailure>> {
+    let configurations: Vec<Configuration> = match toolchain.former.base() {
+        Configuration::Vulkan(facts) => [false, true]
+            .into_iter()
+            .map(|maximal_reconvergence| {
+                Configuration::Vulkan(seismic_vulkan::FormationTarget {
+                    maximal_reconvergence,
+                    ..facts
+                })
+            })
+            .collect(),
+        base => vec![base],
+    };
+    form_requests_on(module, toolchain, forming, requests, &configurations, progress)
+}
+
+/// Like [`form_requests`], but forms each request across every base device
+/// configuration of `toolchain` (on Vulkan: Wave32/Wave64, `MATRIX=0/1`,
+/// `MAXIMAL_RECONVERGENCE=0/1`).
+pub fn form_requests_on_bases(
+    module: &CheckedModule,
+    toolchain: &Toolchain,
+    forming: &dyn Forming,
+    requests: &[Request],
+    progress: &Progress,
+) -> Vec<Result<(), RequestFailure>> {
+    let configurations = toolchain.former.bases();
+    form_requests_on(module, toolchain, forming, requests, &configurations, progress)
+}
+
+/// Like [`form_requests`], forming each request across the explicit
+/// `configurations` (e.g. a non-floor Vulkan [`seismic_vulkan::FormationTarget`]
+/// such as Wave64 without `shaderFloat16`).
+pub fn form_requests_on(
+    module: &CheckedModule,
+    toolchain: &Toolchain,
+    forming: &dyn Forming,
+    requests: &[Request],
+    configurations: &[Configuration],
+    progress: &Progress,
+) -> Vec<Result<(), RequestFailure>> {
     let forms = Forms {
         former: &toolchain.former,
         forming,
     };
     progress.begin(requests.len());
     in_parallel(requests, |request| {
-        let formed = form_request(module, forms, request);
+        let formed = form_request(module, forms, request, configurations);
         progress.advance();
         formed
     })
@@ -2475,6 +2616,7 @@ fn form_request(
     module: &CheckedModule,
     forms: Forms<'_>,
     request: &Request,
+    configurations: &[Configuration],
 ) -> Result<(), RequestFailure> {
     let info = module
         .entries()
@@ -2484,30 +2626,32 @@ fn form_request(
     let subject = Subject::new(module, info, forms.former.backend(), Vec::new())
         .map_err(|error| RequestFailure::Formation(error.to_string()))?
         .expect("a request names an entry with a native implementation");
-    let specialization = subject
-        .implementation(&request.bindings)
-        .device_independent()
-        .expect(INDEPENDENT)
-        .default_specialization(&request.statics)
-        .map_err(|error| RequestFailure::Inadmissible(error.to_string()))?;
-    let row = Row {
-        bindings: request.bindings.clone(),
-        specialization,
-        configuration: forms.former.base(),
-    };
-    let reached = evaluate(&subject, std::slice::from_ref(&row))
-        .map_err(|error| RequestFailure::Formation(error.to_string()))?
-        .reached
-        .pop()
-        .expect("one row evaluated");
-    if reached.is_none() {
-        return Err(RequestFailure::Unimplemented);
+    let specialization = base_specialization(
+        subject.implementation(&request.bindings),
+        &request.statics,
+    )
+    .map_err(|error| RequestFailure::Inadmissible(error.to_string()))?;
+    for &configuration in configurations {
+        let row = Row {
+            bindings: request.bindings.clone(),
+            specialization: specialization.clone(),
+            configuration,
+        };
+        let reached = evaluate(&subject, std::slice::from_ref(&row))
+            .map_err(|error| RequestFailure::Formation(error.to_string()))?
+            .reached
+            .pop()
+            .expect("one row evaluated");
+        if reached.is_none() {
+            return Err(RequestFailure::Unimplemented);
+        }
+        match form_row(&subject, forms, &row) {
+            RowOutcome::Formed(_) | RowOutcome::Unformable => {}
+            RowOutcome::Rejected => return Err(RequestFailure::Unimplemented),
+            RowOutcome::Failed(error) => return Err(RequestFailure::Formation(error)),
+        }
     }
-    match form_row(&subject, forms, &row) {
-        RowOutcome::Formed(_) | RowOutcome::Unformable => Ok(()),
-        RowOutcome::Rejected => Err(RequestFailure::Unimplemented),
-        RowOutcome::Failed(error) => Err(RequestFailure::Formation(error)),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2522,7 +2666,7 @@ mod tests {
             &text,
             asset,
             "k.comp",
-            Dialect::Vulkan(abi::vulkan::VulkanFeatures::of(&VULKAN_BASE)),
+            Dialect::Vulkan(abi::vulkan::VulkanFeatures::of_target(&seismic_vulkan::FormationTarget::FLOOR)),
             "",
         );
         assert_eq!(

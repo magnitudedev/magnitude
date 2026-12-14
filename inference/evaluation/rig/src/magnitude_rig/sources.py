@@ -13,13 +13,14 @@ from another source, rebuilding only what differs. The working tree's key names 
 directory and its path. A ref is materialized for the run in a temporary directory with
 `git archive` of its `inference/` tree, keeping file times (the commit time), and removed when
 the run ends.
-The working tree's `evaluation/` tools (this rig's host package, the references, the
-benchmark, the fixtures) replace the ref's, so two sources are always measured by the same
-tools, and a ref from before any of them still runs them. The harness is the exception: it is
+The working tree's `evaluation/` tools (the references, the benchmark, the fixtures) replace
+the ref's, so two sources are always measured by the same tools, and a ref from before any of
+them still runs them; the host steps of every source run the controller's own host package
+(`engine.host_module`), never the one in the tree it builds. The harness is the exception: it is
 versioned with the executor it drives, so a ref keeps its own (`evaluation/harness`, with the
 lock its workspace pins), and each instrument reads what either harness records. The ref's key
-is its commit and a digest of the tools overlaid on it (the host package and the venv synced
-from them are the checkout's), so runs of one ref with the same tools find the checkout they
+is its commit and a digest of the tools overlaid on it (the venv synced from them is the
+checkout's), so runs of one ref with the same tools find the checkout they
 last built.
 """
 
@@ -57,6 +58,17 @@ class Source:
     identity: BuildIdentity
     branch: str  # the worktree's branch (`HEAD` when detached), or the ref as given
     tree: Path  # the worktree it was staged from: its own tree, or a ref's tools
+
+    def current(self) -> bool:
+        """Whether staging the source now would send what it was read as (`identity`): always for
+        a ref, materialized for the run; for the worktree, only while its commit and changes are
+        as they were (one that cannot be read is not)."""
+        if self.name != WORKTREE:
+            return True
+        try:
+            return identify(self.directory) == self.identity
+        except (subprocess.CalledProcessError, OSError):
+            return False
 
     def described(self) -> str:
         """`branch@commit (dirty|clean)`."""
@@ -104,6 +116,21 @@ def descends(commit: str, ancestor: str) -> bool:
     """Whether `commit` is `ancestor` or descends from it; False when either is unknown here."""
     return subprocess.run(["git", "-C", str(checkout().parent), "merge-base", "--is-ancestor", ancestor, commit],
                           capture_output=True).returncode == 0
+
+
+@functools.cache
+def distance(commit: str, ancestor: str) -> int | None:
+    """How many commits `commit` lies ahead of `ancestor` (0 when equal); None when `ancestor`
+    is not an ancestor of `commit` or either is unknown here."""
+    if not descends(commit, ancestor):
+        return None
+    if commit == ancestor:
+        return 0
+    result = subprocess.run(
+        ["git", "-C", str(checkout().parent), "rev-list", "--count", f"{ancestor}..{commit}"],
+        capture_output=True, text=True,
+    )
+    return int(result.stdout.strip()) if result.returncode == 0 else None
 
 
 def commit(ref: str) -> str:

@@ -11,14 +11,19 @@ export class ApplicationControlFailed extends Schema.TaggedError<ApplicationCont
 export class ApplicationControlClosed extends Schema.TaggedError<ApplicationControlClosed>()("ApplicationControlClosed", {}) {
   override get message() { return "Application closed without a response" }
 }
+/**
+ * Magnitude's data folder can't be used (too deep for a Unix socket, or one it can't prepare or lock), which
+ * reinstalling can't fix. `reason` says so to people, naming the folder; `message` adds the system's error for logs.
+ */
+export class DataFolderUnusable extends Schema.TaggedError<DataFolderUnusable>()("DataFolderUnusable", { reason: Schema.String, message: Schema.String }) {}
 export class ApplicationControlUnavailable extends Schema.TaggedError<ApplicationControlUnavailable>()("ApplicationControlUnavailable", { message: Schema.String }) {}
 const failure = (error: unknown) => new ApplicationControlFailed({ message: String(error) })
 
 const validateUnixControlPath = (path: string) => Effect.gen(function* () {
   const maximumBytes = process.platform === "darwin" ? 103 : 107
-  if (path.includes("\0") || Buffer.byteLength(path, "utf8") > maximumBytes) return yield* new ApplicationControlFailed({
-    message: `The application control path is invalid or exceeds ${maximumBytes} UTF-8 bytes. Use a shorter application state directory.`,
-  })
+  if (!path.includes("\0") && Buffer.byteLength(path, "utf8") <= maximumBytes) return
+  const reason = `The application control path ${path} is invalid or exceeds ${maximumBytes} UTF-8 bytes. Use a shorter application state directory.`
+  return yield* new DataFolderUnusable({ reason, message: reason })
 })
 
 /** Call only while holding the native lifetime lock, in a private current-user directory.
@@ -28,11 +33,11 @@ export interface ApplicationControlOptions {
   readonly snapshot: Effect.Effect<ApplicationSnapshot>
   readonly dispatch: (intent: ApplicationIntent) => Effect.Effect<void>
   readonly login: (action: LoginStartupAction) => Effect.Effect<LoginStartupState, LoginStartupFailed>
-  readonly update: (action: ApplicationUpdateAction) => Effect.Effect<{ readonly state: ApplicationUpdateState; readonly afterReply: Effect.Effect<void> }, ApplicationUpdateControlFailed>
+  readonly update: (action: ApplicationUpdateAction, targetVersion?: Option.Option<string>) => Effect.Effect<{ readonly state: ApplicationUpdateState; readonly afterReply: Effect.Effect<void> }, ApplicationUpdateControlFailed>
 }
 
 /** The server profile admits every local account to its control socket, as loopback HTTP already does. */
-export const serveApplicationControl = (path: string, options: ApplicationControlOptions, sharedControl = false) => Effect.gen(function* () {
+export const serveApplicationControl = (path: string, options: ApplicationControlOptions) => Effect.gen(function* () {
   if (process.platform === "win32") return yield* new ApplicationControlFailed({ message: "Windows application control requires the named-pipe ACL adapter" })
   yield* validateUnixControlPath(path)
   yield* Effect.tryPromise({ try: async () => {
@@ -64,7 +69,7 @@ export const serveApplicationControl = (path: string, options: ApplicationContro
       await new Promise<void>(resolve => server.close(() => resolve()))
       await unlink(path).catch(error => { if (error.code !== "ENOENT") throw error })
     }),
-  ).pipe(Effect.tap(() => Effect.tryPromise({ try: () => chmod(path, sharedControl ? 0o666 : 0o600), catch: failure })), Effect.tap(() => Deferred.succeed(listening, undefined))))
+  ).pipe(Effect.tap(() => Effect.tryPromise({ try: () => chmod(path, 0o600), catch: failure })), Effect.tap(() => Deferred.succeed(listening, undefined))))
   const worker = yield* serveApplicationRequests(connections.pipe(Stream.tapError(error => Deferred.fail(listening, error))), options)
   yield* Deferred.await(listening)
   return worker
@@ -77,7 +82,7 @@ export const serveApplicationRequests = <E, R>(connections: Stream.Stream<Duplex
     const request = yield* receiveJsonLines(socket, Schema.Union(ApplicationRequest, ApplicationLoginRequest, ApplicationUpdateRequest)).pipe(Stream.take(1), Stream.runHead)
     if (Option.isNone(request)) return
     if ("update" in request.value) {
-      const result = yield* options.update(request.value.update).pipe(Effect.either)
+      const result = yield* options.update(request.value.update, request.value.targetVersion).pipe(Effect.either)
       yield* sendJsonLine(socket, ApplicationUpdateReply, result._tag === "Left" ? result.left : { _tag: "Update", state: result.right.state })
       if (result._tag === "Right") yield* result.right.afterReply
       return
@@ -92,7 +97,7 @@ export const serveApplicationRequests = <E, R>(connections: Stream.Stream<Duplex
     yield* options.dispatch(request.value.intent)
   })).pipe(Effect.timeout("20 seconds"), Effect.catchAll(() => Effect.void)), { concurrency: 16 }), Stream.runDrain, Effect.forkScoped)
 
-const exchange = <Q, QI, A, AI>(path: string, requestSchema: Schema.Schema<Q, QI>, request: Q, replySchema: Schema.Schema<A, AI>, timeout = 5000) => Effect.scoped(Effect.gen(function* () {
+const exchange = <Q, QI, A, AI>(path: string, requestSchema: Schema.Schema<Q, QI>, request: Q, replySchema: Schema.Schema<A, AI>, timeout = 20000) => Effect.scoped(Effect.gen(function* () {
   if (process.platform !== "win32") yield* validateUnixControlPath(path)
   const socket = yield* Effect.acquireRelease(
     Effect.async<Socket, ApplicationControlFailed | ApplicationControlUnavailable>(resume => {
@@ -122,6 +127,10 @@ export const requestApplication = (path: string, intent: ApplicationIntent) => e
 export const requestLoginStartup = (path: string, login: LoginStartupAction) => exchange(path, ApplicationLoginRequest, { version: 1 as const, login }, ApplicationLoginReply).pipe(
   Effect.flatMap(reply => reply._tag === "LoginStartupFailed" ? Effect.fail(reply) : Effect.succeed(reply.state)),
 )
-export const requestApplicationUpdate = (path: string, update: ApplicationUpdateAction) => exchange(path, ApplicationUpdateRequest, { version: 1 as const, update }, ApplicationUpdateReply, 20000).pipe(
+export const requestApplicationUpdate = (
+  path: string,
+  update: ApplicationUpdateAction,
+  targetVersion: Option.Option<string> = Option.none(),
+) => exchange(path, ApplicationUpdateRequest, { version: 1 as const, update, targetVersion }, ApplicationUpdateReply, 20000).pipe(
   Effect.flatMap(reply => reply._tag === "ApplicationUpdateControlFailed" ? Effect.fail(reply) : Effect.succeed(reply.state)),
 )

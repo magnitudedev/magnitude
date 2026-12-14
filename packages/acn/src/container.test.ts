@@ -23,11 +23,11 @@ describe("container installation", () => {
       }
     } finally { await rm(resources, { recursive: true, force: true }) }
   })
-  it("turns network access on with the key required in a container, taking only the key and host names from a saved block", () => {
-    const block = { enabled: false, bind: "192.168.1.5", requireApiKey: false, allowedHosts: ["a.local"], apiKey: "mag-saved" }
+  it("turns network access on with the key required and remoteApp enabled in a container, taking only the key and host names from a saved block", () => {
+    const block = { enabled: false, bind: "192.168.1.5", requireApiKey: false, remoteApp: false, allowedHosts: ["a.local"], apiKey: "mag-saved" }
     const saved = Option.some(block)
     const container = (key?: string, allowedHosts: ReadonlyArray<string> = []) => Option.some({ networkKey: Option.fromNullable(key), allowedHosts })
-    const on = { enabled: true, requireApiKey: true }
+    const on = { enabled: true, requireApiKey: true, remoteApp: true }
     expect(containerNetworkConfig(Option.none(), Option.none())).toEqual(Option.none())
     expect(containerNetworkConfig(Option.none(), saved)).toEqual(saved)
     expect(containerNetworkConfig(container(), Option.none())).toEqual(Option.some({ ...on, allowedHosts: [] }))

@@ -2,21 +2,94 @@
 
 use super::*;
 use crate::DraftForm;
-use crate::batching::{HeadPasses, HeadSlot};
-use crate::programs::HeadOutput;
+use crate::batching::{FrontContinuation, FrontSlot, HeadPasses, HeadSlot, ValidatedHeadBatch};
+use crate::programs::{HeadOutput, HeadSelected};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static HEAD_LAUNCH_TRACED: AtomicBool = AtomicBool::new(false);
+
+/// Borrowed view of a validated [`Operation::Head`], extracted once at launch
+/// entry so downstream steps operate on typed head fields without re-matching.
+struct HeadOp<'a> {
+    raw: &'a Operation,
+    request: RequestId,
+    phase: crate::HeadPhase,
+    tokens: &'a [TokenId],
+    conditioning: &'a crate::HeadFeatures,
+    position: usize,
+    proposals: &'a [SelectSpec],
+    form: DraftForm,
+}
+
+impl<'a> HeadOp<'a> {
+    fn from_operation(operation: &'a Operation) -> Option<Self> {
+        let Operation::Head {
+            request,
+            phase,
+            tokens,
+            conditioning,
+            position,
+            proposals,
+            form,
+        } = operation
+        else {
+            return None;
+        };
+        Some(Self {
+            raw: operation,
+            request: *request,
+            phase: *phase,
+            tokens,
+            conditioning,
+            position: *position,
+            proposals,
+            form: *form,
+        })
+    }
+}
+
+/// One slot of a front launch ([`ExecutorDomain::front_head_batch`]).
+pub(super) struct FrontHeadSlot<'a> {
+    pub request: RequestId,
+    /// Its head advance, from the head position one past its exact row's
+    /// target position: the committed entry row of its exact selection,
+    /// then one scratch row per front row of the slot, never accepted.
+    pub advance: &'a TentativeAdvance,
+    /// One selection per entry row, in row order.
+    pub selects: &'a [SelectSpec],
+}
+
+/// Bytes of one head conditioning row for `definition`.
+pub(crate) fn head_conditioning_bytes_for(definition: &ModelDefinition) -> usize {
+    let decoder = &definition.decoder;
+    if let Some(draft) = &definition.draft {
+        if matches!(
+            draft.fusion,
+            magnitude_family_contracts::DraftFusion::SoftmaxMix { .. }
+        ) {
+            return draft.taps.len()
+                * decoder.hidden as usize
+                * decoder.activation_dtype.bytes();
+        }
+    }
+    definition.head.as_ref().map_or(
+        decoder.hidden as usize * decoder.activation_dtype.bytes(),
+        |head| {
+            head.conditioning_width(decoder) as usize
+                * if head.residual_conditioning() {
+                    4
+                } else {
+                    decoder.activation_dtype.bytes()
+                }
+        },
+    )
+}
 
 impl<F: ProgramFamily> ExecutorDomain<F> {
     /// Bytes of one head conditioning row: the target's normalized output
     /// feature in the activation representation.
     pub(super) fn head_conditioning_bytes(&self) -> usize {
-        let decoder = &self.definition.decoder;
-        self.definition.head.as_ref().map_or(
-            decoder.hidden as usize * decoder.activation_dtype.bytes(),
-            |head| head.conditioning_width(decoder) as usize * if head.residual_conditioning() { 4 } else { decoder.activation_dtype.bytes() },
-        )
+        head_conditioning_bytes_for(&self.definition)
     }
 
     /// Submit one batch of head transactions. Each commits its entry rows to
@@ -30,6 +103,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         graph_output: NativeGraphOutputLease,
         reservation: HeadReservation,
     ) -> Result<HeadFlight<F>, SubmitFailure> {
+        let entered_submit = Instant::now();
         let advances = match reservation {
             HeadReservation::Advances(advances) => advances,
             HeadReservation::TargetReads(states) => {
@@ -39,6 +113,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     graph_workspace,
                     graph_output,
                     states,
+                    entered_submit,
                 );
             }
         };
@@ -49,106 +124,81 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             ));
         }
         // Reservation checked the group and moved its states into the
-        // advances: a mismatch now is a broken domain invariant.
-        let broken = |detail: String| SubmitFailure::Failed(DomainError::invariant(detail));
-        let store = self
-            .head_store
-            .clone()
-            .ok_or_else(|| broken("head advances without a head store".into()))?;
-        if operations.len() != advances.len() {
-            return Err(broken(
-                "head reservation advance count differs from operations".into(),
-            ));
-        }
+        // advances: a mismatch now is a broken domain invariant, which would
+        // drop those states.
+        let store = self.head_store.clone().expect("invariant violated: head advances without a head store");
+        assert_eq!(
+            operations.len(),
+            advances.len(),
+            "invariant violated: a head reservation's advances differ from its operations"
+        );
         let advances = advances
             .into_iter()
             .map(TentativeAdvance::Accepted)
             .collect::<Vec<_>>();
         let mut seen = BTreeSet::new();
         let mut steps = 0usize;
+        let mut heads = Vec::with_capacity(operations.len());
         for (operation, advance) in operations.iter().zip(&advances) {
-            operation
-                .validate()
-                .map_err(|error| broken(error.to_string()))?;
-            let Operation::Head {
-                request,
-                position,
-                proposals,
-                ..
-            } = operation
-            else {
-                return Err(broken("head group contains another operation kind".into()));
+            if let Err(error) = operation.validate() {
+                panic!("invariant violated: a reserved head operation is invalid: {error}");
+            }
+            let Some(head) = HeadOp::from_operation(operation) else {
+                panic!("invariant violated: a reserved head group holds another operation kind");
             };
-            if !seen.insert(*request) {
-                return Err(broken("head request is repeated".into()));
-            }
-            if advance.position() != *position || advance.rows() != operation.row_count() {
-                return Err(broken(
-                    "head position or rows differ from accepted state".into(),
-                ));
-            }
-            steps = steps.max(proposals.len());
+            assert!(
+                seen.insert(head.request),
+                "invariant violated: a reserved head group repeats a request"
+            );
+            assert!(
+                advance.position() == head.position && advance.rows() == head.raw.row_count(),
+                "invariant violated: a reserved head operation's position or rows differ from its accepted state"
+            );
+            steps = steps.max(head.proposals.len());
+            heads.push(head);
         }
         if std::env::var_os("MAGNITUDE_TRACE_DRAFT").is_some() {
-            for operation in operations {
-                if let Operation::Head {
-                    request,
-                    tokens,
-                    position,
-                    proposals,
-                    ..
-                } = operation
-                {
-                    eprintln!(
-                        "draft transaction request={request:?} position={position} proposals={} entry={:?}",
-                        proposals.len(),
-                        tokens.iter().map(|token| token.0).collect::<Vec<_>>()
-                    );
-                }
+            for head in &heads {
+                eprintln!(
+                    "draft transaction request={:?} position={} proposals={} entry={:?}",
+                    head.request,
+                    head.position,
+                    head.proposals.len(),
+                    head.tokens.iter().map(|token| token.0).collect::<Vec<_>>()
+                );
             }
         }
-        let metadata = operations
+        let metadata = heads
             .iter()
-            .map(|operation| match operation {
-                Operation::Head {
-                    request,
-                    tokens,
-                    proposals,
-                    ..
-                } => (*request, tokens.len(), proposals.len()),
-                _ => unreachable!("validated head group"),
-            })
+            .map(|head| (head.request, head.tokens.len(), head.proposals.len()))
             .collect::<Vec<_>>();
-        let form = match &operations[0] {
-            Operation::Head { form, .. } => *form,
-            _ => unreachable!("validated head group"),
-        };
-        let shape = operations[0].draft_shape();
-        if operations.iter().any(|operation| {
-            !matches!(operation, Operation::Head { form: other, .. } if *other == form)
-                || operation.draft_shape() != shape
-        }) {
+        let form = heads[0].form;
+        let shape = heads[0].raw.draft_shape();
+        if heads
+            .iter()
+            .any(|head| head.form != form || head.raw.draft_shape() != shape)
+        {
             self.restore_head_advances(&metadata, advances);
             return Err(SubmitFailure::Refused(
                 "head group mixes draft forms or draft shapes".into(),
                 bindings,
             ));
         }
-        let vocabulary = self.definition.decoder.vocabulary as usize;
-        let class_limits = self.head_class_limits().map_err(SubmitFailure::Failed)?;
+        let vocabulary = self.definition.decoder.active_vocabulary() as usize;
+        let class_limits = self.head_class_limits();
         let batch = match form {
-            DraftForm::Chained => operations
+            DraftForm::Chained => heads
                 .iter()
                 .zip(&advances)
-                .map(|(operation, advance)| match operation {
-                    Operation::Head {
-                        request,
-                        tokens,
-                        position,
-                        proposals,
-                        ..
-                    } => self.head_slot(*request, tokens, *position, proposals, advance, steps),
-                    _ => unreachable!("validated head group"),
+                .map(|(head, advance)| {
+                    self.head_slot(
+                        head.request,
+                        head.tokens,
+                        head.position,
+                        head.proposals,
+                        advance,
+                        steps,
+                    )
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .and_then(|slots| {
@@ -159,10 +209,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     )
                     .map_err(|error| error.to_string())
                 }),
-            DraftForm::Block => operations
+            DraftForm::Block => heads
                 .iter()
                 .zip(&advances)
-                .map(|(operation, advance)| self.draft_slot(operation, advance, steps))
+                .map(|(head, advance)| self.draft_slot(head.raw, advance, steps))
                 .collect::<Result<Vec<_>, _>>()
                 .and_then(|slots| {
                     crate::batching::ValidatedHeadBatch::from_block_slots(
@@ -180,28 +230,56 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 return Err(SubmitFailure::Refused(error.into(), bindings));
             }
         };
-        let conditioning = HeadConditioning::Rows(
-            operations
-                .iter()
-                .map(|operation| match operation {
-                    Operation::Head { conditioning, .. } => conditioning.clone(),
-                    _ => unreachable!("validated head group"),
-                })
-                .collect(),
-        );
+        let conditioning = if heads.len() == 1 {
+            match heads[0].conditioning {
+                crate::HeadFeatures::Host(rows) => HeadConditioning::Rows(vec![rows.clone()]),
+                crate::HeadFeatures::Device { features, rows } => {
+                    if let Some(current) =
+                        features.allocation().graph_conditioning(batch.class().rows())
+                    {
+                        HeadConditioning::Features {
+                            current,
+                            previous: None,
+                        }
+                    } else {
+                        match self.read_head_device_features(features, *rows) {
+                            Ok(host_rows) => HeadConditioning::Rows(vec![host_rows]),
+                            Err(error) => {
+                                self.restore_head_advances(&metadata, advances);
+                                return Err(SubmitFailure::Refused(error.into(), bindings));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut host_rows = Vec::with_capacity(heads.len());
+            for head in &heads {
+                match head.conditioning {
+                    crate::HeadFeatures::Host(rows) => host_rows.push(rows.clone()),
+                    crate::HeadFeatures::Device { features, rows } => {
+                        match self.read_head_device_features(features, *rows) {
+                            Ok(rows) => host_rows.push(rows),
+                            Err(error) => {
+                                self.restore_head_advances(&metadata, advances);
+                                return Err(SubmitFailure::Refused(error.into(), bindings));
+                            }
+                        }
+                    }
+                }
+            }
+            HeadConditioning::Rows(host_rows)
+        };
         // A block drafter's first draft anchors at `draft_from` and its
         // windowed layers read history only from `draft_from + 1 - window`:
         // priming rows before that every window drops unread.
         let windowed = !(form == DraftForm::Block && steps == 0)
             || skippable_window(&store).is_none_or(|window| {
-                operations.iter().any(|operation| match operation {
-                    Operation::Head {
-                        phase: crate::HeadPhase::Priming { draft_from },
-                        tokens,
-                        position,
-                        ..
-                    } => position + tokens.len() + window > *draft_from,
-                    _ => true,
+                heads.iter().any(|head| match head.phase {
+                    crate::HeadPhase::Priming { draft_from } => {
+                        head.position + head.tokens.len() + window > draft_from
+                    }
+                    crate::HeadPhase::Generation => true,
                 })
             });
         let inputs = HeadLaunchInputs::new(
@@ -212,68 +290,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             graph_workspace,
             graph_output,
         );
-        let launch = match ValidatedHeadLaunch::new(
-            inputs,
-            &store,
-            self.domain.id(),
-            self.head_conditioning_bytes(),
-        ) {
-            Ok(launch) => launch,
-            Err((inputs, error)) => {
-                let (_, advances, _, _, _) = inputs.into_parts();
-                self.restore_head_advances(&metadata, advances);
-                return Err(SubmitFailure::Failed(DomainError::Invariant(error)));
-            }
-        };
         // A single proposing flight supplies kernel attribution without
         // making every served step pay launch-detail tracing overhead.
         let trace_position = std::env::var("MAGNITUDE_TRACE_HEAD_MIN_POSITION")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
-        let launch_trace = if steps > 0
+        let trace_launches = steps > 0
             && std::env::var_os("MAGNITUDE_TRACE_HEAD_LAUNCHES").is_some()
-            && operations.iter().any(|operation| {
-                matches!(operation, Operation::Head { position, .. } if *position >= trace_position)
-            })
-            && !HEAD_LAUNCH_TRACED.swap(true, Ordering::Relaxed)
-        {
-            match self
-                .domain
-                .device()
-                .trace_submissions(seismic::TraceDetail::Launches)
-            {
-                Ok(trace) => Some(trace),
-                Err(error) => {
-                    HEAD_LAUNCH_TRACED.store(false, Ordering::Relaxed);
-                    eprintln!("head launch attribution unavailable: {error}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let started = Instant::now();
-        let epoch = self.launch_epoch();
-        let submission = match self.family.submit_head(launch) {
-            Ok(submission) => submission,
-            Err((error, launch)) => {
-                let (core, _, _) = launch.into_submission_parts();
-                let (_, advances, _) = core.into_parts();
-                self.restore_head_advances(&metadata, advances);
-                return Err(SubmitFailure::Failed(error.into()));
-            }
-        };
-        let requests = metadata.iter().map(|(request, ..)| *request).collect::<Vec<_>>();
-        Ok(HeadFlight {
-            started: self.service_start(&requests, started),
-            epoch,
-            requests: metadata,
-            steps,
-            submission,
-            launch_trace,
-            bindings,
-        })
+            && heads.iter().any(|head| head.position >= trace_position);
+        self.launch_head(inputs, &store, metadata, steps, trace_launches, bindings, entered_submit)
     }
 
     /// Submit one batch of transactions of a head that keeps no history.
@@ -289,24 +315,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         graph_workspace: NativeGraphWorkspaceLease,
         graph_output: NativeGraphOutputLease,
         states: Vec<SequenceState>,
+        entered_submit: Instant,
     ) -> Result<HeadFlight<F>, SubmitFailure> {
         let launch = self.target_reading_launch(operations, &states);
-        let (batch, history, metadata, steps) = match launch {
+        let (batch, history, conditioning, metadata, steps) = match launch {
             Ok(launch) => launch,
             Err(error) => {
                 self.restore_target_reads(operations, states);
                 return Err(SubmitFailure::Refused(error.into(), bindings));
             }
         };
-        let conditioning = HeadConditioning::Rows(
-            operations
-                .iter()
-                .filter_map(|operation| match operation {
-                    Operation::Head { conditioning, .. } => Some(conditioning.clone()),
-                    _ => None,
-                })
-                .collect(),
-        );
         let inputs = HeadLaunchInputs::reading_target(
             batch,
             crate::TargetReads { states, history },
@@ -314,19 +332,69 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             graph_workspace,
             graph_output,
         );
+        let store = self.target_store.clone();
+        self.launch_head(inputs, &store, metadata, steps, false, bindings, entered_submit)
+    }
+
+    /// Validate and submit a prepared head launch, returning its held state to
+    /// the domain if validation or submission fails.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_head(
+        &mut self,
+        inputs: HeadLaunchInputs,
+        store: &Rc<StateStore>,
+        metadata: Vec<(RequestId, usize, usize)>,
+        steps: usize,
+        trace_launches: bool,
+        bindings: StateBindings,
+        entered_submit: Instant,
+    ) -> Result<HeadFlight<F>, SubmitFailure> {
         let launch = match ValidatedHeadLaunch::new(
             inputs,
-            &self.target_store,
+            store,
             self.domain.id(),
             self.head_conditioning_bytes(),
         ) {
             Ok(launch) => launch,
             Err((inputs, error)) => {
-                if let Some(reads) = inputs.into_target_reads() {
-                    self.restore_target_reads(operations, reads.states);
-                }
+                self.restore_head_state(&metadata, inputs.into_state());
                 return Err(SubmitFailure::Failed(DomainError::Invariant(error)));
             }
+        };
+        let launch_trace = if trace_launches && !HEAD_LAUNCH_TRACED.swap(true, Ordering::Relaxed) {
+            match self
+                .domain
+                .device()
+                .trace_submissions(seismic::TraceDetail::Launches)
+            {
+                Ok(trace) => Some(trace),
+                Err(error) => {
+                    HEAD_LAUNCH_TRACED.store(false, Ordering::Relaxed);
+                    eprintln!("head launch attribution unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let anchors: Vec<(RequestId, crate::operation::TokenId)> = if steps > 0 {
+            let upload = launch.batch().upload();
+            let actual = upload.actual_rows;
+            let mut per_slot = vec![None; metadata.len()];
+            for row in 0..actual {
+                if let (Ok(slot), Ok(tok)) = (usize::try_from(upload.row_slots[row]), u32::try_from(upload.tokens[row])) {
+                    if slot < per_slot.len() {
+                        per_slot[slot] = Some(crate::operation::TokenId(tok));
+                    }
+                }
+            }
+            metadata
+                .iter()
+                .zip(per_slot)
+                .filter_map(|(&(request, ..), tok)| tok.map(|tok| (request, tok)))
+                .collect()
+        } else {
+            Vec::new()
         };
         let started = Instant::now();
         let epoch = self.launch_epoch();
@@ -334,34 +402,60 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             Ok(submission) => submission,
             Err((error, launch)) => {
                 let (core, _, _) = launch.into_submission_parts();
-                if let Some(reads) = core.into_target_reads() {
-                    self.restore_target_reads(operations, reads.states);
-                }
-                return Err(SubmitFailure::Failed(error.into()));
+                self.restore_head_state(&metadata, core.into_state());
+                return Err(match error {
+                    crate::SubmitError::Capacity(capacity) => {
+                        SubmitFailure::Refused(DomainError::Capacity(capacity), bindings)
+                    }
+                    other => SubmitFailure::Failed(other.into()),
+                });
             }
         };
+        let after_family_submit = Instant::now();
+        if !anchors.is_empty() {
+            if let Some(bank) = self.family.expert_bank() {
+                for (request, anchor) in anchors {
+                    bank.draft_tokens(request, &[anchor]);
+                }
+            }
+        }
         let requests = metadata.iter().map(|(request, ..)| *request).collect::<Vec<_>>();
         Ok(HeadFlight {
             started: self.service_start(&requests, started),
+            phases: (entered_submit, started, after_family_submit),
             epoch,
             requests: metadata,
             steps,
             submission,
-            launch_trace: None,
+            launch_trace,
             bindings,
         })
+    }
+
+    /// Return the state held by a head launch that did not run: accepted head
+    /// advances return to the head store; accepted target states return to the
+    /// target store.
+    fn restore_head_state(&mut self, metadata: &[(RequestId, usize, usize)], state: HeadState) {
+        match state {
+            HeadState::Owned { advances, .. } => self.restore_head_advances(metadata, advances),
+            HeadState::TargetReads { reads, .. } => {
+                for ((request, _, _), state) in metadata.iter().zip(reads.states) {
+                    self.put_target_state(*request, state);
+                }
+            }
+        }
     }
 
     /// Return the accepted target states a head reading them held.
     fn restore_target_reads(&mut self, operations: &[Operation], states: Vec<SequenceState>) {
         for (operation, state) in operations.iter().zip(states) {
-            self.target.insert(operation.request(), state);
+            self.put_target_state(operation.request(), state);
         }
     }
 
     /// The batch of a head reading target history, the target history each
-    /// of its blocks binds, and per slot its request, entry rows and
-    /// proposals with the batch's steps.
+    /// of its blocks binds, its per-slot conditioning, and per slot its
+    /// request, entry rows and proposals with the batch's steps.
     #[allow(clippy::type_complexity)]
     fn target_reading_launch(
         &self,
@@ -371,6 +465,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         (
             crate::batching::ValidatedHeadBatch,
             Vec<crate::TargetHistoryRead>,
+            Vec<FeatureRows>,
             Vec<(RequestId, usize, usize)>,
             usize,
         ),
@@ -381,46 +476,42 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         let mut seen = BTreeSet::new();
         let mut steps = 0usize;
+        let mut heads = Vec::with_capacity(operations.len());
         let mut metadata = Vec::with_capacity(operations.len());
         for (operation, state) in operations.iter().zip(states) {
             operation.validate().map_err(|error| error.to_string())?;
-            let Operation::Head {
-                request,
-                tokens,
-                position,
-                proposals,
-                form: DraftForm::Chained,
-                ..
-            } = operation
+            let Some(head) = HeadOp::from_operation(operation)
+                .filter(|head| head.form == DraftForm::Chained)
             else {
                 return Err("a head reading target history runs chained head operations".into());
             };
-            if !seen.insert(*request) {
+            if !seen.insert(head.request) {
                 return Err("head request is repeated".into());
             }
-            if tokens.len() != 1 || proposals.is_empty() || state.position() != *position {
+            if head.tokens.len() != 1
+                || head.proposals.is_empty()
+                || state.position() != head.position
+            {
                 return Err(
                     "a head reading target history drafts from one anchor row at the accepted \
                      target position"
                         .into(),
                 );
             }
-            steps = steps.max(proposals.len());
-            metadata.push((*request, tokens.len(), proposals.len()));
+            steps = steps.max(head.proposals.len());
+            metadata.push((head.request, head.tokens.len(), head.proposals.len()));
+            heads.push(head);
         }
-        let slots = operations
+        let slots = heads
             .iter()
             .zip(states)
             .enumerate()
-            .map(|(slot, (operation, state))| {
-                self.target_reading_slot(operation, state, steps, slot)
-            })
+            .map(|(slot, (head, state))| self.target_reading_slot(head, state, steps, slot))
             .collect::<Result<Vec<_>, _>>()?;
         let batch = crate::batching::ValidatedHeadBatch::from_slots(
             &slots,
-            self.definition.decoder.vocabulary as usize,
-            self.head_class_limits()
-                .map_err(|error| error.to_string())?,
+            self.definition.decoder.active_vocabulary() as usize,
+            self.head_class_limits(),
         )
         .map_err(|error| error.to_string())?;
         let head = self
@@ -455,7 +546,35 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        Ok((batch, history, metadata, steps))
+        let conditioning = heads
+            .iter()
+            .map(|head| match head.conditioning {
+                crate::HeadFeatures::Host(rows) => Ok(rows.clone()),
+                crate::HeadFeatures::Device { features, rows } => {
+                    self.read_head_device_features(features, *rows)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((batch, history, conditioning, metadata, steps))
+    }
+
+    /// Fallback host read for `HeadFeatures::Device` when a launch cannot bind
+    /// `HeadConditioning::Features` directly (multi-slot batch, target-reading
+    /// head, or logical contract-test lease).
+    fn read_head_device_features(
+        &self,
+        features: &FeatureRef,
+        rows: usize,
+    ) -> Result<FeatureRows, String> {
+        match features.read_rows_to_host(rows) {
+            Ok(rows) => Ok(rows),
+            Err(crate::ResourceError::LogicalLease) => {
+                let row_bytes = self.head_conditioning_bytes();
+                FeatureRows::new(vec![0u8; rows * row_bytes].into(), rows)
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// One transaction of a head reading target history, padded to `steps`
@@ -466,26 +585,16 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// selections are discarded.
     fn target_reading_slot(
         &self,
-        operation: &Operation,
+        head: &HeadOp<'_>,
         state: &SequenceState,
         steps: usize,
         slot: usize,
     ) -> Result<crate::batching::HeadSlot, String> {
-        let Operation::Head {
-            request,
-            tokens,
-            position,
-            proposals,
-            ..
-        } = operation
-        else {
-            return Err("non-head operation".into());
-        };
         let i32_of = |value: usize, what: &str| {
             i32::try_from(value).map_err(|_| format!("head {what} exceeds i32"))
         };
         let coordinates = *self
-            .input_coordinates(*request, *position, 1)?
+            .input_coordinates(head.request, head.position, 1)?
             .first()
             .ok_or("prepared input has no coordinate at the anchor")?;
         let histories = self
@@ -495,7 +604,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 let from = self
                     .target_store
                     .history_domain_kind(domain)
-                    .visible_from(*position);
+                    .visible_from(head.position);
                 let visible = state
                     .visible_ranges(domain, from)
                     .into_iter()
@@ -526,11 +635,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             demand: crate::batching::Demand::NONE,
             select: None,
         };
-        let anchor = tokens.first().ok_or("a head transaction has no anchor")?;
-        let last = proposals.last();
+        let anchor = head.tokens.first().ok_or("a head transaction has no anchor")?;
+        let last = head.proposals.last();
         let selections = (0..steps)
             .map(|step| {
-                let spec = proposals
+                let spec = head
+                    .proposals
                     .get(step)
                     .or(last)
                     .ok_or("a head reading target history has no selection")?;
@@ -549,6 +659,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 previous_tape: 0,
                 following_bank: i32::try_from(slot + 1).map_err(|_| "head slot exceeds i32")?,
                 stop: 1,
+                front: 0,
             },
             chain: (1..steps).map(|_| row(0)).collect(),
             proposals: selections,
@@ -564,9 +675,53 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     ) {
         for ((request, _, _), advance) in metadata.iter().zip(advances) {
             if let TentativeAdvance::Accepted(advance) = advance {
-                self.head.insert(*request, advance.abort());
+                self.put_head_state(*request, advance.abort());
             }
         }
+    }
+
+    /// A front launch's batch: its slots in the target step's slot order,
+    /// so its entry rows are the step's rows, each slot's rows those of its
+    /// advance. `continuing` names, per token row of the step queued behind,
+    /// the slot it continues and its depth there. The launch runs behind a
+    /// step already on the device, so every error is fatal.
+    pub(super) fn front_head_batch(
+        &self,
+        slots: &[FrontHeadSlot<'_>],
+        continuing: &[Option<FrontContinuation>],
+    ) -> Result<ValidatedHeadBatch, DomainError> {
+        let slots = slots
+            .iter()
+            .map(|slot| {
+                let rows = slot.advance.rows();
+                let front = rows
+                    .checked_sub(1)
+                    .ok_or("a front head advance has no committed row")?;
+                // The device feeds the entry tokens: the step's selections.
+                let entry = self
+                    .head_slot(
+                        slot.request,
+                        &vec![TokenId(0); rows],
+                        slot.advance.position(),
+                        &[],
+                        slot.advance,
+                        0,
+                    )?
+                    .entry;
+                Ok(FrontSlot {
+                    entry: Slot { front, ..entry },
+                    selects: slot.selects.iter().map(super::target::select_row).collect(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(DomainError::invariant)?;
+        ValidatedHeadBatch::from_front_slots(
+            &slots,
+            continuing,
+            self.definition.decoder.active_vocabulary() as usize,
+            self.head_class_limits(),
+        )
+        .map_err(|error| DomainError::invariant(error.to_string()))
     }
 
     /// The head rows of one transaction padded to `steps` selections: entry
@@ -583,106 +738,109 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         advance: &TentativeAdvance,
         steps: usize,
     ) -> Result<HeadSlot, String> {
-        let binding = advance.bindings();
-        let i32_of = |value: usize, what: &str| {
-            i32::try_from(value).map_err(|_| format!("head {what} exceeds i32"))
-        };
-        // The draft head's store has one Token domain.
-        let domain = self
+        let store = self
             .head_store
             .as_ref()
-            .ok_or("a head operation without a head store")?
-            .sole_history_domain()
-            .map_err(|error| error.to_string())?;
-        let history = advance
-            .history_ranges(domain)
-            .into_iter()
-            .map(|(start, count)| {
-                Ok([
-                    i32_of(start, "history start")?,
-                    i32_of(
-                        start
-                            .checked_add(count)
-                            .ok_or("head history end overflow")?,
-                        "history end",
-                    )?,
-                ])
-            })
-            .collect::<Result<Vec<[i32; 2]>, String>>()?;
-        let destination = |row: usize| -> Result<i32, String> {
-            binding.destinations[domain.0]
-                .get(row)
-                .map_or(Ok(-1), |value| i32_of(*value, "destination"))
-        };
-        // A head row at head position p pairs the token after target row p
-        // with that row's feature, so it takes target row p's coordinates.
+            .ok_or("a head operation without a head store")?;
         let chained = steps.saturating_sub(1);
         let coordinates = self.input_coordinates(request, position, tokens.len() + chained)?;
-        let row = |index: usize, token: i32, visible: Vec<[i32; 2]>| -> Result<Row, String> {
-            Ok(Row {
-                token,
-                coordinates: *coordinates
-                    .get(index)
-                    .ok_or("prepared input coordinate count differs from head rows")?,
-                histories: vec![RowHistory {
-                    visible,
-                    fresh_start: 0,
-                    bidirectional_end: None,
-                    destination: destination(index)?,
-                }],
-                demand: crate::batching::Demand::NONE,
-                select: None,
-            })
-        };
-        let entry = tokens
-            .iter()
-            .enumerate()
-            .map(|(index, token)| {
-                row(
-                    index,
-                    i32::try_from(token.0).map_err(|_| "head token exceeds i32")?,
-                    history.clone(),
-                )
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        // Chained row j sees the history, the entry rows, and the chained
-        // rows before it; the entry rows were appended by the entry pass.
-        let mut visible = history.clone();
-        for index in 0..tokens.len() {
-            let appended = destination(index)?;
-            visible.push([appended, appended + 1]);
-        }
-        let mut chain = Vec::with_capacity(chained);
-        for step in 1..steps {
-            let index = tokens.len() + step - 1;
-            chain.push(row(index, 0, coalesce(&visible))?);
-            let appended = destination(index)?;
-            if appended >= 0 {
-                visible.push([appended, appended + 1]);
+        build_head_slot(store, tokens, proposals, advance, steps, &coordinates)
+    }
+}
+
+/// Build one chained-MTP [`HeadSlot`] for `tokens` + `steps` chained proposals
+/// over `store` and `advance`. Shared by single-device [`ExecutorDomain`] and
+/// rank-0 [`crate::mesh::ShardedDrafterRuntime`].
+pub(crate) fn build_head_slot(
+    store: &StateStore,
+    tokens: &[TokenId],
+    proposals: &[SelectSpec],
+    advance: &TentativeAdvance,
+    steps: usize,
+    coordinates: &[[i32; 4]],
+) -> Result<HeadSlot, String> {
+    let binding = advance.bindings();
+    let i32_of = |value: usize, what: &str| {
+        i32::try_from(value).map_err(|_| format!("head {what} exceeds i32"))
+    };
+    // The entry rows are one launch; each chained row is a launch of its
+    // own, reading every earlier row of the advance as stored history.
+    let appends = super::target::SlotAppends::every_domain(store, advance);
+    let reads = vec![false; store.history_reads().len()];
+    let written = advance.rows();
+    let last_written = written
+        .checked_sub(1)
+        .expect("a head advance carries its entry rows");
+    let row = |index: usize, token: i32, pass_start: usize| -> Result<Row, String> {
+        // A chained row past the request's own proposals appends nowhere
+        // and its selection is discarded: it reads as the last written
+        // row does, appending nothing.
+        let unwritten = index >= written;
+        let at = index.min(last_written);
+        let mut histories = super::target::row_histories(
+            store,
+            advance,
+            &appends,
+            at,
+            pass_start.min(at),
+            None,
+            &reads,
+        )?;
+        for history in &mut histories {
+            // Adjacent spans read as one, as the accepted rows' are.
+            history.visible = crate::batching::coalesce_spans(&history.visible);
+            if unwritten {
+                history.destination = -1;
             }
         }
-        let last = proposals.last();
-        let selections = (0..steps)
-            .map(|step| {
-                let spec = proposals
-                    .get(step)
-                    .or(last)
-                    .ok_or("a causal head in a drafting batch has no selection")?;
-                Ok(super::target::select_row(spec))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(HeadSlot {
-            entry: Slot {
-                rows: entry,
-                bank: i32_of(binding.previous_bank, "bank")?,
-                previous_tape: i32_of(binding.previous_tape, "tape rows")?,
-                following_bank: i32_of(binding.following_bank, "successor bank")?,
-                stop: i32_of(binding.stop, "committed rows")?,
-            },
-            chain,
-            proposals: selections,
+        Ok(Row {
+            token,
+            coordinates: *coordinates
+                .get(index)
+                .ok_or("prepared input coordinate count differs from head rows")?,
+            histories,
+            demand: crate::batching::Demand::NONE,
+            select: None,
         })
-    }
+    };
+    let entry = tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            row(index, i32::try_from(token.0).map_err(|_| "head token exceeds i32")?, 0)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let chain = (1..steps)
+        .map(|step| {
+            let index = tokens.len() + step - 1;
+            row(index, 0, index)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let last = proposals.last();
+    let selections = (0..steps)
+        .map(|step| {
+            let spec = proposals
+                .get(step)
+                .or(last)
+                .ok_or("a causal head in a drafting batch has no selection")?;
+            Ok(super::target::select_row(spec))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(HeadSlot {
+        entry: Slot {
+            rows: entry,
+            bank: i32_of(binding.previous_bank, "bank")?,
+            previous_tape: i32_of(binding.previous_tape, "tape rows")?,
+            following_bank: i32_of(binding.following_bank, "successor bank")?,
+            stop: i32_of(binding.stop, "committed rows")?,
+            front: 0,
+        },
+        chain,
+        proposals: selections,
+    })
+}
+
+impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// Complete a head batch: read every drafted selection once, then hold
     /// each transaction for its owner's reconciliation. Returns the bindings
@@ -697,11 +855,27 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             steps,
             submission,
             started,
+            phases: (entered_submit, before_family_submit, after_family_submit),
             epoch,
             launch_trace,
             bindings,
         } = flight;
         let completed = submission.finish().map_err(DomainError::Device)?;
+        let finished_wait = Instant::now();
+        let timed = self.timed(epoch);
+        let head_requests: Vec<RequestId> = requests.iter().map(|(request, ..)| *request).collect();
+        if matches!(timed, Timed::Untimed) {
+            // A head launch that recorded graphs or spanned a bank resize is
+            // not steady-state drafting latency: drop the open verify turn so
+            // cold graph-recording time never poisons `VerifyTurns::overhead`.
+            self.verify_turns.interrupt();
+        } else {
+            self.verify_turns.head_finished(
+                &head_requests,
+                steps,
+                finished_wait.saturating_duration_since(entered_submit),
+            );
+        }
         if let Some(trace) = &launch_trace {
             let submissions = trace
                 .collect()
@@ -739,9 +913,14 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             }
         }
         if std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some() {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
             eprintln!(
-                "flight head duration_ms={:.3} requests={:?}",
-                started.elapsed().as_secs_f64() * 1000.0,
+                "flight head duration_ms={:.3} pre_submit_ms={:.3} prep_ms={:.3} queue_ms={:.3} wait_ms={:.3} requests={:?}",
+                ms(finished_wait.saturating_duration_since(started)),
+                ms(entered_submit.saturating_duration_since(started)),
+                ms(before_family_submit.saturating_duration_since(entered_submit)),
+                ms(after_family_submit.saturating_duration_since(before_family_submit)),
+                ms(finished_wait.saturating_duration_since(after_family_submit)),
                 requests
             );
         }
@@ -750,15 +929,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // later rounds find them there.
         output.complete_landed_reads().map_err(DomainError::Submit)?;
         let HeadOutput {
-            selections,
+            selected,
             landed_reads: _,
+            expert_steps: _,
         } = output;
+        let selections = match selected {
+            HeadSelected::Causal => None,
+            HeadSelected::Proposals(selections) => Some(selections),
+            HeadSelected::Chain(_) => {
+                return Err(DomainError::invariant("a front head launch finished as a transaction"));
+            }
+        };
         let slots = core.batch().actual_slots();
-        if slots != requests.len() {
-            return Err(DomainError::invariant(
-                "head slot count differs from request count",
-            ));
-        }
+        assert_eq!(slots, requests.len(), "invariant violated: a head flight's slots differ from its requests");
         let read = |tensor: &crate::GraphOutputTensor| {
             tensor.tensor().read_to_host().map_err(|error| {
                 DomainError::Device(crate::DeviceError::Transfer(error.to_string()))
@@ -777,12 +960,11 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                             .chunks_exact(4)
                             .map(|word| f32::from_le_bytes(word.try_into().expect("four bytes")))
                             .collect::<Vec<_>>();
-                        if !bytes.len().is_multiple_of(4) || confidence.len() != selected.len() {
-                            return Err(DomainError::invariant(
-                                "head confidences differ from its selections",
-                            ));
-                        }
-                        Ok(confidence)
+                        assert!(
+                            bytes.len().is_multiple_of(4) && confidence.len() == selected.len(),
+                            "invariant violated: a head flight's confidences differ from its selections"
+                        );
+                        Ok::<_, DomainError>(confidence)
                     })
                     .transpose()?;
                 (selected, confidence)
@@ -790,21 +972,17 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             None => (Vec::new(), None),
         };
         let slot_class = selected.len().checked_div(steps).unwrap_or(0);
-        if steps != 0 && (slot_class < slots || selected.len() != steps * slot_class) {
-            return Err(DomainError::invariant(
-                "head selections differ from the batch's steps and slots",
-            ));
-        }
+        assert!(
+            steps == 0 || (slot_class >= slots && selected.len() == steps * slot_class),
+            "invariant violated: a head flight's selections differ from its steps and slots"
+        );
         let passes = core.batch().passes();
         if std::env::var_os("MAGNITUDE_TRACE_DRAFT").is_some() {
             for (slot, (request, _, proposals)) in requests.iter().enumerate() {
                 eprintln!(
                     "draft proposals request={request:?} {:?}",
                     (0..*proposals)
-                        .map(|step| {
-                            let selected = selected[step * slot_class + slot];
-                            (selected.token.0, selected.status)
-                        })
+                        .map(|step| selected[step * slot_class + slot])
                         .collect::<Vec<_>>()
                 );
             }
@@ -812,35 +990,41 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // A head that keeps no history read its requests' accepted target
         // states: the device is done with them, so they return unchanged and
         // its outcomes own no advance.
-        let advances = if core.target_reads().is_some() {
-            let reads = core
-                .into_target_reads()
-                .ok_or_else(|| DomainError::invariant("a head flight lost its target reads"))?;
-            if reads.states.len() != requests.len() {
-                return Err(DomainError::invariant(
-                    "head target reads differ from request count",
-                ));
-            }
-            for ((request, _, _), state) in requests.iter().zip(reads.states) {
-                if self.target.insert(*request, state).is_some() {
-                    return Err(DomainError::invariant(
-                        "request already has another physical state owner",
-                    ));
+        let advances = match core.into_state() {
+            HeadState::TargetReads { reads, .. } => {
+                assert_eq!(reads.states.len(), requests.len(), "invariant violated: a head flight's target reads differ from its requests");
+                for ((request, _, _), state) in requests.iter().zip(reads.states) {
+                    self.put_target_state(*request, state);
                 }
+                requests.iter().map(|_| None).collect::<Vec<_>>()
             }
-            requests.iter().map(|_| None).collect::<Vec<_>>()
-        } else {
-            let (_, advances, _) = core.into_parts();
-            advances
+            HeadState::Owned { advances, .. } => advances
                 .into_iter()
                 .map(|advance| match advance {
-                    TentativeAdvance::Accepted(advance) => Ok(Some(advance)),
-                    TentativeAdvance::Successor(_) | TentativeAdvance::Chained(_) => Err(
-                        DomainError::invariant("a head transaction follows an in-flight advance"),
-                    ),
+                    TentativeAdvance::Accepted(advance) => Some(advance),
+                    TentativeAdvance::Successor(_) | TentativeAdvance::Chained(_) => {
+                        panic!("invariant violated: a head transaction follows an in-flight advance")
+                    }
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Vec<_>>(),
         };
+        if steps > 0 {
+            if let Some(bank) = self.family.expert_bank() {
+                for (slot, (request, _, proposals)) in requests.iter().enumerate() {
+                    if *proposals > 0 {
+                        let drafted: Vec<crate::operation::TokenId> = (0..*proposals)
+                            .filter_map(|step| match selected[step * slot_class + slot] {
+                                crate::operation::Selected::Token(tok) => Some(tok),
+                                _ => None,
+                            })
+                            .collect();
+                        if !drafted.is_empty() {
+                            bank.draft_tokens(*request, &drafted);
+                        }
+                    }
+                }
+            }
+        }
         let mut pending: Vec<PendingOperationOutcome> = requests
             .into_iter()
             .zip(advances)
@@ -858,33 +1042,31 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                                 .collect()
                         }),
                     },
-                    advance: advance.map(Advance::Step),
-                    primed: None,
+                    payload: PendingPayload::Head { advance },
                     rows: advance_rows(passes, rows, proposals),
                     committed_rows: rows,
                     kind: WorkKind::Decode,
                     physical_duration: Duration::ZERO,
                     timed: Timed::Untimed,
-                    image: None,
                 },
             )
             .collect();
         // Include the existing selection read and host materialization in
         // completed service; request timing must not omit width-dependent work.
         let duration = started.elapsed();
-        let timed = self.timed(epoch);
         for item in &mut pending {
             item.physical_duration = duration;
             item.timed = timed;
         }
         // A request whose drafter proposed verifies its round next: no
         // decode queues behind that launch (`queue::continuations`).
-        self.proposed.extend(
-            pending
-                .iter()
-                .filter(|item| matches!(&item.outcome, Outcome::Head { proposals, .. } if !proposals.is_empty()))
-                .map(|item| item.request),
-        );
+        for item in &pending {
+            if matches!(&item.outcome, Outcome::Head { proposals, .. } if !proposals.is_empty()) {
+                self.resident_mut(item.request)
+                    .expect("invariant violated: a head outcome's request is not resident")
+                    .verifying = true;
+            }
+        }
         self.begin_host_turn(pending.iter().map(|item| item.request));
         Ok((pending, bindings))
     }
@@ -894,7 +1076,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 /// windowed layers: a window narrower than the store's widest history,
 /// which keeps reading the rows the narrower windows drop (with every
 /// domain equally wide, skipping leaves nothing to inject).
-pub(super) fn skippable_window(store: &StateStore) -> Option<usize> {
+pub(crate) fn skippable_window(store: &StateStore) -> Option<usize> {
     // A domain's reach: its window, or `None` for a history of every row.
     // An indexer's domains are no attention's.
     let reaches = store
@@ -922,18 +1104,6 @@ pub(super) fn skippable_window(store: &StateStore) -> Option<usize> {
 fn advance_rows(passes: HeadPasses, entry: usize, proposals: usize) -> usize {
     match passes {
         HeadPasses::Chained => entry + proposals.saturating_sub(1),
-        HeadPasses::Block => entry,
+        HeadPasses::Block | HeadPasses::Front => entry,
     }
-}
-
-/// Ascending visible spans with adjacent spans merged.
-fn coalesce(spans: &[[i32; 2]]) -> Vec<[i32; 2]> {
-    let mut merged: Vec<[i32; 2]> = Vec::with_capacity(spans.len());
-    for &span in spans {
-        match merged.last_mut() {
-            Some(previous) if previous[1] == span[0] => previous[1] = span[1],
-            _ => merged.push(span),
-        }
-    }
-    merged
 }

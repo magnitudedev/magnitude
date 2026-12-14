@@ -12,9 +12,7 @@
 //!   inside a job's piece.
 //! - **Jobs** ([`Job`]): work the host submits, cut into pieces any worker
 //!   runs, then ended once by the worker that ran its last piece. A file
-//!   miss's landing into the tier is one (`landing::Converting`). A
-//!   submitter a step waits on works its job's pieces beside the workers
-//!   ([`HostCompute::run`]), so no wake stands before its first piece.
+//!   miss's landing into the tier is one (`landing::Converting`).
 //!
 //! The measurement job sizes the workers ([`Machine::sized`]): among the pools
 //! of whole memory nodes (a thread on each performance core of a node with
@@ -35,60 +33,213 @@
 //! and a worker exits only once every request issued is answered, so none
 //! is left with units no worker runs. A stuck host is caught by the
 //! exchange's watchdog (`exchange::Watchdog`), which reports the site's
-//! state ([`Compute::report`]). A panic in a unit or piece ends serving
-//! ([`Compute::panicked`]).
+//! state ([`Compute::report`]). A panic in a unit or piece ends the
+//! process (`seismic::threads`).
 
 use super::site::{WorkerTurn, Site, SiteLayer};
 use super::source::Records;
-use seismic_io::Want;
+use seismic_io::{Deadline, Want};
 use std::collections::VecDeque;
-use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Host work cut into pieces: each piece runs once, on any worker, in any
 /// order and concurrently with the others; then [`Self::end`] runs once,
 /// on the worker that completed the last piece. A worker takes its next
-/// piece from the most urgent job ([`Self::want`], read as it takes one,
-/// by `Want`'s order), in submission order among the equally urgent: the
-/// read engine's order, so a step's miss converts ahead of a hint's.
+/// piece from the most urgent job ([`Self::priority_key`], read lock-free as
+/// it takes one, matching `Want`'s order), in submission order among the
+/// equally urgent: the read engine's order, so a step's miss converts ahead
+/// of a hint's.
 pub(in crate::experts) trait Job: Send + Sync {
     fn pieces(&self) -> usize;
     fn piece(&self, index: usize);
     fn end(&self);
     fn want(&self) -> Want;
+    fn priority_key(&self) -> u64 {
+        Urgency::key_of(self.want(), false)
+    }
 }
+
+/// Process-wide monotonic epoch for packing `Instant` deadlines into `u64`.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Monotonic counter bumped whenever an `ahead` `Urgency` is hastened to
+/// `due`, so `HostCompute::piece` only scans `ahead` for promoted jobs when
+/// a hasten actually occurred (0 overhead on the common `O(1)` `due` path).
+static HASTEN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+const CLASS_SHIFT: u32 = 62;
+const CLASS_DUE: u64 = 0 << CLASS_SHIFT;
+const CLASS_EXPECTED: u64 = 1 << CLASS_SHIFT;
+const CLASS_UNDATED: u64 = 2 << CLASS_SHIFT;
+const NOT_WAITED_BIT: u64 = 1 << 61;
+const PAYLOAD_MASK: u64 = (1u64 << 61) - 1;
+const EXPECTED_STEP_MAX: u64 = (1u64 << 37) - 1;
+const EXPECTED_VAL_MASK: u64 = (1u64 << 24) - 1;
 
 /// A job's want, which only grows more urgent, and whether a step waits
 /// on it: shared by its submitter, who may hasten it while it waits (a
 /// hint's landing, once a request names its expert), and the job.
-pub(in crate::experts) struct Urgency(Mutex<(Want, bool)>);
+///
+/// Packed lock-free into an [`AtomicU64`] ordered identically to [`Want`]
+/// (smaller key = more urgent):
+/// - bits 63..62: class (`0` = Due, `1` = Expected, `2` = Undated)
+/// - bit 61: `0` when waited, `1` when ahead/unwaited
+/// - bits 60..0: deadline/step + inverted value
+pub(in crate::experts) struct Urgency {
+    key: AtomicU64,
+    /// Monotonic nanos since `epoch()` + 1 when first hastened from non-waited
+    /// to waited; `0` if never hastened.
+    hastened_nanos: AtomicU64,
+}
 
 impl Urgency {
+    /// Pack a `Want` and `waited` flag into its lock-free ordering key.
+    pub(in crate::experts) fn key_of(want: Want, waited: bool) -> u64 {
+        let not_waited = if waited { 0 } else { NOT_WAITED_BIT };
+        match want.deadline() {
+            Deadline::Parked(at) => {
+                let nanos = at.saturating_duration_since(epoch()).as_nanos() as u64;
+                CLASS_DUE | not_waited | ((nanos << 1) & PAYLOAD_MASK)
+            }
+            Deadline::Streamed(at) => {
+                let nanos = at.saturating_duration_since(epoch()).as_nanos() as u64;
+                CLASS_DUE | not_waited | (((nanos << 1) | 1) & PAYLOAD_MASK)
+            }
+            Deadline::Expected(step) => {
+                let step = step.min(EXPECTED_STEP_MAX);
+                let inv_val = (!(want.value().to_bits() >> 40)) & EXPECTED_VAL_MASK;
+                CLASS_EXPECTED | not_waited | (step << 24) | inv_val
+            }
+            Deadline::None => {
+                let inv_val = (!(want.value().to_bits() >> 3)) & PAYLOAD_MASK;
+                CLASS_UNDATED | not_waited | inv_val
+            }
+        }
+    }
+
+    /// Whether a packed priority key is in the `Due` class.
+    #[inline]
+    pub(in crate::experts) fn is_due_key(key: u64) -> bool {
+        (key >> CLASS_SHIFT) == 0
+    }
+
     /// A step's own: due now, waited on.
     pub(in crate::experts) fn waited() -> Arc<Self> {
-        Arc::new(Self(Mutex::new((Want::now(), true))))
+        Arc::new(Self {
+            key: AtomicU64::new(Self::key_of(Want::now(), true)),
+            hastened_nanos: AtomicU64::new(0),
+        })
+    }
+
+    /// A prompt conveyor's bulk landing: streamed priority, not waited on by
+    /// a parked decode step so live decode demand strictly preempts it and
+    /// `LandingAccount` does not bill prefill conversions to `demand`.
+    pub(in crate::experts) fn streamed() -> Arc<Self> {
+        Arc::new(Self {
+            key: AtomicU64::new(Self::key_of(Want::streamed(), false)),
+            hastened_nanos: AtomicU64::new(0),
+        })
     }
 
     /// Ahead of any step's wait, wanted as `want`.
     pub(in crate::experts) fn ahead(want: Want) -> Arc<Self> {
-        Arc::new(Self(Mutex::new((want, false))))
+        Arc::new(Self {
+            key: AtomicU64::new(Self::key_of(want, false)),
+            hastened_nanos: AtomicU64::new(0),
+        })
+    }
+
+    /// Lock-free packed priority key (smaller = more urgent).
+    #[inline]
+    pub(in crate::experts) fn key(&self) -> u64 {
+        self.key.load(Ordering::Acquire)
     }
 
     pub(in crate::experts) fn get(&self) -> Want {
-        self.0.lock().expect("a job's urgency").0
+        let bits = self.key.load(Ordering::Acquire);
+        let payload = bits & PAYLOAD_MASK;
+        match bits & (0b11 << CLASS_SHIFT) {
+            CLASS_DUE => {
+                let nanos = payload >> 1;
+                let at = epoch() + Duration::from_nanos(nanos);
+                let deadline = if (payload & 1) == 0 { Deadline::Parked(at) } else { Deadline::Streamed(at) };
+                Want::new(deadline, 0.)
+            }
+            CLASS_EXPECTED => {
+                let step = payload >> 24;
+                let inv_val = payload & EXPECTED_VAL_MASK;
+                let value = f64::from_bits(((!inv_val) & EXPECTED_VAL_MASK) << 40);
+                Want::expected(step, value)
+            }
+            _ => {
+                let value = f64::from_bits(((!payload) & PAYLOAD_MASK) << 3);
+                Want::undated(value)
+            }
+        }
     }
 
     /// Whether a step waits on it.
+    #[inline]
     pub(in crate::experts) fn is_waited(&self) -> bool {
-        self.0.lock().expect("a job's urgency").1
+        (self.key.load(Ordering::Acquire) & NOT_WAITED_BIT) == 0
     }
 
-    /// A step waits on it from now: due, if not due before.
+    /// Whether a step waits on it, and when it was hastened from an ahead
+    /// landing (if ever) so `LandingAccount` does not bill prior ahead queue
+    /// wait to `demand.queued`.
+    pub(in crate::experts) fn waited_since(&self) -> (bool, Option<Instant>) {
+        let waited = self.is_waited();
+        let nanos = self.hastened_nanos.load(Ordering::Acquire);
+        let hastened_at = (nanos != 0).then(|| epoch() + Duration::from_nanos(nanos - 1));
+        (waited, hastened_at)
+    }
+
+    /// Its read is repriced as `want` (the ledger's aggregate): a job no step
+    /// waits on follows its read's want, up or down; one a step waits on
+    /// stays due.
+    pub(in crate::experts) fn set(&self, want: Want) {
+        let next = Self::key_of(want, false);
+        let mut cur = self.key.load(Ordering::Acquire);
+        loop {
+            if (cur & NOT_WAITED_BIT) == 0 {
+                return;
+            }
+            match self.key.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    if Self::is_due_key(next) && !Self::is_due_key(cur) {
+                        HASTEN_EPOCH.fetch_add(1, Ordering::Release);
+                    }
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// A step waits on it from now: due, if not due before. Records the
+    /// hasten timestamp on the first transition to waited so prior ahead wait
+    /// is not mis-billed to `demand.queued`.
     pub(in crate::experts) fn hasten(&self) {
-        let mut urgency = self.0.lock().expect("a job's urgency");
-        *urgency = (urgency.0.min(Want::now()), true);
+        let key = Self::key_of(Want::now(), true);
+        let prev = self.key.fetch_min(key, Ordering::AcqRel);
+        if (prev & NOT_WAITED_BIT) != 0 {
+            let nanos = Instant::now().saturating_duration_since(epoch()).as_nanos() as u64;
+            let _ = self.hastened_nanos.compare_exchange(
+                0,
+                nanos.saturating_add(1),
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+        if !Self::is_due_key(prev) {
+            HASTEN_EPOCH.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -121,7 +272,7 @@ impl ComputeThreads {
     pub(crate) fn placeable(workers: usize) -> Self {
         let nodes = {
             let _placement = crate::test_support::process_placement();
-            seismic::Processors::discover().expect("the host's processors").memory_cores()
+            seismic::discover_processors().memory_cores()
         };
         let cpus = nodes.iter().flat_map(|(_, cores)| cores).map(|threads| threads[0]).collect::<Vec<_>>();
         Self::unplaced(vec![(0..workers).map(|worker| cpus[worker % cpus.len()]).collect()])
@@ -138,9 +289,12 @@ impl ComputeThreads {
 /// each memory node with memory, its performance cores the process may run
 /// on (a core's second thread shares its first's units, so a worker on it
 /// would halve both; a node of CPUs alone reads every byte across the
-/// fabric), as many cores as the quota (`available_parallelism`, which
+/// fabric), as many cores as the quota (`seismic::Processors::quota`, which
 /// follows a cgroup's CPU quota and the process's affinity) leaves beside
-/// the runtime's busy threads ([`busy_threads`]).
+/// the runtime's busy threads ([`busy_threads`]). Never the process's thread
+/// share: the pool's size is part of the device's identity, which the
+/// measurement job sizes and serving then opens, so both must see the same
+/// machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Machine {
     /// Each memory node's cores: the threads of each the process may run
@@ -160,16 +314,17 @@ impl Machine {
     /// CPU device's pool) and the memory node it is attached to
     /// (`Device::host_node`).
     pub(crate) fn discover(device: &seismic::Device, read_cores: f64) -> Result<Self, String> {
-        let node = device.host_node().map_err(|error| format!("the device's memory node: {error}"))?;
-        Self::beside(device.host_threads(), read_cores, node)
-    }
-
-    /// This machine's beside a device of `device_threads` threads on the
-    /// host, attached to node `device_node`, and reads of `read_cores`.
-    fn beside(device_threads: usize, read_cores: f64, device_node: seismic::DeviceNode) -> Result<Self, String> {
-        let quota = std::thread::available_parallelism().map_err(|error| format!("the process's quota of threads: {error}"))?;
-        let processors = seismic::Processors::discover().map_err(|error| format!("the host's processors: {error}"))?;
-        Ok(Self::of(&processors, quota.get(), busy_threads(device_threads, read_cores), device_node))
+        // Refresh allowed CPUs live when no `ProcessPlacement` is active so
+        // dynamic container `cpuset` rebalancing (e.g. Proxmox LXC) never leaves
+        // model load pinning onto stale startup CPU IDs; while a placement is
+        // active (multi-GPU ranks 1..P), reuse the pre-placement snapshot.
+        let processors = seismic::unplaced_processors();
+        Ok(Self::of(
+            &processors,
+            processors.quota().get(),
+            busy_threads(device.host_threads(), read_cores),
+            device.host_node(),
+        ))
     }
 
     /// The machine of `processors` under `quota` threads, of which `busy`
@@ -178,9 +333,9 @@ impl Machine {
     /// fill it only once every other node is full and the device's own
     /// threads (its submitter, its driver's) run beside it; a device of no
     /// known node orders none.
-    pub(crate) fn of(processors: &seismic::Processors, quota: usize, busy: usize, device_node: seismic::DeviceNode) -> Self {
+    pub(crate) fn of(processors: &seismic::Processors, quota: usize, busy: usize, device_node: seismic::HostNode) -> Self {
         let mut nodes = processors.memory_cores();
-        nodes.sort_by_key(|&(id, _)| device_node == seismic::DeviceNode::Node(id));
+        nodes.sort_by_key(|&(id, _)| device_node == seismic::HostNode::Node(id));
         Self {
             nodes: nodes.into_iter().map(|(_, cores)| cores).collect(),
             allowed: processors.allowed().iter().copied().collect(),
@@ -224,12 +379,48 @@ impl Machine {
         within.ok_or_else(|| format!("no pool of at most {workers} workers on a memory-attached performance core"))
     }
 
+    /// The pool selected for a CPU site: at most `workers` where a stored
+    /// measurement sized it, otherwise `self.widest()`. Single owner shared by
+    /// runtime pool opening (`experts::site::bank::site_lines`) and planning
+    /// host-RAM demand (`Self::site_worker_bound`).
+    pub(crate) fn site_pool(&self, workers: Option<usize>) -> Result<ComputeThreads, String> {
+        match workers {
+            Some(workers) => self.at_most(workers),
+            None => self.widest(),
+        }
+    }
+
+    /// Upper bound on CPU site worker threads on `topology` beside `executor`
+    /// (`read_cores = 0.0`, optional stored `workers`), using the exact
+    /// [`Self::site_pool`] sizing rule without querying
+    /// `std::thread::available_parallelism()`.
+    pub(crate) fn site_worker_bound(
+        topology: &seismic::DeviceTopology,
+        executor: &seismic::Executor,
+        workers: Option<usize>,
+    ) -> u64 {
+        let processors = &topology.host().processors;
+        let host_node = topology
+            .physical_device(executor.physical())
+            .map_or(seismic::HostNode::Any, |device| device.host_node());
+        let machine = Self::of(
+            processors,
+            processors.quota().get(),
+            busy_threads(1, 0.),
+            host_node,
+        );
+        machine
+            .site_pool(workers)
+            .or_else(|_| machine.widest())
+            .map_or(1, |threads| threads.count() as u64)
+    }
+
     /// The candidate ([`Self::candidates`]) whose site stage (`stage`, a
     /// request's time on a pool of its own, measured alone) is the least,
     /// of the fewest workers within the least's resolution ([`fewest_at_least`]).
     pub(crate) fn sized(
         &self,
-        mut stage: impl FnMut(&ComputeThreads) -> Result<crate::assessment::Sample, String>,
+        mut stage: impl FnMut(&ComputeThreads) -> Result<magnitude_cost_model::Sample, String>,
     ) -> Result<ComputeThreads, String> {
         let candidates = self.candidates();
         if candidates.is_empty() {
@@ -262,7 +453,7 @@ impl Machine {
 /// The index of the least stage time of `samples` (fewest workers first),
 /// or of the fewest workers within its resolution: on a flat curve, more
 /// workers buy nothing a measurement resolves and cost the quota.
-fn fewest_at_least(samples: &[crate::assessment::Sample]) -> usize {
+fn fewest_at_least(samples: &[magnitude_cost_model::Sample]) -> usize {
     let least = samples.iter().min_by(|a, b| a.seconds.total_cmp(&b.seconds)).expect("a sample of each candidate");
     samples.iter().position(|sample| sample.seconds <= least.seconds + least.resolution).expect("the least is within its own resolution")
 }
@@ -298,21 +489,65 @@ struct Running {
     done: AtomicUsize,
 }
 
+/// Priority-bucketed job queues: `due` jobs are popped in O(1) without
+/// scanning `ahead` background jobs.
+#[derive(Default)]
+struct JobQueues {
+    due: VecDeque<Arc<Running>>,
+    ahead: VecDeque<Arc<Running>>,
+    seen_hasten: u64,
+}
+
+impl JobQueues {
+    fn clear(&mut self) {
+        self.due.clear();
+        self.ahead.clear();
+    }
+
+    fn push_due(&mut self, running: Arc<Running>, key: u64) {
+        // Common case: deadlines are monotonically non-decreasing, so O(1) push_back.
+        if self.due.back().is_none_or(|back| back.job.priority_key() <= key) {
+            self.due.push_back(running);
+        } else {
+            let pos = self.due.iter().position(|j| j.job.priority_key() > key).unwrap_or(self.due.len());
+            self.due.insert(pos, running);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.due.is_empty() && self.ahead.is_empty()
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Arc<Running>> {
+        self.due.iter().chain(self.ahead.iter())
+    }
+}
+
 /// What the workers share.
 struct Inner {
     site: Site,
-    jobs: Mutex<VecDeque<Arc<Running>>>,
-    /// The jobs queued, read before taking `jobs`' lock, so spinning
-    /// workers poll no lock while nothing is queued.
+    workers: usize,
+    jobs: Mutex<JobQueues>,
+    /// The jobs queued across `due` and `ahead`, read before taking `jobs`'
+    /// lock, so spinning workers poll no lock while nothing is queued.
     queued: AtomicUsize,
+    /// Background (`ahead`) jobs currently queued, used to bound opportunistic
+    /// background submissions (`land_conveyed`) so they never backlog demand.
+    ahead_queued: AtomicUsize,
     /// The flights with site work issued ([`Flight`]).
     flights: AtomicUsize,
     /// What a parked worker waits on: a job submitted, a flight issued, the
     /// executor stopping. Changed under `rest`'s lock, so no wake is lost.
     rest: Mutex<()>,
     wake: Condvar,
+    /// Lock-free wake-pending latch & parked indicator so `wake_noticer()`
+    /// never loses a wakeup into `NOTICER_PARK_INTERVAL` while incurring zero
+    /// mutex lock overhead when the noticer is already spinning.
+    noticer_woken: AtomicBool,
+    noticer_parked: AtomicBool,
     stop: AtomicBool,
-    panicked: Mutex<Option<String>>,
 }
 
 /// The executor: its workers, which serve until it drops.
@@ -351,38 +586,47 @@ impl HostCompute {
         let count = threads.count();
         let inner = Arc::new(Inner {
             site: Site::new(layers, threads)?,
-            jobs: Mutex::new(VecDeque::new()),
+            workers: count,
+            jobs: Mutex::new(JobQueues {
+                due: VecDeque::new(),
+                ahead: VecDeque::new(),
+                seen_hasten: HASTEN_EPOCH.load(Ordering::Acquire),
+            }),
             queued: AtomicUsize::new(0),
+            ahead_queued: AtomicUsize::new(0),
             flights: AtomicUsize::new(0),
             rest: Mutex::new(()),
             wake: Condvar::new(),
+            noticer_woken: AtomicBool::new(false),
+            noticer_parked: AtomicBool::new(false),
             stop: AtomicBool::new(false),
-            panicked: Mutex::new(None),
         });
         let mut compute = Self { inner, workers: Vec::with_capacity(count), placed: None };
-        // Each worker's placement, before it serves: a failed one fails the
-        // start (the executor drops, which stops the workers started).
+        // Each worker pins itself before serving. If `sched_setaffinity` is
+        // rejected (e.g. a container's `cpuset` was dynamically rebalanced
+        // between discovery and spawn, or seccomp blocks pinning), continue
+        // unpinned rather than failing model load.
         let (placed, placements) = std::sync::mpsc::channel();
         for (worker, cpu) in threads.nodes.iter().flatten().copied().enumerate() {
             let (shared, placed) = (compute.inner.clone(), placed.clone());
-            let spawned = std::thread::Builder::new().name(format!("expert-compute-{cpu}")).spawn(move || {
+            let spawned = seismic::threads::spawn(format!("expert-compute-{cpu}"), move || {
                 seismic_io::waited_on();
-                let placement = seismic::pin(&[cpu]);
-                let serves = placement.is_ok();
-                // A send fails only where the start failed already, which
-                // then reads no placement.
-                let _ = placed.send(placement);
-                drop(placed);
-                if serves {
-                    work(&shared, worker)
+                if let Err(error) = seismic::pin(&[cpu]) {
+                    tracing::warn!(
+                        worker,
+                        cpu,
+                        %error,
+                        "continuing expert compute worker without CPU pin (cpuset may have changed dynamically)"
+                    );
                 }
+                let _ = placed.send(());
+                drop(placed);
+                work(&shared, worker)
             });
             compute.workers.push(spawned.map_err(|error| format!("an expert compute worker: {error}"))?);
         }
         drop(placed);
-        for placement in placements {
-            placement.map_err(|error| format!("an expert compute worker's placement: {error}"))?;
-        }
+        for () in placements {}
         Ok(compute)
     }
 
@@ -398,11 +642,34 @@ impl HostCompute {
     /// second serving executor in one process is an invariant violation. An
     /// executor that measures (`site::measure`) places nothing.
     pub(crate) fn serving(layers: Vec<SiteLayer>, threads: &ComputeThreads) -> Result<Self, String> {
-        let placed = match &*threads.runtime {
-            [] => None,
-            runtime => Some(
-                seismic::place_process(runtime).map_err(|error| format!("the process's threads off the workers' cores: {error}"))?,
-            ),
+        Self::serving_with_placement(layers, threads, true)
+    }
+
+    /// Like [`Self::serving`], skipping [`seismic::place_process`] when
+    /// `place` is `false` (used by ranks `1..P` in a multi-GPU process where
+    /// rank 0 already holds the process-wide CPU placement).
+    pub(crate) fn serving_with_placement(
+        layers: Vec<SiteLayer>,
+        threads: &ComputeThreads,
+        place: bool,
+    ) -> Result<Self, String> {
+        let placed = if place {
+            match &*threads.runtime {
+                [] => None,
+                runtime => match seismic::place_process(runtime) {
+                    Ok(placement) => Some(placement),
+                    Err(error) => {
+                        tracing::warn!(
+                            ?runtime,
+                            %error,
+                            "skipping process CPU placement (cpuset may have changed dynamically)"
+                        );
+                        None
+                    }
+                },
+            }
+        } else {
+            None
         };
         let mut compute = Self::start(layers, threads)?;
         compute.placed = placed;
@@ -427,17 +694,12 @@ impl Drop for HostCompute {
             self.inner.stop.store(true, Ordering::Release);
             self.inner.wake.notify_all();
         }
-        // Every worker is joined before a worker's panic is raised again.
-        let panicked = self
-            .workers
-            .drain(..)
-            .filter_map(|worker| worker.join().err())
-            .reduce(|first, _| first);
+        for worker in self.workers.drain(..) {
+            worker.join().expect("a compute worker's panic ends the process");
+        }
         self.inner.jobs.lock().expect("compute jobs").clear();
         self.inner.queued.store(0, Ordering::Release);
-        if let Some(panic) = panicked.filter(|_| !std::thread::panicking()) {
-            std::panic::resume_unwind(panic);
-        }
+        self.inner.ahead_queued.store(0, Ordering::Release);
         // The placement drops after this, the workers joined: the process's
         // threads go back on every CPU.
     }
@@ -453,55 +715,71 @@ impl Compute {
         }
         let _rest = self.inner.rest.lock().expect("compute rest");
         self.inner.flights.fetch_add(1, Ordering::AcqRel);
-        self.inner.wake.notify_all();
+        // Only one noticing worker polls for incoming site requests; the
+        // remaining workers stay parked until `site.take()` actually claims
+        // work, avoiding burning all CPU cores when a flight issues zero
+        // CPU-site misses (e.g. M7 async DMA decode).
+        self.inner.wake.notify_one();
         Some(Flight { inner: self.inner.clone() })
+    }
+
+    /// Wake the parked noticing worker immediately when `DecodeFront` has
+    /// published at least one CPU-site choice (`SOURCE_SITE >= 0`), eliminating
+    /// the `NOTICER_PARK_INTERVAL` wakeup latency while `DecodeDma` is issued.
+    pub(crate) fn wake_noticer(&self) {
+        self.inner.noticer_woken.store(true, Ordering::Release);
+        if self.inner.noticer_parked.load(Ordering::Acquire) {
+            let _rest = self.inner.rest.lock().expect("compute rest");
+            self.inner.wake.notify_one();
+        }
     }
 
     /// Run `job`'s pieces on the workers, then its end. A job submitted once
     /// the executor stopped never runs.
     pub(in crate::experts) fn submit(&self, job: Arc<dyn Job>) {
-        self.enqueue(job);
-    }
-
-    /// As [`Self::submit`], the calling thread working `job`'s pieces beside
-    /// the workers until each is taken: a step waits on it, and no worker's
-    /// wake stands before its first piece.
-    pub(in crate::experts) fn run(&self, job: Arc<dyn Job>) {
-        if let Some(running) = self.enqueue(job) {
-            while guarded(&self.inner, || own_piece(&self.inner, &running)) && running.next.load(Ordering::Acquire) < running.pieces {}
-        }
-    }
-
-    /// `job` queued for the workers, none where it has no piece or the
-    /// executor stopped.
-    fn enqueue(&self, job: Arc<dyn Job>) -> Option<Arc<Running>> {
         let pieces = job.pieces();
         let running = Arc::new(Running { job, pieces, next: AtomicUsize::new(0), done: AtomicUsize::new(0) });
         if pieces == 0 {
             running.job.end();
-            return None;
+            return;
         }
         let _rest = self.inner.rest.lock().expect("compute rest");
         if self.inner.stop.load(Ordering::Acquire) {
-            return None;
+            return;
         }
-        self.inner.jobs.lock().expect("compute jobs").push_back(running.clone());
+        {
+            let mut jobs = self.inner.jobs.lock().expect("compute jobs");
+            // Capture priority_key under the queue lock so a concurrent
+            // hasten() cannot bump HASTEN_EPOCH before a stale key is pushed
+            // into `jobs.ahead`.
+            let key = running.job.priority_key();
+            if Urgency::is_due_key(key) {
+                jobs.push_due(running, key);
+            } else {
+                jobs.ahead.push_back(running);
+                self.inner.ahead_queued.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         self.inner.queued.fetch_add(1, Ordering::AcqRel);
         self.inner.wake.notify_all();
-        Some(running)
     }
 
-    /// Why a worker's unit or piece panicked, where one did: serving ends.
-    pub(crate) fn panicked(&self) -> Option<String> {
-        self.inner.panicked.lock().expect("compute panic").clone()
+    /// Background (`ahead`) jobs currently queued on the executor.
+    pub(in crate::experts) fn ahead_queued(&self) -> usize {
+        self.inner.ahead_queued.load(Ordering::Acquire)
+    }
+
+    /// Worker thread count of this executor.
+    pub(in crate::experts) fn workers(&self) -> usize {
+        self.inner.workers
     }
 
     /// Each group's tier records `views` address from now (a shrink's,
     /// between flights, or a growth's joined slot, beside the requests
     /// serving, which a growth leaves every record they name; in record
     /// order), for every site layer of the group.
-    pub(crate) fn address(&self, views: &[Vec<Records>]) {
-        self.inner.site.address(views);
+    pub(crate) fn address(&self, views: &[Vec<Records>]) -> Vec<Records> {
+        self.inner.site.address(views)
     }
 
     /// What gates the site's requests and observes its every answer from now
@@ -545,15 +823,14 @@ impl Compute {
     }
 
     /// The site's state as the exchange's watchdog reports it: each request
-    /// issued and not yet answered with its stages' progress, the flights,
-    /// the jobs queued and a panic, where one was recorded.
+    /// issued and not yet answered with its stages' progress, the flights
+    /// and the jobs queued.
     pub(in crate::experts) fn report(&self) -> String {
         format!(
-            "issued (site layer, step, each stage's units done of its units) {:?}; flights {}; jobs queued {}; panicked: {:?}",
+            "issued (site layer, step, each stage's units done of its units) {:?}; flights {}; jobs queued {}",
             self.inner.site.progress(),
             self.inner.flights.load(Ordering::Acquire),
             self.inner.queued.load(Ordering::Acquire),
-            self.inner.panicked.lock().expect("compute panic"),
         )
     }
 
@@ -561,6 +838,11 @@ impl Compute {
     /// (`Site::served`).
     pub(in crate::experts) fn site_served(&self) -> super::site::SiteServed {
         self.inner.site.served()
+    }
+
+    /// Whether the compute pool has been stopped.
+    pub(in crate::experts) fn is_stopped(&self) -> bool {
+        self.inner.stop.load(Ordering::Acquire)
     }
 
     /// Whether the site has a request issued and not yet answered.
@@ -583,12 +865,30 @@ impl Compute {
 /// once the site's issuing closed (`HostCompute::drop`), so no request is
 /// issued after it found none but its own, which it serves first.
 fn work(inner: &Inner, worker: usize) {
+    // On Apple Silicon UMA (macOS), CPU cores share the SoC power and thermal
+    // budget with the Metal GPU; active CPU busy-spinning steals GPU power, so
+    // park passively via condvar instead of spinning.
+    #[cfg(not(target_os = "macos"))]
+    const NOTICER_SPIN_LIMIT: u32 = 64;
+    #[cfg(not(target_os = "macos"))]
+    const NOTICER_YIELD_LIMIT: u32 = 128;
+    #[cfg(not(target_os = "macos"))]
+    const WORKER_SPIN_LIMIT: u32 = 32;
+    const NOTICER_PARK_INTERVAL: std::time::Duration = std::time::Duration::from_micros(100);
     let mut seen = 0;
+    #[cfg(not(target_os = "macos"))]
+    let mut idle_spins: u32 = 0;
     loop {
         let stopping = inner.stop.load(Ordering::Acquire);
         let served = inner.site.serve(worker, &mut seen);
         match served {
-            WorkerTurn::Ran => continue,
+            WorkerTurn::Ran => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    idle_spins = 0;
+                }
+                continue;
+            }
             WorkerTurn::Idle if stopping => {
                 inner.site.release(worker);
                 return;
@@ -596,22 +896,111 @@ fn work(inner: &Inner, worker: usize) {
             WorkerTurn::Idle | WorkerTurn::Waiting => {}
         }
         let flying = inner.flights.load(Ordering::Acquire) > 0;
-        if flying && inner.site.notice(worker) && guarded(inner, || inner.site.take()) {
+        let noticing = flying && inner.site.notice(worker);
+        if noticing && inner.site.take() {
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = 0;
+            }
+            // Wake parked sibling workers now that an actual CPU-site request
+            // has been taken (`inner.site.busy()` is true).
+            let _rest = inner.rest.lock().expect("compute rest");
+            inner.wake.notify_all();
             continue;
         }
         if served == WorkerTurn::Waiting {
-            std::hint::spin_loop();
+            #[cfg(target_os = "macos")]
+            {
+                let rest = inner.rest.lock().expect("compute rest");
+                let _ = inner
+                    .wake
+                    .wait_timeout(rest, std::time::Duration::from_micros(50))
+                    .expect("compute rest");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                const WORKER_YIELD_LIMIT: u32 = 64;
+                idle_spins = idle_spins.saturating_add(1);
+                if idle_spins <= WORKER_SPIN_LIMIT {
+                    std::hint::spin_loop();
+                } else if idle_spins <= WORKER_SPIN_LIMIT + WORKER_YIELD_LIMIT {
+                    std::thread::yield_now();
+                } else {
+                    let rest = inner.rest.lock().expect("compute rest");
+                    let _ = inner
+                        .wake
+                        .wait_timeout(rest, std::time::Duration::from_micros(50))
+                        .expect("compute rest");
+                }
+            }
             continue;
         }
         if inner.queued.load(Ordering::Acquire) > 0 {
             inner.site.release(worker);
+            if noticing && flying {
+                let _rest = inner.rest.lock().expect("compute rest");
+                inner.wake.notify_one();
+            }
         }
-        if guarded(inner, || piece(inner)) {
+        if piece(inner) {
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = 0;
+            }
             continue;
         }
         if flying {
-            std::hint::spin_loop();
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = idle_spins.saturating_add(1);
+            }
+            if noticing {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if idle_spins <= NOTICER_SPIN_LIMIT {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    if idle_spins <= NOTICER_YIELD_LIMIT {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                }
+                let rest = inner.rest.lock().expect("compute rest");
+                inner.noticer_parked.store(true, Ordering::Release);
+                if !inner.noticer_woken.swap(false, Ordering::AcqRel)
+                    && !inner.stop.load(Ordering::Acquire)
+                    && inner.queued.load(Ordering::Acquire) == 0
+                    && !inner.site.busy()
+                    && inner.flights.load(Ordering::Acquire) > 0
+                {
+                    let _ = inner.wake.wait_timeout(rest, NOTICER_PARK_INTERVAL).expect("compute rest");
+                }
+                inner.noticer_parked.store(false, Ordering::Release);
+                continue;
+            }
+            #[cfg(not(target_os = "macos"))]
+            if idle_spins <= WORKER_SPIN_LIMIT {
+                std::hint::spin_loop();
+                continue;
+            }
+            let rest = inner.rest.lock().expect("compute rest");
+            let idle = |_: &mut ()| {
+                !inner.stop.load(Ordering::Acquire)
+                    && inner.queued.load(Ordering::Acquire) == 0
+                    && !inner.site.busy()
+                    && (inner.flights.load(Ordering::Acquire) == 0 || inner.site.has_noticer())
+            };
+            drop(inner.wake.wait_while(rest, idle).expect("compute rest"));
+            #[cfg(not(target_os = "macos"))]
+            {
+                idle_spins = 0;
+            }
             continue;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            idle_spins = 0;
         }
         inner.site.release(worker);
         let rest = inner.rest.lock().expect("compute rest");
@@ -625,53 +1014,79 @@ fn work(inner: &Inner, worker: usize) {
     }
 }
 
-/// Run `serve`, recording a panic of it (serving ends) instead of ending
-/// the worker. Whether it served anything.
-fn guarded(inner: &Inner, serve: impl FnOnce() -> bool) -> bool {
-    match std::panic::catch_unwind(AssertUnwindSafe(serve)) {
-        Ok(served) => served,
-        Err(payload) => {
-            let message = super::watcher::panic_message(payload.as_ref());
-            inner.panicked.lock().expect("compute panic").get_or_insert(format!("expert compute panicked: {message}"));
-            true
-        }
-    }
-}
-
 /// Run one piece of the most urgent job with a piece left (the first
-/// submitted among the equally urgent, [`Job::priority`]), its end after
-/// its last. True when it ran one.
+/// submitted among the equally urgent), its end after its last. `due` jobs
+/// pop in O(1) without scanning `ahead` jobs. True when it ran one.
 fn piece(inner: &Inner) -> bool {
     if inner.queued.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let (running, index) = {
+    let taken = {
         let mut jobs = inner.jobs.lock().expect("compute jobs");
-        // Pieces are taken only under the lock: a job whose every piece is
-        // taken leaves the queue.
-        let queued = jobs.len();
-        jobs.retain(|job| job.next.load(Ordering::Acquire) < job.pieces);
-        inner.queued.fetch_sub(queued - jobs.len(), Ordering::AcqRel);
-        let Some(urgent) = jobs.iter().min_by_key(|job| job.job.want()).cloned() else { return false };
-        let index = urgent.next.fetch_add(1, Ordering::AcqRel);
-        (urgent, index)
-    };
-    work_piece(&running, index);
-    true
-}
-
-/// Run one piece of `running`, its end after its last. True when one was
-/// left.
-fn own_piece(inner: &Inner, running: &Running) -> bool {
-    let index = {
-        // Pieces are taken only under the lock ([`piece`]).
-        let _jobs = inner.jobs.lock().expect("compute jobs");
-        match running.next.load(Ordering::Acquire) < running.pieces {
-            true => running.next.fetch_add(1, Ordering::AcqRel),
-            false => return false,
+        let hasten = HASTEN_EPOCH.load(Ordering::Acquire);
+        if hasten != jobs.seen_hasten {
+            jobs.seen_hasten = hasten;
+            let mut i = 0;
+            while i < jobs.ahead.len() {
+                let key = jobs.ahead[i].job.priority_key();
+                if Urgency::is_due_key(key) {
+                    let promoted = jobs.ahead.remove(i).expect("index in bounds");
+                    inner.ahead_queued.fetch_sub(1, Ordering::AcqRel);
+                    jobs.push_due(promoted, key);
+                } else {
+                    i += 1;
+                }
+            }
         }
+        let mut pick: Option<(Arc<Running>, usize)> = None;
+        // O(1) pop from `due` queue.
+        while let Some(front) = jobs.due.front() {
+            let index = front.next.fetch_add(1, Ordering::AcqRel);
+            if index < front.pieces {
+                let running = front.clone();
+                if index + 1 == front.pieces {
+                    jobs.due.pop_front();
+                    inner.queued.fetch_sub(1, Ordering::AcqRel);
+                }
+                pick = Some((running, index));
+                break;
+            }
+            jobs.due.pop_front();
+            inner.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        // Only when `due` is empty, select the most urgent `ahead` job via
+        // lock-free atomic priority keys.
+        if pick.is_none() {
+            let mut best: Option<(usize, u64)> = None;
+            let mut i = 0;
+            while i < jobs.ahead.len() {
+                if jobs.ahead[i].next.load(Ordering::Acquire) >= jobs.ahead[i].pieces {
+                    jobs.ahead.remove(i);
+                    inner.ahead_queued.fetch_sub(1, Ordering::AcqRel);
+                    inner.queued.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let key = jobs.ahead[i].job.priority_key();
+                if best.is_none_or(|(_, best_key)| key < best_key) {
+                    best = Some((i, key));
+                }
+                i += 1;
+            }
+            if let Some((idx, _)) = best {
+                let running = jobs.ahead[idx].clone();
+                let index = running.next.fetch_add(1, Ordering::AcqRel);
+                if index + 1 >= running.pieces {
+                    jobs.ahead.remove(idx);
+                    inner.ahead_queued.fetch_sub(1, Ordering::AcqRel);
+                    inner.queued.fetch_sub(1, Ordering::AcqRel);
+                }
+                pick = Some((running, index));
+            }
+        }
+        pick
     };
-    work_piece(running, index);
+    let Some((running, index)) = taken else { return false };
+    work_piece(&running, index);
     true
 }
 

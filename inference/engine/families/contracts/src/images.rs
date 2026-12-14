@@ -15,7 +15,7 @@ use magnitude_artifacts::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, btree_map::Entry};
 
-/// The three tokens an image renders as.
+/// The three tokens an image renders as inside a declared media slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageMarkers {
     start: TokenId,
@@ -36,15 +36,49 @@ impl ImageMarkers {
         }
         Ok(Self { start, row, end })
     }
-
-    fn contains(&self, token: TokenId) -> bool {
-        [self.start, self.row, self.end].contains(&token)
-    }
 }
 
 /// The spatial controls of one image of patch grid `[t, h, w]`.
 pub type SpatialControls =
     fn(&ModelDefinition, [usize; 3]) -> Result<VisionSpatialControls, InputPreparationError>;
+
+/// The spatial controls of a tower that places patches by rotary alone: the
+/// patch rows cell by cell (the `merge`² cells in raster order), each cell's
+/// patches in raster order, as the processor flattens them and the tower
+/// holds them, each row's rotary coordinates its patch's grid row and
+/// column.
+pub fn cell_raster_controls(
+    definition: &ModelDefinition,
+    grid: [usize; 3],
+) -> Result<VisionSpatialControls, InputPreparationError> {
+    let vision = definition
+        .vision
+        .as_ref()
+        .ok_or(InputPreparationError::UnsupportedMedia)?;
+    let merge = usize::try_from(vision.preprocessing.merge)
+        .map_err(|_| InputPreparationError::VisionGeometry)?;
+    let [t, h, w] = grid;
+    if t != 1 || merge == 0 || h == 0 || w == 0 || h % merge != 0 || w % merge != 0 {
+        return Err(InputPreparationError::VisionGeometry);
+    }
+    let coordinate =
+        |value: usize| i32::try_from(value).map_err(|_| InputPreparationError::VisionGeometry);
+    let rows = h * w;
+    let mut coordinates = Vec::with_capacity(rows);
+    for cell_row in 0..h / merge {
+        for cell_col in 0..w / merge {
+            for inner_row in 0..merge {
+                for inner_col in 0..merge {
+                    coordinates.push([
+                        coordinate(cell_row * merge + inner_row)?,
+                        coordinate(cell_col * merge + inner_col)?,
+                    ]);
+                }
+            }
+        }
+    }
+    VisionSpatialControls::new((0..rows).collect(), coordinates, None, Vec::new())
+}
 
 /// Rows at their absolute positions; images expanded between their markers.
 #[derive(Clone, Debug)]
@@ -208,70 +242,92 @@ impl ModelInputAdapter for SequentialImageInput {
         if definition.family.0 != self.family || !token_plan.layout().spans().is_empty() {
             return Err(InputPreparationError::InputAlignment);
         }
-        let (tokens, _) = token_plan.into_parts();
+        let (tokens, _, media_slots) = token_plan.into_parts();
         let (processor, images) = match media {
             [] => (String::new(), Vec::new()),
             [prepared] => image_crops(definition, prepared)?,
             _ => return Err(InputPreparationError::UnsupportedMedia),
         };
-        let markers = match (self.markers, images.is_empty()) {
-            (Some(markers), _) => Some(markers),
-            (None, true) => None,
-            (None, false) => return Err(InputPreparationError::UnsupportedMedia),
-        };
+        if images.is_empty() {
+            if !media_slots.is_empty() {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            let continuation = tokens.len();
+            if continuation > i32::MAX as usize {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            let coordinates = (0..continuation)
+                .map(|position| [position as i32; 3])
+                .collect();
+            let layout = InputLayout::new(continuation, Vec::new())
+                .map_err(|_| InputPreparationError::InputAlignment)?;
+            return PreparedModelInput::new(
+                definition,
+                TokenPlan::new(tokens, layout)?,
+                coordinates,
+                continuation,
+                (0..=continuation).collect(),
+                BTreeMap::new(),
+            );
+        }
+        let markers = self
+            .markers
+            .ok_or(InputPreparationError::UnsupportedMedia)?;
+        if media_slots.len() != images.len() {
+            return Err(InputPreparationError::InputAlignment);
+        }
         let cell_rows = definition
             .vision
             .as_ref()
             .map_or(1, |vision| vision.cell_rows() as usize);
         let mut expanded = Vec::with_capacity(tokens.len());
+        let mut source_boundaries = Vec::with_capacity(tokens.len() + 1);
         let mut spans = Vec::with_capacity(images.len());
         let mut vision_inputs = BTreeMap::new();
-        let mut images = images.into_iter();
         let mut source = 0usize;
-        while source < tokens.len() {
-            let token = tokens[source];
-            match markers {
-                Some(markers) if token == markers.start => {
-                    let image = images.next().ok_or(InputPreparationError::InputAlignment)?;
-                    if tokens.get(source + 1) != Some(&markers.row)
-                        || tokens.get(source + 2) != Some(&markers.end)
-                    {
-                        return Err(InputPreparationError::InputAlignment);
-                    }
-                    let [t, h, w] = image.grid;
-                    let rows = t * h * w / cell_rows;
-                    expanded.push(markers.start);
-                    let start = expanded.len();
-                    expanded.extend(std::iter::repeat_n(markers.row, rows));
-                    expanded.push(markers.end);
-                    let identity = image_crop_identity(&processor, &image);
-                    spans.push(InputSpan {
-                        start,
-                        end: start + rows,
-                        identity: identity.clone(),
-                        boundaries: self.boundaries,
-                        language_history: false,
-                    });
-                    if let Entry::Vacant(entry) = vision_inputs.entry(identity) {
-                        entry.insert(PreparedVisionInput::new(
-                            definition,
-                            image.grid,
-                            image.pixels,
-                            (self.spatial)(definition, image.grid)?,
-                        )?);
-                    }
-                    source += 3;
-                }
-                Some(markers) if markers.contains(token) => {
-                    return Err(InputPreparationError::InputAlignment);
-                }
-                _ => {
-                    expanded.push(token);
-                    source += 1;
-                }
+        for (slot, image) in media_slots.iter().zip(images) {
+            while source < slot.start {
+                source_boundaries.push(expanded.len());
+                expanded.push(tokens[source]);
+                source += 1;
             }
+            if tokens.get(slot.clone()) != Some(&[markers.start, markers.row, markers.end][..]) {
+                return Err(InputPreparationError::InputAlignment);
+            }
+            let [t, h, w] = image.grid;
+            let rows = t * h * w / cell_rows;
+            source_boundaries.push(expanded.len());
+            expanded.push(markers.start);
+            let start = expanded.len();
+            source_boundaries.push(start);
+            expanded.extend(std::iter::repeat_n(markers.row, rows));
+            source_boundaries.push(expanded.len());
+            expanded.push(markers.end);
+            let identity = image_crop_identity(&processor, &image);
+            spans.push(InputSpan {
+                start,
+                end: start + rows,
+                identity: identity.clone(),
+                boundaries: self.boundaries,
+                language_history: false,
+            });
+            if let Entry::Vacant(entry) = vision_inputs.entry(identity) {
+                entry.insert(PreparedVisionInput::new(
+                    definition,
+                    image.grid,
+                    image.pixels,
+                    (self.spatial)(definition, image.grid)?,
+                )?);
+            }
+            source = slot.end;
         }
-        if images.next().is_some() || expanded.len() > i32::MAX as usize {
+        while source < tokens.len() {
+            source_boundaries.push(expanded.len());
+            expanded.push(tokens[source]);
+            source += 1;
+        }
+        source_boundaries.push(expanded.len());
+        if expanded.len() > i32::MAX as usize {
             return Err(InputPreparationError::InputAlignment);
         }
         let continuation = expanded.len();
@@ -281,9 +337,41 @@ impl ModelInputAdapter for SequentialImageInput {
         let layout = InputLayout::new(continuation, spans)
             .map_err(|_| InputPreparationError::InputAlignment)?;
         let plan = TokenPlan::new(expanded, layout)?;
-        if vision_inputs.is_empty() {
-            return PreparedModelInput::from_text_coordinates(plan, coordinates);
-        }
-        PreparedModelInput::new(definition, plan, coordinates, continuation, vision_inputs)
+        PreparedModelInput::new(
+            definition,
+            plan,
+            coordinates,
+            continuation,
+            source_boundaries,
+            vision_inputs,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageMarkers;
+    use crate::InputPreparationError;
+    use magnitude_artifacts::TokenId;
+
+    #[test]
+    fn image_markers_require_three_distinct_in_domain_tokens() {
+        let start = TokenId(200005);
+        let row = TokenId(200054);
+        let end = TokenId(200010);
+
+        assert!(ImageMarkers::new(start, row, end).is_ok());
+        assert_eq!(
+            ImageMarkers::new(start, start, end),
+            Err(InputPreparationError::TokenDomain)
+        );
+        assert_eq!(
+            ImageMarkers::new(start, row, start),
+            Err(InputPreparationError::TokenDomain)
+        );
+        assert_eq!(
+            ImageMarkers::new(start, row, row),
+            Err(InputPreparationError::TokenDomain)
+        );
     }
 }

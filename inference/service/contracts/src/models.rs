@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use futures_util::future::BoxFuture;
@@ -12,57 +12,2095 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::{DownloadFailure, DownloadStage, InventoryError, ResolvedModel};
 
-macro_rules! string_id {
-    ($name:ident) => {
-        #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(transparent)]
-        pub struct $name(pub String);
-    };
+pub use schema::{
+    AddedModel, AssessmentEnvironmentId, AttachedDrafter, AttachedDrafterState, CandidateDrafter,
+    CandidateFile, CandidateInspection, CandidateInspectionEvent, CandidateInspectionPhase,
+    CandidateInspectionProgress, CandidateInspectionRequest, CandidateSource, CandidateVersion,
+    CandidateVersionProgress, ColdExperts, ContextAttachment, ContextCandidatesRequest,
+    ContextCandidatesResponse, ContextChoice, ContextDrafterEffect, ContextRungPreview,
+    DrafterAttachment, DrafterCandidate,
+    DrafterCandidatesRequest, DrafterCandidatesResponse, DrafterCategory, DrafterChoice,
+    DrafterLineage, DrafterPruning, DrafterReference, DrafterVerdict, DrafterWithheldReason,
+    EffectiveModel,
+    ExploreDrafter, ExploreModel, ExploreProjector, ExploreQuant, ExploreResponse, FoundSource,
+    HuggingFaceArtifactSelector, HuggingFaceRepositoryId, InstalledModelPackage,
+    InstalledModelPackagesResponse, KernelStatic, KnownUnsupportedReason, LabId, LocalModel,
+    LocalModelFile, LocalModelHash, LocalModelLabel, LocalModelOrigin, LocalModelPart,
+    LocalModelRemoval, LocalModelState, LocalModelsConfiguration, LocalModelsResponse,
+    MeasurementPhase, MeasurementProgress, MeasurementState, MemoryAssessment, MemoryBreakdown,
+    MemoryShortage, MemoryShortageDomain, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntry,
+    ModelAssessmentEntryState, ModelAssessmentId, ModelAssessmentProfile, ModelAssessmentSubject,
+    ModelAssessmentsSnapshot, ModelBundleInput, ModelCandidate, ModelCapabilities, ModelDeveloper,
+    ModelDownload, ModelDownloadId, ModelDownloadState, ModelDownloadsResponse, ModelFailure,
+    ModelFamily, ModelFamilyStatus, ModelFile, ModelFileId, ModelFileRelationship, ModelFileRole,
+    ModelFingerprint, ModelId, ModelInstallation, ModelInstallationOwnership, ModelInstance,
+    ModelInstanceAllocation, ModelInstanceFailure, ModelInstanceId, ModelInstanceLifecycle,
+    ModelInstanceMemoryDomain, ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice,
+    ModelLoadPlan, ModelLoadStage, ModelMeshPlacement, ModelMetadata, ModelOptimizationProgress,
+    ModelOptimizationStage, ModelPackage, ModelPackageId, ModelPackageInstallationOrigin,
+    ModelPackageOperand, ModelPackageProperties, ModelPackageSource, ModelParameterization,
+    ModelPerformance, ModelPlacement, ModelReasoningCapabilities, ModelReleaseDate,
+    ModelReleaseReason, ModelResidency, ModelRoot, ModelRootKind, ModelServingConfiguration,
+    ModelStoppingAllocation, ModelStreamingStatus, PackageValidation, PerformanceEvidence,
+    ProjectorVerdict, PromptGroupPlaces, ReadyModel, ResolvedModelInstallation,
+    ServableModelBundle, ServingProfile, SpeculativeDraftSource, SpeculativeDraftSourceInput,
+    SpeculativeMethod, StartModelDownloadRequest, StartModelDownloadResponse, StreamedBank,
+    StreamingHostStatus, StreamingResize, StreamingTableStatus, StreamingTierStatus,
+    TightFitContext,
+    UnrecognizedUnsupportedReason, UnsupportedLocalModel, WeightTypeCount,
+};
+
+/// The model contract types, in a module of their own for the lint their
+/// derived schemas need.
+mod schema {
+    #![cfg_attr(
+        feature = "openapi",
+        allow(
+            clippy::large_stack_frames,
+            reason = "utoipa's derived `ToSchema::schema` builds a whole type's schema in one generated frame, which this module cannot split; it runs only as the OpenAPI document is built"
+        )
+    )]
+
+    use super::*;
+
+    macro_rules! string_id {
+        ($name:ident) => {
+            #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+            #[derive(
+                Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+            )]
+            #[serde(transparent)]
+            pub struct $name(pub String);
+        };
+    }
+
+    string_id!(ModelFileId);
+    string_id!(ModelPackageId);
+    string_id!(ModelDownloadId);
+    string_id!(ModelAssessmentId);
+    string_id!(AssessmentEnvironmentId);
+    string_id!(ModelInstanceId);
+    string_id!(LabId);
+
+    /// A model's identity. Two `local:` IDs are the same model exactly when their hashes match: the
+    /// label is for reading only, so equality, order and hashing ignore it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
+    #[derive(Debug, Clone)]
+    pub struct ModelId(pub(super) String);
+
+    /// A canonical Hugging Face model repository (`owner/repository`).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct HuggingFaceRepositoryId(pub(super) String);
+
+    /// The repository-relative GGUF weights selector used in a Hugging Face model identity.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct HuggingFaceArtifactSelector(pub(super) String);
+
+    /// The identity of a custom model with no Hugging Face identity: the first
+    /// [`LocalModelHash::LENGTH`] lowercase hex characters of its content digest.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct LocalModelHash(pub(super) String);
+
+    /// The readable part of a `local:` ID (`<name>-<quant>`), which never identifies the model.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct LocalModelLabel(pub(super) String);
+
+    #[cfg_attr(
+        feature = "openapi",
+        derive(utoipa::ToSchema),
+        schema(value_type = String, format = Date)
+    )]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct ModelReleaseDate(pub(super) String);
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelInstanceMemoryDomain {
+        pub memory_domain_id: crate::MemoryDomainId,
+        pub model_bytes: u64,
+        pub context_bytes: u64,
+        pub compute_bytes: u64,
+        pub auxiliary_bytes: u64,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelInstanceAllocation {
+        pub context_window_tokens: u32,
+        /// The engine heap's observed standing per memory domain at the last observation. Memory is
+        /// elastic, so this is not a fixed reservation.
+        pub memory_domains: Vec<ModelInstanceMemoryDomain>,
+        /// The places granted to the load's prompt groups at the last observation.
+        pub prompt_group_places: PromptGroupPlaces,
+        /// Where an elastic expert bank's experts are; absent for a load without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub streaming: Option<ModelStreamingStatus>,
+    }
+
+    /// The places a prompt group holds now, of the most it may take: each place runs one chunk of
+    /// a prompt in the group's pass. It holds at most its capacity.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "PromptGroupPlacesParts")]
+    pub struct PromptGroupPlaces {
+        #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
+        pub(super) held: NonZeroU64,
+        #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
+        pub(super) capacity: NonZeroU64,
+    }
+
+    /// Where an elastic expert bank's routed experts are at the last observation: the experts of
+    /// each routed layer it holds (its slots), between the floor it never shrinks below and the
+    /// ceiling it never grows past, at most every expert; its bytes in each memory domain; the
+    /// host-RAM tier holding cold experts beside it; the bytes of the experts in neither, read
+    /// from the model file on demand; the stored tables it holds; and its experts' last resize.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "ModelStreamingStatusParts")]
+    pub struct ModelStreamingStatus {
+        /// Each routed layer's experts.
+        #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
+        pub(super) experts: NonZeroU64,
+        pub(super) slots: u64,
+        pub(super) floor_slots: u64,
+        pub(super) ceiling_slots: u64,
+        /// The memory domains holding the bank, device memory first.
+        pub(super) tiers: Vec<StreamingTierStatus>,
+        /// The host-RAM tier a discrete device's bank keeps its cold experts in,
+        /// exclusive of the bank; absent on unified memory.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub(super) host: Option<StreamingHostStatus>,
+        /// The experts in neither the bank nor the host tier, as the model file
+        /// stores them.
+        pub(super) disk_bytes: u64,
+        /// The stored tables (n-gram tables) the bank holds beside its experts.
+        pub(super) tables: Vec<StreamingTableStatus>,
+        /// The experts' last resize; absent before their first.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub(super) last_resize: Option<StreamingResize>,
+    }
+
+    /// A stored table an expert bank holds: the records its slots use now, between the floor and
+    /// ceiling it resizes within; the bytes they hold; and its last resize.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "StreamingTableStatusParts")]
+    pub struct StreamingTableStatus {
+        pub(super) records: u64,
+        pub(super) floor_records: u64,
+        #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
+        pub(super) ceiling_records: NonZeroU64,
+        pub(super) bytes: u64,
+        /// Absent before the table's first resize.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub(super) last_resize: Option<StreamingResize>,
+    }
+
+    /// A discrete device's host-RAM tier, in its memory domain: its host slots now (each an expert
+    /// of every streamed layer) up to its ceiling, the host memory its records take, and its last
+    /// resize.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "StreamingHostStatusParts")]
+    pub struct StreamingHostStatus {
+        pub(super) memory_domain_id: crate::MemoryDomainId,
+        pub(super) slots: u64,
+        /// At most every expert; none beside the landing reserve where a
+        /// weight cap leaves the tier no slots.
+        pub(super) ceiling_slots: u64,
+        pub(super) bytes: u64,
+        /// Absent before the tier's first resize.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub(super) last_resize: Option<StreamingResize>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct StreamingTierStatus {
+        pub memory_domain_id: crate::MemoryDomainId,
+        pub bytes: u64,
+    }
+
+    /// A holding's finished resize, in its units (slots, records or host slots), at `atUnixMs`
+    /// (milliseconds since the Unix epoch): shrunk by `by` to `to` as memory grew short, or grown
+    /// by `by` from `from` into free memory. Each changes its size by at least one.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum StreamingResize {
+        #[serde(rename_all = "camelCase")]
+        Shrank {
+            to: u64,
+            #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
+            by: NonZeroU64,
+            at_unix_ms: u64,
+        },
+        #[serde(rename_all = "camelCase")]
+        Grew {
+            from: u64,
+            #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
+            by: NonZeroU64,
+            at_unix_ms: u64,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ModelReleaseReason {
+        UserStop,
+        IdleTimeout,
+        Replacement,
+        MemoryPressure,
+        Failure,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelStoppingAllocation {
+        Planned {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            allocation: Option<ModelLoadPlan>,
+        },
+        Resident {
+            allocation: ModelInstanceAllocation,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelInstanceFailure {
+        Operation {
+            code: String,
+            message: String,
+            retryable: bool,
+        },
+        /// The model fits this machine but could not be given its memory now.
+        MemoryShortage {
+            code: String,
+            message: String,
+            retryable: bool,
+            shortage: MemoryShortage,
+        },
+    }
+
+    /// Which memory domain could not admit a model load.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MemoryShortageDomain {
+        /// Dedicated GPU memory (VRAM).
+        GpuMemory,
+        /// Host system RAM (or unified memory).
+        SystemMemory,
+        /// Local storage volume.
+        Storage,
+    }
+
+    /// Why a model that fits the machine could not be given its memory.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum MemoryShortage {
+        /// Memory that cannot be moved is in the way of the load's claim in its limiting memory
+        /// domain. `available_bytes` is what the domain's ledger could give the claim there once
+        /// every cache yielded.
+        #[serde(rename_all = "camelCase")]
+        Blocked {
+            required_bytes: u64,
+            available_bytes: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            domain: Option<MemoryShortageDomain>,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelInstanceLifecycle {
+        #[serde(rename_all = "camelCase")]
+        Loading {
+            stage: ModelLoadStage,
+            /// The load's completed fraction in `[0, 1]`, by measured work: tuning, when the load
+            /// tunes, is the first half and weight import the rest. Monotonic within a load; only
+            /// `Ready` means the load is complete.
+            fraction: f32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            planned_allocation: Option<ModelLoadPlan>,
+        },
+        Ready {
+            allocation: ModelInstanceAllocation,
+            /// The primary device the worker opened and serves on (rank 0 for multi-GPU).
+            device: ModelLoadDevice,
+            /// All active devices the worker opened and serves on, in rank order.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            devices: Vec<ModelLoadDevice>,
+            /// Multi-GPU placement summary when assessed or loaded on a multi-GPU host.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            mesh: Option<ModelMeshPlacement>,
+        },
+        #[serde(rename_all = "camelCase")]
+        Stopping {
+            reason: ModelReleaseReason,
+            allocation: ModelStoppingAllocation,
+        },
+        Stopped {
+            reason: ModelReleaseReason,
+        },
+        Failed {
+            failure: ModelInstanceFailure,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelInstance {
+        pub id: ModelInstanceId,
+        pub model_id: ModelId,
+        pub lifecycle: ModelInstanceLifecycle,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelInstancesSnapshot {
+        pub revision: u64,
+        /// The latest terminal instance of each model in lifecycle-update order,
+        /// oldest first, followed by the current instance when present.
+        pub instances: Vec<ModelInstance>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelInstancesInvalidation {
+        pub revision: u64,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ModelFileRole {
+        Weights,
+        Projector,
+        Draft,
+        Mtp,
+        Auxiliary,
+    }
+
+    /// Native algorithm used by a speculative decoding stage.
+    ///
+    /// Method and artifact packaging are intentionally independent. The enclosing speculative bundle
+    /// declares whether the selected method is embedded in the target or supplied by a separate draft
+    /// package.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum SpeculativeMethod {
+        Mtp,
+        DFlash,
+        DFlash2,
+        DSpark,
+        LiLiCorr,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelFile {
+        pub id: ModelFileId,
+        #[cfg_attr(feature = "openapi", schema(value_type = String))]
+        pub path: PathBuf,
+        pub role: ModelFileRole,
+        pub size_bytes: u64,
+        /// Exact encoded tensor storage, when bounded GGUF inspection succeeded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tensor_storage_bytes: Option<u64>,
+        pub sha256: String,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelPackageSource {
+        HuggingFace {
+            repository: String,
+            revision: String,
+        },
+        Local {
+            #[cfg_attr(feature = "openapi", schema(value_type = String))]
+            path: PathBuf,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum ModelFileRelationship {
+        #[serde(rename_all = "camelCase")]
+        Shard {
+            file_id: ModelFileId,
+            index: u32,
+            count: u32,
+        },
+        #[serde(rename_all = "camelCase")]
+        ProjectorFor {
+            projector_file_id: ModelFileId,
+            weights_file_id: ModelFileId,
+        },
+        #[serde(rename_all = "camelCase")]
+        MtpFor {
+            mtp_file_id: ModelFileId,
+            weights_file_id: ModelFileId,
+        },
+        #[serde(rename_all = "camelCase")]
+        DraftFor {
+            draft_file_id: ModelFileId,
+            weights_file_id: ModelFileId,
+            method: SpeculativeMethod,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelPackageProperties {
+        pub format: String,
+        pub quantization: String,
+        pub quantization_name: String,
+        pub architecture: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub maximum_context_length: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub intrinsic_model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub intrinsic_quality_id: Option<String>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelPackage {
+        pub id: ModelPackageId,
+        pub source: ModelPackageSource,
+        pub files: Vec<ModelFile>,
+        pub relationships: Vec<ModelFileRelationship>,
+        pub properties: ModelPackageProperties,
+    }
+
+    impl ModelPackage {
+        /// The 1-based shard index declared for `file_id`, if any.
+        #[must_use]
+        pub fn shard_index(&self, file_id: &ModelFileId) -> Option<u32> {
+            self.relationships.iter().find_map(|relationship| {
+                if let ModelFileRelationship::Shard {
+                    file_id: id, index, ..
+                } = relationship
+                    && id == file_id
+                {
+                    Some(*index)
+                } else {
+                    None
+                }
+            })
+        }
+
+        /// The package's weights files in shard order (shard 1 first, ascending by shard index,
+        /// then path for unindexed files).
+        #[must_use]
+        pub fn ordered_weights(&self) -> Vec<&ModelFile> {
+            let mut weights: Vec<&ModelFile> = self
+                .files
+                .iter()
+                .filter(|file| file.role == ModelFileRole::Weights)
+                .collect();
+            weights.sort_by(|left, right| {
+                let left_shard = self.shard_index(&left.id);
+                let right_shard = self.shard_index(&right.id);
+                (
+                    left_shard != Some(1),
+                    left_shard.unwrap_or(u32::MAX),
+                    left.path.as_path(),
+                )
+                    .cmp(&(
+                        right_shard != Some(1),
+                        right_shard.unwrap_or(u32::MAX),
+                        right.path.as_path(),
+                    ))
+            });
+            weights
+        }
+
+        /// The package's primary weights file: the `Weights` file with `Shard { index: 1, .. }`,
+        /// or the sole `Weights` file if unsharded, falling back to minimum shard index then path.
+        #[must_use]
+        pub fn primary_weights(&self) -> Option<&ModelFile> {
+            self.ordered_weights().into_iter().next()
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelFailure {
+        pub code: String,
+        pub message: String,
+        pub retryable: bool,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum PackageValidation {
+        Pending,
+        Valid,
+        Invalid { failure: ModelFailure },
+        Unsupported { failure: ModelFailure },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum ModelPackageInstallationOrigin {
+        Magnitude,
+        HuggingFaceCache,
+        LmStudio,
+        LlamaCpp,
+        Ollama,
+        Folder,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct InstalledModelPackage {
+        pub package: ModelPackage,
+        #[cfg_attr(feature = "openapi", schema(value_type = String))]
+        pub path: PathBuf,
+        pub origin: ModelPackageInstallationOrigin,
+        pub validation: PackageValidation,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct InstalledModelPackagesResponse {
+        pub revision: u64,
+        pub reconciliation_complete: bool,
+        pub packages: Vec<InstalledModelPackage>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum ServableModelBundle {
+        Standalone {
+            package: ModelPackage,
+        },
+        #[serde(rename_all = "camelCase")]
+        SpeculativeDecoding {
+            target: ModelPackage,
+            draft_source: SpeculativeDraftSource,
+            method: SpeculativeMethod,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum SpeculativeDraftSource {
+        Embedded,
+        Separate { draft: ModelPackage },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ServingProfile {
+        pub context_length: u32,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelServingConfiguration {
+        pub bundle: ServableModelBundle,
+        pub profile: ServingProfile,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelReasoningCapabilities {
+        pub supported: bool,
+        pub efforts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub default_effort: Option<String>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelCapabilities {
+        pub vision: bool,
+        pub tools: bool,
+        pub structured_output: bool,
+        pub reasoning: ModelReasoningCapabilities,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelMetadata {
+        pub format: String,
+        pub architecture: String,
+        pub quantization: String,
+        pub quantization_name: String,
+        pub storage_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub maximum_context_length: Option<u32>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ReadyModel {
+        pub metadata: ModelMetadata,
+        pub profile: ServingProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub speculative_method: Option<SpeculativeMethod>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum EffectiveModel {
+        Ready { model: ReadyModel },
+        Unavailable { failure: ModelFailure },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum ModelInstallationOwnership {
+        Magnitude,
+        External,
+        Mixed,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelInstallation {
+        #[serde(rename_all = "camelCase")]
+        Resolved {
+            installed_bytes: u64,
+            #[cfg_attr(feature = "openapi", schema(value_type = String))]
+            primary_path: PathBuf,
+            ownership: ModelInstallationOwnership,
+        },
+        #[serde(rename_all = "camelCase")]
+        Unresolved {
+            installed_bytes: u64,
+            ownership: ModelInstallationOwnership,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ResolvedModelInstallation {
+        #[serde(rename_all = "camelCase")]
+        Resolved {
+            installed_bytes: u64,
+            #[cfg_attr(feature = "openapi", schema(value_type = String))]
+            primary_path: PathBuf,
+            ownership: ModelInstallationOwnership,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "architecture", rename_all = "camelCase", deny_unknown_fields)]
+    pub enum ModelParameterization {
+        Dense {
+            #[serde(rename = "totalParameters")]
+            total_parameters: u64,
+        },
+        MixtureOfExperts {
+            #[serde(rename = "totalParameters")]
+            total_parameters: u64,
+            #[serde(rename = "activeParameters")]
+            active_parameters: u64,
+        },
+    }
+
+    /// The lab that develops a model, from the catalog's lab table. `country` is its ISO 3166-1
+    /// alpha-2 code.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelDeveloper {
+        pub lab: LabId,
+        pub name: String,
+        pub country: String,
+    }
+
+    /// Whether Magnitude runs a model family now or will.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum ModelFamilyStatus {
+        Supported,
+        ComingSoon,
+    }
+
+    /// A family of models Magnitude runs, by the GGUF architectures its models declare; fine-tunes and
+    /// re-uploads of these architectures run too.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelFamily {
+        pub name: String,
+        pub developer: ModelDeveloper,
+        pub architectures: Vec<String>,
+        pub status: ModelFamilyStatus,
+    }
+
+    /// The projector bundled with a curated Explore quant, if it supports vision input.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ExploreProjector {
+        pub path: String,
+        pub size_bytes: u64,
+    }
+
+    /// The Hugging Face artifact for a curated Explore quant, sufficient to install it through
+    /// the unified Hugging Face add/download pipeline.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ExploreQuant {
+        pub repository: HuggingFaceRepositoryId,
+        pub path: HuggingFaceArtifactSelector,
+        pub revision: String,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub projector: Option<ExploreProjector>,
+        pub download_bytes: u64,
+    }
+
+    /// A curated Explore model's separately packaged drafter: its method, direct artifact reference,
+    /// publishing repository, and download size.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ExploreDrafter {
+        pub method: SpeculativeMethod,
+        pub reference: DrafterReference,
+        pub repository: HuggingFaceRepositoryId,
+        pub size_bytes: u64,
+    }
+
+    /// Read-only Explore overlay metadata for a recommended Hugging Face model variant.
+    /// `id` is its canonical Hugging Face model ID (`hf:<owner>/<repo>/<first-shard>`).
+    /// `group_id` groups quant variants of the same model into one recommendation ladder.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ExploreModel {
+        pub id: ModelId,
+        pub group_id: String,
+        pub display_name: String,
+        pub variant_label: String,
+        pub description: String,
+        pub release_date: ModelReleaseDate,
+        pub license: String,
+        pub source_urls: Vec<String>,
+        pub parameterization: ModelParameterization,
+        pub developer: ModelDeveloper,
+        pub intelligence: u32,
+        pub quant: ExploreQuant,
+        pub quantization_aware: bool,
+        pub desired: ReadyModel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter: Option<ExploreDrafter>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub legacy_aliases: Vec<String>,
+    }
+
+    /// Read-only Explore feed: recommended models, supported model families, and one-way legacy
+    /// alias migration maps for pre-upgrade `<base>:<variant>` model and drafter IDs.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ExploreResponse {
+        pub models: Vec<ExploreModel>,
+        pub families: Vec<ModelFamily>,
+        #[serde(default)]
+        pub legacy_aliases: std::collections::BTreeMap<String, ModelId>,
+        #[serde(default)]
+        pub legacy_drafter_aliases: std::collections::BTreeMap<String, DrafterReference>,
+    }
+
+    /// Where a scanned local model was found.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum FoundSource {
+        HuggingFaceCache,
+        LmStudio,
+        LlamaCpp,
+        Ollama,
+        Folder {
+            #[cfg_attr(feature = "openapi", schema(value_type = String))]
+            path: PathBuf,
+        },
+    }
+
+    /// How a local model came to be on this computer, which decides who owns its files.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum LocalModelOrigin {
+        Added {
+            repository: HuggingFaceRepositoryId,
+            commit: String,
+        },
+        Found {
+            source: FoundSource,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct LocalModelFile {
+        #[cfg_attr(feature = "openapi", schema(value_type = String))]
+        pub path: PathBuf,
+        pub size_bytes: u64,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum LocalModelState {
+        NotInstalled,
+        #[serde(rename_all = "camelCase")]
+        Ready {
+            installation: ResolvedModelInstallation,
+            model: ReadyModel,
+        },
+        #[serde(rename_all = "camelCase")]
+        Unavailable {
+            installation: ResolvedModelInstallation,
+            failure: ModelFailure,
+        },
+    }
+
+    /// A reason the engine raises, typed where it raises it. `DraftArchitecture` is a separate drafter
+    /// whose architecture no drafter family binds, such as a Nemotron-H MTP file. `UnsupportedFormat`
+    /// is the service's own: a found model whose files are not GGUF, such as an Ollama model stored for
+    /// its MLX runner.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum KnownUnsupportedReason {
+        Architecture {
+            architecture: String,
+        },
+        WeightTypes {
+            types: Vec<WeightTypeCount>,
+        },
+        RopeScaling {
+            kind: String,
+        },
+        UnrecognizedTensor {
+            name: String,
+        },
+        UnrecognizedMetadata {
+            key: String,
+        },
+        MissingMetadata {
+            key: String,
+        },
+        Tokenizer {
+            model: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            pre: Option<String>,
+        },
+        ChatTemplate,
+        KernelDomain {
+            backend: String,
+            entry: String,
+            statics: Vec<KernelStatic>,
+        },
+        Backend {
+            backend: String,
+        },
+        TargetMismatch {
+            detail: String,
+        },
+        TiedOutputHead,
+        DraftArchitecture {
+            architecture: String,
+        },
+        Unreadable,
+        UnsupportedFormat,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnrecognizedUnsupportedReason {
+        #[serde(rename = "_tag")]
+        pub tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub detail: Option<String>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct WeightTypeCount {
+        pub ggml_type: String,
+        pub tensor_count: u32,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct KernelStatic {
+        pub name: String,
+        pub value: u64,
+    }
+
+    /// The shape a drafter binds to. Requantizations, finetunes and abliterations keep it, so it
+    /// matches a model to its parent catalog model when nothing else does.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelFingerprint {
+        pub architecture: String,
+        pub block_count: u32,
+        pub embedding_length: u32,
+        pub head_count: u32,
+        pub head_count_kv: u32,
+        pub key_length: u32,
+        pub vocab_size: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub expert_count: Option<u32>,
+        pub tokenizer_digest: String,
+    }
+
+    /// Whether the engine binds a model's drafter. `None` means no drafter was configured.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum DrafterVerdict {
+        None,
+        #[serde(rename_all = "camelCase")]
+        Bound {
+            method: SpeculativeMethod,
+            memory_bytes: u64,
+        },
+        Rejected {
+            reasons: Vec<UnsupportedReason>,
+            detail: String,
+        },
+    }
+
+    /// Whether the engine binds a model's projector. `None` means the model has no projector; a
+    /// `Rejected` projector leaves the model assessed and served without it, taking text input only.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ProjectorVerdict {
+        None,
+        Bound,
+        Rejected {
+            reasons: Vec<UnsupportedReason>,
+            detail: String,
+        },
+    }
+
+    /// A drafter's files, independent of which model uses it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum DrafterReference {
+        Embedded,
+        HuggingFace {
+            repository: HuggingFaceRepositoryId,
+            commit: String,
+            path: String,
+        },
+        Local {
+            #[cfg_attr(feature = "openapi", schema(value_type = String))]
+            path: PathBuf,
+        },
+    }
+
+    /// Where a drafter candidate comes from, in the order automatic choice prefers: a separate drafter
+    /// in the model's own repository or folder, a curated Magnitude drafter, MTP heads built
+    /// into the model, then a drafter the user entered, which is never chosen automatically.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum DrafterCategory {
+        NextToModel,
+        CuratedDrafter,
+        BuiltIn,
+        Other,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum DrafterLineage {
+        Exact,
+        Lineage,
+        Fingerprint,
+        None,
+    }
+
+    /// Why a model's automatic drafter was withheld on this machine.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum DrafterWithheldReason {
+        /// The model does not fit this computer with its automatic drafter (or does not fit
+        /// plain).
+        DoesNotFit,
+    }
+
+    /// One drafter a model may use. `automatic` says whether automatic choice may take it: the engine
+    /// binds it, the user didn't enter it, and with it the model still fits when it fits without one.
+    /// `withheld_reason` names why an eligible bound candidate was not marked `automatic`.
+    /// The first automatic candidate, in order, is the preselected drafter.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct DrafterCandidate {
+        pub category: DrafterCategory,
+        pub reference: DrafterReference,
+        pub name: String,
+        pub label: String,
+        pub size_bytes: u64,
+        pub lineage: DrafterLineage,
+        pub verdict: DrafterVerdict,
+        pub automatic: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub withheld_reason: Option<DrafterWithheldReason>,
+        pub on_this_computer: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub method: Option<SpeculativeMethod>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum AttachedDrafterState {
+        Ready,
+        NotInstalled,
+        Rejected {
+            reasons: Vec<UnsupportedReason>,
+            detail: String,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct AttachedDrafter {
+        pub reference: DrafterReference,
+        /// How the engine binds it; a drafter it rejects has no method.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub method: Option<SpeculativeMethod>,
+        pub state: AttachedDrafterState,
+        pub update_available: bool,
+    }
+
+    /// The drafter a custom model should use: the recommended one, none, or an exact reference, whose
+    /// method the engine works out from the drafter and the model.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum DrafterChoice {
+        Auto,
+        None,
+        Reference { reference: DrafterReference },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct DrafterAttachment {
+        pub model_id: ModelId,
+        pub drafter: DrafterChoice,
+    }
+
+    /// A model's configured serving context: automatic (largest fitting rung at or above 32K) or a
+    /// fixed rung on the model's context ladder.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextChoice {
+        #[default]
+        Auto,
+        Fixed {
+            tokens: u32,
+        },
+    }
+
+    impl ContextChoice {
+        pub fn is_auto(&self) -> bool {
+            matches!(self, Self::Auto)
+        }
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextAttachment {
+        pub model_id: ModelId,
+        pub context: ContextChoice,
+    }
+
+    /// A model on this computer (added via Magnitude or found in an external location).
+    /// `drafter_pending`: its drafter choice is automatic and its automatic drafter isn't worked out
+    /// yet, so it has no drafter for now rather than none. `drafter_withheld`: its drafter choice is
+    /// automatic and the model only fits this computer without its recommended drafter, so it is
+    /// fetched and served without one. `update_commit` is set only for an added model whose
+    /// repository's `main` has moved to a commit where its target file has other content.
+    /// `legacy_aliases` are historical `<base>:<variant>` IDs or matching external `local:` IDs that
+    /// clients resolve to this model so references stored before an upgrade keep working.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct LocalModel {
+        pub model_id: ModelId,
+        pub origin: LocalModelOrigin,
+        pub display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub variant_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub variant_of: Option<ModelId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub developer: Option<ModelDeveloper>,
+        pub files: Vec<LocalModelFile>,
+        pub size_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub projector: Option<LocalModelFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter: Option<AttachedDrafter>,
+        pub drafter_pending: bool,
+        #[serde(default)]
+        pub drafter_withheld: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter_withheld_reason: Option<DrafterWithheldReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub recommended_drafter: Option<DrafterCandidate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub license: Option<String>,
+        pub profile: ServingProfile,
+        #[serde(default)]
+        pub context_choice: ContextChoice,
+        pub state: LocalModelState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub update_commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub legacy_aliases: Vec<String>,
+    }
+
+    /// A GGUF found on this computer that the engine cannot execute, or a directory inside a model
+    /// location that Magnitude can't read, which may hold more models.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct UnsupportedLocalModel {
+        pub display_name: String,
+        pub origin: LocalModelOrigin,
+        #[cfg_attr(feature = "openapi", schema(value_type = String))]
+        pub path: PathBuf,
+        pub reasons: Vec<UnsupportedReason>,
+        pub detail: String,
+    }
+
+    /// `models` are the local models to offer and assess; `hidden` are the ones the configuration
+    /// hides, listed so a client can unhide them, and never assessed. `unsupported` are GGUF groups
+    /// that cannot be read at all, and directories inside a location that cannot be read (the rest of
+    /// the location is still listed); a readable model the engine rejects stays in `models` with an
+    /// `Unsupported` assessment.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct LocalModelsResponse {
+        pub revision: u64,
+        pub reconciliation_complete: bool,
+        pub models: Vec<LocalModel>,
+        pub hidden: Vec<LocalModel>,
+        pub unsupported: Vec<UnsupportedLocalModel>,
+    }
+
+    /// The result of removing an added model's Magnitude-owned files. Files in external locations
+    /// are never touched, so the model may remain as found.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct LocalModelRemoval {
+        pub model_id: ModelId,
+        pub removed: bool,
+        pub freed_bytes: u64,
+    }
+
+    /// Magnitude-owned drafter packages removed because no model uses them any more.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct DrafterPruning {
+        pub removed: Vec<ModelPackageId>,
+        pub freed_bytes: u64,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum ModelRootKind {
+        HuggingFaceCache,
+        LmStudio,
+        LlamaCpp,
+        Ollama,
+        Folder,
+    }
+
+    /// One resolved location ICN scans. ACN resolves the paths; ICN never guesses them.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelRoot {
+        pub kind: ModelRootKind,
+        #[cfg_attr(feature = "openapi", schema(value_type = String))]
+        pub path: PathBuf,
+        pub enabled: bool,
+    }
+
+    /// A model added from Hugging Face: its repository and the path of its first shard, which its
+    /// `hf:` ID names (the other shards of a split model follow from that shard's name), the pinned
+    /// commit, and a projector path in the repository at it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct AddedModel {
+        pub repository: HuggingFaceRepositoryId,
+        pub path: HuggingFaceArtifactSelector,
+        pub revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub projector: Option<String>,
+    }
+
+    /// The whole local-models configuration ACN owns and hands to ICN, at spawn and after every
+    /// change. Applying it is idempotent.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct LocalModelsConfiguration {
+        pub roots: Vec<ModelRoot>,
+        pub added: Vec<AddedModel>,
+        pub hidden: Vec<ModelId>,
+        pub drafters: Vec<DrafterAttachment>,
+        #[serde(default)]
+        pub contexts: Vec<ContextAttachment>,
+    }
+
+    /// Files not yet added: a Hugging Face repository at a commit, or a local directory.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum CandidateSource {
+        HuggingFace {
+            repository: HuggingFaceRepositoryId,
+            commit: String,
+        },
+        Local {
+            #[cfg_attr(feature = "openapi", schema(value_type = String))]
+            path: PathBuf,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct CandidateFile {
+        pub path: String,
+        pub size_bytes: u64,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct CandidateDrafter {
+        pub reference: DrafterReference,
+        pub method: SpeculativeMethod,
+    }
+
+    /// A target (shards in order), projector and drafter, by paths relative to `source`.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelCandidate {
+        pub source: CandidateSource,
+        pub target: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub projector: Option<CandidateFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter: Option<CandidateDrafter>,
+        #[serde(default, skip_serializing_if = "ContextChoice::is_auto")]
+        pub context: ContextChoice,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum CandidateInspectionRequest {
+        HuggingFace {
+            repository: HuggingFaceRepositoryId,
+            revision: String,
+        },
+        Local {
+            #[cfg_attr(feature = "openapi", schema(value_type = String))]
+            path: PathBuf,
+        },
+    }
+
+    /// One version of a candidate. `download_bytes` is what adding it downloads before any drafter:
+    /// its files and the repository's projector, or nothing when it is already on this computer or
+    /// is a local file used in place.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct CandidateVersion {
+        pub label: String,
+        pub model_id: ModelId,
+        pub files: Vec<CandidateFile>,
+        pub size_bytes: u64,
+        pub download_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub assessment: Option<ModelAssessment>,
+        pub recommended: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub on_this_computer: Option<ModelId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter: Option<DrafterCandidate>,
+    }
+
+    /// The repository step: every version with the engine's verdict, or why none can run.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct CandidateInspection {
+        pub source: CandidateSource,
+        pub display_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub license: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub variant_of: Option<ModelId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub developer: Option<ModelDeveloper>,
+        pub versions: Vec<CandidateVersion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub projector: Option<CandidateFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub unsupported_architecture: Option<Vec<UnsupportedReason>>,
+    }
+
+    /// What an inspection is doing, with how much of it is done: reading each file's GGUF header,
+    /// checking each version against this computer, then checking the drafters of the version it
+    /// recommends. A drafter total counts the drafter checks known so far, so it can grow.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum CandidateInspectionPhase {
+        ReadingHeaders { completed: u32, total: u32 },
+        CheckingVersions { completed: u32, total: u32 },
+        CheckingDrafters { version: String, completed: u32, total: u32 },
+    }
+
+    /// A version as an inspection in progress knows it: its label and size, and its plain verdict
+    /// once checked. While headers are read, the rows are the repository's GGUFs named by their files;
+    /// from the version checks on, they are the versions the inspection returns.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct CandidateVersionProgress {
+        pub label: String,
+        pub size_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub assessment: Option<ModelAssessment>,
+    }
+
+    /// How far an inspection has got, each version's verdict included as soon as it is known.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct CandidateInspectionProgress {
+        pub phase: CandidateInspectionPhase,
+        pub versions: Vec<CandidateVersionProgress>,
+    }
+
+    /// One event of an inspection's stream: progress, in order, then the inspection itself.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum CandidateInspectionEvent {
+        Progress { progress: CandidateInspectionProgress },
+        Inspected { inspection: CandidateInspection },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum DrafterCandidatesRequest {
+        Candidate {
+            candidate: ModelCandidate,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            other: Option<String>,
+        },
+        #[serde(rename_all = "camelCase")]
+        Model {
+            model_id: ModelId,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            other: Option<String>,
+        },
+    }
+
+    /// Drafter candidates for one target, in the product's category order. `entered` is the listed
+    /// reference the request's different drafter resolves to: a listed candidate that is the same file
+    /// (a catalog drafter by its package, otherwise the same repository, commit and path), else the
+    /// different drafter's own Other row; absent without a different drafter.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct DrafterCandidatesResponse {
+        pub candidates: Vec<DrafterCandidate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub entered: Option<DrafterReference>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextCandidatesRequest {
+        Candidate {
+            candidate: ModelCandidate,
+        },
+        #[serde(rename_all = "camelCase")]
+        Model {
+            model_id: ModelId,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ContextDrafterEffect {
+        Unlocks { method: SpeculativeMethod },
+        Withholds { method: SpeculativeMethod },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextRungPreview {
+        pub tokens: u32,
+        pub is_native: bool,
+        pub fits: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub shortfall_bytes: Option<u64>,
+        pub memory_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub placement: Option<ModelPlacement>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub residency: Option<ModelResidency>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub drafter_effect: Option<ContextDrafterEffect>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ContextCandidatesResponse {
+        pub native_limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub auto_rung: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub auto_shortfall_bytes: Option<u64>,
+        pub rungs: Vec<ContextRungPreview>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ModelOptimizationStage {
+        Waiting,
+        Preparing,
+        Compiling,
+        Tuning,
+    }
+
+    /// Kernel tuning after a verified download, in tuning work units. `Waiting` has not finished and
+    /// waits for the device, which a resident or loading model holds (0 of 0); `Preparing` opens the
+    /// device and counts the units (0 of 0); `device` is the device a load would select, once
+    /// previewed. A load of the model whose own Prepare tunes reports that Prepare's progress.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelOptimizationProgress {
+        pub stage: ModelOptimizationStage,
+        pub completed: u64,
+        pub total: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub device: Option<ModelLoadDevice>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum ModelPackageOperand {
+        #[serde(rename_all = "camelCase")]
+        Installed { package_id: ModelPackageId },
+        #[serde(rename_all = "camelCase")]
+        SourceBacked { package: ModelPackage },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum ModelBundleInput {
+        #[serde(rename_all = "camelCase")]
+        Standalone { package: ModelPackageOperand },
+        #[serde(rename_all = "camelCase")]
+        SpeculativeDecoding {
+            target: ModelPackageOperand,
+            draft_source: SpeculativeDraftSourceInput,
+            method: SpeculativeMethod,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum SpeculativeDraftSourceInput {
+        Embedded,
+        Separate { draft: ModelPackageOperand },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelAssessmentProfile {
+        pub profile: ServingProfile,
+        pub performance_context_tokens: Vec<u32>,
+        #[serde(default, skip_serializing_if = "ContextChoice::is_auto")]
+        pub context_choice: ContextChoice,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelAssessmentSubject {
+        pub model_id: ModelId,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct MemoryAssessment {
+        pub memory_domain_id: crate::MemoryDomainId,
+        pub capacity_bytes: u64,
+        pub required_bytes: u64,
+        pub remaining_bytes: i64,
+    }
+
+    /// What a fitting model's required memory holds across every domain: its weights, the
+    /// conversation's state at the served context, and everything else the load holds.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct MemoryBreakdown {
+        pub weights_bytes: u64,
+        pub context_bytes: u64,
+        pub overhead_bytes: u64,
+    }
+
+    /// Where a fitting model's weights are held as it runs, as its files store them, so the four sum
+    /// to its weights: `device_bytes` in the serving device's memory (GPU memory, or unified memory on
+    /// Apple silicon); `host_bytes` in host RAM beside a discrete device; `disk_bytes` the routed
+    /// experts neither holds, streamed from the model file as steps miss them; `lookup_disk_bytes` the
+    /// rows of tables read by row (an embedding) that host RAM has no room to cache beside the model,
+    /// which each token looks up a few rows of on disk. What it holds beside its weights is its memory
+    /// breakdown's.
+    /// Multi-GPU placement details for an assessed or loaded model.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelMeshPlacement {
+        pub gpu_count: u32,
+        #[serde(default)]
+        pub devices: Vec<crate::HardwareDeviceId>,
+        #[serde(default)]
+        pub split_percents: Vec<u8>,
+        #[serde(default)]
+        pub gpu_split_bytes: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub interconnect: Option<crate::HardwareInterconnect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub single_gpu_reason: Option<String>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelPlacement {
+        pub device_bytes: u64,
+        pub host_bytes: u64,
+        pub disk_bytes: u64,
+        pub lookup_disk_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub mesh: Option<ModelMeshPlacement>,
+    }
+
+    /// An estimated decode speed at one context depth, in tokens per second per conversation, from
+    /// the costs measured of this machine's selected executor: what the engine's own kernels achieve
+    /// on it.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct PerformanceEvidence {
+        pub context_tokens: u32,
+        pub estimated_tokens_per_second: f64,
+    }
+
+    /// A fitting model's speed estimates from this machine's measurements.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelPerformance {
+        /// This machine's measurements do not exist yet: the measurement job has not stored them.
+        Pending,
+        /// A measurement the estimate needs could not be taken on this machine.
+        Unavailable { failure: ModelFailure },
+        /// One decode-speed estimate per requested depth, ascending.
+        Estimated { samples: Vec<PerformanceEvidence> },
+    }
+
+    /// How a fitting model holds its weights, and its decode speed held that way.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelResidency {
+        /// Every weight in memory.
+        Resident { performance: ModelPerformance },
+        /// The routed experts streamed through an expert bank (`bank`). `performance` is at the
+        /// bank's slots; `floor_performance` is at its floor.
+        #[serde(rename_all = "camelCase")]
+        Streamed {
+            bank: StreamedBank,
+            performance: ModelPerformance,
+            floor_performance: ModelPerformance,
+        },
+    }
+
+    /// A streamed fit's expert bank: of each routed layer's `experts`, at least `floorSlots` in
+    /// memory, growing to `slots` where this machine's memory allows, fewer than every expert; and
+    /// where the experts it lacks are kept (`coldExperts`).
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "StreamedBankParts")]
+    pub struct StreamedBank {
+        #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
+        pub(super) experts: NonZeroU64,
+        pub(super) slots: u64,
+        pub(super) floor_slots: u64,
+        pub(super) cold_experts: ColdExperts,
+    }
+
+    /// Where a streamed fit keeps the experts its bank lacks.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ColdExperts {
+        /// Read from the model file on demand (unified memory).
+        Disk,
+        /// In a host-RAM tier as host memory lets it grow, the rest read from the model file (a
+        /// discrete device). `cache_bytes` is what the tier holds past its floor: cache the load
+        /// grows into free host RAM, which no memory domain's required bytes count.
+        #[serde(rename_all = "camelCase")]
+        HostRam { cache_bytes: u64 },
+    }
+
+    /// The state of the measurement job, which measures this machine's selected executor in a
+    /// worker process of its own, so that speed estimates can be made. It runs while no model is
+    /// loading or being optimized, and while no request holds a loaded model, beside which it runs
+    /// once that model has made room for it. It moves from `Unmeasured` to `Measuring`, then to
+    /// `Measured`, or to `Failed` and back to `Measuring` at its retry, or back to `Unmeasured` when
+    /// a load or a request preempts the job.
+    /// Phase of the one-time hardware benchmark job, advancing monotonically.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum MeasurementPhase {
+        /// Baseline GPU/CPU compute, attention, and dispatch probes.
+        Baseline,
+        /// Memory transfer, expert conversion, and SSD read speed probes.
+        MemoryAndStorage,
+        /// Decode token-generation kernel probes.
+        TokenGeneration,
+        /// Prompt-processing kernel probes.
+        PromptProcessing,
+        /// Long-context KV-cache attention probes.
+        LongContextAttention,
+    }
+
+    /// Standing progress reported while the hardware benchmark job runs.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct MeasurementProgress {
+        pub completed: u32,
+        pub total: u32,
+        pub phase: MeasurementPhase,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum MeasurementState {
+        /// Measurements are missing and no job has run yet: it waits for the device to be free.
+        Unmeasured,
+        /// A job is measuring this machine.
+        #[serde(rename_all = "camelCase")]
+        Measuring {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            progress: Option<MeasurementProgress>,
+        },
+        /// Every measurement that estimates read is stored, or recorded as unobtainable on this
+        /// machine.
+        Measured,
+        /// The last job did not store every measurement; the next starts at `retry_at`
+        /// (milliseconds since the Unix epoch).
+        #[serde(rename_all = "camelCase")]
+        Failed { retry_at: u64 },
+    }
+
+    /// The highest context rung below 32K at which an otherwise `DoesNotFit` model still fits.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct TightFitContext {
+        pub tokens: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub estimated_tokens_per_second: Option<f64>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum ModelAssessment {
+        /// A fitting model at `served`, the largest context tier within `profile` at which its
+        /// standard workload fits this computer, where it is placed by tier, how it holds its weights,
+        /// and its decode-speed estimates held that way up to `served`.
+        #[serde(rename_all = "camelCase")]
+        Fits {
+            profile: ServingProfile,
+            served: ServingProfile,
+            assessment_id: ModelAssessmentId,
+            memory: Vec<MemoryAssessment>,
+            memory_breakdown: MemoryBreakdown,
+            placement: ModelPlacement,
+            residency: ModelResidency,
+            projector: ProjectorVerdict,
+            drafter: DrafterVerdict,
+        },
+        /// A model that fits at no context tier: `deficit_bytes` is its shortfall at the smallest,
+        /// `shortfall`.
+        #[serde(rename_all = "camelCase")]
+        DoesNotFit {
+            profile: ServingProfile,
+            shortfall: ServingProfile,
+            assessment_id: ModelAssessmentId,
+            memory: Vec<MemoryAssessment>,
+            limiting_resource: String,
+            deficit_bytes: u64,
+            projector: ProjectorVerdict,
+            drafter: DrafterVerdict,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            tight_fit_context: Option<TightFitContext>,
+        },
+        /// The engine cannot execute a custom model, with every reason it found. A catalog model is
+        /// never unsupported: the pool drops a catalog target the engine cannot execute as a release
+        /// defect. An unreadable file has no serving profile.
+        Unsupported {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            profile: Option<ServingProfile>,
+            reasons: Vec<UnsupportedReason>,
+            detail: String,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum ModelAssessmentEntryState {
+        Assessing,
+        #[serde(rename_all = "camelCase")]
+        Assessed {
+            capabilities: ModelCapabilities,
+            template_fingerprint: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            fingerprint: Option<ModelFingerprint>,
+            #[serde(default)]
+            drafter_withheld: bool,
+            #[serde(default)]
+            context_choice: ContextChoice,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[cfg_attr(feature = "openapi", schema(nullable = false))]
+            drafter_withheld_reason: Option<DrafterWithheldReason>,
+            profiles: Vec<ModelAssessment>,
+        },
+        Dropped,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelAssessmentEntry {
+        pub subject: ModelAssessmentSubject,
+        pub state: ModelAssessmentEntryState,
+    }
+
+    /// Model assessments snapshot. `Pending` until local models have been reconciled.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
+    pub enum ModelAssessmentDomainSnapshot {
+        #[serde(rename_all = "camelCase")]
+        Pending { source_revision: u64 },
+        #[serde(rename_all = "camelCase")]
+        Available {
+            source_revision: u64,
+            entries: Vec<ModelAssessmentEntry>,
+        },
+    }
+
+    /// Every model assessment in the service's current environment: its structure is established at
+    /// service start, and its identity changes when the measurement job stores this machine's
+    /// measurements.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelAssessmentsSnapshot {
+        pub revision: u64,
+        pub environment_id: AssessmentEnvironmentId,
+        pub models: ModelAssessmentDomainSnapshot,
+        /// Whether this machine's measurements, which speed estimates read, exist.
+        pub measurement: MeasurementState,
+    }
+
+    /// A download of a model's `part`, by intent: the service works out its files from the
+    /// local-models configuration and keeps the request until it ends, resolving it again after a
+    /// restart. Every `ModelDownload` it produces is for `model_id`.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct StartModelDownloadRequest {
+        pub model_id: ModelId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub part: Option<LocalModelPart>,
+    }
+
+    /// Which part of a model a download fetches: without one, an added model's files at its pinned
+    /// commit with the drafter it downloads with; `Projector`, only its vision projector; `Drafter`,
+    /// only the drafter its choice resolves to; `Update`, an added model's files at the commit its
+    /// repository has moved to.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    pub enum LocalModelPart {
+        Projector,
+        Drafter,
+        Update,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "_tag", rename_all = "PascalCase")]
+    pub enum ModelDownloadState {
+        #[serde(rename_all = "camelCase")]
+        Pending {
+            completed_bytes: u64,
+            total_bytes: u64,
+        },
+        #[serde(rename_all = "camelCase")]
+        Downloading {
+            stage: DownloadStage,
+            completed_bytes: u64,
+            total_bytes: u64,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            bytes_per_second: Option<u64>,
+        },
+        Optimizing {
+            progress: ModelOptimizationProgress,
+        },
+        Completed,
+        #[serde(rename_all = "camelCase")]
+        Failed {
+            completed_bytes: u64,
+            total_bytes: u64,
+            failure: DownloadFailure,
+            acknowledged: bool,
+        },
+        #[serde(rename_all = "camelCase")]
+        Cancelled {
+            completed_bytes: u64,
+            total_bytes: u64,
+        },
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelDownload {
+        pub id: ModelDownloadId,
+        pub bundle: ServableModelBundle,
+        pub for_model: ModelId,
+        pub state: ModelDownloadState,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct StartModelDownloadResponse {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        pub download: Option<ModelDownload>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ModelDownloadsResponse {
+        pub downloads: Vec<ModelDownload>,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelLoadPlan {
+        /// The engine-resolved supported maximum context: the serving ceiling.
+        pub context_window_tokens: u32,
+        /// The load's startup peak claim in the selected device's allocation domain (system RAM or
+        /// dedicated VRAM). It excludes future context growth, which is claimed as history grows.
+        pub required_memory_bytes: u64,
+        pub device: ModelLoadDevice,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub devices: Vec<ModelLoadDevice>,
+    }
+
+    /// The execution device a model load uses.
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct ModelLoadDevice {
+        pub id: crate::HardwareDeviceId,
+        pub backend: crate::ExecutionBackend,
+    }
+
+    #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ModelLoadStage {
+        /// Waiting for memory admission.
+        Queued,
+        /// Resolving, planning and opening the device.
+        Preparing,
+        /// Compiling baseline kernels for the device; only a cold load enters it.
+        Compiling,
+        /// Tuning kernels for the device; only a load that tunes enters it.
+        Optimizing,
+        /// Loading/qualifying compiled programs and planning execution graphs.
+        Initializing,
+        LoadingWeights,
+        /// State allocation, warm-up and readiness verification.
+        Finalizing,
+    }
 }
-
-string_id!(ModelFileId);
-string_id!(ModelPackageId);
-string_id!(ModelDownloadId);
-string_id!(ModelAssessmentId);
-string_id!(AssessmentEnvironmentId);
-string_id!(ModelInstanceId);
-string_id!(CatalogInstallationOperationId);
-
-/// A model's identity. Two `local:` IDs are the same model exactly when their hashes match: the
-/// label is for reading only, so equality, order and hashing ignore it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-#[derive(Debug, Clone)]
-pub struct ModelId(String);
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CatalogBaseId(String);
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CatalogVariantId(String);
-
-/// A canonical Hugging Face model repository (`owner/repository`).
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HuggingFaceRepositoryId(String);
-
-/// The repository-relative GGUF weights selector used in a Hugging Face model identity.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct HuggingFaceArtifactSelector(String);
-
-/// The identity of a custom model with no Hugging Face identity: the first
-/// [`LocalModelHash::LENGTH`] lowercase hex characters of its content digest.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocalModelHash(String);
-
-/// The readable part of a `local:` ID (`<name>-<quant>`), which never identifies the model.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema), schema(value_type = String))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocalModelLabel(String);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid model ID: {message}")]
@@ -101,63 +2139,6 @@ fn validate_normalized_component(value: &str, label: &str) -> Result<(), ModelId
         )));
     }
     Ok(())
-}
-
-impl CatalogBaseId {
-    pub fn new(value: impl Into<String>) -> Result<Self, ModelIdError> {
-        let value = value.into();
-        validate_normalized_component(&value, "catalog base")?;
-        if matches!(value.as_str(), "hf" | "local") || value.contains(':') || value.contains('/') {
-            return Err(model_id_error(
-                "catalog base must be one identity component other than hf or local",
-            ));
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for CatalogBaseId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl CatalogVariantId {
-    pub fn new(value: impl Into<String>) -> Result<Self, ModelIdError> {
-        let value = value.into();
-        let mut components = value.split(':');
-        let format = components.next().unwrap_or_default();
-        let quality = components.next().unwrap_or_default();
-        if components.next().is_some() {
-            return Err(model_id_error(
-                "catalog variant must have format and quality components",
-            ));
-        }
-        validate_normalized_component(format, "catalog variant format")?;
-        validate_normalized_component(quality, "catalog variant quality")?;
-        if format.contains('/') || quality.contains('/') {
-            return Err(model_id_error(
-                "catalog variant components must not contain slashes",
-            ));
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for CatalogVariantId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
 }
 
 impl LocalModelHash {
@@ -267,8 +2248,7 @@ impl<'de> Deserialize<'de> for HuggingFaceRepositoryId {
 impl HuggingFaceArtifactSelector {
     pub fn new(value: impl Into<String>) -> Result<Self, ModelIdError> {
         let value = value.into();
-        let path = Path::new(&value);
-        if path.is_absolute() || value.starts_with('/') {
+        if value.starts_with('/') {
             return Err(model_id_error(
                 "artifact selector must be repository-relative",
             ));
@@ -283,20 +2263,7 @@ impl HuggingFaceArtifactSelector {
                 "artifact selector must identify a GGUF file",
             ));
         }
-        if value.split('/').any(|component| component.is_empty()) {
-            return Err(model_id_error(
-                "artifact selector must not contain empty components",
-            ));
-        }
-        for component in path.components() {
-            let Component::Normal(component) = component else {
-                return Err(model_id_error(
-                    "artifact selector must be a normalized relative path",
-                ));
-            };
-            let component = component
-                .to_str()
-                .ok_or_else(|| model_id_error("artifact selector must be valid UTF-8"))?;
+        for component in value.split('/') {
             validate_normalized_component(component, "artifact selector component")?;
         }
         Ok(Self(value))
@@ -328,10 +2295,6 @@ impl<'de> Deserialize<'de> for HuggingFaceArtifactSelector {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ParsedModelId {
-    Catalog {
-        base_id: CatalogBaseId,
-        variant_id: CatalogVariantId,
-    },
     HuggingFace {
         repository_id: HuggingFaceRepositoryId,
         artifact_selector: HuggingFaceArtifactSelector,
@@ -343,11 +2306,6 @@ pub enum ParsedModelId {
 }
 
 impl ModelId {
-    #[must_use]
-    pub fn catalog(base_id: &CatalogBaseId, variant_id: &CatalogVariantId) -> Self {
-        Self(format!("{}:{}", base_id.0, variant_id.0))
-    }
-
     #[must_use]
     pub fn hugging_face(
         repository_id: &HuggingFaceRepositoryId,
@@ -361,7 +2319,7 @@ impl ModelId {
         Self(format!("local:{}:{}", label.0, hash.0))
     }
 
-    /// What names the model: a `local:` ID's hash, or any other ID whole.
+    /// What names the model: a `local:` ID's hash, or an `hf:` ID whole.
     fn identity(&self) -> (bool, &str) {
         match self.0.strip_prefix("local:").and_then(|rest| rest.rsplit_once(':')) {
             Some((_, hash)) => (true, hash),
@@ -411,13 +2369,9 @@ fn parse_model_id(value: &str) -> Result<ParsedModelId, ModelIdError> {
         });
     }
 
-    let mut components = value.splitn(2, ':');
-    let base_id = CatalogBaseId::new(components.next().unwrap_or_default())?;
-    let variant_id = CatalogVariantId::new(components.next().unwrap_or_default())?;
-    Ok(ParsedModelId::Catalog {
-        base_id,
-        variant_id,
-    })
+    Err(model_id_error(
+        "model ID must begin with hf: or local:",
+    ))
 }
 
 impl fmt::Display for ModelId {
@@ -494,8 +2448,6 @@ macro_rules! impl_validated_string {
     };
 }
 
-impl_validated_string!(CatalogBaseId, CatalogBaseId::new);
-impl_validated_string!(CatalogVariantId, CatalogVariantId::new);
 impl_validated_string!(LocalModelHash, LocalModelHash::new);
 impl_validated_string!(LocalModelLabel, LocalModelLabel::new);
 
@@ -504,7 +2456,7 @@ mod model_id_tests {
     use std::str::FromStr;
 
     use super::{
-        CatalogBaseId, CatalogVariantId, LocalModelHash, LocalModelLabel, ModelId, ParsedModelId,
+        HuggingFaceArtifactSelector, LocalModelHash, LocalModelLabel, ModelId, ParsedModelId,
     };
 
     #[test]
@@ -545,18 +2497,30 @@ mod model_id_tests {
     }
 
     #[test]
-    fn composes_and_parses_catalog_identity_components() {
-        let base = CatalogBaseId::new("qwen3.5-4b").expect("base");
-        let variant = CatalogVariantId::new("gguf:q4").expect("variant");
-        let id = ModelId::catalog(&base, &variant);
-        assert_eq!(id.as_str(), "qwen3.5-4b:gguf:q4");
-        assert_eq!(
-            id.parsed(),
-            ParsedModelId::Catalog {
-                base_id: base,
-                variant_id: variant,
-            }
-        );
+    fn artifact_selector_rejects_traversal_and_interior_dot_segments() {
+        for value in [
+            "./model.gguf",
+            "sub/./model.gguf",
+            "sub/../model.gguf",
+            "../model.gguf",
+        ] {
+            assert!(
+                HuggingFaceArtifactSelector::new(value).is_err(),
+                "accepted {value}"
+            );
+        }
+        assert!(HuggingFaceArtifactSelector::new("sub/model.gguf").is_ok());
+    }
+
+    #[test]
+    fn rejects_legacy_catalog_form_as_canonical_model_id() {
+        for value in [
+            "qwen3.5-4b:gguf:q4",
+            "LOCAL:model:41ad09c2e7f3",
+            "local:gguf:q4",
+        ] {
+            assert!(ModelId::from_str(value).is_err(), "accepted {value}");
+        }
     }
 
     #[test]
@@ -602,28 +2566,8 @@ mod model_id_tests {
         ] {
             assert!(ModelId::from_str(value).is_err(), "accepted {value}");
         }
-        // Only the lowercase prefix makes a local ID; this is a catalog ID's shape.
-        assert!(matches!(
-            ModelId::from_str("LOCAL:model:41ad09c2e7f3").unwrap().parsed(),
-            ParsedModelId::Catalog { .. }
-        ));
-    }
-
-    #[test]
-    fn reserves_local_and_hf_as_catalog_bases() {
-        assert!(CatalogBaseId::new("local").is_err());
-        assert!(CatalogBaseId::new("hf").is_err());
-        assert!(ModelId::from_str("local:gguf:q4").is_err());
     }
 }
-
-#[cfg_attr(
-    feature = "openapi",
-    derive(utoipa::ToSchema),
-    schema(value_type = String, format = Date)
-)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModelReleaseDate(String);
 
 impl ModelReleaseDate {
     pub fn new(value: impl Into<String>) -> Result<Self, String> {
@@ -716,33 +2660,6 @@ mod model_release_date_tests {
     }
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelInstanceMemoryDomain {
-    pub memory_domain_id: crate::MemoryDomainId,
-    pub model_bytes: u64,
-    pub context_bytes: u64,
-    pub compute_bytes: u64,
-    pub auxiliary_bytes: u64,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelInstanceAllocation {
-    pub context_window_tokens: u32,
-    /// The engine heap's observed standing per memory domain at the last observation. Memory is
-    /// elastic, so this is not a fixed reservation.
-    pub memory_domains: Vec<ModelInstanceMemoryDomain>,
-    /// The places granted to the load's prompt groups at the last observation.
-    pub prompt_group_places: PromptGroupPlaces,
-    /// Where an elastic expert bank's experts are; absent for a load without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub streaming: Option<ModelStreamingStatus>,
-}
-
 /// A contract bound a value breaks: the rule, in words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfBounds(pub &'static str);
@@ -762,18 +2679,6 @@ impl OutOfBounds {
     }
 }
 
-/// The places a prompt group holds now, of the most it may take: each place runs one chunk of
-/// a prompt in the group's pass. It holds at most its capacity.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "PromptGroupPlacesParts")]
-pub struct PromptGroupPlaces {
-    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
-    held: NonZeroU64,
-    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
-    capacity: NonZeroU64,
-}
-
 /// [`PromptGroupPlaces`]' fields, before their bound is checked.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -790,39 +2695,6 @@ impl TryFrom<PromptGroupPlacesParts> for PromptGroupPlaces {
         OutOfBounds::check(held <= capacity, "a prompt group holds at most its capacity")?;
         Ok(Self { held, capacity })
     }
-}
-
-/// Where an elastic expert bank's routed experts are at the last observation: the experts of
-/// each routed layer it holds (its slots), between the floor it never shrinks below and the
-/// ceiling it never grows past, at most every expert; its bytes in each memory domain; the
-/// host-RAM tier holding cold experts beside it; the bytes of the experts in neither, read
-/// from the model file on demand; the stored tables it holds; and its experts' last resize.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "ModelStreamingStatusParts")]
-pub struct ModelStreamingStatus {
-    /// Each routed layer's experts.
-    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
-    experts: NonZeroU64,
-    slots: u64,
-    floor_slots: u64,
-    ceiling_slots: u64,
-    /// The memory domains holding the bank, device memory first.
-    tiers: Vec<StreamingTierStatus>,
-    /// The host-RAM tier a discrete device's bank keeps its cold experts in,
-    /// exclusive of the bank; absent on unified memory.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    host: Option<StreamingHostStatus>,
-    /// The experts in neither the bank nor the host tier, as the model file
-    /// stores them.
-    disk_bytes: u64,
-    /// The stored tables (n-gram tables) the bank holds beside its experts.
-    tables: Vec<StreamingTableStatus>,
-    /// The experts' last resize; absent before their first.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    last_resize: Option<StreamingResize>,
 }
 
 /// [`ModelStreamingStatus`]' fields, before their bounds are checked.
@@ -861,25 +2733,12 @@ impl TryFrom<ModelStreamingStatusParts> for ModelStreamingStatus {
             floor_slots <= slots && slots <= ceiling_slots && ceiling_slots <= experts.get(),
             "an expert bank holds between its floor and its ceiling, at most every expert",
         )?;
+        OutOfBounds::check(
+            host.as_ref().is_none_or(|h| h.ceiling_slots <= experts.get()),
+            "a host tier holds at most every expert",
+        )?;
         Ok(Self { experts, slots, floor_slots, ceiling_slots, tiers, host, disk_bytes, tables, last_resize })
     }
-}
-
-/// A stored table an expert bank holds: the records its slots use now, between the floor and
-/// ceiling it resizes within; the bytes they hold; and its last resize.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "StreamingTableStatusParts")]
-pub struct StreamingTableStatus {
-    records: u64,
-    floor_records: u64,
-    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
-    ceiling_records: NonZeroU64,
-    bytes: u64,
-    /// Absent before the table's first resize.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    last_resize: Option<StreamingResize>,
 }
 
 /// [`StreamingTableStatus`]' fields, before their bounds are checked.
@@ -907,25 +2766,6 @@ impl TryFrom<StreamingTableStatusParts> for StreamingTableStatus {
     }
 }
 
-/// A discrete device's host-RAM tier, in its memory domain: its host slots now (each an expert
-/// of every streamed layer) up to its ceiling, the host memory its records take, and its last
-/// resize.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "StreamingHostStatusParts")]
-pub struct StreamingHostStatus {
-    memory_domain_id: crate::MemoryDomainId,
-    slots: u64,
-    /// At most every expert; none beside the landing reserve where a
-    /// weight cap leaves the tier no slots.
-    ceiling_slots: u64,
-    bytes: u64,
-    /// Absent before the tier's first resize.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    last_resize: Option<StreamingResize>,
-}
-
 /// [`StreamingHostStatus`]' fields, before their bound is checked.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -946,55 +2786,6 @@ impl TryFrom<StreamingHostStatusParts> for StreamingHostStatus {
         OutOfBounds::check(slots <= ceiling_slots, "a host tier holds at most its ceiling")?;
         Ok(Self { memory_domain_id, slots, ceiling_slots, bytes, last_resize })
     }
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StreamingTierStatus {
-    pub memory_domain_id: crate::MemoryDomainId,
-    pub bytes: u64,
-}
-
-/// Why the engine shrank an expert bank's holding.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamingShrinkCause {
-    /// Memory fell under pressure.
-    Reclaim,
-    /// A live request's claim needed the memory.
-    LiveClaim,
-    /// Something worth more to serving than the holding's slots took the
-    /// memory.
-    Rebalance,
-    /// The service's measurement of this machine needed room beside the
-    /// model while it was idle.
-    Measurement,
-}
-
-/// A holding's finished resize, in its units (slots, records or host slots), at `atUnixMs`
-/// (milliseconds since the Unix epoch): shrunk by `by` to `to`, for its cause, or grown by `by`
-/// from `from` into free memory. Each changes its size by at least one.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum StreamingResize {
-    #[serde(rename_all = "camelCase")]
-    Shrank {
-        cause: StreamingShrinkCause,
-        to: u64,
-        #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
-        by: NonZeroU64,
-        at_unix_ms: u64,
-    },
-    #[serde(rename_all = "camelCase")]
-    Grew {
-        from: u64,
-        #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
-        by: NonZeroU64,
-        at_unix_ms: u64,
-    },
 }
 
 #[cfg(test)]
@@ -1053,9 +2844,9 @@ mod model_streaming_status_tests {
                 "diskBytes": 300,
                 "tables": [{
                     "records": 40, "floorRecords": 1, "ceilingRecords": 42, "bytes": 500,
-                    "lastResize": { "_tag": "Shrank", "cause": "live_claim", "to": 40, "by": 1, "atUnixMs": 1234 }
+                    "lastResize": { "_tag": "Shrank", "to": 40, "by": 1, "atUnixMs": 1234 }
                 }],
-                "lastResize": { "_tag": "Shrank", "cause": "measurement", "to": 64, "by": 8, "atUnixMs": 1100 }
+                "lastResize": { "_tag": "Shrank", "to": 64, "by": 8, "atUnixMs": 1100 }
             }
         });
         let decoded: ModelInstanceAllocation =
@@ -1064,7 +2855,7 @@ mod model_streaming_status_tests {
     }
 
     /// No value outside a bound decodes: each bounded quantity is refused out of order, a
-    /// resize that changes nothing is refused, and growth has no cause to name.
+    /// resize that changes nothing is refused, and no resize names a cause.
     #[test]
     fn values_outside_the_bounds_never_decode() {
         let status = |slots: u64, ceiling: u64| {
@@ -1086,25 +2877,24 @@ mod model_streaming_status_tests {
             "memoryDomainId": "system", "slots": 3, "ceilingSlots": 2, "bytes": 0
         }))
         .is_err());
+        let status_with_host = |host_ceiling: u64| {
+            serde_json::json!({
+                "experts": 256, "slots": 64, "floorSlots": 26, "ceilingSlots": 200,
+                "tiers": [],
+                "host": { "memoryDomainId": "system", "slots": 128, "ceilingSlots": host_ceiling, "bytes": 0 },
+                "diskBytes": 0, "tables": []
+            })
+        };
+        assert!(serde_json::from_value::<ModelStreamingStatus>(status_with_host(256)).is_ok());
+        assert!(serde_json::from_value::<ModelStreamingStatus>(status_with_host(257)).is_err());
         for resize in [
             serde_json::json!({ "_tag": "Grew", "from": 4, "by": 0, "atUnixMs": 1 }),
             serde_json::json!({ "_tag": "Grew", "from": 4, "by": 1, "cause": "reclaim", "atUnixMs": 1 }),
-            serde_json::json!({ "_tag": "Shrank", "cause": "growth", "to": 4, "by": 1, "atUnixMs": 1 }),
+            serde_json::json!({ "_tag": "Shrank", "cause": "reclaim", "to": 4, "by": 1, "atUnixMs": 1 }),
         ] {
             assert!(serde_json::from_value::<StreamingResize>(resize).is_err());
         }
     }
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelReleaseReason {
-    UserStop,
-    IdleTimeout,
-    Replacement,
-    MemoryPressure,
-    Failure,
 }
 
 #[cfg(test)]
@@ -1130,55 +2920,6 @@ mod model_release_reason_tests {
     }
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelStoppingAllocation {
-    Planned {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        allocation: Option<ModelLoadPlan>,
-    },
-    Resident {
-        allocation: ModelInstanceAllocation,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelInstanceFailure {
-    Operation {
-        code: String,
-        message: String,
-        retryable: bool,
-    },
-    /// The model fits this machine but could not be given its memory now.
-    MemoryShortage {
-        code: String,
-        message: String,
-        retryable: bool,
-        shortage: MemoryShortage,
-    },
-}
-
-/// Why a model that fits the machine could not be given its memory.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum MemoryShortage {
-    /// Memory that cannot be moved is in the way of the load's claim in its limiting memory
-    /// domain. `available_bytes` is what a load may claim there: the reserve is already taken out.
-    #[serde(rename_all = "camelCase")]
-    Blocked {
-        required_bytes: u64,
-        available_bytes: u64,
-    },
-    /// A memory domain the load uses was under pressure: at its reserve, or with other programs'
-    /// memory being displaced faster than the system absorbs. No byte count describes it.
-    UnderPressure {},
-}
-
 impl From<ModelFailure> for ModelInstanceFailure {
     fn from(failure: ModelFailure) -> Self {
         Self::Operation {
@@ -1189,642 +2930,17 @@ impl From<ModelFailure> for ModelInstanceFailure {
     }
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelInstanceLifecycle {
-    #[serde(rename_all = "camelCase")]
-    Loading {
-        stage: ModelLoadStage,
-        /// The load's completed fraction in `[0, 1]`, by measured work: tuning, when the load
-        /// tunes, is the first half and weight import the rest. Monotonic within a load; only
-        /// `Ready` means the load is complete.
-        fraction: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        planned_allocation: Option<ModelLoadPlan>,
-    },
-    Ready {
-        allocation: ModelInstanceAllocation,
-        /// The device the worker opened and serves on.
-        device: ModelLoadDevice,
-    },
-    #[serde(rename_all = "camelCase")]
-    Stopping {
-        reason: ModelReleaseReason,
-        allocation: ModelStoppingAllocation,
-    },
-    Stopped {
-        reason: ModelReleaseReason,
-    },
-    Failed {
-        failure: ModelInstanceFailure,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelInstance {
-    pub id: ModelInstanceId,
-    pub model_id: ModelId,
-    pub lifecycle: ModelInstanceLifecycle,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelInstancesSnapshot {
-    pub revision: u64,
-    /// Instances in lifecycle-update order, oldest first. The final matching
-    /// instance is therefore the current attempt for a model.
-    pub instances: Vec<ModelInstance>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelInstancesInvalidation {
-    pub revision: u64,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelFileRole {
-    Weights,
-    Projector,
-    Draft,
-    Mtp,
-    Auxiliary,
-}
-
-/// Native algorithm used by a speculative decoding stage.
-///
-/// Method and artifact packaging are intentionally independent. The enclosing speculative bundle
-/// declares whether the selected method is embedded in the target or supplied by a separate draft
-/// package.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum SpeculativeMethod {
-    Mtp,
-    DFlash,
-    DFlash2,
-    DSpark,
-    LiLiCorr,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelFile {
-    pub id: ModelFileId,
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub path: PathBuf,
-    pub role: ModelFileRole,
-    pub size_bytes: u64,
-    /// Exact encoded tensor storage, when bounded GGUF inspection succeeded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tensor_storage_bytes: Option<u64>,
-    pub sha256: String,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelPackageSource {
-    HuggingFace {
-        repository: String,
-        revision: String,
-    },
-    Local {
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        path: PathBuf,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum ModelFileRelationship {
-    #[serde(rename_all = "camelCase")]
-    Shard {
-        file_id: ModelFileId,
-        index: u32,
-        count: u32,
-    },
-    #[serde(rename_all = "camelCase")]
-    ProjectorFor {
-        projector_file_id: ModelFileId,
-        weights_file_id: ModelFileId,
-    },
-    #[serde(rename_all = "camelCase")]
-    MtpFor {
-        mtp_file_id: ModelFileId,
-        weights_file_id: ModelFileId,
-    },
-    #[serde(rename_all = "camelCase")]
-    DraftFor {
-        draft_file_id: ModelFileId,
-        weights_file_id: ModelFileId,
-        method: SpeculativeMethod,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelPackageProperties {
-    pub format: String,
-    pub quantization: String,
-    pub quantization_name: String,
-    pub architecture: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maximum_context_length: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intrinsic_model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intrinsic_quality_id: Option<String>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelPackage {
-    pub id: ModelPackageId,
-    pub source: ModelPackageSource,
-    pub files: Vec<ModelFile>,
-    pub relationships: Vec<ModelFileRelationship>,
-    pub properties: ModelPackageProperties,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelFailure {
-    pub code: String,
-    pub message: String,
-    pub retryable: bool,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum PackageValidation {
-    Pending,
-    Valid,
-    Invalid { failure: ModelFailure },
-    Unsupported { failure: ModelFailure },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum ModelPackageInstallationOrigin {
-    Magnitude,
-    HuggingFaceCache,
-    LmStudio,
-    LlamaCpp,
-    Ollama,
-    Folder,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum CatalogPackageRole {
-    Target,
-    Dependency,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogPackageAffiliation {
-    pub model_id: CatalogBaseId,
-    pub variant_id: CatalogVariantId,
-    pub package_id: ModelPackageId,
-    pub repository: String,
-    pub role: CatalogPackageRole,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct InstalledModelPackage {
-    pub package: ModelPackage,
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub path: PathBuf,
-    pub origin: ModelPackageInstallationOrigin,
-    pub validation: PackageValidation,
-    pub catalog_attribution: InstalledCatalogAttribution,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum InstalledCatalogAttribution {
-    NotCatalogTarget,
-    #[serde(rename_all = "camelCase")]
-    Attributed {
-        model_id: CatalogBaseId,
-        variant_id: CatalogVariantId,
-    },
-    Failed {
-        failure: ModelFailure,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct InstalledModelPackagesResponse {
-    pub revision: u64,
-    pub reconciliation_complete: bool,
-    pub packages: Vec<InstalledModelPackage>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoveInstalledModelPackageResponse {
-    pub package_id: ModelPackageId,
-    pub removed: bool,
-    pub freed_bytes: u64,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum ServableModelBundle {
-    Standalone {
-        package: ModelPackage,
-    },
-    #[serde(rename_all = "camelCase")]
-    SpeculativeDecoding {
-        target: ModelPackage,
-        draft_source: SpeculativeDraftSource,
-        method: SpeculativeMethod,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum SpeculativeDraftSource {
-    Embedded,
-    Separate { draft: ModelPackage },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ServingProfile {
-    pub context_length: u32,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelServingConfiguration {
-    pub bundle: ServableModelBundle,
-    pub profile: ServingProfile,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelReasoningCapabilities {
-    pub supported: bool,
-    pub efforts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_effort: Option<String>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelCapabilities {
-    pub vision: bool,
-    pub tools: bool,
-    pub structured_output: bool,
-    pub reasoning: ModelReasoningCapabilities,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelMetadata {
-    pub format: String,
-    pub architecture: String,
-    pub quantization: String,
-    pub quantization_name: String,
-    pub storage_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub maximum_context_length: Option<u32>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadyModel {
-    pub metadata: ModelMetadata,
-    pub profile: ServingProfile,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub speculative_method: Option<SpeculativeMethod>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum EffectiveModel {
-    Ready { model: ReadyModel },
-    Unavailable { failure: ModelFailure },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum ModelInstallationOwnership {
-    Magnitude,
-    External,
-    Mixed,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelInstallation {
-    #[serde(rename_all = "camelCase")]
-    Resolved {
-        installed_bytes: u64,
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        primary_path: PathBuf,
-        ownership: ModelInstallationOwnership,
-    },
-    #[serde(rename_all = "camelCase")]
-    Unresolved {
-        installed_bytes: u64,
-        ownership: ModelInstallationOwnership,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ResolvedModelInstallation {
-    #[serde(rename_all = "camelCase")]
-    Resolved {
-        installed_bytes: u64,
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        primary_path: PathBuf,
-        ownership: ModelInstallationOwnership,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "architecture", rename_all = "camelCase", deny_unknown_fields)]
-pub enum ModelParameterization {
-    Dense {
-        #[serde(rename = "totalParameters")]
-        total_parameters: u64,
-    },
-    MixtureOfExperts {
-        #[serde(rename = "totalParameters")]
-        total_parameters: u64,
-        #[serde(rename = "activeParameters")]
-        active_parameters: u64,
-    },
-}
-
-/// What the release promises for a catalog model, with its `intelligence`: its Artificial
-/// Analysis score as a percentage of the frontier's, which only a disabled model may lack. It is
-/// independent of assessment, which says what one device can do with it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "level", rename_all = "camelCase", deny_unknown_fields)]
-pub enum CatalogSupport {
-    /// Intended to be available as a supported catalog model.
-    Supported { intelligence: u32 },
-    /// Temporarily unavailable or not yet supported. Never installed or loaded.
-    Disabled {
-        reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        intelligence: Option<u32>,
-    },
-    /// Never offered for new installs and never loaded. An installed copy stays identifiable and
-    /// removable, and points at its replacement.
-    #[serde(rename_all = "camelCase")]
-    Deprecated {
-        since: String,
-        replacement: ModelId,
-        reason: String,
-        intelligence: u32,
-    },
-}
-
-impl CatalogSupport {
-    #[must_use]
-    pub fn is_deprecated(&self) -> bool {
-        matches!(self, Self::Deprecated { .. })
+impl ServableModelBundle {
+    /// The installed packages the bundle reads: its target, and a separate draft.
+    pub fn package_ids(&self) -> Vec<ModelPackageId> {
+        match self {
+            Self::Standalone { package } => vec![package.id.clone()],
+            Self::SpeculativeDecoding { target, draft_source, .. } => match draft_source {
+                SpeculativeDraftSource::Embedded => vec![target.id.clone()],
+                SpeculativeDraftSource::Separate { draft } => vec![target.id.clone(), draft.id.clone()],
+            },
+        }
     }
-
-    #[must_use]
-    pub fn is_available(&self) -> bool {
-        matches!(self, Self::Supported { .. })
-    }
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RecommendableModel {
-    pub model_id: CatalogBaseId,
-    pub variant_id: CatalogVariantId,
-    pub configuration: ModelServingConfiguration,
-    pub display_name: String,
-    pub variant_label: String,
-    pub description: String,
-    pub release_date: ModelReleaseDate,
-    pub license: String,
-    pub parameterization: ModelParameterization,
-    pub support: CatalogSupport,
-    pub fidelity_rank: u32,
-    pub quantization_aware: bool,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogDiagnostic {
-    pub model_id: CatalogBaseId,
-    pub variant_id: CatalogVariantId,
-    pub failure: ModelFailure,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CatalogModelUpdate {
-    Current,
-    #[serde(rename_all = "camelCase")]
-    Available {
-        required_download_bytes: u64,
-        parts: Vec<CatalogUpdatePart>,
-    },
-}
-
-/// What a catalog update brings: new model weights, a new projector (image input), or a new drafter.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum CatalogUpdatePart {
-    Model,
-    Projector,
-    Drafter,
-}
-
-/// A part of a catalog model's bundle that can be fetched on its own: the projector that gives
-/// its target image input, or its separate drafter.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum CatalogComponent {
-    Projector,
-    Drafter,
-}
-
-/// A catalog component absent from this computer while the model's exact target weights are
-/// found elsewhere. It is not an update: the model serves without it until it is fetched.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogMissingComponent {
-    pub component: CatalogComponent,
-    pub download_bytes: u64,
-}
-
-/// A catalog model's state here. `stored_components`: the parts
-/// Magnitude stores for a model whose weights are only in another app's location (its projector
-/// package and drafter), which Remove deletes while the found weights stay and keep serving.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CatalogModelState {
-    NotInstalled,
-    #[serde(rename_all = "camelCase")]
-    Installed {
-        effective: EffectiveModel,
-        installation: ModelInstallation,
-        update_state: CatalogModelUpdate,
-        missing_components: Vec<CatalogMissingComponent>,
-        stored_components: Vec<CatalogComponent>,
-    },
-}
-
-/// A catalog variant and its state on this computer. `desired`: the model installing it fetches
-/// and serves here. `drafter_withheld`: it fits this computer only without its catalog drafter (or
-/// not at all), so it is fetched, served and assessed without it, installed or not: it loads when
-/// it fits without it, and otherwise is refused with its own shortfall. `aliases` are the `hf:` IDs
-/// its target's files found in an external location (a Hugging Face cache) would have as custom
-/// models, which clients resolve to this model, so references made before the file was attributed
-/// keep working.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogModel {
-    pub id: ModelId,
-    pub desired: ReadyModel,
-    pub drafter_withheld: bool,
-    pub display_name: String,
-    pub variant_label: String,
-    pub description: String,
-    pub release_date: ModelReleaseDate,
-    pub license: String,
-    pub source_urls: Vec<String>,
-    pub parameterization: ModelParameterization,
-    pub support: CatalogSupport,
-    pub fidelity_rank: u32,
-    pub quantization_aware: bool,
-    pub local_state: CatalogModelState,
-    #[serde(default)]
-    pub aliases: Vec<ModelId>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogModelsResponse {
-    pub revision: u64,
-    pub reconciliation_complete: bool,
-    pub models: Vec<CatalogModel>,
-}
-
-/// Where a scanned custom model was found.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum FoundSource {
-    HuggingFaceCache,
-    LmStudio,
-    LlamaCpp,
-    Ollama,
-    Folder {
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        path: PathBuf,
-    },
-}
-
-/// How a custom model came to be on this computer, which decides who owns its files.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CustomModelOrigin {
-    Added {
-        repository: HuggingFaceRepositoryId,
-        commit: String,
-    },
-    Found {
-        source: FoundSource,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CustomModelFile {
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub path: PathBuf,
-    pub size_bytes: u64,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CustomModelCatalogAttribution {
-    NotInCatalog,
-    Failed { failure: ModelFailure },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CustomModelState {
-    NotInstalled,
-    #[serde(rename_all = "camelCase")]
-    Ready {
-        installation: ResolvedModelInstallation,
-        model: ReadyModel,
-        catalog_attribution: CustomModelCatalogAttribution,
-    },
-    #[serde(rename_all = "camelCase")]
-    Unavailable {
-        installation: ResolvedModelInstallation,
-        failure: ModelFailure,
-    },
 }
 
 /// Why the engine cannot execute a model. The engine updates independently of its clients, so the
@@ -1884,537 +3000,11 @@ impl From<KnownUnsupportedReason> for UnsupportedReason {
     }
 }
 
-/// A reason the engine raises, typed where it raises it. `DraftArchitecture` is a separate drafter
-/// whose architecture no drafter family binds, such as a Nemotron-H MTP file. `UnsupportedFormat`
-/// is the service's own: a found model whose files are not GGUF, such as an Ollama model stored for
-/// its MLX runner.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum KnownUnsupportedReason {
-    Architecture {
-        architecture: String,
-    },
-    WeightTypes {
-        types: Vec<WeightTypeCount>,
-    },
-    RopeScaling {
-        kind: String,
-    },
-    UnrecognizedTensor {
-        name: String,
-    },
-    UnrecognizedMetadata {
-        key: String,
-    },
-    MissingMetadata {
-        key: String,
-    },
-    Tokenizer {
-        model: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        pre: Option<String>,
-    },
-    ChatTemplate,
-    KernelDomain {
-        backend: String,
-        entry: String,
-        statics: Vec<KernelStatic>,
-    },
-    Backend {
-        backend: String,
-    },
-    TargetMismatch {
-        detail: String,
-    },
-    TiedOutputHead,
-    DraftArchitecture {
-        architecture: String,
-    },
-    Unreadable,
-    UnsupportedFormat,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnrecognizedUnsupportedReason {
-    #[serde(rename = "_tag")]
-    pub tag: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub detail: Option<String>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WeightTypeCount {
-    pub ggml_type: String,
-    pub tensor_count: u32,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct KernelStatic {
-    pub name: String,
-    pub value: u64,
-}
-
-/// The shape a drafter binds to. Requantizations, finetunes and abliterations keep it, so it
-/// matches a model to its parent catalog model when nothing else does.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelFingerprint {
-    pub architecture: String,
-    pub block_count: u32,
-    pub embedding_length: u32,
-    pub head_count: u32,
-    pub head_count_kv: u32,
-    pub key_length: u32,
-    pub vocab_size: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub expert_count: Option<u32>,
-    pub tokenizer_digest: String,
-}
-
-/// Whether the engine binds a model's drafter. `None` means no drafter was configured.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum DrafterVerdict {
-    None,
-    #[serde(rename_all = "camelCase")]
-    Bound {
-        method: SpeculativeMethod,
-        memory_bytes: u64,
-    },
-    Rejected {
-        reasons: Vec<UnsupportedReason>,
-        detail: String,
-    },
-}
-
-/// Whether the engine binds a model's projector. `None` means the model has no projector; a
-/// `Rejected` projector leaves the model assessed and served without it, taking text input only.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ProjectorVerdict {
-    None,
-    Bound,
-    Rejected {
-        reasons: Vec<UnsupportedReason>,
-        detail: String,
-    },
-}
-
-/// A drafter's files, independent of which model uses it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum DrafterReference {
-    #[serde(rename_all = "camelCase")]
-    Catalog {
-        model_id: ModelId,
-    },
-    Embedded,
-    HuggingFace {
-        repository: HuggingFaceRepositoryId,
-        commit: String,
-        path: String,
-    },
-    Local {
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        path: PathBuf,
-    },
-}
-
-/// Where a drafter candidate comes from, in the order automatic choice prefers: a separate drafter
-/// in the model's own repository or folder, the matched catalog model's drafter, MTP heads built
-/// into the model, then a drafter the user entered, which is never chosen automatically.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum DrafterCategory {
-    NextToModel,
-    CatalogDrafter,
-    BuiltIn,
-    Other,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum DrafterLineage {
-    Exact,
-    Lineage,
-    Fingerprint,
-    None,
-}
-
-/// One drafter a model may use. `automatic` says whether automatic choice may take it: the engine
-/// binds it, the user didn't enter it, and with it the model still fits when it fits without one.
-/// The first automatic candidate, in order, is the preselected drafter.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DrafterCandidate {
-    pub category: DrafterCategory,
-    pub reference: DrafterReference,
-    pub name: String,
-    pub label: String,
-    pub size_bytes: u64,
-    pub lineage: DrafterLineage,
-    pub verdict: DrafterVerdict,
-    pub automatic: bool,
-    pub on_this_computer: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub method: Option<SpeculativeMethod>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum AttachedDrafterState {
-    Ready,
-    NotInstalled,
-    Rejected {
-        reasons: Vec<UnsupportedReason>,
-        detail: String,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AttachedDrafter {
-    pub reference: DrafterReference,
-    /// How the engine binds it; a drafter it rejects has no method.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub method: Option<SpeculativeMethod>,
-    pub state: AttachedDrafterState,
-    pub update_available: bool,
-}
-
-/// The drafter a custom model should use: the recommended one, none, or an exact reference, whose
-/// method the engine works out from the drafter and the model.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum DrafterChoice {
-    Auto,
-    None,
-    Reference { reference: DrafterReference },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DrafterAttachment {
-    pub model_id: ModelId,
-    pub drafter: DrafterChoice,
-}
-
-/// A model on this computer that is not a catalog model. `drafter_pending`: its drafter choice is
-/// automatic and its automatic drafter isn't worked out yet, so it has no drafter for now rather
-/// than none. `update_commit` is set only for an added model whose repository's `main` has moved to
-/// a commit where its target file has other content.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CustomModel {
-    pub model_id: ModelId,
-    pub origin: CustomModelOrigin,
-    pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub variant_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub variant_of: Option<ModelId>,
-    pub files: Vec<CustomModelFile>,
-    pub size_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub projector: Option<CustomModelFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub drafter: Option<AttachedDrafter>,
-    pub drafter_pending: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub recommended_drafter: Option<DrafterCandidate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub license: Option<String>,
-    pub profile: ServingProfile,
-    pub state: CustomModelState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub update_commit: Option<String>,
-}
-
-/// A GGUF found on this computer that the engine cannot execute, or a directory inside a model
-/// location that Magnitude can't read, which may hold more models.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UnsupportedLocalModel {
-    pub display_name: String,
-    pub origin: CustomModelOrigin,
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub path: PathBuf,
-    pub reasons: Vec<UnsupportedReason>,
-    pub detail: String,
-}
-
-/// `models` are the custom models to offer and assess; `hidden` are the ones the configuration
-/// hides, listed so a client can unhide them, and never assessed. `unsupported` are GGUF groups
-/// that cannot be read at all, and directories inside a location that cannot be read (the rest of
-/// the location is still listed); a readable model the engine rejects stays in `models` with an
-/// `Unsupported` assessment.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LocalModelsResponse {
-    pub revision: u64,
-    pub reconciliation_complete: bool,
-    pub models: Vec<CustomModel>,
-    pub hidden: Vec<CustomModel>,
-    pub unsupported: Vec<UnsupportedLocalModel>,
-}
-
-/// The result of removing an added model's Magnitude-owned files. Files in external locations
-/// are never touched, so the model may remain as found.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LocalModelRemoval {
-    pub model_id: ModelId,
-    pub removed: bool,
-    pub freed_bytes: u64,
-}
-
-/// Magnitude-owned drafter packages removed because no model uses them any more.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DrafterPruning {
-    pub removed: Vec<ModelPackageId>,
-    pub freed_bytes: u64,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum ModelRootKind {
-    HuggingFaceCache,
-    LmStudio,
-    LlamaCpp,
-    Ollama,
-    Folder,
-}
-
-/// One resolved location ICN scans. ACN resolves the paths; ICN never guesses them.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelRoot {
-    pub kind: ModelRootKind,
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub path: PathBuf,
-    pub enabled: bool,
-}
-
-/// A model added from Hugging Face: its repository and the path of its first shard, which its
-/// `hf:` ID names (the other shards of a split model follow from that shard's name), the pinned
-/// commit, and a projector path in the repository at it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AddedModel {
-    pub repository: HuggingFaceRepositoryId,
-    pub path: HuggingFaceArtifactSelector,
-    pub revision: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub projector: Option<String>,
-}
-
 impl AddedModel {
     #[must_use]
     pub fn model_id(&self) -> ModelId {
         ModelId::hugging_face(&self.repository, &self.path)
     }
-}
-
-/// The whole local-models configuration ACN owns and hands to ICN, at spawn and after every
-/// change. Applying it is idempotent.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LocalModelsConfiguration {
-    pub roots: Vec<ModelRoot>,
-    pub added: Vec<AddedModel>,
-    pub hidden: Vec<ModelId>,
-    pub drafters: Vec<DrafterAttachment>,
-}
-
-/// Files not yet added: a Hugging Face repository at a commit, or a local directory.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CandidateSource {
-    HuggingFace {
-        repository: HuggingFaceRepositoryId,
-        commit: String,
-    },
-    Local {
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        path: PathBuf,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CandidateFile {
-    pub path: String,
-    pub size_bytes: u64,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CandidateDrafter {
-    pub reference: DrafterReference,
-    pub method: SpeculativeMethod,
-}
-
-/// A target (shards in order), projector and drafter, by paths relative to `source`.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelCandidate {
-    pub source: CandidateSource,
-    pub target: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub projector: Option<CandidateFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub drafter: Option<CandidateDrafter>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CandidateInspectionRequest {
-    HuggingFace {
-        repository: HuggingFaceRepositoryId,
-        revision: String,
-    },
-    Local {
-        #[cfg_attr(feature = "openapi", schema(value_type = String))]
-        path: PathBuf,
-    },
-}
-
-/// One version of a candidate. `download_bytes` is what adding it downloads before any drafter:
-/// its files and the repository's projector, or nothing when it is already on this computer or
-/// is a local file used in place. `catalog_model` is the catalog model this version exactly is (the
-/// same repository, commit and file), installed or not: adding the version installs that model.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CandidateVersion {
-    pub label: String,
-    pub model_id: ModelId,
-    pub files: Vec<CandidateFile>,
-    pub size_bytes: u64,
-    pub download_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub assessment: Option<ModelAssessment>,
-    pub recommended: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub catalog_model: Option<ModelId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub on_this_computer: Option<ModelId>,
-}
-
-/// The repository step: every version with the engine's verdict, or why none can run.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CandidateInspection {
-    pub source: CandidateSource,
-    pub display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub license: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub variant_of: Option<ModelId>,
-    pub versions: Vec<CandidateVersion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub projector: Option<CandidateFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub unsupported_architecture: Option<Vec<UnsupportedReason>>,
-}
-
-/// What an inspection is doing, with how much of it is done: reading each file's GGUF header,
-/// checking each version against this computer, then checking the drafters of the version it
-/// recommends. A drafter total counts the drafter checks known so far, so it can grow.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CandidateInspectionPhase {
-    ReadingHeaders { completed: u32, total: u32 },
-    CheckingVersions { completed: u32, total: u32 },
-    CheckingDrafters { version: String, completed: u32, total: u32 },
-}
-
-/// A version as an inspection in progress knows it: its label and size, and its plain verdict
-/// once checked. While headers are read, the rows are the repository's GGUFs named by their files;
-/// from the version checks on, they are the versions the inspection returns.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CandidateVersionProgress {
-    pub label: String,
-    pub size_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub assessment: Option<ModelAssessment>,
-}
-
-/// How far an inspection has got, each version's verdict included as soon as it is known.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CandidateInspectionProgress {
-    pub phase: CandidateInspectionPhase,
-    pub versions: Vec<CandidateVersionProgress>,
-}
-
-/// One event of an inspection's stream: progress, in order, then the inspection itself.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CandidateInspectionEvent {
-    Progress { progress: CandidateInspectionProgress },
-    Inspected { inspection: CandidateInspection },
 }
 
 /// Where an inspection reports its progress; `none` discards it.
@@ -2454,92 +3044,11 @@ impl fmt::Debug for CandidateInspectionProgressSink {
     }
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum DrafterCandidatesRequest {
-    Candidate {
-        candidate: ModelCandidate,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        other: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Model {
-        model_id: ModelId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        other: Option<String>,
-    },
-}
-
-/// Drafter candidates for one target, in the product's category order. `entered` is the listed
-/// reference the request's different drafter resolves to: a listed candidate that is the same file
-/// (a catalog drafter by its package, otherwise the same repository, commit and path), else the
-/// different drafter's own Other row; absent without a different drafter.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DrafterCandidatesResponse {
-    pub candidates: Vec<DrafterCandidate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub entered: Option<DrafterReference>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CatalogInstallationAdmission {
-    Current,
-    #[serde(rename_all = "camelCase")]
-    Admitted {
-        operation_id: CatalogInstallationOperationId,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogInstallationProgress {
-    pub stage: DownloadStage,
-    pub completed_bytes: u64,
-    pub total_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub bytes_per_second: Option<u64>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalogOptimizationStage {
-    Waiting,
-    Preparing,
-    Tuning,
-}
-
-/// Kernel tuning after a verified download, in tuning work units. `Waiting` has not finished and
-/// waits for the device, which a resident or loading model holds (0 of 0); `Preparing` opens the
-/// device and counts the units (0 of 0); `device` is the device a load would select, once
-/// previewed. A load of the model whose own Prepare tunes reports that Prepare's progress.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogOptimizationProgress {
-    pub stage: CatalogOptimizationStage,
-    pub completed: u64,
-    pub total: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub device: Option<ModelLoadDevice>,
-}
-
-impl CatalogOptimizationProgress {
+impl ModelOptimizationProgress {
     #[must_use]
     pub const fn waiting(device: Option<ModelLoadDevice>) -> Self {
         Self {
-            stage: CatalogOptimizationStage::Waiting,
+            stage: ModelOptimizationStage::Waiting,
             completed: 0,
             total: 0,
             device,
@@ -2549,7 +3058,7 @@ impl CatalogOptimizationProgress {
     #[must_use]
     pub const fn preparing(device: Option<ModelLoadDevice>) -> Self {
         Self {
-            stage: CatalogOptimizationStage::Preparing,
+            stage: ModelOptimizationStage::Preparing,
             completed: 0,
             total: 0,
             device,
@@ -2557,221 +3066,11 @@ impl CatalogOptimizationProgress {
     }
 }
 
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CatalogInstallationOperationState {
-    Pending {
-        progress: CatalogInstallationProgress,
-    },
-    Running {
-        progress: CatalogInstallationProgress,
-    },
-    Optimizing {
-        progress: CatalogOptimizationProgress,
-    },
-    Completed,
-    Failed {
-        progress: CatalogInstallationProgress,
-        failure: DownloadFailure,
-        acknowledged: bool,
-    },
-    Cancelled {
-        progress: CatalogInstallationProgress,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CatalogInstallationOperation {
-    pub operation_id: CatalogInstallationOperationId,
-    pub model_id: ModelId,
-    pub state: CatalogInstallationOperationState,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogInstallationsResponse {
-    pub operations: Vec<CatalogInstallationOperation>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum CatalogInstallationRetentionReason {
-    SharedMaterial,
-    ExternalOwnership,
-}
-
-/// `kept_components`: the parts Magnitude stores for a model whose weights are found elsewhere
-/// that the removal kept, because another model on this computer needs them.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum CatalogInstallationRemoval {
-    #[serde(rename_all = "camelCase")]
-    Removed {
-        reclaimed_bytes: u64,
-        kept_components: Vec<CatalogComponent>,
-    },
-    Retained {
-        reason: CatalogInstallationRetentionReason,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RecommendableModelCatalog {
-    pub models: Vec<RecommendableModel>,
-    pub diagnostics: Vec<CatalogDiagnostic>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum ModelPackageOperand {
-    #[serde(rename_all = "camelCase")]
-    Installed { package_id: ModelPackageId },
-    #[serde(rename_all = "camelCase")]
-    SourceBacked { package: ModelPackage },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum ModelBundleInput {
-    #[serde(rename_all = "camelCase")]
-    Standalone { package: ModelPackageOperand },
-    #[serde(rename_all = "camelCase")]
-    SpeculativeDecoding {
-        target: ModelPackageOperand,
-        draft_source: SpeculativeDraftSourceInput,
-        method: SpeculativeMethod,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum SpeculativeDraftSourceInput {
-    Embedded,
-    Separate { draft: ModelPackageOperand },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelAssessmentProfile {
-    pub profile: ServingProfile,
-    pub performance_context_tokens: Vec<u32>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum CatalogModelSelection {
-    Desired,
-    Effective,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelAssessmentSubject {
-    #[serde(rename_all = "camelCase")]
-    Catalog {
-        model_id: ModelId,
-        selection: CatalogModelSelection,
-    },
-    #[serde(rename_all = "camelCase")]
-    Custom { model_id: ModelId },
-}
-
 impl ModelAssessmentSubject {
     #[must_use]
     pub fn model_id(&self) -> &ModelId {
-        match self {
-            Self::Catalog { model_id, .. } | Self::Custom { model_id } => model_id,
-        }
+        &self.model_id
     }
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryAssessment {
-    pub memory_domain_id: crate::MemoryDomainId,
-    pub capacity_bytes: u64,
-    pub required_bytes: u64,
-    pub compatibility_reserve_bytes: u64,
-    pub remaining_bytes: i64,
-}
-
-/// What a fitting model's required memory holds across every domain: its weights, the
-/// conversation's state at the served context, and everything else the load holds.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MemoryBreakdown {
-    pub weights_bytes: u64,
-    pub context_bytes: u64,
-    pub overhead_bytes: u64,
-}
-
-/// An estimated decode speed at one context depth, in tokens per second per conversation, from
-/// the costs measured of this machine's selected executor: what the engine's own kernels achieve
-/// on it.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PerformanceEvidence {
-    pub context_tokens: u32,
-    pub estimated_tokens_per_second: f64,
-}
-
-/// A fitting model's speed estimates from this machine's measurements.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelPerformance {
-    /// This machine's measurements do not exist yet: the measurement job has not stored them.
-    Pending,
-    /// A measurement the estimate needs could not be taken on this machine.
-    Unavailable { failure: ModelFailure },
-    /// One decode-speed estimate per requested depth, ascending.
-    Estimated { samples: Vec<PerformanceEvidence> },
-}
-
-/// How a fitting model holds its weights, and its decode speed held that way.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelResidency {
-    /// Every weight in memory.
-    Resident { performance: ModelPerformance },
-    /// The routed experts streamed through an expert bank (`bank`). `performance` is at the
-    /// bank's slots; `floor_performance` is at its floor.
-    #[serde(rename_all = "camelCase")]
-    Streamed {
-        bank: StreamedBank,
-        performance: ModelPerformance,
-        floor_performance: ModelPerformance,
-    },
-}
-
-/// A streamed fit's expert bank: of each routed layer's `experts`, at least `floorSlots` in
-/// memory, growing to `slots` where this machine's memory allows, fewer than every expert; and
-/// where the experts it lacks are kept (`coldExperts`).
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, try_from = "StreamedBankParts")]
-pub struct StreamedBank {
-    #[cfg_attr(feature = "openapi", schema(value_type = u64, minimum = 1))]
-    experts: NonZeroU64,
-    slots: u64,
-    floor_slots: u64,
-    cold_experts: ColdExperts,
 }
 
 /// [`StreamedBank`]'s fields, before their bounds are checked.
@@ -2795,18 +3094,6 @@ impl TryFrom<StreamedBankParts> for StreamedBank {
         )?;
         Ok(Self { experts, slots, floor_slots, cold_experts })
     }
-}
-
-/// Where a streamed fit keeps the experts its bank lacks.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColdExperts {
-    /// Read from the model file on demand (unified memory).
-    Disk,
-    /// In a host-RAM tier as host memory lets it grow, the rest read from the model file (a
-    /// discrete device).
-    HostRam,
 }
 
 #[cfg(test)]
@@ -2836,7 +3123,7 @@ mod model_residency_tests {
             })
             .unwrap()
         };
-        let wire_bank = |cold: &str| {
+        let wire_bank = |cold: serde_json::Value| {
             serde_json::json!({ "experts": 256, "slots": 154, "floorSlots": 26, "coldExperts": cold })
         };
         for (residency, json) in [
@@ -2848,13 +3135,13 @@ mod model_residency_tests {
             ),
             (
                 ModelResidency::Streamed {
-                    bank: bank(ColdExperts::HostRam),
+                    bank: bank(ColdExperts::HostRam { cache_bytes: 9_000_000_000 }),
                     performance: estimated(20.0),
                     floor_performance: estimated(5.5),
                 },
                 serde_json::json!({
                     "_tag": "Streamed",
-                    "bank": wire_bank("host_ram"),
+                    "bank": wire_bank(serde_json::json!({ "_tag": "HostRam", "cacheBytes": 9_000_000_000u64 })),
                     "performance": wire(20.0),
                     "floorPerformance": wire(5.5)
                 }),
@@ -2867,7 +3154,7 @@ mod model_residency_tests {
                 },
                 serde_json::json!({
                     "_tag": "Streamed",
-                    "bank": wire_bank("disk"),
+                    "bank": wire_bank(serde_json::json!({ "_tag": "Disk" })),
                     "performance": { "_tag": "Pending" },
                     "floorPerformance": { "_tag": "Pending" }
                 }),
@@ -2882,253 +3169,16 @@ mod model_residency_tests {
         // A streamed bank holds at least its floor, and fewer than every expert.
         for (slots, floor_slots) in [(20, 26), (256, 26)] {
             assert!(serde_json::from_value::<StreamedBank>(serde_json::json!({
-                "experts": 256, "slots": slots, "floorSlots": floor_slots, "coldExperts": "disk"
+                "experts": 256, "slots": slots, "floorSlots": floor_slots, "coldExperts": { "_tag": "Disk" }
             }))
             .is_err());
         }
     }
 }
 
-/// The state of the measurement job, which measures this machine's selected executor in a
-/// worker process of its own, so that speed estimates can be made. It runs while no model is
-/// loading or being optimized, and while no request holds a loaded model, beside which it runs
-/// once that model has made room for it. It moves from `Unmeasured` to `Measuring`, then to
-/// `Measured`, or to `Failed` and back to `Measuring` at its retry, or back to `Unmeasured` when
-/// a load or a request preempts the job.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum MeasurementState {
-    /// Measurements are missing and no job has run yet: it waits for the device to be free.
-    Unmeasured,
-    /// A job is measuring this machine.
-    Measuring,
-    /// Every measurement that estimates read is stored, or recorded as unobtainable on this
-    /// machine.
-    Measured,
-    /// The last job did not store every measurement; the next starts at `retry_at`
-    /// (milliseconds since the Unix epoch).
-    #[serde(rename_all = "camelCase")]
-    Failed { retry_at: u64 },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum ModelAssessment {
-    /// A fitting model at `served`, the largest context tier within `profile` at which its
-    /// standard workload fits this computer, how it holds its weights, and its decode-speed
-    /// estimates held that way up to `served`.
-    #[serde(rename_all = "camelCase")]
-    Fits {
-        profile: ServingProfile,
-        served: ServingProfile,
-        assessment_id: ModelAssessmentId,
-        memory: Vec<MemoryAssessment>,
-        memory_breakdown: MemoryBreakdown,
-        residency: ModelResidency,
-        projector: ProjectorVerdict,
-        drafter: DrafterVerdict,
-    },
-    /// A model that fits at no context tier: `deficit_bytes` is its shortfall at the smallest,
-    /// `shortfall`.
-    #[serde(rename_all = "camelCase")]
-    DoesNotFit {
-        profile: ServingProfile,
-        shortfall: ServingProfile,
-        assessment_id: ModelAssessmentId,
-        memory: Vec<MemoryAssessment>,
-        limiting_resource: String,
-        deficit_bytes: u64,
-        projector: ProjectorVerdict,
-        drafter: DrafterVerdict,
-    },
-    /// The engine cannot execute a custom model, with every reason it found. A catalog model is
-    /// never unsupported: the pool drops a catalog target the engine cannot execute as a release
-    /// defect. An unreadable file has no serving profile.
-    Unsupported {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        profile: Option<ServingProfile>,
-        reasons: Vec<UnsupportedReason>,
-        detail: String,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum ModelAssessmentEntryState {
-    Assessing,
-    #[serde(rename_all = "camelCase")]
-    Assessed {
-        capabilities: ModelCapabilities,
-        template_fingerprint: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        fingerprint: Option<ModelFingerprint>,
-        profiles: Vec<ModelAssessment>,
-    },
-    Dropped,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelAssessmentEntry {
-    pub subject: ModelAssessmentSubject,
-    pub state: ModelAssessmentEntryState,
-}
-
-/// One source's assessments. `Pending` until the source has been read (and, for custom models,
-/// reconciled).
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase", deny_unknown_fields)]
-pub enum ModelAssessmentDomainSnapshot {
-    #[serde(rename_all = "camelCase")]
-    Pending { source_revision: u64 },
-    #[serde(rename_all = "camelCase")]
-    Available {
-        source_revision: u64,
-        entries: Vec<ModelAssessmentEntry>,
-    },
-}
-
-/// Every model assessment in the service's current environment: its structure is established at
-/// service start, and its identity changes when the measurement job stores this machine's
-/// measurements.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelAssessmentsSnapshot {
-    pub revision: u64,
-    pub environment_id: AssessmentEnvironmentId,
-    pub catalog: ModelAssessmentDomainSnapshot,
-    pub custom: ModelAssessmentDomainSnapshot,
-    /// Whether this machine's measurements, which speed estimates read, exist.
-    pub measurement: MeasurementState,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelAssessmentsInvalidation {
     pub revision: u64,
-}
-
-/// A download of a custom model's `part`, by intent: the service works out its files from the
-/// local-models configuration and keeps the request until it ends, resolving it again after a
-/// restart. Every `ModelDownload` it produces is for `model_id`.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StartModelDownloadRequest {
-    pub model_id: ModelId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub part: Option<CustomModelPart>,
-}
-
-/// Which part of a custom model a download fetches: without one, an added model's files at its
-/// pinned commit with the drafter it downloads with; `Drafter`, only the drafter its choice
-/// resolves to; `Update`, an added model's files at the commit its repository has moved to.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum CustomModelPart {
-    Drafter,
-    Update,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "_tag", rename_all = "PascalCase")]
-pub enum ModelDownloadState {
-    #[serde(rename_all = "camelCase")]
-    Pending {
-        completed_bytes: u64,
-        total_bytes: u64,
-    },
-    #[serde(rename_all = "camelCase")]
-    Downloading {
-        stage: DownloadStage,
-        completed_bytes: u64,
-        total_bytes: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bytes_per_second: Option<u64>,
-    },
-    Completed,
-    #[serde(rename_all = "camelCase")]
-    Failed {
-        completed_bytes: u64,
-        total_bytes: u64,
-        failure: DownloadFailure,
-        acknowledged: bool,
-    },
-    #[serde(rename_all = "camelCase")]
-    Cancelled {
-        completed_bytes: u64,
-        total_bytes: u64,
-    },
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelDownload {
-    pub id: ModelDownloadId,
-    pub bundle: ServableModelBundle,
-    pub for_model: ModelId,
-    pub state: ModelDownloadState,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartModelDownloadResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub download: Option<ModelDownload>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelDownloadsResponse {
-    pub downloads: Vec<ModelDownload>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelLoadPlan {
-    /// The engine-resolved supported maximum context: the serving ceiling.
-    pub context_window_tokens: u32,
-    /// The load's startup peak claim in the selected device's allocation domain (system RAM or
-    /// dedicated VRAM). It excludes future context growth, which is claimed as history grows.
-    pub required_memory_bytes: u64,
-    pub device: ModelLoadDevice,
-}
-
-/// The execution device a model load uses.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ModelLoadDevice {
-    pub id: crate::HardwareDeviceId,
-    pub backend: crate::ExecutionBackend,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelLoadStage {
-    /// Waiting for memory admission.
-    Queued,
-    /// Resolving, planning, opening the device and preparing programs.
-    Preparing,
-    /// Tuning kernels for the device; only a load that tunes enters it.
-    Optimizing,
-    LoadingWeights,
-    /// State allocation, warm-up and readiness verification.
-    Finalizing,
 }
 
 #[derive(Clone)]
@@ -3181,42 +3231,28 @@ pub trait InstalledModelPackages: Send + Sync + 'static {
         &self,
         bundle: ModelBundleInput,
     ) -> BoxFuture<'_, Result<ResolvedServableModelBundle, InventoryError>>;
-    fn remove_installed(
-        &self,
-        package_id: &ModelPackageId,
-    ) -> BoxFuture<'_, Result<RemoveInstalledModelPackageResponse, InventoryError>>;
     /// Removes Magnitude's copies of `package_ids` as one removal, returning the bytes freed: a
-    /// file another installed package is served from stays.
-    fn remove_installed_packages(
-        &self,
-        package_ids: &[ModelPackageId],
-    ) -> BoxFuture<'_, Result<u64, InventoryError>>;
+    /// file another installed package is served from stays. Its files are taken from every
+    /// acquirer at once, never waiting for a download or a load, refused retryably
+    /// ([`InventoryError::Busy`]) while another holds one; then `release_resident` lets go of the
+    /// model loading or serving them (stops it, or refuses the removal), the removal waits for the
+    /// readers left here, which are finite, and unpublishes them in one step. A refusal or a
+    /// failure up to that step leaves the packages installed. Only the residency's remover
+    /// ([`PackageRemover`]) calls it.
+    fn remove_installed_packages<'a>(
+        &'a self,
+        package_ids: &'a [ModelPackageId],
+        release_resident: BoxFuture<'a, Result<(), InventoryError>>,
+    ) -> BoxFuture<'a, Result<u64, InventoryError>>;
 }
 
-pub trait RecommendableModelCatalogProvider: Send + Sync + 'static {
-    fn catalog(&self) -> BoxFuture<'_, Result<RecommendableModelCatalog, InventoryError>>;
+/// Read-only Explore overlay: recommended Hugging Face models, supported families, and legacy
+/// alias migration maps.
+pub trait ExploreCatalog: Send + Sync + 'static {
+    fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>>;
 }
 
-pub trait CatalogModels: Send + Sync + 'static {
-    fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>>;
-    fn install_catalog_model(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>>;
-    /// Fetches only `component` of an installed catalog model whose target is found elsewhere.
-    fn install_catalog_component(
-        &self,
-        model_id: &ModelId,
-        component: CatalogComponent,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>>;
-    fn remove_catalog_model_installation(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationRemoval, InventoryError>>;
-    fn watch_catalog(&self) -> BoxStream<'static, ModelDomainInvalidation>;
-}
-
-/// Custom models: the configuration ACN hands over, the models it yields, and rescans.
+/// Local models: the configuration ACN hands over, the models it yields, and rescans.
 pub trait LocalModels: Send + Sync + 'static {
     fn configuration(&self) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>>;
     fn configure(
@@ -3229,8 +3265,8 @@ pub trait LocalModels: Send + Sync + 'static {
         &self,
         model_id: &ModelId,
     ) -> BoxFuture<'_, Result<LocalModelRemoval, InventoryError>>;
-    /// Removes the Magnitude-owned drafter packages that neither an installed catalog model nor
-    /// any custom model uses. Drafters in other locations are never touched.
+    /// Removes the Magnitude-owned drafter packages that no model uses. Drafters in other locations
+    /// are never touched.
     fn prune_drafters(&self) -> BoxFuture<'_, Result<DrafterPruning, InventoryError>>;
     fn watch_local(&self) -> BoxStream<'static, ModelDomainInvalidation>;
 }
@@ -3253,6 +3289,10 @@ pub trait ModelCandidates: Send + Sync + 'static {
         &self,
         request: DrafterCandidatesRequest,
     ) -> BoxFuture<'_, Result<DrafterCandidatesResponse, InventoryError>>;
+    fn contexts(
+        &self,
+        request: ContextCandidatesRequest,
+    ) -> BoxFuture<'_, Result<ContextCandidatesResponse, InventoryError>>;
     fn assess_candidate(
         &self,
         candidate: ModelCandidate,
@@ -3264,43 +3304,39 @@ pub struct ModelDomainInvalidation {
     pub revision: u64,
 }
 
-pub trait CatalogInstallations: Send + Sync + 'static {
-    fn watch_catalog_installations(&self) -> BoxStream<'static, CatalogInstallationsInvalidation>;
-    fn list_catalog_installations(
-        &self,
-    ) -> BoxFuture<'_, Result<CatalogInstallationsResponse, InventoryError>>;
-    fn cancel_catalog_installation(
-        &self,
-        id: &CatalogInstallationOperationId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>>;
-    fn acknowledge_catalog_installation_failure(
-        &self,
-        id: &CatalogInstallationOperationId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationOperation, InventoryError>>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CatalogInstallationsInvalidation {
-    pub revision: u64,
-}
-
-/// Tunes a freshly installed catalog model's kernels for the device a load would select, so its
-/// first load does not. Reports progress until it finishes, `Waiting` while the job waits for the
-/// device; the future ends once the model is tuned, or tuning is unneeded or cannot finish, and
-/// dropping it stops the job. A failure is the optimizer's to log: the model is installed either
-/// way.
-pub trait CatalogModelOptimizer: Send + Sync + 'static {
-    fn optimize_catalog_model(
+/// Tunes a freshly downloaded model's kernels for the device a load would select, so its first load
+/// does not. Reports progress until it finishes, `Waiting` while the job waits for the device; the
+/// future ends once the model is tuned, or tuning is unneeded or cannot finish, and dropping it
+/// stops the job. A failure is the optimizer's to log: the model is installed either way.
+pub trait ModelOptimizer: Send + Sync + 'static {
+    fn optimize_model(
         &self,
         model_id: ModelId,
-        progress: Box<dyn Fn(CatalogOptimizationProgress) + Send + Sync>,
+        progress: Box<dyn Fn(ModelOptimizationProgress) + Send + Sync>,
     ) -> BoxFuture<'static, ()>;
 }
 
-pub trait CatalogPackageRemover: Send + Sync + 'static {
-    fn remove_catalog_packages(
+/// What a removal does when a resident model has one of its packages loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedPackages {
+    /// The model is stopped first, as its user stops it, and then its files go: a removal its
+    /// user asked of that model, which succeeds whether it is loaded or not.
+    Stop,
+    /// The removal is refused ([`InventoryError::Loaded`]): one no user asked of the running
+    /// model (maintenance, drafter pruning, an update's cleanup), which leaves it serving.
+    Keep,
+}
+
+/// The one way installed packages are removed: the residency's, which, as `loaded` says, stops
+/// or keeps a model loading or serving one of them, and removes them
+/// ([`InstalledModelPackages::remove_installed_packages`]). Whether it can is decided before the
+/// model is stopped: one meeting a download or another reader of the files refuses with a
+/// retryable error and changes nothing. It runs to its end whatever its caller does.
+pub trait PackageRemover: Send + Sync + 'static {
+    fn remove_packages(
         &self,
         package_ids: Vec<ModelPackageId>,
+        loaded: LoadedPackages,
     ) -> BoxFuture<'_, Result<u64, InventoryError>>;
 }
 
@@ -3493,7 +3529,12 @@ mod custom_model_wire_tests {
                     "modelId": local,
                     "drafter": {
                         "_tag": "Reference",
-                        "reference": { "_tag": "Catalog", "modelId": "qwen3.6-35b-a3b:gguf:q4" }
+                        "reference": {
+                            "_tag": "HuggingFace",
+                            "repository": "magnitudedev/Qwen3.6-35B-A3B-DFlash-GGUF",
+                            "commit": "d".repeat(40),
+                            "path": "Qwen3.6-35B-A3B-DFlash.gguf"
+                        }
                     }
                 }
             ]
@@ -3512,8 +3553,8 @@ mod custom_model_wire_tests {
     }
 
     #[test]
-    fn custom_model_origins_name_their_found_source() {
-        let origin = CustomModelOrigin::Found {
+    fn local_model_origins_name_their_found_source() {
+        let origin = LocalModelOrigin::Found {
             source: FoundSource::Folder {
                 path: "/models".into(),
             },
@@ -3523,7 +3564,7 @@ mod custom_model_wire_tests {
             json!({ "_tag": "Found", "source": { "_tag": "Folder", "path": "/models" } })
         );
         assert_eq!(
-            serde_json::to_value(CustomModelOrigin::Found {
+            serde_json::to_value(LocalModelOrigin::Found {
                 source: FoundSource::Ollama
             })
             .expect("serialize"),
@@ -3532,7 +3573,7 @@ mod custom_model_wire_tests {
     }
 
     #[test]
-    fn drafter_verdicts_and_subjects_use_the_custom_vocabulary() {
+    fn drafter_verdicts_and_subjects_use_the_unified_vocabulary() {
         assert_eq!(
             serde_json::to_value(DrafterVerdict::Bound {
                 method: SpeculativeMethod::Mtp,
@@ -3555,14 +3596,52 @@ mod custom_model_wire_tests {
                 "detail": "projector: no vision projector"
             })
         );
-        let subject = ModelAssessmentSubject::Custom {
+        let subject = ModelAssessmentSubject {
             model_id: "local:model:000000000000"
                 .parse()
                 .expect("model ID"),
         };
         assert_eq!(
-            serde_json::to_value(&subject).expect("serialize")["_tag"],
-            "Custom"
+            serde_json::to_value(&subject).expect("serialize")["modelId"],
+            "local:model:000000000000"
         );
+    }
+
+    #[test]
+    fn drafter_withheld_reason_is_explicit_and_backward_compatible() {
+        assert_eq!(
+            serde_json::to_value(DrafterWithheldReason::DoesNotFit).expect("serialize"),
+            json!("DoesNotFit")
+        );
+        let candidate = DrafterCandidate {
+            category: DrafterCategory::CuratedDrafter,
+            reference: DrafterReference::Embedded,
+            name: "DFlash2".to_owned(),
+            label: "Trained for model".to_owned(),
+            size_bytes: 790_000_000,
+            lineage: DrafterLineage::Exact,
+            verdict: DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash2,
+                memory_bytes: 790_000_000,
+            },
+            automatic: false,
+            withheld_reason: Some(DrafterWithheldReason::DoesNotFit),
+            on_this_computer: false,
+            method: Some(SpeculativeMethod::DFlash2),
+        };
+        let encoded = serde_json::to_value(&candidate).expect("serialize candidate");
+        assert_eq!(encoded["withheldReason"], "DoesNotFit");
+        assert_eq!(
+            serde_json::from_value::<DrafterCandidate>(encoded).expect("round trip"),
+            candidate
+        );
+        // Legacy payload without `withheldReason` deserializes cleanly to `None`.
+        let mut legacy = serde_json::to_value(&candidate).expect("serialize");
+        legacy.as_object_mut().unwrap().remove("withheldReason");
+        let decoded: DrafterCandidate = serde_json::from_value(legacy).expect("legacy deserialize");
+        assert_eq!(decoded.withheld_reason, None);
+        // `None` is omitted on the wire.
+        let omitted = serde_json::to_value(&decoded).expect("serialize omitted");
+        assert!(omitted.get("withheldReason").is_none());
     }
 }

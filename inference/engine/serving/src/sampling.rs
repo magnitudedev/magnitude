@@ -19,7 +19,7 @@ pub(crate) struct SamplingRequest {
     pub(crate) repetition_penalty: Option<f32>,
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) frequency_penalty: Option<f32>,
-    pub(crate) seed: Option<u32>,
+    pub(crate) seed: Option<i64>,
 }
 
 fn finite_in(value: f32, range: std::ops::RangeInclusive<f32>) -> bool {
@@ -73,12 +73,16 @@ pub(crate) fn sampling(request: SamplingRequest) -> Result<SamplingControls, Api
     })
 }
 
-/// The seed a request samples with: the caller's, or a fresh one, so an
-/// identical request without a seed samples anew rather than repeating
-/// the same draws (and the same failure) on every retry.
-fn request_seed(seed: Option<u32>) -> u64 {
-    seed.map(u64::from).unwrap_or_else(|| {
-        use std::hash::{BuildHasher, Hasher};
-        std::collections::hash_map::RandomState::new().build_hasher().finish()
-    })
+/// The seed a request samples with: the caller's non-negative seed, or a fresh
+/// one (when unset or negative, as OpenAI's signed 64-bit seed allows), so an
+/// identical request without a seed samples anew rather than repeating the same
+/// draws (and the same failure) on every retry.
+fn request_seed(seed: Option<i64>) -> u64 {
+    seed.and_then(|value| u64::try_from(value).ok())
+        .unwrap_or_else(|| {
+            use std::hash::{BuildHasher, Hasher};
+            std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish()
+        })
 }

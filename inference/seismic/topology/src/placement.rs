@@ -1,14 +1,13 @@
 //! Buffer contracts and the one placement rule.
 //!
 //! A contract states what each agent may do with a buffer. [`place`] turns
-//! how a buffer is placed under its contract and an executor's kinds into the kinds the
-//! buffer is allocated from, from facts alone: it never branches on a
+//! a buffer's contract and an executor's kinds into the kinds the buffer is
+//! allocated from, from storage attributes alone: it never branches on a
 //! backend, vendor, driver or model, and reads no rate. It runs when a
 //! revision is built, and a backend runs it over its own kinds for the
 //! storage it allocates for itself.
 
-use crate::kind::{HostReads, KindMemory, KindReport, Obtained, Reach, Reserving};
-use crate::model::Reservation;
+use crate::kind::{HostReads, KindMemory, KindReport, Reach};
 
 /// What each agent may do with a buffer, which sets the kinds it may lie in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,72 +31,6 @@ impl Contract {
     /// Every contract, in declaration order.
     pub const ALL: [Self; Self::COUNT] =
         [Self::DeviceOnly, Self::Upload, Self::Shared, Self::Words];
-}
-
-/// A contract an address range backed as it grows may be reserved under:
-/// bulk storage, device work's own or the host's and device work's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ReservedContract {
-    DeviceOnly,
-    Shared,
-}
-
-impl ReservedContract {
-    /// How many reserved contracts there are.
-    pub const COUNT: usize = 2;
-    /// Every reserved contract, in declaration order.
-    pub const ALL: [Self; Self::COUNT] = [Self::DeviceOnly, Self::Shared];
-
-    /// The contract it is.
-    pub const fn contract(self) -> Contract {
-        match self {
-            Self::DeviceOnly => Contract::DeviceOnly,
-            Self::Shared => Contract::Shared,
-        }
-    }
-}
-
-/// How a buffer is placed: allocated whole under any contract, or reserved,
-/// an address range backed as it grows, under a reserved contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Placing {
-    Fixed(Contract),
-    Reserved(ReservedContract),
-}
-
-impl Placing {
-    /// How many placings there are.
-    pub const COUNT: usize = Contract::COUNT + ReservedContract::COUNT;
-    /// Every placing, by contract in declaration order, fixed before
-    /// reserved.
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::Fixed(Contract::DeviceOnly),
-        Self::Reserved(ReservedContract::DeviceOnly),
-        Self::Fixed(Contract::Upload),
-        Self::Fixed(Contract::Shared),
-        Self::Reserved(ReservedContract::Shared),
-        Self::Fixed(Contract::Words),
-    ];
-
-    /// Its position in [`Self::ALL`].
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Fixed(Contract::DeviceOnly) => 0,
-            Self::Reserved(ReservedContract::DeviceOnly) => 1,
-            Self::Fixed(Contract::Upload) => 2,
-            Self::Fixed(Contract::Shared) => 3,
-            Self::Reserved(ReservedContract::Shared) => 4,
-            Self::Fixed(Contract::Words) => 5,
-        }
-    }
-
-    /// The contract the buffer is placed under.
-    pub const fn contract(self) -> Contract {
-        match self {
-            Self::Fixed(contract) => contract,
-            Self::Reserved(contract) => contract.contract(),
-        }
-    }
 }
 
 /// A device-local heap of at most this many bytes that the host maps is a
@@ -134,9 +67,46 @@ fn lies(kind: &KindReport) -> Lies {
     }
 }
 
+/// Whether `kind` lies in a small host-visible device-local BAR window
+/// (`Lies::Window`), which counts as host RAM rather than the device's own
+/// memory.
+pub(crate) fn is_window(kind: &KindReport) -> bool {
+    lies(kind) == Lies::Window
+}
+
+/// Whether `heap` is a secondary small host-visible device-local BAR window
+/// heap: every kind on `heap` is [`Lies::Window`], and at least one non-window
+/// kind exists elsewhere on the device. Such a heap aliases the primary
+/// `DEVICE_LOCAL` carve-out (or host RAM) and is never placed into by
+/// [`place`], so both topology capacity accounting (`reports.rs`) and Vulkan
+/// `Allocation` (`device_info.rs`) exclude it regardless of whether the
+/// primary `DEVICE_LOCAL` carve-out exceeds [`WINDOW_BYTES`] (e.g. 256 MiB
+/// Ryzen 5 7530U APUs, Issue #539) or is larger (e.g. 12 GiB Radeon 780M,
+/// Issue #458).
+pub fn is_secondary_window_heap(kinds: &[KindReport], heap: usize) -> bool {
+    if !kinds.iter().any(|kind| !is_window(kind)) {
+        return false;
+    }
+    let mut saw_heap = false;
+    for kind in kinds {
+        if matches!(kind.memory, KindMemory::Heap { index, .. } if index == heap) {
+            saw_heap = true;
+            if !is_window(kind) {
+                return false;
+            }
+        }
+    }
+    saw_heap
+}
+
 /// Whether the contract's agents reach `kind`'s bytes as it requires. A
 /// `DeviceOnly` buffer of a device whose memory is its own lies in that
-/// memory.
+/// memory. `Upload`, `Shared`, and `Words` require a coherent host mapping
+/// (`Reach::Mapped { .. }`); [`place`] restricts `Shared` and `Words` to
+/// [`HostReads::Cached`] whenever any cached kind is present, falling back to
+/// coherent [`HostReads::Uncached`] only on devices without cached-coherent
+/// memory (e.g., Intel Meteor Lake / Arrow Lake non-LLC ANV or single-heap
+/// vGPUs).
 fn reachable(
     kind: &KindReport,
     memory_is_host: bool,
@@ -144,51 +114,27 @@ fn reachable(
 ) -> bool {
     match contract {
         Contract::DeviceOnly => memory_is_host || lies(kind) == Lies::Own,
-        Contract::Upload => matches!(kind.reach, Reach::Mapped { .. }),
-        Contract::Shared | Contract::Words => {
-            kind.reach
-                == (Reach::Mapped {
-                    reads: HostReads::Cached,
-                })
+        Contract::Upload | Contract::Shared | Contract::Words => {
+            matches!(kind.reach, Reach::Mapped { .. })
         }
     }
 }
 
-/// Whether a reserved buffer of `contract` may use `reservation`: a
-/// `DeviceOnly` one any, a `Shared` one only one the host addresses at one
-/// base.
-fn reserved_by(reservation: &Reservation, contract: ReservedContract) -> bool {
-    match contract {
-        ReservedContract::DeviceOnly => true,
-        ReservedContract::Shared => reservation.host_addressed,
-    }
-}
-
-fn admitted(
-    kind: &KindReport,
-    memory_is_host: bool,
-    placing: Placing,
-) -> bool {
-    reachable(kind, memory_is_host, placing.contract())
-        && match placing {
-            Placing::Fixed(_) => kind.obtained == Obtained::Allocated,
-            Placing::Reserved(contract) => {
-                matches!(&kind.reservation, Ok(Some(reservation)) if reserved_by(reservation, contract))
-            }
-        }
-}
-
-/// The identifiers of the kinds a buffer placed as `placing` is
-/// allocated from, in order, among `kinds` of a device whose memory is the
-/// host's or its own, on the heaps their memory names (none on another
-/// backend); an allocation lands on the first with room. Empty when no kind
-/// is admitted.
+/// The identifiers of the kinds a buffer of `contract` is allocated from,
+/// in order, among `kinds` of a device whose memory is the host's or its
+/// own, on the heaps their memory names (none on another backend); an
+/// allocation lands on the first with room. Empty when no kind is admitted.
 ///
-/// 1. Allocated before imported: imported host pages are admitted only where
-///    no allocated kind meets the contract.
+/// 1. `Shared` and `Words` restrict to [`HostReads::Cached`] kinds whenever
+///    any exist, falling back to coherent [`HostReads::Uncached`] only when
+///    none exist.
 /// 2. The least reach the contract needs: `DeviceOnly` takes kinds the host
 ///    cannot map first.
-/// 3. The device's own memory first, then host RAM, then a small window.
+/// 3. Locality: normally the device's own memory first, then host RAM, then a
+///    small window. On a discrete device (`!memory_is_host`) falling back to
+///    uncached `Shared` or `Words`, host RAM is preferred over the device's
+///    own memory (then a small window) so shared buffers stay in host RAM
+///    when a host heap exists instead of occupying ReBAR VRAM.
 /// 4. Ties keep the backend's order.
 ///
 /// One kind is kept per memory: a device whose memory is its own has the
@@ -196,27 +142,40 @@ fn admitted(
 pub fn place(
     kinds: &[KindReport],
     memory_is_host: bool,
-    placing: Placing,
+    contract: Contract,
 ) -> Vec<u32> {
-    let contract = placing.contract();
     let mut placed = kinds
         .iter()
-        .filter(|kind| admitted(kind, memory_is_host, placing))
+        .filter(|kind| reachable(kind, memory_is_host, contract))
         .collect::<Vec<_>>();
-    if placed
-        .iter()
-        .any(|kind| kind.obtained == Obtained::Allocated)
-    {
-        placed.retain(|kind| kind.obtained == Obtained::Allocated);
+    let prefers_cached = matches!(contract, Contract::Shared | Contract::Words);
+    let has_cached = prefers_cached
+        && placed
+            .iter()
+            .any(|kind| kind.reach == Reach::Mapped { reads: HostReads::Cached });
+    if has_cached {
+        placed.retain(|kind| kind.reach == Reach::Mapped { reads: HostReads::Cached });
     }
+    let uncached_discrete_shared = prefers_cached && !has_cached && !memory_is_host;
     placed.sort_by_key(|kind| {
+        let locality = match (uncached_discrete_shared, lies(kind)) {
+            (true, Lies::Host) => 0,
+            (true, Lies::Own) => 1,
+            (true, Lies::Window) => 2,
+            (false, Lies::Own) => 0,
+            (false, Lies::Host) => 1,
+            (false, Lies::Window) => 2,
+        };
         (
             contract == Contract::DeviceOnly && kind.reach != Reach::Device,
-            lies(kind),
+            locality,
         )
     });
     if !memory_is_host {
         placed.truncate(1);
+    }
+    if placed.iter().any(|kind| lies(kind) != Lies::Window) {
+        placed.retain(|kind| lies(kind) != Lies::Window);
     }
     let mut memories = Vec::new();
     placed.retain(|kind| {
@@ -231,39 +190,23 @@ pub fn place(
     placed.into_iter().map(|kind| kind.id).collect()
 }
 
-/// How a buffer of `contract` is reserved among `kinds`: as the first kind
-/// [`place`] gives it; else none, or why not where a kind its agents reach
-/// could not report its reservation.
-pub fn reserving(
-    kinds: &[KindReport],
-    memory_is_host: bool,
-    contract: ReservedContract,
-) -> Reserving {
-    let first = place(kinds, memory_is_host, Placing::Reserved(contract))
-        .first()
-        .copied();
-    if let Some(id) = first {
-        return kinds
-            .iter()
-            .find(|kind| kind.id == id)
-            .expect("a placed kind is one of them")
-            .reservation
-            .clone();
+/// Whether `executor` on `topology` mirrors `Region::Upload` from pinned host
+/// memory into device-local VRAM (`Contract::DeviceOnly`) before GPU kernels
+/// read it: discrete CUDA GPUs (`BackendName::Cuda` whose `DeviceOnly` storage
+/// lies outside `HostRam`).
+pub fn mirrors_upload_to_device(
+    topology: &crate::DeviceTopology,
+    executor: &crate::Executor,
+) -> bool {
+    if executor.backend() != seismic_lang::registry::BackendName::Cuda {
+        return false;
     }
-    kinds
-        .iter()
-        .filter(|kind| reachable(kind, memory_is_host, contract.contract()))
-        .find_map(|kind| kind.reservation.clone().err())
-        .map_or(Ok(None), Err)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Placing;
-
-    /// Each placing's index is its position among them all.
-    #[test]
-    fn a_placing_indexes_its_position() {
-        assert!(Placing::ALL.iter().enumerate().all(|(position, placing)| placing.index() == position));
-    }
+    let host_ram = topology.host_ram().id();
+    !executor.paths(Contract::DeviceOnly).iter().any(|id| {
+        topology
+            .access_path(*id)
+            .expect("placement belongs to its topology")
+            .store()
+            == host_ram
+    })
 }

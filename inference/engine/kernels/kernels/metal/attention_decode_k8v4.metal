@@ -1,7 +1,5 @@
+#define KERNEL_A SEISMIC_ELEMENT_A
 #define ATTENTION_AFFINE_HISTORY 1
-#define ATTENTION_KEY_CODE_WORDS SEISMIC_DIM_KC
-#define ATTENTION_VALUE_CODE_WORDS SEISMIC_DIM_VC
-#define ATTENTION_KEY_COEFFICIENTS SEISMIC_DIM_KP
 #define ATTENTION_QUERY_GROUP SEISMIC_DIM_G
 #define ATTENTION_I SEISMIC_DIM_I
 #define ATTENTION_U SEISMIC_DIM_U
@@ -12,22 +10,23 @@
 #define ATTENTION_SINKS (SEISMIC_DIM_SK != 0)
 #include "lib/attention/attention.h"
 
-// History keys each simdgroup loads before scoring them: the dense batch.
+// Keys each simdgroup reads before scoring them: the dense batch.
 // The affine absorb is bound by per-key work, not bytes in flight; larger
 // batches only raise register pressure (measured 8 and 16 slower on M4).
 #define DECODE_BATCH 4
 
 // L1: threadgroup (kv head, partition, row), as `attention_decode`, over
 // affine K8/V4 history. With MATRIX, the grouped-query matrix form
-// (attention::decode_matrix): history tiles are decoded to F16 as they are
-// staged and every product takes F16 operands. Otherwise the vector form:
-// history keys score as the sum over groups of
+// (attention::decode_matrix): tiles are decoded to F16 as they are staged
+// and every product takes F16 operands. Otherwise the vector form: keys
+// score as the sum over groups of
 // scale * (q . code) + zero * sum(q) and values accumulate (p * scale) * code
 // plus the carried bias sum(p * zero) of each lane's group
-// (attention::absorb_affine), so no history element is decoded. The fresh
-// span stays dense; the bias is folded into the output before it. Partition 0
-// of a layer with fresh rows appends the row's key (prepared, rounded to the
-// activation dtype) and value encoded (attention::encode).
+// (attention::absorb_affine), so no element is decoded. A fresh key and value
+// are read as their encoding (attention::held_encoding), the one history
+// holds, in both forms. Partition 0 of a layer with fresh rows appends the
+// row's key (prepared, rounded to the activation dtype) and value as that
+// encoding (attention::store).
 kernel void attention_decode_k8v4_partial(
     device const attention::Scalar *query [[buffer(SEISMIC_BUFFER_QUERY)]],
     device const attention::Scalar *key [[buffer(SEISMIC_BUFFER_KEY)]],
@@ -43,9 +42,9 @@ kernel void attention_decode_k8v4_partial(
     device const int *fresh [[buffer(SEISMIC_BUFFER_FRESH)]],
     device const int *destinations [[buffer(SEISMIC_BUFFER_DESTINATIONS)]],
     device const ulong *key_codes [[buffer(SEISMIC_BUFFER_HISTORY_KEY_CODES)]],
-    device const ulong *key_coefficients [[buffer(SEISMIC_BUFFER_HISTORY_KEY_COEFFICIENTS)]],
+    SEISMIC_OUT_HISTORY_KEY_COEFFICIENTS_PARAM(key_coefficients),
     device const ulong *value_codes [[buffer(SEISMIC_BUFFER_HISTORY_VALUE_CODES)]],
-    device const ulong *value_coefficients [[buffer(SEISMIC_BUFFER_HISTORY_VALUE_COEFFICIENTS)]],
+    SEISMIC_OUT_HISTORY_VALUE_COEFFICIENTS_PARAM(value_coefficients),
     device float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],
     device float *statistics [[buffer(SEISMIC_BUFFER_SCRATCH_STATISTICS)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
@@ -80,6 +79,22 @@ kernel void attention_decode_k8v4_partial(
     const float scale = as_type<float>(uint(SEISMIC_PARAM_SCALE));
     device const int *row_coordinates = coordinates + row * 4;
 
+    // Fresh row `token`'s key and value as history holds them
+    // (attention::held_encoding): what partition 0 appends and what every
+    // read of the row absorbs. The whole simdgroup calls them.
+    auto fresh_key = [&](ulong token) {
+        float x[E];
+        attention::fresh_row<true>(key, value, key_norm, value_norm, coordinates, rotary_components,
+            rotary_frequencies, rotary_amplitudes, token, kv_head, epsilon, rounding::none(), lane, x);
+        return attention::held_encoding<true>(x);
+    };
+    auto fresh_value = [&](ulong token) {
+        float x[E];
+        attention::fresh_row<false>(key, value, key_norm, value_norm, coordinates, rotary_components,
+            rotary_frequencies, rotary_amplitudes, token, kv_head, epsilon, rounding::none(), lane, x);
+        return attention::held_encoding<false>(x);
+    };
+
     // Partition 0 appends the rows' keys and values encoded, a simdgroup per
     // (row, key or value).
     for (uint item = simd; ATTENTION_FRESH && partition == 0 && head_band == 0 && item < 2 * TOKENS; item += SIMDS) {
@@ -88,43 +103,31 @@ kernel void attention_decode_k8v4_partial(
             break;
         const int destination = destinations[appended];
         if (destination >= 0) {
-            const ulong source = (appended * KV + kv_head) * W;
             const ulong vector = kv_head;
             const ulong slab_rows = ulong(SEISMIC_PARAM_SLAB_ROWS);
-            float x[E];
-            if (item % 2 == 0) {
-                attention::head_rotary<ATTENTION_NORM>(key + source, key_norm, coordinates + appended * 4,
-                    rotary_components, rotary_frequencies, rotary_amplitudes, epsilon, lane, x);
-                ATTENTION_UNROLL
-                for (uint i = 0; i < E; ++i)
-                    x[i] = element::Act::round(x[i]);
-                attention::encode<ATTENTION_KEY_BITS>(x,
+            if (item % 2 == 0)
+                attention::store<ATTENTION_KEY_BITS>(fresh_key(appended),
                     slab::row<uint>(key_codes, ulong(destination), slab_rows, KV * key_lane::row_words)
                         + vector * key_lane::row_words,
-                    slab::row<half>(key_coefficients, ulong(destination), slab_rows, KV * key_lane::pairs * 2)
-                        + vector * key_lane::pairs * 2, lane);
-            } else {
-                attention::head_norm<ATTENTION_VALUE_NORM>(value + source, value_norm, epsilon, lane, x);
-                ATTENTION_UNROLL
-                for (uint i = 0; i < E; ++i)
-                    x[i] = element::Act::round(x[i]);
-                attention::encode<ATTENTION_VALUE_BITS>(x,
+                    slab::out_row(key_coefficients, ulong(destination), slab_rows, KV * key_lane::pairs * 2)
+                        .offset(vector * key_lane::pairs * 2), lane);
+            else
+                attention::store<ATTENTION_VALUE_BITS>(fresh_value(appended),
                     slab::row<uint>(value_codes, ulong(destination), slab_rows, KV * value_lane::row_words)
                         + vector * value_lane::row_words,
-                    slab::row<half>(value_coefficients, ulong(destination), slab_rows, KV * value_lane::pairs * 2)
-                        + vector * value_lane::pairs * 2, lane);
-            }
+                    slab::out_row(value_coefficients, ulong(destination), slab_rows, KV * value_lane::pairs * 2)
+                        .offset(vector * value_lane::pairs * 2), lane);
         }
     }
 
     if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
         return;
 #if SEISMIC_TUNE_MATRIX
-    attention::decode_matrix<SIMDS, SEISMIC_TUNE_KEYS, PARTS, TOKENS, HEAD_BAND>(attention::affine_history{key_codes,
-        key_coefficients, value_codes, value_coefficients, ulong(SEISMIC_PARAM_SLAB_ROWS)}, query, key, value,
+    attention::decode_matrix<SIMDS, SEISMIC_TUNE_KEYS, SEISMIC_TUNE_SPAN, PARTS, TOKENS, HEAD_BAND>(attention::affine_planes{key_codes,
+        key_coefficients, value_codes, value_coefficients, ulong(SEISMIC_PARAM_SLAB_ROWS)}.reads(), query, key, value,
         query_norm, key_norm, value_norm, rotary_components, rotary_frequencies, rotary_amplitudes, coordinates,
         visible, fresh, partials, statistics, reinterpret_cast<threadgroup uchar *>(shared), R, SEISMIC_DIM_M, epsilon,
-        scale * ATTENTION_LOG2E, SEISMIC_TUNE_SPAN, kv_head, partition, group.z, thread_index, simd, lane, head_base);
+        scale * ATTENTION_LOG2E, kv_head, partition, group.z, thread_index, simd, lane, head_base);
 #else
     const uint total = attention::form_total(visible, fresh, row, R, lane);
     const uint span_keys = attention::partition_span(total, SEISMIC_TUNE_SPAN, PARTS);
@@ -149,8 +152,8 @@ kernel void attention_decode_k8v4_partial(
             lane, x);
         ATTENTION_UNROLL
         for (uint i = 0; i < E; ++i)
-            reinterpret_cast<threadgroup element::Act::storage *>(prepared)[g * W + lane * E + i] =
-                element::Act::store(x[i]);
+            reinterpret_cast<threadgroup activation::Act::storage *>(prepared)[g * W + lane * E + i] =
+                activation::Act::store(x[i]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint head0 = (simd % SLICES) * H;
@@ -179,17 +182,68 @@ kernel void attention_decode_k8v4_partial(
     const uint sub = (partition_hi - partition_lo + GROUPS - 1) / GROUPS;
     const uint first = partition_lo + (simd / SLICES) * sub;
     const uint last = metal::min(first + sub, partition_hi);
+    // The key group's keys absorb in batches of DECODE_BATCH at fixed
+    // positions first + i * DECODE_BATCH up to `singles`, then one at a time:
+    // a key's batch, and so the row's reduction order, depends on its
+    // position alone, wherever the row's spans, slabs and fresh rows fall.
+    // The spans are walked as main walks them, each history span by slab
+    // parts whose planes are resolved once. A batch wholly inside a part
+    // loads its rows directly; the keys of a batch that a part or span edge
+    // cuts (and every fresh row, as partition 0 appends it) are gathered one
+    // at a time into the pending batch, which absorbs once full. The pending
+    // count is (position - first) % DECODE_BATCH below `singles`.
+    const uint singles = first + (last > first ? (last - first) / DECODE_BATCH * DECODE_BATCH : 0);
+    uint pk[DECODE_BATCH][key_lane::words];
+    uint pv[DECODE_BATCH][value_lane::words];
+    float2 pkc[DECODE_BATCH];
+    float2 pvc[DECODE_BATCH];
+    uint pending = 0;
+    // Key `position` (its codes and pairs read): gathered into the pending
+    // batch below `singles`, absorbed alone from there.
+    auto take = [&](uint position, thread const uint (&k)[key_lane::words], float2 kc,
+                    thread const uint (&v)[value_lane::words], float2 vc) {
+        if (position >= singles) {
+            uint k1[1][key_lane::words];
+            uint v1[1][value_lane::words];
+            float2 kc1[1] = {kc};
+            float2 vc1[1] = {vc};
+            ATTENTION_UNROLL
+            for (uint w = 0; w < key_lane::words; ++w)
+                k1[0][w] = k[w];
+            ATTENTION_UNROLL
+            for (uint w = 0; w < value_lane::words; ++w)
+                v1[0][w] = v[w];
+            attention::absorb_affine<1>(q, qsum, k1, kc1, v1, vc1, maximum, denominator, output, bias, lane);
+            return;
+        }
+        ATTENTION_UNROLL
+        for (uint j = 0; j < DECODE_BATCH; ++j) {
+            if (j == pending) {
+                ATTENTION_UNROLL
+                for (uint w = 0; w < key_lane::words; ++w)
+                    pk[j][w] = k[w];
+                ATTENTION_UNROLL
+                for (uint w = 0; w < value_lane::words; ++w)
+                    pv[j][w] = v[w];
+                pkc[j] = kc;
+                pvc[j] = vc;
+            }
+        }
+        if (++pending == DECODE_BATCH) {
+            attention::absorb_affine<DECODE_BATCH>(q, qsum, pk, pkc, pv, pvc, maximum, denominator, output, bias,
+                lane);
+            pending = 0;
+        }
+    };
     const attention::span_start start = attention::form_locate(visible, fresh, row, R, first, lane);
     uint offset = start.offset;
+    uint position = first;
     for (ulong span = start.span; span <= R && offset < last; ++span) {
-        const bool historical = span < R;
-        int lo, hi;
-        attention::form_span(visible, fresh, row, R, span, lo, hi);
-        const uint length = uint(metal::max(hi - lo, 0));
-        const uint begin = metal::max(first, offset);
+        const attention::key_span keys = attention::form_span(visible, fresh, row, R, span);
+        const int lo = keys.lo;
+        const uint length = uint(metal::max(keys.hi - keys.lo, 0));
         const uint end = metal::min(last, offset + length);
-        uint position = begin;
-        if (historical) {
+        if (span < R) {
             // Each slab's part of the span: its region is resolved once, and
             // this kv head's planes of the part's first token advance by
             // 32-bit steps of one history row (per-token 64-bit vector
@@ -216,7 +270,18 @@ kernel void attention_decode_k8v4_partial(
                     slab::region<half>(value_coefficients, slab_index)) + vector * value_lane::pairs
                     + lane / value_lane::pair_lanes;
                 uint t = 0;
-                for (; position + DECODE_BATCH <= part_end; position += DECODE_BATCH, t += DECODE_BATCH) {
+                // The part's keys that complete a pending batch.
+                for (; pending != 0 && position < part_end; ++position, ++t) {
+                    uint k[key_lane::words];
+                    uint v[value_lane::words];
+                    key_lane::load(key_rows + t * key_step, lane, k);
+                    value_lane::load(value_rows + t * value_step, lane, v);
+                    take(position, k, float2(key_pairs[t * key_pair_step]), v,
+                        float2(value_pairs[t * value_pair_step]));
+                }
+                // Its whole batches.
+                const uint batches_end = metal::min(part_end, singles);
+                for (; position + DECODE_BATCH <= batches_end; position += DECODE_BATCH, t += DECODE_BATCH) {
                     uint k[DECODE_BATCH][key_lane::words];
                     uint v[DECODE_BATCH][value_lane::words];
                     float2 kc[DECODE_BATCH];
@@ -231,43 +296,23 @@ kernel void attention_decode_k8v4_partial(
                     attention::absorb_affine<DECODE_BATCH>(q, qsum, k, kc, v, vc, maximum, denominator,
                         output, bias, lane);
                 }
+                // The keys an edge cuts from their batch, and the last keys.
                 for (; position < part_end; ++position, ++t) {
-                    uint k[1][key_lane::words];
-                    uint v[1][value_lane::words];
-                    float2 kc[1];
-                    float2 vc[1];
-                    key_lane::load(key_rows + t * key_step, lane, k[0]);
-                    value_lane::load(value_rows + t * value_step, lane, v[0]);
-                    kc[0] = float2(key_pairs[t * key_pair_step]);
-                    vc[0] = float2(value_pairs[t * value_pair_step]);
-                    attention::absorb_affine<1>(q, qsum, k, kc, v, vc, maximum, denominator, output, bias, lane);
+                    uint k[key_lane::words];
+                    uint v[value_lane::words];
+                    key_lane::load(key_rows + t * key_step, lane, k);
+                    value_lane::load(value_rows + t * value_step, lane, v);
+                    take(position, k, float2(key_pairs[t * key_pair_step]), v,
+                        float2(value_pairs[t * value_pair_step]));
                 }
             }
         } else {
-            // The dense absorb carries only the output: fold the bias in first.
-            ATTENTION_UNROLL
-            for (uint h = 0; h < H; ++h) {
-                ATTENTION_UNROLL
-                for (uint i = 0; i < E; ++i)
-                    output[h][i] += bias[h];
-                bias[h] = 0.0f;
-            }
             for (; position < end; ++position) {
-                const ulong at = (ulong(lo) + (position - offset)) * KV * W + kv_head * W;
-                float k[1][E];
-                float v[1][E];
-                attention::head_rotary<ATTENTION_NORM>(key + at, key_norm,
-                    coordinates + (ulong(lo) + (position - offset)) * 4, rotary_components, rotary_frequencies,
-                    rotary_amplitudes, epsilon, lane, k[0]);
-                attention::head_norm<ATTENTION_VALUE_NORM>(value + at, value_norm, epsilon, lane, v[0]);
-                // Use the element's explicit rounding: a native bfloat cast
-                // in this register-heavy scalar loop can lower as F16 bits.
-                ATTENTION_UNROLL
-                for (uint i = 0; i < E; ++i) {
-                    k[0][i] = element::Act::round(k[0][i]);
-                    v[0][i] = element::Act::round(v[0][i]);
-                }
-                attention::absorb_heads<H, 1>(q, k, v, maximum, denominator, output, lane);
+                const ulong token = ulong(lo) + (position - offset);
+                const attention::lane_encoding<ATTENTION_KEY_BITS> key_encoding = fresh_key(token);
+                const attention::lane_encoding<ATTENTION_VALUE_BITS> value_encoding = fresh_value(token);
+                take(position, key_encoding.codes, float2(key_encoding.pair), value_encoding.codes,
+                    float2(value_encoding.pair));
             }
         }
         offset += length;
@@ -284,42 +329,140 @@ kernel void attention_decode_k8v4_partial(
 #endif
 }
 
-// L2: threadgroup (query head, row), one thread per column: the fixed-order
-// merge of the row's partitions (with the head's sink when SK = 1) and the
-// output gate.
-kernel void attention_decode_k8v4_merge(
+// L1 (multi-row shared-KV packed matrix form for M >= 2): 8 simdgroups pack up
+// to 8 decode rows per threadgroup (and 8 query heads per head band when
+// G > 8), decoding each K8/V4 tile once into shared memory across all rows.
+kernel void attention_decode_k8v4_partial_multi(
     device const attention::Scalar *query [[buffer(SEISMIC_BUFFER_QUERY)]],
-    device const attention::Scalar *gate [[buffer(SEISMIC_BUFFER_GATE)]],
-    device const float *sinks [[buffer(SEISMIC_BUFFER_SINKS)]],
-    device const int *visible [[buffer(SEISMIC_BUFFER_VISIBLE)]],
-    device const int *fresh [[buffer(SEISMIC_BUFFER_FRESH)]],
-    device attention::Scalar *result [[buffer(SEISMIC_RESULT_0_BUFFER)]],
-    device const float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],
-    device const float *statistics [[buffer(SEISMIC_BUFFER_SCRATCH_STATISTICS)]],
-    constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
-    uint3 group [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_threadgroup]]) {
-    if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
-        return;
-    threadgroup float weights[2 * SEISMIC_TUNE_PARTS];
-    attention::decode_output<SEISMIC_TUNE_SPAN, SEISMIC_TUNE_PARTS, SEISMIC_TUNE_TOKENS>(query, gate, visible, fresh, result,
-        partials, statistics, weights, SEISMIC_DIM_R, SEISMIC_DIM_M, group.x, group.y, group.z * 32 + lane, lane,
-        SEISMIC_PARAM_GATE_FUNCTION != 0, sinks);
-}
-
-// The output rotary (RO = 1, `attention::output_rotary`): threadgroup (row,
-// query head), one thread per rotary pair, after every output is stored.
-kernel void attention_decode_k8v4_rotate(
+    device const attention::Scalar *key [[buffer(SEISMIC_BUFFER_KEY)]],
+    device const attention::Scalar *value [[buffer(SEISMIC_BUFFER_VALUE)]],
+    device const float *query_norm [[buffer(SEISMIC_BUFFER_QUERY_NORM)]],
+    device const float *key_norm [[buffer(SEISMIC_BUFFER_KEY_NORM)]],
+    device const float *value_norm [[buffer(SEISMIC_BUFFER_VALUE_NORM)]],
     device const int *rotary_components [[buffer(SEISMIC_BUFFER_ROTARY_COMPONENTS)]],
     device const float *rotary_frequencies [[buffer(SEISMIC_BUFFER_ROTARY_FREQUENCIES)]],
     device const float *rotary_amplitudes [[buffer(SEISMIC_BUFFER_ROTARY_AMPLITUDES)]],
     device const int *coordinates [[buffer(SEISMIC_BUFFER_COORDINATES)]],
-    device attention::Scalar *result [[buffer(SEISMIC_RESULT_0_BUFFER)]],
+    device const int *visible [[buffer(SEISMIC_BUFFER_VISIBLE)]],
+    device const int *fresh [[buffer(SEISMIC_BUFFER_FRESH)]],
+    device const int *destinations [[buffer(SEISMIC_BUFFER_DESTINATIONS)]],
+    device const ulong *key_codes [[buffer(SEISMIC_BUFFER_HISTORY_KEY_CODES)]],
+    SEISMIC_OUT_HISTORY_KEY_COEFFICIENTS_PARAM(key_coefficients),
+    device const ulong *value_codes [[buffer(SEISMIC_BUFFER_HISTORY_VALUE_CODES)]],
+    SEISMIC_OUT_HISTORY_VALUE_COEFFICIENTS_PARAM(value_coefficients),
+    device float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],
+    device float *statistics [[buffer(SEISMIC_BUFFER_SCRATCH_STATISTICS)]],
     constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
+    threadgroup float *shared [[threadgroup(0)]],
     uint3 group [[threadgroup_position_in_grid]],
-    uint pair [[thread_index_in_threadgroup]]) {
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+#if SEISMIC_TUNE_MATRIX && SEISMIC_TUNE_TOKENS == 1 && SEISMIC_TUNE_HEAD_BAND == 0 && (SEISMIC_TUNE_KEYS % 8 == 0)
+    constexpr uint W = ATTENTION_W;
+    constexpr uint G = SEISMIC_DIM_G;
+    constexpr bool WIDE_BANDED = (W == 256 && G > 8);
+    if constexpr (G > 8 && (W == 64 || W == 128 || W == 256)
+        && attention::decode_multi_shared(SEISMIC_TUNE_KEYS, WIDE_BANDED)
+            <= uint(SEISMIC_DEVICE_SHARED_BYTES_PER_GROUP)) {
+    typedef attention::lane_codes<ATTENTION_KEY_BITS> key_lane;
+    typedef attention::lane_codes<ATTENTION_VALUE_BITS> value_lane;
+    constexpr uint E = ATTENTION_E;
+    constexpr uint KV = SEISMIC_DIM_KV;
+    constexpr uint PARTS = SEISMIC_TUNE_PARTS;
+    constexpr uint MULTI_TOKENS = WIDE_BANDED ? 4 : 8;
+    constexpr uint MULTI_SIMDS = 8;
+    constexpr uint MULTI_HEAD_BAND = 8;
+    constexpr uint HEAD_BANDS = (G + 7) / 8;
+    const uint kv_head = group.x / HEAD_BANDS;
+    const uint head_band = group.x % HEAD_BANDS;
+    const uint head_base = head_band * 8;
+    const uint partition = group.y;
+    const ulong row0 = group.z * MULTI_TOKENS;
+    const float epsilon = as_type<float>(uint(SEISMIC_PARAM_EPSILON));
+    const float scale = as_type<float>(uint(SEISMIC_PARAM_SCALE));
+
+    auto fresh_key = [&](ulong token) {
+        float x[E];
+        attention::fresh_row<true>(key, value, key_norm, value_norm, coordinates, rotary_components,
+            rotary_frequencies, rotary_amplitudes, token, kv_head, epsilon, rounding::none(), lane, x);
+        return attention::held_encoding<true>(x);
+    };
+    auto fresh_value = [&](ulong token) {
+        float x[E];
+        attention::fresh_row<false>(key, value, key_norm, value_norm, coordinates, rotary_components,
+            rotary_frequencies, rotary_amplitudes, token, kv_head, epsilon, rounding::none(), lane, x);
+        return attention::held_encoding<false>(x);
+    };
+
+    for (uint item = simd; ATTENTION_FRESH && partition == 0 && head_band == 0 && item < 2 * MULTI_TOKENS;
+         item += MULTI_SIMDS) {
+        const ulong appended = row0 + item / 2;
+        if (appended >= SEISMIC_DIM_M)
+            break;
+        const int destination = destinations[appended];
+        if (destination >= 0) {
+            const ulong vector = kv_head;
+            const ulong slab_rows = ulong(SEISMIC_PARAM_SLAB_ROWS);
+            if (item % 2 == 0)
+                attention::store<ATTENTION_KEY_BITS>(fresh_key(appended),
+                    slab::row<uint>(key_codes, ulong(destination), slab_rows, KV * key_lane::row_words)
+                        + vector * key_lane::row_words,
+                    slab::out_row(key_coefficients, ulong(destination), slab_rows, KV * key_lane::pairs * 2)
+                        .offset(vector * key_lane::pairs * 2), lane);
+            else
+                attention::store<ATTENTION_VALUE_BITS>(fresh_value(appended),
+                    slab::row<uint>(value_codes, ulong(destination), slab_rows, KV * value_lane::row_words)
+                        + vector * value_lane::row_words,
+                    slab::out_row(value_coefficients, ulong(destination), slab_rows, KV * value_lane::pairs * 2)
+                        .offset(vector * value_lane::pairs * 2), lane);
+        }
+    }
+
     if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
         return;
-    attention::output_rotary(result, coordinates, rotary_components, rotary_frequencies, rotary_amplitudes,
-        group.x, group.y, pair);
+    attention::decode_matrix<MULTI_SIMDS, SEISMIC_TUNE_KEYS, SEISMIC_TUNE_SPAN, PARTS, MULTI_TOKENS, MULTI_HEAD_BAND>(
+        attention::affine_planes{key_codes, key_coefficients, value_codes, value_coefficients,
+            ulong(SEISMIC_PARAM_SLAB_ROWS)}.reads(),
+        query, key, value, query_norm, key_norm, value_norm, rotary_components, rotary_frequencies, rotary_amplitudes,
+        coordinates, visible, fresh, partials, statistics, reinterpret_cast<threadgroup uchar *>(shared), SEISMIC_DIM_R,
+        SEISMIC_DIM_M, epsilon, scale * ATTENTION_LOG2E, kv_head, partition, group.z, thread_index, simd, lane,
+        head_base);
+    }
+#endif
+}
+
+// L2: threadgroup (query head, row), one thread per column (W threads): the
+// fixed-order merge of the row's partitions (with the head's sink when
+// SK = 1), the output rotary in F32 when RO = 1, and the output gate.
+kernel void attention_decode_k8v4_merge(
+    device const attention::Scalar *query [[buffer(SEISMIC_BUFFER_QUERY)]],
+    device const attention::Scalar *gate [[buffer(SEISMIC_BUFFER_GATE)]],
+    device const float *sinks [[buffer(SEISMIC_BUFFER_SINKS)]],
+    device const int *rotary_components [[buffer(SEISMIC_BUFFER_ROTARY_COMPONENTS)]],
+    device const float *rotary_frequencies [[buffer(SEISMIC_BUFFER_ROTARY_FREQUENCIES)]],
+    device const float *rotary_amplitudes [[buffer(SEISMIC_BUFFER_ROTARY_AMPLITUDES)]],
+    device const int *coordinates [[buffer(SEISMIC_BUFFER_COORDINATES)]],
+    device const int *visible [[buffer(SEISMIC_BUFFER_VISIBLE)]],
+    device const int *fresh [[buffer(SEISMIC_BUFFER_FRESH)]],
+    SEISMIC_RESULT_0_PARAM(result_cells),
+    device const float *partials [[buffer(SEISMIC_BUFFER_SCRATCH_PARTIALS)]],
+    device const float *statistics [[buffer(SEISMIC_BUFFER_SCRATCH_STATISTICS)]],
+    constant ulong *seismic_words [[buffer(SEISMIC_BUFFER_WORDS)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    if (int(uint(SEISMIC_PARAM_GATE_FUNCTION)) == -1)
+        return;
+    constexpr bool ROTATED = SEISMIC_DIM_RO != 0;
+    const element::Out<activation::Act> result(result_cells);
+    threadgroup float weights[SEISMIC_TUNE_PARTS];
+    threadgroup uint shared_active;
+    threadgroup float shared_inv_divisor;
+    threadgroup float row_values[ROTATED ? ATTENTION_W : 1];
+    attention::decode_output<SEISMIC_TUNE_SPAN, SEISMIC_TUNE_PARTS, SEISMIC_TUNE_MATRIX ? SEISMIC_TUNE_KEYS : 0, 0,
+        ROTATED>(query, gate,
+        visible, fresh, result, partials, statistics, weights, shared_active, shared_inv_divisor, SEISMIC_DIM_R,
+        group.x, group.y, thread_index, lane, SEISMIC_PARAM_GATE_FUNCTION != 0, sinks,
+        row_values, coordinates, rotary_components, rotary_frequencies, rotary_amplitudes);
 }

@@ -4,6 +4,8 @@ export const MAGNITUDE_ANTHROPIC_BASE_URL =
   `${MAGNITUDE_SERVICE_ORIGIN}/inference/anthropic`
 export const MAGNITUDE_CODEX_PROXY_BASE_URL =
   `${MAGNITUDE_SERVICE_ORIGIN}/inference/v1/proxies/codex`
+export const MAGNITUDE_HERMES_PROXY_BASE_URL =
+  `${MAGNITUDE_SERVICE_ORIGIN}/inference/v1/proxies/hermes`
 export const MAGNITUDE_CLAUDE_CODE_PROXY_BASE_URL =
   `${MAGNITUDE_SERVICE_ORIGIN}/inference/anthropic/proxies/claude-code`
 /**

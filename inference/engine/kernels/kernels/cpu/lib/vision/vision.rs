@@ -113,7 +113,7 @@ pub fn erf(x: f32) -> f32 {
 /// The portable erf-form `gelu`: `0.5 * x * (1 + erf(x / sqrt(2)))`.
 #[inline(always)]
 pub fn gelu_erf(value: f32) -> f32 {
-    0.5 * value * (1.0 + erf(value * 0.707_106_781_186_547_6))
+    0.5 * value * (1.0 + erf(value * core::f32::consts::FRAC_1_SQRT_2))
 }
 
 /// The portable quick GELU: `x / (1 + exp(-1.702 x))`.
@@ -146,36 +146,6 @@ pub fn activate(code: i32, value: f32) -> f32 {
         4 => relu_squared(value),
         5 => silu(value),
         _ => unreachable!("activation code {code}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Row norms.
-
-/// The portable `vision_norm` of one F32 row, unpublished: centered
-/// (`centered`) or root-mean-square two-pass F32 statistics, times the
-/// decoded `weight` and plus the decoded `bias` when bound.
-#[inline(always)]
-pub fn norm(x: &[f32], centered: bool, weight: Option<&[f32]>, bias: Option<&[f32]>, epsilon: f32, out: &mut [f32]) {
-    let width = x.len() as f32;
-    let out = &mut out[..x.len()];
-    let mean = if centered { reduce::sum(x) / width } else { 0.0 };
-    for (target, value) in out.iter_mut().zip(x) {
-        *target = value - mean;
-    }
-    let inverse = 1.0 / (reduce::sum_squares(out) / width + epsilon).sqrt();
-    for target in out.iter_mut() {
-        *target *= inverse;
-    }
-    if let Some(weight) = weight {
-        for (target, w) in out.iter_mut().zip(weight) {
-            *target *= w;
-        }
-    }
-    if let Some(bias) = bias {
-        for (target, b) in out.iter_mut().zip(bias) {
-            *target += b;
-        }
     }
 }
 
@@ -217,17 +187,34 @@ pub fn project_bias(
 // ---------------------------------------------------------------------------
 // 2D rotary embedding.
 
-/// The portable `vision_rotate` of one head row of width 4P, in place, each
-/// value published to `A`: column i < 2P pairs with i + 2P; pair p = i % 2P
-/// turns by coordinates[p / P] * exp(-log_base * (p % P) / P).
+/// The cosines and sines of a row's 2P rotary pairs: pair p < 2P turns by
+/// `coordinates[p / P] * exp(-log_base * (p % P) / P)`. `cosines` and `sines`
+/// each have length at least `2 * quarter`.
 #[inline(always)]
-pub fn rotate<A: Dense>(head: &mut [f32], coordinates: [i32; 2], quarter: usize, log_base: f32) {
+pub fn rotate_turns(coordinates: [i32; 2], quarter: usize, log_base: f32, cosines: &mut [f32], sines: &mut [f32]) {
+    let (c0, c1) = cosines[..2 * quarter].split_at_mut(quarter);
+    let (s0, s1) = sines[..2 * quarter].split_at_mut(quarter);
+    let (coord0, coord1) = (coordinates[0] as f32, coordinates[1] as f32);
+    let q = quarter as f32;
+    for (i, ((c0, s0), (c1, s1))) in
+        c0.iter_mut().zip(s0.iter_mut()).zip(c1.iter_mut().zip(s1.iter_mut())).enumerate()
+    {
+        let inv_freq = (-log_base * i as f32 / q).exp();
+        (*s0, *c0) = seismic::cpu::math::sin_cos(coord0 * inv_freq);
+        (*s1, *c1) = seismic::cpu::math::sin_cos(coord1 * inv_freq);
+    }
+}
+
+/// The portable `vision_rotate` of one head row of width 4P, in place, each
+/// value published to `A`, using the precomputed `cosines` and `sines` from
+/// [`rotate_turns`]: column i < 2P pairs with i + 2P.
+#[inline(always)]
+pub fn rotate_with_turns<A: Dense>(head: &mut [f32], quarter: usize, cosines: &[f32], sines: &[f32]) {
     let half = 2 * quarter;
     let (first, second) = head[..2 * half].split_at_mut(half);
-    for (pair, (x, partner)) in first.iter_mut().zip(second.iter_mut()).enumerate() {
-        let frequency = (pair % quarter) as f32;
-        let angle = coordinates[pair / quarter] as f32 * (-log_base * frequency / quarter as f32).exp();
-        let (s, c) = seismic::cpu::math::sin_cos(angle);
+    for ((x, partner), (&c, &s)) in
+        first.iter_mut().zip(second.iter_mut()).zip(cosines[..half].iter().zip(sines[..half].iter()))
+    {
         let (a, b) = (*x, *partner);
         *x = activation::publish::<A>(a * c - b * s);
         *partner = activation::publish::<A>(b * c + a * s);

@@ -18,6 +18,12 @@ pub enum TargetError {
     UnsupportedDriver(String),
     UnsupportedToolchain(String),
     DeviceUnavailable(String),
+    /// The device could not be opened now: the driver is out of memory, or
+    /// the device is held by another process. Opening it later may succeed.
+    DeviceBusy(String),
+    /// Opening or initializing the device failed with device loss (e.g.
+    /// `VK_ERROR_DEVICE_LOST` during or after a GPU driver timeout / TDR).
+    DeviceLost(String),
     /// Device/profile evidence was acquired, but could not certify the
     /// analytical contract. The immutable device description remains valid.
     InvalidExecutionProfile(String),
@@ -69,6 +75,11 @@ pub enum PreparationError {
     PlannedRouteUnavailable {
         backend: seismic_lang::registry::BackendName,
     },
+    /// The device's execution profile, which analytical preparation
+    /// evaluates against, could not be opened (including a probe that did not
+    /// qualify). It is opened once for an open device; the next opening of
+    /// the executor measures it again.
+    ExecutionProfileUnavailable(TargetError),
     /// The selected evaluator could not consume this sealed domain. No
     /// partial evaluated domain exists.
     Evaluation(crate::evaluation::EvaluationError),
@@ -205,9 +216,21 @@ pub enum RefusalReading {
     DeviceFree { free: u64, total: u64 },
     /// Vulkan's `VK_EXT_memory_budget` over the device's own heaps.
     HeapBudget { budget: u64, usage: u64 },
+    /// Vulkan's non-device-local submission-headroom guard on `heap`:
+    /// `usage` (the greater of kernel `heapUsage` and tracked blocks) plus
+    /// `reserve` leaves less than `required` of `budget`.
+    HeapReserve {
+        heap: u32,
+        budget: u64,
+        usage: u64,
+        reserve: u64,
+    },
     /// Host memory the driver takes for itself or pins for the device,
     /// which it reports no figure of.
     Host,
+    /// Vulkan's `maxMemoryAllocationCount` reached: Seismic holds `held`
+    /// of the device's `limit` memory objects.
+    MemoryObjects { limit: u64, held: u64 },
     /// The driver's figure could not be read at the refusal.
     Unread,
 }
@@ -220,7 +243,25 @@ impl RefusalReading {
             Self::WorkingSet { recommended, allocated } => recommended.saturating_sub(allocated),
             Self::DeviceFree { free, .. } => free,
             Self::HeapBudget { budget, usage } => budget.saturating_sub(usage),
-            Self::Host | Self::Unread => 0,
+            Self::HeapReserve { budget, usage, reserve, .. } => {
+                budget.saturating_sub(reserve).saturating_sub(usage)
+            }
+            Self::Host | Self::MemoryObjects { .. } | Self::Unread => 0,
+        }
+    }
+}
+
+impl InvocationError {
+    /// The capacity refusal this invocation rejection is, as `(required, available)`,
+    /// where `available < required` whenever `required > 0`.
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::AllocationCapacity { required, available } => {
+                let required = u64::try_from(required).unwrap_or(u64::MAX);
+                let available = if *available < required { *available } else { 0 };
+                Some((required, available))
+            }
+            _ => None,
         }
     }
 }
@@ -229,15 +270,39 @@ impl ExecutionError {
     /// The capacity refusal this error is, as the bytes required and the
     /// bytes available: a ledger's ([`Self::AllocationCapacity`], a demand
     /// beyond u64 never free) or the driver's own
-    /// ([`Self::DeviceRefused`], available as its reading's room). Every
-    /// caller that classifies a refusal reads it here alone.
+    /// ([`Self::DeviceRefused`], available as its reading's room when below
+    /// `required`, or `0` when the driver refused `required` despite reporting
+    /// nominal room >= `required`, e.g. under fragmentation or a contiguous
+    /// allocation limit). Every caller that classifies a refusal reads it here
+    /// alone, and `available < required` holds whenever `required > 0`.
     pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
         match self {
             Self::AllocationCapacity { required, available } => {
-                Some((u64::try_from(required).unwrap_or(u64::MAX), *available))
+                let required = u64::try_from(required).unwrap_or(u64::MAX);
+                let available = if *available < required { *available } else { 0 };
+                Some((required, available))
             }
-            Self::DeviceRefused { required, reading } => Some((*required, reading.room())),
+            Self::DeviceRefused { required, reading } => {
+                let room = reading.room();
+                let available = if room < *required { room } else { 0 };
+                Some((*required, available))
+            }
+            Self::IssueAndCompletionFailed { issue, completion } => {
+                issue.capacity_refusal().or_else(|| completion.capacity_refusal())
+            }
             _ => None,
+        }
+    }
+
+    /// Whether this failure is a terminal logical-device loss
+    /// (`Self::DeviceLost`), either directly or inside a compound failure.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::DeviceLost(_) => true,
+            Self::IssueAndCompletionFailed { issue, completion } => {
+                issue.is_device_lost() || completion.is_device_lost()
+            }
+            _ => false,
         }
     }
 }
@@ -250,7 +315,15 @@ impl fmt::Display for RefusalReading {
             }
             Self::DeviceFree { free, total } => write!(f, "the device has {free} of its {total} bytes free"),
             Self::HeapBudget { budget, usage } => write!(f, "its heaps use {usage} of a {budget}-byte budget"),
+            Self::HeapReserve { heap, budget, usage, reserve } => write!(
+                f,
+                "shared heap {heap} uses {usage} of its {budget}-byte budget with {reserve} bytes reserved for submission"
+            ),
             Self::Host => f.write_str("the driver's host memory was exhausted"),
+            Self::MemoryObjects { limit, held } => write!(
+                f,
+                "Seismic holds {held} of the device's {limit} memory objects"
+            ),
             Self::Unread => f.write_str("its memory could not be read"),
         }
     }
@@ -278,7 +351,8 @@ impl fmt::Display for TargetError {
             Self::UnsupportedDevice(s) => write!(f, "unsupported device: {s}"),
             Self::UnsupportedDriver(s) => write!(f, "unsupported driver: {s}"),
             Self::UnsupportedToolchain(s) => write!(f, "unsupported toolchain: {s}"),
-            Self::DeviceUnavailable(s) => write!(f, "device unavailable: {s}"),
+            Self::DeviceUnavailable(s) | Self::DeviceBusy(s) => write!(f, "device unavailable: {s}"),
+            Self::DeviceLost(s) => write!(f, "device lost: {s}"),
             Self::InvalidExecutionProfile(s) => write!(f, "invalid execution profile: {s}"),
         }
     }
@@ -321,6 +395,9 @@ impl fmt::Display for PreparationError {
                 "`{}` is a native-only backend: planned preparation is unavailable",
                 backend.as_str()
             ),
+            Self::ExecutionProfileUnavailable(e) => {
+                write!(f, "execution profile could not be opened: {e}")
+            }
             Self::Evaluation(e) => write!(f, "candidate evaluation failed: {e:?}"),
             Self::Feedback(e) => write!(f, "feedback evaluation failed: {e:?}"),
             Self::InvalidCandidateDomain(s) => write!(f, "invalid candidate domain: {s}"),
@@ -416,6 +493,12 @@ impl fmt::Display for ExecutionError {
                 f,
                 "allocation requires {required} bytes; {available} bytes available"
             ),
+            Self::DeviceRefused { required: 0, reading } => {
+                write!(
+                    f,
+                    "the driver refused a device operation due to memory pressure: {reading}"
+                )
+            }
             Self::DeviceRefused { required, reading } => {
                 write!(f, "the driver refused an allocation of {required} bytes: {reading}")
             }
@@ -432,6 +515,16 @@ impl fmt::Display for ExecutionError {
         }
     }
 }
+/// An entry's refusal of an allocation's bytes: nothing was allocated.
+impl From<seismic_memory::entry::Refused> for ExecutionError {
+    fn from(refused: seismic_memory::entry::Refused) -> Self {
+        Self::AllocationCapacity {
+            required: refused.required.into(),
+            available: refused.available,
+        }
+    }
+}
+
 impl std::error::Error for ExecutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -450,3 +543,69 @@ impl fmt::Display for BuildError {
     }
 }
 impl std::error::Error for BuildError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_refusal_never_reports_available_at_or_above_required() {
+        let fragmented = ExecutionError::DeviceRefused {
+            required: 73_021_440,
+            reading: RefusalReading::HeapBudget {
+                budget: 13_589_544_960,
+                usage: 10_033_353_600,
+            },
+        };
+        assert_eq!(fragmented.capacity_refusal(), Some((73_021_440, 0)));
+
+        let tight = ExecutionError::DeviceRefused {
+            required: 73_021_440,
+            reading: RefusalReading::HeapBudget {
+                budget: 100_000_000,
+                usage: 80_000_000,
+            },
+        };
+        assert_eq!(tight.capacity_refusal(), Some((73_021_440, 20_000_000)));
+
+        let ledger_over = ExecutionError::AllocationCapacity {
+            required: 64u64.into(),
+            available: 128,
+        };
+        assert_eq!(ledger_over.capacity_refusal(), Some((64, 0)));
+
+        let ledger_under = ExecutionError::AllocationCapacity {
+            required: 64u64.into(),
+            available: 32,
+        };
+        assert_eq!(ledger_under.capacity_refusal(), Some((64, 32)));
+
+        let reserve_tight = ExecutionError::DeviceRefused {
+            required: 14_131_200,
+            reading: RefusalReading::HeapReserve {
+                heap: 0,
+                budget: 1_000_000_000,
+                usage: 950_000_000,
+                reserve: 45_000_000,
+            },
+        };
+        assert_eq!(reserve_tight.capacity_refusal(), Some((14_131_200, 5_000_000)));
+        assert!(
+            reserve_tight.to_string().contains("shared heap 0"),
+            "{reserve_tight}"
+        );
+
+        let unsized_submit = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: RefusalReading::HeapBudget {
+                budget: 11_895_214_080,
+                usage: 10_456_383_488,
+            },
+        };
+        assert_eq!(unsized_submit.capacity_refusal(), Some((0, 0)));
+        assert!(
+            !unsized_submit.to_string().contains("0 bytes"),
+            "unsized driver refusal must not claim 0 bytes: {unsized_submit}"
+        );
+    }
+}

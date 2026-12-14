@@ -103,15 +103,6 @@ impl RecognizedArchitectures {
         self.is_separate_drafter(architecture)
             || (!self.targets.contains(architecture) && speculative_decoding_tags(tags))
     }
-
-    /// Whether a Hub repository holds a drafter rather than a model: it declares an architecture
-    /// the engine binds only as a drafter, or the Hub tags it for speculative decoding. Names
-    /// never decide. Drafters are offered in drafter lists, never as models.
-    #[must_use]
-    pub fn is_drafter_repository(&self, architecture: Option<&str>, tags: &[String]) -> bool {
-        speculative_decoding_tags(tags)
-            || architecture.is_some_and(|architecture| self.is_separate_drafter(architecture))
-    }
 }
 
 /// Whether tags (a Hub repository's, or a GGUF header's `general.tags`) mark a drafter for
@@ -141,10 +132,56 @@ pub enum CandidateFileRole {
     Auxiliary,
 }
 
-impl CandidateFileRole {
+/// The GGUF split header fields that identify a file's slot in a multi-part split GGUF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitMetadata {
+    /// Zero-based shard index (`split.no`).
+    pub index: u32,
+    /// Total shard count (`split.count`).
+    pub count: u32,
+    /// Optional total tensor count across all shards (`split.tensors.count`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tensors_count: Option<u64>,
+}
+
+impl SplitMetadata {
+    /// Extract `(split.no, split.count, split.tensors.count)` from a GGUF header when the file
+    /// belongs to a multi-part split (`split.count > 1` and `split.no < split.count`).
     #[must_use]
-    pub fn of(directory: &Directory, architectures: &RecognizedArchitectures) -> Self {
+    pub fn of(directory: &Directory) -> Option<Self> {
+        let index = directory
+            .value("split.no")
+            .and_then(Value::unsigned)
+            .and_then(|value| u32::try_from(value).ok())?;
+        let count = directory
+            .value("split.count")
+            .and_then(Value::unsigned)
+            .and_then(|value| u32::try_from(value).ok())?;
+        (count > 1 && index < count).then(|| Self {
+            index,
+            count,
+            tensors_count: directory
+                .value("split.tensors.count")
+                .and_then(Value::unsigned),
+        })
+    }
+}
+
+impl CandidateFileRole {
+    /// The role of the file with this header directory and its `general.tags`
+    /// ([`crate::gguf::header_tags`]).
+    #[must_use]
+    pub fn of(
+        directory: &Directory,
+        tags: &[String],
+        architectures: &RecognizedArchitectures,
+    ) -> Self {
         if directory.value("general.type").and_then(Value::string) == Some("imatrix") {
+            return Self::Auxiliary;
+        }
+        // A later shard (`split.no > 0`) is never a standalone model, drafter, or projector.
+        if SplitMetadata::of(directory).is_some_and(|split| split.index > 0) {
             return Self::Auxiliary;
         }
         // A split's first shard may hold only metadata; any other file without tensors holds no
@@ -161,8 +198,7 @@ impl CandidateFileRole {
             .and_then(Value::string)
             .map(ToOwned::to_owned);
         let tensors = crate::gguf::GgufTensors::of(directory, architecture.as_deref());
-        let tags = crate::gguf::header_tags(directory);
-        match crate::gguf::role(architecture.as_deref(), &tags, tensors, architectures) {
+        match crate::gguf::role(architecture.as_deref(), tags, tensors, architectures) {
             crate::gguf::GgufRole::Projector => Self::Projector,
             crate::gguf::GgufRole::Drafter => match architecture {
                 Some(architecture) => Self::Drafter { architecture },
@@ -173,27 +209,22 @@ impl CandidateFileRole {
     }
 }
 
-/// Inspect one GGUF header held in memory (every byte through the aligned tensor-data offset).
-pub fn header_directory(header: &[u8]) -> Result<Directory, InventoryError> {
-    crate::gguf::known_tensors(magnitude_artifacts::gguf::read_header(header))
-        .and_then(|directory| directory.require_execution_byte_order().map(|()| directory))
-        .map_err(|error| InventoryError::Integrity(error.to_string()))
-}
-
 /// Inspect one GGUF header held in memory for both its directory and its catalog-facing metadata
-/// (the `general.file_type` quantization among them). The header is parsed once.
+/// (the `general.file_type` quantization among them). The header is parsed once, and its bytes
+/// become the directory's: its arrays' payloads are spans of them.
 pub fn header_inspection(
-    header: &[u8],
+    header: Vec<u8>,
 ) -> Result<(Directory, crate::gguf::GgufInspection), InventoryError> {
     use sha2::Digest;
+    let digest = format!("{:x}", sha2::Sha256::digest(&header));
+    let length = header.len() as u64;
     let (directory, unknown_types) =
         crate::gguf::known_tensors_and_unknown_types(magnitude_artifacts::gguf::read_header(header))
             .and_then(|(directory, unknown)| {
                 directory.require_execution_byte_order().map(|()| (directory, unknown))
             })
             .map_err(|error| InventoryError::Integrity(error.to_string()))?;
-    let digest = format!("{:x}", sha2::Sha256::digest(header));
-    let header_bytes = crate::gguf::header_extent(&directory, header.len() as u64);
+    let header_bytes = crate::gguf::header_extent(&directory, length);
     let inspection = crate::gguf::interpret(&directory, &unknown_types, digest, header_bytes)
         .map_err(|error| InventoryError::Integrity(error.to_string()))?;
     Ok((directory, inspection))
@@ -210,6 +241,8 @@ pub struct HeaderClassification {
     pub quantization: Option<String>,
     pub declared_bytes: u64,
     pub embedded_mtp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SplitMetadata>,
 }
 
 impl HeaderClassification {
@@ -228,7 +261,7 @@ impl HeaderClassification {
 
 /// Classify one GGUF header held in memory.
 pub fn classify_header(
-    header: &[u8],
+    header: Vec<u8>,
     architectures: &RecognizedArchitectures,
 ) -> Result<HeaderClassification, InventoryError> {
     let (directory, inspection) = header_inspection(header)?;
@@ -249,10 +282,11 @@ pub(crate) fn classify(
             crate::gguf::GgufTensors::of(directory, architecture),
             crate::gguf::GgufTensors::Model { embedded_mtp: true }
         ),
-        role: CandidateFileRole::of(directory, architectures),
+        role: CandidateFileRole::of(directory, &inspection.tags, architectures),
         base_repositories: header_base_repositories(directory),
         quantization: inspection.quantization.clone(),
         declared_bytes: crate::gguf::declared_length(directory),
+        split: SplitMetadata::of(directory),
     }
 }
 
@@ -281,26 +315,7 @@ pub fn local_model_digest(shards: &[PathBuf]) -> Result<String, InventoryError> 
 /// `qwen/qwen3.5-4b`), lowercased for lineage comparison.
 #[must_use]
 pub fn header_base_repositories(directory: &Directory) -> BTreeSet<String> {
-    let count = directory
-        .value("general.base_model.count")
-        .and_then(Value::unsigned)
-        .unwrap_or(0)
-        .min(64);
-    let field = |index: u64, name: &str| {
-        directory
-            .value(&format!("general.base_model.{index}.{name}"))
-            .and_then(Value::string)
-            .map(ToOwned::to_owned)
-    };
-    base_model_repositories(
-        &(0..count)
-            .map(|index| crate::gguf::GgufBaseModel {
-                name: field(index, "name"),
-                organization: field(index, "organization"),
-                repo_url: field(index, "repo_url"),
-            })
-            .collect::<Vec<_>>(),
-    )
+    base_model_repositories(&crate::gguf::base_models(directory))
 }
 
 /// The repositories `general.base_model.N.*` entries name, lowercased: each one's repository URL,
@@ -370,15 +385,51 @@ impl GgufGroup {
 
     #[must_use]
     pub fn size_bytes(&self) -> u64 {
-        self.files.iter().map(|file| file.size_bytes).sum()
+        self.files
+            .iter()
+            .map(|file| file.size_bytes)
+            .fold(0_u64, u64::saturating_add)
     }
 }
 
-/// Group GGUFs into complete files: split shards (`name-00001-of-00003.gguf`) together in shard
-/// order, every other file on its own. Incomplete shard sets are dropped.
+/// A stem-matched split set (`<prefix>-NNNNN-of-MMMMM.gguf`) that is missing at least one shard
+/// under that naming pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncompleteShardSet {
+    pub parent: PathBuf,
+    pub prefix: String,
+    pub total: u32,
+    pub present: BTreeMap<u32, CandidateGguf>,
+}
+
+impl IncompleteShardSet {
+    /// A present shard whose header is cheap to inspect for `split.tensors.count` (prefers a later
+    /// shard since shard 1 carries the tokenizer before `split.*`, falling back to the first
+    /// present shard).
+    #[must_use]
+    pub fn probe_shard(&self) -> Option<&CandidateGguf> {
+        self.present
+            .iter()
+            .find(|(index, _)| **index > 1)
+            .or_else(|| self.present.iter().next())
+            .map(|(_, file)| file)
+    }
+}
+
+/// The stem-based partition of a repository or directory's `.gguf` files before header-based
+/// completion of any incomplete split sets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartitionedGgufs {
+    pub complete_splits: Vec<GgufGroup>,
+    pub incomplete_splits: Vec<IncompleteShardSet>,
+    pub unstemmed: Vec<CandidateGguf>,
+}
+
+/// Partition GGUFs by `<prefix>-NNNNN-of-MMMMM.gguf` stem: complete sets (`1..=total`), incomplete
+/// sets missing one or more slots, and unstemmed files.
 #[must_use]
-pub fn group_ggufs(files: &[CandidateGguf]) -> Vec<GgufGroup> {
-    let mut groups = Vec::new();
+pub fn partition_ggufs(files: &[CandidateGguf]) -> PartitionedGgufs {
+    let mut unstemmed = Vec::new();
     let mut shard_sets = BTreeMap::<(PathBuf, String, u32), BTreeMap<u32, CandidateGguf>>::new();
     for file in files {
         match split_shard(&file.path) {
@@ -393,20 +444,203 @@ pub fn group_ggufs(files: &[CandidateGguf]) -> Vec<GgufGroup> {
                     .or_default()
                     .insert(index, file.clone());
             }
-            None => groups.push(GgufGroup {
-                files: vec![file.clone()],
-            }),
+            None => unstemmed.push(file.clone()),
         }
     }
-    for ((_, _, total), shards) in shard_sets {
-        if (1..=total).all(|index| shards.contains_key(&index)) {
-            groups.push(GgufGroup {
-                files: shards.into_values().collect(),
+    let mut complete_splits = Vec::new();
+    let mut incomplete_splits = Vec::new();
+    for ((parent, prefix, total), present) in shard_sets {
+        if (1..=total).all(|index| present.contains_key(&index)) {
+            complete_splits.push(GgufGroup {
+                files: present.into_values().collect(),
             });
+        } else {
+            incomplete_splits.push(IncompleteShardSet {
+                parent,
+                prefix,
+                total,
+                present,
+            });
+        }
+    }
+    PartitionedGgufs {
+        complete_splits,
+        incomplete_splits,
+        unstemmed,
+    }
+}
+
+/// Resolve complete GGUF groups using GGUF split header metadata (`split.no`, `split.count`,
+/// `split.tensors.count`) as the single authority for missing/shared shards:
+/// - Unstemmed files whose header declares `split.no > 0` are later shards, never standalone
+///   models.
+/// - For each incomplete stem-matched set, every missing slot `k` (`1..=total`) is matched against
+///   the unique unstemmed later shard in the set's directory, else nearest ancestor directory,
+///   else descendant directories, whose header declares `split.no == k - 1`, `split.count == total`,
+///   and matching `split.tensors.count` when both declare it.
+/// - Incomplete or ambiguous sets are dropped rather than guessed.
+#[must_use]
+pub fn resolve_split_groups(
+    partitioned: PartitionedGgufs,
+    headers: &BTreeMap<PathBuf, Option<SplitMetadata>>,
+) -> Vec<GgufGroup> {
+    let mut groups = partitioned.complete_splits;
+    let mut stray_later_shards = Vec::<(CandidateGguf, SplitMetadata)>::new();
+    for file in partitioned.unstemmed {
+        match headers.get(&file.path).copied().flatten() {
+            Some(meta) if meta.index > 0 => stray_later_shards.push((file, meta)),
+            _ => groups.push(GgufGroup { files: vec![file] }),
+        }
+    }
+    for incomplete in partitioned.incomplete_splits {
+        if let Ok(group) =
+            complete_split_with_declared(&incomplete, &[], &stray_later_shards, headers)
+        {
+            groups.push(group);
         }
     }
     groups.sort_by(|left, right| left.primary().path.cmp(&right.primary().path));
     groups
+}
+
+/// Complete an incomplete split set using explicitly declared shared later shards (for example
+/// an n-gram table when a repository publishes multiple precision variants of the same slot),
+/// falling back to unique stray shards for any slot not covered by `declared`.
+///
+/// Every file in `declared` must carry valid split header metadata (`split.no > 0`, matching
+/// `split.count` and `split.tensors.count`) and fill a distinct missing slot of `incomplete`.
+pub fn complete_split_with_declared(
+    incomplete: &IncompleteShardSet,
+    declared: &[CandidateGguf],
+    stray: &[(CandidateGguf, SplitMetadata)],
+    headers: &BTreeMap<PathBuf, Option<SplitMetadata>>,
+) -> Result<GgufGroup, String> {
+    let expected_tensors = incomplete
+        .present
+        .values()
+        .find_map(|file| headers.get(&file.path).copied().flatten()?.tensors_count);
+    let mut declared_slots = BTreeMap::<u32, CandidateGguf>::new();
+    for file in declared {
+        let Some(meta) = headers.get(&file.path).copied().flatten() else {
+            return Err(format!(
+                "declared shared shard {} has no GGUF split metadata",
+                file.path.display()
+            ));
+        };
+        if meta.index == 0 {
+            return Err(format!(
+                "declared shared shard {} is a first shard (split.no == 0)",
+                file.path.display()
+            ));
+        }
+        let slot = meta.index + 1;
+        if slot > incomplete.total
+            || !matches_split_slot(&meta, slot, incomplete.total, expected_tensors)
+        {
+            return Err(format!(
+                "declared shared shard {} does not match split metadata of {}-shard set",
+                file.path.display(),
+                incomplete.total
+            ));
+        }
+        if incomplete.present.contains_key(&slot) {
+            return Err(format!(
+                "declared shared shard {} duplicates already-present shard slot {slot}",
+                file.path.display()
+            ));
+        }
+        if declared_slots.insert(slot, file.clone()).is_some() {
+            return Err(format!(
+                "multiple declared shared shards claim shard slot {slot}"
+            ));
+        }
+    }
+    let mut resolved = Vec::with_capacity(incomplete.total as usize);
+    for slot in 1..=incomplete.total {
+        if let Some(file) = incomplete.present.get(&slot) {
+            resolved.push(file.clone());
+        } else if let Some(file) = declared_slots.get(&slot) {
+            resolved.push(file.clone());
+        } else if let Some(file) = match_stray_shard(
+            &incomplete.parent,
+            slot,
+            incomplete.total,
+            expected_tensors,
+            stray,
+        ) {
+            resolved.push(file.clone());
+        } else {
+            return Err(format!(
+                "missing or ambiguous shard slot {slot} of {}",
+                incomplete.total
+            ));
+        }
+    }
+    Ok(GgufGroup { files: resolved })
+}
+
+fn matches_split_slot(
+    meta: &SplitMetadata,
+    slot: u32,
+    total: u32,
+    expected_tensors: Option<u64>,
+) -> bool {
+    meta.index + 1 == slot
+        && meta.count == total
+        && match (expected_tensors, meta.tensors_count) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => true,
+        }
+}
+
+fn match_stray_shard<'a>(
+    parent: &Path,
+    slot: u32,
+    total: u32,
+    expected_tensors: Option<u64>,
+    stray: &'a [(CandidateGguf, SplitMetadata)],
+) -> Option<&'a CandidateGguf> {
+    let mut scope: Option<&Path> = Some(parent);
+    while let Some(dir) = scope {
+        let candidates = stray
+            .iter()
+            .filter(|(file, meta)| {
+                file.path.parent().unwrap_or_else(|| Path::new("")) == dir
+                    && matches_split_slot(meta, slot, total, expected_tensors)
+            })
+            .map(|(file, _)| file)
+            .collect::<Vec<_>>();
+        if !candidates.is_empty() {
+            return (candidates.len() == 1).then(|| candidates[0]);
+        }
+        scope = dir.parent();
+    }
+    let descendants = stray
+        .iter()
+        .filter(|(file, meta)| {
+            file.path
+                .parent()
+                .is_some_and(|dir| dir != parent && dir.starts_with(parent))
+                && matches_split_slot(meta, slot, total, expected_tensors)
+        })
+        .map(|(file, _)| file)
+        .collect::<Vec<_>>();
+    (descendants.len() == 1).then(|| descendants[0])
+}
+
+/// Group GGUFs into complete files by filename stem alone (used only where headers have not been
+/// read, such as approximate search counts). Incomplete shard sets are dropped.
+#[must_use]
+pub fn group_ggufs(files: &[CandidateGguf]) -> Vec<GgufGroup> {
+    let partitioned = partition_ggufs(files);
+    resolve_split_groups(
+        PartitionedGgufs {
+            complete_splits: partitioned.complete_splits,
+            incomplete_splits: Vec::new(),
+            unstemmed: partitioned.unstemmed,
+        },
+        &BTreeMap::new(),
+    )
 }
 
 /// `(prefix, index, total)` of a split shard name.
@@ -447,10 +681,22 @@ pub fn split_set(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// A version's presentation label: its header's quantization, spelled by the file or folder name
-/// when that names the same weight type more precisely the way GGUF writers do (`UD-Q4_K_XL`,
-/// `Q4_K_P`); with nothing in the header, the quantization the name spells, else its file stem.
-/// Labels never decide compatibility.
+/// The bit width a quantization label names: 4 for `UD-Q4_K_XL` or `IQ4_XS`, 16 for `BF16`.
+fn label_bits(label: &str) -> Option<u32> {
+    let label = label.to_ascii_uppercase();
+    let label = label.strip_prefix("UD-").unwrap_or(&label);
+    let digits = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok();
+    ["IQ", "TQ", "Q"]
+        .iter()
+        .find_map(|prefix| label.strip_prefix(prefix).and_then(digits))
+        .or_else(|| ["BF", "FP", "F", "MXFP", "NVFP"].iter().find_map(|prefix| label.strip_prefix(prefix).and_then(digits)))
+}
+
+/// A version's presentation label: its header's quantization (what its weights mostly are), spelled
+/// by the file or folder name when that names the same bit width the way its publisher lists it on
+/// the Hub (`UD-Q4_K_XL`, `Q4_K_P` for a Q4_K header, `UD-Q2_K_XL` for a mostly IQ2_XS one); a name
+/// of another width is ignored, since files are renamed freely. With nothing in the header, the
+/// quantization the name spells, else its file stem. Labels never decide compatibility.
 #[must_use]
 pub fn version_label(path: &Path, header_quantization: Option<&str>) -> String {
     let stem = path
@@ -477,28 +723,13 @@ pub fn version_label(path: &Path, header_quantization: Option<&str>) -> String {
         .unwrap_or_default();
     let named = quantization_label(&stem).or_else(|| quantization_label(directory));
     match (header_label(header_quantization), named) {
-        // A name that spells the header's weight type more precisely (`UD-Q4_K_XL`, `Q4_K_P` for a
-        // Q4_K_M header) keeps its writer's label; any other name is ignored, since files are
-        // renamed freely.
-        (Some(header), Some(named)) if weight_type(&named) == weight_type(&header) => named,
+        (Some(header), Some(named)) if label_bits(&named).is_some() && label_bits(&named) == label_bits(&header) => named,
         (Some(header), _) => header,
         (None, Some(named)) => named,
         (None, None) => stem,
     }
 }
 
-/// The weight type a quantization label names, without its size or mix suffix: `Q4_K` for
-/// `UD-Q4_K_XL`, `Q8_0` for `Q8_0`, `IQ2` for `IQ2_M`, `MXFP4` for `MXFP4_MOE`.
-fn weight_type(label: &str) -> &str {
-    let label = label.strip_prefix("UD-").unwrap_or(label);
-    if label.starts_with('Q') {
-        if let Some(index) = label.find("_K") {
-            return &label[..index + 2];
-        }
-        return label;
-    }
-    label.split('_').next().unwrap_or(label)
-}
 
 fn header_label(header_quantization: Option<&str>) -> Option<String> {
     header_quantization
@@ -545,14 +776,15 @@ fn is_quantization_token(token: &str) -> bool {
 }
 
 /// A display name from a repository or folder name: separators become spaces and a trailing
-/// `GGUF` is dropped.
+/// `GGUF` is dropped, with the `i1` before it that marks a repository of imatrix quants
+/// (`mradermacher/Qwen3.5-4B-i1-GGUF` is `Qwen3.5 4B`).
 #[must_use]
 pub fn display_name(name: &str) -> String {
     let name = name.rsplit('/').next().unwrap_or(name);
     let trimmed = ["-GGUF", "-gguf", "_GGUF", "_gguf", "-Gguf"]
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
-        .unwrap_or(name);
+        .map_or(name, |trimmed| trimmed.strip_suffix("-i1").unwrap_or(trimmed));
     trimmed.replace(['-', '_'], " ")
 }
 
@@ -729,6 +961,11 @@ mod tests {
             "Q4_K_P"
         );
         assert_eq!(
+            version_label(Path::new("Model-UD-Q2_K_XL.gguf"), Some("IQ2_XS - 2.3125 bpw")),
+            "UD-Q2_K_XL",
+            "a mixed quantization keeps its publisher's name of the same bit width as its weights"
+        );
+        assert_eq!(
             version_label(Path::new("renamed-q8.gguf"), Some("Q4_K - Medium")),
             "Q4_K_M",
             "a renamed file is labelled by its header, not its name"
@@ -783,40 +1020,8 @@ mod tests {
             display_name("HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-GGUF"),
             "Qwen3.6 35B A3B Uncensored HauhauCS Aggressive"
         );
-    }
-
-    #[test]
-    fn drafter_repositories_are_recognized_by_the_engines_drafter_architectures_or_hub_tags() {
-        let architectures = RecognizedArchitectures::new(
-            ["qwen35", "qwen4exp"],
-            ["dflash", "gemma4-assistant", "qwen4exp"],
-        );
-        let tags = |tags: &[&str]| tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>();
-        for architecture in ["dflash", "gemma4-assistant"] {
-            assert!(
-                architectures.is_drafter_repository(Some(architecture), &[]),
-                "{architecture}"
-            );
-        }
-        assert!(
-            architectures
-                .is_drafter_repository(Some("qwen3"), &tags(&["gguf", "speculative-decoding"]))
-        );
-        for architecture in [
-            "eagle3",
-            "qwen35_mtp",
-            "llama-assistant",
-            "qwen3-dflash-like",
-        ] {
-            assert!(
-                !architectures.is_drafter_repository(Some(architecture), &[]),
-                "names never decide: {architecture}"
-            );
-        }
-        assert!(!architectures.is_drafter_repository(Some("qwen35"), &tags(&["gguf"])));
-        assert!(!architectures.is_drafter_repository(Some("qwen4exp"), &[]));
-        assert!(!architectures.is_drafter_repository(Some("deepseek4"), &[]));
-        assert!(!architectures.is_drafter_repository(None, &[]));
+        assert_eq!(display_name("mradermacher/Qwen3.5-4B-Heretic-i1-GGUF"), "Qwen3.5 4B Heretic");
+        assert_eq!(display_name("someone/Model-i1"), "Model i1");
     }
 
     #[test]
@@ -840,7 +1045,7 @@ mod tests {
             "blk.2.nextn.enorm.weight",
         ];
         assert_eq!(
-            classify_header(&gguf_bytes(&full, &full_tensors), &architectures)
+            classify_header(gguf_bytes(&full, &full_tensors), &architectures)
                 .unwrap()
                 .role,
             CandidateFileRole::Target {
@@ -861,7 +1066,7 @@ mod tests {
             "blk.2.nextn.hnorm.weight",
         ];
         assert_eq!(
-            classify_header(&gguf_bytes(&head, &head_tensors), &architectures)
+            classify_header(gguf_bytes(&head, &head_tensors), &architectures)
                 .unwrap()
                 .role,
             CandidateFileRole::Drafter {
@@ -911,7 +1116,11 @@ mod tests {
         };
         let architectures = RecognizedArchitectures::new(["qwen35"], ["dflash"]);
         assert_eq!(
-            CandidateFileRole::of(&directory(&[("general.type", "imatrix")]), &architectures),
+            CandidateFileRole::of(
+                &directory(&[("general.type", "imatrix")]),
+                &[],
+                &architectures
+            ),
             CandidateFileRole::Auxiliary
         );
         let model = crate::test_gguf::gguf_bytes(
@@ -925,7 +1134,7 @@ mod tests {
             &["token_embd.weight"],
         );
         assert_eq!(
-            classify_header(&model, &architectures).unwrap().role,
+            classify_header(model, &architectures).unwrap().role,
             CandidateFileRole::Target {
                 architecture: Some("qwen35".to_owned())
             }
@@ -969,7 +1178,7 @@ mod tests {
             .chain(head_block)
             .collect::<Vec<_>>();
         assert_eq!(
-            classify_header(&gguf_bytes(&metadata, &mtp), &architectures)
+            classify_header(gguf_bytes(&metadata, &mtp), &architectures)
                 .unwrap()
                 .role,
             CandidateFileRole::Drafter {
@@ -988,7 +1197,7 @@ mod tests {
         .chain(head_block)
         .collect::<Vec<_>>();
         assert_eq!(
-            classify_header(&gguf_bytes(&metadata, &model), &architectures)
+            classify_header(gguf_bytes(&metadata, &model), &architectures)
                 .unwrap()
                 .role,
             CandidateFileRole::Target {
@@ -1005,7 +1214,7 @@ mod tests {
     fn a_file_shorter_than_its_declared_tensor_data_holds_no_weights() {
         let architectures = RecognizedArchitectures::new(["qwen35"], ["dflash"]);
         let classification = classify_header(
-            &crate::test_gguf::fixture_header("skeleton"),
+            crate::test_gguf::fixture_header("skeleton"),
             &architectures,
         )
         .unwrap();
@@ -1029,7 +1238,7 @@ mod tests {
         use crate::test_gguf::{Meta, gguf_bytes};
         let architectures = RecognizedArchitectures::new(["qwen35"], ["dflash"]);
         let classify = |metadata: &[(&str, Meta<'_>)]| {
-            classify_header(&gguf_bytes(metadata, &[]), &architectures)
+            classify_header(gguf_bytes(metadata, &[]), &architectures)
                 .unwrap()
                 .role
         };
@@ -1058,7 +1267,7 @@ mod tests {
             ["dflash", "gemma4-assistant", "qwen4exp"],
         );
         let classify = |name: &str| {
-            classify_header(&crate::test_gguf::fixture_header(name), &architectures).unwrap()
+            classify_header(crate::test_gguf::fixture_header(name), &architectures).unwrap()
         };
         assert_eq!(
             classify("Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-FastMTP-32K").role,
@@ -1085,7 +1294,7 @@ mod tests {
             ["dflash", "gemma4-assistant", "qwen4exp"],
         );
         let classify = |name: &str| {
-            classify_header(&crate::test_gguf::fixture_header(name), &architectures).unwrap()
+            classify_header(crate::test_gguf::fixture_header(name), &architectures).unwrap()
         };
         for head in ["mtp-Qwen3.5-9B-heretic-Q8_0", "mtp-Qwen3.5-9B-heretic-BF16"] {
             assert_eq!(
@@ -1123,7 +1332,9 @@ mod tests {
         for name in ["Qwen3.5-4B-UD-Q6_K_XL", "Qwen3.5-4B-Q6_K"] {
             let header = crate::test_gguf::fixture_header(name);
             assert_eq!(
-                classify_header(&header, &architectures).unwrap().role,
+                classify_header(header.clone(), &architectures)
+                    .unwrap()
+                    .role,
                 CandidateFileRole::Target {
                     architecture: Some("qwen35".to_owned())
                 },
@@ -1387,5 +1598,158 @@ mod tests {
         ] {
             assert!(!identifies(name), "{name}");
         }
+    }
+
+    #[test]
+    fn header_resolver_completes_shared_and_cross_directory_shards_and_rejects_ambiguity() {
+        let mut files = Vec::new();
+        for quant in ["IQ1_M", "IQ2_XXS"] {
+            for idx in 1..=5 {
+                files.push(gguf(
+                    &format!("DeepSeek-V4.1-Flash-{quant}-{idx:05}-of-00006.gguf"),
+                    10,
+                ));
+            }
+        }
+        // Cross-directory quant (Coder layout: shards 1..5 in subdir, shared shard 6 at root).
+        for idx in 1..=5 {
+            files.push(gguf(
+                &format!("IQ2_XXS/DeepSeek-V4.1-Flash-Coder-{idx:05}-of-00006.gguf"),
+                10,
+            ));
+        }
+        files.push(gguf("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf", 110));
+        files.push(gguf("mmproj-BF16.gguf", 1));
+
+        let shared = SplitMetadata {
+            index: 5,
+            count: 6,
+            tensors_count: Some(1043),
+        };
+        let probe = SplitMetadata {
+            index: 1,
+            count: 6,
+            tensors_count: Some(1043),
+        };
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            PathBuf::from("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"),
+            Some(shared),
+        );
+        headers.insert(PathBuf::from("mmproj-BF16.gguf"), None);
+        headers.insert(
+            PathBuf::from("DeepSeek-V4.1-Flash-IQ1_M-00002-of-00006.gguf"),
+            Some(probe),
+        );
+        headers.insert(
+            PathBuf::from("DeepSeek-V4.1-Flash-IQ2_XXS-00002-of-00006.gguf"),
+            Some(probe),
+        );
+        headers.insert(
+            PathBuf::from("IQ2_XXS/DeepSeek-V4.1-Flash-Coder-00002-of-00006.gguf"),
+            Some(probe),
+        );
+
+        let resolved = resolve_split_groups(partition_ggufs(&files), &headers);
+        assert_eq!(resolved.len(), 4); // 3 completed 6-shard models + 1 mmproj (Engram NOT standalone)
+        assert!(
+            resolved
+                .iter()
+                .all(|group| group.primary().path != Path::new("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"))
+        );
+        for group in resolved.iter().filter(|group| group.files.len() > 1) {
+            assert_eq!(group.files.len(), 6);
+            assert_eq!(
+                group.files[5].path,
+                PathBuf::from("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf")
+            );
+        }
+
+        // Ambiguous second stray file claiming the same slot drops incomplete sets rather than guessing.
+        let mut ambiguous_files = files.clone();
+        ambiguous_files.push(gguf("DeepSeek-V4.1-Flash-Engram-Q6_K.gguf", 160));
+        let mut ambiguous_headers = headers.clone();
+        ambiguous_headers.insert(
+            PathBuf::from("DeepSeek-V4.1-Flash-Engram-Q6_K.gguf"),
+            Some(shared),
+        );
+        let ambiguous =
+            resolve_split_groups(partition_ggufs(&ambiguous_files), &ambiguous_headers);
+        assert_eq!(ambiguous.len(), 1); // only mmproj survives
+        assert_eq!(ambiguous[0].primary().path, PathBuf::from("mmproj-BF16.gguf"));
+    }
+
+    #[test]
+    fn header_resolver_matches_unique_descendant_shard_and_declared_shard_breaks_ambiguity() {
+        let primary = gguf("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13);
+        let ngram_q8 = gguf("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", 21);
+        let ngram_bf16 = gguf("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 40);
+        let mmproj = gguf("mmproj-Qwen4-35B-A3B-BF16.gguf", 1);
+
+        let shard0 = SplitMetadata {
+            index: 0,
+            count: 2,
+            tensors_count: Some(912),
+        };
+        let shard1 = SplitMetadata {
+            index: 1,
+            count: 2,
+            tensors_count: Some(912),
+        };
+
+        // 1. Unique descendant shard (e.g. managed cache after downloading Q8_0 only) resolves.
+        let single_files = vec![primary.clone(), ngram_q8.clone(), mmproj.clone()];
+        let mut headers = BTreeMap::new();
+        headers.insert(primary.path.clone(), Some(shard0));
+        headers.insert(ngram_q8.path.clone(), Some(shard1));
+        headers.insert(mmproj.path.clone(), None);
+        let resolved = resolve_split_groups(partition_ggufs(&single_files), &headers);
+        assert_eq!(resolved.len(), 2);
+        let model = resolved
+            .iter()
+            .find(|group| group.primary().path == primary.path)
+            .expect("unique descendant ngram shard completes model");
+        assert_eq!(model.files.len(), 2);
+        assert_eq!(model.files[1].path, ngram_q8.path);
+
+        // 2. Two descendant shards for the same slot are ambiguous without declaration.
+        let both_files = vec![
+            primary.clone(),
+            ngram_q8.clone(),
+            ngram_bf16.clone(),
+            mmproj.clone(),
+        ];
+        headers.insert(ngram_bf16.path.clone(), Some(shard1));
+        let ambiguous = resolve_split_groups(partition_ggufs(&both_files), &headers);
+        assert_eq!(ambiguous.len(), 1);
+        assert_eq!(ambiguous[0].primary().path, mmproj.path);
+
+        // 3. Explicit declaration picks Q8_0 unambiguously and rejects mismatched/wrong metadata.
+        let partitioned = partition_ggufs(&both_files);
+        let incomplete = &partitioned.incomplete_splits[0];
+        let completed =
+            complete_split_with_declared(incomplete, std::slice::from_ref(&ngram_q8), &[], &headers)
+                .expect("declared shared shard resolves slot 2");
+        assert_eq!(completed.files.len(), 2);
+        assert_eq!(completed.files[0].path, primary.path);
+        assert_eq!(completed.files[1].path, ngram_q8.path);
+
+        // Rejects non-split file (mmproj) and duplicate slot claims.
+        assert!(complete_split_with_declared(incomplete, &[mmproj], &[], &headers).is_err());
+        assert!(
+            complete_split_with_declared(incomplete, &[ngram_q8, ngram_bf16], &[], &headers)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn gguf_group_size_bytes_saturates_instead_of_overflowing() {
+        let group = GgufGroup {
+            files: vec![
+                gguf("shard-00001-of-00002.gguf", u64::MAX - 10),
+                gguf("shard-00002-of-00002.gguf", 100),
+            ],
+        };
+        assert_eq!(group.size_bytes(), u64::MAX);
     }
 }

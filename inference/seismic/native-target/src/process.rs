@@ -104,7 +104,8 @@ pub struct ProcessMemory {
     /// The physical footprint: what memory pressure and the peak-footprint
     /// accounting count. On Linux, the resident anonymous and shared memory
     /// and what a driver holds for the process in host RAM
-    /// ([`DriverMemory`]).
+    /// ([`DriverMemory`]); on Windows, the private commit (`PrivateUsage`),
+    /// what the commit limits of the system and of a job count.
     pub footprint_bytes: Option<u64>,
     /// Heap blocks in use: what the process's own code and the frameworks
     /// it calls have allocated and not freed, by the sizes allocated. Pages
@@ -152,7 +153,11 @@ impl ProcessMemory {
             SAMPLED_PEAK.fetch_max(footprint, std::sync::atomic::Ordering::Relaxed);
             Some(footprint)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            Some(windows::own()?.PrivateUsage as u64)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         None
     }
 
@@ -161,11 +166,13 @@ impl ProcessMemory {
     /// keeps: what the footprint was between two readings is then in no
     /// peak. True on Linux, whose one high-water mark (`VmHWM`) is of the
     /// whole resident set, resident pages of mapped files included, which
-    /// the footprint is not.
-    pub const PEAK_IS_SAMPLED: bool = cfg!(not(target_os = "macos"));
+    /// the footprint is not. Windows keeps the private commit's own mark
+    /// (`PeakPagefileUsage`).
+    pub const PEAK_IS_SAMPLED: bool = cfg!(target_os = "linux");
 
     /// The most the footprint has been in the life of the process, in the
-    /// footprint's own quantity: on macOS the system's mark; on Linux the
+    /// footprint's own quantity: on macOS and Windows the system's mark
+    /// (Windows' `PeakPagefileUsage`, the private commit's); on Linux the
     /// most of every reading taken ([`ProcessMemory::footprint_now`]:
     /// around each piece of a search, when a worker thread ends a job and
     /// when a compile holds its program and what it formed), because the
@@ -181,7 +188,11 @@ impl ProcessMemory {
             let now = Self::footprint_now()?;
             Some(now.max(SAMPLED_PEAK.load(std::sync::atomic::Ordering::Relaxed)))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            Some(windows::own()?.PeakPagefileUsage as u64)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         None
     }
 
@@ -189,7 +200,9 @@ impl ProcessMemory {
     /// where the system keeps it: what a process's peak accounting reports
     /// when it exits. On Linux that is the whole resident set (`VmHWM`),
     /// resident pages of mapped files included, so it is not the
-    /// footprint's peak ([`ProcessMemory::footprint_peak`]). It cannot be
+    /// footprint's peak ([`ProcessMemory::footprint_peak`]); on Windows the
+    /// private commit's mark (`PeakPagefileUsage`), which a job's
+    /// accounting reports, and which is the footprint's peak. It cannot be
     /// started again, so it bounds a span of the process only from the
     /// span's end on.
     pub fn peak_footprint() -> Option<u64> {
@@ -201,7 +214,11 @@ impl ProcessMemory {
         {
             linux::peak_resident_bytes()
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            Self::footprint_peak()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         None
     }
 
@@ -233,7 +250,11 @@ impl ProcessMemory {
                 mapped_bytes: linux::field_bytes(&status, "RssFile:"),
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            Self { footprint_bytes: Self::footprint_now(), ..Self::default() }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         Self::default()
     }
 }
@@ -315,56 +336,120 @@ mod linux {
     }
 }
 
+#[cfg(windows)]
+mod windows {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    /// `K32GetProcessMemoryInfo` of this process.
+    pub(super) fn own() -> Option<PROCESS_MEMORY_COUNTERS_EX> {
+        counters(unsafe { GetCurrentProcess() })
+    }
+
+    /// `K32GetProcessMemoryInfo` of the process `pid`; none where it is
+    /// gone or this process may not query it.
+    pub(super) fn of(pid: u32) -> Option<PROCESS_MEMORY_COUNTERS_EX> {
+        // SAFETY: a handle opened here, closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return None;
+        }
+        let read = counters(process);
+        unsafe { CloseHandle(process) };
+        read
+    }
+
+    /// The process's private commit (`PrivateUsage`) and its mark
+    /// (`PeakPagefileUsage`), among its other counters.
+    fn counters(process: HANDLE) -> Option<PROCESS_MEMORY_COUNTERS_EX> {
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        // SAFETY: writes at most `cb` bytes of the structure it is given.
+        let read = unsafe { K32GetProcessMemoryInfo(process, (&raw mut counters).cast(), counters.cb) };
+        (read != 0).then_some(counters)
+    }
+}
+
 #[cfg(target_os = "macos")]
-mod macos {
+pub mod macos {
     use std::ffi::{c_int, c_uint, c_void};
 
-    /// `TASK_VM_INFO` through its graphics ledger tags (within revision 3
-    /// of the structure), as `<mach/task_info.h>` lays it out, packed to
-    /// four bytes.
+    /// `TASK_VM_INFO` through revision 7, as `<mach/task_info.h>` lays it out
+    /// under `#pragma pack(push, 4)`.
+    ///
+    /// Single owner of the macOS `task_vm_info` ABI across Seismic.
     #[repr(C, packed(4))]
     #[derive(Clone, Copy, Default)]
-    pub(super) struct TaskVmInfo {
-        virtual_size: u64,
-        region_count: i32,
-        page_size: i32,
-        resident_size: u64,
-        resident_size_peak: u64,
-        device: u64,
-        device_peak: u64,
-        internal: u64,
-        internal_peak: u64,
-        pub(super) external: u64,
-        external_peak: u64,
-        reusable: u64,
-        reusable_peak: u64,
-        purgeable_volatile_pmap: u64,
-        purgeable_volatile_resident: u64,
-        purgeable_volatile_virtual: u64,
-        compressed: u64,
-        compressed_peak: u64,
-        compressed_lifetime: u64,
-        pub(super) phys_footprint: u64,
-        min_address: u64,
-        max_address: u64,
-        ledger_phys_footprint_peak: i64,
-        ledger_purgeable_nonvolatile: i64,
-        ledger_purgeable_novolatile_compressed: i64,
-        ledger_purgeable_volatile: i64,
-        ledger_purgeable_volatile_compressed: i64,
-        ledger_tag_network_nonvolatile: i64,
-        ledger_tag_network_nonvolatile_compressed: i64,
-        ledger_tag_network_volatile: i64,
-        ledger_tag_network_volatile_compressed: i64,
-        ledger_tag_media_footprint: i64,
-        ledger_tag_media_footprint_compressed: i64,
-        ledger_tag_media_nofootprint: i64,
-        ledger_tag_media_nofootprint_compressed: i64,
-        pub(super) ledger_tag_graphics_footprint: i64,
-        ledger_tag_graphics_footprint_compressed: i64,
-        ledger_tag_graphics_nofootprint: i64,
-        ledger_tag_graphics_nofootprint_compressed: i64,
+    #[allow(dead_code)]
+    pub struct TaskVmInfo {
+        pub virtual_size: u64,
+        pub region_count: i32,
+        pub page_size: i32,
+        pub resident_size: u64,
+        pub resident_size_peak: u64,
+        pub device: u64,
+        pub device_peak: u64,
+        pub internal: u64,
+        pub internal_peak: u64,
+        pub external: u64,
+        pub external_peak: u64,
+        pub reusable: u64,
+        pub reusable_peak: u64,
+        pub purgeable_volatile_pmap: u64,
+        pub purgeable_volatile_resident: u64,
+        pub purgeable_volatile_virtual: u64,
+        pub compressed: u64,
+        pub compressed_peak: u64,
+        pub compressed_lifetime: u64,
+        pub phys_footprint: u64,
+        pub min_address: u64,
+        pub max_address: u64,
+        pub ledger_phys_footprint_peak: i64,
+        pub ledger_purgeable_nonvolatile: i64,
+        pub ledger_purgeable_novolatile_compressed: i64,
+        pub ledger_purgeable_volatile: i64,
+        pub ledger_purgeable_volatile_compressed: i64,
+        pub ledger_tag_network_nonvolatile: i64,
+        pub ledger_tag_network_nonvolatile_compressed: i64,
+        pub ledger_tag_network_volatile: i64,
+        pub ledger_tag_network_volatile_compressed: i64,
+        pub ledger_tag_media_footprint: i64,
+        pub ledger_tag_media_footprint_compressed: i64,
+        pub ledger_tag_media_nofootprint: i64,
+        pub ledger_tag_media_nofootprint_compressed: i64,
+        pub ledger_tag_graphics_footprint: i64,
+        pub ledger_tag_graphics_footprint_compressed: i64,
+        pub ledger_tag_graphics_nofootprint: i64,
+        pub ledger_tag_graphics_nofootprint_compressed: i64,
+        pub ledger_tag_neural_footprint: i64,
+        pub ledger_tag_neural_footprint_compressed: i64,
+        pub ledger_tag_neural_nofootprint: i64,
+        pub ledger_tag_neural_nofootprint_compressed: i64,
+        pub limit_bytes_remaining: u64,
+        pub decompressions: i32,
+        pub ledger_swapins: i64,
+        pub ledger_tag_neural_nofootprint_total: i64,
+        pub ledger_tag_neural_nofootprint_peak: i64,
     }
+
+    /// `TASK_VM_INFO_REV7_COUNT`: the full revision 7 structure in 32-bit words (93).
+    pub const TASK_VM_INFO_REV7_COUNT: u32 =
+        (std::mem::size_of::<TaskVmInfo>() / std::mem::size_of::<c_uint>()) as u32;
+    /// `TASK_VM_INFO_REV6_COUNT`: through `ledger_swapins` in 32-bit words (89).
+    pub const TASK_VM_INFO_REV6_COUNT: u32 = TASK_VM_INFO_REV7_COUNT - 4;
+
+    const _: () = {
+        assert!(std::mem::size_of::<TaskVmInfo>() == 372);
+        assert!(TASK_VM_INFO_REV7_COUNT == 93);
+        assert!(TASK_VM_INFO_REV6_COUNT == 89);
+        assert!(std::mem::offset_of!(TaskVmInfo, external) == 64);
+        assert!(std::mem::offset_of!(TaskVmInfo, compressed) == 120);
+        assert!(std::mem::offset_of!(TaskVmInfo, phys_footprint) == 144);
+        assert!(std::mem::offset_of!(TaskVmInfo, ledger_tag_graphics_footprint) == 272);
+        assert!(std::mem::offset_of!(TaskVmInfo, decompressions) == 344);
+        assert!(std::mem::offset_of!(TaskVmInfo, ledger_swapins) == 348);
+        assert!(std::mem::offset_of!(TaskVmInfo, ledger_tag_neural_nofootprint_total) == 356);
+    };
 
     /// `malloc_statistics_t` of `<malloc/malloc.h>`.
     #[repr(C)]
@@ -388,13 +473,14 @@ mod macos {
         fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
     }
 
-    pub(super) fn task_vm_info() -> Option<TaskVmInfo> {
+    /// Read `TASK_VM_INFO` for this process, returning the populated struct and
+    /// the 32-bit word count written by the kernel, or the Mach status code on failure.
+    pub fn task_vm_info_with_count() -> Result<(TaskVmInfo, u32), i32> {
         const TASK_VM_INFO: c_uint = 22;
         let mut info = TaskVmInfo::default();
-        let mut count =
-            (std::mem::size_of::<TaskVmInfo>() / std::mem::size_of::<c_uint>()) as c_uint;
-        // SAFETY: `task_info` writes at most `count` 32-bit words of the
-        // flavor's structure, which `TaskVmInfo` is a prefix of.
+        let mut count = TASK_VM_INFO_REV7_COUNT as c_uint;
+        // SAFETY: `task_info` writes at most `count` 32-bit words into `info`,
+        // which matches `struct task_vm_info` packed to 4 bytes through rev7.
         let result = unsafe {
             task_info(
                 mach_task_self_,
@@ -403,7 +489,16 @@ mod macos {
                 &mut count,
             )
         };
-        (result == 0).then_some(info)
+        if result == 0 {
+            Ok((info, count))
+        } else {
+            Err(result)
+        }
+    }
+
+    /// Read `TASK_VM_INFO` for this process, returning `None` if Mach refuses.
+    pub fn task_vm_info() -> Option<TaskVmInfo> {
+        task_vm_info_with_count().ok().map(|(info, _)| info)
     }
 
     /// `ri_lifetime_max_phys_footprint` of `rusage_info_v4`
@@ -411,21 +506,32 @@ mod macos {
     /// accounting reports. The task ledger's own peak is of an interval the
     /// system restarts, and read below the footprint of the same instant.
     pub(super) fn lifetime_peak_footprint() -> Option<u64> {
-        const RUSAGE_INFO_V4: c_int = 4;
-        /// The structure in 64-bit words: a 16-byte UUID, then 35 counters.
-        const WORDS: usize = 2 + 35;
         /// `ri_lifetime_max_phys_footprint`: the 29th counter.
         const LIFETIME_MAX_PHYS_FOOTPRINT: usize = 2 + 28;
+        rusage(std::process::id()).map(|usage| usage[LIFETIME_MAX_PHYS_FOOTPRINT])
+    }
+
+    /// `ri_phys_footprint` of `pid`'s `rusage_info_v4`: its physical
+    /// footprint now.
+    pub(super) fn phys_footprint(pid: u32) -> Option<u64> {
+        /// `ri_phys_footprint`: the 8th counter.
+        const PHYS_FOOTPRINT: usize = 2 + 7;
+        rusage(pid).map(|usage| usage[PHYS_FOOTPRINT])
+    }
+
+    /// `pid`'s `rusage_info_v4` (`<sys/resource.h>`), in 64-bit words: a
+    /// 16-byte UUID, then 35 counters; none where the process is gone.
+    fn rusage(pid: u32) -> Option<[u64; 2 + 35]> {
+        const RUSAGE_INFO_V4: c_int = 4;
         unsafe extern "C" {
-            fn getpid() -> c_int;
             fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
         }
-        let mut usage = [0u64; WORDS];
+        let pid = c_int::try_from(pid).ok()?;
+        let mut usage = [0u64; 2 + 35];
         // SAFETY: `proc_pid_rusage` writes a whole `rusage_info_v4`, which
         // `usage` is the size and alignment of, when it returns zero.
-        let result =
-            unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
-        (result == 0).then_some(usage[LIFETIME_MAX_PHYS_FOOTPRINT])
+        let result = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
+        (result == 0).then_some(usage)
     }
 
     pub(super) fn malloc_live_bytes() -> u64 {
@@ -441,6 +547,65 @@ mod macos {
         // for everything that can be returned; it frees nothing in use.
         unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
     }
+}
+
+/// A process of the machine, by its operating system's identifier: one the
+/// service owns (a measurement job), or this one ([`Self::current`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct ProcessId(u32);
+
+impl ProcessId {
+    /// The process of the operating system's identifier `raw`.
+    pub const fn of(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// This process.
+    pub fn current() -> Self {
+        Self(std::process::id())
+    }
+
+    /// The operating system's identifier.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// What a process holds in a store at one reading ([`host_footprint`] in
+/// host RAM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessFootprint {
+    Observed(u64),
+    /// The system reports none for it: it ended, or reads no such figure.
+    Unobserved,
+}
+
+/// The host RAM footprint of `process` now: macOS's physical footprint
+/// (`proc_pid_rusage`, `ri_phys_footprint`), Linux's resident anonymous
+/// and shared memory (`/proc/<pid>/status` `RssAnon` and `RssShmem`, the
+/// footprint's own terms, file-backed pages left out — plus [`driver_bytes`]
+/// for this process, matching [`ProcessMemory::footprint_now`]), Windows'
+/// private commit (`K32GetProcessMemoryInfo`'s `PrivateUsage`); unobserved
+/// elsewhere, or where the process is gone. A discrete device's own memory
+/// is in none of them.
+pub fn host_footprint(process: ProcessId) -> ProcessFootprint {
+    #[cfg(target_os = "macos")]
+    let bytes = macos::phys_footprint(process.0);
+    #[cfg(target_os = "linux")]
+    let bytes = {
+        let driver = if process == ProcessId::current() { driver_bytes() } else { 0 };
+        std::fs::read_to_string(format!("/proc/{}/status", process.0))
+            .ok()
+            .and_then(|status| linux::footprint_of(&status, driver))
+    };
+    #[cfg(windows)]
+    let bytes = windows::of(process.0).map(|counters| counters.PrivateUsage as u64);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let bytes: Option<u64> = {
+        let _ = process;
+        None
+    };
+    bytes.map_or(ProcessFootprint::Unobserved, ProcessFootprint::Observed)
 }
 
 /// Return to the system the pages the allocator keeps of memory this
@@ -519,6 +684,26 @@ mod tests {
         // A device whose context cannot be measured is not counted.
         let other = u128::from_le_bytes(*b"driver-memory-02");
         assert_eq!(count_driver_memory(other, || Err::<u64, _>("unlisted")).unwrap_err(), "unlisted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_footprint_of_current_process_includes_driver_memory() {
+        let _measuring = MEASURING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ProcessFootprint::Observed(before) = host_footprint(ProcessId::current()) else {
+            panic!("Linux /proc/self/status reports current host footprint");
+        };
+        let key = u128::from_le_bytes(*b"driver-memory-03");
+        let added = 16 << 20;
+        let account = count_driver_memory(key, || Ok::<u64, ()>(added)).unwrap();
+        let ProcessFootprint::Observed(during) = host_footprint(ProcessId::current()) else {
+            panic!("Linux /proc/self/status reports current host footprint");
+        };
+        assert!(
+            during >= before.saturating_add(added / 2),
+            "current host_footprint should reflect driver memory ({before} -> {during}, +{added})"
+        );
+        drop(account);
     }
 
     /// The reading follows the heap: bytes allocated and touched are live

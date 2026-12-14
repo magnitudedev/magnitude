@@ -12,15 +12,14 @@ use futures_util::stream::BoxStream;
 use magnitude_artifacts::gguf::Encoding;
 use magnitude_service_contracts::models::{
     CandidateDrafter, CandidateInspectionPhase, CandidateInspectionProgress,
-    CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource,
-    CatalogInstallationAdmission, CatalogInstallationRemoval, CatalogModels, CatalogModelsResponse,
-    CatalogSupport, CustomModel, CustomModelOrigin, CustomModelState, DrafterCandidatesRequest,
-    FoundSource,
-    DrafterCategory, DrafterLineage, DrafterReference, DrafterVerdict, HuggingFaceRepositoryId,
-    KnownUnsupportedReason, LocalModelRemoval, LocalModels, LocalModelsConfiguration,
-    LocalModelsResponse, ModelAssessment, ModelCandidate, ModelCandidates, ModelDomainInvalidation,
-    ModelId, ModelParameterization, ModelReleaseDate, ModelServingConfiguration, ProjectorVerdict,
-    RecommendableModel, RecommendableModelCatalog, ServableModelBundle, ServingProfile,
+    CandidateInspectionProgressSink, CandidateInspectionRequest, CandidateSource, ContextChoice,
+    DrafterCandidatesRequest, DrafterCategory, DrafterLineage, DrafterReference, DrafterVerdict,
+    ExploreCatalog, ExploreModel, ExploreQuant, ExploreResponse, FoundSource,
+    HuggingFaceArtifactSelector, HuggingFaceRepositoryId, KnownUnsupportedReason, LocalModel,
+    LocalModelFile, LocalModelOrigin, LocalModelRemoval, LocalModelState, LocalModels,
+    LocalModelsConfiguration, LocalModelsResponse, ModelAssessment, ModelCandidate,
+    ModelCandidates, ModelDomainInvalidation, ModelId, ModelParameterization, ModelReleaseDate,
+    ModelServingConfiguration, ProjectorVerdict, ServableModelBundle, ServingProfile,
     SpeculativeDraftSource, SpeculativeMethod, UnsupportedReason,
 };
 use magnitude_service_contracts::{
@@ -28,7 +27,8 @@ use magnitude_service_contracts::{
 };
 use magnitude_service_models::lineage::CatalogLineage;
 use magnitude_service_models::{
-    CatalogDrafterFit, InventoryConfig, ManagedModelStore, ModelDomainResolver, ReleaseCatalog,
+    CatalogBaseId, CatalogQuant, CatalogVariantId, InventoryConfig, ManagedModelStore,
+    ModelDomainResolver, RecommendableModel, RecommendableModelCatalog, ReleaseCatalog,
     WeightSample, refresh_hugging_face_repository, servable_model_bundle_key_for_bundle,
 };
 use sha2::{Digest, Sha256};
@@ -735,7 +735,7 @@ impl StubHub {
 // Domain stubs -------------------------------------------------------------------------------
 
 /// The listed custom models and the configuration that lists them.
-struct StubLocal(Vec<CustomModel>, LocalModelsConfiguration);
+struct StubLocal(Vec<LocalModel>, LocalModelsConfiguration);
 
 impl LocalModels for StubLocal {
     fn configuration(&self) -> BoxFuture<'_, Result<LocalModelsConfiguration, InventoryError>> {
@@ -785,47 +785,24 @@ impl LocalModels for StubLocal {
     }
 }
 
-struct StubCatalog;
-
-impl CatalogModels for StubCatalog {
-    fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>> {
-        Box::pin(async {
-            Ok(CatalogModelsResponse {
-                revision: 1,
-                reconciliation_complete: true,
-                models: Vec::new(),
-            })
-        })
+fn hf_drafter_ref(repository: &str, seed: char, path: &str) -> DrafterReference {
+    DrafterReference::HuggingFace {
+        repository: HuggingFaceRepositoryId::new(repository.to_owned()).unwrap(),
+        commit: commit(seed),
+        path: HuggingFaceArtifactSelector::new(path.to_owned()).unwrap().as_str().to_owned(),
     }
+}
 
-    fn install_catalog_model(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-        let model_id = model_id.clone();
-        Box::pin(async move { Err(InventoryError::NotFound(model_id.as_str().to_owned())) })
-    }
+fn llama_test_drafter_ref() -> DrafterReference {
+    hf_drafter_ref(CATALOG_DRAFT, 'b', "dflash.gguf")
+}
 
-    fn install_catalog_component(
-        &self,
-        model_id: &ModelId,
-        _component: magnitude_service_contracts::models::CatalogComponent,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-        let model_id = model_id.clone();
-        Box::pin(async move { Err(InventoryError::NotFound(model_id.as_str().to_owned())) })
-    }
+fn qwen_drafter_ref() -> DrafterReference {
+    hf_drafter_ref(QWEN_DRAFT, '2', QWEN_DRAFT_FILE)
+}
 
-    fn remove_catalog_model_installation(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationRemoval, InventoryError>> {
-        let model_id = model_id.clone();
-        Box::pin(async move { Err(InventoryError::NotFound(model_id.as_str().to_owned())) })
-    }
-
-    fn watch_catalog(&self) -> BoxStream<'static, ModelDomainInvalidation> {
-        Box::pin(futures_util::stream::empty())
-    }
+fn qwen36_drafter_ref() -> DrafterReference {
+    hf_drafter_ref(QWEN36_DRAFT, '8', QWEN36_DRAFT_FILE)
 }
 
 // Fixture ------------------------------------------------------------------------------------
@@ -1033,33 +1010,35 @@ struct Fixture {
     catalog_id: ModelId,
 }
 
-async fn hugging_face_package(
-    models: &Arc<ManagedModelStore>,
-    repository: &str,
-    path: &str,
-) -> magnitude_service_contracts::models::ModelPackage {
-    let snapshot = refresh_hugging_face_repository(
-        models,
-        HuggingFaceRepositoryRequest {
-            repository: repository.to_owned(),
-            revision: "main".to_owned(),
-        },
-    )
-    .await
-    .expect("stub snapshot");
-    models
-        .hugging_face_package(
-            &ModelPreviewSource {
+fn hugging_face_package<'a>(
+    models: &'a Arc<ManagedModelStore>,
+    repository: &'a str,
+    path: &'a str,
+) -> BoxFuture<'a, magnitude_service_contracts::models::ModelPackage> {
+    Box::pin(async move {
+        let snapshot = refresh_hugging_face_repository(
+            models,
+            HuggingFaceRepositoryRequest {
                 repository: repository.to_owned(),
-                revision: snapshot.commit.clone(),
-                primary_gguf: PathBuf::from(path),
-                additional_components: Vec::new(),
+                revision: "main".to_owned(),
             },
-            &snapshot,
         )
         .await
-        .expect("stub package")
-        .0
+        .expect("stub snapshot");
+        models
+            .hugging_face_package(
+                &ModelPreviewSource {
+                    repository: repository.to_owned(),
+                    revision: snapshot.commit.clone(),
+                    shards: vec![PathBuf::from(path)],
+                    additional_components: Vec::new(),
+                },
+                &snapshot,
+            )
+            .await
+            .expect("stub package")
+            .0
+    })
 }
 
 fn cpu_environment() -> Arc<AssessmentEnvironment> {
@@ -1068,7 +1047,7 @@ fn cpu_environment() -> Arc<AssessmentEnvironment> {
         &catalog,
         magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         None,
-        magnitude_executor::platform::MemoryReserves::of_machine(None),
+        magnitude_executor::platform::ReleaseRate::of_machine(None),
         crate::assessment::environment::serving_policy(),
         magnitude_engine::options::standard_service_limits(),
     )
@@ -1076,19 +1055,23 @@ fn cpu_environment() -> Arc<AssessmentEnvironment> {
     Arc::new(
         AssessmentEnvironment::new(
             Arc::new(structure),
-            magnitude_engine::assessment::Measurements::Pending,
+            magnitude_engine::assessment::Measurements::Pending(
+                magnitude_executor::assessment::PendingPrices::standing(
+                    magnitude_executor::assessment::PointRequest::Costs(magnitude_executor::assessment::CostWalk::Required),
+                ),
+            ),
         )
         .expect("the CPU environment"),
     )
 }
 
-async fn fixture(custom: Vec<CustomModel>) -> Fixture {
+async fn fixture(custom: Vec<LocalModel>) -> Fixture {
     fixture_scanning(custom, LocalModelsConfiguration::default()).await
 }
 
 /// A fixture whose store has scanned the locations `local_models` names.
 async fn fixture_scanning(
-    custom: Vec<CustomModel>,
+    custom: Vec<LocalModel>,
     local_models: LocalModelsConfiguration,
 ) -> Fixture {
     fixture_with(custom, local_models, false, BTreeMap::new()).await
@@ -1113,8 +1096,8 @@ async fn llama_test_catalog(
 ) -> (RecommendableModelCatalog, ModelId) {
     let target = hugging_face_package(models, CATALOG_TARGET, "llama-Q8_0.gguf").await;
     let draft = hugging_face_package(models, CATALOG_DRAFT, "dflash.gguf").await;
-    let base = magnitude_service_contracts::models::CatalogBaseId::new("llama-test").unwrap();
-    let variant = magnitude_service_contracts::models::CatalogVariantId::new("gguf:q8").unwrap();
+    let base = CatalogBaseId::new("llama-test").unwrap();
+    let variant = CatalogVariantId::new("gguf:q8").unwrap();
     let catalog = RecommendableModelCatalog {
         models: vec![RecommendableModel {
             model_id: base.clone(),
@@ -1137,17 +1120,25 @@ async fn llama_test_catalog(
             parameterization: ModelParameterization::Dense {
                 total_parameters: 1,
             },
-            support: CatalogSupport::Supported { intelligence: 1 },
-            fidelity_rank: 1,
+            developer: magnitude_service_contracts::models::ModelDeveloper {
+                lab: magnitude_service_contracts::models::LabId("alibaba".to_owned()),
+                name: "Alibaba".to_owned(),
+                country: "CN".to_owned(),
+            },
+            intelligence: 1,
+            quant: CatalogQuant {
+                repository: "publisher/model-GGUF".to_owned(),
+                name: "Q4_K_M".to_owned(),
+            },
             quantization_aware: false,
         }],
         diagnostics: Vec::new(),
     };
-    (catalog, ModelId::catalog(&base, &variant))
+    (catalog, llama_test_id())
 }
 
 async fn fixture_with(
-    custom: Vec<CustomModel>,
+    custom: Vec<LocalModel>,
     local_models: LocalModelsConfiguration,
     other_catalog_model: bool,
     extra_repositories: BTreeMap<String, StubRepository>,
@@ -1165,86 +1156,87 @@ async fn fixture_with(
 
 /// A fixture over every option: with `qwen`, the hub also serves the real Qwen repositories and
 /// the catalog also lists Qwen3.5 4B, Qwen3.6 35B-A3B and Qwen3.8 27B with their drafters.
-async fn fixture_from(
-    custom: Vec<CustomModel>,
+fn fixture_from(
+    custom: Vec<LocalModel>,
     local_models: LocalModelsConfiguration,
     other_catalog_model: bool,
     extra_repositories: BTreeMap<String, StubRepository>,
     qwen: bool,
     environment: Arc<AssessmentEnvironment>,
-) -> Fixture {
-    let mut stub = hub();
-    stub.repositories.extend(extra_repositories);
-    if qwen {
-        stub.repositories.extend(qwen_repositories());
-        stub.repositories.extend(qwen_generation_repositories());
-    }
-    let (endpoint, hub) = stub.serve();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let mut config = InventoryConfig::with_roots(
-        directory.path().join("models"),
-        directory.path().join("cache"),
-    )
-    .expect("inventory config");
-    config.hub_endpoint = Some(endpoint);
-    config.local_models = local_models.clone();
-    config.architectures = super::engine_architectures();
-    let models = Arc::new(ManagedModelStore::open(config, std::sync::Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX))).await.expect("model store"));
-    models
-        .ensure_model_inventory()
-        .await
-        .expect("location scan");
-    let (catalog, catalog_id) = llama_test_catalog(&models).await;
-    let mut catalog = catalog;
-    if other_catalog_model {
-        let mut other = catalog.models[0].clone();
-        other.model_id =
-            magnitude_service_contracts::models::CatalogBaseId::new("other-llama").unwrap();
-        other.display_name = "Other Llama".to_owned();
-        other.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
-            target: hugging_face_package(&models, OTHER_SHAPE, "llama-Q8_0.gguf").await,
-            draft_source: SpeculativeDraftSource::Separate {
-                draft: hugging_face_package(&models, OTHER_SHAPE, "dflash-narrow.gguf").await,
-            },
-            method: SpeculativeMethod::DFlash,
-        };
-        catalog.models.insert(0, other);
-    }
-    if qwen {
-        catalog.models.push(qwen_catalog_model(&models).await);
-        catalog.models.push(qwen36_catalog_model(&models).await);
-        catalog.models.push(qwen38_catalog_model(&models).await);
-    }
-    let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
-    let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
-    let weight_samples = qwen_generation_weight_samples(&catalog);
-    let assessor = Arc::new(ModelAssessor::new(
-        Arc::clone(&models),
-        resolver,
-        Arc::new(
-            ReleaseCatalog::without_material(catalog)
-                .expect("release catalog")
-                .with_target_weight_samples(weight_samples),
-        ),
-        environment,
-    ));
-    let candidates = ManagedModelCandidates::new(
-        Arc::clone(&assessor),
-        Arc::clone(&lineage),
-        super::engine_architectures(),
-        Arc::new(StubCatalog),
-        Arc::new(StubLocal(custom, local_models)),
-        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
-    );
-    Fixture {
-        _directory: directory,
-        hub,
-        assessor,
-        models,
-        lineage,
-        candidates,
-        catalog_id,
-    }
+) -> BoxFuture<'static, Fixture> {
+    Box::pin(async move {
+        let mut stub = hub();
+        stub.repositories.extend(extra_repositories);
+        if qwen {
+            stub.repositories.extend(qwen_repositories());
+            stub.repositories.extend(qwen_generation_repositories());
+        }
+        let (endpoint, hub) = stub.serve();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut config = InventoryConfig::with_roots(
+            directory.path().join("models"),
+            directory.path().join("cache"),
+        )
+        .expect("inventory config");
+        config.hub_endpoint = Some(endpoint);
+        config.local_models = local_models.clone();
+        config.architectures = super::engine_architectures();
+        let models = Arc::new(ManagedModelStore::open(config, std::sync::Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX))).await.expect("model store"));
+        models
+            .ensure_model_inventory()
+            .await
+            .expect("location scan");
+        let (catalog, catalog_id) = llama_test_catalog(&models).await;
+        let mut catalog = catalog;
+        if other_catalog_model {
+            let mut other = catalog.models[0].clone();
+            other.model_id =
+                CatalogBaseId::new("other-llama").unwrap();
+            other.display_name = "Other Llama".to_owned();
+            other.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
+                target: hugging_face_package(&models, OTHER_SHAPE, "llama-Q8_0.gguf").await,
+                draft_source: SpeculativeDraftSource::Separate {
+                    draft: hugging_face_package(&models, OTHER_SHAPE, "dflash-narrow.gguf").await,
+                },
+                method: SpeculativeMethod::DFlash,
+            };
+            catalog.models.insert(0, other);
+        }
+        if qwen {
+            catalog.models.push(qwen_catalog_model(&models).await);
+            catalog.models.push(qwen36_catalog_model(&models).await);
+            catalog.models.push(qwen38_catalog_model(&models).await);
+        }
+        let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
+        let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+        let weight_samples = qwen_generation_weight_samples(&catalog);
+        let assessor = Arc::new(ModelAssessor::new(
+            Arc::clone(&models),
+            resolver,
+            Arc::new(
+                ReleaseCatalog::without_material(catalog)
+                    .expect("release catalog")
+                    .with_target_weight_samples(weight_samples),
+            ),
+            environment,
+        ));
+        let candidates = ManagedModelCandidates::new(
+            Arc::clone(&assessor),
+            Arc::clone(&lineage),
+            super::engine_architectures(),
+            Arc::new(StubLocal(custom, local_models)),
+            crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+        );
+        Fixture {
+            _directory: directory,
+            hub,
+            assessor,
+            models,
+            lineage,
+            candidates,
+            catalog_id,
+        }
+    })
 }
 
 /// A real file's weight sample, from the assessment fixtures.
@@ -1256,7 +1248,7 @@ fn weight_sample(name: &str) -> WeightSample {
 
 /// The weight samples the release bundle carries for the real Qwen catalog targets listed.
 fn qwen_generation_weight_samples(
-    catalog: &magnitude_service_contracts::models::RecommendableModelCatalog,
+    catalog: &RecommendableModelCatalog,
 ) -> BTreeMap<magnitude_service_models::ServableModelBundleKey, WeightSample> {
     catalog
         .models
@@ -1296,6 +1288,7 @@ fn hugging_face_candidate(repository: &str, seed: char, target: &str) -> ModelCa
         target: vec![target.to_owned()],
         projector: None,
         drafter: None,
+        context: ContextChoice::Auto,
     }
 }
 
@@ -1326,7 +1319,7 @@ async fn inspection_groups_versions_and_preserves_presentation_and_engine_verdic
     // same bytes, so it is already on this computer.
     let mut found = custom_model(on_disk.clone(), q8_size + 1_000);
     found.files[0].size_bytes = q8_size;
-    found.projector = Some(magnitude_service_contracts::models::CustomModelFile {
+    found.projector = Some(LocalModelFile {
         path: PathBuf::from("/found/mmproj.gguf"),
         size_bytes: 1_000,
     });
@@ -1391,10 +1384,9 @@ async fn inspection_groups_versions_and_preserves_presentation_and_engine_verdic
         matches!(drafter("llama-Q4_K_M.gguf"), DrafterVerdict::Bound { .. }),
         "the recommended version is composed with its preselected drafter, as it installs"
     );
-    assert_eq!(
-        drafter("llama-Q8_0.gguf"),
-        DrafterVerdict::None,
-        "another version keeps its plain verdict; its drafters come with its own drafter list"
+    assert!(
+        matches!(drafter("llama-Q8_0.gguf"), DrafterVerdict::Bound { .. }),
+        "other fitting versions sharing the recommended model's fingerprint are composed with the same preselected drafter for like-for-like speed comparison"
     );
     assert_eq!(version(&inspection, "llama-Q4_K_M.gguf").label, "Q4_K_M");
     assert_eq!(
@@ -1451,8 +1443,8 @@ async fn pending_presentation_is_restored_from_cached_headers_without_weights_or
         license: None,
     });
     let mut pending = custom_model(version.model_id.clone(), 0);
-    pending.origin = CustomModelOrigin::Added { repository: repository.clone(), commit: commit.clone() };
-    pending.state = CustomModelState::NotInstalled;
+    pending.origin = LocalModelOrigin::Added { repository: repository.clone(), commit: commit.clone() };
+    pending.state = LocalModelState::NotInstalled;
     assert!(fixture.candidates.restore_pending_presentation(&pending, super::Reach::Local).await.unwrap());
     let restored = fixture.models.derived_cache().read_model_presentation(&version.model_id, commit).unwrap();
     assert_eq!(restored.display_name, inspection.display_name);
@@ -1588,7 +1580,7 @@ async fn a_local_file_is_identified_by_its_header_digest_unless_a_listed_model_h
         .unwrap(),
     );
     let mut listed = custom_model(found.clone(), 0);
-    listed.files = vec![magnitude_service_contracts::models::CustomModelFile {
+    listed.files = vec![LocalModelFile {
         path: path.clone(),
         size_bytes: 0,
     }];
@@ -1746,7 +1738,7 @@ async fn a_drafter_already_in_another_apps_folder_is_on_this_computer() {
     .await;
 
     let catalog = candidate_drafters(&fixture, PLAIN, '3').await;
-    assert_eq!(catalog[0].category, DrafterCategory::CatalogDrafter);
+    assert_eq!(catalog[0].category, DrafterCategory::CuratedDrafter);
     assert!(
         catalog[0].on_this_computer,
         "the catalog drafter's bytes in LM Studio are used where they are"
@@ -1765,9 +1757,7 @@ async fn a_drafter_already_in_another_apps_folder_is_on_this_computer() {
     let known = fixture
         .candidates
         .enrichment
-        .drafter_content(&DrafterReference::Catalog {
-            model_id: fixture.catalog_id.clone(),
-        })
+        .drafter_content(&llama_test_drafter_ref())
         .expect("the catalog drafter's bytes are known to the projection");
     assert_eq!(known.header_digest, Some(header_digest));
     assert_eq!(known.size_bytes, std::fs::metadata(&copy).unwrap().len());
@@ -1844,16 +1834,17 @@ async fn a_symlinked_local_file_is_inspected_through_its_link_under_its_own_name
     }
 }
 
-fn custom_model(model_id: ModelId, size_bytes: u64) -> CustomModel {
-    CustomModel {
+fn custom_model(model_id: ModelId, size_bytes: u64) -> LocalModel {
+    LocalModel {
         model_id,
-        origin: CustomModelOrigin::Found {
+        origin: LocalModelOrigin::Found {
             source: magnitude_service_contracts::models::FoundSource::HuggingFaceCache,
         },
         display_name: "Found".to_owned(),
         variant_label: None,
         variant_of: None,
-        files: vec![magnitude_service_contracts::models::CustomModelFile {
+        developer: None,
+        files: vec![LocalModelFile {
             path: PathBuf::from("/found/model.gguf"),
             size_bytes,
         }],
@@ -1861,13 +1852,17 @@ fn custom_model(model_id: ModelId, size_bytes: u64) -> CustomModel {
         projector: None,
         drafter: None,
         drafter_pending: false,
+        drafter_withheld: false,
+        drafter_withheld_reason: None,
         recommended_drafter: None,
+        legacy_aliases: Vec::new(),
         license: None,
         profile: ServingProfile {
             context_length: 8192,
         },
+        context_choice: ContextChoice::Auto,
         update_commit: None,
-        state: CustomModelState::Unavailable {
+        state: LocalModelState::Unavailable {
             installation:
                 magnitude_service_contracts::models::ResolvedModelInstallation::Resolved {
                     installed_bytes: size_bytes,
@@ -2052,7 +2047,7 @@ async fn a_drafter_in_the_model_repository_precedes_the_catalog_drafter() {
         [
             DrafterCategory::NextToModel,
             DrafterCategory::NextToModel,
-            DrafterCategory::CatalogDrafter,
+            DrafterCategory::CuratedDrafter,
             DrafterCategory::Other,
         ],
         "{candidates:#?}"
@@ -2082,9 +2077,7 @@ async fn a_drafter_in_the_model_repository_precedes_the_catalog_drafter() {
     let catalog = &candidates[2];
     assert_eq!(
         catalog.reference,
-        DrafterReference::Catalog {
-            model_id: fixture.catalog_id.clone()
-        }
+        llama_test_drafter_ref()
     );
     assert_eq!(catalog.lineage, DrafterLineage::Lineage);
     assert!(matches!(
@@ -2150,9 +2143,7 @@ async fn a_drafter_that_stops_the_model_fitting_is_never_preselected_and_version
     let chosen = preselected(&candidates);
     assert_eq!(
         chosen.reference,
-        DrafterReference::Catalog {
-            model_id: fixture.catalog_id.clone()
-        }
+        llama_test_drafter_ref()
     );
 
     let inspection = fixture
@@ -2213,7 +2204,7 @@ async fn repository_drafters_follow_the_method_order_at_any_path() {
                 Some(SpeculativeMethod::DFlash)
             ),
             (
-                DrafterCategory::CatalogDrafter,
+                DrafterCategory::CuratedDrafter,
                 Some(SpeculativeMethod::DFlash)
             ),
         ],
@@ -2270,7 +2261,7 @@ async fn without_a_repository_drafter_the_catalog_drafter_is_preselected() {
     assert_eq!(candidates.len(), 1, "{candidates:#?}");
     assert_eq!(
         preselected(&candidates).category,
-        DrafterCategory::CatalogDrafter
+        DrafterCategory::CuratedDrafter
     );
 
     let rejected = candidate_drafters(&fixture, REJECTED, '2').await;
@@ -2281,7 +2272,7 @@ async fn without_a_repository_drafter_the_catalog_drafter_is_preselected() {
             .collect::<Vec<_>>(),
         [
             DrafterCategory::NextToModel,
-            DrafterCategory::CatalogDrafter
+            DrafterCategory::CuratedDrafter
         ]
     );
     assert!(matches!(
@@ -2290,7 +2281,7 @@ async fn without_a_repository_drafter_the_catalog_drafter_is_preselected() {
     ));
     assert_eq!(
         preselected(&rejected).category,
-        DrafterCategory::CatalogDrafter,
+        DrafterCategory::CuratedDrafter,
         "a rejected repository drafter is listed but never preselected"
     );
     assert_eq!(fixture.hub.drafter_searches.load(Ordering::SeqCst), 0);
@@ -2317,6 +2308,7 @@ async fn drafters_in_a_local_model_folder_precede_the_fingerprint_matched_catalo
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2332,7 +2324,7 @@ async fn drafters_in_a_local_model_folder_precede_the_fingerprint_matched_catalo
         [
             (DrafterCategory::NextToModel, "In this folder"),
             (DrafterCategory::NextToModel, "In this folder"),
-            (DrafterCategory::CatalogDrafter, "Untested · Trained for Llama Test"),
+            (DrafterCategory::CuratedDrafter, "Untested · Trained for Llama Test"),
         ],
         "{candidates:#?}"
     );
@@ -2382,6 +2374,7 @@ async fn a_local_file_without_lineage_matches_its_catalog_parent_by_fingerprint(
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2390,7 +2383,7 @@ async fn a_local_file_without_lineage_matches_its_catalog_parent_by_fingerprint(
         .candidates;
     let catalog = candidates
         .iter()
-        .find(|candidate| candidate.category == DrafterCategory::CatalogDrafter)
+        .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
         .expect("the catalog drafter");
     assert_eq!(catalog.lineage, DrafterLineage::Fingerprint);
     assert!(matches!(catalog.verdict, DrafterVerdict::Bound { .. }));
@@ -2425,7 +2418,7 @@ async fn the_exact_catalog_target_and_a_catalog_model_use_only_the_catalog_draft
         .expect("catalog drafter")
         .candidates;
     assert_eq!(catalog.len(), 1);
-    assert_eq!(catalog[0].category, DrafterCategory::CatalogDrafter);
+    assert_eq!(catalog[0].category, DrafterCategory::CuratedDrafter);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2440,7 +2433,7 @@ async fn inspecting_a_catalog_repository_names_the_catalog_model_a_version_is() 
         .await
         .expect("inspection");
     let version = version(&inspection, "llama-Q8_0.gguf");
-    assert_eq!(version.catalog_model.as_ref(), Some(&fixture.catalog_id));
+    assert_eq!(version.model_id, fixture.catalog_id);
     assert_eq!(
         version.on_this_computer, None,
         "a catalog model not installed is not on this computer"
@@ -2579,7 +2572,7 @@ async fn an_added_models_download_carries_the_exact_packages_a_rescan_produces()
     use magnitude_service_contracts::models::{
         AddedModel, DrafterAttachment, DrafterChoice, HuggingFaceArtifactSelector,
     };
-    use magnitude_service_models::CustomModelAcquisition as _;
+    use magnitude_service_models::ModelAcquisition as _;
     let added = AddedModel {
         repository: HuggingFaceRepositoryId::new(COMMUNITY.to_owned()).unwrap(),
         path: HuggingFaceArtifactSelector::new("llama-Q8_0.gguf".to_owned()).unwrap(),
@@ -2588,7 +2581,7 @@ async fn an_added_models_download_carries_the_exact_packages_a_rescan_produces()
     };
     let model_id = added.model_id();
     // The catalog's ID, as `llama_test_catalog` names it, chosen as the added model's drafter.
-    let catalog_id: ModelId = "llama-test:gguf:q8".parse().unwrap();
+    let catalog_id = llama_test_id();
     let fixture = fixture_scanning(
         Vec::new(),
         LocalModelsConfiguration {
@@ -2596,9 +2589,7 @@ async fn an_added_models_download_carries_the_exact_packages_a_rescan_produces()
             drafters: vec![DrafterAttachment {
                 model_id: model_id.clone(),
                 drafter: DrafterChoice::Reference {
-                    reference: DrafterReference::Catalog {
-                        model_id: catalog_id.clone(),
-                    },
+                    reference: llama_test_drafter_ref(),
                 },
             }],
             ..LocalModelsConfiguration::default()
@@ -2640,7 +2631,7 @@ async fn the_recommended_drafter_of_a_catalog_model_is_its_catalog_drafter() {
         .await
         .expect("recommendation")
         .expect("a bound drafter");
-    assert_eq!(recommended.category, DrafterCategory::CatalogDrafter);
+    assert_eq!(recommended.category, DrafterCategory::CuratedDrafter);
 }
 
 #[test]
@@ -2650,22 +2641,23 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
         CustomModelEnrichment, CustomModelEnrichmentResult, CustomModelFacts,
     };
     let enrichment = super::CandidateEnrichment::default();
+    let env = magnitude_service_contracts::models::AssessmentEnvironmentId("env-1".to_owned());
     let model_id: ModelId = "local:model:aaaaaaaaaaaa".parse().unwrap();
     let result = CustomModelEnrichmentResult {
-        variant_of: Some("llama-test:gguf:q8".parse().unwrap()),
+        variant_of: Some(llama_test_id()),
         license: Some("apache-2.0".to_owned()),
         ..CustomModelEnrichmentResult::default()
     };
     let key = (model_id.clone(), "package_a".to_owned());
-    assert!(enrichment.record(key.clone(), 1, Hub, result.clone()));
-    assert!(enrichment.is_current(&key, 1, Hub));
+    assert!(enrichment.record(key.clone(), 1, env.clone(), Hub, result.clone()));
+    assert!(enrichment.is_current(&key, 1, &env, Hub));
     assert!(
-        !enrichment.is_current(&key, 2, Hub),
+        !enrichment.is_current(&key, 2, &env, Hub),
         "a result is stale once the inputs it was computed from change"
     );
-    assert!(!enrichment.record(key.clone(), 2, Hub, result.clone()));
-    assert!(enrichment.is_current(&key, 2, Hub));
-    let origin = CustomModelOrigin::Found {
+    assert!(!enrichment.record(key.clone(), 2, env.clone(), Hub, result.clone()));
+    assert!(enrichment.is_current(&key, 2, &env, Hub));
+    let origin = LocalModelOrigin::Found {
         source: FoundSource::Folder {
             path: PathBuf::from("/models"),
         },
@@ -2697,6 +2689,7 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
         name: None,
         architecture: Some("llama"),
         base_models: &[],
+        context_choice: ContextChoice::Auto,
     };
     let (package_a, package_b) = (package("package_a"), package("package_b"));
     assert_eq!(enrichment.enrich(&facts(&package_a)), result);
@@ -2715,6 +2708,7 @@ fn enrichment_for_a_changed_target_keeps_the_models_last_answer_until_it_is_reco
     assert!(enrichment.record(
         (model_id.clone(), "package_b".to_owned()),
         2,
+        env,
         Hub,
         CustomModelEnrichmentResult::default()
     ));
@@ -2735,7 +2729,7 @@ fn a_local_enrichment_answers_until_the_hub_reaching_one_and_never_replaces_it()
     let enrichment = super::CandidateEnrichment::default();
     let model_id: ModelId = "local:model:bbbbbbbbbbbb".parse().unwrap();
     let local = CustomModelEnrichmentResult {
-        variant_of: Some("llama-test:gguf:q8".parse().unwrap()),
+        variant_of: Some(llama_test_id()),
         ..CustomModelEnrichmentResult::default()
     };
     let hub = CustomModelEnrichmentResult {
@@ -2743,7 +2737,7 @@ fn a_local_enrichment_answers_until_the_hub_reaching_one_and_never_replaces_it()
         ..local.clone()
     };
     let key = (model_id.clone(), "package".to_owned());
-    let origin = CustomModelOrigin::Found {
+    let origin = LocalModelOrigin::Found {
         source: FoundSource::Folder {
             path: PathBuf::from("/models"),
         },
@@ -2775,23 +2769,25 @@ fn a_local_enrichment_answers_until_the_hub_reaching_one_and_never_replaces_it()
         name: None,
         architecture: Some("llama"),
         base_models: &[],
+        context_choice: ContextChoice::Auto,
     };
-    assert!(enrichment.record(key.clone(), 1, Local, local.clone()));
+    let env = magnitude_service_contracts::models::AssessmentEnvironmentId("env-1".to_owned());
+    assert!(enrichment.record(key.clone(), 1, env.clone(), Local, local.clone()));
     assert_eq!(enrichment.enrich(&facts), local);
     assert!(
         !enrichment.knows(&facts),
         "a local answer leaves the automatic drafter pending"
     );
-    assert!(enrichment.is_current(&key, 1, Local));
-    assert!(!enrichment.is_current(&key, 1, Hub));
-    assert!(enrichment.record(key.clone(), 1, Hub, hub.clone()));
+    assert!(enrichment.is_current(&key, 1, &env, Local));
+    assert!(!enrichment.is_current(&key, 1, &env, Hub));
+    assert!(enrichment.record(key.clone(), 1, env.clone(), Hub, hub.clone()));
     assert_eq!(enrichment.enrich(&facts), hub);
     assert!(enrichment.knows(&facts));
     assert!(
-        enrichment.is_current(&key, 2, Local),
+        enrichment.is_current(&key, 2, &env, Local),
         "once the Hub has answered, the local pass leaves the model to it"
     );
-    assert!(!enrichment.record(key.clone(), 2, Local, local));
+    assert!(!enrichment.record(key.clone(), 2, env, Local, local));
     assert_eq!(
         enrichment.enrich(&facts),
         hub,
@@ -2955,6 +2951,7 @@ async fn a_local_inspection_reads_each_file_at_most_once() {
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -2995,7 +2992,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
         &root.path().join("other_Qwen-GGUF_dflash.gguf"),
         &dflash(HIDDEN),
     );
-    let found = CustomModelOrigin::Found {
+    let found = LocalModelOrigin::Found {
         source: FoundSource::LlamaCpp,
     };
 
@@ -3003,7 +3000,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
         super::drafter_folder(&found, Some("owner/Llama-GGUF"), true, Some(root.path())).is_none(),
         "with its snapshot read, a known repository lists its own drafters, not the folder"
     );
-    let added = CustomModelOrigin::Added {
+    let added = LocalModelOrigin::Added {
         repository: HuggingFaceRepositoryId::new("owner/Llama-GGUF".to_owned()).unwrap(),
         commit: commit('a'),
     };
@@ -3014,7 +3011,7 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
     let target = super::DrafterTarget {
         material: fixture
             .candidates
-            .local_target(model.clone(), None)
+            .local_target(vec![model.clone()], None)
             .expect("target material"),
         repository: Some(("owner/Llama-GGUF".to_owned(), String::new())),
         primary: None,
@@ -3022,15 +3019,30 @@ async fn a_flat_llama_cpp_root_offers_only_the_models_own_repository_drafters() 
             .into_iter()
             .collect(),
         snapshot: None,
+        downloaded_from: None,
         lineage: Default::default(),
         catalog: None,
         reach: super::Reach::Hub,
         weights: None,
     };
+    let env = fixture.assessor.environment();
+    let plain = fixture
+        .candidates
+        .assess_in(&env, &target.material, None, magnitude_engine::options::ModelMethod::Plain)
+        .await
+        .expect("plain assessment");
     let offered = fixture
         .candidates
-        .next_to_model(&target, None, &crate::assessment::inspection_progress::InspectionProgress::silent())
-        .await;
+        .next_to_model(
+            &env,
+            &target,
+            ContextChoice::Auto,
+            &plain.profile,
+            None,
+            &crate::assessment::inspection_progress::InspectionProgress::silent(),
+        )
+        .await
+        .expect("drafters next to the model");
     assert_eq!(
         offered
             .iter()
@@ -3060,6 +3072,7 @@ async fn a_drafter_in_a_sibling_subfolder_is_not_in_this_folder() {
                 target: vec!["model.gguf".to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3101,6 +3114,7 @@ fn local_llama_with_base(base: &str) -> (tempfile::TempDir, ModelCandidate) {
         target: vec!["model.gguf".to_owned()],
         projector: None,
         drafter: None,
+        context: ContextChoice::Auto,
     };
     (folder, candidate)
 }
@@ -3122,7 +3136,7 @@ async fn variant_of_is_the_shape_match_whatever_lineage_a_file_declares() {
     assert_eq!(inspection.variant_of.as_ref(), Some(&fixture.catalog_id));
     let drafters = drafters_of(&fixture, candidate).await;
     assert!(
-        drafters.iter().any(|candidate| candidate.category == DrafterCategory::CatalogDrafter
+        drafters.iter().any(|candidate| candidate.category == DrafterCategory::CuratedDrafter
             && candidate.lineage == DrafterLineage::Fingerprint),
         "{drafters:#?}"
     );
@@ -3163,7 +3177,7 @@ async fn of_two_lineage_matches_the_one_with_the_targets_fingerprint_supplies_th
     let candidates = drafters_of(&fixture, candidate).await;
     let catalog = candidates
         .iter()
-        .filter(|candidate| candidate.category == DrafterCategory::CatalogDrafter)
+        .filter(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
         .map(|candidate| (candidate.label.as_str(), candidate.lineage))
         .collect::<Vec<_>>();
     assert_eq!(
@@ -3182,7 +3196,7 @@ async fn a_rejected_lineage_drafter_falls_back_to_the_fingerprint_matched_catalo
     let candidates = drafters_of(&fixture, candidate).await;
     let catalog = candidates
         .iter()
-        .filter(|candidate| candidate.category == DrafterCategory::CatalogDrafter)
+        .filter(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
         .map(|candidate| {
             (
                 candidate.label.as_str(),
@@ -3232,7 +3246,7 @@ async fn a_version_at_another_commit_is_not_the_added_model_at_its_own() {
         }],
     };
     let mut added = custom_model(model_id.clone(), 100);
-    added.origin = CustomModelOrigin::Added {
+    added.origin = LocalModelOrigin::Added {
         repository: HuggingFaceRepositoryId::new(COMMUNITY.to_owned()).unwrap(),
         commit: commit('a'),
     };
@@ -3247,9 +3261,10 @@ async fn a_version_at_another_commit_is_not_the_added_model_at_its_own() {
         local_id: None,
         quantization: None,
         embedded_mtp: false,
+        base_repositories: std::collections::BTreeSet::new(),
         unreadable: None,
     };
-    let at = |commit: &str, model: &CustomModel| {
+    let at = |commit: &str, model: &LocalModel| {
         super::on_this_computer(
             &store,
             std::slice::from_ref(model),
@@ -3312,18 +3327,17 @@ fn search_shapes_agree_with_engine_fingerprints() {
         .read_to_end(&mut header)
         .unwrap();
         let Ok(fingerprint) = magnitude_engine::fingerprint::ModelFingerprint::from_directory(
-            &magnitude_artifacts::gguf::read_header(&header).unwrap(),
+            &magnitude_artifacts::gguf::read_header(header.clone()).unwrap(),
         ) else {
             continue;
         };
         let fingerprint = crate::assessment::assessor::model_fingerprint(&fingerprint);
-        let shape = ModelShape::from_header_prefix(&header)
+        let shape = ModelShape::from_header_prefix(&Arc::new(header.to_vec()))
             .unwrap_or_else(|| panic!("{} has a shape", fixture.name));
         assert!(shape.matches(&fingerprint), "{}: {shape:?} {fingerprint:?}", fixture.name);
         compared += 1;
-        if let Some(prefix) =
-            ModelShape::from_header_prefix(&header[..header.len().min(SHAPE_PREFIX_BYTES)])
-        {
+        let prefix = header[..header.len().min(SHAPE_PREFIX_BYTES)].to_vec();
+        if let Some(prefix) = ModelShape::from_header_prefix(&Arc::new(prefix)) {
             assert_eq!(prefix, shape, "{}", fixture.name);
             from_prefix += 1;
         }
@@ -3342,7 +3356,7 @@ fn fixture_file(header: &str, path: &str) -> StubFile {
     )
     .read_to_end(&mut bytes)
     .expect("gzipped header");
-    let directory = magnitude_artifacts::gguf::read_header(&bytes).expect("GGUF header");
+    let directory = magnitude_artifacts::gguf::read_header(bytes.clone()).expect("GGUF header");
     let size_bytes = directory.data_offset
         + directory
             .tensors
@@ -3535,6 +3549,7 @@ async fn the_shared_real_header_fixtures_get_their_manifest_verdicts_through_the
                         .collect(),
                     projector: None,
                     drafter: None,
+                    context: ContextChoice::Auto,
                 },
                 other: case
                     .draft
@@ -3643,6 +3658,7 @@ async fn a_fastmtp_file_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3745,6 +3761,7 @@ async fn a_head_file_without_blocks_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3795,6 +3812,7 @@ async fn a_head_file_without_blocks_is_a_rejected_drafter_never_a_version() {
                 target: vec![TARGET.to_owned()],
                 projector: None,
                 drafter: None,
+                context: ContextChoice::Auto,
             },
             other: None,
         })
@@ -3814,7 +3832,7 @@ async fn two_hop_hub_lineage_matches_the_catalog_drafter() {
     let candidates = candidate_drafters(&fixture, PLAIN, '3').await;
     let catalog = candidates
         .iter()
-        .find(|candidate| candidate.category == DrafterCategory::CatalogDrafter)
+        .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
         .expect("the catalog drafter");
     assert_eq!(catalog.lineage, DrafterLineage::Lineage, "{candidates:#?}");
 }
@@ -3845,37 +3863,38 @@ async fn a_user_entered_drafter_without_lineage_is_untested() {
     assert!(is_bound(&entered.verdict), "{:?}", entered.verdict);
 }
 
-struct NoCatalogEffects;
+struct NoModelEffects;
 
-impl magnitude_service_contracts::models::CatalogModelOptimizer for NoCatalogEffects {
-    fn optimize_catalog_model(
+impl magnitude_service_contracts::models::ModelOptimizer for NoModelEffects {
+    fn optimize_model(
         &self,
         _model_id: ModelId,
         _progress: Box<
-            dyn Fn(magnitude_service_contracts::models::CatalogOptimizationProgress)
-                + Send
-                + Sync,
+            dyn Fn(magnitude_service_contracts::models::ModelOptimizationProgress) + Send + Sync,
         >,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async {})
     }
 }
 
-impl magnitude_service_contracts::models::CatalogPackageRemover for NoCatalogEffects {
-    fn remove_catalog_packages(
+impl magnitude_service_contracts::models::PackageRemover for NoModelEffects {
+    fn remove_packages(
         &self,
         _package_ids: Vec<magnitude_service_contracts::models::ModelPackageId>,
+        _loaded: magnitude_service_contracts::models::LoadedPackages,
     ) -> BoxFuture<'_, Result<u64, InventoryError>> {
         Box::pin(async { Err(InventoryError::Unsupported("no removal in tests".into())) })
     }
 }
 
-/// The service as it runs: the store scanning `local_models`, the local-models and catalog domains
-/// over it, and the candidates enriching custom models in the background.
+/// The service as it runs: the store scanning `local_models`, the unified local-models domain
+/// over it, and the candidates enriching local models in the background.
 struct LiveFixture {
     _directory: tempfile::TempDir,
     _hub: Arc<StubHub>,
     resolver: Arc<ModelDomainResolver>,
+    assessor: Arc<ModelAssessor>,
+    explore: Arc<dyn ExploreCatalog>,
     configurations: crate::configurations::ResolvedConfigurations,
     local: Arc<magnitude_service_models::ManagedLocalModels>,
     _candidates: Arc<ManagedModelCandidates>,
@@ -3904,8 +3923,9 @@ async fn live_fixture_from(
 }
 
 /// What a live fixture's Hub serves beyond the standard repositories, what this computer has
-/// already read from it (repository snapshots, each at its revision), and whether it still
-/// answers once that is read, before custom models are enriched.
+/// already read from it (repository snapshots, each at its revision, and their files' headers, as
+/// inspecting a repository reads them), and whether it still answers once that is read, before
+/// custom models are enriched.
 #[derive(Default)]
 struct LiveHub {
     repositories: BTreeMap<String, StubRepository>,
@@ -3944,7 +3964,7 @@ async fn live_fixture_reaching(
         catalog.models.push(qwen_catalog_model(&models).await);
     }
     for (repository, revision) in live_hub.snapshots_read {
-        magnitude_service_models::pinned_hugging_face_repository(
+        let snapshot = magnitude_service_models::pinned_hugging_face_repository(
             &models,
             HuggingFaceRepositoryRequest {
                 repository: repository.to_owned(),
@@ -3953,6 +3973,18 @@ async fn live_fixture_reaching(
         )
         .await
         .expect("the snapshot is read");
+        for file in &snapshot.gguf_files {
+            models
+                .classify_hugging_face_gguf(
+                    &snapshot.repository,
+                    &snapshot.commit,
+                    file,
+                    &super::engine_architectures(),
+                    &[],
+                )
+                .await
+                .expect("the file is classified");
+        }
     }
     let lineage = CatalogLineage::new(Arc::clone(&models), catalog.clone());
     let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
@@ -3964,17 +3996,16 @@ async fn live_fixture_reaching(
     let services = magnitude_service_models::managed_model_services(
         resolver.clone(),
         downloads,
-        Arc::new(NoCatalogEffects),
-        Arc::new(NoCatalogEffects),
+        Arc::new(NoModelEffects),
+        Arc::new(NoModelEffects),
     )
     .expect("model services");
     let release = Arc::new(ReleaseCatalog::without_material(catalog).expect("release catalog"));
     let assessor = Arc::new(ModelAssessor::new(Arc::clone(&models), resolver.clone(), release.clone(), environment));
     let candidates = ManagedModelCandidates::new(
-        assessor,
+        Arc::clone(&assessor),
         lineage,
         super::engine_architectures(),
-        services.catalog.clone(),
         services.local.clone(),
         crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
     );
@@ -3983,7 +4014,7 @@ async fn live_fixture_reaching(
     let configurations = crate::configurations::ResolvedConfigurations::new(
         Arc::clone(&models),
         directory.path().join("kernels"),
-        magnitude_executor::platform::MemoryReserves::of_machine(None),
+        magnitude_executor::platform::ReleaseRate::of_machine(None),
         crate::assessment::environment::ServingDevice::of(seismic::ExecutorSelector::HostCpu),
         Default::default(),
     );
@@ -3991,6 +4022,8 @@ async fn live_fixture_reaching(
         _directory: directory,
         _hub: hub,
         resolver,
+        assessor,
+        explore: services.explore,
         configurations,
         local: services.local,
         _candidates: candidates,
@@ -4000,27 +4033,29 @@ async fn live_fixture_reaching(
 impl LiveFixture {
     /// Resolves the model for loading and opens its material as a worker does, returning the
     /// target and draft files it reads.
-    async fn load_files(&self, model_id: &ModelId) -> (PathBuf, Option<PathBuf>) {
-        let configuration = self
-            .resolver
-            .serving_configuration(model_id)
-            .expect("serving configuration");
-        let resolved = self
-            .configurations
-            .resolve(&configuration)
-            .await
-            .expect("the model resolves for loading");
-        magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
-            .expect("the worker opens the files it is given");
-        (
-            resolved.manifest.package.target.path().to_path_buf(),
-            resolved
-                .manifest
-                .package
-                .draft
-                .as_ref()
-                .map(|draft| draft.path().to_path_buf()),
-        )
+    fn load_files<'a>(&'a self, model_id: &'a ModelId) -> BoxFuture<'a, (PathBuf, Option<PathBuf>)> {
+        Box::pin(async move {
+            let configuration = self
+                .resolver
+                .serving_configuration(model_id)
+                .expect("serving configuration");
+            let resolved = self
+                .configurations
+                .resolve(&configuration)
+                .await
+                .expect("the model resolves for loading");
+            magnitude_artifacts::Package::open_manifest(&resolved.manifest.package)
+                .expect("the worker opens the files it is given");
+            (
+                resolved.manifest.package.target.path().to_path_buf(),
+                resolved
+                    .manifest
+                    .package
+                    .draft
+                    .as_ref()
+                    .map(|draft| draft.path().to_path_buf()),
+            )
+        })
     }
 
     /// Rescans every location, as a watch event does, then waits until the attached drafter of the
@@ -4030,7 +4065,7 @@ impl LiveFixture {
         file: &std::path::Path,
         expected: Option<(&DrafterReference, bool)>,
         what: &str,
-    ) -> CustomModel {
+    ) -> LocalModel {
         self.local.refresh_local().await.expect("rescan");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
         loop {
@@ -4105,9 +4140,7 @@ async fn a_found_models_automatic_drafter_follows_its_folder_and_the_catalog_dra
         ..LocalModelsConfiguration::default()
     })
     .await;
-    let catalog = DrafterReference::Catalog {
-        model_id: "llama-test:gguf:q8".parse().unwrap(),
-    };
+    let catalog = llama_test_drafter_ref();
     fixture
         .rescan_until(
             &model,
@@ -4196,9 +4229,7 @@ async fn a_model_sharing_a_header_with_another_never_takes_the_drafter_in_its_fo
     let in_pair = DrafterReference::Local {
         path: beside.clone(),
     };
-    let catalog = DrafterReference::Catalog {
-        model_id: "llama-test:gguf:q8".parse().unwrap(),
-    };
+    let catalog = llama_test_drafter_ref();
 
     let first = fixture
         .rescan_until(
@@ -4283,9 +4314,7 @@ async fn a_load_after_a_file_moves_reads_it_where_it_is_now_without_a_restart() 
     let in_folder = DrafterReference::Local {
         path: beside.clone(),
     };
-    let catalog = DrafterReference::Catalog {
-        model_id: "llama-test:gguf:q8".parse().unwrap(),
-    };
+    let catalog = llama_test_drafter_ref();
 
     let listed = fixture
         .rescan_until(&model, Some((&in_folder, true)), "the folder drafter")
@@ -4381,7 +4410,7 @@ async fn a_projector_appearing_beside_a_model_never_shows_its_drafter_as_none() 
         if fixture
             ._candidates
             .enrichment
-            .knows_key(&(now.model_id.clone(), target))
+            .knows_key(&now.model_id, &target, ContextChoice::Auto)
         {
             break;
         }
@@ -4502,8 +4531,8 @@ fn qwen_repositories() -> BTreeMap<String, StubRepository> {
 async fn qwen_catalog_model(models: &Arc<ManagedModelStore>) -> RecommendableModel {
     let (mut catalog, _) = llama_test_catalog(models).await;
     let mut model = catalog.models.remove(0);
-    model.model_id = magnitude_service_contracts::models::CatalogBaseId::new("qwen3.5-4b").unwrap();
-    model.variant_id = magnitude_service_contracts::models::CatalogVariantId::new("gguf:q4").unwrap();
+    model.model_id = CatalogBaseId::new("qwen3.5-4b").unwrap();
+    model.variant_id = CatalogVariantId::new("gguf:q4").unwrap();
     model.display_name = "Qwen3.5 4B".to_owned();
     model.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
         target: hugging_face_package(models, QWEN_TARGET, QWEN_FILE).await,
@@ -4516,7 +4545,15 @@ async fn qwen_catalog_model(models: &Arc<ManagedModelStore>) -> RecommendableMod
 }
 
 fn qwen_catalog_id() -> ModelId {
-    "qwen3.5-4b:gguf:q4".parse().unwrap()
+    format!("hf:{QWEN_TARGET}/{QWEN_FILE}").parse().unwrap()
+}
+
+fn qwen36_catalog_id() -> ModelId {
+    format!("hf:{QWEN36_TARGET}/{QWEN36_FILE}").parse().unwrap()
+}
+
+fn qwen38_catalog_id() -> ModelId {
+    format!("hf:{QWEN38_TARGET}/{QWEN38_FILE}").parse().unwrap()
 }
 
 // Catalog drafters matched by shape ---------------------------------------------------------------
@@ -4567,7 +4604,7 @@ async fn qwen_generation_catalog_model(
     method: SpeculativeMethod,
 ) -> RecommendableModel {
     let mut model = qwen_catalog_model(models).await;
-    model.model_id = magnitude_service_contracts::models::CatalogBaseId::new(id).unwrap();
+    model.model_id = CatalogBaseId::new(id).unwrap();
     model.display_name = display_name.to_owned();
     model.configuration.bundle = ServableModelBundle::SpeculativeDecoding {
         target: hugging_face_package(models, target, target_file).await,
@@ -4637,7 +4674,7 @@ async fn found_qwen_with_weights(
 /// A file's leading bytes: `header`, then zeros but where it locates the tensors a weight sample
 /// reads, which hold `weights`, a real file's weight sample.
 fn with_weights(header: &[u8], weights: &str) -> Vec<u8> {
-    let directory = magnitude_artifacts::gguf::read_header(header).expect("GGUF header");
+    let directory = magnitude_artifacts::gguf::read_header(header.to_vec()).expect("GGUF header");
     let reads = WeightSample::reads(&directory);
     let mut bytes = header.to_vec();
     for (tensor, values) in weight_sample(weights).tensors() {
@@ -4682,6 +4719,7 @@ async fn found_variant_and_drafters(
             target: vec![name.to_owned()],
             projector: None,
             drafter: None,
+            context: ContextChoice::Auto,
         },
     )
     .await;
@@ -4698,7 +4736,7 @@ async fn a_variant_without_lineage_is_offered_its_catalog_drafter_as_untested() 
     let (fixture, blobs) = found_qwen(OLLAMA_QWEN36_FILE).await;
     let (variant_of, candidates) =
         found_variant_and_drafters(&fixture, blobs.path(), OLLAMA_QWEN36_FILE).await;
-    assert_eq!(variant_of, Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()));
+    assert_eq!(variant_of, Some(qwen36_catalog_id()));
     let listed = candidates
         .iter()
         .map(|candidate| {
@@ -4715,10 +4753,8 @@ async fn a_variant_without_lineage_is_offered_its_catalog_drafter_as_untested() 
         listed,
         [
             (
-                DrafterCategory::CatalogDrafter,
-                DrafterReference::Catalog {
-                    model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap()
-                },
+                DrafterCategory::CuratedDrafter,
+                qwen36_drafter_ref(),
                 DrafterLineage::Fingerprint,
                 Some(SpeculativeMethod::DFlash),
                 true,
@@ -4746,7 +4782,7 @@ async fn a_variant_carrying_its_catalog_models_weights_gets_its_catalog_drafter_
         found_qwen_with_weights(OLLAMA_QWEN36_FILE, Some("ollama-qwen3.6-35b-a3b")).await;
     let (variant_of, candidates) =
         found_variant_and_drafters(&fixture, blobs.path(), OLLAMA_QWEN36_FILE).await;
-    assert_eq!(variant_of, Some("qwen3.6-35b-a3b:gguf:q4".parse().unwrap()));
+    assert_eq!(variant_of, Some(qwen36_catalog_id()));
     let catalog = &candidates[0];
     assert_eq!(
         (
@@ -4756,7 +4792,7 @@ async fn a_variant_carrying_its_catalog_models_weights_gets_its_catalog_drafter_
             is_bound(&catalog.verdict)
         ),
         (
-            DrafterCategory::CatalogDrafter,
+            DrafterCategory::CuratedDrafter,
             DrafterLineage::Lineage,
             "Trained for Qwen3.6 35B-A3B",
             true
@@ -4765,9 +4801,7 @@ async fn a_variant_carrying_its_catalog_models_weights_gets_its_catalog_drafter_
     );
     assert_eq!(
         preselected(&candidates).reference,
-        DrafterReference::Catalog {
-            model_id: "qwen3.6-35b-a3b:gguf:q4".parse().unwrap()
-        },
+        qwen36_drafter_ref(),
         "{candidates:#?}"
     );
 }
@@ -4813,7 +4847,7 @@ async fn a_hub_files_weights_are_sampled_for_its_catalog_drafter() {
     let catalog_drafter = |candidates: &[magnitude_service_contracts::models::DrafterCandidate]| {
         candidates
             .iter()
-            .find(|candidate| candidate.category == DrafterCategory::CatalogDrafter)
+            .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
             .map(|candidate| (candidate.lineage, candidate.automatic, candidate.label.clone()))
     };
     let same_weights = drafters_of(
@@ -4837,26 +4871,38 @@ async fn a_hub_files_weights_are_sampled_for_its_catalog_drafter() {
     .await;
     assert_eq!(
         catalog_drafter(&other_generation),
-        Some((
-            DrafterLineage::Fingerprint,
-            false,
-            "Untested · Trained for Qwen3.8 27B".to_owned()
-        )),
+        None,
         "{other_generation:#?}"
     );
 }
 
 /// Qwen3.6 27B has every fingerprinted dimension and the token table of Qwen3.8 27B, so it is shown
 /// as its variant, and Qwen3.8 27B's DFlash2 binds to it; but that drafter was trained on another
-/// generation's hidden states and slows it down, so a shape match never makes it automatic. Its
-/// real weights, read from the file, are not Qwen3.8 27B's either.
+/// generation's hidden states and slows it down. When its real weights are sampled and explicitly
+/// reject Qwen3.8 27B's lineage, no cross-generation catalog drafter is offered at all; when no
+/// weight sample is available, a shape-only match never makes it automatic.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_catalog_drafter_matched_by_shape_alone_is_never_automatic() {
-    let (fixture, folder) =
+    let (rejected_fixture, rejected_folder) =
         found_qwen_with_weights(QWEN36_27B_FILE, Some("Qwen3.6-27B-Q4_K_M")).await;
-    let (variant_of, candidates) =
-        found_variant_and_drafters(&fixture, folder.path(), QWEN36_27B_FILE).await;
-    assert_eq!(variant_of, Some("qwen3.8-27b:gguf:q4".parse().unwrap()));
+    let (variant_of, rejected_candidates) =
+        found_variant_and_drafters(&rejected_fixture, rejected_folder.path(), QWEN36_27B_FILE)
+            .await;
+    assert_eq!(variant_of, Some(qwen38_catalog_id()));
+    assert!(
+        rejected_candidates.is_empty(),
+        "explicit weight-lineage rejection must not fall back to shape-only catalog drafter: {rejected_candidates:#?}"
+    );
+
+    let (shape_only_fixture, shape_only_folder) =
+        found_qwen_with_weights(QWEN36_27B_FILE, None).await;
+    let (variant_of, candidates) = found_variant_and_drafters(
+        &shape_only_fixture,
+        shape_only_folder.path(),
+        QWEN36_27B_FILE,
+    )
+    .await;
+    assert_eq!(variant_of, Some(qwen38_catalog_id()));
     let listed = candidates
         .iter()
         .map(|candidate| {
@@ -4872,7 +4918,7 @@ async fn a_catalog_drafter_matched_by_shape_alone_is_never_automatic() {
     assert_eq!(
         listed,
         [(
-            DrafterCategory::CatalogDrafter,
+            DrafterCategory::CuratedDrafter,
             DrafterLineage::Fingerprint,
             Some(SpeculativeMethod::DFlash2),
             true,
@@ -4883,9 +4929,8 @@ async fn a_catalog_drafter_matched_by_shape_alone_is_never_automatic() {
 }
 
 /// What a file needs on the standard CPU environment served plain, with its built-in heads, and
-/// with the catalog DFlash: the host's capacity and each composition's required bytes.
+/// with the catalog DFlash: each composition's required bytes.
 struct Requirements {
-    capacity: u64,
     plain: u64,
     heads: u64,
     dflash: u64,
@@ -4914,7 +4959,45 @@ impl Requirements {
             panic!("everything fits the standard host");
         };
         let capacity = memory.first().expect("a memory domain").capacity_bytes;
-        let at_floor = |drafter: Option<CandidateDrafter>| async move {
+        let plain = Self::required_at_floor(file, capacity, None).await;
+        let heads = Self::required_at_floor(
+            file,
+            capacity,
+            Some(CandidateDrafter {
+                reference: DrafterReference::Embedded,
+                method: SpeculativeMethod::Mtp,
+            }),
+        )
+        .await;
+        let dflash = Self::required_at_floor(
+            file,
+            capacity,
+            Some(CandidateDrafter {
+                reference: qwen_drafter_ref(),
+                method: SpeculativeMethod::DFlash,
+            }),
+        )
+        .await;
+        assert!(
+            plain < heads.min(dflash),
+            "the heads and the drafter each need more than the model served plain"
+        );
+        Self {
+            plain,
+            heads,
+            dflash,
+        }
+    }
+
+    /// What `file` needs with `drafter` at the smallest served context: from a host that may use
+    /// `capacity`, each budget is set just below what the last assessment required, until the
+    /// model is served at the floor.
+    fn required_at_floor(
+        file: &str,
+        capacity: u64,
+        drafter: Option<CandidateDrafter>,
+    ) -> BoxFuture<'_, u64> {
+        Box::pin(async move {
             let mut budget = capacity;
             loop {
                 let fixture = fixture_from(
@@ -4923,7 +5006,7 @@ impl Requirements {
                     false,
                     BTreeMap::new(),
                     true,
-                    budget_environment(capacity, budget),
+                    budget_environment(budget),
                 )
                 .await;
                 let assessment = fixture
@@ -4943,30 +5026,7 @@ impl Requirements {
                 }
                 budget = required - 1;
             }
-        };
-        let plain = at_floor(None).await;
-        let heads = at_floor(Some(CandidateDrafter {
-            reference: DrafterReference::Embedded,
-            method: SpeculativeMethod::Mtp,
-        }))
-        .await;
-        let dflash = at_floor(Some(CandidateDrafter {
-            reference: DrafterReference::Catalog {
-                model_id: qwen_catalog_id(),
-            },
-            method: SpeculativeMethod::DFlash,
-        }))
-        .await;
-        assert!(
-            plain < heads.min(dflash),
-            "the heads and the drafter each need more than the model served plain"
-        );
-        Self {
-            capacity,
-            plain,
-            heads,
-            dflash,
-        }
+        })
     }
 
     /// A CPU environment whose host may use halfway between serving plain and serving with the
@@ -4983,35 +5043,50 @@ impl Requirements {
     }
 
     fn with_budget(&self, budget: u64) -> Arc<AssessmentEnvironment> {
-        budget_environment(self.capacity, budget)
+        budget_environment(budget)
     }
 }
 
-/// A CPU environment whose host of `capacity` may use `budget`.
-fn budget_environment(capacity: u64, budget: u64) -> Arc<AssessmentEnvironment> {
+/// A CPU environment whose host may use `budget`: its host RAM bound by a limit of `budget`
+/// bytes, as a cgroup or job binds it, so every plan's host demand fits within it.
+fn budget_environment(budget: u64) -> Arc<AssessmentEnvironment> {
     let catalog = seismic::Devices::discover(&[]).expect("device catalog");
-    // The planning line is the host's own (the kernel's free target) plus the margin: the
-    // margin is what of `capacity - budget` that line leaves.
-    let line = catalog.inventory().host_status().expect("host status").free_target.unwrap_or(0);
-    let reserves =
-        magnitude_executor::platform::MemoryReserves::new(magnitude_executor::platform::StoreMotion::new(
-            (capacity - budget).saturating_sub(line).saturating_sub(1),
-            10.0,
-        ), magnitude_executor::platform::ReleaseRate::new(1e9));
-    let structure = magnitude_engine::assessment::AssessmentStructure::discover(
+    let release = magnitude_executor::platform::ReleaseRate::new(1e9);
+    let mut structure = magnitude_engine::assessment::AssessmentStructure::discover(
         &catalog,
         magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         None,
-        reserves,
+        release,
         crate::assessment::environment::serving_policy(),
         magnitude_engine::options::standard_service_limits(),
     )
     .expect("the CPU backend is selectable");
-    // The reserves enter the environment's identity, so each budget is its own.
+    let host = &mut structure.status.sample.host;
+    host.total = budget;
+    host.reclaim_band = host.reclaim_band.min(budget);
+    // Keep the host sample invariant (`supply.total() <= total`) when capping
+    // `total` below the test host's physical RAM.
+    host.supply = seismic::Supply {
+        free_beyond_target: i64::try_from(budget).unwrap_or(i64::MAX),
+        clean_cache: 0,
+        cold_reclaimable: 0,
+    };
+    let selected = &structure.selected;
+    structure.selected = magnitude_executor::platform::selected(
+        &structure.topology,
+        &structure.status,
+        &release,
+        selected.info.clone(),
+        selected.graph_cost,
+    );
     Arc::new(
         AssessmentEnvironment::new(
             Arc::new(structure),
-            magnitude_engine::assessment::Measurements::Pending,
+            magnitude_engine::assessment::Measurements::Pending(
+                magnitude_executor::assessment::PendingPrices::standing(
+                    magnitude_executor::assessment::PointRequest::Costs(magnitude_executor::assessment::CostWalk::Required),
+                ),
+            ),
         )
         .expect("the CPU environment"),
     )
@@ -5049,7 +5124,7 @@ async fn a_model_that_fits_only_served_plain_gets_no_automatic_drafter_even_with
     };
 
     let community = drafters(QWEN_COMMUNITY, '3').await;
-    for category in [DrafterCategory::CatalogDrafter, DrafterCategory::BuiltIn] {
+    for category in [DrafterCategory::CuratedDrafter, DrafterCategory::BuiltIn] {
         let listed = community
             .iter()
             .find(|candidate| candidate.category == category)
@@ -5077,7 +5152,7 @@ async fn a_model_that_fits_only_served_plain_gets_no_automatic_drafter_even_with
             .iter()
             .map(|candidate| candidate.category)
             .collect::<Vec<_>>(),
-        [DrafterCategory::CatalogDrafter, DrafterCategory::BuiltIn],
+        [DrafterCategory::CuratedDrafter, DrafterCategory::BuiltIn],
         "{exact:#?}"
     );
     for candidate in &exact {
@@ -5099,13 +5174,7 @@ async fn a_model_that_fits_only_served_plain_gets_no_automatic_drafter_even_with
     assert_eq!(
         fixture
             .candidates
-            .catalog_drafter_fit(&qwen_catalog_id())
-            .await
-            .expect("catalog drafter fit"),
-        CatalogDrafterFit {
-            withheld: true,
-            built_in_heads: false,
-        },
+            .explore_drafter_withheld(&qwen_catalog_id()).await.expect("explore drafter fit"), true,
         "served plain, never with heads that would stop it fitting"
     );
 }
@@ -5143,7 +5212,7 @@ async fn a_model_that_does_not_fit_served_plain_gets_no_automatic_drafter() {
 
     for (repository, seed) in [(QWEN_COMMUNITY, '3'), (QWEN_TARGET, '1')] {
         let listed = drafters(repository, seed).await;
-        for category in [DrafterCategory::CatalogDrafter, DrafterCategory::BuiltIn] {
+        for category in [DrafterCategory::CuratedDrafter, DrafterCategory::BuiltIn] {
             let candidate = listed
                 .iter()
                 .find(|candidate| candidate.category == category)
@@ -5197,13 +5266,7 @@ async fn a_model_that_does_not_fit_served_plain_gets_no_automatic_drafter() {
     assert_eq!(
         fixture
             .candidates
-            .catalog_drafter_fit(&qwen_catalog_id())
-            .await
-            .expect("catalog drafter fit"),
-        CatalogDrafterFit {
-            withheld: true,
-            built_in_heads: false,
-        },
+            .explore_drafter_withheld(&qwen_catalog_id()).await.expect("explore drafter fit"), true,
         "the catalog model is served plain"
     );
 }
@@ -5239,7 +5302,7 @@ async fn a_catalog_model_with_built_in_heads_serves_them_while_its_catalog_draft
             .map(|candidate| (candidate.category, candidate.automatic))
             .collect::<Vec<_>>(),
         [
-            (DrafterCategory::CatalogDrafter, true),
+            (DrafterCategory::CuratedDrafter, true),
             (DrafterCategory::BuiltIn, true)
         ],
         "{catalog:#?}"
@@ -5251,19 +5314,188 @@ async fn a_catalog_model_with_built_in_heads_serves_them_while_its_catalog_draft
             .await
             .expect("recommendation")
             .map(|candidate| candidate.category),
-        Some(DrafterCategory::CatalogDrafter),
+        Some(DrafterCategory::CuratedDrafter),
         "the catalog drafter stays the one recommended"
     );
     assert_eq!(
         fixture
             .candidates
-            .catalog_drafter_fit(&qwen_catalog_id())
-            .await
-            .expect("catalog drafter fit"),
-        CatalogDrafterFit {
-            withheld: false,
-            built_in_heads: true,
-        }
+            .explore_drafter_withheld(&qwen_catalog_id()).await.expect("explore drafter fit"), false
+    );
+}
+
+/// Regression: assessing an explicit Hugging Face drafter (`chosen_candidate` -> `other_drafter` ->
+/// `drafter_verdict` with `ModelMethod::Auto`) against a catalog target backed by in-memory
+/// `ReleaseBundleHeaders` (virtual `target/...` paths not on disk) must resolve the target header
+/// from `ReleaseBundleHeaders` rather than failing `std::fs::metadata("target/...")` with
+/// `NotFound` / Windows `os error 3`, and `enrich_model` must also reuse an already-assessed
+/// non-automatic candidate on `Reach::Local`.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_hf_drafter_against_release_bundle_catalog_target_resolves() {
+    use super::Reach;
+    use magnitude_service_contracts::models::DrafterChoice;
+    let requirements = Requirements::of(QWEN_FILE).await;
+    let budget = (requirements.heads + requirements.dflash) / 2;
+    let dflash_ref = DrafterReference::HuggingFace {
+        repository: HuggingFaceRepositoryId::new(QWEN_DRAFT.to_owned()).unwrap(),
+        commit: commit('2'),
+        path: QWEN_DRAFT_FILE.to_owned(),
+    };
+    let local_models = LocalModelsConfiguration {
+        drafters: vec![magnitude_service_contracts::models::DrafterAttachment {
+            model_id: qwen_catalog_id(),
+            drafter: DrafterChoice::Reference {
+                reference: dflash_ref.clone(),
+            },
+        }],
+        ..LocalModelsConfiguration::default()
+    };
+    let fixture = fixture_from(
+        Vec::new(),
+        local_models.clone(),
+        false,
+        BTreeMap::new(),
+        true,
+        requirements.with_budget(budget),
+    )
+    .await;
+    let catalog = fixture.assessor.release_catalog().catalog().clone();
+    let qwen_model = catalog
+        .models
+        .iter()
+        .find(|model| model.model_id.as_str() == "qwen3.5-4b")
+        .expect("qwen catalog model")
+        .clone();
+    let target_file = fixture_file(&format!("headers/{QWEN_FILE}.gz"), QWEN_FILE);
+    let draft_file = fixture_file(&format!("headers/{QWEN_DRAFT_FILE}.gz"), QWEN_DRAFT_FILE);
+    let release = Arc::new(
+        ReleaseCatalog::without_material(catalog.clone())
+            .expect("release catalog")
+            .with_bundle_headers(
+                &qwen_model,
+                BTreeMap::from([(PathBuf::from(QWEN_FILE), target_file.header)]),
+                BTreeMap::from([(PathBuf::from(QWEN_DRAFT_FILE), draft_file.header)]),
+            )
+            .expect("release bundle headers"),
+    );
+    assert!(
+        release
+            .bundle_headers(&qwen_model.configuration.bundle)
+            .expect("bundle headers")
+            .is_some(),
+        "catalog target must use virtual ReleaseBundleHeaders paths"
+    );
+    let resolver = ModelDomainResolver::new(Arc::clone(&fixture.models), catalog);
+    let assessor = Arc::new(ModelAssessor::new(
+        Arc::clone(&fixture.models),
+        resolver,
+        release,
+        requirements.with_budget(budget),
+    ));
+    let candidates = ManagedModelCandidates::new(
+        assessor,
+        Arc::clone(&fixture.lineage),
+        super::engine_architectures(),
+        Arc::new(StubLocal(Vec::new(), local_models)),
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+
+    // 1. Direct `chosen_candidate` (`other_drafter` -> `drafter_verdict`) with virtual target
+    //    paths and an empty `listed` slice must resolve via `StoredHeaders::release`.
+    let target = candidates
+        .model_target(&qwen_catalog_id(), Reach::Hub)
+        .await
+        .expect("catalog target");
+    assert!(
+        !target.material.target_shards[0].exists(),
+        "virtual ReleaseBundleHeaders target path must not exist on disk: {:?}",
+        target.material.target_shards
+    );
+    let checked = candidates
+        .chosen_candidate(
+            &candidates.assessor.environment(),
+            &target,
+            ContextChoice::Auto,
+            &dflash_ref,
+            &[],
+        )
+        .await
+        .expect("chosen_candidate must assess explicit HF drafter against ReleaseBundleHeaders");
+    assert!(
+        matches!(
+            checked.verdict,
+            DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash,
+                ..
+            }
+        ),
+        "expected Bound(DFlash), got {:?}",
+        checked.verdict
+    );
+
+    // 2. `enrich_model` on `Reach::Local` reuses the already-assessed non-automatic DFlash
+    //    candidate without failing or requiring a Hub round-trip.
+    let enriched = candidates
+        .enrich_model(&qwen_catalog_id(), Reach::Local)
+        .await
+        .expect("local enrichment");
+    let chosen = enriched
+        .chosen
+        .expect("non-automatic chosen drafter must populate enriched.chosen on Reach::Local");
+    assert_eq!(chosen.reference, dflash_ref);
+    assert!(
+        matches!(
+            chosen.verdict,
+            DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash,
+                ..
+            }
+        ),
+        "expected Bound(DFlash), got {:?}",
+        chosen.verdict
+    );
+}
+
+/// When a catalog/curated DFlash drafter doesn't fit on this computer (`automatic == false`) but
+/// built-in MTP heads DO fit (`automatic == true`), `enrich_model` selects the built-in heads and
+/// must NOT report `drafter_withheld: true` (the model is drafting with MTP, not running plain).
+#[tokio::test(flavor = "multi_thread")]
+async fn built_in_heads_fitting_when_curated_drafter_does_not_clears_drafter_withheld() {
+    use super::Reach;
+    let requirements = Requirements::of(QWEN_FILE).await;
+    assert!(
+        requirements.heads < requirements.dflash,
+        "built-in MTP heads ({}) must require less memory than DFlash ({})",
+        requirements.heads,
+        requirements.dflash
+    );
+    let budget = (requirements.heads + requirements.dflash) / 2;
+    let fixture = fixture_from(
+        Vec::new(),
+        LocalModelsConfiguration::default(),
+        false,
+        BTreeMap::new(),
+        true,
+        requirements.with_budget(budget),
+    )
+    .await;
+    let enriched = fixture
+        .candidates
+        .enrich_model(&qwen_catalog_id(), Reach::Local)
+        .await
+        .expect("enrichment");
+    assert_eq!(
+        enriched
+            .drafters
+            .iter()
+            .map(|candidate| candidate.category)
+            .collect::<Vec<_>>(),
+        [DrafterCategory::BuiltIn],
+        "built-in MTP heads remain automatic when DFlash doesn't fit: {enriched:#?}"
+    );
+    assert!(
+        !enriched.drafter_withheld(),
+        "drafter_withheld must be false when BuiltIn MTP heads are automatic: {enriched:#?}"
     );
 }
 
@@ -5365,9 +5597,7 @@ async fn a_found_model_falls_back_to_its_built_in_heads_while_the_catalog_drafte
         cpu_environment(),
     )
     .await;
-    let catalog = DrafterReference::Catalog {
-        model_id: qwen_catalog_id(),
-    };
+    let catalog = qwen_drafter_ref();
     fixture
         .rescan_until(&model, Some((&catalog, true)), "the catalog drafter on disk")
         .await;
@@ -5482,14 +5712,13 @@ async fn a_found_models_built_in_heads_serve_while_the_hub_is_unreachable() {
 /// without it, so it loads rather than being refused; with room for the drafter it keeps it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_catalog_model_that_fits_only_without_its_drafter_is_served_plain() {
-    use magnitude_service_contracts::models::{CatalogModelSelection, ModelAssessmentSubject};
+    use magnitude_service_contracts::models::ModelAssessmentSubject;
     let requirements = Requirements::of(QWEN_FILE).await;
     let desired = |fixture: &LiveFixture| {
         fixture
             .resolver
-            .assessment_configuration(&ModelAssessmentSubject::Catalog {
+            .assessment_configuration(&ModelAssessmentSubject {
                 model_id: qwen_catalog_id(),
-                selection: CatalogModelSelection::Desired,
             })
             .expect("configuration")
             .bundle
@@ -5538,7 +5767,7 @@ async fn a_different_drafter_that_is_the_catalog_drafters_file_resolves_to_the_c
     let listed = candidate_drafters(&fixture, COMMUNITY, 'c').await;
     let catalog = listed
         .iter()
-        .find(|candidate| candidate.category == DrafterCategory::CatalogDrafter)
+        .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
         .expect("the catalog drafter is listed")
         .reference
         .clone();
@@ -5570,13 +5799,23 @@ impl magnitude_service_models::CatalogFingerprints for NoCatalogFingerprints {
     }
 }
 
-/// Search applies the engine's interpretation to the model file header it reads, so a repository
-/// whose header the engine refuses is shown disabled with the engine's reasons: a tokenizer the
+impl magnitude_service_models::RecommendedVersions for NoCatalogFingerprints {
+    fn recommended_version(
+        &self,
+        _: String,
+        _: String,
+    ) -> BoxFuture<'_, magnitude_service_models::SearchRecommendation> {
+        Box::pin(async { magnitude_service_models::SearchRecommendation::Unknown })
+    }
+}
+
+/// A listed repository's check applies the engine's interpretation to the model file header it
+/// reads, so a repository whose header the engine refuses is unsupported with the engine's reasons: a tokenizer the
 /// leading metadata declares, read from the first bytes alone, and a tensor no admitted role binds,
 /// seen when the whole header is read (here because the writer put the block count after the token
 /// list). Weight types never disable a row, since another version may have supported ones.
 #[tokio::test(flavor = "multi_thread")]
-async fn search_disables_a_result_whose_header_the_engine_refuses() {
+async fn a_check_refuses_a_repository_whose_header_the_engine_refuses() {
     // The tokenizer scheme where writers put it, before the token list.
     let mut sentencepiece = llama(7, Encoding::Q8_0);
     for (key, value) in &mut sentencepiece.metadata {
@@ -5632,24 +5871,36 @@ async fn search_disables_a_result_whose_header_the_engine_refuses() {
         Arc::new(crate::assessment::assessor::EngineHeaderVerdicts),
         CatalogLineage::new(Arc::clone(&models), catalog),
         Arc::new(NoCatalogFingerprints),
+        Arc::new(NoCatalogFingerprints),
     );
     let results = magnitude_service_contracts::HuggingFaceModelCatalog::search(
         &discovery,
         magnitude_service_contracts::HuggingFaceModelSearchRequest {
             query: "llama".to_owned(),
             limit: 10,
+            cursor: None,
         },
     )
     .await
     .expect("search");
-    let unsupported = |id: &str| {
-        results
-            .results
-            .iter()
-            .find(|result| result.repository == id)
-            .unwrap_or_else(|| panic!("{id} is a result"))
-            .unsupported
-            .clone()
+    let mut checks = std::collections::BTreeMap::new();
+    for result in results.results {
+        let check = magnitude_service_contracts::HuggingFaceModelCatalog::check(
+            &discovery,
+            magnitude_service_contracts::HuggingFaceRepositoryCheckRequest {
+                repository: result.repository.clone(),
+                commit: result.commit,
+                architecture: result.architecture,
+                restricted: result.gated || result.private,
+            },
+        )
+        .await
+        .expect("check");
+        checks.insert(result.repository, check);
+    }
+    let unsupported = |id: &str| match checks.get(id).unwrap_or_else(|| panic!("{id} is a result")) {
+        magnitude_service_contracts::HuggingFaceRepositoryCheck::Model { unsupported, .. } => unsupported.clone(),
+        magnitude_service_contracts::HuggingFaceRepositoryCheck::NotAModel => panic!("{id} is a model"),
     };
     assert_eq!(
         unsupported("someone/Sentencepiece-GGUF"),
@@ -5667,10 +5918,145 @@ async fn search_disables_a_result_whose_header_the_engine_refuses() {
         )]
     );
     assert_eq!(unsupported("someone/Q2-GGUF"), []);
+}
+
+/// A split GGUF whose first shard carries metadata after the token list (so search reads the
+/// first shard's full header via the remote header reader) or fits within the initial prefix
+/// never refuses the repository as unreadable for tensors that live in sibling shards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_does_not_refuse_a_split_gguf_for_tensors_in_sibling_shards() {
+    let split_pair = |mut full: Gguf, pad_prefix: bool| -> (Gguf, Gguf) {
+        if pad_prefix {
+            let block_count = full
+                .metadata
+                .iter()
+                .position(|(key, _)| key == "llama.block_count")
+                .expect("a block count");
+            let block_count = full.metadata.remove(block_count);
+            // Push the token list past SHAPE_PREFIX_BYTES so the 64 KiB prefix never reaches
+            // `llama.block_count`, forcing the remote full-header read on shard 1.
+            let pad = "x".repeat(magnitude_service_models::SHAPE_PREFIX_BYTES);
+            full.set("general.description", Meta::Str(pad));
+            full.metadata.push(block_count);
+        }
+        let total = full.tensors.len() as u32;
+        let last = full.tensors.pop().expect("at least one tensor for shard 2");
+        let mut shard1 = full;
+        shard1.set("split.no", Meta::U32(0));
+        shard1.set("split.count", Meta::U32(2));
+        shard1.set("split.tensors.count", Meta::U32(total));
+        let mut shard2 = Gguf::default();
+        shard2.set("split.no", Meta::U32(1));
+        shard2.set("split.count", Meta::U32(2));
+        shard2.set("split.tensors.count", Meta::U32(total));
+        shard2.tensors.push(last);
+        (shard1, shard2)
+    };
+
+    let (post_tok_1, post_tok_2) = split_pair(llama(7, Encoding::Q8_0), true);
+    let (compact_1, compact_2) = split_pair(llama(7, Encoding::Q8_0), false);
+    let mut bad_tok = llama(7, Encoding::Q8_0);
+    for (key, value) in &mut bad_tok.metadata {
+        if key == "tokenizer.ggml.model" {
+            *value = Meta::Str("llama".into());
+        }
+    }
+    let (bad_tok_1, bad_tok_2) = split_pair(bad_tok, true);
+
+    let mut stub = hub();
+    let mut search = Vec::new();
+    for (id, seed, shard1, shard2) in [
+        ("oracomputing/Split-PostTok-GGUF", 'a', &post_tok_1, &post_tok_2),
+        ("someone/Split-Compact-GGUF", 'b', &compact_1, &compact_2),
+        ("someone/Split-BadTok-GGUF", 'c', &bad_tok_1, &bad_tok_2),
+    ] {
+        stub.repositories.insert(
+            id.to_owned(),
+            repository(
+                seed,
+                vec![
+                    StubFile::new("model-Q8_0-00001-of-00002.gguf", shard1),
+                    StubFile::new("model-Q8_0-00002-of-00002.gguf", shard2),
+                ],
+                &[],
+            ),
+        );
+        search.push(serde_json::json!({
+            "id": id,
+            "sha": commit(seed),
+            "downloads": 10,
+            "tags": ["gguf"],
+            "gguf": { "architecture": "llama" },
+        }));
+    }
+    stub.search = search;
+    let (endpoint, _hub) = stub.serve();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut config = InventoryConfig::with_roots(
+        directory.path().join("models"),
+        directory.path().join("cache"),
+    )
+    .expect("inventory config");
+    config.hub_endpoint = Some(endpoint);
+    config.architectures = super::engine_architectures();
+    let models = Arc::new(
+        ManagedModelStore::open(
+            config,
+            std::sync::Arc::new(|_| Ok::<u64, std::convert::Infallible>(u64::MAX)),
+        )
+        .await
+        .expect("model store"),
+    );
+    let (catalog, _) = llama_test_catalog(&models).await;
+    let discovery = magnitude_service_models::HuggingFaceDiscovery::new(
+        Arc::clone(&models),
+        super::engine_architectures(),
+        Arc::new(crate::assessment::assessor::EngineHeaderVerdicts),
+        CatalogLineage::new(Arc::clone(&models), catalog),
+        Arc::new(NoCatalogFingerprints),
+        Arc::new(NoCatalogFingerprints),
+    );
+    let results = magnitude_service_contracts::HuggingFaceModelCatalog::search(
+        &discovery,
+        magnitude_service_contracts::HuggingFaceModelSearchRequest {
+            query: "llama".to_owned(),
+            limit: 10,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("search");
+    let mut checks = std::collections::BTreeMap::new();
+    for result in results.results {
+        let check = magnitude_service_contracts::HuggingFaceModelCatalog::check(
+            &discovery,
+            magnitude_service_contracts::HuggingFaceRepositoryCheckRequest {
+                repository: result.repository.clone(),
+                commit: result.commit,
+                architecture: result.architecture,
+                restricted: result.gated || result.private,
+            },
+        )
+        .await
+        .expect("check");
+        checks.insert(result.repository, check);
+    }
+    let unsupported = |id: &str| match checks.get(id).unwrap_or_else(|| panic!("{id} is a result")) {
+        magnitude_service_contracts::HuggingFaceRepositoryCheck::Model { unsupported, .. } => {
+            unsupported.clone()
+        }
+        magnitude_service_contracts::HuggingFaceRepositoryCheck::NotAModel => {
+            panic!("{id} is a model")
+        }
+    };
+    assert_eq!(unsupported("oracomputing/Split-PostTok-GGUF"), []);
+    assert_eq!(unsupported("someone/Split-Compact-GGUF"), []);
     assert_eq!(
-        results.results.last().map(|result| result.repository.as_str()),
-        Some("someone/Biased-GGUF"),
-        "refused results are listed last"
+        unsupported("someone/Split-BadTok-GGUF"),
+        [UnsupportedReason::Known(KnownUnsupportedReason::Tokenizer {
+            model: "llama".to_owned(),
+            pre: Some("llama-bpe".to_owned()),
+        })]
     );
 }
 
@@ -5682,7 +6068,7 @@ const LM_STUDIO_QWEN36_27B: &str = "lmstudio-community/Qwen3.6-27B-GGUF";
 const QUANTIZED_FILE: &str = "Llama-Q4_K_M.gguf";
 
 fn llama_test_id() -> ModelId {
-    "llama-test:gguf:q8".parse().unwrap()
+    format!("hf:{CATALOG_TARGET}/llama-Q8_0.gguf").parse().unwrap()
 }
 
 fn quantized_llama() -> StubFile {
@@ -5710,7 +6096,7 @@ impl LiveFixture {
         file: &std::path::Path,
         expected: Option<&DrafterReference>,
         what: &str,
-    ) -> CustomModel {
+    ) -> LocalModel {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
         loop {
             let listed = self.local.list_local().await.expect("local models");
@@ -5773,9 +6159,7 @@ async fn a_found_lm_studio_model_whose_repository_names_the_catalog_targets_pare
     let listed = fixture
         .recommended_until(
             &model,
-            Some(&DrafterReference::Catalog {
-                model_id: llama_test_id(),
-            }),
+            Some(&llama_test_drafter_ref()),
             "the LM Studio model's repository lineage",
         )
         .await;
@@ -5829,9 +6213,7 @@ async fn a_models_repository_lineage_already_read_chooses_the_catalog_drafter_wh
     let listed = fixture
         .recommended_until(
             &model,
-            Some(&DrafterReference::Catalog {
-                model_id: llama_test_id(),
-            }),
+            Some(&llama_test_drafter_ref()),
             "the repository lineage on this computer",
         )
         .await;
@@ -5840,6 +6222,78 @@ async fn a_models_repository_lineage_already_read_chooses_the_catalog_drafter_wh
             .recommended_drafter
             .map(|candidate| candidate.lineage),
         Some(DrafterLineage::Lineage)
+    );
+}
+
+/// An added model's drafter downloaded with it from its own repository is its automatic drafter
+/// from what is on this computer, never the catalog drafter that isn't here: with the Hub out of
+/// reach, the repository's drafters already downloaded are listed by their Hub reference, so the
+/// model serves with the drafter it was downloaded with and none is shown missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_added_models_drafter_downloaded_from_its_repository_serves_while_the_hub_is_unreachable()
+ {
+    use magnitude_service_contracts::models::{AddedModel, HuggingFaceArtifactSelector};
+    let cache = tempfile::tempdir().expect("Hugging Face cache");
+    let repository_root = cache.path().join("models--community--Llama-Finetune-GGUF");
+    let snapshot = repository_root.join("snapshots").join(commit('c'));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    for (name, gguf) in [
+        ("llama-Q8_0.gguf", llama(7, Encoding::Q8_0)),
+        ("dflash-draft.gguf", dflash(HIDDEN)),
+    ] {
+        let blob = repository_root
+            .join("blobs")
+            .join(StubFile::new(name, &gguf).sha256());
+        write_sparse(&blob, &gguf);
+        std::os::unix::fs::symlink(&blob, snapshot.join(name)).unwrap();
+    }
+    std::fs::create_dir_all(repository_root.join("refs")).unwrap();
+    std::fs::write(repository_root.join("refs/main"), commit('c')).unwrap();
+    let fixture = live_fixture_reaching(
+        LocalModelsConfiguration {
+            added: vec![AddedModel {
+                repository: HuggingFaceRepositoryId::new(COMMUNITY.to_owned()).unwrap(),
+                path: HuggingFaceArtifactSelector::new("llama-Q8_0.gguf".to_owned()).unwrap(),
+                revision: commit('c'),
+                projector: None,
+            }],
+            ..location(
+                magnitude_service_contracts::models::ModelRootKind::HuggingFaceCache,
+                cache.path(),
+            )
+        },
+        false,
+        cpu_environment(),
+        LiveHub {
+            snapshots_read: vec![(COMMUNITY, commit('c'))],
+            reachable: false,
+            ..LiveHub::default()
+        },
+    )
+    .await;
+    let in_repository = DrafterReference::HuggingFace {
+        repository: HuggingFaceRepositoryId::new(COMMUNITY.to_owned()).unwrap(),
+        commit: commit('c'),
+        path: "dflash-draft.gguf".to_owned(),
+    };
+    let model = fixture
+        .rescan_until(
+            &snapshot.join("llama-Q8_0.gguf"),
+            Some((&in_repository, true)),
+            "the drafter downloaded with the added model",
+        )
+        .await;
+    assert!(matches!(
+        model.origin,
+        LocalModelOrigin::Added { .. }
+    ));
+    assert_eq!(
+        fixture
+            .resolver
+            .custom_model_fetched_drafter(&model.model_id)
+            .expect("the model is projected"),
+        None,
+        "nothing is missing to fetch"
     );
 }
 
@@ -5893,7 +6347,7 @@ async fn a_repository_declaring_another_generation_never_makes_the_shape_matched
     assert_eq!(
         listed,
         [(
-            DrafterCategory::CatalogDrafter,
+            DrafterCategory::CuratedDrafter,
             DrafterLineage::Fingerprint,
             Some(SpeculativeMethod::DFlash2),
             true,
@@ -5903,13 +6357,14 @@ async fn a_repository_declaring_another_generation_never_makes_the_shape_matched
     );
 }
 
-/// The catalog the pool reads: `model`, not installed, at its desired profile.
-struct ListedCatalog(ModelId);
+/// The Explore feed the pool reads: `model`, not installed, at its desired profile.
+struct ListedExplore(ModelId);
 
-impl CatalogModels for ListedCatalog {
-    fn list_catalog(&self) -> BoxFuture<'_, Result<CatalogModelsResponse, InventoryError>> {
-        let model = magnitude_service_contracts::models::CatalogModel {
+impl ExploreCatalog for ListedExplore {
+    fn explore(&self) -> BoxFuture<'_, Result<ExploreResponse, InventoryError>> {
+        let model = ExploreModel {
             id: self.0.clone(),
+            group_id: "llama-test".to_owned(),
             desired: magnitude_service_contracts::models::ReadyModel {
                 metadata: magnitude_service_contracts::models::ModelMetadata {
                     format: "gguf".to_owned(),
@@ -5924,7 +6379,6 @@ impl CatalogModels for ListedCatalog {
                 },
                 speculative_method: None,
             },
-            drafter_withheld: false,
             display_name: "Llama Test".to_owned(),
             variant_label: "Q8".to_owned(),
             description: "A test model".to_owned(),
@@ -5934,46 +6388,33 @@ impl CatalogModels for ListedCatalog {
             parameterization: ModelParameterization::Dense {
                 total_parameters: 1,
             },
-            support: CatalogSupport::Supported { intelligence: 1 },
-            fidelity_rank: 1,
+            developer: magnitude_service_contracts::models::ModelDeveloper {
+                lab: magnitude_service_contracts::models::LabId("alibaba".to_owned()),
+                name: "Alibaba".to_owned(),
+                country: "CN".to_owned(),
+            },
+            intelligence: 1,
+            quant: ExploreQuant {
+                repository: HuggingFaceRepositoryId::new("publisher/model-GGUF".to_owned())
+                    .unwrap(),
+                path: HuggingFaceArtifactSelector::new("llama-Q8_0.gguf".to_owned()).unwrap(),
+                revision: commit('a'),
+                name: "Q4_K_M".to_owned(),
+                projector: None,
+                download_bytes: 0,
+            },
+            drafter: None,
             quantization_aware: false,
-            local_state: magnitude_service_contracts::models::CatalogModelState::NotInstalled,
-            aliases: Vec::new(),
+            legacy_aliases: Vec::new(),
         };
         Box::pin(async move {
-            Ok(CatalogModelsResponse {
-                revision: 1,
-                reconciliation_complete: true,
+            Ok(ExploreResponse {
                 models: vec![model],
+                families: Vec::new(),
+                legacy_aliases: BTreeMap::new(),
+                legacy_drafter_aliases: BTreeMap::new(),
             })
         })
-    }
-
-    fn install_catalog_model(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-        StubCatalog.install_catalog_model(model_id)
-    }
-
-    fn install_catalog_component(
-        &self,
-        model_id: &ModelId,
-        component: magnitude_service_contracts::models::CatalogComponent,
-    ) -> BoxFuture<'_, Result<CatalogInstallationAdmission, InventoryError>> {
-        StubCatalog.install_catalog_component(model_id, component)
-    }
-
-    fn remove_catalog_model_installation(
-        &self,
-        model_id: &ModelId,
-    ) -> BoxFuture<'_, Result<CatalogInstallationRemoval, InventoryError>> {
-        StubCatalog.remove_catalog_model_installation(model_id)
-    }
-
-    /// A live source's changes: the pool stops once a source's stream ends.
-    fn watch_catalog(&self) -> BoxStream<'static, ModelDomainInvalidation> {
-        Box::pin(futures_util::stream::pending())
     }
 }
 
@@ -6029,7 +6470,7 @@ async fn assessed_in(
     };
     loop {
         let snapshot = assessments.snapshot().await.expect("the pool's snapshot");
-        if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.catalog
+        if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.models
             && let [entry] = entries.as_slice()
             && &snapshot.environment_id == environment
         {
@@ -6060,7 +6501,7 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
         &devices,
         magnitude_executor::platform::DeviceRequest::Backend(seismic::BackendName::Cpu),
         Some(records.path()),
-        magnitude_executor::platform::MemoryReserves::of_machine(None),
+        magnitude_executor::platform::ReleaseRate::of_machine(None),
         crate::assessment::environment::serving_policy(),
         magnitude_engine::options::standard_service_limits(),
     )
@@ -6076,7 +6517,12 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
     });
     let structure = Arc::new(structure);
     let environment = Arc::new(
-        AssessmentEnvironment::new(Arc::clone(&structure), Measurements::Pending)
+        AssessmentEnvironment::new(
+            Arc::clone(&structure),
+            Measurements::Pending(magnitude_executor::assessment::PendingPrices::standing(
+                magnitude_executor::assessment::PointRequest::Costs(magnitude_executor::assessment::CostWalk::Required),
+            )),
+        )
             .expect("the CPU environment"),
     );
     let bound = environment.id.clone();
@@ -6091,11 +6537,13 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
     .await;
     let (status, measurement) = tokio::sync::watch::channel(MeasurementStatus::stored(AssessmentSetup {
         structure: Arc::clone(&structure),
-        measurements: Measurements::Pending,
+        measurements: Measurements::Pending(magnitude_executor::assessment::PendingPrices::standing(
+            magnitude_executor::assessment::PointRequest::Costs(magnitude_executor::assessment::CostWalk::Required),
+        )),
     }));
     let assessments = crate::assessment::ManagedModelAssessments::start(
         Arc::clone(&fixture.assessor),
-        Arc::new(ListedCatalog(fixture.catalog_id.clone())),
+        Arc::new(ListedExplore(fixture.catalog_id.clone())),
         Arc::new(NoLocal(StubLocal(Vec::new(), LocalModelsConfiguration::default()))),
         measurement,
         crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
@@ -6127,31 +6575,999 @@ async fn a_model_refused_at_the_graph_bound_is_offered_once_its_graph_cost_lands
     );
 }
 
-/// How a catalog model serves without its drafter is news to the catalog when it first becomes
-/// known, even when it keeps the drafter, so a model waiting for it is assessed; and when the fits
-/// may not be worked out soon, every model still waiting is released to serve as before.
+/// How an Explore model serves without its drafter is news once it first becomes known, even when
+/// it keeps the drafter, so a model waiting for it is assessed; and when fits may not be worked out
+/// soon, every model still waiting is released to serve as before.
 #[test]
-fn a_catalog_drafter_fit_is_news_once_known_or_unreachable() {
+fn an_explore_drafter_fit_is_news_once_known_or_unreachable() {
+    use magnitude_service_contracts::models::{AssessmentEnvironmentId, DrafterWithheldReason};
     use magnitude_service_models::CustomModelEnrichment;
     let knows = |enrichment: &super::CandidateEnrichment, model: &ModelId| {
-        CustomModelEnrichment::knows_catalog_drafter_fit(enrichment, model)
+        CustomModelEnrichment::knows_explore_drafter_fit(enrichment, model, ContextChoice::Auto)
     };
     let enrichment = super::CandidateEnrichment::default();
     let model = qwen_catalog_id();
+    let env_pending = AssessmentEnvironmentId("env-pending".to_owned());
+    let env_measured = AssessmentEnvironmentId("env-measured".to_owned());
     assert!(!knows(&enrichment, &model));
-    assert!(enrichment.record_catalog_drafter_fit(model.clone(), CatalogDrafterFit::default()));
+    assert!(enrichment.record_explore_drafter_withheld(
+        model.clone(),
+        env_pending.clone(),
+        ContextChoice::Auto,
+        None,
+    ));
     assert!(knows(&enrichment, &model));
-    assert!(!enrichment.record_catalog_drafter_fit(model.clone(), CatalogDrafterFit::default()));
-    let withheld = CatalogDrafterFit {
-        withheld: true,
-        built_in_heads: false,
-    };
-    assert!(enrichment.record_catalog_drafter_fit(model, withheld));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_pending, ContextChoice::Auto));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
+    assert!(!enrichment.record_explore_drafter_withheld(
+        model.clone(),
+        env_pending.clone(),
+        ContextChoice::Auto,
+        None
+    ));
+    assert!(enrichment.record_explore_drafter_withheld(
+        model.clone(),
+        env_measured.clone(),
+        ContextChoice::Auto,
+        Some(DrafterWithheldReason::DoesNotFit)
+    ));
+    assert!(enrichment.has_explore_drafter_fit(&model, &env_measured, ContextChoice::Auto));
+    assert!(CustomModelEnrichment::explore_drafter_withheld(
+        &enrichment,
+        &model,
+        ContextChoice::Auto,
+    ));
+    assert_eq!(
+        CustomModelEnrichment::explore_drafter_withheld_reason(
+            &enrichment,
+            &model,
+            ContextChoice::Auto,
+        ),
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+    // Changing context choice invalidates the cached Explore fit until recomputed for that choice.
+    let fixed = ContextChoice::Fixed { tokens: 65_536 };
+    assert!(!CustomModelEnrichment::knows_explore_drafter_fit(
+        &enrichment,
+        &model,
+        fixed,
+    ));
+    assert!(!enrichment.has_explore_drafter_fit(&model, &env_measured, fixed));
 
     let unreachable = super::CandidateEnrichment::default();
     let other = qwen_catalog_id();
     assert!(!knows(&unreachable, &other));
-    assert!(unreachable.record_catalog_drafter_fits_unreachable());
-    assert!(!unreachable.record_catalog_drafter_fits_unreachable());
+    assert!(unreachable.record_explore_drafter_fits_unreachable());
+    assert!(!unreachable.record_explore_drafter_fits_unreachable());
     assert!(knows(&unreachable, &other));
+}
+
+/// Startup `Pending` -> `assessor.adopt(Measured)` never withholds a fitting automatic drafter
+/// based on pre-load decode-speed estimates, even when the measured environment looks compute-bound
+/// under generic priors — runtime adaptive draft control decides whether drafting pays off.
+#[tokio::test(flavor = "multi_thread")]
+async fn explore_drafter_admission_keeps_fitting_drafter_after_environment_adoption() {
+    use magnitude_engine::assessment::{AssessmentSetup, Measurements};
+    use magnitude_executor::assessment::{
+        ChainCost, ExecutorCosts, HISTORY_LAYOUTS, HistoryCosts, MatrixCosts, MeasuredCost,
+        Placement, Placements, Priced, RouteCosts, WeightRate,
+    };
+    use magnitude_service_models::ModelDomainResolver;
+
+    let make_costs = |weight_bps: f64, flops: f64| -> ExecutorCosts {
+        let cost = |value| MeasuredCost {
+            value,
+            interval: None,
+            samples: 1,
+        };
+        let route = seismic::NativeKind {
+            backend: seismic::BackendName::Cpu,
+            id: 0,
+        };
+        let rate = WeightRate {
+            bytes_per_second: cost(weight_bps),
+            features: 16384,
+        };
+        let matrix = MatrixCosts {
+            flops: cost(flops),
+            features: 16384,
+        };
+        ExecutorCosts {
+            placements: Placements {
+                device: Placement::along(route),
+                upload: Placement::along(route),
+                host: Placement::along(route),
+            },
+            first: RouteCosts {
+                route,
+                activation: rate,
+                formats: Vec::new(),
+            },
+            routes: Vec::new(),
+            activation_matrix: Some(matrix),
+            decode_line: None,
+            matrices: Vec::new(),
+            dense: HistoryCosts::new(HISTORY_LAYOUTS[0], Vec::new()).expect("dense history"),
+            affine: HistoryCosts::new(HISTORY_LAYOUTS[1], Vec::new()).expect("affine history"),
+            chain: ChainCost {
+                timing: seismic::measure::Timing {
+                    median: 1.2 * 8.0 * 5e-6,
+                    interval: None,
+                    samples: 8,
+                },
+                layers: 8,
+                calls: vec![seismic::measure::pricing::Work::default()],
+            },
+            launch_seconds: cost(5e-6),
+            step_pipelined_seconds: cost(50e-6),
+            step_round_trip_seconds: cost(150e-6),
+            unobtainable: Vec::new(),
+        }
+    };
+    let make_record = |case_id: u64| {
+        vec![(
+            seismic::PointKey {
+                subject: seismic::PointSubject::Host(seismic::PhysicalIdentity::Host {
+                    machine: "test".to_owned(),
+                }),
+                kernels: Vec::new(),
+                configuration: BTreeMap::new(),
+                point: BTreeMap::from([("case".to_owned(), case_id)]),
+            },
+            seismic::measure::Record::Measured(seismic::measure::Timing {
+                median: 1e-3,
+                interval: None,
+                samples: 1,
+            }),
+        )]
+    };
+
+    let fixture = fixture_from(
+        Vec::new(),
+        LocalModelsConfiguration::default(),
+        false,
+        BTreeMap::new(),
+        true,
+        cpu_environment(),
+    )
+    .await;
+    let resolver = ModelDomainResolver::new(
+        Arc::clone(&fixture.models),
+        fixture.assessor.release_catalog().catalog().clone(),
+    );
+    let model_id = qwen_catalog_id();
+    fixture.candidates.start_enrichment(Arc::clone(&resolver));
+
+    let wait_until = |pred: Box<dyn Fn() -> bool + Send>| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if pred() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for explore drafter admission update"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+
+    // 1. Under Pending measurements, both plain and DFlash fit, so DFlash is admitted.
+    {
+        let resolver = Arc::clone(&resolver);
+        let model_id = model_id.clone();
+        wait_until(Box::new(move || resolver.knows_explore_drafter_fit(&model_id))).await;
+    }
+    assert_eq!(resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(!resolver.explore_drafter_withheld(&model_id));
+
+    // 2. Adopt a compute-bound Measured environment: DFlash still fits, so pre-load admission
+    //    keeps it automatic instead of withholding it on pre-load speed priors.
+    let structure = Arc::clone(&fixture.assessor.environment().setup.structure);
+    let slow_setup = AssessmentSetup {
+        structure,
+        measurements: Measurements::Measured {
+            costs: Arc::new(make_costs(300e9, 1e9)),
+            records: Arc::new(make_record(1)),
+            pending: false,
+            streamed: Priced::Unavailable("resident test".to_owned()),
+        },
+    };
+    assert!(
+        fixture.assessor.adopt(slow_setup).is_some(),
+        "adopting measured environment must advance environment ID"
+    );
+
+    let listed = fixture
+        .candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: model_id.clone(),
+            other: None,
+        })
+        .await
+        .expect("drafter candidates")
+        .candidates;
+    let curated = listed
+        .iter()
+        .find(|candidate| candidate.category == DrafterCategory::CuratedDrafter)
+        .expect("curated DFlash candidate listed");
+    assert!(is_bound(&curated.verdict));
+    assert!(curated.automatic);
+    assert_eq!(curated.withheld_reason, None);
+    assert!(!resolver.explore_drafter_withheld(&model_id));
+    assert!(matches!(
+        resolver
+            .assessment_configuration(&magnitude_service_contracts::models::ModelAssessmentSubject {
+                model_id: model_id.clone(),
+            })
+            .expect("assessment configuration")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
+    fixture.candidates.shutdown();
+}
+
+/// What an assessment concludes from a header: its fingerprint and its whole header's verdict.
+type HeaderAnswer = (
+    Result<
+        magnitude_engine::fingerprint::ModelFingerprint,
+        magnitude_engine::fingerprint::FingerprintError,
+    >,
+    Option<magnitude_engine::error::UnsupportedModel>,
+);
+
+fn header_answer(directory: &magnitude_artifacts::gguf::Directory) -> HeaderAnswer {
+    use magnitude_engine::assessment::{HeaderExtent, header_refusal};
+    (
+        magnitude_engine::fingerprint::ModelFingerprint::from_directory(directory),
+        header_refusal(directory, HeaderExtent::Whole),
+    )
+}
+
+/// A store whose header cache holds the header of the file `model.gguf` with every payload chunk
+/// damaged, with that file's path, the header's digest and the whole header's answer. Its token
+/// list is one no other test's header has, so no other reader holds its verified payload.
+async fn damaged_cached_header() -> (
+    tempfile::TempDir,
+    Arc<ManagedModelStore>,
+    PathBuf,
+    String,
+    HeaderAnswer,
+) {
+    let (directory, store) = bare_store().await;
+    let path = directory.path().join("model.gguf");
+    let mut header = fixture_file("headers/Qwen3.5-4B-Q6_K.gguf.gz", "model.gguf").header;
+    let first_token = match magnitude_artifacts::gguf::walk(&header) {
+        Ok(magnitude_artifacts::gguf::Walk::Complete(whole)) => {
+            let tokens = whole
+                .entries
+                .iter()
+                .find(|entry| entry.head().key == "tokenizer.ggml.tokens");
+            // The strings follow the array's head, each a u64 length and its text; the first
+            // token of this fixture is empty, so its first text byte is the first of a
+            // non-empty string.
+            let mut at = tokens.expect("a token list").head().end;
+            loop {
+                let length = u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+                at += 8;
+                if length > 0 {
+                    break at;
+                }
+            }
+        }
+        _ => panic!("a whole header"),
+    };
+    header[first_token] = b'~';
+    std::fs::write(&path, &header).unwrap();
+    let digest = store
+        .local_gguf_header(&path)
+        .unwrap()
+        .0
+        .inspection
+        .header_digest;
+    let whole = header_answer(&magnitude_artifacts::gguf::read_header(header).unwrap());
+    let chunks = walk_files(directory.path())
+        .into_iter()
+        .filter(|file| {
+            file.parent()
+                .is_some_and(|parent| parent.ends_with("gguf-header-chunks"))
+        })
+        .collect::<Vec<_>>();
+    assert!(!chunks.is_empty(), "the header's large payloads are chunks");
+    for chunk in &chunks {
+        let mut bytes = std::fs::read(chunk).unwrap();
+        bytes[20] ^= 1;
+        std::fs::write(chunk, bytes).unwrap();
+    }
+    (directory, store, path, digest, whole)
+}
+
+/// A payload apart from a cached skeleton that turns out damaged never decides an assessment: the
+/// header is read again from its file, so the fingerprint and verdict are the whole header's, and
+/// its cache entry, discarded, is stored whole again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_skeleton_payload_is_assessed_from_the_header_s_file() {
+    use magnitude_artifacts::gguf::HeaderSource;
+    let (_directory, store, path, digest, whole) = damaged_cached_header().await;
+    let known = BTreeMap::from([(path.clone(), digest.clone())]);
+    let served = std::sync::atomic::AtomicUsize::new(0);
+    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
+        served.fetch_add(1, Ordering::Relaxed);
+        header_answer(&headers.header(&path).unwrap().directory)
+    });
+    assert_eq!(assessed, whole);
+    assert_eq!(
+        served.load(Ordering::Relaxed),
+        2,
+        "the skeleton's answer was discarded"
+    );
+    let Some(Ok(cached)) = store.cached_header_directory(&digest) else {
+        panic!("the header is cached whole again");
+    };
+    assert_eq!(header_answer(&cached), whole);
+}
+
+/// A skeleton that lost a payload is never served again in the same read, even when discarding
+/// its cache entry fails: every pass here puts the damaged entry back, as a cache whose entries
+/// can't be removed keeps it, and the read still ends with the whole header's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_skeleton_is_not_served_again_when_its_discard_fails() {
+    use magnitude_artifacts::gguf::HeaderSource;
+    let (directory, store, path, digest, whole) = damaged_cached_header().await;
+    let cache = walk_files(directory.path())
+        .into_iter()
+        .filter(|file| {
+            file.parent().is_some_and(|parent| {
+                parent.ends_with("gguf-header-chunks") || parent.ends_with("gguf-headers")
+            })
+        })
+        .map(|file| {
+            let bytes = std::fs::read(&file).unwrap();
+            (file, bytes)
+        })
+        .collect::<Vec<_>>();
+    let known = BTreeMap::from([(path.clone(), digest)]);
+    let passes = std::sync::atomic::AtomicUsize::new(0);
+    let assessed = super::StoredHeaders::read(&store, known, None, |headers| {
+        let pass = passes.fetch_add(1, Ordering::Relaxed) + 1;
+        assert!(pass <= 2, "a skeleton found lost is served again");
+        for (file, bytes) in &cache {
+            std::fs::write(file, bytes).unwrap();
+        }
+        header_answer(&headers.header(&path).unwrap().directory)
+    });
+    assert_eq!(assessed, whole);
+    assert_eq!(passes.load(Ordering::Relaxed), 2);
+}
+
+/// Every file under `root`.
+fn walk_files(root: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_files(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+/// Regression test (BUG-054): when `target + auto_drafter` fits at 32K (`Auto`) and only `target`
+/// plain fits at 64K (`Fits · Without DFlash`), `context_candidates`, local model projection,
+/// `ManagedModelAssessments`, drafter candidates, and live load resolution MUST all agree via the
+/// single-owner admission rule:
+/// - Setting explicit context `64K` with `drafter = Auto` sheds the drafter cleanly so assessment
+///   reports `Fits` at `64K` (`DrafterVerdict::None`) and load resolution omits the drafter.
+/// - Resetting context back to `Auto` restores the drafter (`SpeculativeDecoding` at `32K`).
+/// - Explicitly pinning the drafter (`DrafterChoice::Reference`) honestly refuses `64K` across
+///   BOTH `context_candidates` (`fits: false`, no `Withholds`) AND assessment (`DoesNotFit`).
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_context_sheds_auto_drafter_consistently_across_candidates_assessment_and_load() {
+    Box::pin(explicit_context_sheds_auto_drafter_consistently_body()).await;
+}
+
+async fn probe_explicit_context_budget(
+    base_root: magnitude_service_contracts::models::ModelRoot,
+    target_path: &std::path::Path,
+    draft_path: &std::path::Path,
+) -> (ModelId, u32, u64) {
+    let probe_config = LocalModelsConfiguration {
+        roots: vec![base_root],
+        ..LocalModelsConfiguration::default()
+    };
+    let probe = Box::pin(live_fixture_from(
+        probe_config,
+        false,
+        budget_environment(64 * 1024 * 1024 * 1024),
+    ))
+    .await;
+    let probe_listed = probe.local.list_local().await.expect("probe list");
+    let model_id = probe_listed
+        .models
+        .iter()
+        .find(|m| m.files.first().is_some_and(|f| f.path == target_path))
+        .expect("target model discovered")
+        .model_id
+        .clone();
+    let target_mat = Box::pin(probe._candidates.model_target(&model_id, super::Reach::Local))
+        .await
+        .expect("target material")
+        .material;
+    let draft_mat = probe
+        ._candidates
+        .local_drafter(draft_path.to_path_buf())
+        .expect("draft material");
+    let plain_64k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            None,
+            magnitude_engine::options::ModelMethod::Plain,
+            ContextChoice::Fixed { tokens: 65_536 },
+        )
+        .await
+        .expect("plain 64k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("plain 64K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_32k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 32_768 },
+        )
+        .await
+        .expect("drafted 32k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 32K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_48k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 49_152 },
+        )
+        .await
+        .expect("drafted 48k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 48K should fit in 64 GB probe: {other:?}"),
+    };
+    let drafted_64k_bytes = match probe
+        ._candidates
+        .assess_with_context(
+            &target_mat,
+            Some(&draft_mat),
+            magnitude_engine::options::ModelMethod::Auto,
+            ContextChoice::Fixed { tokens: 65_536 },
+        )
+        .await
+        .expect("drafted 64k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("drafted 64K should fit in 64 GB probe: {other:?}"),
+    };
+    probe._candidates.shutdown();
+
+    let (expected_auto_rung, lower, upper) = if drafted_32k_bytes.max(plain_64k_bytes) < drafted_48k_bytes {
+        (32_768_u32, drafted_32k_bytes.max(plain_64k_bytes), drafted_48k_bytes)
+    } else {
+        (49_152_u32, drafted_48k_bytes.max(plain_64k_bytes), drafted_64k_bytes)
+    };
+    assert!(
+        lower < upper,
+        "expected lower={lower} < upper={upper} (32K={drafted_32k_bytes}, 48K={drafted_48k_bytes}, 64K={drafted_64k_bytes}, plain64K={plain_64k_bytes})"
+    );
+    (model_id, expected_auto_rung, lower + (upper - lower) / 2)
+}
+
+async fn explicit_context_sheds_auto_drafter_consistently_body() {
+    use magnitude_service_contracts::models::{
+        ContextAttachment, ContextCandidatesRequest, ContextDrafterEffect, DrafterAttachment,
+        DrafterChoice, DrafterWithheldReason, ModelAssessmentDomainSnapshot,
+        ModelAssessmentEntryState, ModelAssessments as _, ModelRoot, ModelRootKind,
+    };
+
+    let folder = tempfile::tempdir().expect("model folder");
+    let mut target_gguf = llama(7, Encoding::Q8_0);
+    target_gguf.set("llama.context_length", Meta::U32(65_536));
+    let (target_bytes, target_len) = target_gguf.bytes();
+    let target_path = folder.path().join("llama-64k-Q8_0.gguf");
+    write_complete_bytes(&target_path, &target_bytes, target_len);
+
+    let (draft_bytes, draft_len) = dflash(HIDDEN).bytes();
+    let draft_path = folder.path().join("llama-dflash.gguf");
+    write_complete_bytes(&draft_path, &draft_bytes, draft_len);
+
+    let base_root = ModelRoot {
+        kind: ModelRootKind::Folder,
+        path: folder.path().to_path_buf(),
+        enabled: true,
+    };
+    let (model_id, expected_auto_rung, budget) =
+        Box::pin(probe_explicit_context_budget(base_root.clone(), &target_path, &draft_path)).await;
+
+    let initial_config = LocalModelsConfiguration {
+        roots: vec![base_root.clone()],
+        ..LocalModelsConfiguration::default()
+    };
+    let fixture = Box::pin(live_fixture_from(
+        initial_config.clone(),
+        false,
+        budget_environment(budget),
+    ))
+    .await;
+    let (_measurement_tx, measurement_rx) = tokio::sync::watch::channel(
+        crate::assessment::measurement::MeasurementStatus::stored(
+            fixture.assessor.environment().setup.clone(),
+        ),
+    );
+    let assessments = crate::assessment::ManagedModelAssessments::start(
+        Arc::clone(&fixture.assessor),
+        Arc::clone(&fixture.explore),
+        fixture.local.clone(),
+        measurement_rx,
+        crate::assessment::HostDevice::new(&crate::device_lock::DeviceLock::default(), false),
+    );
+
+    let wait_assessed = |expected_choice: ContextChoice| {
+        let assessments = Arc::clone(&assessments);
+        let model_id = model_id.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let snapshot = assessments.snapshot().await.expect("snapshot");
+                if let ModelAssessmentDomainSnapshot::Available { entries, .. } = &snapshot.models
+                    && let Some(entry) = entries.iter().find(|e| e.subject.model_id() == &model_id)
+                    && let ModelAssessmentEntryState::Assessed {
+                        context_choice,
+                        drafter_withheld,
+                        drafter_withheld_reason,
+                        profiles,
+                        ..
+                    } = &entry.state
+                    && *context_choice == expected_choice
+                    && !profiles.is_empty()
+                {
+                    return (
+                        *drafter_withheld,
+                        *drafter_withheld_reason,
+                        profiles[0].clone(),
+                    );
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for assessment at {expected_choice:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+
+    // 1. At Auto + Auto: `expected_auto_rung` fits with DFlash (`Auto`), 64K fits without DFlash (`Withholds`).
+    let contexts = fixture
+        ._candidates
+        .contexts(ContextCandidatesRequest::Model {
+            model_id: model_id.clone(),
+        })
+        .await
+        .expect("context candidates");
+    assert_eq!(
+        contexts.auto_rung,
+        Some(expected_auto_rung),
+        "Auto chooses {expected_auto_rung} with DFlash: {contexts:#?}"
+    );
+    let rung_auto = contexts
+        .rungs
+        .iter()
+        .find(|r| r.tokens == expected_auto_rung)
+        .expect("auto rung");
+    assert!(rung_auto.fits);
+    assert_eq!(rung_auto.drafter_effect, None);
+    let rung_64k = contexts.rungs.iter().find(|r| r.tokens == 65_536).expect("64K rung");
+    assert!(rung_64k.fits, "64K rung fits without DFlash: {rung_64k:#?}");
+    assert_eq!(
+        rung_64k.drafter_effect,
+        Some(ContextDrafterEffect::Withholds {
+            method: SpeculativeMethod::DFlash,
+        })
+    );
+
+    let (withheld_auto, _, assessment_auto) = wait_assessed(ContextChoice::Auto).await;
+    assert!(!withheld_auto);
+    assert!(
+        matches!(
+            assessment_auto,
+            ModelAssessment::Fits {
+                served: ServingProfile {
+                    context_length
+                },
+                drafter: DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                },
+                ..
+            } if context_length == expected_auto_rung
+        ),
+        "Auto assessment fits at {expected_auto_rung} with bound DFlash: {assessment_auto:#?}"
+    );
+    let (_, draft_at_auto) = fixture.load_files(&model_id).await;
+    assert_eq!(draft_at_auto.as_deref(), Some(draft_path.as_path()));
+
+    // 2. User sets explicit context 64K with drafter = Auto:
+    //    Auto drafter MUST be shed consistently across projection, assessment, drafters, and load!
+    let fixed_64k = ContextChoice::Fixed { tokens: 65_536 };
+    let mut cfg_64k = initial_config.clone();
+    cfg_64k.contexts.push(ContextAttachment {
+        model_id: model_id.clone(),
+        context: fixed_64k,
+    });
+    fixture.local.configure(cfg_64k).await.expect("configure 64K");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh context drafter fit");
+
+    let serving_64k = fixture
+        .resolver
+        .serving_configuration(&model_id)
+        .expect("serving config at 64K");
+    assert!(
+        matches!(serving_64k.bundle, ServableModelBundle::Standalone { .. }),
+        "serving bundle at explicit 64K must shed Auto DFlash: {serving_64k:#?}"
+    );
+    let listed_64k = fixture.local.list_local().await.expect("list at 64K");
+    let row_64k = listed_64k
+        .models
+        .iter()
+        .find(|m| m.model_id == model_id)
+        .expect("row at 64K");
+    assert_eq!(row_64k.drafter, None);
+    assert!(row_64k.drafter_withheld);
+    assert_eq!(
+        row_64k.drafter_withheld_reason,
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+
+    let (withheld_64k, withheld_reason_64k, assessment_64k) = wait_assessed(fixed_64k).await;
+    assert!(withheld_64k);
+    assert_eq!(withheld_reason_64k, Some(DrafterWithheldReason::DoesNotFit));
+    assert!(
+        matches!(
+            assessment_64k,
+            ModelAssessment::Fits {
+                served: ServingProfile {
+                    context_length: 65_536
+                },
+                drafter: DrafterVerdict::None,
+                ..
+            }
+        ),
+        "explicit 64K assessment must report Fits without drafter (no HTTP 422 DoesNotFit): {assessment_64k:#?}"
+    );
+    let (_, draft_at_64k) = fixture.load_files(&model_id).await;
+    assert_eq!(
+        draft_at_64k, None,
+        "live load resolution at explicit 64K must omit the shed Auto drafter"
+    );
+    let drafters_64k = fixture
+        ._candidates
+        .drafters(DrafterCandidatesRequest::Model {
+            model_id: model_id.clone(),
+            other: None,
+        })
+        .await
+        .expect("drafters at 64K");
+    let dflash_64k = drafters_64k
+        .candidates
+        .iter()
+        .find(|c| c.reference == DrafterReference::Local { path: draft_path.clone() })
+        .expect("DFlash listed at 64K");
+    assert!(is_bound(&dflash_64k.verdict));
+    assert!(!dflash_64k.automatic);
+    assert_eq!(
+        dflash_64k.withheld_reason,
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+
+    // 3. Resetting context back to Auto cleanly restores the Auto drafter!
+    fixture
+        .local
+        .configure(initial_config.clone())
+        .await
+        .expect("reset context to Auto");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh back to Auto");
+    let serving_restored = fixture
+        .resolver
+        .serving_configuration(&model_id)
+        .expect("serving config restored");
+    assert!(
+        matches!(
+            serving_restored.bundle,
+            ServableModelBundle::SpeculativeDecoding {
+                method: SpeculativeMethod::DFlash,
+                ..
+            }
+        ),
+        "resetting context to Auto must restore Auto DFlash: {serving_restored:#?}"
+    );
+    let (withheld_restored, _, assessment_restored) = wait_assessed(ContextChoice::Auto).await;
+    assert!(!withheld_restored);
+    assert!(matches!(
+        assessment_restored,
+        ModelAssessment::Fits {
+            served: ServingProfile {
+                context_length
+            },
+            drafter: DrafterVerdict::Bound {
+                method: SpeculativeMethod::DFlash,
+                ..
+            },
+            ..
+        } if context_length == expected_auto_rung
+    ));
+    let (_, draft_restored) = fixture.load_files(&model_id).await;
+    assert_eq!(draft_restored.as_deref(), Some(draft_path.as_path()));
+
+    // 4. Explicitly pinned drafter (`DrafterChoice::Reference`) still refuses 64K honestly across
+    //    BOTH `context_candidates` AND assessment!
+    let mut cfg_pinned_64k = initial_config;
+    cfg_pinned_64k.drafters.push(DrafterAttachment {
+        model_id: model_id.clone(),
+        drafter: DrafterChoice::Reference {
+            reference: DrafterReference::Local {
+                path: draft_path.clone(),
+            },
+        },
+    });
+    cfg_pinned_64k.contexts.push(ContextAttachment {
+        model_id: model_id.clone(),
+        context: fixed_64k,
+    });
+    fixture
+        .local
+        .configure(cfg_pinned_64k)
+        .await
+        .expect("configure pinned drafter + 64K");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh pinned");
+
+    let pinned_contexts = fixture
+        ._candidates
+        .contexts(ContextCandidatesRequest::Model {
+            model_id: model_id.clone(),
+        })
+        .await
+        .expect("pinned context candidates");
+    let pinned_64k_rung = pinned_contexts
+        .rungs
+        .iter()
+        .find(|r| r.tokens == 65_536)
+        .expect("pinned 64K rung");
+    assert!(
+        !pinned_64k_rung.fits,
+        "pinned drafter must honestly refuse 64K in context_candidates: {pinned_64k_rung:#?}"
+    );
+    assert_eq!(pinned_64k_rung.drafter_effect, None);
+
+    let (withheld_pinned, _, assessment_pinned) = wait_assessed(fixed_64k).await;
+    assert!(!withheld_pinned);
+    assert!(
+        matches!(
+            assessment_pinned,
+            ModelAssessment::DoesNotFit {
+                drafter: DrafterVerdict::Bound {
+                    method: SpeculativeMethod::DFlash,
+                    ..
+                },
+                ..
+            }
+        ),
+        "pinned drafter at 64K must report DoesNotFit: {assessment_pinned:#?}"
+    );
+
+    assessments.shutdown();
+    fixture._candidates.shutdown();
+}
+
+/// Regression test (BUG-054): an uninstalled Explore model's drafter withholding also updates
+/// whenever its configured context choice transitions between `Auto` (fits with DFlash) and an
+/// explicit `Fixed` rung (fits only plain), and back to `Auto`.
+#[tokio::test(flavor = "multi_thread")]
+async fn explore_model_drafter_withholding_updates_on_context_choice_change() {
+    Box::pin(explore_model_drafter_withholding_updates_body()).await;
+}
+
+async fn explore_model_drafter_withholding_updates_body() {
+    use magnitude_service_contracts::models::{ContextAttachment, DrafterWithheldReason};
+
+    let model_id = qwen_catalog_id();
+    let probe = live_fixture_from(
+        LocalModelsConfiguration::default(),
+        true,
+        budget_environment(64 * 1024 * 1024 * 1024),
+    )
+    .await;
+    let matched = probe
+        ._candidates
+        .lineage
+        .variant(&model_id)
+        .expect("Qwen catalog model");
+    let (target, drafter) = probe
+        ._candidates
+        .catalog_bundle_materials(&matched.model.configuration.bundle)
+        .await
+        .expect("catalog materials");
+    let high_rung = 262_144_u32;
+    let plain_high = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            None,
+            magnitude_engine::options::ModelMethod::Plain,
+            ContextChoice::Fixed { tokens: high_rung },
+        )
+        .await
+        .expect("plain high")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected plain high fit: {other:?}"),
+    };
+    let drafted_32k = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            drafter.as_ref(),
+            magnitude_engine::options::ModelMethod::DFlash,
+            ContextChoice::Fixed { tokens: 32_768 },
+        )
+        .await
+        .expect("drafted 32k")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected drafted 32K fit: {other:?}"),
+    };
+    let drafted_high = match probe
+        ._candidates
+        .assess_with_context(
+            &target,
+            drafter.as_ref(),
+            magnitude_engine::options::ModelMethod::DFlash,
+            ContextChoice::Fixed { tokens: high_rung },
+        )
+        .await
+        .expect("drafted high")
+        .profile
+    {
+        ModelAssessment::Fits { memory, .. } => memory[0].required_bytes,
+        other => panic!("expected drafted high fit: {other:?}"),
+    };
+    probe._candidates.shutdown();
+
+    let lower = drafted_32k.max(plain_high);
+    assert!(lower < drafted_high);
+    let budget = lower + (drafted_high - lower) / 2;
+
+    let fixture = live_fixture_from(
+        LocalModelsConfiguration::default(),
+        true,
+        budget_environment(budget),
+    )
+    .await;
+    let subject = magnitude_service_contracts::models::ModelAssessmentSubject {
+        model_id: model_id.clone(),
+    };
+
+    // Wait for initial Auto Explore drafter fit to settle (DFlash admitted at Auto).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !fixture.resolver.knows_explore_drafter_fit(&model_id) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(fixture.resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config at Auto")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
+
+    // Configure Fixed(256K): Explore drafter withholding flips to DoesNotFit and bundle becomes Standalone!
+    let fixed_cfg = LocalModelsConfiguration {
+        contexts: vec![ContextAttachment {
+            model_id: model_id.clone(),
+            context: ContextChoice::Fixed { tokens: high_rung },
+        }],
+        ..LocalModelsConfiguration::default()
+    };
+    fixture.local.configure(fixed_cfg).await.expect("configure fixed");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh explore fixed");
+    assert_eq!(
+        fixture.resolver.explore_drafter_withheld_reason(&model_id),
+        Some(DrafterWithheldReason::DoesNotFit)
+    );
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config at Fixed")
+            .bundle,
+        ServableModelBundle::Standalone { .. }
+    ));
+
+    // Reset back to Auto: Explore drafter is restored!
+    fixture
+        .local
+        .configure(LocalModelsConfiguration::default())
+        .await
+        .expect("reset Auto");
+    fixture
+        ._candidates
+        .refresh_context_drafter_fit(&model_id)
+        .await
+        .expect("refresh explore Auto");
+    assert_eq!(fixture.resolver.explore_drafter_withheld_reason(&model_id), None);
+    assert!(matches!(
+        fixture
+            .resolver
+            .assessment_configuration(&subject)
+            .expect("config restored Auto")
+            .bundle,
+        ServableModelBundle::SpeculativeDecoding { .. }
+    ));
+
+    fixture._candidates.shutdown();
+}
+
+#[tokio::test]
+async fn model_assessor_release_caches_clears_preparations() {
+    let (_dir, models) = bare_store().await;
+    let catalog = RecommendableModelCatalog {
+        models: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let resolver = ModelDomainResolver::new(Arc::clone(&models), catalog.clone());
+    let release = Arc::new(ReleaseCatalog::without_material(catalog).unwrap());
+    let assessor = ModelAssessor::new(models, resolver, release, cpu_environment());
+
+    let key = (
+        Arc::<str>::from("structure-1"),
+        magnitude_service_models::ServableModelBundleKey("bundle-1".to_owned()),
+    );
+    let _cell = assessor.preparation_cell(&key);
+    assert_eq!(assessor.preparation_cache_len(), 1);
+
+    assessor.release_caches();
+    assert_eq!(assessor.preparation_cache_len(), 0);
 }

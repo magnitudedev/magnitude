@@ -9,6 +9,7 @@ use magnitude_family_contracts::{
 };
 use magnitude_family_qwen35::{inspect_components, minicpm};
 
+/// A released MiniCPM-V 4.7 model with its projector, pinned artifacts outside the catalog.
 fn definition(large: bool) -> ModelDefinition {
     let model = if large {
         "minicpm-v-4.7-35b-a3b"
@@ -16,8 +17,8 @@ fn definition(large: bool) -> ModelDefinition {
         "minicpm-v-4.7-1b"
     };
     inspect_components(
-        &headers::target(&format!("{model}:gguf:q4")),
-        Some(&headers::projector(&format!("{model}:gguf:q4"))),
+        &headers::artifact(&format!("{model}-q4")),
+        Some(&headers::artifact(&format!("{model}-mmproj"))),
         PackageIdentity {
             target: ArtifactIdentity([0; 32]),
             projector: Some(ArtifactIdentity([1; 32])),
@@ -39,8 +40,8 @@ fn width(projector: &magnitude_artifacts::gguf::Directory) -> u64 {
 #[test]
 fn another_models_projector_is_a_mismatch() {
     use magnitude_artifacts::UnsupportedReason;
-    let gemma = headers::projector("gemma-4-e2b-it-qat:gguf:q4");
-    let own = headers::projector("minicpm-v-4.7-1b:gguf:q4");
+    let gemma = headers::projector("gemma-4-12b-it-qat:gguf:q4");
+    let own = headers::artifact("minicpm-v-4.7-1b-mmproj");
     for error in [
         minicpm::describe_projector(&gemma, width(&gemma)).unwrap_err(),
         magnitude_family_qwen::describe_projector(&gemma, width(&gemma)).unwrap_err(),
@@ -52,7 +53,7 @@ fn another_models_projector_is_a_mismatch() {
             "{error}"
         );
     }
-    let target = headers::target("minicpm-v-4.7-1b:gguf:q4");
+    let target = headers::artifact("minicpm-v-4.7-1b-q4");
     assert_eq!(
         minicpm::describe_projector(&target, width(&own)).unwrap_err().reasons,
         [UnsupportedReason::Unreadable]
@@ -96,7 +97,7 @@ fn both_released_projectors_bind_the_exact_tower_and_merger() {
 #[test]
 fn unsupported_compression_and_unknown_weights_are_refused() {
     use magnitude_artifacts::gguf::{Scalar, Value};
-    let mut p = headers::projector("minicpm-v-4.7-1b:gguf:q4");
+    let mut p = headers::artifact("minicpm-v-4.7-1b-mmproj");
     let original = p.clone();
     p.metadata
         .iter_mut()
@@ -170,9 +171,10 @@ fn media(d: &ModelDefinition, crops: usize, layout: [i64; 2]) -> PreparedMedia {
     .unwrap()
 }
 fn plan() -> TokenPlan {
-    TokenPlan::new(
+    TokenPlan::with_media_slots(
         vec![TokenId(1), TokenId(100), TokenId(2)],
         InputLayout::new(3, Vec::new()).unwrap(),
+        Vec::from([1..2]),
     )
     .unwrap()
 }
@@ -237,9 +239,10 @@ fn sixteen_images_use_atomic_digits_for_multi_token_ids() {
         .unwrap(),
     );
     let images = PreparedMedia::new(original.processor().into(), tensors).unwrap();
-    let tokens = TokenPlan::new(
+    let tokens = TokenPlan::with_media_slots(
         vec![TokenId(100); 16],
         InputLayout::new(16, Vec::new()).unwrap(),
+        (0..16).map(|i| i..i + 1).collect(),
     )
     .unwrap();
     let prepared = minicpm::inputs::adapter(&d, &Markers)
@@ -254,4 +257,82 @@ fn sixteen_images_use_atomic_digits_for_multi_token_ids() {
             .windows(4)
             .any(|tokens| tokens == [TokenId(105), TokenId(201), TokenId(200), TokenId(106)])
     );
+}
+
+/// MiniCPM expands a single image marker into ID tokens, overview span, detail
+/// slice spans, and delimiters; `prompt_position_row` maps every source
+/// boundary (including post-image message boundaries) directly to its prepared
+/// row, and two inputs with the same overview crop but different detail tilings
+/// carry distinct overview RoPE coordinates.
+#[test]
+fn minicpm_source_boundaries_and_overview_coordinates_reflect_detail_tiling() {
+    let d = definition(false);
+    let adapter = minicpm::inputs::adapter(&d, &Markers).unwrap();
+    let prompt = vec![TokenId(10), TokenId(100), TokenId(11), TokenId(12)];
+    let plan = |tokens: &[TokenId]| {
+        TokenPlan::with_media_slots(
+            tokens.to_vec(),
+            InputLayout::new(tokens.len(), vec![]).unwrap(),
+            Vec::from([1..2]),
+        )
+        .unwrap()
+    };
+
+    // Unsliced image: overview only ([0, 0] detail grid).
+    let unsliced = adapter
+        .prepare(&d, plan(&prompt), &[media(&d, 1, [0, 0])])
+        .unwrap();
+    // Sliced image: identical overview crop [1, 4, 4] followed by a 2x2 detail
+    // grid of [1, 4, 4] slices (canvas [4, 4] instead of [2, 2]).
+    let sliced = adapter
+        .prepare(&d, plan(&prompt), &[media(&d, 5, [2, 2])])
+        .unwrap();
+
+    // Every source boundary maps to the exact prepared row of its token.
+    for prepared in [&unsliced, &sliced] {
+        for (source, &token) in prompt.iter().enumerate() {
+            let row = prepared.prompt_position_row(source).unwrap();
+            if token != TokenId(100) {
+                assert_eq!(prepared.tokens()[row], token);
+            }
+        }
+        assert_eq!(
+            prepared.prompt_position_row(prompt.len()),
+            Some(prepared.tokens().len())
+        );
+        assert_eq!(prepared.prompt_position_row(prompt.len() + 1), None);
+    }
+
+    // Both inputs share the same overview crop identity and overview span
+    // range, yet their overview RoPE coordinates differ because the sliced
+    // input scales overview coordinates across the 2x2 detail canvas.
+    let unsliced_overview = &unsliced.layout().spans()[0];
+    let sliced_overview = &sliced.layout().spans()[0];
+    assert_eq!(unsliced_overview, sliced_overview);
+    assert_eq!(
+        &unsliced.tokens()[..unsliced_overview.end],
+        &sliced.tokens()[..sliced_overview.end]
+    );
+    assert_ne!(
+        &unsliced.coordinates()[unsliced_overview.start..unsliced_overview.end],
+        &sliced.coordinates()[sliced_overview.start..sliced_overview.end]
+    );
+}
+
+#[test]
+fn minicpm_accepts_literal_image_pad_without_media() {
+    let d = definition(false);
+    let adapter = minicpm::inputs::adapter(&d, &Markers).unwrap();
+    let prompt = vec![TokenId(10), TokenId(100), TokenId(11)];
+    let plan = TokenPlan::new(
+        prompt.clone(),
+        InputLayout::new(prompt.len(), Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let prepared = adapter
+        .prepare(&d, plan, &[])
+        .expect("literal <|image_pad|> in text-only chat must be accepted");
+    assert_eq!(prepared.tokens(), prompt.as_slice());
+    assert!(prepared.layout().spans().is_empty());
+    assert_eq!(prepared.continuation(), prompt.len());
 }

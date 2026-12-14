@@ -49,25 +49,22 @@
 //! were until then ([`ExecutorCosts`]), so the costs exist, and price every
 //! model, once those are stored; until then they are pending. The walk's
 //! steps after it are one plan ([`plan`]), each figure before those whose
-//! prices without it are less far off, so what the budget leaves unread is
-//! what is priced closest.
+//! prices without it are less far off, so what a job leaves unread is what
+//! is priced closest until a later job reads it.
 //!
-//! Assessment measures a machine once per machine and build, in one job:
-//! its points (the standing requests', [`super::requests::standing`]) take
-//! [`MEASUREMENT_SECONDS`] of wall time from the job's start, whatever the
-//! machine, a budget its points divide rather than a bar they reach
-//! ([`Measured::within`]). Each samples for its part of the time left
-//! beside what the standing points after it are forecast to take at least
-//! ([`Ahead`]), or until its median is resolved, and passes what it does
-//! not take on; nothing is submitted that is forecast to end past the
-//! budget, compiles' waits included, and no point is begun whose making and
-//! fewest passes, where the walk forecasts them, would end past it, or would
-//! leave the required figures after it less than theirs
-//! ([`Measured::starts`]). A standing point the budget cannot hold is
-//! recorded unobtainable ([`unreached`]), so its figure is priced from
-//! those read, unless it reads a required figure, which nothing prices:
-//! that one, like a load's point the job's time ends, is not recorded, and
-//! the next job measures it, resuming from the records stored.
+//! Assessment's points (the standing requests',
+//! [`super::requests::standing`]) share [`MEASUREMENT_SECONDS`] of sampling,
+//! whatever the machine: a budget that sets how many samples each takes,
+//! never whether it is read ([`Measured::within`]). Each samples for its
+//! part of the budget left beside what the standing points after it are
+//! forecast to sample at least, or until its median is resolved, and passes
+//! what it does not take on; a part spent leaves a point one sample.
+//! Whether a point is read is the job's time alone, its host's slot from
+//! its device's opening: a point reached before it ends is begun, its
+//! kernels formed however long they take, and timed to its end, and one
+//! reached after is left unrecorded, the next job resuming from the records
+//! stored ([`Measured::ends`]). So a busy host takes samples from a figure,
+//! or moves it to a later job, and never decides what is recorded of it.
 //!
 //! A history layout's costs are read on a ladder of depths
 //! ([`HISTORY_DEPTHS`], the depths estimates read), as far as a rung fits
@@ -93,7 +90,10 @@
 //! figure priced from those read; a required one that does means the
 //! executor has no costs.
 
-use super::demand::{Bytes, Flops, HistoryRead, Work};
+use super::demand::{element_of, format_of, layout_of};
+use super::streaming_costs::ConvertForm;
+use magnitude_cost_model::Census;
+use seismic::measure::pricing::{self, Bytes, DecodeLine, Figures, Flops, Format, HistoryFigure, HistoryLadder, HistoryRead, Layout, PriceError, Rates, Storage, Work};
 use super::requests::JobDeadlines;
 use super::AssessmentError;
 use crate::{resident_element, resident_elements, resident_layout, ExecutionPath};
@@ -102,13 +102,14 @@ use magnitude_batching::{ClassLimits, Demand, PackedRowTables, Row, RowHistory, 
 use magnitude_family_contracts::{GluLimit, Rotary, ScaledActivations};
 use magnitude_kernels::{
     attention_decode, attention_decode_k8v4, conditioning_overlay, dense_expand, dense_output,
+    routed_land,
 };
 use magnitude_state::{HistoryEncoding, KvCodec};
 use seismic::measure::{Attempt, Measure, Outcome, Reason, Record, RecordStore, Timing, Unformed};
 use seismic::{
     AccessPathId, BoundEntry, CallError, DType, Device, DeviceTopology, Element,
     Entry, Executor, GraphTiming, Identity, KernelIdentity, Measurer, NativeKernel,
-    NativeKind, NativeSpecialization, Point, PointKey, Reported, ReportedBy, SlabLayout, SlabRegion,
+    NativeKind, NativeSpecialization, Point, PointKey, SlabLayout, SlabRegion,
     SlabTensor, Tensor,
 };
 use std::collections::BTreeMap;
@@ -140,6 +141,18 @@ const CHAIN_FORMAT: Encoding = Encoding::Q4K;
 /// × 16384 figure), and F 4096, the reference H, is as far from its 46 ns
 /// launch: a one-row call reads 19 MB, at least 2.4 ms. Every projection
 /// point is then a quarter as long, and a throughput's a 256th.
+/// Vulkan integrated GPUs (e.g., Intel UHD/Iris/Arc iGPUs and AMD APUs)
+/// share a render engine with the desktop compositor under strict kernel
+/// preemption/TDR limits (Linux `i915` 640 ms `preempt_timeout_ms`, Windows
+/// WDDM 2 s TDR). A discrete-sized `16384 × 512` `dense_expand` dispatch
+/// performs 137.44 GFLOPs (1–3+ s on a 24-EU UHD 730), triggering GPU hangs
+/// and `VK_ERROR_DEVICE_LOST`. Sizing Vulkan `IntegratedGpu` to `F = 4096`
+/// and `matrix_rows = 64` reduces a dispatch to 4.29 GFLOPs (~10–40 ms on
+/// low-EU iGPUs) while still saturating GPU GEMM tiles and preserving
+/// `rows > VERIFY_ROWS` for `PromptProcessing`. Apple Metal `IntegratedGpu`
+/// (unified Apple Silicon) and discrete GPUs retain `(16384, 512)`.
+const VULKAN_IGPU_MATRIX_ROWS: u64 = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sizes {
     features: u64,
@@ -147,12 +160,21 @@ struct Sizes {
 }
 
 impl Sizes {
-    /// The sizes of `backend`'s points.
-    fn of(backend: seismic::BackendName) -> Self {
-        match backend {
-            seismic::BackendName::Cpu => Self {
+    /// The sizes of `executor`'s points: deterministic from static backend and
+    /// executor kind so `Retraced` and `Measured` always agree on `PointKey`s.
+    fn of(executor: &Executor) -> Self {
+        Self::for_kind(executor.backend(), executor.kind())
+    }
+
+    fn for_kind(backend: seismic::BackendName, kind: seismic::ExecutorKind) -> Self {
+        match (backend, kind) {
+            (seismic::BackendName::Cpu, _) => Self {
                 features: HIDDEN,
-                matrix_rows: crate::operators::attention::graph::DECODE_ROWS,
+                matrix_rows: magnitude_kernels::constants::VERIFY_ROWS,
+            },
+            (seismic::BackendName::Vulkan, seismic::ExecutorKind::IntegratedGpu) => Self {
+                features: HIDDEN,
+                matrix_rows: VULKAN_IGPU_MATRIX_ROWS,
             },
             _ => Self {
                 features: 16384,
@@ -174,13 +196,36 @@ pub(super) fn chain_element(backend: seismic::BackendName) -> Option<Element> {
 }
 
 /// The measured formats: every element a load on `backend` holds weights
-/// resident as ([`resident_elements`]), whatever any model reads, so the
-/// job's points are fixed for the executor and every model's speed is
-/// arithmetic over them. The activation dtype's (bf16, which also prices
-/// the bytes no weight format holds: rows, state and uploads) and the
-/// chain's ([`CHAIN_FORMAT`]) are among them.
+/// resident as ([`resident_elements`]) that `backend`'s `dense_expand`
+/// contract does not unconditionally refute (e.g., operand recipes that a
+/// backend has no native projection for), so the job's points are fixed for
+/// the executor and every model's speed is arithmetic over them. The
+/// activation dtype's (bf16, which also prices the bytes no weight format
+/// holds: rows, state and uploads) and the chain's ([`CHAIN_FORMAT`]) are
+/// among them.
 fn measured_formats(backend: seismic::BackendName) -> Vec<Element> {
     resident_elements(resident_layout(ExecutionPath::Native, backend))
+        .into_iter()
+        .filter(|&format| {
+            seismic::generated::native_implementation_at::<dense_expand::Entry>(
+                backend,
+                &[
+                    ("NW", Element::f32()),
+                    ("GW", format),
+                    ("UW", format),
+                    ("A", Element::bf16()),
+                ],
+            )
+            .expect("dense_expand checked module resolves")
+            .is_some_and(|implementation| {
+                implementation
+                    .constraint
+                    .as_ref()
+                    .and_then(|constraint| constraint.decided(&|_| None, &|_| None))
+                    != Some(false)
+            })
+        })
+        .collect()
 }
 
 /// The history layouts whose decode attention is measured: every codec
@@ -206,18 +251,26 @@ const GRAPH_WIDTH: u64 = 64;
 /// makes.
 const CHAIN_LAYER_CALLS: usize = 4;
 
-/// The wall seconds assessment's measurement of a machine takes, once per
-/// machine and build, from its job's start (discovering the machine,
-/// probing the device and forming kernels among them), whatever the
-/// machine and however many points it has: a budget, not a bar. Its
-/// standing points ([`super::requests::standing`]) divide it in their
-/// order, each sampling for its part of the time left beside the fewest
-/// passes of those after it where forecast ([`Measured::within`]), or
-/// until its median is resolved, so a slower machine takes fewer samples of
-/// each point rather than longer and a faster one ends sooner; a point the
-/// budget cannot hold is priced from those read ([`unreached`]), except a
-/// required figure's, which the next job measures.
+/// The seconds of sampling assessment's standing points
+/// ([`super::requests::standing`]) share, whatever the machine and however
+/// many points it has: a budget, not a bar. Only sampling takes it, each
+/// point's from its work made to its end ([`Measured::sampled`]): neither
+/// discovering, probing or opening the device, nor making a point or
+/// forming its kernels, nor whatever the host did before it. They divide
+/// it in their order, each sampling for its part of what is left beside the
+/// fewest passes of those after it where forecast ([`Measured::within`]),
+/// or until its median is resolved. A slower machine takes fewer samples
+/// of each point and a faster one ends sooner; a busier host stretches each
+/// sample, so fewer are read and fewer points begin in its job, but none
+/// begun expires and none is priced for want of time. Whether a point is
+/// begun is the job's time alone ([`super::requests::JobDeadlines::ends`]).
 pub const MEASUREMENT_SECONDS: f64 = 10.0;
+
+/// The fewest samples any persisted assessment point takes before its budget
+/// may stop sampling, so a stored median never collapses to a single noisy
+/// sample. Critical scaling baselines and multi-point line endpoints further
+/// require [`seismic::measure::Stop::Bounded`].
+const MIN_MEDIAN_SAMPLES: usize = 3;
 
 /// The depths a history layout's ladder is read at, in tokens, as far as
 /// its rungs fit ([`Walk::rung`]): from below the shortest context a model
@@ -290,12 +343,23 @@ impl MeasuredCost {
 
     /// `units` over each of `timing`'s times: a rate, its interval from the
     /// times' (the slowest time bounds it below).
-    fn rate(units: f64, timing: &Timing) -> Self {
+    pub(super) fn rate(units: f64, timing: &Timing) -> Self {
         Self {
             value: units / timing.median,
+            interval: timing.interval.map(|(fastest, slowest)| (units / slowest, units / fastest)),
+            samples: timing.samples,
+        }
+    }
+
+    /// `timing`'s seconds beyond `device`, clamped at `0.0`: cross-run jitter
+    /// or pipelined overlap can make a host timing fall below the median
+    /// device time, which must never yield a negative step cost.
+    fn beyond(timing: Timing, device: f64) -> Self {
+        Self {
+            value: (timing.median - device).max(0.0),
             interval: timing
                 .interval
-                .map(|(fastest, slowest)| (units / slowest, units / fastest)),
+                .map(|(low, high)| ((low - device).max(0.0), (high - device).max(0.0))),
             samples: timing.samples,
         }
     }
@@ -361,15 +425,6 @@ pub struct HistoryCosts {
     rungs: Vec<MeasuredCost>,
 }
 
-/// The cost of a history call at one depth: the segment of a layout's
-/// ladder the depth lies in (the nearest where it lies outside), as a fixed
-/// cost per call and the seconds each history byte read beyond it takes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HistoryLine {
-    pub fixed_seconds: f64,
-    pub seconds_per_byte: f64,
-}
-
 impl HistoryCosts {
     /// `layout`'s costs from the `rungs` its ladder read, at most one at
     /// each of [`HISTORY_DEPTHS`].
@@ -395,48 +450,12 @@ impl HistoryCosts {
         HISTORY_DEPTHS.into_iter().zip(&self.rungs)
     }
 
-    /// The line of the segment `tokens` lies in, on each rung's time at
+    /// The ladder its rungs make ([`HistoryLadder`]), each rung's time at
     /// least that of every rung below it, as a call over more history takes
     /// no less time (a GB10's 20-core CPU read 16K tokens of affine history
-    /// no slower than 8K, 2026-10-22). Its seconds per byte are the far
-    /// rung's time beyond the near one's, none on a flat segment; its fixed
-    /// cost the near time less its bytes' time, none where the line meets
-    /// zero tokens below zero seconds (a call takes at least its bytes'
-    /// time). Where one rung was read the line runs through it from no
-    /// fixed cost, and where none was, at `stream` bytes per second, the
-    /// rate memory streams them at, which a call reads its history no
-    /// faster than.
-    pub fn line(&self, tokens: f64, stream: f64) -> HistoryLine {
-        let per_token = self.per_token as f64;
-        let rungs = self
-            .rungs()
-            .scan(0f64, |slowest, (depth, cost)| {
-                *slowest = slowest.max(cost.value);
-                Some((depth as f64, *slowest))
-            })
-            .collect::<Vec<_>>();
-        match rungs[..] {
-            [] => HistoryLine {
-                fixed_seconds: 0.,
-                seconds_per_byte: 1. / stream,
-            },
-            [(depth, seconds)] => HistoryLine {
-                fixed_seconds: 0.,
-                seconds_per_byte: seconds / (depth * per_token),
-            },
-            _ => {
-                let segment = rungs
-                    .windows(2)
-                    .position(|pair| tokens <= pair[1].0)
-                    .unwrap_or(rungs.len() - 2);
-                let [(near_depth, near), (far_depth, far)] = [rungs[segment], rungs[segment + 1]];
-                let seconds_per_byte = (far - near) / ((far_depth - near_depth) * per_token);
-                HistoryLine {
-                    fixed_seconds: (near - near_depth * per_token * seconds_per_byte).max(0.),
-                    seconds_per_byte,
-                }
-            }
-        }
+    /// no slower than 8K, 2026-10-22).
+    pub fn ladder(&self) -> HistoryLadder {
+        HistoryLadder::new(self.per_token, self.rungs().map(|(depth, cost)| (depth, cost.value)))
     }
 }
 
@@ -458,29 +477,16 @@ impl Placement {
     }
 }
 
-/// The storage kinds operands are allocated in, whose routes the costs
-/// measure: a graph run's inputs lie in upload storage (`Tensor::upload`);
-/// host storage (`Tensor::shared`) holds shared words and an expert bank's
-/// host tier, which a streamed layer's GPU reads in place (the cost
-/// function's link line, `ExpertPass::lines`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OperandStorage {
-    Device,
-    Upload,
-    Host,
-}
-
-impl OperandStorage {
-    /// Every kind, in declaration order.
-    pub const ALL: [Self; 3] = [Self::Device, Self::Upload, Self::Host];
-
-    /// The storage kind.
-    pub const fn kind(self) -> seismic::Contract {
-        match self {
-            Self::Device => seismic::Contract::DeviceOnly,
-            Self::Upload => seismic::Contract::Upload,
-            Self::Host => seismic::Contract::Shared,
-        }
+/// The storage kind operands of `storage` are allocated in, whose routes
+/// the costs measure: a graph run's inputs lie in upload storage
+/// (`Tensor::upload`); host storage (`Tensor::shared`) holds shared words
+/// and an expert bank's host tier, which a streamed layer's GPU reads in
+/// place (the cost function's link line, `ExpertPass::lines`).
+pub const fn contract(storage: Storage) -> seismic::Contract {
+    match storage {
+        Storage::Device => seismic::Contract::DeviceOnly,
+        Storage::Upload => seismic::Contract::Upload,
+        Storage::Host => seismic::Contract::Shared,
     }
 }
 
@@ -494,11 +500,11 @@ pub struct Placements {
 
 impl Placements {
     /// The placement of `storage`.
-    pub fn of(&self, storage: OperandStorage) -> &Placement {
+    pub fn of(&self, storage: Storage) -> &Placement {
         match storage {
-            OperandStorage::Device => &self.device,
-            OperandStorage::Upload => &self.upload,
-            OperandStorage::Host => &self.host,
+            Storage::Device => &self.device,
+            Storage::Upload => &self.upload,
+            Storage::Host => &self.host,
         }
     }
 }
@@ -515,10 +521,44 @@ pub enum Derived {
     WeightRate(NativeKind, Element),
     /// The activation dtype's matrix throughput.
     ActivationMatrix,
+    /// The decode form's row line (4-row and 8-row GEMV slope and intercept).
+    DecodeLine,
     /// A format's matrix throughput.
     MatrixThroughput(Element),
     /// A history layout's costs at the depths past its last rung read.
     History(KvCodec),
+}
+
+/// How a step the walk reached ended without a figure ([`Stop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cannot {
+    /// Its point is recorded unobtainable.
+    Point,
+    /// It failed outside any point's timing.
+    Failed,
+}
+
+/// A figure the walk reached and could not read, which the costs price from
+/// the figures that were read ([`Derived`]) for good: no job has anything
+/// left to measure of it, unlike a figure whose point is merely unrecorded
+/// ([`StoredCosts::Complete`]'s `pending`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unobtainable {
+    pub figure: Derived,
+    /// The step that ended, as the walk names it.
+    pub step: String,
+    pub cannot: Cannot,
+    pub reason: String,
+}
+
+impl fmt::Display for Unobtainable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cannot = match self.cannot {
+            Cannot::Point => "its point is recorded unobtainable",
+            Cannot::Failed => "it failed",
+        };
+        write!(formatter, "{:?} cannot be read: step {} ended ({cannot}): {}", self.figure, self.step, self.reason)
+    }
 }
 
 /// A figure the costs need beside the probe, which no other prices: the
@@ -553,6 +593,9 @@ pub struct ExecutorCosts {
     pub routes: Vec<RouteCosts>,
     /// The activation dtype's (bf16) matrix throughput, where read.
     pub activation_matrix: Option<MatrixCosts>,
+    /// The decode form's row line, fitted from 4 and 8 rows of the chain
+    /// format's ([`CHAIN_FORMAT`]) `dense_output` projection, where read.
+    pub decode_line: Option<DecodeLine>,
     /// Each other format's matrix throughput, where it was measured.
     pub matrices: Vec<(Element, MatrixCosts)>,
     /// The dense history's costs.
@@ -571,26 +614,12 @@ pub struct ExecutorCosts {
     /// Host seconds of one submit and wait beyond its device time (decode
     /// without lookahead).
     pub step_round_trip_seconds: MeasuredCost,
+    /// The figures the walk reached and could not read, each why: the ones
+    /// of [`Self::derived`] no job will ever measure.
+    pub unobtainable: Vec<Unobtainable>,
 }
 
 impl ExecutorCosts {
-    /// The step cost a decode under `lookahead` pays.
-    pub fn step_seconds(&self, lookahead: bool) -> f64 {
-        match lookahead {
-            true => self.step_pipelined_seconds.value,
-            false => self.step_round_trip_seconds.value,
-        }
-    }
-
-    /// What a prompt group's submission costs the host beyond a launch
-    /// chained behind another: a group's first launch is submitted and
-    /// waited for (`step_round_trip_seconds`), the rest of its chain queue
-    /// back to back behind it (`step_pipelined_seconds`). What each group
-    /// fewer saves a prompt; none where a chained launch costs no less.
-    pub fn group_submission_seconds(&self) -> f64 {
-        (self.step_round_trip_seconds.value - self.step_pipelined_seconds.value).max(0.0)
-    }
-
     /// The device seconds of one call inside a sealed graph.
     pub fn launch(&self) -> f64 {
         self.launch_seconds.value
@@ -601,7 +630,9 @@ impl ExecutorCosts {
     pub fn composition(&self) -> Result<MeasuredCost, AssessmentError> {
         let depth = u32::try_from(HISTORY_DEPTHS[0])
             .map_err(|_| AssessmentError::Demand("the chain's depth exceeds u32".into()))?;
-        let priced = self.chain.layers as f64 * super::estimate::calls_seconds(&self.chain.calls, self, depth)?;
+        let formats = self.chain.calls.iter().flat_map(Work::formats).collect::<Vec<_>>();
+        let layouts = self.chain.calls.iter().filter_map(Work::layout).collect::<Vec<_>>();
+        let priced = self.chain.layers as f64 * pricing::calls_seconds(&self.chain.calls, &self.rates(&formats, &layouts), depth)?;
         let timing = self.chain.timing;
         Ok(MeasuredCost {
             value: timing.median / priced,
@@ -652,7 +683,7 @@ impl ExecutorCosts {
     /// Whether every route of `storage`'s placement has its activation
     /// dtype's rate read, so its weight rates are measured along it, not
     /// priced from device storage's probe.
-    pub fn reads_along(&self, storage: OperandStorage) -> bool {
+    pub fn reads_along(&self, storage: Storage) -> bool {
         let placement = self.placements.of(storage);
         std::iter::once(&placement.first).chain(&placement.rest).all(|&route| {
             route == self.first.route
@@ -660,10 +691,20 @@ impl ExecutorCosts {
         })
     }
 
+    /// Why a route of `storage`'s placement has no activation rate read
+    /// ([`Self::reads_along`]) though the walk reached it: none while its
+    /// point is merely unrecorded, which a job measures.
+    pub fn unobtainable_along(&self, storage: Storage) -> Option<&Unobtainable> {
+        let placement = self.placements.of(storage);
+        std::iter::once(&placement.first).chain(&placement.rest).find_map(|&route| {
+            self.unobtainable.iter().find(|unread| unread.figure == Derived::ActivationRate(route))
+        })
+    }
+
     /// The bytes per second of `format` in `storage`: the slowest rate of
     /// its placement's paths, since a load's bytes may lie along any of
     /// them.
-    pub fn weight_rate(&self, storage: OperandStorage, format: Element) -> f64 {
+    pub fn weight_rate(&self, storage: Storage, format: Element) -> f64 {
         let placement = self.placements.of(storage);
         placement.rest.iter().fold(
             self.route_rate(placement.first, format),
@@ -673,19 +714,24 @@ impl ExecutorCosts {
 
     /// The matrix throughput of weights resident as `format`: its measured
     /// throughput; until a job measures it, its pilot's arithmetic rate at
-    /// one row along device storage's first route, as a CPU's rows take
-    /// about one row's time each (a 12-core M6's CPU ran 8 rows in 7 to 9.4
-    /// times one row's time, 2026-10-22), and a GPU, whose rows share its
-    /// weights' bytes, reads every throughput in its first job. Where its
-    /// pilot could not be read, the activation dtype's, which its arithmetic
-    /// runs in once its weights are decoded (an M4 Max's Metal, 2026-10-21:
-    /// every format within 2.5% of bf16); the activation dtype's own, until
-    /// read, at the probe's one-row rate, by the same bound.
+    /// one row along device storage's first route scaled by the activation
+    /// dtype's measured matrix-to-one-row ratio (`activation / bf16_one_row`),
+    /// capped at `activation`. On a CPU, `activation / bf16_one_row ≈ 1` (8
+    /// rows take about 8 one-row times), preserving one-row CPU scaling; on a
+    /// GPU, where one-row calls are memory-bandwidth-bound and multi-row
+    /// matrix calls reach 30×–100× higher tensor-core throughput, scaling by
+    /// the activation ratio prevents a 30×–100× underestimate when a format's
+    /// 1-row pilot is measured before its matrix throughput, while capping at
+    /// `activation` prevents narrower decoded formats from exceeding bf16
+    /// arithmetic. Where its pilot could not be read, `activation` itself
+    /// (falling back to the probe's one-row rate before `activation_matrix` is
+    /// read).
     pub fn matrix_flops(&self, format: Element) -> f64 {
-        let activation = self.activation_matrix.as_ref().map_or_else(
-            || one_row_flops(Element::bf16(), &self.first.activation),
-            |matrix| matrix.flops.value,
-        );
+        let bf16_one_row = one_row_flops(Element::bf16(), &self.first.activation);
+        let activation = self
+            .activation_matrix
+            .as_ref()
+            .map_or(bf16_one_row, |matrix| matrix.flops.value);
         if format == Element::bf16() {
             return activation;
         }
@@ -693,7 +739,10 @@ impl ExecutorCosts {
             return matrix.flops.value;
         }
         match self.first.formats.iter().find(|(read, _)| *read == format) {
-            Some((_, rates)) => one_row_flops(format, &rates.pilot),
+            Some((_, rates)) => {
+                let scale = activation / bf16_one_row;
+                (one_row_flops(format, &rates.pilot) * scale).min(activation)
+            }
             None => activation,
         }
     }
@@ -737,9 +786,11 @@ impl ExecutorCosts {
             .filter(|history| history.rungs.len() < HISTORY_DEPTHS.len())
             .map(|history| Derived::History(history.layout));
         let unread = self.activation_matrix.is_none().then_some(Derived::ActivationMatrix);
+        let decode_line = self.decode_line.is_none().then_some(Derived::DecodeLine);
         activations
             .chain(rates)
             .chain(unread)
+            .chain(decode_line)
             .chain(histories)
             .chain(matrices)
             .collect()
@@ -758,43 +809,258 @@ impl ExecutorCosts {
         }
     }
 
-    /// A call's cost over `tokens` of `layout`'s history in device storage:
-    /// its ladder's line there ([`HistoryCosts::line`]), measured along
-    /// device storage's first route, its seconds per byte scaled up by the
-    /// slowest route of the placement against that one (in the activation
-    /// dtype the history holds), since the kernel reads no faster than the
-    /// path its history lies along (spec §2.14).
-    pub fn history_line(
-        &self,
-        layout: KvCodec,
-        tokens: f64,
-    ) -> Result<HistoryLine, AssessmentError> {
-        let measured_along = self.placements.device.first;
-        let activation = Element::bf16();
-        let along = self.route_rate(measured_along, activation);
-        let slowdown = self.weight_rate(OperandStorage::Device, activation) / along;
-        let line = self.history(layout)?.line(tokens, along);
-        Ok(HistoryLine {
-            seconds_per_byte: line.seconds_per_byte / slowdown,
-            ..line
-        })
+    /// `layout`'s history figure ([`HistoryFigure`]): its ladder's line
+    /// ([`HistoryCosts::ladder`]), measured along device storage's first
+    /// route, its seconds per byte scaled up by the slowest route of the
+    /// placement against that one (in the activation dtype the history
+    /// holds), since the kernel reads no faster than the path its history
+    /// lies along (spec §2.14); or why no native attention entry reads it.
+    fn history_figure(&self, layout: Layout) -> Result<HistoryFigure, PriceError> {
+        let codec = HISTORY_CODECS
+            .into_iter()
+            .find(|codec| codec.identity() == layout.0)
+            .unwrap_or_else(|| panic!("invariant violated: no history codec is {layout:?}"));
+        let history = self.history(codec).map_err(|error| match error {
+            AssessmentError::Demand(reason) => PriceError::History(reason),
+            other => PriceError::History(other.to_string()),
+        })?;
+        let along = self.route_rate(self.placements.device.first, Element::bf16());
+        Ok(HistoryFigure { ladder: history.ladder(), along, slowdown: self.weight_rate(Storage::Device, Element::bf16()) / along })
+    }
+
+    /// The rates of `formats` and `layouts` beside the activation dtype's
+    /// (bf16), each format's in every storage ([`Self::weight_rate`],
+    /// [`Self::matrix_flops`]) and each layout's history figure: the plain
+    /// figures a census of them is priced at.
+    pub fn rates(&self, formats: &[Format], layouts: &[Layout]) -> Rates {
+        let activation = format_of(Element::bf16());
+        let mut read = vec![activation];
+        for &format in formats {
+            if !read.contains(&format) {
+                read.push(format);
+            }
+        }
+        let mut history = Vec::<(Layout, Result<HistoryFigure, PriceError>)>::new();
+        for &layout in layouts {
+            if history.iter().all(|(priced, _)| *priced != layout) {
+                history.push((layout, self.history_figure(layout)));
+            }
+        }
+        Rates {
+            activation,
+            weights: Storage::ALL.iter().flat_map(|&storage| read.iter().map(move |&format| (storage, format, self.weight_rate(storage, element_of(format))))).collect(),
+            flops: read.iter().map(|&format| (format, self.matrix_flops(element_of(format)))).collect(),
+            history,
+            launch: self.launch(),
+            decode: self.decode_line,
+        }
+    }
+
+    /// The figures the launches of `censuses` are priced at: the rates of
+    /// their formats and layouts ([`Self::rates`]), the composition ratio
+    /// ([`Self::composition`]) and the step costs.
+    pub fn figures(&self, censuses: &[&Census]) -> Figures {
+        let formats = censuses.iter().flat_map(|census| census.formats()).collect::<Vec<_>>();
+        let layouts = censuses.iter().flat_map(|census| census.layouts()).collect::<Vec<_>>();
+        Figures {
+            rates: self.rates(&formats, &layouts),
+            composition: self.composition().map(|composition| composition.value).map_err(|error| match error {
+                AssessmentError::Demand(reason) => PriceError::Composition(reason),
+                other => PriceError::Composition(other.to_string()),
+            }),
+            step_pipelined: self.step_pipelined_seconds.value,
+            step_round_trip: self.step_round_trip_seconds.value,
+        }
+    }
+
+    /// Whether the costs read host storage's routes, the link line's
+    /// ([`Self::reads_along`], [`Self::unobtainable_along`]).
+    pub fn host_reads(&self) -> magnitude_cost_model::HostReads {
+        match (self.reads_along(Storage::Host), self.unobtainable_along(Storage::Host)) {
+            (true, _) => magnitude_cost_model::HostReads::Read,
+            (false, Some(unread)) => magnitude_cost_model::HostReads::Unobtainable(unread.to_string()),
+            (false, None) => magnitude_cost_model::HostReads::Unread,
+        }
     }
 }
 
+/// Every history codec a load can store.
+const HISTORY_CODECS: [KvCodec; 3] = [KvCodec::Dense, KvCodec::AffineK8V4, KvCodec::RotatedK4V4];
+
 /// Why executor costs could not be measured or derived.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExecutorCostsError(pub String);
+pub struct ExecutorCostsError {
+    pub message: String,
+    /// Structured memory-capacity refusal `(required, available)` preserved from
+    /// `seismic::TensorError`, `seismic::CallError`, `seismic::WorkflowError`,
+    /// or `seismic::ExecutionError`, when the failure came from an allocation
+    /// refusal rather than a permanent hardware or kernel incompatibility.
+    pub capacity_refusal: Option<(u64, u64)>,
+    /// Whether this failure came from a terminal logical-device loss
+    /// (`seismic::ExecutionError::DeviceLost`), meaning the logical device is
+    /// dead and no further measurement points in this job may be attempted.
+    pub device_lost: bool,
+}
+
+impl ExecutorCostsError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal: None,
+            device_lost: false,
+        }
+    }
+
+    pub fn with_capacity_refusal(
+        message: impl Into<String>,
+        capacity_refusal: Option<(u64, u64)>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal,
+            device_lost: false,
+        }
+    }
+
+    pub fn with_device_lost(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal: None,
+            device_lost: true,
+        }
+    }
+
+    pub fn with_failure_metadata(
+        message: impl Into<String>,
+        capacity_refusal: Option<(u64, u64)>,
+        device_lost: bool,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            capacity_refusal,
+            device_lost,
+        }
+    }
+
+    pub fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal
+    }
+
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost
+    }
+}
 
 impl fmt::Display for ExecutorCostsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for ExecutorCostsError {}
 
-pub(super) fn failed(what: &str) -> impl Fn(&dyn fmt::Display) -> ExecutorCostsError + '_ {
-    move |error| ExecutorCostsError(format!("{what}: {error}"))
+/// Cause wrapped into an [`ExecutorCostsError`] by [`failed`] or [`told`],
+/// preserving structured [`seismic::ExecutionError::capacity_refusal`] and
+/// [`seismic::ExecutionError::is_device_lost`] across point construction and
+/// timing boundaries instead of erasing to `String`.
+pub(super) trait FailureCause: fmt::Display {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    fn is_device_lost(&self) -> bool {
+        false
+    }
+}
+
+impl FailureCause for seismic::TensorError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for CallError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for seismic::ExecutionError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for seismic::WorkflowError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for ExecutorCostsError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        self.capacity_refusal()
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.is_device_lost()
+    }
+}
+
+impl FailureCause for seismic::PreparationError {}
+impl FailureCause for seismic::measure::StoreError {}
+impl FailureCause for seismic::CheckedBundleError {}
+impl FailureCause for seismic::LoadError {}
+impl FailureCause for seismic::TransferError {
+    fn capacity_refusal(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Execution(error) => error.capacity_refusal(),
+            _ => None,
+        }
+    }
+
+    fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            _ => false,
+        }
+    }
+}
+impl FailureCause for seismic_io::Error {}
+impl FailureCause for magnitude_artifacts::Error {}
+impl FailureCause for magnitude_state::LayoutError {}
+impl FailureCause for magnitude_batching::PackError {}
+impl FailureCause for magnitude_cost_model::LineError {}
+impl FailureCause for crate::programs::graph::GraphError {}
+impl FailureCause for std::num::TryFromIntError {}
+impl FailureCause for std::io::Error {}
+impl FailureCause for String {}
+impl FailureCause for &str {}
+
+pub(super) fn failed(what: &str) -> impl Fn(&dyn FailureCause) -> ExecutorCostsError + '_ {
+    move |error| {
+        ExecutorCostsError::with_failure_metadata(
+            format!("{what}: {error}"),
+            error.capacity_refusal(),
+            error.is_device_lost(),
+        )
+    }
 }
 
 /// What the stored records give of an executor's costs.
@@ -816,6 +1082,16 @@ pub enum StoredCosts {
 }
 
 impl StoredCosts {
+    /// [`Self::outstanding`] of a retrace's verdict: an error is a terminal
+    /// one (a required figure recorded unobtainable, which plans as
+    /// unavailable), so a job has nothing to measure of it.
+    pub fn outstanding_of(stored: &Result<Self, ExecutorCostsError>) -> Option<CostWalk> {
+        match stored {
+            Ok(stored) => stored.outstanding(),
+            Err(_) => None,
+        }
+    }
+
     /// The first part of the walk with a point no record holds, which the
     /// job has points of left to measure, and every part after it: the
     /// required figures while one is unread, else the whole while a later
@@ -825,6 +1101,18 @@ impl StoredCosts {
             Self::Missing(_) => Some(CostWalk::Required),
             Self::Complete { pending: true, .. } => Some(CostWalk::Whole),
             Self::Complete { pending: false, .. } => None,
+        }
+    }
+
+    /// The executor's costs in their [`Priced`] state, owning the mapping from
+    /// missing required costs to [`PointRequest::Costs`].
+    pub fn priced(stored: Result<Self, ExecutorCostsError>) -> super::Priced<ExecutorCosts> {
+        match stored {
+            Ok(Self::Complete { costs, .. }) => super::Priced::Measured(costs),
+            Ok(Self::Missing(_)) => {
+                super::Priced::Pending(super::PendingPrices::standing(super::PointRequest::Costs(CostWalk::Required)))
+            }
+            Err(error) => super::Priced::Unavailable(error.to_string()),
         }
     }
 }
@@ -841,11 +1129,11 @@ pub struct Measurement {
     pub failures: Vec<ExecutorCostsError>,
     /// What the job's points were made in and from, which its caller
     /// releases once it has reported the job: every record is stored by
-    /// then. Dropping it waits for the compiles the formation began before
-    /// the deadline and tears the device down (0.44-0.50 s past a GB10's
-    /// CUDA job, 2026-11-07), so a job's own process ends without dropping
-    /// it, as by a kill, unless what its compiles formed is kept in the
-    /// platform's cache ([`Held::platform_cached`]).
+    /// then. Dropping it waits for the compiles the formation began and
+    /// tears the device down (0.44-0.50 s past a GB10's CUDA job,
+    /// 2026-11-07), so a job's own process ends without dropping
+    /// it, as by a kill, once the programs it compiled are stored (the
+    /// process's one store settled, `seismic::ProgramStore::settle`).
     pub held: Held,
 }
 
@@ -853,17 +1141,6 @@ pub struct Measurement {
 pub struct Held {
     _backings: Backings,
     _programs: Option<Formed>,
-    platform_cached: bool,
-}
-
-impl Held {
-    /// Whether the job's device keeps what its compiles formed in the
-    /// platform's own cache (`seismic::Device::platform_cached`), which only
-    /// the process's normal exit leaves written: its process drops this,
-    /// so the compiles begun before the deadline end, then exits normally.
-    pub fn platform_cached(&self) -> bool {
-        self.platform_cached
-    }
 }
 
 /// A job's programs and the thread forming them, which ends with the job
@@ -877,6 +1154,7 @@ struct Formed {
 
 impl Drop for Formed {
     fn drop(&mut self) {
+        self.programs.formation.close();
         if let Some(thread) = self.thread.take() {
             // The thread catches its jobs' panics, so it ends by returning.
             thread.join().expect("the formation thread ends by returning");
@@ -904,17 +1182,20 @@ enum Stop<M> {
     /// times come from records alone, and never where every point is timed
     /// (`M` is uninhabited).
     Missing(M),
-    /// A point cannot be timed: it failed, or is recorded unobtainable (a
-    /// standing figure the job's time could not hold, [`unreached`]). The
+    /// A point cannot be timed: it failed, or is recorded unobtainable. The
     /// job's visited points report it.
     Point(ExecutorCostsError),
     /// The step failed outside any point's timing: a kernel's identity, a
     /// layout's planes, a placement, a record store that cannot be read.
     Failed(ExecutorCostsError),
-    /// The job's time ended before a required figure's point read a sample:
-    /// it is not recorded, and the next job measures it
-    /// ([`Measured::kept`]). Never where times come from records alone.
+    /// The job's time ended before the point was begun: it is not
+    /// recorded, and the next job measures it ([`Measured::ends`]). Never
+    /// where times come from records alone.
     Expired,
+    /// The logical device was lost (`ExecutionError::DeviceLost`) while
+    /// building or timing a point: the walk aborts immediately without
+    /// attempting any further points on the dead device.
+    DeviceLost(ExecutorCostsError),
 }
 
 impl<M> From<ExecutorCostsError> for Stop<M> {
@@ -978,6 +1259,7 @@ impl<E: Entry> Clone for Formation<E> {
 pub(super) struct Program<E: Entry> {
     formation: Formation<E>,
     backend: seismic::BackendName,
+    tensor_ops: bool,
     identity: std::sync::OnceLock<Result<KernelIdentity, ExecutorCostsError>>,
 }
 
@@ -986,23 +1268,26 @@ impl<E: Entry> Clone for Program<E> {
         Self {
             formation: self.formation.clone(),
             backend: self.backend,
+            tensor_ops: self.tensor_ops,
             identity: self.identity.clone(),
         }
     }
 }
 
 impl<E: Entry> Program<E> {
-    fn of(formation: Formation<E>, backend: seismic::BackendName) -> Self {
-        Self { formation, backend, identity: std::sync::OnceLock::new() }
+    fn of(formation: Formation<E>, backend: seismic::BackendName, tensor_ops: bool) -> Self {
+        Self { formation, backend, tensor_ops, identity: std::sync::OnceLock::new() }
     }
 
     /// Its source identity on the set's backend ([`Formation::identity`]).
     fn identity(&self) -> Result<KernelIdentity, ExecutorCostsError> {
-        self.identity.get_or_init(|| self.formation.identity(self.backend)).clone()
+        self.identity
+            .get_or_init(|| self.formation.identity(self.backend, self.tensor_ops))
+            .clone()
     }
 
     /// Formed on `device` ([`Formation::form`]).
-    fn form(&self, device: &Device, rows: Option<u64>) -> Result<NativeKernel<E>, ExecutorCostsError> {
+    fn form(&self, device: &Device, rows: Option<(u64, u64)>) -> Result<NativeKernel<E>, ExecutorCostsError> {
         self.formation.form(device, rows)
     }
 }
@@ -1045,7 +1330,7 @@ impl<E: Entry> Formation<E> {
         let implementation = seismic::generated::native_implementation_for_backend::<E>(backend)
             .map_err(|error| failed(E::NAME)(&error))?
             .ok_or_else(|| {
-                ExecutorCostsError(format!(
+                ExecutorCostsError::new(format!(
                     "`{}` has no {} implementation",
                     E::NAME,
                     backend.as_str()
@@ -1059,52 +1344,78 @@ impl<E: Entry> Formation<E> {
                 .find(|(candidate, _)| candidate == name)
                 .map(|(_, value)| *value)
                 .ok_or_else(|| {
-                    ExecutorCostsError(format!("`{}` declares `{name}` static, not given", E::NAME))
+                    ExecutorCostsError::new(format!("`{}` declares `{name}` static, not given", E::NAME))
                 })?;
             statics = statics.with_static(name.clone(), value);
         }
         Ok(statics)
     }
 
-    /// Its source identity on `backend`, formable without a device.
+    /// Its source identity on `backend`, formable without opening a device.
     pub(super) fn identity(
         &self,
         backend: seismic::BackendName,
+        tensor_ops: bool,
     ) -> Result<KernelIdentity, ExecutorCostsError> {
-        KernelIdentity::of(backend, &self.entry, &self.statics(backend)?)
+        KernelIdentity::of(backend, tensor_ops, &self.entry, &self.statics(backend)?)
             .map_err(|error| failed(E::NAME)(&error))
     }
 
     /// Formed on `device` at its default specialization, its calls held to
-    /// `rows` selected rows where given.
+    /// `low..=high` selected rows where given.
     pub(super) fn form(
         &self,
         device: &Device,
-        rows: Option<u64>,
+        rows: Option<(u64, u64)>,
     ) -> Result<NativeKernel<E>, ExecutorCostsError> {
+        let specialization = self.default(device)?;
+        let specialization = match rows {
+            Some((low, high)) => specialization.with_range(SELECTED_ROWS, low, high),
+            None => specialization,
+        };
+        self.prepare(device, &specialization)
+    }
+
+    /// Formed on `device` at its default specialization with its parameter
+    /// `name` at `value`; a configuration the device does not admit is
+    /// refused as its declaration refuses it.
+    #[cfg(feature = "machine-line")]
+    pub(super) fn form_at(
+        &self,
+        device: &Device,
+        (name, value): (&str, u64),
+    ) -> Result<NativeKernel<E>, ExecutorCostsError> {
+        self.prepare(device, &self.default(device)?.with_param(name, value))
+    }
+
+    /// Its default specialization on `device`.
+    fn default(&self, device: &Device) -> Result<NativeSpecialization, ExecutorCostsError> {
         let statics = self.statics(device.backend())?;
-        let specialization = self
-            .entry
+        self.entry
             .default_specialization(device, &statics)
             .map_err(|error| failed(E::NAME)(&error))?
             .ok_or_else(|| {
-                ExecutorCostsError(format!("`{}` admits nothing at {statics:?}", E::NAME))
-            })?;
-        let specialization = match rows {
-            Some(rows) => specialization.with_range(SELECTED_ROWS, rows, rows),
-            None => specialization,
-        };
+                ExecutorCostsError::new(format!("`{}` admits nothing at {statics:?}", E::NAME))
+            })
+    }
+
+    fn prepare(
+        &self,
+        device: &Device,
+        specialization: &NativeSpecialization,
+    ) -> Result<NativeKernel<E>, ExecutorCostsError> {
         self.entry
-            .prepare(device, &specialization)
+            .prepare(device, specialization)
             .map_err(|error| failed(E::NAME)(&error))
     }
 }
 
-/// Every kernel the walk times, as forms of them: one `dense_expand`
-/// program per measured format, the chain's `dense_output`, the decode
-/// attention over each layout and `conditioning_overlay`.
+/// The cost walk's own programs: one `dense_expand` per measured format, the
+/// chain's `dense_output`, the decode attention over each layout and
+/// `conditioning_overlay`. Held in [`ProgramSet::walk`] only when the job
+/// includes a cost walk.
 #[derive(Clone)]
-struct ProgramSet {
+struct WalkPrograms {
     sizes: Sizes,
     /// Each measured format with its F and program.
     expands: Vec<(Element, u64, Program<dense_expand::Entry>)>,
@@ -1117,21 +1428,16 @@ struct ProgramSet {
     copy: Program<conditioning_overlay::Entry>,
 }
 
-impl ProgramSet {
-    /// The native programs the set prepares: one per measured format's
-    /// expand, and one per formation beside them, each named here so a
-    /// formation added to the set is counted.
+impl WalkPrograms {
     fn kernels(&self) -> u64 {
         let Self { sizes: _, expands, chain: _, output, dense, affine, copy } = self;
         let beside = [output as &dyn std::any::Any, dense, affine, copy].len() as u64;
         expands.len() as u64 + beside
     }
 
-    /// The programs of `formats` ([`measured_formats`]) at `sizes` on an
-    /// executor of `backend` whose largest allocation is `largest`, the
-    /// chain in `chain`.
     fn new(
         backend: seismic::BackendName,
+        tensor_ops: bool,
         sizes: Sizes,
         formats: &[Element],
         chain: Element,
@@ -1141,21 +1447,20 @@ impl ProgramSet {
             .iter()
             .map(|&format| {
                 let features = features(sizes, format, largest)?;
-                Ok((format, features, Program::of(expand(format, features), backend)))
+                Ok((format, features, Program::of(expand(format, features), backend, tensor_ops)))
             })
             .collect::<Result<Vec<_>, ExecutorCostsError>>()?;
         Ok(Self {
             sizes,
-            output: Program::of(output(chain, features(sizes, chain, largest)?), backend),
+            output: Program::of(output(chain, features(sizes, chain, largest)?), backend, tensor_ops),
             expands,
             chain,
-            dense: Program::of(attend::<attention_decode::Entry>(KvCodec::Dense)?, backend),
-            affine: Program::of(attend::<attention_decode_k8v4::Entry>(KvCodec::AffineK8V4)?, backend),
-            copy: Program::of(copy(), backend),
+            dense: Program::of(attend::<attention_decode::Entry>(KvCodec::Dense)?, backend, tensor_ops),
+            affine: Program::of(attend::<attention_decode_k8v4::Entry>(KvCodec::AffineK8V4)?, backend, tensor_ops),
+            copy: Program::of(copy(), backend, tensor_ops),
         })
     }
 
-    /// `format`'s F and program.
     fn expand(&self, format: Element) -> (u64, &Program<dense_expand::Entry>) {
         let (_, features, formation) = self
             .expands
@@ -1164,6 +1469,92 @@ impl ProgramSet {
             .expect("every measured format has a program");
         (*features, formation)
     }
+}
+
+/// Every kernel a measurement job forms: the cost walk's programs (present
+/// only when the job includes a cost walk) and every convert launch the job's
+/// requests will measure.
+#[derive(Clone)]
+pub(super) struct ProgramSet {
+    walk: Option<WalkPrograms>,
+    /// Every convert launch the job's requests will measure, in request order.
+    converts: Vec<(ConvertForm, Program<routed_land::Entry>)>,
+}
+
+impl ProgramSet {
+    /// The native programs the set prepares: the walk's (when present) plus
+    /// every queued convert launch.
+    fn kernels(&self) -> u64 {
+        self.walk.as_ref().map_or(0, WalkPrograms::kernels) + self.converts.len() as u64
+    }
+
+    /// A set holding only `converts` (for a job with no cost walk).
+    pub(super) fn converts(executor: &Executor, converts: &[ConvertForm]) -> Self {
+        let backend = executor.backend();
+        let tensor_ops = executor.forms_tensor_operations();
+        let converts = converts
+            .iter()
+            .map(|&form| (form, Program::of(form.land(), backend, tensor_ops)))
+            .collect();
+        Self { walk: None, converts }
+    }
+
+    /// A set holding the cost walk's programs for `executor` plus `converts`.
+    pub(super) fn with_walk(
+        executor: &Executor,
+        converts: &[ConvertForm],
+    ) -> Result<Self, ExecutorCostsError> {
+        let backend = executor.backend();
+        let tensor_ops = executor.forms_tensor_operations();
+        let largest = executor.limits().max_allocation.bytes();
+        let chain = chain_element(backend).ok_or_else(|| {
+            ExecutorCostsError::new(format!(
+                "{CHAIN_FORMAT:?} has no resident form on {}",
+                backend.as_str()
+            ))
+        })?;
+        Self::new(
+            backend,
+            tensor_ops,
+            Sizes::of(executor),
+            &measured_formats(backend),
+            chain,
+            largest,
+            converts,
+        )
+    }
+
+    /// The programs of `formats` ([`measured_formats`]) at `sizes` on an
+    /// executor of `backend` whose largest allocation is `largest`, the
+    /// chain in `chain`, plus every convert form `converts` the job measures.
+    fn new(
+        backend: seismic::BackendName,
+        tensor_ops: bool,
+        sizes: Sizes,
+        formats: &[Element],
+        chain: Element,
+        largest: u64,
+        converts: &[ConvertForm],
+    ) -> Result<Self, ExecutorCostsError> {
+        let walk = WalkPrograms::new(backend, tensor_ops, sizes, formats, chain, largest)?;
+        let converts = converts
+            .iter()
+            .map(|&form| (form, Program::of(form.land(), backend, tensor_ops)))
+            .collect();
+        Ok(Self { walk: Some(walk), converts })
+    }
+
+    /// The walk's programs, for callers inside a cost walk.
+    fn walk(&self) -> &WalkPrograms {
+        self.walk
+            .as_ref()
+            .expect("a cost walk's ProgramSet holds its walk programs")
+    }
+
+    /// `format`'s F and program.
+    fn expand(&self, format: Element) -> (u64, &Program<dense_expand::Entry>) {
+        self.walk().expand(format)
+    }
 
     /// Every program formed on `device` on the host's threads
     /// (`seismic::Workers`, which tuning forms its programs on), each kernel
@@ -1171,10 +1562,13 @@ impl ProgramSet {
     /// own, the walk's early reads first, while the walk goes on:
     /// a point waits only for its own kernels, and a compile is host work
     /// while most points are timed on the device; a point that touches the
-    /// host holds the formation between programs ([`Programs::quiet`]), no
-    /// point waiting past `deadline`, nor any program beginning to form
-    /// past it: no point could read it.
-    fn form(&self, device: &Device, deadline: std::time::Instant) -> Formed {
+    /// host holds the formation between programs ([`Programs::quiet`]). A
+    /// point begun waits for its kernels however long they take to form,
+    /// none of it its samples' time, and each is kept in the program store
+    /// as it forms, for every later job and load: forming is never cut by
+    /// the job's time. No program begins once the walks are done
+    /// ([`Compiles::close`]), as no point could read it.
+    fn form(&self, device: &Device) -> Formed {
         let host = matches!(
             device
                 .topology()
@@ -1183,72 +1577,106 @@ impl ProgramSet {
             Some(seismic::PhysicalIdentity::Host { .. })
         );
         let programs = Programs {
-            deadline,
             host,
-            expands: self
-                .expands
+            walk: self.walk.as_ref().map(|walk| FormedWalkPrograms {
+                expands: walk
+                    .expands
+                    .iter()
+                    .map(|(format, _, _)| (*format, Pending::new(), Pending::new()))
+                    .collect(),
+                decode_line: Pending::new(),
+                output: Pending::new(),
+                dense: Pending::new(),
+                affine: Pending::new(),
+                copy: Pending::new(),
+            }),
+            converts: self
+                .converts
                 .iter()
-                .map(|(format, _, _)| (*format, Pending::new(), Pending::new()))
+                .map(|(form, _)| (*form, Pending::new()))
                 .collect(),
-            output: Pending::new(),
-            dense: Pending::new(),
-            affine: Pending::new(),
-            copy: Pending::new(),
             formation: Arc::default(),
         };
         let (set, device, forming) = (self.clone(), device.clone(), programs.clone());
-        let thread = std::thread::Builder::new()
-            .name("measurement-formation".into())
-            .spawn(move || {
+        // The formation works for the measurement, which waits for its
+        // programs: a panic forming one ends as one on the measuring thread
+        // would, and reaches every wait for a program with its cause.
+        let measuring = seismic::threads::Submitter::here();
+        let thread = seismic::threads::spawn("measurement-formation", move || {
+            let jobs = if let Some(walk) = &set.walk {
                 let index = |format: Element| {
-                    set.expands
+                    walk.expands
                         .iter()
                         .position(|(measured, _, _)| *measured == format)
                         .expect("every measured format has a program")
                 };
-                let (activation, chain) = (index(Element::bf16()), index(set.chain));
-                let others = (0..set.expands.len()).filter(|&other| other != activation);
+                let (activation, chain) = (index(Element::bf16()), index(walk.chain));
+                let others = (0..walk.expands.len()).filter(|&other| other != activation);
                 let decodes = others
                     .clone()
                     .filter(|&other| other != chain)
                     .map(|other| Job::Expand(other, Rows::Decode));
                 let matrices = others.map(|other| Job::Expand(other, Rows::Matrix));
                 // The probe's program comes first, so the probe waits on no
-                // other compile however few the host's threads; then the
-                // programs of the plan's early points ([`plan`]), so those
-                // wait on no other format's. The attention programs are one
-                // long compile each (the affine one's 1.2 s alone on an RTX
-                // 3090's Vulkan, against 0.7 s for a decode projection):
+                // other compile however few the host's threads; then every
+                // convert form the job will measure (compiling off the
+                // measuring thread while the required walk and storage probe
+                // run) and the programs of the plan's early points ([`plan`]),
+                // so those wait on no other format's. The attention programs
+                // are one long compile each (the affine one's 1.2 s alone on
+                // an RTX 3090's Vulkan, against 0.7 s for a decode projection):
                 // they start next, beside the short ones the weight rates
                 // read, so each has formed by its history's points.
-                let mut jobs = vec![
-                    Job::Expand(activation, Rows::Decode),
+                let mut jobs = vec![Job::Expand(activation, Rows::Decode)];
+                jobs.extend((0..set.converts.len()).map(Job::Convert));
+                jobs.extend([
                     Job::Affine,
                     Job::Dense,
                     Job::Expand(chain, Rows::Decode),
                     Job::Copy,
                     Job::Output,
                     Job::Expand(activation, Rows::Matrix),
-                ];
+                    Job::DecodeLine,
+                ]);
                 // The chain's format is a backend's resident form of Q4_K,
                 // which may be the activation dtype's.
                 jobs.dedup();
                 jobs.extend(decodes.chain(matrices));
-                let formed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    seismic::Workers::of_the_host().each(&jobs, |job| match *job {
-                        _ if !forming.formation.begin(deadline) => {}
-                        job => {
-                            forming.form(&set, &device, job);
-                            forming.formation.end();
+                jobs
+            } else {
+                (0..set.converts.len()).map(Job::Convert).collect()
+            };
+            let formed = measuring.run(|| {
+                if let Some((first, rest)) = jobs.split_first() {
+                    if set.walk.is_some() {
+                        // Form the probe's kernel first, completely uncontended and outside
+                        // `Compiles::begin()`, so `walk.probe` can hold background formation
+                        // while its own kernel compiles and establishes the sustained clock
+                        // without starving behind ~35-40 unrelated compiles.
+                        if !forming.formation.is_closed() {
+                            forming.form(&set, &device, *first);
                         }
-                    })
-                }));
-                match formed {
-                    Ok(_) => {}
-                    Err(_) => forming.abandon(),
+                        seismic::Workers::of_the_host().each(rest, |job| {
+                            let Some(_compiling) = forming.formation.begin() else {
+                                return;
+                            };
+                            forming.form(&set, &device, *job);
+                        });
+                    } else {
+                        seismic::Workers::of_the_host().each(&jobs, |job| {
+                            let Some(_compiling) = forming.formation.begin() else {
+                                return;
+                            };
+                            forming.form(&set, &device, *job);
+                        });
+                    }
                 }
-            })
-            .expect("the host starts the formation thread");
+            });
+            if let Err(panic) = formed {
+                forming.abandon(&panic);
+            }
+        })
+        .expect("the host starts the formation thread");
         Formed { programs, thread: Some(thread) }
     }
 }
@@ -1258,19 +1686,30 @@ impl Programs {
     fn form(&self, set: &ProgramSet, device: &Device, job: Job) {
         match job {
             Job::Expand(index, rows) => {
-                let (_, decode, matrix) = &self.expands[index];
-                let formed = set.expands[index]
-                    .2
-                    .form(device, Some(rows.count(set.sizes)));
+                let (walk, formed_walk) = (set.walk(), self.walk());
+                let (_, decode, matrix) = &formed_walk.expands[index];
+                let count = rows.count(walk.sizes);
+                let formed = walk.expands[index].2.form(device, Some((count, count)));
                 match rows {
                     Rows::Decode => decode.set(formed),
                     Rows::Matrix => matrix.set(formed),
                 }
             }
-            Job::Copy => self.copy.set(set.copy.form(device, None)),
-            Job::Dense => self.dense.set(set.dense.form(device, None)),
-            Job::Affine => self.affine.set(set.affine.form(device, None)),
-            Job::Output => self.output.set(set.output.form(device, Some(1))),
+            Job::DecodeLine => {
+                let [low, high] = DECODE_LINE_ROWS;
+                self.walk()
+                    .decode_line
+                    .set(set.walk().output.form(device, Some((low, high))));
+            }
+            Job::Copy => self.walk().copy.set(set.walk().copy.form(device, None)),
+            Job::Dense => self.walk().dense.set(set.walk().dense.form(device, None)),
+            Job::Affine => self.walk().affine.set(set.walk().affine.form(device, None)),
+            Job::Output => self.walk().output.set(set.walk().output.form(device, Some((1, 1)))),
+            Job::Convert(index) => {
+                self.converts[index]
+                    .1
+                    .set(set.converts[index].1.form(device, None));
+            }
         }
     }
 }
@@ -1279,10 +1718,12 @@ impl Programs {
 #[derive(Clone, Copy, PartialEq)]
 enum Job {
     Expand(usize, Rows),
+    DecodeLine,
     Copy,
     Dense,
     Affine,
     Output,
+    Convert(usize),
 }
 
 /// The F of `format`'s program: the executor's ([`Sizes`]), halved while a
@@ -1292,7 +1733,7 @@ fn features(sizes: Sizes, format: Element, largest: u64) -> Result<u64, Executor
     while expand_weight_bytes(format, features)? / 2 > largest {
         features /= 2;
         if features < QUERY_WIDTH {
-            return Err(ExecutorCostsError(format!(
+            return Err(ExecutorCostsError::new(format!(
                 "the largest allocation holds no {} weight of {QUERY_WIDTH} rows",
                 format.name()
             )));
@@ -1301,11 +1742,10 @@ fn features(sizes: Sizes, format: Element, largest: u64) -> Result<u64, Executor
     Ok(features)
 }
 
-/// The walk's kernels as formed on the job's device, each with why it could
-/// not be where it failed: the points of a kernel that failed record its
-/// failure as their own.
+/// The cost walk's kernels as formed on the job's device. Present in
+/// [`Programs::walk`] only when the job includes a cost walk.
 #[derive(Clone)]
-struct Programs {
+struct FormedWalkPrograms {
     /// Each measured format's program for decode, then for the matrix
     /// throughput.
     expands: Vec<(
@@ -1313,17 +1753,26 @@ struct Programs {
         Forming<dense_expand::Entry>,
         Forming<dense_expand::Entry>,
     )>,
+    /// The chain format's `dense_output` formed for the 4-row and 8-row
+    /// decode line points.
+    decode_line: Forming<dense_output::Entry>,
     /// The chain's down projection, for decode.
     output: Forming<dense_output::Entry>,
     dense: Forming<attention_decode::Entry>,
     affine: Forming<attention_decode_k8v4::Entry>,
     copy: Forming<conditioning_overlay::Entry>,
+}
+
+/// The job's kernels as formed on the job's device, each with why it could
+/// not be where it failed: the points of a kernel that failed record its
+/// failure as their own.
+#[derive(Clone)]
+struct Programs {
+    walk: Option<FormedWalkPrograms>,
+    converts: Vec<(ConvertForm, Forming<routed_land::Entry>)>,
     /// The compiles running and the points that touch the host holding the
     /// formation between its programs ([`Self::quiet`]).
     formation: Arc<Compiles>,
-    /// When the job's [`MEASUREMENT_SECONDS`] end: a point waits for its
-    /// kernels no longer.
-    deadline: std::time::Instant,
     /// Whether the executor's device is the host's CPU, whose cores the
     /// compiles run on.
     host: bool,
@@ -1335,8 +1784,8 @@ type Forming<E> = Arc<Pending<Result<NativeKernel<E>, ExecutorCostsError>>>;
 /// A value one thread sets once and others wait for.
 struct Pending<T> {
     value: std::sync::OnceLock<T>,
-    /// The thread setting it panicked first.
-    abandoned: std::sync::atomic::AtomicBool,
+    /// The panic of the thread setting it, which panicked first.
+    abandoned: std::sync::OnceLock<seismic::threads::Panic>,
     lock: std::sync::Mutex<()>,
     ready: std::sync::Condvar,
 }
@@ -1345,7 +1794,7 @@ impl<T> Pending<T> {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             value: std::sync::OnceLock::new(),
-            abandoned: std::sync::atomic::AtomicBool::new(false),
+            abandoned: std::sync::OnceLock::new(),
             lock: std::sync::Mutex::new(()),
             ready: std::sync::Condvar::new(),
         })
@@ -1357,33 +1806,25 @@ impl<T> Pending<T> {
         self.ready.notify_all();
     }
 
-    fn abandon(&self) {
-        self.abandoned
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    fn abandon(&self, panic: &seismic::threads::Panic) {
+        let _ = self.abandoned.set(panic.clone());
         let _held = self.lock.lock().expect("pending lock poisoned");
         self.ready.notify_all();
     }
 
-    /// The value, once set; none where `deadline` passes first. A defect of
-    /// the thread setting it (a panic) is this thread's too.
-    fn wait(&self, deadline: std::time::Instant) -> Option<&T> {
+    /// The value, once set. A defect of the thread setting it (a panic) is
+    /// this thread's too.
+    fn wait(&self) -> &T {
         let mut held = self.lock.lock().expect("pending lock poisoned");
         loop {
             if let Some(value) = self.value.get() {
-                return Some(value);
+                return value;
             }
-            if self.abandoned.load(std::sync::atomic::Ordering::SeqCst) {
-                panic!("the formation thread panicked");
+            if let Some(panic) = self.abandoned.get() {
+                drop(held);
+                panic.resume();
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            held = self
-                .ready
-                .wait_timeout(held, left)
-                .expect("pending lock poisoned")
-                .0;
+            held = self.ready.wait(held).expect("pending lock poisoned");
         }
     }
 }
@@ -1400,8 +1841,10 @@ struct Compiles {
 struct CompilesState {
     compiling: usize,
     held: usize,
-    /// The thread forming panicked.
-    abandoned: bool,
+    /// The job's walks are done: no point reads a program begun from here.
+    closed: bool,
+    /// The panic of the thread forming, which panicked.
+    abandoned: Option<seismic::threads::Panic>,
 }
 
 impl Compiles {
@@ -1409,62 +1852,69 @@ impl Compiles {
         self.state.lock().expect("formation lock poisoned")
     }
 
-    /// Wait on `held` until `done` or `deadline`; whether `done` before
-    /// `deadline`.
-    fn wait_until<'s>(
-        &self,
-        mut held: std::sync::MutexGuard<'s, CompilesState>,
-        deadline: std::time::Instant,
-        done: impl Fn(&CompilesState) -> bool,
-    ) -> (std::sync::MutexGuard<'s, CompilesState>, bool) {
+    /// A program begins to form once nothing holds the formation; `None`
+    /// once the job's walks are done ([`Self::close`]): no point could read
+    /// it. The returned guard releases the compile on drop (including unwind).
+    fn begin(self: &Arc<Self>) -> Option<Compiling> {
+        let mut state = self.state();
         loop {
-            if held.abandoned {
-                panic!("the formation thread panicked");
+            if let Some(panic) = state.abandoned.clone() {
+                drop(state);
+                panic.resume();
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return (held, false);
+            if state.closed {
+                return None;
             }
-            if done(&held) {
-                return (held, true);
+            if state.held == 0 {
+                state.compiling += 1;
+                return Some(Compiling(Arc::clone(self)));
             }
-            held = self.changed.wait_timeout(held, left).expect("formation lock poisoned").0;
+            state = self.changed.wait(state).expect("formation lock poisoned");
         }
     }
 
-    /// A program begins to form once nothing holds the formation; false
-    /// where `deadline` passes first: no point could read it.
-    fn begin(&self, deadline: std::time::Instant) -> bool {
-        let (mut state, begun) = self.wait_until(self.state(), deadline, |state| state.held == 0);
-        if begun {
-            state.compiling += 1;
-        }
-        begun
+    /// Whether the job's walks are done (`Self::close` was called).
+    fn is_closed(&self) -> bool {
+        self.state().closed
     }
 
-    /// A program [`Self::begin`] began has formed.
-    fn end(&self) {
-        self.state().compiling -= 1;
+    /// The job's walks are done: no program begins forming from here, so
+    /// the formation ends with the compiles running.
+    fn close(&self) {
+        self.state().closed = true;
         self.changed.notify_all();
     }
 
-    /// Hold the formation once no compile runs, or none by `deadline`.
-    fn hold(self: &Arc<Self>, deadline: std::time::Instant) -> Option<Quiet> {
+    /// Hold the formation once no compile runs: no compile begins while it
+    /// is held, and those running end, so the wait is theirs alone.
+    fn hold(self: &Arc<Self>) -> Quiet {
         let mut state = self.state();
         state.held += 1;
-        let (mut state, quiet) = self.wait_until(state, deadline, |state| state.compiling == 0);
-        if !quiet {
-            state.held -= 1;
-            drop(state);
-            self.changed.notify_all();
-            return None;
+        let quiet = Quiet(Arc::clone(self));
+        while state.compiling > 0 {
+            if let Some(panic) = state.abandoned.clone() {
+                drop(state);
+                panic.resume();
+            }
+            state = self.changed.wait(state).expect("formation lock poisoned");
         }
-        Some(Quiet(self.clone()))
+        quiet
     }
 
-    fn abandon(&self) {
-        self.state().abandoned = true;
+    fn abandon(&self, panic: &seismic::threads::Panic) {
+        self.state().abandoned = Some(panic.clone());
         self.changed.notify_all();
+    }
+}
+
+/// A compile running on the formation thread ([`Compiles::begin`]),
+/// released as it drops so a panicking worker cannot leak `compiling`.
+struct Compiling(Arc<Compiles>);
+
+impl Drop for Compiling {
+    fn drop(&mut self) {
+        self.0.state().compiling -= 1;
+        self.0.changed.notify_all();
     }
 }
 
@@ -1480,6 +1930,13 @@ impl Drop for Quiet {
 }
 
 impl Programs {
+    /// The walk's formed kernels, for callers inside a cost walk.
+    fn walk(&self) -> &FormedWalkPrograms {
+        self.walk
+            .as_ref()
+            .expect("a cost walk's Programs holds its walk kernels")
+    }
+
     /// `format`'s program formed for `rows`.
     fn expand(
         &self,
@@ -1487,6 +1944,7 @@ impl Programs {
         rows: Rows,
     ) -> Result<&NativeKernel<dense_expand::Entry>, Unformed<ExecutorCostsError>> {
         let (_, decode, matrix) = self
+            .walk()
             .expands
             .iter()
             .find(|(measured, _, _)| *measured == format)
@@ -1497,19 +1955,21 @@ impl Programs {
         }
     }
 
-    /// A formed kernel for a point, or why it was not: it failed to form
-    /// ([`Unformed::Never`]), or the job's deadline passed first
-    /// ([`Unformed::Expired`]). A point that touches the host, or any on the
-    /// host's CPU, is then timed with no compile beside it ([`Self::quiet`]).
+    /// The chain format's `dense_output` formed for the decode line's
+    /// 4-row and 8-row points.
+    fn decode_line(&self) -> Result<&NativeKernel<dense_output::Entry>, Unformed<ExecutorCostsError>> {
+        self.kernel(&self.walk().decode_line)
+    }
+
+    /// A formed kernel for a point, waited for however long it takes to
+    /// form, or why it failed to ([`Unformed::Never`]). A point that touches
+    /// the host, or any on the host's CPU, is then timed with no compile
+    /// beside it ([`Self::quiet`]).
     fn kernel<'p, E: Entry>(
         &'p self,
         forming: &'p Forming<E>,
     ) -> Result<&'p NativeKernel<E>, Unformed<ExecutorCostsError>> {
-        forming
-            .wait(self.deadline)
-            .ok_or(Unformed::Expired)?
-            .as_ref()
-            .map_err(|error| Unformed::Never(error.clone()))
+        forming.wait().as_ref().map_err(|error| Unformed::Never(error.clone()))
     }
 
     /// Whether a point timed here touches the host: it does itself
@@ -1521,28 +1981,31 @@ impl Programs {
     /// Hold the formation between its programs for a point that touches
     /// the host (`host`), or any on the host's own device: once no compile
     /// runs, none starts until the hold is dropped, so the point is timed
-    /// with none beside it; its time ending at `deadline` first expires it
-    /// (a load's ends with the job's time, which may outlast the walk's).
-    /// No hold for any other point.
-    fn quiet(&self, host: bool, deadline: std::time::Instant) -> Result<Option<Quiet>, Unformed<ExecutorCostsError>> {
-        if !self.touches_host(host) {
-            return Ok(None);
-        }
-        self.formation.hold(deadline).map(Some).ok_or(Unformed::Expired)
+    /// with none beside it. The point is begun, so it waits for the compiles
+    /// running however long they take: it is timed to its end. No hold for
+    /// any other point.
+    fn quiet(&self, host: bool) -> Option<Quiet> {
+        self.touches_host(host).then(|| self.formation.hold())
     }
 
     /// Every program not formed yet is never formed: the formation thread
-    /// panicked.
-    fn abandon(&self) {
-        for (_, decode, matrix) in &self.expands {
-            decode.abandon();
-            matrix.abandon();
+    /// panicked, with `panic`, which every wait for one resumes.
+    fn abandon(&self, panic: &seismic::threads::Panic) {
+        if let Some(walk) = &self.walk {
+            for (_, decode, matrix) in &walk.expands {
+                decode.abandon(panic);
+                matrix.abandon(panic);
+            }
+            walk.decode_line.abandon(panic);
+            walk.output.abandon(panic);
+            walk.dense.abandon(panic);
+            walk.affine.abandon(panic);
+            walk.copy.abandon(panic);
         }
-        self.output.abandon();
-        self.dense.abandon();
-        self.affine.abandon();
-        self.copy.abandon();
-        self.formation.abandon();
+        for (_, convert) in &self.converts {
+            convert.abandon(panic);
+        }
+        self.formation.abandon(panic);
     }
 }
 
@@ -1551,7 +2014,7 @@ impl Programs {
 /// a kernel that did not form can never make it ([`Unformed::Never`]), and
 /// anything else that fails (its operands' allocation first) fails it now
 /// ([`Unformed::Now`]).
-type Build<'b> = dyn FnMut(&Device, &Programs, &mut Backings) -> Result<Point, Unformed<ExecutorCostsError>>
+type Build<'b> = dyn FnMut(&seismic::Charges, &Programs, &mut Backings) -> Result<Point, Unformed<ExecutorCostsError>>
     + 'b;
 
 /// Where the walk's timings come from.
@@ -1594,65 +2057,60 @@ trait Times {
 /// How a point's reading is forecast, where the walk forecasts it from what
 /// it read ([`Walk::forecast`]: a deeper rung from the rungs below, a
 /// format's streaming rate and throughput from its pilot, the composition
-/// chain from the probe), and what the standing points after it are: the
-/// job starts no point whose making and fewest passes, a lead and a sample,
-/// end past its time, as the first a point submits has no reading of its
-/// own to forecast it by (a GB10's CPU started a 262K rung 9.6 s into a job
-/// and ended it at 10.85 s, 2026-10-22). Its time is the job's to share
-/// ([`Measured::within`]).
+/// chain from the probe), and what the standing points after it are: its
+/// part of the standing points' budget is its own least and an equal part
+/// of what the budget leaves beyond theirs ([`Measured::within`]).
 #[derive(Clone, Copy, Debug)]
 struct Share {
     forecast: Option<Forecast>,
     /// What the walk's points after it are forecast to take at least.
-    after: Ahead,
+    after: Forecast,
     /// Whether the point is timed on the host's clock or reads host
     /// memory, so a compile running beside it would be timed too: it is
     /// timed only while no program forms ([`Programs::quiet`]).
     host: bool,
-    /// Whether it reads a figure the costs require (the probe, or one of
-    /// [`Required`]): one the job's time ends is measured by the next job,
-    /// never priced ([`Measured::kept`]).
-    required: bool,
+    /// Whether this point's median must be bounded ([`Measure::bounded`])
+    /// regardless of its share of the budget (e.g. scaling baselines like the
+    /// probe and composition chain).
+    bounded: bool,
+    /// Whether this point is the walk's probe ([`Step::probe`]): holds
+    /// background formation of all other ~35-40 kernels until the probe has
+    /// compiled uncontended and established the device's sustained clock.
+    probe: bool,
 }
 
-/// What reading a point is forecast to take: the seconds of one pass of its
-/// calls, and the bytes its making lays out. Its fewest passes, a lead and
-/// a sample, and its making are what it takes at least
-/// ([`Measured::least`]); several points' least combines by [`Self::then`].
+/// What sampling a point is forecast to take: the seconds of one pass of
+/// its calls. Its fewest passes, a lead and a sample, are what it samples
+/// at least ([`Measured::least`]); several points' least combines by
+/// [`Self::then`]. Its making is no sampling, and takes none of the
+/// standing points' budget.
 #[derive(Clone, Copy, Debug)]
 struct Forecast {
     pass: f64,
-    bytes: u64,
 }
 
 impl Forecast {
-    /// What this point and a `later` one take together at least: their
-    /// passes one after another, and their making's bytes the larger of
-    /// the two, since every point's rotation is views of the job's one
-    /// backing per route ([`Backings`]), which grows to the largest point
-    /// that reads it and is filled once.
+    /// Nothing forecast.
+    const NONE: Self = Self { pass: 0. };
+
+    /// What this point and a `later` one sample together at least: their
+    /// passes one after another.
     fn then(self, later: Self) -> Self {
-        Self { pass: self.pass + later.pass, bytes: self.bytes.max(later.bytes) }
+        Self { pass: self.pass + later.pass }
     }
 }
 
-/// What the standing points after one are forecast to take at least, each
-/// where the walk forecasts it ([`Walk::ahead`]), and those of them that
-/// read a required figure ([`Required`]): a point's part of the job is the
-/// time left beside the first ([`Measured::within`]), and none begins that
-/// would leave the second less ([`Measured::starts`]), so the required
-/// figures get their fewest passes first and every later point its own. A
-/// point nothing forecasts (one before the probe, the launch graph's, a
-/// figure's other than the walk's) reserves none.
-#[derive(Clone, Copy, Debug)]
-struct Ahead {
-    all: Forecast,
-    required: Forecast,
-}
-
 impl Share {
-    /// No forecast, of itself or of the points after it.
-    const UNFORECAST: Self = Self { forecast: None, after: Ahead::NONE, host: false, required: false };
+    /// No forecast, of itself or of the points after it. A point nothing
+    /// forecasts (one before the probe, the launch graph's, a figure's other
+    /// than the walk's) reserves none of the budget.
+    const UNFORECAST: Self = Self {
+        forecast: None,
+        after: Forecast::NONE,
+        host: false,
+        bounded: false,
+        probe: false,
+    };
 
     /// This share where reading its point is forecast as `forecast`.
     fn forecast(self, forecast: Forecast) -> Self {
@@ -1660,7 +2118,7 @@ impl Share {
     }
 
     /// This share where the standing points after it are forecast as `after`.
-    fn before(self, after: Ahead) -> Self {
+    fn before(self, after: Forecast) -> Self {
         Self { after, ..self }
     }
 
@@ -1669,34 +2127,40 @@ impl Share {
         Self { host: true, ..self }
     }
 
-    /// This share of a point that reads a required figure
-    /// ([`Self::required`]).
-    fn required(self) -> Self {
-        Self { required: true, ..self }
+    /// This share of a point whose median must be bounded ([`Self::bounded`]).
+    fn bounded(self) -> Self {
+        Self { bounded: true, ..self }
+    }
+
+    /// This share of the walk's probe ([`Self::probe`]).
+    fn for_probe(self) -> Self {
+        Self { probe: true, ..self }
     }
 }
 
-impl Ahead {
-    /// Nothing forecast.
-    const NONE: Self = Self {
-        all: Forecast { pass: 0., bytes: 0 },
-        required: Forecast { pass: 0., bytes: 0 },
-    };
-}
-
 /// What a job's caller is told of each point it visits, as soon as it is
-/// known: what became of it, its failures as text.
-pub type Visit<'a> = dyn FnMut(PointKey, Outcome<String, String>) + 'a;
+/// known: what became of it, preserving structured failures (including
+/// [`ExecutorCostsError::capacity_refusal`]).
+pub type Visit<'a> = dyn FnMut(PointKey, Outcome<ExecutorCostsError, ExecutorCostsError>) + 'a;
 
 /// `outcome` as a job's caller is told it ([`Visit`]).
-fn told<E: fmt::Display, G: fmt::Display>(outcome: Outcome<E, G>) -> Outcome<String, String> {
+fn told<E: FailureCause, G: FailureCause>(
+    outcome: Outcome<E, G>,
+) -> Outcome<ExecutorCostsError, ExecutorCostsError> {
+    let wrap = |error: &dyn FailureCause| {
+        ExecutorCostsError::with_failure_metadata(
+            error.to_string(),
+            error.capacity_refusal(),
+            error.is_device_lost(),
+        )
+    };
     match outcome {
         Outcome::Loaded(record) => Outcome::Loaded(record),
         Outcome::Measured(timing) => Outcome::Measured(timing),
         Outcome::Skipped(reason) => Outcome::Skipped(reason),
-        Outcome::Unformed(error) => Outcome::Unformed(error.to_string()),
-        Outcome::Unmade(error) => Outcome::Unmade(error.to_string()),
-        Outcome::Failed(error) => Outcome::Failed(error.to_string()),
+        Outcome::Unformed(error) => Outcome::Unformed(wrap(&error)),
+        Outcome::Unmade(error) => Outcome::Unmade(wrap(&error)),
+        Outcome::Failed(error) => Outcome::Failed(wrap(&error)),
         Outcome::Expired => Outcome::Expired,
         Outcome::Store(error) => Outcome::Store(error),
     }
@@ -1708,8 +2172,21 @@ fn timed<M>(outcome: &Outcome<CallError, ExecutorCostsError>) -> Result<Timing, 
         Outcome::Loaded(record) => self::outcome(record),
         Outcome::Measured(timing) => Ok(*timing),
         Outcome::Skipped(reason) => Err(unobtainable(reason)),
-        Outcome::Unformed(error) | Outcome::Unmade(error) => Err(Stop::Point(error.clone())),
-        Outcome::Failed(error) => Err(Stop::Point(failed("timing a point")(error))),
+        Outcome::Unformed(error) | Outcome::Unmade(error) => {
+            if error.is_device_lost() {
+                Err(Stop::DeviceLost(error.clone()))
+            } else {
+                Err(Stop::Point(error.clone()))
+            }
+        }
+        Outcome::Failed(error) => {
+            let wrapped = failed("timing a point")(error);
+            if error.is_device_lost() {
+                Err(Stop::DeviceLost(wrapped))
+            } else {
+                Err(Stop::Point(wrapped))
+            }
+        }
         Outcome::Expired => Err(Stop::Expired),
         Outcome::Store(error) => Err(Stop::Point(failed("a measurement record")(error))),
     }
@@ -1724,7 +2201,7 @@ struct Records<'a> {
 impl Records<'_> {
     fn key(&self, spec: PointSpec) -> PointKey {
         PointKey {
-            executor: self.executor.clone(),
+            subject: seismic::PointSubject::executor(&self.executor),
             kernels: spec.kernels,
             configuration: spec.configuration,
             point: spec.point,
@@ -1749,7 +2226,7 @@ fn outcome<M>(record: &Record) -> Result<Timing, Stop<M>> {
 }
 
 fn unobtainable<M>(reason: &Reason) -> Stop<M> {
-    Stop::Point(ExecutorCostsError(reason.as_str().to_owned()))
+    Stop::Point(ExecutorCostsError::new(reason.as_str().to_owned()))
 }
 
 /// The records alone, and every one the walk read: a start's derivation,
@@ -1802,8 +2279,15 @@ struct Measured<'a, 'd> {
     records: Records<'a>,
     measurer: &'a mut Measurer,
     device: &'d Device,
+    /// What its points' operands and calls allocate through: the job's
+    /// ([`requests::measure`](super::requests::measure)), borrowed for the
+    /// job alone.
+    charges: &'d seismic::Charges,
     attempting: &'a mut dyn FnMut(&PointKey) -> Attempt,
-    /// The walk's kernels, formed before the first point no record holds: a
+    /// The job's programs (walk programs when the job walks costs, plus every
+    /// convert launch it measures), formed on the first point no record holds.
+    program_set: ProgramSet,
+    /// The job's kernels, formed before the first point no record holds: a
     /// job whose points are all stored forms nothing.
     programs: std::cell::OnceCell<Formed>,
     /// The storage every point's rotated operands view, allocated as the
@@ -1812,162 +2296,125 @@ struct Measured<'a, 'd> {
     /// Told of every point visited, in order, with what became of it, as
     /// soon as it is known.
     visit: &'a mut Visit<'a>,
-    /// When the job's time ends, for assessment's standing points and for
-    /// the loads'.
+    /// When the job begins no more points.
     deadlines: JobDeadlines,
+    /// The seconds the standing points have sampled so far, of their
+    /// [`MEASUREMENT_SECONDS`]: each point's from its work made to its end
+    /// ([`Self::tell`]). Its making, its kernels' forming and whatever its
+    /// host did before it are no sampling, and take none of the budget.
+    sampled: f64,
     /// Whose points the job is visiting, in the order its requests are
     /// measured ([`super::requests::measure`]), and how many of theirs it
     /// has still to visit, its own next among them: each samples for its
     /// part of their time left ([`Self::within`]). A point that ends before
     /// its part passes the rest to the points after it, and one that takes
-    /// longer (its fewest samples longer than its part) takes it from them,
-    /// so the job keeps its time.
+    /// longer (its fewest samples longer than its part) takes it from them.
     whose: Whose,
     left: usize,
+    /// Whether the request's points are sampled to the fewest samples that
+    /// bound their medians whatever their part of the time ([`Walks::bounded`]).
+    bounded: bool,
     /// What the standing points after the next are forecast to take at
     /// least, as the walk forecast them at its latest point: a walk's point
     /// gives its own, and a standing point between the walk's parts, which
     /// no walk forecasts, keeps the latest, as the walk's later points
     /// still follow it.
-    ahead: Ahead,
+    ahead: Forecast,
+    /// Whether any point in this job observed a terminal `ExecutionError::DeviceLost`:
+    /// once set, no further points or requests in this job are attempted on the dead device.
+    device_lost: bool,
 }
 
 /// Whose points a job visits ([`super::requests::measure`]): assessment's
-/// standing points first, in [`MEASUREMENT_SECONDS`] from the job's start
-/// whatever time it is given ([`JobDeadlines`]), only a required figure's
-/// left to a later job; then the loads', in what is left of the job's time,
-/// each an equal part, what it does not reach the next job's.
+/// standing points first, their samples sharing [`MEASUREMENT_SECONDS`] of
+/// sampling whatever time the job is given; then the loads', their samples
+/// sharing what is left of the job's time, each an equal part. Either
+/// begins until the job's time ends ([`JobDeadlines`]), and what it does
+/// not reach is the next job's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Whose {
+pub enum Whose {
     Standing,
     Loads,
 }
 
-/// Why a standing point that reads no required figure holds no timing: the
-/// job's time could not hold it, so it is recorded unobtainable with this
-/// reason, and its figure priced from those read. Recorded unobtainable
-/// rather than as a record of its own: an unobtainable record is what
-/// already leaves a figure priced from those read ([`ExecutorCosts`]), what
-/// a walk retraced from records takes for a point's end, and what leaves
-/// its request no point to measure
-/// ([`super::requests::PointRequest::outstanding`]); so a point the budget
-/// cannot hold is priced by construction, and nothing schedules a job for
-/// it. A figure outside the walk (the model store's read line, the
-/// reference convert, the host memory's line), which nothing else prices,
-/// is unavailable with this reason. A required figure (the probe, or one of
-/// [`Required`]) is never recorded so, since nothing prices it: the job's
-/// time ending leaves it unrecorded, and the next job measures it
-/// ([`Measured::kept`]). Its record is of the machine as a timing's is,
-/// standing while the point's key does.
-fn unreached() -> Reason {
-    Reason::new(format!(
-        "assessment's {MEASUREMENT_SECONDS} s measurement of this machine could not hold it: its figure is priced from those read"
-    ))
-}
-
 impl Measured<'_, '_> {
-    /// When the next point's time ends: the standing points' or the loads'
-    /// ([`Whose`]).
-    fn deadline(&self) -> std::time::Instant {
-        match self.whose {
-            Whose::Standing => self.deadlines.standing(),
-            Whose::Loads => self.deadlines.loads(),
-        }
+    /// When the job begins no more points ([`JobDeadlines::ends`]): a point
+    /// reached by then is begun and timed to its end, whatever its host's
+    /// load made of the time before it, and one reached after is left
+    /// unrecorded for the next job, which resumes from the records stored.
+    fn ends(&self) -> std::time::Instant {
+        self.deadlines.ends()
     }
 
-    /// The fewest seconds reading a point forecast as `forecast` takes: its
-    /// making, at the rate the job's backings filled so far, a lead and one
-    /// sample.
-    fn least(&self, forecast: Forecast) -> f64 {
-        self.backings.filling(forecast.bytes) + 2. * forecast.pass
+    /// The fewest seconds sampling a point forecast as `forecast` takes: a
+    /// lead and one sample.
+    fn least(forecast: Forecast) -> f64 {
+        2. * forecast.pass
     }
 
-    /// Whether a point of `share` can be read before its time ends: its
-    /// forecast making, lead and one sample (none where nothing forecasts
-    /// it), and what the required figures after it are forecast to take at
-    /// least ([`Ahead::required`]), end before it.
-    fn starts(&self, share: Share) -> bool {
-        let own = share.forecast.map_or(0., |forecast| self.least(forecast));
-        let seconds = own + self.least(share.after.required);
-        std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds) <= self.deadline()
-    }
-
-    /// How the next point, forecast to take `own` seconds at least, is
+    /// How the next point, forecast to sample `own` seconds at least, is
     /// sampled in its part of its time left: a standing point's is its own
-    /// least and an equal part, of the standing points left, of the time
-    /// beyond it and beyond what the standing points after it are forecast to
-    /// take at least ([`Self::ahead`]); a load's the time left over the
-    /// loads' points left.
-    /// Until its median is resolved or its part is spent, at least one
-    /// sample, each covering at least tuning's least device time (which sets
-    /// its repetitions: tuning's, the one owner).
-    fn within(&self, own: f64) -> Measure {
-        let remaining = self
-            .deadline()
-            .saturating_duration_since(std::time::Instant::now())
-            .as_secs_f64();
+    /// least and an equal part, of the standing points left, of what their
+    /// budget's sampling leaves ([`Self::sampled`]) beyond it and beyond
+    /// what the standing points after it are forecast to sample at least
+    /// ([`Self::ahead`]); a load's the job's time left over the loads'
+    /// points left. Until its median is resolved or its part is spent, at
+    /// least one sample, each covering at least tuning's least device time
+    /// (which sets its repetitions: tuning's, the one owner). A part spent
+    /// takes the point's samples down to one, never the point.
+    fn within(&self, own: f64, bounded: bool) -> Measure {
         let left = self.left.max(1) as f64;
         let seconds = match self.whose {
-            Whose::Standing => own + (remaining - own - self.least(self.ahead.all)).max(0.) / left,
-            Whose::Loads => remaining / left,
+            Whose::Standing => own + (MEASUREMENT_SECONDS - self.sampled - own - Self::least(self.ahead)).max(0.) / left,
+            Whose::Loads => self.deadlines.remaining().as_secs_f64() / left,
         };
-        Measure {
-            stop: seismic::measure::Stop::Within {
+        let measure = Measure {
+            stop: seismic::measure::Stop::Floor {
                 error_rate: crate::SEARCH_SETTINGS.error_rate,
                 seconds,
+                floor: std::num::NonZeroUsize::new(MIN_MEDIAN_SAMPLES).expect("MIN_MEDIAN_SAMPLES is non-zero"),
             },
             min_sample_seconds: crate::MIN_SAMPLE_SECONDS,
+        };
+        if self.bounded || bounded {
+            measure.bounded()
+        } else {
+            measure
         }
     }
 
     /// Visit the next point, forecast to take `own` seconds at least: how it
-    /// is sampled ([`Self::within`]) and when its time ends, counted off the
-    /// points left.
-    fn next(&mut self, own: f64) -> (Measure, std::time::Instant) {
-        let visit = (self.within(own), self.deadline());
+    /// is sampled ([`Self::within`]) and when the job begins no more points
+    /// ([`Self::ends`]), counted off the points left.
+    fn next(&mut self, own: f64, bounded: bool) -> (Measure, std::time::Instant) {
+        let visit = (self.within(own, bounded), self.ends());
         self.left = self.left.saturating_sub(1);
         visit
     }
 
-    /// What the job keeps of `outcome`, the point `key`'s, its record in
-    /// `store`, and whether it priced the point: a standing point the job's
-    /// time ended before any sample is recorded unobtainable ([`unreached`]),
-    /// priced from those read, unless it reads a figure the costs require
-    /// (`required`), which nothing prices; that one, like a load's, is left
-    /// unrecorded, and the next job measures it.
-    fn kept<E, G>(
-        &self,
-        key: &PointKey,
-        outcome: Outcome<E, G>,
-        store: &dyn RecordStore<PointKey>,
-        required: bool,
-    ) -> (Outcome<E, G>, bool) {
-        match (outcome, self.whose, required) {
-            (Outcome::Expired, Whose::Standing, false) => {
-                let reason = unreached();
-                match store.store(key, &Record::Unobtainable { reason: reason.clone() }) {
-                    Ok(()) => (Outcome::Skipped(reason), true),
-                    Err(error) => (Outcome::Store(error), false),
-                }
-            }
-            (outcome, _, _) => (outcome, false),
-        }
-    }
-
     /// Tell the job's caller what became of the point `key` begun at
-    /// `began`, as the job kept it ([`Self::kept`]: its outcome, and whether
-    /// it priced it), and trace one the job spent its time on: its wall
-    /// seconds, its samples, and how it ended (resolved, its part of the
-    /// time spent first, priced, or otherwise), so a run reads how the job's
-    /// time was split.
-    fn tell<E: fmt::Display, G: fmt::Display>(
+    /// `began`, its work made at `made` (none where it was not), charging a
+    /// standing point's sampling from then to its budget ([`Self::sampled`]),
+    /// and trace one the job spent its time on: its wall seconds, those it
+    /// sampled, its samples, and how it ended (resolved, its part of the
+    /// time spent first, or otherwise), so a run reads how the job's time
+    /// was split.
+    fn tell<E: FailureCause, G: FailureCause>(
         &mut self,
         key: PointKey,
-        (outcome, priced): (Outcome<E, G>, bool),
+        outcome: Outcome<E, G>,
         began: std::time::Instant,
+        made: Option<std::time::Instant>,
     ) {
+        let sampled_duration = made.map_or(std::time::Duration::ZERO, |made| made.elapsed());
+        if !sampled_duration.is_zero() {
+            self.deadlines.charge(sampled_duration);
+        }
+        let sampled = sampled_duration.as_secs_f64();
+        if self.whose == Whose::Standing {
+            self.sampled += sampled;
+        }
         let spent = match &outcome {
-            _ if priced => Some((0, "priced")),
             Outcome::Loaded(_) => None,
             Outcome::Measured(timing) if timing.resolved() => Some((timing.samples, "resolved")),
             Outcome::Measured(timing) => Some((timing.samples, "capped")),
@@ -1981,10 +2428,18 @@ impl Measured<'_, '_> {
                 configuration = ?key.configuration,
                 point = ?key.point,
                 seconds = began.elapsed().as_secs_f64(),
+                sampled,
                 samples,
                 ended,
                 "measurement point"
             );
+        }
+        if matches!(
+            &outcome,
+            Outcome::Unformed(error) | Outcome::Unmade(error) if error.is_device_lost()
+        ) || matches!(&outcome, Outcome::Failed(error) if error.is_device_lost())
+        {
+            self.device_lost = true;
         }
         (self.visit)(key, told(outcome));
     }
@@ -1999,7 +2454,7 @@ impl Times for Measured<'_, '_> {
     fn time(
         &mut self,
         spec: PointSpec,
-        programs: &ProgramSet,
+        _programs: &ProgramSet,
         build: &mut Build<'_>,
         share: Share,
     ) -> Result<Timing, Stop<Self::Missing>> {
@@ -2007,24 +2462,14 @@ impl Times for Measured<'_, '_> {
         let key = self.records.key(spec);
         let began = std::time::Instant::now();
         self.ahead = share.after;
-        let starts = self.starts(share);
-        let (how, deadline) = self.next(share.forecast.map_or(0., |forecast| self.least(forecast)));
-        // One no record holds that cannot be read in the time left, or
-        // would leave the required figures after it less than theirs, is
-        // not attempted: it is priced, or, reading a required figure, left
-        // to the next job.
-        if !starts && self.records.load::<Self::Missing>(&key)?.is_none() {
-            let kept = self.kept(&key, Outcome::<CallError, ExecutorCostsError>::Expired, self.records.store, share.required);
-            let result = timed(&kept.0);
-            self.tell(key, kept, began);
-            return result;
-        }
+        let (how, ends) = self.next(share.forecast.map_or(0., Self::least), share.bounded);
         // The point is made only when no record holds it and the host
         // attempts it, so a stored or skipped point is never made. Every
         // program is formed, all at once, when the first point no record
         // holds is reached, before the host records its attempt: a compile
         // that fails or ends the job is no point's.
-        let device = self.device;
+        let (device, charges) = (self.device, self.charges);
+        let program_set = &self.program_set;
         let formed = &self.programs;
         let backings = &mut self.backings;
         let host = &mut *self.attempting;
@@ -2032,33 +2477,51 @@ impl Times for Measured<'_, '_> {
         // timed while no program forms beside it and no backing is being
         // released: once it is made, the releases begun end, and the
         // formation is held once its own kernels are formed, until it is
-        // timed.
-        let mut quiet = None;
+        // timed. The walk's probe holds background formation of the remaining
+        // kernels even before its own kernel finishes forming, so it compiles
+        // uncontended and establishes the sustained clock without starving
+        // behind ~35-40 unrelated compiles.
+        let quiet = std::cell::RefCell::new(None);
+        let mut made = None;
         let mut outcomes = self.measurer.measure_all(
             vec![(key, || {
-                let formed = &formed.get_or_init(|| programs.form(device, deadline)).programs;
-                let point = build(device, formed, backings)?;
+                let formed = &formed.get_or_init(|| program_set.form(device)).programs;
+                let point = build(charges, formed, backings)?;
                 if formed.touches_host(share.host) {
                     backings.settle();
                 }
-                quiet = formed.quiet(share.host, deadline)?;
+                if quiet.borrow().is_none() {
+                    *quiet.borrow_mut() = formed.quiet(share.host);
+                }
+                made = Some(std::time::Instant::now());
                 Ok(point)
             })],
             &how,
-            seismic::measure::Deadline::new(Some(deadline)),
+            seismic::measure::Deadline::new(Some(ends)),
             self.records.store,
             &mut |key| {
-                formed.get_or_init(|| programs.form(device, deadline));
+                let formed = &formed.get_or_init(|| program_set.form(device)).programs;
+                if share.probe {
+                    *quiet.borrow_mut() = Some(formed.formation.hold());
+                }
                 host(key)
             },
         );
         drop(quiet);
         let (key, outcome) = outcomes.pop().expect("one point is measured");
-        let kept = self.kept(&key, outcome, self.records.store, share.required);
-        let result = timed(&kept.0);
-        self.tell(key, kept, began);
+        let result = timed(&outcome);
+        self.tell(key, outcome, began, made);
+        if matches!(result, Err(Stop::DeviceLost(_))) {
+            return result;
+        }
         // The next point reads zeros where this one wrote.
-        self.backings.restore().map_err(Stop::Failed)?;
+        if let Err(error) = self.backings.restore() {
+            if error.is_device_lost() {
+                self.device_lost = true;
+                return Err(Stop::DeviceLost(error));
+            }
+            return Err(Stop::Failed(error));
+        }
         result
     }
 
@@ -2090,25 +2553,27 @@ impl Times for Measured<'_, '_> {
 /// 2026-10-21), in an eighth of the time, which on a CPU, whose kernels read
 /// a gigabyte in up to 1.5 s, is most of its job. macOS reports an Apple
 /// CPU's L2, behind which its system-level cache sits.
-fn largest_cache(topology: &DeviceTopology, executor: &Executor) -> u64 {
-    cache_bound(topology.physical_device(executor.physical()))
+pub(super) fn largest_cache(topology: &DeviceTopology, executor: &Executor) -> u64 {
+    cache_bound(
+        topology
+            .physical_device(executor.physical())
+            .expect("an executor's device is of its revision"),
+    )
 }
 
 /// The largest cache that can serve host memory ([`largest_cache`]'s, of the
 /// host's own physical device): what a sweep of host memory is sized beyond
 /// ([`super::streaming_costs::MemoryCosts`]).
 pub(super) fn host_cache(topology: &DeviceTopology) -> u64 {
-    cache_bound(topology.physical_devices().first())
+    cache_bound(topology.host_device())
 }
 
-fn cache_bound(physical: Option<&seismic::PhysicalDevice>) -> u64 {
-    match physical.and_then(|physical| physical.cache()) {
-        Some(Reported {
-            value,
-            by: ReportedBy::LinuxSysfsCache | ReportedBy::WindowsProcessorCache,
-        }) => value,
-        Some(cache) => cache.value.max(UNREPORTED_CACHE),
-        None => UNREPORTED_CACHE,
+fn cache_bound(physical: &seismic::PhysicalDevice) -> u64 {
+    let cache = physical.cache();
+    if cache.is_last_level {
+        cache.bytes
+    } else {
+        cache.bytes.max(UNREPORTED_CACHE)
     }
 }
 
@@ -2116,38 +2581,84 @@ fn cache_bound(physical: Option<&seismic::PhysicalDevice>) -> u64 {
 /// its bytes span [`CACHE_MULTIPLE`] times `cache`: at least two, so no call
 /// reads the bytes the call before it read (a CPU's f32 projection, one set
 /// of 134 MB over a 128 MiB span, read 15% faster than over two).
-fn rotation_sets(cache: u64, bytes: u64) -> u64 {
+pub(super) fn rotation_sets(cache: u64, bytes: u64) -> u64 {
     (CACHE_MULTIPLE * cache).div_ceil(bytes.max(1)).max(2)
 }
 
 /// One allocation route of the executor's placements, and how an operand
-/// is allocated along it: in the first storage kind whose placement reaches
-/// it, passing over the paths before it there. A route is one of the
-/// executor's kinds (`seismic::NativeKind`), whose memory every path it is
-/// charged along allocates, so one rate is measured per route.
+/// is allocated along it: in the first storage kind whose placement names
+/// it, confined to the route's kind ([`Device::in_kind`]). A route is one
+/// of the executor's kinds (`seismic::NativeKind`), whose memory every path
+/// it is charged along allocates, so one rate is measured per route.
 struct Route {
     route: NativeKind,
-    storage: OperandStorage,
-    /// The placement's paths before the route's first: each is held at what
-    /// it has charged while an operand allocates, so the allocation moves
-    /// on along the placement (spec §2.3).
-    passed: Vec<AccessPathId>,
-    /// The placement's paths along the route, where an operand must land.
+    storage: Storage,
+    /// The placement's paths along the route: which store holds it is read
+    /// from them.
     along: Vec<AccessPathId>,
+    /// Static capacity of this route when confined to `route`'s kind
+    /// ([`kind_capacity`]): what a rotation along it may size against.
+    capacity: u64,
+}
+
+/// Static capacity along `paths`: the sum of each path's bounded grant (or
+/// store capacity where ungranted). On unified GPUs with a BIOS carve-out
+/// (`host_class_paths`), `DeviceMemory` (dedicated carve-out) and `HostRam`
+/// (shared beyond dedicated) are additive partitions of the executor's unified
+/// capacity, never concurrent bottlenecks.
+fn along_capacity(topology: &DeviceTopology, paths: &[AccessPathId]) -> u64 {
+    paths
+        .iter()
+        .map(|path| {
+            let path = topology
+                .access_path(*path)
+                .expect("a placement's paths belong to its topology");
+            let store = topology
+                .store(path.store())
+                .expect("a path's store belongs to its topology")
+                .capacity()
+                .value;
+            path.grant().map_or(store, |grant| grant.bytes.value.min(store))
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Static capacity of `kind` when allocations are confined to it: the capacity
+/// along its access paths, capped by the kind's own backing Vulkan heap size
+/// when `kind` lies on a specific heap (`KindMemory::Heap`).
+fn kind_capacity(topology: &DeviceTopology, kind: &seismic::Kind) -> u64 {
+    let along = along_capacity(topology, kind.paths());
+    match kind.memory() {
+        seismic::KindMemory::Heap { bytes, .. } => along.min(bytes),
+        seismic::KindMemory::DeviceMemory | seismic::KindMemory::HostRam => along,
+    }
 }
 
 /// The kinds of `storage`'s placement an operand can be allocated along,
 /// in order: a kind every path of which an earlier one of the placement is
-/// charged along is no route of its own, as an allocation is steered only
-/// by the paths it passes over.
-fn routes_of<'a>(topology: &'a DeviceTopology, executor: &Executor, storage: OperandStorage) -> Vec<&'a seismic::Kind> {
+/// charged along is no route of its own, as its memory is measured along
+/// those paths already. When multiple kinds in the placement cover the exact
+/// same paths (as on multi-heap unified Vulkan GPUs where a small BIOS
+/// `DEVICE_LOCAL` carve-out spills into a larger shared heap), keep the kind
+/// with the largest static capacity (ties preserving placement order, i.e.
+/// `DEVICE_LOCAL` first when equal or larger) so confined measurements never
+/// trap rotations on a small carve-out heap that cannot hold them or real
+/// model weights (Issue #539).
+fn routes_of<'a>(topology: &'a DeviceTopology, executor: &Executor, storage: Storage) -> Vec<&'a seismic::Kind> {
     let mut reached: Vec<AccessPathId> = Vec::new();
-    let mut routes = Vec::new();
-    for id in executor.placement(seismic::Placing::Fixed(storage.kind())) {
+    let mut routes: Vec<&'a seismic::Kind> = Vec::new();
+    for id in executor.placement(contract(storage)) {
         let kind = topology.kind(*id).expect("a placement's kinds belong to its topology");
         if kind.paths().iter().any(|path| !reached.contains(path)) {
             reached.extend(kind.paths());
             routes.push(kind);
+        } else if let Some(slot) = routes
+            .iter_mut()
+            .find(|existing| existing.paths() == kind.paths())
+        {
+            if kind_capacity(topology, kind) > kind_capacity(topology, slot) {
+                *slot = kind;
+            }
         }
     }
     routes
@@ -2169,19 +2680,14 @@ impl Routes {
 }
 
 impl Route {
-    /// The route of `kind`, one of `storage`'s placement on `executor`: in
-    /// `storage`, passing over the placement's paths before its first.
-    fn of(executor: &Executor, storage: OperandStorage, kind: &seismic::Kind) -> Self {
-        let placement = executor.paths(seismic::Placing::Fixed(storage.kind()));
-        let first = placement
-            .iter()
-            .position(|path| *path == kind.paths()[0])
-            .expect("a placement's kinds are charged along its paths");
+    /// The route of `kind`, one of `storage`'s placement: in `storage`,
+    /// confined to `kind`.
+    fn of(topology: &DeviceTopology, storage: Storage, kind: &seismic::Kind) -> Self {
         Self {
             route: kind.native(),
             storage,
-            passed: placement[..first].to_vec(),
             along: kind.paths().to_vec(),
+            capacity: kind_capacity(topology, kind),
         }
     }
 
@@ -2191,10 +2697,10 @@ impl Route {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(Routes, Placements), ExecutorCostsError> {
-        let placement = |storage: OperandStorage| {
+        let placement = |storage: Storage| {
             let routes = routes_of(topology, executor, storage);
             let (first, rest) = routes.split_first().ok_or_else(|| {
-                ExecutorCostsError(format!(
+                ExecutorCostsError::new(format!(
                     "executor {} places no {storage:?} storage",
                     executor.selector()
                 ))
@@ -2205,22 +2711,22 @@ impl Route {
             })
         };
         let placements = Placements {
-            device: placement(OperandStorage::Device)?,
-            upload: placement(OperandStorage::Upload)?,
-            host: placement(OperandStorage::Host)?,
+            device: placement(Storage::Device)?,
+            upload: placement(Storage::Upload)?,
+            host: placement(Storage::Host)?,
         };
         let mut routes = Routes {
             device: Self::of(
-                executor,
-                OperandStorage::Device,
-                routes_of(topology, executor, OperandStorage::Device)[0],
+                topology,
+                Storage::Device,
+                routes_of(topology, executor, Storage::Device)[0],
             ),
             others: Vec::new(),
         };
-        for storage in OperandStorage::ALL {
+        for storage in Storage::ALL {
             for kind in routes_of(topology, executor, storage) {
                 if !routes.iter().any(|known| known.route == kind.native()) {
-                    routes.others.push(Self::of(executor, storage, kind));
+                    routes.others.push(Self::of(topology, storage, kind));
                 }
             }
         }
@@ -2235,71 +2741,29 @@ impl Route {
         ]
     }
 
-    /// `allocate`'s tensors, allocated passing over the route's earlier
-    /// paths, each landed along the route. The job's device holds no path
-    /// limit of its own (the measurement job opens it without a ceiling),
-    /// so the passed paths are released to none after.
+    /// `allocate`'s tensors, allocated through `charges` confined to the
+    /// route's kind ([`seismic::Charges::confined`]): every allocation
+    /// through them, their record tables included, lands in that kind and
+    /// lies along its paths, or is refused.
     fn place(
         &self,
-        device: &Device,
-        allocate: impl FnOnce() -> Result<Vec<Tensor>, ExecutorCostsError>,
+        charges: &seismic::Charges,
+        allocate: impl FnOnce(&seismic::Charges) -> Result<Vec<Tensor>, ExecutorCostsError>,
     ) -> Result<Vec<Tensor>, ExecutorCostsError> {
-        let error = failed("placing an operand");
-        let charges = device
-            .ledgers()
-            .paths
-            .into_iter()
-            .map(|path| (path.path, path.claim))
-            .collect::<BTreeMap<_, _>>();
-        // Every path held is released whatever fails: the limits set before
-        // a failure to set one, and after the allocation.
-        let mut held = Vec::with_capacity(self.passed.len());
-        let mut holding = Ok(());
-        for path in &self.passed {
-            let charged = charges.get(path).copied().unwrap_or(0);
-            holding = device.bound(seismic::Ledger::Path(*path), Some(charged));
-            if holding.is_err() {
-                break;
-            }
-            held.push(*path);
-        }
-        let allocated = holding
-            .map_err(|cause| error(&cause))
-            .and_then(|()| allocate());
-        let released = held
-            .iter()
-            .fold(Ok(()), |released, path| {
-                released.and(device.bound(seismic::Ledger::Path(*path), None))
-            })
-            .map_err(|cause| error(&cause));
-        let tensors = allocated?;
-        released?;
-        for tensor in &tensors {
-            let charges = tensor
-                .observe_storage()
-                .path_charges()
-                .expect("a held tensor's storage is charged");
-            if let Some((path, _)) = charges.iter().find(|(path, _)| !self.along.contains(path)) {
-                return Err(ExecutorCostsError(format!(
-                    "an operand for the {:?} route landed on path {path:?}, off it",
-                    self.route
-                )));
-            }
-        }
-        Ok(tensors)
+        allocate(&charges.confined(self.route))
     }
 
     /// A zero-filled tensor of the route's storage kind.
     fn zeros(
         &self,
-        device: &Device,
+        charges: &seismic::Charges,
         element: Element,
         extents: &[u64],
     ) -> Result<Tensor, seismic::TensorError> {
         match self.storage {
-            OperandStorage::Device => Tensor::zeros(device, element, extents),
-            OperandStorage::Upload => Tensor::upload(device, element, extents),
-            OperandStorage::Host => Tensor::shared(device, element, extents),
+            Storage::Device => Tensor::zeros(charges, element, extents),
+            Storage::Upload => Tensor::upload(charges, element, extents),
+            Storage::Host => Tensor::shared(charges, element, extents),
         }
     }
 }
@@ -2363,10 +2827,6 @@ struct Backings {
     /// The views of the backings the points made since the last restore
     /// write.
     written: Vec<Tensor>,
-    /// The bytes the job's backings were allocated and zero-filled with, and
-    /// the wall seconds that took: the rate a point's making lays out more
-    /// at ([`Backings::filling`]).
-    filled: (u64, f64),
 }
 
 /// The releases of the backings of routes a walk is done with, each
@@ -2384,10 +2844,8 @@ struct Releaser(Vec<std::thread::JoinHandle<()>>);
 
 impl Releaser {
     fn release(&mut self, allocations: Vec<Tensor>) {
-        let thread = std::thread::Builder::new()
-            .name("measurement-release".into())
-            .spawn(move || drop(allocations))
-            .expect("the host starts a release thread");
+        let thread = seismic::threads::spawn("measurement-release", move || drop(allocations))
+        .expect("the host starts a release thread");
         self.0.push(thread);
     }
 
@@ -2405,6 +2863,31 @@ impl Drop for Releaser {
     }
 }
 
+/// Maximum target size for one multi-tensor backing allocation in
+/// [`Backings::lay_out`] when no individual operand exceeds it (256 MiB):
+/// splitting a 1 GiB rotation into 256 MiB chunks avoids requesting a single
+/// 1+ GiB contiguous `VkBuffer` / `VkDeviceMemory` allocation on fragmented
+/// WDDM shared heaps while keeping the backing count tiny (4 buffers for a
+/// 1 GiB rotation, far below Metal's residency limits) and never splitting a
+/// single operand larger than 256 MiB.
+const BACKING_CHUNK_BYTES: u64 = 256 << 20;
+
+/// Exact byte length of a new backing chunk starting at the first element of
+/// `tensors` (each `(bytes, alignment)`), packing as many consecutive tensors
+/// as fit within `chunk` with zero trailing slack.
+fn next_backing_size(tensors: &[(u64, u64)], chunk: u64) -> u64 {
+    let mut size = 0u64;
+    for &(bytes, alignment) in tensors {
+        let start = size.next_multiple_of(alignment);
+        let next = start.saturating_add(bytes);
+        if next > chunk {
+            break;
+        }
+        size = next;
+    }
+    size
+}
+
 impl Backings {
     /// Release `route`'s backing, which no later point of the walk lays out
     /// along, on the release thread ([`Releaser`]).
@@ -2418,20 +2901,6 @@ impl Backings {
     /// Wait for every route's release begun ([`Releaser::settle`]).
     fn settle(&mut self) {
         self.released.settle();
-    }
-
-    /// The wall seconds allocating and zero-filling `bytes` more is
-    /// forecast to take, at the rate the job's backings filled so far; none
-    /// before any was, when the job has made no point to spend its time on.
-    /// Filling is page faults as much as writes (a GB10's CPU took about a
-    /// second over a 262K rung's two gigabytes, 2026-10-22).
-    fn filling(&self, bytes: u64) -> f64 {
-        let (filled, seconds) = self.filled;
-        if filled == 0 {
-            0.
-        } else {
-            bytes as f64 * seconds / filled as f64
-        }
     }
 
     /// How many allocations each route's backing holds.
@@ -2473,12 +2942,12 @@ impl Backings {
     /// it.
     fn lay_out<const N: usize>(
         &mut self,
-        device: &Device,
+        charges: &seismic::Charges,
         route: &Route,
         operands: [Operand; N],
     ) -> Result<[Vec<Tensor>; N], ExecutorCostsError> {
         let error = failed("rotated operands");
-        let largest = device.info().limits().max_allocation.value;
+        let largest = charges.device().info().limits().max_allocation.bytes();
         let index = match self
             .routes
             .iter()
@@ -2492,29 +2961,29 @@ impl Backings {
         };
         let backing = &mut self.routes[index].1;
         let mut tensors = Vec::new();
+        let mut max_operand = 0u64;
         for operand in &operands {
             let bytes = operand.bytes()?;
             if bytes > largest {
-                return Err(ExecutorCostsError(format!(
+                return Err(ExecutorCostsError::new(format!(
                     "a rotated operand of {bytes} bytes exceeds the largest allocation"
                 )));
             }
+            max_operand = max_operand.max(bytes);
             tensors.extend((0..operand.count).map(|_| (bytes, operand.alignment)));
         }
+        let chunk = largest.min(BACKING_CHUNK_BYTES.max(max_operand));
         // Each tensor at the next multiple of its alignment in the current
         // allocation, else at the start of the next; past the backing's
-        // last, a new one holds what is left, as far as the largest admits.
+        // last, a new chunk holds as many consecutive remaining tensors as fit
+        // within `chunk`.
         let mut sizes = backing.iter().map(Tensor::byte_len).collect::<Vec<_>>();
         let mut placed = Vec::with_capacity(tensors.len());
         let (mut allocation, mut end) = (0, 0u64);
         for (position, &(bytes, alignment)) in tensors.iter().enumerate() {
             loop {
                 if allocation == sizes.len() {
-                    let rest = tensors[position..]
-                        .iter()
-                        .map(|(bytes, alignment)| bytes + alignment - 1)
-                        .sum::<u64>();
-                    sizes.push(rest.min(largest));
+                    sizes.push(next_backing_size(&tensors[position..], chunk));
                 }
                 let start = end.next_multiple_of(alignment);
                 if start + bytes <= sizes[allocation] {
@@ -2528,19 +2997,16 @@ impl Backings {
         }
         let added = sizes[backing.len()..].to_vec();
         if !added.is_empty() {
-            let began = std::time::Instant::now();
-            backing.extend(route.place(device, || {
+            backing.extend(route.place(charges, |confined| {
                 added
                     .iter()
                     .map(|&bytes| {
                         route
-                            .zeros(device, Element::bool(), &[bytes])
+                            .zeros(confined, Element::bool(), &[bytes])
                             .map_err(|cause| error(&cause))
                     })
                     .collect()
             })?);
-            self.filled.0 += added.iter().sum::<u64>();
-            self.filled.1 += began.elapsed().as_secs_f64();
         }
         let mut placed = placed.into_iter();
         let views = operands
@@ -2592,7 +3058,7 @@ impl ExpandCase {
     /// `sets` argument sets, each with weights of its own along `route`;
     /// the rows and the constants are one set's for all.
     fn new(
-        device: &Device,
+        charges: &seismic::Charges,
         backings: &mut Backings,
         weight: Element,
         route: &Route,
@@ -2601,13 +3067,13 @@ impl ExpandCase {
         sets: u64,
     ) -> Result<Vec<Self>, ExecutorCostsError> {
         let [gates, ups] =
-            backings.lay_out(device, route, Self::operands(weight, features, sets)?)?;
-        Self::over(device, weight, rows, gates, ups)
+            backings.lay_out(charges, route, Self::operands(weight, features, sets)?)?;
+        Self::over(charges, weight, rows, gates, ups)
     }
 
     /// One argument set per gate and up weight of `gates` and `ups`.
     fn over(
-        device: &Device,
+        charges: &seismic::Charges,
         weight: Element,
         rows: u64,
         gates: Vec<Tensor>,
@@ -2615,11 +3081,11 @@ impl ExpandCase {
     ) -> Result<Vec<Self>, ExecutorCostsError> {
         let error = failed("dense_expand arguments");
         let zeros = |element, extents: &[u64]| {
-            Tensor::zeros(device, element, extents).map_err(|cause| error(&cause))
+            Tensor::zeros(charges, element, extents).map_err(|cause| error(&cause))
         };
         let residual = zeros(Element::f32(), &[rows, HIDDEN])?;
         let norm = zeros(Element::f32(), &[HIDDEN])?;
-        let out_rows = every_row(device, rows)?;
+        let out_rows = every_row(charges, rows)?;
         let scale = zeros(Element::f32(), &[0])?;
         let bound = zeros(Element::f32(), &[bound_extent(weight)])?;
         let glu_limit = zeros(Element::i32(), &[0, GluLimit::word(None)])?;
@@ -2657,12 +3123,78 @@ impl ExpandCase {
     }
 }
 
+/// The arguments of one `dense_output` call over `rows` rows of F `features`,
+/// its down weight along one route.
+struct OutputCase {
+    residual: Tensor,
+    inject: Tensor,
+    product: Tensor,
+    down: Tensor,
+    out_rows: Tensor,
+    scale: Tensor,
+    bound: Tensor,
+}
+
+impl OutputCase {
+    /// `sets` argument sets, each with a down weight of its own along `route`;
+    /// the rows and the constants are one set's for all.
+    fn new(
+        charges: &seismic::Charges,
+        backings: &mut Backings,
+        weight: Element,
+        route: &Route,
+        rows: u64,
+        features: u64,
+        sets: u64,
+    ) -> Result<Vec<Self>, ExecutorCostsError> {
+        let [downs] = backings.lay_out(
+            charges,
+            route,
+            [Operand::canonical(weight, &[HIDDEN, features], sets)?],
+        )?;
+        let error = failed("dense_output arguments");
+        let zeros = |element, extents: &[u64]| {
+            Tensor::zeros(charges, element, extents).map_err(|cause| error(&cause))
+        };
+        let residual = zeros(Element::f32(), &[rows, HIDDEN])?;
+        let inject = zeros(Element::f32(), &[rows, 0])?;
+        let product = zeros(Element::bf16(), &[rows, features])?;
+        let out_rows = every_row(charges, rows)?;
+        let scale = zeros(Element::f32(), &[0])?;
+        let bound = zeros(Element::f32(), &[bound_extent(weight)])?;
+        Ok(downs
+            .into_iter()
+            .map(|down| Self {
+                residual: residual.clone(),
+                inject: inject.clone(),
+                product: product.clone(),
+                down,
+                out_rows: out_rows.clone(),
+                scale: scale.clone(),
+                bound: bound.clone(),
+            })
+            .collect())
+    }
+
+    fn args(&mut self) -> dense_output::Args<'_> {
+        dense_output::Args {
+            residual: &self.residual,
+            inject: &self.inject,
+            product: &self.product,
+            down_weight: &self.down,
+            out_rows: &self.out_rows,
+            down_scale: &self.scale,
+            down_bound: &self.bound,
+        }
+    }
+}
+
 /// The identity row table of `rows` rows: every row advances.
-fn every_row(device: &Device, rows: u64) -> Result<Tensor, ExecutorCostsError> {
+fn every_row(charges: &seismic::Charges, rows: u64) -> Result<Tensor, ExecutorCostsError> {
     let table = (0..rows as i32)
         .flat_map(i32::to_le_bytes)
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::i32(), &[rows], &table)
+    Tensor::from_host(charges, Element::i32(), &[rows], &table)
         .map_err(|cause| failed("row table")(&cause))
 }
 
@@ -2685,6 +3217,8 @@ fn expand(weight: Element, features: u64) -> Formation<dense_expand::Entry> {
         }),
         &[
             ("H", HIDDEN),
+            ("PT", 1),
+            ("NM", HIDDEN),
             ("F", features),
             ("GS", 0),
             ("US", 0),
@@ -2782,7 +3316,7 @@ fn planes(layout: KvCodec) -> Result<Vec<(Element, u64)>, ExecutorCostsError> {
                 (Element::f16(), geometry.value_coefficients as u64),
             ])
         }
-        HistoryEncoding::Unsupported => Err(ExecutorCostsError(format!(
+        HistoryEncoding::Unsupported => Err(ExecutorCostsError::new(format!(
             "{} history has no native attention entry",
             layout.identity()
         ))),
@@ -2817,9 +3351,10 @@ fn largest_plane(layout: KvCodec, depth: u64) -> Result<u64, ExecutorCostsError>
 }
 
 /// The slab store of one sequence's `layout` history at `depth` tokens, as
-/// the engine's geometry rule lays out a store of its `depth` + 1 rows: its
+/// the engine's geometry rule lays out a store of its `depth` + 1 rows in
+/// the granules of a state pool of it alone (`planning::state_pool_granule`): its
 /// rows per slab, regions, slab layout and slabs. A slab holds no more
-/// pages than the rows take: the rule's slabs fill a byte target that a
+/// pages than the rows take: the rule's slabs fill a granule that a
 /// shallow history reads a small part of, and every argument set of a
 /// rotation holds a store of its own, so a rotation of many shallow sets
 /// would allocate many times the bytes it spans (625 sets of 64 MiB, 41 GB,
@@ -2829,14 +3364,6 @@ fn history_store(
     depth: u64,
 ) -> Result<(u64, Vec<SlabRegion>, SlabLayout, u64), ExecutorCostsError> {
     let rows = depth + 1;
-    let geometry = magnitude_state::history_geometry(
-        token_bytes(layout)?,
-        usize::try_from(rows).map_err(|_| ExecutorCostsError("depth exceeds usize".into()))?,
-        0,
-    )
-    .map_err(ExecutorCostsError)?;
-    let page_rows = geometry.page_rows as u64;
-    let rows_per_slab = (geometry.slab_rows as u64).min(rows.next_multiple_of(page_rows));
     let regions = planes(layout)?
         .into_iter()
         .map(|(element, width)| SlabRegion {
@@ -2844,25 +3371,49 @@ fn history_store(
             row_shape: vec![KV_HEADS, width],
         })
         .collect::<Vec<_>>();
+    let pages = magnitude_state::history_pages(
+        usize::try_from(rows).map_err(|_| ExecutorCostsError::new("depth exceeds usize"))?,
+        0,
+    );
+    let page_rows = pages.page_rows as u64;
+    let page = SlabLayout::for_regions(page_rows, page_rows, &regions).map_err(|cause| failed("history slabs")(&cause))?;
+    let granule = crate::planning::state_pool_granule(Some(crate::planning::PoolSlab::of(&page))).map_err(ExecutorCostsError::new)?;
+    let geometry = pages.in_granule(token_bytes(layout)?, granule).map_err(ExecutorCostsError::new)?;
+    let rows_per_slab = (geometry.slab_rows as u64).min(rows.next_multiple_of(page_rows));
     let slab = SlabLayout::for_regions(rows_per_slab, rows, &regions)
         .map_err(|cause| failed("history slabs")(&cause))?;
     Ok((rows_per_slab, regions, slab, rows.div_ceil(rows_per_slab)))
 }
 
-/// The bytes from one slab's start to the next's in a run of them: its
-/// bytes, to the next multiple of its alignment.
-fn slab_stride(slab: &SlabLayout) -> u64 {
-    slab.slab_bytes.next_multiple_of(slab.slab_alignment)
+/// A history's run of storage: each region's plane of the `slabs` slabs'
+/// rows, one after another, each starting at a multiple of the slab
+/// alignment. The offset of each plane, and the run's bytes.
+fn history_planes(
+    regions: &[SlabRegion],
+    rows_per_slab: u64,
+    slabs: u64,
+    slab: &SlabLayout,
+) -> Result<(Vec<u64>, u64), ExecutorCostsError> {
+    let mut end = 0;
+    let mut offsets = Vec::with_capacity(regions.len());
+    for region in regions {
+        offsets.push(end);
+        let extents = std::iter::once(slabs * rows_per_slab).chain(region.row_shape.iter().copied()).collect::<Vec<_>>();
+        let (bytes, _) = Tensor::canonical_layout(region.element, &extents).map_err(|cause| failed("history planes")(&cause))?;
+        end += bytes.next_multiple_of(slab.slab_alignment);
+    }
+    Ok((offsets, end))
 }
 
 impl AttendCase {
     /// The rotated operand of `sets` argument sets: each set's history, one
     /// run of its store's slabs.
     fn operand(layout: KvCodec, depth: u64, sets: u64) -> Result<Operand, ExecutorCostsError> {
-        let (_, _, slab, slabs) = history_store(layout, depth)?;
+        let (rows_per_slab, regions, slab, slabs) = history_store(layout, depth)?;
+        let (_, bytes) = history_planes(&regions, rows_per_slab, slabs, &slab)?;
         Ok(Operand {
             element: Element::bool(),
-            extents: vec![slabs * slab_stride(&slab)],
+            extents: vec![bytes],
             count: sets,
             alignment: slab.slab_alignment,
         })
@@ -2871,21 +3422,21 @@ impl AttendCase {
     /// `sets` argument sets, each with history planes of its own along
     /// `route`; the row's operands and tables are one set's for all.
     fn new(
-        device: &Device,
+        charges: &seismic::Charges,
         backings: &mut Backings,
         layout: KvCodec,
         route: &Route,
         depth: u64,
         sets: u64,
     ) -> Result<Vec<Self>, ExecutorCostsError> {
-        let [histories] = backings.lay_out(device, route, [Self::operand(layout, depth, sets)?])?;
-        Self::over(device, backings, layout, depth, histories)
+        let [histories] = backings.lay_out(charges, route, [Self::operand(layout, depth, sets)?])?;
+        Self::over(charges, backings, layout, depth, histories)
     }
 
     /// One argument set per history of `histories`, each [`Self::operand`]'s
     /// run of slabs of `backings`, which restore the row each set appends.
     fn over(
-        device: &Device,
+        charges: &seismic::Charges,
         backings: &mut Backings,
         layout: KvCodec,
         depth: u64,
@@ -2893,10 +3444,10 @@ impl AttendCase {
     ) -> Result<Vec<Self>, ExecutorCostsError> {
         let error = failed("attention arguments");
         let zeros = |element, extents: &[u64]| {
-            Tensor::zeros(device, element, extents).map_err(|cause| error(&cause))
+            Tensor::zeros(charges, element, extents).map_err(|cause| error(&cause))
         };
         let host = |element, extents: &[u64], bytes: Vec<u8>| {
-            Tensor::from_host(device, element, extents, &bytes).map_err(|cause| error(&cause))
+            Tensor::from_host(charges, element, extents, &bytes).map_err(|cause| error(&cause))
         };
         let words = |values: &[i32]| {
             values
@@ -2911,7 +3462,7 @@ impl AttendCase {
                 .collect()
         };
         let position =
-            i32::try_from(depth).map_err(|_| ExecutorCostsError("depth exceeds i32".into()))?;
+            i32::try_from(depth).map_err(|_| ExecutorCostsError::new("depth exceeds i32"))?;
         // One row of one sequence appending at `depth` and seeing every
         // token before it, as the batch builder lays it out.
         let slot = Slot {
@@ -2931,6 +3482,7 @@ impl AttendCase {
             previous_tape: 0,
             following_bank: 2,
             stop: 1,
+            front: 0,
         };
         let tables = PackedRowTables::pack(
             &[slot],
@@ -2938,6 +3490,7 @@ impl AttendCase {
             ClassLimits {
                 rows: 1,
                 segments: 1,
+                slots: 1,
             },
         )
         .map_err(|cause| error(&cause))?;
@@ -2954,7 +3507,7 @@ impl AttendCase {
         let norms = zeros(Element::f32(), &[0, HEAD_WIDTH])?;
         let sinks = zeros(Element::f32(), &[0, heads])?;
         let form = zeros(Element::i32(), &[0, 0, 0, 0, 0])?;
-        let dense_form = zeros(Element::i32(), &[0, 0, 0, 0, 0, 0])?;
+        let dense_form = zeros(Element::i32(), &[0, 0, 0, 0, 0, 0, 0])?;
         let selected_rows = zeros(Element::i32(), &[1, 0])?;
         let selected = zeros(Element::bf16(), &[0, KV_HEADS, HEAD_WIDTH])?;
         let rotary_components = host(Element::i32(), &[ROTARY_PAIRS], words(&components))?;
@@ -2982,22 +3535,24 @@ impl AttendCase {
         let destinations = host(Element::i32(), &[1], words(&history.destinations))?;
         // Each set's history in a store of its own over its run of slabs.
         let (rows_per_slab, regions, slab, slabs) = history_store(layout, depth)?;
+        let (offsets, _) = history_planes(&regions, rows_per_slab, slabs, &slab)?;
+        let pool = crate::experts::fixture_pool(charges, seismic::Contract::DeviceOnly, rows_per_slab, rows, &regions, slabs)
+            .map_err(|cause| error(&cause))?;
         let slab_rows = u32::try_from(rows_per_slab)
-            .map_err(|_| ExecutorCostsError("history slab rows exceed u32".into()))?;
+            .map_err(|_| ExecutorCostsError::new("history slab rows exceed u32"))?;
         histories
             .into_iter()
             .map(|run| {
-                let views = (0..slabs)
-                    .map(|index| {
-                        run.region(
-                            Element::bool(),
-                            &[slab.slab_bytes],
-                            index * slab_stride(&slab),
-                        )
+                let lent = regions
+                    .iter()
+                    .zip(&offsets)
+                    .map(|(region, &offset)| {
+                        let extents = std::iter::once(slabs * rows_per_slab).chain(region.row_shape.iter().copied()).collect::<Vec<_>>();
+                        run.region(region.element, &extents, offset)
                     })
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|cause| error(&cause))?;
-                let store = SlabTensor::over(device, rows_per_slab, rows, regions.clone(), views)
+                let store = SlabTensor::in_pool_over(charges, &pool, rows_per_slab, rows, &regions, lent)
                     .map_err(|cause| error(&cause))?;
                 // The row the call appends, at `depth`, in every plane.
                 backings.writes(
@@ -3125,6 +3680,7 @@ fn attention_values(layout: KvCodec) -> Result<Vec<(&'static str, u64)>, Executo
         ("RT", 0),
         ("RO", 0),
         ("VK", 0),
+        ("AB", 0),
     ];
     // An affine layout's statics are its planes' widths; the dense entry's
     // also its key rounding and picks (none).
@@ -3158,10 +3714,10 @@ impl Attention for attention_decode::Entry {
         case.dense()
     }
     fn program(programs: &ProgramSet) -> &Program<Self> {
-        &programs.dense
+        &programs.walk().dense
     }
     fn formed(programs: &Programs) -> &Forming<Self> {
-        &programs.dense
+        &programs.walk().dense
     }
 }
 
@@ -3175,10 +3731,10 @@ impl Attention for attention_decode_k8v4::Entry {
         case.affine()
     }
     fn program(programs: &ProgramSet) -> &Program<Self> {
-        &programs.affine
+        &programs.walk().affine
     }
     fn formed(programs: &Programs) -> &Forming<Self> {
-        &programs.affine
+        &programs.walk().affine
     }
 }
 
@@ -3202,14 +3758,14 @@ fn timing_ordinal(timing: GraphTiming) -> u64 {
 
 impl SealedGraph {
     /// The graph's runs over its bound tensors, timed as `timing` says.
-    fn point(&self, timing: GraphTiming) -> Result<Point, ExecutorCostsError> {
+    fn point(&self, charges: &seismic::Charges, timing: GraphTiming) -> Result<Point, ExecutorCostsError> {
         let error = failed("graph point");
         let mut bindings = self.plan.bindings();
         for (port, tensor) in &self.bound {
-            bindings.set(port, tensor).map_err(|cause| error(&cause))?;
+            bindings.set(charges, port, tensor).map_err(|cause| error(&cause))?;
         }
         self.plan
-            .point(bindings, timing)
+            .point(charges, bindings, timing)
             .map(Point::Graph)
             .map_err(|cause| error(&cause))
     }
@@ -3218,11 +3774,11 @@ impl SealedGraph {
 /// The launch graph: [`GRAPH_CALLS`] dependent `conditioning_overlay` calls
 /// of one row, each reading the last one's output.
 fn launch_graph(
-    device: &Device,
+    charges: &seismic::Charges,
     kernel: &NativeKernel<conditioning_overlay::Entry>,
 ) -> Result<SealedGraph, ExecutorCostsError> {
     let error = failed("launch graph");
-    let mut graph = device.native_graph();
+    let mut graph = charges.device().native_graph();
     let mut port = || {
         graph
             .port(Element::f32(), &[1, GRAPH_WIDTH])
@@ -3250,7 +3806,7 @@ fn launch_graph(
     let bound = ports
         .into_iter()
         .map(|port| {
-            Tensor::zeros(device, Element::f32(), &[1, GRAPH_WIDTH])
+            Tensor::zeros(charges, Element::f32(), &[1, GRAPH_WIDTH])
                 .map(|tensor| (port, tensor))
                 .map_err(|cause| error(&cause))
         })
@@ -3267,6 +3823,8 @@ fn output(weight: Element, features: u64) -> Formation<dense_output::Entry> {
         }),
         &[
             ("H", HIDDEN),
+            ("SN", 1),
+            ("IN", 0),
             ("F", features),
             ("DS", 0),
             ("DB", bound_extent(weight)),
@@ -3277,12 +3835,6 @@ fn output(weight: Element, features: u64) -> Formation<dense_output::Entry> {
 fn copy() -> Formation<conditioning_overlay::Entry> {
     Formation::new(conditioning_overlay::native_entry(), &[])
 }
-
-/// The records a move point moves at once, here and in a bank form's move
-/// line (`MoveForm`): a whole bank's first shrink moves tens a layer, and
-/// `routed_move` copies `LIST_ROWS` records at a time, so its time grows by
-/// one such pass per `LIST_ROWS` records from here on.
-pub(super) const MOVED_RECORDS: u64 = 32;
 
 fn attend<E: Attention>(layout: KvCodec) -> Result<Formation<E>, ExecutorCostsError> {
     Ok(Formation::new(E::entry(), &attention_values(layout)?))
@@ -3302,9 +3854,9 @@ impl<'p> ChainKernels<'p> {
     fn of(programs: &'p Programs, weight: Element) -> Result<Self, Unformed<ExecutorCostsError>> {
         Ok(Self {
             expand: programs.expand(weight, Rows::Decode)?,
-            attend: programs.kernel(&programs.dense)?,
-            output: programs.kernel(&programs.output)?,
-            copy: programs.kernel(&programs.copy)?,
+            attend: programs.kernel(&programs.walk().dense)?,
+            output: programs.kernel(&programs.walk().output)?,
+            copy: programs.kernel(&programs.walk().copy)?,
         })
     }
 }
@@ -3328,7 +3880,7 @@ impl ChainOperands {
     /// and `depth` tokens of dense history, its weights and history along
     /// `route`.
     fn new(
-        device: &Device,
+        charges: &seismic::Charges,
         backings: &mut Backings,
         weight: Element,
         features: u64,
@@ -3338,7 +3890,7 @@ impl ChainOperands {
     ) -> Result<Self, ExecutorCostsError> {
         let [gate_weights, up_weights] = ExpandCase::operands(weight, features, sets)?;
         let [gates, ups, downs, histories] = backings.lay_out(
-            device,
+            charges,
             route,
             [
                 gate_weights,
@@ -3348,12 +3900,12 @@ impl ChainOperands {
             ],
         )?;
         let zeros = |element, extents: &[u64]| {
-            Tensor::zeros(device, element, extents)
+            Tensor::zeros(charges, element, extents)
                 .map_err(|cause| failed("composition chain arguments")(&cause))
         };
         Ok(Self {
-            expand: ExpandCase::over(device, weight, 1, gates, ups)?,
-            attend: AttendCase::over(device, backings, KvCodec::Dense, depth, histories)?,
+            expand: ExpandCase::over(charges, weight, 1, gates, ups)?,
+            attend: AttendCase::over(charges, backings, KvCodec::Dense, depth, histories)?,
             downs,
             down_bound: zeros(Element::f32(), &[bound_extent(weight)])?,
             residual: zeros(Element::f32(), &[1, HIDDEN])?,
@@ -3503,11 +4055,13 @@ fn composition_chain(
                 },
             )
             .map_err(|cause| error(&cause))?;
+        let inject = residual.tensor().slice_leading(0, 0).reshape(&[residual_tensor.extents()[0], 0]);
         let summed = graph
             .enqueue(
                 output_kernel,
                 dense_output::WorkflowArgs {
                     residual: residual.tensor().into(),
+                    inject: (&inject).into(),
                     product: (&product).into(),
                     down_weight: down.tensor().into(),
                     out_rows: rows.tensor().into(),
@@ -3537,15 +4091,15 @@ fn composition_chain(
 fn calls<'f, E: Entry, C: 'f>(
     kernel: impl for<'p> Fn(&'p Programs) -> Result<&'p NativeKernel<E>, Unformed<ExecutorCostsError>>
         + 'f,
-    cases: impl Fn(&Device, &mut Backings) -> Result<Vec<C>, ExecutorCostsError> + 'f,
+    cases: impl Fn(&seismic::Charges, &mut Backings) -> Result<Vec<C>, ExecutorCostsError> + 'f,
     args: for<'a> fn(&'a mut C) -> E::Args<'a>,
-) -> impl FnMut(&Device, &Programs, &mut Backings) -> Result<Point, Unformed<ExecutorCostsError>> + 'f
+) -> impl FnMut(&seismic::Charges, &Programs, &mut Backings) -> Result<Point, Unformed<ExecutorCostsError>> + 'f
 {
-    move |device, programs, backings| {
+    move |charges, programs, backings| {
         let kernel = kernel(programs)?;
-        let mut cases = cases(device, backings).map_err(Unformed::Now)?;
+        let mut cases = cases(charges, backings).map_err(Unformed::Now)?;
         kernel
-            .point(cases.iter_mut().map(args).collect())
+            .point(charges, cases.iter_mut().map(args).collect())
             .map(Point::Kernel)
             .map_err(|error| Unformed::Now(failed(E::NAME)(&error)))
     }
@@ -3565,10 +4119,10 @@ fn launch_graph_point<T: Times>(
         &[("calls", GRAPH_CALLS as u64), ("width", GRAPH_WIDTH)],
         &[("timing", timing_ordinal(timing))],
     );
-    let mut build = |device: &Device, formed: &Programs, _: &mut Backings| {
-        let copy = formed.kernel(&formed.copy)?;
-        launch_graph(device, copy)
-            .and_then(|graph| graph.point(timing))
+    let mut build = |charges: &seismic::Charges, formed: &Programs, _: &mut Backings| {
+        let copy = formed.kernel(&formed.walk().copy)?;
+        launch_graph(charges, copy)
+            .and_then(|graph| graph.point(charges, timing))
             .map_err(Unformed::Now)
     };
     let share = match timing {
@@ -3592,6 +4146,8 @@ enum Step {
     Chain,
     /// A format's matrix throughput.
     Matrix(Element),
+    /// The decode form's row line (4-row and 8-row GEMV slope and intercept).
+    DecodeLine,
 }
 
 /// A point of a weight rate: its pilot, its calls over one argument set,
@@ -3638,6 +4194,31 @@ impl Step {
     fn streams(self) -> bool {
         matches!(self, Self::WeightRate(_, format, Pass::Rate) if format != Element::bf16())
     }
+
+    /// How many timed points this step visits.
+    fn points(self) -> usize {
+        match self {
+            Self::DecodeLine => DECODE_LINE_ROWS.len(),
+            _ => 1,
+        }
+    }
+
+    /// The figure this step reads, which the costs price from the others
+    /// where it ended ([`Cannot`]); none for the figures the costs require
+    /// ([`Required`]), whose ending is the walk's own.
+    fn unobtainable(self, walk: &Walk<'_>, cannot: Cannot, error: &ExecutorCostsError) -> Option<Unobtainable> {
+        let figure = match self {
+            Self::WeightRate(0, format, Pass::Rate) if format == Element::bf16() => return None,
+            Self::WeightRate(route, format, _) if format == Element::bf16() => Derived::ActivationRate(walk.routes[route].route),
+            Self::WeightRate(route, format, _) => Derived::WeightRate(walk.routes[route].route, format),
+            Self::Matrix(format) if format == Element::bf16() => Derived::ActivationMatrix,
+            Self::Matrix(format) => Derived::MatrixThroughput(format),
+            Self::DecodeLine => Derived::DecodeLine,
+            Self::Rung(layout, _) => Derived::History(layout),
+            Self::Launch(_) | Self::Chain => return None,
+        };
+        Some(Unobtainable { figure, step: self.to_string(), cannot, reason: error.to_string() })
+    }
 }
 
 impl fmt::Display for Step {
@@ -3652,6 +4233,7 @@ impl fmt::Display for Step {
             }
             Self::Chain => formatter.write_str("the composition chain"),
             Self::Matrix(format) => write!(formatter, "the {} matrix throughput", format.name()),
+            Self::DecodeLine => formatter.write_str("the decode line"),
         }
     }
 }
@@ -3690,7 +4272,7 @@ fn plan(routes: &[&Route], formats: &[Element]) -> Vec<Step> {
         .filter(|format| *format != activation)
         .collect::<Vec<_>>();
     let (device, host): (Vec<usize>, Vec<usize>) =
-        (0..routes.len()).partition(|&index| routes[index].storage == OperandStorage::Device);
+        (0..routes.len()).partition(|&index| routes[index].storage == Storage::Device);
     let first_rungs = |layout| {
         [Rung::Pilot, Rung::Depth(0), Rung::Depth(1)].map(move |rung| Step::Rung(layout, rung))
     };
@@ -3705,6 +4287,7 @@ fn plan(routes: &[&Route], formats: &[Element]) -> Vec<Step> {
     steps.extend(first_rungs(KvCodec::Dense));
     steps.push(Step::Chain);
     steps.push(Step::Matrix(activation));
+    steps.push(Step::DecodeLine);
     steps.extend(first_rungs(KvCodec::AffineK8V4));
     steps.extend([GraphTiming::Waited, GraphTiming::Queued].map(Step::Launch));
     steps.extend(
@@ -3720,10 +4303,10 @@ fn plan(routes: &[&Route], formats: &[Element]) -> Vec<Step> {
             );
         }
     }
+    steps.extend(others.iter().map(|&format| Step::Matrix(format)));
     steps.extend(HISTORY_LAYOUTS.into_iter().flat_map(|layout| {
         (FIRST_RUNGS..HISTORY_DEPTHS.len()).map(move |index| Step::Rung(layout, Rung::Depth(index)))
     }));
-    steps.extend(others.iter().map(|&format| Step::Matrix(format)));
     steps
 }
 
@@ -3752,28 +4335,39 @@ fn walk<T: Times>(
     times: &mut T,
     part: CostWalk,
 ) -> Result<Walked<T::Missing>, Stop<T::Missing>> {
+    // Keep decoded kernel bundles pinned for the duration of the walk so
+    // `ExecutorCosts::stored` and measurement walks decode each bundle once
+    // rather than re-running SHA-256 + deserialization on every point.
+    let _planning = seismic::PlanningSession::begin();
     let backend = executor.backend();
     let formats = &measured_formats(backend);
-    let largest = executor.limits().max_allocation.value;
+    let largest = executor.limits().max_allocation.bytes();
     let chain = chain_element(backend).ok_or_else(|| {
-        Stop::Failed(ExecutorCostsError(format!(
+        Stop::Failed(ExecutorCostsError::new(format!(
             "{CHAIN_FORMAT:?} has no resident form on {}",
             backend.as_str()
         )))
     })?;
-    let programs = ProgramSet::new(backend, Sizes::of(backend), formats, chain, largest)?;
+    let programs = ProgramSet::new(
+        backend,
+        executor.forms_tensor_operations(),
+        Sizes::of(executor),
+        formats,
+        chain,
+        largest,
+        &[],
+    )?;
     let (routes, placements) = Route::all(topology, executor)?;
     let routes = routes.iter().collect::<Vec<_>>();
     let mut steps = plan(&routes, formats);
-    // Each step is one point, after the probe.
-    let points = 1 + steps.len();
+    let points = 1 + steps.iter().map(|step| step.points()).sum::<usize>();
     let through = part.through(&steps);
     let walk = Walk {
-        copy: programs.copy.identity()?,
+        copy: programs.walk().copy.identity()?,
         programs,
         cache: largest_cache(topology, executor),
         largest,
-        room: rotation_room(topology, routes[0]),
+        room: rotation_room(routes[0]),
         // What shapes are sized to from records (a history rung, the
         // composition chain): a whole plan's equal part of a job's time. It
         // keys their records, so a start derives it from the same plan and
@@ -3783,7 +4377,7 @@ fn walk<T: Times>(
         point_seconds: MEASUREMENT_SECONDS / points as f64,
         routes,
     };
-    let probe = walk.probe(Share::UNFORECAST.required(), times)?;
+    let probe = walk.probe(Share::UNFORECAST, times)?;
     let mut read = Read::new(walk.routes.len(), probe);
     let mut pending = false;
     let mut missing = None;
@@ -3805,10 +4399,6 @@ fn walk<T: Times>(
         let share = match T::MEASURES {
             true => Share::UNFORECAST.before(walk.ahead(&steps[index + 1..], &read)),
             false => Share::UNFORECAST,
-        };
-        let share = match step.required() {
-            true => share.required(),
-            false => share,
         };
         let outcome = walk.step(step, share, &mut read, times);
         // A route other than device storage's first, which every step but
@@ -3832,9 +4422,16 @@ fn walk<T: Times>(
                             missing = Some(key);
                         }
                     }
-                    Stop::Failed(error) => failures.push(failed(&step.to_string())(&error)),
+                    Stop::Failed(error) => {
+                        read.unobtainable.extend(step.unobtainable(&walk, Cannot::Failed, &error));
+                        failures.push(failed(&step.to_string())(&error));
+                    }
                     // The point's own outcome reports it.
-                    Stop::Point(_) | Stop::Expired => {}
+                    Stop::Point(error) => read.unobtainable.extend(step.unobtainable(&walk, Cannot::Point, &error)),
+                    Stop::Expired => {}
+                    // Logical device is dead: abort the walk immediately so no subsequent
+                    // points are attempted or have their AttemptMarkers poisoned.
+                    Stop::DeviceLost(error) => return Err(Stop::DeviceLost(error)),
                 }
             }
         }
@@ -3853,7 +4450,7 @@ pub(super) fn walk_points(topology: &DeviceTopology, executor: &Executor, part: 
     let (routes, _) = Route::all(topology, executor)?;
     let routes = routes.iter().collect::<Vec<_>>();
     let steps = plan(&routes, &measured_formats(executor.backend()));
-    Ok(1 + part.through(&steps))
+    Ok(1 + steps[..part.through(&steps)].iter().map(|step| step.points()).sum::<usize>())
 }
 
 /// How far a job walks the plan ([`plan`]): to its last figure the costs
@@ -3896,26 +4493,10 @@ struct Walk<'r> {
     point_seconds: f64,
 }
 
-/// What a history rotation along `route` may take: an eighth of the least
-/// of the stores and grants along it ([`ROTATION_SHARE`]).
-fn rotation_room(topology: &DeviceTopology, route: &Route) -> u64 {
-    route
-        .along
-        .iter()
-        .map(|path| {
-            let path = topology
-                .access_path(*path)
-                .expect("a placement's paths belong to its topology");
-            let store = topology
-                .store(path.store())
-                .expect("a path's store belongs to its topology")
-                .capacity()
-                .value;
-            path.grant().map_or(store, |grant| grant.value.min(store))
-        })
-        .min()
-        .expect("a route has a path")
-        / ROTATION_SHARE
+/// What a history rotation along `route` may take: an eighth of `route`'s
+/// static capacity ([`ROTATION_SHARE`]).
+fn rotation_room(route: &Route) -> u64 {
+    route.capacity / ROTATION_SHARE
 }
 
 /// What a walk has read so far, step by step: its probe, and every other
@@ -3934,7 +4515,10 @@ struct Read {
     affine: Ladder,
     chain: Option<ChainRead>,
     activation_matrix: Option<MatrixCosts>,
+    decode_line: Option<DecodeLine>,
     matrices: Vec<(Element, MatrixCosts)>,
+    /// The steps that ended without a figure ([`Unobtainable`]).
+    unobtainable: Vec<Unobtainable>,
 }
 
 /// A history layout's ladder as the walk has read it.
@@ -3962,7 +4546,9 @@ impl Read {
             affine: Ladder::default(),
             chain: None,
             activation_matrix: None,
+            decode_line: None,
             matrices: Vec::new(),
+            unobtainable: Vec::new(),
         }
     }
 
@@ -4038,13 +4624,9 @@ impl Read {
         };
         // A run's device time is its calls' (the launch cost is its share
         // of one); its host time beyond it is the step cost, whose interval
-        // is the host time's beyond the median device time.
+        // is the host time's beyond the median device time, clamped at zero
+        // against cross-run jitter or pipelined overlap.
         let device = launch.median;
-        let beyond = |timing: Timing| MeasuredCost {
-            value: timing.median - device,
-            interval: timing.interval.map(|(low, high)| (low - device, high - device)),
-            samples: timing.samples,
-        };
         let mut formats = self.formats.into_iter();
         Ok(Ok(ExecutorCosts {
             first: RouteCosts {
@@ -4064,6 +4646,7 @@ impl Read {
                 .collect(),
             placements,
             activation_matrix: self.activation_matrix,
+            decode_line: self.decode_line,
             matrices: self.matrices,
             dense: HistoryCosts::new(KvCodec::Dense, self.dense.rungs)?,
             affine: HistoryCosts::new(KvCodec::AffineK8V4, self.affine.rungs)?,
@@ -4075,24 +4658,20 @@ impl Read {
                     .map(|(low, high)| (low / GRAPH_CALLS as f64, high / GRAPH_CALLS as f64)),
                 samples: launch.samples,
             },
-            step_pipelined_seconds: beyond(queued),
-            step_round_trip_seconds: beyond(waited),
+            step_pipelined_seconds: MeasuredCost::beyond(queued, device),
+            step_round_trip_seconds: MeasuredCost::beyond(waited, device),
+            unobtainable: self.unobtainable,
         }))
     }
 }
 
 impl Walk<'_> {
     /// What the points of `later` are forecast to take at least, from what
-    /// `read` holds ([`Ahead`]), each where the walk forecasts it.
-    fn ahead(&self, later: &[Step], read: &Read) -> Ahead {
-        later.iter().fold(Ahead::NONE, |ahead, &step| match self.forecast(step, read) {
-            Some(forecast) => Ahead {
-                all: ahead.all.then(forecast),
-                required: match step.required() {
-                    true => ahead.required.then(forecast),
-                    false => ahead.required,
-                },
-            },
+    /// `read` holds, each where the walk forecasts it: what a point's part
+    /// of the standing points' budget leaves them ([`Measured::within`]).
+    fn ahead(&self, later: &[Step], read: &Read) -> Forecast {
+        later.iter().fold(Forecast::NONE, |ahead, &step| match self.forecast(step, read) {
+            Some(forecast) => ahead.then(forecast),
             None => ahead,
         })
     }
@@ -4118,7 +4697,7 @@ impl Walk<'_> {
                     Ok(Reach::Ends) | Err(_) => None,
                 },
             },
-            Step::WeightRate(..) | Step::Launch(_) => None,
+            Step::WeightRate(..) | Step::Launch(_) | Step::DecodeLine => None,
         }
     }
 
@@ -4135,9 +4714,9 @@ impl Walk<'_> {
         let pilot = rates.pilot.bytes_per_second.value;
         let rotated = pilot / stream > UNROTATED;
         let bytes = expand_weight_bytes(format, rates.pilot.features)?;
-        let sets = weight_sets(self.cache, bytes, rotated);
+        let sets = weight_sets(self.cache, self.routes[index].capacity, bytes, rotated);
         let call = bytes as f64 / pilot.min(stream);
-        Ok(Some((rotated, Forecast { pass: call * sets as f64, bytes: bytes * sets })))
+        Ok(Some((rotated, Forecast { pass: call * sets as f64 })))
     }
 
     /// What `format`'s matrix throughput is forecast to take, once its pilot
@@ -4149,9 +4728,9 @@ impl Walk<'_> {
         let Some((_, rates)) = read.formats[0].iter().find(|(read, _)| *read == format) else {
             return Ok(None);
         };
-        let rows = Rows::Matrix.count(self.programs.sizes) as f64;
+        let rows = Rows::Matrix.count(self.programs.walk().sizes) as f64;
         let pass = rows * call_seconds(format, &rates.pilot);
-        Ok(Some(Forecast { pass, bytes: expand_weight_bytes(format, rates.pilot.features)? }))
+        Ok(Some(Forecast { pass }))
     }
 
     /// The probe ([`Step::probe`]): the activation dtype's rate along device
@@ -4164,7 +4743,7 @@ impl Walk<'_> {
             self.cache,
             true,
             times,
-            share,
+            share.bounded().for_probe(),
         )
     }
 
@@ -4273,6 +4852,9 @@ impl Walk<'_> {
                     read.matrices.push((format, matrix));
                 }
             }
+            Step::DecodeLine => {
+                read.decode_line = Some(decode_line(&self.programs, self.routes[0], times, share)?);
+            }
         }
         Ok(())
     }
@@ -4294,14 +4876,14 @@ impl Walk<'_> {
         share: Share,
     ) -> Result<ChainRead, Stop<T::Missing>> {
         let programs = &self.programs;
-        let chain_format = programs.chain;
+        let chain_format = programs.walk().chain;
         let device_route = self.routes[0];
         let depth = HISTORY_DEPTHS[0];
         let (features, expand_chain) = programs.expand(chain_format);
         let kernels = vec![
             expand_chain.identity()?,
-            programs.dense.identity()?,
-            programs.output.identity()?,
+            programs.walk().dense.identity()?,
+            programs.walk().output.identity()?,
             self.copy.clone(),
         ];
         let ChainShape { sets, layers, forecast } = self.chain_shape(read)?;
@@ -4312,10 +4894,10 @@ impl Walk<'_> {
                 &[("depth", depth), ("sets", sets)],
             ),
             programs,
-            &mut |device: &Device, formed: &Programs, backings: &mut Backings| {
+            &mut |charges: &seismic::Charges, formed: &Programs, backings: &mut Backings| {
                 let kernels = ChainKernels::of(formed, chain_format)?;
                 let operands = ChainOperands::new(
-                    device,
+                    charges,
                     backings,
                     chain_format,
                     features,
@@ -4324,11 +4906,11 @@ impl Walk<'_> {
                     sets,
                 )
                 .map_err(Unformed::Now)?;
-                composition_chain(device, kernels, &operands, layers as usize)
-                    .and_then(|chain| chain.point(GraphTiming::Device))
+                composition_chain(&charges.device(), kernels, &operands, layers as usize)
+                    .and_then(|chain| chain.point(charges, GraphTiming::Device))
                     .map_err(Unformed::Now)
             },
-            share.forecast(forecast),
+            share.forecast(forecast).bounded(),
         )?;
         Ok(ChainRead { timing, layers })
     }
@@ -4336,7 +4918,7 @@ impl Walk<'_> {
     /// The composition chain's shape as `read` sizes it ([`Self::chain`]):
     /// its sets, its layers and its forecast.
     fn chain_shape(&self, read: &Read) -> Result<ChainShape, ExecutorCostsError> {
-        let chain_format = self.programs.chain;
+        let chain_format = self.programs.walk().chain;
         let depth = HISTORY_DEPTHS[0];
         let (features, _) = self.programs.expand(chain_format);
         // A layer's time as the walk's records price it: its projections'
@@ -4354,14 +4936,14 @@ impl Walk<'_> {
                 .canonical_byte_len(&[HIDDEN, features])
                 .map_err(|error| failed("dense_output weights")(&error))?;
         let history_bytes = AttendCase::operand(KvCodec::Dense, depth, 1)?.bytes()?;
-        let line = dense.line(depth as f64, stream);
+        let line = dense.ladder().line(depth as f64, stream);
         let layer = weight_bytes as f64 / stream
             + line.fixed_seconds
             + (depth * token_bytes(KvCodec::Dense)?) as f64 * line.seconds_per_byte
             + launch;
         let most = (GRAPH_CALLS / CHAIN_LAYER_CALLS) as u64;
         let sets = rotation_sets(self.cache, weight_bytes + history_bytes)
-            .min(self.room / history_bytes)
+            .min(self.room / (weight_bytes + history_bytes))
             .clamp(1, most);
         // As many layers as a run holds that leaves a point's share of the
         // job twice the fewest samples that bound a median, at least the
@@ -4373,7 +4955,7 @@ impl Walk<'_> {
         Ok(ChainShape {
             sets,
             layers,
-            forecast: Forecast { pass: layer * layers as f64, bytes: sets * (weight_bytes + history_bytes) },
+            forecast: Forecast { pass: layer * layers as f64 },
         })
     }
 }
@@ -4412,7 +4994,7 @@ impl ChainRead {
     /// Their rows' bytes, a few kilobytes against the weights' megabytes,
     /// are none.
     fn layer(programs: &ProgramSet) -> Result<[Work; CHAIN_LAYER_CALLS], ExecutorCostsError> {
-        let format = programs.chain;
+        let format = programs.walk().chain;
         let (features, _) = programs.expand(format);
         let output = format
             .canonical_byte_len(&[HIDDEN, features])
@@ -4420,18 +5002,18 @@ impl ChainRead {
         Ok([
             Work {
                 weights: vec![Bytes {
-                    format,
+                    format: format_of(format),
                     bytes: expand_weight_bytes(format, features)?,
                 }],
                 row_flops: vec![Flops {
-                    format,
+                    format: format_of(format),
                     flops: 2 * 2 * features * HIDDEN,
                 }],
                 ..Work::default()
             },
             Work {
                 history: Some(HistoryRead {
-                    layout: Some(KvCodec::Dense),
+                    layout: Some(layout_of(KvCodec::Dense)),
                     bytes_per_token: token_bytes(KvCodec::Dense)?,
                     flops_per_token: 2 * KV_HEADS * GROUP * (2 * HEAD_WIDTH),
                     window: None,
@@ -4440,11 +5022,11 @@ impl ChainRead {
             },
             Work {
                 weights: vec![Bytes {
-                    format,
+                    format: format_of(format),
                     bytes: output,
                 }],
                 row_flops: vec![Flops {
-                    format,
+                    format: format_of(format),
                     flops: 2 * features * HIDDEN,
                 }],
                 ..Work::default()
@@ -4454,7 +5036,7 @@ impl ChainRead {
     }
 
     /// The composition ratio: the chain's time over its calls' as `costs`
-    /// price them alone, the chain of `programs` ([`super::estimate::calls_seconds`]), so a step
+    /// price them alone, the chain of `programs` (`seismic::measure::pricing::calls_seconds`), so a step
     /// priced from the same costs is scaled to what composing its calls
     /// takes.
     /// The chain's cost: its timing and one layer's calls of `programs`.
@@ -4477,7 +5059,7 @@ fn weight_rate<T: Times>(
 ) -> Result<WeightRate, Stop<T::Missing>> {
     let (features, formation) = programs.expand(format);
     let bytes = expand_weight_bytes(format, features)?;
-    let sets = weight_sets(cache, bytes, rotated);
+    let sets = weight_sets(cache, route.capacity, bytes, rotated);
     let timing = times.time(
         PointSpec::new(
             vec![formation.identity()?],
@@ -4487,14 +5069,14 @@ fn weight_rate<T: Times>(
         programs,
         &mut calls::<dense_expand::Entry, _>(
             move |formed: &Programs| formed.expand(format, Rows::Decode),
-            move |device, backings| {
-                ExpandCase::new(device, backings, format, route, 1, features, sets)
+            move |charges, backings| {
+                ExpandCase::new(charges, backings, format, route, 1, features, sets)
             },
             ExpandCase::args,
         ),
         // Host memory is timed with no compile sharing the host.
         match route.storage {
-            OperandStorage::Device => share,
+            Storage::Device => share,
             _ => share.on_host(),
         },
     )?;
@@ -4504,14 +5086,23 @@ fn weight_rate<T: Times>(
     })
 }
 
+/// The part of a route's static capacity that a weight-rate rotation may take
+/// at most: a quarter of the route's capacity, so small-memory GPUs or
+/// low-RAM iGPUs never request a 1 GiB rotation that exceeds what their heap
+/// can hold, while any `>= 4.5 GiB` route still spans the full
+/// `CACHE_MULTIPLE * UNREPORTED_CACHE` (1 GiB).
+const WEIGHT_ROTATION_SHARE: u64 = 4;
+
 /// The argument sets a weight rate's calls, each reading `bytes`, take:
-/// those that span the cache where `rotated`, else one.
-fn weight_sets(cache: u64, bytes: u64, rotated: bool) -> u64 {
-    if rotated {
-        rotation_sets(cache, bytes)
-    } else {
-        1
+/// those that span the cache where `rotated`, bounded by `route_capacity /
+/// WEIGHT_ROTATION_SHARE` (at least one set), else one.
+fn weight_sets(cache: u64, route_capacity: u64, bytes: u64, rotated: bool) -> u64 {
+    if !rotated {
+        return 1;
     }
+    let budget = route_capacity / WEIGHT_ROTATION_SHARE;
+    let fit = (budget / bytes.max(1)).max(1);
+    rotation_sets(cache, bytes).min(fit)
 }
 
 /// The point entries of a `dense_expand` call at F `features` over `sets`
@@ -4532,7 +5123,7 @@ fn matrix<T: Times>(
     share: Share,
 ) -> Result<MatrixCosts, Stop<T::Missing>> {
     let (features, formation) = programs.expand(format);
-    let rows = Rows::Matrix.count(programs.sizes);
+    let rows = Rows::Matrix.count(programs.walk().sizes);
     let timing = times.time(
         PointSpec::new(
             vec![formation.identity()?],
@@ -4542,8 +5133,8 @@ fn matrix<T: Times>(
         programs,
         &mut calls::<dense_expand::Entry, _>(
             move |formed: &Programs| formed.expand(format, Rows::Matrix),
-            move |device, backings| {
-                ExpandCase::new(device, backings, format, route, rows, features, 1)
+            move |charges, backings| {
+                ExpandCase::new(charges, backings, format, route, rows, features, 1)
             },
             ExpandCase::args,
         ),
@@ -4556,6 +5147,115 @@ fn matrix<T: Times>(
         flops: MeasuredCost::rate(flops, &timing),
         features,
     })
+}
+
+/// The two row counts [`Step::DecodeLine`] times on the chain format's
+/// `dense_output` projection to fit its [`DecodeLine`]: the multi-row decode
+/// widths that speculative verification (MTP / n-gram) and front passes run.
+const DECODE_LINE_ROWS: [u64; 2] = [4, 8];
+
+/// Fit a [`DecodeLine`] (`fixed >= 0`, `row >= 0`) from the measured 4-row
+/// (`t4`) and 8-row (`t8`) timings of a projection doing `one_row_flops` FLOPs
+/// per row: `row = (t8.median - t4.median) / (4.0 * one_row_flops)` and
+/// `fixed = t4.median / one_row_flops - 4.0 * row`.
+///
+/// Models the physical regimes:
+/// - Resolved slope (`t8 > t4` and `fixed >= 0`): exact two-point fit.
+/// - Flat / tile-quantized (`t8 <= t4`): the cost is not guaranteed monotone
+///   in rows inside one MMA tile — e.g. on RTX 3090 CUDA `q4k@mma16`, 4 rows
+///   measured 95.744 us [94.208, 97.792] while 8 rows measured 88.064 us
+///   [87.381, 90.453] (disjoint intervals). For `t8 <= t4`, the constrained
+///   least-squares (KKT) solution to `fixed >= 0, row >= 0` is `row = 0`,
+///   `fixed = 0.5 * (t4.median + t8.median) / one_row_flops`.
+/// - Zero intercept within noise (`t8 > t4`, `fixed < 0`, both timings carry
+///   confidence intervals, and `2 * hi4 >= lo8`): `fixed = 0`,
+///   `row = t8.median / (8 * one_row_flops)`. When either timing has no
+///   confidence interval (`None`, e.g. too few samples to bound one), there is
+///   no noise bound and `fixed < 0` returns an error stating that explicitly.
+/// - Super-linear beyond noise (`2 * hi4 < lo8`), or non-finite/non-positive
+///   inputs: returns an error.
+fn fit_decode_line(
+    t4: &Timing,
+    t8: &Timing,
+    one_row_flops: f64,
+) -> Result<DecodeLine, ExecutorCostsError> {
+    let valid_interval = |interval: Option<(f64, f64)>| match interval {
+        Some((lo, hi)) => lo.is_finite() && hi.is_finite() && lo >= 0.0 && hi >= lo,
+        None => true,
+    };
+    if !t4.median.is_finite()
+        || !t8.median.is_finite()
+        || !valid_interval(t4.interval)
+        || !valid_interval(t8.interval)
+        || t4.median <= 0.0
+        || t8.median <= 0.0
+        || !one_row_flops.is_finite()
+        || one_row_flops <= 0.0
+    {
+        return Err(ExecutorCostsError::new(format!(
+            "decode line inputs are not finite positive numbers (t4={t4:?}, t8={t8:?}, flops={one_row_flops})"
+        )));
+    }
+    if t8.median <= t4.median {
+        return Ok(DecodeLine {
+            fixed: 0.5 * (t4.median + t8.median) / one_row_flops,
+            row: 0.0,
+        });
+    }
+    let row = (t8.median - t4.median) / (4.0 * one_row_flops);
+    let fixed = t4.median / one_row_flops - 4.0 * row;
+    if !row.is_finite() || !fixed.is_finite() {
+        return Err(ExecutorCostsError::new(format!(
+            "decode line fit is non-finite (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP)"
+        )));
+    }
+    if fixed >= 0.0 {
+        return Ok(DecodeLine { fixed, row });
+    }
+    match (t4.interval, t8.interval) {
+        (Some((_, hi4)), Some((lo8, _))) if 2.0 * hi4 >= lo8 => Ok(DecodeLine {
+            fixed: 0.0,
+            row: t8.median / (8.0 * one_row_flops),
+        }),
+        (Some((lo4, hi4)), Some((lo8, hi8))) => Err(ExecutorCostsError::new(format!(
+            "decode line has negative intercept beyond measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from 4-row [{lo4:.6e}, {hi4:.6e}] s, 8-row [{lo8:.6e}, {hi8:.6e}] s)"
+        ))),
+        _ => Err(ExecutorCostsError::new(format!(
+            "decode line has negative intercept with no confidence interval to bound measurement noise (fixed={fixed:.6e} s/FLOP, row={row:.6e} s/FLOP from t4={t4:?}, t8={t8:?})"
+        ))),
+    }
+}
+
+/// The decode row line of the chain format's ([`CHAIN_FORMAT`])
+/// `dense_output` projection along `route`, fitted from 4 and 8 rows over one
+/// argument set.
+///
+/// Uses the single-projection `dense_output` kernel on the quantized chain
+/// format (Q4_K) rather than `dense_expand` (which fuses gate + up) or bf16,
+/// reusing the device route's weight backing.
+fn decode_line<T: Times>(
+    programs: &ProgramSet,
+    route: &Route,
+    times: &mut T,
+    share: Share,
+) -> Result<DecodeLine, Stop<T::Missing>> {
+    let format = programs.walk().chain;
+    let (features, _) = programs.expand(format);
+    let identity = programs.walk().output.identity()?;
+    let point = weight_point(features, 1, route);
+    let [r4, r8] = DECODE_LINE_ROWS;
+    let spec = |rows: u64| PointSpec::new(vec![identity.clone()], &[("rows", rows)], &point);
+    let build_for = |rows: u64| {
+        calls::<dense_output::Entry, _>(
+            |formed: &Programs| formed.decode_line(),
+            move |charges, backings| OutputCase::new(charges, backings, format, route, rows, features, 1),
+            OutputCase::args,
+        )
+    };
+    let flops = 2.0 * (features * HIDDEN) as f64;
+    let t4 = times.time(spec(r4), programs, &mut build_for(r4), share)?;
+    let t8 = times.time(spec(r8), programs, &mut build_for(r8), share)?;
+    fit_decode_line(&t4, &t8, flops).map_err(Stop::Point)
 }
 
 impl Walk<'_> {
@@ -4606,7 +5306,7 @@ impl Walk<'_> {
         );
         let mut build = calls::<E, _>(
             |formed: &Programs| formed.kernel(E::formed(formed)),
-            move |device, backings| AttendCase::new(device, backings, layout, route, depth, sets),
+            move |charges, backings| AttendCase::new(charges, backings, layout, route, depth, sets),
             E::args,
         );
         let timing = match forecast {
@@ -4668,7 +5368,7 @@ impl Walk<'_> {
                 if call > self.point_seconds {
                     return Ok(Reach::Ends);
                 }
-                Some(Forecast { pass: call * sets as f64, bytes: sets * depth * per_token })
+                Some(Forecast { pass: call * sets as f64 })
             }
             _ => None,
         };
@@ -4692,7 +5392,7 @@ pub(super) fn executor_identity(
     executor: &Executor,
 ) -> Result<Identity, ExecutorCostsError> {
     topology.executor_identity(executor.id()).ok_or_else(|| {
-        ExecutorCostsError(format!(
+        ExecutorCostsError::new(format!(
             "executor {} is not of the topology's revision",
             executor.selector()
         ))
@@ -4705,11 +5405,11 @@ pub(super) fn executor_identity(
 /// walk's kernels formed with the first, [`ProgramSet::form`]), times it at
 /// the sustained clock for its part of its time left ([`Measured::within`])
 /// or until its median is resolved, and stores its record; `visit` is told
-/// what became of each point as soon as it is known. A standing point its
-/// time ends before any sample is priced ([`unreached`]), unless it reads a
-/// required figure; that one and a load's expire ([`Outcome::Expired`]),
-/// unrecorded. The device holds no path limit: a walk passes over a
-/// placement's paths by holding them. The walks share
+/// what became of each point as soon as it is known. A point reached once
+/// the job's time has ended is not begun ([`Outcome::Expired`]) and stays
+/// unrecorded; one begun is timed to its end. A walk allocates a route's
+/// operands confined to its kind
+/// ([`Route::place`]). The walks share
 /// the job's kernels and backings, so a point one walk stored another
 /// loads.
 pub(super) struct Walks<'a, 'd> {
@@ -4719,14 +5419,16 @@ pub(super) struct Walks<'a, 'd> {
 }
 
 impl<'a, 'd> Walks<'a, 'd> {
-    /// The walks of a job on `device` whose time ends at `deadlines`, or
-    /// why its executor has no records: it is not of its own topology's
-    /// revision.
+    /// The walks of a job on `device` whose time ends at `deadlines`, its
+    /// points allocating through `charges`, of that device; or why its
+    /// executor has no records: it is not of its own topology's revision.
     pub(super) fn new(
         measurer: &'a mut Measurer,
         device: &'d Device,
+        charges: &'d seismic::Charges,
         store: &'a dyn RecordStore<PointKey>,
         deadlines: JobDeadlines,
+        program_set: ProgramSet,
         attempting: &'a mut dyn FnMut(&PointKey) -> Attempt,
         visit: &'a mut Visit<'a>,
     ) -> Result<Self, ExecutorCostsError> {
@@ -4739,16 +5441,27 @@ impl<'a, 'd> Walks<'a, 'd> {
             },
             measurer,
             device,
+            charges,
             attempting,
+            program_set,
             programs: std::cell::OnceCell::new(),
             backings: Backings::default(),
             visit,
             deadlines,
+            sampled: 0.,
             whose: Whose::Standing,
+            bounded: false,
             left: 0,
-            ahead: Ahead::NONE,
+            ahead: Forecast::NONE,
+            device_lost: false,
         };
         Ok(Self { topology, executor, measured })
+    }
+
+    /// Whether a point in this job observed a terminal `ExecutionError::DeviceLost`,
+    /// requiring the job to abort without attempting any further points on the dead device.
+    pub(super) fn device_lost(&self) -> bool {
+        self.measured.device_lost
     }
 
     /// Begin a request's points: `whose` they are, and `left` of theirs
@@ -4756,6 +5469,15 @@ impl<'a, 'd> Walks<'a, 'd> {
     pub(super) fn begin(&mut self, whose: Whose, left: usize) {
         self.measured.whose = whose;
         self.measured.left = left;
+        self.measured.bounded = false;
+    }
+
+    /// Sample the points of the request begun to the fewest samples that
+    /// bound their medians whatever their part of the time, only the job's
+    /// deadline ending one sooner ([`Measure::bounded`]): for a figure whose
+    /// interval its reading needs.
+    pub(super) fn bounded(&mut self) {
+        self.measured.bounded = true;
     }
 
     /// The records the job stores into.
@@ -4769,12 +5491,23 @@ impl<'a, 'd> Walks<'a, 'd> {
     /// the probe could not be read outside its points' timings (its figure
     /// stays priced).
     pub(super) fn walk(&mut self, part: CostWalk) -> (Option<ExecutorCostsError>, Vec<ExecutorCostsError>) {
+        if self.measured.device_lost {
+            return (None, Vec::new());
+        }
         let walked = walk(&self.topology, &self.executor, &mut self.measured, part);
         // No point after the walk is timed beside a release it began.
         self.measured.backings.settle();
         match walked {
             Ok(walked) => (None, walked.failures),
             Err(Stop::Point(_) | Stop::Expired) => (None, Vec::new()),
+            Err(Stop::DeviceLost(error)) => {
+                // If `DeviceLost` was observed inside `Measured::tell`, the failing point's
+                // `Visit` callback already reported `MeasureFailure::Point`. Only surface an
+                // ended-walk error if it originated outside any visited point (e.g. restore).
+                let ended = (!self.measured.device_lost).then_some(error);
+                self.measured.device_lost = true;
+                (ended, Vec::new())
+            }
             Err(Stop::Failed(error)) => (Some(error), Vec::new()),
             Err(Stop::Missing(never)) => match never {},
         }
@@ -4785,24 +5518,31 @@ impl<'a, 'd> Walks<'a, 'd> {
         self.measured.device
     }
 
+    /// What the job's points allocate through ([`Measured::charges`]).
+    pub(super) fn charges(&self) -> &'d seismic::Charges {
+        self.measured.charges
+    }
+
     /// Take the point `key` by `make`, on the job's device, under the job's
     /// attempts and its time: a point no timing loop measures. What `make`
     /// returns is stored and told as the walks' records are; why it fails
     /// is told, nothing stored, and the next job attempts it again.
-    pub(super) fn record(&mut self, key: PointKey, make: impl FnOnce(&'d Device) -> Result<Record, String>) {
+    pub(super) fn record(&mut self, key: PointKey, make: impl FnOnce(&seismic::Charges) -> Result<Record, String>) {
+        if self.measured.device_lost {
+            return;
+        }
         let began = std::time::Instant::now();
-        let (_, deadline) = self.measured.next(0.);
+        let _ = self.measured.next(0., false);
         let measured = &mut self.measured;
         let store = measured.records.store;
-        if std::time::Instant::now() >= deadline {
-            let kept = measured.kept(&key, Outcome::<String, String>::Expired, store, false);
-            return measured.tell(key, kept, began);
+        if measured.deadlines.remaining().is_zero() {
+            return measured.tell(key, Outcome::<String, String>::Expired, began, None);
         }
-        let made = match (measured.attempting)(&key) {
-            Attempt::Skip(reason) => Ok(Record::Unobtainable { reason }),
-            Attempt::Proceed => make(measured.device),
+        let (made, record) = match (measured.attempting)(&key) {
+            Attempt::Skip(reason) => (None, Ok(Record::Unobtainable { reason })),
+            Attempt::Proceed => (Some(std::time::Instant::now()), make(measured.charges)),
         };
-        let stored = made.and_then(|record| {
+        let stored = record.and_then(|record| {
             store.store(&key, &record).map_err(|error| error.to_string())?;
             Ok(record)
         });
@@ -4811,12 +5551,73 @@ impl<'a, 'd> Walks<'a, 'd> {
             Ok(Record::Unobtainable { reason }) => Outcome::Skipped(reason),
             Err(reason) => Outcome::<String, String>::Failed(reason),
         };
-        measured.tell(key, (outcome, false), began);
+        measured.tell(key, outcome, began, made);
     }
 
     /// The job's executor's identity, every point's key's.
     pub(super) fn identity(&self) -> Identity {
         self.measured.records.executor.clone()
+    }
+
+    /// Time a convert point under `key`, consuming `form`'s kernel from the
+    /// job's single `ProgramSet` worker-pool formation, its record kept in
+    /// `store`. Returns whether the point was freshly measured.
+    ///
+    /// Holds parallel shader formation (`quiet(true)`) while timing because
+    /// `routed_land` reads host-shared control words under `system_scope`
+    /// fences, which contend with concurrent Metal shader compiles on unified
+    /// memory.
+    pub(super) fn time_convert_in<F>(
+        &mut self,
+        key: PointKey,
+        form: &ConvertForm,
+        store: &dyn RecordStore<PointKey>,
+        build: F,
+    ) -> bool
+    where
+        F: FnOnce(&NativeKernel<routed_land::Entry>) -> Result<Point, ExecutorCostsError>,
+    {
+        if self.measured.device_lost {
+            return false;
+        }
+        let began = std::time::Instant::now();
+        let (how, ends) = self.measured.next(0., false);
+        let measured = &mut self.measured;
+        let device = measured.device;
+        let program_set = &measured.program_set;
+        let programs = &measured.programs;
+        let host = &mut *measured.attempting;
+        let (mut quiet, mut made) = (None, None);
+        let mut outcomes = measured.measurer.measure_all(
+            vec![(key, || {
+                let formed = &programs.get_or_init(|| program_set.form(device)).programs;
+                let kernel = formed
+                    .converts
+                    .iter()
+                    .find(|(queued, _)| queued == form)
+                    .expect("every ConvertForm measured in a job was queued in ProgramSet")
+                    .1
+                    .wait()
+                    .as_ref()
+                    .map_err(|error| Unformed::Never(error.clone()))?;
+                let point = build(kernel).map_err(Unformed::Now)?;
+                quiet = formed.quiet(true);
+                made = Some(std::time::Instant::now());
+                Ok(point)
+            })],
+            &how,
+            seismic::measure::Deadline::new(Some(ends)),
+            store,
+            &mut |key| {
+                programs.get_or_init(|| program_set.form(device));
+                host(key)
+            },
+        );
+        drop(quiet);
+        let (key, outcome) = outcomes.pop().expect("one point is measured");
+        let fresh = matches!(outcome, Outcome::Measured(_));
+        self.measured.tell(key, outcome, began, made);
+        fresh
     }
 
     /// Time the device point `build` makes under `key`, as the job times a
@@ -4829,84 +5630,104 @@ impl<'a, 'd> Walks<'a, 'd> {
         F: FnOnce() -> Result<Point, Unformed<ExecutorCostsError>>,
     {
         let store = self.measured.records.store;
-        self.time_in(key, host, store, build);
+        let _ = self.time_in(key, host, store, build);
     }
 
     /// [`Self::time`], its record kept in `store` (the job's,
-    /// [`Self::store`], or one that guards it).
-    pub(super) fn time_in<F>(&mut self, key: PointKey, host: bool, store: &dyn RecordStore<PointKey>, build: F)
+    /// [`Self::store`], or one that guards it). Returns whether the point was
+    /// freshly measured.
+    pub(super) fn time_in<F>(&mut self, key: PointKey, host: bool, store: &dyn RecordStore<PointKey>, build: F) -> bool
     where
         F: FnOnce() -> Result<Point, Unformed<ExecutorCostsError>>,
     {
+        if self.measured.device_lost {
+            return false;
+        }
         let began = std::time::Instant::now();
-        let (how, deadline) = self.measured.next(0.);
+        let (how, ends) = self.measured.next(0., false);
         let measured = &mut self.measured;
         let programs = &measured.programs;
-        let mut quiet = None;
+        let (mut quiet, mut made) = (None, None);
         let mut outcomes = measured.measurer.measure_all(
             vec![(key, || {
                 let point = build()?;
-                quiet = Self::quiet(programs, host, deadline)?;
+                quiet = Self::quiet(programs, host);
+                made = Some(std::time::Instant::now());
                 Ok(point)
             })],
             &how,
-            seismic::measure::Deadline::new(Some(deadline)),
+            seismic::measure::Deadline::new(Some(ends)),
             store,
             &mut *measured.attempting,
         );
         drop(quiet);
         let (key, outcome) = outcomes.pop().expect("one point is measured");
-        let kept = self.measured.kept(&key, outcome, store, false);
-        self.measured.tell(key, kept, began);
+        let fresh = matches!(outcome, Outcome::Measured(_));
+        self.measured.tell(key, outcome, began, made);
+        fresh
     }
 
     /// A hold on the walks' formation, where one is forming, for a point
-    /// whose time ends at `deadline` ([`Programs::quiet`]).
-    fn quiet(
-        programs: &std::cell::OnceCell<Formed>,
-        host: bool,
-        deadline: std::time::Instant,
-    ) -> Result<Option<Quiet>, Unformed<ExecutorCostsError>> {
-        programs.get().map_or(Ok(None), |formed| formed.programs.quiet(host, deadline))
+    /// begun ([`Programs::quiet`]).
+    fn quiet(programs: &std::cell::OnceCell<Formed>, host: bool) -> Option<Quiet> {
+        programs.get().and_then(|formed| formed.programs.quiet(host))
     }
 
     /// Time the host point `build` makes under `key` (work on the host's
     /// CPUs, which holds no clock), as [`Self::time`] times a device's,
-    /// with no program of the walks forming beside it.
-    pub(super) fn time_host<W, F>(&mut self, key: PointKey, build: F)
+    /// with no program of the walks forming beside it. Returns whether the
+    /// point was freshly measured.
+    pub(super) fn time_host<W, F>(&mut self, key: PointKey, build: F) -> bool
+    where
+        W: seismic::measure::Work<Error = String, Clock = ()>,
+        F: FnOnce() -> Result<W, Unformed<ExecutorCostsError>>,
+    {
+        let store = self.measured.records.store;
+        self.time_host_in(key, store, build)
+    }
+
+    /// [`Self::time_host`], its record kept in `store`. Returns whether the
+    /// point was freshly measured.
+    pub(super) fn time_host_in<W, F>(&mut self, key: PointKey, store: &dyn RecordStore<PointKey>, build: F) -> bool
     where
         W: seismic::measure::Work<Error = String, Clock = ()>,
         F: FnOnce() -> Result<W, Unformed<ExecutorCostsError>>,
     {
         let began = std::time::Instant::now();
-        let (how, deadline) = self.measured.next(0.);
+        let (how, ends) = self.measured.next(0., false);
         let measured = &mut self.measured;
         let programs = &measured.programs;
-        let store = measured.records.store;
-        let mut quiet = None;
+        let (mut quiet, mut made) = (None, None);
         let mut clocks = seismic::measure::HeldClocks::new(crate::SEARCH_SETTINGS.error_rate, crate::MIN_SAMPLE_SECONDS);
         let mut outcomes = seismic::measure::measure_all(
             vec![(key, || {
-                quiet = Self::quiet(programs, true, deadline)?;
-                build()
+                quiet = Self::quiet(programs, true);
+                let work = build()?;
+                made = Some(std::time::Instant::now());
+                Ok(work)
             })],
             &how,
-            seismic::measure::Deadline::new(Some(deadline)),
+            seismic::measure::Deadline::new(Some(ends)),
             &mut clocks,
             store,
             &mut *measured.attempting,
         );
         drop(quiet);
         let (key, outcome) = outcomes.pop().expect("one point is measured");
-        let kept = self.measured.kept(&key, outcome, store, false);
-        self.measured.tell(key, kept, began);
+        let fresh = matches!(outcome, Outcome::Measured(_));
+        self.measured.tell(key, outcome, began, made);
+        fresh
     }
 
     /// What the walks' points were made in and from, which the job's caller
     /// releases once it has reported the job.
     pub(super) fn held(self) -> Held {
+        // No point is read from here: the formation ends with its compiles
+        // running rather than with the job's time.
+        if let Some(formed) = self.measured.programs.get() {
+            formed.programs.formation.close();
+        }
         Held {
-            platform_cached: self.measured.device.platform_cached(),
             _backings: self.measured.backings,
             _programs: self.measured.programs.into_inner(),
         }
@@ -4936,14 +5757,21 @@ pub(super) fn retraced(
             pending,
         }),
         Ok(Walked { costs: Err(_), missing: Some(key), .. }) => Ok(StoredCosts::Missing(key)),
-        // A required figure whose point is recorded unobtainable: no
-        // estimate is had on this executor.
-        Ok(Walked { costs: Err(unread), missing: None, .. }) => Err(ExecutorCostsError(format!(
-            "the executor's costs require {unread:?}, which cannot be measured on it"
-        ))),
+        // A required figure unread where every point is recorded: one whose
+        // point is recorded unobtainable, so no estimate is had on this
+        // executor, or one past a failure outside a point's timing, which
+        // the error names, as it is the cause.
+        Ok(Walked { costs: Err(unread), missing: None, failures, .. }) => Err(ExecutorCostsError::new(match failures.as_slice() {
+            [] => format!("the executor's costs require {unread:?}, which cannot be measured on it"),
+            failures => format!(
+                "the executor's costs require {unread:?}, unread past its walk's failures: {}",
+                failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+            ),
+        })),
         Err(Stop::Missing(key)) => Ok(StoredCosts::Missing(key)),
         Err(Stop::Point(error) | Stop::Failed(error)) => Err(error),
         Err(Stop::Expired) => unreachable!("timings from records alone have no deadline"),
+        Err(Stop::DeviceLost(_)) => unreachable!("timings from records alone never lose a device"),
     }
 }
 
@@ -4981,10 +5809,11 @@ impl ExecutorCosts {
         let (backings, kernels) = Self::backings(topology, executor)?;
         let process = crate::planning::measurement_process_bytes(
             executor.backend(),
+            Some(executor.driver()),
             kernels,
             topology.shared_ranges_lie_in_device_memory(executor),
         )
-        .map_err(ExecutorCostsError)?;
+        .map_err(ExecutorCostsError::new)?;
         Ok(backings + process)
     }
 
@@ -4995,14 +5824,28 @@ impl ExecutorCosts {
         topology: &DeviceTopology,
         executor: &Executor,
     ) -> Result<(u64, u64), ExecutorCostsError> {
+        let _planning = seismic::PlanningSession::begin();
         let backend = executor.backend();
-        let largest = executor.limits().max_allocation.value;
+        let largest = executor.limits().max_allocation.bytes();
         let chain = chain_element(backend).ok_or_else(|| {
-            ExecutorCostsError(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
+            ExecutorCostsError::new(format!("{CHAIN_FORMAT:?} has no resident form on {}", backend.as_str()))
         })?;
-        let programs = ProgramSet::new(backend, Sizes::of(backend), &measured_formats(backend), chain, largest)?;
+        let converts = match topology.shared_ranges_lie_in_device_memory(executor) {
+            true => ConvertForm::reference(backend)?.into_iter().collect::<Vec<_>>(),
+            false => Vec::new(),
+        };
+        let programs = ProgramSet::new(
+            backend,
+            executor.forms_tensor_operations(),
+            Sizes::of(executor),
+            &measured_formats(backend),
+            chain,
+            largest,
+            &converts,
+        )?;
         let (routes, _) = Route::all(topology, executor)?;
         let weights = programs
+            .walk()
             .expands
             .iter()
             .map(|&(format, features, _)| expand_weight_bytes(format, features))
@@ -5014,7 +5857,11 @@ impl ExecutorCosts {
                 .map_err(|error| failed("dense_output weights")(&error))?
             + AttendCase::operand(KvCodec::Dense, HISTORY_DEPTHS[0], 1)?.bytes()?;
         let set = weights.into_iter().fold(chain_set, u64::max);
-        let rotation = CACHE_MULTIPLE * largest_cache(topology, executor) + 2 * set;
+        let cache = largest_cache(topology, executor);
+        let route_rotation = |route: &Route| {
+            let span = CACHE_MULTIPLE * cache + 2 * set;
+            span.min((route.capacity / WEIGHT_ROTATION_SHARE).max(set))
+        };
         let store = |route: &Route| {
             topology
                 .access_path(route.along[0])
@@ -5023,8 +5870,13 @@ impl ExecutorCosts {
         };
         // The other routes in device storage's store each hold a rotation.
         let device = store(&routes.device);
-        let others = routes.others.iter().filter(|route| store(route) == device).count() as u64;
-        let backings = rotation.max(rotation_room(topology, &routes.device)) + rotation * others;
+        let others: u64 = routes
+            .others
+            .iter()
+            .filter(|route| store(route) == device)
+            .map(&route_rotation)
+            .sum();
+        let backings = route_rotation(&routes.device).max(rotation_room(&routes.device)) + others;
         Ok((backings, programs.kernels()))
     }
 }
@@ -5033,37 +5885,85 @@ impl ExecutorCosts {
 mod tests {
     use super::*;
 
+    /// A host route whose activation rate no record can give is named, and
+    /// one merely unrecorded is not: the second is pending, the first never
+    /// ends ([`ExecutorCosts::unobtainable_along`]).
+    #[test]
+    fn a_host_route_that_cannot_be_read_is_named() {
+        let (device, link) = (super::super::synthetic::kind(0), super::super::synthetic::kind(1));
+        let mut costs = super::super::synthetic::costs();
+        costs.placements.host = Placement { first: device, rest: vec![link] };
+        costs.routes = vec![RouteCosts { route: link, activation: None, formats: Vec::new() }];
+        assert!(!costs.reads_along(Storage::Host));
+        assert!(costs.unobtainable_along(Storage::Host).is_none(), "unrecorded is pending, not unobtainable");
+        costs.unobtainable = vec![Unobtainable {
+            figure: Derived::ActivationRate(link),
+            step: "probe".into(),
+            cannot: Cannot::Point,
+            reason: "recorded unobtainable".into(),
+        }];
+        let unread = costs.unobtainable_along(Storage::Host).expect("the host route is named");
+        assert_eq!(unread.figure, Derived::ActivationRate(link));
+        assert!(unread.to_string().contains("recorded unobtainable"));
+    }
+
     /// A point that touches the host holds the formation between its
-    /// programs: none begins while it is held, and the hold waits for the
-    /// one forming; a hold or a program past the deadline is refused, and a
-    /// program skipped expires for its waiter rather than failing.
+    /// programs: none begins while it is held, and the hold, its point
+    /// begun, waits for the one forming however long it takes. A point waits
+    /// for its kernel however long it forms, no time cutting it; no program
+    /// begins once the walks are done.
     #[test]
     fn a_hold_keeps_the_formation_between_programs() {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
         let programs = Programs {
-            expands: vec![(Element::bf16(), Pending::new(), Pending::new())],
-            output: Pending::new(),
-            dense: Pending::new(),
-            affine: Pending::new(),
-            copy: Pending::new(),
+            walk: Some(FormedWalkPrograms {
+                expands: vec![(Element::bf16(), Pending::new(), Pending::new())],
+                decode_line: Pending::new(),
+                output: Pending::new(),
+                dense: Pending::new(),
+                affine: Pending::new(),
+                copy: Pending::new(),
+            }),
+            converts: Vec::new(),
             formation: Arc::default(),
-            deadline,
             host: false,
         };
-        assert!(programs.formation.begin(deadline), "nothing holds the formation");
+        let pause = std::time::Duration::from_millis(20);
+        let compiling = programs
+            .formation
+            .begin()
+            .expect("nothing holds the formation");
         let held = std::thread::scope(|scope| {
-            let hold = scope.spawn(|| programs.quiet(true, deadline).is_ok());
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let hold = scope.spawn(|| programs.quiet(true).is_some());
+            std::thread::sleep(pause);
             assert!(!hold.is_finished(), "a hold waits for the program forming");
-            programs.formation.end();
+            drop(compiling);
             hold.join().unwrap()
         });
         assert!(held, "the program formed, the hold is taken");
-        let quiet = programs.quiet(true, deadline).unwrap();
-        assert!(!programs.formation.begin(deadline), "no program begins while held, past the deadline");
-        drop(quiet);
-        assert!(!programs.formation.begin(deadline), "no program begins past the deadline, held or not");
-        assert!(matches!(programs.kernel(&programs.copy), Err(Unformed::Expired)), "a skipped program expires");
+        let quiet = programs.quiet(true).expect("a point that touches the host holds the formation");
+        let compiling = std::thread::scope(|scope| {
+            let begun = scope.spawn(|| programs.formation.begin());
+            std::thread::sleep(pause);
+            assert!(!begun.is_finished(), "no program begins while held");
+            drop(quiet);
+            begun
+                .join()
+                .unwrap()
+                .expect("the hold released, the program begins")
+        });
+        std::thread::scope(|scope| {
+            let point = scope.spawn(|| programs.kernel(&programs.walk().copy).is_err());
+            std::thread::sleep(pause);
+            assert!(!point.is_finished(), "a point waits for its kernel forming");
+            programs.walk().copy.set(Err(ExecutorCostsError::new("no kernel")));
+            drop(compiling);
+            assert!(point.join().unwrap(), "a kernel that failed to form never makes its point");
+        });
+        programs.formation.close();
+        assert!(
+            programs.formation.begin().is_none(),
+            "no program begins once the walks are done"
+        );
     }
 
     /// A job's scratch is what it lays out in device storage: on a machine
@@ -5075,7 +5975,7 @@ mod tests {
         let executor =
             topology.executors().iter().find(|executor| executor.backend() == seismic::BackendName::Cuda).unwrap();
         let (routes, _) = Route::all(&topology, executor).unwrap();
-        let room = rotation_room(&topology, &routes.device);
+        let room = rotation_room(&routes.device);
         let (scratch, _) = ExecutorCosts::backings(&topology, executor).unwrap();
         assert!(!routes.others.is_empty(), "the 3090 has a host-backed route");
         assert!(scratch >= room && scratch < 2 * room, "scratch {scratch}, the device route's room {room}");
@@ -5108,13 +6008,13 @@ mod tests {
         )
         .unwrap();
         let price = |depth: f64| {
-            let line = history.line(depth, 1e9);
+            let line = history.ladder().line(depth, 1e9);
             line.fixed_seconds + depth * per_token * line.seconds_per_byte
         };
         for depth in [4096., 12000., 16384., 24576., 65536.] {
             assert!((price(depth) / at(depth) - 1.).abs() < 1e-9, "{depth}");
         }
-        assert!((history.line(65536., 1e9).seconds_per_byte * 200e9 - 1.).abs() < 1e-9);
+        assert!((history.ladder().line(65536., 1e9).seconds_per_byte * 200e9 - 1.).abs() < 1e-9);
     }
 
     /// A rung that reads faster than one below it is priced at the slower
@@ -5134,10 +6034,10 @@ mod tests {
             vec![cost(2e-3), cost(1.5e-3), cost(4e-3)],
         )
         .unwrap();
-        let flat = history.line(12000., 1e9);
+        let flat = history.ladder().line(12000., 1e9);
         assert_eq!(flat.seconds_per_byte, 0.);
         assert_eq!(flat.fixed_seconds, 2e-3);
-        let rising = history.line(24576., 1e9);
+        let rising = history.ladder().line(24576., 1e9);
         let between = (HISTORY_DEPTHS[2] - HISTORY_DEPTHS[1]) as f64 * per_token;
         assert!((rising.seconds_per_byte * between / 2e-3 - 1.).abs() < 1e-12);
     }
@@ -5157,13 +6057,13 @@ mod tests {
             }],
         )
         .unwrap();
-        let line = one.line(65536., 1e9);
+        let line = one.ladder().line(65536., 1e9);
         assert_eq!(line.fixed_seconds, 0.);
         assert!((line.seconds_per_byte * HISTORY_DEPTHS[0] as f64 * per_token / 2e-3 - 1.).abs() < 1e-12);
         let none = HistoryCosts::new(KvCodec::Dense, Vec::new()).unwrap();
         assert_eq!(
-            none.line(65536., 1e9),
-            HistoryLine {
+            none.ladder().line(65536., 1e9),
+            pricing::HistoryLine {
                 fixed_seconds: 0.,
                 seconds_per_byte: 1e-9,
             }
@@ -5178,10 +6078,10 @@ mod tests {
         let route = |storage| Route {
             route: crate::assessment::fixtures::kind(0),
             storage,
-            passed: Vec::new(),
             along: Vec::new(),
+            capacity: 0,
         };
-        let (device, upload) = (route(OperandStorage::Device), route(OperandStorage::Upload));
+        let (device, upload) = (route(Storage::Device), route(Storage::Upload));
         let (bf16, f32) = (Element::bf16(), Element::f32());
         let steps = plan(&[&device, &upload], &[bf16, f32]);
         let first = |layout| {
@@ -5190,7 +6090,7 @@ mod tests {
         let deeper = |layout| (2..HISTORY_DEPTHS.len()).map(move |index| Step::Rung(layout, Rung::Depth(index)));
         let mut expected = vec![Step::Launch(GraphTiming::Device)];
         expected.extend(first(KvCodec::Dense));
-        expected.extend([Step::Chain, Step::Matrix(bf16)]);
+        expected.extend([Step::Chain, Step::Matrix(bf16), Step::DecodeLine]);
         expected.extend(first(KvCodec::AffineK8V4));
         expected.extend([
             Step::Launch(GraphTiming::Waited),
@@ -5199,8 +6099,8 @@ mod tests {
             Step::WeightRate(0, f32, Pass::Pilot),
             Step::WeightRate(0, f32, Pass::Rate),
         ]);
-        expected.extend(deeper(KvCodec::Dense).chain(deeper(KvCodec::AffineK8V4)));
         expected.push(Step::Matrix(f32));
+        expected.extend(deeper(KvCodec::Dense).chain(deeper(KvCodec::AffineK8V4)));
         assert_eq!(steps, expected);
     }
 
@@ -5213,9 +6113,16 @@ mod tests {
         let costs = crate::assessment::fixtures::costs();
         let backend = seismic::BackendName::Cpu;
         let chain = chain_element(backend).unwrap();
-        let programs =
-            ProgramSet::new(backend, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34)
-                .unwrap();
+        let programs = ProgramSet::new(
+            backend,
+            false,
+            Sizes::for_kind(backend, seismic::ExecutorKind::Cpu),
+            &measured_formats(backend),
+            chain,
+            1 << 34,
+            &[],
+        )
+        .unwrap();
         let (features, _) = programs.expand(chain);
         let depth = HISTORY_DEPTHS[0] as f64;
         let launch = 5e-6;
@@ -5309,6 +6216,7 @@ mod tests {
         let derived = costs.derived(seismic::BackendName::Cpu);
         for figure in [
             Derived::ActivationMatrix,
+            Derived::DecodeLine,
             Derived::History(KvCodec::Dense),
             Derived::History(KvCodec::AffineK8V4),
         ] {
@@ -5333,22 +6241,34 @@ mod tests {
         }
     }
 
-    /// A CPU's projections are sized to its arithmetic, every other
-    /// backend's to a GPU's: a CPU measures F 4096 and its throughput at the
-    /// 8 rows a decode step is priced at most, so no point's call takes
-    /// seconds.
+    /// A CPU's projections are sized to its arithmetic, Vulkan integrated GPUs
+    /// to bounded desktop-safe matrix dimensions, and discrete GPUs / Apple
+    /// Metal to full GPU sizes.
     #[test]
     fn a_cpus_projections_are_sized_to_its_arithmetic() {
         for backend in seismic::BackendName::ALL {
-            let sizes = Sizes::of(backend);
-            if backend == seismic::BackendName::Cpu {
-                assert_eq!(sizes.features, HIDDEN);
-                assert_eq!(
-                    sizes.matrix_rows,
-                    crate::operators::attention::graph::DECODE_ROWS
-                );
-            } else {
-                assert_eq!((sizes.features, sizes.matrix_rows), (16384, 512));
+            for kind in [
+                seismic::ExecutorKind::Cpu,
+                seismic::ExecutorKind::IntegratedGpu,
+                seismic::ExecutorKind::DiscreteGpu,
+            ] {
+                let sizes = Sizes::for_kind(backend, kind);
+                if backend == seismic::BackendName::Cpu {
+                    assert_eq!(sizes.features, HIDDEN);
+                    assert_eq!(
+                        sizes.matrix_rows,
+                        magnitude_kernels::constants::VERIFY_ROWS
+                    );
+                } else if backend == seismic::BackendName::Vulkan
+                    && kind == seismic::ExecutorKind::IntegratedGpu
+                {
+                    assert_eq!(
+                        (sizes.features, sizes.matrix_rows),
+                        (HIDDEN, VULKAN_IGPU_MATRIX_ROWS)
+                    );
+                } else {
+                    assert_eq!((sizes.features, sizes.matrix_rows), (16384, 512));
+                }
             }
         }
     }
@@ -5358,23 +6278,36 @@ mod tests {
     #[test]
     fn every_walk_program_gives_its_statics_on_every_backend() {
         for backend in seismic::BackendName::ALL {
-            let programs = ProgramSet::new(
-                backend,
-                Sizes::of(backend),
-                &measured_formats(backend),
-                chain_element(backend).unwrap(),
-                1 << 34,
-            )
-            .unwrap();
-            let mut statics = vec![
-                programs.output.formation.statics(backend),
-                programs.dense.formation.statics(backend),
-                programs.affine.formation.statics(backend),
-                programs.copy.formation.statics(backend),
-            ];
-            statics.extend(programs.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
-            for given in statics {
-                given.unwrap_or_else(|error| panic!("{backend:?}: {}", error.0));
+            let kinds: &[seismic::ExecutorKind] = if backend == seismic::BackendName::Vulkan {
+                &[
+                    seismic::ExecutorKind::DiscreteGpu,
+                    seismic::ExecutorKind::IntegratedGpu,
+                ]
+            } else {
+                &[seismic::ExecutorKind::DiscreteGpu]
+            };
+            for &kind in kinds {
+                let programs = ProgramSet::new(
+                    backend,
+                    false,
+                    Sizes::for_kind(backend, kind),
+                    &measured_formats(backend),
+                    chain_element(backend).unwrap(),
+                    1 << 34,
+                    &[],
+                )
+                .unwrap();
+                let walk = programs.walk();
+                let mut statics = vec![
+                    walk.output.formation.statics(backend),
+                    walk.dense.formation.statics(backend),
+                    walk.affine.formation.statics(backend),
+                    walk.copy.formation.statics(backend),
+                ];
+                statics.extend(walk.expands.iter().map(|(_, _, expand)| expand.formation.statics(backend)));
+                for given in statics {
+                    given.unwrap_or_else(|error| panic!("{backend:?} ({kind:?}): {}", error.message));
+                }
             }
         }
     }
@@ -5384,18 +6317,28 @@ mod tests {
     /// derives it once, and no key or record changes.
     #[test]
     fn a_walk_program_keys_by_the_identity_its_formation_derives() {
-        fn same<E: Entry>(program: &Program<E>, backend: seismic::BackendName) {
-            assert_eq!(program.identity(), program.formation.identity(backend), "{backend:?}: {}", E::NAME);
+        fn same<E: Entry>(program: &Program<E>, backend: seismic::BackendName, tensor_ops: bool) {
+            assert_eq!(program.identity(), program.formation.identity(backend, tensor_ops), "{backend:?}: {}", E::NAME);
         }
         for backend in seismic::BackendName::ALL {
             let chain = chain_element(backend).unwrap();
-            let programs = ProgramSet::new(backend, Sizes::of(backend), &measured_formats(backend), chain, 1 << 34).unwrap();
-            same(&programs.output, backend);
-            same(&programs.dense, backend);
-            same(&programs.affine, backend);
-            same(&programs.copy, backend);
-            for (_, _, expand) in &programs.expands {
-                same(expand, backend);
+            let programs = ProgramSet::new(
+                backend,
+                false,
+                Sizes::for_kind(backend, seismic::ExecutorKind::DiscreteGpu),
+                &measured_formats(backend),
+                chain,
+                1 << 34,
+                &[],
+            )
+            .unwrap();
+            let walk = programs.walk();
+            same(&walk.output, backend, false);
+            same(&walk.dense, backend, false);
+            same(&walk.affine, backend, false);
+            same(&walk.copy, backend, false);
+            for (_, _, expand) in &walk.expands {
+                same(expand, backend, false);
             }
         }
     }
@@ -5439,5 +6382,723 @@ mod tests {
                 assert!(!formats[..at].contains(format), "{backend:?} {format:?}");
             }
         }
+    }
+
+    /// Every backend's `dense_expand` contract admits recipes 1 (`nvfp4g16a4`),
+    /// 2 (`nvfp4g16a4f`), and 3 (`mxfp8g32a8`), so `measured_formats(backend)`
+    /// includes all three on CPU, Metal, CUDA, and Vulkan.
+    #[test]
+    fn measured_formats_excludes_elements_refuted_by_backend_dense_expand() {
+        let vulkan = measured_formats(seismic::BackendName::Vulkan);
+        let a4f_rows16 = Element::named("nvfp4g16a4f@rows16").unwrap();
+        let a8_rows16 = Element::named("mxfp8g32a8@rows16").unwrap();
+        assert!(vulkan.contains(&a4f_rows16), "Vulkan dense_expand admits nvfp4g16a4f@rows16 (operands == 2)");
+        assert!(vulkan.contains(&a8_rows16), "Vulkan dense_expand admits mxfp8g32a8@rows16 (operands == 3)");
+        assert!(
+            vulkan.contains(&Element::named("nvfp4g16a4@rows16").unwrap()),
+            "Vulkan dense_expand admits nvfp4g16a4@rows16 (operands == 1)"
+        );
+        for (backend, suffix) in [
+            (seismic::BackendName::Cpu, "rows16"),
+            (seismic::BackendName::Metal, "rows16"),
+            (seismic::BackendName::Cuda, "mma16"),
+            (seismic::BackendName::Vulkan, "rows16"),
+        ] {
+            let formats = measured_formats(backend);
+            assert!(
+                formats.iter().any(|e| e.name().starts_with("nvfp4g16a4f@")),
+                "{backend:?} ({suffix}) must measure nvfp4g16a4f"
+            );
+            assert!(
+                formats.iter().any(|e| e.name().starts_with("mxfp8g32a8@")),
+                "{backend:?} ({suffix}) must measure mxfp8g32a8"
+            );
+        }
+    }
+
+    /// Issue #400: Ergo's dense and routed entries must be admissible on Vulkan
+    /// for recipes 2 (`nvfp4g16a4f@rows16`) and 3 (`mxfp8g32a8@rows16`).
+    #[test]
+    fn vulkan_admits_ergo_operand_recipes_in_assessment_domain() {
+        use magnitude_kernels::{
+            attention_output, attention_project, dense_expand, dense_output, dense_up,
+            routed_down, routed_experts_up, routed_up,
+        };
+        use seismic::{BackendName, NativeSpecialization};
+
+        let bf16 = Element::bf16();
+        let f32_el = Element::f32();
+        let floor = seismic::device::BackendFloor(BackendName::Vulkan);
+
+        for weight_name in ["nvfp4g16a4f@rows16", "mxfp8g32a8@rows16"] {
+            let w = Element::named(weight_name).unwrap();
+            let s = u64::from(weight_name.starts_with("nvfp4"));
+            let check = |name: &str,
+                         imp: std::sync::Arc<seismic::NativeImplementation>,
+                         statics: &[(&str, u64)]| {
+                let on_dev = imp.at_device(&floor);
+                let spec = statics
+                    .iter()
+                    .fold(NativeSpecialization::new(), |sp, (k, v)| sp.with_static(*k, *v));
+                on_dev.admits(&spec).unwrap_or_else(|err| {
+                    panic!("Vulkan {name} rejected {weight_name}: {err}");
+                });
+            };
+            check(
+                "dense_expand",
+                seismic::generated::native_implementation_at::<dense_expand::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("NW", f32_el), ("GW", w), ("UW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("PT", 1), ("NM", 2048), ("F", 4096), ("GS", s), ("US", s), ("LB", 0)],
+            );
+            check(
+                "dense_up",
+                seismic::generated::native_implementation_at::<dense_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("NW", f32_el), ("UW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("F", 4096), ("US", s)],
+            );
+            check(
+                "dense_output",
+                seismic::generated::native_implementation_at::<dense_output::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("DW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("SN", 1), ("IN", 0), ("F", 4096), ("DS", s)],
+            );
+            check(
+                "attention_project",
+                seismic::generated::native_implementation_at::<attention_project::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("Y", bf16), ("IY", bf16), ("NW", f32_el), ("QW", w), ("GW", w), ("KW", w), ("VW", w), ("IQW", w), ("IKW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("D", 2048), ("PT", 1), ("NM", 2048), ("Q", 2048), ("GR", 0), ("K", 512), ("V", 512), ("IQ", 0), ("IK", 0), ("QS", s), ("GS", 0), ("KS", s), ("VS", s)],
+            );
+            check(
+                "attention_output",
+                seismic::generated::native_implementation_at::<attention_output::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("OW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("D", 2048), ("SN", 1), ("IN", 0), ("Q", 16), ("W", 128), ("OS", s)],
+            );
+            check(
+                "routed_up",
+                seismic::generated::native_implementation_at::<routed_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("EUW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("K", 8), ("F", 512), ("US", s)],
+            );
+            check(
+                "routed_down",
+                seismic::generated::native_implementation_at::<routed_down::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("R", f32_el), ("EDW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("K", 8), ("F", 512)],
+            );
+            check(
+                "routed_experts_up",
+                seismic::generated::native_implementation_at::<routed_experts_up::Entry>(
+                    BackendName::Vulkan,
+                    &[("A", bf16), ("EUW", w), ("EDW", w)],
+                )
+                .unwrap()
+                .unwrap(),
+                &[("H", 2048), ("F", 512), ("US", s), ("RHT", 1)],
+            );
+        }
+    }
+
+    /// Valid 4-row and 8-row timings fit the exact decode line when resolved,
+    /// collapse to a flat least-squares line (`row = 0`) when `t8 <= t4`
+    /// (bandwidth-bound or tile-quantized kernels such as CUDA `q4k@mma16`),
+    /// and collapse to zero intercept when `fixed < 0` within measurement spread.
+    #[test]
+    fn decode_line_fits_exact_fixed_and_row_from_four_and_eight_rows() {
+        let timing = |median, interval| Timing { median, interval, samples: 16 };
+        let flops = 2.0 * (16384 * HIDDEN) as f64;
+        let expected = DecodeLine { fixed: 0.25e-12, row: 0.31e-12 };
+        let t4 = flops * (expected.fixed + 4.0 * expected.row);
+        let t8 = flops * (expected.fixed + 8.0 * expected.row);
+        let fitted = fit_decode_line(&timing(t4, None), &timing(t8, None), flops).unwrap();
+        assert!((fitted.fixed - expected.fixed).abs() < 1e-24, "{fitted:?}");
+        assert!((fitted.row - expected.row).abs() < 1e-24, "{fitted:?}");
+
+        // Equal medians (zero slope, positive intercept) are valid.
+        let flat = fit_decode_line(&timing(1e-3, None), &timing(1e-3, None), flops).unwrap();
+        assert_eq!(flat.row, 0.0);
+        assert!((flat.fixed - 1e-3 / flops).abs() < 1e-24, "{flat:?}");
+
+        // t8 < t4 (memory-bound or tile-quantized, e.g. RTX 3090 CUDA q4k@mma16
+        // 95.7 us vs 88.1 us): row = 0, fixed = 0.5 * (t4 + t8) / flops.
+        let tile_flat = fit_decode_line(
+            &timing(95.744e-6, Some((94.208e-6, 97.792e-6))),
+            &timing(88.064e-6, Some((87.381e-6, 90.453e-6))),
+            flops,
+        )
+        .unwrap();
+        assert_eq!(tile_flat.row, 0.0);
+        assert!(
+            (tile_flat.fixed - 0.5 * (95.744e-6 + 88.064e-6) / flops).abs() < 1e-24,
+            "{tile_flat:?}"
+        );
+
+        // fixed < 0 within measurement noise (2 * hi4 >= lo8): fixed = 0, row = t8 / (8 * flops).
+        let zero_intercept = fit_decode_line(
+            &timing(1.00e-3, Some((0.98e-3, 1.03e-3))),
+            &timing(2.02e-3, Some((1.99e-3, 2.05e-3))),
+            flops,
+        )
+        .unwrap();
+        assert_eq!(zero_intercept.fixed, 0.0);
+        assert!((zero_intercept.row - 2.02e-3 / (8.0 * flops)).abs() < 1e-24, "{zero_intercept:?}");
+    }
+
+    /// Super-linear negative-intercept beyond measurement noise (`2 * hi4 < lo8`)
+    /// and non-finite or non-positive inputs return an error.
+    #[test]
+    fn decode_line_rejects_negative_intercept_and_non_finite() {
+        let timing = |median, interval| Timing { median, interval, samples: 16 };
+        let flops = 1e9;
+        // t8 > 2 * t4 beyond measurement noise (2 * hi4 < lo8)
+        let negative_intercept = fit_decode_line(
+            &timing(1.0e-3, Some((0.98e-3, 1.02e-3))),
+            &timing(2.5e-3, Some((2.45e-3, 2.55e-3))),
+            flops,
+        )
+        .unwrap_err();
+        assert!(negative_intercept.message.contains("beyond measurement noise"), "{negative_intercept}");
+        // t8 > 2 * t4 with missing interval states there is no noise bound
+        let missing_bound = fit_decode_line(&timing(1.0e-3, None), &timing(2.02e-3, None), flops).unwrap_err();
+        assert!(missing_bound.message.contains("no confidence interval"), "{missing_bound}");
+        // Non-finite, non-positive, or inverted-interval inputs
+        assert!(fit_decode_line(&timing(f64::NAN, None), &timing(2.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, None), &timing(f64::INFINITY, None), flops).is_err());
+        assert!(fit_decode_line(&timing(0.0, None), &timing(2.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(-1.0e-3, None), &timing(2.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, Some((f64::NAN, 1.1e-3))), &timing(2.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, Some((1.2e-3, 0.9e-3))), &timing(2.0e-3, None), flops).is_err());
+        assert!(fit_decode_line(&timing(1.0e-3, None), &timing(2.0e-3, None), 0.0).is_err());
+    }
+
+    /// On a GPU whose multi-row `activation_matrix` throughput is 30×–100×
+    /// higher than its memory-bound 1-row bf16 probe, measuring a format's
+    /// 1-row pilot before its matrix throughput scales by
+    /// `activation_matrix / one_row_flops(bf16)` (capped at `activation_matrix`)
+    /// rather than degrading to 1-row FLOPs; on a CPU (`ratio ≈ 1`) one-row
+    /// scaling is preserved.
+    #[test]
+    fn matrix_flops_scales_unmeasured_formats_by_activation_matrix_ratio() {
+        let measured = |value| MeasuredCost { value, interval: None, samples: 8 };
+        let rate = |bytes_per_second| WeightRate {
+            bytes_per_second: measured(bytes_per_second),
+            features: 16384,
+        };
+        let mut gpu = crate::assessment::fixtures::costs();
+        // GPU: 300 GB/s 1-row bf16 (300 GFLOP/s), 30 TFLOP/s bf16 matrix (100× ratio).
+        gpu.first.activation = rate(300e9);
+        gpu.activation_matrix = Some(MatrixCosts { flops: measured(30e12), features: 16384 });
+        gpu.matrices.clear();
+        let f32_el = Element::f32();
+        let q4k_el = chain_element(seismic::BackendName::Cuda).unwrap();
+        gpu.first.formats = vec![
+            // F32 at 300 GB/s has half bf16's 1-row FLOPs (150 GFLOP/s) -> scales 100× to 15 TFLOP/s.
+            (f32_el, FormatRates { pilot: rate(300e9), streamed: None }),
+            // Q4_K at 300 GB/s has >3× bf16's 1-row FLOPs -> caps at 30 TFLOP/s (never exceeds bf16).
+            (q4k_el, FormatRates { pilot: rate(300e9), streamed: None }),
+        ];
+        assert!((gpu.matrix_flops(f32_el) - 15e12).abs() < 1e6, "got {}", gpu.matrix_flops(f32_el));
+        assert!((gpu.matrix_flops(q4k_el) - 30e12).abs() < 1e6, "got {}", gpu.matrix_flops(q4k_el));
+        // Once Q4_K's own matrix throughput is measured, that value is returned directly.
+        gpu.matrices.push((q4k_el, MatrixCosts { flops: measured(28e12), features: 16384 }));
+        assert_eq!(gpu.matrix_flops(q4k_el), 28e12);
+
+        // CPU: 1-row bf16 is compute-bound at 100 GFLOP/s and matrix is also 100 GFLOP/s (ratio = 1).
+        let mut cpu = gpu.clone();
+        cpu.matrices.clear();
+        cpu.first.activation = rate(100e9);
+        cpu.activation_matrix = Some(MatrixCosts { flops: measured(100e9), features: 16384 });
+        // F32 pilot at 100 GB/s = 50 GFLOP/s; with ratio = 1 it stays 50 GFLOP/s.
+        cpu.first.formats = vec![(f32_el, FormatRates { pilot: rate(100e9), streamed: None })];
+        assert!((cpu.matrix_flops(f32_el) - 50e9).abs() < 1e3, "got {}", cpu.matrix_flops(f32_el));
+    }
+
+    /// Dropping a `Compiling` guard on worker unwind releases `compiling` and
+    /// wakes waiting holds, and resuming an abandoned panic inside `hold`
+    /// releases `held` via its `Quiet` guard.
+    #[test]
+    fn compiling_and_quiet_guards_release_on_unwind() {
+        let compiles = Arc::new(Compiles::default());
+        let pause = std::time::Duration::from_millis(20);
+
+        // A worker panicking while holding `Compiling` must not leak `compiling`
+        // or deadlock a concurrent `hold()`.
+        let panicked = std::thread::scope(|scope| {
+            let compiles_worker = Arc::clone(&compiles);
+            let compiling = compiles_worker.begin().expect("compile begins");
+            let hold = scope.spawn(|| {
+                let _quiet = compiles.hold();
+            });
+            std::thread::sleep(pause);
+            assert!(!hold.is_finished(), "hold waits while compile is active");
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _guard = compiling;
+                panic!("worker boom");
+            }))
+            .is_err();
+            hold.join().unwrap();
+            unwound
+        });
+        assert!(panicked);
+        assert_eq!(compiles.state().compiling, 0);
+        assert_eq!(compiles.state().held, 0);
+
+        // `Quiet` is constructed before `hold()` waits on `compiling > 0`, so
+        // resuming an abandoned panic releases `held` on unwind.
+        let active = compiles.begin().expect("compile begins");
+        let panic = seismic::threads::Submitter::here()
+            .run::<()>(|| panic!("formation panic"))
+            .unwrap_err();
+        let held_unwound = std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _quiet = compiles.hold();
+                }))
+                .is_err()
+            });
+            std::thread::sleep(pause);
+            assert!(!holder.is_finished(), "hold waits while a compile runs");
+            compiles.abandon(&panic);
+            holder.join().unwrap()
+        });
+        assert!(held_unwound, "hold resumed the abandoned panic");
+        assert_eq!(compiles.state().held, 0, "Quiet guard released held on unwind");
+        drop(active);
+        assert_eq!(compiles.state().compiling, 0);
+    }
+
+    /// Host step timings below the median device time (from cross-run jitter
+    /// or pipelined overlap) clamp to `0.0` for both median and interval bounds.
+    #[test]
+    fn step_beyond_clamps_negative_values_and_intervals_at_zero() {
+        let device = 100e-6;
+        let below = MeasuredCost::beyond(
+            Timing { median: 90e-6, interval: Some((85e-6, 95e-6)), samples: 16 },
+            device,
+        );
+        assert_eq!(below.value, 0.0);
+        assert_eq!(below.interval, Some((0.0, 0.0)));
+        assert_eq!(below.samples, 16);
+
+        let straddling = MeasuredCost::beyond(
+            Timing { median: 110e-6, interval: Some((95e-6, 125e-6)), samples: 8 },
+            device,
+        );
+        assert!((straddling.value - 10e-6).abs() < 1e-18);
+        let (low, high) = straddling.interval.unwrap();
+        assert_eq!(low, 0.0);
+        assert!((high - 25e-6).abs() < 1e-18);
+
+        let above = MeasuredCost::beyond(
+            Timing { median: 140e-6, interval: Some((120e-6, 160e-6)), samples: 12 },
+            device,
+        );
+        assert!((above.value - 40e-6).abs() < 1e-18);
+        let (low, high) = above.interval.unwrap();
+        assert!((low - 20e-6).abs() < 1e-18);
+        assert!((high - 60e-6).abs() < 1e-18);
+    }
+
+    /// Regression test for BUG-033B: `ExecutorCosts::stored` holds a
+    /// `seismic::PlanningSession` for the duration of its walk so every point
+    /// reuses one decoded kernel bundle instead of re-hashing and
+    /// deserializing the bundle on every point, then releases the pin on exit.
+    #[test]
+    fn stored_costs_reuses_pinned_bundle_during_walk() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        struct ObservingStore {
+            checked: AtomicBool,
+            weak_module: Mutex<Option<std::sync::Weak<seismic::generated::Module>>>,
+        }
+
+        impl RecordStore<PointKey> for ObservingStore {
+            fn load(&self, _key: &PointKey) -> Result<Option<Record>, seismic::measure::StoreError> {
+                if !self.checked.swap(true, Ordering::SeqCst) {
+                    // Decode and drop `m1`, then fetch `m2`: only an active
+                    // `PlanningSession` keeps the `Weak` cache alive across
+                    // calls so `m2` reuses the exact same `Arc<Module>`.
+                    let m1 = <dense_expand::Entry as Entry>::module().unwrap();
+                    let ptr1 = Arc::as_ptr(&m1);
+                    let weak = Arc::downgrade(&m1);
+                    drop(m1);
+                    let m2 = <dense_expand::Entry as Entry>::module().unwrap();
+                    assert_eq!(
+                        Arc::as_ptr(&m2),
+                        ptr1,
+                        "walk must hold an active PlanningSession so bundle modules stay pinned"
+                    );
+                    *self.weak_module.lock().unwrap() = Some(weak);
+                }
+                Ok(None)
+            }
+
+            fn store(&self, _key: &PointKey, _record: &Record) -> Result<(), seismic::measure::StoreError> {
+                Ok(())
+            }
+        }
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Cpu)
+            .unwrap()
+            .clone();
+        let store = ObservingStore {
+            checked: AtomicBool::new(false),
+            weak_module: Mutex::new(None),
+        };
+        let _ = ExecutorCosts::stored(&topology, &executor, &store).unwrap();
+        assert!(store.checked.load(Ordering::SeqCst));
+        let weak = store.weak_module.lock().unwrap().take().unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "ExecutorCosts::stored must release its PlanningSession pin on return"
+        );
+    }
+
+    /// Holding `Compiles` during the probe lets the probe's kernel form
+    /// uncontended while keeping background `rest` compiles paused until the
+    /// probe finishes and drops its `Quiet` hold, then immediately runs them.
+    #[test]
+    fn probe_formation_completes_uncontended_before_background_compiles_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let compiles = Arc::new(Compiles::default());
+        let probe_ready = Pending::<&'static str>::new();
+        let background_started = Arc::new(AtomicUsize::new(0));
+
+        // Probe acquires the hold immediately (as `Measured::time` does when `share.probe`).
+        let probe_hold = compiles.hold();
+
+        let thread = {
+            let compiles = Arc::clone(&compiles);
+            let probe_ready = Arc::clone(&probe_ready);
+            let background_started = Arc::clone(&background_started);
+            std::thread::spawn(move || {
+                // Probe kernel forms outside `Compiles::begin()`, so it is never blocked by `probe_hold`.
+                if !compiles.is_closed() {
+                    probe_ready.set("probe-formed");
+                }
+                // Background kernels gate on `Compiles::begin()` and pause until `probe_hold` drops.
+                for _ in 0..4 {
+                    let Some(_compiling) = compiles.begin() else {
+                        return;
+                    };
+                    background_started.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+
+        assert_eq!(*probe_ready.wait(), "probe-formed");
+        // Give the formation thread a brief window to reach `compiles.begin()`;
+        // no background compile may start while the probe holds `probe_hold`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            background_started.load(Ordering::SeqCst),
+            0,
+            "background compiles must not run while the probe holds formation"
+        );
+
+        // Once the probe drops its hold, all background compiles run to completion.
+        drop(probe_hold);
+        thread.join().unwrap();
+        assert_eq!(background_started.load(Ordering::SeqCst), 4);
+    }
+
+    /// Issue #507: Vulkan `IntegratedGpu` executors (e.g., Intel UHD/Arc iGPU, AMD APU)
+    /// must use bounded matrix probe sizes well under desktop preemption/TDR limits
+    /// instead of the 137-GFLOP `(16384, 512)` discrete-GPU dispatch, while discrete GPUs
+    /// and Apple Metal `IntegratedGpu` retain `(16384, 512)`.
+    #[test]
+    fn vulkan_integrated_gpu_uses_bounded_matrix_probe_sizes() {
+        let igpu_topology = seismic::fixtures::recorded::arrow_lake_linux();
+        let igpu = igpu_topology
+            .executors()
+            .iter()
+            .find(|e| {
+                e.backend() == seismic::BackendName::Vulkan
+                    && e.kind() == seismic::ExecutorKind::IntegratedGpu
+            })
+            .expect("arrow_lake_linux fixture has a Vulkan IntegratedGpu");
+        let igpu_programs = ProgramSet::with_walk(igpu, &[]).unwrap();
+        let igpu_sizes = igpu_programs.walk().sizes;
+        let igpu_flops = 4.0 * (igpu_sizes.matrix_rows * igpu_sizes.features * HIDDEN) as f64;
+        assert!(
+            igpu_sizes.features <= HIDDEN
+                && igpu_sizes.matrix_rows > magnitude_kernels::constants::VERIFY_ROWS
+                && igpu_sizes.matrix_rows <= 128
+                && igpu_flops < 10e9,
+            "Vulkan IntegratedGpu matrix probe must be bounded (<=4096 features, 9..=128 rows, <10 GFLOPs), got {igpu_sizes:?} ({:.2} GFLOPs)",
+            igpu_flops / 1e9,
+        );
+
+        let discrete_topology = seismic::fixtures::recorded::rtx3090();
+        let discrete = discrete_topology
+            .executors()
+            .iter()
+            .find(|e| {
+                e.backend() == seismic::BackendName::Vulkan
+                    && e.kind() == seismic::ExecutorKind::DiscreteGpu
+            })
+            .expect("rtx3090 fixture has a Vulkan DiscreteGpu");
+        let discrete_programs = ProgramSet::with_walk(discrete, &[]).unwrap();
+        assert_eq!(
+            (discrete_programs.walk().sizes.features, discrete_programs.walk().sizes.matrix_rows),
+            (16384, 512),
+            "Vulkan DiscreteGpu keeps full matrix probe sizes",
+        );
+
+        let metal_topology = seismic::fixtures::recorded::m4_pro();
+        let metal = metal_topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Metal)
+            .expect("m4_pro fixture has a Metal executor");
+        let metal_programs = ProgramSet::with_walk(metal, &[]).unwrap();
+        assert_eq!(
+            (metal_programs.walk().sizes.features, metal_programs.walk().sizes.matrix_rows),
+            (16384, 512),
+            "Apple Metal IntegratedGpu keeps full matrix probe sizes",
+        );
+
+        // Retraced (`ExecutorCosts::stored`) and Measured (`ProgramSet::with_walk`) derive
+        // identical bounded `features` for the Vulkan IntegratedGpu probe point.
+        let empty = Held::default();
+        let StoredCosts::Missing(probe_key) = ExecutorCosts::stored(&igpu_topology, igpu, &empty).unwrap() else {
+            panic!("empty store must request the probe point");
+        };
+        assert_eq!(
+            probe_key.point.get("features").copied(),
+            Some(igpu_sizes.features),
+            "Retraced and Measured must agree on bounded iGPU features"
+        );
+    }
+
+    /// Issue #507: injecting `ExecutionError::DeviceLost` on a point must abort `walk()`
+    /// immediately so subsequent points are never attempted on the dead logical device.
+    #[test]
+    fn device_lost_aborts_walk_immediately_without_attempting_later_points() {
+        struct DeviceLostTimes {
+            calls: usize,
+        }
+
+        impl Times for DeviceLostTimes {
+            type Missing = std::convert::Infallible;
+            const MEASURES: bool = true;
+
+            fn time(
+                &mut self,
+                _spec: PointSpec,
+                _programs: &ProgramSet,
+                _build: &mut Build<'_>,
+                _share: Share,
+            ) -> Result<Timing, Stop<Self::Missing>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    // Probe succeeds so the walk enters the multi-step loop.
+                    return Ok(Timing {
+                        median: 1e-3,
+                        interval: None,
+                        samples: 3,
+                    });
+                }
+                // First step after probe hits ExecutionError::DeviceLost.
+                let outcome: Outcome<CallError, ExecutorCostsError> = Outcome::Failed(
+                    CallError::Execution(seismic::ExecutionError::DeviceLost(
+                        "vkGetQueryPoolResults: The logical device has been lost".into(),
+                    )),
+                );
+                timed(&outcome)
+            }
+
+            fn time_apart(
+                &mut self,
+                spec: PointSpec,
+                programs: &ProgramSet,
+                build: &mut Build<'_>,
+                share: Share,
+            ) -> Result<Timing, Stop<Self::Missing>> {
+                self.time(spec, programs, build, share)
+            }
+
+            fn done_with(&mut self, _route: NativeKind) {}
+        }
+
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let topology = catalog.topology();
+        let executor = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic::BackendName::Cpu)
+            .unwrap()
+            .clone();
+        let mut mock = DeviceLostTimes { calls: 0 };
+        let result = walk(&topology, &executor, &mut mock, CostWalk::Whole);
+        assert!(
+            result.is_err(),
+            "walk must abort immediately on ExecutionError::DeviceLost"
+        );
+        assert_eq!(
+            mock.calls, 2,
+            "walk must not attempt any point after DeviceLost (attempted {} calls instead of 2)",
+            mock.calls
+        );
+    }
+
+    /// Issue #539: on a Windows 11 Ryzen 5 7530U integrated Radeon with a
+    /// 256 MiB BIOS `DEVICE_LOCAL` carve-out (`heap[0]`), 7.45 GiB shared heap
+    /// (`heap[1]`), and 256 MiB BAR window (`heap[2]`), `Route::all` must pick
+    /// the 7.45 GiB shared kind (id 1) for `Storage::Device` instead of
+    /// confining measurements to the 256 MiB carve-out (id 0), and
+    /// `rotation_room` must sum the additive `host_class_paths` grants capped
+    /// by the route's heap rather than taking `.min()` (which collapsed room to
+    /// 32 MiB and skipped all dense history rungs).
+    ///
+    /// Contrast: on large-carve-out APUs (`radeon_780m_windows` 12 GiB DL,
+    /// `strix_halo_windows` 73 GiB DL), `Route::all` preserves the large
+    /// `DEVICE_LOCAL` kind first; on `lunar_lake_windows` (128 MiB DXGI
+    /// dedicated + 19.3 GiB unified heap), `rotation_room` sees the full
+    /// 19.3 GiB unified heap instead of 128 MiB / 8 = 16 MiB.
+    #[test]
+    fn ryzen_7530u_routes_device_measurements_to_shared_heap_and_preserves_large_carveout_igpus() {
+        let ryzen = seismic::fixtures::recorded::ryzen_7530u_windows();
+        let ryzen_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::RYZEN_7530U_WINDOWS_UUID,
+        ));
+        let ryzen_vk = seismic::fixtures::executor(&ryzen, seismic::BackendName::Vulkan, &ryzen_gpu);
+        let (routes, placements) = Route::all(&ryzen, ryzen_vk).unwrap();
+        // Kind 0 is the 256 MiB DL carve-out; kind 1 is the 7.45 GiB HV|HC heap;
+        // kind 2 is the 7.45 GiB HV|HC|C heap.
+        assert_eq!(
+            routes.device.route.id, 1,
+            "256 MiB carve-out iGPU must measure Storage::Device on the 7.45 GiB shared heap, not the 256 MiB carve-out"
+        );
+        assert_eq!(placements.device.first.id, 1);
+        assert_eq!(placements.upload.first.id, 1);
+        assert_eq!(placements.host.first.id, 2);
+        assert_eq!(routes.device.capacity, seismic::fixtures::RYZEN_7530U_WINDOWS_HEAPS[1]);
+        assert_eq!(
+            rotation_room(&routes.device),
+            seismic::fixtures::RYZEN_7530U_WINDOWS_HEAPS[1] / ROTATION_SHARE
+        );
+        // 8K dense KV history (64 MiB) must comfortably fit in `rotation_room` (~953 MiB).
+        let dense_8k = HISTORY_DEPTHS[0] * token_bytes(KvCodec::Dense).unwrap();
+        assert!(
+            dense_8k <= rotation_room(&routes.device),
+            "8K dense history ({dense_8k} B) must fit in Ryzen 5 7530U rotation_room ({} B)",
+            rotation_room(&routes.device)
+        );
+        // Upload shares kind 1 with Device, so only Host (kind 2) remains in `others`.
+        assert_eq!(routes.others.len(), 1);
+        assert_eq!(routes.others[0].route.id, 2);
+
+        // Large-carve-out Radeon 780M (12.6 GiB DL > 6.3 GiB shared) keeps DL kind 0.
+        let r780 = seismic::fixtures::recorded::radeon_780m_windows();
+        let r780_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::RADEON_780M_WINDOWS_UUID,
+        ));
+        let r780_vk = seismic::fixtures::executor(&r780, seismic::BackendName::Vulkan, &r780_gpu);
+        let (r780_routes, _) = Route::all(&r780, r780_vk).unwrap();
+        assert_eq!(r780_routes.device.route.id, 0);
+        assert_eq!(r780_routes.device.capacity, seismic::fixtures::RADEON_780M_WINDOWS_HEAPS[0]);
+
+        // Windows Lunar Lake (128 MiB DXGI dedicated + 19.3 GiB unified heap)
+        // must see the full unified heap capacity, not 128 MiB.
+        let lnl = seismic::fixtures::recorded::lunar_lake_windows();
+        let lnl_gpu = seismic::PhysicalIdentity::Uuid(seismic::fixtures::uuid(
+            seismic::fixtures::LUNAR_LAKE_UUID,
+        ));
+        let lnl_vk = seismic::fixtures::executor(&lnl, seismic::BackendName::Vulkan, &lnl_gpu);
+        let (lnl_routes, _) = Route::all(&lnl, lnl_vk).unwrap();
+        assert_eq!(lnl_routes.device.capacity, seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP);
+        assert_eq!(
+            rotation_room(&lnl_routes.device),
+            seismic::fixtures::LUNAR_LAKE_WINDOWS_HEAP / ROTATION_SHARE
+        );
+    }
+
+    /// Issue #539: `weight_sets` bounds rotated weight sets by
+    /// `route_capacity / WEIGHT_ROTATION_SHARE` on small-memory routes while
+    /// keeping full `CACHE_MULTIPLE * UNREPORTED_CACHE` (1 GiB) on >= 4.5 GiB
+    /// routes, and `next_backing_size` packs rotations into exact `<= 256 MiB`
+    /// chunks with zero alignment/tail slop.
+    #[test]
+    fn weight_sets_and_backing_chunks_bound_allocations_cleanly() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let bf16_igpu_set = expand_weight_bytes(Element::bf16(), HIDDEN).unwrap();
+        assert_eq!(bf16_igpu_set, 64 * MIB);
+
+        // >= 4.5 GiB routes (including Ryzen 5 7530U's 7.45 GiB shared heap) keep full 16 sets.
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 8_000_634_880, bf16_igpu_set, true), 16);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 24 * GIB, 256 * MIB, true), 4);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 5 * GIB, 75 * MIB, true), 14);
+        // Small single-heap routes clamp to route_capacity / 4 (at least 1 set).
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 2 * GIB, bf16_igpu_set, true), 8);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 512 * MIB, bf16_igpu_set, true), 2);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 256 * MIB, bf16_igpu_set, true), 1);
+        assert_eq!(weight_sets(UNREPORTED_CACHE, 256 * MIB, bf16_igpu_set, false), 1);
+
+        // 16 sets * 2 weights of 32 MiB (bf16, alignment=2) pack into exact 256 MiB chunks,
+        // never a single 1,073,741,856-byte (1 GiB + 32) allocation.
+        let tensors = vec![(32 * MIB, 2u64); 32];
+        let mut chunks = Vec::new();
+        let mut pos = 0;
+        while pos < tensors.len() {
+            let size = next_backing_size(&tensors[pos..], BACKING_CHUNK_BYTES);
+            chunks.push(size);
+            let mut end = 0u64;
+            while pos < tensors.len() {
+                let (bytes, align) = tensors[pos];
+                let start = end.next_multiple_of(align);
+                if start + bytes <= size {
+                    end = start + bytes;
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        assert_eq!(chunks, vec![256 * MIB; 4]);
+
+        // Non-divisor tensor sizes (e.g. two 150 MiB tensors) allocate exact 150 MiB chunks,
+        // with zero wasted 106 MiB tail.
+        let uneven = vec![(150 * MIB, 16u64); 2];
+        assert_eq!(next_backing_size(&uneven, BACKING_CHUNK_BYTES), 150 * MIB);
+        // Oversized single operand (> 256 MiB) raises chunk cap to fit cleanly.
+        let large = vec![(512 * MIB, 16u64)];
+        assert_eq!(next_backing_size(&large, BACKING_CHUNK_BYTES.max(512 * MIB)), 512 * MIB);
     }
 }

@@ -43,14 +43,18 @@ void string::mark_input() {
 }
 
 std::string string::str() const {
+    if (parts.empty()) {
+        return {};
+    }
     if (parts.size() == 1) {
         return parts[0].val;
     }
-    std::ostringstream oss;
+    std::string out;
+    out.reserve(length());
     for (const auto & part : parts) {
-        oss << part.val;
+        out += part.val;
     }
-    return oss.str();
+    return out;
 }
 
 size_t string::length() const {
@@ -131,7 +135,11 @@ void string::mark_input_based_on(const string & other) {
 
 string & string::append(const string & other) {
     for (const auto & part : other.parts) {
-        parts.push_back(part);
+        if (!parts.empty() && parts.back().is_input == part.is_input) {
+            parts.back().val += part.val;
+        } else {
+            parts.push_back(part);
+        }
     }
     return *this;
 }
@@ -149,14 +157,18 @@ static string apply_transform(string & self, const transform_fn & fn) {
 string string::uppercase() {
     return apply_transform(*this, [](const std::string & s) {
         std::string res = s;
-        std::transform(res.begin(), res.end(), res.begin(), ::toupper);
+        std::transform(res.begin(), res.end(), res.begin(), [](unsigned char c) {
+            return static_cast<char>(::toupper(c));
+        });
         return res;
     });
 }
 string string::lowercase() {
     return apply_transform(*this, [](const std::string & s) {
         std::string res = s;
-        std::transform(res.begin(), res.end(), res.begin(), ::tolower);
+        std::transform(res.begin(), res.end(), res.begin(), [](unsigned char c) {
+            return static_cast<char>(::tolower(c));
+        });
         return res;
     });
 }
@@ -164,8 +176,10 @@ string string::capitalize() {
     return apply_transform(*this, [](const std::string & s) {
         if (s.empty()) return s;
         std::string res = s;
-        res[0] = ::toupper(static_cast<unsigned char>(res[0]));
-        std::transform(res.begin() + 1, res.end(), res.begin() + 1, ::tolower);
+        res[0] = static_cast<char>(::toupper(static_cast<unsigned char>(res[0])));
+        std::transform(res.begin() + 1, res.end(), res.begin() + 1, [](unsigned char c) {
+            return static_cast<char>(::tolower(c));
+        });
         return res;
     });
 }

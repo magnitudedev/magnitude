@@ -4,7 +4,6 @@ import {
   appendOutput,
   type ChatAssistantMessage,
   ChatMessage,
-  latestResponse,
   LiveResponse,
   MessageId,
   type ResponseEnded,
@@ -89,7 +88,9 @@ export const Transcript = ChatEngine.Projection.singleton({
   initial: [] as ReadonlyArray<ChatMessage>,
   handlers: (on) => [
     on.event("message_sent", ({ event, state }) =>
-      Projection.set<ReadonlyArray<ChatMessage>>(Arr.append(state, { _tag: "user", id: event.messageId, text: event.text, time: event.time }))),
+      Projection.set<ReadonlyArray<ChatMessage>>(
+        Arr.append(state, { _tag: "user", id: event.messageId, text: event.text, attachments: event.attachments, time: event.time }),
+      )),
     on.event("response_started", ({ event, state }) => {
       const message: ChatMessage = {
         _tag: "assistant",
@@ -119,10 +120,6 @@ export const Transcript = ChatEngine.Projection.singleton({
       updateResponse(state, event.responseId, (message) => withEnd(message, event))),
   ],
 })
-
-/** The chat's running response, if one is running. */
-export const runningResponse = (transcript: ReadonlyArray<ChatMessage>): Option.Option<MessageId> =>
-  Option.flatMap(latestResponse(transcript), (response) => Option.isNone(response.end) ? Option.some(response.id) : Option.none())
 
 const updateLive = (
   state: Option.Option<LiveResponse>,

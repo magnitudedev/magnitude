@@ -1,59 +1,22 @@
 import { Rpc } from "@effect/rpc"
 import { atMostOnce, replaySafe } from "../transport/recovery"
 import { Schema } from "effect"
-import { ProviderIdSchema } from "@magnitudedev/ai/provider/model"
-import { OperationFailed } from "../errors"
-import {
-  CloudUsageResponse,
-  UsagePeriod,
-} from "../schemas/cloud-usage"
-import { ProviderAuthSchema } from "../schemas/provider-auth"
 import {
   DirectoryListing,
+  GpuDevicesChange,
+  GpuDevicesSettings,
+  MemoryLimitsChange,
+  MemoryLimitsSettings,
+  ModelIdleTimeoutChange,
+  ModelIdleTimeoutSettings,
   ModelStorageChange,
   ModelStorageSettings,
   NetworkAccessChange,
   NetworkAccessSettings,
+  OnboardingSettings,
   ServerMachine,
   ServerSettingsFailed,
 } from "../schemas/server-settings"
-
-const GetProviderAuth = Rpc.make("GetProviderAuth", {
-  payload: Schema.Struct({
-    providerId: ProviderIdSchema,
-  }),
-  success: Schema.Struct({
-    auth: Schema.optionalWith(ProviderAuthSchema, { as: "Option", exact: true }),
-  }),
-  error: OperationFailed,
-}).pipe(replaySafe)
-
-const ListProviderAuth = Rpc.make("ListProviderAuth", {
-  payload: Schema.Struct({}),
-  success: Schema.Struct({
-    auths: Schema.Record({ key: ProviderIdSchema, value: ProviderAuthSchema }),
-  }),
-  error: OperationFailed,
-}).pipe(replaySafe)
-
-const UpdateProviderAuth = Rpc.make("UpdateProviderAuth", {
-  payload: Schema.Struct({
-    providerId: ProviderIdSchema,
-    auth: ProviderAuthSchema,
-  }),
-  success: Schema.Struct({}),
-  error: OperationFailed,
-}).pipe(replaySafe)
-
-const GetCloudUsage = Rpc.make("GetCloudUsage", {
-  payload: Schema.Struct({
-    period: Schema.optional(UsagePeriod),
-    days: Schema.optional(Schema.Number),
-    tz: Schema.optional(Schema.String),
-  }),
-  success: CloudUsageResponse,
-  error: OperationFailed,
-}).pipe(replaySafe)
 
 const GetModelStorage = Rpc.make("GetModelStorage", {
   payload: Schema.Struct({}),
@@ -100,16 +63,72 @@ const GetServerMachine = Rpc.make("GetServerMachine", {
   success: ServerMachine,
 }).pipe(replaySafe)
 
+const GetOnboarding = Rpc.make("GetOnboarding", {
+  payload: Schema.Struct({}),
+  success: OnboardingSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Marks first-run onboarding finished; completing it again changes nothing. */
+const CompleteOnboarding = Rpc.make("CompleteOnboarding", {
+  payload: Schema.Struct({}),
+  success: Schema.Struct({}),
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+const GetGpuDevices = Rpc.make("GetGpuDevices", {
+  payload: Schema.Struct({}),
+  success: GpuDevicesSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates which GPUs the inference engine pools without restarting the service. */
+const SetGpuDevices = Rpc.make("SetGpuDevices", {
+  payload: GpuDevicesChange,
+  success: GpuDevicesSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetModelIdleTimeout = Rpc.make("GetModelIdleTimeout", {
+  payload: Schema.Struct({}),
+  success: ModelIdleTimeoutSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates how long a loaded model stays loaded without requests, applying immediately without restarting. */
+const SetModelIdleTimeout = Rpc.make("SetModelIdleTimeout", {
+  payload: ModelIdleTimeoutChange,
+  success: ModelIdleTimeoutSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
+const GetMemoryLimits = Rpc.make("GetMemoryLimits", {
+  payload: Schema.Struct({}),
+  success: MemoryLimitsSettings,
+  error: ServerSettingsFailed,
+}).pipe(replaySafe)
+
+/** Updates RAM and VRAM memory limits on the inference host without restarting the service. */
+const SetMemoryLimits = Rpc.make("SetMemoryLimits", {
+  payload: MemoryLimitsChange,
+  success: MemoryLimitsSettings,
+  error: ServerSettingsFailed,
+}).pipe(atMostOnce)
+
 export const Configuration = {
-  getProviderAuth: GetProviderAuth,
-  listProviderAuth: ListProviderAuth,
-  updateProviderAuth: UpdateProviderAuth,
-  getCloudUsage: GetCloudUsage,
   getModelStorage: GetModelStorage,
   setModelStorage: SetModelStorage,
+  getModelIdleTimeout: GetModelIdleTimeout,
+  setModelIdleTimeout: SetModelIdleTimeout,
+  getGpuDevices: GetGpuDevices,
+  setGpuDevices: SetGpuDevices,
+  getMemoryLimits: GetMemoryLimits,
+  setMemoryLimits: SetMemoryLimits,
   browseDirectories: BrowseDirectories,
   getNetworkAccess: GetNetworkAccess,
   setNetworkAccess: SetNetworkAccess,
   regenerateNetworkApiKey: RegenerateNetworkApiKey,
   getServerMachine: GetServerMachine,
+  getOnboarding: GetOnboarding,
+  completeOnboarding: CompleteOnboarding,
 }

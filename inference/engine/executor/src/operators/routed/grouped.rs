@@ -29,7 +29,7 @@ pub(crate) struct ExpertsPass {
 /// map holds it for the step.
 struct Sources<S> {
     stacks: S,
-    map: Option<(WorkflowTensor, WorkflowTensor, S, Dim)>,
+    map: Option<(WorkflowTensor, WorkflowTensor, S, Dim, Dim)>,
 }
 
 /// What an expert entry reads beside the grouping: the stacks by expert,
@@ -39,6 +39,7 @@ struct Sources<S> {
 /// map).
 pub(super) struct Reads<S> {
     pub stacks: S,
+    pub stacks_rows: Dim,
     pub map: WorkflowTensor,
     pub step: WorkflowTensor,
     pub records: S,
@@ -71,6 +72,11 @@ pub(super) struct Grouped<'t, S> {
     pub block_experts: &'t WorkflowTensor,
     pub used: &'t WorkflowTensor,
     pub reads: Reads<S>,
+    /// Optional destination port (`PassPorts::experts`) that `expand` may
+    /// populate directly via an out-param kernel (`routed_expert_norm`),
+    /// avoiding a trailing `graph.store` copy. Set the flag to `true` when
+    /// `expand` writes directly into the port.
+    pub output_into: Option<(&'t mut NativePort, &'t mut bool)>,
 }
 
 /// A whole layer's grouped experts over its class's `rows` rows of
@@ -96,6 +102,7 @@ pub(super) fn class<'a, G: GraphDraft + 'a, S: Clone>(
         [routes, input],
         [&first, &rows_read],
         [None, None],
+        None,
         Sources { stacks, map: None },
         rows,
         blocks,
@@ -130,22 +137,24 @@ pub(super) fn pass<'a, G: GraphDraft + 'a, S: Clone, W: crate::programs::native_
 ) -> Result<WorkflowTensor, GraphError> {
     let mut placed = layer.map(|layer| layer.pass_sources(graph)).transpose()?;
     let (sources, reads) = match &mut placed {
-        Some((map, step, tier, records, reads)) => (
+        Some((map, step, tier, records, reads, layer_window)) => (
             Sources {
                 stacks: scratch(tier)?,
-                map: Some((map.clone(), step.clone(), stacks, records.clone())),
+                map: Some((map.clone(), step.clone(), stacks, records.clone(), layer_window.clone())),
             },
             Some(reads),
         ),
         None => (Sources { stacks, map: None }, None),
     };
-    let PassPorts { crossing, experts: into, inverse, rows: read, first } = ports;
+    let PassPorts { crossing, experts: into, inverse, rows: read, first, .. } = ports;
+    let mut stored = false;
     let pass = grouped(
         graph,
         group,
         [crossing.routes.tensor(), crossing.normalized.tensor()],
         [first.tensor(), read.tensor()],
         [Some(inverse), reads],
+        Some((into, &mut stored)),
         sources,
         rows,
         blocks.clone(),
@@ -153,7 +162,9 @@ pub(super) fn pass<'a, G: GraphDraft + 'a, S: Clone, W: crate::programs::native_
         constants,
         expand,
     )?;
-    graph.store(&pass.output, into)?;
+    if !stored {
+        graph.store(&pass.output, into)?;
+    }
     Ok(pass.output)
 }
 
@@ -169,6 +180,7 @@ fn grouped<'a, G: GraphDraft + 'a, S: Clone>(
     [routes, input]: [&WorkflowTensor; 2],
     [first, rows_read]: [&WorkflowTensor; 2],
     [inverse, counts]: [Option<&mut NativePort>; 2],
+    output_into: Option<(&mut NativePort, &mut bool)>,
     sources: Sources<S>,
     rows: &Dim,
     blocks: Dim,
@@ -211,8 +223,9 @@ fn grouped<'a, G: GraphDraft + 'a, S: Clone>(
         },
     )?;
     let reads = match sources.map {
-        Some((map, step, records, count)) => Reads {
+        Some((map, step, records, count, stacks_rows)) => Reads {
             stacks: sources.stacks,
+            stacks_rows,
             map,
             step,
             records,
@@ -222,6 +235,7 @@ fn grouped<'a, G: GraphDraft + 'a, S: Clone>(
         None => Reads {
             records: sources.stacks.clone(),
             stacks: sources.stacks,
+            stacks_rows: experts.clone(),
             map: absent_map(graph, constants)?,
             step: GraphConstant::empty_of(graph, seismic::Element::i32(), &[0], constants)?,
             count: experts.clone(),
@@ -240,6 +254,7 @@ fn grouped<'a, G: GraphDraft + 'a, S: Clone>(
             block_experts: block_experts.tensor(),
             used: used.tensor(),
             reads,
+            output_into,
         },
     )?;
     Ok(ExpertsPass { output, inverse: inverse.tensor().clone(), blocks })

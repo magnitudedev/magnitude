@@ -1,12 +1,43 @@
 //! The threads a load's storage work runs on off the submitting thread.
 
 use crate::CompletionWake;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, LockResult};
 use std::time::Instant;
 
-/// A step's outcome once it ends on a [`StorageThread`], or why it panicked
-/// (which leaves its owner without what the step took), and when.
-pub(crate) type Done<T> = Arc<Mutex<Option<(Result<T, String>, Instant)>>>;
+/// A step's outcome once it ends on a [`StorageThread`], and when.
+pub(crate) struct Done<T>(Arc<(Mutex<Option<(T, Instant)>>, Condvar)>);
+
+impl<T> Clone for Done<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Done<T> {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new((Mutex::new(None), Condvar::new())))
+    }
+
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Option<(T, Instant)>>> {
+        self.0.0.lock()
+    }
+
+    /// Block until the storage thread records the outcome and take it.
+    pub(crate) fn wait(&self) -> (T, Instant) {
+        let mut guard = self.0.0.lock().expect("storage work outcome");
+        loop {
+            if let Some(done) = guard.take() {
+                return done;
+            }
+            guard = self.0.1.wait(guard).expect("storage work outcome");
+        }
+    }
+
+    fn complete(&self, outcome: T) {
+        *self.0.0.lock().expect("storage work outcome") = Some((outcome, Instant::now()));
+        self.0.1.notify_all();
+    }
+}
 
 /// A thread storage work runs on, started with its owner and joined when it
 /// drops: the expert bank's records' resizes and its host tier's (each
@@ -25,7 +56,8 @@ pub(crate) struct StorageThread {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// A step of storage work, run on the thread, which catches its panic.
+/// A step of storage work, run on the thread: its panic ends the process
+/// (`seismic::threads`).
 type Work = Box<dyn FnOnce() + Send>;
 
 impl StorageThread {
@@ -39,45 +71,56 @@ impl StorageThread {
     /// (one alternated pair); spread, 7.6%; on the workers' own nodes, 21.9
     /// ms against 11.9.
     pub(crate) fn start(name: &str) -> Result<Self, String> {
-        let every = seismic::Processors::discover().map_err(|error| format!("the host's processors: {error}"))?.allowed().iter().copied().collect::<Vec<_>>();
+        let every = seismic::unplaced_processors().allowed().iter().copied().collect::<Vec<_>>();
         let (work, received) = std::sync::mpsc::channel::<Work>();
         let (placed, placement) = std::sync::mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                let pinned = seismic::pin(&every);
-                let serves = pinned.is_ok();
-                placed.send(pinned).expect("a storage thread's start waits for its placement");
-                if serves {
-                    received.iter().for_each(|work| work());
+        let thread_name = name.to_owned();
+        let thread = seismic::threads::spawn(name, move || {
+            if let Err(error) = seismic::pin(&every) {
+                // If the container's cpuset shifted between reading `every` and
+                // pinning, retry once with the live allowed CPUs before
+                // continuing unpinned.
+                let fresh: Vec<usize> = seismic::discover_processors()
+                    .allowed()
+                    .iter()
+                    .copied()
+                    .collect();
+                if let Err(retry_error) = seismic::pin(&fresh) {
+                    tracing::warn!(
+                        thread = %thread_name,
+                        initial_error = %error,
+                        error = %retry_error,
+                        "continuing storage thread without CPU pin"
+                    );
                 }
-            })
-            .map_err(|error| format!("the {name} thread: {error}"))?;
-        placement.recv().map_err(|error| format!("the {name} thread: {error}"))?.map_err(|error| format!("the {name} thread's placement: {error}"))?;
+            }
+            let _ = placed.send(());
+            received.iter().for_each(|work| work());
+        })
+        .map_err(|error| format!("the {name} thread: {error}"))?;
+        placement.recv().map_err(|error| format!("the {name} thread: {error}"))?;
         Ok(Self {
             work: Some(work),
             thread: Some(thread),
         })
     }
 
-    /// Run `work` on the thread: its outcome lands in the returned slot, or
-    /// why it panicked (a panic is caught, so the thread, and all later work
-    /// of its owner, outlives it), then `wake` completes. It cannot fail:
-    /// the thread takes work until its owner drops it, so the work, and
-    /// everything it owns, always reaches it.
+    /// Run `work` on the thread: its outcome lands in the returned slot,
+    /// then `wake` completes. It cannot fail: the thread takes work until
+    /// its owner drops it, so the work, and everything it owns, always
+    /// reaches it.
     pub(crate) fn run<T: Send + 'static>(&self, wake: CompletionWake, work: impl FnOnce() -> T + Send + 'static) -> Done<T> {
-        let done = Arc::new(Mutex::new(None));
+        let done = Done::new();
         let slot = done.clone();
         self.work
             .as_ref()
             .expect("a storage thread takes work until its owner drops it")
             .send(Box::new(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                    .map_err(|payload| format!("storage work panicked: {}", crate::experts::panic_message(payload.as_ref())));
-                *slot.lock().expect("storage work outcome") = Some((outcome, Instant::now()));
+                let outcome = work();
+                slot.complete(outcome);
                 wake.complete();
             }))
-            .expect("a storage thread catches every panic, so it takes work until its owner drops it");
+            .expect("a storage thread takes work until its owner drops it, since its panic ends the process");
         done
     }
 }
@@ -86,7 +129,7 @@ impl Drop for StorageThread {
     fn drop(&mut self) {
         drop(self.work.take());
         if let Some(thread) = self.thread.take() {
-            thread.join().expect("a storage thread panicked");
+            thread.join().expect("a storage thread's panic ends the process");
         }
     }
 }

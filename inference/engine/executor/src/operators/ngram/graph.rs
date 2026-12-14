@@ -25,14 +25,15 @@ use magnitude_family_contracts::{NGramHash, WeightKind, WeightScope};
 use magnitude_kernels::{
     ngram_add, ngram_gate, ngram_inject, ngram_rows, project_rows, stored_rows,
 };
-use seismic::{Argument, Dim, Element, NativeGraph, NativeGraphMetadata, NativePort, Table, WorkflowTensor};
+use seismic::{Argument, Dim, Element, NativeGraph, NativePort, Table, WorkflowTensor};
 use std::sync::Arc;
 
 pub(crate) struct NGramEntries<'a, G: GraphDraft + 'a> {
     pub rows: G::Binding<'a, ngram_rows::Entry>,
     pub stored: G::Binding<'a, stored_rows::Entry>,
-    pub key: G::Binding<'a, project_rows::Entry>,
-    pub value: G::Binding<'a, project_rows::Entry>,
+    /// The key and value projections, by row range.
+    pub key: G::Ranged<'a, project_rows::Entry>,
+    pub value: G::Ranged<'a, project_rows::Entry>,
     pub gate: G::Binding<'a, ngram_gate::Entry>,
     pub output: NGramOutputEntry<'a, G>,
 }
@@ -103,16 +104,18 @@ impl CheckedNGramEntries {
         }
     }
 
-    pub(crate) fn entries(&self) -> NGramEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> NGramEntries<'_, G> {
         NGramEntries {
-            rows: &[],
-            stored: &self.stored,
-            key: &self.key,
-            value: &self.value,
-            gate: &self.norms,
+            rows: G::bind(&[]),
+            stored: G::bind(&self.stored),
+            key: G::bind_ranged(&self.key),
+            value: G::bind_ranged(&self.value),
+            gate: G::bind(&self.norms),
             output: match self.convolution {
-                false => NGramOutputEntry::Add(&[][..]),
-                true => NGramOutputEntry::Inject(&self.norms[..]),
+                false => NGramOutputEntry::Add(G::bind(&[][..])),
+                true => NGramOutputEntry::Inject(G::bind(&self.norms[..])),
             },
         }
     }
@@ -308,13 +311,8 @@ pub(crate) struct NGramStepPorts {
     pub table: StoredReadPorts,
 }
 
-/// The class scope of an n-gram input's nodes, whose `B` is its bank's
-/// request slots: in an attention block, the class's slots, beside the
-/// attention kernels' own static `B`.
-pub(crate) const NGRAM_SLOTS: &str = "ngram_slots";
-
 /// The n-gram input over the `[rows, S * H]` streams `residual`: the new
-/// streams and its ports, its nodes in [`NGRAM_SLOTS`].
+/// streams and its ports.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
     graph: &mut G,
@@ -328,7 +326,6 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
     residual: &WorkflowTensor,
     controls: Option<&RecurrentControlPorts>,
 ) -> Result<(WorkflowTensor, NGramPorts), GraphError> {
-    graph.set_class_scope(Some(NGRAM_SLOTS));
     let rows = &numbers.rows;
     let (s, h) = (Dim::from(topology.streams), &numbers.hidden);
     let rule = topology.rule;
@@ -369,7 +366,7 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
     // The table rows of each batch row, from the step's token rows: a
     // device tensor whatever their source (the entry's kept copy of the
     // host's tokens, or the previous step's selection), bound per run.
-    let tokens = graph.port_with_class_extent(Element::i32(), &[rows.clone(), Dim::from(2)], 0, "M")?;
+    let tokens = graph.port(Element::i32(), &[rows.clone(), Dim::from(2)])?;
     let tables = &topology.tables;
     let table = |graph: &mut G, element, extent: u64, table| GraphConstant::table(graph, element, &[Dim::from(extent)], table);
     let rule_tables = [
@@ -465,14 +462,14 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
         )),
     };
     let mut project = |graph: &mut G,
-                       entry: G::Binding<'a, project_rows::Entry>,
+                       entry: G::Ranged<'a, project_rows::Entry>,
                        kind: WeightKind,
                        outputs: Dim,
                        constants: &mut Vec<GraphConstant>| {
         let projection = packed_weight(graph, load, scope, kind, weights, constants)?;
         graph
             .enqueue(
-                entry,
+                G::pick(entry, rows),
                 &[
                     ("M", rows.clone()),
                     ("G", Dim::from(1)),
@@ -564,7 +561,6 @@ pub(crate) fn ngram<'a, G: GraphDraft + 'a>(
         .into_iter()
         .chain([token_window_port])
         .collect();
-    graph.set_class_scope(None);
     Ok((
         streams,
         NGramPorts {

@@ -5,7 +5,7 @@
 //! identifies the lane the service must submit next.
 
 use magnitude_executor::{
-    Completion, CompletionWake, DomainError, DomainRequirements, GroupKey, HeadFlight, NativeFamily, Operation,
+    Completion, CompletionWake, DomainError, DomainRequirements, HeadFlight, NativeFamily, Operation,
     PendingOperationOutcome, PrimingCompletionFlight, TargetContinuation, ProgramFamily, ReservedResources, StateBindings, SubmitFailure,
     TargetFlight, VisionFlight,
 };
@@ -30,16 +30,12 @@ impl DomainLane {
 
 pub struct OperationGroup {
     lane: DomainLane,
-    key: GroupKey,
     operations: Vec<Operation>,
 }
 
 impl OperationGroup {
     pub fn lane(&self) -> DomainLane {
         self.lane
-    }
-    pub fn key(&self) -> &GroupKey {
-        &self.key
     }
     pub fn operations(&self) -> &[Operation] {
         &self.operations
@@ -60,52 +56,28 @@ impl OperationGroup {
             .expect("group has at least two operations");
         let tail = Self {
             lane: self.lane,
-            key: self.key.clone(),
             operations: vec![last],
         };
         Ok((self, tail))
     }
 }
 
-/// Whether `operation` is a prompt chunk with a drafter entry drafted behind
-/// it, which launches alone (its entry reads the chunk's own features).
-fn primes(operation: &Operation) -> bool {
-    matches!(operation, Operation::Forward { prime: Some(_), .. })
-}
-
-/// Preserve input order while coalescing adjacent compatible operations. A
-/// request may occupy only one slot in a group; another operation starts a new
-/// group so dependencies never leap across an intervening lane. The domain
-/// validates every operation when a group is reserved.
+/// Preserve input order while coalescing adjacent operations that may share
+/// a launch (`ExecutorDomain::shares_launch`, which every reservation holds
+/// the group to); another operation starts a new group, so dependencies
+/// never leap across an intervening lane.
 pub fn group<F: ProgramFamily>(
     domain: &ExecutorDomain<F>,
     operations: Vec<Operation>,
 ) -> Vec<OperationGroup> {
     let mut groups: Vec<OperationGroup> = Vec::new();
     for operation in operations {
-        let lane = DomainLane::for_operation(&operation);
-        let key = domain.group_key(&operation);
-        let request = operation.request();
-        let alone = primes(&operation);
-        let existing = groups.last_mut().filter(|group| {
-            group.lane == lane
-                && group.key == key
-                && group.lane != DomainLane::Encoder
-                && !alone
-                && !group.operations.iter().any(primes)
-                && group
-                    .operations
-                    .iter()
-                    .all(|item| item.request() != request)
-        });
-        if let Some(existing) = existing {
-            existing.operations.push(operation);
-        } else {
-            groups.push(OperationGroup {
-                lane,
-                key,
+        match groups.last_mut().filter(|group| domain.shares_launch(&group.operations, &operation)) {
+            Some(existing) => existing.operations.push(operation),
+            None => groups.push(OperationGroup {
+                lane: DomainLane::for_operation(&operation),
                 operations: vec![operation],
-            });
+            }),
         }
     }
     groups
@@ -134,7 +106,7 @@ pub enum FlightOutcomes {
     Target(Vec<PendingOperationOutcome>),
     Head(Vec<PendingOperationOutcome>),
     Vision(PendingOperationOutcome),
-    Priming(magnitude_executor::RequestId, std::time::Duration),
+    Priming(magnitude_executor::RequestId),
 }
 
 /// Reserve and submit one group. Submission moves the bindings into the
@@ -156,10 +128,19 @@ fn submit<F: ProgramFamily>(
     group: &OperationGroup,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let operations = group.operations.as_slice();
+    let reserve_started = (group.lane == DomainLane::Head
+        && std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some())
+    .then(std::time::Instant::now);
     let resources = match domain.reserve(&mut bindings, operations) {
         Ok(reservation) => reservation.into_resources(),
         Err(error) => return Err(SubmitFailure::Refused(error, bindings)),
     };
+    if let Some(started) = reserve_started {
+        eprintln!(
+            "flight head reserve_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     let submitted = match (group.lane, resources) {
         (DomainLane::Target, ReservedResources::Target(reservation)) => domain
             .submit_target(bindings, operations, reservation)
@@ -191,13 +172,21 @@ fn submit<F: ProgramFamily>(
         }
     };
     submitted.map_err(|failure| match failure {
-        SubmitFailure::Refused(DomainError::Capacity(capacity), bindings) => SubmitFailure::Refused(
-            DomainError::Invariant(magnitude_executor::InvariantError {
-                context: "reserved domain submission",
-                detail: format!("reserved capacity became unavailable: {capacity}"),
-            }),
-            bindings,
-        ),
+        SubmitFailure::Refused(DomainError::Capacity(capacity), bindings)
+            if !matches!(
+                capacity.resource,
+                magnitude_executor::ResourceKind::DeviceMemory
+                    | magnitude_executor::ResourceKind::HostStaging
+            ) =>
+        {
+            SubmitFailure::Refused(
+                DomainError::Invariant(magnitude_executor::InvariantError {
+                    context: "reserved domain submission",
+                    detail: format!("reserved capacity became unavailable: {capacity}"),
+                }),
+                bindings,
+            )
+        }
         other => other,
     })
 }
@@ -223,7 +212,7 @@ pub fn finish<F: ProgramFamily>(
             .map(|(outcome, bindings)| (FlightOutcomes::Vision(outcome), TargetContinuation::Ready(bindings))),
         DomainFlight::Priming(flight) => domain
             .finish_priming(flight)
-            .map(|(request, duration, bindings)| (FlightOutcomes::Priming(request, duration), TargetContinuation::Ready(bindings))),
+            .map(|(request, bindings)| (FlightOutcomes::Priming(request), TargetContinuation::Ready(bindings))),
     }
 }
 
@@ -237,18 +226,10 @@ pub fn requirements<F: ProgramFamily>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnitude_executor::{
-        CommittedClass, Demand, ExecutableKind, ProgramIdentity, RequestId, TokenId, WorkKind,
-    };
+    use magnitude_executor::{Demand, RequestId, TokenId, WorkKind};
 
     #[test]
-    fn capacity_split_preserves_request_order_and_launch_identity() {
-        let key = GroupKey {
-            program_identity: ProgramIdentity::new("target").unwrap(),
-            executable: ExecutableKind::Target,
-            commitment: CommittedClass::AllCommitted,
-            draft: None,
-        };
+    fn capacity_split_preserves_request_order_and_lane() {
         let operation = |id| Operation::Forward {
             request: RequestId(id),
             kind: WorkKind::Decode,
@@ -259,15 +240,16 @@ mod tests {
             select: Vec::new(),
             committed: 1,
             prime: None,
+            front: Vec::new(),
+            chain: None,
         };
         let group = OperationGroup {
             lane: DomainLane::Target,
-            key: key.clone(),
             operations: vec![operation(1), operation(2), operation(3)],
         };
         let (leading, trailing) = group.split_last().ok().unwrap();
-        assert_eq!(leading.key(), &key);
-        assert_eq!(trailing.key(), &key);
+        assert_eq!(leading.lane(), DomainLane::Target);
+        assert_eq!(trailing.lane(), DomainLane::Target);
         assert_eq!(
             leading
                 .operations()
@@ -285,5 +267,62 @@ mod tests {
             vec![RequestId(3)]
         );
         assert!(trailing.split_last().is_err());
+    }
+
+    #[test]
+    fn group_splits_banked_dspark_head_launches_into_admitted_slot_batches() {
+        use magnitude_executor::{
+            DraftForm, FeatureRows, HeadPhase, ResourceLimits, Sampling, SelectSpec, Shaping,
+            fixtures,
+        };
+        let limits = ResourceLimits {
+            max_launch_rows: 32,
+            max_prefill_rows: 32,
+            max_launch_slots: 8,
+            max_selected_rows: 16,
+            max_drafting_slots: 8,
+            ..fixtures::limits(32, 1, false)
+        };
+        let (domain, _bindings) = fixtures::banked_dspark_fixture(limits, 5);
+        assert!(domain.draft_has_bank());
+        let select = SelectSpec {
+            sampling: Sampling::Greedy,
+            seed: 0,
+            position: 0,
+            domain: 0,
+            mask: None,
+            shaping: Shaping::default(),
+            history: None,
+        };
+        let head = |id: u64| Operation::Head {
+            request: RequestId(id),
+            phase: HeadPhase::Generation,
+            tokens: vec![TokenId(1)],
+            conditioning: FeatureRows::new(vec![0u8; 4].into(), 1).unwrap().into(),
+            position: 1,
+            proposals: vec![select.clone(); 5],
+            form: DraftForm::Block,
+        };
+
+        // 3 concurrent requests split cleanly into [2, 1].
+        let groups_3 = group(&domain, vec![head(1), head(2), head(3)]);
+        let sizes_3: Vec<usize> = groups_3.iter().map(|g| g.operations().len()).collect();
+        assert_eq!(sizes_3, vec![2, 1]);
+
+        // 4 concurrent requests split cleanly into [2, 2], preserving full 5-proposal drafting.
+        let groups_4 = group(&domain, vec![head(1), head(2), head(3), head(4)]);
+        let sizes_4: Vec<usize> = groups_4.iter().map(|g| g.operations().len()).collect();
+        assert_eq!(sizes_4, vec![2, 2]);
+
+        for g in groups_3.iter().chain(&groups_4) {
+            assert_eq!(g.lane(), DomainLane::Head);
+            let ops = g.operations();
+            for i in 0..ops.len() {
+                assert!(
+                    domain.shares_launch(&ops[..i], &ops[i]),
+                    "every grouped launch must satisfy ExecutorDomain::shares_launch"
+                );
+            }
+        }
     }
 }

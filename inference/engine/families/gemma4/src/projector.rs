@@ -4,8 +4,8 @@
 //! interpreted; every vision tensor is bound once.
 
 use crate::{invalid, product, Error};
-use magnitude_artifacts::gguf::{Directory, Element, PROJECTOR_ARCHITECTURE, Scalar, Value};
-use magnitude_family_common::{architecture_keys, projector_type, HeaderError, Tensors};
+use magnitude_artifacts::gguf::Directory;
+use magnitude_family_common::{HeaderError, ProjectorMetadata, Tensors, projector_type};
 use magnitude_family_contracts::{
     CellReduction, ImportTransform, LinearClamp, MergerStage, PositionSampling, RmsNorm,
     Standardize, UnweightedRms, VisionActivation, VisionAttention, VisionAttentionScale,
@@ -29,45 +29,13 @@ const ACTIVATION: VisionActivation = VisionActivation::GeluTanh;
 /// header's epsilon is the RMS norms'.
 const LAYER_NORM_EPSILON: f64 = 1e-5;
 
-/// Every `clip.` metadata key a vision interpretation reads or may ignore
-/// (the audio encoder's keys describe a component that is not interpreted).
-const IGNORED_PREFIXES: &[&str] = &["clip.audio.", "clip.has_audio_encoder"];
-
 struct Reader<'a> {
     directory: &'a Directory,
+    meta: ProjectorMetadata<'a>,
     tensors: Tensors<'a>,
 }
 
 impl Reader<'_> {
-    fn unsigned(&self, key: &str) -> Result<u64, Error> {
-        self.directory
-            .value(key)
-            .and_then(Value::unsigned)
-            .ok_or_else(|| invalid(format!("projector metadata {key} must be an integer")))
-    }
-
-    fn number(&self, key: &str) -> Result<f64, Error> {
-        match self.directory.value(key) {
-            Some(Value::Scalar(Scalar::Float(value))) if value.is_finite() => Ok(*value),
-            _ => Err(invalid(format!("projector metadata {key} must be a number"))),
-        }
-    }
-
-    fn triple(&self, key: &str) -> Result<[f64; 3], Error> {
-        let values = match self.directory.value(key) {
-            Some(Value::Array(values)) if values.len() == 3 => values
-                .iter()
-                .map(|value| match value {
-                    Element::Float(value) if value.is_finite() => Some(value),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>(),
-            _ => None,
-        }
-        .ok_or_else(|| invalid(format!("projector metadata {key} must hold three numbers")))?;
-        Ok([values[0], values[1], values[2]])
-    }
-
     fn tensor(&mut self, name: &str, shape: &[u64]) -> Result<WeightDescriptor, Error> {
         Ok(self.tensors.bind(name, shape)?)
     }
@@ -98,8 +66,9 @@ impl Reader<'_> {
     }
 
     /// Every vision tensor (`v.`, `mm.` except the audio embedder's
-    /// `mm.a.`) is bound.
+    /// `mm.a.`) is bound and every `clip.*` metadata key is accounted for.
     fn finish(self) -> Result<(), Error> {
+        self.meta.finish()?;
         let vision =
             |name: &&str| name.starts_with("v.") || (name.starts_with("mm.") && !name.starts_with("mm.a."));
         if let Some(name) = self.tensors.unbound().find(vision) {
@@ -135,7 +104,7 @@ fn permuted(mut weight: WeightDescriptor, order: &[u64]) -> WeightDescriptor {
 pub fn describe_projector(
     directory: &Directory,
     output_hidden: u64,
-) -> Result<VisionDescription, Error> {
+) -> Result<Box<VisionDescription>, Error> {
     #[derive(Clone, Copy)]
     enum Form {
         /// `gemma4v`.
@@ -148,38 +117,20 @@ pub fn describe_projector(
         &[("gemma4v", Form::Encoder), ("gemma4uv", Form::Unified)],
         output_hidden,
     )?;
-    for (_, entry) in architecture_keys(directory, PROJECTOR_ARCHITECTURE) {
-        let known = IGNORED_PREFIXES
-            .iter()
-            .any(|prefix| entry.name.starts_with(prefix))
-            || [
-                "clip.has_vision_encoder",
-                "clip.vision.projector_type",
-                "clip.vision.projection_dim",
-                "clip.vision.image_size",
-                "clip.vision.patch_size",
-                "clip.vision.embedding_length",
-                "clip.vision.feed_forward_length",
-                "clip.vision.block_count",
-                "clip.vision.attention.head_count",
-                "clip.vision.attention.layer_norm_epsilon",
-                "clip.vision.image_mean",
-                "clip.vision.image_std",
-            ]
-            .contains(&entry.name.as_str());
-        if !known {
-            return Err(invalid(format!(
-                "unknown projector metadata key {:?}",
-                entry.name
-            )));
-        }
-    }
+    let meta = ProjectorMetadata::open(directory);
+    meta.ignore("clip.vision.image_size");
+    // The audio encoder's keys describe a component that is not interpreted.
+    meta.ignore("clip.has_audio_encoder");
+    meta.ignore_prefix("clip.audio.");
+    meta.invariant_flag("clip.use_gelu", true, "true (GELU feed-forward)")?;
+    // Declared, and the target's (`projector_type`).
+    meta.integer("clip.vision.projection_dim")?;
+    let tensors = meta.tensors()?;
     let mut reader = Reader {
         directory,
-        tensors: Tensors::new(directory),
+        meta,
+        tensors,
     };
-    // Declared, and the target's (`projector_type`).
-    reader.unsigned("clip.vision.projection_dim")?;
     let description = match form {
         Form::Encoder => encoder(&mut reader, output_hidden)?,
         Form::Unified => unified(&mut reader, output_hidden)?,
@@ -194,14 +145,18 @@ pub fn describe_projector(
 /// `gemma4v`: patch convolution plus per-axis position tables, RMS sandwich
 /// blocks, 3×3 average pooling × √C, an optional standardization, an
 /// unweighted RMS and one linear.
-fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription, Error> {
-    let hidden = reader.unsigned("clip.vision.embedding_length")?;
-    let intermediate = reader.unsigned("clip.vision.feed_forward_length")?;
-    let depth = reader.unsigned("clip.vision.block_count")?;
-    let heads = reader.unsigned("clip.vision.attention.head_count")?;
-    let patch = reader.unsigned("clip.vision.patch_size")?;
-    let epsilon = reader.number("clip.vision.attention.layer_norm_epsilon")?;
-    if heads == 0 || hidden % heads != 0 || (hidden / heads) % 4 != 0 || patch == 0 {
+fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescription>, Error> {
+    reader.meta.ignore("clip.vision.image_mean");
+    reader.meta.ignore("clip.vision.image_std");
+    let hidden = reader.meta.integer("clip.vision.embedding_length")?;
+    let intermediate = reader.meta.integer("clip.vision.feed_forward_length")?;
+    let depth = reader.meta.bounded_block_count("clip.vision.block_count")?;
+    let heads = reader.meta.integer("clip.vision.attention.head_count")?;
+    let patch = reader.meta.integer("clip.vision.patch_size")?;
+    let epsilon = reader
+        .meta
+        .positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    if hidden % heads != 0 || (hidden / heads) % 4 != 0 {
         return Err(invalid("projector heads do not split into 2-D rotary heads"));
     }
     let width = hidden / heads;
@@ -211,7 +166,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
         weight: Some(weight),
         epsilon,
     };
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(depth as usize);
     for index in 0..depth {
         let p = format!("v.blk.{index}.");
         let query = reader.linear(&format!("{p}attn_q"), hidden, hidden)?;
@@ -257,6 +212,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
             feedforward_norm: rms(reader.tensor(&format!("{p}ln2.weight"), &[hidden])?),
             feedforward: VisionFeedForward {
                 up: VisionUp::Gated {
+                    limit: None,
                     gate: reader.linear(&format!("{p}ffn_gate"), intermediate, hidden)?,
                     up: reader.linear(&format!("{p}ffn_up"), intermediate, hidden)?,
                 },
@@ -266,6 +222,8 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
             feedforward_post_norm: Some(rms(
                 reader.tensor(&format!("{p}ffn_post_norm.weight"), &[hidden])?
             )),
+            ls1: None,
+            ls2: None,
         });
     }
     let standardize = if reader.present("v.std_bias") {
@@ -276,7 +234,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
     } else {
         None
     };
-    Ok(VisionDescription {
+    Ok(Box::new(VisionDescription {
         activation_dtype: ActivationDType::BF16,
         hidden,
         output_hidden,
@@ -299,6 +257,7 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
             positions: Some(table),
             norm: None,
             registers: None,
+            register_positions: None,
         },
         window: None,
         blocks,
@@ -313,24 +272,30 @@ fn encoder(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
                 epsilon,
             }),
             stages: vec![MergerStage {
+                norm: None,
                 linear: reader.linear("mm.input_projection", output_hidden, hidden)?,
                 activation: None,
             }],
+            feed_forward: None,
             output_norm: None,
         },
-    })
+    }))
 }
 
 /// `gemma4uv`: layer norm of the flattened 48-pixel patch (channel-major, as
 /// the converter stores its columns), a linear with bias, a layer norm, the
 /// per-axis position tables, a layer norm, an unweighted RMS and one linear.
-fn unified(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription, Error> {
-    let hidden = reader.unsigned("clip.vision.embedding_length")?;
-    let epsilon = reader.number("clip.vision.attention.layer_norm_epsilon")?;
-    if reader.unsigned("clip.vision.block_count")? != 0 {
+fn unified(reader: &mut Reader, output_hidden: u64) -> Result<Box<VisionDescription>, Error> {
+    reader.meta.ignore("clip.vision.feed_forward_length");
+    reader.meta.ignore("clip.vision.attention.head_count");
+    let hidden = reader.meta.integer("clip.vision.embedding_length")?;
+    let epsilon = reader
+        .meta
+        .positive_number("clip.vision.attention.layer_norm_epsilon")?;
+    if reader.meta.count("clip.vision.block_count")? != 0 {
         return Err(invalid("a unified Gemma projector has no encoder blocks"));
     }
-    let patch = reader.unsigned("clip.vision.patch_size")? * POOLING;
+    let patch = reader.meta.integer("clip.vision.patch_size")? * POOLING;
     let pixels = product(&[3, patch, patch])?;
     let layer_norm = |reader: &mut Reader, stem: &str, width| -> Result<VisionNorm, Error> {
         Ok(VisionNorm::Layer {
@@ -348,7 +313,7 @@ fn unified(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
     let projection_norm = layer_norm(reader, "v.patch_norm.2", hidden)?;
     let positions = directory_table(reader, hidden)?;
     let position_norm = layer_norm(reader, "v.patch_norm.3", hidden)?;
-    Ok(VisionDescription {
+    Ok(Box::new(VisionDescription {
         activation_dtype: ActivationDType::BF16,
         hidden,
         output_hidden,
@@ -357,8 +322,8 @@ fn unified(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
                 max_patches: SOFT_TOKENS,
             },
             resampling: VisionResampling::Bicubic,
-            mean: reader.triple("clip.vision.image_mean")?,
-            std: reader.triple("clip.vision.image_std")?,
+            mean: reader.meta.f64_array("clip.vision.image_mean")?,
+            std: reader.meta.f64_array("clip.vision.image_std")?,
             channels: 3,
             patch,
             merge: 1,
@@ -381,12 +346,14 @@ fn unified(reader: &mut Reader, output_hidden: u64) -> Result<VisionDescription,
                 epsilon,
             }),
             stages: vec![MergerStage {
+                norm: None,
                 linear: reader.linear("mm.input_projection", output_hidden, hidden)?,
                 activation: None,
             }],
+            feed_forward: None,
             output_norm: None,
         },
-    })
+    }))
 }
 
 /// The per-axis position tables `[2, length, H]`.

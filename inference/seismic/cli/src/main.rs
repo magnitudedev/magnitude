@@ -17,6 +17,10 @@ const USAGE: &str = "usage:
 `entries` prints the generated-binding surface of that checked module.";
 
 fn main() -> ExitCode {
+    seismic_threads::main("seismic", start)
+}
+
+fn start() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
     let Some(command) = arguments.next() else {
         eprintln!("{USAGE}");
@@ -66,7 +70,7 @@ fn load(paths: Vec<PathBuf>, include_std: bool) -> Result<CheckedModule, String>
     } else {
         SourceSet::default()
     };
-    seismic_lang::source::load(&paths, prelude)
+    seismic_native_library::load(&paths, prelude)
         .map(|loaded| loaded.module)
         .map_err(|e| e.to_string())
 }

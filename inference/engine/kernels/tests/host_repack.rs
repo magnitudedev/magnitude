@@ -71,16 +71,13 @@ impl Streamed {
 
 #[test]
 fn host_landing_conversions_equal_the_device_repack() {
-    let catalog = seismic::Devices::discover(&[]).unwrap();
-    for backend in [seismic::BackendName::Metal, seismic::BackendName::Cuda, seismic::BackendName::Vulkan] {
-        let Ok(device) = catalog.open_backend(backend) else {
-            continue;
-        };
+    for device in seismic_native_tests::devices(&[seismic::BackendName::Metal, seismic::BackendName::Cuda, seismic::BackendName::Vulkan]) {
         conversions_equal_on(&device);
     }
 }
 
 fn conversions_equal_on(device: &Device) {
+    let charges = seismic::Charges::tally(device);
     let layout = device.backend().resident_layout();
     let mut compared = Vec::new();
     let mut unreferenced = Vec::new();
@@ -109,18 +106,18 @@ fn conversions_equal_on(device: &Device) {
             }
             let form = format!("{:?}: {} -> {} [{rows}, {k}]", device.backend(), conversion.source(), conversion.target());
             let mut rng = Rng::new(0x5eed ^ (rows * k) as u64);
-            assert_eq!(conversion.source_row_bytes(conversion.group()), streamed.packet, "{form}: packet bytes");
+            assert_eq!(conversion.source_bytes(1, conversion.group()), streamed.packet, "{form}: packet bytes");
             let stored = streamed.record(rows * k / conversion.group(), &mut rng);
             // The host's, as a landing converts a stored record.
             let row = conversion.stored_row_bytes(k).unwrap_or_else(|| panic!("{form}: the target holds no such row"));
             let mut host = vec![0u8; rows.next_multiple_of(conversion.tile()) * row];
-            let tiles = std::num::NonZeroUsize::new((CONVERSION_PIECE / (conversion.source_row_bytes(k) * conversion.tile())).max(1)).unwrap();
+            let tiles = std::num::NonZeroUsize::new((CONVERSION_PIECE / conversion.source_bytes(conversion.tile(), k)).max(1)).unwrap();
             for (from, to) in conversion.pieces(k, rows, tiles).unwrap() {
-                conversion.piece(k, &stored[from], &mut host[to]).unwrap_or_else(|| panic!("{form}: a piece did not convert"));
+                conversion.piece(k, rows, from, &stored, &mut host[to]).unwrap_or_else(|| panic!("{form}: a piece did not convert"));
             }
             // The device's.
-            let tensor = seismic::Tensor::from_host(device, source, &[1, rows as u64, k as u64], &stored).unwrap();
-            let device_bytes = kernel.call(repack_weight::Args { source: &tensor }).unwrap().value.read_to_host().unwrap();
+            let tensor = seismic::Tensor::from_host(&charges, source, &[1, rows as u64, k as u64], &stored).unwrap();
+            let device_bytes = kernel.call(&charges, repack_weight::Args { source: &tensor }).unwrap().value.read_to_host().unwrap();
             assert_eq!(device_bytes.len(), host.len(), "{form}: record bytes");
             if let Some(first) = device_bytes.iter().zip(&host).position(|(device, host)| device != host) {
                 let differing = device_bytes.iter().zip(&host).filter(|(device, host)| device != host).count();
@@ -133,4 +130,38 @@ fn conversions_equal_on(device: &Device) {
     assert!(unreferenced.is_empty(), "{:?}: no device repack to compare for {unreferenced:?}", device.backend());
     let uncovered = STREAMED.iter().map(|streamed| streamed.source).filter(|source| !compared.contains(source)).collect::<Vec<_>>();
     assert!(uncovered.is_empty(), "{:?}: no host and device repack compared for streamed formats {uncovered:?}", device.backend());
+}
+
+/// Explicit `@mma16` NVFP4 W4A4 (`fp4_mma = true`) and W4A16 (`fp4_mma = false`)
+/// parity against host repack on a tagged, nonuniform `N = 16, K = 64` tile
+/// across every GPU backend admitting `@mma16` `repack_weight` (including Metal,
+/// whose default resident layout is `rows32`).
+#[test]
+fn fp4_mma16_device_repack_equals_host_across_backends() {
+    let streamed = STREAMED.iter().find(|s| s.source == "gguf_nvfp4").unwrap();
+    let source = Element::named("gguf_nvfp4").unwrap();
+    let (rows, k) = (16usize, 64usize);
+    for device in seismic_native_tests::devices(&[seismic::BackendName::Metal, seismic::BackendName::Cuda]) {
+        let charges = seismic::Charges::tally(&device);
+        for target_name in ["nvfp4g16a4f@mma16", "nvfp4g16@mma16"] {
+            let target = Element::named(target_name).unwrap();
+            let conversion = seismic::cpu::repack::conversions()
+                .find(|c| c.source() == "gguf_nvfp4" && c.target() == target_name)
+                .unwrap_or_else(|| panic!("missing host conversion gguf_nvfp4 -> {target_name}"));
+            let entry = repack_weight::native_entry_with(repack_weight::Elements { E: source, U: target });
+            let specialization = declared::declared(&device, &entry, |name| panic!("unexpected static {name}"), &[]).unwrap();
+            let kernel = entry.prepare(&device, &specialization).unwrap();
+            let mut rng = Rng::new(0x4f50_4d4d ^ target_name.len() as u64);
+            let stored = streamed.record(rows * k / conversion.group(), &mut rng);
+            let row = conversion.stored_row_bytes(k).unwrap();
+            let mut host = vec![0u8; rows.next_multiple_of(conversion.tile()) * row];
+            let tiles = std::num::NonZeroUsize::new(1).unwrap();
+            for (from, to) in conversion.pieces(k, rows, tiles).unwrap() {
+                conversion.piece(k, rows, from, &stored, &mut host[to]).unwrap();
+            }
+            let tensor = seismic::Tensor::from_host(&charges, source, &[1, rows as u64, k as u64], &stored).unwrap();
+            let device_bytes = kernel.call(&charges, repack_weight::Args { source: &tensor }).unwrap().value.read_to_host().unwrap();
+            assert_eq!(device_bytes, host, "{:?}: gguf_nvfp4 -> {target_name} [16, 64] mismatch", device.backend());
+        }
+    }
 }

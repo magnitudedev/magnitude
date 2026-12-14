@@ -32,13 +32,16 @@ pub(crate) fn engine_kernels() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod bundle_identity_tests;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod cpu;
 mod cuda;
 pub mod dimension;
 pub mod graph;
 mod graph_replays;
+pub(crate) mod moves;
 // The order a submission's launches need: Metal encodes them concurrently
-// by level.
+// by level, and CUDA records their exact buffer-hazard DAG.
 pub(crate) mod hazard;
 #[cfg(test)]
 mod handoff_tests;
@@ -48,6 +51,7 @@ pub(crate) mod point;
 pub mod replay;
 pub mod sampling;
 pub mod search;
+pub mod survey;
 pub mod spans;
 pub mod timeline;
 mod timing;
@@ -61,7 +65,7 @@ pub(crate) mod vulkan;
 use crate::api::device::DeviceInner;
 use crate::api::kernel::{DecodedResults, DecodedValue, EncodedArgs, EncodedOutputs, PrepareError};
 use crate::api::tensor::Records;
-use crate::api::tensor::TensorInner;
+use crate::api::tensor::{exclusive_pairs, Reaching, TensorInner};
 use crate::api::{CallError, OutputError};
 use crate::artifacts::ArtifactKey;
 use crate::backends::{CpuOpened, CudaOpened, OpenedKind};
@@ -69,10 +73,12 @@ use crate::completion::{Committed, DeviceCompletion, IssuedFailure};
 pub(crate) use crate::completion::RouteSubmission;
 use crate::driver::{collect_native_access, typed_buffer, write_zeros, Allocation};
 pub(crate) use crate::formation::FormationClass;
-use crate::formation::{Compile, Keyed, ProgramFormer};
+use crate::formation::{Keyed, ProgramFormer};
+use seismic_native_target::Compile;
 pub use budget::{Footprint, Linear, Observed, Quote};
 pub use graph_replays::GraphReplays;
 pub use point::{GraphPending, GraphPoint, GraphTiming, KernelPoint, Point, PointPending};
+pub use seismic_native_target::{LaunchProgram, ProgramStatistic, StatisticValue};
 pub use spans::NativeSpans;
 use seismic_compiler::errors::{ExecutionError, InvocationError, PreparationError};
 use seismic_compiler::graph_cost::{GraphCensus, LaunchGraphs};
@@ -85,7 +91,7 @@ use seismic_lang::checked::{
 };
 use seismic_lang::entry::{
     CallSchema, CheckedProgramSubject, ElementBindings, LogicalEntry, ParameterKind, ResultClass,
-    ResultKind, TensorAccess,
+    ResultKind,
 };
 use seismic_lang::expr::compiled::{CompiledNat, InvocationValues};
 use seismic_lang::expr::{SymbolId, SymbolValue};
@@ -175,6 +181,21 @@ pub(crate) struct CallLaunches {
 /// placed buffer, as they do for a standalone call's.
 pub(crate) const BUFFER_ALIGNMENT: u64 = seismic_native_cpu::tensor::BUFFER_ALIGNMENT as u64;
 
+/// Minimum host-only schedule cache capacity on Metal while any graph hold is
+/// live: prevents thrashing when alternating across draft/target/prefill or
+/// multiple active KV slab layouts while keeping host memory strictly bounded.
+#[cfg(target_os = "macos")]
+const METAL_SCHEDULE_CAPACITY: u64 = 64;
+
+#[cfg(target_os = "macos")]
+fn metal_schedule_budget(budget: GraphCensus) -> GraphCensus {
+    if budget.graphs == 0 {
+        GraphCensus::default()
+    } else {
+        GraphCensus { graphs: budget.graphs.max(METAL_SCHEDULE_CAPACITY), ..budget }
+    }
+}
+
 /// Per-device state of native submission, on every native queue.
 #[derive(Default)]
 pub(crate) struct NativeState {
@@ -186,66 +207,81 @@ pub(crate) struct NativeState {
     /// only).
     #[cfg(not(target_os = "macos"))]
     vulkan_replays: vulkan::VulkanReplays,
+    /// Side-queue transfer queue for `submit_fill_copies` on Vulkan devices
+    /// with `side_family`.
+    #[cfg(not(target_os = "macos"))]
+    vulkan_fill_queue: Mutex<Option<Arc<vulkan::VulkanFillQueue>>>,
     /// Schedules of sealed-plan submissions (Metal devices only).
     #[cfg(target_os = "macos")]
     metal_schedules: graph_replays::Replays<hazard::Schedule>,
+    /// Reusable scratch for Metal schedule key hashing (zero per-step allocs).
+    #[cfg(target_os = "macos")]
+    metal_placement: Mutex<hazard::PlacementScratch>,
     /// What the graphs the device keeps may be made of.
     graph_budget: Mutex<GraphBudget>,
+    /// Whole-step `DirectGraph` replay vs direct-fallback submission counts.
+    whole_step_replayed: std::sync::atomic::AtomicU64,
+    whole_step_direct_fallback: std::sync::atomic::AtomicU64,
+    /// Permanent 256-byte zeroed device allocation reused by CUDA layout graph
+    /// recording (`over_placeholders`), allocated and accounted once to the
+    /// device's own entry so newly instantiated graphs never reference an
+    /// immediately freed placeholder address. Holds no `DeviceInner` reference
+    /// (zero ownership cycle).
+    recording_placeholder: Mutex<Option<Arc<Allocation>>>,
 }
 
-/// The device's graph budget: the sum of every live [`GraphHold`]'s census,
-/// how many are live, and the ledger's charge of what that census costs on
-/// the device (`DeviceInner::graph_cost`), in device and upload storage:
-/// one charge each, resized as holds come and go, so it is always the cost
-/// of the whole census, which a sum of the holds' own costs would not be (a
-/// driver's pool grows in granules, argument blocks fill chunks).
+/// The device's graph budget: the sum of every live [`GraphHold`]'s census
+/// and how many are live. What the census holds on the device is charged by
+/// its backend as the driver takes it, never predicted here.
 #[derive(Default)]
 struct GraphBudget {
+    /// Ordinary replay-cache graph budget shared by `cuda_replays` /
+    /// `vulkan_replays` / `metal_schedules`.
     census: GraphCensus,
+    /// Private whole-step graph holds excluded from ordinary replay budget so
+    /// `ordinary + private` can never overspend total admitted device budget.
+    private_census: GraphCensus,
     holds: usize,
-    device: Option<crate::memory::MemoryCharge>,
-    upload: Option<crate::memory::MemoryCharge>,
 }
 
 impl GraphBudget {
-    /// Charge what `census` costs on `device`, the budget's census becoming
-    /// it: the growth reserved whole, or refused with nothing changed. The
-    /// bytes the device is no longer charged, none for a growth.
-    fn charge(&mut self, device: &DeviceInner, census: GraphCensus) -> Result<u64, ExecutionError> {
-        let charged = |budget: &Self| {
-            [&budget.device, &budget.upload].into_iter().flatten().map(crate::memory::MemoryCharge::bytes).sum::<u64>()
+    fn total_census(&self) -> GraphCensus {
+        self.census
+            .plus(self.private_census)
+            .expect("a device's combined graph budget fits u64")
+    }
+
+    /// The budget's census becoming `(census, private_census)`: the bytes of
+    /// what the device's graphs cost (`DeviceInner::graph_cost`) the change
+    /// gives up, none for a growth.
+    fn charge(
+        &mut self,
+        device: &DeviceInner,
+        census: GraphCensus,
+        private_census: GraphCensus,
+    ) -> Result<u64, ExecutionError> {
+        let cost = |census| {
+            let bytes = device.graph_cost.bytes(census).expect("a device's graph budget's memory fits u64");
+            bytes.device + bytes.upload
         };
-        let before = charged(self);
-        let bytes = device.graph_cost.bytes(census).expect("a device's graph budget's memory fits u64");
-        let memory = &device.memory;
-        let growth = |charge: &Option<crate::memory::MemoryCharge>, bytes: u64| {
-            bytes.saturating_sub(charge.as_ref().map_or(0, crate::memory::MemoryCharge::bytes))
-        };
-        let reserve = |placement: &Arc<crate::memory::Placement>, bytes: u64| {
-            (bytes != 0).then(|| crate::driver::reserve(placement, bytes)).transpose()
-        };
-        let device_growth = reserve(memory.device(), growth(&self.device, bytes.device))?;
-        let upload_growth = reserve(memory.upload(), growth(&self.upload, bytes.upload))?;
-        for (charge, growth, bytes) in [
-            (&mut self.device, device_growth, bytes.device),
-            (&mut self.upload, upload_growth, bytes.upload),
-        ] {
-            match (charge.as_mut(), growth) {
-                (Some(held), Some(mut growth)) => {
-                    let extra = growth.remaining();
-                    growth.extend(held, extra);
-                }
-                (None, Some(mut growth)) => *charge = Some(growth.take(bytes)),
-                (Some(held), None) => held.shrink(bytes),
-                (None, None) => {}
-            }
-        }
+        let total = census
+            .plus(private_census)
+            .expect("a device's combined graph budget fits u64");
+        let before = cost(self.total_census());
         self.census = census;
-        Ok(before.saturating_sub(charged(self)))
+        self.private_census = private_census;
+        Ok(before.saturating_sub(cost(total)))
     }
 }
 
 impl NativeState {
+    #[cfg(test)]
+    pub(crate) fn lock_order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.order
+            .lock()
+            .expect("native submission order lock is never poisoned")
+    }
+
     /// What the device's graphs cost its submissions so far: graphs
     /// recorded (a submission during which one was paid its recording, not
     /// only its launches) and replays that updated their graph's parameters.
@@ -256,6 +292,33 @@ impl NativeState {
         #[cfg(not(target_os = "macos"))]
         let counts = counts.plus(self.vulkan_replays.counts());
         counts
+    }
+
+    /// Return the device's permanent recording placeholder allocation,
+    /// allocating and accounting it once on first use.
+    pub(super) fn recording_placeholder(
+        &self,
+        device: &Arc<DeviceInner>,
+    ) -> Result<Arc<Allocation>, ExecutionError> {
+        let mut slot = self
+            .recording_placeholder
+            .lock()
+            .expect("recording placeholder lock is never poisoned");
+        if let Some(existing) = &*slot {
+            return Ok(existing.clone());
+        }
+        let allocated = crate::memory::Charges::recording(device)
+            .allocate_zeroed(BUFFER_ALIGNMENT, BUFFER_ALIGNMENT)?;
+        *slot = Some(allocated.clone());
+        Ok(allocated)
+    }
+
+    /// Cumulative host wall time (seconds) spent recording/instantiating graphs.
+    pub(crate) fn graph_record_seconds(&self) -> f64 {
+        let seconds = self.cuda_replays.record_seconds();
+        #[cfg(not(target_os = "macos"))]
+        let seconds = seconds + self.vulkan_replays.record_seconds();
+        seconds
     }
 
     /// What the graphs of plan `plan`'s runs cost so far
@@ -273,6 +336,46 @@ impl NativeState {
         self.graph_budget.lock().expect("graph budget lock is never poisoned").census
     }
 
+    pub(crate) fn record_whole_step_replay(&self) {
+        self.whole_step_replayed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_whole_step_direct_fallback(&self) {
+        self.whole_step_direct_fallback
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `(replayed, direct_fallback)` counts for whole-step `DirectGraph` submissions.
+    pub fn whole_step_counts(&self) -> (u64, u64) {
+        (
+            self.whole_step_replayed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.whole_step_direct_fallback
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Track a live plan key so its `by_plan` counters are pruned when dropped.
+    pub(crate) fn register_plan_key(&self, backend: BackendName, plan: u64) {
+        match backend {
+            BackendName::Cuda => self.cuda_replays.register_plan(plan),
+            #[cfg(not(target_os = "macos"))]
+            BackendName::Vulkan => self.vulkan_replays.register_plan(plan),
+            _ => {}
+        }
+    }
+
+    /// Release a live plan key when its plan drops.
+    pub(crate) fn unregister_plan_key(&self, backend: BackendName, plan: u64) {
+        match backend {
+            BackendName::Cuda => self.cuda_replays.unregister_plan(plan),
+            #[cfg(not(target_os = "macos"))]
+            BackendName::Vulkan => self.vulkan_replays.unregister_plan(plan),
+            _ => {}
+        }
+    }
+
     /// Release graphs of every kind beyond `budget`, the device's graph
     /// budget as a hold of it shrank ([`graph_replays::Replays::fit_to`]).
     fn fit_graphs(&self, budget: GraphCensus) {
@@ -280,7 +383,7 @@ impl NativeState {
         #[cfg(not(target_os = "macos"))]
         self.vulkan_replays.fit_to(budget);
         #[cfg(target_os = "macos")]
-        self.metal_schedules.fit_to(budget);
+        self.metal_schedules.fit_to(metal_schedule_budget(budget));
     }
 
     /// Drop every recorded graph, of every kind, while no hold of the graph
@@ -301,6 +404,34 @@ impl NativeState {
 pub struct GraphHold {
     device: Arc<DeviceInner>,
     census: GraphCensus,
+    /// When `true`, this hold is a private whole-step allowance excluded from
+    /// the device's ordinary replay-cache budget (`GraphBudget::census`).
+    private: bool,
+    /// Portion of `self.census` currently debited by live compiled whole-step
+    /// descriptors (and any permanently quarantined whole-step descriptors).
+    debited: Mutex<GraphCensus>,
+}
+
+/// RAII debit against a private [`GraphHold`], ensuring multiple live
+/// [`graph::CompiledWholeStep`] descriptors cannot concurrently over-borrow the
+/// same hold's census. Dropping credits the hold back; `std::mem::forget` on
+/// quarantine keeps the debit permanently held.
+pub(crate) struct WholeStepGraphReservation {
+    hold: Arc<GraphHold>,
+    census: GraphCensus,
+}
+
+impl Drop for WholeStepGraphReservation {
+    fn drop(&mut self) {
+        let mut debited = self
+            .hold
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned");
+        *debited = debited
+            .minus(self.census)
+            .expect("whole-step reservation census is part of hold debit");
+    }
 }
 
 impl GraphHold {
@@ -310,9 +441,104 @@ impl GraphHold {
     fn new(device: &Arc<DeviceInner>, census: GraphCensus) -> Result<Self, ExecutionError> {
         let mut budget = device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
         let grown = budget.census.plus(census).expect("a device's graph budget fits u64");
-        budget.charge(device, grown)?;
+        let private_census = budget.private_census;
+        budget.charge(device, grown, private_census)?;
         budget.holds += 1;
-        Ok(Self { device: device.clone(), census })
+        Ok(Self {
+            device: device.clone(),
+            census,
+            private: false,
+            debited: Mutex::new(GraphCensus::default()),
+        })
+    }
+
+    /// Reserve private budget in `device`'s graph ledger for `graphs`
+    /// whole-step graphs of `launches_per_graph` launches each (including
+    /// embedded external ops), excluded from the device's ordinary replay
+    /// budget. Released automatically on `Drop`.
+    pub fn whole_step(
+        device: &Arc<DeviceInner>,
+        launches_per_graph: u64,
+        graphs: u64,
+    ) -> Result<Self, ExecutionError> {
+        let one = GraphCensus::launch(0)
+            .times(launches_per_graph)
+            .and_then(GraphCensus::graph)
+            .ok_or_else(|| {
+                ExecutionError::SubmissionFailed("whole-step graph census overflows".into())
+            })?;
+        let census = one.times(graphs).ok_or_else(|| {
+            ExecutionError::SubmissionFailed("whole-step graph census overflows".into())
+        })?;
+        Self::whole_step_census(device, census)
+    }
+
+    /// Reserve an exact private [`GraphCensus`] in `device`'s graph ledger,
+    /// excluded from the device's ordinary replay budget. Released on `Drop`.
+    pub fn whole_step_census(
+        device: &Arc<DeviceInner>,
+        census: GraphCensus,
+    ) -> Result<Self, ExecutionError> {
+        let mut budget = device
+            .native
+            .graph_budget
+            .lock()
+            .expect("graph budget lock is never poisoned");
+        let ordinary = budget.census;
+        let grown_private = budget
+            .private_census
+            .plus(census)
+            .ok_or_else(|| {
+                ExecutionError::SubmissionFailed("private graph budget overflows".into())
+            })?;
+        budget.charge(device, ordinary, grown_private)?;
+        Ok(Self {
+            device: device.clone(),
+            census,
+            private: true,
+            debited: Mutex::new(GraphCensus::default()),
+        })
+    }
+
+    /// The private graph census reserved by this hold.
+    pub fn census(&self) -> GraphCensus {
+        self.census
+    }
+
+    /// The portion of [`Self::census`] currently debited by live whole-step
+    /// reservations.
+    pub fn debited_census(&self) -> GraphCensus {
+        *self
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned")
+    }
+
+    /// Atomically debit `required` from this hold's private census, returning a
+    /// RAII reservation guard that credits back on `Drop`. Returns `None` if
+    /// `debited + required` would exceed `self.census`.
+    pub(crate) fn try_reserve_whole_step(
+        self: &Arc<Self>,
+        required: GraphCensus,
+    ) -> Option<WholeStepGraphReservation> {
+        let mut debited = self
+            .debited
+            .lock()
+            .expect("whole-step graph debit lock is never poisoned");
+        let next = debited.plus(required)?;
+        if !next.within(self.census) {
+            return None;
+        }
+        *debited = next;
+        Some(WholeStepGraphReservation {
+            hold: Arc::clone(self),
+            census: required,
+        })
+    }
+
+    /// Whether this hold belongs to `device`.
+    pub(crate) fn is_for_device(&self, device: &Arc<DeviceInner>) -> bool {
+        Arc::ptr_eq(&self.device, device)
     }
 }
 
@@ -323,6 +549,7 @@ impl GraphHold {
     /// more than their owners do. The bytes the device is no longer
     /// charged, none for a growth.
     fn resize(&mut self, census: GraphCensus) -> Result<u64, ExecutionError> {
+        debug_assert!(!self.private, "private whole-step holds are not resized");
         let shrinks = census.within(self.census);
         let (budget, freed) = {
             let mut budget = self.device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
@@ -331,7 +558,8 @@ impl GraphHold {
                 .minus(self.census)
                 .and_then(|rest| rest.plus(census))
                 .expect("a hold's census is part of its device's budget");
-            let freed = budget.charge(&self.device, resized)?;
+            let private_census = budget.private_census;
+            let freed = budget.charge(&self.device, resized, private_census)?;
             (budget.census, freed)
         };
         self.census = census;
@@ -345,10 +573,12 @@ impl GraphHold {
     /// charged.
     fn release(self) -> u64 {
         let hold = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `hold` is never used or dropped again; its device is read
-        // out of it once, and dropped once `unhold` returns.
+        // SAFETY: `hold` is never used or dropped again; its fields are read
+        // out once, and dropped once `unhold` returns.
         let device = unsafe { std::ptr::read(&hold.device) };
-        Self::unhold(&device, hold.census)
+        let debited = unsafe { std::ptr::read(&hold.debited) };
+        drop(debited);
+        Self::unhold(&device, hold.census, hold.private)
     }
 
     /// The budget shrinks by `census`, a hold's. Once no hold is live the
@@ -357,12 +587,28 @@ impl GraphHold {
     /// hold dropped would otherwise never be freed). A submission that
     /// records or fits graphs holds its runs' holds throughout, so this
     /// never runs beneath one. The bytes the device is no longer charged.
-    fn unhold(device: &Arc<DeviceInner>, census: GraphCensus) -> u64 {
+    fn unhold(device: &Arc<DeviceInner>, census: GraphCensus, private: bool) -> u64 {
+        if private {
+            let mut budget = device
+                .native
+                .graph_budget
+                .lock()
+                .expect("graph budget lock is never poisoned");
+            let ordinary = budget.census;
+            let shrunk_private = budget
+                .private_census
+                .minus(census)
+                .expect("a private hold's census is part of its device's private budget");
+            return budget
+                .charge(device, ordinary, shrunk_private)
+                .expect("a smaller census reserves nothing, so its charge is never refused");
+        }
         let (unheld, shrunk, freed) = {
             let mut budget = device.native.graph_budget.lock().expect("graph budget lock is never poisoned");
             let shrunk = budget.census.minus(census).expect("a hold's census is part of its device's budget");
+            let private_census = budget.private_census;
             let freed = budget
-                .charge(device, shrunk)
+                .charge(device, shrunk, private_census)
                 .expect("a smaller census reserves nothing, so its charge is never refused");
             budget.holds -= 1;
             (budget.holds == 0, shrunk, freed)
@@ -390,22 +636,23 @@ pub(crate) struct LayoutGraph {
     pub(crate) plans: Vec<Arc<graph::NativeGraphPlan>>,
 }
 
-/// A family's [`LayoutGraph`]s, by layout.
+/// A family's [`LayoutGraph`]s, by plan identity (plans sharing a graph
+/// point to the same [`Arc<LayoutGraph>`]).
 pub(crate) struct LayoutForms {
     forms: std::collections::HashMap<u64, Arc<LayoutGraph>>,
 }
 
 impl LayoutForms {
-    pub(crate) fn new(forms: impl IntoIterator<Item = (u64, LayoutGraph)>) -> Self {
-        Self { forms: forms.into_iter().map(|(layout, graph)| (layout, Arc::new(graph))).collect() }
+    pub(crate) fn new(forms: impl IntoIterator<Item = (u64, Arc<LayoutGraph>)>) -> Self {
+        Self { forms: forms.into_iter().collect() }
     }
 
-    /// `layout`'s graph.
-    pub(crate) fn of(&self, layout: u64) -> Arc<LayoutGraph> {
+    /// `plan`'s graph.
+    pub(crate) fn of(&self, plan: u64) -> Arc<LayoutGraph> {
         self.forms
-            .get(&layout)
+            .get(&plan)
             .cloned()
-            .expect("a family runs only plans of layouts its graphs were made for")
+            .expect("a family runs only plans whose graphs were made for it")
     }
 }
 
@@ -414,6 +661,32 @@ impl LayoutForms {
 /// need at once ([`Self::census`]), held from its first live slot to its
 /// last. Graphs are recorded as a run first needs one, never as a slot is
 /// made (`cuda::issue`).
+struct FamilyHold {
+    /// Total live slots of the family.
+    slots: u64,
+    /// Upper bound on decode-capable (floor) slots that pin decode graphs.
+    /// Defaults to `u64::MAX` (all slots decode-capable) until capped by
+    /// [`FamilyGraphs::cap_decode_flights`].
+    decode_cap: u64,
+    /// Decode-class copies pinned per decode-capable slot (default `1`,
+    /// optionally grown to `2` via [`FamilyGraphs::try_set_decode_copies`]
+    /// when VRAM headroom permits so alternating decode classes such as
+    /// `M=4` and `M=8` stay warm without `cuGraphExecUpdate`).
+    decode_copies: u64,
+    /// Active graph budget hold, `None` while `slots == 0`.
+    hold: Option<GraphHold>,
+}
+
+impl FamilyHold {
+    fn decode_slots(&self) -> u64 {
+        self.slots.min(self.decode_cap)
+    }
+
+    fn decode_flights(&self) -> u64 {
+        self.decode_slots().saturating_mul(self.decode_copies)
+    }
+}
+
 pub struct FamilyGraphs {
     device: Arc<DeviceInner>,
     layouts: LayoutForms,
@@ -421,11 +694,11 @@ pub struct FamilyGraphs {
     /// beside another holds, and the union of every launch's, which any
     /// one may (`LaunchGraphs::held`).
     launches: LaunchGraphs,
-    /// Its live slots, and the hold of their census, none while no slot
-    /// lives.
-    held: Mutex<(u64, Option<GraphHold>)>,
-    /// Its live slots, as the hold counts them: no more than its census
-    /// holds, read without the hold's lock by a release of graphs
+    /// Its live slots, decode-flight cap, and the hold of their census, none
+    /// while no slot lives.
+    held: Mutex<FamilyHold>,
+    /// Its live decode-capable slots, as the hold counts them: no more than
+    /// its census holds, read without the hold's lock by a release of graphs
     /// (`graph_replays::Pinned`), which runs beneath it.
     flights: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -437,7 +710,13 @@ impl FamilyGraphs {
     }
 
     pub(crate) fn new(device: &Arc<DeviceInner>, layouts: LayoutForms, launches: LaunchGraphs) -> Arc<Self> {
-        Arc::new(Self { device: device.clone(), layouts, launches, held: Mutex::new((0, None)), flights: Arc::default() })
+        Arc::new(Self {
+            device: device.clone(),
+            layouts,
+            launches,
+            held: Mutex::new(FamilyHold { slots: 0, decode_cap: u64::MAX, decode_copies: 1, hold: None }),
+            flights: Arc::default(),
+        })
     }
 
     /// What it pins for each launch in flight and the union of its
@@ -446,15 +725,76 @@ impl FamilyGraphs {
         self.launches.clone()
     }
 
-    /// Its live slots, each a launch in flight, as its hold counts them.
+    /// Its live decode-capable slots, as its hold counts them.
     pub(crate) fn flights(&self) -> &Arc<std::sync::atomic::AtomicUsize> {
         &self.flights
     }
 
-    /// What the family's graphs hold at most with `slots` live slots, each
-    /// a launch in flight ([`LaunchGraphs::held`]).
-    fn census(&self, slots: u64) -> GraphCensus {
-        self.launches.held(slots).expect("a family's graph census fits u64")
+    /// Cap how many live slots of this family are decode-capable (floor)
+    /// flights that pin decode graphs; slots beyond `cap` serve prefill chains
+    /// only and never run decode (`LaunchGraphs::held_with_decode`).
+    pub(crate) fn cap_decode_flights(&self, cap: u64) -> Result<(), ExecutionError> {
+        let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
+        let decode_slots = held.slots.min(cap);
+        let decode_flights = decode_slots.saturating_mul(held.decode_copies);
+        let census = self.census(held.slots, decode_slots, held.decode_copies);
+        let prev = self.flights.load(std::sync::atomic::Ordering::Acquire) as u64;
+        if decode_flights <= prev {
+            // Uncount before shrinking so `fit_graphs` can evict surplus pins.
+            self.flights.store(decode_flights as usize, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(hold) = &mut held.hold {
+            if let Err(err) = hold.resize(census) {
+                self.flights.store(prev as usize, std::sync::atomic::Ordering::Release);
+                return Err(err);
+            }
+        }
+        held.decode_cap = cap;
+        self.flights.store(decode_flights as usize, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Best-effort resize of decode-class copies pinned per decode-capable
+    /// slot. Returns `true` if the hold covered `copies`, or `false` (leaving
+    /// the prior count untouched) if the device ledger lacked headroom.
+    pub(crate) fn try_set_decode_copies(&self, copies: u64) -> bool {
+        let copies = copies.max(1);
+        let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
+        if held.decode_copies == copies {
+            return true;
+        }
+        let decode_slots = held.decode_slots();
+        let next_flights = decode_slots.saturating_mul(copies);
+        let census = self.census(held.slots, decode_slots, copies);
+        let prev = self.flights.load(std::sync::atomic::Ordering::Acquire) as u64;
+        if next_flights <= prev {
+            self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(hold) = &mut held.hold {
+            if hold.resize(census).is_err() {
+                self.flights.store(prev as usize, std::sync::atomic::Ordering::Release);
+                return false;
+            }
+        }
+        held.decode_copies = copies;
+        self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// What the family's graphs hold at most with `slots` live slots of which
+    /// `decode_slots` (`<= slots`) run decode, each pinning `decode_copies`
+    /// copies of the family's pinned decode layouts.
+    fn census(&self, slots: u64, decode_slots: u64, decode_copies: u64) -> GraphCensus {
+        let base = self
+            .launches
+            .held_with_decode(slots, decode_slots)
+            .expect("a family's graph census fits u64");
+        let extra = self
+            .launches
+            .pinned
+            .times(decode_slots.saturating_mul(decode_copies.saturating_sub(1)))
+            .expect("a family's extra decode copies census fits u64");
+        base.plus(extra).expect("a family's graph census fits u64")
     }
 
     /// A live slot's share: the family's hold grown to one more slot's
@@ -462,14 +802,17 @@ impl FamilyGraphs {
     /// room for it.
     pub(crate) fn slot(self: &Arc<Self>) -> Result<Arc<SlotGraphs>, ExecutionError> {
         let mut held = self.held.lock().expect("family graph hold lock is never poisoned");
-        let census = self.census(held.0 + 1);
-        match &mut held.1 {
+        let next_slots = held.slots + 1;
+        let next_decode_slots = next_slots.min(held.decode_cap);
+        let next_flights = next_decode_slots.saturating_mul(held.decode_copies);
+        let census = self.census(next_slots, next_decode_slots, held.decode_copies);
+        match &mut held.hold {
             Some(hold) => drop(hold.resize(census)?),
-            None => held.1 = Some(GraphHold::new(&self.device, census)?),
+            None => held.hold = Some(GraphHold::new(&self.device, census)?),
         }
-        held.0 += 1;
+        held.slots = next_slots;
         // Counted once the hold covers it.
-        self.flights.store(held.0 as usize, std::sync::atomic::Ordering::Release);
+        self.flights.store(next_flights as usize, std::sync::atomic::Ordering::Release);
         Ok(Arc::new(SlotGraphs { family: self.clone() }))
     }
 }
@@ -506,15 +849,17 @@ impl SlotGraphs {
     /// the bytes the device is no longer charged.
     fn unhold(family: &FamilyGraphs) -> u64 {
         let mut held = family.held.lock().expect("family graph hold lock is never poisoned");
-        held.0 -= 1;
+        held.slots -= 1;
+        let decode_slots = held.decode_slots();
+        let decode_flights = held.decode_flights();
         // Uncounted before the hold shrinks and releases graphs beyond it.
-        family.flights.store(held.0 as usize, std::sync::atomic::Ordering::Release);
-        let census = family.census(held.0);
-        let hold = held.1.take().expect("a family holds its graphs while a slot lives");
-        match held.0 {
+        family.flights.store(decode_flights as usize, std::sync::atomic::Ordering::Release);
+        let census = family.census(held.slots, decode_slots, held.decode_copies);
+        let hold = held.hold.take().expect("a family holds its graphs while a slot lives");
+        match held.slots {
             0 => hold.release(),
             _ => {
-                let hold = held.1.insert(hold);
+                let hold = held.hold.insert(hold);
                 hold.resize(census).expect("a smaller census reserves nothing, so its charge is never refused")
             }
         }
@@ -529,50 +874,134 @@ impl Drop for SlotGraphs {
 
 impl Drop for GraphHold {
     fn drop(&mut self) {
-        Self::unhold(&self.device, self.census);
+        Self::unhold(&self.device, self.census, self.private);
     }
 }
 
 /// Bytes charged to a scratch buffer that is empty or inactive: it keeps
 /// its ABI slot.
-const MINIMUM_SCRATCH_BYTES: u64 = 1;
+pub const MINIMUM_SCRATCH_BYTES: u64 = 1;
 
-/// Bytes at the start of every non-empty scratch arena (a standalone call's
-/// and every graph workspace that places anything) reserved for `sync`
-/// scratch; a graph that places nothing needs no workspace. Nothing else is ever placed
-/// there, arenas are zeroed when allocated, and every call restores its sync
-/// buffers to zero before it ends, so the range is zero whenever a launch
-/// starts, whichever call or graph used it last.
-pub(crate) const SYNC_SCRATCH_BYTES: u64 = 64 * 1024;
-
-/// One call-private scratch buffer: its bytes, and whether it holds arrival
-/// counters (`sync`), which live in the reserved range of their arena.
+/// One call-private scratch buffer: its bytes, whether it holds arrival
+/// counters (`sync`), which live in their execution's sync region
+/// ([`ScratchRegions`]), the operand it holds, if any (`ScratchOperand`),
+/// and the result whose emission it serves, if any
+/// (`NativeScratch::emission`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScratchNeed {
     pub bytes: u64,
     pub sync: bool,
+    pub operand: Option<ScratchOperand>,
+    pub emission: Option<u32>,
 }
 
-/// Place one standalone call's scratch buffers: `sync` buffers in the
-/// reserved range, the rest after it. Returns the offsets in declaration
-/// order and the end of the placed range.
-fn place_scratch(needs: &[ScratchNeed]) -> (Vec<u64>, u64) {
-    let mut sync_end = 0u64;
-    let mut end = SYNC_SCRATCH_BYTES;
+impl ScratchNeed {
+    /// Declared buffer `buffer` at `bytes`.
+    pub fn of(buffer: &seismic_lang::checked::NativeScratch, bytes: u64) -> Self {
+        Self {
+            bytes,
+            sync: buffer.sync,
+            operand: buffer.operand.as_ref().map(ScratchOperand::of),
+            emission: buffer.emission,
+        }
+    }
+
+    /// Declared buffer `self` at the larger of `self.bytes` and
+    /// `other.bytes`, where `other` is the same buffer at other classes.
+    pub fn cover(self, other: Self) -> Self {
+        assert_eq!(
+            (self.sync, self.operand, self.emission),
+            (other.sync, other.operand, other.emission),
+            "one template's scratch buffer has the same declaration at every class",
+        );
+        Self { bytes: self.bytes.max(other.bytes), ..self }
+    }
+}
+
+/// Charge the minimum to each of a call's buffers `needs` that serves the
+/// emission of a result (`ScratchNeed::emission`) the call does not emit
+/// (`emits`): its launches never reach it, so it keeps only its ABI slot. A
+/// standalone call emits nothing; a sealed graph's node emits each result
+/// whose operand a consumer reads, in the graph or through a carry.
+pub(crate) fn charge_emissions(needs: &mut [ScratchNeed], emits: impl Fn(u32) -> bool) {
+    for need in needs {
+        if need.emission.is_some_and(|result| !emits(result)) {
+            need.bytes = MINIMUM_SCRATCH_BYTES;
+        }
+    }
+}
+
+/// The element parameter every operand entry binds its activation rows to:
+/// a pair's producer and consumer, and a carry's, bind it alike.
+pub const OPERAND_ACTIVATION: &str = "A";
+
+/// How a formed operand buffer (`NativeOperand::Formed`) stands at one
+/// call: whether a producer's operand stands for it (`pairs`), whether its
+/// formation writes it (`formed`), and the operand recipe (`recipe`) its
+/// rows take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FormedAt {
+    pub(crate) pairs: bool,
+    pub(crate) formed: bool,
+    pub(crate) recipe: seismic_lang::registry::OperandRecipe,
+}
+
+/// The operand form a buffer holds (`checked::NativeOperand`), as storage
+/// planning pairs them: a graph places a consumer's buffer of a tensor's
+/// operand where the node that produces the tensor emits that form, under
+/// the same norm (`graph::operand_pairs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScratchOperand {
+    /// The operand of the call's tensor parameter `parameter` (its ordinal
+    /// among the entry's parameters), which launch `formation` forms.
+    Formed { parameter: u32, formation: u32, rows: bool, norm: Option<NativeOperandNorm> },
+    /// The operand of the call's tensor result `result`.
+    Emitted { result: u32, rows: bool, norm: Option<NativeOperandNorm> },
+}
+
+pub use seismic_lang::checked::NativeOperandNorm;
+
+impl ScratchOperand {
+    pub fn of(operand: &seismic_lang::checked::NativeOperand) -> Self {
+        match *operand {
+            seismic_lang::checked::NativeOperand::Formed { parameter, formation, rows, norm, .. } => {
+                Self::Formed { parameter, formation, rows, norm }
+            }
+            seismic_lang::checked::NativeOperand::Emitted { result, rows, norm } => Self::Emitted { result, rows, norm },
+        }
+    }
+}
+
+/// The two regions an execution's scratch is placed in. `sync` scratch
+/// (arrival counters) lies in a region of its own, zeroed when allocated and
+/// zero whenever a launch starts: each launch restores its counters to zero
+/// before it ends, and the executions that share a sync region run one after
+/// another (a device runs its compute submissions in submission order).
+/// Every other buffer lies in the body, whose bytes a launch finds as the
+/// last execution left them. Each region is sized by what its execution
+/// places there, so no placement exceeds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScratchRegions {
+    pub(crate) sync: u64,
+    pub(crate) body: u64,
+}
+
+/// Place one standalone call's scratch buffers: `sync` buffers in the sync
+/// region, the rest in the body. Returns the offsets in declaration order,
+/// each in its buffer's region, and the regions' bytes: a region a buffer
+/// lies in holds at least its minimum, so it exists.
+fn place_scratch(needs: &[ScratchNeed]) -> (Vec<u64>, ScratchRegions) {
+    let mut regions = ScratchRegions::default();
     let offsets = needs
         .iter()
         .map(|need| {
-            let cursor = if need.sync { &mut sync_end } else { &mut end };
+            let cursor = if need.sync { &mut regions.sync } else { &mut regions.body };
             let offset = cursor.next_multiple_of(BUFFER_ALIGNMENT);
-            *cursor = offset + need.bytes;
+            *cursor = offset + need.bytes.max(MINIMUM_SCRATCH_BYTES);
             offset
         })
         .collect();
-    assert!(
-        sync_end <= SYNC_SCRATCH_BYTES,
-        "sync scratch of one call exceeds the reserved {SYNC_SCRATCH_BYTES} bytes"
-    );
-    (offsets, end)
+    (offsets, regions)
 }
 
 #[derive(Clone)]
@@ -695,7 +1124,7 @@ impl Launches<Vec<seismic_metal::DirectPipeline>> {
                 .map(|launch| {
                     launch.as_ref().map(|(compile, entry, key)| {
                         (
-                            Arc::new(Compile::of(
+                            Arc::new(Compile::new(
                                 vec![compile.entries()[*entry].clone()],
                                 vec![compile.program()[*entry].clone()],
                             )),
@@ -743,6 +1172,10 @@ pub struct NativePrepared {
     /// Tensor parameters (by schema ordinal) whose static extents render
     /// constant canonical strides (S10), with those strides.
     canonical_parameters: Vec<(usize, Vec<u64>)>,
+    /// The element bound to the entry's activation parameter
+    /// ([`OPERAND_ACTIVATION`]), where it has one: what its operands' rows
+    /// are rounded to.
+    activation: Option<RepresentationId>,
     /// Whether a launch writes each buffer and whether its host rewrites it
     /// once it sees the launch, in ABI order ([`abi::buffer_writes`],
     /// [`abi::host_writes`]), which Metal's encoding orders by ([`hazard`]).
@@ -780,12 +1213,13 @@ pub(crate) struct ScalarSlots {
 }
 
 impl ScalarSlots {
-    /// The slots of `words` scalar-result words on `device`; none for none.
+    /// The slots of `words` scalar-result words on `device`, its own as
+    /// the kernel's programs are; none for none.
     fn allocate(device: &Arc<DeviceInner>, words: usize) -> Result<Option<Self>, ExecutionError> {
         match words {
             0 => Ok(None),
             words => Ok(Some(Self {
-                slots: device.allocate(Self::bytes_of(words), ResultClass::WORD_BYTES)?,
+                slots: crate::memory::Charges::result_slots(device).allocate(Self::bytes_of(words), ResultClass::WORD_BYTES)?,
                 words,
                 calls: Mutex::new(()),
             })),
@@ -847,44 +1281,137 @@ impl NativeHandoffKey {
     }
 }
 
-/// The pipeline geometry of every launch of a Vulkan implementation: its
-/// workgroup size and group-memory view lengths. Both read only static
-/// dimensions and parameters (the checker's Vulkan rule), so every pipeline
-/// is formed, and checked against the device, at preparation.
-#[cfg(not(target_os = "macos"))]
-fn vulkan_geometry(
-    opened: &crate::backends::VulkanOpened,
+/// The launches `implementation` forms at `specialization`, by declaration
+/// ordinal: those some call within the specialization's ranges activates
+/// ([`NativeImplementation::reachable`]). Every other launch has no entry
+/// and nothing of it is formed or evaluated: a guarded launch's extents
+/// mean something only where its guard holds.
+fn formed_launches(
+    implementation: &OnDevice,
+    specialization: &NativeSpecialization,
+) -> Vec<bool> {
+    (0..implementation.launches.len())
+        .map(|ordinal| implementation.reachable(specialization, ordinal))
+        .collect()
+}
+
+/// The geometry a pipeline fixes for one launch (Vulkan's specialization
+/// constants): its threads per group and group-shared bytes.
+#[cfg(any(test, feature = "coverage", not(target_os = "macos")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PipelineGeometry {
+    threads: [u64; 3],
+    shared_bytes: u64,
+}
+
+/// The pipeline geometry of every launch `formed` names, by declaration
+/// ordinal (`None` for a launch not formed, whose extents are never
+/// evaluated). Both read only static dimensions and parameters (the
+/// checker's Vulkan rule), so they are known at preparation. A formed launch
+/// with no thread on an axis is a declaration that cannot run the work it
+/// is formed for: refused.
+#[cfg(any(test, feature = "coverage", not(target_os = "macos")))]
+fn pipeline_geometry(
     name: &str,
     implementation: &NativeImplementation,
     specialization: &NativeSpecialization,
-) -> Result<Vec<([u32; 3], Vec<u32>)>, PrepareError> {
-    let limits = opened.service().facts().limits;
-    let properties = *opened.service().properties();
-    let narrow = |value: u64, what: &str| {
-        u32::try_from(value)
-            .map_err(|_| preparation(format!("`{name}`: {what} {value} exceeds the Vulkan ABI")))
-    };
+    formed: &[bool],
+) -> Result<Vec<Option<PipelineGeometry>>, String> {
     implementation
         .launches
         .iter()
+        .zip(formed)
         .enumerate()
-        .map(|(ordinal, launch)| {
+        .map(|(ordinal, (launch, &formed))| {
+            if !formed {
+                return Ok(None);
+            }
             let kernel = &launch.kernel;
             let evaluate = |expression: &NativeNatExpr| {
                 expression
                     .evaluate(&|dimension| specialization.static_value(dimension), &|parameter| {
                         specialization.launch_param(ordinal, parameter).or_else(|| specialization.param(parameter))
                     })
-                    .map_err(|error| preparation(format!("`{name}` launch `{kernel}`: {error}")))
+                    .map_err(|error| format!("`{name}` launch `{kernel}`: {error}"))
             };
             let threads = [
                 evaluate(&launch.group_extent[0])?,
                 evaluate(&launch.group_extent[1])?,
                 evaluate(&launch.group_extent[2])?,
             ];
+            if threads.contains(&0) {
+                return Err(format!("`{name}` launch `{kernel}` is formed with {threads:?} threads per group"));
+            }
+            Ok(Some(PipelineGeometry { threads, shared_bytes: evaluate(&launch.shared_bytes)? }))
+        })
+        .collect()
+}
+
+/// The entry of every launch of a Vulkan implementation that `formed`
+/// names, by declaration ordinal, as preparation forms it on any device,
+/// with the geometry it is of ([`pipeline_geometry`]): its workgroup size,
+/// and as its constants its group-memory view lengths, which follow the
+/// workgroup size in the pipeline's specialization. A launch not formed has
+/// none. Preparation checks these against its device
+/// ([`vulkan_device_entries`]); coverage forms them as they are.
+#[cfg(any(test, feature = "coverage", not(target_os = "macos")))]
+fn vulkan_entries(
+    name: &str,
+    implementation: &NativeImplementation,
+    specialization: &NativeSpecialization,
+    formed: &[bool],
+) -> Result<Vec<Option<(ProgramEntry, PipelineGeometry)>>, String> {
+    let narrow = |value: u64, what: &str| {
+        u32::try_from(value).map_err(|_| format!("`{name}`: {what} {value} exceeds the Vulkan ABI"))
+    };
+    pipeline_geometry(name, implementation, specialization, formed)?
+        .into_iter()
+        .zip(&implementation.launches)
+        .map(|(geometry, launch)| {
+            let Some(geometry) = geometry else {
+                return Ok(None);
+            };
+            let [x, y, z] = geometry.threads;
+            let entry = ProgramEntry {
+                symbol: launch.kernel.clone(),
+                group_size: Some([
+                    narrow(x, "a workgroup extent")?,
+                    narrow(y, "a workgroup extent")?,
+                    narrow(z, "a workgroup extent")?,
+                ]),
+                constants: abi::vulkan::shared_view_lengths(geometry.shared_bytes)
+                    .into_iter()
+                    .map(|length| narrow(length, "a shared view length"))
+                    .collect::<Result<_, _>>()?,
+            };
+            Ok(Some((entry, geometry)))
+        })
+        .collect()
+}
+
+/// The entry of every formed launch of a Vulkan implementation
+/// ([`vulkan_entries`]), its geometry checked against the device. Every
+/// pipeline is formed, and checked, at preparation.
+#[cfg(not(target_os = "macos"))]
+fn vulkan_device_entries(
+    opened: &crate::backends::VulkanOpened,
+    name: &str,
+    implementation: &NativeImplementation,
+    specialization: &NativeSpecialization,
+    formed: &[bool],
+) -> Result<Vec<Option<ProgramEntry>>, PrepareError> {
+    let limits = opened.service().info().limits;
+    let properties = *opened.service().properties();
+    vulkan_entries(name, implementation, specialization, formed)
+        .map_err(preparation)?
+        .into_iter()
+        .map(|launch| {
+            let Some((entry, PipelineGeometry { threads, shared_bytes })) = launch else {
+                return Ok(None);
+            };
+            let kernel = &entry.symbol;
             let invocations = threads.iter().try_fold(1u64, |product, value| product.checked_mul(*value));
-            if threads.contains(&0)
-                || invocations.is_none_or(|invocations| invocations > properties.max_group_threads.get())
+            if invocations.is_none_or(|invocations| invocations > properties.max_group_threads.get())
                 || threads.iter().zip(limits.max_group_size).any(|(threads, limit)| *threads > limit)
             {
                 return Err(preparation(format!(
@@ -892,7 +1419,6 @@ fn vulkan_geometry(
                     limits.max_group_size, properties.max_group_threads.get()
                 )));
             }
-            let shared_bytes = evaluate(&launch.shared_bytes)?;
             let footprint = abi::vulkan::shared_footprint(shared_bytes);
             if footprint > properties.shared_bytes_per_group.get() {
                 return Err(preparation(format!(
@@ -900,17 +1426,7 @@ fn vulkan_geometry(
                     properties.shared_bytes_per_group.get()
                 )));
             }
-            Ok((
-                [
-                    narrow(threads[0], "a workgroup extent")?,
-                    narrow(threads[1], "a workgroup extent")?,
-                    narrow(threads[2], "a workgroup extent")?,
-                ],
-                abi::vulkan::shared_view_lengths(shared_bytes)
-                    .into_iter()
-                    .map(|length| narrow(length, "a shared view length"))
-                    .collect::<Result<_, _>>()?,
-            ))
+            Ok(Some(entry))
         })
         .collect()
 }
@@ -1065,7 +1581,6 @@ pub fn on_device(
                     detected
                         .at_or_below()
                         .filter(|tier| *tier != detected)
-                        .map(|tier| tier.name())
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -1098,6 +1613,15 @@ pub(crate) fn device_defaults(
         return implementation;
     };
     if !seismic_native_cpu::Tier::detected().is_some_and(|tier| tier.quantized_dots() > 0) {
+        for parameter in &mut implementation.params {
+            if parameter.role == NativeParameterRole::Declared
+                && parameter.form
+                && parameter.name == "INT8"
+                && parameter.values.contains(&0)
+            {
+                parameter.default = NativeDefault::Value(NativeNatExpr::Constant(0));
+            }
+        }
         return implementation;
     }
     let packed = bindings.iter().any(|(_, representation)| {
@@ -1169,6 +1693,21 @@ pub fn default_specialization(
         .and_then(|implementation| implementation.default_specialization(statics).ok())
 }
 
+/// The numerical validation reference specialization at `statics` as `device`
+/// offers the implementation ([`offered`]). Identical to
+/// [`default_specialization`] unless an `arithmetic` parameter declares a
+/// distinct `reference`.
+pub fn reference_specialization(
+    device: &Arc<DeviceInner>,
+    module: &CheckedModule,
+    entry: EntryId,
+    bindings: &ElementBindings,
+    statics: &NativeSpecialization,
+) -> Option<NativeSpecialization> {
+    offered(device, module, entry, bindings)
+        .and_then(|implementation| implementation.reference_specialization(statics).ok())
+}
+
 /// The CPU route of `implementation` (as [`on_device`] offers it) for a
 /// validated `specialization`: the tier it runs at, one function per launch
 /// for that tier and the bound dense elements, the participants of each
@@ -1180,7 +1719,7 @@ fn cpu_route(
     implementation: &NativeImplementation,
     specialization: &NativeSpecialization,
     bindings: &ElementBindings,
-    domain: &seismic_lang::checked::ElementDomain,
+    entry: &seismic_lang::checked::EntryInfo,
 ) -> Result<cpu::CpuRoute, PrepareError> {
     use seismic_lang::checked::NativeParameterRole;
     use seismic_native_cpu::Tier;
@@ -1200,11 +1739,8 @@ fn cpu_route(
             NativeParameterRole::Workers { launch } => workers[launch as usize] = value as usize,
             NativeParameterRole::Tier if value == 0 => {}
             NativeParameterRole::Tier => {
-                let named = NativeParameterRole::TIERS[value as usize - 1];
-                tier = Tier::all()
-                    .iter()
-                    .copied()
-                    .find(|tier| tier.name() == named)
+                tier = Tier::with_id(value)
+                    .filter(|tier| Tier::all().contains(tier))
                     .expect("the device offers only its own tiers");
             }
         }
@@ -1212,7 +1748,7 @@ fn cpu_route(
     // Every weight is bound in a form the tier's components read where it
     // lies (a CPU row layout, or a device's).
     for (element, representation) in bindings.iter() {
-        if !domain.read_as_weight(element) {
+        if implementation.cpu_binding(entry, element) != Some(seismic_lang::checked::CpuBinding::Weights) {
             continue;
         }
         if seismic_native_cpu::WeightOperand::of(tier, representation).is_none() {
@@ -1243,11 +1779,73 @@ fn cpu_route(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Identify prepared packed-weight projection compute launches eligible for
+    // SMT sibling scaling at logical `M == 1`: strictly driven by the checked
+    // `formation` metadata (single-group ungrouped operands sharing one logical
+    // row-count dimension, bound to packed weights, sole non-staging compute
+    // launch with automatic worker count).
+    let has_packed_weights = bindings.iter().any(|(element, representation)| {
+        implementation.cpu_binding(entry, element) == Some(seismic_lang::checked::CpuBinding::Weights)
+            && matches!(
+                seismic_lang::registry::representation_info(representation).kind,
+                seismic_lang::registry::RepresentationKind::PackedRows(_)
+            )
+    });
+    let formation_row_dim = implementation.formation.as_ref().and_then(|formation| {
+        if !has_packed_weights || formation.operands.is_empty() {
+            return None;
+        }
+        let mut dim_idx: Option<usize> = None;
+        for operand in &formation.operands {
+            if operand.groups != seismic_lang::checked::NativeNatExpr::Constant(1) {
+                return None;
+            }
+            let seismic_lang::checked::NativeNatExpr::Dimension(ref dim_name) = operand.rows else {
+                return None;
+            };
+            let idx = entry.dimensions.iter().position(|d| d == dim_name)?;
+            match dim_idx {
+                None => dim_idx = Some(idx),
+                Some(prev) if prev != idx => return None,
+                Some(_) => {}
+            }
+        }
+        dim_idx
+    });
+    let compute_launches = implementation
+        .launches
+        .iter()
+        .enumerate()
+        .filter(|(idx, launch)| {
+            !launch.staging
+                && implementation
+                    .formation
+                    .as_ref()
+                    .is_none_or(|f| *idx != f.launch as usize)
+        })
+        .count();
+    let smt_single_row_dim = implementation
+        .launches
+        .iter()
+        .enumerate()
+        .map(|(idx, launch)| {
+            let eligible = compute_launches == 1
+                && !launch.staging
+                && launch.grid.is_none()
+                && workers[idx] == 0
+                && implementation
+                    .formation
+                    .as_ref()
+                    .is_some_and(|f| idx != f.launch as usize);
+            eligible.then_some(formation_row_dim).flatten()
+        })
+        .collect::<Vec<_>>();
     Ok(cpu::CpuRoute {
         opened: opened.clone(),
         tier,
         launches,
         workers,
+        smt_single_row_dim,
         params,
     })
 }
@@ -1310,20 +1908,20 @@ fn template_instance(kernel: &str, values: &[u64]) -> ProgramEntry {
 }
 
 /// The dialect of an opened Metal device's native sources: MSL with its
-/// feature macros.
+/// feature and device macros.
 #[cfg(target_os = "macos")]
 pub(crate) fn metal_dialect(opened: &crate::backends::MetalOpened) -> abi::Dialect {
-    abi::Dialect::Metal(abi::MetalFeatures {
-        tensor_ops: opened.device_description().facts().properties().tensor_ops.holds(),
-    })
+    abi::Dialect::Metal(abi::MetalFeatures::of(
+        opened.device_description().device_info().properties(),
+    ))
 }
 
 /// The dialect of an opened CUDA device's native sources: CUDA C++ with its
-/// fact macros.
+/// device macros.
 pub(crate) fn cuda_dialect(opened: &crate::backends::CudaOpened) -> abi::Dialect {
-    abi::Dialect::Cuda(abi::CudaFeatures {
-        multiprocessors: opened.device_description().facts().properties.units.get(),
-    })
+    abi::Dialect::Cuda(abi::CudaFeatures::of(
+        &opened.device_description().device_info().properties,
+    ))
 }
 
 /// One launch's program with `variants` as its entries. Every variant of a
@@ -1433,12 +2031,10 @@ fn rendered_programs(
     entry: EntryId,
     logical: &LogicalEntry,
     bindings: &ElementBindings,
-    implementation: &NativeImplementation,
+    implementation: &OnDevice,
     specialization: &NativeSpecialization,
 ) -> Result<(Vec<ProgramSource>, Vec<Option<(usize, ProgramEntry)>>), PrepareError> {
-    let reachable = (0..implementation.launches.len())
-        .map(|ordinal| implementation.reachable(specialization, ordinal))
-        .collect::<Vec<_>>();
+    let reachable = formed_launches(implementation, specialization);
     // A whole-entry source keeps the entries of its reachable launches, and
     // each reachable launch runs its own entry of it.
     let whole = |mut source: ProgramSource| {
@@ -1512,14 +2108,15 @@ fn rendered_programs(
         OpenedKind::Cuda(opened) => Ok(programs(cuda_dialect(opened), asset(BackendName::Cuda)?)),
         #[cfg(not(target_os = "macos"))]
         OpenedKind::Vulkan(opened) => {
-            let geometry = vulkan_geometry(
+            let entries = vulkan_device_entries(
                 opened,
                 &entry_name(module, entry),
                 implementation,
                 specialization,
+                &reachable,
             )?;
-            // Each entry's constants are its workgroup size, then its
-            // group-memory views: the pipeline's specialization.
+            // A launch not formed keeps its place by name only, and `whole`
+            // drops it.
             let source = ProgramSource {
                 text: abi::render_source(
                     abi::Dialect::Vulkan(opened.features()),
@@ -1532,12 +2129,8 @@ fn rendered_programs(
                 entries: implementation
                     .launches
                     .iter()
-                    .zip(&geometry)
-                    .map(|(launch, (threads, views))| ProgramEntry {
-                        symbol: launch.kernel.clone(),
-                        group_size: Some(*threads),
-                        constants: views.clone(),
-                    })
+                    .zip(entries)
+                    .map(|(launch, entry)| entry.unwrap_or_else(|| ProgramEntry::named(launch.kernel.as_str())))
                     .collect(),
             };
             Ok(whole(source))
@@ -1740,11 +2333,11 @@ impl NativePrepared {
         };
         Ok(HeldPrograms(match &device.programs {
             #[cfg(target_os = "macos")]
-            crate::backends::DevicePrograms::Metal(former) => {
-                Box::new(former.form(&programs).map_err(compilation)?)
+            crate::backends::DevicePrograms::Metal { metal } => {
+                Box::new(metal.form(&programs).map_err(compilation)?)
             }
-            crate::backends::DevicePrograms::Cuda(former) => {
-                Box::new(former.form(&programs).map_err(compilation)?)
+            crate::backends::DevicePrograms::Cuda { cuda, .. } => {
+                Box::new(cuda.form(&programs).map_err(compilation)?)
             }
             _ => unreachable!("only Metal and CUDA form launch-scoped programs"),
         }))
@@ -1947,7 +2540,7 @@ impl NativePrepared {
                         &implementation,
                         &specialization,
                         &bindings,
-                        &entry_info(module, entry).element_domain,
+                        entry_info(module, entry),
                     )?;
                     digest.update(kernels.digest.as_bytes());
                     let toolchain = format!(
@@ -1997,7 +2590,7 @@ impl NativePrepared {
                     let toolchain = format!(
                         "{};driver {}",
                         former.toolchain().identity().material,
-                        opened.device_description().facts().driver_api.0
+                        opened.device_description().device_info().driver_api.0
                     );
                     (
                         NativeRoute::Cuda {
@@ -2094,6 +2687,7 @@ impl NativePrepared {
             specialization,
             statics,
             canonical_parameters,
+            activation: bindings.get(OPERAND_ACTIVATION),
             buffer_writes,
             host_writes,
             bound,
@@ -2110,6 +2704,12 @@ impl NativePrepared {
         &self.implementation
     }
 
+    /// The element bound to its activation parameter
+    /// ([`OPERAND_ACTIVATION`]), where the entry has one.
+    pub(crate) fn activation(&self) -> Option<RepresentationId> {
+        self.activation
+    }
+
     /// Whether a launch reads its grid from tensor parameter `ordinal`
     /// (`NativeLaunch::grid`): one binding no slab view may take.
     pub(crate) fn reads_grid(&self, ordinal: usize) -> bool {
@@ -2123,6 +2723,14 @@ impl NativePrepared {
     /// binding the kernel reads as a slab address table.
     pub(crate) fn addresses_slab(&self, ordinal: usize) -> bool {
         self.schema().parameters()[ordinal].binding == seismic_lang::entry::PortBinding::Slab
+    }
+
+    /// Whether a launch writes buffer `buffer` (ABI order), or its host
+    /// rewrites it once it sees the launch: what its hazards order it as
+    /// and what binding keeps apart from its other buffers
+    /// ([`crate::api::tensor::exclusive_pairs`]).
+    pub(crate) fn writes(&self, buffer: usize) -> bool {
+        self.buffer_writes[buffer] || self.host_writes[buffer]
     }
 
     /// The buffers the kernel's argument table binds: every one but its
@@ -2289,6 +2897,21 @@ impl NativePrepared {
     /// # Panics
     /// Where launches active together list different record ports: the
     /// native's declaration is wrong.
+    /// Whether result `ordinal` is bound as a record port (`records (result ordinal)`).
+    pub(crate) fn records_result(&self, ordinal: usize) -> bool {
+        let parameter_buffers = self
+            .schema()
+            .parameters()
+            .iter()
+            .filter(|parameter| matches!(parameter.kind, ParameterKind::Tensor { .. }))
+            .count();
+        self.records
+            .first()
+            .and_then(|records| records.get(parameter_buffers + ordinal))
+            .copied()
+            .unwrap_or(false)
+    }
+
     pub(crate) fn records(&self, launches: &CallLaunches) -> &[bool] {
         let mut active = launches
             .geometry
@@ -2405,21 +3028,36 @@ impl NativePrepared {
                             launch.kernel,
                         )));
                     }
-                    // `RESIDENT`: half of the threadgroups the cores hold at
-                    // once, each core as many as the pipeline's threads and
-                    // the threadgroup memory allow. The memory term takes
-                    // the per-threadgroup limit as a core's capacity, which
-                    // holds at least because a core fits one maximal
-                    // threadgroup; the half covers the rest. On an M4 Pro a
-                    // grid of the full count was seen co-resident and one
-                    // more was not; the half leaves the margin no query
-                    // states, and the barrier's bounded wait reports a grid
-                    // that still was not.
+                    // `RESIDENT`: co-resident threadgroups across the device's
+                    // GPU cores. Metal exposes no per-core occupancy or
+                    // threadgroup-slot query, only the per-threadgroup
+                    // ceilings (`maxTotalThreadsPerThreadgroup` and
+                    // `maxThreadgroupMemoryLength`) that every core fits at
+                    // least once. Capping the pre-halving per-core factor at 2
+                    // dispatches at most one threadgroup per core (or
+                    // `cores / 2` when a single group exceeds half of either
+                    // ceiling), avoiding oversubscribing per-core threadgroup
+                    // and barrier slots on smaller threadgroups (e.g. 64
+                    // threads on Apple7/M1), while the barrier's bounded wait
+                    // still catches any grid that is not co-resident.
                     if launch.resident.is_some() {
-                        let per_core = (pipeline.max_threads_per_threadgroup() / participants.max(1))
-                            .min(available / group_bytes.max(1));
-                        let cores = opened.device_description().facts().properties().units.get();
-                        groups = [groups[0].min((cores * per_core / 2).max(1)), 1, 1];
+                        let cores = opened.device_description().device_info().properties().units.get();
+                        let resident = metal_resident_groups(
+                            groups[0],
+                            cores,
+                            pipeline.max_threads_per_threadgroup(),
+                            participants,
+                            available,
+                            group_bytes,
+                        );
+                        groups = [resident, 1, 1];
+                    }
+                    let max_grid = opened.device_description().limits().max_grid;
+                    if let Some(axis) = (0..3).find(|axis| groups[*axis] > max_grid[*axis]) {
+                        return Err(limit(format!(
+                            "launch `{}` requests {} threadgroups on axis {axis}; the device allows {}",
+                            launch.kernel, groups[axis], max_grid[axis]
+                        )));
                     }
                 }
                 NativeRoute::Cuda { opened, launches } => {
@@ -2446,7 +3084,7 @@ impl NativePrepared {
                         let resident = module
                             .active_blocks(opened.service(), function, participants, shared_bytes)
                             .map_err(CallError::Execution)?
-                            * opened.device_description().facts().properties.units.get();
+                            * opened.device_description().device_info().properties.units.get();
                         if resident == 0 {
                             return Err(limit(format!(
                                 "launch `{}`: no multiprocessor holds one of its blocks",
@@ -2456,12 +3094,19 @@ impl NativePrepared {
                         let bound = groups.iter().product::<u64>();
                         groups = [bound.min(resident), 1, 1];
                     }
+                    let max_grid = opened.device_description().limits().max_grid;
+                    if let Some(axis) = (0..3).find(|axis| groups[*axis] > max_grid[*axis]) {
+                        return Err(limit(format!(
+                            "launch `{}` requests {} blocks on axis {axis}; the device allows {}",
+                            launch.kernel, groups[axis], max_grid[axis]
+                        )));
+                    }
                 }
                 // The workgroup size and group memory are the pipeline's,
                 // checked at preparation; only the grid varies per call.
                 #[cfg(not(target_os = "macos"))]
                 NativeRoute::Vulkan { opened, .. } => {
-                    let available = opened.service().facts().limits.max_group_count;
+                    let available = opened.service().info().limits.max_group_count;
                     if let Some(axis) = (0..3).find(|axis| groups[*axis] > available[*axis]) {
                         return Err(limit(format!(
                             "launch `{}` requests {} workgroups on axis {axis}; the device allows {}",
@@ -2509,10 +3154,7 @@ impl NativePrepared {
                 } else {
                     MINIMUM_SCRATCH_BYTES
                 };
-                Ok(ScratchNeed {
-                    bytes,
-                    sync: scratch.sync,
-                })
+                Ok(ScratchNeed::of(scratch, bytes))
             })
             .collect()
     }
@@ -2571,8 +3213,24 @@ impl NativePrepared {
             &results,
             &values,
         )?;
+        let forms = self
+            .implementation
+            .scratch
+            .iter()
+            .map(|scratch| match &scratch.operand {
+                Some(seismic_lang::checked::NativeOperand::Formed { pairs, formed, recipe, .. }) => {
+                    let holds = |condition: &NativeCondition| self.active(&Some(condition.clone()), &values, None);
+                    let code = self.evaluate(recipe, &values, None)?;
+                    let recipe = seismic_lang::registry::OperandRecipe::from_code(code)
+                        .unwrap_or_else(|| panic!("invalid operand recipe code {code}"));
+                    Ok(Some(FormedAt { pairs: holds(pairs)?, formed: holds(formed)?, recipe }))
+                }
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, CallError>>()?;
         Ok(CallShape {
             scratch: self.scratch_needs(&values)?,
+            forms,
             results,
             words,
             launches,
@@ -2620,37 +3278,106 @@ impl NativePrepared {
         Ok(())
     }
 
-    pub(crate) fn call(self: &Arc<Self>, args: EncodedArgs) -> Result<DecodedResults, CallError> {
-        self.call_with(args, None, Parking::Unanswered, || {})
+    pub(crate) fn call(self: &Arc<Self>, charges: &crate::memory::Charges, args: EncodedArgs) -> Result<DecodedResults, CallError> {
+        self.call_with(charges, args, None, Parking::Unanswered, || {})
     }
 
     /// A standalone call whose every awaited word already holds its answer
     /// (the host wrote it before the call), as a graph's park bound
     /// answered is (`NativeGraphBindings::set_answered`): it waits for
     /// nothing, so every backend runs it, wherever its parks are realized.
-    pub(crate) fn call_answered(self: &Arc<Self>, args: EncodedArgs) -> Result<DecodedResults, CallError> {
-        self.call_with(args, None, Parking::Answered, || {})
+    pub(crate) fn call_answered(self: &Arc<Self>, charges: &crate::memory::Charges, args: EncodedArgs) -> Result<DecodedResults, CallError> {
+        self.call_with(charges, args, None, Parking::Answered, || {})
     }
 
     pub(crate) fn call_into(
         self: &Arc<Self>,
+        charges: &crate::memory::Charges,
         args: EncodedArgs,
         outputs: EncodedOutputs,
     ) -> Result<DecodedResults, CallError> {
-        self.call_with(args, Some(outputs), Parking::Unanswered, || {})
+        self.call_with(charges, args, Some(outputs), Parking::Unanswered, || {})
+    }
+
+    /// Enqueue multiple zero-scratch, tensor-output invocations of this native
+    /// kernel onto `transfer`'s CUDA stream inside one signaled `DirectBatch`,
+    /// waiting on any pending slab-adoption copies (`AdoptFence`) for all
+    /// inputs and supplied outputs, ordering after `wait_fences`, validating
+    /// same-device ownership, recording `BatchFence` hazards on every input
+    /// and output allocation, preserving pre-issue vs possibly-issued
+    /// [`transfer::TransferError`] disposition, and returning
+    /// `(value, TransferSync)` for downstream stream or host consumers (or
+    /// `None` when `items` is empty).
+    pub(crate) fn enqueue_many_into_transfer(
+        self: &Arc<Self>,
+        transfer: &transfer::TransferInner,
+        wait_fences: &[&transfer::TransferSync],
+        items: Vec<(EncodedArgs, EncodedOutputs)>,
+    ) -> Result<Option<(u64, transfer::TransferSync)>, transfer::TransferError> {
+        if items.is_empty() {
+            return Ok(None);
+        }
+        if self.scalars.is_some() {
+            return Err(transfer::TransferError::RefusedBeforeIssue(
+                ExecutionError::SubmissionFailed(
+                    "enqueue_many_into_transfer does not support scalar-result kernels".into(),
+                ),
+            ));
+        }
+        for (args, outputs) in &items {
+            transfer::TransferInner::wait_adopted_tensors(
+                args.tensors().flatten().chain(outputs.tensors().iter()),
+            )?;
+        }
+        let mut calls = Vec::with_capacity(items.len());
+        for (args, outputs) in items {
+            calls.push(
+                self.prepare_call_inner(None, args, Some(outputs), Parking::Unanswered)
+                    .map_err(|err| {
+                        transfer::TransferError::RefusedBeforeIssue(
+                            ExecutionError::SubmissionFailed(err.to_string()),
+                        )
+                    })?,
+            );
+        }
+        let access = merge_access(calls.iter().flat_map(|call| call.access.iter().cloned()));
+        let list = StandaloneCalls {
+            kernel: self,
+            calls: &calls,
+        };
+        transfer
+            .enqueue_cuda_kernel_batch(
+                self.public_device.device_id(),
+                wait_fences,
+                &access,
+                |queue, value, wait_events, record_event| {
+                    cuda::launch_on_transfer(queue, value, wait_events, record_event, &list)
+                },
+            )
+            .map(Some)
     }
 
     pub(crate) fn call_with_commit(
         self: &Arc<Self>,
+        charges: &crate::memory::Charges,
         args: EncodedArgs,
         commit: impl FnOnce(),
     ) -> Result<DecodedResults, CallError> {
-        self.call_with(args, None, Parking::Unanswered, commit)
+        self.call_with(charges, args, None, Parking::Unanswered, commit)
+    }
+
+    pub(crate) fn standalone_scratch_bytes(&self, args: EncodedArgs) -> Result<u64, CallError> {
+        let shape = self.shape(&args.values())?;
+        let regions = place_scratch(&shape.scratch).1;
+        Ok(regions.sync + regions.body)
     }
 
     /// Validate a standalone call, place its results and its scratch (in
-    /// `arena`, which the calls placed together share), and fix its
-    /// executable form.
+    /// `arena`, which the calls placed together share, through its
+    /// charges), and fix its executable form.
+    ///
+    /// # Panics
+    /// Where the arena's charges are another device's.
     fn prepare_call(
         &self,
         arena: &mut ScratchArena,
@@ -2658,13 +3385,24 @@ impl NativePrepared {
         outputs: Option<EncodedOutputs>,
         parking: Parking,
     ) -> Result<NativeBoundCall, CallError> {
+        self.prepare_call_inner(Some(arena), args, outputs, parking)
+    }
+
+    fn prepare_call_inner(
+        &self,
+        mut arena: Option<&mut ScratchArena>,
+        args: EncodedArgs,
+        outputs: Option<EncodedOutputs>,
+        parking: Parking,
+    ) -> Result<NativeBoundCall, CallError> {
+        if let Some(arena) = arena.as_deref() {
+            arena.charges.of_device(&self.public_device);
+        }
         validate_standalone_parking(self.schema(), self.public_device.info().backend(), parking)?;
         for (parameter, tensor) in self.schema().parameters().iter().zip(args.tensors()) {
             if let (ParameterKind::Tensor { access, .. }, Some(tensor)) = (&parameter.kind, tensor)
             {
-                if matches!(access, TensorAccess::Owned | TensorAccess::Mutable)
-                    && tensor.allocation().storage().read_only()
-                {
+                if access.writer().is_some() && tensor.is_read_only() {
                     return Err(CallError::Execution(ExecutionError::SubmissionFailed(
                         format!(
                             "native parameter `{}` cannot write a mapped tensor",
@@ -2674,7 +3412,9 @@ impl NativePrepared {
                 }
             }
         }
-        let shape = self.shape(&args.values())?;
+        let mut shape = self.shape(&args.values())?;
+        // A call alone emits no operand: no consumer of it reads one.
+        charge_emissions(&mut shape.scratch, |_| false);
         let specs = shape.results.iter().flatten().collect::<Vec<_>>();
         let supplied = outputs.map(EncodedOutputs::into_tensors);
         if let Some(outputs) = &supplied {
@@ -2696,32 +3436,26 @@ impl NativePrepared {
                         self.device,
                         spec.representation,
                         &spec.extents,
-                        &args,
-                        &results,
                     )?;
                     tensor
                 }
-                None => Arc::new(
-                    TensorInner::zeros(&self.public_device, spec.representation, &spec.extents)
-                        .map_err(tensor_error)?,
-                ),
+                None => {
+                    let arena = arena.as_deref().ok_or_else(|| {
+                        CallError::Execution(ExecutionError::SubmissionFailed(
+                            "zero-scratch enqueue requires caller-supplied output tensors".into(),
+                        ))
+                    })?;
+                    Arc::new(
+                        TensorInner::zeros(&arena.charges, spec.representation, &spec.extents)
+                            .map_err(tensor_error)?,
+                    )
+                }
             };
             results.push(tensor);
         }
-        let (scratch, scratch_end) = if shape.scratch.is_empty() {
-            (Vec::new(), 0)
-        } else {
-            place_scratch(&shape.scratch)
-        };
-        let arena = arena.holding(&self.public_device, scratch_end)?;
-
         let schema = self.schema();
-        let mut buffers = Vec::new();
-        let mut slabs = Vec::new();
-        let mut records = Vec::new();
-        let mut representations = Vec::new();
-        let mut access = collect_native_access(schema, &args);
-        // Tensor parameters by schema ordinal, then results by ordinal.
+        // Tensor parameters by schema ordinal, then results by ordinal: the
+        // tensor buffers in ABI order.
         let parameters = schema
             .parameters()
             .iter()
@@ -2734,8 +3468,42 @@ impl NativePrepared {
                 (Ok(ordinal), tensor)
             });
         let produced = results.iter().enumerate().map(|(ordinal, tensor)| (Err(ordinal), tensor));
+        let tensors: Vec<(Result<usize, usize>, &Arc<TensorInner>)> = parameters.chain(produced).collect();
+        // No two of them it writes either of share a bound byte; scratch,
+        // placed apart in the call's arena, never meets them.
+        let reaching: Vec<Reaching<'_>> = tensors.iter().map(|&(_, tensor)| Reaching::new(tensor)).collect();
+        if let Some((first, second)) = exclusive_pairs(tensors.len(), |buffer| self.writes(buffer)).find(|&(first, second)| {
+            let ((_, first_tensor), (_, second_tensor)) = (tensors[first], tensors[second]);
+            reaching[first].meets(0..first_tensor.byte_len(), &reaching[second], 0..second_tensor.byte_len())
+        }) {
+            return Err(match tensors[second].0 {
+                Ok(_) => CallError::Invocation(InvocationError::IllegalAliasing {
+                    first: abi::tensor_buffer_name(schema, first).to_owned(),
+                    second: abi::tensor_buffer_name(schema, second).to_owned(),
+                }),
+                Err(result) => CallError::Output(OutputError::IllegalAliasing { result }),
+            });
+        }
+        let (scratch, regions) = place_scratch(&shape.scratch);
+        let (sync, body) = match arena.as_deref_mut() {
+            Some(arena) => arena.holding(regions)?,
+            None => {
+                if regions.sync > 0 || regions.body > 0 {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        "enqueue_into_transfer requires a zero-scratch kernel".into(),
+                    )));
+                }
+                (None, None)
+            }
+        };
+
+        let mut buffers = Vec::new();
+        let mut slabs = Vec::new();
+        let mut records = Vec::new();
+        let mut representations = Vec::new();
+        let mut access = collect_native_access(schema, &args);
         let record_ports = self.records(&shape.launches);
-        for (port, tensor) in parameters.chain(produced) {
+        for &(port, tensor) in &tensors {
             let name = || match port {
                 Ok(ordinal) => schema.parameters()[ordinal].name.clone(),
                 Err(ordinal) => format!("result {ordinal}"),
@@ -2743,79 +3511,116 @@ impl NativePrepared {
             if port.is_ok_and(|ordinal| self.reads_grid(ordinal)) && tensor.is_slab_view() {
                 return Err(CallError::Invocation(InvocationError::SlabGrid { parameter: name() }));
             }
-            if port.is_ok_and(|ordinal| self.addresses_slab(ordinal)) && !tensor.binds_slab_port() {
+            let addresses_slab = port.is_ok_and(|ordinal| self.addresses_slab(ordinal));
+            if addresses_slab && !tensor.binds_slab_port() {
                 return Err(CallError::Workflow(crate::api::WorkflowError::PlainSlabBinding {
                     parameter: name(),
                 }));
             }
             let buffer = buffers.len();
+            if !record_ports[buffer]
+                && !addresses_slab
+                && self.bound[buffer]
+                && tensor.is_slab_view()
+                && tensor.byte_len() > 0
+            {
+                return Err(CallError::Workflow(crate::api::WorkflowError::SlabPlainBinding {
+                    parameter: name(),
+                }));
+            }
             if record_ports[buffer] {
-                let bound = tensor.records().map_err(tensor_error)?;
+                // A table the view's storage does not hold yet is formed
+                // through the call's charges, as its scratch is.
+                let bound = match arena.as_deref() {
+                    Some(arena) => tensor.forming_records(&arena.charges).map_err(tensor_error)?,
+                    None => tensor
+                        .forming_records_without_charges()
+                        .map_err(tensor_error)?
+                        .ok_or_else(|| {
+                            CallError::Execution(ExecutionError::SubmissionFailed(format!(
+                                "zero-scratch enqueue cannot form record table for parameter `{}`",
+                                name(),
+                            )))
+                        })?,
+                };
                 buffers.push((
                     bound.table.clone(),
                     bound.table_offset,
                     seismic_lang::registry::record_table_entry(bound.count),
                 ));
-                records.push((buffer, bound));
-            } else if !tensor.binds_directly() && self.bound[buffer] {
-                // Chunked storage with no one buffer: device work binds it
-                // only through a record port. A host port, never bound,
-                // takes it, ordered by its packed span.
-                return Err(CallError::Workflow(crate::api::WorkflowError::ChunkedBinding {
-                    parameter: name(),
-                }));
-            } else {
                 if let Some(slab) = tensor.slab_reach() {
                     slabs.push((buffer, slab));
                 }
+                records.push((buffer, bound));
+            } else if let Some(slab) = tensor.slab_reach() {
+                let table_bytes = slab.table_bytes;
+                slabs.push((buffer, slab));
                 buffers.push((
                     tensor.allocation().clone(),
                     tensor.byte_offset(),
-                    tensor.reached_bytes(),
+                    table_bytes,
+                ));
+            } else {
+                buffers.push((
+                    tensor.allocation().clone(),
+                    tensor.byte_offset(),
+                    tensor.byte_len(),
                 ));
             }
             representations.push(representation_name(tensor.representation()));
         }
         // Each launch condition's word is one the host reads as the call is
-        // encoded: refused here unless the host addresses its storage.
-        if let Some(buffer) = self.conditioned().find(|&buffer| buffers[buffer].0.storage().host_address().is_none()) {
-            let parameter = abi::tensor_buffer_name(schema, buffer).to_owned();
-            return Err(CallError::Workflow(crate::api::WorkflowError::UnaddressedCondition { parameter }));
+        // encoded (through `condition_allocation()`, so mirrored device views
+        // read their paired host mirror): refused here unless the host
+        // addresses its storage.
+        let mut condition_buffers = Vec::new();
+        for buffer in self.conditioned() {
+            let tensor = tensors[buffer].1;
+            let alloc = tensor.condition_allocation().clone();
+            if alloc.storage().host_address().is_none() {
+                let parameter = abi::tensor_buffer_name(schema, buffer).to_owned();
+                return Err(CallError::Workflow(crate::api::WorkflowError::UnaddressedCondition { parameter }));
+            }
+            condition_buffers.push((buffer, alloc, tensor.byte_offset()));
         }
         for tensor in &results {
-            access.push((tensor.allocation().clone(), true));
+            access.extend(tensor.bound_allocations().map(|allocation| (allocation, true)));
         }
-        if let Some(arena) = arena {
-            for (offset, need) in scratch.into_iter().zip(&shape.scratch) {
-                buffers.push((arena.clone(), offset, need.bytes));
-                representations.push("bytes");
-            }
-            access.push((arena, true));
+        for (offset, need) in scratch.into_iter().zip(&shape.scratch) {
+            let region = if need.sync { &sync } else { &body };
+            let region = region.as_ref().expect("a region a buffer is placed in is held");
+            buffers.push((region.clone(), offset, need.bytes));
+            representations.push("bytes");
         }
+        access.extend([sync, body].into_iter().flatten().map(|region| (region, true)));
         access.extend(self.scalar_slots().map(|slots| (slots.clone(), true)));
         // The kernel's arguments: its bound buffers'.
         let mut bound = Vec::with_capacity(representations.len());
         self.bind(representations, &mut bound);
+        let binding_leases = args
+            .tensors()
+            .flatten()
+            .chain(results.iter())
+            .filter(|tensor| tensor.holds_binding_lease())
+            .cloned()
+            .collect();
         Ok(NativeBoundCall {
             results,
             buffers,
+            condition_buffers,
             slabs,
             records,
             representations: bound,
             words: shape.words,
             launches: shape.launches,
             access,
-            binding_leases: args
-                .tensors()
-                .flatten()
-                .filter(|tensor| tensor.holds_binding_lease())
-                .cloned()
-                .collect(),
+            binding_leases,
         })
     }
 
     fn call_with(
         self: &Arc<Self>,
+        charges: &crate::memory::Charges,
         args: EncodedArgs,
         outputs: Option<EncodedOutputs>,
         parking: Parking,
@@ -2832,7 +3637,7 @@ impl NativePrepared {
         // 17.1 MB per Qwen3.6 35B load that no plan term counted
         // (`standalone_scratch_is_the_calls_own`), and no hot path makes
         // standalone calls. Batches and tuning points share one arena.
-        let call = self.prepare_call(&mut ScratchArena::default(), args, outputs, parking)?;
+        let call = self.prepare_call(&mut ScratchArena::new(charges.clone()), args, outputs, parking)?;
         self.reset_scalar_results()?;
         commit();
         let calls = [call];
@@ -2848,7 +3653,7 @@ impl NativePrepared {
     fn reset_scalar_results(&self) -> Result<(), CallError> {
         if let Some(scalars) = &self.scalars {
             let _host = scalars.slots.acquire(true).map_err(CallError::Execution)?;
-            write_zeros(scalars.slots.storage(), scalars.bytes()).map_err(CallError::Execution)?;
+            write_zeros(scalars.slots.storage(), 0, scalars.bytes()).map_err(CallError::Execution)?;
         }
         Ok(())
     }
@@ -2872,14 +3677,14 @@ impl NativePrepared {
                 NativeResult::Tensor { .. } => decoded.push(DecodedValue::Tensor(
                     tensors.next().expect("native result tensor count changed"),
                 )),
-                NativeResult::Scalar(dtype) => decoded.push(DecodedValue::Scalar(scalar_value(
+                NativeResult::Scalar(dtype) => decoded.push(DecodedValue::scalar(scalar_value(
                     *dtype,
                     read_word(&scalar_bytes, offset),
                 ))),
-                NativeResult::Index => decoded.push(DecodedValue::Scalar(ArgumentValue::Index(
+                NativeResult::Index => decoded.push(DecodedValue::scalar(ArgumentValue::Index(
                     read_word(&scalar_bytes, offset).into(),
                 ))),
-                NativeResult::Range => decoded.push(DecodedValue::Scalar(ArgumentValue::Range {
+                NativeResult::Range => decoded.push(DecodedValue::scalar(ArgumentValue::Range {
                     start: read_word(&scalar_bytes, offset).into(),
                     end: read_word(&scalar_bytes, offset + 1).into(),
                 })),
@@ -2891,34 +3696,47 @@ impl NativePrepared {
 }
 
 /// The scratch of standalone calls placed together (one call, a batch, a
-/// tuning point): one arena, grown to the largest call's scratch and reused
-/// by every later one (the device queue orders its users). Each placed call
-/// keeps the arena it was placed in, so the storage lives as long as the
-/// calls do, never as long as their kernel.
-#[derive(Default)]
+/// tuning point): a sync region and a body ([`ScratchRegions`]), each grown
+/// to the largest call's and reused by every later one (the device queue
+/// orders its users). Each placed call keeps the regions it was placed in,
+/// so the storage lives as long as the calls do, never as long as their
+/// kernel. A grown region is a new zeroed allocation, so the sync region is
+/// zero whenever a call starts.
 pub(crate) struct ScratchArena {
-    scratch: Option<Arc<Allocation>>,
+    /// What the calls placed in it allocate through: their scratch and
+    /// results.
+    charges: crate::memory::Charges,
+    sync: Option<Arc<Allocation>>,
+    body: Option<Arc<Allocation>>,
 }
 
 impl ScratchArena {
-    /// The arena, holding at least `bytes`; `None` when the call has no
-    /// scratch.
+    /// An empty arena of calls whose allocations are charged to `charges`.
+    pub(crate) fn new(charges: crate::memory::Charges) -> Self {
+        Self { charges, sync: None, body: None }
+    }
+
+    /// The sync region and the body, holding at least `regions`' bytes
+    /// each; `None` for a region the call places nothing in.
     fn holding(
         &mut self,
-        device: &Arc<DeviceInner>,
-        bytes: u64,
-    ) -> Result<Option<Arc<Allocation>>, CallError> {
-        if bytes == 0 {
-            return Ok(None);
-        }
-        if let Some(arena) = self.scratch.as_ref().filter(|arena| arena.bytes() >= bytes) {
-            return Ok(Some(arena.clone()));
-        }
-        let arena = device
-            .allocate_zeroed(bytes, BUFFER_ALIGNMENT)
-            .map_err(CallError::Execution)?;
-        self.scratch = Some(arena.clone());
-        Ok(Some(arena))
+        regions: ScratchRegions,
+    ) -> Result<(Option<Arc<Allocation>>, Option<Arc<Allocation>>), CallError> {
+        let charges = &self.charges;
+        let hold = |held: &mut Option<Arc<Allocation>>, bytes: u64| -> Result<Option<Arc<Allocation>>, CallError> {
+            if bytes == 0 {
+                return Ok(None);
+            }
+            if let Some(region) = held.as_ref().filter(|region| region.bytes() >= bytes) {
+                return Ok(Some(region.clone()));
+            }
+            let region = charges
+                .allocate_zeroed(bytes, BUFFER_ALIGNMENT)
+                .map_err(CallError::Execution)?;
+            *held = Some(region.clone());
+            Ok(Some(region))
+        };
+        Ok((hold(&mut self.sync, regions.sync)?, hold(&mut self.body, regions.body)?))
     }
 }
 
@@ -2929,6 +3747,9 @@ pub(crate) struct CallShape {
     pub(crate) results: Vec<Option<NativeTensorSpec>>,
     /// Each scratch buffer, in declaration order.
     pub(crate) scratch: Vec<ScratchNeed>,
+    /// Per scratch buffer, how it stands at this call where it is a formed
+    /// operand (`FormedAt`); `None` for every other buffer.
+    pub(crate) forms: Vec<Option<FormedAt>>,
     pub(crate) words: Vec<u64>,
     pub(crate) launches: CallLaunches,
 }
@@ -2977,9 +3798,12 @@ struct NativeBoundCall {
     /// Buffers in ABI order with their byte offsets and the bytes the call
     /// reaches there.
     buffers: Vec<(Arc<Allocation>, u64, u64)>,
+    /// Condition-reading allocations (from `condition_allocation()`) for ABI
+    /// buffers referenced by kernel launch conditions.
+    condition_buffers: Vec<(usize, Arc<Allocation>, u64)>,
     /// Each buffer bound to a slab view, by ABI ordinal, with what it
     /// reaches (the encodings order by it).
-    slabs: Vec<(usize, hazard::SlabReach)>,
+    slabs: Vec<(usize, Arc<crate::api::tensor::SlabReach>)>,
     /// Each buffer bound to a record port, by ABI ordinal, with the records
     /// its table reaches.
     records: Vec<(usize, Arc<Records>)>,
@@ -3003,7 +3827,11 @@ impl NativeBoundCall {
     /// ([`condition_holds`]).
     fn encodes(&self, kernel: &NativePrepared, ordinal: usize) -> bool {
         kernel.conditions(ordinal).iter().all(|&(buffer, index, encoded)| {
-            let (allocation, offset, _) = &self.buffers[buffer];
+            let (_, allocation, offset) = self
+                .condition_buffers
+                .iter()
+                .find(|(b, _, _)| *b == buffer)
+                .expect("every conditioned buffer was validated in prepare_call");
             condition_holds(allocation, offset + 4 * index, encoded)
         })
     }
@@ -3020,19 +3848,37 @@ impl NativeBoundCall {
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn metal_resident_groups(
+    work: u64,
+    cores: u64,
+    max_threads: u64,
+    participants: u64,
+    available_bytes: u64,
+    group_bytes: u64,
+) -> u64 {
+    let per_core = (max_threads / participants.max(1))
+        .min(available_bytes / group_bytes.max(1))
+        .min(2);
+    work.min((cores.saturating_mul(per_core) / 2).max(1))
+}
+
 impl NativeBoundCall {
     /// What the call's launches reach, into `reaches`.
-    fn reaches<'s>(&'s self, reaches: &mut Vec<hazard::Reach<'s>>) {
+    fn reaches(&self, reaches: &mut Vec<hazard::Reach>) {
         for (buffer, (allocation, offset, bytes)) in self.buffers.iter().enumerate() {
-            if let Some((_, records)) = self.records.iter().find(|(bound, _)| *bound == buffer) {
+            // A slab view's, record port or not, reaches its slabs wherever
+            // they lie now.
+            let stored = self.records.iter().find(|(bound, records)| *bound == buffer && records.storage.is_some());
+            if let Some((_, records)) = stored {
                 records.extend(buffer, 0, records.count, reaches);
                 continue;
             }
             match self.slabs.iter().find(|(slabbed, _)| *slabbed == buffer) {
-                Some((_, slab)) => slab.extend(buffer, allocation, *offset, reaches),
+                Some((_, slab)) => slab.extend_whole(buffer, allocation, *offset, reaches),
                 None => reaches.push(hazard::Reach {
                     buffer,
-                    allocation,
+                    allocation: allocation.identity(),
                     offset: *offset,
                     bytes: *bytes,
                     through: hazard::Through::Binding,
@@ -3085,7 +3931,7 @@ impl DispatchList for StandaloneCalls<'_> {
         }
     }
 
-    fn reaches<'s>(&'s self, index: usize, reaches: &mut Vec<hazard::Reach<'s>>) {
+    fn reaches(&self, index: usize, reaches: &mut Vec<hazard::Reach>) {
         self.calls[index].reaches(reaches);
     }
 
@@ -3141,8 +3987,8 @@ pub(crate) trait DispatchList {
     ) -> Dispatch<'s>;
     /// What call `index`'s launches reach through all its buffers, host
     /// ports included (each by its ABI ordinal), appended to `reaches`.
-    /// Metal's concurrent encoding orders by them ([`hazard`]).
-    fn reaches<'s>(&'s self, index: usize, reaches: &mut Vec<hazard::Reach<'s>>);
+    /// Metal's concurrent encoding and CUDA's graph DAG order by them ([`hazard`]).
+    fn reaches(&self, index: usize, reaches: &mut Vec<hazard::Reach>);
     /// The sealed plans' runs that make up the list, in order, each with
     /// its calls: a run's segments between timeline boundaries are replayed
     /// as graphs of their shape ([`ReplayKeys`]). `None` for lists launched
@@ -3177,6 +4023,59 @@ pub(crate) trait DispatchList {
     fn stamps(&self, _boundary: usize) -> &[spans::Stamp] {
         &[]
     }
+    /// Host-to-device upload mirror `(host, device, bytes)` to copy before the
+    /// run starting at `call` on discrete GPUs where `Region::Upload` is
+    /// mirrored into VRAM. `None` when `call` does not start a mirrored run.
+    fn upload_mirror(&self, _call: usize) -> Option<(&Allocation, &Allocation, u64)> {
+        None
+    }
+    /// External CUDA operations (`DirectExternalOp`) placed at `boundary`,
+    /// before call `boundary` (`count()` after the last), in order.
+    fn cuda_external_ops(&self, _boundary: usize) -> &[seismic_cuda::DirectExternalOp] {
+        &[]
+    }
+    /// Whether any boundary carries external CUDA operations.
+    fn has_cuda_external_ops(&self) -> bool {
+        false
+    }
+    /// Private `GraphHold` census authorizing whole-sequence CUDA graph
+    /// recording when `has_cuda_external_ops()` is true (`None` = unauthorized,
+    /// must fall back to direct stream launch without borrowing unrelated
+    /// device graph budget).
+    fn whole_step_hold_budget(&self) -> Option<GraphCensus> {
+        None
+    }
+    /// Optional fault-injection hook for testing direct-fallback partial
+    /// enqueue: fail after issuing `n` CUDA external ops in direct mode.
+    fn fail_direct_after_external_ops(&self) -> Option<usize> {
+        None
+    }
+    /// True view extent (`site_bytes`) and optional suballocation owner
+    /// `(lease_identity, WeakDep)` (e.g. [`crate::pool::SlabHold`] for pooled
+    /// views inside a shared `PoolBlock`) for each buffer bound by call
+    /// `index`, in the exact order appended by [`Self::dispatch`]. Empty for
+    /// lists that do not distinguish sub-views from their parent allocation.
+    fn buffer_views(&self, _index: usize, _views: &mut Vec<(u64, Option<(u64, graph_replays::WeakDep)>)>) {}
+    /// Optional O(ports) binding-key summary for a replayable run `range`
+    /// (bypassing per-call `dispatch()`/`buffer_views()` when a sealed plan
+    /// owns all internal sites). Returns `true` if `bindings` was populated.
+    fn extend_run_bindings(
+        &self,
+        _range: std::ops::Range<usize>,
+        _bindings: &mut Vec<u64>,
+        _pointer: &dyn Fn(&Allocation) -> u64,
+    ) -> bool {
+        false
+    }
+    /// Optional dependency-set collection for a replayable run `range`, called
+    /// lazily only on Tier-1 cache misses when updating/recording a replay.
+    fn collect_run_deps(
+        &self,
+        _range: std::ops::Range<usize>,
+        _push_dep: &mut dyn FnMut(graph_replays::WeakDep),
+    ) -> bool {
+        false
+    }
 }
 
 /// One entry per access group with merged write access, in group order:
@@ -3205,7 +4104,42 @@ pub struct NativeSubmission {
     gates: Vec<(Arc<timeline::TimelineInner>, u64)>,
     /// Each resident launch's barrier, whose give-up fails the work.
     barriers: Vec<ResidentBarrier>,
-    _retained: Arc<dyn std::any::Any + Send + Sync>,
+    /// Completion-owned resource lease acquired before matching, updating, or
+    /// issuing work; dropped only after `Drop` retires `route` first.
+    _lease: graph_replays::BindingLease,
+}
+
+impl NativeSubmission {
+    /// Wrap a directly launched CUDA `DirectSubmission` (e.g. from a cached
+    /// immutable [`graph::CompiledWholeStep`]) into a [`NativeSubmission`]
+    /// retaining `retained` until completion retires.
+    pub(super) fn from_cuda_direct(
+        submission: seismic_cuda::direct::DirectSubmission,
+        retained: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self::from_cuda_direct_with_gates(submission, retained, Vec::new())
+    }
+
+    /// Variant of [`Self::from_cuda_direct`] carrying dynamically bound
+    /// `Wait` timeline gates checked for unsignalled release on completion.
+    pub(super) fn from_cuda_direct_with_gates(
+        submission: seismic_cuda::direct::DirectSubmission,
+        retained: Arc<dyn std::any::Any + Send + Sync>,
+        gates: Vec<(Arc<timeline::TimelineInner>, u64)>,
+    ) -> Self {
+        let mut lease = graph_replays::BindingLease::new();
+        lease.push(retained);
+        Self {
+            route: Arc::new(RouteSubmission::Committed(Committed::Cuda(submission))),
+            gates,
+            barriers: Vec::new(),
+            _lease: lease,
+        }
+    }
+
+    pub(super) fn completion(&self) -> Arc<dyn DeviceCompletion> {
+        self.route.clone()
+    }
 }
 
 impl Drop for NativeSubmission {
@@ -3225,6 +4159,13 @@ impl NativeSubmission {
             Ok(complete) => complete,
             Err(_fault) => true,
         }
+    }
+
+    /// Whether encoding failed partway through issuing this submission, so
+    /// trailing work was never submitted and [`Self::wait`] will wait for the
+    /// committed prefix and return the issue error.
+    pub(crate) fn has_issue_failure(&self) -> bool {
+        matches!(&*self.route, RouteSubmission::Failed(_))
     }
 
     /// Wait for completion and report the work's outcome.
@@ -3277,11 +4218,23 @@ pub enum NativeQueue {
 impl NativeQueue {
     pub(crate) const ALL: [Self; 2] = [Self::Compute, Self::Fill];
 
-    /// The queue `backend` runs this queue's work on.
-    fn on(self, backend: seismic_lang::registry::BackendName) -> Self {
+    /// The queue compute-kernel submissions run on: only CUDA has a second
+    /// compute stream (`NativeStream::Fill`); Vulkan's side queue runs DMA
+    /// transfers (`submit_fill_copies`), not compute shaders.
+    fn on_compute(self, backend: seismic_lang::registry::BackendName) -> Self {
         match self {
-            Self::Fill if backend.fills_beside_compute() => Self::Fill,
+            Self::Fill if backend == seismic_lang::registry::BackendName::Cuda => Self::Fill,
             Self::Compute | Self::Fill => Self::Compute,
+        }
+    }
+
+    /// The queue fill-copy DMA runs on: `NativeQueue::Fill` wherever the
+    /// opened device has a side/fill queue beside compute.
+    fn on_fill_copies(device: &DeviceInner) -> Self {
+        if device.fills_beside_compute() {
+            Self::Fill
+        } else {
+            Self::Compute
         }
     }
 }
@@ -3301,19 +4254,147 @@ pub(crate) fn submit(
     observed: bool,
     queue: NativeQueue,
 ) -> Result<NativeSubmission, CallError> {
+    submit_after_transfers(list, access, retained, graph_replays::BindingLease::new(), repetitions, observed, queue, &[])
+}
+
+pub(crate) struct LeadingCopy {
+    pub(crate) source: Arc<Allocation>,
+    pub(crate) source_offset: u64,
+    pub(crate) destination: Arc<Allocation>,
+    pub(crate) destination_offset: u64,
+    pub(crate) bytes: u64,
+}
+
+pub(crate) fn submit_after_transfers(
+    list: &impl DispatchList,
+    access: &[(Arc<Allocation>, bool)],
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    lease: graph_replays::BindingLease,
+    repetitions: usize,
+    observed: bool,
+    queue: NativeQueue,
+    after_transfers: &[transfer::TransferSync],
+) -> Result<NativeSubmission, CallError> {
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, &[], false)
+        .map(|(sub, _)| sub)
+}
+
+pub(crate) fn submit_after_transfers_with_copies(
+    list: &impl DispatchList,
+    access: &[(Arc<Allocation>, bool)],
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    lease: graph_replays::BindingLease,
+    repetitions: usize,
+    observed: bool,
+    queue: NativeQueue,
+    after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
+) -> Result<NativeSubmission, CallError> {
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, false)
+        .map(|(sub, _)| sub)
+}
+
+fn submit_signaled_after_transfers_with_copies(
+    list: &impl DispatchList,
+    access: &[(Arc<Allocation>, bool)],
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    lease: graph_replays::BindingLease,
+    repetitions: usize,
+    observed: bool,
+    queue: NativeQueue,
+    after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
+) -> Result<(NativeSubmission, transfer::TransferSync), CallError> {
+    submit_after_transfers_inner(list, access, retained, lease, repetitions, observed, queue, after_transfers, leading_copies, true)
+        .map(|(sub, fence)| (sub, fence.expect("signal=true always produces a TransferSync")))
+}
+
+fn submit_after_transfers_inner(
+    list: &impl DispatchList,
+    access: &[(Arc<Allocation>, bool)],
+    retained: Arc<dyn std::any::Any + Send + Sync>,
+    mut lease: graph_replays::BindingLease,
+    repetitions: usize,
+    observed: bool,
+    queue: NativeQueue,
+    after_transfers: &[transfer::TransferSync],
+    leading_copies: &[LeadingCopy],
+    signal: bool,
+) -> Result<(NativeSubmission, Option<transfer::TransferSync>), CallError> {
     if list.count() == 0 {
         return Err(CallError::Workflow(crate::api::WorkflowError::Empty));
     }
-    // Owns retirement until the submission takes it. Declared before the
-    // submission's permits and order lock so that unwinding releases them
-    // before it waits.
-    let mut issued = IssuedWork(None);
-    // Host access is excluded while the work is encoded.
-    let permits = access
-        .iter()
-        .map(|(allocation, write)| allocation.acquire_for_device(*write))
-        .collect::<Vec<_>>();
+    // Acquire the complete binding lease BEFORE matching, updating, or issuing
+    // any replay (declared before `issued` so unwind retires `issued` before
+    // dropping `lease`). Every referenced allocation, timeline, stamp, and
+    // static plan stays alive until proven completion or quarantine on an
+    // unfenced partial issue.
+    lease.push(retained.clone());
+    for (allocation, _) in access {
+        lease.push(allocation.clone());
+    }
+    for boundary in 0..=list.count() {
+        for operation in list.timelines(boundary) {
+            lease.push(operation.timeline.clone());
+        }
+        for stamp in list.stamps(boundary) {
+            lease.push(stamp.stamps.clone());
+        }
+    }
     let first = list.dispatch(0, &mut Vec::new()).kernel;
+    // Flush any deferred absent-slab address-table repoints before acquiring
+    // allocation permits or submission order so no kernel can execute while a
+    // freed slot's table entry still holds a stale granule address.
+    first
+        .public_device
+        .pending_slab_repairs
+        .flush()
+        .map_err(CallError::Execution)?;
+    let queue = queue.on_compute(first.public_device.info().backend());
+    if queue == NativeQueue::Compute {
+        if let OpenedKind::Cuda(opened) = &first.public_device.kind {
+            // Yield outside allocation permits and `device.native.order` whenever
+            // a background CUDA memory operation (`changing_memory()`) is waiting
+            // or active, preserving writer priority without holding `native.order`
+            // (which `NativeQueue::Fill` / `submit_fill_copies` may need to answer
+            // an already-active host-gated flight).
+            if opened.service().has_changing_memory_pending()
+                && (list.has_timelines()
+                    || list.has_cuda_external_ops()
+                    || list.runs().is_some_and(|runs| {
+                        runs.iter().any(|run| {
+                            run.timelines.iter().any(|&(_, node)| {
+                                matches!(
+                                    node,
+                                    timeline::TimelineNode::Wait | timeline::TimelineNode::Park
+                                )
+                            })
+                        })
+                    }))
+            {
+                opened.service().wait_for_changing_memory();
+            }
+        }
+    }
+    // Owns retirement until the submission takes it. Declared after `lease`
+    // and before the submission's permits and order lock so that unwinding
+    // releases permits before retiring work, and retires work before dropping
+    // `lease`.
+    let mut issued = IssuedWork(None);
+    // Host access is excluded while the work is encoded. Immutable read-only
+    // allocations cannot conflict with host or device writes and stay alive via
+    // `lease` until after retirement, so they skip all three access mutexes.
+    let mut permits = Vec::with_capacity(access.len());
+    for (allocation, write) in access {
+        if !*write && allocation.storage().read_only() {
+            continue;
+        }
+        permits.push(allocation.acquire_for_device(*write));
+    }
+    for sync in after_transfers {
+        sync.validate_for_device(&first.public_device)
+            .map_err(CallError::Execution)?;
+    }
     // Commit and fence recording in one order: allocation fences rely on
     // being recorded in the queue's execution order.
     let _order = first
@@ -3322,20 +4403,26 @@ pub(crate) fn submit(
         .order
         .lock()
         .expect("native submission order lock is never poisoned");
-    let queue = queue.on(first.public_device.info().backend());
     // Each fence once: work touching several allocations another queue's
     // submission used waits for it once.
     let mut after: Vec<Arc<dyn DeviceCompletion>> = Vec::new();
     for (allocation, write) in access {
+        if !*write && allocation.storage().read_only() {
+            continue;
+        }
         for fence in allocation.queue_order(queue, *write).map_err(CallError::Execution)? {
             if !after.iter().any(|known| Arc::ptr_eq(known, &fence)) {
                 after.push(fence);
             }
         }
     }
+    first.public_device.ran_work();
     let trace = first.public_device.active_trace();
     let encode_start = trace::host_seconds();
-    let labels = trace.as_ref().map(|_| launch_labels(list, repetitions));
+    let labels = trace
+        .as_deref()
+        .filter(|sink| sink.detail() == trace::TraceDetail::Launches)
+        .map(|_| launch_labels(list, repetitions));
     let timed = trace
         .as_deref()
         .filter(|sink| sink.detail() == trace::TraceDetail::Launches)
@@ -3343,7 +4430,20 @@ pub(crate) fn submit(
     // Work committed before an issue failure runs on as this submission:
     // its caller receives it, and can answer a park it reached, before the
     // failure is reported by its outcome.
+    #[cfg(target_os = "macos")]
+    let metal_signal_event = if signal {
+        if let NativeRoute::Metal { opened, .. } = &first.route {
+            Some(Arc::new(
+                seismic_metal::SharedEvent::new(opened.service()).map_err(CallError::Execution)?,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let work = Encoding {
+        device_id: first.public_device.device_id(),
         list,
         repetitions,
         timed,
@@ -3351,25 +4451,31 @@ pub(crate) fn submit(
         retained: &retained,
         queue,
         after: &after,
+        after_transfers,
+        leading_copies,
+        #[cfg(target_os = "macos")]
+        signal_metal: metal_signal_event.as_deref().map(|ev| (ev, 1u64)),
     };
-    let route = Arc::new(
-        encode(first, &work)
-            .map(RouteSubmission::Committed)
-            .or_else(EncodeFailure::completion)?,
-    );
+    let (route, lease) = resolve_encoded_lease(
+        encode(first, &work),
+        lease,
+    )?;
     let route = issued.0.insert(route);
     // Fences are published before any trace allocation that could unwind:
     // later host access and the storage's release order after the work.
     let completion: Arc<dyn DeviceCompletion> = route.clone();
     for (allocation, write) in access {
+        if !*write && allocation.storage().read_only() {
+            continue;
+        }
         allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
     }
     #[cfg(test)]
     if FAIL_AFTER_PUBLICATION.replace(false) {
         panic!("injected failure after fence publication");
     }
-    if let (Some(sink), Some(labels)) = (trace, labels) {
-        sink.record(route.clone(), labels, encode_start, trace::host_seconds());
+    if let Some(sink) = trace {
+        sink.record(route.clone(), labels.unwrap_or_default(), encode_start, trace::host_seconds());
     }
     drop(permits);
     let gates = (0..=list.count())
@@ -3377,12 +4483,272 @@ pub(crate) fn submit(
         .filter(|operation| operation.action == timeline::TimelineAction::Wait)
         .map(|operation| (operation.timeline.clone(), operation.value))
         .collect();
-    Ok(NativeSubmission {
-        route: issued.take(),
-        gates,
-        barriers: resident_barriers(list, access),
-        _retained: retained,
+    let barriers = if first.public_device.info().backend() == seismic_lang::registry::BackendName::Metal {
+        resident_barriers(list, access)
+    } else {
+        Vec::new()
+    };
+    let route = issued.take();
+    let fence = signal.then(|| {
+        transfer::TransferSync::from_compute_submission(
+            &first.public_device,
+            &route,
+            transfer::next_queue_id(),
+            1,
+            #[cfg(target_os = "macos")]
+            metal_signal_event,
+        )
+    });
+    Ok((
+        NativeSubmission {
+            route,
+            gates,
+            barriers,
+            _lease: lease,
+        },
+        fence,
+    ))
+}
+
+/// One byte-identical copy in [`submit_fill_copies`].
+pub struct FillCopyRun<'a> {
+    pub source: &'a crate::api::tensor::TensorInner,
+    pub source_offset: u64,
+    pub destination: &'a crate::api::tensor::TensorInner,
+    pub destination_offset: u64,
+    pub bytes: u64,
+}
+
+/// Queue `runs` as one hardware-ordered copy batch on `NativeQueue::Fill`
+/// (on CUDA: `cuMemcpyHtoDAsync` / `cuMemcpyDtoDAsync` on `NativeStream::Fill`,
+/// followed by `cuEventRecord` so subsequent `NativeQueue::Compute` work
+/// reading any written allocation waits via `cuStreamWaitEvent`).
+pub fn submit_fill_copies(
+    device: &Arc<crate::api::device::DeviceInner>,
+    runs: &[FillCopyRun<'_>],
+) -> Result<graph::NativeGraphCompletion, CallError> {
+    submit_fill_copies_with(device, runs, |device, after, runs| match &device.kind {
+        OpenedKind::Cuda(opened) => cuda::encode_fill_copies(opened.service(), after, runs),
+        OpenedKind::Cpu(_) => {
+            let start = trace::host_seconds();
+            let mut steps = Vec::with_capacity(runs.len());
+            for run in runs {
+                if run.bytes == 0 {
+                    continue;
+                }
+                let src_base = typed_buffer::<seismic_cpu::Cpu, seismic_cpu::Executor>(run.source.allocation())
+                    .data_pointer()
+                    .cast_const();
+                let dst_base = run
+                    .destination
+                    .allocation()
+                    .storage()
+                    .host_address()
+                    .ok_or_else(|| {
+                        EncodeFailure::uncommitted(CallError::Execution(ExecutionError::SubmissionFailed(
+                            "a CPU fill copy destination has no host address".into(),
+                        )))
+                    })?;
+                let src_off = (run.source.byte_offset() + run.source_offset) as usize;
+                let dst_off = (run.destination.byte_offset() + run.destination_offset) as usize;
+                // SAFETY: bounds checked above.
+                steps.push((unsafe { src_base.add(src_off) }, unsafe { dst_base.as_ptr().add(dst_off) }, run.bytes as usize));
+            }
+            for (src, dst, len) in steps {
+                // SAFETY: live, bounds-checked views held by `access` permits.
+                unsafe { std::ptr::copy(src, dst, len) };
+            }
+            let end = trace::host_seconds();
+            Ok(Committed::Cpu { outcome: Ok(()), interval: (start, end), launches: None })
+        }
+        #[cfg(target_os = "macos")]
+        OpenedKind::Metal(_) => Err(EncodeFailure::uncommitted(CallError::Execution(
+            ExecutionError::SubmissionFailed("fill DMA copies are not supported on Metal".into()),
+        ))),
+        #[cfg(not(target_os = "macos"))]
+        OpenedKind::Vulkan(opened) => vulkan::encode_fill_copies(
+            opened.service(),
+            &device.native.vulkan_fill_queue,
+            device.device_id(),
+            after,
+            runs,
+        ),
     })
+}
+
+fn submit_fill_copies_with(
+    device: &Arc<crate::api::device::DeviceInner>,
+    runs: &[FillCopyRun<'_>],
+    encode_runs: impl FnOnce(
+        &Arc<crate::api::device::DeviceInner>,
+        &[Arc<dyn DeviceCompletion>],
+        &[FillCopyRun<'_>],
+    ) -> Result<Committed, EncodeFailure>,
+) -> Result<graph::NativeGraphCompletion, CallError> {
+    if runs.is_empty() {
+        return Err(CallError::Workflow(crate::api::WorkflowError::Empty));
+    }
+    seismic_memory::assert_blocking_allocation_allowed("submit_fill_copies");
+    let refused = |why: String| CallError::Execution(ExecutionError::SubmissionFailed(why));
+    for run in runs {
+        if !Arc::ptr_eq(run.source.device(), device) || !Arc::ptr_eq(run.destination.device(), device) {
+            return Err(refused("a fill copy tensor belongs to another device".into()));
+        }
+        if run.source.is_slab_view() || run.destination.is_slab_view() {
+            return Err(refused("a fill copy cannot transfer a slab view directly".into()));
+        }
+        if run.destination.is_read_only()
+            && !(run.destination.is_host_mirror_of(run.source)
+                && run.source_offset == run.destination_offset)
+        {
+            return Err(refused("a fill copy destination is read-only".into()));
+        }
+        let within = |tensor: &crate::api::tensor::TensorInner, offset: u64| {
+            offset.checked_add(run.bytes).is_some_and(|end| end <= tensor.byte_len())
+        };
+        if !within(run.source, run.source_offset) || !within(run.destination, run.destination_offset) {
+            return Err(refused("a fill copy range lies outside its tensor".into()));
+        }
+    }
+    for run in runs {
+        run.source.wait_adopted().map_err(CallError::Execution)?;
+        run.destination.wait_adopted().map_err(CallError::Execution)?;
+    }
+    let access = merge_access(runs.iter().flat_map(|run| {
+        [
+            (run.source.allocation().clone(), false),
+            (run.destination.allocation().clone(), true),
+        ]
+    }));
+    let mut issued = IssuedWork(None);
+    let permits = access
+        .iter()
+        .map(|(allocation, write)| allocation.acquire_for_device(*write))
+        .collect::<Vec<_>>();
+    let _order = device
+        .native
+        .order
+        .lock()
+        .expect("native submission order lock is never poisoned");
+    let queue = NativeQueue::on_fill_copies(device);
+    let mut after: Vec<Arc<dyn DeviceCompletion>> = Vec::new();
+    for (allocation, write) in &access {
+        for fence in allocation.queue_order(queue, *write).map_err(CallError::Execution)? {
+            if !after.iter().any(|known| Arc::ptr_eq(known, &fence)) {
+                after.push(fence);
+            }
+        }
+    }
+    device.ran_work();
+    let encoded = encode_runs(device, &after, runs);
+    let mut lease = graph_replays::BindingLease::new();
+    for (allocation, _) in &access {
+        lease.push(allocation.clone());
+    }
+    let (route, lease) = resolve_encoded_lease(encoded, lease)?;
+    let route = issued.0.insert(route);
+    let completion: Arc<dyn DeviceCompletion> = route.clone();
+    for (allocation, write) in &access {
+        allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+    }
+    drop(permits);
+    Ok(graph::NativeGraphCompletion::from_submission(NativeSubmission {
+        route: issued.take(),
+        gates: Vec::new(),
+        barriers: Vec::new(),
+        _lease: lease,
+    }))
+}
+
+fn resolve_encoded_lease(
+    encoded: Result<Committed, EncodeFailure>,
+    lease: graph_replays::BindingLease,
+) -> Result<(Arc<RouteSubmission>, graph_replays::BindingLease), CallError> {
+    match encoded.map(RouteSubmission::Committed).or_else(EncodeFailure::completion) {
+        Ok(route) => Ok((Arc::new(route), lease)),
+        Err(err) => {
+            if matches!(err, CallError::Unfenced { .. }) {
+                lease.quarantine();
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Mirror `bytes` bytes from pinned host upload storage `host` into its paired
+/// device VRAM allocation `device_alloc` on `NativeQueue::Compute`, so shared
+/// launch-control tensors returned by [`graph::NativeGraphFamilySlot::upload`]
+/// are read from L1/L2-cached VRAM by every subsequent compute submission in
+/// stream order with zero host synchronization.
+pub(super) fn submit_upload_mirror(
+    device: &Arc<DeviceInner>,
+    host: &Arc<Allocation>,
+    device_alloc: &Arc<Allocation>,
+    bytes: u64,
+) -> Result<(), ExecutionError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let OpenedKind::Cuda(opened) = &device.kind else {
+        unreachable!("submit_upload_mirror is only called when device.mirrors_upload_to_device() is true");
+    };
+    let access = merge_access([(host.clone(), false), (device_alloc.clone(), true)]);
+    let permits = access
+        .iter()
+        .map(|(allocation, write)| allocation.acquire_for_device(*write))
+        .collect::<Vec<_>>();
+    let _order = device
+        .native
+        .order
+        .lock()
+        .expect("native submission order lock is never poisoned");
+    let queue = NativeQueue::Compute;
+    let mut after: Vec<Arc<dyn DeviceCompletion>> = Vec::new();
+    for (allocation, write) in &access {
+        for fence in allocation.queue_order(queue, *write)? {
+            if !after.iter().any(|known| Arc::ptr_eq(known, &fence)) {
+                after.push(fence);
+            }
+        }
+    }
+    device.ran_work();
+    let encoded = cuda::encode_upload_mirror(opened.service(), &after, host, device_alloc, bytes);
+    let route = Arc::new(match encoded {
+        Ok(committed) => RouteSubmission::Committed(committed),
+        Err(failure) => {
+            if let Some(committed) = failure.committed {
+                let completion: Arc<dyn DeviceCompletion> = Arc::new(RouteSubmission::Committed(committed));
+                for (allocation, write) in &access {
+                    allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+                }
+            }
+            return Err(match failure.error {
+                CallError::Execution(error) => error,
+                CallError::Unfenced { issue, fence } => {
+                    let mut lease = graph_replays::BindingLease::new();
+                    for (allocation, _) in &access {
+                        lease.push(allocation.clone());
+                    }
+                    lease.quarantine();
+                    let issue = match *issue {
+                        CallError::Execution(exec) => exec,
+                        other => ExecutionError::SubmissionFailed(other.to_string()),
+                    };
+                    ExecutionError::IssueAndCompletionFailed {
+                        issue: Box::new(issue),
+                        completion: Box::new(fence),
+                    }
+                }
+                other => ExecutionError::SubmissionFailed(other.to_string()),
+            });
+        }
+    });
+    let completion: Arc<dyn DeviceCompletion> = route;
+    for (allocation, write) in &access {
+        allocation.record_device_use(crate::driver::DeviceQueue::Native(queue), completion.clone(), *write);
+    }
+    drop(permits);
+    Ok(())
 }
 
 /// Each resident launch's barrier of `list` (`NativeLaunch::resident`), once:
@@ -3504,6 +4870,7 @@ fn launch_labels(list: &impl DispatchList, repetitions: usize) -> Vec<trace::Tra
 /// timed unit; `observed` says whether its device time is read; `retained`
 /// keeps the formed functions alive with the submission.
 struct Encoding<'a, L> {
+    device_id: u64,
     list: &'a L,
     repetitions: usize,
     timed: Option<(&'a trace::TraceSink, usize)>,
@@ -3511,16 +4878,23 @@ struct Encoding<'a, L> {
     retained: &'a Arc<dyn std::any::Any + Send + Sync>,
     queue: NativeQueue,
     after: &'a [Arc<dyn DeviceCompletion>],
+    after_transfers: &'a [transfer::TransferSync],
+    leading_copies: &'a [LeadingCopy],
+    #[cfg(target_os = "macos")]
+    signal_metal: Option<(&'a seismic_metal::SharedEvent, u64)>,
 }
 
 /// Encode and commit `work`.
 fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Result<Committed, EncodeFailure> {
-    let Encoding { list, repetitions, timed, observed, retained, queue, after } = *work;
+    #[cfg(target_os = "macos")]
+    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers, leading_copies: _, signal_metal } = *work;
+    #[cfg(not(target_os = "macos"))]
+    let Encoding { device_id: _, list, repetitions, timed, observed, retained: _, queue, after: _, after_transfers: _, leading_copies: _ } = *work;
     #[cfg(target_os = "macos")]
     let mut buffers = Vec::new();
     assert!(
-        matches!(first.route, NativeRoute::Cuda { .. }) || (queue == NativeQueue::Compute && after.is_empty()),
-        "only a backend with a fill queue beside compute runs native work on another queue"
+        matches!(first.route, NativeRoute::Cuda { .. }) || queue == NativeQueue::Compute,
+        "only CUDA runs native compute work on the fill queue"
     );
     match &first.route {
         NativeRoute::Cpu(route) => {
@@ -3540,6 +4914,14 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
             }
             .map_err(CallError::Execution)
             .map_err(EncodeFailure::uncommitted)?;
+            for sync in after_transfers {
+                if let Some((event, value)) = sync.metal_wait() {
+                    batch
+                        .wait_event(event, value)
+                        .map_err(CallError::Execution)
+                        .map_err(EncodeFailure::uncommitted)?;
+                }
+            }
             let mut typed = Vec::new();
             let timelines = |batch: &mut seismic_metal::DirectBatch, boundary: usize| {
                 for operation in list.timelines(boundary) {
@@ -3580,7 +4962,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                 }
                 typed.clear();
                 typed.extend(buffers.iter().map(|(allocation, offset)| {
-                    (crate::backends::metal_binding(allocation), *offset)
+                    (typed_buffer::<Metal, Executor>(allocation), *offset)
                 }));
                 // A grid's binding is its three words: a `&tensor[3] i32`
                 // binds with canonical strides and never as a slab
@@ -3641,18 +5023,20 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                     match list.runs() {
                         Some(runs) => {
                             // A schedule holds no parameter: its shape is
-                            // its plans, its repetitions and how their
-                            // reaches meet, and it binds nothing.
-                            let mut key = runs.iter().map(|run| run.plan).collect::<Vec<_>>();
-                            key.push(repetitions as u64);
-                            key.extend(hazard::relative_placement(list, 0..list.count()));
-                            let shaped = graph_replays::Shaped { key, bound: Vec::new() };
+                            // its plans, its repetitions and a fixed-size
+                            // digest of how their reaches meet.
+                            let key = {
+                                let mut scratch = first
+                                    .public_device
+                                    .native
+                                    .metal_placement
+                                    .lock()
+                                    .expect("metal placement scratch is never poisoned");
+                                hazard::schedule_key(&mut scratch, &runs, repetitions, list)
+                            };
                             let schedules = &first.public_device.native.metal_schedules;
-                            // Deriving a schedule is host work alone: it
-                            // waits for nothing.
-                            let budget = first.public_device.native.graph_budget();
-                            let taken = schedules.record(std::slice::from_ref(&shaped), budget, retained, || Ok(()), |_| Ok(derive()))?;
-                            schedules.replay(&shaped, taken[0], |_, _| unreachable!("a schedule binds no parameter"), |schedule| scheduled(schedule))?
+                            let budget = metal_schedule_budget(first.public_device.native.graph_budget());
+                            schedules.with_unbound(&key, budget, derive, |schedule| scheduled(schedule))?
                         }
                         None => scheduled(&derive())?,
                     }
@@ -3660,7 +5044,12 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
                 Ok::<(), CallError>(())
             };
             match encode_all(&mut batch) {
-                Ok(()) => Ok(Committed::Metal(batch.commit())),
+                Ok(()) => {
+                    if let Some((event, value)) = signal_metal {
+                        batch.signal_event(event, value);
+                    }
+                    Ok(Committed::Metal(batch.commit()))
+                }
                 Err(error) => Err(EncodeFailure {
                     error,
                     committed: batch.abandon().map(Committed::Metal),
@@ -3671,6 +5060,7 @@ fn encode(first: &NativePrepared, work: &Encoding<'_, impl DispatchList>) -> Res
             opened.service(),
             &first.public_device.native.cuda_replays,
             first.public_device.native.graph_budget(),
+            &first.public_device.native,
             work,
         ),
         #[cfg(not(target_os = "macos"))]
@@ -3719,10 +5109,8 @@ fn validate_output(
     device: DeviceIdentity,
     representation: RepresentationId,
     extents: &[u64],
-    args: &EncodedArgs,
-    prior_outputs: &[Arc<TensorInner>],
 ) -> Result<(), CallError> {
-    if tensor.allocation().storage().read_only() {
+    if tensor.is_read_only() {
         return Err(CallError::Execution(ExecutionError::SubmissionFailed(
             "native result cannot write a mapped tensor".into(),
         )));
@@ -3756,17 +5144,6 @@ fn validate_output(
             result,
         }));
     }
-    let overlaps = |other: &Arc<TensorInner>| {
-        let other = other.descriptor();
-        descriptor.allocation == other.allocation
-            && descriptor.byte_offset < other.byte_offset.saturating_add(other.byte_len)
-            && other.byte_offset < descriptor.byte_offset.saturating_add(descriptor.byte_len)
-    };
-    if args.tensors().flatten().any(|other| overlaps(other))
-        || prior_outputs.iter().any(|other| overlaps(other))
-    {
-        return Err(CallError::Output(OutputError::IllegalAliasing { result }));
-    }
     Ok(())
 }
 
@@ -3797,7 +5174,7 @@ fn native_words(
     values: &InvocationValues,
 ) -> Result<Vec<u64>, CallError> {
     let runtime = abi::runtime_parameters(implementation);
-    let mut words = Vec::with_capacity(abi::word_count(schema) + runtime.len());
+    let mut words = Vec::with_capacity(abi::native_word_count(schema, implementation));
     for dimension in schema.dimensions() {
         match values.get(dimension.symbol) {
             Some(SymbolValue::Nat(value)) => words.push(word(SymbolValue::Nat(value))?),
@@ -3834,6 +5211,9 @@ fn native_words(
         words.extend_from_slice(&spec.extents);
         words.extend_from_slice(&spec.strides);
     }
+    // A call emits no operand until a sealed graph pairs it
+    // (`abi::emitted_words`).
+    words.extend(std::iter::repeat_n(0, abi::emitted_words(implementation)));
     for address in runtime {
         words.push(address.value(specialization));
     }
@@ -3953,9 +5333,17 @@ mod tests {
         let NativeRoute::Metal { opened, launches } = &prepared.route else {
             unreachable!("a Metal device's route");
         };
-        let cores = opened.device_description().facts().properties().units.get();
-        let per_core = launches.pipeline(0).max_threads_per_threadgroup() / 256;
-        let resident = (cores * per_core / 2).max(1);
+        let cores = opened.device_description().device_info().properties().units.get();
+        let pipeline = launches.pipeline(0);
+        let available = opened.device_description().limits().max_workgroup_bytes;
+        let resident = metal_resident_groups(
+            u64::MAX,
+            cores,
+            pipeline.max_threads_per_threadgroup(),
+            256,
+            available,
+            pipeline.static_threadgroup_bytes(),
+        );
         for (work, expected) in [(1, 1), (resident, resident), (resident + 1, resident), (1 << 20, resident)] {
             let geometry = prepared
                 .launches_at(&|name| (name == "N").then_some(work))
@@ -3999,7 +5387,7 @@ mod tests {
         )
         .expect("fill prepares");
         // A view of three words past a leading word, so the offset counts.
-        let allocation = device.allocate_mapped_zeroed(seismic_topology::Contract::Words, 16, 16).expect("shared words");
+        let allocation = crate::memory::Charges::tally(&device).allocate_mapped_zeroed(seismic_topology::Contract::Words, 16, 16).expect("shared words");
         let base = allocation.storage().host_address().expect("host-addressed words");
         let store = |word: usize, value: u32| unsafe {
             std::sync::atomic::AtomicU32::from_ptr(base.as_ptr().add(4 + 4 * word).cast())
@@ -4042,6 +5430,9 @@ pub(crate) struct PlanRun {
     /// Whether its graph holds the timeline nodes inside it, as nodes of
     /// its own (`NativeGraphPlan::holds_timelines`).
     pub(crate) holds_timelines: bool,
+    /// Whether its layout's CUDA graph holds a leading host-to-device upload
+    /// mirror memcpy node (`NativeGraphPlan::mirrors_upload`).
+    pub(crate) mirrors_upload: bool,
     /// Its layout's graph ([`LayoutGraph`]): its words, a word per call of
     /// the run, and the plans it is recorded from.
     pub(crate) graph: Arc<LayoutGraph>,
@@ -4131,9 +5522,22 @@ pub(super) struct ReplayKeys<'a> {
 
 impl ReplayKeys<'_> {
     /// The graph of the segment of `calls`, which lies in one run, with the
-    /// backend's words `form` and the storage it binds, `bound`.
-    pub(super) fn shaped(&self, calls: &Range<usize>, form: impl IntoIterator<Item = u64>, bound: Vec<u64>) -> graph_replays::Shaped {
-        graph_replays::Shaped { key: self.key(calls, form), bound }
+    /// backend's words `form`, the launch parameters `launch_bound`, and any
+    /// timeline-word parameters `word_bound`.
+    pub(super) fn shaped(
+        &self,
+        calls: &Range<usize>,
+        form: impl IntoIterator<Item = u64>,
+        launch_bound: Vec<u64>,
+        word_bound: Vec<u64>,
+        deps: Vec<graph_replays::WeakDep>,
+    ) -> graph_replays::Shaped {
+        graph_replays::Shaped {
+            key: self.key(calls, form),
+            launch_bound,
+            word_bound,
+            deps,
+        }
     }
 
     /// The plan of the run `calls` lie in.
@@ -4264,11 +5668,11 @@ mod issue_lifecycle_tests {
     fn unwinding_after_issue_retires_the_work_and_releases_submission_locks() {
         let kernel = cpu_noop();
         let device = kernel.public_device.clone();
-        let tensor = Arc::new(TensorInner::zeros(&device, seismic_lang::registry::dense(
+        let tensor = Arc::new(TensorInner::zeros(&crate::memory::Charges::tally(&device), seismic_lang::registry::dense(
             seismic_lang::types::DType::F32), &[1]).unwrap());
         let mut args = EncodedArgs::new();
         args.push_tensor(tensor.clone());
-        let call = kernel.prepare_call(&mut ScratchArena::default(), args, None, Parking::Unanswered).unwrap();
+        let call = kernel.prepare_call(&mut ScratchArena::new(crate::memory::Charges::tally(&device)), args, None, Parking::Unanswered).unwrap();
         let calls = [call];
         FAIL_AFTER_PUBLICATION.set(true);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4279,6 +5683,127 @@ mod issue_lifecycle_tests {
         assert!(!matches!(device.native.order.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
             "the order lock is released");
         assert!(tensor.allocation().try_acquire(true).is_some(), "the device permit is released");
+    }
+
+    #[test]
+    fn prepared_packed_projection_marks_only_compute_launch_smt_eligible() {
+        static KERNELS: CpuNativeKernels = CpuNativeKernels {
+            digest: "smt-projection-route",
+            elements: &[],
+            launches: &[
+                CpuLaunchVariants {
+                    kernel: "form",
+                    variants: &crate::native::cpu::UNRUN_VARIANTS,
+                },
+                CpuLaunchVariants {
+                    kernel: "proj_rows",
+                    variants: &crate::native::cpu::UNRUN_VARIANTS,
+                },
+            ],
+        };
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "proj.seismic".into(),
+            text: "\
+fn proj[M, N, K](x: &tensor[M, K] f32, w: &tensor[N, K] W) -> tensor[M, N] f32:
+    let mut out = tensor[M, N] f32
+    parallel for m in 0..M:
+        parallel for n in 0..N:
+            let mut sum = 0.0
+            for k in 0..K:
+                sum = sum + x[m, k] * f32(w[n, k])
+            out[m, n] = sum
+    return out
+
+projection quantized for cpu:
+    let FORM_ROWS = M for tiled
+    params (ROWS in [8, 4, 2, 1] default 8, arithmetic form INT8 in [0, 1] default 0 for tiled)
+    scratch quantized bytes (M * ceil_div(K, Q8_VALUES) * Q8_BYTES) operand formed (INT8 == 1) for tiled
+    scratch rows bytes (M * K * 4) operand rows for tiled
+    launch form for tiled:
+        threadgroups (FORM_ROWS, 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+
+native proj for cpu from \"proj.rs\":
+    project quantized tiled (W) over (M, K) operand (x)
+    launch proj_rows:
+        threadgroups (ceil_div(N, ROWS), 1, 1)
+        threads_per_threadgroup (1, 1, 1)
+"
+            .into(),
+        }]))
+        .expect("proj source checks");
+        let entry = module.entry_named("proj").expect("proj entry");
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let q4k = seismic_lang::registry::representation("q4k@rows8").expect("q4k@rows8 representation");
+        let prepared = NativePrepared::prepare(
+            &device,
+            &module,
+            entry,
+            ElementBindings::new().bind("W", q4k),
+            NativeSpecialization::new().with_param("ROWS", 8).with_param("INT8", 1),
+            Some(&KERNELS),
+        )
+        .expect("packed projection prepares");
+        let NativeRoute::Cpu(route) = &prepared.route else {
+            unreachable!("CPU device prepares a CPU route");
+        };
+        assert_eq!(route.smt_single_row_dim, vec![None, Some(0)]);
+        // Staging/form launch stays on physical cores even at M == 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[0], route.smt_single_row_dim[0], &[1, 2560, 2560], 64),
+            8
+        );
+        // Compute launch scales to sibling count at logical M == 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[1], route.smt_single_row_dim[1], &[1, 2560, 2560], 64),
+            16
+        );
+        // Compute launch stays on physical cores at M > 1.
+        assert_eq!(
+            cpu::smt_step_workers(8, 16, route.workers[1], route.smt_single_row_dim[1], &[2, 2560, 2560], 64),
+            8
+        );
+
+        // Unpacked weight binding (f32) is never SMT-eligible.
+        let f32_rep = seismic_lang::registry::representation("f32").expect("f32 representation");
+        let unpacked = NativePrepared::prepare(
+            &device,
+            &module,
+            entry,
+            ElementBindings::new().bind("W", f32_rep),
+            NativeSpecialization::new().with_param("ROWS", 8).with_param("INT8", 0),
+            Some(&KERNELS),
+        )
+        .expect("unpacked projection prepares");
+        let NativeRoute::Cpu(unpacked_route) = &unpacked.route else {
+            unreachable!("CPU device prepares a CPU route");
+        };
+        assert_eq!(unpacked_route.smt_single_row_dim, vec![None, None]);
+
+        let x = Arc::new(
+            TensorInner::zeros(&crate::memory::Charges::tally(&device), f32_rep, &[1, 16]).unwrap(),
+        );
+        let w = Arc::new(
+            TensorInner::zeros(&crate::memory::Charges::tally(&device), f32_rep, &[16, 16]).unwrap(),
+        );
+        let mut args = EncodedArgs::new();
+        args.push_tensor(x);
+        args.push_tensor(w);
+        let call = unpacked
+            .prepare_call(
+                &mut ScratchArena::new(crate::memory::Charges::tally(&device)),
+                args,
+                None,
+                Parking::Unanswered,
+            )
+            .unwrap();
+        let calls = [call];
+        StandaloneCalls { kernel: &unpacked, calls: &calls }
+            .submit(1, false)
+            .unwrap();
     }
 
     #[test]
@@ -4308,6 +5833,51 @@ mod issue_lifecycle_tests {
 mod admission_tests {
     use super::*;
     use seismic_lang::checked::{check_source_with, SourceFile, SourceSet};
+
+    /// A launch no call at the specialization activates is not formed, so
+    /// its pipeline geometry is never evaluated: a guarded launch's extent
+    /// need hold only under its guard (here `P` threads, zero where
+    /// `RO == 0`, as `attention_prefill_rotate` declares), and the launches
+    /// that are formed take theirs.
+    #[test]
+    fn an_inactive_launch_has_no_pipeline_geometry() {
+        let module = check_source_with(
+            SourceSet::new(vec![SourceFile {
+                path: "rotate.seismic".into(),
+                text: "fn rotate[N, P, RO](x: &mut tensor[N] f32, pairs: &tensor[P] f32, form: &tensor[RO] i32):\n    \
+                       for i in 0..N:\n        x[i] = 0.0\n\n\
+                       native rotate for vulkan from \"rotate.comp\":\n    static (P, RO)\n    \
+                       where RO <= 1 and (RO == 0 or P > 0)\n    launch body:\n        \
+                       threadgroups (N, 1, 1)\n        threads_per_threadgroup (64, 1, 1)\n    \
+                       launch rotate when RO == 1:\n        threadgroups (N, 1, 1)\n        \
+                       threads_per_threadgroup (ceil_div(P, 32) * 32, 1, 1)\n"
+                    .into(),
+            }]),
+            &mut |_entry: &str, _native: &NativeImplementation| {
+                Ok::<_, std::convert::Infallible>(Some("void body() {}\nvoid rotate() {}\n".into()))
+            },
+        )
+        .expect("rotate source checks");
+        let entry = module.entry_named("rotate").expect("rotate entry");
+        let implementation = module
+            .native_implementation(entry, BackendName::Vulkan)
+            .expect("Vulkan implementation")
+            .at_device(&seismic_lang::device::BackendFloor(BackendName::Vulkan));
+        let geometry = |pairs, rotates| {
+            let specialization = NativeSpecialization::new()
+                .with_static("P", pairs)
+                .with_static("RO", rotates);
+            let formed = formed_launches(&implementation, &specialization);
+            pipeline_geometry("rotate", &implementation, &specialization, &formed)
+                .expect("every formed launch has threads")
+        };
+        let body = Some(PipelineGeometry { threads: [64, 1, 1], shared_bytes: 0 });
+        assert_eq!(geometry(0, 0), vec![body, None]);
+        assert_eq!(
+            geometry(4, 1),
+            vec![body, Some(PipelineGeometry { threads: [32, 1, 1], shared_bytes: 0 })]
+        );
+    }
 
     /// A request's admission is decided without a device, by preparation's own
     /// checks: admitted where the declaration takes it, refused with
@@ -4363,5 +5933,226 @@ mod admission_tests {
                 "`parts`: its `cuda` declaration reads `device.subgroup_width`, which only a device binds".into()
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_grid_tests {
+    use super::metal_resident_groups;
+
+    #[test]
+    fn metal_resident_groups_caps_at_one_threadgroup_per_core() {
+        // M1 8-core AGX G13G with `resident_reverse` (64 threads, 16 B shared):
+        // previously 8 * (1024 / 64) / 2 = 64 groups (8/core), which exceeded
+        // per-core co-residency and failed the grid barrier 3/3 times at N=64.
+        assert_eq!(metal_resident_groups(64, 8, 1024, 64, 32_768, 16), 8);
+        assert_eq!(metal_resident_groups(1 << 20, 8, 1024, 64, 32_768, 16), 8);
+        // Work smaller than `cores` stays bounded by `work`.
+        assert_eq!(metal_resident_groups(1, 8, 1024, 64, 32_768, 16), 1);
+        assert_eq!(metal_resident_groups(4, 8, 1024, 64, 32_768, 16), 4);
+        // Tiny threadgroups never explode per-core group counts.
+        assert_eq!(metal_resident_groups(1 << 20, 8, 1024, 1, 32_768, 16), 8);
+        assert_eq!(metal_resident_groups(1 << 20, 20, 1024, 64, 32_768, 16), 20);
+        // Heavy threadgroups exceeding half of a core's thread or threadgroup-memory
+        // limit keep the 50% core margin (`cores / 2`).
+        assert_eq!(metal_resident_groups(1 << 20, 8, 1024, 1024, 32_768, 16), 4);
+        assert_eq!(metal_resident_groups(1 << 20, 8, 1024, 64, 32_768, 24_576), 4);
+        // Unstated core count (1 core) always yields at least 1 group.
+        assert_eq!(metal_resident_groups(1 << 20, 1, 1024, 1024, 32_768, 32_768), 1);
+    }
+}
+
+#[cfg(test)]
+mod graph_segments_tests {
+    use super::timeline::TimelineNode;
+    use super::{graph_segments, Dispatch, DispatchList, LayoutGraph, PlanRun};
+    use crate::driver::Allocation;
+    use std::sync::Arc;
+
+    struct StubList {
+        count: usize,
+    }
+
+    impl DispatchList for StubList {
+        fn count(&self) -> usize {
+            self.count
+        }
+        fn dispatch<'s>(&'s self, _index: usize, _buffers: &mut Vec<(&'s Allocation, u64)>) -> Dispatch<'s> {
+            unreachable!("graph_segments never dispatches")
+        }
+        fn reaches(&self, _index: usize, _reaches: &mut Vec<super::hazard::Reach>) {}
+        fn runs(&self) -> Option<Vec<PlanRun>> {
+            None
+        }
+        fn encodes(&self, _index: usize, _ordinal: usize) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn direct_fallback_splits_internal_timelines() {
+        let list = StubList { count: 4 };
+        let graph = Arc::new(LayoutGraph { form: Arc::from([]), plans: Vec::new() });
+
+        // A graphed CUDA run holding an internal Signal at boundary 2 stays unsplit
+        // because the CUDA graph itself owns the word-write node.
+        let graphed_run = PlanRun {
+            plan: 1,
+            layout: 1,
+            calls: 0..4,
+            timelines: vec![(2, TimelineNode::Signal)],
+            marks: vec![1],
+            launched: false,
+            holds_timelines: true,
+            mirrors_upload: false,
+            graph: graph.clone(),
+        };
+        assert_eq!(graph_segments(&list, Some(&[graphed_run])), vec![(0..4, 4)]);
+
+        // When a run falls back to direct stream-ordered launch (e.g. due to
+        // cross-port external aliasing), `launched: true` MUST pair with
+        // `holds_timelines: false` and `marks: []` so `graph_segments` splits
+        // at internal timeline boundaries and `cuda::issue` emits every signal/wait.
+        let direct_run = PlanRun {
+            plan: 1,
+            layout: 1,
+            calls: 0..4,
+            timelines: vec![(2, TimelineNode::Signal)],
+            marks: Vec::new(),
+            launched: true,
+            holds_timelines: false,
+            mirrors_upload: false,
+            graph,
+        };
+        assert_eq!(graph_segments(&list, Some(&[direct_run])), vec![(0..2, 2), (2..4, 4)]);
+    }
+
+    #[test]
+    fn cuda_fill_commit_issue_and_completion_failure_quarantines_source_and_destination_on_owner_drop() {
+        use super::*;
+        use seismic_lang::registry::BackendName;
+        let device = crate::devices::Devices::discover(&[])
+            .unwrap()
+            .open_backend(BackendName::Cpu)
+            .unwrap();
+        let make_tensor = |fill: u8| {
+            let repr = seismic_lang::registry::dense(seismic_lang::types::DType::I32);
+            crate::api::tensor::TensorInner::from_host(
+                &crate::memory::Charges::tally(&device),
+                repr,
+                &[4],
+                &[fill; 16],
+            )
+            .unwrap()
+        };
+
+        // Case 1: proven pre-issue `ExecutionError::SubmissionFailed` through `cuda::commit_batch_error`
+        // remains `CallError::Execution` (retryable) and drops source/destination cleanly on owner drop.
+        let src_ok = make_tensor(1);
+        let dst_ok = make_tensor(2);
+        let weak_src_ok = Arc::downgrade(src_ok.allocation());
+        let weak_dst_ok = Arc::downgrade(dst_ok.allocation());
+        let run_ok = FillCopyRun {
+            source: &src_ok,
+            source_offset: 0,
+            destination: &dst_ok,
+            destination_offset: 0,
+            bytes: 16,
+        };
+        let Err(err_ok) = submit_fill_copies_with(&device, &[run_ok], |_, _, _| {
+            Err(EncodeFailure::uncommitted(cuda::commit_batch_error(
+                ExecutionError::SubmissionFailed("synthetic proven pre-issue failure".into()),
+            )))
+        }) else {
+            panic!("proven pre-issue failure must return Err");
+        };
+        assert!(matches!(err_ok, CallError::Execution(ExecutionError::SubmissionFailed(_))));
+        drop(src_ok);
+        drop(dst_ok);
+        assert!(weak_src_ok.upgrade().is_none(), "proven pre-issue error must release source");
+        assert!(weak_dst_ok.upgrade().is_none(), "proven pre-issue error must release destination");
+
+        // Case 2: commit-time `ExecutionError::IssueAndCompletionFailed` through `cuda::commit_batch_error`
+        // surfaces as `CallError::Unfenced` and quarantines BOTH source and destination backings across
+        // owner drop via `submit_fill_copies_with`'s `BindingLease`.
+        let src_unfenced = make_tensor(3);
+        let dst_unfenced = make_tensor(4);
+        let weak_src_unfenced = Arc::downgrade(src_unfenced.allocation());
+        let weak_dst_unfenced = Arc::downgrade(dst_unfenced.allocation());
+        let run_unfenced = FillCopyRun {
+            source: &src_unfenced,
+            source_offset: 0,
+            destination: &dst_unfenced,
+            destination_offset: 0,
+            bytes: 16,
+        };
+        let Err(err_unfenced) = submit_fill_copies_with(&device, &[run_unfenced], |_, _, _| {
+            Err(EncodeFailure::uncommitted(cuda::commit_batch_error(
+                ExecutionError::IssueAndCompletionFailed {
+                    issue: Box::new(ExecutionError::SubmissionFailed(
+                        "synthetic end-event record failure".into(),
+                    )),
+                    completion: Box::new(ExecutionError::SynchronizationFailed(
+                        "synthetic stream synchronize failure".into(),
+                    )),
+                },
+            )))
+        }) else {
+            panic!("commit-time IssueAndCompletionFailed must return Err");
+        };
+        assert!(matches!(err_unfenced, CallError::Unfenced { .. }));
+        drop(src_unfenced);
+        drop(dst_unfenced);
+        assert!(
+            weak_src_unfenced.upgrade().is_some(),
+            "unfenced IssueAndCompletionFailed must quarantine source allocation across owner drop"
+        );
+        assert!(
+            weak_dst_unfenced.upgrade().is_some(),
+            "unfenced IssueAndCompletionFailed must quarantine destination allocation across owner drop"
+        );
+    }
+
+    #[test]
+    fn whole_step_graph_hold_debits_exclusively_across_live_reservations() {
+        use super::{GraphCensus, GraphHold};
+        let device = crate::devices::Devices::discover(&[])
+            .expect("discover devices")
+            .open_backend(seismic_lang::registry::BackendName::Cpu)
+            .expect("open CPU device");
+        let hold = Arc::new(
+            GraphHold::whole_step(&device, 64, 1).expect("reserve 1 whole-step graph"),
+        );
+        let full = hold.census();
+        assert_eq!(hold.debited_census(), GraphCensus::default());
+
+        // First live compile debits the full census of `hold`.
+        let first = hold
+            .try_reserve_whole_step(full)
+            .expect("first live compile reserves full hold census");
+        assert_eq!(hold.debited_census(), full);
+
+        // Second concurrent compile against the SAME hold MUST be refused while
+        // the first reservation is live (cannot over-borrow the full census).
+        assert!(
+            hold.try_reserve_whole_step(full).is_none(),
+            "second live compile must not over-borrow an already-debited GraphHold"
+        );
+        let one_launch = GraphCensus::graph(GraphCensus::launch(0)).unwrap();
+        assert!(
+            hold.try_reserve_whole_step(one_launch).is_none(),
+            "even a 1-launch graph must be refused when hold census is fully debited"
+        );
+
+        // Dropping the first reservation credits the hold back so a subsequent
+        // compile succeeds.
+        drop(first);
+        assert_eq!(hold.debited_census(), GraphCensus::default());
+        let second = hold
+            .try_reserve_whole_step(full)
+            .expect("compile succeeds once prior reservation is dropped");
+        assert_eq!(hold.debited_census(), full);
+        drop(second);
+        assert_eq!(hold.debited_census(), GraphCensus::default());
     }
 }

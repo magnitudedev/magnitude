@@ -14,7 +14,7 @@ use magnitude_artifacts::{
     Package, PackageIdentity,
     gguf::{Directory, Value},
 };
-use magnitude_family_common::Tensors;
+use magnitude_family_common::{Metadata, Tensors};
 use magnitude_family_contracts::{
     ActivationDType, Block, Decoder, EmbeddingScale, EntryForm, ExitForm, ExitNorm, FamilyId,
     GateFunction, Head, HeadBlock, HeadChain, HeadComponent, HeadHistory, HeadInput, HeadReadout,
@@ -22,8 +22,7 @@ use magnitude_family_contracts::{
     VocabularyProjection, WeightDescriptor,
 };
 use magnitude_family_qwen::{
-    DENSE_KEYS, GEOMETRY_KEYS, Geometry, MIXER_KEYS, Metadata, MixerKind, ROUTED_KEYS, Weight,
-    mixer_kinds, prediction_blocks, product, stores_prediction_blocks,
+    Geometry, MixerKind, mixer_kinds, prediction_blocks, product, stores_prediction_blocks,
 };
 
 pub use magnitude_family_qwen::Error;
@@ -54,15 +53,6 @@ pub const FAMILY_IDS: &[&str] = &["qwen35", "qwen35moe"];
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid(message)
 }
-
-/// The keys this family interprets beside the shared geometry and mixer
-/// keys.
-const QWEN35_KEYS: &[&str] = &[
-    "block_count",
-    "context_length",
-    "nextn_predict_layers",
-    "rope.section_order",
-];
 
 /// The rotary section order the catalog's MiniCPM-V conversions declare:
 /// the only declared order qualified on this family's rotary. Any other
@@ -97,23 +87,33 @@ pub fn inspect_package(package: &Package) -> Result<ModelDefinition, Error> {
 /// every target layer and every MTP block has them.
 fn block(
     geometry: &Geometry,
-    weight: &mut Weight,
+    tensors: &mut Tensors,
+    prefix: &str,
     kind: MixerKind,
     intermediate: u64,
 ) -> Result<Block, Error> {
     let mixer = match kind {
-        MixerKind::Attention => Operator::Attention(Box::new(geometry.attention(weight)?)),
-        MixerKind::Recurrent => {
-            Operator::GatedDelta(Box::new(geometry.gated_delta(weight, GateFunction::Silu)?))
+        MixerKind::Attention => {
+            let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+                Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+            };
+            Operator::Attention(Box::new(geometry.attention(&mut weight)?))
         }
+        MixerKind::Recurrent => Operator::GatedDelta(Box::new(
+            geometry.gated_delta(tensors, prefix, GateFunction::Silu)?,
+        )),
     };
-    let feed_forward = geometry.feed_forward(weight, intermediate)?;
+    let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+        Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+    };
+    let feed_forward = geometry.feed_forward(&mut weight, intermediate)?;
     let hidden = geometry.hidden;
     Ok(Block {
         sublayers: vec![
             Sublayer {
                 input: InputNorm::Rms(geometry.rms(weight("attn_norm.weight", &[hidden])?)),
                 op: mixer,
+                post_conv: None,
                 output: OutputForm::Residual,
             },
             Sublayer {
@@ -121,9 +121,11 @@ fn block(
                     geometry.rms(weight("post_attention_norm.weight", &[hidden])?),
                 ),
                 op: feed_forward,
+                post_conv: None,
                 output: OutputForm::Residual,
             },
         ],
+        transition: None,
     })
 }
 
@@ -136,48 +138,26 @@ pub fn inspect_components(
 ) -> Result<ModelDefinition, Error> {
     let architecture = recognize(directory)?;
     let family_id = architecture.family_id();
-    let width_keys = if architecture.is_routed() {
-        ROUTED_KEYS
-    } else {
-        DENSE_KEYS
-    };
-    let m = Metadata::new(
-        directory,
-        family_id,
-        &[QWEN35_KEYS, GEOMETRY_KEYS, MIXER_KEYS, width_keys].concat(),
-    )?;
-    if let Some(order) = m.optional("rope.section_order") {
-        if order.string() != Some(SECTION_ORDER) {
-            return Err(m.malformed("rope.section_order", "\"zyxt\""));
-        }
+    let m = Metadata::new(directory, family_id);
+    if m.optional_string("rope.section_order")?
+        .is_some_and(|order| order != SECTION_ORDER)
+    {
+        let key = m.key("rope.section_order");
+        return Err(Error::metadata(&key, format!("{key} must be \"zyxt\"")));
     }
-    let block_count = m.integer("block_count")?;
+    let block_count = m.bounded_block_count("block_count")?;
     let speculative = prediction_blocks(&m, block_count)?;
     let layer_count = block_count - speculative;
-    // Each real layer requires distinct stored weights. Reject impossible counts
-    // before allocating architecture vectors from untrusted metadata.
-    if layer_count > directory.tensors.len() as u64 {
-        return Err(invalid("Qwen layer count exceeds available weight roles"));
-    }
     let layers = mixer_kinds(&m, layer_count, speculative)?;
-    let embedding = directory
-        .tensor("token_embd.weight")
-        .ok_or_else(|| invalid("missing Qwen embedding"))?;
-    if embedding.shape.len() != 2 {
-        return Err(invalid("Qwen embedding must be a matrix"));
-    }
     let geometry = Geometry::read(&m, architecture.is_routed())?;
     let hidden = geometry.hidden;
-    let vocabulary = embedding.shape[0];
     let context_limit = m.integer("context_length")?;
-    let mut tensors = Tensors::new(directory);
-    let mut tensor = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
-        Ok(tensors.bind(name, shape)?)
-    };
-    let embedding = tensor(&embedding.name, &[vocabulary, hidden])?;
-    let output_norm = tensor("output_norm.weight", &[hidden])?;
-    let output = tensor(
-        if directory.tensor("output.weight").is_some() {
+    let mut tensors = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
+    let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
+    let output_norm = tensors.bind("output_norm.weight", &[hidden])?;
+    let output = tensors.bind(
+        if tensors.contains("output.weight") {
             "output.weight"
         } else {
             &embedding.name
@@ -189,12 +169,7 @@ pub fn inspect_components(
         .enumerate()
         .map(|(i, kind)| {
             let p = format!("blk.{i}.");
-            block(
-                &geometry,
-                &mut |name, shape| tensor(&format!("{p}{name}"), shape),
-                *kind,
-                geometry.intermediate,
-            )
+            block(&geometry, &mut tensors, &p, *kind, geometry.intermediate)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let head = if !stores_prediction_blocks(directory, layer_count, speculative) {
@@ -203,13 +178,16 @@ pub fn inspect_components(
         let mut head_blocks = Vec::with_capacity(speculative as usize);
         for offset in 0..speculative {
             let p = format!("blk.{}.", layer_count + offset);
-            let mut weight = |name: &str, shape: &[u64]| tensor(&format!("{p}{name}"), shape);
             let block = block(
                 &geometry,
-                &mut weight,
+                &mut tensors,
+                &p,
                 MixerKind::Attention,
                 geometry.intermediate,
             )?;
+            let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+                Ok(tensors.bind(&format!("{p}{name}"), shape)?)
+            };
             head_blocks.push(HeadBlock {
                 residual: magnitude_family_contracts::ResidualForm::Single,
                 input: HeadInput::Combine {
@@ -231,6 +209,7 @@ pub fn inspect_components(
             component: HeadComponent::Target,
         })
     };
+    m.finish()?;
     tensors.finish()?;
     let vision = projector
         .map(|projector| {
@@ -270,6 +249,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(geometry.rms(output_norm)),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head,

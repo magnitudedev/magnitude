@@ -323,6 +323,8 @@ struct Variant {
 
 struct Ctx {
     device: Device,
+    /// What its tensors and kernels allocate through: the device's tallies.
+    charges: seismic::Charges,
     backend: BackendName,
     gguf: Option<Gguf>,
     /// Resident real weights by (tensor name, rows).
@@ -334,7 +336,7 @@ impl Ctx {
         self.backend.resident_layout()
     }
     fn tensor(&self, element: Element, shape: &[u64], bytes: &[u8]) -> Tensor {
-        Tensor::from_host(&self.device, element, shape, bytes)
+        Tensor::from_host(&self.charges, element, shape, bytes)
             .unwrap_or_else(|e| panic!("upload {} {shape:?}: {e}", element.name()))
     }
     fn dense(&self, element: Element, shape: &[u64], values: &[f32]) -> Arg {
@@ -414,10 +416,7 @@ impl Ctx {
             return self.dense_weight(shape, seed, element);
         }
         let mut rng = Rng::keyed(seed);
-        let values = shape.iter().product::<u64>() as usize;
-        let external = (0..values / format.block_values())
-            .flat_map(|_| format.block(&mut rng, WEIGHT_SCALE))
-            .collect::<Vec<_>>();
+        let external = format.external(&mut rng, shape, WEIGHT_SCALE);
         self.packed(format, shape, &external)
     }
     fn norm(&self, name: &str, element: Element) -> Arg {
@@ -612,6 +611,8 @@ fn attention_project(ctx: &Ctx) -> Vec<Variant> {
                         Arg::Shared(gate.clone()),
                         Arg::Shared(k.clone()),
                         Arg::Shared(v.clone()),
+                        Arg::Shared(gate.clone()),
+                        Arg::Shared(gate.clone()),
                         f32s(1e-6),
                         i32s(0),
                     ],
@@ -625,8 +626,11 @@ fn attention_project(ctx: &Ctx) -> Vec<Variant> {
                     ("GW", element(qf)),
                     ("KW", element(kf)),
                     ("VW", element(vf)),
+                    ("IQW", element(qf)),
+                    ("IKW", element(qf)),
                     ("A", a),
                     ("Y", a),
+                    ("IY", a),
                 ],
                 statics: vec![
                     ("D", HIDDEN as u64),
@@ -634,6 +638,8 @@ fn attention_project(ctx: &Ctx) -> Vec<Variant> {
                     ("GR", 0),
                     ("K", (KV * HEAD) as u64),
                     ("V", (KV * HEAD) as u64),
+                    ("IQ", 0),
+                    ("IK", 0),
                 ],
                 every_configuration: every,
                 cases,
@@ -1315,6 +1321,7 @@ fn routed_route(ctx: &Ctx) -> Vec<Variant> {
         ("f16", f16(), f32e(), f16(), false),
     ]
     .into_iter()
+    .filter(|(_, a, ..)| ctx.device.backend() == BackendName::Cpu || *a != f32e())
     .map(|(label, a, nw, rw, every)| {
         let mut rng = Rng::keyed(13);
         let router = ctx.dense(
@@ -1367,7 +1374,7 @@ fn routed_route(ctx: &Ctx) -> Vec<Variant> {
             .collect();
         Variant {
             label: label.into(),
-            elements: vec![("NW", nw), ("RW", rw), ("A", a)],
+            elements: vec![("NW", nw), ("RW", rw), ("SRW", f32e()), ("A", a)],
             statics: vec![
                 ("H", ROUTED_HIDDEN as u64),
                 ("E", ROUTED_EXPERTS as u64),
@@ -1892,10 +1899,7 @@ fn repack_weight(ctx: &Ctx) -> Vec<Variant> {
             let cases = [[1u64, 48, 512], [1, 37, 768], [3, 16, 256], [1, 1, 2560]]
                 .into_iter()
                 .map(|shape| {
-                    let n = shape.iter().product::<u64>() as usize;
-                    let external = (0..n / format.block_values())
-                        .flat_map(|_| format.block(&mut rng, WEIGHT_SCALE))
-                        .collect::<Vec<_>>();
+                    let external = format.external(&mut rng, &shape, WEIGHT_SCALE);
                     Case {
                         label: format!("{shape:?}"),
                         args: vec![Arg::Shared(ctx.tensor(format.source(), &shape, &external))],
@@ -2069,6 +2073,7 @@ fn vision_norm(ctx: &Ctx) -> Vec<Variant> {
                             ctx.ints(&[0, (cells * g) as u64], &[]),
                             f32s(1e-6),
                             i32s(1),
+                            i32s(0),
                             i32s(0),
                         ],
                     })
@@ -2482,18 +2487,25 @@ fn configurations(
 ) -> Vec<Vec<(String, u64)>> {
     let params = &parameters(native);
     let total = params.iter().map(|p| p.values.len()).product::<usize>();
-    // Each parameter's declared default at the statics, in `parameters`' order.
-    let dimension = |name: &str| {
-        statics
-            .iter()
-            .find(|(static_name, _)| *static_name == name)
-            .map(|(_, value)| *value)
-    };
-    let default = native
-        .device_independent()
+    // The declaration's default at the statics, the one device-free
+    // default, each parameter's value in `parameters`' order.
+    let at = statics
+        .iter()
+        .fold(NativeSpecialization::new(), |at, (name, value)| at.with_static(*name, *value));
+    let defaults = native
+        .default_specialization_without_device(&at)
         .expect("a golden declaration's defaults read no device property")
-        .parameter_defaults(&dimension)
-        .expect("a declared default has a listed value at the case's statics");
+        .expect("the case's statics admit a default");
+    let defaults = &defaults;
+    let valued = |value: Option<u64>| value.expect("a default values every parameter");
+    let default = native
+        .params
+        .iter()
+        .map(|p| valued(defaults.param(&p.name)))
+        .chain(native.launches.iter().enumerate().flat_map(|(launch, declared)| {
+            declared.params.iter().map(move |p| valued(defaults.launch_param(launch, &p.name)))
+        }))
+        .collect::<Vec<u64>>();
     let mut chosen: Vec<Vec<u64>> = Vec::new();
     let push = |config: Vec<u64>, chosen: &mut Vec<Vec<u64>>| {
         if !chosen.contains(&config) {
@@ -2560,7 +2572,10 @@ fn configurations(
                 .collect::<Vec<_>>()
         })
         .filter(
-            |config| match native.validate(&specialization(statics, config)) {
+            |config| match native
+                .at_device(&seismic::device::BackendFloor(native.backend))
+                .validate(&specialization(statics, config))
+            {
                 Ok(_) => true,
                 Err(error) => {
                     if std::env::var_os("GOLDEN_VERBOSE").is_some() {
@@ -2755,7 +2770,7 @@ fn run_entry(
                 .join(",");
             let prefix = format!("{}|{}", variant.label, config_label);
             let kernel = match function.prepare_native(
-                &ctx.device,
+                &ctx.charges,
                 elements.clone(),
                 specialization(&statics, config),
             ) {
@@ -2900,6 +2915,7 @@ fn golden() {
         .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>());
     let gguf = std::env::var_os("GOLDEN_GGUF").map(|path| Gguf::open(Path::new(&path)));
     let ctx = Ctx {
+        charges: seismic::Charges::tally(&device),
         device,
         backend,
         gguf,
@@ -2921,7 +2937,7 @@ fn golden() {
             .collect::<Vec<_>>(),
         None => vec![kernels],
     };
-    let checked = seismic_lang::source::load(&sources, seismic_std::sources())
+    let checked = seismic_native_library::load(&sources, seismic_std::sources())
         .unwrap()
         .module;
     let module = Module::load(&sources, true).unwrap();

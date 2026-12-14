@@ -15,9 +15,21 @@ export * from "./headless-update"
 export * from "./container-update"
 export * from "./linux-foreground-update"
 export * from "./windows-foreground-update"
+export * from "./standalone-installation"
 
 export { runMacInstallerCommand, MacInstallerRequest } from "./mac-installer-command"
 export { runMacArchiveInstallerCommand } from "./mac-archive-installer-command"
 export { verifyWindowsInstallationDownload } from "./verify-installation-download"
 export { startMacForegroundInstallation } from "./mac-foreground-installation"
+export {
+  MAC_INSTALL_PREPARED_UPDATE_ARG,
+  macUpdateHandoffEnvArguments,
+  macUpdateHandoffOpenArguments,
+  macGuiSessionAvailable,
+  runMacLaunchServicesUpdateHandoff,
+  reconcileMacHandoffOutcome,
+  type MacHandoffCommandResult,
+  type MacHandoffCommandRunner,
+  type MacLaunchServicesHandoffResult,
+} from "./mac-launch-services-handoff"
 export { prepareMacForegroundStartup, macStartupUpdateOperation } from "./mac-startup-update"

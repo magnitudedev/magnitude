@@ -16,10 +16,10 @@ import type * as Native from "@magnitudedev/icn-protocol/schemas"
 import { type ChatStoreError, isChatStoreError } from "@magnitudedev/storage"
 import { InferenceActivity } from "../inference-activity"
 import { ServingUsage, ServingUsageRecord } from "../serving-usage"
-import { ChatEngine, ResponseActivity, storageFailed } from "./engine"
+import { ChatAttachmentReader, ChatEngine, ResponseActivity, storageFailed } from "./engine"
 import { Transcript } from "./folds"
 import { ChatInference, requestRejected } from "./inference"
-import { buildRequest } from "./request"
+import { buildRequest, historyAttachmentIds, historyHasImages } from "./request"
 
 // Runs each started response: builds its request, streams it, and records what the stream shows.
 // Output is recorded in groups of one part each, no longer than this, so a crash loses under this
@@ -166,6 +166,7 @@ export const Generation = ChatEngine.Worker.define({
     // Only the stream is interruptible, so every interrupted handler still ends its response.
     on.event("response_started", ({ event: started, read, emit, update, interruption }) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
       const inference = yield* ChatInference
+      const attachmentReader = yield* ChatAttachmentReader
       const activity = yield* InferenceActivity
       const servingUsage = yield* ServingUsage
       const { responseId } = started
@@ -236,7 +237,19 @@ export const Generation = ChatEngine.Worker.define({
       const stream = Effect.scoped(Effect.gen(function* () {
         const transcript = yield* read.get(Transcript)
         const history = Arr.takeWhile(transcript, (message) => message.id !== responseId)
-        const request = yield* buildRequest(history, started).pipe(Effect.mapError(() => requestRejected))
+        const ids = historyAttachmentIds(history)
+        const attachments = ids.length === 0
+          ? new Map()
+          : yield* attachmentReader.read(ids).pipe(Effect.catchAll(outputNotRecorded))
+        const vision = historyHasImages(history)
+          ? yield* inference.models.pipe(
+              Effect.map((served) =>
+                served.data.some((candidate) => candidate.id === started.model && candidate.architecture.input_modalities.includes("image"))
+              ),
+              Effect.catchAll(() => Effect.succeed(false)),
+            )
+          : false
+        const request = yield* buildRequest(history, started, { attachments, vision }).pipe(Effect.mapError(() => requestRejected))
         observed.requested = true
         const chunks = yield* Stream.toQueue(inference.generate(request))
         let streaming = true
@@ -309,7 +322,7 @@ export const Generation = ChatEngine.Worker.define({
             cached: Option.getOrNull(metrics.cachedTokens),
             output: Option.getOrNull(metrics.outputTokens),
             generationMs: Option.getOrNull(metrics.generationMs),
-            firstTokenMs: Option.getOrNull(Option.map(observed.firstOutput, (first) => elapsed(begun.mono, first))),
+            firstTokenMs: Option.getOrNull(Option.orElse(metrics.ttftMs, () => Option.map(observed.firstOutput, (first) => elapsed(begun.mono, first)))),
             complete: Option.exists(ending, (decided) => ["completed", "length"].includes(outcomeStatus(decided))),
           })
         : Effect.void

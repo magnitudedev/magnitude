@@ -25,39 +25,20 @@ use magnitude_artifacts::{
     PackageIdentity,
 };
 use magnitude_family_contracts::{
-    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, Block,
-    Decoder, DenseFfn, EmbeddingScale, EntryForm, ExitForm, ExitNorm, FamilyId, FeedForwardUp,
+    checked_product, ActivationDType, ActivationFunction, Attention, AttentionGate, AttentionSinks,
+    Block,
+    Decoder, DenseFfn, EmbeddingScale, EntryForm, EntryNorm, ExitForm, ExitNorm, FamilyId,
+    FeedForwardUp,
     GateFunction, GateGranularity, HeadNorm, HistoryRows, HistorySource, ImportTransform,
     InputNorm, InputSemantics, MediaRowAttention, ProjectedRows, RowProducer, RowRounding,
     TokenDomain, ModelDefinition, Operator, OutputForm,
-    OutputProjection, QueryProjection, ResidualForm, RmsNorm, Rotary, Sublayer,
+    OutputProjection, QueryKeys, QueryProjection, ResidualForm, RmsNorm, Rotary, Sublayer,
     UnweightedRms, ValueNorm,
     ValueSource, WeightDescriptor,
 };
 use magnitude_family_common::{rotary, Metadata, Tensors};
 
 pub const ARCHITECTURE: &str = "muse-glimmer";
-
-/// Every `muse-glimmer.*` key the adapter interprets; any other is rejected.
-const KEYS: &[&str] = &[
-    "block_count",
-    "context_length",
-    "embedding_length",
-    "feed_forward_length",
-    "vocab_size",
-    "attention.head_count",
-    "attention.head_count_kv",
-    "attention.key_length",
-    "attention.value_length",
-    "attention.layer_norm_rms_epsilon",
-    "attention.sliding_window",
-    "attention.sliding_window_pattern",
-    "rope.dimension_count",
-    "rope.freq_base",
-    "rope.freq_base_swa",
-    "logit_scale",
-    "final_logit_softcapping",
-];
 
 /// The epsilon of the post-sublayer norms. The architecture fixes it; headers
 /// do not state it.
@@ -112,28 +93,24 @@ pub fn inspect_components(
     if !recognize(directory) {
         return Err(invalid("not a Muse Glimmer artifact"));
     }
-    let m = Metadata::new(directory, ARCHITECTURE, KEYS)?;
-    let layers = m.integer("block_count")?;
-    // Every layer binds distinct stored weights; reject impossible counts
-    // before allocating per-layer vectors from untrusted metadata.
-    if layers > directory.tensors.len() as u64 {
-        return Err(invalid("Muse Glimmer layer count exceeds its stored weights"));
-    }
+    let m = Metadata::new(directory, ARCHITECTURE);
+    let layers = m.bounded_block_count("block_count")?;
     let hidden = m.integer("embedding_length")?;
     let intermediate = m.integer("feed_forward_length")?;
     let heads = m.integer("attention.head_count")?;
     let kv_heads = m.integer("attention.head_count_kv")?;
     let width = m.integer("attention.key_length")?;
-    if m.integer("attention.value_length")? != width {
-        return Err(invalid("Muse Glimmer key and value head widths differ"));
-    }
-    let epsilon = m.number("attention.layer_norm_rms_epsilon")?;
+    m.invariant_count("attention.value_length", width, "equal to attention.key_length")?;
+    let epsilon = m.positive_number("attention.layer_norm_rms_epsilon")?;
     let window = m.integer("attention.sliding_window")?;
     let windowed = window_layers(&m, layers)?;
 
     let rotated = m.optional_integer("rope.dimension_count")?.unwrap_or(width);
     let base = match m.optional_number("rope.freq_base_swa")? {
-        Some(base) => base,
+        Some(base) => {
+            m.ignore("rope.freq_base");
+            base
+        }
         None => m.number("rope.freq_base")?,
     };
     let rotary = rotary::table(rotated, width, base)?;
@@ -147,15 +124,8 @@ pub fn inspect_components(
         .optional_number("final_logit_softcapping")?
         .filter(|cap| *cap != 0.0);
 
-    let mut tensors = Tensors::new(directory);
-    let vocabulary = tensors.rows("token_embd.weight")?;
-    if m.optional_integer("vocab_size")?
-        .is_some_and(|size| size != vocabulary)
-    {
-        return Err(invalid(
-            "Muse Glimmer vocabulary size differs from its embedding",
-        ));
-    }
+    let mut tensors = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
     // `W·(RMS(y)·w)·s = W·(RMS(y)·(s·w))`: the scale folds into the norm.
     let output_norm = tensors.bind_transformed(
@@ -212,6 +182,7 @@ pub fn inspect_components(
             kv_heads,
             width,
             query: QueryProjection::Full(paired("attn_q.weight", &[query_rows, hidden])?),
+            query_keys: QueryKeys::Direct,
             gate: AttentionGate::Separate {
                 weight: gate,
                 function: GateFunction::Sigmoid,
@@ -222,6 +193,8 @@ pub fn inspect_components(
                 ProjectedRows {
                     key: paired("attn_k.weight", &[key_rows, hidden])?,
                     value: ValueSource::Projected(value),
+                    key_conv: None,
+                    value_conv: None,
                     key_norm: HeadNorm::Rms(rms(paired("attn_k_norm.weight", &[width])?)),
                     value_norm: ValueNorm::None,
                     domain: if windowed {
@@ -236,9 +209,12 @@ pub fn inspect_components(
                 rotary.clone()
             } else {
                 Rotary::None
-            },            scale: 1.0 / (width as f64).sqrt(),
+            },
+            relative_bias: None,
+            log_scale: None,
+            scale: 1.0 / (width as f64).sqrt(),
             media_rows: MediaRowAttention::Causal,
-            sinks: None,
+            sinks: AttentionSinks::None,
             output: OutputProjection::Full(output),
         };
         blocks.push(Block {
@@ -246,14 +222,17 @@ pub fn inspect_components(
                 Sublayer {
                     input: InputNorm::Rms(rms(input_norm)),
                     op: Operator::Attention(Box::new(attention)),
+                    post_conv: None,
                     output: post_norm(attention_post_norm),
                 },
                 Sublayer {
                     input: InputNorm::Rms(rms(feed_forward_norm)),
                     op: Operator::DenseFfn(Box::new(feed_forward)),
+                    post_conv: None,
                     output: post_norm(feed_forward_post_norm),
                 },
             ],
+            transition: None,
         });
     }
     tensors.finish()?;
@@ -273,7 +252,7 @@ pub fn inspect_components(
             entry: EntryForm {
                 embedding,
                 scale: EmbeddingScale::Unit,
-                norm: Some(UnweightedRms { epsilon }),
+                norm: Some(EntryNorm::Unweighted(UnweightedRms { epsilon })),
                 per_layer: None,
             },
             blocks,
@@ -281,6 +260,7 @@ pub fn inspect_components(
                 norm: ExitNorm::Rms(rms(output_norm)),
                 output,
                 softcap,
+                unpadded_vocabulary: None,
             },
         },
         head: None,
@@ -289,6 +269,7 @@ pub fn inspect_components(
             .transpose()?,
         draft: None,
     };
+    m.finish()?;
     definition
         .validate()
         .map_err(|error| invalid(error.to_string()))?;

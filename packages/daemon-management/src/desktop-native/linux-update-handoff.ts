@@ -32,11 +32,11 @@ export const startLinuxUpdateHandoff = (request: LinuxUpdateHandoffRequest) =>
     }
     helper.once("error", fail)
     helper.once("exit", fail)
-    helper.stdin!.on("error", fail)
+    helper.stdin?.on("error", fail)
     let acknowledgement = ""
-    const ready = helper.stdio[3] as Readable
-    ready.on("error", fail)
-    ready.on("data", (bytes: Buffer) => {
+    const ready = helper.stdio[3] as Readable | null | undefined
+    ready?.on("error", fail)
+    ready?.on("data", (bytes: Buffer) => {
       acknowledgement += bytes.toString("utf8")
       if (acknowledgement === "ready\n") {
         admitted = true
@@ -45,9 +45,9 @@ export const startLinuxUpdateHandoff = (request: LinuxUpdateHandoffRequest) =>
         resume(Effect.void)
       } else if (acknowledgement.length >= 6) fail()
     })
-    helper.once("spawn", () => helper.stdin!.write(`${payload}\n`, error => { if (error) fail() }))
+    helper.once("spawn", () => helper.stdin?.write(`${payload}\n`, error => { if (error) fail() }))
     // Until readiness, cancellation must stop the helper before releasing its lifetime pipe.
-    return Effect.sync(() => { helper.kill(); helper.stdin!.destroy(); ready.destroy() })
+    return Effect.sync(() => { helper.kill(); helper.stdin?.destroy(); ready?.destroy() })
   })), Effect.timeoutFail({ duration: "10 seconds", onTimeout: failed }))
 
 /** Runs as the desktop user; Polkit admits only the installer wrapper, never the CLI itself, without a password. */

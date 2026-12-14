@@ -1,6 +1,7 @@
+import { writeFileAtomic } from "@magnitudedev/utils/atomic-file";
 import { ProcessGroupController } from "@magnitudedev/utils/process-groups";
 import { ProcessGroupControllerLive } from "@magnitudedev/utils/process-groups/native";
-import { FetchHttpClient, FileSystem } from "@effect/platform";
+import { FetchHttpClient } from "@effect/platform";
 import { ModelAssessmentsSnapshot } from "@magnitudedev/icn-protocol/schemas";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -8,7 +9,14 @@ import { nativeWindowsJobOwnerLayer, nativeWindowsPrivatePipesLayer } from "@mag
 import { WindowsIcnChildSpawner } from "./windows-child";
 import { Clock, Duration, Effect, Layer, Option, Ref, Schema } from "effect";
 import type { LocalModelsConfiguration } from "@magnitudedev/icn-protocol/schemas";
-import { EMPTY_CUSTOM_MODELS_CONFIG, MagnitudeStorage, resolveUsableModelStoreLocation } from "@magnitudedev/storage";
+import {
+  EMPTY_CUSTOM_MODELS_CONFIG,
+  MagnitudeStorage,
+  normalizeMemoryLimitsConfig,
+  parseMemorySizeBytes,
+  resolveUsableModelStoreLocation,
+  type MemoryLimitsConfig,
+} from "@magnitudedev/storage";
 import {
   type AcnInstallationPlan,
   type AcnStartupProgress,
@@ -19,8 +27,7 @@ import {
   IcnLifecycleConfig,
   IcnProcess,
   IcnModelAssessments,
-  makeIcnCatalog,
-  makeIcnCatalogInstallations,
+  makeIcnExplore,
   makeIcnLocalModels,
   makeIcnDownloads,
   IcnCandidatesLive,
@@ -34,6 +41,7 @@ import {
   IcnInstancesLive,
   IcnStorageConfig,
   IcnPreparationReporter,
+  IcnUnexpectedExit,
 } from "@magnitudedev/icn";
 import { ACN_VERSION } from "../version";
 import { hostDiscoveryEnvironment, resolveAutomaticLocations } from "./discovery-roots";
@@ -67,7 +75,6 @@ const AcceptanceAssessmentDiagnostics = Schema.Struct({
 const acceptanceAssessmentDiagnostics = Layer.scopedDiscard(Effect.gen(function* () {
   const path = process.env.MAGNITUDE_ACCEPTANCE_ASSESSMENT_DIAGNOSTICS;
   if (!path) return;
-  const fs = yield* FileSystem.FileSystem;
   const assessments = yield* IcnModelAssessments;
   const icnProcess = yield* IcnProcess;
   yield* Effect.gen(function* () {
@@ -79,8 +86,7 @@ const acceptanceAssessmentDiagnostics = Layer.scopedDiscard(Effect.gen(function*
           assessments: snapshot,
           inferenceDiagnosticTail,
         });
-        yield* fs.writeFileString(`${path}.pending`, report);
-        yield* fs.rename(`${path}.pending`, path);
+        yield* writeFileAtomic(path, report);
       }).pipe(Effect.catchAll(() => Effect.void));
       yield* Effect.sleep("5 seconds");
     }
@@ -158,12 +164,164 @@ const resolveLocalModelsSnapshot = Effect.gen(function* () {
   return localModelsConfiguration(config, locations);
 });
 
-const makeProcess = (dataDir: string, modelStore: string, localModels: LocalModelsConfiguration, container: boolean) =>
+const resolveDevicePreference = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  return yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.devices),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read GPU device selection from config.json; using automatic").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none()),
+  );
+});
+
+const parsePinnedEnginePort = (raw: string): number | undefined => {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : undefined;
+};
+
+/**
+ * Resolves the loopback port the inference engine binds on: `MAGNITUDE_ENGINE_PORT` when set to a
+ * valid TCP port (1-65535), else `inference.enginePort` from `config.json`, else `0` (ephemeral).
+ */
+export const resolveEnginePortFrom = (
+  configured: Option.Option<number>,
+  environment: Readonly<Record<string, string | undefined>> = globalThis.process.env,
+) =>
+  Effect.gen(function* () {
+    const raw = environment.MAGNITUDE_ENGINE_PORT?.trim();
+    if (raw !== undefined && raw.length > 0) {
+      const parsed = parsePinnedEnginePort(raw);
+      if (parsed !== undefined) {
+        yield* Effect.logInfo("Inference engine port pinned").pipe(
+          Effect.annotateLogs({ port: parsed, source: "MAGNITUDE_ENGINE_PORT" }),
+        );
+        return parsed;
+      }
+      yield* Effect.logWarning(
+        "Ignoring MAGNITUDE_ENGINE_PORT: must be an integer between 1 and 65535.",
+      ).pipe(Effect.annotateLogs({ value: raw }));
+    }
+    if (Option.isSome(configured)) {
+      yield* Effect.logInfo("Inference engine port pinned").pipe(
+        Effect.annotateLogs({ port: configured.value, source: "config.json" }),
+      );
+      return configured.value;
+    }
+    return 0;
+  });
+
+const resolveEnginePort = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  const configured = yield* storage.config.load().pipe(
+    Effect.map((loaded) =>
+      Option.flatMap(loaded.inference, (inference) => Option.fromNullable(inference.enginePort)),
+    ),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read inference.enginePort from config.json; using an ephemeral port").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<number>()),
+  );
+  return yield* resolveEnginePortFrom(configured);
+});
+
+const resolveModelIdleTimeout = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  return yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.modelIdleTimeoutMinutes),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read modelIdleTimeoutMinutes from config.json; using one hour").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<number | null>()),
+  );
+});
+
+export const applyMemoryLimitEnvOverrides = (
+  configured: Option.Option<MemoryLimitsConfig>,
+  env: Readonly<Record<string, string | undefined>> = globalThis.process.env,
+): { readonly limits: Option.Option<MemoryLimitsConfig>; readonly warnings: readonly string[] } => {
+  const warnings: string[] = [];
+  const readEnvBytes = (name: string): number | undefined => {
+    const raw = env[name]?.trim();
+    if (!raw) return undefined;
+    const parsed = parseMemorySizeBytes(raw);
+    if (Option.isNone(parsed)) {
+      warnings.push(`Ignoring invalid ${name}="${raw}": expected a byte count or size such as 44G, 16GiB, or 512M`);
+      return undefined;
+    }
+    return parsed.value;
+  };
+  const ramMax = readEnvBytes("MAGNITUDE_RAM_MAX");
+  const ramReserve = readEnvBytes("MAGNITUDE_RAM_RESERVE");
+  const vramMax = readEnvBytes("MAGNITUDE_VRAM_MAX");
+  const vramReserve = readEnvBytes("MAGNITUDE_VRAM_RESERVE");
+  const base = Option.getOrUndefined(configured);
+  const host = (ramMax !== undefined || ramReserve !== undefined || base?.host !== undefined)
+    ? {
+        ...(base?.host ?? {}),
+        ...(ramMax !== undefined ? { maxBytes: ramMax } : {}),
+        ...(ramReserve !== undefined ? { reserveBytes: ramReserve } : {}),
+      }
+    : undefined;
+  const vram = (vramMax !== undefined || vramReserve !== undefined || base?.vram !== undefined)
+    ? {
+        ...(base?.vram ?? {}),
+        ...(vramMax !== undefined ? { maxBytes: vramMax } : {}),
+        ...(vramReserve !== undefined ? { reserveBytes: vramReserve } : {}),
+      }
+    : undefined;
+  const merged: MemoryLimitsConfig = {
+    ...(host !== undefined ? { host } : {}),
+    ...(vram !== undefined ? { vram } : {}),
+    ...(base?.devices !== undefined ? { devices: base.devices } : {}),
+  };
+  return {
+    limits: normalizeMemoryLimitsConfig(merged),
+    warnings,
+  };
+};
+
+const resolveMemoryLimits = Effect.gen(function* () {
+  const storage = yield* MagnitudeStorage;
+  const configured = yield* storage.config.load().pipe(
+    Effect.map((loaded) => loaded.memoryLimits),
+    Effect.tapError((error) =>
+      Effect.logWarning("Could not read memory limits from config.json; using automatic").pipe(
+        Effect.annotateLogs({ cause: error.message }),
+      ),
+    ),
+    Effect.orElseSucceed(() => Option.none<MemoryLimitsConfig>()),
+  );
+  const resolved = applyMemoryLimitEnvOverrides(configured);
+  for (const warning of resolved.warnings) {
+    yield* Effect.logWarning(warning);
+  }
+  return resolved.limits;
+});
+
+const makeProcess = (
+  dataDir: string,
+  modelStore: string,
+  localModels: LocalModelsConfiguration,
+  devices: Option.Option<{ readonly mode: "automatic" | "custom"; readonly deviceIds: readonly string[] }>,
+  enginePort: number,
+  modelIdleTimeoutMinutes: Option.Option<number | null>,
+  memoryLimits: Option.Option<MemoryLimitsConfig>,
+  container: boolean,
+) =>
   makeIcnProcess(
     new IcnLifecycleConfig({
       binary: new IcnBinaryResolutionConfig({
         source: binarySource(dataDir),
-        supportedApiVersion: 1,
+        supportedApiVersion: 2,
         expectedNativeBuild: Option.none(),
         expectedTarget: Option.none(),
         requiredCapabilities: [
@@ -182,8 +340,22 @@ const makeProcess = (dataDir: string, modelStore: string, localModels: LocalMode
         cacheRoot: Option.some(join(dataDir, "cache")),
         localModelsConfigurationFile: join(dataDir, "cache", "local-models-configuration.json"),
         localModels,
+        ...(Option.isSome(devices)
+          ? {
+              devicesConfigurationFile: join(dataDir, "cache", "devices-configuration.json"),
+              devices: devices.value,
+            }
+          : {}),
+        ...(Option.isSome(memoryLimits)
+          ? {
+              memoryLimitsConfigurationFile: join(dataDir, "cache", "memory-limits-configuration.json"),
+              memoryLimits: memoryLimits.value,
+            }
+          : {}),
       }),
+      modelIdleTimeoutMinutes,
       host: "127.0.0.1",
+      port: enginePort,
       startupTimeout: Duration.seconds(150),
       gracefulShutdownTimeout: Duration.millis(500),
       forceShutdownTimeout: Duration.millis(500),
@@ -198,6 +370,14 @@ const makeProcess = (dataDir: string, modelStore: string, localModels: LocalMode
     )))
     : UnixIcnChildSpawner.pipe(Layer.provide(Layer.succeed(ProcessGroupController, ProcessGroupControllerLive)))));
 
+/**
+ * What people are told when the engine stops unexpectedly: its exit status when it exited with one, else nothing, so
+ * the owner says it in its own words. An engine killed by a signal reaches here as the platform's failure to read an
+ * exit code, whose message is the whole command line; that stays in the log.
+ */
+export const icnExitDetail = (error: unknown): string | undefined =>
+  error instanceof IcnUnexpectedExit ? `The inference engine stopped unexpectedly (exit status ${error.code}).` : undefined;
+
 const makeSupervision = () =>
   Layer.scopedDiscard(
     Effect.gen(function* () {
@@ -208,7 +388,7 @@ const makeSupervision = () =>
           Effect.logFatal("ICN exited unexpectedly; stopping ACN").pipe(
             Effect.annotateLogs({ cause: error.message }),
             Effect.zipRight(
-              lifecycle.beginStopping({ reason: "icn-exited", detail: error.message })
+              lifecycle.beginStopping({ reason: "icn-exited", detail: icnExitDetail(error) })
             )
           )
         ),
@@ -301,9 +481,17 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
     })
   );
   const process = Layer.unwrapEffect(
-    Effect.all([resolveModelStore(dataDir), resolveLocalModelsSnapshot, isContainerInstallation()]).pipe(
-      Effect.map(([modelStore, localModels, container]) =>
-        makeProcess(dataDir, modelStore, localModels, container).pipe(Layer.provide(preparation)))
+    Effect.all([
+      resolveModelStore(dataDir),
+      resolveLocalModelsSnapshot,
+      resolveDevicePreference,
+      resolveEnginePort,
+      resolveModelIdleTimeout,
+      resolveMemoryLimits,
+      isContainerInstallation(),
+    ]).pipe(
+      Effect.map(([modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, memoryLimits, container]) =>
+        makeProcess(dataDir, modelStore, localModels, devices, enginePort, modelIdleTimeoutMinutes, memoryLimits, container).pipe(Layer.provide(preparation)))
     )
   );
   const supervisedProcess = Layer.provideMerge(makeSupervision(), process);
@@ -314,14 +502,13 @@ export const makeAcnIcn = (dataDir: string = defaultDataDir()) => {
   );
   const withEvents = Layer.provideMerge(makeIcnEvents(), withHubCredential);
   const withHardware = Layer.provideMerge(makeIcnHardware(), withEvents);
-  const withCatalog = Layer.provideMerge(makeIcnCatalog(), withHardware);
-  const withLocalModels = Layer.provideMerge(makeIcnLocalModels(), withCatalog);
+  const withExplore = Layer.provideMerge(makeIcnExplore(), withHardware);
+  const withLocalModels = Layer.provideMerge(makeIcnLocalModels(), withExplore);
   const withDownloads = Layer.provideMerge(makeIcnDownloads(), withLocalModels);
   const withModels = Layer.provideMerge(IcnCandidatesLive, withDownloads);
   const withAssessments = Layer.provideMerge(makeIcnModelAssessments(), withModels);
   const withDiagnostics = globalThis.process.env.MAGNITUDE_ACCEPTANCE_ASSESSMENT_DIAGNOSTICS
     ? Layer.provideMerge(acceptanceAssessmentDiagnostics, withAssessments)
     : withAssessments;
-  const withInstallations = Layer.provideMerge(makeIcnCatalogInstallations(), withDiagnostics);
-  return Layer.provideMerge(IcnInstancesLive, withInstallations);
+  return Layer.provideMerge(IcnInstancesLive, withDiagnostics);
 };

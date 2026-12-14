@@ -44,6 +44,15 @@ common_chat_rendered_prompt common_chat_template_render_prompt(
     const std::optional<json> & tools_override = std::nullopt,
     const std::optional<json> & additional_context = std::nullopt);
 
+// Build or reuse the cached PEG parser, GBNF grammar, and recorded relaxations/diagnostics
+// for `tmpl` when all parser- and grammar-affecting inputs match.
+void common_chat_apply_cached_parser(
+    const common_chat_template &                       tmpl,
+    const autoparser::generation_params &              inputs,
+    const std::string &                                parser_generation_prompt,
+    common_chat_params &                               data,
+    const std::function<void(common_chat_params &)> &  build);
+
 // Adds rule `name`: text that does not begin with `open` and either contains
 // no `close` (`including` false) or ends at its first `close`, inclusive. A
 // parser reads text beginning with `open` another way (an opened value, or
@@ -68,6 +77,8 @@ common_chat_params common_chat_params_init_cohere2moe(const common_chat_template
 
 common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
 
+common_chat_params common_chat_params_init_ergo(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
+
 common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
 
 common_chat_params common_chat_params_init_gemma4(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
@@ -75,6 +86,8 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template & t
 common_chat_params common_chat_params_init_gigachat_v3(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
 
 common_chat_params common_chat_params_init_gpt_oss(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
+
+common_chat_params common_chat_params_init_inkling2(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
 
 common_chat_params common_chat_params_init_kimi_k2(const common_chat_template & tmpl, const autoparser::generation_params & inputs);
 

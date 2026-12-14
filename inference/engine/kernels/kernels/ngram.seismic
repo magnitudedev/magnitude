@@ -89,12 +89,13 @@ fn ngram_rows[M, B, N, C, P, T, V, NB](tokens: &tensor[M, 2] i32,
                         let head = (distance - 1) * P + p
                         rows[row * C * P + head, 0] = i32(offsets[head] + mixed % sizes[head])
                         rows[row * C * P + head, 1] = tokens[row, 1]
-        for tap in 0..C + T:
-            if tap < C or publish + tap - C < hi:
-                if stop[slot] + tap < C:
-                    window[target, tap, 0] = window[source, taped + stop[slot] + tap, 0]
-                else:
-                    window[target, tap, 0] = u32(tokens[publish + tap - C, 0] + 1)
+        if lo < hi:
+            for tap in 0..C + T:
+                if tap < C or publish + tap - C < hi:
+                    if stop[slot] + tap < C:
+                        window[target, tap, 0] = window[source, taped + stop[slot] + tap, 0]
+                    else:
+                        window[target, tap, 0] = u32(tokens[publish + tap - C, 0] + 1)
     return rows
 
 # Each row's per-stream gate sigmoid(g[s]) and the inverse of the RMS of
@@ -199,13 +200,14 @@ fn ngram_inject[M, B, N, R, S, H, K](hidden: &tensor[M, S * H] f32,
                             sum = fma(convolution[channel, tap], input, sum)
                         let added = scales[row, stream] * value[row, column] + sum / (1.0 + exp(-sum))
                         result[row, channel] = hidden[row, channel] + added
-        for tap in 0..R:
-            if tap < reach or publish + tap - reach < hi:
-                for channel in 0..S * H:
-                    if stop[slot] + tap < reach:
-                        window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
-                    else:
-                        window[target, tap, channel] = u[publish + tap - reach, channel]
+        if lo < hi:
+            for tap in 0..R:
+                if tap < reach or publish + tap - reach < hi:
+                    for channel in 0..S * H:
+                        if stop[slot] + tap < reach:
+                            window[target, tap, channel] = window[source, taped + stop[slot] + tap, channel]
+                        else:
+                            window[target, tap, channel] = u[publish + tap - reach, channel]
     return result
 
 # Every backend: a thread per item, item y < M forming row y's C * P rows,
@@ -246,14 +248,14 @@ native ngram_gate for metal from "metal/ngram_gate.metal":
 native ngram_gate for cuda from "cuda/ngram_gate.cu":
     static (H, S, PR)
     launch ngram_gate:
-        threadgroups (S, min(M, 65535), 1)
+        threadgroups (S, min(M, device.max_grid_y), 1)
         threads_per_threadgroup (256, 1, 1)
 
 # Vulkan: CUDA's items.
 native ngram_gate for vulkan from "vulkan/ngram_gate.comp":
     static (H, S, PR)
     launch ngram_gate:
-        threadgroups (S, min(M, 65535), 1)
+        threadgroups (S, min(M, device.max_grid_y), 1)
         threads_per_threadgroup (256, 1, 1)
         shared_bytes (128)
 
@@ -264,29 +266,30 @@ native ngram_gate for cpu from "cpu/ngram_gate.rs":
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (S * H * 8)
 
-# Metal: a thread per (channel, row) for grid y < M, each forming its taps'
-# u values from the scales, value and norm; grid y = M + b publishes slot b's
-# successor window. The successor window is no slot's source, so the
-# publishing threads run beside the row threads.
+# Metal: a thread per (4-column chunk, row, stream) for grid y < M, each
+# forming its taps' u values from the scales, value and hoisted norm; grid
+# y = M + b publishes slot b's successor window. The successor window is no
+# slot's source, so the publishing threads run beside the row threads.
 native ngram_inject for metal from "metal/ngram_inject.metal":
     static (H, S, K)
     launch ngram_inject:
-        threadgroups (ceil_div(S * H, 256), M + B, 1)
-        threads_per_threadgroup (256, 1, 1)
+        threadgroups (ceil_div(ceil_div(H, 4), 128), M + B, S)
+        threads_per_threadgroup (128, 1, 1)
 
-# CUDA and Vulkan: the Metal items, visited by a grid-stride loop over y
-# because both cap the y grid at 65535 groups.
+# CUDA: the Metal items, visited by a grid-stride loop over y because CUDA
+# caps the y grid at 65535 groups.
 native ngram_inject for cuda from "cuda/ngram_inject.cu":
     static (H, S, K)
     launch ngram_inject:
-        threadgroups (ceil_div(S * H, 256), min(M + B, 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M + B, device.max_grid_y), S)
+        threads_per_threadgroup (128, 1, 1)
 
+# Vulkan: CUDA's items.
 native ngram_inject for vulkan from "vulkan/ngram_inject.comp":
     static (H, S, K)
     launch ngram_inject:
-        threadgroups (ceil_div(S * H, 256), min(M + B, 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M + B, device.max_grid_y), S)
+        threads_per_threadgroup (128, 1, 1)
 
 # CPU: work item r < M computes every channel of row r; work item M + b
 # publishes slot b's successor window. Shared: the decoded norm.
@@ -296,26 +299,28 @@ native ngram_inject for cpu from "cpu/ngram_inject.rs":
         threads_per_threadgroup (1, 1, 1)
         shared_bytes (S * H * 4)
 
-# Metal: a thread per (channel, row).
+# Metal: a thread per (4-column chunk, row), looping over all S streams so
+# each value chunk is read once.
 native ngram_add for metal from "metal/ngram_add.metal":
     static (H, S)
     launch ngram_add:
-        threadgroups (ceil_div(S * H, 256), M, 1)
-        threads_per_threadgroup (256, 1, 1)
+        threadgroups (ceil_div(ceil_div(H, 4), 128), M, 1)
+        threads_per_threadgroup (128, 1, 1)
 
-# CUDA and Vulkan: the Metal threads, visiting the rows by a grid-stride
-# loop over y because both cap the y grid at 65535 groups.
+# CUDA: the Metal threads, visiting the rows by a grid-stride loop over y
+# because CUDA caps the y grid at 65535 groups.
 native ngram_add for cuda from "cuda/ngram_add.cu":
     static (H, S)
     launch ngram_add:
-        threadgroups (ceil_div(S * H, 256), min(M, 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (128, 1, 1)
 
+# Vulkan: CUDA's threads.
 native ngram_add for vulkan from "vulkan/ngram_add.comp":
     static (H, S)
     launch ngram_add:
-        threadgroups (ceil_div(S * H, 256), min(M, 65535), 1)
-        threads_per_threadgroup (256, 1, 1)
+        threadgroups (ceil_div(ceil_div(H, 4), 128), min(M, device.max_grid_y), 1)
+        threads_per_threadgroup (128, 1, 1)
 
 # CPU: one work item per row.
 native ngram_add for cpu from "cpu/ngram_add.rs":

@@ -10,8 +10,6 @@ use seismic_lang::registry::{self, BackendName};
 use seismic_lang::types::DType;
 use std::time::{Duration, Instant};
 
-static BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.seismicbundle"));
-
 /// DeepSeek V4.1 Flash's window attention by the family's static names
 /// (`AttentionGeometry::mix_statics`): 64 query heads over one key/value
 /// head 512 wide (32 adjacent trailing rotary pairs, 448 other dims), one
@@ -43,7 +41,15 @@ const V41_MIX: [(&str, u64); 15] = [
 /// its head geometry with projected values.
 fn v41_statics(entry: &str) -> Vec<(&'static str, u64)> {
     match entry {
-        "attention_project" => vec![("D", 4096), ("Q", 64 * 512), ("GR", 0), ("K", 512), ("V", 0)],
+        "attention_project" => vec![
+            ("D", 4096),
+            ("Q", 64 * 512),
+            ("GR", 0),
+            ("K", 512),
+            ("V", 0),
+            ("IQ", 0),
+            ("IK", 0),
+        ],
         "attention_output" => vec![("D", 4096), ("Q", 64), ("W", 512)],
         entry if entry.ends_with("_k8v4") => V41_MIX
             .iter()
@@ -55,7 +61,8 @@ fn v41_statics(entry: &str) -> Vec<(&'static str, u64)> {
 
 #[test]
 fn metal_attention_scratch_bounds_at_deepseek_v41_take_a_moment() {
-    let module = decode_checked_bundle(BUNDLE).expect("the embedded kernel bundle decodes");
+    let module = decode_checked_bundle(magnitude_kernels::bundle_bytes())
+        .expect("the embedded kernel bundle decodes");
     let mut admitted = Vec::new();
     let mut spent = Duration::ZERO;
     for entry in module.entries() {
@@ -98,7 +105,9 @@ fn metal_attention_scratch_bounds_at_deepseek_v41_take_a_moment() {
                 name => statics.static_value(name).or(Some(4096)),
             };
             let started = Instant::now();
-            let bound = native.scratch_bound(&dimension);
+            let bound = native
+                .at_device(&seismic::device::BackendFloor(native.backend))
+                .scratch_bound(&dimension);
             let elapsed = started.elapsed();
             eprintln!("`{}` at M = {rows}: {bound:?} in {elapsed:?}", entry.name);
             bound.unwrap_or_else(|error| panic!("`{}` at M = {rows}: {error}", entry.name));
@@ -110,4 +119,64 @@ fn metal_attention_scratch_bounds_at_deepseek_v41_take_a_moment() {
         assert!(admitted.iter().any(|name| name == entry), "`{entry}` is bounded at V4.1's statics");
     }
     assert!(spent < Duration::from_secs(1), "bounding took {spent:?}");
+}
+
+#[test]
+fn metal_attention_prefill_ks_admits_ragged_head_group_g33() {
+    let module = decode_checked_bundle(magnitude_kernels::bundle_bytes())
+        .expect("the embedded kernel bundle decodes");
+    let entry = module
+        .entries()
+        .iter()
+        .find(|entry| entry.name == "attention_prefill")
+        .expect("attention_prefill entry");
+    let bindings = entry
+        .element_parameters
+        .iter()
+        .fold(ElementBindings::new(), |bindings, name| {
+            bindings.bind(name, registry::dense(DType::BF16))
+        });
+    let native = module
+        .native_implementation_at(entry.id, BackendName::Metal, &bindings)
+        .expect("attention_prefill forms at BF16 on Metal");
+    let fixed = [
+        ("KV", 1u64),
+        ("G", 33),
+        ("P", 64),
+        ("S", 0),
+        ("I", 0),
+        ("U", 0),
+        ("F", 1),
+        ("NQ", 0),
+        ("N", 0),
+        ("NV", 0),
+        ("B", 0),
+        ("SK", 0),
+        ("RA", 0),
+        ("RT", 0),
+        ("RO", 0),
+        ("VK", 0),
+        ("KR", 0),
+        ("AB", 0),
+        ("KS", 512),
+    ];
+    let mut statics = seismic_lang::checked::NativeSpecialization::new();
+    for (name, value) in fixed {
+        statics = statics.with_static(name, value);
+    }
+    let on_device = native.at_device(&seismic::device::BackendFloor(BackendName::Metal));
+    let default = on_device
+        .default_specialization(&statics)
+        .expect("Metal attention_prefill with KS>0, G=33, W=128, B=0 must admit a valid HEADS");
+    assert!(
+        default.params().get("HEADS").is_some(),
+        "default specialization must resolve HEADS for ragged G=33 KS>0"
+    );
+    let dimension = |name: &str| match name {
+        "M" => Some(64),
+        name => statics.static_value(name).or(Some(1024)),
+    };
+    on_device
+        .scratch_bound(&dimension)
+        .expect("Metal attention_prefill with KS>0, G=33, W=128, B=0 must bound scratch cleanly");
 }

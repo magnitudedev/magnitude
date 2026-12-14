@@ -2,8 +2,8 @@ import { Data, Equal, Option } from "effect"
 import type {
   CandidateFile,
   CandidateVersion,
-  CustomLocalModel,
   DrafterCandidate,
+  LocalModel,
 } from "@magnitudedev/sdk"
 import { formatStorageSize } from "../utils/format-bytes"
 import { unsupportedReasonMessages } from "./failure-messages"
@@ -69,7 +69,7 @@ export const PENDING_DRAFTER_LABEL = "Finding drafter…"
  * drafter was turned off or chosen.
  */
 export const customModelDrafterOffer = (
-  model: CustomLocalModel,
+  model: LocalModel,
 ): Option.Option<{ readonly label: string; readonly candidate: DrafterCandidate }> => {
   if (model.drafterChoice._tag === "None") return Option.none()
   if (Option.isSome(model.drafter) && model.drafterChoice._tag === "Reference") return Option.none()

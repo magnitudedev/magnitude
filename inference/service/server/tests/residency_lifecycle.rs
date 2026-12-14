@@ -18,69 +18,37 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use magnitude_executor::platform::{HostEmergency, MemoryReserves};
+use magnitude_engine::assessment::{AssessmentSetup, Measurements};
+use magnitude_executor::assessment::{CostWalk, PendingPrices, PointRequest};
+use magnitude_executor::platform::ReleaseRate;
 use magnitude_service_api::{AppState, app};
 use magnitude_service_contracts::HardwareProvider;
 use magnitude_service_contracts::models::{
-    CatalogModelState, CatalogModels as _, CustomModelState, LocalModels as _,
-    EffectiveModel, ModelInstance, ModelInstanceFailure, ModelInstanceId, ModelInstanceLifecycle,
-    ModelReleaseReason,
+    LocalModelState, LocalModels as _, ModelInstance, ModelInstanceFailure, ModelInstanceId,
+    ModelInstanceLifecycle, ModelLoadDevice, ModelReleaseReason,
 };
 use magnitude_service_models::{
-    InventoryConfig, ManagedModelDownloads, ModelDomainResolver, load_release_catalog,
-    managed_model_services,
+    InventoryConfig, ManagedModelDownloads, ManagedModelServices, ManagedModelStore,
+    ModelDomainResolver, load_release_catalog, managed_model_services,
 };
-use magnitude_service_server::assessment::environment::ServingDevice;
+use magnitude_service_server::assessment::environment::{ServingDevice, assessment_structure};
+use magnitude_service_server::assessment::measurement::MeasurementStatus;
 use magnitude_service_server::configurations::ResolvedConfigurations;
 use magnitude_service_server::device_lock::DeviceLock;
 use magnitude_service_server::hardware::HardwareInventory;
-use magnitude_service_server::model_store::{ServedStore, open_served_store};
+use magnitude_service_server::model_store::{ServedStore, ServedVolumes, open_served_store};
 use magnitude_service_server::residency::controller::{ModelInstances, ResidencyEnvironment};
-use magnitude_service_server::residency::supervisor::{
-    HostMemoryObserver, HostMemorySample, SeismicHostMemory,
-};
 use magnitude_service_server::residency::worker::run_inference_worker;
 use magnitude_service_server::serving::ServiceModels;
 use magnitude_service_server::worker_process::{WorkerLauncher, install_parent_watchdog};
 use tower::ServiceExt as _;
 
 const POLL: Duration = Duration::from_millis(20);
-const NO_OVERRIDE: u64 = u64::MAX;
-
-/// Seismic's host headroom, or a scripted value while one is set.
-struct ScriptedHostMemory {
-    seismic: SeismicHostMemory,
-    headroom: AtomicU64,
-}
-
-impl HostMemoryObserver for ScriptedHostMemory {
-    fn sample(&self) -> Result<HostMemorySample, String> {
-        let sample = self.seismic.sample()?;
-        Ok(match self.headroom.load(Ordering::Acquire) {
-            NO_OVERRIDE => sample,
-            // A scripted shortage is an emergency.
-            headroom_bytes => HostMemorySample {
-                headroom_bytes,
-                emergency: Some(HostEmergency::EmergencyReserve),
-                ..sample
-            },
-        })
-    }
-
-    fn observed_load(&self, at: std::time::Instant, available: u64, charged: u64) {
-        self.seismic.observed_load(at, available, charged);
-    }
-
-    fn motion(&self) -> magnitude_executor::platform::StoreMotion {
-        self.seismic.motion()
-    }
-}
 
 fn flag(arguments: &[String], name: &str) -> String {
     arguments
@@ -92,19 +60,20 @@ fn flag(arguments: &[String], name: &str) -> String {
 }
 
 fn main() -> anyhow::Result<()> {
+    magnitude_executor::main("magnitude-main", start)
+}
+
+fn start() -> anyhow::Result<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if arguments.first().map(String::as_str) == Some("inference-worker") {
         install_parent_watchdog()?;
-        run_inference_worker()
+        run_inference_worker(flag(&arguments, "--threads").parse()?)
     }
     if !arguments.iter().any(|argument| argument == "--bundle") {
         println!("residency_lifecycle: not run (it needs a device host's models: --bundle and the rest)");
         return Ok(());
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(lifecycle(arguments))
+    seismic_threads_tokio::runtime()?.block_on(lifecycle(arguments))
 }
 
 struct Harness {
@@ -112,48 +81,31 @@ struct Harness {
     router: axum::Router,
 }
 
-async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
-    let release = Arc::new(load_release_catalog(&PathBuf::from(flag(
-        &arguments, "--bundle",
-    )))?);
-    let mut config = InventoryConfig::with_roots(
-        PathBuf::from(flag(&arguments, "--model-store")),
-        PathBuf::from(flag(&arguments, "--cache-root")),
-    )?;
-    config.add_hugging_face_caches([PathBuf::from(flag(&arguments, "--hf-cache"))]);
-    config.catalog_models = release.catalog().models.clone();
-    config.architectures = magnitude_service_server::assessment::candidates::engine_architectures();
-    let reserves = MemoryReserves::of_machine(None);
-    let ServedStore {
-        store: inventory,
-        devices: catalog,
-        volumes,
-    } = open_served_store(config).await?;
-    let resolver = ModelDomainResolver::new(inventory.clone(), release.catalog().clone());
-    let downloads = Arc::new(ManagedModelDownloads::open(inventory.clone()).await?);
-    let host_memory = Arc::new(ScriptedHostMemory {
-        seismic: SeismicHostMemory::new(catalog.clone(), reserves),
-        headroom: AtomicU64::new(NO_OVERRIDE),
-    });
-    let serving = ServingDevice::select(&catalog)?;
-    let configurations = Arc::new(ResolvedConfigurations::new(
-        inventory.clone(),
-        inventory.derived_cache().kernel_directory(),
-        reserves,
-        serving,
-        Default::default(),
-    ));
-    let harness = |idle_timeout: Duration, namespace: &str| {
+/// The service's model store opened on the machine: what every harness is started over.
+struct Served {
+    inventory: Arc<ManagedModelStore>,
+    resolver: Arc<ModelDomainResolver>,
+    downloads: Arc<ManagedModelDownloads>,
+    configurations: Arc<ResolvedConfigurations>,
+    catalog: Arc<seismic::Devices>,
+    serving: ServingDevice,
+    measurement: tokio::sync::watch::Receiver<MeasurementStatus>,
+}
+
+impl Served {
+    /// Model instances over the store, releasing an idle model after `idle_timeout`, and the
+    /// protocol router mounted on them.
+    fn harness(&self, idle_timeout: Duration, namespace: &str) -> Harness {
         let instances = ModelInstances::start(ResidencyEnvironment {
-            models: inventory.clone(),
-            model_variants: resolver.clone(),
-            configurations: configurations.clone(),
-            catalog: catalog.clone(),
-            reserves,
-            host_memory: host_memory.clone(),
-            idle_timeout,
+            models: self.inventory.clone(),
+            model_variants: self.resolver.clone(),
+            configurations: self.configurations.clone(),
+            assessor: None,
+            catalog: self.catalog.clone(),
+            idle_timeout: Arc::new(std::sync::RwLock::new(Some(idle_timeout))),
             launcher: WorkerLauncher::current().expect("harness executable"),
             device: DeviceLock::default(),
+            measurement: self.measurement.clone(),
             instance_id_namespace: namespace.to_owned(),
         });
         let router = app(
@@ -161,53 +113,119 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
             magnitude_serving::Serving::new(Arc::new(ServiceModels::new(instances.clone()))),
         );
         Harness { instances, router }
-    };
-    let main = harness(Duration::from_secs(3600), "main");
+    }
+}
+
+/// The first model made resident: its instance, the device its worker opened, and that worker.
+struct Resident {
+    instance: ModelInstance,
+    device: ModelLoadDevice,
+    worker: u32,
+}
+
+async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
+    let (served, volumes) = served(&arguments).await?;
+    let main = served.harness(Duration::from_secs(3600), "main");
     let services = managed_model_services(
-        resolver.clone(),
-        downloads,
+        served.resolver.clone(),
+        served.downloads.clone(),
         Arc::new(main.instances.clone()),
         Arc::new(main.instances.clone()),
     )?;
+    let (first, second) = ready_pair(&services, &arguments).await?;
+    let resident = ensured(&main, &first, served.serving.clone()).await?;
+    hardware(&main, &served, volumes, &resident.device).await?;
+    completions(&main, &first).await?;
+    let replacement = join_and_replace(&main, &first, &second, &resident).await?;
+    stop_in_flight(&main, &second, replacement).await?;
+    stop_during_load(&main, &first).await?;
+    preempt_during_load(&main, &first, &second).await?;
+    crash(&main, &first).await?;
+    idle(&served, &first).await?;
+    println!("G-D residency lifecycle: all scenarios passed");
+    Ok(())
+}
+
+/// The store the arguments name, opened as the service opens it, and the volumes it serves.
+async fn served(arguments: &[String]) -> anyhow::Result<(Served, ServedVolumes)> {
+    let release = Arc::new(load_release_catalog(&PathBuf::from(flag(
+        arguments, "--bundle",
+    )))?);
+    let mut config = InventoryConfig::with_roots(
+        PathBuf::from(flag(arguments, "--model-store")),
+        PathBuf::from(flag(arguments, "--cache-root")),
+    )?;
+    config.add_hugging_face_caches([PathBuf::from(flag(arguments, "--hf-cache"))]);
+    config.catalog_models = release.catalog().models.clone();
+    config.architectures = magnitude_service_server::assessment::candidates::engine_architectures();
+    let rate = ReleaseRate::of_machine(None);
+    let ServedStore {
+        store: inventory,
+        devices: catalog,
+        volumes,
+    } = open_served_store(config).await?;
+    let resolver = ModelDomainResolver::new(inventory.clone(), release.catalog().clone());
+    let downloads = Arc::new(ManagedModelDownloads::open(inventory.clone()).await?);
+    let serving = ServingDevice::select(&catalog)?;
+    let configurations = Arc::new(ResolvedConfigurations::new(
+        inventory.clone(),
+        inventory.derived_cache().kernel_directory(),
+        rate,
+        serving.clone(),
+        Default::default(),
+    ));
+    let structure = assessment_structure(
+        &catalog,
+        &serving,
+        Some(&inventory.derived_cache().kernel_directory()),
+    )?;
+    let (_measurement_tx, measurement) = tokio::sync::watch::channel(MeasurementStatus::stored(
+        AssessmentSetup {
+            structure: Arc::new(structure),
+            measurements: Measurements::Pending(PendingPrices::standing(PointRequest::Costs(
+                CostWalk::Required,
+            ))),
+        },
+    ));
+    let served = Served {
+        inventory,
+        resolver,
+        downloads,
+        configurations,
+        catalog,
+        serving,
+        measurement,
+    };
+    Ok((served, volumes))
+}
+
+/// The two ready local models the arguments pick, once the local packages have settled.
+async fn ready_pair(
+    services: &ManagedModelServices,
+    arguments: &[String],
+) -> anyhow::Result<(String, String)> {
     // Local packages are catalog models when the catalog names them, custom models otherwise;
     // either becomes ready once its validation completes.
     let started = Instant::now();
     services.local.refresh_local().await?;
     let ready_models = loop {
         let discovered = services.local.list_local().await?;
-        let catalog = services.catalog.list_catalog().await?;
         let ready = discovered
             .models
             .iter()
-            .filter(|model| matches!(model.state, CustomModelState::Ready { .. }))
+            .filter(|model| matches!(model.state, LocalModelState::Ready { .. }))
             .map(|model| model.model_id.to_string())
-            .chain(catalog.models.iter().filter_map(|model| {
-                matches!(
-                    &model.local_state,
-                    CatalogModelState::Installed {
-                        effective: EffectiveModel::Ready { .. },
-                        ..
-                    }
-                )
-                .then(|| model.id.to_string())
-            }))
             .collect::<Vec<_>>();
         if discovered.reconciliation_complete && ready.len() >= 2 {
             break ready;
         }
         assert!(
             started.elapsed() < Duration::from_secs(20),
-            "local models did not settle: ready {ready:?}; discovered {:?}; catalog {:?}",
+            "local models did not settle: ready {ready:?}; discovered {:?}",
             discovered
                 .models
                 .iter()
                 .map(|model| (model.model_id.to_string(), format!("{:?}", model.state)))
-                .collect::<Vec<_>>(),
-            catalog
-                .models
-                .iter()
-                .filter(|model| !matches!(model.local_state, CatalogModelState::NotInstalled))
-                .map(|model| (model.id.to_string(), format!("{:?}", model.local_state)))
                 .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -223,14 +241,19 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
             .cloned()
             .unwrap_or_else(|| panic!("no ready local model matches {needle}"))
     };
-    let first = pick(&flag(&arguments, "--first"));
-    let second = pick(&flag(&arguments, "--second"));
+    let first = pick(&flag(arguments, "--first"));
+    let second = pick(&flag(arguments, "--second"));
     println!("first model  {first}");
     println!("second model {second}");
+    Ok((first, second))
+}
 
+/// The load plan previewed, the host-only properties answered without a load, then `first`
+/// made resident on exactly the previewed device.
+async fn ensured(main: &Harness, first: &str, serving: ServingDevice) -> anyhow::Result<Resident> {
     // Load plan: the engine preview on the service catalog.
     let started = Instant::now();
-    let plan = main.instances.preview_load(&first).await?;
+    let plan = main.instances.preview_load(first.to_owned()).await?;
     println!(
         "preview      {:>7.3} s  context {} required {} device {} ({:?})",
         started.elapsed().as_secs_f64(),
@@ -264,8 +287,8 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
 
     // Ensure: a worker loads exactly the previewed device.
     let started = Instant::now();
-    let ready = main.instances.ensure_resident(&first).await?;
-    let ModelInstanceLifecycle::Ready { allocation, device } = &ready.lifecycle else {
+    let ready = main.instances.ensure_resident(first.to_owned()).await?;
+    let ModelInstanceLifecycle::Ready { allocation, device, .. } = &ready.lifecycle else {
         panic!("ensure returned {:?}", ready.lifecycle)
     };
     assert_eq!(device, &plan.device, "the worker opened the planned device");
@@ -286,22 +309,35 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
             ))
             .collect::<Vec<_>>()
     );
+    let device = device.clone();
     let worker = worker_pid().expect("a ready instance has a worker");
+    Ok(Resident {
+        instance: ready,
+        device,
+        worker,
+    })
+}
 
-    // Hardware while resident: the service topology merged with the worker's fresh readings.
+/// Hardware while resident: the service topology merged with the worker's fresh readings.
+async fn hardware(
+    main: &Harness,
+    served: &Served,
+    volumes: ServedVolumes,
+    device: &ModelLoadDevice,
+) -> anyhow::Result<()> {
     let started = Instant::now();
     let resident = main
         .instances
         .resident_memory()
-        .await
+        .await?
         .expect("a resident worker answers an observation");
     let hardware = HardwareInventory::new(
-        catalog.inventory().clone(),
-        reserves,
+        served.catalog.inventory().clone(),
         volumes,
-        serving,
+        served.serving.clone(),
         Arc::new(main.instances.clone()),
-    );
+    )
+    .map_err(anyhow::Error::msg)?;
     let snapshot = HardwareProvider::snapshot(&hardware).await?;
     assert_eq!(
         snapshot.selected_executor, device.id,
@@ -324,8 +360,11 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
             ))
             .collect::<Vec<_>>()
     );
+    Ok(())
+}
 
-    // A completion through the mounted protocol router, on the lease.
+/// A completion through the mounted protocol router, on the lease, then concurrent ones.
+async fn completions(main: &Harness, first: &str) -> anyhow::Result<()> {
     let started = Instant::now();
     let (status, body) = post(
         &main.router,
@@ -352,7 +391,7 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
         let mut requests = Vec::with_capacity(count);
         for index in 0..count {
             let router = main.router.clone();
-            let model = first.clone();
+            let model = first.to_owned();
             requests.push(tokio::spawn(async move {
                 post(
                     &router,
@@ -380,39 +419,54 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
             started.elapsed().as_secs_f64()
         );
     }
+    Ok(())
+}
 
-    // Join: the same configuration is the same instance.
+/// Join: the same configuration is the same instance. Replacement: another model releases the
+/// first, whose worker is retired. The replacing instance.
+async fn join_and_replace(
+    main: &Harness,
+    first: &str,
+    second: &str,
+    resident: &Resident,
+) -> anyhow::Result<ModelInstance> {
     let started = Instant::now();
-    let joined = main.instances.ensure_resident(&first).await?;
-    assert_eq!(joined.id, ready.id);
+    let joined = main.instances.ensure_resident(first.to_owned()).await?;
+    assert_eq!(joined.id, resident.instance.id);
     println!(
         "join         {:>7.3} s  same instance",
         started.elapsed().as_secs_f64()
     );
 
-    // Replacement: another model releases the first.
     let started = Instant::now();
-    let replacement = main.instances.ensure_resident(&second).await?;
+    let replacement = main.instances.ensure_resident(second.to_owned()).await?;
     assert_eq!(
-        state_of(&main.instances, &ready.id).await,
+        state_of(&main.instances, &resident.instance.id).await,
         ModelInstanceLifecycle::Stopped {
             reason: ModelReleaseReason::Replacement
         }
     );
-    assert!(!alive(worker), "the replaced worker still runs");
+    assert!(!alive(resident.worker), "the replaced worker still runs");
     println!(
         "replace      {:>7.3} s  {} replaced by {}",
         started.elapsed().as_secs_f64(),
-        ready.id.0,
+        resident.instance.id.0,
         replacement.id.0
     );
+    Ok(replacement)
+}
 
-    // Stop with a request in flight: the request ends as `model_instance_stopped` and the worker
-    // is retired before the stop returns.
+/// Stop with a request in flight: the request ends as `model_instance_stopped` and the worker
+/// is retired before the stop returns.
+async fn stop_in_flight(
+    main: &Harness,
+    second: &str,
+    replacement: ModelInstance,
+) -> anyhow::Result<()> {
     let worker = worker_pid().expect("a ready instance has a worker");
     let active = tokio::spawn({
         let router = main.router.clone();
-        let second = second.clone();
+        let second = second.to_owned();
         async move {
             post(
                 &router,
@@ -449,12 +503,15 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
         "stop         {:>7.3} s  active request ended model_instance_stopped, worker {worker} retired",
         stopped_at.as_secs_f64()
     );
+    Ok(())
+}
 
-    // Stop during load: the loading worker is killed and the waiter is told.
+/// Stop during load: the loading worker is killed and the waiter is told.
+async fn stop_during_load(main: &Harness, first: &str) -> anyhow::Result<()> {
     let loading = tokio::spawn({
         let instances = main.instances.clone();
-        let first = first.clone();
-        async move { instances.ensure_resident(&first).await }
+        let first = first.to_owned();
+        async move { instances.ensure_resident(first).await }
     });
     let loading_id = wait_for(&main.instances, |instance| {
         matches!(instance.lifecycle, ModelInstanceLifecycle::Loading { .. })
@@ -476,9 +533,56 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
         "stop-loading {:>7.3} s  worker {worker} retired, waiter stopped",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
 
-    // Crash: a killed worker fails its instance.
-    let crashed = main.instances.ensure_resident(&first).await?;
+/// Preempt during load: switching to a second model while the first is still loading cancels the
+/// first worker immediately, ends its instance as `Replacement`, and loads the second to Ready.
+async fn preempt_during_load(main: &Harness, first: &str, second: &str) -> anyhow::Result<()> {
+    let loading = tokio::spawn({
+        let instances = main.instances.clone();
+        let first = first.to_owned();
+        async move { instances.ensure_resident(first).await }
+    });
+    let loading_id = wait_for(&main.instances, |instance| {
+        matches!(instance.lifecycle, ModelInstanceLifecycle::Loading { .. })
+    })
+    .await;
+    while worker_pid().is_none() {
+        tokio::time::sleep(POLL).await;
+    }
+    let worker = worker_pid().expect("loading worker");
+    let started = Instant::now();
+    let replacement = main.instances.ensure_resident(second.to_owned()).await?;
+    let waiter = loading.await?;
+    assert!(
+        matches!(&waiter, Err(magnitude_service_contracts::InventoryError::ModelOperation { code, .. }) if code == "model_instance_stopped"),
+        "{waiter:?}"
+    );
+    assert!(!alive(worker), "the preempted loading worker still runs");
+    assert_eq!(
+        state_of(&main.instances, &loading_id).await,
+        ModelInstanceLifecycle::Stopped {
+            reason: ModelReleaseReason::Replacement
+        }
+    );
+    assert!(matches!(
+        state_of(&main.instances, &replacement.id).await,
+        ModelInstanceLifecycle::Ready { .. }
+    ));
+    let elapsed = started.elapsed();
+    main.instances.stop_instance(replacement.id.clone()).await?;
+    println!(
+        "preempt-load {:>7.3} s  worker {worker} preempted, {} ready and stopped",
+        elapsed.as_secs_f64(),
+        replacement.id.0
+    );
+    Ok(())
+}
+
+/// Crash: a killed worker fails its instance.
+async fn crash(main: &Harness, first: &str) -> anyhow::Result<()> {
+    let crashed = main.instances.ensure_resident(first.to_owned()).await?;
     let worker = worker_pid().expect("ready worker");
     let started = Instant::now();
     unsafe { libc::kill(worker as libc::pid_t, libc::SIGKILL) };
@@ -497,49 +601,13 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
         "crash        {:>7.3} s  instance failed: {code}",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
 
-    // Memory pressure: the first sample at the emergency reserve kills the worker; the next load
-    // waits until headroom has stayed above the planning reserve for five seconds.
-    let pressured = main.instances.ensure_resident(&first).await?;
-    let worker = worker_pid().expect("ready worker");
-    let started = Instant::now();
-    host_memory.headroom.store(0, Ordering::Release);
-    wait_for(&main.instances, |instance| {
-        instance.id == pressured.id
-            && instance.lifecycle
-                == ModelInstanceLifecycle::Stopped {
-                    reason: ModelReleaseReason::MemoryPressure,
-                }
-    })
-    .await;
-    assert!(!alive(worker), "the pressured worker still runs");
-    println!(
-        "pressure     {:>7.3} s  killed, released as memory_pressure",
-        started.elapsed().as_secs_f64()
-    );
-    let reload = tokio::spawn({
-        let instances = main.instances.clone();
-        let first = first.clone();
-        async move { instances.ensure_resident(&first).await }
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let released = Instant::now();
-    host_memory.headroom.store(NO_OVERRIDE, Ordering::Release);
-    let reloaded = reload.await??;
-    let gated = released.elapsed();
-    assert!(
-        gated >= Duration::from_secs(5),
-        "admission reopened after {gated:?}"
-    );
-    println!(
-        "admission    {:>7.3} s  after headroom recovered (load included)",
-        gated.as_secs_f64()
-    );
-    main.instances.stop_instance(reloaded.id).await?;
-
-    // Idle: an unleased ready instance is released after its idle timeout.
-    let idle = harness(Duration::from_secs(2), "idle");
-    let resident = idle.instances.ensure_resident(&first).await?;
+/// Idle: an unleased ready instance is released after its idle timeout.
+async fn idle(served: &Served, first: &str) -> anyhow::Result<()> {
+    let idle = served.harness(Duration::from_secs(2), "idle");
+    let resident = idle.instances.ensure_resident(first.to_owned()).await?;
     let worker = worker_pid().expect("ready worker");
     let started = Instant::now();
     wait_for(&idle.instances, |instance| {
@@ -555,7 +623,6 @@ async fn lifecycle(arguments: Vec<String>) -> anyhow::Result<()> {
         "idle         {:>7.3} s  released after the 2 s idle timeout",
         started.elapsed().as_secs_f64()
     );
-    println!("G-D residency lifecycle: all scenarios passed");
     Ok(())
 }
 

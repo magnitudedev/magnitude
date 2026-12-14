@@ -13,8 +13,14 @@ pub(crate) fn print(file: &File) -> String {
     for constant in &file.constants {
         let _ = writeln!(p.out, "const {} = {}", constant.name.name, constant.value);
     }
+    for function in &file.constant_functions {
+        let parameters = function.parameters.iter().map(|parameter| parameter.name.as_str());
+        let _ = write!(p.out, "const {}({}) = ", function.name.name, parameters.collect::<Vec<_>>().join(", "));
+        p.expr(&function.body, 0);
+        p.out.push('\n');
+    }
     for (i, decl) in file.decls.iter().enumerate() {
-        if i > 0 || !file.constants.is_empty() {
+        if i > 0 || !file.constants.is_empty() || !file.constant_functions.is_empty() {
             p.out.push('\n');
         }
         p.decl(decl);
@@ -81,6 +87,7 @@ impl Printer {
                 self.out.push_str(":\n");
                 self.block(&l.body);
             }
+            Decl::Projection(p) => self.projection(p),
             Decl::Native(n) => {
                 let escaped = n.source.replace('\\', "\\\\").replace('"', "\\\"");
                 let _ = write!(
@@ -97,7 +104,7 @@ impl Printer {
                 }
                 if !n.params.is_empty() {
                     self.indent();
-                    self.native_params(&n.params);
+                    self.native_params(&n.params, &[]);
                 }
                 if !n.elements.is_empty() {
                     self.indent();
@@ -124,19 +131,16 @@ impl Printer {
                     self.expr(constraint, 0);
                     self.out.push('\n');
                 }
-                for scratch in &n.scratch {
+                for (ordinal, scratch) in n.scratch.iter().enumerate() {
+                    if let Some(project) = n.project.as_ref().filter(|p| p.scratch_before == ordinal) {
+                        self.project(project);
+                    }
                     self.indent();
-                    let _ = write!(self.out, "scratch {} bytes (", scratch.name.name);
-                    self.expr(&scratch.bytes, 0);
-                    self.out.push(')');
-                    if scratch.sync {
-                        self.out.push_str(" sync");
-                    }
-                    if let Some(when) = &scratch.when {
-                        self.out.push_str(" when ");
-                        self.expr(when, 0);
-                    }
+                    self.native_scratch(scratch);
                     self.out.push('\n');
+                }
+                if let Some(project) = n.project.as_ref().filter(|p| p.scratch_before == n.scratch.len()) {
+                    self.project(project);
                 }
                 for (ordinal, launch) in n.launches.iter().enumerate() {
                     let repeat = n.repeat.as_ref();
@@ -147,69 +151,7 @@ impl Printer {
                         self.out.push_str("):\n");
                         self.level += 1;
                     }
-                    self.indent();
-                    let _ = write!(self.out, "launch {}", launch.kernel.name);
-                    if let Some(barrier) = &launch.resident {
-                        let _ = write!(self.out, " resident ({})", barrier.name);
-                    }
-                    if let Some(when) = &launch.when {
-                        self.out.push_str(" when ");
-                        self.expr(when, 0);
-                    }
-                    self.out.push_str(":\n");
-                    self.level += 1;
-                    if !launch.params.is_empty() {
-                        self.indent();
-                        self.native_params(&launch.params);
-                    }
-                    if let Some(constraint) = &launch.constraint {
-                        self.indent();
-                        self.out.push_str("where ");
-                        self.expr(constraint, 0);
-                        self.out.push('\n');
-                    }
-                    if !launch.reads.is_empty() {
-                        self.indent();
-                        self.out.push_str("reads (");
-                        self.list(&launch.reads, |p, name| p.out.push_str(&name.name));
-                        self.out.push_str(")\n");
-                    }
-                    if let Some(records) = &launch.records {
-                        self.records(records);
-                    }
-                    self.indent();
-                    self.out.push_str("threadgroups (");
-                    self.list(&launch.threadgroups, |p, expr| p.expr(expr, 0));
-                    self.out.push_str(")\n");
-                    if let Some(grid) = &launch.grid {
-                        self.indent();
-                        self.out.push_str("grid (");
-                        self.out.push_str(&grid.name);
-                        self.out.push_str(")\n");
-                    }
-                    for condition in &launch.conditions {
-                        self.indent();
-                        self.out.push_str(condition.encoded.keyword());
-                        self.out.push_str(" (");
-                        self.out.push_str(&condition.word.name);
-                        if let Some(index) = &condition.index {
-                            self.out.push('[');
-                            self.expr(index, 0);
-                            self.out.push(']');
-                        }
-                        self.out.push_str(")\n");
-                    }
-                    self.indent();
-                    self.out.push_str("threads_per_threadgroup (");
-                    self.list(&launch.threads_per_threadgroup, |p, expr| p.expr(expr, 0));
-                    self.out.push_str(")\n");
-                    if let Some(bytes) = &launch.shared_bytes {
-                        self.indent();
-                        self.out.push_str("shared_bytes (");
-                        self.expr(bytes, 0);
-                        self.out.push_str(")\n");
-                    }
-                    self.level -= 1;
+                    self.launch(launch, &[], &[]);
                     if repeat.is_some_and(|repeat| repeat.first + repeat.launches == ordinal + 1) {
                         self.level -= 1;
                     }
@@ -219,32 +161,386 @@ impl Printer {
         }
     }
 
-    fn native_params(&mut self, params: &[NativeParamDecl]) {
+    fn launch(&mut self, launch: &NativeLaunchDecl, gate: &[Ident], variants: &[Vec<Ident>]) {
+        self.indent();
+        let _ = write!(self.out, "launch {}", launch.kernel.name);
+        self.variants(gate);
+        if let Some(before) = &launch.before {
+            let _ = write!(self.out, " before {}", before.name);
+        }
+        if let Some(replaces) = &launch.replaces {
+            let _ = write!(self.out, " replaces {}", replaces.name);
+        }
+        if let Some(barrier) = &launch.resident {
+            let _ = write!(self.out, " resident ({})", barrier.name);
+        }
+        if let Some(when) = &launch.when {
+            self.out.push_str(" when ");
+            self.expr(when, 0);
+        }
+        self.out.push_str(":\n");
+        self.level += 1;
+        if !launch.params.is_empty() {
+            self.indent();
+            self.native_params(&launch.params, variants);
+        }
+        if let Some(constraint) = &launch.constraint {
+            self.indent();
+            self.out.push_str("where ");
+            self.expr(constraint, 0);
+            self.out.push('\n');
+        }
+        if !launch.reads.is_empty() {
+            self.indent();
+            self.out.push_str("reads (");
+            self.list(&launch.reads, |p, name| p.out.push_str(&name.name));
+            self.out.push_str(")\n");
+        }
+        if let Some(alike) = &launch.alike {
+            self.indent();
+            self.out.push_str("alike (");
+            self.out.push_str(&alike.name);
+            self.out.push_str(")\n");
+        }
+        if launch.staging {
+            self.indent();
+            self.out.push_str("staging\n");
+        }
+        if let Some(records) = &launch.records {
+            self.records(records);
+        }
+        self.indent();
+        self.out.push_str("threadgroups (");
+        self.list(&launch.threadgroups, |p, expr| p.expr(expr, 0));
+        self.out.push_str(")\n");
+        if let Some(grid) = &launch.grid {
+            self.indent();
+            self.out.push_str("grid (");
+            self.out.push_str(&grid.name);
+            self.out.push_str(")\n");
+        }
+        self.conditions(&launch.conditions);
+        self.indent();
+        self.out.push_str("threads_per_threadgroup (");
+        self.list(&launch.threads_per_threadgroup, |p, expr| p.expr(expr, 0));
+        self.out.push_str(")\n");
+        if let Some(bytes) = &launch.shared_bytes {
+            self.indent();
+            self.out.push_str("shared_bytes (");
+            self.expr(bytes, 0);
+            self.out.push_str(")\n");
+        }
+        self.level -= 1;
+    }
+
+    fn native_scratch(&mut self, scratch: &NativeScratchDecl) {
+        let _ = write!(self.out, "scratch {} bytes (", scratch.name.name);
+        self.expr(&scratch.bytes, 0);
+        self.out.push(')');
+        if scratch.sync {
+            self.out.push_str(" sync");
+        }
+        if let Some(when) = &scratch.when {
+            self.out.push_str(" when ");
+            self.expr(when, 0);
+        }
+        // An expanded operand (`Formed`, `Emitted`) has no text of its own:
+        // its `project` line and its projection's buffer write it.
+        if let Some(ScratchOperandDecl::Declared { rows, when, formed, recipe }) = &scratch.operand {
+            self.out.push_str(if *rows { " operand rows" } else { " operand" });
+            if let Some(when) = when {
+                self.out.push_str(" when ");
+                self.expr(when, 0);
+            }
+            for (word, clause) in [("formed", formed), ("recipe", recipe)] {
+                if let Some(clause) = clause {
+                    let _ = write!(self.out, " {word} (");
+                    self.expr(clause, 0);
+                    self.out.push(')');
+                }
+            }
+        }
+    }
+
+    fn emits(&mut self, emits: &[NativeEmitDecl]) {
+        self.out.push_str("emits (");
+        for (ordinal, emit) in emits.iter().enumerate() {
+            if ordinal > 0 {
+                self.out.push_str(", ");
+            }
+            let _ = write!(self.out, "result {}", emit.result);
+            self.over(Some(&emit.over));
+            self.norm(emit.norm.as_ref());
+        }
+        self.out.push(')');
+    }
+
+    fn conditions(&mut self, conditions: &[NativeConditionDecl]) {
+        for condition in conditions {
+            self.indent();
+            self.out.push_str(condition.encoded.keyword());
+            self.out.push_str(" (");
+            self.out.push_str(&condition.word.name);
+            if let Some(index) = &condition.index {
+                self.out.push('[');
+                self.expr(index, 0);
+                self.out.push(']');
+            }
+            self.out.push_str(")\n");
+        }
+    }
+
+    fn norm(&mut self, norm: Option<&OperandNormDecl>) {
+        if let Some(norm) = norm {
+            let _ = write!(self.out, " normed ({}, {})", norm.weight.name, norm.epsilon.name);
+        }
+    }
+
+    fn variants(&mut self, variants: &[Ident]) {
+        let names = variants.iter().map(|variant| variant.name.as_str()).collect::<Vec<_>>();
+        if !names.is_empty() {
+            let _ = write!(self.out, " for {}", names.join(" | "));
+        }
+    }
+
+    fn over(&mut self, over: Option<&NativeProjectOver>) {
+        let Some(over) = over else { return };
+        self.out.push_str(" over (");
+        self.expr(&over.rows, 0);
+        self.out.push_str(", ");
+        self.expr(&over.width, 0);
+        self.out.push(')');
+    }
+
+    fn project(&mut self, project: &NativeProjectDecl) {
+        self.indent();
+        if project.weights.is_empty() && !project.emits.is_empty() {
+            let _ = write!(self.out, "project {} ", project.projection.name);
+            self.emits(&project.emits);
+            self.out.push('\n');
+            return;
+        }
+        let _ = write!(self.out, "project {} {} (", project.projection.name, project.variant.name);
+        let mut at = 0;
+        let weight = |printer: &mut Self, at: &mut usize| {
+            match project.weight_planes[*at].as_slice() {
+                [] => printer.out.push_str(&project.weights[*at].name),
+                planes => {
+                    let planes: Vec<&str> = planes.iter().map(|plane| plane.name.as_str()).collect();
+                    let _ = write!(printer.out, "planes ({})", planes.join(", "));
+                }
+            }
+            printer.over(project.weight_overs[*at].as_ref());
+            *at += 1;
+        };
+        if project.served.is_empty() {
+            for ordinal in 0..project.weights.len() {
+                if ordinal > 0 {
+                    self.out.push_str(", ");
+                }
+                weight(self, &mut at);
+            }
+        } else {
+            for (segment, count) in project.served.iter().enumerate() {
+                if segment > 0 {
+                    self.out.push_str(", ");
+                }
+                if *count == 1 {
+                    weight(self, &mut at);
+                } else {
+                    self.out.push('(');
+                    for ordinal in 0..*count {
+                        if ordinal > 0 {
+                            self.out.push_str(", ");
+                        }
+                        weight(self, &mut at);
+                    }
+                    self.out.push(')');
+                }
+            }
+        }
+        self.out.push(')');
+        self.over(project.over.as_ref());
+        if !project.shared.is_empty() {
+            let shared: Vec<&str> = project.shared.iter().map(|weight| weight.name.as_str()).collect();
+            let _ = write!(self.out, " shared ({})", shared.join(", "));
+        }
+        if let Some(down) = &project.down {
+            let _ = write!(self.out, " down ({})", down.name);
+        }
+        if let Some(groups) = &project.groups {
+            let _ = write!(self.out, " groups {}", groups.name);
+        }
+        if let Some(parts) = &project.parts {
+            let _ = write!(self.out, " parts {}", parts.name);
+        }
+        if let Some(gathered) = &project.gathered {
+            let _ = write!(self.out, " gathered {}", gathered.name);
+        }
+        if let Some(rows) = &project.rows {
+            let _ = write!(self.out, " rows {}", rows.name);
+        }
+        if let Some(publishes) = &project.publishes {
+            let _ = write!(self.out, " publishes (result {})", publishes.result);
+        }
+        if !project.ordered.is_empty() {
+            let ordered: Vec<&str> = project.ordered.iter().map(|weight| weight.name.as_str()).collect();
+            let _ = write!(self.out, " ordered ({})", ordered.join(", "));
+        }
+        if !project.operands.is_empty() {
+            self.out.push_str(" operand (");
+            for (ordinal, operand) in project.operands.iter().enumerate() {
+                if ordinal > 0 {
+                    self.out.push_str(", ");
+                }
+                match &operand.source {
+                    OperandSourceDecl::Parameter { parameter, at, within, norm } => {
+                        self.out.push_str(&parameter.name);
+                        if let Some(at) = at {
+                            let _ = write!(self.out, " at ({})", at.name);
+                        }
+                        if let Some([first, count]) = within {
+                            let _ = write!(self.out, " within ({}, {})", first.name, count.name);
+                        }
+                        self.norm(norm.as_ref());
+                    }
+                    OperandSourceDecl::Values(function) => {
+                        let _ = write!(self.out, "values ({})", function.name);
+                    }
+                    OperandSourceDecl::Emitted(_) => self.out.push_str("emitted"),
+                }
+                if let Some(tiles) = &operand.tiles {
+                    self.out.push_str(" tiles (");
+                    self.expr(tiles, 0);
+                    self.out.push(')');
+                }
+            }
+            self.out.push(')');
+        }
+        if !project.emits.is_empty() {
+            self.out.push(' ');
+            self.emits(&project.emits);
+        }
+        self.out.push('\n');
+        self.conditions(&project.guard);
+        for mapping in &project.mappings {
+            self.indent();
+            let _ = writeln!(self.out, "restate {}", mapping.name);
+        }
+        for restated in &project.restated {
+            self.indent();
+            self.out.push_str("restate ");
+            if let Some(launch) = &restated.launch {
+                let _ = write!(self.out, "{} ", launch.name);
+            }
+            self.native_param(&restated.param);
+            self.out.push('\n');
+        }
+    }
+
+    fn projection(&mut self, p: &ProjectionDecl) {
+        let _ = writeln!(self.out, "projection {} for {}:", p.name.name, p.target.name);
+        self.level += 1;
+        for term in &p.terms {
+            self.indent();
+            let _ = write!(self.out, "let {} = ", term.item.name.name);
+            self.expr(&term.item.value, 0);
+            self.variants(&term.variants);
+            self.out.push('\n');
+        }
+        if !p.params.is_empty() {
+            self.indent();
+            let params = p.params.iter().map(|param| param.item.clone()).collect::<Vec<_>>();
+            let variants = p.params.iter().map(|param| param.variants.clone()).collect::<Vec<_>>();
+            self.native_params(&params, &variants);
+        }
+        for constraint in &p.constraints {
+            self.indent();
+            self.out.push_str("where ");
+            self.expr(&constraint.item, 0);
+            self.variants(&constraint.variants);
+            self.out.push('\n');
+        }
+        for scratch in &p.scratch {
+            match scratch {
+                ProjectionScratchDecl::One(one) => {
+                    self.indent();
+                    self.native_scratch(&one.item);
+                    self.variants(&one.variants);
+                    self.out.push('\n');
+                }
+                ProjectionScratchDecl::Each(each) => {
+                    self.indent();
+                    self.out.push_str("each W:\n");
+                    self.level += 1;
+                    for one in each {
+                        self.indent();
+                        self.native_scratch(&one.item);
+                        self.variants(&one.variants);
+                        self.out.push('\n');
+                    }
+                    self.level -= 1;
+                }
+            }
+        }
+        for launch in &p.launches {
+            self.launch(&launch.launch, &launch.variants, &launch.param_variants);
+        }
+        for mapping in &p.mappings {
+            self.indent();
+            let _ = writeln!(self.out, "mapping {}:", mapping.name.name);
+            self.level += 1;
+            for restated in &mapping.restated {
+                self.indent();
+                self.out.push_str("restate ");
+                if let Some(launch) = &restated.launch {
+                    let _ = write!(self.out, "{} ", launch.name);
+                }
+                self.native_param(&restated.param);
+                self.out.push('\n');
+            }
+            self.level -= 1;
+        }
+        self.level -= 1;
+    }
+
+    fn native_default(&mut self, default: &NativeDefaultDecl) {
+        match default {
+            NativeDefaultDecl::Value(value) => self.expr(value, 0),
+            NativeDefaultDecl::Least(condition) => {
+                self.out.push_str("least where ");
+                self.expr(condition, 0);
+            }
+            NativeDefaultDecl::Greatest(condition) => {
+                self.out.push_str("greatest where ");
+                self.expr(condition, 0);
+            }
+        }
+    }
+
+    fn native_param(&mut self, param: &NativeParamDecl) {
+        if param.arithmetic {
+            self.out.push_str("arithmetic ");
+        }
+        if param.form {
+            self.out.push_str("form ");
+        }
+        let values = param.values.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let _ = write!(self.out, "{} in [{values}] default ", param.name.name);
+        self.native_default(&param.default);
+        if let Some(reference) = &param.reference {
+            self.out.push_str(" reference ");
+            self.native_default(reference);
+        }
+    }
+
+    fn native_params(&mut self, params: &[NativeParamDecl], variants: &[Vec<Ident>]) {
         self.out.push_str("params (");
-        self.list(params, |p, param| {
-            if param.arithmetic {
-                p.out.push_str("arithmetic ");
-            }
-            if param.form {
-                p.out.push_str("form ");
-            }
-            let values = param
-                .values
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = write!(p.out, "{} in [{values}] default ", param.name.name);
-            match &param.default {
-                NativeDefaultDecl::Value(value) => p.expr(value, 0),
-                NativeDefaultDecl::Least(condition) => {
-                    p.out.push_str("least where ");
-                    p.expr(condition, 0);
-                }
-                NativeDefaultDecl::Greatest(condition) => {
-                    p.out.push_str("greatest where ");
-                    p.expr(condition, 0);
-                }
+        let gated = params.iter().enumerate().collect::<Vec<_>>();
+        self.list(&gated, |p, &(ordinal, param)| {
+            p.native_param(param);
+            if let Some(variants) = variants.get(ordinal) {
+                p.variants(variants);
             }
         });
         self.out.push_str(")\n");

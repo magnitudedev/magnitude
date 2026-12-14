@@ -23,19 +23,28 @@
 // host-shared words are plain pointers, accessed by `streaming_load` and
 // `streaming_store`.
 #define STREAMING_FN __device__ __forceinline__
+
+// `value` % `divisor` of a step counter by the flight depth, and `value` /
+// `divisor` of a byte count by a part size whose quotient is below 2^32.
+__device__ __forceinline__ unsigned long long streaming_modulo(unsigned long long value, unsigned long long divisor) {
+    return value % divisor;
+}
+__device__ __forceinline__ unsigned streaming_narrow_quotient(unsigned long long value, unsigned long long divisor) {
+    return unsigned(value / divisor);
+}
 #define STREAMING_WORDS_PARAM , const seismic_words_t &seismic_words_value
 #define STREAMING_WORDS_ARG , seismic_words_value
 #define STREAMING_SYSTEM_WORDS int *
 #define STREAMING_SYSTEM_READ const int *
 #define STREAMING_DEVICE_WORDS int *
 #define STREAMING_DEVICE_READ const int *
+#define STREAMING_ATOMIC_WORDS int *
 #define STREAMING_THREAD
 #define STREAMING_AT(handle, index) ((handle) + (index))
 #define STREAMING_GROUP_PARAM int *streaming_group
 #define STREAMING_GROUP(index) streaming_group[index]
 #define STREAMING_GROUP_ADD(index, value) atomicAdd(&streaming_group[index], value)
-#define STREAMING_RECORDS_READ const unsigned char *
-#define STREAMING_RECORDS unsigned char *
+#define STREAMING_RECORDS const unsigned char *
 
 using element::u32;
 using element::u64;
@@ -49,6 +58,12 @@ __device__ __forceinline__ void streaming_store(int *word, int value) {
     *reinterpret_cast<volatile int *>(word) = value;
 }
 
+// Relaxed non-volatile store to host-shared memory for bulk records (e.g.
+// `keys`) that the host reads only after step completion or a system release.
+__device__ __forceinline__ void streaming_store_relaxed(int *word, int value) {
+    *word = value;
+}
+
 // An acquire load of a host-shared word at system scope.
 __device__ __forceinline__ int streaming_load_acquire(const int *word) {
     int value;
@@ -56,8 +71,14 @@ __device__ __forceinline__ int streaming_load_acquire(const int *word) {
     return value;
 }
 
-// One 64-bit access of the u64 at an even word, at system scope: an acquire
-// load, and a release store.
+// One 64-bit access of the u64 at an even word, at system scope: a relaxed
+// load, an acquire load, and a release store.
+__device__ __forceinline__ unsigned long long streaming_load_u64(const int *word) {
+    unsigned long long value;
+    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(word));
+    return value;
+}
+
 __device__ __forceinline__ unsigned long long streaming_load_u64_acquire(const int *word) {
     unsigned long long value;
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(word) : "memory");
@@ -68,12 +89,50 @@ __device__ __forceinline__ void streaming_store_u64_release(int *word, unsigned 
     asm volatile("st.release.sys.global.u64 [%0], %1;" : : "l"(word), "l"(value) : "memory");
 }
 
+// Acquire fence at system scope: orders prior relaxed system loads before
+// subsequent accesses without draining unrelated posted stores.
+__device__ __forceinline__ void streaming_acquire_fence() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
 __device__ __forceinline__ int streaming_device_load(const int *word) {
     return *word;
 }
 
 __device__ __forceinline__ void streaming_device_store(int *word, int value) {
     *word = value;
+}
+
+__device__ __forceinline__ int streaming_atomic_load(const int *word) {
+    int value;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(value) : "l"(word) : "memory");
+    return value;
+}
+
+__device__ __forceinline__ void streaming_atomic_store(int *word, int value) {
+    asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" : : "l"(word), "r"(value) : "memory");
+}
+
+__device__ __forceinline__ int streaming_atomic_add(int *word, int value) {
+    return atomicAdd(word, value);
+}
+
+__device__ __forceinline__ int streaming_atomic_max(int *word, int value) {
+    return atomicMax(word, value);
+}
+
+__device__ __forceinline__ void streaming_spin_pause() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(500u);
+#endif
+}
+
+__device__ __forceinline__ int streaming_atomic_exchange(int *word, int value) {
+    return atomicExch(word, value);
+}
+
+__device__ __forceinline__ void streaming_device_fence() {
+    __threadfence();
 }
 
 __device__ __forceinline__ void streaming_system_fence() {
@@ -175,6 +234,42 @@ __device__ __forceinline__ void copy_rows(const unsigned char *from, unsigned lo
         copy_rows_as<unsigned short>(from, from_stride, to, to_stride, rows, bytes, thread, threads);
     else
         copy_rows_as<unsigned char>(from, from_stride, to, to_stride, rows, bytes, thread, threads);
+}
+
+// Widens `M` rows of `H` elements of activation type `A` into the step's
+// mapped host `site_rows` slot using coalesced 16-byte system-relaxed stores
+// when aligned, falling back to scalar `put_system` otherwise. Caller issues
+// `streaming_publish_barrier()` and `streaming_system_fence()` after.
+template <class A>
+__device__ __forceinline__ void copy_site_rows(const typename A::storage *norm, unsigned long long norm_stride0,
+                                               unsigned long long norm_stride1, const element::Out<element::F32> &rows,
+                                               unsigned long long slot_offset, unsigned long long site_stride1,
+                                               unsigned long long site_stride2, unsigned long long M,
+                                               unsigned long long H) {
+    float *site_base = reinterpret_cast<float *>(const_cast<element::u8 *>(rows.stored(slot_offset)));
+    if (site_stride2 == 1ull && norm_stride1 == 1ull && (H & 3ull) == 0ull && (site_stride1 & 3ull) == 0ull &&
+        (reinterpret_cast<unsigned long long>(site_base) & 15ull) == 0ull) {
+        const unsigned long long h4 = H >> 2ull;
+        const unsigned long long count4 = M * h4;
+        for (unsigned long long i = threadIdx.x; i < count4; i += blockDim.x) {
+            const unsigned long long m = i / h4, n4 = (i % h4) << 2ull;
+            const typename A::storage *src = norm + m * norm_stride0 + n4;
+            const float v0 = A::load(__ldcg(src + 0));
+            const float v1 = A::load(__ldcg(src + 1));
+            const float v2 = A::load(__ldcg(src + 2));
+            const float v3 = A::load(__ldcg(src + 3));
+            float *dst = site_base + m * site_stride1 + n4;
+            asm volatile("st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};"
+                         :: "l"(dst), "f"(v0), "f"(v1), "f"(v2), "f"(v3) : "memory");
+        }
+    } else {
+        const unsigned long long count = M * H;
+        for (unsigned long long i = threadIdx.x; i < count; i += blockDim.x) {
+            const unsigned long long m = i / H, n = i % H;
+            rows.put_system(slot_offset + m * site_stride1 + n * site_stride2,
+                            A::load(__ldcg(norm + m * norm_stride0 + n * norm_stride1)));
+        }
+    }
 }
 
 } // namespace streaming

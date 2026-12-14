@@ -160,10 +160,12 @@ pub(crate) fn fixture_header(name: &str) -> Vec<u8> {
 
 /// A directory whose permissions deny reading it, restored when dropped so the temporary tree can
 /// be removed.
-pub(crate) struct LockedDirectory(std::path::PathBuf);
+pub(crate) struct LockedDirectory(#[cfg_attr(not(unix), allow(dead_code))] std::path::PathBuf);
 
 impl LockedDirectory {
-    /// Locks `path`, or `None` when it stays readable, as it does for root, so a test can skip.
+    /// Locks `path`, or `None` when it stays readable (such as for root or on non-Unix platforms),
+    /// so a test can skip.
+    #[cfg(unix)]
     pub(crate) fn lock(path: &Path) -> Option<Self> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(path).unwrap();
@@ -171,11 +173,20 @@ impl LockedDirectory {
         let locked = Self(path.to_path_buf());
         std::fs::read_dir(path).is_err().then_some(locked)
     }
+
+    /// Non-Unix platforms do not support POSIX mode `0o000` directory locks.
+    #[cfg(not(unix))]
+    pub(crate) fn lock(_path: &Path) -> Option<Self> {
+        None
+    }
 }
 
 impl Drop for LockedDirectory {
     fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
     }
 }

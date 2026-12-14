@@ -1,6 +1,7 @@
 import * as Command from "@effect/platform/Command"
 import * as FileSystem from "@effect/platform/FileSystem"
 import { Effect, Option, Schema } from "effect"
+import { availableParallelism } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { DesktopBuildFailed } from "./desktop"
@@ -9,7 +10,7 @@ import { ReleaseArtifactSchema } from "../../src/contracts"
 import { sha256File } from "../../src/macos-app"
 import { LINUX_GLIBC_MINIMUM, LinuxPackageFormat, linuxPackageArchitecture, linuxPackageVersion, pacmanPackageIdentity } from "../../src/linux-package"
 import { linuxDesktopInstaller } from "../../src/targets"
-import { refreshDesktopDatabase, reloadSystemd, removeServerGrant, renderLinuxMaintainerScripts, renderPacmanInstallScript, restoreServerGrant } from "./linux-maintainer-scripts"
+import { refreshDesktopDatabase, reloadSystemd, removeServerGrant, renderLinuxMaintainerScripts, renderPacmanInstallScript, writeConvertedServerUnit } from "./linux-maintainer-scripts"
 import { verifyLinuxElfDirectory } from "./linux-elf"
 import { linuxPolkitActions, linuxSystemFiles } from "./linux-system-files"
 
@@ -32,8 +33,7 @@ const PackageFields = {
 const DebianOptions = Schema.Struct({ options: Schema.Struct({ ...PackageFields, compression: Schema.Literal("none"), depends: Schema.Array(Schema.String), scripts: Schema.Record({ key: Schema.String, value: Schema.String }) }) })
 const RpmOptions = Schema.Struct({ options: Schema.Struct({ ...PackageFields, requires: Schema.Array(Schema.String), license: Schema.String, specTemplate: Schema.String }) })
 
-/** `%u` passes an opened `magnitude://` link, which the MIME type routes here. */
-export const linuxDesktopEntry = `[Desktop Entry]\nName=Magnitude\nComment=Discover and run local models\nExec=${LINUX_DESKTOP_PACKAGE_NAME} %u\nIcon=${LINUX_DESKTOP_PACKAGE_NAME}\nType=Application\nTerminal=false\nStartupNotify=true\nStartupWMClass=${LINUX_DESKTOP_PACKAGE_NAME}\nCategories=Development;\nMimeType=x-scheme-handler/magnitude;\n`
+export const linuxDesktopEntry = `[Desktop Entry]\nName=Magnitude\nComment=Discover and run local models\nExec=${LINUX_DESKTOP_PACKAGE_NAME}\nIcon=${LINUX_DESKTOP_PACKAGE_NAME}\nType=Application\nTerminal=false\nStartupNotify=true\nStartupWMClass=${LINUX_DESKTOP_PACKAGE_NAME}\nCategories=Development;\n`
 const packageDescription = "Discover and run local models"
 const packageMaintainer = "Magnitude <founders@magnitude.dev>"
 const packageHomepage = "https://magnitude.dev"
@@ -98,7 +98,7 @@ export const validateLinuxSystemFiles = (paths: readonly string[], entry: (path:
     return yield* new DesktopBuildFailed({ message: "Linux installer must not contain global build-ID links that can conflict with other applications" })
   }
   if (paths.some(path => path === "etc/sudoers.d" || path.startsWith("etc/sudoers.d/") || path === "etc/sudoers")) {
-    return yield* new DesktopBuildFailed({ message: "Linux installer must not contain a sudoers rule; `magnitude server setup` writes it" })
+    return yield* new DesktopBuildFailed({ message: "Linux installer must not contain a sudoers rule" })
   }
   for (const file of linuxSystemFiles) {
     const found = entry(file.path)
@@ -240,7 +240,7 @@ const buildElectronInstaller = (options: LinuxInstallerOptions & { readonly form
   const specTemplate = join(stage, "desktop.spec.ejs")
   const spec = yield* fs.readFileString(join(root, "packages/release/resources/linux/desktop.spec.ejs"))
   yield* fs.writeFileString(specTemplate, spec.replaceAll("@MAGNITUDE_INSTALL_BEGIN@", begin).replaceAll("@MAGNITUDE_INSTALL_END@", end).replaceAll("@MAGNITUDE_REMOVE_SERVER_GRANT@", removeServerGrant)
-    .replaceAll("@MAGNITUDE_RESTORE_SERVER_GRANT@", restoreServerGrant).replaceAll("@MAGNITUDE_RELOAD_SYSTEMD@", reloadSystemd).replaceAll("@MAGNITUDE_REFRESH_DESKTOP_DATABASE@", refreshDesktopDatabase)
+    .replaceAll("@MAGNITUDE_CONVERT_SERVER_UNIT@", writeConvertedServerUnit).replaceAll("@MAGNITUDE_RELOAD_SYSTEMD@", reloadSystemd).replaceAll("@MAGNITUDE_REFRESH_DESKTOP_DATABASE@", refreshDesktopDatabase)
     .replaceAll("@MAGNITUDE_SYSTEM_INSTALL@", linuxSystemFiles.map(file => `install -D -m ${file.mode.toString(8).padStart(4, "0")} '${file.source}' '%{buildroot}/${file.path}'`).join("\n"))
     .replaceAll("@MAGNITUDE_SYSTEM_FILES@", linuxSystemFiles.map(file => `%attr(${file.mode.toString(8).padStart(4, "0")},root,root) /${file.path}`).join("\n")))
   const desktopTemplate = join(stage, "magnitude.desktop.ejs")
@@ -351,7 +351,9 @@ const buildPacmanPackage = (options: LinuxInstallerOptions, stage: string, paylo
     "--options=!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link", ...owner, ".PKGINFO", ".INSTALL", ...roots)
   yield* fs.chmod(join(tree, ".MTREE"), 0o644)
   const candidate = join(stage, linuxDesktopInstaller(options.arch === "arm64" ? "linux-arm64-gnu" : "linux-x64-gnu", "pacman", options.version, options.revision))
-  yield* run("Could not create the pacman package", "bsdtar", "-cf", candidate, "--zstd", "--options=zstd:compression-level=19",
+  const threads = Math.max(1, availableParallelism())
+  yield* run("Could not create the pacman package", "bsdtar", "-cf", candidate, "--zstd",
+    `--options=zstd:compression-level=9,zstd:threads=${threads}`,
     ...owner, ".MTREE", ".PKGINFO", ".INSTALL", ...roots)
   return candidate
 })
@@ -364,7 +366,10 @@ export const buildLinuxDesktopInstaller = (options: LinuxInstallerOptions) => Ef
   const payload = join(stage, "application")
   yield* fs.copy(resolve(options.app), payload)
   // The package's glibc floor holds only while no payload binary needs a newer symbol version.
-  yield* Effect.tryPromise(() => verifyLinuxElfDirectory(options.arch === "arm64" ? "linux-arm64-gnu" : "linux-x64-gnu", payload))
+  yield* Effect.tryPromise({
+    try: () => verifyLinuxElfDirectory(options.arch === "arm64" ? "linux-arm64-gnu" : "linux-x64-gnu", payload),
+    catch: cause => new DesktopBuildFailed({ message: cause instanceof Error ? cause.message : String(cause) }),
+  })
   yield* fs.writeFileString(join(payload, "resources/update-package.json"), yield* Schema.encode(Schema.parseJson(Schema.Struct({ format: LinuxPackageFormat })))({ format: options.format }))
   yield* fs.copyFile(join(root, "packages/release/resources/linux/launch.sh"), join(payload, "launch"))
   yield* fs.chmod(join(payload, "launch"), 0o755)

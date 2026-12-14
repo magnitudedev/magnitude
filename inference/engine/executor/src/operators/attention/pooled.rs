@@ -32,12 +32,13 @@
 //! are separate graphs, so the picks and the pool cross between them as the
 //! launch-scoped tables they bind, as the launch's bound controls do.
 
-use super::graph::PickedReads;
+use super::graph::{IndexerWeights, PickedReads};
 use crate::operators::scalar;
-use super::split::{AttentionBlock, AttentionTopology, Candidates, IndexedReals, IndexedSource, OwnReals, OwnRows, Plane, both};
+use super::split::{AttentionBlock, AttentionTopology, Candidates, IndexedPart, IndexedSource, OwnPart, Plane};
 use crate::planning::{RoundingArguments, axis};
 use super::selection::{
-    self, IndexerClass, IndexerEntries, IndexerInputs, KeyWrite, Projection, ProjectionInput,
+    self, IndexerClass, IndexerElements, IndexerEntries, IndexerInputs, KeyWrite, Projection, ProjectionInput,
+    segment,
 };
 use crate::operators::InputForm;
 use crate::programs::graph::{GraphError, draft::GraphDraft};
@@ -46,17 +47,18 @@ use crate::programs::native_target_graph::PackedWeight;
 use crate::{CandidatesBinding, PickedBinding};
 use magnitude_family_contracts::{Indexer, Pool, PooledRows};
 use magnitude_kernels::{attention_append_dense, attention_project, indexer_keys, pool_rows, widen_rows};
-use seismic::{Argument, Dim, Element, NativeGraphClassSlice, NativePort, WorkflowTensor, WorkflowTensorView};
+use seismic::{Argument, Dim, Element, NativePort, WorkflowTensor, WorkflowTensorView};
 
 /// An own source's rows' entries at one graph class: the `u` and `g`
 /// projections (the query and gate segments), their widening to the F32
-/// rows the pooling reads where they are published in A (an ungated pool),
-/// the pooling, and its index keys' projection and write.
+/// rows the key projection reads at rate 1 (where `u` is published in A for
+/// `attention_append_dense`), the pooling, and its index keys' projection and
+/// write.
 pub(crate) struct PooledEntries<'a, G: GraphDraft + 'a> {
-    pub project: G::Binding<'a, attention_project::Entry>,
-    pub widen: G::Binding<'a, widen_rows::Entry>,
+    pub project: G::Ranged<'a, attention_project::Entry>,
+    pub widen: Option<G::Binding<'a, widen_rows::Entry>>,
     pub pool: PoolEntry<'a, G>,
-    pub key_project: G::Binding<'a, attention_project::Entry>,
+    pub key_project: G::Ranged<'a, attention_project::Entry>,
     pub keys: G::Binding<'a, indexer_keys::Entry>,
 }
 
@@ -133,92 +135,91 @@ impl<'a, G: GraphDraft + 'a> Clone for PickedEntries<'a, G> {
 /// source's rows' (the `u | g` projection over `x` under the input norm,
 /// its index keys' over the F32 latent: no norm, a zero-row view of the key
 /// norm; at rate 1 over `u` under the pooled rows' norm), and its indexer's
-/// query over `qr` under the low-rank query's norm and head weights over
-/// `x`; and whether it produces a candidate pool. Each reads its input in
-/// A; the index projections are published in A, and `u | g` in F32 for a
+/// ([`IndexerElements`]: admission holds an index-list source's indexer to
+/// the query rank). The `u | g` projection is published in F32 for a
 /// softmax-gated pool (whose pooling is F32 from its projections on) and in
 /// A otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PickedElements {
-    /// The indexer the layer runs itself.
-    pub indexer: crate::IndexerBinding,
+    pub indexer: IndexerElements,
     pub rows: Option<PooledElements>,
-    /// The low-rank query's rank, the width of the `qr` rows the indexer's
-    /// query projects.
-    pub query_rank: u64,
-    pub query_project: [(&'static str, Element); 7],
-    pub weights_project: Option<[(&'static str, Element); 7]>,
 }
 
 /// An own source's rows' projections' elements (`PickedElements::rows`),
 /// and its pooling, which names its pooling entry ([`PoolEntry`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PooledElements {
-    pub project: [(&'static str, Element); 7],
-    pub key_project: [(&'static str, Element); 7],
+    pub project: [(&'static str, Element); 10],
+    pub key_project: [(&'static str, Element); 10],
     pub pooling: Pooling,
 }
 
 impl PickedElements {
     /// `None` for a binding without an indexer of its own (no index-list
-    /// source, or a reused one). An indexer's query reads the low-rank
-    /// query's `qr` rows: admission (`operators::attention`) holds an
-    /// index-list source's indexer to `IndexerInput::QueryRank`, which
-    /// `Decoder::validate` holds to a low-rank query.
+    /// source, or a reused one).
     pub(crate) fn of(binding: crate::AttentionBinding) -> Option<Self> {
         let picked = binding.picked?;
         let indexer = picked.indexer()?;
-        let low_rank = binding
-            .low_rank_query
-            .expect("an admitted indexer reads the low-rank query's rows");
         let activation = binding.activation;
-        let segment = |norm, weight| {
-            [
-                ("NW", norm),
-                ("QW", weight),
-                ("GW", weight),
-                ("KW", weight),
-                ("VW", weight),
-                ("A", activation),
-                ("Y", activation),
-            ]
-        };
         Some(Self {
-            indexer,
+            indexer: IndexerElements::of(binding, indexer, false),
             rows: match picked {
                 // A mean or identity pool's absent gate segment binds a
                 // zero-row view of the projection, at its element (as
                 // `attention::binding`'s absent segments bind the query's).
-                PickedBinding::Own(pooled) => Some(PooledElements {
-                    project: [
-                        ("NW", binding.norm),
-                        ("QW", pooled.projection),
-                        ("GW", pooled.gate.unwrap_or(pooled.projection)),
-                        ("KW", pooled.projection),
-                        ("VW", pooled.projection),
-                        ("A", activation),
-                        ("Y", if pooled.gate.is_some() { Element::f32() } else { activation }),
-                    ],
-                    key_project: match Pooling::of(pooled.rate) {
-                        Pooling::Grouped => segment(pooled.key_norm, pooled.key),
-                        Pooling::Identity => segment(pooled.norm, pooled.key),
-                    },
-                    pooling: Pooling::of(pooled.rate),
-                }),
+                PickedBinding::Own(pooled) => {
+                    let pooling = Pooling::of(pooled.rate);
+                    Some(PooledElements {
+                        project: tokens_project(
+                            activation,
+                            binding.norm,
+                            pooled.projection,
+                            pooled.gate,
+                            pooling,
+                        ),
+                        key_project: match pooling {
+                            Pooling::Grouped => segment(activation, pooled.key_norm, pooled.key, activation),
+                            Pooling::Identity => segment(activation, pooled.norm, pooled.key, activation),
+                        },
+                        pooling,
+                    })
+                }
                 PickedBinding::Reindex { .. } | PickedBinding::Reused => None,
             },
-            query_rank: low_rank.rank,
-            query_project: segment(low_rank.norm, indexer.query),
-            weights_project: indexer
-                .head_weights
-                .map(|weights| segment(binding.norm, weights)),
         })
     }
+}
 
-    /// Whether the indexer produces a candidate pool.
-    pub(crate) fn produces(&self) -> bool {
-        matches!(self.indexer.candidates, CandidatesBinding::Produce(_))
-    }
+/// The `u | g` projection's elements over `x` under the input norm `norm`:
+/// `u` through `projection` and, gated, `g` through `gate` (a mean pool's
+/// absent gate a zero-row view of the projection), published in F32 for any
+/// grouped pool (`Pooling::Grouped`, both gated and ungated mean) so
+/// `pool_rows` reads `u` directly without a `widen_rows` launch, and in A
+/// only for an identity pool (`Pooling::Identity`, whose `u` goes to
+/// `attention_append_dense` in A).
+pub(crate) fn tokens_project(
+    activation: Element,
+    norm: Element,
+    projection: Element,
+    gate: Option<Element>,
+    pooling: Pooling,
+) -> [(&'static str, Element); 10] {
+    let published = match pooling {
+        Pooling::Grouped => Element::f32(),
+        Pooling::Identity => activation,
+    };
+    [
+        ("NW", norm),
+        ("QW", projection),
+        ("GW", gate.unwrap_or(projection)),
+        ("KW", projection),
+        ("VW", projection),
+        ("IQW", projection),
+        ("IKW", projection),
+        ("A", activation),
+        ("Y", published),
+        ("IY", published),
+    ]
 }
 
 /// An own source's rows' weights: the pooled rows' projection, gate
@@ -234,14 +235,11 @@ pub(crate) struct PooledWeights {
 }
 
 /// An indexing source's weights: its own rows' (none for a Reindex
-/// source), and its indexer's query, the query heads' own norm (if it has
-/// one) and its head weights (if projected).
+/// source), and its indexer's.
 #[derive(Clone)]
 pub(crate) struct PickedWeights {
     pub rows: Option<PooledWeights>,
-    pub query: PackedWeight,
-    pub query_norm: Option<WorkflowTensor>,
-    pub head_weights: Option<PackedWeight>,
+    pub indexer: IndexerWeights,
 }
 
 /// The Block plane an index-list source's picks address at one graph
@@ -304,8 +302,7 @@ pub(crate) struct PooledWindow {
 /// with what it takes of the attention's input, or a reused source's plane.
 pub(crate) enum Picked<'o, 'v, 'a, G: GraphDraft + 'a> {
     Indexed {
-        source: &'o IndexedSource<Dim>,
-        reals: &'o IndexedReals<Argument<f64>>,
+        indexed: IndexedPart<'o>,
         inputs: PickedInputs<'v, 'a, G>,
     },
     Reused {
@@ -339,7 +336,7 @@ pub(crate) struct PickedInputs<'v, 'a, G: GraphDraft + 'a> {
 impl<'a, G: GraphDraft + 'a> Picked<'_, '_, 'a, G> {
     pub(crate) fn plane(&self) -> &Plane<Dim> {
         match self {
-            Self::Indexed { source, .. } => &source.plane,
+            Self::Indexed { indexed, .. } => &indexed.source.plane,
             Self::Reused { plane } => plane,
         }
     }
@@ -365,34 +362,6 @@ pub(crate) struct IndexPorts {
     pub complete: NativePort,
     pub lists: ListPorts,
     pub own: Option<OwnPorts>,
-}
-
-/// The class scope of a candidate pool's lists, `[rows, blocks + R, 2]`:
-/// the producing indexer's pool table and every node of a restricted
-/// indexer over it, whose spans are the pool's blocks beside the class's
-/// segments.
-pub(crate) const CANDIDATE_LISTS: &str = "candidate_lists";
-
-/// The class slice of a block whose index-list source is `picked`: a
-/// candidate pool's lists ([`CANDIDATE_LISTS`]) take the pool's blocks
-/// beside each of the class's `segments`.
-pub(crate) fn candidate_class_segments(
-    slice: NativeGraphClassSlice,
-    picked: Option<PickedBinding>,
-    segments: impl Iterator<Item = u64>,
-) -> NativeGraphClassSlice {
-    let pool = picked
-        .and_then(|picked| picked.indexer())
-        .and_then(|indexer| match indexer.candidates {
-            CandidatesBinding::All => None,
-            CandidatesBinding::Produce(pool) | CandidatesBinding::Restrict(pool) => Some(pool),
-        });
-    match pool {
-        None => slice,
-        Some(pool) => {
-            slice.scoped(CANDIDATE_LISTS, "R", segments.map(|segments| pool.blocks + segments))
-        }
-    }
 }
 
 /// The table of an indexer's lists.
@@ -456,8 +425,7 @@ fn own_rows<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     topology: &AttentionTopology,
     numbers: &AttentionBlock,
-    own: &OwnRows<Dim>,
-    own_reals: &OwnReals<Argument<f64>>,
+    own: OwnPart<'_>,
     plane_numbers: &Plane<Dim>,
     plane: &mut NativePort,
     entries: PooledEntries<'a, G>,
@@ -470,9 +438,9 @@ fn own_rows<'a, G: GraphDraft + 'a>(
     let form = &topology.form;
     let (rows, width) = (&numbers.rows, &numbers.widths.width);
     let pairs = &numbers.widths.rotary_pairs;
-    let pooled_epsilon = own_reals.epsilon.f32();
+    let pooled_epsilon = own.epsilon.f32();
     let slab_rows = |plane: &Plane<Dim>| scalar::<u32>(&plane.slab_rows, "slab rows");
-    let gt = axis(own.gated);
+    let gt = axis(own.rows.gated);
     let gate_rows = &gt * width;
     // The tokens' `u` and `g` under the input norm, then in F32.
     let empty = weights.projection.weight.slice_leading(0, 0);
@@ -484,7 +452,7 @@ fn own_rows<'a, G: GraphDraft + 'a>(
     );
     let operand = |extent: Option<&Dim>| extent.cloned().unwrap_or(Dim::from(0));
     let projected = graph.enqueue(
-        entries.project,
+        G::pick(entries.project, rows),
         &[
             [
                 ("M", rows.clone()),
@@ -493,6 +461,8 @@ fn own_rows<'a, G: GraphDraft + 'a>(
                 ("GR", gate_rows.clone()),
                 ("K", Dim::from(0)),
                 ("V", Dim::from(0)),
+                ("IQ", Dim::from(0)),
+                ("IK", Dim::from(0)),
                 ("QS", projection.scale.extent.clone()),
                 ("GS", operand(gate_operands.map(|operands| &operands.scale.extent))),
                 ("KS", Dim::from(0)),
@@ -516,6 +486,8 @@ fn own_rows<'a, G: GraphDraft + 'a>(
             },
             key_weight: (&empty).into(),
             value_weight: (&empty).into(),
+            indexer_query_weight: (&empty).into(),
+            indexer_key_weight: (&empty).into(),
             epsilon: inputs.epsilon,
             project_mode: 0.into(),
             query_scale: (&projection.scale.tensor).into(),
@@ -534,26 +506,22 @@ fn own_rows<'a, G: GraphDraft + 'a>(
             value_bound: (&absent).into(),
         },
     )?;
-    let widen = |graph: &mut G, narrow: &WorkflowTensor, columns: &Dim| {
-        Ok::<_, GraphError>(
-            graph
-                .enqueue(
-                    entries.widen,
-                    &[("M", rows.clone()), ("D", columns.clone())],
-                    widen_rows::WorkflowArgs {
-                        rows: narrow.into(),
-                    },
-                )?
-                .value,
-        )
+    // A grouped pool's projections are published directly in F32
+    // (`tokens_project`); an identity pool publishes in A for
+    // `attention_append_dense` and widens `u` to F32 for its key projection.
+    let u = match entries.widen {
+        Some(widen) => graph
+            .enqueue(
+                widen,
+                &[("M", rows.clone()), ("D", width.clone())],
+                widen_rows::WorkflowArgs {
+                    rows: (&projected.r0).into(),
+                },
+            )?
+            .value,
+        None => projected.r0.clone(),
     };
-    // A softmax-gated pool's projections are published in F32
-    // (`PooledElements`); the others' are widened from A.
-    let u = match gate {
-        Some(_) => projected.r0.clone(),
-        None => widen(graph, &projected.r0, width)?,
-    };
-    let rounding = RoundingArguments::of(both(&own.rounding, &own_reals.rounding, "own rows' rounding"))?;
+    let rounding = RoundingArguments::of(own.rounding)?;
     let [components, frequencies, amplitudes] = rotary;
     let norm = weights.norm.reshape(&[Dim::from(1), width.clone()]);
     // The entry's `form`: the row's rotary layout (RA, RT), then `rest`.
@@ -577,7 +545,7 @@ fn own_rows<'a, G: GraphDraft + 'a>(
         ("RA", axis(form.rotary_adjacent)),
         ("RT", axis(form.rotary_trailing)),
     ];
-    let pooling = (entries.pool, own.window.as_ref());
+    let pooling = (entries.pool, own.rows.window.as_ref());
     let (pooled, block_destinations, window) = match pooling {
         // Groups of the rate, the incomplete group's tokens in the Window
         // domain, read through its spans.
@@ -593,8 +561,10 @@ fn own_rows<'a, G: GraphDraft + 'a>(
                     ("TB", plane_numbers.rows.clone()),
                     ("TW", window.rows.clone()),
                     ("GT", gt.clone()),
+                    ("PR", Dim::from(0)),
+                    ("TN", Dim::from(0)),
                     ("R", numbers.segments.clone()),
-                    ("RATE", own.rate.clone()),
+                    ("RATE", own.rows.rate.clone()),
                 ],
             ]
             .concat();
@@ -615,14 +585,16 @@ fn own_rows<'a, G: GraphDraft + 'a>(
             let mut block_rows = plane
                 .tensor_mut()
                 .reshape(&[plane_numbers.rows.clone(), width.clone()]);
-            let form = form_table(&[own.rate.clone(), gt]);
+            let form = form_table(&[own.rows.rate.clone(), gt]);
             let pooled = graph.enqueue(
                 entry,
                 &dimensions,
                 pool_rows::WorkflowArgs {
                     u: (&u).into(),
                     g: (&g).into(),
+                    position: (&norm.slice_leading(0, 0)).into(),
                     norm: (&norm).into(),
+                    bias: (&norm.slice_leading(0, 0)).into(),
                     rotary_components: components.into(),
                     rotary_frequencies: frequencies.into(),
                     rotary_amplitudes: amplitudes.into(),
@@ -746,8 +718,8 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
     let form = &topology.form;
     let widths = &numbers.widths;
     let (rows, width, kv_heads) = (&numbers.rows, &widths.width, &widths.kv_heads);
-    let (index, reals, inputs) = match picked {
-        Picked::Indexed { source, reals, inputs } => (source, reals, inputs),
+    let (indexed, inputs) = match picked {
+        Picked::Indexed { indexed, inputs } => (indexed, inputs),
         Picked::Reused { plane: plane_numbers } => {
             let plane = plane_port(graph, topology.activation, plane_numbers, width)?;
             let picks = graph.port(Element::i32(), &[rows.clone(), widths.picks.clone()])?;
@@ -768,9 +740,9 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
             ));
         }
     };
+    let index = indexed.source;
     let IndexedSource {
         plane: plane_numbers,
-        heads,
         width: index_width,
         top,
         spans,
@@ -780,14 +752,13 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
     let mut plane = plane_port(graph, topology.activation, plane_numbers, width)?;
     let weights = inputs.weights;
     // An own source makes its rows, whose keys its indexer writes.
-    let pooled = match (both(&index.own, &reals.own, "own rows"), inputs.entries.rows, &weights.rows) {
-        (Some((own, own_reals)), Some(entries), Some(rows_weights)) => {
+    let pooled = match (indexed.own, inputs.entries.rows, &weights.rows) {
+        (Some(own), Some(entries), Some(rows_weights)) => {
             let (pooled, ports) = own_rows(
                 graph,
                 topology,
                 numbers,
                 own,
-                own_reals,
                 plane_numbers,
                 &mut plane,
                 entries,
@@ -816,37 +787,22 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
     };
     let pairs = &widths.rotary_pairs;
     let class = IndexerClass {
-        source: index,
+        indexed,
         rows: rows.clone(),
         spans: list_spans.clone(),
         scores: list_scores.clone(),
         rotary_pairs: pairs.clone(),
     };
-    let score_dimensions = [
-        ("M", rows.clone()),
-        ("H", heads.clone()),
-        ("P", pairs.clone()),
-        ("S", index_width - pairs * 2),
-        ("NQ", axis(weights.query_norm.is_some())),
-        (
-            "HW",
-            if weights.head_weights.is_some() {
-                heads.clone()
-            } else {
-                Dim::from(0)
-            },
-        ),
-        ("TB", plane_numbers.rows.clone()),
-        ("R", list_spans.clone()),
-        ("N", list_scores.clone()),
-        ("RA", axis(form.rotary_adjacent)),
-        ("RT", axis(form.rotary_trailing)),
-    ];
+    let score_dimensions = class.score_dimensions(
+        weights.indexer.query_norm.is_some(),
+        weights.indexer.head_weights.is_some(),
+        form.rotary_adjacent,
+        form.rotary_trailing,
+    );
     let entries = inputs.entries.indexer;
     // The lists: the read's visible spans (a launch control), or the pool
-    // table a restricted indexer binds. A pool table's spans, and every
-    // node of a restricted indexer over them, take the pool's blocks beside
-    // the class's segments ([`CANDIDATE_LISTS`]).
+    // table a restricted indexer binds. A pool table's spans take the
+    // pool's blocks beside the class's segments.
     let lists = match &index.candidates {
         Candidates::All => ListPorts::Visible {
             spans: graph.control_for(topology.controls, entries.score, "spans", &score_dimensions)?,
@@ -865,20 +821,13 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
                 "spans",
                 &score_dimensions,
             )?;
-            graph.set_class_scope(Some(CANDIDATE_LISTS));
-            let table = graph.port_for(entries.score, "spans", &pool_dimensions);
-            graph.set_class_scope(None);
             ListPorts::Visible {
                 spans: visible,
-                pool: Some(table?),
+                pool: Some(graph.port_for(entries.score, "spans", &pool_dimensions)?),
             }
         }
-        Candidates::Restrict(_) => {
-            graph.set_class_scope(Some(CANDIDATE_LISTS));
-            ListPorts::Pool(graph.port_for(entries.score, "spans", &score_dimensions)?)
-        }
+        Candidates::Restrict(_) => ListPorts::Pool(graph.port_for(entries.score, "spans", &score_dimensions)?),
     };
-    let restricted = matches!(index.candidates, Candidates::Restrict(_));
     let spans_port = match &lists {
         ListPorts::Visible { spans, .. } | ListPorts::Pool(spans) => spans,
     };
@@ -894,6 +843,7 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
         ],
     )?;
     let query_norm = weights
+        .indexer
         .query_norm
         .as_ref()
         .map(|norm| norm.reshape(&[Dim::from(1), index_width.clone()]));
@@ -902,7 +852,7 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
         .tensor()
         .reshape(&[rows.clone(), list_spans, Dim::from(2)]);
     let complete_view = complete.tensor().reshape(&[rows.clone()]);
-    let head_weights = match (index.head_weights, &weights.head_weights) {
+    let head_weights = match (index.head_weights, &weights.indexer.head_weights) {
         (true, Some(weight)) => Some((
             ProjectionInput {
                 rows: inputs.x.rows,
@@ -961,69 +911,117 @@ pub(crate) fn picked<'a, G: GraphDraft + 'a>(
             }
         },
     );
-    let indexed = selection::indexer(
-        graph,
-        &class,
-        reals,
-        entries,
-        IndexerInputs {
-            query_input: ProjectionInput {
-                rows: inputs.qr.rows,
-                width: inputs.qr.width.clone(),
-                form: inputs.qr.form,
-            },
-            query: Projection {
-                weight: &weights.query.weight,
-                operands: &weights.query.operands,
-                norm: inputs.qr_norm,
-                epsilon: inputs.qr_epsilon,
-            },
-            query_norm: query_norm.as_ref(),
-            head_weights,
-            write,
-            coordinates: &coordinates_view,
-            rotary,
-            rotary_adjacent: form.rotary_adjacent,
-            rotary_trailing: form.rotary_trailing,
-            keys: &mut index_keys,
-            spans: &spans_view,
-            complete: &complete_view,
+    let indexer_inputs = IndexerInputs {
+        query_input: ProjectionInput {
+            rows: inputs.qr.rows,
+            width: inputs.qr.width.clone(),
+            form: inputs.qr.form,
         },
-        constants,
-    )?;
-    if restricted {
-        graph.set_class_scope(None);
-    }
-    // A producing indexer's candidate pool, from its scores over the
-    // read's spans, for the restricted indexers after it.
-    match (&index.candidates, &lists, entries.candidates) {
-        (
-            Candidates::Produce(pool),
-            ListPorts::Visible { pool: Some(stored), .. },
-            Some(candidates),
-        ) => {
-            let made = selection::candidate_pool(
-                graph,
-                &class,
-                pool,
-                entries.topk,
-                candidates,
-                &indexed.scores,
-                &spans_view,
-                &complete_view,
-            )?;
-            graph.store(&made, stored)?;
+        query: Projection {
+            weight: &weights.indexer.query.weight,
+            operands: &weights.indexer.query.operands,
+            norm: inputs.qr_norm,
+            epsilon: inputs.qr_epsilon,
+        },
+        preprojected_query: None,
+        query_norm: query_norm.as_ref(),
+        head_weights,
+        write,
+        coordinates: &coordinates_view,
+        rotary,
+        rotary_adjacent: form.rotary_adjacent,
+        rotary_trailing: form.rotary_trailing,
+        keys: &mut index_keys,
+        spans: &spans_view,
+        complete: &complete_view,
+    };
+    let total_rows = rows.fixed();
+    let produces = matches!(index.candidates, Candidates::Produce(_));
+    let align_rows = selection::pooled_align_rows(top.fixed(), produces);
+    let chunk_m = selection::indexer_row_tile(total_rows, list_scores.fixed(), align_rows);
+    let (picks_view, stored) = if chunk_m >= total_rows {
+        let indexed = selection::indexer(
+            graph,
+            &class,
+            entries,
+            indexer_inputs,
+            selection::Picks::Rows,
+            constants,
+        )?;
+        // A producing indexer's candidate pool, from its scores over the
+        // read's spans, for the restricted indexers after it.
+        match (&index.candidates, &lists, entries.candidates) {
+            (
+                Candidates::Produce(pool),
+                ListPorts::Visible { pool: Some(stored), .. },
+                Some(candidates),
+            ) => {
+                let made = selection::candidate_pool(
+                    graph,
+                    &class,
+                    pool,
+                    entries.topk,
+                    candidates,
+                    &indexed.scores,
+                    &spans_view,
+                    &complete_view,
+                )?;
+                graph.store(&made, stored)?;
+            }
+            (Candidates::All | Candidates::Restrict(_), _, None) => {}
+            _ => return Err("an indexer's candidate pool, its table and its entries disagree".into()),
         }
-        (Candidates::All | Candidates::Restrict(_), _, None) => {}
-        _ => return Err("an indexer's candidate pool, its table and its entries disagree".into()),
-    }
-    // The launch's picks table of the read, for the later layers reusing
-    // them.
-    let stored = graph.port(Element::i32(), &[rows.clone(), top.clone()])?;
-    graph.store(&indexed.picks, &stored)?;
+        // The launch's picks table of the read, for the later layers reusing
+        // them.
+        let stored = graph.port(Element::i32(), &[rows.clone(), top.clone()])?;
+        graph.store(&indexed.picks, &stored)?;
+        (indexed.picks.reshape(&[rows.clone(), top.clone()]), stored)
+    } else {
+        // Row-tiled selection: project queries/head weights and write keys once,
+        // then tile `indexer_score` -> `rows_topk` (-> `candidate_pool`) across
+        // aligned row chunks whose temporary workspaces alias onto ~144 MiB.
+        let produce = match (&index.candidates, &lists, entries.candidates) {
+            (
+                Candidates::Produce(pool),
+                ListPorts::Visible { pool: Some(pool_port), .. },
+                Some(candidates),
+            ) => Some((pool, pool_port, candidates)),
+            (Candidates::All | Candidates::Restrict(_), _, None) => None,
+            _ => return Err("an indexer's candidate pool, its table and its entries disagree".into()),
+        };
+        let stored = graph.port(Element::i32(), &[rows.clone(), top.clone()])?;
+        let prepared = selection::prepare_score(graph, &class, entries, indexer_inputs, constants)?;
+        let step = usize::try_from(chunk_m).expect("chunk_m fits usize");
+        for start in (0..total_rows).step_by(step) {
+            let end = (start + chunk_m).min(total_rows);
+            let chunk_scores = prepared.score_chunk(graph, entries, start, end)?;
+            let chunk_picks = prepared.topk_chunk(
+                graph,
+                entries,
+                &chunk_scores,
+                selection::Picks::Rows,
+                start,
+                end,
+            )?;
+            graph.store_slice(&chunk_picks, &stored, start)?;
+            if let Some((pool, pool_port, candidates)) = produce {
+                let chunk_pool = prepared.candidate_pool_chunk(
+                    graph,
+                    pool,
+                    entries.topk,
+                    candidates,
+                    &chunk_scores,
+                    start,
+                    end,
+                )?;
+                graph.store_slice(&chunk_pool, pool_port, start)?;
+            }
+        }
+        (stored.tensor().reshape(&[rows.clone(), top.clone()]), stored)
+    };
     Ok((
         picked_reads(
-            indexed.picks.reshape(&[rows.clone(), top.clone()]),
+            picks_view,
             &plane,
             plane_numbers,
             kv_heads,

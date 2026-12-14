@@ -20,6 +20,12 @@ const GetCatalog = query(
   { staleTime: Infinity, gcTime: Infinity }
 );
 
+const GetRecommendations = query(
+  Rpcs.getRecommendations,
+  (client) => client.models.getRecommendations,
+  { staleTime: Infinity, gcTime: Infinity }
+);
+
 const GetSlots = query(Rpcs.getSlots, (client) => client.models.getSlots, {
   staleTime: Infinity,
   gcTime: Infinity,
@@ -83,9 +89,9 @@ const SyncLocalModel = mutation(
   }
 );
 
-const DownloadCatalogComponent = mutation(
-  Rpcs.downloadCatalogComponent,
-  (client) => client.models.downloadCatalogComponent,
+const DownloadModelPart = mutation(
+  Rpcs.downloadModelPart,
+  (client) => client.models.downloadModelPart,
   {
     scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
     synchronize: () => synchronizeCatalog,
@@ -134,6 +140,12 @@ const StopActiveLocalModel = mutation(
   }
 );
 
+const StopLocalModel = mutation(Rpcs.stopModel, (client) => client.models.stopModel, {
+  scope: ({ modelId }) =>
+    Mutation.MutationScope(`local-model-residency:${modelId}`),
+  synchronize: () => synchronizeCatalog,
+});
+
 const LoadSlot = mutation(Rpcs.loadSlot, (client) => client.models.loadSlot, {
   scope: ({ slotId }) =>
     Mutation.MutationScope(`model-slot-instance:${slotId}`),
@@ -154,12 +166,19 @@ const PreviewSlotLoad = query(
 const SearchHuggingFaceModels = query(
   Rpcs.searchHuggingFaceModels,
   (client) => client.models.searchHuggingFaceModels,
-  { staleTime: "1 minute" }
+  { staleTime: "5 minutes", gcTime: "10 minutes" }
+);
+
+/** A listed repository's check, kept while its commit is the one listed: a commit's files never change. */
+const CheckHuggingFaceRepository = query(
+  Rpcs.checkHuggingFaceRepository,
+  (client) => client.models.checkHuggingFaceRepository,
+  { staleTime: "10 minutes", gcTime: "15 minutes" }
 );
 
 /**
- * The same inspection as it goes: the latest progress, then the inspection, which stays cached so
- * reopening the repository shows it at once.
+ * The one candidate inspection, as it goes: the latest progress, then the inspection, which stays
+ * cached so reopening the repository shows it at once.
  */
 const StreamModelCandidateInspection = streamQuery(
   Rpcs.streamModelCandidateInspection,
@@ -167,9 +186,22 @@ const StreamModelCandidateInspection = streamQuery(
   { reduce: (_, update): CandidateInspectionUpdate => update, gcTime: "5 minutes" }
 );
 
+/** The candidate inspection once it is done, kept so reopening the repository shows it at once. */
+const InspectModelCandidate = query(
+  Rpcs.inspectModelCandidate,
+  (client) => client.models.inspectModelCandidate,
+  { staleTime: "5 minutes", gcTime: "5 minutes" }
+);
+
 const ListDrafterCandidates = query(
   Rpcs.listDrafterCandidates,
   (client) => client.models.listDrafterCandidates,
+  { staleTime: "1 minute" }
+);
+
+const ListContextRungs = query(
+  Rpcs.listContextRungs,
+  (client) => client.models.listContextRungs,
   { staleTime: "1 minute" }
 );
 
@@ -193,6 +225,15 @@ const AddHuggingFaceModel = mutation(
 const SetModelDrafter = mutation(
   Rpcs.setModelDrafter,
   (client) => client.models.setModelDrafter,
+  {
+    scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
+    synchronize: () => synchronizeCatalog,
+  }
+);
+
+const SetModelContext = mutation(
+  Rpcs.setModelContext,
+  (client) => client.models.setModelContext,
   {
     scope: ({ modelId }) => Mutation.MutationScope(`local-model:${modelId}`),
     synchronize: () => synchronizeCatalog,
@@ -243,28 +284,34 @@ export const Models = Group.make({
   GetServingUsage,
   ListServableModels,
   GetCatalog,
+  GetRecommendations,
   GetSlots,
   GetLocalEnvironment,
   PreviewSlotLoad,
   SearchHuggingFaceModels,
+  CheckHuggingFaceRepository,
   StreamModelCandidateInspection,
+  InspectModelCandidate,
   ListDrafterCandidates,
+  ListContextRungs,
   ListModelLocations,
   RefreshCatalog,
   AssignSlot,
   ClearSlot,
   SetFavorite,
   SyncLocalModel,
-  DownloadCatalogComponent,
+  DownloadModelPart,
   CancelLocalModelSync,
   AcknowledgeLocalModelSyncFailure,
   RemoveLocalModel,
   LoadLocalModel,
   StopActiveLocalModel,
+  StopLocalModel,
   LoadSlot,
   StopSlot,
   AddHuggingFaceModel,
   SetModelDrafter,
+  SetModelContext,
   HideModel,
   UnhideModel,
   AddModelFolder,

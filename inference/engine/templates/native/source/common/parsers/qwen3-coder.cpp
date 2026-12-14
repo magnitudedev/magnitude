@@ -33,6 +33,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
+        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
     };
@@ -45,11 +46,28 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
+        // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4),
+        // unlike "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is off.
+        bool compact_think = false;
+        if (supports_reasoning) {
+            autoparser::generation_params probe;
+            probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
+            probe.add_generation_prompt = true;
+            probe.enable_thinking       = false;
+            try {
+                compact_think = string_ends_with(
+                    common_chat_template_render_prompt(tmpl, probe).generation_prompt,
+                    "<think></think>");
+            } catch (const std::exception &) {
+                // a template that cannot render without thinking keeps the default layout
+            }
+        }
+
         data.generation_prompt = GEN_PREFIX;
         if (supports_reasoning) {
-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
+            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += "\n</think>\n\n";
+                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
@@ -59,6 +77,31 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         data.prompt += data.generation_prompt;
     }
 
+    const bool reasoning_disabled = inputs.enable_thinking.has_value() && !*inputs.enable_thinking;
+    if (supports_reasoning && reasoning_disabled && !inputs.has_continuation()) {
+        const auto pos = data.generation_prompt.rfind("<think>");
+        if (pos != std::string::npos &&
+            data.generation_prompt.find("</think>", pos + 7) == std::string::npos &&
+            trim_whitespace(data.generation_prompt.substr(pos + 7)).empty()) {
+            data.generation_prompt += "</think>";
+            data.prompt            += "</think>";
+        }
+    }
+
+    const auto think_pos = data.generation_prompt.rfind("<think>");
+    const bool reasoning_closed_in_prefix =
+        supports_reasoning && reasoning_disabled && !inputs.has_continuation() &&
+        think_pos != std::string::npos &&
+        data.generation_prompt.find("</think>", think_pos + 7) != std::string::npos;
+    const bool thinking_opened =
+        supports_reasoning && !reasoning_closed_in_prefix &&
+        think_pos != std::string::npos &&
+        data.generation_prompt.find("</think>", think_pos + 7) == std::string::npos;
+    const bool parse_reasoning = supports_reasoning && extract_reasoning && !reasoning_closed_in_prefix;
+    const std::string parser_prefix = reasoning_closed_in_prefix ? data.generation_prompt : GEN_PREFIX;
+    const std::string parser_key    = reasoning_closed_in_prefix ? data.generation_prompt : (thinking_opened ? "<think>" : "");
+
+    common_chat_apply_cached_parser(tmpl, inputs, parser_key, data, [&](common_chat_params & data) {
     std::vector<std::string> tool_call_starts = { "<tool_call>" };
 
     if (is_qwen3_coder) {
@@ -72,21 +115,25 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
-        auto generation_prompt = p.literal(GEN_PREFIX);
+        auto generation_prompt = p.literal(parser_prefix);
 
         auto reasoning = p.eps();
-        if (supports_reasoning && extract_reasoning) {
+        if (parse_reasoning) {
+            // Reasoning closes with </think>, at a tool call, or with the output.
             reasoning = p.optional("<think>" + p.space() +
                                    p.rule("reasoning-text", p.reasoning(p.until_one_of({ "</think>", "<tool_call>" }))) +
-                                   (p.literal("</think>") | p.peek(p.literal("<tool_call>"))));
+                                   (p.literal("</think>") | p.peek(p.literal("<tool_call>")) | p.end()));
         }
 
         // Response format parser. Without tool calls, only </think> closes
         // reasoning: an implicit close before a tool call has no GBNF form
         // here and would let reasoning run into the response.
         if (has_response_format) {
+            if (reasoning_closed_in_prefix) {
+                return generation_prompt << p.content(p.schema(p.json(), "response-format", inputs.json_schema));
+            }
             auto response_reasoning = p.eps();
-            if (supports_reasoning && extract_reasoning) {
+            if (parse_reasoning) {
                 response_reasoning = p.optional("<think>" + p.space() + p.reasoning(p.until("</think>")) + "</think>");
             }
             return generation_prompt + (response_reasoning << p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
@@ -196,8 +243,10 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(calls, min_calls, 1));
             auto content    = p.rule("content-text", p.content(p.until_one_of(tool_call_starts)));
 
-            auto body = reasoning << p.text_before_calls(content, inputs.tool_choice) << tool_calls;
-            if (supports_reasoning && extract_reasoning) {
+            auto body = reasoning_closed_in_prefix
+                ? (p.text_before_calls(content, inputs.tool_choice) << tool_calls)
+                : (reasoning << p.text_before_calls(content, inputs.tool_choice) << tool_calls);
+            if (parse_reasoning) {
                 // GBNF has no lookahead. Reasoning closed implicitly by a tool
                 // call is exactly reasoning followed directly by the calls;
                 // rendering the peek as empty would let reasoning run into
@@ -208,16 +257,17 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
                 std::string text          = min_calls == 0 ? " space content-text space" : " space";
                 std::string before_calls  = think + " (\"</think>\"" + text + ")?";
                 std::string without_calls = closed + text;
-                // Reasoning the generation prompt opens is only reasoning: it
-                // closes before the turn ends, as the parser requires of text
-                // it has streamed as reasoning. Otherwise it may be skipped.
-                if (data.generation_prompt.find("<think>") == std::string::npos) {
+                // Reasoning the generation prompt opens is only reasoning:
+                // content follows only its close. Otherwise it may be skipped.
+                if (!thinking_opened) {
                     before_calls += " |" + text;
                     without_calls = "(" + closed + ")?" + text;
                 }
                 std::string grammar = "((" + before_calls + ") tool-calls";
                 if (min_calls == 0) {
-                    grammar += " | " + without_calls;
+                    // Without a required call, the output may also end in
+                    // reasoning that never closes.
+                    grammar += " | " + without_calls + " | " + think;
                 }
                 body = p.gbnf(body, grammar + ")");
             }
@@ -225,6 +275,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
         }
 
         // Content only parser
+        if (reasoning_closed_in_prefix) {
+            return generation_prompt + p.content(p.rest());
+        }
         return generation_prompt + (reasoning << p.content(p.rest()));
     });
 
@@ -243,6 +296,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             }
         }
     }
+    });
 
     return data;
 }

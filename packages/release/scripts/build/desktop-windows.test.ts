@@ -21,12 +21,19 @@ describe("Windows installer file contract", () => {
   })
   it("uses one payload list for extraction and handle-relative removal", async () => {
     const result = await Effect.runPromise(renderWindowsInstaller(template, input))
-    expect(result).toContain('File "/oname=app.asar" "payload\\000001.bin"')
+    expect(result).toContain('File "/oname=app.asar" "payload\\resources\\app.asar"')
     expect(result).toContain('RemovePayload(w "resources\\app.asar", i 0)')
     expect(result).toContain('RemovePayload(w "resources", i 1)')
     expect(result).toContain('VIProductVersion "1.2.3.36"')
+    expect(result).toContain('VIAddVersionKey "CompanyName" "Magnitude AI Inc."')
+    expect(result).toContain('VIAddVersionKey "OriginalFilename" "magnitude-desktop-windows-x64-1.2.3-alpha.1.exe"')
     expect(result).toContain('!define MAGNITUDE_VERSION "1.2.3-alpha.1"')
+    expect(result).toContain('!define MAGNITUDE_PUBLISHER "Magnitude AI Inc."')
     expect(result).not.toContain('Delete "$INSTDIR')
+  })
+  it("renders the ARM64 installer OriginalFilename when host is windows-arm64-msvc", async () => {
+    const result = await Effect.runPromise(renderWindowsInstaller(template, { ...input, host: "windows-arm64-msvc" }))
+    expect(result).toContain('VIAddVersionKey "OriginalFilename" "magnitude-desktop-windows-arm64-1.2.3-alpha.1.exe"')
   })
   it("records the exact owned payload and generated records with directories in removal order", async () => {
     const inventory = await Effect.runPromise(renderWindowsInstallationInventory({ ...input, files: ["Magnitude.exe", "resources/nested/model.txt"] }))
@@ -50,26 +57,32 @@ describe("Windows installer file contract", () => {
   })
 })
 
-describe("Windows installer link handler", () => {
+describe("Windows installer link registration", () => {
   const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
   const install = script.slice(script.indexOf('Section "Magnitude"'), script.indexOf("SectionEnd"))
   const uninstall = script.slice(script.indexOf('Section "Uninstall"'))
-  it("registers magnitude:// for the current user on every installation and update", () => {
-    expect(script).toContain('!define PROTOCOLKEY "Software\\Classes\\magnitude"')
+  it("registers no magnitude:// handler, and removes an earlier version's only while it names this installation", () => {
+    expect(script).not.toContain('WriteRegStr HKCU "${PROTOCOLKEY}"')
     const registration = install.slice(install.indexOf("installed:"))
-    expect(registration).toContain('WriteRegStr HKCU "${PROTOCOLKEY}" "URL Protocol" ""')
-    expect(registration).toContain(`WriteRegStr HKCU "\${PROTOCOLKEY}\\shell\\open\\command" "" '"$INSTDIR\\Magnitude.exe" "%1"'`)
-  })
-  it("removes the handler on uninstall only while it names this installation", () => {
-    expect(uninstall).toContain(`\${If} $9 == '"$INSTDIR\\Magnitude.exe" "%1"'\n    DeleteRegKey HKCU "\${PROTOCOLKEY}"`)
-    expect(install).not.toContain("DeleteRegKey")
+    expect(registration).toContain(`\${If} $9 == '"$INSTDIR\\Magnitude.exe" "%1"'\n    DeleteRegKey HKCU "\${PROTOCOLKEY}"`)
+    expect(uninstall).not.toContain("PROTOCOLKEY")
   })
 })
 
 describe("Windows installer stage", () => {
   const script = Effect.runSync(renderWindowsInstaller(readFileSync(join(import.meta.dirname, "../../resources/windows/desktop.nsi"), "utf8"), input))
   const install = script.slice(script.indexOf('Section "Magnitude"'), script.indexOf("SectionEnd"))
-  it("removes the stage after a fresh install moves the payload out", () => {
+  it("checks native architecture unconditionally before acquiring ownership", () => {
+    const onInit = script.slice(script.indexOf("Function .onInit"), script.indexOf("FunctionEnd", script.indexOf("Function .onInit")))
+    const archCheck = onInit.indexOf('::CheckNativeArchitecture(w "${TARGET_ARCH}")')
+    const lease = onInit.indexOf("!insertmacro Lease")
+    expect(archCheck).toBeGreaterThan(-1)
+    expect(lease).toBeGreaterThan(archCheck)
+    expect(onInit.slice(0, archCheck)).not.toContain('${If} "${TARGET_ARCH}" == "arm64"')
+    expect(onInit).toContain("Download the Windows ARM64 installer instead.")
+    expect(onInit).toContain("Download the Windows x64 installer instead.")
+  })
+    it("removes the stage after a fresh install moves the payload out", () => {
     const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'))
     expect(fresh.slice(0, fresh.indexOf("ClearErrors"))).toContain("Call CleanupStage")
   })
@@ -90,6 +103,17 @@ describe("Windows installer stage", () => {
     const failure = install.slice(install.indexOf("replacementRegistrationFailed:"), install.indexOf("registrationFailed:", install.indexOf("replacementRegistrationFailed:") + 1))
     expect(failure.indexOf("::RollbackReplacement(")).toBeGreaterThan(-1)
     expect(failure.indexOf("Call CleanupStage")).toBeGreaterThan(failure.indexOf("::RollbackReplacement("))
+  })
+  it("sets MUI installer/uninstaller icons, DPI awareness, and DisplayIcon on both fresh install and upgrade", () => {
+    expect(script).toContain("ManifestDPIAware true")
+    expect(script).toContain('!define MUI_ICON "Magnitude.ico"')
+    expect(script).toContain('!define MUI_UNICON "Magnitude.ico"')
+    expect(script).not.toMatch(/^\s*(Icon|UninstallIcon)\s+/m)
+    const update = install.slice(install.indexOf('${If} $PreviousVersion != ""'), install.indexOf('Rename "$Stage" "$INSTDIR"'))
+    const fresh = install.slice(install.indexOf('Rename "$Stage" "$INSTDIR"'), install.indexOf("replacementRegistrationFailed:"))
+    expect(update).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')
+    expect(update.indexOf('"DisplayIcon"')).toBeLessThan(update.indexOf('"DisplayVersion"'))
+    expect(fresh).toContain('WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\\Magnitude.exe,0"')
   })
 })
 

@@ -7,9 +7,16 @@ import {
   type ChatRetryPayload,
   generateMessageId,
   latestResponse,
+  MAX_FILE_UPLOAD_BYTES,
+  MAX_IMAGE_FILE_UPLOAD_BYTES,
+  MAX_MESSAGE_UPLOAD_BYTES,
+  MAX_MESSAGE_UPLOAD_COUNT,
+  MAX_TEXT_FILE_UPLOAD_BYTES,
   type MessageId,
+  type RawMessageUpload,
   RequestedResponseSettings,
   type ResponseReasoningEffort,
+  responseExceedsContext,
   responseStatus,
   type ServingModelId,
   type SessionId,
@@ -28,14 +35,72 @@ export interface ChatRequest {
   readonly settings: RequestedResponseSettings
 }
 
+/** A file chosen in the composer, waiting to be sent. */
+export interface PendingUpload {
+  readonly key: string
+  readonly name: string
+  readonly upload: RawMessageUpload
+  readonly previewUrl: Option.Option<string>
+}
+
+export type UploadKind = "image" | "text" | "pdf" | "unsupported"
+
+/** A file currently being read before it joins the composer's staged uploads. */
+export interface PreparingUpload {
+  readonly key: string
+  readonly name: string
+  readonly size: number
+  readonly kind: UploadKind
+}
+
+const megabytes = (bytes: number) => `${Math.round(bytes / (1024 * 1024))} MB`
+const kilobytes = (bytes: number) => `${Math.round(bytes / 1024)} KB`
+const base64DecodedBytes = (data: string) => {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0
+  return Math.max(0, Math.floor((data.length * 3) / 4) - padding)
+}
+const uploadBytes = (item: PendingUpload | PreparingUpload) =>
+  "upload" in item ? base64DecodedBytes(item.upload.data) : item.size
+
+/** Why a file cannot join a message's attachments, if it cannot: unsupported type, too many files, too large a file, or too much together. */
+export const uploadProblem = (
+  current: ReadonlyArray<PendingUpload | PreparingUpload>,
+  file: { readonly name: string; readonly size: number; readonly kind: UploadKind },
+): Option.Option<string> => {
+  if (file.kind === "unsupported") {
+    return Option.some(`${file.name} is not a supported file type. Attach PNG, JPEG, or WebP images, PDFs, or plain text/code files.`)
+  }
+  if (current.length >= MAX_MESSAGE_UPLOAD_COUNT) {
+    return Option.some(`A message can carry up to ${MAX_MESSAGE_UPLOAD_COUNT} files, so ${file.name} was not attached.`)
+  }
+  if (file.kind === "image" && file.size > MAX_IMAGE_FILE_UPLOAD_BYTES) {
+    return Option.some(`${file.name} is larger than ${megabytes(MAX_IMAGE_FILE_UPLOAD_BYTES)}, the most an image can be, so it was not attached.`)
+  }
+  if (file.kind === "text" && file.size > MAX_TEXT_FILE_UPLOAD_BYTES) {
+    return Option.some(`${file.name} is larger than ${kilobytes(MAX_TEXT_FILE_UPLOAD_BYTES)}, the most a text file can be, so it was not attached.`)
+  }
+  if (file.kind === "pdf" && file.size > MAX_FILE_UPLOAD_BYTES) {
+    return Option.some(`${file.name} is larger than ${megabytes(MAX_FILE_UPLOAD_BYTES)}, the most a PDF can be, so it was not attached.`)
+  }
+  if (current.reduce((sum, pending) => sum + uploadBytes(pending), 0) + file.size > MAX_MESSAGE_UPLOAD_BYTES) {
+    return Option.some(`Attachments to one message can total up to ${megabytes(MAX_MESSAGE_UPLOAD_BYTES)}, so ${file.name} was not attached.`)
+  }
+  return Option.none()
+}
+
+export const hasPendingImageUpload = (uploads: ReadonlyArray<PendingUpload>): boolean =>
+  uploads.some((pending) => pending.upload.type === "raw_image_clipboard" || pending.upload.type === "raw_image_file")
+
 export interface ChatDraft {
   readonly text: string
+  readonly uploads: ReadonlyArray<PendingUpload>
   /** The settings chosen for the next request, over the chat's own. */
   readonly settings: Partial<ChatRequestSettings>
-  /** The latest submission: its response and the text it sent. */
+  /** The latest submission: its response, text, and uploads. */
   readonly submitted: {
     readonly id: MessageId
     readonly text: string
+    readonly uploads: ReadonlyArray<PendingUpload>
   } | null
 }
 
@@ -58,20 +123,26 @@ export const chatRequest = ({ model, reasoningEffort, ...settings }: ChatRequest
 /** Presentation drafts survive navigation without copying the watched chat. */
 export const selectedChat = Atom.keepAlive(Atom.make<SessionId | null>(null))
 export const chatDraft = Atom.family((id: SessionId | null) =>
-  Atom.keepAlive(Atom.make<ChatDraft>({ text: "", settings: {}, submitted: null }))
+  Atom.keepAlive(Atom.make<ChatDraft>({ text: "", uploads: [], settings: {}, submitted: null }))
+)
+/** File reads in progress for a chat's composer, including reads started before navigating away. */
+export const chatUploadPreparations = Atom.family((id: SessionId | null) =>
+  Atom.keepAlive(Atom.make<ReadonlyArray<PreparingUpload>>([]))
 )
 
-/** Sends text as a new message, with new IDs for the message and its response. */
+/** Sends text and optional uploads as a new message, with new IDs for the message and its response. */
 export const chatSend = (
   chatId: SessionId,
   text: string,
-  request: ChatRequest
+  request: ChatRequest,
+  uploads: ReadonlyArray<RawMessageUpload> = [],
 ): Effect.Effect<ChatMessagePayload> =>
   Effect.map(Effect.all([generateMessageId, generateMessageId]), ([messageId, responseId]) => ({
     chatId,
     messageId,
     responseId,
     text,
+    uploads,
     ...request,
   }))
 
@@ -87,14 +158,38 @@ export const completeChatSubmission = (
   draft: ChatDraft,
   text: string,
   id: MessageId,
-  retry: boolean
-): ChatDraft => ({
-  ...draft,
-  text: !retry && draft.text === text ? "" : draft.text,
-  submitted: { id, text },
-})
+  retry: boolean,
+  uploads: ReadonlyArray<PendingUpload> = [],
+): ChatDraft => {
+  const sameUploads =
+    draft.uploads.length === uploads.length &&
+    draft.uploads.every((item, index) => item.key === uploads[index]?.key)
+  return {
+    ...draft,
+    text: !retry && draft.text === text ? "" : draft.text,
+    uploads: !retry && sameUploads ? [] : draft.uploads,
+    submitted: { id, text, uploads },
+  }
+}
 
-/** A failed response restores its captured input only while the next draft is still empty. */
+const restoresFailed = (draft: ChatDraft, last: ChatAssistantMessage | undefined): boolean =>
+  draft.text === "" &&
+  draft.uploads.length === 0 &&
+  last !== undefined &&
+  responseStatus(last) === "failed" &&
+  !responseExceedsContext(last) &&
+  last.id === draft.submitted?.id
+
+/**
+ * A failed response restores its captured input only while the next draft is still empty, so it can be edited and sent
+ * again. One that outgrew the context is not: sending into the same chat can't succeed, so the input goes to the new
+ * chat its response offers instead.
+ */
 export const chatComposerText = (draft: ChatDraft, last: ChatAssistantMessage | undefined): string =>
-  draft.text ||
-  (last !== undefined && responseStatus(last) === "failed" && last.id === draft.submitted?.id ? draft.submitted.text : "")
+  draft.text || (restoresFailed(draft, last) ? draft.submitted!.text : "")
+
+export const chatComposerUploads = (
+  draft: ChatDraft,
+  last: ChatAssistantMessage | undefined,
+): ReadonlyArray<PendingUpload> =>
+  draft.uploads.length > 0 ? draft.uploads : restoresFailed(draft, last) ? draft.submitted!.uploads : []

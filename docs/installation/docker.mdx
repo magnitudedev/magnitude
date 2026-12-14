@@ -3,7 +3,7 @@ title: "Docker"
 description: "Run Magnitude as a container with the official image."
 ---
 
-The official image, `magnitudedev/magnitude`, runs Magnitude as a server: the OpenAI and Anthropic compatible API at `:10100/inference/v1` and `:10100/inference/anthropic`, the browser app at `:10100`, and the `magnitude` CLI through `docker exec`. It is the same product as a [remote server](/remote-server), packaged for people who run everything in containers.
+The official image, `magnitudedev/magnitude`, runs Magnitude as a server: the OpenAI and Anthropic compatible API at `:10100/inference/v1` and `:10100/inference/anthropic`, the browser app at `:10100`, and the `magnitude` CLI through `docker exec`. It is the same as the [CLI-only install](/installation/cli-only), packaged for people who run everything in containers.
 
 The image runs on x64 and ARM64; Docker picks the right one. One image serves CPU, NVIDIA CUDA, and Vulkan GPUs.
 
@@ -84,9 +84,9 @@ docker logs magnitude
 </Step>
 <Step title="Download a model">
 ```sh
-docker exec magnitude magnitude catalog recommendations --preference balanced --limit 5
-docker exec magnitude magnitude catalog pull "MODEL_ID"
-docker exec magnitude magnitude models status "MODEL_ID"
+docker exec magnitude magnitude models recommend --limit 5
+docker exec magnitude magnitude models pull "MODEL_ID"
+docker exec magnitude magnitude models show "MODEL_ID"
 ```
 </Step>
 <Step title="Use it">
@@ -128,7 +128,7 @@ For AMD and Intel GPUs, replace the `deploy` block with `devices: ["/dev/dri:/de
 
 ## The network key
 
-In a container, network access is on by default: Magnitude listens on all of the container's interfaces and requires a key from every caller outside the container. Requests through a published port count as coming from another device.
+In a container, network access is on by default: Magnitude listens on all of the container's interfaces and requires a key from every caller outside the container. Requests through a published port count as coming from another device. In Docker, this key authorizes both inference requests and signing in to the container's browser app at `:10100` (so bind `-p 127.0.0.1:10100:10100` if only the host should reach the container).
 
 - **Let Magnitude make one:** as in [Run it](#run-it), the first start generates a key, saves it in the volume, and prints it once in `docker logs magnitude`. Recreating the container on the same volume keeps it. Read it again with:
 
@@ -158,7 +158,7 @@ Requests that send the key are accepted under any host name, so other containers
 
 ## Memory limits
 
-With a memory limit, such as `-m 8g` or a Kubernetes `resources.limits.memory`, Magnitude counts the limit as the container's memory and fits models to it. It keeps 2 GB or a tenth of the limit in reserve, whichever is larger, so even the smallest catalog models need a limit of about 5 GB. `docker exec magnitude magnitude hardware` shows the memory Magnitude sees.
+With a memory limit, such as `-m 8g` or a Kubernetes `resources.limits.memory`, Magnitude counts the limit as the container's memory and fits models to it. It keeps 2 GB or a tenth of the limit in reserve, whichever is larger, so even the smallest recommended models need a limit of about 5 GB. `docker exec magnitude magnitude hardware` shows the memory Magnitude sees.
 
 ## Data and permissions
 

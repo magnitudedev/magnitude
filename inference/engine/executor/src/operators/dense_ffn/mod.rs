@@ -11,11 +11,18 @@ use magnitude_family_contracts::{
 };
 use seismic::Element;
 
-/// The gated activations `dense_expand` computes.
+/// The activations `dense_expand` (gated) and `dense_up` (plain) compute.
 pub(super) fn admit(dense: &DenseFfn) -> Result<(), PlanError> {
     match dense.up {
         FeedForwardUp::Gated {
             activation: ActivationFunction::Silu | ActivationFunction::GeluTanh,
+            ..
+        }
+        | FeedForwardUp::Plain {
+            activation:
+                ActivationFunction::Silu
+                | ActivationFunction::GeluTanh
+                | ActivationFunction::ReluSquared,
             ..
         } => Ok(()),
         _ => Err(PlanError::Unsupported("feed-forward activation")),
@@ -29,6 +36,19 @@ pub(crate) fn activation_code(function: ActivationFunction) -> i32 {
         ActivationFunction::Silu => 0,
         ActivationFunction::GeluTanh => 1,
         ActivationFunction::ReluSquared => 2,
+    }
+}
+
+/// The feed-forward entries' `activation` code for a [`FeedForwardUp`]:
+/// 3 (SITU) when `GluLimit::Softcap` is active, else [`activation_code`].
+pub(crate) fn activation_code_for(up: &FeedForwardUp) -> i32 {
+    if matches!(
+        up.limit(),
+        Some(magnitude_family_contracts::GluLimit::Softcap { .. })
+    ) {
+        3
+    } else {
+        activation_code(up.activation())
     }
 }
 
@@ -62,23 +82,28 @@ pub(super) fn binding(
     scalable: impl Fn(WeightKind) -> Result<ScalableWeight, PlanError>,
     activation: Element,
 ) -> Result<DenseBinding, PlanError> {
-    let (gate, up, down) = (
-        scalable(WeightKind::DenseGate)?,
+    let gate = dense
+        .up
+        .gate()
+        .is_some()
+        .then(|| scalable(WeightKind::DenseGate))
+        .transpose()?;
+    let (up, down) = (
         scalable(WeightKind::DenseUp)?,
         scalable(WeightKind::DenseDown)?,
     );
     Ok(DenseBinding {
         features: dense.intermediate,
-        function: activation_code(dense.up.activation()),
+        function: activation_code_for(&dense.up),
         limit: dense.up.limit(),
         norm: lookup(WeightKind::InputNorm)?,
-        gate: gate.element,
+        gate: gate.map(|gate| gate.element),
         up: up.element,
         down: down.element,
         activation,
         tail: tail(output, &lookup)?,
         scales: DenseScales {
-            gate: gate.scale,
+            gate: gate.map_or(0, |gate| gate.scale),
             up: up.scale,
             down: down.scale,
         },

@@ -1,40 +1,46 @@
-//! A file miss's landing into the host tier (routed.seismic's
-//! `routed_tier_wait`): the expert's stored record, read into a landing
-//! record (a staging record, `source::Records`), is converted piece by
-//! piece into a ready tier record of its group in the bank's resident form
-//! (`RowConversion::piece`, pieces of whole stored tiles of at most
-//! [`CONVERSION_PIECE`] source bytes), then mapped: the layer's
-//! tier map names it (`tier[e] = t`, a release store, only now that its
-//! bytes are whole). Then each choice that named the expert is answered
-//! (`Answer`): its record word in the request's slot of the layer's file
-//! table, and the slot itself once every absent expert is. A read that
-//! failed maps nothing and answers -1.
+//! A file miss's landing: the expert's stored record, read into a landing
+//! record (a staging record, `source::Records`), becomes a record of its
+//! group in the bank's resident form, then is mapped and each choice that
+//! named it answered (`Answer`): its record word in the request's slot of
+//! the layer's file table, and the slot itself once every absent expert is.
+//! A read that failed lands nothing and answers -1. Who converts it is
+//! fixed by who places the bank's records (`Placer`), never chosen per
+//! request:
 //!
-//! A landing runs on the host compute executor (`compute`), submitted
-//! where the read ends (the read engine's worker that ends it,
-//! `Ticket::on_end`) or by the watcher where the stored record is already
-//! whole in staging: its pieces convert on any of the executor's workers,
-//! then its end maps the record and answers ([`Converting`]), so no host
-//! round trip but the landing itself is on a miss's path. The watcher
-//! learns it afterwards (`Directory::landed`), once its end is recorded
-//! ([`Ended`]).
+//! - **Into a host tier** (`Placer::Tier`, a discrete device), and every
+//!   read ahead's landing (a hint's, the tier fill's, which no launch waits
+//!   on as it lands): the host converts it piece by piece into a ready tier
+//!   record (`RowConversion::piece`, pieces of whole stored tiles of at most
+//!   [`CONVERSION_PIECE`] source bytes, byte-equal to every device's
+//!   repack), then maps it: the layer's tier map names it (`tier[e] = t`, a
+//!   release store, only now that its bytes are whole), then answers. It
+//!   runs on the host compute executor (`compute`), submitted where its
+//!   read ends (the read engine's worker that ends it, `Ticket::on_end`) or
+//!   by the watcher where the stored record is already whole in staging:
+//!   its pieces convert on any of the executor's workers, then its end maps
+//!   the record and answers ([`Converting`]), so no host round trip but the
+//!   landing itself is on a miss's path.
+//! - **Into the bank** (`Placer::Bank`, unified memory), every demand read
+//!   a step's landing launch waits on (`routed_land`): the device converts
+//!   it ([`DeviceLanding`]). Each expert's read ends on its own, and its end
+//!   appends its entry (staging record, bank record) to the layer's landing
+//!   list ([`LandingList`]) and answers its choices, the request's last
+//!   absent expert the slot too; the launch's threadgroups, parked on the
+//!   list's head, convert each entry as it lands, in landing order, while
+//!   the request's later reads run, so past the last read byte only the
+//!   last record's conversion remains on the path. The device stores each
+//!   entry's DONE once its every item is placed, which frees its staging
+//!   record; the device past the launch proves the record's bytes whole,
+//!   which maps it and ends the landing.
 //!
-//! Where the host places (unified memory) a request's misses land at the
-//! site priced sooner (`assessment::ExpertLines::landed`), per request, the
-//! line of each the host's own and the job's: the host's, above, or the
-//! device's ([`DeviceLanding`]): `routed_convert` past the request's
-//! barrier, from staging in place into the bank record. Its read's end
-//! publishes the convert's list and answers; the device past that barrier
-//! proves its bytes whole, which maps the record and ends the landing, the
-//! record and staging held by the directory and the prefetcher as any
-//! landing's until then. A landing no request waits for (a hint's) lands on
-//! the host.
+//! The watcher learns a landing once its end is recorded ([`Ended`],
+//! `Directory::landed`).
 
 use super::compute::Urgency;
 use super::host_records::Grant;
 use super::source::Records;
 use super::watcher::Step;
-use magnitude_kernels::{SlotTable, constants};
+use magnitude_kernels::constants;
 use seismic::cpu::repack::RowConversion;
 
 /// What a choice's source word (SOURCE_RECORD) names, by who places the
@@ -76,94 +82,245 @@ pub(in crate::experts) fn host_source(placer: crate::planning::Placer, record: u
     }
 }
 
-/// The most source bytes one piece of a landing's conversion converts: the
-/// unit the host executor's workers share a record's conversion in, the
-/// size its conversion was measured at (`seismic::cpu::repack`'s
-/// `mma16_record_rate`), whatever size the record was read in.
-const CONVERSION_PIECE: usize = 128 << 10;
-
-/// The words of a layer's barrier's convert (`routed_convert`,
-/// `BankPart::LandingList`, `BankPart::LandingGrids`): its list of the step
-/// and each routed tensor's grid, which the host writes before it answers
-/// the barrier, and the blocks of a record of each grid.
-pub(in crate::experts) struct DeviceWords {
-    pub list: super::Words,
-    pub grids: super::Words,
-    pub rows_groups: i32,
-    pub columns_groups: i32,
-    /// Its list's entries' bounds: staging records into bank records.
-    pub bounds: super::ListBounds,
+/// Derive the per-piece source byte size for host-side expert conversion from
+/// the record's byte size and available worker threads, bounded to a single
+/// L2-resident working set (`<= 256 KiB`) and aligned to at least one quant
+/// tile (`row_bytes`).
+fn conversion_piece_bytes(record_bytes: usize, worker_threads: usize, row_bytes: usize) -> usize {
+    const L2_WORKING_SET: usize = 256 << 10;
+    let workers = worker_threads.max(1);
+    let per_worker = record_bytes.div_ceil(workers).min(L2_WORKING_SET);
+    per_worker.max(row_bytes.max(1))
 }
 
-impl DeviceWords {
-    /// The word of grid `grid`'s axis `axis`.
-    fn grid_word(grid: u64, axis: usize) -> usize {
-        grid as usize * 3 + axis
-    }
+#[cfg(test)]
+mod m16_conversion_piece_tests {
+    use super::*;
 
-    /// The device converts `pairs` (staging record, bank record) at step
-    /// `sequence`'s barrier, past which the grids launch them: its list,
-    /// then its grids, all before the barrier's answer.
-    pub fn publish(&self, sequence: Step, pairs: &[(i32, i32)]) {
-        self.list.publish_list(sequence, pairs, self.bounds);
-        for (grid, groups) in [(constants::ROWS_GRID, self.rows_groups), (constants::COLUMNS_GRID, self.columns_groups)] {
-            self.grids.store(Self::grid_word(grid, 0), groups);
-            self.grids.store(Self::grid_word(grid, 1), pairs.len() as i32);
-            self.grids.store(Self::grid_word(grid, 2), 1);
-        }
-    }
-
-    /// The device is past the barrier the grids launched at: later steps'
-    /// convert launches run nothing.
-    pub fn clear(&self) {
-        for grid in [constants::ROWS_GRID, constants::COLUMNS_GRID] {
-            self.grids.store(Self::grid_word(grid, 1), 0);
-        }
+    #[test]
+    fn conversion_piece_scales_with_record_bytes_and_workers() {
+        // 1 MiB record across 16 workers -> 64 KiB/piece (not hardcoded 128 KiB).
+        assert_eq!(conversion_piece_bytes(1 << 20, 16, 4096), 64 << 10);
+        // 1 MiB record across 4 workers -> 256 KiB/piece (L2-bounded).
+        assert_eq!(conversion_piece_bytes(1 << 20, 4, 4096), 256 << 10);
+        // 8 MiB record across 4 workers -> capped at 256 KiB L2 working set.
+        assert_eq!(conversion_piece_bytes(8 << 20, 4, 4096), 256 << 10);
+        // Never smaller than one quant tile row.
+        assert_eq!(conversion_piece_bytes(2048, 8, 4096), 4096);
     }
 }
 
-/// A landing the device converts at its request's barrier
-/// (`routed_convert`, the priced site `assessment::ExpertLines::landed`):
-/// its read's end publishes its list and answers, and only the device's
-/// passing that barrier proves its bytes whole, so its record stays a
-/// landing's, its staging held, until then ([`Self::end`]). One that drops
+/// A landing launch's landing list (streaming_words.seismic's: a decode
+/// layer's, `routed_land`; a scratch round's of a layer, `routed_round`),
+/// as its one host writer appends to it. Each record whose read landed is
+/// an entry, in landing order: the record it converts from (LANDING_FROM:
+/// a staging or conveyor record, or a scratch slot s as -1 - s), the record
+/// it converts into (LANDING_TO), then the head (LANDING_HEAD: the step's
+/// low word, and the count landed above it) in one 64-bit release store,
+/// so the launch's threadgroups, each parked on the head for the entry it
+/// claimed, convert every entry as it lands. A head whose low word is
+/// another step's counts none: the first entry of a step is its first
+/// head. The device stores an entry's DONE (LANDING_DONE, the step's low
+/// word) once it has placed the entry's every item, so its record
+/// converted from is read; the host never resets it, comparing it with the
+/// step's low word.
+pub(crate) struct LandingList {
+    words: super::Words,
+    /// What an entry may name: its from record below `from` (or one of
+    /// `lent` scratch slots), its to record below `to`.
+    bounds: super::ListBounds,
+    entries: usize,
+    /// The step the head lists and the entries appended for it, one
+    /// appender at a time.
+    head: std::sync::Mutex<(Step, usize)>,
+}
+
+impl LandingList {
+    /// `words`, a landing list of every entry its words hold
+    /// (LANDING_ENTRY), naming records within `bounds`. Words that end
+    /// within an entry are an invariant violation.
+    pub fn new(words: super::Words, bounds: super::ListBounds) -> Self {
+        let (first, stride) = (constants::LANDING_ENTRY(0), constants::LANDING_ENTRY(1) - constants::LANDING_ENTRY(0));
+        let entries = (words.len() as u64 - first) / stride;
+        assert_eq!(constants::LANDING_ENTRY(entries), words.len() as u64, "a landing list's words hold whole entries");
+        Self { words, bounds, entries: entries as usize, head: std::sync::Mutex::new((0, 0)) }
+    }
+
+    /// The most entries the list holds.
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// The word `word` of entry `entry`.
+    fn word(entry: usize, word: u64) -> usize {
+        (constants::LANDING_ENTRY(entry as u64) + word) as usize
+    }
+
+    /// Append `(from, to)` for step `sequence` with zero per-tensor lead
+    /// offsets (used by `routed_round` scratch rounds).
+    pub fn append(&self, sequence: Step, from: i32, to: i32) -> Option<usize> {
+        self.append_with_leads(sequence, from, to, [0, 0, 0])
+    }
+
+    /// Append `(from, to, leads)` for step `sequence`: its entry and per-tensor
+    /// `[gate, up, down]` byte lead offsets inside the staged record, then the
+    /// head counting it. None where the list lists a later step already: the
+    /// device is past this step's launch, which converts nothing more. An
+    /// entry past the list, or a pair outside its bounds, is an invariant
+    /// violation.
+    pub fn append_with_leads(&self, sequence: Step, from: i32, to: i32, leads: [u32; 3]) -> Option<usize> {
+        let mut head = self.head.lock().expect("a landing list's head");
+        if sequence < head.0 {
+            return None;
+        }
+        if sequence > head.0 {
+            *head = (sequence, 0);
+        }
+        let entry = head.1;
+        assert!(entry < self.entries, "landing entry {entry} of a list of {}", self.entries);
+        assert!(self.bounds.admits(from, to), "landing entry {entry}, ({from}, {to}), outside {:?}", self.bounds);
+        self.words.store(Self::word(entry, constants::LANDING_FROM), from);
+        self.words.store(Self::word(entry, constants::LANDING_TO), to);
+        self.words.store(Self::word(entry, constants::LANDING_LEAD_GATE), i32::try_from(leads[0]).expect("gate lead fits i32"));
+        self.words.store(Self::word(entry, constants::LANDING_LEAD_UP), i32::try_from(leads[1]).expect("up lead fits i32"));
+        self.words.store(Self::word(entry, constants::LANDING_LEAD_DOWN), i32::try_from(leads[2]).expect("down lead fits i32"));
+        head.1 += 1;
+        let low = super::watcher::low_word(sequence) as u32;
+        self.words.store_u64(constants::LANDING_HEAD as usize, u64::from(low) | (head.1 as u64) << 32);
+        Some(entry)
+    }
+
+    /// Whether the device stored entry `entry`'s DONE for step `sequence`:
+    /// it placed the entry's every item, so its record converted from is
+    /// read.
+    pub fn done(&self, sequence: Step, entry: usize) -> bool {
+        self.words.load(Self::word(entry, constants::LANDING_DONE)) == super::watcher::low_word(sequence)
+    }
+
+    /// The entries the head counts for step `sequence`, each (from, to), as
+    /// the device reads them.
+    #[cfg(test)]
+    pub fn listed(&self, sequence: Step) -> Vec<(i32, i32)> {
+        let head = self.words.load_u64(constants::LANDING_HEAD as usize);
+        let count = match head as u32 == super::watcher::low_word(sequence) as u32 {
+            true => (head >> 32) as usize,
+            false => 0,
+        };
+        (0..count)
+            .map(|entry| (self.words.load(Self::word(entry, constants::LANDING_FROM)), self.words.load(Self::word(entry, constants::LANDING_TO))))
+            .collect()
+    }
+
+    /// Place entry `entry` as the device does once it converted it: its
+    /// DONE, the step's low word.
+    #[cfg(test)]
+    pub fn place(&self, sequence: Step, entry: usize) {
+        self.words.store(Self::word(entry, constants::LANDING_DONE), super::watcher::low_word(sequence));
+    }
+}
+
+/// Where a [`DeviceLanding`] is: its read running; its entry appended to
+/// its landing list, whose DONE frees its staging record, once seen;
+/// ended.
+enum Device {
+    Reading,
+    Appended { entry: usize, grant: Grant, done: bool },
+    Ended,
+}
+
+/// A miss the device converts (`routed_land`, where the bank places): its
+/// read's end appends its entry to its layer's landing list
+/// ([`Self::append`]) and answers its choices; the launch converts it as
+/// it lands and stores the entry's DONE, which frees its staging record
+/// ([`Self::converted`]); the device past the launch proves its bytes
+/// whole, which maps its record ([`Self::end`]). Until then its record is
+/// a landing's, held by the directory as any landing's. One that drops
 /// without its end never landed, as a [`Converting`].
 pub(in crate::experts) struct DeviceLanding {
-    words: std::sync::Arc<DeviceWords>,
-    file: super::ExchangeTable,
+    list: std::sync::Arc<LandingList>,
     at: super::directory::Point,
-    landing: std::sync::Mutex<Option<Landing>>,
+    state: std::sync::Mutex<Device>,
     ended: Ended,
     account: std::sync::Arc<LandingAccount>,
 }
 
 impl DeviceLanding {
-    /// The device converts a landing of the request of `file` at `at`.
-    pub fn new(words: std::sync::Arc<DeviceWords>, file: super::ExchangeTable, at: super::directory::Point, ended: Ended, account: std::sync::Arc<LandingAccount>) -> Self {
-        Self { words, file, at, landing: std::sync::Mutex::new(None), ended, account }
+    /// The device converts a landing of the request at `at` listed in
+    /// `list`, its layer's.
+    pub fn new(list: std::sync::Arc<LandingList>, at: super::directory::Point, ended: Ended, account: std::sync::Arc<LandingAccount>) -> Self {
+        Self { list, at, state: std::sync::Mutex::new(Device::Reading), ended, account }
     }
 
-    /// Its list is published, `landing` its: it answers next.
-    pub fn converts(&self, landing: Landing) {
-        *self.landing.lock().expect("a device landing") = Some(landing);
+    fn state(&self) -> std::sync::MutexGuard<'_, Device> {
+        self.state.lock().expect("a device landing")
     }
 
-    /// Whether the device is past its convert at `past`: then its record is
-    /// mapped and its end set, or, its step failed, its end set not landed.
+    /// Its read landed whole in staging record `staged` with per-tensor byte
+    /// lead offsets `tensor_leads` (`[gate, up, down]` for gated layers,
+    /// `[up, down]` for ungated layers), for the bank record `grant` takes:
+    /// append its entry. Whether it did: not once the list lists a later step,
+    /// the device past this one's launch, when it ends not landed.
+    pub fn append(&self, grant: Grant, staged: u32, tensor_leads: &[usize]) -> bool {
+        let to_u32 = |lead: usize| u32::try_from(lead).expect("staging lead fits u32");
+        let leads = match tensor_leads {
+            [] => [0, 0, 0],
+            [a] => [to_u32(*a), 0, 0],
+            [up, down] => [0, to_u32(*up), to_u32(*down)],
+            [gate, up, down] => [to_u32(*gate), to_u32(*up), to_u32(*down)],
+            other => panic!("DeviceLanding expects at most 3 routed tensor leads, got {}", other.len()),
+        };
+        let to = i32::try_from(grant.record()).expect("bank records fit i32");
+        let from = i32::try_from(staged).expect("staging records fit i32");
+        let mut state = self.state();
+        assert!(matches!(*state, Device::Reading), "a device landing appends once");
+        match self.list.append_with_leads(self.at.sequence, from, to, leads) {
+            Some(entry) => {
+                *state = Device::Appended { entry, grant, done: false };
+                true
+            }
+            None => {
+                *state = Device::Ended;
+                drop(state);
+                self.ended.set(false);
+                false
+            }
+        }
+    }
+
+    /// Whether the device stored its entry's DONE: its staging record is
+    /// read, and frees.
+    pub fn converted(&self) -> bool {
+        match &mut *self.state() {
+            Device::Appended { entry, done, .. } => {
+                *done = *done || self.list.done(self.at.sequence, *entry);
+                *done
+            }
+            Device::Reading | Device::Ended => false,
+        }
+    }
+
+    /// Whether the device is past its launch at `past`: then its record is
+    /// mapped and its end set landed where the device stored its DONE, else
+    /// (the launch stopped before it: its slot failed, or its wait expired)
+    /// its end set not landed. One still reading ends once its read does.
     pub fn end(&self, past: super::directory::Point) {
         if self.at >= past {
             return;
         }
-        let Some(landing) = self.landing.lock().expect("a device landing").take() else {
+        let mut state = self.state();
+        let Device::Appended { entry, done, .. } = &*state else {
             return;
         };
-        self.words.clear();
-        let failed = self.file.answer_of(self.at.sequence, 0) == Some(super::exchange::Answer::Failed);
-        if !failed {
-            landing.grant.map();
+        let landed = *done || self.list.done(self.at.sequence, *entry);
+        let Device::Appended { grant, .. } = std::mem::replace(&mut *state, Device::Ended) else {
+            unreachable!("matched above");
+        };
+        drop(state);
+        if landed {
+            grant.map();
             self.account.device.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        self.ended.set(!failed);
+        self.ended.set(landed);
     }
 }
 
@@ -181,6 +338,27 @@ impl Drop for DeviceLanding {
 pub(in crate::experts) enum Conversion {
     Stored,
     Rows { conversion: &'static RowConversion, rows: usize, k: usize },
+}
+
+impl Conversion {
+    /// Convert a complete stored record `stored` into the resident byte slice
+    /// `into`, byte-identical to [`LandedRecord::convert`].
+    pub(in crate::experts) fn convert_into(self, stored: &[u8], into: &mut [u8]) {
+        match self {
+            Conversion::Stored => into[..stored.len()].copy_from_slice(stored),
+            Conversion::Rows { conversion, rows, k } => {
+                let row = conversion.source_bytes(conversion.tile(), k);
+                let piece_bytes = conversion_piece_bytes(stored.len(), 1, row);
+                let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1))
+                    .expect("at least one tile a piece");
+                for (from, to) in conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert") {
+                    conversion
+                        .piece(k, rows, from, stored, &mut into[to])
+                        .expect("a tier tensor's pieces convert");
+                }
+            }
+        }
+    }
 }
 
 /// One routed tensor of a group's host tier: its records, and how a stored
@@ -211,19 +389,17 @@ impl TierTensor {
             .stored_row_bytes(k)
             .map(|row| rows.next_multiple_of(conversion.tile()) * row)
             .ok_or_else(|| format!("{form}: the target holds no such row"))?;
-        if (rows * conversion.source_row_bytes(k)) as u64 != stored || converted as u64 > records.bytes() {
+        if conversion.source_bytes(rows, k) as u64 != stored || converted as u64 > records.bytes() {
             return Err(format!("{form}: a stored record does not convert into one tier record"));
         }
         Ok(Self { records, conversion: Conversion::Rows { conversion, rows, k } })
     }
 
-    /// Its record `record` alone, which a landing into it writes: held as
-    /// records of their own (`Records::range`), so a landing in flight holds
-    /// the tensor's storage only through the record it lands in, which a
-    /// shrink keeps in place (`HostRecords::shrink`).
+    /// Its record `record` alone, which a landing into it writes: held
+    /// whole while the landing is in flight, which a shrink never evicts
+    /// (`HostRecords::evictable`).
     pub fn landed(&self, record: u32) -> LandedRecord {
-        let record = u64::from(record);
-        let records = self.records.range(record, record + 1).expect("a committed tier record is records of its own");
+        let records = Records::new(vec![Some(self.records.tensor(u64::from(record)).clone())], self.records.bytes()).expect("a held tier record is a record of its own");
         LandedRecord(Self { records, conversion: self.conversion })
     }
 }
@@ -232,11 +408,12 @@ impl TierTensor {
 pub(in crate::experts) struct LandedRecord(TierTensor);
 
 impl LandedRecord {
-    /// The pieces converting a stored record into a tier record: (stored
-    /// bytes, tier record bytes) of each, every one disjoint from the
-    /// others, together covering the record. As stored, one piece; by a
-    /// row conversion, pieces of whole stored tiles of at most
-    /// [`CONVERSION_PIECE`] source bytes.
+    /// The pieces converting a stored record into a tier record: (what of
+    /// the stored record each reads, tier record bytes), the tier bytes of
+    /// every one disjoint from the others', together covering the record.
+    /// As stored, one piece, its stored bytes; by a row conversion, pieces
+    /// of whole stored tiles of at most [`CONVERSION_PIECE`] source bytes,
+    /// each its rows of the record (`RowConversion::pieces`).
     fn pieces(&self, stored: u64) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         match self.0.conversion {
             Conversion::Stored => {
@@ -244,16 +421,20 @@ impl LandedRecord {
                 vec![(0..bytes, 0..bytes)]
             }
             Conversion::Rows { conversion, rows, k } => {
-                let row = conversion.source_row_bytes(k) * conversion.tile();
-                let tiles = std::num::NonZeroUsize::new((CONVERSION_PIECE / row).max(1))
+                let row = conversion.source_bytes(conversion.tile(), k);
+                let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+                let record_bytes = usize::try_from(stored).unwrap_or(usize::MAX);
+                let piece_bytes = conversion_piece_bytes(record_bytes, workers, row);
+                let tiles = std::num::NonZeroUsize::new((piece_bytes / row).max(1))
                     .expect("at least one tile a piece");
                 conversion.pieces(k, rows, tiles).expect("a tier tensor's rows convert").collect()
             }
         }
     }
 
-    /// Convert piece `(from, to)` of stored record `stored` into the
-    /// record.
+    /// Convert piece `(from, to)` of stored record `stored` (the whole
+    /// record, which a row conversion's piece reads its rows `from` of)
+    /// into the tier record.
     ///
     /// # Safety
     ///
@@ -264,34 +445,36 @@ impl LandedRecord {
         // SAFETY: the caller's; the pieces' ranges are disjoint, so this one
         // alone writes `to`.
         assert!(to.end as u64 <= records.bytes(), "a piece past its tier record");
-        let into = unsafe { std::slice::from_raw_parts_mut(records.address(0).as_ptr().add(to.start), to.len()) };
+        let held = records.hold(0);
+        let into = unsafe { std::slice::from_raw_parts_mut(held.address().as_ptr().add(to.start), to.len()) };
         match *conversion {
             Conversion::Stored => into.copy_from_slice(&stored[from]),
-            Conversion::Rows { conversion, k, .. } => {
-                conversion.piece(k, &stored[from], into).expect("a tier tensor's pieces convert")
+            Conversion::Rows { conversion, rows, k } => {
+                conversion.piece(k, rows, from, stored, into).expect("a tier tensor's pieces convert")
             }
         }
     }
 }
 
-/// One expert's landing, its claim's `grant` (its expert and tier record):
-/// from each routed tensor's staging record (its records, the record and
-/// its stored bytes) into the grant's tier record of the tensor (that
-/// record alone, [`TierTensor::landed`]), then
-/// mapped by the grant ([`Converting`], [`Grant::map`]), from the step its
-/// claim names: where the landing is a parked step's, the first step that
-/// has not resolved the layer, which the device cannot pass before the
-/// landing answers; else the first step not yet begun.
-pub(in crate::experts) struct Landing {
-    pub tensors: Vec<(Records, u64, u64, LandedRecord)>,
-    pub grant: Grant,
+/// One routed tensor of an expert's landing: its staging `records` and record
+/// index `staged`, the `lead` byte offset inside that staging record where the
+/// stored payload begins (`0` unless widened via `AlignedRange`), its stored
+/// `bytes`, and the destination `tier` record.
+pub(in crate::experts) struct LandingTensor {
+    pub staging: Records,
+    pub staged: u64,
+    pub lead: usize,
+    pub bytes: u64,
+    pub tier: LandedRecord,
 }
 
-impl Landing {
-    /// The tier record it lands into.
-    pub fn record(&self) -> u32 {
-        self.grant.record()
-    }
+/// One expert's landing, its claim's `grant` (its expert and tier record):
+/// from each routed tensor's staging record into the grant's tier record of
+/// the tensor (that record alone, [`TierTensor::landed`]), then mapped by the
+/// grant ([`Converting`] / [`PipelinedLanding`], [`Grant::map`]).
+pub(in crate::experts) struct Landing {
+    pub tensors: Vec<LandingTensor>,
+    pub grant: Grant,
 }
 
 /// Whether a landing has ended and how: unset while it converts, then
@@ -303,12 +486,34 @@ impl Landing {
 pub(in crate::experts) struct Ended {
     landed: std::sync::Arc<std::sync::OnceLock<bool>>,
     events: std::sync::Arc<super::events::Events>,
+    completed: Option<(
+        super::staging::Staged,
+        std::sync::Arc<std::sync::Mutex<Vec<super::staging::Staged>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
 }
 
 impl Ended {
     /// A landing's end, unset, which is an event of `events` once set.
     pub fn new(events: &std::sync::Arc<super::events::Events>) -> Self {
-        Self { landed: Default::default(), events: events.clone() }
+        Self { landed: Default::default(), events: events.clone(), completed: None }
+    }
+
+    /// Like [`Self::new`], also pushing `staged` into `completed` and setting
+    /// `has_completed` with `Release` ordering when [`Self::set`] fires so
+    /// `Prefetch::settle` runs in `O(completions)` instead of scanning all
+    /// in-flight entries on empty wakes.
+    pub fn new_notifying(
+        events: &std::sync::Arc<super::events::Events>,
+        staged: super::staging::Staged,
+        completed: std::sync::Arc<std::sync::Mutex<Vec<super::staging::Staged>>>,
+        has_completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            landed: Default::default(),
+            events: events.clone(),
+            completed: Some((staged, completed, has_completed)),
+        }
     }
 
     /// How it ended, none while it runs.
@@ -319,6 +524,10 @@ impl Ended {
     /// It ended, landed or not.
     pub fn set(&self, landed: bool) {
         self.landed.set(landed).expect("a landing ends once");
+        if let Some((staged, queue, flag)) = &self.completed {
+            queue.lock().expect("completed landings queue").push(*staged);
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.events.notify();
     }
 }
@@ -337,6 +546,10 @@ pub(in crate::experts) struct Converting {
     /// How urgently its pieces run (`compute::Job::want`): a step's
     /// miss's, or a hint's until a request names its expert.
     urgency: std::sync::Arc<Urgency>,
+    /// Set by the submitter to cancel this conversion before completion:
+    /// remaining pieces skip work, the tier record is not mapped, and
+    /// `ended` is set `false`.
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The load's landings' account; when it was submitted and when a
     /// worker began its first piece; its pieces' worker time so far, in
     /// nanoseconds.
@@ -364,22 +577,20 @@ pub(in crate::experts) struct LandingTerms {
     worked: std::sync::atomic::AtomicU64,
 }
 
-/// The landings' account over a load, by their urgency as they ended
-/// (waited: a step waited for it; else a hint's no request named), and the
-/// landings that waited for a record past grace and how long; logged as
-/// the watcher stops.
+/// The host's landings' account over a load, by their urgency as they
+/// ended (waited: a step waited for it; else a hint's no request named),
+/// the landings the device converted, and the landings that waited for a
+/// record past grace and how long; logged as the watcher stops.
 #[derive(Default)]
 pub(in crate::experts) struct LandingAccount {
     demand: LandingTerms,
     hinted: LandingTerms,
     pub waits: std::sync::atomic::AtomicU64,
     pub waited: std::sync::atomic::AtomicU64,
-    /// The landings the device converted past their barriers.
+    /// The landings the device converted (`routed_land` or GPU `routed_round`).
     pub device: std::sync::atomic::AtomicU64,
-    /// Milliseconds each request's device landing holds back its list, so a
-    /// test's convert launched behind its wait finds none.
-    #[cfg(test)]
-    pub held_ms: std::sync::atomic::AtomicU64,
+    /// Resident bytes converted on the device by completed GPU prefill batches.
+    pub device_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl LandingAccount {
@@ -409,11 +620,17 @@ impl LandingAccount {
                 ms(load(&terms.worked), landings),
             )
         };
+        let device = load(&self.device);
+        let device_bytes = load(&self.device_bytes);
+        let device_str = if device_bytes > 0 {
+            format!("on the device {device} ({:.1} MB)", device_bytes as f64 / 1e6)
+        } else {
+            format!("on the device {device}")
+        };
         format!(
-            "landings, each term a landing's mean: {}; {}; on the device {}; waits for a record {} ({:.1} ms in all)",
+            "landings, each term a landing's mean: {}; {}; {device_str}; waits for a record {} ({:.1} ms in all)",
             terms("demand", &self.demand),
             terms("hinted", &self.hinted),
-            load(&self.device),
             load(&self.waits),
             ms(load(&self.waited), 1),
         )
@@ -440,7 +657,7 @@ impl Converting {
             .tensors
             .iter()
             .enumerate()
-            .flat_map(|(index, (_, _, bytes, tensor))| tensor.pieces(*bytes).into_iter().map(move |piece| (index, piece)))
+            .flat_map(|(index, tensor)| tensor.tier.pieces(tensor.bytes).into_iter().map(move |piece| (index, piece)))
             .collect();
         Self {
             landing,
@@ -448,11 +665,19 @@ impl Converting {
             pieces,
             then: std::sync::Mutex::new(Some(Box::new(then))),
             urgency,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             account,
             submitted: std::time::Instant::now(),
             began: std::sync::OnceLock::new(),
             worked: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// A handle that cancels this conversion before completion: setting it
+    /// skips remaining pieces, leaves the tier record unmapped, and sets
+    /// `ended` to `false`.
+    pub fn cancel_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.cancelled.clone()
     }
 }
 
@@ -478,26 +703,38 @@ impl super::compute::Job for Converting {
     }
 
     fn piece(&self, index: usize) {
-        let (tensor, piece) = self.pieces[index].clone();
-        let (staging, staged, bytes, tier) = &self.landing.tensors[tensor];
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let (tensor_idx, piece) = self.pieces[index].clone();
+        let tensor = &self.landing.tensors[tensor_idx];
         // SAFETY: `new`'s: the stored record is whole and nothing lands in
         // it, nothing reads the tier record, and this piece alone writes
         // its range.
         let started = std::time::Instant::now();
         self.began.get_or_init(|| started);
-        unsafe { tier.convert(staging.record(*staged, *bytes), piece) };
+        let held = tensor.staging.hold(tensor.staged);
+        unsafe { tensor.tier.convert(held.as_slice_at(tensor.lead, tensor.bytes), piece) };
         LandingAccount::add(&self.worked, started.elapsed());
     }
 
     /// Every piece is converted, so the record's bytes are whole: map it
-    /// ([`Grant::map`]), then answer.
+    /// ([`Grant::map`]), then answer. If cancelled before completion, skip
+    /// mapping and mark `ended` as `false` so `Directory::unlanded` returns
+    /// the tier record cleanly.
     fn end(&self) {
-        let terms = match self.urgency.is_waited() {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            self.ended.set(false);
+            return;
+        }
+        let (waited, hastened_at) = self.urgency.waited_since();
+        let terms = match waited {
             true => &self.account.demand,
             false => &self.account.hinted,
         };
         let began = *self.began.get().expect("a landing's end follows its pieces");
-        LandingAccount::add(&terms.queued, began - self.submitted);
+        let submitted = hastened_at.map_or(self.submitted, |at| self.submitted.max(at));
+        LandingAccount::add(&terms.queued, began.saturating_duration_since(submitted));
         LandingAccount::add(&terms.converting, began.elapsed());
         terms.worked.fetch_add(self.worked.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
         terms.landings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -510,6 +747,468 @@ impl super::compute::Job for Converting {
 
     fn want(&self) -> seismic_io::Want {
         self.urgency.get()
+    }
+
+    fn priority_key(&self) -> u64 {
+        self.urgency.key()
+    }
+}
+
+/// Shared completion barrier for a per-tensor pipelined expert landing:
+/// each routed tensor (`gate`, `up`, `down`) is submitted to [`super::compute::Compute`]
+/// as a [`TensorConverting`] job the instant its own NVMe read finishes,
+/// overlapping conversion of completed tensors with sibling NVMe reads.
+/// The expert's tier record is mapped and `ended` is set ONLY once every
+/// tensor has either finished converting or been accounted failed/cancelled,
+/// guaranteeing staging is never freed while any worker still reads it.
+struct PipelinedState {
+    grant: std::sync::Mutex<Option<Grant>>,
+    ended: Ended,
+    then: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    urgency: std::sync::Arc<Urgency>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    failed: std::sync::atomic::AtomicBool,
+    remaining: std::sync::atomic::AtomicUsize,
+    account: std::sync::Arc<LandingAccount>,
+    submitted: std::sync::OnceLock<std::time::Instant>,
+    began: std::sync::OnceLock<std::time::Instant>,
+    worked: std::sync::atomic::AtomicU64,
+}
+
+impl PipelinedState {
+    fn tensor_done(&self) {
+        if self.remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) != 1 {
+            return;
+        }
+        let ok = !self.failed.load(std::sync::atomic::Ordering::Acquire)
+            && !self.cancelled.load(std::sync::atomic::Ordering::Acquire);
+        let grant = self.grant.lock().expect("a pipelined landing's grant").take();
+        if !ok {
+            drop(grant);
+            self.ended.set(false);
+            return;
+        }
+        let (waited, hastened_at) = self.urgency.waited_since();
+        let terms = match waited {
+            true => &self.account.demand,
+            false => &self.account.hinted,
+        };
+        if let (Some(&submitted), Some(&began)) = (self.submitted.get(), self.began.get()) {
+            let submitted = hastened_at.map_or(submitted, |at| submitted.max(at));
+            LandingAccount::add(&terms.queued, began.saturating_duration_since(submitted));
+            LandingAccount::add(&terms.converting, began.elapsed());
+        }
+        terms.worked.fetch_add(self.worked.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+        terms.landings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(grant) = grant {
+            grant.map();
+        }
+        self.ended.set(true);
+        if let Some(then) = self.then.lock().expect("a pipelined landing's end").take() {
+            then();
+        }
+    }
+}
+
+impl Drop for PipelinedState {
+    fn drop(&mut self) {
+        if self.ended.get().is_none() {
+            self.ended.set(false);
+        }
+    }
+}
+
+/// Handle coordinating per-tensor pipelined conversion of one expert's
+/// `tensor_count` routed tensors.
+#[derive(Clone)]
+pub(in crate::experts) struct PipelinedLanding {
+    state: std::sync::Arc<PipelinedState>,
+}
+
+/// Lazy host-tier fallback payload for a direct GPU-repacked demand miss:
+/// untouched on the normal VRAM-allocated path (dropped unmapped when GPU H2D
+/// retires, releasing `StagingPool` immediately with zero CPU conversion), and
+/// submitted at `Urgency::waited()` ONLY if `DemandSlotClaim::Overflow` occurs.
+struct RawHostFallback {
+    grant: Grant,
+    tensors: Vec<LandingTensor>,
+    account: std::sync::Arc<LandingAccount>,
+    compute: super::compute::Compute,
+    then: Box<dyn FnOnce() + Send>,
+}
+
+struct RawDirectState {
+    fallback: std::sync::Mutex<Option<RawHostFallback>>,
+    ended: Ended,
+}
+
+impl RawDirectState {
+    /// Submit the deferred HostTier CPU conversion at demand priority for a
+    /// rare VRAM `Overflow`, transferring `ended` ownership to `PipelinedLanding`.
+    fn run_fallback(&self) {
+        let Some(fb) = self.fallback.lock().expect("raw direct fallback").take() else {
+            return;
+        };
+        let pipelined = PipelinedLanding::new(
+            fb.grant,
+            fb.tensors.len(),
+            Urgency::waited(),
+            fb.account,
+            self.ended.clone(),
+            fb.then,
+        );
+        for tensor in fb.tensors {
+            // SAFETY: NVMe read has finished, staging is held until `ended` is
+            // set by `pipelined`, and the HostTier record is unmapped until
+            // `grant.map()` fires at `pipelined` completion.
+            unsafe { pipelined.submit_tensor(tensor, &fb.compute) };
+        }
+    }
+}
+
+enum RawH2dHoldInner {
+    Pipelined(std::sync::Arc<PipelinedState>),
+    Direct(std::sync::Arc<RawDirectState>),
+}
+
+/// Guard keeping a demand landing's raw staging record pinned until GPU raw
+/// H2D + repack has retired on `DecodeBack`.
+pub(in crate::experts) struct RawH2dHold {
+    inner: RawH2dHoldInner,
+}
+
+/// Ownership ticket for a full-duplex async D2H HostTier warm copy: maps
+/// `grant` and marks `ended` landed (`true`) ONLY once the D2H transfer event
+/// completes; dropping without calling [`Self::finish(true)`] cleanly drops
+/// `grant` unmapped and marks `ended` unlanded (`false`).
+pub(in crate::experts) struct D2hWarmTicket {
+    grant: Option<Grant>,
+    ended: Ended,
+    then: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl D2hWarmTicket {
+    /// Complete the HostTier warm copy: `ok == true` maps `HostTier` and fires
+    /// `ended.set(true)`; `ok == false` drops `grant` unmapped and fires
+    /// `ended.set(false)`.
+    pub fn finish(mut self, ok: bool) {
+        let grant = self.grant.take();
+        let then = self.then.take();
+        if ok {
+            if let Some(grant) = grant {
+                grant.map();
+            }
+            if self.ended.get().is_none() {
+                self.ended.set(true);
+            }
+            if let Some(then) = then {
+                then();
+            }
+        } else {
+            drop(grant);
+            if self.ended.get().is_none() {
+                self.ended.set(false);
+            }
+        }
+    }
+}
+
+impl Drop for D2hWarmTicket {
+    fn drop(&mut self) {
+        let _ = self.grant.take();
+        let _ = self.then.take();
+        if self.ended.get().is_none() {
+            self.ended.set(false);
+        }
+    }
+}
+
+impl RawH2dHold {
+    /// Take ownership of the HostTier `Grant` + `Ended` handle to warm
+    /// `HostTier` via full-duplex async D2H after GPU `repack_weight` lands
+    /// into VRAM. Returns `None` if already taken or not a `Direct` hold.
+    pub fn take_d2h_ticket(&self) -> Option<D2hWarmTicket> {
+        let RawH2dHoldInner::Direct(state) = &self.inner else {
+            return None;
+        };
+        let fb = state.fallback.lock().expect("raw direct fallback").take()?;
+        Some(D2hWarmTicket {
+            grant: Some(fb.grant),
+            ended: state.ended.clone(),
+            then: Some(fb.then),
+        })
+    }
+
+    /// Detach any unused fallback [`LandingTensor`]s (for off-thread drop so
+    /// the caller never runs synchronous backend `Allocation::drop`) and
+    /// immediately drop the unused `HostTier` [`Grant`] + mark `ended`
+    /// unlanded (`false`) so `Prefetch::settle` recycles `StagingPool` and
+    /// `HostTier` without waiting for `DecodeBack` retirement.
+    ///
+    /// Idempotent: returns empty if fallback was already taken by
+    /// [`Self::take_d2h_ticket`], `run_fallback`, or a prior call.
+    pub fn finish_unlanded_tensors(&self) -> Vec<LandingTensor> {
+        let RawH2dHoldInner::Direct(state) = &self.inner else {
+            return Vec::new();
+        };
+        let Some(fb) = state.fallback.lock().expect("raw direct fallback").take() else {
+            return Vec::new();
+        };
+        let RawHostFallback {
+            grant,
+            tensors,
+            account: _,
+            compute: _,
+            then: _,
+        } = fb;
+        drop(grant);
+        if state.ended.get().is_none() {
+            state.ended.set(false);
+        }
+        tensors
+    }
+
+    /// Create a direct zero-CPU-repack hold whose `StagingPool` record is
+    /// released immediately when GPU H2D retires (dropping `grant` unmapped so
+    /// `Directory::unlanded` frees the `HostTier` slot cleanly), while retaining
+    /// lazy `Urgency::waited()` CPU fallback for rare VRAM `Overflow`.
+    pub fn direct(
+        grant: Grant,
+        tensors: Vec<LandingTensor>,
+        account: std::sync::Arc<LandingAccount>,
+        compute: super::compute::Compute,
+        ended: Ended,
+        then: impl FnOnce() + Send + 'static,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: RawH2dHoldInner::Direct(std::sync::Arc::new(RawDirectState {
+                fallback: std::sync::Mutex::new(Some(RawHostFallback {
+                    grant,
+                    tensors,
+                    account,
+                    compute,
+                    then: Box::new(then),
+                })),
+                ended,
+            })),
+        })
+    }
+}
+
+impl Drop for RawH2dHold {
+    fn drop(&mut self) {
+        match &self.inner {
+            RawH2dHoldInner::Pipelined(state) => state.tensor_done(),
+            RawH2dHoldInner::Direct(state) => {
+                // If `run_fallback` was never called (normal VRAM-allocated
+                // path or aborted flight), drop `grant` unmapped and mark
+                // `ended` false so `Prefetch::settle` immediately releases
+                // `StagingPool` and frees the unused `HostTier` slot.
+                let unused = state.fallback.lock().expect("raw direct fallback").take();
+                if unused.is_some() {
+                    drop(unused);
+                    if state.ended.get().is_none() {
+                        state.ended.set(false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One raw stored tensor region in pinned host staging ready for direct H2D
+/// copy + GPU `repack_weight` on `Placer::Tier`.
+#[derive(Clone)]
+pub(in crate::experts) struct RawRegionSource {
+    pub tensor: seismic::Tensor,
+    pub lead: u64,
+    pub bytes: u64,
+}
+
+/// Raw stored expert payload published directly from NVMe read completion to
+/// Phase B decode DMA so `file_gate` bypasses host CPU `RowConversion`.
+#[derive(Clone)]
+pub(in crate::experts) struct RawFileEntry {
+    pub tier_record: usize,
+    pub regions: Vec<RawRegionSource>,
+    pub hold: Option<std::sync::Arc<RawH2dHold>>,
+    pub urgency: std::sync::Arc<Urgency>,
+    pub ended: Ended,
+}
+
+impl RawFileEntry {
+    /// Fallback for rare VRAM slot overflow: trigger HostTier CPU conversion
+    /// at demand priority and wait until the HostTier record is whole and mapped.
+    pub fn wait_host_ready(&mut self, events: &super::events::Events) -> bool {
+        if let Some(hold) = self.hold.take() {
+            match &hold.inner {
+                RawH2dHoldInner::Direct(state) => state.run_fallback(),
+                RawH2dHoldInner::Pipelined(_) => self.urgency.hasten(),
+            }
+            drop(hold);
+        } else {
+            self.urgency.hasten();
+        }
+        loop {
+            if let Some(landed) = self.ended.get() {
+                return landed;
+            }
+            let seen = events.seen();
+            if let Some(landed) = self.ended.get() {
+                return landed;
+            }
+            events.wait_at_most(seen, std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+impl PipelinedLanding {
+    pub fn new(
+        grant: Grant,
+        tensor_count: usize,
+        urgency: std::sync::Arc<Urgency>,
+        account: std::sync::Arc<LandingAccount>,
+        ended: Ended,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self::new_inner(grant, tensor_count, 0, urgency, account, ended, then).0
+    }
+
+    /// Like [`Self::new`], reserving one extra hold token ([`RawH2dHold`]) so
+    /// `ended` (and `StagingPool::release`) cannot fire until both the
+    /// background HostTier conversion and the direct GPU raw H2D consumer drop
+    /// their hold.
+    pub fn with_extra_hold(
+        grant: Grant,
+        tensor_count: usize,
+        urgency: std::sync::Arc<Urgency>,
+        account: std::sync::Arc<LandingAccount>,
+        ended: Ended,
+        then: impl FnOnce() + Send + 'static,
+    ) -> (Self, std::sync::Arc<RawH2dHold>) {
+        let (landing, hold) = Self::new_inner(grant, tensor_count, 1, urgency, account, ended, then);
+        (landing, hold.expect("extra_holds == 1 always produces RawH2dHold"))
+    }
+
+    fn new_inner(
+        grant: Grant,
+        tensor_count: usize,
+        extra_holds: usize,
+        urgency: std::sync::Arc<Urgency>,
+        account: std::sync::Arc<LandingAccount>,
+        ended: Ended,
+        then: impl FnOnce() + Send + 'static,
+    ) -> (Self, Option<std::sync::Arc<RawH2dHold>>) {
+        let total = tensor_count + extra_holds;
+        let state = std::sync::Arc::new(PipelinedState {
+            grant: std::sync::Mutex::new(Some(grant)),
+            ended,
+            then: std::sync::Mutex::new(Some(Box::new(then))),
+            urgency,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            failed: std::sync::atomic::AtomicBool::new(false),
+            remaining: std::sync::atomic::AtomicUsize::new(total),
+            account,
+            submitted: std::sync::OnceLock::new(),
+            began: std::sync::OnceLock::new(),
+            worked: std::sync::atomic::AtomicU64::new(0),
+        });
+        let hold = (extra_holds > 0).then(|| std::sync::Arc::new(RawH2dHold { inner: RawH2dHoldInner::Pipelined(state.clone()) }));
+        if total == 0 {
+            if let Some(grant) = state.grant.lock().expect("a pipelined landing's grant").take() {
+                grant.map();
+            }
+            state.ended.set(true);
+            if let Some(then) = state.then.lock().expect("a pipelined landing's end").take() {
+                then();
+            }
+        }
+        (Self { state }, hold)
+    }
+
+    /// Submit one completed tensor's conversion job to `compute`.
+    ///
+    /// # Safety
+    ///
+    /// `tensor`'s staging record has finished reading and will not be reused
+    /// until `ended` is set, and no device work reads or writes `tensor.tier`.
+    pub unsafe fn submit_tensor(&self, tensor: LandingTensor, compute: &super::compute::Compute) {
+        if self.state.failed.load(std::sync::atomic::Ordering::Acquire)
+            || self.state.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.state.tensor_done();
+            return;
+        }
+        self.state.submitted.get_or_init(std::time::Instant::now);
+        let pieces = tensor.tier.pieces(tensor.bytes);
+        let job = std::sync::Arc::new(TensorConverting {
+            state: self.state.clone(),
+            tensor,
+            pieces,
+            ended: std::sync::atomic::AtomicBool::new(false),
+        });
+        compute.submit(job);
+    }
+
+    /// Record that one tensor's read failed: cancels any sibling conversions
+    /// and accounts this tensor without submitting a job.
+    pub fn fail_tensor(&self) {
+        self.state.failed.store(true, std::sync::atomic::Ordering::Release);
+        self.state.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        self.state.tensor_done();
+    }
+}
+
+/// One routed tensor's conversion job submitted as soon as its NVMe read ends.
+struct TensorConverting {
+    state: std::sync::Arc<PipelinedState>,
+    tensor: LandingTensor,
+    pieces: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+    ended: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: each piece reads `self.tensor.staging` and writes its own disjoint
+// range of `self.tensor.tier`.
+unsafe impl Sync for TensorConverting {}
+
+impl Drop for TensorConverting {
+    fn drop(&mut self) {
+        if !self.ended.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.state.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            self.state.tensor_done();
+        }
+    }
+}
+
+impl super::compute::Job for TensorConverting {
+    fn pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn piece(&self, index: usize) {
+        if self.state.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        self.state.began.get_or_init(|| started);
+        let held = self.tensor.staging.hold(self.tensor.staged);
+        // SAFETY: `PipelinedLanding::submit_tensor`'s contract.
+        unsafe { self.tensor.tier.convert(held.as_slice_at(self.tensor.lead, self.tensor.bytes), self.pieces[index].clone()) };
+        LandingAccount::add(&self.state.worked, started.elapsed());
+    }
+
+    fn end(&self) {
+        if !self.ended.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.state.tensor_done();
+        }
+    }
+
+    fn want(&self) -> seismic_io::Want {
+        self.state.urgency.get()
+    }
+
+    fn priority_key(&self) -> u64 {
+        self.state.urgency.key()
     }
 }
 
@@ -526,14 +1225,22 @@ pub(in crate::experts) struct Answer {
     /// The request's absent experts not yet answered, shared by each of
     /// their answers: the last one answers the slot.
     pub pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Shared failure latch across all absent experts of this request: once
+    /// any choice is rejected (e.g. revoked raw GPU repack handoff), the final
+    /// `file.answer` fails the slot regardless of completion order.
+    pub failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Who placed what it answers (`Extents::placer`).
     pub placer: crate::planning::Placer,
     /// The watcher's steps, whose ownership of the step's slot an answer is
     /// written under (`Steps::while_owned`).
     pub steps: std::sync::Arc<super::watcher::Steps>,
-    /// The load's parks, which an answer settles (a tier wait's park opens
-    /// at the slot's answer where parks are submission boundaries).
+    /// The load's parks, which an answer settles (a landing launch's park
+    /// opens at the slot's answer where parks are submission boundaries).
     pub parks: std::sync::Arc<super::Parks>,
+    /// The load's transport, notified per landed expert so Phase B decode DMA
+    /// streams ready host-tier records over PCIe immediately without waiting
+    /// for slower straggler NVMe reads in the same layer.
+    pub transport: std::sync::Arc<super::transport::ExpertTransport>,
 }
 
 impl Answer {
@@ -549,14 +1256,428 @@ impl Answer {
         let sequence = self.sequence;
         self.steps.while_owned(sequence, |_| {
             for &choice in &self.choices {
-                self.file.store(sequence, 0, SlotTable::file_entry(choice as u64) + constants::FILE_RECORD, source);
+                self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, source);
             }
+            let _woke_decode = self.transport.publish_decode_file_ready(self.layer, sequence, &self.choices, source);
             let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
             if slot {
-                self.file.answer(sequence, 0, false);
+                let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
+                self.file.answer(sequence, 0, failed);
+                self.transport.notify_decode_file_ready();
+                self.steps.events().notify();
             }
             seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, record.is_some() as i64, slot as i64));
         });
         self.parks.settle();
+    }
+
+    /// Answer each choice immediately upon NVMe read completion with raw
+    /// pinned-staging regions (`raw`) so Phase B decode DMA can upload raw
+    /// stored bytes and run GPU `repack_weight` on the transfer stream without
+    /// waiting for host CPU `RowConversion`.
+    pub fn publish_raw(&self, record: u32, raw: RawFileEntry) {
+        let source = host_source(self.placer, record as usize);
+        let sequence = self.sequence;
+        self.steps.while_owned(sequence, |_| {
+            let woke_decode = self.transport.publish_decode_file_ready_raw(self.layer, sequence, &self.choices, source, raw);
+            let effective_source = if woke_decode { source } else { -1 };
+            for &choice in &self.choices {
+                self.file.store(sequence, 0, constants::FILE_ENTRY(choice as u64) + constants::FILE_RECORD, effective_source);
+            }
+            if !woke_decode {
+                self.failed.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let slot = self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
+            if slot {
+                let failed = self.failed.load(std::sync::atomic::Ordering::Acquire);
+                self.file.answer(sequence, 0, failed);
+                self.transport.notify_decode_file_ready();
+            }
+            if slot || woke_decode {
+                self.steps.events().notify();
+            }
+            seismic_io::timeline::note(seismic_io::timeline::Kind::Noted("answer"), sequence as u64, (self.layer as i64, i64::from(woke_decode), slot as i64));
+        });
+        self.parks.settle();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::experts::compute::Job;
+    use crate::experts::events::Events;
+    use crate::experts::host_records::{HostRecords, InboundTable, Resolution, Taking};
+    use crate::experts::map::LandingMap;
+    use crate::experts::Words;
+    use seismic::{BackendName, Element, Tensor};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn test_converting(cancel_before_piece: bool) -> (Ended, bool, i32) {
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let staging_tensor = Tensor::shared(&charges, Element::i32(), &[1, 4]).unwrap();
+        unsafe { staging_tensor.write_shared(0, &[0xAB; 16]).unwrap() };
+        let staging = Records::rows(&staging_tensor, 16, 1).unwrap();
+
+        let tier_tensor = Tensor::shared(&charges, Element::i32(), &[1, 4]).unwrap();
+        let tier_records = Records::rows(&tier_tensor, 16, 1).unwrap();
+        let landed_record = TierTensor::new(tier_records, Element::i32(), Element::i32(), [1, 4], 16).unwrap().landed(0);
+
+        let map_words = Words::on_cpu(&device, 2, -1);
+        let mut host = HostRecords::new(
+            1,
+            1,
+            vec![(0, 2, Some(LandingMap::Tier(map_words.clone())))],
+            Resolution::AfterStore,
+            (0, 0),
+            Arc::new(InboundTable::new(&[2])),
+        );
+        let crate::experts::host_records::Claim::Taken(grant) = host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("claim ready tier record");
+        };
+
+        let events = Arc::new(Events::default());
+        let ended = Ended::new(&events);
+        let then_ran = Arc::new(AtomicBool::new(false));
+        let then_flag = then_ran.clone();
+        let landing = Landing {
+            tensors: vec![LandingTensor { staging, staged: 0, lead: 0, bytes: 16, tier: landed_record }],
+            grant,
+        };
+        let converting = unsafe {
+            Converting::new(
+                landing,
+                Urgency::ahead(seismic_io::Want::undated(0.)),
+                Arc::new(LandingAccount::default()),
+                ended.clone(),
+                move || {
+                    then_flag.store(true, Ordering::Release);
+                },
+            )
+        };
+        if cancel_before_piece {
+            converting.cancel_handle().store(true, Ordering::Release);
+        }
+        for i in 0..converting.pieces() {
+            converting.piece(i);
+        }
+        converting.end();
+        (ended, then_ran.load(Ordering::Acquire), map_words.load(0))
+    }
+
+    /// Cancelling a `Converting` job before completion skips conversion pieces,
+    /// leaves the tier map unmapped (`-1`), does not invoke `then`, and sets
+    /// `ended` to `false` so `Directory::unlanded` returns the tier record.
+    #[test]
+    fn cancelled_converting_skips_mapping_and_ends_unlanded() {
+        let (ended, then_ran, mapped) = test_converting(true);
+        assert_eq!(ended.get(), Some(false));
+        assert!(!then_ran, "then callback must not run when cancelled");
+        assert_eq!(mapped, -1, "tier record must remain unmapped when cancelled");
+
+        let (ended, then_ran, mapped) = test_converting(false);
+        assert_eq!(ended.get(), Some(true));
+        assert!(then_ran, "then callback runs when uncancelled");
+        assert_eq!(mapped, 0, "tier record mapped when uncancelled");
+    }
+
+    /// `PipelinedLanding` converts each tensor (`gate`, `up`, `down`) as it
+    /// arrives from NVMe at its `lead` byte offset, keeps the expert unmapped
+    /// until all 3 tensors finish converting, and leaves it unmapped if any
+    /// tensor fails after an earlier tensor already converted.
+    #[test]
+    fn pipelined_landing_converts_per_tensor_with_lead_and_exact_completion() {
+        use crate::experts::compute::{ComputeThreads, HostCompute};
+
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let compute = HostCompute::start(Vec::new(), &ComputeThreads::placeable(2)).unwrap();
+        let handle = compute.handle();
+
+        // 3 tensors with non-zero lead offsets (simulating AlignedRange staging).
+        let leads = [32usize, 64usize, 96usize];
+        let payload = 64u64;
+        let slot_bytes = 256u64;
+        let mut staging_recs = Vec::new();
+        let mut tier_tensors = Vec::new();
+        let mut expected = Vec::new();
+        for (t, &lead) in leads.iter().enumerate() {
+            let st = Tensor::shared(&charges, Element::i32(), &[1, slot_bytes / 4]).unwrap();
+            let data: Vec<u8> = (0..payload as usize).map(|i| ((t * 53 + i + 7) % 251) as u8).collect();
+            unsafe { st.write_shared(lead as u64, &data).unwrap() };
+            staging_recs.push(Records::rows(&st, slot_bytes, 1).unwrap());
+
+            let tt = Tensor::shared(&charges, Element::i32(), &[1, payload / 4]).unwrap();
+            let tr = Records::rows(&tt, payload, 1).unwrap();
+            tier_tensors.push((tt, TierTensor::new(tr, Element::i32(), Element::i32(), [1, payload / 4], payload).unwrap()));
+            expected.push(data);
+        }
+
+        let map_words = Words::on_cpu(&device, 2, -1);
+        let mut host = HostRecords::new(
+            1,
+            1,
+            vec![(0, 2, Some(LandingMap::Tier(map_words.clone())))],
+            Resolution::AfterStore,
+            (0, 0),
+            Arc::new(InboundTable::new(&[2])),
+        );
+        let crate::experts::host_records::Claim::Taken(grant) = host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("claim ready tier record");
+        };
+
+        let events = Arc::new(Events::default());
+        let ended = Ended::new(&events);
+        let then_ran = Arc::new(AtomicBool::new(false));
+        let then_flag = then_ran.clone();
+        let pipelined = PipelinedLanding::new(
+            grant,
+            3,
+            Urgency::waited(),
+            Arc::new(LandingAccount::default()),
+            ended.clone(),
+            move || {
+                then_flag.store(true, Ordering::Release);
+            },
+        );
+
+        // Submit tensors 0 and 1 first: expert must NOT be mapped yet!
+        for t in 0..2 {
+            let lt = LandingTensor {
+                staging: staging_recs[t].clone(),
+                staged: 0,
+                lead: leads[t],
+                bytes: payload,
+                tier: tier_tensors[t].1.landed(0),
+            };
+            unsafe { pipelined.submit_tensor(lt, &handle) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(ended.get(), None, "must not end until 3rd tensor completes");
+        assert_eq!(map_words.load(0), -1, "must not map until 3rd tensor completes");
+        assert!(!then_ran.load(Ordering::Acquire));
+
+        // Submit tensor 2: now all 3 complete, mapping the expert with exact byte parity.
+        let lt2 = LandingTensor {
+            staging: staging_recs[2].clone(),
+            staged: 0,
+            lead: leads[2],
+            bytes: payload,
+            tier: tier_tensors[2].1.landed(0),
+        };
+        unsafe { pipelined.submit_tensor(lt2, &handle) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ended.get().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(ended.get(), Some(true));
+        assert!(then_ran.load(Ordering::Acquire));
+        assert_eq!(map_words.load(0), 0);
+        for t in 0..3 {
+            let mut got = vec![0u8; payload as usize];
+            unsafe { tier_tensors[t].0.read_shared(0, &mut got).unwrap() };
+            assert_eq!(got, expected[t], "tensor {t} converted bytes must match source at lead {}", leads[t]);
+        }
+
+        // Failure case: tensor 0 converts, tensor 1 fails -> expert must NOT be mapped.
+        let map_fail = Words::on_cpu(&device, 2, -1);
+        let mut host_fail = HostRecords::new(
+            1,
+            1,
+            vec![(0, 2, Some(LandingMap::Tier(map_fail.clone())))],
+            Resolution::AfterStore,
+            (0, 0),
+            Arc::new(InboundTable::new(&[2])),
+        );
+        let crate::experts::host_records::Claim::Taken(grant_fail) = host_fail.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true)) else {
+            panic!("claim ready tier record");
+        };
+        let ended_fail = Ended::new(&events);
+        let pipe_fail = PipelinedLanding::new(
+            grant_fail,
+            2,
+            Urgency::waited(),
+            Arc::new(LandingAccount::default()),
+            ended_fail.clone(),
+            || panic!("then must not run on failed pipelined landing"),
+        );
+        let lt0 = LandingTensor {
+            staging: staging_recs[0].clone(),
+            staged: 0,
+            lead: leads[0],
+            bytes: payload,
+            tier: tier_tensors[0].1.landed(0),
+        };
+        unsafe { pipe_fail.submit_tensor(lt0, &handle) };
+        pipe_fail.fail_tensor();
+        while ended_fail.get().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(ended_fail.get(), Some(false));
+        assert_eq!(map_fail.load(0), -1, "failed pipelined landing must leave tier record unmapped");
+    }
+
+    #[test]
+    fn pipelined_landing_with_extra_hold_waits_for_raw_h2d_hold_before_mapping_and_ending() {
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu).unwrap();
+        let events = Arc::new(Events::default());
+        let map = Words::on_cpu(&device, 2, -1);
+        let mut host = HostRecords::new(
+            1,
+            1,
+            vec![(0, 2, Some(LandingMap::Tier(map.clone())))],
+            Resolution::AfterStore,
+            (0, 0),
+            Arc::new(InboundTable::new(&[2])),
+        );
+        let crate::experts::host_records::Claim::Taken(grant) =
+            host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true))
+        else {
+            panic!("claim ready tier record");
+        };
+        let ended = Ended::new(&events);
+        let urgency = Urgency::ahead(seismic_io::Want::undated(0.0));
+        let (pipelined, hold) = PipelinedLanding::with_extra_hold(
+            grant,
+            0,
+            urgency.clone(),
+            Arc::new(LandingAccount::default()),
+            ended.clone(),
+            || {},
+        );
+        // Zero tensors converted, but RawH2dHold is still alive: must NOT map or end yet.
+        assert_eq!(ended.get(), None, "ended must stay None while RawH2dHold is alive");
+        assert_eq!(map.load(0), -1, "HostTier map must stay -1 while RawH2dHold is alive");
+        drop(pipelined);
+        assert_eq!(ended.get(), None);
+        drop(hold);
+        assert_eq!(ended.get(), Some(true), "dropping RawH2dHold must complete ended");
+        assert_eq!(map.load(0), 0, "HostTier map must publish tier record once hold drops");
+    }
+
+    /// Astra `m957t4` #1: when one choice's `Answer::publish_raw` is rejected
+    /// (revoked/unauthorized raw handoff) in a multi-choice file request, the
+    /// final `file.answer` MUST fail the exchange slot regardless of whether
+    /// the rejected `publish_raw` completes before or after an ordinary
+    /// `Answer::publish`.
+    #[test]
+    fn answer_publish_raw_rejection_fails_slot_in_both_completion_orders() {
+        use crate::experts::compute::{ComputeThreads, HostCompute};
+        use crate::experts::exchange::{Answer as ExchangeAnswer, ExchangeTable, Pulse};
+        use crate::experts::transport::ExpertTransport;
+        use crate::experts::watcher::Steps;
+        use crate::experts::Parks;
+        use crate::planning::{FlightDepth, Placer};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let device =
+            crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
+                .unwrap();
+        let host_compute = HostCompute::start(Vec::new(), &ComputeThreads::placeable(1)).unwrap();
+        let compute = host_compute.handle();
+
+        for reject_first in [true, false] {
+            let charges = seismic::Charges::tally(&device);
+            let file_desc = magnitude_kernels::SlotTable::file(4, 2);
+            let file_tensor = Tensor::words(&charges, Element::i32(), &[file_desc.words()]).unwrap();
+            let file = ExchangeTable::new(file_tensor, file_desc, &Pulse::of(BackendName::Cpu)).unwrap();
+            let steps = Arc::new(Steps::new(FlightDepth::SERIAL, 1, Pulse::of(BackendName::Cpu)));
+            let events = steps.events().clone();
+            let parks = Arc::new(Parks::new(
+                seismic::Timeline::new(&device).unwrap(),
+                Vec::new(),
+                events.clone(),
+            ));
+            // Registry-only transport (no active unified decode flight):
+            // `publish_decode_file_ready_raw` always rejects and returns `false`.
+            let transport = ExpertTransport::new(None);
+            let seq = steps.begin_group(1, None);
+            steps.own_played(seq);
+
+            let mut host = HostRecords::new(
+                1,
+                1,
+                vec![(0, 2, None)],
+                Resolution::AfterStore,
+                (0, 0),
+                Arc::new(InboundTable::new(&[2])),
+            );
+            let crate::experts::host_records::Claim::Taken(grant) =
+                host.claim((0, 0), 0, Taking::Out, (|_, _| (), |_, _| true))
+            else {
+                panic!("claim ready tier record");
+            };
+            let ended = Ended::new(&events);
+            let hold = RawH2dHold::direct(
+                grant,
+                Vec::new(),
+                Arc::new(LandingAccount::default()),
+                compute.clone(),
+                ended.clone(),
+                || {},
+            );
+            let raw = RawFileEntry {
+                tier_record: 0,
+                regions: Vec::new(),
+                hold: Some(hold),
+                urgency: Urgency::waited(),
+                ended: ended.clone(),
+            };
+
+            let pending = Arc::new(AtomicUsize::new(2));
+            let failed = Arc::new(AtomicBool::new(false));
+            let ans_raw = Answer {
+                layer: 0,
+                file: file.clone(),
+                sequence: seq,
+                choices: vec![0],
+                pending: Arc::clone(&pending),
+                failed: Arc::clone(&failed),
+                placer: Placer::Tier,
+                steps: Arc::clone(&steps),
+                parks: Arc::clone(&parks),
+                transport: Arc::clone(&transport),
+            };
+            let ans_plain = Answer {
+                layer: 0,
+                file: file.clone(),
+                sequence: seq,
+                choices: vec![1],
+                pending: Arc::clone(&pending),
+                failed: Arc::clone(&failed),
+                placer: Placer::Tier,
+                steps: Arc::clone(&steps),
+                parks: Arc::clone(&parks),
+                transport: Arc::clone(&transport),
+            };
+
+            if reject_first {
+                ans_raw.publish_raw(0, raw);
+                assert_eq!(file.answer_of(seq, 0), None, "slot must not answer while 1 choice pending");
+                ans_plain.publish(Some(1));
+            } else {
+                ans_plain.publish(Some(1));
+                assert_eq!(file.answer_of(seq, 0), None, "slot must not answer while 1 choice pending");
+                ans_raw.publish_raw(0, raw);
+            }
+
+            assert_eq!(
+                file.load(seq, 0, constants::FILE_ENTRY(0) + constants::FILE_RECORD),
+                -1,
+                "rejected raw choice must store -1 (reject_first={reject_first})"
+            );
+            assert_eq!(
+                file.answer_of(seq, 0),
+                Some(ExchangeAnswer::Failed),
+                "final slot answer must be Failed in both completion orders (reject_first={reject_first})"
+            );
+            assert_eq!(
+                ended.get(),
+                Some(false),
+                "rejected RawH2dHold must drop immediately (reject_first={reject_first})"
+            );
+        }
     }
 }

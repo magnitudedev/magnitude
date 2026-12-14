@@ -10,16 +10,16 @@ const inferenceModules = async () => (await readdir(fileURLToPath(new URL(".", i
 
 const commands = [
   ["hardware"],
-  ["catalog", "status"], ["catalog", "list"], ["catalog", "show", "test:gguf:q4"], ["catalog", "recommendations"],
-  ["catalog", "search", "qwen"], ["catalog", "inspect", "owner/repo"], ["catalog", "pull", "owner/repo:Q4_K_M"],
-  ["catalog", "pull", "test:gguf:q4"], ["catalog", "cancel", "test:gguf:q4"], ["catalog", "remove", "test:gguf:q4"],
-  ["models", "status"], ["models", "status", "--all"], ["models", "load", "test:gguf:q4"], ["models", "stop"],
+  ["models", "list"], ["models", "list", "--all"], ["models", "show", "test:gguf:q4"], ["models", "recommend"],
+  ["models", "search", "qwen"], ["models", "show", "owner/repo"], ["models", "pull", "owner/repo:Q4_K_M"],
+  ["models", "pull", "test:gguf:q4"], ["models", "cancel", "test:gguf:q4"], ["models", "rm", "test:gguf:q4"],
+  ["models", "families"], ["models", "load", "test:gguf:q4"], ["models", "stop"],
   ["models", "drafter", "hf:owner/repo/q.gguf", "auto"],
   ["models", "hide", "hf:owner/repo/q.gguf"], ["models", "unhide", "hf:owner/repo/q.gguf"],
   ["models", "folders", "list"], ["models", "folders", "add", "/models"], ["models", "folders", "remove", "/models"],
   ["models", "folders", "enable", "ollama"], ["models", "folders", "disable", "lm-studio"],
-  ["catalog", "pull", "owner/repo:Q4_K_M", "--drafter", "none"],
-  ["catalog", "inspect", "https://huggingface.co/owner/repo"],
+  ["models", "pull", "owner/repo:Q4_K_M", "--drafter", "none"],
+  ["models", "show", "https://huggingface.co/owner/repo"],
   ["hf", "login"], ["hf", "status"], ["hf", "logout"],
 ] as const
 
@@ -45,7 +45,7 @@ describe("non-interactive inference commands", () => {
         const timeout = new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 8_000))
         const outcome = await Promise.race([child.exited, timeout])
         expect(outcome).not.toBe("timeout")
-        const message = "No Magnitude service is running. Open the Magnitude desktop app or run `magnitude serve`."
+        const message = "No Magnitude service is running. Run `magnitude serve`, or open the Magnitude desktop app if it's installed."
         const stderr = await new Response(child.stderr).text()
         if ((args as readonly string[]).includes("--json")) expect(JSON.parse(stderr)).toEqual({ error: { message, code: "no_service_running" } })
         else expect(stderr).toBe(`${message}\n`)

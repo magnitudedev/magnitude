@@ -1,8 +1,7 @@
 //! `GET /api/v1/hardware` (integration spec §5.4, §9.4; memory-reserves spec §5.5): the service
 //! process's own Seismic topology (its physical devices with their executors and the serving
 //! device, the stores, and the access and transfer paths with their grants)
-//! and its status under the service's reserve
-//! policy, as the engine's fit reads them, merged with the resident worker's readings. The
+//! and its status as the engine's fit reads them, merged with the resident worker's readings. The
 //! service opens no executor, so only a loaded worker reads a device store's live free bytes.
 //! No capacity, placement or backend rule is recreated here.
 
@@ -10,23 +9,26 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use futures_util::future::BoxFuture;
+use magnitude_engine::error::RequestError;
 use magnitude_engine::worker::protocol::MemoryObservation;
-use magnitude_executor::platform::{Fit, HostRoom, MemoryReserves, VolumeReserves};
+use magnitude_executor::platform::Fit;
 use magnitude_service_contracts::{
     ExecutionBackend, HardwareAccessPath, HardwareBackendDiagnostic, HardwareDeviceId,
     HardwareDeviceKind, HardwareDeviceMemory, HardwareDiagnosticSource, HardwareExecutor,
-    HardwareExecutorAvailability, HardwareGrant, HardwareHostRam, HardwareObservedStore,
-    HardwarePhysicalDevice, HardwarePhysicalDeviceId, HardwareProvider, HardwareReportedBy,
-    HardwareSnapshot, HardwareStore, HardwareTransferPath, InventoryError,
+    HardwareExecutorAvailability, HardwareFormFactor, HardwareGrant, HardwareHostRam,
+    HardwareMachineIdentity, HardwarePhysicalDevice, HardwarePhysicalDeviceId, HardwareProvider,
+    HardwareReportedBy, HardwareSnapshot, HardwareStore, HardwareStoreMemoryLimit,
+    HardwareTransferPath, HardwareVolume, InventoryError,
 };
 use seismic::{
-    Availability, BackendName, DeviceMemory, DeviceTopology, DiagnosticSource, Inventory,
-    Contract, Placing, PhysicalIdentity, ReportedBy, RuntimeStatus, Status, StoreKind,
+    Availability, BackendName, Contract, DeviceMemory, DeviceTopology, DiagnosticSource,
+    FormFactor, Inventory, PhysicalIdentity, ReportedBy, RuntimeStatus, Status, StoreKind,
 };
 use sha2::{Digest, Sha256};
 
-use crate::assessment::environment::ServingDevice;
+use crate::assessment::environment::{ServingDevice, hardware_interconnect};
 use crate::build_identity;
+use crate::model_store::ServedVolumes;
 use crate::memory_domains::{store_domain_id, store_identity_id};
 use crate::residency::controller::ModelInstances;
 
@@ -40,39 +42,13 @@ pub fn execution_backend(backend: BackendName) -> ExecutionBackend {
     }
 }
 
-/// Descriptive facts about the machine that do not change while the service runs.
-struct MachineDescription {
-    system_product_name: Option<String>,
-    cpu_model: Option<String>,
-    physical_cores: Option<usize>,
-    logical_cores: usize,
-}
-
-impl MachineDescription {
-    fn discover() -> Self {
-        let system = sysinfo::System::new_with_specifics(
-            sysinfo::RefreshKind::nothing().with_cpu(sysinfo::CpuRefreshKind::nothing()),
-        );
-        Self {
-            system_product_name: system_product_name(),
-            cpu_model: system
-                .cpus()
-                .first()
-                .map(|cpu| cpu.brand().trim().to_owned())
-                .filter(|brand| !brand.is_empty()),
-            physical_cores: physical_cores(),
-            logical_cores: std::thread::available_parallelism().map_or(1, |cores| cores.get()),
-        }
-    }
-}
-
 /// The resident worker's memory observations, when a model is loaded.
 pub trait ResidentMemory: Send + Sync + 'static {
-    fn observe(&self) -> BoxFuture<'_, Option<MemoryObservation>>;
+    fn observe(&self) -> BoxFuture<'_, Result<Option<MemoryObservation>, RequestError>>;
 }
 
 impl ResidentMemory for ModelInstances {
-    fn observe(&self) -> BoxFuture<'_, Option<MemoryObservation>> {
+    fn observe(&self) -> BoxFuture<'_, Result<Option<MemoryObservation>, RequestError>> {
         Box::pin(self.resident_memory())
     }
 }
@@ -80,32 +56,36 @@ impl ResidentMemory for ModelInstances {
 /// The hardware endpoint's provider.
 pub struct HardwareInventory {
     inventory: Arc<Inventory>,
-    reserves: MemoryReserves,
-    volumes: Arc<VolumeReserves>,
+    volumes: Arc<ServedVolumes>,
     serving: ServingDevice,
-    machine: Arc<MachineDescription>,
     resident: Arc<dyn ResidentMemory>,
+    extra_diagnostics: Vec<HardwareBackendDiagnostic>,
 }
 
 impl HardwareInventory {
-    /// Describe the machine once; every snapshot then reads `inventory`'s current topology, a
-    /// fresh status sample and the resident worker's fresh observations, and reports `serving`
-    /// as the device the service serves on.
+    /// Every snapshot reads `inventory`'s current topology, a fresh status sample and the
+    /// resident worker's fresh observations, and reports `serving` as the device the service
+    /// serves on.
     pub fn new(
         inventory: Arc<Inventory>,
-        reserves: MemoryReserves,
-        volumes: Arc<VolumeReserves>,
+        volumes: ServedVolumes,
         serving: ServingDevice,
         resident: Arc<dyn ResidentMemory>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, String> {
+        Ok(Self {
             inventory,
-            reserves,
-            volumes,
+            volumes: Arc::new(volumes),
             serving,
-            machine: Arc::new(MachineDescription::discover()),
             resident,
-        }
+            extra_diagnostics: Vec::new(),
+        })
+    }
+
+    /// Attach startup host diagnostics (e.g. clamped or ignored memory limits after
+    /// hardware changes) surfaced alongside topology discovery diagnostics.
+    pub fn with_diagnostics(mut self, diagnostics: Vec<HardwareBackendDiagnostic>) -> Self {
+        self.extra_diagnostics = diagnostics;
+        self
     }
 
     /// The snapshot of `inventory`'s current topology from one sample, which
@@ -113,11 +93,10 @@ impl HardwareInventory {
     /// readings.
     fn snapshot_with(
         inventory: &Inventory,
-        reserves: &MemoryReserves,
-        volumes: &VolumeReserves,
-        serving: ServingDevice,
-        machine: &MachineDescription,
+        volumes: &ServedVolumes,
+        serving: &ServingDevice,
         resident: Option<&MemoryObservation>,
+        extra_diagnostics: &[HardwareBackendDiagnostic],
     ) -> Result<HardwareSnapshot, InventoryError> {
         let topology = inventory.topology();
         let every = topology
@@ -129,7 +108,7 @@ impl HardwareInventory {
             sample: inventory.sample(&topology, &every),
             runtime: RuntimeStatus::default(),
         };
-        let mut snapshot = snapshot(&topology, &status, reserves, volumes, serving, machine)?;
+        let mut snapshot = snapshot(&topology, &status, volumes, serving, extra_diagnostics)?;
         if let Some(resident) = resident {
             merge_resident(&mut snapshot.device_memory, resident);
         }
@@ -146,7 +125,9 @@ fn merge_resident(device_memory: &mut [HardwareDeviceMemory], resident: &MemoryO
             .iter_mut()
             .find(|memory| memory.store.id == id)
         {
-            memory.current_free_bytes = Some(reading.headroom_bytes);
+            memory.current_free_bytes = Some(
+                reading.physical_free_bytes.unwrap_or(reading.headroom_bytes),
+            );
         }
     }
 }
@@ -154,19 +135,17 @@ fn merge_resident(device_memory: &mut [HardwareDeviceMemory], resident: &MemoryO
 /// The wire name of the interface a value was reported by.
 pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
     match by {
-        ReportedBy::LinuxMemTotal => HardwareReportedBy::LinuxMemTotal,
+        ReportedBy::LinuxMemTotal | ReportedBy::LinuxSysinfo => HardwareReportedBy::LinuxMemTotal,
         ReportedBy::MacOsMemsize => HardwareReportedBy::MacOsMemsize,
         ReportedBy::WindowsTotalPhys => HardwareReportedBy::WindowsTotalPhys,
-        ReportedBy::LinuxMemAvailable => HardwareReportedBy::LinuxMemAvailable,
-        ReportedBy::MachMovablePages => HardwareReportedBy::MachMovablePages,
-        ReportedBy::MachAllocatablePages => HardwareReportedBy::MachAllocatablePages,
-        ReportedBy::WindowsPhysicalAndCommit => HardwareReportedBy::WindowsPhysicalAndCommit,
         ReportedBy::CpuAddressSpace => HardwareReportedBy::CpuAddressSpace,
         ReportedBy::MetalMaxBufferLength => HardwareReportedBy::MetalMaxBufferLength,
         ReportedBy::MetalRecommendedWorkingSet => HardwareReportedBy::MetalRecommendedWorkingSet,
         ReportedBy::MetalWorkingSetUnallocated => HardwareReportedBy::MetalWorkingSetUnallocated,
         ReportedBy::CudaTotalMemory => HardwareReportedBy::CudaTotalMemory,
-        ReportedBy::CudaUsableMemory => HardwareReportedBy::CudaUsableMemory,
+        ReportedBy::CudaUsableMemory | ReportedBy::DxgiLocalBudget => {
+            HardwareReportedBy::CudaUsableMemory
+        }
         ReportedBy::CudaFree => HardwareReportedBy::CudaFree,
         ReportedBy::VulkanHeap => HardwareReportedBy::VulkanHeap,
         ReportedBy::VulkanHeapBudget => HardwareReportedBy::VulkanHeapBudget,
@@ -174,14 +153,12 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
         ReportedBy::VulkanHeapsBeyondDedicated => HardwareReportedBy::VulkanHeapsBeyondDedicated,
         ReportedBy::VulkanMaxAllocation => HardwareReportedBy::VulkanMaxAllocation,
         ReportedBy::CudaTotalBeyondDedicated => HardwareReportedBy::CudaTotalBeyondDedicated,
-        ReportedBy::MetalWorkingSetBeyondDedicated => {
-            HardwareReportedBy::MetalWorkingSetBeyondDedicated
+        ReportedBy::DxgiDedicatedMemory
+        | ReportedBy::DxgiSharedSystemMemory
+        | ReportedBy::DxgiNonLocalBudget
+        | ReportedBy::LinuxDrmVramTotal => {
+            HardwareReportedBy::DxgiDedicatedMemory
         }
-        ReportedBy::DxgiDedicatedMemory => HardwareReportedBy::DxgiDedicatedMemory,
-        ReportedBy::LinuxSysfsCache => HardwareReportedBy::LinuxSysfsCache,
-        ReportedBy::MacOsSysctlCache => HardwareReportedBy::MacOsSysctlCache,
-        ReportedBy::WindowsProcessorCache => HardwareReportedBy::WindowsProcessorCache,
-        ReportedBy::CudaL2Cache => HardwareReportedBy::CudaL2Cache,
         ReportedBy::FilesystemSize => HardwareReportedBy::FilesystemSize,
         ReportedBy::FilesystemAvailable => HardwareReportedBy::FilesystemAvailable,
     }
@@ -190,20 +167,27 @@ pub fn reported_by(by: ReportedBy) -> HardwareReportedBy {
 impl HardwareProvider for HardwareInventory {
     fn snapshot(&self) -> BoxFuture<'_, Result<HardwareSnapshot, InventoryError>> {
         let inventory = Arc::clone(&self.inventory);
-        let reserves = self.reserves;
         let volumes = Arc::clone(&self.volumes);
-        let serving = self.serving;
-        let machine = Arc::clone(&self.machine);
+        let serving = self.serving.clone();
+        let extra_diagnostics = self.extra_diagnostics.clone();
         Box::pin(async move {
-            let resident = self.resident.observe().await;
+            let resident = match self.resident.observe().await {
+                Ok(resident) => resident,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "resident memory observation failed during hardware snapshot; omitting resident device headroom"
+                    );
+                    None
+                }
+            };
             magnitude_service_utils::blocking::run(move || {
                 Self::snapshot_with(
                     &inventory,
-                    &reserves,
                     &volumes,
-                    serving,
-                    &machine,
+                    &serving,
                     resident.as_ref(),
+                    &extra_diagnostics,
                 )
             })
             .await
@@ -219,15 +203,21 @@ fn observation_error(error: impl std::fmt::Display) -> InventoryError {
     }
 }
 
+fn store_limit_to_contract(limit: seismic::StoreMemoryLimit) -> Option<HardwareStoreMemoryLimit> {
+    (!limit.is_empty()).then_some(HardwareStoreMemoryLimit {
+        max_bytes: limit.max_bytes,
+        reserve_bytes: limit.reserve_bytes,
+    })
+}
+
 fn snapshot(
     topology: &DeviceTopology,
     status: &Status,
-    reserves: &MemoryReserves,
-    volumes: &VolumeReserves,
-    serving: ServingDevice,
-    machine: &MachineDescription,
+    served: &ServedVolumes,
+    serving: &ServingDevice,
+    extra_diagnostics: &[HardwareBackendDiagnostic],
 ) -> Result<HardwareSnapshot, InventoryError> {
-    let fit = Fit::new(topology, status, reserves, HostRoom::Allocatable).with_volumes(volumes);
+    let fit = Fit::new(topology, status).with_volumes(&served.reserves);
     let path_index = |id| {
         let index = topology
             .access_paths()
@@ -244,7 +234,7 @@ fn snapshot(
     };
     let placement = |executor: &seismic::Executor, kind| -> Vec<u32> {
         executor
-            .paths(Placing::Fixed(kind))
+            .paths(kind)
             .iter()
             .copied()
             .map(path_index)
@@ -302,25 +292,49 @@ fn snapshot(
         .collect::<Result<Vec<_>, InventoryError>>()?;
     let store = |store: &seismic::Store| -> Result<(HardwareStore, u64), InventoryError> {
         let reading = fit.store(store.id()).map_err(observation_error)?;
+        let (os_limited, os_capacity_bytes, configured_limit) = match store.kind() {
+            StoreKind::HostRam => {
+                let host = &status.sample.host;
+                let os_total = host
+                    .total
+                    .saturating_add(host.user_reserve)
+                    .min(store.capacity().value);
+                let limited = os_total < store.capacity().value;
+                (
+                    limited,
+                    limited.then_some(os_total),
+                    store_limit_to_contract(status.sample.memory_limits.host),
+                )
+            }
+            StoreKind::DeviceMemory(phys_id) => {
+                let is_own = topology
+                    .physical_device(*phys_id)
+                    .is_some_and(|p| p.memory() == DeviceMemory::Own);
+                let configured = if is_own {
+                    store_limit_to_contract(
+                        status.sample.memory_limits.for_store(topology, store.id()),
+                    )
+                } else {
+                    None
+                };
+                (false, None, configured)
+            }
+            StoreKind::Volume(_) => (false, None, None),
+        };
         let hardware = HardwareStore {
             id: store_domain_id(topology, store.id()),
             total_capacity_bytes: store.capacity().value,
             capacity_basis: reported_by(store.capacity().by),
-            stable_capacity_bytes: reading.stable_bytes,
             allocation_capacity_bytes: reading.capacity_bytes,
-            planning_reserve_bytes: reading.thresholds.planning_bytes,
-            emergency_reserve_bytes: reading.thresholds.emergency_bytes,
+            os_limited,
+            os_capacity_bytes,
+            configured_limit,
         };
-        Ok((hardware, reading.headroom_bytes))
+        Ok((hardware, reading.physical_free_bytes))
     };
     let host_ram = {
         let (store, current_free_bytes) = store(topology.host_ram())?;
-        let host = status.sample.host_ram.as_ref().map_err(observation_error)?;
-        HardwareHostRam {
-            store,
-            available_bytes: host.allocatable.value,
-            current_free_bytes,
-        }
+        HardwareHostRam { store, current_free_bytes }
     };
     let mut device_memory = Vec::new();
     let mut volumes = Vec::new();
@@ -340,11 +354,12 @@ fn snapshot(
                 store: store(each)?.0,
                 current_free_bytes: None,
             }),
-            StoreKind::Volume(_) => {
+            StoreKind::Volume(volume) => {
                 let (store, current_free_bytes) = store(each)?;
-                volumes.push(HardwareObservedStore {
+                volumes.push(HardwareVolume {
                     store,
                     current_free_bytes,
+                    roles: served.roles(volume),
                 });
             }
         }
@@ -362,8 +377,8 @@ fn snapshot(
                 executor: executor_id(path.executor()),
                 store: store_domain_id(topology, path.store()),
                 grant: path.grant().map(|grant| HardwareGrant {
-                    bytes: grant.value,
-                    basis: reported_by(grant.by),
+                    bytes: grant.bytes.value,
+                    basis: reported_by(grant.bytes.by),
                     remaining_bytes: remaining.map(|left| left.value),
                 }),
             })
@@ -376,9 +391,10 @@ fn snapshot(
             from: store_domain_id(topology, path.from()),
             to: store_domain_id(topology, path.to()),
             executor: executor_id(path.by()),
+            interconnect: path.interconnect().map(hardware_interconnect),
         })
         .collect();
-    let backend_diagnostics = topology
+    let mut backend_diagnostics: Vec<HardwareBackendDiagnostic> = topology
         .diagnostics()
         .iter()
         .map(|diagnostic| HardwareBackendDiagnostic {
@@ -387,10 +403,12 @@ fn snapshot(
                     backend: execution_backend(backend),
                 },
                 DiagnosticSource::Adapters => HardwareDiagnosticSource::Adapters,
+                DiagnosticSource::Host => HardwareDiagnosticSource::Host,
             },
             message: diagnostic.message.clone(),
         })
         .collect();
+    backend_diagnostics.extend(extra_diagnostics.iter().cloned());
     let internal = |error: &dyn std::fmt::Display| InventoryError::Internal(error.to_string());
     let captured_at = status
         .sample
@@ -398,19 +416,51 @@ fn snapshot(
         .duration_since(UNIX_EPOCH)
         .map_err(|error| internal(&error))?
         .as_millis();
+    let host = topology.host();
+    let cpu_pool_cores = host
+        .processors
+        .cores()
+        .map_err(InventoryError::Internal)?
+        .get();
     Ok(HardwareSnapshot {
         captured_at: u64::try_from(captured_at).map_err(|error| internal(&error))?,
         platform: std::env::consts::OS.to_owned(),
         architecture: std::env::consts::ARCH.to_owned(),
-        system_product_name: machine.system_product_name.clone(),
-        cpu_model: machine.cpu_model.clone(),
-        physical_cores: machine.physical_cores,
-        logical_cores: machine.logical_cores,
+        system_product_name: host.system.name.clone(),
+        machine_identity: host
+            .system
+            .identity
+            .as_ref()
+            .map(|identity| HardwareMachineIdentity {
+                manufacturer: identity.manufacturer.clone(),
+                model: identity.model.clone(),
+                family: identity.family.clone(),
+                version: identity.version.clone(),
+            }),
+        form_factor: match host.system.form_factor {
+            FormFactor::Portable => HardwareFormFactor::Portable,
+            FormFactor::Desktop => HardwareFormFactor::Desktop,
+            FormFactor::AllInOne => HardwareFormFactor::AllInOne,
+            FormFactor::MiniPc => HardwareFormFactor::MiniPc,
+            FormFactor::Server => HardwareFormFactor::Server,
+            FormFactor::Unknown => HardwareFormFactor::Unknown,
+        },
+        cpu_model: (!host.cpu_model.is_empty()).then(|| host.cpu_model.clone()),
+        chip_cores: host.processors.chip_cores(),
+        logical_cpus: host.processors.logical_cpus(),
+        cpu_pool_cores,
         native_build: build_identity::native_build(),
         backend_diagnostics,
         topology_fingerprint: format!("{:x}", Sha256::digest(topology.normalized().as_bytes())),
         physical_devices,
         selected_executor: HardwareDeviceId::new(serving.selector().to_string()),
+        selected_executors: serving
+            .active_selectors()
+            .iter()
+            .map(|sel| HardwareDeviceId::new(sel.to_string()))
+            .collect(),
+        device_selection_mode: serving.mode(),
+        interconnect: serving.interconnect(),
         host_ram,
         device_memory,
         volumes,
@@ -419,128 +469,11 @@ fn snapshot(
     })
 }
 
-fn system_product_name() -> Option<String> {
-    match std::env::consts::OS {
-        "linux" => [
-            "/sys/devices/virtual/dmi/id/product_name",
-            "/sys/class/dmi/id/product_name",
-            "/proc/device-tree/model",
-        ]
-        .into_iter()
-        .find_map(|path| {
-            std::fs::read(path)
-                .ok()
-                .and_then(|value| normalize_product_name(&value))
-        }),
-        "macos" => std::process::Command::new("/usr/sbin/system_profiler")
-            .args(["SPHardwareDataType", "-json"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
-            .and_then(|document| {
-                document
-                    .get("SPHardwareDataType")?
-                    .as_array()?
-                    .first()?
-                    .get("machine_name")?
-                    .as_str()
-                    .and_then(|name| normalize_product_name(name.as_bytes()))
-            }),
-        _ => None,
-    }
-}
-
-fn normalize_product_name(value: &[u8]) -> Option<String> {
-    let name = String::from_utf8_lossy(value)
-        .replace('_', " ")
-        .trim_matches(|character: char| character == '\0' || character.is_whitespace())
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let placeholder = [
-        "default string",
-        "not specified",
-        "system product name",
-        "to be filled by o.e.m.",
-        "unknown",
-    ]
-    .iter()
-    .any(|placeholder| name.eq_ignore_ascii_case(placeholder));
-    (!name.is_empty() && !placeholder).then_some(name)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn physical_cores() -> Option<usize> {
-    // sysctl on macOS, GetLogicalProcessorInformationEx on Windows.
-    sysinfo::System::physical_core_count().filter(|cores| *cores > 0)
-}
-
-#[cfg(target_os = "linux")]
-fn physical_cores() -> Option<usize> {
-    std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|text| parse_linux_physical_cores(&text))
-}
-
-/// Distinct (package, core) pairs. ARM and virtualized `/proc/cpuinfo` may omit topology; their
-/// logical processor records are never counted as physical cores.
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_physical_cores(text: &str) -> Option<usize> {
-    let mut cores = std::collections::BTreeSet::new();
-    for record in text.split("\n\n") {
-        let mut processor = false;
-        let mut package = None;
-        let mut core = None;
-        for line in record.lines() {
-            let Some((key, value)) = line.split_once(':') else {
-                continue;
-            };
-            match key.trim() {
-                "processor" => processor = true,
-                "physical id" => package = Some(value.trim().parse::<u32>().ok()?),
-                "core id" => core = Some(value.trim().parse::<u32>().ok()?),
-                _ => {}
-            }
-        }
-        if processor {
-            cores.insert((package?, core?));
-        }
-    }
-    (!cores.is_empty()).then_some(cores.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn physical_cores_separate_smt_threads_and_sockets() {
-        let mut text = String::new();
-        for socket in 0..2 {
-            for core in 0..4 {
-                for thread in 0..2 {
-                    text.push_str(&format!(
-                        "processor : {}\nphysical id : {socket}\ncore id : {core}\n\n",
-                        socket * 8 + core * 2 + thread
-                    ));
-                }
-            }
-        }
-        assert_eq!(parse_linux_physical_cores(&text), Some(8));
-        for incomplete in ["", "processor : 0\n", "processor : 0\ncore id : 0"] {
-            assert_eq!(parse_linux_physical_cores(incomplete), None);
-        }
-    }
-
-    #[test]
-    fn product_name_placeholders_are_absent() {
-        assert_eq!(normalize_product_name(b"Default string\0"), None);
-        assert_eq!(
-            normalize_product_name(b"MacBook_Pro  "),
-            Some("MacBook Pro".to_owned())
-        );
-    }
+    use magnitude_executor::platform::VolumeReserves;
+    use magnitude_service_contracts::HardwareVolumeRole;
 
     #[test]
     fn resident_readings_update_only_their_physical_store() {
@@ -555,10 +488,10 @@ mod tests {
                 id: store_identity_id(identity),
                 total_capacity_bytes: 1024,
                 capacity_basis: HardwareReportedBy::CudaTotalMemory,
-                stable_capacity_bytes: 768,
                 allocation_capacity_bytes: 1024,
-                planning_reserve_bytes: 256,
-                emergency_reserve_bytes: 64,
+                os_limited: false,
+                os_capacity_bytes: None,
+                configured_limit: None,
             },
             current_free_bytes: None,
         };
@@ -576,10 +509,12 @@ mod tests {
                 StoreHeadroom {
                     store: StoreIdentity::HostRam,
                     headroom_bytes: 3,
+                    physical_free_bytes: Some(3),
                 },
                 StoreHeadroom {
                     store: gpu,
                     headroom_bytes: 7,
+                    physical_free_bytes: Some(7),
                 },
             ],
         };
@@ -588,18 +523,43 @@ mod tests {
         assert_eq!(device_memory[1].current_free_bytes, None);
     }
 
+    /// A volume the service keeps a path on carries that path's role, and only that volume.
+    #[test]
+    fn served_volumes_carry_their_roles() {
+        let directory = std::env::temp_dir().join(format!("served-volume-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let inventory = Inventory::discover(&[directory.clone()], seismic::ProgramStore::user()).unwrap();
+        let mut served = ServedVolumes::new(Arc::new(VolumeReserves::new(None)));
+        served.tag(&directory, HardwareVolumeRole::ModelStore).unwrap();
+        served.tag(&directory, HardwareVolumeRole::KernelCache).unwrap();
+        served.tag(&directory, HardwareVolumeRole::ModelStore).unwrap();
+        let observed = HardwareInventory::snapshot_with(
+            &inventory,
+            &served,
+            &ServingDevice::of(seismic::ExecutorSelector::HostCpu),
+            None,
+            &[],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(observed.volumes.len(), 1);
+        assert_eq!(
+            observed.volumes[0].roles,
+            vec![HardwareVolumeRole::ModelStore, HardwareVolumeRole::KernelCache]
+        );
+    }
+
     #[test]
     fn snapshot_keeps_physical_identity_and_all_placement_references() {
-        let inventory = Inventory::discover(&[]).unwrap();
+        let inventory = Inventory::discover(&[], seismic::ProgramStore::user()).unwrap();
         let topology = inventory.topology();
         let serving = ServingDevice::of(seismic::ExecutorSelector::HostCpu);
         let observed = HardwareInventory::snapshot_with(
             &inventory,
-            &MemoryReserves::of_machine(None),
-            &VolumeReserves::new(None),
-            serving,
-            &MachineDescription::discover(),
+            &ServedVolumes::new(Arc::new(VolumeReserves::new(None))),
+            &serving,
             None,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -610,7 +570,6 @@ mod tests {
             observed.device_memory.len() + observed.volumes.len() + 1,
             topology.stores().len()
         );
-        assert!(observed.host_ram.current_free_bytes <= observed.host_ram.available_bytes);
         let stores = std::iter::once(&observed.host_ram.store)
             .chain(observed.device_memory.iter().map(|memory| &memory.store))
             .chain(observed.volumes.iter().map(|volume| &volume.store))
@@ -636,6 +595,46 @@ mod tests {
                 .iter()
                 .flat_map(|physical| &physical.executors)
                 .any(|executor| executor.id == observed.selected_executor)
+        );
+    }
+
+    struct FailingResidentMemory;
+
+    impl ResidentMemory for FailingResidentMemory {
+        fn observe(&self) -> BoxFuture<'_, Result<Option<MemoryObservation>, RequestError>> {
+            Box::pin(async {
+                Err(RequestError::MemoryObservationUnavailable {
+                    reason: "worker unloading".to_owned(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_succeeds_when_resident_memory_observation_fails() {
+        let inventory = Arc::new(Inventory::discover(&[], seismic::ProgramStore::user()).unwrap());
+        let provider = HardwareInventory::new(
+            inventory,
+            ServedVolumes::new(Arc::new(VolumeReserves::new(None))),
+            ServingDevice::of(seismic::ExecutorSelector::HostCpu),
+            Arc::new(FailingResidentMemory),
+        )
+        .unwrap();
+        let observed = provider.snapshot().await.unwrap();
+        assert_eq!(observed.selected_executor.as_str(), "host-cpu");
+    }
+
+    /// New DXGI non-local reported-by variants map onto existing wire
+    /// `HardwareReportedBy` variants without breaking OpenAPI / wire schemas.
+    #[test]
+    fn reported_by_maps_wddm_non_local_variants_without_schema_breakage() {
+        assert_eq!(
+            reported_by(ReportedBy::DxgiSharedSystemMemory),
+            HardwareReportedBy::DxgiDedicatedMemory
+        );
+        assert_eq!(
+            reported_by(ReportedBy::DxgiNonLocalBudget),
+            HardwareReportedBy::DxgiDedicatedMemory
         );
     }
 }

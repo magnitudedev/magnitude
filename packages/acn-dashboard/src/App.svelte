@@ -563,8 +563,8 @@
           <strong>{formatBytes(memoryStats.knownBytes)}</strong>
         </div>
         <div class="metric">
-          <span>last command</span>
-          <strong>{formatTime(selectedIntrospection?.activity.lastCommandAt)}</strong>
+          <span>last updated</span>
+          <strong>{formatTime(selectedIntrospection?.session.updatedAt)}</strong>
         </div>
         <div class="metric">
           <span>tokens</span>

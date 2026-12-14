@@ -23,10 +23,17 @@ export const windowsSigningScript = fileURLToPath(new URL("./windows-signing.ps1
 
 
 /** Verify publisher and timestamp before any signed bytes enter an archive or installer. */
-export const signWindowsCode = (file: string) => Effect.gen(function* () {
+export const signWindowsCode = (
+  file: string,
+  options?: { readonly preserveVendorSignature?: boolean },
+) => Effect.gen(function* () {
   if ((yield* windowsSigning).mode === "unsigned") return
-  const code = yield* Command.make("pwsh.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-    "-File", windowsSigningScript, "-Path", file).pipe(
+  const args = [
+    "-NoProfile", "-ExecutionPolicy", "Bypass",
+    "-File", windowsSigningScript, "-Path", file,
+    ...(options?.preserveVendorSignature ? ["-AllowExistingValidSignature"] : []),
+  ]
+  const code = yield* Command.make("pwsh.exe", ...args).pipe(
     Command.stdout("inherit"), Command.stderr("inherit"), Command.exitCode,
   )
   if (code !== 0) return yield* new WindowsSigningFailed({ message: `Windows signing failed for ${file} (exit ${code})` })

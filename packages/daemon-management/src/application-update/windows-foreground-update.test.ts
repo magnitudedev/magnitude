@@ -39,7 +39,7 @@ const run = async (options: { attempted?: boolean; installerCode?: number; versi
   const store = PreparedUpdateStore.of({
     read: Effect.succeed(Option.some({ release, from: Option.none(), installation: options.attempted ? { _tag: "Attempted" } : { _tag: "Unattempted" } })),
     verify: () => step("verify").pipe(Effect.as("installer.exe")), recordAttempt: () => step("attempt"),
-    recordFailure: () => step("failure"), complete: () => step("complete"), discard: step("discard"), removeAbandonedTransfers: Effect.void, outcome: Effect.succeed(Option.none()), recordOutcome: () => Effect.void, markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
+    recordFailure: () => step("failure"), complete: () => step("complete"), discard: step("discard"), removeAbandonedTransfers: Effect.void, outcome: Effect.succeed(Option.none()), previousVersion: Effect.succeed(Option.none()), recordOutcome: () => Effect.void, markOutcomeReported: Effect.void, hold: Effect.succeed(Option.none()), recordHold: () => Effect.void, releaseHold: Effect.void,
     prepare: () => Effect.die("Unexpected download"),
   })
   return Effect.runPromise(completeWindowsForegroundUpdate({ resources: fileURLToPath(new URL("../../dist/native/win32-x64", import.meta.url)), dataDirectory: root,
@@ -59,7 +59,7 @@ const run = async (options: { attempted?: boolean; installerCode?: number; versi
 }
 test("releases application ownership while retaining installation admission through completion", async () => {
   expect(await run()).toMatchObject({ _tag: "Right", right: true })
-  expect(events).toEqual(["owner acquired", "installation acquired", "installation released", "installation acquired", "verify", "publisher", "attempt", "owner released", "installer", "version", "discard", "installation released"])
+  expect(events).toEqual(["owner acquired", "installation acquired", "verify", "publisher", "attempt", "owner released", "installer", "version", "complete", "installation released"])
 })
 test("permits an explicit retry of an attempted preparation", async () => {
   expect(await run({ attempted: true })).toMatchObject({ _tag: "Right", right: true })
@@ -67,6 +67,7 @@ test("permits an explicit retry of an attempted preparation", async () => {
 test.each([{ installerCode: 1 }, { version: "0.1.5" }])("retains failed preparation instead of continuing: %j", async options => {
   expect(await run(options)).toMatchObject({ _tag: "Left" })
   expect(events).toContain("failure")
+  expect(events).not.toContain("complete")
   expect(events).not.toContain("discard")
   expect(events.at(-1)).toBe("installation released")
 })

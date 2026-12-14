@@ -1,7 +1,9 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 import {
-  CatalogFormModelIdSchema,
+  HuggingFaceArtifactSelectorSchema,
+  HuggingFaceFormModelIdSchema,
+  HuggingFaceRepositoryIdSchema,
   DrafterNotUsable,
   LocalInferenceDeviceIdSchema,
   ModelVersionNotRunnable,
@@ -14,7 +16,7 @@ import {
 import { customModelId, makeFoundModel, makeSetupModel, providerModelId } from "../application/fixtures/model"
 import { activeLocalModel } from "../application/session"
 import { localModelsFromCatalog } from "../model-catalog/projection"
-import { catalogVariantOfName, localModelSourceTag, unsupportedLocalModelSourceTag } from "../utils/model-presentation"
+import { catalogVariantOfFamily, catalogVariantOfName, localModelSourceTag, unsupportedLocalModelSourceTag } from "../utils/model-presentation"
 import {
   candidateDownloadBytes,
   customModelDrafterOffer,
@@ -45,7 +47,7 @@ describe("unsupported reasons in the UI", () => {
     expect(modelVersionNotRunnableMessage(new ModelVersionNotRunnable({
       reference: "owner/model-GGUF:Q8_0",
       version: "Q8_0",
-      verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 + 1 },
+      verdict: { _tag: "DoesNotFit", deficitBytes: 6 * 1024 ** 3 + 1, tightFitContextTokens: Option.none() },
     }))).toBe("Q8_0 needs 6.5 GB more memory than this computer can provide.")
   })
 
@@ -91,8 +93,8 @@ describe("unsupported reasons in the UI", () => {
       "Uses a tied output layer, which Magnitude doesn't support yet",
       "Drafting with a separate nemotron_h_moe file isn't supported yet",
       "Its drafter wasn't built for this model",
-      "Its layer sizes aren't supported on this GPU",
-      "Its layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this GPU",
       "Magnitude can't read this file",
       "Stored in a format Magnitude can't read yet",
     ])
@@ -105,10 +107,10 @@ describe("unsupported reasons in the UI", () => {
       { _tag: "Backend", backend: "cuda" },
       { _tag: "Backend", backend: "native" },
     ].map((value) => unsupportedReasonMessage(reason(value)))).toEqual([
-      "Its layer sizes aren't supported on this CPU",
-      "Its layer sizes aren't supported on this CPU",
-      "Its layer sizes aren't supported on this GPU",
-      "Its layer sizes aren't supported on this computer",
+      "Its format or layer sizes aren't supported on this CPU",
+      "Its format or layer sizes aren't supported on this CPU",
+      "Its format or layer sizes aren't supported on this GPU",
+      "Its format or layer sizes aren't supported on this computer",
     ])
   })
 
@@ -134,7 +136,7 @@ describe("unsupported reasons in the UI", () => {
     expect(unsupportedReasonMessages([
       reason({ _tag: "KernelDomain", backend: "metal", entry: "a", statics: [] }),
       reason({ _tag: "Backend", backend: "metal" }),
-    ])).toEqual(["Its layer sizes aren't supported on this GPU"])
+    ])).toEqual(["Its format or layer sizes aren't supported on this GPU"])
   })
 
   it("says many unrecognized parts once, with how many there are", () => {
@@ -156,8 +158,13 @@ describe("unsupported reasons in the UI", () => {
 
 const bound = { _tag: "Bound", method: { _tag: "DFlash" }, memoryBytes: 900_000_000 } as const
 const candidate = (overrides: Partial<DrafterCandidate>): DrafterCandidate => ({
-  category: "CatalogDrafter",
-  reference: { _tag: "Catalog", modelId: providerModelId },
+  category: "CuratedDrafter",
+  reference: {
+    _tag: "HuggingFace",
+    repository: HuggingFaceRepositoryIdSchema.make("owner/Setup-Model-Drafter-GGUF"),
+    commit: "main",
+    path: HuggingFaceArtifactSelectorSchema.make("Setup-Model-DFlash.gguf"),
+  },
   name: "Magnitude DFlash for Setup Model",
   label: "Trained for Setup Model",
   sizeBytes: 900_000_000,
@@ -165,7 +172,7 @@ const candidate = (overrides: Partial<DrafterCandidate>): DrafterCandidate => ({
   verdict: bound,
   onThisComputer: false,
   method: Option.some({ _tag: "DFlash" }),
-  automatic: (overrides.category ?? "CatalogDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
+  automatic: (overrides.category ?? "CuratedDrafter") !== "Other" && (overrides.verdict?._tag ?? "Bound") === "Bound",
   ...overrides,
 })
 
@@ -189,8 +196,8 @@ describe("drafter presentation", () => {
       downloadBytes: 3_680_000_000,
       assessment: Option.none(),
       recommended: true,
-      catalogModel: Option.none(),
       onThisComputer: Option.none(),
+      drafter: Option.none(),
     } satisfies CandidateVersion
     const projector = Option.some({ path: "mmproj.gguf", sizeBytes: 670_000_000 })
     expect(candidateDownloadBytes(version, projector, Option.some(candidate({ sizeBytes: 685_000_000 })))).toEqual({
@@ -282,11 +289,12 @@ describe("custom models in client projections", () => {
       localModelPreparation: {
         discovery: { complete: true, modelsFound: 1 },
         assessment: { complete: true, settledModels: 2, totalModels: 2 },
+        measurement: { _tag: "Measured" },
       },
       unsupportedLocalModels: [unsupported],
       hiddenLocalModels: [],
     })
-    expect(state.models.map(({ _tag }) => _tag)).toEqual(["Catalog", "Custom"])
+    expect(state.models.map(({ explore }) => Option.isSome(explore))).toEqual([true, false])
     expect(state.hidden).toEqual([])
     expect(state.unsupported).toEqual([unsupported])
     expect(installedLocalModels(state).map(({ modelId }) => modelId)).toEqual([customModelId])
@@ -303,6 +311,7 @@ describe("custom models in client projections", () => {
       localModelPreparation: {
         discovery: { complete: true, modelsFound: 0 },
         assessment: { complete: true, settledModels: 1, totalModels: 1 },
+        measurement: { _tag: "Measured" },
       },
       unsupportedLocalModels: [],
       hiddenLocalModels: [hidden],
@@ -319,10 +328,14 @@ describe("custom models in client projections", () => {
     expect(localModelSourceTag(makeSetupModel(true))).toEqual(Option.some("Magnitude"))
     expect(localModelSourceTag(makeSetupModel(false))).toEqual(Option.none())
     expect(catalogVariantOfName([makeSetupModel(false)], found.presentation.variantOf)).toEqual(Option.some("Setup Model"))
-    expect(catalogVariantOfName([], Option.some(CatalogFormModelIdSchema.make("other:gguf:q4")))).toEqual(Option.none())
+    expect(catalogVariantOfName([], Option.some(HuggingFaceFormModelIdSchema.make("hf:owner/other/other-q4.gguf")))).toEqual(Option.none())
     const listed = makeSetupModel(false)
-    const otherVariant = CatalogFormModelIdSchema.make(`${listed.modelId.slice(0, listed.modelId.indexOf(":"))}:gguf:q2`)
+    const otherVariant = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-GGUF/Setup-Model-Q2_K.gguf")
     expect(catalogVariantOfName([listed], Option.some(otherVariant))).toEqual(Option.some("Setup Model"))
+    expect(catalogVariantOfFamily([listed], Option.some(otherVariant))).toEqual(Option.some({
+      displayName: "Setup Model",
+      groupId: "setup-model",
+    }))
     const unavailable = makeFoundModel({
       acquisitionState: {
         _tag: "Unavailable",
@@ -343,7 +356,7 @@ describe("custom models in client projections", () => {
       },
     })
     const state: LocalModelsState = {
-      preparation: { discovery: { complete: true, modelsFound: 1 }, assessment: { complete: true, settledModels: 1, totalModels: 1 } },
+      preparation: { discovery: { complete: true, modelsFound: 1 }, assessment: { complete: true, settledModels: 1, totalModels: 1 }, measurement: { _tag: "Measured" } },
       models: [makeSetupModel(true), loading],
       unsupported: [],
       hidden: [],
@@ -363,7 +376,7 @@ describe("repositories where nothing runs", () => {
   const assessment = (value: Record<string, unknown>) => Option.some(value as never)
   const version = (label: string, verdict: Option.Option<never>) => ({
     label, modelId: `hf:o/r/${label}.gguf`, files: [`${label}.gguf`], sizeBytes: 1, downloadBytes: 1,
-    assessment: verdict, recommended: false, onThisComputer: Option.none(),
+    assessment: verdict, recommended: false, onThisComputer: Option.none(), drafter: Option.none(),
   }) as never
   const tooLarge = assessment({ _tag: "DoesNotFit" })
   const unsupportedTensors = (count: number) => assessment({

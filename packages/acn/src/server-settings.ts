@@ -1,26 +1,39 @@
 import { FileSystem } from "@effect/platform"
-import { Context, Effect, Layer, Option } from "effect"
-import { createRequire } from "node:module"
+import { Context, Effect, Layer, Option, Ref } from "effect"
+import { IcnClient } from "@magnitudedev/icn"
 import { isIP } from "node:net"
 import { homedir, networkInterfaces } from "node:os"
 import { dirname, isAbsolute, join, normalize, parse } from "node:path"
 import {
   Configuration,
+  Models,
   ServerSettingsFailed,
   type DirectoryListing,
+  type GpuDevicesChange,
+  type GpuDevicesSettings,
+  type MemoryLimitsChange,
+  type MemoryLimitsSettings,
+  type ModelIdleTimeoutMinutes,
+  type ModelIdleTimeoutSettings,
   type ModelStorageSettings,
+  type StoreMemoryLimit,
   type NetworkAccessChange,
   type NetworkAccessSettings,
   type NetworkInterfaceAddress,
+  type OnboardingSettings,
   type ServerMachine,
 } from "@magnitudedev/acn-protocol"
 import {
+  ALL_INTERFACES_BIND,
+  DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES,
   GlobalStorage,
   LOOPBACK_ONLY,
+  isLoopbackAddress,
   MagnitudeConfigSchema,
   generateApiKey,
   makeConfigStorage,
   makeGlobalStorage,
+  normalizeMemoryLimitsConfig,
   readStructuredFile,
   canWriteModelStore,
   resolveModelStoreLocation,
@@ -30,8 +43,8 @@ import {
   type NetworkAccessConfig,
 } from "@magnitudedev/storage"
 import { AcnChanges } from "./changes"
-import { readMachineIdentity } from "./machine-identity"
 import { containerNetworkConfig, type ContainerInstallation } from "./container"
+import { LocalInferenceHardware } from "./local-inference-hardware"
 
 /** Facts about this ACN process fixed at startup: where it keeps data, what it serves, and whether a container runs it. */
 export interface AcnHostApi {
@@ -45,17 +58,26 @@ export class AcnHost extends Context.Tag("AcnHost")<AcnHost, AcnHostApi>() {}
 export interface ServerSettingsApi {
   readonly modelStorage: Effect.Effect<ModelStorageSettings, ServerSettingsFailed>
   readonly setModelStorage: (path: Option.Option<string>) => Effect.Effect<void, ServerSettingsFailed>
+  readonly modelIdleTimeout: Effect.Effect<ModelIdleTimeoutSettings, ServerSettingsFailed>
+  readonly setModelIdleTimeout: (minutes: ModelIdleTimeoutMinutes) => Effect.Effect<ModelIdleTimeoutSettings, ServerSettingsFailed>
+  readonly gpuDevices: Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
+  readonly setGpuDevices: (change: GpuDevicesChange) => Effect.Effect<GpuDevicesSettings, ServerSettingsFailed>
+  readonly memoryLimits: Effect.Effect<MemoryLimitsSettings, ServerSettingsFailed>
+  readonly setMemoryLimits: (change: MemoryLimitsChange) => Effect.Effect<MemoryLimitsSettings, ServerSettingsFailed>
   readonly browseDirectories: (path: Option.Option<string>) => Effect.Effect<DirectoryListing, ServerSettingsFailed>
   readonly networkAccess: Effect.Effect<NetworkAccessSettings, ServerSettingsFailed>
   readonly setNetworkAccess: (change: NetworkAccessChange) => Effect.Effect<void, ServerSettingsFailed>
   readonly regenerateNetworkApiKey: Effect.Effect<void, ServerSettingsFailed>
   readonly machine: Effect.Effect<ServerMachine>
+  readonly onboarding: Effect.Effect<OnboardingSettings, ServerSettingsFailed>
+  readonly completeOnboarding: Effect.Effect<void, ServerSettingsFailed>
 }
 export class ServerSettings extends Context.Tag("ServerSettings")<ServerSettings, ServerSettingsApi>() {}
 
 /** What the service actually enforces; two settings that resolve the same way need no restart. */
 export const networkAccessEquals = (a: NetworkAccess, b: NetworkAccess): boolean =>
   a.enabled === b.enabled && a.bind === b.bind && a.requireApiKey === b.requireApiKey
+  && a.remoteApp === b.remoteApp
   && Option.getOrNull(a.apiKey) === Option.getOrNull(b.apiKey)
   && a.allowedHosts.length === b.allowedHosts.length && a.allowedHosts.every((host, index) => host === b.allowedHosts[index])
 
@@ -73,12 +95,18 @@ export const listNetworkInterfaces = (interfaces: ReturnType<typeof networkInter
     .map(entry => ({ name, address: entry.address, kind: isTailscaleAddress(entry.address) ? "tailscale" as const : VIRTUAL_INTERFACE.test(name) ? "virtual" as const : "lan" as const })))
     .sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind])
 
-const nativeHostPath = () => process.env.MAGNITUDE_NATIVE_HOST ?? join(dirname(process.execPath), "desktop-host.node")
+/** The addresses other devices can reach the running service at; loopback, which always listens, is not one. */
+export const servedAddresses = (active: NetworkAccess, interfaces: ReadonlyArray<NetworkInterfaceAddress>): ReadonlyArray<string> =>
+  !active.enabled ? []
+    : active.bind === ALL_INTERFACES_BIND ? interfaces.map(entry => entry.address)
+    : isLoopbackAddress(active.bind) ? [] : [active.bind]
 
 export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem
   const host = yield* AcnHost
   const changes = yield* AcnChanges
+  const icnClient = yield* Effect.serviceOption(IcnClient)
+  const localHardware = yield* Effect.serviceOption(LocalInferenceHardware)
   const storage = makeGlobalStorage({ root: host.dataDir })
   const config = yield* makeConfigStorage().pipe(Effect.provideService(GlobalStorage, storage))
   const writes = yield* Effect.makeSemaphore(1)
@@ -86,12 +114,13 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     Effect.provideService(FileSystem.FileSystem, fs),
     Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error) : Effect.succeed(result._tag === "Missing" ? Option.none<string>() : result.value.modelsDirectory)),
   )
-  // The engine received its store at spawn, from the configuration as it stood when this service started.
-  const active = yield* readModelsDirectory.pipe(
+  // The engine receives its initial store at spawn, and swaps live when setModelStorage is called.
+  const initialActive = yield* readModelsDirectory.pipe(
     Effect.orElseSucceed(() => Option.none<string>()),
     Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured)),
     Effect.provideService(FileSystem.FileSystem, fs),
   )
+  const active = yield* Ref.make(initialActive.path)
   const defaultPath = (yield* resolveModelStoreLocation(host.dataDir, Option.none()).pipe(Effect.provideService(FileSystem.FileSystem, fs))).path
 
   const readNetwork = readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("network")).pipe(
@@ -109,14 +138,31 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
     ? Effect.fail(new ServerSettingsFailed({ message: "A container keeps network access on with a key. Set the key with MAGNITUDE_NETWORK_KEY and host names with MAGNITUDE_ALLOWED_HOSTS, then recreate the container." }))
     : Effect.void
 
-  const machine = yield* Effect.cached(readMachineIdentity(() => createRequire(import.meta.url)(nativeHostPath())).pipe(
-    Effect.map((identity): ServerMachine => ({ platform: process.platform, identity })),
-  ))
+  const readOnboarding = readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("onboarding")).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.flatMap(result => result._tag === "Invalid" ? Effect.fail(result.error) : Effect.succeed(result._tag === "Missing" ? Option.none<OnboardingSettings["onboarding"]>() : result.value.onboarding)),
+    Effect.map((saved): OnboardingSettings => ({ onboarding: Option.getOrElse(saved, () => "Pending" as const) })),
+    Effect.mapError(() => new ServerSettingsFailed({ message: "The onboarding state could not be read. Check access to the Magnitude configuration and try again." })),
+  )
+
+  const machine = Effect.succeed<ServerMachine>({ platform: process.platform })
+
+  const icnErrorMessage = (error: unknown, fallback: string): string => {
+    if (error && typeof error === "object" && "_tag" in error && (error as { _tag?: unknown })._tag === "GeneratedClientRemoteError") {
+      const message = (error as { body?: { error?: { message?: unknown } } }).body?.error?.message
+      if (typeof message === "string" && message.trim().length > 0) return message
+    }
+    return fallback
+  }
 
   return ServerSettings.of({
-    modelStorage: readModelsDirectory.pipe(
-      Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
-      Effect.map((current): ModelStorageSettings => ({ active: active.path, path: current.path, source: current.source, defaultPath, warning: current.warning })),
+    modelStorage: Effect.all([
+      Ref.get(active),
+      readModelsDirectory.pipe(
+        Effect.flatMap(configured => resolveUsableModelStoreLocation(host.dataDir, configured).pipe(Effect.provideService(FileSystem.FileSystem, fs))),
+      ),
+    ]).pipe(
+      Effect.map(([activePath, current]): ModelStorageSettings => ({ active: activePath, path: current.path, source: current.source, defaultPath, warning: current.warning })),
       Effect.mapError(() => new ServerSettingsFailed({ message: "The saved model storage location could not be read. Using the default folder." })),
     ),
     setModelStorage: path => Effect.gen(function* () {
@@ -127,10 +173,249 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       if (Option.isSome(trimmed) && !(yield* canWriteModelStore(normalize(trimmed.value)).pipe(Effect.provideService(FileSystem.FileSystem, fs)))) {
         return yield* new ServerSettingsFailed({ message: `Magnitude can't create or write files in ${trimmed.value}. Choose a folder the Magnitude service can write to.` })
       }
-      yield* writes.withPermits(1)(config.update(current => ({ ...current, modelsDirectory: trimmed }))).pipe(
-        Effect.mapError(() => new ServerSettingsFailed({ message: "The model storage location could not be saved. Check access to the Magnitude configuration and try again." })),
-      )
+      const target = yield* resolveModelStoreLocation(host.dataDir, trimmed).pipe(Effect.provideService(FileSystem.FileSystem, fs))
+      yield* writes.withPermits(1)(Effect.gen(function* () {
+        if (Option.isSome(icnClient)) {
+          yield* icnClient.value.system.setModelStore({ payload: { root: target.root } }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, `Magnitude couldn't switch model storage to ${target.path}.`),
+            })),
+          )
+        }
+        yield* config.update(current => ({ ...current, modelsDirectory: trimmed })).pipe(
+          Effect.mapError(() => new ServerSettingsFailed({ message: "The model storage location could not be saved. Check access to the Magnitude configuration and try again." })),
+        )
+        if (Option.isSome(icnClient)) {
+          yield* Ref.set(active, target.path)
+          if (Option.isSome(localHardware)) {
+            yield* localHardware.value.refresh
+          }
+        }
+      }))
       yield* poke(Configuration.getModelStorage._tag)
+      if (Option.isSome(icnClient)) {
+        yield* poke(Models.getLocalEnvironment._tag)
+      }
+    }),
+    modelIdleTimeout: readStructuredFile(
+      storage.paths.configFile,
+      MagnitudeConfigSchema.pick("modelIdleTimeoutMinutes"),
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.map((result): ModelIdleTimeoutSettings => ({
+        minutes: result._tag === "Present"
+          ? Option.getOrElse(result.value.modelIdleTimeoutMinutes, () => DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES)
+          : DEFAULT_MODEL_IDLE_TIMEOUT_MINUTES,
+      })),
+      Effect.mapError(() => new ServerSettingsFailed({
+        message: "The saved idle unload setting could not be read. Using one hour.",
+      })),
+    ),
+    setModelIdleTimeout: (minutes) => Effect.gen(function* () {
+      const applied = yield* writes.withPermits(1)(Effect.gen(function* () {
+        let result: ModelIdleTimeoutSettings = { minutes }
+        if (Option.isSome(icnClient)) {
+          const updated = yield* icnClient.value.system.setModelIdleTimeout({
+            payload: { minutes },
+          }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, "Magnitude couldn't update the idle unload timeout."),
+            })),
+          )
+          result = { minutes: updated.minutes }
+        }
+        yield* config.update((current) => ({
+          ...current,
+          modelIdleTimeoutMinutes: Option.some(result.minutes),
+        })).pipe(
+          Effect.mapError(() => new ServerSettingsFailed({
+            message: "The idle unload setting could not be saved. Check access to the Magnitude configuration and try again.",
+          })),
+        )
+        return result
+      }))
+      yield* poke(Configuration.getModelIdleTimeout._tag)
+      return applied
+    }),
+    gpuDevices: Effect.gen(function* () {
+      if (Option.isSome(icnClient)) {
+        const current = yield* icnClient.value.system.getHardwareDevices({}).pipe(
+          Effect.mapError((error) => new ServerSettingsFailed({
+            message: icnErrorMessage(error, "Magnitude couldn't read the active GPU selection."),
+          })),
+        )
+        return { mode: current.mode, deviceIds: current.deviceIds }
+      }
+      const saved = yield* readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("devices")).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.map((result) => result._tag === "Present" ? result.value.devices : Option.none()),
+        Effect.mapError(() => new ServerSettingsFailed({ message: "The saved GPU selection could not be read." })),
+      )
+      return Option.match(saved, {
+        onNone: (): GpuDevicesSettings => ({ mode: "automatic", deviceIds: [] }),
+        onSome: (value): GpuDevicesSettings => ({ mode: value.mode, deviceIds: [...value.deviceIds] }),
+      })
+    }),
+    setGpuDevices: (change) => Effect.gen(function* () {
+      const normalizedIds = change.mode === "automatic"
+        ? []
+        : [...new Set(change.deviceIds.map((id) => id.trim()).filter((id) => id.length > 0))]
+      if (change.mode === "custom" && normalizedIds.length === 0) {
+        return yield* new ServerSettingsFailed({ message: "Select at least one GPU when using custom GPU selection." })
+      }
+      const applied = yield* writes.withPermits(1)(Effect.gen(function* () {
+        let result: GpuDevicesSettings = { mode: change.mode, deviceIds: normalizedIds }
+        if (Option.isSome(icnClient)) {
+          const updated = yield* icnClient.value.system.setHardwareDevices({
+            payload: { mode: change.mode, deviceIds: Option.some(normalizedIds) },
+          }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, "Magnitude couldn't update GPU selection."),
+            })),
+          )
+          result = { mode: updated.mode, deviceIds: updated.deviceIds }
+        }
+        yield* config.update((current) => ({
+          ...current,
+          devices: Option.some({
+            mode: result.mode,
+            deviceIds: result.mode === "automatic" ? [] : [...result.deviceIds],
+          }),
+        })).pipe(
+          Effect.mapError(() => new ServerSettingsFailed({
+            message: "GPU selection could not be saved. Check access to the Magnitude configuration and try again.",
+          })),
+        )
+        if (Option.isSome(icnClient) && Option.isSome(localHardware)) {
+          yield* localHardware.value.refresh
+        }
+        return result
+      }))
+      yield* poke(Configuration.getGpuDevices._tag)
+      yield* poke(Models.getLocalEnvironment._tag)
+      return applied
+    }),
+    memoryLimits: Effect.gen(function* () {
+      const fromIcnLimit = (limit: {
+        readonly maxBytes: Option.Option<number>
+        readonly reserveBytes: Option.Option<number>
+      }): StoreMemoryLimit | undefined => {
+        const maxBytes = Option.getOrUndefined(limit.maxBytes)
+        const reserveBytes = Option.getOrUndefined(limit.reserveBytes)
+        if (maxBytes === undefined && (reserveBytes === undefined || reserveBytes <= 0)) return undefined
+        return {
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(reserveBytes !== undefined && reserveBytes > 0 ? { reserveBytes } : {}),
+        }
+      }
+      if (Option.isSome(icnClient)) {
+        const current = yield* icnClient.value.system.getHardwareMemoryLimits({}).pipe(
+          Effect.mapError((error) => new ServerSettingsFailed({
+            message: icnErrorMessage(error, "Magnitude couldn't read the active memory limits."),
+          })),
+        )
+        const hostLimit = Option.match(current.host, { onNone: () => undefined, onSome: fromIcnLimit })
+        const vramLimit = Option.match(current.vram, { onNone: () => undefined, onSome: fromIcnLimit })
+        const devicesRecord = Option.match(current.devices, {
+          onNone: () => undefined,
+          onSome: (record) => {
+            const entries = Object.entries(record)
+              .map(([key, val]) => [key, fromIcnLimit(val)] as const)
+              .filter((entry): entry is readonly [string, StoreMemoryLimit] => entry[1] !== undefined)
+            return entries.length > 0 ? Object.fromEntries(entries) : undefined
+          },
+        })
+        return Option.getOrElse(
+          normalizeMemoryLimitsConfig({
+            ...(hostLimit !== undefined ? { host: hostLimit } : {}),
+            ...(vramLimit !== undefined ? { vram: vramLimit } : {}),
+            ...(devicesRecord !== undefined ? { devices: devicesRecord } : {}),
+          }),
+          (): MemoryLimitsSettings => ({}),
+        )
+      }
+      const saved = yield* readStructuredFile(storage.paths.configFile, MagnitudeConfigSchema.pick("memoryLimits")).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.map((result) => result._tag === "Present" ? result.value.memoryLimits : Option.none()),
+        Effect.mapError(() => new ServerSettingsFailed({ message: "The saved memory limits could not be read." })),
+      )
+      return Option.getOrElse(
+        Option.flatMap(saved, normalizeMemoryLimitsConfig),
+        (): MemoryLimitsSettings => ({}),
+      )
+    }),
+    setMemoryLimits: (change) => Effect.gen(function* () {
+      const normalized = normalizeMemoryLimitsConfig(change)
+      const toIcnLimit = (limit: StoreMemoryLimit) => ({
+        maxBytes: Option.fromNullable(limit.maxBytes),
+        reserveBytes: Option.fromNullable(limit.reserveBytes),
+      })
+      const fromIcnLimit = (limit: {
+        readonly maxBytes: Option.Option<number>
+        readonly reserveBytes: Option.Option<number>
+      }): StoreMemoryLimit | undefined => {
+        const maxBytes = Option.getOrUndefined(limit.maxBytes)
+        const reserveBytes = Option.getOrUndefined(limit.reserveBytes)
+        if (maxBytes === undefined && (reserveBytes === undefined || reserveBytes <= 0)) return undefined
+        return {
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(reserveBytes !== undefined && reserveBytes > 0 ? { reserveBytes } : {}),
+        }
+      }
+      const applied = yield* writes.withPermits(1)(Effect.gen(function* () {
+        let nextNormalized = normalized
+        if (Option.isSome(icnClient)) {
+          const raw = Option.getOrUndefined(normalized)
+          const updated = yield* icnClient.value.system.setHardwareMemoryLimits({
+            payload: {
+              host: raw?.host !== undefined ? Option.some(toIcnLimit(raw.host)) : Option.none(),
+              vram: raw?.vram !== undefined ? Option.some(toIcnLimit(raw.vram)) : Option.none(),
+              devices: raw?.devices !== undefined && Object.keys(raw.devices).length > 0
+                ? Option.some(Object.fromEntries(
+                    Object.entries(raw.devices).map(([key, val]) => [key, toIcnLimit(val)]),
+                  ))
+                : Option.none(),
+            },
+          }).pipe(
+            Effect.mapError((error) => new ServerSettingsFailed({
+              message: icnErrorMessage(error, "Magnitude couldn't update memory limits."),
+            })),
+          )
+          const hostLimit = Option.match(updated.host, { onNone: () => undefined, onSome: fromIcnLimit })
+          const vramLimit = Option.match(updated.vram, { onNone: () => undefined, onSome: fromIcnLimit })
+          const devicesRecord = Option.match(updated.devices, {
+            onNone: () => undefined,
+            onSome: (record) => {
+              const entries = Object.entries(record)
+                .map(([key, val]) => [key, fromIcnLimit(val)] as const)
+                .filter((entry): entry is readonly [string, StoreMemoryLimit] => entry[1] !== undefined)
+              return entries.length > 0 ? Object.fromEntries(entries) : undefined
+            },
+          })
+          nextNormalized = normalizeMemoryLimitsConfig({
+            ...(hostLimit !== undefined ? { host: hostLimit } : {}),
+            ...(vramLimit !== undefined ? { vram: vramLimit } : {}),
+            ...(devicesRecord !== undefined ? { devices: devicesRecord } : {}),
+          })
+        }
+        yield* Effect.uninterruptible(Effect.gen(function* () {
+          yield* config.update((current) => ({
+            ...current,
+            memoryLimits: nextNormalized,
+          })).pipe(
+            Effect.mapError(() => new ServerSettingsFailed({
+              message: "Memory limits could not be saved. Check access to the Magnitude configuration and try again.",
+            })),
+          )
+          if (Option.isSome(icnClient) && Option.isSome(localHardware)) {
+            yield* localHardware.value.refresh
+          }
+        }))
+        return Option.getOrElse(nextNormalized, (): MemoryLimitsSettings => ({}))
+      }))
+      yield* poke(Configuration.getMemoryLimits._tag)
+      yield* poke(Models.getLocalEnvironment._tag)
+      return applied
     }),
     browseDirectories: (path) => Effect.gen(function* () {
       const target = normalize(Option.getOrElse(path, () => homedir()))
@@ -158,15 +443,18 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
         const effective = containerNetworkConfig(host.container, saved)
         const resolved = Option.isNone(effective) ? LOOPBACK_ONLY : resolveNetworkAccess(effective)
         const current = networkBase(effective)
+        const interfaces = listNetworkInterfaces()
         return {
           enabled: current.enabled,
           bind: Option.fromNullable(current.bind),
           requireApiKey: current.requireApiKey,
+          remoteApp: current.remoteApp === true,
           apiKey: Option.fromNullable(current.apiKey),
-          interfaces: listNetworkInterfaces(),
+          interfaces,
           port: host.port,
+          reachableAddresses: servedAddresses(host.activeNetwork, interfaces),
           pending: !networkAccessEquals(resolved, host.activeNetwork),
-          warning: resolved.warning,
+          warning: Option.orElse(resolved.warning, () => host.activeNetwork.warning),
           container: Option.isSome(host.container),
         }
       }),
@@ -184,11 +472,13 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
           onNone: () => existing.bind,
           onSome: value => value._tag === "Address" ? value.address : undefined,
         })
+        const remoteApp = Option.getOrElse(change.remoteApp, () => existing.remoteApp)
         return {
           ...existing,
           enabled,
           bind,
           requireApiKey: Option.getOrElse(change.requireApiKey, () => existing.requireApiKey),
+          ...(remoteApp !== undefined ? { remoteApp } : {}),
           apiKey: existing.apiKey ?? (enabled ? generateApiKey() : undefined),
         }
       }))
@@ -198,5 +488,10 @@ export const ServerSettingsLive = Layer.effect(ServerSettings, Effect.gen(functi
       Effect.zipRight(poke(Configuration.getNetworkAccess._tag)),
     ))),
     machine,
+    onboarding: readOnboarding,
+    completeOnboarding: writes.withPermits(1)(config.update(current => ({ ...current, onboarding: Option.some("Completed" as const) }))).pipe(
+      Effect.mapError(() => new ServerSettingsFailed({ message: "Onboarding could not be saved. Check access to the Magnitude configuration and try again." })),
+      Effect.zipRight(poke(Configuration.getOnboarding._tag)),
+    ),
   })
 }))

@@ -1,8 +1,10 @@
 import { Schema } from "effect"
 import { HuggingFaceArtifactSelectorSchema, HuggingFaceRepositoryIdSchema } from "@magnitudedev/sdk/desktop-host"
 
-export const ApplicationPage = Schema.Literal("discover", "catalog", "models", "chat", "connections", "usage", "settings")
+export const ApplicationPage = Schema.Literal("models", "chat", "connections", "usage", "settings")
 export type ApplicationPage = typeof ApplicationPage.Type
+/** The pages shown in the main area; the others open Settings over it. */
+export type MainPage = Extract<ApplicationPage, "chat" | "models" | "connections">
 /** A message raised outside the renderer, shown in the app while its window exists. */
 export const HostNotice = Schema.Struct({ title: Schema.String, description: Schema.String })
 export type HostNotice = typeof HostNotice.Type
@@ -11,10 +13,6 @@ export const HostAction = Schema.Union(
   Schema.TaggedStruct("StopModel", {}),
   Schema.TaggedStruct("ShowNotice", { notice: HostNotice }),
   Schema.TaggedStruct("QuitFailed", {}),
-  Schema.TaggedStruct("OpenHuggingFaceModel", {
-    repository: HuggingFaceRepositoryIdSchema,
-    file: Schema.optionalWith(HuggingFaceArtifactSelectorSchema, { as: "Option", exact: true }),
-  }),
 )
 export type HostAction = typeof HostAction.Type
 /** What the Add model dialog opens on: a Hugging Face repository (optionally one file in it), or a search. */

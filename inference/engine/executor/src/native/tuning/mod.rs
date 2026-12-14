@@ -71,25 +71,25 @@ macro_rules! generated_entry {
         #[cfg(feature = "tuning-survey")]
         fn tune(
             &self,
-            device: &seismic::Device,
+            charges: &seismic::Charges,
             statics: &seismic::NativeSpecialization,
             points: &mut dyn seismic::PointSource<'_, Self::Entry>,
             validation: seismic::NumericalRequirement,
             strategy: seismic::Strategy,
         ) -> Result<seismic::TuningResult, seismic::TuneError> {
             let $this = self;
-            $module::native_tune_with(device, $elements, statics, points, validation, strategy)
+            $module::native_tune_with(charges, $elements, statics, points, validation, strategy)
         }
 
         fn open(
             &self,
-            device: &seismic::Device,
+            charges: &seismic::Charges,
             statics: &seismic::NativeSpecialization,
             validation: seismic::NumericalRequirement,
         ) -> Result<Box<dyn super::EntrySearch<Self::Entry>>, seismic::TuneError> {
             let $this = self;
             Ok(Box::new($module::native_search_with(
-                device, $elements, statics, validation,
+                charges, $elements, statics, validation,
             )?))
         }
 
@@ -111,23 +111,23 @@ macro_rules! generated_entry {
         #[cfg(feature = "tuning-survey")]
         fn tune(
             &self,
-            device: &seismic::Device,
+            charges: &seismic::Charges,
             statics: &seismic::NativeSpecialization,
             points: &mut dyn seismic::PointSource<'_, Self::Entry>,
             validation: seismic::NumericalRequirement,
             strategy: seismic::Strategy,
         ) -> Result<seismic::TuningResult, seismic::TuneError> {
-            $module::native_tune(device, statics, points, validation, strategy)
+            $module::native_tune(charges, statics, points, validation, strategy)
         }
 
         fn open(
             &self,
-            device: &seismic::Device,
+            charges: &seismic::Charges,
             statics: &seismic::NativeSpecialization,
             validation: seismic::NumericalRequirement,
         ) -> Result<Box<dyn super::EntrySearch<Self::Entry>>, seismic::TuneError> {
             Ok(Box::new($module::native_search(
-                device, statics, validation,
+                charges, statics, validation,
             )?))
         }
 
@@ -153,6 +153,7 @@ pub(crate) mod per_layer;
 pub mod pinned;
 pub(crate) mod post_norm;
 mod precision;
+pub(crate) mod ranged;
 pub(crate) mod readout;
 mod record;
 pub(crate) mod recurrent;
@@ -163,6 +164,7 @@ pub(crate) mod streams;
 #[cfg(feature = "tuning-survey")]
 pub mod survey;
 mod trace;
+pub(crate) mod vision;
 mod weights;
 pub(crate) mod workload;
 
@@ -173,7 +175,7 @@ pub use record::Receipt;
 use record::StoredChoice;
 pub use trace::{TRACE_SCHEMA, TracedWork, TuningTrace};
 pub use weights::{TuningWeightSource, ZeroTuningWeights};
-pub(crate) use weights::{TuningWeights, weight_plan};
+pub(crate) use weights::{TuningWeights, decode_experts, experts_text, weight_plan};
 
 use super::CatalogFailure;
 use super::specialization::{UntunedEntries, UntunedFormation};
@@ -202,7 +204,7 @@ use std::time::{Duration, Instant};
 
 /// The row classes units are tuned at; a load's launches are represented at
 /// them ([`EntryTuning::invocation_rows`]).
-pub const TUNING_ROWS: [u64; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+pub const TUNING_ROWS: [u64; 13] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 /// Numerical history witnesses, supplemented by each layer's longest
 /// retained history ([`with_contexts`]). Performance demand selects its
 /// representatives independently in [`apply_invocation_counts`].
@@ -349,7 +351,30 @@ pub const STREAMING_ROWS: u64 = 8;
 /// 44: a case's picks name the rows its index-list source holds at the
 /// position its point stands for, in a plane of those rows (a result of 43
 /// timed every pick as none, of a plane of no rows).
-pub const SEARCH_VERSION: u32 = 44;
+/// 45: a discovery piece is admitted at what it is ranked at, a unit's
+/// later points priced from its own earlier ones and what that leaves
+/// unpriced from the discovery the load has run (a result of 44 held every
+/// pending piece to two or three times the longest operation any unit
+/// completed, and stored the units that then left the objective with their
+/// defaults alone: 18 demanded units of a DeepSeek V4.1 load on Metal,
+/// attention_decode among them, behind routed_gate_up's 11.29 s build).
+/// 46: mandatory canonical formation (`census`) is excluded from the optional
+/// search budget, and non-compile operations (`own.pass`, `Stage::Discovery`)
+/// are no longer seeded with `census`'s slowest compile duration (a result of
+/// 45 starved optional search to 0 stages when mandatory NVRTC compilation on
+/// mixed-quant MoE models exceeded the 60 s search budget or held pass 0 to
+/// 3–4x the slowest NVRTC compile).
+/// 47: single-parameter real-unit fidelity-margin admission
+/// (`ε <= 2^(-1.85) * sqrt(max(b_sto, 1.660e-3))`) replaces activation-only
+/// `alpha = 8.0`, admitting FP8/G3/s4 paths on coarse weights while tightening
+/// fine-weight bounds (`INT8` on `BF16`, `F16` activations), so stored searches
+/// run again to discover newly admissible candidates.
+/// 48: invalidates poisoned `ReferenceFallback` records (and `prepared`
+/// markers) written prior to #417 (`412b2d975`) when `OnDevice::with_defaults_at`
+/// dropped distinct reference values on dependent launch parameters (e.g.
+/// `DOWN_TALL_K` on Metal `routed_experts`), so upgrading re-tunes cleanly
+/// instead of failing load against stale on-disk records.
+pub const SEARCH_VERSION: u32 = 48;
 /// The tuning budget of a served load: the time one first-load preparation
 /// spends tuning, on any device.
 pub const STANDARD_TUNING_BUDGET: Duration = Duration::from_secs(60);
@@ -464,19 +489,49 @@ impl PointShape {
 pub struct TuningLimits {
     /// Rows of the largest target batch class.
     pub max_rows: u64,
+    /// Rows of the largest merged-expert prompt pass (at least `max_rows`,
+    /// capped at the largest tuning row class and the served context).
+    pub max_pass_rows: u64,
     /// Rows of the largest launch that projects logits.
     pub max_projected_rows: u64,
     /// The served context: the longest history a row attends to.
     pub context_tokens: u64,
+    /// Merged cells of the largest image class the load encodes
+    /// (`magnitude_batching::image_cell_class`): 0 for a load without
+    /// images.
+    pub image_cells: u64,
 }
 
 impl TuningLimits {
     /// The bounds a load under `limits` tunes `definition`'s entries within.
-    pub(crate) fn of(limits: crate::ResourceLimits, definition: &ModelDefinition) -> Self {
+    pub(crate) fn of(
+        limits: crate::ResourceLimits,
+        load: &ModelLoadPlan,
+        definition: &ModelDefinition,
+    ) -> Self {
+        let max_rows = limits.max_launch_rows as u64;
+        let max_tuning_rows = *TUNING_ROWS.last().expect("TUNING_ROWS is non-empty");
+        let pass_cap = (load.pass(limits).get() as u64)
+            .saturating_mul(max_rows)
+            .min(max_tuning_rows);
+        // Round up to the smallest tuning row class covering the served pass
+        // (bounded by `pass_cap`) so non-power-of-two context limits (e.g.
+        // 4052 for a 3975-token prompt + decode) still include `m4096`
+        // instead of dropping back to `m2048`.
+        let served_pass = pass_cap.min(definition.decoder.context_limit).max(max_rows);
+        let max_pass_rows = TUNING_ROWS
+            .into_iter()
+            .find(|&rows| rows >= served_pass)
+            .unwrap_or(max_tuning_rows)
+            .min(pass_cap)
+            .max(max_rows);
         Self {
-            max_rows: limits.max_launch_rows as u64,
+            max_rows,
+            max_pass_rows,
             max_projected_rows: crate::programs::graph::readout::max_projected_rows(limits) as u64,
             context_tokens: definition.decoder.context_limit,
+            image_cells: magnitude_batching::image_cell_class(limits.max_image_cells)
+                .map_or(0, |cells| cells as u64),
         }
     }
 }
@@ -592,8 +647,13 @@ pub(crate) fn apply_invocation_counts(
         } else {
             let longest = contexts.last().expect("a point").0;
             // Keep all declared numerical witnesses, but time only the
-            // explicit empty, short and longest history representatives.
-            contexts.retain(|(context, _)| matches!(*context, 0 | 4096) || *context == longest);
+            // explicit empty, workload-policy (4096, 65536), and longest
+            // history representatives. Retaining 65536 prevents 256K/1M
+            // context limits from discarding 65536 and interpolating
+            // workload launches (which are <= 65536) onto c262144/c1048576.
+            contexts.retain(|(context, _)| {
+                matches!(*context, 0 | 4096 | 65536) || *context == longest
+            });
             let history = launch.history.min(longest);
             let upper = contexts
                 .iter()
@@ -723,6 +783,9 @@ fn history_geometry(
 ) -> Result<magnitude_state::HistoryGeometry, String> {
     let layout =
         magnitude_state::ModelStateLayout::derive(&model.definition.decoder, &[], codec, 0)?;
+    let context = usize::try_from(model.limits.context_tokens).map_err(|_| "context exceeds usize")?;
+    let max_advance = usize::try_from(model.limits.max_rows).map_err(|_| "rows exceed usize")?;
+    let granule = crate::planning::state_granule(&layout, context, max_advance)?;
     layout
         .target_history
         .iter()
@@ -734,11 +797,7 @@ fn history_geometry(
             _ => false,
         })
         .ok_or("the layers' history domain is not the target's")?
-        .geometry(
-            &layout.target_history,
-            usize::try_from(model.limits.context_tokens).map_err(|_| "context exceeds usize")?,
-            usize::try_from(model.limits.max_rows).map_err(|_| "rows exceed usize")?,
-        )
+        .geometry(&layout.target_history, context, max_advance, granule)
         .map_err(|error| error.to_string())
 }
 
@@ -756,11 +815,11 @@ pub fn row_points(limits: TuningLimits) -> Vec<PointShape> {
     served_row_points(limits, |_| true)
 }
 
-/// Every row point an entry serves up to the row bound of `limits`. An entry
-/// whose served rows all lie beyond the bound is still prepared (its graph
-/// classes do not exist, but the kernel set is complete); its smallest served
-/// row count stands in as the single point.
-pub fn served_row_points(limits: TuningLimits, serves: impl Fn(u64) -> bool) -> Vec<PointShape> {
+/// Every row point an entry serves up to `max_rows`. An entry whose served
+/// rows all lie beyond the bound is still prepared (its graph classes do not
+/// exist, but the kernel set is complete); its smallest served row count
+/// stands in as the single point.
+pub fn served_row_points_up_to(max_rows: u64, serves: impl Fn(u64) -> bool) -> Vec<PointShape> {
     let served = TUNING_ROWS
         .into_iter()
         .filter(|rows| serves(*rows))
@@ -768,7 +827,7 @@ pub fn served_row_points(limits: TuningLimits, serves: impl Fn(u64) -> bool) -> 
     let within = served
         .iter()
         .copied()
-        .filter(|rows| *rows <= limits.max_rows)
+        .filter(|rows| *rows <= max_rows)
         .collect::<Vec<_>>();
     if within.is_empty() {
         return served
@@ -777,7 +836,17 @@ pub fn served_row_points(limits: TuningLimits, serves: impl Fn(u64) -> bool) -> 
             .map(|rows| row_point(rows, 1.0))
             .collect();
     }
-    normalized(within.into_iter().map(|rows| row_point(rows, 1.)).collect())
+    points_at(within)
+}
+
+/// Every row point an entry serves up to the row bound of `limits`.
+pub fn served_row_points(limits: TuningLimits, serves: impl Fn(u64) -> bool) -> Vec<PointShape> {
+    served_row_points_up_to(limits.max_rows, serves)
+}
+
+/// A point of one sequence at each of `rows`, alike in weight.
+pub(crate) fn points_at(rows: impl IntoIterator<Item = u64>) -> Vec<PointShape> {
+    normalized(rows.into_iter().map(|rows| row_point(rows, 1.)).collect())
 }
 
 /// The longest history the engine serves to layers keeping at most `window`
@@ -948,6 +1017,9 @@ pub(crate) trait EntrySearch<E: seismic::Entry> {
     fn plan(&mut self, plan: seismic::UnitPlan);
     /// The unit's complete record as it stands.
     fn terminal(&self) -> Result<TuningResult, TuneError>;
+    fn terminal_best(&self) -> Result<TuningResult, TuneError> {
+        self.terminal()
+    }
     /// The next piece of optional work, priced in full; none when the unit
     /// has none left.
     fn next(&self) -> Option<seismic::Work>;
@@ -984,9 +1056,8 @@ pub(crate) trait EntrySearch<E: seismic::Entry> {
     /// What building the inputs the unit holds took.
     fn inputs_built(&self) -> seismic::Quote;
     fn service_measurements(&self) -> Vec<seismic::PointMeasurement>;
-    /// Weigh the points by `weights` before anything of the search is
-    /// measured against its first weights; false once it has.
-    fn reweigh(&mut self, weights: &[f64]) -> bool;
+    /// Weigh the points by `weights` ([`seismic::NativeSearch::reweigh`]).
+    fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError>;
     /// Whether the defaults are measured at every discovery point.
     fn discovered(&self) -> bool;
     fn standing(&self) -> Standing;
@@ -1010,6 +1081,9 @@ impl<E: seismic::Entry> EntrySearch<E> for seismic::NativeSearch<'static, E> {
     }
     fn terminal(&self) -> Result<TuningResult, TuneError> {
         seismic::NativeSearch::terminal(self)
+    }
+    fn terminal_best(&self) -> Result<TuningResult, TuneError> {
+        seismic::NativeSearch::terminal_best(self)
     }
     fn next(&self) -> Option<seismic::Work> {
         seismic::NativeSearch::next(self)
@@ -1054,7 +1128,7 @@ impl<E: seismic::Entry> EntrySearch<E> for seismic::NativeSearch<'static, E> {
     fn service_measurements(&self) -> Vec<seismic::PointMeasurement> {
         seismic::NativeSearch::service_measurements(self)
     }
-    fn reweigh(&mut self, weights: &[f64]) -> bool {
+    fn reweigh(&mut self, weights: &[f64]) -> Result<bool, TuneError> {
         seismic::NativeSearch::reweigh(self, weights)
     }
     fn discovered(&self) -> bool {
@@ -1063,6 +1137,74 @@ impl<E: seismic::Entry> EntrySearch<E> for seismic::NativeSearch<'static, E> {
     fn standing(&self) -> Standing {
         seismic::NativeSearch::standing(self)
     }
+}
+
+/// Typed routed work of a tuning unit for physics-based service time
+/// estimation before baseline measurements exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoutedWork {
+    /// Experts in the weight stack (`E`) read by the unit.
+    pub experts: u64,
+    /// Experts selected per token (`K`).
+    pub selected: u64,
+    /// Weight projections applied per routed token-expert pair (`P`):
+    /// `3` for gated gate+up+down (`routed_experts`), `2` for gated
+    /// gate+up (`routed_expand`, `routed_gate_up`, `routed_experts_up`),
+    /// `1` for down, up-only, or router projections.
+    pub projections: u64,
+    /// Input hidden width (`H`).
+    pub hidden: u64,
+    /// Expert intermediate width (`F`), or output width for router ops.
+    pub features: u64,
+}
+
+/// Typed work description of a tuning unit for physics-based service time
+/// estimation before baseline measurements exist, derived from typed geometry
+/// and bound [`Element`]s without parsing entry names or binding strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnitWork {
+    /// Routed MoE or router projection.
+    Routed {
+        work: RoutedWork,
+        /// Weight `Element`s read per active expert/projection (empty for
+        /// weightless scatter/combine).
+        weights: Vec<Element>,
+    },
+    /// Attention KV-cache scan/decode/prefill kernel whose work scales with
+    /// context length (`point.context`).
+    AttentionCache {
+        kv_heads: u64,
+        group_size: u64,
+        head_dim: u64,
+        /// Physical bytes stored per `(history row, kv_head)` across all
+        /// KV planes of the chosen codec (`CodecSpec::bytes_per_head`).
+        kv_bytes_per_head_token: u64,
+    },
+    /// Multi-segment dense projection (`project_segments`) with per-segment
+    /// `(output_width, weight_element)`.
+    Segments {
+        k: u64,
+        g: u64,
+        segments: Vec<(u64, Element)>,
+    },
+    /// Dense matrix projection(s) of shape `(rows, cols)` repeated `groups`
+    /// times across `weights` projections.
+    Dense {
+        rows: u64,
+        cols: u64,
+        groups: u64,
+        weights: Vec<Element>,
+    },
+    /// State-update kernel (recurrent / state-space) advancing per-sequence
+    /// FP32 matrix state `(heads, state_rows, state_cols)` plus projection I/O.
+    MatrixState {
+        heads: u64,
+        state_rows: u64,
+        state_cols: u64,
+        projection_width: u64,
+    },
+    /// Weightless elementwise / index kernel over `width` elements per row.
+    Elementwise { width: u64 },
 }
 
 /// Entry-specific tuning knowledge. One implementation exists per native
@@ -1082,14 +1224,44 @@ pub(crate) trait EntryTuning: Clone + 'static {
     fn launches(&self) -> usize;
     /// The value of every dimension the model fixes.
     fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String>;
+    /// Typed routed work for physics-based service time estimation before
+    /// baseline measurements exist, avoiding entry-name heuristics.
+    fn routed_work(&self) -> Option<RoutedWork> {
+        None
+    }
+    /// Typed work description for physics-based service time estimation before
+    /// baseline measurements exist, derived from typed geometry and bound
+    /// [`Element`]s without entry-name or role-name string matching.
+    fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork;
     fn points(&self, limits: TuningLimits) -> Vec<PointShape>;
 
+    /// The rows of `launch` this entry's call takes, which its points' rows
+    /// stand for and its kernel is bound by: the step's rows, or a readout's
+    /// projected rows.
+    fn launch_rows(&self, launch: &Launch) -> u64 {
+        launch.rows
+    }
+    /// The dimension name of the rows this entry's launch conditions and grid
+    /// axes index by: `"M"` for entries operating on every step row, `"O"` for
+    /// entries operating on an `out_rows` subset.
+    fn row_dimension(&self) -> &'static str {
+        "M"
+    }
+    /// Additional row boundaries where this entry's execution regime changes
+    /// independently of its kernel declaration (e.g. small-grouped vs
+    /// merged-pass prefill for `routed_experts` / `routed_experts_up`).
+    /// [`ranged::row_ranges`] retains a cut only when the case has measured
+    /// points on both sides of it, so range boundaries and tuning points agree
+    /// by construction.
+    fn row_regime_cuts(&self) -> &'static [u64] {
+        &[]
+    }
     /// Project a logical graph launch onto this entry's performance
     /// representative: the rows of the point that times it, none where the
     /// unit's kernel does not serve it (another kernel for the same layers
     /// does). Numerical support remains `points`/served dimensions.
     fn invocation_rows(&self, launch: &Launch, representatives: &[u64]) -> Option<u64> {
-        let rows = launch.rows;
+        let rows = self.launch_rows(launch);
         (rows > 0)
             .then(|| {
                 representatives
@@ -1110,10 +1282,13 @@ pub(crate) trait EntryTuning: Clone + 'static {
         Vec::new()
     }
     /// Workload-informed admissible configurations to measure at the start
-    /// of a search. A hint in another structural form replaces that form's
-    /// usual nearest-default start within the same budget slot.
+    /// of a search of the unit serving `rows` of the case's rows
+    /// ([`ranged::Ranged`]; [`ranged::EVERY_ROW`] for a case tuned whole).
+    /// A hint in another structural form replaces that form's usual
+    /// nearest-default start within the same budget slot.
     fn search_starts(
         &self,
+        _rows: &Range<u64>,
         _device: &Device,
         _implementation: &seismic::OnDevice,
         _statics: &NativeSpecialization,
@@ -1147,7 +1322,7 @@ pub(crate) trait EntryTuning: Clone + 'static {
     #[cfg(feature = "tuning-survey")]
     fn tune(
         &self,
-        device: &Device,
+        charges: &seismic::Charges,
         statics: &NativeSpecialization,
         points: &mut dyn seismic::PointSource<'_, Self::Entry>,
         validation: seismic::NumericalRequirement,
@@ -1157,7 +1332,7 @@ pub(crate) trait EntryTuning: Clone + 'static {
     /// `native_search[_with]`.
     fn open(
         &self,
-        device: &Device,
+        charges: &seismic::Charges,
         statics: &NativeSpecialization,
         validation: seismic::NumericalRequirement,
     ) -> Result<Box<dyn EntrySearch<Self::Entry>>, TuneError>;
@@ -1178,6 +1353,9 @@ pub(crate) trait EntryTuning: Clone + 'static {
 /// Progress of tuning at load, for readiness reporting.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TuningEvent {
+    /// Mandatory baseline kernel compilation progress during the census phase
+    /// (canonical defaults and untuned entries) before optional search starts.
+    Compiling { completed: usize, total: usize },
     /// Milliseconds of tuning time spent so far, of the tuning budget.
     /// Reported when the search walk begins and after each unit it
     /// searches; nothing is reported when every unit is stored.
@@ -1320,30 +1498,42 @@ pub struct StageRecord {
     pub promoted: bool,
 }
 
-/// What the platform lets the engine claim in each memory domain when the
-/// search's device is opened: the ceiling of the search
-/// ([`crate::platform::OpenedPlatform::tuning_room`]). It is the platform's
-/// own bound on any engine claim, the availability it observed above its
-/// planning reserve, and not the load's plan: a search holds its units'
-/// weights and its working memory together, which on a small model is more
-/// than the load will hold, and it has ended before the load begins.
+/// What the engine may still claim in each memory domain, as read at one
+/// moment ([`TuningRoom::now`]): what the device's store ledgers leave free
+/// less the speed guarantee, with everything held then, the search's own
+/// holdings among it, already taken. It is the platform's own bound on any
+/// engine claim and not the load's plan: a search holds its units' weights
+/// and its working memory together, which on a small model is more than
+/// the load will hold, and it has ended before the load begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TuningRoom {
-    /// What may still be charged along device storage's placement: its
-    /// live ceiling (`Fit::placement`).
+pub struct RoomNow {
+    /// What may still be charged in device storage's store.
     pub device_bytes: u64,
     /// What may still be claimed of host RAM, including compilation.
     pub host_bytes: u64,
-    /// Device storage's placement includes host RAM, so the device's
-    /// charges and the host's growth share host RAM's ceiling.
+    /// Device storage lies in host RAM, so the device's charges and the
+    /// host's growth share its room.
     pub host_shared: bool,
+}
+
+/// The room a search is held to, asked at every decision: the load's
+/// ledgers' at the reading the load holds ([`crate::LoadRoom`]), every
+/// holding since counted, so what the search and its neighbours in the
+/// process hold takes its room from the search's next admission, and the
+/// search's room is the room the load was planned against.
+pub trait TuningRoom {
+    fn now(&self, device: &Device) -> RoomNow;
+    /// The rate the machine frees memory at, a generic figure of it
+    /// (`platform::ReleaseRate`): what giving a unit's
+    /// inputs up is priced by before a give-up is observed.
+    fn release(&self) -> crate::platform::ReleaseRate;
 }
 
 /// What a search held, against the ceiling it is held to.
 ///
 /// The search runs in a process of its own, before the served model's
 /// weights are loaded: everything it holds is its own. It may hold what the
-/// platform lets the engine claim ([`TuningRoom`]). A tuner given no room
+/// platform lets the engine claim ([`TuningRoom`], read as it runs). A tuner given no room
 /// has no ceiling. Work is admitted on what Seismic's ledgers count:
 /// its charges on the device ([`seismic::DeviceLedgerView::charged`]) and the
 /// host bytes of reference observations. Tuning's whole footprint, which
@@ -1354,9 +1544,9 @@ pub struct TuningRoom {
 /// peak and margin count the same bytes on every backend.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TuningMemory {
-    /// The most tuning's charges on the device may reach
-    /// ([`TuningRoom::device_bytes`]); none when the tuner was given no
-    /// room.
+    /// The most tuning's charges on the device may reach, as last read:
+    /// what it held then and the device's room then ([`RoomNow::device_bytes`]);
+    /// none when the tuner was given no room.
     pub ceiling_bytes: Option<u64>,
     /// The most tuning held as its ledgers count it: the device's
     /// high-water mark within any piece, with the host bytes of that
@@ -1377,8 +1567,9 @@ pub struct TuningMemory {
     /// already counts them.
     pub device_separate: bool,
     /// What tuning's whole footprint may grow by, where the device's memory
-    /// is the host's and the two are one domain: the device ceiling. None
-    /// where the device's memory is apart.
+    /// is the host's and the two are one domain, as last read: what it had
+    /// grown by then and host RAM's room then. None where the device's
+    /// memory is apart.
     pub footprint_ceiling_bytes: Option<u64>,
     /// The most tuning's whole footprint grew since it began, as read when
     /// each piece ended: the growth of the process's footprint, with what
@@ -1388,8 +1579,10 @@ pub struct TuningMemory {
     /// footprint passed it.
     pub footprint_margin_bytes: Option<i64>,
     /// Host RAM the platform lets the engine claim, including compiles and
-    /// process growth. Shared device placement also obeys the coupled
-    /// `footprint_ceiling_bytes`.
+    /// process growth, as last read: what the process had grown by then and
+    /// host RAM's room then, where host RAM is a domain apart from the
+    /// device's memory. Where they are one, none: `footprint_ceiling_bytes`
+    /// holds all of it, and one room owns it.
     pub host_ceiling_bytes: Option<u64>,
     /// The most the process's footprint had grown since tuning began: the
     /// peak of the footprint ([`seismic::ProcessMemory::footprint_peak`])
@@ -1417,14 +1610,15 @@ pub struct TuningMemory {
     /// working set passed the load's planned host peak.
     pub host_margin_bytes: Option<i64>,
     /// The most one piece of each unit's work added to the process's
-    /// footprint: what the unit's next piece is taken to add to the host
-    /// ([`allocation::Unit::host_footprint`]).
-    pub host_added_by_unit: Vec<(String, u64)>,
+    /// footprint, apart for pieces with the unit's inputs resident and
+    /// pieces that build them: what the unit's next piece is taken to add
+    /// to the host ([`allocation::Unit::host_footprint`]).
+    pub host_added_by_unit: Vec<HostAdded>,
     /// The host bytes one thread of a compile holds while it runs: the
-    /// most the peak of the process's footprint rose over compiles that
-    /// ran at once, for each thread that compiled. What a compile started
-    /// ahead of its piece is admitted on
-    /// ([`allocation::Unit::compile_host`]).
+    /// most the host's room fell over compiles that ran at once
+    /// ([`compile_wave_price`]), for each thread that compiled, wherever
+    /// the compiles' memory lies. What a compile started ahead of its piece
+    /// is admitted on ([`allocation::Unit::compile_host`]).
     pub compile_host_bytes: u64,
     /// Device charges when the mandatory phase began and when it ended.
     pub began_bytes: u64,
@@ -1457,6 +1651,20 @@ pub struct TuningMemory {
     /// its process is carried by nothing and is not reported.
     pub returned_bytes: u64,
     pub returning_seconds: f64,
+}
+
+/// The most one piece of a unit's work added to the process's footprint:
+/// with the unit's inputs `resident`, beyond them, as Seismic prices a
+/// piece's device bytes beyond the inputs it keeps
+/// ([`seismic::NativeSearch::largest_footprint`]); otherwise building them
+/// as well. A unit's first piece built its inputs and was priced so, and a
+/// DeepSeek V4.1 routed_experts unit was held to that 4.9 GB for a 4.2 MB
+/// second point while its inputs stayed resident.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostAdded {
+    pub unit: String,
+    pub resident: bool,
+    pub bytes: u64,
 }
 
 /// Work that added more to the host than it was priced at.
@@ -1538,14 +1746,25 @@ fn device_separate(device: &Device) -> bool {
     !device.allocations_in_process_footprint()
 }
 
+/// What the ledger counts the device store holding, the driver's memory
+/// brought up to date first.
+fn allocated(device: &Device) -> u64 {
+    device.reconcile_driver_memory();
+    device.allocated()
+}
+
+/// The most [`allocated`] has been since the device's high water was last
+/// restarted, the driver's memory brought up to date first.
+fn high_water(device: &Device) -> u64 {
+    device.reconcile_driver_memory();
+    device.high_water()
+}
+
 impl TuningMemory {
     /// What tuning holds now, as admission counts it: Seismic's charges on
     /// the device since tuning began.
     fn held(&self, device: &Device) -> u64 {
-        device
-            .device_ledger()
-            .charged
-            .saturating_sub(self.began_bytes)
+        allocated(device).saturating_sub(self.began_bytes)
     }
 
     /// What tuning holds now in all: what the process's footprint has
@@ -1565,57 +1784,42 @@ impl TuningMemory {
     }
 
     /// The bytes tuning may still take in the domain the device allocates
-    /// in; none without a ceiling. Where that domain is the host's, two
-    /// readings hold at once and what is free is the lesser room: its
-    /// charges on the device, and everything it holds, the host's growth
-    /// included, each under the device's ceiling. Where the device's memory
-    /// is apart, this is the device's room alone and the host has its own
+    /// in, as `room` reads it now; none without a room. Where that domain
+    /// is the host's, what is free is the lesser of the device's room and
+    /// host RAM's, which everything tuning holds, the host's growth
+    /// included, has already taken. Where the device's memory is apart,
+    /// this is the device's room alone and the host has its own
     /// ([`TuningMemory::host_free`]). Either is held to what the runtime
-    /// lets device storage still take ([`Device::room`]: its
-    /// placement's paths, grants and stores, and its limit), so a piece the
-    /// runtime would refuse is not admitted.
-    fn free(&self, device: &Device) -> Option<u64> {
-        let charged = self
-            .ceiling_bytes
-            .map(|ceiling| ceiling.saturating_sub(self.held(device)));
-        let whole = self
-            .footprint_ceiling_bytes
-            .zip(self.held_whole(device))
-            .map(|(ceiling, held)| ceiling.saturating_sub(held));
-        let free = match (charged, whole) {
-            (Some(charged), Some(whole)) => Some(charged.min(whole)),
-            (charged, whole) => charged.or(whole),
+    /// lets device storage still take ([`Device::room`]: its placement's
+    /// paths, grants and stores, and its limit, which the reading bounds
+    /// anew), so a piece the runtime would refuse is not admitted.
+    fn free(&self, device: &Device, room: Option<RoomNow>) -> Option<u64> {
+        let room = room?;
+        let free = match room.host_shared {
+            true => room.device_bytes.min(room.host_bytes),
+            false => room.device_bytes,
         };
-        let enforced = device.room(seismic::Contract::DeviceOnly);
-        free.map(|free| free.min(enforced))
-    }
-
-    /// The one rule by which host work shares the device's room: what host
-    /// work adding `host` bytes to the process's footprint, beside device
-    /// work charging `device` bytes, takes of [`Self::free`] beyond those
-    /// device bytes. Where device storage's placement includes host RAM
-    /// (`TuningRoom::host_shared`), tuning's device charges and its host
-    /// growth share host RAM's ceiling (spec §2.8), which [`Self::free`]
-    /// holds the whole footprint to (`footprint_ceiling_bytes`): there,
-    /// where the device's allocations lie outside the process's footprint
-    /// (`device_separate`), all of `host` adds to `device`; where they lie
-    /// inside it (CPU, Metal), the footprint's growth already counts the
-    /// work's own device bytes, so only what exceeds them adds. Elsewhere
-    /// host RAM is a domain apart ([`Self::host_free`]) and host work takes
-    /// nothing of the device's room.
-    fn shared_host_bytes(&self, host: u64, device: u64) -> u64 {
-        if !self.shares_host_ceiling() {
-            0
-        } else if self.device_separate {
-            host
-        } else {
-            host.saturating_sub(device)
-        }
+        Some(free.min(device.room(seismic::Contract::DeviceOnly)))
     }
 
     /// Whether tuning's device charges and its host growth share host
     /// RAM's ceiling: device storage's placement includes host RAM
-    /// (`TuningRoom::host_shared`).
+    /// (`RoomNow::host_shared`, spec §2.8), and [`Self::free`] holds the
+    /// whole footprint to it (`footprint_ceiling_bytes`). There host work
+    /// no piece prices takes of [`Self::free`] beside the pieces
+    /// ([`allocation::Unit::shared_host`]); elsewhere host RAM is a domain
+    /// apart ([`Self::host_free`]).
+    ///
+    /// A piece's own host bytes are never among that work: Seismic prices
+    /// a piece by everything it adds to what is held, the process's
+    /// footprint with the device's charges where they lie outside it
+    /// ([`seismic::PieceMemory`]), so its footprint already counts them.
+    /// Counting them again, at the unit's host price
+    /// ([`Self::host_added`]), which keeps the inputs its first piece built
+    /// and its unit has held resident since, refused a DeepSeek V4.1
+    /// routed_experts discovery point of 4.2 MB under 3.8 GB free on Metal
+    /// for its first point's 4.9 GB, and made every other unit give its
+    /// inputs up for it.
     fn shares_host_ceiling(&self) -> bool {
         self.footprint_ceiling_bytes.is_some()
     }
@@ -1630,73 +1834,92 @@ impl TuningMemory {
         Some(seismic::ProcessMemory::footprint_now()?.saturating_sub(self.process_began_bytes?))
     }
 
-    /// The host bytes tuning may still take where host RAM is a domain of
-    /// its own: the load's planned host peak less what the process's
-    /// footprint has grown by, which counts heap freed and not yet
-    /// returned. Unbounded where the device's memory is the host's, and
-    /// without a ceiling.
-    fn host_free(&self) -> allocation::HostRoom {
-        match self.host_ceiling_bytes.zip(self.host_grown()) {
-            None => allocation::HostRoom::Unbounded,
-            Some((ceiling, grown)) => ceiling
-                .checked_sub(grown)
-                .map_or(allocation::HostRoom::Exceeded, allocation::HostRoom::Free),
+    /// The host bytes tuning may still take of host RAM where it is a
+    /// domain apart, as `room` reads it now: everything held then, heap
+    /// freed and not yet returned among it, already taken. Exceeded where
+    /// none is left above the reserve. Unbounded without a room, and where
+    /// the device's memory is the host's: there [`Self::free`] holds
+    /// everything tuning holds to the one room, which owns all of it, and
+    /// no second host room prices the same bytes again.
+    fn host_free(&self, room: Option<RoomNow>) -> allocation::HostRoom {
+        match room {
+            None | Some(RoomNow { host_shared: true, .. }) => allocation::HostRoom::Unbounded,
+            Some(RoomNow { host_bytes: 0, .. }) => allocation::HostRoom::Exceeded,
+            Some(room) => allocation::HostRoom::Free(room.host_bytes),
         }
     }
 
     /// The most a piece of `unit`'s work has added to the process's
-    /// footprint; none before one has run.
-    fn host_added(&self, unit: &str) -> Option<u64> {
+    /// footprint with its inputs `resident`, or building them
+    /// ([`HostAdded`]); none before such a piece has run.
+    fn host_added(&self, unit: &str, resident: bool) -> Option<u64> {
         self.host_added_by_unit
             .iter()
-            .find(|(name, _)| name == unit)
-            .map(|(_, added)| *added)
+            .find(|added| added.unit == unit && added.resident == resident)
+            .map(|added| added.bytes)
     }
 
     /// Record what a piece of `unit`'s work added to the process's
-    /// footprint: the unit's price is the most one has added, and a piece
-    /// that added more than the price it was admitted on is kept as a
-    /// mispricing.
-    fn host_piece(&mut self, unit: &str, added: u64) {
+    /// footprint with its inputs `resident`, or building them: the price
+    /// is the most one has added, and a piece that added more than the
+    /// price it was admitted on is kept as a mispricing.
+    fn host_piece(&mut self, unit: &str, resident: bool, added: u64) {
         match self
             .host_added_by_unit
             .iter_mut()
-            .find(|(name, _)| name == unit)
+            .find(|price| price.unit == unit && price.resident == resident)
         {
-            Some((_, most)) if added > *most => {
+            Some(price) if added > price.bytes => {
                 self.mispriced.push(Mispricing {
                     kind: unit.to_owned(),
-                    priced_bytes: *most,
+                    priced_bytes: price.bytes,
                     added_bytes: added,
                 });
-                *most = added;
+                price.bytes = added;
             }
             Some(_) => {}
-            None => self.host_added_by_unit.push((unit.to_owned(), added)),
+            None => self.host_added_by_unit.push(HostAdded {
+                unit: unit.to_owned(),
+                resident,
+                bytes: added,
+            }),
         }
     }
 
-    /// The bytes free under the ceiling when the optional work holds
-    /// nothing: the ceiling less what the mandatory phase left held, the
-    /// canonical programs serving takes. None without a ceiling.
-    fn capacity(&self) -> Option<u64> {
-        self.ceiling_bytes.map(|ceiling| {
-            ceiling.saturating_sub(self.mandatory_bytes.saturating_sub(self.began_bytes))
-        })
+    /// The bytes free when the optional work holds nothing, as `room`
+    /// reads it now: what is free, and what the optional work holds beyond
+    /// what the mandatory phase left held, the canonical programs serving
+    /// takes. None without a room.
+    fn capacity(&self, device: &Device, room: Option<RoomNow>) -> Option<u64> {
+        let optional = self.held(device).saturating_sub(self.mandatory_bytes.saturating_sub(self.began_bytes));
+        room.map(|room| room.device_bytes.saturating_add(optional))
+    }
+
+    /// Read `room` into the ceilings the report states: in each domain,
+    /// what tuning holds there now and what is left of it now. Where the
+    /// device's memory is the host's, the two are one domain, whose ceiling
+    /// is the whole footprint's, and host RAM has none of its own.
+    fn read_room(&mut self, device: &Device, room: RoomNow) {
+        self.ceiling_bytes = Some(self.held(device).saturating_add(room.device_bytes));
+        self.host_ceiling_bytes =
+            (!room.host_shared).then(|| self.host_grown().unwrap_or(0).saturating_add(room.host_bytes));
+        self.footprint_ceiling_bytes =
+            room.host_shared.then(|| self.held_whole(device).unwrap_or(0).saturating_add(room.host_bytes));
     }
 
     /// Record what was held at most: `within`, a piece's own high-water
     /// mark, and what is held now that it ended.
-    fn observe(&mut self, device: &Device, within: u64) {
+    fn observe(&mut self, device: &Device, within: u64, room: Option<RoomNow>) {
+        if let Some(room) = room {
+            self.read_room(device, room);
+        }
         let footprint = seismic::ProcessMemory::footprint_now();
         if footprint > self.process_peak_footprint_bytes {
             self.breakdown_peak = seismic::ProcessMemory::read();
         }
         self.process_peak_footprint_bytes = self.process_peak_footprint_bytes.max(footprint);
         self.peak_bytes = self.peak_bytes.max(
-            device
-                .device_ledger()
-                .high_water,
+            high_water(device),
         );
         self.held_peak_bytes = self
             .held_peak_bytes
@@ -1735,17 +1958,20 @@ impl TuningMemory {
     /// The threads the host's room affords compiles that run at once, each
     /// at the price a thread's compile was observed to hold
     /// (`compile_host_bytes`): within host RAM's own room, and within the
-    /// device's room where they share it ([`Self::shared_host_bytes`]);
+    /// device's room where they share it ([`Self::shares_host_ceiling`]);
     /// none where neither bounds them. Before a compile has been observed
     /// no room can be divided by its price, and compiles run one at a time.
     /// Owed work is not refused, so it is afforded one thread at the
     /// least.
-    fn compile_threads(&self, device: &Device) -> Option<usize> {
+    fn compile_threads(&self, device: &Device, room: Option<RoomNow>) -> Option<usize> {
         let price = self.compile_host_bytes;
         // Compiles are host work of no device bytes: where host RAM's
-        // ceiling is shared, all their bytes take of the device's room.
-        let shared = self.free(device).filter(|_| self.shares_host_ceiling());
-        let host = match (self.host_free(), shared) {
+        // ceiling is shared, their bytes take of the device's room
+        // ([`allocation::shared_host`]).
+        let shared = self
+            .free(device, room)
+            .filter(|_| allocation::shared_host(self.shares_host_ceiling(), price) > 0);
+        let host = match (self.host_free(room), shared) {
             (allocation::HostRoom::Free(host), Some(shared)) => {
                 allocation::HostRoom::Free(host.min(shared))
             }
@@ -1757,6 +1983,23 @@ impl TuningMemory {
             _ if price == 0 => Some(1),
             allocation::HostRoom::Free(free) => Some((free / price) as usize),
             allocation::HostRoom::Exceeded => Some(0),
+        }
+    }
+
+    /// A compile wave held `held` bytes on each of its threads: the price
+    /// the next is admitted on rises to it, a rise past a price already
+    /// set kept as a mispricing.
+    fn price_compiles(&mut self, held: u64) {
+        let priced = self.compile_host_bytes;
+        if held > priced {
+            if priced > 0 {
+                self.mispriced.push(Mispricing {
+                    kind: "compile".into(),
+                    priced_bytes: priced,
+                    added_bytes: held,
+                });
+            }
+            self.compile_host_bytes = held;
         }
     }
 
@@ -1793,9 +2036,12 @@ pub struct FormedAhead {
     pub actual_seconds: f64,
 }
 
-/// What became of one load's tuning budget. Times are seconds.
+/// What became of one tuning run's budget, over its rounds that searched.
+/// Times are seconds on the run's tuning clock.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BudgetReport {
+    /// When the run's budget ended: its last search's tuning budget from
+    /// when that search began, excluding mandatory formation (`census`).
     pub budget_seconds: f64,
     /// Tuning time when the optional work ended, the records its units
     /// owed published.
@@ -1822,6 +2068,30 @@ pub struct BudgetReport {
     /// The allocator's own work between the last piece and its stop.
     pub ending: EndingReport,
     pub memory: TuningMemory,
+}
+
+impl BudgetReport {
+    /// A run's report after a later round of it: the budget, the time and
+    /// the allocator's ending of the later, on the run's clock, and the
+    /// memory as the tuner last recorded it; the time past each round's
+    /// budget, the publishing, the pieces and what each round refused,
+    /// abandoned and released, of both.
+    fn then(mut self, later: Self) -> Self {
+        self.settling_seconds += later.settling_seconds;
+        self.overrun_seconds += later.overrun_seconds;
+        self.stages += later.stages;
+        self.refused.extend(later.refused);
+        self.abandoned.extend(later.abandoned);
+        self.released.extend(later.released);
+        Self {
+            budget_seconds: later.budget_seconds,
+            used_seconds: later.used_seconds,
+            unused_seconds: later.unused_seconds,
+            ending: later.ending,
+            memory: later.memory,
+            ..self
+        }
+    }
 }
 
 /// The allocator's own work from the end of the last piece performed to
@@ -1909,7 +2179,7 @@ pub struct TunedEntry {
     pub bindings: String,
     /// The original receipt, shared with observers without copying candidate
     /// measurements. Cached loads retain the same evidence as the first load:
-    /// a stored unit's is named where the store keeps it and read by the
+    /// a stored unit's is the bytes taken with its choice, decoded by the
     /// observer that states it, not by the load.
     pub receipt: Receipt,
     pub overall: Configuration,
@@ -1959,6 +2229,15 @@ pub struct SearchProgress {
 
 pub trait TuningObserver {
     fn event(&self, event: &TuningEvent);
+
+    /// Whether this observer reads [`TunedEntry::receipt`] from
+    /// [`TuningEvent::Finished`]. Defaults to `true` so observers that
+    /// forward finished entries to a trace always receive receipts; observers
+    /// that ignore receipts return `false` to skip reading stored evidence
+    /// files from disk on matching cache hits.
+    fn needs_receipts(&self) -> bool {
+        true
+    }
 }
 
 /// An observer for hosts that do not report tuning progress.
@@ -1966,6 +2245,10 @@ pub struct UnreportedTuning;
 
 impl TuningObserver for UnreportedTuning {
     fn event(&self, _event: &TuningEvent) {}
+
+    fn needs_receipts(&self) -> bool {
+        false
+    }
 }
 
 /// What tuning needs from the host: the model, its weights, and where
@@ -2133,19 +2416,20 @@ impl ModelInputs<'_> {
                     .ok_or("head tuning scope has no block")?;
                 (Some(block), index, &head.residual)
             }
+            WeightScope::DraftSublayer(index) => {
+                let draft = self
+                    .definition
+                    .draft
+                    .as_ref()
+                    .ok_or("draft tuning scope without a draft definition")?;
+                (draft.blocks.get(index.block as usize), index, &draft.residual)
+            }
             _ => return Ok(None),
         };
         block
             .and_then(|block| block.sublayers.get(index.sublayer as usize))
             .map(|sublayer| Some((sublayer, residual)))
             .ok_or_else(|| format!("{scope:?} names no sublayer of the model"))
-    }
-
-    fn streams(residual: &ResidualForm) -> Result<u64, String> {
-        match residual {
-            ResidualForm::HyperConnections(form) => Ok(form.streams),
-            ResidualForm::Single => Err("the sublayer has a single residual stream".into()),
-        }
     }
 
     /// The residual join of the sublayers `scopes` name (`scatter`): its
@@ -2171,7 +2455,7 @@ impl ModelInputs<'_> {
 
     /// The input form of the sublayers `scopes` name (`form_input`,
     /// `SublayerSource::form`): its parts `PT` and norm extent `NM`, a
-    /// low-rank site's S partials without a norm, else one row normalized
+    /// low-rank site's collapsed row without a norm, else one row normalized
     /// by a norm of `width` (a Sinkhorn site's input among them).
     pub fn input_form(&self, scopes: &[WeightScope], width: u64) -> Result<(u64, u64), String> {
         match self.sublayer(scopes)? {
@@ -2180,19 +2464,19 @@ impl ModelInputs<'_> {
                     input: input @ InputNorm::HyperConnectionMix(_),
                     ..
                 },
-                residual,
+                _,
             )) => {
                 let source = crate::operators::sublayer_source(input).map_err(|error| error.to_string())?;
-                let [(_, parts), (_, norm)] = source.form(Self::streams(residual)?).dimensions(width);
+                let [(_, parts), (_, norm)] = source.form().dimensions(width);
                 Ok((parts, norm))
             }
             _ => Ok((1, width)),
         }
     }
 
-    /// The input form of a readout normalized by the norm of `scope`: the
-    /// decoder exit site's S partials without a norm, or the final row
-    /// normalized by a norm of `width`.
+    /// The input form of a readout normalized by the norm of `scope`: a
+    /// low-rank exit site's collapsed row without a norm (`PT = 1, NM = 0`),
+    /// or the final row normalized by a norm of `width` (`PT = 1, NM = width`).
     pub fn readout_form(&self, scope: WeightScope, width: u64) -> Result<(u64, u64), String> {
         let form = match scope {
             WeightScope::Target => InputForm::exit(&self.definition.decoder),
@@ -2203,13 +2487,10 @@ impl ModelInputs<'_> {
                     .as_ref()
                     .and_then(|head| head.blocks.get(index as usize))
                     .ok_or("head readout scope is absent")?;
-                match &block.residual {
-                    magnitude_family_contracts::ResidualForm::HyperConnections(form) => InputForm {
-                        parts: form.streams,
-                        normalized: false,
-                    },
-                    _ => InputForm::SINGLE,
-                }
+                InputForm::read(matches!(
+                    block.residual,
+                    magnitude_family_contracts::ResidualForm::HyperConnections(_)
+                ))
             }
             _ => InputForm::SINGLE,
         };
@@ -2237,7 +2518,8 @@ impl ModelInputs<'_> {
 
 pub(crate) struct TuningInputs<'w, 'a> {
     model: ModelInputs<'a>,
-    pub device: &'a Device,
+    /// What the units' inputs are allocated through: the search's.
+    pub charges: &'a seismic::Charges,
     pub weights: &'w mut TuningWeights<'a>,
     noise: &'w Noise,
     /// Tensors shared by the units of one tuning, by a name that identifies
@@ -2263,10 +2545,11 @@ impl TuningInputs<'_, '_> {
 }
 
 impl TuningInputs<'_, '_> {
-    /// The layers of `point`'s argument sets: up to [`ROTATION_LAYERS`] of
-    /// `scopes`, spread over the model's depth, for decode rows (up to
-    /// [`STREAMING_ROWS`]); the first layer alone for prefill rows.
-    pub fn rotation_scopes(scopes: &[WeightScope], point: &PointShape) -> Vec<WeightScope> {
+    /// The layers of `point`'s argument sets, of a case's `scopes` (or of
+    /// whatever else it holds one of per launch): up to [`ROTATION_LAYERS`]
+    /// of them, spread over the model's depth, for decode rows (up to
+    /// [`STREAMING_ROWS`]); the first alone for prefill rows.
+    pub fn rotation_scopes<S: Clone>(scopes: &[S], point: &PointShape) -> Vec<S> {
         let layers = if point.rows <= STREAMING_ROWS {
             ROTATION_LAYERS
         } else {
@@ -2276,7 +2559,7 @@ impl TuningInputs<'_, '_> {
             return scopes.to_vec();
         }
         (0..layers)
-            .map(|index| scopes[index * scopes.len() / layers])
+            .map(|index| scopes[index * scopes.len() / layers].clone())
             .collect()
     }
 
@@ -2284,6 +2567,76 @@ impl TuningInputs<'_, '_> {
     /// resident representation and layout.
     pub fn weight(&mut self, scope: WeightScope, kind: WeightKind) -> Result<Tensor, BuildError> {
         self.weights.weight(scope, kind)
+    }
+
+    /// Concatenate one or more dense 2D resident weights of `scope` along rows
+    /// in order (`kinds` non-empty, all sharing element and column width),
+    /// matching runtime fused weight stacking (e.g. `SplitQkv` `G = 3`
+    /// controllers).
+    pub fn stack_weights(
+        &mut self,
+        scope: WeightScope,
+        kinds: &[WeightKind],
+    ) -> Result<Tensor, BuildError> {
+        let mut iter = kinds.iter();
+        let first_kind = *iter
+            .next()
+            .ok_or_else(|| BuildError::Failed("stack_weights requires at least one kind".into()))?;
+        let first = self.weight(scope, first_kind)?;
+        if kinds.len() == 1 {
+            return Ok(first);
+        }
+        let element = first.element();
+        let [first_rows, width] = match first.extents() {
+            [rows, cols] => [*rows, *cols],
+            other => {
+                return Err(BuildError::Failed(format!(
+                    "stack_weights expects 2D weight, got {other:?}"
+                )));
+            }
+        };
+        let mut total_rows = first_rows;
+        let mut bytes = first.read_to_host()?;
+        for &kind in iter {
+            let next = self.weight(scope, kind)?;
+            if next.element() != element {
+                return Err(BuildError::Failed(format!(
+                    "stack_weights element mismatch: {} vs {}",
+                    element.name(),
+                    next.element().name()
+                )));
+            }
+            let [rows, cols] = match next.extents() {
+                [rows, cols] => [*rows, *cols],
+                other => {
+                    return Err(BuildError::Failed(format!(
+                        "stack_weights expects 2D weight, got {other:?}"
+                    )));
+                }
+            };
+            if cols != width {
+                return Err(BuildError::Failed(format!(
+                    "stack_weights width mismatch: {width} vs {cols}"
+                )));
+            }
+            total_rows = total_rows
+                .checked_add(rows)
+                .ok_or_else(|| BuildError::Failed("stack_weights rows overflow".into()))?;
+            bytes.extend_from_slice(&next.read_to_host()?);
+        }
+        Ok(Tensor::from_host(
+            self.charges,
+            element,
+            &[total_rows, width],
+            &bytes,
+        )?)
+    }
+
+    /// The resident weight of one role as a decode launch of `scope` reads
+    /// it ([`TuningWeights::decode_weight`]): a banked layer's stack of the
+    /// bank's slots.
+    pub fn decode_weight(&mut self, scope: WeightScope, kind: WeightKind) -> Result<Tensor, BuildError> {
+        self.weights.decode_weight(scope, kind)
     }
 
     /// A weight's packing bound operand, as loading binds it: its bound, or
@@ -2350,7 +2703,7 @@ impl TuningInputs<'_, '_> {
             )));
         }
         let bytes = generate(count)?;
-        Ok(Tensor::from_host(self.device, element, extents, &bytes)?)
+        Ok(Tensor::from_host(self.charges, element, extents, &bytes)?)
     }
 
     /// An `i32` tensor of `values`.
@@ -2360,7 +2713,7 @@ impl TuningInputs<'_, '_> {
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
         Ok(Tensor::from_host(
-            self.device,
+            self.charges,
             Element::i32(),
             extents,
             &bytes,
@@ -2374,7 +2727,7 @@ impl TuningInputs<'_, '_> {
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
         Ok(Tensor::from_host(
-            self.device,
+            self.charges,
             Element::u32(),
             extents,
             &bytes,
@@ -2388,7 +2741,7 @@ impl TuningInputs<'_, '_> {
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
         Ok(Tensor::from_host(
-            self.device,
+            self.charges,
             Element::f32(),
             extents,
             &bytes,
@@ -2404,7 +2757,7 @@ impl TuningInputs<'_, '_> {
     /// A zeroed tensor owned by the case: outputs and tables the entry
     /// overwrites.
     pub fn scratch(&self, element: Element, extents: &[u64]) -> Result<Tensor, BuildError> {
-        Ok(Tensor::zeros(self.device, element, extents)?)
+        Ok(Tensor::zeros(self.charges, element, extents)?)
     }
 
     /// `tensor` lent to a `&mut` parameter that writes leading-axis rows
@@ -2470,16 +2823,19 @@ impl TuningInputs<'_, '_> {
         if rows == 0 || extents.first().is_none_or(|&held| rows > held) {
             return Err("a tuning slab has invalid row bounds".into());
         }
-        let mut slab = seismic::SlabTensor::new(
-            self.device,
+        let slab = crate::experts::pooled_slabs(
+            self.charges,
+            seismic::Contract::DeviceOnly,
             rows,
             rows,
-            vec![seismic::SlabRegion {
+            &[seismic::SlabRegion {
                 element: source.element(),
                 row_shape: extents[1..].to_vec(),
             }],
+            1,
         )?;
-        slab.add_slab()?;
+        // Every row is written before the entry reads any.
+        slab.add_slab(seismic::SlabFill::Unwritten)?;
         let bytes = source.slice_leading(0, rows)?.read_to_host()?;
         slab.region_rows(0, 0, rows)?.write_from_host(&bytes)?;
         Ok(slab)
@@ -2520,6 +2876,9 @@ impl TuningInputs<'_, '_> {
             return Err(format!("{slots} slots cannot share {rows} rows"));
         }
         let spans = histories.iter().map(Vec::len).max().unwrap_or(0);
+        let vocabulary = usize::try_from(self.definition.decoder.active_vocabulary())
+            .map_err(|_| "vocabulary exceeds usize")?;
+        let token_mod = i32::try_from(vocabulary.min(1024)).unwrap_or(1024).max(1);
         let mut row_index = 0i32;
         let packed = histories
             .iter()
@@ -2533,7 +2892,7 @@ impl TuningInputs<'_, '_> {
                             let destination = appends + row_index;
                             row_index += 1;
                             Row {
-                                token: (offset as i32 * 7919 + slot as i32) % 1024,
+                                token: (offset as i32 * 7919 + slot as i32) % token_mod,
                                 coordinates: [position, position, position, 0],
                                 // One Token history domain.
                                 histories: vec![RowHistory {
@@ -2551,15 +2910,15 @@ impl TuningInputs<'_, '_> {
                     previous_tape: 0,
                     following_bank: (slots + slot) as i32 + 1,
                     stop: count as i32,
+                    front: 0,
                 }
             })
             .collect::<Vec<_>>();
-        let vocabulary = usize::try_from(self.definition.decoder.vocabulary)
-            .map_err(|_| "vocabulary exceeds usize")?;
         // The span class a store seals for the most spans a row sees.
         let limits = ClassLimits {
             rows,
             segments: spans.max(1).next_power_of_two(),
+            slots: packed.len().max(1),
         };
         PackedRowTables::pack(&packed, vocabulary, limits).map_err(|error| error.to_string())
     }
@@ -2669,6 +3028,7 @@ enum Phase<'a> {
     /// optional work, in preparation order; nothing is formed or measured.
     Census {
         launches: HashMap<TuningKey, usize>,
+        canonical: HashMap<TuningKey, NativeSpecialization>,
         units: Vec<Box<dyn SearchedUnit<'a> + 'a>>,
     },
     /// Every censused unit was searched ([`allocation`]) and its record is
@@ -2697,10 +3057,17 @@ trait SearchedUnit<'a> {
     /// The unit's time in each of the objective's `terms` at its defaults,
     /// as its census measured it ([`term_times`]).
     fn times(&self, terms: usize) -> Vec<f64>;
+    /// Physics-based estimated service time in each of the objective's `terms`
+    /// from already-known statics, element bindings, and point shapes, used to
+    /// seed the workload objective before baseline discovery completes.
+    fn estimated_times(&self, terms: usize) -> Vec<f64>;
+    /// The unit's launch counts in each of the objective's `terms`.
+    fn launches(&self, terms: usize) -> Vec<f64>;
     /// Weigh the unit's points again under `objective`, whose terms' times
-    /// now stand on measurements, once its discovery is complete and
-    /// before anything of its search is measured against those weights.
-    fn reweigh(&mut self, _objective: &Objective) {}
+    /// now stand on measurements.
+    fn reweigh(&mut self, _objective: &Objective) -> Result<(), CatalogFailure> {
+        Ok(())
+    }
     /// Whether the unit's defaults are measured at every discovery point,
     /// so its times ([`SearchedUnit::times`]) are whole.
     fn discovered(&self) -> bool;
@@ -2725,6 +3092,11 @@ trait SearchedUnit<'a> {
         tuner: &mut Tuner<'a>,
         before: Duration,
     ) -> Result<Duration, CatalogFailure>;
+    /// The process's footprint once the last piece's inputs were built or
+    /// restored; none before a piece, or where the system reports none.
+    fn resident_footprint(&self) -> Option<u64> {
+        None
+    }
     /// What the unit owes when the optional work stops, priced
     /// ([`allocation::Unit::owed`]).
     fn owed(&self, _worked: bool) -> seismic::Quote {
@@ -2777,29 +3149,81 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
         (**self).discovered()
     }
 
-    /// Freeze the objective over its units once each has measured its
-    /// baseline. A unit that left the objective undiscovered is not in it:
-    /// missing measurements never become zero-cost service.
-    fn refresh(units: &mut [Self], members: &[bool], tuner: &mut Tuner<'a>) {
-        assert!(
-            units
-                .iter()
-                .zip(members)
-                .all(|(unit, member)| !member || unit.discovered()),
-            "the objective is refreshed only once its units are discovered"
-        );
+    /// Recompute the shared served-work objective over active units. Discovered
+    /// units contribute their measured baseline times; undiscovered units
+    /// contribute their physics-based estimates calibrated to the measured
+    /// units' timescale so discovered and undiscovered units compete on a
+    /// single continuous scale from t=0.
+    fn refresh(
+        units: &mut [Self],
+        members: &[bool],
+        tuner: &mut Tuner<'a>,
+    ) -> Result<(), CatalogFailure> {
         let objective = &mut tuner.invocations.objective;
         let terms = objective.terms.len();
+        if terms == 0 {
+            return Ok(());
+        }
+        // Calibrate estimated times to this device's measured timescale using
+        // the geometric mean of (measured / estimated) across discovered units.
+        let mut log_ratio_sum = 0.0_f64;
+        let mut calibrated_count = 0usize;
+        for (unit, &member) in units.iter().zip(members) {
+            if !member || !unit.discovered() {
+                continue;
+            }
+            let measured: f64 = unit.times(terms).into_iter().sum();
+            let estimated: f64 = unit.estimated_times(terms).into_iter().sum();
+            if measured > 0.0 && estimated > 0.0 {
+                log_ratio_sum += (measured / estimated).ln();
+                calibrated_count += 1;
+            }
+        }
+        let scale = if calibrated_count > 0 {
+            (log_ratio_sum / calibrated_count as f64).exp()
+        } else {
+            1.0
+        };
         let times = units
             .iter()
             .zip(members)
             .filter(|(_, member)| **member)
-            .map(|(unit, _)| unit.times(terms))
+            .map(|(unit, _)| {
+                if unit.discovered() {
+                    unit.times(terms)
+                } else {
+                    unit.estimated_times(terms)
+                        .into_iter()
+                        .map(|t| t * scale)
+                        .collect()
+                }
+            })
             .collect::<Vec<_>>();
+        // Scale each term's weight by its active launch coverage so a term
+        // missing a unit that departed for bytes never inflates its survivors.
+        let mut active_launches = vec![0.0_f64; terms];
+        let mut total_launches = vec![0.0_f64; terms];
+        for (unit, &member) in units.iter().zip(members) {
+            let counts = unit.launches(terms);
+            for term in 0..terms {
+                total_launches[term] += counts[term];
+                if member {
+                    active_launches[term] += counts[term];
+                }
+            }
+        }
         let weights = objective
             .terms
             .iter()
-            .map(|term| term.weight)
+            .enumerate()
+            .map(|(idx, term)| {
+                let coverage = if total_launches[idx] > 0.0 {
+                    active_launches[idx] / total_launches[idx]
+                } else {
+                    1.0
+                };
+                term.weight * coverage
+            })
             .collect::<Vec<_>>();
         objective.measured = (0..terms)
             .map(|term| times.iter().map(|unit| unit[term]).sum())
@@ -2811,8 +3235,9 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
             .map(|(unit, _)| unit);
         for (unit, share) in units.zip(shares(&times, &weights)) {
             unit.set_share(share);
-            unit.reweigh(objective);
+            unit.reweigh(objective)?;
         }
+        Ok(())
     }
     fn prerequisites(&self) -> Vec<usize> {
         (**self).prerequisites()
@@ -2857,9 +3282,9 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
             .next()
             .expect("a unit performs the work it named")
             .stage;
-        let device = tuner.device;
-        let usage = || device.device_ledger();
-        let charged_before = usage().charged;
+        let device = &tuner.charges.device();
+        let charged_before = allocated(device);
+        let resident = <Self as allocation::Unit>::holding(self) > 0;
         let host_before = seismic::ProcessMemory::footprint_now();
         let peak_before = seismic::ProcessMemory::footprint_peak();
         device.restart_high_water();
@@ -2872,19 +3297,29 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
         // What the piece added at its most: where the footprint's peak
         // rose while it ran, the peak over where it began (with what the
         // compiles in flight took meanwhile, which only prices it higher);
-        // otherwise what it left added when it ended.
+        // otherwise what it left added when it ended. A piece that began
+        // with its unit's inputs resident prices the pieces that will; one
+        // that built them prices building them again, and what it added
+        // beyond them once built prices the pieces that keep them.
         if let Some((before, after)) = host_before.zip(seismic::ProcessMemory::footprint_now()) {
             let most = peak_before
                 .zip(seismic::ProcessMemory::footprint_peak())
                 .filter(|(before, peak)| peak > before)
                 .map_or(after, |(_, peak)| peak.max(after));
-            tuner.memory.host_piece(&unit, most.saturating_sub(before));
+            if resident {
+                tuner.memory.host_piece(&unit, true, most.saturating_sub(before));
+            } else {
+                tuner.memory.host_piece(&unit, false, most.saturating_sub(before));
+                let built = (**self).resident_footprint().map_or(before, |built| built.max(before));
+                tuner.memory.host_piece(&unit, true, most.saturating_sub(built));
+            }
         }
         tuner
             .memory
-            .piece(unit, stage, charged_before, usage().charged);
-        let within = usage().high_water;
-        tuner.memory.observe(device, within);
+            .piece(unit, stage, charged_before, allocated(device));
+        let within = high_water(device);
+        let room = tuner.room_now();
+        tuner.memory.observe(device, within, room);
         tuner.report_progress();
         Ok(longest)
     }
@@ -2937,18 +3372,28 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
         tuner.memory.return_freed_pages();
     }
 
-    /// The pool of activation noise, twice the largest activation built,
-    /// where the host's growth counts against the device's room (the one
-    /// rule, `TuningMemory::shared_host_bytes`). It is generated again when
-    /// a point is next built; its values are pseudo-random either way, and
-    /// a point built again is observed again.
+    /// The pool of activation noise, twice the largest activation built.
+    /// It lives in host RAM, relieving the shared device ceiling on unified
+    /// memory or the separate host domain on discrete GPUs. It is generated
+    /// again when a point is next built; its values are pseudo-random either
+    /// way, and a point built again is observed again.
     fn spare(tuner: &Tuner<'a>) -> u64 {
-        tuner.memory.shared_host_bytes(tuner.noise.bytes(), 0)
+        tuner.noise.bytes()
     }
 
     fn drop_spare(tuner: &mut Tuner<'a>) {
         tuner.noise = Noise::default();
         tuner.memory.return_freed_pages();
+    }
+
+    fn host_holding(&self, tuner: &Tuner<'a>) -> u64 {
+        if <Self as allocation::Unit>::holding(self) == 0 {
+            return 0;
+        }
+        tuner
+            .memory
+            .host_added(&unit_name((**self).key()), false)
+            .unwrap_or(0)
     }
 
     fn programs(&self) -> u64 {
@@ -2967,6 +3412,9 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
     /// was made.
     fn refused_for_bytes(&mut self, tuner: &mut Tuner<'a>) {
         if tuner.memory.no_room.is_none() {
+            if let Some(room) = tuner.room_now() {
+                tuner.memory.read_room(&tuner.charges.device(), room);
+            }
             tuner.memory.no_room = Some(tuner.no_room(self));
         }
         (**self).refused_for_bytes(tuner);
@@ -2985,19 +3433,26 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
     }
 
     fn free(tuner: &Tuner<'a>) -> Option<u64> {
-        tuner.memory.free(tuner.device)
+        tuner.memory.free(&tuner.charges.device(), tuner.room_now())
     }
 
     fn host_free(tuner: &Tuner<'a>) -> allocation::HostRoom {
-        tuner.memory.host_free()
+        tuner.memory.host_free(tuner.room_now())
     }
 
-    fn shared_host_extra(tuner: &Tuner<'a>, host: u64, device: u64) -> u64 {
-        tuner.memory.shared_host_bytes(host, device)
+    fn shares_host(tuner: &Tuner<'a>) -> bool {
+        tuner.memory.shares_host_ceiling()
+    }
+
+    fn release_rate(tuner: &Tuner<'a>) -> Option<f64> {
+        tuner.room.map(|room| room.release().bytes_per_second())
     }
 
     fn host_footprint(&self, tuner: &Tuner<'a>) -> Option<u64> {
-        tuner.memory.host_added(&unit_name((**self).key()))
+        tuner.memory.host_added(
+            &unit_name((**self).key()),
+            <Self as allocation::Unit>::holding(self) > 0,
+        )
     }
 
     fn compile_host(tuner: &Tuner<'a>) -> u64 {
@@ -3005,7 +3460,7 @@ impl<'a> allocation::Unit for Box<dyn SearchedUnit<'a> + 'a> {
     }
 
     fn capacity(tuner: &Tuner<'a>) -> Option<u64> {
-        tuner.memory.capacity()
+        tuner.memory.capacity(&tuner.charges.device(), tuner.room_now())
     }
 }
 
@@ -3030,11 +3485,17 @@ struct CaseUnit<'a, T: EntryTuning> {
     /// Its implementation as the device offers it ([`offered`]).
     implementation: seismic::OnDevice,
     statics: NativeSpecialization,
+    /// Declared canonical default and validation reference at `statics`, held
+    /// so every publication enforces the same terminal-choice contract as
+    /// [`Tuner::stored`].
+    defaults: NativeSpecialization,
+    reference: NativeSpecialization,
+    /// Full unfiltered logical statics derived directly from the model
+    /// (`EntryTuning::statics`), independent of which axes a backend's
+    /// specialization declares.
+    logical_statics: BTreeMap<String, u64>,
     /// The unit's points, ascending in cost.
     shapes: Vec<PointShape>,
-    /// Its points were weighed again once its discovery was complete
-    /// ([`SearchedUnit::reweigh`]).
-    reweighed: bool,
     /// The inputs built so far, kept for the unit's later work.
     cases: UnitCases<T::Case>,
     search: Box<dyn EntrySearch<T::Entry>>,
@@ -3044,6 +3505,9 @@ struct CaseUnit<'a, T: EntryTuning> {
     spent: Duration,
     /// Pieces of optional work performed.
     stages: usize,
+    /// The process's footprint once the last piece's inputs were resident
+    /// ([`seismic::PieceMemory::resident_footprint`]).
+    resident_footprint: Option<u64>,
     /// The next piece's compile, which ran ahead of it, and its price when
     /// it was started.
     formed: Option<FormedAhead>,
@@ -3070,6 +3534,10 @@ fn unit_failure(key: &TuningKey, error: impl ToString) -> CatalogFailure {
 }
 
 impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
+    fn resident_footprint(&self) -> Option<u64> {
+        self.resident_footprint
+    }
+
     fn key(&self) -> &TuningKey {
         &self.key
     }
@@ -3084,11 +3552,22 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         })
     }
 
-    /// Freeze this unit's objective after the load's complete baseline
-    /// census and before measuring any challenger.
-    fn reweigh(&mut self, objective: &Objective) {
-        if self.reweighed || !self.search.discovered() {
-            return;
+    fn estimated_times(&self, terms: usize) -> Vec<f64> {
+        let work = self.case.unit_work(&self.logical_statics);
+        term_times(&self.shapes, terms, |shape| {
+            Some(estimated_point_seconds(&work, shape))
+        })
+    }
+
+    fn launches(&self, terms: usize) -> Vec<f64> {
+        term_times(&self.shapes, terms, |_| Some(1.))
+    }
+
+    /// Re-apply the served objective weights whenever discovery or active
+    /// peer refreshes update the objective.
+    fn reweigh(&mut self, objective: &Objective) -> Result<(), CatalogFailure> {
+        if !self.search.discovered() {
+            return Ok(());
         }
         for point in &mut self.shapes {
             point.weight = point
@@ -3101,7 +3580,10 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
             .into_iter()
             .map(|spec| spec.weight)
             .collect::<Vec<_>>();
-        self.reweighed = self.search.reweigh(&weights);
+        self.search
+            .reweigh(&weights)
+            .map(|_| ())
+            .map_err(|error| unit_failure(&self.key, error))
     }
 
     fn discovered(&self) -> bool {
@@ -3149,11 +3631,26 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         if !self.unpublished {
             return Ok(());
         }
+        self.reweigh(&tuner.invocations.objective)?;
         let began = Instant::now();
         let began_seconds = tuner.started.elapsed().as_secs_f64();
         let owed = self.owed(false);
         let result = tuner
-            .publish(&self.key, true, || self.search.terminal())
+            .publish(
+                &self.key,
+                true,
+                |device, choice| {
+                    validate_choice(
+                        &self.case,
+                        device,
+                        choice,
+                        &self.shapes,
+                        &self.defaults,
+                        &self.reference,
+                    )
+                },
+                || self.search.terminal_best(),
+            )
             .map_err(|error| unit_failure(&self.key, error))?;
         self.unpublished = false;
         self.settled = Some(result);
@@ -3217,7 +3714,9 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         self.search.plan(seismic::UnitPlan {
             settings: SEARCH_SETTINGS,
             min_sample_seconds: MIN_SAMPLE_SECONDS,
-            start: self.case.search_starts(tuner.device, &self.implementation, &self.statics, tuner.limits),
+            start: self
+                .case
+                .search_starts(&ranged::EVERY_ROW, &tuner.charges.device(), &self.implementation, &self.statics, tuner.limits),
         });
         let cutoff = tuner.started + before;
         let searching = Instant::now();
@@ -3237,9 +3736,11 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         // A weight no built input binds leaves; one that a point of any
         // unit still binds stays shared.
         tuner.inputs().release_unheld();
+        let room = tuner.room_now();
         tuner
             .memory
-            .observe(tuner.device, performed.memory.ledger_peak_bytes);
+            .observe(&tuner.charges.device(), performed.memory.ledger_peak_bytes, room);
+        self.resident_footprint = performed.memory.resident_footprint;
         // A promotion is published with the unit's record as it stands,
         // served from that instant. What a piece measures or
         // judges besides is the unit's in memory and published once, when
@@ -3249,7 +3750,21 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         let publishing = Instant::now();
         if performed.promoted {
             tuner
-                .publish(&self.key, false, || self.search.terminal())
+                .publish(
+                    &self.key,
+                    false,
+                    |device, choice| {
+                        validate_choice(
+                            &self.case,
+                            device,
+                            choice,
+                            &self.shapes,
+                            &self.defaults,
+                            &self.reference,
+                        )
+                    },
+                    || self.search.terminal(),
+                )
                 .map_err(|error| unit_failure(&self.key, error))?;
         }
         let published = publishing.elapsed();
@@ -3332,12 +3847,14 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         // that owed no publication then, its record as it stands.
         let result = match self.settled.take() {
             Some(result) => result,
-            None => self
-                .search
-                .terminal()
-                .map_err(|error| unit_failure(&self.key, error))?,
+            None => {
+                self.reweigh(&tuner.invocations.objective)?;
+                self.search
+                    .terminal_best()
+                    .map_err(|error| unit_failure(&self.key, error))?
+            }
         };
-        let mut tuned = searched_entry(self.key.0, self.key.1.clone(), result, Instant::now());
+        let mut tuned = searched_entry(self.key.0, self.key.1.clone(), result, tuner.budget(), Instant::now());
         if tuner.without_room.contains(&self.key) {
             tuned.stop = Some(SearchStop::NoRoom);
         }
@@ -3350,6 +3867,153 @@ impl<'a, T: EntryTuning> SearchedUnit<'a> for CaseUnit<'a, T> {
         tuner.finish(self.key.clone(), tuned);
         Ok(())
     }
+}
+
+/// Reference constants for physics-based per-launch service time estimates
+/// before baseline measurements exist. Within each objective term, the
+/// absolute scale cancels out in [`shares`], and once any unit is discovered
+/// the estimates are calibrated to the device's measured timescale.
+const LAUNCH_FLOOR_SECONDS: f64 = 10e-6;
+const REF_BANDWIDTH_BPS: f64 = 1e11;
+const REF_COMPUTE_FLOPS: f64 = 1e13;
+
+/// Exact amortized stored bytes per logical element of `element`, derived from
+/// its packed/dense representation geometry (including companion scale/min
+/// planes and tiled row layouts).
+fn element_bytes_per_element(element: Element) -> f64 {
+    const PROBE_ROWS: u64 = 32;
+    const PROBE_COLS: u64 = 2048;
+    element
+        .canonical_byte_len(&[PROBE_ROWS, PROBE_COLS])
+        .map(|bytes| bytes as f64 / (PROBE_ROWS * PROBE_COLS) as f64)
+        .unwrap_or_else(|_| {
+            element
+                .dtype()
+                .map(|dt| f64::from(dt.bytes()))
+                .unwrap_or(1.0)
+        })
+}
+
+fn mean_element_bytes_per_element(elements: &[Element]) -> f64 {
+    if elements.is_empty() {
+        1.0
+    } else {
+        elements
+            .iter()
+            .map(|&element| element_bytes_per_element(element))
+            .sum::<f64>()
+            / elements.len() as f64
+    }
+}
+
+/// Estimated `(bytes, flops)` of one launch at `point` from its typed [`UnitWork`].
+fn estimated_point_work(work: &UnitWork, point: &PointShape) -> (f64, f64) {
+    let m = point.rows.max(1) as f64;
+    match work {
+        UnitWork::Routed { work, weights } => {
+            let e = work.experts as f64;
+            let k = work.selected as f64;
+            let p = work.projections as f64;
+            let h = work.hidden as f64;
+            let f = work.features as f64;
+            let w_bpe = mean_element_bytes_per_element(weights);
+            let active = if work.experts == 0 || work.selected == 0 {
+                0.0
+            } else {
+                let prob = (k / e).min(1.0);
+                let expected = if prob >= 1.0 {
+                    e
+                } else {
+                    e * (1.0 - (1.0 - prob).powf(m))
+                };
+                expected.clamp(k.min(e), (m * k).min(e))
+            };
+            let bytes = p * active * h * f * w_bpe + m * k * (h + f) * 2.0;
+            let flops = 2.0 * p * m * k * h * f;
+            (bytes, flops)
+        }
+        UnitWork::AttentionCache {
+            kv_heads,
+            group_size,
+            head_dim,
+            kv_bytes_per_head_token,
+        } => {
+            let seq = point.sequences.max(1) as f64;
+            let ctx = point.context.unwrap_or(0) as f64;
+            let kv = (*kv_heads).max(1) as f64;
+            let g = (*group_size).max(1) as f64;
+            let d = (*head_dim).max(1) as f64;
+            let bpt = (*kv_bytes_per_head_token).max(1) as f64;
+            let heads = kv * g;
+            let rows_per_seq = m / seq;
+            let effective_ctx = ctx + 0.5 * rows_per_seq;
+            let kv_bytes = kv * seq * effective_ctx * bpt;
+            let q_bytes = m * heads * d * 2.0;
+            let flops = 4.0 * m * heads * effective_ctx * d;
+            (kv_bytes + q_bytes, flops)
+        }
+        UnitWork::Segments { k, g, segments } => {
+            let k = (*k).max(1) as f64;
+            let g = (*g).max(1) as f64;
+            let n_total = segments.iter().map(|(n, _)| *n).sum::<u64>().max(1) as f64;
+            let weight_bytes: f64 = segments
+                .iter()
+                .map(|&(n, w)| (n as f64) * k * element_bytes_per_element(w))
+                .sum();
+            let bytes = g * weight_bytes + m * g * (k + n_total) * 2.0;
+            let flops = 2.0 * m * g * k * n_total;
+            (bytes, flops)
+        }
+        UnitWork::Dense {
+            rows,
+            cols,
+            groups,
+            weights,
+        } => {
+            let r = (*rows).max(1) as f64;
+            let c = (*cols).max(1) as f64;
+            let g = (*groups).max(1) as f64;
+            let p = weights.len().max(1) as f64;
+            let weight_bytes: f64 = if weights.is_empty() {
+                r * c
+            } else {
+                weights
+                    .iter()
+                    .map(|&w| r * c * element_bytes_per_element(w))
+                    .sum()
+            };
+            let bytes = g * weight_bytes + m * g * (r + c) * 2.0;
+            let flops = 2.0 * p * m * g * r * c;
+            (bytes, flops)
+        }
+        UnitWork::MatrixState {
+            heads,
+            state_rows,
+            state_cols,
+            projection_width,
+        } => {
+            let seq = point.sequences.max(1) as f64;
+            let h = (*heads).max(1) as f64;
+            let r = (*state_rows).max(1) as f64;
+            let c = (*state_cols).max(1) as f64;
+            let pw = (*projection_width).max(1) as f64;
+            let state_bytes = 2.0 * seq * h * r * c * 4.0;
+            let io_bytes = m * pw * 4.0;
+            let flops = 4.0 * m * h * r * c + 4.0 * m * pw;
+            (state_bytes + io_bytes, flops)
+        }
+        UnitWork::Elementwise { width } => {
+            let d = (*width).max(1) as f64;
+            (m * d * 4.0, 4.0 * m * d)
+        }
+    }
+}
+
+/// Physics-based per-launch service time estimate from typed [`UnitWork`] and
+/// point shape.
+fn estimated_point_seconds(work: &UnitWork, point: &PointShape) -> f64 {
+    let (bytes, flops) = estimated_point_work(work, point);
+    LAUNCH_FLOOR_SECONDS + bytes / REF_BANDWIDTH_BPS + flops / REF_COMPUTE_FLOPS
 }
 
 /// A unit's time in each of the objective's `terms` at its defaults: at
@@ -3411,12 +4075,18 @@ trait CanonicalUnit: std::any::Any {
     fn grounded(&mut self, grounded: Option<seismic::Grounded>) -> Result<Duration, TuneError>;
     /// The unit's record as it stands.
     fn record(&self) -> Result<TuningResult, TuneError>;
+    /// Validate a record's choice against this unit's served contract before
+    /// publishing it.
+    fn validate_choice(&self, device: &Device, choice: &StoredChoice) -> Result<(), String>;
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
 }
 
 struct PreparedUnit<T: EntryTuning> {
     case: T,
+    logical_statics: BTreeMap<String, u64>,
     shapes: Vec<PointShape>,
+    defaults: NativeSpecialization,
+    reference: NativeSpecialization,
     search: Box<dyn EntrySearch<T::Entry>>,
     cases: UnitCases<T::Case>,
     /// What the unit's mandatory work took.
@@ -3445,9 +4115,41 @@ impl<T: EntryTuning> CanonicalUnit for PreparedUnit<T> {
         self.search.terminal()
     }
 
+    fn validate_choice(&self, device: &Device, choice: &StoredChoice) -> Result<(), String> {
+        validate_choice(
+            &self.case,
+            device,
+            choice,
+            &self.shapes,
+            &self.defaults,
+            &self.reference,
+        )
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
     }
+}
+
+/// Validate `choice` against `case`'s served contract, declared canonical
+/// default and validation reference, and served shapes — the single validation
+/// gate shared by [`Tuner::publish`] (write path) and [`Tuner::stored`] (read
+/// path).
+fn validate_choice<T: EntryTuning>(
+    case: &T,
+    device: &Device,
+    choice: &StoredChoice,
+    shapes: &[PointShape],
+    defaults: &NativeSpecialization,
+    reference: &NativeSpecialization,
+) -> Result<(), String> {
+    choice.validate_terminal(
+        <T::Entry as seismic::Entry>::NAME,
+        shapes,
+        defaults,
+        reference,
+        |chosen| case.stored_valid(device, chosen),
+    )
 }
 
 /// What one native implementation on a device is a function of: its entry,
@@ -3478,7 +4180,9 @@ type StoredSlot<'c> = (
 /// record when its served choice changes, and stops when nothing that fits
 /// is left, publishing once more each record that changed since.
 pub(crate) struct Tuner<'a> {
-    device: &'a Device,
+    /// What the tuning allocates through, on its device: the claim its
+    /// preparation holds.
+    charges: &'a seismic::Charges,
     context: TuningContext<'a>,
     limits: TuningLimits,
     weights: TuningWeights<'a>,
@@ -3491,9 +4195,28 @@ pub(crate) struct Tuner<'a> {
     /// formation and all optional work are measured on it; the budget is
     /// counted from it. Counting forms nothing.
     started: Instant,
-    /// This preparation has uncached units: it reports what became of its
+    /// This round has uncached units: it reports what became of its
     /// budget.
     first_load_search: bool,
+    /// The searches the run makes, one after another on its clock, each
+    /// within the tuning budget from when it begins
+    /// ([`Self::next_search`]): the run's progress is over all of them.
+    searches: u32,
+    /// When the search under way ends on the tuning clock: the tuning
+    /// budget from when it began, extended by mandatory formation (`census`).
+    deadline: Duration,
+    /// Optional absolute wall-clock cutoff (independent of `settings.budget`
+    /// cache identity) used by multi-rank search so optional work takes the
+    /// earlier of the local deadline and this outer cutoff, advanced by
+    /// mandatory `census_elapsed` so mandatory formation never starves optional
+    /// search.
+    cutoff: Option<Instant>,
+    /// Wall-clock time spent in mandatory formation (`census`) across rounds,
+    /// excluded from the optional search budget and progress clock.
+    census_elapsed: Duration,
+    /// What became of the budget of the run's rounds that searched so far,
+    /// reported once, when the run ends, however it ends (its `Drop`).
+    spent: Option<BudgetReport>,
     /// Units a load found no stored record for and prepared at their
     /// canonical defaults.
     unprepared: usize,
@@ -3513,17 +4236,22 @@ pub(crate) struct Tuner<'a> {
     /// taken in this load: the class a promotion's publication and each
     /// publication owed when the optional work stops are priced by.
     publishing: Rc<Cell<seismic::Observed>>,
-    /// The longest single operation the load has completed: what an
-    /// unpriced operation is held to ([`seismic::Quote::fits`]).
+    /// The longest single non-compile operation the load has completed: what
+    /// an unpriced non-compile operation is held to ([`seismic::Quote::fits`]).
     longest: Duration,
+    /// The longest single compile operation completed during mandatory
+    /// formation (`census`): bounds compile operations without seeding
+    /// non-compile stages (`Stage::Discovery`, `own.pass`).
+    longest_compile: Duration,
     /// What the load's tuning has held on the device, for its report.
     memory: TuningMemory,
     /// The units whose next piece was refused for its bytes for good: their
     /// records state that stop ([`SearchStop::NoRoom`]).
     without_room: std::collections::HashSet<TuningKey>,
-    /// What the platform lets the engine claim: the ceiling of what the
-    /// search holds. None for a tuner given no room, which bounds nothing.
-    room: Option<TuningRoom>,
+    /// What the platform lets the engine claim, read live: the bound of
+    /// what the search holds. None for a tuner given no room, which bounds
+    /// nothing.
+    room: Option<&'a dyn TuningRoom>,
     /// Where each uncached unit's record is published.
     slots: HashMap<TuningKey, TuningCacheKey>,
     prepared: HashMap<TuningKey, Box<dyn CanonicalUnit>>,
@@ -3531,7 +4259,7 @@ pub(crate) struct Tuner<'a> {
     /// thread.
     /// None once the search has ended: the walk that follows it compiles
     /// nothing a stored record does not serve, and holds no thread.
-    staff: Option<Staff<'a>>,
+    staff: Option<Staff>,
 }
 
 /// One preparation's worker threads, lent to its device for as long as the
@@ -3540,8 +4268,8 @@ pub(crate) struct Tuner<'a> {
 /// run on these threads and no others. The tuner owns the concurrency of
 /// the load's formation; the device and its toolchain start no thread per
 /// compile. The threads are joined when the tuner is done.
-struct Staff<'a> {
-    device: &'a Device,
+struct Staff {
+    device: Device,
     workers: Arc<seismic::Workers>,
 }
 
@@ -3560,17 +4288,28 @@ enum MandatoryFormed {
     Untuned(Result<Duration, CatalogFailure>),
 }
 
-impl<'a> Staff<'a> {
-    fn of(device: &'a Device) -> Self {
+impl Staff {
+    fn of(device: Device) -> Self {
         let workers = Arc::new(seismic::Workers::of_the_host());
         device.staff(Some(workers.clone()));
         Self { device, workers }
     }
 }
 
-impl Drop for Staff<'_> {
+impl Drop for Staff {
     fn drop(&mut self) {
         self.device.staff(None);
+    }
+}
+
+/// The run ends with its tuner: what became of its budget is reported then,
+/// whether the run concluded or failed; nothing when no round of it
+/// searched.
+impl Drop for Tuner<'_> {
+    fn drop(&mut self) {
+        if let Some(spent) = self.spent.take() {
+            self.context.observer.event(&TuningEvent::Budget(spent));
+        }
     }
 }
 
@@ -3591,17 +4330,19 @@ impl<'a> Tuner<'a> {
         fixed: NativeSpecialization,
     ) -> Result<NativeSpecialization, String> {
         let (choice, provisional) = match &self.phase {
-            // A count holds the choices of the units it settled (stored or
-            // pinned) and earlier rounds decided; each unit it searches
-            // stands at its canonical default.
-            Phase::Count { canonical, .. } => match self.chosen.get(prerequisite) {
-                Some(choice) => (Some(choice), false),
-                None => (canonical.get(prerequisite), true),
-            },
-            Phase::Census { launches, .. } => (
-                self.chosen.get(prerequisite),
-                launches.contains_key(prerequisite),
-            ),
+            // A count or census holds the choices of the units it settled
+            // (stored, pinned or mandatory) and earlier rounds decided; each
+            // unit not yet chosen (counted, or deferred to a development
+            // survey) stands at its canonical default.
+            Phase::Count { canonical, .. } | Phase::Census { canonical, .. } => {
+                match self.chosen.get(prerequisite) {
+                    Some(choice) => (
+                        Some(choice),
+                        matches!(&self.phase, Phase::Census { launches, .. } if launches.contains_key(prerequisite)),
+                    ),
+                    None => (canonical.get(prerequisite), true),
+                }
+            }
             Phase::Searched | Phase::Serve(_) => (self.chosen.get(prerequisite), false),
         };
         let choice = choice.ok_or_else(|| {
@@ -3651,11 +4392,39 @@ impl<'a> Tuner<'a> {
             canonical: HashMap::new(),
         };
         self.provisional.clear();
-        self.staff = Some(Staff::of(self.device));
+        self.staff = Some(Staff::of(self.charges.device()));
         self
     }
-    pub(super) fn device(&self) -> &'a Device {
-        self.device
+
+    /// The run makes `searches` searches, the first this tuner's
+    /// ([`Self::next_search`]).
+    pub fn searches(mut self, searches: u32) -> Self {
+        self.searches = searches;
+        self
+    }
+
+    /// The run's next search, after the last round of one: on the same
+    /// tuning clock, a count that opens only the units no search has
+    /// decided, within the tuning budget from now.
+    pub fn next_search(self) -> Self {
+        let mut next = self.recount();
+        next.deadline = next.started.elapsed() + next.budget();
+        next
+    }
+
+    pub(super) fn device(&self) -> Device {
+        self.charges.device()
+    }
+
+    /// The effective served row range for a base (unranged) tuning key: the
+    /// union of every caller sharing `base_key` collected during the
+    /// served-range walk, unioned with `served` so a caller's own reachable
+    /// domain is never shrunk.
+    pub(super) fn effective_served(&self, base_key: &DemandKey, served: Range<u64>) -> Range<u64> {
+        match self.invocations.served_rows.get(base_key) {
+            Some(unioned) => ranged::union_range(unioned.clone(), served),
+            None => served,
+        }
     }
     fn budget(&self) -> Duration {
         self.context.settings.budget
@@ -3686,7 +4455,10 @@ impl<'a> Tuner<'a> {
             .footprint
             .forecast(unit.largest_footprint());
         // And on the host: the most a piece of its unit has added, with
-        // what its compile holds on each of its threads.
+        // what its compile holds on each of its threads. The footprint's
+        // room is bounded only where host RAM's ceiling is shared, so all of
+        // that compile takes of it beside the piece's footprint, which
+        // already counts its host bytes.
         let compile = unit.forming().map_or(0, |forming| {
             self.memory
                 .compile_host_bytes
@@ -3700,14 +4472,14 @@ impl<'a> Tuner<'a> {
             room(
                 "device",
                 self.memory.ceiling_bytes,
-                Some(self.memory.held(self.device)),
+                Some(self.memory.held(&self.charges.device())),
                 charged,
             ),
             room(
                 "footprint",
                 self.memory.footprint_ceiling_bytes,
-                self.memory.held_whole(self.device),
-                charged,
+                self.memory.held_whole(&self.charges.device()),
+                charged.saturating_add(compile),
             ),
             room(
                 "host",
@@ -3735,14 +4507,14 @@ impl<'a> Tuner<'a> {
     /// A tuner that counts the units of a walk: the first phase of a
     /// search.
     pub fn count(
-        device: &'a Device,
+        charges: &'a seismic::Charges,
         context: TuningContext<'a>,
         limits: TuningLimits,
         weights: TuningWeights<'a>,
         invocations: super::specialization::InvocationDemand,
     ) -> Self {
         Self::in_phase(
-            device,
+            charges,
             context,
             limits,
             weights,
@@ -3762,7 +4534,7 @@ impl<'a> Tuner<'a> {
     /// search its host then runs replaces them all. The load that serves
     /// defaults reads whatever is stored: it comes after that search.
     pub fn serve(
-        device: &'a Device,
+        charges: &'a seismic::Charges,
         context: TuningContext<'a>,
         limits: TuningLimits,
         weights: TuningWeights<'a>,
@@ -3770,7 +4542,7 @@ impl<'a> Tuner<'a> {
         unprepared: UnpreparedUnits,
     ) -> Self {
         Self::in_phase(
-            device,
+            charges,
             TuningContext {
                 settings: TuningSettings {
                     fresh: context.settings.fresh && unprepared == UnpreparedUnits::Report,
@@ -3786,7 +4558,7 @@ impl<'a> Tuner<'a> {
     }
 
     fn in_phase(
-        device: &'a Device,
+        charges: &'a seismic::Charges,
         context: TuningContext<'a>,
         limits: TuningLimits,
         weights: TuningWeights<'a>,
@@ -3794,7 +4566,7 @@ impl<'a> Tuner<'a> {
         phase: Phase<'a>,
     ) -> Self {
         Self {
-            device,
+            charges,
             context,
             limits,
             weights,
@@ -3804,12 +4576,18 @@ impl<'a> Tuner<'a> {
             unprepared: 0,
             started: Instant::now(),
             first_load_search: false,
+            searches: 1,
+            deadline: context.settings.budget,
+            cutoff: None,
+            census_elapsed: Duration::ZERO,
+            spent: None,
             tuned: Vec::new(),
             chosen: HashMap::new(),
             provisional: std::collections::HashSet::new(),
             digests: std::cell::RefCell::new(HashMap::new()),
             publishing: Rc::new(Cell::new(seismic::Observed::default())),
             longest: Duration::ZERO,
+            longest_compile: Duration::ZERO,
             // What a search's process holds is counted from here, where
             // its tuner is made, not from its mandatory phase: counting
             // the units and opening their searches grows the process too
@@ -3838,7 +4616,7 @@ impl<'a> Tuner<'a> {
             staff: match phase {
                 Phase::Serve(_) => None,
                 Phase::Count { .. } | Phase::Census { .. } | Phase::Searched => {
-                    Some(Staff::of(device))
+                    Some(Staff::of(charges.device()))
                 }
             },
             phase,
@@ -3852,34 +4630,55 @@ impl<'a> Tuner<'a> {
     }
 
     /// Hold the search to `room`.
-    pub fn held_to(mut self, room: Option<TuningRoom>) -> Self {
+    pub fn held_to(mut self, room: Option<&'a dyn TuningRoom>) -> Self {
         self.room = room;
         self
     }
 
-    /// Publish a unit's record as it stands: derive it (`record`), store it
-    /// where a later load reads it, and serve its choice. The whole is one
-    /// observation of the publication class. Returns the record. A record
-    /// published before the unit's optional work stopped is stored
-    /// provisional: a search abandoned then leaves nothing a later search
-    /// takes for the unit's choice, so that search searches the unit again.
+    /// Cap optional search admission at the absolute wall-clock `cutoff`
+    /// independently of `settings.budget` (which remains part of cache-key
+    /// identity). Mandatory census still finishes and excludes `census_elapsed`
+    /// from both `self.deadline` and `cutoff`; optional work takes the earlier
+    /// of the shifted `self.deadline` and shifted `cutoff`.
+    pub(crate) fn with_cutoff(mut self, cutoff: Instant) -> Self {
+        self.cutoff = Some(cutoff);
+        self
+    }
+
+    /// The room the search is held to, read now; none without a room.
+    fn room_now(&self) -> Option<RoomNow> {
+        self.room.map(|room| room.now(&self.charges.device()))
+    }
+
+    /// Publish a unit's record as it stands: derive it (`record`), enforce the
+    /// single terminal-choice contract (`validate`) before persisting anything
+    /// to disk or serving its choice, store it where a later load reads it, and
+    /// serve its choice. The whole is one observation of the publication class.
+    /// Returns the record. A record published before the unit's optional work
+    /// stopped is stored provisional: a search abandoned then leaves nothing a
+    /// later search takes for the unit's choice, so that search searches the
+    /// unit again. What fails the record, its contract, or its storing fails
+    /// the unit, as its reason, without writing an unloadable record to the
+    /// cache.
     fn publish(
         &mut self,
         key: &TuningKey,
         settled: bool,
+        validate: impl FnOnce(&Device, &StoredChoice) -> Result<(), String>,
         record: impl FnOnce() -> Result<TuningResult, TuneError>,
-    ) -> Result<TuningResult, TuneError> {
+    ) -> Result<TuningResult, String> {
         let began = Instant::now();
-        let result = record()?;
+        let result = record().map_err(|error| error.to_string())?;
+        let choice = StoredChoice::of(&result, self.budget());
+        let choice = if self.without_room.contains(key) {
+            choice.without_room()
+        } else {
+            choice
+        };
+        let choice = if settled { choice } else { choice.provisional() };
+        validate(&self.charges.device(), &choice)?;
         if let (Some(cache), Some(slot)) = (self.context.cache, self.slots.get(key)) {
-            let choice = StoredChoice::of(&result);
-            let choice = if self.without_room.contains(key) {
-                choice.without_room()
-            } else {
-                choice
-            };
-            let choice = if settled { choice } else { choice.provisional() };
-            cache.store_tuning(slot, &choice, &result);
+            cache.store_tuning(slot, &choice, &result)?;
         }
         self.chosen
             .insert(key.clone(), result.overall.specialization());
@@ -3899,51 +4698,63 @@ impl<'a> Tuner<'a> {
     /// published choice; a failure here is the only preparation failure of
     /// tuning.
     pub fn census(mut self, untuned: UntunedEntries<'a>) -> Result<Self, CatalogFailure> {
+        let census_started = Instant::now();
         let Phase::Count {
             launches,
             searching,
-            ..
+            canonical,
         } = std::mem::replace(&mut self.phase, Phase::Searched)
         else {
             unreachable!("a census follows the count");
         };
-        self.memory.began_bytes = self
-            .device
-            .device_ledger()
-            .charged;
-        self.memory.device_separate = device_separate(self.device);
+        self.memory.began_bytes = allocated(&self.charges.device());
+        self.memory.device_separate = device_separate(&self.charges.device());
         // The search holds no more than the platform lets the engine claim
         // ([`TuningRoom`]). Where the device's memory is the host's, its
         // charges and the process's footprint are one domain under one
         // ceiling; where it is apart, host RAM is a second domain with the
         // platform's own room.
-        if let Some(room) = self.room {
-            self.memory.ceiling_bytes = Some(room.device_bytes);
-            self.memory.host_ceiling_bytes = Some(room.host_bytes);
-            self.memory.footprint_ceiling_bytes = room.host_shared.then_some(room.host_bytes);
+        if let Some(room) = self.room_now() {
+            self.memory.read_room(&self.charges.device(), room);
         }
         // The units' canonical programs and the untuned entries compile
         // together on the load's worker threads: a compile needs nothing of
-        // another or of the device's queue. The canonical compiles come
-        // first, in the order of `searching`.
+        // another or of the device's queue. Units that share one canonical
+        // program (e.g. ranged row bands of one entry) compile it once on the
+        // worker pool; duplicates then reuse the live compiled program without
+        // blocking worker threads on the store claim or inflating compile time.
         let began = self.started.elapsed();
         let untuned_programs = untuned.len();
-        let groundings = searching
-            .iter()
-            .map(|key| {
-                self.prepared
-                    .get_mut(key)
-                    .expect("counted unit has its opened search")
-                    .grounding()
-                    .map(|grounding| std::sync::Mutex::new(Some(Mandatory::Canonical(grounding))))
-                    .map_err(|error| unit_failure(key, error))
-            })
-            .chain(
-                untuned.into_formations().into_iter().map(|formation| {
-                    Ok(std::sync::Mutex::new(Some(Mandatory::Untuned(formation))))
-                }),
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen_canonical = std::collections::HashSet::<seismic::GroundingKey>::new();
+        let mut primary_indices = Vec::with_capacity(searching.len());
+        let mut primary_groundings = Vec::with_capacity(searching.len() + untuned_programs);
+        let mut duplicate_groundings = Vec::<(usize, seismic::Grounding)>::new();
+        for (index, key) in searching.iter().enumerate() {
+            let grounding = self
+                .prepared
+                .get_mut(key)
+                .expect("counted unit has its opened search")
+                .grounding()
+                .map_err(|error| unit_failure(key, error))?;
+            match grounding {
+                Some(grounding) if !seen_canonical.insert(grounding.canonical_key()) => {
+                    duplicate_groundings.push((index, grounding));
+                }
+                grounding => {
+                    primary_indices.push(index);
+                    primary_groundings
+                        .push(std::sync::Mutex::new(Some(Mandatory::Canonical(grounding))));
+                }
+            }
+        }
+        let primary_canonical_len = primary_groundings.len();
+        primary_groundings.extend(
+            untuned
+                .into_formations()
+                .into_iter()
+                .map(|formation| std::sync::Mutex::new(Some(Mandatory::Untuned(formation)))),
+        );
+        let groundings = primary_groundings;
         let workers = self.workers();
         let ground = |compile: &std::sync::Mutex<Option<Mandatory<'a>>>| match compile
             .lock()
@@ -3960,17 +4771,6 @@ impl<'a> Tuner<'a> {
                 MandatoryFormed::Untuned(formed.map(|()| began.elapsed()))
             }
         };
-        // What the peak of the process's footprint rose by over compiles
-        // that ran on `threads` threads with nothing else running, for
-        // each thread: what one thread's compile holds. A span that stayed
-        // under the peak already kept says nothing.
-        let rose = |before: Option<u64>, peak: Option<u64>, threads: usize| {
-            before
-                .zip(peak)
-                .zip(seismic::ProcessMemory::footprint_peak())
-                .filter(|((_, peak), now)| now > peak)
-                .map(|((before, _), now)| now.saturating_sub(before) / threads as u64)
-        };
         // Without a host ceiling the canonical compiles all run at once.
         // Where the host has a ceiling of its own they run in waves. A
         // compile's memory is not known before one has run, and one unit's
@@ -3984,46 +4784,75 @@ impl<'a> Tuner<'a> {
         // is the most seen over at least as many compiles as it starts.
         // What a wave freed is returned before the next reads its room, so
         // that room is what its compiles left held, as measured.
-        let mut grounded = Vec::with_capacity(groundings.len());
-        if self.memory.host_ceiling_bytes.is_none() {
-            grounded.extend(workers.each(&groundings, ground));
+        let total_groundings = groundings.len();
+        if total_groundings > 0 {
+            self.context.observer.event(&TuningEvent::Compiling {
+                completed: 0,
+                total: total_groundings,
+            });
+        }
+        let mut grounded = Vec::with_capacity(total_groundings);
+        if self.room.is_none() {
+            let chunk_size = (workers.width() + 1).max(4);
+            for chunk in groundings.chunks(chunk_size) {
+                grounded.extend(workers.each(chunk, ground));
+                self.context.observer.event(&TuningEvent::Compiling {
+                    completed: grounded.len(),
+                    total: total_groundings,
+                });
+            }
         }
         while grounded.len() < groundings.len() {
             let observed = grounded.len();
             let threads = self
                 .memory
-                .compile_threads(self.device)
+                .compile_threads(&self.charges.device(), self.room_now())
                 .map_or(1, |threads| threads.max(1))
                 .min(observed.max(1))
                 .min(groundings.len() - observed);
             let narrowed = workers.narrowed(threads);
-            let (before, peak) = (
-                seismic::ProcessMemory::footprint_now(),
-                seismic::ProcessMemory::footprint_peak(),
-            );
+            // The host's room as the wave began, and its lowest as each of
+            // the wave's compiles ended: what the compiles held wherever it
+            // lies, a toolchain's compiler service apart from this process
+            // among it.
+            let before = host_room();
+            let lowest = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let ground = |compile: &std::sync::Mutex<Option<Mandatory<'a>>>| {
+                let formed = ground(compile);
+                lowest.fetch_min(host_room(), std::sync::atomic::Ordering::Relaxed);
+                formed
+            };
             grounded.extend(workers.each(&groundings[observed..observed + threads], ground));
             drop(narrowed);
-            if let Some(held) = rose(before, peak, threads) {
-                let priced = self.memory.compile_host_bytes;
-                if held > priced {
-                    if priced > 0 {
-                        self.memory.mispriced.push(Mispricing {
-                            kind: "compile".into(),
-                            priced_bytes: priced,
-                            added_bytes: held,
-                        });
-                    }
-                    self.memory.compile_host_bytes = held;
-                }
+            let lowest = Some(lowest.into_inner()).filter(|lowest| *lowest != u64::MAX);
+            if let Some(held) = compile_wave_price(before, lowest, threads) {
+                self.memory.price_compiles(held);
             }
             self.memory.return_freed_pages();
+            self.context.observer.event(&TuningEvent::Compiling {
+                completed: grounded.len(),
+                total: total_groundings,
+            });
         }
         // What the optional work is admitted against is what is held, as
         // measured, and what the mandatory phase left is stated.
-        if self.memory.host_ceiling_bytes.is_some() {
+        if self.room.is_some() {
             self.memory.host_mandatory_bytes = self.memory.host_grown();
         }
-        let untuned = grounded.split_off(searching.len());
+        let untuned = grounded.split_off(primary_canonical_len);
+        // Reassemble canonical results in `searching` order; duplicate units
+        // hit the live compiled program held by their primary `Grounded`.
+        let mut by_unit: Vec<Option<MandatoryFormed>> = (0..searching.len()).map(|_| None).collect();
+        for (index, formed) in primary_indices.into_iter().zip(grounded) {
+            by_unit[index] = Some(formed);
+        }
+        for (index, grounding) in duplicate_groundings {
+            by_unit[index] = Some(MandatoryFormed::Canonical(Some(grounding.run())));
+        }
+        let grounded: Vec<MandatoryFormed> = by_unit
+            .into_iter()
+            .map(|formed| formed.expect("every searching unit was grounded"))
+            .collect();
         let mut untuned_forming = Duration::ZERO;
         for formed in untuned {
             let MandatoryFormed::Untuned(formed) = formed else {
@@ -4053,10 +4882,15 @@ impl<'a> Tuner<'a> {
                 .grounded(grounded)
                 .map_err(|error| unit_failure(key, error))?;
             let forming = formed + forming.elapsed();
-            self.longest = self.longest.max(longest);
+            self.longest_compile = self.longest_compile.max(longest);
             let publishing = Instant::now();
-            self.publish(key, false, || unit.record())
-                .map_err(|error| unit_failure(key, error))?;
+            self.publish(
+                key,
+                false,
+                |device, choice| unit.validate_choice(device, choice),
+                || unit.record(),
+            )
+            .map_err(|error| unit_failure(key, error))?;
             let publishing = publishing.elapsed();
             self.prepared.insert(key.clone(), unit);
             self.context.observer.event(&TuningEvent::Mandatory {
@@ -4074,17 +4908,18 @@ impl<'a> Tuner<'a> {
                 (key, count)
             })
             .collect::<HashMap<_, _>>();
-        self.memory.mandatory_bytes = self
-            .device
-            .device_ledger()
-            .charged;
-        self.memory.peak_bytes = self.memory.mandatory_bytes;
+        self.memory.mandatory_bytes = allocated(&self.charges.device());
+        self.memory.peak_bytes = self.memory.peak_bytes.max(self.memory.mandatory_bytes);
         let searches = !launches.is_empty();
         self.first_load_search = searches;
         self.phase = Phase::Census {
             launches,
+            canonical,
             units: Vec::new(),
         };
+        let census_elapsed = census_started.elapsed();
+        self.census_elapsed += census_elapsed;
+        advance_budgets_by_census(&mut self.deadline, &mut self.cutoff, census_elapsed);
         if searches {
             self.report_progress();
         }
@@ -4101,7 +4936,7 @@ impl<'a> Tuner<'a> {
             unreachable!("a search follows the census");
         };
         let clock = Elapsed(self.started);
-        let budget = self.budget();
+        let budget = optional_search_budget(self.started, self.deadline, self.cutoff);
         let indices = units
             .iter()
             .enumerate()
@@ -4152,6 +4987,7 @@ impl<'a> Tuner<'a> {
             ));
         }
         let longest = self.longest;
+        let longest_compile = self.longest_compile;
         // The pieces' compiles run on the load's worker threads while the
         // device measures; each started runs to its end.
         let mut threads = allocation::Threads::new(
@@ -4160,8 +4996,15 @@ impl<'a> Tuner<'a> {
             seismic::Forming::threads,
             self.memory.compile_host_bytes,
         );
-        let (report, outcome) =
-            allocation::allocate(&mut units, &mut self, &clock, &mut threads, budget, longest);
+        let (report, outcome) = allocation::allocate(
+            &mut units,
+            &mut self,
+            &clock,
+            &mut threads,
+            budget,
+            longest,
+            longest_compile,
+        );
         self.memory.compile_host_bytes = self
             .memory
             .compile_host_bytes
@@ -4179,12 +5022,10 @@ impl<'a> Tuner<'a> {
                     }),
             );
         drop(threads);
-        self.memory.ended_bytes = self
-            .device
-            .device_ledger()
-            .charged;
+        self.memory.ended_bytes = allocated(&self.charges.device());
         let ended = self.memory.ended_bytes;
-        self.memory.observe(self.device, ended);
+        let room = self.room_now();
+        self.memory.observe(&self.charges.device(), ended, room);
         self.memory.process_peak_bytes = process_peak_bytes();
         // Every unit reports its record as the allocator left it published,
         // whatever became of the work: each has served a published legal
@@ -4253,31 +5094,33 @@ impl<'a> Tuner<'a> {
         self.memory.return_freed_pages();
         self.memory.breakdown_returned = seismic::ProcessMemory::read();
         if self.first_load_search {
-            self.context
-                .observer
-                .event(&TuningEvent::Budget(BudgetReport {
-                    budget_seconds: budget.as_secs_f64(),
-                    used_seconds: report.ended.as_secs_f64(),
-                    settling_seconds: report.settling.as_secs_f64(),
-                    unused_seconds: report.unused().as_secs_f64(),
-                    overrun_seconds: report.overrun().as_secs_f64(),
-                    stages: report.admitted.len(),
-                    refused,
-                    abandoned,
-                    released,
-                    ending: EndingReport {
-                        began_seconds: report.ending.began.as_secs_f64(),
-                        held_seconds: report.ending.held.as_secs_f64(),
-                        passes: report.ending.passes,
-                        deciding_seconds: report.ending.deciding.as_secs_f64(),
-                        narrowed: report.ending.narrowed,
-                        narrowing_seconds: report.ending.narrowing.as_secs_f64(),
-                        released: report.ending.released,
-                        releasing_seconds: report.ending.releasing.as_secs_f64(),
-                        draining_seconds: report.ending.draining.as_secs_f64(),
-                    },
-                    memory: self.memory.clone(),
-                }));
+            let searched = BudgetReport {
+                budget_seconds: budget.as_secs_f64(),
+                used_seconds: report.ended.as_secs_f64(),
+                settling_seconds: report.settling.as_secs_f64(),
+                unused_seconds: report.unused().as_secs_f64(),
+                overrun_seconds: report.overrun().as_secs_f64(),
+                stages: report.admitted.len(),
+                refused,
+                abandoned,
+                released,
+                ending: EndingReport {
+                    began_seconds: report.ending.began.as_secs_f64(),
+                    held_seconds: report.ending.held.as_secs_f64(),
+                    passes: report.ending.passes,
+                    deciding_seconds: report.ending.deciding.as_secs_f64(),
+                    narrowed: report.ending.narrowed,
+                    narrowing_seconds: report.ending.narrowing.as_secs_f64(),
+                    released: report.ending.released,
+                    releasing_seconds: report.ending.releasing.as_secs_f64(),
+                    draining_seconds: report.ending.draining.as_secs_f64(),
+                },
+                memory: self.memory.clone(),
+            };
+            self.spent = Some(match self.spent.take() {
+                Some(spent) => spent.then(searched),
+                None => searched,
+            });
         }
         outcome.and(reported)?;
         Ok(self)
@@ -4287,18 +5130,24 @@ impl<'a> Tuner<'a> {
     fn inputs(&mut self) -> TuningInputs<'_, 'a> {
         TuningInputs {
             model: self.model(),
-            device: self.device,
+            charges: self.charges,
             weights: &mut self.weights,
             noise: &self.noise,
             shared: &mut self.shared,
         }
     }
 
-    /// Report the tuning time spent so far, of the tuning budget.
+    /// Report the tuning time spent so far, of the run's: the tuning budget
+    /// of each of its searches.
     fn report_progress(&self) {
-        let total = self.budget().as_millis() as usize;
+        let total = (self.budget() * self.searches).as_millis() as usize;
         self.context.observer.event(&TuningEvent::Progress {
-            completed: (self.started.elapsed().as_millis() as usize).min(total),
+            completed: (self
+                .started
+                .elapsed()
+                .saturating_sub(self.census_elapsed)
+                .as_millis() as usize)
+                .min(total),
             total,
         });
     }
@@ -4351,30 +5200,34 @@ impl<'a> Tuner<'a> {
             bindings: bindings.clone(),
             outcome,
         };
-        // The statics lie inside the declaration's domain.
-        implementation
-            .admits(statics)
-            .map_err(|error| failure(error.to_string()))?;
         // The implementation as the device offers it, bound once for the
         // unit, and its canonical default, as a stored fallback holds it.
-        let offered = offered(case, self.device).map_err(failure)?;
+        let offered = offered(case, &self.charges.device()).map_err(failure)?;
+        // The statics lie inside the declaration's domain on this device.
+        offered
+            .admits(statics)
+            .map_err(|error| failure(error.to_string()))?;
+        let _ = implementation;
         let defaults = offered
             .default_specialization(statics)
             .map_err(|error| failure(format!("the device offers no default at these statics: {error}")))?;
+        let reference = offered
+            .reference_specialization(statics)
+            .map_err(|error| failure(format!("the device offers no reference at these statics: {error}")))?;
         let shapes = self.shapes(case, &key, statics)?;
         if shapes.is_empty() {
             return Err(failure("the engine's bounds admit no tuning point".into()));
         }
         match self.phase {
             Phase::Count { .. } => {
-                self.count_unit(case, &offered, statics, key, &shapes, &defaults)
+                self.count_unit(case, &offered, statics, key, &shapes, &defaults, &reference)
             }
             Phase::Census { .. } => self.census_unit(case, offered, statics, key, shapes),
             // The search is over: the unit's published choice is read, and
             // nothing is prepared.
-            Phase::Searched => self.searched_unit(case, statics, key, shapes).map(Some),
+            Phase::Searched => self.searched_unit(case, statics, key, shapes, &defaults, &reference),
             Phase::Serve(_) => self
-                .served_unit(case, &offered, statics, key, shapes, &defaults)
+                .served_unit(case, &offered, statics, key, shapes, &defaults, &reference)
                 .map(Some),
         }
         .map(|chosen| chosen.unwrap_or(defaults))
@@ -4391,6 +5244,7 @@ impl<'a> Tuner<'a> {
         key: TuningKey,
         shapes: &[PointShape],
         defaults: &NativeSpecialization,
+        reference: &NativeSpecialization,
     ) -> Result<Option<NativeSpecialization>, CatalogFailure> {
         let failure = |outcome: String| CatalogFailure::Tuning {
             entry: key.0,
@@ -4428,22 +5282,13 @@ impl<'a> Tuner<'a> {
         // A valid cached final choice is never searched again. The first
         // preparation alone owns the fixed tuning allowance.
         let began = Instant::now();
-        let cached = self.stored(case, statics, shapes).map_err(failure)?;
+        let cached = self
+            .stored(case, statics, shapes, defaults, reference)
+            .map_err(failure)?;
         let slot = cached.as_ref().map(|(_, slot, _)| slot.clone());
         let settled = if let Some((_, _, Some((choice, receipt)))) = cached {
             // A later load is metadata only: the walk that prepares the
-            // choice forms what it serves, once. A stored fallback is the
-            // declared default or a violated contract.
-            if matches!(
-                choice.disposition,
-                seismic::TuningDisposition::CanonicalFallback { .. }
-            ) && choice.overall.specialization() != *defaults
-            {
-                return Err(failure(
-                    "terminal fallback: choice is not the declared canonical default; search cannot reopen"
-                        .into(),
-                ));
-            }
+            // choice forms what it serves, once.
             let tuned = tuned_entry(
                 key.0,
                 key.1.clone(),
@@ -4457,25 +5302,40 @@ impl<'a> Tuner<'a> {
             true
         } else {
             // Counting opens searches without formation. The mandatory
-            // phase forms every canonical artifact together.
-            let requirement = self.context.numerical_profile.requirement(&case.entry());
-            let search = case
-                .open(self.device, statics, requirement)
-                .map_err(|error| failure(error.to_string()))?;
-            let cases: UnitCases<T::Case> = UnitCases {
-                points: shapes.iter().map(|_| None).collect(),
-                guard: None,
-            };
-            self.prepared.insert(
-                key.clone(),
-                Box::new(PreparedUnit {
-                    case: case.clone(),
-                    shapes: shapes.to_vec(),
-                    search,
-                    cases,
-                    mandatory: Duration::ZERO,
-                }),
-            );
+            // phase forms every canonical artifact together; a surveyed unit
+            // is opened by its survey after the search.
+            if survey_plan(key.0).is_none() {
+                let requirement = self.context.numerical_profile.requirement(&case.entry());
+                let search = case
+                    .open(self.charges, statics, requirement)
+                    .map_err(|error| failure(error.to_string()))?;
+                let cases: UnitCases<T::Case> = UnitCases {
+                    points: shapes.iter().map(|_| None).collect(),
+                    guard: None,
+                };
+                let logical_statics = case
+                    .statics(&self.model())
+                    .map(|entries| {
+                        entries
+                            .into_iter()
+                            .map(|(name, value)| (name.to_owned(), value))
+                            .collect::<BTreeMap<_, _>>()
+                    })
+                    .map_err(failure)?;
+                self.prepared.insert(
+                    key.clone(),
+                    Box::new(PreparedUnit {
+                        case: case.clone(),
+                        logical_statics,
+                        shapes: shapes.to_vec(),
+                        defaults: defaults.clone(),
+                        reference: reference.clone(),
+                        search,
+                        cases,
+                        mandatory: Duration::ZERO,
+                    }),
+                );
+            }
             if let Some(slot) = slot {
                 self.slots.insert(key.clone(), slot);
             }
@@ -4511,7 +5371,7 @@ impl<'a> Tuner<'a> {
             bindings: key.1.clone(),
             outcome,
         };
-        let Phase::Census { launches, units } = &self.phase else {
+        let Phase::Census { launches, units, .. } = &self.phase else {
             unreachable!("the phase is the census");
         };
         if !launches.contains_key(&key) {
@@ -4525,6 +5385,9 @@ impl<'a> Tuner<'a> {
             .remove(&key)
             .ok_or_else(|| failure("canonical preparation missing".into()))?;
         let PreparedUnit {
+            logical_statics,
+            defaults,
+            reference,
             search,
             cases,
             mandatory,
@@ -4538,13 +5401,16 @@ impl<'a> Tuner<'a> {
             key: key.clone(),
             implementation: offered,
             statics: statics.clone(),
+            defaults,
+            reference,
+            logical_statics,
             shapes,
-            reweighed: false,
             cases,
             search,
             share: 0.,
             spent: mandatory,
             stages: 0,
+            resident_footprint: None,
             formed: None,
             forming_quote: Cell::new(None),
             publishing: self.publishing.clone(),
@@ -4612,9 +5478,11 @@ impl<'a> Tuner<'a> {
         statics: &NativeSpecialization,
         key: TuningKey,
         shapes: Vec<PointShape>,
-    ) -> Result<NativeSpecialization, CatalogFailure> {
+        defaults: &NativeSpecialization,
+        reference: &NativeSpecialization,
+    ) -> Result<Option<NativeSpecialization>, CatalogFailure> {
         if let Some(chosen) = self.chosen.get(&key) {
-            return Ok(chosen.clone());
+            return Ok(Some(chosen.clone()));
         }
         #[cfg(feature = "tuning-survey")]
         if let Some(plan) = survey::plan(key.0) {
@@ -4636,11 +5504,27 @@ impl<'a> Tuner<'a> {
             // A surveyed unit takes no part in the division of the tuning
             // time: the most a search of it could be given is all of it.
             survey::record(&key, self.budget(), &result).map_err(failure)?;
-            let tuned = searched_entry(entry, bindings, result, began);
-            return Ok(self.finish(key, tuned));
+            let result = self
+                .publish(
+                    &key,
+                    true,
+                    |device, choice| {
+                        validate_choice(case, device, choice, &shapes, defaults, reference)
+                    },
+                    || Ok(result),
+                )
+                .map_err(|error| unit_failure(&key, error))?;
+            let tuned = searched_entry(entry, bindings, result, self.budget(), began);
+            return Ok(Some(self.finish(key, tuned)));
+        }
+        #[cfg(feature = "tuning-survey")]
+        if survey::installed() && self.stale() {
+            // An earlier surveyed prerequisite replaced its default; the next
+            // round counts and searches this dependant at the replacement.
+            return Ok(None);
         }
         #[cfg(not(feature = "tuning-survey"))]
-        let _ = (case, statics, shapes);
+        let _ = (case, statics, shapes, defaults, reference);
         Err(unit_failure(
             &key,
             "the search published no choice for this unit",
@@ -4659,6 +5543,7 @@ impl<'a> Tuner<'a> {
         key: TuningKey,
         shapes: Vec<PointShape>,
         defaults: &NativeSpecialization,
+        reference: &NativeSpecialization,
     ) -> Result<NativeSpecialization, CatalogFailure> {
         let entry = key.0;
         let bindings = key.1.clone();
@@ -4684,7 +5569,9 @@ impl<'a> Tuner<'a> {
             return Ok(chosen);
         }
         let began = Instant::now();
-        let stored = self.stored(case, statics, &shapes).map_err(failure)?;
+        let stored = self
+            .stored(case, statics, &shapes, defaults, reference)
+            .map_err(failure)?;
         let Some((_, _, Some((choice, receipt)))) = stored else {
             self.unprepared_unit(entry, bindings, key.2.statics.clone())?;
             self.chosen.insert(key, defaults.clone());
@@ -4722,7 +5609,7 @@ impl<'a> Tuner<'a> {
             return Ok(digest.clone());
         }
         let digest = case
-            .digest(self.device, statics)
+            .digest(&self.charges.device(), statics)
             .map_err(|error| error.to_string())?;
         self.digests.borrow_mut().insert(key, digest.clone());
         Ok(digest)
@@ -4736,6 +5623,8 @@ impl<'a> Tuner<'a> {
         case: &T,
         statics: &NativeSpecialization,
         shapes: &[PointShape],
+        defaults: &NativeSpecialization,
+        reference: &NativeSpecialization,
     ) -> Result<Option<StoredSlot<'a>>, String> {
         let entry = <T::Entry as seismic::Entry>::NAME;
         let Some(cache) = self.context.cache.filter(|_| survey_plan(entry).is_none()) else {
@@ -4744,40 +5633,51 @@ impl<'a> Tuner<'a> {
         let digest = self.implementation_digest(case, statics)?;
         let requirement = self.context.numerical_profile.requirement(&case.entry());
         let key = TuningCacheKey::of(&tuning_key_material(
-            self.device,
+            &self.charges.device(),
             entry,
             &case.bindings(),
             statics,
             &digest,
             requirement.activation(),
             shapes,
-            self.budget(),
         ));
-        // A fresh preparation searches again and replaces the stored record.
-        // Any other serves the stored record under this load's requirement.
-        // Under the requirement it was searched under, that is its stored
-        // choice, and its evidence stays unread in the store. Its
-        // measurements are the same facts under every α, so under another
-        // the evidence is read and chosen from again, with nothing formed
-        // or measured. The store keeps a choice and its evidence together,
-        // so evidence that cannot be read is a broken store, not a miss.
-        let stored = match self.context.settings.fresh {
-            true => None,
-            false => cache.tuning::<StoredChoice>(&key),
-        };
         // A provisional record is what a search abandoned before its optional
         // work stopped left: the unit has no choice yet, and is searched
         // again as if nothing were stored. A record made without demand is
         // the unit's choice only for a load without demand for it: one that
         // serves the unit searches it. The store's key holds no demand.
         let demanded = shapes.iter().any(|shape| shape.weight > 0.);
-        let hit = match stored.filter(|(choice, _)| choice.settled && (choice.demanded || !demanded))
-        {
+        let budget = self.budget();
+        let needs_receipts = self.context.observer.needs_receipts();
+        let usable = |choice: &StoredChoice| {
+            choice.settled && (choice.demanded || !demanded) && choice.searched_within(budget)
+        };
+        // A fresh preparation searches again and replaces the stored record.
+        // Any other serves the stored record under this load's requirement.
+        // Under the requirement it was searched under, that is its stored
+        // choice, and its evidence stays unread on disk unless the observer
+        // needs receipts. Its measurements are the same facts under every α,
+        // so under another the evidence is read and chosen from again, with
+        // nothing formed or measured. The store keeps a choice and its
+        // evidence together, so requested evidence that cannot be read is a
+        // broken store, not a miss.
+        let stored = match self.context.settings.fresh {
+            true => None,
+            false => cache.tuning::<StoredChoice>(&key, |choice| {
+                usable(choice) && (choice.requirement != requirement || needs_receipts)
+            })?,
+        };
+        let hit = match stored.filter(|(choice, _)| usable(choice)) {
             None => None,
             Some((choice, evidence)) if choice.requirement == requirement => {
-                Some((choice, Receipt::Stored(evidence)))
+                let receipt = match evidence {
+                    Some(evidence) => Receipt::Stored(evidence),
+                    None => Receipt::Unread,
+                };
+                Some((choice, receipt))
             }
             Some((stored, evidence)) => {
+                let evidence = evidence.expect("evidence read whenever requirement differs");
                 let mut result = evidence.read()?;
                 seismic::reselect(&mut result, &requirement);
                 // What stopped the record's search is the stored choice's
@@ -4785,7 +5685,7 @@ impl<'a> Tuner<'a> {
                 let choice = StoredChoice {
                     stop: stored.stop,
                     settled: stored.settled,
-                    ..StoredChoice::of(&result)
+                    ..StoredChoice::of(&result, Duration::from_millis(stored.budget_ms))
                 };
                 Some((choice, Receipt::Held(Arc::new(result))))
             }
@@ -4795,24 +5695,7 @@ impl<'a> Tuner<'a> {
             // implementation, the device and the served shapes it was
             // formed and checked for; the walk that prepares it forms what
             // it serves, once.
-            let chosen = choice.overall.specialization();
-            if !case.stored_valid(self.device, &chosen) {
-                return Err(format!(
-                    "terminal tuning choice for {entry} fails its served contract; search cannot reopen"
-                ));
-            }
-            match &choice.disposition {
-                seismic::TuningDisposition::CanonicalFallback { .. } => {
-                    choice.chosen.usable_fallback()?;
-                }
-                seismic::TuningDisposition::QualifiedCandidate => {
-                    if shapes.iter().any(|shape| shape.weight > 0.) {
-                        choice.chosen.qualified_at(shapes).map_err(|detail| {
-                            format!("terminal tuning choice for {entry} lacks matching numerical evidence: {detail}; search cannot reopen")
-                        })?;
-                    }
-                }
-            }
+            validate_choice(case, &self.charges.device(), choice, shapes, defaults, reference)?;
         }
         Ok(Some((cache, key, hit)))
     }
@@ -4834,11 +5717,11 @@ impl<'a> Tuner<'a> {
             points: shapes.iter().map(|_| None).collect(),
             guard: None,
         };
-        let device = self.device;
+        let charges = self.charges;
         let observer = self.context.observer;
         let result = case
             .tune(
-                device,
+                charges,
                 statics,
                 &mut SurveyedPoints {
                     points: UnitPoints {
@@ -5043,12 +5926,14 @@ fn survey_plan(_entry: &str) -> Option<seismic::SurveyPlan> {
 }
 
 /// What a stored tuning result is valid for (§C2), rendered canonically: the
-/// tuning version and budget, the device with its toolchain and driver, the
+/// tuning version, the device with its toolchain and driver, the
 /// unit, the implementation's digest, the definition of its measurements
 /// against the default (the comparison's version and the activation type
 /// subjects are measured against, `activation`), and the shapes it was
-/// measured at. The budget bounds how far the search could reach, so a
-/// result is read only under the budget it was searched within. How it was
+/// measured at. The budget bounds how far the search could reach, so the
+/// record states the one it was searched within and serves any load whose
+/// budget is no larger ([`StoredChoice::searched_within`]), not part of the
+/// key. How it was
 /// otherwise searched (settings, workload weights, the points timed) is not:
 /// a better search never invalidates a result that is still correct; see
 /// [`SEARCH_VERSION`]. Neither is the caller's α: it judges the stored
@@ -5062,7 +5947,6 @@ fn tuning_key_material(
     digest: &str,
     activation: Option<DType>,
     shapes: &[PointShape],
-    budget: Duration,
 ) -> String {
     let mut shapes = shapes
         .iter()
@@ -5070,9 +5954,8 @@ fn tuning_key_material(
         .collect::<Vec<_>>();
     shapes.sort_unstable();
     format!(
-        "tuning {SEARCH_VERSION}\nbudget {} ms\ndevice {}\nentry {entry}\nbindings {bindings}\n\
+        "tuning {SEARCH_VERSION}\ndevice {}\nentry {entry}\nbindings {bindings}\n\
          statics {}\nimplementation {digest}\ncomparison {} steps {activation:?}\nshapes {}",
-        budget.as_millis(),
         device.tuning_identity(),
         FixedValues::of(statics).key_text(),
         seismic::COMPARISON_VERSION,
@@ -5085,9 +5968,10 @@ fn searched_entry(
     entry: &'static str,
     bindings: String,
     result: TuningResult,
+    budget: Duration,
     began: Instant,
 ) -> TunedEntry {
-    let choice = StoredChoice::of(&result);
+    let choice = StoredChoice::of(&result, budget);
     let time = result.time.clone();
     tuned_entry(
         entry,
@@ -5130,6 +6014,765 @@ fn tuned_entry(
         seconds: began.elapsed().as_secs_f64(),
         time,
         receipt,
+    }
+}
+
+/// Host RAM the OS can give a taker now ([`seismic::Supply::total`] of a
+/// [`seismic::host_sample`]): a compile burst's price is how far it falls.
+pub(super) fn host_room() -> u64 {
+    seismic::host_sample().supply.total()
+}
+
+/// What one thread of a wave of `threads` compiles held: how far the host's
+/// room fell from `before`, its reading as the wave began, to `lowest`, its
+/// least as any of the wave's compiles ended, for each thread. The fall
+/// counts the compiles' memory in any process, a toolchain's compiler
+/// service as well as this one, which the process's footprint does not.
+/// None where no compile ended (`lowest` is missing) or the room did not
+/// fall.
+pub(super) fn compile_wave_price(before: u64, lowest: Option<u64>, threads: usize) -> Option<u64> {
+    let fell = before.checked_sub(lowest?).filter(|fell| *fell > 0)?;
+    Some(fell / threads.max(1) as u64)
+}
+
+#[cfg(test)]
+mod estimated_times_tests {
+    use super::*;
+
+    fn shape(rows: u64) -> PointShape {
+        PointShape {
+            label: format!("m{rows}"),
+            weight: 1.0,
+            terms: vec![(0, 1.0)],
+            rows,
+            sequences: 1,
+            context: None,
+            class: None,
+        }
+    }
+
+    #[test]
+    fn physics_estimator_ranks_heavy_prefill_and_decode_ahead_of_tiny_n32() {
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let bf16 = Element::bf16();
+        let routed_experts = estimated_point_seconds(
+            &UnitWork::Routed {
+                work: RoutedWork {
+                    experts: 128,
+                    selected: 8,
+                    projections: 3,
+                    hidden: 2304,
+                    features: 1152,
+                },
+                weights: vec![nvfp4, nvfp4, nvfp4],
+            },
+            &shape(2048),
+        );
+        let prefill_segments = estimated_point_seconds(
+            &UnitWork::Segments {
+                k: 2304,
+                g: 1,
+                segments: vec![(2304, nvfp4), (2304, nvfp4), (2304, nvfp4)],
+            },
+            &shape(2048),
+        );
+        let decode_routed = estimated_point_seconds(
+            &UnitWork::Routed {
+                work: RoutedWork {
+                    experts: 128,
+                    selected: 8,
+                    projections: 2,
+                    hidden: 2304,
+                    features: 1152,
+                },
+                weights: vec![nvfp4, nvfp4],
+            },
+            &shape(2),
+        );
+        let decode_segments = estimated_point_seconds(
+            &UnitWork::Segments {
+                k: 2304,
+                g: 1,
+                segments: vec![(2304, nvfp4), (2304, nvfp4), (2304, nvfp4)],
+            },
+            &shape(1),
+        );
+        let tiny_n32 = estimated_point_seconds(
+            &UnitWork::Dense {
+                rows: 2304,
+                cols: 32,
+                groups: 1,
+                weights: vec![bf16],
+            },
+            &shape(1),
+        );
+        assert!(
+            routed_experts > prefill_segments
+                && prefill_segments > decode_routed
+                && decode_routed > decode_segments
+                && decode_segments > tiny_n32 * 5.0,
+            "unexpected ordering: routed_experts={routed_experts:.6}, prefill_segments={prefill_segments:.6}, decode_routed={decode_routed:.6}, decode_segments={decode_segments:.6}, tiny_n32={tiny_n32:.6}"
+        );
+    }
+
+    #[test]
+    fn routed_experts_top8_computes_typed_flops_distinct_bytes_and_roi_ranking() {
+        let shape_cfg = routed::RoutedShape {
+            hidden: 2304,
+            experts: 128,
+            selected: 8,
+            features: 1152,
+            shared: 0,
+        };
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let bf16 = Element::bf16();
+        let experts_tuning = routed::RoutedExpertsTuning {
+            expert_gate: nvfp4,
+            expert_up: nvfp4,
+            expert_down: nvfp4,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            chunk_div: 1,
+        };
+        let expand_tuning = routed::RoutedExpandTuning {
+            expert_gate: nvfp4,
+            expert_up: nvfp4,
+            shared_gate: bf16,
+            shared_up: bf16,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            experts: 128,
+        };
+        let output_tuning = routed::RoutedOutputTuning {
+            expert_down: nvfp4,
+            shared_down: bf16,
+            norm: bf16,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            experts: 128,
+        };
+        let route_tuning = routed::RoutedRouteTuning {
+            norm: bf16,
+            router: bf16,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+            decode: true,
+        };
+
+        let work = experts_tuning
+            .routed_work()
+            .expect("RoutedExpertsTuning declares typed routed work");
+        assert_eq!(
+            work,
+            RoutedWork {
+                experts: 128,
+                selected: 8,
+                projections: 3,
+                hidden: 2304,
+                features: 1152,
+            }
+        );
+        assert_eq!(expand_tuning.routed_work().unwrap().projections, 2);
+        assert_eq!(output_tuning.routed_work().unwrap().projections, 1);
+        assert_eq!(
+            route_tuning.routed_work().unwrap(),
+            RoutedWork {
+                experts: 1,
+                selected: 1,
+                projections: 1,
+                hidden: 2304,
+                features: 128,
+            }
+        );
+
+        let statics = BTreeMap::from([("H".into(), 2304), ("F".into(), 1152), ("T".into(), 64)]);
+        let experts_unit_work = experts_tuning.unit_work(&statics);
+        // nvfp4g16: 4-bit codes (0.5 B/elem) + 1 UE4M3 scale byte per 16 (0.0625 B/elem) = 0.5625 B/elem.
+        let nvfp4_bpe = element_bytes_per_element(nvfp4);
+        assert!((nvfp4_bpe - 36.0 / 64.0).abs() < 1e-12);
+        for rows in [1_u64, 8, 64, 512, 2048] {
+            let m = rows as f64;
+            let point = shape(rows);
+            let (bytes, flops) = estimated_point_work(&experts_unit_work, &point);
+            let old_flops = 4.0 * m * 2304.0 * 1152.0;
+            let expected_flops = 2.0 * 3.0 * m * 8.0 * 2304.0 * 1152.0;
+            assert!((flops - expected_flops).abs() < 1.0);
+            assert!((flops / old_flops - 12.0).abs() < 1e-9);
+
+            let expected_active = (128.0 * (1.0 - (1.0 - 8.0 / 128.0_f64).powf(m)))
+                .clamp(8.0, (8.0 * m).min(128.0));
+            let expected_bytes = 3.0 * expected_active * 2304.0 * 1152.0 * nvfp4_bpe
+                + m * 8.0 * (2304.0 + 1152.0) * 2.0;
+            assert!(
+                (bytes - expected_bytes).abs() < 1e-3,
+                "M={rows}: bytes={bytes} vs expected={expected_bytes}"
+            );
+        }
+
+        // Priority/ROI share ranking: prefill routed_experts (M=2048) must outrank
+        // dense prefill project_segments (M=2048) and decode units.
+        let routed_prefill = estimated_point_seconds(&experts_unit_work, &shape(2048));
+        let dense_prefill = estimated_point_seconds(
+            &UnitWork::Segments {
+                k: 2304,
+                g: 1,
+                segments: vec![(2304, nvfp4), (2304, nvfp4), (2304, nvfp4)],
+            },
+            &shape(2048),
+        );
+        let decode_expand = estimated_point_seconds(
+            &expand_tuning.unit_work(&BTreeMap::from([
+                ("H".into(), 2304),
+                ("F".into(), 1152),
+                ("K".into(), 8),
+            ])),
+            &shape(1),
+        );
+        let decode_down = estimated_point_seconds(
+            &output_tuning.unit_work(&BTreeMap::from([
+                ("H".into(), 2304),
+                ("F".into(), 1152),
+                ("K".into(), 8),
+            ])),
+            &shape(1),
+        );
+        let ranked = shares(
+            &[
+                vec![routed_prefill],
+                vec![dense_prefill],
+                vec![decode_expand],
+                vec![decode_down],
+            ],
+            &[1.0],
+        );
+        assert!(
+            ranked[0] > ranked[1] && ranked[1] > ranked[2] && ranked[2] > ranked[3],
+            "unexpected share ranking: routed_prefill={:.4}, dense_prefill={:.4}, decode_expand={:.4}, decode_down={:.4}",
+            ranked[0],
+            ranked[1],
+            ranked[2],
+            ranked[3]
+        );
+    }
+
+    #[derive(Clone)]
+    struct MisleadingStringsWrapper<T>(T);
+
+    impl<T: EntryTuning> EntryTuning for MisleadingStringsWrapper<T> {
+        type Entry = T::Entry;
+        type Case = T::Case;
+
+        fn bindings(&self) -> String {
+            "W=f32,GW=f32,UW=f32,DW=f32,not_routed".into()
+        }
+        fn launches(&self) -> usize {
+            self.0.launches()
+        }
+        fn statics(&self, inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
+            self.0.statics(inputs)
+        }
+        fn routed_work(&self) -> Option<RoutedWork> {
+            self.0.routed_work()
+        }
+        fn unit_work(&self, statics: &BTreeMap<String, u64>) -> UnitWork {
+            self.0.unit_work(statics)
+        }
+        fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
+            self.0.points(limits)
+        }
+        fn rotation(
+            &self,
+            inputs: &mut TuningInputs<'_, '_>,
+            point: &PointShape,
+        ) -> Result<Vec<Self::Case>, BuildError> {
+            self.0.rotation(inputs, point)
+        }
+        fn args<'a>(case: &'a mut Self::Case) -> <Self::Entry as seismic::Entry>::Args<'a> {
+            T::args(case)
+        }
+        fn open(
+            &self,
+            charges: &seismic::Charges,
+            statics: &NativeSpecialization,
+            validation: seismic::NumericalRequirement,
+        ) -> Result<Box<dyn EntrySearch<Self::Entry>>, TuneError> {
+            self.0.open(charges, statics, validation)
+        }
+        fn digest(
+            &self,
+            device: &Device,
+            statics: &NativeSpecialization,
+        ) -> Result<String, TuneError> {
+            self.0.digest(device, statics)
+        }
+        fn entry(&self) -> seismic::BoundEntry<Self::Entry> {
+            self.0.entry()
+        }
+        #[cfg(feature = "tuning-survey")]
+        fn tune(
+            &self,
+            charges: &seismic::Charges,
+            statics: &NativeSpecialization,
+            points: &mut dyn seismic::PointSource<'_, Self::Entry>,
+            validation: seismic::NumericalRequirement,
+            strategy: Strategy,
+        ) -> Result<TuningResult, TuneError> {
+            self.0
+                .tune(charges, statics, points, validation, strategy)
+        }
+    }
+
+    #[test]
+    fn work_estimator_ignores_entry_and_bindings_strings_and_uses_packed_element_geometry() {
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let mxfp8 = Element::named("mxfp8g32").unwrap();
+        let q4_0 = Element::named("gguf_q4_0").unwrap();
+        let bf16 = Element::bf16();
+
+        assert!((element_bytes_per_element(bf16) - 2.0).abs() < 1e-12);
+        assert!((element_bytes_per_element(q4_0) - 18.0 / 32.0).abs() < 1e-12);
+        assert!((element_bytes_per_element(nvfp4) - 36.0 / 64.0).abs() < 1e-12);
+        assert!((element_bytes_per_element(mxfp8) - 33.0 / 32.0).abs() < 1e-12);
+
+        let shape_cfg = routed::RoutedShape {
+            hidden: 2304,
+            experts: 128,
+            selected: 8,
+            features: 1152,
+            shared: 0,
+        };
+        let make_experts = |el: Element| routed::RoutedExpertsTuning {
+            expert_gate: el,
+            expert_up: el,
+            expert_down: el,
+            activation: bf16,
+            shape: shape_cfg,
+            scopes: Vec::new(),
+            chunk_div: 1,
+        };
+
+        let statics = BTreeMap::from([("H".into(), 2304), ("F".into(), 1152)]);
+        let point = shape(2048);
+
+        // 1. Changing bindings string / entry name wrapper with identical typed workload
+        //    must produce the exact same work estimate.
+        let base = make_experts(nvfp4);
+        let wrapped = MisleadingStringsWrapper(base.clone());
+        assert_ne!(base.bindings(), wrapped.bindings());
+        assert_eq!(base.unit_work(&statics), wrapped.unit_work(&statics));
+        assert_eq!(
+            estimated_point_work(&base.unit_work(&statics), &point),
+            estimated_point_work(&wrapped.unit_work(&statics), &point)
+        );
+        assert_eq!(
+            estimated_point_seconds(&base.unit_work(&statics), &point),
+            estimated_point_seconds(&wrapped.unit_work(&statics), &point)
+        );
+
+        // Dense expand / up / output also declare typed projections without entry-name checks.
+        let dense_expand = cases::DenseExpandTuning {
+            hidden: 2304,
+            features: 1152,
+            norm: bf16,
+            gate: nvfp4,
+            up: nvfp4,
+            activation: bf16,
+            gate_kind: magnitude_family_contracts::WeightKind::DenseGate,
+            up_kind: magnitude_family_contracts::WeightKind::DenseUp,
+            limit: None,
+            function: 0,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+            pre_normed: false,
+        };
+        let dense_up = cases::DenseUpTuning {
+            hidden: 2304,
+            features: 1152,
+            norm: bf16,
+            up: nvfp4,
+            activation: bf16,
+            up_kind: magnitude_family_contracts::WeightKind::DenseUp,
+            function: 0,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+        };
+        let (expand_bytes, expand_flops) =
+            estimated_point_work(&dense_expand.unit_work(&statics), &point);
+        let (up_bytes, up_flops) = estimated_point_work(&dense_up.unit_work(&statics), &point);
+        assert!((expand_flops - 2.0 * up_flops).abs() < 1.0);
+        assert!(expand_bytes > up_bytes);
+
+        // 2. Changing ONLY the bound Element representation changes bytes per actual
+        //    packed block geometry (including scale planes) while keeping FLOPs identical.
+        let (bytes_nvfp4, flops_nvfp4) =
+            estimated_point_work(&make_experts(nvfp4).unit_work(&statics), &point);
+        let (bytes_mxfp8, flops_mxfp8) =
+            estimated_point_work(&make_experts(mxfp8).unit_work(&statics), &point);
+        let (bytes_bf16, flops_bf16) =
+            estimated_point_work(&make_experts(bf16).unit_work(&statics), &point);
+        assert_eq!(flops_nvfp4, flops_mxfp8);
+        assert_eq!(flops_mxfp8, flops_bf16);
+
+        let act_bytes = 2048.0 * 8.0 * (2304.0 + 1152.0) * 2.0;
+        let elems = 3.0 * 128.0 * 2304.0 * 1152.0;
+        assert!((bytes_nvfp4 - (elems * (36.0 / 64.0) + act_bytes)).abs() < 1e-3);
+        assert!((bytes_mxfp8 - (elems * (33.0 / 32.0) + act_bytes)).abs() < 1e-3);
+        assert!((bytes_bf16 - (elems * 2.0 + act_bytes)).abs() < 1e-3);
+        assert!(bytes_bf16 > bytes_mxfp8 && bytes_mxfp8 > bytes_nvfp4);
+    }
+
+    #[test]
+    fn attention_rel_bias_and_output_declare_typed_work_invariant_to_role_names() {
+        let nvfp4 = Element::named("nvfp4g16").unwrap();
+        let bf16 = Element::bf16();
+
+        // 1. AttentionRelBiasTuning with 8x3 heads (even with empty statics) prices
+        //    all 24 query heads, not KV=1/G=1 (24x too low).
+        let rel_bias_8x3 = attention::AttentionRelBiasTuning {
+            activation: bf16,
+            scopes: Vec::new(),
+            window: None,
+            kv_heads: 8,
+            group: 3,
+            head_dim: 128,
+        };
+        let rel_bias_1x1 = attention::AttentionRelBiasTuning {
+            kv_heads: 1,
+            group: 1,
+            ..rel_bias_8x3.clone()
+        };
+        let empty_statics = BTreeMap::new();
+        let rel_point = PointShape {
+            label: "m512_c1024".into(),
+            weight: 1.0,
+            terms: vec![(0, 1.0)],
+            rows: 512,
+            sequences: 1,
+            context: Some(1024),
+            class: None,
+        };
+        let (bytes_8x3, flops_8x3) =
+            estimated_point_work(&rel_bias_8x3.unit_work(&empty_statics), &rel_point);
+        let (bytes_1x1, flops_1x1) =
+            estimated_point_work(&rel_bias_1x1.unit_work(&empty_statics), &rel_point);
+        let eff_ctx = 1024.0 + 0.5 * 512.0;
+        let expected_kv_8x3 = 8.0 * eff_ctx * 128.0 * 4.0;
+        let expected_q_8x3 = 512.0 * 24.0 * 128.0 * 2.0;
+        let expected_flops_8x3 = 4.0 * 512.0 * 24.0 * eff_ctx * 128.0;
+        assert!((bytes_8x3 - (expected_kv_8x3 + expected_q_8x3)).abs() < 1e-3);
+        assert!((flops_8x3 - expected_flops_8x3).abs() < 1.0);
+        assert!((flops_8x3 / flops_1x1 - 24.0).abs() < 1e-9);
+        assert!(bytes_8x3 > bytes_1x1 * 8.0);
+
+        // 2. AttentionOutputTuning with D=4096, Q=32, W=128, M=1 prices 16,777,216 weights
+        //    and 33,554,432 contraction FLOPs (never Elementwise).
+        let attn_shape = crate::AttentionShape {
+            form: crate::planning::AttentionForm {
+                gate: crate::planning::GateSpec::None,
+                key_value: crate::planning::KeyValueSpec::Fresh {
+                    key: (),
+                    value: crate::planning::ValueSpec::Projected(()),
+                },
+                query_norm: true,
+                key_norm: true,
+                value_norm: false,
+                sinks: false,
+                rotary_adjacent: false,
+                rotary_trailing: false,
+                output_rotary: false,
+                absorbed: None,
+            },
+            widths: crate::planning::AttentionWidths {
+                hidden: 4096,
+                kv_heads: 8,
+                group: 4,
+                rotary_pairs: 64,
+                width: 128,
+                picks: 0,
+            },
+            key_rounding: crate::planning::RoundingArgs::NONE,
+        };
+        let attn_output = attention::AttentionOutputTuning {
+            output: nvfp4,
+            activation: bf16,
+            shape: attn_shape,
+            input: (32, 128),
+            scopes: Vec::new(),
+        };
+        let out_statics = BTreeMap::from([
+            ("D".into(), 4096),
+            ("Q".into(), 32),
+            ("W".into(), 128),
+            ("OS".into(), 0),
+            ("OB".into(), 0),
+            ("SN".into(), 1),
+            ("IN".into(), 0),
+        ]);
+        let work = attn_output.unit_work(&out_statics);
+        assert_eq!(
+            work,
+            UnitWork::Dense {
+                rows: 4096,
+                cols: 4096,
+                groups: 1,
+                weights: vec![nvfp4],
+            }
+        );
+        let (out_bytes, out_flops) = estimated_point_work(&work, &shape(1));
+        assert!((out_flops - 33_554_432.0).abs() < 1e-6);
+        let expected_out_bytes = 16_777_216.0 * (36.0 / 64.0) + 1.0 * (4096.0 + 4096.0) * 2.0;
+        assert!((out_bytes - expected_out_bytes).abs() < 1e-3);
+
+        // 3. Binding-role / string rename invariance for AttentionOutputTuning and
+        //    AttentionRelBiasTuning (confirming no dependence on W / NW / OW role strings).
+        let wrapped_output = MisleadingStringsWrapper(attn_output.clone());
+        let wrapped_rel_bias = MisleadingStringsWrapper(rel_bias_8x3.clone());
+        assert_ne!(attn_output.bindings(), wrapped_output.bindings());
+        assert_ne!(rel_bias_8x3.bindings(), wrapped_rel_bias.bindings());
+        assert_eq!(
+            estimated_point_work(&attn_output.unit_work(&out_statics), &shape(1)),
+            estimated_point_work(&wrapped_output.unit_work(&out_statics), &shape(1))
+        );
+        assert_eq!(
+            estimated_point_work(&rel_bias_8x3.unit_work(&empty_statics), &rel_point),
+            estimated_point_work(&wrapped_rel_bias.unit_work(&empty_statics), &rel_point)
+        );
+    }
+
+    #[test]
+    fn cpu_dense_expand_uses_logical_geometry_when_backend_statics_omit_hidden_and_features() {
+        let bf16 = Element::bf16();
+        let expand = cases::DenseExpandTuning {
+            hidden: 4096,
+            features: 14336,
+            norm: bf16,
+            gate: bf16,
+            up: bf16,
+            activation: bf16,
+            gate_kind: magnitude_family_contracts::WeightKind::DenseGate,
+            up_kind: magnitude_family_contracts::WeightKind::DenseUp,
+            limit: None,
+            function: 0,
+            scopes: Vec::new(),
+            epsilon: 1e-6,
+            pre_normed: false,
+        };
+        // Simulate CPU specialization statics (`GS`, `US` only — no `H` or `F`).
+        let cpu_statics = BTreeMap::from([("GS".into(), 0), ("US".into(), 0)]);
+        let work = expand.unit_work(&cpu_statics);
+        let (_, flops) = estimated_point_work(&work, &shape(1));
+        assert_eq!(flops, 234_881_024.0);
+    }
+
+    #[test]
+    fn prepared_projection_shortlist_prices_shortlist_columns_instead_of_full_vocab() {
+        let bf16 = Element::bf16();
+        let statics = BTreeMap::from([("V".into(), 131_072), ("D".into(), 4096), ("S".into(), 64)]);
+        let full = readout::PreparedProjectionTuning {
+            scope: WeightScope::Target,
+            kind: WeightKind::Output,
+            weight: bf16,
+            activation: bf16,
+            rows: Some(131_072),
+            columns: None,
+            indexed: false,
+            softcap: 0.0,
+        };
+        let shortlist = readout::PreparedProjectionTuning {
+            columns: Some(64),
+            indexed: true,
+            ..full.clone()
+        };
+        let point = shape(1);
+        let (full_bytes, full_flops) = estimated_point_work(&full.unit_work(&statics), &point);
+        let (short_bytes, short_flops) =
+            estimated_point_work(&shortlist.unit_work(&statics), &point);
+        assert_eq!(full_flops, 2.0 * 131_072.0 * 4096.0);
+        assert_eq!(short_flops, 2.0 * 64.0 * 4096.0);
+        assert!((full_flops / short_flops - 2048.0).abs() < 1e-9);
+        assert!(short_bytes * 1000.0 < full_bytes);
+    }
+
+    #[test]
+    fn attention_cache_scales_with_sequence_count_and_kv_codec() {
+        let dense_codec =
+            magnitude_state::KvCodec::Dense.spec(DType::BF16, 128, 128);
+        let affine_codec =
+            magnitude_state::KvCodec::AffineK8V4.spec(DType::BF16, 128, 128);
+        let dense_bpt = dense_codec.bytes_per_head().unwrap() as u64;
+        let affine_bpt = affine_codec.bytes_per_head().unwrap() as u64;
+        assert_eq!(dense_bpt, 512);
+        assert!(affine_bpt < dense_bpt);
+
+        let dense_work = UnitWork::AttentionCache {
+            kv_heads: 8,
+            group_size: 4,
+            head_dim: 128,
+            kv_bytes_per_head_token: dense_bpt,
+        };
+        let affine_work = UnitWork::AttentionCache {
+            kv_heads: 8,
+            group_size: 4,
+            head_dim: 128,
+            kv_bytes_per_head_token: affine_bpt,
+        };
+        let verify_pt = PointShape {
+            label: "m8_s1_c1024".into(),
+            weight: 1.0,
+            terms: vec![(0, 1.0)],
+            rows: 8,
+            sequences: 1,
+            context: Some(1024),
+            class: None,
+        };
+        let decode_pt = PointShape {
+            label: "m8_s8_c1024".into(),
+            sequences: 8,
+            ..verify_pt.clone()
+        };
+        let (verify_bytes, verify_flops) = estimated_point_work(&dense_work, &verify_pt);
+        let (decode_bytes, decode_flops) = estimated_point_work(&dense_work, &decode_pt);
+        let (affine_decode_bytes, affine_decode_flops) =
+            estimated_point_work(&affine_work, &decode_pt);
+        // 8 independent decode histories read ~8x the KV cache of 1 verify history.
+        assert!(decode_bytes > verify_bytes * 7.5);
+        assert!((decode_flops - verify_flops).abs() / verify_flops < 0.01);
+        assert!(affine_decode_bytes < decode_bytes * 0.6);
+        assert_eq!(affine_decode_flops, decode_flops);
+    }
+
+    #[test]
+    fn recurrent_and_state_space_price_matrix_state_traffic() {
+        let bf16 = Element::bf16();
+        let make_rec = |width: u64| {
+            let shape = recurrent::RecurrentShape {
+                key_heads: 8,
+                value_heads: 16,
+                width,
+                convolution_width: 4,
+                decay_width: 1,
+                scopes: Vec::new(),
+            };
+            let state = recurrent::RecurrentState {
+                recurrent_norm: bf16,
+                activation: bf16,
+                shape,
+                epsilon: 1e-6,
+            };
+            recurrent::RecurrentStepTuning(state)
+        };
+        let empty = BTreeMap::new();
+        let rec_128 = make_rec(128).unit_work(&empty);
+        let rec_256 = make_rec(256).unit_work(&empty);
+        let (bytes_128, flops_128) = estimated_point_work(&rec_128, &shape(1));
+        let (bytes_256, flops_256) = estimated_point_work(&rec_256, &shape(1));
+        assert!(
+            bytes_128 >= (2u64 << 20) as f64,
+            "NV=16, W=128 FP32 state matrix R+W must be >= 2 MiB, got {bytes_128}"
+        );
+        assert!((bytes_256 / bytes_128 - 4.0).abs() < 0.05);
+        assert!((flops_256 / flops_128 - 4.0).abs() < 0.05);
+
+        let make_ssm = |state_dim: u64| {
+            let shape = crate::operators::state_space::StateSpaceShape {
+                hidden: 2048,
+                heads: 16,
+                head_width: 64,
+                state: state_dim,
+                groups: 1,
+                convolution_width: 4,
+                norm_heads: 16,
+            };
+            let inner = state_space::StateSpaceState {
+                activation: bf16,
+                shape,
+                scopes: Vec::new(),
+            };
+            state_space::StateSpaceStepTuning(inner)
+        };
+        let ssm_64 = make_ssm(64).unit_work(&empty);
+        let ssm_128 = make_ssm(128).unit_work(&empty);
+        let (ssm_bytes_64, ssm_flops_64) = estimated_point_work(&ssm_64, &shape(1));
+        let (ssm_bytes_128, ssm_flops_128) = estimated_point_work(&ssm_128, &shape(1));
+        assert!(ssm_bytes_128 > ssm_bytes_64 * 1.9);
+        assert!(ssm_flops_128 > ssm_flops_64 * 1.9);
+    }
+}
+
+/// Shift local `deadline` and any outer `cutoff` by mandatory `census_elapsed`
+/// so mandatory canonical formation never starves optional challenger search.
+fn advance_budgets_by_census(
+    deadline: &mut Duration,
+    cutoff: &mut Option<Instant>,
+    census_elapsed: Duration,
+) {
+    *deadline += census_elapsed;
+    if let Some(cutoff) = cutoff {
+        *cutoff += census_elapsed;
+    }
+}
+
+/// Effective optional-search budget on `started`'s clock: takes the earlier of
+/// the local `deadline` (extended by `census_elapsed`) and any outer `cutoff`
+/// shared across ranks (likewise shifted by `census_elapsed`).
+fn optional_search_budget(
+    started: Instant,
+    deadline: Duration,
+    cutoff: Option<Instant>,
+) -> Duration {
+    match cutoff {
+        Some(cutoff) => deadline.min(cutoff.saturating_duration_since(started)),
+        None => deadline,
+    }
+}
+
+#[cfg(test)]
+mod cutoff_tests {
+    use super::*;
+
+    #[test]
+    fn expired_outer_cutoff_after_census_yields_zero_remaining_optional_budget() {
+        use allocation::Clock;
+        let now = Instant::now();
+        // Started 12s ago: 5s mandatory census + 7s post-census search already elapsed.
+        let started = now - Duration::from_secs(12);
+        let census_elapsed = Duration::from_secs(5);
+        let mut deadline = Duration::from_secs(60);
+        let mut cutoff = Some(started + Duration::from_secs(6));
+        advance_budgets_by_census(&mut deadline, &mut cutoff, census_elapsed);
+        assert_eq!(deadline, Duration::from_secs(65));
+        assert_eq!(cutoff, Some(started + Duration::from_secs(11)));
+        let budget = optional_search_budget(started, deadline, cutoff);
+        let clock = Elapsed(started);
+        assert_eq!(
+            budget.saturating_sub(clock.now()),
+            Duration::ZERO,
+            "expired shifted outer cutoff after post-census search must leave zero optional budget"
+        );
+    }
+
+    #[test]
+    fn census_elapsed_is_excluded_from_cutoff_preserving_optional_budget() {
+        use allocation::Clock;
+        let now = Instant::now();
+        // Started 10s ago and spent the entire 10s in mandatory census, with a 4s outer cutoff.
+        let started = now - Duration::from_secs(10);
+        let census_elapsed = Duration::from_secs(10);
+        let mut deadline = Duration::from_secs(60);
+        let mut cutoff = Some(started + Duration::from_secs(4));
+        advance_budgets_by_census(&mut deadline, &mut cutoff, census_elapsed);
+        let budget = optional_search_budget(started, deadline, cutoff);
+        let clock = Elapsed(started);
+        let remaining = budget.saturating_sub(clock.now());
+        assert!(
+            remaining > Duration::from_secs(3) && remaining <= Duration::from_secs(4),
+            "census_elapsed must be excluded from cutoff so optional search retains ~4s (got {remaining:?})"
+        );
     }
 }
 

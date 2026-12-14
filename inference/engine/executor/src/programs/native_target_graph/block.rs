@@ -1,12 +1,12 @@
 #[cfg(test)]
 use super::classes::BlockClass;
 use super::{
-    classes::{StagedClass, block_routed},
+    classes::{ServedForm, StagedClass, block_routed},
     heap::owned_vectors_heap,
-    weights::{BankPort, BlockWeights, GraphTimeline, GraphWeights, PlannedWeights, WeightPort, activation},
+    weights::{BankPort, BlockWeights, GraphTimeline, PlannedWeights, WeightPart, WeightPort, activation, weight_port},
 };
 use crate::{
-    ModelLoadPlan, StateResourcePlan, TargetBlockProgramSlot,
+    MixerProgramSlot, ModelLoadPlan, StateResourcePlan, TargetBlockProgramSlot,
     native::{AttestedTargetBlock, OutputScales},
     operators::{
         ExitMix, block,
@@ -18,31 +18,32 @@ use crate::{
         paired_block,
         per_layer::graph::{CheckedPerLayerEntries, PerLayerEntries},
         routed::{
+            fused_graph::OperandOut,
             split::{self, OnceStage, PassPorts, RunStage, SplitBuild, SplitForm, SplitLayer, SplitPorts, Stage},
             streamed::{BankGraph, BankGraphEntries, CheckedBankEntries, LayerBank},
         },
         streams::{
-            ResidualCarry, StreamsGeometry, StreamsMixing,
+            ResidualCarry, SinkhornExit, StreamsGeometry, StreamsMixing,
             graph::{CheckedStreamsEntries, MixingEntries, StreamsEntries, collapse, mix_site, widen},
         },
     },
     programs::{
         graph::{
             GraphError,
-            draft::{Certified, GraphDraft},
-            facts::{FactIndex, FactSink, Facts, Numbers, RealIndex, TableIndex, constant, constant_reals},
+            draft::{Certified, ElementBoundDraft, GraphDraft},
+            facts::{FactIndex, FactSink, Numbers, RealIndex, TableIndex, constant, constant_reals},
             tap::{TapEntry, TapPorts, TapPositions, Taps},
         },
-        native_constants::{FamilyConstants, GraphConstant, RecordedConstant},
+        native_constants::{FamilyConstants, GraphConstant},
     },
 };
-use magnitude_family_contracts::{Decoder, ExitNorm, WeightScope};
+use magnitude_family_contracts::{Decoder, ExitNorm, SublayerIndex, WeightKind, WeightRole, WeightScope};
 #[cfg(test)]
-use seismic::NativeGraphStorageBytes;
+use seismic::{NativeGraphMetadata, NativeGraphStorageBytes};
 use seismic::{
-    BackendName, ClassFact, Device, Dim, Element, HostHeap, NativeGraphClassSlice, NativeGraphLayout,
-    NativeGraphMetadata, NativeGraphPlan, NativeGraphResourceTemplate, NativeGraphTraces, NativePort,
-    NativeTimelinePort, Reals, Table, TraceOutput, WorkflowTensor, Argument,
+    Argument, BackendName, Device, Dim, Element, HostHeap, NativeGraphLayout,
+    NativeGraphPlan, NativePort, NativeTimelinePort, OperandCarry, OperandForms, Table,
+    WorkflowTensor,
 };
 use std::sync::Arc;
 
@@ -58,10 +59,180 @@ fn slot_lists(
     match slot.mixer() {
         crate::MixerProgramSlot::Attention(binding) => {
             crate::operators::attention::graph::lists_history_tiles(binding)
-                && state.lists_history_tiles(backend, binding.shape.widths.width)
+                && state.lists_history_tiles(
+                    backend,
+                    binding.shape.widths.width,
+                    binding.selection.is_some(),
+                )
         }
         _ => false,
     }
+}
+
+/// The rows of the one class an operand carry exists in: a decode step's,
+/// whose block graphs run whole (`BlockGraphInputs::split`). The carry's
+/// forms are its reader's at these rows, one choice there.
+pub(super) const CARRIED_ROWS: u64 = 1;
+
+/// One block boundary's operand carry at the decode class
+/// (`seismic::OperandCarry`), as the graphs on both of its sides declare it
+/// (`block_carries`): its reader's input norm's resident element, and the
+/// epsilon the reader normalizes under, as its projection reads it (an
+/// `f32`, held by its bits). Block L's fused routed output forms block
+/// L+1's operand into the carry's ports, and block L+1's projection reads
+/// it there in place of its formation launch.
+///
+/// The forms the operand is carried in (`seismic::OperandForms`) are the
+/// reader's kernel's at the carried rows, a tuning outcome. `R` is what a
+/// side holds of them, one of three by what is known where it stands:
+/// - the reader's mixer binding (`MixerProgramSlot`), in a family's
+///   outline: a load prepares one set of kernels per binding
+///   (`AttestedTarget`), so sides naming one reader are carried in one
+///   form, whichever it is, and blocks share a sealed graph only over
+///   equal readers (`BlockGraphShape`);
+/// - nothing (`()`), in a graph built to be sized: a carry's ports and
+///   everything a graph reserves for it are the same in every form;
+/// - the forms themselves, in a graph of kernels, whose seal writes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CarrySide<R = ()> {
+    reader: R,
+    norm: Element,
+    epsilon: u32,
+}
+
+impl<R> CarrySide<R> {
+    pub(super) fn new(reader: R, norm: Element, epsilon: f32) -> Self {
+        Self { reader, norm, epsilon: epsilon.to_bits() }
+    }
+
+    fn epsilon(&self) -> f32 {
+        f32::from_bits(self.epsilon)
+    }
+
+    /// The side holding `reader` of its reader's forms.
+    fn reading<S>(self, reader: S) -> CarrySide<S> {
+        CarrySide { reader, norm: self.norm, epsilon: self.epsilon }
+    }
+}
+
+/// The operand carries of a block's decode graphs (`block_carries`): the
+/// one it reads, formed by the block before (none into block 0), and the
+/// one it writes, which the block after reads (none out of the last block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BlockCarries<R = ()> {
+    pub(super) carry_in: Option<CarrySide<R>>,
+    pub(super) carry_out: Option<CarrySide<R>>,
+}
+
+impl<R> Default for BlockCarries<R> {
+    fn default() -> Self {
+        Self { carry_in: None, carry_out: None }
+    }
+}
+
+impl<R> BlockCarries<R> {
+    /// The carries as a graph built to be sized declares them: in no form.
+    fn sized(self) -> BlockCarries {
+        BlockCarries {
+            carry_in: self.carry_in.map(|side| side.reading(())),
+            carry_out: self.carry_out.map(|side| side.reading(())),
+        }
+    }
+}
+
+impl BlockCarries {
+    /// The carries in the forms `forms` gives of each one's reader, the
+    /// block that many after this one: 0 its own, which reads the carry in;
+    /// 1 the next, which reads the carry out (as `carried_norm` names
+    /// their norms).
+    fn formed<F, E>(self, mut forms: impl FnMut(u32) -> Result<F, E>) -> Result<BlockCarries<F>, E> {
+        let mut formed = |side: Option<CarrySide>, reader: u32| {
+            side.map(|side| Ok::<_, E>(side.reading(forms(reader)?))).transpose()
+        };
+        Ok(BlockCarries { carry_in: formed(self.carry_in, 0)?, carry_out: formed(self.carry_out, 1)? })
+    }
+}
+
+/// The input norm a carry's operand is formed under, as a block graph
+/// names it relative to its block (`relative_scope`): the reading block's
+/// own (block 0), or the next block's (block 1) in the graph that forms it.
+/// Through `block_scope`, the two sides of one boundary name one weight.
+pub(super) fn carried_norm(block: u32) -> WeightPort {
+    WeightPort {
+        role: WeightRole {
+            scope: WeightScope::TargetSublayer(SublayerIndex { block, sublayer: 0 }),
+            kind: WeightKind::InputNorm,
+        },
+        part: WeightPart::Values,
+    }
+}
+
+/// An operand carry a block graph declares: its ports, which each run
+/// binds, the forms `F` its graph names it in (`GraphDraft::Forms`), and
+/// the norm weight port its operand is formed under.
+#[derive(Clone)]
+pub(crate) struct CarryPorts<F = OperandForms> {
+    pub carry: OperandCarry,
+    pub forms: F,
+    pub norm: WeightPort,
+}
+
+/// Certify the boundary between block `index`'s decode graph `from` and
+/// block `index + 1`'s decode graph `to`, which a step runs one after the
+/// other in either form each block has there (tapped or untapped, whole or
+/// resident): `from` carries out exactly where `to` carries in, at one
+/// activation, and the norms the two name relative to their blocks are,
+/// through `block_scope`, one weight: block `index + 1`'s input norm.
+///
+/// # Panics
+///
+/// Where `from` writes the operand in other forms than `to` reads it in.
+/// Each sealed its side in the forms of the kernels of its carry's reader
+/// (`BlockCarries::formed`), and blocks hold one sealed graph only over
+/// equal readers (`BlockGraphShape`), whose kernels are one preparation's:
+/// two forms at one boundary mean kernels of one binding that differ.
+pub(super) fn certify_carry<P, Q>(
+    index: usize,
+    from: &PreparedTargetBlockGraph<P>,
+    to: &PreparedTargetBlockGraph<Q>,
+) -> Result<(), String> {
+    let next = index + 1;
+    let (out, into) = match (&from.operand, &to.operand_in) {
+        (None, None) => return Ok(()),
+        (Some(out), Some(into)) => (out, into),
+        (out, into) => {
+            return Err(format!(
+                "block {index}'s decode graph carries out {} operand, block {next}'s carries in {}",
+                if out.is_some() { "an" } else { "no" },
+                if into.is_some() { "one" } else { "none" },
+            ));
+        }
+    };
+    let named = |ports: &CarryPorts, block: usize| {
+        let role = ports.norm.role;
+        super::prepared::block_scope(role.scope, block).map(|scope| WeightPort { role: WeightRole { scope, ..role }, part: ports.norm.part })
+    };
+    let (formed, read) = (named(out, index)?, named(into, next)?);
+    let own = WeightPort {
+        role: WeightRole { scope: super::prepared::block_scopes(next)?[0], kind: WeightKind::InputNorm },
+        part: WeightPart::Values,
+    };
+    if formed != read || read != own {
+        return Err(format!(
+            "block {index} forms its carried operand under {formed:?}, block {next} reads it under {read:?}, not its input norm"
+        ));
+    }
+    if out.carry.activation != into.carry.activation {
+        return Err(format!(
+            "block {index} carries an operand at {:?}, block {next} reads one at {:?}",
+            out.carry.activation, into.carry.activation
+        ));
+    }
+    assert_eq!(
+        out.forms, into.forms,
+        "block {index} carries its operand out in other forms than block {next}'s kernels read it in"
+    );
+    Ok(())
 }
 
 /// A prepared block graph and the ports of its stage (`StagePorts`): a
@@ -98,9 +269,9 @@ pub(crate) struct PreparedTargetBlockGraph<P = Option<SplitPorts>> {
     pub per_layer: Option<NativePort>,
     /// What each step binds of a block with an n-gram input.
     pub ngram: Option<NGramStepPorts>,
-    /// The step sequence a run writes of a graph that sets its step word
-    /// (`StreamedLayer::step`).
-    pub sequence: Option<NativePort>,
+    /// What a run binds of a graph that sets its step word: its sequence and,
+    /// of a decode graph, its token rows (`StreamedLayer::step`).
+    pub step_inputs: Option<crate::operators::routed::streamed::StepInputs>,
     /// The ports of a split block's stage of the values it crosses, which
     /// each run binds to its chain region's rows of the crossing buffers
     /// and a pass to its rows of them, and of the merged values a back
@@ -110,6 +281,15 @@ pub(crate) struct PreparedTargetBlockGraph<P = Option<SplitPorts>> {
     /// row, which carries no pre), or a front's carry after its mixer,
     /// which its back reads as its `hidden`; a pass's merged rows.
     pub output: ResidualCarry<WorkflowTensor>,
+    /// The next block's operand its output forms (`BlockCarries::carry_out`).
+    pub operand: Option<CarryPorts>,
+    /// The operand its mixer's projection reads, formed by the block before
+    /// (`BlockCarries::carry_in`).
+    pub operand_in: Option<CarryPorts>,
+    /// Unified CUDA 3-tier streamed decode ports and top-level `WAIT_VALUE_32`
+    /// / `WRITE_VALUE_32(completed_gen)` timeline nodes (present on `RunStage::Whole`
+    /// decode graphs of partial CUDA `Placer::Tier` banks).
+    pub unified_decode: Option<crate::operators::routed::streamed::UnifiedDecodePorts>,
 }
 
 /// A sealed block graph, by the ports its stage formed: a run's stage's or
@@ -154,13 +334,18 @@ pub(super) struct BlockGraphs {
 
 impl SealedBlockGraph {
     /// The block graph `inputs` names, built from its split at the model's
-    /// own numbers over the load's weights into `layout`.
+    /// own numbers over the load's weights into `layout`, its operand
+    /// carries in the forms `forms` gives of each one's reader's kernels
+    /// (`BlockCarries::formed`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare<'a>(
         device: &Device,
         handle: &'a AttestedTargetBlock,
         tap: Option<(u64, TapEntry<'a, seismic::NativeGraph>)>,
         slot: TargetBlockProgramSlot,
         inputs: BlockGraphInputs<'_>,
+        forms: impl FnMut(u32) -> Result<OperandForms, String>,
+        submission: crate::programs::graph::SubmissionMode,
         layout: &NativeGraphLayout,
         family: &FamilyConstants,
     ) -> Result<Self, String> {
@@ -172,10 +357,18 @@ impl SealedBlockGraph {
         let mut constants = Vec::new();
         let mut banks = Vec::new();
         let mut parks = Vec::new();
-        let bank = layer_bank(stage, handle.bank.as_ref().map(BankGraphEntries::from), &mut banks, &mut parks);
-        let (shape, numbers) =
-            inputs.split(slot, &bank, tap.as_ref().map(|(width, tap)| (*width, tap.positions))).map_err(text)?;
-        let (shape, numbers) = (constant_reals(shape).tables(Table::from), constant(numbers));
+        let mut unified_decode = None;
+        let use_unified = inputs.bank_unified_decode(device.backend());
+        let bank = layer_bank(
+            stage,
+            handle.bank.as_ref().map(|bank| BankGraphEntries::for_backend(bank, device.backend())),
+            &mut banks,
+            &mut parks,
+            use_unified.then_some(&mut unified_decode),
+        );
+        let (shape, numbers) = inputs
+            .constant_split(slot, &bank, tap.as_ref().map(|(width, tap)| (*width, tap.positions)), forms)
+            .map_err(text)?;
         let hidden = numbers
             .input
             .clone()
@@ -193,7 +386,7 @@ impl SealedBlockGraph {
         let parts = block_graph(
             &mut graph,
             entries,
-            hidden.as_ref().map(|carry| carry.as_ref().map(NativePort::tensor)),
+            hidden.as_ref().map(ResidualCarry::as_ref),
             &shape,
             &numbers,
             &planned,
@@ -201,9 +394,11 @@ impl SealedBlockGraph {
             &mut constants,
         )
         .map_err(text)?;
-        // A graph sealed once stores what it computes; a run's exports its
-        // carry.
-        if let Stage::Run(_) = stage {
+        if let Some(unified) = &mut unified_decode {
+            unified.completed_gen = Some(graph.timeline(seismic::timeline::Signal));
+        }
+        // A graph sealed once stores what it computes; other runs export their carry.
+        if matches!(stage, Stage::Run(_)) {
             graph.export(&parts.output.rows).map_err(|error| error.to_string())?;
             if let Some(pre) = &parts.output.pre {
                 graph.export(pre).map_err(|error| error.to_string())?;
@@ -212,7 +407,15 @@ impl SealedBlockGraph {
         if let Some(residual) = &parts.residual {
             graph.export(residual).map_err(|error| error.to_string())?;
         }
-        let plan = graph.seal().map_err(|error| error.to_string())?;
+        let mode = match stage {
+            Stage::Run(_) => submission,
+            Stage::Once(_) if inputs.load.direct_prefill_once() => {
+                crate::programs::graph::SubmissionMode::Direct
+            }
+            Stage::Once(_) => crate::programs::graph::SubmissionMode::Graphed,
+        };
+        let plan = crate::programs::graph::seal_plan_with_mode(graph, mode)
+            .map_err(|error| error.to_string())?;
         // The graph's constants are the family's values, and its vectors
         // hold exactly their elements: what it owns then follows from its
         // topology (`owned_vectors_heap`).
@@ -240,10 +443,13 @@ impl SealedBlockGraph {
                     taps: parts.taps,
                     per_layer: parts.per_layer,
                     ngram: parts.ngram,
-                    sequence: parts.sequence,
+                    step_inputs: parts.step_inputs,
                     ports: $ports,
                     residual: parts.residual,
                     output: parts.output,
+                    operand: parts.operand,
+                    operand_in: parts.operand_in,
+                    unified_decode,
                 })
             };
         }
@@ -289,11 +495,22 @@ pub(super) struct BlockGraphInputs<'a> {
     /// output: the exit block's, for a head conditioned on it
     /// (`FamilyOutline::exports_residual`).
     pub(super) residual: bool,
+    /// The block's operand carries (`FamilyOutline::carries`), which its
+    /// graphs of a one-row class declare.
+    pub(super) carries: BlockCarries<MixerProgramSlot>,
+    /// How the block is served (`FamilyOutline::served`): its streamed
+    /// layer's decode splits hits from misses (`RunStage::DecodeHits`) only
+    /// where its form does, so its graphs bind the masked-write down
+    /// projection exactly there.
+    pub(super) served: ServedForm,
 }
 
 impl<'a> BlockGraphInputs<'a> {
     /// The inputs of block `block_index`'s graph of `staged`, at unit output
     /// scales: scalar arguments leave its checked shapes and storage alone.
+    /// The block carries `carries` (`FamilyOutline::carries`) and is served
+    /// as `served` (`FamilyOutline::served`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn of_class(
         load: &'a ModelLoadPlan,
         geometry: &'a Decoder,
@@ -301,6 +518,8 @@ impl<'a> BlockGraphInputs<'a> {
         block_index: usize,
         ((rows, segments, slots, listed, scored), stage): StagedClass,
         capacity: u64,
+        carries: BlockCarries<MixerProgramSlot>,
+        served: ServedForm,
     ) -> Self {
         Self {
             load,
@@ -316,6 +535,8 @@ impl<'a> BlockGraphInputs<'a> {
             stage,
             capacity,
             residual: false,
+            carries,
+            served,
         }
     }
 }
@@ -323,10 +544,11 @@ impl<'a> BlockGraphInputs<'a> {
 /// What a block graph's builder branches on apart from its kernel entries
 /// (`BlockGraphInputs::split`): its stage, whether it exports its residual,
 /// its draft taps' positions and element, its routed layer's crossing, the
-/// decoder exit it ends with (the last block of residual streams), and its
-/// sublayers'. No model number.
+/// decoder exit it ends with (the last block of residual streams), its
+/// sublayers' and its operand carries, in the forms `F` its graph names
+/// them in (`GraphDraft::Forms`). No model number.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct BlockShape<R = Argument<f64>, T = Table> {
+pub(super) struct BlockShape<R = Argument<f64>, T = Table, F = ()> {
     stage: Stage,
     /// Block 0, which widens the embedded rows into residual streams.
     first: bool,
@@ -336,11 +558,16 @@ pub(super) struct BlockShape<R = Argument<f64>, T = Table> {
     split: Option<SplitForm>,
     exit: Option<ExitTopology<R>>,
     sublayers: SublayersTopology<R, T>,
+    /// The operand carries it declares: the block's
+    /// (`BlockGraphInputs::carries`) in a whole run of one row, the decode
+    /// step's, where the consumer's projection pairs (`M == 1`); none in
+    /// every other graph.
+    carries: BlockCarries<F>,
 }
 
-impl<R, T> BlockShape<R, T> {
+impl<R, T, F> BlockShape<R, T, F> {
     /// It with its tables `f` of its own (`SublayersTopology::tables`).
-    fn tables<U>(self, f: impl FnMut(T) -> U) -> BlockShape<R, U> {
+    fn tables<U>(self, f: impl FnMut(T) -> U) -> BlockShape<R, U, F> {
         BlockShape {
             stage: self.stage,
             first: self.first,
@@ -350,13 +577,32 @@ impl<R, T> BlockShape<R, T> {
             split: self.split,
             exit: self.exit,
             sublayers: self.sublayers.tables(f),
+            carries: self.carries,
         }
     }
 }
 
-impl<R, T> Numbers<R> for BlockShape<R, T> {
-    type Of<E> = BlockShape<E, T>;
-    fn map<E>(self, f: &mut impl FnMut(R) -> E) -> BlockShape<E, T> {
+impl<R, T> BlockShape<R, T> {
+    /// It as a graph of kernels declares it: its carries in the forms
+    /// `forms` gives (`BlockCarries::formed`).
+    fn formed<F, E>(self, forms: impl FnMut(u32) -> Result<F, E>) -> Result<BlockShape<R, T, F>, E> {
+        Ok(BlockShape {
+            stage: self.stage,
+            first: self.first,
+            residual: self.residual,
+            tap: self.tap,
+            activation: self.activation,
+            split: self.split,
+            exit: self.exit,
+            sublayers: self.sublayers,
+            carries: self.carries.formed(forms)?,
+        })
+    }
+}
+
+impl<R, T, F> Numbers<R> for BlockShape<R, T, F> {
+    type Of<E> = BlockShape<E, T, F>;
+    fn map<E>(self, f: &mut impl FnMut(R) -> E) -> BlockShape<E, T, F> {
         BlockShape {
             stage: self.stage,
             first: self.first,
@@ -366,20 +612,22 @@ impl<R, T> Numbers<R> for BlockShape<R, T> {
             split: self.split,
             exit: self.exit.map(|exit| match exit {
                 ExitTopology::LowRank { epsilon } => ExitTopology::LowRank { epsilon: f(epsilon) },
-                ExitTopology::Collapse => ExitTopology::Collapse,
+                ExitTopology::Collapse(exit) => ExitTopology::Collapse(exit),
             }),
             sublayers: self.sublayers.map(f),
+            carries: self.carries,
         }
     }
 }
 
 /// The decoder's exit at the end of the last block of residual streams: a
 /// low-rank exit site at its norm's epsilon, whose partials the readout
-/// sums, or the collapse of Sinkhorn streams by the last site's pre.
+/// sums, or the collapse of Sinkhorn streams by the last site's pre or into
+/// their mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ExitTopology<R> {
     LowRank { epsilon: R },
-    Collapse,
+    Collapse(SinkhornExit),
 }
 
 /// Every number a block graph is sized by: the rows a pass groups, its
@@ -442,6 +690,8 @@ impl<'a> BlockGraphInputs<'a> {
             stage,
             capacity,
             residual,
+            carries,
+            served: _,
         } = *self;
         let block = geometry.blocks.get(block_index).ok_or("target block geometry is absent")?;
         let paired = paired_block(block).map_err(|error| error.to_string())?;
@@ -460,9 +710,6 @@ impl<'a> BlockGraphInputs<'a> {
             output_scales,
         }
         .split(bank, slot.per_layer(), slot.ngram())?;
-        if numbers.streams.is_some() && tap.is_some() {
-            return Err("a draft taps residual streams".into());
-        }
         let last = block_index + 1 == geometry.blocks.len();
         let exit = match (&numbers.streams, &geometry.exit.norm) {
             (None, _) => None,
@@ -471,7 +718,9 @@ impl<'a> BlockGraphInputs<'a> {
                     (ExitMix::Own(site), StreamsMixing::LowRank { .. }) => {
                         ExitTopology::LowRank { epsilon: site.norm.epsilon }
                     }
-                    (ExitMix::Previous(_), StreamsMixing::Sinkhorn(_)) => ExitTopology::Collapse,
+                    (mix, StreamsMixing::Sinkhorn { .. }) => ExitTopology::Collapse(
+                        SinkhornExit::of(mix).ok_or("the decoder's exit disagrees with its streams' mixing")?,
+                    ),
                     _ => return Err("the decoder's exit disagrees with its streams' mixing".into()),
                 })
             }
@@ -479,6 +728,13 @@ impl<'a> BlockGraphInputs<'a> {
             (Some(_), _) => return Err("residual streams without their exit".into()),
         };
         let split = block_routed(geometry, block_index)?.map(|routed| split::split(routed, geometry));
+        // Both sides of a boundary run each decode step at one row, whole,
+        // in either form of a streamed block (`RunStage::Resident`).
+        let carries = match stage {
+            Stage::Run(RunStage::Whole | RunStage::Resident) if rows == CARRIED_ROWS => carries.sized(),
+            _ => BlockCarries::default(),
+        };
+        let input = stage_input(geometry, block_index, stage)?;
         Ok((
             BlockShape {
                 stage,
@@ -489,15 +745,62 @@ impl<'a> BlockGraphInputs<'a> {
                 split: split.as_ref().map(|(form, _)| *form),
                 exit,
                 sublayers,
+                carries,
             },
             BlockNumbers {
                 capacity,
                 tap: tap.map(|(width, _)| width),
-                input: stage_input(geometry, block_index, stage)?,
+                input,
                 split: split.map(|(_, layer)| layer),
                 sublayers: numbers,
             },
         ))
+    }
+
+    /// Whether this block's streamed bank layer seals the unified CUDA 3-tier
+    /// decode graph (`RunStage::Whole` on decode rows of a partial `Placer::Tier`
+    /// bank with `routed_stage_host` + top-level `WAIT_VALUE_32` / `WRITE_VALUE_32`).
+    fn bank_unified_decode(&self, backend: BackendName) -> bool {
+        if self.stage != Stage::Run(RunStage::Whole)
+            || !crate::operators::routed::fused_graph::decodes(self.rows)
+        {
+            return false;
+        }
+        self.load
+            .expert_bank()
+            .is_some_and(|bank| bank.decode_dma(backend))
+    }
+    /// The block graph's split (`split`) as a graph is built from it at the
+    /// model's own numbers: its reals and tables constant, its carries in
+    /// the forms `forms` gives (`BlockCarries::formed`), its numbers
+    /// constant. Each whole conversion of the split stays in this frame.
+    fn constant_split<G: GraphDraft>(
+        &self,
+        slot: TargetBlockProgramSlot,
+        bank: &LayerBank<'_, '_, G>,
+        tap: Option<(u64, TapPositions)>,
+        forms: impl FnMut(u32) -> Result<G::Forms, String>,
+    ) -> Result<(BlockShape<Argument<f64>, Table, G::Forms>, BlockNumbers), GraphError> {
+        let (shape, numbers) = self.split(slot, bank, tap)?;
+        Ok((constant_reals(shape).tables(Table::from).formed(forms)?, constant(numbers)))
+    }
+
+    /// The block graph's split (`split`) as its topology key holds it: its
+    /// numbers as facts of `facts`, each class dimension one fact, the
+    /// block's, which its classes vary, wherever an operator reads it
+    /// (`SublayersNumbers::share_classes`); its reals and tables indexed.
+    /// Each whole conversion of the split stays in this frame.
+    fn indexed_split<G: GraphDraft>(
+        &self,
+        slot: TargetBlockProgramSlot,
+        bank: &LayerBank<'_, '_, G>,
+        tap: Option<(u64, TapPositions)>,
+        facts: &mut FactSink,
+    ) -> Result<(BlockShape<RealIndex, TableIndex>, BlockNumbers<FactIndex>), GraphError> {
+        let (shape, numbers) = self.split(slot, bank, tap)?;
+        let mut numbers = facts.index(numbers);
+        numbers.sublayers = numbers.sublayers.share_classes();
+        Ok((facts.index_reals(shape).tables(|bytes| facts.table(bytes)), numbers))
     }
 }
 
@@ -512,11 +815,12 @@ fn layer_bank<'p, 'a, G: GraphDraft + 'a>(
     entries: Option<BankGraphEntries<'a, G>>,
     ports: &'p mut Vec<(BankPort, NativePort)>,
     parks: &'p mut Vec<(GraphTimeline, NativeTimelinePort<seismic::timeline::Parks>)>,
+    unified: Option<&'p mut Option<crate::operators::routed::streamed::UnifiedDecodePorts>>,
 ) -> LayerBank<'p, 'a, G> {
     match (stage, entries) {
         (Stage::Run(RunStage::Resident), Some(_)) => LayerBank::Home,
         (Stage::Run(RunStage::Resident), None) => panic!("a resident form of a block whose experts are held whole"),
-        (_, Some(entries)) => LayerBank::Streamed(BankGraph { entries, ports, parks }),
+        (_, Some(entries)) => LayerBank::Streamed(BankGraph { entries, ports, parks, unified }),
         (_, None) => LayerBank::Held,
     }
 }
@@ -525,14 +829,15 @@ fn layer_bank<'p, 'a, G: GraphDraft + 'a>(
 /// (`ResidualCarry`): the embedded rows into block 0, and the streams
 /// (`S * H`) into every later block of a decoder with residual streams and
 /// into every back, which reads the carry its front's mixer left; with the
-/// `[rows, S]` pre of Sinkhorn streams (none into block 0, whose first site
-/// reads the one-hot pre). The pass reads only crossed rows.
+/// `[rows, S]` pre of Sinkhorn streams mixing by the previous site's (none
+/// into block 0, whose first site reads the one-hot pre). The pass reads
+/// only crossed rows.
 pub(super) fn stage_input(geometry: &Decoder, block_index: usize, stage: Stage) -> Result<Option<ResidualCarry<u64>>, String> {
     let streams = StreamsGeometry::of(geometry).map_err(|error| error.to_string())?;
     let carry = |reads_streams: bool| match streams {
         Some(streams) if reads_streams => ResidualCarry {
             rows: streams.width(),
-            pre: streams.sinkhorn().map(|_| streams.streams),
+            pre: streams.carried_pre(),
         },
         _ => ResidualCarry::rows(geometry.hidden),
     };
@@ -543,7 +848,7 @@ pub(super) fn stage_input(geometry: &Decoder, block_index: usize, stage: Stage) 
     })
 }
 
-struct BlockGraphParts {
+struct BlockGraphParts<F> {
     residual: Option<WorkflowTensor>,
     output: ResidualCarry<WorkflowTensor>,
     state: BlockState,
@@ -552,16 +857,19 @@ struct BlockGraphParts {
     per_layer: Option<NativePort>,
     /// What each step binds of a block with an n-gram input.
     ngram: Option<NGramStepPorts>,
-    /// The step sequence a run of a graph that sets its step word writes.
-    sequence: Option<NativePort>,
+    /// What a run of a graph that sets its step word binds (`StepInputs`).
+    step_inputs: Option<crate::operators::routed::streamed::StepInputs>,
     ports: StagePorts,
     /// The span marks at the ends of a whole block whose routed layer
     /// streams, which a sampled decode step's run times its block between
     /// (`BankRun::block_sampled`).
     span: Option<(usize, usize)>,
+    /// The operand carries it declares (`BlockShape::carries`).
+    operand: Option<CarryPorts<F>>,
+    operand_in: Option<CarryPorts<F>>,
 }
 
-impl BlockGraphParts {
+impl<F> BlockGraphParts<F> {
     /// The state ports the graph holds.
     fn state_ports(&self) -> [usize; 2] {
         [
@@ -583,19 +891,20 @@ struct BlockEntries<'p, 'a, G: GraphDraft + 'a> {
 
 /// One decoder block's graph fragment, built from its split alone (`shape`
 /// at `numbers`, over `planned`): its draft tap when tapped, then its mixer
-/// then its feed-forward over `hidden`. The production graph and the
-/// recorded metadata route both build blocks through this one function.
+/// then its feed-forward over the carry bound to the ports `hidden`. The
+/// production graph and the recorded metadata route both build blocks
+/// through this one function.
 #[allow(clippy::too_many_arguments)]
 fn block_graph<'a, G: GraphDraft + 'a>(
     graph: &mut G,
     entries: BlockEntries<'_, 'a, G>,
-    hidden: Option<ResidualCarry<&WorkflowTensor>>,
-    shape: &BlockShape,
+    hidden: Option<ResidualCarry<&NativePort>>,
+    shape: &BlockShape<Argument<f64>, Table, G::Forms>,
     numbers: &BlockNumbers,
     planned: &(impl PlannedWeights + ?Sized),
     weights: &mut Vec<(WeightPort, NativePort)>,
     constants: &mut Vec<GraphConstant>,
-) -> Result<BlockGraphParts, GraphError> {
+) -> Result<BlockGraphParts<G::Forms>, GraphError> {
     let BlockEntries { tap: tap_entry, mixer: mixer_entries, feed_forward, per_layer, ngram, streams: streams_entries } =
         entries;
     // A target block's graph names its own block as block 0, the others
@@ -628,9 +937,11 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 taps: None,
                 per_layer: None,
                 ngram: None,
-                sequence: None,
+                step_inputs: None,
                 ports,
                 span: None,
+                operand: None,
+                operand_in: None,
             });
         }
         Stage::Run(stage) => stage,
@@ -638,7 +949,8 @@ fn block_graph<'a, G: GraphDraft + 'a>(
     // A whole block whose routed layer streams, in either form, is marked
     // at its ends: a mark at a graph's edge adds no node and divides
     // nothing, and is stamped only on a sampled run (`seismic::NativeSpans`).
-    let begun = (stage.place() == RunStage::Whole && feed_forward.bank.banked()).then(|| graph.span_mark());
+    let begun = (matches!(stage, RunStage::Whole | RunStage::Resident) && feed_forward.bank.banked())
+        .then(|| graph.span_mark());
     // A front writes the taps before the feed-forward, a back the output's.
     let [entry, middle, output] = stage.taps();
     let mut taps = tap_entry
@@ -660,14 +972,44 @@ fn block_graph<'a, G: GraphDraft + 'a>(
     // its merge set's pass, as this graph's ports.
     let split_layer = shape.split.as_ref().zip(numbers.split.as_ref());
     let mut split = SplitPorts::of(graph, stage, split_layer, rows, &numbers.capacity)?;
-    let hidden = hidden.ok_or("a block graph of no input rows")?;
-    let hidden = ResidualCarry { rows: hidden.rows.clone(), pre: hidden.pre.cloned() };
-    // A back reads the carry its front's mixer left.
+    let hidden_ports = hidden;
+    let hidden = hidden_ports.as_ref().map(|ports| ResidualCarry {
+        rows: ports.rows.tensor().clone(),
+        pre: ports.pre.map(|pre| pre.tensor().clone()),
+    });
+    let carries = shape.carries;
+    // A carry's operand is of the block's input or output rows alone: none
+    // of residual streams, nor of an output a later sublayer or the exit
+    // changes after the feed-forward.
+    if carries.carry_out.is_some()
+        && (streams.is_some()
+            || shape.exit.is_some()
+            || shape.sublayers.per_layer.is_some()
+            || shape.sublayers.ngram.is_some())
+    {
+        return Err("a block carries its output's operand past a later sublayer".into());
+    }
+    if carries.carry_in.is_some() && streams.is_some() {
+        return Err("a block reads a carried operand of residual streams".into());
+    }
+    let mut operand_in = None;
+    // Under low-rank gated hyper-connections (e.g. Qwen4), a sublayer's draft
+    // tap captures the `[M, H]` mixed input produced by that sublayer's mix site
+    // (`hc_attn.mix` / `hc_ffn.mix`), not the unweighted mean of the raw streams.
+    // Sinkhorn hyper-connections tap the unweighted stream mean (`tap_streams`).
+    let low_rank_streams = streams.is_some_and(|s| s.low_rank().is_some());
+    // A back reads the carry its front's mixer left, if needed.
     let (mixed, mut state_ports) = match stage {
         RunStage::Combine => (hidden, BlockState::default()),
         RunStage::Whole | RunStage::Resident | RunStage::Front => {
-            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry) {
-                taps.ports.entry = Some(taps.tap(graph, &hidden.rows)?);
+            let hidden_ports = hidden_ports.ok_or("a block graph of no input rows")?;
+            let hidden = hidden.expect("hidden ports imply hidden carry");
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry && !low_rank_streams) {
+                taps.ports.entry = Some(if streams.is_some() && !shape.first {
+                    taps.tap_streams(graph, &hidden.rows, constants)?
+                } else {
+                    taps.tap(graph, &hidden.rows)?
+                });
             }
             // Block 0 widens the embedded rows into the streams.
             let hidden = match (streams, streams_entries) {
@@ -676,18 +1018,59 @@ fn block_graph<'a, G: GraphDraft + 'a>(
                 }
                 _ => hidden,
             };
-            let (mixed, state_ports) =
-                sublayers.mixer(graph, mixer_entries, streams_entries, &hidden, weights, constants)?;
-            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle) {
+            let block::MixerOutput {
+                carry: mixed,
+                state: state_ports,
+                mixed_input: mixer_input,
+            } = sublayers.mixer(graph, mixer_entries, streams_entries, &hidden, weights, constants)?;
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.entry && low_rank_streams) {
+                let input = mixer_input
+                    .as_ref()
+                    .ok_or("low-rank streams mixer produced no mixed tap input")?;
+                taps.ports.entry = Some(taps.tap(graph, input)?);
+            }
+            // The mixer's projection reads the operand the block before
+            // formed under this block's input norm, the port it bound.
+            if let Some(side) = carries.carry_in {
+                let norm = carried_norm(0);
+                let port = weights
+                    .iter()
+                    .find_map(|(weight, port)| (*weight == norm).then_some(port))
+                    .ok_or("a carried operand's reader binds no input norm")?
+                    .clone();
+                let carry = graph.operand_carry(CARRIED_ROWS, &numbers.sublayers.hidden, shape.activation)?;
+                graph.carry_in(hidden_ports.rows, &carry, side.reader, &port, side.epsilon())?;
+                operand_in = Some(CarryPorts { carry, forms: side.reader, norm });
+            }
+            if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle && !low_rank_streams) {
                 if shape.sublayers.feed_forward.is_none() {
                     return Err("a draft taps the feed-forward of a lone mixer block".into());
                 }
-                taps.ports.middle = Some(taps.tap(graph, &mixed.rows)?);
+                taps.ports.middle = Some(if streams.is_some() {
+                    taps.tap_streams(graph, &mixed.rows, constants)?
+                } else {
+                    taps.tap(graph, &mixed.rows)?
+                });
             }
-            (mixed, state_ports)
+            (Some(mixed), state_ports)
         }
     };
-    let (output, sequence) = sublayers.feed_forward(
+    // The output forms the next block's operand under that block's input
+    // norm, which this graph binds (`carried_norm`).
+    let operand = carries
+        .carry_out
+        .map(|side| {
+            let norm = carried_norm(1);
+            let port = weight_port(graph, planned, norm.role, norm.part, weights)?;
+            let carry = graph.operand_carry(CARRIED_ROWS, &numbers.sublayers.hidden, shape.activation)?;
+            Ok::<_, GraphError>((side, CarryPorts { carry, forms: side.reader, norm }, port))
+        })
+        .transpose()?;
+    let block::FeedForwardOutput {
+        carry: output,
+        step_inputs,
+        mixed_input: ffn_input,
+    } = sublayers.feed_forward(
         graph,
         feed_forward,
         streams_entries,
@@ -695,10 +1078,26 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         weights,
         constants,
         split.as_mut().map(SplitBuild::split),
+        operand.as_ref().map(|(side, ports, norm)| OperandOut {
+            carry: &ports.carry,
+            forms: side.reader,
+            norm: norm.tensor(),
+            epsilon: side.epsilon(),
+        }),
     )?;
+    if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.middle && low_rank_streams) {
+        if shape.sublayers.feed_forward.is_none() {
+            return Err("a draft taps the feed-forward of a lone mixer block".into());
+        }
+        let input = ffn_input
+            .as_ref()
+            .ok_or("low-rank streams feed-forward produced no mixed tap input")?;
+        taps.ports.middle = Some(taps.tap(graph, input)?);
+    }
+    let operand = operand.map(|(_, ports, _)| ports);
     let ports = StagePorts::Run(split.map(SplitBuild::into_ports));
-    // A front ends with its request: its output is the residual it mixed.
-    if stage == RunStage::Front {
+    // A front ends before post-FFN sublayers: its output is the residual carry it mixed.
+    if matches!(stage, RunStage::Front) {
         return Ok(BlockGraphParts {
             residual: None,
             output,
@@ -706,9 +1105,11 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             taps: taps.map(|taps| taps.ports),
             per_layer: None,
             ngram: None,
-            sequence,
+            step_inputs,
             ports,
             span: None,
+            operand,
+            operand_in,
         });
     }
     let ResidualCarry { rows: output, pre } = output;
@@ -719,7 +1120,8 @@ fn block_graph<'a, G: GraphDraft + 'a>(
     let residual = shape.residual.then(|| output.clone());
     // The decoder's last block ends with its exit: a low-rank exit site,
     // whose partials the readout sums, or the collapse of Sinkhorn streams
-    // by the last site's pre, which the readout normalizes.
+    // by the last site's pre or into their mean, which the readout
+    // normalizes.
     let carry = ResidualCarry { rows: output, pre };
     let output = match (shape.exit, streams, streams_entries.map(|entries| entries.mixing)) {
         (None, _, _) => carry,
@@ -742,13 +1144,25 @@ fn block_graph<'a, G: GraphDraft + 'a>(
             .partials;
             ResidualCarry::rows(partials)
         }
-        (Some(ExitTopology::Collapse), Some(streams), Some(MixingEntries::Sinkhorn(entries))) => {
-            ResidualCarry::rows(collapse(graph, entries.collapse, streams.clone(), &carry, rows.clone())?)
+        (Some(ExitTopology::Collapse(exit)), Some(streams), Some(MixingEntries::Sinkhorn(entries))) => {
+            ResidualCarry::rows(collapse(
+                graph,
+                entries.collapse,
+                streams.clone(),
+                &carry,
+                exit,
+                rows.clone(),
+                constants,
+            )?)
         }
         _ => return Err("the decoder's exit disagrees with its streams' mixing".into()),
     };
     if let Some(taps) = taps.as_mut().filter(|taps| taps.positions.output) {
-        taps.ports.output = Some(taps.tap(graph, &output.rows)?);
+        taps.ports.output = Some(if streams.is_some() && shape.exit.is_none() {
+            taps.tap_streams(graph, &output.rows, constants)?
+        } else {
+            taps.tap(graph, &output.rows)?
+        });
     }
     let span = begun.map(|begun| (begun, graph.span_mark()));
     Ok(BlockGraphParts {
@@ -758,9 +1172,11 @@ fn block_graph<'a, G: GraphDraft + 'a>(
         taps: taps.map(|taps| taps.ports),
         per_layer,
         ngram,
-        sequence,
+        step_inputs,
         ports,
         span,
+        operand,
+        operand_in,
     })
 }
 
@@ -788,7 +1204,10 @@ impl CheckedBlockEntries {
                 .feed_forward()
                 .map(|slot| block::CheckedFeedForwardEntries::new(slot, backend))
                 .transpose()?,
-            bank: slot.bank().map(|(feed_forward, bank)| CheckedBankEntries::new(feed_forward, bank, backend)).transpose()?,
+            bank: slot
+                .bank()
+                .map(|(feed_forward, bank)| CheckedBankEntries::new(feed_forward, bank, backend))
+                .transpose()?,
             per_layer: slot.per_layer().map(CheckedPerLayerEntries::new).transpose()?,
             ngram: slot.ngram().map(CheckedNGramEntries::new),
             streams: slot.block_streams().map(CheckedStreamsEntries::new),
@@ -796,16 +1215,17 @@ impl CheckedBlockEntries {
     }
 }
 
-/// The metadata graph of a block of `shape` at `numbers` from its checked
-/// `entries`, over `planned`: the graph, its constants, and the host heap of
-/// the vectors its prepared graph owns (`owned_vectors_heap`).
-fn checked_block_graph(
-    mut graph: NativeGraphMetadata,
+/// The metadata or sizing graph of a block of `shape` at `numbers` from its
+/// checked `entries`, over `planned`: the graph, its constants, and the host
+/// heap of the vectors its prepared graph owns (`owned_vectors_heap`).
+fn checked_block_graph<G: ElementBoundDraft + 'static>(
+    mut graph: G,
     entries: &CheckedBlockEntries,
     shape: &BlockShape,
     numbers: &BlockNumbers,
     planned: &(impl PlannedWeights + ?Sized),
-) -> Result<(NativeGraphMetadata, Vec<GraphConstant>, HostHeap), GraphError> {
+    use_unified: bool,
+) -> Result<(G, Vec<GraphConstant>, HostHeap), GraphError> {
     let mut weights = Vec::new();
     let mut constants = Vec::new();
     let rows = &numbers.sublayers.rows;
@@ -813,34 +1233,53 @@ fn checked_block_graph(
         .input
         .clone()
         .map(|carry| {
-            carry.try_map(|width| GraphDraft::port_with_class_extent(&mut graph, Element::f32(), &[rows, &width], 0, "M"))
+            carry.try_map(|width| GraphDraft::port(&mut graph, Element::f32(), &[rows, &width]))
         })
         .transpose()?;
     let tap_elements = [("A", shape.activation)];
     let mut banks = Vec::new();
     let mut parks = Vec::new();
-    let bank = layer_bank(shape.stage, entries.bank.as_ref().map(CheckedBankEntries::entries), &mut banks, &mut parks);
+    let mut unified_decode = None;
+    let bank = layer_bank(
+        shape.stage,
+        entries.bank.as_ref().map(CheckedBankEntries::entries::<G>),
+        &mut banks,
+        &mut parks,
+        use_unified.then_some(&mut unified_decode),
+    );
     let parts = block_graph(
         &mut graph,
         BlockEntries {
-            tap: shape.tap.map(|positions| TapEntry { entry: &tap_elements[..], positions }),
+            tap: shape.tap.map(|positions| TapEntry {
+                entry: G::bind(&tap_elements[..]),
+                collapse: numbers
+                    .sublayers
+                    .streams
+                    .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
+                    .map(|streams| (streams.streams, G::bind(&[][..]))),
+                positions,
+            }),
             mixer: entries.mixer.entries()?,
             feed_forward: FeedForwardGraph {
-                entries: entries.feed_forward.as_ref().map(block::CheckedFeedForwardEntries::entries),
+                entries: entries.feed_forward.as_ref().map(block::CheckedFeedForwardEntries::entries::<G>),
                 bank,
             },
-            per_layer: entries.per_layer.as_ref().map(CheckedPerLayerEntries::entries),
-            ngram: entries.ngram.as_ref().map(CheckedNGramEntries::entries),
-            streams: entries.streams.as_ref().map(CheckedStreamsEntries::entries),
+            per_layer: entries.per_layer.as_ref().map(CheckedPerLayerEntries::entries::<G>),
+            ngram: entries.ngram.as_ref().map(CheckedNGramEntries::entries::<G>),
+            streams: entries.streams.as_ref().map(CheckedStreamsEntries::entries::<G>),
         },
-        hidden.as_ref().map(|carry| carry.as_ref().map(NativePort::tensor)),
+        hidden.as_ref().map(ResidualCarry::as_ref),
         shape,
         numbers,
         planned,
         &mut weights,
         &mut constants,
     )?;
-    if let Stage::Run(_) = shape.stage {
+    if let Some(unified) = &mut unified_decode {
+        unified.completed_gen = Some(graph.timeline(seismic::timeline::Signal));
+    }
+    if matches!(shape.stage, Stage::Run(_)) {
         GraphDraft::export(&mut graph, &parts.output.rows)?;
         if let Some(pre) = &parts.output.pre {
             GraphDraft::export(&mut graph, pre)?;
@@ -853,103 +1292,113 @@ fn checked_block_graph(
     Ok((graph, constants, owned))
 }
 
-/// A target block graph's topology key: its backend, its checked entries,
-/// its shape, and its numbers and weights as the facts they are split into.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct BlockKey {
-    backend: BackendName,
-    entries: CheckedBlockEntries,
-    shape: BlockShape<RealIndex, TableIndex>,
-    numbers: BlockNumbers<FactIndex>,
-    weights: GraphWeights<FactIndex>,
-}
-
-/// What a block graph's recording keeps beside its template: its constants,
-/// and the host heap its prepared graph's vectors own, which its topology
-/// alone decides.
-pub(super) struct RecordedBlock {
-    constants: Vec<RecordedConstant>,
-    owned: HostHeap,
-}
-
-impl TraceOutput for RecordedBlock {
-    type Value = (Vec<GraphConstant>, HostHeap);
-    fn at(&self, facts: &[u64], reals: &Reals) -> Option<Self::Value> {
-        Some((self.constants.at(facts, reals)?, self.owned))
-    }
-}
-
-/// The target block graphs' traces, one per topology key.
-pub(super) static BLOCK_TRACES: NativeGraphTraces<BlockKey, RecordedBlock> = NativeGraphTraces::new();
-
-/// The template of a target block graph of `key` at `facts`.
-fn record_block(
-    key: &BlockKey,
-    facts: &[Dim],
-    reals: &Reals,
-) -> Result<(NativeGraphResourceTemplate, RecordedBlock), GraphError> {
-    let facts = Facts::new(facts, reals);
-    let (graph, constants, owned) = checked_block_graph(
-        NativeGraphMetadata::new_template(key.backend),
-        &key.entries,
-        &facts.arguments(key.shape.clone()).tables(|table| facts.table(table)),
-        &facts.dims(key.numbers.clone()),
-        &facts.dims(key.weights.clone()),
-    )?;
-    Ok((
-        graph.seal_template()?,
-        RecordedBlock { constants: constants.iter().map(GraphConstant::recorded).collect(), owned },
-    ))
-}
-
-/// A class dimension of a block graph's slices, and the number of its split
-/// that it varies (`seismic::ClassFact`).
-#[derive(Clone, Copy, Debug)]
-pub(super) enum ClassNumber {
-    Rows,
-    Segments,
-    Listed,
-    Slots,
-}
-
-/// The block graph `inputs` names of `slot` on `backend`, with its draft
-/// taps (`tap`), certified over each slice set of `slice_sets`, whose class
-/// dimensions `classes` names: from the block graphs' traces
-/// (`Certified::traced_each`), each with its constants and owned heap.
-pub(super) fn certify_block<L: Certified>(
+/// Derives which class axes (`segments`, `slots`, `listed`) this block graph
+/// actually reads by probing `AxisProbeDraft` across concrete flips of each
+/// axis against `base_inputs`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probe_block_axes(
     backend: BackendName,
     slot: TargetBlockProgramSlot,
     tap: Option<(u64, TapPositions)>,
-    inputs: BlockGraphInputs<'_>,
-    classes: &[(Option<&'static str>, &'static str, ClassNumber)],
-    slice_sets: &[Vec<NativeGraphClassSlice>],
-) -> Result<Vec<(L, (Vec<GraphConstant>, HostHeap))>, GraphError> {
-    let entries = CheckedBlockEntries::new(inputs.state, backend, slot)?;
-    let (mut banks, mut parks) = (Vec::new(), Vec::new());
-    let bank = layer_bank(inputs.stage, entries.bank.as_ref().map(CheckedBankEntries::entries), &mut banks, &mut parks);
-    let (shape, numbers) = inputs.split(slot, &bank, tap)?;
-    let mut facts = FactSink::new();
-    let numbers = facts.index(BlockNumbers { sublayers: numbers.sublayers.share_classes(), ..numbers });
-    // The key names what the block reads relative to it (`relative_scope`),
-    // as its graph does.
-    let block = inputs.block()?;
-    let weights = facts.index(GraphWeights::of_block(inputs.load, block, shape.exit.is_some())?.relative_to(block));
-    let classes = classes
-        .iter()
-        .map(|&(scope, dimension, number)| {
-            let sublayers = &numbers.sublayers;
-            let fact = match number {
-                ClassNumber::Rows => sublayers.rows,
-                ClassNumber::Segments => sublayers.segments,
-                ClassNumber::Listed => sublayers.listed,
-                ClassNumber::Slots => sublayers.slots,
-            };
-            ClassFact { fact: fact.position(), scope, dimension }
-        })
-        .collect::<Vec<_>>();
-    let shape = facts.index_reals(shape).tables(|bytes| facts.table(bytes));
-    let key = BlockKey { backend, entries, shape, numbers, weights };
-    L::traced_each(&BLOCK_TRACES, &key, &facts, &classes, slice_sets, record_block)
+    base_inputs: &BlockGraphInputs<'_>,
+    keeps: crate::operators::BlockKeeps,
+    max_slots: u64,
+    max_segments: u64,
+    listed: bool,
+) -> Result<super::classes::ClassAxes, GraphError> {
+    let entries = CheckedBlockEntries::new(base_inputs.state, backend, slot)?;
+    let planned = base_inputs.weights()?;
+    let probe = |inputs: &BlockGraphInputs<'_>| -> Result<u64, GraphError> {
+        let (mut banks, mut parks) = (Vec::new(), Vec::new());
+        let use_unified = inputs.bank_unified_decode(backend);
+        let mut unified_decode = None;
+        let bank = layer_bank(
+            inputs.stage,
+            entries
+                .bank
+                .as_ref()
+                .map(CheckedBankEntries::entries::<crate::programs::graph::sizing::AxisProbeDraft>),
+            &mut banks,
+            &mut parks,
+            use_unified.then_some(&mut unified_decode),
+        );
+        let (shape, numbers) = inputs.constant_split(slot, &bank, tap, |_| Ok(()))?;
+        let (draft, _, _) = checked_block_graph(
+            crate::programs::graph::sizing::AxisProbeDraft::new(backend),
+            &entries,
+            &shape,
+            &numbers,
+            &planned,
+            use_unified,
+        )?;
+        Ok(draft.fingerprint())
+    };
+    let base_fp = probe(base_inputs)?;
+    let segments = if keeps.history() {
+        let mut flipped = *base_inputs;
+        flipped.segments = max_segments.max(2);
+        probe(&flipped)? != base_fp
+    } else {
+        false
+    };
+    let slots = if keeps.bank() {
+        let mut flipped = *base_inputs;
+        flipped.slots = max_slots.max(2);
+        probe(&flipped)? != base_fp
+    } else {
+        false
+    };
+    let listed = if listed && base_inputs.listed > 0 {
+        let mut flipped = *base_inputs;
+        flipped.listed = base_inputs.listed + 1;
+        probe(&flipped)? != base_fp
+    } else {
+        false
+    };
+    Ok(super::classes::ClassAxes { segments, slots, listed })
+}
+
+/// The block graph `base_inputs` names of `slot` on `backend`, with its draft
+/// taps (`tap`), certified directly over every concrete class in `classes`,
+/// returning its certified layout, per-row constants, and owned heap.
+pub(super) fn certify_block_group<L: Certified>(
+    backend: BackendName,
+    slot: TargetBlockProgramSlot,
+    tap: Option<(u64, TapPositions)>,
+    base_inputs: &BlockGraphInputs<'_>,
+    classes: &[StagedClass],
+) -> Result<(L, Vec<(u64, Vec<GraphConstant>)>, HostHeap), GraphError> {
+    let entries = CheckedBlockEntries::new(base_inputs.state, backend, slot)?;
+    let planned = base_inputs.weights()?;
+    let (layout, aux) = L::certify_group(backend, classes, |draft, staged| {
+        let ((rows, segments, slots, listed, scored), stage) = staged;
+        let inputs = BlockGraphInputs {
+            rows,
+            segments,
+            slots,
+            listed,
+            scored: scored > 0,
+            stage,
+            ..*base_inputs
+        };
+        let (mut banks, mut parks) = (Vec::new(), Vec::new());
+        let use_unified = inputs.bank_unified_decode(backend);
+        let mut unified_decode = None;
+        let bank = layer_bank(
+            inputs.stage,
+            entries.bank.as_ref().map(CheckedBankEntries::entries::<L::Draft>),
+            &mut banks,
+            &mut parks,
+            use_unified.then_some(&mut unified_decode),
+        );
+        let (shape, numbers) = inputs.constant_split(slot, &bank, tap, |_| Ok(()))?;
+        let (graph, constants, owned) = checked_block_graph(draft, &entries, &shape, &numbers, &planned, use_unified)?;
+        Ok((graph, (rows, constants, owned)))
+    })?;
+    let owned = aux.first().map(|(_, _, owned)| *owned).unwrap_or_default();
+    debug_assert!(aux.iter().all(|(_, _, other)| *other == owned));
+    let per_row = aux.into_iter().map(|(rows, constants, _)| (rows, constants)).collect();
+    Ok((layout, per_row, owned))
 }
 
 /// The metadata graph of block `inputs` names of `slot`, with its draft taps
@@ -962,30 +1411,388 @@ pub(super) fn checked_block_graph_draft(
     tap: Option<(u64, TapPositions)>,
     inputs: BlockGraphInputs<'_>,
 ) -> Result<(NativeGraphMetadata, Vec<GraphConstant>, HostHeap), GraphError> {
-    let entries = CheckedBlockEntries::new(inputs.state, graph.backend(), slot)?;
+    let backend = graph.backend();
+    let entries = CheckedBlockEntries::new(inputs.state, backend, slot)?;
     let (mut banks, mut parks) = (Vec::new(), Vec::new());
-    let bank = layer_bank(inputs.stage, entries.bank.as_ref().map(CheckedBankEntries::entries), &mut banks, &mut parks);
-    let (shape, numbers) = inputs.split(slot, &bank, tap)?;
+    let use_unified = inputs.bank_unified_decode(backend);
+    let mut unified_decode = None;
+    let bank = layer_bank(
+        inputs.stage,
+        entries.bank.as_ref().map(CheckedBankEntries::entries::<NativeGraphMetadata>),
+        &mut banks,
+        &mut parks,
+        use_unified.then_some(&mut unified_decode),
+    );
+    let (shape, numbers) = inputs.constant_split(slot, &bank, tap, |_| Ok(()))?;
     let planned = inputs.weights()?;
-    checked_block_graph(graph, &entries, &constant_reals(shape).tables(Table::from), &constant(numbers), &planned)
+    checked_block_graph(graph, &entries, &shape, &numbers, &planned, use_unified)
 }
 
 #[cfg(test)]
+struct PortAuditDraft {
+    inner: NativeGraphMetadata,
+    declared: std::collections::BTreeSet<u32>,
+}
+
+#[cfg(test)]
+impl PortAuditDraft {
+    fn new(backend: BackendName) -> Self {
+        Self { inner: NativeGraphMetadata::new(backend), declared: std::collections::BTreeSet::new() }
+    }
+}
+
+#[cfg(test)]
+impl GraphDraft for PortAuditDraft {
+    type Plan = NativeGraphStorageBytes;
+    type Binding<'a, E: seismic::EntryContract + 'a> = &'a [(&'a str, Element)];
+    type Ranged<'a, E: seismic::EntryContract + 'a> = &'a [(&'a str, Element)];
+    type Forms = ();
+
+    fn pick<'a, E: seismic::EntryContract + 'a>(ranged: Self::Ranged<'a, E>, _rows: &Dim) -> Self::Binding<'a, E> {
+        ranged
+    }
+    fn first<'a, E: seismic::EntryContract + 'a>(ranged: Self::Ranged<'a, E>) -> Self::Binding<'a, E> {
+        ranged
+    }
+    fn port<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        let port = GraphDraft::port(&mut self.inner, element, extents)?;
+        self.declared.insert(port.ordinal());
+        Ok(port)
+    }
+    fn local<D: Clone>(&mut self, element: Element, extents: &[D]) -> Result<NativePort, GraphError>
+    where
+        Dim: From<D>,
+    {
+        GraphDraft::local(&mut self.inner, element, extents)
+    }
+    fn local_for<'a, E: seismic::EntryContract + 'a>(
+        &mut self,
+        entry: Self::Binding<'a, E>,
+        parameter: &str,
+        dimensions: &[(&str, impl Clone + Into<Dim>)],
+    ) -> Result<NativePort, GraphError> {
+        GraphDraft::local_for::<E>(&mut self.inner, entry, parameter, dimensions)
+    }
+    fn input_for<'a, E: seismic::EntryContract + 'a>(
+        &mut self,
+        entry: Self::Binding<'a, E>,
+        parameter: &str,
+        dimensions: &[(&str, impl Clone + Into<Dim>)],
+    ) -> Result<NativePort, GraphError> {
+        let port = GraphDraft::input_for::<E>(&mut self.inner, entry, parameter, dimensions)?;
+        self.declared.insert(port.ordinal());
+        Ok(port)
+    }
+    fn port_for<'a, E: seismic::EntryContract + 'a>(
+        &mut self,
+        entry: Self::Binding<'a, E>,
+        parameter: &str,
+        dimensions: &[(&str, impl Clone + Into<Dim>)],
+    ) -> Result<NativePort, GraphError> {
+        let port = GraphDraft::port_for::<E>(&mut self.inner, entry, parameter, dimensions)?;
+        self.declared.insert(port.ordinal());
+        Ok(port)
+    }
+    fn enqueue<'a, E: seismic::EntryContract + 'a>(
+        &mut self,
+        entry: Self::Binding<'a, E>,
+        dimensions: &[(&str, impl Clone + Into<Dim>)],
+        args: E::WorkflowArgs<'_>,
+    ) -> Result<E::WorkflowResults, GraphError> {
+        GraphDraft::enqueue::<E>(&mut self.inner, entry, dimensions, args)
+    }
+    fn enqueue_under<'a, E: seismic::EntryContract + 'a>(
+        &mut self,
+        entry: Self::Binding<'a, E>,
+        dimensions: &[(&str, impl Clone + Into<Dim>)],
+        args: E::WorkflowArgs<'_>,
+        port: &NativePort,
+        index: u64,
+        encoded: seismic::LaunchEncoding,
+    ) -> Result<E::WorkflowResults, GraphError> {
+        GraphDraft::enqueue_under::<E>(&mut self.inner, entry, dimensions, args, port, index, encoded)
+    }
+    fn export(&mut self, result: &WorkflowTensor) -> Result<(), GraphError> {
+        GraphDraft::export(&mut self.inner, result)
+    }
+    fn share(&mut self, other: &WorkflowTensor, primary: &WorkflowTensor) -> Result<(), GraphError> {
+        GraphDraft::share(&mut self.inner, other, primary)
+    }
+    fn store(&mut self, result: &WorkflowTensor, port: &NativePort) -> Result<(), GraphError> {
+        GraphDraft::store(&mut self.inner, result, port)
+    }
+    fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), GraphError> {
+        GraphDraft::store_slice(&mut self.inner, result, port, leading_offset)
+    }
+    fn operand_carry(&mut self, rows: u64, width: &Dim, activation: Element) -> Result<OperandCarry, GraphError> {
+        let carry = GraphDraft::operand_carry(&mut self.inner, rows, width, activation)?;
+        self.declared.insert(carry.rows.ordinal());
+        self.declared.insert(carry.quantized.ordinal());
+        Ok(carry)
+    }
+    fn carry_out(&mut self, result: &WorkflowTensor, carry: &OperandCarry, (): ()) -> Result<(), GraphError> {
+        GraphDraft::carry_out(&mut self.inner, result, carry, ())
+    }
+    fn carry_in(
+        &mut self,
+        hidden: &NativePort,
+        carry: &OperandCarry,
+        (): (),
+        norm: &NativePort,
+        epsilon: f32,
+    ) -> Result<(), GraphError> {
+        GraphDraft::carry_in(&mut self.inner, hidden, carry, (), norm, epsilon)
+    }
+    fn timeline<N: seismic::timeline::TimelineNodeKind>(&mut self, node: N) -> NativeTimelinePort<N::Role> {
+        GraphDraft::timeline(&mut self.inner, node)
+    }
+    fn publish_under(
+        &mut self,
+        conditions: &[(&NativePort, u64, seismic::LaunchEncoding)],
+    ) -> Result<NativeTimelinePort<seismic::timeline::Parks>, GraphError> {
+        GraphDraft::publish_under(&mut self.inner, conditions)
+    }
+    fn span_mark(&mut self) -> usize {
+        GraphDraft::span_mark(&mut self.inner)
+    }
+    fn seal(self) -> Result<Self::Plan, GraphError> {
+        GraphDraft::seal(self.inner)
+    }
+}
+
+#[cfg(test)]
+impl ElementBoundDraft for PortAuditDraft {
+    fn bind<'a, E: seismic::EntryContract + 'a>(elements: &'a [(&'a str, Element)]) -> Self::Binding<'a, E> {
+        elements
+    }
+    fn bind_ranged<'a, E: seismic::EntryContract + 'a>(elements: &'a [(&'a str, Element)]) -> Self::Ranged<'a, E> {
+        elements
+    }
+}
+
+/// Build the block graph for `inputs` and verify that EVERY external/input port
+/// declared on the graph is retained in the runtime binding tables.
+#[cfg(test)]
+pub(super) fn checked_block_graph_audit_ports(
+    backend: BackendName,
+    slot: TargetBlockProgramSlot,
+    tap: Option<(u64, TapPositions)>,
+    inputs: BlockGraphInputs<'_>,
+) -> Result<NativeGraphMetadata, String> {
+    checked_block_graph_audit_ports_and_parks(backend, slot, tap, inputs).map(|(draft, _)| draft)
+}
+
+/// Build the block graph for `inputs`, verifying every external/input port is
+/// bound at runtime, and return both the metadata draft and its ordered park
+/// and publication timeline entries.
+#[cfg(test)]
+pub(super) fn checked_block_graph_audit_ports_and_parks(
+    backend: BackendName,
+    slot: TargetBlockProgramSlot,
+    tap: Option<(u64, TapPositions)>,
+    inputs: BlockGraphInputs<'_>,
+) -> Result<(NativeGraphMetadata, Vec<GraphTimeline>), String> {
+    let entries = CheckedBlockEntries::new(inputs.state, backend, slot).map_err(|e| e.to_string())?;
+    let mut graph = PortAuditDraft::new(backend);
+    let (mut weights, mut constants, mut banks, mut parks) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let use_unified = inputs.bank_unified_decode(backend);
+    let mut unified_decode = None;
+    let bank = layer_bank(
+        inputs.stage,
+        entries.bank.as_ref().map(CheckedBankEntries::entries::<PortAuditDraft>),
+        &mut banks,
+        &mut parks,
+        use_unified.then_some(&mut unified_decode),
+    );
+    let (shape, numbers) = inputs.constant_split(slot, &bank, tap, |_| Ok(())).map_err(|e| e.to_string())?;
+    let planned = inputs.weights().map_err(|e| e.to_string())?;
+    let rows = &numbers.sublayers.rows;
+    let hidden = numbers
+        .input
+        .clone()
+        .map(|carry| carry.try_map(|width| GraphDraft::port(&mut graph, Element::f32(), &[rows, &width])))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let tap_elements = [("A", shape.activation)];
+    let parts = block_graph(
+        &mut graph,
+        BlockEntries {
+            tap: shape.tap.map(|positions| TapEntry {
+                entry: &tap_elements[..],
+                collapse: numbers
+                    .sublayers
+                    .streams
+                    .as_ref()
+                    .filter(|streams| streams.low_rank().is_none())
+                    .map(|streams| (streams.streams, &[][..])),
+                positions,
+            }),
+            mixer: entries.mixer.entries().map_err(|e| e.to_string())?,
+            feed_forward: FeedForwardGraph {
+                entries: entries.feed_forward.as_ref().map(block::CheckedFeedForwardEntries::entries::<PortAuditDraft>),
+                bank,
+            },
+            per_layer: entries.per_layer.as_ref().map(CheckedPerLayerEntries::entries::<PortAuditDraft>),
+            ngram: entries.ngram.as_ref().map(CheckedNGramEntries::entries::<PortAuditDraft>),
+            streams: entries.streams.as_ref().map(CheckedStreamsEntries::entries::<PortAuditDraft>),
+        },
+        hidden.as_ref().map(ResidualCarry::as_ref),
+        &shape,
+        &numbers,
+        &planned,
+        &mut weights,
+        &mut constants,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut bound = std::collections::BTreeSet::new();
+    if let Some(h) = &hidden {
+        bound.insert(h.rows.ordinal());
+        if let Some(pre) = &h.pre {
+            bound.insert(pre.ordinal());
+        }
+    }
+    for (_, port) in &weights {
+        bound.insert(port.ordinal());
+    }
+    for (_, port) in &banks {
+        bound.insert(port.ordinal());
+    }
+    for constant in &constants {
+        bound.insert(constant.port().ordinal());
+    }
+    match &parts.ports {
+        StagePorts::Run(Some(SplitPorts::Front(c))) => {
+            for p in c.iter() {
+                bound.insert(p.ordinal());
+            }
+        }
+        StagePorts::Run(Some(SplitPorts::Back(b))) => {
+            for p in b.crossing.iter() {
+                bound.insert(p.ordinal());
+            }
+            bound.insert(b.experts.ordinal());
+            bound.insert(b.inverse.ordinal());
+        }
+        StagePorts::Run(None) => {}
+        StagePorts::Pass(p, _) => {
+            for port in p.crossing.iter() {
+                bound.insert(port.ordinal());
+            }
+            bound.insert(p.experts.ordinal());
+            bound.insert(p.inverse.ordinal());
+            bound.insert(p.rows.ordinal());
+            bound.insert(p.first.ordinal());
+        }
+    }
+    if let Some(crate::operators::routed::streamed::UnifiedDecodePorts {
+        front_sources,
+        front_sources_host,
+        back_sources,
+        file_sources,
+        ready_slot,
+        land_gate: _,
+        host_done: _,
+        completed_gen: _,
+        mask_hits_back: _,
+        direct_tier: _,
+        file_gate: _,
+    }) = &unified_decode
+    {
+        bound.insert(front_sources.ordinal());
+        bound.insert(front_sources_host.ordinal());
+        bound.insert(back_sources.ordinal());
+        bound.insert(file_sources.ordinal());
+        bound.insert(ready_slot.ordinal());
+    }
+    if let Some(history) = &parts.state.history {
+        for p in &history.planes {
+            bound.insert(p.ordinal());
+        }
+        bound.insert(history.coordinates.ordinal());
+        bound.insert(history.destinations.ordinal());
+        bound.insert(history.read.visible.ordinal());
+        bound.insert(history.read.fresh.ordinal());
+        if let Some(idx) = &history.indexer {
+            bound.insert(idx.planes.window_keys.ordinal());
+            bound.insert(idx.planes.window_coordinates.ordinal());
+            bound.insert(idx.planes.block_keys.ordinal());
+            bound.insert(idx.tables.window_visible.ordinal());
+        }
+        if let Some(p) = &history.picked {
+            bound.insert(p.picks.ordinal());
+            bound.insert(p.plane.ordinal());
+        }
+    }
+    if let Some(bank_state) = &parts.state.bank {
+        for p in &bank_state.components {
+            bound.insert(p.ordinal());
+        }
+        bound.insert(bank_state.controls.segments.ordinal());
+        bound.insert(bank_state.controls.stop.ordinal());
+        bound.insert(bank_state.controls.previous_bank.ordinal());
+        bound.insert(bank_state.controls.previous_tape.ordinal());
+        bound.insert(bank_state.controls.following_bank.ordinal());
+    }
+    if let Some(taps) = &parts.taps {
+        for opt in [&taps.entry, &taps.middle, &taps.output] {
+            if let Some(p) = opt {
+                bound.insert(p.ordinal());
+            }
+        }
+    }
+    if let Some(p) = &parts.per_layer {
+        bound.insert(p.ordinal());
+    }
+    if let Some(ngram) = &parts.ngram {
+        bound.insert(ngram.tokens.ordinal());
+    }
+    if let Some(step) = &parts.step_inputs {
+        bound.insert(step.sequence.ordinal());
+        if let Some(g) = &step.guesses {
+            bound.insert(g.ordinal());
+        }
+    }
+    for carry in [&parts.operand, &parts.operand_in].into_iter().flatten() {
+        bound.insert(carry.carry.rows.ordinal());
+        bound.insert(carry.carry.quantized.ordinal());
+    }
+    let unbound: Vec<u32> = graph.declared.difference(&bound).copied().collect();
+    if !unbound.is_empty() {
+        return Err(format!("declared ports never bound at runtime: {unbound:?}"));
+    }
+    Ok((graph.inner, parks.into_iter().map(|(node, _)| node).collect()))
+}
+
+/// The storage and constants of block `block_index`'s whole graph of
+/// `class` in `plan`'s family under `limits`, served as the family serves it
+/// (`FamilyOutline::served`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn checked_block_graph_resources(
     backend: BackendName,
     load: &ModelLoadPlan,
     geometry: &Decoder,
     state: &StateResourcePlan,
-    slot: TargetBlockProgramSlot,
+    plan: &crate::TargetProgramPlan,
+    limits: crate::ResourceLimits,
     block_index: usize,
     class: BlockClass,
 ) -> Result<(NativeGraphStorageBytes, Vec<GraphConstant>), GraphError> {
     let staged = (class, Stage::Run(RunStage::Whole));
+    let served = super::classes::FamilyOutline::of(backend, load, geometry, state, plan, limits)?.served(block_index);
     let (graph, constants, _) = checked_block_graph_draft(
         NativeGraphMetadata::new(backend),
-        slot,
+        plan.blocks()[block_index],
         None,
-        BlockGraphInputs::of_class(load, geometry, state, block_index, staged, class.0),
+        BlockGraphInputs::of_class(load, geometry, state, block_index, staged, class.0, BlockCarries::default(), served),
     )?;
     Ok((GraphDraft::seal(graph)?, constants))
 }

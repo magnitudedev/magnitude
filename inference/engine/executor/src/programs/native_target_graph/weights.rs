@@ -13,7 +13,7 @@ use crate::{
 use magnitude_family_contracts::{SublayerIndex, Decoder, ProgressiveCodeDepth, WeightKind, WeightRole, WeightScope};
 use magnitude_kernels::{import_dense, repack_weight, selection_notice, stored_rows};
 use seismic::{
-    Dim, Element, NativeGraphMetadata, NativePort, NativeTimelinePort, WorkflowTensor,
+    Dim, Element, NativePort, NativeTimelinePort, WorkflowTensor,
 };
 
 /// How a load holds a planned weight's values, as its graphs read them
@@ -68,8 +68,7 @@ impl WeightView<u64> {
     /// The view of `load`'s planned weight of `role`.
     pub(crate) fn planned(load: &ModelLoadPlan, role: WeightRole) -> Result<Self, GraphError> {
         let plan = load
-            .weights()
-            .find(|plan| plan.role == role)
+            .weight_by_role(role)
             .ok_or_else(|| format!("missing planned weight {role:?}"))?;
         Ok(Self::of(load, plan))
     }
@@ -241,11 +240,36 @@ impl GraphWeights<u64> {
         }
     }
 
+    /// What a draft graph may read: the weights `reads` selects plus every
+    /// bank part of any streamed draft layer (`WeightScope::DraftSublayer`).
+    pub(crate) fn of_draft(
+        load: &ModelLoadPlan,
+        reads: impl Fn(WeightRole) -> bool,
+    ) -> Result<Self, GraphError> {
+        let mut banks = Vec::new();
+        if let Some(bank) = load.expert_bank() {
+            for (index, layer) in bank.layers().iter().enumerate() {
+                if !layer.is_draft() {
+                    continue;
+                }
+                let scope = layer.scope;
+                banks.extend(
+                    bank.held_parts(index)?
+                        .into_iter()
+                        .map(|(part, element, extents)| BankPartView { scope, part, element, extents }),
+                );
+            }
+        }
+        Ok(Self { banks, ..Self::of(load, reads) })
+    }
+
     /// What a graph of target block `block` may read: its sublayers'
-    /// weights, with the target's own of the exit block (`exit`), and every
-    /// part of its streamed layers' banks, with the weights and policy of
-    /// each layer they lead to (`ExpertBankPlan::lead_layer`).
-    pub(crate) fn of_block(load: &ModelLoadPlan, block: u32, exit: bool) -> Result<Self, GraphError> {
+    /// weights, with the target's own of the exit block (`exit`), the next
+    /// block's input norm of a block whose output forms that block's
+    /// operand (`carries`, `block::carried_norm`), and every part of its
+    /// streamed layers' banks, with the weights and policy of each layer
+    /// they lead to (`ExpertBankPlan::lead_layer`).
+    pub(crate) fn of_block(load: &ModelLoadPlan, block: u32, exit: bool, carries: bool) -> Result<Self, GraphError> {
         let own = |scope: WeightScope| match scope {
             WeightScope::TargetSublayer(index) | WeightScope::TargetBranch { sublayer: index, .. } => {
                 index.block == block
@@ -253,10 +277,7 @@ impl GraphWeights<u64> {
             WeightScope::Target => exit,
             _ => false,
         };
-        // Its streamed layers, and the layers their hint leads predict,
-        // whose hinted weights and policy they bind.
         let mut banks = Vec::new();
-        let mut leads = Vec::new();
         if let Some(bank) = load.expert_bank() {
             for index in 0..bank.layers().len() {
                 let scope = bank.layers()[index].scope;
@@ -268,18 +289,14 @@ impl GraphWeights<u64> {
                         .into_iter()
                         .map(|(part, element, extents)| BankPartView { scope, part, element, extents }),
                 );
-                for lead in 0..crate::planning::HINT_LEADS as usize {
-                    let next = bank.layers()[bank.lead_layer(index, lead)].scope;
-                    if !leads.contains(&next) {
-                        leads.push(next);
-                        if !own(next) {
-                            banks.push(bank_part_view(bank, next, BankPart::Policy)?);
-                        }
-                    }
-                }
             }
         }
-        Ok(Self { banks, ..Self::of(load, |role| own(role.scope) || leads.contains(&role.scope)) })
+        let carried = |role: WeightRole| {
+            carries
+                && role.kind == WeightKind::InputNorm
+                && role.scope == WeightScope::TargetSublayer(SublayerIndex { block: block + 1, sublayer: 0 })
+        };
+        Ok(Self { banks, ..Self::of(load, |role| own(role.scope) || carried(role)) })
     }
 }
 
@@ -494,7 +511,7 @@ pub(crate) fn weight_port<G: GraphDraft>(
 ) -> Result<NativePort, GraphError> {
     let view = weights.weight(role)?;
     let port = match part {
-        WeightPart::Values => graph.port(view.resident, &view.shape),
+        WeightPart::Values => graph.weight_port(view.resident, &view.shape),
         WeightPart::Scale => match view.scale {
             Some(extent) => graph.port(Element::f32(), &[extent]),
             None => return Err(format!("planned weight {role:?} has no second-level scale").into()),
@@ -511,7 +528,7 @@ pub(crate) fn weight_port<G: GraphDraft>(
         },
         // The group's records' shape at its layer's experts.
         WeightPart::Home => match view.home {
-            Some(experts) => graph.port(view.resident, &[&[experts][..], &view.shape[1..]].concat()),
+            Some(experts) => graph.weight_port(view.resident, &[&[experts][..], &view.shape[1..]].concat()),
             None => {
                 return Err(format!("planned weight {role:?} is no banked stack and has no home records").into());
             }
@@ -686,12 +703,9 @@ pub(crate) fn landed_read<'a, G: GraphDraft + 'a, T>(
     class: Option<&'static str>,
     reader: impl FnOnce(&mut G) -> Result<T, GraphError>,
 ) -> Result<(T, LandedReadPorts), GraphError> {
-    let port = |graph: &mut G, element, extents: &[&Dim], axis| match class {
-        Some(dimension) => graph.port_with_class_extent(element, extents, axis, dimension),
-        None => graph.port(element, extents),
-    };
+    let _ = class;
     let two = Dim::from(2);
-    let mut notice = port(graph, Element::i32(), &[rows, &two], 0)?;
+    let mut notice = graph.port(Element::i32(), &[rows, &two])?;
     graph.enqueue::<selection_notice::Entry>(
         landing.notice,
         &[("M", rows)],
@@ -705,8 +719,8 @@ pub(crate) fn landed_read<'a, G: GraphDraft + 'a, T>(
     // The import's `[B, N, K]` view of the landing rows.
     let width = plan.shape.get(1).ok_or_else(|| format!("landed table {:?} is not a matrix", plan.role))?;
     let one = Dim::from(1);
-    let staging = port(graph, plan.upload, &[&one, rows, width], 1)?;
-    let landed = port(graph, plan.resident, &[&one, rows, width], 1)?;
+    let staging = graph.port(plan.upload, &[&one, rows, width])?;
+    let landed = graph.port(plan.resident, &[&one, rows, width])?;
     let dimensions = [("B", &one), ("N", rows), ("K", width)];
     let converted = match landing.import {
         LandingImport::Dense(entry) => {
@@ -811,13 +825,15 @@ impl CheckedLandingEntries {
         }))
     }
 
-    pub(crate) fn entries(&self) -> LandingEntries<'_, NativeGraphMetadata> {
+    pub(crate) fn entries<G: crate::programs::graph::draft::ElementBoundDraft>(
+        &self,
+    ) -> LandingEntries<'_, G> {
         LandingEntries {
-            notice: &[],
+            notice: G::bind(&[]),
             import: match self.import {
-                crate::ImportProgramSlot::Dense { .. } => LandingImport::Dense(&self.elements[..]),
+                crate::ImportProgramSlot::Dense { .. } => LandingImport::Dense(G::bind(&self.elements[..])),
                 crate::ImportProgramSlot::Repack { .. } => {
-                    LandingImport::Repack(&self.elements[..])
+                    LandingImport::Repack(G::bind(&self.elements[..]))
                 }
             },
         }
@@ -842,22 +858,26 @@ pub(crate) struct LandedReadPorts {
 }
 
 impl LandedReadPorts {
-    /// Queue the read a run makes of `table` and bind its ports.
+    /// Queue the read a run makes of `table` and bind its ports through
+    /// `charges` (`seismic::NativeGraphBindings::set`): its staging and
+    /// landing slots bind through the record table the table's slots hold.
     pub(crate) fn queue(
         &self,
         table: &crate::device_table::ResidentTable,
+        charges: &seismic::Charges,
         bindings: &mut seismic::NativeGraphBindings,
     ) -> Result<crate::device_table::SelectedRead, String> {
         let read = table
             .device()
             .ok_or("a landed read of a table held whole")?
             .read_selected(self.rows.fixed())?;
-        self.bind(bindings, &read)?;
+        self.bind(charges, bindings, &read)?;
         Ok(read)
     }
 
     fn bind(
         &self,
+        charges: &seismic::Charges,
         bindings: &mut seismic::NativeGraphBindings,
         read: &crate::device_table::SelectedRead,
     ) -> Result<(), String> {
@@ -869,12 +889,12 @@ impl LandedReadPorts {
                 .collect::<Vec<_>>();
             tensor.reshape(&extents).map_err(|error| text(&error))
         };
-        bindings.set(&self.notice, &read.notice).map_err(|error| text(&error))?;
+        bindings.set(charges, &self.notice, &read.notice).map_err(|error| text(&error))?;
         bindings
-            .set(&self.staging, &view(&read.staging)?)
+            .set(charges, &self.staging, &view(&read.staging)?)
             .map_err(|error| text(&error))?;
         bindings
-            .set(&self.landing, &view(&read.landing)?)
+            .set(charges, &self.landing, &view(&read.landing)?)
             .map_err(|error| text(&error))?;
         bindings
             .set_timeline(self.noticed, &read.noticed, read.value)

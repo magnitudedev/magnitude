@@ -1,20 +1,21 @@
 //! One opened Vulkan device (§8.1–§8.5): the logical device with exactly
 //! the floor's features plus the gated ones it has, one queue (compute-only
 //! when the device has such a family) and, where the family has one, a
-//! second that only zeroes reservations' chunks, a timeline semaphore that
+//! second that runs transfers and zeroes pool blocks, a timeline semaphore that
 //! numbers every submission, the block allocator, and host access to
 //! storage.
 
-use crate::facts::{self, Description, Facts, FormationTarget, Probed, Properties};
+use crate::device_info::{self, Description, DeviceInfo, FormationTarget, Probed, Properties};
 use crate::instance::{Instance, LoaderError};
-use crate::memory::{Buffer, Memory, Pool, Range};
+use crate::memory::{Buffer, DevicePools, Memory, MemoryStores, Pool, Range};
 use ash::vk;
 use seismic_compiler::errors::ExecutionError;
+use seismic_memory::entry::{Charge, Entry};
 use seismic_native_target::GateOpening;
 use std::ffi::CStr;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Map a Vulkan call's failure: device loss is its own error.
 pub(crate) fn call<T>(result: Result<T, vk::Result>, what: &str) -> Result<T, ExecutionError> {
@@ -22,6 +23,158 @@ pub(crate) fn call<T>(result: Result<T, vk::Result>, what: &str) -> Result<T, Ex
         vk::Result::ERROR_DEVICE_LOST => ExecutionError::DeviceLost(format!("{what}: {error}")),
         other => ExecutionError::SubmissionFailed(format!("{what} failed: {other}")),
     })
+}
+
+/// Map a Vulkan call that allocates, maps, or backs device/host memory or
+/// command objects: device loss stays `DeviceLost`, memory/object exhaustion
+/// maps to `DeviceRefused`, and any other error goes through `fallback`.
+pub(crate) fn memory_call<T>(
+    result: Result<T, vk::Result>,
+    what: &str,
+    required: u64,
+    memory: &Memory,
+    fallback: fn(String) -> ExecutionError,
+) -> Result<T, ExecutionError> {
+    memory_call_with_reading(
+        result,
+        what,
+        required,
+        memory,
+        || {
+            let budget = memory.memory_budget();
+            seismic_compiler::errors::RefusalReading::HeapBudget {
+                budget: budget.heap_budget_bytes,
+                usage: budget.heap_usage_bytes,
+            }
+        },
+        fallback,
+    )
+}
+
+/// Map a Vulkan memory call targeting a specific Vulkan `heap`: preserves
+/// non-device-local heap identity (`RefusalReading::HeapReserve`) on
+/// `VK_ERROR_OUT_OF_DEVICE_MEMORY` instead of misreporting `device_heaps` VRAM.
+pub(crate) fn memory_call_on_heap<T>(
+    result: Result<T, vk::Result>,
+    what: &str,
+    required: u64,
+    heap: u32,
+    memory: &Memory,
+    fallback: fn(String) -> ExecutionError,
+) -> Result<T, ExecutionError> {
+    memory_call_with_reading(
+        result,
+        what,
+        required,
+        memory,
+        || memory.heap_refusal_reading(heap),
+        fallback,
+    )
+}
+
+fn memory_call_with_reading<T>(
+    result: Result<T, vk::Result>,
+    what: &str,
+    required: u64,
+    memory: &Memory,
+    device_oom_reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
+    fallback: fn(String) -> ExecutionError,
+) -> Result<T, ExecutionError> {
+    result.map_err(|error| {
+        tracing::debug!(
+            call = what,
+            vk_result = ?error,
+            required,
+            objects = memory.objects(),
+            object_limit = memory.object_limit(),
+            "Vulkan memory call returned error",
+        );
+        classify_vk_error(
+            error,
+            what,
+            required,
+            device_oom_reading,
+            || (memory.object_limit(), memory.objects()),
+            fallback,
+        )
+    })
+}
+
+fn classify_vk_error(
+    error: vk::Result,
+    what: &str,
+    required: u64,
+    device_oom_reading: impl FnOnce() -> seismic_compiler::errors::RefusalReading,
+    objects: impl FnOnce() -> (u64, u64),
+    fallback: fn(String) -> ExecutionError,
+) -> ExecutionError {
+    match error {
+        vk::Result::ERROR_DEVICE_LOST => ExecutionError::DeviceLost(format!("{what}: {error}")),
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => ExecutionError::DeviceRefused {
+            required,
+            reading: device_oom_reading(),
+        },
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_MEMORY_MAP_FAILED => {
+            ExecutionError::DeviceRefused {
+                required,
+                reading: seismic_compiler::errors::RefusalReading::Host,
+            }
+        }
+        vk::Result::ERROR_TOO_MANY_OBJECTS => {
+            let (limit, held) = objects();
+            ExecutionError::DeviceRefused {
+                required,
+                reading: seismic_compiler::errors::RefusalReading::MemoryObjects { limit, held },
+            }
+        }
+        other => fallback(format!("{what} failed: {other}")),
+    }
+}
+
+/// Queries allocated per shared timestamp query pool slab for 2-query
+/// [`crate::direct::Measured`] batches (512 concurrent submissions per slab,
+/// ~8 KiB GPU memory), eliminating per-submission `vkCreateQueryPool` /
+/// `vkDestroyQueryPool` driver BO churn.
+pub(crate) const TIMESTAMP_SLAB_QUERIES: u32 = 1024;
+
+/// Minimum pooled primary command buffers retained across queue drains so
+/// bursty multi-submission steps never churn `vkAllocateCommandBuffers` /
+/// `vkFreeCommandBuffers`.
+const MIN_FREE_COMMANDS: usize = 64;
+
+/// Minimum pooled argument chunks retained across queue drains (2 × 256 KiB =
+/// 512 KiB) so steady-state pipelined / multi-chunk submissions keep an upload
+/// slab resident and never hit a 256 KiB mid-submit `AllocationCapacity` cliff
+/// once the expert bank fills VRAM.
+const MIN_FREE_CHUNKS: usize = 2;
+
+/// Structural retention cap for submission free lists (`free_queries`): one
+/// ready resource for the next submission plus one per active in-flight
+/// submission (`recording.retired.len()`).
+fn free_cap(in_flight: usize) -> usize {
+    in_flight.saturating_add(1)
+}
+
+/// Retention cap for pooled primary command buffers: [`free_cap`] with a
+/// [`MIN_FREE_COMMANDS`] steady-state floor.
+fn free_command_cap(in_flight: usize) -> usize {
+    free_cap(in_flight).max(MIN_FREE_COMMANDS)
+}
+
+/// Retention cap for pooled argument chunks: [`free_cap`] with a
+/// [`MIN_FREE_CHUNKS`] steady-state floor.
+fn free_chunk_cap(in_flight: usize) -> usize {
+    free_cap(in_flight).max(MIN_FREE_CHUNKS)
+}
+
+/// Drain excess entries beyond `cap` from the tail so steady-state low-index
+/// entries remain pooled and overflow entries are released first.
+fn trim_to_cap<T>(pool: &mut Vec<T>, cap: usize) -> Vec<T> {
+    if pool.len() > cap {
+        pool.drain(cap..).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// Why a device could not be opened.
@@ -34,15 +187,38 @@ pub enum OpenError {
     Floor(String),
     /// Creating the device or one of its objects failed.
     Creation(String),
+    /// Creating the device or initializing its queue failed with
+    /// `VK_ERROR_DEVICE_LOST` (for example during or after a GPU driver
+    /// timeout / Windows WDDM TDR reset).
+    DeviceLost(String),
+    /// Creating the device or one of its objects failed for want of memory
+    /// (`VK_ERROR_OUT_OF_DEVICE_MEMORY`, `VK_ERROR_OUT_OF_HOST_MEMORY`), or
+    /// as another holds what it needs (`VK_ERROR_TOO_MANY_OBJECTS`): opening
+    /// it later may succeed.
+    Busy(String),
 }
 
 impl OpenError {
+    /// An open's own allocation or submission that failed: device loss stays
+    /// [`Self::DeviceLost`]; for want of memory, [`Self::Busy`].
+    fn of(error: ExecutionError) -> Self {
+        match error {
+            ExecutionError::DeviceLost(_) => Self::DeviceLost(error.to_string()),
+            other if other.capacity_refusal().is_some() => Self::Busy(other.to_string()),
+            other => Self::Creation(other.to_string()),
+        }
+    }
+
     /// Why the device does not meet the floor, when that is the error: the
     /// reason discovery reports as the device's unavailability.
     pub fn floor_reason(&self) -> Option<String> {
         match self {
             Self::Floor(reason) => Some(reason.clone()),
-            Self::Loader(_) | Self::Missing | Self::Creation(_) => None,
+            Self::Loader(_)
+            | Self::Missing
+            | Self::Creation(_)
+            | Self::DeviceLost(_)
+            | Self::Busy(_) => None,
         }
     }
 }
@@ -52,7 +228,9 @@ impl fmt::Display for OpenError {
         match self {
             Self::Loader(error) => write!(f, "{error}"),
             Self::Missing => f.write_str("the Vulkan device is no longer present"),
-            Self::Creation(reason) => write!(f, "opening the Vulkan device failed: {reason}"),
+            Self::Creation(reason) | Self::DeviceLost(reason) | Self::Busy(reason) => {
+                write!(f, "opening the Vulkan device failed: {reason}")
+            }
             Self::Floor(reason) => write!(f, "the Vulkan device does not meet the floor: {reason}"),
         }
     }
@@ -65,18 +243,112 @@ struct Staging {
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     range: Range,
+    /// Timeline value of the last submitted transfer using this staging
+    /// command buffer and range; 0 when no submission is in flight.
+    last_value: u64,
 }
 
-/// Bytes of the staging range; larger transfers go in pieces.
-const STAGING_BYTES: u64 = 16 << 20;
+/// One step of unmapped device storage staged on the first queue
+/// (`Device::transfer`).
+enum Staged {
+    /// A copy from the staging range into the storage.
+    Upload(vk::BufferCopy),
+    /// A copy from the storage into the staging range.
+    Download(vk::BufferCopy),
+    /// Zero over the whole storage, whose bytes are whole words.
+    Zero,
+}
+
+/// Derive the Vulkan staging buffer size (bytes) from the device's local VRAM
+/// capacity (`device_local_bytes`) or probed `LinkCurve::due_depth_bytes`,
+/// bounded to `[1 MiB, 64 MiB]` and aligned to 256 bytes so small GPUs never
+/// pin an oversized 16 MiB staging buffer.
+pub(crate) fn staging_bytes_for_device(device_local_bytes: u64, due_depth_bytes: Option<u64>) -> u64 {
+    let target = match due_depth_bytes {
+        Some(due) if due > 0 => due,
+        _ if device_local_bytes > 0 => device_local_bytes / 1024,
+        _ => 16 << 20,
+    };
+    let clamped = target.clamp(1 << 20, 64 << 20);
+    clamped - (clamped % 256)
+}
+
+#[cfg(test)]
+mod m14_vulkan_staging_tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_staging_bytes_scales_with_device_vram_and_due_depth() {
+        // 4 GiB GPU -> 4 MiB staging (not pinned 16 MiB).
+        assert_eq!(staging_bytes_for_device(4u64 << 30, None), 4 << 20);
+        // 24 GiB GPU -> 24 MiB staging.
+        assert_eq!(staging_bytes_for_device(24u64 << 30, None), 24 << 20);
+        // Explicit LinkCurve::due_depth_bytes (32 MiB) takes precedence.
+        assert_eq!(staging_bytes_for_device(24u64 << 30, Some(32 << 20)), 32 << 20);
+    }
+}
+
+/// A slice of a timestamp `vk::QueryPool`: either a 2-query slot sub-allocated
+/// from a shared device slab (returned to `Recording::free_measured_slices` on
+/// retirement) or a dedicated variable-length pool for [`crate::direct::Timed`]
+/// batches.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum QuerySlice {
+    Slab { pool: vk::QueryPool, first: u32 },
+    Dedicated { pool: vk::QueryPool, count: u32 },
+}
+
+impl QuerySlice {
+    pub(crate) const fn pool(self) -> vk::QueryPool {
+        match self {
+            Self::Slab { pool, .. } | Self::Dedicated { pool, .. } => pool,
+        }
+    }
+
+    pub(crate) const fn first(self) -> u32 {
+        match self {
+            Self::Slab { first, .. } => first,
+            Self::Dedicated { .. } => 0,
+        }
+    }
+
+    pub(crate) const fn count(self) -> u32 {
+        match self {
+            Self::Slab { .. } => 2,
+            Self::Dedicated { count, .. } => count,
+        }
+    }
+}
 
 /// Resources of one submission (or of a dropped graph), reusable once the
 /// timeline reaches `value`.
 pub(crate) struct Retired {
     pub(crate) value: u64,
-    pub(crate) command: RetiredCommand,
-    pub(crate) queries: Option<(vk::QueryPool, u32)>,
+    pub(crate) command: Option<RetiredCommand>,
+    pub(crate) queries: Option<QuerySlice>,
     pub(crate) arguments: Vec<Range>,
+    /// Owners of device-signalled semaphores waited on by this submission
+    /// (e.g. `Arc<TimelineSemaphore>`), kept alive until `value` completes so the
+    /// waited `vk::Semaphore` is never destroyed while a submission is parked
+    /// behind a host gate or in flight on the GPU.
+    pub(crate) _wait_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// Detached retirement payloads whose destructors must run after
+/// `Inner::recording` is unlocked: dropping an `Arc<Opened>` calls
+/// `Opened::drop -> retire_completed_best_effort`, and arbitrary
+/// `_wait_owners` may hold `Device` / `Opened` / `TransferQueue` handles.
+#[derive(Default)]
+struct DeferredRetirement {
+    wait_owners: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    opens: Vec<Arc<Opened>>,
+}
+
+impl DeferredRetirement {
+    fn is_empty(&self) -> bool {
+        self.wait_owners.is_empty() && self.opens.is_empty()
+    }
 }
 
 pub(crate) enum RetiredCommand {
@@ -86,25 +358,184 @@ pub(crate) enum RetiredCommand {
     Secondary(vk::CommandBuffer),
 }
 
+/// Maximum 2-query slots per slab (`TIMESTAMP_SLAB_QUERIES / 2 = 512`),
+/// tracked in an inline `[u64; 8]` free bitmap (1 = free, 0 = live).
+const MAX_SLAB_SLOTS: usize = (TIMESTAMP_SLAB_QUERIES / 2) as usize;
+const SLAB_BITMAP_WORDS: usize = MAX_SLAB_SLOTS / 64;
+
+/// One shared timestamp query pool slab and its inline free-slot bitmap.
+/// A slab is fully idle iff `live == 0`.
+struct TimestampSlab<P> {
+    pool: P,
+    /// Bit `slot` is `1` when 2-query slot `slot` is free, `0` when live.
+    free: [u64; SLAB_BITMAP_WORDS],
+    live: u16,
+}
+
+/// Bounded sub-allocator of 2-query timestamp slices over shared slab pools:
+/// allocates from low-index slabs first in O(1) via `trailing_zeros()`,
+/// rejects unknown pools and duplicate releases as invariant violations,
+/// retains one warm slab across queue drains, and reclaims any fully idle
+/// (`live == 0`) overflow slabs on retirement.
+struct TimestampSlabs<P> {
+    slabs: Vec<TimestampSlab<P>>,
+    queries_per_slab: u32,
+}
+
+impl<P: Copy + Eq> TimestampSlabs<P> {
+    fn new(queries_per_slab: u32) -> Self {
+        assert!(
+            queries_per_slab >= 2
+                && queries_per_slab % 2 == 0
+                && (queries_per_slab / 2) as usize <= MAX_SLAB_SLOTS,
+            "queries_per_slab ({queries_per_slab}) must be an even count in 2..={TIMESTAMP_SLAB_QUERIES}"
+        );
+        Self { slabs: Vec::new(), queries_per_slab }
+    }
+
+    fn slots_per_slab(&self) -> usize {
+        (self.queries_per_slab / 2) as usize
+    }
+
+    fn alloc<E>(&mut self, create: impl FnOnce(u32) -> Result<P, E>) -> Result<(P, u32), E> {
+        let slots = self.slots_per_slab();
+        for slab in &mut self.slabs {
+            if usize::from(slab.live) == slots {
+                continue;
+            }
+            for (word_idx, word) in slab.free.iter_mut().enumerate() {
+                if *word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    *word &= !(1u64 << bit);
+                    slab.live += 1;
+                    return Ok((slab.pool, ((word_idx * 64 + bit) * 2) as u32));
+                }
+            }
+            unreachable!("timestamp slab with live < slots must have a free bit");
+        }
+        let pool = create(self.queries_per_slab)?;
+        let mut free = [0u64; SLAB_BITMAP_WORDS];
+        for (word_idx, word) in free.iter_mut().enumerate() {
+            let valid = slots.saturating_sub(word_idx * 64).min(64);
+            *word = match valid {
+                0 => 0,
+                64 => u64::MAX,
+                n => (1u64 << n) - 1,
+            };
+        }
+        // Slot 0 is allocated immediately.
+        free[0] &= !1u64;
+        self.slabs.push(TimestampSlab { pool, free, live: 1 });
+        Ok((pool, 0))
+    }
+
+    fn release(&mut self, pool: P, first: u32) {
+        assert!(first % 2 == 0, "timestamp slab offset ({first}) must be even");
+        let slot = (first / 2) as usize;
+        assert!(
+            slot < self.slots_per_slab(),
+            "timestamp slab slot ({slot}) out of bounds ({})",
+            self.slots_per_slab()
+        );
+        let slab = self
+            .slabs
+            .iter_mut()
+            .find(|slab| slab.pool == pool)
+            .expect("timestamp slab release for unknown query pool");
+        let mask = 1u64 << (slot % 64);
+        let word = &mut slab.free[slot / 64];
+        assert!(
+            (*word & mask) == 0,
+            "timestamp slab slice (offset {first}) released twice"
+        );
+        *word |= mask;
+        slab.live = slab
+            .live
+            .checked_sub(1)
+            .expect("timestamp slab live count underflow");
+    }
+
+    fn reclaim_overflow(&mut self, mut destroy: impl FnMut(P)) {
+        let mut idx = self.slabs.len();
+        while self.slabs.len() > 1 && idx > 0 {
+            idx -= 1;
+            if self.slabs[idx].live == 0 {
+                let slab = self.slabs.remove(idx);
+                destroy(slab.pool);
+            }
+        }
+    }
+
+    fn drain_all(&mut self, mut destroy: impl FnMut(P)) {
+        for slab in self.slabs.drain(..) {
+            destroy(slab.pool);
+        }
+    }
+}
+
 /// Submission-side state recorded under one lock: command buffers, query
-/// pools and argument chunks of finished submissions awaiting reuse.
+/// pools and retired submissions awaiting completion.
 pub(crate) struct Recording {
     pub(crate) pool: vk::CommandPool,
     free_commands: Vec<vk::CommandBuffer>,
+    /// Dedicated variable-size query pools for `Timed` batches.
     free_queries: Vec<(vk::QueryPool, u32)>,
-    free_chunks: Vec<Range>,
-    retired: Vec<Retired>,
+    /// Shared slab query pools (`TIMESTAMP_SLAB_QUERIES` each), retaining one
+    /// warm slab and reclaiming fully idle overflow slabs on retirement.
+    timestamp_slabs: TimestampSlabs<vk::QueryPool>,
+    retired: Vec<(Retired, Weak<Opened>)>,
 }
 
 impl Recording {
-    /// Return an unused primary command buffer.
-    pub(crate) fn free_command(&mut self, command: vk::CommandBuffer) {
+    /// Return an unused primary command buffer, freeing excess beyond
+    /// [`free_command_cap`].
+    pub(crate) fn free_command(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
         self.free_commands.push(command);
+        let excess = trim_to_cap(&mut self.free_commands, free_command_cap(self.retired.len()));
+        if !excess.is_empty() {
+            unsafe { device.free_command_buffers(self.pool, &excess) };
+        }
+    }
+}
+
+/// A pooled primary command buffer the device's own work records, retired
+/// for reuse when it drops, on every path: at once while nothing was
+/// submitted, else once the timeline reaches the submission's value.
+struct Primary<'a> {
+    device: &'a Device,
+    command: vk::CommandBuffer,
+    /// The submission's timeline value; 0 until it is submitted.
+    value: u64,
+}
+
+impl<'a> Primary<'a> {
+    fn take(device: &'a Device) -> Result<Self, ExecutionError> {
+        let command = device.command(&mut *device.recording()?, vk::CommandBufferLevel::PRIMARY)?;
+        Ok(Self { device, command, value: 0 })
+    }
+}
+
+impl Drop for Primary<'_> {
+    fn drop(&mut self) {
+        self.device.retire(Retired {
+            value: self.value,
+            command: Some(RetiredCommand::Primary(self.command)),
+            queries: None,
+            arguments: Vec::new(),
+            _wait_owners: Vec::new(),
+        });
     }
 }
 
 /// Bytes of one argument chunk.
 pub(crate) const ARGUMENT_CHUNK_BYTES: u64 = 256 << 10;
+
+/// Maximum submissions held on the host behind a shut gate before new batches
+/// wait on `handover` for room. Large enough for an entire multi-layer model
+/// step to enqueue behind its first park, small enough to keep live driver
+/// command buffers (and their kernel IB BOs / mappings) bounded so flooding
+/// behind a park applies backpressure instead of exhausting driver pools.
+pub(crate) const MAX_HELD_SUBMISSIONS: usize = 512;
 
 pub(crate) struct Queue {
     raw: vk::Queue,
@@ -121,15 +552,58 @@ pub(crate) struct Queue {
     /// The queue refused the submission of this value: it and every later
     /// one fail with its refusal's error.
     refused: Option<(u64, Refusal)>,
+    /// Ranges `(from, through, error)` that failed with a transient capacity
+    /// refusal (`ExecutionError::DeviceRefused`, e.g. `vkQueueSubmit2` OOM)
+    /// and were never handed to Vulkan. Waiters for values in `from..=through`
+    /// observe `error` once `from - 1` completes, without poisoning subsequent
+    /// submissions `> through` after VRAM relief.
+    transient_refusals: Vec<(u64, u64, ExecutionError)>,
 }
 
 impl Queue {
     /// The queue's refusal of `value`, where it refused it or one before
     /// it held ([`Inner::refuse`]).
     fn refused(&self, value: u64) -> Result<(), ExecutionError> {
-        match &self.refused {
-            Some((from, refusal)) if *from <= value => Err(refusal.error().clone()),
-            _ => Ok(()),
+        if let Some((from, refusal)) = &self.refused {
+            if *from <= value {
+                return Err(refusal.error().clone());
+            }
+        }
+        if let Some((_, _, error)) = self
+            .transient_refusals
+            .iter()
+            .find(|(from, through, _)| *from <= value && value <= *through)
+        {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    /// The highest timeline value `<= value` actually handed to Vulkan (not
+    /// part of any transient capacity-refused range). Waiting for this value
+    /// guarantees every prior submission has completed without requiring a
+    /// dummy `vkQueueSubmit2` under OOM.
+    fn wait_target(&self, value: u64) -> u64 {
+        let mut target = value;
+        while let Some(&(from, _, _)) = self
+            .transient_refusals
+            .iter()
+            .find(|&&(from, through, _)| from <= target && target <= through)
+        {
+            target = from.saturating_sub(1);
+        }
+        target
+    }
+
+    /// Record a transient capacity refusal covering `value..queue.next` and
+    /// drop any held submissions behind it without permanently poisoning the
+    /// queue for later retries.
+    fn record_transient_refusal(&mut self, value: u64, error: ExecutionError) {
+        self.held.clear();
+        self.waiting = None;
+        let through = self.next.saturating_sub(1);
+        if value <= through {
+            self.transient_refusals.push((value, through, error));
         }
     }
 
@@ -141,6 +615,12 @@ impl Queue {
             Some((from, Refusal::Lost(lost))) if *from <= value => Err(lost.clone()),
             _ => Ok(()),
         }
+    }
+
+    /// Whether a host-gated submission is currently parked in the driver
+    /// (`waiting`) or any later submission is held behind one (`held`).
+    fn is_host_gated(&self) -> bool {
+        self.waiting.is_some() || !self.held.is_empty()
     }
 }
 
@@ -185,12 +665,592 @@ pub(crate) struct Stamps {
 struct Held {
     command: vk::CommandBuffer,
     value: u64,
+    /// Host-signalled gate waits (`HostTimeline<Gate>`), tracked in
+    /// `queue.waiting` so no "wait before signal" piles up in the driver.
     waits: Vec<(vk::Semaphore, u64)>,
+    /// Device-signalled timeline waits (e.g. `TransferQueue` on `side_family`,
+    /// whose signal is already pending in the driver). Passed to
+    /// `vkQueueSubmit2` without triggering the host-gate hold.
+    device_waits: Vec<(vk::Semaphore, u64)>,
     signals: Vec<(vk::Semaphore, u64)>,
     handed: Handed,
 }
 
+/// Block while `queue.held` is at or above `limit` until a release drains
+/// entries, the queue refuses, or the device is lost.
+fn wait_for_held_room(
+    queue: &Mutex<Queue>,
+    handover: &Condvar,
+    lost: &OnceLock<ExecutionError>,
+    limit: usize,
+) -> Result<(), ExecutionError> {
+    let mut queue = queue.lock().expect("queue lock is never poisoned");
+    loop {
+        if let Some(error) = lost.get() {
+            return Err(error.clone());
+        }
+        if let Some((_, refusal)) = &queue.refused {
+            return Err(refusal.error().clone());
+        }
+        if queue.held.len() < limit {
+            return Ok(());
+        }
+        queue = handover
+            .wait(queue)
+            .expect("queue lock is never poisoned");
+    }
+}
+
+/// Block while any host-gated submission is parked in `queue.waiting` or any
+/// submission is held behind one in `queue.held`, until every host gate opens
+/// and drains the hold, the queue refuses, or the device is lost.
+fn wait_for_host_gates_open(
+    queue: &Mutex<Queue>,
+    handover: &Condvar,
+    lost: &OnceLock<ExecutionError>,
+) -> Result<(), ExecutionError> {
+    let mut queue = queue.lock().expect("queue lock is never poisoned");
+    loop {
+        if let Some(error) = lost.get() {
+            return Err(error.clone());
+        }
+        if let Some((_, refusal)) = &queue.refused {
+            return Err(refusal.error().clone());
+        }
+        if !queue.is_host_gated() {
+            return Ok(());
+        }
+        queue = handover
+            .wait(queue)
+            .expect("queue lock is never poisoned");
+    }
+}
+
+/// Advance `queue`'s waiting and held submissions using the provided gate
+/// query, submit, handover-notify, and refusal hooks.
+///
+/// `queue.waiting` is only recorded after `submit` succeeds, and is cleared on
+/// gate-query failure so a refused submission or failed query never leaves a
+/// `HostTimeline` semaphore handle in `queue.waiting` past its owner's drop.
+fn release_queue(
+    queue: &mut Queue,
+    opening: GateOpening,
+    mut raised: impl FnMut(&[(vk::Semaphore, u64)]) -> Result<bool, ExecutionError>,
+    mut submit: impl FnMut(&Held) -> Result<(), ExecutionError>,
+    mut notify: impl FnMut(),
+    mut refuse: impl FnMut(&mut Queue, u64, ExecutionError),
+) {
+    if let Some((gates, _)) = &queue.waiting {
+        match raised(gates) {
+            Ok(true) => {
+                let (_, stamps) = queue.waiting.take().expect("a waiting submission");
+                stamps
+                    .opened
+                    .set((Instant::now(), opening))
+                    .expect("a waiting submission opens once");
+                notify();
+            }
+            Ok(false) => {}
+            Err(failed) => {
+                queue.waiting = None;
+                let value = queue.held.front().map_or(queue.next, |held| held.value);
+                refuse(queue, value, failed);
+                return;
+            }
+        }
+    }
+    while let Some(held) = queue.held.front() {
+        if queue.waiting.is_some() {
+            return;
+        }
+        let gates_raised = match raised(&held.waits) {
+            Ok(raised) => raised,
+            Err(failed) => {
+                let value = held.value;
+                refuse(queue, value, failed);
+                return;
+            }
+        };
+        let held = queue.held.pop_front().expect("a held submission is first");
+        notify();
+        if let Err(refused) = submit(&held) {
+            refuse(queue, held.value, refused);
+            return;
+        }
+        if !gates_raised {
+            queue.waiting = Some((held.waits, held.handed));
+            return;
+        }
+    }
+}
+
+/// Whether a staging command pool and buffer range are safe to destroy when an
+/// [`Opened`] drops: either no transfer is in flight (`last_value == 0`), the
+/// timeline wait confirmed completion, or the device is lost (Vulkan permits
+/// destroying objects after `VK_ERROR_DEVICE_LOST`). On a non-`DeviceLost`
+/// wait failure, the submission may still be in flight, so destruction is
+/// skipped to prevent Vulkan UB/UAF.
+fn staging_safe_to_destroy(
+    last_value: u64,
+    wait: impl FnOnce(u64) -> Result<(), ExecutionError>,
+) -> bool {
+    last_value == 0
+        || match wait(last_value) {
+            Ok(()) | Err(ExecutionError::DeviceLost(_)) => true,
+            Err(_) => false,
+        }
+}
+
+/// Wait for and reset a side-queue fence if dirty, clearing `fence_dirty` only
+/// once both wait and reset succeed. If `wait` fails, `reset` is skipped so a
+/// fence with a pending signal operation is never reset.
+fn clean_dirty_fence(
+    fence_dirty: &mut bool,
+    wait: impl FnOnce() -> Result<(), ExecutionError>,
+    reset: impl FnOnce() -> Result<(), ExecutionError>,
+) -> Result<(), ExecutionError> {
+    if !*fence_dirty {
+        return Ok(());
+    }
+    wait()?;
+    reset()?;
+    *fence_dirty = false;
+    Ok(())
+}
+
+/// Poll interval for bounded Vulkan waits (`vkWaitSemaphores` /
+/// `vkWaitForFences`): short enough that device loss observed by another
+/// thread or a silent Windows WDDM `Kernel_141` TDR (where `amdvlk64.dll`
+/// spins inside `vkWaitSemaphores(..., u64::MAX)` without returning
+/// `VK_ERROR_DEVICE_LOST`) is noticed promptly, while normal sub-second
+/// completions return on the first wait with zero extra driver calls.
+const WAIT_POLL_CHUNK: Duration = Duration::from_secs(1);
+
+/// Maximum zero-progress duration while not parked on a host gate before a
+/// Vulkan timeline/fence wait declares the device lost. Far above the Windows
+/// WDDM TDR delay (2 s default) and Linux `amdgpu` lockup timeout (10 s), and
+/// reset whenever the timeline counter makes forward progress, so long
+/// multi-submission pipelines never trip it while a silently TDR-wedged queue
+/// exits cleanly instead of burning 100% CPU forever.
+const WAIT_STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// Maximum grace period for post-completion timestamp queries to become
+/// visible to `vkGetQueryPoolResults` (without `VK_QUERY_RESULT_WAIT_BIT`).
+///
+/// On healthy GPUs, timestamps are already written once the submission's
+/// timeline semaphore signals (or become host-visible within microseconds).
+/// On a Linux RADV / `amdgpu` GPU ring reset, the kernel signals the fence
+/// without executing the trailing `vkCmdWriteTimestamp2`, causing
+/// `VK_QUERY_RESULT_WAIT_BIT` to spin inside RADV for 120 seconds. Bounding
+/// this post-completion grace poll to 50 ms detects the lost ring immediately
+/// while tolerating benign visibility lag.
+const QUERY_RESULT_GRACE_LIMIT: Duration = Duration::from_millis(50);
+
+/// Initial and ceiling backoff sleeps when a post-completion timestamp query
+/// briefly returns `VK_NOT_READY`.
+const QUERY_RESULT_INITIAL_POLL_SLEEP: Duration = Duration::from_micros(100);
+const QUERY_RESULT_MAX_POLL_SLEEP: Duration = Duration::from_millis(2);
+
+/// Poll a non-blocking `vkGetQueryPoolResults(..., TYPE_64)` call after its
+/// submission has already signalled completion. Returns immediately on the
+/// first `Ok(())` without consulting the clock; tolerates transient
+/// `VK_NOT_READY` up to `grace_limit`; fails immediately on any other Vulkan
+/// error or once `grace_limit` expires.
+#[allow(clippy::too_many_arguments)]
+fn poll_query_timestamps_after_completion(
+    grace_limit: Duration,
+    mut check_lost: impl FnMut() -> Result<(), ExecutionError>,
+    mut read_once: impl FnMut() -> Result<(), vk::Result>,
+    mut now: impl FnMut() -> Instant,
+    mut pause: impl FnMut(Duration),
+    on_vk_error: impl FnOnce(vk::Result) -> ExecutionError,
+    on_not_ready_timeout: impl FnOnce(Duration) -> ExecutionError,
+) -> Result<(), ExecutionError> {
+    check_lost()?;
+    match read_once() {
+        Ok(()) => return Ok(()),
+        Err(vk::Result::NOT_READY) => {}
+        Err(other) => return Err(on_vk_error(other)),
+    }
+    let started = now();
+    let mut delay = QUERY_RESULT_INITIAL_POLL_SLEEP;
+    loop {
+        check_lost()?;
+        let elapsed = now().saturating_duration_since(started);
+        if elapsed >= grace_limit {
+            return Err(on_not_ready_timeout(elapsed));
+        }
+        let remaining = grace_limit.saturating_sub(elapsed);
+        pause(delay.min(remaining));
+        delay = (delay * 2).min(QUERY_RESULT_MAX_POLL_SLEEP);
+        check_lost()?;
+        match read_once() {
+            Ok(()) => return Ok(()),
+            Err(vk::Result::NOT_READY) => {}
+            Err(other) => return Err(on_vk_error(other)),
+        }
+    }
+}
+
+/// Why a bounded Vulkan wait declared the device lost without an explicit
+/// `VK_ERROR_DEVICE_LOST` return code.
+enum WaitAbort {
+    /// No forward GPU progress for `Duration` while unparked.
+    Stalled(Duration),
+    /// A monotonically non-decreasing Vulkan timeline semaphore counter moved
+    /// backwards (e.g. `3144 -> 0` after a silent Windows WDDM `Kernel_141` TDR).
+    Regressed { prev: u64, current: u64 },
+}
+
+/// Poll a bounded Vulkan wait until it completes, fails, sees device loss, sees
+/// a regressed timeline counter, or makes no forward progress for `stall_limit`
+/// while not parked on a host gate.
+#[allow(clippy::too_many_arguments)]
+fn poll_bounded_wait(
+    chunk: Duration,
+    stall_limit: Duration,
+    mut check_lost: impl FnMut() -> Result<(), ExecutionError>,
+    mut wait_chunk: impl FnMut(Duration) -> Result<bool, ExecutionError>,
+    mut progress: impl FnMut() -> Result<Option<u64>, ExecutionError>,
+    mut parked_on_host: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
+    on_abort: impl FnOnce(WaitAbort) -> ExecutionError,
+) -> Result<(), ExecutionError> {
+    check_lost()?;
+    let mut stalled_since = now();
+    let mut last_progress: Option<u64> = None;
+    loop {
+        if wait_chunk(chunk)? {
+            return Ok(());
+        }
+        check_lost()?;
+        let current_time = now();
+        if parked_on_host() {
+            stalled_since = current_time;
+            last_progress = None;
+            continue;
+        }
+        if let Some(value) = progress()? {
+            match last_progress {
+                None => last_progress = Some(value),
+                Some(prev) if value < prev => {
+                    return Err(on_abort(WaitAbort::Regressed { prev, current: value }));
+                }
+                Some(prev) if value > prev => {
+                    last_progress = Some(value);
+                    stalled_since = current_time;
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        let elapsed = current_time.saturating_duration_since(stalled_since);
+        if elapsed >= stall_limit {
+            return Err(on_abort(WaitAbort::Stalled(elapsed)));
+        }
+    }
+}
+
 impl Inner {
+    /// Whether any Vulkan call on this logical device has observed
+    /// `VK_ERROR_DEVICE_LOST`.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.get().is_some()
+    }
+
+    /// Return the recorded device loss if this logical device has been lost.
+    fn check_lost(&self) -> Result<(), ExecutionError> {
+        match self.lost.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Record device loss under `queue`, draining held submissions and waking
+    /// every thread waiting on `handover`. Also detaches the logical device's
+    /// `VkInstance` from the process cache so subsequent opens recover on a
+    /// fresh instance rather than reusing a pre-TDR poisoned one.
+    fn lose_locked(&self, queue: &mut Queue, error: ExecutionError) -> ExecutionError {
+        let first = self.lost.get_or_init(|| error).clone();
+        crate::instance::invalidate(&self.instance);
+        queue.held.clear();
+        queue.waiting = None;
+        queue.refused = Some((0, Refusal::Lost(first.clone())));
+        self.handover.notify_all();
+        first
+    }
+
+    /// Record device loss on this logical device, waking any blocked waiters.
+    pub(crate) fn lose(&self, error: ExecutionError) -> ExecutionError {
+        let mut queue = self.queue.lock().expect("queue lock is never poisoned");
+        self.lose_locked(&mut queue, error)
+    }
+
+    /// Classify one Vulkan error code with this logical device's memory budget
+    /// and object limits: device loss stays `DeviceLost`, memory/object
+    /// exhaustion (`ERROR_OUT_OF_DEVICE_MEMORY`, `ERROR_OUT_OF_HOST_MEMORY`,
+    /// `ERROR_MEMORY_MAP_FAILED`, `ERROR_TOO_MANY_OBJECTS`) maps to
+    /// `DeviceRefused`, and any other error maps to `SubmissionFailed`.
+    pub(crate) fn classify(&self, error: vk::Result, what: &str) -> ExecutionError {
+        classify_vk_error(
+            error,
+            what,
+            0,
+            || {
+                let budget = self.memory.memory_budget();
+                seismic_compiler::errors::RefusalReading::HeapBudget {
+                    budget: budget.heap_budget_bytes,
+                    usage: budget.heap_usage_bytes,
+                }
+            },
+            || (self.memory.object_limit(), self.memory.objects()),
+            ExecutionError::SubmissionFailed,
+        )
+    }
+
+    /// Execute one Vulkan call against this logical device, enforcing the
+    /// single device-wide lost state on entry, transitioning to lost on
+    /// `VK_ERROR_DEVICE_LOST`, and classifying memory/object exhaustion as
+    /// `ExecutionError::DeviceRefused`. Must not be called while holding
+    /// `self.queue`.
+    pub(crate) fn vk<T>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&ash::Device) -> Result<T, vk::Result>,
+    ) -> Result<T, ExecutionError> {
+        self.check_lost()?;
+        match f(&self.device) {
+            Ok(value) => Ok(value),
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                let error = ExecutionError::DeviceLost(format!("{what}: {}", vk::Result::ERROR_DEVICE_LOST));
+                Err(self.lose(error))
+            }
+            Err(other) => Err(self.classify(other, what)),
+        }
+    }
+
+    /// Read `count` 64-bit timestamp query results starting at `first` from
+    /// `pool` after the submission that wrote them has already completed.
+    ///
+    /// Queries with `VK_QUERY_RESULT_64_BIT` only (no `WAIT_BIT`) so a Linux
+    /// RADV / `amdgpu` GPU ring reset that signalled the submission's fence
+    /// without executing the trailing timestamp write trips `DeviceLost`
+    /// within [`QUERY_RESULT_GRACE_LIMIT`] instead of stalling 120 seconds.
+    pub(crate) fn query_timestamps_after_completion(
+        &self,
+        pool: vk::QueryPool,
+        first: u32,
+        count: u32,
+    ) -> Result<Vec<u64>, ExecutionError> {
+        self.check_lost()?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut values = vec![0u64; count as usize];
+        poll_query_timestamps_after_completion(
+            QUERY_RESULT_GRACE_LIMIT,
+            || self.check_lost(),
+            || unsafe {
+                self.device.get_query_pool_results(
+                    pool,
+                    first,
+                    &mut values,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            },
+            Instant::now,
+            std::thread::sleep,
+            |error| match error {
+                vk::Result::ERROR_DEVICE_LOST => self.lose(ExecutionError::DeviceLost(format!(
+                    "vkGetQueryPoolResults: {error}"
+                ))),
+                other => self.classify(other, "vkGetQueryPoolResults"),
+            },
+            |elapsed| {
+                self.lose(ExecutionError::DeviceLost(format!(
+                    "vkGetQueryPoolResults: timestamp queries {first}..{} remained VK_NOT_READY for {}ms after submission completion (possible GPU ring reset / device loss)",
+                    first.saturating_add(count),
+                    elapsed.as_millis(),
+                )))
+            },
+        )?;
+        Ok(values)
+    }
+
+    /// Variant of [`Self::vk`] safe to call while `self.queue` is already held
+    /// (does not re-lock `self.queue`; callers route `DeviceLost` to
+    /// [`Self::lose_locked`] / [`Self::refuse`]).
+    fn vk_locked<T>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&ash::Device) -> Result<T, vk::Result>,
+    ) -> Result<T, ExecutionError> {
+        self.check_lost()?;
+        match f(&self.device) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(self.classify(error, what)),
+        }
+    }
+
+    /// Wait at most `timeout` for timeline `semaphore` to reach `value`,
+    /// enforcing the single device-wide lost state before, after timeout,
+    /// and on error. Must not be called while holding `self.queue`.
+    pub(crate) fn wait_semaphore(
+        &self,
+        semaphore: vk::Semaphore,
+        value: u64,
+        timeout: std::time::Duration,
+    ) -> Result<bool, ExecutionError> {
+        self.check_lost()?;
+        let semaphores = [semaphore];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        let nanoseconds = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        match unsafe { self.device.wait_semaphores(&info, nanoseconds) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => {
+                self.check_lost()?;
+                Ok(false)
+            }
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                let error = ExecutionError::DeviceLost(format!(
+                    "vkWaitSemaphores: {}",
+                    vk::Result::ERROR_DEVICE_LOST
+                ));
+                Err(self.lose(error))
+            }
+            Err(other) => Err(self.classify(other, "vkWaitSemaphores")),
+        }
+    }
+
+    /// Wait for timeline `semaphore` to reach `target`, polling in bounded
+    /// chunks so device loss or a silent Windows WDDM `Kernel_141` TDR (where
+    /// `amdvlk64.dll` stalls `vkWaitSemaphores` or returns regressed / garbage
+    /// `u64::MAX` counter values without returning `VK_ERROR_DEVICE_LOST`)
+    /// cannot wedge the worker forever.
+    pub(crate) fn wait_timeline_bounded(
+        &self,
+        semaphore: vk::Semaphore,
+        target: u64,
+        may_park_on_host: bool,
+        mut max_submitted: impl FnMut() -> u64,
+    ) -> Result<(), ExecutionError> {
+        poll_bounded_wait(
+            WAIT_POLL_CHUNK,
+            WAIT_STALL_LIMIT,
+            || self.check_lost(),
+            |timeout| self.wait_semaphore(semaphore, target, timeout),
+            || {
+                let current = self.vk("vkGetSemaphoreCounterValue", |device| unsafe {
+                    device.get_semaphore_counter_value(semaphore)
+                })?;
+                let bound = max_submitted().max(target);
+                if current > bound {
+                    return Err(self.lose(ExecutionError::DeviceLost(format!(
+                        "vkGetSemaphoreCounterValue: timeline semaphore counter {current} exceeded submitted bound {bound} (possible silent driver TDR / device reset)"
+                    ))));
+                }
+                Ok(Some(current))
+            },
+            || {
+                may_park_on_host
+                    && self
+                        .queue
+                        .lock()
+                        .expect("queue lock is never poisoned")
+                        .waiting
+                        .is_some()
+            },
+            Instant::now,
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => self.lose(ExecutionError::DeviceLost(format!(
+                    "vkWaitSemaphores: timeline semaphore stalled at target {target} for {}s with no GPU progress (possible silent driver TDR / device reset)",
+                    elapsed.as_secs()
+                ))),
+                WaitAbort::Regressed { prev, current } => self.lose(ExecutionError::DeviceLost(format!(
+                    "vkGetSemaphoreCounterValue: timeline semaphore counter regressed from {prev} to {current} while awaiting {target} (possible silent driver TDR / device reset)"
+                ))),
+            },
+        )
+    }
+
+    /// Wait for `fence` to signal in bounded chunks, detecting device loss or
+    /// a silent driver TDR instead of spinning forever on `u64::MAX`.
+    fn wait_fence_bounded(&self, fence: vk::Fence) -> Result<(), ExecutionError> {
+        poll_bounded_wait(
+            WAIT_POLL_CHUNK,
+            WAIT_STALL_LIMIT,
+            || self.check_lost(),
+            |timeout| {
+                self.check_lost()?;
+                let nanoseconds = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+                match unsafe { self.device.wait_for_fences(&[fence], true, nanoseconds) } {
+                    Ok(()) => Ok(true),
+                    Err(vk::Result::TIMEOUT) => {
+                        self.check_lost()?;
+                        Ok(false)
+                    }
+                    Err(vk::Result::ERROR_DEVICE_LOST) => {
+                        let error = ExecutionError::DeviceLost(format!(
+                            "vkWaitForFences: {}",
+                            vk::Result::ERROR_DEVICE_LOST
+                        ));
+                        Err(self.lose(error))
+                    }
+                    Err(other) => Err(self.classify(other, "vkWaitForFences")),
+                }
+            },
+            || Ok(None),
+            || false,
+            Instant::now,
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => self.lose(ExecutionError::DeviceLost(format!(
+                    "vkWaitForFences: fence stalled for {}s with no GPU progress (possible silent driver TDR / device reset)",
+                    elapsed.as_secs()
+                ))),
+                WaitAbort::Regressed { .. } => unreachable!("fence waits report no timeline counter"),
+            },
+        )
+    }
+
+    /// Wait for the submission that took `value` to end, run or refused,
+    /// so the device uses nothing it used any more.
+    pub(crate) fn ended(&self, value: u64) -> Result<(), ExecutionError> {
+        let queue = self.queue.lock().expect("queue lock is never poisoned");
+        #[cfg(test)]
+        if queue.held.front().is_some_and(|held| held.value <= value) {
+            if let Some(notify) = self
+                .on_handover_wait
+                .lock()
+                .expect("handover hook lock is never poisoned")
+                .take()
+            {
+                let _ = notify.send(());
+            }
+        }
+        let queue = self
+            .handover
+            .wait_while(queue, |queue| {
+                !self.is_lost() && queue.held.front().is_some_and(|held| held.value <= value)
+            })
+            .expect("queue lock is never poisoned");
+        queue.lost(value)?;
+        let target = queue.wait_target(value);
+        drop(queue);
+        if target == 0 {
+            return Ok(());
+        }
+        self.wait_timeline_bounded(self.timeline, target, true, || {
+            self.queue
+                .lock()
+                .expect("queue lock is never poisoned")
+                .next
+                .saturating_sub(1)
+        })
+    }
+
     /// Give the queue every held submission, in order, up to and including
     /// the first whose gates are not all raised, unless one handed to it
     /// still waits on the host. That one waits on the host inside the
@@ -207,50 +1267,28 @@ impl Inner {
     /// every one behind it (or, with none held, the next taken): the device
     /// cannot make progress, and no gate is read as raised.
     fn release(&self, queue: &mut Queue, opening: GateOpening) {
-        let raised = |gates: &[(vk::Semaphore, u64)]| -> Result<bool, ExecutionError> {
-            for &(semaphore, value) in gates {
-                let reached = call(
-                    unsafe { self.device.get_semaphore_counter_value(semaphore) },
-                    "vkGetSemaphoreCounterValue",
-                )?;
-                if reached < value {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        if let Some((gates, _)) = &queue.waiting {
-            match raised(gates) {
-                Ok(true) => {
-                    let (_, stamps) = queue.waiting.take().expect("a waiting submission");
-                    stamps.opened.set((Instant::now(), opening)).expect("a waiting submission opens once");
-                }
-                Ok(false) => {}
-                Err(failed) => {
-                    let value = queue.held.front().map_or(queue.next, |held| held.value);
-                    return self.refuse(queue, value, failed);
-                }
-            }
+        if self.is_lost() {
+            return;
         }
-        while let Some(held) = queue.held.front() {
-            if queue.waiting.is_some() {
-                return;
-            }
-            match raised(&held.waits) {
-                Ok(true) => {}
-                Ok(false) => queue.waiting = Some((held.waits.clone(), held.handed.clone())),
-                Err(failed) => {
-                    let value = held.value;
-                    return self.refuse(queue, value, failed);
+        let raw = queue.raw;
+        release_queue(
+            queue,
+            opening,
+            |gates| {
+                for &(semaphore, value) in gates {
+                    let reached = self.vk_locked("vkGetSemaphoreCounterValue", |device| unsafe {
+                        device.get_semaphore_counter_value(semaphore)
+                    })?;
+                    if reached < value {
+                        return Ok(false);
+                    }
                 }
-            }
-            let held = queue.held.pop_front().expect("a held submission is first");
-            self.handover.notify_all();
-            if let Err(refused) = self.submit_now(queue.raw, &held) {
-                self.refuse(queue, held.value, refused);
-                return;
-            }
-        }
+                Ok(true)
+            },
+            |held| self.submit_now(raw, held),
+            || self.handover.notify_all(),
+            |queue, value, error| self.refuse(queue, value, error),
+        );
     }
 
     fn submit_now(&self, raw: vk::Queue, held: &Held) -> Result<(), ExecutionError> {
@@ -267,10 +1305,18 @@ impl Inner {
         // that read what the host wrote before signaling it included,
         // starts before it (Vulkan spec, "Semaphore Waiting": the wait's second
         // synchronization scope is limited to the stages of its mask).
+        // A device-signalled semaphore wait (e.g. side-queue DMA) makes the
+        // producer's writes visible to compute shaders, indirect dispatch
+        // grids, and any batch transfer/rebind before those stages begin.
         let wait = held
             .waits
             .iter()
             .map(semaphore(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_COMMANDS))
+            .chain(held.device_waits.iter().map(semaphore(
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::DRAW_INDIRECT
+                    | vk::PipelineStageFlags2::TRANSFER,
+            )))
             .collect::<Vec<_>>();
         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(held.command)];
         let submit = vk::SubmitInfo2::default()
@@ -278,10 +1324,9 @@ impl Inner {
             .wait_semaphore_infos(&wait)
             .signal_semaphore_infos(&signal);
         let handing = Instant::now();
-        call(
-            unsafe { self.device.queue_submit2(raw, &[submit], vk::Fence::null()) },
-            "vkQueueSubmit2",
-        )?;
+        self.vk_locked("vkQueueSubmit2", |device| unsafe {
+            device.queue_submit2(raw, &[submit], vk::Fence::null())
+        })?;
         held.handed
             .handed
             .set((handing, Instant::now()))
@@ -301,7 +1346,21 @@ impl Inner {
     /// taken belongs to a submission handed over, which signals it itself,
     /// and a timeline signal must exceed the value it raises from.
     fn refuse(&self, queue: &mut Queue, value: u64, refused: ExecutionError) {
+        if matches!(refused, ExecutionError::DeviceLost(_)) {
+            self.lose_locked(queue, refused);
+            return;
+        }
+        if matches!(refused, ExecutionError::DeviceRefused { .. }) {
+            // Transient capacity refusal (e.g. RADV `vkQueueSubmit2` ENOMEM):
+            // avoid issuing a dummy `vkQueueSubmit2` (which would also OOM and
+            // falsely poison the device as lost) and keep the queue usable for
+            // retries after VRAM reclamation.
+            queue.record_transient_refusal(value, refused);
+            self.handover.notify_all();
+            return;
+        }
         queue.held.clear();
+        queue.waiting = None;
         if value == queue.next {
             queue.refused = Some((value, Refusal::Raised(refused)));
             self.handover.notify_all();
@@ -313,17 +1372,23 @@ impl Inner {
             .value(last)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let submit = vk::SubmitInfo2::default().signal_semaphore_infos(&signal);
-        let refusal = match call(
+        match call(
             unsafe { self.device.queue_submit2(queue.raw, &[submit], vk::Fence::null()) },
             "vkQueueSubmit2",
         ) {
-            Ok(()) => Refusal::Raised(refused),
-            Err(lost) => Refusal::Lost(ExecutionError::DeviceLost(format!(
-                "{refused}, and raising the timeline past the refused submissions then failed: {lost}"
-            ))),
-        };
-        queue.refused = Some((value, refusal));
-        self.handover.notify_all();
+            Ok(()) => {
+                queue.refused = Some((value, Refusal::Raised(refused)));
+                self.handover.notify_all();
+            }
+            Err(lost) => {
+                self.lose_locked(
+                    queue,
+                    ExecutionError::DeviceLost(format!(
+                        "{refused}, and raising the timeline past the refused submissions then failed: {lost}"
+                    )),
+                );
+            }
+        }
     }
 }
 
@@ -334,11 +1399,15 @@ struct Side {
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Set once `queue_submit2` submits `command` with `fence`, cleared only
+    /// after both `wait_for_fences` and `reset_fences` succeed. While true,
+    /// `command` may be in flight or `fence` may still be signaled.
+    fence_dirty: bool,
 }
 
 pub(crate) struct Inner {
     pub(crate) device: ash::Device,
-    pub(crate) facts: Facts,
+    pub(crate) info: DeviceInfo,
     pub(crate) properties: Properties,
     pub(crate) memory: Memory,
     pub(crate) layout: vk::PipelineLayout,
@@ -348,25 +1417,38 @@ pub(crate) struct Inner {
     /// refused: a wait on one held waits on it before the driver does
     /// (`Device::ended`).
     handover: Condvar,
-    /// The family's second queue, where it has one: reservations' chunks
-    /// are zeroed on it (`Inner::zero`) beside work the first runs.
+    /// The first `VK_ERROR_DEVICE_LOST` observed on this logical device, if
+    /// any: device loss in Vulkan is device-wide and irreversible, so every
+    /// queue, timeline and waiter observes it immediately without blocking.
+    lost: OnceLock<ExecutionError>,
+    /// Test hook fired under `self.queue` right before `Device::ended` blocks
+    /// on `self.handover`, so device-loss unblock tests synchronize without
+    /// sleeping.
+    #[cfg(test)]
+    pub(crate) on_handover_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// The family's second queue, where it has one: pool blocks are zeroed
+    /// on it (`Inner::zero`) beside work the first runs.
     side: Option<Mutex<Side>>,
-    /// `VK_EXT_external_memory_host`'s functions, where the device imports
-    /// host memory (`Facts::host_import_alignment`).
-    host_import: Option<ash::ext::external_memory_host::Device>,
-    /// `VK_KHR_map_memory2`'s functions, where the device maps memory at a
-    /// placed host address (`Facts::placed_map_alignment`).
-    placed_maps: Option<ash::khr::map_memory2::Device>,
     /// `VK_KHR_pipeline_executable_properties`' functions, where formed
-    /// pipelines report their statistics (`Facts::pipeline_statistics`).
+    /// pipelines report their statistics (`DeviceInfo::pipeline_statistics`).
     pub(crate) executables: Option<ash::khr::pipeline_executable_properties::Device>,
     recording: Mutex<Recording>,
-    staging: Mutex<Option<Staging>>,
     /// Device memory recorded graphs took (their command memory), measured
     /// while each is recorded: what each recording's own measure leaves to
     /// the others recorded beside it (`DirectGraphBuilder`). The driver's
     /// memory, which `Memory`'s reconciliation charges, holds it.
     pub(crate) graphs: std::sync::atomic::AtomicU64,
+    /// The tables buffer (`seismic_native_library::VULKAN_TABLES`) in the
+    /// device placement, every launch's second push constant: the logical
+    /// device's own memory, like the device object and its pipelines, a
+    /// block the driver's memory holds ([`Memory::driver_block`]), which
+    /// each reconciliation charges to every live open's own entry and no
+    /// ledger admits. Small: the tables' bytes (about 38 KiB of ggml grids,
+    /// codebooks and conversion tables), rounded up to the device's least
+    /// memory object (its heaps over `maxMemoryAllocationCount`). Written
+    /// before any open of the device is returned ([`Device::open`]) and
+    /// released as the device is destroyed (`Inner::drop`).
+    pub(crate) tables: Range,
     /// Dropped after the logical device is destroyed (`Inner::drop`).
     instance: Arc<Instance>,
     /// Ends the destruction once every other field has dropped, last as it
@@ -374,12 +1456,62 @@ pub(crate) struct Inner {
     destroyed: Ends,
 }
 
+/// Per-open state of a [`Device`]: its stores, pools, transfer staging,
+/// reusable argument chunks, and reconciled driver-memory charge. Dropping
+/// the last clone of an open releases its staging, argument chunks, and
+/// driver charge from its [`MemoryStores`] without disturbing other opens
+/// sharing the logical device.
+pub(crate) struct Opened {
+    inner: Arc<Inner>,
+    pub(crate) stores: MemoryStores,
+    pools: DevicePools,
+    staging: Mutex<Option<Staging>>,
+    free_chunks: Mutex<Vec<Range>>,
+    driver_charge: Mutex<Option<Charge>>,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.inner.retire_completed_best_effort();
+        if let Some(staging) = self
+            .staging
+            .get_mut()
+            .expect("staging lock is never poisoned")
+            .take()
+        {
+            if staging_safe_to_destroy(staging.last_value, |value| self.inner.ended(value)) {
+                unsafe { self.inner.device.destroy_command_pool(staging.pool, None) };
+                self.inner.memory.release(&self.inner.device, &staging.range);
+            }
+        }
+        for chunk in self
+            .free_chunks
+            .get_mut()
+            .expect("free chunks lock is never poisoned")
+            .drain(..)
+        {
+            self.inner.memory.release(&self.inner.device, &chunk);
+        }
+        if let Some(mut charge) = self
+            .driver_charge
+            .get_mut()
+            .expect("driver charge lock poisoned")
+            .take()
+        {
+            let bytes = charge.bytes();
+            if bytes > 0 {
+                let change = charge.entry().change();
+                charge.shrink(&change, bytes);
+            }
+        }
+    }
+}
+
 /// An opened Vulkan device.
 #[derive(Clone)]
 pub struct Device {
     pub(crate) inner: Arc<Inner>,
-    /// What the memory allocated through this open is charged to.
-    pub(crate) accounts: Arc<crate::memory::MemoryAccounts>,
+    opened: Arc<Opened>,
 }
 
 /// Memory-budget sample of the device-local heap (`VK_EXT_memory_budget`).
@@ -461,13 +1593,13 @@ impl Inner {
     /// from (`DirectGraphBuilder`), read from `Memory`'s exact snapshot so
     /// no block in transition is ever counted as a graph's.
     pub(crate) fn unheld_mark(&self) -> (u64, u64) {
-        (self.memory.unheld().1, self.graphs.load(std::sync::atomic::Ordering::Relaxed))
+        (self.memory.unheld().1.driver, self.graphs.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// What the driver took since `mark` that no graph recorded meanwhile
     /// accounts for.
     pub(crate) fn unheld_since(&self, (unheld, graphs): (u64, u64)) -> u64 {
-        let grown = self.memory.unheld().1.saturating_sub(unheld);
+        let grown = self.memory.unheld().1.driver.saturating_sub(unheld);
         let recorded = self.graphs.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(graphs);
         grown.saturating_sub(recorded)
     }
@@ -479,30 +1611,37 @@ impl Device {
     ///
     /// A physical device has one logical device at a time, created by an
     /// open when none is held and shared by every open while one is, like
-    /// CUDA's primary context. The last holder of a device (its `Device`s,
-    /// buffers, chunks and reservations) destroys it, never while any of
+    /// CUDA's primary context. The last holder of a device (its `Device`s
+    /// and buffers) destroys it, never while any of
     /// the process's devices creates pipelines ([`creating_pipelines`]), and
     /// an open meanwhile waits for that destruction to end, without the
     /// registry, before creating another.
     ///
-    /// What is allocated through the returned device (buffers, reservations
-    /// and their growth, its staging and argument chunks) is charged to
-    /// `accounts`, and the driver's memory its creation and admissions find
-    /// to their driver account: an open sharing a held logical device
-    /// charges its own to its own, and what others allocated keeps theirs.
+    /// What is allocated through the returned device lies in `stores`: each
+    /// buffer charged to the entry its allocation names, its blocks' free
+    /// space, its staging and argument chunks to their store's own entry,
+    /// and the driver's memory, as each reconciliation finds it
+    /// ([`Device::reconcile_driver_memory`]), to the own entry of the
+    /// device's store ([`MemoryStores::own`]): an open
+    /// sharing a held logical device charges its own to its own, and what
+    /// others allocated keeps theirs.
     ///
     /// The device's properties take its probes as `probed` holds them, what
     /// the measurement job stored for the device and driver version; each
     /// probe not run takes its safe value. Opening runs no probe.
-    pub fn open(uuid: [u8; 16], accounts: crate::memory::MemoryAccounts, probed: &Probed) -> Result<Self, OpenError> {
-        let accounts = Arc::new(accounts);
+    pub fn open(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
         let mut registry = loop {
             let mut registry = registry();
             let Some(index) = registry.opened.iter().position(|(opened, _, _)| *opened == uuid) else {
                 break registry;
             };
             if let Some(inner) = registry.opened[index].1.upgrade() {
-                return Ok(Self { inner, accounts });
+                if !inner.is_lost() {
+                    drop(registry);
+                    return Self::opening(inner, stores);
+                }
+                registry.opened.swap_remove(index);
+                break registry;
             }
             let destroyed = registry.opened[index].2.clone();
             if destroyed.ended() {
@@ -512,23 +1651,134 @@ impl Device {
             drop(registry);
             destroyed.wait();
         };
-        let instance = crate::instance::instance().map_err(OpenError::Loader)?;
-        let description = instance
-            .physical_devices()
-            .map_err(OpenError::Loader)?
-            .into_iter()
-            .map(|physical| facts::describe(&instance, physical))
-            .find(|description| description.facts.uuid == uuid)
-            .ok_or(OpenError::Missing)?;
-        let properties = description.properties(probed).map_err(OpenError::Floor)?;
-        let Description { handle, facts, .. } = description;
-        let inner = Arc::new(Inner::create(instance, handle.physical, facts, properties, &*accounts.driver)?);
-        registry.opened.push((uuid, Arc::downgrade(&inner), inner.destroyed.0.clone()));
-        Ok(Self { inner, accounts })
+        let device = Self::create_device(uuid, stores, probed)?;
+        registry.opened.push((uuid, Arc::downgrade(&device.inner), device.inner.destroyed.0.clone()));
+        drop(registry);
+        Ok(device)
     }
 
-    pub fn facts(&self) -> &Facts {
-        &self.inner.facts
+    /// Open a dedicated logical device not registered in the process registry,
+    /// for tests that simulate device loss without affecting sibling tests.
+    #[cfg(test)]
+    pub(crate) fn open_isolated(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
+        Self::create_device(uuid, stores, probed)
+    }
+
+    fn create_device(uuid: [u8; 16], stores: MemoryStores, probed: &Probed) -> Result<Self, OpenError> {
+        // Delays before each fresh-instance retry after `VK_ERROR_DEVICE_LOST`:
+        // wait briefly before touching the driver again so a Windows WDDM
+        // display-driver TDR reset is not hammered at +0 ms mid-reset (which
+        // can elicit `VK_ERROR_UNKNOWN` from `amdvlk64.dll`), then span the
+        // ~3.25 s WDDM recovery window on a fresh `VkInstance`.
+        const RETRY_DELAYS: [Duration; 4] = [
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+            Duration::from_millis(1000),
+            Duration::from_millis(1500),
+        ];
+        recover_open_on_device_lost(
+            &RETRY_DELAYS,
+            |fresh| Self::create_device_once(uuid, stores.clone(), probed, fresh),
+            std::thread::sleep,
+        )
+    }
+
+    fn create_device_once(
+        uuid: [u8; 16],
+        stores: MemoryStores,
+        probed: &Probed,
+        fresh: bool,
+    ) -> Result<Self, OpenError> {
+        let descriptions = if fresh {
+            crate::discover_fresh()
+        } else {
+            crate::discover()
+        }
+        .map_err(OpenError::Loader)?;
+        let description = descriptions
+            .into_iter()
+            .find(|description| description.info.uuid == uuid)
+            .ok_or(OpenError::Missing)?;
+        let properties = description.properties(probed).map_err(OpenError::Floor)?;
+        let Description { handle, info, .. } = description;
+        let inner = Arc::new(Inner::create(handle.instance, handle.physical, info, properties)?);
+        // The logical device's tables are written once, before it is
+        // registered: no other open finds it until they are.
+        let device = Self::opening(inner, stores)?;
+        device.write_tables().map_err(OpenError::of)?;
+        Ok(device)
+    }
+
+    /// A new open of `inner` charging `stores`: the one place an [`Opened`]
+    /// is made.
+    fn opening(inner: Arc<Inner>, stores: MemoryStores) -> Result<Self, OpenError> {
+        let pools = DevicePools::new(&inner.memory).map_err(OpenError::Creation)?;
+        let opened = Arc::new(Opened {
+            inner: inner.clone(),
+            stores,
+            pools,
+            staging: Mutex::new(None),
+            free_chunks: Mutex::new(Vec::new()),
+            driver_charge: Mutex::new(None),
+        });
+        Ok(Self { inner, opened })
+    }
+
+    /// The address of the logical device's tables buffer, every launch's
+    /// second push constant.
+    pub(crate) fn tables(&self) -> u64 {
+        self.inner.tables.address()
+    }
+
+    /// Write the tables buffer's bytes, once, as the logical device is
+    /// created ([`Device::open`]): through its mapping where the storage is
+    /// host-visible, else by `vkCmdUpdateBuffer` on the queue, waited on,
+    /// which takes no staging.
+    fn write_tables(&self) -> Result<(), ExecutionError> {
+        let tables = &self.inner.tables;
+        let bytes = seismic_native_library::VULKAN_TABLES;
+        if tables.mapped().is_some() {
+            tables.write_mapped(0, bytes);
+            return Ok(());
+        }
+        let device = &self.inner.device;
+        let mut command = Primary::take(self)?;
+        let raw = command.command;
+        {
+            let _recording = self.locked();
+            unsafe {
+                call(
+                    device.begin_command_buffer(
+                        raw,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    ),
+                    "vkBeginCommandBuffer",
+                )?;
+                cmd_update_buffer(device, raw, tables.raw(), tables.offset(), bytes);
+                barrier(
+                    device,
+                    raw,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ,
+                );
+                call(device.end_command_buffer(raw), "vkEndCommandBuffer")?;
+            }
+        }
+        command.value = self.submit(raw)?;
+        self.wait(command.value)
+    }
+
+    pub fn info(&self) -> &DeviceInfo {
+        &self.inner.info
+    }
+
+    /// Whether any Vulkan call on this logical device has observed
+    /// `VK_ERROR_DEVICE_LOST`.
+    pub fn is_lost(&self) -> bool {
+        self.inner.is_lost()
     }
 
     /// The device's properties (`seismic_lang::device::vulkan`).
@@ -538,58 +1788,104 @@ impl Device {
 
     /// The target this device forms sources in.
     pub fn formation(&self) -> FormationTarget {
-        self.inner.facts.formation(&self.inner.properties)
+        self.inner.info.formation(&self.inner.properties)
     }
 
     /// Storage in the backend's own device placement, for what it allocates
-    /// beside the topology's. `room`, when given, bounds the device usage
-    /// the allocation may add, block slack included.
+    /// beside the topology's, charged to `entry`.
     pub fn allocate(
         &self,
         bytes: u64,
         alignment: u64,
-        room: Option<u64>,
+        entry: &Arc<dyn Entry>,
     ) -> Result<Buffer, ExecutionError> {
-        self.allocate_in(self.inner.memory.device().clone(), bytes, alignment, room)
+        self.allocate_in(self.opened.pools.device().clone(), bytes, alignment, entry)
     }
 
     /// Storage in the backend's own upload placement (record tables), which
     /// the host writes with plain memory writes that never wait for device
-    /// work; `room` as for [`Device::allocate`].
+    /// work, charged to `entry`.
     pub fn allocate_upload(
         &self,
         bytes: u64,
         alignment: u64,
-        room: Option<u64>,
+        entry: &Arc<dyn Entry>,
     ) -> Result<Buffer, ExecutionError> {
-        self.allocate_in(self.inner.memory.upload().clone(), bytes, alignment, room)
+        self.allocate_in(self.opened.pools.upload().clone(), bytes, alignment, entry)
     }
 
-    /// Storage in `kinds`, in order: an allocation lands on the first with
-    /// room. `room` as for [`Device::allocate`].
+    /// Storage in `kinds`, in order (kinds of one store): an allocation
+    /// lands on the first with room, charged to `entry`; the buffer names
+    /// the kind it landed on ([`Buffer::kind`]).
     pub fn allocate_kinds(
         &self,
         kinds: &[u32],
         bytes: u64,
         alignment: u64,
-        room: Option<u64>,
+        entry: &Arc<dyn Entry>,
     ) -> Result<Buffer, ExecutionError> {
-        self.allocate_in(self.inner.memory.pool(kinds)?, bytes, alignment, room)
+        self.allocate_in(self.opened.pools.pool(&self.inner.memory, kinds)?, bytes, alignment, entry)
     }
 
+    /// A range of `pool`, its bytes charged to `entry` directly on a new block
+    /// or carved from an existing shared block.
     fn allocate_in(
         &self,
         pool: Arc<Pool>,
         bytes: u64,
         alignment: u64,
-        room: Option<u64>,
+        entry: &Arc<dyn Entry>,
     ) -> Result<Buffer, ExecutionError> {
-        let range = self
+        let (range, carved) = self
             .inner
             .memory
-            .allocate(&self.inner.device, &pool, bytes, alignment, room, &self.accounts)?;
-        Ok(Buffer::new(self.inner.clone(), range))
+            .allocate_for(&self.inner.device, &pool, bytes, alignment, &self.opened.stores, entry)?;
+        Ok(Buffer::new(self.inner.clone(), range, Some(carved)))
     }
+
+    /// A pool block (`seismic_memory::pool`): one memory object and
+    /// the buffer bound to it, of memory type `kind`, never shared, every
+    /// byte zero and backed, charged exactly to `entry` (its bytes rounded
+    /// to whole words and the driver's rounding included) and returned to
+    /// the driver when it drops. Zeroed through its mapping where its type
+    /// is mappable, else on the second queue, beside work the first runs
+    /// or holds parked; on a device without one, on the first queue behind
+    /// its submissions.
+    pub fn allocate_block(&self, kind: u32, bytes: u64, entry: &Arc<dyn Entry>, fill: seismic_memory::SlabFill) -> Result<Buffer, ExecutionError> {
+        self.allocate_block_kinds(&[kind], bytes, entry, fill)
+    }
+
+    /// A pool block (`seismic_memory::pool`) landing on the first kind of
+    /// `kinds` with room, skipping passable heaps that lack headroom without
+    /// hammering `vkAllocateMemory`.
+    pub fn allocate_block_kinds(
+        &self,
+        kinds: &[u32],
+        bytes: u64,
+        entry: &Arc<dyn Entry>,
+        fill: seismic_memory::SlabFill,
+    ) -> Result<Buffer, ExecutionError> {
+        let range = self.inner.memory.block_kinds(&self.inner.device, kinds, bytes, entry)?;
+        // Freed by its drop where zeroing fails.
+        let buffer = Buffer::new(self.inner.clone(), range, None);
+        if fill == seismic_memory::SlabFill::Zeroed {
+            let range = buffer.range();
+            match range.mapped() {
+                // SAFETY: the block's own mapping, which nothing else reaches yet.
+                Some(base) => unsafe { std::ptr::write_bytes(base, 0, range.bytes() as usize) },
+                None if self.inner.side.is_some() => self.inner.zero(&[(range, 0, range.bytes())])?,
+                None => drop(self.transfer(range, |_| Staged::Zero)?),
+            }
+        }
+        Ok(buffer)
+    }
+
+    /// The own entry of the store of the device's own storage
+    /// ([`MemoryStores::own`]).
+    pub(crate) fn own(&self) -> Arc<dyn Entry> {
+        self.opened.stores.own(&self.inner.memory)
+    }
+
 
     /// Host write: through the mapping when the storage is host-visible,
     /// else through staging and a transfer on the queue, waited on. The
@@ -600,25 +1896,23 @@ impl Device {
 
     /// [`Device::write`] of a range of a block.
     pub(crate) fn write_range(&self, range: &Range, offset: u64, bytes: &[u8]) -> Result<(), ExecutionError> {
+        range.check_span(offset, bytes.len() as u64);
         if range.mapped().is_some() {
             range.write_mapped(offset, bytes);
             return Ok(());
         }
+        let staging_chunk = self.inner.staging_bytes() as usize;
         let mut done = 0usize;
         while done < bytes.len() {
-            let length = (bytes.len() - done).min(STAGING_BYTES as usize);
-            let _staging = self.transfer(
-                |staging| {
-                    staging.write_mapped(0, &bytes[done..done + length]);
-                    vk::BufferCopy {
-                        src_offset: staging.offset(),
-                        dst_offset: range.offset() + offset + done as u64,
-                        size: length as u64,
-                    }
-                },
-                range,
-                true,
-            )?;
+            let length = (bytes.len() - done).min(staging_chunk);
+            let _staging = self.transfer(range, |staging| {
+                staging.write_mapped(0, &bytes[done..done + length]);
+                Staged::Upload(vk::BufferCopy {
+                    src_offset: staging.offset(),
+                    dst_offset: range.offset() + offset + done as u64,
+                    size: length as u64,
+                })
+            })?;
             done += length;
         }
         Ok(())
@@ -636,22 +1930,22 @@ impl Device {
 
     /// [`Device::read`] of a range of a block.
     pub(crate) fn read_range(&self, range: &Range, offset: u64, into: &mut [u8]) -> Result<(), ExecutionError> {
+        range.check_span(offset, into.len() as u64);
         if range.mapped().is_some() {
             range.read_mapped(offset, into);
             return Ok(());
         }
+        let staging_chunk = self.inner.staging_bytes() as usize;
         let mut done = 0usize;
         while done < into.len() {
-            let length = (into.len() - done).min(STAGING_BYTES as usize);
-            let staging = self.transfer(
-                |staging| vk::BufferCopy {
+            let length = (into.len() - done).min(staging_chunk);
+            let staging = self.transfer(range, |staging| {
+                Staged::Download(vk::BufferCopy {
                     src_offset: range.offset() + offset + done as u64,
                     dst_offset: staging.offset(),
                     size: length as u64,
-                },
-                range,
-                false,
-            )?;
+                })
+            })?;
             staging
                 .as_ref()
                 .expect("a transfer leaves its staging in place")
@@ -662,54 +1956,55 @@ impl Device {
         Ok(())
     }
 
-    /// One staged copy between `range` and the staging range, submitted and
-    /// waited on. `upload` copies staging to `range`, else `range` to
-    /// staging. Returns the staging lock so a read can copy out.
+    /// One staged step of `range`, as `step` gives it from the staging
+    /// range ([`Staged`]), submitted and waited on. Returns the staging lock
+    /// so a read can copy out.
     fn transfer(
         &self,
-        region: impl FnOnce(&Range) -> vk::BufferCopy,
         range: &Range,
-        upload: bool,
+        step: impl FnOnce(&Range) -> Staged,
     ) -> Result<MutexGuard<'_, Option<Staging>>, ExecutionError> {
         let inner = &self.inner;
         let device = &inner.device;
-        let mut guard = inner
+        let mut guard = self
+            .opened
             .staging
             .lock()
             .expect("staging lock is never poisoned");
         if guard.is_none() {
-            *guard = Some(inner.create_staging(&self.accounts)?);
+            *guard = Some(inner.create_staging(&self.opened.pools, &self.opened.stores)?);
         }
         let staging = guard.as_mut().expect("staging was created above");
-        let copy = region(&staging.range);
-        let (source, destination) = if upload {
-            (staging.range.raw(), range.raw())
-        } else {
-            (range.raw(), staging.range.raw())
-        };
+        if staging.last_value != 0 {
+            self.ended(staging.last_value)?;
+            staging.last_value = 0;
+        }
+        let step = step(&staging.range);
         let command = staging.command;
+        inner.vk("vkResetCommandBuffer", |device| unsafe {
+            device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+        })?;
+        inner.vk("vkBeginCommandBuffer", |device| unsafe {
+            device.begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        })?;
         unsafe {
-            call(
-                device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()),
-                "vkResetCommandBuffer",
-            )?;
-            call(
-                device.begin_command_buffer(
-                    command,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                ),
-                "vkBeginCommandBuffer",
-            )?;
             barrier(
                 device,
                 command,
-                vk::PipelineStageFlags2::ALL_COMMANDS,
-                vk::AccessFlags2::MEMORY_WRITE,
+                vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::HOST_WRITE,
                 vk::PipelineStageFlags2::TRANSFER,
                 vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
             );
-            device.cmd_copy_buffer(command, source, destination, &[copy]);
+            match step {
+                Staged::Upload(copy) => device.cmd_copy_buffer(command, staging.range.raw(), range.raw(), &[copy]),
+                Staged::Download(copy) => device.cmd_copy_buffer(command, range.raw(), staging.range.raw(), &[copy]),
+                Staged::Zero => device.cmd_fill_buffer(command, range.raw(), range.offset(), range.bytes(), 0),
+            }
             barrier(
                 device,
                 command,
@@ -720,16 +2015,21 @@ impl Device {
                     | vk::AccessFlags2::MEMORY_READ
                     | vk::AccessFlags2::MEMORY_WRITE,
             );
-            call(device.end_command_buffer(command), "vkEndCommandBuffer")?;
         }
+        inner.vk("vkEndCommandBuffer", |device| unsafe {
+            device.end_command_buffer(command)
+        })?;
         let value = self.submit(command)?;
-        self.wait(value)?;
+        staging.last_value = value;
+        self.ended(value)?;
+        staging.last_value = 0;
+        self.queue().refused(value)?;
         Ok(guard)
     }
 
     /// Submit `command`, signalling the timeline with the next value.
     pub(crate) fn submit(&self, command: vk::CommandBuffer) -> Result<u64, ExecutionError> {
-        self.submit_with(command, &[], &[], Handed::default())
+        self.submit_with(command, &[], &[], &[], Handed::default())
     }
 
     /// Submit `command` once every host gate of `waits` (a timeline the
@@ -759,10 +2059,51 @@ impl Device {
         &self,
         command: vk::CommandBuffer,
         waits: &[(vk::Semaphore, u64)],
+        device_waits: &[(vk::Semaphore, u64)],
         signals: &[(vk::Semaphore, u64)],
         handed: Handed,
     ) -> Result<u64, ExecutionError> {
         let mut queue = self.queue();
+        self.submit_locked(&mut queue, command, waits, device_waits, signals, handed)
+    }
+
+    /// Submit `command` atomically iff no host-gated submission is currently
+    /// parked in `queue.waiting` or holding entries in `queue.held`. Returns
+    /// `Ok(None)` without assigning a timeline value or enqueueing behind the
+    /// shut gate when a host gate is parked, guaranteeing that unordered slab
+    /// adoption copies (`Slots::adopt` -> `encode_moves`) can never be trapped
+    /// in `queue.held` behind a host gate that a `wait_adopted()` caller must
+    /// open.
+    pub(crate) fn submit_with_if_unheld(
+        &self,
+        command: vk::CommandBuffer,
+        waits: &[(vk::Semaphore, u64)],
+        device_waits: &[(vk::Semaphore, u64)],
+        signals: &[(vk::Semaphore, u64)],
+        handed: Handed,
+    ) -> Result<Option<u64>, ExecutionError> {
+        let mut queue = self.queue();
+        self.inner.check_lost()?;
+        if let Some((_, refusal)) = &queue.refused {
+            return Err(refusal.error().clone());
+        }
+        if queue.is_host_gated() {
+            return Ok(None);
+        }
+        self.submit_locked(&mut queue, command, waits, device_waits, signals, handed)
+            .map(Some)
+    }
+
+    fn submit_locked(
+        &self,
+        queue: &mut Queue,
+        command: vk::CommandBuffer,
+        waits: &[(vk::Semaphore, u64)],
+        device_waits: &[(vk::Semaphore, u64)],
+        signals: &[(vk::Semaphore, u64)],
+        handed: Handed,
+    ) -> Result<u64, ExecutionError> {
+        self.inner.check_lost()?;
         if let Some((_, refusal)) = &queue.refused {
             return Err(refusal.error().clone());
         }
@@ -772,13 +2113,41 @@ impl Device {
             command,
             value,
             waits: waits.to_vec(),
+            device_waits: device_waits.to_vec(),
             signals: signals.to_vec(),
             handed,
         });
         // Taking a submission raises no gate: one found raised here was
         // raised by a signal whose own release saw it first.
-        self.inner.release(&mut queue, GateOpening::Signalled);
-        queue.refused(value).map(|()| value)
+        self.inner.release(queue, GateOpening::Signalled);
+        if let Err(err) = queue.refused(value) {
+            if matches!(err, ExecutionError::DeviceRefused { .. })
+                && queue
+                    .transient_refusals
+                    .last()
+                    .is_some_and(|&(from, through, _)| from == value && through == value)
+                && queue.next == value + 1
+            {
+                queue.transient_refusals.pop();
+                queue.next = value;
+            }
+            return Err(err);
+        }
+        Ok(value)
+    }
+
+    /// Whether a host-gated submission is currently parked on the compute
+    /// queue (`queue.waiting`) or holding later submissions in `queue.held`.
+    pub fn has_parked_host_gate(&self) -> bool {
+        self.queue().is_host_gated()
+    }
+
+    /// Wait until every parked host-gated submission on the compute queue has
+    /// had its host gate raised and drained out of `queue.held`. Never call
+    /// from a thread responsible for answering a host gate or while holding
+    /// submission-order locks.
+    pub fn wait_host_gates_open(&self) -> Result<(), ExecutionError> {
+        wait_for_host_gates_open(&self.inner.queue, &self.inner.handover, &self.inner.lost)
     }
 
     /// Submit the held submissions whose gates the host has raised, in
@@ -796,22 +2165,21 @@ impl Device {
     /// The timeline value every completed submission has reached; the
     /// device's loss where it cannot say.
     fn completed(&self) -> Result<u64, ExecutionError> {
-        call(
-            unsafe {
-                self.inner
-                    .device
-                    .get_semaphore_counter_value(self.inner.timeline)
-            },
-            "vkGetSemaphoreCounterValue",
-        )
+        self.inner.vk("vkGetSemaphoreCounterValue", |device| unsafe {
+            device.get_semaphore_counter_value(self.inner.timeline)
+        })
     }
 
     /// Whether the submission that took `value` completed, without waiting:
     /// `Ok(false)` while it runs; its error where the queue refused it or
     /// one before it held ([`Self::submit_with`]), or the device is lost.
     pub(crate) fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
-        self.queue().lost(value)?;
-        if self.completed()? < value {
+        let target = {
+            let queue = self.queue();
+            queue.lost(value)?;
+            queue.wait_target(value)
+        };
+        if target > 0 && self.completed()? < target {
             return Ok(false);
         }
         self.queue().refused(value).map(|()| true)
@@ -829,29 +2197,27 @@ impl Device {
     /// so the device uses nothing it used any more; the device's loss
     /// where it cannot say. The driver waits only on a submission handed
     /// to the queue, or refused with the timeline raised past it: one held
-    /// is waited on here until it is either, so a refusal that loses the
-    /// device ends the wait with its loss ([`Inner::refuse`]).
+    /// is waited on here until it is either, so a refusal or device loss
+    /// anywhere on the logical device ends the wait with its loss
+    /// ([`Inner::refuse`], [`Inner::lose`]).
     pub(crate) fn ended(&self, value: u64) -> Result<(), ExecutionError> {
-        self.inner
-            .handover
-            .wait_while(self.queue(), |queue| {
-                queue.held.front().is_some_and(|held| held.value <= value)
-            })
-            .expect("queue lock is never poisoned")
-            .lost(value)?;
-        let semaphores = [self.inner.timeline];
-        let values = [value];
-        let info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores)
-            .values(&values);
-        call(
-            unsafe { self.inner.device.wait_semaphores(&info, u64::MAX) },
-            "vkWaitSemaphores",
-        )
+        self.inner.ended(value)
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
         self.inner.queue.lock().expect("queue lock is never poisoned")
+    }
+
+    /// Wait while the host hold behind a shut gate is at capacity
+    /// ([`MAX_HELD_SUBMISSIONS`]) before allocating another batch's command
+    /// buffer and query pool.
+    pub(crate) fn wait_held_room(&self) -> Result<(), ExecutionError> {
+        wait_for_held_room(
+            &self.inner.queue,
+            &self.inner.handover,
+            &self.inner.lost,
+            MAX_HELD_SUBMISSIONS,
+        )
     }
 
     /// The recording lock, without retiring what completed submissions
@@ -868,23 +2234,15 @@ impl Device {
     pub(crate) fn recording(&self) -> Result<MutexGuard<'_, Recording>, ExecutionError> {
         let mut recording = self.locked();
         let completed = self.completed()?;
-        let mut index = 0;
-        while index < recording.retired.len() {
-            if recording.retired[index].value <= completed {
-                let retired = recording.retired.swap_remove(index);
-                match retired.command {
-                    RetiredCommand::Primary(command) => recording.free_commands.push(command),
-                    RetiredCommand::Secondary(command) => unsafe {
-                        self.inner
-                            .device
-                            .free_command_buffers(recording.pool, &[command])
-                    },
-                }
-                recording.free_queries.extend(retired.queries);
-                recording.free_chunks.extend(retired.arguments);
-            } else {
-                index += 1;
-            }
+        let deferred = self.inner.retire_up_to(&mut recording, completed);
+        if !deferred.is_empty() {
+            // Release `self.recording` before dropping retired wait owners or
+            // `Arc<Opened>` references: dropping an `Opened` runs
+            // `Opened::drop -> retire_completed_best_effort`, which re-locks
+            // `self.recording`.
+            drop(recording);
+            drop(deferred);
+            recording = self.locked();
         }
         Ok(recording)
     }
@@ -897,13 +2255,16 @@ impl Device {
     ) -> Result<vk::CommandBuffer, ExecutionError> {
         if level == vk::CommandBufferLevel::PRIMARY {
             if let Some(command) = recording.free_commands.pop() {
-                call(
+                memory_call(
                     unsafe {
                         self.inner
                             .device
                             .reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
                     },
                     "vkResetCommandBuffer",
+                    0,
+                    &self.inner.memory,
+                    ExecutionError::SubmissionFailed,
                 )?;
                 return Ok(command);
             }
@@ -912,49 +2273,85 @@ impl Device {
             .command_pool(recording.pool)
             .level(level)
             .command_buffer_count(1);
-        call(
+        memory_call(
             unsafe { self.inner.device.allocate_command_buffers(&info) },
             "vkAllocateCommandBuffers",
+            0,
+            &self.inner.memory,
+            ExecutionError::SubmissionFailed,
         )
         .map(|commands| commands[0])
     }
 
-    /// A timestamp query pool of at least `queries` queries.
+    /// A 2-query timestamp slice sub-allocated from a shared slab query pool
+    /// (`TIMESTAMP_SLAB_QUERIES` queries per slab), avoiding per-submission
+    /// `vkCreateQueryPool` / `vkDestroyQueryPool` driver BO churn.
+    pub(crate) fn measured_queries(
+        &self,
+        recording: &mut Recording,
+    ) -> Result<QuerySlice, ExecutionError> {
+        let (pool, first) = recording.timestamp_slabs.alloc(|query_count| {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(query_count);
+            memory_call(
+                unsafe { self.inner.device.create_query_pool(&info, None) },
+                "vkCreateQueryPool",
+                0,
+                &self.inner.memory,
+                ExecutionError::SubmissionFailed,
+            )
+        })?;
+        Ok(QuerySlice::Slab { pool, first })
+    }
+
+    /// A dedicated timestamp query pool of at least `queries` queries (for
+    /// variable-length `Timed` batches).
     pub(crate) fn queries(
         &self,
         recording: &mut Recording,
         queries: u32,
-    ) -> Result<(vk::QueryPool, u32), ExecutionError> {
+    ) -> Result<QuerySlice, ExecutionError> {
         if let Some(index) = recording
             .free_queries
             .iter()
             .position(|(_, capacity)| *capacity >= queries)
         {
-            return Ok(recording.free_queries.swap_remove(index));
+            let (pool, count) = recording.free_queries.swap_remove(index);
+            return Ok(QuerySlice::Dedicated { pool, count });
         }
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(queries);
-        call(
+        memory_call(
             unsafe { self.inner.device.create_query_pool(&info, None) },
             "vkCreateQueryPool",
+            0,
+            &self.inner.memory,
+            ExecutionError::SubmissionFailed,
         )
-        .map(|pool| (pool, queries))
+        .map(|pool| QuerySlice::Dedicated { pool, count: queries })
     }
 
     /// An argument chunk in upload storage.
     pub(crate) fn argument_chunk(
         &self,
-        recording: &mut Recording,
+        _recording: &mut Recording,
     ) -> Result<Range, ExecutionError> {
-        match recording.free_chunks.pop() {
+        let reused = self
+            .opened
+            .free_chunks
+            .lock()
+            .expect("free chunks lock is never poisoned")
+            .pop();
+        match reused {
             Some(chunk) => Ok(chunk),
-            None => self.inner.memory.allocate_internal(
+            None => self.inner.memory.allocate(
                 &self.inner.device,
-                self.inner.memory.upload(),
+                self.opened.pools.upload(),
                 ARGUMENT_CHUNK_BYTES,
                 256,
-                &self.accounts,
+                &self.opened.stores,
             ),
         }
     }
@@ -965,56 +2362,39 @@ impl Device {
             .lock()
             .expect("recording lock is never poisoned")
             .retired
-            .push(retired);
+            .push((retired, Arc::downgrade(&self.opened)));
     }
 
-    /// The driver memory charged, as last reconciled (I9, `Memory`).
+    /// Settle the charge of the driver's own memory for the device (the
+    /// logical device, pipelines, command, query and graph memory) to what
+    /// the driver holds now, on the own entry of the store of the device's
+    /// own storage ([`MemoryStores::own`]): grown or shrunk, never refused.
+    /// The embedder's ledger runs it before each reading of the store.
+    /// Returns what the driver grants the process of the device heaps
+    /// beyond its usage (budget less usage), read in the one
+    /// `VK_EXT_memory_budget` query the charge was settled from: the grant
+    /// and the usage the ledger counts are of one instant, so a driver that
+    /// shows a free late shows it late in both, and the freed bytes stay
+    /// counted as the driver's until it does.
+    pub fn reconcile_driver_memory(&self) -> u64 {
+        self.inner.memory.reconcile(&self.own(), &self.opened.driver_charge)
+    }
+
+    /// The driver memory charged, as last reconciled (`DriverMemory`).
     pub fn driver_charged(&self) -> u64 {
-        self.inner.memory.driver_bytes()
+        self.opened
+            .driver_charge
+            .lock()
+            .expect("driver charge lock poisoned")
+            .as_ref()
+            .map_or(0, Charge::bytes)
     }
 
     /// The driver memory held now, read exactly (no block in transition),
-    /// without charging it: what the next admission's reconciliation will
-    /// find at least.
+    /// without charging it: what the next reconciliation will find at
+    /// least.
     pub fn driver_held(&self) -> u64 {
-        self.inner.memory.unheld().1
-    }
-
-    /// What the runtime's ledger of the device's store runs under its
-    /// decision lock before each admission against the store: the driver's
-    /// memory reconciled (`Memory::reconcile_for_admission`, I9). It holds
-    /// the device weakly: the store's accounts are held by the device.
-    pub fn admission(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let (device, account) = (Arc::downgrade(&self.inner), self.accounts.driver.clone());
-        Arc::new(move || {
-            if let Some(inner) = device.upgrade() {
-                inner.memory.reconcile_for_admission(&*account);
-            }
-        })
-    }
-
-    /// What the blocks of `kinds` hold beyond their ranges: held by this
-    /// process, charged to no allocation, and free for later allocations.
-    pub fn unallocated_bytes(&self, kinds: &[u32]) -> u64 {
-        let memory = &self.inner.memory;
-        memory.pooled(kinds).map_or(0, |pool| memory.free_bytes(&pool))
-    }
-
-    /// What the device holds for `kinds` beyond their allocations: their
-    /// blocks' free space and the device's own ranges in them (argument
-    /// chunks, in upload storage).
-    pub fn held_beyond_allocations(&self, kinds: &[u32]) -> u64 {
-        let memory = &self.inner.memory;
-        memory.pooled(kinds).map_or(0, |pool| memory.free_bytes(&pool) + memory.internal_bytes(&pool))
-    }
-
-    /// The driver's memory for the device and its recorded graphs,
-    /// reconciled first (`Memory::reconcile`), which the driver memory
-    /// account charges to device storage.
-    pub fn driver_bytes_reconciled(&self) -> u64 {
-        let memory = &self.inner.memory;
-        memory.reconcile(&*self.accounts.driver);
-        memory.driver_bytes()
+        self.inner.memory.unheld().1.driver
     }
 
     /// `VK_EXT_memory_budget` of the heaps device storage is allocated
@@ -1024,7 +2404,7 @@ impl Device {
     }
 }
 
-/// `VK_EXT_memory_budget` of the heaps `facts`' device storage is allocated
+/// `VK_EXT_memory_budget` of the heaps the device's storage is allocated
 /// from, together. The budget is what the driver grants this process of the
 /// heaps, its own usage included.
 pub(crate) fn memory_budget(instance: &Instance, physical: vk::PhysicalDevice, heaps: &[u32]) -> MemoryBudget {
@@ -1097,6 +2477,45 @@ pub(crate) fn heap_budgets(instance: &Instance, physical: vk::PhysicalDevice) ->
         .collect()
 }
 
+/// Maximum byte length of a single `vkCmdUpdateBuffer` call
+/// (`VUID-vkCmdUpdateBuffer-dataSize-00036`).
+const UPDATE_BUFFER_MAX_BYTES: usize = 65536;
+
+/// Split `bytes` written at `offset` into `(chunk_offset, chunk)` pieces each
+/// within `vkCmdUpdateBuffer`'s 65536-byte limit.
+fn update_buffer_chunks(offset: u64, bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    assert_eq!(
+        offset % 4,
+        0,
+        "vkCmdUpdateBuffer precondition: dstOffset ({offset}) must be a multiple of 4"
+    );
+    assert_eq!(
+        bytes.len() % 4,
+        0,
+        "vkCmdUpdateBuffer precondition: dataSize ({}) must be a multiple of 4",
+        bytes.len()
+    );
+    bytes
+        .chunks(UPDATE_BUFFER_MAX_BYTES)
+        .enumerate()
+        .map(move |(index, chunk)| (offset + (index * UPDATE_BUFFER_MAX_BYTES) as u64, chunk))
+}
+
+/// Record one or more `vkCmdUpdateBuffer` commands to write `bytes` into
+/// `buffer` starting at `offset`, chunked to the 65536-byte Vulkan limit
+/// (`VUID-vkCmdUpdateBuffer-dataSize-00036`).
+pub(crate) unsafe fn cmd_update_buffer(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+    bytes: &[u8],
+) {
+    for (chunk_offset, chunk) in update_buffer_chunks(offset, bytes) {
+        device.cmd_update_buffer(command, buffer, chunk_offset, chunk);
+    }
+}
+
 /// One global memory barrier.
 pub(crate) unsafe fn barrier(
     device: &ash::Device,
@@ -1118,26 +2537,84 @@ pub(crate) unsafe fn barrier(
 }
 
 fn creation<T>(result: Result<T, vk::Result>, what: &str) -> Result<T, OpenError> {
-    result.map_err(|error| OpenError::Creation(format!("{what} failed: {error}")))
+    result.map_err(|error| {
+        let reason = format!("{what} failed: {error}");
+        match error {
+            vk::Result::ERROR_DEVICE_LOST => OpenError::DeviceLost(reason),
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_TOO_MANY_OBJECTS => {
+                OpenError::Busy(reason)
+            }
+            _ => OpenError::Creation(reason),
+        }
+    })
+}
+
+/// Attempt `open(false)`; if it hits [`OpenError::DeviceLost`], retry
+/// `open(true)` (on a fresh `VkInstance`) across `delays` so a stale
+/// pre-TDR `VkInstance` or an in-progress WDDM display-driver reset recovers
+/// transparently. Once a device loss has been observed, transient
+/// [`OpenError::Missing`] during WDDM adapter re-enumeration is also retried
+/// within the same bounded window, preserving the last [`OpenError::DeviceLost`]
+/// if the device never comes back.
+fn recover_open_on_device_lost<T>(
+    delays: &[Duration],
+    mut open: impl FnMut(bool) -> Result<T, OpenError>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, OpenError> {
+    let mut last_lost = match open(false) {
+        Ok(device) => return Ok(device),
+        Err(OpenError::DeviceLost(reason)) => {
+            tracing::warn!(
+                reason = %reason,
+                retries = delays.len(),
+                "Vulkan device open hit VK_ERROR_DEVICE_LOST; retrying on a fresh VkInstance"
+            );
+            reason
+        }
+        Err(other) => return Err(other),
+    };
+    for (attempt, &delay) in delays.iter().enumerate() {
+        if !delay.is_zero() {
+            sleep(delay);
+        }
+        match open(true) {
+            Ok(device) => {
+                tracing::info!(
+                    attempt = attempt + 1,
+                    "Vulkan device open recovered on a fresh VkInstance after VK_ERROR_DEVICE_LOST"
+                );
+                return Ok(device);
+            }
+            Err(OpenError::DeviceLost(reason)) => {
+                last_lost = reason;
+            }
+            Err(OpenError::Missing) => {
+                // During a Windows WDDM TDR display-driver reset the adapter
+                // can briefly vanish from `vkEnumeratePhysicalDevices` before
+                // reappearing; keep retrying within the bounded window.
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(OpenError::DeviceLost(last_lost))
 }
 
 impl Inner {
     fn create(
         instance: Arc<Instance>,
         physical: vk::PhysicalDevice,
-        facts: Facts,
+        info: DeviceInfo,
         properties: Properties,
-        driver_account: &dyn seismic_compiler::executable::MemoryAccount,
     ) -> Result<Self, OpenError> {
-        let target = facts.formation(&properties);
+        let target = info.formation(&properties);
         let usage_before = memory_budget(
             &instance,
             physical,
-            &facts.allocation.device_heaps,
+            &info.allocation.device_heaps,
         )
         .heap_usage_bytes;
         let raw = instance.raw();
-        let mut extensions: Vec<&CStr> = facts::FLOOR_EXTENSIONS.to_vec();
+        let mut extensions: Vec<&CStr> = device_info::FLOOR_EXTENSIONS.to_vec();
         // Enabled wherever the device supports it, whether or not formation
         // takes the path, so the measurement job's probes reach it.
         let matrix = properties.matrix.holds();
@@ -1148,26 +2625,28 @@ impl Inner {
             extensions.push(ash::ext::shader_atomic_float::NAME);
         }
         if properties.fma_32.holds() {
-            extensions.push(facts::SHADER_FMA_EXTENSION);
+            extensions.push(device_info::SHADER_FMA_EXTENSION);
         }
-        if facts.host_import_alignment.is_some() {
-            extensions.push(ash::ext::external_memory_host::NAME);
+        if target.subgroup_uniform_control_flow {
+            extensions.push(ash::khr::shader_subgroup_uniform_control_flow::NAME);
         }
-        if facts.placed_map_alignment.is_some() {
-            extensions.push(ash::khr::map_memory2::NAME);
-            extensions.push(ash::ext::map_memory_placed::NAME);
+        if target.maximal_reconvergence {
+            extensions.push(ash::khr::shader_maximal_reconvergence::NAME);
         }
-        if facts.pipeline_statistics {
+        if info.pipeline_statistics {
             extensions.push(ash::khr::pipeline_executable_properties::NAME);
+        }
+        if info.memory_priority {
+            extensions.push(ash::ext::memory_priority::NAME);
         }
         let extension_names = extensions
             .iter()
             .map(|name| name.as_ptr())
             .collect::<Vec<_>>();
-        let mut shader_fma = facts::ShaderFmaFeatures::default();
-        shader_fma.float16 = facts.shader_fma().float16.into();
+        let mut shader_fma = device_info::ShaderFmaFeatures::default();
+        shader_fma.float16 = info.shader_fma().float16.into();
         shader_fma.float32 = properties.fma_32.holds().into();
-        shader_fma.float64 = facts.shader_fma().float64.into();
+        shader_fma.float64 = info.shader_fma().float64.into();
 
         let mut explicit = vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR::default()
             .workgroup_memory_explicit_layout(true)
@@ -1178,6 +2657,10 @@ impl Inner {
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut atomic_float = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
             .shader_buffer_float32_atomic_add(true);
+        let mut uniform_control_flow = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default()
+            .shader_subgroup_uniform_control_flow(true);
+        let mut maximal_reconvergence =
+            vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
         let mut f11 =
             vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -1218,63 +2701,76 @@ impl Inner {
         if properties.fma_32.holds() {
             features = features.push_next(&mut shader_fma);
         }
-        let mut placed =
-            vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default().memory_map_placed(true).memory_unmap_reserve(true);
-        if facts.placed_map_alignment.is_some() {
-            features = features.push_next(&mut placed);
+        if target.subgroup_uniform_control_flow {
+            features = features.push_next(&mut uniform_control_flow);
+        }
+        if target.maximal_reconvergence {
+            features = features.push_next(&mut maximal_reconvergence);
         }
         let mut executables =
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
-        if facts.pipeline_statistics {
+        if info.pipeline_statistics {
             features = features.push_next(&mut executables);
+        }
+        let mut memory_priority =
+            vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+        if info.memory_priority {
+            features = features.push_next(&mut memory_priority);
         }
         let priorities = [1.0f32; 2];
         // The second queue, of the first's family or of a family of its own.
-        let side_family = facts.side_family;
-        let shares_family = side_family == Some(facts.queue_family);
+        let side_family = info.side_family;
+        let shares_family = side_family == Some(info.queue_family);
         let mut queues = vec![vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(facts.queue_family)
+            .queue_family_index(info.queue_family)
             .queue_priorities(&priorities[..if shares_family { 2 } else { 1 }])];
         if let Some(family) = side_family.filter(|_| !shares_family) {
             queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities[..1]));
         }
-        let info = vk::DeviceCreateInfo::default()
+        let create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extension_names)
             .push_next(&mut features);
         let device = creation(
-            unsafe { raw.create_device(physical, &info, None) },
+            unsafe { raw.create_device(physical, &create_info, None) },
             "vkCreateDevice",
         )?;
         // From here every created object is destroyed by `Drop` (null
         // handles are ignored), so partial construction cleans up.
-        let queue = unsafe { device.get_device_queue(facts.queue_family, 0) };
+        let queue = unsafe { device.get_device_queue(info.queue_family, 0) };
         let side = side_family.map(|family| {
             Mutex::new(Side {
                 raw: unsafe { device.get_device_queue(family, u32::from(shares_family)) },
                 pool: vk::CommandPool::null(),
                 command: vk::CommandBuffer::null(),
                 fence: vk::Fence::null(),
+                fence_dirty: false,
             })
         });
-        let host_import = facts
-            .host_import_alignment
-            .map(|_| ash::ext::external_memory_host::Device::new(raw, &device));
-        let placed_maps = facts.placed_map_alignment.map(|_| ash::khr::map_memory2::Device::new(raw, &device));
-        let executables = facts
+        let executables = info
             .pipeline_statistics
             .then(|| ash::khr::pipeline_executable_properties::Device::new(raw, &device));
-        let memory = match Memory::new(&facts, instance.clone(), physical, usage_before) {
-            Ok(memory) => memory,
-            Err(reason) => {
+        // The tables: the device's own block on the device placement's
+        // first kind, held as the driver's memory (`Inner::tables`).
+        let formed = Memory::new(&info, &device, instance.clone(), physical, usage_before)
+            .map_err(|reason| OpenError::Creation(reason.into()))
+            .and_then(|memory| {
+                let tables = memory
+                    .driver_block(&device, memory.device_kind(), seismic_native_library::VULKAN_TABLES.len() as u64)
+                    .map_err(OpenError::of)?;
+                Ok((memory, tables))
+            });
+        let (memory, tables) = match formed {
+            Ok(formed) => formed,
+            Err(error) => {
                 let _destroying = PIPELINES.write().unwrap_or_else(PoisonError::into_inner);
                 unsafe { device.destroy_device(None) };
-                return Err(OpenError::Creation(reason.into()));
+                return Err(error);
             }
         };
         let mut inner = Self {
             device,
-            facts,
+            info,
             properties,
             memory,
             layout: vk::PipelineLayout::null(),
@@ -1285,21 +2781,23 @@ impl Inner {
                 held: std::collections::VecDeque::new(),
                 waiting: None,
                 refused: None,
+                transient_refusals: Vec::new(),
             }),
             handover: Condvar::new(),
+            lost: OnceLock::new(),
+            #[cfg(test)]
+            on_handover_wait: Mutex::new(None),
             side,
-            host_import,
-            placed_maps,
             executables,
             recording: Mutex::new(Recording {
                 pool: vk::CommandPool::null(),
                 free_commands: Vec::new(),
                 free_queries: Vec::new(),
-                free_chunks: Vec::new(),
+                timestamp_slabs: TimestampSlabs::new(TIMESTAMP_SLAB_QUERIES),
                 retired: Vec::new(),
             }),
-            staging: Mutex::new(None),
             graphs: std::sync::atomic::AtomicU64::new(0),
+            tables,
             instance,
             destroyed: Ends(Arc::default()),
         };
@@ -1307,7 +2805,7 @@ impl Inner {
         let ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
-            .size(8)];
+            .size(16)];
         inner.layout = creation(
             unsafe {
                 device.create_pipeline_layout(
@@ -1331,7 +2829,7 @@ impl Inner {
         )?;
         let pool = creation(
             unsafe {
-                device.create_command_pool(&command_pool_info(inner.facts.queue_family), None)
+                device.create_command_pool(&command_pool_info(inner.info.queue_family), None)
             },
             "vkCreateCommandPool",
         )?;
@@ -1340,36 +2838,123 @@ impl Inner {
             .get_mut()
             .expect("recording lock is never poisoned")
             .pool = pool;
-        // What creating the device took of the heap.
-        inner.memory.reconcile(driver_account);
         Ok(inner)
     }
 
-    fn create_staging(&self, accounts: &crate::memory::MemoryAccounts) -> Result<Staging, ExecutionError> {
-        let device = &self.device;
-        let pool = call(
+    #[must_use]
+    fn retire_up_to(&self, recording: &mut Recording, completed: u64) -> DeferredRetirement {
+        let mut deferred = DeferredRetirement::default();
+        let mut index = 0;
+        while index < recording.retired.len() {
+            if recording.retired[index].0.value <= completed {
+                let (mut retired, owner) = recording.retired.swap_remove(index);
+                deferred.wait_owners.append(&mut retired._wait_owners);
+                match retired.command {
+                    Some(RetiredCommand::Primary(command)) => recording.free_commands.push(command),
+                    Some(RetiredCommand::Secondary(command)) => unsafe {
+                        self.device
+                            .free_command_buffers(recording.pool, &[command])
+                    },
+                    None => {}
+                }
+                match retired.queries {
+                    Some(QuerySlice::Slab { pool, first }) => {
+                        recording.timestamp_slabs.release(pool, first);
+                    }
+                    Some(QuerySlice::Dedicated { pool, count }) => {
+                        recording.free_queries.push((pool, count));
+                    }
+                    None => {}
+                }
+                if !retired.arguments.is_empty() {
+                    match owner.upgrade() {
+                        Some(opened) => {
+                            opened
+                                .free_chunks
+                                .lock()
+                                .expect("free chunks lock is never poisoned")
+                                .extend(retired.arguments);
+                            if !deferred.opens.iter().any(|existing| Arc::ptr_eq(existing, &opened)) {
+                                deferred.opens.push(opened);
+                            }
+                        }
+                        None => {
+                            for chunk in retired.arguments {
+                                self.memory.release(&self.device, &chunk);
+                            }
+                        }
+                    }
+                }
+            } else {
+                index += 1;
+            }
+        }
+        let cap = free_cap(recording.retired.len());
+        let excess_commands = trim_to_cap(&mut recording.free_commands, free_command_cap(recording.retired.len()));
+        if !excess_commands.is_empty() {
             unsafe {
-                device.create_command_pool(&command_pool_info(self.facts.queue_family), None)
-            },
-            "vkCreateCommandPool",
-        )?;
+                self.device
+                    .free_command_buffers(recording.pool, &excess_commands)
+            };
+        }
+        for (pool, _) in trim_to_cap(&mut recording.free_queries, cap) {
+            unsafe { self.device.destroy_query_pool(pool, None) };
+        }
+        recording.timestamp_slabs.reclaim_overflow(|pool| unsafe {
+            self.device.destroy_query_pool(pool, None);
+        });
+        let chunk_cap = free_chunk_cap(recording.retired.len());
+        for opened in &deferred.opens {
+            let excess_chunks = {
+                let mut free = opened
+                    .free_chunks
+                    .lock()
+                    .expect("free chunks lock is never poisoned");
+                trim_to_cap(&mut free, chunk_cap)
+            };
+            for chunk in excess_chunks {
+                self.memory.release(&self.device, &chunk);
+            }
+        }
+        deferred
+    }
+
+    fn retire_completed_best_effort(&self) {
+        let Ok(completed) = (unsafe { self.device.get_semaphore_counter_value(self.timeline) }) else {
+            return;
+        };
+        let deferred = {
+            let mut recording = self
+                .recording
+                .lock()
+                .expect("recording lock is never poisoned");
+            self.retire_up_to(&mut recording, completed)
+        };
+        drop(deferred);
+    }
+
+    fn create_staging(&self, pools: &DevicePools, stores: &MemoryStores) -> Result<Staging, ExecutionError> {
+        let device = &self.device;
+        let pool = self.vk("vkCreateCommandPool", |device| unsafe {
+            device.create_command_pool(&command_pool_info(self.info.queue_family), None)
+        })?;
         let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        let command = match call(
-            unsafe { device.allocate_command_buffers(&info) },
-            "vkAllocateCommandBuffers",
-        ) {
+        let command = match self.vk("vkAllocateCommandBuffers", |device| unsafe {
+            device.allocate_command_buffers(&info)
+        }) {
             Ok(commands) => commands[0],
             Err(error) => {
                 unsafe { device.destroy_command_pool(pool, None) };
                 return Err(error);
             }
         };
+        let staging_bytes = self.staging_bytes();
         let range = match self
             .memory
-            .allocate_internal(device, self.memory.staging(), STAGING_BYTES, 256, accounts)
+            .allocate(device, pools.staging(), staging_bytes, 256, stores)
         {
             Ok(range) => range,
             Err(error) => {
@@ -1381,15 +2966,41 @@ impl Inner {
             pool,
             command,
             range,
+            last_value: 0,
         })
+    }
+
+    fn staging_bytes(&self) -> u64 {
+        let device_local_bytes: u64 = self
+            .info
+            .memory
+            .heaps
+            .iter()
+            .filter(|h| h.device_local)
+            .map(|h| h.bytes)
+            .sum();
+        staging_bytes_for_device(device_local_bytes, None)
     }
 }
 
 impl Device {
-    /// Whether the second queue is open (`Facts::side_family`): what zeroes
-    /// reservations' chunks and runs transfers beside the first's work.
-    pub(crate) fn has_side_queue(&self) -> bool {
+    /// Whether the second queue is open (`DeviceInfo::side_family`): what zeroes
+    /// pool blocks and runs transfers beside the first's work.
+    pub fn has_side_queue(&self) -> bool {
         self.inner.side.is_some()
+    }
+
+    /// Live headroom `(available, excess)` for host-tier pool blocks on a
+    /// discrete device's non-device-local (GTT / WDDM shared) heap, keeping
+    /// command-submission headroom free. `None` on unified devices without a
+    /// separate host-tier heap.
+    pub fn host_tier_room(&self) -> Option<(u64, u64)> {
+        self.inner.memory.host_tier_room()
+    }
+
+    /// The device's main compute queue timeline semaphore.
+    pub(crate) fn timeline_semaphore(&self) -> vk::Semaphore {
+        self.inner.timeline
     }
 
     /// Submit `submits` to the second queue, with no fence: their own
@@ -1402,7 +3013,9 @@ impl Device {
             .expect("a transfer queue exists only beside a second queue")
             .lock()
             .expect("side queue lock is never poisoned");
-        call(unsafe { self.inner.device.queue_submit2(side.raw, submits, vk::Fence::null()) }, "vkQueueSubmit2")
+        self.inner.vk("vkQueueSubmit2", |device| unsafe {
+            device.queue_submit2(side.raw, submits, vk::Fence::null())
+        })
     }
 }
 
@@ -1415,33 +3028,38 @@ impl Inner {
     /// (`direct::compute_barrier`) makes them visible to its work.
     ///
     /// # Panics
-    /// On a device without a second queue: only a device reserving device
-    /// storage zeroes, which it does only with one
-    /// (`Facts::reservation`).
+    /// On a device without a second queue, which zeroes on its first
+    /// (`Device::allocate_block`).
     pub(crate) fn zero(&self, regions: &[(&Range, u64, u64)]) -> Result<(), ExecutionError> {
+        self.check_lost()?;
         let device = &self.device;
         let mut side = self
             .side
             .as_ref()
-            .expect("a device reserving device storage has a second queue")
+            .expect("only a device with a second queue zeroes on it")
             .lock()
             .expect("side queue lock is never poisoned");
         // Formed whole or not at all: the pool, then its command buffer and
         // the fence, each kept only once all are formed (`Drop` destroys a
         // formed pool and fence).
         if side.fence == vk::Fence::null() {
-            let pool = call(
-                unsafe { device.create_command_pool(&command_pool_info(self.facts.side_family.expect("a second queue has a family")), None) },
-                "vkCreateCommandPool",
-            )?;
+            let side_family = self.info.side_family.expect("a second queue has a family");
+            let pool = self.vk("vkCreateCommandPool", |device| unsafe {
+                device.create_command_pool(&command_pool_info(side_family), None)
+            })?;
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(1);
-            let formed = call(unsafe { device.allocate_command_buffers(&info) }, "vkAllocateCommandBuffers")
+            let formed = self
+                .vk("vkAllocateCommandBuffers", |device| unsafe {
+                    device.allocate_command_buffers(&info)
+                })
                 .and_then(|commands| {
-                    call(unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }, "vkCreateFence")
-                        .map(|fence| (commands[0], fence))
+                    self.vk("vkCreateFence", |device| unsafe {
+                        device.create_fence(&vk::FenceCreateInfo::default(), None)
+                    })
+                    .map(|fence| (commands[0], fence))
                 });
             match formed {
                 Ok((command, fence)) => (side.pool, side.command, side.fence) = (pool, command, fence),
@@ -1451,101 +3069,53 @@ impl Inner {
                 }
             }
         }
+        let fence = side.fence;
+        if let Err(error) = clean_dirty_fence(
+            &mut side.fence_dirty,
+            || self.wait_fence_bounded(fence),
+            || self.vk("vkResetFences", |device| unsafe { device.reset_fences(&[fence]) }),
+        ) {
+            return Err(match error {
+                ExecutionError::DeviceLost(_) => error,
+                other => self.lose(ExecutionError::DeviceLost(format!(
+                    "side-queue fence recovery failed: {other}"
+                ))),
+            });
+        }
         let command = side.command;
+        self.vk("vkResetCommandBuffer", |device| unsafe {
+            device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+        })?;
+        self.vk("vkBeginCommandBuffer", |device| unsafe {
+            device.begin_command_buffer(
+                command,
+                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        })?;
         unsafe {
-            call(
-                device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()),
-                "vkResetCommandBuffer",
-            )?;
-            call(
-                device.begin_command_buffer(
-                    command,
-                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                ),
-                "vkBeginCommandBuffer",
-            )?;
             for &(range, offset, bytes) in regions {
                 device.cmd_fill_buffer(command, range.raw(), range.offset() + offset, bytes, 0);
             }
-            call(device.end_command_buffer(command), "vkEndCommandBuffer")?;
-            let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
-            call(
-                device.queue_submit2(
-                    side.raw,
-                    &[vk::SubmitInfo2::default().command_buffer_infos(&commands)],
-                    side.fence,
-                ),
-                "vkQueueSubmit2",
-            )?;
-            let waited = call(device.wait_for_fences(&[side.fence], true, u64::MAX), "vkWaitForFences");
-            call(device.reset_fences(&[side.fence]), "vkResetFences")?;
-            waited
         }
+        self.vk("vkEndCommandBuffer", |device| unsafe {
+            device.end_command_buffer(command)
+        })?;
+        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
+        self.vk("vkQueueSubmit2", |device| unsafe {
+            device.queue_submit2(
+                side.raw,
+                &[vk::SubmitInfo2::default().command_buffer_infos(&commands)],
+                fence,
+            )
+        })?;
+        side.fence_dirty = true;
+        clean_dirty_fence(
+            &mut side.fence_dirty,
+            || self.wait_fence_bounded(fence),
+            || self.vk("vkResetFences", |device| unsafe { device.reset_fences(&[fence]) }),
+        )
     }
 
-    /// The memory types the host memory at `pointer` may be imported as
-    /// (`vkGetMemoryHostPointerPropertiesEXT`).
-    ///
-    /// # Panics
-    /// On a device that imports no host memory: only a device reserving
-    /// host storage imports, which it does only where it can
-    /// (`Facts::reservation`).
-    /// Map `memory` whole at `at`, a place of a reserved host range
-    /// (`VK_EXT_map_memory_placed`), replacing what the range held there.
-    ///
-    /// # Panics
-    ///
-    /// On a device that maps no memory at a placed address: only a
-    /// reservation the device backs as placed chunks maps one
-    /// (`Facts::reservation`).
-    pub(crate) fn map_placed(&self, memory: vk::DeviceMemory, at: std::ptr::NonNull<u8>) -> Result<(), ExecutionError> {
-        let maps = self.placed_maps.as_ref().expect("a device backing placed chunks maps memory in place");
-        let mut placed = vk::MemoryMapPlacedInfoEXT::default().placed_address(at.as_ptr().cast());
-        let info = vk::MemoryMapInfoKHR::default()
-            .flags(vk::MemoryMapFlags::PLACED_EXT)
-            .memory(memory)
-            .offset(0)
-            .size(vk::WHOLE_SIZE)
-            .push_next(&mut placed);
-        let mut mapped = std::ptr::null_mut();
-        call(
-            unsafe { (maps.fp().map_memory2_khr)(self.device.handle(), &info, &mut mapped) }.result(),
-            "vkMapMemory2KHR",
-        )?;
-        assert_eq!(mapped.cast::<u8>(), at.as_ptr(), "a placed mapping lies where it was placed");
-        Ok(())
-    }
-
-    /// Unmap `memory`, mapped in place ([`Self::map_placed`]), leaving its
-    /// host range reserved (`VK_MEMORY_UNMAP_RESERVE_BIT_EXT`), so nothing
-    /// else maps there before the range is released.
-    pub(crate) fn unmap_placed(&self, memory: vk::DeviceMemory) {
-        let maps = self.placed_maps.as_ref().expect("a placed mapping's device maps memory in place");
-        let info = vk::MemoryUnmapInfoKHR::default().flags(vk::MemoryUnmapFlagsKHR::RESERVE_EXT).memory(memory);
-        call(unsafe { (maps.fp().unmap_memory2_khr)(self.device.handle(), &info) }.result(), "vkUnmapMemory2KHR")
-            .expect("a placed mapping unmaps");
-    }
-
-    pub(crate) fn importable(&self, pointer: std::ptr::NonNull<u8>) -> Result<u32, ExecutionError> {
-        let import = self
-            .host_import
-            .as_ref()
-            .expect("a device reserving host storage imports host memory");
-        let mut properties = vk::MemoryHostPointerPropertiesEXT::default();
-        call(
-            unsafe {
-                (import.fp().get_memory_host_pointer_properties_ext)(
-                    self.device.handle(),
-                    vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
-                    pointer.as_ptr().cast(),
-                    &mut properties,
-                )
-            }
-            .result(),
-            "vkGetMemoryHostPointerPropertiesEXT",
-        )?;
-        Ok(properties.memory_type_bits)
-    }
 }
 
 fn command_pool_info<'a>(family: u32) -> vk::CommandPoolCreateInfo<'a> {
@@ -1558,31 +3128,34 @@ impl Drop for Inner {
     fn drop(&mut self) {
         let device = &self.device;
         unsafe {
-            let _ = device.device_wait_idle();
+            if !self.is_lost() {
+                let _ = device.device_wait_idle();
+            }
             let recording = self
                 .recording
                 .get_mut()
                 .expect("recording lock is never poisoned");
-            for retired in recording.retired.drain(..) {
-                recording.free_queries.extend(retired.queries);
+            for (retired, _) in recording.retired.drain(..) {
+                if let Some(QuerySlice::Dedicated { pool, count }) = retired.queries {
+                    recording.free_queries.push((pool, count));
+                }
+                for chunk in retired.arguments {
+                    self.memory.release(device, &chunk);
+                }
             }
             for (pool, _) in recording.free_queries.drain(..) {
                 device.destroy_query_pool(pool, None);
             }
+            recording.timestamp_slabs.drain_all(|pool| {
+                device.destroy_query_pool(pool, None);
+            });
             device.destroy_command_pool(recording.pool, None);
-            if let Some(staging) = self
-                .staging
-                .get_mut()
-                .expect("staging lock is never poisoned")
-                .take()
-            {
-                device.destroy_command_pool(staging.pool, None);
-            }
             if let Some(side) = self.side.as_mut() {
                 let side = side.get_mut().expect("side queue lock is never poisoned");
                 device.destroy_fence(side.fence, None);
                 device.destroy_command_pool(side.pool, None);
             }
+            self.memory.release(device, &self.tables);
             self.memory.destroy(device);
             device.destroy_semaphore(self.timeline, None);
             device.destroy_pipeline_layout(self.layout, None);
@@ -1595,6 +3168,7 @@ impl Drop for Inner {
 #[cfg(test)]
 mod reconcile_tests {
     use super::*;
+    use ash::vk::Handle;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const BLOCK: u64 = 256 << 20;
@@ -1607,42 +3181,1059 @@ mod reconcile_tests {
         devices
             .into_iter()
             .filter(|description| description.floor.is_ok())
-            .map(|description| Device::open(description.facts.uuid, crate::unbounded_accounts(&description.facts), &Default::default()).expect("a device meeting the floor opens"))
+            .map(|description| Device::open(description.info.uuid, crate::unbounded_stores(&description.info), &Default::default()).expect("a device meeting the floor opens"))
             .collect()
     }
 
     /// A reconciliation under block churn is exact both ways: pooled
-    /// blocks and chunks of 256 MiB created and freed on one thread while
-    /// another reconciles in a loop leave the charge short of no driver
-    /// memory (it covers what the driver holds once churn ends) and holding
-    /// no block (it grew by far less than one).
+    /// blocks and blocks of their own of 256 MiB created and freed on one
+    /// thread while another reconciles in a loop leave the charge at what
+    /// the driver holds once churn ends, holding no block (it moved by far
+    /// less than one).
     #[test]
     fn a_reconciliation_under_churn_is_exact() {
         for device in devices() {
             let memory = &device.inner.memory;
-            memory.reconcile(&*device.accounts.driver);
-            let before = memory.driver_bytes();
+            let driver = device.own();
+            device.reconcile_driver_memory();
+            let before = device.driver_charged();
             let stop = Arc::new(AtomicBool::new(false));
             let reconciler = {
                 let (device, stop) = (device.clone(), stop.clone());
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        device.inner.memory.reconcile(&*device.accounts.driver);
+                        device.reconcile_driver_memory();
                     }
                 })
             };
+            let kind = device.opened.pools.device().kinds()[0];
             for _ in 0..20 {
-                drop(device.allocate(BLOCK, 256, None).expect("a pooled block allocates"));
-                let chunk = memory.chunk(&device.inner.device, memory.device(), BLOCK, crate::memory::Mapping::Pool, &device.accounts).expect("a chunk allocates");
-                memory.free(&device.inner.device, &chunk);
+                drop(device.allocate(BLOCK, 256, &driver).expect("a pooled block allocates"));
+                drop(device.allocate_block(kind, BLOCK, &driver, seismic_memory::SlabFill::Zeroed).expect("a block of its own allocates"));
             }
             stop.store(true, Ordering::Relaxed);
             reconciler.join().unwrap();
-            memory.reconcile(&*device.accounts.driver);
-            let (_, unheld) = memory.unheld();
-            let charged = memory.driver_bytes();
-            assert!(charged >= unheld, "under-charged: {charged} charged, the driver holds {unheld}");
-            assert!(charged - before < BLOCK / 2, "a block charged as the driver's: grew {}", charged - before);
+            device.reconcile_driver_memory();
+            let unheld = memory.unheld().1.driver;
+            let charged = device.driver_charged();
+            assert_eq!(charged, unheld, "the charge is what the driver holds");
+            assert!(charged.abs_diff(before) < BLOCK / 2, "a block charged as the driver's: moved {}", charged.abs_diff(before));
         }
+    }
+
+    /// A dedicated pool allocation (`> 32 MiB`) draws directly from its
+    /// caller's `entry` rather than double-charging the store's `own` entry,
+    /// so it succeeds even when `own` has less free room than the allocation
+    /// (e.g. `target_binding_constants` allocated after bank growth leaves
+    /// tight free room on a 16 GB discrete Vulkan GPU).
+    #[test]
+    fn allocate_dedicated_block_under_tight_own_room_draws_from_entry() {
+        const MIB: u64 = 1 << 20;
+        let Ok(discovered) = crate::discover() else {
+            return;
+        };
+        for description in discovered.into_iter().filter(|d| d.floor.is_ok()) {
+            let own_tally = seismic_memory::entry::Tally::unbounded(
+                seismic_topology::StoreIdentity::HostRam,
+            );
+            let store: Arc<dyn seismic_memory::entry::Store> = Arc::new(own_tally.clone());
+            let stores = crate::MemoryStores {
+                kinds: (0..description.info.memory.types.len() as u32)
+                    .map(|kind| (kind, store.clone()))
+                    .collect(),
+                host: store,
+            };
+            let device = Device::open(description.info.uuid, stores, &Default::default())
+                .expect("a device meeting the floor opens");
+            let baseline_own = own_tally.held();
+            own_tally.bound(baseline_own + 16 * MIB);
+
+            let entry_tally = seismic_memory::entry::Tally::limited(
+                seismic_topology::StoreIdentity::HostRam,
+                128 * MIB,
+            );
+            let entry: Arc<dyn Entry> = Arc::new(entry_tally.clone());
+            let buf = device
+                .allocate(64 * MIB, 256, &entry)
+                .expect("dedicated allocation draws from entry instead of double-charging own");
+            assert_eq!(entry_tally.held(), 64 * MIB);
+            assert!(own_tally.held() < baseline_own + 16 * MIB);
+            drop(buf);
+            assert_eq!(entry_tally.held(), 0);
+            assert_eq!(own_tally.held(), baseline_own);
+        }
+    }
+
+    #[test]
+    fn classify_vk_error_maps_all_oom_and_device_loss_codes() {
+        use seismic_compiler::errors::RefusalReading;
+
+        let device_reading = || RefusalReading::HeapBudget {
+            budget: 1000,
+            usage: 900,
+        };
+        let objects = || (4096, 4096);
+
+        let lost = classify_vk_error(
+            vk::Result::ERROR_DEVICE_LOST,
+            "vkCreateBuffer",
+            64,
+            device_reading,
+            objects,
+            ExecutionError::AllocationFailed,
+        );
+        assert!(matches!(lost, ExecutionError::DeviceLost(_)));
+
+        let dev_oom = classify_vk_error(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            "vkAllocateMemory",
+            64,
+            device_reading,
+            objects,
+            ExecutionError::AllocationFailed,
+        );
+        assert!(dev_oom.capacity_refusal().is_some(), "{dev_oom:?}");
+        assert!(matches!(
+            dev_oom,
+            ExecutionError::DeviceRefused {
+                required: 64,
+                reading: RefusalReading::HeapBudget { budget: 1000, usage: 900 },
+            }
+        ));
+
+        let shared_heap_oom = classify_vk_error(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            "vkAllocateMemory",
+            64,
+            || RefusalReading::HeapReserve {
+                heap: 1,
+                budget: 16 << 30,
+                usage: (16 << 30) - (512 << 20),
+                reserve: 512 << 20,
+            },
+            objects,
+            ExecutionError::AllocationFailed,
+        );
+        assert_eq!(shared_heap_oom.capacity_refusal(), Some((64, 0)));
+        assert!(matches!(
+            shared_heap_oom,
+            ExecutionError::DeviceRefused {
+                required: 64,
+                reading: RefusalReading::HeapReserve { heap: 1, .. },
+            }
+        ));
+
+        for host_code in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_MEMORY_MAP_FAILED] {
+            let host_oom = classify_vk_error(
+                host_code,
+                "vkMapMemory",
+                64,
+                device_reading,
+                objects,
+                ExecutionError::AllocationFailed,
+            );
+            assert!(host_oom.capacity_refusal().is_some(), "{host_oom:?}");
+            assert!(matches!(
+                host_oom,
+                ExecutionError::DeviceRefused { required: 64, reading: RefusalReading::Host }
+            ));
+        }
+
+        let too_many = classify_vk_error(
+            vk::Result::ERROR_TOO_MANY_OBJECTS,
+            "vkAllocateMemory",
+            64,
+            device_reading,
+            objects,
+            ExecutionError::AllocationFailed,
+        );
+        assert!(too_many.capacity_refusal().is_some(), "{too_many:?}");
+        assert!(matches!(
+            too_many,
+            ExecutionError::DeviceRefused {
+                required: 64,
+                reading: RefusalReading::MemoryObjects { limit: 4096, held: 4096 },
+            }
+        ));
+
+        let other = classify_vk_error(
+            vk::Result::ERROR_INITIALIZATION_FAILED,
+            "vkCreateQueryPool",
+            0,
+            device_reading,
+            objects,
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(other.capacity_refusal().is_none(), "{other:?}");
+        assert!(matches!(other, ExecutionError::SubmissionFailed(_)));
+    }
+
+    #[test]
+    fn free_cap_and_trim_to_cap_retain_steady_state_prefix_and_evict_overflow_tail() {
+        assert_eq!(free_cap(0), 1);
+        assert_eq!(free_cap(3), 4);
+        assert_eq!(free_command_cap(0), MIN_FREE_COMMANDS);
+        assert_eq!(free_command_cap(MIN_FREE_COMMANDS + 5), MIN_FREE_COMMANDS + 6);
+        assert_eq!(free_chunk_cap(0), MIN_FREE_CHUNKS);
+        assert_eq!(free_chunk_cap(1), MIN_FREE_CHUNKS);
+        assert_eq!(free_chunk_cap(3), 4);
+        assert_eq!(TIMESTAMP_SLAB_QUERIES % 2, 0);
+
+        let mut pool = vec![10, 20, 30, 40, 50];
+        let evicted = trim_to_cap(&mut pool, free_cap(1));
+        assert_eq!(pool, vec![10, 20]);
+        assert_eq!(evicted, vec![30, 40, 50]);
+
+        let none = trim_to_cap(&mut pool, free_cap(2));
+        assert!(none.is_empty());
+        assert_eq!(pool, vec![10, 20]);
+    }
+
+    #[test]
+    fn timestamp_slabs_rollover_held_late_read_and_reclaim_overflow() {
+        let mut slabs = TimestampSlabs::<u64>::new(4); // 2 slices per slab
+        let mut next_pool = 100u64;
+        let mut created = Vec::new();
+        let alloc = |slabs: &mut TimestampSlabs<u64>, next: &mut u64, created: &mut Vec<u64>| {
+            slabs
+                .alloc::<()>(|count| {
+                    assert_eq!(count, 4);
+                    let id = *next;
+                    *next += 1;
+                    created.push(id);
+                    Ok(id)
+                })
+                .unwrap()
+        };
+
+        // Allocate 5 slices -> rolls over across 3 slabs (100, 101, 102).
+        let s0 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s1 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s2 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s3 = alloc(&mut slabs, &mut next_pool, &mut created);
+        let s4 = alloc(&mut slabs, &mut next_pool, &mut created);
+        assert_eq!(created, vec![100, 101, 102]);
+        assert_eq!(s0, (100, 0));
+        assert_eq!(s1, (100, 2));
+        assert_eq!(s2, (101, 0));
+        assert_eq!(s3, (101, 2));
+        assert_eq!(s4, (102, 0));
+
+        // Hold s0 for a late host read while releasing every other slice.
+        slabs.release(s1.0, s1.1);
+        slabs.release(s2.0, s2.1);
+        slabs.release(s3.0, s3.1);
+        slabs.release(s4.0, s4.1);
+
+        // Overflow slabs 101 and 102 are fully idle and reclaimed; slab 100
+        // remains alive while s0 is still held.
+        let mut destroyed = Vec::new();
+        slabs.reclaim_overflow(|pool| destroyed.push(pool));
+        assert_eq!(destroyed, vec![102, 101]);
+        assert_eq!(slabs.slabs.len(), 1);
+        assert_eq!(slabs.slabs[0].pool, 100);
+
+        // Once the late read drops and retires s0, slab 100 is retained as the
+        // single warm slab (zero extra destroys, reused on the next alloc).
+        slabs.release(s0.0, s0.1);
+        slabs.reclaim_overflow(|pool| destroyed.push(pool));
+        assert_eq!(destroyed, vec![102, 101]);
+        assert_eq!(slabs.slabs.len(), 1);
+
+        let reused = alloc(&mut slabs, &mut next_pool, &mut created);
+        assert_eq!(reused.0, 100);
+        assert_eq!(created, vec![100, 101, 102]);
+    }
+
+    #[test]
+    #[should_panic(expected = "released twice")]
+    fn timestamp_slabs_rejects_duplicate_release() {
+        let mut slabs = TimestampSlabs::<u64>::new(4);
+        let (pool, first) = slabs.alloc::<()>(|_| Ok(1)).unwrap();
+        slabs.release(pool, first);
+        slabs.release(pool, first);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown query pool")]
+    fn timestamp_slabs_rejects_unknown_pool_release() {
+        let mut slabs = TimestampSlabs::<u64>::new(4);
+        let _ = slabs.alloc::<()>(|_| Ok(1)).unwrap();
+        slabs.release(999, 0);
+    }
+
+    #[test]
+    fn update_buffer_chunks_splits_at_vulkan_64kib_limit() {
+        assert_eq!(update_buffer_chunks(0, &[]).count(), 0);
+
+        let small = vec![0xABu8; 16];
+        let chunks: Vec<_> = update_buffer_chunks(64, &small).collect();
+        assert_eq!(chunks, vec![(64, small.as_slice())]);
+
+        let exact = vec![0xCDu8; UPDATE_BUFFER_MAX_BYTES];
+        let chunks: Vec<_> = update_buffer_chunks(0, &exact).collect();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0], (0, exact.as_slice()));
+
+        let large: Vec<u8> = (0..(UPDATE_BUFFER_MAX_BYTES * 2 + 16))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let chunks: Vec<_> = update_buffer_chunks(128, &large).collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].0, 128);
+        assert_eq!(chunks[0].1.len(), UPDATE_BUFFER_MAX_BYTES);
+        assert_eq!(chunks[1].0, 128 + UPDATE_BUFFER_MAX_BYTES as u64);
+        assert_eq!(chunks[1].1.len(), UPDATE_BUFFER_MAX_BYTES);
+        assert_eq!(chunks[2].0, 128 + (UPDATE_BUFFER_MAX_BYTES * 2) as u64);
+        assert_eq!(chunks[2].1.len(), 16);
+        let reassembled: Vec<u8> = chunks.into_iter().flat_map(|(_, c)| c.iter().copied()).collect();
+        assert_eq!(reassembled, large);
+    }
+
+    #[test]
+    #[should_panic(expected = "dataSize")]
+    fn update_buffer_chunks_rejects_unaligned_length() {
+        let _ = update_buffer_chunks(0, &[1, 2, 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "dstOffset")]
+    fn update_buffer_chunks_rejects_unaligned_offset() {
+        let _ = update_buffer_chunks(2, &[1, 2, 3, 4]);
+    }
+
+    fn test_queue(held: Vec<Held>) -> Queue {
+        Queue {
+            raw: vk::Queue::null(),
+            next: held.last().map_or(1, |h| h.value + 1),
+            held: held.into(),
+            waiting: None,
+            refused: None,
+            transient_refusals: Vec::new(),
+        }
+    }
+
+    fn test_held(value: u64, gates: Vec<(vk::Semaphore, u64)>) -> Held {
+        Held {
+            command: vk::CommandBuffer::null(),
+            value,
+            waits: gates,
+            device_waits: Vec::new(),
+            signals: Vec::new(),
+            handed: Handed::default(),
+        }
+    }
+
+    #[test]
+    fn release_queue_leaves_waiting_none_when_submit_fails_with_non_device_lost() {
+        let gate = (vk::Semaphore::from_raw(0x1234), 1);
+        let mut queue = test_queue(vec![test_held(1, vec![gate])]);
+        let mut refused_value = None;
+
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |_| Ok(false),
+            |_| Err(ExecutionError::SubmissionFailed("transient host oom".into())),
+            || {},
+            |queue, value, error| {
+                queue.held.clear();
+                queue.refused = Some((value, Refusal::Raised(error)));
+                refused_value = Some(value);
+            },
+        );
+
+        assert_eq!(refused_value, Some(1));
+        assert!(queue.waiting.is_none(), "failed submit must not leave gate semaphore in queue.waiting");
+        assert!(queue.held.is_empty());
+    }
+
+    #[test]
+    fn release_queue_clears_waiting_when_raised_query_fails_with_non_device_lost() {
+        let gate = (vk::Semaphore::from_raw(0x5678), 1);
+        let mut queue = test_queue(vec![test_held(2, Vec::new())]);
+        queue.waiting = Some((vec![gate], Handed::default()));
+        let mut refused_value = None;
+
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |_| Err(ExecutionError::SubmissionFailed("query failed".into())),
+            |_| panic!("submit must not run when waiting gate query fails"),
+            || {},
+            |queue, value, error| {
+                queue.held.clear();
+                queue.refused = Some((value, Refusal::Raised(error)));
+                refused_value = Some(value);
+            },
+        );
+
+        assert_eq!(refused_value, Some(2));
+        assert!(queue.waiting.is_none(), "failed gate query must clear queue.waiting");
+    }
+
+    #[test]
+    fn release_queue_sets_waiting_only_after_submit_succeeds() {
+        let gate = (vk::Semaphore::from_raw(0x9abc), 1);
+        let mut queue = test_queue(vec![test_held(1, vec![gate]), test_held(2, Vec::new())]);
+        let mut submitted = Vec::new();
+
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |gates| Ok(gates.is_empty()),
+            |held| {
+                submitted.push(held.value);
+                Ok(())
+            },
+            || {},
+            |_, _, _| panic!("unexpected refusal"),
+        );
+
+        assert_eq!(submitted, vec![1]);
+        assert!(queue.waiting.is_some());
+        assert_eq!(queue.held.len(), 1);
+        assert_eq!(queue.held[0].value, 2);
+    }
+
+    #[test]
+    fn release_queue_notifies_when_waiting_clears_with_empty_held() {
+        let gate = (vk::Semaphore::from_raw(0xdef0), 1);
+        let mut queue = test_queue(Vec::new());
+        queue.waiting = Some((vec![gate], Handed::default()));
+        let mut notified = 0usize;
+
+        release_queue(
+            &mut queue,
+            GateOpening::Signalled,
+            |_| Ok(true),
+            |_| panic!("no held submission to submit"),
+            || notified += 1,
+            |_, _, _| panic!("unexpected refusal"),
+        );
+
+        assert!(queue.waiting.is_none());
+        assert!(!queue.is_host_gated());
+        assert_eq!(notified, 1, "opening queue.waiting with empty queue.held must wake handover waiters");
+    }
+
+    #[test]
+    fn wait_for_host_gates_open_blocks_while_waiting_or_held_and_wakes_on_release_and_loss() {
+        let queue = Arc::new(Mutex::new(test_queue(Vec::new())));
+        let handover = Arc::new(Condvar::new());
+        let lost = Arc::new(OnceLock::<ExecutionError>::new());
+
+        // Idle queue returns immediately.
+        assert!(wait_for_host_gates_open(&queue, &handover, &lost).is_ok());
+
+        // Parked in `queue.waiting` with empty `queue.held` blocks until opened via `release_queue`.
+        let gate = (vk::Semaphore::from_raw(0x1111), 1);
+        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
+            std::thread::spawn(move || {
+                let _ = done_tx.send(wait_for_host_gates_open(&queue, &handover, &lost));
+            })
+        };
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+        {
+            let mut guard = queue.lock().unwrap();
+            release_queue(
+                &mut guard,
+                GateOpening::Signalled,
+                |_| Ok(true),
+                |_| panic!("no held submission"),
+                || handover.notify_all(),
+                |_, _, _| panic!("unexpected refusal"),
+            );
+        }
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("release_queue clearing waiting must wake wait_for_host_gates_open")
+                .is_ok()
+        );
+        waiter.join().unwrap();
+
+        // Parked queue wakes with DeviceLost on device loss.
+        queue.lock().unwrap().waiting = Some((vec![gate], Handed::default()));
+        let (lost_tx, lost_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
+            std::thread::spawn(move || {
+                let _ = lost_tx.send(wait_for_host_gates_open(&queue, &handover, &lost));
+            })
+        };
+        assert!(lost_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+        {
+            let _guard = queue.lock().unwrap();
+            let _ = lost.set(ExecutionError::DeviceLost("lost".into()));
+            handover.notify_all();
+        }
+        let result = lost_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("device loss must unblock wait_for_host_gates_open");
+        assert!(matches!(result, Err(ExecutionError::DeviceLost(_))));
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn staging_safe_to_destroy_skips_destruction_on_non_device_lost_wait_failure() {
+        assert!(staging_safe_to_destroy(0, |_| panic!("zero last_value must not wait")));
+        assert!(staging_safe_to_destroy(5, |v| {
+            assert_eq!(v, 5);
+            Ok(())
+        }));
+        assert!(staging_safe_to_destroy(5, |_| Err(ExecutionError::DeviceLost("lost".into()))));
+        assert!(!staging_safe_to_destroy(5, |_| Err(ExecutionError::SubmissionFailed("wait failed".into()))));
+    }
+
+    #[test]
+    fn clean_dirty_fence_clears_flag_only_when_both_wait_and_reset_succeed() {
+        let mut dirty = false;
+        assert!(clean_dirty_fence(
+            &mut dirty,
+            || panic!("clean fence must not wait"),
+            || panic!("clean fence must not reset"),
+        )
+        .is_ok());
+        assert!(!dirty);
+
+        // Wait fails -> reset must not be called, flag stays dirty.
+        let mut dirty = true;
+        assert!(clean_dirty_fence(
+            &mut dirty,
+            || Err(ExecutionError::SubmissionFailed("wait failed".into())),
+            || panic!("reset must not run if wait failed"),
+        )
+        .is_err());
+        assert!(dirty);
+
+        // Wait succeeds, reset fails -> flag stays dirty.
+        let mut dirty = true;
+        assert!(clean_dirty_fence(
+            &mut dirty,
+            || Ok(()),
+            || Err(ExecutionError::SubmissionFailed("reset failed".into())),
+        )
+        .is_err());
+        assert!(dirty);
+
+        // Both succeed -> flag cleared.
+        let mut dirty = true;
+        assert!(clean_dirty_fence(&mut dirty, || Ok(()), || Ok(())).is_ok());
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn wait_for_held_room_blocks_at_limit_and_wakes_on_release_and_loss() {
+        let queue = Arc::new(Mutex::new(test_queue(vec![test_held(1, Vec::new()), test_held(2, Vec::new())])));
+        let handover = Arc::new(Condvar::new());
+        let lost = Arc::new(OnceLock::<ExecutionError>::new());
+
+        // Below limit returns immediately.
+        assert!(wait_for_held_room(&queue, &handover, &lost, 3).is_ok());
+
+        // At limit blocks until an entry is drained and handover is notified.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
+            std::thread::spawn(move || {
+                let _ = done_tx.send(wait_for_held_room(&queue, &handover, &lost, 2));
+            })
+        };
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+        {
+            let mut guard = queue.lock().unwrap();
+            guard.held.pop_front();
+            handover.notify_all();
+        }
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("release must unblock wait_for_held_room")
+                .is_ok()
+        );
+        waiter.join().unwrap();
+
+        // At limit wakes with DeviceLost if the device is lost.
+        {
+            let mut guard = queue.lock().unwrap();
+            guard.held.push_back(test_held(3, Vec::new()));
+        }
+        let (lost_tx, lost_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (queue, handover, lost) = (Arc::clone(&queue), Arc::clone(&handover), Arc::clone(&lost));
+            std::thread::spawn(move || {
+                let _ = lost_tx.send(wait_for_held_room(&queue, &handover, &lost, 2));
+            })
+        };
+        assert!(lost_rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+        {
+            let _guard = queue.lock().unwrap();
+            let _ = lost.set(ExecutionError::DeviceLost("lost".into()));
+            handover.notify_all();
+        }
+        let result = lost_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("device loss must unblock wait_for_held_room");
+        assert!(matches!(result, Err(ExecutionError::DeviceLost(_))));
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn vk_submit_oom_classifies_as_device_refused() {
+        let reading = || seismic_compiler::errors::RefusalReading::HeapBudget {
+            budget: 4 << 30,
+            usage: (4 << 30) - (16 << 20),
+        };
+        let dev_oom = classify_vk_error(
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            "vkQueueSubmit2",
+            0,
+            reading,
+            || (4096, 128),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(
+            dev_oom,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: seismic_compiler::errors::RefusalReading::HeapBudget { .. }
+            }
+        ));
+        let host_oom = classify_vk_error(
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            "vkQueueSubmit2",
+            0,
+            reading,
+            || (4096, 128),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(
+            host_oom,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: seismic_compiler::errors::RefusalReading::Host
+            }
+        ));
+        let too_many = classify_vk_error(
+            vk::Result::ERROR_TOO_MANY_OBJECTS,
+            "vkCreateCommandPool",
+            0,
+            reading,
+            || (4096, 4096),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(
+            too_many,
+            ExecutionError::DeviceRefused {
+                required: 0,
+                reading: seismic_compiler::errors::RefusalReading::MemoryObjects {
+                    limit: 4096,
+                    held: 4096
+                }
+            }
+        ));
+        let lost = classify_vk_error(
+            vk::Result::ERROR_DEVICE_LOST,
+            "vkQueueSubmit2",
+            0,
+            reading,
+            || (4096, 128),
+            ExecutionError::SubmissionFailed,
+        );
+        assert!(matches!(lost, ExecutionError::DeviceLost(_)));
+    }
+
+    #[test]
+    fn transient_capacity_refusal_does_not_poison_later_submissions() {
+        let mut queue = test_queue(vec![test_held(5, Vec::new()), test_held(6, Vec::new())]);
+        queue.next = 7;
+        let err = ExecutionError::DeviceRefused {
+            required: 0,
+            reading: seismic_compiler::errors::RefusalReading::Host,
+        };
+        queue.record_transient_refusal(5, err.clone());
+        assert!(queue.held.is_empty());
+        assert!(queue.waiting.is_none());
+        assert!(queue.refused.is_none(), "transient capacity refusal must not permanently poison Queue::refused");
+        assert!(queue.refused(4).is_ok());
+        assert!(matches!(queue.refused(5), Err(ExecutionError::DeviceRefused { .. })));
+        assert!(matches!(queue.refused(6), Err(ExecutionError::DeviceRefused { .. })));
+        assert!(queue.refused(7).is_ok(), "subsequent retry value must not inherit stale refusal");
+        assert_eq!(queue.wait_target(4), 4);
+        assert_eq!(queue.wait_target(5), 4);
+        assert_eq!(queue.wait_target(6), 4);
+        assert_eq!(queue.wait_target(7), 7);
+
+        // Consecutive transient refusal range collapses wait_target back to the last submitted value.
+        queue.next = 9;
+        queue.record_transient_refusal(7, err);
+        assert_eq!(queue.wait_target(8), 4);
+        assert!(queue.refused(9).is_ok());
+    }
+
+    #[test]
+    fn open_device_lost_classification_and_fresh_instance_recovery() {
+        assert!(matches!(
+            OpenError::of(ExecutionError::DeviceLost("vkQueueSubmit2: lost".into())),
+            OpenError::DeviceLost(_)
+        ));
+        assert!(matches!(
+            creation::<()>(Err(vk::Result::ERROR_DEVICE_LOST), "vkCreateDevice"),
+            Err(OpenError::DeviceLost(_))
+        ));
+
+        // First attempt hits DeviceLost on cached instance; immediate retry
+        // (delay 0) on a fresh instance recovers without sleeping.
+        let delays = [Duration::ZERO, Duration::from_millis(100), Duration::from_millis(250)];
+        let mut calls = Vec::new();
+        let mut slept = Vec::new();
+        let ok = recover_open_on_device_lost(
+            &delays,
+            |fresh| {
+                calls.push(fresh);
+                if !fresh {
+                    Err(OpenError::DeviceLost("stale instance".into()))
+                } else {
+                    Ok(42usize)
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(calls, vec![false, true]);
+        assert!(slept.is_empty());
+
+        // Transient DeviceLost + Missing during WDDM adapter reset keep
+        // retrying across the bounded window and recover once ready.
+        let mut calls = Vec::new();
+        let mut slept = Vec::new();
+        let mut step = 0usize;
+        let ok = recover_open_on_device_lost(
+            &delays,
+            |fresh| {
+                calls.push(fresh);
+                step += 1;
+                match step {
+                    1 => Err(OpenError::DeviceLost("first lost".into())),
+                    2 => Err(OpenError::DeviceLost("mid reset".into())),
+                    3 => Err(OpenError::Missing),
+                    _ => Ok(99usize),
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(ok.unwrap(), 99);
+        assert_eq!(calls, vec![false, true, true, true]);
+        assert_eq!(slept, vec![Duration::from_millis(100), Duration::from_millis(250)]);
+
+        // Exhausted retries return the last DeviceLost (never masked as Missing).
+        let mut slept = Vec::new();
+        let mut step = 0usize;
+        let err = recover_open_on_device_lost::<usize>(
+            &delays,
+            |_| {
+                step += 1;
+                match step {
+                    1 => Err(OpenError::DeviceLost("first lost".into())),
+                    2 => Err(OpenError::DeviceLost("second lost".into())),
+                    _ => Err(OpenError::Missing),
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(err, Err(OpenError::DeviceLost("second lost".into())));
+        assert_eq!(slept, vec![Duration::from_millis(100), Duration::from_millis(250)]);
+
+        // Non-DeviceLost errors on the initial attempt do not retry.
+        let mut calls = Vec::new();
+        let err = recover_open_on_device_lost::<usize>(
+            &delays,
+            |fresh| {
+                calls.push(fresh);
+                Err(OpenError::Missing)
+            },
+            |_| panic!("must not sleep on initial Missing"),
+        );
+        assert_eq!(err, Err(OpenError::Missing));
+        assert_eq!(calls, vec![false]);
+    }
+
+    /// Regression checks for Issue #355: bounded Vulkan waits complete on the
+    /// fast path with zero extra progress queries, exit immediately when
+    /// another thread records device loss, reset their stall deadline while
+    /// timeline progress or a host gate park is active, and trip `DeviceLost`
+    /// after `stall_limit` of zero GPU progress (preventing an infinite 100%
+    /// CPU spin inside `amdvlk64.dll` after a silent Windows `Kernel_141` TDR).
+    #[test]
+    fn poll_bounded_wait_handles_fast_path_progress_host_park_loss_and_stall() {
+        let base = Instant::now();
+        let chunk = Duration::from_secs(1);
+        let limit = Duration::from_secs(5);
+
+        // 1. Fast path: completes on first wait chunk without querying progress.
+        let mut progress_queries = 0usize;
+        let mut chunks_seen = Vec::new();
+        poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |c| {
+                chunks_seen.push(c);
+                Ok(true)
+            },
+            || {
+                progress_queries += 1;
+                Ok(Some(0))
+            },
+            || false,
+            || base,
+            |_| panic!("fast path must not stall"),
+        )
+        .expect("fast path succeeds");
+        assert_eq!(chunks_seen, vec![chunk]);
+        assert_eq!(progress_queries, 0);
+
+        // 2. Mid-wait device loss observed by another thread exits on the next chunk.
+        let step = std::cell::Cell::new(0usize);
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || {
+                if step.get() >= 2 {
+                    Err(ExecutionError::DeviceLost("observed elsewhere".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                step.set(step.get() + 1);
+                Ok(false)
+            },
+            || Ok(Some(10)),
+            || false,
+            || base + Duration::from_secs(step.get() as u64),
+            |_| panic!("device loss must surface before stall"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "observed elsewhere"), "{err:?}");
+
+        // 3. Steady forward timeline progress resets the stall deadline across
+        //    more than `stall_limit` total elapsed time.
+        let tick = std::cell::Cell::new(0u64);
+        poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(tick.get() >= 12)
+            },
+            || Ok(Some(tick.get() / 3)),
+            || false,
+            || base + Duration::from_secs(tick.get()),
+            |_| panic!("forward timeline progress must never stall"),
+        )
+        .expect("steady progress completes");
+        assert_eq!(tick.get(), 12);
+
+        // 4. Time spent parked on an unraised host gate does not count toward
+        //    the GPU stall deadline; once unparked with zero progress, stall
+        //    trips after `stall_limit`.
+        let tick = std::cell::Cell::new(0u64);
+        let mut stalled_for = None;
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(false)
+            },
+            || Ok(Some(3144)),
+            || tick.get() <= 10,
+            || base + Duration::from_secs(tick.get()),
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => {
+                    stalled_for = Some(elapsed);
+                    ExecutionError::DeviceLost(format!("stalled {}s", elapsed.as_secs()))
+                }
+                WaitAbort::Regressed { .. } => panic!("steady counter must not regress"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tick.get(), 15, "10s parked on host gate + 5s unparked zero-progress stall");
+        assert_eq!(stalled_for, Some(Duration::from_secs(5)));
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "stalled 5s"), "{err:?}");
+
+        // 5. Fence-style wait (`progress` returns `None`) trips after `stall_limit`.
+        let tick = std::cell::Cell::new(0u64);
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(false)
+            },
+            || Ok(None),
+            || false,
+            || base + Duration::from_secs(tick.get()),
+            |abort| match abort {
+                WaitAbort::Stalled(elapsed) => {
+                    ExecutionError::DeviceLost(format!("fence stalled {}s", elapsed.as_secs()))
+                }
+                WaitAbort::Regressed { .. } => panic!("fence wait must not regress"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tick.get(), 5);
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "fence stalled 5s"), "{err:?}");
+
+        // 6. Post-TDR counter regression (e.g. `3144 -> 0`) immediately declares
+        //    `DeviceLost` without waiting for `stall_limit`.
+        let tick = std::cell::Cell::new(0u64);
+        let err = poll_bounded_wait(
+            chunk,
+            limit,
+            || Ok(()),
+            |_| {
+                tick.set(tick.get() + 1);
+                Ok(false)
+            },
+            || Ok(Some(if tick.get() == 1 { 3144 } else { 0 })),
+            || false,
+            || base + Duration::from_secs(tick.get()),
+            |abort| match abort {
+                WaitAbort::Regressed { prev, current } => {
+                    ExecutionError::DeviceLost(format!("regressed {prev}->{current}"))
+                }
+                WaitAbort::Stalled(_) => panic!("counter regression must abort before stall"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tick.get(), 2);
+        assert!(matches!(err, ExecutionError::DeviceLost(ref m) if m == "regressed 3144->0"), "{err:?}");
+    }
+
+    /// Issue #571 regression: post-completion timestamp queries never pass
+    /// `VK_QUERY_RESULT_WAIT_BIT`; they return immediately on the fast path,
+    /// tolerate brief post-fence visibility lag (`VK_NOT_READY`), and declare
+    /// `DeviceLost` once `QUERY_RESULT_GRACE_LIMIT` expires instead of
+    /// stalling 120 seconds inside RADV.
+    #[test]
+    fn poll_query_timestamps_handles_fast_path_grace_lag_and_ring_reset_timeout() {
+        let base = Instant::now();
+
+        // 1. Fast path: ready immediately with zero sleeps and zero clock reads.
+        let mut sleeps = Vec::new();
+        poll_query_timestamps_after_completion(
+            QUERY_RESULT_GRACE_LIMIT,
+            || Ok(()),
+            || Ok(()),
+            || panic!("fast path must not consult the clock"),
+            |d| sleeps.push(d),
+            |e| panic!("unexpected vk error: {e}"),
+            |_| panic!("fast path must not time out"),
+        )
+        .expect("fast path succeeds");
+        assert!(sleeps.is_empty());
+
+        // 2. Brief post-fence visibility lag recovers within the grace window.
+        let now = std::cell::Cell::new(base);
+        let mut reads = 0usize;
+        let mut sleeps = Vec::new();
+        poll_query_timestamps_after_completion(
+            QUERY_RESULT_GRACE_LIMIT,
+            || Ok(()),
+            || {
+                reads += 1;
+                if reads < 3 {
+                    Err(vk::Result::NOT_READY)
+                } else {
+                    Ok(())
+                }
+            },
+            || now.get(),
+            |d| {
+                sleeps.push(d);
+                now.set(now.get() + d);
+            },
+            |e| panic!("unexpected vk error: {e}"),
+            |_| panic!("brief visibility lag must recover before grace timeout"),
+        )
+        .expect("visibility lag recovers");
+        assert_eq!(reads, 3);
+        assert_eq!(
+            sleeps,
+            vec![
+                QUERY_RESULT_INITIAL_POLL_SLEEP,
+                QUERY_RESULT_INITIAL_POLL_SLEEP * 2,
+            ]
+        );
+
+        // 3. Persistent VK_NOT_READY (GPU ring reset signalled fence without
+        //    executing the end timestamp) trips DeviceLost once grace expires.
+        let now = std::cell::Cell::new(base);
+        let mut total_slept = Duration::ZERO;
+        let err = poll_query_timestamps_after_completion(
+            QUERY_RESULT_GRACE_LIMIT,
+            || Ok(()),
+            || Err(vk::Result::NOT_READY),
+            || now.get(),
+            |d| {
+                total_slept += d;
+                now.set(now.get() + d);
+            },
+            |e| panic!("VK_NOT_READY must route to timeout, not vk error: {e}"),
+            |elapsed| {
+                ExecutionError::DeviceLost(format!(
+                    "VK_NOT_READY for {}ms",
+                    elapsed.as_millis()
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(total_slept, QUERY_RESULT_GRACE_LIMIT);
+        assert!(
+            matches!(err, ExecutionError::DeviceLost(ref m) if m == "VK_NOT_READY for 50ms"),
+            "{err:?}"
+        );
+
+        // 4. Direct VK_ERROR_DEVICE_LOST surfaces immediately without sleeping.
+        let err = poll_query_timestamps_after_completion(
+            QUERY_RESULT_GRACE_LIMIT,
+            || Ok(()),
+            || Err(vk::Result::ERROR_DEVICE_LOST),
+            || panic!("direct error must not consult the clock"),
+            |_| panic!("direct error must not sleep"),
+            |e| ExecutionError::DeviceLost(format!("vk error: {e}")),
+            |_| panic!("direct error must not time out"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecutionError::DeviceLost(_)), "{err:?}");
+
+        // 5. Real-clock bounded timing check: persistent VK_NOT_READY trips
+        //    DeviceLost in < 100 ms (never blocks 120s).
+        let started = Instant::now();
+        let err = poll_query_timestamps_after_completion(
+            QUERY_RESULT_GRACE_LIMIT,
+            || Ok(()),
+            || Err(vk::Result::NOT_READY),
+            Instant::now,
+            std::thread::sleep,
+            |e| ExecutionError::SubmissionFailed(format!("{e}")),
+            |elapsed| ExecutionError::DeviceLost(format!("timed out after {}ms", elapsed.as_millis())),
+        )
+        .unwrap_err();
+        let wall = started.elapsed();
+        assert!(matches!(err, ExecutionError::DeviceLost(_)), "{err:?}");
+        assert!(
+            wall >= QUERY_RESULT_GRACE_LIMIT && wall < Duration::from_millis(250),
+            "bounded grace poll took {wall:?}"
+        );
     }
 }

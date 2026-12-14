@@ -9,7 +9,7 @@
 
 use super::super::*;
 use crate::experts::{SiteLayer, SiteRecords, SiteScales, SiteShape, SiteTensors};
-use crate::assessment::{Priced, SiteRequest};
+use crate::assessment::{PendingPrices, PointRequest, Priced, SiteRequest};
 use crate::planning::{BankBinding, RecordTensor};
 use magnitude_kernels::cpu_library::cpu::lib::core::functions;
 
@@ -18,17 +18,18 @@ use magnitude_kernels::cpu_library::cpu::lib::core::functions;
 /// `form` under `requirement`; pending where it has stored none, as without
 /// a `cache` to keep one.
 pub(super) fn site_verdict(
-    device: &Device,
+    charges: &seismic::Charges,
     binding: &BankBinding,
     form: SiteForm,
     requirement: &seismic::NumericalRequirement,
     cache: Option<&crate::kernel_cache::KernelCache>,
 ) -> Priced<()> {
+    let request = SiteRequest::of(binding, form, requirement.clone());
     let Some(cache) = cache else {
-        return Priced::Pending("no kernel cache keeps a CPU site's verdict".into());
+        return Priced::Pending(PendingPrices::load(PointRequest::Site(request)));
     };
     let records = crate::kernel_cache::KernelCache::measurement_records(cache.root());
-    SiteRequest::of(binding, form, requirement.clone()).verdict(device.topology(), device.info(), &records)
+    request.verdict(charges.device().topology(), charges.device().info(), &records)
 }
 
 /// Run `request`'s site in the measurement job, on its contained `device`:
@@ -41,11 +42,11 @@ pub(super) fn site_verdict(
 /// the gate (where gated) and the up, so the scaled arithmetic a layer with
 /// second-level scales runs is what is admitted (an unscaled stack's is the
 /// same arithmetic at a scale of one, which is exact); the site's output
-/// `[DECODE_ROWS, H]` is compared with the reference's.
-pub(crate) fn admit_site(device: &Device, request: &SiteRequest) -> Result<Result<(), String>, String> {
+/// `[VERIFY_ROWS, H]` is compared with the reference's.
+pub(crate) fn admit_site(charges: &seismic::Charges, request: &SiteRequest) -> Result<Result<(), String>, String> {
     let failed = |error: &dyn fmt::Display| error.to_string();
     let to = |value: u64| usize::try_from(value).map_err(|error| failed(&error));
-    let shape = SiteShape::of(&request.form)?;
+    let shape = SiteShape::of(&request.form, request.form.input_basis.then_some((0, 0)))?;
     let (rows, choices, hidden, features) = (shape.rows, shape.choices, shape.hidden, shape.features);
     let records = (rows * choices).min(to(request.tier)?);
     if records == 0 {
@@ -56,7 +57,7 @@ pub(crate) fn admit_site(device: &Device, request: &SiteRequest) -> Result<Resul
     let seed = std::cell::Cell::new(0);
     let held = request.form.record.try_map(|_, tensor| {
         seed.set(seed.get() + 1);
-        held_records(device, tensor, records as u64, seed.get())
+        held_records(charges, tensor, records as u64, seed.get())
     })?;
     let tensors = SiteTensors {
         gate: held.gate.as_ref().map(|held| held.records.clone()),
@@ -65,16 +66,37 @@ pub(crate) fn admit_site(device: &Device, request: &SiteRequest) -> Result<Resul
     };
     let shape = SiteShape { experts: records, ..shape };
     let scale = |seed| pattern(records, seed, 0.5).iter().map(|scale| scale.abs() + 0.5).collect::<std::sync::Arc<[f32]>>();
-    let scales = SiteScales { gate: held.gate.is_some().then(|| scale(13)), up: Some(scale(17)) };
-    let layer = SiteLayer::owned(device, tensors, scales.clone(), shape).map_err(|error| failed(&error))?;
+    let output_norm = shape.expert_output_norm.map(|_| {
+        pattern(records * hidden, 19, 0.5)
+            .iter()
+            .map(|w| w.abs() + 0.5)
+            .collect::<std::sync::Arc<[f32]>>()
+    });
+    let scales = SiteScales { gate: held.gate.is_some().then(|| scale(13)), up: Some(scale(17)), output_norm };
+    let layer = SiteLayer::owned(charges, tensors, scales.clone(), shape).map_err(|error| failed(&error))?;
     // No file is read beside a qualification: the read engine needs no core.
-    let threads = crate::experts::Machine::discover(device, 0.).and_then(|machine| machine.widest()).map_err(|error| failed(&error))?;
+    let threads = crate::experts::Machine::discover(&charges.device(), 0.).and_then(|machine| machine.widest()).map_err(|error| failed(&error))?;
     let compute = crate::experts::HostCompute::start(vec![layer], &threads).map_err(|error| failed(&error))?;
     let handle = compute.handle();
     let _flight = handle.flight().expect("a site of one layer");
     let layer = &handle.layers()[0];
 
-    let values = pattern(rows * hidden, 7, 1.0);
+    // Normalize the qualification inputs so stage-1 pre-activations (`gate`,
+    // `up`) have O(1) variance regardless of the synthetic `finite_source`
+    // weight scale (whose RMS can be ~1000x larger than trained weights):
+    // Q8 quantization is scale-equivariant, while `GluLimit` clamps at a
+    // fixed physical threshold.
+    let rms = |values: &[f32]| -> f64 {
+        let mean_sq = values.iter().map(|value| f64::from(*value) * f64::from(*value)).sum::<f64>() / values.len().max(1) as f64;
+        mean_sq.sqrt()
+    };
+    let weight_rms = held.gate.as_ref().map_or_else(|| rms(&held.up.values), |gate| rms(&held.up.values).max(rms(&gate.values)));
+    let input_scale = if weight_rms > 0.0 && weight_rms.is_finite() {
+        ((3.0 / hidden as f64).sqrt() / weight_rms) as f32
+    } else {
+        1.0
+    };
+    let values = pattern(rows * hidden, 7, input_scale);
     let weights = pattern(rows * choices, 11, 0.5).iter().map(|weight| weight.abs() + 0.25).collect::<Vec<_>>();
     let entries =
         (0..rows * choices).map(|entry| (entry / choices, entry % records, weights[entry], entry % records)).collect::<Vec<_>>();
@@ -84,10 +106,7 @@ pub(crate) fn admit_site(device: &Device, request: &SiteRequest) -> Result<Resul
     // A request is answered: every taken one ends in its answer.
     let ready = loop {
         match layer.ready(slot) {
-            0 => match handle.panicked() {
-                Some(reason) => return Err(failed(&reason)),
-                None => std::hint::spin_loop(),
-            },
+            0 => std::hint::spin_loop(),
             ready => break ready,
         }
     };
@@ -102,13 +121,27 @@ pub(crate) fn admit_site(device: &Device, request: &SiteRequest) -> Result<Resul
     let dot = |weights: &[f32], x: &[f32]| weights.iter().zip(x).map(|(w, x)| f64::from(*w) * f64::from(*x)).sum::<f64>() as f32;
     let mut reference = vec![0.0f32; rows * hidden];
     let glu = crate::experts::gated(request.form.function, request.form.limit);
+    let mut x_rot = vec![0.0f32; hidden];
     for &(row, record, weight, expert) in &entries {
-        let x = &values[row * hidden..(row + 1) * hidden];
+        let x_raw = &values[row * hidden..(row + 1) * hidden];
+        let x: &[f32] = if let Some((seed, layer)) = shape.input_basis {
+            x_rot.copy_from_slice(x_raw);
+            magnitude_kernels::cpu_library::cpu::lib::core::rht::transform_row_f32(
+                &mut x_rot,
+                seed,
+                layer,
+                magnitude_kernels::constants::RHT_ROLE_UP as u32,
+                0,
+            );
+            &x_rot
+        } else {
+            x_raw
+        };
         fn matrix(held: &Held, record: usize, row: usize, width: usize) -> &[f32] {
             &held.values[(record * held.records.rows + row) * width..][..width]
         }
         let scaled = |scales: &Option<std::sync::Arc<[f32]>>, sum: f32| scales.as_ref().map_or(sum, |scales| scales[expert] * sum);
-        let product = (0..features)
+        let mut product = (0..features)
             .map(|feature| {
                 let up = scaled(&scales.up, dot(matrix(&held.up, record, feature, hidden), x));
                 match &held.gate {
@@ -120,8 +153,29 @@ pub(crate) fn admit_site(device: &Device, request: &SiteRequest) -> Result<Resul
                 }
             })
             .collect::<Vec<_>>();
+        if let Some((seed, layer)) = shape.input_basis {
+            magnitude_kernels::cpu_library::cpu::lib::core::rht::transform_row_f32(
+                &mut product,
+                seed,
+                layer,
+                magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+                0,
+            );
+        }
+        let mut down = (0..hidden)
+            .map(|channel| dot(matrix(&held.down, record, channel, features), &product))
+            .collect::<Vec<_>>();
+        if let (Some(eps_bits), Some(norm_weights)) = (shape.expert_output_norm, &scales.output_norm) {
+            let eps = f32::from_bits(eps_bits);
+            let mean_sq = down.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / hidden as f64;
+            let inv_rms = (mean_sq + f64::from(eps)).sqrt().recip();
+            let norm_row = &norm_weights[expert * hidden..(expert + 1) * hidden];
+            for (v, &n) in down.iter_mut().zip(norm_row) {
+                *v = (f64::from(*v) * inv_rms * f64::from(n)) as f32;
+            }
+        }
         for channel in 0..hidden {
-            reference[row * hidden + channel] += weight * dot(matrix(&held.down, record, channel, features), &product);
+            reference[row * hidden + channel] += weight * down[channel];
         }
     }
     let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
@@ -157,12 +211,12 @@ struct Held {
 /// `seed`): a dense source's values in `[-1/2, 1/2)`, a packed source's
 /// pseudo-random bytes in its domain with every value finite
 /// (`Element::finite_source`), so the comparison is over numbers.
-fn held_records(device: &Device, tensor: RecordTensor, count: u64, seed: u64) -> Result<Held, String> {
+fn held_records(charges: &seismic::Charges, tensor: RecordTensor, count: u64, seed: u64) -> Result<Held, String> {
     let failed = |error: &dyn fmt::Display| error.to_string();
     let [n, k] = tensor.matrix;
     let record = [1, n, k];
     let stored_bytes = usize::try_from(tensor.stored_bytes().map_err(|error| failed(&error))?).map_err(|error| failed(&error))?;
-    let held = Tensor::shared(device, tensor.resident, &[count, n, k]).map_err(|error| failed(&error))?;
+    let held = Tensor::shared(charges, tensor.resident, &[count, n, k]).map_err(|error| failed(&error))?;
     let placement = held.record_placement().ok_or_else(|| failed(&"tier records the host does not place"))?;
     for index in 0..count {
         let seed = (seed * 131 + index) as u32;
@@ -173,7 +227,7 @@ fn held_records(device: &Device, tensor: RecordTensor, count: u64, seed: u64) ->
             }
             _ => {
                 let bytes = pattern(stored_bytes, seed, 1.0).iter().map(|value| (value * 127.0) as i8 as u8).collect();
-                tensor.resident.finite_source(tensor.source, bytes)
+                tensor.resident.finite_source(tensor.source, &record, bytes)
             }
         }
         .ok_or_else(|| failed(&format!("no representative {} record", tensor.source.name())))?;
@@ -185,7 +239,7 @@ fn held_records(device: &Device, tensor: RecordTensor, count: u64, seed: u64) ->
         unsafe { held.write_shared(placement.offset(index), &resident) }.map_err(|error| failed(&error))?;
     }
     let bytes = tensor.record_bytes().map_err(|error| failed(&error))?;
-    let records = crate::experts::Records::new(held, bytes, count).map_err(|error| failed(&error))?;
+    let records = crate::experts::Records::rows(&held, bytes, count).map_err(|error| failed(&error))?;
     let [rows, columns] = tensor.matrix.map(|extent| extent as usize);
     let records = SiteRecords::new(records, rows, columns, tensor.resident).map_err(|error| failed(&error))?;
     // The stored values: the resident form is their exact conversion, which
@@ -197,4 +251,145 @@ fn held_records(device: &Device, tensor: RecordTensor, count: u64, seed: u64) ->
         values.extend(records.values(index));
     }
     Ok(Held { records, values })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assessment::{CpuForm, SiteRequest};
+    use crate::planning::RecordTensors;
+    use magnitude_family_contracts::GluLimit;
+
+    /// Gated + clamped (`GluLimit(10.0)`) low-bit CPU sites matching
+    /// `glm-5.3-flash` geometry (`H = 4096`, `F = 1536`, `K = 8`) are admitted
+    /// under the standard BF16 precision requirement (`alpha = 8.0`) against
+    /// the F64 reference.
+    #[test]
+    fn gated_clamped_low_bit_cpu_sites_are_admitted() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let profile = ResolvedNumericalProfile::standard();
+        let limit = Some(GluLimit::new(10.0).unwrap());
+        let (hidden, features) = (4096u64, 1536u64);
+        for (source_name, resident_name) in [
+            ("gguf_iq2_xxs", "iq2xxs@mma16"),
+            ("gguf_iq2_xxs", "iq2xxs@rows16"),
+            ("gguf_iq3_xxs", "iq3xxs@mma16"),
+            ("gguf_iq3_xxs", "iq3xxs@rows16"),
+        ] {
+            let source = Element::named(source_name).unwrap_or_else(|| panic!("unknown source element {source_name}"));
+            let resident = Element::named(resident_name).unwrap_or_else(|| panic!("unknown resident element {resident_name}"));
+            let requirement = profile.requirement_with_weights(Some(seismic::DType::BF16), [resident]);
+            let tensor = |matrix| RecordTensor { source, resident, matrix };
+            let request = SiteRequest {
+                form: CpuForm {
+                    record: RecordTensors {
+                        gate: Some(tensor([features, hidden])),
+                        up: tensor([features, hidden]),
+                        down: tensor([hidden, features]),
+                    },
+                    choices: 8,
+                    experts: 128,
+                    function: functions::SILU,
+                    limit,
+                    expert_output_norm: None,
+                    input_basis: false,
+                    flight: 2,
+                    widest: magnitude_kernels::constants::VERIFY_ROWS * 8,
+                },
+                tier: 4,
+                activation: Element::bf16(),
+                requirement: requirement.clone(),
+            };
+            let verdict = admit_site(&charges, &request).unwrap_or_else(|error| panic!("{resident_name}: pool failed: {error}"));
+            assert!(verdict.is_ok(), "{resident_name} with GluLimit(10.0) refused: {}", verdict.unwrap_err());
+            let tight = SiteRequest {
+                requirement: seismic::NumericalRequirement::FidelityMargin {
+                    margin_bits: 12.0,
+                    activation: Some(seismic::DType::BF16),
+                    weight_noise: None,
+                },
+                ..request
+            };
+            let refused = admit_site(&charges, &tight).unwrap_or_else(|error| panic!("{resident_name}: pool failed: {error}"));
+            let reason = refused.expect_err("alpha 0.01 must refuse q8 arithmetic");
+            eprintln!("{resident_name} GluLimit(10.0) tight check: {reason}");
+        }
+    }
+
+    /// CPU sites with per-expert output RMSNorm are admitted identically to
+    /// unnormalized sites under the standard BF16 precision requirement.
+    #[test]
+    fn expert_output_norm_cpu_site_is_admitted() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let profile = ResolvedNumericalProfile::standard();
+        let source = Element::bf16();
+        let resident = Element::bf16();
+        let requirement = profile.requirement_with_weights(Some(seismic::DType::BF16), [resident]);
+        let (hidden, features) = (256u64, 128u64);
+        let tensor = |matrix| RecordTensor { source, resident, matrix };
+        let request = SiteRequest {
+            form: CpuForm {
+                record: RecordTensors {
+                    gate: Some(tensor([features, hidden])),
+                    up: tensor([features, hidden]),
+                    down: tensor([hidden, features]),
+                },
+                choices: 4,
+                experts: 16,
+                function: functions::SILU,
+                limit: None,
+                expert_output_norm: Some(1.0e-5f32.to_bits()),
+                input_basis: false,
+                flight: 2,
+                widest: magnitude_kernels::constants::VERIFY_ROWS * 4,
+            },
+            tier: 4,
+            activation: Element::bf16(),
+            requirement,
+        };
+        let verdict = admit_site(&charges, &request).unwrap_or_else(|error| panic!("pool failed: {error}"));
+        assert!(verdict.is_ok(), "expert_output_norm site refused: {}", verdict.unwrap_err());
+    }
+
+    /// CPU sites with `rht256` input-basis rotation and per-expert output
+    /// RMSNorm (plain expansion) are admitted under the standard BF16 precision
+    /// requirement.
+    #[test]
+    fn rht256_cpu_site_is_admitted() {
+        let _placement = crate::test_support::process_placement();
+        let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), seismic::BackendName::Cpu).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let profile = ResolvedNumericalProfile::standard();
+        let source = Element::bf16();
+        let resident = Element::bf16();
+        let requirement = profile.requirement_with_weights(Some(seismic::DType::BF16), [resident]);
+        let (hidden, features) = (256u64, 256u64);
+        let tensor = |matrix| RecordTensor { source, resident, matrix };
+        let request = SiteRequest {
+            form: CpuForm {
+                record: RecordTensors {
+                    gate: None,
+                    up: tensor([features, hidden]),
+                    down: tensor([hidden, features]),
+                },
+                choices: 4,
+                experts: 16,
+                function: functions::RELU_SQUARED,
+                limit: None,
+                expert_output_norm: Some(1.0e-5f32.to_bits()),
+                input_basis: true,
+                flight: 2,
+                widest: magnitude_kernels::constants::VERIFY_ROWS * 4,
+            },
+            tier: 4,
+            activation: Element::bf16(),
+            requirement,
+        };
+        let verdict = admit_site(&charges, &request).unwrap_or_else(|error| panic!("pool failed: {error}"));
+        assert!(verdict.is_ok(), "rht256 site refused: {}", verdict.unwrap_err());
+    }
 }

@@ -6,6 +6,8 @@
 
 mod common;
 
+use common::bound::{Float, Form, Library, Products, assert_within, silu_f64, silu_product_from_exact};
+use magnitude_kernels::constants::VERIFY_ROWS;
 use magnitude_kernels::{
     attention_output, attention_project, dense_expand, dense_output, dense_up, embedding_rows,
     gated_delta_project, packing_bound, project_rows, readout_features_rows, readout_head_rows,
@@ -13,7 +15,7 @@ use magnitude_kernels::{
 };
 use seismic::{BackendName, Device, Element, NativeSpecialization, Tensor};
 use seismic_lang::{
-    checked::{CheckedModule, SourceFile},
+    checked::CheckedModule,
     entry::ElementBindings,
     failure::SourceTermination,
     ids::RepresentationId,
@@ -25,7 +27,9 @@ use seismic_lang::{
 
 mod declared;
 mod gguf_formats;
+mod int8_rule;
 mod operands;
+mod packed;
 
 use gguf_formats::{Format, Rng, gguf_format_tests};
 use magnitude_ggml::Encoding;
@@ -99,11 +103,10 @@ impl Act {
             })
             .collect()
     }
-    /// Relative size of one unit in the last place.
-    fn ulp(self) -> f32 {
+    fn float(self) -> Float {
         match self {
-            Act::Bf16 => 1.0 / 128.0,
-            Act::F16 => 1.0 / 1024.0,
+            Act::Bf16 => Float::Bf16,
+            Act::F16 => Float::F16,
         }
     }
 }
@@ -200,7 +203,7 @@ struct Planes {
 }
 
 fn planes(repr: Repr, k: usize) -> Planes {
-    let blocks = k / 256;
+    let blocks = k.div_ceil(256);
     let mut planes = Planes::default();
     let mut at = 0;
     let mut place = |bytes: usize| {
@@ -210,25 +213,26 @@ fn planes(repr: Repr, k: usize) -> Planes {
     };
     match repr {
         Repr::Q4k => {
-            planes.codes = place(k / 2);
+            planes.codes = place(128 * blocks);
             planes.scales = place(12 * blocks);
             planes.supers = place(4 * blocks);
         }
         Repr::Q5k => {
-            planes.codes = place(k / 2);
-            planes.high = place(k / 8);
+            planes.codes = place(128 * blocks);
+            planes.high = place(32 * blocks);
             planes.scales = place(12 * blocks);
             planes.supers = place(4 * blocks);
         }
         Repr::Q6k => {
-            planes.codes = place(k / 2);
-            planes.high = place(k / 4);
-            planes.scales = place(k / 16);
+            planes.codes = place(128 * blocks);
+            planes.high = place(64 * blocks);
+            planes.scales = place(16 * blocks);
             planes.supers = place(2 * blocks);
         }
         Repr::Q8 => {
-            planes.codes = place(k);
-            planes.supers = place(2 * (k / 32));
+            let groups = k.div_ceil(32);
+            planes.codes = place(32 * groups);
+            planes.supers = place(2 * groups);
         }
         Repr::Bf16 => at = 2 * k,
         Repr::Gguf(_) => unreachable!("{repr:?} takes the registry's geometry (`gguf_weight`)"),
@@ -257,13 +261,28 @@ fn no_scale(device: &Device) -> Tensor {
 }
 
 impl Weight {
-    /// Rows `x` of `k` as products over this weight take them: as NVFP4
-    /// operands where the registry's recipe of its representation says so.
+    /// The form `backend`'s projections multiply this weight in at `rows`
+    /// activation rows of `act`, over the weight as `backend` holds it.
+    fn form(&self, backend: BackendName, act: Act, rows: usize) -> Form {
+        let resident = self.repr.element_in(backend.resident_layout());
+        Form::projection(backend, rows, act.float(), resident)
+    }
+
+    /// Rows `x` of `k` as products over this weight take them: transformed by
+    /// the registry's operand recipe of its representation (`Rounded`,
+    /// `Nvfp4Rows`, `Nvfp4FourOverSixMae`, or `Mxfp8Rows`).
     fn operand_rows(&self, x: &[f32]) -> Vec<f32> {
         let representation = registry::representation(&self.repr.name()).unwrap();
-        let nvfp4 = registry::representation_info(representation).operands
-            == registry::OperandRecipe::Nvfp4Rows;
-        operands::operand_rows(x, self.k, nvfp4)
+        let recipe = registry::representation_info(representation).operands;
+        operands::recipe_rows(x, self.k, recipe)
+    }
+
+    /// [`Self::operand_rows`] together with exact output slack propagated
+    /// through the weight's operand recipe from `rms_row`'s per-element `slack`.
+    fn operand_rows_with_slack(&self, x: &[f32], slack: &[f64]) -> (Vec<f32>, Vec<f64>) {
+        let representation = registry::representation(&self.repr.name()).unwrap();
+        let recipe = registry::representation_info(representation).operands;
+        operands::recipe_rows_with_slack(x, slack, self.k, recipe)
     }
 
     /// The packing bound operand of this weight on `device` and its extent,
@@ -280,13 +299,13 @@ impl Weight {
         }
         let runs = self.k / packing.run() as usize;
         let mut bound = f32_tensor(device, &[runs], &vec![0.0; runs]);
-        packing_bound::native_for_device_with(
+        declared::prepared(
             device,
-            packing_bound::Elements { W: resident },
+            &packing_bound::native_entry_with(packing_bound::Elements { W: resident }),
             &NativeSpecialization::new(),
         )
         .unwrap()
-        .call(packing_bound::Args {
+        .call(&seismic::Charges::tally(device), packing_bound::Args {
             weight: &self.tensor(device),
             bound: &mut bound,
         })
@@ -302,10 +321,14 @@ impl Weight {
     /// registry's packet form.
     fn tensor_in(&self, device: &Device, layout: registry::Layout) -> Tensor {
         let shape = [self.rows as u64, self.k as u64];
+        Tensor::from_host(&seismic::Charges::tally(device), self.repr.element_in(layout), &shape, &self.bytes_in(layout)).unwrap()
+    }
+    /// The host-built `rows16` bytes in `layout`.
+    fn bytes_in(&self, layout: registry::Layout) -> std::borrow::Cow<'_, [u8]> {
         if self.repr == Repr::Bf16 || layout == registry::Layout::Rows16 {
-            let element = self.repr.element();
-            return Tensor::from_host(device, element, &shape, &self.bytes).unwrap();
+            return std::borrow::Cow::Borrowed(&self.bytes);
         }
+        let shape = [self.rows as u64, self.k as u64];
         let registry::RepresentationKind::PackedRows(source) =
             &registry::representation_info(self.repr.storage()).kind
         else {
@@ -317,8 +340,7 @@ impl Weight {
             unreachable!()
         };
         let packets = source.packets(&shape, &self.bytes);
-        let bytes = destination.place(&shape, &packets);
-        Tensor::from_host(device, self.repr.element_in(layout), &shape, &bytes).unwrap()
+        std::borrow::Cow::Owned(destination.place(&shape, &packets))
     }
     fn oracle(&self) -> TensorData {
         match self.repr {
@@ -372,7 +394,7 @@ fn rows16_weight(repr: Repr, rows: usize, k: usize, rng: &mut Rng, scale: f32) -
             Repr::Q4k | Repr::Q5k => {
                 let bits = if repr == Repr::Q4k { 4 } else { 5 };
                 let center = if bits == 5 { 15.5 } else { 7.5 };
-                for block in 0..k / 256 {
+                for block in 0..k.div_ceil(256) {
                     let d_value = scale / (center * 32.0) * (0.5 + rng.fraction());
                     let d = f16_bits(d_value);
                     let dmin = f16_bits(d_value * center * (0.75 + 0.5 * rng.fraction()));
@@ -395,13 +417,15 @@ fn rows16_weight(repr: Repr, rows: usize, k: usize, rng: &mut Rng, scale: f32) -
                             if bits == 5 {
                                 put_bits(&mut row[p.high..], column, 1, code >> 4);
                             }
-                            out[column] = group_scale.mul_add(code as f32, group_bias);
+                            if column < k {
+                                out[column] = group_scale.mul_add(code as f32, group_bias);
+                            }
                         }
                     }
                 }
             }
             Repr::Q6k => {
-                for block in 0..k / 256 {
+                for block in 0..k.div_ceil(256) {
                     let d = f16_bits(scale / 32.0 / 48.0 * (0.5 + rng.fraction()));
                     row[p.supers + 2 * block..p.supers + 2 * block + 2]
                         .copy_from_slice(&d.to_le_bytes());
@@ -414,7 +438,9 @@ fn rows16_weight(repr: Repr, rows: usize, k: usize, rng: &mut Rng, scale: f32) -
                             let code = rng.below(64);
                             put_bits(&mut row[p.codes..], 4 * column, 4, code & 15);
                             put_bits(&mut row[p.high..], 2 * column, 2, code >> 4);
-                            out[column] = group_scale * (code as i32 - 32) as f32;
+                            if column < k {
+                                out[column] = group_scale * (code as i32 - 32) as f32;
+                            }
                         }
                     }
                 }
@@ -462,13 +488,18 @@ fn gguf_weight(format: Format, rows: usize, k: usize, rng: &mut Rng, scale: f32)
         0,
         "{repr:?} rows of whole GGUF blocks"
     );
-    let external = (0..rows * k / format.block_values())
-        .flat_map(|_| format.block(rng, scale))
-        .collect::<Vec<_>>();
+    let external = format.external(rng, &[rows as u64, k as u64], scale);
+    gguf_weight_of(format, rows, k, &external)
+}
+
+/// The weight of `rows` rows over `k` columns of GGUF `external` blocks of
+/// `format`, through the registry's conversion.
+fn gguf_weight_of(format: Format, rows: usize, k: usize, external: &[u8]) -> Weight {
+    let repr = Repr::Gguf(format);
     let shape = [rows as u64, k as u64];
     let element = repr.element();
     let bytes = element
-        .repack_host(format.source(), &shape, &external)
+        .repack_host(format.source(), &shape, external)
         .unwrap();
     let values = element
         .decode_host(&shape, &bytes)
@@ -488,15 +519,9 @@ fn gguf_weight(format: Format, rows: usize, k: usize, rng: &mut Rng, scale: f32)
 // ---------------------------------------------------------------------------
 // References.
 
-/// Ordered F32 FMA dot and the magnitude sum bounding its reassociation error.
-fn dot(x: &[f32], w: &[f32]) -> (f32, f32) {
-    let mut acc = 0f32;
-    let mut magnitude = 0f32;
-    for (a, b) in x.iter().zip(w) {
-        acc = a.mul_add(*b, acc);
-        magnitude += (a * b).abs();
-    }
-    (acc, magnitude)
+/// Ordered F32 FMA dot, and its products as the bound reads them.
+fn dot(x: &[f32], w: &[f32]) -> (f32, Products) {
+    (x.iter().zip(w).fold(0f32, |acc, (a, b)| a.mul_add(*b, acc)), Products::of(x, w))
 }
 
 fn silu(value: f32) -> f32 {
@@ -504,71 +529,44 @@ fn silu(value: f32) -> f32 {
 }
 
 /// RMS normalization of one row rounded to the activation, with, per element,
-/// the rounding flip a device may legitimately take because its square sum is
-/// ordered differently (zero away from rounding boundaries).
-fn rms_row(act: Act, x: &[f32], norm: &[f32], epsilon: f32) -> (Vec<f32>, Vec<f32>) {
+/// the rounding flip `backend`'s native prologue may take from it: the
+/// native's and this F32 host's normalized values are each within
+/// [`Library::rms`] of the exact one (zero away from rounding boundaries).
+fn rms_row(
+    backend: BackendName,
+    act: Act,
+    x: &[f32],
+    norm: &[f32],
+    epsilon: f32,
+) -> (Vec<f32>, Vec<f64>) {
     let squares = x.iter().fold(0f32, |sum, value| value.mul_add(*value, sum));
     let inverse = 1.0 / (squares / x.len() as f32 + epsilon).sqrt();
-    let values = x
-        .iter()
-        .zip(norm)
-        .map(|(v, w)| act.round(v * inverse * w))
-        .collect();
-    let slack = x
-        .iter()
+    let native = Library::of(backend).rms(x.len());
+    let host = Library::of(BackendName::Cpu).rms(x.len());
+    let window = (native + host) / (1.0 - host);
+    x.iter()
         .zip(norm)
         .map(|(v, w)| {
-            let exact = v * inverse * w;
-            (act.round(exact * (1.0 + 1e-5)) - act.round(exact * (1.0 - 1e-5))).abs()
+            let value = v * inverse * w;
+            (act.round(value), act.float().flip(f64::from(value), window))
         })
-        .collect();
-    (values, slack)
+        .unzip()
 }
 
-fn slack_dot(slack: &[f32], w: &[f32]) -> f32 {
-    slack.iter().zip(w).map(|(s, w)| s * w.abs()).sum()
-}
-
-/// Bound for an A-rounded projection: reassociation plus one rounding flip.
-fn rounded_bound(act: Act, value: f32, magnitude: f32) -> f32 {
-    reassociation_bound(magnitude) + value.abs() * act.ulp() + 1e-7
-}
-
-fn assert_within(label: &str, actual: &[f32], expected: &[f32], bound: &[f32]) {
-    assert_eq!(actual.len(), expected.len(), "{label}: length");
-    let failures = (0..expected.len())
-        .filter(|i| !((actual[*i] - expected[*i]).abs() <= bound[*i]))
-        .collect::<Vec<_>>();
-    assert!(
-        failures.is_empty(),
-        "{label}: {} of {} outside tolerance; first {:?}",
-        failures.len(),
-        expected.len(),
-        failures
-            .iter()
-            .take(4)
-            .map(|i| (*i, actual[*i], expected[*i], bound[*i]))
-            .collect::<Vec<_>>()
-    );
+fn slack_dot(slack: &[f64], w: &[f32]) -> f64 {
+    slack.iter().zip(w).map(|(s, w)| s * f64::from(w.abs())).sum()
 }
 
 // ---------------------------------------------------------------------------
 // Device helpers.
 
 /// Metal on macOS, elsewhere Vulkan when present (rows16 is the resident
-/// layout of both), and the CPU device.
+/// layout of both), and the CPU device; a requested backend among them alone
+/// ([`seismic_native_tests::first_and_cpu`]).
 fn devices() -> Vec<Device> {
-    let catalog = seismic::Devices::discover(&[]).unwrap();
-    let gpu = if cfg!(target_os = "macos") {
-        Some(catalog.open_backend(seismic::BackendName::Metal).unwrap())
-    } else {
-        catalog.open_backend(seismic::BackendName::Vulkan).ok()
-    };
-    gpu.into_iter()
-        .chain(std::iter::once(
-            catalog.open_backend(seismic::BackendName::Cpu).unwrap(),
-        ))
-        .collect()
+    use seismic::BackendName::{Cpu, Metal, Vulkan};
+    let gpu = if cfg!(target_os = "macos") { Metal } else { Vulkan };
+    seismic_native_tests::first_and_cpu(&[gpu], &[gpu, Cpu])
 }
 
 /// `specialization` with the clamp's static LB at `word`, on the GPU
@@ -590,7 +588,7 @@ fn f32_tensor(device: &Device, shape: &[usize], values: &[f32]) -> Tensor {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::f32(), &shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::f32(), &shape, &bytes).unwrap()
 }
 
 fn i32_tensor(device: &Device, shape: &[usize], values: &[i32]) -> Tensor {
@@ -599,12 +597,12 @@ fn i32_tensor(device: &Device, shape: &[usize], values: &[i32]) -> Tensor {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect::<Vec<_>>();
-    Tensor::from_host(device, Element::i32(), &shape, &bytes).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), Element::i32(), &shape, &bytes).unwrap()
 }
 
 fn act_tensor(device: &Device, act: Act, shape: &[usize], values: &[f32]) -> Tensor {
     let shape = shape.iter().map(|x| *x as u64).collect::<Vec<_>>();
-    Tensor::from_host(device, act.element(), &shape, &act.bytes(values)).unwrap()
+    Tensor::from_host(&seismic::Charges::tally(device), act.element(), &shape, &act.bytes(values)).unwrap()
 }
 
 fn read_f32(tensor: &Tensor) -> Vec<f32> {
@@ -621,9 +619,9 @@ fn read_act(act: Act, tensor: &Tensor) -> Vec<f32> {
 }
 
 /// A K1 mapping: the GEMV threadgroup (SIMDGROUPS x ROWS lane groups of
-/// LANES lanes), the first row count served by the batched GEMV (BATCH_FROM;
-/// smaller classes run the GEMV), the batched threadgroup (BATCH_SIMDGROUPS x
-/// BATCH_ROWS blocks of 8 weight rows), the GEMM tile (TILE_M x TILE_N; on
+/// LANES lanes, up to `VERIFY_ROWS` rows), the batched threadgroup
+/// (BATCH_SIMDGROUPS x BATCH_ROWS blocks of 8 weight rows), the GEMM tile
+/// (TILE_M x TILE_N; on
 /// Vulkan over subgroups of SUB_M x SUB_N), for the small-N output
 /// projections the split-K factor, and for the Metal dense entries the tall
 /// GEMM when they take that form.
@@ -632,7 +630,6 @@ struct Mapping {
     simdgroups: u64,
     rows: u64,
     lanes: u64,
-    batch_from: u64,
     batch_simdgroups: u64,
     batch_rows: u64,
     tile_m: u64,
@@ -641,14 +638,20 @@ struct Mapping {
     sub_n: u64,
     split: u64,
     tall: Option<Tall>,
-    /// The Metal dense entries' GEMV form over row tiles (TILED), for one or
-    /// two rows of `rows32` weights.
+    /// The Metal dense entries' GEMV form over row tiles (TILED), for every
+    /// GEMV row class over `rows32` weights.
     tiled: u64,
     /// Simdgroups sharing a weight fragment in `dense_output`'s matrix GEMV
     /// (BATCH_PARTS).
     batch_parts: u64,
     /// `dense_output`'s INT8 tile rows on Metal (INT8_TILE).
     int8_tile: u64,
+    /// The GEMV launches' activation staging (STAGE) on Metal and Vulkan:
+    /// Metal takes it under TILED 0 and LANES below 32, Vulkan at LANES
+    /// below 32.
+    stage: u64,
+    /// The Vulkan dense GEMV's codes decoded by logic and adds (DECODE).
+    decode: u64,
 }
 
 /// A tall GEMM threadgroup: TALL_M rows, TALL_K columns per stage, STAGERS
@@ -673,9 +676,8 @@ const fn gemm_mapping(tile_m: u64, tile_n: u64, split: u64) -> Mapping {
         simdgroups: 16,
         rows: 1,
         lanes: 16,
-        batch_from: 5,
         batch_simdgroups: 8,
-        batch_rows: 2,
+        batch_rows: 1,
         tile_m,
         tile_n,
         sub_m: 32,
@@ -685,6 +687,8 @@ const fn gemm_mapping(tile_m: u64, tile_n: u64, split: u64) -> Mapping {
         tiled: 0,
         batch_parts: 2,
         int8_tile: 128,
+        stage: 0,
+        decode: 0,
     }
 }
 
@@ -693,24 +697,24 @@ const MAPPINGS: [Mapping; 4] = [
         simdgroups: 4,
         rows: 1,
         lanes: 32,
-        batch_from: 3,
         batch_simdgroups: 4,
         batch_rows: 1,
         tile_m: 64,
         tile_n: 64,
         sub_m: 64,
-        sub_n: 64,
+        sub_n: 32,
         split: 1,
         tall: None,
         tiled: 0,
         batch_parts: 2,
         int8_tile: 128,
+        stage: 0,
+        decode: 1,
     },
     Mapping {
         simdgroups: 2,
         rows: 4,
         lanes: 16,
-        batch_from: 9,
         batch_simdgroups: 16,
         batch_rows: 2,
         tile_m: 128,
@@ -722,12 +726,13 @@ const MAPPINGS: [Mapping; 4] = [
         tiled: 1,
         batch_parts: 1,
         int8_tile: 128,
+        stage: 1,
+        decode: 0,
     },
     Mapping {
         simdgroups: 32,
         rows: 2,
         lanes: 32,
-        batch_from: 5,
         batch_simdgroups: 8,
         batch_rows: 4,
         tile_m: 32,
@@ -739,12 +744,13 @@ const MAPPINGS: [Mapping; 4] = [
         tiled: 1,
         batch_parts: 4,
         int8_tile: 128,
+        stage: 0,
+        decode: 0,
     },
     Mapping {
         simdgroups: 16,
         rows: 2,
         lanes: 16,
-        batch_from: 3,
         batch_simdgroups: 32,
         batch_rows: 1,
         tile_m: 64,
@@ -756,31 +762,10 @@ const MAPPINGS: [Mapping; 4] = [
         tiled: 0,
         batch_parts: 2,
         int8_tile: 128,
+        stage: 1,
+        decode: 1,
     },
 ];
-
-/// Relative bound on the reassociation error of a dot product over
-/// `outputs` output rows: F32 accumulation in the GEMV (outputs <= 2), plus
-/// half-rounded operands on the matrix units (batched GEMV and GEMM).
-fn reassociation(outputs: usize) -> f32 {
-    if outputs > 2 { 7e-4 } else { 3e-5 }
-}
-
-thread_local! {
-    static REASSOCIATION: std::cell::Cell<f32> = const { std::cell::Cell::new(3e-5) };
-}
-
-fn reassociation_bound(magnitude: f32) -> f32 {
-    REASSOCIATION.with(|factor| factor.get()) * magnitude
-}
-
-/// Evaluate a reference under the reassociation bound of `outputs` rows.
-fn under<T>(outputs: usize, reference: impl FnOnce() -> T) -> T {
-    REASSOCIATION.with(|factor| factor.set(reassociation(outputs)));
-    let value = reference();
-    REASSOCIATION.with(|factor| factor.set(3e-5));
-    value
-}
 
 /// The static dimensions of an entry on `device`: CPU implementations have
 /// none.
@@ -852,9 +837,14 @@ fn specialization_on(
     // GEMM tile onto subgroup tiles.
     if cfg!(target_os = "macos") {
         specialization
-            .with_param("BATCH_FROM", mapping.batch_from)
             .with_param("BATCH_SIMDGROUPS", mapping.batch_simdgroups)
             .with_param("BATCH_ROWS", mapping.batch_rows)
+    } else if device.backend() == BackendName::Vulkan {
+        specialization
+            .with_param("SUB_M", mapping.sub_m)
+            .with_param("SUB_N", mapping.sub_n)
+            .with_param("STAGE", mapping.stage)
+            .with_param("DECODE", mapping.decode)
     } else {
         specialization
             .with_param("SUB_M", mapping.sub_m)
@@ -874,17 +864,10 @@ fn split_specialization_on(
     specialization_on(device, statics, mapping).with_param("SPLIT", mapping.split)
 }
 
-struct ProjectionLaunches {
-    gemv: usize,
-    batch: usize,
-    gemm: usize,
-}
-
-fn scoped_projection_specialization_on(
+fn scoped_projection_specialization_on<E: seismic::Entry>(
     device: &Device,
     statics: &[(&str, usize)],
     mapping: Mapping,
-    launches: ProjectionLaunches,
     split: bool,
 ) -> NativeSpecialization {
     if device.backend() != BackendName::Metal {
@@ -894,19 +877,19 @@ fn scoped_projection_specialization_on(
             specialization_on(device, statics, mapping)
         };
     }
+    let (gemv, batch, gemm) = (common::metal_launch::<E>("gemv"), common::metal_launch::<E>("batch"), common::metal_launch::<E>("gemm"));
     let choice = statics
         .iter()
         .fold(NativeSpecialization::new(), |choice, (name, value)| {
             choice.with_static(*name, *value as u64)
         })
-        .with_param("BATCH_FROM", mapping.batch_from)
-        .with_launch_param(launches.gemv, "SIMDGROUPS", mapping.simdgroups)
-        .with_launch_param(launches.gemv, "ROWS", mapping.rows)
-        .with_launch_param(launches.gemv, "LANES", mapping.lanes)
-        .with_launch_param(launches.batch, "BATCH_SIMDGROUPS", mapping.batch_simdgroups)
-        .with_launch_param(launches.batch, "BATCH_ROWS", mapping.batch_rows)
-        .with_launch_param(launches.gemm, "TILE_M", mapping.tile_m)
-        .with_launch_param(launches.gemm, "TILE_N", mapping.tile_n);
+        .with_param("LANES", mapping.lanes)
+        .with_launch_param(gemv, "SIMDGROUPS", mapping.simdgroups)
+        .with_launch_param(gemv, "ROWS", mapping.rows)
+        .with_launch_param(batch, "BATCH_SIMDGROUPS", mapping.batch_simdgroups)
+        .with_launch_param(batch, "BATCH_ROWS", mapping.batch_rows)
+        .with_launch_param(gemm, "TILE_M", mapping.tile_m)
+        .with_launch_param(gemm, "TILE_N", mapping.tile_n);
     if split {
         choice.with_param("SPLIT", mapping.split)
     } else {
@@ -915,45 +898,35 @@ fn scoped_projection_specialization_on(
 }
 
 /// `mapping`'s GEMV threadgroup on the Metal launches for three rows up to
-/// BATCH_FROM (`launch`) and for two rows (the next) of an entry that launches
-/// its GEMV per row count.
-fn with_gemv_rows(
+/// VERIFY_ROWS and for two rows of an entry that launches its GEMV per row
+/// count.
+fn with_gemv_rows<E: seismic::Entry>(
     device: &Device,
     specialization: NativeSpecialization,
-    launch: usize,
     mapping: Mapping,
 ) -> NativeSpecialization {
     if device.backend() != BackendName::Metal {
         return specialization;
     }
-    specialization
-        .with_launch_param(launch, "SIMDGROUPS", mapping.simdgroups)
-        .with_launch_param(launch, "ROWS", mapping.rows)
-        .with_launch_param(launch, "LANES", mapping.lanes)
-        .with_launch_param(launch + 1, "SIMDGROUPS", mapping.simdgroups)
-        .with_launch_param(launch + 1, "ROWS", mapping.rows)
-        .with_launch_param(launch + 1, "LANES", mapping.lanes)
+    ["gemv_rows", "gemv_pair"].into_iter().fold(specialization, |specialization, launch| {
+        let launch = common::metal_launch::<E>(launch);
+        specialization
+            .with_launch_param(launch, "SIMDGROUPS", mapping.simdgroups)
+            .with_launch_param(launch, "ROWS", mapping.rows)
+    })
 }
-
-/// The `gemv_rows` launches on Metal, each followed by its entry's last
-/// launch, `gemv_pair`.
-const DENSE_OUTPUT_GEMV_ROWS_LAUNCH: usize = 12;
-const DENSE_EXPAND_GEMV_ROWS_LAUNCH: usize = 10;
-const ATTENTION_OUTPUT_GEMV_ROWS_LAUNCH: usize = 9;
-const ATTENTION_PROJECT_GEMV_ROWS_LAUNCH: usize = 7;
-const READOUT_HEAD_GEMV_ROWS_LAUNCH: usize = 4;
 
 /// The TALL form of a Metal dense entry and the tile of its tall launch
 /// (`launch`), which takes the declaration defaults under the staged form.
-fn with_tall(
+fn with_tall<E: seismic::Entry>(
     device: &Device,
     specialization: NativeSpecialization,
-    launch: usize,
     tall: Option<Tall>,
 ) -> NativeSpecialization {
     if device.backend() != BackendName::Metal {
         return specialization;
     }
+    let launch = common::metal_launch::<E>("tall");
     let tile = tall.unwrap_or(TALL_DEFAULT);
     specialization
         .with_param("TALL", u64::from(tall.is_some()))
@@ -977,62 +950,65 @@ fn with_absent_bounds(
         .fold(specialization, |specialization, name| specialization.with_static(*name, 0))
 }
 
-/// `mapping` as Metal's `dense_expand` and `dense_output` admit it: their GEMV
-/// lane groups own one or two weight rows.
-fn dense_gemv_mapping(device: &Device, mapping: Mapping) -> Mapping {
+/// `specialization` with `mapping` on the Metal launches of `E`, an entry
+/// projecting through `dense`: the staged forms (PACK off), TALL as `mapping`
+/// gives it, the GEMV threadgroups and tile forms, and the batched launch's
+/// parts.
+fn with_projection_forms<E: seismic::Entry>(
+    device: &Device,
+    specialization: NativeSpecialization,
+    mapping: Mapping,
+) -> NativeSpecialization {
     if device.backend() != BackendName::Metal {
-        return mapping;
+        return specialization;
     }
-    Mapping {
-        rows: mapping.rows.min(2),
-        ..mapping
-    }
+    let specialization = with_tall::<E>(device, specialization, mapping.tall);
+    let specialization = with_gemv_rows::<E>(device, specialization, mapping);
+    with_pack::<E>(specialization, PACK_DEFAULT)
+        .with_param("INT8", 0)
+        .with_param("TILED", mapping.tiled)
+        .with_param("SMALL", 1)
+        .with_param("PACK", 0)
+        // Metal stages F32 activations only in its row-mapping GEMV (TILED 0).
+        .with_param("STAGE", if mapping.tiled == 0 { mapping.stage } else { 0 })
+        .with_launch_param(common::metal_launch::<E>("batch"), "BATCH_PARTS", mapping.batch_parts)
 }
 
-/// `dense_output`'s INT8 tile launch on Metal, and the dense entries' PACK
-/// tile launches.
-const DENSE_OUTPUT_INT8_LAUNCH: usize = 11;
-const DENSE_OUTPUT_PACKED_LAUNCH: usize = 16;
-const DENSE_EXPAND_PACKED_LAUNCH: usize = 14;
+/// `with_projection_forms` for an entry projecting `paired` or `single`
+/// (INT8 off).
+fn with_dense_projection<E: seismic::Entry>(
+    device: &Device,
+    specialization: NativeSpecialization,
+    mapping: Mapping,
+) -> NativeSpecialization {
+    with_projection_forms::<E>(device, specialization, mapping)
+}
+
+/// `with_dense_projection` for an entry projecting `single`, with its INT8
+/// tile.
+fn with_single_projection<E: seismic::Entry>(
+    device: &Device,
+    specialization: NativeSpecialization,
+    mapping: Mapping,
+) -> NativeSpecialization {
+    let specialization = with_dense_projection::<E>(device, specialization, mapping);
+    if device.backend() != BackendName::Metal {
+        return specialization;
+    }
+    specialization.with_launch_param(common::metal_launch::<E>("int8"), "INT8_TILE", mapping.int8_tile)
+}
 
 fn dense_output_specialization_on(
     device: &Device,
     statics: &[(&str, usize)],
     mapping: Mapping,
 ) -> NativeSpecialization {
-    let mapping = dense_gemv_mapping(device, mapping);
-    let specialization = scoped_projection_specialization_on(
-        device,
-        statics,
-        mapping,
-        ProjectionLaunches {
-            gemv: 0,
-            batch: 2,
-            gemm: 5,
-        },
-        true,
-    )
-    .with_static("DS", 0);
+    let specialization =
+        scoped_projection_specialization_on::<dense_output::Entry>(device, statics, mapping, true)
+            .with_static("DS", 0);
     let specialization = with_absent_bounds(device, specialization, &["DB"]);
-    let specialization = with_tall(device, specialization, 8, mapping.tall);
-    let specialization = with_gemv_rows(
-        device,
-        specialization,
-        DENSE_OUTPUT_GEMV_ROWS_LAUNCH,
-        mapping,
-    );
-    if device.backend() == BackendName::Metal {
-        with_pack(specialization, DENSE_OUTPUT_PACKED_LAUNCH, PACK_DEFAULT)
-            .with_param("PACK", 0)
-            .with_param("INT8", 0)
-            .with_launch_param(0, "TILED", mapping.tiled)
-            .with_launch_param(DENSE_OUTPUT_GEMV_ROWS_LAUNCH, "TILED", mapping.tiled.min(1))
-            .with_launch_param(DENSE_OUTPUT_GEMV_ROWS_LAUNCH + 1, "TILED", mapping.tiled)
-            .with_launch_param(2, "BATCH_PARTS", mapping.batch_parts)
-            .with_launch_param(DENSE_OUTPUT_INT8_LAUNCH, "INT8_TILE", mapping.int8_tile)
-    } else {
-        specialization
-    }
+    let specialization = joined(device, specialization);
+    with_single_projection::<dense_output::Entry>(device, specialization, mapping)
 }
 
 fn attention_output_specialization_on(
@@ -1052,79 +1028,44 @@ fn attention_output_specialization_on(
             })
             .with_static("OS", scale);
     }
-    let specialization = scoped_projection_specialization_on(
-        device,
-        statics,
-        mapping,
-        ProjectionLaunches {
-            gemv: 0,
-            batch: 2,
-            gemm: 5,
-        },
-        true,
-    )
-    .with_static("OS", scale);
+    let specialization =
+        scoped_projection_specialization_on::<attention_output::Entry>(device, statics, mapping, true)
+            .with_static("OS", scale);
     let specialization = with_absent_bounds(device, specialization, &["OB"]);
-    let specialization = with_tall(device, specialization, 8, mapping.tall);
-    let specialization = with_gemv_rows(
-        device,
-        specialization,
-        ATTENTION_OUTPUT_GEMV_ROWS_LAUNCH,
-        mapping,
-    );
     let specialization = joined(device, specialization);
-    if device.backend() == BackendName::Metal {
-        with_pack(specialization, ATTENTION_OUTPUT_PACKED_LAUNCH, PACK_DEFAULT)
-            .with_param("PACK", 0)
-            .with_launch_param(2, "BATCH_PARTS", mapping.batch_parts)
-    } else {
-        specialization
-    }
+    with_single_projection::<attention_output::Entry>(device, specialization, mapping)
 }
 
-/// The PACK tile launches on Metal: `attention_output`'s, `attention_project`'s
-/// and `gated_delta_project`'s.
-const ATTENTION_OUTPUT_PACKED_LAUNCH: usize = 13;
-const ATTENTION_PROJECT_PACKED_LAUNCH: usize = 11;
-const RECURRENT_PROJECT_PACKED_LAUNCH: usize = 9;
-
-/// The specialization of a segmented projection (`attention_project`,
-/// `gated_delta_project`) on `device`; `packed` is its PACK tile launch on
-/// Metal.
-fn segmented_projection_specialization_on(
+/// The specialization of a segmented projection `E` (`attention_project`,
+/// `gated_delta_project`) on `device`, its segments' packing bounds `bounds`
+/// absent, its batched launch the batched rows (`with_matrix` takes the
+/// matrix GEMV).
+fn segmented_projection_specialization_on<E: seismic::Entry>(
     device: &Device,
     statics: &[(&str, usize)],
     mapping: Mapping,
-    packed: usize,
+    bounds: &[&str],
 ) -> NativeSpecialization {
-    let specialization = scoped_projection_specialization_on(
+    let specialization = scoped_projection_specialization_on::<E>(
         device,
         statics,
         mapping,
-        ProjectionLaunches {
-            gemv: 1,
-            batch: 2,
-            gemm: 4,
-        },
         false,
     );
-    let bounds: &[&str] = if packed == ATTENTION_PROJECT_PACKED_LAUNCH {
-        &["QB", "GB", "KB", "VB"]
-    } else {
-        &["QB", "ZB"]
-    };
     let specialization = with_absent_bounds(device, specialization, bounds);
-    let specialization = with_tall(device, specialization, 6, mapping.tall);
     let specialization = formed(device, specialization, row_width(statics));
+    let specialization = with_projection_forms::<E>(device, specialization, mapping);
     if device.backend() == BackendName::Metal {
-        with_pack(specialization, packed, PACK_DEFAULT).with_param("PACK", 0)
+        specialization
+            .with_param("MATRIX_FROM", 9)
+            .with_launch_param(common::metal_launch::<E>("batch"), "BATCH_PARTS", 2)
     } else {
         specialization
     }
 }
 
 /// The specialization of `attention_project` on `device`: the segmented
-/// projection's, with the GEMV launch for two rows up to BATCH_FROM.
+/// projection's, with the GEMV launch for two rows up to VERIFY_ROWS.
 fn attention_project_specialization_on(
     device: &Device,
     statics: &[(&str, usize)],
@@ -1146,18 +1087,18 @@ fn attention_project_specialization_on(
                 .with_static("D", row_width(statics) as u64),
         );
     }
-    scaled(with_gemv_rows(
+    scaled(segmented_projection_specialization_on::<attention_project::Entry>(
         device,
-        segmented_projection_specialization_on(
-            device,
-            statics,
-            mapping,
-            ATTENTION_PROJECT_PACKED_LAUNCH,
-        ),
-        ATTENTION_PROJECT_GEMV_ROWS_LAUNCH,
+        statics,
         mapping,
+        ATTENTION_PROJECT_BOUNDS,
     ))
 }
+
+/// The segments' packing bounds of `attention_project` and
+/// `gated_delta_project`.
+const ATTENTION_PROJECT_BOUNDS: &[&str] = &["QB", "GB", "KB", "VB"];
+const RECURRENT_PROJECT_BOUNDS: &[&str] = &["QB", "ZB"];
 
 /// The value `statics` gives the scale port static `name`, else 0 (absent).
 fn static_or_absent(statics: &[(&str, usize)], name: &str) -> u64 {
@@ -1172,40 +1113,14 @@ fn dense_expand_specialization_on(
     statics: &[(&str, usize)],
     mapping: Mapping,
 ) -> NativeSpecialization {
-    let mapping = dense_gemv_mapping(device, mapping);
-    let specialization = scoped_projection_specialization_on(
-        device,
-        statics,
-        mapping,
-        ProjectionLaunches {
-            gemv: 1,
-            batch: 2,
-            gemm: 4,
-        },
-        false,
-    )
-    .with_static("GS", 0)
-    .with_static("US", 0);
+    let specialization =
+        scoped_projection_specialization_on::<dense_expand::Entry>(device, statics, mapping, false)
+            .with_static("GS", 0)
+            .with_static("US", 0);
     let specialization = with_glu_limit(device, specialization, 0);
     let specialization = with_absent_bounds(device, specialization, &["GB", "UB"]);
-    let specialization = with_tall(device, specialization, 6, mapping.tall);
-    let specialization = with_gemv_rows(
-        device,
-        specialization,
-        DENSE_EXPAND_GEMV_ROWS_LAUNCH,
-        mapping,
-    );
-    if device.backend() == BackendName::Metal {
-        with_pack(specialization, DENSE_EXPAND_PACKED_LAUNCH, PACK_DEFAULT)
-            .with_param("PACK", 0)
-            .with_param("INT8", 0)
-            .with_launch_param(2, "BATCH_PARTS", mapping.batch_parts)
-            .with_launch_param(1, "TILED", mapping.tiled)
-            .with_launch_param(DENSE_EXPAND_GEMV_ROWS_LAUNCH, "TILED", mapping.tiled.min(1))
-            .with_launch_param(DENSE_EXPAND_GEMV_ROWS_LAUNCH + 1, "TILED", mapping.tiled)
-    } else {
-        specialization
-    }
+    let specialization = formed(device, specialization, row_width(statics));
+    with_dense_projection::<dense_expand::Entry>(device, specialization, mapping)
 }
 
 /// A PACK tile launch of the Metal projection entries: operand fragments per
@@ -1240,7 +1155,7 @@ fn pack_mapping() -> Mapping {
     }
 }
 
-/// Every PACK tile launch.
+/// Every PACK tile launch; the first is the default tile.
 fn pack_tiles() -> Vec<Pack> {
     let mut all = Vec::new();
     for tokens in [4, 2] {
@@ -1256,11 +1171,8 @@ fn pack_tiles() -> Vec<Pack> {
 }
 
 /// `specialization` under the PACK form with the tile launch `pack`.
-fn with_pack(
-    specialization: NativeSpecialization,
-    launch: usize,
-    pack: Pack,
-) -> NativeSpecialization {
+fn with_pack<E: seismic::Entry>(specialization: NativeSpecialization, pack: Pack) -> NativeSpecialization {
+    let launch = common::metal_launch::<E>("packed");
     specialization
         .with_param("PACK", 1)
         .with_param("RESIDUE", pack.residue)
@@ -1268,95 +1180,101 @@ fn with_pack(
         .with_launch_param(launch, "WEIGHTS_AHEAD", pack.weights_ahead)
 }
 
-fn readout_projection_specialization_on(
+fn readout_projection_specialization_on<E: seismic::Entry>(
     device: &Device,
     statics: &[(&str, usize)],
     mapping: Mapping,
+    split: bool,
 ) -> NativeSpecialization {
-    let specialization = scoped_projection_specialization_on(
-        device,
-        statics,
-        mapping,
-        ProjectionLaunches {
-            gemv: 1,
-            batch: 2,
-            gemm: 3,
-        },
-        false,
-    );
+    let specialization = scoped_projection_specialization_on::<E>(device, statics, mapping, split);
     formed(device, specialization, row_width(statics))
 }
 
-/// The specialization of `readout_head_rows` on `device`: the readout
-/// projection's, with the GEMV launch for two rows up to BATCH_FROM.
-/// `specialization` with Metal's batched launch (2) taking the matrix GEMV
+/// `specialization` with Metal's batched launch taking the matrix GEMV
 /// (`MATRIX`) where the declaration admits it for `elements`, as the declared
-/// default does; other backends have no such choice.
+/// default does, else the batched rows; other backends have no such choice.
+/// The batched rows' BATCH_ROWS, and the matrix GEMV's BATCH_PARTS, are the
+/// declaration's default where the other form runs.
 fn with_matrix<E: seismic::Entry>(
     device: &Device,
     specialization: NativeSpecialization,
-    elements: &[(&str, Element)],
+    elements: &[(&'static str, Element)],
 ) -> NativeSpecialization {
     if device.backend() != BackendName::Metal {
         return specialization;
     }
-    let matrix = specialization.clone().with_launch_param(2, "MATRIX", 1);
-    if seismic::generated::native_specialization_valid::<E>(device, &matrix, elements).unwrap() {
+    let batch = common::metal_launch::<E>("batch");
+    let matrix = specialization.clone().with_param("MATRIX_FROM", 2).with_launch_param(batch, "BATCH_ROWS", 1);
+    if declared::declared_at(device, &seismic::generated::bound_entry::<E>(elements, None), &matrix).is_ok() {
         matrix
     } else {
-        specialization.with_launch_param(2, "MATRIX", 0)
+        specialization.with_param("MATRIX_FROM", 9).with_launch_param(batch, "BATCH_PARTS", 2)
     }
 }
 
+/// The specialization of `readout_selected_rows` on `device`: through `dense` on
+/// Metal, whose gathered weights offer neither the tall, INT8, PACK nor the
+/// matrix forms and no tile form of the weight rows.
+fn readout_selected_specialization_on(
+    device: &Device,
+    statics: &[(&str, usize)],
+    mapping: Mapping,
+) -> NativeSpecialization {
+    let metal = device.backend() == BackendName::Metal;
+    let specialization = readout_projection_specialization_on::<readout_selected_rows::Entry>(device, statics, mapping, metal);
+    if !metal {
+        return specialization;
+    }
+    with_single_projection::<readout_selected_rows::Entry>(
+        device,
+        specialization,
+        Mapping { tall: None, tiled: 0, int8_tile: 128, ..mapping },
+    )
+    .with_param("MATRIX_FROM", 9)
+    .with_launch_param(common::metal_launch::<readout_selected_rows::Entry>("batch"), "BATCH_PARTS", 2)
+}
+
+/// The specialization of `readout_head_rows` on `device`: the readout
+/// projection's, through `dense` on Metal.
 fn readout_head_specialization_on(
     device: &Device,
     statics: &[(&str, usize)],
     mapping: Mapping,
 ) -> NativeSpecialization {
-    let specialization = with_gemv_rows(
+    with_single_projection::<readout_head_rows::Entry>(
         device,
-        readout_projection_specialization_on(device, statics, mapping),
-        READOUT_HEAD_GEMV_ROWS_LAUNCH,
+        readout_projection_specialization_on::<readout_head_rows::Entry>(device, statics, mapping, true),
         mapping,
-    );
-    if device.backend() == BackendName::Metal {
-        specialization.with_launch_param(2, "BATCH_PARTS", mapping.batch_parts)
-    } else {
-        specialization
-    }
+    )
 }
 
-fn prepared_projection_specialization_on(
+/// The parameters `readout_project_rows` exercises reading every row of a
+/// `[v, d]` head in order (no token rows, no weight scale) on `device`: on
+/// the GPUs the readout projection's launches at `mapping`, on the CPU its
+/// exact F32 path (`INT8` 0). Every parameter it leaves unset takes its
+/// declared default where it is prepared ([`declared::prepared`]).
+fn readout_project_specialization_on(
     device: &Device,
-    statics: &[(&str, usize)],
+    (v, d): (usize, usize),
     mapping: Mapping,
 ) -> NativeSpecialization {
-    let v = statics.iter().find(|(key, _)| *key == "V").unwrap().1;
-    let mut spec = NativeSpecialization::new()
-        .with_static("S", v as u64)
-        .with_static("I", 0)
-        .with_static("WS", 0);
-    for (key, value) in statics {
-        spec = spec.with_static(*key, *value as u64);
+    let statics = [("V", v), ("D", d), ("S", v), ("I", 0), ("WS", 0)];
+    if is_cpu(device) {
+        return statics
+            .iter()
+            .filter(|(name, _)| matches!(*name, "I" | "WS"))
+            .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(*name, *value as u64))
+            .with_param("INT8", 0);
     }
-    match device.backend() {
-        BackendName::Metal => spec
-            .with_launch_param(0, "SIMDGROUPS", mapping.simdgroups)
-            .with_launch_param(0, "ROWS", mapping.rows)
-            .with_launch_param(0, "LANES", mapping.lanes),
-        BackendName::Vulkan => spec
-            .with_param("SIMDGROUPS", mapping.simdgroups)
-            .with_param("ROWS", mapping.rows)
-            .with_param("LANES", mapping.lanes),
-        _ => spec,
-    }
+    scoped_projection_specialization_on::<readout_project_rows::Entry>(device, &statics, mapping, false)
 }
 
-const ROW_CLASSES: [usize; 9] = [1, 2, 3, 8, 9, 16, 17, 64, 128];
+const ROW_CLASSES: [usize; 9] = [1, 2, 3, VERIFY_ROWS as usize, VERIFY_ROWS as usize + 1, 16, 17, 64, 128];
 
 /// The decode and verify rows checked at the pinned Qwen3.5 4B geometry: the
-/// GEMV (1, 2, 4), the batched class (5, 16) and the first GEMM class (17).
-const FOUR_B_ROWS: [usize; 6] = [1, 2, 4, 5, 16, 17];
+/// GEMV (1, 2, 4, `VERIFY_ROWS`), the batched class (`VERIFY_ROWS + 1`, 16) and
+/// the first GEMM class (17).
+const FOUR_B_ROWS: [usize; 7] = [1, 2, 4, VERIFY_ROWS as usize, VERIFY_ROWS as usize + 1, 16, 17];
 
 /// The row classes and mappings a geometry is checked over: every mapping at
 /// the small geometry, the decode mapping over the decode and verify rows at
@@ -1372,39 +1290,115 @@ fn checked_classes(four_b: bool) -> (Vec<usize>, Vec<Mapping>) {
 // ---------------------------------------------------------------------------
 // Portable bodies.
 
-fn module() -> CheckedModule {
-    let mut sources = seismic_std::sources();
-    for (path, text) in [
+/// The `dense` projection's launches (`dense.seismic`) for each
+/// variant, in its order.
+const PAIRED_LAUNCHES: [&str; 14] = [
+    "gemv", "batch", "gemm_small", "gemm", "tall", "quantize", "coefficients", "int8", "gemv_rows",
+    "gemv_pair", "pack", "pack_coefficients", "packed", "unpacked",
+];
+const SINGLE_LAUNCHES: [&str; 17] = [
+    "gemv", "batch", "gemm_small", "reduce_small", "gemm", "reduce", "relayout", "tall", "quantize",
+    "coefficients", "int8", "gemv_rows", "gemv_pair", "pack", "pack_coefficients", "packed", "unpacked",
+];
+const SEGMENTED_LAUNCHES: [&str; 15] = [
+    "gemv", "batch", "gemm_small", "gemm", "tall", "gemv_rows", "gemv_pair", "pack",
+    "pack_coefficients", "packed", "unpacked", "quantize", "coefficients", "int8", "unserved",
+];
+/// A segmented projection whose contract bounds its rows at 16 keeps the
+/// launches of up to 16 rows.
+const DECODE_SEGMENTED_LAUNCHES: [&str; 4] = ["gemv", "batch", "gemv_rows", "gemv_pair"];
+
+/// Every Metal entry that projects through `dense` checks to the
+/// projection's launches for its variant, each named for the entry, with
+/// the entry's own launches (`own`: each before the projection launch it
+/// names) in place.
+#[test]
+fn metal_projecting_entries_check_to_their_projections_launches() {
+    let module = crate::common::kernels();
+    let cases: [(&str, &[&str], &[(&str, &str)]); 8] = [
         (
-            "dense_rows.seismic",
-            include_str!("../kernels/dense_rows.seismic"),
+            "dense_expand",
+            &PAIRED_LAUNCHES,
+            &[("normalize", "gemv"), ("normalize_tall", "tall")],
         ),
-        (
-            "readout.seismic",
-            include_str!("../kernels/readout.seismic"),
-        ),
-        ("target.seismic", include_str!("../kernels/target.seismic")),
-        (
-            "recurrent.seismic",
-            include_str!("../kernels/recurrent.seismic"),
-        ),
-        (
-            "attention.seismic",
-            include_str!("../kernels/attention.seismic"),
-        ),
-        (
-            "functions.seismic",
-            include_str!("../kernels/functions.seismic"),
-        ),
-        ("rounding.seismic", include_str!("../kernels/rounding.seismic")),
-        ("import.seismic", include_str!("../kernels/import.seismic")),
-    ] {
-        sources.push(SourceFile {
-            path: path.into(),
-            text: text.into(),
-        });
+        ("dense_output", &SINGLE_LAUNCHES, &[("stage", "batch")]),
+        ("attention_output", &SINGLE_LAUNCHES, &[("stage", "batch")]),
+        ("readout_head_rows", &SINGLE_LAUNCHES, &[("stage", "batch")]),
+        ("project_rows", &SINGLE_LAUNCHES, &[("stage", "batch")]),
+        ("attention_project", &SEGMENTED_LAUNCHES, &[("stage", "batch"), ("stage_tall", "tall")]),
+        ("gated_delta_project", &SEGMENTED_LAUNCHES, &[("stage", "batch"), ("stage_tall", "tall")]),
+        ("gated_delta_project_convolved", &DECODE_SEGMENTED_LAUNCHES, &[("normalize", "batch")]),
+    ];
+    for (entry, projected, own) in cases {
+        let mut expected = Vec::new();
+        for launch in projected {
+            for (name, _) in own.iter().filter(|(_, before)| before == launch) {
+                expected.push(format!("{entry}_{name}"));
+            }
+            expected.push(format!("{entry}_{launch}"));
+        }
+        let id = module.entry_named(entry).unwrap_or_else(|| panic!("`{entry}` is declared"));
+        let native = module
+            .native_implementation(id, BackendName::Metal)
+            .unwrap_or_else(|| panic!("`{entry}` has a Metal implementation"));
+        let launches = native.launches.iter().map(|launch| launch.kernel.clone()).collect::<Vec<_>>();
+        assert_eq!(launches, expected, "`{entry}`'s Metal launches");
     }
-    crate::common::check(sources)
+}
+
+/// The `dense` projection's F32 activation staging (STAGE) is declared only
+/// where the row-mapping GEMV reads it: an entry over weights takes both
+/// values, a plane set (the exact view's recipe, the 4-bit view) only 0.
+#[test]
+fn metal_activation_staging_is_declared_only_over_the_row_mapping() {
+    let module = crate::common::kernels();
+    for (entry, values) in [
+        ("dense_output", vec![0, 1]),
+        ("dense_expand", vec![0, 1]),
+        ("readout_top_rows", vec![0]),
+        ("readout_planes_rows", vec![0]),
+    ] {
+        let id = module.entry_named(entry).unwrap_or_else(|| panic!("`{entry}` is declared"));
+        let native = module
+            .native_implementation(id, BackendName::Metal)
+            .unwrap_or_else(|| panic!("`{entry}` has a Metal implementation"));
+        let stage = native
+            .declared_params()
+            .find(|parameter| parameter.name == "STAGE")
+            .unwrap_or_else(|| panic!("`{entry}` declares STAGE"));
+        assert_eq!(stage.values, values, "`{entry}`'s STAGE");
+    }
+}
+
+/// Every CUDA entry that projects through `dense` checks to the projection's
+/// launches for its variant, each named for the entry.
+#[test]
+fn cuda_projecting_entries_check_to_their_projections_launches() {
+    /// The paired and segmented variants do not split.
+    const WHOLE: [&str; 5] = ["stage", "gemv", "gemv16", "gemm_small", "gemm"];
+    const SINGLE: [&str; 6] = ["stage", "gemv", "gemv16", "gemm_small", "gemm", "finalize"];
+    let module = crate::common::kernels();
+    let cases: [(&str, &[&str]); 10] = [
+        ("dense_expand", &WHOLE),
+        ("dense_output", &SINGLE),
+        ("dense_up", &SINGLE),
+        ("attention_output", &SINGLE),
+        ("project_rows", &SINGLE),
+        ("readout_head_rows", &SINGLE),
+        ("per_layer_gate", &SINGLE),
+        ("attention_project", &WHOLE),
+        ("gated_delta_project", &WHOLE),
+        ("short_conv_project", &WHOLE),
+    ];
+    for (entry, launches) in cases {
+        let id = module.entry_named(entry).unwrap_or_else(|| panic!("`{entry}` is declared"));
+        let native = module
+            .native_implementation(id, BackendName::Cuda)
+            .unwrap_or_else(|| panic!("`{entry}` has a CUDA implementation"));
+        let kernels = native.launches.iter().map(|launch| launch.kernel.clone()).collect::<Vec<_>>();
+        let expected = launches.iter().map(|launch| format!("{entry}_{launch}")).collect::<Vec<_>>();
+        assert_eq!(kernels, expected, "`{entry}`'s CUDA launches");
+    }
 }
 
 enum Input {
@@ -1495,13 +1489,15 @@ fn attention_project_statics(
     kv: usize,
     g: usize,
     w: usize,
-) -> [(&'static str, usize); 5] {
+) -> [(&'static str, usize); 7] {
     [
         ("D", d),
         ("Q", kv * g * 2 * w),
         ("GR", 0),
         ("K", kv * w),
         ("V", kv * w),
+        ("IQ", 0),
+        ("IK", 0),
     ]
 }
 
@@ -1575,6 +1571,7 @@ fn dense_expand_native_arithmetic(
     mapping: Mapping,
     int8: bool,
 ) -> Vec<f32> {
+    let charges = seismic::Charges::tally(device);
     let (h, f) = (gate.k, gate.rows);
     let word = limit.map_or(0, |limit| u64::from(limit.to_bits()));
     let mut specialization =
@@ -1592,19 +1589,19 @@ fn dense_expand_native_arithmetic(
             ("A", act.element()),
         ],
     );
-    let kernel = dense_expand::native_for_device_with(
+    let kernel = declared::prepared(
         device,
-        dense_expand::Elements {
+        &dense_expand::native_entry_with(dense_expand::Elements {
             NW: Element::bf16(),
             GW: gate.repr.resident(&device),
             UW: up.repr.resident(&device),
             A: act.element(),
-        },
+        }),
         &specialization,
     )
     .unwrap();
     let out = kernel
-        .call(dense_expand::Args {
+        .call(&charges, dense_expand::Args {
             residual: &f32_tensor(device, &[rows, h], residual),
             norm: &bf16_norm(device, norm),
             gate_weight: &gate.tensor(device),
@@ -1624,6 +1621,7 @@ fn dense_expand_native_arithmetic(
 }
 
 fn dense_expand_reference(
+    backend: BackendName,
     act: Act,
     gate: &Weight,
     up: &Weight,
@@ -1632,30 +1630,32 @@ fn dense_expand_reference(
     out_rows: &[i32],
     eps: f32,
     limit: f32,
-) -> (Vec<f32>, Vec<f32>) {
+) -> (Vec<f32>, Vec<f64>) {
     let (h, f) = (gate.k, gate.rows);
+    let (gate_form, up_form) = (gate.form(backend, act, out_rows.len()), up.form(backend, act, out_rows.len()));
     let mut expected = Vec::new();
     let mut bound = Vec::new();
     for row in out_rows {
         let source = *row as usize;
-        let (x, slack) = rms_row(act, &residual[source * h..(source + 1) * h], norm, eps);
-        let (xg, xu) = (gate.operand_rows(&x), up.operand_rows(&x));
+        let (x, slack) = rms_row(backend, act, &residual[source * h..(source + 1) * h], norm, eps);
+        let ((xg, sg), (xu, su)) = (
+            gate.operand_rows_with_slack(&x, &slack),
+            up.operand_rows_with_slack(&x, &slack),
+        );
         for n in 0..f {
-            let (g, gm) = dot(&xg, gate.row(n));
-            let (u, um) = dot(&xu, up.row(n));
+            let (g, gp) = dot(&xg, gate.row(n));
+            let (u, up_products) = dot(&xu, up.row(n));
+            let (g, u) = (act.round(g), act.round(u));
+            let gate_error = gate_form.rounded(&gp, act.float(), g) + slack_dot(&sg, gate.row(n));
+            let up_error = up_form.rounded(&up_products, act.float(), u) + slack_dot(&su, up.row(n));
             // DeepSeek V4.1's clamp: the gate to (-inf, L], up to [-L, L],
             // before the activation.
-            let (g, u) = (act.round(g).min(limit), act.round(u).clamp(-limit, limit));
+            let (g, u) = (g.min(limit), u.clamp(-limit, limit));
             let a = act.round(silu(g));
             let value = act.round(a * u);
             expected.push(value);
-            let gate_error =
-                reassociation_bound(gm) + g.abs() * act.ulp() + slack_dot(&slack, gate.row(n));
-            let up_error =
-                reassociation_bound(um) + u.abs() * act.ulp() + slack_dot(&slack, up.row(n));
-            bound.push(
-                1.2 * (gate_error * u.abs() + up_error * a.abs()) + value.abs() * act.ulp() + 1e-6,
-            );
+            let product = 1.2 * (gate_error * f64::from(u.abs()) + up_error * f64::from(a.abs()));
+            bound.push(act.float().rounded(product, value) + 1e-6);
         }
     }
     (expected, bound)
@@ -1683,7 +1683,7 @@ fn dense_expand_iq4_matches_its_portable_body() {
 }
 
 fn dense_expand_matches_its_portable_body_on(device: &Device, pairs: &[(Repr, Repr)]) {
-    let module = module();
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let (h, f) = (256, 40);
     for &(gate_repr, up_repr) in pairs {
@@ -1726,9 +1726,9 @@ fn dense_expand_matches_its_portable_body_on(device: &Device, pairs: &[(Repr, Re
             );
             let oracle = result(&outcome, 0);
             for mapping in MAPPINGS {
-                let (_, bound) = under(out_rows.len(), || {
-                    dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY)
-                });
+                let (_, bound) = dense_expand_reference(
+                    device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+                );
                 let native = dense_expand_native(
                     &device, act, &gate, &up, &residual, rows, &norm, &out_rows, 1e-6, mapping,
                 );
@@ -1771,9 +1771,9 @@ fn dense_expand_matches_the_host_reference_across_row_classes_on(device: &Device
                 .map(|i| ((i * 7 + 3) % rows) as i32)
                 .collect::<Vec<_>>();
             for mapping in MAPPINGS {
-                let (expected, bound) = under(out_rows.len(), || {
-                    dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY)
-                });
+                let (expected, bound) = dense_expand_reference(
+                    device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+                );
                 let native = dense_expand_native(
                     &device, act, &gate, &up, &residual, rows, &norm, &out_rows, 1e-6, mapping,
                 );
@@ -1805,9 +1805,9 @@ fn metal_dense_expand_scoped_launches_match_the_host() {
         let mut rng = Rng::new(rows as u64);
         let residual = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
         let out_rows = (0..rows as i32).collect::<Vec<_>>();
-        let (expected, bound) = under(rows, || {
-            dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY)
-        });
+        let (expected, bound) = dense_expand_reference(
+            device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+        );
         for mapping in [MAPPINGS[0], MAPPINGS[2]] {
             let actual = dense_expand_native(
                 &device, act, &gate, &up, &residual, rows, &norm, &out_rows, 1e-6, mapping,
@@ -1844,7 +1844,7 @@ fn dense_expand_clamps_deepseek41s_shared_expert() {
             .map(|at| if at % 2 == 0 { rng.symmetric() } else { -rng.symmetric() })
             .collect::<Vec<_>>();
         let out_rows = (0..rows as i32).collect::<Vec<_>>();
-        let (x, _) = rms_row(act, &residual[..h], &norm, 1e-6);
+        let (x, _) = rms_row(BackendName::Cpu, act, &residual[..h], &norm, 1e-6);
         let sums = |weight: &Weight| {
             let x = weight.operand_rows(&x);
             (0..f).map(|n| act.round(dot(&x, weight.row(n)).0)).collect::<Vec<_>>()
@@ -1855,16 +1855,22 @@ fn dense_expand_clamps_deepseek41s_shared_expert() {
             ups.iter().any(|up| *up > LIMIT) && ups.iter().any(|up| *up < -LIMIT),
             "up sums pass ±{LIMIT}"
         );
-        let (expected, bound) =
-            under(rows, || dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, LIMIT));
-        let (unclamped, _) = under(rows, || {
-            dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY)
-        });
-        assert!(
-            expected.iter().zip(&unclamped).zip(&bound).any(|((clamped, plain), bound)| (clamped - plain).abs() > *bound),
-            "the clamp moves the expansion past its bound"
-        );
         for device in devices() {
+            let (expected, bound) =
+                dense_expand_reference(device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, LIMIT);
+            let (unclamped, _) =
+                dense_expand_reference(
+                    device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+                );
+            assert!(
+                expected
+                    .iter()
+                    .zip(&unclamped)
+                    .zip(&bound)
+                    .any(|((clamped, plain), bound)| f64::from((clamped - plain).abs()) > *bound),
+                "{:?}: the clamp moves the expansion past its bound",
+                device.backend()
+            );
             let actual = dense_expand_native_arithmetic(
                 &device, act, &gate, &up, &residual, rows, &norm, &out_rows, 1e-6, Some(LIMIT), MAPPINGS[0], false,
             );
@@ -1903,15 +1909,14 @@ fn metal_dense_expand_matrix_pair_matches_host() {
             ] {
                 let gate = weight(gate_repr, f, h, 61, 1.0);
                 let up = weight(up_repr, f, h, 62, 1.0);
-                for rows in [3usize, 5, 8, 13, 16] {
+                for rows in [VERIFY_ROWS as usize + 1, 13, 16] {
                     let residual = uniform_values(rows * h, rows as u64, 1.0);
                     let out_rows = (0..rows as i32).rev().collect::<Vec<_>>();
-                    let (expected, bound) = under(rows, || {
-                        dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY)
-                    });
+                    let (expected, bound) = dense_expand_reference(
+                        device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+                    );
                     for parts in [1, 2, 4] {
                         let mapping = Mapping {
-                            batch_from: 3,
                             batch_parts: parts,
                             ..gemm_mapping(64, 64, 1)
                         };
@@ -1935,9 +1940,10 @@ fn metal_dense_expand_matrix_pair_matches_host() {
 /// The class walk (TILED 2) adds the row mapping's partial sums in the row
 /// mapping's order, so it reproduces TILED 0 bit for bit under the same
 /// LANES: `dense_expand` (paired) and `dense_output` (plain) over Q8_0 and
-/// Q4_K, at one row and at two (the launches that offer it), with weight rows
-/// that fill the last tile and that do not, in mappings the walk serves
-/// (whole lane blocks a simdgroup, one and two rows a lane).
+/// Q4_K, at every row count the GEMV serves (one to eight, all three
+/// row-class launches), with weight rows that fill the last tile and that do
+/// not, in mappings the walk serves (whole lane blocks a simdgroup, one and
+/// two rows a lane).
 #[test]
 fn metal_class_walk_is_bit_identical_to_the_row_mapping() {
     let Some(device) = devices()
@@ -1960,7 +1966,6 @@ fn metal_class_walk_is_bit_identical_to_the_row_mapping() {
         simdgroups,
         rows,
         lanes,
-        batch_from: 9,
         ..gemm_mapping(64, 64, 1)
     });
     for repr in [Repr::Q8, Repr::Q4k] {
@@ -1969,7 +1974,7 @@ fn metal_class_walk_is_bit_identical_to_the_row_mapping() {
             let up = weight(repr, f, h, 72, 1.0);
             let down = weight(repr, f, h, 73, 1.0);
             let norm = norm_values(h, 74);
-            for rows in [1usize, 2] {
+            for rows in 1..=VERIFY_ROWS as usize {
                 let mut rng = Rng::new(rows as u64 + 75);
                 let residual = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
                 let narrow = (0..rows * f).map(|_| rng.symmetric()).collect::<Vec<_>>();
@@ -2073,7 +2078,10 @@ fn metal_tall_gemm_is_bit_identical_to_the_staged_tiles() {
             let narrow = (0..rows * outputs)
                 .map(|_| rng.symmetric())
                 .collect::<Vec<_>>();
-            let product = (0..rows * k).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            // The products as the native reads them: `dense_output_native`
+            // publishes them as A rows, so the host model takes them rounded
+            // to A too.
+            let product = (0..rows * k).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
             let out_rows = (0..rows as i32).collect::<Vec<_>>();
             let expand = |mapping| {
                 dense_expand_native(
@@ -2086,12 +2094,12 @@ fn metal_tall_gemm_is_bit_identical_to_the_staged_tiles() {
                 )
             };
             let (expand_staged, output_staged) = (expand(staged), output(staged));
-            let (expand_expected, expand_bound) = under(rows, || {
-                dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY)
-            });
-            let (output_expected, output_bound) = under(rows, || {
-                dense_output_reference(act, &down, &narrow, &product, &out_rows)
-            });
+            let (expand_expected, expand_bound) = dense_expand_reference(
+                device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+            );
+            let (output_expected, output_bound) = dense_output_reference(
+                device.backend(), act, &down, &narrow, &product, &out_rows,
+            );
             for tile in TALL_TILES {
                 let mapping = Mapping {
                     tall: Some(tile),
@@ -2123,6 +2131,128 @@ fn metal_tall_gemm_is_bit_identical_to_the_staged_tiles() {
     }
 }
 
+/// `attention_project`'s batched launch (VERIFY_ROWS + 1..16 rows) takes the matrix GEMV
+/// where every segment's weights admit it at the width, else the batched rows;
+/// at widths that fill whole 32-value groups of a symmetric product but not
+/// whole 256-value blocks (288) and whole blocks (512), in both project modes
+/// (mode 1 skips the query segment's rows), its results are the batched
+/// rows' within a reassociation of the same sums.
+#[test]
+fn metal_attention_project_matrix_gemv_matches_the_batched_rows() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let act = Act::Bf16;
+    let mapping = gemm_mapping(64, 64, 1);
+    let (kv, g, w) = (1, 3, 40);
+    let rows_of = [kv * g * 2 * w, kv * w, kv * w];
+    for (repr, d) in [(Repr::Q8, 288usize), (Repr::Q8, 512), (Repr::Q4k, 512)] {
+        let weights = (0..3).map(|i| weight(repr, rows_of[i], d, 71 + i as u64, 1.0)).collect::<Vec<_>>();
+        let norm = norm_values(d, 74);
+        for rows in [9usize, 12, 16] {
+            let mut rng = Rng::new(rows as u64 + 75);
+            let hidden = (0..rows * d).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            for project_mode in [0, 1] {
+                let project = |matrix: bool| {
+                    let element = repr.resident(&device);
+                    let elements = [
+                        ("NW", Element::bf16()),
+                        ("QW", element),
+                        ("GW", Element::bf16()),
+                        ("KW", element),
+                        ("VW", element),
+                        ("IQW", Element::bf16()),
+                        ("IKW", Element::bf16()),
+                        ("A", act.element()),
+                        ("Y", act.element()),
+                        ("IY", act.element()),
+                    ];
+                    let specialization =
+                        attention_project_specialization_on(&device, &attention_project_statics(d, kv, g, w), mapping);
+                    let specialization = if matrix {
+                        let admitted = with_matrix::<attention_project::Entry>(&device, specialization.clone(), &elements);
+                        assert!(
+                            declared::declared_at(
+                                &device,
+                                &seismic::generated::bound_entry::<attention_project::Entry>(&elements, None),
+                                &specialization
+                                    .with_param("MATRIX_FROM", 2)
+                                    .with_launch_param(common::metal_launch::<attention_project::Entry>("batch"), "BATCH_ROWS", 1),
+                            )
+                            .is_ok(),
+                            "attention_project {repr:?} D {d}: the matrix GEMV is not admitted, so the comparison would be vacuous"
+                        );
+                        admitted
+                    } else {
+                        specialization
+                    };
+                    let out = declared::prepared(
+                        &device,
+                        &attention_project::native_entry_with(attention_project::Elements {
+                            NW: Element::bf16(),
+                            QW: element,
+                            GW: Element::bf16(),
+                            KW: element,
+                            VW: element,
+                            IQW: Element::bf16(),
+                            IKW: Element::bf16(),
+                            A: act.element(),
+                            Y: act.element(),
+                            IY: act.element(),
+                        }),
+                        &specialization,
+                    )
+                    .unwrap()
+                    .call(&charges, attention_project::Args {
+                        hidden: &f32_tensor(&device, &[rows, d], &hidden),
+                        input_norm: &bf16_norm(&device, &norm),
+                        query_weight: &weights[0].tensor(&device),
+                        gate_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                        key_weight: &weights[1].tensor(&device),
+                        value_weight: &weights[2].tensor(&device),
+                        indexer_query_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                        indexer_key_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                        epsilon: 1e-6,
+                        project_mode,
+                        query_scale: &no_scale(&device),
+                        gate_scale: &no_scale(&device),
+                        key_scale: &no_scale(&device),
+                        value_scale: &no_scale(&device),
+                        query_bound: &absent_bound(&device),
+                        gate_bound: &absent_bound(&device),
+                        key_bound: &absent_bound(&device),
+                        value_bound: &absent_bound(&device),
+                    })
+                    .unwrap();
+                    [read_act(act, &out.r0), read_act(act, &out.r2), read_act(act, &out.r3)]
+                };
+                let (matrix, batched) = (project(true), project(false));
+                for (segment, (matrix, batched)) in matrix.iter().zip(&batched).enumerate() {
+                    if project_mode == 1 && segment == 0 {
+                        assert!(
+                            matrix.iter().chain(batched).all(|value| *value == 0.0),
+                            "attention_project {repr:?} D {d} M {rows}: mode 1 leaves the query segment nonzero"
+                        );
+                        continue;
+                    }
+                    let (relative, worst) = relative_difference(
+                        &batched.iter().map(|value| f64::from(*value)).collect::<Vec<_>>(),
+                        &matrix.iter().map(|value| f64::from(*value)).collect::<Vec<_>>(),
+                    );
+                    assert!(
+                        relative <= 1e-2,
+                        "attention_project {repr:?} D {d} M {rows} mode {project_mode} segment {segment}: {relative:.2e}, {worst:.2e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The attention and recurrent projections under TALL 1 reproduce TALL 0 bit
 /// for bit, as the dense entries do: the segmented projections (query | key |
 /// value, with and without the zeroed query; qkv | z | alpha | beta), and the
@@ -2136,6 +2266,7 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let act = Act::Bf16;
     let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
     let staged = gemm_mapping(64, 64, 1);
@@ -2164,17 +2295,20 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
         let project = |mapping, project_mode| {
-            let out = attention_project::native_for_device_with(
+            let out = declared::prepared(
                 &device,
-                attention_project::Elements {
+                &attention_project::native_entry_with(attention_project::Elements {
                     NW: Element::bf16(),
                     QW: reprs[0].resident(&device),
                     GW: Element::bf16(),
                     KW: reprs[1].resident(&device),
                     VW: reprs[2].resident(&device),
+                    IQW: Element::bf16(),
+                    IKW: Element::bf16(),
                     A: act.element(),
                     Y: act.element(),
-                },
+                    IY: act.element(),
+                }),
                 &attention_project_specialization_on(
                     &device,
                     &attention_project_statics(d, kv, g, w),
@@ -2182,13 +2316,15 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                 ),
             )
             .unwrap()
-            .call(attention_project::Args {
+            .call(&charges, attention_project::Args {
                 hidden: &f32_tensor(&device, &[rows, d], &hidden),
                 input_norm: &bf16_norm(&device, &norm),
                 query_weight: &weights[0].tensor(&device),
                 gate_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
                 key_weight: &weights[1].tensor(&device),
                 value_weight: &weights[2].tensor(&device),
+                indexer_query_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                indexer_key_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
                 epsilon: 1e-6,
                 project_mode,
                 query_scale: &no_scale(&device),
@@ -2208,12 +2344,12 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
             ]
         };
         let output = |mapping| {
-            let out = attention_output::native_for_device_with(
+            let out = declared::prepared(
                 &device,
-                attention_output::Elements {
+                &attention_output::native_entry_with(attention_output::Elements {
                     OW: out_weight.repr.resident(&device),
                     A: act.element(),
-                },
+                }),
                 &with_matrix::<attention_output::Entry>(
                     &device,
                     attention_output_specialization_on(
@@ -2225,11 +2361,12 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
                 ),
             )
             .unwrap()
-            .call(attention_output::Args {
+            .call(&charges, attention_output::Args {
                 hidden: &f32_tensor(&device, &[rows, outputs], &narrow),
                 inject: &no_inject(&device, rows as u64),
                 gated: &act_tensor(&device, act, &[rows, heads, width], &gated),
                 output_weight: &out_weight.tensor(&device),
+                unrounded: 0,
                 output_scale: &no_scale(&device),
                 output_bound: &absent_bound(&device),
             })
@@ -2238,25 +2375,25 @@ fn metal_tall_segmented_projections_are_bit_identical_to_the_staged_tiles() {
             read_f32(&out)
         };
         let recurrent = |mapping| {
-            let out = gated_delta_project::native_for_device_with(
+            let out = declared::prepared(
                 &device,
-                gated_delta_project::Elements {
+                &gated_delta_project::native_entry_with(gated_delta_project::Elements {
                     NW: Element::bf16(),
                     QW: recurrent_reprs[0].resident(&device),
                     GW: recurrent_reprs[1].resident(&device),
                     AW: recurrent_reprs[2].resident(&device),
                     BW: recurrent_reprs[3].resident(&device),
                     A: act.element(),
-                },
-                &segmented_projection_specialization_on(
+                }),
+                &segmented_projection_specialization_on::<gated_delta_project::Entry>(
                     &device,
                     &[("H", d), ("NK", nk), ("NV", nv), ("W", head_width)],
                     mapping,
-                    RECURRENT_PROJECT_PACKED_LAUNCH,
+                    RECURRENT_PROJECT_BOUNDS,
                 ),
             )
             .unwrap()
-            .call(gated_delta_project::Args {
+            .call(&charges, gated_delta_project::Args {
                 hidden: &f32_tensor(&device, &[rows, d], &hidden),
                 input_norm: &bf16_norm(&device, &norm),
                 qkv_weight: &recurrent_weights[0].tensor(&device),
@@ -2326,6 +2463,7 @@ fn dense_output_native_arithmetic(
     mapping: Mapping,
     int8: bool,
 ) -> Vec<f32> {
+    let charges = seismic::Charges::tally(device);
     let (h, f) = (down.rows, down.k);
     let mut specialization = dense_output_specialization_on(device, &[("H", h), ("F", f)], mapping);
     if is_cpu(device) || device.backend() == BackendName::Metal {
@@ -2336,23 +2474,41 @@ fn dense_output_native_arithmetic(
         specialization,
         &[("A", act.element()), ("DW", down.repr.resident(&device))],
     );
-    let kernel = dense_output::native_for_device_with(
+    dense_output_call(device, act, down, residual, rows, product, out_rows, &specialization, &absent_bound(device))
+}
+
+/// `dense_output` under `specialization`, its bound port `bound`.
+fn dense_output_call(
+    device: &Device,
+    act: Act,
+    down: &Weight,
+    residual: &[f32],
+    rows: usize,
+    product: &[f32],
+    out_rows: &[i32],
+    specialization: &NativeSpecialization,
+    bound: &Tensor,
+) -> Vec<f32> {
+    let charges = seismic::Charges::tally(device);
+    let (h, f) = (down.rows, down.k);
+    let kernel = declared::prepared(
         device,
-        dense_output::Elements {
+        &dense_output::native_entry_with(dense_output::Elements {
             A: act.element(),
-            DW: down.repr.resident(&device),
-        },
-        &specialization,
+            DW: down.repr.resident(device),
+        }),
+        specialization,
     )
     .unwrap();
     let out = kernel
-        .call(dense_output::Args {
+        .call(&charges, dense_output::Args {
             residual: &f32_tensor(device, &[rows, h], residual),
+            inject: &f32_tensor(device, &[out_rows.len(), 0], &[]),
             product: &act_tensor(device, act, &[out_rows.len(), f], product),
             down_weight: &down.tensor(device),
             out_rows: &i32_tensor(device, &[out_rows.len()], out_rows),
             down_scale: &f32_tensor(device, &[0], &[]),
-            down_bound: &absent_bound(device),
+            down_bound: bound,
         })
         .unwrap()
         .value;
@@ -2361,9 +2517,7 @@ fn dense_output_native_arithmetic(
 
 #[test]
 fn cpu_int8_dense_output_agrees_with_exact_projection() {
-    let Some(device) = devices().into_iter().find(is_cpu) else {
-        return;
-    };
+    let device = seismic_native_tests::cpu();
     let (h, f, rows) = (37, 512, 9);
     let down = weight(Repr::Q4k, h, f, 313, 1.0);
     let mut random = Rng::new(314);
@@ -2413,12 +2567,73 @@ fn cpu_int8_dense_output_agrees_with_exact_projection() {
     );
 }
 
+/// Metal's INT8 form codes every activation group by the CPU's rule on F16's
+/// grid, which its scales are stored in (`int8_rule`): weights that read one
+/// column each (`int8_rule::probe_blocks`) make each output its column's
+/// `d * code` (rounded to BF16 by the projection's store), which matches the
+/// rule's on ties, their BF16 neighbours, subnormal scales, zero groups and
+/// groups with a NaN or ±Inf (every output NaN). Groups with F32 subnormal values are left out: Metal's F32
+/// arithmetic flushes them. Devices without tensor operations run no INT8
+/// quantization.
+#[test]
+fn metal_int8_activations_follow_the_cpu_rule() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    if !device.forms_tensor_operations() {
+        eprintln!("no tensor operations: Metal runs no INT8 quantization here");
+        return;
+    }
+    let (h, f) = (64, 512);
+    let down = gguf_weight_of(Format::Q8, h, f, &int8_rule::probe_blocks(h, f));
+    let mapping = Mapping {
+        tall: Some(TALL_DEFAULT),
+        ..gemm_mapping(64, 64, 1)
+    };
+    let groups = int8_rule::blocks()
+        .into_iter()
+        .filter(|group| !int8_rule::has_subnormal(group))
+        .collect::<Vec<_>>();
+    // INT8 runs past 64 rows.
+    for (at, groups) in groups.chunks(128).enumerate() {
+        let rows = groups.len().max(65);
+        let mut product = vec![0.0f32; rows * f];
+        for (row, group) in groups.iter().enumerate() {
+            product[row * f..row * f + int8_rule::GROUP].copy_from_slice(group);
+        }
+        let out_rows = (0..rows as i32).collect::<Vec<_>>();
+        let out = dense_output_native_arithmetic(
+            &device,
+            Act::Bf16,
+            &down,
+            &vec![0.0; rows * h],
+            rows,
+            &product,
+            &out_rows,
+            mapping,
+            true,
+        );
+        int8_rule::assert_codes(
+            &format!("Metal INT8 groups {at}"),
+            groups,
+            &out[..groups.len() * h],
+            h,
+            int8_rule::Grid::F16,
+            // The store rounds `d * code` to BF16 (2^-9 relative), under half
+            // of a code step (1 / 127) at every code.
+            2f64.powi(-8),
+        );
+    }
+}
+
 /// Metal's INT8 form of the down projection: int8 activations per (row, 32
-/// columns) against the exact weights. On tensor operations with Q4_K or
-/// Q8_0 weights its results differ from the tall form's by the activation
-/// quantization alone; devices without tensor operations run the staged
-/// 64 x 64 tile, bit for bit. Weights not admitted to the int8 GEMM (Q6_K)
-/// have no INT8 configuration.
+/// columns) against the exact weights. On tensor operations with admitted
+/// weights its results differ from the tall form's by the activation
+/// quantization alone. Weights not admitted to the int8 GEMM (Q6_K) have no
+/// INT8 configuration.
 #[test]
 fn metal_int8_dense_output_agrees_with_the_tall_form() {
     let Some(device) = devices()
@@ -2427,18 +2642,21 @@ fn metal_int8_dense_output_agrees_with_the_tall_form() {
     else {
         return;
     };
+    if !device.forms_tensor_operations() {
+        return;
+    }
     let act = Act::Bf16;
     let staged = gemm_mapping(64, 64, 1);
     let tall = Mapping {
         tall: Some(TALL_DEFAULT),
         ..staged
     };
-    let refused = dense_output::native_for_device_with(
+    let refused = declared::prepared(
         &device,
-        dense_output::Elements {
+        &dense_output::native_entry_with(dense_output::Elements {
             A: act.element(),
             DW: Repr::Q6k.resident(&device),
-        },
+        }),
         &with_matrix::<dense_output::Entry>(
             &device,
             dense_output_specialization_on(&device, &[("H", 192), ("F", 1024)], tall).with_param("INT8", 1),
@@ -2446,7 +2664,13 @@ fn metal_int8_dense_output_agrees_with_the_tall_form() {
         ),
     );
     assert!(refused.is_err(), "Q6_K has no INT8 configuration");
-    for repr in [Repr::Q4k, Repr::Q8] {
+    for repr in [
+        Repr::Q4k,
+        Repr::Q5k,
+        Repr::gguf(Encoding::Iq4Xs),
+        Repr::gguf(Encoding::Q3K),
+        Repr::Q8,
+    ] {
         let (outputs, k) = (192, 1024);
         let down = weight(repr, outputs, k, 91, 1.0);
         for rows in [128usize, 200, 512] {
@@ -2496,6 +2720,85 @@ fn metal_int8_dense_output_agrees_with_the_tall_form() {
     }
 }
 
+/// Metal's INT8 form at partial 256/512-column shapes (`K = 320` and `K = 640`,
+/// multiples of 32 but not 256 or 512): both Q4_K (factored + biased) and Q8_0
+/// (direct per-32 scales) are admitted and agree with the staged GEMM within
+/// activation quantization error.
+#[test]
+fn metal_int8_partial_k_block_agrees_with_the_tall_form() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    if !device.forms_tensor_operations() {
+        return;
+    }
+    let act = Act::Bf16;
+    let staged = gemm_mapping(64, 64, 1);
+    let tall = Mapping {
+        tall: Some(TALL_DEFAULT),
+        ..staged
+    };
+    let (outputs, rows) = (192usize, 128usize);
+    for repr in [Repr::Q4k, Repr::Q8] {
+        for k in [320usize, 640usize] {
+            let admitted = declared::prepared(
+                &device,
+                &dense_output::native_entry_with(dense_output::Elements {
+                    A: act.element(),
+                    DW: repr.resident(&device),
+                }),
+                &with_matrix::<dense_output::Entry>(
+                    &device,
+                    dense_output_specialization_on(
+                        &device,
+                        &[("H", outputs), ("F", k)],
+                        tall,
+                    )
+                    .with_param("INT8", 1),
+                    &[("A", act.element()), ("DW", repr.resident(&device))],
+                ),
+            );
+            assert!(
+                admitted.is_ok(),
+                "INT8 must admit {repr:?} at K = {k}: {:?}",
+                admitted.err()
+            );
+            let down = weight(repr, outputs, k, 131 + k as u64, 1.0);
+            let mut rng = Rng::new(k as u64 + 132);
+            let residual = (0..rows * outputs)
+                .map(|_| rng.symmetric())
+                .collect::<Vec<_>>();
+            let product = (0..rows * k).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let out_rows = (0..rows as i32).collect::<Vec<_>>();
+            let exact = dense_output_native_arithmetic(
+                &device, act, &down, &residual, rows, &product, &out_rows, staged, false,
+            );
+            let int8 = dense_output_native_arithmetic(
+                &device, act, &down, &residual, rows, &product, &out_rows, tall, true,
+            );
+            let projected = |values: &[f32]| {
+                values
+                    .iter()
+                    .zip(&residual)
+                    .map(|(value, residual)| f64::from(value - residual))
+                    .collect::<Vec<_>>()
+            };
+            let (reference, actual) = (projected(&exact), projected(&int8));
+            let (relative, worst) = relative_difference(&reference, &actual);
+            eprintln!(
+                "int8 dense_output partial-k {repr:?} K={k} rows {rows}: relative RMS error {relative:.2e}, largest {worst:.2e} reference RMS"
+            );
+            assert!(
+                relative <= 1.5e-2 && worst <= 0.1,
+                "int8 dense_output partial-k {repr:?} K={k} rows {rows}: relative RMS error {relative:.2e}, largest {worst:.2e}"
+            );
+        }
+    }
+}
+
 /// The relative RMS difference of `actual` from `reference` and the largest
 /// element difference in units of the reference RMS.
 fn relative_difference(reference: &[f64], actual: &[f64]) -> (f64, f64) {
@@ -2517,8 +2820,6 @@ fn relative_difference(reference: &[f64], actual: &[f64]) -> (f64, f64) {
 }
 
 /// `project_rows`' launches on Metal: the tall tile and the PACK tile.
-const PROJECT_ROWS_TALL_LAUNCH: usize = 8;
-const PROJECT_ROWS_PACKED_LAUNCH: usize = 11;
 
 /// `project_rows` (activation rows in, F32 rows out, no scale port) on Metal
 /// under `mapping`, with the PACK tile launch `pack` or in an exact form.
@@ -2530,25 +2831,20 @@ fn project_rows_native(
     mapping: Mapping,
     pack: Option<Pack>,
 ) -> Vec<f32> {
+    let charges = seismic::Charges::tally(device);
     let (n, k) = (weight.rows, weight.k);
     let rows = source.len() / k;
     let (bound, bound_extent) = weight.bound(device);
-    let specialization = with_tall(
+    let specialization = with_single_projection::<project_rows::Entry>(
         device,
-        scoped_projection_specialization_on(
+        scoped_projection_specialization_on::<project_rows::Entry>(
             device,
             &[("G", 1), ("K", k), ("N", n)],
             mapping,
-            ProjectionLaunches {
-                gemv: 0,
-                batch: 2,
-                gemm: 5,
-            },
             true,
         )
         .with_static("WS", 0),
-        PROJECT_ROWS_TALL_LAUNCH,
-        mapping.tall,
+        mapping,
     );
     let specialization = with_absent_bounds(device, specialization, &["WB"]);
     let specialization = if bound_extent != 0 {
@@ -2556,30 +2852,29 @@ fn project_rows_native(
     } else {
         specialization
     };
-    let specialization = with_pack(
+    let specialization = with_pack::<project_rows::Entry>(
         specialization,
-        PROJECT_ROWS_PACKED_LAUNCH,
         pack.unwrap_or(PACK_DEFAULT),
     )
     .with_param("PACK", u64::from(pack.is_some()))
-    .with_launch_param(2, "BATCH_PARTS", mapping.batch_parts);
+    .with_launch_param(common::metal_launch::<project_rows::Entry>("batch"), "BATCH_PARTS", mapping.batch_parts);
     let specialization = with_matrix::<project_rows::Entry>(
         device,
         specialization,
         &[("A", act.element()), ("W", weight.repr.resident(device)), ("Y", Element::f32())],
     );
-    let kernel = project_rows::native_for_device_with(
+    let kernel = declared::prepared(
         device,
-        project_rows::Elements {
+        &project_rows::native_entry_with(project_rows::Elements {
             A: act.element(),
             W: weight.repr.resident(device),
             Y: Element::f32(),
-        },
+        }),
         &specialization,
     )
     .unwrap();
     let out = kernel
-        .call(project_rows::Args {
+        .call(&charges, project_rows::Args {
             source: &act_tensor(device, act, &[rows, k], source),
             weight: &weight.tensor(device),
             weight_scale: &f32_tensor(device, &[0], &[]),
@@ -2590,10 +2885,40 @@ fn project_rows_native(
     read_f32(&out)
 }
 
+/// The packed operand (`packed::Packed`) of the PACK tile launch `pack` over
+/// one weight of `repr` on `device`, a weight the form admits.
+fn packed_operand(device: &Device, repr: Repr, pack: Pack) -> packed::Packed {
+    let packing = repr.resident(device).metal_packing().expect("a weight the PACK form admits");
+    packed::Packed::of(packing, pack.residue)
+}
+
+/// The inputs a packed form is judged on: the rows as drawn, then silenced
+/// so that every run accumulator is exact (`packed::Silence`), which leaves
+/// the reference's budget at the F16 fold's rounding.
+fn packed_inputs(x: &[f32], k: usize) -> [(&'static str, Vec<f32>); 3] {
+    [
+        ("drawn", x.to_vec()),
+        ("bottom lane silent", packed::silenced(x, k, packed::Silence::Bottom)),
+        ("bottom lane alone", packed::silenced(x, k, packed::Silence::Others)),
+    ]
+}
+
+/// The PACK tile launches a packed agreement test runs: every tile, and
+/// with residue bits beside, the wide residue.
+fn packed_launches(device: &Device, repr: Repr) -> Vec<Pack> {
+    let mut all = pack_tiles();
+    if repr.takes_residue(device) {
+        all.push(PACK_WIDE);
+    }
+    all
+}
+
 /// Metal's tall and PACK forms of the plain projection over a format the
 /// PACK form admits (`Element::metal_packing`; a generated test a format):
-/// the tall tile gives the staged tile's bits; the PACK form differs from
-/// them by the packed form's error.
+/// the tall tile gives the staged tile's bits; the PACK form, at each
+/// residue width, is its packed reference's (`packed`) within its budget,
+/// on drawn rows and on rows silenced for an exact accumulator, and every
+/// tile launch gives the same bits.
 fn metal_tall_and_packed_project_rows_agree_with_the_staged_form(format: Format) {
     let Some(device) = devices()
         .into_iter()
@@ -2607,50 +2932,48 @@ fn metal_tall_and_packed_project_rows_agree_with_the_staged_form(format: Format)
     if repr.resident(&device).metal_packing().is_none() {
         return;
     }
-    {
-        let (outputs, k) = (192, 1024);
-        let weight = weight(repr, outputs, k, 97, 1.0);
-        for rows in [128usize, 200, 512] {
-            let mut rng = Rng::new(rows as u64 + 98);
-            let source = (0..rows * k).map(|_| rng.symmetric()).collect::<Vec<_>>();
-            let exact = project_rows_native(&device, act, &weight, &source, staged, None);
-            let tall = project_rows_native(&device, act, &weight, &source, pack_mapping(), None);
-            assert!(
-                exact
-                    .iter()
-                    .zip(&tall)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "tall project_rows {repr:?} rows {rows} differs from the staged tile"
-            );
-            let mut first: Option<Vec<f32>> = None;
-            for pack in pack_tiles() {
-                let packed =
-                    project_rows_native(&device, act, &weight, &source, pack_mapping(), Some(pack));
-                // Every tile launch gives the same bits.
-                let first = first.get_or_insert_with(|| packed.clone());
-                assert!(
-                    first
-                        .iter()
-                        .zip(&packed)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "packed project_rows {repr:?} rows {rows} {pack:?} differs from {PACK_DEFAULT:?}"
-                );
-                let wide = |values: &[f32]| {
-                    values
-                        .iter()
-                        .map(|value| f64::from(*value))
-                        .collect::<Vec<_>>()
-                };
-                let (relative, worst) = relative_difference(&wide(&exact), &wide(&packed));
-                if pack == PACK_DEFAULT {
-                    eprintln!(
-                        "packed project_rows {repr:?} rows {rows}: relative RMS error {relative:.2e}, largest {worst:.2e} reference RMS"
+    let (outputs, k) = (192, 1024);
+    let weight = weight(repr, outputs, k, 97, 1.0);
+    let (bound, bound_extent) = weight.bound(&device);
+    let squares = (bound_extent > 0).then(|| read_f32(&bound));
+    let wide = |values: &[f32]| values.iter().map(|value| f64::from(*value)).collect::<Vec<_>>();
+    for rows in [128usize, 200, 512] {
+        let mut rng = Rng::new(rows as u64 + 98);
+        let source = (0..rows * k).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+        let exact = project_rows_native(&device, act, &weight, &source, staged, None);
+        let tall = project_rows_native(&device, act, &weight, &source, pack_mapping(), None);
+        assert!(
+            exact.iter().zip(&tall).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "tall project_rows {repr:?} rows {rows} differs from the staged tile"
+        );
+        let mut first: Option<Vec<f32>> = None;
+        for pack in packed_launches(&device, repr) {
+            let operand = packed_operand(&device, repr, pack);
+            // Tiles past the default give the same bits, on drawn rows.
+            let judged = pack == PACK_DEFAULT || pack.residue != 1;
+            for (input, x) in packed_inputs(&source, k).into_iter().filter(|(input, _)| judged || *input == "drawn") {
+                let packed = project_rows_native(&device, act, &weight, &x, pack_mapping(), Some(pack));
+                if input == "drawn" && pack.residue == 1 {
+                    // Every tile launch gives the same bits.
+                    let first = first.get_or_insert_with(|| packed.clone());
+                    assert!(
+                        first.iter().zip(&packed).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "packed project_rows {repr:?} rows {rows} {pack:?} differs from the default tile"
                     );
                 }
-                assert!(
-                    relative <= 1.5e-2 && worst <= 0.1,
-                    "packed project_rows {repr:?} rows {rows} {pack:?}: relative RMS error {relative:.2e}, largest {worst:.2e}"
-                );
+                if !judged {
+                    continue;
+                }
+                let reference = packed::reference(operand, k, &x, &[], &weight.values, squares.as_deref());
+                let label = format!("packed project_rows {repr:?} rows {rows} {pack:?} {input}");
+                let worst = packed::assert_within(&label, &reference, &wide(&packed), |_, expected, budget| {
+                    Float::F32.rounded_from_exact(budget, expected)
+                });
+                eprintln!("{label}: largest difference {worst:.2} of its budget");
+                if input == "drawn" {
+                    let (relative, _) = relative_difference(&wide(&exact), &wide(&packed));
+                    eprintln!("{label}: relative RMS difference from the staged form {relative:.2e}");
+                }
             }
         }
     }
@@ -2668,11 +2991,11 @@ fn dense_output_packed(
     out_rows: &[i32],
     pack: Pack,
 ) -> Vec<f32> {
+    let charges = seismic::Charges::tally(device);
     let (h, f) = (down.rows, down.k);
     let (bound, bound_extent) = down.bound(device);
-    let specialization = with_pack(
+    let specialization = with_pack::<dense_output::Entry>(
         dense_output_specialization_on(device, &[("H", h), ("F", f)], pack_mapping()),
-        DENSE_OUTPUT_PACKED_LAUNCH,
         pack,
     )
     .with_static("DB", bound_extent as u64);
@@ -2681,34 +3004,15 @@ fn dense_output_packed(
         specialization,
         &[("A", act.element()), ("DW", down.repr.resident(device))],
     );
-    let kernel = dense_output::native_for_device_with(
-        device,
-        dense_output::Elements {
-            A: act.element(),
-            DW: down.repr.resident(device),
-        },
-        &specialization,
-    )
-    .unwrap();
-    let out = kernel
-        .call(dense_output::Args {
-            residual: &f32_tensor(device, &[rows, h], residual),
-            product: &act_tensor(device, act, &[out_rows.len(), f], product),
-            down_weight: &down.tensor(device),
-            out_rows: &i32_tensor(device, &[out_rows.len()], out_rows),
-            down_scale: &f32_tensor(device, &[0], &[]),
-            down_bound: &bound,
-        })
-        .unwrap()
-        .value;
-    read_f32(&out)
+    dense_output_call(device, act, down, residual, rows, product, out_rows, &specialization, &bound)
 }
 
-/// Metal's PACK form of the down projection: integer activation codes per
-/// (row, 32 columns), two rows packed per operand element against the exact
-/// codes of a format the form admits (a generated test a format). Its
-/// results differ from the staged form's by the activation rounding, the
-/// packed accumulator's rounding and the F16 fold.
+/// Metal's PACK form of the down projection over a format the form admits
+/// (a generated test a format), as for the plain projection
+/// (`metal_tall_and_packed_project_rows_agree_with_the_staged_form`): at
+/// each residue width its projection (less the exact residual) is the
+/// packed reference's within its budget and the F32 sum with the residual,
+/// on drawn and silenced rows, and every tile launch gives the same bits.
 fn metal_packed_dense_output_agrees_with_the_staged_form(format: Format) {
     let Some(device) = devices()
         .into_iter()
@@ -2722,83 +3026,133 @@ fn metal_packed_dense_output_agrees_with_the_staged_form(format: Format) {
     if repr.resident(&device).metal_packing().is_none() {
         return;
     }
-    {
-        let (outputs, k) = (192, 1024);
-        let down = weight(repr, outputs, k, 91, 1.0);
-        for rows in [128usize, 200, 512] {
-            let mut rng = Rng::new(rows as u64 + 92);
-            let residual = (0..rows * outputs)
-                .map(|_| rng.symmetric())
-                .collect::<Vec<_>>();
-            let product = (0..rows * k).map(|_| rng.symmetric()).collect::<Vec<_>>();
-            let out_rows = (0..rows as i32).collect::<Vec<_>>();
-            let exact = dense_output_native_arithmetic(
-                &device, act, &down, &residual, rows, &product, &out_rows, staged, false,
-            );
-            let mut first: Option<Vec<f32>> = None;
-            // The projection alone (the residual rows are exact in both).
-            let projected = |values: &[f32]| {
-                values
-                    .iter()
-                    .zip(&residual)
-                    .map(|(value, residual)| f64::from(value - residual))
-                    .collect::<Vec<_>>()
-            };
-            let mut narrow = 0.0;
-            for pack in pack_tiles() {
-                let packed = dense_output_packed(
-                    &device, act, &down, &residual, rows, &product, &out_rows, pack,
-                );
-                // A sum is its token pair's and weight row's alone: every
-                // tile launch gives the same bits.
-                let first = first.get_or_insert_with(|| packed.clone());
-                assert!(
-                    first
-                        .iter()
-                        .zip(&packed)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "packed dense_output {repr:?} rows {rows} {pack:?} differs from {PACK_DEFAULT:?}"
-                );
-                let (relative, worst) =
-                    relative_difference(&projected(&exact), &projected(&packed));
-                if pack == PACK_DEFAULT {
-                    narrow = relative;
-                    eprintln!(
-                        "packed dense_output {repr:?} rows {rows}: relative RMS error {relative:.2e}, largest {worst:.2e} reference RMS"
+    let (outputs, k) = (192, 1024);
+    let down = weight(repr, outputs, k, 91, 1.0);
+    let (bound, bound_extent) = down.bound(&device);
+    let squares = (bound_extent > 0).then(|| read_f32(&bound));
+    for rows in [128usize, 200, 512] {
+        let mut rng = Rng::new(rows as u64 + 92);
+        let residual = (0..rows * outputs).map(|_| rng.symmetric()).collect::<Vec<_>>();
+        let product = (0..rows * k).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+        let out_rows = (0..rows as i32).collect::<Vec<_>>();
+        // The projection alone (the residual rows are exact in both).
+        let projected = |values: &[f32]| {
+            values.iter().zip(&residual).map(|(value, residual)| f64::from(value - residual)).collect::<Vec<_>>()
+        };
+        let exact = projected(&dense_output_native_arithmetic(
+            &device, act, &down, &residual, rows, &product, &out_rows, staged, false,
+        ));
+        let mut first: Option<Vec<f32>> = None;
+        for pack in packed_launches(&device, repr) {
+            let operand = packed_operand(&device, repr, pack);
+            // Tiles past the default give the same bits, on drawn rows.
+            let judged = pack == PACK_DEFAULT || pack.residue != 1;
+            for (input, x) in packed_inputs(&product, k).into_iter().filter(|(input, _)| judged || *input == "drawn") {
+                let packed = dense_output_packed(&device, act, &down, &residual, rows, &x, &out_rows, pack);
+                if input == "drawn" && pack.residue == 1 {
+                    // A sum is its element's tokens' and weight row's
+                    // alone: every tile launch gives the same bits.
+                    let first = first.get_or_insert_with(|| packed.clone());
+                    assert!(
+                        first.iter().zip(&packed).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "packed dense_output {repr:?} rows {rows} {pack:?} differs from the default tile"
                     );
                 }
-                assert!(
-                    relative <= 1.5e-2 && worst <= 0.1,
-                    "packed dense_output {repr:?} rows {rows} {pack:?}: relative RMS error {relative:.2e}, largest {worst:.2e}"
-                );
-            }
-            // 8-bit values: two residue bits give the top sum one more bit,
-            // the top token half its step. With the pair's two errors alike
-            // the form's falls to sqrt((1/4 + 1) / 2) of it, 0.79.
-            if repr.takes_residue(&device) {
-                let packed = dense_output_packed(
-                    &device, act, &down, &residual, rows, &product, &out_rows, PACK_WIDE,
-                );
-                let (relative, worst) =
-                    relative_difference(&projected(&exact), &projected(&packed));
-                eprintln!(
-                    "packed dense_output {repr:?} rows {rows} RESIDUE 2: relative RMS error {relative:.2e}, largest {worst:.2e} reference RMS"
-                );
-                assert!(
-                    relative <= 0.8 * narrow && worst <= 0.1,
-                    "packed dense_output {repr:?} rows {rows} RESIDUE 2: relative RMS error {relative:.2e} against {narrow:.2e} with one"
-                );
+                if !judged {
+                    continue;
+                }
+                let reference = packed::reference(operand, k, &x, &[], &down.values, squares.as_deref());
+                let label = format!("packed dense_output {repr:?} rows {rows} {pack:?} {input}");
+                let worst = packed::assert_within(&label, &reference, &projected(&packed), |i, expected, budget| {
+                    Float::F32.rounded_from_exact(budget, f64::from(residual[i]) + expected)
+                });
+                eprintln!("{label}: largest difference {worst:.2} of its budget");
+                if input == "drawn" {
+                    let (relative, _) = relative_difference(&exact, &projected(&packed));
+                    eprintln!("{label}: relative RMS difference from the staged form {relative:.2e}");
+                }
             }
         }
     }
 }
 
+/// Metal's PACK form of the plain projection over a format the form admits
+/// (a generated test a format), on rows where some tokens' runs hold a NaN,
+/// +Inf or -Inf, alone among zeros or among values, beside finite partners
+/// and beside each other: each such token's products are all NaN, and every
+/// other token's are bit for bit those of the same rows with each such run
+/// zero, so a non-finite run touches no token it shares elements with.
+fn metal_packed_non_finite_runs_make_only_their_tokens_nan(format: Format) {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let act = Act::Bf16;
+    let repr = Repr::of(format);
+    if repr.resident(&device).metal_packing().is_none() {
+        return;
+    }
+    let (outputs, k, rows) = (192, 1024, 128);
+    let weight = weight(repr, outputs, k, 93, 1.0);
+    let run = packed_operand(&device, repr, PACK_DEFAULT).run();
+    let mut rng = Rng::new(94);
+    let drawn = (0..rows * k).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+    // (token, column, value, alone): tokens 2 e and 2 e + 1 share element e;
+    // 20 and 21 share their run's elements.
+    let cases = [
+        (5, 3, f32::NAN, false),
+        (6, 40, f32::INFINITY, true),
+        (9, 1000, f32::NEG_INFINITY, false),
+        (12, 517, f32::NAN, true),
+        (20, 64, f32::INFINITY, false),
+        (21, 70, f32::NAN, false),
+        (127, 1023, f32::NAN, false),
+    ];
+    let (mut x, mut zeroed) = (drawn.clone(), drawn);
+    for &(token, column, value, alone) in &cases {
+        let first = token * k + column / run * run;
+        zeroed[first..first + run].fill(0.0);
+        if alone {
+            x[first..first + run].fill(0.0);
+        }
+        x[token * k + column] = value;
+    }
+    let packed = project_rows_native(&device, act, &weight, &x, pack_mapping(), Some(PACK_DEFAULT));
+    let reference = project_rows_native(&device, act, &weight, &zeroed, pack_mapping(), Some(PACK_DEFAULT));
+    for token in 0..rows {
+        let (got, want) = (&packed[token * outputs..][..outputs], &reference[token * outputs..][..outputs]);
+        if cases.iter().any(|case| case.0 == token) {
+            assert!(got.iter().all(|value| value.is_nan()), "{repr:?}: token {token}'s products are not all NaN");
+        } else {
+            assert!(
+                got.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{repr:?}: token {token} differs from its rows with the non-finite runs zero"
+            );
+        }
+    }
+}
+
+/// The packed operand one PACK tile launch `pack` shares between weights of
+/// `reprs` (one layout): coded for the largest centre among them.
+fn shared_operand(device: &Device, reprs: &[Repr], pack: Pack) -> packed::Packed {
+    let operands = reprs.iter().map(|&repr| packed_operand(device, repr, pack)).collect::<Vec<_>>();
+    assert!(
+        operands.iter().all(|o| (o.folds, o.residue) == (operands[0].folds, operands[0].residue)),
+        "one operand serves weights of one layout: {reprs:?}"
+    );
+    packed::Packed { centre: operands.iter().map(|o| o.centre).max().unwrap(), ..operands[0] }
+}
+
 /// Metal's PACK form of the paired gate/up projection, as for the down
-/// projection: the GLU outputs differ from the staged form's by the packed
-/// form's error with gate and up weights one packed operand serves (Q4_K,
-/// Q5_K and q4g32s together, both Q6_K, or Q8_0 and iq4xs together), and are
-/// the staged tile's bit for bit on a device without the packed path; other
-/// pairs have no PACK configuration.
+/// projection, with gate and up weights one packed operand serves (Q4_K,
+/// Q5_K and q4g32s together, both Q6_K, or Q8_0 and iq4xs together; the
+/// 2-bit, ternary and +-1 weights q2k, q2g64, q2g256, q1g128 and iq1s): at
+/// each residue width, its gate and up sums are the packed reference's over
+/// the host's normed rows, and the GLU output the activation's of them
+/// within their budgets, on drawn rows and rows silenced for an exact
+/// accumulator; every tile launch gives the same bits. Other pairs have no PACK configuration.
 #[test]
 fn metal_packed_dense_expand_agrees_with_the_staged_form() {
     let Some(device) = devices()
@@ -2807,8 +3161,10 @@ fn metal_packed_dense_expand_agrees_with_the_staged_form() {
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let act = Act::Bf16;
     let staged = gemm_mapping(64, 64, 1);
+    let library = Library::of(BackendName::Metal);
     for (gate_repr, up_repr, served) in [
         (Repr::Q4k, Repr::Q4k, true),
         (Repr::Q5k, Repr::Q4k, true),
@@ -2816,17 +3172,14 @@ fn metal_packed_dense_expand_agrees_with_the_staged_form() {
         (Repr::gguf(Encoding::Q4_0), Repr::gguf(Encoding::Q4_0), true),
         (Repr::gguf(Encoding::Q4_0), Repr::Q4k, true),
         (Repr::Q8, Repr::Q8, true),
-        (
-            Repr::gguf(Encoding::Iq4Xs),
-            Repr::gguf(Encoding::Iq4Xs),
-            true,
-        ),
+        (Repr::gguf(Encoding::Iq4Xs), Repr::gguf(Encoding::Iq4Xs), true),
         (Repr::gguf(Encoding::Iq4Xs), Repr::Q8, true),
-        (
-            Repr::gguf(Encoding::Iq4Nl),
-            Repr::gguf(Encoding::Iq4Nl),
-            true,
-        ),
+        (Repr::gguf(Encoding::Iq4Nl), Repr::gguf(Encoding::Iq4Nl), true),
+        (Repr::gguf(Encoding::Q2K), Repr::gguf(Encoding::Q2K), true),
+        (Repr::gguf(Encoding::Q2_0), Repr::gguf(Encoding::Q2_0), true),
+        (Repr::gguf(Encoding::Tq2_0), Repr::gguf(Encoding::Tq2_0), true),
+        (Repr::gguf(Encoding::Q1_0), Repr::gguf(Encoding::Q1_0), true),
+        (Repr::gguf(Encoding::Iq1S), Repr::gguf(Encoding::Iq1S), true),
         (Repr::Q4k, Repr::Q6k, false),
         (Repr::Q8, Repr::Q4k, false),
     ] {
@@ -2834,115 +3187,124 @@ fn metal_packed_dense_expand_agrees_with_the_staged_form() {
         let gate = weight(gate_repr, f, h, 93, 1.0);
         let up = weight(up_repr, f, h, 94, 1.0);
         let norm = norm_values(h, 95);
+        let (gate_bound, gate_bound_extent) = gate.bound(&device);
+        let (up_bound, up_bound_extent) = up.bound(&device);
+        let bound = (gate_bound_extent > 0 && up_bound_extent > 0)
+            .then(|| packed::served_bound(&[&read_f32(&gate_bound), &read_f32(&up_bound)]));
+        let run = |pack: Pack, residual: &[f32], rows: usize| {
+            let specialization = with_pack::<dense_expand::Entry>(
+                dense_expand_specialization_on(&device, &[("H", h), ("F", f)], pack_mapping()),
+                pack,
+            )
+            .with_static("GB", gate_bound_extent as u64)
+            .with_static("UB", up_bound_extent as u64);
+            let specialization = with_matrix::<dense_expand::Entry>(
+                &device,
+                specialization,
+                &[
+                    ("NW", Element::bf16()),
+                    ("GW", gate.repr.resident(&device)),
+                    ("UW", up.repr.resident(&device)),
+                    ("A", act.element()),
+                ],
+            );
+            let kernel = declared::prepared(
+                &device,
+                &dense_expand::native_entry_with(dense_expand::Elements {
+                    NW: Element::bf16(),
+                    GW: gate.repr.resident(&device),
+                    UW: up.repr.resident(&device),
+                    A: act.element(),
+                }),
+                &specialization,
+            )
+            .ok()?;
+            let out_rows = (0..rows as i32).collect::<Vec<_>>();
+            Some(read_act(
+                act,
+                &kernel
+                    .call(&charges, dense_expand::Args {
+                        residual: &f32_tensor(&device, &[rows, h], residual),
+                        norm: &bf16_norm(&device, &norm),
+                        gate_weight: &gate.tensor(&device),
+                        up_weight: &up.tensor(&device),
+                        out_rows: &i32_tensor(&device, &[rows], &out_rows),
+                        eps: 1e-6,
+                        activation: 0,
+                        glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                        gate_scale: &f32_tensor(&device, &[0], &[]),
+                        up_scale: &f32_tensor(&device, &[0], &[]),
+                        gate_bound: &gate_bound,
+                        up_bound: &up_bound,
+                    })
+                    .unwrap()
+                    .value,
+            ))
+        };
+        if !served {
+            assert!(run(PACK_DEFAULT, &[], 0).is_none(), "{gate_repr:?} {up_repr:?} have no PACK configuration");
+            continue;
+        }
+        let launches = packed_launches(&device, gate_repr)
+            .into_iter()
+            .filter(|pack| pack.residue == 1 || up.repr.takes_residue(&device))
+            .collect::<Vec<_>>();
         for rows in [128usize, 200, 512] {
             let mut rng = Rng::new(rows as u64 + 96);
             let residual = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
             let out_rows = (0..rows as i32).collect::<Vec<_>>();
             let exact = dense_expand_native_arithmetic(
-                &device, act, &gate, &up, &residual, rows, &norm, &out_rows, 1e-6, None, staged,
-                false,
+                &device, act, &gate, &up, &residual, rows, &norm, &out_rows, 1e-6, None, staged, false,
             );
+            let wide = |values: &[f32]| values.iter().map(|value| f64::from(*value)).collect::<Vec<_>>();
             let mut first: Option<Vec<f32>> = None;
-            let (gate_bound, gate_bound_extent) = gate.bound(&device);
-            let (up_bound, up_bound_extent) = up.bound(&device);
-            // 8-bit values also take two residue bits.
-            let bytes = served
-                && gate_bound_extent > 0
-                && up_bound_extent > 0
-                && gate.repr.takes_residue(&device)
-                && up.repr.takes_residue(&device);
-            let mut narrow = 0.0;
-            for pack in pack_tiles().into_iter().chain(bytes.then_some(PACK_WIDE)) {
-                let specialization = with_pack(
-                    dense_expand_specialization_on(&device, &[("H", h), ("F", f)], pack_mapping()),
-                    DENSE_EXPAND_PACKED_LAUNCH,
-                    pack,
-                )
-                .with_static("GB", gate_bound_extent as u64)
-                .with_static("UB", up_bound_extent as u64);
-                let specialization = with_matrix::<dense_expand::Entry>(
-                    &device,
-                    specialization,
-                    &[
-                        ("NW", Element::bf16()),
-                        ("GW", gate.repr.resident(&device)),
-                        ("UW", up.repr.resident(&device)),
-                        ("A", act.element()),
-                    ],
-                );
-                let kernel = dense_expand::native_for_device_with(
-                    &device,
-                    dense_expand::Elements {
-                        NW: Element::bf16(),
-                        GW: gate.repr.resident(&device),
-                        UW: up.repr.resident(&device),
-                        A: act.element(),
-                    },
-                    &specialization,
-                );
-                if !served {
-                    assert!(kernel.is_err(), "{gate_repr:?} {up_repr:?} have no PACK configuration");
-                    continue;
-                }
-                let kernel = kernel.unwrap();
-                let packed = read_act(
-                    act,
-                    &kernel
-                        .call(dense_expand::Args {
-                            residual: &f32_tensor(&device, &[rows, h], &residual),
-                            norm: &bf16_norm(&device, &norm),
-                            gate_weight: &gate.tensor(&device),
-                            up_weight: &up.tensor(&device),
-                            out_rows: &i32_tensor(&device, &[rows], &out_rows),
-                            eps: 1e-6,
-                            activation: 0,
-                            glu_limit: &i32_tensor(&device, &[0, 0], &[]),
-                            gate_scale: &f32_tensor(&device, &[0], &[]),
-                            up_scale: &f32_tensor(&device, &[0], &[]),
-                            gate_bound: &gate_bound,
-                            up_bound: &up_bound,
-                        })
-                        .unwrap()
-                        .value,
-                );
-                let wide = |values: &[f32]| {
-                    values
-                        .iter()
-                        .map(|value| f64::from(*value))
-                        .collect::<Vec<_>>()
-                };
-                let (relative, _) = relative_difference(&wide(&exact), &wide(&packed));
-                if pack.residue == 2 {
-                    // Two residue bits halve the top token's step (the
-                    // form's error to 0.79 of it with the pair's alike).
-                    eprintln!(
-                        "packed dense_expand {gate_repr:?} {up_repr:?} rows {rows} RESIDUE 2: relative RMS error {relative:.2e}"
-                    );
+            for pack in launches.iter().copied() {
+                let judged = pack == PACK_DEFAULT || pack.residue != 1;
+                if pack.residue == 1 {
+                    // Every tile launch gives the same bits.
+                    let packed = run(pack, &residual, rows).unwrap();
+                    if pack == PACK_DEFAULT {
+                        let (relative, _) = relative_difference(&wide(&exact), &wide(&packed));
+                        eprintln!(
+                            "packed dense_expand {gate_repr:?} {up_repr:?} rows {rows}: relative RMS difference from the staged form {relative:.2e}"
+                        );
+                    }
+                    let first = first.get_or_insert_with(|| packed.clone());
                     assert!(
-                        relative <= 0.8 * narrow,
-                        "packed dense_expand {gate_repr:?} {up_repr:?} rows {rows} RESIDUE 2: relative RMS error {relative:.2e} against {narrow:.2e} with one"
+                        first.iter().zip(&packed).all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "packed dense_expand {gate_repr:?} {up_repr:?} rows {rows} {pack:?} differs from the default tile"
                     );
+                }
+                if !judged {
                     continue;
                 }
-                // Every tile launch gives the same bits.
-                let first = first.get_or_insert_with(|| packed.clone());
-                assert!(
-                    first
-                        .iter()
-                        .zip(&packed)
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "packed dense_expand {gate_repr:?} {up_repr:?} rows {rows} {pack:?} differs from {PACK_DEFAULT:?}"
-                );
-                if pack == PACK_DEFAULT {
-                    narrow = relative;
-                    eprintln!(
-                        "packed dense_expand {gate_repr:?} {up_repr:?} rows {rows}: relative RMS error {relative:.2e}"
-                    );
+                let operand = shared_operand(&device, &[gate_repr, up_repr], pack);
+                for (input, residual) in packed_inputs(&residual, h) {
+                    let packed = run(pack, &residual, rows).unwrap();
+                    let (normed, slack): (Vec<_>, Vec<_>) = (0..rows)
+                        .map(|r| rms_row(BackendName::Metal, act, &residual[r * h..(r + 1) * h], &norm, 1e-6))
+                        .unzip();
+                    let (normed, slack) = (normed.concat(), slack.concat());
+                    let sums = [&gate, &up]
+                        .map(|weight| packed::reference(operand, h, &normed, &slack, &weight.values, bound.as_deref()));
+                    let [g, u] = &sums;
+                    let glu = packed::Reference {
+                        expected: g.expected.iter().zip(&u.expected).map(|(&g, &u)| silu_f64(g) * u).collect(),
+                        budget: (0..g.expected.len())
+                            .map(|i| {
+                                silu_product_from_exact(
+                                    act.float(),
+                                    &library,
+                                    (g.expected[i], g.budget[i]),
+                                    (u.expected[i], u.budget[i]),
+                                )
+                            })
+                            .collect(),
+                    };
+                    let label = format!("packed dense_expand {gate_repr:?} {up_repr:?} rows {rows} {pack:?} {input}");
+                    let worst = packed::assert_within(&label, &glu, &wide(&packed), |_, _, budget| budget);
+                    eprintln!("{label}: largest difference {worst:.2} of its budget");
                 }
-                assert!(
-                    relative <= 3e-2,
-                    "packed dense_expand {gate_repr:?} {up_repr:?} rows {rows} {pack:?}: relative RMS error {relative:.2e}"
-                );
             }
         }
     }
@@ -2966,8 +3328,11 @@ fn recurrent_project_elements(
 /// Metal's PACK form of the recurrent projection (qkv | z | alpha | beta), the
 /// attention projection (query | key | value, with and without the zeroed
 /// query) and the output projection past 64 rows. A segment whose weights the
-/// packed operand serves on the device differs from the staged tiles by the
-/// form's error; every other segment, and every segment on a device without
+/// packed operand serves on the device is the packed reference's over that
+/// operand (`shared_operand`; the normed rows' rounding flips and the
+/// activation rounding, or the F32 residual sum, beside), at each tile
+/// launch and residue width, on drawn rows and rows silenced for an exact
+/// accumulator; every other segment, and every segment on a device without
 /// the form, is the staged tiles' bit for bit.
 #[test]
 fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles() {
@@ -2977,6 +3342,7 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let act = Act::Bf16;
     let staged = gemm_mapping(64, 64, 1);
     let d = 512;
@@ -3016,27 +3382,23 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
         Pack {
             tokens: 2,
             weights_ahead: 1,
-            residue: 1,
+            ..PACK_DEFAULT
         },
     ];
     let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
-    let check = |label: String, pack: Pack, reference: &[f32], actual: &[f32]| {
-        let wide = |values: &[f32]| {
-            values
-                .iter()
-                .map(|value| f64::from(*value))
-                .collect::<Vec<_>>()
-        };
-        let (relative, worst) = relative_difference(&wide(reference), &wide(actual));
-        if pack == PACK_DEFAULT {
-            eprintln!(
-                "packed {label}: relative RMS error {relative:.2e}, largest {worst:.2e} reference RMS"
-            );
-        }
-        assert!(
-            relative <= 2e-2 && worst <= 0.2,
-            "packed {label} {pack:?}: relative RMS error {relative:.2e}, largest {worst:.2e}"
-        );
+    let wide = |values: &[f32]| values.iter().map(|value| f64::from(*value)).collect::<Vec<_>>();
+    // The packed reference of `weight` under `operand` over `x` (`slack` its
+    // flips), `actual` within it as `within` makes it.
+    let judge = |label: String,
+                 operand: packed::Packed,
+                 (x, slack): (&[f32], &[f64]),
+                 weight: &Weight,
+                 bound: Option<&[f32]>,
+                 actual: &[f64],
+                 within: &dyn Fn(usize, f64, f64) -> f64| {
+        let reference = packed::reference(operand, weight.k, x, slack, &weight.values, bound);
+        let worst = packed::assert_within(&label, &reference, actual, within);
+        eprintln!("packed {label}: largest difference {worst:.2} of its budget");
     };
     for rows in [128usize, 200, 512] {
         let mut rng = Rng::new(rows as u64 + 186);
@@ -3047,231 +3409,375 @@ fn metal_packed_recurrent_and_attention_projections_agree_with_the_staged_tiles(
         let gated = (0..rows * heads * width)
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
-        let project = |pack: Option<Pack>, project_mode| {
-            let specialization = attention_project_specialization_on(
-                &device,
-                &attention_project_statics(d, kv, g, w),
-                if pack.is_some() {
-                    pack_mapping()
-                } else {
-                    staged
-                },
-            );
-            let out = attention_project::native_for_device_with(
-                &device,
-                attention_project::Elements {
-                    NW: Element::bf16(),
-                    QW: project_reprs[0].resident(&device),
-                    GW: Element::bf16(),
-                    KW: project_reprs[1].resident(&device),
-                    VW: project_reprs[2].resident(&device),
-                    A: act.element(),
-                    Y: act.element(),
-                },
-                &match pack {
-                    Some(pack) => with_pack(specialization, ATTENTION_PROJECT_PACKED_LAUNCH, pack),
-                    None => specialization,
-                },
-            )
-            .unwrap()
-            .call(attention_project::Args {
-                hidden: &f32_tensor(&device, &[rows, d], &hidden),
-                input_norm: &bf16_norm(&device, &norm),
-                query_weight: &project_weights[0].tensor(&device),
-                gate_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
-                key_weight: &project_weights[1].tensor(&device),
-                value_weight: &project_weights[2].tensor(&device),
-                epsilon: 1e-6,
-                project_mode,
-                query_scale: &no_scale(&device),
-                gate_scale: &no_scale(&device),
-                key_scale: &no_scale(&device),
-                value_scale: &no_scale(&device),
-                query_bound: &absent_bound(&device),
-                gate_bound: &absent_bound(&device),
-                key_bound: &absent_bound(&device),
-                value_bound: &absent_bound(&device),
-            })
-            .unwrap();
-            [
-                read_act(act, &out.r0),
-                read_act(act, &out.r2),
-                read_act(act, &out.r3),
-            ]
-        };
-        let output = |pack: Option<Pack>, weight: &Weight| {
-            let (bound, bound_extent) = weight.bound(&device);
-            let specialization = attention_output_specialization_on(
-                &device,
-                &[("D", outputs), ("Q", heads), ("W", width)],
-                if pack.is_some() {
-                    pack_mapping()
-                } else {
-                    staged
-                },
-            )
-            .with_static("OB", bound_extent as u64);
-            let specialization = with_matrix::<attention_output::Entry>(
-                &device,
-                specialization,
-                &[("OW", weight.repr.resident(&device)), ("A", act.element())],
-            );
-            let out = attention_output::native_for_device_with(
-                &device,
-                attention_output::Elements {
-                    OW: weight.repr.resident(&device),
-                    A: act.element(),
-                },
-                &match pack {
-                    Some(pack) => with_pack(specialization, ATTENTION_OUTPUT_PACKED_LAUNCH, pack),
-                    None => specialization,
-                },
-            )
-            .unwrap()
-            .call(attention_output::Args {
-                hidden: &f32_tensor(&device, &[rows, outputs], &narrow),
-                inject: &no_inject(&device, rows as u64),
-                gated: &act_tensor(&device, act, &[rows, heads, width], &gated),
-                output_weight: &weight.tensor(&device),
-                output_scale: &no_scale(&device),
-                output_bound: &bound,
-            })
-            .unwrap()
-            .value;
-            // The projection alone (the residual rows are exact in every form).
-            read_f32(&out)
-                .iter()
-                .zip(&narrow)
-                .map(|(value, residual)| value - residual)
-                .collect::<Vec<_>>()
-        };
-        let recurrent = |pack: Option<Pack>| {
-            let specialization = segmented_projection_specialization_on(
-                &device,
-                &[("H", d), ("NK", nk), ("NV", nv), ("W", head_width)],
-                if pack.is_some() {
-                    pack_mapping()
-                } else {
-                    staged
-                },
-                RECURRENT_PROJECT_PACKED_LAUNCH,
-            );
-            let out = gated_delta_project::native_for_device_with(
-                &device,
-                recurrent_project_elements(&device, recurrent_reprs, act),
-                &match pack {
-                    Some(pack) => with_pack(specialization, RECURRENT_PROJECT_PACKED_LAUNCH, pack),
-                    None => specialization,
-                },
-            )
-            .unwrap()
-            .call(gated_delta_project::Args {
-                hidden: &f32_tensor(&device, &[rows, d], &hidden),
-                input_norm: &bf16_norm(&device, &norm),
-                qkv_weight: &recurrent_weights[0].tensor(&device),
-                gate_weight: &recurrent_weights[1].tensor(&device),
-                alpha_weight: &recurrent_weights[2].tensor(&device),
-                beta_weight: &recurrent_weights[3].tensor(&device),
-                epsilon: 1e-6,
-                qkv_bound: &absent_bound(&device),
-                gate_bound: &absent_bound(&device),
-            })
-            .unwrap()
-            .value;
-            // The row-major projection as its segments' columns.
-            let values = read_act(act, &out);
-            let mut first = 0;
-            recurrent_rows.map(|columns| {
-                let segment = values
-                    .chunks(recurrent_columns)
-                    .flat_map(|row| row[first..first + columns].iter().copied())
-                    .collect::<Vec<_>>();
-                first += columns;
-                segment
-            })
-        };
-        let project_staged = [project(None, 0), project(None, 1)];
-        let output_staged = out_weights.each_ref().map(|weight| output(None, weight));
-        let recurrent_staged = recurrent(None);
-        for pack in tiles {
-            let actual = recurrent(Some(pack));
-            for (segment, name) in ["qkv", "z"].into_iter().enumerate() {
-                check(
-                    format!("gated_delta_project {name} rows {rows}"),
-                    pack,
-                    &recurrent_staged[segment],
-                    &actual[segment],
+        // Drawn rows, then rows silenced for an exact accumulator.
+        let silenced_hidden = packed_inputs(&hidden, d);
+        let silenced_gated = packed_inputs(&gated, heads * width);
+        for ((input, hidden), (_, gated)) in silenced_hidden.into_iter().zip(silenced_gated) {
+            let (normed, flips): (Vec<_>, Vec<_>) = (0..rows)
+                .map(|r| rms_row(BackendName::Metal, act, &hidden[r * d..(r + 1) * d], &norm, 1e-6))
+                .unzip();
+            let (normed, flips) = (normed.concat(), flips.concat());
+            let activation = |_: usize, expected: f64, budget: f64| act.float().rounded_from_exact(budget, expected);
+            let summed = |i: usize, expected: f64, budget: f64| {
+                Float::F32.rounded_from_exact(budget, f64::from(narrow[i]) + expected)
+            };
+            let project = |pack: Option<Pack>, project_mode| {
+                let specialization = attention_project_specialization_on(
+                    &device,
+                    &attention_project_statics(d, kv, g, w),
+                    if pack.is_some() {
+                        pack_mapping()
+                    } else {
+                        staged
+                    },
                 );
-            }
-            for segment in 2..4 {
-                assert!(
-                    same(&actual[segment], &recurrent_staged[segment]),
-                    "gated_delta_project segment {segment} rows {rows} {pack:?}"
+                let out = declared::prepared(
+                    &device,
+                    &attention_project::native_entry_with(attention_project::Elements {
+                        NW: Element::bf16(),
+                        QW: project_reprs[0].resident(&device),
+                        GW: Element::bf16(),
+                        KW: project_reprs[1].resident(&device),
+                        VW: project_reprs[2].resident(&device),
+                        IQW: Element::bf16(),
+                        IKW: Element::bf16(),
+                        A: act.element(),
+                        Y: act.element(),
+                        IY: act.element(),
+                    }),
+                    &match pack {
+                        Some(pack) => with_pack::<attention_project::Entry>(specialization, pack),
+                        None => specialization,
+                    },
+                )
+                .unwrap()
+                .call(&charges, attention_project::Args {
+                    hidden: &f32_tensor(&device, &[rows, d], &hidden),
+                    input_norm: &bf16_norm(&device, &norm),
+                    query_weight: &project_weights[0].tensor(&device),
+                    gate_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                    key_weight: &project_weights[1].tensor(&device),
+                    value_weight: &project_weights[2].tensor(&device),
+                    indexer_query_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                    indexer_key_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                    epsilon: 1e-6,
+                    project_mode,
+                    query_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
+                    key_scale: &no_scale(&device),
+                    value_scale: &no_scale(&device),
+                    query_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                    key_bound: &absent_bound(&device),
+                    value_bound: &absent_bound(&device),
+                })
+                .unwrap();
+                [
+                    read_act(act, &out.r0),
+                    read_act(act, &out.r2),
+                    read_act(act, &out.r3),
+                ]
+            };
+            let output = |pack: Option<Pack>, weight: &Weight| {
+                let (bound, bound_extent) = weight.bound(&device);
+                let specialization = attention_output_specialization_on(
+                    &device,
+                    &[("D", outputs), ("Q", heads), ("W", width)],
+                    if pack.is_some() {
+                        pack_mapping()
+                    } else {
+                        staged
+                    },
+                )
+                .with_static("OB", bound_extent as u64);
+                let specialization = with_matrix::<attention_output::Entry>(
+                    &device,
+                    specialization,
+                    &[("OW", weight.repr.resident(&device)), ("A", act.element())],
                 );
-            }
-            for (mode, expected) in project_staged.iter().enumerate() {
-                let actual = project(Some(pack), mode as i32);
-                for (segment, name) in ["query", "key"].into_iter().enumerate() {
-                    if segment == 0 && mode == 1 {
-                        assert!(
-                            same(&actual[0], &expected[0]),
-                            "attention_project zeroed query rows {rows} {pack:?}"
-                        );
-                        continue;
-                    }
-                    check(
-                        format!("attention_project {name} mode {mode} rows {rows}"),
-                        pack,
-                        &expected[segment],
-                        &actual[segment],
+                let out = declared::prepared(
+                    &device,
+                    &attention_output::native_entry_with(attention_output::Elements {
+                        OW: weight.repr.resident(&device),
+                        A: act.element(),
+                    }),
+                    &match pack {
+                        Some(pack) => with_pack::<attention_output::Entry>(specialization, pack),
+                        None => specialization,
+                    },
+                )
+                .unwrap()
+                .call(&charges, attention_output::Args {
+                    hidden: &f32_tensor(&device, &[rows, outputs], &narrow),
+                    inject: &no_inject(&device, rows as u64),
+                    gated: &act_tensor(&device, act, &[rows, heads, width], &gated),
+                    output_weight: &weight.tensor(&device),
+                    unrounded: 0,
+                    output_scale: &no_scale(&device),
+                    output_bound: &bound,
+                })
+                .unwrap()
+                .value;
+                // The projection alone (the residual rows are exact in every
+                // form), each output's F32 sum less its residual.
+                read_f32(&out)
+                    .iter()
+                    .zip(&narrow)
+                    .map(|(value, residual)| f64::from(*value) - f64::from(*residual))
+                    .collect::<Vec<_>>()
+            };
+            let recurrent = |pack: Option<Pack>| {
+                let specialization = segmented_projection_specialization_on::<gated_delta_project::Entry>(
+                    &device,
+                    &[("H", d), ("NK", nk), ("NV", nv), ("W", head_width)],
+                    if pack.is_some() {
+                        pack_mapping()
+                    } else {
+                        staged
+                    },
+                    RECURRENT_PROJECT_BOUNDS,
+                );
+                let out = declared::prepared(
+                    &device,
+                    &gated_delta_project::native_entry_with(recurrent_project_elements(&device, recurrent_reprs, act)),
+                    &match pack {
+                        Some(pack) => with_pack::<gated_delta_project::Entry>(specialization, pack),
+                        None => specialization,
+                    },
+                )
+                .unwrap()
+                .call(&charges, gated_delta_project::Args {
+                    hidden: &f32_tensor(&device, &[rows, d], &hidden),
+                    input_norm: &bf16_norm(&device, &norm),
+                    qkv_weight: &recurrent_weights[0].tensor(&device),
+                    gate_weight: &recurrent_weights[1].tensor(&device),
+                    alpha_weight: &recurrent_weights[2].tensor(&device),
+                    beta_weight: &recurrent_weights[3].tensor(&device),
+                    epsilon: 1e-6,
+                    qkv_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value;
+                // The row-major projection as its segments' columns.
+                let values = read_act(act, &out);
+                let mut first = 0;
+                recurrent_rows.map(|columns| {
+                    let segment = values
+                        .chunks(recurrent_columns)
+                        .flat_map(|row| row[first..first + columns].iter().copied())
+                        .collect::<Vec<_>>();
+                    first += columns;
+                    segment
+                })
+            };
+            let project_staged = [project(None, 0), project(None, 1)];
+            let recurrent_staged = recurrent(None);
+            for pack in tiles {
+                let actual = recurrent(Some(pack));
+                let operand = shared_operand(&device, &recurrent_reprs[..2], pack);
+                for (segment, name) in ["qkv", "z"].into_iter().enumerate() {
+                    judge(
+                        format!("gated_delta_project {name} rows {rows} {pack:?} {input}"),
+                        operand,
+                        (normed.as_slice(), flips.as_slice()),
+                        &recurrent_weights[segment],
+                        None,
+                        &wide(&actual[segment]),
+                        &activation,
                     );
                 }
-                // The operand is laid out for the query's Q4_K runs, which
-                // do not serve the Q6_K value weights.
-                assert!(
-                    same(&actual[2], &expected[2]),
-                    "attention_project value mode {mode} rows {rows} {pack:?}"
-                );
+                for segment in 2..4 {
+                    assert!(
+                        same(&actual[segment], &recurrent_staged[segment]),
+                        "gated_delta_project segment {segment} rows {rows} {pack:?}"
+                    );
+                }
+                let operand = shared_operand(&device, &project_reprs[..2], pack);
+                for (mode, expected) in project_staged.iter().enumerate() {
+                    let actual = project(Some(pack), mode as i32);
+                    for (segment, name) in ["query", "key"].into_iter().enumerate() {
+                        if segment == 0 && mode == 1 {
+                            assert!(
+                                same(&actual[0], &expected[0]),
+                                "attention_project zeroed query rows {rows} {pack:?}"
+                            );
+                            continue;
+                        }
+                        judge(
+                            format!("attention_project {name} mode {mode} rows {rows} {pack:?} {input}"),
+                            operand,
+                            (normed.as_slice(), flips.as_slice()),
+                            &project_weights[segment],
+                            None,
+                            &wide(&actual[segment]),
+                            &activation,
+                        );
+                    }
+                    // Multi-class segmented packing emits a dedicated operand
+                    // for the Q6_K value weights too, so value runs packed.
+                    judge(
+                        format!("attention_project value mode {mode} rows {rows} {pack:?} {input}"),
+                        packed_operand(&device, project_reprs[2], pack),
+                        (normed.as_slice(), flips.as_slice()),
+                        &project_weights[2],
+                        None,
+                        &wide(&actual[2]),
+                        &activation,
+                    );
+                }
             }
-            for (weight, expected) in out_weights.iter().zip(&output_staged) {
-                check(
-                    format!("attention_output {:?} rows {rows}", weight.repr),
-                    pack,
-                    expected,
-                    &output(Some(pack), weight),
-                );
+            // Each output weight at each tile launch, and with residue bits at
+            // the wide residue too.
+            for weight in &out_weights {
+                let (bound, bound_extent) = weight.bound(&device);
+                let squares = (bound_extent > 0).then(|| read_f32(&bound));
+                let wide_residue = weight.repr.takes_residue(&device).then_some(PACK_WIDE);
+                for pack in tiles.into_iter().chain(wide_residue) {
+                    judge(
+                        format!("attention_output {:?} rows {rows} {pack:?} {input}", weight.repr),
+                        packed_operand(&device, weight.repr, pack),
+                        (gated.as_slice(), &[][..]),
+                        weight,
+                        squares.as_deref(),
+                        &output(Some(pack), weight),
+                        &summed,
+                    );
+                }
             }
         }
-        // 8-bit values: two residue bits halve the top token's step, so the
-        // form's error falls.
-        let projection = |values: &[f32]| values.iter().map(|value| f64::from(*value)).collect::<Vec<_>>();
-        for (weight, expected) in out_weights.iter().zip(&output_staged) {
-            if !weight.repr.takes_residue(&device) {
-                continue;
+    }
+}
+
+/// Metal's PACK form of a segmented projection over 2-bit, ternary and +-1
+/// weights (q2k, q2g64, q2g256, q1g128 and iq1s): the attention projection's
+/// query, key and value of one such format, without its gate (an absent
+/// segment, which the form leaves to the staged tiles). Each segment, one
+/// operand serving all three, is the packed reference's over the host's
+/// normed rows (their rounding flips in its budget) and the activation
+/// rounding, on drawn rows and rows silenced for an exact accumulator, and
+/// every tile launch gives the same bits.
+#[test]
+fn metal_packed_attention_project_agrees_with_the_staged_tiles_over_low_bit_weights() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let act = Act::Bf16;
+    let staged = gemm_mapping(64, 64, 1);
+    let d = 512;
+    let norm = norm_values(d, 87);
+    let (kv, g, w) = (1, 1, 64);
+    let segment_rows = [kv * g * 2 * w, kv * w, kv * w];
+    for encoding in [Encoding::Q2K, Encoding::Q2_0, Encoding::Tq2_0, Encoding::Q1_0, Encoding::Iq1S] {
+        let repr = Repr::gguf(encoding);
+        if repr.resident(&device).metal_packing().is_none() {
+            continue;
+        }
+        let weights = segment_rows
+            .iter()
+            .enumerate()
+            .map(|(i, &rows)| weight(repr, rows, d, 201 + i as u64, 1.0))
+            .collect::<Vec<_>>();
+            for rows in [128usize, 200, 512] {
+            let mut rng = Rng::new(rows as u64 + 202);
+            let hidden = (0..rows * d).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let project = |pack: Option<Pack>, hidden: &[f32]| {
+                let specialization = attention_project_specialization_on(
+                    &device,
+                    &attention_project_statics(d, kv, g, w),
+                    if pack.is_some() { pack_mapping() } else { staged },
+                );
+                let out = declared::prepared(
+                    &device,
+                    &attention_project::native_entry_with(attention_project::Elements {
+                        NW: Element::bf16(),
+                        QW: repr.resident(&device),
+                        GW: Element::bf16(),
+                        KW: repr.resident(&device),
+                        VW: repr.resident(&device),
+                        IQW: Element::bf16(),
+                        IKW: Element::bf16(),
+                        A: act.element(),
+                        Y: act.element(),
+                        IY: act.element(),
+                    }),
+                    &match pack {
+                        Some(pack) => with_pack::<attention_project::Entry>(specialization, pack),
+                        None => specialization,
+                    },
+                )
+                .unwrap()
+                .call(&charges, attention_project::Args {
+                    hidden: &f32_tensor(&device, &[rows, d], hidden),
+                    input_norm: &bf16_norm(&device, &norm),
+                    query_weight: &weights[0].tensor(&device),
+                    gate_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                    key_weight: &weights[1].tensor(&device),
+                    value_weight: &weights[2].tensor(&device),
+                    indexer_query_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                    indexer_key_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
+                    epsilon: 1e-6,
+                    project_mode: 0,
+                    query_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
+                    key_scale: &no_scale(&device),
+                    value_scale: &no_scale(&device),
+                    query_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                    key_bound: &absent_bound(&device),
+                    value_bound: &absent_bound(&device),
+                })
+                .unwrap();
+                [read_act(act, &out.r0), read_act(act, &out.r2), read_act(act, &out.r3)]
+            };
+            let wide = |values: &[f32]| values.iter().map(|value| f64::from(*value)).collect::<Vec<_>>();
+            let expected = project(None, &hidden);
+            let tiles = [
+                PACK_DEFAULT,
+                Pack { tokens: 2, weights_ahead: 1, ..PACK_DEFAULT },
+            ];
+            let actual = project(Some(tiles[0]), &hidden);
+            let other = project(Some(tiles[1]), &hidden);
+            for (segment, name) in ["query", "key", "value"].into_iter().enumerate() {
+                assert!(
+                    actual[segment].iter().zip(&other[segment]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "packed attention_project {repr:?} {name} rows {rows} {:?} differs from the default tile",
+                    tiles[1]
+                );
+                let (relative, _) = relative_difference(&wide(&expected[segment]), &wide(&actual[segment]));
+                eprintln!(
+                    "packed attention_project {repr:?} {name} rows {rows}: relative RMS difference from the staged tiles {relative:.2e}"
+                );
             }
-            let (narrow, _) =
-                relative_difference(&projection(expected), &projection(&output(Some(PACK_DEFAULT), weight)));
-            let (relative, worst) =
-                relative_difference(&projection(expected), &projection(&output(Some(PACK_WIDE), weight)));
-            eprintln!(
-                "packed attention_output {:?} rows {rows} RESIDUE 2: relative RMS error {relative:.2e} (one bit {narrow:.2e}), largest {worst:.2e}",
-                weight.repr
-            );
-            assert!(
-                relative <= 0.8 * narrow && worst <= 0.2,
-                "packed attention_output {:?} rows {rows} RESIDUE 2: relative RMS error {relative:.2e} against {narrow:.2e} with one",
-                weight.repr
-            );
+            let operand = packed_operand(&device, repr, tiles[0]);
+            for (input, hidden) in packed_inputs(&hidden, d) {
+                let actual = project(Some(tiles[0]), &hidden);
+                let (normed, slack): (Vec<_>, Vec<_>) = (0..rows)
+                    .map(|r| rms_row(BackendName::Metal, act, &hidden[r * d..(r + 1) * d], &norm, 1e-6))
+                    .unzip();
+                let (normed, slack) = (normed.concat(), slack.concat());
+                for (segment, name) in ["query", "key", "value"].into_iter().enumerate() {
+                    let reference = packed::reference(operand, d, &normed, &slack, &weights[segment].values, None);
+                    let label = format!("packed attention_project {repr:?} {name} rows {rows} {input}");
+                    let worst = packed::assert_within(&label, &reference, &wide(&actual[segment]), |_, expected, budget| {
+                        act.float().rounded_from_exact(budget, expected)
+                    });
+                    eprintln!("{label}: largest difference {worst:.2} of its budget");
+                }
+            }
         }
     }
 }
 
 /// Metal's INT8 form of the paired gate/up projection, as for the down
-/// projection: the GLU outputs differ from the tall form's by the activation
-/// quantization on tensor operations with Q4_K or Q8_0 gate and up weights,
-/// and are the staged tile's bit for bit on a device without them. A Q4_K
-/// and a Q8_0 weight, whose codes one quantized operand does not serve, have
-/// no INT8 configuration.
+/// projection: on tensor operations with INT8-admitted weights (including
+/// mixed formats sharing one sequential quantized operand), the GLU outputs
+/// differ from the tall form's by the activation quantization. A pair with
+/// Q6_K, which is not admitted to the int8 GEMM, has no INT8 configuration.
 #[test]
 fn metal_int8_dense_expand_agrees_with_the_tall_form() {
     let Some(device) = devices()
@@ -3280,36 +3786,44 @@ fn metal_int8_dense_expand_agrees_with_the_tall_form() {
     else {
         return;
     };
+    if !device.forms_tensor_operations() {
+        return;
+    }
     let act = Act::Bf16;
     let staged = gemm_mapping(64, 64, 1);
     let tall = Mapping {
         tall: Some(TALL_DEFAULT),
         ..staged
     };
-    let refused = dense_expand::native_for_device_with(
+    let refused = declared::prepared(
         &device,
-        dense_expand::Elements {
+        &dense_expand::native_entry_with(dense_expand::Elements {
             NW: Element::bf16(),
             GW: Repr::Q4k.resident(&device),
-            UW: Repr::Q8.resident(&device),
+            UW: Repr::Q6k.resident(&device),
             A: act.element(),
-        },
+        }),
         &with_matrix::<dense_expand::Entry>(
             &device,
             dense_expand_specialization_on(&device, &[("H", 512), ("F", 192)], tall).with_param("INT8", 1),
             &[
                 ("NW", Element::bf16()),
                 ("GW", Repr::Q4k.resident(&device)),
-                ("UW", Repr::Q8.resident(&device)),
+                ("UW", Repr::Q6k.resident(&device)),
                 ("A", act.element()),
             ],
         ),
     );
-    assert!(refused.is_err(), "Q4_K and Q8_0 have no paired INT8 configuration");
-    for repr in [Repr::Q4k, Repr::Q8] {
+    assert!(refused.is_err(), "Q4_K and Q6_K have no paired INT8 configuration");
+    for (gate_repr, up_repr) in [
+        (Repr::Q4k, Repr::Q4k),
+        (Repr::Q8, Repr::Q8),
+        (Repr::Q4k, Repr::Q8),
+        (Repr::gguf(Encoding::Q3K), Repr::gguf(Encoding::Iq4Xs)),
+    ] {
         let (h, f) = (512, 192);
-        let gate = weight(repr, f, h, 93, 1.0);
-        let up = weight(repr, f, h, 94, 1.0);
+        let gate = weight(gate_repr, f, h, 93, 1.0);
+        let up = weight(up_repr, f, h, 94, 1.0);
         let norm = norm_values(h, 95);
         for rows in [128usize, 200, 512] {
             let mut rng = Rng::new(rows as u64 + 96);
@@ -3333,42 +3847,53 @@ fn metal_int8_dense_expand_agrees_with_the_tall_form() {
                 .map(|(a, b)| f64::from(a - b) * f64::from(a - b))
                 .sum::<f64>();
             let relative = (error / scale).sqrt();
-            eprintln!("int8 dense_expand {repr:?} rows {rows}: relative RMS error {relative:.2e}");
+            eprintln!("int8 dense_expand ({gate_repr:?}, {up_repr:?}) rows {rows}: relative RMS error {relative:.2e}");
             assert!(
                 relative <= 3e-2,
-                "int8 dense_expand {repr:?} rows {rows}: relative RMS error {relative:.2e}"
+                "int8 dense_expand ({gate_repr:?}, {up_repr:?}) rows {rows}: relative RMS error {relative:.2e}"
             );
         }
     }
 }
 
 fn dense_output_reference(
+    backend: BackendName,
     act: Act,
     down: &Weight,
     residual: &[f32],
     product: &[f32],
     out_rows: &[i32],
-) -> (Vec<f32>, Vec<f32>) {
+) -> (Vec<f32>, Vec<f64>) {
     let (h, f) = (down.rows, down.k);
+    let form = down.form(backend, act, out_rows.len());
     let mut expected = Vec::new();
     let mut bound = Vec::new();
     for (r, row) in out_rows.iter().enumerate() {
         let x = down.operand_rows(&product[r * f..(r + 1) * f]);
         for n in 0..h {
-            let (acc, magnitude) = dot(&x, down.row(n));
-            expected.push(residual[*row as usize * h + n] + act.round(acc));
-            bound.push(rounded_bound(act, acc, magnitude));
+            let (acc, products) = dot(&x, down.row(n));
+            let (projected, value) = residual_output(act, acc, residual[*row as usize * h + n]);
+            expected.push(value);
+            bound.push(Float::F32.rounded(form.rounded(&products, act.float(), projected), value));
         }
     }
     (expected, bound)
+}
+
+/// A residual output: the sum `acc` rounded to A, and added to `residual`
+/// in F32.
+fn residual_output(act: Act, acc: f32, residual: f32) -> (f32, f32) {
+    let projected = act.round(acc);
+    (projected, residual + projected)
 }
 
 /// `packing_bound` on Metal equals its portable body over a format the PACK
 /// form admits (a generated test a format), at a row count that leaves padding rows in a tile, with
 /// the runs the registry gives the format.
 fn packing_bound_matches_its_portable_body(format: Format) {
-    let module = module();
+    let module = crate::common::kernels();
     for device in devices() {
+        let charges = seismic::Charges::tally(&device);
         if device.backend() != BackendName::Metal {
             continue;
         }
@@ -3393,13 +3918,13 @@ fn packing_bound_matches_its_portable_body(format: Format) {
                 .map(|i| tensor.read(i).unwrap() as f32)
                 .collect::<Vec<_>>();
             let mut bound = f32_tensor(&device, &[runs], &vec![0.0; runs]);
-            packing_bound::native_for_device_with(
+            declared::prepared(
                 &device,
-                packing_bound::Elements { W: resident },
+                &packing_bound::native_entry_with(packing_bound::Elements { W: resident }),
                 &NativeSpecialization::new(),
             )
             .unwrap()
-            .call(packing_bound::Args {
+            .call(&charges, packing_bound::Args {
                 weight: &w.tensor(&device),
                 bound: &mut bound,
             })
@@ -3461,7 +3986,7 @@ fn dense_expand_gguf_formats_match_their_portable_body() {
 /// its exact form (INT8 = 0 where declared), against its portable body.
 #[test]
 fn dense_up_gguf_formats_match_their_portable_body() {
-    let module = module();
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let (h, f) = (256, 40);
     for repr in [
@@ -3495,23 +4020,29 @@ fn dense_up_gguf_formats_match_their_portable_body() {
                 ],
             );
             let oracle = result(&outcome, 0);
-            // The host model's bound: reassociation, the rounding flips of
-            // the normalized rows, and one rounding of the product.
-            let mut bound = Vec::new();
-            for row in &out_rows {
-                let source = *row as usize;
-                let (x, slack) = rms_row(act, &residual[source * h..(source + 1) * h], &norm, 1e-6);
-                let x = up.operand_rows(&x);
-                for n in 0..f {
-                    let (u, magnitude) = dot(&x, up.row(n));
-                    let u = act.round(u);
-                    let error = reassociation_bound(magnitude) + u.abs() * act.ulp()
-                        + slack_dot(&slack, up.row(n));
-                    let value = act.round(u.max(0.0) * u.max(0.0));
-                    bound.push(1.2 * 2.0 * u.abs() * error + value.abs() * act.ulp() + 1e-6);
+            // The host model's bound on `backend`: its form's, the rounding
+            // flips of the normalized rows, and one rounding of the product.
+            let bound = |backend: BackendName| {
+                let form = up.form(backend, act, outputs);
+                let mut bound = Vec::new();
+                for row in &out_rows {
+                    let source = *row as usize;
+                    let (x, slack) = rms_row(
+                        backend, act, &residual[source * h..(source + 1) * h], &norm, 1e-6,
+                    );
+                    let (x, slack) = up.operand_rows_with_slack(&x, &slack);
+                    for n in 0..f {
+                        let (u, products) = dot(&x, up.row(n));
+                        let u = act.round(u);
+                        let error = form.rounded(&products, act.float(), u) + slack_dot(&slack, up.row(n));
+                        let value = act.round(u.max(0.0) * u.max(0.0));
+                        bound.push(act.float().rounded(1.2 * 2.0 * f64::from(u.abs()) * error, value) + 1e-6);
+                    }
                 }
-            }
+                bound
+            };
             for device in devices() {
+                let charges = seismic::Charges::tally(&device);
                 let entry = dense_up::native_entry_with(dense_up::Elements {
                     NW: Element::bf16(),
                     UW: repr.resident(&device),
@@ -3531,7 +4062,7 @@ fn dense_up_gguf_formats_match_their_portable_body() {
                     _ => panic!("unexpected static {name}"),
                 }, exact).unwrap();
                 let native = entry.prepare(&device, &specialization).unwrap()
-                .call(dense_up::Args {
+                .call(&charges, dense_up::Args {
                     residual: &f32_tensor(&device, &[rows, h], &residual),
                     norm: &bf16_norm(&device, &norm),
                     up_weight: &up.tensor(&device),
@@ -3546,7 +4077,7 @@ fn dense_up_gguf_formats_match_their_portable_body() {
                     &format!("dense_up {repr:?} {:?} rows {outputs}", device.backend()),
                     &read_act(act, &native),
                     &oracle,
-                    &bound,
+                    &bound(device.backend()),
                 );
             }
         }
@@ -3558,7 +4089,7 @@ fn dense_up_gguf_formats_match_their_portable_body() {
 /// (`Format::partial_block_widths`): on the portable body at the first and
 /// on the host reference over the row classes at each.
 fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
-    let module = module();
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let repr = Repr::of(format);
     let widths = format.partial_block_widths();
@@ -3580,6 +4111,7 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
             &[("A", registry::dense(DType::BF16)), ("DW", repr.storage())],
             vec![
                 floats(&[rows, h], &residual),
+                floats(&[out_rows.len(), 0], &[]),
                 activations(act, &[out_rows.len(), f], &product),
                 Input::Data(down.oracle()),
                 ints(&[out_rows.len()], &out_rows),
@@ -3589,7 +4121,7 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
             ],
         );
         let oracle = result(&outcome, 0);
-        let (_, bound) = dense_output_reference(act, &down, &residual, &product, &out_rows);
+        let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
         for mapping in MAPPINGS {
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
@@ -3614,9 +4146,9 @@ fn dense_output_at_partial_block_widths_on(device: &Device, format: Format) {
             let product = (0..rows * f)
                 .map(|_| act.round(rng.symmetric()))
                 .collect::<Vec<_>>();
-            let (expected, bound) = under(out_rows.len(), || {
-                dense_output_reference(act, &down, &residual, &product, &out_rows)
-            });
+            let (expected, bound) = dense_output_reference(
+                device.backend(), act, &down, &residual, &product, &out_rows,
+            );
             for mapping in MAPPINGS {
                 let native = dense_output_native(
                     &device, act, &down, &residual, rows, &product, &out_rows, mapping,
@@ -3650,9 +4182,7 @@ fn metal_dense_output_scoped_launches_match_the_host() {
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
         let out_rows = (0..rows as i32).collect::<Vec<_>>();
-        let (expected, bound) = under(rows, || {
-            dense_output_reference(act, &down, &residual, &product, &out_rows)
-        });
+        let (expected, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
         let splits: &[u64] = if rows == 128 { &[1, 2, 4] } else { &[1] };
         for &split in splits {
             let actual = dense_output_native(
@@ -3676,8 +4206,9 @@ fn metal_dense_output_scoped_launches_match_the_host() {
 }
 
 /// `dense_output`'s matrix GEMV (the batched launch over Q4_K, Q5_K and Q6_K
-/// weights), from two rows (BATCH_FROM 2) to sixteen, with every BATCH_PARTS
-/// and weight rows that do not fill a fragment, against the host reference.
+/// weights), from nine rows (above `VERIFY_ROWS`) to sixteen, with every
+/// BATCH_PARTS and weight rows that do not fill a fragment, against the host
+/// reference; the GEMV below it (2 and 8 rows) alongside.
 #[test]
 fn metal_dense_output_matrix_gemv_matches_the_host() {
     let Some(device) = devices()
@@ -3690,16 +4221,16 @@ fn metal_dense_output_matrix_gemv_matches_the_host() {
     for repr in [Repr::Q4k, Repr::Q5k, Repr::Q6k] {
         for (h, f) in [(40usize, 256usize), (67, 512)] {
             let down = weight(repr, h, f, 37, 1.0);
-            for rows in [2usize, 3, 4, 8, 9, 16] {
+            for rows in [2, VERIFY_ROWS as usize, VERIFY_ROWS as usize + 1, 13, 16] {
                 let mut rng = Rng::new(rows as u64 + 11);
                 let residual = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
                 let product = (0..rows * f)
                     .map(|_| act.round(rng.symmetric()))
                     .collect::<Vec<_>>();
                 let out_rows = (0..rows as i32).collect::<Vec<_>>();
-                let (expected, bound) = under(rows, || {
-                    dense_output_reference(act, &down, &residual, &product, &out_rows)
-                });
+                let (expected, bound) = dense_output_reference(
+                    device.backend(), act, &down, &residual, &product, &out_rows,
+                );
                 for (batch_simdgroups, batch_parts) in [(8, 2), (4, 1), (16, 4), (4, 4), (32, 2)] {
                     let actual = dense_output_native(
                         &device,
@@ -3710,7 +4241,6 @@ fn metal_dense_output_matrix_gemv_matches_the_host() {
                         &product,
                         &out_rows,
                         Mapping {
-                            batch_from: 2,
                             batch_simdgroups,
                             batch_parts,
                             ..gemm_mapping(64, 64, 1)
@@ -3730,8 +4260,117 @@ fn metal_dense_output_matrix_gemv_matches_the_host() {
     }
 }
 
+/// Metal's MATRIX GEMV at partial 256-column shapes (`K = 320` and `K = 640`):
+/// Q4_K (`MATRIX_CODES`), Q6_K (`MATRIX_RUNS`), and Q8_0 (`MATRIX_SYMMETRIC`)
+/// are all admitted for `MATRIX = 1` and agree with the host reference across
+/// `BATCH_PARTS` for both single (`dense_output`) and paired (`dense_expand`).
+#[test]
+fn metal_matrix_gemv_partial_k_block_matches_the_host() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let act = Act::Bf16;
+    let rows = 13usize;
+    let h = 67usize;
+    for k in [320usize, 640usize] {
+        for repr in [Repr::Q4k, Repr::Q6k, Repr::Q8] {
+            let admitted = declared::prepared(
+                &device,
+                &dense_output::native_entry_with(dense_output::Elements {
+                    A: act.element(),
+                    DW: repr.resident(&device),
+                }),
+                &dense_output_specialization_on(
+                    &device,
+                    &[("H", h), ("F", k)],
+                    gemm_mapping(64, 64, 1),
+                )
+                .with_param("MATRIX_FROM", 2)
+                .with_launch_param(common::metal_launch::<dense_output::Entry>("batch"), "BATCH_ROWS", 1),
+            );
+            assert!(
+                admitted.is_ok(),
+                "MATRIX must admit dense_output {repr:?} at K = {k}: {:?}",
+                admitted.err()
+            );
+            let down = weight(repr, h, k, 141 + k as u64, 1.0);
+            let mut rng = Rng::new(k as u64 + 142);
+            let residual = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let product = (0..rows * k)
+                .map(|_| act.round(rng.symmetric()))
+                .collect::<Vec<_>>();
+            let out_rows = (0..rows as i32).collect::<Vec<_>>();
+            let (expected, bound) = dense_output_reference(
+                device.backend(), act, &down, &residual, &product, &out_rows,
+            );
+            for batch_parts in [1u64, 2, 4] {
+                let actual = dense_output_native(
+                    &device,
+                    act,
+                    &down,
+                    &residual,
+                    rows,
+                    &product,
+                    &out_rows,
+                    Mapping {
+                        batch_parts,
+                        ..gemm_mapping(64, 64, 1)
+                    },
+                );
+                assert_within(
+                    &format!(
+                        "matrix dense_output partial-k {repr:?} {h}x{k} rows {rows} parts {batch_parts}"
+                    ),
+                    &actual,
+                    &expected,
+                    &bound,
+                );
+            }
+        }
+        // Paired MATRIX (`dense_expand`) for both MATRIX_CODES (Q4_K) and MATRIX_RUNS (Q6_K).
+        let norm = norm_values(k, 143 + k as u64);
+        let residual = uniform_values(rows * k, 144 + k as u64, 1.0);
+        let out_rows = (0..rows as i32).collect::<Vec<_>>();
+        for repr in [Repr::Q4k, Repr::Q6k] {
+            let gate = weight(repr, h, k, 145 + k as u64, 1.0);
+            let up = weight(repr, h, k, 146 + k as u64, 1.0);
+            let (expected, bound) = dense_expand_reference(
+                device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+            );
+            for batch_parts in [1u64, 2, 4] {
+                let actual = dense_expand_native(
+                    &device,
+                    act,
+                    &gate,
+                    &up,
+                    &residual,
+                    rows,
+                    &norm,
+                    &out_rows,
+                    1e-6,
+                    Mapping {
+                        batch_parts,
+                        ..gemm_mapping(64, 64, 1)
+                    },
+                );
+                assert_within(
+                    &format!(
+                        "matrix dense_expand partial-k {repr:?} {h}x{k} rows {rows} parts {batch_parts}"
+                    ),
+                    &actual,
+                    &expected,
+                    &bound,
+                );
+            }
+        }
+    }
+}
+
 fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Device, repr: Repr) {
-    let module = module();
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     // Portable body at small shapes.
     let (h, f) = (40, 256);
@@ -3751,6 +4390,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
             &[("A", registry::dense(DType::BF16)), ("DW", repr.storage())],
             vec![
                 floats(&[rows, h], &residual),
+                floats(&[out_rows.len(), 0], &[]),
                 activations(act, &[out_rows.len(), f], &product),
                 Input::Data(down.oracle()),
                 ints(&[out_rows.len()], &out_rows),
@@ -3761,9 +4401,7 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
         );
         let oracle = result(&outcome, 0);
         for mapping in MAPPINGS {
-            let (_, bound) = under(out_rows.len(), || {
-                dense_output_reference(act, &down, &residual, &product, &out_rows)
-            });
+            let (_, bound) = dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
             );
@@ -3788,9 +4426,9 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
             .map(|_| act.round(rng.symmetric()))
             .collect::<Vec<_>>();
         for mapping in MAPPINGS {
-            let (expected, bound) = under(out_rows.len(), || {
-                dense_output_reference(act, &down, &residual, &product, &out_rows)
-            });
+            let (expected, bound) = dense_output_reference(
+                device.backend(), act, &down, &residual, &product, &out_rows,
+            );
             let native = dense_output_native(
                 &device, act, &down, &residual, rows, &product, &out_rows, mapping,
             );
@@ -3804,132 +4442,102 @@ fn dense_output_matches_its_portable_body_and_the_host_reference_on(device: &Dev
     }
 }
 
-/// DeepSeek V4.1's gated pooled projection at its geometry (D 5120; 512
-/// pooled and 512 gate rows of BF16, published in F32, so no rounding to A
-/// hides a different summation order) on Metal. Under the decode mapping and
-/// under BATCH_FROM 9, every GEMV class (M below BATCH_FROM) reproduces each
-/// row's M = 1 result bit for bit, as plain decode computes it. The batched
-/// class (BATCH_FROM to 16 rows, where a prefill-shaped verify's 8 rows fall
-/// by default) sums in its own order, still in F32 over the same rounded
-/// operands, and is not required to: the test prints how many of its results
-/// differ from M = 1, and the relative gaps of those above the median
-/// magnitude, which cancellation does not inflate.
+/// CPU `dense_output` partitions `0..H` across `cx.groups()[0]` at the `O = 15`
+/// vs `O = 16` non-AMX/AMX grid boundary even when `H` is not divisible by `ROWS`.
 #[test]
-fn metal_gated_pooled_projection_reproduces_single_rows_below_batch_from() {
-    let Some(device) = devices()
-        .into_iter()
-        .find(|device| device.backend() == BackendName::Metal)
-    else {
-        return;
-    };
+fn cpu_dense_output_o15_o16_partial_h_matches_reference() {
+    for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
+        let repr = Repr::of(Format::Q4K);
+        let act = Act::Bf16;
+        let (h, f) = (300, 256);
+        let down = weight(repr, h, f, 41, 1.0);
+        for o in [15usize, 16usize] {
+            let mut rng = Rng::new(o as u64 + 700);
+            let residual = (0..o * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+            let out_rows = (0..o).map(|i| ((i * 5 + 1) % o) as i32).collect::<Vec<_>>();
+            let product = (0..o * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+            let (expected, bound) = dense_output_reference(
+                device.backend(), act, &down, &residual, &product, &out_rows,
+            );
+            let native = dense_output_native(
+                &device, act, &down, &residual, o, &product, &out_rows, MAPPINGS[0],
+            );
+            assert_within(
+                &format!("cpu dense_output Q4K H={h} O={o}"),
+                &native,
+                &expected,
+                &bound,
+            );
+        }
+    }
+}
+
+/// CPU `dense_output` at `H = 264, O = 1` (9 groups at `step = 32`) keeps every
+/// work item aligned to an 8-row `rows8` panel start while covering `0..264`
+/// exhaustively, and matches the reference output.
+#[test]
+fn cpu_dense_output_h264_panel_aligned_and_exhaustive() {
+    for device in seismic_native_tests::devices(&[BackendName::Cpu]) {
+        let repr = Repr::of(Format::Q4K);
+        let act = Act::Bf16;
+        let (h, f, o) = (264, 256, 1);
+        let down = weight(repr, h, f, 43, 1.0);
+        let mut rng = Rng::new(743);
+        let residual = (0..o * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+        let out_rows = vec![0i32];
+        let product = (0..o * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+        let (expected, bound) = dense_output_reference(
+            device.backend(), act, &down, &residual, &product, &out_rows,
+        );
+        let native = dense_output_native(
+            &device, act, &down, &residual, o, &product, &out_rows, MAPPINGS[0],
+        );
+        assert_within("cpu dense_output Q4K H=264 O=1", &native, &expected, &bound);
+    }
+}
+
+/// The Vulkan dense GEMV's F32 staging (STAGE) and its decode by logic and
+/// adds (DECODE) keep every value: `dense_output` at one and three rows, over
+/// sign, offset, two's complement, k-quant and grid codes, is bit for bit
+/// the same under each as under neither.
+#[test]
+fn vulkan_gemv_stage_and_decode_keep_every_bit() {
+    let encodings = [
+        Encoding::Q1_0,
+        Encoding::Tq2_0,
+        Encoding::Q4_0,
+        Encoding::Q8_0,
+        Encoding::Q2K,
+        Encoding::Q3K,
+        Encoding::Iq2Xxs,
+        Encoding::Iq3S,
+        Encoding::Iq1S,
+    ];
     let act = Act::Bf16;
-    let (d, segment) = (5120usize, 512usize);
-    let projection = weight(Repr::Bf16, segment, d, 81, 1.0);
-    let gate = weight(Repr::Bf16, segment, d, 82, 1.0);
-    let norm = norm_values(d, 83);
-    let rows_max = 8usize;
-    let mut rng = Rng::new(84);
-    let hidden = (0..rows_max * d)
-        .map(|_| rng.symmetric() * 3.0)
-        .collect::<Vec<_>>();
-    let element = Repr::Bf16.resident(&device);
-    let empty = Tensor::from_host(&device, element, &[0, d as u64], &[]).unwrap();
-    // The pooled and gate results of the rows `input`, `[rows, 512]` each.
-    let project = |input: &[f32], mapping: Mapping| -> [Vec<f32>; 2] {
-        let rows = input.len() / d;
-        let out = attention_project::native_for_device_with(
-            &device,
-            attention_project::Elements {
-                NW: Element::bf16(),
-                QW: element,
-                GW: element,
-                KW: element,
-                VW: element,
-                A: act.element(),
-                Y: Element::f32(),
-            },
-            &attention_project_specialization_on(
-                &device,
-                &[("D", d), ("Q", segment), ("GR", segment), ("K", 0), ("V", 0)],
-                mapping,
-            ),
-        )
-        .unwrap()
-        .call(attention_project::Args {
-            hidden: &f32_tensor(&device, &[rows, d], input),
-            input_norm: &bf16_norm(&device, &norm),
-            query_weight: &projection.tensor(&device),
-            gate_weight: &gate.tensor(&device),
-            key_weight: &empty,
-            value_weight: &empty,
-            epsilon: 1e-6,
-            project_mode: 0,
-            query_scale: &no_scale(&device),
-            gate_scale: &no_scale(&device),
-            key_scale: &no_scale(&device),
-            value_scale: &no_scale(&device),
-            query_bound: &absent_bound(&device),
-            gate_bound: &absent_bound(&device),
-            key_bound: &absent_bound(&device),
-            value_bound: &absent_bound(&device),
-        })
-        .unwrap();
-        [read_f32(&out.r0), read_f32(&out.r1)]
-    };
-    let decode = gemm_mapping(64, 64, 1);
-    let widest = Mapping {
-        batch_from: 9,
-        ..decode
-    };
-    // M = 1 runs the one-row GEMV, whatever BATCH_FROM.
-    let single = (0..rows_max)
-        .map(|row| project(&hidden[row * d..(row + 1) * d], decode))
-        .collect::<Vec<_>>();
-    for mapping in [decode, widest] {
-        for rows in 2..=rows_max {
-            let out = project(&hidden[..rows * d], mapping);
-            for (name, index) in [("pooled", 0), ("gate", 1)] {
-                // Each result's magnitude alone and its gap from M = 1, relative.
-                let mut gaps = (0..rows)
-                    .flat_map(|row| {
-                        let ours = &out[index][row * segment..(row + 1) * segment];
-                        ours.iter().zip(&single[row][index]).map(|(value, alone)| {
-                            let gap = match value.to_bits() == alone.to_bits() {
-                                true => 0.0,
-                                false => (value - alone).abs() / alone.abs().max(f32::MIN_POSITIVE),
-                            };
-                            (alone.abs(), gap)
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let differing = gaps.iter().filter(|(_, gap)| *gap != 0.0).count();
-                if (rows as u64) < mapping.batch_from {
+    let (h, f) = (300, 1024);
+    for device in devices().into_iter().filter(|device| device.backend() == BackendName::Vulkan) {
+        for encoding in encodings {
+            let down = weight(Repr::gguf(encoding), h, f, 35, 1.0);
+            for rows in [1usize, 3] {
+                let mut rng = Rng::new(rows as u64 + 200);
+                let residual = (0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>();
+                let out_rows = (0..rows as i32).collect::<Vec<_>>();
+                let product = (0..rows * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>();
+                let run = |stage, decode| {
+                    let mapping = Mapping { stage, decode, ..MAPPINGS[3] };
+                    dense_output_native(&device, act, &down, &residual, rows, &product, &out_rows, mapping)
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                let neither = run(0, 0);
+                for (stage, decode) in [(1, 0), (0, 1), (1, 1)] {
                     assert_eq!(
-                        differing, 0,
-                        "{name} M {rows} BATCH_FROM {} differs from M = 1 in {differing} results",
-                        mapping.batch_from
+                        run(stage, decode),
+                        neither,
+                        "{encoding:?} M {rows} STAGE {stage} DECODE {decode}"
                     );
-                    continue;
                 }
-                let worst = gaps.iter().map(|(_, gap)| *gap).fold(0.0, f32::max);
-                // The relative gaps of the results above the median magnitude,
-                // where cancellation does not inflate them.
-                gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let mut upper = gaps[gaps.len() / 2..].iter().map(|(_, gap)| *gap).collect::<Vec<_>>();
-                upper.sort_by(f32::total_cmp);
-                let quantile = |q: f64| upper[((upper.len() - 1) as f64 * q) as usize];
-                eprintln!(
-                    "batched {name} M {rows} BATCH_FROM {}: {differing} of {} results differ from M = 1, \
-                     by up to {worst:.3e} relative; above the median magnitude {:.3e}, relative gaps \
-                     p50 {:.3e} p90 {:.3e} p99 {:.3e} max {:.3e}",
-                    mapping.batch_from,
-                    rows * segment,
-                    gaps[gaps.len() / 2].0,
-                    quantile(0.5),
-                    quantile(0.9),
-                    quantile(0.99),
-                    quantile(1.0),
-                );
             }
         }
     }
@@ -3937,17 +4545,15 @@ fn metal_gated_pooled_projection_reproduces_single_rows_below_batch_from() {
 
 /// The decode and verify row classes at the pinned Qwen3.5 4B geometry
 /// (H 2560, F 9216) with the decode mapping: every M from 1 to 16 and the
-/// first GEMM class 17, against the host reference. The GEMV class (M below
-/// BATCH_FROM) must reproduce each row's M = 1 result bit for bit, so a
-/// speculative verify row computes exactly what plain decode computes.
+/// first GEMM class 17, against the host reference.
 #[test]
-fn dense_entries_at_4b_geometry_match_the_host_reference_and_single_rows() {
+fn dense_entries_at_4b_geometry_match_the_host_reference() {
     for device in devices() {
-        dense_entries_at_4b_geometry_match_the_host_reference_and_single_rows_on(&device);
+        dense_entries_at_4b_geometry_match_the_host_reference_on(&device);
     }
 }
 
-fn dense_entries_at_4b_geometry_match_the_host_reference_and_single_rows_on(device: &Device) {
+fn dense_entries_at_4b_geometry_match_the_host_reference_on(device: &Device) {
     let act = Act::Bf16;
     let (h, f) = (2560, 9216);
     let mapping = gemm_mapping(64, 64, 1);
@@ -3964,44 +4570,11 @@ fn dense_entries_at_4b_geometry_match_the_host_reference_and_single_rows_on(devi
     let product = (0..rows_max * f)
         .map(|_| act.round(rng.symmetric()))
         .collect::<Vec<_>>();
-    let expand_single = (0..rows_max)
-        .map(|r| {
-            dense_expand_native(
-                &device,
-                act,
-                &gate,
-                &up,
-                &residual,
-                rows_max,
-                &norm,
-                &[r as i32],
-                1e-6,
-                mapping,
-            )
-        })
-        .collect::<Vec<_>>();
-    let output_single = |down: &Weight| {
-        (0..rows_max)
-            .map(|r| {
-                dense_output_native(
-                    &device,
-                    act,
-                    down,
-                    &residual,
-                    rows_max,
-                    &product[r * f..(r + 1) * f],
-                    &[r as i32],
-                    mapping,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let (single6, single4) = (output_single(&down6), output_single(&down4));
     for rows in 1..=rows_max {
         let out_rows = (0..rows as i32).collect::<Vec<_>>();
-        let (expected, bound) = under(rows, || {
-            dense_expand_reference(act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY)
-        });
+        let (expected, bound) = dense_expand_reference(
+            device.backend(), act, &gate, &up, &residual, &norm, &out_rows, 1e-6, f32::INFINITY,
+        );
         let native = dense_expand_native(
             &device, act, &gate, &up, &residual, rows_max, &norm, &out_rows, 1e-6, mapping,
         );
@@ -4011,10 +4584,10 @@ fn dense_entries_at_4b_geometry_match_the_host_reference_and_single_rows_on(devi
             &expected,
             &bound,
         );
-        for (label, down, single) in [("q6k", &down6, &single6), ("q4k", &down4, &single4)] {
-            let (expected, bound) = under(rows, || {
-                dense_output_reference(act, down, &residual, &product[..rows * f], &out_rows)
-            });
+        for (label, down) in [("q6k", &down6), ("q4k", &down4)] {
+            let (expected, bound) = dense_output_reference(
+                device.backend(), act, down, &residual, &product[..rows * f], &out_rows,
+            );
             let output = dense_output_native(
                 &device,
                 act,
@@ -4031,28 +4604,6 @@ fn dense_entries_at_4b_geometry_match_the_host_reference_and_single_rows_on(devi
                 &expected,
                 &bound,
             );
-            if (rows as u64) < mapping.batch_from {
-                for r in 0..rows {
-                    assert!(
-                        output[r * h..(r + 1) * h]
-                            .iter()
-                            .zip(&single[r])
-                            .all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "dense_output {label} 4B M {rows} row {r} differs from its M = 1 result"
-                    );
-                }
-            }
-        }
-        if (rows as u64) < mapping.batch_from {
-            for r in 0..rows {
-                assert!(
-                    native[r * f..(r + 1) * f]
-                        .iter()
-                        .zip(&expand_single[r])
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "dense_expand 4B M {rows} row {r} differs from its M = 1 result"
-                );
-            }
         }
     }
 }
@@ -4065,6 +4616,7 @@ enum Cases {
     Checked,
     Scoped,
     Iq4Blocks,
+    Tables,
 }
 
 #[test]
@@ -4080,6 +4632,16 @@ fn recurrent_project_matches_its_portable_body_and_the_host_reference() {
 fn recurrent_project_over_iq4_blocks_matches_its_portable_body_and_the_host_reference() {
     for device in devices() {
         recurrent_project_cases_on(&device, Cases::Iq4Blocks);
+    }
+}
+
+/// Four weights that read four different tables (three grids and a
+/// codebook) in one segmented launch, which a decoder that stages its tables
+/// places one after another (`packets_stage_tables`).
+#[test]
+fn recurrent_project_over_four_tables_matches_its_portable_body_and_the_host_reference() {
+    for device in devices() {
+        recurrent_project_cases_on(&device, Cases::Tables);
     }
 }
 
@@ -4099,12 +4661,16 @@ fn recurrent_project_matches_its_portable_body_and_the_host_reference_on(device:
 }
 
 fn recurrent_project_cases_on(device: &Device, cases: Cases) {
-    let module = module();
+    let charges = seismic::Charges::tally(device);
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let scoped = cases == Cases::Scoped;
-    // A small geometry over every mapping, then the pinned 4B geometry over
-    // the decode and verify rows with the decode mapping; each with its qkv,
-    // gate, alpha and beta representations.
+    // The smallest geometry that reaches every path, over every mapping and
+    // row class, each with its qkv, gate, alpha and beta representations:
+    // H 512 is two Q5_K/Q4_K superblocks and sixteen 32-column steps (the
+    // GEMVs' and the batched GEMV's K split over its 2 and 4 parts, the
+    // GEMM's SPLIT 2 and 4), and qkv's 256 rows are four 64-row and two
+    // 128-row weight tiles; the row classes reach every launch band.
     let k_quants = [Repr::Q5k, Repr::Q4k, Repr::Q8, Repr::Q8];
     let iq4_blocks = [
         Repr::gguf(Encoding::Iq4Nl),
@@ -4113,14 +4679,23 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
         Repr::Q8,
     ];
     let geometries = match cases {
-        Cases::Scoped => vec![(256usize, 1usize, 1usize, 64usize, false, k_quants)],
-        Cases::Checked => vec![
-            (512, 2, 4, 32, false, k_quants),
-            (2560, 16, 32, 128, true, k_quants),
-        ],
-        Cases::Iq4Blocks => vec![(640, 2, 4, 32, false, iq4_blocks)],
+        Cases::Scoped => vec![(256usize, 1usize, 1usize, 64usize, k_quants)],
+        Cases::Checked => vec![(512, 2, 4, 32, k_quants)],
+        Cases::Iq4Blocks => vec![(640, 2, 4, 32, iq4_blocks)],
+        Cases::Tables => vec![(
+            512,
+            2,
+            4,
+            32,
+            [
+                Repr::gguf(Encoding::Iq2Xxs),
+                Repr::gguf(Encoding::Iq4Xs),
+                Repr::gguf(Encoding::Iq3Xxs),
+                Repr::gguf(Encoding::Iq1S),
+            ],
+        )],
     };
-    for (h, nk, nv, w, four_b, reprs) in geometries {
+    for (h, nk, nv, w, reprs) in geometries {
         let rows_of = [(2 * nk + nv) * w, nv * w, nv, nv];
         let total: usize = rows_of.iter().sum();
         let weights = (0..4)
@@ -4131,14 +4706,16 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             let mut expected = Vec::new();
             let mut bound = Vec::new();
             for r in 0..rows {
-                let (x, slack) = rms_row(act, &hidden[r * h..(r + 1) * h], &norm, 1e-6);
+                let (x, slack) = rms_row(device.backend(), act, &hidden[r * h..(r + 1) * h], &norm, 1e-6);
                 for wt in &weights {
-                    let x = wt.operand_rows(&x);
+                    let (x, slack) = wt.operand_rows_with_slack(&x, &slack);
                     for n in 0..wt.rows {
-                        let (acc, magnitude) = dot(&x, wt.row(n));
-                        expected.push(act.round(acc));
+                        let (acc, products) = dot(&x, wt.row(n));
+                        let value = act.round(acc);
+                        expected.push(value);
                         bound.push(
-                            rounded_bound(act, acc, magnitude) + slack_dot(&slack, wt.row(n)),
+                            wt.form(device.backend(), act, rows).rounded(&products, act.float(), value)
+                                + slack_dot(&slack, wt.row(n)),
                         );
                     }
                 }
@@ -4146,26 +4723,45 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             (expected, bound)
         };
         let native = |hidden: &[f32], rows: usize, mapping: Mapping| {
-            let kernel = gated_delta_project::native_for_device_with(
+            let specialization = segmented_projection_specialization_on::<gated_delta_project::Entry>(
+                device,
+                &[("H", h), ("NK", nk), ("NV", nv), ("W", w)],
+                mapping,
+                RECURRENT_PROJECT_BOUNDS,
+            );
+            // A mapping that names the matrix GEMV's parts takes it where
+            // a segment admits it (the others' batched rows beside it).
+            let specialization = if mapping.batch_parts == 2 {
+                specialization
+            } else {
+                with_matrix::<gated_delta_project::Entry>(
+                    device,
+                    specialization,
+                    &[
+                        ("NW", Element::bf16()),
+                        ("QW", reprs[0].resident(&device)),
+                        ("GW", reprs[1].resident(&device)),
+                        ("AW", reprs[2].resident(&device)),
+                        ("BW", reprs[3].resident(&device)),
+                        ("A", act.element()),
+                    ],
+                )
+            };
+            let kernel = declared::prepared(
                 &device,
-                gated_delta_project::Elements {
+                &gated_delta_project::native_entry_with(gated_delta_project::Elements {
                     NW: Element::bf16(),
                     QW: reprs[0].resident(&device),
                     GW: reprs[1].resident(&device),
                     AW: reprs[2].resident(&device),
                     BW: reprs[3].resident(&device),
                     A: act.element(),
-                },
-                &segmented_projection_specialization_on(
-                    device,
-                    &[("H", h), ("NK", nk), ("NV", nv), ("W", w)],
-                    mapping,
-                    RECURRENT_PROJECT_PACKED_LAUNCH,
-                ),
+                }),
+                &specialization,
             )
             .unwrap();
             let out = kernel
-                .call(gated_delta_project::Args {
+                .call(&charges, gated_delta_project::Args {
                     hidden: &f32_tensor(&device, &[rows, h], hidden),
                     input_norm: &bf16_norm(&device, &norm),
                     qkv_weight: &weights[0].tensor(&device),
@@ -4181,11 +4777,13 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             read_act(act, &out)
         };
         let (row_classes, mappings) = if scoped {
-            (vec![1, 8, 32, 128], vec![MAPPINGS[0], MAPPINGS[2]])
+            (vec![1, VERIFY_ROWS as usize, VERIFY_ROWS as usize + 1, 32, 128], vec![MAPPINGS[0], MAPPINGS[2]])
         } else {
-            checked_classes(four_b)
+            checked_classes(false)
         };
-        let portable_rows: &[usize] = if four_b || scoped { &[] } else { &[3, 17] };
+        // The portable body has no row classes: one multi-row count decides
+        // it against every mapping's native.
+        let portable_rows: &[usize] = if scoped { &[] } else { &[3] };
         for &rows in portable_rows {
             let mut rng = Rng::new(rows as u64 + 3);
             let hidden = (0..rows * h)
@@ -4217,8 +4815,8 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             );
             let oracle = result(&outcome, 0);
             assert_eq!(oracle.len(), rows * total);
+            let (_, bound) = reference(&hidden, rows);
             for mapping in MAPPINGS {
-                let (_, bound) = under(rows, || reference(&hidden, rows));
                 assert_within(
                     &format!("recurrent_project portable rows {rows} {mapping:?}"),
                     &native(&hidden, rows, mapping),
@@ -4232,8 +4830,8 @@ fn recurrent_project_cases_on(device: &Device, cases: Cases) {
             let hidden = (0..rows * h)
                 .map(|_| rng.symmetric() * 2.0)
                 .collect::<Vec<_>>();
+            let (expected, bound) = reference(&hidden, rows);
             for &mapping in &mappings {
-                let (expected, bound) = under(rows, || reference(&hidden, rows));
                 assert_within(
                     &format!("recurrent_project H {h} M {rows} {mapping:?}"),
                     &native(&hidden, rows, mapping),
@@ -4270,7 +4868,8 @@ fn recurrent_output_matches_its_portable_body_and_the_host_reference_on(device: 
 }
 
 fn recurrent_output_cases_on(device: &Device, scoped: bool) {
-    let module = module();
+    let charges = seismic::Charges::tally(device);
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     // A small geometry over every representation and mapping, then the pinned
     // 4B geometry (q5k) over the decode and verify rows.
@@ -4282,7 +4881,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
     for (h, nv, w, four_b) in geometries {
         let k = nv * w;
         let (row_classes, mappings) = if scoped {
-            (vec![1, 8, 32, 128], vec![MAPPINGS[0], MAPPINGS[2]])
+            (vec![1, VERIFY_ROWS as usize, VERIFY_ROWS as usize + 1, 32, 128], vec![MAPPINGS[0], MAPPINGS[2]])
         } else {
             checked_classes(four_b)
         };
@@ -4306,20 +4905,22 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                 let mut bound = Vec::new();
                 for r in 0..rows {
                     for n in 0..h {
-                        let (acc, magnitude) = dot(&out_weight.operand_rows(&gated[r * k..(r + 1) * k]), out_weight.row(n));
-                        expected.push(hidden[r * h + n] + act.round(acc));
-                        bound.push(rounded_bound(act, acc, magnitude));
+                        let (acc, products) = dot(&out_weight.operand_rows(&gated[r * k..(r + 1) * k]), out_weight.row(n));
+                        let (projected, value) = residual_output(act, acc, hidden[r * h + n]);
+                        expected.push(value);
+                        let form = out_weight.form(device.backend(), act, rows);
+                        bound.push(Float::F32.rounded(form.rounded(&products, act.float(), projected), value));
                     }
                 }
                 (expected, bound)
             };
             let native = |hidden: &[f32], gated: &[f32], rows: usize, mapping: Mapping| {
-                let kernel = attention_output::native_for_device_with(
+                let kernel = declared::prepared(
                     &device,
-                    attention_output::Elements {
+                    &attention_output::native_entry_with(attention_output::Elements {
                         OW: repr.resident(&device),
                         A: act.element(),
-                    },
+                    }),
                     &with_matrix::<attention_output::Entry>(
                         device,
                         attention_output_specialization_on(device, &[("D", h), ("Q", nv), ("W", w)], mapping),
@@ -4328,11 +4929,12 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                 )
                 .unwrap();
                 let out = kernel
-                    .call(attention_output::Args {
+                    .call(&charges, attention_output::Args {
                         hidden: &f32_tensor(&device, &[rows, h], hidden),
                         inject: &no_inject(&device, rows as u64),
                         gated: &act_tensor(&device, act, &[rows, nv, w], gated),
                         output_weight: &out_weight.tensor(&device),
+                        unrounded: 0,
                         output_scale: &no_scale(&device),
                         output_bound: &absent_bound(&device),
                     })
@@ -4352,6 +4954,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                         floats(&[rows, 0], &[]),
                         activations(act, &[rows, nv, w], &gated),
                         Input::Data(out_weight.oracle()),
+                        Input::I32(0),
                         // No scale, no packing bound.
                         floats(&[0], &[]),
                         floats(&[0], &[]),
@@ -4359,7 +4962,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
                 );
                 let oracle = result(&outcome, 0);
                 for mapping in MAPPINGS {
-                    let (_, bound) = under(rows, || reference(&hidden, &gated, rows));
+                    let (_, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("recurrent_output portable {repr:?} rows {rows} {mapping:?}"),
                         &native(&hidden, &gated, rows, mapping),
@@ -4371,7 +4974,7 @@ fn recurrent_output_cases_on(device: &Device, scoped: bool) {
             for &rows in &row_classes {
                 let (hidden, gated) = case(rows);
                 for &mapping in &mappings {
-                    let (expected, bound) = under(rows, || reference(&hidden, &gated, rows));
+                    let (expected, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("recurrent_output {repr:?} H {h} M {rows} {mapping:?}"),
                         &native(&hidden, &gated, rows, mapping),
@@ -4404,6 +5007,16 @@ fn attention_projections_over_iq4_blocks_match_their_portable_bodies_and_the_hos
             &device,
             Cases::Iq4Blocks,
         );
+    }
+}
+
+/// Query, key and value weights that read three different tables (two grids
+/// and a codebook) in one segmented launch, which a decoder that stages its
+/// tables places one after another (`packets_stage_tables`).
+#[test]
+fn attention_projections_over_three_tables_match_their_portable_bodies_and_the_host_reference() {
+    for device in devices() {
+        attention_projections_match_their_portable_bodies_and_the_host_reference_on(&device, Cases::Tables);
     }
 }
 
@@ -4451,12 +5064,7 @@ fn vulkan_attention_scoped_launches_match_the_host() {
 
 #[test]
 fn cpu_attention_scoped_launches_match_the_host() {
-    let Some(device) = devices()
-        .into_iter()
-        .find(|device| device.backend() == BackendName::Cpu)
-    else {
-        return;
-    };
+    let device = seismic_native_tests::cpu();
     attention_projections_match_their_portable_bodies_and_the_host_reference_on(
         &device,
         Cases::Scoped,
@@ -4467,7 +5075,8 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
     device: &Device,
     cases: Cases,
 ) {
-    let module = module();
+    let charges = seismic::Charges::tally(device);
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let scoped = cases == Cases::Scoped;
     // A small geometry over every mapping, then the pinned 4B geometry over
@@ -4486,10 +5095,18 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             (2560, 4, 4, 256, true, k_quants),
         ],
         Cases::Iq4Blocks => vec![(640, 2, 2, 64, false, iq4_blocks)],
+        Cases::Tables => vec![(
+            512,
+            2,
+            2,
+            64,
+            false,
+            [Repr::gguf(Encoding::Iq2Xxs), Repr::gguf(Encoding::Iq4Xs), Repr::gguf(Encoding::Iq3Xxs)],
+        )],
     };
     for (d, kv, g, w, four_b, reprs) in geometries {
         let (row_classes, mappings) = if scoped {
-            (vec![1, 8, 32, 128], vec![MAPPINGS[0], MAPPINGS[2]])
+            (vec![1, VERIFY_ROWS as usize, VERIFY_ROWS as usize + 1, 32, 128], vec![MAPPINGS[0], MAPPINGS[2]])
         } else {
             checked_classes(four_b)
         };
@@ -4499,17 +5116,20 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             .collect::<Vec<_>>();
         let norm = norm_values(d, 7);
         let project = |hidden: &[f32], rows: usize, mapping: Mapping, project_mode: i32| {
-            let kernel = attention_project::native_for_device_with(
+            let kernel = declared::prepared(
                 &device,
-                attention_project::Elements {
+                &attention_project::native_entry_with(attention_project::Elements {
                     NW: Element::bf16(),
                     QW: reprs[0].resident(&device),
                     GW: Element::bf16(),
                     KW: reprs[1].resident(&device),
                     VW: reprs[2].resident(&device),
+                    IQW: Element::bf16(),
+                    IKW: Element::bf16(),
                     A: act.element(),
                     Y: act.element(),
-                },
+                    IY: act.element(),
+                }),
                 &attention_project_specialization_on(
                     device,
                     &attention_project_statics(d, kv, g, w),
@@ -4518,13 +5138,15 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             )
             .unwrap();
             let out = kernel
-                .call(attention_project::Args {
+                .call(&charges, attention_project::Args {
                     hidden: &f32_tensor(&device, &[rows, d], hidden),
                     input_norm: &bf16_norm(&device, &norm),
                     query_weight: &weights[0].tensor(&device),
                     gate_weight: &act_tensor(&device, Act::Bf16, &[0, d], &[]),
                     key_weight: &weights[1].tensor(&device),
                     value_weight: &weights[2].tensor(&device),
+                    indexer_query_weight: &act_tensor(device, Act::Bf16, &[0, d], &[]),
+                    indexer_key_weight: &act_tensor(device, Act::Bf16, &[0, d], &[]),
                     epsilon: 1e-6,
                     project_mode,
                     query_scale: &no_scale(&device),
@@ -4550,14 +5172,16 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                 (Vec::new(), Vec::new()),
             ];
             for r in 0..rows {
-                let (x, slack) = rms_row(act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
+                let (x, slack) = rms_row(device.backend(), act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
                 for (i, wt) in weights.iter().enumerate() {
-                    let x = wt.operand_rows(&x);
+                    let (x, slack) = wt.operand_rows_with_slack(&x, &slack);
                     for n in 0..wt.rows {
-                        let (acc, magnitude) = dot(&x, wt.row(n));
-                        out[i].0.push(act.round(acc));
+                        let (acc, products) = dot(&x, wt.row(n));
+                        let value = act.round(acc);
+                        out[i].0.push(value);
                         out[i].1.push(
-                            rounded_bound(act, acc, magnitude) + slack_dot(&slack, wt.row(n)),
+                            wt.form(device.backend(), act, rows).rounded(&products, act.float(), value)
+                                + slack_dot(&slack, wt.row(n)),
                         );
                     }
                 }
@@ -4579,8 +5203,11 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     ("GW", registry::dense(DType::BF16)),
                     ("KW", reprs[1].storage()),
                     ("VW", reprs[2].storage()),
+                    ("IQW", registry::dense(DType::BF16)),
+                    ("IKW", registry::dense(DType::BF16)),
                     ("A", registry::dense(DType::BF16)),
                     ("Y", registry::dense(DType::BF16)),
+                    ("IY", registry::dense(DType::BF16)),
                 ],
                 vec![
                     floats(&[rows, d], &hidden),
@@ -4589,6 +5216,8 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     activations(Act::Bf16, &[0, d], &[]),
                     Input::Data(weights[1].oracle()),
                     Input::Data(weights[2].oracle()),
+                    activations(Act::Bf16, &[0, d], &[]),
+                    activations(Act::Bf16, &[0, d], &[]),
                     Input::F32(1e-6),
                     Input::I32(0),
                     // No scales, no packing bounds.
@@ -4603,7 +5232,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                 ],
             );
             for mapping in MAPPINGS {
-                let expected = under(rows, || reference(&hidden, rows));
+                let expected = reference(&hidden, rows);
                 let native = project(&hidden, rows, mapping, 0);
                 for i in 0..3 {
                     assert_within(
@@ -4622,7 +5251,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                 .map(|_| rng.symmetric() * 2.0)
                 .collect::<Vec<_>>();
             for &mapping in &mappings {
-                let expected = under(rows, || reference(&hidden, rows));
+                let expected = reference(&hidden, rows);
                 let native = project(&hidden, rows, mapping, 0);
                 for i in 0..3 {
                     assert_within(
@@ -4640,7 +5269,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                 let hidden = (0..rows * d)
                     .map(|_| rng.symmetric() * 2.0)
                     .collect::<Vec<_>>();
-                let expected = under(rows, || reference(&hidden, rows));
+                let expected = reference(&hidden, rows);
                 let native = project(&hidden, rows, MAPPINGS[0], 1);
                 assert!(native[0].iter().all(|&value| value == 0.0));
                 for i in 1..3 {
@@ -4659,6 +5288,8 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             &[Repr::Q4k]
         } else if cases == Cases::Iq4Blocks {
             &[Repr::gguf(Encoding::Iq4Nl)]
+        } else if cases == Cases::Tables {
+            &[Repr::gguf(Encoding::Iq2Xs)]
         } else {
             &[Repr::Q4k, Repr::Q8, Repr::Bf16]
         };
@@ -4666,12 +5297,12 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
             let (d_out, k) = (if four_b { d } else { 300usize }, q * w);
             let out_weight = weight(repr, d_out, k, 70, 1.0);
             let native = |hidden: &[f32], gated: &[f32], rows: usize, mapping: Mapping| {
-                let kernel = attention_output::native_for_device_with(
+                let kernel = declared::prepared(
                     &device,
-                    attention_output::Elements {
+                    &attention_output::native_entry_with(attention_output::Elements {
                         A: act.element(),
                         OW: repr.resident(&device),
-                    },
+                    }),
                     &with_matrix::<attention_output::Entry>(
                         device,
                         attention_output_specialization_on(device, &[("D", d_out), ("Q", q), ("W", w)], mapping),
@@ -4680,11 +5311,12 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                 )
                 .unwrap();
                 let out = kernel
-                    .call(attention_output::Args {
+                    .call(&charges, attention_output::Args {
                         hidden: &f32_tensor(&device, &[rows, d_out], hidden),
                         inject: &no_inject(&device, rows as u64),
                         gated: &act_tensor(&device, act, &[rows, q, w], gated),
                         output_weight: &out_weight.tensor(&device),
+                        unrounded: 0,
                         output_scale: &no_scale(&device),
                         output_bound: &absent_bound(&device),
                     })
@@ -4697,9 +5329,11 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                 let mut bound = Vec::new();
                 for r in 0..rows {
                     for n in 0..d_out {
-                        let (acc, magnitude) = dot(&out_weight.operand_rows(&gated[r * k..(r + 1) * k]), out_weight.row(n));
-                        expected.push(hidden[r * d_out + n] + act.round(acc));
-                        bound.push(rounded_bound(act, acc, magnitude));
+                        let (acc, products) = dot(&out_weight.operand_rows(&gated[r * k..(r + 1) * k]), out_weight.row(n));
+                        let (projected, value) = residual_output(act, acc, hidden[r * d_out + n]);
+                        expected.push(value);
+                        let form = out_weight.form(device.backend(), act, rows);
+                        bound.push(Float::F32.rounded(form.rounded(&products, act.float(), projected), value));
                     }
                 }
                 (expected, bound)
@@ -4713,7 +5347,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     .map(|_| act.round(rng.symmetric()))
                     .collect::<Vec<_>>();
                 if !four_b && !scoped && (rows == 3 || rows == 16) {
-                    let (_, bound) = under(rows, || reference(&hidden, &gated, rows));
+                    let (_, bound) = reference(&hidden, &gated, rows);
                     let outcome = interpret(
                         &module,
                         "attention_output",
@@ -4723,6 +5357,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                             floats(&[rows, 0], &[]),
                             activations(act, &[rows, q, w], &gated),
                             Input::Data(out_weight.oracle()),
+                            Input::I32(0),
                             // No scale, no packing bound.
                             floats(&[0], &[]),
                             floats(&[0], &[]),
@@ -4737,7 +5372,7 @@ fn attention_projections_match_their_portable_bodies_and_the_host_reference_on(
                     );
                 }
                 for &mapping in &mappings {
-                    let (expected, bound) = under(rows, || reference(&hidden, &gated, rows));
+                    let (expected, bound) = reference(&hidden, &gated, rows);
                     assert_within(
                         &format!("attention_output {repr:?} D {d_out} M {rows} {mapping:?}"),
                         &native(&hidden, &gated, rows, mapping),
@@ -4781,13 +5416,14 @@ fn scaled_projections_on_backend(backend: BackendName) {
 }
 
 fn scaled_projections_on(device: &Device) {
+    let charges = seismic::Charges::tally(device);
     /// The segments' second-level scales, query, gate, key, value: none a
     /// power of two, each distinct, so a scale bound to the wrong segment
     /// fails.
     const SCALES: [f32; 4] = [0.412_5, 0.731_2, 1.368_8, 0.207_5];
     /// The output projection's.
     const SCALE: f32 = 0.412_5;
-    let module = module();
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     // Query, gate, key and value segments of 128, 64, 64 and 64 rows over a
     // 256-wide residual; an output projection of 4 heads of 64 channels
@@ -4819,6 +5455,8 @@ fn scaled_projections_on(device: &Device) {
                     ("GR", segments[1]),
                     ("K", segments[2]),
                     ("V", segments[3]),
+                    ("IQ", 0),
+                    ("IK", 0),
                     ("QS", 1),
                     ("GS", 1),
                     ("KS", 1),
@@ -4830,31 +5468,37 @@ fn scaled_projections_on(device: &Device) {
                 .iter()
                 .map(|projection| projection.tensor(device))
                 .collect::<Vec<_>>();
+            let empty = weights[0].slice_leading(0, 0).unwrap();
             let scales = SCALES.map(|scale| f32_tensor(device, &[1], &[scale]));
-            let out = attention_project::native_for_device_with(
+            let out = declared::prepared(
                 device,
-                attention_project::Elements {
+                &attention_project::native_entry_with(attention_project::Elements {
                     NW: Element::bf16(),
                     QW: repr.resident(device),
                     GW: repr.resident(device),
                     KW: repr.resident(device),
                     VW: repr.resident(device),
+                    IQW: repr.resident(device),
+                    IKW: repr.resident(device),
                     A: act.element(),
                     Y: act.element(),
-                },
+                    IY: act.element(),
+                }),
                 &match pack {
-                    Some(pack) => with_pack(specialization, ATTENTION_PROJECT_PACKED_LAUNCH, pack),
+                    Some(pack) => with_pack::<attention_project::Entry>(specialization, pack),
                     None => specialization,
                 },
             )
             .unwrap()
-            .call(attention_project::Args {
+            .call(&charges, attention_project::Args {
                 hidden: &f32_tensor(device, &[rows, d], hidden),
                 input_norm: &bf16_norm(device, &norm),
                 query_weight: &weights[0],
                 gate_weight: &weights[1],
                 key_weight: &weights[2],
                 value_weight: &weights[3],
+                indexer_query_weight: &empty,
+                indexer_key_weight: &empty,
                 epsilon: 1e-6,
                 project_mode: 0,
                 query_scale: &scales[0],
@@ -4881,25 +5525,26 @@ fn scaled_projections_on(device: &Device) {
                     specialization,
                     &[("OW", repr.resident(device)), ("A", act.element())],
                 );
-                let out = attention_output::native_for_device_with(
+                let out = declared::prepared(
                     device,
-                    attention_output::Elements {
+                    &attention_output::native_entry_with(attention_output::Elements {
                         OW: repr.resident(device),
                         A: act.element(),
-                    },
+                    }),
                     &match pack {
                         Some(pack) => {
-                            with_pack(specialization, ATTENTION_OUTPUT_PACKED_LAUNCH, pack)
+                            with_pack::<attention_output::Entry>(specialization, pack)
                         }
                         None => specialization,
                     },
                 )
                 .unwrap()
-                .call(attention_output::Args {
+                .call(&charges, attention_output::Args {
                     hidden: &f32_tensor(device, &[rows, d], hidden),
                     inject: &no_inject(device, rows as u64),
                     gated: &act_tensor(device, act, &[rows, heads, width], gated),
                     output_weight: &output.tensor(device),
+                    unrounded: 0,
                     output_scale: &f32_tensor(device, &[1], &[SCALE]),
                     output_bound: &absent_bound(device),
                 })
@@ -4913,15 +5558,16 @@ fn scaled_projections_on(device: &Device) {
                 let (projection, scale) = (&projections[segment], SCALES[segment]);
                 let (mut expected, mut bound) = (Vec::new(), Vec::new());
                 for r in 0..rows {
-                    let (x, slack) = rms_row(act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
-                    let x = projection.operand_rows(&x);
+                    let (x, slack) = rms_row(device.backend(), act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
+                    let (x, slack) = projection.operand_rows_with_slack(&x, &slack);
                     for n in 0..segments[segment] {
-                        let (acc, magnitude) = dot(&x, projection.row(n));
-                        expected.push(act.round(scale * acc));
-                        bound.push(
-                            rounded_bound(act, scale * acc, scale * magnitude)
-                                + scale * slack_dot(&slack, projection.row(n)),
-                        );
+                        let (acc, products) = dot(&x, projection.row(n));
+                        let value = act.round(scale * acc);
+                        expected.push(value);
+                        let sums = projection.form(device.backend(), act, rows).sums(&products)
+                            + slack_dot(&slack, projection.row(n));
+                        let scaled = Float::F32.rounded(f64::from(scale.abs()) * sums, scale * acc);
+                        bound.push(act.float().rounded(scaled, value));
                     }
                 }
                 (expected, bound)
@@ -4931,9 +5577,12 @@ fn scaled_projections_on(device: &Device) {
             let (mut expected, mut bound) = (Vec::new(), Vec::new());
             for r in 0..rows {
                 for n in 0..d {
-                    let (acc, magnitude) = dot(&output.operand_rows(&gated[r * k..(r + 1) * k]), output.row(n));
-                    expected.push(hidden[r * d + n] + act.round(SCALE * acc));
-                    bound.push(rounded_bound(act, SCALE * acc, SCALE * magnitude));
+                    let (acc, products) = dot(&output.operand_rows(&gated[r * k..(r + 1) * k]), output.row(n));
+                    let (projected, value) = residual_output(act, SCALE * acc, hidden[r * d + n]);
+                    expected.push(value);
+                    let sums = output.form(device.backend(), act, rows).sums(&products);
+                    let scaled = Float::F32.rounded(f64::from(SCALE.abs()) * sums, SCALE * acc);
+                    bound.push(Float::F32.rounded(act.float().rounded(scaled, projected), value));
                 }
             }
             (expected, bound)
@@ -4961,8 +5610,11 @@ fn scaled_projections_on(device: &Device) {
                 ("GW", repr.storage()),
                 ("KW", repr.storage()),
                 ("VW", repr.storage()),
+                ("IQW", repr.storage()),
+                ("IKW", repr.storage()),
                 ("A", registry::dense(DType::BF16)),
                 ("Y", registry::dense(DType::BF16)),
+                ("IY", registry::dense(DType::BF16)),
             ],
             [
                 floats(&[rows, d], &hidden),
@@ -4970,6 +5622,10 @@ fn scaled_projections_on(device: &Device) {
             ]
             .into_iter()
             .chain(projections.iter().map(|projection| Input::Data(projection.oracle())))
+            .chain([
+                Input::Data(weight(repr, 0, d, 0, 1.0).oracle()),
+                Input::Data(weight(repr, 0, d, 0, 1.0).oracle()),
+            ])
             .chain([Input::F32(1e-6), Input::I32(0)])
             // Every segment's scale; no bound.
             .chain(SCALES.map(|scale| floats(&[1], &[scale])))
@@ -4985,13 +5641,14 @@ fn scaled_projections_on(device: &Device) {
                 floats(&[rows, 0], &[]),
                 activations(act, &[rows, heads, width], &gated),
                 Input::Data(output.oracle()),
+                Input::I32(0),
                 floats(&[1], &[SCALE]),
                 // No packing bound.
                 floats(&[0], &[]),
             ],
         );
-        let project_reference_at = under(rows, || project_reference(&hidden, rows));
-        let (_, output_bound) = under(rows, || output_reference(&hidden, &gated, rows));
+        let project_reference_at = project_reference(&hidden, rows);
+        let (_, output_bound) = output_reference(&hidden, &gated, rows);
         let projected_native = project(&hidden, rows, MAPPINGS[0], None);
         for (segment, (_, project_bound)) in project_reference_at.iter().enumerate() {
             assert_within(
@@ -5011,9 +5668,9 @@ fn scaled_projections_on(device: &Device) {
         // Every launch class against the host reference.
         for rows in rows_classes {
             let (hidden, gated) = case(rows);
-            let project_expected = under(rows, || project_reference(&hidden, rows));
+            let project_expected = project_reference(&hidden, rows);
             let (output_expected, output_bound) =
-                under(rows, || output_reference(&hidden, &gated, rows));
+                output_reference(&hidden, &gated, rows);
             for mapping in mappings {
                 let projected = project(&hidden, rows, mapping, None);
                 for (segment, (expected, bound)) in project_expected.iter().enumerate() {
@@ -5153,11 +5810,12 @@ fn metal_readout_scoped_launches_match_the_host() {
         return;
     };
     const SCOPED: [Mapping; 2] = [MAPPINGS[0], MAPPINGS[2]];
+    const CLASSES: [usize; 5] = [1, VERIFY_ROWS as usize, VERIFY_ROWS as usize + 1, 32, 128];
     let check = ReadoutCheck {
         v: 256,
         d: 256,
         reprs: &[Repr::Q6k],
-        output_classes: &[1, 8, 32, 128],
+        output_classes: &CLASSES,
         mappings: &SCOPED,
         softcap: 0.0,
         weight_scale: None,
@@ -5213,6 +5871,7 @@ fn head_logits_match_the_host(
     row_classes: &[usize],
     mappings: &[Mapping],
 ) {
+    let charges = seismic::Charges::tally(device);
     let act = Act::Bf16;
     let head = weight(repr, v, d, 81, 1.0);
     for &rows in row_classes {
@@ -5227,9 +5886,10 @@ fn head_logits_match_the_host(
             }
         }
         let values = expected.iter().map(|(value, _)| *value).collect::<Vec<_>>();
+        let form = head.form(device.backend(), act, rows);
         let bounds = expected
             .iter()
-            .map(|(_, magnitude)| reassociation(rows) * magnitude + 1e-7)
+            .map(|(_, products)| form.sums(products))
             .collect::<Vec<_>>();
         let mappings = if is_cpu(device) {
             &mappings[..1]
@@ -5241,19 +5901,19 @@ fn head_logits_match_the_host(
                 A: act.element(),
                 OW: repr.resident(device),
             });
-            let specialization = if is_cpu(device) {
-                declared::declared(device, &entry, |_| 0, &[("INT8", 0)]).unwrap()
-            } else {
-                prepared_projection_specialization_on(device, &[("V", v), ("D", d)], mapping)
-            };
-            let kernel = entry.prepare(device, &specialization).unwrap();
+            let kernel = declared::prepared(
+                device,
+                &entry,
+                &readout_project_specialization_on(device, (v, d), mapping),
+            )
+            .unwrap();
             let logits = kernel
-                .call(readout_project_rows::Args {
+                .call(&charges, readout_project_rows::Args {
                     features: &act_tensor(device, act, &[rows, d], &features),
                     weight: &head.tensor(device),
-                    token_rows: &Tensor::zeros(device, Element::i32(), &[rows as u64, 0, v as u64])
+                    token_rows: &Tensor::zeros(&charges, Element::i32(), &[rows as u64, 0, v as u64])
                         .unwrap(),
-                    weight_scale: &Tensor::zeros(device, Element::f32(), &[0]).unwrap(),
+                    weight_scale: &Tensor::zeros(&charges, Element::f32(), &[0]).unwrap(),
                     softcap: 0.0,
                 })
                 .unwrap()
@@ -5275,7 +5935,8 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
     device: &Device,
     check: &ReadoutCheck,
 ) {
-    let module = module();
+    let charges = seismic::Charges::tally(device);
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let (v, d, cap) = (check.v, check.d, check.softcap);
     for &repr in check.reprs {
@@ -5299,35 +5960,38 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
             let mut logit_bound = Vec::new();
             let mut chosen = Vec::new();
             let mut chosen_bound = Vec::new();
+            let form = head.form(device.backend(), act, outputs);
             for row in &out_rows {
                 let source = *row as usize;
-                let (x, slack) = rms_row(act, &hidden[source * d..(source + 1) * d], &norm, 1e-6);
+                let (x, slack) = rms_row(
+                    device.backend(), act, &hidden[source * d..(source + 1) * d], &norm, 1e-6,
+                );
                 features.extend_from_slice(&x);
                 feature_bound.extend_from_slice(&slack);
-                let x = head.operand_rows(&x);
+                let (x, slack) = head.operand_rows_with_slack(&x, &slack);
                 for n in 0..v {
-                    let (acc, magnitude) = dot(&x, head.row(n));
+                    let (acc, products) = dot(&x, head.row(n));
                     logits.push(acc);
-                    logit_bound.push((magnitude, 1e-7 + slack_dot(&slack, head.row(n))));
+                    logit_bound.push(form.sums(&products) + slack_dot(&slack, head.row(n)));
                 }
                 for n in &selected {
-                    let (acc, magnitude) = dot(&x, head.row(*n as usize));
+                    let (acc, products) = dot(&x, head.row(*n as usize));
                     chosen.push(acc);
-                    chosen_bound.push((magnitude, 1e-7 + slack_dot(&slack, head.row(*n as usize))));
+                    chosen_bound.push(form.sums(&products) + slack_dot(&slack, head.row(*n as usize)));
                 }
             }
             let hidden_tensor = f32_tensor(&device, &[rows, d], &hidden);
             let rows_tensor = i32_tensor(&device, &[outputs], &out_rows);
-            let features_native = readout_features_rows::native_for_device_with(
+            let features_native = declared::prepared(
                 &device,
-                readout_features_rows::Elements {
+                &readout_features_rows::native_entry_with(readout_features_rows::Elements {
                     NW: Element::bf16(),
                     A: act.element(),
-                },
+                }),
                 &formed(device, statics_on(device, &[("D", d)]), d),
             )
             .unwrap()
-            .call(readout_features_rows::Args {
+            .call(&charges, readout_features_rows::Args {
                 hidden: &one_part(&hidden_tensor),
                 norm: &bf16_norm(&device, &norm),
                 out_rows: &rows_tensor,
@@ -5349,16 +6013,15 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
             let scaled_logits = logits.iter().map(|z| z * factor).collect::<Vec<_>>();
             let scaled_logit_bound = logit_bound
                 .iter()
-                .map(|(magnitude, rest)| (magnitude * factor, rest * factor))
+                .zip(&scaled_logits)
+                .map(|(sums, z)| match check.weight_scale {
+                    Some(scale) => Float::F32.rounded(f64::from(scale.abs()) * sums, *z),
+                    None => *sums,
+                })
                 .collect::<Vec<_>>();
             // The softcap c * tanh(z / c) has slope at most 1, so a logit's
             // bound carries over; its exp form adds a few ulp of c.
-            let bounds = |terms: &[(f32, f32)]| {
-                terms
-                    .iter()
-                    .map(|(magnitude, rest)| reassociation(outputs) * magnitude + rest + 1e-6 * cap)
-                    .collect::<Vec<_>>()
-            };
+            let bounds = |logits: &[f64]| logits.iter().map(|bound| bound + 1e-6 * f64::from(cap)).collect::<Vec<_>>();
             let capped = |values: &[f32]| {
                 values
                     .iter()
@@ -5388,17 +6051,17 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
                     specialization,
                     &[("NW", Element::bf16()), ("OW", repr.resident(&device)), ("A", act.element())],
                 );
-                let head_native = readout_head_rows::native_for_device_with(
+                let head_native = declared::prepared(
                     &device,
-                    readout_head_rows::Elements {
+                    &readout_head_rows::native_entry_with(readout_head_rows::Elements {
                         NW: Element::bf16(),
                         OW: repr.resident(&device),
                         A: act.element(),
-                    },
+                    }),
                     &specialization,
                 )
                 .unwrap()
-                .call(readout_head_rows::Args {
+                .call(&charges, readout_head_rows::Args {
                     hidden: &hidden_tensor,
                     norm: &bf16_norm(&device, &norm),
                     weight: &head.tensor(&device),
@@ -5418,17 +6081,17 @@ fn readout_entries_match_their_portable_bodies_and_the_host_reference_on(
                     &capped(&scaled_logits),
                     &bounds(&scaled_logit_bound),
                 );
-                let selected_native = readout_selected_rows::native_for_device_with(
+                let selected_native = declared::prepared(
                     &device,
-                    readout_selected_rows::Elements {
+                    &readout_selected_rows::native_entry_with(readout_selected_rows::Elements {
                         NW: Element::bf16(),
                         OW: repr.resident(&device),
                         A: act.element(),
-                    },
-                    &readout_projection_specialization_on(device, &[("V", v), ("D", d)], mapping),
+                    }),
+                    &readout_selected_specialization_on(device, &[("V", v), ("D", d)], mapping),
                 )
                 .unwrap()
-                .call(readout_selected_rows::Args {
+                .call(&charges, readout_selected_rows::Args {
                     hidden: &hidden_tensor,
                     norm: &bf16_norm(&device, &norm),
                     weight: &head.tensor(&device),
@@ -5530,8 +6193,7 @@ fn uniform_values(count: usize, seed: u64, scale: f32) -> Vec<f32> {
 /// rows. (CUDA's mma16 tables: `cuda_projection.rs`.)
 #[test]
 fn embedding_rows_read_the_slots_their_directory_names() {
-    let catalog = seismic::Devices::discover(&[]).unwrap();
-    let module = module();
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let (v, d) = (300usize, 512usize);
     // Logical rows past the table's slots; every third has a slot.
@@ -5545,27 +6207,21 @@ fn embedding_rows_read_the_slots_their_directory_names() {
             }
         })
         .collect::<Vec<_>>();
-    for backend in [BackendName::Metal, BackendName::Vulkan, BackendName::Cpu] {
-        let device = match catalog.open_backend(backend) {
-            Ok(device) => device,
-            Err(error) if backend != BackendName::Cpu => {
-                eprintln!("gathered rows: {backend:?} unavailable: {error}");
-                continue;
-            }
-            Err(error) => panic!("gathered rows: CPU unavailable: {error}"),
-        };
+    for device in seismic_native_tests::devices(&[BackendName::Metal, BackendName::Vulkan, BackendName::Cpu]) {
+        let backend = device.backend();
+        let charges = seismic::Charges::tally(&device);
         eprintln!("gathered rows: testing {backend:?}");
         let directory = i32_tensor(&device, &[logical, 1], &directory_values);
         let direct = i32_tensor(&device, &[0, 1], &[]);
         for repr in [Repr::Q4k, Repr::Q6k, Repr::Bf16] {
             let table = weight(repr, v, d, 91, 8.0);
             let resident = table.tensor(&device);
-            let kernel = embedding_rows::native_for_device_with(
+            let kernel = declared::prepared(
                 &device,
-                embedding_rows::Elements {
+                &embedding_rows::native_entry_with(embedding_rows::Elements {
                     EW: repr.resident(&device),
                     A: act.element(),
-                },
+                }),
                 &statics_on(&device, &[("D", d)]),
             )
             .unwrap();
@@ -5586,7 +6242,7 @@ fn embedding_rows_read_the_slots_their_directory_names() {
                     .collect::<Vec<_>>();
                 let read = |pairs: &[i32], directory: &Tensor| {
                     let out = kernel
-                        .call(embedding_rows::Args {
+                        .call(&charges, embedding_rows::Args {
                             table: &resident,
                             tokens: &i32_tensor(&device, &[rows, 2], pairs),
                             directory,
@@ -5652,7 +6308,8 @@ fn bf16_embedding_rows_decode_exactly_as_the_portable_body() {
 
 /// A gather of `repr` rows decodes them exactly as the portable body.
 fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: Repr) {
-    let module = module();
+    let charges = seismic::Charges::tally(device);
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let (v, d) = (300usize, 2560usize);
     let table = weight(repr, v, d, 90, 8.0);
@@ -5665,16 +6322,16 @@ fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: 
             .iter()
             .flat_map(|token| [*token, 0])
             .collect::<Vec<_>>();
-        let out = embedding_rows::native_for_device_with(
+        let out = declared::prepared(
             &device,
-            embedding_rows::Elements {
+            &embedding_rows::native_entry_with(embedding_rows::Elements {
                 EW: repr.resident(&device),
                 A: act.element(),
-            },
+            }),
             &statics_on(device, &[("D", d)]),
         )
         .unwrap()
-        .call(embedding_rows::Args {
+        .call(&charges, embedding_rows::Args {
             table: &table.tensor(&device),
             tokens: &i32_tensor(&device, &[rows, 2], &pairs),
             directory: &i32_tensor(&device, &[0, 1], &[]),
@@ -5690,16 +6347,16 @@ fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: 
         // The scaled (Gemma, √D) and normalized (Muse, weightless RMS)
         // forms: the square sum reassociates, so within an A rounding.
         for (scale, normalize) in [(39.191835f32, 0), (1.0, 1)] {
-            let transformed = embedding_rows::native_for_device_with(
+            let transformed = declared::prepared(
                 &device,
-                embedding_rows::Elements {
+                &embedding_rows::native_entry_with(embedding_rows::Elements {
                     EW: repr.resident(&device),
                     A: act.element(),
-                },
+                }),
                 &statics_on(device, &[("D", d)]),
             )
             .unwrap()
-            .call(embedding_rows::Args {
+            .call(&charges, embedding_rows::Args {
                 table: &table.tensor(&device),
                 tokens: &i32_tensor(&device, &[rows, 2], &pairs),
                 directory: &i32_tensor(&device, &[0, 1], &[]),
@@ -5708,7 +6365,7 @@ fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: 
                 epsilon: 1e-5,
             })
             .unwrap();
-            let (values, bound): (Vec<f32>, Vec<f32>) = tokens
+            let (values, bound): (Vec<f32>, Vec<f64>) = tokens
                 .iter()
                 .flat_map(|t| {
                     let row = table
@@ -5726,7 +6383,7 @@ fn embedding_rows_decode_exactly_as_the_portable_body_on(device: &Device, repr: 
                         1.0
                     };
                     row.into_iter()
-                        .map(move |v| (act.round(v * inverse), (v * inverse).abs() / 128.0))
+                        .map(move |v| (act.round(v * inverse), f64::from((v * inverse).abs()) / 128.0))
                         .collect::<Vec<_>>()
                 })
                 .unzip();
@@ -5790,6 +6447,28 @@ fn dense_output_at_partial_block_widths(format: Format) {
     }
 }
 
+/// The readout head over rows of `format` whose K is not a multiple of 256, at
+/// each model width whole blocks of it fill: the matrix GEMV is admitted only
+/// where its blocks are whole, so the head still matches the host reference.
+fn readout_head_at_partial_block_widths(format: Format) {
+    let reprs: &'static [Repr] = Box::leak(Box::new([Repr::of(format)]));
+    for device in devices() {
+        for d in format.partial_block_widths() {
+            let check = ReadoutCheck {
+                v: 40,
+                d,
+                reprs,
+                output_classes: &ROW_CLASSES,
+                mappings: &MAPPINGS[..1],
+                softcap: 0.0,
+                weight_scale: None,
+                portable: false,
+            };
+            readout_entries_match_their_portable_bodies_and_the_host_reference_on(&device, &check);
+        }
+    }
+}
+
 fn embedding_rows_decode_exactly_as_the_portable_body(format: Format) {
     for device in devices() {
         embedding_rows_decode_exactly_as_the_portable_body_on(&device, Repr::of(format));
@@ -5799,11 +6478,12 @@ fn embedding_rows_decode_exactly_as_the_portable_body(format: Format) {
 gguf_format_tests! {
     rows16;
     every: [dense_output_matches_its_portable_body_and_the_host_reference];
-    partial_block: [dense_output_at_partial_block_widths];
+    partial_block: [dense_output_at_partial_block_widths readout_head_at_partial_block_widths];
     own_storage: [
         embedding_rows_decode_exactly_as_the_portable_body
         metal_tall_and_packed_project_rows_agree_with_the_staged_form
         metal_packed_dense_output_agrees_with_the_staged_form
+        metal_packed_non_finite_runs_make_only_their_tokens_nan
         packing_bound_matches_its_portable_body
     ];
 }
@@ -5811,7 +6491,7 @@ gguf_format_tests! {
 /// An F8_E4M3 weight under its UE8M0 grid (mxfp8g32) at DeepSeek V4.1
 /// Flash's attention shapes, `wq_b` `[32768, 1280]` and `wo_b` `[5120,
 /// 8192]`, projects a decode row (GEMV) and a verify block (GEMM) within
-/// the reassociation bound of the F32 host reference
+/// the bound of its form against the F32 host reference
 /// (`fp8_projections_match_the_host_reference`).
 #[test]
 fn mxfp8_projections_at_deepseek_v41_shapes_match_the_host_reference() {
@@ -5822,7 +6502,7 @@ fn mxfp8_projections_at_deepseek_v41_shapes_match_the_host_reference() {
 /// shapes, a routed expert's down `[4096, 2048]`, the dense FFN's down
 /// `[4096, 12288]` and MLA's `q_b` `[16384, 1536]`, projects a decode row
 /// (GEMV), a verify block and a prefill block (GEMMs) within the
-/// reassociation bound of the F32 host reference
+/// bound of its form against the F32 host reference
 /// (`fp8_projections_match_the_host_reference`).
 #[test]
 fn fp8g128_projections_at_glm_shapes_match_the_host_reference() {
@@ -5835,7 +6515,7 @@ fn fp8g128_projections_at_glm_shapes_match_the_host_reference() {
 
 /// `format`'s `[h, f]` weights of `shapes` (each with its seed) project
 /// blocks of each of `rows` rows on every device within the
-/// reassociation bound of the F32 host reference. The weight's rows repeat
+/// bound of its form against the F32 host reference. The weight's rows repeat
 /// a host-built 509 (prime, so no tile or row block repeats with them),
 /// which the host decodes in seconds rather than the whole matrix's tens of
 /// minutes.
@@ -5852,10 +6532,9 @@ fn fp8_projections_match_the_host_reference(format: Format, shapes: &[(usize, us
             let product = (0..rows * f)
                 .map(|_| act.round(rng.symmetric()))
                 .collect::<Vec<_>>();
-            let (expected, bound) = under(rows, || {
-                dense_output_reference(act, &down, &residual, &product, &out_rows)
-            });
             for device in devices() {
+                let (expected, bound) =
+                    dense_output_reference(device.backend(), act, &down, &residual, &product, &out_rows);
                 let native = dense_output_native(
                     &device, act, &down, &residual, rows, &product, &out_rows, mapping,
                 );
@@ -5885,6 +6564,7 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let act = Act::Bf16;
     let (d, q, w) = (5120usize, 8usize, 1024usize);
     let weight = periodic_weight(Repr::Gguf(Format::F8_E4M3), d, q * w, 82);
@@ -5910,6 +6590,7 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
             inject: &inject,
             gated: &gated,
             output_weight: &output_weight,
+            unrounded: 0,
             output_scale: &scale,
             output_bound: &bound,
         }],
@@ -5922,16 +6603,17 @@ fn mxfp8_attention_output_decode_row_at_deepseek_v41_wo_b_times() {
             spec.with_static(name, value as u64)
         });
     let result = attention_output::native_tune_with(
-        &device,
+        &charges,
         attention_output::Elements {
             OW: weight.repr.resident(&device),
             A: act.element(),
         },
         &statics,
         vec![point],
-        seismic::NumericalRequirement::RoundingSteps {
-            alpha: 8.,
+        seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: seismic::MARGIN_BITS,
             activation: Some(seismic::DType::BF16),
+            weight_noise: None,
         },
         seismic::Strategy::Survey(seismic::SurveyPlan {
             samples: 15,
@@ -5993,19 +6675,23 @@ fn query_key_project(
     epsilon: f32,
     mapping: Mapping,
 ) -> (Tensor, Vec<f32>) {
+    let charges = seismic::Charges::tally(device);
     let d = query.k;
     let element = query.repr.resident(device);
-    let kernel = attention_project::native_for_device_with(
+    let kernel = declared::prepared(
         device,
-        attention_project::Elements {
+        &attention_project::native_entry_with(attention_project::Elements {
             NW: Element::bf16(),
             QW: element,
             GW: element,
             KW: element,
             VW: element,
+            IQW: element,
+            IKW: element,
             A: act.element(),
             Y: act.element(),
-        },
+            IY: act.element(),
+        }),
         &attention_project_specialization_on(
             device,
             &[
@@ -6014,21 +6700,25 @@ fn query_key_project(
                 ("GR", 0),
                 ("K", key.map_or(0, |key| key.rows)),
                 ("V", 0),
+                ("IQ", 0),
+                ("IK", 0),
             ],
             mapping,
         ),
     )
     .unwrap();
-    let empty = Tensor::from_host(device, element, &[0, d as u64], &[]).unwrap();
+    let empty = Tensor::from_host(&charges, element, &[0, d as u64], &[]).unwrap();
     let key_weight = key.map_or_else(|| empty.clone(), |key| key.tensor(device));
     let out = kernel
-        .call(attention_project::Args {
+        .call(&charges, attention_project::Args {
             hidden,
             input_norm: &bf16_norm(device, norm),
             query_weight: &query.tensor(device),
             gate_weight: &empty,
             key_weight: &key_weight,
             value_weight: &empty,
+            indexer_query_weight: &empty,
+            indexer_key_weight: &empty,
             epsilon,
             project_mode: 0,
             query_scale: &no_scale(device),
@@ -6047,28 +6737,28 @@ fn query_key_project(
 /// One normed projection's host reference over `rows` rows of `x`
 /// (`[rows, weight.k]`): each row's RMS under `norm` rounded to the
 /// activation, then its F32 dot with each of the weight's periodic rows,
-/// rounded; with each output's bound (reassociation, one rounding flip, and
-/// the normed row's rounding flips).
+/// rounded; with each output's bound on `backend` (its form's and the
+/// normed row's rounding flips).
 fn normed_projection_reference(
+    backend: BackendName,
     act: Act,
     x: &[f32],
     rows: usize,
     norm: &[f32],
     epsilon: f32,
     weight: &Weight,
-) -> (Vec<f32>, Vec<f32>) {
+) -> (Vec<f32>, Vec<f64>) {
     let k = weight.k;
+    let form = weight.form(backend, act, rows);
     let (mut expected, mut bound) = (Vec::new(), Vec::new());
     for r in 0..rows {
-        let (normed, slack) = rms_row(act, &x[r * k..(r + 1) * k], norm, epsilon);
-        let normed = weight.operand_rows(&normed);
+        let (normed, slack) = rms_row(backend, act, &x[r * k..(r + 1) * k], norm, epsilon);
+        let (normed, slack) = weight.operand_rows_with_slack(&normed, &slack);
         let period = (0..weight.rows.min(PERIOD))
             .map(|n| {
-                let (acc, magnitude) = dot(&normed, weight.row(n));
-                (
-                    act.round(acc),
-                    rounded_bound(act, acc, magnitude) + slack_dot(&slack, weight.row(n)),
-                )
+                let (acc, products) = dot(&normed, weight.row(n));
+                let value = act.round(acc);
+                (value, form.rounded(&products, act.float(), value) + slack_dot(&slack, weight.row(n)))
             })
             .collect::<Vec<_>>();
         for n in 0..weight.rows {
@@ -6091,7 +6781,8 @@ fn grouped_devices() -> Vec<Device> {
 
 /// `project_rows` over a `groups`-group weight at its default
 /// specialization (activation rows in, F32 rows out, no scale or bound),
-/// with Metal's GEMM past 64 rows and Vulkan's past 8 split `split` ways.
+/// with Metal's GEMM past 64 rows and Vulkan's past 8 split `split` ways,
+/// and Metal's TALL form `tall` where given.
 fn grouped_project_rows_native(
     device: &Device,
     act: Act,
@@ -6099,7 +6790,9 @@ fn grouped_project_rows_native(
     groups: usize,
     source: &[f32],
     split: u64,
+    tall: Option<u64>,
 ) -> Vec<f32> {
+    let charges = seismic::Charges::tally(device);
     let (k, n) = (weight.k, weight.rows / groups);
     let rows = source.len() / (groups * k);
     let elements = || project_rows::Elements {
@@ -6121,12 +6814,19 @@ fn grouped_project_rows_native(
         BackendName::Metal | BackendName::Vulkan => statics.with_param("SPLIT", split),
         _ => statics,
     };
+    let statics = match tall {
+        Some(tall) => statics.with_param("TALL", tall),
+        None => statics,
+    };
+    // Exact reference form (`INT8 = 0`, `PACK = 0`) matching `Form::projection`'s
+    // exact-operand bound; CPU's default specialization enables `INT8 = 1`
+    // (quantized activations) for `Bf16` weights.
     let specialization = implementation
-        .default_specialization(&statics)
-        .unwrap_or_else(|error| panic!("{:?} grouped default: {error:?}", device.backend()));
-    let kernel = project_rows::native_for_device_with(device, elements(), &specialization).unwrap();
+        .reference_specialization(&statics)
+        .unwrap_or_else(|error| panic!("{:?} grouped reference: {error:?}", device.backend()));
+    let kernel = declared::prepared(device, &project_rows::native_entry_with(elements()), &specialization).unwrap();
     let out = kernel
-        .call(project_rows::Args {
+        .call(&charges, project_rows::Args {
             source: &act_tensor(device, act, &[rows, groups * k], source),
             weight: &weight.tensor(device),
             weight_scale: &no_scale(device),
@@ -6139,17 +6839,17 @@ fn grouped_project_rows_native(
 
 /// The independent host reference of a grouped projection: output column
 /// g * N + j of row r is the ordered F32 dot of the row's run g (columns
-/// g * K ..) with weight row g * N + j, under the reassociation bound.
-fn grouped_reference(weight: &Weight, groups: usize, source: &[f32]) -> (Vec<f32>, Vec<f32>) {
+/// g * K ..) with weight row g * N + j, under the bound of `form`.
+fn grouped_reference(weight: &Weight, groups: usize, source: &[f32], form: Form) -> (Vec<f32>, Vec<f64>) {
     let (k, n) = (weight.k, weight.rows / groups);
     let mut expected = Vec::new();
     let mut bound = Vec::new();
     for run in source.chunks_exact(k).map(|run| weight.operand_rows(run)) {
         let group = expected.len() / n % groups;
         for j in 0..n {
-            let (acc, magnitude) = dot(&run, weight.row(group * n + j));
+            let (acc, products) = dot(&run, weight.row(group * n + j));
             expected.push(acc);
-            bound.push(reassociation_bound(magnitude) + 1e-7);
+            bound.push(form.sums(&products));
         }
     }
     (expected, bound)
@@ -6183,13 +6883,12 @@ fn low_rank_query_at_deepseek_v41_shapes_matches_the_host_reference() {
             let x = (0..rows * HIDDEN)
                 .map(|_| rng.symmetric() * 2.0)
                 .collect::<Vec<_>>();
-            let (qr_expected, qr_bound) = under(rows, || {
-                normed_projection_reference(act, &x, rows, &input_norm, EPSILON, &down)
-            });
-            let (key_expected, key_bound) = under(rows, || {
-                normed_projection_reference(act, &x, rows, &input_norm, EPSILON, &key)
-            });
             for device in devices() {
+                let charges = seismic::Charges::tally(&device);
+                let (qr_expected, qr_bound) =
+                    normed_projection_reference(device.backend(), act, &x, rows, &input_norm, EPSILON, &down);
+                let (key_expected, key_bound) =
+                    normed_projection_reference(device.backend(), act, &x, rows, &input_norm, EPSILON, &key);
                 let label = format!("{} M {rows} on {:?}", repr.name(), device.backend());
                 let hidden = f32_tensor(&device, &[rows, HIDDEN], &x);
                 let (qr, keys) = query_key_project(
@@ -6214,20 +6913,20 @@ fn low_rank_query_at_deepseek_v41_shapes_matches_the_host_reference() {
                         fixed.with_static(name.clone(), *extent)
                     },
                 );
-                let widen = widen_rows::native_for_device_with(
+                let widen = declared::prepared(
                     &device,
-                    widen_rows::Elements { A: act.element() },
+                    &widen_rows::native_entry_with(widen_rows::Elements { A: act.element() }),
                     &implementation.default_specialization(&fixed).unwrap(),
                 )
                 .unwrap();
-                let widened = widen.call(widen_rows::Args { rows: &qr }).unwrap().value;
+                let widened = widen.call(&charges, widen_rows::Args { rows: &qr }).unwrap().value;
                 assert_eq!(read_f32(&widened), qr_values, "widened qr {label}");
                 let (query, _) = query_key_project(
                     &device, act, &widened, &query_norm, &up, None, EPSILON, MAPPINGS[0],
                 );
-                let (expected, bound) = under(rows, || {
-                    normed_projection_reference(act, &qr_values, rows, &query_norm, EPSILON, &up)
-                });
+                let (expected, bound) = normed_projection_reference(
+                    device.backend(), act, &qr_values, rows, &query_norm, EPSILON, &up,
+                );
                 assert_within(&format!("query {label}"), &read_act(act, &query), &expected, &bound);
             }
         }
@@ -6241,7 +6940,7 @@ fn low_rank_query_at_deepseek_v41_shapes_matches_the_host_reference() {
 /// decides it) equals them too.
 #[test]
 fn grouped_project_rows_matches_its_portable_body_and_the_per_group_products() {
-    let module = module();
+    let module = crate::common::kernels();
     let act = Act::Bf16;
     let (groups, n, k) = (3usize, 40usize, 256usize);
     for repr in [Repr::Bf16, Repr::Gguf(Format::F8_E4M3)] {
@@ -6251,7 +6950,7 @@ fn grouped_project_rows_matches_its_portable_body_and_the_per_group_products() {
             let source = (0..rows * groups * k)
                 .map(|_| act.round(rng.symmetric()))
                 .collect::<Vec<_>>();
-            let (expected, bound) = under(rows, || grouped_reference(&weight, groups, &source));
+            let (expected, bound) = grouped_reference(&weight, groups, &source, Form::F32);
             if rows == 3 {
                 let outcome = interpret(
                     &module,
@@ -6272,6 +6971,9 @@ fn grouped_project_rows_matches_its_portable_body_and_the_per_group_products() {
                 assert_within(&format!("grouped portable body {repr:?} M {rows}"), &oracle, &expected, &bound);
             }
             for device in grouped_devices() {
+                let (expected, bound) = grouped_reference(
+                    &weight, groups, &source, weight.form(device.backend(), act, rows),
+                );
                 // Each split of the GEMM (Metal's and Vulkan's SPLIT; the
                 // CPU native has none).
                 let splits: &[u64] = match device.backend() {
@@ -6279,7 +6981,7 @@ fn grouped_project_rows_matches_its_portable_body_and_the_per_group_products() {
                     _ => &[1, 2, 4],
                 };
                 for &split in splits {
-                    let native = grouped_project_rows_native(&device, act, &weight, groups, &source, split);
+                    let native = grouped_project_rows_native(&device, act, &weight, groups, &source, split, None);
                     assert_within(
                         &format!(
                             "grouped project_rows {repr:?} M {rows} split {split} on {:?}",
@@ -6290,14 +6992,86 @@ fn grouped_project_rows_matches_its_portable_body_and_the_per_group_products() {
                         &bound,
                     );
                 }
+                // Also verify CPU's default specialization (`INT8 = 1` where
+                // admitted, exercising Q8 / AMX-BF16 / AMX-INT8 grouped paths).
+                if device.backend() == BackendName::Cpu {
+                    let charges = seismic::Charges::tally(&device);
+                    let elements = || project_rows::Elements {
+                        A: act.element(),
+                        W: weight.repr.resident(&device),
+                        Y: Element::f32(),
+                    };
+                    let implementation = seismic::generated::native_offered::<project_rows::Entry>(
+                        &device,
+                        project_rows::native_entry_with(elements()).elements(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let statics = [("G", groups), ("K", k), ("N", n), ("WS", 0), ("WB", 0)]
+                        .into_iter()
+                        .filter(|(name, _)| implementation.implementation().statics.iter().any(|declared| declared == name))
+                        .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(name, value as u64));
+                    let default_spec = implementation
+                        .default_specialization(&statics)
+                        .expect("CPU grouped default");
+                    let out = declared::prepared(&device, &project_rows::native_entry_with(elements()), &default_spec)
+                        .unwrap()
+                        .call(&charges, project_rows::Args {
+                            source: &act_tensor(&device, act, &[rows, groups * k], &source),
+                            weight: &weight.tensor(&device),
+                            weight_scale: &no_scale(&device),
+                            weight_bound: &absent_bound(&device),
+                        })
+                        .unwrap()
+                        .value;
+                    let approx = read_f32(&out);
+                    let err_sq: f32 = expected.iter().zip(&approx).map(|(a, b)| (a - b).powi(2)).sum();
+                    let ref_sq: f32 = expected.iter().map(|v| v.powi(2)).sum();
+                    assert!(
+                        err_sq <= 0.05f32.powi(2) * ref_sq,
+                        "grouped project_rows default {repr:?} M {rows} on Cpu relative error {}",
+                        (err_sq / ref_sq).sqrt()
+                    );
+                }
             }
         }
     }
 }
 
+/// Metal's grouped `project_rows` past 64 rows on the tall GEMM equals its
+/// staged tiles bit for bit (they sum each output in the same K order),
+/// where a group's addressing could break it: three groups of 40 weight rows
+/// (a partial 32-row tall tile) over 256 columns at 70 rows (a partial
+/// 64-row fragment tile), so each group's relaid rows and outputs lie at
+/// its own offsets.
+#[test]
+fn metal_grouped_tall_project_rows_equals_its_staged_tiles() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let act = Act::Bf16;
+    let (groups, n, k, rows) = (3usize, 40usize, 256usize, 70usize);
+    for repr in [Repr::Bf16, Repr::Gguf(Format::F8_E4M3)] {
+        let weight = weight(repr, groups * n, k, 91, 1.0);
+        let mut rng = Rng::new(170);
+        let source = (0..rows * groups * k)
+            .map(|_| act.round(rng.symmetric()))
+            .collect::<Vec<_>>();
+        let tiled = |tall| grouped_project_rows_native(&device, act, &weight, groups, &source, 1, Some(tall));
+        let (tall, staged) = (tiled(1), tiled(0));
+        assert!(
+            tall.iter().zip(&staged).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "grouped project_rows {repr:?} M {rows}: the tall GEMM differs from the staged tiles"
+        );
+    }
+}
+
 /// DeepSeek V4.1 Flash's grouped attention output `wo_a` (8 groups, each
 /// `[1024, 4096]`, over a `[rows, 32768]` input) projects a decode row and a
-/// 17-row prefill within the reassociation bound of the per-group F32 host
+/// 17-row prefill within the bound of its form against the per-group F32 host
 /// products, over F8_E4M3 under its grid (mxfp8g32) and BF16. The weight is
 /// periodic (`periodic_weight`): N = 1024 is no multiple of the period, so
 /// every group's block differs. Only the GPU devices run this shape: the
@@ -6320,9 +7094,11 @@ fn grouped_projection_at_deepseek_v41_wo_a_matches_the_per_group_products() {
             let source = (0..rows * groups * k)
                 .map(|_| act.round(rng.symmetric()))
                 .collect::<Vec<_>>();
-            let (expected, bound) = under(rows, || grouped_reference(&weight, groups, &source));
             for device in &devices {
-                let native = grouped_project_rows_native(device, act, &weight, groups, &source, 1);
+                let (expected, bound) = grouped_reference(
+                    &weight, groups, &source, weight.form(device.backend(), act, rows),
+                );
+                let native = grouped_project_rows_native(device, act, &weight, groups, &source, 1, None);
                 assert_within(
                     &format!("wo_a {repr:?} M {rows} on {:?}", device.backend()),
                     &native,
@@ -6339,13 +7115,15 @@ fn grouped_projection_at_deepseek_v41_wo_a_matches_the_per_group_products() {
 #[test]
 fn metal_convolved_matrix_columns_match_host() {
     use magnitude_kernels::gated_delta_project_convolved;
-    use seismic::{SlabRegion, SlabTensor};
+    use seismic::SlabRegion;
+    let launch = common::metal_launch::<gated_delta_project_convolved::Entry>;
     let Some(device) = devices()
         .into_iter()
         .find(|d| d.backend() == BackendName::Metal)
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let act = Act::Bf16;
     let (h, nk, nv, w, c, banks, tape) =
         (512usize, 1usize, 2usize, 33usize, 4usize, 5usize, 3usize);
@@ -6373,26 +7151,28 @@ fn metal_convolved_matrix_columns_match_host() {
             .iter()
             .map(|v| v.tensor(&device))
             .collect::<Vec<_>>();
-        for rows in [8usize, 13] {
+        for rows in [VERIFY_ROWS as usize + 1, 16] {
             let hidden = uniform_values(rows * h, rows as u64, 1.0);
-            let (expected, bound) = under(rows, || {
+            let (expected, bound) = {
                 let mut expected = Vec::new();
                 let mut bound = Vec::new();
                 for row in hidden.chunks_exact(h) {
-                    let (x, slack) = rms_row(act, row, &norm, 1e-6);
+                    let (x, slack) = rms_row(device.backend(), act, row, &norm, 1e-6);
                     for wt in &weights {
                         let x = wt.operand_rows(&x);
                         for n in 0..wt.rows {
-                            let (acc, magnitude) = dot(&x, wt.row(n));
-                            expected.push(act.round(acc));
+                            let (acc, products) = dot(&x, wt.row(n));
+                            let value = act.round(acc);
+                            expected.push(value);
                             bound.push(
-                                rounded_bound(act, acc, magnitude) + slack_dot(&slack, wt.row(n)),
+                                wt.form(device.backend(), act, rows).rounded(&products, act.float(), value)
+                                    + slack_dot(&slack, wt.row(n)),
                             );
                         }
                     }
                 }
                 (expected, bound)
-            });
+            };
             // (lo, count, stop, source bank, source tape, target bank).
             // The final row is padding and must publish a zero convolution.
             let slots = [
@@ -6409,18 +7189,16 @@ fn metal_convolved_matrix_columns_match_host() {
             let previous_tape = i32_tensor(&device, &[2], &[2, 1]);
             let following = i32_tensor(&device, &[2], &[3, 4]);
             for parts in [1u64, 2, 4] {
-                let mut slabs = SlabTensor::new(
+                let slabs = crate::common::slab_tensor(
                     &device,
                     2,
                     banks as u64,
-                    vec![SlabRegion {
+                    &vec![SlabRegion {
                         element: act.element(),
                         row_shape: vec![window_rows as u64, channels as u64],
-                    }],
-                )
-                .unwrap();
+                    }]);
                 for slab in 0..banks.div_ceil(2) {
-                    slabs.add_slab().unwrap();
+                    slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
                     let start = slab * 2;
                     let count = 2.min(banks - start);
                     slabs
@@ -6441,15 +7219,15 @@ fn metal_convolved_matrix_columns_match_host() {
                     ),
                     h,
                 )
-                .with_param("BATCH_FROM", 3)
-                .with_launch_param(2, "BATCH_SIMDGROUPS", 8)
-                .with_launch_param(2, "BATCH_ROWS", 2)
-                .with_launch_param(2, "BATCH_PARTS", parts);
-                for launch in [1, 3, 4] {
+                .with_param("LANES", 16)
+                .with_param("TILED", 0)
+                .with_launch_param(launch("batch"), "BATCH_SIMDGROUPS", 8)
+                .with_launch_param(launch("batch"), "BATCH_ROWS", 2)
+                .with_launch_param(launch("batch"), "BATCH_PARTS", parts);
+                for gemv in ["gemv", "gemv_rows", "gemv_pair"] {
                     spec = spec
-                        .with_launch_param(launch, "SIMDGROUPS", 8)
-                        .with_launch_param(launch, "ROWS", 2)
-                        .with_launch_param(launch, "LANES", 16);
+                        .with_launch_param(launch(gemv), "SIMDGROUPS", 8)
+                        .with_launch_param(launch(gemv), "ROWS", 2);
                 }
                 let spec = with_matrix::<gated_delta_project_convolved::Entry>(
                     &device,
@@ -6463,20 +7241,20 @@ fn metal_convolved_matrix_columns_match_host() {
                         ("A", act.element()),
                     ],
                 );
-                let output = gated_delta_project_convolved::native_for_device_with(
+                let output = declared::prepared(
                     &device,
-                    gated_delta_project_convolved::Elements {
+                    &gated_delta_project_convolved::native_entry_with(gated_delta_project_convolved::Elements {
                         NW: act.element(),
                         QW: reprs[0].resident(&device),
                         GW: reprs[1].resident(&device),
                         AW: reprs[2].resident(&device),
                         BW: reprs[3].resident(&device),
                         A: act.element(),
-                    },
+                    }),
                     &spec,
                 )
                 .unwrap()
-                .call(gated_delta_project_convolved::Args {
+                .call(&charges, gated_delta_project_convolved::Args {
                     hidden: &f32_tensor(&device, &[rows, h], &hidden),
                     input_norm: &bf16_norm(&device, &norm),
                     qkv_weight: &tensors[0],
@@ -6543,7 +7321,7 @@ fn metal_convolved_matrix_columns_match_host() {
                 // Same F32 tap chain; allow the host/Metal exponential's final rounding.
                 let convolution_bound = expected_convolved
                     .iter()
-                    .map(|v| 2e-6 * v.abs() + 1e-7)
+                    .map(|v| 2e-6 * f64::from(v.abs()) + 1e-7)
                     .collect::<Vec<_>>();
                 assert_within(
                     &format!("{label}: convolution"),
@@ -6564,6 +7342,7 @@ fn metal_absent_query_projection_preserves_key_value() {
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (d, q, kv) = (256usize, 256usize, 64usize);
     for rows in [1usize, 2, 7, 128] {
         let mut rng = Rng::new(776);
@@ -6583,31 +7362,38 @@ fn metal_absent_query_projection_preserves_key_value() {
                     ("GR", 0),
                     ("K", kv),
                     ("V", kv),
+                    ("IQ", 0),
+                    ("IK", 0),
                 ],
                 gemm_mapping(64, 64, 1),
             );
-            let kernel = attention_project::native_for_device_with(
+            let kernel = declared::prepared(
                 &device,
-                attention_project::Elements {
+                &attention_project::native_entry_with(attention_project::Elements {
                     NW: Element::bf16(),
                     QW: Element::bf16(),
                     GW: Element::bf16(),
                     KW: Element::bf16(),
                     VW: Element::bf16(),
+                    IQW: Element::bf16(),
+                    IKW: Element::bf16(),
                     A: Element::bf16(),
                     Y: Element::bf16(),
-                },
+                    IY: Element::bf16(),
+                }),
                 &spec,
             )
             .unwrap();
             let out = kernel
-                .call(attention_project::Args {
+                .call(&charges, attention_project::Args {
                     hidden: &hidden,
                     input_norm: &norm,
                     query_weight: if absent { &empty } else { &query },
                     gate_weight: &empty,
                     key_weight: &key,
                     value_weight: &value,
+                    indexer_query_weight: &empty,
+                    indexer_key_weight: &empty,
                     epsilon: 1e-6,
                     project_mode: if absent { 0 } else { 1 },
                     query_scale: &no_scale(&device),
@@ -6639,41 +7425,43 @@ fn metal_attention_output_matrix_matches_host() {
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (d, q, w) = (131usize, 4usize, 128usize);
     let k = q * w;
     for act in [Act::Bf16, Act::F16] {
         for repr in [Repr::Q4k, Repr::Q5k, Repr::Q6k, Repr::Q8] {
             let weights = weight(repr, d, k, 714, 1.0);
-            for rows in [8usize, 13] {
+            for rows in [VERIFY_ROWS as usize + 1, 16] {
                 let hidden = uniform_values(rows * d, 715, 1.0);
                 let gated = uniform_values(rows * k, 716, 1.0)
                     .into_iter()
                     .map(|v| act.round(v))
                     .collect::<Vec<_>>();
-                let (expected, bound) = under(rows, || {
+                let (expected, bound) = {
+                    let form = weights.form(device.backend(), act, rows);
                     let mut expected = Vec::new();
                     let mut bound = Vec::new();
                     for r in 0..rows {
                         for n in 0..d {
-                            let (acc, magnitude) = dot(&weights.operand_rows(&gated[r * k..(r + 1) * k]), weights.row(n));
-                            expected.push(hidden[r * d + n] + act.round(acc));
-                            bound.push(rounded_bound(act, acc, magnitude));
+                            let (acc, products) = dot(&weights.operand_rows(&gated[r * k..(r + 1) * k]), weights.row(n));
+                            let (projected, value) = residual_output(act, acc, hidden[r * d + n]);
+                            expected.push(value);
+                            bound.push(Float::F32.rounded(form.rounded(&products, act.float(), projected), value));
                         }
                     }
                     (expected, bound)
-                });
+                };
                 for parts in [1, 2, 4] {
                     let mapping = Mapping {
-                        batch_from: 3,
                         batch_parts: parts,
                         ..gemm_mapping(64, 64, 1)
                     };
-                    let kernel = attention_output::native_for_device_with(
+                    let kernel = declared::prepared(
                         &device,
-                        attention_output::Elements {
+                        &attention_output::native_entry_with(attention_output::Elements {
                             A: act.element(),
                             OW: repr.resident(&device),
-                        },
+                        }),
                         &with_matrix::<attention_output::Entry>(
                             &device,
                             attention_output_specialization_on(&device, &[("D", d), ("Q", q), ("W", w)], mapping),
@@ -6682,11 +7470,12 @@ fn metal_attention_output_matrix_matches_host() {
                     )
                     .unwrap();
                     let output = kernel
-                        .call(attention_output::Args {
+                        .call(&charges, attention_output::Args {
                             hidden: &f32_tensor(&device, &[rows, d], &hidden),
                             inject: &no_inject(&device, rows as u64),
                             gated: &act_tensor(&device, act, &[rows, q, w], &gated),
                             output_weight: &weights.tensor(&device),
+                            unrounded: 0,
                             output_scale: &no_scale(&device),
                             output_bound: &absent_bound(&device),
                         })
@@ -6719,18 +7508,17 @@ fn metal_q4_verify_rows_match_host() {
     let gate = weight(Repr::gguf(Encoding::Q4_0), f, h, 61, 1.0);
     let up = weight(Repr::gguf(Encoding::Q4_0), f, h, 62, 1.0);
     let norm = norm_values(h, 63);
-    for rows in [2usize, 4, 8, 16] {
+    for rows in [2, VERIFY_ROWS as usize + 1, 13, 16] {
         let source = uniform_values(rows * h, rows as u64, 1.0)
             .into_iter()
             .map(|x| act.round(x))
             .collect::<Vec<_>>();
         let out_rows = (0..rows as i32).rev().collect::<Vec<_>>();
-        let (expected, bounds) = under(rows, || {
-            dense_expand_reference(act, &gate, &up, &source, &norm, &out_rows, 1e-6, f32::INFINITY)
-        });
+        let (expected, bounds) = dense_expand_reference(
+            device.backend(), act, &gate, &up, &source, &norm, &out_rows, 1e-6, f32::INFINITY,
+        );
         for parts in [1, 4] {
             let mapping = Mapping {
-                batch_from: 2,
                 batch_parts: parts,
                 ..gemm_mapping(64, 64, 1)
             };
@@ -6739,18 +7527,19 @@ fn metal_q4_verify_rows_match_host() {
             );
             assert_within("Q4 paired verify", &actual, &expected, &bounds);
             let actual = project_rows_native(&device, act, &gate, &source, mapping, None);
-            let (expected, bounds) = under(rows, || {
+            let (expected, bounds) = {
+                let form = gate.form(device.backend(), act, rows);
                 let mut expected = Vec::new();
                 let mut bounds = Vec::new();
                 for m in 0..rows {
                     for n in 0..f {
-                        let (sum, magnitude) = dot(&gate.operand_rows(&source[m * h..(m + 1) * h]), gate.row(n));
+                        let (sum, products) = dot(&gate.operand_rows(&source[m * h..(m + 1) * h]), gate.row(n));
                         expected.push(sum);
-                        bounds.push(reassociation_bound(magnitude) + 1e-7);
+                        bounds.push(form.sums(&products));
                     }
                 }
                 (expected, bounds)
-            });
+            };
             assert_within("Q4 plain verify", &actual, &expected, &bounds);
             // Changing a peer row cannot change this row's result.
             let mut changed = source.clone();
@@ -6772,6 +7561,7 @@ fn metal_normalize_prepass_matches_small_row_tree() {
     else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let h = 3840usize;
     let mut identity = Weight {
         repr: Repr::Bf16,
@@ -6786,12 +7576,16 @@ fn metal_normalize_prepass_matches_small_row_tree() {
             .copy_from_slice(&0x3f80u16.to_le_bytes());
     }
     let norm = vec![1.0; h];
-    let rows = [0, 1, 2, 3];
+    // Rows cycling the four probes: the GEMV projects the first
+    // `VERIFY_ROWS`, the staged batched pass one more.
+    let gemv = VERIFY_ROWS as usize;
+    let count = gemv + 1;
+    let rows = (0..count as i32).collect::<Vec<_>>();
     let mut differences = 0;
     for seed in 1..=16 {
-        let mut source = vec![0.001f32; 4 * h];
-        for m in 0..4 {
-            let target = [1.00390625f64, 2.0078125, 3.0078125, 3.8671875][m];
+        let mut source = vec![0.001f32; count * h];
+        for m in 0..count {
+            let target = [1.00390625f64, 2.0078125, 3.0078125, 3.8671875][m % 4];
             let rest = 240.0f64 + (h - 256) as f64 * 0.001f64.powi(2);
             let probe = (target * target * (rest + h as f64 * 1e-6)
                 / (h as f64 - 16.0 * target * target))
@@ -6804,15 +7598,15 @@ fn metal_normalize_prepass_matches_small_row_tree() {
                     f32::from_bits(probe.to_bits().wrapping_add(seed as u32).wrapping_sub(8));
             }
         }
-        let hidden = f32_tensor(&device, &[4, h], &source);
+        let hidden = f32_tensor(&device, &[count, h], &source);
         let nt = bf16_norm(&device, &norm);
-        let selected = i32_tensor(&device, &[4], &rows);
-        let features = readout_features_rows::native_for_device_with(
+        let selected = i32_tensor(&device, &[gemv], &rows[..gemv]);
+        let features = declared::prepared(
             &device,
-            readout_features_rows::Elements {
+            &readout_features_rows::native_entry_with(readout_features_rows::Elements {
                 NW: Element::bf16(),
                 A: Element::bf16(),
-            },
+            }),
             &formed(
                 &device,
                 NativeSpecialization::new().with_static("D", h as u64),
@@ -6820,7 +7614,7 @@ fn metal_normalize_prepass_matches_small_row_tree() {
             ),
         )
         .unwrap()
-        .call(readout_features_rows::Args {
+        .call(&charges, readout_features_rows::Args {
             hidden: &one_part(&hidden),
             norm: &nt,
             out_rows: &selected,
@@ -6828,28 +7622,25 @@ fn metal_normalize_prepass_matches_small_row_tree() {
         })
         .unwrap()
         .value;
-        let reference = readout_head_rows::native_for_device_with(
+        let reference = declared::prepared(
             &device,
-            readout_head_rows::Elements {
+            &readout_head_rows::native_entry_with(readout_head_rows::Elements {
                 NW: Element::bf16(),
                 OW: Element::bf16(),
                 A: Element::bf16(),
-            },
+            }),
             &with_matrix::<readout_head_rows::Entry>(
                 &device,
                 readout_head_specialization_on(
                     &device,
                     &[("D", h), ("V", h), ("WS", 0)],
-                    Mapping {
-                        batch_from: 5,
-                        ..gemm_mapping(64, 64, 1)
-                    },
+                    gemm_mapping(64, 64, 1),
                 ),
                 &[("NW", Element::bf16()), ("OW", Element::bf16()), ("A", Element::bf16())],
             ),
         )
         .unwrap()
-        .call(readout_head_rows::Args {
+        .call(&charges, readout_head_rows::Args {
             hidden: &hidden,
             norm: &nt,
             weight: &identity.tensor(&device),
@@ -6871,14 +7662,11 @@ fn metal_normalize_prepass_matches_small_row_tree() {
             &identity,
             &identity,
             &source,
-            4,
+            count,
             &norm,
-            &rows,
+            &rows[..gemv],
             1e-6,
-            Mapping {
-                batch_from: 5,
-                ..gemm_mapping(64, 64, 1)
-            },
+            gemm_mapping(64, 64, 1),
         );
         let staged = dense_expand_native(
             &device,
@@ -6886,18 +7674,15 @@ fn metal_normalize_prepass_matches_small_row_tree() {
             &identity,
             &identity,
             &source,
-            4,
+            count,
             &norm,
             &rows,
             1e-6,
-            Mapping {
-                batch_from: 3,
-                ..gemm_mapping(64, 64, 1)
-            },
+            gemm_mapping(64, 64, 1),
         );
         differences += scalar
             .iter()
-            .zip(&staged)
+            .zip(&staged[..gemv * h])
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
     }
@@ -6909,5 +7694,1566 @@ fn metal_normalize_prepass_matches_small_row_tree() {
 
 /// The inject port of a single residual stream: no columns.
 fn no_inject(device: &seismic::Device, rows: u64) -> seismic::Tensor {
-    seismic::Tensor::zeros(device, seismic::Element::f32(), &[rows, 0]).unwrap()
+    seismic::Tensor::zeros(&seismic::Charges::tally(device), seismic::Element::f32(), &[rows, 0]).unwrap()
+}
+
+/// The time of `project_rows` on Metal at DeepSeek V4.1 Flash's prefill
+/// `wo_a`: 8 groups of `[1024, 4096]` F8_E4M3 under its UE8M0 grid
+/// (mxfp8g32) over a 2048-token prompt's `[2048, 32768]` BF16 rows, in the
+/// tall GEMM (TALL 1: relayout, then 128 x 32 tiles) and the staged tiles
+/// (TALL 0: 64 x 64). Each configuration is timed as the default of its own
+/// survey with every parameter fixed, so the survey's domain is that one
+/// configuration. It prints the median device seconds a call and the rate
+/// of its arithmetic (2 · 2048 · 8 · 1024 · 4096 FLOP).
+#[test]
+#[ignore = "times project_rows at V4.1's prefill wo_a on Metal; run it by name under a timed hold"]
+fn mxfp8_grouped_project_rows_at_deepseek_v41_prefill_wo_a_times() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let act = Act::Bf16;
+    let (m, groups, n, k) = (2048usize, 8usize, 1024usize, 4096usize);
+    let weight = periodic_weight(Repr::Gguf(Format::F8_E4M3), groups * n, k, 84);
+    let mut rng = Rng::new(85);
+    let source = (0..m * groups * k)
+        .map(|_| act.round(rng.symmetric()))
+        .collect::<Vec<_>>();
+    let source = act_tensor(&device, act, &[m, groups * k], &source);
+    let weight_tensor = weight.tensor(&device);
+    let scale = no_scale(&device);
+    let bound = absent_bound(&device);
+    let elements = || project_rows::Elements {
+        A: act.element(),
+        W: weight.repr.resident(&device),
+        Y: Element::f32(),
+    };
+    let entry = project_rows::native_entry_with(elements());
+    let statics = [("G", groups), ("K", k), ("N", n), ("WS", 0), ("WB", 0)]
+        .into_iter()
+        .fold(NativeSpecialization::new(), |spec, (name, value)| spec.with_static(name, value as u64));
+    let fixed = [
+        ("SPLIT", 1),
+        ("PACK", 0),
+        ("RESIDUE", 1),
+        ("SIMDGROUPS", 16),
+        ("ROWS", 1),
+        ("LANES", 16),
+        ("BATCH_SIMDGROUPS", 8),
+        ("BATCH_ROWS", 2),
+        ("BATCH_PARTS", 2),
+        ("MATRIX_FROM", 9),
+        ("TILE_M", 64),
+        ("TILE_N", 64),
+        ("TALL_M", 128),
+        ("TALL_K", 64),
+        ("STAGERS", 2),
+        ("PACK_TOKENS", 4),
+        ("WEIGHTS_AHEAD", 0),
+    ]
+    .into_iter()
+    .fold(statics, |spec, (name, value)| spec.with_param(name, value));
+    for (name, tall) in [("tall 128x32", 1u64), ("staged 64x64", 0)] {
+        let configuration = fixed.clone().with_param("TALL", tall);
+        if declared::declared_at(&device, &entry, &configuration).is_err() {
+            println!("project_rows v41 wo_a m{m} {name}: inadmissible");
+            continue;
+        }
+        let point = seismic::TuningPoint {
+            label: "m2048".into(),
+            weight: 1.0,
+            class: None,
+            cost: 1.0,
+            workload: seismic::WorkloadRotation::All,
+            rotation: vec![project_rows::Args {
+                source: &source,
+                weight: &weight_tensor,
+                weight_scale: &scale,
+                weight_bound: &bound,
+            }],
+            initialize: None,
+            written: Default::default(),
+        };
+        let result = project_rows::native_tune_with(
+            &charges,
+            elements(),
+            &configuration,
+            vec![point],
+            seismic::NumericalRequirement::FidelityMargin {
+                margin_bits: seismic::MARGIN_BITS,
+                activation: Some(seismic::DType::BF16),
+                weight_noise: None,
+            },
+            seismic::Strategy::Survey(seismic::SurveyPlan {
+                samples: 15,
+                min_sample_seconds: 0.001,
+                domains: Default::default(),
+            }),
+        )
+        .unwrap();
+        let [record] = &result.configurations[..] else {
+            panic!("{name}: a fixed configuration surveys itself alone");
+        };
+        let seismic::Outcome::Measured { points, .. } = &record.outcome else {
+            panic!("{name}: the default is measured");
+        };
+        let median = points[0].median_seconds;
+        let flops = (2 * m * groups * n * k) as f64;
+        println!(
+            "project_rows v41 wo_a m{m} {name}: {:.3} ms a call, {:.2} TFLOPS",
+            median * 1e3,
+            flops / median / 1e12
+        );
+    }
+}
+
+/// One timed `dense_output` call at H x F over `rows` activation rows of
+/// `weight` (`format`), under `mapping`: the median device time of a call
+/// over 15 samples, and what the compiler made of each launch (its registers
+/// and local memory, where the driver reports them), or None where `mapping`
+/// is not admitted.
+fn time_dense_output(
+    device: &Device,
+    format: Format,
+    weight: &Tensor,
+    (h, f, rows): (usize, usize, usize),
+    mapping: Mapping,
+) -> Option<(f64, String)> {
+    let repr = Repr::of(format);
+    let act = Act::Bf16;
+    let mut rng = Rng::new(rows as u64);
+    let residual = f32_tensor(device, &[rows, h], &(0..rows * h).map(|_| rng.symmetric()).collect::<Vec<_>>());
+    let product = act_tensor(
+        device,
+        act,
+        &[rows, f],
+        &(0..rows * f).map(|_| act.round(rng.symmetric())).collect::<Vec<_>>(),
+    );
+    let out_rows = i32_tensor(device, &[rows], &(0..rows as i32).collect::<Vec<_>>());
+    let (scale, bound) = (f32_tensor(device, &[0], &[]), absent_bound(device));
+    let elements = [("A", act.element()), ("DW", repr.resident(device))];
+    let specialization = dense_output_specialization_on(device, &[("H", h), ("F", f)], mapping);
+    let specialization = with_matrix::<dense_output::Entry>(device, specialization, &elements);
+    if !seismic::generated::native_specialization_valid::<dense_output::Entry>(device, &specialization, &elements)
+        .unwrap()
+    {
+        return None;
+    }
+    let inject = f32_tensor(device, &[rows, 0], &[]);
+    let point = seismic::TuningPoint {
+        label: format!("m{rows}"),
+        weight: 1.0,
+        class: None,
+        cost: 1.0,
+        workload: seismic::WorkloadRotation::All,
+        rotation: vec![dense_output::Args {
+            residual: &residual,
+            inject: &inject,
+            product: &product,
+            down_weight: weight,
+            out_rows: &out_rows,
+            down_scale: &scale,
+            down_bound: &bound,
+        }],
+        initialize: None,
+        written: Default::default(),
+    };
+    let result = dense_output::native_tune_with(
+        &seismic::Charges::tally(device),
+        dense_output::Elements { A: act.element(), DW: repr.resident(device) },
+        &specialization,
+        vec![point],
+        seismic::NumericalRequirement::FidelityMargin {
+            margin_bits: seismic::MARGIN_BITS,
+            activation: act.element().dtype(),
+            weight_noise: repr.resident(device).relative_rounding_noise(),
+        },
+        seismic::Strategy::Survey(seismic::SurveyPlan {
+            samples: 15,
+            min_sample_seconds: 0.05,
+            domains: Default::default(),
+        }),
+    )
+    .unwrap();
+    let (median, launches) = result
+        .configurations
+        .iter()
+        .find_map(|record| match &record.outcome {
+            seismic::Outcome::Measured { points, .. } => Some((points[0].median_seconds, &record.launches)),
+            seismic::Outcome::Excluded(_) => None,
+        })
+        .expect("the fixed configuration is measured");
+    let programs = launches
+        .iter()
+        .flatten()
+        .map(|program| {
+            program
+                .statistics
+                .iter()
+                .filter(|statistic| {
+                    ["register", "spill", "local", "scratch", "private"]
+                        .iter()
+                        .any(|word| statistic.name.to_lowercase().contains(word))
+                })
+                .map(|statistic| format!("{} {:?}", statistic.name, statistic.value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    Some((median, programs))
+}
+
+/// A weight of `format` at H x F, its bytes alone (its host values, an
+/// interpreted decode of 50M values, are no part of a timing); `uniform`
+/// sets every code 0, so every grid lookup reads one table entry.
+fn timing_weight(device: &Device, format: Format, (h, f): (usize, usize), uniform: bool) -> Tensor {
+    let repr = Repr::of(format);
+    let shape = [h as u64, f as u64];
+    let external = format.external(&mut Rng::new(91), &shape, 2.0 / (f as f32).sqrt());
+    let external = if uniform { vec![0; external.len()] } else { external };
+    let bytes = repr.element().repack_host(format.source(), &shape, &external).unwrap();
+    Tensor::from_host(&seismic::Charges::tally(device), repr.resident(device), &shape, &bytes).unwrap()
+}
+
+/// `dense_output` at Qwen3.5-9B's feed-forward down shape (H 4096, F 12288)
+/// over a format of every decode class (the grid and codebook formats, the
+/// direct linear, k-quant and odd-width ones, q4_K and F8_E4M3), at a decode row and
+/// a 512-row prefill chunk, under the declaration's default GEMV and GEMM
+/// configuration: the median device time of a call over 15 samples. The grid
+/// formats are timed again over uniform weights (every code 0, so every
+/// lookup reads one table entry): what time their lookups take. A shape
+/// timing for before/after comparisons of the decoders.
+#[test]
+#[ignore = "timing at shape"]
+fn dense_output_timing_at_shape() {
+    let (h, f) = (4096usize, 12288usize);
+    let formats = [
+        Encoding::Q8_0,
+        Encoding::Q4_0,
+        Encoding::Q4_1,
+        Encoding::Q2K,
+        Encoding::Q6K,
+        Encoding::Q1_0,
+        Encoding::Tq2_0,
+        Encoding::Iq1S,
+        Encoding::Iq1M,
+        Encoding::Iq2Xxs,
+        Encoding::Iq2Xs,
+        Encoding::Iq2S,
+        Encoding::Iq3Xxs,
+        Encoding::Iq3S,
+        Encoding::Iq4Nl,
+        Encoding::Iq4Xs,
+        Encoding::Mxfp4,
+        Encoding::Q4K,
+    ]
+    .map(Format::rounded)
+    .into_iter()
+    .chain([Format::F8_E4M3])
+    .map(|format| (format, false))
+    .chain([Encoding::Iq1S, Encoding::Iq2Xxs, Encoding::Iq3Xxs].map(|encoding| (Format::rounded(encoding), true)));
+    for device in devices().into_iter().filter(|device| !is_cpu(device)) {
+        let charges = seismic::Charges::tally(&device);
+        for (format, uniform) in formats.clone() {
+            let weight = timing_weight(&device, format, (h, f), uniform);
+            for rows in [1usize, 512] {
+                let (median, programs) =
+                    time_dense_output(&device, format, &weight, (h, f, rows), gemm_mapping(64, 128, 1))
+                        .expect("the default configuration is admitted");
+                eprintln!(
+                    "timing {:?} dense_output {format:?}{} H {h} F {f} M {rows}: {:.1} us per call, {:.0} G values/s, {:.2} TFLOPS [{programs}]",
+                    device.backend(),
+                    if uniform { " uniform" } else { "" },
+                    1e6 * median,
+                    (h * f) as f64 / median / 1e9,
+                    2.0 * (h * f * rows) as f64 / median / 1e12
+                );
+            }
+        }
+    }
+}
+
+/// `dense_output`'s 512-row GEMM alone at the same shape, per admitted tile
+/// (TM x TN of WM x WN sub-tiles), for a direct and a grid weight: the GEMM
+/// core is the same for every format and only their B staging differs. A
+/// timing for before/after comparisons and tile choices of the GEMM.
+#[test]
+#[ignore = "timing at shape"]
+fn dense_output_gemm_timing_at_shape() {
+    let (h, f, rows) = (4096usize, 12288usize, 512usize);
+    for device in devices().into_iter().filter(|device| !is_cpu(device)) {
+        for format in [Encoding::Q4_0, Encoding::Iq2Xxs].map(Format::rounded) {
+            let weight = timing_weight(&device, format, (h, f), false);
+            for (tile_m, tile_n) in [(64, 64), (64, 128), (128, 64), (128, 128)] {
+                for (sub_m, sub_n) in [(32, 32), (32, 64), (64, 32), (64, 64)] {
+                    if sub_m > tile_m || sub_n > tile_n {
+                        continue;
+                    }
+                    let mapping = Mapping { sub_m, sub_n, ..gemm_mapping(tile_m, tile_n, 1) };
+                    let Some((median, programs)) = time_dense_output(&device, format, &weight, (h, f, rows), mapping)
+                    else {
+                        continue;
+                    };
+                    eprintln!(
+                        "timing {:?} dense_output {format:?} H {h} F {f} M {rows} tile {tile_m}x{tile_n}/{sub_m}x{sub_n}: {:.1} us per call, {:.2} TFLOPS [{programs}]",
+                        device.backend(),
+                        1e6 * median,
+                        2.0 * (h * f * rows) as f64 / median / 1e12
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 6-segment `attention_project` (Q | GR=0 | K | V | IQ(BF16) | IK(F32)) over
+/// mixed quantized + dense BF16 weights at M = 1, 2, 12 matches the portable
+/// body on every backend (Metal, CUDA, Vulkan, CPU).
+#[test]
+fn attention_project_six_segments_matches_portable_body() {
+    let module = crate::common::kernels();
+    let act = Act::Bf16;
+    let (d, q, k, v, iq, ik) = (256usize, 128usize, 64usize, 64usize, 96usize, 32usize);
+    let q_wt = weight(Repr::Q4k, q, d, 901, 1.0);
+    let k_wt = weight(Repr::Q8, k, d, 902, 1.0);
+    let v_wt = weight(Repr::Q8, v, d, 903, 1.0);
+    let iq_wt = weight(Repr::Bf16, iq, d, 904, 1.0);
+    let ik_wt = weight(Repr::Bf16, ik, d, 905, 1.0);
+    let norm = norm_values(d, 906);
+    let statics = [
+        ("D", d),
+        ("Q", q),
+        ("GR", 0),
+        ("K", k),
+        ("V", v),
+        ("IQ", iq),
+        ("IK", ik),
+    ];
+    let host_matmul = |x: &[f32], rows: usize, wt: &Weight| -> Vec<f32> {
+        let mut out = vec![0.0f32; rows * wt.rows];
+        for r in 0..rows {
+            let xr = &x[r * d..(r + 1) * d];
+            for n in 0..wt.rows {
+                let wr = &wt.values[n * d..(n + 1) * d];
+                out[r * wt.rows + n] = xr.iter().zip(wr).map(|(a, b)| a * b).sum();
+            }
+        }
+        out
+    };
+    let check = |label: &str, backend: BackendName, rows: usize, got: &[f32], want: &[f32], tol: f64| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        let (rel, worst) = relative_difference(
+            &want.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+            &got.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+        );
+        assert!(
+            rel <= tol,
+            "{label} on {backend:?} M={rows}: rel={rel:.2e}, worst={worst:.2e}",
+        );
+    };
+    let cases: Vec<(usize, Vec<f32>, [Vec<f32>; 5])> = [1usize, 2, 12]
+        .into_iter()
+        .map(|rows| {
+            let mut rng = Rng::new(910 + rows as u64);
+            let hidden: Vec<f32> = (0..rows * d).map(|_| rng.symmetric() * 2.0).collect();
+            let mut normed = Vec::with_capacity(rows * d);
+            for r in 0..rows {
+                let (row, _) = rms_row(BackendName::Cpu, act, &hidden[r * d..(r + 1) * d], &norm, 1e-6);
+                normed.extend(row);
+            }
+            let refs = [
+                host_matmul(&normed, rows, &q_wt),
+                host_matmul(&normed, rows, &k_wt),
+                host_matmul(&normed, rows, &v_wt),
+                host_matmul(&normed, rows, &iq_wt),
+                host_matmul(&normed, rows, &ik_wt),
+            ];
+            (rows, hidden, refs)
+        })
+        .collect();
+    // Verify the portable Seismic body against the host reference at M = 1.
+    {
+        let (rows, hidden, refs) = &cases[0];
+        let portable = interpret(
+            module,
+            "attention_project",
+            &[
+                ("NW", registry::dense(DType::BF16)),
+                ("QW", Repr::Q4k.storage()),
+                ("GW", Repr::Q4k.storage()),
+                ("KW", Repr::Q8.storage()),
+                ("VW", Repr::Q8.storage()),
+                ("IQW", registry::dense(DType::BF16)),
+                ("IKW", registry::dense(DType::BF16)),
+                ("A", registry::dense(DType::BF16)),
+                ("Y", registry::dense(DType::BF16)),
+                ("IY", registry::dense(DType::F32)),
+            ],
+            vec![
+                floats(&[*rows, d], hidden),
+                activations(Act::Bf16, &[d], &norm),
+                Input::Data(q_wt.oracle()),
+                Input::Data(weight(Repr::Q4k, 0, d, 0, 1.0).oracle()),
+                Input::Data(k_wt.oracle()),
+                Input::Data(v_wt.oracle()),
+                Input::Data(iq_wt.oracle()),
+                Input::Data(ik_wt.oracle()),
+                Input::F32(1e-6),
+                Input::I32(0),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+                floats(&[0], &[]),
+            ],
+        );
+        check("portable Q", BackendName::Cpu, *rows, &result(&portable, 0), &refs[0], 2e-2);
+        check("portable K", BackendName::Cpu, *rows, &result(&portable, 2), &refs[1], 2e-2);
+        check("portable V", BackendName::Cpu, *rows, &result(&portable, 3), &refs[2], 2e-2);
+        check("portable IQ", BackendName::Cpu, *rows, &result(&portable, 4), &refs[3], 2e-2);
+        check("portable IK(f32)", BackendName::Cpu, *rows, &result(&portable, 5), &refs[4], 1e-3);
+    }
+    let test_devices = seismic_native_tests::first_and_cpu(
+        &[BackendName::Cuda, BackendName::Metal, BackendName::Vulkan],
+        &[BackendName::Cuda, BackendName::Metal, BackendName::Vulkan, BackendName::Cpu],
+    );
+    for device in test_devices {
+        let charges = seismic::Charges::tally(&device);
+        let spec = if device.backend() == BackendName::Cuda {
+            let mut s = NativeSpecialization::new();
+            for &(name, value) in &statics {
+                s = s.with_static(name, value as u64);
+            }
+            for &(name, value) in &[
+                ("PT", 1u64),
+                ("NM", d as u64),
+                ("QS", 0),
+                ("GS", 0),
+                ("KS", 0),
+                ("VS", 0),
+                ("QB", 0),
+                ("GB", 0),
+                ("KB", 0),
+                ("VB", 0),
+            ] {
+                s = s.with_static(name, value);
+            }
+            s
+        } else {
+            attention_project_specialization_on(&device, &statics, gemm_mapping(64, 64, 1))
+        };
+        let kernel = declared::prepared(
+            &device,
+            &attention_project::native_entry_with(attention_project::Elements {
+                NW: Element::bf16(),
+                QW: Repr::Q4k.resident(&device),
+                GW: Repr::Q4k.resident(&device),
+                KW: Repr::Q8.resident(&device),
+                VW: Repr::Q8.resident(&device),
+                IQW: Element::bf16(),
+                IKW: Element::bf16(),
+                A: act.element(),
+                Y: act.element(),
+                IY: Element::f32(),
+            }),
+            &spec,
+        )
+        .unwrap();
+        let q_t = q_wt.tensor(&device);
+        let empty_q = q_t.slice_leading(0, 0).unwrap();
+        let k_t = k_wt.tensor(&device);
+        let v_t = v_wt.tensor(&device);
+        let iq_t = iq_wt.tensor(&device);
+        let ik_t = ik_wt.tensor(&device);
+        let norm_t = bf16_norm(&device, &norm);
+        for (rows, hidden, refs) in &cases {
+            let rows = *rows;
+            let out = kernel
+                .call(&charges, attention_project::Args {
+                    hidden: &f32_tensor(&device, &[rows, d], hidden),
+                    input_norm: &norm_t,
+                    query_weight: &q_t,
+                    gate_weight: &empty_q,
+                    key_weight: &k_t,
+                    value_weight: &v_t,
+                    indexer_query_weight: &iq_t,
+                    indexer_key_weight: &ik_t,
+                    epsilon: 1e-6,
+                    project_mode: 0,
+                    query_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
+                    key_scale: &no_scale(&device),
+                    value_scale: &no_scale(&device),
+                    query_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                    key_bound: &absent_bound(&device),
+                    value_bound: &absent_bound(&device),
+                })
+                .unwrap();
+            let b = device.backend();
+            check("Q", b, rows, &read_act(act, &out.r0), &refs[0], 2e-2);
+            check("K", b, rows, &read_act(act, &out.r2), &refs[1], 2e-2);
+            check("V", b, rows, &read_act(act, &out.r3), &refs[2], 2e-2);
+            check("IQ", b, rows, &read_act(act, &out.r4), &refs[3], 2e-2);
+            check("IK(f32)", b, rows, &read_f32(&out.r5), &refs[4], 1e-3);
+        }
+    }
+}
+
+/// F32 weights and mixed BF16 weights with F16 activations must never narrow
+/// to `half` in Metal's batched GEMV (`W = 65536, x = 0.5` -> `32768`, not
+/// `+Inf`). Native BF16 x BF16 must also preserve the full BF16 exponent range.
+#[test]
+fn metal_gemv_batch_f32_and_mixed_bf16_weights_do_not_narrow_overflow() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let (rows, n, k) = (10usize, 32usize, 64usize);
+    let mut source = vec![0.0f32; rows * k];
+    for m in 0..rows {
+        source[m * k] = 0.5;
+    }
+    let mut weight_vals = vec![0.0f32; n * k];
+    for r in 0..n {
+        weight_vals[r * k] = 65536.0;
+    }
+
+    for (label, act, weight_elem) in [
+        ("f16_act_f32_weight", Act::F16, Element::f32()),
+        ("f16_act_bf16_weight", Act::F16, Element::bf16()),
+        ("bf16_act_bf16_weight", Act::Bf16, Element::bf16()),
+    ] {
+        let weight_tensor = if weight_elem == Element::f32() {
+            f32_tensor(&device, &[n, k], &weight_vals)
+        } else {
+            act_tensor(&device, Act::Bf16, &[n, k], &weight_vals)
+        };
+        let mut spec = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        spec = spec.with_param("MATRIX_FROM", 5);
+        let kernel = declared::prepared(
+            &device,
+            &project_rows::native_entry_with(project_rows::Elements {
+                A: act.element(),
+                W: weight_elem,
+                Y: Element::f32(),
+            }),
+            &spec,
+        )
+        .unwrap_or_else(|e| panic!("{label}: prepare failed: {e:?}"));
+        let out = kernel
+            .call(&charges, project_rows::Args {
+                source: &act_tensor(&device, act, &[rows, k], &source),
+                weight: &weight_tensor,
+                weight_scale: &no_scale(&device),
+                weight_bound: &absent_bound(&device),
+            })
+            .unwrap_or_else(|e| panic!("{label}: call failed: {e:?}"))
+            .value;
+        let got = read_f32(&out);
+        for (i, &v) in got.iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - 32768.0).abs() <= 1e-2,
+                "{label}: output[{i}] = {v}, expected finite 32768.0"
+            );
+        }
+    }
+}
+
+/// Vulkan GEMM zero-scan BF16 staging (`PROJECTION_GEMM_WIDE_K` = 64) must
+/// match the host F64 reference across:
+/// - finite BF16 activations above FP16 max (`>= 65504.0`) with opposing terms
+///   cancelling to a small final output (triggers the power-of-two rescale
+///   fallback; any F16 overflow would produce `NaN` or `±Inf`),
+/// - mixed tiles where a single row overflows while sibling rows stay normal,
+/// - large sub-threshold activations (`32640.0 < 32768.0`, fast unscaled path),
+/// - odd `K` (`96`, `K % 64 == 32`, partial second packet zero-fill).
+#[test]
+fn vulkan_gemm_bf16_overflow_cancellation_and_odd_k_match_reference() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Vulkan)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let rows = 64usize;
+    let n = 128usize;
+
+    for (label, k, split, mode) in [
+        ("overflow_cancel_k128", 128usize, 1u64, 0u8),
+        ("overflow_cancel_k128_split2", 128usize, 2u64, 0u8),
+        ("mixed_single_row_overflow_k128", 128usize, 1u64, 1u8),
+        ("sub_threshold_fast_path_k128", 128usize, 1u64, 2u8),
+        ("overflow_cancel_odd_k96", 96usize, 1u64, 0u8),
+        ("nan_adjacent_to_large_finite_k128", 128usize, 1u64, 3u8),
+    ] {
+        // Use BF16 weights with equal weights on the cancellation pairs so the
+        // opposing huge BF16 terms cancel to exact 0, leaving the small signal.
+        let mut wt_vals = vec![0.0f32; n * k];
+        for r in 0..n {
+            let sign = if r % 2 == 0 { 1.0 } else { -1.0 };
+            let base = 0.25 + (r % 7) as f32 * 0.125;
+            wt_vals[r * k] = base;
+            wt_vals[r * k + 1] = base;
+            wt_vals[r * k + 2] = 0.5 * sign;
+            wt_vals[r * k + 3] = 0.5 * sign;
+            wt_vals[r * k + 32] = 0.25 * sign;
+            wt_vals[r * k + k - 1] = 0.125 * sign;
+        }
+        let wt_tensor = act_tensor(&device, Act::Bf16, &[n, k], &wt_vals);
+
+        let mut src_vals = vec![0.0f32; rows * k];
+        for m in 0..rows {
+            let small = ((m as f32) - 31.5) * 0.25;
+            match mode {
+                0 => {
+                    // Above FP16 max (65504): +131072 and -131072 cancel
+                    // identically; +65536 and -65536 also cancel identically.
+                    src_vals[m * k] = 131072.0;
+                    src_vals[m * k + 1] = -131072.0;
+                    src_vals[m * k + 2] = 65536.0;
+                    src_vals[m * k + 3] = -65536.0;
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 2.0;
+                }
+                1 => {
+                    // Only row 37 overflows; all other 63 rows stay small.
+                    if m == 37 {
+                        src_vals[m * k] = 262144.0;
+                        src_vals[m * k + 1] = -262144.0;
+                    } else {
+                        src_vals[m * k] = 1.5;
+                        src_vals[m * k + 1] = -0.5;
+                    }
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.0;
+                }
+                2 => {
+                    // Below 32768.0: stays on the fast unscaled path.
+                    src_vals[m * k] = 32640.0;
+                    src_vals[m * k + 1] = -32640.0;
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.5;
+                }
+                _ => {
+                    // Row 5 carries a NaN in an earlier column adjacent to a
+                    // large finite lane, while row 6 has finite >65504
+                    // cancellation in the same tile: sticky bit tracking must
+                    // preserve the NaN on row 5 without masking rescaling on
+                    // row 6.
+                    if m == 5 {
+                        src_vals[m * k] = f32::NAN;
+                        src_vals[m * k + 1] = 1.0;
+                        src_vals[m * k + 2] = 65536.0;
+                        src_vals[m * k + 3] = -65536.0;
+                    } else if m == 6 {
+                        src_vals[m * k] = 131072.0;
+                        src_vals[m * k + 1] = -131072.0;
+                    } else {
+                        src_vals[m * k] = 1.0;
+                        src_vals[m * k + 1] = -0.5;
+                    }
+                    src_vals[m * k + 32] = small;
+                    src_vals[m * k + k - 1] = 1.0;
+                }
+            }
+        }
+        // Round host reference inputs through BF16 just as device sees them.
+        let src_bf16: Vec<f32> = src_vals
+            .iter()
+            .map(|&v| if v.is_nan() { v } else { bf16_round(v) })
+            .collect();
+        let wt_bf16: Vec<f32> = wt_vals.iter().map(|&v| bf16_round(v)).collect();
+
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0)
+            .with_param("SPLIT", split);
+        let kernel = declared::prepared(&device, &entry, &spec)
+            .unwrap_or_else(|e| panic!("{label}: prepare failed: {e:?}"));
+        let got = read_f32(
+            &kernel
+                .call(&charges, project_rows::Args {
+                    source: &act_tensor(&device, Act::Bf16, &[rows, k], &src_vals),
+                    weight: &wt_tensor,
+                    weight_scale: &no_scale(&device),
+                    weight_bound: &absent_bound(&device),
+                })
+                .unwrap_or_else(|e| panic!("{label}: call failed: {e:?}"))
+                .value,
+        );
+        for m in 0..rows {
+            for r in 0..n {
+                let mut exact = 0.0f64;
+                let mut abs_dot = 0.0f64;
+                let mut has_nan = false;
+                for c in 0..k {
+                    if src_bf16[m * k + c].is_nan() {
+                        has_nan = true;
+                        continue;
+                    }
+                    let prod = f64::from(src_bf16[m * k + c]) * f64::from(wt_bf16[r * k + c]);
+                    exact += prod;
+                    abs_dot += prod.abs();
+                }
+                let actual = got[m * n + r];
+                if has_nan {
+                    assert!(
+                        actual.is_nan(),
+                        "{label}: expected NaN at ({m}, {r}), got {actual}"
+                    );
+                    continue;
+                }
+                assert!(
+                    actual.is_finite(),
+                    "{label}: non-finite output at ({m}, {r}): got {actual}, expected {exact}"
+                );
+                // F32 accumulation of opposing huge terms has hardware rounding
+                // proportional to `abs_dot * 2^-24` (RDNA3 WMMA); normal rows
+                // stay within 1e-4 while wrong scaling or F16 overflow fails by
+                // orders of magnitude (or produces NaN).
+                let tol = 1e-4 + 1e-7 * abs_dot;
+                let err = (f64::from(actual) - exact).abs();
+                assert!(
+                    err <= tol,
+                    "{label}: mismatch at ({m}, {r}): got {actual}, expected {exact} (err {err}, tol {tol})"
+                );
+            }
+        }
+    }
+
+    // Discriminating SPLIT=2 witness: whole-row pre-scan vs part-local scan.
+    // A[0] = 2^40 (W[0] = 0) and A[64] = 1.0 (W[64] = 1.0), all else zero.
+    // With whole-row scaling (e = 26), part 1 stages A[64] * 2^-26 =
+    // half(2^-26) = 0.0 (even without FTZ), matching SPLIT=1; part-local
+    // scaling on part 1 would use e = 0 and return 1.0.
+    {
+        let k = 128usize;
+        let mut wt_vals = vec![0.0f32; n * k];
+        for r in 0..n {
+            wt_vals[r * k + 64] = 1.0;
+        }
+        let wt_tensor = act_tensor(&device, Act::Bf16, &[n, k], &wt_vals);
+        let mut src_vals = vec![0.0f32; rows * k];
+        for m in 0..rows {
+            src_vals[m * k] = 1099511627776.0; // 2^40
+            src_vals[m * k + 64] = 1.0;
+        }
+        let src_tensor = act_tensor(&device, Act::Bf16, &[rows, k], &src_vals);
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: Element::bf16(),
+            Y: Element::f32(),
+        });
+        let run_split = |split: u64| -> Vec<f32> {
+            let spec = NativeSpecialization::new()
+                .with_static("N", n as u64)
+                .with_static("K", k as u64)
+                .with_static("G", 1)
+                .with_static("WS", 0)
+                .with_static("WB", 0)
+                .with_param("SPLIT", split);
+            let kernel = declared::prepared(&device, &entry, &spec)
+                .unwrap_or_else(|e| panic!("split{split}: prepare failed: {e:?}"));
+            read_f32(
+                &kernel
+                    .call(&charges, project_rows::Args {
+                        source: &src_tensor,
+                        weight: &wt_tensor,
+                        weight_scale: &no_scale(&device),
+                        weight_bound: &absent_bound(&device),
+                    })
+                    .unwrap_or_else(|e| panic!("split{split}: call failed: {e:?}"))
+                    .value,
+            )
+        };
+        let split1 = run_split(1);
+        let split2 = run_split(2);
+        for (i, (&s1, &s2)) in split1.iter().zip(&split2).enumerate() {
+            assert_eq!(s1, 0.0, "split1[{i}] = {s1}, expected 0.0 under whole-row e=26 scaling");
+            assert_eq!(s2, 0.0, "split2[{i}] = {s2}, expected 0.0 (matching split1) under whole-row e=26 scaling");
+        }
+    }
+}
+
+/// Precision admission yardstick (`precision.md` §2.1): activation-resolution
+/// BF16 rounding cell `w_bf16(d)^2 / 12` over the canonical reference output,
+/// checking `r = eps / b <= alpha` (`alpha = 8.0`).
+fn assert_bf16_yardstick_precision(label: &str, expected_int8: u64, reference: &[f32], got: &[f32]) {
+    let mut ref_sq = 0.0f64;
+    let mut err_sq = 0.0f64;
+    let mut yard_sq = 0.0f64;
+    for (&want, &actual) in reference.iter().zip(got) {
+        assert!(actual.is_finite(), "{label}: non-finite output");
+        let w = f64::from(want);
+        let d = f64::from(actual) - w;
+        ref_sq += w * w;
+        err_sq += d * d;
+        // BF16 ulp at |want| (subnormal floor 2^-133).
+        let exp = ((want.abs().to_bits() >> 23) & 0xff) as i32;
+        let ulp = if exp == 0 {
+            2.0f64.powi(-133)
+        } else {
+            2.0f64.powi((exp - 127 - 7).max(-133))
+        };
+        yard_sq += (ulp * ulp) / 12.0;
+    }
+    let eps = (err_sq / ref_sq).sqrt();
+    let b = (yard_sq / ref_sq).sqrt();
+    let ratio = eps / b;
+    eprintln!("{label} (INT8={expected_int8}): eps={eps:.4e} b={b:.4e} r={ratio:.2}");
+    assert!(
+        ratio <= 8.0,
+        "{label} default INT8={expected_int8} r={ratio:.2} (eps={eps:.4e}, b={b:.4e}) exceeded alpha=8.0"
+    );
+}
+
+/// Dense Metal 4 NAX projections (`single`, `paired`, and `segmented`)
+/// default `INT8` to 1 when `dense_kind(A) == 2` (BF16), `TALL == 1`,
+/// `K % 32 == 0`, and all weights (or active `N % 32 == 0` segments for
+/// unpaired `segmented`) admit `form(W, INT8) == 1` or are floating dense
+/// weights (`F16`, `BF16`, `F32`); non-NAX Metal 3, F16 activations, non-INT8
+/// quantized weights (`Q6_K`), and unaligned shapes stay at `INT8 = 0`.
+#[test]
+fn metal_dense_int8_default_resolves_and_matches_reference() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let tensor_ops = device.forms_tensor_operations();
+    let expected_int8 = u64::from(tensor_ops);
+    let rows = 160usize;
+    let k = 256usize;
+    let n = 256usize;
+    let mut rng = Rng::new(0x5a17_d8e1);
+    let src_vals: Vec<f32> = (0..rows * k)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let src = act_tensor(&device, Act::Bf16, &[rows, k], &src_vals);
+
+    // Single dense projection (`project_rows`): admitted formats (including
+    // floating dense BF16/F16/F32) at BF16 activations default to INT8=1 on
+    // Metal 4 NAX and INT8=0 on Metal 3.
+    for (idx, repr) in [
+        Repr::Q8,
+        Repr::Q4k,
+        Repr::Q5k,
+        Repr::Bf16,
+        Repr::gguf(Encoding::Iq4Xs),
+        Repr::gguf(Encoding::Q3K),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let wt = weight(repr, n, k, 100 + idx as u64, 0.25);
+        let wt_t = wt.tensor(&device);
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: repr.resident(&device),
+            Y: Element::f32(),
+        });
+        let base = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        let default_kernel = declared::prepared(&device, &entry, &base).unwrap();
+        let resolved = default_kernel.specialization();
+        assert_eq!(resolved.param("TALL"), Some(1), "project_rows {repr:?}: TALL");
+        assert_eq!(
+            resolved.param("INT8"),
+            Some(expected_int8),
+            "project_rows {repr:?}: INT8 default (tensor_ops={tensor_ops})"
+        );
+        let ref_kernel = declared::prepared(&device, &entry, &base.clone().with_param("INT8", 0)).unwrap();
+        let call = |kernel: &seismic::NativeKernel<project_rows::Entry>| -> Vec<f32> {
+            read_f32(
+                &kernel
+                    .call(&charges, project_rows::Args {
+                        source: &src,
+                        weight: &wt_t,
+                        weight_scale: &no_scale(&device),
+                        weight_bound: &absent_bound(&device),
+                    })
+                    .unwrap()
+                    .value,
+            )
+        };
+        let got = call(&default_kernel);
+        let reference = call(&ref_kernel);
+        assert_bf16_yardstick_precision(&format!("project_rows {repr:?} bf16"), expected_int8, &reference, &got);
+    }
+
+    // Dense F16, F32, and Bf16 weights with K = 320 (two coefficient blocks:
+    // count = 8 then partial count = 2) default to INT8=1 on Metal 4 NAX and
+    // match INT8=0 within alpha=8.0, plus non-finite dense weight parity.
+    let k_dense = 320usize;
+    let src_dense_vals: Vec<f32> = (0..rows * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let src_dense = act_tensor(&device, Act::Bf16, &[rows, k_dense], &src_dense_vals);
+    let dense_vals: Vec<f32> = (0..n * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    for (label, w_el, wt_t) in [
+        ("dense_f16", Element::f16(), act_tensor(&device, Act::F16, &[n, k_dense], &dense_vals)),
+        ("dense_f32", Element::f32(), f32_tensor(&device, &[n, k_dense], &dense_vals)),
+    ] {
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: Act::Bf16.element(),
+            W: w_el,
+            Y: Element::f32(),
+        });
+        let base = NativeSpecialization::new()
+            .with_static("N", n as u64)
+            .with_static("K", k_dense as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        let default_kernel = declared::prepared(&device, &entry, &base).unwrap();
+        assert_eq!(
+            default_kernel.specialization().param("INT8"),
+            Some(expected_int8),
+            "project_rows {label}: INT8 default (tensor_ops={tensor_ops})"
+        );
+        let ref_kernel = declared::prepared(&device, &entry, &base.clone().with_param("INT8", 0)).unwrap();
+        let call = |kernel: &seismic::NativeKernel<project_rows::Entry>| -> Vec<f32> {
+            read_f32(
+                &kernel
+                    .call(&charges, project_rows::Args {
+                        source: &src_dense,
+                        weight: &wt_t,
+                        weight_scale: &no_scale(&device),
+                        weight_bound: &absent_bound(&device),
+                    })
+                    .unwrap()
+                    .value,
+            )
+        };
+        assert_bf16_yardstick_precision(&format!("project_rows {label} bf16"), expected_int8, &call(&ref_kernel), &call(&default_kernel));
+    }
+
+    // Exceptional weight and activation groups (NaN, +Inf, -Inf, and 0 * Inf):
+    // must preserve exact IEEE reference dot semantics (sign of Inf and NaN)
+    // while keeping all unaffected rows finite and within alpha=8.0 of INT8=0.
+    let mut nf_src_vals = src_dense_vals.clone();
+    // Row 0: all +1.0; Row 1: all -1.0; Row 2: +1.0 except 0.0 at col 260 (tests 0 * +Inf = NaN).
+    nf_src_vals[..k_dense].fill(1.0);
+    nf_src_vals[k_dense..2 * k_dense].fill(-1.0);
+    nf_src_vals[2 * k_dense..3 * k_dense].fill(1.0);
+    nf_src_vals[2 * k_dense + 260] = 0.0;
+    // Row 3: +1.0 with +Inf at col 40; Row 4: +1.0 with -Inf at col 40; Row 5: +1.0 with NaN at col 40.
+    nf_src_vals[3 * k_dense..4 * k_dense].fill(1.0);
+    nf_src_vals[3 * k_dense + 40] = f32::INFINITY;
+    nf_src_vals[4 * k_dense..5 * k_dense].fill(1.0);
+    nf_src_vals[4 * k_dense + 40] = f32::NEG_INFINITY;
+    nf_src_vals[5 * k_dense..6 * k_dense].fill(1.0);
+    nf_src_vals[5 * k_dense + 40] = f32::NAN;
+    let nf_src = act_tensor(&device, Act::Bf16, &[rows, k_dense], &nf_src_vals);
+
+    let mut nf_vals = dense_vals.clone();
+    // Weight row 0: NaN at col 17; row 1: +Inf at col 260 among finite weights; row 2: -Inf at col 5.
+    nf_vals[17] = f32::NAN;
+    nf_vals[k_dense + 260] = f32::INFINITY;
+    nf_vals[2 * k_dense + 5] = f32::NEG_INFINITY;
+    // Weight row 3: finite +0.5 at col 40; weight row 4: finite 0.0 at col 40 (tests +-Inf * 0 = NaN).
+    nf_vals[3 * k_dense + 40] = 0.5;
+    nf_vals[4 * k_dense + 40] = 0.0;
+    let nf_wt = act_tensor(&device, Act::Bf16, &[n, k_dense], &nf_vals);
+    let nf_entry = project_rows::native_entry_with(project_rows::Elements {
+        A: Act::Bf16.element(),
+        W: Element::bf16(),
+        Y: Element::f32(),
+    });
+    let nf_base = NativeSpecialization::new()
+        .with_static("N", n as u64)
+        .with_static("K", k_dense as u64)
+        .with_static("G", 1)
+        .with_static("WS", 0)
+        .with_static("WB", 0);
+    let nf_default = declared::prepared(&device, &nf_entry, &nf_base).unwrap();
+    let nf_ref = declared::prepared(&device, &nf_entry, &nf_base.clone().with_param("INT8", 0)).unwrap();
+    let call_nf = |kernel: &seismic::NativeKernel<project_rows::Entry>| -> Vec<f32> {
+        read_f32(
+            &kernel
+                .call(&charges, project_rows::Args {
+                    source: &nf_src,
+                    weight: &nf_wt,
+                    weight_scale: &no_scale(&device),
+                    weight_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    let nf_got = call_nf(&nf_default);
+    let nf_ref_out = call_nf(&nf_ref);
+    let assert_pos_inf = |v: f32, tag: &str| {
+        assert!(v.is_infinite() && v.is_sign_positive(), "{tag}: expected +Inf, got {v}");
+    };
+    let assert_neg_inf = |v: f32, tag: &str| {
+        assert!(v.is_infinite() && v.is_sign_negative(), "{tag}: expected -Inf, got {v}");
+    };
+    let assert_nan = |v: f32, tag: &str| {
+        assert!(v.is_nan(), "{tag}: expected NaN, got {v}");
+    };
+    // Weight row 0 (NaN weight): NaN on every token.
+    for t in 0..rows {
+        assert_nan(nf_got[t * n], &format!("NaN weight token {t}"));
+    }
+    // Weight row 1 (+Inf weight at col 260): +1 -> +Inf, -1 -> -Inf, 0 * +Inf -> NaN.
+    assert_pos_inf(nf_got[1], "token 0 (+1) x row 1 (+Inf)");
+    assert_neg_inf(nf_got[n + 1], "token 1 (-1) x row 1 (+Inf)");
+    assert_nan(nf_got[2 * n + 1], "token 2 (0 * +Inf) x row 1");
+    // Weight row 2 (-Inf weight at col 5): +1 -> -Inf, -1 -> +Inf.
+    assert_neg_inf(nf_got[2], "token 0 (+1) x row 2 (-Inf)");
+    assert_pos_inf(nf_got[n + 2], "token 1 (-1) x row 2 (-Inf)");
+    // Non-finite activations (+Inf / -Inf / NaN at col 40) against +0.5 (row 3) and 0.0 (row 4).
+    assert_pos_inf(nf_got[3 * n + 3], "token 3 (+Inf) x row 3 (+0.5)");
+    assert_nan(nf_got[3 * n + 4], "token 3 (+Inf) x row 4 (0.0)");
+    assert_neg_inf(nf_got[4 * n + 3], "token 4 (-Inf) x row 3 (+0.5)");
+    assert_nan(nf_got[4 * n + 4], "token 4 (-Inf) x row 4 (0.0)");
+    assert_nan(nf_got[5 * n + 3], "token 5 (NaN) x row 3 (+0.5)");
+    assert_nan(nf_got[5 * n + 4], "token 5 (NaN) x row 4 (0.0)");
+    // Match reference INT8=0 inf/NaN classes across all non-finite entries.
+    for r in 0..rows {
+        for c in 0..3 {
+            let g = nf_got[r * n + c];
+            let w = nf_ref_out[r * n + c];
+            assert_eq!(g.is_nan(), w.is_nan(), "non-finite NaN mismatch at ({r}, {c}): got {g} ref {w}");
+            if w.is_infinite() {
+                assert!(
+                    g.is_infinite() && g.is_sign_positive() == w.is_sign_positive(),
+                    "non-finite Inf mismatch at ({r}, {c}): got {g} ref {w}"
+                );
+            }
+        }
+    }
+    let mut fin_got = Vec::with_capacity((rows - 6) * (n - 5));
+    let mut fin_ref = Vec::with_capacity((rows - 6) * (n - 5));
+    for r in 6..rows {
+        fin_got.extend_from_slice(&nf_got[r * n + 5..(r + 1) * n]);
+        fin_ref.extend_from_slice(&nf_ref_out[r * n + 5..(r + 1) * n]);
+    }
+    assert_bf16_yardstick_precision("project_rows dense_bf16 non_finite finite_rows", expected_int8, &fin_ref, &fin_got);
+
+    // F16 activations (dense_kind(A) == 1), non-INT8 quantized weight (Q6_K),
+    // and unaligned N (N=32, N % 64 != 0 for WEIGHTS=1) must keep INT8=0 on
+    // Metal 4 and Metal 3 alike.
+    for (label, act, repr, bad_n) in [
+        ("f16_activations", Act::F16, Repr::Q8, n),
+        ("f16_activations_bf16_weight", Act::F16, Repr::Bf16, n),
+        ("q6k_weight", Act::Bf16, Repr::Q6k, n),
+        ("unaligned_n32", Act::Bf16, Repr::Q8, 32),
+        ("unaligned_bf16_n32", Act::Bf16, Repr::Bf16, 32),
+    ] {
+        let entry = project_rows::native_entry_with(project_rows::Elements {
+            A: act.element(),
+            W: repr.resident(&device),
+            Y: Element::f32(),
+        });
+        let spec = NativeSpecialization::new()
+            .with_static("N", bad_n as u64)
+            .with_static("K", k as u64)
+            .with_static("G", 1)
+            .with_static("WS", 0)
+            .with_static("WB", 0);
+        let kernel = declared::prepared(&device, &entry, &spec).unwrap();
+        assert_eq!(
+            kernel.specialization().param("INT8"),
+            Some(0),
+            "project_rows {label}: must stay INT8=0"
+        );
+    }
+
+    // Paired dense projection (`dense_expand`, gate + up): mixed Q4_K + Q8_0
+    // at BF16 resolves INT8=1 on Metal 4 NAX and INT8=0 on Metal 3.
+    let gate = weight(Repr::Q4k, n, k, 201, 0.25);
+    let up = weight(Repr::Q8, n, k, 202, 0.25);
+    let gate_t = gate.tensor(&device);
+    let up_t = up.tensor(&device);
+    let residual: Vec<f32> = (0..rows * k)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let norm: Vec<f32> = (0..k).map(|i| 0.75 + (i % 7) as f32 * 0.05).collect();
+    let out_rows: Vec<i32> = (0..rows as i32).collect();
+    let expand_entry = dense_expand::native_entry_with(dense_expand::Elements {
+        NW: Element::bf16(),
+        GW: Repr::Q4k.resident(&device),
+        UW: Repr::Q8.resident(&device),
+        A: Act::Bf16.element(),
+    });
+    let expand_base = NativeSpecialization::new()
+        .with_static("H", k as u64)
+        .with_static("F", n as u64)
+        .with_static("PT", 1)
+        .with_static("NM", k as u64)
+        .with_static("GS", 0)
+        .with_static("US", 0)
+        .with_static("GB", 0)
+        .with_static("UB", 0)
+        .with_static("LB", 0);
+    let expand_default = declared::prepared(&device, &expand_entry, &expand_base).unwrap();
+    assert_eq!(
+        expand_default.specialization().param("INT8"),
+        Some(expected_int8),
+        "dense_expand (Q4k, Q8): INT8 default (tensor_ops={tensor_ops})"
+    );
+    let expand_ref = declared::prepared(&device, &expand_entry, &expand_base.clone().with_param("INT8", 0)).unwrap();
+    let res_t = f32_tensor(&device, &[rows, k], &residual);
+    let norm_t = bf16_norm(&device, &norm);
+    let out_rows_t = i32_tensor(&device, &[rows], &out_rows);
+    let call_expand = |kernel: &seismic::NativeKernel<dense_expand::Entry>| -> Vec<f32> {
+        read_act(
+            Act::Bf16,
+            &kernel
+                .call(&charges, dense_expand::Args {
+                    residual: &res_t,
+                    norm: &norm_t,
+                    gate_weight: &gate_t,
+                    up_weight: &up_t,
+                    out_rows: &out_rows_t,
+                    eps: 1e-6,
+                    activation: 0,
+                    glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                    gate_scale: &no_scale(&device),
+                    up_scale: &no_scale(&device),
+                    gate_bound: &absent_bound(&device),
+                    up_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    let got = call_expand(&expand_default);
+    let reference = call_expand(&expand_ref);
+    assert_bf16_yardstick_precision("dense_expand (Q4k, Q8) bf16", expected_int8, &reference, &got);
+
+    // Paired floating dense projection (`dense_expand` over Bf16 + F16, F=96,
+    // H=320: N % 32 == 0, N % 64 != 0) resolves INT8=1 on Metal 4 NAX.
+    let f_dense = 96usize;
+    let expand_dense_vals_g: Vec<f32> = (0..f_dense * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    let expand_dense_vals_u: Vec<f32> = (0..f_dense * k_dense)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    let dgate_t = act_tensor(&device, Act::Bf16, &[f_dense, k_dense], &expand_dense_vals_g);
+    let dup_t = act_tensor(&device, Act::F16, &[f_dense, k_dense], &expand_dense_vals_u);
+    let dnorm: Vec<f32> = (0..k_dense).map(|i| 0.75 + (i % 7) as f32 * 0.05).collect();
+    let dnorm_t = bf16_norm(&device, &dnorm);
+    let dres_t = f32_tensor(&device, &[rows, k_dense], &src_dense_vals);
+    let dexpand_entry = dense_expand::native_entry_with(dense_expand::Elements {
+        NW: Element::bf16(),
+        GW: Element::bf16(),
+        UW: Element::f16(),
+        A: Act::Bf16.element(),
+    });
+    let dexpand_base = NativeSpecialization::new()
+        .with_static("H", k_dense as u64)
+        .with_static("F", f_dense as u64)
+        .with_static("PT", 1)
+        .with_static("NM", k_dense as u64)
+        .with_static("GS", 0)
+        .with_static("US", 0)
+        .with_static("GB", 0)
+        .with_static("UB", 0)
+        .with_static("LB", 0);
+    let dexpand_default = declared::prepared(&device, &dexpand_entry, &dexpand_base).unwrap();
+    assert_eq!(
+        dexpand_default.specialization().param("INT8"),
+        Some(expected_int8),
+        "dense_expand (Bf16, F16, F=96): INT8 default (tensor_ops={tensor_ops})"
+    );
+    let dexpand_ref = declared::prepared(&device, &dexpand_entry, &dexpand_base.clone().with_param("INT8", 0)).unwrap();
+    let call_dexpand = |kernel: &seismic::NativeKernel<dense_expand::Entry>| -> Vec<f32> {
+        read_act(
+            Act::Bf16,
+            &kernel
+                .call(&charges, dense_expand::Args {
+                    residual: &dres_t,
+                    norm: &dnorm_t,
+                    gate_weight: &dgate_t,
+                    up_weight: &dup_t,
+                    out_rows: &out_rows_t,
+                    eps: 1e-6,
+                    activation: 0,
+                    glu_limit: &i32_tensor(&device, &[0, 0], &[]),
+                    gate_scale: &no_scale(&device),
+                    up_scale: &no_scale(&device),
+                    gate_bound: &absent_bound(&device),
+                    up_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    assert_bf16_yardstick_precision("dense_expand (Bf16, F16, F=96) bf16", expected_int8, &call_dexpand(&dexpand_ref), &call_dexpand(&dexpand_default));
+}
+
+/// Segmented Metal projections (`gated_delta_project`, `attention_project`,
+/// `short_conv_project`, `project_segments`) resolve `INT8 = 1` on Metal 4 NAX
+/// (including mixed served/unserved segments like `alpha`/`beta` `bf16` and
+/// non-64-aligned `N % 32 == 0` segments like `V = 96`), and match `INT8 = 0`
+/// within the BF16 activation yardstick across both `device.tensor_ops` values.
+#[test]
+fn metal_segmented_int8_default_resolves_and_matches_reference() {
+    let Some(device) = devices()
+        .into_iter()
+        .find(|device| device.backend() == BackendName::Metal)
+    else {
+        return;
+    };
+    let charges = seismic::Charges::tally(&device);
+    let tensor_ops = device.forms_tensor_operations();
+    let expected_int8 = u64::from(tensor_ops);
+
+    let d = 256usize;
+    let rows = 160usize;
+    let mut rng = Rng::new(0x5e6a_17b8);
+    let hidden_vals: Vec<f32> = (0..rows * d)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let norm_vals: Vec<f32> = (0..d).map(|i| 0.75 + (i % 7) as f32 * 0.05).collect();
+    let hidden_t = f32_tensor(&device, &[rows, d], &hidden_vals);
+    let norm_t = bf16_norm(&device, &norm_vals);
+
+    // 1. `gated_delta_project`: served INT8 segments (qkv=Q4k, gate=Q5k) plus
+    // unserved BF16 segments (alpha, beta, N=32).
+    let (nk, nv, w_dim) = (2usize, 2usize, 32usize);
+    let qkv_n = (2 * nk + nv) * w_dim;
+    let gate_n = nv * w_dim;
+    let qkv_w = weight(Repr::Q4k, qkv_n, d, 301, 0.25);
+    let gate_w = weight(Repr::Q5k, gate_n, d, 302, 0.25);
+    let alpha_w = weight(Repr::Bf16, nv, d, 303, 0.25);
+    let beta_w = weight(Repr::Bf16, nv, d, 304, 0.25);
+    let gdp_entry = gated_delta_project::native_entry_with(gated_delta_project::Elements {
+        NW: Element::bf16(),
+        QW: Repr::Q4k.resident(&device),
+        GW: Repr::Q5k.resident(&device),
+        AW: Repr::Bf16.resident(&device),
+        BW: Repr::Bf16.resident(&device),
+        A: Act::Bf16.element(),
+    });
+    let gdp_base = NativeSpecialization::new()
+        .with_static("H", d as u64)
+        .with_static("PT", 1)
+        .with_static("NM", d as u64)
+        .with_static("NK", nk as u64)
+        .with_static("NV", nv as u64)
+        .with_static("W", w_dim as u64)
+        .with_static("QB", 0)
+        .with_static("ZB", 0);
+    let gdp_default = declared::prepared(&device, &gdp_entry, &gdp_base).unwrap();
+    assert_eq!(gdp_default.specialization().param("INT8"), Some(expected_int8), "gated_delta_project INT8 default");
+    let gdp_ref = declared::prepared(&device, &gdp_entry, &gdp_base.clone().with_param("INT8", 0)).unwrap();
+    let qkv_t = qkv_w.tensor(&device);
+    let gate_t = gate_w.tensor(&device);
+    let alpha_t = alpha_w.tensor(&device);
+    let beta_t = beta_w.tensor(&device);
+    let call_gdp = |kernel: &seismic::NativeKernel<gated_delta_project::Entry>| -> Vec<f32> {
+        read_act(
+            Act::Bf16,
+            &kernel
+                .call(&charges, gated_delta_project::Args {
+                    hidden: &hidden_t,
+                    input_norm: &norm_t,
+                    qkv_weight: &qkv_t,
+                    gate_weight: &gate_t,
+                    alpha_weight: &alpha_t,
+                    beta_weight: &beta_t,
+                    epsilon: 1e-6,
+                    qkv_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    assert_bf16_yardstick_precision("gated_delta_project mixed INT8+Bf16", expected_int8, &call_gdp(&gdp_ref), &call_gdp(&gdp_default));
+
+    // 2. `attention_project`: mixed Q5k / Q4k / Q3K / Iq4Xs (including V=96
+    // not divisible by 64, IQ=IK=0), both mode 0 and mode 1 (zeroed query/gate).
+    let (q_n, gr_n, k_n, v_n) = (256usize, 128usize, 64usize, 96usize);
+    let q_repr = Repr::Q5k;
+    let gr_repr = Repr::Q4k;
+    let k_repr = Repr::gguf(Encoding::Q3K);
+    let v_repr = Repr::gguf(Encoding::Iq4Xs);
+    let qw_t = weight(q_repr, q_n, d, 311, 0.25).tensor(&device);
+    let grw_t = weight(gr_repr, gr_n, d, 312, 0.25).tensor(&device);
+    let kw_t = weight(k_repr, k_n, d, 313, 0.25).tensor(&device);
+    let vw_t = weight(v_repr, v_n, d, 314, 0.25).tensor(&device);
+    let empty_bf16 = act_tensor(&device, Act::Bf16, &[0, d], &[]);
+    let ap_entry = attention_project::native_entry_with(attention_project::Elements {
+        NW: Element::bf16(),
+        QW: q_repr.resident(&device),
+        GW: gr_repr.resident(&device),
+        KW: k_repr.resident(&device),
+        VW: v_repr.resident(&device),
+        IQW: Element::bf16(),
+        IKW: Element::bf16(),
+        A: Act::Bf16.element(),
+        Y: Act::Bf16.element(),
+        IY: Act::Bf16.element(),
+    });
+    let ap_base = NativeSpecialization::new()
+        .with_static("D", d as u64)
+        .with_static("PT", 1)
+        .with_static("NM", d as u64)
+        .with_static("Q", q_n as u64)
+        .with_static("GR", gr_n as u64)
+        .with_static("K", k_n as u64)
+        .with_static("V", v_n as u64)
+        .with_static("IQ", 0)
+        .with_static("IK", 0)
+        .with_static("QS", 0)
+        .with_static("GS", 0)
+        .with_static("KS", 0)
+        .with_static("VS", 0)
+        .with_static("QB", 0)
+        .with_static("GB", 0)
+        .with_static("KB", 0)
+        .with_static("VB", 0);
+    let ap_default = declared::prepared(&device, &ap_entry, &ap_base).unwrap();
+    assert_eq!(ap_default.specialization().param("INT8"), Some(expected_int8), "attention_project INT8 default");
+    let ap_ref = declared::prepared(&device, &ap_entry, &ap_base.clone().with_param("INT8", 0)).unwrap();
+    for mode in [0i32, 1] {
+        let call_ap = |kernel: &seismic::NativeKernel<attention_project::Entry>| {
+            let out = kernel
+                .call(&charges, attention_project::Args {
+                    hidden: &hidden_t,
+                    input_norm: &norm_t,
+                    query_weight: &qw_t,
+                    gate_weight: &grw_t,
+                    key_weight: &kw_t,
+                    value_weight: &vw_t,
+                    indexer_query_weight: &empty_bf16,
+                    indexer_key_weight: &empty_bf16,
+                    epsilon: 1e-6,
+                    project_mode: mode,
+                    query_scale: &no_scale(&device),
+                    gate_scale: &no_scale(&device),
+                    key_scale: &no_scale(&device),
+                    value_scale: &no_scale(&device),
+                    query_bound: &absent_bound(&device),
+                    gate_bound: &absent_bound(&device),
+                    key_bound: &absent_bound(&device),
+                    value_bound: &absent_bound(&device),
+                })
+                .unwrap();
+            [read_act(Act::Bf16, &out.r0), read_act(Act::Bf16, &out.r1), read_act(Act::Bf16, &out.r2), read_act(Act::Bf16, &out.r3)]
+        };
+        let got = call_ap(&ap_default);
+        let reference = call_ap(&ap_ref);
+        for seg in 0..4 {
+            if mode == 1 && seg < 2 {
+                assert!(got[seg].iter().all(|v| *v == 0.0), "attention_project mode 1 seg {seg} must be zero");
+            } else {
+                assert_bf16_yardstick_precision(&format!("attention_project mode {mode} seg {seg}"), expected_int8, &reference[seg], &got[seg]);
+            }
+        }
+    }
+
+    // 3. `short_conv_project`: paired (B=Q4k, X=Q8) + unpaired C=Q5k across
+    // `M = 160` (> 128 boundary), plus non-INT8 partner staying `INT8 = 0`.
+    let ch = 64usize;
+    let sc_entry = magnitude_kernels::short_conv_project::native_entry_with(
+        magnitude_kernels::short_conv_project::Elements {
+            NW: Element::bf16(),
+            BW: Repr::Q4k.resident(&device),
+            CW: Repr::Q5k.resident(&device),
+            XW: Repr::Q8.resident(&device),
+            A: Act::Bf16.element(),
+        },
+    );
+    let sc_base = NativeSpecialization::new()
+        .with_static("H", d as u64)
+        .with_static("CH", ch as u64)
+        .with_static("BS", 0)
+        .with_static("CS", 0)
+        .with_static("XS", 0);
+    let sc_default = declared::prepared(&device, &sc_entry, &sc_base).unwrap();
+    assert_eq!(sc_default.specialization().param("INT8"), Some(expected_int8), "short_conv_project INT8 default");
+    let sc_ref = declared::prepared(&device, &sc_entry, &sc_base.clone().with_param("INT8", 0)).unwrap();
+    let bw_t = weight(Repr::Q4k, ch, d, 321, 0.25).tensor(&device);
+    let cw_t = weight(Repr::Q5k, ch, d, 322, 0.25).tensor(&device);
+    let xw_t = weight(Repr::Q8, ch, d, 323, 0.25).tensor(&device);
+    let call_sc = |kernel: &seismic::NativeKernel<magnitude_kernels::short_conv_project::Entry>| -> Vec<f32> {
+        read_f32(
+            &kernel
+                .call(&charges, magnitude_kernels::short_conv_project::Args {
+                    residual: &hidden_t,
+                    norm: &norm_t,
+                    b_weight: &bw_t,
+                    c_weight: &cw_t,
+                    x_weight: &xw_t,
+                    eps: 1e-6,
+                    b_scale: &no_scale(&device),
+                    c_scale: &no_scale(&device),
+                    x_scale: &no_scale(&device),
+                })
+                .unwrap()
+                .value,
+        )
+    };
+    assert_bf16_yardstick_precision("short_conv_project (Q4k*Q8 | Q5k)", expected_int8, &call_sc(&sc_ref), &call_sc(&sc_default));
+    let sc_mixed_bad = declared::prepared(
+        &device,
+        &magnitude_kernels::short_conv_project::native_entry_with(
+            magnitude_kernels::short_conv_project::Elements {
+                NW: Element::bf16(),
+                BW: Repr::Q4k.resident(&device),
+                CW: Repr::Q4k.resident(&device),
+                XW: Repr::Q6k.resident(&device),
+                A: Act::Bf16.element(),
+            },
+        ),
+        &sc_base,
+    )
+    .unwrap();
+    assert_eq!(sc_mixed_bad.specialization().param("INT8"), Some(0), "short_conv_project with Q6_K partner must stay INT8=0");
+
+    // 4. `project_segments`: plain BF16 source with served Bf16 segment
+    // between two INT8 quantized segments (Q4k, Bf16, Q5k, N3=0), AND mixed
+    // served/unserved segments (Q4k, Q6k, Bf16, F16) across M = 160 rows.
+    let src_vals: Vec<f32> = (0..rows * d)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.5)
+        .collect();
+    let src_t = act_tensor(&device, Act::Bf16, &[rows, d], &src_vals);
+    let ps_entry = magnitude_kernels::project_segments::native_entry_with(
+        magnitude_kernels::project_segments::Elements {
+            A: Act::Bf16.element(),
+            W0: Repr::Q4k.resident(&device),
+            W1: Repr::Bf16.resident(&device),
+            W2: Repr::Q5k.resident(&device),
+            W3: Repr::Bf16.resident(&device),
+            Y: Element::f32(),
+        },
+    );
+    let ps_base = NativeSpecialization::new()
+        .with_static("K", d as u64)
+        .with_static("N0", 64)
+        .with_static("N1", 32)
+        .with_static("N2", 96)
+        .with_static("N3", 0)
+        .with_static("WS0", 0)
+        .with_static("WS1", 0)
+        .with_static("WS2", 0)
+        .with_static("WS3", 0)
+        .with_static("WB0", 0)
+        .with_static("WB1", 0)
+        .with_static("WB2", 0)
+        .with_static("WB3", 0);
+    let ps_default = declared::prepared(&device, &ps_entry, &ps_base).unwrap();
+    assert_eq!(ps_default.specialization().param("INT8"), Some(expected_int8), "project_segments INT8 default");
+    let ps_ref = declared::prepared(&device, &ps_entry, &ps_base.clone().with_param("INT8", 0)).unwrap();
+    let w0_t = weight(Repr::Q4k, 64, d, 331, 0.25).tensor(&device);
+    let w1_t = weight(Repr::Bf16, 32, d, 332, 0.25).tensor(&device);
+    let w2_t = weight(Repr::Q5k, 96, d, 333, 0.25).tensor(&device);
+    let call_ps = |kernel: &seismic::NativeKernel<magnitude_kernels::project_segments::Entry>| {
+        let out = kernel
+            .call(&charges, magnitude_kernels::project_segments::Args {
+                source: &src_t,
+                w0: &w0_t,
+                w1: &w1_t,
+                w2: &w2_t,
+                w3: &empty_bf16,
+                w0_scale: &no_scale(&device),
+                w1_scale: &no_scale(&device),
+                w2_scale: &no_scale(&device),
+                w3_scale: &no_scale(&device),
+                w0_bound: &absent_bound(&device),
+                w1_bound: &absent_bound(&device),
+                w2_bound: &absent_bound(&device),
+                w3_bound: &absent_bound(&device),
+            })
+            .unwrap();
+        [read_f32(&out.r0), read_f32(&out.r1), read_f32(&out.r2)]
+    };
+    let ps_got = call_ps(&ps_default);
+    let ps_expected = call_ps(&ps_ref);
+    for seg in 0..3 {
+        assert_bf16_yardstick_precision(&format!("project_segments seg {seg}"), expected_int8, &ps_expected[seg], &ps_got[seg]);
+    }
+
+    // Mixed INT8-served and unserved segments with multiple dense weights:
+    // (Q4k, Q6k, Bf16, F16) where W1=Q6k runs unserved and W2=Bf16, W3=F16
+    // run INT8 with contiguous dense code slices in `tables`.
+    let f16_w3_vals: Vec<f32> = (0..64 * d)
+        .map(|_| ((rng.next() & 0xffff) as f32 / 32768.0 - 1.0) * 0.25)
+        .collect();
+    let ps_mixed_entry = magnitude_kernels::project_segments::native_entry_with(
+        magnitude_kernels::project_segments::Elements {
+            A: Act::Bf16.element(),
+            W0: Repr::Q4k.resident(&device),
+            W1: Repr::Q6k.resident(&device),
+            W2: Repr::Bf16.resident(&device),
+            W3: Element::f16(),
+            Y: Element::f32(),
+        },
+    );
+    let ps_mixed_base = ps_base.with_static("N3", 64);
+    let ps_mixed_default = declared::prepared(&device, &ps_mixed_entry, &ps_mixed_base).unwrap();
+    assert_eq!(
+        ps_mixed_default.specialization().param("INT8"),
+        Some(expected_int8),
+        "project_segments mixed Q4k/Q6k/Bf16/F16 INT8 default"
+    );
+    let ps_mixed_ref = declared::prepared(&device, &ps_mixed_entry, &ps_mixed_base.clone().with_param("INT8", 0)).unwrap();
+    let w1_q6k_t = weight(Repr::Q6k, 32, d, 334, 0.25).tensor(&device);
+    let w2_bf16_t = weight(Repr::Bf16, 96, d, 335, 0.25).tensor(&device);
+    let w3_f16_t = act_tensor(&device, Act::F16, &[64, d], &f16_w3_vals);
+    let call_ps_mixed = |kernel: &seismic::NativeKernel<magnitude_kernels::project_segments::Entry>| {
+        let out = kernel
+            .call(&charges, magnitude_kernels::project_segments::Args {
+                source: &src_t,
+                w0: &w0_t,
+                w1: &w1_q6k_t,
+                w2: &w2_bf16_t,
+                w3: &w3_f16_t,
+                w0_scale: &no_scale(&device),
+                w1_scale: &no_scale(&device),
+                w2_scale: &no_scale(&device),
+                w3_scale: &no_scale(&device),
+                w0_bound: &absent_bound(&device),
+                w1_bound: &absent_bound(&device),
+                w2_bound: &absent_bound(&device),
+                w3_bound: &absent_bound(&device),
+            })
+            .unwrap();
+        [read_f32(&out.r0), read_f32(&out.r1), read_f32(&out.r2), read_f32(&out.r3)]
+    };
+    let ps_m_got = call_ps_mixed(&ps_mixed_default);
+    let ps_m_ref = call_ps_mixed(&ps_mixed_ref);
+    for seg in 0..4 {
+        assert_bf16_yardstick_precision(&format!("project_segments mixed seg {seg}"), expected_int8, &ps_m_ref[seg], &ps_m_got[seg]);
+    }
 }

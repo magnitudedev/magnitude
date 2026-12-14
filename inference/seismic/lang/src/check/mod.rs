@@ -16,6 +16,8 @@ mod initialization;
 #[cfg(test)]
 mod initialization_tests;
 pub(crate) mod ir;
+#[cfg(test)]
+mod nesting_tests;
 mod ownership;
 #[cfg(test)]
 mod ownership_tests;
@@ -189,7 +191,7 @@ impl<'a> Checker<'a> {
             }
         }
         for element in tensor_elements(&c.sig.result.clone()) {
-            c.elements.stored(element);
+            c.elements.record_stored(element);
         }
         let contract = env.resolved.families[declared.family.index()]
             .contract
@@ -502,11 +504,12 @@ impl<'a> Checker<'a> {
     /// storage takes (`registry::store_rule`).
     pub fn write(
         &mut self,
-        root: LocalId,
         binding: LocalId,
         record: bool,
         span: Span,
     ) -> Option<LocalId> {
+        let storage_place = self.local_storage_place(binding);
+        let root = storage_place.local;
         let binding_name = self.locals[binding.index()].name.clone();
         match &self.kinds[binding.index()] {
             LocalKind::Param(i) if self.sig.params[*i].ownership == ParamOwnership::Owned => {
@@ -518,7 +521,7 @@ impl<'a> Checker<'a> {
                 return None;
             }
             LocalKind::Param(_) | LocalKind::State => {}
-            LocalKind::Value if self.is_borrowed_local(binding) => {}
+            LocalKind::Value if self.is_borrowed_local(binding) && self.writable_root(binding) => {}
             _ => {
                 self.error(
                     DiagnosticRule::Ownership,
@@ -528,7 +531,7 @@ impl<'a> Checker<'a> {
                 return None;
             }
         }
-        if !self.writable_root(binding) || !self.writable_root(root) {
+        if !self.writable_root(binding) || !self.writable_place(&storage_place) {
             self.error(
                 DiagnosticRule::Ownership,
                 span,
@@ -539,7 +542,7 @@ impl<'a> Checker<'a> {
             );
             return None;
         }
-        if let ValueType::Tensor(tensor) = &self.locals[root.index()].ty {
+        if let ValueType::Tensor(tensor) = &self.locals[binding.index()].ty {
             if let Elem::Repr(representation) = &tensor.elem {
                 if let Err(refusal) = crate::registry::store_rule(*representation).admits(record) {
                     self.error(DiagnosticRule::Type, span, refusal);
@@ -556,7 +559,7 @@ impl<'a> Checker<'a> {
         if self
             .live_borrows()
             .iter()
-            .any(|(borrow, borrowed, _)| borrowed.local == root && borrow.local != binding)
+            .any(|(borrow, borrowed, _)| borrowed.overlaps(&storage_place) && borrow.local != binding)
         {
             self.error(
                 DiagnosticRule::Ownership,
@@ -569,7 +572,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         self.source_values.remove(&root);
-        let tensor_effect = matches!(self.locals[root.index()].ty, ValueType::Tensor(_));
+        let tensor_effect = matches!(self.locals[binding.index()].ty, ValueType::Tensor(_));
         self.dyn_views.retain(|(start, end, _, _)| {
             let mentions =
                 |e: &Option<CheckedExpr>| e.as_ref().is_some_and(|b| expr::mentions_local(b, root));
@@ -700,7 +703,19 @@ fn check_definition(env: &Env, def: usize) -> CheckedOutcome {
     let (mut root, mut result) = c.function_body(declared.body, declared.name_span);
     let initialization =
         initialization::check(&mut c, &mut root, &mut result, initialization_facts);
-    let parts = c.finish(root, result);
+    let mut parts = c.finish(root, result);
+    let nesting = parts.body.nesting();
+    if nesting > ir::MAX_NESTING {
+        parts.diagnostics.push(Diagnostic::with_rule(
+            DiagnosticRule::Nesting,
+            declared.name_span,
+            format!(
+                "`{}` nests {nesting} statements and expressions deep, past the {} that bound a checked program's decode stack",
+                declared.sig.name,
+                ir::MAX_NESTING
+            ),
+        ));
+    }
     CheckedOutcome {
         body: parts.body,
         diagnostics: parts.diagnostics,
@@ -750,7 +765,7 @@ pub(crate) fn check_program(
         }
         levels[depth[def]].push(def);
     }
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = seismic_threads::quota().get();
     for level in levels {
         let env = Env {
             resolved: &resolved,
@@ -758,26 +773,35 @@ pub(crate) fn check_program(
             checked: &outcomes,
         };
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let checked = std::thread::scope(|scope| {
-            let threads = (0..workers.min(level.len()))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut checked = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(&def) = level.get(index) else {
-                                return checked;
-                            };
-                            checked.push((def, check_definition(&env, def)));
-                        }
+        let check_level = || {
+            let mut checked = Vec::new();
+            loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&def) = level.get(index) else {
+                    return checked;
+                };
+                checked.push((def, check_definition(&env, def)));
+            }
+        };
+        // A level of one definition is checked on the calling thread, which
+        // a thread of its own would only wait for.
+        let threads = workers.min(level.len());
+        let checked = if threads == 1 {
+            check_level()
+        } else {
+            std::thread::scope(|scope| {
+                let threads = (0..threads)
+                    .map(|_| {
+                        seismic_threads::spawn_scoped(scope, "seismic-check", &check_level)
+                            .expect("invariant violated: the host starts a thread")
                     })
-                })
-                .collect::<Vec<_>>();
-            threads
-                .into_iter()
-                .flat_map(|thread| thread.join().expect("definition check thread panicked"))
-                .collect::<Vec<_>>()
-        });
+                    .collect::<Vec<_>>();
+                threads
+                    .into_iter()
+                    .flat_map(|thread| thread.join().expect("definition check thread panicked"))
+                    .collect::<Vec<_>>()
+            })
+        };
         for (def, outcome) in checked {
             outcomes[def] = Some(outcome);
         }
@@ -937,20 +961,23 @@ pub(crate) fn check_closed<E>(
     module_id: ModuleId,
     program: ProgramId,
     read: &mut crate::checked::NativeReader<'_, E>,
+    skip_gpu_sources: bool,
 ) -> Result<
     (crate::checked::internals::Module, crate::checked::NativeSources),
     crate::checked::CheckFailure<E>,
 > {
     use crate::checked::{CheckFailure, Diagnostics, SourceDiagnostic, SourceError};
-    // Two passes: the first finds every file's module constants, which the
-    // second reads as the integers they name.
+    // Two passes: the first finds every file's module constants and constant
+    // functions, which the second reads as the integers they name and the
+    // bodies they call.
     let mut constants = std::collections::BTreeMap::new();
     let mut declared = Vec::new();
     let mut parse_diagnostics = Vec::new();
-    let empty = std::collections::BTreeMap::new();
+    let mut function_decls = Vec::new();
     for source in sources.files() {
-        match crate::syntax::parse(&source.text, &empty) {
+        match crate::syntax::parse(&source.text, &Default::default(), &Default::default()) {
             Ok(ast) => {
+                function_decls.extend(ast.constant_functions.into_iter().map(|function| (source, function)));
                 for constant in &ast.constants {
                     if constants.contains_key(&constant.name.name) {
                         parse_diagnostics.push(SourceDiagnostic::located(
@@ -971,21 +998,53 @@ pub(crate) fn check_closed<E>(
             }
         }
     }
+    // Each constant function's body, once every module constant is known; a
+    // name is a module's once.
+    let mut constant_functions: Vec<crate::checked::ConstantFunction> = Vec::new();
+    for (source, function) in &function_decls {
+        let located = |span, message| {
+            SourceDiagnostic::located(
+                source,
+                crate::span::Diagnostic::with_rule(crate::checked::DiagnosticRule::Resolution, span, message),
+            )
+        };
+        if constants.contains_key(&function.name.name)
+            || constant_functions.iter().any(|checked| checked.name() == function.name.name)
+        {
+            parse_diagnostics.push(located(function.name.span, format!("`{}` is declared twice", function.name.name)));
+            continue;
+        }
+        match constant_function(function, &constants) {
+            Ok(checked) => constant_functions.push(checked),
+            Err((span, message)) => parse_diagnostics.push(located(span, message)),
+        }
+    }
     if let Some(diagnostics) = Diagnostics::new(std::mem::take(&mut parse_diagnostics)) {
         return Err(CheckFailure::Source(SourceError::new(diagnostics)));
     }
+    let functions = constant_functions
+        .iter()
+        .map(|function| (function.name().to_owned(), function.clone()))
+        .collect();
     let mut parsed = Vec::new();
     for (file, source) in sources.files().iter().enumerate() {
-        match crate::syntax::parse(&source.text, &constants) {
+        match crate::syntax::parse(&source.text, &constants, &functions) {
             Ok(ast) => {
                 for decl in &ast.decls {
-                    if constants.contains_key(&decl.name().name) {
+                    let module_name = if constants.contains_key(&decl.name().name) {
+                        Some("module constant")
+                    } else if functions.contains_key(&decl.name().name) {
+                        Some("module constant function")
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = module_name {
                         parse_diagnostics.push(SourceDiagnostic::located(
                             source,
                             crate::span::Diagnostic::with_rule(
                                 crate::checked::DiagnosticRule::Resolution,
                                 decl.name().span,
-                                format!("`{}` is a module constant's name", decl.name().name),
+                                format!("`{}` is a {kind}'s name", decl.name().name),
                             ),
                         ));
                     }
@@ -996,6 +1055,9 @@ pub(crate) fn check_closed<E>(
                 parse_diagnostics.push(SourceDiagnostic::located(source, diagnostic))
             }
         }
+    }
+    for (file, diagnostic) in crate::projection::expand(&mut parsed) {
+        parse_diagnostics.push(SourceDiagnostic::located(&sources.files()[file], diagnostic));
     }
     if let Some(diagnostics) = Diagnostics::new(parse_diagnostics) {
         return Err(CheckFailure::Source(SourceError::new(diagnostics)));
@@ -1051,6 +1113,7 @@ pub(crate) fn check_closed<E>(
         entries.push(entry_info(id, stable, content, contract));
         entry_families.push(family_ordinal);
     }
+    populate_matrix_weights(&mut entries, &entry_families, &families, &definitions, &parsed);
     let mut native_implementations = Vec::new();
     let mut native_sources = crate::checked::NativeSources::new();
     let mut native_diagnostics = Vec::new();
@@ -1129,7 +1192,24 @@ pub(crate) fn check_closed<E>(
                 &sources.files()[*file].path,
             ) {
                 Ok(mut implementation) => {
+                    if skip_gpu_sources && backend != crate::registry::BackendName::Cpu {
+                        native_implementations.push(implementation);
+                        continue;
+                    }
                     let source = read(&entry.name, &implementation).map_err(CheckFailure::Read)?;
+                    if let (Some(kind), Some(text), crate::registry::BackendName::Cuda) =
+                        (native.projected_rows, source.as_deref(), backend)
+                    {
+                        if let Err(message) = crate::native_source::check_rows_kind(kind, text) {
+                            native_diagnostics.push(SourceDiagnostic::new(
+                                &sources.files()[*file],
+                                native.span,
+                                DiagnosticRule::NativeDeclaration,
+                                format!("native source `{}`: {message}", implementation.source_path),
+                            ));
+                            continue;
+                        }
+                    }
                     match crate::native_source::derive_codes(&mut implementation, source.as_deref()) {
                         Ok(()) => {
                             if let Some(source) = source {
@@ -1173,18 +1253,18 @@ pub(crate) fn check_closed<E>(
             definitions,
             families,
             constants: declared,
+            constant_functions,
         },
         native_sources,
     ))
 }
 
 /// The record ports `declared` lists (`records`), each a device tensor
-/// parameter or tensor result with a leading record axis, listed once, on a
-/// backend that binds record tables; what is wrong with any is in `errors`.
+/// parameter or tensor result with a leading record axis, listed once; what
+/// is wrong with any is in `errors`.
 fn native_records(
     declared: &[crate::syntax::ast::NativeRecordDecl],
     contract: &ir::Definition,
-    backend: crate::registry::BackendName,
     errors: &mut Vec<(Span, String)>,
 ) -> Vec<crate::checked::RecordPort> {
     let mut records = Vec::new();
@@ -1222,10 +1302,6 @@ fn native_records(
             ),
         };
         match port {
-            _ if !backend.binds_record_tables() => errors.push((
-                span,
-                format!("`records`: {} binds no record tables", backend.as_str()),
-            )),
             Ok(port) if records.contains(&port) => errors.push((
                 span,
                 match record {
@@ -1242,6 +1318,167 @@ fn native_records(
         }
     }
     records
+}
+
+/// The operand an expanded buffer holds (`ast::ScratchOperandDecl`), and the
+/// result whose emitted operand it serves (`emission`): `Some((None, None))`
+/// for a buffer that serves none, `None` where it fails to check (its errors
+/// recorded). A consumer's operand is of one of the entry's tensor
+/// parameters, formed by one of the declaration's launches; a producer's, of
+/// one of its tensor results; a declared operand is a projection's text,
+/// which only its expansion places. `condition` checks a clause.
+#[allow(clippy::type_complexity)]
+fn native_operand(
+    backend: crate::registry::BackendName,
+    native: &crate::syntax::ast::NativeDecl,
+    entry: &crate::checked::EntryInfo,
+    buffer: &ast::NativeScratchDecl,
+    errors: &mut Vec<(Span, String)>,
+    condition: &mut dyn FnMut(&str, &ast::Expr, &mut Vec<(Span, String)>) -> Option<crate::checked::NativeCondition>,
+    expression: &mut dyn FnMut(&ast::Expr, &mut Vec<(Span, String)>) -> Option<crate::checked::NativeNatExpr>,
+) -> Option<(Option<crate::checked::NativeOperand>, Option<u32>)> {
+    use crate::checked::{NativeOperand, ParameterSummaryKind, ResultSummaryKind};
+    fn refuse<T>(errors: &mut Vec<(Span, String)>, span: Span, message: String) -> Option<T> {
+        errors.push((span, message));
+        None
+    }
+    let emission = match buffer.emission {
+        None => None,
+        Some(result) => match entry.results.get(result as usize).map(|summary| &summary.kind) {
+            Some(ResultSummaryKind::Tensor { .. }) => Some(result as u32),
+            _ => {
+                return refuse(
+                    errors,
+                    buffer.span,
+                    format!("`{}` has no tensor result {result} to emit the operand of", entry.name),
+                );
+            }
+        },
+    };
+    let operand = match &buffer.operand {
+        None => None,
+        Some(ast::ScratchOperandDecl::Declared { .. }) => {
+            return refuse(
+                errors,
+                buffer.span,
+                "only a projection's buffer is declared an operand; an entry takes it with `project .. operand (..)`".to_owned(),
+            );
+        }
+        Some(ast::ScratchOperandDecl::Formed { parameter, formation, pairs, rows, norm, formed, recipe }) => {
+            let ordinal = entry.parameters.iter().position(|candidate| {
+                candidate.name == parameter.name
+                    && matches!(candidate.kind, ParameterSummaryKind::Tensor { .. })
+            });
+            let Some(ordinal) = ordinal else {
+                return refuse(
+                    errors,
+                    parameter.span,
+                    format!("`{}` is not a tensor parameter of `{}`", parameter.name, entry.name),
+                );
+            };
+            if backend == crate::registry::BackendName::Cpu {
+                if let ParameterSummaryKind::Tensor {
+                    element: crate::checked::ElementSummary::Parameter(element),
+                    ..
+                } = &entry.parameters[ordinal].kind
+                {
+                    let uses = entry
+                        .element_domain
+                        .parameters()
+                        .iter()
+                        .find(|candidate| candidate.name == *element)
+                        .map(|candidate| candidate.uses);
+                    if matches!(
+                        entry.element_domain.cpu_binding(element),
+                        Some(crate::checked::CpuBinding::Packed | crate::checked::CpuBinding::External)
+                    ) || uses.is_some_and(|uses| uses.component_read || uses.integer_code_read)
+                    {
+                        return refuse(
+                            errors,
+                            parameter.span,
+                            format!("`{}` is not dense rows in `{}`", parameter.name, entry.name),
+                        );
+                    }
+                }
+            }
+            let Some(launch) = native.launches.iter().position(|launch| launch.kernel.name == formation.name) else {
+                return refuse(errors, formation.span, format!("`{}` is not a launch of the declaration", formation.name));
+            };
+            let norm = operand_norm(backend, entry, norm.as_ref(), errors);
+            let pairs = condition("operand when", pairs, errors);
+            let formed = condition("formed", formed, errors);
+            let recipe = expression(recipe, errors);
+            Some(NativeOperand::Formed {
+                parameter: ordinal as u32,
+                formation: launch as u32,
+                pairs: pairs?,
+                rows: *rows,
+                norm: norm?,
+                formed: formed?,
+                recipe: recipe?,
+            })
+        }
+        Some(ast::ScratchOperandDecl::Emitted { rows, norm }) => {
+            let norm = operand_norm(backend, entry, norm.as_ref(), errors)?;
+            let Some(result) = emission else {
+                return refuse(
+                    errors,
+                    buffer.span,
+                    "an emitted operand is one of a producer's `for emits` buffers, which serve its result".to_owned(),
+                );
+            };
+            Some(NativeOperand::Emitted { result, rows: *rows, norm })
+        }
+    };
+    Some((operand, emission))
+}
+
+/// The norm an operand is formed under (`normed (WEIGHT, EPSILON)`): a
+/// tensor parameter and an `f32` scalar of the entry. `Some(None)` for an
+/// operand without one, `None` where it fails to check.
+fn operand_norm(
+    backend: crate::registry::BackendName,
+    entry: &crate::checked::EntryInfo,
+    norm: Option<&ast::OperandNormDecl>,
+    errors: &mut Vec<(Span, String)>,
+) -> Option<Option<crate::checked::NativeOperandNorm>> {
+    use crate::checked::{CpuBinding, ElementSummary, ParameterSummaryKind};
+    let Some(norm) = norm else { return Some(None) };
+    let find = |name: &ast::Ident, scalar: bool| {
+        entry.parameters.iter().position(|candidate| {
+            candidate.name == name.name
+                && match &candidate.kind {
+                    ParameterSummaryKind::Tensor { .. } => !scalar,
+                    ParameterSummaryKind::Scalar(dtype) => scalar && *dtype == crate::types::DType::F32,
+                    _ => false,
+                }
+        })
+    };
+    let mut weight = find(&norm.weight, false);
+    let epsilon = find(&norm.epsilon, true);
+    match weight {
+        None => errors.push((norm.weight.span, format!("`{}` is not a tensor parameter of `{}`", norm.weight.name, entry.name))),
+        Some(ordinal) if backend == crate::registry::BackendName::Cpu => {
+            if let ParameterSummaryKind::Tensor {
+                element: ElementSummary::Parameter(element),
+                ..
+            } = &entry.parameters[ordinal].kind
+            {
+                if !matches!(entry.element_domain.cpu_binding(element), None | Some(CpuBinding::Weights)) {
+                    errors.push((
+                        norm.weight.span,
+                        format!("`{}` is not read as a weight in `{}`", norm.weight.name, entry.name),
+                    ));
+                    weight = None;
+                }
+            }
+        }
+        Some(_) => {}
+    }
+    if epsilon.is_none() {
+        errors.push((norm.epsilon.span, format!("`{}` is not an `f32` parameter of `{}`", norm.epsilon.name, entry.name)));
+    }
+    Some(Some(crate::checked::NativeOperandNorm { weight: weight? as u32, epsilon: epsilon? as u32 }))
 }
 
 /// Check one native declaration against its entry. Every problem is reported.
@@ -1263,7 +1500,7 @@ fn check_native(
             crate::checked::ElementTarget::Concrete(_) => None,
         })
         .collect();
-    let element_reads = NativeElements {
+    let native_reads = NativeReads {
         parameters: &entry.element_parameters,
         destinations: &destinations,
         backend,
@@ -1350,7 +1587,7 @@ fn check_native(
             continue;
         }
         let value = native_term_expansion(&term.value, &terms);
-        match native_nat_expr(&value, &entry.dimensions, &parameter_names, element_reads) {
+        match native_nat_expr(&value, &entry.dimensions, &parameter_names, native_reads) {
             Ok(_) => terms.push((name.clone(), value)),
             Err(message) => errors.push((term.value.span, message)),
         }
@@ -1369,10 +1606,12 @@ fn check_native(
             .iter_mut()
             .chain(declaration.launches.iter_mut().flat_map(|launch| &mut launch.params))
         {
-            match &mut param.default {
-                ast::NativeDefaultDecl::Value(expr)
-                | ast::NativeDefaultDecl::Least(expr)
-                | ast::NativeDefaultDecl::Greatest(expr) => expand(expr),
+            for decl in std::iter::once(&mut param.default).chain(param.reference.iter_mut()) {
+                match decl {
+                    ast::NativeDefaultDecl::Value(expr)
+                    | ast::NativeDefaultDecl::Least(expr)
+                    | ast::NativeDefaultDecl::Greatest(expr) => expand(expr),
+                }
             }
         }
         for scratch in &mut declaration.scratch {
@@ -1423,32 +1662,38 @@ fn check_native(
         &folded
     };
 
-    // Every default reads only the device, the static dimensions and the
-    // bound elements, and `least`/`greatest` the parameter itself; a default
-    // that reads no dimension and no element is checked here on every
-    // device of the backend.
-    let lowered_default = |param: &ast::NativeParamDecl,
-                           values: &[u64],
-                           errors: &mut Vec<(Span, String)>|
+    // Every default (and optional reference on an `arithmetic` parameter) reads
+    // only the device, the static dimensions, the bound elements, and earlier
+    // already-declared parameters in scope (plus the parameter itself for
+    // `least`/`greatest`); one that reads no dimension and no element is
+    // checked here on every device of the backend.
+    let lowered_choice = |kind: &str,
+                          decl: &ast::NativeDefaultDecl,
+                          name: &str,
+                          values: &[u64],
+                          prior_params: &[(&str, &[u64])],
+                          errors: &mut Vec<(Span, String)>|
      -> Option<crate::checked::NativeDefault> {
-        let name = &param.name.name;
-        let (expr, lowered) = match &param.default {
+        let prior_names: Vec<String> = prior_params.iter().map(|(n, _)| (*n).to_owned()).collect();
+        let (expr, lowered) = match decl {
             ast::NativeDefaultDecl::Value(expr) => (
                 expr,
-                native_nat_expr(expr, &entry.dimensions, &[], element_reads)
+                native_nat_expr(expr, &entry.dimensions, &prior_names, native_reads)
                     .map(crate::checked::NativeDefault::Value)
                     .map_err(|message| (expr.span, message)),
             ),
             ast::NativeDefaultDecl::Least(expr) | ast::NativeDefaultDecl::Greatest(expr) => {
-                let least = matches!(param.default, ast::NativeDefaultDecl::Least(_));
+                let least = matches!(decl, ast::NativeDefaultDecl::Least(_));
+                let mut allowed = prior_names;
+                allowed.push(name.to_owned());
                 (
                     expr,
                     native_condition(
-                        "default",
+                        kind,
                         expr,
                         &entry.dimensions,
-                        std::slice::from_ref(name),
-                        element_reads,
+                        &allowed,
+                        native_reads,
                     )
                     .map(|condition| match least {
                         true => crate::checked::NativeDefault::Least(condition),
@@ -1457,9 +1702,9 @@ fn check_native(
                 )
             }
         };
-        let default = lowered.map_err(|error| errors.push(error)).ok()?;
+        let choice = lowered.map_err(|error| errors.push(error)).ok()?;
         let mut dimensions = Vec::new();
-        let element = match &default {
+        let element = match &choice {
             crate::checked::NativeDefault::Value(value) => {
                 value.dimensions(&mut dimensions);
                 value.element_read().is_some()
@@ -1471,41 +1716,70 @@ fn check_native(
             }
         };
         if let Some(dynamic) = dimensions.iter().find(|dimension| !statics.contains(dimension)) {
-            errors.push((expr.span, format!("the default of `{name}` reads dimension `{dynamic}`, which is not static; a default reads only the device, the static dimensions and the bound elements")));
+            errors.push((expr.span, format!("the {kind} of `{name}` reads dimension `{dynamic}`, which is not static; a {kind} reads only the device, the static dimensions and the bound elements")));
             return None;
         }
         if dimensions.is_empty() && !element {
-            if let Err(error) = default.on_every_device(name, values, backend) {
+            if let Err(error) = choice.on_every_device(name, values, backend, prior_params) {
                 errors.push((expr.span, error.to_string()));
                 return None;
             }
         }
-        Some(default)
+        Some(choice)
     };
-    let params = declared
-        .into_iter()
-        .filter_map(|(name, values)| {
-            let param = native
-                .params
-                .iter()
-                .find(|param| param.name.name == name)
-                .expect("every checked parameter is declared");
-            let default = lowered_default(param, &values, &mut errors)?;
-            Some(NativeParameter {
-                name,
-                // Derived from the source in `check_closed`, before the
-                // implementation is kept.
-                code: false,
-                arithmetic: param.arithmetic,
-                form: param.form,
-                values,
-                default,
-                role: crate::checked::NativeParameterRole::Declared,
-            })
-        })
-        .collect::<Vec<_>>();
+    let lowered_reference = |param: &ast::NativeParamDecl,
+                             values: &[u64],
+                             prior_params: &[(&str, &[u64])],
+                             errors: &mut Vec<(Span, String)>|
+     -> Option<Option<crate::checked::NativeDefault>> {
+        let Some(ref_decl) = &param.reference else {
+            return Some(None);
+        };
+        if !param.arithmetic {
+            errors.push((
+                param.span,
+                format!(
+                    "`{}` states a `reference`, which is only permitted on `arithmetic` parameters",
+                    param.name.name
+                ),
+            ));
+            return None;
+        }
+        lowered_choice("reference", ref_decl, &param.name.name, values, prior_params, errors)
+            .map(Some)
+    };
+    let mut params = Vec::with_capacity(declared.len());
+    for (name, values) in declared {
+        let param = native
+            .params
+            .iter()
+            .find(|param| param.name.name == name)
+            .expect("every checked parameter is declared");
+        let prior: Vec<(&str, &[u64])> = params
+            .iter()
+            .map(|p: &NativeParameter| (p.name.as_str(), p.values.as_slice()))
+            .collect();
+        let Some(default) = lowered_choice("default", &param.default, &name, &values, &prior, &mut errors) else {
+            continue;
+        };
+        let Some(reference) = lowered_reference(param, &values, &prior, &mut errors) else {
+            continue;
+        };
+        params.push(NativeParameter {
+            name,
+            // Derived from the source in `check_closed`, before the
+            // implementation is kept.
+            code: false,
+            arithmetic: param.arithmetic,
+            form: param.form,
+            values,
+            default,
+            reference,
+            role: crate::checked::NativeParameterRole::Declared,
+        });
+    }
 
-    let records = native_records(&native.records, contract, backend, &mut errors);
+    let records = native_records(&native.records, contract, &mut errors);
 
     let mut elements: Vec<crate::checked::NativeElementCoverage> = Vec::new();
     for coverage in &native.elements {
@@ -1534,7 +1808,10 @@ fn check_native(
                 continue;
             }
             Some(parameter)
-                if !(parameter.uses.stored || parameter.uses.partial_copy) || converted =>
+                if !(parameter.uses.stored
+                    || parameter.uses.float_stored
+                    || parameter.uses.partial_copy)
+                    || converted =>
             {
                 errors.push((
                     coverage.name.span,
@@ -1580,7 +1857,7 @@ fn check_native(
     }
 
     let expression = |expr: &crate::syntax::ast::Expr, errors: &mut Vec<(Span, String)>| {
-        native_nat_expr(expr, &entry.dimensions, &parameter_names, element_reads)
+        native_nat_expr(expr, &entry.dimensions, &parameter_names, native_reads)
             .map_err(|message| errors.push((expr.span, message)))
             .ok()
     };
@@ -1592,7 +1869,7 @@ fn check_native(
                      errors: &mut Vec<(Span, String)>| match expr {
         None => Some(None),
         Some(expr) => {
-            native_condition(clause, expr, &entry.dimensions, &parameter_names, element_reads)
+            native_condition(clause, expr, &entry.dimensions, &parameter_names, native_reads)
                 .map_err(|error| errors.push(error))
                 .ok()
                 .map(Some)
@@ -1612,7 +1889,7 @@ fn check_native(
     // `where` may read the elements: admissible configurations are those of
     // the implementation at its bindings (`NativeImplementation::at_elements`).
     let constraint = native.constraint.as_ref().and_then(|expr| {
-        native_condition("where", expr, &entry.dimensions, &where_names, element_reads)
+        native_condition("where", expr, &entry.dimensions, &where_names, native_reads)
             .map_err(|error| errors.push(error))
             .ok()
     });
@@ -1678,6 +1955,7 @@ fn check_native(
     }
 
     let mut scratch: Vec<NativeScratch> = Vec::new();
+    let mut operands_checked = true;
     for buffer in &native.scratch {
         if scratch
             .iter()
@@ -1687,17 +1965,69 @@ fn check_native(
                 buffer.name.span,
                 format!("scratch buffer `{}` is declared twice", buffer.name.name),
             ));
+            operands_checked = false;
             continue;
         }
         let bytes = expression(&buffer.bytes, &mut errors);
         let when = condition("when", &buffer.when, &mut errors);
-        if let (Some(bytes), Some(when)) = (bytes, when) {
-            scratch.push(NativeScratch {
-                name: buffer.name.name.clone(),
-                bytes,
-                sync: buffer.sync,
-                when,
-            });
+        let operand = native_operand(
+            backend,
+            native,
+            entry,
+            buffer,
+            &mut errors,
+            &mut |clause, expr, errors| condition(clause, &Some(expr.clone()), errors).flatten(),
+            &mut |expr, errors| expression(expr, errors),
+        );
+        if let (Some(bytes), Some(when), Some((operand, emission))) = (bytes, when, operand) {
+            let mut device_reads = Vec::new();
+            bytes.device_reads(&mut device_reads);
+            if let Some(condition) = &when {
+                condition.device_reads(&mut device_reads);
+            }
+            if let Some(read) = device_reads.first() {
+                errors.push((
+                    buffer.name.span,
+                    format!(
+                        "scratch buffer `{}` reads `device.{read}`, which has no value before a device is opened",
+                        buffer.name.name
+                    ),
+                ));
+                operands_checked = false;
+            } else {
+                scratch.push(NativeScratch {
+                    name: buffer.name.name.clone(),
+                    bytes,
+                    sync: buffer.sync,
+                    when,
+                    operand,
+                    emission,
+                });
+            }
+        } else {
+            operands_checked = false;
+        }
+    }
+
+    // A CPU form binds every element parameter by how the entry and its
+    // operand clauses use it.
+    if backend == crate::registry::BackendName::Cpu && operands_checked {
+        for parameter in entry.element_domain.parameters() {
+            if crate::checked::NativeImplementation::cpu_binding_with_scratch(
+                entry,
+                &scratch,
+                &parameter.name,
+            )
+            .is_none()
+            {
+                errors.push((
+                    native.function.span,
+                    format!(
+                        "`{}` has no CPU binding in `{}`: neither the entry nor its CPU declaration reads, stores or converts it",
+                        parameter.name, entry.name
+                    ),
+                ));
+            }
         }
     }
 
@@ -1732,7 +2062,15 @@ fn check_native(
                     values.push(*value);
                 }
             }
-            let Some(default) = lowered_default(param, &values, &mut errors) else {
+            let prior: Vec<(&str, &[u64])> = params
+                .iter()
+                .chain(&launch_params)
+                .map(|p| (p.name.as_str(), p.values.as_slice()))
+                .collect();
+            let Some(default) = lowered_choice("default", &param.default, name, &values, &prior, &mut errors) else {
+                continue;
+            };
+            let Some(reference) = lowered_reference(param, &values, &prior, &mut errors) else {
                 continue;
             };
             launch_params.push(NativeParameter {
@@ -1744,6 +2082,7 @@ fn check_native(
                 form: param.form,
                 values,
                 default,
+                reference,
                 role: crate::checked::NativeParameterRole::Declared,
             });
         }
@@ -1902,14 +2241,14 @@ fn check_native(
             .collect::<Vec<_>>();
         let launch_expression = |expr: &crate::syntax::ast::Expr,
                                  errors: &mut Vec<(Span, String)>| {
-            native_nat_expr(expr, &entry.dimensions, &launch_names, element_reads)
+            native_nat_expr(expr, &entry.dimensions, &launch_names, native_reads)
                 .map_err(|message| errors.push((expr.span, message)))
                 .ok()
         };
         let when = match &launch.when {
             None => Some(None),
             Some(expr) => {
-                native_condition("when", expr, &entry.dimensions, &launch_names, element_reads)
+                native_condition("when", expr, &entry.dimensions, &launch_names, native_reads)
                     .map_err(|error| errors.push(error))
                     .ok()
                     .map(Some)
@@ -1965,7 +2304,7 @@ fn check_native(
             }
         }
         if let Some(own) = &launch.records {
-            launch_records.push((launches.len(), native_records(own, contract, backend, &mut errors)));
+            launch_records.push((launches.len(), native_records(own, contract, &mut errors)));
         }
         // A resident launch's grid is the backend's: as many threadgroups as
         // it holds co-resident for the formed pipeline, at most the first
@@ -2010,6 +2349,8 @@ fn check_native(
             reads,
             when,
             groups: [x, y, z],
+            alike: None,
+            staging: launch.staging,
             grid,
             conditions,
             group_extent: [ex, ey, ez],
@@ -2041,6 +2382,30 @@ fn check_native(
         }
     }
 
+    for declared in &native.launches {
+        if declared.staging && declared.alike.is_some() {
+            errors.push((declared.span, "a launch is `staging` or `alike`, not both".to_owned()));
+        }
+    }
+
+    // `alike (LAUNCH)` names the native's one-row launch by its kernel.
+    if launches.len() == native.launches.len() {
+        for (ordinal, declared) in native.launches.iter().enumerate() {
+            let Some(alike) = &declared.alike else { continue };
+            match launches.iter().position(|other| other.kernel == alike.name) {
+                None => errors.push((alike.span, format!("`alike` names `{}`, which is not a launch of this native", alike.name))),
+                Some(target) if target == ordinal => {
+                    errors.push((alike.span, "a launch is not `alike` itself; the one-row launch declares none".to_owned()));
+                }
+                Some(target) if native.launches[target].alike.is_some() => errors.push((
+                    alike.span,
+                    format!("`alike` names `{}`, which is itself `alike` another launch; name the one-row launch", alike.name),
+                )),
+                Some(target) => launches[ordinal].alike = Some(target),
+            }
+        }
+    }
+
     let repeat = match &native.repeat {
         None => None,
         Some(repeat) if !backend.repeats_launches() => {
@@ -2058,6 +2423,12 @@ fn check_native(
             })
         }
     };
+
+    let formation = native.formation.as_ref().and_then(|formation| {
+        native_formation(native, entry, formation, &scratch, &mut errors, &mut |expr, errors| expression(expr, errors), &mut |clause, expr, errors| {
+            condition(clause, &Some(expr.clone()), errors).flatten()
+        })
+    });
 
     if !errors.is_empty() {
         return Err(errors);
@@ -2077,7 +2448,85 @@ fn check_native(
         scratch,
         launches,
         repeat,
+        formation,
+        segments: native.projected_segments.clone(),
+        ordered_segments: native.projected_ordered.clone(),
     })
+}
+
+/// The CPU operator's formation of a consumer's operands
+/// (`ast::NativeFormationDecl`, set by the expansion), by ordinal: its
+/// launch, each operand's buffers, row index and weights. `None` where it
+/// fails to check (its errors recorded).
+fn native_formation(
+    native: &crate::syntax::ast::NativeDecl,
+    entry: &crate::checked::EntryInfo,
+    formation: &ast::NativeFormationDecl,
+    scratch: &[crate::checked::NativeScratch],
+    errors: &mut Vec<(Span, String)>,
+    expression: &mut dyn FnMut(&ast::Expr, &mut Vec<(Span, String)>) -> Option<crate::checked::NativeNatExpr>,
+    condition: &mut dyn FnMut(&str, &ast::Expr, &mut Vec<(Span, String)>) -> Option<crate::checked::NativeCondition>,
+) -> Option<crate::checked::NativeFormation> {
+    use crate::checked::{NativeFormedOperand, NativeFormedValues, ParameterSummaryKind};
+    let tensor = |name: &ast::Ident, errors: &mut Vec<(Span, String)>| {
+        let found = entry.parameters.iter().position(|candidate| {
+            candidate.name == name.name && matches!(candidate.kind, ParameterSummaryKind::Tensor { .. })
+        });
+        if found.is_none() {
+            errors.push((name.span, format!("`{}` is not a tensor parameter of `{}`", name.name, entry.name)));
+        }
+        found.map(|ordinal| ordinal as u32)
+    };
+    let buffer = |name: &ast::Ident, errors: &mut Vec<(Span, String)>| {
+        let found = scratch.iter().position(|buffer| buffer.name == name.name);
+        if found.is_none() {
+            errors.push((name.span, format!("`{}` is not a scratch buffer of the declaration", name.name)));
+        }
+        found.map(|ordinal| ordinal as u32)
+    };
+    let launch = native.launches.iter().position(|launch| launch.kernel.name == formation.launch.name);
+    if launch.is_none() {
+        errors.push((formation.launch.span, format!("`{}` is not a launch of the declaration", formation.launch.name)));
+    }
+    let mut operands = Vec::new();
+    for operand in &formation.operands {
+        let values = match &operand.values {
+            ast::FormedValuesDecl::Parameter { at, within, .. } => {
+                // `None` where a named port fails to check.
+                let at = match at.as_ref().map(|at| tensor(at, errors)) {
+                    None => Some(None),
+                    Some(found) => found.map(Some),
+                };
+                let within = match within.as_ref().map(|[first, count]| (tensor(first, errors), tensor(count, errors))) {
+                    None => Some(None),
+                    Some((first, count)) => first.zip(count).map(|(first, count)| Some([first, count])),
+                };
+                at.zip(within).map(|(at, within)| NativeFormedValues::Parameter { at, within })
+            }
+            ast::FormedValuesDecl::Function(function) => Some(NativeFormedValues::Function(function.name.clone())),
+        };
+        let rows = expression(&operand.rows, errors);
+        let width = expression(&operand.width, errors);
+        let groups = expression(&operand.groups, errors);
+        let formed = condition("formed", &operand.formed, errors);
+        let tiles = condition("tiles", &operand.tiles, errors);
+        let staged = buffer(&operand.staged, errors);
+        let quantized = buffer(&operand.quantized, errors);
+        let weights = operand.weights.iter().map(|weight| tensor(weight, errors)).collect::<Vec<_>>();
+        let weights = weights.into_iter().collect::<Option<Vec<_>>>();
+        operands.push(NativeFormedOperand {
+            values: values?,
+            rows: rows?,
+            width: width?,
+            groups: groups?,
+            staged: staged?,
+            quantized: quantized?,
+            formed: formed?,
+            weights: weights?,
+            tiles: tiles?,
+        });
+    }
+    Some(crate::checked::NativeFormation { launch: launch? as u32, operands })
 }
 
 /// `expression` with every name of `terms` replaced by that term's
@@ -2131,53 +2580,61 @@ fn native_condition(
     expression: &crate::syntax::ast::Expr,
     dimensions: &[String],
     parameters: &[String],
-    elements: NativeElements<'_>,
+    reads: NativeReads<'_>,
 ) -> Result<crate::checked::NativeCondition, (Span, String)> {
-    use crate::checked::{NativeComparison, NativeCondition};
+    use crate::checked::{CmpOp, NativeCondition};
     use crate::syntax::ast::{BinaryOp, ExprKind};
     let not_a_condition = || {
         (
             expression.span,
             format!(
-                "a native `{clause}` condition is a comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`) of natural-number expressions, or conditions joined by `and` and `or`"
+                "a native `{clause}` condition is a comparison (`<`, `<=`, `>`, `>=`, `==`, `!=`) of natural-number expressions, `true` or `false`, or conditions joined by `and` and `or`"
             ),
         )
     };
     // A capability the backend provides stands as a condition: it holds.
     if let ExprKind::Attr { base, name } = &expression.kind {
         if matches!(&base.kind, ExprKind::Name(device) if device.name == "device")
-            && crate::device::provided(elements.backend, &name.name)
+            && crate::device::provided(reads.backend, &name.name)
                 == Some(crate::device::PropertyKind::Support)
         {
             return Ok(NativeCondition::Compare {
-                comparison: NativeComparison::Ne,
+                comparison: CmpOp::Ne,
                 left: crate::checked::NativeNatExpr::Device(name.name.clone()),
                 right: crate::checked::NativeNatExpr::Constant(0),
             });
         }
+    }
+    // `true` and `false` stand as the comparisons of zero that hold and fail.
+    if let ExprKind::Bool(holds) = expression.kind {
+        return Ok(NativeCondition::Compare {
+            comparison: if holds { CmpOp::Eq } else { CmpOp::Ne },
+            left: crate::checked::NativeNatExpr::Constant(0),
+            right: crate::checked::NativeNatExpr::Constant(0),
+        });
     }
     let ExprKind::Binary { op, lhs, rhs } = &expression.kind else {
         return Err(not_a_condition());
     };
     let comparison = match op {
         BinaryOp::And | BinaryOp::Or => {
-            let left = Box::new(native_condition(clause, lhs, dimensions, parameters, elements)?);
-            let right = Box::new(native_condition(clause, rhs, dimensions, parameters, elements)?);
+            let left = Box::new(native_condition(clause, lhs, dimensions, parameters, reads)?);
+            let right = Box::new(native_condition(clause, rhs, dimensions, parameters, reads)?);
             return Ok(match op {
                 BinaryOp::And => NativeCondition::And(left, right),
                 _ => NativeCondition::Or(left, right),
             });
         }
-        BinaryOp::Lt => NativeComparison::Lt,
-        BinaryOp::Le => NativeComparison::Le,
-        BinaryOp::Gt => NativeComparison::Gt,
-        BinaryOp::Ge => NativeComparison::Ge,
-        BinaryOp::Eq => NativeComparison::Eq,
-        BinaryOp::Ne => NativeComparison::Ne,
+        BinaryOp::Lt => CmpOp::Lt,
+        BinaryOp::Le => CmpOp::Le,
+        BinaryOp::Gt => CmpOp::Gt,
+        BinaryOp::Ge => CmpOp::Ge,
+        BinaryOp::Eq => CmpOp::Eq,
+        BinaryOp::Ne => CmpOp::Ne,
         _ => return Err(not_a_condition()),
     };
     let operand = |expr: &crate::syntax::ast::Expr| {
-        native_nat_expr(expr, dimensions, parameters, elements)
+        native_nat_expr(expr, dimensions, parameters, reads)
             .map_err(|message| (expr.span, message))
     };
     Ok(NativeCondition::Compare {
@@ -2187,17 +2644,19 @@ fn native_condition(
     })
 }
 
-/// The element parameters a native expression may read, those the entry
-/// converts into (`repack[U = W]`: bound only to a registered conversion's
-/// packed destination), and the backend whose forms `form(W, NAME)` names.
+/// What a native expression may read beyond its dimensions and parameters:
+/// the entry's element parameters, those it converts into (`repack[U = W]`:
+/// bound only to a registered conversion's packed destination), the backend
+/// whose forms `form(W, NAME)` names and whose properties `device.NAME`
+/// reads.
 #[derive(Clone, Copy)]
-struct NativeElements<'a> {
+struct NativeReads<'a> {
     parameters: &'a [String],
     destinations: &'a [String],
     backend: crate::registry::BackendName,
 }
 
-impl NativeElements<'_> {
+impl NativeReads<'_> {
     /// Element parameter `argument` of a read, as `call` names it.
     fn parameter(self, call: &str, argument: &crate::syntax::ast::Arg) -> Result<String, String> {
         match &argument.value.kind {
@@ -2218,37 +2677,28 @@ fn native_nat_expr(
     expression: &crate::syntax::ast::Expr,
     dimensions: &[String],
     parameters: &[String],
-    elements: NativeElements<'_>,
+    reads: NativeReads<'_>,
 ) -> Result<crate::checked::NativeNatExpr, String> {
-    use crate::checked::{ElementQuery, NativeNatExpr as N};
+    nat_expr(expression, &|read| native_read(read, dimensions, parameters, reads))
+}
+
+/// The closed integer language ([`crate::checked::NativeNatExpr`]) of
+/// `expression`: integer literals, `+`, `-`, `*`, `/`, `%`, `ceil_div`,
+/// `min` and `max` over `read` of every other expression (a name, any other
+/// call, a device property), which reads it or refuses it.
+fn nat_expr(
+    expression: &crate::syntax::ast::Expr,
+    read: &dyn Fn(&crate::syntax::ast::Expr) -> Result<crate::checked::NativeNatExpr, String>,
+) -> Result<crate::checked::NativeNatExpr, String> {
+    use crate::checked::NativeNatExpr as N;
     use crate::syntax::ast::{BinaryOp, ExprKind};
     let binary = |left: &crate::syntax::ast::Expr,
                   right: &crate::syntax::ast::Expr,
                   make: fn(Box<N>, Box<N>) -> N| {
-        Ok(make(
-            Box::new(native_nat_expr(left, dimensions, parameters, elements)?),
-            Box::new(native_nat_expr(right, dimensions, parameters, elements)?),
-        ))
+        Ok(make(Box::new(nat_expr(left, read)?), Box::new(nat_expr(right, read)?)))
     };
     match &expression.kind {
         ExprKind::Int(value) => Ok(N::Constant(*value)),
-        ExprKind::Name(name) if dimensions.contains(&name.name) => {
-            Ok(N::Dimension(name.name.clone()))
-        }
-        ExprKind::Name(name) if parameters.contains(&name.name) => {
-            Ok(N::Parameter(name.name.clone()))
-        }
-        ExprKind::Name(name) => crate::forms::constants(elements.backend)
-            .iter()
-            .find(|(constant, _)| *constant == name.name)
-            .map(|(_, value)| N::Constant(*value))
-            .ok_or_else(|| {
-                format!(
-                    "native expression references `{}`, which is neither a dimension, a native parameter nor a constant of `{}`",
-                    name.name,
-                    elements.backend.as_str()
-                )
-            }),
         ExprKind::Binary { op, lhs, rhs } => match op {
             BinaryOp::Add => binary(lhs, rhs, N::Add),
             BinaryOp::Sub => binary(lhs, rhs, N::Sub),
@@ -2261,10 +2711,73 @@ fn native_nat_expr(
             callee,
             bindings,
             args,
+        } if bindings.is_empty()
+            && args.len() == 2
+            && args.iter().all(|arg| arg.name.is_none())
+            && matches!(&callee.kind, ExprKind::Name(name) if matches!(name.name.as_str(), "ceil_div" | "min" | "max")) =>
+        {
+            let make: fn(Box<N>, Box<N>) -> N = match &callee.kind {
+                ExprKind::Name(name) if name.name == "ceil_div" => N::CeilDiv,
+                ExprKind::Name(name) if name.name == "min" => N::Min,
+                ExprKind::Name(name) if name.name == "max" => N::Max,
+                _ => unreachable!("the guard admits only `ceil_div`, `min` and `max`"),
+            };
+            let left = nat_expr(&args[0].value, read)?;
+            let right = nat_expr(&args[1].value, read)?;
+            if matches!(&callee.kind, ExprKind::Name(name) if name.name == "max")
+                && matches!(
+                    (&left, &right),
+                    (N::Constant(0), N::Sub(..)) | (N::Sub(..), N::Constant(0))
+                )
+            {
+                return Err(
+                    "native expressions are unsigned; `max(0, a - b)` cannot clamp `-` underflow (use `min(1, x / k)` or `max(a, b) - b`)"
+                        .to_owned(),
+                );
+            }
+            Ok(make(Box::new(left), Box::new(right)))
+        }
+        _ => read(expression),
+    }
+}
+
+/// A native expression's read of what the integer language ([`nat_expr`])
+/// leaves to it: a dimension, a native parameter, a backend constant, an
+/// element read or a device property.
+fn native_read(
+    expression: &crate::syntax::ast::Expr,
+    dimensions: &[String],
+    parameters: &[String],
+    reads: NativeReads<'_>,
+) -> Result<crate::checked::NativeNatExpr, String> {
+    use crate::checked::{ElementQuery, NativeNatExpr as N};
+    use crate::syntax::ast::ExprKind;
+    match &expression.kind {
+        ExprKind::Name(name) if dimensions.contains(&name.name) => {
+            Ok(N::Dimension(name.name.clone()))
+        }
+        ExprKind::Name(name) if parameters.contains(&name.name) => {
+            Ok(N::Parameter(name.name.clone()))
+        }
+        ExprKind::Name(name) => crate::forms::constants(reads.backend)
+            .iter()
+            .find(|(constant, _)| *constant == name.name)
+            .map(|(_, value)| N::Constant(*value))
+            .ok_or_else(|| {
+                format!(
+                    "native expression references `{}`, which is neither a dimension, a native parameter nor a constant of `{}`",
+                    name.name,
+                    reads.backend.as_str()
+                )
+            }),
+        ExprKind::Call {
+            callee,
+            bindings,
+            args,
         } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "operands") => {
             match (bindings.is_empty(), args.as_slice()) {
                 (true, [arg]) => Ok(N::Element(
-                    elements.parameter("operands", arg)?,
+                    reads.parameter("operands", arg)?,
                     ElementQuery::Operands,
                 )),
                 _ => Err("`operands` takes one element parameter".to_owned()),
@@ -2276,8 +2789,32 @@ fn native_nat_expr(
             args,
         } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "packed") => {
             match (bindings.is_empty(), args.as_slice()) {
-                (true, [arg]) => Ok(N::Element(elements.parameter("packed", arg)?, ElementQuery::Packed)),
+                (true, [arg]) => Ok(N::Element(reads.parameter("packed", arg)?, ElementQuery::Packed)),
                 _ => Err("`packed` takes one element parameter".to_owned()),
+            }
+        }
+        ExprKind::Call {
+            callee,
+            bindings,
+            args,
+        } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "dense_bytes") => {
+            match (bindings.is_empty(), args.as_slice()) {
+                (true, [arg]) => {
+                    Ok(N::Element(reads.parameter("dense_bytes", arg)?, ElementQuery::DenseBytes))
+                }
+                _ => Err("`dense_bytes` takes one element parameter".to_owned()),
+            }
+        }
+        ExprKind::Call {
+            callee,
+            bindings,
+            args,
+        } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "dense_kind") => {
+            match (bindings.is_empty(), args.as_slice()) {
+                (true, [arg]) => {
+                    Ok(N::Element(reads.parameter("dense_kind", arg)?, ElementQuery::DenseKind))
+                }
+                _ => Err("`dense_kind` takes one element parameter".to_owned()),
             }
         }
         ExprKind::Call {
@@ -2287,8 +2824,8 @@ fn native_nat_expr(
         } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "unit_columns") => {
             match (bindings.is_empty(), args.as_slice()) {
                 (true, [arg]) => {
-                    let element = elements.parameter("unit_columns", arg)?;
-                    if !elements.destinations.contains(&element) {
+                    let element = reads.parameter("unit_columns", arg)?;
+                    if !reads.destinations.contains(&element) {
                         return Err(format!(
                             "`unit_columns` reads a conversion's destination; `{element}` is not one (`repack[U = {element}]`)"
                         ));
@@ -2303,14 +2840,14 @@ fn native_nat_expr(
             bindings,
             args,
         } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "form") => {
-            let names = crate::forms::names(elements.backend);
+            let names = crate::forms::names(reads.backend);
             let form = |arg: &crate::syntax::ast::Arg| match &arg.value.kind {
                 ExprKind::Name(name) if arg.name.is_none() => {
-                    crate::forms::Form::named(elements.backend, &name.name).ok_or_else(|| {
+                    crate::forms::Form::named(reads.backend, &name.name).ok_or_else(|| {
                         format!(
                             "`{}` is not a form of `{}`; its forms are {}",
                             name.name,
-                            elements.backend.as_str(),
+                            reads.backend.as_str(),
                             if names.is_empty() { "none".to_owned() } else { names.join(", ") }
                         )
                     })
@@ -2319,7 +2856,7 @@ fn native_nat_expr(
             };
             match (bindings.is_empty(), args.as_slice()) {
                 (true, [element, name]) => Ok(N::Element(
-                    elements.parameter("form", element)?,
+                    reads.parameter("form", element)?,
                     ElementQuery::Form(form(name)?),
                 )),
                 _ => Err("`form` takes an element parameter and a form name".to_owned()),
@@ -2329,27 +2866,49 @@ fn native_nat_expr(
             callee,
             bindings,
             args,
-        } if bindings.is_empty()
-            && args.len() == 2
-            && args.iter().all(|arg| arg.name.is_none()) =>
-        {
-            let make: fn(Box<N>, Box<N>) -> N = match &callee.kind {
-                ExprKind::Name(name) if name.name == "ceil_div" => N::CeilDiv,
-                ExprKind::Name(name) if name.name == "min" => N::Min,
-                ExprKind::Name(name) if name.name == "max" => N::Max,
-                _ => {
-                    return Err(
-                        "native expressions call only `ceil_div`, `min`, `max`, `operands`, `form`, `packed` and `unit_columns`"
-                            .to_owned()
-                    );
+        } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "axis") => {
+            match (bindings.is_empty(), args.as_slice()) {
+                (true, [element, crate::syntax::ast::Arg { name: None, value }]) => {
+                    let axis = match &value.kind {
+                        ExprKind::Name(name) => crate::producers::Axis::named(&name.name),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        let names: Vec<&str> = crate::producers::Axis::ALL.iter().map(|axis| axis.name()).collect();
+                        format!("`axis` names a decode axis: one of {}", names.join(", "))
+                    })?;
+                    Ok(N::Element(reads.parameter("axis", element)?, ElementQuery::Axis(axis)))
                 }
-            };
-            binary(&args[0].value, &args[1].value, make)
+                _ => Err("`axis` takes an element parameter and a decode axis name".to_owned()),
+            }
+        }
+        ExprKind::Call {
+            callee,
+            bindings,
+            args,
+        } if matches!(&callee.kind, ExprKind::Name(name) if name.name == "row_bytes") => {
+            match (bindings.is_empty(), args.as_slice()) {
+                (
+                    true,
+                    [element, crate::syntax::ast::Arg { name: None, value: part }, crate::syntax::ast::Arg { name: None, value: values }],
+                ) => {
+                    let part = match &part.kind {
+                        ExprKind::Name(name) => crate::registry::RowPart::named(&name.name),
+                        _ => None,
+                    }
+                    .ok_or_else(|| "`row_bytes` reads the `codes` or the `coefficients` planes".to_owned())?;
+                    let ExprKind::Int(values) = &values.kind else {
+                        return Err("`row_bytes` reads the bytes of an integer count of values".to_owned());
+                    };
+                    Ok(N::Element(reads.parameter("row_bytes", element)?, ElementQuery::RowBytes(part, *values)))
+                }
+                _ => Err("`row_bytes` takes an element parameter, `codes` or `coefficients`, and a count of values".to_owned()),
+            }
         }
         ExprKind::Attr { base, name }
             if matches!(&base.kind, ExprKind::Name(device) if device.name == "device") =>
         {
-            match crate::device::provided(elements.backend, &name.name) {
+            match crate::device::provided(reads.backend, &name.name) {
                 Some(crate::device::PropertyKind::Support | crate::device::PropertyKind::Count) => {
                     Ok(N::Device(name.name.clone()))
                 }
@@ -2362,12 +2921,55 @@ fn native_nat_expr(
                 None => Err(format!(
                     "`device.{}` is not a property `{}` provides",
                     name.name,
-                    elements.backend.as_str()
+                    reads.backend.as_str()
                 )),
             }
         }
+        ExprKind::Call { .. } => Err(
+            "native expressions call only `ceil_div`, `min`, `max`, `operands`, `form`, `axis`, `row_bytes`, `packed`, `dense_bytes`, `dense_kind` and `unit_columns`"
+                .to_owned(),
+        ),
         _ => Err("unsupported native expression".to_owned()),
     }
+}
+
+/// A module constant function (`const NAME(P, ..) = EXPR`), checked: its
+/// body ([`ConstantBody`](crate::checked::ConstantBody)) over its
+/// parameters, the module's `constants` (each the integer it names) and
+/// integers, admitted by [`ConstantFunction::new`](crate::checked::ConstantFunction::new).
+fn constant_function(
+    function: &crate::syntax::ast::ConstFnDecl,
+    constants: &std::collections::BTreeMap<String, u64>,
+) -> Result<crate::checked::ConstantFunction, (Span, String)> {
+    use crate::checked::ConstantBody as B;
+    use crate::syntax::ast::{BinaryOp, Expr, ExprKind};
+    let parameters: Vec<String> = function.parameters.iter().map(|parameter| parameter.name.clone()).collect();
+    fn body(
+        expression: &Expr,
+        parameters: &[String],
+        constants: &std::collections::BTreeMap<String, u64>,
+    ) -> Result<B, String> {
+        let binary = |left: &Expr, right: &Expr, make: fn(Box<B>, Box<B>) -> B| {
+            Ok(make(Box::new(body(left, parameters, constants)?), Box::new(body(right, parameters, constants)?)))
+        };
+        match &expression.kind {
+            ExprKind::Int(value) => Ok(B::Constant(*value)),
+            ExprKind::Name(name) if parameters.contains(&name.name) => Ok(B::Parameter(name.name.clone())),
+            ExprKind::Name(name) if constants.contains_key(&name.name) => Ok(B::Constant(constants[&name.name])),
+            ExprKind::Binary { op: BinaryOp::Add, lhs, rhs } => binary(lhs, rhs, B::Add),
+            ExprKind::Binary { op: BinaryOp::Sub, lhs, rhs } => binary(lhs, rhs, B::Sub),
+            ExprKind::Binary { op: BinaryOp::Mul, lhs, rhs } => binary(lhs, rhs, B::Mul),
+            ExprKind::Binary { op: BinaryOp::Div, lhs, rhs } => binary(lhs, rhs, B::Div),
+            ExprKind::Binary { op: BinaryOp::Rem, lhs, rhs } => binary(lhs, rhs, B::Rem),
+            _ => Err(format!(
+                "a module constant function reads only its parameters ({}), module constants and integers, by `+`, `-`, `*`, `/` and `%`",
+                parameters.join(", ")
+            )),
+        }
+    }
+    let checked = body(&function.body, &parameters, constants).map_err(|message| (function.body.span, message))?;
+    crate::checked::ConstantFunction::new(function.name.name.clone(), parameters, checked)
+        .map_err(|message| (function.name.span, message))
 }
 
 fn element_summary(element: &Elem) -> crate::checked::ElementSummary {
@@ -2562,6 +3164,636 @@ fn entry_info(
         parameters,
         results,
         element_domain: definition.element_domain.clone(),
+        matrix_weights: Vec::new(),
+    }
+}
+
+/// Populate `EntryInfo::matrix_weights` from typed contraction roles
+/// (`operands(...)`, `linear`/callee propagation, contraction `fma`), `project`
+/// weight declarations, and `rank >= 2` read-only tensor parameter invariants.
+fn populate_matrix_weights(
+    entries: &mut [crate::checked::EntryInfo],
+    entry_families: &[usize],
+    families: &[ir::Family],
+    definitions: &[ir::Definition],
+    parsed: &[(usize, crate::syntax::ast::File)],
+) {
+    use crate::checked::{ElementSummary, ElementTerm, ParameterSummaryKind, TensorAccess};
+    use crate::intrinsics::{MathOp, PrimitiveId};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    const MAX_EXACT_STATES: usize = 64;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct MayOrigin {
+        origins: BTreeSet<String>,
+        may_be_absent: bool,
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum OriginStates {
+        Exact(BTreeSet<BTreeMap<ir::LocalId, String>>),
+        May(HashMap<ir::LocalId, MayOrigin>),
+    }
+
+    fn read_only_matrix_param_root(expr: &ir::Expr) -> Option<ir::LocalId> {
+        let mut cursor = expr;
+        loop {
+            match &cursor.kind {
+                ir::ExprKind::Local(local) => return Some(*local),
+                ir::ExprKind::Primitive {
+                    id:
+                        PrimitiveId::Cast(_)
+                        | PrimitiveId::Bitcast(_)
+                        | PrimitiveId::Copy
+                        | PrimitiveId::ElementRead { .. }
+                        | PrimitiveId::SliceView { .. }
+                        | PrimitiveId::Transpose
+                        | PrimitiveId::Reshape,
+                    operands,
+                    ..
+                } if !operands.is_empty() => {
+                    cursor = &operands[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    impl OriginStates {
+        fn into_may(self) -> HashMap<ir::LocalId, MayOrigin> {
+            match self {
+                Self::Exact(envs) => {
+                    let mut may: HashMap<ir::LocalId, BTreeSet<String>> = HashMap::new();
+                    let mut counts: HashMap<ir::LocalId, usize> = HashMap::new();
+                    let total = envs.len();
+                    for env in envs {
+                        for (local, name) in env {
+                            *counts.entry(local).or_insert(0) += 1;
+                            may.entry(local).or_default().insert(name);
+                        }
+                    }
+                    may.into_iter()
+                        .map(|(local, origins)| {
+                            let may_be_absent = counts[&local] < total;
+                            (local, MayOrigin { origins, may_be_absent })
+                        })
+                        .collect()
+                }
+                Self::May(may) => may,
+            }
+        }
+
+        fn join(&mut self, other: Self) {
+            let current = std::mem::replace(self, Self::May(HashMap::new()));
+            *self = match (current, other) {
+                (Self::Exact(mut left), Self::Exact(right)) => {
+                    left.extend(right);
+                    if left.len() <= MAX_EXACT_STATES {
+                        Self::Exact(left)
+                    } else {
+                        Self::May(Self::Exact(left).into_may())
+                    }
+                }
+                (left, right) => {
+                    let mut may = left.into_may();
+                    let right_may = right.into_may();
+                    for (local, entry) in &mut may {
+                        if !right_may.contains_key(local) {
+                            entry.may_be_absent = true;
+                        }
+                    }
+                    for (local, r) in right_may {
+                        match may.get_mut(&local) {
+                            Some(l) => {
+                                l.origins.extend(r.origins);
+                                l.may_be_absent |= r.may_be_absent;
+                            }
+                            None => {
+                                may.insert(
+                                    local,
+                                    MayOrigin {
+                                        origins: r.origins,
+                                        may_be_absent: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Self::May(may)
+                }
+            };
+        }
+
+        fn assign_expr(&mut self, local: ir::LocalId, expr: &ir::Expr) {
+            let root = read_only_matrix_param_root(expr);
+            match self {
+                Self::Exact(envs) => {
+                    let existing = std::mem::take(envs);
+                    for mut env in existing {
+                        match root.and_then(|r| env.get(&r).cloned()) {
+                            Some(name) => {
+                                env.insert(local, name);
+                            }
+                            None => {
+                                env.remove(&local);
+                            }
+                        }
+                        envs.insert(env);
+                    }
+                }
+                Self::May(may) => match root.and_then(|r| may.get(&r)).cloned() {
+                    Some(src) if !src.origins.is_empty() => {
+                        may.insert(local, src);
+                    }
+                    _ => {
+                        may.remove(&local);
+                    }
+                },
+            }
+        }
+
+        fn remove_local(&mut self, local: ir::LocalId) {
+            match self {
+                Self::Exact(envs) => {
+                    let existing = std::mem::take(envs);
+                    for mut env in existing {
+                        env.remove(&local);
+                        envs.insert(env);
+                    }
+                }
+                Self::May(may) => {
+                    may.remove(&local);
+                }
+            }
+        }
+
+        fn clear_pattern(&mut self, pattern: &ir::Pattern) {
+            match pattern {
+                ir::Pattern::Local(local) => self.remove_local(*local),
+                ir::Pattern::Tuple(parts) => {
+                    for part in parts {
+                        self.clear_pattern(part);
+                    }
+                }
+            }
+        }
+
+        fn record_fma(&self, lhs: &ir::Expr, rhs: &ir::Expr, out: &mut BTreeSet<String>) {
+            let lhs_root = read_only_matrix_param_root(lhs);
+            let rhs_root = read_only_matrix_param_root(rhs);
+            match self {
+                Self::Exact(envs) => {
+                    for env in envs {
+                        let left = lhs_root.and_then(|r| env.get(&r));
+                        let right = rhs_root.and_then(|r| env.get(&r));
+                        match (left, right) {
+                            (Some(name), None) | (None, Some(name)) => {
+                                out.insert(name.clone());
+                            }
+                            (Some(_), Some(_)) | (None, None) => {}
+                        }
+                    }
+                }
+                Self::May(may) => {
+                    let lookup = |root: Option<ir::LocalId>| {
+                        root.and_then(|r| may.get(&r))
+                            .map_or((None, true), |m| (Some(&m.origins), m.may_be_absent))
+                    };
+                    let (left_origins, left_absent) = lookup(lhs_root);
+                    let (right_origins, right_absent) = lookup(rhs_root);
+                    if right_absent {
+                        if let Some(origins) = left_origins {
+                            out.extend(origins.iter().cloned());
+                        }
+                    }
+                    if left_absent {
+                        if let Some(origins) = right_origins {
+                            out.extend(origins.iter().cloned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn param_origins(def: &ir::Definition) -> OriginStates {
+        let mut origins = BTreeMap::new();
+        for param in &def.params {
+            if matches!(
+                param.ownership,
+                ir::Ownership::Exclusive | ir::Ownership::Host { write: true }
+            ) {
+                continue;
+            }
+            let ValueType::Tensor(tensor) = &param.ty else {
+                continue;
+            };
+            if tensor.rank() < 2 {
+                continue;
+            }
+            let Elem::Param(name) = &tensor.elem else {
+                continue;
+            };
+            let Some(uses) = def
+                .element_domain
+                .parameters()
+                .iter()
+                .find(|p| p.name == *name)
+                .map(|p| p.uses)
+            else {
+                continue;
+            };
+            if !uses.stored && !uses.float_stored && !uses.record_stored && !uses.partial_copy {
+                origins.insert(param.local, name.clone());
+            }
+        }
+        OriginStates::Exact(BTreeSet::from([origins]))
+    }
+
+    fn walk_expr(
+        expr: &ir::Expr,
+        origins: &OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        match &expr.kind {
+            ir::ExprKind::Literal(_) | ir::ExprKind::Dimension(_) | ir::ExprKind::Local(_) => {}
+            ir::ExprKind::Primitive { id, operands, .. } => {
+                match id {
+                    PrimitiveId::Operands => {
+                        if let Some(first) = operands.first() {
+                            if let ValueType::Tensor(tensor) = &first.ty {
+                                if let Elem::Param(name) = &tensor.elem {
+                                    out.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                    PrimitiveId::Math(MathOp::Fma) if operands.len() >= 2 => {
+                        origins.record_fma(&operands[0], &operands[1], out);
+                    }
+                    _ => {}
+                }
+                for operand in operands {
+                    walk_expr(operand, origins, families, definitions, memo, out);
+                }
+            }
+            ir::ExprKind::Atomic { indices, value, .. } => {
+                for index in indices {
+                    walk_index(index, origins, families, definitions, memo, out);
+                }
+                walk_expr(value, origins, families, definitions, memo, out);
+            }
+            ir::ExprKind::PlaneView { base, .. } | ir::ExprKind::IndexPosition(base) => {
+                walk_expr(base, origins, families, definitions, memo, out);
+            }
+            ir::ExprKind::Intrinsic { args, .. } => {
+                for arg in args {
+                    walk_expr(arg, origins, families, definitions, memo, out);
+                }
+            }
+            ir::ExprKind::Call { call, args } => {
+                let callee = families[call.family.index()].contract;
+                let callee_weights = contraction_weights(callee, families, definitions, memo);
+                if let Some(contract_call) = call.candidates.first() {
+                    for (callee_elem, caller_elem) in &contract_call.elem_args {
+                        if callee_weights.contains(callee_elem) {
+                            if let Elem::Param(name) = caller_elem {
+                                out.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                for (_, seed) in &call.seeds {
+                    walk_expr(seed, origins, families, definitions, memo, out);
+                }
+                for arg in args {
+                    walk_expr(arg, origins, families, definitions, memo, out);
+                }
+            }
+        }
+    }
+
+    fn walk_index(
+        index: &ir::Index,
+        origins: &OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        match index {
+            ir::Index::Point { value, .. } => {
+                walk_expr(value, origins, families, definitions, memo, out);
+            }
+            ir::Index::Range { start, end, .. } => {
+                if let Some(start) = start {
+                    walk_expr(start, origins, families, definitions, memo, out);
+                }
+                if let Some(end) = end {
+                    walk_expr(end, origins, families, definitions, memo, out);
+                }
+            }
+            ir::Index::Full => {}
+        }
+    }
+
+    fn walk_place(
+        place: &ir::Place,
+        origins: &OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        match place {
+            ir::Place::Local(_) => {}
+            ir::Place::Element { indices, .. } => {
+                for index in indices {
+                    walk_index(index, origins, families, definitions, memo, out);
+                }
+            }
+            ir::Place::Tuple(places) => {
+                for place in places {
+                    walk_place(place, origins, families, definitions, memo, out);
+                }
+            }
+        }
+    }
+
+    fn walk_block(
+        block: &ir::Block,
+        origins: &mut OriginStates,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+        out: &mut BTreeSet<String>,
+    ) {
+        for stmt in &block.statements {
+            match stmt {
+                ir::Stmt::Let { pattern, value, .. } => {
+                    walk_expr(value, origins, families, definitions, memo, out);
+                    match pattern {
+                        ir::Pattern::Local(local) => origins.assign_expr(*local, value),
+                        ir::Pattern::Tuple(_) => origins.clear_pattern(pattern),
+                    }
+                }
+                ir::Stmt::Evaluate(value) => {
+                    walk_expr(value, origins, families, definitions, memo, out);
+                }
+                ir::Stmt::Assign { place, value, .. } => {
+                    walk_place(place, origins, families, definitions, memo, out);
+                    walk_expr(value, origins, families, definitions, memo, out);
+                    if let ir::Place::Local(lp) = place {
+                        if lp.path.is_empty() {
+                            origins.assign_expr(lp.local, value);
+                        } else {
+                            origins.remove_local(lp.local);
+                        }
+                    }
+                }
+                ir::Stmt::Loop { start, end, body, .. } => {
+                    walk_expr(start, origins, families, definitions, memo, out);
+                    walk_expr(end, origins, families, definitions, memo, out);
+                    let mut loop_origins = origins.clone();
+                    loop {
+                        let mut next_origins = loop_origins.clone();
+                        let mut pass_out = BTreeSet::new();
+                        walk_block(
+                            body,
+                            &mut next_origins,
+                            families,
+                            definitions,
+                            memo,
+                            &mut pass_out,
+                        );
+                        let mut joined = loop_origins.clone();
+                        joined.join(next_origins);
+                        if joined == loop_origins {
+                            out.extend(pass_out);
+                            break;
+                        }
+                        loop_origins = joined;
+                    }
+                    *origins = loop_origins;
+                }
+                ir::Stmt::If {
+                    condition,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk_expr(condition, origins, families, definitions, memo, out);
+                    let mut then_origins = origins.clone();
+                    let mut else_origins = origins.clone();
+                    walk_block(then_body, &mut then_origins, families, definitions, memo, out);
+                    walk_block(else_body, &mut else_origins, families, definitions, memo, out);
+                    then_origins.join(else_origins);
+                    *origins = then_origins;
+                }
+            }
+        }
+    }
+
+    fn contraction_weights(
+        def_id: crate::ids::FunctionId,
+        families: &[ir::Family],
+        definitions: &[ir::Definition],
+        memo: &mut [Option<BTreeSet<String>>],
+    ) -> BTreeSet<String> {
+        if let Some(cached) = &memo[def_id.index()] {
+            return cached.clone();
+        }
+        let def = &definitions[def_id.index()];
+        let mut out = BTreeSet::new();
+        for predicate in def.element_domain.predicates() {
+            for term in [&predicate.left, &predicate.right] {
+                if let ElementTerm::Operands(name) = term {
+                    out.insert(name.clone());
+                }
+            }
+        }
+        let mut origins = param_origins(def);
+        walk_block(&def.body.root, &mut origins, families, definitions, memo, &mut out);
+        for result in &def.body.result {
+            walk_expr(result, &origins, families, definitions, memo, &mut out);
+        }
+        memo[def_id.index()] = Some(out.clone());
+        out
+    }
+
+    let mut memo = vec![None; definitions.len()];
+    for (entry, &family_ordinal) in entries.iter_mut().zip(entry_families) {
+        let contract_id = families[family_ordinal].contract;
+        let mut roles = contraction_weights(contract_id, families, definitions, &mut memo);
+        for (_, parsed_file) in parsed {
+            for declaration in &parsed_file.decls {
+                if let crate::syntax::ast::Decl::Native(native) = declaration {
+                    if native.function.name == entry.name {
+                        roles.extend(native.projected_weights.iter().cloned());
+                    }
+                }
+            }
+        }
+        entry.matrix_weights = entry
+            .element_parameters
+            .iter()
+            .filter(|elem| {
+                if !roles.contains(*elem) {
+                    return false;
+                }
+                let has_read_only_matrix_param = entry.parameters.iter().any(|param| {
+                    matches!(
+                        &param.kind,
+                        ParameterSummaryKind::Tensor {
+                            access,
+                            rank,
+                            element: ElementSummary::Parameter(bound),
+                        } if bound == *elem
+                            && *rank >= 2
+                            && !matches!(
+                                access,
+                                TensorAccess::Mutable | TensorAccess::Host { write: true }
+                            )
+                    )
+                });
+                let read_only_uses = entry
+                    .element_domain
+                    .parameters()
+                    .iter()
+                    .find(|param| param.name == **elem)
+                    .is_some_and(|param| {
+                        !param.uses.stored
+                            && !param.uses.float_stored
+                            && !param.uses.record_stored
+                            && !param.uses.partial_copy
+                    });
+                has_read_only_matrix_param && read_only_uses
+            })
+            .cloned()
+            .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::checked::{SourceFile, SourceSet, check_source};
+
+    fn matrix_weights_for(source: &str, entry_name: &str) -> Vec<String> {
+        let module = check_source(SourceSet::new(vec![SourceFile {
+            path: "matrix_weights_let_test.seismic".into(),
+            text: source.into(),
+        }]))
+        .unwrap();
+        let id = module.entry_named(entry_name).unwrap();
+        module
+            .entries()
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .matrix_weights
+            .clone()
+    }
+
+    #[test]
+    fn single_sided_fma_and_two_matrix_fma_are_invariant_to_let_binding() {
+        // (a) Single-sided FMA: `x` is concrete f32, `w` is a read-only matrix param `W`.
+        // Factoring `f32(w[o, k])` through a `let` must still resolve `W`.
+        let single_inline = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                acc = fma(x[m, k], f32(w[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        let single_let = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let s = f32(w[o, k])\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(single_inline, "f"), vec!["W"]);
+        assert_eq!(matrix_weights_for(single_let, "f"), vec!["W"]);
+
+        // (b) Two-matrix FMA with NO `operands`/`projected_weights`: factoring one read-only
+        // matrix operand into `let` must not cause the other read-only matrix to appear
+        // single-sided.
+        let dual_inline = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                acc = fma(f32(a[m, k]), f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        let dual_let = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let s = f32(a[m, k])\n                acc = fma(s, f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(dual_inline, "g").is_empty());
+        assert!(matrix_weights_for(dual_let, "g").is_empty());
+    }
+
+    #[test]
+    fn if_branch_origin_join_matches_branch_local_fma_for_may_origins() {
+        // (a) W vs U across branches: hoisted FMA after `if`/`else` must collect
+        // both `U` and `W`, matching placing `fma` inside each branch arm.
+        let wu_hoisted = "fn f[M, O, K](x: &tensor[M, K] f32, u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s = f32(0.0)\n                if c:\n                    s = f32(w[o, k])\n                else:\n                    s = f32(u[o, k])\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        let wu_arms = "fn f[M, O, K](x: &tensor[M, K] f32, u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(x[m, k], f32(w[o, k]), acc)\n                else:\n                    acc = fma(x[m, k], f32(u[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(wu_hoisted, "f"), vec!["U", "W"]);
+        assert_eq!(matrix_weights_for(wu_arms, "f"), vec!["U", "W"]);
+
+        // (b) W vs literal `0.0` (with `else` or without `else`): hoisted FMA
+        // resolves `["W"]`, matching branch-local FMA.
+        let w_lit_hoisted = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s = f32(0.0)\n                if c:\n                    s = f32(w[o, k])\n                else:\n                    s = f32(0.0)\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        let w_lit_arms = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(x[m, k], f32(w[o, k]), acc)\n                else:\n                    acc = fma(x[m, k], f32(0.0), acc)\n            out[m, o] = acc\n    return out\n";
+        let w_no_else_hoisted = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s = f32(w[o, k])\n                if c:\n                    s = f32(0.0)\n                acc = fma(x[m, k], s, acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(w_lit_hoisted, "f"), vec!["W"]);
+        assert_eq!(matrix_weights_for(w_lit_arms, "f"), vec!["W"]);
+        assert_eq!(matrix_weights_for(w_no_else_hoisted, "f"), vec!["W"]);
+
+        // (c) Two-matrix FMA with both sides carrying non-empty may-origins:
+        // neither is added, matching branch-local two-matrix FMA.
+        let dual_hoisted = "fn g[M, O, K](a: &tensor[M, K] A, a2: &tensor[M, K] A2, b: &tensor[O, K] B, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut sa = f32(0.0)\n                if c:\n                    sa = f32(a[m, k])\n                else:\n                    sa = f32(a2[m, k])\n                acc = fma(sa, f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        let dual_arms = "fn g[M, O, K](a: &tensor[M, K] A, a2: &tensor[M, K] A2, b: &tensor[O, K] B, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(f32(a[m, k]), f32(b[o, k]), acc)\n                else:\n                    acc = fma(f32(a2[m, k]), f32(b[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(dual_hoisted, "g").is_empty());
+        assert!(matrix_weights_for(dual_arms, "g").is_empty());
+    }
+
+    #[test]
+    fn branch_correlated_pairs_and_loop_carried_origins_resolve_matrix_weights() {
+        // Branch-correlated pair: `(w, 1.0)` in `then` vs `(1.0, u)` in `else`.
+        // Hoisted FMA must resolve both `U` and `W`, matching branch-local FMA.
+        let correlated_hoisted = "fn f[M, O, K](u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut a = f32(0.0)\n                let mut b = f32(0.0)\n                if c:\n                    a = f32(w[o, k])\n                    b = f32(1.0)\n                else:\n                    a = f32(1.0)\n                    b = f32(u[o, k])\n                acc = fma(a, b, acc)\n            out[m, o] = acc\n    return out\n";
+        let correlated_arms = "fn f[M, O, K](u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                if c:\n                    acc = fma(f32(w[o, k]), f32(1.0), acc)\n                else:\n                    acc = fma(f32(1.0), f32(u[o, k]), acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(correlated_hoisted, "f"), vec!["U", "W"]);
+        assert_eq!(matrix_weights_for(correlated_arms, "f"), vec!["U", "W"]);
+
+        // Loop-carried origin: `s` is initialized before the loop, consumed in
+        // `fma(x, s, acc)` before being reassigned at the end of the loop body.
+        let loop_carried = "fn f[M, O, K](x: &tensor[M, K] f32, w: &tensor[O, K] W) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            let mut s = f32(0.0)\n            for k in 0..K:\n                acc = fma(x[m, k], s, acc)\n                s = f32(w[o, k])\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(loop_carried, "f"), vec!["W"]);
+
+        // Loop-carried two-matrix FMA: both operands carried identically across
+        // iterations must not misclassify either as single-sided.
+        let loop_carried_dual = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            let mut sa = f32(0.0)\n            let mut sb = f32(0.0)\n            for k in 0..K:\n                acc = fma(sa, sb, acc)\n                sa = f32(a[m, k])\n                sb = f32(b[o, k])\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(loop_carried_dual, "g").is_empty());
+
+        // Widening (> 64 states): 6 independent W/literal branches produce 64 envs,
+        // then a 7th correlated `(W, 1.0)` vs `(1.0, U)` branch widens to 128 -> `May`.
+        // Monotone `may_be_absent` ensures `fma(a, b, acc)` still resolves `["U", "W"]`,
+        // while two MUST-origin locals (`p1 = w`, `p2 = u`) still stay `[]`.
+        let widened_correlated = "fn f[M, O, K](u: &tensor[O, K] U, w: &tensor[O, K] W, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s0 = f32(0.0)\n                if c:\n                    s0 = f32(w[o, k])\n                let mut s1 = f32(0.0)\n                if c:\n                    s1 = f32(w[o, k])\n                let mut s2 = f32(0.0)\n                if c:\n                    s2 = f32(w[o, k])\n                let mut s3 = f32(0.0)\n                if c:\n                    s3 = f32(w[o, k])\n                let mut s4 = f32(0.0)\n                if c:\n                    s4 = f32(w[o, k])\n                let mut s5 = f32(0.0)\n                if c:\n                    s5 = f32(w[o, k])\n                let mut a = f32(0.0)\n                let mut b = f32(0.0)\n                if c:\n                    a = f32(w[o, k])\n                    b = f32(1.0)\n                else:\n                    a = f32(1.0)\n                    b = f32(u[o, k])\n                acc = fma(a, b, acc)\n                acc = fma(s0 + s1 + s2 + s3 + s4 + s5, f32(0.0), acc)\n            out[m, o] = acc\n    return out\n";
+        assert_eq!(matrix_weights_for(widened_correlated, "f"), vec!["U", "W"]);
+
+        let widened_must_dual = "fn g[M, O, K](a: &tensor[M, K] A, b: &tensor[O, K] B, c: bool) -> tensor[M, O] f32:\n    let mut out = tensor[M, O] f32\n    parallel for m in 0..M:\n        parallel for o in 0..O:\n            let mut acc = f32(0.0)\n            for k in 0..K:\n                let mut s0 = f32(0.0)\n                if c:\n                    s0 = f32(a[m, k])\n                let mut s1 = f32(0.0)\n                if c:\n                    s1 = f32(a[m, k])\n                let mut s2 = f32(0.0)\n                if c:\n                    s2 = f32(a[m, k])\n                let mut s3 = f32(0.0)\n                if c:\n                    s3 = f32(a[m, k])\n                let mut s4 = f32(0.0)\n                if c:\n                    s4 = f32(a[m, k])\n                let mut s5 = f32(0.0)\n                if c:\n                    s5 = f32(a[m, k])\n                let mut s6 = f32(0.0)\n                if c:\n                    s6 = f32(a[m, k])\n                let pa = f32(a[m, k])\n                let pb = f32(b[o, k])\n                acc = fma(pa, pb, acc)\n                acc = fma(s0 + s1 + s2 + s3 + s4 + s5 + s6, f32(0.0), acc)\n            out[m, o] = acc\n    return out\n";
+        assert!(matrix_weights_for(widened_must_dual, "g").is_empty());
+    }
+
+    #[test]
+    fn native_max_with_zero_is_rejected() {
+        let base = "fn f[M, G](x: &tensor[M, G] f32) -> tensor[M, G] f32:\n    let mut out = tensor[M, G] f32\n    parallel for m in 0..M:\n        parallel for g in 0..G:\n            out[m, g] = x[m, g]\n    return out\n\nnative f for metal from \"f.metal\":\n    static (G)\n    launch f:\n        threadgroups (M, EXPR, 1)\n        threads_per_threadgroup (32, 1, 1)\n";
+        for bad in ["max(0, G - 8) + 1", "max(G - 8, 0) + 1"] {
+            let err = check_source(SourceSet::new(vec![SourceFile {
+                path: "bad.seismic".into(),
+                text: base.replace("EXPR", bad),
+            }]))
+            .expect_err(&format!("`{bad}` must be rejected in unsigned native expressions"));
+            let rendered = format!("{err:?}");
+            assert!(
+                rendered.contains("unsigned"),
+                "expected unsigned diagnostic for `{bad}`, got: {rendered}"
+            );
+        }
+        for good in ["min(1, G / 9) + 1", "max(G, 8) - 8 + 1"] {
+            check_source(SourceSet::new(vec![SourceFile {
+                path: "good.seismic".into(),
+                text: base.replace("EXPR", good),
+            }]))
+            .unwrap_or_else(|e| panic!("`{good}` must be accepted, got: {e:?}"));
+        }
     }
 }
 

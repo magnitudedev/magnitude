@@ -23,11 +23,11 @@ use magnitude_engine::{
     },
 };
 use magnitude_executor::{
-    platform::{DeviceRequest, MemoryReserves},
+    platform::{DeviceRequest, ReleaseRate},
     AssessmentGraphResourceBounds, AssessmentMemoryTerms, Demand, DraftForm, ExecutionPath,
     ExecutorDomain, FeatureReader, FeatureRows, FeatureSpan, Operation, Outcome, PhysicalDecision,
     RequestId, ReservedResources, ResourceCapacity, ResourcePlanner, ResumeState, Sampling,
-    SelectSpec, Shaping, StateBindings, TokenId, WorkKind,
+    SelectSpec, Selected, Shaping, StateBindings, TokenId, WorkKind,
 };
 use magnitude_family_contracts::PreparedModelInput;
 use std::path::PathBuf;
@@ -74,18 +74,18 @@ fn test_width() -> Option<usize> {
 
 fn resolved() -> ResolvedEngineConfiguration {
     EngineConfiguration {
-        package: PackageOptions {
-            target: path("MAGNITUDE_TEST_TARGET_GGUF"),
-            projector: ProjectorSelection::Disabled,
-            draft: Some(path("MAGNITUDE_TEST_DRAFT_GGUF")),
-        },
+        package: PackageOptions::single(
+            path("MAGNITUDE_TEST_TARGET_GGUF"),
+            ProjectorSelection::Disabled,
+            Some(path("MAGNITUDE_TEST_DRAFT_GGUF")),
+        ),
         model: policy(),
         context_tokens: None,
         service: standard_service_limits(),
         path: ExecutionPath::Native,
         device: DeviceRequest::Automatic,
         kernel_cache: std::env::var_os("MAGNITUDE_TEST_KERNEL_CACHE").map(PathBuf::from),
-        reserves: MemoryReserves::of_machine(None),
+        release: ReleaseRate::of_machine(None),
     }
     .resolve()
     .unwrap()
@@ -122,6 +122,8 @@ fn prefill(
         select: Vec::new(),
         committed: tokens.len(),
         prime: None,
+        front: Vec::new(),
+        chain: None,
     };
     let operations = [operation];
     let ReservedResources::Target(reservation) = domain
@@ -137,16 +139,14 @@ fn prefill(
     let (pending, bindings) = domain.finish_target(flight).unwrap();
     let mut features = None;
     for pending in pending {
-        let Outcome::Forward { rows } = pending.outcome().clone() else {
+        let Outcome::Forward { rows, .. } = pending.outcome().clone() else {
             panic!("a prefill returns forward rows")
         };
         features = rows.iter().find_map(|row| row.features.clone());
         domain
             .reconcile(
                 pending,
-                PhysicalDecision {
-                    accepted_rows: tokens.len(),
-                },
+                PhysicalDecision::rows(tokens.len()),
             )
             .unwrap();
     }
@@ -179,7 +179,7 @@ fn open(
     domain
         .install_input(request, PreparedModelInput::continuation_only())
         .unwrap();
-    domain.open_state(bindings, request, from).unwrap();
+    domain.open_served(bindings, request, from).unwrap();
 }
 
 /// One draft transaction at draft position `position` entering `tokens`
@@ -194,13 +194,13 @@ fn transact(
     conditioning: FeatureRows,
     position: usize,
     proposals: usize,
-) -> (Vec<(u32, u8)>, StateBindings) {
+) -> (Vec<Selected>, StateBindings) {
     let entered = tokens.len();
     let operation = Operation::Head {
         request,
         phase: magnitude_executor::HeadPhase::Generation,
         tokens: tokens.to_vec(),
-        conditioning,
+        conditioning: conditioning.into(),
         position,
         proposals: (0..proposals)
             .map(|proposal| greedy(position + entered + 1 + proposal))
@@ -228,16 +228,11 @@ fn transact(
         let Outcome::Head { proposals, .. } = pending.outcome().clone() else {
             panic!("a draft transaction returns proposals")
         };
-        selected = proposals
-            .iter()
-            .map(|proposal| (proposal.token.0, proposal.status))
-            .collect();
+        selected = proposals;
         domain
             .reconcile(
                 pending,
-                PhysicalDecision {
-                    accepted_rows: entered,
-                },
+                PhysicalDecision::rows(entered),
             )
             .unwrap();
     }
@@ -275,7 +270,7 @@ fn draft(
     tokens: &[TokenId],
     features: &FeatureRows,
     proposals: usize,
-) -> (Vec<(u32, u8)>, StateBindings) {
+) -> (Vec<Selected>, StateBindings) {
     let committed = tokens.len() - 1;
     transact(
         domain,
@@ -295,7 +290,7 @@ fn draft_state_copies_and_restores_reproduce_its_proposals() {
     let proposals = resolved.manifest.model.method.proposals();
     assert!(proposals > 0, "the load drafts");
     let (mut domain, mut bindings, _) =
-        build_native_domain(&resolved.manifest, resolved.host.shared_package()).unwrap();
+        build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())).unwrap();
     let tokens = resolved
         .host
         .shared_tokenizer()
@@ -327,7 +322,7 @@ fn draft_state_copies_and_restores_reproduce_its_proposals() {
     // Evicting the source and resuming it from that state drafts them too.
     domain.release_state(&[source]).unwrap();
     domain
-        .open_state(&mut bindings, source, Some(&before_draft))
+        .open_served(&mut bindings, source, Some(&before_draft))
         .unwrap();
     let (resumed, mut bindings) =
         draft(&mut domain, bindings, source, &tokens, &conditioning, width);
@@ -358,8 +353,6 @@ fn draft_state_copies_and_restores_reproduce_its_proposals() {
     domain.close(source).unwrap();
     drop(before_inject);
     drop(before_draft);
-    let charge = domain.reconcile_memory_charge(&[]).unwrap();
-    assert_eq!(charge.unattributed, 0, "{charge:?}");
 }
 
 #[test]
@@ -370,18 +363,18 @@ fn header_only_assessment_charges_what_a_load_commits() {
         &catalog,
         DeviceRequest::Automatic,
         None,
-        MemoryReserves::of_machine(None),
+        ReleaseRate::of_machine(None),
         policy(),
         standard_service_limits(),
     )
     .unwrap();
     let prepared = prepare_model_assessment(
-        &ModelPackagePaths {
-            target: path("MAGNITUDE_TEST_TARGET_GGUF"),
-            projector: None,
-            draft: Some(path("MAGNITUDE_TEST_DRAFT_GGUF")),
-            method: method(),
-        },
+        &ModelPackagePaths::single(
+            path("MAGNITUDE_TEST_TARGET_GGUF"),
+            None,
+            Some(path("MAGNITUDE_TEST_DRAFT_GGUF")),
+            method(),
+        ),
         &structure,
     )
     .unwrap();
@@ -409,10 +402,11 @@ fn header_only_assessment_charges_what_a_load_commits() {
         policy.codec(),
         policy.limits(),
         ResourceCapacity {
-            domain_bytes: plan.device().assessment_capacity_bytes(),
+            domain_bytes: magnitude_executor::MemoryBudget::of_stable(plan.device()).unwrap().capacity(),
             tensor_operations: magnitude_executor::TensorOperations::of(
                 plan.device().tensor_operations(),
             ),
+            allocations: plan.device().allocations(),
         },
     )
     .unwrap();
@@ -429,7 +423,7 @@ fn header_only_assessment_charges_what_a_load_commits() {
 
     // Load the target and, through one draft transaction, the draft.
     let (mut domain, mut bindings, _) =
-        build_native_domain(&resolved.manifest, resolved.host.shared_package()).unwrap();
+        build_native_domain(&resolved.manifest, std::sync::Arc::new(magnitude_artifacts::Package::open_manifest(&resolved.manifest.package).unwrap())).unwrap();
     let request = RequestId(1);
     open(&mut domain, &mut bindings, request, None);
     let tokens = [1, 2, 3, 4, 5].map(TokenId);
@@ -443,11 +437,11 @@ fn header_only_assessment_charges_what_a_load_commits() {
         &conditioning,
         resolved.manifest.model.method.proposals(),
     );
-    let held = domain.resume_state(request).unwrap();
+    // The request's state stays held, closed, through the reading.
+    let _held = domain.resume_state(request).unwrap();
     domain.close(request).unwrap();
-    let charge = domain.reconcile_memory_charge(&[&held]).unwrap();
+    let charge = domain.load_charge().unwrap();
     eprintln!("assessed {terms:?} graphs {graphs:?}\nloaded {charge:?}");
-    assert_eq!(charge.unattributed, 0);
     assert_eq!(
         charge.target_weights, terms.target_weights,
         "target weights"

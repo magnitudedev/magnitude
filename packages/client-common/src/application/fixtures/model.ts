@@ -1,27 +1,53 @@
 import { Option, Schema } from "effect"
-import { AssessmentEnvironmentIdSchema, CatalogFormModelIdSchema, LocalInferenceDeviceIdSchema, CustomFormModelIdSchema, LocalModelFitResidencySchema, ModelAssessmentIdSchema, ModelReleaseDateSchema, ModelStreamingStatusSchema, ModelVariantLabelSchema, type AvailableCatalogLocalModel, type CustomLocalModel, type LocalModel, type LocalModelFitResidency, type ModelInstanceAllocation, type ModelResidency, type ModelStreamingStatus } from "@magnitudedev/sdk"
-export const providerModelId = CatalogFormModelIdSchema.make("setup-model:gguf:q4")
-export const makeSetupModel = (installed: boolean): AvailableCatalogLocalModel => {
+import { AssessmentEnvironmentIdSchema, CountryCodeSchema, ExploreGroupIdSchema, HuggingFaceArtifactSelectorSchema, HuggingFaceFormModelIdSchema, HuggingFaceRepositoryIdSchema, LabIdSchema, LocalInferenceDeviceIdSchema, LocalModelFitResidencySchema, ModelAssessmentIdSchema, ModelReleaseDateSchema, ModelStreamingStatusSchema, ModelVariantLabelSchema, QuantNameSchema, type LocalModel, type LocalModelFitResidency, type ModelInstanceAllocation, type ModelResidency, type ModelStreamingStatus } from "@magnitudedev/sdk"
+export const providerModelId = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-GGUF/Setup-Model-Q4_K_M.gguf")
+export const makeSetupModel = (installed: boolean): LocalModel => {
   return {
-    _tag: "Catalog",
     modelId: providerModelId,
+    legacyAliases: [],
+    origin: installed
+      ? Option.some({
+          _tag: "Added",
+          repository: HuggingFaceRepositoryIdSchema.make("owner/Setup-Model-GGUF"),
+          commit: "main",
+        })
+      : Option.none(),
     storageBytes: 1,
     presentation: {
       displayName: "Setup Model",
       variantLabel: ModelVariantLabelSchema.make("Q4"),
       description: "",
+      sourceLabel: Option.none(),
+      variantOf: Option.none(),
+      developer: Option.none(),
       license: Option.none(),
       sourceUrls: [],
     },
-    catalogData: {
-        releaseDate: ModelReleaseDateSchema.make("2026-01-01"),
-        parameterization: { architecture: "dense", totalParameters: 1 },
-        intelligence: 1,
-        support: { _tag: "Supported" },
-        fidelityRank: 1,
-        quantizationAware: false,
-        aliases: [],
-    },
+    explore: Option.some({
+      groupId: ExploreGroupIdSchema.make("setup-model"),
+      description: "",
+      releaseDate: ModelReleaseDateSchema.make("2026-01-01"),
+      parameterization: { architecture: "dense", totalParameters: 1 },
+      developer: { lab: LabIdSchema.make("alibaba"), name: "Alibaba", country: CountryCodeSchema.make("CN") },
+      intelligence: 1,
+      quant: {
+        repository: HuggingFaceRepositoryIdSchema.make("owner/Setup-Model-GGUF"),
+        revision: "main",
+        path: HuggingFaceArtifactSelectorSchema.make("Setup-Model-Q4_K_M.gguf"),
+        name: QuantNameSchema.make("Q4_K_M"),
+        downloadBytes: 1,
+      },
+      projector: Option.none(),
+      drafter: Option.none(),
+      quantizationAware: false,
+    }),
+    drafter: Option.none(),
+    drafterPending: false,
+    drafterWithheld: false,
+    drafterChoice: { _tag: "Auto" },
+    contextChoice: { _tag: "Auto" },
+    recommendedDrafter: Option.none(),
+    missingProjectorBytes: Option.none(),
     acquisitionState: installed
       ? {
           _tag: "Installed",
@@ -34,9 +60,6 @@ export const makeSetupModel = (installed: boolean): AvailableCatalogLocalModel =
           residencyState: { _tag: "Unloaded" },
         }
       : { _tag: "NotInstalled" },
-    missingComponents: [],
-    storedComponents: [],
-    drafterWithheld: false,
     servingState: {
       _tag: "Assessed",
       capabilities: {
@@ -56,6 +79,7 @@ export const makeSetupModel = (installed: boolean): AvailableCatalogLocalModel =
       },
       assessment: {
         _tag: "Fits",
+        placement: { deviceBytes: 0, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
         profile: { contextLength: 32_768 },
         served: { contextLength: 32_768 },
         assessmentId: ModelAssessmentIdSchema.make("setup-assessment"),
@@ -74,34 +98,35 @@ export const makeSetupModel = (installed: boolean): AvailableCatalogLocalModel =
           },
         },
       },
-      rankingScores: {
-        intelligence: 0.7,
-        speed: installed ? Option.none() : Option.some(0.8),
-        fidelity: 0.9,
-      },
     },
   }
 }
 
-export const customModelId = CustomFormModelIdSchema.make("hf:owner/Setup-Model-Uncensored-GGUF/Setup-Model-Q4_K_P.gguf")
+export const customModelId = HuggingFaceFormModelIdSchema.make("hf:owner/Setup-Model-Uncensored-GGUF/Setup-Model-Q4_K_P.gguf")
 export const makeFoundModel = (
-  overrides: Partial<CustomLocalModel> = {},
-): CustomLocalModel => ({
-  _tag: "Custom",
+  overrides: Partial<LocalModel> = {},
+): LocalModel => ({
   modelId: customModelId,
-  origin: { _tag: "Found", source: { _tag: "HuggingFaceCache" } },
+  legacyAliases: [],
+  origin: Option.some({ _tag: "Found", source: { _tag: "HuggingFaceCache" } }),
+  explore: Option.none(),
   presentation: {
     displayName: "Setup Model Uncensored",
     variantLabel: ModelVariantLabelSchema.make("Q4_K_P"),
-    sourceLabel: "Hugging Face cache",
+    description: "",
+    sourceLabel: Option.some("Hugging Face cache"),
     variantOf: Option.some(providerModelId),
+    developer: Option.none(),
     license: Option.none(),
     sourceUrls: [],
   },
   drafter: Option.none(),
   drafterPending: false,
+  drafterWithheld: false,
   drafterChoice: { _tag: "Auto" },
+  contextChoice: { _tag: "Auto" },
   recommendedDrafter: Option.none(),
+  missingProjectorBytes: Option.none(),
   acquisitionState: {
     _tag: "External",
     installation: {
@@ -131,6 +156,7 @@ export const makeFoundModel = (
     },
     assessment: {
       _tag: "Fits",
+    placement: { deviceBytes: 0, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 },
       profile: { contextLength: 32_768 },
       served: { contextLength: 32_768 },
       assessmentId: ModelAssessmentIdSchema.make("found-assessment"),
@@ -158,7 +184,7 @@ const estimated = (estimatedTokensPerSecond: number) => ({
  * A streamed fit as the protocol carries it: 60% of experts in memory at ~20 tok/s, a floor of 1%
  * (the least its steps hold at once) at ~5 tok/s, the rest kept as `coldExperts` says (read from disk unless given).
  */
-export const streamedFitResidency = (coldExperts = "disk"): LocalModelFitResidency =>
+export const streamedFitResidency = (coldExperts: unknown = { _tag: "Disk" }): LocalModelFitResidency =>
   Schema.decodeUnknownSync(LocalModelFitResidencySchema)({
     _tag: "Streamed",
     bank: { experts: 100, slots: 60, floorSlots: 1, coldExperts },
@@ -185,7 +211,7 @@ export const streamingStatus = (memoryDomainIds: readonly string[]): ModelStream
       : {}),
     diskBytes: 300 * 1000 ** 2,
     tables: [{ records: 20, floorRecords: 10, ceilingRecords: 40, bytes: 126 * 1000 ** 2 }],
-    lastResize: { _tag: "Shrank", cause: "live_claim", to: 40, by: 10, atUnixMs: 1234 },
+    lastResize: { _tag: "Shrank", to: 40, by: 10, atUnixMs: 1234 },
   })
 
 /** How a load serves when its prompt groups are granted one place of eight. */

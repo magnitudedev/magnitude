@@ -2,8 +2,12 @@
 //! consumed: every reader of a count takes the difference of two looks
 //! ([`Totals::since`]), so readers never take counts from each other.
 //!
-//! Per volume: the seconds it held any piece in flight (its busy time) and
-//! its pieces in flight integrated over time (its depth); for due pieces
+//! Per volume: the seconds it held any piece in flight (its busy time), its
+//! pieces in flight integrated over time (its depth), and the seconds it
+//! held due pieces and pieces read ahead at once (its shared time: in
+//! decode the time reads ahead held the volume beside a parked read, the
+//! most they delayed it, the knee bounding them, "Order and depth"); for
+//! due pieces
 //! and for pieces read ahead (not due when a worker took them, [`Want`]):
 //! the bytes and requests (pieces) that ended, read or failed, the seconds
 //! a piece of the kind was in flight and its depth, and each ended
@@ -19,6 +23,13 @@
 //! book under its queue's lock, which it holds wherever a piece is taken
 //! or ends, so counting takes no lock of its own; a look ([`totals`])
 //! takes that lock once.
+//!
+//! The counts are the one owner of a volume's drive line ([`Totals::line`]):
+//! what reading an expert costs a step that waits on it, `λ + b/D`, fitted
+//! from the volume's own busy time and its due requests' waits. Every
+//! consumer of what a read takes (admission of a read ahead, a step's
+//! drive time, a prompt group's size) reads this line, and none fits its
+//! own.
 
 #[cfg(doc)]
 use crate::Want;
@@ -55,6 +66,15 @@ pub struct Totals {
     pub busy: f64,
     /// The pieces in flight, integrated over time (piece-seconds).
     pub depth: f64,
+    /// The seconds a due piece and a piece read ahead were in flight at
+    /// once.
+    pub shared: f64,
+    /// Bytes of pieces that landed straight into their destination with no
+    /// worker bounce buffer or copy.
+    pub direct_bytes: u64,
+    /// Bytes of pieces that went through a worker bounce buffer and copy
+    /// (or failed).
+    pub bounced_bytes: u64,
     /// Of the pieces due when a worker took them, and of those read ahead.
     pub due: Class,
     pub ahead: Class,
@@ -71,8 +91,9 @@ pub struct Class {
     /// flight integrated over time.
     pub busy: f64,
     pub depth: f64,
-    /// The waits of the requests that ended, each counted by whether its
-    /// last piece was due when taken.
+    /// The waits of the requests that ran at least one piece and ended,
+    /// counted as due if any piece was taken as due (with `device` covering
+    /// only that class's pieces).
     pub waits: Waits,
 }
 
@@ -86,7 +107,65 @@ pub struct Waits {
     pub device: f64,
 }
 
+/// A volume's drive line ([`Totals::line`]): a read of `b` bytes a step
+/// waits on takes `latency + b · byte_seconds`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub latency: f64,
+    pub byte_seconds: f64,
+}
+
+impl Line {
+    /// The seconds a read of `bytes` a step waits on takes.
+    pub fn seconds(&self, bytes: u64) -> f64 {
+        self.latency + bytes as f64 * self.byte_seconds
+    }
+}
+
+impl std::iter::Sum for Totals {
+    /// Several volumes' counts as one, field by field: the counts of the
+    /// reads a load makes across the volumes its files lie on.
+    fn sum<I: Iterator<Item = Self>>(totals: I) -> Self {
+        let class = |left: Class, right: Class| Class {
+            bytes: left.bytes + right.bytes,
+            requests: left.requests + right.requests,
+            busy: left.busy + right.busy,
+            depth: left.depth + right.depth,
+            waits: Waits {
+                requests: left.waits.requests + right.waits.requests,
+                behind_ahead: left.waits.behind_ahead + right.waits.behind_ahead,
+                behind_due: left.waits.behind_due + right.waits.behind_due,
+                device: left.waits.device + right.waits.device,
+            },
+        };
+        totals.fold(Self::default(), |left, right| Self {
+            busy: left.busy + right.busy,
+            depth: left.depth + right.depth,
+            shared: left.shared + right.shared,
+            direct_bytes: left.direct_bytes + right.direct_bytes,
+            bounced_bytes: left.bounced_bytes + right.bounced_bytes,
+            due: class(left.due, right.due),
+            ahead: class(left.ahead, right.ahead),
+        })
+    }
+}
+
 impl Totals {
+    /// The volume's drive line: its bytes at its own rate while busy
+    /// ([`Self::rate`]: no request's time gives it, as a request's holds
+    /// the bytes ahead of it), and of its latency what its due requests'
+    /// time in flight took beyond their bytes at that rate (a request's
+    /// time queued is the drive's other work, not its own), at least none.
+    /// None before a due request ended or the volume was busy.
+    pub fn line(&self) -> Option<Line> {
+        let byte_seconds = self.rate().filter(|&rate| rate > 0.)?.recip();
+        let waits = &self.due.waits;
+        (waits.requests > 0).then(|| Line {
+            latency: ((waits.device - self.due.bytes as f64 * byte_seconds) / waits.requests as f64).max(0.),
+            byte_seconds,
+        })
+    }
+
     /// Both kinds, due first.
     fn kinds(&self) -> [&Class; 2] {
         [&self.due, &self.ahead]
@@ -116,6 +195,14 @@ impl Totals {
         (self.busy > 0.).then(|| self.depth / self.busy)
     }
 
+    /// Fraction of ended bytes that went through a worker bounce buffer
+    /// (`bounced_bytes / (direct_bytes + bounced_bytes)`), none before any
+    /// byte ended.
+    pub fn bounce_rate(&self) -> Option<f64> {
+        let total = self.direct_bytes + self.bounced_bytes;
+        (total > 0).then(|| self.bounced_bytes as f64 / total as f64)
+    }
+
     /// What happened between `earlier`, a look at the same volume, and
     /// this one.
     pub fn since(&self, earlier: &Self) -> Self {
@@ -134,6 +221,9 @@ impl Totals {
         Self {
             busy: self.busy - earlier.busy,
             depth: self.depth - earlier.depth,
+            shared: self.shared - earlier.shared,
+            direct_bytes: self.direct_bytes - earlier.direct_bytes,
+            bounced_bytes: self.bounced_bytes - earlier.bounced_bytes,
             due: class(&self.due, &earlier.due),
             ahead: class(&self.ahead, &earlier.ahead),
         }
@@ -168,14 +258,20 @@ impl Book {
         self.flight[usize::from(!due)] += 1;
     }
 
-    /// A piece of `bytes`, due when taken or not, ended at `now`.
-    pub(crate) fn ended(&mut self, due: bool, bytes: u64, now: Instant) {
+    /// A piece of `bytes`, due when taken or not, ended at `now`, having
+    /// landed directly (`direct == true`) or through a bounce buffer.
+    pub(crate) fn ended(&mut self, due: bool, bytes: u64, direct: bool, now: Instant) {
         self.advance(now);
         // Instants taken on several threads may reach the queue's lock out of
         // order: the latest end stands.
         self.last_ended = self.last_ended.max(Some(now));
         let flight = &mut self.flight[usize::from(!due)];
         *flight = flight.checked_sub(1).expect("an ended piece was in flight");
+        if direct {
+            self.totals.direct_bytes += bytes;
+        } else {
+            self.totals.bounced_bytes += bytes;
+        }
         let counted = self.totals.kind_mut(due);
         counted.bytes += bytes;
         counted.requests += 1;
@@ -217,6 +313,9 @@ impl Book {
         if self.flight[1] > 0 {
             self.ahead += seconds;
         }
+        if self.flight[0] > 0 && self.flight[1] > 0 {
+            self.totals.shared += seconds;
+        }
     }
 }
 
@@ -231,8 +330,16 @@ pub(crate) struct Wait {
     ahead: f64,
     queued: usize,
     in_flight: usize,
-    /// Whether its last piece taken was due.
-    due: bool,
+    /// Whether at least one piece of this request was ever taken.
+    taken: bool,
+    /// Whether the currently in-flight piece(s) were taken as due.
+    current_due: bool,
+    /// Whether any piece of this request was taken as due.
+    ever_due: bool,
+    /// Device time in flight split by piece class (`[due, ahead]`), so
+    /// `due.waits.device` and `due.bytes` always cover the exact same pieces
+    /// even when a request is repriced from ahead to due mid-flight.
+    device: [f64; 2],
     waits: Waits,
 }
 
@@ -240,7 +347,24 @@ impl Wait {
     /// A request of `pieces` pieces, due or not, of the volume `book`
     /// counts, submitted at `now`.
     pub(crate) fn new(pieces: usize, due: bool, book: &mut Book, now: Instant) -> Self {
-        Self { since: now, ahead: book.ahead(now), queued: pieces, in_flight: 0, due, waits: Waits::default() }
+        Self {
+            since: now,
+            ahead: book.ahead(now),
+            queued: pieces,
+            in_flight: 0,
+            taken: false,
+            current_due: due,
+            ever_due: false,
+            device: [0.; 2],
+            waits: Waits::default(),
+        }
+    }
+
+    /// `absorbed` queued pieces were coalesced into the piece being taken.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn absorb(&mut self, absorbed: usize) {
+        assert!(self.queued > absorbed, "absorbing {absorbed} pieces leaves none to take (queued={})", self.queued);
+        self.queued -= absorbed;
     }
 
     /// The time waiting since it last was served (or submitted), to `now`.
@@ -257,10 +381,19 @@ impl Wait {
     pub(crate) fn taken(&mut self, due: bool, book: &mut Book, now: Instant) {
         if self.in_flight == 0 {
             self.waited(book, now);
+            self.current_due = due;
+        } else if self.current_due != due {
+            // Repriced while a piece of the previous class is still in flight:
+            // close out the previous class's elapsed device window before
+            // attributing subsequent flight time to the new class.
+            self.device[usize::from(!self.current_due)] += now.saturating_duration_since(self.since).as_secs_f64();
+            self.since = now;
+            self.current_due = due;
         }
         self.queued -= 1;
         self.in_flight += 1;
-        self.due = due;
+        self.taken = true;
+        self.ever_due |= due;
     }
 
     /// One of its pieces in flight ended at `now`: whether that ended the
@@ -270,30 +403,132 @@ impl Wait {
         if self.in_flight > 0 {
             return false;
         }
-        self.waits.device += now.saturating_duration_since(self.since).as_secs_f64();
+        self.device[usize::from(!self.current_due)] += now.saturating_duration_since(self.since).as_secs_f64();
         self.since = now;
         self.ahead = book.ahead(now);
         self.counted(book)
     }
 
     /// Its queued pieces were cancelled at `now`: whether that ended the
-    /// request (none was in flight), its wait now counted in `book`.
+    /// request (none was in flight), its wait now counted in `book` if any
+    /// piece ran.
     pub(crate) fn cancelled(&mut self, book: &mut Book, now: Instant) -> bool {
         self.queued = 0;
         if self.in_flight > 0 {
             return false;
         }
-        self.waited(book, now);
+        if self.taken {
+            self.waited(book, now);
+        }
         self.counted(book)
     }
 
     /// Count it in `book` once no piece is queued or in flight: whether it
-    /// was.
+    /// was. A request cancelled before any piece was taken never ran on the
+    /// volume and does not dilute `waits.requests`.
     fn counted(&self, book: &mut Book) -> bool {
         let ended = self.queued == 0;
-        if ended {
-            book.waited(self.due, self.waits);
+        if ended && self.taken {
+            let device = self.device[usize::from(!self.ever_due)];
+            book.waited(self.ever_due, Waits { device, ..self.waits });
         }
         ended
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// The line's rate is the volume's busy rate, and its latency what the
+    /// due requests' time in flight took beyond their bytes at it, their
+    /// time queued apart: 4 MB in 1 ms busy (4 GB/s), two due requests of
+    /// 1 MB in flight 0.9 ms between them beyond their bytes' 0.5 ms,
+    /// 0.2 ms each. None before a due request ended.
+    #[test]
+    fn a_volumes_line_is_its_busy_rate_and_its_due_waits_beyond_it() {
+        let waits = Waits { requests: 2, behind_ahead: 0.1e-3, behind_due: 0.2e-3, device: 0.9e-3 };
+        let due = Class { bytes: 2_000_000, requests: 8, waits, ..Class::default() };
+        let ahead = Class { bytes: 2_000_000, requests: 8, ..Class::default() };
+        let totals = Totals { busy: 1e-3, due, ahead, ..Totals::default() };
+        let line = totals.line().expect("a line");
+        assert!((line.byte_seconds - 0.25e-9).abs() < 1e-18, "{line:?}");
+        assert!((line.latency - 0.2e-3).abs() < 1e-12, "{line:?}");
+        assert!((line.seconds(1_000_000) - 0.45e-3).abs() < 1e-12);
+        assert_eq!(Totals { due: Class { waits: Waits::default(), ..due }, ..totals }.line(), None);
+        assert_eq!([totals, totals].into_iter().sum::<Totals>().line(), Some(line), "two like volumes read as one");
+    }
+
+    /// A due request cancelled before any piece is taken must not increment
+    /// `due.waits.requests` or dilute `Totals::line().latency` toward zero.
+    #[test]
+    fn zero_piece_cancelled_due_request_does_not_dilute_line() {
+        let at = Instant::now();
+        let ms = |ms: u64| at + Duration::from_millis(ms);
+        let mut book = Book::new(at);
+
+        // One ahead piece + one due piece in flight together for 1 ms:
+        // 2 MB in 1 ms busy => rate 2 GB/s (byte_seconds = 0.5e-9),
+        // due.bytes = 1 MB, due.waits.device = 1 ms => latency = 0.5 ms.
+        book.began(false, ms(0));
+        let mut due_wait = Wait::new(1, true, &mut book, ms(0));
+        book.began(true, ms(0));
+        due_wait.taken(true, &mut book, ms(0));
+        book.ended(false, 1_000_000, true, ms(1));
+        book.ended(true, 1_000_000, true, ms(1));
+        assert!(due_wait.ended(&mut book, ms(1)));
+
+        let before = book.totals_at(ms(1));
+        let before_line = before.line().expect("a line");
+        assert_eq!(before.due.waits.requests, 1);
+        assert!((before_line.latency - 0.5e-3).abs() < 1e-12, "{before_line:?}");
+
+        // Cancel 9 due requests before any piece is taken.
+        for _ in 0..9 {
+            let mut cancelled = Wait::new(2, true, &mut book, ms(1));
+            assert!(cancelled.cancelled(&mut book, ms(2)));
+        }
+
+        let after = book.totals_at(ms(2));
+        let after_line = after.line().expect("a line");
+        assert_eq!(after.due.waits.requests, 1, "zero-piece cancelled requests must not be counted");
+        assert!((after_line.latency - before_line.latency).abs() < 1e-12, "{after_line:?} vs {before_line:?}");
+    }
+
+    /// A request whose first piece runs as `Ahead` and is then repriced to
+    /// `Due` for its second piece must not attribute the ahead piece's device
+    /// time to `due.waits.device` (which would inflate `Totals::line().latency`).
+    #[test]
+    fn ahead_then_repriced_to_due_does_not_inflate_due_device_wait() {
+        let at = Instant::now();
+        let ms = |ms: u64| at + Duration::from_millis(ms);
+        let mut book = Book::new(at);
+
+        // Sequential repricing: piece 1 runs as Ahead (1 MB in 1 ms),
+        // piece 2 runs as Due (1 MB in 1 ms).
+        let mut wait = Wait::new(2, false, &mut book, ms(0));
+        book.began(false, ms(0));
+        wait.taken(false, &mut book, ms(0));
+        book.ended(false, 1_000_000, false, ms(1));
+        assert!(!wait.ended(&mut book, ms(1)));
+
+        book.began(true, ms(1));
+        wait.taken(true, &mut book, ms(1));
+        book.ended(true, 1_000_000, true, ms(2));
+        assert!(wait.ended(&mut book, ms(2)));
+
+        let totals = book.totals_at(ms(2));
+        assert_eq!(totals.ahead.bytes, 1_000_000);
+        assert_eq!(totals.due.bytes, 1_000_000);
+        assert_eq!(totals.due.waits.requests, 1);
+        assert!(
+            (totals.due.waits.device - 1e-3).abs() < 1e-12,
+            "due.waits.device should count only the due piece (1 ms), got {:?}",
+            totals.due.waits.device
+        );
+        let line = totals.line().expect("a line");
+        assert!((line.byte_seconds - 1e-9).abs() < 1e-18, "{line:?}");
+        assert!(line.latency.abs() < 1e-12, "ahead piece must not inflate latency: {line:?}");
     }
 }

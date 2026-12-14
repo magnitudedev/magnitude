@@ -6,19 +6,23 @@
 //! (`setBytes` on Metal, one by-value struct parameter on CUDA), and the
 //! scalar-result slots come last. On Vulkan one argument block in device
 //! memory holds every buffer address, then the scalar-result address, then
-//! the words; the single push constant is the block's address.
+//! the words; the push constants are the block's address and the device's
+//! tables buffer's (`seismic_native_library::VULKAN_TABLES_LAYOUT`).
 
 use super::plan::ParameterAddress;
 use seismic_lang::checked::{
-    LaunchGrid, NativeAsset, NativeImplementation, NativeSpecialization, RecordPort,
+    ConstantBody, ConstantFunction, LaunchGrid, NativeAsset, NativeImplementation, NativeSpecialization, PROJECTION_SEGMENTS, RecordPort,
 };
 use seismic_lang::entry::{
-    CallSchema, ElementBindings, LogicalEntry, ParameterKind, ResultKind, TensorAccess,
+    CallSchema, ElementBindings, LogicalEntry, ParameterKind, ResultKind, TensorAccess, Writer,
 };
 use seismic_lang::expr::SymbolValue;
 use seismic_lang::expr::compiled::InvocationValues;
 use seismic_lang::ids::RepresentationId;
-use seismic_lang::native_parameter::native_parameter_names;
+use seismic_lang::native_parameter::{
+    OwnerReach, native_parameter_names, parameter_reach, representation_reach, result_handle,
+};
+use seismic_lang::producers;
 use seismic_lang::registry;
 use seismic_lang::repack::WordTable;
 
@@ -50,15 +54,49 @@ impl Dialect {
             Self::Vulkan(_) => registry::BackendName::Vulkan,
         }
     }
+
+    /// The universal GPU device properties propagated into every compiled
+    /// kernel unit as `SEISMIC_DEVICE_*` compile-time constants.
+    pub(crate) fn device(self) -> seismic_lang::device::UniversalGpuProperties {
+        match self {
+            Self::Metal(features) => features.device,
+            Self::Cuda(features) => features.device,
+            #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
+            Self::Vulkan(features) => features.device,
+        }
+    }
 }
 
-/// The Metal device features a native source tests as `SEISMIC_HAS_<NAME>`,
-/// from the opened device's facts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The Metal device features a native source tests as `SEISMIC_HAS_<NAME>`
+/// and universal GPU facts (`SEISMIC_DEVICE_*`), from the opened device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MetalFeatures {
     /// Metal 4 tensor operations (`mpp::tensor_ops::matmul2d`) on the GPU's
     /// matrix hardware; the prefix includes their headers.
     pub(crate) tensor_ops: bool,
+    pub(crate) device: seismic_lang::device::UniversalGpuProperties,
+}
+
+impl MetalFeatures {
+    /// Features of an opened Metal device.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn of(properties: &seismic_lang::device::metal::Properties) -> Self {
+        Self {
+            tensor_ops: properties.tensor_ops.holds(),
+            device: seismic_lang::device::UniversalGpuProperties::of(properties),
+        }
+    }
+
+    /// Features for offline / unopened rendering with conservative floor
+    /// universal properties.
+    pub(crate) fn unopened(tensor_ops: bool) -> Self {
+        Self {
+            tensor_ops,
+            device: seismic_lang::device::UniversalGpuProperties::floor(
+                registry::BackendName::Metal,
+            ),
+        }
+    }
 }
 
 /// The standard library, the tensor-operation headers when enabled, and the
@@ -78,21 +116,30 @@ fn metal_header(features: MetalFeatures) -> String {
     header
 }
 
-/// The CUDA device facts a native source reads as `SEISMIC_<NAME>`, from the
-/// opened device's facts.
+/// The CUDA device facts a native source reads as `SEISMIC_DEVICE_*` (and
+/// legacy `SEISMIC_MULTIPROCESSORS`), from the opened device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CudaFeatures {
-    /// Streaming multiprocessors (`SEISMIC_MULTIPROCESSORS`): a kernel that
-    /// states its grid sizes its blocks' residency to the waves they fill.
-    pub(crate) multiprocessors: u64,
+    pub(crate) device: seismic_lang::device::UniversalGpuProperties,
 }
 
 impl CudaFeatures {
-    /// The facts a source renders at without an opened device (formation
-    /// coverage, a kernel's identity): a source reads the multiprocessor
-    /// count only as a constant, which no preprocessor group tests, so one
-    /// count renders every group the same way as any other.
-    pub(crate) const UNOPENED: Self = Self { multiprocessors: 48 };
+    /// Facts of an opened CUDA device.
+    pub(crate) fn of(properties: &seismic_lang::device::cuda::Properties) -> Self {
+        Self {
+            device: seismic_lang::device::UniversalGpuProperties::of(properties),
+        }
+    }
+
+    /// Facts for offline / unopened rendering with conservative floor
+    /// universal properties.
+    pub(crate) fn unopened() -> Self {
+        Self {
+            device: seismic_lang::device::UniversalGpuProperties::floor(
+                registry::BackendName::Cuda,
+            ),
+        }
+    }
 }
 
 /// The helpers and the device fact macros.
@@ -100,7 +147,7 @@ fn cuda_header(features: CudaFeatures) -> String {
     let mut header = String::from(CUDA_HELPERS);
     header.push_str(&format!(
         "#define SEISMIC_MULTIPROCESSORS {}\n",
-        features.multiprocessors
+        features.device.units
     ));
     header
 }
@@ -112,6 +159,24 @@ fn literal(dialect: Dialect, value: u64) -> String {
         Dialect::Cuda(_) => format!("((unsigned long long){value})"),
         #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
         Dialect::Vulkan(_) => format!("uint64_t({value}ul)"),
+    }
+}
+
+/// `numerator` / `divisor` for a dialect's 64-bit `numerator` expression and
+/// constant `divisor`. Vulkan divides no 64-bit integers, which drivers
+/// expand into long instruction sequences; its prelude divides by a divisor
+/// below 2^16 in 32-bit arithmetic (`seismic_quotient`).
+fn quotient(dialect: Dialect, numerator: &str, divisor: u64) -> String {
+    match dialect {
+        Dialect::Metal(_) | Dialect::Cuda(_) => format!("(({numerator}) / {divisor})"),
+        #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
+        Dialect::Vulkan(_) => {
+            assert!(
+                (1..1 << 16).contains(&divisor),
+                "a Vulkan quotient's constant divisor {divisor} is below 2^16"
+            );
+            format!("seismic_quotient({numerator}, {divisor}u)")
+        }
     }
 }
 
@@ -175,7 +240,26 @@ pub(crate) fn native_word_count(
     schema: &CallSchema,
     implementation: &NativeImplementation,
 ) -> usize {
-    word_count(schema) + runtime_parameters(implementation).len()
+    word_count(schema) + emitted_words(implementation) + runtime_parameters(implementation).len()
+}
+
+/// The words that tell a call whether it emits each operand its launches
+/// can write (`NativeOperand::Emitted`): one per such buffer, in buffer
+/// order, after the schema's words. Nonzero only where a sealed graph pairs
+/// the operand with a consumer that reads it (`graph::operand_pairs`), so a
+/// standalone call, and a node nothing reads the operand of, emits none.
+pub(crate) fn emitted_words(implementation: &NativeImplementation) -> usize {
+    implementation.scratch.iter().filter(|scratch| emits(scratch)).count()
+}
+
+/// The word of buffer `scratch`'s emitted operand ([`emitted_words`]).
+pub(crate) fn emitted_word(schema: &CallSchema, implementation: &NativeImplementation, scratch: usize) -> usize {
+    assert!(emits(&implementation.scratch[scratch]), "buffer {scratch} holds no emitted operand");
+    word_count(schema) + implementation.scratch[..scratch].iter().filter(|scratch| emits(scratch)).count()
+}
+
+fn emits(scratch: &seismic_lang::checked::NativeScratch) -> bool {
+    matches!(scratch.operand, Some(seismic_lang::checked::NativeOperand::Emitted { .. }))
 }
 
 /// Argument slots an implementation binds: its bound buffers ([`bound`]),
@@ -284,9 +368,7 @@ pub(crate) fn scratch_buffer(schema: &CallSchema, implementation: &NativeImpleme
 /// scratch buffer.
 pub(crate) fn buffer_writes(schema: &CallSchema, implementation: &NativeImplementation) -> Vec<bool> {
     let parameters = schema.parameters().iter().filter_map(|parameter| match &parameter.kind {
-        ParameterKind::Tensor { access, .. } => {
-            Some(matches!(access, TensorAccess::Owned | TensorAccess::Mutable))
-        }
+        ParameterKind::Tensor { access, .. } => Some(access.writer() == Some(Writer::Device)),
         _ => None,
     });
     let results = schema
@@ -304,9 +386,7 @@ pub(crate) fn buffer_writes(schema: &CallSchema, implementation: &NativeImplemen
 /// port the host only reads is ordered as the read every bound buffer is.)
 pub(crate) fn host_writes(schema: &CallSchema, implementation: &NativeImplementation) -> Vec<bool> {
     let parameters = schema.parameters().iter().filter_map(|parameter| match &parameter.kind {
-        ParameterKind::Tensor { access, .. } => {
-            Some(matches!(access, TensorAccess::Host { write: true }))
-        }
+        ParameterKind::Tensor { access, .. } => Some(access.writer() == Some(Writer::Host)),
         _ => None,
     });
     let rest = buffer_writes(schema, implementation).len() - parameters.clone().count();
@@ -331,6 +411,14 @@ pub(crate) use seismic_lang::native_name::native_macro;
 pub(crate) struct StaticTensor {
     pub extents: Vec<Option<u64>>,
     pub strides: Option<Vec<u64>>,
+}
+
+impl StaticTensor {
+    /// Whether the tensor is absent: a static extent is zero, so it has no
+    /// element under any binding and its address names nothing.
+    pub(crate) fn absent(&self) -> bool {
+        self.extents.contains(&Some(0))
+    }
 }
 
 /// Per tensor parameter and tensor result (by schema ordinal; `None` for
@@ -399,6 +487,60 @@ pub(crate) fn static_geometry(
                 ResultKind::Scalar(_) | ResultKind::Index { .. } | ResultKind::Range { .. } => None,
             })
             .collect(),
+    }
+}
+
+/// The element-kind constant (`element.glsl`) of a floating dense representation: the kind its
+/// Vulkan handle carries.
+#[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
+fn vulkan_element_kind(representation: RepresentationId) -> &'static str {
+    match &registry::representation_info(representation).kind {
+        registry::RepresentationKind::Dense(seismic_lang::types::DType::F32) => "ELEMENT_F32",
+        registry::RepresentationKind::Dense(seismic_lang::types::DType::BF16) => "ELEMENT_BF16",
+        registry::RepresentationKind::Dense(seismic_lang::types::DType::F16) => "ELEMENT_F16",
+        other => unreachable!("{other:?} has no owner handle"),
+    }
+}
+
+/// The macro through which a kernel reaches the tensor of `element_prefix` bound to buffer
+/// `buffer`. CUDA: `expression` is the tensor's owner handle. Metal: `declaration(name)` declares
+/// the kernel parameter of the tensor's cells.
+fn render_owner_handle(
+    out: &mut String,
+    dialect: Dialect,
+    expression: &str,
+    declaration: &str,
+    element_prefix: &str,
+    representation: RepresentationId,
+    buffer: usize,
+    address_table: bool,
+) {
+    // A slab or record port's buffer is its address table: its handle is `SlabOut`, whose regions
+    // and rows are handles.
+    match (dialect, address_table) {
+        (Dialect::Cuda(_), false) => out.push_str(&format!(
+            "#define {expression} element::abi_out<ELEMENT_OF({element_prefix})>(seismic_buffer_{buffer})\n"
+        )),
+        (Dialect::Cuda(_), true) => out.push_str(&format!(
+            "#define {expression} element::abi_slab_out<ELEMENT_OF({element_prefix})>(seismic_buffer_{buffer})\n"
+        )),
+        (Dialect::Metal(_), false) => out.push_str(&format!(
+            "#define {declaration}(name) device element::Cell<ELEMENT_OF({element_prefix})> *name [[buffer({buffer})]]\n"
+        )),
+        (Dialect::Metal(_), true) => out.push_str(&format!(
+            "#define {declaration}(name) device const slab::Table<ELEMENT_OF({element_prefix})> *name [[buffer({buffer})]]\n"
+        )),
+        // A Vulkan handle wraps the buffer's device address; an address table's is the table's.
+        #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
+        (Dialect::Vulkan(_), false) => {
+            let kind = vulkan_element_kind(representation);
+            out.push_str(&format!("#define {expression} Out(SEISMIC_PTR({buffer}), {kind})\n"))
+        }
+        #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
+        (Dialect::Vulkan(_), true) => {
+            let kind = vulkan_element_kind(representation);
+            out.push_str(&format!("#define {expression} SlabOut(SEISMIC_PTR({buffer}), {kind})\n"))
+        }
     }
 }
 
@@ -473,8 +615,20 @@ fn render_source_with(
         Dialect::Metal(features) => metal_header(features),
         Dialect::Cuda(features) => cuda_header(features),
         #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
-        Dialect::Vulkan(features) => vulkan::header(features),
+        Dialect::Vulkan(features) => {
+            // The conversions' tile rows as a signed literal, for the
+            // library's `#if`s (`<seismic/repack.glsl>`).
+            const { assert!(conversion::TILE_ROWS < 1 << 16, "the tile rows must be below 2^16, a Vulkan kernel divisor") };
+            vulkan::header(features)
+                + vulkan::shared_views().as_str()
+                + format!("#define REPACK_TILE_ROWS_INT {}\n", conversion::TILE_ROWS).as_str()
+        }
     };
+    // Universal GPU device properties propagated from the same
+    // `DeviceProperties` that `.seismic` evaluates.
+    for (name, value) in dialect.device().macros() {
+        prefix.push_str(&format!("#define {name} {value}\n"));
+    }
     // Whether a call that parks waits inside its kernel, spinning on its
     // awaited words, or at a submission boundary before it: the backend's
     // fact (`BackendName::parks_in_kernels`), stated there alone.
@@ -529,6 +683,30 @@ fn render_source_with(
         ));
         prefix.push_str(include_str!("metal_resident.h"));
     }
+    // A `segmented` projection's grouping of its weights, the declaration's
+    // alone: its segments (none where the entry projects no segments), and the
+    // weights each serves (one, a pair, or none past the last), which the
+    // projection libraries read. Plain integers, which an `#if` and a pasted
+    // name read; every source has them, so a library shared with entries of
+    // no segments tests the count, never whether it is defined.
+    let segments = implementation.segments.as_deref().unwrap_or(&[]);
+    assert!(
+        (implementation.segments.is_none() || !segments.is_empty())
+            && segments.len() <= PROJECTION_SEGMENTS
+            && segments.iter().all(|weights| (1..=2).contains(weights)),
+        "the checker admits one to {PROJECTION_SEGMENTS} segments of one weight or a pair, not {segments:?}"
+    );
+    prefix.push_str(&format!("#define SEISMIC_PROJECTION_SEGMENTS {}\n", segments.len()));
+    for segment in 0..PROJECTION_SEGMENTS {
+        prefix.push_str(&format!(
+            "#define SEISMIC_SEGMENT_WEIGHTS_{segment} {}\n",
+            segments.get(segment).copied().unwrap_or(0)
+        ));
+        prefix.push_str(&format!(
+            "#define SEISMIC_SEGMENT_ORDERED_{segment} {}\n",
+            usize::from(implementation.ordered_segments.get(segment).copied().unwrap_or(false))
+        ));
+    }
     if let Some(kernel) = forming {
         prefix.push_str(&format!(
             "#define SEISMIC_FORMING_{} 1\n",
@@ -543,6 +721,8 @@ fn render_source_with(
         }
     }
     let mut buffer = 0usize;
+    // Per bound buffer, in order: how the source reaches it.
+    let mut bound = Vec::new();
     let mut word = 0usize;
     for dimension in schema.dimensions() {
         let name = native_macro(&dimension.name);
@@ -582,18 +762,64 @@ fn render_source_with(
             ParameterKind::Tensor {
                 axes,
                 representation,
-                ..
+                access,
             } => {
-                for symbol in names.tensor_buffers() {
-                    prefix.push_str(&format!("#define {symbol} {buffer}\n"));
+                let record_port = implementation
+                    .launch_records(formed)
+                    .contains(&RecordPort::Parameter(parameter.name.clone()));
+                // A slab port's buffer is its slabs' address table, a record
+                // port's its records'.
+                let address_table = parameter.binding == seismic_lang::entry::PortBinding::Slab || record_port;
+                let reach = parameter_reach(
+                    representation_reach(*representation),
+                    matches!(access, TensorAccess::Mutable),
+                    record_port,
+                );
+                if reach == OwnerReach::Owner {
+                    // A floating tensor the kernel mutates is reached only through its owner's
+                    // handle: no buffer index is defined for it.
+                    let element = names
+                        .tensor_prefixes()
+                        .next()
+                        .expect("a tensor has a prefix");
+                    for (expression, declaration) in names
+                        .tensor_handles(false)
+                        .zip(names.tensor_handles(true))
+                    {
+                        render_owner_handle(
+                            &mut prefix,
+                            dialect,
+                            &expression,
+                            &declaration,
+                            &element,
+                            *representation,
+                            buffer,
+                            address_table,
+                        );
+                    }
+                } else {
+                    for symbol in names.tensor_buffers() {
+                        prefix.push_str(&format!("#define {symbol} {buffer}\n"));
+                    }
                 }
+                let fixed = geometry.parameters[ordinal]
+                    .as_ref()
+                    .expect("a tensor parameter has static geometry");
+                bound.push(BoundBuffer {
+                    absent: fixed.absent(),
+                    access: if access.writer().is_none() {
+                        BufferAccess::ReadOnly
+                    } else if address_table {
+                        BufferAccess::AddressTable
+                    } else {
+                        BufferAccess::Written
+                    },
+                });
                 let tensor = TensorAbi {
                     representation: *representation,
                     rank: axes.len(),
                     word,
-                    fixed: geometry.parameters[ordinal]
-                        .as_ref()
-                        .expect("a tensor parameter has static geometry"),
+                    fixed,
                     dialect,
                 };
                 // A record parameter's records are the host's to land while
@@ -602,10 +828,7 @@ fn render_source_with(
                 // (`BackendName::plain_loads_read_host_writes`). The source's
                 // record ports are its launch's; an entry not launch-scoped
                 // lists the same at every launch.
-                let host_written = !dialect.backend().plain_loads_read_host_writes()
-                    && implementation
-                        .launch_records(formed)
-                        .contains(&RecordPort::Parameter(parameter.name.clone()));
+                let host_written = !dialect.backend().plain_loads_read_host_writes() && record_port;
                 for symbol in names.tensor_prefixes() {
                     tensor.render(&mut prefix, &symbol);
                     if host_written {
@@ -643,16 +866,42 @@ fn render_source_with(
             representation,
         } = &result.kind
         {
-            prefix.push_str(&format!(
-                "#define SEISMIC_RESULT_{ordinal}_BUFFER {buffer}\n"
-            ));
+            let record_port = implementation
+                .launch_records(formed)
+                .contains(&RecordPort::Result(ordinal as u32));
+            if parameter_reach(representation_reach(*representation), true, false) == OwnerReach::Owner {
+                // A floating result is reached only through its owner's handle: no buffer index is
+                // defined for it.
+                let result = format!("SEISMIC_RESULT_{ordinal}");
+                render_owner_handle(
+                    &mut prefix,
+                    dialect,
+                    &result_handle(ordinal, false),
+                    &result_handle(ordinal, true),
+                    &result,
+                    *representation,
+                    buffer,
+                    // A record result's buffer is its records' address table.
+                    record_port,
+                );
+            } else {
+                prefix.push_str(&format!(
+                    "#define SEISMIC_RESULT_{ordinal}_BUFFER {buffer}
+"
+                ));
+            }
+            let fixed = geometry.results[ordinal]
+                .as_ref()
+                .expect("a tensor result has static geometry");
+            bound.push(BoundBuffer {
+                absent: fixed.absent(),
+                access: if record_port { BufferAccess::AddressTable } else { BufferAccess::Written },
+            });
             TensorAbi {
                 representation: *representation,
                 rank: axes.len(),
                 word,
-                fixed: geometry.results[ordinal]
-                    .as_ref()
-                    .expect("a tensor result has static geometry"),
+                fixed,
                 dialect,
             }
             .render(&mut prefix, &format!("SEISMIC_RESULT_{ordinal}"));
@@ -665,6 +914,7 @@ fn render_source_with(
             scalar_word += result.kind.class().scalar_words();
         }
     }
+    word += emitted_words(implementation);
     let runtime_parameters = if forming.is_some() {
         runtime_parameters(implementation)
     } else {
@@ -693,29 +943,14 @@ fn render_source_with(
             "#define SEISMIC_BUFFER_SCRATCH_{} {buffer}\n",
             native_macro(&scratch.name)
         ));
+        bound.push(BoundBuffer { absent: false, access: BufferAccess::Written });
         buffer += 1;
     }
-    // Bound tensor parameters lead the buffer order; a shared (`&`) one is
-    // read-only. Results and scratch follow.
-    let read_only = schema
-        .parameters()
-        .iter()
-        .filter_map(|parameter| match &parameter.kind {
-            ParameterKind::Tensor {
-                access: TensorAccess::Host { .. },
-                ..
-            } => None,
-            ParameterKind::Tensor { access, .. } => Some(matches!(access, TensorAccess::Shared)),
-            ParameterKind::Scalar { .. }
-            | ParameterKind::Index { .. }
-            | ParameterKind::Range { .. } => None,
-        })
-        .chain(std::iter::repeat(false))
-        .take(buffer);
+    debug_assert_eq!(bound.len(), buffer);
     #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
     if let Dialect::Vulkan(_) = dialect {
-        prefix.push_str(&vulkan::tail(buffer, read_only));
-        debug_assert_eq!(word, word_count(schema) + runtime_parameters.len());
+        prefix.push_str(&vulkan::tail(&bound));
+        debug_assert_eq!(word, word_count(schema) + emitted_words(implementation) + runtime_parameters.len());
         constant_macros(&mut prefix, asset);
         prefix.push_str(asset.text);
         prefix.push_str(vulkan::SUFFIX);
@@ -733,17 +968,23 @@ fn render_source_with(
         ));
         // A read-only buffer is `const`, so its loads are eligible for the
         // non-coherent path.
-        let buffers = read_only
+        let qualifiers = bound
+            .iter()
+            .map(|buffer| if buffer.access == BufferAccess::ReadOnly { "const " } else { "" })
+            .collect::<Vec<_>>();
+        let buffers = qualifiers
+            .iter()
             .enumerate()
-            .map(|(index, read_only)| {
-                let qualifier = if read_only { "const " } else { "" };
-                format!("{qualifier}unsigned char* __restrict__ seismic_buffer_{index}, ")
-            })
+            .map(|(index, qualifier)| format!("{qualifier}unsigned char* __restrict__ seismic_buffer_{index}, "))
             .collect::<String>();
         prefix.push_str(&format!(
             "#define SEISMIC_KERNEL_PARAMS {buffers}seismic_words_t seismic_words_value, unsigned long long* seismic_scalar_results\n"
         ));
-        prefix.push_str("#define SEISMIC_PTR_(index) seismic_buffer_##index\n#define SEISMIC_PTR(index) SEISMIC_PTR_(index)\n");
+        prefix.push_str(&addresses(
+            &bound,
+            |index| format!("seismic_buffer_{index}"),
+            |index| format!("(({}unsigned char *)0)", qualifiers[index]),
+        ));
         prefix.push_str("#define SEISMIC_SCALAR_RESULTS seismic_scalar_results\n");
     }
     // The launch being formed, when it dispatches a written grid authored
@@ -755,7 +996,7 @@ fn render_source_with(
     if let (Dialect::Cuda(_), Some(_)) = (dialect, written) {
         prefix.push_str(WRITTEN_GRID_BLOCK);
     }
-    debug_assert_eq!(word, word_count(schema) + runtime_parameters.len());
+    debug_assert_eq!(word, word_count(schema) + emitted_words(implementation) + runtime_parameters.len());
     constant_macros(&mut prefix, asset);
     if matches!(dialect, Dialect::Cuda(_)) {
         let tensors = schema.parameters().iter().filter_map(|parameter| match &parameter.kind {
@@ -766,9 +1007,50 @@ fn render_source_with(
     }
     prefix.push_str(asset.text);
     if let (Dialect::Cuda(_), Some(ordinal)) = (dialect, written) {
-        written_grid_loop(&mut prefix, schema, implementation, ordinal, buffer);
+        written_grid_loop(
+            &mut prefix,
+            schema,
+            implementation,
+            ordinal,
+            buffer,
+            asset.text.contains("WRITTEN_GRID_LAUNCH_BOUNDS"),
+        );
     }
     prefix
+}
+
+/// A buffer bound to a launch, as its source reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoundBuffer {
+    /// A static extent is zero (`StaticTensor::absent`): its address reads
+    /// as 0 (`SEISMIC_PTR`), so no source guards it.
+    absent: bool,
+    access: BufferAccess,
+}
+
+/// What a launch does with a bound buffer's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferAccess {
+    /// Nothing in the launch writes them (a `&` port's).
+    ReadOnly,
+    /// They are the address table of a slab or record port the launch may
+    /// write through, which it only reads.
+    AddressTable,
+    /// The launch may write them.
+    Written,
+}
+
+/// `SEISMIC_PTR(index)`: buffer `index`'s address, `bound(index)` (its
+/// argument), or `null(index)`, address 0 of the same type, where the buffer
+/// is absent (`BoundBuffer::absent`). An absent operand has nothing to
+/// dereference, so its address is 0 by construction and no source guards it.
+fn addresses(buffers: &[BoundBuffer], bound: impl Fn(usize) -> String, null: impl Fn(usize) -> String) -> String {
+    let mut out = String::from("#define SEISMIC_PTR_(index) SEISMIC_ADDRESS_##index\n#define SEISMIC_PTR(index) SEISMIC_PTR_(index)\n");
+    for (index, buffer) in buffers.iter().enumerate() {
+        let address = if buffer.absent { null(index) } else { bound(index) };
+        out.push_str(&format!("#define SEISMIC_ADDRESS_{index} {address}\n"));
+    }
+    out
 }
 
 /// CUDA has no indirect launch, so a launch with a written grid
@@ -794,6 +1076,7 @@ fn written_grid_loop(
     implementation: &NativeImplementation,
     ordinal: usize,
     buffers: usize,
+    has_launch_bounds: bool,
 ) {
     let launch = &implementation.launches[ordinal];
     let grid = launch.grid.as_ref().expect("a written-grid launch");
@@ -802,16 +1085,26 @@ fn written_grid_loop(
         .iter()
         .filter(|bound| **bound)
         .count();
-    let (header, instance) = match implementation.code_parameters(ordinal).is_empty() {
-        true => ("", ""),
-        false => ("template <auto... SEISMIC_CODE>\n", "<SEISMIC_CODE...>"),
+    let (header, instance, bounds_args) = match implementation.code_parameters(ordinal).is_empty() {
+        true => ("", "", ""),
+        false => ("template <auto... SEISMIC_CODE>\n", "<SEISMIC_CODE...>", "SEISMIC_CODE..."),
     };
     let arguments = (0..buffers)
         .map(|index| format!("seismic_buffer_{index}, "))
         .collect::<String>();
+    let signature = if has_launch_bounds {
+        format!(
+            "#ifdef WRITTEN_GRID_LAUNCH_BOUNDS\n{header}WRITTEN_GRID_LAUNCH_BOUNDS({bounds_args}) __global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n#else\n{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n#endif",
+            kernel = launch.kernel,
+        )
+    } else {
+        format!(
+            "{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{",
+            kernel = launch.kernel,
+        )
+    };
     out.push_str(&format!(
-        "\n#undef blockIdx\n#undef gridDim\n{header}__global__ void {kernel}(SEISMIC_KERNEL_PARAMS) {{\n    seismic_dependency_wait();\n    const int *grid = reinterpret_cast<const int *>(seismic_buffer_{argument});\n    const unsigned x = unsigned(grid[0]), y = unsigned(grid[1]), z = unsigned(grid[2]);\n    const unsigned long long blocks = (unsigned long long)x * y * z;\n    for (unsigned long long block = blockIdx.x; block < blocks; block += gridDim.x) {{\n        if (threadIdx.x + threadIdx.y + threadIdx.z == 0) {{\n            seismic_written_block.x = unsigned(block % x);\n            seismic_written_block.y = unsigned(block / x % y);\n            seismic_written_block.z = unsigned(block / x / y);\n            seismic_written_grid.x = x;\n            seismic_written_grid.y = y;\n            seismic_written_grid.z = z;\n        }}\n        __syncthreads();\n        {block}{instance}({arguments}seismic_words_value, seismic_scalar_results);\n        __syncthreads();\n    }}\n}}\n",
-        kernel = launch.kernel,
+        "\n#undef blockIdx\n#undef gridDim\n{signature}\n    seismic_dependency_wait();\n    const int *grid = reinterpret_cast<const int *>(seismic_buffer_{argument});\n    const unsigned x = unsigned(grid[0]), y = unsigned(grid[1]), z = unsigned(grid[2]);\n    const unsigned long long blocks = (unsigned long long)x * y * z;\n    for (unsigned long long block = blockIdx.x; block < blocks; block += gridDim.x) {{\n        if (threadIdx.x + threadIdx.y + threadIdx.z == 0) {{\n            seismic_written_block.x = unsigned(block % x);\n            seismic_written_block.y = unsigned(block / x % y);\n            seismic_written_block.z = unsigned(block / x / y);\n            seismic_written_grid.x = x;\n            seismic_written_grid.y = y;\n            seismic_written_grid.z = z;\n        }}\n        __syncthreads();\n        {block}{instance}({arguments}seismic_words_value, seismic_scalar_results);\n        __syncthreads();\n    }}\n}}\n",
         block = registry::written_grid_block(&launch.kernel),
     ));
 }
@@ -820,7 +1113,8 @@ fn written_grid_loop(
 const CONSTANT_PREFIX: &str = "SEISMIC_CONST_";
 
 /// `#define SEISMIC_CONST_<NAME> <value>` for each module constant the asset
-/// names, in module order. A source that names none renders as before the
+/// names, then [`constant_function_macro`] for each module constant function
+/// it names, in module order. A source that names none renders as before the
 /// module declared any, so the kernel digests tuning results are stored
 /// under keep.
 pub(super) fn constant_macros(prefix: &mut String, asset: NativeAsset<'_>) {
@@ -831,6 +1125,33 @@ pub(super) fn constant_macros(prefix: &mut String, asset: NativeAsset<'_>) {
             prefix.push_str(&format!("#define {symbol} {value}\n"));
         }
     }
+    for function in asset.functions {
+        let symbol = format!("{CONSTANT_PREFIX}{}", native_macro(function.name()));
+        if named.contains(symbol.as_str()) {
+            prefix.push_str(&constant_function_macro(&symbol, function));
+        }
+    }
+}
+
+/// `#define <symbol>(P, ..) <body>`: a module constant function as a macro of
+/// every dialect's preprocessor, its arithmetic the caller's arguments' (a
+/// parameter read parenthesized, and read at most once, so each argument is
+/// evaluated once: [`ConstantFunction::new`]), so a native reads it as the
+/// declarations and the host do.
+pub(super) fn constant_function_macro(symbol: &str, function: &ConstantFunction) -> String {
+    fn body(expression: &ConstantBody) -> String {
+        let binary = |left: &ConstantBody, right: &ConstantBody, op: &str| format!("({} {op} {})", body(left), body(right));
+        match expression {
+            ConstantBody::Constant(value) => value.to_string(),
+            ConstantBody::Parameter(name) => format!("({name})"),
+            ConstantBody::Add(left, right) => binary(left, right, "+"),
+            ConstantBody::Sub(left, right) => binary(left, right, "-"),
+            ConstantBody::Mul(left, right) => binary(left, right, "*"),
+            ConstantBody::Div(left, right) => binary(left, right, "/"),
+            ConstantBody::Rem(left, right) => binary(left, right, "%"),
+        }
+    }
+    format!("#define {symbol}({}) {}\n", function.parameters().join(", "), body(function.body()))
 }
 
 /// Every whole identifier of `text` that starts with [`CONSTANT_PREFIX`], in
@@ -897,6 +1218,7 @@ struct TensorAbi<'a> {
 impl TensorAbi<'_> {
     fn render(&self, out: &mut String, prefix: &str) {
         render_representation(out, prefix, self.representation, self.dialect);
+        out.push_str(&format!("#define {prefix}_RANK {}\n", self.rank));
         let constant = |value| literal(self.dialect, value);
         for axis in 0..self.rank {
             match self.fixed.extents[axis] {
@@ -1003,25 +1325,28 @@ fn render_symbolic_rows(
 ) {
     let align = registry::ROW_ALIGNMENT;
     let group = rows.group();
-    let groups = format!("(({extent} + {}) / {group})", group - 1);
+    let ceil = |value: &str, divisor: u64| {
+        quotient(dialect, &format!("{value} + {}", divisor - 1), divisor)
+    };
+    let groups = ceil(extent, u64::from(group));
     let groups = match rows.group_multiple {
         1 => groups,
-        multiple => format!("(({groups} + {}) / {multiple} * {multiple})", multiple - 1),
+        multiple => format!("({} * {multiple})", ceil(&groups, u64::from(multiple))),
     };
     out.push_str(&format!("#define {prefix}_ROW_GROUPS {groups}\n"));
     let mut end = String::from("0");
     for plane in &rows.planes {
         let name = native_macro(plane.name);
         out.push_str(&format!(
-            "#define {prefix}_PLANE_{name}_ROW_OFFSET (({end} + {}) / {align} * {align})\n#define {prefix}_PLANE_{name}_BYTES_PER_ROW ({prefix}_ROW_GROUPS * {})\n",
-            align - 1,
+            "#define {prefix}_PLANE_{name}_ROW_OFFSET ({} * {align})\n#define {prefix}_PLANE_{name}_BYTES_PER_ROW ({prefix}_ROW_GROUPS * {})\n",
+            ceil(&end, align),
             plane.bytes_per_group,
         ));
         end = format!("({prefix}_PLANE_{name}_ROW_OFFSET + {prefix}_PLANE_{name}_BYTES_PER_ROW)");
     }
     out.push_str(&format!(
-        "#define {prefix}_ROW_STRIDE_BYTES (({end} + {}) / {align} * {align})\n",
-        align - 1
+        "#define {prefix}_ROW_STRIDE_BYTES ({} * {align})\n",
+        ceil(&end, align)
     ));
     render_row_roles(out, prefix, rows, dialect);
 }
@@ -1209,10 +1534,9 @@ fn render_representation(
         native_macro(info.decoded.name())
     ));
     // The operand recipe of products over the representation, as
-    // `operands(W)` gives it to declarations.
-    if info.operands == registry::OperandRecipe::Nvfp4Rows {
-        out.push_str(&format!("#define {prefix}_OPERANDS_NVFP4 1\n"));
-    }
+    // `operands(W)` gives it to declarations (0 = rounded, 1 = NVFP4 amax/6,
+    // 2 = NVFP4 four-over-six MAE, 3 = MXFP8).
+    out.push_str(&format!("#define {prefix}_OPERAND_RECIPE {}\n", info.operands.code()));
     match &info.kind {
         registry::RepresentationKind::Dense(dtype) => {
             out.push_str(&format!("#define {prefix}_KIND_DENSE 1\n"));
@@ -1239,12 +1563,18 @@ fn render_representation(
                     registry::MMA_STEP,
                     registry::MMA_STEP_SLOTS,
                 ));
+                if rows.fp4_mma {
+                    out.push_str(&format!("#define {prefix}_MMA_FP4 1\n"));
+                }
                 use registry::PackedRowLayout as Rows;
                 for (name, rule) in [
                     ("MMA_FRAGMENT_ROW", Rows::MMA_FRAGMENT_ROW_RULE),
                     ("MMA_FRAGMENT_COLUMN", Rows::MMA_FRAGMENT_COLUMN_RULE),
                     ("MMA_FRAGMENT_BYTE", Rows::MMA_FRAGMENT_BYTE_RULE),
                     ("RECORD_ENTRY", Rows::RECORD_ENTRY_RULE),
+                    ("RECORD16_ENTRY", Rows::RECORD16_ENTRY_RULE),
+                    ("RECORD16_LOW", Rows::RECORD16_LOW_RULE),
+                    ("RECORD16_HIGH", Rows::RECORD16_HIGH_RULE),
                     ("RECORD_FACTOR", Rows::RECORD_FACTOR_RULE),
                 ] {
                     // A long rule's text may hold line breaks; a macro's can't.
@@ -1261,20 +1591,23 @@ fn render_representation(
                     registry::RowPlaneContent::Codes { bits, .. } => {
                         out.push_str(&format!("#define {plane_prefix}_CODE_BITS {bits}\n"))
                     }
-                    registry::RowPlaneContent::Grids { bits, .. }
-                    | registry::RowPlaneContent::Records { bits, .. } => {
+                    registry::RowPlaneContent::Grids { bits, .. } => {
                         out.push_str(&format!("#define {plane_prefix}_CODE_BITS {bits}\n"));
-                        // A records tile's factors follow every group's
-                        // entries (`PackedRowLayout::record_byte`).
-                        if matches!(plane.content, registry::RowPlaneContent::Records { .. }) {
+                        if let Some((_, carried)) = rows.carried() {
                             out.push_str(&format!(
-                                "#define {plane_prefix}_ENTRY_BYTES {}\n#define {plane_prefix}_FACTORS_OFFSET ({prefix}_ROW_GROUPS * {})\n#define {plane_prefix}_ENTRY_BITS {}\n#define {plane_prefix}_KBLOCK_ENTRIES {}\n",
-                                rows.record_entry_bytes(),
-                                rows.record_entry_bytes(),
-                                registry::GRID_VALUES * bits,
-                                registry::MMA_KBLOCK / u64::from(registry::GRID_VALUES),
+                                "#define {plane_prefix}_CARRIED_BIT {carried}\n"
                             ));
                         }
+                    }
+                    registry::RowPlaneContent::Records { entry_bits, .. } => {
+                        // A records tile's factors follow every group's
+                        // entries (`PackedRowLayout::record_byte`).
+                        out.push_str(&format!(
+                            "#define {plane_prefix}_ENTRY_BYTES {}\n#define {plane_prefix}_FACTORS_OFFSET ({prefix}_ROW_GROUPS * {})\n#define {plane_prefix}_ENTRY_BITS {entry_bits}\n#define {plane_prefix}_KBLOCK_ENTRIES {}\n",
+                            rows.record_entry_bytes(),
+                            rows.record_entry_bytes(),
+                            registry::MMA_KBLOCK / u64::from(registry::GRID_VALUES),
+                        ));
                         // The entry bit carrying the coefficient codes.
                         if let Some((_, carried)) = rows.carried() {
                             out.push_str(&format!(
@@ -1287,7 +1620,8 @@ fn render_representation(
                     registry::RowPlaneContent::GridHigh { bits, .. } => {
                         out.push_str(&format!("#define {plane_prefix}_ENTRY_BITS {bits}\n"))
                     }
-                    registry::RowPlaneContent::Groups { .. } => {}
+                    registry::RowPlaneContent::Groups { .. }
+                    | registry::RowPlaneContent::TileFactors { .. } => {}
                 }
             }
         }
@@ -1323,6 +1657,26 @@ fn render_representation(
                 "#define {prefix}_PACKET_SIZE {}\n#define {prefix}_PACKET_ALIGNMENT {}\n#define {prefix}_LOGICAL_GROUP {}\n#define {prefix}_PLANE_COUNT 0\n",
                 layout.packet_size, layout.packet_alignment, layout.logical_group
             ));
+            // The grid a planar source's scales lie in (`GridPlanes`), none
+            // (zeros) where each packet holds its own.
+            let (scale_bytes, tile) = layout.planes.map_or((0, [0, 0]), |planes| (planes.scale_bytes, planes.tile));
+            // Vulkan's kernels divide by these (`seismic_quotient`): a layout past 2^16 is refused here.
+            for (name, value) in [
+                ("logical group", u64::from(layout.logical_group)),
+                ("grid tile rows", u64::from(tile[0])),
+                ("grid tile columns", u64::from(tile[1])),
+            ] {
+                assert!(
+                    value < 1 << 16,
+                    "an external layout's {name} {value} must be below 2^16, a Vulkan kernel divisor"
+                );
+            }
+            out.push_str(&format!(
+                "#define {prefix}_GRID_PLANAR {}\n#define {prefix}_GRID_SCALE_BYTES {scale_bytes}\n#define {prefix}_GRID_TILE_ROWS {}\n#define {prefix}_GRID_TILE_COLUMNS {}\n",
+                u32::from(scale_bytes != 0),
+                tile[0],
+                tile[1]
+            ));
         }
     }
 }
@@ -1341,8 +1695,9 @@ trait Axis: Copy + PartialEq + 'static {
 }
 
 fn render_axis_values<A: Axis>(out: &mut String) {
-    for (index, value) in A::ALL.iter().enumerate() {
-        out.push_str(&format!("#define {} {}\n", value.constant(), index + 1));
+    for value in A::ALL {
+        let number = producers::number(A::ALL, Some(*value));
+        out.push_str(&format!("#define {} {number}\n", value.constant()));
     }
 }
 
@@ -1354,6 +1709,18 @@ impl Axis for registry::RepresentationForm {
     }
 }
 
+impl Axis for registry::Layout {
+    const AXIS: &'static str = "LAYOUT";
+    const ALL: &'static [Self] = &registry::Layout::ALL;
+    fn name(self) -> &'static str {
+        self.as_str()
+    }
+
+    fn constant(self) -> String {
+        format!("SEISMIC_{}_{}", Self::AXIS, native_macro(self.as_str()))
+    }
+}
+
 impl Axis for registry::CodeKind {
     const AXIS: &'static str = "CODES";
     const ALL: &'static [Self] = &registry::CodeKind::ALL;
@@ -1362,14 +1729,13 @@ impl Axis for registry::CodeKind {
     }
 }
 
-/// A code interpretation's axis values: the interpretation, its offset, its
-/// codebook (`SEISMIC_CODEBOOK_<NAME>`), and its grid (`grid`,
-/// `SEISMIC_GRID_<NAME>`) with the grid's index bits, values a point, signs
-/// (`SEISMIC_GRID_SIGNS_<NAME>`, their first bit and their count) and delta
-/// (`delta`, its exponent, and its bit); 0 where it has none (and every
-/// value 0 for no interpretation).
+/// A code interpretation's axis values beside its kind (`producers::Axis`):
+/// its offset, its codebook (`SEISMIC_CODEBOOK_<NAME>`), and its grid
+/// (`grid`, `SEISMIC_GRID_<NAME>`) with the grid's index bits, values a
+/// point, signs (`SEISMIC_GRID_SIGNS_<NAME>`, their first bit and their
+/// count) and delta (`delta`, its exponent, and its bit); 0 where it has
+/// none (and every value 0 for no interpretation).
 struct Interpretation {
-    codes: Option<registry::CodeKind>,
     offset: i32,
     table: String,
     grid: Option<&'static registry::GridCodes>,
@@ -1378,7 +1744,6 @@ struct Interpretation {
 impl Interpretation {
     fn none() -> Self {
         Self {
-            codes: None,
             offset: 0,
             table: "0".to_owned(),
             grid: None,
@@ -1386,45 +1751,32 @@ impl Interpretation {
     }
 
     fn of(code: &registry::CodeInterpretation) -> Self {
-        let id = |kind: &str, name: &str| format!("SEISMIC_{kind}_{}", native_macro(name));
-        let kind = Self {
-            codes: Some(code.kind()),
-            ..Self::none()
-        };
         match code {
             registry::CodeInterpretation::Unsigned
-            | registry::CodeInterpretation::TwosComplement => kind,
+            | registry::CodeInterpretation::TwosComplement => Self::none(),
             registry::CodeInterpretation::Offset(offset)
             | registry::CodeInterpretation::Odd(offset) => Self {
                 offset: *offset,
-                ..kind
+                ..Self::none()
             },
             registry::CodeInterpretation::Table(codebook) => Self {
-                table: id("CODEBOOK", codebook.name),
-                ..kind
+                table: format!("SEISMIC_CODEBOOK_{}", native_macro(codebook.name)),
+                ..Self::none()
             },
         }
     }
 
     /// The axis values of a decoder's value codes: their interpretation's,
-    /// a grid's, or E4M3 bytes' (their kind alone).
+    /// a grid's, or none (E4M3 bytes).
     fn of_values(codes: &registry::ValueCodes) -> Self {
         match codes {
             registry::ValueCodes::Fields(code) => Self::of(code),
             registry::ValueCodes::Grid(grid) => Self {
-                codes: Some(registry::CodeKind::Grid),
                 grid: Some(grid),
                 ..Self::none()
             },
-            registry::ValueCodes::E4m3 => Self {
-                codes: Some(registry::CodeKind::E4m3),
-                ..Self::none()
-            },
+            registry::ValueCodes::E4m3 => Self::none(),
         }
-    }
-
-    fn codes(&self) -> String {
-        self.codes.map_or_else(|| "0".to_owned(), Axis::constant)
     }
 
     /// A fact of its grid, 0 where it has none.
@@ -1470,33 +1822,24 @@ impl Axis for registry::ScaleEncoding {
     }
 }
 
-/// A row-layout packed element's decode axes (`registry::decode_axes`) as
-/// the ABI's flat values, 0 where its coefficients have none: a direct
-/// coefficient's scale is `scale`; a hierarchical one's factor is `scale`,
-/// its local codes are `local_bits`-bit `local`, its bias term is of kind
-/// `bias` (`SEISMIC_BIAS_KIND_*`), a minimum's sign `bias_sign` (1 without
-/// one) and a signed bias's exponent `signed_exponent`, and carried local
-/// codes sit at entry bit `carried_bit`, which is past the entry's indices,
-/// signs and delta (0: none carried).
+/// A row-layout packed element's decode axes as the ABI's flat values, 0
+/// where its coefficients have none. The axes its producers are declared by
+/// are the weight's (`producers::Weight::value`, the one computation of
+/// them); beside them, a direct coefficient's scale is `scale`; a
+/// hierarchical one's factor is `scale`, a minimum's sign `bias_sign` (1
+/// without one) and a signed bias's exponent `signed_exponent`.
 struct Coded {
-    low: u32,
-    high: u32,
+    weight: producers::Weight,
     code: Interpretation,
     code_exponent: i32,
-    coeff: registry::CoefficientKind,
     scale: registry::ScaleEncoding,
-    bias: Option<registry::BiasKind>,
     bias_sign: i32,
-    group: u32,
-    factor_group: u32,
     exponent: i32,
-    local_bits: u32,
     /// The bits of a local code read as its scale code
     /// (`registry::LocalCodes::scale_bits`).
     local_scale_bits: u32,
     local: Interpretation,
     signed_exponent: i32,
-    carried_bit: u32,
     /// The code domain and the local coefficient code domain, where its
     /// local scales are codes (`registry::profile::Profile`).
     codes: registry::profile::Domain,
@@ -1505,51 +1848,37 @@ struct Coded {
 
 impl Coded {
     fn of(id: RepresentationId) -> Self {
-        let axes = registry::decode_axes(id).expect("packed storage has decode axes");
+        let weight = producers::Weight::of(registry::representation_info(id))
+            .expect("packed rows have decode axes");
+        let axes = weight.axes.clone();
         let profile = axes.profile();
         let codes = profile.codes;
         let locals = match profile.local.scale {
             registry::profile::LocalScale::Code(locals) => Some(locals),
             registry::profile::LocalScale::Stored(_) => None,
         };
-        let values = axes.coding.codes();
-        let flat = |coeff, scale, bias, group| Self {
-            low: axes.low,
-            high: axes.high,
-            code: Interpretation::of_values(&values),
+        let flat = |scale| Self {
+            weight,
+            code: Interpretation::of_values(&axes.coding.codes()),
             code_exponent: axes.code_exponent,
-            coeff,
             scale,
-            bias,
             bias_sign: 1,
-            group,
-            factor_group: 0,
             exponent: 0,
-            local_bits: 0,
             local_scale_bits: 0,
             local: Interpretation::none(),
             signed_exponent: 0,
-            carried_bit: 0,
             codes,
             locals,
         };
         match &axes.coding {
-            registry::CodingAxes::Direct {
-                scale, bias, group, ..
-            } => flat(
-                axes.coding.kind(),
-                *scale,
-                bias.then_some(registry::BiasKind::Minimum),
-                *group,
-            ),
+            registry::CodingAxes::Direct { scale, .. } => flat(*scale),
             registry::CodingAxes::Hierarchical {
                 factor,
-                factor_group,
                 exponent,
-                group,
                 bits,
                 interpretation,
                 locals,
+                ..
             } => {
                 let (bias_sign, signed_exponent) = match locals.bias() {
                     None => (1, 0),
@@ -1557,21 +1886,25 @@ impl Coded {
                     Some(registry::LocalBias::Signed { exponent }) => (1, exponent),
                 };
                 Self {
-                    factor_group: *factor_group,
                     exponent: *exponent,
-                    bias: locals.bias().map(registry::LocalBias::kind),
                     bias_sign,
                     signed_exponent,
-                    local_bits: *bits,
                     local_scale_bits: locals.scale_bits(*bits),
                     local: Interpretation::of(interpretation),
-                    carried_bit: match locals {
-                        registry::LocalCodes::Plane { .. } => 0,
-                        registry::LocalCodes::Carried { grid, .. } => grid.carried_bit(),
-                    },
-                    ..flat(axes.coding.kind(), *factor, None, *group)
+                    ..flat(*factor)
                 }
             }
+        }
+    }
+
+    /// The weight's value of `axis` as the ABI writes it: a number, or an
+    /// enumerated value's name (`SEISMIC_<AXIS>_<NAME>`), 0 for none.
+    fn axis(&self, axis: producers::Axis) -> String {
+        match self.weight.value(axis) {
+            producers::AxisValue::Number(value) => value.to_string(),
+            producers::AxisValue::Codes(kind) => kind.map_or_else(|| "0".to_owned(), Axis::constant),
+            producers::AxisValue::Coeff(kind) => kind.constant(),
+            producers::AxisValue::Bias(kind) => kind.map_or_else(|| "0".to_owned(), Axis::constant),
         }
     }
 }
@@ -1580,10 +1913,10 @@ impl Coded {
 /// `<prefix>_<AXIS>` (`render_representation`), in the order of the axes
 /// tuple (`render_axes_tuple`).
 const CODING_AXES: [(&str, fn(&Coded) -> String); 32] = [
-    ("CODE_LOW_BITS", |c| c.low.to_string()),
-    ("CODE_HIGH_BITS", |c| c.high.to_string()),
-    ("CODES", |c| c.code.codes()),
-    ("CODES_OFFSET", |c| c.code.offset.to_string()),
+    (producers::Axis::CodeLowBits.name(), |c| c.axis(producers::Axis::CodeLowBits)),
+    (producers::Axis::CodeHighBits.name(), |c| c.axis(producers::Axis::CodeHighBits)),
+    (producers::Axis::Codes.name(), |c| c.axis(producers::Axis::Codes)),
+    (producers::Axis::CodesOffset.name(), |c| c.axis(producers::Axis::CodesOffset)),
     ("CODES_TABLE", |c| c.code.table.clone()),
     ("CODES_GRID", |c| {
         c.code.grid.map_or_else(|| "0".to_owned(), grid_id)
@@ -1595,18 +1928,18 @@ const CODING_AXES: [(&str, fn(&Coded) -> String); 32] = [
         c.code.grid_value(registry::GridCodes::lanes)
     }),
     ("CODES_EXPONENT", |c| c.code_exponent.to_string()),
-    ("COEFF", |c| c.coeff.constant()),
+    (producers::Axis::Coeff.name(), |c| c.axis(producers::Axis::Coeff)),
     ("COEFF_SCALE", |c| c.scale.constant()),
-    ("COEFF_BIAS", |c| c.bias.map_or_else(|| "0".to_owned(), Axis::constant)),
+    (producers::Axis::CoeffBias.name(), |c| c.axis(producers::Axis::CoeffBias)),
     ("COEFF_BIAS_SIGN", |c| c.bias_sign.to_string()),
-    ("COEFF_GROUP", |c| c.group.to_string()),
-    ("COEFF_FACTOR_GROUP", |c| c.factor_group.to_string()),
+    (producers::Axis::CoeffGroup.name(), |c| c.axis(producers::Axis::CoeffGroup)),
+    (producers::Axis::CoeffFactorGroup.name(), |c| c.axis(producers::Axis::CoeffFactorGroup)),
     ("COEFF_EXPONENT", |c| c.exponent.to_string()),
-    ("COEFF_LOCAL_BITS", |c| c.local_bits.to_string()),
+    (producers::Axis::CoeffLocalBits.name(), |c| c.axis(producers::Axis::CoeffLocalBits)),
     ("COEFF_LOCAL_SCALE_BITS", |c| c.local_scale_bits.to_string()),
-    ("COEFF_LOCAL", |c| c.local.codes()),
+    (producers::Axis::CoeffLocal.name(), |c| c.axis(producers::Axis::CoeffLocal)),
     ("COEFF_LOCAL_OFFSET", |c| c.local.offset.to_string()),
-    ("COEFF_CARRIED", |c| c.carried_bit.to_string()),
+    (producers::Axis::CoeffCarried.name(), |c| c.axis(producers::Axis::CoeffCarried)),
     ("CODES_LEAST", |c| c.codes.least.to_string()),
     ("CODES_GREATEST", |c| c.codes.greatest.to_string()),
     ("COEFF_LOCAL_LEAST", |c| {
@@ -1652,8 +1985,11 @@ const CODING_AXES: [(&str, fn(&Coded) -> String); 32] = [
 /// Vulkan sources (`render_representation`): `<prefix>(F)` =
 /// `F(<TUPLE_AXES>, <CODING_AXES>)`, its representation's identity
 /// (its registry key, nonzero), its form (`SEISMIC_FORM_*`), a dense form's
-/// dtype (`SEISMIC_DTYPE_*`), its storage group (`_LOGICAL_GROUP`) and a row
-/// form's decode axes, 0 where it has none. A selector `SEISMIC_AXIS_<AXIS>`
+/// dtype (`SEISMIC_DTYPE_*`), its storage group (`_LOGICAL_GROUP`), its
+/// operand recipe (`OPERAND_RECIPE`: 0 rounded, 1 NVFP4 amax/6, 2 NVFP4
+/// four-over-six MAE, 3 MXFP8),
+/// its layout (`SEISMIC_LAYOUT_*`) and a row form's decode axes, 0 where it
+/// has none. A selector `SEISMIC_AXIS_<AXIS>`
 /// takes one of them, and `SEISMIC_AXES_NONE(F)` is the tuple of no tensor
 /// (`render_axis_constants`). Through the prefix a library reaches every
 /// value by expansion alone, so it can evaluate them in `#if`, where glslang
@@ -1680,8 +2016,10 @@ fn render_axes_tuple(out: &mut String, prefix: &str, info: &registry::Representa
         })
         .collect();
     out.push_str(&format!(
-        "#define {prefix}(F) F({id}, {}, {dtype}, {prefix}_LOGICAL_GROUP, {})\n",
+        "#define {prefix}(F) F({id}, {}, {dtype}, {prefix}_LOGICAL_GROUP, {}, {}, {})\n",
         form.constant(),
+        info.operands.code(),
+        info.layout.constant(),
         axes.join(", ")
     ));
 }
@@ -1689,7 +2027,7 @@ fn render_axes_tuple(out: &mut String, prefix: &str, info: &registry::Representa
 /// The leading axes of a tensor's axes tuple (`render_axes_tuple`), before
 /// its decode axes.
 #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
-const TUPLE_AXES: [&str; 4] = ["ID", "FORM", "DTYPE", "LOGICAL_GROUP"];
+const TUPLE_AXES: [&str; 6] = ["ID", "FORM", "DTYPE", "LOGICAL_GROUP", "OPERAND_RECIPE", "LAYOUT"];
 
 /// The axis values every native source defines (storage forms, dtypes, code
 /// interpretations, coefficient structures and scale encodings), which a
@@ -1702,10 +2040,11 @@ fn render_axis_constants(out: &mut String, dialect: Dialect) {
     render_axis_values::<registry::BiasKind>(out);
     render_axis_values::<registry::ScaleEncoding>(out);
     render_axis_values::<registry::GridSigns>(out);
-    // The axes tuple's form and dtype values (`render_axes_tuple`).
+    // The axes tuple's form, layout and dtype values (`render_axes_tuple`).
     #[cfg(any(not(target_os = "macos"), test, feature = "coverage"))]
     if matches!(dialect, Dialect::Vulkan(_)) {
         render_axis_values::<registry::RepresentationForm>(out);
+        render_axis_values::<registry::Layout>(out);
         for (index, dtype) in seismic_lang::types::DType::ALL.into_iter().enumerate() {
             out.push_str(&format!(
                 "#define SEISMIC_DTYPE_{} {}\n",
@@ -1748,7 +2087,7 @@ mod tests {
 
     /// An asset of a module that declares no constant.
     fn bare(text: &str) -> NativeAsset<'_> {
-        NativeAsset { text, constants: &[] }
+        NativeAsset { text, constants: &[], functions: &[] }
     }
 
     fn render_with(
@@ -1765,14 +2104,25 @@ mod tests {
     #[test]
     fn a_source_defines_the_module_constants_it_names() {
         let constants = [("FIRST".to_owned(), 2), ("SECOND".to_owned(), 3)];
+        let functions = [ConstantFunction::new(
+            "ENTRY".to_owned(),
+            vec!["E".to_owned()],
+            ConstantBody::Add(
+                Box::new(ConstantBody::Constant(2)),
+                Box::new(ConstantBody::Mul(Box::new(ConstantBody::Constant(3)), Box::new(ConstantBody::Parameter("E".to_owned())))),
+            ),
+        )
+        .unwrap()];
         let at = |text| {
-            let asset = NativeAsset { text, constants: &constants };
+            let asset = NativeAsset { text, constants: &constants, functions: &functions };
             render_asset(CUDA, "f32", NativeSpecialization::new().with_static("K", 64), asset)
         };
         let source = at("\nint x = SEISMIC_CONST_FIRST;\n");
         assert!(source.contains("#define SEISMIC_CONST_FIRST 2\n"));
         assert!(!source.contains("SEISMIC_CONST_SECOND"));
         assert!(!at("\nint x = SEISMIC_CONST_FIRSTLY;\n").contains("#define SEISMIC_CONST_FIRST "));
+        assert!(!source.contains("SEISMIC_CONST_ENTRY"));
+        assert!(at("\nint x = SEISMIC_CONST_ENTRY(4);\n").contains("#define SEISMIC_CONST_ENTRY(E) (2 + (3 * (E)))\n"));
         assert_eq!(at("\n// asset\n"), render(CUDA, "f32"));
     }
 
@@ -1901,7 +2251,7 @@ mod tests {
             .native_implementation(entry, BackendName::Metal)
             .unwrap();
         let defaults = implementation
-            .device_independent().unwrap().default_specialization(&NativeSpecialization::new())
+            .default_specialization_without_device(&NativeSpecialization::new()).unwrap()
             .unwrap();
         let base = word_count(logical.schema());
         assert_eq!(
@@ -2215,14 +2565,165 @@ mod tests {
         assert!(source.contains("#define SEISMIC_DIM_K ((ulong)64)\n"));
         assert!(source.contains("#define SEISMIC_TUNE_TILE 8\n"));
         // x is buffer 0, the result buffer 1, scratch 2, words 3.
-        assert!(source.contains("#define SEISMIC_RESULT_0_BUFFER 1\n"));
+        // A floating result has an owner handle, and no buffer index.
+        assert!(source.contains(
+            "#define SEISMIC_RESULT_0_PARAM(name) device element::Cell<ELEMENT_OF(SEISMIC_RESULT_0)> *name [[buffer(1)]]\n"
+        ));
+        assert!(!source.contains("SEISMIC_RESULT_0_BUFFER"));
         assert!(source.contains("#define SEISMIC_BUFFER_SCRATCH_PARTIALS 2\n"));
         assert!(source.contains("#define SEISMIC_BUFFER_WORDS 3\n"));
         assert!(source.contains("#define SEISMIC_BUFFER_SCALAR_RESULTS 4\n"));
         assert!(!source.contains("seismic_words_t"));
     }
 
-    const METAL: Dialect = Dialect::Metal(MetalFeatures { tensor_ops: false });
+    /// A floating result, and a floating tensor the kernel mutates, is reached only through its
+    /// owner's handle: the render defines the handle and no buffer index. What is not floating
+    /// (an integer tensor), or only read, keeps its buffer index.
+    #[test]
+    fn floating_results_and_mutated_tensors_have_no_buffer_index() {
+        let cuda = render(CUDA, "f32");
+        assert!(cuda.contains(
+            "#define SEISMIC_RESULT_0_OUT element::abi_out<ELEMENT_OF(SEISMIC_RESULT_0)>(seismic_buffer_1)\n"
+        ));
+        assert!(!cuda.contains("SEISMIC_RESULT_0_BUFFER"));
+        // Vulkan's handle carries the tensor's own element kind.
+        let vulkan = render(Dialect::Vulkan(VULKAN_FEATURES), "f32");
+        assert!(vulkan.contains("#define SEISMIC_RESULT_0_OUT Out(SEISMIC_PTR(1), ELEMENT_F32)\n"));
+        assert!(!vulkan.contains("SEISMIC_RESULT_0_BUFFER"));
+        // The shared input is read-only: it keeps its index.
+        assert!(cuda.contains("#define SEISMIC_BUFFER_X 0\n"));
+
+        let text = "fn fill[N](staged: &host mut tensor[N] i32, grid: &mut tensor[N] f32, flags: &mut tensor[N] i32):\n    flags[0] = 1\n    grid[0] = 1.0\n\nnative fill for {backend} from \"fill.{extension}\":\n    launch fill:\n        threadgroups (1, 1, 1)\n        threads_per_threadgroup (32, 1, 1)\n";
+        for (dialect, backend, extension, handle, name) in [
+            (
+                CUDA,
+                BackendName::Cuda,
+                "cu",
+                "#define SEISMIC_OUT_GRID element::abi_out<ELEMENT_OF(SEISMIC_PARAM_1)>(seismic_buffer_0)\n",
+                "cuda",
+            ),
+            (
+                METAL,
+                BackendName::Metal,
+                "metal",
+                "#define SEISMIC_OUT_GRID_PARAM(name) device element::Cell<ELEMENT_OF(SEISMIC_PARAM_1)> *name [[buffer(0)]]\n",
+                "metal",
+            ),
+            (
+                Dialect::Vulkan(VULKAN_FEATURES),
+                BackendName::Vulkan,
+                "comp",
+                "#define SEISMIC_OUT_GRID Out(SEISMIC_PTR(0), ELEMENT_F32)\n",
+                "vulkan",
+            ),
+        ] {
+            let text = text.replace("{backend}", name).replace("{extension}", extension);
+            let module = check_source(SourceSet::new(vec![SourceFile {
+                path: "fill.seismic".into(),
+                text,
+            }]))
+            .unwrap();
+            let entry = module.entry_named("fill").unwrap();
+            let bindings = ElementBindings::default();
+            let logical = module.entry(entry, &bindings).unwrap();
+            let implementation = module.native_implementation(entry, backend).unwrap();
+            let source = render_source(
+                dialect,
+                &logical,
+                &bindings,
+                implementation,
+                &NativeSpecialization::new(),
+                bare(""),
+            );
+            assert!(source.contains(handle), "{name}: {source}");
+            assert!(!source.contains("SEISMIC_BUFFER_GRID"), "{name}");
+            assert!(!source.contains("SEISMIC_PARAM_1_BUFFER"), "{name}");
+            // The integer tensor keeps its index (after the grid's, which takes the first slot).
+            assert!(source.contains("#define SEISMIC_BUFFER_FLAGS 1\n"), "{name}");
+        }
+    }
+
+    /// A floating `&slab mut` port's buffer is its slab address table: its handle is the backend's
+    /// slab handle, and no buffer index is defined for it.
+    #[test]
+    fn a_floating_slab_port_has_a_slab_handle_and_no_buffer_index() {
+        let text = "fn stamp[N, T, KV, W](rows: &slab mut tensor[T, KV, W] f32, from: &tensor[N] i32, to: &tensor[N] i32, slab_rows: u32):\n    for item in 0..N:\n        parallel for head in 0..KV:\n            rows[to[item], head, :] = rows[from[item], head, :]\n\nnative stamp for {backend} from \"stamp.{extension}\":\n    launch stamp:\n        threadgroups (ceil_div(N * KV * W, 256), 1, 1)\n        threads_per_threadgroup (256, 1, 1)\n";
+        for (dialect, backend, extension, handle, name) in [
+            (
+                CUDA,
+                BackendName::Cuda,
+                "cu",
+                "#define SEISMIC_OUT_ROWS element::abi_slab_out<ELEMENT_OF(SEISMIC_PARAM_0)>(seismic_buffer_0)\n",
+                "cuda",
+            ),
+            (
+                METAL,
+                BackendName::Metal,
+                "metal",
+                "#define SEISMIC_OUT_ROWS_PARAM(name) device const slab::Table<ELEMENT_OF(SEISMIC_PARAM_0)> *name [[buffer(0)]]\n",
+                "metal",
+            ),
+            (
+                Dialect::Vulkan(VULKAN_FEATURES),
+                BackendName::Vulkan,
+                "comp",
+                "#define SEISMIC_OUT_ROWS SlabOut(SEISMIC_PTR(0), ELEMENT_F32)\n",
+                "vulkan",
+            ),
+        ] {
+            let text = text.replace("{backend}", name).replace("{extension}", extension);
+            let module = check_source(SourceSet::new(vec![SourceFile {
+                path: "stamp.seismic".into(),
+                text,
+            }]))
+            .unwrap();
+            let entry = module.entry_named("stamp").unwrap();
+            let bindings = ElementBindings::default();
+            let logical = module.entry(entry, &bindings).unwrap();
+            let implementation = module.native_implementation(entry, backend).unwrap();
+            let source = render_source(
+                dialect,
+                &logical,
+                &bindings,
+                implementation,
+                &NativeSpecialization::new(),
+                bare(""),
+            );
+            assert!(source.contains(handle), "{name}: {source}");
+            assert!(!source.contains("SEISMIC_BUFFER_ROWS"), "{name}");
+            assert!(!source.contains("SEISMIC_PARAM_0_BUFFER"), "{name}");
+            // Vulkan reads the table's address through the address-table
+            // block, which formation's check reads as a table the launch
+            // only reads, whose addresses point into the slabs.
+            if name == "vulkan" {
+                assert!(
+                    source.contains("#define SEISMIC_ADDRESS_0 (seismic_address_table_block_t(seismic_arguments).w[0])\n"),
+                    "{source}"
+                );
+                assert!(
+                    source.contains("#define SEISMIC_ADDRESS_1 (seismic_input_block_t(seismic_arguments).w[1])\n"),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    const METAL_DEVICE: seismic_lang::device::UniversalGpuProperties =
+        seismic_lang::device::UniversalGpuProperties {
+            units: 16,
+            subgroup_width: 32,
+            max_group_threads: 1024,
+            shared_bytes_per_group: 32 * 1024,
+            shared_bytes_per_unit: 32 * 1024,
+            max_grid_x: u32::MAX as u64,
+            max_grid_y: u32::MAX as u64,
+            max_grid_z: u32::MAX as u64,
+        };
+
+    const METAL: Dialect = Dialect::Metal(MetalFeatures {
+        tensor_ops: false,
+        device: METAL_DEVICE,
+    });
 
     /// A record parameter is host-written where the backend's plain loads
     /// would not read the host's writes (Metal), under each of its prefixes;
@@ -2260,7 +2761,13 @@ mod tests {
         assert!(plain.starts_with("#include <metal_stdlib>\nusing namespace metal;\n"));
         assert!(plain.contains("#define SEISMIC_HAS_TENSOR_OPS 0\n"));
         assert!(!plain.contains("metal_tensor"));
-        let tensor = render(Dialect::Metal(MetalFeatures { tensor_ops: true }), "f32");
+        let tensor = render(
+            Dialect::Metal(MetalFeatures {
+                tensor_ops: true,
+                device: METAL_DEVICE,
+            }),
+            "f32",
+        );
         for line in [
             "#include <metal_tensor>\n",
             "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
@@ -2274,10 +2781,22 @@ mod tests {
         subgroup_lanes: 32,
         float16: true,
         matrix: false,
+        matrix_hardware: false,
         wide_accumulators: true,
         mixed_dot: true,
         f32_atomic_add: false,
         shared_int64_atomics: false,
+        maximal_reconvergence: false,
+        device: seismic_lang::device::UniversalGpuProperties {
+            units: 16,
+            subgroup_width: 32,
+            max_group_threads: 1024,
+            shared_bytes_per_group: 32 * 1024,
+            shared_bytes_per_unit: 32 * 1024,
+            max_grid_x: 65_535,
+            max_grid_y: 65_535,
+            max_grid_z: 65_535,
+        },
     };
 
     #[test]
@@ -2298,7 +2817,11 @@ mod tests {
             "#define SEISMIC_BUFFER_SCRATCH_PARTIALS 2\n",
             "#define SEISMIC_BUFFER_SCALAR_RESULTS 3\n",
             "#define SEISMIC_SCALAR_RESULTS (seismic_argument_block_t(seismic_arguments).w[3])\n",
-            "#define seismic_words (seismic_argument_block_t(seismic_arguments + 32ul).w)\n",
+            "#define seismic_words (seismic_input_block_t(seismic_arguments + 32ul).w)\n",
+            // The read-only `x` is read through the input block, the result
+            // through the argument block.
+            "#define SEISMIC_ADDRESS_0 (seismic_input_block_t(seismic_arguments).w[0])\n",
+            "#define SEISMIC_ADDRESS_1 (seismic_argument_block_t(seismic_arguments).w[1])\n",
             "#define SEISMIC_READONLY_0 true\n",
             "#define SEISMIC_READONLY_1 false\n",
             "#define SEISMIC_READONLY_2 false\n",
@@ -2321,6 +2844,7 @@ mod tests {
         let matrix = render(
             Dialect::Vulkan(vulkan::VulkanFeatures {
                 matrix: true,
+                matrix_hardware: true,
                 ..VULKAN_FEATURES
             }),
             "f32",
@@ -2361,16 +2885,18 @@ mod tests {
     fn vulkan_prefix_compiles_for_every_representation_kind() {
         const ASSET: &str = "
 void probe() {
-    seismic_f32 result = seismic_f32(SEISMIC_PTR(SEISMIC_RESULT_0_BUFFER));
-    const uint lane = gl_LocalInvocationID.x;
+    const uint lane = SEISMIC_SUBGROUP * 32u + SEISMIC_LANE;
     seismic_shared_f32[lane] = float(SEISMIC_X_STRIDE_0 + SEISMIC_DIM_N) * float(SEISMIC_TUNE_TILE);
     barrier();
     float value = seismic_subgroup_sum_f32(seismic_shared_f32[lane]);
+    // Subgroup operations come before the correctly rounded helpers, whose
+    // loops may run a different count in each lane.
+    const int total = seismic_redux_add_s32(1);
     value = seismic_fma_rn(value, seismic_div_rn(value, 3.0), seismic_sqrt_rn(value));
     value += seismic_bf16_to_f32(seismic_f32_to_bf16(value)) + seismic_unpack_f16x2(seismic_pack_f16x2(value, 1.0)).x;
-    value += float(seismic_dp4a_s8(int(lane), 3, 1) + seismic_dp4a_u8s8(lane, -3, 0) + seismic_redux_add_s32(1));
+    value += float(seismic_dp4a_s8(int(lane), 3, 1) + seismic_dp4a_u8s8(lane, -3, 0) + total);
     if (SEISMIC_READONLY(SEISMIC_BUFFER_X) && lane == 0u)
-        result[0].v = value + seismic_tanh_approx(value);
+        seismic_shared_f32[0] = value + seismic_tanh_approx(value);
     seismic_u64(SEISMIC_SCALAR_RESULTS)[0].v = seismic_words[0];
 }
 ";
@@ -2392,6 +2918,10 @@ void probe() {
                 float16: true,
                 rounding_rte_32: true,
                 denorm_preserve_32: true,
+                subgroup_uniform_control_flow: true,
+                maximal_reconvergence: true,
+                merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
             };
             let module = seismic_vulkan::formation::compile(&source, "probe", environment)
                 .unwrap_or_else(|error| panic!("{representation}: {error:?}"));
@@ -2400,35 +2930,54 @@ void probe() {
     }
 
     /// Every registered conversion's word form, as the Vulkan prefix
-    /// renders it, compiles, seals and validates.
+    /// renders it over device memory and over the group memory, compiles,
+    /// seals and validates.
     #[test]
     fn vulkan_conversion_code_compiles_for_every_conversion() {
-        const ASSET: &str = "
+        // The probe's source: a packet's address (or byte offset in the group
+        // memory), or a planar source's two pieces, its codes and its scale.
+        let asset = |planar: bool| {
+            let (device, shared) = match planar {
+                false => ("packet", "gl_WorkGroupID.y * 256u"),
+                true => ("packet, packet + 2048ul", "gl_WorkGroupID.y * 256u, gl_WorkGroupID.y * 256u + 128u"),
+            };
+            format!(
+                "
 layout(local_size_x = 1) in;
-void probe() {
+void probe() {{
     const uint64_t packet = uint64_t(gl_WorkGroupID.x) * 4096ul;
     uint words[SEISMIC_CONVERSION_E_U_WORDS];
-    SEISMIC_CONVERSION_E_U_UNIT(packet, gl_WorkGroupID.z, words);
+    SEISMIC_CONVERSION_E_U_UNIT({device}, gl_WorkGroupID.z, words);
     uint value = words[0];
-    SEISMIC_CONVERSION_E_U_FIXED(packet, words);
+    SEISMIC_CONVERSION_E_U_FIXED({device}, words);
+    value |= words[SEISMIC_CONVERSION_E_U_WORDS - 1];
+    SEISMIC_CONVERSION_E_U_UNIT_SHARED({shared}, gl_WorkGroupID.z, words);
+    value |= words[0];
+    SEISMIC_CONVERSION_E_U_FIXED_SHARED({shared}, words);
     value |= words[SEISMIC_CONVERSION_E_U_WORDS - 1];
     seismic_u32(uint64_t(gl_WorkGroupID.y) * 4ul).v = value;
-}
-";
+}}
+"
+            )
+        };
         for conversion in registry::representation_conversions() {
-            let mut source = vulkan::header(VULKAN_FEATURES);
+            let mut source = vulkan::header(VULKAN_FEATURES) + vulkan::shared_views().as_str();
             render_conversion(
                 &mut source,
                 "SEISMIC_CONVERSION_E_U",
                 conversion,
                 Dialect::Vulkan(VULKAN_FEATURES),
             );
-            source.push_str(ASSET);
+            source.push_str(&asset(conversion.source_layout.planes.is_some()));
             source.push_str(vulkan::SUFFIX);
             let environment = seismic_vulkan::seal::Environment {
                 float16: true,
                 rounding_rte_32: true,
                 denorm_preserve_32: true,
+                subgroup_uniform_control_flow: true,
+                maximal_reconvergence: true,
+                merge_maximal_reconvergence_returns: false,
+                inline_calls: false,
             };
             seismic_vulkan::formation::compile(&source, "probe", environment).unwrap_or_else(
                 |error| {
@@ -2442,7 +2991,53 @@ void probe() {
         }
     }
 
-    const CUDA: Dialect = Dialect::Cuda(CudaFeatures::UNOPENED);
+    const CUDA: Dialect = Dialect::Cuda(CudaFeatures {
+        device: seismic_lang::device::UniversalGpuProperties {
+            units: 48,
+            subgroup_width: 32,
+            max_group_threads: 1024,
+            shared_bytes_per_group: 96 * 1024,
+            shared_bytes_per_unit: 96 * 1024,
+            max_grid_x: (1 << 31) - 1,
+            max_grid_y: 65_535,
+            max_grid_z: 65_535,
+        },
+    });
+
+    #[test]
+    fn universal_device_macros_propagate_to_all_gpu_dialects() {
+        let custom = seismic_lang::device::UniversalGpuProperties {
+            units: 82,
+            subgroup_width: 32,
+            max_group_threads: 1024,
+            shared_bytes_per_group: 101_376,
+            shared_bytes_per_unit: 102_400,
+            max_grid_x: 2_147_483_647,
+            max_grid_y: 65_535,
+            max_grid_z: 65_535,
+        };
+        for dialect in [
+            Dialect::Metal(MetalFeatures {
+                tensor_ops: false,
+                device: custom,
+            }),
+            Dialect::Cuda(CudaFeatures { device: custom }),
+            Dialect::Vulkan(vulkan::VulkanFeatures {
+                device: custom,
+                ..VULKAN_FEATURES
+            }),
+        ] {
+            let source = render(dialect, "f32");
+            for (name, value) in custom.macros() {
+                let line = format!("#define {name} {value}\n");
+                assert!(
+                    source.contains(&line),
+                    "{:?} missing {line:?}",
+                    dialect.backend()
+                );
+            }
+        }
+    }
 
     #[test]
     fn cuda_prefix_declares_kernel_parameters_and_helpers() {
@@ -2455,5 +3050,20 @@ void probe() {
         // The shared parameter `x` is read-only; the result and scratch are not.
         assert!(source.contains("#define SEISMIC_KERNEL_PARAMS const unsigned char* __restrict__ seismic_buffer_0, unsigned char* __restrict__ seismic_buffer_1, unsigned char* __restrict__ seismic_buffer_2, seismic_words_t seismic_words_value, unsigned long long* seismic_scalar_results\n"));
         assert!(source.contains("#define SEISMIC_PTR(index) SEISMIC_PTR_(index)\n"));
+    }
+
+    /// A buffer a static zero extent leaves absent reads as address 0, of
+    /// its own type; every other reads its argument.
+    #[test]
+    fn an_absent_buffer_reads_as_address_zero() {
+        let absent = NativeSpecialization::new().with_static("K", 0);
+        let cuda = render_with(CUDA, "f32", absent.clone());
+        assert!(cuda.contains("#define SEISMIC_ADDRESS_0 ((const unsigned char *)0)\n"));
+        assert!(cuda.contains("#define SEISMIC_ADDRESS_1 seismic_buffer_1\n"));
+        let vulkan = render_with(Dialect::Vulkan(VULKAN_FEATURES), "f32", absent);
+        assert!(vulkan.contains("#define SEISMIC_ADDRESS_0 0ul\n"));
+        assert!(vulkan.contains("#define SEISMIC_ADDRESS_1 (seismic_argument_block_t(seismic_arguments).w[1])\n"));
+        let present = render(Dialect::Vulkan(VULKAN_FEATURES), "f32");
+        assert!(present.contains("#define SEISMIC_ADDRESS_0 (seismic_input_block_t(seismic_arguments).w[0])\n"));
     }
 }

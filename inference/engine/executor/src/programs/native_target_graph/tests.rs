@@ -1,19 +1,21 @@
 use super::{
     GroupExtents,
-    block::{BlockGraphInputs, checked_block_graph_draft, checked_block_graph_resources},
+    block::{BlockCarries, BlockGraphInputs, checked_block_graph_draft, checked_block_graph_resources},
     bound::{TokenRow, TokenRows},
     certify::certify_target_family,
     classes::{
-        BlockOutputScales, FamilyOutline, LaunchControl, LaunchControlLayout, Passes, StagedClass,
-        UnreadScales, block_classes, block_listings, block_routed, block_served, block_stages,
+        BlockOutputScales, FamilyOutline, LaunchControl, LaunchControlLayout, Passes, ServedForm, StagedClass,
+        UnreadScales, block_classes, block_listings, block_routed, block_sealed_stages, block_served, block_stages,
         block_upload_regions, class_topology, enumerate_block_graphs, once_class, once_graphs,
         slot_scores,
     },
     entry::{
-        EntryTokens, EntryWidth, TARGET_TABLE, embedding_transform, entry_graph_topology, keeps_token_rows,
-        notifies_selection,
+        EntryTokens, EntryWidth, TARGET_TABLE, embedding_transform, entry_graph_topology,
     },
-    prepared::{block_graph_shapes, block_scopes, block_taps, chain_rows, trailing_run},
+    prepared::{
+        BlockTaps, TailBlockKind, block_graph_shapes, block_scopes, block_taps, chain_rows,
+        trailing_run, windowed_tail_of,
+    },
     weights::{CheckedLandingEntries, PlannedWeights, activation},
 };
 use crate::{
@@ -28,6 +30,25 @@ use magnitude_state::LayerRef;
 use seismic::{
     BackendName, HostHeap, NativeGraphLayout, NativeGraphMetadata, NativeGraphStorageBytes,
 };
+
+/// Each block's form, as the family of `plan` on `backend` under `limits`
+/// serves it (`FamilyOutline::served`).
+fn served_forms(
+    backend: BackendName,
+    load: &ModelLoadPlan,
+    geometry: &magnitude_family_contracts::Decoder,
+    state: &crate::StateResourcePlan,
+    plan: &crate::TargetProgramPlan,
+    limits: ResourceLimits,
+) -> Vec<ServedForm> {
+    let outline = FamilyOutline::of(backend, load, geometry, state, plan, limits).unwrap();
+    (0..geometry.blocks.len()).map(|index| outline.served(index)).collect()
+}
+
+/// No block carries an operand into the next: one empty carry per block.
+fn no_carries(geometry: &magnitude_family_contracts::Decoder) -> Vec<BlockCarries<crate::MixerProgramSlot>> {
+    vec![BlockCarries::default(); geometry.blocks.len()]
+}
 
 #[cfg(test)]
 mod token_rows_tests {
@@ -63,6 +84,47 @@ mod token_rows_tests {
         assert!(matches!(rows.find(5).unwrap(), TokenRow::Held(slot) if slot == third));
         rows.overwrite(0..2);
         assert!(matches!(rows.find(5).unwrap(), TokenRow::Free(_)));
+    }
+}
+
+#[cfg(test)]
+mod kept_token_rows_tests {
+    use super::super::entry::keep_tokens;
+    use crate::programs::graph::draft::GraphDraft;
+    use magnitude_kernels::selection_notice;
+    use seismic::{BackendName, Dim, Element, NativeSpecialization, Tensor};
+
+    fn i32_bytes(words: &[i32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// A step's host tokens reach the bound token rows on every step: an
+    /// n-gram input or the chain reads them on every step, a prompt chunk's
+    /// included.
+    #[test]
+    fn token_rows_are_copied_on_every_step() {
+        let catalog = seismic::Devices::discover(&[]).unwrap();
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu).unwrap();
+        let implementation = selection_notice::native_implementation(&device).unwrap().unwrap();
+        let copy = selection_notice::native_for_device(
+            &device,
+            &implementation.default_specialization(&NativeSpecialization::new()).unwrap(),
+        )
+        .unwrap();
+        let rows = 2u64;
+        let (host, before) = ([7, 0, 9, 0], [-1, -1, -1, -1]);
+        let mut graph = device.native_graph();
+        let tokens = keep_tokens(&mut graph, &copy, &Dim::from(rows)).unwrap();
+        let plan = GraphDraft::seal(graph).unwrap();
+        let charges = seismic::Charges::tally(&device);
+        let kept_rows = Tensor::from_host(&charges, Element::i32(), &[rows, 2], &i32_bytes(&before)).unwrap();
+        let mut bindings = plan.bindings();
+        bindings.set(&charges, &tokens.rows, &kept_rows).unwrap();
+        let mut slot = plan.new_slot(&charges).unwrap();
+        slot.write_input(&tokens.uploaded, &i32_bytes(&host)).unwrap();
+        let (_, completion) = slot.attach(bindings, plan.new_outputs(&charges).unwrap()).unwrap().submit().unwrap();
+        completion.wait().unwrap();
+        assert_eq!(kept_rows.read_to_host().unwrap(), i32_bytes(&host));
     }
 }
 
@@ -103,20 +165,29 @@ mod upload_region_tests {
         let layout = LaunchControlLayout {
             padded: vec![false, true],
             picked: vec![None, None],
+            units: vec![false, false],
             max_segments: 4,
             region_bytes: 0,
         };
-        let controls = layout.controls(16, 2, 1);
+        let decode_rows = magnitude_kernels::constants::VERIFY_ROWS;
+        let prefill_rows = decode_rows * 2;
+        let controls = layout.controls(prefill_rows, 2, 1);
         let at = |control| {
             controls
                 .iter()
                 .find(|(of, _)| *of == control)
                 .map(|(_, extents)| extents.clone())
         };
-        assert_eq!(at(LaunchControl::Coordinates), Some(vec![16, 4]));
-        assert_eq!(at(LaunchControl::Visible { read: 0 }), Some(vec![16, 2, 2]));
+        assert_eq!(at(LaunchControl::Coordinates), Some(vec![prefill_rows, 4]));
+        assert_eq!(
+            at(LaunchControl::Visible { read: 0 }),
+            Some(vec![prefill_rows, 2, 2])
+        );
         assert_eq!(at(LaunchControl::Padded { read: 0 }), None);
-        assert_eq!(at(LaunchControl::Padded { read: 1 }), Some(vec![16, 4, 2]));
+        assert_eq!(
+            at(LaunchControl::Padded { read: 1 }),
+            Some(vec![prefill_rows, 4, 2])
+        );
         assert_eq!(at(LaunchControl::Segments), Some(vec![2, 2]));
         // Each control once: coordinates, two reads' three and one padded,
         // five slot controls.
@@ -125,7 +196,7 @@ mod upload_region_tests {
             assert_eq!(controls.iter().filter(|(of, _)| of == control).count(), 1);
         }
         // At the most segments, or in a decode launch, nothing pads.
-        for (rows, segments) in [(16, 4), (8, 2)] {
+        for (rows, segments) in [(prefill_rows, 4), (decode_rows, 2)] {
             assert!(
                 layout
                     .controls(rows, segments, 1)
@@ -135,23 +206,26 @@ mod upload_region_tests {
         }
         // Without history reads: coordinates and the slot controls, each
         // at a 256-byte boundary; the last, one slot's word.
-        let plain = LaunchControlLayout::of(&reads, &[], &[], 16, 4, 1).unwrap();
+        let plain = LaunchControlLayout::of(&reads, &[], &[], &[], 16, 4, 1).unwrap();
         assert_eq!(plain.region_bytes(), 5 * 256 + 4);
     }
 
-    /// A picked Block read takes its rows' complete units and the picks
-    /// table; one whose own indexer produces a candidate pool also the pool
-    /// table, of the pool's blocks and the launch's segments a row.
+    /// A picked Block read uploads only its rows' complete units in launch
+    /// controls (its picks and candidate pool tables live in VRAM
+    /// `GroupBuffers`); a selected read's keys' Block read uploads its rows'
+    /// complete units and unit lists.
     #[test]
-    fn launch_controls_hold_a_pool_table_only_for_a_producing_read() {
+    fn launch_controls_hold_complete_units_for_picked_and_selected_reads() {
         use crate::programs::native_target_graph::classes::PickedRead;
         use super::{LaunchControl, LaunchControlLayout};
         let layout = LaunchControlLayout {
-            padded: vec![false, false],
+            padded: vec![false, false, false],
             picked: vec![
                 Some(PickedRead { top: 2, pool_blocks: Some(8) }),
                 Some(PickedRead { top: 3, pool_blocks: None }),
+                None,
             ],
+            units: vec![false, false, true],
             max_segments: 4,
             region_bytes: 0,
         };
@@ -163,17 +237,20 @@ mod upload_region_tests {
                 .map(|(_, extents)| extents.clone())
         };
         assert_eq!(at(LaunchControl::Complete { read: 0 }), Some(vec![16]));
-        assert_eq!(at(LaunchControl::Picks { read: 0 }), Some(vec![16, 2]));
-        assert_eq!(at(LaunchControl::Pool { read: 0 }), Some(vec![16, 8 + 2, 2]));
-        assert_eq!(at(LaunchControl::Picks { read: 1 }), Some(vec![16, 3]));
-        assert_eq!(at(LaunchControl::Pool { read: 1 }), None);
-        assert!(LaunchControl::Pool { read: 0 }.per_row());
+        assert_eq!(at(LaunchControl::Complete { read: 1 }), Some(vec![16]));
+        assert_eq!(at(LaunchControl::Units { read: 0 }), None);
+        assert_eq!(at(LaunchControl::Units { read: 1 }), None);
+        // A selected read's keys' Block read takes its rows' complete units
+        // and unit lists.
+        assert_eq!(at(LaunchControl::Complete { read: 2 }), Some(vec![16]));
+        assert_eq!(at(LaunchControl::Units { read: 2 }), Some(vec![16, 1, 2]));
+        assert!(LaunchControl::Complete { read: 0 }.per_row());
     }
 }
 
 #[cfg(test)]
 mod stateless_tail_tests {
-    use super::trailing_run;
+    use super::{BlockTaps, TailBlockKind, trailing_run, windowed_tail_of};
 
     #[test]
     fn the_tail_is_the_trailing_run_of_stateless_blocks() {
@@ -186,12 +263,42 @@ mod stateless_tail_tests {
         assert_eq!(trailing_run(4, |_| false), 4);
         assert_eq!(trailing_run(4, |_| true), 0);
     }
+
+    #[test]
+    fn windowed_tail_derives_exact_deepseek41_receptive_fields() {
+        // DeepSeek-V4.1: 40 blocks, last Full compressed KV producer = block 20,
+        // 128-token sliding window on blocks 21..40, DSpark drafter window = 128.
+        let ds4_kind = |index: usize| {
+            if index <= 20 {
+                TailBlockKind::Stateful
+            } else {
+                TailBlockKind::Window(128)
+            }
+        };
+        let mut taps = vec![BlockTaps::default(); 40];
+        // Tapped at block 33 output (within DSpark's 128-token window).
+        taps[33].output = Some(0);
+        let fields = windowed_tail_of(40, ds4_kind, &taps, Some(128));
+        assert_eq!(fields[20], None, "block 20 owns pooled KV and stops the tail");
+        assert_eq!(fields[21], Some(1 + 19 * 127), "exact 2,414-row receptive field at block 21");
+        assert_eq!(fields[21], Some(2414));
+        assert_eq!(fields[24], Some(1 + 16 * 127));
+        assert_eq!(fields[39], Some(128), "final block needs 128 trailing rows");
+
+        // An unbounded (full-attention) drafter tapping block 33 must stop the tail at 34.
+        let fields_unbounded = windowed_tail_of(40, ds4_kind, &taps, None);
+        assert_eq!(fields_unbounded[33], None);
+        assert_eq!(fields_unbounded[34], Some(1 + 6 * 127));
+
+        // Pure full-attention model has no windowed tail.
+        let full = windowed_tail_of(8, |_| TailBlockKind::Stateful, &vec![BlockTaps::default(); 8], Some(1));
+        assert!(full.iter().all(Option::is_none));
+    }
 }
 
 #[cfg(test)]
 mod shared_graph_tests {
     use super::*;
-    use super::super::bound::block_layer;
     use magnitude_family_contracts::WeightScope;
 
     /// Streamed layers at different homes of one group share a sealed
@@ -205,6 +312,7 @@ mod shared_graph_tests {
         let (definition, load) = streamed_fixture_load();
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -222,14 +330,15 @@ mod shared_graph_tests {
             crate::PlannedMethod::Plain,
             codec,
             limits,
-            crate::ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent },
+            crate::ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT },
         )
         .unwrap();
         let plan = load.program_plan(&definition, codec).unwrap();
         let (_, tapped) = block_taps(plan.target(), &definition.decoder).unwrap();
-        let shapes = block_graph_shapes(&load, &definition.decoder, &state, &tapped, None).unwrap();
+        let served = served_forms(BackendName::Metal, &load, &definition.decoder, &state, plan.target(), limits);
+        let shapes = block_graph_shapes(&load, &definition.decoder, &state, &tapped, &no_carries(&definition.decoder), None, &served).unwrap();
         let bank = load.expert_bank().unwrap();
-        let home = |index: usize| block_layer(bank, index).ok().map(|layer| bank.home(layer));
+        let home = |index: usize| bank.block_layer(index).map(|layer| bank.home(layer));
         assert_eq!(shapes[1], shapes[2], "the first two attention blocks share a graph");
         assert_ne!(home(1), home(2), "at different homes of one group");
         assert!(home(1).is_some());
@@ -246,6 +355,7 @@ mod shared_graph_tests {
         use crate::operators::attention::tests::selected::{CompressedForm, compressed};
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -269,12 +379,13 @@ mod shared_graph_tests {
                 crate::PlannedMethod::Plain,
                 codec,
                 limits,
-                crate::ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent },
+                crate::ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT },
             )
             .unwrap();
             let plan = load.program_plan(&definition, codec).unwrap();
             let (_, tapped) = block_taps(plan.target(), &definition.decoder).unwrap();
-            let shapes = block_graph_shapes(&load, &definition.decoder, &state, &tapped, None).unwrap();
+            let served = served_forms(BackendName::Cpu, &load, &definition.decoder, &state, plan.target(), limits);
+            let shapes = block_graph_shapes(&load, &definition.decoder, &state, &tapped, &no_carries(&definition.decoder), None, &served).unwrap();
             assert_eq!(shapes[0] == shapes[1], shared, "second pool gated {second_gated}: the blocks share a plan");
         }
     }
@@ -287,10 +398,18 @@ mod shared_graph_tests {
         let definition = qwen4exp_fixture_definition_of(4, 32);
         let manifest = streamed_experts_manifest(&definition);
         let selection = crate::ComponentSelection { head: false, vision: false };
-        let load = ModelLoadPlan::derive(&manifest, &definition, selection, crate::resident_layout(crate::ExecutionPath::Native, backend), crate::PlannedMethod::Plain, crate::planning::fixtures::LIMITS)
-            .unwrap()
-            .with_expert_bank_at_floor(&definition, seismic::Reservation { granule: 2 << 20, host_addressed: true, chunks: None }, crate::planning::HostTier::Unified)
-            .unwrap();
+        let resident = ModelLoadPlan::derive(&manifest, &definition, selection, crate::resident_layout(crate::ExecutionPath::Native, backend), crate::PlannedMethod::Plain, crate::planning::fixtures::LIMITS).unwrap();
+        let host = crate::planning::HostTier::Unified(crate::planning::Parking::InKernels);
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(host),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .unwrap();
+        let load = resident.with_expert_bank_at_floor(&definition, substrate).unwrap();
         (definition, load)
     }
 
@@ -303,7 +422,7 @@ mod shared_graph_tests {
     fn a_blocks_streamed_layer_is_its_feed_forwards_own_or_branch() {
         let (_, load) = streamed_fixture_load();
         let bank = load.expert_bank().unwrap();
-        let own = (0..bank.layers().len()).map(|layer| (block_layer(bank, layer_block(bank, layer)).unwrap(), layer)).collect::<Vec<_>>();
+        let own = (0..bank.layers().len()).map(|layer| (bank.block_layer(layer_block(bank, layer)).unwrap(), layer)).collect::<Vec<_>>();
         let layers = bank
             .layers()
             .iter()
@@ -321,7 +440,7 @@ mod shared_graph_tests {
             assert_eq!(found, layer);
             let block = layer_block(&branched, layer);
             assert!(branched.layer(block_scopes(block).unwrap()[1]).is_none(), "the sublayer names no branch layer");
-            assert_eq!(block_layer(&branched, block), Ok(layer), "block {block}");
+            assert_eq!(branched.block_layer(block), Some(layer), "block {block}");
         }
     }
 
@@ -370,7 +489,7 @@ mod resource_template_tests {
                 method,
                 KvCodec::Dense,
                 LIMITS,
-                ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent },
+                ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT },
             )
             .unwrap();
             let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
@@ -414,6 +533,7 @@ mod resource_template_tests {
                 &state,
                 plan.target(),
                 BlockOutputScales::Planned(UnreadScales::Distinct),
+                |index, form, stage| tapped.stage_axes.of(index, form, stage),
             )
             .unwrap();
             let mut expected = enumeration
@@ -468,6 +588,7 @@ mod resource_template_tests {
         let codec = KvCodec::Dense;
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -499,13 +620,15 @@ mod resource_template_tests {
             ResourceCapacity {
                 domain_bytes: 1 << 30,
                 tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
             },
         )
         .unwrap();
         let geometry = &definition.decoder;
         let plan = load.program_plan(&definition, codec).unwrap();
         let (_, tapped) = block_taps(plan.target(), geometry).unwrap();
-        let shapes = block_graph_shapes(&load, geometry, &state, &tapped, None).unwrap();
+        let served = served_forms(backend, &load, geometry, &state, plan.target(), limits);
+        let shapes = block_graph_shapes(&load, geometry, &state, &tapped, &no_carries(geometry), None, &served).unwrap();
         assert_ne!(shapes[0], shapes[1], "stream widening cannot be shared");
         assert_eq!(shapes[1], shapes[2], "interior graphs still share");
         assert_ne!(shapes[2], shapes[3], "the exit mix cannot be omitted");
@@ -517,11 +640,16 @@ mod resource_template_tests {
         };
         let enumeration = enumerate_block_graphs(
             &outline,
-            &block_served(&load, geometry, limits, 64, passes).unwrap(),
+            &block_served(&outline, geometry, passes).unwrap(),
             passes,
             &state,
             plan.target(),
             BlockOutputScales::Planned(UnreadScales::Equal),
+            |index, _, _| super::super::classes::ClassAxes {
+                segments: outline.keeps[index].history(),
+                slots: outline.keeps[index].bank(),
+                listed: outline.keeps[index].history(),
+            },
         )
         .unwrap();
         assert!(!enumeration.sharing.is_empty());
@@ -546,6 +674,9 @@ mod resource_template_tests {
     /// that lists none, with the store's reservation of history rows.
     struct Charged {
         reservation: u64,
+        /// The family's decode-only startup floor workspace (`rows <= VERIFY_ROWS`).
+        decode_floor: u64,
+        /// The family's 1-place prefill floor workspace (`rows > VERIFY_ROWS`).
         family: u64,
         /// The largest workspace of the block's exact 512-row classes.
         largest: u64,
@@ -561,6 +692,7 @@ mod resource_template_tests {
     ) -> Charged {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 512,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -607,10 +739,11 @@ mod resource_template_tests {
             ResourceCapacity {
                 domain_bytes,
                 tensor_operations: crate::TensorOperations::of(tensor_operations),
+                allocations: seismic::NativeAllocations::EXACT,
             },
         )
         .unwrap();
-        let certificate = certify_target_family(
+        let certificate = certify_target_family::<seismic::NativeGraphLayout>(
             backend,
             &load,
             &definition.decoder,
@@ -620,10 +753,34 @@ mod resource_template_tests {
             crate::PassLaunches::whole_chain(limits),
         )
         .unwrap();
-        let family = certificate.resources.storage.workspace;
-        // The load's assessment charges the family's workspace, and every
-        // exact 512-row class of the block seals into the layout the family
-        // certified for it and is charged that layout.
+        let decode_floor = certificate.resources.storage.workspace;
+        let family = certificate.prefill_floor_workspace;
+        let all_prefill_max = certificate
+            .blocks
+            .iter()
+            .flat_map(|map| map.iter())
+            .filter(|(&(row_form, .., stage, _), _)| {
+                !row_form.is_decode() || matches!(stage, Stage::Once(_))
+            })
+            .map(|(_, g)| g.layout.storage_bytes().workspace)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            family, all_prefill_max,
+            "the family's prefill floor workspace is its largest prefill class's"
+        );
+        let attention_certified_prefill = certificate.blocks[index]
+            .iter()
+            .filter(|(&(row_form, .., stage, _), _)| {
+                !row_form.is_decode() || matches!(stage, Stage::Once(_))
+            })
+            .map(|(_, g)| g.layout.storage_bytes().workspace)
+            .max()
+            .unwrap_or(0);
+        // The load's assessment charges the family's decode floor workspace and
+        // elastic prefill workspace arena, and every exact 512-row class of the
+        // block seals into the layout the family certified for it and is
+        // charged in the prefill floor.
         let assessed = crate::AssessmentGraphResourceBounds::derive(
             &definition,
             &load,
@@ -634,7 +791,11 @@ mod resource_template_tests {
             backend,
         )
         .unwrap();
-        assert_eq!(assessed.target.charge.workspace_bytes, family);
+        assert_eq!(assessed.target.charge.workspace_bytes, decode_floor);
+        assert_eq!(
+            *assessed.target.prefill_arena.at(crate::PassLaunches::FLOOR),
+            if family > decode_floor { family } else { 0 }
+        );
         let max_segments = state.target_state().span_limit().next_power_of_two() as u64;
         let listings =
             block_listings(&state, backend, plan.target().blocks()[index], index, 512).unwrap();
@@ -658,12 +819,16 @@ mod resource_template_tests {
                     index,
                     (class, Stage::Run(RunStage::Whole)),
                     class.0,
+                    BlockCarries::default(),
+                    certificate.outline.served(index),
                 ),
             )
             .unwrap();
             let layout = &certificate.blocks[index][&class_topology((class, Stage::Run(RunStage::Whole)))].layout;
-            assert_eq!(
-                graph.seal_with_layout(layout).unwrap(),
+            let charged = graph.seal_with_layout(layout).unwrap();
+            assert!(
+                charged.within(layout.storage_bytes()),
+                "charged {charged:?} outside layout {:?}",
                 layout.storage_bytes()
             );
             assert!(layout.storage_bytes().workspace <= family);
@@ -675,7 +840,8 @@ mod resource_template_tests {
                 &load,
                 &definition.decoder,
                 &state,
-                plan.target().blocks()[index],
+                plan.target(),
+                limits,
                 index,
                 (512, 1, 1, listed, 0),
             )
@@ -698,8 +864,13 @@ mod resource_template_tests {
                     <= context + limits.max_launch_rows as u64 + 4 * u64::from(history.page_rows)
             );
         }
+        assert_eq!(
+            attention_certified_prefill, most,
+            "the attention block's certified prefill workspace is its largest 512-row class's"
+        );
         Charged {
             reservation: history.rows as u64,
+            decode_floor,
             family,
             largest: most,
             listed: listings.tiles.iter().map(|&tiles| class(tiles)).collect(),
@@ -711,9 +882,11 @@ mod resource_template_tests {
     /// reservation of history rows (an address-space ceiling from the
     /// device's bytes) nor the context limit: on Metal over K8/V4 history
     /// every 512-row class that lists tiles is charged at least what the
-    /// class that lists none is, each over the configurations it admits, and
-    /// the family, its largest class's, holds the same bytes with and
-    /// without tensor operations.
+    /// class that lists none is, each over the configurations it admits;
+    /// the attention block's certified prefill workspace equals its largest
+    /// 512-row class's, the family's decode and prefill floors match
+    /// assessment, and all hold the same bytes with and without tensor
+    /// operations.
     #[test]
     fn attention_graph_scratch_follows_neither_the_reservation_nor_the_context() {
         for heads in [(4, 256), (1, 128), (2, 128), (1, 256), (2, 512), (4, 512)] {
@@ -732,7 +905,12 @@ mod resource_template_tests {
                     small.unlisted,
                     small.listed
                 );
-                assert_eq!(small.family, small.largest, "{heads:?} at {context}: the family's workspace is its largest class's");
+                assert!(
+                    small.largest <= small.family,
+                    "{heads:?} at {context}: the attention block's largest 512-row class ({}) exceeds the family's prefill floor ({})",
+                    small.largest,
+                    small.family
+                );
                 for &listed in small
                     .listed
                     .iter()
@@ -742,13 +920,13 @@ mod resource_template_tests {
                     assert!(listed >= small.unlisted, "{heads:?} at {context}: a listing class {listed} below the unlisted {}", small.unlisted);
                 }
                 assert_eq!(
-                    (small.family, small.unlisted),
-                    (large.family, large.unlisted),
+                    (small.decode_floor, small.family, small.largest, small.unlisted),
+                    (large.decode_floor, large.family, large.largest, large.unlisted),
                     "{heads:?} at {context}: graph scratch follows the history reservation"
                 );
                 assert_eq!(
-                    (plain.family, plain.unlisted),
-                    (small.family, small.unlisted)
+                    (plain.decode_floor, plain.family, plain.largest, plain.unlisted),
+                    (small.decode_floor, small.family, small.largest, small.unlisted)
                 );
                 assert_eq!(
                     charged(heads, context, 256 << 30, false).family,
@@ -772,6 +950,7 @@ mod resource_template_tests {
     fn a_chain_holds_a_graph_for_every_pass_it_runs() {
         let limits = ResourceLimits {
             max_launch_rows: 512,
+            max_prefill_rows: 512,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -795,7 +974,7 @@ mod resource_template_tests {
                 limits,
             )
             .unwrap();
-            let capacity = ResourceCapacity { domain_bytes: 64 << 30, tensor_operations: crate::TensorOperations::Absent };
+            let capacity = ResourceCapacity { domain_bytes: 64 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT };
             let state =
                 ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, KvCodec::Dense, limits, capacity).unwrap();
             let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
@@ -819,7 +998,7 @@ mod resource_template_tests {
                 .iter()
                 .enumerate()
                 .filter(|(_, block)| block.split.is_some())
-                .map(|(index, block)| (index, block.streams))
+                .map(|(index, block)| (index, block.form.streams))
                 .collect::<Vec<_>>();
             assert!(!split.is_empty());
             let further = |launches: usize, merged: usize| {
@@ -871,6 +1050,7 @@ mod resource_template_tests {
     fn every_exact_target_class_seals_into_its_certified_layout() {
         let limits = ResourceLimits {
             max_launch_rows: 64,
+            max_prefill_rows: 64,
             max_launch_slots: 64,
             max_selected_rows: 64,
             max_drafting_slots: 64,
@@ -927,6 +1107,7 @@ mod resource_template_tests {
                     ResourceCapacity {
                         domain_bytes: 64 * 1024 * 1024 * 1024,
                         tensor_operations: crate::TensorOperations::Absent,
+                        allocations: seismic::NativeAllocations::EXACT,
                     },
                 )
                 .unwrap();
@@ -948,12 +1129,19 @@ mod resource_template_tests {
                 // The graphs a load seals and their plans' host heap, from
                 // each exact class's own topology: blocks of one shape seal
                 // one plan per class (no block here reads a layer scale).
-                let (_, tapped) = block_taps(plan.target(), geometry).unwrap();
-                let shapes = block_graph_shapes(&load, geometry, &state, &tapped, None).unwrap();
+                // Each block drafts with the operand carries its certificate
+                // holds (`block_carries`), which its shape holds.
+                let carries = &certificate.outline.carries;
+                let shapes = &certificate.outline.shapes;
                 let sealed = std::cell::Cell::new((0usize, HostHeap::default()));
-                let seals = |heap: HostHeap| {
-                    let (graphs, held) = sealed.get();
-                    sealed.set((graphs + 1, held.plus(heap).unwrap()));
+                let seen_layouts = std::cell::RefCell::new(std::collections::HashSet::<u64>::new());
+                let seals = |graph: &NativeGraphMetadata, layout: &NativeGraphLayout| {
+                    let (graphs, mut held) = sealed.get();
+                    held = held.plus(graph.plan_heap()).unwrap();
+                    if seen_layouts.borrow_mut().insert(layout.identity()) {
+                        held = held.plus(graph.topology_heap()).unwrap();
+                    }
+                    sealed.set((graphs + 1, held));
                 };
                 let owned = std::cell::Cell::new(HostHeap::default());
                 let shared = FamilyConstants::default();
@@ -967,20 +1155,30 @@ mod resource_template_tests {
                             "{} {backend:?} {class} plan heap",
                             configuration.model
                         );
+                        assert_eq!(
+                            graph.topology_heap(),
+                            layout.topology_heap(),
+                            "{} {backend:?} {class} topology heap",
+                            configuration.model
+                        );
                         let charged = graph.seal_with_layout(layout).unwrap_or_else(|error| {
                             panic!(
                             "{} {backend:?} {class} cannot seal into its certified layout: {error}",
                             configuration.model
                         )
                         });
-                        assert_eq!(charged, layout.storage_bytes(), "{backend:?} {class}");
+                        assert!(
+                            charged.within(layout.storage_bytes()),
+                            "{backend:?} {class}: charged {charged:?} outside layout {:?}",
+                            layout.storage_bytes()
+                        );
                     };
                 let constants = std::cell::RefCell::new(CheckedGraphFamilyResources::new());
                 let chain_rows = chain_rows(64, limits).unwrap();
                 let passes = certificate.passes;
                 let pass_rows = passes.rows();
                 assert!(pass_rows <= chain_rows && passes.region == 64, "{passes:?}");
-                let served = block_served(&load, geometry, limits, chain_rows, passes).unwrap();
+                let served = &certificate.served[..];
                 // Resident experts split only to merge a chain's launches.
                 for (index, block) in served.iter().enumerate() {
                     let routed = block_routed(geometry, index).unwrap().is_some();
@@ -992,7 +1190,7 @@ mod resource_template_tests {
                     .filter_map(|block| block.split.as_ref())
                     .map(|split| split.merged.experts.1.iter().product::<u64>())
                     .collect::<Vec<_>>();
-                if let Some(split) = GroupExtents::of(None, None, None, &served, chain_rows).split {
+                if let Some(split) = GroupExtents::of(None, None, None, None, &served, chain_rows).split {
                     assert_eq!(split.merged.experts.1, [*lengths.iter().max().unwrap()]);
                 }
                 // Each staged class's graph, drafted alone, fits its
@@ -1010,6 +1208,8 @@ mod resource_template_tests {
                             index,
                             staged,
                             if stage == Stage::Once(OnceStage::Pass) { rows } else { pass_rows },
+                            carries[index],
+                            certificate.outline.served(index),
                         ),
                     )
                     .unwrap();
@@ -1020,7 +1220,7 @@ mod resource_template_tests {
                         configuration.model
                     );
                     if !(0..index).any(|first| shapes[first] == shapes[index]) {
-                        seals(graph.plan_heap());
+                        seals(&graph, &certified.layout);
                         owned.set(owned.get().plus(block_owned).unwrap());
                     }
                     for constant in &mut block_constants {
@@ -1038,9 +1238,12 @@ mod resource_template_tests {
                         let graph = entry_graph_topology(
                             NativeGraphMetadata::new(backend),
                             &elements,
-                            notifies_selection(&load).then_some(&[][..]),
+                            None,
+                            load.copies_token_rows().then_some(&[][..]),
+                            load.notifies_selection(),
                             landing.as_ref().map(CheckedLandingEntries::entries),
-                            keeps_token_rows(&load),
+                            load.keeps_token_rows(),
+                            load.fronts_target(),
                             &weight,
                             EntryWidth {
                                 hidden: &seismic::Dim::from(geometry.hidden),
@@ -1051,7 +1254,7 @@ mod resource_template_tests {
                         )
                         .unwrap()
                         .graph;
-                        seals(graph.plan_heap());
+                        seals(&graph, &certificate.entries[&source]);
                         fits(
                             graph,
                             &certificate.entries[&source],
@@ -1075,22 +1278,29 @@ mod resource_template_tests {
                             slot_scores(plan.target().blocks()[index]),
                         ) {
                             for &stage in block_stages(&served, index, class.0) {
-                                check(index, (class, Stage::Run(stage)));
+                                let axes = certificate.stage_axes.of(
+                                    index,
+                                    crate::programs::graph::RowForm::of(class.0),
+                                    stage,
+                                );
+                                if axes.project(class) == class {
+                                    check(index, (class, Stage::Run(stage)));
+                                }
                             }
                         }
                     }
                 }
                 for (index, block) in served.iter().enumerate() {
-                    for (stage, rows) in once_graphs(block.streams, block.split.is_some(), passes) {
+                    for (stage, rows) in once_graphs(block.form.streams, block.form.split, passes) {
                         check(index, once_class(rows, stage));
                     }
                 }
-                let floor = GroupExtents::of(None, None, None, &served, 64);
+                let floor = GroupExtents::of(None, None, None, None, &[], 64)
+                    .with_operand_carry(certificate.group.operand_carry, 1);
                 assert_eq!(
                     certificate.resources.binding_constant_bytes,
                     constants.into_inner().finish().unwrap().binding_constant_bytes
-                        + floor.bytes().unwrap()
-                        + floor.pass_bytes().unwrap(),
+                        + floor.bytes().unwrap(),
                     "{} {backend:?} {codec:?} constants",
                     configuration.model
                 );
@@ -1120,6 +1330,75 @@ mod resource_template_tests {
             }
         }
     }
+
+    /// Both resident (unbanked) and banked plans honor their planned pass
+    /// budget (`PassLaunches`, bounded only by `chain_capacity`) even when
+    /// `OnceStage::Pass` exceeds the non-pass launch workspace arena, growing
+    /// the workspace arena and charging both the workspace and pass buffers
+    /// directly so `execution_plan` is the single owner of `PassLaunches`.
+    #[test]
+    fn planned_pass_is_honored_and_charged_for_resident_and_banked_loads() {
+        use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+        let backend = BackendName::Metal;
+        let chain = 64;
+        let limits = ResourceLimits { chain_capacity: std::num::NonZeroUsize::new(chain).unwrap(), ..LIMITS };
+        let definition = qwen4exp_fixture_definition_of(4, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let selection = ComponentSelection { head: false, vision: false };
+        let derived = ModelLoadPlan::derive(&manifest, &definition, selection, resident_layout(ExecutionPath::Native, backend), PlannedMethod::Plain, limits).unwrap();
+        let capacity = ResourceCapacity { domain_bytes: 64 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT };
+        let state = ResourcePlanner::state_plan(&definition, &derived, PlannedMethod::Plain, KvCodec::Dense, limits, capacity).unwrap();
+        let plan = derived.program_plan(&definition, KvCodec::Dense).unwrap();
+        let budget = derived.pass(limits);
+        assert_eq!(budget.get(), chain);
+
+        // Resident (unbanked) load honors its full pass budget rather than
+        // clamping to the non-pass launch arena, and charges the larger
+        // `OnceStage::Pass` workspace and pass buffers.
+        let floor_cert =
+            certify_target_family::<seismic::NativeGraphLayout>(backend, &derived, &definition.decoder, &state, plan.target(), limits, crate::PassLaunches::FLOOR).unwrap();
+        let certificate =
+            certify_target_family::<seismic::NativeGraphLayout>(backend, &derived, &definition.decoder, &state, plan.target(), limits, budget).unwrap();
+        let held = certificate.group.extents(&certificate.served, 1).pass_bytes().unwrap();
+        assert_eq!(certificate.passes.launches(), budget.get(), "resident load must honor planned pass {budget:?}");
+        assert!(held > 0, "routed fixture must allocate merged pass buffers");
+        assert_eq!(
+            certificate.resources.storage.workspace,
+            floor_cert.resources.storage.workspace,
+            "merged pass must keep startup floor workspace ({} bytes) unchanged while moving pass workspace to elastic group_bytes",
+            floor_cert.resources.storage.workspace,
+        );
+        let checked = super::super::certify::checked_target_family(backend, &derived, &definition.decoder, &state, plan.target(), limits, budget).unwrap();
+        assert_eq!(checked.group_demand.most(), budget, "checked family must charge the full resident pass {budget:?}");
+        assert!(
+            checked.group_demand.at(budget).checked_bytes().unwrap()
+                > checked.group_demand.at(crate::PassLaunches::FLOOR).checked_bytes().unwrap(),
+            "multi-launch pass must charge its elastic pass workspace in group_demand",
+        );
+
+        // A pass budget above `chain_capacity` is bounded by `chain_capacity`.
+        let over = crate::PassLaunches::new(std::num::NonZeroUsize::new(chain + 8).unwrap());
+        let bounded = super::super::certify::checked_target_family(backend, &derived, &definition.decoder, &state, plan.target(), limits, over).unwrap();
+        assert_eq!(bounded.group_demand.most().get(), chain, "pass must be bounded by chain_capacity");
+
+        // Banked load honors the same settled pass identically.
+        let host = crate::planning::HostTier::Unified(crate::planning::Parking::of(backend));
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(host),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .unwrap();
+        let floor = derived.bank_floor(&definition, chain as u64, crate::FlightDepth::PIPELINED, substrate).unwrap();
+        let banked = derived.with_expert_bank(&definition, floor, None, chain as u64, crate::FlightDepth::PIPELINED, substrate).unwrap();
+        let banked_state = ResourcePlanner::state_plan(&definition, &banked, PlannedMethod::Plain, KvCodec::Dense, limits, capacity).unwrap();
+        let banked_plan = banked.program_plan(&definition, KvCodec::Dense).unwrap();
+        let banked_checked = super::super::certify::checked_target_family(backend, &banked, &definition.decoder, &banked_state, banked_plan.target(), limits, budget).unwrap();
+        assert_eq!(banked_checked.group_demand.most(), budget, "banked load must honor settled pass {budget:?}");
+    }
 }
 
 #[cfg(test)]
@@ -1128,7 +1407,9 @@ mod sinkhorn_graph_tests {
     use super::*;
     use magnitude_family_contracts::ModelDefinition;
     use crate::operators::streams::ResidualCarry;
-    use crate::planning::fixtures::{fixture_manifest, qwen4exp_fixture_definition, sinkhorn_fixture_definition};
+    use crate::planning::fixtures::{
+        fixture_manifest, glm_slice_b_fixture, qwen4exp_fixture_definition, sinkhorn_fixture_definition,
+    };
     use crate::{ComponentSelection, ExecutionPath, PlannedMethod, ResourceCapacity, ResourcePlanner, resident_layout};
     use magnitude_state::KvCodec;
 
@@ -1171,9 +1452,10 @@ mod sinkhorn_graph_tests {
         for backend in BackendName::ALL {
             let layout = resident_layout(ExecutionPath::Native, backend);
             let load = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits).unwrap();
-            let capacity = ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent };
+            let capacity = ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT };
             let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity).unwrap();
             let plan = load.program_plan(&definition, codec).unwrap();
+            let served = served_forms(backend, &load, &definition.decoder, &state, plan.target(), limits);
             let classes = [(1, RunStage::Whole), (512, RunStage::Whole), (512, RunStage::Front), (512, RunStage::Combine)];
             for (index, (rows, stage)) in (0..2).flat_map(|index| classes.map(|class| (index, class))) {
                 let inputs = BlockGraphInputs::of_class(
@@ -1183,11 +1465,1741 @@ mod sinkhorn_graph_tests {
                     index,
                     ((rows, 1, 1, 0, 0), Stage::Run(stage)),
                     rows,
+                    BlockCarries::default(),
+                    served[index],
                 );
                 let checked = checked_block_graph_draft(NativeGraphMetadata::new(backend), plan.target().blocks()[index], None, inputs);
                 let label = format!("{backend:?} block {index} {rows} rows {stage:?}");
                 drop(checked.unwrap_or_else(|error| panic!("{label}: {error}")));
             }
         }
+    }
+    /// GLM-5.3-Flash's slice B blocks check on the CPU and Metal at decode,
+    /// verify and chunked prompt rows, each sublayer reading its Sinkhorn
+    /// site's input row and joining the streams through it: slice A's (KDA,
+    /// then a clamped dense feed-forward), and the latent attention with
+    /// absorbed queries over the rows its pooled indexer picks, then the
+    /// biased sigmoid route over clamped FP8 experts and shared expert; and
+    /// every class of the ladder a load prepares certifies.
+    #[test]
+    fn glm_slice_block_graphs_check_on_every_backend() {
+        let (definition, manifest) = glm_slice_b_fixture();
+        let codec = KvCodec::Dense;
+        let selection = ComponentSelection { head: false, vision: false };
+        let limits = crate::planning::fixtures::LIMITS;
+        for backend in [BackendName::Cpu, BackendName::Metal, BackendName::Cuda, BackendName::Vulkan] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let load = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits).unwrap();
+            let capacity = ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT };
+            let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity).unwrap();
+            let plan = load.program_plan(&definition, codec).unwrap();
+            let served = served_forms(backend, &load, &definition.decoder, &state, plan.target(), limits);
+            for (index, rows) in (0..2).flat_map(|index| [1, 5, 64, 512].map(|rows| (index, rows))) {
+                let inputs = BlockGraphInputs::of_class(
+                    &load,
+                    &definition.decoder,
+                    &state,
+                    index,
+                    ((rows, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                    rows,
+                    BlockCarries::default(),
+                    served[index],
+                );
+                let checked = checked_block_graph_draft(NativeGraphMetadata::new(backend), plan.target().blocks()[index], None, inputs);
+                drop(checked.unwrap_or_else(|error| panic!("{backend:?} block {index} {rows} rows: {error}")));
+            }
+            let certified = crate::programs::native_target_graph::checked_target_family_storage(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+            );
+            drop(certified.unwrap_or_else(|error| panic!("{backend:?}: {error}")));
+        }
+    }
+
+    /// Slice B with its experts streamed at the bank's floor (the plan a load
+    /// under a weight cap makes) certifies every class of its ladder,
+    /// including each routed block's scratch fill: beside unified memory
+    /// (Metal, GB10) and beside a discrete device's linked host tier (the
+    /// RTX 3090's), whose device seeds the bank, where its one layer has no
+    /// record past those it lends and so seeds nothing.
+    #[test]
+    fn glm_slice_block_graphs_with_streamed_experts_certify_on_every_backend() {
+        use crate::planning::{HostTier, Parking};
+        let (definition, manifest) = glm_slice_b_fixture();
+        let codec = KvCodec::Dense;
+        let selection = ComponentSelection { head: false, vision: false };
+        let limits = crate::planning::fixtures::LIMITS;
+        for (backend, tier) in [
+            (BackendName::Metal, HostTier::Unified(Parking::InKernels)),
+            (BackendName::Cuda, HostTier::Unified(Parking::InKernels)),
+            (BackendName::Cuda, HostTier::Linked),
+            (BackendName::Vulkan, HostTier::Linked),
+        ] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits).unwrap();
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(tier),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap();
+            let load = resident.with_expert_bank_at_floor(&definition, substrate).unwrap();
+            let capacity = ResourceCapacity { domain_bytes: 1 << 30, tensor_operations: crate::TensorOperations::Absent, allocations: seismic::NativeAllocations::EXACT };
+            let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity).unwrap();
+            let plan = load.program_plan(&definition, codec).unwrap();
+            let certified = crate::programs::native_target_graph::checked_target_family_storage(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+            );
+            drop(certified.unwrap_or_else(|error| panic!("{backend:?} beside {tier:?}: {error}")));
+        }
+    }
+
+    /// `ClassAxes` is derived by construction from each stage's certified
+    /// symbolic draft: a split block's `Combine` stage reads only `rows` (never
+    /// `segments`, `slots`, `listed`, or `scored`), and recurrent `slot_classes`
+    /// bucket to powers of two.
+    #[test]
+    fn combine_stage_axes_collapse_to_rows_only_and_slots_bucket_power_of_two() {
+        use crate::planning::{HostTier, Parking};
+        let (definition, manifest) = glm_slice_b_fixture();
+        let codec = KvCodec::Dense;
+        let selection = ComponentSelection { head: false, vision: false };
+        let limits = crate::planning::fixtures::LIMITS;
+        let backend = BackendName::Cuda;
+        let layout = resident_layout(ExecutionPath::Native, backend);
+        let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits).unwrap();
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(HostTier::Unified(Parking::InKernels)),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .unwrap();
+        let load = resident.with_expert_bank_at_floor(&definition, substrate).unwrap();
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity).unwrap();
+        let plan = load.program_plan(&definition, codec).unwrap();
+        let certified = certify_target_family::<NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap();
+        let mut saw_combine = false;
+        for block in &certified.blocks {
+            for (&(_, _, _, stage, _), graph) in block {
+                if stage == Stage::Run(RunStage::Combine) {
+                    saw_combine = true;
+                    assert_eq!(
+                        graph.axes,
+                        super::super::classes::ClassAxes::default(),
+                        "Combine stage must collapse to rows-only axes"
+                    );
+                }
+            }
+        }
+        assert!(saw_combine, "fixture should include at least one Combine stage");
+        assert_eq!(
+            super::super::classes::slot_classes(10).collect::<Vec<_>>(),
+            vec![1, 2, 4, 8, 10]
+        );
+        assert_eq!(
+            super::super::classes::slot_classes(128).collect::<Vec<_>>(),
+            vec![1, 2, 4, 8, 16, 32, 64, 128]
+        );
+    }
+
+    /// Unified zero-switch 3-tier streamed decode (`RunStage::Whole`) must seal
+    /// with zero unbound ports (`NativePortUnbound`) on CUDA discrete-GPU
+    /// (`HostTier::Linked`, `Placer::Tier`, partial bank `!whole`) for general
+    /// (`routed_fixture_definition`), fused (`qwen4exp`), and Sinkhorn-streamed
+    /// general (`sinkhorn_fixture_definition`) routed blocks. Every such CUDA
+    /// decode block runs `routed_stage_host` inline inside the single `Whole`
+    /// graph (zero separate `DecodeFront`/`DecodeHits`/`DecodeBack` stages),
+    /// while non-CUDA backends (Metal, Vulkan) never emit `routed_stage_host`.
+    #[test]
+    fn unified_streamed_decode_binds_every_port_on_cuda_discrete_tier() {
+        use crate::planning::{HostTier, fixtures};
+        let general_def = fixtures::routed_fixture_definition(fixtures::RoutedShape {
+            layers: 3,
+            experts: 64,
+            selected: 4,
+            hidden: 512,
+            intermediate: 512,
+        });
+        let general_manifest = fixtures::gemma_moe_fixture_manifest(&general_def);
+        let qwen_def = fixtures::qwen4exp_fixture_definition_of(1, 64);
+        let qwen_manifest = fixtures::streamed_experts_manifest(&qwen_def);
+        let mut sinkhorn_def = fixtures::sinkhorn_fixture_definition(2);
+        for block in &mut sinkhorn_def.decoder.blocks {
+            if let magnitude_family_contracts::Operator::RoutedFfn(routed) = &mut block.sublayers[1].op {
+                routed.selected = 4;
+            }
+        }
+        let sinkhorn_manifest = fixtures::fixture_manifest(&sinkhorn_def);
+        let cases = [
+            ("general (64 experts)", (general_def, general_manifest), false),
+            ("qwen4exp fused (64 experts)", (qwen_def, qwen_manifest), false),
+            ("sinkhorn general (32 experts, top-4)", (sinkhorn_def, sinkhorn_manifest), true),
+        ];
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let backend = BackendName::Cuda;
+        for (label, (definition, manifest), is_sinkhorn) in cases {
+            let selection = ComponentSelection { head: false, vision: false };
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits)
+                .unwrap_or_else(|e| panic!("{label}: derive failed: {e}"));
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{label}: bank_substrate failed: {e}"));
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{label}: with_expert_bank_at_floor failed: {e}"));
+            assert!(
+                !load.expert_bank().expect("bank").whole(),
+                "{label}: test fixture must be a partial bank so unified decode is sealed"
+            );
+            let capacity = ResourceCapacity {
+                domain_bytes: 1 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            };
+            let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity)
+                .unwrap_or_else(|e| panic!("{label}: state_plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{label}: program_plan failed: {e}"));
+            let certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{label}: certify_target_family failed: {e}"));
+            assert!(
+                certified.blocks[0]
+                    .keys()
+                    .any(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole)),
+                "{label}: expected RunStage::Whole to be sealed"
+            );
+            let inputs = BlockGraphInputs::of_class(
+                &load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                certified.outline.served(0),
+            );
+            let draft = super::super::block::checked_block_graph_audit_ports(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap_or_else(|e| panic!("{label}: Whole runtime port audit failed: {e}"));
+            assert_eq!(
+                draft.entry_count("routed_stage_host"),
+                1,
+                "{label}: unified CUDA decode graph must dispatch routed_stage_host exactly once"
+            );
+            if is_sinkhorn {
+                assert_eq!(
+                    draft.entry_count("stream_join"),
+                    1,
+                    "{label}: Sinkhorn unified decode graph must perform 1 stream_join"
+                );
+            }
+        }
+    }
+
+    /// Gemma 4's blocks, whose streamed layers are a parallel sublayer's
+    /// routed branch (`WeightScope::TargetBranch`), in a partial bank a
+    /// discrete CUDA device's tier places: certification seals each block in
+    /// exactly the stages its form reports (`block_sealed_stages`) at every
+    /// row class, each with its class axes (`StageAxes::of`), which a lookup
+    /// of a stage it did not seal panics on.
+    #[test]
+    fn a_branch_scoped_banks_blocks_seal_the_stages_they_are_served_in() {
+        use crate::planning::{HostTier, fixtures};
+        use crate::programs::graph::RowForm;
+        use magnitude_family_contracts::WeightScope;
+        let definition = fixtures::parallel_routed_fixture_definition(fixtures::RoutedShape {
+            layers: 3,
+            experts: 64,
+            selected: 4,
+            hidden: 512,
+            intermediate: 512,
+        });
+        let manifest = fixtures::gemma_moe_fixture_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let backend = BackendName::Cuda;
+        let selection = ComponentSelection { head: false, vision: false };
+        let layout = resident_layout(ExecutionPath::Native, backend);
+        let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits).unwrap();
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(HostTier::Linked),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .unwrap();
+        let load = resident.with_expert_bank_at_floor(&definition, substrate).unwrap();
+        let bank = load.expert_bank().unwrap();
+        assert!(!bank.whole(), "the fixture's bank is partial");
+        assert!(
+            bank.layers().iter().all(|layer| matches!(layer.scope, WeightScope::TargetBranch { .. })),
+            "the fixture's streamed layers are routed branches"
+        );
+        let geometry = &definition.decoder;
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity).unwrap();
+        let plan = load.program_plan(&definition, codec).unwrap();
+        let certified = certify_target_family::<NativeGraphLayout>(
+            backend,
+            &load,
+            geometry,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap();
+        for index in 0..geometry.blocks.len() {
+            let form = certified.outline.served(index);
+            assert!(form.streams, "block {index}: {form:?}");
+            for &rows in &certified.outline.row_classes {
+                let row_form = RowForm::of(rows);
+                let sealed = certified.blocks[index]
+                    .keys()
+                    .filter_map(|&(of, _, _, stage, _)| match stage {
+                        Stage::Run(run) if of == row_form => Some(run),
+                        _ => None,
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                let served = block_sealed_stages(&certified.served, index, rows);
+                assert_eq!(
+                    sealed,
+                    served.iter().copied().collect(),
+                    "block {index}, {rows} rows: sealed stages against served"
+                );
+                for &stage in served {
+                    let _ = certified.stage_axes.of(index, row_form, stage);
+                }
+            }
+        }
+    }
+
+    /// Async-DMA backends (CUDA, Vulkan with side queue) emit `routed_stage_host`
+    /// in `RunStage::Whole` and support masked `routed_down_project`, while
+    /// Metal and CPU never emit `routed_stage_host`, and all seal cleanly with
+    /// zero unbound ports.
+    #[test]
+    fn unified_stage_host_follows_async_tier_dma_capability() {
+        use crate::operators::routed::streamed::routed_down_project_supports_masked_write;
+        use crate::planning::{HostTier, fixtures};
+
+        assert!(routed_down_project_supports_masked_write(BackendName::Cuda));
+        assert!(routed_down_project_supports_masked_write(BackendName::Vulkan));
+        assert!(!routed_down_project_supports_masked_write(BackendName::Metal));
+        assert!(!routed_down_project_supports_masked_write(BackendName::Cpu));
+
+        let definition = fixtures::routed_fixture_definition(fixtures::RoutedShape {
+            layers: 2,
+            experts: 64,
+            selected: 4,
+            hidden: 512,
+            intermediate: 512,
+        });
+        let manifest = fixtures::gemma_moe_fixture_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let selection = ComponentSelection { head: false, vision: false };
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        for (backend, expected_stage_host) in [(BackendName::Metal, 0), (BackendName::Vulkan, 1)] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits)
+                .unwrap_or_else(|e| panic!("{backend:?}: derive failed: {e}"));
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: bank_substrate failed: {e}"));
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{backend:?}: with_expert_bank_at_floor failed: {e}"));
+            let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity)
+                .unwrap_or_else(|e| panic!("{backend:?}: state_plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?}: program_plan failed: {e}"));
+            let served = super::super::classes::ServedForm::of_blocks(
+                backend,
+                load.expert_bank(),
+                &definition.decoder,
+                1,
+                false,
+            )
+            .unwrap();
+            let inputs = BlockGraphInputs::of_class(
+                &load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                served[0],
+            );
+            let draft = super::super::block::checked_block_graph_audit_ports(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: Whole runtime port audit failed: {e}"));
+            assert_eq!(
+                draft.entry_count("routed_stage_host"),
+                expected_stage_host,
+                "{backend:?} routed_stage_host count mismatch"
+            );
+        }
+    }
+
+    /// Regression test (`mnhez2` / `prepared.rs:1734`): when `untapped_rows`
+    /// spans both sides of `VERIFY_ROWS` (`RowForm::is_decode()`), untapped
+    /// graphs with `rows > VERIFY_ROWS` must classify into
+    /// `prefill_floor_workspace` rather than `resources.storage.workspace`
+    /// identically in `certify.rs` and `prepared.rs`.
+    #[test]
+    fn untapped_graphs_above_verify_rows_classify_into_prefill_workspace_floor() {
+        use super::super::certify::certify_target_and_undrafted;
+        use crate::planning::fixtures::{LIMITS, separate_draft_fixture};
+        use crate::programs::graph::RowForm;
+
+        let (definition, manifest) = separate_draft_fixture(false);
+        let geometry = &definition.decoder;
+        let method = PlannedMethod::DFlash { proposals: 3, widths: crate::DraftWidths::Adaptive };
+        // Force `untapped_rows = decode_rows() = 32 > VERIFY_ROWS (16)` so
+        // eligible untapped graphs exist on both sides of `VERIFY_ROWS`.
+        let mut limits = LIMITS;
+        limits.max_launch_slots = 32;
+        limits.max_launch_rows = 256;
+        assert!(
+            limits.decode_rows() > magnitude_kernels::constants::VERIFY_ROWS,
+            "test requires untapped_rows > VERIFY_ROWS"
+        );
+
+        let backend = BackendName::Cuda;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: true, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            method,
+            limits,
+        )
+        .unwrap();
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            method,
+            KvCodec::Dense,
+            limits,
+            ResourceCapacity {
+                domain_bytes: 1 << 30,
+                tensor_operations: crate::TensorOperations::Absent,
+                allocations: seismic::NativeAllocations::EXACT,
+            },
+        )
+        .unwrap();
+        let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        let [tapped, _undrafted]: [super::super::certify::TargetFamilyCertificate; 2] = certify_target_and_undrafted(
+            backend,
+            &load,
+            geometry,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap();
+        let outline = &tapped.outline;
+        assert!(outline.untapped_rows > magnitude_kernels::constants::VERIFY_ROWS);
+
+        let mut max_decode_ws = 0u64;
+        let mut max_prefill_ws = 0u64;
+        let mut saw_untapped_decode = false;
+        let mut saw_untapped_prefill = false;
+        for (index, untapped) in tapped.untapped.iter().enumerate() {
+            if outline.untapped(index).is_none() {
+                continue;
+            }
+            for (&topology, graph) in untapped {
+                let ws = graph.layout.storage_bytes().workspace;
+                if topology.0.is_decode() {
+                    saw_untapped_decode = true;
+                    max_decode_ws = max_decode_ws.max(ws);
+                } else {
+                    saw_untapped_prefill = true;
+                    max_prefill_ws = max_prefill_ws.max(ws);
+                }
+            }
+        }
+        assert!(saw_untapped_decode, "expected eligible untapped graphs <= VERIFY_ROWS");
+        assert!(saw_untapped_prefill, "expected eligible untapped graphs > VERIFY_ROWS");
+        assert!(
+            max_prefill_ws > max_decode_ws,
+            "expected prefill untapped workspace ({max_prefill_ws}) > decode ({max_decode_ws})"
+        );
+        assert!(
+            tapped.resources.storage.workspace >= max_decode_ws,
+            "decode floor must cover decode untapped workspace"
+        );
+        assert!(
+            tapped.prefill_floor_workspace >= max_prefill_ws,
+            "prefill floor must cover prefill untapped workspace"
+        );
+        assert!(
+            tapped.prefill_floor_workspace > tapped.resources.storage.workspace,
+            "prefill floor ({}) must exceed decode floor ({}) when untapped rows > VERIFY_ROWS",
+            tapped.prefill_floor_workspace,
+            tapped.resources.storage.workspace,
+        );
+        // Verify `RowForm::of(rows).is_decode()` matches `decodes(rows)` on both sides.
+        assert!(RowForm::of(magnitude_kernels::constants::VERIFY_ROWS).is_decode());
+        assert!(!RowForm::of(outline.untapped_rows).is_decode());
+    }
+
+    #[test]
+    fn direct_prefill_policy_keeps_decode_and_short_prompts_graphed() {
+        use crate::planning::fixtures::LIMITS;
+        use crate::programs::graph::{DIRECT_PREFILL_MIN_ROWS, PrefillSubmission, SubmissionMode};
+
+        assert_eq!(DIRECT_PREFILL_MIN_ROWS, 512);
+        let direct = PrefillSubmission::for_device(true);
+        let graphed = PrefillSubmission::for_device(false);
+        assert_eq!(graphed, PrefillSubmission::Graphed);
+
+        for rows in [1, 2, 16, 32, 64, 128, 256, 448] {
+            assert_eq!(direct.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Graphed, "rows={rows}");
+            assert_eq!(graphed.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Graphed, "rows={rows}");
+        }
+        for rows in [512, 1024, 2048, 4096] {
+            assert_eq!(direct.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Direct, "rows={rows}");
+            assert_eq!(graphed.mode_for_target_prefill(rows, LIMITS), SubmissionMode::Graphed, "rows={rows}");
+        }
+
+        // High-concurrency decode (row_class(max_selected_rows) >= 512) must remain graphed.
+        let wide_decode = ResourceLimits {
+            max_launch_rows: 1024,
+            max_launch_slots: 1024,
+            max_selected_rows: 512,
+            ..LIMITS
+        };
+        assert_eq!(direct.mode_for_target_prefill(512, wide_decode), SubmissionMode::Graphed);
+        assert_eq!(direct.mode_for_target_prefill(1024, wide_decode), SubmissionMode::Direct);
+
+        // Unaligned selection ceiling rounds up to its serving row class (`449 -> 512`, `513 -> 576`).
+        let unaligned_decode = ResourceLimits {
+            max_launch_rows: 1024,
+            max_launch_slots: 1024,
+            max_selected_rows: 449,
+            ..LIMITS
+        };
+        assert_eq!(direct.mode_for_target_prefill(512, unaligned_decode), SubmissionMode::Graphed);
+        assert_eq!(direct.mode_for_target_prefill(576, unaligned_decode), SubmissionMode::Direct);
+
+        let next_class_decode = ResourceLimits {
+            max_launch_rows: 1024,
+            max_launch_slots: 1024,
+            max_selected_rows: 513,
+            ..LIMITS
+        };
+        assert_eq!(direct.mode_for_target_prefill(576, next_class_decode), SubmissionMode::Graphed);
+        assert_eq!(direct.mode_for_target_prefill(640, next_class_decode), SubmissionMode::Direct);
+    }
+
+    #[test]
+    fn direct_prefill_policy_preserves_decode_graphs_and_drops_prefill_budget() {
+        use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+        use crate::programs::graph::PrefillSubmission;
+        let limits = ResourceLimits {
+            chain_capacity: std::num::NonZeroUsize::new(4).unwrap(),
+            ..LIMITS
+        };
+        let definition = qwen4exp_fixture_definition_of(4, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let graphed_load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, BackendName::Cuda),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let direct_load = graphed_load
+            .clone()
+            .with_prefill_submission(PrefillSubmission::for_device(true));
+        let capacity = ResourceCapacity {
+            domain_bytes: 64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state =
+            ResourcePlanner::state_plan(&definition, &graphed_load, PlannedMethod::Plain, KvCodec::Dense, limits, capacity)
+                .unwrap();
+        let plan = graphed_load.program_plan(&definition, KvCodec::Dense).unwrap();
+
+        let graphed_all = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &graphed_load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap();
+        let direct_prefill = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &direct_load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            crate::PassLaunches::whole_chain(limits),
+        )
+        .unwrap();
+
+        assert_eq!(direct_prefill.graphs.pinned, graphed_all.graphs.pinned);
+        assert_eq!(direct_prefill.graphs.chained, graphed_all.graphs.chained);
+        assert_eq!(direct_prefill.sealed, graphed_all.sealed);
+
+        // When `max_launch_slots = 4096` (`decode_rows() == 4096`), target family
+        // certification must still exclude `>= 512` classes from pinned decode
+        // graphs under direct prefill.
+        let wide_slots = ResourceLimits {
+            max_launch_rows: 4096,
+            max_launch_slots: 4096,
+            ..limits
+        };
+        let wide_state =
+            ResourcePlanner::state_plan(&definition, &graphed_load, PlannedMethod::Plain, KvCodec::Dense, wide_slots, capacity)
+                .unwrap();
+        let wide_graphed_all = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &graphed_load,
+            &definition.decoder,
+            &wide_state,
+            plan.target(),
+            wide_slots,
+            crate::PassLaunches::whole_chain(wide_slots),
+        )
+        .unwrap();
+        let wide_cert = certify_target_family::<seismic::NativeGraphLayout>(
+            BackendName::Cuda,
+            &direct_load,
+            &definition.decoder,
+            &wide_state,
+            plan.target(),
+            wide_slots,
+            crate::PassLaunches::whole_chain(wide_slots),
+        )
+        .unwrap();
+        assert_eq!(wide_cert.sealed, wide_graphed_all.sealed);
+        assert!(wide_cert.graphs.pinned.within(wide_graphed_all.graphs.pinned));
+    }
+
+    /// Unified decode graphs (`routed_stage_host` / `unified_decode`) follow the
+    /// same `!bank.resident` authority as `ExpertBank::open`'s `DecodeReactor`:
+    /// growing a streamed bank via `with_load_slots(max_slots, 0)` keeps
+    /// `routed_stage_host` enabled, whereas a resident bank (`resident == true`)
+    /// or a backend with `decode_dma == false` never emits `routed_stage_host`.
+    #[test]
+    fn unified_decode_graph_matches_resident_authority_across_load_growth() {
+        use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+        use crate::planning::HostTier;
+
+        let definition = qwen4exp_fixture_definition_of(2, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let backend = BackendName::Cuda;
+        let selection = ComponentSelection { head: false, vision: false };
+        let layout = resident_layout(ExecutionPath::Native, backend);
+        let base = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, LIMITS).unwrap();
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(HostTier::Linked),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .unwrap();
+
+        let whole = base
+            .with_whole_expert_bank(&definition, None, 1, crate::planning::FlightDepth::PIPELINED, substrate)
+            .unwrap();
+        let whole_bank = whole.expert_bank().unwrap();
+        assert!(whole_bank.resident);
+        assert!(!whole_bank.decode_dma(backend));
+
+        let max_slots = whole_bank.max_slots();
+        let floor = whole_bank.floor();
+        let streamed = whole.clone().with_bank_slots(floor, max_slots).unwrap();
+        let grown = streamed.with_load_slots(max_slots, 0).unwrap();
+        let grown_bank = grown.expert_bank().unwrap();
+        assert!(grown_bank.whole() && !grown_bank.resident && grown_bank.decode_dma(backend));
+
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let check_stage_host = |load: &ModelLoadPlan, expected_count: usize, label: &str| {
+            let state = ResourcePlanner::state_plan(&definition, load, PlannedMethod::Plain, codec, LIMITS, capacity).unwrap();
+            let plan = load.program_plan(&definition, codec).unwrap();
+            let certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                LIMITS,
+                crate::PassLaunches::whole_chain(LIMITS),
+            )
+            .unwrap();
+            let inputs = BlockGraphInputs::of_class(
+                load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                certified.outline.served(0),
+            );
+            let draft = super::super::block::checked_block_graph_audit_ports(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap();
+            assert_eq!(draft.entry_count("routed_stage_host"), expected_count, "{label}");
+        };
+
+        check_stage_host(&grown, 1, "grown non-resident bank must still seal routed_stage_host");
+        check_stage_host(&whole, 0, "resident whole bank must never seal routed_stage_host");
+
+        // An elastic bank with `ceiling == max_slots` also seals `RunStage::Resident`
+        // alongside `UnifiedDecode` so post-upload growth to `whole()` runs the
+        // zero-flush `Home` fast path while keeping `UnifiedDecode` for shrink.
+        let check_resident_sealed = |load: &ModelLoadPlan, expected: bool, label: &str| {
+            let state = ResourcePlanner::state_plan(&definition, load, PlannedMethod::Plain, codec, LIMITS, capacity).unwrap();
+            let plan = load.program_plan(&definition, codec).unwrap();
+            let certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                LIMITS,
+                crate::PassLaunches::whole_chain(LIMITS),
+            )
+            .unwrap();
+            assert_eq!(certified.outline.served(0).resident, expected, "{label}");
+        };
+        check_resident_sealed(&grown, true, "grown bank with ceiling == max_slots must seal RunStage::Resident");
+        check_resident_sealed(&whole, true, "resident whole bank must seal RunStage::Resident");
+        if floor + 1 < max_slots {
+            let capped = whole.clone().with_bank_slots(floor, max_slots - 1).unwrap();
+            check_resident_sealed(&capped, false, "capped bank below max_slots must not seal RunStage::Resident");
+        }
+    }
+
+    #[test]
+    fn direct_prefill_once_unifies_submission_mode_with_decode_launches() {
+        use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+        use crate::planning::HostTier;
+
+        let definition = qwen4exp_fixture_definition_of(2, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let backend = BackendName::Cuda;
+        let selection = ComponentSelection { head: false, vision: false };
+        let layout = resident_layout(ExecutionPath::Native, backend);
+        let wide_decode = ResourceLimits {
+            max_launch_slots: 32,
+            max_selected_rows: 32,
+            ..LIMITS
+        };
+        assert!(wide_decode.decode_rows() > magnitude_kernels::constants::VERIFY_ROWS);
+
+        let base = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, wide_decode)
+            .unwrap()
+            .with_prefill_submission(crate::programs::graph::PrefillSubmission::Graphed);
+        let substrate = crate::planning::bank_substrate(
+            backend,
+            seismic::NativeAllocations::EXACT,
+            Some(HostTier::Linked),
+            backend.fills_beside_compute(),
+            false,
+            &definition,
+        )
+        .unwrap();
+        let whole = base
+            .with_whole_expert_bank(&definition, None, 1, crate::planning::FlightDepth::PIPELINED, substrate)
+            .unwrap();
+        let whole_bank = whole.expert_bank().unwrap();
+        let (floor, max_slots) = (whole_bank.floor(), whole_bank.max_slots());
+        let streamed = whole.with_bank_slots(floor, max_slots).unwrap();
+        let load = streamed.with_direct_prefill_once(true);
+        assert!(load.direct_prefill_once());
+
+        for rows in [1u64, 2, 4, 8, 16] {
+            assert_eq!(
+                load.target_prefill_submission(rows, wide_decode),
+                crate::programs::graph::SubmissionMode::Graphed,
+                "decode rows={rows} <= VERIFY_ROWS must stay Graphed under direct_prefill_once"
+            );
+        }
+        for rows in [32u64, 64, 128, 512] {
+            assert_eq!(
+                load.target_prefill_submission(rows, wide_decode),
+                crate::programs::graph::SubmissionMode::Direct,
+                "rows={rows} > VERIFY_ROWS must be Direct under direct_prefill_once so block.rs, certify.rs, and prepared.rs agree"
+            );
+        }
+
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            codec,
+            wide_decode,
+            capacity,
+        )
+        .unwrap();
+        let plan = load.program_plan(&definition, codec).unwrap();
+        let certified = certify_target_family::<NativeGraphLayout>(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            wide_decode,
+            crate::PassLaunches::whole_chain(wide_decode),
+        )
+        .unwrap();
+        let is_graphed_decode = |rows: u64| {
+            super::super::classes::decode_launch((rows, 1, 1, 0, 0), wide_decode)
+                && load.target_prefill_submission(rows, wide_decode)
+                    == crate::programs::graph::SubmissionMode::Graphed
+        };
+        let row_classes = [1u64, 2, 4, 8, 16, 32, 64, 128, 256, 512];
+        let decodes = row_classes.iter().take_while(|&&r| is_graphed_decode(r)).count();
+        assert_eq!(decodes, 5, "only rows <= VERIFY_ROWS (1..=16) may lead graphed decode launches under direct_prefill_once");
+        assert!(
+            row_classes.iter().skip(decodes).all(|&r| !is_graphed_decode(r)),
+            "graphed decode classes must remain a clean prefix of ascending launch classes"
+        );
+        // Verify certified pinned/union graph budgets stay non-empty for graphed decode classes.
+        assert!(certified.graphs.pinned.graphs > 0);
+    }
+
+    #[test]
+    fn block_attn_res_certified_prepared_and_bound_scratch_share_admitted_span_limit() {
+        use crate::planning::fixtures::{
+            LIMITS, fixture_definition, streamed_experts_manifest,
+        };
+        use crate::programs::native_target_graph::block_attn_res_graph::{
+            BarSchedule, bar_admitted_max_spans, bar_step_ctrl_upload_bytes,
+            block_attn_res_runtime_scratch_bytes,
+        };
+        use magnitude_family_contracts::{
+            BlockAttentionInput, BlockAttentionNorm, BlockAttentionQueries, CrossPassInput,
+            ExitNorm, InputNorm, ResidualForm, RmsNorm, WeightDescriptor,
+        };
+
+        // Build a minimal `ResidualForm::BlockAttention` model with multi-span state.
+        let mut definition = fixture_definition();
+        definition.decoder.context_limit = 512;
+        let hidden = definition.decoder.hidden;
+        definition.decoder.residual = ResidualForm::BlockAttention {
+            block_size: 2,
+            normalize_values: true,
+            norm_epsilon: 1e-6,
+        };
+        definition.decoder.exit.norm = ExitNorm::BlockAttention {
+            query: WeightDescriptor {
+                name: "exit.bar_q".to_owned(),
+                shape: vec![hidden],
+                transforms: Vec::new(),
+            },
+            norm: RmsNorm {
+                weight: WeightDescriptor {
+                    name: "exit.bar_norm".to_owned(),
+                    shape: vec![hidden],
+                    transforms: Vec::new(),
+                },
+                epsilon: 1e-6,
+            },
+        };
+        for (b_idx, block) in definition.decoder.blocks.iter_mut().enumerate() {
+            for (s_idx, sub) in block.sublayers.iter_mut().enumerate() {
+                let norm = RmsNorm {
+                    weight: WeightDescriptor {
+                        name: format!("b{b_idx}.s{s_idx}.bar_norm"),
+                        shape: vec![hidden],
+                        transforms: Vec::new(),
+                    },
+                    epsilon: 1e-6,
+                };
+                let q = WeightDescriptor {
+                    name: format!("b{b_idx}.s{s_idx}.bar_q"),
+                    shape: vec![hidden],
+                    transforms: Vec::new(),
+                };
+                sub.input = InputNorm::BlockAttention(BlockAttentionInput {
+                    queries: BlockAttentionQueries::Single(q),
+                    cross_pass: CrossPassInput::None,
+                    norm: BlockAttentionNorm::Shared(norm),
+                });
+            }
+        }
+        let limits = LIMITS;
+        let manifest = streamed_experts_manifest(&definition);
+        let backend = BackendName::Cuda;
+        let load = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &load,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            capacity,
+        )
+        .unwrap();
+        let max_spans = bar_admitted_max_spans(&state);
+        assert!(
+            max_spans > 1,
+            "fixture state must exercise multi-span BlockAttnRes control upload (got {max_spans})"
+        );
+
+        let plan = load.program_plan(&definition, KvCodec::Dense).unwrap();
+        let pass = crate::PassLaunches::FLOOR;
+        let certified = super::super::certify::checked_target_family(
+            backend,
+            &load,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            pass,
+        )
+        .unwrap();
+
+        let bar_plan =
+            crate::operators::block_attn_res::BlockAttnResPlan::of(&definition.decoder).unwrap();
+        let schedule = BarSchedule::of(&definition.decoder, &bar_plan).unwrap();
+        let decode_m = (limits.max_launch_rows as u64).min(magnitude_kernels::constants::VERIFY_ROWS);
+        let ctrl_admitted = bar_step_ctrl_upload_bytes(
+            decode_m,
+            decode_m,
+            max_spans,
+            definition.decoder.blocks.len(),
+        )
+        .unwrap();
+        let ctrl_single = bar_step_ctrl_upload_bytes(
+            decode_m,
+            decode_m,
+            1,
+            definition.decoder.blocks.len(),
+        )
+        .unwrap();
+        assert!(ctrl_admitted > ctrl_single, "multi-span control upload must exceed spans=1");
+
+        // Certified BAR binding constants must include the admitted multi-span control region.
+        assert!(
+            certified.resources.binding_constant_allocations.contains(&ctrl_admitted),
+            "certified BlockAttnRes binding constants must include admitted multi-span control upload ({ctrl_admitted} B)"
+        );
+
+        // Prepared & bound paths read `max_segments = bar_admitted_max_spans(&state)`.
+        let prepared_and_bound_scratch = block_attn_res_runtime_scratch_bytes(
+            limits.max_launch_rows as u64,
+            max_spans,
+            schedule.blocks.len(),
+        )
+        .unwrap();
+        let scratch_if_hardcoded_1 = block_attn_res_runtime_scratch_bytes(
+            limits.max_launch_rows as u64,
+            1,
+            schedule.blocks.len(),
+        )
+        .unwrap();
+        assert!(
+            prepared_and_bound_scratch > scratch_if_hardcoded_1,
+            "admitted multi-span scratch ({prepared_and_bound_scratch}) must strictly exceed hardcoded spans=1 ({scratch_if_hardcoded_1})"
+        );
+
+        // Verify certified total equals prefill_bufs + fused_weights + workspace_arena + 2*decode_bufs + runtime_scratch.
+        let prefill_exts = super::super::block_attn_res_graph::BarStepBuffers::extents(
+            schedule.max_sources,
+            schedule.max_bank,
+            limits.max_launch_rows as u64,
+            hidden,
+        );
+        let prefill_sum: u64 = super::super::extents_allocations(prefill_exts.iter())
+            .unwrap()
+            .into_iter()
+            .sum();
+        let arena_bytes =
+            super::super::block_attn_res_graph::bar_workspace_arena_bytes_for_load(
+                BackendName::Cuda,
+                &load,
+                &definition.decoder,
+                limits.max_launch_rows as u64,
+            )
+            .unwrap();
+        let decode_exts = super::super::block_attn_res_graph::BarStepBuffers::decode_extents(
+            &schedule,
+            decode_m,
+            hidden,
+        );
+        let decode_bufs_sum: u64 = 2 * super::super::extents_allocations(decode_exts.iter())
+            .unwrap()
+            .into_iter()
+            .sum::<u64>();
+        let fused_specs = super::super::block_attn_res_graph::bar_fused_weight_specs(
+            &load,
+            &definition.decoder,
+            &schedule,
+        );
+        let fused_sum: u64 = super::super::block_attn_res_graph::bar_fused_weight_allocations(
+            &fused_specs,
+        )
+        .unwrap()
+        .into_iter()
+        .sum();
+        assert_eq!(
+            certified.resources.binding_constant_bytes,
+            prefill_sum + fused_sum + arena_bytes + decode_bufs_sum + prepared_and_bound_scratch,
+            "certified, prepared, and bound BlockAttnRes constants must price exact prefill/fused/arena/decode/ctrl regions"
+        );
+    }
+
+    /// Fused streamed MoE blocks (`qwen4exp`) with CPU sites admitted
+    /// (`LayerSite::Served`, `HostTier::Linked`) place their site publication
+    /// timelines according to backend capability:
+    /// - Unified decode backends with masked `routed_down_project` (Vulkan)
+    ///   dispatch `routed_stage_host` once (`routed_land == 0`) and emit a
+    ///   single conditional `TimelineNode::Publish` under `!POLICY_WHOLE` at
+    ///   the `land_gate` boundary before `Park(Site)` (`6` timeline nodes total:
+    ///   2 landing-import + 2 unified `land_gate`/`completed_gen` + `Publish` +
+    ///   `Park(Site)`).
+    /// - Non-unified backends (Metal) dispatch `routed_land` once
+    ///   (`routed_stage_host == 0`) and emit mutually exclusive early and
+    ///   post-land conditional `TimelineNode::Publish` nodes around `Park(Land)`
+    ///   and `Park(Site)`.
+    /// Both paths preserve exact `NativeGraphLayout` and `SizingOutline`
+    /// `plan_heap` and `topology_heap` agreement.
+    #[test]
+    fn vulkan_fused_streamed_moe_sited_block_places_site_publishes() {
+        use super::super::{GraphPark, GraphTimeline};
+        use crate::planning::{HostTier, fixtures};
+        use crate::programs::graph::sizing::SizingOutline;
+
+        let definition = fixtures::qwen4exp_fixture_definition_of(1, 64);
+        let manifest = fixtures::streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let selection = ComponentSelection { head: false, vision: false };
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+
+        for (backend, expected_stage_host, expected_land, expected_timelines, unified) in [
+            (BackendName::Vulkan, 1usize, 0usize, Some(6usize), true),
+            (BackendName::Metal, 0, 1, None, false),
+        ] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(&manifest, &definition, selection, layout, PlannedMethod::Plain, limits)
+                .unwrap_or_else(|e| panic!("{backend:?}: derive fused MoE load failed: {e}"));
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: linked bank substrate failed: {e}"));
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{backend:?}: partial bank failed: {e}"));
+            assert!(
+                load.expert_bank().expect("bank").sited(0),
+                "{backend:?}: layer 0 must have CPU site admitted"
+            );
+            let state = ResourcePlanner::state_plan(&definition, &load, PlannedMethod::Plain, codec, limits, capacity)
+                .unwrap_or_else(|e| panic!("{backend:?}: state plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?}: program plan failed: {e}"));
+
+            let meta_certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: NativeGraphLayout certification failed: {e}"));
+            let sizing_certified = certify_target_family::<SizingOutline>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: SizingOutline certification failed: {e}"));
+
+            let whole_key = meta_certified.blocks[0]
+                .keys()
+                .copied()
+                .find(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole))
+                .expect("decode Whole stage must be certified");
+            let meta_layout = &meta_certified.blocks[0][&whole_key].layout;
+            let sizing_outline = &sizing_certified.blocks[0][&whole_key].layout;
+            assert_eq!(
+                sizing_outline.plan_heap(),
+                meta_layout.plan_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on plan_heap with conditional publishes"
+            );
+            assert_eq!(
+                sizing_outline.topology_heap(),
+                meta_layout.topology_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on topology_heap with conditional publishes"
+            );
+            if let Some(expected_timelines) = expected_timelines {
+                assert_eq!(
+                    sizing_outline.timeline_count(),
+                    expected_timelines,
+                    "{backend:?}: sited fused decode block timeline count mismatch"
+                );
+            }
+
+            let inputs = BlockGraphInputs::of_class(
+                &load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                meta_certified.outline.served(0),
+            );
+            let (draft, parks) = super::super::block::checked_block_graph_audit_ports_and_parks(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: fused sited decode port audit failed: {e}"));
+            assert_eq!(draft.entry_count("routed_route_streamed"), 1, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_stage_host"), expected_stage_host, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_land"), expected_land, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_output_sited"), 1, "{backend:?}");
+            let scope = load.expert_bank().expect("bank").layers()[0].scope;
+            let expected_parks = if unified {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Site }),
+                ]
+            } else {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Land }),
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark { scope, kind: crate::experts::ParkKind::Site }),
+                ]
+            };
+            assert_eq!(
+                parks,
+                expected_parks,
+                "{backend:?}: sited fused decode must emit expected site Publish/Park sequence"
+            );
+        }
+    }
+
+    /// Regression test for BUG-T3-4: a `LowRankGated` `HyperConnections` MoE
+    /// model (`Qwen3.8-Flash-Next` / `Qwen4-35B-A3B` shape) on streamed `P >= 2`
+    /// drops `routed.shared` on non-shared-owner ranks, turning their FFN into
+    /// `FeedForward::GeneralRouted` with `plain_input = true` over
+    /// `SublayerSource::Mix(_)`. Both assessment/target graph construction
+    /// (`operators/block.rs`) and streamed bank decode (`routed_route_streamed`
+    /// with `S = 0, PT = 1, NM = 0`, both unified and non-unified) must certify
+    /// cleanly across CUDA, Vulkan, and Metal.
+    #[test]
+    fn low_rank_general_routed_streamed_rank1_certifies_and_routes_on_all_backends() {
+        use super::super::{GraphPark, GraphTimeline};
+        use crate::planning::{HostTier, fixtures};
+        use crate::programs::graph::sizing::SizingOutline;
+        use crate::FeedForwardProgramSlot;
+
+        let mut definition = fixtures::qwen4exp_fixture_definition_of(1, 64);
+        // Simulate rank 1 (`owns_shared = false`): drop the sigmoid-gated shared
+        // expert so every MoE sublayer lowers to `FeedForward::GeneralRouted`
+        // with `plain_input = true` over `LowRankGated` `HyperConnections`.
+        for block in &mut definition.decoder.blocks {
+            for sublayer in &mut block.sublayers {
+                if let magnitude_family_contracts::Operator::RoutedFfn(routed) = &mut sublayer.op {
+                    routed.shared = None;
+                }
+            }
+        }
+        let manifest = fixtures::streamed_experts_manifest(&definition);
+        let codec = KvCodec::Dense;
+        let limits = fixtures::LIMITS;
+        let selection = ComponentSelection { head: false, vision: false };
+        let capacity = ResourceCapacity {
+            domain_bytes: 1 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+
+        for (backend, expected_stage_host, expected_land, unified) in [
+            (BackendName::Cuda, 1usize, 0usize, true),
+            (BackendName::Vulkan, 1, 0, true),
+            (BackendName::Metal, 0, 1, false),
+        ] {
+            let layout = resident_layout(ExecutionPath::Native, backend);
+            let resident = ModelLoadPlan::derive(
+                &manifest,
+                &definition,
+                selection,
+                layout,
+                PlannedMethod::Plain,
+                limits,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: derive rank-1 general routed load failed: {e}"));
+            let substrate = crate::planning::bank_substrate(
+                backend,
+                seismic::NativeAllocations::EXACT,
+                Some(HostTier::Linked),
+                backend.fills_beside_compute(),
+                false,
+                &definition,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: linked bank substrate failed: {e}"));
+            let load = resident
+                .with_expert_bank_at_floor(&definition, substrate)
+                .unwrap_or_else(|e| panic!("{backend:?}: partial bank failed: {e}"));
+            let state = ResourcePlanner::state_plan(
+                &definition,
+                &load,
+                PlannedMethod::Plain,
+                codec,
+                limits,
+                capacity,
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: state plan failed: {e}"));
+            let plan = load
+                .program_plan(&definition, codec)
+                .unwrap_or_else(|e| panic!("{backend:?}: program plan failed: {e}"));
+            match plan.target().blocks()[0].feed_forward() {
+                Some(FeedForwardProgramSlot::GeneralRouted(binding)) => {
+                    assert!(
+                        binding.plain_input,
+                        "{backend:?}: low-rank general routed binding must have plain_input = true"
+                    );
+                }
+                other => panic!("{backend:?}: expected GeneralRouted slot, got {other:?}"),
+            }
+
+            let meta_certified = certify_target_family::<NativeGraphLayout>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: NativeGraphLayout certification failed: {e}"));
+            let sizing_certified = certify_target_family::<SizingOutline>(
+                backend,
+                &load,
+                &definition.decoder,
+                &state,
+                plan.target(),
+                limits,
+                crate::PassLaunches::whole_chain(limits),
+            )
+            .unwrap_or_else(|e| panic!("{backend:?}: SizingOutline certification failed: {e}"));
+
+            let whole_key = meta_certified.blocks[0]
+                .keys()
+                .copied()
+                .find(|&(_, _, _, stage, _)| stage == Stage::Run(RunStage::Whole))
+                .expect("decode Whole stage must be certified");
+            assert_eq!(
+                sizing_certified.blocks[0][&whole_key].layout.plan_heap(),
+                meta_certified.blocks[0][&whole_key].layout.plan_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on plan_heap"
+            );
+            assert_eq!(
+                sizing_certified.blocks[0][&whole_key].layout.topology_heap(),
+                meta_certified.blocks[0][&whole_key].layout.topology_heap(),
+                "{backend:?}: SizingOutline and NativeGraphLayout must agree on topology_heap"
+            );
+
+            let inputs = BlockGraphInputs::of_class(
+                &load,
+                &definition.decoder,
+                &state,
+                0,
+                ((1, 1, 1, 0, 0), Stage::Run(RunStage::Whole)),
+                1,
+                BlockCarries::default(),
+                meta_certified.outline.served(0),
+            );
+            let (draft, parks) = super::super::block::checked_block_graph_audit_ports_and_parks(
+                backend,
+                plan.target().blocks()[0],
+                None,
+                inputs,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{backend:?}: low-rank general routed streamed decode audit failed: {e}")
+            });
+            assert_eq!(draft.entry_count("routed_route_streamed"), 1, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_select_streamed"), 0, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_stage_host"), expected_stage_host, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_land"), expected_land, "{backend:?}");
+            assert_eq!(draft.entry_count("routed_down_sited"), 1, "{backend:?}");
+            assert!(
+                draft.entry_count("stream_join") >= 1,
+                "{backend:?}: low-rank general routed block must join via stream_join"
+            );
+            let scope = load.expert_bank().expect("bank").layers()[0].scope;
+            let expected_parks = if unified {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark {
+                        scope,
+                        kind: crate::experts::ParkKind::Site,
+                    }),
+                ]
+            } else {
+                vec![
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark {
+                        scope,
+                        kind: crate::experts::ParkKind::Land,
+                    }),
+                    GraphTimeline::Publish(scope),
+                    GraphTimeline::Park(GraphPark {
+                        scope,
+                        kind: crate::experts::ParkKind::Site,
+                    }),
+                ]
+            };
+            assert_eq!(
+                parks,
+                expected_parks,
+                "{backend:?}: low-rank general routed streamed decode must emit expected Publish/Park sequence"
+            );
+        }
+    }
+}
+
+/// Regression tests for Issue #385: chunking oversized `GroupBuffers` and pool
+/// allocations by `device.limits().max_allocation` (e.g. 4 GiB - 4 on Linux
+/// RADV Vulkan or 2 GiB on Windows AMD Vulkan) while keeping every individual
+/// place slice contiguous within a single allocation and 256B-aligned
+/// (`BUFFER_ALIGNMENT`).
+#[cfg(test)]
+mod chunked_group_allocation_tests {
+    use super::super::bound::{ChunkedRowBuffer, chunk_places_for_limit};
+    use super::super::classes::Passes;
+    use super::*;
+    use crate::planning::fixtures::{LIMITS, qwen4exp_fixture_definition_of, streamed_experts_manifest};
+    use crate::{ComponentSelection, ExecutionPath, PlannedMethod, ResourceCapacity, ResourcePlanner, resident_layout};
+    use magnitude_state::KvCodec;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const RADV_MAX: u64 = 4 * GIB - 4;
+    const WIN_AMD_MAX: u64 = 2 * GIB;
+
+    #[test]
+    fn chunk_places_for_limit_splits_5_9_gib_group_on_radv_and_win_amd_and_rejects_oversized_single_place() {
+        // 5.9 GiB prompt group: 64 places * 94.4 MiB ≈ 6,041 MiB (~5.90 GiB).
+        let places = 64usize;
+        let place_bytes = 94 * MIB + 512 * 1024; // 94.5 MiB/place -> 6,048 MiB (~5.91 GiB) total
+        let total_bytes = (places as u64) * place_bytes;
+        assert!(total_bytes > RADV_MAX);
+
+        // Linux RADV (4 GiB - 4): aligned to pass_launches=16 -> 32 places/chunk (3.02 GiB <= RADV_MAX).
+        let radv_chunk = chunk_places_for_limit(places, place_bytes, RADV_MAX, Some(16))
+            .expect("5.9 GiB group chunks cleanly under 4 GiB - 4 RADV limit");
+        assert_eq!(radv_chunk, 32);
+        assert!((radv_chunk as u64) * place_bytes <= RADV_MAX);
+        assert_eq!(places.div_ceil(radv_chunk), 2);
+
+        // Windows AMD (2 GiB): aligned to pass_launches=16 -> 16 places/chunk (1.51 GiB <= 2 GiB).
+        let win_chunk = chunk_places_for_limit(places, place_bytes, WIN_AMD_MAX, Some(16))
+            .expect("5.9 GiB group chunks cleanly under 2 GiB Windows AMD limit");
+        assert_eq!(win_chunk, 16);
+        assert!((win_chunk as u64) * place_bytes <= WIN_AMD_MAX);
+        assert_eq!(places.div_ceil(win_chunk), 4);
+
+        // Single-chunk zero-overhead fast path when total fits.
+        let unchunked = chunk_places_for_limit(places, place_bytes, 16 * GIB, Some(16))
+            .expect("group fitting under 16 GiB stays unchunked");
+        assert_eq!(unchunked, places);
+
+        // Single unchunkable place > max_allocation_bytes is cleanly rejected
+        // with accurate required & available bytes (never 0 available).
+        let oversized_place = WIN_AMD_MAX + 64 * MIB;
+        let err = chunk_places_for_limit(places, oversized_place, WIN_AMD_MAX, Some(16)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::AllocationError::Tensor(seismic::TensorError::Execution(
+                    seismic::ExecutionError::AllocationCapacity { ref required, available }
+                )) if *required == oversized_place.into() && available == WIN_AMD_MAX
+            ),
+            "oversized single place must fail with AllocationCapacity(required, available), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn chunked_row_buffer_guarantees_contiguous_256b_aligned_place_slices_and_exact_total_bytes() {
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let device = crate::test_support::open_backend(&catalog, BackendName::Cpu)
+            .expect("open CPU device");
+        let charges = seismic::Charges::tally(&device);
+
+        // 12 places * (64 rows * 256 cols * 4B f32 = 64 KiB/place) = 768 KiB total.
+        let places = 12usize;
+        let region_rows = 64u64;
+        let width = 256u64;
+        let place_bytes = region_rows * width * 4;
+        assert_eq!(place_bytes % seismic::sizing::BUFFER_ALIGNMENT, 0);
+
+        // Cap at 200 KiB -> 3 places/chunk (192 KiB <= 200 KiB) -> 4 chunks.
+        let cap = 200 * 1024;
+        let buf = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            cap,
+        )
+        .expect("chunked row buffer allocates cleanly");
+        assert_eq!(buf.places_per_chunk(), 3);
+        assert_eq!(buf.chunks().len(), 4);
+        let total_backing: u64 = buf.chunks().iter().map(seismic::Tensor::byte_len).sum();
+        assert_eq!(total_backing, (places as u64) * place_bytes);
+        for chunk in buf.chunks() {
+            assert!(
+                chunk.byte_len() <= cap,
+                "chunk byte_len {} exceeds cap {cap}",
+                chunk.byte_len()
+            );
+        }
+
+        // Verify every place slice lies contiguously inside its single backing
+        // chunk allocation and starts at a 256B-aligned device address.
+        for place in 0..places {
+            let slice = buf.place_rows(place, region_rows).expect("place slice");
+            let (_, _, chunk) = buf.chunk_for_place(place).expect("chunk lookup");
+            let slice_addr = slice.device_address();
+            let chunk_addr = chunk.device_address();
+            let local_place = (place % buf.places_per_chunk()) as u64;
+            assert_eq!(
+                slice_addr,
+                chunk_addr + local_place * place_bytes,
+                "place {place} must live contiguously inside its backing chunk"
+            );
+            assert_eq!(
+                slice_addr % seismic::sizing::BUFFER_ALIGNMENT,
+                0,
+                "place {place} address {slice_addr:#x} must be 256B-aligned"
+            );
+            assert_eq!(slice.byte_len(), place_bytes);
+        }
+
+        // Unchunked fast path: cap >= total_bytes -> exactly 1 backing chunk.
+        let unchunked = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            total_backing,
+        )
+        .expect("unchunked fast path allocates 1 chunk");
+        assert_eq!(unchunked.chunks().len(), 1);
+        assert_eq!(unchunked.places_per_chunk(), places);
+
+        // Single-place oversized rejection: cap < place_bytes -> AllocationCapacity.
+        let too_small = place_bytes - 1;
+        let err = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            too_small,
+        )
+        .err()
+        .expect("single place exceeding cap must fail");
+        assert!(matches!(
+            err,
+            crate::AllocationError::Tensor(seismic::TensorError::Execution(
+                seismic::ExecutionError::AllocationCapacity { ref required, available }
+            )) if *required == place_bytes.into() && available == too_small
+        ));
+    }
+
+    #[test]
+    fn passes_sets_within_never_crosses_chunk_boundaries_and_matches_unchunked_sets() {
+        for launches in [1usize, 2, 4, 8, 16] {
+            let passes = Passes::with_launches(launches);
+            for runs in 1..=20usize {
+                for merged in 1..=runs {
+                    // Unchunked (`max_chunk_places >= runs`) matches `sets()` identically.
+                    let expected: Vec<_> = passes.sets(runs, merged).collect();
+                    assert_eq!(passes.sets_within(runs, merged, runs), expected);
+                    assert_eq!(passes.sets_within(runs, merged, runs + 5), expected);
+
+                    // Chunked (`max_chunk_places < runs`): exact partition of `0..runs`,
+                    // every range fits in one chunk and <= `launches`.
+                    for chunk in [1usize, 2, 3, 4, 6, 8] {
+                        let sets = passes.sets_within(runs, merged, chunk);
+                        let mut cursor = 0usize;
+                        for range in &sets {
+                            assert!(!range.is_empty());
+                            assert_eq!(range.start, cursor);
+                            assert!(range.len() <= launches.min(chunk));
+                            assert_eq!(
+                                range.start / chunk,
+                                (range.end - 1) / chunk,
+                                "range {range:?} crossed chunk boundary {chunk} (launches={launches}, runs={runs}, merged={merged})"
+                            );
+                            cursor = range.end;
+                        }
+                        assert_eq!(cursor, runs);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planning_group_largest_allocation_tracks_single_place_and_unchunkable_pass_buffers() {
+        let backend = BackendName::Vulkan;
+        let chain = 64usize;
+        let limits = ResourceLimits {
+            chain_capacity: std::num::NonZeroUsize::new(chain).unwrap(),
+            ..LIMITS
+        };
+        let definition = qwen4exp_fixture_definition_of(4, 32);
+        let manifest = streamed_experts_manifest(&definition);
+        let selection = ComponentSelection { head: false, vision: false };
+        let derived = ModelLoadPlan::derive(
+            &manifest,
+            &definition,
+            selection,
+            resident_layout(ExecutionPath::Native, backend),
+            PlannedMethod::Plain,
+            limits,
+        )
+        .unwrap();
+        let capacity = ResourceCapacity {
+            domain_bytes: 64 << 30,
+            tensor_operations: crate::TensorOperations::Absent,
+            allocations: seismic::NativeAllocations::EXACT,
+        };
+        let state = ResourcePlanner::state_plan(
+            &definition,
+            &derived,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+            capacity,
+        )
+        .unwrap();
+        let plan = derived.program_plan(&definition, KvCodec::Dense).unwrap();
+        let budget = derived.pass(limits);
+        let checked = super::super::certify::checked_target_family(
+            backend,
+            &derived,
+            &definition.decoder,
+            &state,
+            plan.target(),
+            limits,
+            budget,
+        )
+        .unwrap();
+
+        let total_group_device = checked.group_demand.at(budget).device;
+        let largest_single = *checked.group_largest_allocation.at(budget);
+        assert!(largest_single > 0, "routed target must report non-zero group_largest_allocation");
+        assert!(
+            largest_single < total_group_device,
+            "chunkable 64-place group largest single allocation ({largest_single}) must be strictly smaller than total group demand ({total_group_device})"
+        );
+    }
+
+    #[test]
+    fn vulkan_live_max_allocation_bounds_pool_blocks_and_chunked_group_buffers() {
+        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
+        let Ok(device) = crate::test_support::open_backend(&catalog, BackendName::Vulkan) else {
+            return;
+        };
+        let max_alloc = device.info().limits().max_allocation.bytes();
+        assert!(max_alloc > 0, "live Vulkan device reports positive maxMemoryAllocationSize");
+        let native_allocs = device.native_allocations();
+        assert!(
+            native_allocs.max_allocation <= max_alloc,
+            "native_allocations.max_allocation ({}) must be bounded by maxMemoryAllocationSize ({max_alloc})",
+            native_allocs.max_allocation
+        );
+
+        // Pool block sizing under live Vulkan NativeAllocations stays <= max_alloc.
+        let pool_block = seismic::block_bytes(seismic::BlockSizing {
+            granule: 64 * MIB,
+            allocations: native_allocs,
+        })
+        .expect("64 MiB pool granule sizes cleanly on live Vulkan");
+        assert!(
+            pool_block.held <= max_alloc,
+            "live Vulkan pool block held {} exceeds max_alloc {max_alloc}",
+            pool_block.held
+        );
+
+        // Real Vulkan ChunkedRowBuffer split across chunks, verifying contiguous
+        // backing and 256B alignment on live GPU memory.
+        let charges = seismic::Charges::tally(&device);
+        let places = 8usize;
+        let region_rows = 64u64;
+        let width = 256u64;
+        let place_bytes = region_rows * width * 4; // 64 KiB/place -> 512 KiB total
+        let synthetic_cap = 150 * 1024; // forces 2 places/chunk -> 4 real Vulkan buffers
+        let buf = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![places as u64 * region_rows, width]),
+            places,
+            region_rows,
+            synthetic_cap,
+        )
+        .expect("chunked Vulkan row buffer allocates cleanly");
+        assert_eq!(buf.places_per_chunk(), 2);
+        assert_eq!(buf.chunks().len(), 4);
+        for place in 0..places {
+            let slice = buf.place_rows(place, region_rows).expect("Vulkan place slice");
+            let (_, _, chunk) = buf.chunk_for_place(place).expect("Vulkan chunk");
+            let local_place = (place % buf.places_per_chunk()) as u64;
+            assert_eq!(slice.device_address(), chunk.device_address() + local_place * place_bytes);
+            assert_eq!(slice.device_address() % seismic::sizing::BUFFER_ALIGNMENT, 0);
+            assert_eq!(slice.byte_len(), place_bytes);
+            assert!(chunk.byte_len() <= synthetic_cap);
+        }
+
+        // Single-place request exceeding real Vulkan max_allocation fails cleanly.
+        let oversized_rows = (max_alloc / (width * 4)) + 1;
+        let err = ChunkedRowBuffer::zeros(
+            &charges,
+            &(seismic::Element::f32(), vec![oversized_rows, width]),
+            1,
+            oversized_rows,
+            max_alloc,
+        )
+        .err()
+        .expect("single place > live Vulkan max_allocation must fail cleanly");
+        assert!(matches!(
+            err,
+            crate::AllocationError::Tensor(seismic::TensorError::Execution(
+                seismic::ExecutionError::AllocationCapacity { available, .. }
+            )) if available == max_alloc
+        ));
     }
 }

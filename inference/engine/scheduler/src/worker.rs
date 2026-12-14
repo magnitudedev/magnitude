@@ -2,8 +2,11 @@
 //!
 //! The worker is an event pump: it applies every command and event to the
 //! execution owner as it arrives, lets the owner run every transition that is
-//! possible, then sleeps until the next arrival or the owner's next due time.
-//! It makes no scheduling, storage, or lifecycle decision of its own.
+//! possible, then sleeps until the next arrival. An OS memory pressure event
+//! arrives as an event like any other. The one wake no arrival brings is the
+//! owner's timed re-read of memory ([`Reread`]), whose interval is a search
+//! over the owner's own readings, never a set period. It makes no
+//! scheduling, storage, or lifecycle decision of its own.
 
 use crate::{
     protocol::{WorkerCommand, WorkerReply},
@@ -14,11 +17,10 @@ use magnitude_executor::RequestId;
 use std::{
     collections::VecDeque,
     future::Future,
-    panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
     sync::{Arc, Condvar, Mutex},
     task::{Context, Poll, Waker},
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -29,6 +31,13 @@ pub enum Event {
     Publication(RequestId, PublicationWake),
     /// A request whose admission reply was dropped, or whose host cancelled it.
     Cancel(RequestId),
+    /// The measurement job ended. Its grant and traffic hold are released in arrival order.
+    ReleaseMeasurementRoom,
+    /// The OS signalled memory pressure: the owner reads memory at once.
+    MemoryPressure,
+    /// The owner's timed re-read of memory is due ([`Reread`]): it reads
+    /// memory at once.
+    Reread,
     /// The worker is closing: terminate every request, let the flight finish, stop.
     Close,
 }
@@ -41,15 +50,106 @@ pub trait Driven {
     /// Executes immediately. No command is deferred or refused for "not now".
     fn command(&mut self, command: WorkerCommand, now: u64) -> Result<WorkerReply, String>;
     fn event(&mut self, event: Event, now: u64);
-    /// Run every transition that is possible now. Returns the worker-clock
-    /// time at which the owner must run again without an event (its next
-    /// memory observation), or why execution stopped.
-    fn run(&mut self, now: u64) -> Result<u64, Self::Stopped>;
+    /// Run every transition that is possible now: when the owner reads
+    /// memory again with no arrival ([`Reread`]), or why execution stopped,
+    /// where it did. Otherwise the owner runs again only at the next
+    /// arrival.
+    fn run(&mut self, now: u64) -> Result<Reread, Self::Stopped>;
 }
 
-/// The execution owner panicked: execution stopped without a cause of its own.
+/// What a run says of the owner's next reading of memory that no arrival
+/// brings.
+///
+/// The owner reads memory at every flight boundary, every OS pressure
+/// event and every completion of a change of its own. Nothing on any OS
+/// signals memory another program frees, so while something stands that
+/// only a later reading can answer (a real shortage, a wait for memory, a
+/// growth held back or the bank short of its saturation) and no flight is
+/// in progress to bring a boundary, the worker wakes the owner to read
+/// again ([`Event::Reread`]). The first wait is what the reading that found
+/// it standing took to read; each later reading that changes nothing
+/// doubles it, and one that changes anything sets it back to what that
+/// reading took. So freed memory is noticed within the time already
+/// waited, and idle readings cost a share of the time that halves with
+/// each. The wait never grows past the shortest interval the load's
+/// ledgers have seen between two readings across which others' memory
+/// moved (`Ledger::others_interval`): the owner never reads slower than
+/// others were seen to change. Until one is seen, the doubling's own bound
+/// is the only one. The doubling is a search over the owner's own
+/// readings and its ceiling a measurement, not a margin: no period is set.
+/// Once nothing stands, no timed reading is owed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Panicked;
+pub enum Reread {
+    /// No timed reading is owed: nothing stands, or a flight is in
+    /// progress, whose boundary reads.
+    Settled,
+    /// The run read no memory: the timed reading stands as it was.
+    Unread,
+    /// The run read memory, `cost` the reading took, and something stands
+    /// with no flight in progress; `changed` is whether the reading's
+    /// response changed anything of the owner's, and `ceiling` the shortest
+    /// interval across which others' memory was seen to move, none before
+    /// one was.
+    Stands { cost: Duration, changed: bool, ceiling: Option<Duration> },
+    /// Wake the owner after a bounded delay (e.g. while draining a closing
+    /// worker so a stalled flight cannot prevent graceful exit).
+    After(Duration),
+}
+
+/// The worker's timed reading ([`Reread`]): settled, scheduled for a future
+/// deadline at the current search interval, or already fired and awaiting the
+/// reading's result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Rereading {
+    #[default]
+    Settled,
+    Scheduled {
+        interval: Duration,
+        due: Instant,
+    },
+    Fired {
+        interval: Duration,
+    },
+}
+
+impl Rereading {
+    fn interval(self) -> Option<Duration> {
+        match self {
+            Self::Settled => None,
+            Self::Scheduled { interval, .. } | Self::Fired { interval } => Some(interval),
+        }
+    }
+
+    /// The timed reading after a run that returned `reread`, at `now`.
+    /// A coarse monotonic clock may report a zero reading duration; it is
+    /// floored to 1 ns so the interval stays positive and doubling makes
+    /// progress.
+    fn after(self, reread: Reread, now: Instant) -> Self {
+        match reread {
+            Reread::Settled => Self::Settled,
+            Reread::Unread => self,
+            Reread::Stands { cost, changed, ceiling } => {
+                let cost = cost.max(Duration::from_nanos(1));
+                let interval = match (changed, self.interval()) {
+                    (false, Some(interval)) => interval.saturating_mul(2),
+                    _ => cost,
+                };
+                let interval = ceiling.map_or(interval, |ceiling| interval.min(ceiling.max(Duration::from_nanos(1))));
+                match now.checked_add(interval) {
+                    Some(due) => Self::Scheduled { interval, due },
+                    None => Self::Fired { interval },
+                }
+            }
+            Reread::After(delay) => {
+                let interval = delay.max(Duration::from_nanos(1));
+                match now.checked_add(interval) {
+                    Some(due) => Self::Scheduled { interval, due },
+                    None => Self::Fired { interval },
+                }
+            }
+        }
+    }
+}
 
 /// Why a dispatched command has no reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,14 +168,77 @@ pub enum DispatchError<C> {
     Full,
 }
 
-struct ReplyState<C> {
-    abandoned: bool,
-    result: Option<Result<WorkerReply, CallError<C>>>,
-    waker: Option<Waker>,
+enum ReplyState<C> {
+    Waiting(Option<Waker>),
+    Ready(Result<WorkerReply, CallError<C>>),
+    Abandoned,
+}
+impl<C> ReplyState<C> {
+    fn take_ready(&mut self) -> Result<WorkerReply, CallError<C>> {
+        match std::mem::replace(self, Self::Abandoned) {
+            Self::Ready(result) => result,
+            Self::Waiting(_) | Self::Abandoned => {
+                unreachable!("invariant violated: reply was not ready for consumption")
+            }
+        }
+    }
 }
 struct Reply<C> {
     state: Mutex<ReplyState<C>>,
     changed: Condvar,
+}
+impl<C> Reply<C> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ReplyState::Waiting(None)),
+            changed: Condvar::new(),
+        }
+    }
+    /// Deliver one reply. Returns `Ok(())` when a waiting caller was notified,
+    /// or `Err(result)` when the caller had already abandoned the call.
+    fn deliver(
+        &self,
+        result: Result<WorkerReply, CallError<C>>,
+    ) -> Result<(), Result<WorkerReply, CallError<C>>> {
+        let mut state = self.state.lock().unwrap();
+        match std::mem::replace(&mut *state, ReplyState::Abandoned) {
+            ReplyState::Waiting(waker) => {
+                *state = ReplyState::Ready(result);
+                drop(state);
+                self.changed.notify_one();
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                Ok(())
+            }
+            ReplyState::Abandoned => Err(result),
+            ReplyState::Ready(_) => unreachable!("invariant violated: a worker reply was delivered twice"),
+        }
+    }
+    fn wait(&self) -> Result<WorkerReply, CallError<C>> {
+        let mut state = self.state.lock().unwrap();
+        state = self
+            .changed
+            .wait_while(state, |state| matches!(state, ReplyState::Waiting(_)))
+            .unwrap();
+        state.take_ready()
+    }
+    fn poll(&self, waker: &Waker) -> Poll<Result<WorkerReply, CallError<C>>> {
+        let mut state = self.state.lock().unwrap();
+        if let ReplyState::Waiting(slot) = &mut *state {
+            *slot = Some(waker.clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(state.take_ready())
+    }
+    fn abandon(&self) -> Option<Result<WorkerReply, CallError<C>>> {
+        let mut state = self.state.lock().unwrap();
+        if matches!(&*state, ReplyState::Waiting(_)) {
+            *state = ReplyState::Abandoned;
+            return None;
+        }
+        Some(state.take_ready())
+    }
 }
 struct Envelope<C> {
     command: WorkerCommand,
@@ -85,14 +248,79 @@ enum Item<C> {
     Control(Envelope<C>),
     Event(Event),
 }
+enum InboxPhase<C> {
+    Open {
+        /// Commands and events in arrival order.
+        items: VecDeque<Item<C>>,
+        /// The session's waker, woken when execution stops.
+        stop_watcher: Option<Waker>,
+    },
+    Stopped(C),
+}
 struct Inbox<C> {
-    /// Commands and events in arrival order.
-    items: VecDeque<Item<C>>,
-    stopped: Option<C>,
-    /// The session's waker, woken when execution stops.
-    stop_watcher: Option<Waker>,
+    phase: InboxPhase<C>,
     /// Dispatched calls not yet consumed or abandoned.
     outstanding: usize,
+}
+impl<C: Clone> Inbox<C> {
+    fn open() -> Self {
+        Self {
+            phase: InboxPhase::Open {
+                items: VecDeque::new(),
+                stop_watcher: None,
+            },
+            outstanding: 0,
+        }
+    }
+    fn stopped(&self) -> Option<C> {
+        match &self.phase {
+            InboxPhase::Open { .. } => None,
+            InboxPhase::Stopped(cause) => Some(cause.clone()),
+        }
+    }
+    fn poll_stopped(&mut self, waker: &Waker) -> Option<C> {
+        match &mut self.phase {
+            InboxPhase::Open { stop_watcher, .. } => {
+                *stop_watcher = Some(waker.clone());
+                None
+            }
+            InboxPhase::Stopped(cause) => Some(cause.clone()),
+        }
+    }
+    fn push_event(&mut self, event: Event) -> bool {
+        let InboxPhase::Open { items, .. } = &mut self.phase else {
+            return false;
+        };
+        items.push_back(Item::Event(event));
+        true
+    }
+    fn push_control(&mut self, envelope: Envelope<C>, capacity: usize) -> Result<(), DispatchError<C>> {
+        match &mut self.phase {
+            InboxPhase::Stopped(cause) => Err(DispatchError::Stopped(cause.clone())),
+            InboxPhase::Open { items, .. } => {
+                if self.outstanding >= capacity {
+                    return Err(DispatchError::Full);
+                }
+                self.outstanding += 1;
+                items.push_back(Item::Control(envelope));
+                Ok(())
+            }
+        }
+    }
+    fn open_items_mut(&mut self) -> &mut VecDeque<Item<C>> {
+        match &mut self.phase {
+            InboxPhase::Open { items, .. } => items,
+            InboxPhase::Stopped(_) => {
+                unreachable!("invariant violated: mailbox stopped while worker is running")
+            }
+        }
+    }
+    fn stop(&mut self, cause: C) -> (VecDeque<Item<C>>, Option<Waker>) {
+        match std::mem::replace(&mut self.phase, InboxPhase::Stopped(cause)) {
+            InboxPhase::Open { items, stop_watcher } => (items, stop_watcher),
+            InboxPhase::Stopped(_) => unreachable!("invariant violated: mailbox stopped twice"),
+        }
+    }
 }
 struct Mailbox<C> {
     state: Mutex<Inbox<C>>,
@@ -103,45 +331,92 @@ struct Mailbox<C> {
 }
 
 impl<C: Clone> Mailbox<C> {
-    fn push(&self, event: Event) {
-        let mut state = self.state.lock().unwrap();
-        if state.stopped.is_some() {
-            return;
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(Inbox::open()),
+            changed: Condvar::new(),
+            stopped: Condvar::new(),
+            capacity,
         }
-        state.items.push_back(Item::Event(event));
+    }
+    fn push(&self, event: Event) {
+        if self.state.lock().unwrap().push_event(event) {
+            self.changed.notify_one();
+        }
+    }
+    fn dispatch(&self, command: WorkerCommand) -> Result<Arc<Reply<C>>, DispatchError<C>> {
+        let reply = Arc::new(Reply::new());
+        let mut state = self.state.lock().unwrap();
+        state.push_control(
+            Envelope {
+                command,
+                reply: reply.clone(),
+            },
+            self.capacity,
+        )?;
+        drop(state);
         self.changed.notify_one();
+        Ok(reply)
     }
     fn release(&self) {
         self.state.lock().unwrap().outstanding -= 1;
     }
+    fn stopped(&self) -> Option<C> {
+        self.state.lock().unwrap().stopped()
+    }
+    fn poll_stopped(&self, waker: &Waker) -> Option<C> {
+        self.state.lock().unwrap().poll_stopped(waker)
+    }
+    fn wait_stopped(&self) -> C {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(cause) = state.stopped() {
+                return cause;
+            }
+            state = self.stopped.wait(state).unwrap();
+        }
+    }
+    fn drain(&self) -> VecDeque<Item<C>> {
+        std::mem::take(self.state.lock().unwrap().open_items_mut())
+    }
+    fn wait_next(&self, rereading: &mut Rereading) -> VecDeque<Item<C>> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            let items = state.open_items_mut();
+            if !items.is_empty() {
+                return std::mem::take(items);
+            }
+            let Rereading::Scheduled { interval, due } = *rereading else {
+                state = self.changed.wait(state).unwrap();
+                continue;
+            };
+            match due.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+                Some(left) => state = self.changed.wait_timeout(state, left).unwrap().0,
+                None => {
+                    // Fired once: the reading it brings sets the next.
+                    *rereading = Rereading::Fired { interval };
+                    return VecDeque::from([Item::Event(Event::Reread)]);
+                }
+            }
+        }
+    }
     /// Deliver one reply. Returns the request to cancel when the caller had
     /// abandoned an admission that the owner accepted.
     fn deliver(&self, reply: &Reply<C>, result: Result<WorkerReply, CallError<C>>) -> Option<RequestId> {
-        let mut state = reply.state.lock().unwrap();
-        if !state.abandoned {
-            state.result = Some(result);
-            let waker = state.waker.take();
-            drop(state);
-            reply.changed.notify_one();
-            if let Some(waker) = waker {
-                waker.wake();
+        match reply.deliver(result) {
+            Ok(()) => None,
+            Err(abandoned) => {
+                self.release();
+                match abandoned {
+                    Ok(WorkerReply::Admitted { request, .. }) => Some(request),
+                    _ => None,
+                }
             }
-            return None;
-        }
-        drop(state);
-        self.release();
-        match result {
-            Ok(WorkerReply::Admitted { request, .. }) => Some(request),
-            _ => None,
         }
     }
     /// Stop accepting work and fail every pending command with `cause`.
     fn stop(&self, cause: C) {
-        let (pending, watcher) = {
-            let mut state = self.state.lock().unwrap();
-            state.stopped = Some(cause.clone());
-            (std::mem::take(&mut state.items), state.stop_watcher.take())
-        };
+        let (pending, watcher) = self.state.lock().unwrap().stop(cause.clone());
         self.stopped.notify_all();
         if let Some(watcher) = watcher {
             watcher.wake();
@@ -154,11 +429,13 @@ impl<C: Clone> Mailbox<C> {
     }
 }
 
-/// The wakes an execution owner raises: a submitted flight's completion and a
-/// request's publication activity.
+/// The wakes an execution owner raises: a submitted flight's completion, a
+/// request's publication activity, and the OS's memory pressure events.
 pub trait Wakes: Send + Sync {
     fn completion(&self) -> CompletionWake;
     fn publication(&self, request: RequestId, wake: PublicationWake);
+    /// The wake each OS memory pressure event raises, as often as it comes.
+    fn pressure(&self) -> Box<dyn Fn() + Send + Sync>;
 }
 
 impl<C: Clone + Send + 'static> Wakes for WorkerWakeHandle<C> {
@@ -167,6 +444,10 @@ impl<C: Clone + Send + 'static> Wakes for WorkerWakeHandle<C> {
     }
     fn publication(&self, request: RequestId, wake: PublicationWake) {
         WorkerWakeHandle::publication(self, request, wake)
+    }
+    fn pressure(&self) -> Box<dyn Fn() + Send + Sync> {
+        let mailbox = self.mailbox.clone();
+        Box::new(move || mailbox.push(Event::MemoryPressure))
     }
 }
 
@@ -195,25 +476,23 @@ impl<C: Clone + Send + 'static> WorkerWakeHandle<C> {
     }
 }
 
-/// One response to one closed worker command.
-pub struct Call<C: Clone> {
+struct PendingCall<C> {
     reply: Arc<Reply<C>>,
     mailbox: Arc<Mailbox<C>>,
-    consumed: bool,
+}
+
+/// One response to one closed worker command.
+pub struct Call<C: Clone> {
+    pending: Option<PendingCall<C>>,
 }
 impl<C: Clone> Call<C> {
     pub fn wait(mut self) -> Result<WorkerReply, CallError<C>> {
-        let result = {
-            let mut state = self.reply.state.lock().unwrap();
-            loop {
-                if let Some(result) = state.result.take() {
-                    break result;
-                }
-                state = self.reply.changed.wait(state).unwrap();
-            }
-        };
-        self.consumed = true;
-        self.mailbox.release();
+        let pending = self
+            .pending
+            .take()
+            .expect("worker reply waited after consumption");
+        let result = pending.reply.wait();
+        pending.mailbox.release();
         result
     }
 }
@@ -221,43 +500,28 @@ impl<C: Clone> Future for Call<C> {
     type Output = Result<WorkerReply, CallError<C>>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        assert!(!this.consumed, "worker reply polled after consumption");
-        let result = {
-            let mut state = this.reply.state.lock().unwrap();
-            match state.result.take() {
-                Some(result) => Some(result),
-                None => {
-                    state.waker = Some(cx.waker().clone());
-                    None
-                }
-            }
+        let pending = this
+            .pending
+            .as_ref()
+            .expect("worker reply polled after consumption");
+        let Poll::Ready(result) = pending.reply.poll(cx.waker()) else {
+            return Poll::Pending;
         };
-        match result {
-            Some(result) => {
-                this.consumed = true;
-                this.mailbox.release();
-                Poll::Ready(result)
-            }
-            None => Poll::Pending,
-        }
+        pending.mailbox.release();
+        this.pending = None;
+        Poll::Ready(result)
     }
 }
 impl<C: Clone> Drop for Call<C> {
     fn drop(&mut self) {
-        if self.consumed {
+        let Some(pending) = self.pending.take() else {
             return;
-        }
-        let completed = {
-            let mut state = self.reply.state.lock().unwrap();
-            state.abandoned = true;
-            state.waker.take();
-            state.result.take()
         };
-        if let Some(result) = completed {
+        if let Some(result) = pending.reply.abandon() {
             if let Ok(WorkerReply::Admitted { request, .. }) = result {
-                self.mailbox.push(Event::Cancel(request));
+                pending.mailbox.push(Event::Cancel(request));
             }
-            self.mailbox.release();
+            pending.mailbox.release();
         }
     }
 }
@@ -268,8 +532,6 @@ pub enum SpawnError<E> {
     /// The control capacity must be positive.
     Capacity,
     Thread(std::io::Error),
-    /// Construction panicked.
-    Panicked,
     /// The execution factory failed.
     Factory(E),
     /// Host-side construction failed.
@@ -281,7 +543,6 @@ impl<E: std::fmt::Display> std::fmt::Display for SpawnError<E> {
         match self {
             Self::Capacity => formatter.write_str("execution control capacity must be positive"),
             Self::Thread(error) => write!(formatter, "execution thread spawn failed: {error}"),
-            Self::Panicked => formatter.write_str("execution factory panicked"),
             Self::Factory(error) | Self::Host(error) => error.fmt(formatter),
         }
     }
@@ -294,7 +555,7 @@ pub struct Worker<C: Clone + Send + 'static> {
     mailbox: Arc<Mailbox<C>>,
     thread: Option<JoinHandle<()>>,
 }
-impl<C: Clone + Send + From<Panicked> + 'static> Worker<C> {
+impl<C: Clone + Send + 'static> Worker<C> {
     pub fn spawn(
         factory: impl FnOnce(WorkerWakeHandle<C>) -> Result<Owner<C>, String> + Send + 'static,
         capacity: usize,
@@ -324,47 +585,36 @@ impl<C: Clone + Send + From<Panicked> + 'static> Worker<C> {
         if capacity == 0 {
             return Err(SpawnError::Capacity);
         }
-        let mailbox = Arc::new(Mailbox {
-            state: Mutex::new(Inbox {
-                items: VecDeque::new(),
-                stopped: None,
-                stop_watcher: None,
-                outstanding: 0,
-            }),
-            changed: Condvar::new(),
-            stopped: Condvar::new(),
-            capacity,
-        });
+        let mailbox = Arc::new(Mailbox::new(capacity));
         let queue = mailbox.clone();
         let (ready, receive) = std::sync::mpsc::sync_channel(1);
-        let thread = thread::Builder::new()
-            .name("magnitude-execution".into())
-            .spawn(move || {
-                let wakes = WorkerWakeHandle {
-                    mailbox: queue.clone(),
-                };
-                let made = catch_unwind(AssertUnwindSafe(|| factory(wakes)))
-                    .map_err(|_| SpawnError::Panicked)
-                    .and_then(|made| made.map_err(SpawnError::Factory));
-                match made {
-                    Ok((mut owner, readiness)) => {
-                        let _ = ready.send(Ok(readiness));
-                        let cause = catch_unwind(AssertUnwindSafe(|| run(owner.as_mut(), &queue)))
-                            .unwrap_or_else(|_| C::from(Panicked));
-                        queue.stop(cause);
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                    }
+        let thread = seismic_threads::spawn("magnitude-execution", move || {
+            let wakes = WorkerWakeHandle {
+                mailbox: queue.clone(),
+            };
+            // A panic of the owner, as it is built or as it runs, ends the
+            // process (`seismic_threads::spawn`): nothing drains, drops or
+            // answers from the state it left.
+            match factory(wakes) {
+                Ok((mut owner, readiness)) => {
+                    let _ = ready.send(Ok(readiness));
+                    let cause = run(owner.as_mut(), &queue);
+                    queue.stop(cause);
                 }
-            })
-            .map_err(SpawnError::Thread)?;
+                Err(error) => {
+                    let _ = ready.send(Err(SpawnError::Factory(error)));
+                }
+            }
+        })
+        .map_err(SpawnError::Thread)?;
         let worker = Self {
             mailbox,
             thread: Some(thread),
         };
         let host = host().map_err(SpawnError::Host)?;
-        let readiness = receive.recv().map_err(|_| SpawnError::Panicked)??;
+        let readiness = receive
+            .recv()
+            .expect("invariant violated: the execution thread answers its readiness, since its panic ends the process")?;
         Ok((worker, readiness, host))
     }
     pub fn client(&self) -> Client<C> {
@@ -378,24 +628,19 @@ impl<C: Clone + Send + From<Panicked> + 'static> Worker<C> {
     /// drop) joins it.
     pub fn stop(&self) -> C {
         self.mailbox.push(Event::Close);
-        let state = self.mailbox.state.lock().unwrap();
-        let state = self.mailbox.stopped.wait_while(state, |state| state.stopped.is_none()).unwrap();
-        state.stopped.clone().expect("execution stopped")
+        self.mailbox.wait_stopped()
     }
     /// Terminate every request, let the flight finish, and join the thread.
     pub fn close(&mut self) {
         if let Some(thread) = self.thread.take() {
             self.mailbox.push(Event::Close);
-            let _ = thread.join();
+            thread.join().expect("the execution thread's panic ends the process");
         }
     }
 }
 impl<C: Clone + Send + 'static> Drop for Worker<C> {
     fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            self.mailbox.push(Event::Close);
-            let _ = thread.join();
-        }
+        self.close();
     }
 }
 
@@ -413,56 +658,40 @@ impl<C> Clone for Client<C> {
 impl<C: Clone + Send + 'static> Client<C> {
     /// Why execution stopped, once it has.
     pub fn stopped(&self) -> Option<C> {
-        self.mailbox.state.lock().unwrap().stopped.clone()
+        self.mailbox.stopped()
     }
     /// Why execution stopped; otherwise `waker` replaces the watcher woken
     /// once it does.
     pub fn poll_stopped(&self, waker: &Waker) -> Option<C> {
-        let mut state = self.mailbox.state.lock().unwrap();
-        if state.stopped.is_none() {
-            state.stop_watcher = Some(waker.clone());
-        }
-        state.stopped.clone()
+        self.mailbox.poll_stopped(waker)
     }
     pub fn dispatch(&self, command: WorkerCommand) -> Result<Call<C>, DispatchError<C>> {
-        let reply = Arc::new(Reply {
-            state: Mutex::new(ReplyState {
-                abandoned: false,
-                result: None,
-                waker: None,
-            }),
-            changed: Condvar::new(),
-        });
-        let mut state = self.mailbox.state.lock().unwrap();
-        if let Some(cause) = &state.stopped {
-            return Err(DispatchError::Stopped(cause.clone()));
-        }
-        if state.outstanding >= self.mailbox.capacity {
-            return Err(DispatchError::Full);
-        }
-        state.outstanding += 1;
-        state.items.push_back(Item::Control(Envelope {
-            command,
-            reply: reply.clone(),
-        }));
-        self.mailbox.changed.notify_one();
+        let reply = self.mailbox.dispatch(command)?;
         Ok(Call {
-            reply,
-            mailbox: self.mailbox.clone(),
-            consumed: false,
+            pending: Some(PendingCall {
+                reply,
+                mailbox: self.mailbox.clone(),
+            }),
         })
     }
     /// Reserved lifecycle path; it cannot carry arbitrary caller behavior.
+    pub fn release_measurement_room(&self) {
+        self.mailbox.push(Event::ReleaseMeasurementRoom);
+    }
     pub fn cancel(&self, request: RequestId) {
         self.mailbox.push(Event::Cancel(request));
     }
 }
 
+/// Pump `mailbox` into `owner` until it stops: every arrival applied, the
+/// owner run, then a sleep until the next arrival or the owner's timed
+/// reading ([`Reread`]).
 fn run<C: Clone>(owner: &mut dyn Driven<Stopped = C>, mailbox: &Mailbox<C>) -> C {
+    let mut rereading = Rereading::default();
     let start = Instant::now();
     let now = || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let mut items = mailbox.drain();
     loop {
-        let items = std::mem::take(&mut mailbox.state.lock().unwrap().items);
         for item in items {
             match item {
                 Item::Event(event) => owner.event(event, now()),
@@ -476,22 +705,11 @@ fn run<C: Clone>(owner: &mut dyn Driven<Stopped = C>, mailbox: &Mailbox<C>) -> C
                 }
             }
         }
-        let due = match owner.run(now()) {
-            Ok(due) => due,
+        match owner.run(now()) {
+            Ok(reread) => rereading = rereading.after(reread, Instant::now()),
             Err(cause) => return cause,
-        };
-        let mut state = mailbox.state.lock().unwrap();
-        while state.items.is_empty() {
-            let remaining = due.saturating_sub(now());
-            if remaining == 0 {
-                break;
-            }
-            state = mailbox
-                .changed
-                .wait_timeout(state, Duration::from_nanos(remaining))
-                .unwrap()
-                .0;
         }
+        items = mailbox.wait_next(&mut rereading);
     }
 }
 
@@ -505,15 +723,9 @@ mod tests {
     };
     use std::collections::BTreeSet;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
-    const NEVER: u64 = u64::MAX;
-
-    impl From<Panicked> for String {
-        fn from(_: Panicked) -> Self {
-            "execution owner panicked".into()
-        }
-    }
 
     fn admit_request() -> WorkerCommand {
         let tokens = vec![TokenId(1), TokenId(2)];
@@ -558,8 +770,9 @@ mod tests {
     /// Reports every call; stops once closed.
     struct Recorder {
         calls: mpsc::Sender<&'static str>,
-        due: u64,
         closed: bool,
+        /// What its runs return, in turn; settled once spent.
+        reread: VecDeque<Reread>,
     }
     impl Driven for Recorder {
         type Stopped = String;
@@ -576,6 +789,9 @@ mod tests {
                     Event::Completion => "completion",
                     Event::Publication(..) => "publication",
                     Event::Cancel(_) => "cancel",
+                    Event::ReleaseMeasurementRoom => "release room",
+                    Event::MemoryPressure => "pressure",
+                    Event::Reread => "reread",
                     Event::Close => {
                         self.closed = true;
                         "close"
@@ -583,29 +799,33 @@ mod tests {
                 })
                 .unwrap();
         }
-        fn run(&mut self, now: u64) -> Result<u64, String> {
+        fn run(&mut self, _: u64) -> Result<Reread, String> {
             self.calls.send("run").unwrap();
             if self.closed {
                 return Err("closed".into());
             }
-            Ok(self.due.saturating_add(now))
+            Ok(self.reread.pop_front().unwrap_or(Reread::Settled))
         }
     }
 
-    fn recorder(due: u64) -> (Worker<String>, mpsc::Receiver<&'static str>) {
+    /// A worker over a [`Recorder`], with the wakes its owner was given.
+    fn recorder() -> (Worker<String>, mpsc::Receiver<&'static str>, WorkerWakeHandle<String>) {
+        rereading(Vec::new())
+    }
+
+    /// A worker over a [`Recorder`] whose runs return `reread` in turn.
+    fn rereading(reread: Vec<Reread>) -> (Worker<String>, mpsc::Receiver<&'static str>, WorkerWakeHandle<String>) {
         let (calls, observed) = mpsc::channel();
+        let (handle, wakes) = mpsc::channel();
         let worker = Worker::spawn(
-            move |_| {
-                Ok(Box::new(Recorder {
-                    calls,
-                    due,
-                    closed: false,
-                }) as Owner<String>)
+            move |wakes| {
+                handle.send(wakes).unwrap();
+                Ok(Box::new(Recorder { calls, closed: false, reread: reread.into() }) as Owner<String>)
             },
             4,
         )
         .unwrap();
-        (worker, observed)
+        (worker, observed, wakes.recv_timeout(TIMEOUT).unwrap())
     }
 
     #[test]
@@ -618,11 +838,7 @@ mod tests {
                 started.send(()).unwrap();
                 allow_finish.recv_timeout(TIMEOUT).map_err(|error| error.to_string())?;
                 Ok((
-                    Box::new(Recorder {
-                        calls,
-                        due: NEVER,
-                        closed: false,
-                    }) as Owner<String>,
+                    Box::new(Recorder { calls, closed: false, reread: VecDeque::new() }) as Owner<String>,
                     7,
                 ))
             },
@@ -640,19 +856,102 @@ mod tests {
 
     #[test]
     fn an_idle_owner_runs_once_and_the_worker_sleeps() {
-        let (mut worker, observed) = recorder(NEVER);
+        let (mut worker, observed, _wakes) = recorder();
         assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "run");
         assert!(observed.recv_timeout(Duration::from_millis(200)).is_err());
         worker.close();
     }
 
+    /// A memory pressure event wakes the owner like any arrival.
     #[test]
-    fn the_owner_runs_again_when_its_observation_is_due() {
-        let (mut worker, observed) = recorder(Duration::from_millis(5).as_nanos() as u64);
-        for _ in 0..3 {
+    fn a_memory_pressure_event_runs_the_owner() {
+        let (mut worker, observed, wakes) = recorder();
+        assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "run");
+        (wakes.pressure())();
+        assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "pressure");
+        assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "run");
+        worker.close();
+    }
+
+    /// While something stands the owner is woken to read again with no
+    /// arrival, at each reading that stands, and once nothing stands no
+    /// wake comes. The readings are scripted to take a nanosecond, so the
+    /// waits are the search's, never the test's.
+    #[test]
+    fn a_standing_reading_is_read_again_until_it_settles() {
+        let cost = Duration::from_nanos(1);
+        let (mut worker, observed, _wakes) = rereading(vec![
+            Reread::Stands { cost, changed: true, ceiling: None },
+            Reread::Stands { cost, changed: false, ceiling: None },
+            Reread::Settled,
+        ]);
+        assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "run");
+        for _ in 0..2 {
+            assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "reread");
             assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "run");
         }
+        assert!(observed.recv_timeout(Duration::from_millis(200)).is_err(), "nothing stands: no wake");
         worker.close();
+    }
+
+    /// The search's steps: a standing reading waits what it took; one that
+    /// changes nothing doubles the wait, never past the shortest interval
+    /// others were seen to move across; one that changes anything sets it
+    /// back to what it took; an unread run keeps it; a settled one ends it.
+    #[test]
+    fn the_rereading_interval_starts_at_the_reading_doubles_to_its_ceiling_and_resets() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let stands = |cost, changed| Reread::Stands { cost: ms(cost), changed, ceiling: None };
+        let first = Rereading::default().after(stands(3, false), now);
+        assert_eq!(first, Rereading::Scheduled { interval: ms(3), due: now + ms(3) });
+        let doubled = first.after(stands(5, false), now).after(stands(5, false), now);
+        assert_eq!(doubled, Rereading::Scheduled { interval: ms(12), due: now + ms(12) });
+        assert_eq!(doubled.after(Reread::Unread, now + ms(1)), doubled);
+        let reset = doubled.after(stands(4, true), now);
+        assert_eq!(reset, Rereading::Scheduled { interval: ms(4), due: now + ms(4) });
+        assert_eq!(reset.after(Reread::Settled, now), Rereading::Settled);
+        // A fired timer retains its interval for doubling and across unread runs.
+        let fired = Rereading::Fired { interval: ms(4) };
+        assert_eq!(fired.after(Reread::Unread, now), fired);
+        assert_eq!(fired.after(stands(4, false), now), Rereading::Scheduled { interval: ms(8), due: now + ms(8) });
+        // Others were seen to move across 10 ms: the doubling stops there.
+        let bounded = |interval: Rereading| interval.after(Reread::Stands { cost: ms(4), changed: false, ceiling: Some(ms(10)) }, now);
+        let capped = bounded(bounded(reset));
+        assert_eq!(capped, Rereading::Scheduled { interval: ms(10), due: now + ms(10) });
+        assert_eq!(bounded(capped), Rereading::Scheduled { interval: ms(10), due: now + ms(10) });
+    }
+
+    #[test]
+    fn rereading_floors_zero_cost_from_coarse_clocks_instead_of_panicking() {
+        let now = Instant::now();
+        let ns = Duration::from_nanos;
+        let first = Rereading::default().after(
+            Reread::Stands { cost: Duration::ZERO, changed: false, ceiling: None },
+            now,
+        );
+        assert_eq!(first, Rereading::Scheduled { interval: ns(1), due: now + ns(1) });
+        let doubled = first.after(
+            Reread::Stands { cost: Duration::ZERO, changed: false, ceiling: None },
+            now,
+        );
+        assert_eq!(doubled, Rereading::Scheduled { interval: ns(2), due: now + ns(2) });
+        let reset = doubled.after(
+            Reread::Stands { cost: Duration::ZERO, changed: true, ceiling: Some(Duration::ZERO) },
+            now,
+        );
+        assert_eq!(reset, Rereading::Scheduled { interval: ns(1), due: now + ns(1) });
+        assert_eq!(
+            Rereading::Settled.after(Reread::After(Duration::from_millis(50)), now),
+            Rereading::Scheduled {
+                interval: Duration::from_millis(50),
+                due: now + Duration::from_millis(50),
+            }
+        );
+        assert_eq!(
+            Rereading::Settled.after(Reread::After(Duration::ZERO), now),
+            Rereading::Scheduled { interval: ns(1), due: now + ns(1) }
+        );
     }
 
     /// The incident's worker half: commands never wait on the owner's state.
@@ -685,7 +984,7 @@ mod tests {
                     _ => {}
                 }
             }
-            fn run(&mut self, _: u64) -> Result<u64, String> {
+            fn run(&mut self, _: u64) -> Result<Reread, String> {
                 if self.closed {
                     return Err("closed".into());
                 }
@@ -693,7 +992,7 @@ mod tests {
                     self.submitted = true;
                     self.flight.send(self.wakes.completion()).unwrap();
                 }
-                Ok(NEVER)
+                Ok(Reread::Settled)
             }
         }
         let (flight, flights) = mpsc::channel();
@@ -732,7 +1031,7 @@ mod tests {
                 Ok(WorkerReply::Acknowledged)
             }
             fn event(&mut self, _: Event, _: u64) {}
-            fn run(&mut self, _: u64) -> Result<u64, String> {
+            fn run(&mut self, _: u64) -> Result<Reread, String> {
                 Err("device lost".into())
             }
         }
@@ -742,7 +1041,7 @@ mod tests {
         let deadline = Instant::now() + TIMEOUT;
         while client.stopped().is_none() {
             assert!(Instant::now() < deadline);
-            thread::yield_now();
+            std::thread::yield_now();
         }
         assert_eq!(client.stopped(), Some("device lost".into()));
         assert!(matches!(
@@ -775,11 +1074,11 @@ mod tests {
                     _ => {}
                 }
             }
-            fn run(&mut self, _: u64) -> Result<u64, String> {
+            fn run(&mut self, _: u64) -> Result<Reread, String> {
                 if self.closed {
                     return Err("closed".into());
                 }
-                Ok(NEVER)
+                Ok(Reread::Settled)
             }
         }
         let (cancelled, observed) = mpsc::channel();
@@ -800,7 +1099,7 @@ mod tests {
 
     #[test]
     fn events_bypass_a_saturated_control_queue() {
-        let (mut worker, observed) = recorder(NEVER);
+        let (mut worker, observed, _wakes) = recorder();
         assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), "run");
         let client = worker.client();
         let held = client.dispatch(WorkerCommand::Observe).unwrap();
@@ -811,11 +1110,14 @@ mod tests {
             client.dispatch(WorkerCommand::Observe),
             Err(DispatchError::Full)
         ));
+        client.release_measurement_room();
         client.cancel(RequestId(1));
         let mut seen = Vec::new();
         while !seen.contains(&"cancel") {
             seen.push(observed.recv_timeout(TIMEOUT).unwrap());
         }
+        let ordered: Vec<_> = seen.into_iter().filter(|event| *event != "run").collect();
+        assert_eq!(ordered, ["command", "command", "command", "command", "release room", "cancel"]);
         drop(held);
         worker.close();
     }

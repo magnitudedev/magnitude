@@ -5,11 +5,19 @@ description: "Common questions about running Magnitude."
 
 ## What is Magnitude?
 
-An open source inference engine that optimizes each model for your exact hardware. It ships as a desktop app that runs open models and connects them to the agent you already use.
+An open source inference engine that spreads models across your GPU, RAM, and SSD and optimizes each model for your exact hardware. It ships as a desktop app, headless CLI, and Docker image, and connects to the agent you already use.
 
-## How is it faster than llama.cpp, Ollama, or LM Studio?
+## How does it run models bigger than my memory?
 
-They ship one-size-fits-all kernels, because tuning each model for each chip by hand would take forever. Magnitude tunes them automatically. When you download a model, it spends up to a minute on your actual chip trying different ways to split up the math (how many GPU threads team up, how big a chunk each one takes, how far ahead to load data) and keeps the fastest combination that doesn't change the model's output. [See the full benchmarks against Ollama.](https://magnitude.dev/benchmarks)
+Most large open models today are ultra sparse MoEs: they are split into hundreds of small parts called experts, and only ~5% activate for each token. Magnitude spreads the model into tiers (GPU VRAM holds the shared layers and most used experts, system RAM holds the next tier of frequently used experts, and your NVMe SSD holds the rest). On every token, Magnitude predicts and prefetches upcoming experts up from SSD to RAM to VRAM before the GPU needs them.
+
+## Why is it faster than other local engines?
+
+Other engines ship one-size-fits-all kernels, because tuning each model for each chip by hand would take forever. Magnitude tunes kernels automatically on your actual chip when you download a model, pairs each model with its best speculative decoding drafter, and predicts and prefetches streamed experts off RAM and SSD ahead of time. [See the full benchmarks.](https://magnitude.dev/benchmarks)
+
+## Will streaming wear out my SSD or slow down my computer?
+
+No. Streaming model weights from your SSD is strictly read-only, so it causes zero flash wear. Magnitude also uses direct uncached reads instead of OS disk swap, and dynamically shrinks KV memory when sessions go idle so your computer stays responsive.
 
 ## What hardware do I need?
 
@@ -21,7 +29,7 @@ macOS, Linux, and Windows.
 
 ## Which models does it support?
 
-See the full list at [magnitude.dev/models](https://magnitude.dev/models). We write optimized kernels for the most popular open-weight families, which is how we beat generalist engines.
+Models built on the families Magnitude supports, including any quant or fine-tune of them on Hugging Face. In the app, **Models → Explore models → What runs in Magnitude** lists the families; in a terminal, run `magnitude models families`. We write optimized kernels for the most popular open-weight families, which is how we beat generalist engines.
 
 ## Which agents work with it?
 
@@ -33,12 +41,12 @@ Yes. Prompts, files, and models stay on your machine. No internet needed once a 
 
 ## Can I use Magnitude from another computer, a container, or WSL?
 
-Yes. Enable **Network access** for direct connections and use the server address and API key. SSH tunnels and mirrored WSL networking can use the local endpoint without enabling it. Only inference is available from other devices. See [Network access](/api/network-access) and [Windows and WSL](/api/windows-wsl).
+Yes. Enable **Network access** for direct connections and use the server address and API key. SSH tunnels and mirrored WSL networking can use the local endpoint without enabling it. After signing in with the API key, a browser on another device can use the full app. See [Network access](/api/network-access) and [Windows and WSL](/api/windows-wsl).
 
 ## Can I keep models on another drive?
 
-Yes. Change **Model storage** in Settings, then move the existing models with the command it shows. See [Settings](/settings#model-storage).
+Yes. Choose another folder under **Settings → Storage → Model storage**, then quit Magnitude and move your existing models with the command it shows.
 
 ## Why is the first response slow and later ones fast?
 
-Models load on demand and unload when idle, so the first request after a pause includes loading. Later turns reuse cached context, and supported models use speculative decoding. Click **Load model** in **My Models** to load ahead of time.
+Models load on demand and unload after an hour without requests (change **Unload idle models** under **Settings → General**, or set `modelIdleTimeoutMinutes` — including `null` for **Never** — in the [configuration file](/reference/configuration-file)), or when the system runs short of memory, so the first request after that includes loading the model. Later turns reuse cached context, and models use speculative decoding. Click **Load** on **Models** to load a model ahead of time.

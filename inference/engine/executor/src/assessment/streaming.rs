@@ -3,9 +3,7 @@
 //! experts are in the GPU's memory, is priced by the one cost function
 //! ([`ExpertLines::staged`], [`super::cost`]), as decode is.
 
-use super::cost::{ExpertLines, Miss};
-use super::estimate::ExpertPass;
-use super::streaming_costs::ReadLine;
+use magnitude_cost_model::{ExpertLines, ExpertPass, ReadLine};
 
 /// One streamed layer of a prompt group, as [`Stages`] takes it: the
 /// compute of one of the group's steps there, measured on the run, and the
@@ -51,16 +49,7 @@ impl Stages<'_> {
     /// their one read and landing, each moved.
     fn stage(&self, layer: usize) -> f64 {
         let (terms, lines) = (&self.layers[layer], &self.lines[layer]);
-        let filed = match terms.filed {
-            0 => 0.,
-            count => lines.filed(&self.line, count),
-        };
-        // A stage is its moves', which no row count enters.
-        let misses = std::iter::repeat_n(0., terms.tiered as usize)
-            .chain(std::iter::repeat_n(filed, terms.filed as usize))
-            .map(|ready_seconds| Miss { rows: 1., ready_seconds })
-            .collect::<Vec<_>>();
-        lines.staged(&misses)
+        lines.group_stage(&self.line, terms.tiered, terms.filed)
     }
 
     /// The steps a group runs while decode waits, at most `capacity`: the
@@ -136,6 +125,10 @@ impl GroupUnion {
         for &(_, choices) in &experts {
             *routed.entry(choices).or_default() += 1;
         }
+        assert!(
+            steps > 0 && merged <= steps,
+            "a group union requires steps > 0 and merged <= steps (got steps={steps}, merged={merged})"
+        );
         Self { steps, merged, experts, routed: routed.into_iter().collect() }
     }
 
@@ -212,13 +205,15 @@ mod tests {
     /// of 2.76 ms. Nothing cold, the group merges.
     #[test]
     fn a_lone_first_back_is_taken_only_where_it_saves_more_than_its_pass() {
-        let bf16 = seismic::Element::bf16();
+        let (costs, bf16) = (crate::assessment::fixtures::costs(), crate::assessment::format_of(seismic::Element::bf16()));
         let pass = ExpertPass::new(
-            crate::assessment::fixtures::costs(),
+            costs.rates(&[bf16], &[]),
             vec![(
-                vec![crate::assessment::Bytes { format: bf16, bytes: 3_000_000 }],
-                vec![crate::assessment::Flops { format: bf16, flops: 1 }],
+                magnitude_cost_model::RoutedKind(0),
+                vec![seismic::measure::pricing::Bytes { format: bf16, bytes: 3_000_000 }],
+                vec![seismic::measure::pricing::Flops { format: bf16, flops: 1 }],
             ); 2],
+            costs.host_reads(),
         );
         let union = GroupUnion::new(4, 4, (0..64).map(|expert| (expert, 2)).collect());
         let unions = [&union, &union];

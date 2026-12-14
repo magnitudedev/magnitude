@@ -8,13 +8,14 @@ mod command;
 mod compile;
 pub mod direct;
 mod driver;
+mod enqueue;
 mod executor;
 mod graph_cost;
 pub mod model;
-#[cfg(not(target_os = "windows"))]
 mod nvml;
 pub mod nvrtc;
 mod open;
+pub mod peer;
 mod profile;
 mod ptx;
 mod registered;
@@ -22,14 +23,64 @@ mod registry;
 pub mod toolchain;
 pub mod topology;
 pub mod transfer;
+pub use driver::Event;
+pub use executor::{HostGatedDrainGuard, PooledEvent};
 
-/// The accounts a test opens a device with: none bounds or charges.
+/// What `process` holds on the NVIDIA GPU `uuid` (`cuDeviceGetUuid_v2`,
+/// Vulkan's `deviceUUID`) through CUDA or graphics contexts, as NVML counts
+/// it; unobserved where NVML cannot say, and on Windows, which reads no
+/// NVML.
+pub fn process_footprint(
+    process: seismic_native_target::process::ProcessId,
+    uuid: [u8; 16],
+) -> seismic_native_target::process::ProcessFootprint {
+    #[cfg(not(target_os = "windows"))]
+    {
+        nvml::process_footprint(process, uuid)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (process, uuid);
+        seismic_native_target::process::ProcessFootprint::Unobserved
+    }
+}
+
+/// UUIDs of CUDA devices whose memory is host RAM (unified-memory GPUs such as
+/// Grace Blackwell), enumerated once without creating a CUDA context.
+pub fn unified_device_uuids() -> &'static [[u8; 16]] {
+    static UNIFIED: std::sync::OnceLock<Vec<[u8; 16]>> = std::sync::OnceLock::new();
+    UNIFIED.get_or_init(|| {
+        let Ok(count) = device_count() else {
+            return Vec::new();
+        };
+        (0..count)
+            .filter_map(|ordinal| describe(ordinal).ok())
+            .filter(|descriptor| descriptor.memory_is_host())
+            .map(|descriptor| descriptor.uuid)
+            .collect()
+    })
+}
+
+/// The ledger a test's device and allocations charge: one tally of host
+/// RAM that bounds nothing, which every store and entry of a test is, so a
+/// range carved for a test's entry lies in its block's store.
 #[cfg(test)]
-pub(crate) fn test_accounts() -> MemoryAccounts {
-    let unbounded = || -> std::sync::Arc<dyn seismic_compiler::executable::MemoryAccount> {
-        std::sync::Arc::new(seismic_compiler::executable::Unbounded)
-    };
-    MemoryAccounts { device: unbounded(), upload: unbounded(), host: unbounded() }
+fn test_tally() -> seismic_memory::entry::Tally {
+    static TALLY: std::sync::OnceLock<seismic_memory::entry::Tally> = std::sync::OnceLock::new();
+    TALLY.get_or_init(|| seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam)).clone()
+}
+
+/// The stores a test opens a device with ([`test_tally`]).
+#[cfg(test)]
+pub(crate) fn test_stores() -> CudaStores {
+    let tally: std::sync::Arc<dyn seismic_memory::entry::Store> = std::sync::Arc::new(test_tally());
+    CudaStores { device: tally.clone(), host: tally }
+}
+
+/// The entry a test's allocations charge ([`test_tally`]).
+#[cfg(test)]
+pub(crate) fn test_entry() -> std::sync::Arc<dyn seismic_memory::entry::Entry> {
+    std::sync::Arc::new(test_tally())
 }
 
 /// Test-only: the first device, opened and held alone for the test; `None`
@@ -48,7 +99,7 @@ pub(crate) fn test_device() -> Option<(std::sync::MutexGuard<'static, ()>, Opene
     static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     seismic_lang::registry::test_device_reached("opens the CUDA test device");
     let exclusive = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let selected = std::env::var("SEISMIC_TEST_BACKEND").is_ok_and(|name| name == "cuda");
+    let selected = seismic_lang::registry::requested_test_backend() == Some(BackendName::Cuda);
     match device_count() {
         Ok(count) if count > 0 => {}
         absent => {
@@ -57,24 +108,55 @@ pub(crate) fn test_device() -> Option<(std::sync::MutexGuard<'static, ()>, Opene
             return None;
         }
     }
-    let opened = open(0, test_accounts()).unwrap_or_else(|error| panic!("the CUDA device fails to open: {error}"));
+    let opened = open(0, test_stores()).unwrap_or_else(|error| panic!("the CUDA device fails to open: {error}"));
     Some((exclusive, opened))
+}
+
+/// Test-only: PTX programs of `opened` that compile every source they are
+/// given and keep nothing, for this crate's tests of the driver below the
+/// runtime's program store.
+#[cfg(test)]
+pub(crate) fn test_ptx_programs(opened: &OpenedCuda) -> CudaPtxPrograms {
+    use seismic_native_target::{ArtifactKey, Compile, Formed, ProgramSource, Programs, Toolchain};
+    struct Compiling(toolchain::CudaPtxToolchain);
+    impl Programs<toolchain::CudaPtxToolchain> for Compiling {
+        fn form(&self, sources: &[ProgramSource]) -> Result<Vec<Formed<direct::DirectModule>>, NativeCompilationError> {
+            sources
+                .iter()
+                .map(|source| {
+                    let (_, program) = self.0.compile(source)?;
+                    let compile = std::sync::Arc::new(Compile::new(source.entries.clone(), program));
+                    Ok(Formed::new(ArtifactKey::of(&[source.text.as_bytes()]), vec![compile]))
+                })
+                .collect()
+        }
+    }
+    let capability = opened.device.device_info().compute_capability;
+    let architecture = u32::from(capability.major) * 10 + u32::from(capability.minor);
+    std::sync::Arc::new(Compiling(toolchain::CudaPtxToolchain::new(opened.service.clone(), architecture)))
 }
 
 pub use buffer::Buffer;
 pub use capability::CudaIntrinsic;
 pub use command::{CompiledKernel, OccupancyRelation};
 pub use compile::NativeCandidate;
-pub use driver::{reservation_granule, RangeMemory, ReservedMemory, RESERVATION_CHUNKS};
-pub use executor::{CudaResizer, Device, Executor, MemoryAccounts, MemoryInfo, NativeStream};
+pub use direct::{DagToken, DirectExternalOp};
+pub use peer::BatchOpKind;
+pub use executor::{
+    wddm_non_local_headroom, wddm_non_local_room, CudaStores, Device, Executor, MemoryInfo, NativeStream,
+};
 pub use graph_cost::{graph_cost, UNMEASURED as UNMEASURED_GRAPH_COST};
 pub use open::{open, open_analytical, usable_memory_bytes, OpenedCuda};
 pub use profile::{
-    can_access_peer, describe, device_count, max_allocation_bytes, ComputeCapability, CudaFacts,
-    CudaKernelAbi, DeviceDescriptor, DriverApiVersion, PtxFeatureSet, PtxTarget, TensorMemory,
-    BACKEND_REVISION,
+    describe, device_count, max_allocation_bytes, ComputeCapability, CudaKernelAbi, CudaDeviceInfo,
+    DeviceDescriptor, DriverApiVersion, PtxFeatureSet, PtxTarget, TensorMemory, BACKEND_REVISION,
 };
 pub use registry::registry;
+
+/// The PTX programs of one opened device ([`toolchain::CudaPtxToolchain`]):
+/// the one way this backend forms Seismic-IR kernels and its device probe
+/// kernels.
+pub type CudaPtxPrograms = std::sync::Arc<dyn seismic_native_target::Programs<toolchain::CudaPtxToolchain>>;
 
 use seismic_estimator::ServiceClassId;
 use seismic_ir::physical_target::{
@@ -183,14 +265,14 @@ fn active_blocks_expression(
 impl seismic_ir::physical_target::PhysicalDialect for Cuda {
     type LaunchDescriptor = CudaLaunchMode;
     fn launch_for_participation(
-        facts: &CudaFacts,
+        specs: &CudaDeviceInfo,
         requirement: seismic_ir::schedule::LaunchParticipation,
     ) -> Option<CudaLaunchMode> {
         match requirement {
             seismic_ir::schedule::LaunchParticipation::Independent => {
                 Some(CudaLaunchMode::Independent)
             }
-            seismic_ir::schedule::LaunchParticipation::CooperativeGrid => facts
+            seismic_ir::schedule::LaunchParticipation::CooperativeGrid => specs
                 .properties
                 .cooperative_launch
                 .holds()
@@ -204,7 +286,7 @@ impl seismic_ir::physical_target::PhysicalDialect for Cuda {
 
     const NAME: BackendName = BackendName::Cuda;
     type Intrinsic = CudaIntrinsic;
-    type Facts = CudaFacts;
+    type DeviceInfo = CudaDeviceInfo;
 
     fn write_intrinsic_identity(
         intrinsic: &CudaIntrinsic,
@@ -282,7 +364,7 @@ impl seismic_ir::physical_target::PhysicalDialect for Cuda {
     }
 
     fn intrinsic_numerics(
-        _facts: &Self::Facts,
+        _specs: &Self::DeviceInfo,
         signature: &seismic_lang::registry::IntrinsicSignature,
         _intrinsic: &Self::Intrinsic,
     ) -> seismic_ir::physical_target::IntrinsicNumericalSemantics {
@@ -331,13 +413,13 @@ pub(crate) fn native_launch_constraints(
     _kernel: &seismic_ir::kernel::Kernel<Cuda>,
     native: &seismic_native_target::NativeKernelDescription<Cuda>,
 ) -> Vec<seismic_lang::expr::BoolExpr> {
-    let facts = target.facts();
+    let specs = target.device_info();
     let threads = arena.nat_product(&launch.workgroup);
     let blocks = arena.nat_product(&launch.grid);
     let one = arena.nat(1);
     let resident =
         active_blocks_expression(arena, &native.properties, threads, locals.workgroup_bytes);
-    let multiprocessors = arena.nat(facts.properties.units.get());
+    let multiprocessors = arena.nat(specs.properties.units.get());
     let capacity = arena.nat_mul(multiprocessors, resident);
     let mut constraints = vec![arena.nat_cmp(seismic_lang::expr::CmpOp::Ge, resident, one)];
     if launch.descriptor == CudaLaunchMode::CooperativeGrid {
@@ -346,8 +428,8 @@ pub(crate) fn native_launch_constraints(
     constraints
 }
 
-pub(crate) fn addressable_resources(facts: &CudaFacts) -> Vec<AddressableResourceClass> {
-    match facts.tensor_memory {
+pub(crate) fn addressable_resources(specs: &CudaDeviceInfo) -> Vec<AddressableResourceClass> {
+    match specs.tensor_memory {
         profile::TensorMemory::Unavailable => Vec::new(),
         profile::TensorMemory::Tcgen05 {
             columns,
@@ -519,17 +601,17 @@ pub(crate) fn lower_semantic_intrinsic(
 }
 
 impl seismic_native_target::NativeCompiler<Cuda> for CudaNativeCompiler {
-    type Context = ();
+    type Context = CudaPtxPrograms;
     type Candidate = NativeCandidate;
     type Handle = CompiledKernel;
     fn form(
         &self,
-        _context: &Self::Context,
+        programs: &Self::Context,
         target: &DeviceDescription<Cuda>,
         kernel: &seismic_ir::kernel::Kernel<Cuda>,
         layout: &seismic_ir::physical_target::KernelEmissionLayout,
     ) -> Result<Self::Candidate, NativeCompilationError> {
-        compile::compile_kernel(target, kernel, layout)
+        compile::compile_kernel(programs, target, kernel, layout)
     }
     fn reflect(
         &self,
@@ -539,8 +621,10 @@ impl seismic_native_target::NativeCompiler<Cuda> for CudaNativeCompiler {
         candidate: Self::Candidate,
     ) -> Result<NativeKernelReflection<Cuda, Self::Handle>, NativeCompilationError> {
         let reflection_started = Instant::now();
-        let context = candidate.module.context.clone();
-        let function = candidate.function;
+        let (program, position) = candidate.formed.entry(&candidate.entry);
+        let program = program.clone();
+        let context = program.program().context().clone();
+        let function = program.program().function(position);
         let attribute = |key| {
             crate::driver::function_attribute(&context, function, key)
                 .map_err(|error| NativeCompilationError::ToolchainFailure(error.to_string()))
@@ -559,7 +643,7 @@ impl seismic_native_target::NativeCompiler<Cuda> for CudaNativeCompiler {
         let max_dynamic_shared = nonnegative("maximum dynamic shared bytes", attribute(8)?)?;
         if max_threads == 0 || registers == 0 {
             return Err(NativeCompilationError::MalformedToolchainOutput(
-                "CUDA function reflection omitted a required resource fact".into(),
+                "CUDA function reflection omitted a required resource property".into(),
             ));
         }
         let max_threads_u32 = u32::try_from(max_threads).map_err(|_| {
@@ -598,7 +682,7 @@ impl seismic_native_target::NativeCompiler<Cuda> for CudaNativeCompiler {
                     )
                 })?;
         }
-        let cluster = if target.facts().compute_capability.major >= 9 {
+        let cluster = if target.device_info().compute_capability.major >= 9 {
             let required = attribute(10)?;
             let width = attribute(11)?;
             let height = attribute(12)?;
@@ -631,15 +715,13 @@ impl seismic_native_target::NativeCompiler<Cuda> for CudaNativeCompiler {
             NativeClusterDomain::NotApplicable
         };
         let mut modes = vec![CudaLaunchMode::Independent];
-        if target.facts().properties.cooperative_launch.holds() {
+        if target.device_info().properties.cooperative_launch.holds() {
             modes.push(CudaLaunchMode::CooperativeGrid);
         }
         let handle = CompiledKernel {
-            module: candidate.module,
-            function,
+            program,
+            function: position,
             layout: candidate.layout,
-            image: candidate.image,
-            entry: candidate.entry,
             configured_dynamic_shared_bytes: candidate.configured_dynamic_shared_bytes,
         };
         let description = NativeKernelDescription {

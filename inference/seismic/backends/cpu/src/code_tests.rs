@@ -1,5 +1,5 @@
-//! JIT code freed with its last kernel is reused for the next kernel
-//! compiled; every participant must run the code written there last.
+//! Program code freed with its last kernel is reused for the next kernel
+//! loaded; every participant must run the code written there last.
 use crate::workers::{LaunchFrame, Workers};
 use crate::{compile, open::open_quota, Cpu};
 use seismic_ir::construction::Construction;
@@ -36,7 +36,7 @@ fn constant_writer(
     let output = construction.view(output, representation);
     let mut builder = construction.portable_kernel(
         &mut arena,
-        target.facts(),
+        target.device_info(),
         target.addressable_resources(),
         target.vectors(),
     );
@@ -48,7 +48,7 @@ fn constant_writer(
     let kernel = &construction.kernels()[0];
     let emission = target.kernel_emission_layout(kernel);
     (
-        compile::compile_kernel(target, kernel, &emission).unwrap(),
+        compile::compile_kernel(&crate::toolchain::test_programs(target), target, kernel, &emission).unwrap(),
         emission,
     )
 }
@@ -57,8 +57,10 @@ fn constant_writer(
 fn every_participant_runs_the_kernel_last_compiled_at_a_reused_code_address() {
     let opened = open_quota().unwrap();
     let target = &opened.device;
-    let mut workers = Workers::host(std::thread::available_parallelism().unwrap()).unwrap();
+    let mut workers = Workers::new(std::thread::available_parallelism().unwrap().get()).unwrap();
     let workgroups = workers.count() as u64 * 64;
+    let scratch: std::sync::Arc<dyn seismic_memory::entry::Entry> =
+        std::sync::Arc::new(seismic_memory::entry::Tally::unbounded(seismic_topology::StoreIdentity::HostRam));
     for round in 0..256u32 {
         // Each round's kernel differs from the last only in its constant,
         // so it is the same size and is usually placed where the last one,
@@ -82,7 +84,7 @@ fn every_participant_runs_the_kernel_last_compiled_at_a_reused_code_address() {
             results: std::ptr::null_mut(),
         };
         workers
-            .run(native.kernel.entry, &frame, workgroups, 1, 0, 0, 0)
+            .run(&scratch, native.kernel.entry, &frame, workgroups, 1, 0, 0, 0)
             .unwrap();
         let stale = output.iter().filter(|written| **written != value).count();
         assert_eq!(

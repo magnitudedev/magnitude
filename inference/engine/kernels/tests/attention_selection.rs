@@ -2,12 +2,14 @@
 // the keys whose block (`block_rows` keys, in the row's key order) its bitmap
 // sets. The portable body against the host model, and every backend this
 // host opens against both, over rows of two sequences sharing query tiles,
-// with split and unsplit key partitions.
+// with split and unsplit key partitions; over a stored-key history, Vulkan's
+// vector form too, which reads the bitmap per key.
 
 mod common;
+mod declared;
 
 use magnitude_kernels::attention_prefill;
-use seismic::{BackendName, Device, Element, NativeSpecialization, SlabRegion, SlabTensor, Tensor};
+use seismic::{BackendName, Device, Element, NativeSpecialization, SlabRegion, Tensor};
 
 include!("attention_common/fixtures.rs");
 
@@ -22,16 +24,15 @@ fn bitmap(rows: usize, words: usize, seed: u64) -> Vec<u32> {
         .collect()
 }
 
-fn reads(bits: &[u32], words: usize) -> impl Fn(usize, usize) -> bool + '_ {
+fn reads(bits: &[u32], words: usize, block_rows: usize) -> impl Fn(usize, usize) -> bool + '_ {
     move |row, ordinal| {
-        let block = ordinal / BLOCK_ROWS;
+        let block = ordinal / block_rows;
         block / 32 < words && bits[row * words + block / 32] >> (block % 32) & 1 != 0
     }
 }
 
 fn portable(case: &Case, bits: &[u32], words: usize) -> Vec<f32> {
     use seismic_lang::{
-        checked::{SourceFile},
         entry::ElementBindings,
         failure::SourceTermination,
         interp::{Arg, Interpreter, OutcomeValue, TensorData},
@@ -39,15 +40,7 @@ fn portable(case: &Case, bits: &[u32], words: usize) -> Vec<f32> {
         registry,
         types::DType,
     };
-    let mut sources = seismic_std::sources();
-    for (path, text) in [
-        ("attention.seismic", include_str!("../kernels/attention.seismic")),
-        ("functions.seismic", include_str!("../kernels/functions.seismic")),
-        ("rounding.seismic", include_str!("../kernels/rounding.seismic")),
-    ] {
-        sources.push(SourceFile { path: path.into(), text: text.into() });
-    }
-    let module = crate::common::check(sources);
+    let module = crate::common::kernels();
     let logical = module
         .entry(
             module.entry_named("attention_prefill").unwrap(),
@@ -87,7 +80,7 @@ fn portable(case: &Case, bits: &[u32], words: usize) -> Vec<f32> {
         tensor(DType::BF16, vec![t, kv, w], floats(&case.history_value)),
         // Half-split leading rotary pairs, no output rotary, own values, no
         // key rounding.
-        tensor(DType::I32, vec![0, 0, 0, 0, 0, 0], Vec::new()),
+        tensor(DType::I32, vec![0, 0, 0, 0, 0, 0, 0], Vec::new()),
         Arg::Scalar(ReferenceScalar::F32(case.epsilon.to_bits())),
         Arg::Scalar(ReferenceScalar::F32(case.scale.to_bits())),
         Arg::Scalar(ReferenceScalar::I32(0)),
@@ -107,25 +100,44 @@ fn portable(case: &Case, bits: &[u32], words: usize) -> Vec<f32> {
     (0..gated.element_count()).map(|index| gated.read(index).unwrap() as f32).collect()
 }
 
-fn native(device: &Device, specialization: &NativeSpecialization, case: &Case, bits: &[u32], words: usize) -> Vec<f32> {
+/// `case` as a stored-key history (VK = 1): its values are its keys, a fresh
+/// row's the prepared key.
+fn stored_key(case: &Case) -> Case {
+    let Geometry { kv, .. } = case.geometry;
+    let w = case.geometry.w();
+    let mut value = Vec::new();
+    for row in 0..case.rows {
+        for head in 0..kv {
+            value.extend(case.prepare(&case.key[(row * kv + head) * w..][..w], &case.key_norm, row));
+        }
+    }
+    Case { value, history_value: case.history_key.clone(), ..case.clone() }
+}
+
+fn native(
+    device: &Device,
+    specialization: &NativeSpecialization,
+    case: &Case,
+    bits: &[u32],
+    words: usize,
+    block_rows: usize,
+    stored: bool,
+) -> Vec<f32> {
     let Geometry { kv, g, p, .. } = case.geometry;
     let (m, w, t) = (case.rows, case.geometry.w(), case.history_rows);
-    let kernel = attention_prefill::native_for_device_with(
-        device,
-        attention_prefill::Elements { A: Element::bf16() },
-        &dense_statics(specialization.clone().with_static("SK", 0)),
-    )
-    .unwrap();
+    let entry = attention_prefill::native_entry_with(attention_prefill::Elements { A: Element::bf16() });
+    let specialization =
+        declared::declared_at(device, &entry, &dense_statics(specialization.clone().with_static("SK", 0))).unwrap();
+    let kernel = entry.prepare(device, &specialization).unwrap();
+    let charges = seismic::Charges::tally(device);
     let (selected_rows, selected) = no_picks(device, m, kv, w);
     let plane = |values: &[f32]| {
-        let mut slabs = SlabTensor::new(
+        let slabs = crate::common::slab_tensor(
             device,
             t as u64,
             t as u64,
-            vec![SlabRegion { element: Element::bf16(), row_shape: vec![kv as u64, w as u64] }],
-        )
-        .unwrap();
-        slabs.add_slab().unwrap();
+            &vec![SlabRegion { element: Element::bf16(), row_shape: vec![kv as u64, w as u64] }]);
+        slabs.add_slab(seismic::SlabFill::Zeroed).unwrap();
         slabs
             .region_rows(0, 0, t as u64)
             .unwrap()
@@ -135,20 +147,26 @@ fn native(device: &Device, specialization: &NativeSpecialization, case: &Case, b
         (slabs, logical)
     };
     let (_key_slabs, mut history_key) = plane(&case.history_key);
-    let (_value_slabs, mut history_value) = plane(&case.history_value);
+    // A stored-key history holds the key plane alone.
+    let (_value_slabs, mut history_value) = if stored {
+        (None, bf16_tensor(device, &[0, kv, w], &[]))
+    } else {
+        let (slabs, plane) = plane(&case.history_value);
+        (Some(slabs), plane)
+    };
     let selection = Tensor::from_host(
-        device,
+        &charges,
         Element::u32(),
         &[m as u64, words as u64],
         &bits.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>(),
     )
     .unwrap();
     let result = kernel
-        .call(attention_prefill::Args {
+        .call(&charges, attention_prefill::Args {
             query: &bf16_tensor(device, &[m, kv * g, 2 * w], &case.query_gate),
             gate: &bf16_tensor(device, &[m, kv * g, 0], &[]),
             key: &bf16_tensor(device, &[1, m, kv * w], &case.key),
-            value: &bf16_tensor(device, &[1, m, kv * w], &case.value),
+            value: &bf16_tensor(device, &[usize::from(!stored), m, kv * w], if stored { &[] } else { case.value.as_slice() }),
             query_norm: &f32_tensor(device, &[1, w], &case.query_norm),
             key_norm: &f32_tensor(device, &[1, w], &case.key_norm),
             value_norm: &f32_tensor(device, &[0, w], &[]),
@@ -161,12 +179,18 @@ fn native(device: &Device, specialization: &NativeSpecialization, case: &Case, b
             fresh: &i32_tensor(device, &[m, 2], &case.fresh),
             destinations: &i32_tensor(device, &[m], &case.destinations),
             selection: &selection,
-            block_slots: &block_slots(device, BLOCK_ROWS),
+            block_slots: &block_slots(device, block_rows),
             selected_rows: &selected_rows,
             selected: &selected,
             history_key: &mut history_key,
             history_value: &mut history_value,
-            form: &dense_layout(device),
+            form: &Tensor::from_host(
+                &charges,
+                Element::i32(),
+                &[0, 0, 0, 0, u64::from(stored), 0, 0],
+                &[],
+            )
+            .unwrap(),
             epsilon: case.epsilon,
             scale: case.scale,
             gate_function: 0,
@@ -203,14 +227,41 @@ fn specializations(device: &Device, geometry: Geometry, words: usize) -> Vec<(St
                 BackendName::Metal => base
                     .with_param("QT", query_tile)
                     .with_param("HEADS", (geometry.g.next_power_of_two() as u64).min(16))
-                    .with_param("DIRECT", 0),
-                BackendName::Vulkan => base.with_param("ROWS", 64),
-                _ => base.with_param("QT", query_tile),
-            }
-            .with_param("SPLIT_GROUPS", split);
+                    .with_param("DIRECT", 0)
+                    .with_param("KEYS", 8)
+                    .with_param("SPLIT_GROUPS", split),
+                // A WorkList prefill over a history with values of its own
+                // runs in Vulkan's matrix form alone (its vector form is
+                // declared for stored keys).
+                BackendName::Vulkan => vulkan_prefill_matrix(64, if split == 1 { 128 } else { split })
+                    .into_iter()
+                    .fold(base, |s, (name, value)| s.with_param(name, value)),
+                _ => base.with_param("QT", query_tile).with_param("SPLIT_GROUPS", split),
+            };
             (format!("{backend:?} QT={query_tile} SPLIT_GROUPS={split}"), specialization)
         })
         .collect()
+}
+
+/// Vulkan's configurations over a stored-key history (VK = 1), where its
+/// vector form is declared: two of the vector form, which reads the bitmap
+/// per key, and the matrix form beside them.
+fn stored_key_specializations(device: &Device, geometry: Geometry, words: usize) -> Vec<(String, NativeSpecialization)> {
+    if device.backend() != BackendName::Vulkan {
+        return Vec::new();
+    }
+    let base = qwen_form(statics(geometry), geometry).with_static("B", words as u64).with_static("VK", 1);
+    [
+        ("vector SPAN=32 PARTS=16 SIMDS=4", vulkan_prefill_vector(32, 16, 4)),
+        ("vector SPAN=64 PARTS=8 SIMDS=8", vulkan_prefill_vector(64, 8, 8)),
+        ("matrix", vulkan_prefill_matrix(64, 256)),
+    ]
+    .into_iter()
+    .map(|(name, params)| {
+        let specialization = params.into_iter().fold(base.clone(), |s, (name, value)| s.with_param(name, value));
+        (format!("Vulkan stored-key {name}"), specialization)
+    })
+    .collect()
 }
 
 fn check(label: &str, actual: &[f32], expected: &[f32]) {
@@ -233,21 +284,29 @@ fn portable_worklist_prefill_reads_only_selected_blocks() {
     let (_, case) = case();
     let words = 3;
     let bits = bitmap(case.rows, words, 5);
-    let expected = case.expected_reading(&reads(&bits, words)).0;
+    let expected = case.expected_reading(&reads(&bits, words, BLOCK_ROWS)).0;
     check("portable", &portable(&case, &bits, words), &expected);
 }
 
 #[test]
 fn native_worklist_prefill_reads_only_selected_blocks() {
     let (geometry, case) = case();
-    for (words, seed) in [(3usize, 5u64), (1, 7)] {
-        // One word covers 32 blocks: keys past them are not read.
+    for (block_rows, words, seed) in [(BLOCK_ROWS, 3usize, 5u64), (BLOCK_ROWS, 1, 7), (1, 11, 9), (1, 5, 11)] {
+        // Smaller `words` covers fewer blocks: keys past them are not read.
         let bits = bitmap(case.rows, words, seed);
-        let expected = case.expected_reading(&reads(&bits, words)).0;
+        let expected = case.expected_reading(&reads(&bits, words, block_rows)).0;
         for device in devices() {
             for (config, specialization) in specializations(&device, geometry, words) {
-                let actual = native(&device, &specialization, &case, &bits, words);
-                check(&format!("{config} words={words}"), &actual, &expected);
+                let actual = native(&device, &specialization, &case, &bits, words, block_rows, false);
+                check(&format!("{config} br={block_rows} words={words}"), &actual, &expected);
+            }
+        }
+        let stored = stored_key(&case);
+        let expected = stored.expected_reading(&reads(&bits, words, block_rows)).0;
+        for device in devices() {
+            for (config, specialization) in stored_key_specializations(&device, geometry, words) {
+                let actual = native(&device, &specialization, &stored, &bits, words, block_rows, true);
+                check(&format!("{config} br={block_rows} words={words}"), &actual, &expected);
             }
         }
     }

@@ -12,8 +12,10 @@ use std::rc::Rc;
 
 const LIMITS: TuningLimits = TuningLimits {
     max_rows: 512,
+    max_pass_rows: 512,
     max_projected_rows: 8,
     context_tokens: 16384,
+    image_cells: 0,
 };
 
 /// What a demand walk collects for `case` alone, decoding without drafting:
@@ -24,9 +26,10 @@ fn fixture_invocations<T: EntryTuning>(
     statics: &NativeSpecialization,
     limits: TuningLimits,
 ) -> super::super::specialization::InvocationDemand {
-    let terms = workload::terms(limits, &[]);
+    let terms = workload::terms(limits, &[], false);
     let mut demand = super::super::specialization::InvocationDemand {
         units: HashMap::new(),
+        served_rows: HashMap::new(),
         objective: Objective::new(terms),
     };
     fixture_add(&mut demand, case, statics, limits);
@@ -45,6 +48,7 @@ fn fixture_add<T: EntryTuning>(
         demand.objective.terms.clone(),
         None,
         limits.max_rows,
+        limits.max_pass_rows,
     );
     let mut representatives = case
         .points(limits)
@@ -106,7 +110,7 @@ fn a_units_share_is_its_mean_fraction_of_every_terms_time() {
 #[test]
 fn launches_reach_the_points_at_their_rows_sequences_and_histories() {
     use crate::programs::invocation_demand::{InvocationCounts, Launch};
-    let mut objective = Objective::new(workload::terms(LIMITS, &[]));
+    let mut objective = Objective::new(workload::terms(LIMITS, &[], false));
     objective.measured = vec![1.; objective.terms.len()];
     let mut counts = InvocationCounts::default();
     let launch = |term, rows, sequences, history| Launch {
@@ -114,6 +118,7 @@ fn launches_reach_the_points_at_their_rows_sequences_and_histories() {
         rows,
         sequences,
         history,
+        projected: rows,
     };
     counts.launch(launch(0, 8, 8, 1024), 2.);
     counts.launch(launch(1, 8, 1, 4096), 1.);
@@ -171,17 +176,63 @@ fn launches_reach_the_points_at_their_rows_sequences_and_histories() {
     );
 }
 
-/// The requirement of the test units: `alpha` rounding steps of `bf16`.
-fn steps(alpha: f64) -> seismic::NumericalRequirement {
-    seismic::NumericalRequirement::RoundingSteps {
-        alpha,
+#[test]
+fn apply_invocation_counts_retains_65536_without_timing_262144_witness() {
+    use crate::programs::invocation_demand::{InvocationCounts, Launch};
+    let limits = TuningLimits {
+        context_tokens: 262144,
+        ..LIMITS
+    };
+    let mut objective = Objective::new(workload::terms(limits, &[], false));
+    objective.measured = vec![1.; objective.terms.len()];
+    let mut counts = InvocationCounts::default();
+    counts.launch(
+        Launch {
+            term: 0,
+            rows: 512,
+            sequences: 1,
+            history: 65536,
+            projected: 512,
+        },
+        1.,
+    );
+    let mut points = with_contexts(limits, None, vec![row_point(512, 1.)]);
+    apply_invocation_counts(&mut points, &counts, &objective);
+    let weight_of = |label: &str| {
+        points
+            .iter()
+            .find(|point| point.label == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .weight
+    };
+    assert!(weight_of("m512-c65536") > 0., "workload max history 65536 must be timed directly");
+    assert_eq!(
+        weight_of("m512-c262144"),
+        0.,
+        "262144 context witness must not receive timing weight from <= 65536 workload launches"
+    );
+}
+
+/// The requirement of the test units: `margin_bits` over `bf16` weights and
+/// `bf16` activations.
+fn steps(margin_bits: f64) -> seismic::NumericalRequirement {
+    seismic::NumericalRequirement::FidelityMargin {
+        margin_bits,
         activation: Some(DType::BF16),
+        weight_noise: Element::bf16().relative_rounding_noise(),
     }
 }
 
+fn bf16_allowance(margin_bits: f64) -> f64 {
+    let b_w = Element::bf16().relative_rounding_noise().unwrap();
+    let b_sto = (b_w * b_w + seismic::BF16_ROUNDING_RMS * seismic::BF16_ROUNDING_RMS).sqrt();
+    let b_model = b_sto.max(seismic::BF16_ROUNDING_RMS);
+    2.0f64.powf(-margin_bits) * b_model.sqrt()
+}
+
 /// A candidate's measurement at `point`, made under the key `variant`: its
-/// one `bf16` result is `ratio` rounding steps from the default's.
-fn observation(point: &str, variant: u64, ratio: f64) -> seismic::NumericalObservation {
+/// one `bf16` result has relative RMS error `eps` from the default's.
+fn observation(point: &str, variant: u64, eps: f64) -> seismic::NumericalObservation {
     seismic::NumericalObservation {
         point: point.into(),
         key: seismic::LaunchKey {
@@ -196,12 +247,12 @@ fn observation(point: &str, variant: u64, ratio: f64) -> seismic::NumericalObser
                 differing: 64,
                 exact_mismatches: 0,
                 non_finite_mismatches: 0,
-                error_power: ratio * ratio,
-                reference_power: 64.,
-                maximum_absolute_error: ratio,
+                error_power: 64.0 * eps * eps,
+                reference_power: 64.0,
+                maximum_absolute_error: eps,
                 step_power: vec![seismic::StepPower {
                     dtype: DType::BF16,
-                    power: 1.,
+                    power: 64.0 * seismic::BF16_ROUNDING_RMS * seismic::BF16_ROUNDING_RMS,
                 }],
             }),
         }]],
@@ -226,7 +277,7 @@ fn demanded_cache_requires_selected_native_default_evidence_for_every_case() {
         entry: "fixture".into(),
         backend: "fixture".into(),
         points: Vec::new(),
-        requirement: steps(8.),
+        requirement: steps(seismic::MARGIN_BITS),
         observations: Vec::new(),
         served: vec![default, overall.clone()],
         reselection: None,
@@ -249,38 +300,44 @@ fn demanded_cache_requires_selected_native_default_evidence_for_every_case() {
         coverage: None,
         default_launches: Vec::new(),
     };
-    assert!(ChosenEvidence::of(&result).qualified_at(&shapes).is_err());
+    assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_err());
+    // When the promoted candidate is the validation reference itself, it is
+    // exact against itself and owes no self-observations across served shapes
+    // (including zero-demand witnesses), while still requiring measurement,
+    // promotion, and no failing observations.
+    assert!(ChosenEvidence::of(&result).qualified_at(&shapes, true).is_ok());
     result
         .observations
-        .push(observation(&shapes[0].label, 4, 2.));
+        .push(observation(&shapes[0].label, 4, 0.005));
     result.configurations[0].observations.push(0);
     assert!(
-        ChosenEvidence::of(&result).qualified_at(&shapes).is_err(),
+        ChosenEvidence::of(&result).qualified_at(&shapes, false).is_err(),
         "untimed cases remain required"
     );
     // Another candidate's measurement at the untimed case is not the
     // selected one's.
     result
         .observations
-        .push(observation(&shapes[1].label, 8, 2.));
-    assert!(ChosenEvidence::of(&result).qualified_at(&shapes).is_err());
+        .push(observation(&shapes[1].label, 8, 0.005));
+    assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_err());
     result.configurations[0].observations.push(1);
-    assert!(ChosenEvidence::of(&result).qualified_at(&shapes).is_ok());
-    // Evidence at every case is not admission: one measurement beyond α
-    // disqualifies the choice.
-    result.observations[1] = observation(&shapes[1].label, 4, 8.5);
+    assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_ok());
+    // Evidence at every case is not admission: one measurement beyond
+    // margin disqualifies the choice.
+    result.observations[1] = observation(&shapes[1].label, 4, 0.05);
     assert!(
         ChosenEvidence::of(&result)
-            .qualified_at(&shapes)
+            .qualified_at(&shapes, false)
             .unwrap_err()
-            .contains("error ratio 8.5 exceeds alpha 8")
+            .contains("exceeds allowance")
     );
-    result.observations[1] = observation(&shapes[1].label, 4, 2.);
+    result.observations[1] = observation(&shapes[1].label, 4, 0.005);
     // A choice its search never promoted has no confirmation or coverage.
     let promoted = result.served.pop().unwrap();
-    assert!(ChosenEvidence::of(&result).qualified_at(&shapes).is_err());
+    assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_err());
+    assert!(ChosenEvidence::of(&result).qualified_at(&shapes, true).is_err());
     result.served.push(promoted);
-    assert!(ChosenEvidence::of(&result).qualified_at(&shapes).is_ok());
+    assert!(ChosenEvidence::of(&result).qualified_at(&shapes, false).is_ok());
 
     // A recorded canonical fallback is usable without that evidence, unless
     // the canonical artifact itself was rejected.
@@ -321,6 +378,7 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
     let mtp = readout::PreparedProjectionTuning {
         scope: magnitude_family_contracts::WeightScope::Target,
         kind: magnitude_family_contracts::WeightKind::Output,
+        rows: None,
         columns: None,
         indexed: false,
         softcap: 0.0,
@@ -343,6 +401,32 @@ fn draft_readout_tuning_preserves_the_complete_artifact_vocabulary() {
         assert_eq!(
             statics.iter().find(|(name, _)| *name == "V").unwrap().1,
             vocabulary
+        );
+    }
+
+    // Compute-sharded readout over a physically `AxisSlice::Full` output.weight:
+    // both `HeadRowsTuning` and `SelectedRowsTuning` must specialize `V` to the
+    // declared `rows` shard width (e.g. `active_vocabulary()`), never the full
+    // physical `output.weight` row count.
+    let shard_vocab = vocabulary / 2;
+    let sharded_head = readout::HeadRowsTuning {
+        rows: Some(shard_vocab),
+        ..separate
+    };
+    let sharded_selected = readout::SelectedRowsTuning {
+        norm: Element::f16(),
+        weight: Element::f16(),
+        activation: Element::bf16(),
+        epsilon: 1e-6,
+        rows: Some(shard_vocab),
+    };
+    for statics in [
+        sharded_head.statics(&inputs).unwrap(),
+        sharded_selected.statics(&inputs).unwrap(),
+    ] {
+        assert_eq!(
+            statics.iter().find(|(name, _)| *name == "V").unwrap().1,
+            shard_vocab
         );
     }
 }
@@ -383,7 +467,8 @@ fn stored_cpu_choice_accepts_device_owned_parameters() {
         .with_param("cpu.workers.1", 0);
     let declared = seismic::generated::native_implementation_for_backend::<shape_rows::Entry>(BackendName::Cpu)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .at_device(device.properties());
     assert!(
         matches!(declared.validate(&choice), Err(seismic::NativeSpecializationError::UnknownParameter(_))),
         "the declaration names no Seismic-owned parameter"
@@ -402,6 +487,7 @@ fn stored_cpu_choice_accepts_device_owned_parameters() {
 fn the_mandatory_phase_forms_the_untuned_entries_the_count_met() {
     let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
         .unwrap();
+    let charges = seismic::Charges::tally(&device);
     let mut spec =
         crate::native::specialization::Specializer::count_untuned(&device, Default::default());
     for (element, bindings) in [
@@ -424,7 +510,7 @@ fn the_mandatory_phase_forms_the_untuned_entries_the_count_met() {
     };
     let recorder = Recorder::default();
     let tuner = Tuner::count(
-        &device,
+        &charges,
         TuningContext {
             definition: &definition,
             weights: &ZeroTuningWeights,
@@ -434,22 +520,132 @@ fn the_mandatory_phase_forms_the_untuned_entries_the_count_met() {
             settings: TuningSettings::STANDARD,
         },
         LIMITS,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         Default::default(),
     );
     let tuner = tuner.census(untuned).unwrap();
     assert!(matches!(
         recorder.0.borrow().as_slice(),
-        [TuningEvent::Untuned { programs: 2, .. }]
+        [
+            TuningEvent::Compiling { completed: 0, total: 2 },
+            TuningEvent::Compiling { completed: 2, total: 2 },
+            TuningEvent::Untuned { programs: 2, .. },
+        ]
     ));
     assert!(tuner.search().unwrap().conclude().is_empty());
+}
+
+/// Regression check for Issue #371: `Specializer::form` in `Mode::CountUntuned`
+/// must collect zero-parameter `tuned*` entries (such as `vision_patch_stem` /
+/// `vision_linear` on Vulkan or `routed_group` on CPU) into `UntunedEntries`
+/// without duplicating parameterized units that `Tuner::tune` already tracks.
+#[test]
+fn count_untuned_records_zero_parameter_tuned_entries_without_duplicating_parameterized_units() {
+    use super::routed::{RoutedGroupTuning, RoutedShape};
+    use crate::native::specialization::{Specializer, Tuning};
+
+    let device = crate::test_support::open_backend(
+        &seismic::Devices::discover(&[]).unwrap(),
+        BackendName::Cpu,
+    )
+    .unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let recorder = Recorder::default();
+    let dense_impl = dense_output_implementation(&device);
+    let dense_statics = [("DS", 0)]
+        .into_iter()
+        .fold(NativeSpecialization::new(), |spec, (name, value)| {
+            spec.with_static(name, value)
+        });
+    let parameterized_case = FakeCase::new(&dense_impl, &dense_statics, "parameterized");
+    let invocations = fixture_invocations(&parameterized_case, &dense_statics, LIMITS);
+    let tuner = Tuner::count(
+        &charges,
+        TuningContext {
+            definition: &definition,
+            weights: &ZeroTuningWeights,
+            observer: &recorder,
+            cache: None,
+            numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+            settings: TuningSettings::STANDARD,
+        },
+        LIMITS,
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+        invocations,
+    );
+    let mut tuning = Tuning::Tuner(tuner);
+    let mut spec = Specializer::count_untuned(&device, Default::default());
+
+    let group_case = RoutedGroupTuning {
+        shape: RoutedShape {
+            hidden: 64,
+            experts: 8,
+            selected: 2,
+            features: 64,
+            shared: 0,
+        },
+        layers: 1,
+    };
+    // `routed_group` declares no tuning parameters on CPU: both `tuned` and
+    // `tuned_ranges` must collect it into `UntunedEntries` (deduplicated once).
+    assert!(spec.tuned(&mut tuning, &group_case).unwrap().is_none());
+    assert!(
+        spec.tuned_ranges(&mut tuning, 1..9, group_case)
+            .unwrap()
+            .is_none()
+    );
+    // `dense_output` (`FakeCase`) declares tuning parameters on CPU:
+    // `Tuner::count` tracks it, so `UntunedEntries` must NOT duplicate it.
+    assert!(
+        spec.tuned(&mut tuning, &parameterized_case)
+            .unwrap()
+            .is_none()
+    );
+
+    let untuned = spec.into_untuned();
+    assert_eq!(
+        untuned.len(),
+        1,
+        "expected exactly one untuned formation for zero-parameter routed_group"
+    );
+    assert!(
+        untuned
+            .formed()
+            .iter()
+            .any(|request| request.entry == "routed_group"),
+        "expected routed_group request in UntunedEntries"
+    );
+    assert!(
+        !untuned
+            .formed()
+            .iter()
+            .any(|request| request.entry == "dense_output"),
+        "parameterized dense_output must not be duplicated in UntunedEntries"
+    );
+    let tuner = tuning.into_tuner().census(untuned).unwrap();
+    assert!(
+        recorder
+            .0
+            .borrow()
+            .iter()
+            .any(|event| matches!(event, TuningEvent::Untuned { programs: 1, .. })),
+        "expected census to form the zero-parameter tuned entry via UntunedEntries: {:?}",
+        recorder.0.borrow()
+    );
+    drop(tuner);
 }
 
 #[test]
 fn the_tuning_cache_key_is_what_a_result_is_valid_for() {
     let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
         .unwrap();
-    let measured = |shapes: &[PointShape], activation, budget: Duration| {
+    let measured = |shapes: &[PointShape], activation| {
         tuning_key_material(
             &device,
             "dense_output",
@@ -458,12 +654,9 @@ fn the_tuning_cache_key_is_what_a_result_is_valid_for() {
             "same-implementation",
             activation,
             shapes,
-            budget,
         )
     };
-    let budgeted =
-        |shapes: &[PointShape], budget: Duration| measured(shapes, Some(DType::BF16), budget);
-    let key = |shapes: &[PointShape]| budgeted(shapes, STANDARD_TUNING_BUDGET);
+    let key = |shapes: &[PointShape]| measured(shapes, Some(DType::BF16));
     let shapes = row_points(LIMITS);
     // Weights and order steer how a search spends its time, not what its
     // result is valid for.
@@ -486,13 +679,8 @@ fn the_tuning_cache_key_is_what_a_result_is_valid_for() {
         "comparison {} steps Some(BF16)\n",
         seismic::COMPARISON_VERSION
     )));
-    assert_ne!(
-        key(&shapes),
-        measured(&shapes, Some(DType::F16), STANDARD_TUNING_BUDGET)
-    );
-    assert!(!key(&shapes).contains("profile") && !key(&shapes).contains("alpha"));
-    // A result searched within one budget is never read under another.
-    assert_ne!(key(&shapes), budgeted(&shapes, STANDARD_TUNING_BUDGET * 2));
+    assert_ne!(key(&shapes), measured(&shapes, Some(DType::F16)));
+    assert!(!key(&shapes).contains("profile") && !key(&shapes).contains("margin"));
 }
 
 #[test]
@@ -636,7 +824,7 @@ fn numerical_histories_include_witnesses_and_the_window_limit() {
     assert_eq!(labels(Some(16384)), whole);
     assert_eq!(labels(Some(65536)), whole);
     let windowed = with_contexts(LIMITS, Some(1024), row_points(LIMITS));
-    assert_eq!(windowed.len(), TUNING_ROWS.len() * 3);
+    assert_eq!(windowed.len(), row_points(LIMITS).len() * 3);
     assert!((windowed.iter().map(|point| point.weight).sum::<f64>() - 1.0).abs() < 1e-12);
     // The window's lengths of one row point are its class, each row class
     // keeping the share it has at any history.
@@ -677,7 +865,7 @@ fn attention_points_cross_rows_with_served_contexts() {
     let points = attention_points(LIMITS);
     assert_eq!(
         points.len(),
-        TUNING_ROWS.len() * 4,
+        row_points(LIMITS).len() * 4,
         "all numerical histories through the served context"
     );
     assert!(points.iter().all(|point| point.context.unwrap() <= 16384));
@@ -689,8 +877,10 @@ fn attention_points_cross_rows_with_served_contexts() {
     assert!((points.iter().map(|point| point.weight).sum::<f64>() - 1.0).abs() < 1e-12);
     let short = attention_points(TuningLimits {
         max_rows: 1,
+        max_pass_rows: 1,
         max_projected_rows: 1,
         context_tokens: 128,
+        image_cells: 0,
     });
     assert_eq!(
         short.iter().map(|p| p.context.unwrap()).collect::<Vec<_>>(),
@@ -776,6 +966,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -792,8 +983,10 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
     };
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
     let statics = [("H", 8), ("F", 16), ("DS", 0), ("DB", 0)]
@@ -801,20 +994,20 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
         .fold(NativeSpecialization::new(), |spec, (name, value)| {
             spec.with_static(name, value)
         });
-    // The prerequisite's search promotes another BATCH_FROM (arithmetic);
+    // The prerequisite's search promotes another LANES (arithmetic);
     // TALL (not arithmetic) is the dependant's own to search.
     let mut prerequisite = FakeCase::new(&implementation, &statics, "prerequisite");
-    prerequisite.chosen.params.insert("BATCH_FROM".into(), 3);
+    prerequisite.chosen.params.insert("LANES".into(), 32);
     let mut dependant = FakeCase::new(&implementation, &statics, "dependant");
     dependant.bindings = "dependant".into();
     let mut invocations = fixture_invocations(&prerequisite, &statics, limits);
     fixture_add(&mut invocations, &dependant, &statics, limits);
     let key = unit_key("dense_output", prerequisite.bindings(), &statics);
     let mut tuner = Tuner::count(
-        &device,
+        &charges,
         context,
         limits,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         invocations,
     );
     let walk = |tuner: &mut Tuner<'_>| {
@@ -826,7 +1019,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
         fixed
     };
     let counted = walk(&mut tuner);
-    assert_eq!(counted.param("BATCH_FROM"), Some(5));
+    assert_eq!(counted.param("LANES"), Some(16));
     assert_eq!(counted.param("TALL"), None);
     let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
     assert_eq!(
@@ -838,7 +1031,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
     assert!(tuner.stale());
     let mut tuner = tuner.recount();
     let recounted = walk(&mut tuner);
-    assert_eq!(recounted.param("BATCH_FROM"), Some(3));
+    assert_eq!(recounted.param("LANES"), Some(32));
     let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
     assert_eq!(
         (prerequisite.formations.get(), dependant.formations.get()),
@@ -849,7 +1042,7 @@ fn a_search_forms_each_dependant_at_its_prerequisites_final_arithmetic() {
     assert!(!tuner.stale());
 }
 
-fn fixture_load() -> (magnitude_family_contracts::ModelDefinition, ModelLoadPlan) {
+pub(super) fn fixture_load() -> (magnitude_family_contracts::ModelDefinition, ModelLoadPlan) {
     let definition = fixture_definition();
     let manifest = fixture_manifest(&definition);
     let load = ModelLoadPlan::derive(
@@ -893,6 +1086,8 @@ struct FakeCase {
     launches: usize,
     /// What the census reports the defaults take at every point.
     defaults_seconds: f64,
+    /// Optional wall-clock sleep inside mandatory `grounded` (`census`).
+    grounding_sleep: Duration,
     defaults: Configuration,
     chosen: Configuration,
     /// When set, no candidate qualifies: the unit concludes on its
@@ -951,6 +1146,7 @@ impl FakeCase {
             bindings: "fake".into(),
             launches: 1,
             defaults_seconds: 1e-3,
+            grounding_sleep: Duration::ZERO,
             defaults: configuration(&defaults),
             chosen: configuration(&chosen),
             unqualified: false,
@@ -960,6 +1156,7 @@ impl FakeCase {
 
 struct FakeArgs {
     residual: Tensor,
+    inject: Tensor,
     product: Tensor,
     down: Tensor,
     out_rows: Tensor,
@@ -978,7 +1175,22 @@ impl EntryTuning for FakeCase {
         self.bindings.clone()
     }
     fn statics(&self, _inputs: &ModelInputs<'_>) -> Result<Vec<(&'static str, u64)>, String> {
-        Ok(vec![("H", 8), ("F", 16), ("DS", 0), ("DB", 0)])
+        Ok(vec![
+            ("H", 8),
+            ("SN", 1),
+            ("IN", 0),
+            ("F", 16),
+            ("DS", 0),
+            ("DB", 0),
+        ])
+    }
+    fn unit_work(&self, _statics: &BTreeMap<String, u64>) -> UnitWork {
+        UnitWork::Dense {
+            rows: 8,
+            cols: 16,
+            groups: 1,
+            weights: vec![Element::bf16()],
+        }
     }
     fn points(&self, limits: TuningLimits) -> Vec<PointShape> {
         row_points(limits)
@@ -992,6 +1204,7 @@ impl EntryTuning for FakeCase {
             .map(|layer| {
                 Ok(FakeArgs {
                     residual: inputs.activation(Element::f32(), &[point.rows, 8], layer as u64)?,
+                    inject: inputs.activation(Element::f32(), &[point.rows, 0], 0)?,
                     product: inputs.scratch(Element::bf16(), &[point.rows, 16])?,
                     down: inputs.scratch(Element::bf16(), &[8, 16])?,
                     out_rows: inputs.every_row(point.rows)?,
@@ -1003,6 +1216,7 @@ impl EntryTuning for FakeCase {
     fn args<'a>(case: &'a mut FakeArgs) -> dense_output::Args<'a> {
         dense_output::Args {
             residual: &case.residual,
+            inject: &case.inject,
             product: &case.product,
             down_weight: &case.down,
             out_rows: &case.out_rows,
@@ -1014,7 +1228,7 @@ impl EntryTuning for FakeCase {
     #[cfg(feature = "tuning-survey")]
     fn tune(
         &self,
-        _device: &Device,
+        _charges: &seismic::Charges,
         _statics: &NativeSpecialization,
         _points: &mut dyn seismic::PointSource<'_, Self::Entry>,
         _validation: seismic::NumericalRequirement,
@@ -1025,19 +1239,24 @@ impl EntryTuning for FakeCase {
 
     fn open(
         &self,
-        _device: &Device,
+        _charges: &seismic::Charges,
         statics: &NativeSpecialization,
         validation: seismic::NumericalRequirement,
     ) -> Result<Box<dyn EntrySearch<Self::Entry>>, TuneError> {
         assert_eq!(&self.chosen.statics, statics.statics());
         // The unit's activation type is the entry's `A` binding.
-        let seismic::NumericalRequirement::RoundingSteps { alpha, activation } = validation else {
-            panic!("the engine holds candidates to rounding steps, not {validation:?}")
+        let seismic::NumericalRequirement::FidelityMargin {
+            margin_bits,
+            activation,
+            ..
+        } = validation
+        else {
+            panic!("the engine holds candidates to fidelity margin, not {validation:?}")
         };
         assert_eq!(activation, Some(DType::BF16));
         Ok(Box::new(FakeSearch {
             case: self.clone(),
-            alpha,
+            margin_bits,
             specs: Vec::new(),
             formed: false,
             discovered: 0,
@@ -1070,7 +1289,7 @@ impl EntryTuning for FakeCase {
 /// as α at its first point and is rejected there.
 struct FakeSearch {
     case: FakeCase,
-    alpha: f64,
+    margin_bits: f64,
     specs: Vec<seismic::PointSpec>,
     formed: bool,
     discovered: usize,
@@ -1116,6 +1335,9 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
 
     fn grounded(&mut self, grounded: Option<seismic::Grounded>) -> Result<(), TuneError> {
         assert!(grounded.is_none(), "the fake compiles nothing on a thread");
+        if !self.case.grounding_sleep.is_zero() {
+            std::thread::sleep(self.case.grounding_sleep);
+        }
         self.case.formations.set(self.case.formations.get() + 1);
         self.formed = true;
         Ok(())
@@ -1159,10 +1381,11 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
         if self.measured {
             let mut rejected = self.case.chosen.clone();
             rejected.launches[0].insert("ROWS".into(), 4);
+            let allowance = bf16_allowance(self.margin_bits);
             observations.extend(
                 self.specs
                     .iter()
-                    .map(|spec| observation(&spec.label, 2, self.alpha / 4.)),
+                    .map(|spec| observation(&spec.label, 2, allowance * 0.25)),
             );
             configurations.push(ConfigurationRecord {
                 launches: Vec::new(),
@@ -1175,7 +1398,7 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
                     confirmed: Vec::new(),
                 },
             });
-            let beyond = observation(&self.specs[0].label, 4, self.alpha * 1.5);
+            let beyond = observation(&self.specs[0].label, 4, allowance * 1.5);
             configurations.push(ConfigurationRecord {
                 launches: Vec::new(),
                 formation: None,
@@ -1183,7 +1406,7 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
                 artifact: Some("c".into()),
                 observations: vec![observations.len()],
                 outcome: Outcome::Excluded(
-                    seismic::admit(&beyond, &steps(self.alpha))
+                    seismic::admit(&beyond, &steps(self.margin_bits))
                         .unwrap_err()
                         .exclusion(),
                 ),
@@ -1211,7 +1434,7 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
                     class: spec.class.clone(),
                 })
                 .collect(),
-            requirement: steps(self.alpha),
+            requirement: steps(self.margin_bits),
             observations,
             served: std::iter::once(self.case.defaults.clone())
                 .chain(self.promoted.then(|| self.case.chosen.clone()))
@@ -1357,8 +1580,8 @@ impl EntrySearch<dense_output::Entry> for FakeSearch {
         self.measurements(self.discovered, self.case.defaults_seconds)
     }
 
-    fn reweigh(&mut self, _: &[f64]) -> bool {
-        !self.measured
+    fn reweigh(&mut self, _: &[f64]) -> Result<bool, TuneError> {
+        Ok(!self.measured)
     }
 
     fn discovered(&self) -> bool {
@@ -1391,6 +1614,7 @@ fn a_prepare_abandoned_mid_search_is_searched_again_by_the_next_prepare() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -1408,8 +1632,10 @@ fn a_prepare_abandoned_mid_search_is_searched_again_by_the_next_prepare() {
     };
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
     let statics = implementation
@@ -1459,14 +1685,14 @@ fn a_prepare_abandoned_mid_search_is_searched_again_by_the_next_prepare() {
             stages: Cell::new(0),
         };
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             TuningContext {
                 observer: &abandoning,
                 cache: Some(&cache),
                 ..context
             },
             limits,
-            TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             fixture_invocations(&case, &statics, limits),
         );
         tuner.tune(&case, &implementation, &statics).unwrap();
@@ -1489,13 +1715,13 @@ fn a_prepare_abandoned_mid_search_is_searched_again_by_the_next_prepare() {
         // promoted.
         let prepare = |case: &FakeCase| {
             let mut tuner = Tuner::count(
-                &device,
+                &charges,
                 TuningContext {
                     cache: Some(&cache),
                     ..context
                 },
                 limits,
-                TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+                TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
                 fixture_invocations(case, &statics, limits),
             );
             tuner.tune(case, &implementation, &statics).unwrap();
@@ -1659,6 +1885,7 @@ fn a_record_is_published_with_a_promotion_and_once_when_the_work_stops() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -1667,8 +1894,10 @@ fn a_record_is_published_with_a_promotion_and_once_when_the_work_stops() {
     };
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
     let statics = implementation
@@ -1736,7 +1965,7 @@ fn a_record_is_published_with_a_promotion_and_once_when_the_work_stops() {
         let mut case = FakeCase::new(&implementation, &statics, "published");
         case.unqualified = unqualified;
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             TuningContext {
                 definition: &definition,
                 weights: &ZeroTuningWeights,
@@ -1746,7 +1975,7 @@ fn a_record_is_published_with_a_promotion_and_once_when_the_work_stops() {
                 settings: TuningSettings::STANDARD,
             },
             limits,
-            TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             fixture_invocations(&case, &statics, limits),
         );
         tuner.tune(&case, &implementation, &statics).unwrap();
@@ -1792,6 +2021,7 @@ fn ordinary_and_zero_demand_units_outlasting_the_budget_fail_nothing() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -1810,7 +2040,7 @@ fn ordinary_and_zero_demand_units_outlasting_the_budget_fail_nothing() {
         case.launches = launches;
         let observer = LateObserver(Cell::new(false));
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             TuningContext {
                 definition: &definition,
                 weights: &ZeroTuningWeights,
@@ -1823,7 +2053,7 @@ fn ordinary_and_zero_demand_units_outlasting_the_budget_fail_nothing() {
                 },
             },
             LIMITS,
-            TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             fixture_invocations(&case, &statics, LIMITS),
         );
         tuner.tune(&case, &implementation, &statics).unwrap();
@@ -1851,6 +2081,7 @@ fn a_record_made_without_demand_is_read_without_demand_and_searched_with_it() {
         BackendName::Cpu,
     )
     .unwrap();
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -1859,8 +2090,10 @@ fn a_record_made_without_demand_is_read_without_demand_and_searched_with_it() {
     };
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
     let statics = implementation
@@ -1887,7 +2120,7 @@ fn a_record_made_without_demand_is_read_without_demand_and_searched_with_it() {
     let recorder = Recorder::default();
     let prepare = |case: &FakeCase| {
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             TuningContext {
                 definition: &definition,
                 weights: &ZeroTuningWeights,
@@ -1897,7 +2130,7 @@ fn a_record_made_without_demand_is_read_without_demand_and_searched_with_it() {
                 settings: TuningSettings::STANDARD,
             },
             limits,
-            TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             fixture_invocations(case, &statics, limits),
         );
         tuner.tune(case, &implementation, &statics).unwrap();
@@ -1914,7 +2147,8 @@ fn a_record_made_without_demand_is_read_without_demand_and_searched_with_it() {
     };
     let stored = |slot: &TuningCacheKey| {
         cache
-            .tuning::<super::record::StoredChoice>(slot)
+            .tuning::<super::record::StoredChoice>(slot, |_| false)
+            .expect("the unit's record reads")
             .expect("the unit's record is stored")
             .0
     };
@@ -1976,6 +2210,7 @@ fn the_tuner_drives_a_registered_case_and_reports_progress() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -1993,8 +2228,10 @@ fn the_tuner_drives_a_registered_case_and_reports_progress() {
     };
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let implementation = dense_output_implementation(&device);
     let statics = implementation
@@ -2015,10 +2252,10 @@ fn the_tuner_drives_a_registered_case_and_reports_progress() {
     let case = FakeCase::new(&implementation, &statics, "fake");
     // The count records the unit without forming or measuring anything.
     let mut tuner = Tuner::count(
-        &device,
+        &charges,
         context,
         limits,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         fixture_invocations(&case, &statics, limits),
     );
     let defaults = implementation.default_specialization(&statics).unwrap();
@@ -2062,20 +2299,37 @@ fn the_tuner_drives_a_registered_case_and_reports_progress() {
     let mut expected = vec![seismic::Stage::Discovery; labels.len()];
     expected.extend([seismic::Stage::Measure, seismic::Stage::Promote]);
     assert_eq!(*case.stages.borrow(), expected);
+    // The run's end reports what became of its budget.
+    let concluded = tuner.conclude();
     let events = recorder.0.borrow();
     // Progress counts milliseconds of the tuning time from the count.
     let total = STANDARD_TUNING_BUDGET.as_millis() as usize;
-    // The mandatory phase is attributed first: forming and publishing.
+    // Compiling reports the mandatory baseline wave before Mandatory/Progress/Started.
     assert!(matches!(
         &events[0],
+        TuningEvent::Compiling {
+            completed: 0,
+            total: 1,
+        }
+    ));
+    assert!(matches!(
+        &events[1],
+        TuningEvent::Compiling {
+            completed: 1,
+            total: 1,
+        }
+    ));
+    // The mandatory phase is attributed next: forming and publishing.
+    assert!(matches!(
+        &events[2],
         TuningEvent::Mandatory {
             entry: "dense_output",
             ..
         }
     ));
-    assert!(matches!(events[1], TuningEvent::Progress { total: all, .. } if all == total));
+    assert!(matches!(events[3], TuningEvent::Progress { total: all, .. } if all == total));
     assert!(matches!(
-        &events[3],
+        &events[5],
         TuningEvent::Started {
             entry: "dense_output",
             points: 7,
@@ -2127,7 +2381,7 @@ fn the_tuner_drives_a_registered_case_and_reports_progress() {
     let Some(TuningEvent::Budget(budget)) = events.last() else {
         panic!("tuning reports what became of its budget");
     };
-    assert_eq!(budget.budget_seconds, STANDARD_TUNING_BUDGET.as_secs_f64());
+    assert!(budget.budget_seconds >= STANDARD_TUNING_BUDGET.as_secs_f64());
     assert_eq!(budget.stages, expected.len());
     assert_eq!(budget.overrun_seconds, 0.);
     assert!(budget.unused_seconds > 0. && budget.refused.is_empty());
@@ -2152,7 +2406,7 @@ fn the_tuner_drives_a_registered_case_and_reports_progress() {
     );
     assert!(tuned.qualified);
     assert_eq!(tuned.stop, Some(SearchStop::Exhausted));
-    assert_eq!(tuner.conclude(), [(*tuned).clone()]);
+    assert_eq!(concluded, [(*tuned).clone()]);
 }
 
 /// Stored tuning results (tuning spec §C2): a miss tunes and stores the
@@ -2163,6 +2417,7 @@ fn stored_results_are_offered_to_runtime_validation_and_changed_keys_miss() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     eprintln!(
         "terminal-cache reload qualification backend: {:?}",
         device.backend()
@@ -2194,8 +2449,10 @@ fn stored_results_are_offered_to_runtime_validation_and_changed_keys_miss() {
         });
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     // One load: a count, a census and a search. Returns the unit's outcome,
     // whether its search started, and whether tuning reported progress.
@@ -2212,9 +2469,9 @@ fn stored_results_are_offered_to_runtime_validation_and_changed_keys_miss() {
             numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
             settings,
         };
-        let weights = || TuningWeights::new(&device, &load, &ZeroTuningWeights, &import);
+        let weights = || TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import);
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             context,
             limits,
             weights(),
@@ -2298,15 +2555,25 @@ fn stored_results_are_offered_to_runtime_validation_and_changed_keys_miss() {
     );
     assert_eq!(stored_results(), 3);
 
-    // A unit whose longest completed operation already outlasts the budget
-    // starts no unpriced discovery: it keeps the default its mandatory
-    // phase published, and every later load consumes that choice.
+    // A unit whose canonical compile (`census`) reported a long operation
+    // still runs non-compile discovery, then refuses candidate measurement
+    // whose priced duration outlasts the remaining budget: it keeps the
+    // default its mandatory phase published, and every later load consumes
+    // that choice.
     let mut slow = FakeCase::new(&implementation, &statics, "implementation c");
     slow.defaults_seconds = STANDARD_TUNING_BUDGET.as_secs_f64();
     let (kept, started, _) = load_once(&slow, limits);
-    assert!(slow.seen.borrow().is_empty() && slow.stages.borrow().is_empty());
+    assert!(
+        !slow.stages.borrow().is_empty()
+            && slow
+                .stages
+                .borrow()
+                .iter()
+                .all(|stage| *stage == seismic::Stage::Discovery),
+        "discovery runs without being starved by census compile, while slow measure is refused"
+    );
     assert_eq!(kept.origin, TuningOrigin::Searched);
-    assert!(!started);
+    assert!(started);
     assert_eq!(kept.overall, slow.defaults);
     let canonical = kept.overall.specialization();
     // A final fallback needs the real declaration's complete launch maps;
@@ -2360,7 +2627,8 @@ fn stored_results_are_offered_to_runtime_validation_and_changed_keys_miss() {
     assert_eq!(researched.origin, TuningOrigin::Searched);
     assert!(started && progressed && !fresh.seen.borrow().is_empty());
     assert_eq!(stored_results(), 5);
-    // A result is read only under the budget it was searched within.
+    // A result serves a load whose budget is no larger than the one it was
+    // searched within, and nothing is stored for it.
     let rebudgeted = FakeCase::new(&implementation, &statics, "implementation a");
     let half = TuningSettings {
         budget: STANDARD_TUNING_BUDGET / 2,
@@ -2368,9 +2636,9 @@ fn stored_results_are_offered_to_runtime_validation_and_changed_keys_miss() {
     };
     assert_eq!(
         load_with(&rebudgeted, limits, half).0.origin,
-        TuningOrigin::Searched
+        TuningOrigin::Stored
     );
-    assert_eq!(stored_results(), 6);
+    assert_eq!(stored_results(), 5);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2385,6 +2653,7 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -2412,15 +2681,17 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
         });
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
-    // One load under `alpha`: the unit's outcome, and its case, which
+    // One load under `margin_bits`: the unit's outcome, and its case, which
     // counts what the load formed, built and measured.
-    let load_under = |alpha: f64| -> (TunedEntry, FakeCase) {
+    let load_under = |margin_bits: f64| -> (TunedEntry, FakeCase) {
         let case = FakeCase::new(&implementation, &statics, "implementation a");
         let profile = super::precision::NumericalProfile {
-            alpha: seismic::Limit::new(alpha).unwrap(),
+            margin_bits: seismic::Finite::new(margin_bits).unwrap(),
             cpu_sites: true,
         }
         .resolve()
@@ -2435,10 +2706,10 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
             settings: TuningSettings::STANDARD,
         };
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             context,
             limits,
-            TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             fixture_invocations(&case, &statics, limits),
         );
         tuner.tune(&case, &implementation, &statics).unwrap();
@@ -2457,9 +2728,9 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     };
     let stored_results = || std::fs::read_dir(root.join("tuning")).unwrap().count();
 
-    // The search: its challenger, a quarter of α from the defaults, is
-    // promoted; another candidate, half as far again as α, is rejected.
-    let (searched, first) = load_under(8.);
+    // The search: its challenger (0.25x allowance) is promoted; another
+    // candidate (1.5x allowance) is rejected.
+    let (searched, first) = load_under(seismic::MARGIN_BITS);
     assert_eq!(searched.origin, TuningOrigin::Searched);
     assert!(searched.qualified && first.formations.get() == 1);
     assert_eq!(searched.overall, first.chosen);
@@ -2470,9 +2741,9 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     );
     assert_eq!(stored_results(), 1);
 
-    // A stricter α than the challenger's ratio of 2: the same record, the
-    // choice before the challenger, no work.
-    let (strict, case) = load_under(1.);
+    // A stricter margin_bits (+2.65 bits -> 0.16x allowance < 0.25x): the
+    // same record, the choice before the challenger, no work.
+    let (strict, case) = load_under(seismic::MARGIN_BITS + 2.65);
     assert_eq!(strict.origin, TuningOrigin::Stored);
     assert!(untouched(&case), "re-selection forms and measures nothing");
     assert_eq!(strict.overall, case.defaults);
@@ -2480,11 +2751,11 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     // Chosen again from the evidence, which this load therefore holds.
     assert!(matches!(strict.receipt, Receipt::Held(_)));
     let strict_evidence = evidence(&strict);
-    assert_eq!(strict_evidence.requirement, steps(1.));
+    assert_eq!(strict_evidence.requirement, steps(seismic::MARGIN_BITS + 2.65));
     let reselection = strict_evidence.reselection.as_ref().unwrap();
-    assert_eq!(reselection.searched, steps(8.));
+    assert_eq!(reselection.searched, steps(seismic::MARGIN_BITS));
     assert!(reselection.unserved.is_empty());
-    // Both candidates are beyond this α; their measurements are unchanged.
+    // Both candidates are beyond this margin; their measurements are unchanged.
     assert_eq!(strict.rejections, 2);
     assert_eq!(
         strict_evidence.observations,
@@ -2492,11 +2763,11 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     );
     assert_eq!(stored_results(), 1);
 
-    // A looser α than the rejected candidate's ratio of 12 admits its
-    // measurements, but it has no timing, confirmation or coverage: the
-    // promoted challenger is still served, and the record says what was
-    // left unserved.
-    let (loose, case) = load_under(16.);
+    // A looser margin_bits (-1.0 bits -> 2x allowance > 1.5x) admits the
+    // rejected candidate's measurements, but it has no timing, confirmation or
+    // coverage: the promoted challenger is still served, and the record says
+    // what was left unserved.
+    let (loose, case) = load_under(seismic::MARGIN_BITS - 1.0);
     assert_eq!(loose.origin, TuningOrigin::Stored);
     assert!(untouched(&case));
     assert_eq!(loose.overall, searched.overall);
@@ -2507,8 +2778,8 @@ fn a_stored_record_is_served_under_another_alpha_without_forming_or_measuring() 
     assert_eq!(reselection.unserved[0].launches[0]["ROWS"], 4);
     assert_ne!(reselection.unserved[0], loose.overall);
 
-    // The α it was searched under again: the stored choice as it was.
-    let (again, case) = load_under(8.);
+    // The margin_bits it was searched under again: the stored choice as it was.
+    let (again, case) = load_under(seismic::MARGIN_BITS);
     assert!(untouched(&case));
     assert_eq!(again.overall, searched.overall);
     assert_eq!(
@@ -2535,6 +2806,7 @@ fn unqualified_terminal_choices_are_reused_with_their_disposition_and_without_se
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -2563,8 +2835,10 @@ fn unqualified_terminal_choices_are_reused_with_their_disposition_and_without_se
         });
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let load_once = |case: &FakeCase| -> (TunedEntry, bool) {
         let recorder = Recorder::default();
@@ -2576,9 +2850,9 @@ fn unqualified_terminal_choices_are_reused_with_their_disposition_and_without_se
             numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
             settings: TuningSettings::STANDARD,
         };
-        let weights = || TuningWeights::new(&device, &load, &ZeroTuningWeights, &import);
+        let weights = || TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import);
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             context,
             limits,
             weights(),
@@ -2633,6 +2907,7 @@ fn canonical_prerequisites_precede_every_census_and_a_spent_budget_starts_nothin
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -2665,10 +2940,10 @@ fn canonical_prerequisites_precede_every_census_and_a_spent_budget_starts_nothin
         },
     };
     let mut tuner = Tuner::count(
-        &device,
+        &charges,
         context(STANDARD_TUNING_BUDGET),
         LIMITS,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         invocations.clone(),
     );
     for case in [&first, &last] {
@@ -2699,10 +2974,10 @@ fn canonical_prerequisites_precede_every_census_and_a_spent_budget_starts_nothin
     // A budget already spent starts nothing optional and fails nothing:
     // the mandatory phase still forms and publishes the unit's default.
     let mut spent = Tuner::count(
-        &device,
+        &charges,
         context(Duration::ZERO),
         LIMITS,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         invocations,
     );
     spent.tune(&last, &implementation, &statics).unwrap();
@@ -2736,6 +3011,7 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -2751,6 +3027,8 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
             spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
         });
     let case = DenseOutputTuning {
+        hidden: 8,
+        features: 8,
         down: Element::bf16(),
         activation: Element::bf16(),
         down_kind: WeightKind::DenseDown,
@@ -2766,7 +3044,7 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
         .resolve()
         .unwrap();
     let mut tuner = Tuner::count(
-        &device,
+        &charges,
         TuningContext {
             definition: &definition,
             weights: &ZeroTuningWeights,
@@ -2776,7 +3054,7 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
             settings: TuningSettings::STANDARD,
         },
         LIMITS,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         fixture_invocations(&case, &statics, LIMITS),
     );
     // The count walk forms nothing. Entering census first forms all canonical
@@ -2807,7 +3085,7 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
         *demand = demand.scaled(0);
     }
     let mut tuner = Tuner::count(
-        &device,
+        &charges,
         TuningContext {
             definition: &definition,
             weights: &ZeroTuningWeights,
@@ -2817,7 +3095,7 @@ fn the_count_forms_nothing_and_a_weight_without_its_import_entry_is_a_typed_fail
             settings: TuningSettings::STANDARD,
         },
         LIMITS,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         invocations,
     );
     let formed = device.programs_formed().programs;
@@ -2847,13 +3125,14 @@ fn tuning_batches_are_packed_by_the_batch_builder() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
         repack_weight: HashMap::new(),
         packing_bound: HashMap::new(),
     };
-    let mut weights = TuningWeights::new(&device, &load, &ZeroTuningWeights, &import);
+    let mut weights = TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import);
     let mut shared = HashMap::new();
     let noise = Noise::default();
     let mut inputs = TuningInputs {
@@ -2862,7 +3141,7 @@ fn tuning_batches_are_packed_by_the_batch_builder() {
             limits: LIMITS,
             load: &load,
         },
-        device: &device,
+        charges: &charges,
         weights: &mut weights,
         noise: &noise,
         shared: &mut shared,
@@ -2898,7 +3177,7 @@ fn tuning_batches_are_packed_by_the_batch_builder() {
     let placement =
         history_placement(&inputs, magnitude_state::KvCodec::AffineK8V4, None, &point).unwrap();
     assert_eq!(placement.sequences.len(), 2);
-    assert_eq!(placement.sequences[0], [[0, 600]]);
+    assert_eq!(placement.sequences[0], [[0, 512], [512, 600]]);
     let second = &placement.sequences[1];
     assert!(second[0][0] > 600 + 256, "{second:?}");
     assert_eq!(
@@ -2910,7 +3189,7 @@ fn tuning_batches_are_packed_by_the_batch_builder() {
         .unwrap();
     assert_eq!(placed.class.segments(), second.len().next_power_of_two());
     let history = &placed.histories[0];
-    assert_eq!(history.visible[0][0], [0, 600]);
+    assert_eq!(&history.visible[0][..2], [[0, 512], [512, 600]]);
     assert_eq!(history.visible[1][0], second[0]);
     assert_eq!(
         history.destinations[..2],
@@ -2950,13 +3229,14 @@ fn case_state_restores_its_written_rows() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
         repack_weight: HashMap::new(),
         packing_bound: HashMap::new(),
     };
-    let mut weights = TuningWeights::new(&device, &load, &ZeroTuningWeights, &import);
+    let mut weights = TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import);
     let mut shared = HashMap::new();
     let noise = Noise::default();
     let inputs = TuningInputs {
@@ -2965,7 +3245,7 @@ fn case_state_restores_its_written_rows() {
             limits: LIMITS,
             load: &load,
         },
-        device: &device,
+        charges: &charges,
         weights: &mut weights,
         noise: &noise,
         shared: &mut shared,
@@ -3007,6 +3287,7 @@ fn units_measure_baselines_before_search() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -3037,11 +3318,13 @@ fn units_measure_baselines_before_search() {
     large.launches = 3;
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let mut tuner = Tuner::count(
-        &device,
+        &charges,
         TuningContext {
             definition: &definition,
             weights: &ZeroTuningWeights,
@@ -3051,7 +3334,7 @@ fn units_measure_baselines_before_search() {
             settings: TuningSettings::STANDARD,
         },
         limits,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         {
             let mut demand = fixture_invocations(&small, &statics, limits);
             fixture_add(&mut demand, &large, &statics, limits);
@@ -3114,6 +3397,7 @@ fn units_measure_baselines_before_search() {
 fn stored_attention_choice_must_admit_every_served_span_class() {
     use super::attention::{AttentionMix, AttentionPrefillK8V4Tuning, PrefillListing};
     let Some(device) = metal() else { return };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -3126,16 +3410,19 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
         activation: Element::bf16(),
         shape: crate::AttentionShape {
             form: crate::planning::AttentionForm {
-                gate: crate::planning::GateForm::None,
-                fresh: true,
+                gate: crate::planning::GateSpec::None,
+                key_value: crate::planning::KeyValueSpec::Fresh {
+                    key: (),
+                    value: crate::planning::ValueSpec::Projected(()),
+                },
                 query_norm: true,
                 key_norm: true,
                 value_norm: false,
-                values: crate::AttentionValues::Projected,
                 sinks: false,
                 rotary_adjacent: false,
                 rotary_trailing: false,
                 output_rotary: false,
+                absorbed: None,
             },
             key_rounding: crate::RoundingArgs::NONE,
             widths: crate::planning::AttentionWidths {
@@ -3149,7 +3436,6 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
         },
         scopes: Vec::new(),
         epsilon: 1.0e-5,
-        decode_rows: None,
         window: None,
         selection: None,
         picked: None,
@@ -3193,8 +3479,10 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
     let recorder = Recorder::default();
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 4096,
+        image_cells: 0,
     };
     let context = TuningContext {
         definition: &definition,
@@ -3205,14 +3493,17 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
         settings: TuningSettings::STANDARD,
     };
     let tuner = Tuner::count(
-        &device,
+        &charges,
         context,
         limits,
-        TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
         fixture_invocations(&case, &statics, limits),
     );
     let points = case.points(limits);
-    let (_, key, hit) = tuner.stored(&case, &statics, &points).unwrap().unwrap();
+    let (_, key, hit) = tuner
+        .stored(&case, &statics, &points, &defaults, &defaults)
+        .unwrap()
+        .unwrap();
     assert!(hit.is_none());
     let configuration = |spec: &NativeSpecialization| Configuration {
         statics: spec.statics().clone(),
@@ -3243,24 +3534,24 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
         coverage: None,
         default_launches: Vec::new(),
     };
-    cache.store_tuning(&key, &StoredChoice::of(&record), &record);
+    cache.store_tuning(&key, &StoredChoice::of(&record, Duration::ZERO), &record).unwrap();
     assert!(
-        cache.tuning::<StoredChoice>(&key).is_some(),
+        cache.tuning::<StoredChoice>(&key, |_| false).unwrap().is_some(),
         "the stored choice parses"
     );
     assert!(
         tuner
-            .stored(&case, &statics, &points)
+            .stored(&case, &statics, &points, &defaults, &defaults)
             .err()
             .expect("invalid terminal choice must fail")
             .contains("search cannot reopen"),
         "an invalid terminal choice must fail without another tuning allowance"
     );
     record.overall = configuration(&defaults);
-    cache.store_tuning(&key, &StoredChoice::of(&record), &record);
+    cache.store_tuning(&key, &StoredChoice::of(&record, Duration::ZERO), &record).unwrap();
     assert!(
         tuner
-            .stored(&case, &statics, &points)
+            .stored(&case, &statics, &points, &defaults, &defaults)
             .err()
             .expect("unqualified demanded choice fails")
             .contains("lacks matching numerical evidence")
@@ -3275,7 +3566,7 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
         })
         .collect::<Vec<_>>();
     let hit = tuner
-        .stored(&case, &statics, &inactive_points)
+        .stored(&case, &statics, &inactive_points, &defaults, &defaults)
         .unwrap()
         .unwrap()
         .2
@@ -3283,6 +3574,345 @@ fn stored_attention_choice_must_admit_every_served_span_class() {
     assert_eq!(
         hit.0.overall, record.overall,
         "the valid replacement remains a cache hit"
+    );
+    // A CanonicalFallback whose stored choice differs from the declared
+    // canonical defaults is rejected by the single validation gate in
+    // `Tuner::stored`.
+    record.disposition = seismic::TuningDisposition::CanonicalFallback {
+        artifact: "canonical".into(),
+    };
+    cache.store_tuning(&key, &StoredChoice::of(&record, Duration::ZERO), &record).unwrap();
+    assert!(
+        tuner
+            .stored(&case, &statics, &points, &invalid, &defaults)
+            .err()
+            .expect("mismatched CanonicalFallback must fail")
+            .contains("not the declared canonical default")
+    );
+    // A ReferenceFallback strictly accepts the declared validation reference
+    // (even when distinct from `defaults`) and rejects any other choice.
+    record.disposition = seismic::TuningDisposition::ReferenceFallback {
+        artifact: "reference".into(),
+    };
+    cache.store_tuning(&key, &StoredChoice::of(&record, Duration::ZERO), &record).unwrap();
+    let ref_hit = tuner
+        .stored(&case, &statics, &points, &invalid, &defaults)
+        .unwrap()
+        .unwrap()
+        .2
+        .expect("matching ReferenceFallback must succeed");
+    assert_eq!(ref_hit.0.overall, record.overall);
+    assert!(
+        tuner
+            .stored(&case, &statics, &points, &defaults, &invalid)
+            .err()
+            .expect("mismatched ReferenceFallback must fail")
+            .contains("not the declared validation reference")
+    );
+    record.disposition = seismic::TuningDisposition::QualifiedCandidate;
+    // When `defaults != reference` and the search promotes `reference` itself
+    // as a `QualifiedCandidate`, `Validator` records no self-observations for
+    // `reference`, yet reloading must accept it across all served shapes
+    // (including zero-demand witnesses) once measured and promoted, while still
+    // rejecting any non-reference `QualifiedCandidate` missing observations.
+    let mut mixed_points = points.clone();
+    if let Some(last) = mixed_points.last_mut() {
+        last.weight = 0.;
+    }
+    record.configurations = vec![seismic::ConfigurationRecord {
+        configuration: record.overall.clone(),
+        artifact: Some("reference".into()),
+        formation: None,
+        launches: Vec::new(),
+        observations: Vec::new(),
+        outcome: seismic::Outcome::Measured {
+            points: Vec::new(),
+            confirmed: Vec::new(),
+        },
+    }];
+    cache.store_tuning(&key, &StoredChoice::of(&record, Duration::ZERO), &record).unwrap();
+    let promoted_ref_hit = tuner
+        .stored(&case, &statics, &mixed_points, &invalid, &defaults)
+        .unwrap()
+        .unwrap()
+        .2
+        .expect("promoted validation reference must reload without self-observations");
+    assert_eq!(promoted_ref_hit.0.overall, record.overall);
+    assert!(
+        tuner
+            .stored(&case, &statics, &mixed_points, &defaults, &invalid)
+            .err()
+            .expect("non-reference QualifiedCandidate without observations must fail")
+            .contains("lacks matching numerical evidence")
+    );
+    record.configurations.clear();
+    // A record whose search stopped for want of room is the machine's
+    // moment, not the unit's: a search searches the unit again.
+    cache.store_tuning(&key, &StoredChoice::of(&record, Duration::ZERO).without_room(), &record).unwrap();
+    assert!(
+        tuner
+            .stored(&case, &statics, &inactive_points, &defaults, &defaults)
+            .unwrap()
+            .unwrap()
+            .2
+            .is_none(),
+        "a record stopped for want of room is no cache hit"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Regression test for #417's write-side cache-poisoning invariant:
+/// `Tuner::publish` enforces the exact same terminal-choice contract as
+/// `Tuner::stored`, so a mismatched `ReferenceFallback`, mismatched
+/// `CanonicalFallback`, served-contract violation, or unqualified demanded
+/// `QualifiedCandidate` fails at publication time without persisting an
+/// unloadable record to the kernel cache or populating `tuner.chosen`.
+#[test]
+fn publish_refuses_invalid_terminal_choices_without_poisoning_cache() {
+    let device = crate::test_support::open_backend(
+        &seismic::Devices::discover(&[]).unwrap(),
+        BackendName::Cpu,
+    )
+    .unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let case = DenseOutputTuning {
+        hidden: 64,
+        features: 64,
+        down: Element::named("q4k@rows8").expect("CPU q4k@rows8 storage"),
+        activation: Element::bf16(),
+        down_kind: WeightKind::DenseDown,
+        scopes: vec![WeightScope::TargetSublayer(
+            magnitude_family_contracts::SublayerIndex {
+                block: 0,
+                sublayer: 1,
+            },
+        )],
+    };
+    let implementation = offered(&case, &device).unwrap();
+    let statics = implementation
+        .statics
+        .iter()
+        .fold(NativeSpecialization::new(), |spec, name| {
+            spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 64 })
+        });
+    let defaults = implementation.default_specialization(&statics).unwrap();
+    let reference = implementation.reference_specialization(&statics).unwrap();
+    let mismatched = defaults.clone().with_param("ROWS", 999);
+    assert!(!case.stored_valid(&device, &mismatched));
+    // Construct a distinct valid specialization to exercise fallback mismatch
+    // separately from served-contract failure.
+    let mut other_valid = None;
+    implementation
+        .walk_admissible(&statics, |spec| {
+            if *spec != reference {
+                other_valid = Some(spec.clone());
+                false
+            } else {
+                true
+            }
+        })
+        .unwrap();
+    let other_valid =
+        other_valid.expect("CPU dense_output offers at least two admissible configurations");
+    assert!(
+        case.stored_valid(&device, &other_valid),
+        "other_valid must satisfy stored_valid"
+    );
+    assert_ne!(other_valid, reference);
+
+    let root = std::env::temp_dir().join(format!(
+        "magnitude-publish-guard-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cache = KernelCache::open(root.clone(), crate::DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+    let recorder = Recorder::default();
+    let limits = TuningLimits {
+        max_rows: 64,
+        max_pass_rows: 64,
+        max_projected_rows: 8,
+        context_tokens: 4096,
+        image_cells: 0,
+    };
+    let context = TuningContext {
+        definition: &definition,
+        weights: &ZeroTuningWeights,
+        observer: &recorder,
+        cache: Some(&cache),
+        numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+        settings: TuningSettings::STANDARD,
+    };
+    let mut tuner = Tuner::count(
+        &charges,
+        context,
+        limits,
+        TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+        fixture_invocations(&case, &statics, limits),
+    );
+    let points = case.points(limits);
+    let (_, slot, hit) = tuner
+        .stored(&case, &statics, &points, &defaults, &reference)
+        .unwrap()
+        .unwrap();
+    assert!(hit.is_none());
+    let key = unit_key("dense_output", case.bindings(), &statics);
+    tuner.slots.insert(key.clone(), slot.clone());
+
+    let configuration = |spec: &NativeSpecialization| Configuration {
+        statics: spec.statics().clone(),
+        params: spec.params().clone(),
+        launches: Vec::new(),
+    };
+    let make_record = |overall: &NativeSpecialization, disposition: seismic::TuningDisposition| {
+        TuningResult {
+            disposition,
+            tuning_identity: device.tuning_identity(),
+            entry: "dense_output".into(),
+            backend: "cpu".into(),
+            points: points
+                .iter()
+                .map(|point| seismic::PointRecord {
+                    label: point.label.clone(),
+                    weight: point.weight,
+                    class: point.class.clone(),
+                })
+                .collect(),
+            requirement: context.numerical_profile.requirement(&case.entry()),
+            observations: Vec::new(),
+            served: vec![configuration(&defaults)],
+            reselection: None,
+            implementation_identity: String::new(),
+            parameters: Vec::new(),
+            configurations: Vec::new(),
+            overall: configuration(overall),
+            method: TuningMethod::Census,
+            time: TuningTime::default(),
+            coverage: None,
+            default_launches: Vec::new(),
+        }
+    };
+
+    // 1. Mismatched ReferenceFallback (#417 class): must fail and leave disk cache clean.
+    let bad_ref = make_record(
+        &other_valid,
+        seismic::TuningDisposition::ReferenceFallback {
+            artifact: "reference".into(),
+        },
+    );
+    let err = tuner
+        .publish(
+            &key,
+            true,
+            |dev, choice| validate_choice(&case, dev, choice, &points, &defaults, &reference),
+            || Ok(bad_ref),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("not the declared validation reference"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        cache.tuning::<StoredChoice>(&slot, |_| false).unwrap().is_none(),
+        "rejected ReferenceFallback must not be persisted to disk"
+    );
+    assert!(!tuner.chosen.contains_key(&key));
+
+    // 2. Mismatched CanonicalFallback: must fail and leave disk cache clean.
+    let bad_canon_spec = if other_valid != defaults {
+        &other_valid
+    } else {
+        &reference
+    };
+    let bad_canon = make_record(
+        bad_canon_spec,
+        seismic::TuningDisposition::CanonicalFallback {
+            artifact: "canonical".into(),
+        },
+    );
+    let err = tuner
+        .publish(
+            &key,
+            true,
+            |dev, choice| validate_choice(&case, dev, choice, &points, &defaults, &reference),
+            || Ok(bad_canon),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("not the declared canonical default"),
+        "unexpected error: {err}"
+    );
+    assert!(cache.tuning::<StoredChoice>(&slot, |_| false).unwrap().is_none());
+
+    // 3. Served-contract violation (`!stored_valid`): must fail and leave disk cache clean.
+    let bad_contract = make_record(
+        &mismatched,
+        seismic::TuningDisposition::ReferenceFallback {
+            artifact: "reference".into(),
+        },
+    );
+    let err = tuner
+        .publish(
+            &key,
+            true,
+            |dev, choice| validate_choice(&case, dev, choice, &points, &defaults, &reference),
+            || Ok(bad_contract),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("fails its served contract"),
+        "unexpected error: {err}"
+    );
+    assert!(cache.tuning::<StoredChoice>(&slot, |_| false).unwrap().is_none());
+
+    // 4. Unqualified demanded QualifiedCandidate: must fail and leave disk cache clean.
+    let bad_qual = make_record(&defaults, seismic::TuningDisposition::QualifiedCandidate);
+    let err = tuner
+        .publish(
+            &key,
+            true,
+            |dev, choice| validate_choice(&case, dev, choice, &points, &defaults, &reference),
+            || Ok(bad_qual),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("lacks matching numerical evidence"),
+        "unexpected error: {err}"
+    );
+    assert!(cache.tuning::<StoredChoice>(&slot, |_| false).unwrap().is_none());
+
+    // 5. Valid ReferenceFallback: publishes cleanly, persists to disk, and reloads via `stored`.
+    let good_ref = make_record(
+        &reference,
+        seismic::TuningDisposition::ReferenceFallback {
+            artifact: "reference".into(),
+        },
+    );
+    tuner
+        .publish(
+            &key,
+            true,
+            |dev, choice| validate_choice(&case, dev, choice, &points, &defaults, &reference),
+            || Ok(good_ref),
+        )
+        .expect("matching ReferenceFallback must publish cleanly");
+    assert_eq!(tuner.chosen.get(&key), Some(&reference));
+    let (_, _, reloaded) = tuner
+        .stored(&case, &statics, &points, &defaults, &reference)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reloaded
+            .expect("published ReferenceFallback must reload as a cache hit")
+            .0
+            .overall
+            .specialization(),
+        reference
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -3333,6 +3963,7 @@ fn a_load_reads_records_and_reports_or_serves_defaults_without_searching() {
     let Some(device) = metal() else {
         return;
     };
+    let charges = seismic::Charges::tally(&device);
     let (definition, load) = fixture_load();
     let import = ImportKernels {
         import_dense: HashMap::new(),
@@ -3360,8 +3991,10 @@ fn a_load_reads_records_and_reports_or_serves_defaults_without_searching() {
         });
     let limits = TuningLimits {
         max_rows: 64,
+        max_pass_rows: 64,
         max_projected_rows: 8,
         context_tokens: 256,
+        image_cells: 0,
     };
     let defaults = implementation.default_specialization(&statics).unwrap();
     let invocations = |cases: &[&FakeCase]| {
@@ -3389,7 +4022,7 @@ fn a_load_reads_records_and_reports_or_serves_defaults_without_searching() {
                    fresh: bool| {
         let recorder = Recorder::default();
         let mut tuner = Tuner::serve(
-            &device,
+            &charges,
             TuningContext {
                 definition: &definition,
                 weights: &ZeroTuningWeights,
@@ -3402,7 +4035,7 @@ fn a_load_reads_records_and_reports_or_serves_defaults_without_searching() {
                 },
             },
             limits,
-            TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             invocations(cases),
             unprepared,
         );
@@ -3423,7 +4056,7 @@ fn a_load_reads_records_and_reports_or_serves_defaults_without_searching() {
     // The search of `case`: what a Prepare runs.
     let search = |case: &FakeCase| {
         let mut tuner = Tuner::count(
-            &device,
+            &charges,
             TuningContext {
                 definition: &definition,
                 weights: &ZeroTuningWeights,
@@ -3433,7 +4066,7 @@ fn a_load_reads_records_and_reports_or_serves_defaults_without_searching() {
                 settings: TuningSettings::STANDARD,
             },
             limits,
-            TuningWeights::new(&device, &load, &ZeroTuningWeights, &import),
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
             invocations(&[case]),
         );
         tuner.tune(case, &implementation, &statics).unwrap();
@@ -3560,7 +4193,8 @@ fn stored_cpu_fallback_matches_the_device_default() {
     }
     let declared = seismic::generated::native_implementation_for_backend::<shape_rows::Entry>(BackendName::Cpu)
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .at_device(device.properties());
     assert!(
         matches!(declared.validate(&stored), Err(seismic::NativeSpecializationError::UnknownParameter(_))),
         "the declaration names no Seismic-owned parameter"
@@ -3592,6 +4226,8 @@ fn cpu_projection_default_form_follows_the_tier_integer_dots() {
             spec.with_static(name.clone(), if name == "DS" || name == "DB" { 0 } else { 8 })
         });
     let case = |down| DenseOutputTuning {
+        hidden: 8,
+        features: 8,
         down,
         activation: Element::bf16(),
         down_kind: WeightKind::DenseDown,
@@ -3623,19 +4259,101 @@ fn cpu_projection_default_form_follows_the_tier_integer_dots() {
         assert_eq!(int8(case), u64::from(vector), "{}", case.down.name());
     }
     let dense = case(Element::bf16());
-    assert_eq!(int8(&dense), 0);
+    assert_eq!(int8(&dense), 0, "dense BF16 weights must default to INT8=0 on CPU");
+    // `dense.seismic` derives CPU `INT8` via `default greatest ... and dense_bytes(W) == 0 reference 0`,
+    // keeping F32 (`INT8 == 0`) as the default for dense weights and as the
+    // reference oracle, while `device_defaults` pins packed weights to `INT8 == 1`
+    // on vector-dot CPUs.
     assert_eq!(
         implementation
-            .default_specialization(&statics)
+            .reference_specialization(&statics)
             .unwrap()
             .param("INT8"),
         Some(0),
-        "the declaration's own default is the F32 form"
+        "the declaration's reference oracle is the F32 form"
     );
     // A CPU digest names no binding: packed and dense weights share it
     // exactly when they share the default.
     let digest = |case: &DenseOutputTuning| case.digest(&device, &statics).unwrap();
     assert_eq!(digest(&packed[0]) != digest(&dense), vector);
+}
+
+/// The host memory a search test's device is selected with: a figure of the
+/// test's own, so its plan never depends on the host it runs on.
+const TUNING_HOST_ROOM: u64 = 16 << 30;
+
+/// A bank's slot count may be a multiple of 101 (202): synthetic routes over
+/// it still draw distinct experts in every row, where a stride of 101 maps
+/// every popularity rank to expert 0 or 101.
+#[test]
+fn routes_over_a_multiple_of_101_slots_draw_distinct_experts_per_row() {
+    let (rows, selected) = (64, 8);
+    let shape = super::routed::RoutedShape { hidden: 128, experts: 202, selected, features: 128, shared: 0 };
+    let table = super::routed::routes(rows, shape);
+    assert_eq!(table.len() as u64, rows * selected);
+    for row in table.chunks(selected as usize) {
+        let distinct = row.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), row.len(), "a row's experts are distinct: {row:?}");
+        assert!(row.iter().all(|expert| (0..202).contains(expert)), "a row routes over the slots: {row:?}");
+    }
+}
+
+/// Synthetic routes use Zipf locality (`1 / (r + 1)^1.4`), so a multi-row
+/// decode verify burst (`M=8, E=512, K=10`, Qwen3.8-Flash-Next verify shape)
+/// shares ~45-55% of its picks (`U(8) ~ 38-42` unique experts out of 80)
+/// matching real speculative-decode overlap.
+#[test]
+fn routes_share_hot_experts_across_multi_row_decode() {
+    let (rows, selected) = (8, 10);
+    let shape = super::routed::RoutedShape {
+        hidden: 128,
+        experts: 512,
+        selected,
+        features: 128,
+        shared: 0,
+    };
+    let table = super::routed::routes(rows, shape);
+    assert_eq!(table.len() as u64, rows * selected);
+    for row in table.chunks(selected as usize) {
+        let distinct = row.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), row.len(), "a row's experts are distinct: {row:?}");
+    }
+    let unique = table.iter().collect::<std::collections::BTreeSet<_>>().len();
+    assert!(
+        (34..=46).contains(&unique),
+        "expected realistic speculative-decode 45-55% overlap (34..=46 unique of 80), got {unique}"
+    );
+}
+
+/// Grouped prefill routes (`M=2048, E=512, K=10`) use moderate skew (`1 / (r + 1)^0.5`)
+/// so the median expert carries realistic tile occupancy rather than starving 86% of
+/// experts to <=32 rows (median 6 under `1.4`).
+#[test]
+fn routes_spread_load_across_grouped_prefill() {
+    let (rows, selected, experts) = (2048, 10, 512);
+    let shape = super::routed::RoutedShape {
+        hidden: 128,
+        experts,
+        selected,
+        features: 128,
+        shared: 0,
+    };
+    let table = super::routed::routes(rows, shape);
+    let mut counts = vec![0usize; experts as usize];
+    for &expert in &table {
+        counts[expert as usize] += 1;
+    }
+    counts.sort_unstable();
+    let median = counts[counts.len() / 2];
+    let max = *counts.last().unwrap();
+    assert!(
+        median >= 20,
+        "grouped prefill median rows/expert must not be starved (got median={median}, max={max})"
+    );
+    assert!(
+        max <= 600,
+        "grouped prefill hottest expert must not absorb nearly all tokens (got median={median}, max={max})"
+    );
 }
 
 /// A search of a streamed load forms and runs every streamed tuning case
@@ -3646,49 +4364,73 @@ fn cpu_projection_default_form_follows_the_tier_integer_dots() {
 /// three streamed layers route at a lead each (a route predicts only the
 /// layers that exist, `ExpertBankPlan::hints`), the second's experts' down
 /// stored in a form of its own, so its binding holds its lead alone: a lead
-/// none of a binding's layers launches builds no case.
+/// none of a binding's layers launches builds no case. Its bank holds fewer
+/// slots than any layer has experts, and the units preparation forms for
+/// the banked layers' decode launches are of those slots: their keys carry
+/// them, and their cases read the stacks' leading experts.
 /// A case whose operands alias where the kernel forbids it fails here, and
 /// so does one whose launch condition's word a timed pass's cold copies
-/// (CUDA's) do not keep where the host reads it. It runs on the device the
-/// host has.
+/// (CUDA's) do not keep where the host reads it, where the search's budget
+/// (which counts the mandatory compiles) leaves it the time to form them.
+/// What the test holds on any host is that every lead's unit finishes, the
+/// decode units are keyed at the bank's slots, and the decode stacks formed
+/// are the bank's leading experts. It runs on the device the host has.
 #[test]
 fn a_streamed_load_searches_every_streamed_case_on_the_device() {
     use crate::planning::fixtures::{relaid_manifest, streamed_experts_manifest};
     use magnitude_family_contracts::{Operator, ScoreFunction};
     use std::collections::BTreeSet;
-    /// Each finished unit's entry and lead (`AHEAD`).
-    struct Finished(RefCell<Vec<(&'static str, Option<u64>)>>);
+    /// Each finished unit's entry, lead (`AHEAD`) and bindings.
+    struct Finished(RefCell<Vec<(&'static str, Option<u64>, String)>>);
     impl TuningObserver for Finished {
         fn event(&self, event: &TuningEvent) {
             if let TuningEvent::Finished(tuned) = event {
-                self.0.borrow_mut().push((tuned.entry, tuned.statics.get("AHEAD").copied()));
+                let ahead = tuned.statics.get("AHEAD").copied();
+                self.0.borrow_mut().push((tuned.entry, ahead, tuned.bindings.clone()));
             }
+        }
+    }
+    /// Zero weights, recording each import's role, leading extent, and
+    /// whether it is of a stack's leading experts.
+    struct Imports(RefCell<Vec<(magnitude_family_contracts::WeightRole, Option<u64>, bool)>>);
+    impl TuningWeightSource for Imports {
+        fn source_bytes(&self, weight: &crate::WeightPlan, leading: bool) -> Result<Vec<u8>, String> {
+            self.0.borrow_mut().push((weight.role, weight.shape.first().copied(), leading));
+            crate::ZeroTuningWeights.source_bytes(weight, leading)
+        }
+
+        fn import_source(
+            &self,
+            charges: &seismic::Charges,
+            weight: &crate::WeightPlan,
+            leading: bool,
+        ) -> Result<seismic::Tensor, seismic::BuildError> {
+            self.0.borrow_mut().push((weight.role, weight.shape.first().copied(), leading));
+            crate::ZeroTuningWeights.import_source(charges, weight, leading)
         }
     }
     // Its search qualifies the bank's entries, a CPU site's among them,
     // sized from the CPUs the process may run on.
     let _placement = crate::test_support::process_placement();
     let catalog = seismic::Devices::discover(&[]).unwrap();
-    let selected = crate::platform::select_device(
-        &catalog,
-        crate::ExecutionPath::Native,
-        crate::platform::DeviceRequest::Automatic,
-        &crate::platform::MemoryReserves::of_machine(None),
-    )
-    .unwrap();
+    let selected = crate::test_support::selected_with_room(&catalog, TUNING_HOST_ROOM);
+    if !crate::test_support::is_device_backend(&selected) {
+        return;
+    }
     let device = crate::test_support::open(&catalog, catalog.resolve(selected.info.selector()).unwrap()).unwrap();
+    let charges = seismic::Charges::tally(&device);
     // The planning fixture (an attention block, which every backend runs)
     // three times, the later ones its first's mixer (tied), each with its
     // feed-forward routed over experts of its own: by a softmax score
     // beside a gated shared expert in the fused form, by a sigmoid score
     // and no shared expert in the general form. Every lead is a unit.
     let routed = |experts: u64, score, shared: bool| {
-        use crate::planning::fixtures::{descriptor, fixture_definition};
+        use crate::planning::fixtures::{descriptor, fixture_definition_of};
         use magnitude_family_contracts::{
             ActivationFunction, ExpertSelection, FeedForwardUp, RouteNormalization, RoutedFfn, Router,
             RouterInput, SharedExpert, SharedExpertGate,
         };
-        let (features, hidden) = (128, 128);
+        let (features, hidden) = (512, 512);
         let silu = |gate: &str, up: &str, extents: &[u64]| FeedForwardUp::Gated {
             activation: ActivationFunction::Silu,
             limit: None,
@@ -3713,16 +4455,19 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
                 expert_up: silu(&name("ffn_gate_exps"), &name("ffn_up_exps"), &[experts, features, hidden]),
                 expert_down: descriptor(&name("ffn_down_exps"), &[experts, hidden, features]),
                 expert_scale: None,
+                expert_output_norm: None,
+                input_basis: None,
                 latent: None,
                 shared: shared.then(|| SharedExpert {
                     intermediate: features,
                     up: silu(&name("ffn_gate_shexp"), &name("ffn_up_shexp"), &[features, hidden]),
                     down: descriptor(&name("ffn_down_shexp"), &[hidden, features]),
                     gate: SharedExpertGate::Sigmoid(descriptor(&name("ffn_gate_inp_shexp"), &[hidden])),
+                    output_norm: None,
                 }),
             }))
         };
-        let mut definition = fixture_definition();
+        let mut definition = fixture_definition_of(hidden);
         let blocks = &mut definition.decoder.blocks;
         blocks.extend([blocks[0].clone(), blocks[0].clone()]);
         for (block, layer) in blocks.iter_mut().enumerate() {
@@ -3732,8 +4477,8 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
     };
     // Metal's fused route routes over a multiple of 32 experts.
     let forms = [
-        ("routed_route_streamed", routed(32, ScoreFunction::Softmax, true)),
-        ("routed_select_streamed", routed(8, ScoreFunction::Sigmoid, false)),
+        ("routed_route_streamed", routed(256, ScoreFunction::Softmax, true)),
+        ("routed_select_streamed", routed(256, ScoreFunction::Sigmoid, false)),
     ];
     for (streamed, definition) in forms {
         // The second layer's down as Q4_0 blocks: a binding of its own.
@@ -3743,36 +4488,114 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
             magnitude_artifacts::gguf::Encoding::Q4_0,
             18,
         );
-        let draft = crate::ExecutionPlanner::prepare(
-            &selected,
-            &manifest,
-            &definition,
-            crate::ComponentSelection { head: false, vision: false },
-            crate::ExecutionPath::Native,
-            crate::PlannedMethod::Plain,
-            magnitude_state::KvCodec::Dense,
-            crate::ResourceLimits {
-                max_launch_rows: 2,
-                max_launch_slots: 2,
-                max_selected_rows: 2,
-                max_drafting_slots: 2,
-                exported_logits_rows: 0,
-                max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
-                max_image_cells: 0,
-                lookahead: false,
-                chain_capacity: std::num::NonZeroUsize::MIN,
-                conversations: std::num::NonZeroUsize::MIN,
-            },
-        )
-        .unwrap()
-        .with_bank::<crate::AssessmentMemoryCharge>(&definition, None, &crate::assessment::Priced::Measured(crate::assessment::synthetic::plan_prices()))
-        .unwrap()
-        .into_draft();
+        let plan = |bound: Option<crate::WeightBound>| {
+            let prepared = crate::ExecutionPlanner::prepare(
+                &selected,
+                &manifest,
+                &definition,
+                crate::ComponentSelection { head: false, vision: false },
+                crate::ExecutionPath::Native,
+                crate::PlannedMethod::Plain,
+                magnitude_state::KvCodec::Dense,
+                crate::ResourceLimits {
+                    max_launch_rows: 2,
+                    max_prefill_rows: 2,
+                    max_launch_slots: 2,
+                    max_selected_rows: 2,
+                    max_drafting_slots: 2,
+                    exported_logits_rows: 0,
+                    max_images_per_request: magnitude_artifacts::MAX_IMAGES_PER_REQUEST,
+                    max_image_cells: 0,
+                    lookahead: false,
+                    chain_capacity: std::num::NonZeroUsize::MIN,
+                    conversations: std::num::NonZeroUsize::MIN,
+                },
+            )
+            .unwrap();
+            let device = prepared.device().clone();
+            let room = crate::MemoryBudget::of_stable(&device).unwrap();
+            prepared
+                .streaming::<crate::AssessmentMemoryCharge>(&definition, bound, &room)
+                .unwrap()
+                .streamed(&definition, &crate::assessment::Priced::Measured(crate::assessment::synthetic::plan_prices()), &room)
+                .unwrap()
+                .into_draft()
+        };
+        // The experts stream only where the weights do not all fit: capped at
+        // the load's weights less half its experts, so the bank holds half.
+        let whole = plan(None);
+        let experts = whole.load().expert_bank().expect("a routed load banks its experts");
+        let target_slots = (experts.floor() + experts.widest().get()) / 2;
+        let cap = whole
+            .load()
+            .clone()
+            .with_bank_slots(target_slots, experts.ceiling)
+            .unwrap()
+            .weight_bytes()
+            .unwrap();
+        let draft = plan(Some(crate::WeightBound::Cap(cap)));
         assert!(draft.load().expert_bank().is_some(), "{streamed}: the load streams its experts");
+        // A decode launch of a banked layer reads its stack as the bank's
+        // slots: the tuning weights' decode stack is those leading experts,
+        // in proportion of the whole stack's bytes.
+        let bank = draft.load().expert_bank().unwrap();
+        let slots = bank.slots;
+        for layer in bank.layers() {
+            let role = magnitude_family_contracts::WeightRole {
+                scope: layer.scope,
+                kind: WeightKind::ExpertUp,
+            };
+            let whole = bank.resident_plan(role).expect("a banked layer has its resident plan");
+            assert!(slots < whole.shape[0], "{streamed}: the bank holds {slots} of {} experts", whole.shape[0]);
+            assert_eq!(
+                super::decode_experts(draft.load(), &[layer.scope], &[WeightKind::ExpertUp], whole.shape[0]),
+                slots,
+                "{streamed}: a decode launch's stack"
+            );
+            let leading = whole.leading(slots).expect("a stack has leading experts");
+            assert_eq!(
+                leading.scale.as_ref().map(|scale| scale.extent),
+                whole.scale.as_ref().map(|_| slots),
+                "its scale of those experts"
+            );
+            assert_eq!(leading.shape, [&[slots][..], &whole.shape[1..]].concat());
+            assert_eq!(leading.resident_bytes * whole.shape[0], whole.resident_bytes * slots);
+        }
+        // The decode stacks as a case forms them (`TuningWeights::decode_weight`):
+        // each banked layer's are its bank's leading `slots` experts, and only
+        // those. They are formed here, not read off a search: the search's
+        // budget counts the mandatory compiles, so a host that compiles slowly
+        // ends every unit's optional work before any case is formed, and a
+        // result that depended on cases formed would depend on the host.
+        let weights = Imports(RefCell::new(Vec::new()));
+        let import = crate::native::preparation::imports(&mut crate::native::specialization::Specializer::new(&device), draft.programs())
+            .unwrap_or_else(|error| panic!("{streamed}: {error:?}"));
+        let mut decode = TuningWeights::new(&charges, draft.load(), &weights, &import);
+        for layer in bank.layers() {
+            for kind in [WeightKind::ExpertGate, WeightKind::ExpertUp, WeightKind::ExpertDown] {
+                let role = magnitude_family_contracts::WeightRole { scope: layer.scope, kind };
+                if bank.resident_plan(role).is_some() {
+                    decode.decode_weight(layer.scope, kind).unwrap_or_else(|error| panic!("{streamed}: {error}"));
+                }
+            }
+        }
+        let imports = weights.0.borrow();
+        for kind in [WeightKind::ExpertGate, WeightKind::ExpertUp, WeightKind::ExpertDown] {
+            assert!(
+                imports.iter().any(|(role, rows, leading)| role.kind == kind && *leading && *rows == Some(slots)),
+                "{streamed}: a decode case reads its {kind:?} stack as the bank's slots: {imports:?}"
+            );
+        }
+        assert!(
+            imports.iter().all(|(_, rows, leading)| *leading && *rows == Some(slots)),
+            "{streamed}: a decode stack is the bank's leading slots: {imports:?}"
+        );
+        drop(imports);
+        drop(decode);
         let observer = Finished(RefCell::new(Vec::new()));
         crate::AttestedPrograms::search_draft(
             &draft,
-            &device,
+            &charges,
             crate::TuningContext {
                 definition: &definition,
                 weights: &crate::ZeroTuningWeights,
@@ -3787,17 +4610,93 @@ fn a_streamed_load_searches_every_streamed_case_on_the_device() {
             None,
         )
         .unwrap_or_else(|error| panic!("{streamed}: {error}"));
-        // Every lead's unit is searched; a round that recounts a follower
-        // at its resident unit's replaced choice searches it again.
+        // Every lead's unit with tuning parameters is searched; a round that
+        // recounts a follower at its resident unit's replaced choice searches
+        // it again.
         let finished = observer.0.borrow();
-        let leads = finished
+        let streamed_tuned = if streamed == "routed_route_streamed" {
+            seismic::generated::native_implementation::<magnitude_kernels::routed_route_streamed::Entry>(&device)
+                .unwrap()
+                .unwrap()
+                .has_tuning_parameters()
+        } else {
+            seismic::generated::native_implementation::<magnitude_kernels::routed_select_streamed::Entry>(&device)
+                .unwrap()
+                .unwrap()
+                .has_tuning_parameters()
+        };
+        let route_units = finished
             .iter()
-            .filter(|(entry, _)| *entry == streamed)
-            .map(|&(_, ahead)| ahead)
+            .filter(|(entry, ..)| *entry == streamed)
+            .map(|&(_, ahead, _)| ahead)
             .collect::<BTreeSet<_>>();
-        let every = (0..crate::native::LEADS as u64).map(Some).collect::<BTreeSet<_>>();
-        assert_eq!(leads, every, "{streamed}: every lead's unit is searched: {finished:?}");
+        let expected_route = if streamed_tuned {
+            BTreeSet::from([None])
+        } else {
+            BTreeSet::new()
+        };
+        assert_eq!(route_units, expected_route, "{streamed}: route unit is searched: {finished:?}");
+        // Every decode unit preparation formed for the banked layers is
+        // keyed as banked (distinct from resident, and invariant to the
+        // exact live bank slot count so a RAM shift between Prepare and Load
+        // or across loads does not invalidate the record). Both forms read
+        // the gate and up stacks, and the down.
+        let (ups, downs) = (
+            ["routed_expand", "routed_gate_up", "routed_up"],
+            ["routed_output", "routed_output_project", "routed_down", "routed_down_project"],
+        );
+        let decode = finished
+            .iter()
+            .filter(|(entry, ..)| ups.contains(entry) || downs.contains(entry))
+            .collect::<Vec<_>>();
+        for kinds in [&ups[..], &downs[..]] {
+            assert!(
+                decode.iter().any(|(entry, ..)| kinds.contains(entry)),
+                "{streamed}: a decode unit of {kinds:?} is searched: {finished:?}"
+            );
+        }
+        // Each is keyed by its row range after the banked marker (`ranged::Ranged`).
+        for (entry, _, bindings) in &decode {
+            let unit = bindings.rsplit_once(",M=").map_or(bindings.as_str(), |(unit, _)| unit);
+            assert!(unit.ends_with(",S=bank"), "{streamed}: {entry} is keyed as banked: {bindings}");
+        }
     }
+}
+
+#[test]
+fn experts_text_separates_banked_from_resident_without_keying_exact_slot_count() {
+    assert_eq!(super::experts_text(136, 512), ",S=bank");
+    assert_eq!(super::experts_text(287, 512), ",S=bank");
+    assert_eq!(super::experts_text(136, 512), super::experts_text(287, 512));
+    assert_eq!(super::experts_text(512, 512), "");
+    assert_eq!(super::experts_text(512, 256), "");
+
+    // Tuning key check: two banked loads with different live bank slot counts (136 vs 287)
+    // hash to the identical tuning cache key, while a fully resident load (512 of 512) stays
+    // keyed apart.
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
+        .unwrap();
+    let shapes = row_points(LIMITS);
+    let key_for = |slots: u64| {
+        let bindings = format!(
+            "EGW=q2g64@rows32,EUW=q2g64@rows32,A=bf16{}",
+            super::experts_text(slots, 512)
+        );
+        tuning_key_material(
+            &device,
+            "routed_gate_up",
+            &bindings,
+            &NativeSpecialization::new(),
+            "same-implementation",
+            Some(DType::BF16),
+            &shapes,
+        )
+    };
+    let key_136 = key_for(136);
+    let key_287 = key_for(287);
+    let key_512 = key_for(512);
+    assert_eq!(key_136, key_287, "banked loads with different live slot counts share one cache key");
+    assert_ne!(key_136, key_512, "banked and resident loads remain distinct cache keys");
 }
 
 /// A compressed layer's attention cases read the picks' rows from a plane
@@ -3828,14 +4727,12 @@ fn a_compressed_load_searches_its_attention_cases_on_the_device() {
     }
     let _placement = crate::test_support::process_placement();
     let catalog = seismic::Devices::discover(&[]).unwrap();
-    let selected = crate::platform::select_device(
-        &catalog,
-        crate::ExecutionPath::Native,
-        crate::platform::DeviceRequest::Automatic,
-        &crate::platform::MemoryReserves::of_machine(None),
-    )
-    .unwrap();
+    let selected = crate::test_support::selected_with_room(&catalog, TUNING_HOST_ROOM);
+    if !crate::test_support::is_device_backend(&selected) {
+        return;
+    }
     let device = crate::test_support::open(&catalog, catalog.resolve(selected.info.selector()).unwrap()).unwrap();
+    let charges = seismic::Charges::tally(&device);
     let (definition, manifest) = compressed(CompressedForm::FullAndReuse);
     let draft = crate::ExecutionPlanner::prepare(
         &selected,
@@ -3851,7 +4748,7 @@ fn a_compressed_load_searches_its_attention_cases_on_the_device() {
     let observer = Finished(RefCell::new(Vec::new()));
     crate::AttestedPrograms::search_draft(
         &draft,
-        &device,
+        &charges,
         crate::TuningContext {
             definition: &definition,
             weights: &crate::ZeroTuningWeights,
@@ -3871,4 +4768,1113 @@ fn a_compressed_load_searches_its_attention_cases_on_the_device() {
         !measured.is_empty() && measured.iter().all(|&measured| measured > 0),
         "each attention_prefill unit measures its default: {measured:?}"
     );
+}
+
+/// A compile wave is priced by how far the host's room fell, not by this
+/// process's footprint: compiles whose memory lies in another process (a
+/// toolchain's compiler service) narrow the next wave as their own would.
+#[test]
+fn compiles_holding_memory_outside_the_process_narrow_the_next_wave() {
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
+        .unwrap();
+    const GB: u64 = 1 << 30;
+    // Host RAM's own room, read as 6 GB at each decision.
+    let room = Some(RoomNow { device_bytes: 0, host_bytes: 6 * GB, host_shared: false });
+    let mut memory = TuningMemory {
+        process_began_bytes: seismic::ProcessMemory::footprint_now(),
+        // The first compile's price, as this process's footprint saw it.
+        compile_host_bytes: 64 << 20,
+        ..TuningMemory::default()
+    };
+    let before = memory.compile_threads(&device, room).expect("a host room bounds compiles");
+    assert!(before >= 64, "6 GB affords many 64 MB compiles: {before}");
+    // Four compiles ran at once; this process's footprint did not move, but
+    // the host's room fell 8 GB below its reading as the wave began.
+    let held = compile_wave_price(20 * GB, Some(12 * GB), 4).expect("the room fell");
+    assert_eq!(held, 2 * GB);
+    memory.price_compiles(held);
+    assert_eq!(memory.compile_host_bytes, 2 * GB);
+    assert_eq!(memory.mispriced.len(), 1, "a price risen past one set is a mispricing");
+    let after = memory.compile_threads(&device, room).expect("a host room bounds compiles");
+    assert!(after <= 3 && after < before, "the next wave narrows to what 6 GB affords at 2 GB a compile: {after}");
+    // A room that did not fall, or a missing reading, prices nothing.
+    assert_eq!(compile_wave_price(20 * GB, Some(20 * GB), 4), None);
+    assert_eq!(compile_wave_price(20 * GB, None, 4), None);
+}
+
+/// A DeepSeek V4.1 load on Metal refused routed_experts' second discovery
+/// point, 4.2 MB, under 3.8 GB free: the room its host growth shares with
+/// the device was priced again at the unit's host price, and that price
+/// kept the 4.9 GB its first point added building the inputs it still
+/// held. Where the device's memory is the host's, one room holds
+/// everything (no host room of its own prices the same bytes again), and
+/// only host work no piece prices, the compiles', takes of it beside a
+/// piece; and a unit's host price with its inputs resident leaves them out.
+#[test]
+fn a_shared_ceiling_is_one_room_and_host_prices_leave_resident_inputs_out() {
+    const GB: u64 = 1 << 30;
+    const UNIT: &str = "routed_experts [EGW=mxfp4g32@rows32,EUW=mxfp4g32@rows32,EDW=mxfp4g32@rows32,A=bf16]";
+    let device = crate::test_support::open_backend(&seismic::Devices::discover(&[]).unwrap(), BackendName::Cpu)
+        .unwrap();
+    let shared_room = RoomNow { device_bytes: 35 * GB, host_bytes: 44 * GB, host_shared: true };
+    let mut shared = TuningMemory::default();
+    shared.read_room(&device, shared_room);
+    assert_eq!(shared.host_ceiling_bytes, None, "no second host ceiling");
+    assert_eq!(shared.host_free(Some(shared_room)), allocation::HostRoom::Unbounded, "no second host room");
+    assert!(shared.shares_host_ceiling(), "a compile takes of the one room");
+    let apart_room = RoomNow { device_bytes: 24 * GB, host_bytes: 44 * GB, host_shared: false };
+    let mut apart = TuningMemory::default();
+    apart.read_room(&device, apart_room);
+    assert!(apart.host_ceiling_bytes.is_some());
+    assert_eq!(apart.host_free(Some(apart_room)), allocation::HostRoom::Free(44 * GB));
+    assert!(!apart.shares_host_ceiling(), "host RAM a domain apart");
+
+    // The first point built the inputs; the pieces that keep them are
+    // priced by what they add beyond them.
+    shared.host_piece(UNIT, false, 4_875_716_312);
+    shared.host_piece(UNIT, true, 4_241_100);
+    assert_eq!(shared.host_added(UNIT, true), Some(4_241_100));
+    assert_eq!(shared.host_added(UNIT, false), Some(4_875_716_312));
+    assert!(shared.mispriced.is_empty());
+}
+
+/// A search that ended at its budget serves any load whose budget is no
+/// larger, and none whose budget is larger; one that ended for another
+/// reason (it ran to its end, or was no search) serves every budget.
+#[test]
+fn a_record_serves_any_budget_no_larger_than_the_one_searched() {
+    use super::record::reached_within;
+    let seconds = Duration::from_secs;
+    let expired = Some(SearchStop::Expired);
+    assert!(reached_within(expired, 900_000, seconds(60)) && reached_within(expired, 900_000, seconds(900)));
+    assert!(!reached_within(expired, 900_000, seconds(901)));
+    assert!(reached_within(Some(SearchStop::Exhausted), 60_000, seconds(3600)));
+    assert!(reached_within(None, 0, seconds(3600)));
+}
+
+/// Mandatory canonical formation (`census`) is excluded from the optional
+/// search budget: even when `census` takes longer than `settings.budget`,
+/// `Tuner::search` still receives its full search budget and runs discovery
+/// and candidate search rather than starving with `stages == 0`.
+#[test]
+fn mandatory_census_longer_than_budget_still_searches() {
+    let device = crate::test_support::open_backend(
+        &seismic::Devices::discover(&[]).unwrap(),
+        BackendName::Cpu,
+    )
+    .unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let implementation = dense_output_implementation(&device);
+    let statics = implementation
+        .statics
+        .iter()
+        .fold(NativeSpecialization::new(), |spec, name| {
+            spec.with_static(
+                name.clone(),
+                if name == "DS" || name == "DB" {
+                    0
+                } else if name == "H" {
+                    8
+                } else {
+                    16
+                },
+            )
+        });
+    let limits = TuningLimits {
+        max_rows: 64,
+        max_pass_rows: 64,
+        max_projected_rows: 8,
+        context_tokens: 256,
+        image_cells: 0,
+    };
+    let search_budget = Duration::from_millis(500);
+    let census_sleep = Duration::from_millis(600);
+    let mut case = FakeCase::new(&implementation, &statics, "census-longer-than-budget");
+    case.grounding_sleep = census_sleep;
+    let recorder = Recorder::default();
+    let context = TuningContext {
+        definition: &definition,
+        weights: &ZeroTuningWeights,
+        observer: &recorder,
+        cache: None,
+        numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+        settings: TuningSettings {
+            budget: search_budget,
+            fresh: false,
+        },
+    };
+    let weights = TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import);
+    let mut tuner = Tuner::count(
+        &charges,
+        context,
+        limits,
+        weights,
+        fixture_invocations(&case, &statics, limits),
+    );
+    tuner.tune(&case, &implementation, &statics).unwrap();
+    let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
+    tuner.tune(&case, &implementation, &statics).unwrap();
+    let mut tuner = tuner.search().unwrap();
+    let chosen = tuner.tune(&case, &implementation, &statics).unwrap();
+    let concluded = tuner.conclude();
+    let [tuned] = concluded.as_slice() else {
+        panic!("expected one tuned entry");
+    };
+    assert_eq!(chosen, case.chosen.specialization());
+    assert_eq!(tuned.overall, case.chosen);
+    assert!(
+        case.stages.borrow().contains(&seismic::Stage::Discovery)
+            && case.stages.borrow().contains(&seismic::Stage::Measure)
+            && case.stages.borrow().contains(&seismic::Stage::Promote),
+        "optional search ran discovery, measurement, and promotion: {:?}",
+        *case.stages.borrow()
+    );
+    let events = recorder.0.borrow();
+    let Some(TuningEvent::Budget(budget)) = events.last() else {
+        panic!("tuning reports what became of its budget");
+    };
+    assert!(
+        budget.stages > 0,
+        "search must not starve to 0 stages when census exceeds budget"
+    );
+    assert!(
+        budget.budget_seconds >= (search_budget + census_sleep).as_secs_f64(),
+        "deadline shifted by census duration: {} < {}",
+        budget.budget_seconds,
+        (search_budget + census_sleep).as_secs_f64()
+    );
+    assert_eq!(budget.overrun_seconds, 0.);
+    assert!(budget.unused_seconds > 0. && budget.refused.is_empty());
+    assert!((budget.used_seconds + budget.unused_seconds - budget.budget_seconds).abs() < 1e-9);
+}
+
+#[test]
+fn tuning_limits_rounds_non_power_of_two_context_up_to_covering_pass_row_class() {
+    let (mut definition, load) = fixture_load();
+    let limits = crate::ResourceLimits {
+        max_launch_rows: 512,
+        chain_capacity: std::num::NonZeroUsize::new(8).unwrap(),
+        ..crate::planning::fixtures::LIMITS
+    };
+
+    // A 4052-token context limit (e.g. 3975-token prompt + decode) with an
+    // 8-launch pass (4096 rows) must still cover `m4096` instead of flooring
+    // `grouped_pass_points` back to `m2048`.
+    definition.decoder.context_limit = 4052;
+    let tuning = TuningLimits::of(limits, &load, &definition);
+    assert_eq!(tuning.max_pass_rows, 4096);
+    assert!(
+        super::routed::grouped_pass_points(tuning)
+            .iter()
+            .any(|point| point.rows == 4096),
+        "m4096 must be present for a 4052-token context with 8x512 pass capacity"
+    );
+
+    // Exact power-of-two context limit stays at that class.
+    definition.decoder.context_limit = 2048;
+    assert_eq!(TuningLimits::of(limits, &load, &definition).max_pass_rows, 2048);
+
+    // Never exceeds pass_cap (4 * 512 = 2048) even when context_limit > 2048.
+    let four_places = crate::ResourceLimits {
+        chain_capacity: std::num::NonZeroUsize::new(4).unwrap(),
+        ..limits
+    };
+    definition.decoder.context_limit = 4052;
+    assert_eq!(TuningLimits::of(four_places, &load, &definition).max_pass_rows, 2048);
+}
+
+/// Narrow-only bindings must not partition, compile, or tune unreachable
+/// prefill row ranges (`M >= 65`), while a shared wide caller on the same
+/// base tuning key must retain full wide coverage, and a narrow cache hit
+/// must never suppress later wider coverage.
+#[test]
+fn served_row_ranges_exclude_unreachable_prefill_union_shared_callers_and_stay_cache_safe() {
+    use crate::native::specialization::{Specializer, Tuning};
+    use super::ranged::EVERY_ROW;
+
+    let device = crate::test_support::open_backend(
+        &seismic::Devices::discover(&[]).unwrap(),
+        BackendName::Cpu,
+    )
+    .unwrap();
+    let charges = seismic::Charges::tally(&device);
+    let (definition, load) = fixture_load();
+    let import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    let implementation = dense_output_implementation(&device);
+    let statics = implementation
+        .statics
+        .iter()
+        .fold(NativeSpecialization::new(), |spec, name| {
+            spec.with_static(
+                name.clone(),
+                if name == "DS" || name == "DB" {
+                    0
+                } else if name == "H" {
+                    8
+                } else {
+                    16
+                },
+            )
+        });
+    let limits = LIMITS; // max_rows = 512
+
+    // Helper: run ServedRanges -> Demand -> Count -> Census -> Search over a
+    // sequence of `(served_range, case)` call sites against an optional cache.
+    let run_walk = |callers: &[(Range<u64>, FakeCase)],
+                    cache: Option<&KernelCache>|
+     -> Vec<TunedEntry> {
+        let model = ModelInputs {
+            definition: &definition,
+            limits,
+            load: &load,
+        };
+        let mut served_tuning = Tuning::served_ranges(model);
+        let mut served_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            served_spec
+                .tuned_ranges(&mut served_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let served_rows = served_tuning.into_served_rows();
+
+        let terms = workload::terms(limits, &[], false);
+        let graph = crate::programs::invocation_demand::GraphInvocationDemand::new(
+            crate::PlannedMethod::Plain,
+            terms.clone(),
+            None,
+            limits.max_rows,
+            limits.max_pass_rows,
+        );
+        let mut demand_tuning =
+            Tuning::demand(model, &device, Objective::new(terms), served_rows);
+        demand_tuning.set_invocations(graph.target.clone(), true);
+        let mut demand_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            demand_spec
+                .tuned_ranges(&mut demand_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let invocations = demand_tuning.into_invocations();
+
+        let context = TuningContext {
+            definition: &definition,
+            weights: &ZeroTuningWeights,
+            observer: &UnreportedTuning,
+            cache,
+            numerical_profile: super::precision::ResolvedNumericalProfile::standard(),
+            settings: TuningSettings::STANDARD,
+        };
+        let tuner = Tuner::count(
+            &charges,
+            context,
+            limits,
+            TuningWeights::new(&charges, &load, &ZeroTuningWeights, &import),
+            invocations,
+        );
+        let mut count_tuning = Tuning::Tuner(tuner);
+        let mut count_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            count_spec
+                .tuned_ranges(&mut count_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let tuner = count_tuning
+            .into_tuner()
+            .census(UntunedEntries::default())
+            .unwrap();
+        let mut census_tuning = Tuning::Tuner(tuner);
+        let mut census_spec = Specializer::count(&device);
+        for (served, case) in callers {
+            census_spec
+                .tuned_ranges(&mut census_tuning, served.clone(), case.clone())
+                .unwrap();
+        }
+        let tuner = census_tuning.into_tuner().search().unwrap();
+        tuner.conclude()
+    };
+
+    let make_case = |bindings: &str| {
+        let mut case = FakeCase::new(&implementation, &statics, bindings);
+        case.bindings = bindings.to_owned();
+        case.unqualified = true;
+        case
+    };
+
+    // 1. Narrow-only binding (`1..9`): zero tuning units or compiles for M >= 65
+    //    (in fact zero for M >= 9).
+    let narrow_only = make_case("draft-narrow-only");
+    let narrow_entries = run_walk(&[(1..9, narrow_only.clone())], None);
+    let mut narrow_bindings: Vec<&str> = narrow_entries
+        .iter()
+        .map(|entry| entry.bindings.as_str())
+        .collect();
+    narrow_bindings.sort();
+    assert_eq!(
+        narrow_bindings,
+        vec![
+            "draft-narrow-only,M=1..2",
+            "draft-narrow-only,M=2..3",
+            "draft-narrow-only,M=3..5",
+            "draft-narrow-only,M=5..9",
+        ],
+        "narrow-only binding must only tune reachable ranges inside 1..9"
+    );
+    assert!(
+        narrow_bindings
+            .iter()
+            .all(|b| !b.contains("M=65..") && !b.contains("M=129..") && !b.contains("M=257..")),
+        "unreachable M >= 65 ranges must produce zero tuning units: {narrow_bindings:?}"
+    );
+    assert_eq!(
+        narrow_only.formations.get(),
+        4,
+        "only the 4 reachable narrow units should be formed"
+    );
+    assert!(
+        narrow_only
+            .seen
+            .borrow()
+            .iter()
+            .all(|(label, _, _)| matches!(label.as_str(), "m1" | "m2" | "m4" | "m8")),
+        "no unreachable M >= 16 point may be built or timed: {:?}",
+        *narrow_only.seen.borrow()
+    );
+
+    // 2. Shared wide caller on the same tuning key: union retains full wide coverage.
+    let shared_narrow = make_case("shared-key");
+    let shared_wide = make_case("shared-key");
+    let shared_entries = run_walk(
+        &[(1..9, shared_narrow.clone()), (EVERY_ROW, shared_wide.clone())],
+        None,
+    );
+    let shared_bindings: Vec<&str> = shared_entries
+        .iter()
+        .map(|entry| entry.bindings.as_str())
+        .collect();
+    assert!(
+        shared_bindings.contains(&"shared-key,M=65..129")
+            && shared_bindings.contains(&"shared-key,M=129..257")
+            && shared_bindings.contains(&"shared-key,M=257.."),
+        "shared wide caller must retain full wide coverage: {shared_bindings:?}"
+    );
+    assert_eq!(
+        shared_entries.len(),
+        10,
+        "full 1..=512 CPU partition has 10 ranges without duplicate narrow splits: {shared_bindings:?}"
+    );
+
+    // 3. Cache-hit safety: a cache hit under a narrow domain (1..9) must NOT
+    //    suppress later wider coverage (EVERY_ROW) on the same base tuning key.
+    let root = std::env::temp_dir().join(format!(
+        "magnitude-tuning-served-range-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cache = KernelCache::open(root.clone(), crate::DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+
+    let first_narrow = make_case("cache-safety");
+    let first_entries = run_walk(&[(1..9, first_narrow)], Some(&cache));
+    assert_eq!(first_entries.len(), 4);
+    assert!(first_entries.iter().all(|e| e.origin == TuningOrigin::Searched));
+
+    let later_wide = make_case("cache-safety");
+    let wide_entries = run_walk(&[(EVERY_ROW, later_wide)], Some(&cache));
+    assert_eq!(
+        wide_entries.len(),
+        10,
+        "wide caller after narrow cache hit must still cover all 10 ranges"
+    );
+    let mut stored_ranges: Vec<&str> = wide_entries
+        .iter()
+        .filter(|e| e.origin == TuningOrigin::Stored)
+        .map(|e| e.bindings.as_str())
+        .collect();
+    stored_ranges.sort();
+    let searched_ranges: Vec<&str> = wide_entries
+        .iter()
+        .filter(|e| e.origin == TuningOrigin::Searched)
+        .map(|e| e.bindings.as_str())
+        .collect();
+    assert_eq!(
+        stored_ranges,
+        vec![
+            "cache-safety,M=1..2",
+            "cache-safety,M=2..3",
+            "cache-safety,M=3..5",
+            "cache-safety,M=5..9",
+        ],
+        "narrow ranges may reuse their cached records"
+    );
+    assert!(
+        searched_ranges.contains(&"cache-safety,M=9..17")
+            && searched_ranges.contains(&"cache-safety,M=65..129")
+            && searched_ranges.contains(&"cache-safety,M=129..257")
+            && searched_ranges.contains(&"cache-safety,M=257.."),
+        "wider ranges must miss the narrow cache and be tuned: {searched_ranges:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Proves that when multiple same-shape callers with different `WeightKind`s
+/// share one physical `project_rows` or `project_segments` key:
+/// 1. `rotation()` emits real-weight cases across ALL served caller classes
+///    (even at prefill `rows > STREAMING_ROWS` where single-caller rotation
+///    picks one layer).
+/// 2. Runtime row-stacked callers (`kinds.len() > 1`, e.g. `SplitQkv` `G = 3`
+///    controllers) concatenate the actual resident weights via `stack_weights`
+///    rather than synthesizing dummy activations.
+/// 3. When a second caller sharing the key has an outlier-heavy weight that
+///    fails `alpha`, an approximate candidate is rejected for the shared key
+///    both during search and under warm-cache reuse (`Tuner::serve`).
+#[test]
+fn shared_project_rows_and_segments_qualify_all_callers_and_stack_real_weights() {
+    use super::post_norm::{
+        ProjectRowsCaller, ProjectRowsTuning, ProjectSegmentsCaller, ProjectSegmentsTuning,
+    };
+    use magnitude_family_contracts::{SublayerIndex, WeightKind, WeightRole, WeightScope};
+
+    let catalog = seismic::Devices::discover(&[]).unwrap();
+    let backend = if crate::test_support::available(&catalog, BackendName::Cuda) {
+        BackendName::Cuda
+    } else {
+        BackendName::Cpu
+    };
+    let device =
+        crate::test_support::open_backend(&catalog, backend).expect("available backend opens");
+    let charges = seismic::Charges::tally(&device);
+    let definition = fixture_definition();
+    let manifest = fixture_manifest(&definition);
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        crate::resident_layout(crate::ExecutionPath::Native, backend),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let scope = WeightScope::TargetSublayer(SublayerIndex {
+        block: 0,
+        sublayer: 1,
+    });
+    let gate_plan = load
+        .weight_by_role(WeightRole {
+            scope,
+            kind: WeightKind::DenseGate,
+        })
+        .expect("fixture has DenseGate");
+    let up_plan = load
+        .weight_by_role(WeightRole {
+            scope,
+            kind: WeightKind::DenseUp,
+        })
+        .expect("fixture has DenseUp");
+    assert_eq!(gate_plan.shape, up_plan.shape);
+    assert_eq!(gate_plan.resident, up_plan.resident);
+    assert_eq!(gate_plan.scale_extent(), up_plan.scale_extent());
+    assert_eq!(gate_plan.bound, up_plan.bound);
+
+    // Distinct weight bytes per `WeightKind`: clean uniform values for DenseGate,
+    // extreme dynamic-range outliers for DenseUp (breaks per-row/tensor INT8).
+    struct OutlierWeightSource;
+    impl OutlierWeightSource {
+        fn fill(weight: &crate::WeightPlan) -> Result<Vec<u8>, String> {
+            let count = crate::planning::elements(&weight.shape)
+                .ok_or_else(|| "overflow".to_owned())? as usize;
+            let is_outlier = weight.role.kind == WeightKind::DenseUp;
+            match weight.upload.dtype() {
+                Some(seismic::DType::BF16) => {
+                    let cols = *weight.shape.last().unwrap_or(&1) as usize;
+                    let mut out = Vec::with_capacity(count * 2);
+                    for idx in 0..count {
+                        let val: f32 = if is_outlier {
+                            if idx % cols == 0 { 1024.0 } else { 0.001953125 }
+                        } else {
+                            0.25
+                        };
+                        let bits = (val.to_bits() >> 16) as u16;
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                    Ok(out)
+                }
+                Some(seismic::DType::F32) => {
+                    let cols = *weight.shape.last().unwrap_or(&1) as usize;
+                    let mut out = Vec::with_capacity(count * 4);
+                    for idx in 0..count {
+                        let val: f32 = if is_outlier {
+                            if idx % cols == 0 { 1024.0 } else { 0.001953125 }
+                        } else {
+                            0.25
+                        };
+                        out.extend_from_slice(&val.to_le_bytes());
+                    }
+                    Ok(out)
+                }
+                _ => {
+                    let len = weight
+                        .upload
+                        .canonical_byte_len(&[count as u64])
+                        .map_err(|e| e.to_string())? as usize;
+                    let byte = if is_outlier { 0x7Eu8 } else { 0x11u8 };
+                    Ok(vec![byte; len])
+                }
+            }
+        }
+    }
+    impl TuningWeightSource for OutlierWeightSource {
+        fn source_bytes(&self, weight: &crate::WeightPlan, _leading: bool) -> Result<Vec<u8>, String> {
+            Self::fill(weight)
+        }
+        fn import_source(
+            &self,
+            charges: &seismic::Charges,
+            weight: &crate::WeightPlan,
+            _leading: bool,
+        ) -> Result<Tensor, BuildError> {
+            let count = crate::planning::elements(&weight.shape)
+                .ok_or_else(|| BuildError::Failed("overflow".into()))?;
+            let bytes = Self::fill(weight).map_err(BuildError::Failed)?;
+            Ok(Tensor::from_host(charges, weight.upload, &[count], &bytes)?)
+        }
+    }
+
+    let mut spec = super::super::specialization::Specializer::new(&device);
+    let mut import = ImportKernels {
+        import_dense: HashMap::new(),
+        repack_weight: HashMap::new(),
+        packing_bound: HashMap::new(),
+    };
+    for wp in [gate_plan, up_plan] {
+        if let Some(slot) = crate::ImportProgramSlot::required_for(wp) {
+            match slot {
+                crate::ImportProgramSlot::Dense { source, resident } => {
+                    if !import.import_dense.contains_key(&(source, resident)) {
+                        if let Some(k) = spec
+                            .fixed(
+                                &format!("{source:?}->{resident:?}"),
+                                &[],
+                                magnitude_kernels::import_dense::native_entry_with(
+                                    magnitude_kernels::import_dense::Elements {
+                                        E: Element::dense(source),
+                                        U: Element::dense(resident),
+                                    },
+                                ),
+                            )
+                            .unwrap()
+                        {
+                            import.import_dense.insert((source, resident), k);
+                        }
+                    }
+                }
+                crate::ImportProgramSlot::Repack { source, resident } => {
+                    if !import.repack_weight.contains_key(&(source, resident)) {
+                        if let Some(k) = spec
+                            .fixed(
+                                &format!("{source:?}->{resident:?}"),
+                                &[],
+                                magnitude_kernels::repack_weight::native_entry_with(
+                                    magnitude_kernels::repack_weight::Elements {
+                                        E: source,
+                                        U: resident,
+                                    },
+                                ),
+                            )
+                            .unwrap()
+                        {
+                            import.repack_weight.insert((source, resident), k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let source = OutlierWeightSource;
+    let mut weights = TuningWeights::new(&charges, &load, &source, &import);
+    let mut shared_tensors = HashMap::new();
+    let noise = Noise::default();
+    let mut inputs = TuningInputs {
+        model: ModelInputs {
+            definition: &definition,
+            limits: LIMITS,
+            load: &load,
+        },
+        charges: &charges,
+        weights: &mut weights,
+        noise: &noise,
+        shared: &mut shared_tensors,
+    };
+
+    let activation = Element::dense(crate::planning::activation_dtype(
+        definition.decoder.activation_dtype,
+    ));
+    let prefill_point = PointShape {
+        label: "M=64".into(),
+        rows: 64,
+        sequences: 1,
+        context: None,
+        weight: 1.0,
+        terms: Vec::new(),
+        class: Some("prefill".into()),
+    };
+
+    // 1. Multi-caller `ProjectRowsTuning` includes BOTH `DenseGate` and `DenseUp`
+    //    even at prefill rows (`M = 64 > STREAMING_ROWS`).
+    let shared_rows = ProjectRowsTuning {
+        weight: gate_plan.resident,
+        activation,
+        groups: 1,
+        output: Element::f32(),
+        callers: vec![
+            ProjectRowsCaller::single(WeightKind::DenseGate, vec![scope]),
+            ProjectRowsCaller::single(WeightKind::DenseUp, vec![scope]),
+        ],
+    };
+    let mut row_cases = shared_rows
+        .rotation(&mut inputs, &prefill_point)
+        .expect("multi-caller project_rows rotation builds");
+    assert_eq!(
+        row_cases.len(),
+        2,
+        "shared project_rows key must qualify every served caller class"
+    );
+    let gate_bytes = inputs
+        .weight(scope, WeightKind::DenseGate)
+        .unwrap()
+        .read_to_host()
+        .unwrap();
+    let up_bytes = inputs
+        .weight(scope, WeightKind::DenseUp)
+        .unwrap()
+        .read_to_host()
+        .unwrap();
+    assert_ne!(gate_bytes, up_bytes, "fixture callers must have distinct weights");
+    assert_eq!(
+        ProjectRowsTuning::args(&mut row_cases[0])
+            .weight
+            .read_to_host()
+            .unwrap(),
+        gate_bytes
+    );
+    assert_eq!(
+        ProjectRowsTuning::args(&mut row_cases[1])
+            .weight
+            .read_to_host()
+            .unwrap(),
+        up_bytes
+    );
+
+    // 2. Runtime-stacked caller (`kinds.len() > 1`) concatenates the actual
+    //    resident weight tensors in order (no synthetic noise).
+    if gate_plan.resident.logical_group().is_none()
+        && gate_plan.scale_extent() == 0
+        && gate_plan.bound == 0
+    {
+        let stacked_rows = ProjectRowsTuning {
+            weight: gate_plan.resident,
+            activation,
+            groups: 2,
+            output: Element::f32(),
+            callers: vec![ProjectRowsCaller {
+                kinds: vec![WeightKind::DenseGate, WeightKind::DenseUp],
+                scopes: vec![scope],
+            }],
+        };
+        let mut stacked_cases = stacked_rows
+            .rotation(&mut inputs, &prefill_point)
+            .expect("stacked project_rows rotation builds");
+        assert_eq!(stacked_cases.len(), 1);
+        let mut expected_stacked = gate_bytes.clone();
+        expected_stacked.extend_from_slice(&up_bytes);
+        assert_eq!(
+            ProjectRowsTuning::args(&mut stacked_cases[0])
+                .weight
+                .read_to_host()
+                .unwrap(),
+            expected_stacked,
+            "stacked caller must concatenate actual resident weight bytes"
+        );
+    }
+
+    // 3. Multi-caller `ProjectSegmentsTuning` includes BOTH caller classes.
+    let shared_segments = ProjectSegmentsTuning {
+        weights: [
+            gate_plan.resident,
+            up_plan.resident,
+            gate_plan.resident,
+            gate_plan.resident,
+        ],
+        activation,
+        output: Element::f32(),
+        callers: vec![
+            ProjectSegmentsCaller {
+                kinds: [Some(WeightKind::DenseGate), Some(WeightKind::DenseUp), None, None],
+                scopes: vec![scope],
+            },
+            ProjectSegmentsCaller {
+                kinds: [Some(WeightKind::DenseUp), Some(WeightKind::DenseGate), None, None],
+                scopes: vec![scope],
+            },
+        ],
+    };
+    let mut seg_cases = shared_segments
+        .rotation(&mut inputs, &prefill_point)
+        .expect("multi-caller project_segments rotation builds");
+    assert_eq!(
+        seg_cases.len(),
+        2,
+        "shared project_segments key must qualify every served caller class"
+    );
+    assert_eq!(
+        ProjectSegmentsTuning::args(&mut seg_cases[0])
+            .w0
+            .read_to_host()
+            .unwrap(),
+        gate_bytes
+    );
+    assert_eq!(
+        ProjectSegmentsTuning::args(&mut seg_cases[1])
+            .w0
+            .read_to_host()
+            .unwrap(),
+        up_bytes
+    );
+
+    // 4. Real Tuner search + warm-cache reuse (`Tuner::serve`) on the shared
+    //    `ProjectRowsTuning` key with `OutlierWeightSource`:
+    //    - Searches and publishes a real record qualified across BOTH callers
+    //      (`DenseGate` clean + `DenseUp` outlier-heavy).
+    //    - On CUDA (where `INT8=1` exists), `INT8=1` MUST be rejected under
+    //      standard `alpha` due to caller 2's outlier weight, and MUST remain
+    //      rejected on warm-cache reuse (`Tuner::serve`).
+    //    - On all backends, warm-cache `Tuner::serve` hits the stored record
+    //      and returns the exact same qualified specialization.
+    drop(inputs);
+    let model_inputs = ModelInputs {
+        definition: &definition,
+        limits: LIMITS,
+        load: &load,
+    };
+    let statics_list = shared_rows
+        .statics(&model_inputs)
+        .expect("shared_rows statics resolve");
+    let implementation = seismic::generated::native_implementation::<
+        magnitude_kernels::project_rows::Entry,
+    >(&device)
+    .expect("implementation queries")
+    .expect("project_rows has implementation");
+    let statics = statics_list
+        .into_iter()
+        .filter(|(name, _)| implementation.statics.iter().any(|s| s == name))
+        .fold(NativeSpecialization::new(), |acc, (k, v)| acc.with_static(k, v));
+    let root = std::env::temp_dir().join(format!(
+        "magnitude-shared-proj-warm-cache-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cache = KernelCache::open(root.clone(), crate::DEFAULT_KERNEL_CACHE_BYTES).unwrap();
+    let profile = super::precision::NumericalProfile::standard()
+        .resolve()
+        .unwrap();
+    let recorder = Recorder::default();
+    let context = TuningContext {
+        definition: &definition,
+        weights: &source,
+        observer: &recorder,
+        cache: Some(&cache),
+        numerical_profile: &profile,
+        settings: TuningSettings::STANDARD,
+    };
+    let search_limits = TuningLimits {
+        max_rows: 64,
+        max_pass_rows: 64,
+        max_projected_rows: 8,
+        context_tokens: 256,
+        image_cells: 0,
+    };
+    let mut tuner = Tuner::count(
+        &charges,
+        context,
+        search_limits,
+        TuningWeights::new(&charges, &load, &source, &import),
+        fixture_invocations(&shared_rows, &statics, search_limits),
+    );
+    tuner.tune(&shared_rows, &implementation, &statics).unwrap();
+    let mut tuner = tuner.census(UntunedEntries::default()).unwrap();
+    tuner.tune(&shared_rows, &implementation, &statics).unwrap();
+    let mut tuner = tuner.search().unwrap();
+    let searched_spec = tuner.tune(&shared_rows, &implementation, &statics).unwrap();
+    let searched_entries = tuner.conclude();
+    assert_eq!(searched_entries.len(), 1);
+    assert_eq!(searched_entries[0].origin, TuningOrigin::Searched);
+    if backend == BackendName::Cuda {
+        assert_ne!(
+            searched_spec.params().get("INT8"),
+            Some(&1),
+            "outlier weight in second caller must reject INT8=1 during search"
+        );
+    }
+
+    // Warm-cache reuse via `Tuner::serve`: must hit the stored record and
+    // preserve the exact rejection/choice without re-searching.
+    let mut warm_tuner = Tuner::serve(
+        &charges,
+        context,
+        search_limits,
+        TuningWeights::new(&charges, &load, &source, &import),
+        fixture_invocations(&shared_rows, &statics, search_limits),
+        UnpreparedUnits::ServeDefaults,
+    );
+    let warm_spec = warm_tuner
+        .tune(&shared_rows, &implementation, &statics)
+        .unwrap();
+    let warm_entries = warm_tuner.conclude();
+    assert_eq!(warm_entries.len(), 1);
+    assert_eq!(warm_entries[0].origin, TuningOrigin::Stored);
+    assert_eq!(
+        warm_spec, searched_spec,
+        "warm-cache reuse must serve the exact multi-caller qualified specialization"
+    );
+    if backend == BackendName::Cuda {
+        assert_ne!(
+            warm_spec.params().get("INT8"),
+            Some(&1),
+            "outlier weight in second caller must stay rejected under warm-cache reuse"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn expert_owned_routed_kernels_separate_global_and_local_experts() {
+    use crate::planning::fixtures::{RoutedShape as FixtureRoutedShape, routed_fixture_definition};
+    use crate::planning::RoutedBinding;
+    use crate::{Expansion, ExpertScales, GeneralRoutedBinding, GeneralRoutedScales, GeneralRoutedShape};
+    use super::general_routed::{
+        RoutedDownTuning, RoutedExpandDecodeTuning, RoutedExpertTilesTuning, RoutedGateUpTuning,
+        RoutedGatedTilesTuning, RoutedSelectTuning, RoutedUpTilesTuning, RoutedUpTuning,
+        routing_shape,
+    };
+    use super::routed::{
+        RoutedChoicesTuning, RoutedExpertsTuning, RoutedGroupTuning, RoutedOutputTuning,
+        RoutedRouteSharedTuning, RoutedRouteTuning, RoutedShape,
+    };
+
+    const GLOBAL_EXPERTS: u64 = 256;
+    const LOCAL_EXPERTS: u64 = 128;
+    const SELECTED: u64 = 8;
+    const HIDDEN: u64 = 128;
+    const FEATURES: u64 = 64;
+    const SHARED: u64 = 64;
+
+    let definition = routed_fixture_definition(FixtureRoutedShape {
+        layers: 1,
+        experts: GLOBAL_EXPERTS,
+        selected: SELECTED,
+        hidden: HIDDEN,
+        intermediate: FEATURES,
+    });
+    let manifest = fixture_manifest(&definition);
+    let load = ModelLoadPlan::derive(
+        &manifest,
+        &definition,
+        ComponentSelection {
+            head: false,
+            vision: false,
+        },
+        crate::resident_layout(crate::ExecutionPath::Native, BackendName::Cuda),
+        crate::PlannedMethod::Plain,
+        crate::planning::fixtures::LIMITS,
+    )
+    .unwrap();
+    let inputs = ModelInputs {
+        definition: &definition,
+        limits: LIMITS,
+        load: &load,
+    };
+    let scopes = vec![WeightScope::TargetSublayer(
+        magnitude_family_contracts::SublayerIndex {
+            block: 0,
+            sublayer: 1,
+        },
+    )];
+    let bf16 = Element::bf16();
+    let stat_e = |statics: &[(&'static str, u64)]| {
+        statics.iter().find(|(name, _)| *name == "E").map(|(_, v)| *v)
+    };
+
+    // 1. Fused Routed (`RoutedBinding` with experts = 256, local_experts = 128).
+    let fused_binding = RoutedBinding {
+        hidden: HIDDEN,
+        experts: GLOBAL_EXPERTS,
+        local_experts: LOCAL_EXPERTS,
+        selected: SELECTED,
+        features: FEATURES,
+        shared: SHARED,
+        normalize_selected: true,
+        norm: bf16,
+        router: bf16,
+        expert_gate: bf16,
+        expert_up: bf16,
+        expert_down: bf16,
+        shared_gate: bf16,
+        shared_up: bf16,
+        shared_down: bf16,
+        activation: bf16,
+        scales: ExpertScales::default(),
+    };
+    let route_shape = RoutedShape::of(&fused_binding);
+    let local_shape = RoutedShape::local_of(&fused_binding);
+    let route = RoutedRouteTuning {
+        norm: bf16,
+        router: bf16,
+        activation: bf16,
+        shape: route_shape,
+        scopes: scopes.clone(),
+        epsilon: 1e-5,
+        decode: false,
+    };
+    let route_shared = RoutedRouteSharedTuning {
+        route: route.clone(),
+        shared_gate: bf16,
+        shared_up: bf16,
+    };
+    let fused_group = RoutedGroupTuning {
+        shape: local_shape,
+        layers: scopes.len(),
+    };
+    let fused_gate_up = RoutedChoicesTuning {
+        expert_gate: bf16,
+        expert_up: bf16,
+        activation: bf16,
+        shape: local_shape,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let fused_output = RoutedOutputTuning {
+        expert_down: bf16,
+        shared_down: bf16,
+        norm: bf16,
+        activation: bf16,
+        shape: local_shape,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let fused_experts = RoutedExpertsTuning {
+        expert_gate: bf16,
+        expert_up: bf16,
+        expert_down: bf16,
+        activation: bf16,
+        shape: local_shape,
+        scopes: scopes.clone(),
+        chunk_div: 1,
+    };
+
+    assert_eq!(stat_e(&route.statics(&inputs).unwrap()), Some(GLOBAL_EXPERTS));
+    assert_eq!(stat_e(&route_shared.statics(&inputs).unwrap()), Some(GLOBAL_EXPERTS));
+    assert_eq!(stat_e(&fused_group.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(fused_gate_up.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(fused_output.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(fused_experts.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert!(!fused_gate_up.bindings().contains(",E="));
+    assert!(!fused_output.bindings().contains(",E="));
+
+    // 2. GeneralRouted (`GeneralRoutedShape` with experts = 256, local_experts = 128).
+    let general_binding = GeneralRoutedBinding {
+        shape: GeneralRoutedShape {
+            hidden: HIDDEN,
+            experts: GLOBAL_EXPERTS,
+            local_experts: LOCAL_EXPERTS,
+            selected: SELECTED,
+            intermediate: FEATURES,
+            expert_hidden: HIDDEN,
+            latent: false,
+            experts_expansion: Expansion {
+                gated: true,
+                activation: 0,
+                limit: None,
+            },
+            shared: None,
+            score: 0,
+            normalization: 1,
+            normalization_epsilon: 0,
+            scale: 1.0_f32.to_bits(),
+            bias: false,
+            expert_scale: false,
+            router_norm: false,
+            shared_output_norm_epsilon: None,
+            expert_output_norm_epsilon: None,
+            input_basis: false,
+        },
+        norm: bf16,
+        plain_input: false,
+        router_norm: bf16,
+        router: bf16,
+        expert_gate: Some(bf16),
+        expert_up: bf16,
+        expert_down: bf16,
+        latent: None,
+        shared: None,
+        shared_output_norm: None,
+        expert_output_norm: None,
+        tail: crate::SublayerTail::Residual,
+        activation: bf16,
+        scales: GeneralRoutedScales::default(),
+    };
+    let select = RoutedSelectTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        epsilon: 1e-5,
+    };
+    let general_group = RoutedGroupTuning {
+        shape: routing_shape(&general_binding),
+        layers: scopes.len(),
+    };
+    let decode = RoutedExpandDecodeTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let gate_up = RoutedGateUpTuning(decode.clone());
+    let up = RoutedUpTuning(decode);
+    let down = RoutedDownTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        experts: LOCAL_EXPERTS,
+    };
+    let tiles = RoutedExpertTilesTuning {
+        binding: general_binding,
+        scopes: scopes.clone(),
+        chunk_div: 1,
+    };
+    let gated_tiles = RoutedGatedTilesTuning(tiles.clone());
+    let up_tiles = RoutedUpTilesTuning(tiles);
+
+    assert_eq!(stat_e(&select.statics(&inputs).unwrap()), Some(GLOBAL_EXPERTS));
+    assert_eq!(stat_e(&general_group.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&gate_up.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&up.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&down.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&gated_tiles.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(stat_e(&up_tiles.statics(&inputs).unwrap()), Some(LOCAL_EXPERTS));
+    assert_eq!(gate_up.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(up.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(down.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(gated_tiles.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert_eq!(up_tiles.routed_work().unwrap().experts, LOCAL_EXPERTS);
+    assert!(!gate_up.bindings().contains(",E="));
+    assert!(!up.bindings().contains(",E="));
+    assert!(!down.bindings().contains(",E="));
 }

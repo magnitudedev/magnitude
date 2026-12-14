@@ -268,12 +268,6 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitflags"
-version = "1.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
-
-[[package]]
-name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
@@ -769,26 +763,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0422686b22ed6a1f33cc40e3c43eb84b67155788568d1a5cac8439d3dca1783"
 
 [[package]]
-name = "cranelift-jit"
-version = "0.125.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed75b45f61f344d9b5d844637ae59a3c0062b837c718571c9beb5a4a81c56dd9"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-control",
- "cranelift-entity",
- "cranelift-module",
- "cranelift-native",
- "libc",
- "log",
- "region",
- "target-lexicon",
- "wasmtime-internal-jit-icache-coherence",
- "windows-sys 0.60.2",
-]
-
-[[package]]
 name = "cranelift-module"
 version = "0.125.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -807,6 +781,18 @@ checksum = "56f697bbbe135c655ea1deb7af0bae4a5c4fae2c88fdfc0fa57b34ae58c91040"
 dependencies = [
  "cranelift-codegen",
  "libc",
+ "target-lexicon",
+]
+
+[[package]]
+name = "cranelift-reader"
+version = "0.125.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6f504665b29d22c292e7e13900f3f36f849d1d4f4acdfba79016322d1c8d105"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "smallvec",
  "target-lexicon",
 ]
 
@@ -1072,7 +1058,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "objc2",
 ]
 
@@ -1245,16 +1231,6 @@ checksum = "e246562084dde8ebbcc943b261c406ce4f68e5032ec28029a251a47d6a295500"
 dependencies = [
  "num",
  "num-bigint",
-]
-
-[[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
 ]
 
 [[package]]
@@ -1473,7 +1449,7 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0db73ac0e8bd6f9c253b70205f2bb1c63845b6e263665ac8063316ce16f408c8"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "glslang-sys",
  "rustc-hash",
  "smartstring",
@@ -1902,7 +1878,7 @@ version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "inotify-sys",
  "libc",
 ]
@@ -2099,7 +2075,7 @@ version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "libc",
 ]
 
@@ -2210,15 +2186,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mach2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "macro_rules_attribute"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2240,8 +2207,10 @@ version = "0.1.0"
 dependencies = [
  "image",
  "libc",
+ "magnitude-artifacts",
  "magnitude-ggml",
  "seismic-io",
+ "seismic-threads",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2266,10 +2235,20 @@ dependencies = [
  "magnitude-generation",
  "magnitude-grammar",
  "magnitude-templates",
+ "seismic-threads",
  "serde",
  "serde_json",
  "sha2 0.11.0",
  "tokenizers",
+]
+
+[[package]]
+name = "magnitude-cost-model"
+version = "0.1.0"
+dependencies = [
+ "seismic-measure",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2281,6 +2260,7 @@ dependencies = [
  "magnitude-artifacts",
  "magnitude-batching",
  "magnitude-chat",
+ "magnitude-cost-model",
  "magnitude-executor",
  "magnitude-family-common",
  "magnitude-family-contracts",
@@ -2291,6 +2271,7 @@ dependencies = [
  "magnitude-family-registry",
  "magnitude-generation",
  "magnitude-grammar",
+ "magnitude-kernels-bundle",
  "magnitude-scheduler",
  "magnitude-service-utils",
  "magnitude-source-identity",
@@ -2300,11 +2281,16 @@ dependencies = [
  "opentelemetry-otlp 0.33.0",
  "opentelemetry_sdk 0.33.0",
  "postcard",
+ "proc-macro2",
+ "quote",
  "seismic",
+ "seismic-collectives",
  "seismic-io",
+ "seismic-threads",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
  "tracing",
@@ -2322,6 +2308,8 @@ dependencies = [
  "magnitude-serving",
  "magnitude-state",
  "seismic",
+ "seismic-threads",
+ "seismic-threads-tokio",
  "serde_json",
  "tokio",
 ]
@@ -2334,6 +2322,7 @@ dependencies = [
  "libc",
  "magnitude-artifacts",
  "magnitude-batching",
+ "magnitude-cost-model",
  "magnitude-family-common",
  "magnitude-family-contracts",
  "magnitude-family-dflash",
@@ -2343,13 +2332,18 @@ dependencies = [
  "magnitude-family-qwen35",
  "magnitude-family-qwen4exp",
  "magnitude-family-registry",
+ "magnitude-ggml",
  "magnitude-kernels",
+ "magnitude-line-kernels",
  "magnitude-source-identity",
  "magnitude-state",
  "seismic",
+ "seismic-collectives",
  "seismic-io",
  "seismic-lang",
+ "seismic-native-library",
  "seismic-std",
+ "seismic-threads",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2360,11 +2354,13 @@ dependencies = [
 name = "magnitude-family-common"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "magnitude-artifacts",
  "magnitude-family-common",
  "magnitude-family-contracts",
  "magnitude-family-dflash",
  "magnitude-family-registry",
+ "postcard",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2399,11 +2395,21 @@ dependencies = [
  "magnitude-artifacts",
  "magnitude-family-common",
  "magnitude-family-contracts",
+ "magnitude-family-deepseek41",
  "magnitude-family-lfm2",
  "magnitude-family-llama",
  "magnitude-family-muse-glimmer",
  "magnitude-family-nemotron-h",
  "magnitude-family-qwen35",
+]
+
+[[package]]
+name = "magnitude-family-ergo"
+version = "0.1.0"
+dependencies = [
+ "magnitude-artifacts",
+ "magnitude-family-common",
+ "magnitude-family-contracts",
 ]
 
 [[package]]
@@ -2413,6 +2419,26 @@ dependencies = [
  "magnitude-artifacts",
  "magnitude-family-common",
  "magnitude-family-contracts",
+]
+
+[[package]]
+name = "magnitude-family-glm5next"
+version = "0.1.0"
+dependencies = [
+ "magnitude-artifacts",
+ "magnitude-family-common",
+ "magnitude-family-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "magnitude-family-inkling2"
+version = "0.1.0"
+dependencies = [
+ "magnitude-artifacts",
+ "magnitude-family-common",
+ "magnitude-family-contracts",
+ "magnitude-family-dflash",
 ]
 
 [[package]]
@@ -2458,7 +2484,6 @@ dependencies = [
  "magnitude-artifacts",
  "magnitude-family-common",
  "magnitude-family-contracts",
- "sha2 0.11.0",
 ]
 
 [[package]]
@@ -2488,7 +2513,10 @@ version = "0.1.0"
 dependencies = [
  "magnitude-family-contracts",
  "magnitude-family-deepseek41",
+ "magnitude-family-ergo",
  "magnitude-family-gemma4",
+ "magnitude-family-glm5next",
+ "magnitude-family-inkling2",
  "magnitude-family-lfm2",
  "magnitude-family-llama",
  "magnitude-family-muse-glimmer",
@@ -2502,8 +2530,11 @@ name = "magnitude-generation"
 version = "0.1.0"
 dependencies = [
  "magnitude-artifacts",
+ "magnitude-cost-model",
  "magnitude-executor",
+ "seismic-measure",
  "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -2531,6 +2562,7 @@ dependencies = [
  "libc",
  "magnitude-artifacts",
  "magnitude-chat",
+ "magnitude-cost-model",
  "magnitude-engine",
  "magnitude-executor",
  "magnitude-family-contracts",
@@ -2559,6 +2591,7 @@ dependencies = [
  "magnitude-service-server",
  "magnitude-source-identity",
  "seismic",
+ "seismic-io",
  "sha2 0.10.9",
 ]
 
@@ -2567,11 +2600,53 @@ name = "magnitude-kernels"
 version = "0.1.0"
 dependencies = [
  "magnitude-ggml",
+ "magnitude-kernels-bundle",
+ "magnitude-kernels-contracts",
+ "magnitude-kernels-cpu",
  "seismic",
  "seismic-build",
+ "seismic-cpu",
  "seismic-lang",
+ "seismic-native-cpu",
+ "seismic-native-library",
  "seismic-native-tests",
  "seismic-std",
+ "seismic-vulkan",
+]
+
+[[package]]
+name = "magnitude-kernels-bundle"
+version = "0.1.0"
+dependencies = [
+ "seismic",
+ "seismic-build",
+ "seismic-native-library",
+]
+
+[[package]]
+name = "magnitude-kernels-contracts"
+version = "0.1.0"
+dependencies = [
+ "seismic",
+ "seismic-build",
+ "seismic-native-library",
+]
+
+[[package]]
+name = "magnitude-kernels-cpu"
+version = "0.1.0"
+dependencies = [
+ "seismic-build",
+ "seismic-native-cpu",
+]
+
+[[package]]
+name = "magnitude-line-kernels"
+version = "0.1.0"
+dependencies = [
+ "seismic",
+ "seismic-build",
+ "seismic-native-library",
 ]
 
 [[package]]
@@ -2582,6 +2657,7 @@ dependencies = [
  "magnitude-family-contracts",
  "magnitude-generation",
  "magnitude-state",
+ "seismic-threads",
  "serde",
  "serde_json",
  "tracing",
@@ -2617,9 +2693,11 @@ dependencies = [
  "flate2",
  "futures-util",
  "magnitude-artifacts",
- "magnitude-executor",
  "magnitude-service-contracts",
  "magnitude-service-models",
+ "seismic-io",
+ "seismic-threads",
+ "seismic-threads-tokio",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -2629,7 +2707,6 @@ dependencies = [
 name = "magnitude-service-contracts"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "futures-util",
  "serde",
  "serde_json",
@@ -2646,18 +2723,20 @@ dependencies = [
  "bytes",
  "clap",
  "flate2",
- "fs2",
  "futures-util",
  "getrandom 0.4.3",
  "hf-hub",
  "libc",
  "magnitude-artifacts",
+ "magnitude-family-registry",
  "magnitude-service-contracts",
  "magnitude-service-utils",
  "notify",
  "reqwest",
  "same-file",
+ "seismic-io",
  "seismic-lang",
+ "seismic-threads",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2666,6 +2745,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2684,6 +2764,7 @@ dependencies = [
  "magnitude-artifacts",
  "magnitude-engine",
  "magnitude-executor",
+ "magnitude-family-common",
  "magnitude-service-api",
  "magnitude-service-contracts",
  "magnitude-service-models",
@@ -2696,10 +2777,11 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "reqwest",
  "seismic",
+ "seismic-threads",
+ "seismic-threads-tokio",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sysinfo",
  "tempfile",
  "tokio",
  "tower",
@@ -2714,8 +2796,8 @@ dependencies = [
 name = "magnitude-service-utils"
 version = "0.1.0"
 dependencies = [
- "fs2",
  "libc",
+ "seismic-threads",
  "serde",
  "serde_json",
  "tempfile",
@@ -2775,7 +2857,9 @@ name = "magnitude-state"
 version = "0.1.0"
 dependencies = [
  "magnitude-family-contracts",
+ "magnitude-kernels",
  "seismic",
+ "tracing",
 ]
 
 [[package]]
@@ -2938,7 +3022,7 @@ version = "8.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d3d07927151ff8575b7087f245456e549fea62edf0ec4e565a5ee50c8402bc3"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "fsevent-sys",
  "inotify",
  "kqueue",
@@ -2956,7 +3040,7 @@ version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42b8cfee0e339a0337359f3c88165702ac6e600dc01c0cc9579a92d62b08477a"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
 ]
 
 [[package]]
@@ -3068,6 +3152,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a12a8ed07aefc768292f076dc3ac8c48f3781c8f2d5851dd3d98950e8c5a89f"
 dependencies = [
  "objc2-encode",
+ "objc2-exception-helper",
 ]
 
 [[package]]
@@ -3076,7 +3161,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "dispatch2",
  "objc2",
 ]
@@ -3088,12 +3173,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef25abbcd74fb2609453eb695bd2f860d389e457f67dc17cafc8b8cbc89d0c33"
 
 [[package]]
+name = "objc2-exception-helper"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7a1c5fbb72d7735b076bb47b578523aedc40f3c439bea6dfd595c089d79d98a"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "objc2-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "block2",
  "libc",
  "objc2",
@@ -3116,7 +3210,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "block2",
  "dispatch2",
  "objc2",
@@ -3157,7 +3251,7 @@ version = "6.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0cc3cbf698f9438986c11a880c90a6d04b9de27575afd28bbf45b154b6c709e2"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "libc",
  "once_cell",
  "onig_sys",
@@ -3452,7 +3546,7 @@ version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "crc32fast",
  "fdeflate",
  "flate2",
@@ -3526,7 +3620,7 @@ version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "num-traits",
  "rand 0.9.5",
  "rand_chacha",
@@ -3819,7 +3913,7 @@ version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
 ]
 
 [[package]]
@@ -3912,18 +4006,6 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
-
-[[package]]
-name = "region"
-version = "3.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6b6ebd13bc009aef9cd476c1310d49ac354d36e240cf1bd753290f3dc7199a7"
-dependencies = [
- "bitflags 1.3.2",
- "libc",
- "mach2",
- "windows-sys 0.52.0",
-]
 
 [[package]]
 name = "reqwest"
@@ -4020,7 +4102,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
@@ -4150,7 +4232,7 @@ version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "libc",
@@ -4172,13 +4254,17 @@ name = "seismic"
 version = "0.1.0"
 dependencies = [
  "magnitude-ggml",
+ "seismic-collectives",
  "seismic-compiler",
  "seismic-discovery",
  "seismic-lang",
  "seismic-measure",
+ "seismic-memory",
  "seismic-native-cpu",
+ "seismic-native-library",
  "seismic-runtime",
  "seismic-std",
+ "seismic-threads",
  "seismic-topology",
  "self_cell",
  "serde",
@@ -4189,8 +4275,8 @@ dependencies = [
 name = "seismic-build"
 version = "0.1.0"
 dependencies = [
+ "seismic-cpu-tiers",
  "seismic-lang",
- "seismic-native-cpu",
  "seismic-std",
  "sha2 0.11.0",
 ]
@@ -4200,7 +4286,22 @@ name = "seismic-cli"
 version = "0.1.0"
 dependencies = [
  "seismic-lang",
+ "seismic-native-library",
  "seismic-std",
+ "seismic-threads",
+]
+
+[[package]]
+name = "seismic-collectives"
+version = "0.1.0"
+dependencies = [
+ "seismic-cuda",
+ "seismic-lang",
+ "seismic-measure",
+ "seismic-topology",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -4211,7 +4312,9 @@ dependencies = [
  "seismic-estimator",
  "seismic-ir",
  "seismic-lang",
+ "seismic-memory",
  "seismic-native-target",
+ "seismic-topology",
  "serde",
  "sha2 0.11.0",
 ]
@@ -4231,34 +4334,42 @@ version = "0.1.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
- "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "cranelift-reader",
  "libc",
+ "magnitude-source-identity",
  "seismic-compiler",
  "seismic-estimator",
  "seismic-ir",
  "seismic-lang",
+ "seismic-memory",
  "seismic-native-target",
- "seismic-reservation",
+ "seismic-threads",
  "seismic-topology",
  "sha2 0.11.0",
+ "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "seismic-cpu-tiers"
+version = "0.1.0"
 
 [[package]]
 name = "seismic-cuda"
 version = "0.1.0"
 dependencies = [
- "libc",
  "libloading",
+ "magnitude-source-identity",
  "seismic-compiler",
  "seismic-estimator",
  "seismic-ir",
  "seismic-lang",
+ "seismic-memory",
  "seismic-native-target",
- "seismic-reservation",
  "seismic-topology",
  "sha2 0.11.0",
+ "tracing",
 ]
 
 [[package]]
@@ -4268,13 +4379,17 @@ dependencies = [
  "libc",
  "seismic-cpu",
  "seismic-cuda",
+ "seismic-io",
  "seismic-lang",
+ "seismic-memory",
  "seismic-metal",
  "seismic-native-cpu",
+ "seismic-native-target",
+ "seismic-threads",
  "seismic-topology",
  "seismic-vulkan",
- "serde",
  "serde_json",
+ "tracing",
  "windows",
  "windows-sys 0.61.2",
 ]
@@ -4302,7 +4417,10 @@ name = "seismic-io"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "seismic-threads",
  "serde_json",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4322,6 +4440,8 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "postcard",
+ "seismic-cpu-tiers",
+ "seismic-threads",
  "serde",
  "sha2 0.11.0",
 ]
@@ -4330,10 +4450,21 @@ dependencies = [
 name = "seismic-measure"
 version = "0.1.0"
 dependencies = [
+ "seismic-io",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+]
+
+[[package]]
+name = "seismic-memory"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "seismic-threads",
+ "seismic-topology",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4342,6 +4473,7 @@ version = "0.1.0"
 dependencies = [
  "block2",
  "libc",
+ "magnitude-source-identity",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
@@ -4350,14 +4482,29 @@ dependencies = [
  "seismic-estimator-metal",
  "seismic-ir",
  "seismic-lang",
+ "seismic-memory",
+ "seismic-native-library",
  "seismic-native-target",
- "seismic-reservation",
+ "seismic-threads",
  "seismic-topology",
+ "serde",
+ "serde_json",
  "sha2 0.11.0",
+ "tracing",
 ]
 
 [[package]]
 name = "seismic-native-cpu"
+version = "0.1.0"
+dependencies = [
+ "magnitude-ggml",
+ "seismic-cpu-tiers",
+ "seismic-lang",
+ "seismic-threads",
+]
+
+[[package]]
+name = "seismic-native-library"
 version = "0.1.0"
 dependencies = [
  "magnitude-ggml",
@@ -4370,7 +4517,10 @@ version = "0.1.0"
 dependencies = [
  "seismic-ir",
  "seismic-lang",
+ "seismic-threads",
  "serde",
+ "sha2 0.10.9",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4380,6 +4530,7 @@ dependencies = [
  "seismic",
  "seismic-build",
  "seismic-lang",
+ "seismic-native-library",
 ]
 
 [[package]]
@@ -4392,16 +4543,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "seismic-reservation"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "seismic-runtime"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libc",
  "opentelemetry 0.33.0",
  "postcard",
@@ -4409,19 +4554,23 @@ dependencies = [
  "seismic-cpu",
  "seismic-cuda",
  "seismic-discovery",
+ "seismic-io",
  "seismic-ir",
  "seismic-lang",
  "seismic-measure",
+ "seismic-memory",
  "seismic-metal",
  "seismic-native-cpu",
+ "seismic-native-library",
  "seismic-native-target",
- "seismic-reservation",
  "seismic-std",
+ "seismic-threads",
  "seismic-topology",
  "seismic-vulkan",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -4430,6 +4579,21 @@ name = "seismic-std"
 version = "0.1.0"
 dependencies = [
  "seismic-lang",
+]
+
+[[package]]
+name = "seismic-threads"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "seismic-threads-tokio"
+version = "0.1.0"
+dependencies = [
+ "seismic-threads",
+ "tokio",
 ]
 
 [[package]]
@@ -4447,12 +4611,16 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "glslang",
+ "magnitude-source-identity",
  "seismic-compiler",
  "seismic-lang",
+ "seismic-memory",
+ "seismic-native-cpu",
+ "seismic-native-library",
  "seismic-native-target",
- "seismic-reservation",
  "seismic-topology",
  "spirv-tools",
+ "tracing",
 ]
 
 [[package]]
@@ -4822,7 +4990,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "core-foundation 0.9.4",
  "system-configuration-sys",
 ]
@@ -5108,7 +5276,7 @@ version = "0.6.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
- "bitflags 2.13.2",
+ "bitflags",
  "bytes",
  "futures-util",
  "http",
@@ -5552,18 +5720,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "wasmtime-internal-jit-icache-coherence"
-version = "38.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb8e042b6e3de2f3d708279f89f50b4b9aa1b9bab177300cdffb0ffcd2816df5"
-dependencies = [
- "anyhow",
- "cfg-if",
- "libc",
- "windows-sys 0.60.2",
 ]
 
 [[package]]

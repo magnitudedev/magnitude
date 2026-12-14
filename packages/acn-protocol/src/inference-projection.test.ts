@@ -1,8 +1,8 @@
 import { Option, Schema } from "effect"
 import { describe, expect, it } from "vitest"
-import { ModelInstance } from "@magnitudedev/icn-protocol/schemas"
-import { projectInferenceResidency } from "./inference-projection"
-import { ModelResidencySchema } from "./schemas/model-state"
+import { ModelInstance, ModelPlacement } from "@magnitudedev/icn-protocol/schemas"
+import { projectInferencePlacement, projectInferenceResidency } from "./inference-projection"
+import { LocalModelPlacementSchema, ModelResidencySchema } from "./schemas/model-state"
 
 const instance = (lifecycle: unknown) =>
   Schema.decodeUnknownSync(ModelInstance)({ id: "instance-1", modelId: "model:gguf:q4", lifecycle })
@@ -28,7 +28,7 @@ describe("inference residency projection", () => {
     })
   })
 
-  it("carries a memory shortage with its form", () => {
+  it("carries a memory shortage with its form and optional memory domain", () => {
     const failed = (shortage: unknown) => projectInferenceResidency(instance({
       _tag: "Failed",
       failure: { _tag: "MemoryShortage", code: "memory_shortage", message: "short", retryable: true, shortage },
@@ -40,8 +40,22 @@ describe("inference residency projection", () => {
         shortage: { _tag: "Blocked", requiredBytes: 30, availableBytes: 24 },
       },
     })
-    expect(failed({ _tag: "UnderPressure" })).toMatchObject({
-      _tag: "Failed", failure: { shortage: { _tag: "UnderPressure" } },
+    expect(failed({
+      _tag: "Blocked",
+      requiredBytes: 12_701_536_596,
+      availableBytes: 10_595_991_552,
+      domain: "gpu_memory",
+    })).toEqual({
+      _tag: "Failed",
+      failure: {
+        _tag: "MemoryShortage", code: "memory_shortage", message: "short", retryable: true,
+        shortage: {
+          _tag: "Blocked",
+          requiredBytes: 12_701_536_596,
+          availableBytes: 10_595_991_552,
+          domain: "gpu_memory",
+        },
+      },
     })
   })
 
@@ -54,14 +68,14 @@ describe("inference residency projection", () => {
       tiers: [{ memoryDomainId: "cuda-0", bytes: 300 }, { memoryDomainId: "system", bytes: 400 }],
       host: {
         memoryDomainId: "system", slots: 32, ceilingSlots: 64, bytes: 210,
-        lastResize: { _tag: "Shrank", cause: "live_claim", to: 32, by: 1, atUnixMs: 1234 },
+        lastResize: { _tag: "Shrank", to: 32, by: 1, atUnixMs: 1234 },
       },
       diskBytes: 300,
       tables: [{
         records: 40, floorRecords: 1, ceilingRecords: 42, bytes: 500,
         lastResize: { _tag: "Grew", from: 39, by: 1, atUnixMs: 1200 },
       }],
-      lastResize: { _tag: "Shrank", cause: "reclaim", to: 64, by: 2, atUnixMs: 1100 },
+      lastResize: { _tag: "Shrank", to: 64, by: 2, atUnixMs: 1100 },
     }
     const ready = projectInferenceResidency(instance({
       _tag: "Ready",
@@ -77,27 +91,6 @@ describe("inference residency projection", () => {
     expect(Schema.decodeUnknownSync(ModelResidencySchema)(encoded)).toEqual(ready)
   })
 
-  it("carries a measurement's shrink as its own cause", () => {
-    const streaming = {
-      experts: 256,
-      slots: 60,
-      floorSlots: 26,
-      ceilingSlots: 256,
-      tiers: [{ memoryDomainId: "system", bytes: 400 }],
-      diskBytes: 300,
-      tables: [],
-      lastResize: { _tag: "Shrank", cause: "measurement", to: 60, by: 4, atUnixMs: 1234 },
-    }
-    const ready = projectInferenceResidency(instance({
-      _tag: "Ready",
-      allocation: { contextWindowTokens: 4096, memoryDomains: [], ...serving, streaming },
-      device: { id: "cuda:0", backend: "cuda" },
-    }))
-    expect(Schema.encodeSync(ModelResidencySchema)(ready)).toMatchObject({
-      allocation: { streaming: { lastResize: { cause: "measurement" } } },
-    })
-  })
-
   it("leaves a load without an expert bank without streaming status", () => {
     const ready = projectInferenceResidency(instance({
       _tag: "Ready",
@@ -105,5 +98,88 @@ describe("inference residency projection", () => {
       device: { id: "cuda:0", backend: "cuda" },
     }))
     expect(ready).toMatchObject({ allocation: { streaming: Option.none() } })
+  })
+})
+
+describe("inference placement projection", () => {
+  const decodeNative = (raw: unknown) => Schema.decodeUnknownSync(ModelPlacement)(raw)
+
+  it("strips an absent mesh Option so single-GPU placements decode cleanly", () => {
+    const native = decodeNative({ deviceBytes: 4_096, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 })
+    expect(Option.isNone(native.mesh)).toBe(true)
+    const projected = projectInferencePlacement(native)
+    expect(projected).toEqual({ deviceBytes: 4_096, hostBytes: 0, diskBytes: 0, lookupDiskBytes: 0 })
+    expect("mesh" in projected).toBe(false)
+    expect(Schema.decodeUnknownSync(LocalModelPlacementSchema)(projected)).toEqual(projected)
+  })
+
+  it("projects multi-GPU mesh metadata with interconnect and absent singleGpuReason", () => {
+    const native = decodeNative({
+      deviceBytes: 20_000,
+      hostBytes: 0,
+      diskBytes: 0,
+      lookupDiskBytes: 0,
+      mesh: {
+        gpuCount: 2,
+        devices: ["cuda:0", "cuda:1"],
+        splitPercents: [55, 45],
+        gpuSplitBytes: [11_000, 9_000],
+        interconnect: "nv_link",
+      },
+    })
+    const projected = projectInferencePlacement(native)
+    expect(projected).toEqual({
+      deviceBytes: 20_000,
+      hostBytes: 0,
+      diskBytes: 0,
+      lookupDiskBytes: 0,
+      mesh: {
+        gpuCount: 2,
+        devices: ["cuda:0", "cuda:1"],
+        splitPercents: [55, 45],
+        gpuSplitBytes: [11_000, 9_000],
+        interconnect: "nvlink",
+      },
+    })
+    expect(Schema.decodeUnknownSync(LocalModelPlacementSchema)(projected)).toEqual(projected)
+  })
+
+  it("projects singleGpuReason and omits blank reasons or absent interconnect", () => {
+    const withReason = projectInferencePlacement(decodeNative({
+      deviceBytes: 8_000,
+      hostBytes: 0,
+      diskBytes: 0,
+      lookupDiskBytes: 0,
+      mesh: {
+        gpuCount: 1,
+        devices: ["cuda:0"],
+        splitPercents: [100],
+        gpuSplitBytes: [8_000],
+        singleGpuReason: "Fits on one GPU",
+      },
+    }))
+    expect(withReason.mesh).toEqual({
+      gpuCount: 1,
+      devices: ["cuda:0"],
+      splitPercents: [100],
+      gpuSplitBytes: [8_000],
+      singleGpuReason: "Fits on one GPU",
+    })
+    expect(Schema.decodeUnknownSync(LocalModelPlacementSchema)(withReason)).toEqual(withReason)
+
+    const blankReason = projectInferencePlacement(decodeNative({
+      deviceBytes: 8_000,
+      hostBytes: 0,
+      diskBytes: 0,
+      lookupDiskBytes: 0,
+      mesh: { gpuCount: 0, singleGpuReason: "   " },
+    }))
+    expect(blankReason.mesh).toEqual({
+      gpuCount: 1,
+      devices: [],
+      splitPercents: [],
+      gpuSplitBytes: [],
+    })
+    expect(Schema.decodeUnknownSync(LocalModelPlacementSchema)(blankReason)).toEqual(blankReason)
   })
 })

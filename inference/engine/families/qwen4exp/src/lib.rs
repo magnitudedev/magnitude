@@ -15,20 +15,19 @@ use magnitude_artifacts::{
     Package, PackageIdentity,
     gguf::{Directory, Value},
 };
-use magnitude_family_common::Tensors;
+use magnitude_family_common::{Metadata, Tensors};
 use magnitude_family_contracts::{
     ActivationDType, Block, Decoder, EmbeddingScale, EntryForm, ExitForm, ExitNorm, FamilyId,
     ExitSite, GateFunction, HeadComponent, HeadNorm, HeadWeights, HistoryReads,
     HyperConnectionExit, HyperConnectionInput, HyperConnectionMixing, HyperConnectionWeights,
     HyperConnections, Indexer, IndexerInput, IndexerKeys, IndexerQuery, InputNorm, Pool,
-    PooledRows, RowRounding, Selection,
+    PoolNorm, PooledRows, RowRounding, Selection,
     LowRankGatedSite, InputSemantics, ModelDefinition, NGramConvolution, NGramGate, NGramHash,
     NGramInput, NGramMedia,
     Operator, OutputForm, ResidualForm, Sublayer, WeightDescriptor,
 };
 use magnitude_family_qwen::{
-    GEOMETRY_KEYS, Geometry, MIXER_KEYS, Metadata, MixerKind, ROUTED_KEYS, Weight,
-    describe_projector, mixer_kinds, prediction_blocks, product,
+    Geometry, MixerKind, Weight, describe_projector, mixer_kinds, prediction_blocks, product,
     stores_prediction_blocks,
 };
 
@@ -41,30 +40,6 @@ pub const FAMILY_ID: &str = "qwen4exp";
 
 /// The family ids of every Qwen4 experimental architecture.
 pub const FAMILY_IDS: &[&str] = &[FAMILY_ID];
-
-/// The keys a target interprets beside the shared Qwen geometry, mixer and
-/// routed keys.
-const TARGET_KEYS: &[&str] = &[
-    "block_count",
-    "context_length",
-    "nextn_predict_layers",
-    "attention.compress_ratios",
-    "attention.indexer.head_count",
-    "attention.indexer.key_length",
-    "attention.indexer.top_k",
-    "embedding_length_per_layer_input",
-    "hyper_connection.count",
-    "hyper_connection.low_rank",
-    "ple.conv_kernel",
-    "ple.eos_token_id",
-    "ple.image_token_id",
-    "ple.head_offsets",
-    "ple.head_vocab_sizes",
-    "ple.heads_per_ngram",
-    "ple.layer_multipliers",
-    "ple.layers",
-    "ple.ngram_size",
-];
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid(message)
@@ -101,11 +76,11 @@ struct Extensions {
     selected: u64,
     /// Per layer, its selection block (0 where it has none).
     blocks: Vec<u64>,
-    ngram: NGramSite,
+    ngram: Option<NGramSite>,
 }
 
 struct NGramSite {
-    layer: u64,
+    layers: Vec<u64>,
     hash: NGramHash,
     width: u64,
     kernel: u64,
@@ -116,7 +91,7 @@ impl Extensions {
     /// `predictions` blocks follow the decoder's layers; their ratios are
     /// the prediction head's to check.
     fn read(m: &Metadata, layers: &[MixerKind], predictions: u64) -> Result<Self, Error> {
-        let blocks = m.integers("attention.compress_ratios")?;
+        let blocks = m.counts("attention.compress_ratios")?;
         if blocks.len() as u64 != layers.len() as u64 + predictions
             || layers
                 .iter()
@@ -127,41 +102,46 @@ impl Extensions {
                 "qwen4exp compress ratios must name exactly the attention layers",
             ));
         }
-        let ngram_layers = m.integers("ple.layers")?;
-        let [layer] = ngram_layers[..] else {
-            return Err(invalid("qwen4exp must name exactly one n-gram layer"));
+        let ngram = match m.optional_counts("ple.layers")? {
+            None => None,
+            Some(ngram_layers) if ngram_layers.is_empty() => None,
+            Some(ngram_layers) => {
+                for &layer in &ngram_layers {
+                    if layer >= layers.len() as u64 {
+                        return Err(invalid("qwen4exp n-gram layer exceeds the block count"));
+                    }
+                }
+                let ngram_size = m.integer("ple.ngram_size")?;
+                if ngram_size < 2 {
+                    return Err(invalid("qwen4exp n-grams span at least two tokens"));
+                }
+                let eos = m.count("ple.eos_token_id")?;
+                let hash = NGramHash {
+                    context: ngram_size - 1,
+                    heads_per_order: m.integer("ple.heads_per_ngram")?,
+                    multipliers: m.counts("ple.layer_multipliers")?,
+                    sizes: m.counts("ple.head_vocab_sizes")?,
+                    offsets: m.counts("ple.head_offsets")?,
+                    // Raw ids hash as themselves; the end of a sequence cuts the
+                    // lookback and is what a cut predecessor reads.
+                    token_map: None,
+                    fill: eos,
+                    boundary: Some(eos),
+                    media: NGramMedia::Hashed,
+                };
+                // Media rows hash the token that stands in their place, which this
+                // key names.
+                m.optional_count("ple.image_token_id")?;
+                Some(NGramSite {
+                    layers: ngram_layers,
+                    hash,
+                    width: m.integer("embedding_length_per_layer_input")?,
+                    kernel: m.integer("ple.conv_kernel")?,
+                    // The convolution steps over whole n-grams.
+                    dilation: ngram_size,
+                })
+            }
         };
-        if layer >= layers.len() as u64 {
-            return Err(invalid("qwen4exp n-gram layer exceeds the block count"));
-        }
-        let ngram_size = m.integer("ple.ngram_size")?;
-        if ngram_size < 2 {
-            return Err(invalid("qwen4exp n-grams span at least two tokens"));
-        }
-        let eos = m
-            .value("ple.eos_token_id")?
-            .unsigned()
-            .ok_or_else(|| m.malformed("ple.eos_token_id", "an integer"))?;
-        let hash = NGramHash {
-            context: ngram_size - 1,
-            heads_per_order: m.integer("ple.heads_per_ngram")?,
-            multipliers: m.integers("ple.layer_multipliers")?,
-            sizes: m.integers("ple.head_vocab_sizes")?,
-            offsets: m.integers("ple.head_offsets")?,
-            // Raw ids hash as themselves; the end of a sequence cuts the
-            // lookback and is what a cut predecessor reads.
-            token_map: None,
-            fill: eos,
-            boundary: Some(eos),
-            media: NGramMedia::Hashed,
-        };
-        // Media rows hash the token that stands in their place, which this
-        // key names.
-        if m.optional("ple.image_token_id")
-            .is_some_and(|token| token.unsigned().is_none())
-        {
-            return Err(m.malformed("ple.image_token_id", "an integer"));
-        }
         Ok(Self {
             streams: m.integer("hyper_connection.count")?,
             rank: m.integer("hyper_connection.low_rank")?,
@@ -169,14 +149,7 @@ impl Extensions {
             indexer_width: m.integer("attention.indexer.key_length")?,
             selected: m.integer("attention.indexer.top_k")?,
             blocks,
-            ngram: NGramSite {
-                layer,
-                hash,
-                width: m.integer("embedding_length_per_layer_input")?,
-                kernel: m.integer("ple.conv_kernel")?,
-                // The convolution steps over whole n-grams.
-                dilation: ngram_size,
-            },
+            ngram,
         })
     }
 
@@ -184,16 +157,17 @@ impl Extensions {
         product(&[self.streams, hidden])
     }
 
-    /// One hyper-connection site named `prefix` (`hc_attn`, `hc_ffn`,
-    /// `output_hc`).
+    /// One hyper-connection site named `site` (`hc_attn`, `hc_ffn`,
+    /// `output_hc`) under tensor prefix `prefix`.
     fn site(
         &self,
         geometry: &Geometry,
-        weight: &mut Weight,
+        tensors: &mut Tensors,
         prefix: &str,
+        site: &str,
         inject: bool,
     ) -> Result<LowRankGatedSite, Error> {
-        hyper_site(geometry, weight, prefix, self.streams, self.rank, inject)
+        hyper_site(geometry, tensors, prefix, site, self.streams, self.rank, inject)
     }
 
     fn reads(
@@ -202,52 +176,31 @@ impl Extensions {
         weight: &mut Weight,
         block: u64,
     ) -> Result<HistoryReads, Error> {
-        if !self.selected.is_multiple_of(block) {
-            return Err(invalid(
-                "qwen4exp selection is not a whole number of blocks",
-            ));
-        }
-        let (heads, width, hidden) = (self.indexer_heads, self.indexer_width, geometry.hidden);
-        let query = IndexerQuery {
-            input: IndexerInput::Hidden,
-            projection: weight(
-                "indexer.q_proj.weight",
-                &[product(&[heads, width])?, hidden],
-            )?,
-            norm: HeadNorm::Rms(geometry.rms(weight("indexer.q_norm.weight", &[width])?)),
-            rounding: RowRounding::None,
-        };
-        // Each block key is the mean of its rows' raw keys; a one-row block's
-        // mean is the row itself.
-        let keys = IndexerKeys::Pooled(PooledRows {
-            rate: block,
-            projection: weight("indexer.k_proj.weight", &[width, hidden])?,
-            pool: if block == 1 { Pool::Identity } else { Pool::Mean },
-            norm: geometry.rms(weight("indexer.k_norm.weight", &[width])?),
-            rounding: RowRounding::None,
-        });
-        Ok(HistoryReads::Selected(Selection::Own(Box::new(Indexer {
-            heads,
-            width,
-            query,
-            keys,
-            head_weights: HeadWeights::Uniform,
-            scale: 1.0 / (width as f64).sqrt(),
-            top: self.selected / block,
-            candidates: magnitude_family_contracts::Candidates::All,
-        }))))
+        qsa_reads(
+            geometry,
+            weight,
+            self.indexer_heads,
+            self.indexer_width,
+            self.selected,
+            block,
+        )
     }
 
     fn ngram(
         &self,
+        site: &NGramSite,
         geometry: &Geometry,
-        weight: &mut Weight,
+        tensors: &mut Tensors,
+        prefix: &str,
         table: &WeightDescriptor,
     ) -> Result<Sublayer, Error> {
-        let site = &self.ngram;
         let hidden = geometry.hidden;
         let wide = self.wide(hidden)?;
         let embedding = product(&[site.hash.context, site.hash.heads_per_order, site.width])?;
+        let taps = tensors.bind_conv1d(&format!("{prefix}ple_conv1d.weight"), wide, site.kernel)?;
+        let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+            Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+        };
         Ok(Sublayer {
             input: InputNorm::None,
             op: Operator::NGramInput(Box::new(NGramInput {
@@ -263,48 +216,107 @@ impl Extensions {
                 epsilon: geometry.epsilon,
                 mixing: Some(NGramConvolution {
                     norm: weight("ple_norm_conv.weight", &[wide])?,
-                    taps: weight("ple_conv1d.weight", &[wide, site.kernel])?,
+                    taps,
                     kernel: site.kernel,
                     dilation: site.dilation,
                 }),
             })),
+            post_conv: None,
             output: OutputForm::Residual,
         })
     }
 }
 
-/// One decoder layer: the mixer and the routed feed-forward, each between
-/// its own mix site and scatter.
+/// QSA pooled indexer reads shared by decoder attention layers and QSA
+/// prediction heads.
+pub(crate) fn qsa_reads(
+    geometry: &Geometry,
+    weight: &mut Weight,
+    heads: u64,
+    width: u64,
+    selected: u64,
+    block: u64,
+) -> Result<HistoryReads, Error> {
+    if !selected.is_multiple_of(block) {
+        return Err(invalid(
+            "qwen4exp selection is not a whole number of blocks",
+        ));
+    }
+    let hidden = geometry.hidden;
+    let query = IndexerQuery {
+        input: IndexerInput::Hidden,
+        projection: weight("indexer.q_proj.weight", &[product(&[heads, width])?, hidden])?,
+        norm: HeadNorm::Rms(geometry.rms(weight("indexer.q_norm.weight", &[width])?)),
+        rounding: RowRounding::None,
+    };
+    // Each block key is the mean of its rows' raw keys; a one-row block's
+    // mean is the row itself.
+    let keys = IndexerKeys::Pooled(PooledRows {
+        rate: block,
+        projection: weight("indexer.k_proj.weight", &[width, hidden])?,
+        pool: if block == 1 { Pool::Identity } else { Pool::Mean },
+        norm: PoolNorm::Pooled(geometry.rms(weight("indexer.k_norm.weight", &[width])?)),
+        rounding: RowRounding::None,
+    });
+    Ok(HistoryReads::Selected(Selection::Own(Box::new(Indexer {
+        heads,
+        width,
+        query,
+        keys,
+        head_weights: HeadWeights::Uniform,
+        scale: 1.0 / (width as f64).sqrt(),
+        top: selected / block,
+        candidates: magnitude_family_contracts::Candidates::All,
+    }))))
+}
+
+/// One decoder layer: the mixer and the dense or routed feed-forward, each
+/// between its own mix site and scatter.
 fn block(
     geometry: &Geometry,
     extensions: &Extensions,
-    weight: &mut Weight,
+    tensors: &mut Tensors,
+    prefix: &str,
     layer: u64,
     kind: MixerKind,
 ) -> Result<Block, Error> {
     let mut sublayers = Vec::with_capacity(3);
     let mixer = match kind {
         MixerKind::Attention => {
-            let mut attention = geometry.attention(weight)?;
+            let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+                Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+            };
+            let mut attention = geometry.attention(&mut weight)?;
             attention.history[0].reads =
-                extensions.reads(geometry, weight, extensions.blocks[layer as usize])?;
+                extensions.reads(geometry, &mut weight, extensions.blocks[layer as usize])?;
             Operator::Attention(Box::new(attention))
         }
         MixerKind::Recurrent => Operator::GatedDelta(Box::new(
-            geometry.gated_delta(weight, GateFunction::Sigmoid)?,
+            geometry.gated_delta(tensors, prefix, GateFunction::Sigmoid)?,
         )),
     };
+    let attn_site = extensions.site(geometry, tensors, prefix, "hc_attn", true)?;
+    let ffn_site = extensions.site(geometry, tensors, prefix, "hc_ffn", true)?;
+    let mut weight = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
+        Ok(tensors.bind(&format!("{prefix}{name}"), shape)?)
+    };
+    let feed_forward = geometry.feed_forward(&mut weight, geometry.intermediate)?;
     sublayers.push(Sublayer {
-        input: mix_input(extensions.site(geometry, weight, "hc_attn", true)?),
+        input: mix_input(attn_site),
         op: mixer,
+        post_conv: None,
         output: OutputForm::Scatter,
     });
     sublayers.push(Sublayer {
-        input: mix_input(extensions.site(geometry, weight, "hc_ffn", true)?),
-        op: geometry.feed_forward(weight, geometry.intermediate)?,
+        input: mix_input(ffn_site),
+        op: feed_forward,
+        post_conv: None,
         output: OutputForm::Scatter,
     });
-    Ok(Block { sublayers })
+    Ok(Block {
+        sublayers,
+        transition: None,
+    })
 }
 
 /// Inspect already-opened package components. This exists for composition roots
@@ -315,47 +327,37 @@ pub fn inspect_components(
     identity: PackageIdentity,
 ) -> Result<ModelDefinition, Error> {
     recognize(directory)?;
-    let m = Metadata::new(
-        directory,
-        FAMILY_ID,
-        &[TARGET_KEYS, GEOMETRY_KEYS, MIXER_KEYS, ROUTED_KEYS].concat(),
-    )?;
-    let block_count = m.integer("block_count")?;
+    let m = Metadata::new(directory, FAMILY_ID);
+    let block_count = m.bounded_block_count("block_count")?;
     let predictions = prediction_blocks(&m, block_count)?;
     let layer_count = block_count - predictions;
-    // Each real layer requires distinct stored weights. Reject impossible counts
-    // before allocating architecture vectors from untrusted metadata.
-    if layer_count > directory.tensors.len() as u64 {
-        return Err(invalid(
-            "qwen4exp layer count exceeds available weight roles",
-        ));
-    }
     let layers = mixer_kinds(&m, layer_count, predictions)?;
     let extensions = Extensions::read(&m, &layers, predictions)?;
-    let geometry = Geometry::read(&m, true)?;
+    let routed = m.optional_count("expert_count")?.unwrap_or(0) > 0;
+    let geometry = Geometry::read(&m, routed)?;
     let hidden = geometry.hidden;
-    let embedding = directory
-        .tensor("token_embd.weight")
-        .ok_or_else(|| invalid("missing qwen4exp embedding"))?;
-    let table = directory
-        .tensor("per_layer_token_embd.weight")
-        .ok_or_else(|| invalid("missing qwen4exp n-gram table"))?;
-    let (&[vocabulary, _], &[table_rows, _]) = (&embedding.shape[..], &table.shape[..]) else {
-        return Err(invalid("qwen4exp embedding tables must be matrices"));
-    };
     let context_limit = m.integer("context_length")?;
-    let mut tensors = Tensors::new(directory);
+    let mut tensors = Tensors::new(&m)?;
+    let vocabulary = m.vocab_size(tensors.rows("token_embd.weight")?)?;
     // A weight stored with an NVFP4 second-level scale is scaled by it.
-    let mut tensor = |name: &str, shape: &[u64]| -> Result<WeightDescriptor, Error> {
-        Ok(tensors.bind_scaled(name, shape)?)
-    };
-    let embedding = tensor("token_embd.weight", &[vocabulary, hidden])?;
-    let ngram_table = tensor(
-        "per_layer_token_embd.weight",
-        &[table_rows, extensions.ngram.width],
+    let embedding = tensors.bind("token_embd.weight", &[vocabulary, hidden])?;
+    let ngram_table = extensions
+        .ngram
+        .as_ref()
+        .map(|site| {
+            let table_rows = tensors.rows("per_layer_token_embd.weight")?;
+            Ok::<_, Error>(tensors.bind("per_layer_token_embd.weight", &[table_rows, site.width])?)
+        })
+        .transpose()?;
+    let output = tensors.bind(
+        if tensors.contains("output.weight") {
+            "output.weight"
+        } else {
+            &embedding.name
+        },
+        &[vocabulary, hidden],
     )?;
-    let output = tensor("output.weight", &[vocabulary, hidden])?;
-    let exit = extensions.site(&geometry, &mut tensor, "output_hc", false)?;
+    let exit = extensions.site(&geometry, &mut tensors, "", "output_hc", false)?;
     let mut blocks = layers
         .iter()
         .enumerate()
@@ -364,26 +366,30 @@ pub fn inspect_components(
             block(
                 &geometry,
                 &extensions,
-                &mut |name, shape| tensor(&format!("{p}{name}"), shape),
+                &mut tensors,
+                &p,
                 layer as u64,
                 *kind,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // The n-gram input enters the streams between layers: the trailing
+    // Each n-gram input enters the streams between layers: the trailing
     // sublayer of the block before the layer the header names (its weights
     // keep that layer's names).
-    let layer = extensions.ngram.layer;
-    let before = layer
-        .checked_sub(1)
-        .and_then(|before| blocks.get_mut(before as usize))
-        .ok_or_else(|| invalid("qwen4exp n-gram input layer must follow a decoder layer"))?;
-    let p = format!("blk.{layer}.");
-    before.sublayers.push(extensions.ngram(
-        &geometry,
-        &mut |name, shape| tensor(&format!("{p}{name}"), shape),
-        &ngram_table,
-    )?);
+    if let (Some(site), Some(table)) = (extensions.ngram.as_ref(), ngram_table.as_ref()) {
+        for &layer in &site.layers {
+            let before = layer
+                .checked_sub(1)
+                .and_then(|before| blocks.get_mut(before as usize))
+                .ok_or_else(|| {
+                    invalid("qwen4exp n-gram input layer must follow a decoder layer")
+                })?;
+            let p = format!("blk.{layer}.");
+            before
+                .sublayers
+                .push(extensions.ngram(site, &geometry, &mut tensors, &p, table)?);
+        }
+    }
     let vision = projector
         .map(|projector| describe_projector(projector, hidden))
         .transpose()?;
@@ -413,6 +419,7 @@ pub fn inspect_components(
                 norm: exit_norm(exit),
                 output,
                 softcap: None,
+                unpadded_vocabulary: None,
             },
         },
         head: None,
@@ -425,9 +432,11 @@ pub fn inspect_components(
             &m,
             &definition,
             HeadComponent::Target,
-            &mut |name, shape| tensor(&format!("{p}{name}"), shape),
+            &mut tensors,
+            &p,
         )?);
     }
+    m.finish()?;
     tensors.finish()?;
     definition
         .validate()
@@ -436,20 +445,51 @@ pub fn inspect_components(
 }
 
 /// A low-rank gated mixing site, shared by target and prediction blocks.
-fn hyper_site(
+/// Supports both separate `{site}_down` + `{site}_inject` weights and the
+/// merged `{site}_down_inject` layout emitted by llama.cpp.
+pub(crate) fn hyper_site(
     geometry: &Geometry,
-    weight: &mut Weight,
+    tensors: &mut Tensors,
     prefix: &str,
+    site: &str,
     streams: u64,
     rank: u64,
     inject: bool,
 ) -> Result<LowRankGatedSite, Error> {
     let wide = product(&[streams, geometry.hidden])?;
+    let norm = geometry.rms(tensors.bind(&format!("{prefix}{site}_norm.weight"), &[wide])?);
+    let up = tensors.bind(&format!("{prefix}{site}_up.weight"), &[wide, rank])?;
+    let (down, inject) = if inject {
+        let merged_name = format!("{prefix}{site}_down_inject.weight");
+        if tensors.contains(&merged_name) {
+            let total = rank
+                .checked_add(streams)
+                .ok_or_else(|| invalid("qwen4exp hyper-connection dimensions overflow"))?;
+            let merged = tensors.bind(&merged_name, &[total, wide])?;
+            let down = merged
+                .slice_rows(0, rank)
+                .map_err(|error| invalid(error.to_string()))?;
+            let inject = merged
+                .slice_rows(rank, streams)
+                .map_err(|error| invalid(error.to_string()))?;
+            (down, Some(inject))
+        } else {
+            (
+                tensors.bind(&format!("{prefix}{site}_down.weight"), &[rank, wide])?,
+                Some(tensors.bind(&format!("{prefix}{site}_inject.weight"), &[streams, wide])?),
+            )
+        }
+    } else {
+        (
+            tensors.bind(&format!("{prefix}{site}_down.weight"), &[rank, wide])?,
+            None,
+        )
+    };
     Ok(LowRankGatedSite {
-        norm: geometry.rms(weight(&format!("{prefix}_norm.weight"), &[wide])?),
-        down: weight(&format!("{prefix}_down.weight"), &[rank, wide])?,
-        up: weight(&format!("{prefix}_up.weight"), &[wide, rank])?,
-        inject: inject.then(|| weight(&format!("{prefix}_inject.weight"), &[streams, wide])).transpose()?,
+        norm,
+        down,
+        up,
+        inject,
     })
 }
 

@@ -8,13 +8,14 @@
 //! shape: every path is created between nodes it issued, and an executor's
 //! placements name only the access paths created for that executor.
 
-use crate::kind::{Kind, KindReport, NativeKind, Reserving, Unreservable};
-use crate::placement::{Contract, Placing, ReservedContract};
+use crate::kind::{Kind, KindMemory, KindReport, NativeKind};
+use crate::placement::Contract;
+use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
+use crate::system::SystemIdentity;
 use seismic_lang::registry::BackendName;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -78,6 +79,21 @@ fn index(position: usize) -> u32 {
     u32::try_from(position).expect("a topology holds fewer than 2^32 nodes of a kind")
 }
 
+/// Evaluate ordered sources in priority order, returning the first `Some`
+/// paired with its source tag, or `default()` tagged with `fallback`.
+pub fn resolve<S: Copy, T>(
+    sources: &[(S, &dyn Fn() -> Option<T>)],
+    fallback: S,
+    default: impl FnOnce() -> T,
+) -> (T, S) {
+    for &(source, reader) in sources {
+        if let Some(value) = reader() {
+            return (value, source);
+        }
+    }
+    (default(), fallback)
+}
+
 /// A value an API reports, with the API that reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Reported<T> {
@@ -99,23 +115,12 @@ impl<T> Reported<T> {
 pub enum ReportedBy {
     /// Linux `/proc/meminfo` `MemTotal`: RAM the OS can use.
     LinuxMemTotal,
+    /// Linux `sysinfo(2)` `totalram`: fallback when `/proc/meminfo` is unanswered.
+    LinuxSysinfo,
     /// macOS `sysctl hw.memsize`: installed RAM.
     MacOsMemsize,
     /// Windows `GlobalMemoryStatusEx` `ullTotalPhys`: RAM the OS can use.
     WindowsTotalPhys,
-    /// Linux `/proc/meminfo` `MemAvailable`.
-    LinuxMemAvailable,
-    /// macOS Mach `HOST_VM_INFO64`: free, active and inactive pages, every
-    /// page neither wired nor held by the compressor: what the OS can make
-    /// available, compressing other programs' data if it must.
-    MachMovablePages,
-    /// macOS Mach `HOST_VM_INFO64`: free (less speculative), file-backed and
-    /// purgeable pages, what can be taken without compressing or swapping a
-    /// program's data.
-    MachAllocatablePages,
-    /// Windows `GlobalMemoryStatusEx`: the lesser of available physical
-    /// memory and available commit.
-    WindowsPhysicalAndCommit,
     /// The CPU backend's largest allocation, the host's address-size limit.
     CpuAddressSpace,
     /// `MTLDevice.maxBufferLength`.
@@ -146,25 +151,25 @@ pub enum ReportedBy {
     /// CUDA's device total less the dedicated memory the OS reports for
     /// its adapter.
     CudaTotalBeyondDedicated,
-    /// Metal's recommended working set less the dedicated memory the OS
-    /// reports for its adapter.
-    MetalWorkingSetBeyondDedicated,
     /// DXGI `DXGI_ADAPTER_DESC1::DedicatedVideoMemory` and
     /// `DedicatedSystemMemory` together: the memory the OS does not manage
     /// that it reports as the adapter's.
     DxgiDedicatedMemory,
-    /// Linux cacheinfo (`/sys/devices/system/cpu/cpu*/cache/index*`): the
-    /// highest-level data or unified caches, summed over their instances.
-    LinuxSysfsCache,
-    /// macOS `sysctl hw.perflevel*.l{2,3}cachesize` over
-    /// `hw.perflevel*.cpusperl{2,3}`: each core type's last-level caches,
-    /// summed over their instances.
-    MacOsSysctlCache,
-    /// Windows `GetLogicalProcessorInformationEx(RelationCache)`: the
-    /// highest-level data or unified caches, summed over their records.
-    WindowsProcessorCache,
-    /// `CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE`.
-    CudaL2Cache,
+    /// DXGI `DXGI_ADAPTER_DESC1::SharedSystemMemory`: WDDM's static ceiling
+    /// on non-local (shared GPU / system) host memory mappable by the adapter
+    /// (typically 50% of system RAM).
+    DxgiSharedSystemMemory,
+    /// Linux DRM sysfs `mem_info_vram_total` (e.g. AMD `amdgpu` BIOS UMA
+    /// carve-out excluded from `/proc/meminfo` `MemTotal`).
+    LinuxDrmVramTotal,
+    /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`:
+    /// WDDM's per-process local video memory budget (and remaining headroom
+    /// `Budget - CurrentUsage`) on Windows.
+    DxgiLocalBudget,
+    /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`:
+    /// WDDM's per-process non-local (shared GPU / system) video memory budget
+    /// headroom (`Budget - CurrentUsage`) on Windows.
+    DxgiNonLocalBudget,
     /// The filesystem's size (`statvfs` blocks, `GetDiskFreeSpaceExW`
     /// total).
     FilesystemSize,
@@ -173,13 +178,51 @@ pub enum ReportedBy {
     FilesystemAvailable,
 }
 
+/// A device's reported cache size and whether it is the full last-level cache
+/// before main memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CacheSize {
+    pub bytes: u64,
+    /// True when `bytes` is the full last-level cache before main memory
+    /// (Linux sysfs, Windows `RelationCache`). False when a larger
+    /// system-level cache may sit behind it (macOS L2, CUDA L2) or when no
+    /// API reported one.
+    pub is_last_level: bool,
+}
+
+impl CacheSize {
+    /// Documented value when no API reports a cache size for the device.
+    pub const UNREPORTED: Self = Self {
+        bytes: 0,
+        is_last_level: false,
+    };
+}
+
+/// Static properties of the host machine, discovered once per topology revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Host {
+    /// Persistent host identity for measurement keying (`<cpu_identity>;ram=<bytes>`).
+    pub identity: String,
+    /// Human-readable CPU brand string (e.g. `"Apple M4 Pro"`).
+    pub cpu_model: String,
+    /// OS version and build string.
+    pub os_build: String,
+    /// Host memory page size in bytes.
+    pub page_bytes: u64,
+    /// Host CPU topology, memory nodes, and process thread quota.
+    pub processors: Processors,
+    /// Firmware / enclosure identity.
+    pub system: SystemIdentity,
+}
+
 /// One piece of hardware, by the identity its drivers share.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalDevice {
     id: PhysicalDeviceId,
     identity: PhysicalIdentity,
     memory: DeviceMemory,
-    cache: Option<Reported<u64>>,
+    cache: CacheSize,
+    host_node: HostNode,
 }
 
 impl PhysicalDevice {
@@ -196,11 +239,14 @@ impl PhysicalDevice {
     pub fn memory(&self) -> DeviceMemory {
         self.memory
     }
-    /// The device's last-level cache as an API reports it: the host CPU's
-    /// summed over its instances, a CUDA device's L2. None where no API
-    /// reports one (Metal, Vulkan, and every memory-side cache).
-    pub fn cache(&self) -> Option<Reported<u64>> {
+    /// The device's cache size and whether it is the full last-level cache
+    /// before main memory.
+    pub fn cache(&self) -> CacheSize {
         self.cache
+    }
+    /// The host NUMA memory node this device is attached to.
+    pub fn host_node(&self) -> HostNode {
+        self.host_node
     }
 }
 
@@ -307,320 +353,79 @@ pub enum Availability {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// The largest single allocation; neither capacity nor availability.
-    pub max_allocation: Reported<u64>,
+    pub max_allocation: AllocationLimit,
+    /// How it makes its native allocations: what a granule pool's blocks
+    /// are sized by (`seismic_memory::pool::block_bytes`), at load and in
+    /// the plan alike; why it cannot report them, which leaves the executor
+    /// unavailable ([`Self::allocations`]).
+    pub(crate) allocations: Result<NativeAllocations, String>,
 }
 
-/// What a reserved range's records are: each `record` bytes, and the most
-/// bytes of any one view laid whole in them beside their own records
-/// (`carries`, a packing of another form's records in them; none for a range
-/// of its records alone). On chunked storage each must lie in one chunk.
+impl Limits {
+    /// How it makes its native allocations.
+    ///
+    /// # Panics
+    /// Where it cannot report them: such an executor is unavailable
+    /// (`Availability::Unavailable`), so nothing plans for or opens it.
+    pub fn allocations(&self) -> NativeAllocations {
+        let mut allocations = self.allocations.clone().unwrap_or_else(|error| {
+            panic!("invariant violated: the allocations of an unavailable executor are read: {error}")
+        });
+        allocations.max_allocation = allocations.max_allocation.min(self.max_allocation.bytes());
+        allocations
+    }
+}
+
+/// How an executor's API makes its native allocations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReservedRecords {
-    pub record: NonZeroU64,
-    pub carries: Option<NonZeroU64>,
+pub struct NativeAllocations {
+    /// The least bytes it makes an allocation of, where it bounds their
+    /// count (Vulkan's least memory object, which keeps the device's memory
+    /// objects under `maxMemoryAllocationCount`); 0 where it bounds none.
+    pub least: u64,
+    /// What it rounds each allocation's bytes up to, at least 1 (CUDA's
+    /// allocation granularity, `cuMemGetAllocationGranularity`).
+    pub granularity: u64,
+    /// The largest single allocation the device permits
+    /// (`Limits::max_allocation.bytes()`, e.g. Vulkan `maxMemoryAllocationSize`
+    /// such as 4 GiB - 4 on Linux RADV or 2 GiB on Windows AMD); `u64::MAX`
+    /// when unbounded.
+    pub max_allocation: u64,
 }
 
-impl ReservedRecords {
-    /// A range of `record`-byte records, holding nothing else.
-    pub const fn of(record: NonZeroU64) -> Self {
-        Self {
-            record,
-            carries: None,
-        }
-    }
-
-    /// The range also holding views of up to `view` bytes whole.
-    pub fn carrying(self, view: NonZeroU64) -> Self {
-        Self {
-            carries: Some(self.carries.map_or(view, |carries| carries.max(view))),
-            ..self
-        }
-    }
+impl NativeAllocations {
+    /// An API that bounds no count, rounds nothing, and imposes no single-allocation cap.
+    pub const EXACT: Self = Self { least: 0, granularity: 1, max_allocation: u64::MAX };
 }
 
-/// How a backend reserves a tensor's address range and backs its committed
-/// bytes.
+/// What bounds an executor's single allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reservation {
-    /// The granule in which it backs the committed bytes, and charges them.
-    pub granule: u64,
-    /// Whether the host addresses the backed bytes in place, so a read can
-    /// land in a pinned region of them: a property of the backend's reserved
-    /// storage, which each backend declares once per kind
-    /// (host ranges for the CPU's and Metal's, CUDA's host-node memory and
-    /// registered pages, Vulkan's imported pages and placed mappings) and
-    /// its storage tests hold it to. A reserved `Shared` buffer requires it.
-    pub host_addressed: bool,
-    /// Where device work reaches the backed bytes through an address table
-    /// of chunks, each its own native allocation (Metal's and Vulkan's
-    /// buffers), rather
-    /// than at one base address: the bytes every chunk is a whole number of
-    /// (where it starts and ends; Metal's, a host page). A record must then
-    /// lie in one chunk ([`Reservation::of_records`]). Declared once by each
-    /// backend (`RESERVATION_CHUNKS`).
-    pub chunks: Option<ReservationChunks>,
+pub enum AllocationLimit {
+    /// The device's own bound, `bytes`, as its API reports it `by`.
+    Device { bytes: u64, by: ReportedBy },
+    /// No device bound: the host's address-size limit, `bytes` of it (the
+    /// CPU backend's).
+    AddressSpace(u64),
 }
 
-impl Reservation {
-    /// Whether device work reaches the backed bytes through a table of
-    /// chunks ([`Self::chunks`]).
-    pub fn chunked(&self) -> bool {
-        self.chunks.is_some()
-    }
-
-    /// What backing a reserved range's leading `bytes` holds, and is
-    /// charged: the whole granules covering them; `None` past the bytes a
-    /// `u64` counts.
-    pub fn backing(&self, bytes: u64) -> Option<u64> {
-        bytes.div_ceil(self.granule).checked_mul(self.granule)
-    }
-
-    /// The reservation of a tensor of `records`. Chunked storage backs,
-    /// charges and addresses chunks of whole records and whole chunk units,
-    /// the least such chunk no smaller than the granule nor than the largest
-    /// view the records carry, so no record and no carried view crosses a
-    /// chunk and a chunk holds as little past the committed records as its
-    /// rules admit; other storage keeps its granule.
-    pub fn of_records(&self, records: ReservedRecords) -> Self {
-        let granule = match self.chunks {
-            Some(ReservationChunks { unit, .. }) => {
-                let record = records.record.get();
-                let whole = unit / gcd(unit, record) * record;
-                let least = records
-                    .carries
-                    .map_or(self.granule, |carries| self.granule.max(carries.get()));
-                least.div_ceil(whole) * whole
-            }
-            None => self.granule,
-        };
-        Self { granule, ..*self }
-    }
-
-    /// The largest single native allocation of a reserved range's `backing`
-    /// ([`Self::backing`]), which the device's single-allocation limit
-    /// bounds: a chunk of chunked storage, otherwise the whole backing.
-    pub fn largest_allocation(&self, backing: u64) -> u64 {
-        match self.chunked() {
-            true => self.granule.min(backing),
-            false => backing,
+impl AllocationLimit {
+    /// The largest single allocation, in bytes.
+    pub fn bytes(&self) -> u64 {
+        match *self {
+            Self::Device { bytes, .. } | Self::AddressSpace(bytes) => bytes,
         }
     }
 
-    /// How views of `record`-byte records lie in a reserved range
-    /// ([`Packing`]); `None` for a record of no bytes, or on chunked storage
-    /// one larger than a chunk, which no chunk holds whole.
-    pub fn packing(&self, record: u64) -> Option<Packing> {
-        let record = NonZeroU64::new(record)?;
-        match self.chunks {
-            Some(_) if record.get() > self.granule => None,
-            Some(_) => Some(Packing {
-                record,
-                chunk: Some(self.granule),
-            }),
-            None => Some(Packing::contiguous(record)),
-        }
-    }
-
-    /// The bytes of the address table device work reaches `records` records
-    /// of a reserved range through: a record table
-    /// (`seismic_lang::registry::record_table_bytes`) on chunked storage,
-    /// none on other storage; `None` past the bytes a `u64` counts.
-    pub fn table_bytes(&self, records: u64) -> Option<u64> {
-        match self.chunked() {
-            true => seismic_lang::registry::record_table_bytes(records),
-            false => Some(0),
-        }
-    }
-
-    /// What a reserved range of `records` records of `held` is charged with
-    /// its leading `bytes` backed: their backing in its records'
-    /// reservation ([`Self::of_records`]) and its record table; `None` past
-    /// the bytes a `u64` counts.
-    pub fn charge(&self, held: ReservedRecords, records: u64, bytes: u64) -> Option<u64> {
-        let reservation = self.of_records(held);
-        reservation
-            .backing(bytes)?
-            .checked_add(reservation.table_bytes(records)?)
-    }
-
-    /// What a reservation under `contract` is charged ([`Self::charge`]),
-    /// its backing and its record table apart: a table under the backing's
-    /// own contract is charged with it, one under another on its own.
-    pub fn charges(
-        &self,
-        contract: ReservedContract,
-        held: ReservedRecords,
-        records: u64,
-        bytes: u64,
-    ) -> Option<ReservationCharges> {
-        let reservation = self.of_records(held);
-        let table = match reservation.chunks {
-            Some(chunks) => {
-                let bytes = reservation.table_bytes(records)?;
-                let placement = chunks.table;
-                Some(if placement == contract.contract() {
-                    TableCharge::WithBacking { placement, bytes }
-                } else {
-                    TableCharge::Separate { placement, bytes }
-                })
-            }
-            None => None,
-        };
-        Some(ReservationCharges {
-            contract,
-            backing: reservation.backing(bytes)?,
-            table,
-        })
-    }
-
-    /// Whether a range of `bytes` reserved so is bound as one buffer once
-    /// every granule is backed ([`ReservationChunks::whole`]), which is then
-    /// one native allocation of the whole range: only where it lies within
-    /// `max_allocation`.
-    pub fn binds_whole(&self, bytes: u64, max_allocation: u64) -> bool {
-        self.chunks.is_some_and(|chunks| chunks.whole)
-            && self.backing(bytes).is_some_and(|backing| backing <= max_allocation)
-    }
-
-    /// The most bytes a reserved range backs with each of its native
-    /// allocations within `max_allocation`.
-    pub fn most_backed(&self, max_allocation: u64) -> u64 {
-        match (self.chunked(), self.granule <= max_allocation) {
-            (true, true) => u64::MAX,
-            (_, false) => 0,
-            (false, true) => max_allocation / self.granule * self.granule,
+    /// The limit as reported, with the figure that reported it.
+    pub fn reported(&self) -> Reported<u64> {
+        match *self {
+            Self::Device { bytes, by } => Reported::new(bytes, by),
+            Self::AddressSpace(bytes) => Reported::new(bytes, ReportedBy::CpuAddressSpace),
         }
     }
 }
 
-/// Chunk geometry and the contract of its record table: ordinary allocated
-/// storage the backend names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReservationChunks {
-    pub unit: u64,
-    pub table: Contract,
-    /// Whether the backend binds the whole range as one buffer while every
-    /// granule is backed, in its chunks' place, which device work then
-    /// reaches directly as well as through the table (Metal).
-    pub whole: bool,
-}
-
-/// The physical holdings of a reservation under `contract`
-/// ([`Reservation::charges`]). Only backing changes on resize.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReservationCharges {
-    pub contract: ReservedContract,
-    pub backing: u64,
-    pub table: Option<TableCharge>,
-}
-
-/// A chunked reservation's record table charge, in its placement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TableCharge {
-    /// Under the backing's own contract: charged with the backing.
-    WithBacking { placement: Contract, bytes: u64 },
-    /// Under another: charged on its own.
-    Separate { placement: Contract, bytes: u64 },
-}
-
-impl TableCharge {
-    pub const fn placement(self) -> Contract {
-        match self {
-            Self::WithBacking { placement, .. } | Self::Separate { placement, .. } => placement,
-        }
-    }
-
-    pub const fn bytes(self) -> u64 {
-        match self {
-            Self::WithBacking { bytes, .. } | Self::Separate { bytes, .. } => bytes,
-        }
-    }
-}
-
-impl ReservationCharges {
-    pub fn total(self) -> Option<u64> {
-        self.backing
-            .checked_add(self.table.map_or(0, TableCharge::bytes))
-    }
-}
-
-/// How views of records of one size lie in storage, the one rule for every
-/// view of a range ([`Reservation::packing`]). On chunked storage a view's
-/// first record is at the first place at or after its start where a whole
-/// record fits in one chunk, and each next record follows the last, moving
-/// to the next chunk boundary when it would cross one, so no record crosses
-/// a chunk and views of different record sizes may follow one another
-/// ([`Self::end`]); a view of records that fill chunks exactly (the range's
-/// own, [`Reservation::of_records`]) is contiguous from a record-aligned
-/// start. Other storage has no chunk to cross: its records follow one
-/// another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Packing {
-    record: NonZeroU64,
-    /// The bytes of a chunk, no fewer than a record's, on chunked storage.
-    chunk: Option<u64>,
-}
-
-impl Packing {
-    /// Records of `record` bytes one after another, in storage without
-    /// chunks.
-    pub fn contiguous(record: NonZeroU64) -> Self {
-        Self {
-            record,
-            chunk: None,
-        }
-    }
-
-    /// The bytes of one record.
-    pub fn record(&self) -> u64 {
-        self.record.get()
-    }
-
-    /// Whether records are packed in chunks.
-    pub fn chunked(&self) -> bool {
-        self.chunk.is_some()
-    }
-
-    /// Where record `index` of a view from byte `start` lies, in bytes from
-    /// the storage's first.
-    pub fn at(&self, start: u64, index: u64) -> u64 {
-        let record = self.record();
-        let Some(chunk) = self.chunk else {
-            return start + index * record;
-        };
-        let first = match start % chunk + record <= chunk {
-            true => start,
-            false => start.next_multiple_of(chunk),
-        };
-        // Whole records left in the first record's chunk, then whole chunks.
-        let leading = (chunk - first % chunk) / record;
-        match index.checked_sub(leading) {
-            None => first + index * record,
-            Some(rest) => {
-                let per = chunk / record;
-                (first / chunk + 1 + rest / per) * chunk + rest % per * record
-            }
-        }
-    }
-
-    /// The byte just past the last of `records` records of a view from
-    /// `start` ([`Self::at`]), `start` for none: where the next view may
-    /// start.
-    pub fn end(&self, start: u64, records: u64) -> u64 {
-        records
-            .checked_sub(1)
-            .map_or(start, |last| self.at(start, last) + self.record())
-    }
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a
-}
-
-/// The kinds a buffer of one placing is allocated from, in order,
+/// The kinds a buffer of one contract is allocated from, in order,
 /// and their access paths, each once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Placed {
@@ -640,10 +445,22 @@ pub struct Executor {
     driver: String,
     limits: Limits,
     tensor_operations: bool,
-    /// Each placing's placement, by [`Placing::index`].
-    placed: [Placed; Placing::COUNT],
-    /// How each reserved contract is reserved (`placement::reserving`).
-    reserving: [Reserving; ReservedContract::COUNT],
+    /// Whether large compute-heavy prefill runs should bypass CUDA graph
+    /// replay and execute as direct stream launches (`sm_121` / GB10).
+    prefers_direct_prefill: bool,
+    /// Whether this executor exposes a distinct side queue for async transfers
+    /// / fill DMA beside compute (CUDA: always true; Vulkan: true when
+    /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
+    has_side_queue: bool,
+    /// Whether this executor runs under Windows WDDM (`CudaReport::luid.is_some()`
+    /// on CUDA or non-CPU `VulkanMemory::luid.is_some()` on Vulkan; false on
+    /// Linux, macOS, Windows TCC, and CPU/software executors).
+    wddm: bool,
+    /// Hardware properties queried from the backend API for contract evaluation
+    /// (shared memory, threadgroup size, subgroup width, compute units).
+    properties: Option<seismic_lang::device::DeviceProperties>,
+    /// Each contract's placement, in [`Contract::ALL`] order.
+    placed: [Placed; Contract::COUNT],
 }
 
 impl Executor {
@@ -686,27 +503,49 @@ impl Executor {
     }
     /// Whether the executor forms Metal tensor operations: Apple GPU family
     /// 10 or later with a compiler that forms the tensor probe
-    /// (`seismic_metal::profile::forms_tensor_operations`), the fact the
+    /// (`seismic_metal::profile::MetalProbeAnswers::forms_tensor_operations`), the condition the
     /// opened device's native sources are formed under. Always false on the
     /// other backends, whose kernels have no such form.
     pub fn forms_tensor_operations(&self) -> bool {
         self.tensor_operations
     }
-    /// The kinds a buffer placed as `placing` is allocated from, in order:
-    /// an allocation lands on the first with room along its paths
-    /// (`placement::place`). Empty when no kind is admitted, and for an
-    /// unavailable executor.
-    pub fn placement(&self, placing: Placing) -> &[KindId] {
-        &self.placed[placing.index()].kinds
+    /// Whether large compute-heavy prefill runs bypass CUDA graph replay and
+    /// execute as direct stream launches (`sm_121` / GB10). Always false on
+    /// other devices and backends.
+    pub fn prefers_direct_prefill(&self) -> bool {
+        self.prefers_direct_prefill
+    }
+    /// Whether this executor exposes a distinct side queue for async transfers
+    /// / fill DMA beside compute (CUDA: always true; Vulkan: true iff
+    /// `DeviceInfo::side_family.is_some()`; Metal / CPU: false).
+    pub fn has_side_queue(&self) -> bool {
+        self.has_side_queue
+    }
+    /// Whether this executor can run fill/transfer DMA beside compute: its
+    /// backend supports it AND the device actually exposes a side queue.
+    pub fn fills_beside_compute(&self) -> bool {
+        self.backend().fills_beside_compute() && self.has_side_queue
+    }
+    /// Whether this executor runs under Windows WDDM (`cuDeviceGetLuid`
+    /// returns `Some` on CUDA; always false on Linux, Windows TCC, and
+    /// non-CUDA backends).
+    pub fn is_wddm(&self) -> bool {
+        self.wddm
+    }
+    /// Hardware properties queried from the backend API, when reported.
+    pub fn properties(&self) -> Option<seismic_lang::device::DeviceProperties> {
+        self.properties
+    }
+    /// The kinds a buffer of `contract` is allocated from, in order: an
+    /// allocation lands on the first with room along its paths
+    /// (`placement::place`). Non-empty for every available executor; empty
+    /// for an unavailable executor.
+    pub fn placement(&self, contract: Contract) -> &[KindId] {
+        &self.placed[contract as usize].kinds
     }
     /// The access paths of [`Self::placement`], in order, each once.
-    pub fn paths(&self, placing: Placing) -> &[AccessPathId] {
-        &self.placed[placing.index()].paths
-    }
-    /// How a buffer of `contract` is reserved: none where no kind reserves
-    /// it, and why not where one would but cannot.
-    pub fn reserving(&self, contract: ReservedContract) -> Result<Option<Reservation>, &Unreservable> {
-        self.reserving[contract as usize].as_ref().copied()
+    pub fn paths(&self, contract: Contract) -> &[AccessPathId] {
+        &self.placed[contract as usize].paths
     }
 }
 
@@ -779,14 +618,40 @@ pub struct AccessPath {
     id: AccessPathId,
     executor: ExecutorId,
     store: StoreId,
-    grant: Option<Grant>,
+    grant: Option<AccessGrant>,
+}
+
+/// What a driver grants along an access path, with its semantic kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Grant {
+    pub bytes: Reported<u64>,
+    pub kind: GrantKind,
+}
+
+/// How an access path's grant behaves at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum GrantKind {
+    /// Unified GPU wired ceiling within host RAM (Metal unified).
+    Wired,
+    /// Static device ceiling within host RAM (CUDA unified).
+    HostLimit,
+    /// Dynamic driver heap budget within host RAM (Vulkan unified, `VK_EXT_memory_budget`).
+    HostBudget,
+    /// Device's own dedicated memory, queried without opening an executor (Metal discrete, Vulkan discrete).
+    DeviceUnopened,
+    /// Device's own dedicated memory, queried only through an opened executor (CUDA discrete).
+    DeviceOpened,
+    /// Discrete GPU's driver-capped non-local / shared host-RAM aperture
+    /// (Windows WDDM `NON_LOCAL` shared GPU memory on CUDA/Vulkan, or Vulkan
+    /// discrete non-device-local GTT/shared heap).
+    DiscreteHostAperture,
 }
 
 /// A path's grant, and where its live status is read without an opened
 /// executor, where it can be.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Grant {
-    reported: Reported<u64>,
+struct AccessGrant {
+    grant: Grant,
     source: Option<GrantSource>,
 }
 
@@ -803,16 +668,31 @@ impl AccessPath {
     pub fn store(&self) -> StoreId {
         self.store
     }
-    /// What the driver lets this process charge along the path; none for a
-    /// path no driver grants, which only the store's own headroom bounds.
-    pub fn grant(&self) -> Option<Reported<u64>> {
-        self.grant.as_ref().map(|grant| grant.reported)
+    /// What the driver lets this process charge along the path, with its
+    /// semantic kind; none for a path no driver grants, which only the store's
+    /// own headroom bounds.
+    pub fn grant(&self) -> Option<Grant> {
+        self.grant.as_ref().map(|grant| grant.grant)
     }
     /// Where the grant's live status is read without an opened executor.
     pub(crate) fn grant_source(&self) -> Option<(u64, &GrantSource)> {
         let grant = self.grant.as_ref()?;
-        Some((grant.reported.value, grant.source.as_ref()?))
+        Some((grant.grant.bytes.value, grant.source.as_ref()?))
     }
+}
+
+/// The physical fabric carrying a GPU-to-GPU transfer path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum InterconnectKind {
+    /// Direct high-speed GPU-to-GPU fabric (NVLink / NVSwitch), isolated from
+    /// PCIe and host RAM contention domains.
+    NvLink,
+    /// Direct peer-to-peer DMA over PCIe (`cuDeviceCanAccessPeer == 1` without
+    /// NVLink-class native peer atomics), sharing PCIe link bandwidth.
+    PcieP2p,
+    /// Staged through pinned/mapped host memory (`HostRam`), sharing both PCIe
+    /// link bandwidth and host RAM bandwidth.
+    HostStaged,
 }
 
 /// Bytes moved from one store to another by an executor's copy mechanism.
@@ -822,6 +702,7 @@ pub struct TransferPath {
     from: StoreId,
     to: StoreId,
     by: ExecutorId,
+    interconnect: Option<InterconnectKind>,
 }
 
 impl TransferPath {
@@ -841,6 +722,11 @@ impl TransferPath {
     pub fn by(&self) -> ExecutorId {
         self.by
     }
+    /// The GPU-to-GPU interconnect fabric for peer transfers; `None` for
+    /// `HostRam <-> DeviceMemory` and `Volume -> HostRam` paths.
+    pub fn interconnect(&self) -> Option<InterconnectKind> {
+        self.interconnect
+    }
 }
 
 /// Who a discovery diagnostic is about.
@@ -850,6 +736,8 @@ pub enum DiagnosticSource {
     Backend(BackendName),
     /// The OS's adapter interface (DXGI).
     Adapters,
+    /// The host's memory limits: a container whose own cgroup sets none.
+    Host,
 }
 
 /// An enumeration problem retained from discovery: an absent driver, a
@@ -877,6 +765,7 @@ impl Diagnostic {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceTopology {
     revision: Revision,
+    host: Host,
     physical: Vec<PhysicalDevice>,
     executors: Vec<Executor>,
     stores: Vec<Store>,
@@ -903,12 +792,29 @@ pub enum GrantSource {
     /// The Metal device's recommended working set less what this process
     /// has allocated on it, attributed as `VulkanHeaps` is.
     MetalWorkingSet { registry_id: u64, before: u64 },
+    /// Windows WDDM local video memory budget less current process usage
+    /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`),
+    /// matched by the adapter's LUID.
+    DxgiLocalBudget { luid: [u8; 8] },
+    /// Windows WDDM non-local (shared GPU / system) video memory budget less
+    /// current process usage
+    /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`),
+    /// matched by the adapter's LUID.
+    DxgiNonLocalBudget { luid: [u8; 8] },
 }
 
 impl DeviceTopology {
     /// The revision this topology is.
     pub fn revision(&self) -> Revision {
         self.revision
+    }
+    /// Static properties of the host machine.
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+    /// The host physical device; every topology has exactly one.
+    pub fn host_device(&self) -> &PhysicalDevice {
+        &self.physical[HOST]
     }
     /// The persistent identity of an executor of this revision; none for an
     /// executor of another.
@@ -995,21 +901,80 @@ impl DeviceTopology {
         (id.revision == self.revision).then(|| &self.kinds[id.index as usize])
     }
     /// The transfer path `id`; none for an identifier of another revision.
-    /// The store a buffer placed as `placing` on `executor` lands in first.
-    pub fn first_store(&self, executor: &Executor, placing: Placing) -> Option<StoreId> {
+    /// The store a buffer of `contract` on `executor` lands in first.
+    pub fn first_store(&self, executor: &Executor, contract: Contract) -> Option<StoreId> {
         executor
-            .paths(placing)
+            .paths(contract)
             .first()
             .and_then(|path| self.access_path(*path))
             .map(AccessPath::store)
     }
-    /// Whether a range the host and `executor` share lies where the device's
-    /// own ranges do: the store of reserved `Shared` is that of reserved
-    /// `DeviceOnly`, so a reserved buffer the host writes in place reads as
-    /// device memory, with no copy across a link.
+    /// Whether memory the host and `executor` share lies where the device's
+    /// own does: the store of `Shared` is that of `DeviceOnly`, so a buffer
+    /// the host writes in place reads as device memory, with no copy across
+    /// a link.
     pub fn shared_ranges_lie_in_device_memory(&self, executor: &Executor) -> bool {
-        let store = |contract| self.first_store(executor, Placing::Reserved(contract));
-        store(ReservedContract::Shared).is_some() && store(ReservedContract::Shared) == store(ReservedContract::DeviceOnly)
+        let store = |contract| self.first_store(executor, contract);
+        store(Contract::Shared).is_some() && store(Contract::Shared) == store(Contract::DeviceOnly)
+    }
+
+    /// Whether `Contract::Upload` reaches every non-window device-local heap
+    /// that `Contract::DeviceOnly` places on `executor`.
+    ///
+    /// False on discrete GPUs without ReBAR and on integrated GPUs (such as
+    /// non-ReBAR Windows AMD APUs) whose large `device_local` carve-out heap is
+    /// unmapped (`Reach::Device` only), restricting `Contract::Upload` to the
+    /// smaller shared heap.
+    pub fn upload_covers_device_memory(&self, executor: &Executor) -> bool {
+        if !self.shared_ranges_lie_in_device_memory(executor) {
+            return false;
+        }
+        let upload = executor.placement(Contract::Upload);
+        executor.placement(Contract::DeviceOnly).iter().all(|&id| {
+            let Some(kind) = self.kind(id) else {
+                return false;
+            };
+            match kind.memory() {
+                KindMemory::Heap {
+                    index,
+                    device_local: true,
+                    bytes,
+                } if bytes > crate::placement::WINDOW_BYTES => upload.iter().any(|&uid| {
+                    matches!(
+                        self.kind(uid).map(Kind::memory),
+                        Some(KindMemory::Heap { index: u_index, .. }) if u_index == index
+                    )
+                }),
+                _ => true,
+            }
+        })
+    }
+    /// Whether `executor` has a host-to-device transfer path (`HostRam -> DeviceMemory`)
+    /// that shares the physical `HostRam` store with a host CPU executor's `AccessPath`
+    /// to `HostRam`.
+    ///
+    /// True for discrete GPUs whose DMA engine reads from `HostRam` concurrently with
+    /// CPU-site compute; false for unified-memory GPUs (which have no separate
+    /// `HostRam -> DeviceMemory` transfer path) and for the CPU executor itself.
+    pub fn shares_host_ram_bus(&self, executor: &Executor) -> bool {
+        let host_ram = self.host_ram().id();
+        let has_dma_from_host = self.transfer.iter().any(|path| {
+            path.by == executor.id()
+                && path.from == host_ram
+                && matches!(
+                    self.store(path.to).map(Store::kind),
+                    Some(StoreKind::DeviceMemory(_))
+                )
+        });
+        if !has_dma_from_host {
+            return false;
+        }
+        self.access.iter().any(|path| {
+            path.store == host_ram
+                && self
+                    .executor(path.executor)
+                    .is_some_and(|exec| exec.kind() == ExecutorKind::Cpu)
+        })
     }
     pub fn transfer_path(&self, id: TransferPathId) -> Option<&TransferPath> {
         (id.revision == self.revision).then(|| &self.transfer[id.index as usize])
@@ -1049,17 +1014,21 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    /// A revision holding the host of identity `host`, whose CPU's
-    /// last-level cache is `cache`, and host RAM of `capacity`.
+    /// A revision holding `host`, whose CPU's cache is `cache`, and host RAM
+    /// of `capacity`.
     pub(crate) fn new(
         revision: Revision,
-        host: PhysicalIdentity,
-        cache: Option<Reported<u64>>,
+        host: Host,
+        cache: CacheSize,
         capacity: Reported<u64>,
     ) -> Self {
+        let identity = PhysicalIdentity::Host {
+            machine: host.identity.clone(),
+        };
         let mut builder = Self {
             topology: DeviceTopology {
                 revision,
+                host,
                 physical: Vec::new(),
                 executors: Vec::new(),
                 stores: Vec::new(),
@@ -1070,7 +1039,7 @@ impl Builder {
                 diagnostics: Vec::new(),
             },
         };
-        builder.physical(host, DeviceMemory::Host, cache);
+        builder.physical(identity, DeviceMemory::Host, cache, HostNode::Any);
         builder.store(StoreKind::HostRam, capacity);
         builder
     }
@@ -1093,14 +1062,14 @@ impl Builder {
             .id
     }
 
-    /// The physical device of `identity`, whose memory is `memory` and whose
-    /// reported cache is `cache`, added when it is new. Both are decided
-    /// once for the device.
+    /// The physical device of `identity`, whose memory is `memory`, cache is
+    /// `cache`, and host NUMA node is `host_node`, added when it is new.
     pub(crate) fn physical(
         &mut self,
         identity: PhysicalIdentity,
         memory: DeviceMemory,
-        cache: Option<Reported<u64>>,
+        cache: CacheSize,
+        host_node: HostNode,
     ) -> PhysicalDeviceId {
         if let Some(device) = self
             .topology
@@ -1110,6 +1079,7 @@ impl Builder {
         {
             assert_eq!(device.memory, memory, "a device's memory is decided once");
             assert_eq!(device.cache, cache, "a device's cache is decided once");
+            assert_eq!(device.host_node, host_node, "a device's host NUMA node is decided once");
             return device.id;
         }
         let id = PhysicalDeviceId {
@@ -1121,6 +1091,7 @@ impl Builder {
             identity,
             memory,
             cache,
+            host_node,
         });
         id
     }
@@ -1163,8 +1134,11 @@ impl Builder {
             driver: executor.driver,
             limits: executor.limits,
             tensor_operations: executor.tensor_operations,
+            prefers_direct_prefill: executor.prefers_direct_prefill,
+            has_side_queue: executor.has_side_queue,
+            wddm: executor.wddm,
+            properties: executor.properties,
             placed: Default::default(),
-            reserving: std::array::from_fn(|_| Ok(None)),
         });
         ExecutorBuilder {
             builder: self,
@@ -1174,14 +1148,24 @@ impl Builder {
         }
     }
 
-    pub(crate) fn transfer(&mut self, from: StoreId, to: StoreId, by: ExecutorId) {
+    pub(crate) fn transfer(
+        &mut self,
+        from: StoreId,
+        to: StoreId,
+        by: ExecutorId,
+        interconnect: Option<InterconnectKind>,
+    ) {
         let id = TransferPathId {
             revision: self.topology.revision,
             index: index(self.topology.transfer.len()),
         };
-        self.topology
-            .transfer
-            .push(TransferPath { id, from, to, by });
+        self.topology.transfer.push(TransferPath {
+            id,
+            from,
+            to,
+            by,
+            interconnect,
+        });
     }
 
     pub(crate) fn diagnostic(&mut self, diagnostic: Diagnostic) {
@@ -1193,6 +1177,17 @@ impl Builder {
     }
 
     pub(crate) fn finish(self) -> DeviceTopology {
+        for executor in &self.topology.executors {
+            if executor.availability == Availability::Available {
+                for contract in Contract::ALL {
+                    assert!(
+                        !executor.paths(contract).is_empty(),
+                        "invariant violated: available executor {} places no kind for {contract:?}",
+                        executor.selector
+                    );
+                }
+            }
+        }
         self.topology
     }
 }
@@ -1208,6 +1203,15 @@ pub(crate) struct ExecutorReport {
     pub(crate) limits: Limits,
     /// Metal tensor operations; false for every other backend.
     pub(crate) tensor_operations: bool,
+    /// Bypass CUDA graph replay for large prefill runs (`sm_121` / GB10).
+    pub(crate) prefers_direct_prefill: bool,
+    /// Distinct side queue for async transfers / fill DMA beside compute.
+    pub(crate) has_side_queue: bool,
+    /// Windows WDDM display driver model (`CudaReport::luid.is_some()` on CUDA
+    /// or non-CPU `VulkanMemory::luid.is_some()` on Vulkan).
+    pub(crate) wddm: bool,
+    /// Hardware properties queried from the backend API, when reported.
+    pub(crate) properties: Option<seismic_lang::device::DeviceProperties>,
 }
 
 /// Adds one executor's access paths and kinds, and places its storage in
@@ -1247,17 +1251,13 @@ impl ExecutorBuilder<'_> {
     pub(crate) fn granted(
         &mut self,
         store: StoreId,
-        grant: Reported<u64>,
+        grant: Grant,
         source: Option<GrantSource>,
     ) -> OwnPath {
-        let grant = Grant {
-            reported: grant,
-            source,
-        };
-        self.access(store, Some(grant))
+        self.access(store, Some(AccessGrant { grant, source }))
     }
 
-    fn access(&mut self, store: StoreId, grant: Option<Grant>) -> OwnPath {
+    fn access(&mut self, store: StoreId, grant: Option<AccessGrant>) -> OwnPath {
         let topology = &mut self.builder.topology;
         let id = AccessPathId {
             revision: topology.revision,
@@ -1303,16 +1303,16 @@ impl ExecutorBuilder<'_> {
             native,
             name: report.name.clone(),
             reach: report.reach,
-            obtained: report.obtained,
+            memory: report.memory,
             paths: paths.iter().map(|path| self.paths[path.0]).collect(),
         });
         self.kinds.push(id);
         OwnKind(self.kinds.len() - 1)
     }
 
-    /// A buffer placed as `placing` is allocated from `kinds`, in order, and
-    /// so along their paths, each once.
-    pub(crate) fn place(&mut self, placing: Placing, kinds: &[OwnKind]) {
+    /// A buffer of `contract` is allocated from `kinds`, in order, and so
+    /// along their paths, each once.
+    pub(crate) fn place(&mut self, contract: Contract, kinds: &[OwnKind]) {
         let topology = &mut self.builder.topology;
         let kinds = kinds
             .iter()
@@ -1326,13 +1326,7 @@ impl ExecutorBuilder<'_> {
                 }
             }
         }
-        topology.executors[self.executor.index as usize].placed[placing.index()] = Placed { kinds, paths };
-    }
-
-    /// A buffer of `contract` is reserved as `reserving` says.
-    pub(crate) fn reserves(&mut self, contract: ReservedContract, reserving: Reserving) {
-        self.builder.topology.executors[self.executor.index as usize].reserving
-            [contract as usize] = reserving;
+        topology.executors[self.executor.index as usize].placed[contract as usize] = Placed { kinds, paths };
     }
 
     pub(crate) fn id(&self) -> ExecutorId {
